@@ -318,7 +318,7 @@ export class SolverLoop {
     this.event('experiment.started', { experiment, hypothesis: this.hypotheses.hypothesis(experiment.plan.hypothesis_id) });
   }
 
-  private async hostBookkeep(action: SolverAction, request: SolverRequest): Promise<CanonicalSolverAction> {
+  private async hostBookkeep(action: SolverAction, request: SolverRequest, legacyInputRefs?: ImmutableArtifactRef[]): Promise<CanonicalSolverAction> {
     if (action.kind !== 'dispatch') return action;
     if ('experiment' in action) {
       if (action.hypothesis) return action; // Preserve the deterministic canonical action path.
@@ -335,7 +335,7 @@ export class SolverLoop {
         minimal_experiment: action.experiment.objective,
         procedure: action.experiment.procedure.map(({ tool, input }) => ({ tool, input }))
       });
-      return this.hostBookkeep(proposal, request);
+      return this.hostBookkeep(proposal, request, action.experiment.input_refs);
     }
     const id = randomUUID();
     const hypothesisId = `hypothesis_${id}`;
@@ -356,7 +356,7 @@ export class SolverLoop {
     });
     const experiment = ExperimentSchema.parse({
       id: experimentId, hypothesis_id: hypothesisId, objective: action.minimal_experiment,
-      input_refs: structuredClone(request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
+      input_refs: structuredClone(legacyInputRefs ?? request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
       expected_support: action.expected_observation, expected_refutation: action.falsifier, budget,
       repair_budget: 1, stop_condition: 'Replan after the admitted procedure completes or a tool failure prevents a valid observation.',
       expected_artifacts: ['raw tool observations']

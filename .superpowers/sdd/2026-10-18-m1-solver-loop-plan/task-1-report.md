@@ -20,3 +20,10 @@
 - Added a scripted regression proving host-generated hypothesis identity and semantics, plus a negative remote-budget scope regression.
 - TDD: the legacy dispatch regression failed before normalization and passes after the fix; focused tests: 11 passed; typecheck and build passed.
 - Fix commit: follow-up review fix committed on the requested branch.
+
+## Review fix — preserve legacy input refs
+
+- Hypothesis-free canonical dispatch normalization now carries through the original, verified `experiment.input_refs`; compact proposals continue to resolve refs from host-supplied challenge materials.
+- Added a regression with a valid artifact ref distinct from `challenge.material_refs` and verified the normalized experiment retains it.
+- TDD: the regression first failed because normalized refs were empty; focused tests: 11 passed; typecheck and build passed.
+- Fix commit: legacy artifact refs preserved and committed on the requested branch.
