@@ -75,10 +75,14 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
     expect(SolverActionSchema.safeParse(unsupported).success).toBe(false);
     const canonical = canonicalDispatch();
     if (canonical.kind !== 'dispatch' || !('hypothesis' in canonical)) throw new Error('fixture must provide canonical dispatch');
-    const { driver } = scripted([{ ...canonical, experiment: { ...canonical.experiment, budget: { ...canonical.experiment.budget, remote_units: 1 } } }]);
+    const { driver, requests } = scripted([{ ...canonical, experiment: { ...canonical.experiment, budget: { ...canonical.experiment.budget, remote_units: 1 } } }, request => {
+      expect(request.observation).toMatchObject({ failure_code: 'scope_denied', outcome: 'failure' });
+      return { kind: 'stop', reason: 'out-of-scope action denied' };
+    }]);
     const env = await setup('t1-script-error', driver);
     try {
-      expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining('scope_denied') });
+      expect(await env.loop.run()).toMatchObject({ status: 'no_route' });
+      expect(requests).toHaveLength(2);
       expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started')).toHaveLength(0);
     } finally { await env.close(); }
   });
@@ -87,11 +91,51 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
     const full = canonicalDispatch();
     if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
     const legacy = { kind: 'dispatch' as const, experiment: { ...full.experiment, budget: { ...full.experiment.budget, remote_units: 1 } } } as SolverAction;
-    const { driver } = scripted([legacy]);
+    const { driver, requests } = scripted([legacy, request => {
+      expect(request.observation).toMatchObject({ tool: 'solver.dispatch', failure_code: 'scope_denied', outcome: 'failure' });
+      return { kind: 'stop', reason: 'out-of-scope legacy action denied' };
+    }]);
     const env = await setup('t1-script-error', driver);
     try {
-      expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining('scope_denied') });
+      expect(await env.loop.run()).toMatchObject({ status: 'no_route' });
+      expect(requests).toHaveLength(2);
       expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started')).toHaveLength(0);
+    } finally { await env.close(); }
+  });
+
+  it('feeds remote and unsupported dispatch denials back before an allowed alternate route succeeds', async () => {
+    const full = canonicalDispatch();
+    if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
+    const remote = { ...full, experiment: { ...full.experiment, budget: { ...full.experiment.budget, remote_units: 1 } } } as SolverAction;
+    const unsupportedLegacy = { kind: 'dispatch' as const, experiment: { ...full.experiment,
+      procedure: [{ id: 'unsupported-step', tool: 'shell.exec', input: {} }] } } as SolverAction;
+    const { driver, requests } = scripted([remote, request => {
+      expect(request.observation).toMatchObject({ tool: 'solver.dispatch', outcome: 'failure', failure_code: 'scope_denied' });
+      expect(request.observation!.raw).toContain('remote units');
+      return unsupportedLegacy;
+    }, request => {
+      expect(request.observation).toMatchObject({ tool: 'solver.dispatch', outcome: 'failure', failure_code: 'scope_denied' });
+      expect(request.observation!.raw).toContain('outside the admitted run scope');
+      return { kind: 'dispatch', claim: 'payload is locally readable', falsifier: 'the payload cannot be read',
+        expected_observation: 'payload bytes', minimal_experiment: 'read the staged payload',
+        procedure: [{ tool: 'workspace.read', input: { path: 'payload.txt' } }] };
+    }, request => ({ kind: 'tool', tool: 'workspace.read', input: { path: 'payload.txt' }, step_id: request.experiment!.plan.procedure[0]!.id }),
+    { kind: 'stop', reason: 'allowed alternate route completed' }]);
+    const env = await setup('t1-script-error', driver);
+    try {
+      expect(await env.loop.run()).toMatchObject({ status: 'no_route' });
+      expect(requests).toHaveLength(5);
+      expect(requests[1]!.observation!.artifact_refs).toHaveLength(1);
+      expect(requests[2]!.observation!.artifact_refs).toHaveLength(1);
+      expect(requests[4]!.observation).toMatchObject({ tool: 'workspace.read', outcome: 'success' });
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'experiment.started')).toHaveLength(1);
+      const toolStarts = env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started');
+      expect(toolStarts).toHaveLength(1);
+      expect(toolStarts[0]).toMatchObject({ data: { tool: 'workspace.read', input: { path: 'payload.txt' } } });
+      const denied = env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.result' && event.data.tool === 'solver.dispatch');
+      expect(denied).toHaveLength(2);
+      expect(env.loop.hypotheses.experiment(requests[3]!.experiment!.plan.id).status).toBe('succeeded');
+      expect(env.loop.hypotheses.hypothesis(requests[3]!.experiment!.plan.hypothesis_id).contradicting_refs).toHaveLength(0);
     } finally { await env.close(); }
   });
 });

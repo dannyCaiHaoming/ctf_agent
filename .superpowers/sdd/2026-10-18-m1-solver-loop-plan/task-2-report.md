@@ -4,7 +4,7 @@
 
 Implemented refreshed M1 plan action ② under spec §§6.3 and 8.7. A recoverable `scope_denied` or `blocked_data` produced by an admitted proposed tool action is now retained as a canonical raw observation and returned to the same Solver for a new decision. The host still rejects the denied action before reading data, opening a socket, or running a command. The denial does not create contradicting hypothesis references, authorize mutation of the denied action, or trigger an automatic retry.
 
-Terminal behavior remains for changed/revoked authority, budget exhaustion, unsupported/remote experiment scope, and security evidence invariants such as an incomplete raw transcript. A terminal authority regression confirms a revoked lease prevents the proposed tool call and prevents a follow-up model call.
+Terminal behavior remains for changed/revoked authority, actual budget exhaustion, and security evidence invariants such as an incomplete raw transcript. Proposed dispatches that exceed the current run scope receive action-level feedback; this is distinct from host-detected budget exhaustion.
 
 ## Implementation
 
@@ -39,4 +39,10 @@ The new regressions initially failed against the old behavior: the out-of-worksp
 
 Task 2 implementation is in `packages/supervisor/src/solver-loop.ts`. Task 2 regressions and compatibility updates are in `tests/integration/solver-loop-failures.test.ts`, `tests/integration/solver-loop-fix1.test.ts`, and `tests/integration/solver-loop-interactive-tools.test.ts`.
 
-Task 1/v6 edits and the refreshed plan were preserved and excluded from the Task 2 commit. Commit: `7b6f302 fix: feed policy denials back to solver`.
+Task 1/v6 edits and the refreshed plan were preserved and excluded from the Task 2 commit. Initial Task 2 commit: `f5c33ec fix: feed policy denials back to solver`.
+
+## Review fix 1 — dispatch scope denial feedback
+
+The initial implementation covered tool-time policy denials but left model-proposed dispatch denials terminal. Updated both canonical `dispatch()` validation and legacy `hostBookkeep()` normalization to emit a raw, retained `solver.dispatch` denial observation and allow a follow-up decision. A denied remote-budget dispatch and a denied unsupported legacy procedure now both lead to an admitted local `workspace.read` route, which succeeds. The test confirms only the allowed tool executes and the successful alternate hypothesis has no contradicting refs. Revoked authority, exhausted run budgets, and evidence-integrity failures remain terminal.
+
+Verification for the review fix: focused SolverLoop suites, 9 files / 61 tests passed; `npm run typecheck`, `npm run build`, and `git diff --check` passed. No live model calls or calibration runs were made. The review fix is committed on the requested branch.

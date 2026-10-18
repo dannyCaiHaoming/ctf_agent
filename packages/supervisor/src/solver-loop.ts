@@ -217,7 +217,12 @@ export class SolverLoop {
       } catch (error) {
         const failure = error instanceof SolverFailure ? error : new SolverFailure('output_parse_error', error instanceof Error ? error.stack ?? error.message : String(error));
         if (failure.code === 'resource_exhausted') { await this.closeFailedExperiment(); return this.finish('resource_exhausted', failure.message, undefined, failure.code); }
-        if (failure.code === 'blocked_data' || failure.code === 'scope_denied') { await this.closeFailedExperiment(); return this.finish('blocked', `${failure.code}: ${failure.message}`, undefined, failure.code); }
+        if ((failure.code === 'blocked_data' || failure.code === 'scope_denied') && !failure.recoverableAction) { await this.closeFailedExperiment(); return this.finish('blocked', `${failure.code}: ${failure.message}`, undefined, failure.code); }
+        if (failure.recoverableAction) {
+          this.observation = await this.errorObservation('solver.dispatch', failure);
+          this.event('tool.result', { receipt_id: `receipt_${randomUUID()}`, tool: 'solver.dispatch', observation: this.observation, receipt: null });
+          continue;
+        }
         this.observation = await this.errorObservation('driver/action', failure);
         // Parsing/representation repair has a finite local allowance; it never becomes mechanism refutation.
         if (!this.admitRepair('representation', { failure_code: failure.code, raw_refs: this.observation.artifact_refs })) {
@@ -303,7 +308,8 @@ export class SolverLoop {
     if (this.active && this.hypotheses.experiment(this.active).status === 'running') throw new SolverFailure('output_parse_error', 'running experiment cannot be replaced');
     if (this.active && this.phase !== 'strategy' && this.assessmentWindow()) return;
     // This loop currently admits local rebuildable/observation tools only. Remote/protected units belong to later tasks.
-    if (action.experiment.budget.remote_units !== 0 || action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) throw new SolverFailure('scope_denied', 'only authorized scoped tool procedures with zero remote units are supported');
+    if (action.experiment.budget.remote_units !== 0) throw new SolverFailure('scope_denied', 'proposed experiment requests remote units outside this run scope', 0, undefined, true);
+    if (action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) throw new SolverFailure('scope_denied', 'proposed experiment includes a tool outside the admitted run scope', 0, undefined, true);
     for (const ref of action.experiment.input_refs) await this.options.artifacts.verify(ref);
     this.checkBudget(false); this.checkAuthority();
     for (const [key, value] of Object.entries(action.experiment.state_dependencies)) if (!same(this.options.challenge.snapshot[key], value)) throw new SolverFailure('output_parse_error', 'experiment snapshot mismatch');
@@ -324,8 +330,9 @@ export class SolverLoop {
     if (action.kind !== 'dispatch') return action;
     if ('experiment' in action) {
       if (action.hypothesis) return action; // Preserve the deterministic canonical action path.
-      if (action.experiment.budget.remote_units !== 0 || action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) {
-        throw new SolverFailure('scope_denied', 'only authorized scoped tool procedures with zero remote units are supported');
+      if (action.experiment.budget.remote_units !== 0) throw new SolverFailure('scope_denied', 'proposed experiment requests remote units outside this run scope', 0, undefined, true);
+      if (action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) {
+        throw new SolverFailure('scope_denied', 'proposed experiment includes a tool outside the admitted run scope', 0, undefined, true);
       }
       for (const ref of action.experiment.input_refs) await this.options.artifacts.verify(ref);
       for (const [key, value] of Object.entries(action.experiment.state_dependencies)) {
