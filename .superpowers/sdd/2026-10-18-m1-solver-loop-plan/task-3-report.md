@@ -31,3 +31,9 @@ The compact dispatch materializer is now shared by `SolverLoop` and the probe. T
 - No live provider calls were made. This implementation turn intentionally stops before the controller's reviewed first batch, which is capped at four calls.
 
 The deterministic fake-driver tests confirm four calls for four fixtures, case-level usage recording, parser/materializer rejection behavior, CLI flag parsing, and JSON report persistence. They are not real-model calibration or model-acceptance evidence.
+
+## Follow-up safety cap
+
+Before the live batch, each fixed request's remaining token allowance and the driver's `maxTokens` control were capped at 4,096. The fake-driver test asserts four one-shot calls with exactly 4,096 admitted tokens each, for a batch ceiling of 16,384 admitted output tokens. No live provider calls were made.
+
+Follow-up verification: focused probe tests — 3 passed; typecheck, build, and diff-check passed.

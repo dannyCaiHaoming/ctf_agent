@@ -17,7 +17,7 @@ const baseRequest = (): SolverRequest => ({
   challenge: { ready: true, description: 'One-action contract probe for an authorized local CTF fixture.',
     material_refs: [materialRef], workspace_files: ['solve.mjs'], snapshot: { generation: 1, target: 'http://127.0.0.1:8787', profileId: 'm1-contract-probe' } },
   experiment: null, observation: null, strategy_reason: null,
-  remaining: { wall_ms: 30_000, steps: 1, tools: 1, tokens: 16_000 }
+  remaining: { wall_ms: 30_000, steps: 1, tools: 1, tokens: 4_096 }
 });
 const activeJobRunRequest = (): SolverRequest => {
   const request = baseRequest();
@@ -130,7 +130,8 @@ export async function runM1ContractProbe(profile: ReleaseProfile, options: { rep
   for (const fixture of M1_CONTRACT_FIXTURES) {
     let usage: M1ContractCaseResult['provider_usage'] = null;
     try {
-      const response = await driver.decide(fixture.request, { signal: new AbortController().signal, maxTokens: fixture.request.remaining.tokens });
+      const response = await driver.decide(fixture.request, { signal: new AbortController().signal,
+        maxTokens: Math.min(fixture.request.remaining.tokens, 4_096) });
       usage = response.usage;
       const parsed = SolverActionSchema.safeParse(response.action);
       if (!parsed.success) {

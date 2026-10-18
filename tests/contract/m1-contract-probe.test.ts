@@ -28,12 +28,14 @@ const actions: SolverAction[] = [
   dispatch
 ];
 
-function fakeDriver(responses = actions): SolverDriver & { requests: number } {
+function fakeDriver(responses = actions): SolverDriver & { requests: number; maxTokens: number[] } {
   let index = 0;
   return {
     requests: 0,
-    async decide() {
+    maxTokens: [],
+    async decide(_request, control) {
       this.requests++;
+      this.maxTokens.push(control.maxTokens);
       const action = responses[index++];
       if (!action) throw new Error('fake driver exhausted');
       return { action, usage: { provenance: 'provider_reported', input_tokens: 11, output_tokens: 7, model_calls: 1 } };
@@ -47,6 +49,8 @@ describe('M1 offline action-contract probe', () => {
     const report = await runM1ContractProbe(profile, { driver });
     expect(M1_CONTRACT_FIXTURES).toHaveLength(4);
     expect(driver.requests).toBe(4);
+    expect(driver.maxTokens).toEqual([4096, 4096, 4096, 4096]);
+    expect(M1_CONTRACT_FIXTURES.every(fixture => fixture.request.remaining.tokens <= 4096)).toBe(true);
     expect(report).toMatchObject({ attempt_count: 4, valid_count: 4, valid_rate: 1, gate_passed: true,
       prompt_template_version: 'solver-action-json/v6', tool_manifest_version: 'm1-tools/v2' });
     expect(report.cases.map(item => item.provider_usage?.model_calls)).toEqual([1, 1, 1, 1]);
