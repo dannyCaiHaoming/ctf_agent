@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { BudgetSchema, EventDeltaSchema, ExperimentSchema, HypothesisSchema, ImmutableArtifactRefSchema,
+import { BudgetSchema, EventDeltaSchema, ExperimentSchema, HypothesisSchema, ImmutableArtifactRefSchema, JsonValueSchema,
   RuntimeExperimentEventSchema, SolveStateSchema, OutcomeSchema, type Budget, type EventDelta, type HypothesisConclusion, type ImmutableArtifactRef } from '@ctf/contracts';
 import type { ArtifactStore } from '@ctf/artifacts';
 import type { StateStore } from '@ctf/state';
@@ -24,6 +24,7 @@ const writeInput = z.object({ id: text, data: z.union([
   z.object({ encoding: z.literal('bytes'), data: z.array(z.number().int().min(0).max(255)).max(1024 * 1024) }).strict(),
   z.object({ encoding: z.literal('base64'), data: z.string().max(4 * 1024 * 1024) }).strict()
 ]) }).strict();
+const admittedToolNames = ['workspace.read', 'workspace.search', 'workspace.patch', 'reference.search', 'reference.get', 'skill.load', 'http.request', 'job.run', 'job.start', 'job.status', 'job.read', 'job.write', 'job.list', 'job.cancel', 'channel.open', 'channel.status', 'channel.read', 'channel.write', 'channel.close'] as const;
 const ToolActionSchema = z.discriminatedUnion('tool', [
   z.object({ kind: z.literal('tool'), tool: z.literal('workspace.read'), input: pathInput, step_id: text.optional() }).strict(),
   z.object({ kind: z.literal('tool'), tool: z.literal('workspace.search'), input: pathInput.extend({ needle: text }), step_id: text.optional() }).strict(),
@@ -46,14 +47,25 @@ const ToolActionSchema = z.discriminatedUnion('tool', [
   z.object({ kind: z.literal('tool'), tool: z.literal('channel.read'), input: cursorInput, step_id: text.optional() }).strict(),
   z.object({ kind: z.literal('tool'), tool: z.literal('channel.write'), input: writeInput, step_id: text.optional() }).strict(),
   z.object({ kind: z.literal('tool'), tool: z.literal('channel.close'), input: ownerResourceInput, step_id: text.optional() }).strict(),
-  z.object({ kind: z.literal('tool'), tool: z.literal('job.run'), input: commandInput, step_id: text }).strict()
+  z.object({ kind: z.literal('tool'), tool: z.literal('job.run'), input: commandInput, step_id: text.optional() }).strict()
 ]);
-const DispatchSchema = z.object({ kind: z.literal('dispatch'), hypothesis: HypothesisSchema.optional(), experiment: ExperimentSchema }).strict();
+const DispatchSchema = z.object({ kind: z.literal('dispatch'), hypothesis: HypothesisSchema, experiment: ExperimentSchema }).strict()
+  .superRefine((action, context) => {
+    if (action.hypothesis.id !== action.experiment.hypothesis_id) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['experiment', 'hypothesis_id'], message: 'experiment hypothesis_id must match the declared hypothesis id' });
+    }
+  });
+const DispatchProposalSchema = z.object({
+  kind: z.literal('dispatch'), claim: text, falsifier: text, expected_observation: text,
+  minimal_experiment: text, procedure: z.array(z.object({ tool: z.enum(admittedToolNames), input: JsonValueSchema }).strict()).min(1).max(16)
+}).strict();
 const ConcludeSchema = z.object({ kind: z.literal('conclude'), verdict: z.enum(['supported', 'rejected', 'inconclusive', 'stale']), rationale: text, evidence_refs: z.array(ImmutableArtifactRefSchema) }).strict();
 const CandidateSchema = z.object({ kind: z.literal('candidate'), value: text, evidence_refs: z.array(ImmutableArtifactRefSchema).min(1) }).strict();
 const StopSchema = z.object({ kind: z.literal('stop'), reason: text }).strict();
-export const SolverActionSchema = z.union([ToolActionSchema, DispatchSchema, ConcludeSchema, CandidateSchema, StopSchema]);
+export const SolverActionSchema = z.union([ToolActionSchema, DispatchSchema, DispatchProposalSchema, ConcludeSchema, CandidateSchema, StopSchema]);
 export type SolverAction = z.infer<typeof SolverActionSchema>;
+type CanonicalDispatch = z.infer<typeof DispatchSchema>;
+type CanonicalSolverAction = z.infer<typeof ToolActionSchema> | CanonicalDispatch | z.infer<typeof ConcludeSchema> | z.infer<typeof CandidateSchema> | z.infer<typeof StopSchema>;
 export type SolverFailureCode = 'tool_invocation_error' | 'output_parse_error' | 'model_transient' | 'model_rate_limited' | 'blocked_data' | 'scope_denied' | 'resource_exhausted';
 const UsageSchema = z.object({ provenance: z.enum(['deterministic', 'provider_reported']), input_tokens: z.number().int().nonnegative().safe(), output_tokens: z.number().int().nonnegative().safe(), model_calls: z.number().int().nonnegative().safe() }).strict();
 export type SolverUsage = z.infer<typeof UsageSchema>;
@@ -225,7 +237,7 @@ export class SolverLoop {
   private experimentStarts = new Map<string, { at: number; tokens: number }>();
   private experimentDeadline(id: string): number { return this.experimentStarts.get(id)!.at + this.hypotheses.experiment(id).plan.budget.wall_ms; }
 
-  private async decide(): Promise<SolverAction> {
+  private async decide(): Promise<CanonicalSolverAction> {
     for (let retries = 0; ; retries++) {
       this.checkBudget();
       const request = freezeData(this.request()) as SolverRequest;
@@ -248,7 +260,7 @@ export class SolverLoop {
         usageRecorded = true; this.accountUsage(response.usage, began, maxTokens, null, response.action);
         const action = SolverActionSchema.safeParse(response.action);
         if (!action.success) throw new SolverFailure('output_parse_error', action.error.toString());
-        return action.data;
+        return this.hostBookkeep(action.data, request);
       } catch (error) {
         if (!usageRecorded && error instanceof SolverFailure && error.usage !== undefined && !['model_transient', 'model_rate_limited'].includes(error.code)) {
           this.used.tokens -= maxTokens;
@@ -289,7 +301,7 @@ export class SolverLoop {
     if (this.active && this.hypotheses.experiment(this.active).status === 'running') throw new SolverFailure('output_parse_error', 'running experiment cannot be replaced');
     if (this.active && this.phase !== 'strategy' && this.assessmentWindow()) return;
     // This loop currently admits local rebuildable/observation tools only. Remote/protected units belong to later tasks.
-    if (action.experiment.budget.remote_units !== 0 || action.experiment.procedure.some(step => !['workspace.read', 'workspace.search', 'workspace.patch', 'reference.search', 'reference.get', 'skill.load', 'http.request', 'job.run', 'job.start', 'job.status', 'job.read', 'job.write', 'job.list', 'job.cancel', 'channel.open', 'channel.status', 'channel.read', 'channel.write', 'channel.close'].includes(step.tool))) throw new SolverFailure('scope_denied', 'only authorized scoped tool procedures with zero remote units are supported');
+    if (action.experiment.budget.remote_units !== 0 || action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) throw new SolverFailure('scope_denied', 'only authorized scoped tool procedures with zero remote units are supported');
     for (const ref of action.experiment.input_refs) await this.options.artifacts.verify(ref);
     this.checkBudget(false); this.checkAuthority();
     for (const [key, value] of Object.entries(action.experiment.state_dependencies)) if (!same(this.options.challenge.snapshot[key], value)) throw new SolverFailure('output_parse_error', 'experiment snapshot mismatch');
@@ -306,8 +318,40 @@ export class SolverLoop {
     this.event('experiment.started', { experiment, hypothesis: this.hypotheses.hypothesis(experiment.plan.hypothesis_id) });
   }
 
+  private hostBookkeep(action: SolverAction, request: SolverRequest): CanonicalSolverAction {
+    if (action.kind !== 'dispatch') return action;
+    if ('experiment' in action) return action; // Preserve the deterministic canonical action path.
+    const id = randomUUID();
+    const hypothesisId = `hypothesis_${id}`;
+    const experimentId = `experiment_${randomUUID()}`;
+    const budget = {
+      wall_ms: Math.max(1, Math.min(request.remaining.wall_ms, 60_000)),
+      tokens: Math.max(0, Math.min(request.remaining.tokens, 4_096)),
+      remote_units: 0
+    };
+    const procedure = action.procedure.map((step, index) => ({ id: `step_${index + 1}_${randomUUID()}`, tool: step.tool, input: step.input }));
+    const dependencies = structuredClone(request.challenge.snapshot) as Record<string, unknown>;
+    const hypothesis = HypothesisSchema.parse({
+      id: hypothesisId, claim: action.claim, preconditions: [], missing_preconditions: [],
+      supporting_refs: [], contradicting_refs: [], alternative_explanations: [], falsifier: action.falsifier,
+      minimal_experiment: action.minimal_experiment, expected_observation: action.expected_observation,
+      state_dependencies: dependencies, required_capabilities: [...new Set(procedure.map(step => step.tool))],
+      route_status: 'queued', next_action: action.minimal_experiment, cost: budget, state: 'proposed'
+    });
+    const experiment = ExperimentSchema.parse({
+      id: experimentId, hypothesis_id: hypothesisId, objective: action.minimal_experiment,
+      input_refs: structuredClone(request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
+      expected_support: action.expected_observation, expected_refutation: action.falsifier, budget,
+      repair_budget: 1, stop_condition: 'Replan after the admitted procedure completes or a tool failure prevents a valid observation.',
+      expected_artifacts: ['raw tool observations']
+    });
+    return { kind: 'dispatch', hypothesis, experiment };
+  }
+
   private async tool(action: ToolAction): Promise<void> {
+    action = this.inferStepIdentity(action);
     this.checkBudget(false); this.checkAuthority();
+    if (action.tool === 'job.run' && !action.step_id) throw new SolverFailure('output_parse_error', 'job.run must match the next admitted procedure step by tool and input');
     if (this.used.tools >= this.options.budget.maxToolJobs) throw new SolverFailure('resource_exhausted', 'tool budget exhausted');
     let experiment = this.active ? this.hypotheses.experiment(this.active) : null;
     if (experiment?.status === 'running' && !action.step_id && action.tool === 'workspace.patch' && !this.repairPending) {
@@ -361,6 +405,17 @@ export class SolverLoop {
       this.event('experiment.completed', { experiment: completed });
       // A successful runtime result still needs the Solver's semantic assessment. Close its window later.
     }
+  }
+
+  private inferStepIdentity(action: ToolAction): ToolAction {
+    if (action.step_id || !this.active) return action;
+    const experiment = this.hypotheses.experiment(this.active);
+    if (experiment.status !== 'running') return action;
+    const successes = experiment.events.filter(event => event.outcome === 'success').length;
+    const step = experiment.plan.procedure[successes];
+    if (!step || step.tool !== action.tool) return action;
+    const matches = same(step.input, action.input) || (this.pendingFailure?.step_id === step.id && this.repairPending && action.tool === 'job.run' && this.isBoundedParameterRepair(this.pendingFailure.input, action.input));
+    return matches ? { ...action, step_id: step.id } : action;
   }
 
   private async execute(action: ToolAction, signal: AbortSignal): Promise<SolverObservation> {

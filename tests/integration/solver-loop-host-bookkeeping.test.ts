@@ -1,0 +1,61 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { ArtifactStore } from '@ctf/artifacts';
+import { ArtifactHashSchema, type EventDelta } from '@ctf/contracts';
+import { SolverActionSchema, type SolverAction } from '@ctf/supervisor';
+import { dispatch as canonicalDispatch, scripted, setup } from './solver-loop-fixtures.js';
+
+const compact = (procedureTool = 'job.run', command = [process.execPath, 'solve.mjs']): SolverAction => ({
+  kind: 'dispatch', claim: 'the staged script decodes the supplied challenge text',
+  falsifier: 'a successful complete run returns the original literal text unchanged',
+  expected_observation: 'stdout contains a decoded flag-shaped line',
+  minimal_experiment: 'run the staged decoder once and inspect its complete output',
+  procedure: [{ tool: procedureTool, input: { command } }]
+} as SolverAction);
+
+describe('SolverLoop host-owned dispatch bookkeeping', () => {
+  it('injects matching IDs, step IDs, full refs, dependencies, and bounded budgets, then infers job.run identity', async () => {
+    const refRoot = await mkdtemp(join(tmpdir(), 'host-bookkeeping-ref-'));
+    const published = await new ArtifactStore(join(refRoot, 'artifacts')).publish(Buffer.from('provided material'));
+    const ref = { ...published, hash: ArtifactHashSchema.parse(published.hash) };
+    const { driver, requests } = scripted([compact(), { kind: 'tool', tool: 'job.run', input: { command: [process.execPath, 'solve.mjs'] } }, { kind: 'stop', reason: 'observed' }]);
+    const env = await setup('t1-script-error', driver, { challenge: { ready: true, description: 'Inspect supplied material', material_refs: [ref], snapshot: { generation: 7, mode: 'fixture' } } });
+    try {
+      expect((await env.loop.run()).status).toBe('no_route');
+      const started = env.state.events().find((event): event is Extract<EventDelta, { kind: 'solver.activity' }> => event.kind === 'solver.activity' && event.activity === 'experiment.started')!;
+      const experiment = started.data.experiment as { plan: { id: string; hypothesis_id: string; procedure: Array<{ id: string }>; input_refs: unknown[]; state_dependencies: Record<string, unknown>; budget: { wall_ms: number; tokens: number; remote_units: number } } };
+      const hypothesis = started.data.hypothesis as { id: string; cost: { wall_ms: number; tokens: number; remote_units: number }; state_dependencies: Record<string, unknown> };
+      expect(hypothesis.id).toMatch(/^hypothesis_/);
+      expect(experiment.plan.id).toMatch(/^experiment_/);
+      expect(experiment.plan.hypothesis_id).toBe(hypothesis.id);
+      expect(experiment.plan.procedure[0]!.id).toMatch(/^step_1_/);
+      expect(experiment.plan.input_refs).toEqual([ref]);
+      expect(experiment.plan.state_dependencies).toEqual({ generation: 7, mode: 'fixture' });
+      expect(hypothesis.state_dependencies).toEqual(experiment.plan.state_dependencies);
+      expect(experiment.plan.budget.wall_ms).toBeGreaterThan(0);
+      expect(experiment.plan.budget.wall_ms).toBeLessThanOrEqual(10_000);
+      expect(experiment.plan.budget).toMatchObject({ tokens: 1_000, remote_units: 0 });
+      expect(hypothesis.cost).toEqual(experiment.plan.budget);
+      expect(requests[1]!.experiment!.plan.procedure[0]!.id).toBe(experiment.plan.procedure[0]!.id);
+      const result = env.state.events().find((event): event is Extract<EventDelta, { kind: 'solver.activity' }> => event.kind === 'solver.activity' && event.activity === 'tool.result')!;
+      expect((result.data.receipt as { step_id: string }).step_id).toBe(experiment.plan.procedure[0]!.id);
+    } finally { await env.close(); await rm(refRoot, { recursive: true, force: true }); }
+  });
+
+  it('rejects malformed or out-of-scope proposals', async () => {
+    const malformed = { kind: 'dispatch', claim: 'x', falsifier: 'y', expected_observation: 'z', minimal_experiment: 'm', procedure: [{ tool: 'job.run', input: { command: ['node', 'solve.mjs'] }, id: 'model-step' }] };
+    const unsupported = { ...compact(), procedure: [{ tool: 'candidate.submit', input: {} }] };
+    expect(SolverActionSchema.safeParse(malformed).success).toBe(false);
+    expect(SolverActionSchema.safeParse(unsupported).success).toBe(false);
+    const canonical = canonicalDispatch();
+    if (canonical.kind !== 'dispatch' || !('hypothesis' in canonical)) throw new Error('fixture must provide canonical dispatch');
+    const { driver } = scripted([{ ...canonical, experiment: { ...canonical.experiment, budget: { ...canonical.experiment.budget, remote_units: 1 } } }]);
+    const env = await setup('t1-script-error', driver);
+    try {
+      expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining('scope_denied') });
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started')).toHaveLength(0);
+    } finally { await env.close(); }
+  });
+});
