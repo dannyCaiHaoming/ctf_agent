@@ -70,7 +70,9 @@ export type SolverFailureCode = 'tool_invocation_error' | 'output_parse_error' |
 const UsageSchema = z.object({ provenance: z.enum(['deterministic', 'provider_reported']), input_tokens: z.number().int().nonnegative().safe(), output_tokens: z.number().int().nonnegative().safe(), model_calls: z.number().int().nonnegative().safe() }).strict();
 export type SolverUsage = z.infer<typeof UsageSchema>;
 export class SolverFailure extends Error {
-  constructor(readonly code: SolverFailureCode, raw: string, readonly retryAfterMs = 0, readonly usage?: SolverUsage) { super(raw); }
+  constructor(readonly code: SolverFailureCode, raw: string, readonly retryAfterMs = 0, readonly usage?: SolverUsage,
+    /** True only for a denied proposed tool action that is safe to report back for route selection. */
+    readonly recoverableAction = false) { super(raw); }
 }
 export interface SolverObservation {
   tool: string; raw: string; outcome: 'success' | 'failure'; failure_code: SolverFailureCode | null;
@@ -391,12 +393,17 @@ export class SolverLoop {
     const receiptId = `receipt_${randomUUID()}`;
     this.event('tool.started', { receipt_id: receiptId, tool: action.tool, input: action.input, experiment_id: experiment?.plan.id ?? null });
     let observation: SolverObservation;
+    let recoverableActionDenial = false;
     const toolController = new AbortController();
     const toolTimeout = setTimeout(() => toolController.abort(new Error('run deadline exceeded')), Math.max(1, Math.min(this.deadline, this.active ? this.experimentDeadline(this.active) : Infinity) - Date.now()));
     try { observation = await this.execute(action, toolController.signal); }
-    catch (error) { observation = await this.errorObservation(action.tool, toolController.signal.aborted
-      ? new SolverFailure('resource_exhausted', 'Runtime action cancelled at run deadline')
-      : error instanceof SolverFailure ? error : new SolverFailure('tool_invocation_error', error instanceof Error ? error.stack ?? error.message : String(error))); }
+    catch (error) {
+      const failure = toolController.signal.aborted
+        ? new SolverFailure('resource_exhausted', 'Runtime action cancelled at run deadline')
+        : error instanceof SolverFailure ? error : new SolverFailure('tool_invocation_error', error instanceof Error ? error.stack ?? error.message : String(error));
+      recoverableActionDenial = failure.recoverableAction && (failure.code === 'scope_denied' || failure.code === 'blocked_data');
+      observation = await this.errorObservation(action.tool, failure);
+    }
     finally { clearTimeout(toolTimeout); }
     this.observation = observation;
     const receipt = action.step_id && experiment ? RuntimeExperimentEventSchema.parse({
@@ -406,8 +413,14 @@ export class SolverLoop {
     this.event('tool.result', { receipt_id: receiptId, tool: action.tool, observation, receipt });
     if (receipt) await this.hypotheses.recordRuntimeEvent(receiptId);
     if (observation.failure_code === 'resource_exhausted') throw new SolverFailure('resource_exhausted', observation.raw);
-    if (observation.failure_code === 'scope_denied' || observation.failure_code === 'blocked_data') throw new SolverFailure(observation.failure_code, observation.raw);
+    if ((observation.failure_code === 'scope_denied' || observation.failure_code === 'blocked_data') && !recoverableActionDenial) throw new SolverFailure(observation.failure_code, observation.raw);
     if (observation.outcome === 'failure') {
+      // A denied action is immutable evidence for the Solver's next decision, not permission
+      // to repair or replay that action through the local tool-repair lane.
+      if (recoverableActionDenial) {
+        if (receipt) await this.closeFailedExperiment();
+        return;
+      }
       if (!receipt) {
         if (!this.admitRepair('auxiliary', { failure_code: observation.failure_code, raw_refs: observation.artifact_refs, failed_receipt_id: receiptId })) { await this.retireExperiment('auxiliary tool repair budget exhausted'); this.requestStrategy('auxiliary tool repair budget exhausted'); }
         return;
@@ -449,24 +462,24 @@ export class SolverLoop {
       registerOwner();
       if (action.input.mode === 'pty') {
         try { await this.options.authorizeCommand(action.input.command, workspace.path); }
-        catch (error) { throw new SolverFailure('scope_denied', `PTY command denied: ${error instanceof Error ? error.message : String(error)}`); }
+        catch (error) { throw new SolverFailure(error instanceof SolverFailure ? error.code : 'scope_denied', `PTY command denied: ${error instanceof Error ? error.message : String(error)}`, 0, undefined, true); }
         this.checkBudget(false); this.checkAuthority();
         const job = await this.options.runtime.jobStart({ taskId: this.binding.task_id, command: action.input.command, mode: 'pty', owner,
           timeoutMs, maxRetainedBytes: action.input.max_retained_bytes });
         return retained(action.tool, job);
       }
-      if (!this.options.authorizeTcpEndpoint) throw new SolverFailure('scope_denied', 'TCP session has no host endpoint authorization');
+      if (!this.options.authorizeTcpEndpoint) throw new SolverFailure('scope_denied', 'TCP session has no host endpoint authorization', 0, undefined, true);
       try { await this.options.authorizeTcpEndpoint(action.input.endpoint); }
-      catch (error) { throw new SolverFailure('scope_denied', `TCP session endpoint denied: ${error instanceof Error ? error.message : String(error)}`); }
+      catch (error) { throw new SolverFailure(error instanceof SolverFailure ? error.code : 'scope_denied', `TCP session endpoint denied: ${error instanceof Error ? error.message : String(error)}`, 0, undefined, true); }
       this.checkBudget(false); this.checkAuthority();
       const job = await this.options.runtime.jobStart({ taskId: this.binding.task_id, mode: 'tcp_session', endpoint: action.input.endpoint, owner,
         timeoutMs, maxRetainedBytes: action.input.max_retained_bytes });
       return retained(action.tool, job);
     }
     if (action.tool === 'channel.open') {
-      if (!this.options.authorizeTcpEndpoint) throw new SolverFailure('scope_denied', 'channel has no host endpoint authorization');
+      if (!this.options.authorizeTcpEndpoint) throw new SolverFailure('scope_denied', 'channel has no host endpoint authorization', 0, undefined, true);
       try { await this.options.authorizeTcpEndpoint(action.input); }
-      catch (error) { throw new SolverFailure('scope_denied', `channel endpoint denied: ${error instanceof Error ? error.message : String(error)}`); }
+      catch (error) { throw new SolverFailure(error instanceof SolverFailure ? error.code : 'scope_denied', `channel endpoint denied: ${error instanceof Error ? error.message : String(error)}`, 0, undefined, true); }
       this.checkBudget(false); this.checkAuthority();
       registerOwner();
       const timeoutMs = Math.max(1, Math.min(action.input.timeout_ms ?? Infinity, this.request().remaining.wall_ms));
@@ -482,13 +495,13 @@ export class SolverLoop {
     if (action.tool === 'job.status') {
       registerOwner();
       const job = this.options.runtime.jobStatus(action.input.id, owner);
-      if (!job) throw new SolverFailure('blocked_data', 'job is unavailable to the current session lease');
+      if (!job) throw new SolverFailure('blocked_data', 'job is unavailable to the current session lease', 0, undefined, true);
       return retained(action.tool, job);
     }
     if (action.tool === 'channel.status') {
       registerOwner();
       const channel = this.options.runtime.channelStatus(action.input.id, owner);
-      if (!channel) throw new SolverFailure('blocked_data', 'channel is unavailable to the current session lease');
+      if (!channel) throw new SolverFailure('blocked_data', 'channel is unavailable to the current session lease', 0, undefined, true);
       return retained(action.tool, channel);
     }
     if (action.tool === 'job.read' || action.tool === 'channel.read') {
@@ -518,7 +531,7 @@ export class SolverLoop {
     }
     if (action.tool === 'job.run') {
       try { await this.options.authorizeCommand(action.input.command, workspace.path); }
-      catch (error) { throw new SolverFailure('scope_denied', `batch job command denied: ${error instanceof Error ? error.message : String(error)}`); }
+      catch (error) { throw new SolverFailure(error instanceof SolverFailure ? error.code : 'scope_denied', `batch job command denied: ${error instanceof Error ? error.message : String(error)}`, 0, undefined, true); }
       this.checkBudget(false); this.checkAuthority();
       registerOwner();
       const timeoutMs = Math.max(1, Math.min(action.input.timeout_ms ?? Infinity, this.request().remaining.wall_ms));
@@ -569,7 +582,7 @@ export class SolverLoop {
         failure_code: current.status === 'completed' ? null : current.status === 'timeout' ? 'resource_exhausted' : 'tool_invocation_error', artifact_refs: [ref], job_id: job.id, complete: true };
     }
     if (action.tool === 'reference.search' || action.tool === 'reference.get') {
-      if (!this.options.reference) throw new SolverFailure('scope_denied', 'this run has no approved Reference snapshot');
+      if (!this.options.reference) throw new SolverFailure('scope_denied', 'this run has no approved Reference snapshot', 0, undefined, true);
       const result = action.tool === 'reference.search' ? this.options.reference.search(action.input) : this.options.reference.get(action.input);
       const raw = JSON.stringify(result);
       const ref = this.keep(await this.options.artifacts.publish(Buffer.from(raw)));
@@ -595,7 +608,7 @@ export class SolverLoop {
     }
     const base = await realpath(workspace.path);
     const path = await realpath(resolve(workspace.path, action.input.path));
-    if (!(path.startsWith(base + sep)) || path.includes(`${sep}.opencode${sep}`)) throw new SolverFailure('scope_denied', 'workspace path outside authorized material scope');
+    if (!(path.startsWith(base + sep)) || path.includes(`${sep}.opencode${sep}`)) throw new SolverFailure('scope_denied', 'workspace path outside authorized material scope', 0, undefined, true);
     let raw: string;
     if (action.tool === 'workspace.read') raw = (await workspace.read(action.input.path)).toString('utf8');
     else if (action.tool === 'workspace.search') raw = (await workspace.search(action.input.path, action.input.needle)).join('\n');

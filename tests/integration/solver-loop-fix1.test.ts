@@ -105,14 +105,19 @@ describe('Task 3 review repair and acceptance boundaries', () => {
   it('enforces host policy again on an otherwise bounded corrected invocation', async () => {
     const original = [process.execPath, 'target.mjs']; const corrected = [...original, '2+2'];
     const authorized: string[][] = [];
-    const { driver } = scripted([dispatch('expression', original), { kind: 'tool', tool: 'job.run', input: { command: original }, step_id: 'run' },
-      { kind: 'tool', tool: 'job.run', input: { command: corrected }, step_id: 'run' }]);
+    const { driver, requests } = scripted([dispatch('expression', original), { kind: 'tool', tool: 'job.run', input: { command: original }, step_id: 'run' },
+      { kind: 'tool', tool: 'job.run', input: { command: corrected }, step_id: 'run' }, request => {
+        expect(request.observation).toMatchObject({ tool: 'job.run', outcome: 'failure', failure_code: 'scope_denied' });
+        return { kind: 'stop', reason: 'corrected invocation denial observed' };
+      }]);
     const env = await setup('t2-falsified', driver, { authorizeCommand: command => {
       authorized.push([...command]); if (command.length === 3) throw new SolverFailure('scope_denied', 'corrected argument is outside host policy');
     } });
     try {
-      expect((await env.loop.run()).status).toBe('blocked'); expect(authorized).toEqual([original, corrected]);
+      expect((await env.loop.run()).status).toBe('no_route'); expect(authorized).toEqual([original, corrected]);
+      expect(requests).toHaveLength(4);
       expect(env.loop.hypotheses.experiment('e-expression').events[1]!.failure_code).toBe('scope_denied');
+      expect(env.loop.hypotheses.hypothesis('expression').contradicting_refs).toHaveLength(0);
     } finally { await env.close(); }
   });
   it('does not let an auxiliary repair authorize a retry of the failed procedure', async () => {

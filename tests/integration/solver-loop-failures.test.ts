@@ -32,14 +32,59 @@ describe('Solver local failure classification, authority and finite budgets', ()
       expect(events.filter(event => event.activity === 'tool.result' && event.data.tool === 'job.run')).toHaveLength(2);
     } finally { await env.close(); }
   });
-  it.each(['scope_denied', 'blocked_data'] as const)('%s blocks without falsifying the mechanism or silently retrying', async code => {
-    const { driver } = scripted([dispatch(), run]);
+  it.each(['scope_denied', 'blocked_data'] as const)('%s returns a policy denial to Solver without falsifying or retrying the action', async code => {
+    const { driver, requests } = scripted([dispatch(), run, request => {
+      expect(request.observation).toMatchObject({ failure_code: code, outcome: 'failure' });
+      expect(request.observation!.raw).toContain(`host policy: ${code}`);
+      return { kind: 'stop', reason: 'denial observed' };
+    }]);
     const env = await setup('t1-script-error', driver, { authorizeCommand: () => { throw new SolverFailure(code, `host policy: ${code}`); } });
     try {
-      expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining(code) });
+      const result = await env.loop.run();
+      expect(result).toMatchObject({ status: 'no_route' });
       expect(env.loop.hypotheses.hypothesis('decode').state).toBe('inconclusive');
       expect(env.loop.hypotheses.hypothesis('decode').contradicting_refs).toHaveLength(0);
       expect(env.loop.hypotheses.experiment('e-decode').events).toHaveLength(1);
+      expect(requests).toHaveLength(3);
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started' && event.data.tool === 'job.run')).toHaveLength(1);
+    } finally { await env.close(); }
+  });
+  it('feeds an out-of-workspace read denial as a raw action observation and accepts a valid path on the next decision', async () => {
+    const { driver, requests } = scripted([dispatch(),
+      { kind: 'tool', tool: 'workspace.read', input: { path: process.execPath } },
+      request => {
+        expect(request.observation).toMatchObject({ tool: 'workspace.read', outcome: 'failure', failure_code: 'scope_denied' });
+        expect(request.observation!.raw).toContain('workspace path outside authorized material scope');
+        expect(request.observation!.artifact_refs).toHaveLength(1);
+        return { kind: 'tool', tool: 'workspace.read', input: { path: 'payload.txt' } };
+      },
+      { kind: 'stop', reason: 'valid workspace read completed' }
+    ]);
+    const env = await setup('t1-script-error', driver);
+    try {
+      const result = await env.loop.run();
+      expect(result).toMatchObject({ status: 'no_route' });
+      expect(requests).toHaveLength(4);
+      expect(requests[2]!.observation!.raw).toContain('workspace path outside authorized material scope');
+      expect(requests[3]!.observation).toMatchObject({ tool: 'workspace.read', outcome: 'success', failure_code: null });
+      expect(env.loop.hypotheses.hypothesis('decode').contradicting_refs).toHaveLength(0);
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started' && event.data.tool === 'workspace.read')).toHaveLength(2);
+      const denied = env.state.events().find(event => event.kind === 'solver.activity' && event.activity === 'tool.result' && event.data.tool === 'workspace.read' && (event.data.observation as { failure_code?: string }).failure_code === 'scope_denied');
+      expect(denied?.kind).toBe('solver.activity');
+      if (denied?.kind === 'solver.activity') expect(denied.data.observation).toMatchObject({ raw: expect.stringContaining('workspace path outside authorized material scope'), artifact_refs: [expect.objectContaining({ hash: expect.any(String) })] });
+    } finally { await env.close(); }
+  });
+  it('keeps changed authority terminal before executing a proposed tool action', async () => {
+    let calls = 0;
+    const env = await setup('t1-script-error', { async decide() {
+      calls++;
+      env.registry.revokeLease('solver', 'lease');
+      return { action: { kind: 'tool', tool: 'workspace.read', input: { path: 'payload.txt' } }, usage: { provenance: 'deterministic', input_tokens: 1, output_tokens: 1, model_calls: 0 } };
+    } });
+    try {
+      expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining('lease revoked') });
+      expect(calls).toBe(1);
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started')).toHaveLength(0);
     } finally { await env.close(); }
   });
   it('rejects semantic refutation based on tool errors, then preserves the failed mechanism as inconclusive', async () => {
@@ -74,11 +119,18 @@ describe('Solver local failure classification, authority and finite budgets', ()
     try { await env.loop.run(); expect((await env.runtime.workspace('solver').read('solve.mjs')).toString()).toBe(original); }
     finally { await env.close(); }
   });
-  it('rejects path escape through a symlink before reading outside material scope', async () => {
-    const { driver } = scripted([{ kind: 'tool', tool: 'workspace.read', input: { path: 'escape' } }]);
+  it('rejects path escape through a symlink and reports the denial without reading the target', async () => {
+    const { driver, requests } = scripted([{ kind: 'tool', tool: 'workspace.read', input: { path: 'escape' } }, request => {
+      expect(request.observation).toMatchObject({ failure_code: 'scope_denied', outcome: 'failure' });
+      return { kind: 'stop', reason: 'symlink denial observed' };
+    }]);
     const env = await setup('t1-script-error', driver);
     await symlink(process.execPath, join(env.runtime.workspace('solver').path, 'escape'));
-    try { expect((await env.loop.run()).status).toBe('blocked'); } finally { await env.close(); }
+    try {
+      expect((await env.loop.run()).status).toBe('no_route');
+      expect(requests).toHaveLength(2);
+      expect(requests[1]!.observation!.raw).toContain('workspace path outside authorized material scope');
+    } finally { await env.close(); }
   });
   it('rejects gapped retained output rather than providing an incomplete transcript as evidence', async () => {
     const input = { command: [process.execPath, '-e', "process.stdout.write('x'.repeat(100000)); process.stderr.write('ERROR_TAIL')"], max_retained_bytes: 32 };

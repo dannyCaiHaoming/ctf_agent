@@ -122,28 +122,38 @@ describe('SolverLoop interactive job and channel tool routes', () => {
   });
 
   it('rejects a channel endpoint denied by the host before opening a socket', async () => {
-    const scripted: SolverDriver = { async decide() {
-      return { action: { kind: 'tool', tool: 'channel.open', input: { host: '127.0.0.1', port: 9, timeout_ms: 500 } }, usage };
+    let calls = 0;
+    const scripted: SolverDriver = { async decide(request) {
+      calls++;
+      if (calls === 2) expect(request.observation).toMatchObject({ tool: 'channel.open', outcome: 'failure', failure_code: 'scope_denied' });
+      return { action: calls === 1
+        ? { kind: 'tool', tool: 'channel.open', input: { host: '127.0.0.1', port: 9, timeout_ms: 500 } }
+        : { kind: 'stop', reason: 'endpoint denial observed' }, usage };
     } };
     const prepared = await setup('t1-script-error', scripted, { authorizeTcpEndpoint: async () => { throw new Error('outside challenge origin'); } });
     try {
       const result = await prepared.loop.run();
-      expect(result.status).toBe('blocked');
-      expect(result.reason).toContain('scope_denied');
+      expect(result.status).toBe('no_route');
+      expect(calls).toBe(2);
       expect(prepared.state.events().some(event => event.kind === 'solver.activity' && event.activity === 'tool.result' &&
         event.data.tool === 'channel.open' && (event.data.observation as { failure_code?: string }).failure_code === 'scope_denied')).toBe(true);
     } finally { await prepared.runtime.dispose(); await prepared.close(); }
   });
 
   it('requires current owner lease when accessing a resource by id', async () => {
-    const scripted: SolverDriver = { async decide() {
-      return { action: { kind: 'tool', tool: 'job.status', input: { id: 'job_from_another_lease' } }, usage };
+    let calls = 0;
+    const scripted: SolverDriver = { async decide(request) {
+      calls++;
+      if (calls === 2) expect(request.observation).toMatchObject({ tool: 'job.status', outcome: 'failure', failure_code: 'blocked_data' });
+      return { action: calls === 1
+        ? { kind: 'tool', tool: 'job.status', input: { id: 'job_from_another_lease' } }
+        : { kind: 'stop', reason: 'resource denial observed' }, usage };
     } };
     const prepared = await setup('t1-script-error', scripted);
     try {
       const result = await prepared.loop.run();
-      expect(result.status).toBe('blocked');
-      expect(result.reason).toContain('blocked_data');
+      expect(result.status).toBe('no_route');
+      expect(calls).toBe(2);
     } finally { await prepared.runtime.dispose(); await prepared.close(); }
   });
 });
