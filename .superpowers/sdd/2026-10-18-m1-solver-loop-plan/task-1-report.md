@@ -12,3 +12,11 @@
 - No live model calls or calibration trajectories were run.
 - Existing v6 worktree changes and the refreshed plan were preserved; only task-specific files were staged for commit.
 - Commit: task implementation and report committed on the requested branch.
+
+## Review fix — legacy dispatch compatibility
+
+- Restored schema acceptance for canonical `{kind:"dispatch", experiment}` actions with no hypothesis.
+- SolverLoop validates the legacy experiment scope, artifact refs, and declared snapshot dependencies before adapting its objective/support/refutation/procedure into a compact host-bookkept proposal.
+- Added a scripted regression proving host-generated hypothesis identity and semantics, plus a negative remote-budget scope regression.
+- TDD: the legacy dispatch regression failed before normalization and passes after the fix; focused tests: 11 passed; typecheck and build passed.
+- Fix commit: follow-up review fix committed on the requested branch.

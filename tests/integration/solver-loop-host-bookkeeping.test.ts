@@ -16,6 +16,26 @@ const compact = (procedureTool = 'job.run', command = [process.execPath, 'solve.
 } as SolverAction);
 
 describe('SolverLoop host-owned dispatch bookkeeping', () => {
+  it('keeps legacy canonical dispatch without hypothesis and synthesizes one from experiment semantics', async () => {
+    const full = canonicalDispatch();
+    if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
+    const legacy = { kind: 'dispatch' as const, experiment: full.experiment } as SolverAction;
+    const { driver } = scripted([legacy, { kind: 'tool', tool: 'job.run', input: { command: [process.execPath, 'solve.mjs'] }, step_id: 'run' }, { kind: 'stop', reason: 'observed' }]);
+    const env = await setup('t1-script-error', driver);
+    try {
+      expect((await env.loop.run()).status).toBe('no_route');
+      const started = env.state.events().find((event): event is Extract<EventDelta, { kind: 'solver.activity' }> => event.kind === 'solver.activity' && event.activity === 'experiment.started')!;
+      const experiment = started.data.experiment as { plan: { id: string; hypothesis_id: string } };
+      const hypothesis = started.data.hypothesis as { id: string; claim: string; falsifier: string; expected_observation: string; minimal_experiment: string };
+      expect(hypothesis.id).toMatch(/^hypothesis_/);
+      expect(hypothesis.id).toBe(experiment.plan.hypothesis_id);
+      expect(experiment.plan.id).toMatch(/^experiment_/);
+      expect(hypothesis.claim).toBe(full.experiment.objective);
+      expect(hypothesis.minimal_experiment).toBe(full.experiment.objective);
+      expect(hypothesis.falsifier).toBe(full.experiment.expected_refutation);
+      expect(hypothesis.expected_observation).toBe(full.experiment.expected_support);
+    } finally { await env.close(); }
+  });
   it('injects matching IDs, step IDs, full refs, dependencies, and bounded budgets, then infers job.run identity', async () => {
     const refRoot = await mkdtemp(join(tmpdir(), 'host-bookkeeping-ref-'));
     const published = await new ArtifactStore(join(refRoot, 'artifacts')).publish(Buffer.from('provided material'));
@@ -52,6 +72,18 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
     const canonical = canonicalDispatch();
     if (canonical.kind !== 'dispatch' || !('hypothesis' in canonical)) throw new Error('fixture must provide canonical dispatch');
     const { driver } = scripted([{ ...canonical, experiment: { ...canonical.experiment, budget: { ...canonical.experiment.budget, remote_units: 1 } } }]);
+    const env = await setup('t1-script-error', driver);
+    try {
+      expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining('scope_denied') });
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started')).toHaveLength(0);
+    } finally { await env.close(); }
+  });
+
+  it('keeps scope checks when normalizing a hypothesis-free legacy dispatch', async () => {
+    const full = canonicalDispatch();
+    if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
+    const legacy = { kind: 'dispatch' as const, experiment: { ...full.experiment, budget: { ...full.experiment.budget, remote_units: 1 } } } as SolverAction;
+    const { driver } = scripted([legacy]);
     const env = await setup('t1-script-error', driver);
     try {
       expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining('scope_denied') });

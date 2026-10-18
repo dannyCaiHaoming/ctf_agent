@@ -49,9 +49,9 @@ const ToolActionSchema = z.discriminatedUnion('tool', [
   z.object({ kind: z.literal('tool'), tool: z.literal('channel.close'), input: ownerResourceInput, step_id: text.optional() }).strict(),
   z.object({ kind: z.literal('tool'), tool: z.literal('job.run'), input: commandInput, step_id: text.optional() }).strict()
 ]);
-const DispatchSchema = z.object({ kind: z.literal('dispatch'), hypothesis: HypothesisSchema, experiment: ExperimentSchema }).strict()
+const DispatchSchema = z.object({ kind: z.literal('dispatch'), hypothesis: HypothesisSchema.optional(), experiment: ExperimentSchema }).strict()
   .superRefine((action, context) => {
-    if (action.hypothesis.id !== action.experiment.hypothesis_id) {
+    if (action.hypothesis && action.hypothesis.id !== action.experiment.hypothesis_id) {
       context.addIssue({ code: z.ZodIssueCode.custom, path: ['experiment', 'hypothesis_id'], message: 'experiment hypothesis_id must match the declared hypothesis id' });
     }
   });
@@ -260,7 +260,7 @@ export class SolverLoop {
         usageRecorded = true; this.accountUsage(response.usage, began, maxTokens, null, response.action);
         const action = SolverActionSchema.safeParse(response.action);
         if (!action.success) throw new SolverFailure('output_parse_error', action.error.toString());
-        return this.hostBookkeep(action.data, request);
+        return await this.hostBookkeep(action.data, request);
       } catch (error) {
         if (!usageRecorded && error instanceof SolverFailure && error.usage !== undefined && !['model_transient', 'model_rate_limited'].includes(error.code)) {
           this.used.tokens -= maxTokens;
@@ -318,9 +318,25 @@ export class SolverLoop {
     this.event('experiment.started', { experiment, hypothesis: this.hypotheses.hypothesis(experiment.plan.hypothesis_id) });
   }
 
-  private hostBookkeep(action: SolverAction, request: SolverRequest): CanonicalSolverAction {
+  private async hostBookkeep(action: SolverAction, request: SolverRequest): Promise<CanonicalSolverAction> {
     if (action.kind !== 'dispatch') return action;
-    if ('experiment' in action) return action; // Preserve the deterministic canonical action path.
+    if ('experiment' in action) {
+      if (action.hypothesis) return action; // Preserve the deterministic canonical action path.
+      if (action.experiment.budget.remote_units !== 0 || action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) {
+        throw new SolverFailure('scope_denied', 'only authorized scoped tool procedures with zero remote units are supported');
+      }
+      for (const ref of action.experiment.input_refs) await this.options.artifacts.verify(ref);
+      for (const [key, value] of Object.entries(action.experiment.state_dependencies)) {
+        if (!same(this.options.challenge.snapshot[key], value)) throw new SolverFailure('output_parse_error', 'experiment snapshot mismatch');
+      }
+      const proposal = DispatchProposalSchema.parse({
+        kind: 'dispatch', claim: action.experiment.objective,
+        falsifier: action.experiment.expected_refutation, expected_observation: action.experiment.expected_support,
+        minimal_experiment: action.experiment.objective,
+        procedure: action.experiment.procedure.map(({ tool, input }) => ({ tool, input }))
+      });
+      return this.hostBookkeep(proposal, request);
+    }
     const id = randomUUID();
     const hypothesisId = `hypothesis_${id}`;
     const experimentId = `experiment_${randomUUID()}`;
