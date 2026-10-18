@@ -66,6 +66,37 @@ export const SolverActionSchema = z.union([ToolActionSchema, DispatchSchema, Dis
 export type SolverAction = z.infer<typeof SolverActionSchema>;
 type CanonicalDispatch = z.infer<typeof DispatchSchema>;
 type CanonicalSolverAction = z.infer<typeof ToolActionSchema> | CanonicalDispatch | z.infer<typeof ConcludeSchema> | z.infer<typeof CandidateSchema> | z.infer<typeof StopSchema>;
+type CompactDispatchProposal = z.infer<typeof DispatchProposalSchema>;
+
+/** Apply the same host-owned identity, ref, dependency, and budget bookkeeping used by SolverLoop. */
+export function materializeDispatchProposal(action: CompactDispatchProposal, request: SolverRequest,
+  legacyInputRefs?: ImmutableArtifactRef[]): CanonicalDispatch {
+  const id = randomUUID();
+  const hypothesisId = `hypothesis_${id}`;
+  const experimentId = `experiment_${randomUUID()}`;
+  const budget = {
+    wall_ms: Math.max(1, Math.min(request.remaining.wall_ms, 60_000)),
+    tokens: Math.max(0, Math.min(request.remaining.tokens, 4_096)),
+    remote_units: 0
+  };
+  const procedure = action.procedure.map((step, index) => ({ id: `step_${index + 1}_${randomUUID()}`, tool: step.tool, input: step.input }));
+  const dependencies = structuredClone(request.challenge.snapshot) as Record<string, unknown>;
+  const hypothesis = HypothesisSchema.parse({
+    id: hypothesisId, claim: action.claim, preconditions: [], missing_preconditions: [],
+    supporting_refs: [], contradicting_refs: [], alternative_explanations: [], falsifier: action.falsifier,
+    minimal_experiment: action.minimal_experiment, expected_observation: action.expected_observation,
+    state_dependencies: dependencies, required_capabilities: [...new Set(procedure.map(step => step.tool))],
+    route_status: 'queued', next_action: action.minimal_experiment, cost: budget, state: 'proposed'
+  });
+  const experiment = ExperimentSchema.parse({
+    id: experimentId, hypothesis_id: hypothesisId, objective: action.minimal_experiment,
+    input_refs: structuredClone(legacyInputRefs ?? request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
+    expected_support: action.expected_observation, expected_refutation: action.falsifier, budget,
+    repair_budget: 1, stop_condition: 'Replan after the admitted procedure completes or a tool failure prevents a valid observation.',
+    expected_artifacts: ['raw tool observations']
+  });
+  return { kind: 'dispatch', hypothesis, experiment };
+}
 export type SolverFailureCode = 'tool_invocation_error' | 'output_parse_error' | 'model_transient' | 'model_rate_limited' | 'blocked_data' | 'scope_denied' | 'resource_exhausted';
 const UsageSchema = z.object({ provenance: z.enum(['deterministic', 'provider_reported']), input_tokens: z.number().int().nonnegative().safe(), output_tokens: z.number().int().nonnegative().safe(), model_calls: z.number().int().nonnegative().safe() }).strict();
 export type SolverUsage = z.infer<typeof UsageSchema>;
@@ -348,31 +379,7 @@ export class SolverLoop {
       });
       return this.hostBookkeep(proposal, request, action.experiment.input_refs);
     }
-    const id = randomUUID();
-    const hypothesisId = `hypothesis_${id}`;
-    const experimentId = `experiment_${randomUUID()}`;
-    const budget = {
-      wall_ms: Math.max(1, Math.min(request.remaining.wall_ms, 60_000)),
-      tokens: Math.max(0, Math.min(request.remaining.tokens, 4_096)),
-      remote_units: 0
-    };
-    const procedure = action.procedure.map((step, index) => ({ id: `step_${index + 1}_${randomUUID()}`, tool: step.tool, input: step.input }));
-    const dependencies = structuredClone(request.challenge.snapshot) as Record<string, unknown>;
-    const hypothesis = HypothesisSchema.parse({
-      id: hypothesisId, claim: action.claim, preconditions: [], missing_preconditions: [],
-      supporting_refs: [], contradicting_refs: [], alternative_explanations: [], falsifier: action.falsifier,
-      minimal_experiment: action.minimal_experiment, expected_observation: action.expected_observation,
-      state_dependencies: dependencies, required_capabilities: [...new Set(procedure.map(step => step.tool))],
-      route_status: 'queued', next_action: action.minimal_experiment, cost: budget, state: 'proposed'
-    });
-    const experiment = ExperimentSchema.parse({
-      id: experimentId, hypothesis_id: hypothesisId, objective: action.minimal_experiment,
-      input_refs: structuredClone(legacyInputRefs ?? request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
-      expected_support: action.expected_observation, expected_refutation: action.falsifier, budget,
-      repair_budget: 1, stop_condition: 'Replan after the admitted procedure completes or a tool failure prevents a valid observation.',
-      expected_artifacts: ['raw tool observations']
-    });
-    return { kind: 'dispatch', hypothesis, experiment };
+    return materializeDispatchProposal(action, request, legacyInputRefs);
   }
 
   private async tool(action: ToolAction): Promise<void> {

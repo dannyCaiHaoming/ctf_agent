@@ -3,6 +3,7 @@ import { loadReleaseProfile } from './composition/releaseProfile.js';
 import { doctor } from './commands/doctor.js';
 import { resume } from './commands/resume.js';
 import { solve } from './commands/solve.js';
+import { parseM1ContractProbeArgs, runM1ContractProbe } from './commands/m1ContractProbe.js';
 
 function usage(): string {
   return `ctf-agent
@@ -10,6 +11,7 @@ Commands:
   resume --state-root <dir> --run <id> --authorization <host-local-policy.json>
   doctor --profile <path>
   solve --target <url|auto> [--description <text>] [--input <path>] --profile <path> [--out <dir>] [--allow-stub] [--start-local-target]
+  m1-contract-probe [--profile <path>] [--report <new-json-path>]
 `;
 }
 
@@ -31,6 +33,14 @@ async function main(): Promise<number> {
   if (!command || command === '--help' || command === 'help') {
     console.log(usage());
     return command ? 0 : 2;
+  }
+  if (command === 'm1-contract-probe') {
+    const probeArgs = parseM1ContractProbeArgs(rest);
+    if (!probeArgs) { console.error('m1-contract-probe accepts only --profile and --report'); return 2; }
+    const profile = await loadReleaseProfile(probeArgs.profilePath);
+    const report = await runM1ContractProbe(profile, { reportPath: probeArgs.reportPath });
+    console.log(JSON.stringify(report, null, 2));
+    return report.gate_passed ? 0 : 1;
   }
   const parsed = args(rest);
   if (command === 'resume') {
