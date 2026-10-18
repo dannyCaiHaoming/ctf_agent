@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ArtifactStore } from '@ctf/artifacts';
 import { ArtifactHashSchema, type EventDelta } from '@ctf/contracts';
 import { SolverActionSchema, type SolverAction } from '@ctf/supervisor';
@@ -137,5 +137,46 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
       expect(env.loop.hypotheses.experiment(requests[3]!.experiment!.plan.id).status).toBe('succeeded');
       expect(env.loop.hypotheses.hypothesis(requests[3]!.experiment!.plan.hypothesis_id).contradicting_refs).toHaveLength(0);
     } finally { await env.close(); }
+  });
+
+  it.each(['revoked authority', 'expired run budget'] as const)('keeps %s terminal before classifying an out-of-scope legacy dispatch', async invariant => {
+    const full = canonicalDispatch();
+    if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
+    const outOfScope = { kind: 'dispatch' as const, experiment: { ...full.experiment,
+      procedure: [{ id: 'unsupported-step', tool: 'shell.exec', input: {} }] } } as SolverAction;
+    const expiredAt = Date.now() + 20_000;
+    let calls = 0;
+    const env = await setup('t1-script-error', { async decide() {
+      calls++;
+      if (invariant === 'revoked authority') env.registry.revokeLease('solver', 'lease');
+      else vi.spyOn(Date, 'now').mockReturnValue(expiredAt);
+      return { action: outOfScope, usage: { provenance: 'deterministic', input_tokens: 1, output_tokens: 1, model_calls: 0 } };
+    } });
+    try {
+      const result = await env.loop.run();
+      expect(result.status).toBe(invariant === 'revoked authority' ? 'blocked' : 'resource_exhausted');
+      expect(result.reason).toContain(invariant === 'revoked authority' ? 'lease revoked' : 'wall deadline exceeded');
+      expect(calls).toBe(1);
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.result' && event.data.tool === 'solver.dispatch')).toHaveLength(0);
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'experiment.started')).toHaveLength(0);
+    } finally { vi.restoreAllMocks(); await env.close(); }
+  });
+
+  it.each(['revoked authority', 'expired run budget'] as const)('checks %s before host-bookkeeping a compact dispatch', async invariant => {
+    let calls = 0;
+    const expiredAt = Date.now() + 20_000;
+    const env = await setup('t1-script-error', { async decide() {
+      calls++;
+      if (invariant === 'revoked authority') env.registry.revokeLease('solver', 'lease');
+      else vi.spyOn(Date, 'now').mockReturnValue(expiredAt);
+      return { action: compact(), usage: { provenance: 'deterministic', input_tokens: 1, output_tokens: 1, model_calls: 0 } };
+    } });
+    try {
+      const result = await env.loop.run();
+      expect(result.status).toBe(invariant === 'revoked authority' ? 'blocked' : 'resource_exhausted');
+      expect(calls).toBe(1);
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'experiment.started')).toHaveLength(0);
+      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.result' && event.data.tool === 'solver.dispatch')).toHaveLength(0);
+    } finally { vi.restoreAllMocks(); await env.close(); }
   });
 });

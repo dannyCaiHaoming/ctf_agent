@@ -305,6 +305,7 @@ export class SolverLoop {
   }
 
   private async dispatch(action: z.infer<typeof DispatchSchema>): Promise<void> {
+    this.checkBudget(); this.checkAuthority();
     if (this.active && this.hypotheses.experiment(this.active).status === 'running') throw new SolverFailure('output_parse_error', 'running experiment cannot be replaced');
     if (this.active && this.phase !== 'strategy' && this.assessmentWindow()) return;
     // This loop currently admits local rebuildable/observation tools only. Remote/protected units belong to later tasks.
@@ -328,6 +329,7 @@ export class SolverLoop {
 
   private async hostBookkeep(action: SolverAction, request: SolverRequest, legacyInputRefs?: ImmutableArtifactRef[]): Promise<CanonicalSolverAction> {
     if (action.kind !== 'dispatch') return action;
+    this.checkBudget(); this.checkAuthority();
     if ('experiment' in action) {
       if (action.hypothesis) return action; // Preserve the deterministic canonical action path.
       if (action.experiment.budget.remote_units !== 0) throw new SolverFailure('scope_denied', 'proposed experiment requests remote units outside this run scope', 0, undefined, true);

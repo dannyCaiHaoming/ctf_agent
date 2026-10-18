@@ -46,3 +46,9 @@ Task 1/v6 edits and the refreshed plan were preserved and excluded from the Task
 The initial implementation covered tool-time policy denials but left model-proposed dispatch denials terminal. Updated both canonical `dispatch()` validation and legacy `hostBookkeep()` normalization to emit a raw, retained `solver.dispatch` denial observation and allow a follow-up decision. A denied remote-budget dispatch and a denied unsupported legacy procedure now both lead to an admitted local `workspace.read` route, which succeeds. The test confirms only the allowed tool executes and the successful alternate hypothesis has no contradicting refs. Revoked authority, exhausted run budgets, and evidence-integrity failures remain terminal.
 
 Verification for the review fix: focused SolverLoop suites, 9 files / 61 tests passed; `npm run typecheck`, `npm run build`, and `git diff --check` passed. No live model calls or calibration runs were made. The review fix is committed on the requested branch.
+
+## Review fix 2 — invariant checks before dispatch denial classification
+
+Added fresh run-budget and authority checks at the start of both `hostBookkeep()` and `dispatch()`, before they classify any dispatch as a recoverable scope denial. Regressions revoke the lease or expire the deadline while the model is returning an out-of-scope legacy dispatch; the host now terminates immediately, records no recoverable `solver.dispatch` denial, starts no experiment, and makes no follow-up model call. Matching compact-dispatch regressions verify the same pre-bookkeeping checks. Existing valid out-of-scope denials remain recoverable and the allowed alternate route regression still succeeds.
+
+Verification for review fix 2: focused SolverLoop suites, 9 files / 65 tests passed; `npm run typecheck`, `npm run build`, and `git diff --check` passed. No live model calls or calibration runs were made.
