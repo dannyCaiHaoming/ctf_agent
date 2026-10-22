@@ -9,7 +9,7 @@ function usage(): string {
 Commands:
   resume --state-root <dir> --run <id> --authorization <host-local-policy.json>
   doctor --profile <path>
-  solve --target <authorized-url> [--trajectory t1|t2] [--description <text>] [--input <path>] [--material <path> ...] --profile <opencode-release-profile> [--out <dir>] [--preset-trajectory1]
+  solve --target <authorized-url> [--trajectory t1|t2] [--description <text>] [--input <path>] [--material <path> ...] [--local-oracle-file <private-path>] --profile <opencode-release-profile> [--out <dir>] [--preset-trajectory1]
 `;
 }
 
@@ -67,7 +67,8 @@ async function main(): Promise<number> {
       allowStub: parsed['allow-stub'] === true,
       startLocalTarget: parsed['start-local-target'] === true,
       presetTrajectory1: parsed['preset-trajectory1'] === true,
-      trajectory: parsed.trajectory as 't1' | 't2' | undefined
+      trajectory: parsed.trajectory as 't1' | 't2' | undefined,
+      localOracleFile: typeof parsed['local-oracle-file'] === 'string' ? parsed['local-oracle-file'] : undefined
     });
     console.log(result.message);
     return result.code;
