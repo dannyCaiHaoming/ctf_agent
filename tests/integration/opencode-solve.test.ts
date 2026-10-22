@@ -1,9 +1,55 @@
 import { describe, expect, it } from 'vitest';
 import { openCodeFixture, successfulRepair } from './opencode-fixture.js';
-import { access, readFile } from 'node:fs/promises';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 describe('product solve through actual OpenCode', () => {
+  it('loads the versioned generic Web session method into the actual OpenCode input', async () => {
+    const fixture = await openCodeFixture([], { webBody: 'Challenge statement is supplied separately.' });
+    try {
+      const run = await fixture.run();
+      expect(run.result.outcome).not.toBe('solved');
+      expect(fixture.requests).toHaveLength(1);
+      const input = JSON.stringify(fixture.requests[0]);
+      expect(input).toContain('Web Session Diagnosis');
+      expect(input).toContain('cookie_names_sent');
+      expect(input).not.toContain('DVGA');
+      const started = (await fixture.events()).find(event => event.activity === 'started');
+      expect(started.data.challenge.method_material).toMatchObject({ id: 'web-session-diagnosis', version: 1, status: 'loaded' });
+      expect(started.data.challenge.method_material.sha256).toMatch(/^[a-f0-9]{64}$/);
+    } finally { await fixture.close(); }
+  }, 60000);
+
+  it('does not route generic Web candidates into the DVGA-only verifier', async () => {
+    const fixture = await openCodeFixture([
+      { name: 'ctf_http_request', args: { url: '$TARGET' } },
+      { name: 'ctf_candidate_register', args: { value: 'flag{fixture-only}' } }
+    ], { webBody: 'flag{fixture-only}' });
+    try {
+      const run = await fixture.run();
+      expect(run.result.outcome).not.toBe('solved');
+      const inputs = JSON.stringify(fixture.requests);
+      expect(inputs).toContain('candidate registered with HTTP evidence; no independent verifier or local oracle is configured');
+      expect(inputs).not.toContain('DVGA');
+    } finally { await fixture.close(); }
+  }, 60000);
+
+  it('keeps the configured local oracle answer and path out of OpenCode input and canonical events', async () => {
+    const fixture = await openCodeFixture([], { webBody: 'Challenge statement is supplied separately.' });
+    const oraclePath = join(fixture.root, 'private-oracle.txt');
+    const answer = 'flag{private-local-oracle-answer}';
+    try {
+      await writeFile(oraclePath, `${answer}\n`, { mode: 0o600 });
+      const run = await fixture.run(['--local-oracle-file', oraclePath]);
+      expect(run.result.outcome).not.toBe('solved');
+      expect(JSON.stringify(fixture.requests)).not.toContain(answer);
+      expect(JSON.stringify(fixture.requests)).not.toContain(oraclePath);
+      const events = JSON.stringify(await fixture.events());
+      expect(events).not.toContain(answer);
+      expect(events).not.toContain(oraclePath);
+    } finally { await fixture.close(); }
+  }, 60000);
+
   it('continues Web observations with host-owned cursors and measures context without trimming it', async () => {
     const body = Array.from({ length: 6144 }, (_, index) => String.fromCharCode(97 + index % 26)).join('');
     const fixture = await openCodeFixture([
