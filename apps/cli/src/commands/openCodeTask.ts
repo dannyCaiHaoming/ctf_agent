@@ -9,7 +9,8 @@ import type { ArtifactStore } from '@ctf/artifacts';
 import type { ToolRuntime } from '@ctf/runtime';
 import type { StateStore } from '@ctf/state';
 import { ModelDataGateway } from '@ctf/policy';
-import { HypothesisManager, experimentFingerprint, type CandidateResolverInput, type ExperimentRecord, type ResponsibilityRegistry } from '@ctf/supervisor';
+import { HypothesisManager, experimentFingerprint, type CandidateResolverInput, type CandidateResolution,
+  type CandidateResolverControl, type ExperimentRecord, type ResponsibilityRegistry } from '@ctf/supervisor';
 
 type Activity = Extract<EventDelta, { kind: 'solver.activity' }>['activity'];
 const pathInput = z.object({ path: z.string().min(1) }).strict();
@@ -20,6 +21,14 @@ const httpRequestInput = z.object({ url: z.string().url(), method: z.enum(['GET'
 const observationReadInput = z.object({ ref: z.string().regex(/^observation_[a-f0-9-]{36}$/), mode: z.enum(['continue', 'start']).default('continue'),
   max_bytes: z.number().int().positive().max(4096).default(4096) }).strict();
 const HTTP_INLINE_BODY_BYTES = 2048;
+
+export interface WebCandidateRegistration {
+  candidateId: string; value: string; valueRef: ImmutableArtifactRef; evidenceRefs: ImmutableArtifactRef[];
+  request: { url: string; method: 'GET' | 'POST'; body?: string; contentType?: string };
+  responseBodyRef: ImmutableArtifactRef; responseBody: Buffer; status: number;
+  control: CandidateResolverControl;
+  stageEvent: (stage: 'engineering' | 'verification' | 'oracle_submit', state: 'started' | 'completed' | 'failed') => void;
+}
 
 function isTextContentType(value: string): boolean {
   return /^(text\/|application\/(?:json|[^;]+\+json|xml|[^;]+\+xml|javascript))/i.test(value);
@@ -58,6 +67,8 @@ export class OpenCodeTask {
   private accepted = false;
   private identity: ReturnType<ResponsibilityRegistry['binding']>;
   private candidate?: { value_ref: ImmutableArtifactRef; evidence_refs: ImmutableArtifactRef[] };
+  private lastHttp?: { request: WebCandidateRegistration['request']; responseBodyRef: ImmutableArtifactRef;
+    responseBody: Buffer; status: number; bodyRef: ImmutableArtifactRef; wrapperRef: ImmutableArtifactRef };
   private hypotheses?: HypothesisManager;
   private proposal?: z.infer<typeof proposalInput> & { id: string; receipt_id: string };
   private semanticExperiment?: string;
@@ -69,6 +80,7 @@ export class OpenCodeTask {
     sessionID: string; budget: Budget; deadline: string; controller: AbortController; secrets: string[]; trajectory?: 't1' | 't2';
     httpSessionID?: string;
     resolveCandidate: (request: CandidateResolverInput) => Promise<import('@ctf/supervisor').CandidateResolution>;
+    resolveWebCandidate?: (request: WebCandidateRegistration) => Promise<CandidateResolution>;
   }) {
     this.identity = input.registry.binding(input.sessionID);
     if (input.trajectory === 't2') this.hypotheses = new HypothesisManager({
@@ -227,11 +239,15 @@ export class OpenCodeTask {
       this.checkModelData(args);
       this.event('tool.started', { tool: name, input: args, receipt_id: receiptId, preset });
       if (name === 'job.run') return await this.runJob(commandInput.parse(args), receiptId, preset);
-      if (name === 'candidate.register') return await this.registerCandidate(z.object({ value: z.string().min(1) }).strict().parse(args).value);
+      if (name === 'candidate.register') {
+        const value = z.object({ value: z.string().min(1) }).strict().parse(args).value;
+        return this.input.httpSessionID ? await this.registerWebCandidate(value) : await this.registerCandidate(value);
+      }
       const workspace = this.input.runtime.workspace(this.binding.task_id);
       let raw: string;
       let artifactRefs: ImmutableArtifactRef[] = [];
       let advanceObservation: { ref: string; nextCursor: number } | undefined;
+      let completedHttp: { request: WebCandidateRegistration['request']; responseBody: Buffer; status: number; bodyRef: ImmutableArtifactRef } | undefined;
       if (name === 'hypothesis.propose' && this.hypotheses) {
         const input = proposalInput.parse(args);
         input.command = await this.normalizedCommand(input.command);
@@ -281,6 +297,7 @@ export class OpenCodeTask {
         const after = await this.publish(await workspace.read(input.path));
         raw = JSON.stringify({ path: input.path, before, after });
       } else if (name === 'http.request' && this.input.httpSessionID) {
+        this.lastHttp = undefined;
         const input = httpRequestInput.parse(args);
         const method = input.method ?? 'GET';
         const response = await this.input.runtime.httpRequest(this.input.httpSessionID, input.url, {
@@ -288,6 +305,9 @@ export class OpenCodeTask {
           ...(input.content_type ? { headers: { 'content-type': input.content_type } } : {})
         }, 65536);
         const bodyRef = ImmutableArtifactRefSchema.parse(response.artifact);
+        completedHttp = { request: { url: new URL(input.url).toString(), method,
+          ...(input.body === undefined ? {} : { body: input.body }), ...(input.content_type ? { contentType: input.content_type } : {}) },
+          responseBody: Buffer.from(response.body), status: response.status, bodyRef };
         this.input.state.addCanonicalArtifact(bodyRef);
         artifactRefs = [bodyRef];
         const contentType = response.contentType ?? 'application/octet-stream';
@@ -333,6 +353,7 @@ export class OpenCodeTask {
       } else throw new Error('scope_denied: tool is not exposed');
       this.checkModelData(raw);
       const ref = await this.publish(Buffer.from(raw)); this.assertCurrent();
+      if (name === 'http.request' && completedHttp) this.lastHttp = { ...completedHttp, responseBodyRef: completedHttp.bodyRef, wrapperRef: ref };
       const observation = { tool: name, raw, outcome: 'success', failure_code: null, artifact_refs: [...artifactRefs, ref], complete: true };
       this.event('tool.result', { tool: name, receipt_id: receiptId, observation });
       if (advanceObservation) this.observations.get(advanceObservation.ref)!.nextCursor = advanceObservation.nextCursor;
@@ -443,6 +464,34 @@ export class OpenCodeTask {
     this.event('candidate', { status: resolved.status, authoritative: resolved.authoritative, generation: 1,
       candidate_id: candidateId, candidate: this.candidate, resolution: resolved });
     return { status: resolved.status, authoritative: resolved.authoritative, completed: resolved.completed, detail: resolved.detail };
+  }
+  private async registerWebCandidate(value: string) {
+    const response = this.lastHttp;
+    if (!response) throw new Error('Web candidate requires a complete successful HTTP response from this run');
+    const candidateBytes = Buffer.from(value, 'utf8');
+    if (!response.responseBody.includes(candidateBytes)) throw new Error('candidate bytes do not occur in the complete HTTP response body');
+    const valueRef = await this.publish(candidateBytes); this.assertCurrent();
+    const candidateId = `candidate_${randomUUID()}`;
+    const evidenceRefs = [response.bodyRef, response.wrapperRef];
+    this.candidate = { value_ref: valueRef, evidence_refs: evidenceRefs };
+    if (!this.input.resolveWebCandidate) {
+      const resolution: CandidateResolution = { status: 'inconclusive', authoritative: false,
+        detail: 'candidate is bound to HTTP evidence, but no local oracle was configured' };
+      this.event('candidate', { status: 'candidate_only', authoritative: false, generation: 1,
+        candidate_id: candidateId, candidate: this.candidate, resolution });
+      return { status: 'candidate_only', authoritative: false, completed: false, detail: resolution.detail };
+    }
+    const resolved = await this.input.resolveWebCandidate({ candidateId, value, valueRef, evidenceRefs,
+      request: response.request, responseBodyRef: response.responseBodyRef, responseBody: response.responseBody,
+      status: response.status, control: { signal: this.input.controller.signal, deadline: this.input.deadline,
+        remaining: () => this.remaining(), admit: stage => { this.admit(stage === 'verification_replay'); return this.remaining(); } },
+      stageEvent: (stage, state) => this.event('candidate.stage', { candidate_id: candidateId, stage, state }) });
+    this.assertCurrent();
+    this.accepted = resolved.authoritative && resolved.status === 'accepted' && resolved.completed === true;
+    this.event('candidate', { status: resolved.status, authoritative: resolved.authoritative, generation: 1,
+      candidate_id: candidateId, candidate: this.candidate, resolution: resolved });
+    return { status: resolved.status, authoritative: resolved.authoritative, completed: resolved.completed,
+      detail: resolved.detail, verification: resolved.verification };
   }
   finish(error?: unknown) {
     const exhausted = this.input.controller.signal.aborted || /resource_exhausted/.test(String(error));

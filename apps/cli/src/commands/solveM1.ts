@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { access, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ArtifactStore } from '@ctf/artifacts';
 import { ImmutableArtifactRefSchema, type ChallengeId, type LeaseId, type RunId, type SessionId, type TaskId } from '@ctf/contracts';
@@ -12,12 +12,13 @@ import { StateStore } from '@ctf/state';
 import type { ReleaseProfile } from '../composition/releaseProfile.js';
 import { managedToolId } from '../../../opencode-plugin/src/index.js';
 import { createLocalJobCandidateResolver } from './localJobCandidateResolver.js';
+import { createLocalHttpCandidateResolver } from './localHttpCandidateResolver.js';
 import { OpenCodeTask } from './openCodeTask.js';
 
 export interface SolveM1Options {
   target: string; description?: string; input?: string; materials?: string[]; profile: ReleaseProfile; out?: string;
   allowStub?: boolean; startLocalTarget?: boolean; presetTrajectory1?: boolean;
-  trajectory?: 't1' | 't2';
+  trajectory?: 't1' | 't2'; localOracleFile?: string;
 }
 
 const managedTools = ['workspace.list', 'workspace.read', 'workspace.search', 'workspace.patch', 'job.run', 'candidate.register'];
@@ -31,6 +32,28 @@ function authorizedTargetOrigin(target: string): string {
   return url.origin;
 }
 
+async function expandMaterial(path: string): Promise<Array<{ path: string; name: string }>> {
+  const root = await realpath(resolve(path));
+  const rootStat = await stat(root);
+  if (!rootStat.isDirectory()) return [{ path: root, name: basename(root) }];
+  const files: Array<{ path: string; name: string }> = [];
+  const walk = async (directory: string): Promise<void> => {
+    const entries = await readdir(directory, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) throw new Error('blocked_configuration: hidden directory material is not allowed');
+      const fullPath = join(directory, entry.name);
+      if (entry.isSymbolicLink()) throw new Error('blocked_configuration: symbolic links are not allowed in directory material');
+      if (entry.isDirectory()) await walk(fullPath);
+      else if (entry.isFile()) files.push({ path: fullPath, name: relative(root, fullPath).split(sep).join('/') });
+      else throw new Error('blocked_configuration: non-file directory material is not allowed');
+    }
+  };
+  await walk(root);
+  if (files.length === 0) throw new Error('blocked_configuration: directory material contains no files');
+  return files;
+}
+
 export async function solveM1(options: SolveM1Options): Promise<{ code: number; message: string }> {
   if (!options.profile.opencode) throw new Error('blocked_configuration: solve now requires opencode.configPath; direct provider/JSON-action solve is retired');
   if (options.allowStub) throw new Error('blocked_configuration: --allow-stub is retired; deterministic providers must run through OpenCode');
@@ -40,9 +63,10 @@ export async function solveM1(options: SolveM1Options): Promise<{ code: number; 
   if (trajectory !== undefined && !['t1', 't2'].includes(trajectory)) throw new Error('blocked_configuration: only local trajectories t1 and t2 are supported');
   if (trajectory === 't2' && options.presetTrajectory1) throw new Error('blocked_configuration: trajectory 1 preset cannot be used for trajectory 2');
   const targetOrigin = web ? authorizedTargetOrigin(options.target) : undefined;
-  const toolsForTask = web ? ['workspace.list', 'workspace.read', 'workspace.search', 'http.request', 'observation.read']
+  const toolsForTask = web ? ['workspace.list', 'workspace.read', 'workspace.search', 'http.request', 'observation.read', 'candidate.register']
     : trajectory === 't2' ? [...managedTools, 'hypothesis.propose', 'hypothesis.conclude'] : managedTools;
-  const description = options.description ?? (web ? `Explore the authorized Web challenge at ${options.target}. Use only same-origin HTTP requests, inspect evidence selectively, and report what you found without claiming a verified solve.` : trajectory === 't1'
+  if (options.localOracleFile && !web) throw new Error('blocked_configuration: --local-oracle-file is only supported for a local Web solve');
+  const description = options.description ?? (web ? `Solve the authorized Web challenge at ${options.target} using only its original statement, public attachments, and same-origin HTTP requests. Register a candidate only when its exact bytes appear in an actual HTTP response; do not claim solved without authoritative confirmation.` : trajectory === 't1'
     ? 'Repair the supplied local Node script and run it successfully. Register the result produced by the script.'
     : 'Investigate the supplied local parser and payload. Test a falsifiable mechanism premise, retain the actual evidence, and pursue another route if the premise is refuted. Register a result only from successful execution.');
   const loaded = await loadOpenCodeConfig(options.profile.opencode.configPath);
@@ -56,6 +80,21 @@ export async function solveM1(options: SolveM1Options): Promise<{ code: number; 
   const timer = setTimeout(() => controller.abort(new Error('resource_exhausted: wall clock deadline')), options.profile.budget.wallClockMs);
   const out = resolve(options.out ?? join('runs', runId));
   await mkdir(out, { recursive: true });
+  let localOracleFlag: string | undefined;
+  let localOraclePath: string | undefined;
+  if (options.localOracleFile) {
+    try {
+      localOraclePath = await realpath(resolve(options.localOracleFile));
+      const permissions = (await stat(localOraclePath)).mode & 0o777;
+      if ((permissions & 0o077) !== 0 || localOraclePath === out || localOraclePath.startsWith(out + sep)) {
+        throw new Error('private oracle boundary rejected');
+      }
+      localOracleFlag = (await readFile(localOraclePath, 'utf8')).replace(/\r?\n$/, '');
+      if (!localOracleFlag || Buffer.byteLength(localOracleFlag) > 4096 || localOracleFlag.trim() !== localOracleFlag) {
+        throw new Error('private oracle content rejected');
+      }
+    } catch { throw new Error('blocked_configuration: local oracle input is unavailable or not private'); }
+  }
   const state = new StateStore(join(out, 'state'), runId);
   const artifacts = new ArtifactStore(join(out, 'artifacts-store'));
   const runtime = new ToolRuntime(artifacts, join(out, 'workspaces'), runId, challengeId, targetOrigin);
@@ -68,14 +107,22 @@ export async function solveM1(options: SolveM1Options): Promise<{ code: number; 
   let sessionID: SessionId | undefined;
   try {
     const materialRefs = []; const workspaceFiles: string[] = [];
-    const sources = [...(options.input ? [{ path: options.input, name: 'challenge-input.bin' }] : []),
-      ...(options.materials ?? []).map(path => ({ path, name: basename(path) }))];
+    const materialFiles = web
+      ? (await Promise.all((options.materials ?? []).map(expandMaterial))).flat()
+      : (options.materials ?? []).map(path => ({ path, name: basename(path) }));
+    const sources = [...(options.input ? [{ path: await realpath(resolve(options.input)), name: 'challenge-input.bin' }] : []),
+      ...materialFiles];
     for (const source of sources) {
-      if (workspaceFiles.includes(source.name) || source.name.startsWith('.')) throw new Error('invalid or duplicate material filename');
+      if (workspaceFiles.includes(source.name) || source.name.split('/').some(part => !part || part.startsWith('.') || part === '..')) throw new Error('invalid or duplicate material filename');
       if (trajectory === 't2' && /^readme(?:\.|$)/i.test(source.name)) throw new Error('blocked_configuration: fixture author README is not a challenge material');
-      const bytes = await readFile(resolve(source.path));
+      const sourcePath = await realpath(resolve(source.path));
+      if (sourcePath === localOraclePath) throw new Error('blocked_configuration: private oracle input cannot be challenge material');
+      const bytes = await readFile(sourcePath);
       if (loaded.secrets.some(secret => secret && bytes.includes(Buffer.from(secret)))) throw new Error('control secret blocked from materials');
-      await writeFile(join(runtime.workspace(taskId).path, source.name), bytes, { flag: 'wx' });
+      const workspacePath = runtime.workspace(taskId).path;
+      const materialPath = join(workspacePath, source.name);
+      await mkdir(dirname(materialPath), { recursive: true });
+      await writeFile(materialPath, bytes, { flag: 'wx' });
       const ref = ImmutableArtifactRefSchema.parse(await artifacts.publish(bytes));
       state.addCanonicalArtifact(ref); materialRefs.push(ref); workspaceFiles.push(source.name);
     }
@@ -125,7 +172,10 @@ export async function solveM1(options: SolveM1Options): Promise<{ code: number; 
         ? async () => { throw new Error('authoritative Web challenge oracle is unavailable'); }
         : createLocalJobCandidateResolver({
         state, artifacts, runtime, registry, owner: { taskId, sessionId: sessionID, leaseId }, challengeId, runId, deadline,
-        flag: trajectory === 't1' ? 'flag{local_repair}' : 'flag{changed_route}' }) });
+        flag: trajectory === 't1' ? 'flag{local_repair}' : 'flag{changed_route}' }),
+      ...(web && localOracleFlag ? { resolveWebCandidate: createLocalHttpCandidateResolver({
+        state, artifacts, runtime, registry, owner: { taskId, sessionId: sessionID, leaseId }, challengeId, runId, deadline,
+        targetOrigin: targetOrigin!, flag: localOracleFlag }) } : {}) });
     task.event('started', { engine: 'opencode', engine_version: engine.version, binding,
       budget: options.profile.budget,
       challenge: { description, trajectory: trajectory ?? null, ...(web ? { target_origin: targetOrigin } : {}),

@@ -2,6 +2,8 @@
 
 通用 CTF 解题 Agent 项目的设计与计划文档。**开工先读 spec、roadmap 和当前里程碑 plan**；历史不作为待办。
 
+**最近完成的主线：** [M1 自主首题](plans/2026-10-20-m1-autonomous-first-challenge-plan.md) 已记录 MFW b2 获本地权威 oracle 接受。该结果只证明这一题的一次成功；不代表泛化能力，也不自动启动 M2 或新模型批次。旧 M1／M1B 轨迹继续冻结。
+
 ## 活文档与里程碑记录
 
 | 文档 | 作用 |
@@ -9,10 +11,12 @@
 | [`specs/2026-10-14-general-ctf-agent-system-design.md`](specs/2026-10-14-general-ctf-agent-system-design.md) | **权威设计 spec**：系统意图、架构、平台契约、状态与恢复、验证门槛。一切以它为准。 |
 | [`plans/2026-10-16-ctf-agent-mvp-roadmap.md`](plans/2026-10-16-ctf-agent-mvp-roadmap.md) | **当前路线图**：把设计切成 M0→M5+ 的 MVP 里程碑，每个里程碑一份可验收产物。 |
 | [`plans/2026-10-17-m0-host-foundation-plan.md`](plans/2026-10-17-m0-host-foundation-plan.md) | **M0 detailed plan — COMPLETE (2026-10-17)**：任务与验收均为可勾选候选框；T9b 后移 M2。 |
-| [`plans/2026-10-18-m1-solver-loop-plan.md`](plans/2026-10-18-m1-solver-loop-plan.md) | **M1 COMPLETE（2026-10-19，仅轨迹①）**：OpenCode 独立验收 3/3，既有交付截至 `baed7fa` 已 push；新增偏移实现归档清理见 plan 文末。轨迹②–⑥属 M1b，进度见下一行。 |
-| [`plans/2026-10-19-m1b-trajectory-2-plan.md`](plans/2026-10-19-m1b-trajectory-2-plan.md) | **M1b 轨迹② — COMPLETE（2026-10-20）**：百炼 DeepSeek v4 Flash 正式验收 3/3。 |
-| [`plans/2026-10-20-m1b-trajectories-3-6-plan.md`](plans/2026-10-20-m1b-trajectories-3-6-plan.md) | **当前主线 — M1B §0.3**：host 管 cursor + 上下文测量，尚未实施；本地 HTTP 已接入但求解验证未闭环。⑤⑥③④暂停；§1–8 为历史资料。 |
-| [`plans/2026-10-19-m1b-trajectory-2-plan.md`](plans/2026-10-19-m1b-trajectory-2-plan.md) | **M1b 轨迹②完成**：T2-A/B 确定性集成完成；T2-C 百炼 DeepSeek v4 Flash 正式验收 3/3；其余轨迹的历史记录与暂停状态见 M1B §0。 |
+| [`plans/2026-10-18-m1-solver-loop-plan.md`](plans/2026-10-18-m1-solver-loop-plan.md) | **冻结／历史 M1 COMPLETE（仅轨迹①）**：OpenCode 独立验收 3/3，既有交付截至 `baed7fa` 已 push；新增偏移实现归档清理见 plan 文末。轨迹②–⑥属 M1b，进度见下一行。 |
+| [`plans/2026-10-19-m1b-trajectory-2-plan.md`](plans/2026-10-19-m1b-trajectory-2-plan.md) | **冻结／历史 M1b 轨迹② COMPLETE**：百炼 DeepSeek v4 Flash 正式验收 3/3。 |
+| [`plans/2026-10-20-m1-autonomous-first-challenge-plan.md`](plans/2026-10-20-m1-autonomous-first-challenge-plan.md) | **已完成并留档**：MFW 选题部署、产品接入、oracle 闭环、一次真实自主运行和结果记录；另记录 host-first 开发与 Docker 打包顺序。 |
+| [`plans/2026-10-20-m1b-trajectories-3-6-plan.md`](plans/2026-10-20-m1b-trajectories-3-6-plan.md) | **冻结历史**：保留 DVGA 与轨迹资料；原 §0.5 已被独立主线取代，不再是当前清单。 |
+
+开发采用 **host-first → Docker 验证**：先在隔离工作区记录并使用主机开发依赖、命令和外部配置，便于迭代调试；产品流程跑通后，再封装实际需要的工具依赖并验证 Docker 内路径。当前 solver 镜像只有启动与靶场网络冒烟证据，尚无容器内完整求解证据。后续模型批次须单独获 token 预算授权；M2／TSecBench 未启动，变更与提交仍按用户授权执行。自主首题、Docker 整题运行与 API 全流程属于不同证据。
 
 ## 目录约定
 
