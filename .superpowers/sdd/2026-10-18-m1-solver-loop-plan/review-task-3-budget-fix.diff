@@ -1,0 +1,67 @@
+diff --git a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-3-report.md b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-3-report.md
+index e9ba6c4..a0999d6 100644
+--- a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-3-report.md
++++ b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-3-report.md
+@@ -31,3 +31,9 @@ The compact dispatch materializer is now shared by `SolverLoop` and the probe. T
+ - No live provider calls were made. This implementation turn intentionally stops before the controller's reviewed first batch, which is capped at four calls.
+ 
+ The deterministic fake-driver tests confirm four calls for four fixtures, case-level usage recording, parser/materializer rejection behavior, CLI flag parsing, and JSON report persistence. They are not real-model calibration or model-acceptance evidence.
++
++## Follow-up safety cap
++
++Before the live batch, each fixed request's remaining token allowance and the driver's `maxTokens` control were capped at 4,096. The fake-driver test asserts four one-shot calls with exactly 4,096 admitted tokens each, for a batch ceiling of 16,384 admitted output tokens. No live provider calls were made.
++
++Follow-up verification: focused probe tests — 3 passed; typecheck, build, and diff-check passed.
+diff --git a/apps/cli/src/commands/m1ContractProbe.ts b/apps/cli/src/commands/m1ContractProbe.ts
+index 93b47ca..7cff499 100644
+--- a/apps/cli/src/commands/m1ContractProbe.ts
++++ b/apps/cli/src/commands/m1ContractProbe.ts
+@@ -17,7 +17,7 @@ const baseRequest = (): SolverRequest => ({
+   challenge: { ready: true, description: 'One-action contract probe for an authorized local CTF fixture.',
+     material_refs: [materialRef], workspace_files: ['solve.mjs'], snapshot: { generation: 1, target: 'http://127.0.0.1:8787', profileId: 'm1-contract-probe' } },
+   experiment: null, observation: null, strategy_reason: null,
+-  remaining: { wall_ms: 30_000, steps: 1, tools: 1, tokens: 16_000 }
++  remaining: { wall_ms: 30_000, steps: 1, tools: 1, tokens: 4_096 }
+ });
+ const activeJobRunRequest = (): SolverRequest => {
+   const request = baseRequest();
+@@ -130,7 +130,8 @@ export async function runM1ContractProbe(profile: ReleaseProfile, options: { rep
+   for (const fixture of M1_CONTRACT_FIXTURES) {
+     let usage: M1ContractCaseResult['provider_usage'] = null;
+     try {
+-      const response = await driver.decide(fixture.request, { signal: new AbortController().signal, maxTokens: fixture.request.remaining.tokens });
++      const response = await driver.decide(fixture.request, { signal: new AbortController().signal,
++        maxTokens: Math.min(fixture.request.remaining.tokens, 4_096) });
+       usage = response.usage;
+       const parsed = SolverActionSchema.safeParse(response.action);
+       if (!parsed.success) {
+diff --git a/tests/contract/m1-contract-probe.test.ts b/tests/contract/m1-contract-probe.test.ts
+index c97fe28..e6fa7af 100644
+--- a/tests/contract/m1-contract-probe.test.ts
++++ b/tests/contract/m1-contract-probe.test.ts
+@@ -28,12 +28,14 @@ const actions: SolverAction[] = [
+   dispatch
+ ];
+ 
+-function fakeDriver(responses = actions): SolverDriver & { requests: number } {
++function fakeDriver(responses = actions): SolverDriver & { requests: number; maxTokens: number[] } {
+   let index = 0;
+   return {
+     requests: 0,
+-    async decide() {
++    maxTokens: [],
++    async decide(_request, control) {
+       this.requests++;
++      this.maxTokens.push(control.maxTokens);
+       const action = responses[index++];
+       if (!action) throw new Error('fake driver exhausted');
+       return { action, usage: { provenance: 'provider_reported', input_tokens: 11, output_tokens: 7, model_calls: 1 } };
+@@ -47,6 +49,8 @@ describe('M1 offline action-contract probe', () => {
+     const report = await runM1ContractProbe(profile, { driver });
+     expect(M1_CONTRACT_FIXTURES).toHaveLength(4);
+     expect(driver.requests).toBe(4);
++    expect(driver.maxTokens).toEqual([4096, 4096, 4096, 4096]);
++    expect(M1_CONTRACT_FIXTURES.every(fixture => fixture.request.remaining.tokens <= 4096)).toBe(true);
+     expect(report).toMatchObject({ attempt_count: 4, valid_count: 4, valid_rate: 1, gate_passed: true,
+       prompt_template_version: 'solver-action-json/v6', tool_manifest_version: 'm1-tools/v2' });
+     expect(report.cases.map(item => item.provider_usage?.model_calls)).toEqual([1, 1, 1, 1]);

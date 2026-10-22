@@ -1,0 +1,80 @@
+diff --git a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-1-report.md b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-1-report.md
+index 436ad26..a142f30 100644
+--- a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-1-report.md
++++ b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-1-report.md
+@@ -20,3 +20,10 @@
+ - Added a scripted regression proving host-generated hypothesis identity and semantics, plus a negative remote-budget scope regression.
+ - TDD: the legacy dispatch regression failed before normalization and passes after the fix; focused tests: 11 passed; typecheck and build passed.
+ - Fix commit: follow-up review fix committed on the requested branch.
++
++## Review fix — preserve legacy input refs
++
++- Hypothesis-free canonical dispatch normalization now carries through the original, verified `experiment.input_refs`; compact proposals continue to resolve refs from host-supplied challenge materials.
++- Added a regression with a valid artifact ref distinct from `challenge.material_refs` and verified the normalized experiment retains it.
++- TDD: the regression first failed because normalized refs were empty; focused tests: 11 passed; typecheck and build passed.
++- Fix commit: legacy artifact refs preserved and committed on the requested branch.
+diff --git a/packages/supervisor/src/solver-loop.ts b/packages/supervisor/src/solver-loop.ts
+index 9fddaf3..a2a17fb 100644
+--- a/packages/supervisor/src/solver-loop.ts
++++ b/packages/supervisor/src/solver-loop.ts
+@@ -318,7 +318,7 @@ export class SolverLoop {
+     this.event('experiment.started', { experiment, hypothesis: this.hypotheses.hypothesis(experiment.plan.hypothesis_id) });
+   }
+ 
+-  private async hostBookkeep(action: SolverAction, request: SolverRequest): Promise<CanonicalSolverAction> {
++  private async hostBookkeep(action: SolverAction, request: SolverRequest, legacyInputRefs?: ImmutableArtifactRef[]): Promise<CanonicalSolverAction> {
+     if (action.kind !== 'dispatch') return action;
+     if ('experiment' in action) {
+       if (action.hypothesis) return action; // Preserve the deterministic canonical action path.
+@@ -335,7 +335,7 @@ export class SolverLoop {
+         minimal_experiment: action.experiment.objective,
+         procedure: action.experiment.procedure.map(({ tool, input }) => ({ tool, input }))
+       });
+-      return this.hostBookkeep(proposal, request);
++      return this.hostBookkeep(proposal, request, action.experiment.input_refs);
+     }
+     const id = randomUUID();
+     const hypothesisId = `hypothesis_${id}`;
+@@ -356,7 +356,7 @@ export class SolverLoop {
+     });
+     const experiment = ExperimentSchema.parse({
+       id: experimentId, hypothesis_id: hypothesisId, objective: action.minimal_experiment,
+-      input_refs: structuredClone(request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
++      input_refs: structuredClone(legacyInputRefs ?? request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
+       expected_support: action.expected_observation, expected_refutation: action.falsifier, budget,
+       repair_budget: 1, stop_condition: 'Replan after the admitted procedure completes or a tool failure prevents a valid observation.',
+       expected_artifacts: ['raw tool observations']
+diff --git a/tests/integration/solver-loop-host-bookkeeping.test.ts b/tests/integration/solver-loop-host-bookkeeping.test.ts
+index 5b0a3b9..0e15c64 100644
+--- a/tests/integration/solver-loop-host-bookkeeping.test.ts
++++ b/tests/integration/solver-loop-host-bookkeeping.test.ts
+@@ -19,22 +19,26 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
+   it('keeps legacy canonical dispatch without hypothesis and synthesizes one from experiment semantics', async () => {
+     const full = canonicalDispatch();
+     if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
+-    const legacy = { kind: 'dispatch' as const, experiment: full.experiment } as SolverAction;
++    const refRoot = await mkdtemp(join(tmpdir(), 'legacy-dispatch-ref-'));
++    const published = await new ArtifactStore(join(refRoot, 'artifacts')).publish(Buffer.from('legacy supplied input'));
++    const ref = { ...published, hash: ArtifactHashSchema.parse(published.hash) };
++    const legacy = { kind: 'dispatch' as const, experiment: { ...full.experiment, input_refs: [ref] } } as SolverAction;
+     const { driver } = scripted([legacy, { kind: 'tool', tool: 'job.run', input: { command: [process.execPath, 'solve.mjs'] }, step_id: 'run' }, { kind: 'stop', reason: 'observed' }]);
+     const env = await setup('t1-script-error', driver);
+     try {
+       expect((await env.loop.run()).status).toBe('no_route');
+       const started = env.state.events().find((event): event is Extract<EventDelta, { kind: 'solver.activity' }> => event.kind === 'solver.activity' && event.activity === 'experiment.started')!;
+-      const experiment = started.data.experiment as { plan: { id: string; hypothesis_id: string } };
++      const experiment = started.data.experiment as { plan: { id: string; hypothesis_id: string; input_refs: unknown[] } };
+       const hypothesis = started.data.hypothesis as { id: string; claim: string; falsifier: string; expected_observation: string; minimal_experiment: string };
+       expect(hypothesis.id).toMatch(/^hypothesis_/);
+       expect(hypothesis.id).toBe(experiment.plan.hypothesis_id);
+       expect(experiment.plan.id).toMatch(/^experiment_/);
++      expect(experiment.plan.input_refs).toEqual([ref]);
+       expect(hypothesis.claim).toBe(full.experiment.objective);
+       expect(hypothesis.minimal_experiment).toBe(full.experiment.objective);
+       expect(hypothesis.falsifier).toBe(full.experiment.expected_refutation);
+       expect(hypothesis.expected_observation).toBe(full.experiment.expected_support);
+-    } finally { await env.close(); }
++    } finally { await env.close(); await rm(refRoot, { recursive: true, force: true }); }
+   });
+   it('injects matching IDs, step IDs, full refs, dependencies, and bounded budgets, then infers job.run identity', async () => {
+     const refRoot = await mkdtemp(join(tmpdir(), 'host-bookkeeping-ref-'));

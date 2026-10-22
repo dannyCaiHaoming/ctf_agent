@@ -1,0 +1,25 @@
+# M1 Plan execution ledger
+
+- Plan: `docs/superpowers/plans/2026-10-18-m1-solver-loop-plan.md`
+- Base: `a4d6a54ae275f3e3daf06e3c3b98553644bdf457` plus the preserved pre-existing v6 working-tree diff.
+- Worktree: `/Users/caihaoming/.codex/worktrees/m1-host-contract/pentest-agent`, branch `codex/m1-host-contract`.
+- Ruling: keep the pre-existing v6/material-staging changes as the task baseline in this isolated worktree — they are explicitly recorded as current work in the refreshed plan and needed by trajectory 1; preserve the user's original checkout byte-for-byte.
+- Ruling: do not run a complete calibration trajectory until the offline contract probe meets the plan's threshold — full model runs would violate the refreshed stop gate.
+- Task 1 (host-owned action bookkeeping): pending.
+- Task 2 (scope_denied/blocked_data observation feedback): pending.
+- Task 3 (offline contract probe): pending.
+- Ruling: cap the first live contract-probe batch at four provider calls (one per historical failure state), with no automatic retry — this is the smallest batch that covers all four regressions and respects the user's live-call cost preference; a failed gate would require explicit follow-up authorization/cap before another batch.
+- Task 1 review: request changes — P2 compatibility: optional canonical hypothesis dispatches are rejected. Fix round 1 pending; preserve existing canonical actions by host-injecting a missing hypothesis or another compatible normalization.
+- Task 1 fix round 1: implementer committed `cf0187f fix: preserve hypothesis-free scripted dispatch`; scoped re-review pending.
+- Task 1 scoped re-review: original P2 addressed; new P2 finding — legacy canonical `experiment.input_refs` were verified but not preserved during host normalization. Fix round 2 pending.
+- Task 1: complete (commits `a4d6a54..3ae431e`, scoped re-reviews clean after fix round 2). Legacy hypothesis-free scripted dispatch is preserved and host-bookkept; verified legacy input_refs are retained.
+- Task 2: in progress.
+- Task 2 implementation committed as `f5c33ec fix: feed policy denials back to solver`; focused/full tests, typecheck/build/diff-check reported green. Task review pending.
+- Task 2 review: spec FAIL — proposed dispatch with unsupported/remote tool scope still terminates instead of producing an observation and allowing an allowed alternate route. Fix round 1 pending.
+- Task 2 fix round 1 scoped re-review: dispatch denial recovery addressed; new P2 finding — recoverable unsupported dispatch may mask expired budget or revoked authority because those guards run after scope classification. Fix round 2 pending.
+- Task 2 fix round 2: `dafcce2`; scoped re-review confirms budget and authority guards precede denial recovery for compact and legacy dispatches, with no new finding.
+- Task 2: complete (commits `3ae431e..dafcce2`, review clean after fix round 2).
+- Task 3: in progress; implementation only, live probe batch follows independent review, maximum four provider calls.
+- Task 3 implementation review: PASS. Before the first live batch, add an explicit per-case token cap so the four requests have a measurable maximum cost; do not let the fixture's 16,000-token allowance become the implicit probe budget.
+- Ruling: the first probe invocation used a 4,096 total-token admission cap (16,384 batch) and deterministic offline replay proves all four requests failed the driver's prompt-fit preflight before transport; zero provider requests were sent and no usage was incurred. Preserve the exact four-case/no-retry rule, correct the per-case total admission to 6,144 (24,576 batch), and keep provider output bounded by the driver's reserved prompt cost. Do not auto-expand further if any request still fails preflight.
+- Task 3 live probe batch: four responses received, 2/4 valid (50%), gate failed. Case 2 (`job.run` without model-authored `step_id`) and case 4 (host ID/ref/budget materialization) passed; cases 1 (workspace path contract) and 3 (expected compact dispatch, model returned a tool action) failed. Observed usage: 4,323 input + 3,858 output = 8,181 provider-reported tokens. No full trajectory or retry was run. Per the plan, stop further provider requests and review the failed cases before another batch; the current report omits the exact tool/path category for the failed actions. Redacted tool/path instrumentation is now implemented for a future authorized batch.

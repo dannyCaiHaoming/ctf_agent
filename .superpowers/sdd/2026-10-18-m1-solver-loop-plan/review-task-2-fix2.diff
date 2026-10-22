@@ -1,0 +1,93 @@
+diff --git a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-2-report.md b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-2-report.md
+index 075427e..cc33d95 100644
+--- a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-2-report.md
++++ b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-2-report.md
+@@ -46,3 +46,9 @@ Task 1/v6 edits and the refreshed plan were preserved and excluded from the Task
+ The initial implementation covered tool-time policy denials but left model-proposed dispatch denials terminal. Updated both canonical `dispatch()` validation and legacy `hostBookkeep()` normalization to emit a raw, retained `solver.dispatch` denial observation and allow a follow-up decision. A denied remote-budget dispatch and a denied unsupported legacy procedure now both lead to an admitted local `workspace.read` route, which succeeds. The test confirms only the allowed tool executes and the successful alternate hypothesis has no contradicting refs. Revoked authority, exhausted run budgets, and evidence-integrity failures remain terminal.
+ 
+ Verification for the review fix: focused SolverLoop suites, 9 files / 61 tests passed; `npm run typecheck`, `npm run build`, and `git diff --check` passed. No live model calls or calibration runs were made. The review fix is committed on the requested branch.
++
++## Review fix 2 — invariant checks before dispatch denial classification
++
++Added fresh run-budget and authority checks at the start of both `hostBookkeep()` and `dispatch()`, before they classify any dispatch as a recoverable scope denial. Regressions revoke the lease or expire the deadline while the model is returning an out-of-scope legacy dispatch; the host now terminates immediately, records no recoverable `solver.dispatch` denial, starts no experiment, and makes no follow-up model call. Matching compact-dispatch regressions verify the same pre-bookkeeping checks. Existing valid out-of-scope denials remain recoverable and the allowed alternate route regression still succeeds.
++
++Verification for review fix 2: focused SolverLoop suites, 9 files / 65 tests passed; `npm run typecheck`, `npm run build`, and `git diff --check` passed. No live model calls or calibration runs were made.
+diff --git a/packages/supervisor/src/solver-loop.ts b/packages/supervisor/src/solver-loop.ts
+index b69d1f9..20393ef 100644
+--- a/packages/supervisor/src/solver-loop.ts
++++ b/packages/supervisor/src/solver-loop.ts
+@@ -305,6 +305,7 @@ export class SolverLoop {
+   }
+ 
+   private async dispatch(action: z.infer<typeof DispatchSchema>): Promise<void> {
++    this.checkBudget(); this.checkAuthority();
+     if (this.active && this.hypotheses.experiment(this.active).status === 'running') throw new SolverFailure('output_parse_error', 'running experiment cannot be replaced');
+     if (this.active && this.phase !== 'strategy' && this.assessmentWindow()) return;
+     // This loop currently admits local rebuildable/observation tools only. Remote/protected units belong to later tasks.
+@@ -328,6 +329,7 @@ export class SolverLoop {
+ 
+   private async hostBookkeep(action: SolverAction, request: SolverRequest, legacyInputRefs?: ImmutableArtifactRef[]): Promise<CanonicalSolverAction> {
+     if (action.kind !== 'dispatch') return action;
++    this.checkBudget(); this.checkAuthority();
+     if ('experiment' in action) {
+       if (action.hypothesis) return action; // Preserve the deterministic canonical action path.
+       if (action.experiment.budget.remote_units !== 0) throw new SolverFailure('scope_denied', 'proposed experiment requests remote units outside this run scope', 0, undefined, true);
+diff --git a/tests/integration/solver-loop-host-bookkeeping.test.ts b/tests/integration/solver-loop-host-bookkeeping.test.ts
+index ca939aa..ff6662d 100644
+--- a/tests/integration/solver-loop-host-bookkeeping.test.ts
++++ b/tests/integration/solver-loop-host-bookkeeping.test.ts
+@@ -1,7 +1,7 @@
+ import { mkdtemp, rm } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+-import { describe, expect, it } from 'vitest';
++import { describe, expect, it, vi } from 'vitest';
+ import { ArtifactStore } from '@ctf/artifacts';
+ import { ArtifactHashSchema, type EventDelta } from '@ctf/contracts';
+ import { SolverActionSchema, type SolverAction } from '@ctf/supervisor';
+@@ -138,4 +138,45 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
+       expect(env.loop.hypotheses.hypothesis(requests[3]!.experiment!.plan.hypothesis_id).contradicting_refs).toHaveLength(0);
+     } finally { await env.close(); }
+   });
++
++  it.each(['revoked authority', 'expired run budget'] as const)('keeps %s terminal before classifying an out-of-scope legacy dispatch', async invariant => {
++    const full = canonicalDispatch();
++    if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
++    const outOfScope = { kind: 'dispatch' as const, experiment: { ...full.experiment,
++      procedure: [{ id: 'unsupported-step', tool: 'shell.exec', input: {} }] } } as SolverAction;
++    const expiredAt = Date.now() + 20_000;
++    let calls = 0;
++    const env = await setup('t1-script-error', { async decide() {
++      calls++;
++      if (invariant === 'revoked authority') env.registry.revokeLease('solver', 'lease');
++      else vi.spyOn(Date, 'now').mockReturnValue(expiredAt);
++      return { action: outOfScope, usage: { provenance: 'deterministic', input_tokens: 1, output_tokens: 1, model_calls: 0 } };
++    } });
++    try {
++      const result = await env.loop.run();
++      expect(result.status).toBe(invariant === 'revoked authority' ? 'blocked' : 'resource_exhausted');
++      expect(result.reason).toContain(invariant === 'revoked authority' ? 'lease revoked' : 'wall deadline exceeded');
++      expect(calls).toBe(1);
++      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.result' && event.data.tool === 'solver.dispatch')).toHaveLength(0);
++      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'experiment.started')).toHaveLength(0);
++    } finally { vi.restoreAllMocks(); await env.close(); }
++  });
++
++  it.each(['revoked authority', 'expired run budget'] as const)('checks %s before host-bookkeeping a compact dispatch', async invariant => {
++    let calls = 0;
++    const expiredAt = Date.now() + 20_000;
++    const env = await setup('t1-script-error', { async decide() {
++      calls++;
++      if (invariant === 'revoked authority') env.registry.revokeLease('solver', 'lease');
++      else vi.spyOn(Date, 'now').mockReturnValue(expiredAt);
++      return { action: compact(), usage: { provenance: 'deterministic', input_tokens: 1, output_tokens: 1, model_calls: 0 } };
++    } });
++    try {
++      const result = await env.loop.run();
++      expect(result.status).toBe(invariant === 'revoked authority' ? 'blocked' : 'resource_exhausted');
++      expect(calls).toBe(1);
++      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'experiment.started')).toHaveLength(0);
++      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.result' && event.data.tool === 'solver.dispatch')).toHaveLength(0);
++    } finally { vi.restoreAllMocks(); await env.close(); }
++  });
+ });

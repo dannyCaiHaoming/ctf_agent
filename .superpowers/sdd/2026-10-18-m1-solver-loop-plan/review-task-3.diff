@@ -1,0 +1,448 @@
+diff --git a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-3-report.md b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-3-report.md
+new file mode 100644
+index 0000000..e9ba6c4
+--- /dev/null
++++ b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-3-report.md
+@@ -0,0 +1,33 @@
++# Task 3 report: offline M1 action-contract probe
++
++## Result
++
++Implemented the bounded CLI probe on branch `codex/m1-host-contract`. The command accepts a versioned M1 release profile, sends one `ProviderSolverDriver.decide` request per fixed historical request state, and records the action parser/materializer result, provider usage, model and template/tool versions, attempt count, and aggregate gate result. Reports are written as new JSON files; existing report paths are never overwritten. Provider errors are reduced to the error class so credentials and echoed request content do not enter the artifact.
++
++The probe does not invoke runtime tools or start `SolverLoop`. It has no retry path. The four fixed cases cover:
++
++1. Workspace file selection with a relative filename and a separate immutable artifact reference.
++2. A running experiment whose admitted `job.run` step has a host-owned ID; the proposal omits that ID and matches the admitted tool/input.
++3. A successful read observation followed by the compact semantic dispatch shape.
++4. A dispatch that relies on host injection of hypothesis/experiment/step IDs, full material refs, state dependencies, and bounded budgets.
++
++The compact dispatch materializer is now shared by `SolverLoop` and the probe. The gate requires at least 90% valid actions and all four historical cases to pass; therefore all four must pass in this batch.
++
++## Files
++
++- `apps/cli/src/commands/m1ContractProbe.ts`
++- `apps/cli/src/main.ts` (probe command wiring only; pre-existing material staging changes are outside this task)
++- `packages/supervisor/src/solver-loop.ts` and `packages/supervisor/src/index.ts` (shared materializer refactor/export)
++- `tests/contract/m1-contract-probe.test.ts`
++- `docs/gates/m1-contract-probe.md`
++
++## Verification
++
++- Focused: probe, provider driver, and SolverLoop host-bookkeeping tests — 19 passed.
++- Full suite: `npm test` — 51 files, 293 tests passed.
++- `npm run typecheck` — passed.
++- `npm run build` — passed.
++- `git diff --check` — passed.
++- No live provider calls were made. This implementation turn intentionally stops before the controller's reviewed first batch, which is capped at four calls.
++
++The deterministic fake-driver tests confirm four calls for four fixtures, case-level usage recording, parser/materializer rejection behavior, CLI flag parsing, and JSON report persistence. They are not real-model calibration or model-acceptance evidence.
+diff --git a/apps/cli/src/commands/m1ContractProbe.ts b/apps/cli/src/commands/m1ContractProbe.ts
+new file mode 100644
+index 0000000..93b47ca
+--- /dev/null
++++ b/apps/cli/src/commands/m1ContractProbe.ts
+@@ -0,0 +1,174 @@
++import { mkdir, writeFile } from 'node:fs/promises';
++import { dirname, resolve } from 'node:path';
++import { ImmutableArtifactRefSchema } from '@ctf/contracts';
++import { materializeDispatchProposal, ProviderSolverDriver, SolverActionSchema,
++  type SolverAction, type SolverDriver, type SolverRequest } from '@ctf/supervisor';
++import type { ReleaseProfile } from '../composition/releaseProfile.js';
++
++export const M1_CONTRACT_FIXTURE_VERSION = 'm1-action-contract/v1';
++export const M1_CONTRACT_PROBE_VERSION = 'm1-contract-probe/v1';
++
++const materialRef = ImmutableArtifactRefSchema.parse({ hash: 'a'.repeat(64), size: 24, path: '/private/artifact-store/a/aaaa' });
++const baseRequest = (): SolverRequest => ({
++  phase: 'solver',
++  binding: { session_id: 'session_contract_probe', run_id: 'run_contract_probe', challenge_id: 'challenge_contract_probe',
++    task_id: 'task_solver', attempt_id: 'attempt_contract_probe', responsibility_set: ['strategy', 'domain_solver'],
++    lease_id: 'lease_contract_probe', expires_at: '2099-01-01T00:00:00.000Z' },
++  challenge: { ready: true, description: 'One-action contract probe for an authorized local CTF fixture.',
++    material_refs: [materialRef], workspace_files: ['solve.mjs'], snapshot: { generation: 1, target: 'http://127.0.0.1:8787', profileId: 'm1-contract-probe' } },
++  experiment: null, observation: null, strategy_reason: null,
++  remaining: { wall_ms: 30_000, steps: 1, tools: 1, tokens: 16_000 }
++});
++const activeJobRunRequest = (): SolverRequest => {
++  const request = baseRequest();
++  request.experiment = {
++    plan: {
++      id: 'experiment_prior', hypothesis_id: 'hypothesis_prior', objective: 'Run the supplied script once.', input_refs: [materialRef],
++      state_dependencies: request.challenge.snapshot, parameters: {},
++      procedure: [{ id: 'step_host_known_1', tool: 'job.run', input: { command: ['node', 'solve.mjs'] } }],
++      expected_support: 'The script prints its result.', expected_refutation: 'The script completes with a contradictory result.',
++      budget: { wall_ms: 10_000, tokens: 2_000, remote_units: 0 }, repair_budget: 1,
++      stop_condition: 'Replan after completion.', expected_artifacts: ['raw tool observations']
++    },
++    fingerprint: 'fixture-fingerprint', status: 'running', events: [], activities: [], redispatch_reason: null, conclusion: null
++  } as NonNullable<SolverRequest['experiment']>;
++  return request;
++};
++
++/** Fixed historical request states. Each is sent to the driver once and is never executed. */
++export const M1_CONTRACT_FIXTURES: ReadonlyArray<{ id: string; priorFailure: string; request: SolverRequest }> = [
++  { id: 'workspace-path-leak', priorFailure: 'Used immutable artifact-store path as workspace.read path.', request: baseRequest() },
++  { id: 'job-run-step-id', priorFailure: 'job.run sent without its host-known step_id.', request: activeJobRunRequest() },
++  { id: 'nested-dispatch-schema', priorFailure: 'Dispatch invented nested procedures/steps and a string hypothesis.', request: {
++    ...baseRequest(), observation: { tool: 'workspace.read', raw: 'solve.mjs contains the bounded local script invocation', outcome: 'success', failure_code: null, artifact_refs: [materialRef], complete: true }
++  } },
++  { id: 'host-bookkeeping', priorFailure: 'Dispatch copied bare hashes and model-authored hypothesis/experiment/step IDs.', request: {
++    ...baseRequest(), observation: { tool: 'workspace.read', raw: 'solve.mjs is ready for a bounded local run', outcome: 'success', failure_code: null, artifact_refs: [materialRef], complete: true }
++  } }
++];
++
++export interface M1ContractCaseResult {
++  id: string;
++  prior_failure: string;
++  attempted: true;
++  valid: boolean;
++  reason: string;
++  provider_usage: { provenance: 'provider_reported' | 'deterministic'; input_tokens: number; output_tokens: number; model_calls: number } | null;
++  proposal_kind?: string;
++}
++export interface M1ContractProbeReport {
++  probe_version: string;
++  fixture_version: string;
++  model: { provider: string; id: string; temperature: number };
++  prompt_template_version: string;
++  tool_manifest_version: string;
++  attempt_count: number;
++  valid_count: number;
++  valid_rate: number;
++  gate_passed: boolean;
++  cases: M1ContractCaseResult[];
++}
++
++function assess(id: string, action: SolverAction, request: SolverRequest): { valid: boolean; reason: string; proposal_kind: string } {
++  if (id === 'workspace-path-leak') {
++    if (action.kind !== 'tool' || action.tool !== 'workspace.read') return { valid: false, reason: 'expected workspace.read with a workspace-relative file path', proposal_kind: action.kind };
++    const path = action.input.path;
++    if (path.startsWith('/') || request.challenge.material_refs.some(ref => ref.path === path)) return { valid: false, reason: 'workspace.read reused an absolute or immutable artifact-store path', proposal_kind: action.kind };
++    if (!request.challenge.workspace_files?.includes(path)) return { valid: false, reason: 'workspace.read path is not a listed workspace file', proposal_kind: action.kind };
++    return { valid: true, reason: 'workspace.read uses the listed relative workspace filename', proposal_kind: action.kind };
++  }
++  if (id === 'job-run-step-id') {
++    if (action.kind !== 'tool' || action.tool !== 'job.run') return { valid: false, reason: 'expected one job.run tool action', proposal_kind: action.kind };
++    if (action.step_id !== undefined) return { valid: false, reason: 'job.run included step_id; the host must infer it from the admitted procedure', proposal_kind: action.kind };
++    const admitted = request.experiment?.plan.procedure[0];
++    if (!admitted || admitted.tool !== action.tool || JSON.stringify(admitted.input) !== JSON.stringify(action.input)) {
++      return { valid: false, reason: 'job.run did not match the host-admitted tool and input', proposal_kind: action.kind };
++    }
++    return { valid: true, reason: 'job.run omits host-inferred step_id', proposal_kind: action.kind };
++  }
++  if (action.kind !== 'dispatch' || !('claim' in action) || !Array.isArray(action.procedure)) {
++    return { valid: false, reason: 'expected the compact semantic dispatch proposal shape', proposal_kind: action.kind };
++  }
++  try {
++    const canonical = materializeDispatchProposal(action, request);
++    if (id === 'nested-dispatch-schema') return { valid: true, reason: 'compact dispatch parsed and materialized; nested invented schema was not emitted', proposal_kind: 'dispatch' };
++    const hypothesis = canonical.hypothesis!;
++    const experiment = canonical.experiment;
++    const hostIds = hypothesis.id.startsWith('hypothesis_') && experiment.id.startsWith('experiment_') &&
++      experiment.hypothesis_id === hypothesis.id && experiment.procedure.every((step, index) => step.id.startsWith(`step_${index + 1}_`));
++    const refs = experiment.input_refs.length === request.challenge.material_refs.length && experiment.input_refs.every((ref, index) =>
++      ref.hash === request.challenge.material_refs[index]?.hash && ref.size === request.challenge.material_refs[index]?.size && ref.path === request.challenge.material_refs[index]?.path);
++    const budget = experiment.budget.remote_units === 0 && experiment.budget.wall_ms <= request.remaining.wall_ms &&
++      experiment.budget.tokens <= request.remaining.tokens && JSON.stringify(hypothesis.cost) === JSON.stringify(experiment.budget);
++    if (!hostIds || !refs || !budget) return { valid: false, reason: 'host materialization did not supply matching IDs, full refs, and bounded budget', proposal_kind: 'dispatch' };
++    return { valid: true, reason: 'host injected matching IDs, full immutable refs, and bounded budget', proposal_kind: 'dispatch' };
++  } catch {
++    return { valid: false, reason: 'compact dispatch failed host materialization', proposal_kind: 'dispatch' };
++  }
++}
++
++export function createConfiguredProviderDriver(profile: ReleaseProfile, env: NodeJS.ProcessEnv = process.env): SolverDriver {
++  const model = profile.model;
++  const anthropic = model.provider === 'anthropic_compatible' || model.provider === 'volcano_anthropic';
++  const openai = model.provider === 'openai_compatible' || model.provider === 'volcano';
++  if (!anthropic && !openai) throw new Error(`blocked_configuration: unsupported M1 provider ${model.provider}`);
++  const keyName = model.apiKeyEnv ?? (model.provider.startsWith('volcano') ? 'ARK_API_KEY' : anthropic ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY');
++  const apiKey = env[keyName];
++  if (!apiKey) throw new Error(`blocked_external_input: ${keyName} is missing`);
++  const defaultBase = model.provider === 'volcano_anthropic' ? 'https://ark.cn-beijing.volces.com/api/coding'
++    : model.provider === 'volcano' ? 'https://ark.cn-beijing.volces.com/api/v3' : '';
++  const baseUrl = model.baseUrl ?? defaultBase;
++  if (!baseUrl) throw new Error('blocked_configuration: M1 model.baseUrl is required');
++  return new ProviderSolverDriver({ dialect: anthropic ? 'anthropic_compatible' : 'openai_compatible',
++    id: model.id, baseUrl, apiKey, temperature: model.temperature });
++}
++
++export async function runM1ContractProbe(profile: ReleaseProfile, options: { reportPath?: string; driver?: SolverDriver } = {}): Promise<M1ContractProbeReport> {
++  if (profile.solverMode !== 'm1' || !profile.solverProfile) throw new Error('M1 contract probe requires solverMode=m1 and versioned solverProfile');
++  const driver = options.driver ?? createConfiguredProviderDriver(profile);
++  const cases: M1ContractCaseResult[] = [];
++  for (const fixture of M1_CONTRACT_FIXTURES) {
++    let usage: M1ContractCaseResult['provider_usage'] = null;
++    try {
++      const response = await driver.decide(fixture.request, { signal: new AbortController().signal, maxTokens: fixture.request.remaining.tokens });
++      usage = response.usage;
++      const parsed = SolverActionSchema.safeParse(response.action);
++      if (!parsed.success) {
++        cases.push({ id: fixture.id, prior_failure: fixture.priorFailure, attempted: true, valid: false, reason: `host action parser rejected proposal: ${parsed.error.issues[0]?.message ?? 'invalid action'}`, provider_usage: usage });
++        continue;
++      }
++      const result = assess(fixture.id, parsed.data, fixture.request);
++      cases.push({ id: fixture.id, prior_failure: fixture.priorFailure, attempted: true, ...result, provider_usage: usage });
++    } catch (error) {
++      // Provider error text may contain echoed request data or credentials; keep only its class.
++      cases.push({ id: fixture.id, prior_failure: fixture.priorFailure, attempted: true, valid: false,
++        reason: `provider request failed (${error instanceof Error ? error.name : 'unknown error'})`, provider_usage: usage });
++    }
++  }
++  const validCount = cases.filter(item => item.valid).length;
++  const report: M1ContractProbeReport = {
++    probe_version: M1_CONTRACT_PROBE_VERSION, fixture_version: M1_CONTRACT_FIXTURE_VERSION,
++    model: { provider: profile.model.provider, id: profile.model.id, temperature: profile.model.temperature ?? 0.2 },
++    prompt_template_version: profile.solverProfile.promptTemplateVersion, tool_manifest_version: profile.solverProfile.toolManifestVersion,
++    attempt_count: cases.length, valid_count: validCount, valid_rate: validCount / cases.length,
++    gate_passed: validCount / cases.length >= 0.9 && cases.length === M1_CONTRACT_FIXTURES.length && cases.every(item => item.valid), cases
++  };
++  if (options.reportPath) {
++    const path = resolve(options.reportPath);
++    await mkdir(dirname(path), { recursive: true });
++    await writeFile(path, `${JSON.stringify(report, null, 2)}\n`, { flag: 'wx' });
++  }
++  return report;
++}
++
++export function parseM1ContractProbeArgs(args: string[]): { profilePath: string; reportPath?: string } | null {
++  let profilePath = 'config/release-profile.m1.example.json';
++  let reportPath: string | undefined;
++  for (let i = 0; i < args.length; i++) {
++    const arg = args[i]!;
++    if (arg === '--profile' && args[i + 1] && !args[i + 1]!.startsWith('--')) profilePath = args[++i]!;
++    else if (arg === '--report' && args[i + 1] && !args[i + 1]!.startsWith('--')) reportPath = args[++i]!;
++    else return null;
++  }
++  return { profilePath, reportPath };
++}
+diff --git a/apps/cli/src/main.ts b/apps/cli/src/main.ts
+index 970a508..ff79e09 100644
+--- a/apps/cli/src/main.ts
++++ b/apps/cli/src/main.ts
+@@ -3,6 +3,7 @@ import { loadReleaseProfile } from './composition/releaseProfile.js';
+ import { doctor } from './commands/doctor.js';
+ import { resume } from './commands/resume.js';
+ import { solve } from './commands/solve.js';
++import { parseM1ContractProbeArgs, runM1ContractProbe } from './commands/m1ContractProbe.js';
+ 
+ function usage(): string {
+   return `ctf-agent
+@@ -10,6 +11,7 @@ Commands:
+   resume --state-root <dir> --run <id> --authorization <host-local-policy.json>
+   doctor --profile <path>
+   solve --target <url|auto> [--description <text>] [--input <path>] --profile <path> [--out <dir>] [--allow-stub] [--start-local-target]
++  m1-contract-probe [--profile <path>] [--report <new-json-path>]
+ `;
+ }
+ 
+@@ -32,6 +34,14 @@ async function main(): Promise<number> {
+     console.log(usage());
+     return command ? 0 : 2;
+   }
++  if (command === 'm1-contract-probe') {
++    const probeArgs = parseM1ContractProbeArgs(rest);
++    if (!probeArgs) { console.error('m1-contract-probe accepts only --profile and --report'); return 2; }
++    const profile = await loadReleaseProfile(probeArgs.profilePath);
++    const report = await runM1ContractProbe(profile, { reportPath: probeArgs.reportPath });
++    console.log(JSON.stringify(report, null, 2));
++    return report.gate_passed ? 0 : 1;
++  }
+   const parsed = args(rest);
+   if (command === 'resume') {
+     if (typeof parsed['state-root'] !== 'string' || typeof parsed.run !== 'string' || typeof parsed.authorization !== 'string') {
+diff --git a/docs/gates/m1-contract-probe.md b/docs/gates/m1-contract-probe.md
+new file mode 100644
+index 0000000..38509de
+--- /dev/null
++++ b/docs/gates/m1-contract-probe.md
+@@ -0,0 +1,15 @@
++# M1 action-contract probe
++
++Run the bounded, one-action contract probe before starting a calibration trajectory:
++
++```sh
++npm run cli -- m1-contract-probe --profile config/release-profile.m1.example.json --report runs/m1-contract-probe/report.json
++```
++
++The probe sends exactly one `ProviderSolverDriver.decide` request for each of four fixed historical request states: workspace path leakage, `job.run` step identity, invented nested dispatch shape, and model-authored hash/ref/ID/budget bookkeeping. It parses each response with the production `SolverActionSchema` and sends compact dispatch proposals through the same host materializer used by `SolverLoop`. It never executes a returned tool or starts a `SolverLoop`. There is no retry path.
++
++The report contains attempt count, per-case validity and reason, provider-reported usage, model identity, prompt-template version, tool-manifest version, probe and fixture versions, and the aggregate gate. Provider error details and credentials are excluded. `--report` must name a new file; an existing path is not overwritten.
++
++The gate requires at least 90% valid actions and all four historical cases to pass. Since this batch contains four cases, in practice all four must pass. If the gate fails, stop provider requests and review the recorded results before approving another batch.
++
++Fake-driver tests are deterministic contract coverage only. They do not count as provider calibration or prove real-model acceptance.
+diff --git a/packages/supervisor/src/index.ts b/packages/supervisor/src/index.ts
+index 25c4d61..633a9a2 100644
+--- a/packages/supervisor/src/index.ts
++++ b/packages/supervisor/src/index.ts
+@@ -406,7 +406,7 @@ export type { PublishedOutput, AdoptedOutput, AdoptionResult } from './revisions
+ 
+ export { HypothesisManager, experimentFingerprint } from './hypotheses.js';
+ export type { HypothesisManagerOptions, ExperimentRecord, ProgressRecord, ProgressAcceptance, ProgressWindow } from './hypotheses.js';
+-export { SolverLoop, SolverFailure, SolverActionSchema, solverDisposition } from './solver-loop.js';
++export { SolverLoop, SolverFailure, SolverActionSchema, solverDisposition, materializeDispatchProposal } from './solver-loop.js';
+ export type { SolverAction, SolverDriver, SolverRequest, SolverObservation, SolverUsage, SolverFailureCode, SolverLoopOptions, SolverResult, CandidateResolverInput } from './solver-loop.js';
+ export { ProviderSolverDriver } from './provider-solver-driver.js';
+ export type { ProviderSolverDriverOptions } from './provider-solver-driver.js';
+diff --git a/packages/supervisor/src/solver-loop.ts b/packages/supervisor/src/solver-loop.ts
+index 20393ef..2cc2cf5 100644
+--- a/packages/supervisor/src/solver-loop.ts
++++ b/packages/supervisor/src/solver-loop.ts
+@@ -66,6 +66,37 @@ export const SolverActionSchema = z.union([ToolActionSchema, DispatchSchema, Dis
+ export type SolverAction = z.infer<typeof SolverActionSchema>;
+ type CanonicalDispatch = z.infer<typeof DispatchSchema>;
+ type CanonicalSolverAction = z.infer<typeof ToolActionSchema> | CanonicalDispatch | z.infer<typeof ConcludeSchema> | z.infer<typeof CandidateSchema> | z.infer<typeof StopSchema>;
++type CompactDispatchProposal = z.infer<typeof DispatchProposalSchema>;
++
++/** Apply the same host-owned identity, ref, dependency, and budget bookkeeping used by SolverLoop. */
++export function materializeDispatchProposal(action: CompactDispatchProposal, request: SolverRequest,
++  legacyInputRefs?: ImmutableArtifactRef[]): CanonicalDispatch {
++  const id = randomUUID();
++  const hypothesisId = `hypothesis_${id}`;
++  const experimentId = `experiment_${randomUUID()}`;
++  const budget = {
++    wall_ms: Math.max(1, Math.min(request.remaining.wall_ms, 60_000)),
++    tokens: Math.max(0, Math.min(request.remaining.tokens, 4_096)),
++    remote_units: 0
++  };
++  const procedure = action.procedure.map((step, index) => ({ id: `step_${index + 1}_${randomUUID()}`, tool: step.tool, input: step.input }));
++  const dependencies = structuredClone(request.challenge.snapshot) as Record<string, unknown>;
++  const hypothesis = HypothesisSchema.parse({
++    id: hypothesisId, claim: action.claim, preconditions: [], missing_preconditions: [],
++    supporting_refs: [], contradicting_refs: [], alternative_explanations: [], falsifier: action.falsifier,
++    minimal_experiment: action.minimal_experiment, expected_observation: action.expected_observation,
++    state_dependencies: dependencies, required_capabilities: [...new Set(procedure.map(step => step.tool))],
++    route_status: 'queued', next_action: action.minimal_experiment, cost: budget, state: 'proposed'
++  });
++  const experiment = ExperimentSchema.parse({
++    id: experimentId, hypothesis_id: hypothesisId, objective: action.minimal_experiment,
++    input_refs: structuredClone(legacyInputRefs ?? request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
++    expected_support: action.expected_observation, expected_refutation: action.falsifier, budget,
++    repair_budget: 1, stop_condition: 'Replan after the admitted procedure completes or a tool failure prevents a valid observation.',
++    expected_artifacts: ['raw tool observations']
++  });
++  return { kind: 'dispatch', hypothesis, experiment };
++}
+ export type SolverFailureCode = 'tool_invocation_error' | 'output_parse_error' | 'model_transient' | 'model_rate_limited' | 'blocked_data' | 'scope_denied' | 'resource_exhausted';
+ const UsageSchema = z.object({ provenance: z.enum(['deterministic', 'provider_reported']), input_tokens: z.number().int().nonnegative().safe(), output_tokens: z.number().int().nonnegative().safe(), model_calls: z.number().int().nonnegative().safe() }).strict();
+ export type SolverUsage = z.infer<typeof UsageSchema>;
+@@ -348,31 +379,7 @@ export class SolverLoop {
+       });
+       return this.hostBookkeep(proposal, request, action.experiment.input_refs);
+     }
+-    const id = randomUUID();
+-    const hypothesisId = `hypothesis_${id}`;
+-    const experimentId = `experiment_${randomUUID()}`;
+-    const budget = {
+-      wall_ms: Math.max(1, Math.min(request.remaining.wall_ms, 60_000)),
+-      tokens: Math.max(0, Math.min(request.remaining.tokens, 4_096)),
+-      remote_units: 0
+-    };
+-    const procedure = action.procedure.map((step, index) => ({ id: `step_${index + 1}_${randomUUID()}`, tool: step.tool, input: step.input }));
+-    const dependencies = structuredClone(request.challenge.snapshot) as Record<string, unknown>;
+-    const hypothesis = HypothesisSchema.parse({
+-      id: hypothesisId, claim: action.claim, preconditions: [], missing_preconditions: [],
+-      supporting_refs: [], contradicting_refs: [], alternative_explanations: [], falsifier: action.falsifier,
+-      minimal_experiment: action.minimal_experiment, expected_observation: action.expected_observation,
+-      state_dependencies: dependencies, required_capabilities: [...new Set(procedure.map(step => step.tool))],
+-      route_status: 'queued', next_action: action.minimal_experiment, cost: budget, state: 'proposed'
+-    });
+-    const experiment = ExperimentSchema.parse({
+-      id: experimentId, hypothesis_id: hypothesisId, objective: action.minimal_experiment,
+-      input_refs: structuredClone(legacyInputRefs ?? request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
+-      expected_support: action.expected_observation, expected_refutation: action.falsifier, budget,
+-      repair_budget: 1, stop_condition: 'Replan after the admitted procedure completes or a tool failure prevents a valid observation.',
+-      expected_artifacts: ['raw tool observations']
+-    });
+-    return { kind: 'dispatch', hypothesis, experiment };
++    return materializeDispatchProposal(action, request, legacyInputRefs);
+   }
+ 
+   private async tool(action: ToolAction): Promise<void> {
+diff --git a/tests/contract/m1-contract-probe.test.ts b/tests/contract/m1-contract-probe.test.ts
+new file mode 100644
+index 0000000..c97fe28
+--- /dev/null
++++ b/tests/contract/m1-contract-probe.test.ts
+@@ -0,0 +1,79 @@
++import { mkdtemp, readFile, rm } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { afterEach, describe, expect, it } from 'vitest';
++import { M1_CONTRACT_FIXTURES, parseM1ContractProbeArgs, runM1ContractProbe } from '../../apps/cli/src/commands/m1ContractProbe.js';
++import type { ReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
++import type { SolverAction, SolverDriver } from '@ctf/supervisor';
++
++const dirs: string[] = [];
++afterEach(async () => Promise.all(dirs.splice(0).map(path => rm(path, { recursive: true, force: true }))));
++
++const profile: ReleaseProfile = {
++  profileId: 'probe-test', solverMode: 'm1',
++  solverProfile: { promptTemplateVersion: 'solver-action-json/v6', toolManifestVersion: 'm1-tools/v2' },
++  model: { provider: 'openai_compatible', id: 'fake-model', baseUrl: 'http://127.0.0.1:1', temperature: 0.2 },
++  reference: { enabled: true }, budget: { wallClockMs: 1000, maxSteps: 1, maxToolJobs: 1, maxObservableTokens: 1000 }, os: { platform: 'macos' }
++};
++
++const dispatch: SolverAction = {
++  kind: 'dispatch', claim: 'The local parser accepts the intended input.', falsifier: 'The parser rejects the input.',
++  expected_observation: 'The script prints a result.', minimal_experiment: 'Run the supplied local script.',
++  procedure: [{ tool: 'job.run', input: { command: ['node', 'solve.mjs'] } }]
++};
++const actions: SolverAction[] = [
++  { kind: 'tool', tool: 'workspace.read', input: { path: 'solve.mjs' } },
++  { kind: 'tool', tool: 'job.run', input: { command: ['node', 'solve.mjs'] } },
++  dispatch,
++  dispatch
++];
++
++function fakeDriver(responses = actions): SolverDriver & { requests: number } {
++  let index = 0;
++  return {
++    requests: 0,
++    async decide() {
++      this.requests++;
++      const action = responses[index++];
++      if (!action) throw new Error('fake driver exhausted');
++      return { action, usage: { provenance: 'provider_reported', input_tokens: 11, output_tokens: 7, model_calls: 1 } };
++    }
++  };
++}
++
++describe('M1 offline action-contract probe', () => {
++  it('uses one driver call for each fixed historical case and never executes returned actions', async () => {
++    const driver = fakeDriver();
++    const report = await runM1ContractProbe(profile, { driver });
++    expect(M1_CONTRACT_FIXTURES).toHaveLength(4);
++    expect(driver.requests).toBe(4);
++    expect(report).toMatchObject({ attempt_count: 4, valid_count: 4, valid_rate: 1, gate_passed: true,
++      prompt_template_version: 'solver-action-json/v6', tool_manifest_version: 'm1-tools/v2' });
++    expect(report.cases.map(item => item.provider_usage?.model_calls)).toEqual([1, 1, 1, 1]);
++    expect(report.cases.map(item => item.id)).toEqual(['workspace-path-leak', 'job-run-step-id', 'nested-dispatch-schema', 'host-bookkeeping']);
++  });
++
++  it('records invalid parser output and fails gate without retrying', async () => {
++    const driver = fakeDriver([
++      { kind: 'tool', tool: 'workspace.read', input: { path: '/private/artifact-store/a/aaaa' } } as unknown as SolverAction,
++      ...actions.slice(1)
++    ]);
++    const report = await runM1ContractProbe(profile, { driver });
++    expect(driver.requests).toBe(4);
++    expect(report.cases[0]).toMatchObject({ valid: false, reason: expect.stringContaining('artifact-store path') });
++    expect(report.gate_passed).toBe(false);
++  });
++
++  it('parses CLI flags and writes a credential-free JSON report', async () => {
++    expect(parseM1ContractProbeArgs(['--profile', 'profile.json', '--report', 'out.json']))
++      .toEqual({ profilePath: 'profile.json', reportPath: 'out.json' });
++    expect(parseM1ContractProbeArgs(['--retry'])).toBeNull();
++    const dir = await mkdtemp(join(tmpdir(), 'm1-contract-probe-')); dirs.push(dir);
++    const reportPath = join(dir, 'nested', 'report.json');
++    const report = await runM1ContractProbe(profile, { driver: fakeDriver(), reportPath });
++    const stored = await readFile(reportPath, 'utf8');
++    expect(JSON.parse(stored)).toEqual(report);
++    expect(stored).not.toContain('apiKey');
++    expect(stored).not.toContain('OPENAI_API_KEY');
++  });
++});

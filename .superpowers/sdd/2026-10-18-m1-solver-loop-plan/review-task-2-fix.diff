@@ -1,0 +1,140 @@
+diff --git a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-2-report.md b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-2-report.md
+index 542d3f6..075427e 100644
+--- a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-2-report.md
++++ b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-2-report.md
+@@ -4,7 +4,7 @@
+ 
+ Implemented refreshed M1 plan action ② under spec §§6.3 and 8.7. A recoverable `scope_denied` or `blocked_data` produced by an admitted proposed tool action is now retained as a canonical raw observation and returned to the same Solver for a new decision. The host still rejects the denied action before reading data, opening a socket, or running a command. The denial does not create contradicting hypothesis references, authorize mutation of the denied action, or trigger an automatic retry.
+ 
+-Terminal behavior remains for changed/revoked authority, budget exhaustion, unsupported/remote experiment scope, and security evidence invariants such as an incomplete raw transcript. A terminal authority regression confirms a revoked lease prevents the proposed tool call and prevents a follow-up model call.
++Terminal behavior remains for changed/revoked authority, actual budget exhaustion, and security evidence invariants such as an incomplete raw transcript. Proposed dispatches that exceed the current run scope receive action-level feedback; this is distinct from host-detected budget exhaustion.
+ 
+ ## Implementation
+ 
+@@ -39,4 +39,10 @@ The new regressions initially failed against the old behavior: the out-of-worksp
+ 
+ Task 2 implementation is in `packages/supervisor/src/solver-loop.ts`. Task 2 regressions and compatibility updates are in `tests/integration/solver-loop-failures.test.ts`, `tests/integration/solver-loop-fix1.test.ts`, and `tests/integration/solver-loop-interactive-tools.test.ts`.
+ 
+-Task 1/v6 edits and the refreshed plan were preserved and excluded from the Task 2 commit. Commit: `7b6f302 fix: feed policy denials back to solver`.
++Task 1/v6 edits and the refreshed plan were preserved and excluded from the Task 2 commit. Initial Task 2 commit: `f5c33ec fix: feed policy denials back to solver`.
++
++## Review fix 1 — dispatch scope denial feedback
++
++The initial implementation covered tool-time policy denials but left model-proposed dispatch denials terminal. Updated both canonical `dispatch()` validation and legacy `hostBookkeep()` normalization to emit a raw, retained `solver.dispatch` denial observation and allow a follow-up decision. A denied remote-budget dispatch and a denied unsupported legacy procedure now both lead to an admitted local `workspace.read` route, which succeeds. The test confirms only the allowed tool executes and the successful alternate hypothesis has no contradicting refs. Revoked authority, exhausted run budgets, and evidence-integrity failures remain terminal.
++
++Verification for the review fix: focused SolverLoop suites, 9 files / 61 tests passed; `npm run typecheck`, `npm run build`, and `git diff --check` passed. No live model calls or calibration runs were made. The review fix is committed on the requested branch.
+diff --git a/packages/supervisor/src/solver-loop.ts b/packages/supervisor/src/solver-loop.ts
+index c7f55d0..b69d1f9 100644
+--- a/packages/supervisor/src/solver-loop.ts
++++ b/packages/supervisor/src/solver-loop.ts
+@@ -217,7 +217,12 @@ export class SolverLoop {
+       } catch (error) {
+         const failure = error instanceof SolverFailure ? error : new SolverFailure('output_parse_error', error instanceof Error ? error.stack ?? error.message : String(error));
+         if (failure.code === 'resource_exhausted') { await this.closeFailedExperiment(); return this.finish('resource_exhausted', failure.message, undefined, failure.code); }
+-        if (failure.code === 'blocked_data' || failure.code === 'scope_denied') { await this.closeFailedExperiment(); return this.finish('blocked', `${failure.code}: ${failure.message}`, undefined, failure.code); }
++        if ((failure.code === 'blocked_data' || failure.code === 'scope_denied') && !failure.recoverableAction) { await this.closeFailedExperiment(); return this.finish('blocked', `${failure.code}: ${failure.message}`, undefined, failure.code); }
++        if (failure.recoverableAction) {
++          this.observation = await this.errorObservation('solver.dispatch', failure);
++          this.event('tool.result', { receipt_id: `receipt_${randomUUID()}`, tool: 'solver.dispatch', observation: this.observation, receipt: null });
++          continue;
++        }
+         this.observation = await this.errorObservation('driver/action', failure);
+         // Parsing/representation repair has a finite local allowance; it never becomes mechanism refutation.
+         if (!this.admitRepair('representation', { failure_code: failure.code, raw_refs: this.observation.artifact_refs })) {
+@@ -303,7 +308,8 @@ export class SolverLoop {
+     if (this.active && this.hypotheses.experiment(this.active).status === 'running') throw new SolverFailure('output_parse_error', 'running experiment cannot be replaced');
+     if (this.active && this.phase !== 'strategy' && this.assessmentWindow()) return;
+     // This loop currently admits local rebuildable/observation tools only. Remote/protected units belong to later tasks.
+-    if (action.experiment.budget.remote_units !== 0 || action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) throw new SolverFailure('scope_denied', 'only authorized scoped tool procedures with zero remote units are supported');
++    if (action.experiment.budget.remote_units !== 0) throw new SolverFailure('scope_denied', 'proposed experiment requests remote units outside this run scope', 0, undefined, true);
++    if (action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) throw new SolverFailure('scope_denied', 'proposed experiment includes a tool outside the admitted run scope', 0, undefined, true);
+     for (const ref of action.experiment.input_refs) await this.options.artifacts.verify(ref);
+     this.checkBudget(false); this.checkAuthority();
+     for (const [key, value] of Object.entries(action.experiment.state_dependencies)) if (!same(this.options.challenge.snapshot[key], value)) throw new SolverFailure('output_parse_error', 'experiment snapshot mismatch');
+@@ -324,8 +330,9 @@ export class SolverLoop {
+     if (action.kind !== 'dispatch') return action;
+     if ('experiment' in action) {
+       if (action.hypothesis) return action; // Preserve the deterministic canonical action path.
+-      if (action.experiment.budget.remote_units !== 0 || action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) {
+-        throw new SolverFailure('scope_denied', 'only authorized scoped tool procedures with zero remote units are supported');
++      if (action.experiment.budget.remote_units !== 0) throw new SolverFailure('scope_denied', 'proposed experiment requests remote units outside this run scope', 0, undefined, true);
++      if (action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) {
++        throw new SolverFailure('scope_denied', 'proposed experiment includes a tool outside the admitted run scope', 0, undefined, true);
+       }
+       for (const ref of action.experiment.input_refs) await this.options.artifacts.verify(ref);
+       for (const [key, value] of Object.entries(action.experiment.state_dependencies)) {
+diff --git a/tests/integration/solver-loop-host-bookkeeping.test.ts b/tests/integration/solver-loop-host-bookkeeping.test.ts
+index 0e15c64..ca939aa 100644
+--- a/tests/integration/solver-loop-host-bookkeeping.test.ts
++++ b/tests/integration/solver-loop-host-bookkeeping.test.ts
+@@ -75,10 +75,14 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
+     expect(SolverActionSchema.safeParse(unsupported).success).toBe(false);
+     const canonical = canonicalDispatch();
+     if (canonical.kind !== 'dispatch' || !('hypothesis' in canonical)) throw new Error('fixture must provide canonical dispatch');
+-    const { driver } = scripted([{ ...canonical, experiment: { ...canonical.experiment, budget: { ...canonical.experiment.budget, remote_units: 1 } } }]);
++    const { driver, requests } = scripted([{ ...canonical, experiment: { ...canonical.experiment, budget: { ...canonical.experiment.budget, remote_units: 1 } } }, request => {
++      expect(request.observation).toMatchObject({ failure_code: 'scope_denied', outcome: 'failure' });
++      return { kind: 'stop', reason: 'out-of-scope action denied' };
++    }]);
+     const env = await setup('t1-script-error', driver);
+     try {
+-      expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining('scope_denied') });
++      expect(await env.loop.run()).toMatchObject({ status: 'no_route' });
++      expect(requests).toHaveLength(2);
+       expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started')).toHaveLength(0);
+     } finally { await env.close(); }
+   });
+@@ -87,11 +91,51 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
+     const full = canonicalDispatch();
+     if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
+     const legacy = { kind: 'dispatch' as const, experiment: { ...full.experiment, budget: { ...full.experiment.budget, remote_units: 1 } } } as SolverAction;
+-    const { driver } = scripted([legacy]);
++    const { driver, requests } = scripted([legacy, request => {
++      expect(request.observation).toMatchObject({ tool: 'solver.dispatch', failure_code: 'scope_denied', outcome: 'failure' });
++      return { kind: 'stop', reason: 'out-of-scope legacy action denied' };
++    }]);
+     const env = await setup('t1-script-error', driver);
+     try {
+-      expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining('scope_denied') });
++      expect(await env.loop.run()).toMatchObject({ status: 'no_route' });
++      expect(requests).toHaveLength(2);
+       expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started')).toHaveLength(0);
+     } finally { await env.close(); }
+   });
++
++  it('feeds remote and unsupported dispatch denials back before an allowed alternate route succeeds', async () => {
++    const full = canonicalDispatch();
++    if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
++    const remote = { ...full, experiment: { ...full.experiment, budget: { ...full.experiment.budget, remote_units: 1 } } } as SolverAction;
++    const unsupportedLegacy = { kind: 'dispatch' as const, experiment: { ...full.experiment,
++      procedure: [{ id: 'unsupported-step', tool: 'shell.exec', input: {} }] } } as SolverAction;
++    const { driver, requests } = scripted([remote, request => {
++      expect(request.observation).toMatchObject({ tool: 'solver.dispatch', outcome: 'failure', failure_code: 'scope_denied' });
++      expect(request.observation!.raw).toContain('remote units');
++      return unsupportedLegacy;
++    }, request => {
++      expect(request.observation).toMatchObject({ tool: 'solver.dispatch', outcome: 'failure', failure_code: 'scope_denied' });
++      expect(request.observation!.raw).toContain('outside the admitted run scope');
++      return { kind: 'dispatch', claim: 'payload is locally readable', falsifier: 'the payload cannot be read',
++        expected_observation: 'payload bytes', minimal_experiment: 'read the staged payload',
++        procedure: [{ tool: 'workspace.read', input: { path: 'payload.txt' } }] };
++    }, request => ({ kind: 'tool', tool: 'workspace.read', input: { path: 'payload.txt' }, step_id: request.experiment!.plan.procedure[0]!.id }),
++    { kind: 'stop', reason: 'allowed alternate route completed' }]);
++    const env = await setup('t1-script-error', driver);
++    try {
++      expect(await env.loop.run()).toMatchObject({ status: 'no_route' });
++      expect(requests).toHaveLength(5);
++      expect(requests[1]!.observation!.artifact_refs).toHaveLength(1);
++      expect(requests[2]!.observation!.artifact_refs).toHaveLength(1);
++      expect(requests[4]!.observation).toMatchObject({ tool: 'workspace.read', outcome: 'success' });
++      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'experiment.started')).toHaveLength(1);
++      const toolStarts = env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started');
++      expect(toolStarts).toHaveLength(1);
++      expect(toolStarts[0]).toMatchObject({ data: { tool: 'workspace.read', input: { path: 'payload.txt' } } });
++      const denied = env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.result' && event.data.tool === 'solver.dispatch');
++      expect(denied).toHaveLength(2);
++      expect(env.loop.hypotheses.experiment(requests[3]!.experiment!.plan.id).status).toBe('succeeded');
++      expect(env.loop.hypotheses.hypothesis(requests[3]!.experiment!.plan.hypothesis_id).contradicting_refs).toHaveLength(0);
++    } finally { await env.close(); }
++  });
+ });

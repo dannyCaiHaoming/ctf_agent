@@ -1,0 +1,5 @@
+# Task 2: Refeed model-action policy denials
+
+Implement refreshed plan action ②, restoring spec §8.7. A `scope_denied`/recoverable `blocked_data` caused by a proposed action must remain fail-closed for that action, be retained as a canonical raw observation, and return to the Solver so it can choose local processing or another route. It must not become hypothesis refutation. Preserve terminal handling for exhausted budgets, revoked/changed authority, and genuine security invariants. Keep repair finite; do not automatically retry or mutate the denied action. Add tests for an out-of-workspace read receiving one follow-up model decision that chooses a valid workspace path, plus a policy denial never adding contradicting refs. Add a terminal authority-invariant regression if behavior changes.
+
+Follow TDD. Run focused tests, full suite once, typecheck/build/diff check. No live model calls or full calibration. Commit only Task 2 implementation/tests. Write full report to `.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-2-report.md`.

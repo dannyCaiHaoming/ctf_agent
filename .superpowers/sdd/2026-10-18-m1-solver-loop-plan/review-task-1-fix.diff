@@ -1,0 +1,117 @@
+diff --git a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-1-report.md b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-1-report.md
+index c8bec0b..436ad26 100644
+--- a/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-1-report.md
++++ b/.superpowers/sdd/2026-10-18-m1-solver-loop-plan/task-1-report.md
+@@ -12,3 +12,11 @@
+ - No live model calls or calibration trajectories were run.
+ - Existing v6 worktree changes and the refreshed plan were preserved; only task-specific files were staged for commit.
+ - Commit: task implementation and report committed on the requested branch.
++
++## Review fix — legacy dispatch compatibility
++
++- Restored schema acceptance for canonical `{kind:"dispatch", experiment}` actions with no hypothesis.
++- SolverLoop validates the legacy experiment scope, artifact refs, and declared snapshot dependencies before adapting its objective/support/refutation/procedure into a compact host-bookkept proposal.
++- Added a scripted regression proving host-generated hypothesis identity and semantics, plus a negative remote-budget scope regression.
++- TDD: the legacy dispatch regression failed before normalization and passes after the fix; focused tests: 11 passed; typecheck and build passed.
++- Fix commit: follow-up review fix committed on the requested branch.
+diff --git a/packages/supervisor/src/solver-loop.ts b/packages/supervisor/src/solver-loop.ts
+index a741ff6..9fddaf3 100644
+--- a/packages/supervisor/src/solver-loop.ts
++++ b/packages/supervisor/src/solver-loop.ts
+@@ -49,9 +49,9 @@ const ToolActionSchema = z.discriminatedUnion('tool', [
+   z.object({ kind: z.literal('tool'), tool: z.literal('channel.close'), input: ownerResourceInput, step_id: text.optional() }).strict(),
+   z.object({ kind: z.literal('tool'), tool: z.literal('job.run'), input: commandInput, step_id: text.optional() }).strict()
+ ]);
+-const DispatchSchema = z.object({ kind: z.literal('dispatch'), hypothesis: HypothesisSchema, experiment: ExperimentSchema }).strict()
++const DispatchSchema = z.object({ kind: z.literal('dispatch'), hypothesis: HypothesisSchema.optional(), experiment: ExperimentSchema }).strict()
+   .superRefine((action, context) => {
+-    if (action.hypothesis.id !== action.experiment.hypothesis_id) {
++    if (action.hypothesis && action.hypothesis.id !== action.experiment.hypothesis_id) {
+       context.addIssue({ code: z.ZodIssueCode.custom, path: ['experiment', 'hypothesis_id'], message: 'experiment hypothesis_id must match the declared hypothesis id' });
+     }
+   });
+@@ -260,7 +260,7 @@ export class SolverLoop {
+         usageRecorded = true; this.accountUsage(response.usage, began, maxTokens, null, response.action);
+         const action = SolverActionSchema.safeParse(response.action);
+         if (!action.success) throw new SolverFailure('output_parse_error', action.error.toString());
+-        return this.hostBookkeep(action.data, request);
++        return await this.hostBookkeep(action.data, request);
+       } catch (error) {
+         if (!usageRecorded && error instanceof SolverFailure && error.usage !== undefined && !['model_transient', 'model_rate_limited'].includes(error.code)) {
+           this.used.tokens -= maxTokens;
+@@ -318,9 +318,25 @@ export class SolverLoop {
+     this.event('experiment.started', { experiment, hypothesis: this.hypotheses.hypothesis(experiment.plan.hypothesis_id) });
+   }
+ 
+-  private hostBookkeep(action: SolverAction, request: SolverRequest): CanonicalSolverAction {
++  private async hostBookkeep(action: SolverAction, request: SolverRequest): Promise<CanonicalSolverAction> {
+     if (action.kind !== 'dispatch') return action;
+-    if ('experiment' in action) return action; // Preserve the deterministic canonical action path.
++    if ('experiment' in action) {
++      if (action.hypothesis) return action; // Preserve the deterministic canonical action path.
++      if (action.experiment.budget.remote_units !== 0 || action.experiment.procedure.some(step => !admittedToolNames.includes(step.tool as typeof admittedToolNames[number]))) {
++        throw new SolverFailure('scope_denied', 'only authorized scoped tool procedures with zero remote units are supported');
++      }
++      for (const ref of action.experiment.input_refs) await this.options.artifacts.verify(ref);
++      for (const [key, value] of Object.entries(action.experiment.state_dependencies)) {
++        if (!same(this.options.challenge.snapshot[key], value)) throw new SolverFailure('output_parse_error', 'experiment snapshot mismatch');
++      }
++      const proposal = DispatchProposalSchema.parse({
++        kind: 'dispatch', claim: action.experiment.objective,
++        falsifier: action.experiment.expected_refutation, expected_observation: action.experiment.expected_support,
++        minimal_experiment: action.experiment.objective,
++        procedure: action.experiment.procedure.map(({ tool, input }) => ({ tool, input }))
++      });
++      return this.hostBookkeep(proposal, request);
++    }
+     const id = randomUUID();
+     const hypothesisId = `hypothesis_${id}`;
+     const experimentId = `experiment_${randomUUID()}`;
+diff --git a/tests/integration/solver-loop-host-bookkeeping.test.ts b/tests/integration/solver-loop-host-bookkeeping.test.ts
+index c529050..5b0a3b9 100644
+--- a/tests/integration/solver-loop-host-bookkeeping.test.ts
++++ b/tests/integration/solver-loop-host-bookkeeping.test.ts
+@@ -16,6 +16,26 @@ const compact = (procedureTool = 'job.run', command = [process.execPath, 'solve.
+ } as SolverAction);
+ 
+ describe('SolverLoop host-owned dispatch bookkeeping', () => {
++  it('keeps legacy canonical dispatch without hypothesis and synthesizes one from experiment semantics', async () => {
++    const full = canonicalDispatch();
++    if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
++    const legacy = { kind: 'dispatch' as const, experiment: full.experiment } as SolverAction;
++    const { driver } = scripted([legacy, { kind: 'tool', tool: 'job.run', input: { command: [process.execPath, 'solve.mjs'] }, step_id: 'run' }, { kind: 'stop', reason: 'observed' }]);
++    const env = await setup('t1-script-error', driver);
++    try {
++      expect((await env.loop.run()).status).toBe('no_route');
++      const started = env.state.events().find((event): event is Extract<EventDelta, { kind: 'solver.activity' }> => event.kind === 'solver.activity' && event.activity === 'experiment.started')!;
++      const experiment = started.data.experiment as { plan: { id: string; hypothesis_id: string } };
++      const hypothesis = started.data.hypothesis as { id: string; claim: string; falsifier: string; expected_observation: string; minimal_experiment: string };
++      expect(hypothesis.id).toMatch(/^hypothesis_/);
++      expect(hypothesis.id).toBe(experiment.plan.hypothesis_id);
++      expect(experiment.plan.id).toMatch(/^experiment_/);
++      expect(hypothesis.claim).toBe(full.experiment.objective);
++      expect(hypothesis.minimal_experiment).toBe(full.experiment.objective);
++      expect(hypothesis.falsifier).toBe(full.experiment.expected_refutation);
++      expect(hypothesis.expected_observation).toBe(full.experiment.expected_support);
++    } finally { await env.close(); }
++  });
+   it('injects matching IDs, step IDs, full refs, dependencies, and bounded budgets, then infers job.run identity', async () => {
+     const refRoot = await mkdtemp(join(tmpdir(), 'host-bookkeeping-ref-'));
+     const published = await new ArtifactStore(join(refRoot, 'artifacts')).publish(Buffer.from('provided material'));
+@@ -58,4 +78,16 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
+       expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started')).toHaveLength(0);
+     } finally { await env.close(); }
+   });
++
++  it('keeps scope checks when normalizing a hypothesis-free legacy dispatch', async () => {
++    const full = canonicalDispatch();
++    if (full.kind !== 'dispatch' || !('hypothesis' in full)) throw new Error('fixture must provide canonical dispatch');
++    const legacy = { kind: 'dispatch' as const, experiment: { ...full.experiment, budget: { ...full.experiment.budget, remote_units: 1 } } } as SolverAction;
++    const { driver } = scripted([legacy]);
++    const env = await setup('t1-script-error', driver);
++    try {
++      expect(await env.loop.run()).toMatchObject({ status: 'blocked', reason: expect.stringContaining('scope_denied') });
++      expect(env.state.events().filter(event => event.kind === 'solver.activity' && event.activity === 'tool.started')).toHaveLength(0);
++    } finally { await env.close(); }
++  });
+ });
