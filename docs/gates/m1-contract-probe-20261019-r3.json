@@ -1,0 +1,30 @@
+{
+  "probe_version": "m1-contract-probe/v2",
+  "fixture_version": "m1-action-contract/v2",
+  "model": {
+    "provider": "volcano_anthropic",
+    "id": "deepseek-v4-flash",
+    "temperature": 0.2
+  },
+  "prompt_template_version": "solver-action-json/v7",
+  "tool_manifest_version": "m1-tools/v2",
+  "attempt_count": 1,
+  "expected_case_count": 4,
+  "complete": false,
+  "provider_responses": 0,
+  "requests_not_sent": 0,
+  "valid_count": 0,
+  "valid_rate": 0,
+  "gate_passed": false,
+  "cases": [
+    {
+      "id": "workspace-path-leak",
+      "prior_failure": "Used immutable artifact-store path as workspace.read path.",
+      "attempted": true,
+      "provider_request_state": "unknown",
+      "valid": false,
+      "reason": "probe process was stopped after 180 seconds while the provider connection remained established; provider outcome and usage are unknown",
+      "provider_usage": null
+    }
+  ]
+}

@@ -406,10 +406,10 @@ export type { PublishedOutput, AdoptedOutput, AdoptionResult } from './revisions
 
 export { HypothesisManager, experimentFingerprint } from './hypotheses.js';
 export type { HypothesisManagerOptions, ExperimentRecord, ProgressRecord, ProgressAcceptance, ProgressWindow } from './hypotheses.js';
-export { SolverLoop, SolverFailure, SolverActionSchema, solverDisposition, materializeDispatchProposal } from './solver-loop.js';
+export { SolverLoop, SolverFailure, SolverActionSchema, SolverModelActionSchema, solverDisposition, materializeDispatchProposal } from './solver-loop.js';
 export type { SolverAction, SolverDriver, SolverRequest, SolverObservation, SolverUsage, SolverFailureCode, SolverLoopOptions, SolverResult, CandidateResolverInput } from './solver-loop.js';
-export { ProviderSolverDriver } from './provider-solver-driver.js';
-export type { ProviderSolverDriverOptions } from './provider-solver-driver.js';
+export { ProviderPromptBudgetError, ProviderSolverDriver, ProviderSolverResponseError } from './provider-solver-driver.js';
+export type { ProviderResponseFailureCode, ProviderSolverDriverOptions } from './provider-solver-driver.js';
 export { DurableJobWatchService } from './long-job-watch.js';
 export * from './compaction.js';
 export * from './local-resume.js';

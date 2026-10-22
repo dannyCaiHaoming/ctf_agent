@@ -11,7 +11,9 @@ const compact = (procedureTool = 'job.run', command = [process.execPath, 'solve.
   kind: 'dispatch', claim: 'the staged script decodes the supplied challenge text',
   falsifier: 'a successful complete run returns the original literal text unchanged',
   expected_observation: 'stdout contains a decoded flag-shaped line',
-  minimal_experiment: 'run the staged decoder once and inspect its complete output',
+  expected_support: 'stdout contains the expected decoded flag-shaped line',
+  expected_refutation: 'a successful complete run returns the original literal text unchanged',
+  objective: 'run the staged decoder once and inspect its complete output',
   procedure: [{ tool: procedureTool, input: { command } }]
 } as SolverAction);
 
@@ -68,6 +70,20 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
     } finally { await env.close(); await rm(refRoot, { recursive: true, force: true }); }
   });
 
+  it('resolves model uses paths to immutable refs from the current workspace bytes', async () => {
+    const action = { ...compact(), uses: ['solve.mjs'] } as SolverAction;
+    const { driver } = scripted([action, { kind: 'stop', reason: 'materialized' }]);
+    const env = await setup('t1-script-error', driver, { challenge: { ready: true, description: 'Use the current script', material_refs: [],
+      workspace_files: ['solve.mjs'], snapshot: { generation: 1 } } });
+    try {
+      await env.loop.run();
+      const started = env.state.events().find((event): event is Extract<EventDelta, { kind: 'solver.activity' }> => event.kind === 'solver.activity' && event.activity === 'experiment.started')!;
+      const experiment = started.data.experiment as { plan: { input_refs: Array<{ hash: string; size: number; path: string }> } };
+      expect(experiment.plan.input_refs).toHaveLength(1);
+      expect(await env.artifacts.read(experiment.plan.input_refs[0]!)).toEqual(await env.runtime.workspace('solver').read('solve.mjs'));
+    } finally { await env.close(); }
+  });
+
   it('rejects malformed or out-of-scope proposals', async () => {
     const malformed = { kind: 'dispatch', claim: 'x', falsifier: 'y', expected_observation: 'z', minimal_experiment: 'm', procedure: [{ tool: 'job.run', input: { command: ['node', 'solve.mjs'] }, id: 'model-step' }] };
     const unsupported = { ...compact(), procedure: [{ tool: 'candidate.submit', input: {} }] };
@@ -117,7 +133,8 @@ describe('SolverLoop host-owned dispatch bookkeeping', () => {
       expect(request.observation).toMatchObject({ tool: 'solver.dispatch', outcome: 'failure', failure_code: 'scope_denied' });
       expect(request.observation!.raw).toContain('outside the admitted run scope');
       return { kind: 'dispatch', claim: 'payload is locally readable', falsifier: 'the payload cannot be read',
-        expected_observation: 'payload bytes', minimal_experiment: 'read the staged payload',
+        expected_observation: 'the host retains the payload bytes', expected_support: 'the payload bytes are readable',
+        expected_refutation: 'a complete read contradicts the expected payload bytes', objective: 'read the staged payload',
         procedure: [{ tool: 'workspace.read', input: { path: 'payload.txt' } }] };
     }, request => ({ kind: 'tool', tool: 'workspace.read', input: { path: 'payload.txt' }, step_id: request.experiment!.plan.procedure[0]!.id }),
     { kind: 'stop', reason: 'allowed alternate route completed' }]);

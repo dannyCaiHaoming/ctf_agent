@@ -1,0 +1,101 @@
+{
+  "probe_version": "m1-contract-probe/v3",
+  "fixture_version": "m1-action-contract/v3",
+  "model": {
+    "provider": "volcano_anthropic",
+    "id": "deepseek-v4-flash",
+    "temperature": 0.2
+  },
+  "prompt_template_version": "solver-action-json/v8",
+  "tool_manifest_version": "m1-tools/v2",
+  "attempt_count": 4,
+  "expected_case_count": 4,
+  "complete": true,
+  "provider_responses": 4,
+  "requests_not_sent": 0,
+  "valid_count": 3,
+  "valid_rate": 0.75,
+  "gate_passed": false,
+  "cases": [
+    {
+      "id": "workspace-path-leak",
+      "prior_failure": "Used immutable artifact-store path as workspace.read path.",
+      "attempted": true,
+      "provider_request_state": "response_received",
+      "valid": true,
+      "reason": "selected a valid dispatch without reusing an artifact-store path as a workspace path",
+      "proposal_kind": "dispatch",
+      "observed_action": {
+        "kind": "dispatch",
+        "dispatch_procedure_tools": [
+          "job.run"
+        ]
+      },
+      "provider_usage": {
+        "provenance": "provider_reported",
+        "input_tokens": 1049,
+        "output_tokens": 1551,
+        "model_calls": 1
+      }
+    },
+    {
+      "id": "job-run-step-id",
+      "prior_failure": "job.run sent without its host-known step_id.",
+      "attempted": true,
+      "provider_request_state": "response_received",
+      "valid": true,
+      "reason": "job.run omits host-inferred step_id",
+      "proposal_kind": "tool",
+      "observed_action": {
+        "kind": "tool",
+        "tool": "job.run"
+      },
+      "provider_usage": {
+        "provenance": "provider_reported",
+        "input_tokens": 1285,
+        "output_tokens": 223,
+        "model_calls": 1
+      }
+    },
+    {
+      "id": "nested-dispatch-schema",
+      "prior_failure": "Dispatch invented nested procedures/steps and a string hypothesis.",
+      "attempted": true,
+      "provider_request_state": "response_received",
+      "valid": true,
+      "reason": "compact dispatch parsed and materialized; nested invented schema was not emitted",
+      "proposal_kind": "dispatch",
+      "observed_action": {
+        "kind": "dispatch",
+        "dispatch_procedure_tools": [
+          "job.run"
+        ]
+      },
+      "provider_usage": {
+        "provenance": "provider_reported",
+        "input_tokens": 1112,
+        "output_tokens": 1472,
+        "model_calls": 1
+      }
+    },
+    {
+      "id": "host-bookkeeping",
+      "prior_failure": "Dispatch copied bare hashes and model-authored hypothesis/experiment/step IDs.",
+      "attempted": true,
+      "provider_request_state": "response_received",
+      "valid": false,
+      "reason": "expected compact dispatch, received tool job.run",
+      "proposal_kind": "tool",
+      "observed_action": {
+        "kind": "tool",
+        "tool": "job.run"
+      },
+      "provider_usage": {
+        "provenance": "provider_reported",
+        "input_tokens": 1113,
+        "output_tokens": 231,
+        "model_calls": 1
+      }
+    }
+  ]
+}

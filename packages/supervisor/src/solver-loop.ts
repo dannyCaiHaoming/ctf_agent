@@ -57,16 +57,35 @@ const DispatchSchema = z.object({ kind: z.literal('dispatch'), hypothesis: Hypot
   });
 const DispatchProposalSchema = z.object({
   kind: z.literal('dispatch'), claim: text, falsifier: text, expected_observation: text,
-  minimal_experiment: text, procedure: z.array(z.object({ tool: z.enum(admittedToolNames), input: JsonValueSchema }).strict()).min(1).max(16)
-}).strict();
+  expected_support: text, expected_refutation: text,
+  procedure: z.array(z.object({ tool: z.enum(admittedToolNames), input: JsonValueSchema }).strict()).min(1).max(16),
+  objective: text.optional(), preconditions: z.array(text).max(16).optional(),
+  alternative_explanations: z.array(text).max(16).optional(), uses: z.array(text).max(32).optional()
+}).strict().superRefine((action, context) => {
+  action.procedure.forEach((step, index) => {
+    const parsed = ToolActionSchema.safeParse({ kind: 'tool', tool: step.tool, input: step.input });
+    if (!parsed.success) context.addIssue({ code: z.ZodIssueCode.custom, path: ['procedure', index, 'input'], message: 'procedure input does not match the admitted tool schema' });
+  });
+});
 const ConcludeSchema = z.object({ kind: z.literal('conclude'), verdict: z.enum(['supported', 'rejected', 'inconclusive', 'stale']), rationale: text, evidence_refs: z.array(ImmutableArtifactRefSchema) }).strict();
 const CandidateSchema = z.object({ kind: z.literal('candidate'), value: text, evidence_refs: z.array(ImmutableArtifactRefSchema).min(1) }).strict();
 const StopSchema = z.object({ kind: z.literal('stop'), reason: text }).strict();
 export const SolverActionSchema = z.union([ToolActionSchema, DispatchSchema, DispatchProposalSchema, ConcludeSchema, CandidateSchema, StopSchema]);
+/** Wire contract accepted from a real model; canonical state objects stay host-owned. */
+export const SolverModelActionSchema = z.union([ToolActionSchema, DispatchProposalSchema, ConcludeSchema, CandidateSchema, StopSchema]);
 export type SolverAction = z.infer<typeof SolverActionSchema>;
 type CanonicalDispatch = z.infer<typeof DispatchSchema>;
 type CanonicalSolverAction = z.infer<typeof ToolActionSchema> | CanonicalDispatch | z.infer<typeof ConcludeSchema> | z.infer<typeof CandidateSchema> | z.infer<typeof StopSchema>;
 type CompactDispatchProposal = z.infer<typeof DispatchProposalSchema>;
+
+function resolveWorkspaceUse(path: string, listedFiles: string[]): string | null {
+  if (path.startsWith('/') || path.includes('\\') || path.split('/').some(part => !part || part === '.' || part === '..')) return null;
+  const files = listedFiles.filter(file => !file.endsWith('/'));
+  if (files.includes(path)) return path;
+  if (path.includes('/')) return null;
+  const matches = files.filter(file => file.slice(file.lastIndexOf('/') + 1) === path);
+  return matches.length === 1 ? matches[0]! : null;
+}
 
 /** Apply the same host-owned identity, ref, dependency, and budget bookkeeping used by SolverLoop. */
 export function materializeDispatchProposal(action: CompactDispatchProposal, request: SolverRequest,
@@ -81,17 +100,18 @@ export function materializeDispatchProposal(action: CompactDispatchProposal, req
   };
   const procedure = action.procedure.map((step, index) => ({ id: `step_${index + 1}_${randomUUID()}`, tool: step.tool, input: step.input }));
   const dependencies = structuredClone(request.challenge.snapshot) as Record<string, unknown>;
+  const objective = action.objective ?? action.procedure.map(step => `${step.tool}(${JSON.stringify(step.input)})`).join(' then ');
   const hypothesis = HypothesisSchema.parse({
-    id: hypothesisId, claim: action.claim, preconditions: [], missing_preconditions: [],
-    supporting_refs: [], contradicting_refs: [], alternative_explanations: [], falsifier: action.falsifier,
-    minimal_experiment: action.minimal_experiment, expected_observation: action.expected_observation,
+    id: hypothesisId, claim: action.claim, preconditions: action.preconditions ?? [], missing_preconditions: [],
+    supporting_refs: [], contradicting_refs: [], alternative_explanations: action.alternative_explanations ?? [], falsifier: action.falsifier,
+    minimal_experiment: objective, expected_observation: action.expected_observation,
     state_dependencies: dependencies, required_capabilities: [...new Set(procedure.map(step => step.tool))],
-    route_status: 'queued', next_action: action.minimal_experiment, cost: budget, state: 'proposed'
+    route_status: 'queued', next_action: objective, cost: budget, state: 'proposed'
   });
   const experiment = ExperimentSchema.parse({
-    id: experimentId, hypothesis_id: hypothesisId, objective: action.minimal_experiment,
+    id: experimentId, hypothesis_id: hypothesisId, objective,
     input_refs: structuredClone(legacyInputRefs ?? request.challenge.material_refs), state_dependencies: dependencies, parameters: {}, procedure,
-    expected_support: action.expected_observation, expected_refutation: action.falsifier, budget,
+    expected_support: action.expected_support, expected_refutation: action.expected_refutation, budget,
     repair_budget: 1, stop_condition: 'Replan after the admitted procedure completes or a tool failure prevents a valid observation.',
     expected_artifacts: ['raw tool observations']
   });
@@ -111,13 +131,15 @@ export interface SolverObservation {
 }
 export interface SolverRequest {
   phase: 'solver' | 'strategy'; binding: ResponsibilityBinding;
-  challenge: { ready: boolean; description: string; material_refs: ImmutableArtifactRef[]; snapshot: Record<string, unknown> };
+  challenge: { ready: boolean; description: string; material_refs: ImmutableArtifactRef[]; workspace_files?: string[]; snapshot: Record<string, unknown> };
   experiment: ReturnType<HypothesisManager['experiment']> | null;
   observation: SolverObservation | null; strategy_reason: string | null;
   remaining: { wall_ms: number; steps: number; tools: number; tokens: number };
 }
 /** Provider adapters own credential/model parsing and return authoritative usage, never worker-supplied usage. */
 export interface SolverDriver {
+  /** Real provider responses must satisfy the minimal model-output contract. */
+  modelOutput?: boolean;
   decide(request: SolverRequest, control: { signal: AbortSignal; maxTokens: number }): Promise<{ action: SolverAction; usage: SolverUsage }>;
 }
 export interface CandidateResolution {
@@ -296,7 +318,7 @@ export class SolverLoop {
         ]);
         this.used.tokens -= maxTokens;
         usageRecorded = true; this.accountUsage(response.usage, began, maxTokens, null, response.action);
-        const action = SolverActionSchema.safeParse(response.action);
+        const action = (this.options.driver.modelOutput ? SolverModelActionSchema : SolverActionSchema).safeParse(response.action);
         if (!action.success) throw new SolverFailure('output_parse_error', action.error.toString());
         return await this.hostBookkeep(action.data, request);
       } catch (error) {
@@ -374,12 +396,29 @@ export class SolverLoop {
       const proposal = DispatchProposalSchema.parse({
         kind: 'dispatch', claim: action.experiment.objective,
         falsifier: action.experiment.expected_refutation, expected_observation: action.experiment.expected_support,
-        minimal_experiment: action.experiment.objective,
+        expected_support: action.experiment.expected_support, expected_refutation: action.experiment.expected_refutation,
+        objective: action.experiment.objective,
         procedure: action.experiment.procedure.map(({ tool, input }) => ({ tool, input }))
       });
       return this.hostBookkeep(proposal, request, action.experiment.input_refs);
     }
-    return materializeDispatchProposal(action, request, legacyInputRefs);
+    let resolvedRefs = legacyInputRefs;
+    if (action.uses !== undefined) {
+      const workspace = this.options.runtime.workspace(this.binding.task_id);
+      const listed = new Set(request.challenge.workspace_files ?? []);
+      resolvedRefs = [];
+      for (const path of action.uses) {
+        const resolvedPath = resolveWorkspaceUse(path, [...listed]);
+        if (!resolvedPath) {
+          throw new SolverFailure('scope_denied', `dispatch use is outside the listed workspace: ${path}`, 0, undefined, true);
+        }
+        let ref: ImmutableArtifactRef;
+        try { ref = this.keep(await this.options.artifacts.publish(await workspace.read(resolvedPath))); }
+        catch { throw new SolverFailure('scope_denied', `dispatch use is not a readable workspace file: ${path}`, 0, undefined, true); }
+        this.options.state.addCanonicalArtifact(ref); resolvedRefs.push(ref);
+      }
+    }
+    return materializeDispatchProposal(action, request, resolvedRefs);
   }
 
   private async tool(action: ToolAction): Promise<void> {

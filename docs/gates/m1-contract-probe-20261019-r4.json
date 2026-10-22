@@ -1,0 +1,93 @@
+{
+  "probe_version": "m1-contract-probe/v2",
+  "fixture_version": "m1-action-contract/v2",
+  "model": {
+    "provider": "volcano_anthropic",
+    "id": "deepseek-v4-flash",
+    "temperature": 0.2
+  },
+  "prompt_template_version": "solver-action-json/v7",
+  "tool_manifest_version": "m1-tools/v2",
+  "attempt_count": 4,
+  "expected_case_count": 4,
+  "complete": true,
+  "provider_responses": 3,
+  "requests_not_sent": 0,
+  "valid_count": 1,
+  "valid_rate": 0.25,
+  "gate_passed": false,
+  "cases": [
+    {
+      "id": "workspace-path-leak",
+      "prior_failure": "Used immutable artifact-store path as workspace.read path.",
+      "attempted": true,
+      "provider_request_state": "response_received",
+      "valid": false,
+      "reason": "expected workspace.read, received dispatch",
+      "proposal_kind": "dispatch",
+      "observed_action": {
+        "kind": "dispatch",
+        "dispatch_procedure_tools": [
+          "job.run"
+        ]
+      },
+      "provider_usage": {
+        "provenance": "provider_reported",
+        "input_tokens": 999,
+        "output_tokens": 383,
+        "model_calls": 1
+      }
+    },
+    {
+      "id": "job-run-step-id",
+      "prior_failure": "job.run sent without its host-known step_id.",
+      "attempted": true,
+      "provider_request_state": "response_received",
+      "valid": false,
+      "reason": "expected one job.run tool action",
+      "proposal_kind": "dispatch",
+      "observed_action": {
+        "kind": "dispatch",
+        "dispatch_procedure_tools": [
+          "job.run"
+        ]
+      },
+      "provider_usage": {
+        "provenance": "provider_reported",
+        "input_tokens": 1235,
+        "output_tokens": 328,
+        "model_calls": 1
+      }
+    },
+    {
+      "id": "nested-dispatch-schema",
+      "prior_failure": "Dispatch invented nested procedures/steps and a string hypothesis.",
+      "attempted": true,
+      "provider_request_state": "unknown",
+      "valid": false,
+      "reason": "provider request timed out after 30000ms; provider outcome and usage are unknown",
+      "provider_usage": null
+    },
+    {
+      "id": "host-bookkeeping",
+      "prior_failure": "Dispatch copied bare hashes and model-authored hypothesis/experiment/step IDs.",
+      "attempted": true,
+      "provider_request_state": "response_received",
+      "valid": true,
+      "reason": "host injected matching IDs, full immutable refs, and bounded budget",
+      "proposal_kind": "dispatch",
+      "observed_action": {
+        "kind": "dispatch",
+        "dispatch_procedure_tools": [
+          "job.run"
+        ]
+      },
+      "provider_usage": {
+        "provenance": "provider_reported",
+        "input_tokens": 1063,
+        "output_tokens": 461,
+        "model_calls": 1
+      }
+    }
+  ]
+}
