@@ -273,7 +273,8 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const context = effectiveContext(profile.context);
   const control = new ControlService({ context, experienceStore:experience, completionJudges:options.completionJudges, client, runId, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
     reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
-    httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops },
+    httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops,
+    targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs },
     expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
     ...(toolImage ? { toolImage: toolImage.id, toolMounts: crates?.mounts } : {}) });
   attach(control);
@@ -475,7 +476,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   await save(join(real.evidence, 'assets.json'), { productRevision, copies });
   await save(join(real.state, 'run.json'), { runId, status, rootResult, rootSessionId: rootId || null, sessions: [...sessionIds], rootContinuations,
     deadlineMs, agentOptions: merged.effective, opencodeVersion: engine.version, model: loaded.config.model, configSha256: sha256(JSON.stringify({ ...config, plugin: undefined })), productRevision,
-    learning:learningSummary,context,budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal,
+    learning:learningSummary,context,budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
     paths: real, timeline });
   return { code: status === 'completed' ? 0 : 1, status, runDir };
 }

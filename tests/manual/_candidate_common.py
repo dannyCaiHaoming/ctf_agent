@@ -324,6 +324,20 @@ def stop_attribution(audit, root_session_id, root_expires_at):
         if last_note is not None and (last_note.get('detail') or {}).get('route') == 'stop_and_report':
             final_note = audit_event_ref(last_note, 'coordinator', route='stop_and_report')
 
+    # G §4.7: host-computed, never the model's own account. The final stop note names no challenge, so every challenge whose
+    # last target.unreachable event before the note is `established` counts (exact when the run has one challenge).
+    unreachable = None
+    if final_note is not None:
+        latest = {}
+        for a in events:
+            detail = a.get('detail') or {}
+            if a.get('op') == 'target.unreachable' and a['seq'] < final_note['seq'] and detail.get('state') in ('established', 'cleared'):
+                latest[detail.get('challenge') or a.get('challengeId')] = a
+        standing = {k: v for k, v in latest.items() if (v.get('detail') or {}).get('state') == 'established'}
+        if standing:
+            newest = max(standing.values(), key=lambda a: a['seq'])
+            unreachable = audit_event_ref(newest, 'host', challenges=sorted(str(k) for k in standing))
+
     final_at = final_note['at'] if final_note else None
     # Dispatch and recommendation are separate evidence. Neither proves Coordinator adoption.
     return {
@@ -334,6 +348,7 @@ def stop_attribution(audit, root_session_id, root_expires_at):
         'remaining_at_final_stop_note_min': round((root_expires_at - final_at) / 60000, 2)
         if is_number(root_expires_at) and final_at is not None else None,
         'stop_marked': stop_marked,
+        'target_unreachable': unreachable,
     }
 
 

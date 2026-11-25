@@ -334,3 +334,62 @@ describe('HTTP body-bound evidence facts', () => {
     } finally { await new Promise<void>(done => server.close(() => done())); }
   });
 });
+
+describe('G §4.7 transport error classification', () => {
+  const operation = (events: Array<{ event: string; detail?: unknown }> = []) => ({
+    run: 'legacy-fixture', sessionID: 'session', callID: '1', signal: new AbortController().signal, deadline: Date.now() + 60000,
+    onHop: (event: 'started' | 'responded' | 'refused', detail?: unknown) => { events.push({ event, detail }); }
+  });
+  const codeOf = (promise: Promise<unknown>) => promise.then(() => 'allowed', (error: { code?: string }) => error.code ?? 'error');
+  const adapter = (target: string, resolve?: (hostname: string) => Promise<string[]>) =>
+    createHttpTools({ target, jar: new CookieJar(), workDir: root, resolve });
+
+  it('reports a closed port as connection refused with the address and port that hop connected to', async () => {
+    const server = createServer((_q, r) => r.end('x'));
+    const port = await listen(server);
+    await new Promise<void>(done => server.close(() => done()));
+    const events: Array<{ event: string; detail?: unknown }> = [];
+    const origin = `http://127.0.0.1:${port}`;
+    expect(await codeOf(adapter(origin).request({ url: origin + '/' }, operation(events)))).toBe('connection refused');
+    expect(events).toEqual([{ event: 'started', detail: undefined }, { event: 'refused', detail: { address: '127.0.0.1', port } }]);
+  });
+
+  it('reports a destroyed connection as connection reset without a refused event', async () => {
+    const server = createServer(q => { q.socket.destroy(); });
+    const port = await listen(server);
+    const events: Array<{ event: string; detail?: unknown }> = [];
+    const origin = `http://127.0.0.1:${port}`;
+    try {
+      expect(await codeOf(adapter(origin).request({ url: origin + '/' }, operation(events)))).toBe('connection reset');
+      expect(events.map(e => e.event)).toEqual(['started']);
+    } finally { server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
+  });
+
+  it('maps resolver errors to dns failure and keeps unlisted errors as network', async () => {
+    const events: Array<{ event: string; detail?: unknown }> = [];
+    const failing = (code?: string) => async () => { throw Object.assign(new Error('synthetic'), code ? { code } : {}); };
+    for (const code of ['ENOTFOUND', 'EAI_AGAIN']) {
+      expect(await codeOf(adapter('http://name.test:9', failing(code)).request({ url: 'http://name.test:9/' }, operation(events)))).toBe('dns failure');
+    }
+    expect(await codeOf(adapter('http://name.test:9', failing()).request({ url: 'http://name.test:9/' }, operation(events)))).toBe('network');
+    expect(await codeOf(adapter('http://name.test:9', failing('EACCES')).request({ url: 'http://name.test:9/' }, operation(events)))).toBe('network');
+    expect(events).toEqual([]);
+  });
+
+  it('leaves 5xx responses and timeouts as they were', async () => {
+    const server = createServer((q, r) => {
+      if (q.url === '/hang') { r.writeHead(200); r.write('partial'); return; }
+      r.writeHead(503); r.end('down');
+    });
+    const port = await listen(server);
+    const origin = `http://127.0.0.1:${port}`;
+    const events: Array<{ event: string; detail?: unknown }> = [];
+    try {
+      await expect(adapter(origin).request({ url: origin + '/' }, operation(events))).resolves.toMatchObject({ status: 503 });
+      expect(events.map(e => e.event)).toEqual(['started', 'responded']);
+      events.length = 0;
+      expect(await codeOf(adapter(origin).request({ url: origin + '/hang', timeout_ms: 200 }, operation(events)))).toBe('timeout');
+      expect(events.map(e => e.event)).toEqual(['started']);
+    } finally { server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
+  });
+});

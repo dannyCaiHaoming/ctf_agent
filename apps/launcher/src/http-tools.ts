@@ -27,6 +27,23 @@ const REFUSED_REQUEST_HEADERS = new Set(['connection', 'keep-alive', 'transfer-e
 /** Thrown for any refusal; `code` is a fixed short reason, never request content. */
 export class HttpRefused extends Error { constructor(readonly code: string) { super(code); } }
 
+/** G §4.7: Node transport error codes mapped to the fixed refusal codes; anything unlisted stays `network`. */
+const TRANSPORT_CODES: Record<string, string> = {
+  ECONNREFUSED: 'connection refused',
+  ECONNRESET: 'connection reset', EPIPE: 'connection reset',
+  ENOTFOUND: 'dns failure', EAI_AGAIN: 'dns failure',
+  EHOSTUNREACH: 'host unreachable', ENETUNREACH: 'host unreachable'
+};
+
+function transportCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && Object.hasOwn(TRANSPORT_CODES, code)) return TRANSPORT_CODES[code]!;
+  // Multi-address connection attempts wrap the per-address errors.
+  const first = (error as { errors?: unknown[] } | null)?.errors?.[0];
+  const nested = (first as { code?: unknown } | undefined)?.code;
+  return typeof nested === 'string' && Object.hasOwn(TRANSPORT_CODES, nested) ? TRANSPORT_CODES[nested]! : 'network';
+}
+
 export interface RedirectHop {
   origin: string;
   path: string;
@@ -89,8 +106,9 @@ export interface HttpOperation {
   readonly signal: AbortSignal;
   readonly deadline: number;
   capture?: (bytes: Buffer, complete: boolean, http: HttpResponseFacts) => void;
-  /** Host accounting (G §5.6): an in-scope hop's request was created, or its full response was read. */
-  onHop?: (event: 'started' | 'responded') => void;
+  /** Host accounting (G §5.6): an in-scope hop's request was created, its full response was read, or the connection
+   * was refused (G §4.7; `detail` is the address and port that hop actually connected to). */
+  onHop?: (event: 'started' | 'responded' | 'refused', detail?: { address: string; port: number }) => void;
   /** Reserves a hop just before request creation. Returns a refusal code or a callback to undo an unused reservation. */
   admitHop?: () => string | (() => void);
 }
@@ -106,6 +124,8 @@ export function createHttpTools(options: HttpToolOptions) {
     if (!operation || !Number.isFinite(operation.deadline)) throw new HttpRefused('operation');
     const deadline = Math.min(Date.now() + timeoutMs, operation.deadline);
     let reason: HttpRefused | undefined;
+    /** The hop whose request exists and has no response yet; only its transport error can be a refused connection. */
+    let attempt: { address: string; port: number } | undefined;
     let rejectStopped!: (error: HttpRefused) => void;
     const stopped = new Promise<never>((_, reject) => { rejectStopped = reject; });
     // A pre-aborted signal may reject before the first await; keep it handled in every path.
@@ -140,6 +160,7 @@ export function createHttpTools(options: HttpToolOptions) {
       let currentMethod = method;
       let currentBody = body;
       for (;;) {
+        attempt = undefined;
         check();
         // System DNS itself cannot be cancelled; the wait is cancellable and late results have no continuation.
         const address = await Promise.race([pin(current, resolve), stopped]);
@@ -148,6 +169,7 @@ export function createHttpTools(options: HttpToolOptions) {
         if (typeof admission === 'string') throw new HttpRefused(admission);
         let started = false;
         let pending: Promise<Sent>;
+        attempt = { address, port: Number(current.port) || (current.protocol === 'https:' ? 443 : 80) };
         try {
           pending = send({
             url: current, method: currentMethod, headers, body: currentBody, address, jar: options.jar,
@@ -162,6 +184,7 @@ export function createHttpTools(options: HttpToolOptions) {
           if (!started) admission?.();
         }
         const response = await Promise.race([pending, stopped]);
+        attempt = undefined;
         operation.onHop?.('responded');
         check();
         options.jar.store(current, response.headers['set-cookie']);
@@ -195,7 +218,9 @@ export function createHttpTools(options: HttpToolOptions) {
     } catch (error) {
       if (reason) throw reason;
       if (error instanceof HttpRefused) throw error;
-      throw new HttpRefused('network');
+      const code = transportCode(error);
+      if (code === 'connection refused' && attempt) operation.onHop?.('refused', attempt);
+      throw new HttpRefused(code);
     } finally {
       clearTimeout(timer);
       operation.signal.removeEventListener('abort', onAbort);

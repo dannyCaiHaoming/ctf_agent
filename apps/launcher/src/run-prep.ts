@@ -14,7 +14,7 @@ interface Reachability { checkedAt: string; reachable: boolean; timeoutMs: numbe
 interface Pinned { name: string; source: string | null; sha256: string; bytes: number; content: Buffer }
 
 /** One TCP connect, closed immediately, nothing sent. */
-function checkReachable(host: string, port: number, timeoutMs: number): Promise<Reachability> {
+export function checkReachable(host: string, port: number, timeoutMs: number): Promise<Reachability> {
   return new Promise(done => {
     const checkedAt = new Date().toISOString();
     const socket = connect({ host, port });

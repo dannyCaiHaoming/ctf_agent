@@ -15,9 +15,14 @@ import type { ToolResult } from '@opencode-ai/plugin/tool';
 import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
 import { createHttpTools, CookieJar, HttpRefused } from './http-tools.js';
 import { HttpLedger, type HttpLimits } from './http-ledger.js';
+import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
+import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
+import { checkReachable } from './run-prep.js';
 
 /** G §4.6 initial values, configurable per run: sustained hops/s and burst per target origin, and sent hops per run. */
 export const DEFAULT_HTTP_LIMITS: HttpLimits = { perSecond: 20, burst: 50, maxHopsPerRun: 5000 };
+/** G §4.7 initial values: refused connections per challenge before the TCP recheck (0 disables), and the minimum span between the first and the latest. */
+export const DEFAULT_TARGET_UNREACHABLE = { refusals: 10, spanMs: 300000 };
 import { JobManager, JobRefused, ToolContainers, type JobBinding } from './job-tools.js';
 import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactSource } from './artifact-tools.js';
 import { VerificationResults,fixEvidence } from './verification-results.js';
@@ -71,7 +76,7 @@ export class ControlDenied extends Error {
     const bare = code === 'budget' ? 'budget denied' : `denied: ${code}`;
     const fixedHint = FIXED_HINTS[code];
     super(code === 'dispatch' && detail ? `${bare}: ${detail}${hint ? `. ${hint}` : ''}`
-      : code === 'read path' && hint ? `${bare}. ${hint}`
+      : (code === 'read path' || code === 'connection refused') && hint ? `${bare}. ${hint}`
       : fixedHint ? `${bare}. ${fixedHint}` : bare);
     this.auditMessage = bare;
   }
@@ -92,6 +97,10 @@ export interface RunBudget {
   httpRatePerSecond?: number;
   httpBurst?: number;
   maxHttpHops?: number;
+  /** G §4.7: refused connections (same challenge target) before the TCP recheck; 0 turns the judgement off. Absent takes DEFAULT_TARGET_UNREACHABLE. */
+  targetUnreachableRefusals?: number;
+  /** G §4.7: minimum span from the first to the latest counted refusal, in milliseconds. */
+  targetUnreachableSpanMs?: number;
 }
 
 export interface Binding {
@@ -189,6 +198,9 @@ export interface ControlOptions {
   toolImage?: string;
   /** Read-only mounts added to every tool container (prefetched crates, design §7); ignored without toolImage. */
   toolMounts?: ReadonlyArray<{ source: string; target: string }>;
+  /** G §4.7 injection points: epoch clock and TCP recheck for the target-unreachable judgement. Default Date.now and run preparation's check. */
+  targetClock?: () => number;
+  targetProbe?: ReachabilityProbe;
 }
 
 export class ControlService {
@@ -224,6 +236,8 @@ export class ControlService {
   private readonly httpMonotonicNow: () => number;
   private readonly httpBuckets = new Map<string, { tokens: number; at: number }>();
   private httpHopsAdmitted = 0;
+  /** G §4.7: judgement of refused connections per challenge target; facts go to the audit, the Coordinator header and run metadata. */
+  private readonly reachability: TargetReachability;
   private readonly jars = new Map<string, CookieJar>();
   private readonly jobs: JobManager;
   private readonly publications = new ArtifactPublisher();
@@ -272,6 +286,22 @@ export class ControlService {
     this.httpLimits = { perSecond, burst, maxHopsPerRun };
     this.httpMonotonicNow = options.httpMonotonicNow ?? (() => performance.now());
     this.httpLedger = new HttpLedger(Date.now, this.httpLimits, this.httpMonotonicNow);
+    const {
+      targetUnreachableRefusals: refusals = DEFAULT_TARGET_UNREACHABLE.refusals,
+      targetUnreachableSpanMs: spanMs = DEFAULT_TARGET_UNREACHABLE.spanMs
+    } = options.budget;
+    if (!Number.isSafeInteger(refusals) || refusals < 0) throw new Error('invalid target unreachable refusals');
+    if (!Number.isSafeInteger(spanMs) || spanMs <= 0) throw new Error('invalid target unreachable span');
+    this.reachability = new TargetReachability({ refusals, spanMs, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
+      onChange: change => this.recordTargetUnreachable(change) });
+  }
+
+  /** Per challenge: the latest target.unreachable fact and whether it still holds; `{}` when none occurred. */
+  targetUnreachableSnapshot(): TargetUnreachableSnapshot { return this.reachability.snapshot(); }
+  private recordTargetUnreachable(change: TargetReachabilityChange): void {
+    const { fact } = change;
+    this.record(change.source, 'target.unreachable', true, undefined, { state: change.state, challenge: change.challengeId, origin: fact.origin, count: fact.count,
+      firstSeenAt: fact.firstSeenAt, confirmedAt: fact.confirmedAt, ...(change.clearedAt === undefined ? {} : { clearedAt: change.clearedAt }) });
   }
 
   /** Removes every per-session tool container; call after all jobs have been stopped at the end of the run. */
@@ -575,8 +605,10 @@ export class ControlService {
       const rows=store.allRecords(run,c.id),mine=executions.filter(e=>e.challengeId===c.id),host=this.workbookHost(binding,c,this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===c.id).map(p=>({ref:p.ref,kind:p.source.kind,size:p.size})));
       const byRole:Record<string,{total:number;running:number}>={};
       for(const e of mine){const r=byRole[e.role]??={total:0,running:0};r.total++;if(e.state==='running')r.running++;}
+      const unreachable=this.reachability.fact(c.id);
       return {id:c.id,rows,active:mine.length>0||activeEntries(rows).length>0,
-        host:{submission:host.goal.submission,packages:host.candidate_host.packages,completions:host.candidate_host.completions,executions:byRole}};
+        host:{submission:host.goal.submission,packages:host.candidate_host.packages,completions:host.candidate_host.completions,executions:byRole,
+          ...(unreachable?{target_unreachable:{origin:unreachable.origin,first_seen_at:new Date(unreachable.firstSeenAt).toISOString(),count:unreachable.count,confirmed_at:new Date(unreachable.confirmedAt).toISOString()}}:{})}};
     }).filter(c=>c.active).map(({active:_a,...c})=>c);
     const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-Date.now())/60000),clean);
     const current=coordinatorBase(workbook.view,digest),version=current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
@@ -1350,7 +1382,12 @@ export class ControlService {
             const resource=randomUUID(); let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
             const challengeId=binding.challengeId!;
             const response=await adapter.request(args, { ...operation, signal: operation.controller.signal, capture:(bytes,complete,http)=>{captured={bytes,complete,http};},
-              onHop: event => event === 'started' ? this.httpLedger.hopStarted(challengeId) : this.httpLedger.hopResponded(challengeId),
+              onHop: (event, detail) => {
+                if (event === 'started') this.httpLedger.hopStarted(challengeId);
+                else if (event === 'responded') { this.httpLedger.hopResponded(challengeId); this.reachability.responded(challengeId, binding.sessionID); }
+                else if (detail) this.reachability.refused(challengeId, { origin: new URL(target).origin, ...detail, source: binding.sessionID,
+                  probeTimeoutMs: this.options.challenges?.find(c => c.id === challengeId)?.reachability?.timeoutMs ?? DEFAULT_REACHABILITY_TIMEOUT_MS });
+              },
               admitHop: () => {
                 const admission = this.admitHttpHop(target);
                 if (typeof admission === 'string') this.httpLedger.hopRejected(challengeId, admission);
@@ -1520,7 +1557,10 @@ export class ControlService {
           const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused ? error.code :
             operation.controller.signal.aborted ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'failed';
           this.settleResource(operation, reason);
-          throw error instanceof ControlDenied ? error : new ControlDenied(reason);
+          // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
+          const unreachable = reason === 'connection refused' ? this.reachability.fact(binding.challengeId!) : undefined;
+          throw error instanceof ControlDenied ? error : new ControlDenied(reason, undefined, unreachable
+            ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.` : undefined);
         } finally { if (!keep) operation.detachRpc?.(); }
       })();
       operation.done = work; return work;

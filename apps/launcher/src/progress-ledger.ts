@@ -214,6 +214,7 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
     case 'root.continuation': return pick(detail, ['sequence', 'assistantMessageID'], redactions);
     case 'budget_reached': return pick(detail, ['observedTokens'], redactions);
     case 'stop_marked': return pick(detail, ['reason'], redactions);
+    case 'target.unreachable': return pick(detail, ['state', 'challenge', 'origin', 'count', 'firstSeenAt', 'confirmedAt', 'clearedAt'], redactions);
     case 'aborted': case 'stop_enumerated': case 'usage.read': return pick(detail, ['sessions', 'reason'], redactions);
     default: return {};
   }

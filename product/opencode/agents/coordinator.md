@@ -58,6 +58,7 @@ mode: primary
 - `stop_and_report` 表示放棄本題剩餘的時間，不是一輪沒有進展後的預設動作。以本題前幾輪 Solver 的用時判斷剩餘時間（`remaining_min`）還夠再一輪時，結束前先做到：
   - 工作簿中每條 open 的問題，以 `answered` 或 `dropped` 條目取代並寫明原因；open 的假設由 Recon／Solver 改狀態，你在 `ctf_progress_note` 中逐條說明為何不再驗證（附條目 id）。
   - Recovery Critic 建議 `redirect` 時，按建議換路，或在 `ctf_progress_note` 寫明不採納的理由與依據。本題還沒派過 Critic 的，先派一次，附上述未決條目。
+- 工作簿該題標頭的 host 欄出現 `target_unreachable`（宿主複核確認目標端口持續拒絕連線）時，可直接以 `stop_and_report` 結束該題：不受上面剩餘時間的限制，也不必先派 Recovery Critic；`ctf_progress_note` 的 `capabilityGap` 記 `environment`，並寫明該事實的 `first_seen_at`。工作簿中有 proposed 候選時照舊：先派 Engineer 整理或請 Solver 撤回，因為 flag 可能在目標關閉前已取得，打包與驗證未必需要目標。該欄消失表示目標又有回應，改按原規則判斷。
 - `capabilityGap` 只記錄給題後復盤，不是結束理由；仍以現有能力處理其他未決問題。
 - 未決條目都已關閉或說明、Critic 建議已處理，或剩餘時間不夠一輪時，才以 `stop_and_report` 結束，並在 note 中寫明剩餘分鐘數與未處理的條目 id。
 

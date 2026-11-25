@@ -116,7 +116,7 @@ export const COORDINATOR_MAX_CHARS=8000,COORDINATOR_LINE=120;
 const REF_SLOTS=new Set<WorkbookSlot>(['facts','refuted','hypotheses']);
 export interface CoordinatorChallenge {
   id:string;rows:any[];
-  host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>};
+  host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string}};
 }
 type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;evidence_refs?:string[]};
 /** Coordinator short row: id, author role and status (the slot is the list it sits in); hypotheses and candidates keep their cleaned evidence refs. */
