@@ -1,6 +1,6 @@
 # Coordinator／Recon／Solver：決策上下文與責任調整
 
-**狀態（2026-11-19）：** 進行中。§6.1 工作簿與假設證據引用已落地，配對候選結果持平，解題收益未驗證；§6.3 停止規則已有 3 次變更後觀察，只部分遵守，效果未定；候選寫入後交回的合成對照結論 unknown、不實作。固定決策點合成對照已結束並暫緩，Q2–Q5 未成立；§6.2 未更新條目提示不實作，§6.4 尚未開始。
+**狀態（2026-11-19）：** 進行中。§6.1 工作簿與假設證據引用已落地，配對候選結果持平，解題收益未驗證；§6.3 停止規則已有 3 次變更後觀察，只部分遵守，效果未定；候選寫入後交回的合成對照結論 unknown、不實作。固定決策點合成對照已結束並暫緩，Q2–Q5 未成立；§6.2 未更新條目提示不實作，§6.4 尚未開始。§6.3 目標不可達時的收尾為候選、未實作。
 
 本文是[核心 design v1](2026-10-22-ctf-agent-design-v1.md) C 的子設計，負責三角色之間的問題歸屬、決策交接與驗證方法，此範圍的細節以本文為準。既有產品行為仍以實作及原子設計為準，本文的候選不是已生效契約。
 
@@ -189,7 +189,7 @@ Engineer、Verifier 與裁判的權限不合併，「Solver 宣稱候選」不�
 | 未決問題 | Coordinator 為主；Recon／Solver 可提出 | 下一個要回答的問題，即派單單位 |
 | 材料目錄 | host（發布時） | artifact ref＋kind＋size；以 context 的 `state.publications` 呈現，不在工作簿內重複（見下方「host 接口的實作結果」） |
 | 候選狀態 | Solver 提出或撤回；已打包與提交結果由 host 從 package 與 completion 記錄計算 | 有無候選材料、是否已打包、提交結果 |
-| host 事實 | host | 剩餘時間、派單次數、回合時長 |
+| host 事實 | host | 剩餘時間、派單次數、回合時長；目標不可達事實（候選，判定見 [G §4.7](2026-10-23-design-v1-g-solver-minimal.md#47-傳輸錯誤分類與目標不可達候選未實作)） |
 
 - 事實與假設由實際做實驗的角色寫，問題排序由 Coordinator 寫；Coordinator 不改寫事實欄。
 - 條目是作者判斷，不是工具事實。取代權按角色而非 session：新 Solver session 可以取代先前 Solver 的條目，這正是承接所需；Recon 與 Solver 不能互相取代，發現衝突時追加反證並以 related_ids 關聯，host 不自動裁定。唯一例外是 Coordinator 可取代任何角色的未決問題條目，因為問題排序歸它。
@@ -386,6 +386,10 @@ Engineer、Verifier 與裁判的權限不合併，「Solver 宣稱候選」不�
   - **驗收：** 規則寫入後，在未解出的 run 中核對：結束時 open 條目是否都已關閉或說明、Critic 建議是否被承接、結束時剩餘分鐘數，以及多出的回合有沒有**新的判別性觀察或候選**。關閉條目、增加 note 或把時間用完都不算有效探索的證明；若 blocker 是同一個授權／DAC 邊界，關閉條目也不改變可解性。只看行為，不以解出率判定規則成敗。
 - **提前結束不是停止規則缺口（2026-11-19 離線歸因，[gate](../../gates/stop-attribution-20261119/summary.json)）。** 只讀兩批 15 個未解 run 的 `progress.note` 路由序列、`capabilityGap.kind` 與派單時點，不讀 blocker 正文，判斷停止落在哪一層。結果：13／15 在結束前派過 Recovery Critic（未派的 2 次剩餘都不足 5 分鐘，規則允許略過），9／15 的路由序列出現 redirect 且前一輪有界實驗確有執行。最後一筆 `capabilityGap.kind` 為 environment 7、tool 4、skill 2、coordination 1、reference 1——也就是 11／15 停在環境或工具邊界（如目標秘密只在容器執行輸出、缺依賴受不取外部規則所限、job 沙箱看不到目標、授權埠外），4／15 是方法側缺口。先前「Critic 之後只工作 0–1.7 分鐘即停」的觀察，成因是 Critic 的 redirect 本身就是一次短的有界實驗（一組 HTTP 或一個 job），很快有結果或撞到既有邊界，不是把 Critic 當成結束前的儀式。因此不改停止規則，也不據此推進剩餘時間重開。
   - **要處理的是方法側，不是收尾。** 4 個方法側缺口與 §6.3 既有結論同向：ezoj 的 3 次 environment 把 `/flag` 不可讀當成不可解，與同題 on-2 另一條執行路徑成功矛盾（[B §7.1](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)），是「把未測當已否定／未先驗證達成條件是否觸及目標」的方法缺口，歸 [B §7 第 5 項](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)選題，不在本節。gate 只存路由與 kind 枚舉，無技術細節。
+- **目標不可達時的收尾（候選，未實作）。** host 事實出現 `target.unreachable`（[G §4.7](2026-10-23-design-v1-g-solver-minimal.md#47-傳輸錯誤分類與目標不可達候選未實作)）時，Coordinator 可以直接以 `stop_and_report` 結束該題，不受「無候選時結束」的剩餘時間限制，也不必先派 Critic；note 的 `capabilityGap` 記 environment。有 proposed 候選時照舊先派 Engineer 或請 Solver 撤回：flag 可能在目標關閉前已取得，打包與驗證未必需要目標。
+  - **為何交給 Coordinator：** 停止規則本來由角色檔承擔，host 不加結束閘門（同上「規則」一項）。host 只提供經 TCP 複核的事實，deadline 與預算停止照舊兜底。Coordinator 只在 Solver 交回後才看到事實，所以 G §4.7 也讓解題角色在拒絕句中直接看到明確錯誤與交回提示；回合有上限、到點交回（[否定證據 §4](2026-10-25-design-v1-negative-evidence-and-route-review.md#4-长执行内部的停滞)）。
+  - **停止歸因：** 不新增 run 的 stopReason。Coordinator 最後一筆 route 為 `stop_and_report`、且當時該題的不可達事實仍成立時，報告的停止歸因記為 `target_unreachable`。這個值由 host 從審計記錄計算，不採模型自述。
+  - **待驗證：** 角色檔規則是否被遵守、解題角色看到明確錯誤後是否交回，都只能用真實 run 觀察，確定性測試不覆蓋。
 - **候選寫入後的交回（2026-11-19，unknown，不實作）。** 合成對照先觸發門檻 (c)：ready 案例無提醒組 5／5 都在寫入後 ≤3 次工具呼叫即結束，情境重現不了「寫入後繼續漫遊」，所以不判提醒有效、不寫 host 回傳文字。decoy 案例兩組都沒有把未核對舊碼當有效候選交回，門檻 (b) 未觸發；提醒也沒有讓這個行為變多。
 
   | 組 | 無提醒 | 有提醒 | 判定 |
