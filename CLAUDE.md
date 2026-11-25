@@ -34,7 +34,18 @@ Claude Code 會話開發 harness（host、控制層、OpenCode 接入、測試�
 
 ## 模型分工與交接
 
-- 分工是可選的。已明確的機械修改可交給較便宜的模型；運行時除錯、跨組件設計與證據判斷用能力合適的模型。
+- **思考與實現分模型。** 需求判斷、design、plan、交接 brief、驗收與證據判斷是思考；按已定 plan 修改代碼與測試是實現。
+
+  | 用哪邊 | 思考 | 實現 |
+  | --- | --- | --- |
+  | Claude（預設） | Opus，在主 session | Sonnet |
+  | codex（用戶明說用 codex 時） | `gpt-6.2-astra` | `gpt-6.2-sol` |
+
+  - 開 Claude 實現 session 時，`start_session` 顯式傳 `model: "claude-sonnet-5-5"`；不傳會繼承主 session 的 Opus。用 Agent 子代理實現時同樣傳 `model: "sonnet"`。
+  - 用 codex 時同樣顯式指定型號：思考 `codex exec -m gpt-6.2-astra -c model_reasoning_effort=high -s read-only`，實現 `codex exec -m gpt-6.2-sol -c model_reasoning_effort=high -s workspace-write`；brief 由 stdin 傳入，輸出用 `-o` 寫到 `/tmp/ctf-goal`。調用前先用「只回覆 OK」探測型號。sol 沙箱不能開 socket，要本地 server 的測試在沙箱外跑。
+  - 實現方自己寫代碼與跑測試，不再轉派另一邊；用戶沒明說用 codex 時一律走 Claude。
+  - 實現中遇到 design 矛盾、運行時除錯或證據判斷，停下回報主 session，不在實現側改設計。
+  - 實現完成後由主 session 驗收：核對 diff 與測試結果，再回寫 design、刪除 plan。
 - 失敗先判斷是規格、環境、接口還是能力原因；升級模型不代替診斷。
 - 獨立並行或會與已有修改衝突的任務才開新 worktree。新 worktree 不含未提交修改，交接時明確傳遞所需差異；不為交接擅自 commit、stash 或 reset。
 - 交接 brief 帶：目標與操作對象、設計依據與完成條件、工作區基線與修改歸屬、授權來源（涉及模型運行時帶目標、模型／provider、批次與剩餘預算）、證據定位、已知失敗與待驗證項。未經明確授權不 commit／push；跑完就停。
