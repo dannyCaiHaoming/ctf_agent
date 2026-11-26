@@ -1,6 +1,6 @@
 # 文档索引
 
-通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-11-20。
+通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-11-26。
 
 ## 如何按需阅读
 
@@ -25,7 +25,7 @@
 | 修改产品资产布局、固定副本、原生 Skill／Reference 载入 | [A／B 产品资产与 Skill](specs/2026-10-22-design-v1-ab-product-assets.md) | 资产复制、metadata、版本记录已接入；历史无模型 skill → read 连通成立。当前角色准入与 Skill 根内受控 read 已接入，见下方 Skill 核对 §7.2；共用知识目录仍待按需推进。 |
 | 修改角色／Web Skill 中的工具用法，排查旧接口描述 | [产品角色与 Web Skill 契约对齐](specs/2026-10-24-design-v1-product-instruction-contract-alignment.md) | 六份产品文档清理已完成、无模型回归与复核通过；必要清理及剩余收口已提交（`31b10b58`、`f7ad776b`）。不证明模型遵循。 |
 | 修正报告 blocker 的交接、无依据重包或重算比较区间 | [Agent 交接连续性](specs/2026-10-24-design-v1-agent-handoff-continuity.md) | 一般派单、交回与续接见[团队决策 §6.2](specs/2026-11-07-design-v1-team-decision-context.md#62-派單與交回的內容契約)。报告 blocker 和比较区间以交接设计 §5.1、§7 为准，最小修改已实施并通过无模型回归（`77e40a5d`），效率改善未验证。 |
-| 调整 Skill 发现描述、判断适用条件或是否需要拆分 | [Skill 找得到、用得对](specs/2026-10-24-design-v1-skill-discovery-and-use.md) | 已落地（2026-11-20）：Web Skill 入口与条件分区（现为 v7），选用收益未验证；§10 两项触发位置候选已在 harness 备好单变量对照、模型对照待授权，产品端暂缓；§11 列三个 Skill 的入口、决策来源与验证层次。 |
+| 调整 Skill 发现描述、判断适用条件或是否需要拆分 | [Skill 找得到、用得对](specs/2026-10-24-design-v1-skill-discovery-and-use.md) | 已落地（2026-11-20）：Web Skill 入口与条件分区（现为 v7），选用收益未验证；§10 两项触发位置候选已在 harness 备好单变量对照、模型对照待授权，产品端暂缓；§11 列三个 Skill 的入口、决策来源与验证层次；原 `discriminating-experiment` 经配对验证未见正向收益已撤回（§11）。 |
 | 排查启动、运行目录、依赖或结束时证据保存 | [入口与本地调试](specs/2026-10-22-design-v1-entry-local-debug.md) | `apps/launcher` 入口及资料分区、启动／停止／保存已接入；依赖条件见 §4，控制服务与预算停止见 C。 |
 | 修改会话身份绑定、工具准入、预算或任务停止 | [C 控制服务与会话绑定](specs/2026-10-23-design-v1-c-control-service.md) | 前台及 G 原生背景路径、逐次准入、结算与停止已接入；进度摘要见本地练习 design，更完整通知按需推进。§3.1 让 dispatch 拒绝原因对模型可见；§3.2（2026-11-10）处理 read path（按角色区分可用提示，audit 记 rootTag）、artifact source（未发布 ref 的固定提示）、http.request 的 4 次 timeout（确认是请求截止竞态非参数越界，未改代码）与 binding lapsed 截止竞态（audit 记 deadline detail，不改错误码）。 |
 | 修改产物发布、固定候选、独立验证或可信完成 | [D 最小版](specs/2026-10-24-design-v1-d-candidate-verification-minimal.md) | 五接口已接入并完成无模型验收；§7.2 记录一次本地 `mfw` 真实模型整链 verified／accepted／solved。生产裁判部署与秘密隔离仍有缺口。 |
@@ -34,13 +34,13 @@
 | 排查模型误用 workspace 路径或改进工具说明 | [G run 复盘与路径可发现性](specs/2026-10-24-design-v1-g-run-review-and-path-affordance.md) | 路径说明与示例已修正，既有 guard 保留，定向回归通过；修正后的模型遵循未验证。 |
 | 修改进度记录、停滞信号、Critic 判断，或准备练习批次 | [本地三题练习与进度帐本](specs/2026-10-24-design-v1-local-practice-suite-and-progress-ledger.md) | 进度帐本已接入并通过无模型验证，仍有效。mfw、throwback 在多次真实 run 中经 exact judge 核对，seizurecipher 仍未核实。固定三题批框架未采用，题集与验收由 [B §7](specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序) 的 7 题基线及资格检查承接，本三题框架不设正式成功率门槛。 |
 | 排查空交接、length 结束、结果归属或父上下文缺信息 | [结果完整性与交接可见性](specs/2026-10-25-design-v1-run-readiness-and-result-completeness.md) | 已按最小范围接入：同步关联、父展示、多通知消费及 Critic 条件澄清；无模型验收与独立 review 通过，见[实施证据](../gates/g-solver-verification-20261023/run-completeness-20261025/final-implementation/README.md)。child 输出上限自 a7 起为运行设定 32000；最终报告措辞已写入 Coordinator 角色档（§4.1.1），一次手动盘点报告符合措辞要求；角色版本、普遍报告质量与 Critic 调用效果仍未验证。实作 plan 已完成回补并删除。 |
-| 改进通用解题方法、Skill／Reference 与失败归因 | [B 通用解题方法与耗时优化](specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md) | 进行中（2026-11-20）：同版本 7 题基线已跑完（14 run、6 solved、约 5.37M token）；3 题思考设定对照只见方向；候选写入后的交回合成对照结论 unknown、不实作，剩余时间重开保留为假设；方法补齐第一个选题（新证据改写已记结论）的范例已写入 `python-runtime-diagnosis` Reference，效果待同版本配对验证；「判别实验优先」已加入两个角色檔与 `discriminating-experiment` Skill（§8.2，含时间侧信道边界例外），行为效果待配对 run 验证。 |
+| 改进通用解题方法、Skill／Reference 与失败归因 | [B 通用解题方法与耗时优化](specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md) | 进行中（2026-11-26）：同版本 7 题基线已跑完（14 run、6 solved、约 5.37M token）；3 题思考设定对照只见方向；候选写入后的交回合成对照结论 unknown、不实作，剩余时间重开保留为假设；方法补齐第一个选题（新证据改写已记结论）的范例已写入 `python-runtime-diagnosis` Reference，效果待同版本配对验证；「判别实验优先」经 18 run 配对验证未见正向收益（`ac5a1bc0` 实解 2/6 vs 5/6、机制证实 2/6 vs 6/6；`RustAction` 0/3 vs 0/3），已撤回并还原产品资产（§8.2）。 |
 | 排查停滞未触发换路、Critic 复核关键前提或搜索结果有效性 | [否定证据与路线复核](specs/2026-10-25-design-v1-negative-evidence-and-route-review.md) | 搜索取证、事实交接与有界回合交回（§5 候选 D）已接入。配对批次两次 Critic `redirect` 均获承接，停止归因中 13/15 次派过 Critic，9/15 次记录 `redirect` 并在 Critic 后执行了有界实验（[团队决策 §6.3](specs/2026-11-07-design-v1-team-decision-context.md#63-候選與收尾)）。取证、判断及换路的质量仍未验收。 |
 | 修改同步任务交付身份、续接参数继承 | [任务参数继承与同步交付身份](specs/2026-10-25-design-v1-sync-resume-provenance.md) | 同步交付已实现并合入（merge `c120e143`），无模型验证通过；Q5 promotion 按可达性判定记录为限制、未实现。 |
 | 排查 finish=length、空正文或结果分类 | [生成到上限后的空正文与结果恢复](specs/2026-10-26-design-v1-c-empty-result-recovery.md) | 普通完成入口的多轮分类修复已合入；转后台、错误与不支持链的边界保留；实际额度接线与生成改善待验证。 |
 | 追溯旧 r4／r5 Verifier 拒绝原因 | [D 从证据到验证结论](specs/2026-10-26-design-v1-d-evidence-to-completion.md) | 历史问题与证据子文件；当前职责与提交策略以 D 最小版 §5–7 为准。 |
 | 修改 Recon 记录、上下文呈现、经验／lesson 或执行中时间事实 | [Recon 重设计](specs/2026-10-29-design-v1-recon-redesign.md) | 记录、上下文、交回与 episode／lesson 已在真实 runtime 走通，时间事实已落地（`7c414e6e`），长 child 仍常到末段才交回。§4 索引按需读取（默认索引摘要＋`repeat_of`，`context.index`／`context.workbook` 可退回与配对）通过无模型契约测试。2026-11-16 冒烟观察到单次最大投影约 56K→15K bytes、1 次 `recon.read` 展开（[团队决策 §6.1](specs/2026-11-07-design-v1-team-decision-context.md#61-題目工作簿第一片)）。按需读取及经验的解题收益仍未验证。 |
-| 分析 run 墙钟时间、token、思考开关与上下文成本 | [解题延迟与上下文成本](specs/2026-11-04-design-v1-run-latency-and-context-cost.md) | §3.1、§3.2、§3.4 已采用；§3.3 并行与 §3.5 已试路线摘要延后；Coordinator 关闭思考与出处条件修订待配对 run（需另行授权预算）。 |
+| 分析 run 墙钟时间、token、思考开关与上下文成本 | [解题延迟与上下文成本](specs/2026-11-04-design-v1-run-latency-and-context-cost.md) | §3.1、§3.2、§3.4 已采用；§3.3 并行与 §3.5 已试路线摘要延后；Coordinator 关闭思考与出处条件修订待配对 run（需另行授权预算）；§3.4「答错后团队继续」已在 `ac5a1bc0` 观察到 4 次真实恢复样本。 |
 | 决定解题工具映像装什么、x86 程序怎样处理、job 在哪个容器执行 | [工具映像与架构](specs/2026-11-21-design-v1-tool-image-and-architecture.md) | 已落地（2026-11-21，开发部署）：Ubuntu 24.04 ARM64 单一工具映像（含 Pwn／Reverse／Mobile 工具）、x86 用映像内 QEMU；Rust 改用官方稳定版 1.100，launcher 在 run 前依题目 Cargo.lock 预取 crate、只读交给 job；launcher 以 `--tool-image` 启用每会话工具容器，默认关闭；无模型检查 28 项、脚本化整题 run（与宿主模式对照）与独立 Linux arm64 Docker Engine 都通过。真实模型只作观察：旧映像 2 个 run 清单指引已送达、模型注意到但未读，job 未遇网络错误；新映像 2 个 run 预取都完成并挂载，1 个 run 由 recon 读了清单，cargo 只建置模型自写、无依赖的专案，没有建置题目专案；不据此下结论；job 网络暂关，待 G §5.5。 |
 | 评估题目图片能否交给模型观察 | [图像观察](specs/2026-10-29-design-v1-image-observation.md) | 候选 A（`workspace.view` 图像交付）已合入 main；模型能否借看图解题未证实，B／C／D 未做；不是模型调用授权。 |
 | 追溯旧架构取舍、迁移原因或已知教训 | [现状、教训与迁移记录](specs/2026-10-22-ctf-agent-current-state-and-migration.md) | 历史参考，部分状态已过期；优先核对当前实现与详细 design。旧待办、冻结轨迹和里程碑不自动继承。 |

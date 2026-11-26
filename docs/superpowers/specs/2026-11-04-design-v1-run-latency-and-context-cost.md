@@ -1,6 +1,6 @@
 # 解題延遲與上下文成本
 
-**狀態（2026-11-10）：§3.1 去重複、§3.2 Solver 關閉思考、§3.4 Verifier 按條件觸發已採用；§3.3 並行與 §3.5 已試路線摘要延後。Coordinator 關閉思考與 §3.4 出處條件修訂待配對 run 量測（§4），「答錯後團隊繼續」尚無真實樣本。**
+**狀態（2026-11-26）：§3.1 去重複、§3.2 Solver 關閉思考、§3.4 Verifier 按條件觸發已採用；§3.3 並行與 §3.5 已試路線摘要延後。Coordinator 關閉思考與 §3.4 出處條件修訂待配對 run 量測（§4），「答錯後團隊繼續」已在 `ac5a1bc0` 觀察到 4 次真實恢復樣本（§3.4）。**
 
 本文是[核心 design v1](2026-10-22-ctf-agent-design-v1.md) §1.4 的子設計，管一次 run 的牆鐘時間與 token 花在哪、怎麼減。解題方法本身屬於 [B／G 方法與耗時](2026-10-26-design-v1-b-method-generalization-and-efficiency.md)；追加式上下文的契約屬於 [Recon 重設計](2026-10-29-design-v1-recon-redesign.md) §4，本文只改投影內容與發送頻率。各批次的完整數字見 `docs/gates/run-cost-20261104/`，改寫前的逐批敘述見 commit `268813d5` 中的本文。
 
@@ -74,7 +74,7 @@
 
 ### 3.4 Verifier 按條件觸發
 
-**狀態：已採用（直接提交與送驗回退兩條路徑都在真實 run 走通）；不限次數裁判去掉出處條件已實施（`b2dab475`），待真實 run；「答錯後團隊繼續」尚無樣本。**
+**狀態：已採用（直接提交與送驗回退兩條路徑都在真實 run 走通）；不限次數裁判去掉出處條件已實施（`b2dab475`），待真實 run；「答錯後團隊繼續」已在 `ac5a1bc0` 觀察到 4 次真實恢復樣本。**
 
 **問題：** 每次提交都先經 Verifier，約佔牆鐘的 13–26%，常因 `finish=length` 截斷，且實際上常把 Solver 最後一段再執行一遍。至今 10 次 Verifier 判定沒有一次 rejected，從未改變結果；inconclusive 也照常提交並被接受。
 
@@ -91,8 +91,9 @@
 | r21（V1、V2 throwback，M1 mfw；[結果](../../gates/run-cost-20261104/r21-oracle-first.json)） | 裁判不限次數 | 3 次都直接提交、一次被接受，Verifier 從未派出 | 每次省下 Verifier 的 2–3.5 分鐘，解題不變；throwback 的牆鐘差異被其他角色的波動抵消 |
 | r22（mfw；[結果](../../gates/run-cost-20261104/r22-verify-fallback.json)） | 裁判改為 `attempts: limited, max: 3` | 不帶 `result` 被拒 → 派 Verifier（inconclusive）→ 帶 `result` 提交被接受 | 送驗回退路徑走通，沒有重試直接提交，也沒有提前結束 |
 | a1–a3（4 次出處條件拒絕） | 裁判都不限次數 | 3 次經 Verifier 後被接受，從被拒到被接受 148–191 秒；1 次在 deadline 前來不及提交 | 推翻「只認 HTTP 捕獲」的依據；a3 C3 那次的候選是否正確無法從記錄判斷 |
+| `ac5a1bc0` 4 次（[2026-11-26 配對門檻資料](../../gates/discriminating-pair-20261126/README.md)：`pair-05, 06, 07, 13`） | 裁判不限次數、`oracle_first` 先交出錯誤候選（44B／61B／736B） | 先收 `wrong_answer` → 依規則改送 Verifier（`inconclusive`）→ 團隊修正候選為 43B 帶 `result` 提交並 `accepted`／`solved` | 實測驗證「答錯後團隊繼續」與 `wrong_answer` 後強制送驗兩條路徑均可完成恢復 |
 
-**風險與觀察：** 錯誤提交會更早到達 oracle。下一次授權批次記錄 `wrong_answer` 次數及其後 Coordinator 是否繼續派單；出現 Verifier 回 rejected、或同一 run 多次答錯後停止的樣本，回到本節。flag 格式檢查未做，因為題目設定沒有格式欄位。
+**風險與觀察：** 錯誤提交會更早到達 oracle。已觀察到 4 次 `wrong_answer` 後團隊繼續並成功解出；後續批次續記出現 Verifier 回 `rejected` 或多次答錯後停止的樣本。flag 格式檢查未做，因為題目設定沒有格式欄位。
 
 ### 3.5 已試路線摘要
 

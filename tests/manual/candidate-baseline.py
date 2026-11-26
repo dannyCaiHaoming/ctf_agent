@@ -17,7 +17,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _candidate_common import (
-    candidate_audit_timing, dump, is_number, job_stream_metrics, key_of, read_json, token,
+    CONTROL_ROLES, candidate_audit_timing, dump, is_number, job_stream_metrics, key_of, read_json, token,
     workbook_candidates, workbook_view_metrics,
 )
 
@@ -296,6 +296,29 @@ def self_test():
         bad = root / 'bad'
         bad.mkdir()
         assert collect([bad], [])['skipped'][0]['reason'] == 'no_state_run_json'
+
+        override_run = root / 'override-run'
+        (override_run / 'state').mkdir(parents=True)
+        (override_run / 'evidence').mkdir()
+        (override_run / 'state/run.json').write_text(json.dumps({
+            'runId': 'p2-synthetic-override', 'rootSessionId': 'root', 'status': 'completed',
+            'budget': {'wallClockMs': 600000},
+        }))
+        (override_run / 'evidence/control-audit.json').write_text(json.dumps([
+            dict(event(0, 'bind'), seq=1),
+            dict(event(1, 'tool.before', 'domain-solver', session='s1', tool='skill'), seq=2),
+            dict(event(1.5, 'tool.before', 'recon', session='s2', allow=False, tool='skill'), seq=3),
+            dict(event(2, 'completion.saved', 'coordinator', sent=True, solved=True), seq=4),
+        ]))
+        override_gate = root / 'override-gate.json'
+        override_gate.write_text(json.dumps({'runs': [{'run': 'p2-synthetic-override', 'solved': False}]}))
+        ov_report = collect([override_run], [override_gate])
+        ov_row = ov_report['runs'][0]
+        assert ov_row['solved'] is True, 'authoritative completion.saved must override stale gate solved=False'
+        assert ov_row['skill_loads'] == 1
+        assert ov_row['skill_loads_by_role'] == {'domain-solver': 1}
+        assert ov_report['totals']['runs_with_skill_loads'] == 1
+        assert ov_report['totals']['skill_loads_total'] == 1
     return {'self_test': True}
 
 
@@ -424,6 +447,8 @@ def collect(inputs, gates, profile_dirs=()):
         'unsolved_runs_with_omission': sum(r['solved'] is False for r in omitted_runs),
         'first_omission_minutes': sorted(r['first_omission_min'] for r in omitted_runs
                                          if r['first_omission_min'] is not None),
+        'runs_with_skill_loads': sum(isinstance(r['skill_loads'], int) and r['skill_loads'] > 0 for r in rows),
+        'skill_loads_total': sum(r['skill_loads'] for r in rows if isinstance(r['skill_loads'], int)),
         **job_stream_totals(rows)}, 'skipped': skipped}
 
 
@@ -488,15 +513,23 @@ def run_record(state, audit, rec, meta, correction, run_name, profile, census, r
     if audit is None:
         submitted = 'unknown'
     # A saved completion is not necessarily sent, and a refused request is not a submission.
-    solved = any(c.get('solved') is True for c in completion) if completion else 'unknown'
-    if isinstance(state.get('solved'), bool):
+    # Authoritative host completion records in control-audit override stale gate summaries.
+    if completion:
+        solved = any(c.get('solved') is True for c in completion)
+    elif isinstance(state.get('solved'), bool):
         solved = state['solved']
     elif isinstance(rec.get('solved'), bool):
         solved = rec['solved']
     elif isinstance((rec.get('outcome') or {}).get('solved'), bool):
         solved = rec['outcome']['solved']
     elif audit is not None and state.get('status') in ('completed', 'deadline_exceeded', 'budget_exceeded', 'failed'):
-        solved = any(c.get('solved') is True for c in completion)
+        solved = False
+    else:
+        solved = 'unknown'
+    skill_events = [a for a in accepted if a.get('op') == 'tool.before' and (a.get('detail') or {}).get('tool') == 'skill']
+    skill_by_role = dict(sorted(collections.Counter(
+        a.get('role') if a.get('role') in CONTROL_ROLES else 'unknown' for a in skill_events
+    ).items()))
     revision = state.get('productRevision') or {}
     head = revision.get('commit')
     head = head[:12] if isinstance(head, str) and re.fullmatch(r'[0-9a-f]{8,40}', head) else 'unknown'
@@ -522,7 +555,10 @@ def run_record(state, audit, rec, meta, correction, run_name, profile, census, r
         'candidate_source': 'workbook' if census is not None else 'unavailable',
         'candidate_entries_total': total, 'candidate_active_at_end': active,
         'candidate_withdrawn': withdrawn, 'packaged': packaged, 'submitted': submitted,
-        'solved': solved, 'posthoc_accepted': correction, 'stop_reason': token(state.get('stopReason')),
+        'solved': solved, 'posthoc_accepted': correction,
+        'skill_loads': len(skill_events) if audit is not None else 'unknown',
+        'skill_loads_by_role': skill_by_role if audit is not None else 'unknown',
+        'stop_reason': token(state.get('stopReason')),
         'wall_clock_min': elapsed, 'wall_minutes': elapsed, **times, 'observable_tokens': observable,
         'usage_lower_bound': usage.get('lowerBound') if isinstance(usage.get('lowerBound'), bool) else 'unknown',
         'job_streams': job_streams, 'job_streams_coverage': job_streams_coverage}

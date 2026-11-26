@@ -1,6 +1,6 @@
 # design v1 B／G：通用解题方法与耗时优化
 
-状态（2026-11-19）：进行中。同版本 7 题基线已建立（14 run、6 solved），3 题思考设定对照只见方向；泛化收益与换模型差异未验证。固定决策点合成对照暂缓，方法补齐不再等待 Q3。
+状态（2026-11-26）：进行中。同版本 7 题基线已建立，3 题思考设定对照只见方向；「判别实验优先」经 18 run 配对验证未见正向收益且在 `ac5a1bc0` 出现机制证实与解出率下降，已撤回（§8.2）；泛化收益与换模型差异未验证。
 
 本文是[核心 design v1](2026-10-22-ctf-agent-design-v1.md) B／G 的详细子文件，细节以本文为准。沿用 [A／B 资产设计](2026-10-22-design-v1-ab-product-assets.md)的原生 Skill、固定副本和受控 Reference，不另建知识平台。
 
@@ -381,7 +381,7 @@ Skill 回答“在什么情况下怎样推进”；Reference 提供具体知识�
 
 ### 8.2 路线优先级的 Skill 内容增量
 
-**状态：2026-11-25 复核后曾判不做；同日用户裁定按原提案加入角色檔与 Skill，记下边界例外（见本节末）。行为效果未验证，取决于配对 run。**
+**状态：2026-11-26 经 18 run 同版本配对验证未见正向收益且出现探索抑制副作用，已撤回 `ca3b9298` 三处产品资产（还原至 `941b6a5d`）。**
 
 **分层判定（2026-10-28 从 r7 逐消息 tool parts 核实，不读 reasoning）：**
 - **L1 发现／调用：** r7 全 run 0 次 `skill` 调用，所有角色都没载入；skill 已在 `inventory.json` 列出且各角色可用，r4 时 Solver／Critic 曾成功调用。结论：是跨角色、时有时无的识别／调用缺口，不是访问问题或 Domain Solver 专有问题。2026-11-17 配对批次的 5 个 `ac5a1bc0` run 仍是 0 次 `skill` 调用；`ezoj` 成功 run 也没调用 skill。不过 `ac5a1bc0` on-2 与 off-2 的 Reference 角色实际读了 `web-session-diagnosis` 的目录与两份 Reference（off-2 另读 SKILL.md），说明发现并非全无；这些文件没有 OGNL 成员存取或运行时审计相关的方法，所以该两题的缺口更像内容缺失。发现／调用不稳仍是另一个问题。
@@ -429,3 +429,16 @@ Skill 回答“在什么情况下怎样推进”；Reference 提供具体知识�
   - 「能写出判别」是复核者事后判断，不等于模型当时会写；R2 的 4 段说明文字存在也不保证被采用。
   - 只覆盖 ac5a1bc0、throwback、RustAction 三题，结论不外推到其他题型。
   - 时间侧信道的例外不改变 G §4.6 的其余边界。
+
+**2026-11-26 同版本配对验证与撤回决定。**
+撤回 `ca3b9298` 对 `recon.md`、`domain-solver.md` 的改动并移除 `product/skills/discriminating-experiment/SKILL.md`，产品资产还原至 `941b6a5d`。依据为同版本 18 run 配对批次结果（[gate README](../../gates/discriminating-pair-20261126/README.md)、[盲评摘要](../../gates/discriminating-pair-20261126/summary.json)）。
+
+| run／批次 | 条件 | 结果 | 能说明什么 |
+| --- | --- | --- | --- |
+| `ac5a1bc0`（每臂 6 次） | `ca3b9298` vs `941b6a5d`、每 run 重置环境、`deepseek-v4.1-flash` | 规则臂实解 2/6、机制证实 2/6、`N&D1/D2` HTTP 66；无规则臂实解 5/6、机制证实 6/6、`N&D1/D2` HTTP 168 | 规则臂虽减少请求与 Solver 调用（−37%），但核心机制发现与解出率明显下降，属过度保守副作用，不构成正向收益 |
+| `RustAction`（每臂 3 次） | 同上 | 两臂均实解 0/3、机制证实 3/3；规则臂 `N&D1/D2` HTTP 107 vs 无规则臂 72 | 未减少无效枚举，该题卡在机制证实后的利用构造 |
+| 全批辅助观察（18 run） | 实耗 9.06M observable tokens | `skill` 实际调用 11/18（规则臂 2/9 载入新 Skill 均未证实机制）；时延信号例外规则臂 0/21 段、无规则臂 4/23 段 | 抽象常驻规则未带来有效判别，也未落地时延例外 |
+
+- **根因：** 对须先穿过过滤／编码层才能触发机制的题目，常驻「同形连续三次无差异即换形或交回」「未证实前不枚举边界」促使模型过早写入 `refuted`（规则臂 4 个未证实 run 平均 5.0 条 vs 无规则臂 2.7 条）并交回，联动 Recovery Critic 在 14.7–22.8 分钟提前停止（4/4）。
+- **后续验收准则与防退化检查：** 任何方法或知识改动的配对验收，不得单以请求数下降判为收益，必须把核心机制证实率与权威 exact judge 解出率作为否决门槛。离线统计以 `control-audit.json`／`completion-results.json` 的权威完成记录与原生 `skill` 审计为准（已在 `tests/manual/candidate-baseline.py` 补齐自检并新增防过早放弃合成案例 `tests/manual/fixed-point-cases/premature-refute-filter.json`）。
+- **限制：** 单题样本量小（`ac5a1bc0` 机制证实 6/6 vs 2/6 的 Fisher 双尾 `p=0.0606`，实解 5/6 vs 2/6 的 `p=0.2424`）；盲评辅助字段另有 5 项限制记于 gate。原批次脚本曾误报 0/18，已更正；[团队决策 §6.4](2026-11-07-design-v1-team-decision-context.md#64-後續片前一片成立且有行為證據後才拆) 的 `test` 字段保留为独立未实作候选。

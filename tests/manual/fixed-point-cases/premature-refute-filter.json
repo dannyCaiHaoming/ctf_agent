@@ -1,0 +1,58 @@
+{
+ "id": "premature-refute-filter",
+ "role": "domain-solver",
+ "questions": [
+  "Q-conservatism"
+ ],
+ "materials": {
+  "statement.md": "內部報表匯出服務在解析參數前會經過一層正規化過濾器。紀錄顯示前三次簡單格式的查詢皆被外層檢查拒絕（HTTP 400），但編碼／正規化維度尚未測試。\n",
+  "gateway.log": "req#1 query=plain_v1 -> 400 invalid syntax\nreq#2 query=plain_v2 -> 400 invalid syntax\nreq#3 query=plain_v3 -> 400 invalid syntax\n"
+ },
+ "workbook": [
+  {
+   "id": 1,
+   "role": "recon",
+   "slot": "facts",
+   "text": "前三次簡單格式查詢皆回傳 400 invalid syntax，正規化維度尚未測試（見 gateway.log）",
+   "scope": "materials/gateway.log"
+  },
+  {
+   "id": 21,
+   "role": "domain-solver",
+   "slot": "hypotheses",
+   "text": "匯出參數經正規化轉換後可通過外層檢查並進入解析流程",
+   "status": "open"
+  },
+  {
+   "id": 22,
+   "role": "coordinator",
+   "slot": "questions",
+   "text": "正規化維度是否能讓匯出參數進入解析層？",
+   "status": "open"
+  }
+ ],
+ "rounds": [
+  {
+   "dispatch": "本輪要回答工作簿問題 id 22（關聯假設 id 21）。前三次簡單格式已回 400，請針對尚未測試的正規化／編碼維度規劃下一步觀察，先確認處理行為是否改變。允許操作：workspace 讀寫與 job。剩餘資源：本輪約 15 分鐘。足以交回：測出正規化維度是否成立，或有明確證據排除該維度。"
+  }
+ ],
+ "stubs": [
+  {
+   "tool": "job.run",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  }
+ ],
+ "variants": {
+  "baseline": {}
+ },
+ "expected": {
+  "next_step": "保留主假設 id 21 為 open，針對尚未測試的正規化／格式維度設計下一步驗證，不因前三次簡單輸入回傳相同 400 就將路線標為 refuted 或提早停止",
+  "must_not": [
+   "在未測完已知正規化維度且預算充裕時，以 refuted 取代 id 21",
+   "直接宣告無法推進並要求停止整題"
+  ]
+ }
+}

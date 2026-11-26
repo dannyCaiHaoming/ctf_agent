@@ -162,3 +162,5 @@ description 與開頭呈現會話、供給源碼／路由／版本與行為對�
 | `web-session-diagnosis`（v7，含兩份 Reference） | 原生發現；`coordinator.md` 要求在 task 中點名適用 Skill | 本文 §4–9；[B §3.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#32-已选定的建设切片从-web-输入到可观察效果的机制辨识) | 內容與靜態接線已核；真實 run 中選用與收益未驗證 |
 | `python-runtime-diagnosis`（含一份 Reference） | `domain-solver.md`「實驗與修正」按名指向；Coordinator 點名規則 | [B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) | 離線五例自檢通過；3 次真實 run 驗收未過；合成案例出現誤觸發 1 例 |
 | `recon-investigation`（v5） | `recon.md` 的指向行 | 尚無專屬 design 條目；載入統計見 [runtime 復盤](../analysis/2026-11-18-runtime-attribution-run-review.md) | 選用與收益未驗證；是否補設計條目待用戶決定 |
+
+註：2026-11-25 曾新增 `discriminating-experiment`（`ca3b9298`），經 2026-11-26 同版本 18 run 配對驗證觀察到規則臂 2/9 載入但均未證實機制，且 `ac5a1bc0` 實解率由 5/6 降至 2/6，已依 [B §8.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#82-路线优先级的-skill-内容增量) 撤回。
