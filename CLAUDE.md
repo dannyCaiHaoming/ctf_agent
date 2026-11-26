@@ -57,18 +57,24 @@ Claude Code 會話開發 harness（host、控制層、OpenCode 接入、測試�
 - Reply to user in Traditional Chinese
 - Commit/push only on explicit request; trailer Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 - Leave untracked docs/gates/workbook-smoke-20261116/check.err alone
-- Challenge-level analysis (reasoning text) goes to experiment-mode session via prompts; engineering session uses only structured fields (seq, op, counts)
-- Codex astra: codex exec -m gpt-6.2-astra -c model_reasoning_effort=high -s read-only -o <file> - < brief; scratch and outputs in /tmp/ctf-goal (not persistent; write conclusions back to design)
-- Tests: npm test (full), npm run test:deterministic, npx tsc --noEmit; doc links via python3 -I /tmp/ctf-goal/linkcheck.py
+- Challenge-level analysis goes to experiment-mode session via prompts the user pastes; engineering session uses only structured fields (seq, op, counts); prompts stored in /tmp/ctf-goal/experiment-*.md
+- Run evidence at /Users/caihaoming/Documents/pentest-agent-run-data; progress.jsonl seq equals control-audit.json seq
+- Codex astra: codex exec -m gpt-6.2-astra -c model_reasoning_effort=high -s read-only -o <file> - < brief; scratch in /tmp/ctf-goal (not persistent; write conclusions back to design)
+- Tests: npm test (full), npm run test:deterministic, npx tsc --noEmit; doc anchors via python3 -I /tmp/ctf-goal/anchorcheck.py
 - Tool image tag ctf-tool-image:dev, current id sha256:7605ef939bd3...; real-run prompts must check this id
 
 ### Key Decisions
-- Decision: tool image line closed — Reason: stop review found 0 of 8 stops caused by missing image tools; crate prefetch works but models never built challenge project
-- Decision: G §5.4 main direction per-run host runner holding Docker behind narrow interface, fallback launcher holds Docker; not implemented — Reason: product control container (core design §2 F) does not exist yet; rootless-in-container fails unshare EPERM
-- Decision: batch HTTP product entry not built (user 2026-11-22) — Reason: solver choosing large request batches with per-item timing expands autonomous probing beyond project boundary; astra also declined; switch condition was met (2 of 3 stops pre-listable)
-- Decision: only shared limits on single http.request — Reason: tightens target traffic, safety value without capability expansion
-- Decision: limits = per-origin token bucket (20/s, burst 50) + per-run 5000 sent hops, per-hop admission before request creation, immediate refusal, no queue, refused hops not sent/not counted, run total also checked before registration — Reason: astra contract draft; defaults far above observed usage (tens per run, ~40 per 5 min)
-- Decision: no coordinator redispatch dedupe — Reason: Q1-rule recheck a 15/17, b only in one run near end; repeatedRoute is route-level not question-level
-- Decision: removeAll counts container removed only if rm succeeds or Docker reports missing; else keep record and reject with counts — Reason: launch tool_container_cleanup_error never fired before
+- Decision: add the 'discriminating experiment first' rule to recon, domain-solver and a new Skill at the user's decision (commit ca3b9298) — Reason: user chose it over the review's marginal-value objection; B §8.2 records the reversal and the boundary exception
+- Decision: candidate optional workbook hypothesis field `test` (<=200 chars, 'if true see X; if false see Y') in team decision §6.4 — Reason: all 15 segments could have written it; externalized state has OSS ablation support
+- Decision: Coordinator view shows only has_test boolean — Reason: Coordinator view peak ~270 chars below 8K cap
+- Decision: 'http since last hypothesis change' metric is offline report/acceptance only — Reason: >20 threshold hits only 5 of 15 segments
+- Decision: target-unreachable counts only ECONNREFUSED on target origin, TCP recheck at threshold, Coordinator may stop_and_report — Reason: G §4.7; jobs run --network none so only http.request sees target
+- Decision: thinking on Opus main session, implementation on Sonnet (start_session model claude-sonnet-5-5, Agent model sonnet); codex astra think / sol implement only when user says codex — Reason: user correction after sub-session ran on Opus
+- Decision: tool image line closed — Reason: stop review found 0 of 8 stops caused by missing image tools
+- Decision: G §5.4 main direction per-run host runner holding Docker behind narrow interface; not implemented — Reason: product control container does not exist yet
+- Decision: batch HTTP product entry not built — Reason: expands autonomous probing beyond project boundary
+- Decision: HTTP limits per-origin token bucket 20/s burst 50 + per-run 5000 hops, immediate refusal — Reason: safety value without capability expansion
+- Decision: no coordinator redispatch dedupe — Reason: repeatedRoute is route-level not question-level
+- Decision: removeAll counts container removed only if rm succeeds or Docker reports missing — Reason: cleanup errors must stay visible
 
 <!-- handoff:learnings:end -->
