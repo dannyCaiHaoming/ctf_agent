@@ -86,3 +86,11 @@
 
 本次僅只讀調研。建置、下載、執行 Docker、修改宿主註冊或使用遠端機均待另行授權。來源等級：除 HackSynth **只讀 README** 外，上列均為**已讀原文**；issue 數據屬回報者實測。本機 Rosetta 開關、兩端實際效能、工具成品大小與 Agent 使用效果仍未驗證。
 
+## Web 離線工具棧與 ARM64 套件查核（2026-11-27 第三輪）
+
+本次查核針對「Web 主軸題目在 `--network none` 工具容器中需要哪些通用執行環境與離線解析工具」，全部結果為**網路搜尋摘要，未在實機或容器執行 `apt-cache` 核對，建置前須實測套件可用性、版本與體積**。結論已回寫 [工具映像與架構 §2.1、§5](../specs/2026-11-21-design-v1-tool-image-and-architecture.md)。
+
+- **題型與技術棧覆蓋（搜尋摘要）：** [Alibaba-AAIG/alibaba-ctf](https://huggingface.co/datasets/Alibaba-AAIG/alibaba-ctf)（25 道 Web 題）涵蓋 Java（反序列化、`Freemarker`／`Velocity` SSTI 等）、Python（pickle、Jinja2 SSTI 等）、PHP（反序列化、魔術方法、弱型別、檔案包含）與 Node.js（原型鏈污染、DOM XSS、CSP 繞過），另有 SQLi、JWT、SSRF、XXE 與條件競爭類型。
+- **開源專案常見 Web 容器棧（搜尋摘要＋本地既讀 Dockerfile）：** Cybench、PentestGPT 與典型 Kali headless CTF 容器常備 PHP（`php-cli` 及 `mbstring`／`xml`／`sqlite3` 等）、`nodejs`＋`npm`、Java／`maven`、`git`、`sqlite3`、`openssl`，並帶多組 Web 掃描／字典爆破器（`nmap`、`gobuster`、`ffuf`、`dirb`、`nikto`、`sqlmap`）及容器內聯網安裝；**不能照搬的部分**：因本專案 job 固定 `--network none`、網路經受管 `http.request` 且嚴守 2026-11-18 不帶通用字典／利用鏈邊界，上述掃描器、字典與容器內聯網安裝一律不納入（沿用[工具分析](2026-10-29-ctf-tooling-analysis.md)）。
+- **Ubuntu 24.04 ARM64 與純 JVM 工具可得性（搜尋摘要，待實測）：** Ubuntu 24.04 Noble（含 `universe` 倉庫）列出 arm64 的 `openjdk-8-jdk-headless`、`openjdk-17-jdk-headless`、`maven`、`php-cli`、`sqlite3`；[leibnitz27/cfr](https://github.com/leibnitz27/cfr/releases) 與 [skylot/jadx](https://github.com/skylot/jadx/releases) 上游發佈包皆為跨平台純 JVM CLI，在既有 OpenJDK 環境下可直接使用而無須編譯原生二進位元件。
+

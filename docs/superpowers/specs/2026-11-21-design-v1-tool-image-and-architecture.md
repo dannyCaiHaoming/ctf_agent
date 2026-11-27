@@ -1,6 +1,6 @@
 # design v1 解題工具映像與架構詳細 design
 
-**狀態（2026-11-27）：開發部署已落地（Rust `Cargo.lock` 預取可用），方案 B 擴展方向已選定、尚未實作與驗證。** launcher 以 `--tool-image` 啟用每會話工具容器並預取 Rust crate；無模型檢查、腳本化整題 run 與獨立 Linux arm64 Docker Engine 均通過。真實模型觀察：`RustAction` 有 2 個 run 完成預取掛載，未建置題目專案。依 `EspressoCoffee` 題目分析，§7 已定案方案 B（run 前擴展非 Rust 依賴與白名單官方執行環境預取，維持 job `--network none`），待實作；產品部署與 job 網路仍歸 G §5.4–5.5。
+**狀態（2026-11-27）：開發部署已落地（`--tool-image` 與 Rust `Cargo.lock` 預取可用），§2.1 Web 離線核心層補齊表、§5 緊湊環境短表直接呈現與 §7.2 方案 B 預取皆已選定方向，尚未建置／實作與驗證。** 無模型檢查、腳本化整題 run 與獨立 Linux arm64 Docker Engine 均通過既有限定檢查；產品部署與 job 網路仍歸 G §5.4–5.5。
 
 本文是 [design v1](2026-10-22-ctf-agent-design-v1.md) 第 2 節 F（Docker 可交付佈局）與 G（首版工具集）的子文件，承接第 3 節待決項「工具套件、版本與 ARM64 可用性」，工具供給的細節以本文為準。job 的契約（工作目錄、環境變數白名單、程序組、輸出上限、不臨時安裝）沿用 [G 詳細 design §5.3](2026-10-23-design-v1-g-solver-minimal.md#53-執行環境)，隔離方向與部署責任沿用 §5.4，網路以 §5.5 為準。調研原文與來源等級見[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md)，驗證數字見 [gate 摘要](../../gates/tool-image-20261121/summary.json)。
 
@@ -30,6 +30,22 @@
 **兩個建置時才發現的細節：** Ubuntu 的 `python3-pycryptodome` 只提供 `Cryptodome` 命名空間，常見寫法 `from Crypto ...` 要另從 PyPI 裝 pycryptodome；pwntools 會在 `PATH` 較前的位置裝一個同名的 `checksec`，Ubuntu 版要用完整路徑 `/usr/bin/checksec`，工具清單兩者都列。
 
 **單一映像維持。** 冷建容器約 0.1–0.16 秒（映像已在本機），與映像大小無關，代價集中在首次下載，沒有拆分的理由。
+
+### 2.1 Web 離線核心層與可維護環境表
+
+**現狀：已選定方向，尚未建置與驗證。** 產品首版主軸為 Web／Misc／Crypto（[核心設計 §1.1](2026-10-22-ctf-agent-design-v1.md#11-產品目標與首版範圍)）；先前為單題需求在基礎映像納入 Rust（528 MB）及 Pwn／Reverse／Mobile，卻讓 Web 層僅餘 3 個 Python 套件與附帶的單一 OpenJDK 21，結構失衡。既有的 Rust／Pwn／Reverse／Mobile 層保留不拆（冷建容器仍 0.1–0.16 秒），往後停止「撞到單題就往基礎 `Dockerfile` 硬塞專屬重型工具鏈」，改依四項準則維護基礎映像：**跨多題高頻、離線可用、體積與維護可控、不帶利用鏈與通用字典**。
+
+**與 §7.2 方案 B 及禁令的邊界：** 單題鎖定版本的第三方依賴與小眾專屬執行環境（如 Espresso JDK 24.1.1）走 §7.2 方案 B；瀏覽器／DOM 維持獨立延後（[核心設計 §2 G](2026-10-22-ctf-agent-design-v1.md#g-首版工具集領域入口與執行邊界)）；開源 CTF 容器常見的聯網掃描／爆破器（`nmap`、`gobuster`、`ffuf`、`nikto`、`sqlmap` 整包）與現成利用鏈工具（如 `ysoserial`）因 `--network none` 隔離與 2026-11-18 內容邊界不納入（見[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md)與[工具接入分析](../analysis/2026-10-29-ctf-tooling-analysis.md)）。後續依[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)確認屬於跨題高頻環境缺口時，再回頭追加至下表：
+
+| 能力類別 | 納入目標與理由 | 現行已有 | 候選補齊（優先度） | 歸入 §7.2 方案 B 預取的項目 |
+| --- | --- | --- | --- | --- |
+| JVM / Java Web | 反序列化、SSTI、JSP/Spring 等高頻題型對 JDK 版本與反編譯敏感 | `openjdk-21-headless`、`apktool`（`jadx` 實測 `failed_to_start`） | **P0**：多版本標準 JDK（OpenJDK 8／17／21 headless，預設維持 JDK 21，各 `JAVA_HOME` 入清單）；純 JVM 反編譯器（`cfr` 與上游純 JVM `jadx`）；`maven`（替離線倉庫打底） | 單題 `pom.xml` 依賴與小眾專屬 JDK（如 Espresso JDK 24.1.1） |
+| PHP Web | `unserialize`、Phar 構造、弱型別與亂數復現須本機 CLI 驗證 | 無 | **P0**：`php-cli` 與少量常用離線擴展（如 `mbstring`、`xml`、`sqlite3`、`zip`；不裝 Web Server） | Composer 單題依賴（出現真實缺口後） |
+| Node.js / JS Web | Express／Next.js 原型鏈污染、混淆／bundle 本地檢視與復現 | `node` v18.19.1（無 `npm`） | **P1**：補 `npm` 並核對 LTS 版本可用性 | `node_modules` 單題依賴（出現真實缺口後） |
+| Python Web 格式與編解碼 | JWT、Session、YAML／MessagePack／Protobuf／X.509 本機驗證 | `requests`、`bs4`、`lxml` 等 | **P1**：`pyjwt`、`itsdangerous`、`pyyaml`、`msgpack`、`protobuf`、`cryptography` | 特定框架與特殊套件版本 |
+| Web 原始碼與資料格式 CLI | 還原 `.git`、讀 SQLite `.db`、檢視憑證與大源碼 tree 搜尋 | `file`、`xxd`、`jq`、歸檔工具 | **P0**：`git`、`sqlite3` CLI、`ripgrep`（`rg`），將 `openssl` CLI 納入探測清單；**P2**：`protoc`、WASM／`pyc` 反編譯（遇缺口再補） | — |
+
+**待建置核對：** 上表候選項的 Ubuntu 24.04 ARM64 套件名、發佈版號、下載量與增量磁碟大小目前來自離線規格核對與外部調研摘要，須於建置期實測確認後再寫入第 2 節實測表，不以搜尋摘要代替建置驗收。
 
 ## 3. x86 程式的處理
 
@@ -63,9 +79,16 @@
 
 ## 5. 角色可見的工具清單
 
-**建映像時機械產生工具清單 `/opt/ctf-tools/inventory.json`，隨映像固定。** 每項列能力、入口命令、版本行、架構與狀態；探測要求 Python 匯入成功、其他工具不得回報「找不到」。目前 39 項已安裝、5 項需自建，另附 x86 的執行與除錯用法和 sysroot 位置。
+**已落地部分：建映像時由 `inventory.py` 機械產生 `/opt/ctf-tools/inventory.json`，隨映像固定。** 每項列能力、入口命令、版本行、架構與狀態；探測要求 Python 匯入成功、其他工具不得回報「找不到」。目前 39 項已安裝、5 項需自建，另附 x86 的執行與除錯用法和 sysroot 位置。launcher 啟動時把映像 id、清單 SHA-256 與清單內容寫入 `evidence/tool-image.json`，事後可核對該次 run 實際有哪些工具。
 
-**呈現方式：** 啟用工具映像時，`job.run` 的工具說明多一句，指出清單位置、可用 job 讀取、執行中不能安裝；清單本身不併入常駐 context，因為常駐內容的作用正由 [Skill 發現與使用 §10](2026-10-24-design-v1-skill-discovery-and-use.md#10-常駐原則與跨-session-的方法承接) 對照驗證中。launcher 啟動時把映像 id、清單 SHA-256 與清單內容寫入 `evidence/tool-image.json`，事後可以核對該次 run 實際有哪些工具。
+**既有做法缺口：** 目前只在啟用 `--tool-image` 時於 `job.run` 說明附加 `/opt/ctf-tools/inventory.json` 路徑指引，清單本身不入常駐 context。第 6 節記錄的 4 個真實 run 中有 3 個從未讀取清單，`manual-spotcheck-20261126/ms26-ac5a1bc0-01` 亦未查清單就直接呼叫 `jadx` 而報 `failed_to_start`。
+
+**選定改進（尚未實作與驗證）：採兩層分離，以機械生成的緊湊環境短表為主，不把工具清單手工寫進按需 Skill。**
+
+1. **第一層（單一事實來源＋緊湊短表直接呈現）：** 建映像時由 `inventory.py` 同時輸出完整 `/opt/ctf-tools/inventory.json` 與緊湊環境摘要表（按領域分組、約 6–10 行、~300–500 字元，含已裝核心版本、多版本 `JAVA_HOME` 路徑與明確未裝項）；run 啟動時由 host 動態併入本次 §7 實際掛載點（`/opt/ctf-crates`、`/opt/ctf-deps/*`），直接注入 `job.run` 工具說明或會話首輪 host 環境欄。角色無須額外呼叫工具或記得載入 Skill 即可看見完整且與映像同步的環境邊界，同時避免在 [Skill 發現與使用 §10](2026-10-24-design-v1-skill-discovery-and-use.md#10-常駐原則與跨-session-的方法承接) 低載入率下漏讀或與 `Dockerfile` 漂移。
+2. **第二層（極短離線用法指引，選配）：** 不重複套件版本清單，僅保留少數非顯而易見的操作慣例（切換多版本 `JAVA_HOME` 或 `--release`、反編譯大 JAR 指定目標 package 輸出至 `work/`、用 `mvn -o` 讀取掛載倉庫），優先寫入 `inventory` 的短用法欄位（沿用現有 `rust_crates`／`x86` 欄位格式）；只在真實 run 反覆出現誤用且篇幅過長時才另拆按需 Reference。
+
+**無模型驗收要求：** 實作後須在無模型檢查中驗證 §2.1 新增工具離線可執行、多版本 JDK 切換編譯與 `cfr`/`jadx` 反編譯自寫無害樣本通過，並確認緊湊環境短表確實出現在模型收到的 `job.run` 說明／host 環境欄且內容與 `evidence/tool-image.json` 一致。
 
 ## 6. 驗證結果
 
