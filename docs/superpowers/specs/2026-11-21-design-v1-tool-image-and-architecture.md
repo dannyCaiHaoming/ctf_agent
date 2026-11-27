@@ -1,6 +1,6 @@
 # design v1 解題工具映像與架構詳細 design
 
-**狀態（2026-11-21）：已落地（開發部署）。** launcher 以 `--tool-image` 啟用每會話工具容器，並依題目 lockfile 預取 crate；無模型檢查、腳本化整題 run 與獨立 Linux arm64 Docker Engine 都通過。真實模型 2 個 run 只作觀察：預取都完成並掛載，1 個 run 讀了工具清單，沒有建置題目專案。未驗證：清單與預取對模型行為的作用；產品部署與 job 網路仍歸 G §5.4–5.5。
+**狀態（2026-11-27）：開發部署已落地（Rust `Cargo.lock` 預取可用），方案 B 擴展方向已選定、尚未實作與驗證。** launcher 以 `--tool-image` 啟用每會話工具容器並預取 Rust crate；無模型檢查、腳本化整題 run 與獨立 Linux arm64 Docker Engine 均通過。真實模型觀察：`RustAction` 有 2 個 run 完成預取掛載，未建置題目專案。依 `EspressoCoffee` 題目分析，§7 已定案方案 B（run 前擴展非 Rust 依賴與白名單官方執行環境預取，維持 job `--network none`），待實作；產品部署與 job 網路仍歸 G §5.4–5.5。
 
 本文是 [design v1](2026-10-22-ctf-agent-design-v1.md) 第 2 節 F（Docker 可交付佈局）與 G（首版工具集）的子文件，承接第 3 節待決項「工具套件、版本與 ARM64 可用性」，工具供給的細節以本文為準。job 的契約（工作目錄、環境變數白名單、程序組、輸出上限、不臨時安裝）沿用 [G 詳細 design §5.3](2026-10-23-design-v1-g-solver-minimal.md#53-執行環境)，隔離方向與部署責任沿用 §5.4，網路以 §5.5 為準。調研原文與來源等級見[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md)，驗證數字見 [gate 摘要](../../gates/tool-image-20261121/summary.json)。
 
@@ -84,9 +84,11 @@
 
 **尚未定論：** 清單：舊映像 2 個 run 的指引已送達、也被注意到，卻沒有 job 讀；新映像有 1 個 run 由 recon 讀了 1 次，之後有沒有作用未定。crate：掛載能否供應題目專案的依賴，已有合成樣本有／無掛載的對照（第 7 節）；真實模型會不會去建置題目專案，這 2 個 run 沒有出現，照樣多跑也未必遇到，要先定出能分辨這一點的量測。停止歸因是否改變同樣樣本不足，不據此加角色提示（B §7 已停止提示位置補丁）。
 
-## 7. Rust 工具鏈與第三方 crate
+## 7. Run 前依賴與外部執行環境預取
 
-**兩層缺口。** Ubuntu 24.04 自帶的 Rust 1.75 讀不了 lockfile version 4（Cargo 1.78 起支援，新專案的預設格式），題目附帶的 Rust 專案在解析階段就失敗；即使版本夠新，job 沒有網路，crates.io 依賴也下載不到。兩點都以自寫空專案在映像內重現過（[gate](../../gates/tool-image-run-20261121/summary.json)）。
+### 7.1 Rust 工具鏈與第三方 crate
+
+**現狀：已落地（開發部署）。兩層缺口如下：** Ubuntu 24.04 自帶的 Rust 1.75 讀不了 lockfile version 4（Cargo 1.78 起支援，新專案的預設格式），題目附帶的 Rust 專案在解析階段就失敗；即使版本夠新，job 沒有網路，crates.io 依賴也下載不到。兩點都以自寫空專案在映像內重現過（[gate](../../gates/tool-image-run-20261121/summary.json)）。
 
 **工具鏈改用官方穩定版，固定版本。** 建置時下載官方 aarch64 獨立安裝包，以官方 channel manifest 的 SHA-256 核對，只裝 rustc、cargo 與本機標準庫，取代 Ubuntu 的 rustc／cargo 套件。版本與雜湊寫在 Dockerfile 參數，升級時一起改。不用 rustup：少一個會自行更新的管理程式，固定方式與映像其他部分一致。
 
@@ -101,9 +103,27 @@
 
 **時間與失敗。** 預取在 run 計時開始前完成，不計入 deadline 與 token；失敗不阻擋 run，只記錄並不掛載。
 
-**範圍邊界。** 可用的第三方 crate 只有本次預取成功並掛載的套件與版本。來源目錄對 job 內所有專案可見，模型自寫的程式也只能用到這些版本，其他 crate 不可得；預取失敗或跳過時只有標準庫。工具清單照此寫明：第三方 crate 只有 `/opt/ctf-crates` 裡的那些，目錄只在預取核對成功時存在，不存在時只有標準庫。PyPI 等其他套件來源有同樣的問題，等出現缺口證據再處理。git 依賴不處理。宿主模式不變。已否決：映像預置常用 crate（難以對上題目 lockfile 的確切版本，映像變大）；job 經代理連套件來源（等於 run 內安裝，要先定 G §5.5 的網路契約）。
+**範圍邊界。** 可用的第三方 crate 只有本次預取成功並掛載的套件與版本。來源目錄對 job 內所有專案可見，模型自寫的程式也只能用到這些版本，其他 crate 不可得；預取失敗或跳過時只有標準庫。工具清單照此寫明：第三方 crate 只有 `/opt/ctf-crates` 裡的那些，目錄只在預取核對成功時存在，不存在時只有標準庫。git 依賴不處理。宿主模式不變。已否決：映像預置常用 crate（難以對上題目 lockfile 的確切版本，映像變大）；job 經代理連套件來源（等於 run 內安裝，要先定 G §5.5 的網路契約）。
 
 **驗證結果（無模型、不用題目專案，[檢查腳本](../../../tests/manual/crate-prefetch-check.mts)，8 項通過）：** 自建樣本專案依賴 serde_json，lockfile v4 共 11 個 crates.io 套件，含 proc-macro 與 `build.rs`。直接放置時預取全數下載並核對（約 0.96 MB、4 秒）；同一專案放在 zip 內也找得到，全部命中快取（0.5 秒）；竄改一個 checksum 時預取失敗、不掛載；沒有 lockfile 時跳過。掛載後，無網路容器內一般的 `cargo build`（不帶 `--offline`）建置並執行成功，不掛載則失敗。原有 28 項映像檢查與 G 團隊 fixture 在新映像上仍通過（清單的 crate 說明改字後重建映像，28 項與上述 8 項再跑一次都通過），fixture 的 run 寫出「跳過」的預取記錄。契約測試另覆蓋 lockfile 解析、選取與去重、checksum 衝突、設定內容與參數。整題 run 也走過掛載路徑：G 團隊 fixture 的 crate 變體把同一樣本專案以 zip 放進材料，launcher 在計時前從歸檔找到 lockfile、11 個套件全部命中快取並掛載，Engineer 在無網路容器內建置並執行成功，run 照常走完。**真實題目的量測（2 個 run，只作觀察）：** RustAction 的 `Cargo.lock`（v4，在附件 zip 內）選出 194 個 crates.io 套件、23.3 MB；冷快取時預取全程 78.5 秒（逐一下載），第二次全部命中快取 4.4 秒；兩次都寫出 2 個掛載點。這 2 個 run 只建置了模型自寫、沒有直接依賴的專案，沒有用到掛載的 crate；真實 run 裡題目專案能否靠預取建置，仍未觀察到。
+
+### 7.2 通用依賴與白名單官方執行環境預取
+
+**現狀：已選定方向（方案 B），尚未實作與驗證。** [逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md) 確認 `EspressoCoffee` 並非模型推理或知識缺口，而是缺少題面所指的 Espresso JDK 24.1.1（`org.graalvm.continuations.*`）導致無法編譯並序列化合法物件。把小眾專屬執行環境直接預裝進基礎 `Dockerfile` 會使映像持續膨脹且難以預判下一題；開放 job 連網安裝則違反 `--network none` 與「run 中不安裝依賴」。[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md) 所列開源專案（EnIGMA、Cybench、D-CIPHER、PentestGPT、HackSynth、InterCode-CTF、CAI）多採建置期改映像或容器內直連安裝，與本專案隔離邊界不相容，不能照搬。
+
+**選定方案 B：在 run 計時開始前，由可信宿主執行兩層預取並唯讀掛載進無網路容器。** 失敗不阻擋 run，只寫入證據並略過掛載，不計入模型 deadline 與 token 預算。
+
+1. **按缺口擴展的生態清單／鎖定檔預取：** 沿用 §7.1 模式，先針對已證實缺口的 Java／Maven（`pom.xml`）設計；PyPI／npm 等待真實缺口出現再補，不同時鋪開。因 `pom.xml` 本身不帶 SHA-256 且須傳遞依賴解析，預取端僅向官方白名單倉庫（如 `repo1.maven.org`）解析 POM 並下載檔案，核對倉庫校驗檔（`.sha256`／`.sha1`），快取於 run 目錄外並整理為離線本地倉庫，唯讀掛載至 `/opt/ctf-deps/maven` 並附離線設定（如 `settings.xml`）。
+2. **題面／材料白名單官方執行環境 URL 預取：** 宿主在材料固定後掃描 `statement.md` 與材料中的下載 URL，**僅提取**命中可信官方網域白名單的連結（初版如 `gds.oracle.com` 與官方套件／發行倉庫；一律排除題目目標主機、搜尋引擎、writeup 站與一般第三方網域），並依工具容器架構（如 `linux-aarch64`）擇一對應下載。
+
+**強制安全與隔離邊界：**
+- 僅允許 `https://`；每一跳重定向都須重核白名單網域；DNS 解析後一律拒絕私有、loopback、link-local 與 metadata 位址，防止題面誘導 SSRF。
+- 單檔大小、總位元組、提取連結數、解包檔數與下載超時皆設硬上限。
+- 下載歸檔僅在 `--network none`、非 root、零 capability 的短命工具容器內解包，拒絕路徑遍歷、絕對路徑、符號連結與特殊裝置檔，且不執行任何安裝或建置腳本。
+- 產物唯讀掛載至 `/opt/ctf-deps/runtime/<name>`，透過環境變數 `CTF_DEPS` 與工具說明告知角色可用路徑；來源 URL、白名單判定、雜湊、快取命中與掛載點寫入 `evidence/dep-prefetch.json`（保留並相容既有 `crate-prefetch.json`）。
+- 維持[核心設計 §1.5](2026-10-22-ctf-agent-design-v1.md#15-工具知識資料與隔離) 其餘原則不變：題面連結絕不擴大求解階段的 HTTP／網路 scope，也不升級為產品指令。
+
+**待實作與驗收要求：** 實作前須通過無模型確定性檢查，覆蓋白名單網域放行、非白名單／私網 IP／跨網域重定向拒絕、大小與數量超限拒絕、無網路容器安全解包邊界、唯讀掛載驗證與離線 Java／Maven 樣本建置執行；真實題目效果待另行授權的 run 驗證。
 
 ## 8. 不做的事
 

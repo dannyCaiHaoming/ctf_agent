@@ -1,6 +1,6 @@
 # design v1 G 最小版詳細 design：解題角色的工作區、HTTP／作業與題目綁定
 
-**狀態（2026-11-20）：進行中。已定部分通過無模型驗收，單題真實運行觀察見 §9.2。[§5.3](#53-執行環境) 已分述預覽省略、已保存可續讀及超限丟棄，job 終態審計記錄逐流 metadata，此前缺少逐流記錄的 run 記為 unknown。隔離部署、網路 scope、資源總量與 D／E 接口仍有未定項（§10）；產品部署的候選方向見 §5.4，批次請求見 §4.6（產品入口不做，HTTP 共用上限已實施）；部署方向待用戶決定。傳輸錯誤分類與目標不可達判定已實作、通過無模型驗收，真實 run 未驗證（§4.7）。**
+**狀態（2026-11-27）：進行中。已定部分通過無模型驗收，單題真實運行觀察見 §9.2。[§5.3](#53-執行環境) 已分述預覽省略、已保存可續讀及超限丟棄，job 終態審計記錄逐流 metadata，此前缺少逐流記錄的 run 記為 unknown；run 前依賴預取已選定方案 B 擴展方向（見[工具映像與架構 §7](2026-11-21-design-v1-tool-image-and-architecture.md)，未實作）。隔離部署、網路 scope、資源總量與 D／E 接口仍有未定項（§10）；產品部署的候選方向見 §5.4，批次請求見 §4.6（產品入口不做，HTTP 共用上限已實施）；部署方向待用戶決定。傳輸錯誤分類在 §4.7 已通過無模型驗收，真實 run 已正面觀察 `ECONNRESET` 歸為 `connection reset` 不誤判不可達，`ECONNREFUSED` 觸發收尾與角色交回仍未驗證。**
 
 本文是[核心設計 v1](2026-10-22-ctf-agent-design-v1.md) 第 2 節 G 的詳細子文件，定義解題角色的題目綁定、工作區、HTTP 與腳本執行能力，細節以本文為準。已選做法寫在正文，驗證條件集中在第 9 節。workspace 路徑用法的改善見 [run 復盤與路徑可發現性](2026-10-24-design-v1-g-run-review-and-path-affordance.md)。本文不構成執行或真實模型調用授權。
 
@@ -215,7 +215,7 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 
 ### 4.7 傳輸錯誤分類與目標不可達
 
-**決定：host 分類 `http.request` 的傳輸錯誤；同一目標 origin 持續拒絕連線並經一次 TCP 複核後，寫成 host 事實交給 Coordinator 收尾，host 不自行停止 run。已實作並通過無模型驗收；角色檔行為與真實 run 未驗證。** 起因是另一部署的產品 run：靶機容器被銷毀後，解題角色又持續請求 30 分鐘以上，直到預算耗盡。該 run 的證據不在本倉庫，所以這裡只依實作推導，沒有用 run 數據核對。
+**決定：host 分類 `http.request` 的傳輸錯誤；同一目標 origin 持續拒絕連線並經一次 TCP 複核後，寫成 host 事實交給 Coordinator 收尾，host 不自行停止 run。已實作並通過無模型驗收；真實 run 已正面觀察 `ECONNRESET` 分類不誤判不可達（見下方觀察），`ECONNREFUSED` 觸發收尾與角色檔交回仍未驗證。** 起因是另一部署的產品 run：靶機容器被銷毀後，解題角色又持續請求 30 分鐘以上，直到預算耗盡。該 run 的證據不在本倉庫，所以此項機制原依實作推導。
 
 **原缺口。** 實作前 DNS、連線、讀取階段的傳輸錯誤一律記為 `network`，解題角色只看到 `denied: network`，審計與資源結算也不保留錯誤碼，分不出「目標端口已關閉」與「這次請求出錯」，這本身就可能是持續重試的原因。
 
@@ -250,7 +250,9 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 
 **限制與待定。** 平台型部署的實例被銷毀後，常見的是網關回 502／503 或直接逾時，而不是拒絕連線，這類情況本節覆蓋不到。`host unreachable` 是否計入、門檻值，以及解題角色看到明確錯誤後是否真的交回，都未驗證。複核與 E 的啟動檢查一樣只建立 TCP 連線再關閉；端口已拒絕時不會建立連線，連得上時與啟動檢查的副作用相同（§4.5 的「連線即計時」風險不變）。
 
-**驗收（無模型，已通過）：** 本地 server 先回應再關閉端口、注入時鐘與探測，覆蓋錯誤分類、計數歸零、門檻與時距、複核成功與失敗、單一複核、門檻為 0、事實成立與解除時的審計、Coordinator 標頭與交回提示，以及 5xx 與 timeout 不變；停止歸因由合成審計核對。測試見 `tests/contract/target-reachability.test.ts`、`target-unreachable.test.ts` 與 `http-tools.test.ts`。角色檔行為不在確定性測試範圍；真實 run 觀察（例如本地題目中途停止容器）需另行授權。
+**真實 run 觀察（2026-11-26）：** `manual-spotcheck-20261126/ms26-EspressoCoffee-01` 的 15 次 `http.request` 中，目標應用因反序列化類型轉換失敗主動斷線 9 次，審計均準確歸類為 `connection reset`，`targetUnreachable` 維持為空未誤判目標死機，正面印證不把 `ECONNRESET` 計入不可達的選擇（[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)）。
+
+**驗收（無模型，已通過）：** 本地 server 先回應再關閉端口、注入時鐘與探測，覆蓋錯誤分類、計數歸零、門檻與時距、複核成功與失敗、單一複核、門檻為 0、事實成立與解除時的審計、Coordinator 標頭與交回提示，以及 5xx 與 timeout 不變；停止歸因由合成審計核對。測試見 `tests/contract/target-reachability.test.ts`、`target-unreachable.test.ts` 與 `http-tools.test.ts`。角色檔行為不在確定性測試範圍；`ECONNREFUSED` 達門檻觸發複核與解題角色主動交回的真實 run 觀察仍待後續授權驗證。
 
 ---
 
@@ -285,7 +287,7 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 | 標準輸入 | 連到 `/dev/null` |
 | 程序組 | 每個作業獨立程序組；超時或取消時先送 `SIGTERM` 給整組，2 秒後 `SIGKILL` |
 | 輸出 | stdout、stderr 各自寫入 `jobs/<會話 ID>/<作業 ID>/`，每流上限 1 MiB，超出後丟棄並標 `truncated`；由 `job.read` 續讀 |
-| 安裝依賴 | 不提供。作業只運行鏡像預裝的解譯器與工具；缺少時 `failed_to_start` 並說明，不臨時下載（design v1 1.5）。鏡像裝什麼、job 在哪個容器執行，見[工具映像與架構](2026-11-21-design-v1-tool-image-and-architecture.md) |
+| 安裝依賴 | 不提供。作業執行中只運行鏡像預裝或啟動前預取掛載的解譯器與依賴；缺少時 `failed_to_start` 並說明，不在 run 中臨時下載（design v1 1.5）。run 前依賴與官方白名單執行環境預取（目前僅 Rust 預取已落地，方案 B 擴展為選定方向、未實作），見[工具映像與架構 §7](2026-11-21-design-v1-tool-image-and-architecture.md) |
 
 **預覽由已保存的輸出產生。** `previewOmitted` 表示有已保存的位元組未在預覽展示。`job.read` 可分頁續讀全部已保存的位元組。`truncated` 表示有位元組超出每流保存上限，丟棄的部分無法取回。作業終態的審計記錄逐流記下已保存的位元組數與截斷標記，並在 host 能確認輸入總量時記下超限丟棄量。此前缺少 `streams` 的 run 在離線量測中記為 `unknown`。
 
