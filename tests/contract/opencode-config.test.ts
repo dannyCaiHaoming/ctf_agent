@@ -36,7 +36,15 @@ it('grants package publish only to Engineer and bound read/prepare to Verifier; 
   for (const [role, tools] of Object.entries(allowed)) {
     const permission = config.agent[role].permission;
     expect(permission['*']).toBe('deny');
+    expect(permission.doom_loop).toBe('allow');
     expect(Object.keys(permission).filter(k => k.startsWith('ctf_') && permission[k] === 'allow').sort()).toEqual(tools.sort());
     expect(permission.task ?? permission['*']).toBe(role === 'coordinator' ? 'allow' : 'deny');
   }
+  expect(config.permission.doom_loop).toBe('allow');
+  const assertNoAsk = (value: unknown): void => {
+    expect(value).not.toBe('ask');
+    if (value && typeof value === 'object') Object.values(value).forEach(assertNoAsk);
+  };
+  assertNoAsk(config.permission);
+  assertNoAsk(config.agent);
 });

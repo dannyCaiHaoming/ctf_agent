@@ -1,6 +1,6 @@
 # design v1 C 詳細 design：控制服務、插件接線與會話綁定
 
-**狀態（2026-11-10）：已落地。前台與原生背景兩條綁定路徑、逐次准入、計量與停止已接入主區；拒絕原因對模型可見（§3.1、§3.2）已實施，模型是否據此改正調用待真實 run 觀察。§10.2 推遲。**
+**狀態（2026-11-27）：已落地。前台與原生背景兩條綁定路徑、逐次准入、計量與停止已接入主區；拒絕原因對模型可見（§3.1、§3.2）已實施，模型是否據此改正調用待真實 run 觀察。依 `EspressoCoffee` r4 實測，已於 `product/opencode/opencode.json` 頂層與全部啟用角色顯式設 `"doom_loop": "allow"`（契約測試與無頭回歸通過，真實 run 觀察待續）。§10.2 推遲。**
 
 本文是[核心設計 v1](2026-10-22-ctf-agent-design-v1.md)（下稱 design v1）第 2 節 C（含 C.1）與 H 的詳細子文件；控制服務、插件接線、會話身份綁定、逐次預算准入與角色能力以本文為準。前台綁定的探針證據見第 8 節，異步生命週期的固定映射見 [G §7.2.2](2026-10-23-design-v1-g-solver-minimal.md)。探針只驗證時序、權限與計量接線，不驗證多 Agent 協作效果或 provider 計費精度。改寫前的排查記錄見 commit `268813d5` 中的本文。
 
@@ -110,7 +110,7 @@
 
 **兩層約束，缺一不可：**
 
-1. **可見性**：`product/opencode/opencode.json` 為每個角色明確 allow／deny 原生工具與受管工具（不用 `ask`），決定模型能看到哪些工具。
+1. **可見性**：`product/opencode/opencode.json` 為每個角色明確 allow／deny 原生工具與受管工具（頂層與 9 個啟用角色均顯式設 `"doom_loop": "allow"`，不使用 `ask`），決定模型能看到哪些工具。
 2. **執行許可**：每次工具調用在 `tool.execute.before` 由控制服務按「綁定的會話 × 角色 × run scope × 參數」核准。可見性設定錯誤時，執行許可仍會拒絕。
 
 角色看不到的工具被模型調用時，OpenCode 將其轉為 `invalid` 工具並直接報錯，不觸發 `tool.execute.before`（探針 S2b）；因此執行許可層對越權調用的攔截只在可見性設定出錯時才會生效，實作時須以定向測試單獨驗證該層（第 8 節）。
@@ -193,7 +193,7 @@ run/session/call 登记先于 HTTP／job 启动，旧短等待原型的 job 在�
 | V9 hook 覆蓋 | 成立。`chat.message`、`chat.params`、`chat.headers`、`tool.execute.before`、`tool.execute.after` 對根會話與子會話、對原生 `read`、`task` 都觸發；本文機制只依賴非實驗接口。`experimental.chat.messages.transform` 的 input 不含 `sessionID`，不能按會話判斷 |
 | SDK 分支原語 | 成立：先建立後零活動、綁定後受閘門控制、abort 後無活動、建立時的會話權限生效且上下文隔離 |
 | 無未准入請求 | 成立：每個模型請求之前都有同會話的准入；前提是內建 `title`、`summary`、`compaction` agent 已停用 |
-| `permission.ask` | 全部運行未觸發；被拒的權限由 OpenCode 直接報錯 |
+| `permission.ask`／`doom_loop` | 探針運行未觸發 `ask`；`EspressoCoffee` r4 中 OpenCode 1.19.3 按 `[defaults(doom_loop:"ask"), top-level, agent]` 末項覆蓋合併規則（`"*": "deny"` 蓋過未顯式宣告的 `doom_loop`），在連續 3 次相同 `POST /coffee` 後直接中止 `domain-solver` 會話並觸發 `sync.failed`（[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)）。已於 `product/opencode/opencode.json` 頂層與全部 9 個啟用角色顯式設扁平值 `"doom_loop": "allow"`（仍禁止 `"ask"`；重複訊號與停滯仍由 ControlService 與 Recovery Critic 處理），經契約測試與 0 token OpenCode 1.19.3 無頭回歸驗證 |
 
 **真實模型下的確認（2026-10-23）：** 控制服務首版經 `apps/launcher` 以火山方舟 Coding Plan（OpenAI 兼容端點、`deepseek-v4-1-flash-261017`、適配器 `@ai-sdk/openai-compatible`）跑一輪：根會話與經 `task` 分派的 Intake 子會話都在各自第一次模型請求前綁定；8 次准入對應 8 條 assistant 訊息；provider 回報的 usage 完整（輸入 8,251、輸出 2,677、推理 1,059）；Coordinator 自行結束，無 provider 錯誤；證據中無憑據。單次輸出上限不越界依插件取「模型 `limit.output` 與剩餘額度的較小者」推斷，未記錄請求體中的實際值。報告見 [`docs/gates/real-model-smoke-20261023/REPORT.md`](../../gates/real-model-smoke-20261023/REPORT.md)。此運行沒有題目來源，只確認接線在真實 provider 下成立，不代表角色協作效果或解題能力。
 
