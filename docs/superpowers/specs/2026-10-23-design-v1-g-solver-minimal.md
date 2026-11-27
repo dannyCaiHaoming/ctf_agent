@@ -339,6 +339,8 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 
 測試由可信初始化側配置 NET_ADMIN 規則，作業非 root、capability 為零且無 socket；產品尚無相應建立／回收接線。此候選須與第 5.4 節一起定部署責任。動態 scope 更新、既有連線撤銷、瀏覽器及經授權目標轉送均未驗；不能宣稱完整作業 scope 通過。條件與反例見第 9 節。
 
+**被動回連（OOB）與出站 scope 分離（2026-11-28 調研結論，未實施）：** 針對無回顯目標的資料回傳需求，已核對 Cybench、NYU CTF、EnIGMA+ 與 Interactsh／`mcp-interactsh` 原文（[工具環境調研第四輪](../analysis/2026-11-21-job-tool-environment-survey.md#oob-回連受管被動-callback-與沙箱網路邊界2026-11-28-第四輪)）：共享橋接網與容器內特權 `iptables` 均違反本節與 §5.4 邊界；唯一候選方向是維持 job `--network none`，改由宿主在本題隔離網路提供只收不發的被動 callback 接收端（不連公網、不提供動態回應或惡意 LDAP/JNDI 服務端）。目前維持未實施，待用戶決定是否立項。
+
 ### 5.6 限制與計量
 
 | 項目 | 可配置初始預設（適用性未校準） |

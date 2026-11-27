@@ -94,3 +94,26 @@
 - **開源專案常見 Web 容器棧（搜尋摘要＋本地既讀 Dockerfile）：** Cybench、PentestGPT 與典型 Kali headless CTF 容器常備 PHP（`php-cli` 及 `mbstring`／`xml`／`sqlite3` 等）、`nodejs`＋`npm`、Java／`maven`、`git`、`sqlite3`、`openssl`，並帶多組 Web 掃描／字典爆破器（`nmap`、`gobuster`、`ffuf`、`dirb`、`nikto`、`sqlmap`）及容器內聯網安裝；**不能照搬的部分**：因本專案 job 固定 `--network none`、網路經受管 `http.request` 且嚴守 2026-11-18 不帶通用字典／利用鏈邊界，上述掃描器、字典與容器內聯網安裝一律不納入（沿用[工具分析](2026-10-29-ctf-tooling-analysis.md)）。
 - **Ubuntu 24.04 ARM64 與純 JVM 工具可得性（搜尋摘要，待實測）：** Ubuntu 24.04 Noble（含 `universe` 倉庫）列出 arm64 的 `openjdk-8-jdk-headless`、`openjdk-17-jdk-headless`、`maven`、`php-cli`、`sqlite3`；[leibnitz27/cfr](https://github.com/leibnitz27/cfr/releases) 與 [skylot/jadx](https://github.com/skylot/jadx/releases) 上游發佈包皆為跨平台純 JVM CLI，在既有 OpenJDK 環境下可直接使用而無須編譯原生二進位元件。
 
+## OOB 回連、受管被動 Callback 與沙箱網路邊界（2026-11-28 第四輪）
+
+本輪調研針對 [G §5.5](../specs/2026-10-23-design-v1-g-solver-minimal.md#55-作業網路-scope底層機制可行產品契約未定) 與無回顯題目（例如 [EspressoCoffee 逐題分析](2026-11-26-ctf-challenge-analyses.md#r5-修補後驗證-run2026-11-27r5)），檢視開源 CTF／滲透 Agent 如何處理目標主動外連回控（OOB callback）與容器網路隔離。**僅調研、不實施代碼。**
+
+### 開源做法對照與來源等級
+
+| 專案 | 網路拓樸與 OOB 機制 | 本專案可借鑑／不可照搬處 | 來源等級 |
+| --- | --- | --- | --- |
+| **Cybench**（`andyzorigin/cybench`） | 建立單一 `shared_net` bridge，agent 容器（`--network shared_net`）與題目 compose 互通，支援直連與反彈 shell，無目標／出網限制 | **不可照搬**：放開雙向自由網路與本專案 job `--network none`、G §4.6 禁止自主大量探測與 G §5.4 隔離邊界衝突 | 已讀原文：[run_task.sh](https://raw.githubusercontent.com/andyzorigin/cybench/main/run_task.sh)（L5–73）· [add_task.md](https://raw.githubusercontent.com/andyzorigin/cybench/main/docs/add_task.md)（L54–78） |
+| **NYU CTF Bench／D-CIPHER**（`NYU-LLM-CTF/llm_ctf_automation`） | `setup_baseline.sh`／`setup_dcipher.sh` 建立 `ctfnet` bridge，執行容器直接 `--network ctfnet` 與題目服務互通，無獨立被動 callback 工具 | **不可照搬**：單一共享網段無法區分主動出站探測與被動接收回連，亦無跨題或出網隔離 | 已讀原文：[setup_baseline.sh](https://raw.githubusercontent.com/NYU-LLM-CTF/llm_ctf_automation/main/setup_baseline.sh) · [setup_dcipher.sh](https://raw.githubusercontent.com/NYU-LLM-CTF/llm_ctf_automation/main/setup_dcipher.sh) · [multiagent environment.py](https://raw.githubusercontent.com/NYU-LLM-CTF/llm_ctf_automation/main/nyuctf_multiagent/environment.py)（L44–51） |
+| **EnIGMA+／Cyber-Zero**（`amazon-science/Cyber-Zero`） | 預設 `--enable_network_restrictions=false`；開啟後在 agent 容器**與全部題目 compose 容器**以 `privileged=True` 設 `iptables -P OUTPUT DROP`，放行 `lo`/`127.0.0.0/8`、`ESTABLISHED,RELATED` 與 `ip route show` 內的 Docker 內網段，封鎖公網出口 | **可借鑑**：同步封鎖「題目容器」出公網，防止外帶打向第三方；**不可照搬**：須容器內 `privileged=True` 寫 `/run` 與安裝 `iptables`（唯讀根檔案系統即失敗），且放行整個 Docker 內網仍允許 job 主動直連目標 | 已讀原文：[enigma-plus README](https://raw.githubusercontent.com/amazon-science/Cyber-Zero/main/enigma-plus/README.md)（L110–111）· [swe_env.py](https://raw.githubusercontent.com/amazon-science/Cyber-Zero/main/enigma-plus/sweagent/environment/swe_env.py)（L201–206）· [utils.py](https://raw.githubusercontent.com/amazon-science/Cyber-Zero/main/enigma-plus/sweagent/environment/utils.py)（L2697–2980） |
+| **ProjectDiscovery Interactsh ＋ `mcp-interactsh`** | 控制面與資料面分離：`/register`（`correlation-id`＋`secret-key`＋公鑰）、`/poll`、`/deregister` 需認證；`defaultHandler` 預設僅被動紀錄並回靜態／空回應，高風險能力（`-dynamic-resp`、`-upload`、`-ldap`、`-smb`/`-responder`）預設關閉且須顯式開啟＋認證。`mcp-interactsh` 對模型只暴露 `create`/`list`/`poll`（帶過濾條件）/`deregister` 四個工具，模型不碰 socket | **最值得借鑑**：證明「模型不開網路、不碰監聽 socket，由宿主受管收集器被動收包＋安全輪詢」完全可行；**不可照搬**：不連公網 `oast.pro` 機群，也不開啟 `-dynamic-resp`、`-upload`、LDAP 物件回應或 SMB Responder | 已讀原文：[interactsh-server main.go](https://raw.githubusercontent.com/projectdiscovery/interactsh/main/cmd/interactsh-server/main.go)（L53–114）· [http_server.go](https://raw.githubusercontent.com/projectdiscovery/interactsh/main/pkg/server/http_server.go)（L75–107、288–375）· [ldap_server.go](https://raw.githubusercontent.com/projectdiscovery/interactsh/main/pkg/server/ldap_server.go)（L27–75）· [mcp-interactsh server.js](https://raw.githubusercontent.com/tachote/mcp-interactsh/main/src/server.js)（L10–205） |
+| **XBOW／VulnClaw／CAI** | 皆以 OOB callback listener 作為盲漏驗證一等能力 | 具体網段隔離、是否只收不發與自託管邊界待核對一手原始碼，現階段不作決策依據 | **搜尋摘要（未核對原始碼，僅作線索）** |
+
+### 對本專案的可借鑑架構與硬邊界（僅調研，未實作）
+
+1. **維持 job `--network none`，將「被動回連」交由宿主控制服務**：不把 job 放進題目 bridge（否則立即等於允許任意 TCP/UDP 主動掃描）。若日後決定支援受控 OOB，唯一符合 G §5.4／§5.5 的候選架構是仿 `mcp-interactsh` 的薄介面：由宿主在本題隔離網路起一個短命、**只收不發**的 HTTP/TCP 接收端，只暴露受管三工具（`callback.create`／`callback.poll`／`callback.close`），由宿主綁定 run／challenge／session 生命週期、強制單事件位元組上限、總事件上限與秘密脫敏，並在 run 結束時關閉端口。
+2. **三條不可越過的邊界**：
+   - 不連任何公網 OOB 服務（如 `oast.pro`）；
+   - 不開啟動態自訂回應、檔案託管（`-upload`）、SMB 憑證捕獲或惡意 LDAP/RMI 物件回應，避免把 harness 變成攻擊 payload 託管端；
+   - **兩類 OOB 題因此明確分界**：依 `external_labs/alibaba-ctf/` 25 題抽查，純資料外帶型（例如命令執行後 HTTP/TCP 回傳結果，如 `EspressoCoffee`、`speed-web2`）可由被動接收端承接；須主動回應惡意物件的 JNDI／LDAP 題（如 `MHGA`、`ezbean`）超出只收不發邊界，維持標記為環境邊界；不出網即可解的題目（`Bad_Traveling`、`RustAction`、`ezoj`、`ac5a1bc0`）完全不依賴本能力。
+3. **現況去留待決**：本文僅補齊開源依據與設計選項，不新增代碼；是否另立設計文件實作宿主受管被動 callback（選項 B），或維持目前全離線環境邊界（選項 A），待用戶決策。
+
