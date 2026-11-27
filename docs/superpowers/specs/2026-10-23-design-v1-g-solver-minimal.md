@@ -250,7 +250,7 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 
 **限制與待定。** 平台型部署的實例被銷毀後，常見的是網關回 502／503 或直接逾時，而不是拒絕連線，這類情況本節覆蓋不到。`host unreachable` 是否計入、門檻值，以及解題角色看到明確錯誤後是否真的交回，都未驗證。複核與 E 的啟動檢查一樣只建立 TCP 連線再關閉；端口已拒絕時不會建立連線，連得上時與啟動檢查的副作用相同（§4.5 的「連線即計時」風險不變）。
 
-**真實 run 觀察（2026-11-26）：** `manual-spotcheck-20261126/ms26-EspressoCoffee-01` 的 15 次 `http.request` 中，目標應用因反序列化類型轉換失敗主動斷線 9 次，審計均準確歸類為 `connection reset`，`targetUnreachable` 維持為空未誤判目標死機，正面印證不把 `ECONNRESET` 計入不可達的選擇（[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)）。
+**真實 run 觀察（2026-11-26 至 2026-11-27）：** `manual-spotcheck-20261126/ms26-EspressoCoffee-01` 的 15 次 `http.request` 中，目標應用因反序列化類型轉換失敗主動斷線 9 次，審計均準確歸類為 `connection reset`；後續 `debug-espresso-20261127-r4/dbg-EspressoCoffee-01` 亦於 10 次 `http.request` 中觀察到 5 次 `connection reset`，兩者 `targetUnreachable` 皆維持為空未誤判目標死機，正面印證不把 `ECONNRESET` 計入不可達的選擇（[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)）。
 
 **驗收（無模型，已通過）：** 本地 server 先回應再關閉端口、注入時鐘與探測，覆蓋錯誤分類、計數歸零、門檻與時距、複核成功與失敗、單一複核、門檻為 0、事實成立與解除時的審計、Coordinator 標頭與交回提示，以及 5xx 與 timeout 不變；停止歸因由合成審計核對。測試見 `tests/contract/target-reachability.test.ts`、`target-unreachable.test.ts` 與 `http-tools.test.ts`。角色檔行為不在確定性測試範圍；`ECONNREFUSED` 達門檻觸發複核與解題角色主動交回的真實 run 觀察仍待後續授權驗證。
 
@@ -283,11 +283,11 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 | 項目 | 規則 |
 | --- | --- |
 | 工作目錄 | 綁定會話的 `work/` |
-| 環境變數 | 固定白名單：`PATH`（採 F 固定的鏡像值，不繼承宿主；launcher 以 `--tool-image` 在工具容器內執行時已符合，宿主模式仍沿用 launcher 的 `PATH`）、`HOME` 與 `TMPDIR`（指向 `work/`）、`LANG=C.UTF-8`、`CTF_WORK`、`CTF_MATERIALS`、`CTF_PUBLISHED`（三者為真實路徑，只給作業，不進工具回傳）。其餘變數一律不傳，尤其不傳任何 provider、RPC、平台憑據 |
+| 環境變數 | 固定白名單：`PATH`（採 F 固定的鏡像值，不繼承宿主；launcher 以 `--tool-image` 在工具容器內執行時已符合，宿主模式仍沿用 launcher 的 `PATH`）、`HOME` 與 `TMPDIR`（指向 `work/`）、`LANG=C.UTF-8`、`CTF_WORK`、`CTF_MATERIALS`、`CTF_PUBLISHED`（三者為真實路徑，只給作業，不進工具回傳）；僅當 `--tool-image` 啟用且存在 `/opt/ctf-deps/*` 預取掛載時額外轉發 `CTF_DEPS=/opt/ctf-deps`（宿主模式一律不傳）。其餘變數一律不傳，尤其不傳任何 provider、RPC、平台憑據 |
 | 標準輸入 | 連到 `/dev/null` |
 | 程序組 | 每個作業獨立程序組；超時或取消時先送 `SIGTERM` 給整組，2 秒後 `SIGKILL` |
 | 輸出 | stdout、stderr 各自寫入 `jobs/<會話 ID>/<作業 ID>/`，每流上限 1 MiB，超出後丟棄並標 `truncated`；由 `job.read` 續讀 |
-| 安裝依賴 | 不提供。作業執行中只運行鏡像預裝或啟動前預取掛載的解譯器與依賴；缺少時 `failed_to_start` 並說明，不在 run 中臨時下載（design v1 1.5）。run 前依賴與官方白名單執行環境預取（目前僅 Rust 預取已落地，方案 B 擴展為選定方向、未實作），見[工具映像與架構 §7](2026-11-21-design-v1-tool-image-and-architecture.md) |
+| 安裝依賴 | 不提供。作業執行中只運行鏡像預裝或啟動前預取唯讀掛載（`/opt/ctf-crates`、`/opt/ctf-deps/*`）的解譯器與依賴；缺少時 `failed_to_start` 並說明，不在 run 中臨時下載（design v1 1.5）。Rust 與通用 Maven／白名單官方執行環境預取皆已實作並通過無模型驗證，見[工具映像與架構 §7](2026-11-21-design-v1-tool-image-and-architecture.md) |
 
 **預覽由已保存的輸出產生。** `previewOmitted` 表示有已保存的位元組未在預覽展示。`job.read` 可分頁續讀全部已保存的位元組。`truncated` 表示有位元組超出每流保存上限，丟棄的部分無法取回。作業終態的審計記錄逐流記下已保存的位元組數與截斷標記，並在 host 能確認輸入總量時記下超限丟棄量。此前缺少 `streams` 的 run 在離線量測中記為 `unknown`。
 
@@ -495,6 +495,8 @@ job RPC 按 min(timeout_ms + 4000ms, 綁定剩餘時間) + 5000ms 核准；60900
 主會話已核對七項來源 hash、原始輸出與判據；獨立復跑長作業 6、配額 16、受保護操作 11、角色 8、停止 9 項，共 50 項通過，並完整重跑 OS fixture。網路以四組原始輸出、權限設定及 15 項服務端日誌作獨立離線核對，未重跑封包探針。各目錄 parent-review.json 區分原始批次與主會話複核；上述通過不抵銷產品未定項。
 
 **影響設計的失敗均保留：** 跨輪宣告被提前清理、共同根接口不符真實佈局、DNS 超時後仍連線、落盤／目錄準備阻塞收尾、先 spawn 再開輸出文件導致未登記進程，以及首次准入前未建目錄。各報告保留修正前後的證據和測試 fixture 失敗；舊 V3–V5 完整報告未找到，不補造。舊敘述及詳細執行記錄保存在整理前快照，不作當前設計規則。
+
+**已並入擴充（2026-11-27，無模型驗證）：** `tests/manual/candidate-baseline.py` 新增 `--supply-gap-challenges`（僅用於報表計算分母與並列 `overall_solve_rate` / `actionable_solved`，已通過 `--self-test`）；[job-tools.ts](../../../apps/launcher/src/job-tools.ts) 與 [launch.ts](../../../apps/launcher/src/launch.ts) 為工具容器加入僅限容器的白名單變數 `CTF_DEPS=/opt/ctf-deps`（已覆蓋契約測試與手動容器檢查，宿主模式不轉發）。
 
 ### 9.1 G 已定接入的實作與主 session 核對（2026-10-24）
 

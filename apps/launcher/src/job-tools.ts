@@ -62,12 +62,17 @@ export interface JobContainers {
   /** The image's fixed PATH (G design 5.3); the host PATH is never passed into the container. */
   path: string;
   docker?: string;
+  /** Whitelisted extra container-only environment variables (e.g. CTF_DEPS). */
+  extraEnv?: Readonly<Record<string, string>>;
 }
 
 /** The tool image's fixed PATH (docker/tool-image/Dockerfile). */
 export const TOOL_IMAGE_PATH = '/opt/ctf-venv/bin:/usr/local/bin:/usr/bin:/bin';
 /** Machine-generated tool inventory inside the tool image. */
 export const TOOL_INVENTORY_PATH = '/opt/ctf-tools/inventory.json';
+/** Read-only root for prefetched dependencies and allowlisted official runtimes inside tool containers. */
+export const DEPS_MOUNT = '/opt/ctf-deps';
+const CONTAINER_ENV_WHITELIST = new Set(['CTF_DEPS']);
 
 /**
  * One container per solving session, created at its first job and reused until `removeAll` at the end of the run.
@@ -77,12 +82,16 @@ export const TOOL_INVENTORY_PATH = '/opt/ctf-tools/inventory.json';
 export class ToolContainers implements JobContainers {
   readonly path: string;
   readonly docker: string;
+  readonly extraEnv?: Readonly<Record<string, string>>;
   private readonly started = new Map<string, Promise<string>>();
   constructor(private readonly options: { image: string; prefix: string; network?: string; user?: string; path?: string; docker?: string;
-    /** Extra read-only mounts shared by every session container, e.g. prefetched crates (design §7). */
-    mounts?: ReadonlyArray<{ source: string; target: string }> }) {
+    /** Extra read-only mounts shared by every session container, e.g. prefetched crates/deps (design §7). */
+    mounts?: ReadonlyArray<{ source: string; target: string }>;
+    /** Extra environment variables passed only in container mode after whitelist filtering. */
+    extraEnv?: Readonly<Record<string, string>> }) {
     this.path = options.path ?? TOOL_IMAGE_PATH;
     this.docker = options.docker ?? 'docker';
+    this.extraEnv = options.extraEnv;
   }
 
   container(binding: JobBinding): Promise<string> {
@@ -185,7 +194,7 @@ export class JobManager {
     let child: ChildProcess;
     try { child = container
       ? spawn(this.docker, ['exec', '-w', binding.workDir, container, '/usr/bin/env', '-i',
-          ...Object.entries(this.childEnv(binding, this.options.containers!.path)).map(([k, v]) => `${k}=${v}`),
+          ...Object.entries(this.childEnv(binding, this.options.containers!)).map(([k, v]) => `${k}=${v}`),
           '/bin/sh', '-c', CONTAINER_PROLOGUE, id, ...argv], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
       : spawn(argv[0]!, argv.slice(1), {
       cwd: binding.workDir,
@@ -289,9 +298,9 @@ export class JobManager {
   }
 
   /** Whitelist only: no provider, RPC or platform credential is ever passed to a job. */
-  private childEnv(binding: JobBinding, path = this.pathEnv): Record<string, string> {
-    return {
-      PATH: path,
+  private childEnv(binding: JobBinding, containers?: JobContainers): Record<string, string> {
+    const env: Record<string, string> = {
+      PATH: containers?.path ?? this.pathEnv,
       HOME: binding.workDir,
       TMPDIR: binding.workDir,
       LANG: 'C.UTF-8',
@@ -299,6 +308,12 @@ export class JobManager {
       CTF_MATERIALS: binding.materialsDir,
       CTF_PUBLISHED: binding.publishedDir
     };
+    if (containers?.extraEnv) {
+      for (const [key, value] of Object.entries(containers.extraEnv)) {
+        if (CONTAINER_ENV_WHITELIST.has(key) && typeof value === 'string' && value) env[key] = value;
+      }
+    }
+    return env;
   }
 
   private exit(job: Job, code: number | null, signal: NodeJS.Signals | null) {

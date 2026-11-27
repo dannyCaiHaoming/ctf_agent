@@ -1,6 +1,6 @@
 # design v1 解題工具映像與架構詳細 design
 
-**狀態（2026-11-27）：開發部署已落地（`--tool-image` 與 Rust `Cargo.lock` 預取可用），§2.1 Web 離線核心層補齊表、§5 緊湊環境短表直接呈現與 §7.2 方案 B 預取皆已選定方向，尚未建置／實作與驗證。** 無模型檢查、腳本化整題 run 與獨立 Linux arm64 Docker Engine 均通過既有限定檢查；產品部署與 job 網路仍歸 G §5.4–5.5。
+**狀態（2026-11-27）：已建置並通過無模型驗證（含 §2.1 Web 離線核心層、§5 緊湊環境短表與動態掛載摘要進 `job.run` 說明、§7.2 方案 B Maven 與白名單官方執行環境 run 前預取）；方案 B 與新映像已在 `EspressoCoffee` r4 真實 run 證實外部運行時供給鏈路成立（預取 317 MB Espresso JDK 含 `Range` `206` 續傳與無網路容器實測、run 前 565 ms 命中快取、40/63 job 引用 `/opt/ctf-deps` 且 0 次 `failed_to_start`），該題仍因模型推理未解出。多題跨批解出率收益及產品部署／job 網路（G §5.4–5.5）仍尚未驗證。**
 
 本文是 [design v1](2026-10-22-ctf-agent-design-v1.md) 第 2 節 F（Docker 可交付佈局）與 G（首版工具集）的子文件，承接第 3 節待決項「工具套件、版本與 ARM64 可用性」，工具供給的細節以本文為準。job 的契約（工作目錄、環境變數白名單、程序組、輸出上限、不臨時安裝）沿用 [G 詳細 design §5.3](2026-10-23-design-v1-g-solver-minimal.md#53-執行環境)，隔離方向與部署責任沿用 §5.4，網路以 §5.5 為準。調研原文與來源等級見[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md)，驗證數字見 [gate 摘要](../../gates/tool-image-20261121/summary.json)。
 
@@ -19,11 +19,12 @@
 | 通用執行 | Python、Node、shell 與文字工具、歸檔與編碼、curl、socat | 304 MB |
 | 編譯工具鏈 | C／C++、Go 1.22；Rust 1.100 與 Cargo 離線建置（官方穩定版，第三方 crate 見第 7 節） | 510 MB＋528 MB |
 | Web 與 Crypto | HTML 解析、大數與模運算（gmpy2、PARI/GP）、符號計算、約束求解（z3）、`Crypto` 命名空間 | 172 MB＋17 MB |
+| Web 離線核心與反編譯 | OpenJDK 8／17（預設 21）、Maven 3.8.7、PHP 8.3.6 CLI 與離線擴展、npm 9.2.0、git／sqlite3／ripgrep；`cfr` 0.152 與 `jadx` 1.5.7（SHA-256 鎖定）；Python Web 格式庫 | 667 MB＋83 MB＋8.61 MB |
 | Misc／取證 | 格式辨識、解包、中繼資料、影像處理、檔案系統取證 | 59 MB |
 | Pwn／Reverse | 跨架構反組譯（binutils、radare2）、保護屬性檢查、gdb-multiarch、QEMU user-mode 與 x86 sysroot、交叉編譯器與標頭檔、pwntools | 494 MB＋235 MB＋46 MB |
 | Mobile | APK 解包與 smali（apktool）、JDK | 396 MB |
 
-整個映像在磁碟上約 3.82 GB，下載內容約 0.9 GB；最大的是編譯工具鏈與 Mobile 的 JDK。**需自建、尚未納入：** Ghidra、jadx、dex2jar、smali 獨立工具、SageMath，都沒有 Ubuntu arm64 套件，出現實際缺口時再補。
+最新建置的映像在磁碟上約 4.89 GB，內容大小約 1.26 GB（原未加 Web 層版約 3.82 GB／0.9 GB）；最大的是編譯工具鏈、Web 核心 JDK／Maven／npm 層與 Mobile 層。**需自建、尚未納入：** Ghidra、dex2jar、smali 獨立工具、SageMath，都沒有 Ubuntu arm64 套件，出現實際缺口時再補（`jadx` 1.5.7 已改用官方純 JVM 發行包納入）。
 
 **版本固定。** ARM64 的 Ubuntu ports 套件庫不套用 apt snapshot，所以版本靠鎖底座 digest，加上建置時寫出的已安裝套件清單（`/opt/ctf-tools/packages.txt`、`python-packages.txt`）；重建時新的套件更新仍可能進來，這是目前的重現性限制。每次 run 以映像 id（不是可移動的標籤）啟動容器，並記入 evidence。
 
@@ -33,19 +34,19 @@
 
 ### 2.1 Web 離線核心層與可維護環境表
 
-**現狀：已選定方向，尚未建置與驗證。** 產品首版主軸為 Web／Misc／Crypto（[核心設計 §1.1](2026-10-22-ctf-agent-design-v1.md#11-產品目標與首版範圍)）；先前為單題需求在基礎映像納入 Rust（528 MB）及 Pwn／Reverse／Mobile，卻讓 Web 層僅餘 3 個 Python 套件與附帶的單一 OpenJDK 21，結構失衡。既有的 Rust／Pwn／Reverse／Mobile 層保留不拆（冷建容器仍 0.1–0.16 秒），往後停止「撞到單題就往基礎 `Dockerfile` 硬塞專屬重型工具鏈」，改依四項準則維護基礎映像：**跨多題高頻、離線可用、體積與維護可控、不帶利用鏈與通用字典**。
+**現狀：已建置並通過無模型驗證（2026-11-27）；`EspressoCoffee` r4 實測已觀察到 `javac`／`javap`／`cfr` 與掛載執行環境使用且 0 次 `failed_to_start`，多題解出收益仍待後續觀察。** 產品首版主軸為 Web／Misc／Crypto（[核心設計 §1.1](2026-10-22-ctf-agent-design-v1.md#11-產品目標與首版範圍)）；先前為單題需求在基礎映像納入 Rust（528 MB）及 Pwn／Reverse／Mobile，卻讓 Web 層僅餘 3 個 Python 套件與附帶的單一 OpenJDK 21，結構失衡。既有的 Rust／Pwn／Reverse／Mobile 層保留不拆（冷建容器仍 0.11–0.14 秒），往後停止「撞到單題就往基礎 `Dockerfile` 硬塞專屬重型工具鏈」，改依四項準則維護基礎映像：**跨多題高頻、離線可用、體積與維護可控、不帶利用鏈與通用字典**。
 
 **與 §7.2 方案 B 及禁令的邊界：** 單題鎖定版本的第三方依賴與小眾專屬執行環境（如 Espresso JDK 24.1.1）走 §7.2 方案 B；瀏覽器／DOM 維持獨立延後（[核心設計 §2 G](2026-10-22-ctf-agent-design-v1.md#g-首版工具集領域入口與執行邊界)）；開源 CTF 容器常見的聯網掃描／爆破器（`nmap`、`gobuster`、`ffuf`、`nikto`、`sqlmap` 整包）與現成利用鏈工具（如 `ysoserial`）因 `--network none` 隔離與 2026-11-18 內容邊界不納入（見[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md)與[工具接入分析](../analysis/2026-10-29-ctf-tooling-analysis.md)）。後續依[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)確認屬於跨題高頻環境缺口時，再回頭追加至下表：
 
-| 能力類別 | 納入目標與理由 | 現行已有 | 候選補齊（優先度） | 歸入 §7.2 方案 B 預取的項目 |
-| --- | --- | --- | --- | --- |
-| JVM / Java Web | 反序列化、SSTI、JSP/Spring 等高頻題型對 JDK 版本與反編譯敏感 | `openjdk-21-headless`、`apktool`（`jadx` 實測 `failed_to_start`） | **P0**：多版本標準 JDK（OpenJDK 8／17／21 headless，預設維持 JDK 21，各 `JAVA_HOME` 入清單）；純 JVM 反編譯器（`cfr` 與上游純 JVM `jadx`）；`maven`（替離線倉庫打底） | 單題 `pom.xml` 依賴與小眾專屬 JDK（如 Espresso JDK 24.1.1） |
-| PHP Web | `unserialize`、Phar 構造、弱型別與亂數復現須本機 CLI 驗證 | 無 | **P0**：`php-cli` 與少量常用離線擴展（如 `mbstring`、`xml`、`sqlite3`、`zip`；不裝 Web Server） | Composer 單題依賴（出現真實缺口後） |
-| Node.js / JS Web | Express／Next.js 原型鏈污染、混淆／bundle 本地檢視與復現 | `node` v18.19.1（無 `npm`） | **P1**：補 `npm` 並核對 LTS 版本可用性 | `node_modules` 單題依賴（出現真實缺口後） |
-| Python Web 格式與編解碼 | JWT、Session、YAML／MessagePack／Protobuf／X.509 本機驗證 | `requests`、`bs4`、`lxml` 等 | **P1**：`pyjwt`、`itsdangerous`、`pyyaml`、`msgpack`、`protobuf`、`cryptography` | 特定框架與特殊套件版本 |
-| Web 原始碼與資料格式 CLI | 還原 `.git`、讀 SQLite `.db`、檢視憑證與大源碼 tree 搜尋 | `file`、`xxd`、`jq`、歸檔工具 | **P0**：`git`、`sqlite3` CLI、`ripgrep`（`rg`），將 `openssl` CLI 納入探測清單；**P2**：`protoc`、WASM／`pyc` 反編譯（遇缺口再補） | — |
+| 能力類別 | 納入目標與理由 | 實測已納入版本（Ubuntu 24.04 ARM64） | 保留至 §7.2 方案 B 或後續按需項目 |
+| --- | --- | --- | --- |
+| JVM / Java Web | 反序列化、SSTI、JSP/Spring 等高頻題型對 JDK 版本與反編譯敏感 | OpenJDK 8、17 與預設 21.0.13.1（`java_homes` 全入清單）、Apache Maven 3.8.7、純 JVM `cfr` 0.152 與 `jadx` 1.5.7 | 單題 `pom.xml` 依賴與小眾專屬 JDK（如 Espresso JDK 24.1.1） |
+| PHP Web | `unserialize`、Phar 構造、弱型別與亂數復現須本機 CLI 驗證 | `php-cli` 8.3.6 及 `mbstring`、`xml`、`pdo_sqlite`、`zip` 擴展 | Composer 單題依賴（出現真實缺口後） |
+| Node.js / JS Web | Express／Next.js 原型鏈污染、混淆／bundle 本地檢視與復現 | `node` v18.19.1、`npm` 9.2.0 | `node_modules` 單題依賴（出現真實缺口後） |
+| Python Web 格式與編解碼 | JWT、Session、YAML／MessagePack／Protobuf／X.509 本機驗證 | `requests`、`bs4`、`lxml`、`pyjwt`、`itsdangerous`、`pyyaml`、`msgpack`、`protobuf`、`cryptography` | 特定框架與特殊套件版本 |
+| Web 原始碼與資料格式 CLI | 還原 `.git`、讀 SQLite `.db`、檢視憑證與大源碼 tree 搜尋 | `git`、`sqlite3`、`ripgrep`（`rg`）、`openssl` | `protoc`、WASM／`pyc` 反編譯（遇缺口再補） |
 
-**待建置核對：** 上表候選項的 Ubuntu 24.04 ARM64 套件名、發佈版號、下載量與增量磁碟大小目前來自離線規格核對與外部調研摘要，須於建置期實測確認後再寫入第 2 節實測表，不以搜尋摘要代替建置驗收。
+**建置實測結果（2026-11-27）：** 上表所有 apt 套件、SHA-256 驗證的純 JVM `cfr`/`jadx` 與 Python Web 套件皆於最新映像一次建置通過，新增 3 層未壓縮共約 759 MB（667 MB + 83 MB + 8.61 MB），`/opt/ctf-tools/inventory.json` 回報 49 項已安裝、0 項缺失；JDK 8/17/21 編譯位元組碼版本（major 52/61/65）、`cfr`/`jadx` 離線反編譯、PHP 擴展、Maven 與 Python Web 匯入皆已通過無模型功能驗證。
 
 ## 3. x86 程式的處理
 
@@ -79,29 +80,24 @@
 
 ## 5. 角色可見的工具清單
 
-**已落地部分：建映像時由 `inventory.py` 機械產生 `/opt/ctf-tools/inventory.json`，隨映像固定。** 每項列能力、入口命令、版本行、架構與狀態；探測要求 Python 匯入成功、其他工具不得回報「找不到」。目前 39 項已安裝、5 項需自建，另附 x86 的執行與除錯用法和 sysroot 位置。launcher 啟動時把映像 id、清單 SHA-256 與清單內容寫入 `evidence/tool-image.json`，事後可核對該次 run 實際有哪些工具。
+**已實作並通過無模型驗證：建映像時由 `inventory.py` 機械產生 `/opt/ctf-tools/inventory.json` 並附帶緊湊環境摘要表，run 啟動時由 host 與動態掛載摘要一同注入 `job.run` 說明。** 每項列能力、入口命令、版本行、架構與狀態；探測要求 Python 匯入成功、其他工具不得回報「找不到」。現行最新映像為 49 項已安裝、4 項待自建（0 項缺失），另附 `java_homes`（8/17/21）、`usage`（JDK 切換、反編譯、`mvn -o` 慣例）、`rust_crates` 與 x86 sysroot／除錯用法。launcher 啟動時把映像 id、清單 SHA-256 與清單內容寫入 `evidence/tool-image.json`，並透過 [launch.ts](../../../apps/launcher/src/launch.ts) `formatToolSummary`（讀取 `inventory.summary` 並僅呈現容器側掛載目標 `/opt/ctf-crates`、`/opt/ctf-deps/*`，不洩漏宿主路徑；舊映像格式亦具降級統計摘要）經插件 `toolSummary` 直接附加至 `ctf_job_run` 工具說明，同時維持未啟用工具映像時不變。
 
-**既有做法缺口：** 目前只在啟用 `--tool-image` 時於 `job.run` 說明附加 `/opt/ctf-tools/inventory.json` 路徑指引，清單本身不入常駐 context。第 6 節記錄的 4 個真實 run 中有 3 個從未讀取清單，`manual-spotcheck-20261126/ms26-ac5a1bc0-01` 亦未查清單就直接呼叫 `jadx` 而報 `failed_to_start`。
-
-**選定改進（尚未實作與驗證）：採兩層分離，以機械生成的緊湊環境短表為主，不把工具清單手工寫進按需 Skill。**
-
-1. **第一層（單一事實來源＋緊湊短表直接呈現）：** 建映像時由 `inventory.py` 同時輸出完整 `/opt/ctf-tools/inventory.json` 與緊湊環境摘要表（按領域分組、約 6–10 行、~300–500 字元，含已裝核心版本、多版本 `JAVA_HOME` 路徑與明確未裝項）；run 啟動時由 host 動態併入本次 §7 實際掛載點（`/opt/ctf-crates`、`/opt/ctf-deps/*`），直接注入 `job.run` 工具說明或會話首輪 host 環境欄。角色無須額外呼叫工具或記得載入 Skill 即可看見完整且與映像同步的環境邊界，同時避免在 [Skill 發現與使用 §10](2026-10-24-design-v1-skill-discovery-and-use.md#10-常駐原則與跨-session-的方法承接) 低載入率下漏讀或與 `Dockerfile` 漂移。
-2. **第二層（極短離線用法指引，選配）：** 不重複套件版本清單，僅保留少數非顯而易見的操作慣例（切換多版本 `JAVA_HOME` 或 `--release`、反編譯大 JAR 指定目標 package 輸出至 `work/`、用 `mvn -o` 讀取掛載倉庫），優先寫入 `inventory` 的短用法欄位（沿用現有 `rust_crates`／`x86` 欄位格式）；只在真實 run 反覆出現誤用且篇幅過長時才另拆按需 Reference。
-
-**無模型驗收要求：** 實作後須在無模型檢查中驗證 §2.1 新增工具離線可執行、多版本 JDK 切換編譯與 `cfr`/`jadx` 反編譯自寫無害樣本通過，並確認緊湊環境短表確實出現在模型收到的 `job.run` 說明／host 環境欄且內容與 `evidence/tool-image.json` 一致。
+- **為何改採直接呈現：** 先前僅在 `job.run` 說明指向 `/opt/ctf-tools/inventory.json` 路徑時，第 6 節記錄的 4 個真實 run 中有 3 個從未讀取清單，`manual-spotcheck-20261126/ms26-ac5a1bc0-01` 亦直接呼叫 `jadx` 而報 `failed_to_start`。改以機械生成 5 行緊湊短表直接隨 `job.run` 說明送達後，角色無須額外呼叫讀取或記憶按需 Skill（避免 [Skill 發現與使用 §10](2026-10-24-design-v1-skill-discovery-and-use.md#10-常駐原則與跨-session-的方法承接) 漏讀或與 `Dockerfile` 漂移）。
+- **無模型驗證與單題實測：** 腳本化 G 團隊整合檢查與契約測試均已驗證 `ctf_job_run` 說明同時含 `/opt/ctf-tools/inventory.json`、`inventory.summary` 與掛載路徑摘要且內容與 `evidence/tool-image.json` 一致；`EspressoCoffee` r4 真實 run 已正面觀察到模型直接發現並使用 `/opt/ctf-deps`（40/63 次 job）與 `javac`／`javap`／`cfr`，且全程 0 次 `failed_to_start`（見[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)）。跨題目類型與長期減少錯估的效果仍待累積批次觀察。
 
 ## 6. 驗證結果
 
-全部只用自寫的無害樣本與既有的合成 fixture，不用題目材料；檢查經 launcher 同一條容器路徑（`ToolContainers`＋`JobManager.run`）在兩個會話容器內執行（[檢查腳本](../../../tests/manual/tool-image-check.mts)），28 項全部通過；確定性測試 845 項通過，其中 3 項覆蓋預設關閉、`--tool-image` 參數與工具說明。
+全部只用自寫的無害樣本與既有的合成 fixture，不用題目材料；檢查經 launcher 同一條容器路徑（`ToolContainers`＋`JobManager.run`）在會話容器內執行。[映像檢查腳本](../../../tests/manual/tool-image-check.mts) 37 項全數通過；[依賴與執行環境預取檢查腳本](../../../tests/manual/dep-prefetch-check.mts) 21 項與 [Rust crate 檢查腳本](../../../tests/manual/crate-prefetch-check.mts) 8 項全數通過；確定性測試 59 檔 914 項通過，覆蓋 `--tool-image`／`--dep-cache`／`--dep-proxy`／`--dep-timeout-ms`／`--allow-fake-ip-proxy` 參數、獨立預熱入口 [prefetch-cli.ts](../../../apps/launcher/src/prefetch-cli.ts)、`toolSummary`／`formatToolSummary`、`CTF_DEPS` 僅容器白名單與方案 B 解析／真實串流續傳／安全邊界。
 
 | 問題 | 結果 |
 | --- | --- |
-| 工具能否離線使用 | Rust、Cargo、C、Go、Python 樣本離線編譯並執行；Crypto、Web 解析、影像中繼資料、歸檔、binwalk、radare2、checksec、pwntools、apktool 的功能檢查通過；清單無缺失項 |
+| 工具能否離線使用 | 37 項檢查全數通過：Rust、Cargo、C、Go、Python、OpenJDK 8／17／21（major 52／61／65）、`cfr` 0.152 與 `jadx` 1.5.7 離線反編譯、Maven、PHP CLI 四項擴展、npm／git／sqlite3／rg／openssl、Crypto／Web 解析與格式庫、Misc／Reverse／Pwn／apktool 全部通過；49 項已安裝、0 項缺失 |
 | x86 能否執行與除錯 | amd64 靜態／動態、i386 動態都正確；兩種架構的 gdb 斷點、讀值、正常結束都成立 |
-| 工具容器能否保住 job 契約 | 環境只含白名單（外加 shell 自設的 `PWD`）、`PATH` 為映像固定值、cwd 正確、非 root；`work/` 可寫、材料與已發布不可改；兩會話檔案與程序互不可見；退出碼、增量輸出、截斷統計正確；取消與逾時只清目標組、容器可重用；找不到程式報 `failed_to_start`；run 收尾後不留容器 |
-| 代價 | 下載內容約 0.9 GB、磁碟 3.82 GB；冷建容器約 0.1–0.16 秒；每筆 job 約 0.2 秒；QEMU 慢 1.9–2.7 倍 |
-| 清單能否讓角色讀到 | `job.run` 讀到的清單雜湊與 launcher 寫入 evidence 的雜湊一致；工具說明在啟用時指向清單、未啟用時不變 |
-| 整題 run | 以腳本化 provider（0 次真實模型呼叫）跑 [G 團隊接線 fixture](../../../tests/manual/g-team-integration.ts)，工具映像模式與宿主模式對照：兩種模式都走完 13 個階段，job 結果與輸出一致（Solver 先失敗後修正、Engineer 讀材料重算並固定候選包、Verifier 綁定該包版本、在準備好的輸入上重算）；工具映像模式為三個用到 job 的會話各建一個容器、以映像 id 啟動、run 結束時全部回收；evidence 有映像 id 與清單雜湊；模型收到的 20 份 `job.run` 說明都指向清單（宿主模式 0 份）。fixture 不走 `verification.report` 與完成判定 |
+| 工具容器能否保住 job 契約 | 環境只含白名單（容器側僅在 `/opt/ctf-deps/*` 存在時額外允許 `CTF_DEPS=/opt/ctf-deps`，宿主模式不轉發，外加 shell 自設 `PWD`）、`PATH` 為映像固定值、cwd 正確、非 root；`work/` 可寫、材料與已發布不可改；兩會話檔案與程序互不可見；退出碼、增量輸出、截斷統計正確；取消與逾時只清目標組、容器可重用；找不到程式報 `failed_to_start`；run 收尾後不留容器 |
+| 代價 | 最新映像內容大小約 1.26 GB、磁碟約 4.89 GB；冷建容器約 0.11–0.14 秒；每筆 job 中位數約 0.21 秒（宿主約 3 毫秒）；QEMU 慢約 2 倍 |
+| 清單與環境短表能否送達角色 | `job.run` 讀到的清單雜湊與 launcher 寫入 evidence 的雜湊一致；工具說明在啟用時同時附帶清單路徑與緊湊環境摘要、未啟用時不變 |
+| 方案 B 預取與新映像單題實測（r4） | `EspressoCoffee` 預熱閘門 564 s 完成 317 MB 官方 Espresso JDK 真實下載（含 `Range` `206` 續傳 99.3 MB）並通過無網路容器實測；真實 run 開場 565 ms 命中解包快取並掛載 `/opt/ctf-deps`，40/63 次 `job.run` 直接引用該路徑、0 次 `failed_to_start`，成功編譯測試合法序列化樣本；該題因模型推理限制仍未解出，外部運行時供給缺口已確認關閉（見[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)） |
+| 整題 run | 以腳本化 provider（0 次真實模型呼叫）跑 [G 團隊接線 fixture](../../../tests/manual/g-team-integration.ts) 接新映像 `sha256:7f412f9f9a7b...`（13 個階段全部完成、`gWiring: passed`）：工具映像模式為 3 個用到 job 的會話各建容器、以映像 id 啟動、run 結束後殘留容器為 0；模型收到的所有 `ctf_job_run` 說明均含 `inventoryPath` 與 `inventory.summary`。fixture 不走 `verification.report` 與完成判定 |
 | Linux arm64 Docker Engine | 見第 3 節 |
 | 真實模型是否先讀清單、工具缺口停止是否改變（Q5） | 新映像（Rust 1.100、預取題目 lockfile 的 crate）同題 2 個 run，對照舊映像（Rust 1.75、無預取）與宿主基線各 2 個 run。預取兩次都完成並掛載，量測見第 7 節。清單：1 個 run 由 recon 在第 1 次 job 讀了 `/opt/ctf-tools/inventory.json`；另 1 個 run 已記錄的 job 參數、控制層記錄與 Solver 推理都沒有清單路徑。建置：1 個 run 有 6 個 job 呼叫 `cargo build`，對象是 7 個模型自寫、沒有直接依賴的專案；這 6 個 job 的外層退出碼都是 0，其中 2 個的輸出含編譯錯誤，命令把輸出接進管道，外層 shell 的退出碼不代表 cargo 的結果。7 個 `target/` 中 4 個有 ELF，3 個沒有。沒有辨識到在題目自帶專案目錄執行的 cargo，該處也沒有 `target/`；另 1 個 run 沒有執行 cargo。停止歸因：新映像 environment 1、tool 1，最後的缺口描述都沒提到 Rust、crate、編譯或網路；舊映像 skill 1、tool 1；宿主基線 tool 2。新映像 2 個 run 都沒有提交。只作觀察，不改角色提示；token 與時間見 [gate](../../gates/tool-image-rust-run-20261121/summary.json) |
 
@@ -132,21 +128,21 @@
 
 ### 7.2 通用依賴與白名單官方執行環境預取
 
-**現狀：已選定方向（方案 B），尚未實作與驗證。** [逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md) 確認 `EspressoCoffee` 並非模型推理或知識缺口，而是缺少題面所指的 Espresso JDK 24.1.1（`org.graalvm.continuations.*`）導致無法編譯並序列化合法物件。把小眾專屬執行環境直接預裝進基礎 `Dockerfile` 會使映像持續膨脹且難以預判下一題；開放 job 連網安裝則違反 `--network none` 與「run 中不安裝依賴」。[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md) 所列開源專案（EnIGMA、Cybench、D-CIPHER、PentestGPT、HackSynth、InterCode-CTF、CAI）多採建置期改映像或容器內直連安裝，與本專案隔離邊界不相容，不能照搬。
+**現狀：方案 B 已實作並通過無模型驗證（[dep-prefetch.ts](../../../apps/launcher/src/dep-prefetch.ts)），並於 `EspressoCoffee` r4 實測通過外部運行時供給鏈路（見[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)）；Maven／多題解題收益仍待後續觀察。** [逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md) 確認 `EspressoCoffee` 基線失敗並非模型知識缺口，而是缺少題面所指的 Espresso JDK 24.1.1（`org.graalvm.continuations.*`）導致無法編譯並序列化合法物件。把小眾專屬執行環境直接預裝進基礎 `Dockerfile` 會使映像持續膨脹且難以預判下一題；開放 job 連網安裝則違反 `--network none` 與「run 中不安裝依賴」。[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md) 所列開源專案（EnIGMA、Cybench、D-CIPHER、PentestGPT、HackSynth、InterCode-CTF、CAI）多採建置期改映像或容器內直連安裝，與本專案隔離邊界不相容，不能照搬。
 
 **選定方案 B：在 run 計時開始前，由可信宿主執行兩層預取並唯讀掛載進無網路容器。** 失敗不阻擋 run，只寫入證據並略過掛載，不計入模型 deadline 與 token 預算。
 
-1. **按缺口擴展的生態清單／鎖定檔預取：** 沿用 §7.1 模式，先針對已證實缺口的 Java／Maven（`pom.xml`）設計；PyPI／npm 等待真實缺口出現再補，不同時鋪開。因 `pom.xml` 本身不帶 SHA-256 且須傳遞依賴解析，預取端僅向官方白名單倉庫（如 `repo1.maven.org`）解析 POM 並下載檔案，核對倉庫校驗檔（`.sha256`／`.sha1`），快取於 run 目錄外並整理為離線本地倉庫，唯讀掛載至 `/opt/ctf-deps/maven` 並附離線設定（如 `settings.xml`）。
-2. **題面／材料白名單官方執行環境 URL 預取：** 宿主在材料固定後掃描 `statement.md` 與材料中的下載 URL，**僅提取**命中可信官方網域白名單的連結（初版如 `gds.oracle.com` 與官方套件／發行倉庫；一律排除題目目標主機、搜尋引擎、writeup 站與一般第三方網域），並依工具容器架構（如 `linux-aarch64`）擇一對應下載。
+1. **按缺口擴展的生態清單／鎖定檔預取：** 沿用 §7.1 模式，實作已覆蓋 Java／Maven（`pom.xml`，直接與 zip／tar 歸檔內皆可掃描，並支援多模組本地 `<parent>`、屬性與 BOM）；PyPI／npm 待真實缺口出現再補，不同時鋪開。因 `pom.xml` 本身不帶 SHA-256 且須傳遞依賴解析，預取端僅向 `repo1.maven.org` 解析並下載檔案，逐一核對 `.sha256`（缺省時回退 `.sha1`），快取於 `--dep-cache`（預設 `~/.ctf-agent/dep-cache`）並整理為離線本地倉庫，唯讀掛載至 `/opt/ctf-deps/maven`，同時把離線全域設定掛載至 `/etc/maven/settings.xml`（映像內 `/usr/share/maven/conf` 實測符號連結至該目錄，Maven 3.8.7 實測可讀該離線 `<localRepository>`）。
+2. **題面／材料白名單官方執行環境 URL 預取：** 宿主在材料固定後掃描 `statement.md` 與材料文字檔中的下載 URL，**僅提取**命中可信官方網域白名單的連結（預設 `gds.oracle.com`，可配置白名單；一律排除題目目標主機、搜尋引擎、writeup 站與一般第三方網域），並依工具容器作業系統與架構（如 `linux`/`arm64` 匹配 `aarch64`/`arm64`）過濾對應歸檔下載。
 
-**強制安全與隔離邊界：**
-- 僅允許 `https://`；每一跳重定向都須重核白名單網域；DNS 解析後一律拒絕私有、loopback、link-local 與 metadata 位址，防止題面誘導 SSRF。
-- 單檔大小、總位元組、提取連結數、解包檔數與下載超時皆設硬上限。
-- 下載歸檔僅在 `--network none`、非 root、零 capability 的短命工具容器內解包，拒絕路徑遍歷、絕對路徑、符號連結與特殊裝置檔，且不執行任何安裝或建置腳本。
-- 產物唯讀掛載至 `/opt/ctf-deps/runtime/<name>`，透過環境變數 `CTF_DEPS` 與工具說明告知角色可用路徑；來源 URL、白名單判定、雜湊、快取命中與掛載點寫入 `evidence/dep-prefetch.json`（保留並相容既有 `crate-prefetch.json`）。
+**強制安全與隔離邊界（已實作並驗證）：**
+- `safeOfficialFetch` 僅允許 `https://`、拒絕內嵌帳密與非 443 埠；題面 URL 與初始第 0 跳嚴格限於白名單主機，手動重定向（上限 5 跳）支援分層對象儲存規則（`gds.oracle.com` 重定向至 `objectstorage.<region>.oraclecloud.com`，不得再跳往任意第三方主機）。DNS 解析後預設拒絕 loopback、私網、link-local、metadata、CGNAT（含 `198.18.0.0/15`）、未指定與 IPv4-mapped IPv6 位址並固定連線 IP，防止題面誘導 SSRF；僅在顯式傳入開發期參數 `--allow-fake-ip-proxy` 時對 IPv4 放行本機 TUN fake-IP 網段 `198.18.0.0/15`，另支援 `--dep-proxy`（透過 HTTP `CONNECT` 隧道＋端到端目標 TLS `servername` 核驗，拒絕原始 IP 主機字面量），兩者預設皆關並記入 `evidence/dep-prefetch.json`。
+- 單 POM 數（16）、單 POM 大小（1 MiB）、Maven 構件數（200）／深度（8）／單檔（64 MiB）／總量（512 MiB）、執行環境 URL 數（4）／單檔（1 GiB）／總量（1.5 GiB）、解包檔數（50,000）／解包位元組（2 GiB，以 `2 * 1024 ** 3` 避開 JS 32 位元位移溢位）與無活動閒置逾時（60 秒，**於暫停串流消費側重設**——回應到達時即呼叫 `res.pause()`，嚴禁預掛 `data` 監聽器導致進入 flowing 模式丟失首尾位元組）皆設硬上限。白名單執行環境改為串流落盤 `.part`＋HTTP `Range`（`206`）斷點續傳（連續零進度失敗上限 4 次、單檔總嘗試上限 20 次，支援 `429/502/503/504` 指數退避與 `Retry-After`，預設總時限 60 分鐘、可由 `--dep-timeout-ms` 覆寫），並以串流 `sha256File` 及檔頭 magic 核對防止損壞檔進入快取。
+- 下載歸檔僅在 `--network none`、非 root、零 capability 的短命工具容器內以兩階段解包（不執行任何安裝或建置腳本；`.tar.gz`／`.tar.xz` 採單趟串流 `r|gz`／`r|xz` 讀取）：第一階段先解目錄與常規檔、檢查絕對／越界符號連結、硬連結與特殊節點；第二階段建立符號連結並在單層頂目錄剝除前後複核 `realpath`，僅允許嚴格留在解包根目錄內的相對符號連結。同 URL 下載採獨占 `.lock` 鎖定；通過完整解包驗證後快取唯讀樹於 `unpacked/<sha256>`（含 `.ctf-ready` 標記）供後續 run 直接重用掛載，任一步失敗即清除暫存且不寫入 URL 快取索引。
+- 產物唯讀掛載至 `/opt/ctf-deps/runtime/<slug>`，透過容器白名單環境變數 `CTF_DEPS=/opt/ctf-deps`（宿主模式不轉發）與 `job.run` 摘要告知角色可用路徑；來源 URL、快取命中與掛載點連同 `crates` 摘要寫入 `evidence/dep-prefetch.json`（並保留原有 `evidence/crate-prefetch.json`）；另提供獨立 0-token 預熱與容器測通入口 [prefetch-cli.ts](../../../apps/launcher/src/prefetch-cli.ts)（`--verify-runtime`）。
 - 維持[核心設計 §1.5](2026-10-22-ctf-agent-design-v1.md#15-工具知識資料與隔離) 其餘原則不變：題面連結絕不擴大求解階段的 HTTP／網路 scope，也不升級為產品指令。
 
-**待實作與驗收要求：** 實作前須通過無模型確定性檢查，覆蓋白名單網域放行、非白名單／私網 IP／跨網域重定向拒絕、大小與數量超限拒絕、無網路容器安全解包邊界、唯讀掛載驗證與離線 Java／Maven 樣本建置執行；真實題目效果待另行授權的 run 驗證。
+**驗證結果：** [單元契約測試](../../../tests/contract/dep-prefetch.test.ts)（8 項）與 [容器檢查腳本](../../../tests/manual/dep-prefetch-check.mts)（21 項）全數通過，涵蓋直接／zip 內 `pom.xml` 預取與二次快取命中、`.sha256`／`.sha1` 核對與竄改拒絕、容器內 `CTF_DEPS` 與 `javac`/`mvn -o` 讀取掛載倉庫／`settings.xml`、`--allow-fake-ip-proxy` 預設封鎖與顯式放行 `198.18.0.0/15`、分層重定向放行與二跳／非授權域拒絕、真實本機 socket 的 `defaultHttpsStreamTransport` 暫停串流不丟位元組與閒置逾時回歸、有進度續傳／指數退避／`503 Retry-After`、archive magic 核對、已解包快取樹 `unpacked/` 重用、單趟串流 tar 解包以及絕對／越界／剝除逃逸符號連結歸檔拒絕與容器完全回收。`EspressoCoffee` r4 真實驗證進一步證實真實網路 `Range` `206` 續傳 317 MB 歸檔、無網路容器執行與真實 run 565 ms 命中快取且被解題模型正常使用；真實 Maven 多模組預取與跨題解出收益仍待後續觀察。
 
 ## 8. 不做的事
 

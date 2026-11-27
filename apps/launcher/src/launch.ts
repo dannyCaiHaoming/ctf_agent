@@ -21,8 +21,9 @@ import type { OpencodeClient } from '@opencode-ai/sdk/v2';
 import { Blocked } from './blocked.js';
 import { prepareRun, type PreparedChallenge } from './run-prep.js';
 import { ControlService, MANAGED_TOOLS, summarizeUsage, type Message, type SessionUsage } from './control-service.js';
-import { TOOL_INVENTORY_PATH } from './job-tools.js';
+import { DEPS_MOUNT, TOOL_INVENTORY_PATH } from './job-tools.js';
 import { prefetchCrates } from './crate-prefetch.js';
+import { prefetchDeps } from './dep-prefetch.js';
 import { classifyRootResult, canSettleRoot, trailingLengthTurns, type RootResult } from './root-result.js';
 import { ProgressLedger } from './progress-ledger.js';
 import { startControlRpc } from './control-rpc.js';
@@ -43,6 +44,14 @@ export interface LaunchOptions {
   toolImage?: string;
   /** Shared cache of checksum-verified .crate files for the tool image's crate prefetch (design §7). */
   crateCache?: string;
+  /** Shared cache of checksum-verified Maven artifacts & allowlisted runtimes (design §7.2). */
+  depCache?: string;
+  /** Explicit dev opt-in allowing 198.18.0.0/15 TUN fake-IP DNS responses during pre-run prefetch only. */
+  allowFakeIpProxy?: boolean;
+  /** Explicit HTTP(S) CONNECT proxy URL used only during pre-run dependency prefetch. */
+  depProxy?: string;
+  /** Override per-runtime total download timeout (ms) during pre-run dependency prefetch. */
+  depTimeoutMs?: number;
   /** Test seam: called once after the start message is sent, with the launcher's own SDK client. */
   /** Host-only adapters include nonsecret submission limits; absent limits refuse submission. */
   completionJudges?:Readonly<Record<string,import('./completion-tools.js').CompletionJudge>>;
@@ -235,12 +244,32 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const pluginEntry = join(repoRoot, 'apps', 'opencode-plugin', 'src', 'entry.ts');
   const toolImage = options.toolImage ? await inspectToolImage(options.toolImage) : undefined;
   if (toolImage) await writeFile(join(real.evidence, 'tool-image.json'), JSON.stringify(toolImage, null, 2), { flag: 'wx' });
-  // Design §7: crates pinned by a challenge Cargo.lock, fetched before the run clock starts; failure only skips the mounts.
+  // Design §7: crates & offline web/Java deps prefetched before the run clock starts; failure only skips the mounts.
   const crates = toolImage ? await prefetchCrates({ image: toolImage.id, materials: prepared.map(c => ({ challenge: c.id, dir: c.materialsDir })),
     cacheDir: options.crateCache ?? join(homedir(), '.ctf-agent', 'crate-cache'), stateDir: real.state }) : undefined;
   if (crates) await writeFile(join(real.evidence, 'crate-prefetch.json'), JSON.stringify(crates, null, 2), { flag: 'wx' });
+  const deps = toolImage ? await prefetchDeps({ image: toolImage.id, materials: prepared.map(c => ({ challenge: c.id, dir: c.materialsDir })),
+    cacheDir: options.depCache ?? join(homedir(), '.ctf-agent', 'dep-cache'), stateDir: real.state,
+    ...(options.allowFakeIpProxy ? { allowFakeIpProxy: true } : {}),
+    ...(options.depProxy ? { proxyUrl: options.depProxy } : {}),
+    ...(options.depTimeoutMs !== undefined ? { runtimeTimeoutMs: options.depTimeoutMs } : {}) }) : undefined;
+  const toolMounts = [...(crates?.mounts ?? []), ...(deps?.mounts ?? [])];
+  const hasDepsMount = deps?.mounts.some(m => m.target === DEPS_MOUNT || m.target.startsWith(`${DEPS_MOUNT}/`)) ?? false;
+  if (deps) {
+    await writeFile(join(real.evidence, 'dep-prefetch.json'), JSON.stringify({
+      crates: crates ? { result: crates.result, reason: crates.reason, crates: crates.crates, downloaded: crates.downloaded, cacheHits: crates.cacheHits, bytes: crates.bytes, mounts: crates.mounts } : undefined,
+      maven: deps.maven,
+      runtimes: deps.runtimes,
+      mounts: toolMounts,
+      errors: deps.errors,
+      allowFakeIpProxy: Boolean(options.allowFakeIpProxy),
+      depProxyConfigured: Boolean(options.depProxy),
+      durationMs: deps.durationMs
+    }, null, 2), { flag: 'wx' });
+  }
+  const toolSummary = toolImage ? formatToolSummary(toolImage.inventory, toolMounts) : undefined;
   const config = {
-    ...baseConfig, ...(merged.agent ? { agent: merged.agent } : {}), default_agent: COORDINATOR, plugin: [[pluginEntry, { controlUrl: rpc.url, controlToken: rpc.token, tools: MANAGED_TOOLS, ...(toolImage ? { toolInventory: TOOL_INVENTORY_PATH } : {}) }]], model: loaded.config.model, small_model: loaded.config.model,
+    ...baseConfig, ...(merged.agent ? { agent: merged.agent } : {}), default_agent: COORDINATOR, plugin: [[pluginEntry, { controlUrl: rpc.url, controlToken: rpc.token, tools: MANAGED_TOOLS, ...(toolImage ? { toolInventory: TOOL_INVENTORY_PATH, ...(toolSummary ? { toolSummary } : {}) } : {}) }]], model: loaded.config.model, small_model: loaded.config.model,
     provider: loaded.config.provider, ...(loaded.config.enabled_providers ? { enabled_providers: loaded.config.enabled_providers } : {})
   };
   const deadlineMs = options.deadlineMs ?? profile.budget.wallClockMs;
@@ -276,7 +305,11 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops,
     targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs },
     expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
-    ...(toolImage ? { toolImage: toolImage.id, toolMounts: crates?.mounts } : {}) });
+    ...(toolImage ? {
+      toolImage: toolImage.id,
+      ...(toolMounts.length ? { toolMounts } : {}),
+      ...(hasDepsMount ? { toolEnv: { CTF_DEPS: DEPS_MOUNT } } : {})
+    } : {}) });
   attach(control);
   const fail = (event: string, cause: unknown) => { status = 'failed'; mark(event, scrub(String(cause))); };
   const save = async (path: string, value: unknown) => {
@@ -498,15 +531,57 @@ export async function inspectToolImage(image: string) {
   return { image, id, inventoryPath: TOOL_INVENTORY_PATH, inventorySha256: sha256(inventory), inventory: JSON.parse(inventory) as unknown };
 }
 
+/** Builds a concise tool environment summary for job.run description without leaking host paths. */
+export function formatToolSummary(inventory: unknown, mounts?: ReadonlyArray<{ source: string; target: string }>): string | undefined {
+  let base: string | undefined;
+  if (inventory && typeof inventory === 'object') {
+    const rec = inventory as Record<string, unknown>;
+    if (typeof rec.summary === 'string' && rec.summary.trim()) {
+      base = rec.summary.trim();
+    } else if (Array.isArray(rec.tools)) {
+      const counts = new Map<string, number>();
+      for (const entry of rec.tools) {
+        if (!entry || typeof entry !== 'object') continue;
+        const item = entry as Record<string, unknown>;
+        if (item.status !== 'installed' || typeof item.capability !== 'string' || !item.capability) continue;
+        counts.set(item.capability, (counts.get(item.capability) ?? 0) + 1);
+      }
+      const cats = [...counts.entries()].map(([cap, n]) => `${cap}(${n})`);
+      if (cats.length) base = `Tool image ready: ${cats.join(', ')}`;
+    }
+  }
+  const mountTargets = mounts?.map(m => m.target).filter((t, i, arr) => t && arr.indexOf(t) === i) ?? [];
+  const depsNote = mountTargets.length ? `Mounted deps: ${mountTargets.join(', ')}` : undefined;
+  if (!base && !depsNote) return undefined;
+  return [base, depsNote].filter(Boolean).join('\n');
+}
+
 export function parseLaunchArgs(argv: string[]): LaunchOptions {
   const values: Record<string, string> = {};
-  for (let i = 0; i < argv.length; i += 2) {
+  let allowFakeIpProxy: boolean | undefined;
+  for (let i = 0; i < argv.length; ) {
     const key = argv[i]!;
-    if (!key.startsWith('--') || argv[i + 1] === undefined) throw new Error(`invalid argument ${key}`);
+    if (!key.startsWith('--')) throw new Error(`invalid argument ${key}`);
+    if (key === '--allow-fake-ip-proxy') {
+      const next = argv[i + 1];
+      if (next === 'true' || next === 'false') {
+        allowFakeIpProxy = next === 'true';
+        i += 2;
+      } else {
+        allowFakeIpProxy = true;
+        i += 1;
+      }
+      continue;
+    }
+    if (argv[i + 1] === undefined) throw new Error(`invalid argument ${key}`);
     values[key.slice(2)] = argv[i + 1]!;
+    i += 2;
   }
   return { profile: values.profile ?? DEFAULT_PROFILE, runsRoot: values['runs-root'], runId: values['run-id'], product: values.product,
-    deadlineMs: values['deadline-ms'] ? Number(values['deadline-ms']) : undefined, toolImage: values['tool-image'], crateCache: values['crate-cache'] };
+    deadlineMs: values['deadline-ms'] ? Number(values['deadline-ms']) : undefined, toolImage: values['tool-image'], crateCache: values['crate-cache'], depCache: values['dep-cache'],
+    ...(values['dep-proxy'] ? { depProxy: values['dep-proxy'] } : {}),
+    ...(values['dep-timeout-ms'] !== undefined ? { depTimeoutMs: Number(values['dep-timeout-ms']) } : {}),
+    ...(allowFakeIpProxy !== undefined ? { allowFakeIpProxy } : {}) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

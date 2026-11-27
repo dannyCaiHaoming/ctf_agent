@@ -319,6 +319,24 @@ def self_test():
         assert ov_row['skill_loads_by_role'] == {'domain-solver': 1}
         assert ov_report['totals']['runs_with_skill_loads'] == 1
         assert ov_report['totals']['skill_loads_total'] == 1
+        assert ov_report['totals']['overall_solve_rate'] == 1.0
+        gap_run = fixture('p2-gap-chal', [
+            event(0, 'bind', challengeId='gap-chal'),
+            event(1, 'completion.saved', 'coordinator', sent=True, solved=False),
+        ])
+        act_run = fixture('p2-normal-chal', [
+            event(0, 'bind', challengeId='normal-chal'),
+            event(1, 'completion.saved', 'coordinator', sent=True, solved=True),
+        ])
+        act_report = collect([gap_run, act_run], [], supply_gap_challenges=['gap-chal'])
+        assert act_report['totals']['runs'] == 2
+        assert act_report['totals']['overall_solve_rate'] == 0.5
+        assert act_report['totals']['actionable_solved'] == {
+            'excluded_challenges': ['gap-chal'],
+            'runs': 1,
+            'solved': 1,
+            'rate': 1.0,
+        }
     return {'self_test': True}
 
 
@@ -366,7 +384,7 @@ def batch_for_run(state, profile, meta, slots):
     return 'unknown'
 
 
-def collect(inputs, gates, profile_dirs=()):
+def collect(inputs, gates, profile_dirs=(), supply_gap_challenges=()):
     index, corrections = {}, {}
     for path in gates:
         g = read_json(path)
@@ -440,16 +458,29 @@ def collect(inputs, gates, profile_dirs=()):
         grouped.append({'challenge': challenge, 'product_head': head, 'product_dirty': dirty,
             'product_source': source, 'runs': len(members), **counts(members)})
     omitted_runs = [r for r in rows if r['omitted_distinct']]
-    return {'runs': rows, 'groups': grouped, 'totals': {'runs': len(rows),
+    overall_solved = sum(1 for r in rows if r['solved'] is True)
+    excluded = {key_of(c.strip()) for c in supply_gap_challenges if isinstance(c, str) and c.strip()}
+    totals = {'runs': len(rows),
         'batches': len({r['batch'] for r in rows}), 'challenges': len({r['challenge'] for r in rows
             if r['challenge'] != 'unknown'}), **counts(rows),
+        'overall_solve_rate': overall_solved / len(rows) if rows else None,
         'runs_with_omission': len(omitted_runs),
         'unsolved_runs_with_omission': sum(r['solved'] is False for r in omitted_runs),
         'first_omission_minutes': sorted(r['first_omission_min'] for r in omitted_runs
                                          if r['first_omission_min'] is not None),
         'runs_with_skill_loads': sum(isinstance(r['skill_loads'], int) and r['skill_loads'] > 0 for r in rows),
         'skill_loads_total': sum(r['skill_loads'] for r in rows if isinstance(r['skill_loads'], int)),
-        **job_stream_totals(rows)}, 'skipped': skipped}
+        **job_stream_totals(rows)}
+    if excluded:
+        actionable_rows = [r for r in rows if r['challenge'] not in excluded]
+        actionable_solved = sum(1 for r in actionable_rows if r['solved'] is True)
+        totals['actionable_solved'] = {
+            'excluded_challenges': sorted(excluded),
+            'runs': len(actionable_rows),
+            'solved': actionable_solved,
+            'rate': actionable_solved / len(actionable_rows) if actionable_rows else None,
+        }
+    return {'runs': rows, 'groups': grouped, 'totals': totals, 'skipped': skipped}
 
 
 def job_stream_totals(rows):
@@ -577,6 +608,8 @@ def main():
     parser.add_argument('--gate-summary', action='append', type=Path, default=[])
     parser.add_argument('--profile-dir', action='append', type=Path, default=[],
                         help='additional directory containing <runId>.profile.json files')
+    parser.add_argument('--supply-gap-challenges', default='',
+                        help='comma-separated challenges with confirmed external supply gaps (reported in actionable_solved without shrinking total denominator)')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
@@ -585,7 +618,8 @@ def main():
         return
     if not args.directories:
         parser.error('provide batch or run directories')
-    report = collect(args.directories, [*default_gates(), *args.gate_summary], args.profile_dir)
+    supply_gaps = [c for c in args.supply_gap_challenges.split(',') if c.strip()]
+    report = collect(args.directories, [*default_gates(), *args.gate_summary], args.profile_dir, supply_gaps)
     if args.output:
         dump(report, args.output)
     for row in report['runs']:

@@ -1,6 +1,6 @@
 # design v1 E 最小版詳細 design：題目來源與 Intake 接入
 
-**狀態（2026-11-27）：最小取題鏈已落地；題面淨化約定與 run 前白名單依賴預取銜接已定稿、尚未實作；平台 API adapter 與靶場部署等延後項見 §6。**
+**狀態（2026-11-27）：最小取題鏈已落地；題面淨化約定、宿主邊界優先規則與 run 前白名單依賴預取銜接皆已實作並通過無模型／離線自測；平台 API adapter 與靶場部署等延後項見 §6。**
 
 **說明：** [CTF Agent 核心設計 v1](2026-10-22-ctf-agent-design-v1.md)（下稱 design v1）第 2 節 E 的詳細 design 子文件，**最小版**：只解決「題目進得來」——已運行的本地／遠端靶場與直接提供的題面／附件，經運行配置進入 run，Intake 能讀到它們。平台 API adapter 與開發測試靶場的部署不在本文（design v1 E 的另兩行來源）；為 G、D 服務的部分延後，見第 6 節。細節以本文為準。本文只定義設計，不構成執行授權。
 
@@ -41,7 +41,7 @@
 - 路徑由宿主解析，必須存在；相對路徑相對於題目清單文件所在目錄。
 - `statement`／`statementFile`、`materials`、`target` 全缺時拒絕啟動——這樣的題目沒有任何可做的輸入。其餘欄位缺省時標為未知或不適用（design v1 E），不要求開發者為簡單靶場手寫繁複 manifest。
 - 題目清單不含秘密值。
-- **題面淨化約定（已定稿，未實作）：** `statement`／`statementFile` 應僅保留題目公開描述與選手原始資訊，剝離第三方評測框架附加的 agent 提示包裝（如要求把 flag 寫入特定路徑、指示非授權主機名、或允許安裝套件）；若輸入仍夾帶這類文字，一律不得覆蓋宿主提供的 `target`、`materials/`、工具邊界與完成協定（批次準備剝離與產品角色規則同步待後續實作）。
+- **題面淨化與邊界優先（已實作）：** `statement`／`statementFile` 僅保留題目公開描述與選手原始資訊，剝離第三方評測框架附加的 agent 提示包裝（如要求把 flag 寫入特定路徑、指示非授權主機名、或允許安裝套件）；已於 `tests/manual/alibaba-batch-config.py` `sanitize_statement()` 實作（未觸發包裝時保持逐字節不變，保留原始公開網址與題面文字），並在 `product/AGENTS.md` 與 `product/opencode/agents/intake.md` 明定這類包裝文字一律不得覆蓋宿主提供的 `target`、`materials/`、工具邊界與完成協定（由既有確定性測試與 `--self-test` 覆蓋；真實模型遵循未驗證）。
 
 ## 3. run 準備
 
@@ -54,7 +54,7 @@
 5. 任一材料或題面含控制憑據（provider 憑據、RPC 傳輸憑據）時拒絕啟動，沿用現行啟動器對產品資產的掃描。
 6. **可達性檢查**：對每個有 `target` 的題目，宿主建立一次 TCP 連線後即關閉，不送任何內容；超時由實作定並可配置。不可達即拒絕啟動，結果與檢查時間寫入證據。發布時該檢查在產品容器內執行，即從實際運行環境驗證連通（design v1 1.6）。
 7. 題目工作區不在 OpenCode 工作目錄之內，其根部不得出現 `.opencode/`；這是 design v1 1.5 的硬性邊界，沿用現行檢查。
-8. **run 前依賴與官方執行環境預取（已落地 Rust 預取；方案 B 擴展已定稿、未實作）：** 材料固定進 `materials/` 後、OpenCode 啟動前，宿主可依[工具映像與架構 §7](2026-11-21-design-v1-tool-image-and-architecture.md)掃描鎖定檔與命中官方白名單網域的外部執行環境連結並唯讀掛載至無網路工具容器。該步驟不計入 run 計時，失敗僅記證據並略過掛載，且維持 §4「題面連結不擴大求解階段 `target` scope」規則不變。
+8. **run 前依賴與官方執行環境預取（方案 B 已實作並通過無模型驗證）：** 材料固定進 `materials/` 後、OpenCode 啟動前，宿主依[工具映像與架構 §7](2026-11-21-design-v1-tool-image-and-architecture.md)掃描鎖定檔與命中官方白名單網域的外部執行環境連結，並將 `CTF_DEPS=/opt/ctf-deps`（僅工具容器模式）與唯讀目錄掛載進無網路工具容器，同時把結果記於 `evidence/dep-prefetch.json`（保留相容 `evidence/crate-prefetch.json`）。該步驟不計入 run 計時，失敗僅記證據並略過掛載，且維持 §4「題面連結不擴大求解階段 `target` scope」規則不變。
 
 準備階段的檢查只覆蓋啟動當時；運行中途靶場失效，表現為之後實驗工具（design v1 G）返回的連線錯誤，不在本文。
 
@@ -108,5 +108,7 @@
 | 帶真實題目的取題鏈端到端成立 | 真實模型冒煙（`deepseek-v4-1-flash-261017`，三道本地 Docker Web 題 mfw／throwback／seizure）：run 準備三題皆可達、材料已固定；Intake 經 `ctf_challenge_list`／`ctf_challenge_read` 讀到三題，Coordinator 分派解題角色；run 自然結束（40 次准入，約 7.65 萬 token，無 provider 錯誤，無憑據洩漏）。最小證據見 [`docs/gates/e-intake-smoke-20261023/REPORT.md`](../../gates/e-intake-smoke-20261023/REPORT.md) |
 
 驗收層級到此為止：取題鏈成立，但被分派的解題角色尚無工具可用（待 design v1 G），冒煙中它們被分派後無法動手。
+
+2026-11-27 補充實作：批次設定準備的 `sanitize_statement()`（`tests/manual/alibaba-batch-config.py --self-test` 通過）、產品宿主邊界優先規則（`product/AGENTS.md`、`product/opencode/agents/intake.md`），以及 run 前通用 Maven／白名單執行環境預取接線（`apps/launcher/src/dep-prefetch.ts`、`launch.ts`，見[工具映像與架構 §7.2](2026-11-21-design-v1-tool-image-and-architecture.md#72-通用依賴與白名單官方執行環境預取)）皆已落地並通過確定性與無模型檢查；上述修改在真實模型 run 下的遵循度與解題收益仍未驗證。
 
 **已知限制：** 審計中 `tool.execute` 一筆不記工具名，只能經相鄰的 `tool.before` 對應；以同一個 `runId` 重跑被拒的 run 會因拒絕證據文件已存在而失敗（`runId` 預設隨機）。

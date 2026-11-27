@@ -198,6 +198,8 @@ export interface ControlOptions {
   toolImage?: string;
   /** Read-only mounts added to every tool container (prefetched crates, design §7); ignored without toolImage. */
   toolMounts?: ReadonlyArray<{ source: string; target: string }>;
+  /** Whitelisted environment variables forwarded to tool containers (e.g. CTF_DEPS); ignored without toolImage. */
+  toolEnv?: Readonly<Record<string, string>>;
   /** G §4.7 injection points: epoch clock and TCP recheck for the target-unreachable judgement. Default Date.now and run preparation's check. */
   targetClock?: () => number;
   targetProbe?: ReachabilityProbe;
@@ -273,7 +275,9 @@ export class ControlService {
   private readonly toolContainers?: ToolContainers;
   constructor(private readonly options: ControlOptions) {
     this.completions=new CompletionRequests(join(options.workdir,'..','state','completion'));
-    this.toolContainers = options.toolImage ? new ToolContainers({ image: options.toolImage, prefix: `ctf-${options.runId ?? 'run'}`, mounts: options.toolMounts }) : undefined;
+    this.toolContainers = options.toolImage
+      ? new ToolContainers({ image: options.toolImage, prefix: `ctf-${options.runId ?? 'run'}`, mounts: options.toolMounts, extraEnv: options.toolEnv })
+      : undefined;
     this.jobs = new JobManager({ jobsRoot: join(options.workdir, '..', 'state', 'jobs'), containers: this.toolContainers });
     const {
       httpRatePerSecond: perSecond = DEFAULT_HTTP_LIMITS.perSecond,

@@ -179,9 +179,15 @@ try {
     const { execFileSync } = await import('node:child_process');
     const evidenceImage = await load('tool-image.json');
     assert.match(evidenceImage.id, /^sha256:/); assert.match(evidenceImage.inventorySha256, /^[0-9a-f]{64}$/);
+    const invSummary = typeof evidenceImage.inventory?.summary === 'string' ? evidenceImage.inventory.summary : '';
     const described = provider.filter(p => p.tools?.some((t: any) => t.function.name === 'ctf_job_run'))
       .every(p => p.tools.find((t: any) => t.function.name === 'ctf_job_run').function.description.includes(evidenceImage.inventoryPath));
+    const describedWithSummary = invSummary
+      ? provider.filter(p => p.tools?.some((t: any) => t.function.name === 'ctf_job_run'))
+          .every(p => p.tools.find((t: any) => t.function.name === 'ctf_job_run').function.description.includes(invSummary))
+      : false;
     assert(described);
+    if (invSummary) assert(describedWithSummary);
     const left = execFileSync('docker', ['ps', '-aq', '--filter', 'name=ctf-team-'], { encoding: 'utf8' }).trim();
     assert.equal(left, '');
     const jobSessions = new Set(resources.filter((r: any) => r.tool === 'job.run').map((r: any) => r.sessionID));
@@ -200,7 +206,7 @@ try {
       crates = { prefetch: prefetch.result, lockfiles: prefetch.lockfiles.length, crates: prefetch.crates, downloaded: prefetch.downloaded, cacheHits: prefetch.cacheHits,
         engineerBuild: build.result, engineerBuildOutputMatches: true };
     }
-    toolImageCheck = { image: toolImage, ...(crates ? { crates } : {}), id: evidenceImage.id, inventorySha256: evidenceImage.inventorySha256, jobDescriptionPointsToInventory: described,
+    toolImageCheck = { image: toolImage, ...(crates ? { crates } : {}), id: evidenceImage.id, inventorySha256: evidenceImage.inventorySha256, jobDescriptionPointsToInventory: described, jobDescriptionHasSummary: describedWithSummary,
       jobSessions: jobSessions.size, jobResults: resources.filter((r: any) => r.tool === 'job.run').map((r: any) => r.result), containersLeftAfterRun: 0 };
   }
   const summary = { status: result.status, phase, requests: provider.length, executions: executions.length, resources: resources.length, targetRequests, httpLedger: httpLedger.totals, realModelCalls: 0,

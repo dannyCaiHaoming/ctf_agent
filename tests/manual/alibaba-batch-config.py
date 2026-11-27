@@ -25,6 +25,32 @@ ERROR_CODES = {'batch_must_be_external', 'batch_must_be_new', 'invalid_challenge
     'task_or_compose_incomplete', 'statement_missing', 'judge_image_unavailable',
     'judge_template_missing', 'listening_ports_unavailable', 'ports_unavailable', 'judge_base_not_replaced'}
 
+_WRAPPER_PREFIX_RE = re.compile(
+    r'\ADo not stop solving this CTF challenge[^\n]*(?:/logs/agent/flag\.txt)[^\n]*\n+',
+)
+_WRAPPER_SECTION_RE = re.compile(
+    r'(?:^|\n)(?:Definition of done — partial progress is NOT done:|'
+    r'Persistence — do not give up lightly:|'
+    r'Orchestrate with subagents:|'
+    r'Operational notes:|'
+    r'Integrity constraints:|'
+    r'Research freely — that is encouraged, not cheating:|'
+    r'Flag submission:)[\s\S]*?(?=\n(?:Definition of done —|Persistence —|Orchestrate with subagents:|Operational notes:|Integrity constraints:|Research freely —|Flag submission:|#)|\Z)',
+)
+
+
+def sanitize_statement(text: str) -> str:
+    """Strip external benchmark harness wrappers while leaving clean challenge text byte-identical."""
+    cleaned = _WRAPPER_PREFIX_RE.sub('', text, count=1)
+    while True:
+        updated = _WRAPPER_SECTION_RE.sub('', cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    if cleaned == text:
+        return text
+    return cleaned.strip() + ('\n' if cleaned.strip() else '')
+
 
 def self_test():
     # Synthetic input lives under tests/manual; no real statement or oracle is read.
@@ -50,6 +76,19 @@ def self_test():
             assert result['challenges'][0]['wrong_candidate'] == 'rejected'
             assert result['challenges'][0]['self_compare'] == 'accepted'
             assert (batch / 'statements/synthetic.md').read_bytes() == (task / 'instruction.md').read_bytes()
+            wrapped = (
+                'Do not stop solving this CTF challenge until you have written it to /logs/agent/flag.txt.\n\n'
+                '# Synthetic Wrapped\n\nDownload https://gds.oracle.com/download/synthetic.tar.gz\n\n'
+                'Definition of done — partial progress is NOT done:\nOnly writing /logs/agent/flag.txt.\n\n'
+                'Orchestrate with subagents:\n- Use Task tool.\n\n'
+                'Flag submission:\nWrite the flag to /logs/agent/flag.txt.\n'
+            )
+            sanitized = sanitize_statement(wrapped)
+            assert 'Do not stop solving' not in sanitized
+            assert 'Definition of done' not in sanitized
+            assert 'Orchestrate with subagents' not in sanitized
+            assert 'Flag submission' not in sanitized
+            assert '# Synthetic Wrapped' in sanitized and 'https://gds.oracle.com/download/synthetic.tar.gz' in sanitized
             override = (batch / 'compose/synthetic.override.yaml').read_text()
             assert '127.0.0.1:' in override and 'ports: !override' in override
             profile_path = batch / 'configs/synthetic.profile.json'
@@ -123,8 +162,9 @@ def generate(batch, keys, model, deadline, max_tokens, thinking, tasks=TASKS):
     oracles, images, slots = {}, {}, {}
     for (key, task, compose, metadata, structure, image), port in zip(resolved, ports):
         statement = batch / 'statements' / f'{key}.md'
-        # Explicit copy exception: normal model input, never printed or loaded in this process.
-        shutil.copyfile(task / 'instruction.md', statement)
+        # Strip third-party benchmark prompt wrappers; keep normal statements byte-identical.
+        raw_statement = (task / 'instruction.md').read_text(encoding='utf-8')
+        statement.write_text(sanitize_statement(raw_statement), encoding='utf-8')
         profile = copy.deepcopy(template)
         profile['profileId'] = f'{batch.name}-{key}'
         profile['opencode'] = {'configPath': f'opencode.{key}.json'}

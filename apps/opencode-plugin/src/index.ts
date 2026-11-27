@@ -10,6 +10,8 @@ export interface CTFPluginOptions {
   requestTimeoutMs?: number;
   /** Tool inventory path inside the job tool image; set only when jobs run in the tool image. */
   toolInventory?: string;
+  /** Compact mechanically generated environment & mount summary for job.run (design §5). */
+  toolSummary?: string;
 }
 
 export const pluginId = 'ctf-agent-host-foundation';
@@ -146,7 +148,8 @@ export function createCtfAgentHooks(options: CTFPluginOptions): Hooks {
   for (const name of options.tools) {
     tools[managedToolId(name)] = tool({
       description: (descriptions[name] ?? `CTF managed ${name}. Use workspace-relative paths. The host supplies all identities, evidence references and budgets.`) +
-        (name === 'job.run' && options.toolInventory ? ` Installed tools, versions and x86 usage (QEMU with sysroots) are listed in ${options.toolInventory}; read it with job.run before concluding a tool is missing. Nothing can be installed during the run.` : ''),
+        (name === 'job.run' && options.toolInventory ? ` Installed tools, versions and x86 usage (QEMU with sysroots) are listed in ${options.toolInventory}; read it with job.run before concluding a tool is missing. Nothing can be installed during the run.` +
+          (options.toolSummary ? `\n${options.toolSummary}` : '') : ''),
       args: schemas[name as keyof typeof schemas],
       async execute(args, context) {
         const mark = (args as Marked)[callMarker];

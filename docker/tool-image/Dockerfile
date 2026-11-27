@@ -51,6 +51,39 @@ RUN apt-get update && $APT -o Acquire::Retries=5 libc6-dev-amd64-cross libc6-dev
 # Ubuntu's python3-pycryptodome only provides the `Cryptodome` namespace; most scripts import `Crypto`.
 RUN /opt/ctf-venv/bin/pip install --no-cache-dir pycryptodome
 
+# Web offline core layer (design §2.1): multi-version JDKs, Maven, PHP CLI, npm, git, sqlite3 and rg.
+RUN apt-get update && $APT -o Acquire::Retries=5 \
+      openjdk-8-jdk-headless openjdk-17-jdk-headless maven \
+      php-cli php-mbstring php-xml php-sqlite3 php-zip \
+      npm git sqlite3 ripgrep \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --set java /usr/lib/jvm/java-21-openjdk-arm64/bin/java \
+    && update-alternatives --set javac /usr/lib/jvm/java-21-openjdk-arm64/bin/javac \
+    && java -version && javac -version
+
+# Pure-JVM Java decompilers (cfr, jadx), pinned by SHA-256.
+ARG CFR_VERSION=0.152
+ARG CFR_SHA256=f686e8f3ded377d7bc87d216a90e9e9512df4156e75b06c655a16648ae8765b2
+ARG JADX_VERSION=1.5.7
+ARG JADX_SHA256=1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3
+RUN mkdir -p /opt/ctf-tools /opt/ctf-tools/jadx \
+    && curl -fsSL --retry 5 -o /opt/ctf-tools/cfr.jar \
+         "https://github.com/leibnitz27/cfr/releases/download/${CFR_VERSION}/cfr-${CFR_VERSION}.jar" \
+    && echo "${CFR_SHA256}  /opt/ctf-tools/cfr.jar" | sha256sum -c - \
+    && printf '#!/bin/sh\nexec java -jar /opt/ctf-tools/cfr.jar "$@"\n' > /usr/local/bin/cfr \
+    && chmod 0755 /usr/local/bin/cfr \
+    && curl -fsSL --retry 5 -o /tmp/jadx.zip \
+         "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" \
+    && echo "${JADX_SHA256}  /tmp/jadx.zip" | sha256sum -c - \
+    && unzip -q /tmp/jadx.zip -d /opt/ctf-tools/jadx \
+    && rm -f /tmp/jadx.zip \
+    && chmod 0755 /opt/ctf-tools/jadx/bin/jadx \
+    && ln -sf /opt/ctf-tools/jadx/bin/jadx /usr/local/bin/jadx \
+    && cfr --version && jadx --version
+
+# Web format & encoding Python libraries.
+RUN /opt/ctf-venv/bin/pip install --no-cache-dir pyjwt itsdangerous pyyaml msgpack protobuf cryptography
+
 COPY inventory.py /opt/ctf-tools/inventory.py
 RUN dpkg-query -W -f '${Package}\t${Version}\t${Architecture}\n' > /opt/ctf-tools/packages.txt \
     && /opt/ctf-venv/bin/pip freeze > /opt/ctf-tools/python-packages.txt \

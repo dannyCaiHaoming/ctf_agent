@@ -276,6 +276,70 @@ async function q5() {
   checks.q5_evidence_uses_image_id = evidence.id.startsWith('sha256:');
 }
 
+async function q6WebLayer() {
+  const read = await job(s1, ['cat', TOOL_INVENTORY_PATH]);
+  if (!ok(read)) {
+    checks.q6_inventory_read = false;
+    return;
+  }
+  const inv = JSON.parse(read.stdout) as {
+    summary?: string;
+    java_homes?: Record<string, string>;
+    tools?: Array<{ capability?: string; entry?: string; status?: string }>;
+  };
+  checks.q6_inventory_summary_present = typeof inv.summary === 'string' && inv.summary.length > 0 && inv.summary.length < 1500;
+  checks.q6_inventory_java_homes = Boolean(inv.java_homes?.['8'] && inv.java_homes?.['17'] && inv.java_homes?.['21']);
+  checks.q6_inventory_jadx_installed = Array.isArray(inv.tools) && inv.tools.some(t => t.entry === 'jadx' && t.status === 'installed');
+  const missing = Array.isArray(inv.tools) ? inv.tools.filter(t => t.status === 'missing').map(t => t.entry) : ['not-array'];
+  checks.q6_inventory_no_missing = missing.length === 0;
+
+  const j8 = inv.java_homes?.['8'] ?? '';
+  const j17 = inv.java_homes?.['17'] ?? '';
+  const j21 = inv.java_homes?.['21'] ?? '';
+  const jdkCheck = await job(s1, ['python3', '-I', '-c', String.raw`
+import os, subprocess, tempfile
+homes = {'8': ${JSON.stringify(j8)}, '17': ${JSON.stringify(j17)}, '21': ${JSON.stringify(j21)}}
+expected = {'8': 52, '17': 61, '21': 65}
+with tempfile.TemporaryDirectory() as d:
+    src = os.path.join(d, 'Hello.java')
+    with open(src, 'w') as f: f.write('public class Hello { public static void main(String[] a) {} }\n')
+    majors = {}
+    for ver, home in homes.items():
+        out = os.path.join(d, 'c' + ver)
+        os.makedirs(out)
+        subprocess.run([os.path.join(home, 'bin/javac'), '-d', out, src], check=True)
+        cls = open(os.path.join(out, 'Hello.class'), 'rb').read(8)
+        majors[ver] = int.from_bytes(cls[6:8], 'big')
+        if majors[ver] != expected[ver]: raise SystemExit(f'mismatch {ver}: {majors[ver]}')
+    jar = os.path.join(d, 'hello.jar')
+    subprocess.run([os.path.join(homes['21'], 'bin/jar'), 'cf', jar, '-C', os.path.join(d, 'c21'), '.'], check=True)
+    cfr = subprocess.run(['cfr', jar], capture_output=True, text=True, check=True).stdout
+    if 'class Hello' not in cfr: raise SystemExit('cfr failed')
+    jout = os.path.join(d, 'jadx-out')
+    subprocess.run(['jadx', '-d', jout, jar], capture_output=True, check=True)
+    found = False
+    for r, _, fs in os.walk(jout):
+        for fn in fs:
+            if fn == 'Hello.java' and 'class Hello' in open(os.path.join(r, fn)).read():
+                found = True
+    if not found: raise SystemExit('jadx failed')
+print('OK')
+`]);
+  checks.q6_jdk_8_17_21_and_cfr_jadx = ok(jdkCheck) && jdkCheck.stdout.trim() === 'OK';
+
+  const mvn = await job(s1, ['mvn', '--version']);
+  checks.q6_mvn_ok = ok(mvn);
+
+  const php = await job(s1, ['php', '-r', 'echo json_encode([extension_loaded("mbstring"), extension_loaded("xml"), extension_loaded("pdo_sqlite"), extension_loaded("zip")]);']);
+  checks.q6_php_extensions_ok = ok(php) && php.stdout.trim() === '[true,true,true,true]';
+
+  const cli = await job(s1, ['sh', '-c', 'npm --version && git --version && sqlite3 --version && rg --version && openssl version']);
+  checks.q6_cli_tools_ok = ok(cli);
+
+  const pyWeb = await job(s1, ['python3', '-I', '-c', 'import jwt, itsdangerous, yaml, msgpack, google.protobuf, cryptography, bs4, lxml, requests; print("ok")']);
+  checks.q6_python_web_libs_ok = ok(pyWeb) && pyWeb.stdout.trim() === 'ok';
+}
+
 try {
   const cold = [await startContainer(s1), await startContainer(s2)];
   await q1();
@@ -284,6 +348,7 @@ try {
   await q4(cold);
   await q4Service();
   await q5();
+  await q6WebLayer();
   // End of run: the launcher cancels every job and removes every session container.
   await jobs.cancelAll();
   await tool.removeAll();
