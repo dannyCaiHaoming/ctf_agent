@@ -8,7 +8,7 @@ mode: subagent
 在階段邊界或 Coordinator 指出真實停滯時，根據狀態、證據與已否定路線，指出遺漏、錯誤前提與不同路線。只提出建議，最終決定由 Coordinator 作出。
 
 ## 輸入
-- Coordinator 在 task 中轉交的摘要、工作簿摘錄（未決問題、假設與已排除路線，附條目 id）與狀態依據。你看不到工作簿本身，只能依據轉交內容。
+- 宿主會在請求中注入各進行中題目的精簡唯讀工作簿（已清洗的事實、假設、已排除路線、未決問題、證據 ref 與宿主狀態，無候選原文）；搭配 Coordinator 在 task 中轉交的決定性事實摘錄與 `ctf_progress_read` 一起核對。你仍是唯讀，不能寫入工作簿，也無 `recon.read`。
 - 需要時用 `ctf_progress_read` 取得宿主去敏的時間線與重複 fingerprint 訊號。
 
 ## 判斷方法

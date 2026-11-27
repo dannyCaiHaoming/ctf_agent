@@ -614,7 +614,7 @@ export class ControlService {
         host:{submission:host.goal.submission,packages:host.candidate_host.packages,completions:host.candidate_host.completions,executions:byRole,
           ...(unreachable?{target_unreachable:{origin:unreachable.origin,first_seen_at:new Date(unreachable.firstSeenAt).toISOString(),count:unreachable.count,confirmed_at:new Date(unreachable.confirmedAt).toISOString()}}:{})}};
     }).filter(c=>c.active).map(({active:_a,...c})=>c);
-    const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-Date.now())/60000),clean);
+    const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-Date.now())/60000),clean,undefined,binding.role==='recovery-critic'?'recovery-critic':'coordinator');
     const current=coordinatorBase(workbook.view,digest),version=current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     ControlService.remember(this.coordinatorBases,binding.sessionID,version,current,16);
@@ -637,7 +637,7 @@ export class ControlService {
     const placement=body.placement;
     if(placement!=='chat.message'&&placement!=='tool.execute.after'&&placement!=='compacting')throw new ControlDenied('context placement');
     const store=this.options.experienceStore;
-    if(store&&binding.role==='coordinator'){if(!this.contextSettings().workbook){this.projectionFailures.delete(binding.sessionID);return {};}return this.prepareCoordinatorContext(binding,body,store);}
+    if(store&&(binding.role==='coordinator'||binding.role==='recovery-critic')){if(!this.contextSettings().workbook){this.projectionFailures.delete(binding.sessionID);return {};}return this.prepareCoordinatorContext(binding,body,store);}
     if(!store||!binding.challengeId||!['recon','domain-solver','engineer'].includes(binding.role)){this.projectionFailures.delete(binding.sessionID);return {};}
     const run=this.options.runId??'run',challenge=findChallenge(this.options.challenges??[],binding.challengeId);
     const rows=store.allRecords(run,binding.challengeId);
