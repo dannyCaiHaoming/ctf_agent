@@ -47,8 +47,15 @@ describe('progress ledger safe projection', () => {
       headers: { authorization: SECRET, 'content-type': 'application/json' }, body: CANDIDATE
     });
     expect(http.summary).toMatchObject({ method: 'POST', url: 'http://127.0.0.1:8010/login', headerNames: ['authorization', 'content-type'], bodyBytes: CANDIDATE.length });
+    expect(http.summary).not.toHaveProperty('bodyPath');
     expect(JSON.stringify(http)).not.toContain(SECRET);
     expect(JSON.stringify(http)).not.toContain(CANDIDATE);
+
+    const httpPath = summarizeToolArgs('http.request', {
+      method: 'POST', url: 'http://127.0.0.1:8010/upload', body_path: `work/${SECRET}/payload.bin`
+    }, [SECRET]);
+    expect(httpPath.summary).toEqual({ method: 'POST', url: 'http://127.0.0.1:8010/upload', headerNames: [], bodyBytes: 0, bodyPath: 'work/<redacted>/payload.bin' });
+    expect(JSON.stringify(httpPath)).not.toContain(SECRET);
 
     const write = summarizeToolArgs('workspace.write', { path: 'work/a.txt', content: CANDIDATE, encoding: 'utf8' });
     expect(write.summary).toEqual({ path: 'work/a.txt', contentBytes: Buffer.byteLength(CANDIDATE), encoding: 'utf8' });

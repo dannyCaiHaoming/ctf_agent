@@ -98,7 +98,8 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
     case 'http.request': {
       const headers = object(args.headers);
       summary = { method: typeof args.method === 'string' ? args.method : 'GET', url: cleanUrl(args.url, redactions),
-        headerNames: Object.keys(headers).map(name => shortText(name, redactions, 100)).sort(), bodyBytes: typeof args.body === 'string' ? Buffer.byteLength(args.body) : typeof args.body_base64 === 'string' ? Buffer.byteLength(args.body_base64, 'base64') : 0 };
+        headerNames: Object.keys(headers).map(name => shortText(name, redactions, 100)).sort(), bodyBytes: typeof args.body === 'string' ? Buffer.byteLength(args.body) : typeof args.body_base64 === 'string' ? Buffer.byteLength(args.body_base64, 'base64') : 0,
+        ...(typeof args.body_path === 'string' ? { bodyPath: safeString(args.body_path, redactions) } : {}) };
       break;
     }
     case 'job.run': {

@@ -108,6 +108,57 @@ export async function readWorkspace(root: WorkspaceRoots, args: Record<string, u
   return { ...base, ...filePage(bytes, args.cursor, refuse) };
 }
 
+async function readBoundedRegularFile(abs: string, maxBytes: number, sizeCode: string): Promise<Buffer> {
+  if (!Number.isInteger(maxBytes) || maxBytes < 0) refuse(sizeCode);
+  let handle;
+  try {
+    handle = await open(abs, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    refuse('workspace path');
+  }
+  try {
+    const current = await handle.stat();
+    if (!current.isFile()) refuse('workspace path');
+    if (current.size > maxBytes) refuse(sizeCode);
+    // Read at most limit+1 even if the file grows after stat; the extra byte detects overflow.
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size > maxBytes) refuse(sizeCode);
+    return buffer.subarray(0, size);
+  } finally { await handle.close(); }
+}
+
+/** Read raw bytes of a single workspace file up to `maxBytes` without following symbolic links. */
+export async function readWorkspaceBytes(
+  root: WorkspaceRoots,
+  path: unknown,
+  maxBytes: number,
+  options?: { sizeCode?: string; readPublished?: (ref: string) => Promise<Buffer> }
+): Promise<Buffer> {
+  const segments = splitWorkspacePath(path);
+  if (segments.length < 2) refuse('workspace path');
+  const sizeCode = options?.sizeCode ?? 'file size';
+  const joined = segments.join('/');
+  if (segments[0] === 'published' && options?.readPublished) {
+    const match = /^published\/([\w-]+)\.bin$/.exec(joined);
+    if (!match) refuse('workspace path');
+    const bytes = await options.readPublished(match[1]!);
+    if (bytes.length > maxBytes) refuse(sizeCode);
+    return bytes;
+  }
+  const realRoot = await realRootOf(root, segments[0]!);
+  const { abs, details } = await walk(realRoot, segments.slice(1), false);
+  if (!details?.isFile()) refuse('workspace path');
+  await assertInside(realRoot, abs);
+  if (details.size > maxBytes) refuse(sizeCode);
+  return readBoundedRegularFile(abs, maxBytes, sizeCode);
+}
+
 /** Deliver one saved image's bytes; signature detection only, no decoding or semantic judgment. */
 export async function viewWorkspace(root: WorkspaceRoots, args: Record<string, unknown>, published?: Array<{ path: string; bytes: Buffer }>) {
   if (Object.keys(args).some(key => key !== 'path')) refuse('view arguments');
@@ -125,21 +176,7 @@ export async function viewWorkspace(root: WorkspaceRoots, args: Record<string, u
     if (!details?.isFile()) refuse('workspace path');
     await assertInside(realRoot, abs);
     if (details.size > SEARCH_FILE_LIMIT) refuse('image size');
-    const handle = await open(abs, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      const current = await handle.stat();
-      if (!current.isFile()) refuse('workspace path');
-      if (current.size > SEARCH_FILE_LIMIT) refuse('image size');
-      // Read at most limit+1 even if the file grows after stat; the extra byte detects overflow.
-      const buffer = Buffer.alloc(SEARCH_FILE_LIMIT + 1);
-      let size = 0;
-      while (size < buffer.length) {
-        const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size);
-        if (!bytesRead) break;
-        size += bytesRead;
-      }
-      bytes = buffer.subarray(0, size);
-    } finally { await handle.close(); }
+    bytes = await readBoundedRegularFile(abs, SEARCH_FILE_LIMIT, 'image size');
   }
   if (bytes.length > SEARCH_FILE_LIMIT) refuse('image size');
   const mime = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png' :

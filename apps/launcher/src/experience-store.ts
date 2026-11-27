@@ -54,7 +54,7 @@ export function familyKey(row:any):string {
   if(tool==='http.request'&&typeof args.url==='string') {
     let path=args.url,query:string[]=[];
     try{const u=new URL(args.url);path=u.pathname;query=[...u.searchParams.keys()];}catch{path=args.url.split(/[?#]/)[0]!;}
-    const body=args.body_base64!==undefined?['<base64>']:bodyNames(args.body);
+    const body=args.body_base64!==undefined?['<base64>']:args.body_path!==undefined?['<file>']:bodyNames(args.body);
     return `${tool}:${String(args.method??'GET').toUpperCase()} ${path}?q=${sortedNames(query).join(',')}&b=${sortedNames(body).join(',')}`;
   }
   if(tool==='job.run'&&Array.isArray(args.argv)&&typeof args.argv[0]==='string')return `${tool}:${args.argv[0].split('/').at(-1)}`;

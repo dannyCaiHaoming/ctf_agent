@@ -1,5 +1,7 @@
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
@@ -469,5 +471,85 @@ describe('G-V1 cross-round challenge binding', () => {
     await expect(binding).rejects.toThrow('denied:'); await expect(a).rejects.toThrow('denied:'); await expect(d).rejects.toThrow('denied:');
     expect(s.bindings.size).toBe(1);
     expect((s as unknown as { declarations: Map<string, unknown> }).declarations.size).toBe(0);
+  });
+});
+
+describe('ControlService http.request body_path integration', () => {
+  it('reads work/ and same-challenge published/<ref>.bin, denies cross-challenge ref, and summarizes bodyPath', async () => {
+    const received: Buffer[] = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => { received.push(Buffer.concat(chunks)); res.writeHead(200); res.end('ok'); });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const origin = `http://127.0.0.1:${port}`;
+    const matA = materials('C-alpha');
+    const matB = materials('C-beta');
+    const sessions: Record<string, { parentID: string; agent: string }> = {
+      'solver-a': { parentID: 'root', agent: 'domain-solver' },
+      'solver-b': { parentID: 'root', agent: 'domain-solver' }
+    };
+    const client = { session: {
+      get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, ...sessions[sessionID] } }),
+      children: async () => ({ data: [] }),
+      messages: async ({ sessionID }: { sessionID: string }) => ({
+        data: sessionID === 'root' ? [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: service.audit.filter(r => r.op === 'dispatch.register').map(r => {
+          const d = r.detail as { role: string; callID: string };
+          return { type: 'tool', tool: 'task', callID: d.callID, state: { metadata: { sessionId: d.callID === 'call-a' ? 'solver-a' : 'solver-b' } } };
+        }) }] : []
+      }),
+      abort: async () => ({ data: true })
+    } };
+    const service = new ControlService({
+      client: client as never, runId: 'bp-run', budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
+      expiresAt: Date.now() + 60000, workdir: '/nonexistent', skillRoot: '/nonexistent',
+      challenges: [
+        { id: 'C-alpha', title: null, target: { protocol: 'http', url: origin, host: '127.0.0.1', port }, reachability: null, materials: [], materialsDir: matA },
+        { id: 'C-beta', title: null, target: { protocol: 'http', url: origin, host: '127.0.0.1', port }, reachability: null, materials: [], materialsDir: matB }
+      ]
+    });
+    service.bindRoot('root');
+    try {
+      await service.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'C-alpha' } });
+      await service.handle('root', 'tool.before', { tool: 'task', callID: 'call-a', args: { subagent_type: 'domain-solver' } });
+      await service.handle('solver-a', 'chat.message', { agent: 'domain-solver' });
+      await service.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'C-beta' } });
+      await service.handle('root', 'tool.before', { tool: 'task', callID: 'call-b', args: { subagent_type: 'domain-solver' } });
+      await service.handle('solver-b', 'chat.message', { agent: 'domain-solver' });
+
+      const workBytes = Buffer.from([0xac, 0xed, 0x00, 0x05, 0x01, 0xff]);
+      const pubBytes = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00]);
+      const workFile = join(matA, '..', 'work', 'solver-a', 'raw.bin');
+      mkdirSync(join(matA, '..', 'work', 'solver-a'), { recursive: true });
+      writeFileSync(workFile, workBytes);
+      const pubA = await service.handle('solver-a', 'tool.execute', { tool: 'artifact.publish', callID: 'pub-a', args: { source: 'file', path: 'work/raw.bin' } }) as { ref: string };
+
+      const workOther = join(matB, '..', 'work', 'solver-b', 'other.bin');
+      mkdirSync(join(matB, '..', 'work', 'solver-b'), { recursive: true });
+      writeFileSync(workOther, pubBytes);
+      const pubB = await service.handle('solver-b', 'tool.execute', { tool: 'artifact.publish', callID: 'pub-b', args: { source: 'file', path: 'work/other.bin' } }) as { ref: string };
+
+      await expect(service.handle('solver-a', 'tool.execute', {
+        tool: 'http.request', callID: 'http-work', args: { url: `${origin}/w`, method: 'POST', body_path: 'work/raw.bin' }
+      })).resolves.toMatchObject({ status: 200 });
+      await expect(service.handle('solver-a', 'tool.execute', {
+        tool: 'http.request', callID: 'http-pub', args: { url: `${origin}/p`, method: 'POST', body_path: `published/${pubA.ref}.bin` }
+      })).resolves.toMatchObject({ status: 200 });
+      await expect(service.handle('solver-a', 'tool.execute', {
+        tool: 'http.request', callID: 'http-cross', args: { url: `${origin}/x`, method: 'POST', body_path: `published/${pubB.ref}.bin` }
+      })).rejects.toThrow('denied: body_path');
+
+      expect(received).toHaveLength(2);
+      expect(received[0]!.equals(workBytes)).toBe(true);
+      expect(received[1]!.equals(workBytes)).toBe(true);
+      const reg = service.audit.find(r => r.op === 'tool.registered' && (r.detail as { callID?: string }).callID === 'http-work');
+      expect((reg?.detail as { safeArgs?: unknown })?.safeArgs).toMatchObject({ method: 'POST', bodyBytes: 0, bodyPath: 'work/raw.bin' });
+    } finally {
+      await service.stopAll('cleanup');
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 });

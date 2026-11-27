@@ -1,13 +1,14 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { stat, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, stat, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { CookieJar, createHttpTools, MAX_SAVED_BODY, MAX_HEADER_VALUE, MAX_REDIRECTS } from '../../apps/launcher/src/http-tools.js';
+import { CookieJar, createHttpTools, MAX_REQUEST_BODY, MAX_SAVED_BODY, MAX_HEADER_VALUE, MAX_REDIRECTS } from '../../apps/launcher/src/http-tools.js';
+import { readWorkspaceBytes, type WorkspaceRoots } from '../../apps/launcher/src/workspace-tools.js';
 
 import type { HttpResponseFacts } from '../../apps/launcher/src/artifact-tools.js';
 
@@ -391,5 +392,185 @@ describe('G §4.7 transport error classification', () => {
       expect(await codeOf(adapter(origin).request({ url: origin + '/hang', timeout_ms: 200 }, operation(events)))).toBe('timeout');
       expect(events.map(e => e.event)).toEqual(['started']);
     } finally { server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
+  });
+});
+
+describe('http.request durationMs', () => {
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(r => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  it('returns non-negative integer durationMs on a normal single-hop request', async () => {
+    const result = await toolsFor(authOrigin).request({ url: `${authOrigin}/` });
+    expect(result.status).toBe(200);
+    expect(Number.isInteger(result.durationMs)).toBe(true);
+    expect(result.durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it('measures delayed single-hop round-trip deterministically', async () => {
+    const reached = deferred();
+    const release = deferred();
+    const server = createServer((_q, r) => {
+      reached.resolve();
+      void release.promise.then(() => { r.writeHead(200); r.end('delayed'); });
+    });
+    const port = await listen(server);
+    const origin = `http://127.0.0.1:${port}`;
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const pending = toolsFor(origin).request({ url: `${origin}/` });
+      await reached.promise;
+      await vi.advanceTimersByTimeAsync(120);
+      release.resolve();
+      const result = await pending;
+      expect(result.status).toBe(200);
+      expect(Number.isInteger(result.durationMs)).toBe(true);
+      expect(result.durationMs).toBeGreaterThanOrEqual(120);
+      expect(result.durationMs).toBeLessThan(1000);
+    } finally {
+      vi.useRealTimers();
+      server.closeAllConnections();
+      await new Promise<void>(done => server.close(() => done()));
+    }
+  });
+
+  it('accumulates round-trip durationMs across redirect hops', async () => {
+    const hop1Reached = deferred();
+    const hop1Release = deferred();
+    const hop2Reached = deferred();
+    const hop2Release = deferred();
+    const server = createServer((q, r) => {
+      if (q.url === '/hop1') {
+        hop1Reached.resolve();
+        void hop1Release.promise.then(() => { r.writeHead(302, { location: '/hop2' }); r.end(); });
+      } else {
+        hop2Reached.resolve();
+        void hop2Release.promise.then(() => { r.writeHead(200); r.end('done'); });
+      }
+    });
+    const port = await listen(server);
+    const origin = `http://127.0.0.1:${port}`;
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const pending = toolsFor(origin).request({ url: `${origin}/hop1`, follow_redirects: true });
+      await hop1Reached.promise;
+      await vi.advanceTimersByTimeAsync(40);
+      hop1Release.resolve();
+      await hop2Reached.promise;
+      await vi.advanceTimersByTimeAsync(60);
+      hop2Release.resolve();
+      const result = await pending;
+      expect(result.status).toBe(200);
+      expect(result.redirectChain).toHaveLength(2);
+      expect(Number.isInteger(result.durationMs)).toBe(true);
+      expect(result.durationMs).toBeGreaterThanOrEqual(100);
+      expect(result.durationMs).toBeLessThan(1000);
+    } finally {
+      vi.useRealTimers();
+      server.closeAllConnections();
+      await new Promise<void>(done => server.close(() => done()));
+    }
+  });
+});
+
+describe('http.request body_path', () => {
+  it('sends binary bytes from work/, materials/, and published/ unchanged and enforces limits and bounds', async () => {
+    const wsBase = await mkdtemp(join(tmpdir(), 'http-body-path-'));
+    const outsideBase = await mkdtemp(join(tmpdir(), 'http-body-outside-'));
+    const roots: WorkspaceRoots = {
+      materialsDir: join(wsBase, 'materials'),
+      workDir: join(wsBase, 'work'),
+      publishedDir: join(wsBase, 'published')
+    };
+    await Promise.all([
+      mkdir(roots.materialsDir, { recursive: true }),
+      mkdir(roots.workDir, { recursive: true }),
+      mkdir(roots.publishedDir, { recursive: true })
+    ]);
+
+    const workBin = Buffer.from([0xac, 0xed, 0x00, 0x05, 0x73, 0x72, 0xff, 0xfe, 0x00]);
+    const matBin = Buffer.from([0x00, 0x01, 0x80, 0x99]);
+    const pubBin = Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]);
+    const exactMax = Buffer.alloc(MAX_REQUEST_BODY, 0x42);
+    const overMax = Buffer.alloc(MAX_REQUEST_BODY + 1, 0x43);
+    const pubRef = '11111111-2222-3333-4444-555555555555';
+
+    await writeFile(join(roots.workDir, 'payload.bin'), workBin);
+    await writeFile(join(roots.workDir, 'exact-max.bin'), exactMax);
+    await writeFile(join(roots.workDir, 'over-max.bin'), overMax);
+    await writeFile(join(roots.materialsDir, 'sample.bin'), matBin);
+    await mkdir(join(roots.workDir, 'subdir'), { recursive: true });
+    await writeFile(join(outsideBase, 'secret.bin'), Buffer.from('outside-secret'));
+    await symlink(join(outsideBase, 'secret.bin'), join(roots.workDir, 'escape.bin'));
+
+    const received: Array<{ url: string; contentLength: string | undefined; body: Buffer }> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        received.push({ url: req.url ?? '/', contentLength: req.headers['content-length'], body: Buffer.concat(chunks) });
+        res.writeHead(200);
+        res.end('ok');
+      });
+    });
+    const port = await listen(server);
+    const origin = `http://127.0.0.1:${port}`;
+    const readPublished = vi.fn(async (ref: string) => {
+      if (ref === pubRef) return pubBin;
+      throw new Error('not found');
+    });
+    const adapter = createHttpTools({
+      target: origin,
+      jar: new CookieJar(),
+      workDir: roots.workDir,
+      readBody: (path, maxBytes) => readWorkspaceBytes(roots, path, maxBytes, { sizeCode: 'body', readPublished })
+    });
+    const exec = (args: Record<string, unknown>) => adapter.request(args, {
+      run: 'body-path', sessionID: 'solver', callID: 'bp', signal: new AbortController().signal, deadline: Date.now() + 10000
+    });
+
+    try {
+      await expect(exec({ url: `${origin}/w`, method: 'POST', body_path: 'work/payload.bin' })).resolves.toMatchObject({ status: 200 });
+      await expect(exec({ url: `${origin}/m`, method: 'POST', body_path: 'materials/sample.bin' })).resolves.toMatchObject({ status: 200 });
+      await expect(exec({ url: `${origin}/p`, method: 'POST', body_path: `published/${pubRef}.bin` })).resolves.toMatchObject({ status: 200 });
+      await expect(exec({ url: `${origin}/max`, method: 'POST', body_path: 'work/exact-max.bin' })).resolves.toMatchObject({ status: 200 });
+
+      expect(received).toHaveLength(4);
+      expect(received[0]).toEqual({ url: '/w', contentLength: String(workBin.length), body: workBin });
+      expect(received[1]).toEqual({ url: '/m', contentLength: String(matBin.length), body: matBin });
+      expect(received[2]).toEqual({ url: '/p', contentLength: String(pubBin.length), body: pubBin });
+      expect(received[3]!.body.equals(exactMax)).toBe(true);
+      expect(readPublished).toHaveBeenCalledWith(pubRef);
+
+      const sentBeforeErrors = received.length;
+      expect(await outcome(exec({ url: `${origin}/x`, method: 'POST', body: 'hi', body_path: 'work/payload.bin' }))).toBe('body');
+      expect(await outcome(exec({ url: `${origin}/x`, method: 'POST', body_base64: 'aGk=', body_path: 'work/payload.bin' }))).toBe('body');
+      expect(await outcome(exec({ url: `${origin}/x`, method: 'POST', body_path: 123 }))).toBe('body');
+      expect(await outcome(exec({ url: `${origin}/x`, method: 'POST', body_path: 'work/over-max.bin' }))).toBe('body');
+
+      for (const badPath of ['../outside/secret.bin', '/etc/passwd', 'work', 'work/missing.bin', 'work/subdir', 'work/escape.bin', 'published/not-a-ref.txt', `published/other-${pubRef}.bin`]) {
+        const err = await exec({ url: `${origin}/x`, method: 'POST', body_path: badPath }).then(
+          () => { throw new Error(`expected refusal for ${badPath}`); },
+          (e: unknown) => e as { code?: string; message?: string }
+        );
+        expect(err.code).toBe('body_path');
+        expect(err.message).not.toContain(wsBase);
+        expect(err.message).not.toContain(outsideBase);
+      }
+
+      const noReader = createHttpTools({ target: origin, jar: new CookieJar(), workDir: roots.workDir });
+      expect(await outcome(noReader.request({ url: `${origin}/x`, method: 'POST', body_path: 'work/payload.bin' }, {
+        run: 'body-path', sessionID: 'solver', callID: 'nr', signal: new AbortController().signal, deadline: Date.now() + 10000
+      }))).toBe('body_path');
+
+      expect(received).toHaveLength(sentBeforeErrors);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(done => server.close(() => done()));
+      await rm(wsBase, { recursive: true, force: true });
+      await rm(outsideBase, { recursive: true, force: true });
+    }
   });
 });

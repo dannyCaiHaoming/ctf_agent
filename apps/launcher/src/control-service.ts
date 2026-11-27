@@ -28,7 +28,7 @@ import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactS
 import { VerificationResults,fixEvidence } from './verification-results.js';
 import { CandidatePackages } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
-import { diffWorkspace, listWorkspace, readWorkspace, searchWorkspace, splitWorkspacePath, viewWorkspace, writeWorkspace, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
+import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, writeWorkspace, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
 import { fingerprintJson, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote } from './progress-ledger.js';
 
@@ -1381,7 +1381,19 @@ export class ControlService {
             let adapter = this.http.get(binding.sessionID);
             if (!adapter) {
               const jar = this.jars.get(binding.challengeId!) ?? new CookieJar(); this.jars.set(binding.challengeId!, jar);
-              adapter = createHttpTools({ target, jar, workDir: roots.workDir, redactions: this.options.redactions }); this.http.set(binding.sessionID, adapter);
+              const run = this.options.runId ?? 'run';
+              const challengeId = binding.challengeId!;
+              adapter = createHttpTools({
+                target,
+                jar,
+                workDir: roots.workDir,
+                redactions: this.options.redactions,
+                readBody: (path, maxBytes) => readWorkspaceBytes(roots, path, maxBytes, {
+                  sizeCode: 'body',
+                  readPublished: async ref => (await this.publications.bytes(run, challengeId, ref)).bytes
+                })
+              });
+              this.http.set(binding.sessionID, adapter);
             }
             const resource=randomUUID(); let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
             const challengeId=binding.challengeId!;

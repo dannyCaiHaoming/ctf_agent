@@ -91,6 +91,8 @@ export interface HttpToolOptions {
   redactions?: readonly string[];
   /** Real path of the bound session's `work/` directory; response bodies go to `<workDir>/http/`. */
   workDir: string;
+  /** Optional bounded workspace reader for `body_path` (resolves work/, published/, materials/ safely). */
+  readBody?: (path: string, maxBytes: number) => Promise<Buffer>;
   /** Injection point for the DNS check; defaults to the system resolver. */
   resolve?: (hostname: string) => Promise<string[]>;
 }
@@ -153,12 +155,14 @@ export function createHttpTools(options: HttpToolOptions) {
       const method = parseMethod(args.method);
       const url = parseUrl(args.url, target);
       const headers = parseHeaders(args.headers);
-      const body = parseBody(args.body, args.body_base64);
+      const body = await resolveBody(args.body, args.body_base64, args.body_path, options.readBody);
+      check();
       const followRedirects = parseFlag(args.follow_redirects);
       const chain: RedirectHop[] = [];
       let current = url;
       let currentMethod = method;
       let currentBody = body;
+      const startedAt = Date.now();
       for (;;) {
         attempt = undefined;
         check();
@@ -203,7 +207,8 @@ export function createHttpTools(options: HttpToolOptions) {
           next = undefined;
         }
         if (!next) {
-          persistence = finish(response, chain, lifetime.signal);
+          const durationMs = Math.max(0, Date.now() - startedAt);
+          persistence = finish(response, chain, durationMs, lifetime.signal);
           const result = await Promise.race([persistence, stopped]);
           check();
           operation.capture?.(Buffer.from(response.body), !response.bodyTruncated, responseFacts(response, current, currentMethod));
@@ -255,7 +260,7 @@ export function createHttpTools(options: HttpToolOptions) {
     };
   }
 
-  async function finish(response: Sent, chain: RedirectHop[], signal: AbortSignal) {
+  async function finish(response: Sent, chain: RedirectHop[], durationMs: number, signal: AbortSignal) {
     sequence += 1;
     const name = `${sequence}.bin`;
     await mkdir(join(options.workDir, 'http'), { recursive: true });
@@ -264,6 +269,7 @@ export function createHttpTools(options: HttpToolOptions) {
     const { headers, truncated } = serializeHeaders(response.headers);
     return {
       status: response.statusCode,
+      durationMs,
       headers,
       headersTruncated: truncated,
       redirectChain: chain,
@@ -340,6 +346,28 @@ function parseBody(text: unknown, base64: unknown): Buffer | undefined {
   else if (text !== undefined || base64 !== undefined) throw new HttpRefused('body');
   if (body && body.length > MAX_REQUEST_BODY) throw new HttpRefused('body');
   return body;
+}
+
+async function resolveBody(
+  text: unknown,
+  base64: unknown,
+  bodyPath: unknown,
+  readBody?: (path: string, maxBytes: number) => Promise<Buffer>
+): Promise<Buffer | undefined> {
+  if ([text, base64, bodyPath].filter(v => v !== undefined).length > 1) throw new HttpRefused('body');
+  if (bodyPath === undefined) return parseBody(text, base64);
+  if (typeof bodyPath !== 'string') throw new HttpRefused('body');
+  if (!readBody) throw new HttpRefused('body_path');
+  let bytes: Buffer;
+  try {
+    bytes = await readBody(bodyPath, MAX_REQUEST_BODY);
+  } catch (error) {
+    if (error instanceof HttpRefused) throw error;
+    if ((error as { code?: unknown } | null)?.code === 'body') throw new HttpRefused('body');
+    throw new HttpRefused('body_path');
+  }
+  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_REQUEST_BODY) throw new HttpRefused('body');
+  return bytes;
 }
 
 function parseTimeout(value: unknown): number {

@@ -1,6 +1,6 @@
 # design v1 G 最小版詳細 design：解題角色的工作區、HTTP／作業與題目綁定
 
-**狀態（2026-11-27）：進行中。已定部分通過無模型驗收，單題真實運行觀察見 §9.2。[§5.3](#53-執行環境) 已分述預覽省略、已保存可續讀及超限丟棄，job 終態審計記錄逐流 metadata，此前缺少逐流記錄的 run 記為 unknown；run 前依賴預取已選定方案 B 擴展方向（見[工具映像與架構 §7](2026-11-21-design-v1-tool-image-and-architecture.md)，未實作）。隔離部署、網路 scope、資源總量與 D／E 接口仍有未定項（§10）；產品部署的候選方向見 §5.4，批次請求見 §4.6（產品入口不做，HTTP 共用上限已實施）；部署方向待用戶決定。傳輸錯誤分類在 §4.7 已通過無模型驗收，真實 run 已正面觀察 `ECONNRESET` 歸為 `connection reset` 不誤判不可達，`ECONNREFUSED` 觸發收尾與角色交回仍未驗證。**
+**狀態（2026-11-27）：進行中。已定部分通過無模型驗收，單題真實運行觀察見 §9.2。[§5.3](#53-執行環境) 已分述預覽省略、已保存可續讀及超限丟棄，job 終態審計記錄逐流 metadata，此前缺少逐流記錄的 run 記為 unknown；run 前依賴預取已採方案 B 實作（見[工具映像與架構 §7](2026-11-21-design-v1-tool-image-and-architecture.md)）並於 `EspressoCoffee` r4 實測通過供給鏈路；§4.1 已於 `http.request` 回傳補回 `durationMs`（契約測試通過，真實 run 未重跑）。隔離部署、網路 scope、資源總量與 D／E 接口仍有未定項（§10）；產品部署的候選方向見 §5.4，批次請求見 §4.6（產品入口不做，HTTP 共用上限已實施）；部署方向待用戶決定。傳輸錯誤分類在 §4.7 已通過無模型驗收，真實 run 已正面觀察 `ECONNRESET` 歸為 `connection reset` 不誤判不可達，`ECONNREFUSED` 觸發收尾與角色交回仍未驗證。**
 
 本文是[核心設計 v1](2026-10-22-ctf-agent-design-v1.md) 第 2 節 G 的詳細子文件，定義解題角色的題目綁定、工作區、HTTP 與腳本執行能力，細節以本文為準。已選做法寫在正文，驗證條件集中在第 9 節。workspace 路徑用法的改善見 [run 復盤與路徑可發現性](2026-10-24-design-v1-g-run-review-and-path-affordance.md)。本文不構成執行或真實模型調用授權。
 
@@ -152,11 +152,11 @@
 | `method` | 預設 `GET`；允許 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`、`OPTIONS`；不允許 `CONNECT`、`TRACE` |
 | `url` | 絕對 URL；scheme、host、port 必須與題目 `target` 的 origin 完全相同（第 4.2 節） |
 | `headers` | 最多 20 項，單值 ≤ 2 KiB；拒絕 `connection`、`keep-alive`、`transfer-encoding`、`content-length`、`upgrade`、`proxy-*`；允許 `Host`（CTF 虛擬主機需要），連線位址仍由第 4.2 節決定 |
-| `body` 或 `body_base64` | 互斥，解碼後 ≤ 64 KiB |
+| `body`、`body_base64` 或 `body_path` | 三者互斥，解碼／讀取後 ≤ 64 KiB；`body_path` 接受題內虛擬路徑 `work/...`、`published/<ref>.bin` 或 `materials/...`，由宿主直接讀取位元組送出，避免模型手抄二進位 base64 |
 | `follow_redirects` | 預設 `false`；`true` 時最多 5 跳，每一跳都重新核實 origin（第 4.2 節） |
 | `timeout_ms` | 預設 15000，上限 60000 |
 
-回傳：狀態碼、響應頭（含 `Set-Cookie`，總量 ≤ 16 KiB）、`redirectChain`（每跳的 origin 與路徑，不含 body）、`bodyPath`（`work/http/<序號>.bin`）、`bodyBytes`、`bodyTruncated`（保存上限 1 MiB）、`preview`（前 2 KiB 的 UTF-8 文字，或二進位的開頭 8 字節十六進位）。完整內容由 `workspace.read` 續讀。
+回傳：狀態碼、`durationMs`（跨跳請求往返耗時，毫秒，不計本地落盤時間；`EspressoCoffee` r4 暴露 Critic 可從 `progress.read` 讀取 `durationMs` 而 Solver 回傳缺失後補回，已由確定性契約測試驗證）、響應頭（含 `Set-Cookie`，總量 ≤ 16 KiB）、`redirectChain`（每跳的 origin 與路徑，不含 body）、`bodyPath`（`work/http/<序號>.bin`）、`bodyBytes`、`bodyTruncated`（保存上限 1 MiB）、`preview`（前 2 KiB 的 UTF-8 文字，或二進位的開頭 8 字節十六進位）。完整內容由 `workspace.read` 續讀。
 
 ### 4.2 scope 核實
 
