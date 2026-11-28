@@ -1,6 +1,6 @@
 # 解題執行環境的工具供給：開源做法與方案取捨（2026-11-21）
 
-**狀態：現行。** 供 [G 最小版 §5.3–5.4](../specs/2026-10-23-design-v1-g-solver-minimal.md#53-執行環境) 與 [design v1 第 3 節](../specs/2026-10-22-ctf-agent-design-v1.md)「ARM64 工具套件」待決項選型參考；觸發事實見 [B §7 第二個選題](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)。由 codex（gpt-6.2-astra，開網路搜尋）只讀調研，Opus 核對倉庫內依據；未建置或執行任何映像。映像大小為發布者登錄的單一架構壓縮量，非本項目實測；「？」表示本次查不到。引用進 design 前，標「需回原文核對」的項目要先核對。
+**狀態：現行（第四輪與雙場景複核的選型結論已於 2026-11-28 併入[核心設計 v1](../specs/2026-10-22-ctf-agent-design-v1.md)與[G §4.2／§5.5](../specs/2026-10-23-design-v1-g-solver-minimal.md#55-作業網路-scope底層機制可行產品契約未定)；全文開源調研與檔位 2 備選依據繼續保留）。** 供 [G 最小版 §5.3–5.4](../specs/2026-10-23-design-v1-g-solver-minimal.md#53-執行環境) 與 [design v1 第 3 節](../specs/2026-10-22-ctf-agent-design-v1.md)「ARM64 工具套件」待決項選型參考；觸發事實見 [B §7 第二個選題](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)。由 codex（gpt-6.2-astra，開網路搜尋）只讀調研，Opus 核對倉庫內依據；未建置或執行任何映像。映像大小為發布者登錄的單一架構壓縮量，非本項目實測；「？」表示本次查不到。引用進 design 前，標「需回原文核對」的項目要先核對。
 
 **建議選 A：以 Ubuntu 24.04 LTS ARM64 為底，按能力分層建置，首版發布一個工具映像。** 官方 Ubuntu 24.04 ARM64 基底壓縮後是 **27.62 MB**，Kali Rolling ARM64 裸底是 **49.93 MB**，而且 Kali 裸底也沒有預裝預設工具集。真正值得比較的是加完編譯器、函式庫與瀏覽器後的成品。RustAction 已證實本機 launcher 找不到 `rustc`／`cargo`，但四次停止只有一次明指 Rust 工具鏈，不能據此推算換映像能多解幾題。[Ubuntu 映像](https://hub.docker.com/_/ubuntu/tags?name=24.04) · [Kali 映像](https://hub.docker.com/r/kalilinux/kali-rolling/tags) · [Kali 官方說明](https://www.kali.org/docs/containers/official-kalilinux-docker-images/) · [B 設計 §7](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md)
 
@@ -106,14 +106,45 @@
 | **NYU CTF Bench／D-CIPHER**（`NYU-LLM-CTF/llm_ctf_automation`） | `setup_baseline.sh`／`setup_dcipher.sh` 建立 `ctfnet` bridge，執行容器直接 `--network ctfnet` 與題目服務互通，無獨立被動 callback 工具 | **不可照搬**：單一共享網段無法區分主動出站探測與被動接收回連，亦無跨題或出網隔離 | 已讀原文：[setup_baseline.sh](https://raw.githubusercontent.com/NYU-LLM-CTF/llm_ctf_automation/main/setup_baseline.sh) · [setup_dcipher.sh](https://raw.githubusercontent.com/NYU-LLM-CTF/llm_ctf_automation/main/setup_dcipher.sh) · [multiagent environment.py](https://raw.githubusercontent.com/NYU-LLM-CTF/llm_ctf_automation/main/nyuctf_multiagent/environment.py)（L44–51） |
 | **EnIGMA+／Cyber-Zero**（`amazon-science/Cyber-Zero`） | 預設 `--enable_network_restrictions=false`；開啟後在 agent 容器**與全部題目 compose 容器**以 `privileged=True` 設 `iptables -P OUTPUT DROP`，放行 `lo`/`127.0.0.0/8`、`ESTABLISHED,RELATED` 與 `ip route show` 內的 Docker 內網段，封鎖公網出口 | **可借鑑**：同步封鎖「題目容器」出公網，防止外帶打向第三方；**不可照搬**：須容器內 `privileged=True` 寫 `/run` 與安裝 `iptables`（唯讀根檔案系統即失敗），且放行整個 Docker 內網仍允許 job 主動直連目標 | 已讀原文：[enigma-plus README](https://raw.githubusercontent.com/amazon-science/Cyber-Zero/main/enigma-plus/README.md)（L110–111）· [swe_env.py](https://raw.githubusercontent.com/amazon-science/Cyber-Zero/main/enigma-plus/sweagent/environment/swe_env.py)（L201–206）· [utils.py](https://raw.githubusercontent.com/amazon-science/Cyber-Zero/main/enigma-plus/sweagent/environment/utils.py)（L2697–2980） |
 | **ProjectDiscovery Interactsh ＋ `mcp-interactsh`** | 控制面與資料面分離：`/register`（`correlation-id`＋`secret-key`＋公鑰）、`/poll`、`/deregister` 需認證；`defaultHandler` 預設僅被動紀錄並回靜態／空回應，高風險能力（`-dynamic-resp`、`-upload`、`-ldap`、`-smb`/`-responder`）預設關閉且須顯式開啟＋認證。`mcp-interactsh` 對模型只暴露 `create`/`list`/`poll`（帶過濾條件）/`deregister` 四個工具，模型不碰 socket | **最值得借鑑**：證明「模型不開網路、不碰監聽 socket，由宿主受管收集器被動收包＋安全輪詢」完全可行；**不可照搬**：不連公網 `oast.pro` 機群，也不開啟 `-dynamic-resp`、`-upload`、LDAP 物件回應或 SMB Responder | 已讀原文：[interactsh-server main.go](https://raw.githubusercontent.com/projectdiscovery/interactsh/main/cmd/interactsh-server/main.go)（L53–114）· [http_server.go](https://raw.githubusercontent.com/projectdiscovery/interactsh/main/pkg/server/http_server.go)（L75–107、288–375）· [ldap_server.go](https://raw.githubusercontent.com/projectdiscovery/interactsh/main/pkg/server/ldap_server.go)（L27–75）· [mcp-interactsh server.js](https://raw.githubusercontent.com/tachote/mcp-interactsh/main/src/server.js)（L10–205） |
-| **XBOW／VulnClaw／CAI** | 皆以 OOB callback listener 作為盲漏驗證一等能力 | 具体網段隔離、是否只收不發與自託管邊界待核對一手原始碼，現階段不作決策依據 | **搜尋摘要（未核對原始碼，僅作線索）** |
+| **本基準（alibaba-ctf bench）自帶拓樸** | 題目 compose 內建 `main`（agent 容器）與題目容器同掛 `agent_network`（題目別名 `challenge`，僅 `expose` 不發布端口）；官方解法的反彈 shell／回連以 agent 容器為落點，flag 交付路徑是 agent 容器內 `/logs/agent/flag.txt`。本專案的 override 把 `main` `!reset` 刪除、改發布 `127.0.0.1:18000`——**回傳路徑是本專案為隔離而主動切斷的，不是題目缺失** | 印證 EspressoCoffee 的出口缺口歸因；也說明「把 job 放回題目網」等於回到基準原生（無隔離）形態 | **已核對本倉庫一手**：`external_labs/alibaba-ctf/*/environment/docker-compose.yaml`＋r5 批次 `compose/*.override.yaml` |
+| **CAI**（`aliasrobotics/cai`，archived） | `tools/command_and_control/` 是一級工具類：`ReverseShellClient`／`SimpleC2Server` 為**有狀態的受管反彈 shell 監聽器**——模型經 `start`／`send_command`／`get_history`／`stop` 操作背景監聽執行緒，不碰 socket；另有 `sshpass.py`（SSH 型 C2）與 `data_exfiltration/` 類別（僅目錄占位） | 可借鑑「監聽器作為有狀態受管工具＋歷史輪詢」的形狀；不可照搬：無認證、無位元組／事件上限、無脫敏、無生命週期綁定，且監聽器跑在宿主進程 | 已讀原文：[command_and_control.py](https://raw.githubusercontent.com/aliasrobotics/cai/archive/src/cai/tools/command_and_control/command_and_control.py)（全檔）· [tools/ 目錄](https://github.com/aliasrobotics/cai/tree/archive/src/cai/tools) · [README](https://raw.githubusercontent.com/aliasrobotics/cai/master/README.md)（archived） |
+| **VulnClaw** | 內建工具無受管 callback 監聽器；OOB 靠兩條外路：`shell_command`／`python_execute` 讓模型在**宿主機**直接跑任意代碼（審批模式 `ask`／`auto_review`／`full_access` 閘門，非沙箱），以及可選外接 Burp Pro MCP（Collaborator）。Docker 文檔明示 `host.docker.internal`／共享網路的容器互連用法 | 證明「模型宿主級代碼執行」這條路與本專案 job `--network none` 完全相反，不作候選；Burp Pro 為商業依賴，不採 | 已讀原文：[README.md](https://raw.githubusercontent.com/Netw0rkNook/VulnClaw/main/README.md)（工具清單、執行審批、MCP 部署、Docker 段全讀） |
+| **XBOW**（閉源產品） | 盲漏驗證以 OOB 回調為一等能力：公開白皮書述 coordinator 派遣與驗證導向；其公開 PoC（nuclei 模板）內嵌 `{{interactsh-url}}` 占位；第三方復盤記錄其以帶 `bingbot/2.0` UA 的 out-of-band 請求確認盲 SSRF | 可作「商業方案把 OOB 當一等能力」的旁證；內部隔離、是否自託管、只收不發與邊界**無源碼可核，不作決策依據** | 廠商白皮書＋公開 PoC 樣本＋第三方復盤（[白皮書](https://cdn.sanity.io/files/1lq2ca9s/production/12cab45a5f37b75bcddbffc5da7778e2996c0e05.pdf?dl=XBOW-WHITEPAPER-Autonomous-Offensive-Security-Testing-Built-for-Enterprise-Trust.pdf)·[titiler PoC](https://poc.biu.life/ti/lQQF6POeU7pna6B1JVtDpZPabzIypRqYCykE02aVi_Pyxpy5ekPEy72oCT0DXQomtzG4STdlAA2bAYhV-PzfmJVpTWnC8zV-oF2X4w)·[復盤](https://maxwelldulin.com/Resources/2154)）；**閉源，等級＝廠商聲明** |
+| **新查樣本：`xalgorix/xalgorix`、`shuvonsec/claude-bug-bounty`** | xalgorix `oob_verify.go`：受管 `oob_callback` 鑄造回調＋輪詢外，**把 callback token 關聯到具體假設、按類型裁決、把盲執行證據寫入共享帳本**並走同一完成閘門；claude-bug-bounty 的 `/oob` 命令包 interactsh-client，為每個注入點生成唯一 OOB 主機名並把回調關聯回 payload | xalgorix 是「OOB 證據進帳本＋假設關聯」的現成形狀，比單純輪詢更貼本專案的 workbook／閘門架構；兩者均 2026-11-28 搜尋新查 | 已讀原文：[oob_verify.go](https://github.com/xalgorix/xalgorix/blob/v4.6.67/internal/agent/oob_verify.go)（檔頭註解）· [/oob 命令](https://github.com/shuvonsec/claude-bug-bounty/blob/82f4512ec432765297c36e6b3ef7dc3fe5a58be2/commands/oob.md)；細節未逐行核 |
 
-### 對本專案的可借鑑架構與硬邊界（僅調研，未實作）
+### 第四輪原建議的適用條件（自管本地 Docker 靶場，未實作）
 
-1. **維持 job `--network none`，將「被動回連」交由宿主控制服務**：不把 job 放進題目 bridge（否則立即等於允許任意 TCP/UDP 主動掃描）。若日後決定支援受控 OOB，唯一符合 G §5.4／§5.5 的候選架構是仿 `mcp-interactsh` 的薄介面：由宿主在本題隔離網路起一個短命、**只收不發**的 HTTP/TCP 接收端，只暴露受管三工具（`callback.create`／`callback.poll`／`callback.close`），由宿主綁定 run／challenge／session 生命週期、強制單事件位元組上限、總事件上限與秘密脫敏，並在 run 結束時關閉端口。
+1. **維持 job `--network none`，將「被動回連」交由宿主控制服務**：不把 job 放進題目 bridge（否則立即等於允許任意 TCP/UDP 主動掃描，且等同回到基準原生的無隔離拓樸）。若日後決定支援受控 OOB，唯一符合 G §5.4／§5.5 的候選架構是仿 `mcp-interactsh` 的薄介面：由宿主在本題隔離網路起一個短命、**只收不發**的 HTTP/TCP 接收端，只暴露受管三工具（`callback.create`／`callback.poll`／`callback.close`），由宿主綁定 run／challenge／session 生命週期、強制單事件位元組上限、總事件上限與秘密脫敏，並在 run 結束時關閉端口。**此形狀現有三個開源先例**：`mcp-interactsh`（控制面／資料面分離）、CAI 的 `ReverseShellClient`（有狀態監聽器＋歷史輪詢，缺上限與綁定）、xalgorix `oob_verify`（回調 token 關聯假設、類型裁決、證據入帳本——最貼本專案 workbook／閘門架構，可作 `callback.poll` 之上「判別證據直接進工作簿假設」的參考形狀）。網路可達性為硬前提：接收端不能綁 loopback（題目容器經 compose bridge 閘道回連宿主），須綁題目 bridge 可達介面並由 `callback.create` 回傳題目側可達的位址。
 2. **三條不可越過的邊界**：
    - 不連任何公網 OOB 服務（如 `oast.pro`）；
    - 不開啟動態自訂回應、檔案託管（`-upload`）、SMB 憑證捕獲或惡意 LDAP/RMI 物件回應，避免把 harness 變成攻擊 payload 託管端；
    - **兩類 OOB 題因此明確分界**：依 `external_labs/alibaba-ctf/` 25 題抽查，純資料外帶型（例如命令執行後 HTTP/TCP 回傳結果，如 `EspressoCoffee`、`speed-web2`）可由被動接收端承接；須主動回應惡意物件的 JNDI／LDAP 題（如 `MHGA`、`ezbean`）超出只收不發邊界，維持標記為環境邊界；不出網即可解的題目（`Bad_Traveling`、`RustAction`、`ezoj`、`ac5a1bc0`）完全不依賴本能力。
-3. **現況去留待決**：本文僅補齊開源依據與設計選項，不新增代碼；是否另立設計文件實作宿主受管被動 callback（選項 B），或維持目前全離線環境邊界（選項 A），待用戶決策。
+3. **複核修訂（2026-11-28 補核）**：本輪第四輪初稿稱「XBOW／VulnClaw／CAI 皆以 OOB callback listener 為一等能力」，經一手核對後修訂——CAI 屬實（受管反彈 shell 監聽器）；VulnClaw **不成立**（無受管監聽器，靠宿主級代碼執行＋外接 Burp Pro）；XBOW 為閉源廠商聲明，不作依據。
+4. **最終去留**：已於 2026-11-28 納入下方雙場景複核並由用戶拍板採**檔位 1**（遠端 HTTP(S) 接入＋最小「只收不發」被動接收介面）；本節開源依據繼續保留。
+
+### 本地靶場與在線比賽的複核
+
+**複核原建議（2026-11-28，保留對照；最終用戶拍板見本節末）：首批採方向 0，先驗收遠端 HTTP(S) 接入。** 核心設計原已涵蓋遠端靶場，§1.6 也要求從實際工具環境驗證 VPN。需要重審的是上一節以本地 bridge 為前提的部署建議。參賽者能經 VPN 連到題目，仍須分別確認賽規是否允許回連、題目是否有回程，以及誰可以接收資料。[核心設計 §1.5–1.6、§2 E/G/H](../specs/2026-10-22-ctf-agent-design-v1.md)
+
+**倉庫證據。** 四題中，`EspressoCoffee` r5 的回傳通道屬於第二道障礙，該次運行在取得命令執行前已受阻。`Bad_Traveling` 的記錄指向方法判斷；`ac5a1bc0` 與 `ezoj` 均有不依賴 OOB 的成功記錄。這組樣本支持保留回連缺口，無法估計在線比賽有多少題依賴它。本次複核以倉庫原文為據；外部專案沿用上表所列來源等級，未重新核對上游版本。[四題分析與對照](2026-11-26-ctf-challenge-analyses.md)
+
+| 方向 | 雙場景下的工程判斷 | 建議 |
+| --- | --- | --- |
+| 0　既有單筆 HTTP | 兩種環境都能記錄單次耗時；遠端的代理、排隊及路由變動會影響觀察。 | 首批採用，依賴回連的題目明示缺口。 |
+| 1　被動接收 | 本地可以管理雙側網路；在線需另有接收授權和回程證據。一次連入只能證明接收端觀察到事件，發起者與成因仍待確認。 | 獨立待決，優先評估主辦方提供的固定標記事件。 |
+| 2　可自訂靜態回應 | XSS Bot、Blind XXE、重新導向等案例涉及接收端影響請求方下一步行為。固定內容與大小上限無法消除這項差異。 | 首批不預留模型可寫的內容或重新導向介面。 |
+| 3　互動監聽與主動協議 | 反彈 shell 是持續雙向會話；LDAP、RMI 或 MySQL 服務端也引入獨立的主動行為。 | 排除。 |
+| 4　Job 加入題網 | 共享 bridge 或 VPN 會讓 job 接觸同網其他服務，也無法據此保證題目回程。 | 排除，保留離線 job。 |
+
+**可達性與資料歸屬。** 本機監聽成功只證明本機狀態；NAT、公網防火牆和 VPN 的單向路由都可能阻斷回程。主辦方設施較容易確認資料歸屬，仍要核對其適用題目。自有 VPS 或私有 Interactsh 便於管理資料保留，但認證、無關流量、濫用處理及維運由參賽者承擔。第三方公網 OAST 多一個資料接收方，建議排除自動備援。目前沒有具體賽事的許可或回程實測。
+
+**部署與權限。** 建議用 `local-docker`、`remote-competition` 表示誰管理題目，再由遠端設定指定公網或 VPN。模型沿用各角色既有的工作區、job 與單筆 HTTP 工具。宿主綁定題目入口、賽事限制與實例期限，可信部署端持有 VPN、平台與控制憑據。對模型明示「未配置」「賽規禁止」「回程未知」或「已觀察事件」。觀察結果沿用獨立驗證與權威提交的完成標準。工具映像已有離線容器路徑；G §5.4、§6 仍記有其他部署路徑的隔離缺口，正式接入須核實實際 runner。[工具映像 §4](../specs/2026-11-21-design-v1-tool-image-and-architecture.md) · [G §5.4–5.5、§6](../specs/2026-10-23-design-v1-g-solver-minimal.md)
+
+**與遠端接入直接相關的限制。**
+
+- G §4.2 現行單一 origin 足以承接單入口題。多埠或虛擬主機須由可信接題資料逐一列出，保留逐跳核對及 DNS 位址綁定。建議公網預設驗證 TLS，私有 CA 或自簽例外按入口配置。
+- G §4.4–4.6 的單筆入口、並發限制與逐跳計量繼續適用。每 origin 每秒 20 跳、突發 50、每 run 5,000 跳是未校準的初值。若賽事按隊伍跨題計量，須依該範圍核算。現有記憶體帳本無法證明跨重啟餘額。連線即計時、限次提交及結果未知時的對帳仍由可信 adapter 處理。
+- G §4.7 的連線拒絕事實只適用於該 origin；VPN 未連、逾時與未見回連各有不同成因。TCP 是題目傳輸協議，PTY 是本地程序的終端能力，瀏覽器還涉及導航、子資源與會話資料。沿用 §10.3，遇到具體依賴才單獨設計。
+
+**用戶拍板（2026-11-28）：採用檔位 1（遠端 HTTP(S) 接入＋最小「只收不發」被動接收介面），同步保留雙場景研究與檔位 2 備選依據。** 本地靶場經隔離網由宿主／隔離接收端承接，在線比賽或後續外部在線靶場僅在規則允許時對接主辦方設施或使用者自備 VPS，預設關閉、不自動連第三方公網 OAST；排除檔位 3（互動監聽與主動協議）與檔位 4（job 連網）。檔位 2（受限靜態回應／跳轉）本階段不納入介面，後續遇到實際需要外部檔案或跳轉的題型時，再依本節對照重新評估。上述結論已寫入[核心設計 v1](../specs/2026-10-22-ctf-agent-design-v1.md)與[G 最小版](../specs/2026-10-23-design-v1-g-solver-minimal.md#55-作業網路-scope底層機制可行產品契約未定)（尚未實作或驗收）；上文兩節原調研與 Astra 的檔位 0 起步複核意見均保留供後續對照。
 
