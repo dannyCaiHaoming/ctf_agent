@@ -40,6 +40,7 @@ export interface TargetReachabilityOptions {
 }
 
 interface State {
+  challengeId: string;
   origin: string;
   count: number;
   firstSeenAt: number | null;
@@ -58,15 +59,30 @@ export class TargetReachability {
   private readonly states = new Map<string, State>();
   constructor(private readonly options: TargetReachabilityOptions) {}
 
-  /** The fact that currently holds for the challenge, if any. */
-  fact(challengeId: string): TargetUnreachableFact | undefined { return this.states.get(challengeId)?.fact; }
+  private key(challengeId: string, origin: string): string { return `${challengeId}\0${origin}`; }
+
+  /** The fact that currently holds for the challenge (or a specific origin), if any. */
+  fact(challengeId: string, origin?: string): TargetUnreachableFact | undefined {
+    if (origin !== undefined) return this.states.get(this.key(challengeId, origin))?.fact;
+    for (const state of this.states.values()) {
+      if (state.challengeId === challengeId && state.fact) return state.fact;
+    }
+    return undefined;
+  }
 
   snapshot(): TargetUnreachableSnapshot {
-    const out: TargetUnreachableSnapshot = {};
-    for (const [challengeId, state] of this.states) {
+    const picked = new Map<string, State>();
+    for (const state of this.states.values()) {
       if (!state.last) continue;
-      const { origin, firstSeenAt, count, confirmedAt } = state.last.fact;
-      out[challengeId] = { origin, firstSeenAt, count, confirmedAt, clearedAt: state.last.clearedAt, active: state.fact !== undefined };
+      const prior = picked.get(state.challengeId);
+      if (!prior || (!prior.fact && state.fact) || (Boolean(prior.fact) === Boolean(state.fact) && state.last.fact.confirmedAt > prior.last!.fact.confirmedAt)) {
+        picked.set(state.challengeId, state);
+      }
+    }
+    const out: TargetUnreachableSnapshot = {};
+    for (const [challengeId, state] of picked) {
+      const { origin, firstSeenAt, count, confirmedAt } = state.last!.fact;
+      out[challengeId] = { origin, firstSeenAt, count, confirmedAt, clearedAt: state.last!.clearedAt, active: state.fact !== undefined };
     }
     return out;
   }
@@ -75,10 +91,11 @@ export class TargetReachability {
   refused(challengeId: string, input: { origin: string; address: string; port: number; probeTimeoutMs: number; source: string }): void {
     if (this.options.refusals === 0) return;
     const now = this.options.now();
-    let state = this.states.get(challengeId);
+    const stateKey = this.key(challengeId, input.origin);
+    let state = this.states.get(stateKey);
     if (!state) {
-      state = { origin: input.origin, count: 0, firstSeenAt: null, address: input.address, port: input.port, probeTimeoutMs: input.probeTimeoutMs, source: input.source, probing: false, generation: 0 };
-      this.states.set(challengeId, state);
+      state = { challengeId, origin: input.origin, count: 0, firstSeenAt: null, address: input.address, port: input.port, probeTimeoutMs: input.probeTimeoutMs, source: input.source, probing: false, generation: 0 };
+      this.states.set(stateKey, state);
     }
     // While the fact holds, nothing changes: the presented view stays stable until a response clears it.
     if (state.fact) return;
@@ -86,25 +103,28 @@ export class TargetReachability {
     state.count++;
     state.firstSeenAt ??= now;
     if (state.probing || state.count < this.options.refusals || now - state.firstSeenAt < this.options.spanMs) return;
-    void this.confirm(challengeId, state);
+    void this.confirm(state);
   }
 
-  /** Any HTTP response from the target: reset the count and clear an established fact. */
-  responded(challengeId: string, source: string): void {
-    const state = this.states.get(challengeId);
-    if (!state) return;
-    state.generation++;
-    state.count = 0;
-    state.firstSeenAt = null;
-    if (!state.fact) return;
-    const fact = state.fact;
-    const clearedAt = this.options.now();
-    state.fact = undefined;
-    state.last = { fact, clearedAt };
-    this.options.onChange({ state: 'cleared', challengeId, fact, clearedAt, source });
+  /** Any HTTP response from the target origin (or challenge if omitted): reset the count and clear an established fact. */
+  responded(challengeId: string, source: string, origin?: string): void {
+    const targets = origin !== undefined
+      ? (this.states.has(this.key(challengeId, origin)) ? [this.states.get(this.key(challengeId, origin))!] : [])
+      : [...this.states.values()].filter(s => s.challengeId === challengeId);
+    for (const state of targets) {
+      state.generation++;
+      state.count = 0;
+      state.firstSeenAt = null;
+      if (!state.fact) continue;
+      const fact = state.fact;
+      const clearedAt = this.options.now();
+      state.fact = undefined;
+      state.last = { fact, clearedAt };
+      this.options.onChange({ state: 'cleared', challengeId: state.challengeId, fact, clearedAt, source });
+    }
   }
 
-  private async confirm(challengeId: string, state: State): Promise<void> {
+  private async confirm(state: State): Promise<void> {
     state.probing = true;
     const generation = state.generation;
     let reachable = true;
@@ -116,6 +136,6 @@ export class TargetReachability {
     const fact: TargetUnreachableFact = { kind: 'target.unreachable', origin: state.origin, firstSeenAt: state.firstSeenAt!, count: state.count, confirmedAt: this.options.now() };
     state.fact = fact;
     state.last = { fact, clearedAt: null };
-    this.options.onChange({ state: 'established', challengeId, fact, source: state.source });
+    this.options.onChange({ state: 'established', challengeId: state.challengeId, fact, source: state.source });
   }
 }

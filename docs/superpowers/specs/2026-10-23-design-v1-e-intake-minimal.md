@@ -1,6 +1,6 @@
 # design v1 E 最小版詳細 design：題目來源與 Intake 接入
 
-**狀態（2026-11-27）：最小取題鏈已落地；題面淨化約定、宿主邊界優先規則與 run 前白名單依賴預取銜接皆已實作並通過無模型／離線自測；平台 API adapter 與靶場部署等延後項見 §6。**
+**狀態（2026-11-28）：最小取題鏈已落地；2026-11-27 落地題面淨化、宿主邊界優先與 run 前依賴預取；2026-11-28 擴充可選 `extraTargets`、按 `https` 入口之 `tls` 配置及 `challenge.list` 部署／被動回連可用狀態並通過無模型契約驗收（真實模型遵循與平台 API adapter／靶場部署仍延後見 §6）。**
 
 **說明：** [CTF Agent 核心設計 v1](2026-10-22-ctf-agent-design-v1.md)（下稱 design v1）第 2 節 E 的詳細 design 子文件，**最小版**：只解決「題目進得來」——已運行的本地／遠端靶場與直接提供的題面／附件，經運行配置進入 run，Intake 能讀到它們。平台 API adapter 與開發測試靶場的部署不在本文（design v1 E 的另兩行來源）；為 G、D 服務的部分延後，見第 6 節。細節以本文為準。本文只定義設計，不構成執行授權。
 
@@ -34,7 +34,8 @@
 | `statement` | 否 | 題面的行內文字。題目公開提供的登入帳密等寫在題面裡，屬題目材料，不是秘密 |
 | `statementFile` | 否 | 題面文件的路徑；與 `statement` 最多填一個，兩者同時出現時拒絕啟動。不按字串內容猜測是文字還是路徑 |
 | `materials` | 否 | 附件路徑清單，每項是一個普通文件（含歸檔）；不接受目錄，多個文件請先打包 |
-| `target` | 否 | 已獲授權的入口：`{ protocol: "http"|"https"|"tcp", url 或 host+port }`；離線題留空。首版授權範圍即 `target` 本身 |
+| `target` | 否 | 已獲授權的主入口：`{ protocol: "http"\|"https"\|"tcp", url 或 host+port, tls?: "strict"\|"insecure" }`（`tls` 僅限 `https`）；離線題留空 |
+| `extraTargets` | 否 | 遠端多埠／同 IP 虛擬主機題目的額外授權入口清單（至多 16 項，須有主 `target` 且不重複；準備階段一併做 TCP 可達檢查） |
 
 規則：
 
@@ -64,7 +65,7 @@
 
 | 工具 | Agent 提供 | 宿主返回 | 邊界 |
 | --- | --- | --- | --- |
-| 列出題目 | 無 | 每道題的 `id`、`title`、`target`（無則標「無網路目標」）、可達性檢查時間、材料文件清單與 sha256 | 只列本 run 的題目；不返回宿主路徑等其他細節 |
+| 列出題目 | 無 | 部署模式／路由、被動回連可用狀態（`unconfigured`／`prohibited`／`available`）及每道題的 `id`、`title`、`target`、可選 `extraTargets`、可達性檢查時間、材料文件清單與 sha256 | 只列本 run 的題目；不返回宿主路徑等其他細節 |
 | 讀取材料 | 題目 `id`、材料相對路徑、可選的續讀游標 | 文字內容，或二進位的大小與開頭簽名（沿用現行 `readText` 的語義）；大文件分頁讀取並給出續讀游標（下一頁的字節偏移，分頁不切斷 UTF-8 字符） | 路徑限於該題 `materials/`；拒絕符號連結與越界路徑；不提供寫入 |
 
 **身份、hash、目標由宿主給出**（design v1 1.2）：列題結果來自宿主，Intake 只做類別判斷、未知項與建議。Intake 經原生 `task` 把這些交給 Coordinator；首版不另設交付工具與可信記錄（第 6 節）。
@@ -110,5 +111,7 @@
 驗收層級到此為止：取題鏈成立，但被分派的解題角色尚無工具可用（待 design v1 G），冒煙中它們被分派後無法動手。
 
 2026-11-27 補充實作：批次設定準備的 `sanitize_statement()`（`tests/manual/alibaba-batch-config.py --self-test` 通過）、產品宿主邊界優先規則（`product/AGENTS.md`、`product/opencode/agents/intake.md`），以及 run 前通用 Maven／白名單執行環境預取接線（`apps/launcher/src/dep-prefetch.ts`、`launch.ts`，見[工具映像與架構 §7.2](2026-11-21-design-v1-tool-image-and-architecture.md#72-通用依賴與白名單官方執行環境預取)）皆已落地並通過確定性與無模型檢查；上述修改在真實模型 run 下的遵循度與解題收益仍未驗證。
+
+2026-11-28 補充實作：依雙模式遠端接入定案，[challenges.ts](../../../apps/launcher/src/challenges.ts)、[run-prep.ts](../../../apps/launcher/src/run-prep.ts) 與 [intake-tools.ts](../../../apps/launcher/src/intake-tools.ts) 支援可選 `extraTargets` 多入口可達檢查、按 `https` 入口之 `tls` 設定，以及經控制服務在 `challenge.list` 呈現 `deployment` 與 `callback` 可用狀態，已由 `tests/contract/dual-mode-callback.test.ts` 等無模型測試驗證（詳見 [G §9](2026-10-23-design-v1-g-solver-minimal.md#9-設計依據與驗證範圍)）；真實遠端接入與模型遵循仍未驗證。
 
 **已知限制：** 審計中 `tool.execute` 一筆不記工具名，只能經相鄰的 `tool.before` 對應；以同一個 `runId` 重跑被拒的 run 會因拒絕證據文件已存在而失敗（`runId` 預設隨機）。

@@ -28,7 +28,7 @@ import { classifyRootResult, canSettleRoot, trailingLengthTurns, type RootResult
 import { ProgressLedger } from './progress-ledger.js';
 import { startControlRpc } from './control-rpc.js';
 import { loadLocalEnv } from '../../cli/src/composition/localEnv.js';
-import { loadReleaseProfile, effectiveContext } from '../../cli/src/composition/releaseProfile.js';
+import { loadReleaseProfile, effectiveContext, effectiveDeployment } from '../../cli/src/composition/releaseProfile.js';
 
 export const ROOT_CONTINUATION_MESSAGE = '上一回合因單次輸出上限中斷，沒有產生可用正文。請依目前進度直接決定下一步：派單、提交，或給出最終報告；不要重複長篇分析。';
 const MAX_ROOT_CONTINUATIONS = 2; // consecutive, reset once Root produces a non-length turn
@@ -199,10 +199,29 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const real = Object.fromEntries(await Promise.all(Object.entries(paths).map(async ([k, v]) => [k, await realpath(v)]))) as typeof paths;
 
   const secrets = [...loaded.secrets, rpc.token];
+  const deployment = effectiveDeployment(profile.deployment);
+  let callbackToken: string | undefined;
 
-  // 2b. Challenges: check and pin them before anything is started. A rejection is recorded in evidence/ and rethrown.
+  // 2b. Challenges & deployment guardrails: check before anything is started. A rejection is recorded in evidence/ and rethrown.
   let prepared: PreparedChallenge[];
-  try { prepared = await prepareRun({ challengesPath: profile.challenges, workspace: real.workspace, evidence: real.evidence, secrets }); } catch (cause) {
+  try {
+    if (deployment.sharedOriginBlocked === true) {
+      throw new Blocked('remote-competition blocked: shared platform origin cannot separate management operations');
+    }
+    if (deployment.teamQuotaEnforced === false) {
+      throw new Blocked('remote-competition blocked: competition team hard quota cannot be enforced by in-memory ledger');
+    }
+    if (deployment.mode === 'remote-competition' && !options.toolImage) {
+      throw new Blocked('remote-competition requires an isolated tool-image runner (--tool-image)');
+    }
+    if (deployment.callback?.policy === 'allowed' && deployment.callback.backend === 'remote-http-oast' && deployment.callback.tokenEnv) {
+      const tokenValue = process.env[deployment.callback.tokenEnv];
+      if (!tokenValue) throw new Blocked(`missing callback token environment variable: ${deployment.callback.tokenEnv}`);
+      callbackToken = tokenValue;
+      secrets.push(tokenValue);
+    }
+    prepared = await prepareRun({ challengesPath: profile.challenges, workspace: real.workspace, evidence: real.evidence, secrets });
+  } catch (cause) {
     const reason = String(cause instanceof Error ? cause.message : cause);
     const scrubbed = secrets.reduce((acc, s) => (s ? acc.split(s).join('<redacted>') : acc), reason);
     await writeFile(join(real.evidence, 'run-prep-rejection.json'), JSON.stringify({ reason: scrubbed, at: new Date().toISOString() }, null, 2), { flag: 'wx' });
@@ -305,6 +324,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops,
     targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs },
     expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
+    deployment, ...(callbackToken ? { callbackToken } : {}),
     ...(toolImage ? {
       toolImage: toolImage.id,
       ...(toolMounts.length ? { toolMounts } : {}),
@@ -415,6 +435,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     await control.stopAll('error');
   }
   await save(join(real.evidence, 'task-executions.json'), control.executionSnapshot());
+  try { await control.closeCallbacks(); } catch (cause) { fail('callback_cleanup_error', cause); }
   try { await control.releaseToolContainers(); } catch (cause) { fail('tool_container_cleanup_error', cause); }
   // 5. Common best-effort finalization while the SDK remains available. Each query/write is independent.
   for (const id of control.bindings.keys()) sessionIds.add(id);
@@ -503,13 +524,14 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   await save(join(real.evidence, 'control-audit.json'), control.audit);
   await save(join(real.evidence, 'tool-resources.json'), control.resourceSnapshot());
   await save(join(real.evidence, 'http-ledger.json'), control.httpLedgerSnapshot());
+  await save(join(real.evidence, 'callbacks.json'), control.callbackSnapshot());
   await save(join(real.evidence, 'publications.json'), control.publicationSnapshot());
   await save(join(real.evidence, 'completion-results.json'), control.completionSnapshot());
   await save(join(real.evidence, 'verification-results.json'), control.verificationResultSnapshot());
   await save(join(real.evidence, 'assets.json'), { productRevision, copies });
   await save(join(real.state, 'run.json'), { runId, status, rootResult, rootSessionId: rootId || null, sessions: [...sessionIds], rootContinuations,
     deadlineMs, agentOptions: merged.effective, opencodeVersion: engine.version, model: loaded.config.model, configSha256: sha256(JSON.stringify({ ...config, plugin: undefined })), productRevision,
-    learning:learningSummary,context,budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
+    learning:learningSummary,context,deployment:control.deploymentSnapshot(),budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
     paths: real, timeline });
   return { code: status === 'completed' ? 0 : 1, status, runDir };
 }

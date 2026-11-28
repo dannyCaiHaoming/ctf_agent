@@ -13,9 +13,11 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OpencodeClient } from '@opencode-ai/sdk/v2';
 import type { ToolResult } from '@opencode-ai/plugin/tool';
 import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
-import { createHttpTools, CookieJar, HttpRefused } from './http-tools.js';
+import { createHttpTools, CookieJar, HttpRefused, type AuthorizedHttpEntry } from './http-tools.js';
 import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
+import { CallbackManager, CallbackRefused, type CallbackBackend } from './callback-tools.js';
+import { effectiveDeployment, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { checkReachable } from './run-prep.js';
 
@@ -60,6 +62,10 @@ const FIXED_HINTS: Record<string, string> = {
   'workspace path': 'path must be root-qualified: materials/..., work/... or published/<ref>.bin; omit path to list the three roots.',
   'http rate': 'the per-target rate limit refused this HTTP hop before it was sent. Earlier hops may already have been sent.',
   'http run total': 'this run has used up its total of HTTP hops to targets. No further hop can be sent.',
+  'tls verification failed': 'TLS certificate verification failed for this target origin; do not treat this as connection refused or port closed.',
+  'callback unconfigured': 'passive callback reception is not configured for this run; continue with direct http.request or mark missing OOB reception as an environment gap.',
+  'callback prohibited': 'passive callback reception is prohibited by the current deployment policy.',
+  'callback limit': 'this session, challenge, or run has reached its passive callback channel limit.',
   'artifact source': 'ref must be a value actually returned by a prior artifact.publish (or package.publish) call in this run and challenge; a ref-looking string written in a note, handoff or your own reasoning is not one.',
 };
 /** Model-visible, per-role `read path` hints (C design section 3.2 item 1). Roles outside this set have no
@@ -158,7 +164,7 @@ export function summarizeUsage(messages: Message[]): SessionUsage {
   return usage;
 }
 
-export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.search', 'workspace.view', 'workspace.diff', 'workspace.write', 'http.request', 'job.run', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'package.publish', 'package.read', 'package.prepare', 'verification.report'];
+export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.search', 'workspace.view', 'workspace.diff', 'workspace.write', 'http.request', 'callback.create', 'callback.poll', 'callback.close', 'job.run', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'package.publish', 'package.read', 'package.prepare', 'verification.report'];
 export const EXPERIENCE_TOOLS = ['recon.note','recon.read','experience.search','experience.read'] as const;
 export const PROGRESS_TOOLS = ['progress.read', 'progress.note'] as const;
 export const MANAGED_TOOLS = [...INTAKE_TOOLS, 'challenge.assign', 'challenge.unassign', 'task.stop', 'verification.read', 'completion.request', ...PROGRESS_TOOLS, ...EXPERIENCE_TOOLS, ...SOLVER_TOOLS];
@@ -203,6 +209,12 @@ export interface ControlOptions {
   /** G §4.7 injection points: epoch clock and TCP recheck for the target-unreachable judgement. Default Date.now and run preparation's check. */
   targetClock?: () => number;
   targetProbe?: ReachabilityProbe;
+  /** G §4.2 / §5.5: dual-mode deployment profile and passive callback configuration. */
+  deployment?: Partial<DeploymentSettings>;
+  /** Host-resolved Bearer token for `remote-http-oast`; never forwarded to models or evidence. */
+  callbackToken?: string;
+  /** Test seam for injecting a deterministic callback backend. */
+  callbackBackend?: CallbackBackend;
 }
 
 export class ControlService {
@@ -242,6 +254,8 @@ export class ControlService {
   private readonly reachability: TargetReachability;
   private readonly jars = new Map<string, CookieJar>();
   private readonly jobs: JobManager;
+  private readonly deployment: DeploymentSettings;
+  private readonly callbacks: CallbackManager;
   private readonly publications = new ArtifactPublisher();
   private readonly packages = new CandidatePackages(this.publications);
   private readonly completions:CompletionRequests;
@@ -298,7 +312,31 @@ export class ControlService {
     if (!Number.isSafeInteger(spanMs) || spanMs <= 0) throw new Error('invalid target unreachable span');
     this.reachability = new TargetReachability({ refusals, spanMs, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
       onChange: change => this.recordTargetUnreachable(change) });
+    this.deployment = effectiveDeployment(options.deployment);
+    this.callbacks = new CallbackManager({
+      config: this.deployment.callback,
+      redactions: [...(options.redactions ?? []), ...(options.callbackToken ? [options.callbackToken] : [])],
+      token: options.callbackToken,
+      backend: options.callbackBackend
+    });
   }
+
+  callbackSnapshot() { return this.callbacks.snapshot(); }
+  deploymentSnapshot() {
+    const { callback: cb, ...rest } = this.deployment;
+    return {
+      ...rest,
+      callback: cb ? {
+        policy: cb.policy,
+        ...(cb.backend ? { backend: cb.backend } : {}),
+        ...(cb.returnPath ? { returnPath: cb.returnPath } : {}),
+        ...(cb.bindHost ? { bindHost: cb.bindHost } : {}),
+        ...(cb.advertiseHost ? { advertiseHost: cb.advertiseHost } : {}),
+        ...(cb.endpointUrl ? { endpointUrl: cb.endpointUrl } : {})
+      } : { policy: 'disabled' as const }
+    };
+  }
+  async closeCallbacks(): Promise<void> { await this.callbacks.closeAll(); }
 
   /** Per challenge: the latest target.unreachable fact and whether it still holds; `{}` when none occurred. */
   targetUnreachableSnapshot(): TargetUnreachableSnapshot { return this.reachability.snapshot(); }
@@ -337,7 +375,18 @@ export class ControlService {
       this.httpHopsAdmitted--;
     };
   }
-  private httpTarget(binding: Binding): string | undefined { return this.options.challenges?.find(c => c.id === binding.challengeId)?.target?.url; }
+  private httpEntries(binding: Binding): AuthorizedHttpEntry[] {
+    const challenge = this.options.challenges?.find(c => c.id === binding.challengeId);
+    if (!challenge) return [];
+    const targets = [challenge.target, ...(challenge.extraTargets ?? [])]
+      .filter((t): t is NonNullable<typeof t> => !!t && t.protocol !== 'tcp' && typeof t.url === 'string');
+    const defaultInsecure = this.deployment.mode !== 'remote-competition';
+    return targets.map(t => ({
+      url: t.url!,
+      allowInsecureTls: t.tls ? t.tls === 'insecure' : defaultInsecure
+    }));
+  }
+  private httpTarget(binding: Binding): string | undefined { return this.httpEntries(binding)[0]?.url; }
   resourceSnapshot() { return [...this.resources.values()].map(({ controller: _c, timer: _t, done: _d, detachRpc: _detach, ...record }) => record); }
   private serial<T>(fn: () => T): Promise<T> {
     const result = this.tail.then(fn); this.tail = result.catch(() => undefined); return result;
@@ -1080,7 +1129,7 @@ export class ControlService {
     const quota = this.reconQuota(binding);
     if (!quota) return;
     this.checkReconExhausted(binding, quota);
-    if (quota.state === 'closure' && !['workspace.list', 'workspace.read', 'workspace.write', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'recon.read', 'recon.note'].includes(name)) {
+    if (quota.state === 'closure' && !['workspace.list', 'workspace.read', 'workspace.write', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'recon.read', 'recon.note', 'callback.poll', 'callback.close'].includes(name)) {
       throw new ControlDenied('recon closure: exploration disabled — publish needed materials and hand off');
     }
   }
@@ -1271,7 +1320,14 @@ export class ControlService {
     if (!INTAKE_TOOLS.includes(name)) throw new ControlDenied('no managed tools');
     const args = this.checkIntake(binding, name, body.args);
     const challenges = this.options.challenges ?? [];
-    if (name === 'challenge.list') return listChallenges(challenges,c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id]));
+    if (name === 'challenge.list') return listChallenges(
+      challenges,
+      c => this.completions.status(this.options.runId ?? 'run', c.id, this.options.completionJudges?.[c.id]),
+      {
+        deployment: { mode: this.deployment.mode, ...(this.deployment.route ? { route: this.deployment.route } : {}) },
+        callback: this.callbacks.availability()
+      }
+    );
     return { execute: async () => { try { return await readMaterial(challenges, args); } catch (error) { throw this.refusal(error); } } };
   }
 
@@ -1291,7 +1347,7 @@ export class ControlService {
   }
   private checkSolver(binding: Binding, name: string): void {
     if (!binding.challengeId || !CHALLENGE_ROLES.includes(binding.role) ||
-      (name === 'http.request' && !['recon', 'domain-solver'].includes(binding.role)) ||
+      ((name === 'http.request' || ['callback.create', 'callback.poll', 'callback.close'].includes(name)) && !['recon', 'domain-solver'].includes(binding.role)) ||
       (name === 'artifact.publish' && binding.role === 'verifier') ||
       (name === 'package.publish' && binding.role !== 'engineer') ||
       (name === 'package.read' && !['engineer','verifier'].includes(binding.role)) ||
@@ -1312,7 +1368,11 @@ export class ControlService {
     const wait = name === 'http.request' ? bounded(args.timeout_ms, 15000, 60000) :
       name === 'job.run' ? (args.completion === 'terminal' || args.wait_ms === undefined
         ? bounded(args.timeout_ms, 60000, 600000) + 4000
-        : bounded(args.wait_ms, 5000, 30000, 0)) : name === 'job.cancel' ? 4000 : 15000;
+        : bounded(args.wait_ms, 5000, 30000, 0)) :
+      name === 'job.cancel' ? 4000 :
+      name === 'callback.poll' ? bounded(args.wait_ms, 0, 10000, 0) + 5000 :
+      name === 'callback.create' ? 10000 :
+      name === 'callback.close' ? 5000 : 15000;
     return Math.max(0, Math.min(wait, binding.expiresAt - Date.now()));
   }
 
@@ -1352,7 +1412,8 @@ export class ControlService {
       this.admittedJobs++;
     }
     const duration = name === 'http.request' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 15000, 60000) :
-      name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) : 15000;
+      name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) :
+      name === 'callback.poll' ? Math.min(typeof args.wait_ms === 'number' ? args.wait_ms : 0, 10000) + 5000 : 15000;
     const operation: Resource = { run: this.options.runId ?? 'run', sessionID: binding.sessionID, challengeId: binding.challengeId!, callID: call, tool: name,
       execution: [...this.executions.values()].find(e => e.childID === binding.sessionID && e.state === 'running')?.ref,
       state: 'active', controller: new AbortController(), deadline: Math.min(binding.expiresAt, Date.now() + duration) };
@@ -1376,15 +1437,20 @@ export class ControlService {
           this.checkReconTool(binding, name);
           let result: unknown;
           if (name === 'http.request') {
-            const target = this.httpTarget(binding);
+            const entries = this.httpEntries(binding);
+            const target = entries[0]?.url;
             if (!target) throw new ControlDenied('http target');
             let adapter = this.http.get(binding.sessionID);
             if (!adapter) {
               const jar = this.jars.get(binding.challengeId!) ?? new CookieJar(); this.jars.set(binding.challengeId!, jar);
               const run = this.options.runId ?? 'run';
               const challengeId = binding.challengeId!;
+              const remoteMode = this.deployment.mode === 'remote-competition';
               adapter = createHttpTools({
                 target,
+                authorizedTargets: entries,
+                defaultTlsStrict: remoteMode,
+                enforceHostHeaderScope: remoteMode,
                 jar,
                 workDir: roots.workDir,
                 redactions: this.options.redactions,
@@ -1398,14 +1464,15 @@ export class ControlService {
             const resource=randomUUID(); let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
             const challengeId=binding.challengeId!;
             const response=await adapter.request(args, { ...operation, signal: operation.controller.signal, capture:(bytes,complete,http)=>{captured={bytes,complete,http};},
-              onHop: (event, detail) => {
+              onHop: (event, detail, hopOrigin) => {
+                const origin = hopOrigin ?? new URL(target).origin;
                 if (event === 'started') this.httpLedger.hopStarted(challengeId);
-                else if (event === 'responded') { this.httpLedger.hopResponded(challengeId); this.reachability.responded(challengeId, binding.sessionID); }
-                else if (detail) this.reachability.refused(challengeId, { origin: new URL(target).origin, ...detail, source: binding.sessionID,
+                else if (event === 'responded') { this.httpLedger.hopResponded(challengeId); this.reachability.responded(challengeId, binding.sessionID, hopOrigin); }
+                else if (detail) this.reachability.refused(challengeId, { origin, address: detail.address, port: detail.port, source: binding.sessionID,
                   probeTimeoutMs: this.options.challenges?.find(c => c.id === challengeId)?.reachability?.timeoutMs ?? DEFAULT_REACHABILITY_TIMEOUT_MS });
               },
-              admitHop: () => {
-                const admission = this.admitHttpHop(target);
+              admitHop: origin => {
+                const admission = this.admitHttpHop(origin ?? target);
                 if (typeof admission === 'string') this.httpLedger.hopRejected(challengeId, admission);
                 return admission;
               } });
@@ -1563,6 +1630,15 @@ export class ControlService {
             }
             result=await searchWorkspace(roots,args,published);
           }
+          else if (name === 'callback.create') {
+            result = await this.callbacks.create({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID, workDir: roots.workDir }, args, operation.controller.signal);
+          }
+          else if (name === 'callback.poll') {
+            result = await this.callbacks.poll({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID }, args, operation.controller.signal);
+          }
+          else if (name === 'callback.close') {
+            result = await this.callbacks.close({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID }, args);
+          }
           else {
             const written=await writeWorkspace(roots,args);result=written;
             if(operation.execution) this.fileSources.set(`${binding.sessionID}/${written.path}`,{sha256:written.sha256,source:{...this.source(binding,'file',call,operation.execution),path:written.path,callID:call}});
@@ -1570,7 +1646,7 @@ export class ControlService {
           if (!keep) this.settleResource(operation, 'completed');
           return result;
         } catch (error) {
-          const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused ? error.code :
+          const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused || error instanceof CallbackRefused ? error.code :
             operation.controller.signal.aborted ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'failed';
           this.settleResource(operation, reason);
           // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
@@ -1619,7 +1695,11 @@ export class ControlService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const completed = await Promise.race([
-        Promise.allSettled([this.jobs.cancelAll(sessionID), ...resources.map(r => r.done)]).then(() => true),
+        Promise.allSettled([
+          this.jobs.cancelAll(sessionID),
+          sessionID ? this.callbacks.closeSession(sessionID) : this.callbacks.closeAll(),
+          ...resources.map(r => r.done)
+        ]).then(() => true),
         new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 4000); })
       ]);
       if (!completed) for (const resource of resources) if (resource.state === 'active') this.settleResource(resource, 'cleanup_unknown');

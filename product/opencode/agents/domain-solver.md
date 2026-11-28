@@ -33,7 +33,7 @@ mode: subagent
 - Recon 或 Coordinator 的條目不能由你改；發現衝突時寫一條附證據的新條目，並在 text 中指出衝突的條目 id。
 
 ## 實驗與修正
-- 用 workspace、HTTP 與 argv 形式的 job 做實驗，以真實終態為準。一般腳本或請求錯誤在本任務內修正，不需整隊重跑。
+- 用 workspace、HTTP、受管被動 callback（`ctf_callback_create`／`poll`／`close`，僅只收不發觀察；若 `unconfigured`／`prohibited`／`return_path_unknown` 則明確交代缺口）與 argv 形式的 job 做實驗，以真實終態為準。一般腳本或請求錯誤在本任務內修正，不需整隊重跑。
 - Python 程式或解釋器中的操作失敗，準備在交回或記錄中寫成部署錯誤、環境不一致或不可解之前，先載入 `python-runtime-diagnosis` Skill，按其成立條件判斷是哪一層擋下；條件不滿足時把可能的層並列。
 - 需要看圖時用 `ctf_workspace_view`。字形容易誤讀，看到圖不等於判讀精確，需要逐字核對。
 - 私有 work 中的文件或交回中的候選文字都不算已登記的候選；必須發布後交 ref。

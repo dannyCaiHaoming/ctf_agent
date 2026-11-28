@@ -6,6 +6,64 @@ export const DEFAULT_CONTEXT: ContextSettings = { index: 'summary', workbook: tr
 /** Effective projection settings: omitted keys take the defaults. */
 export function effectiveContext(value: Partial<ContextSettings> | undefined): ContextSettings { return { ...DEFAULT_CONTEXT, ...(value ?? {}) }; }
 
+export interface CallbackDeploymentConfig {
+  policy: 'disabled' | 'prohibited' | 'allowed';
+  backend?: 'local-listener' | 'remote-http-oast';
+  bindHost?: string;
+  httpPort?: number;
+  tcpPort?: number;
+  advertiseHost?: string;
+  endpointUrl?: string;
+  tokenEnv?: string;
+  returnPath?: 'verified' | 'unknown';
+}
+
+export interface DeploymentSettings {
+  mode: 'local-docker' | 'remote-competition';
+  route?: 'public' | 'vpn';
+  sharedOriginBlocked?: boolean;
+  teamQuotaEnforced?: boolean;
+  callback?: CallbackDeploymentConfig;
+}
+
+export const DEFAULT_DEPLOYMENT: DeploymentSettings = { mode: 'local-docker', callback: { policy: 'disabled' } };
+
+const BLOCKED_PUBLIC_OAST_HOSTS = [
+  'oast.pro', 'oast.live', 'oast.site', 'oast.online', 'oast.fun', 'oast.me',
+  'interact.sh', 'interactsh.com', 'burpcollaborator.net', 'dnslog.cn', 'ceye.io',
+  'requestbin.com', 'webhook.site', 'pipedream.net'
+] as const;
+
+export function isBlockedPublicOastHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!normalized) return false;
+  return BLOCKED_PUBLIC_OAST_HOSTS.some(domain => normalized === domain || normalized.endsWith(`.${domain}`));
+}
+
+/** Effective deployment settings: omitted deployment defaults to `local-docker` with callbacks disabled. */
+export function effectiveDeployment(value: Partial<DeploymentSettings> | undefined): DeploymentSettings {
+  const mode = value?.mode ?? DEFAULT_DEPLOYMENT.mode;
+  const route = mode === 'remote-competition' ? (value?.route ?? 'public') : undefined;
+  const cb = value?.callback;
+  let callback: CallbackDeploymentConfig;
+  if (!cb || cb.policy !== 'allowed') {
+    callback = { policy: cb?.policy ?? 'disabled' };
+  } else {
+    callback = {
+      ...cb,
+      returnPath: cb.returnPath ?? 'unknown',
+      ...(cb.backend === 'local-listener' ? { bindHost: cb.bindHost ?? '127.0.0.1' } : {})
+    };
+  }
+  return {
+    mode,
+    ...(route ? { route } : {}),
+    ...(value?.sharedOriginBlocked !== undefined ? { sharedOriginBlocked: value.sharedOriginBlocked } : {}),
+    ...(value?.teamQuotaEnforced !== undefined ? { teamQuotaEnforced: value.teamQuotaEnforced } : {}),
+    callback
+  };
+}
+
 export interface ReleaseProfile {
   profileId: string;
   solverMode?: 'm1';
@@ -26,6 +84,7 @@ export interface ReleaseProfile {
     /** G §4.7: refused connections before the TCP recheck (integer ≥0, 0 turns the judgement off; absent takes 10) and the minimum span in ms between the first and latest one (positive integer; absent takes 300000). */
     targetUnreachableRefusals?: number; targetUnreachableSpanMs?: number };
   os: { platform: 'macos' | 'linux' };
+  deployment?: DeploymentSettings;
 }
 
 export async function loadReleaseProfile(path: string): Promise<ReleaseProfile> {
@@ -41,7 +100,7 @@ export async function loadReleaseProfile(path: string): Promise<ReleaseProfile> 
 function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (!value || typeof value !== 'object') throw new Error('invalid release profile');
   const profile = value as Record<string, unknown>;
-  const allowed = new Set(['profileId', 'solverMode', 'solverProfile', 'opencode', 'challenges', 'reference', 'budget', 'os', 'learning', 'context']);
+  const allowed = new Set(['profileId', 'solverMode', 'solverProfile', 'opencode', 'challenges', 'reference', 'budget', 'os', 'learning', 'context', 'deployment']);
   if (Object.keys(profile).some(key => !allowed.has(key) && key !== 'model')) throw new Error('release profile contains unknown fields');
   if (profile.model !== undefined || profile.solverMode === 'm0') throw new Error('direct-provider profiles are retired; use an OpenCode release profile');
   if (profile.opencode === undefined) throw new Error('OpenCode opencode.configPath is required');
@@ -95,5 +154,93 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
     if (typeof b !== 'number' || !Number.isSafeInteger(b) || typeof r !== 'number' || !Number.isSafeInteger(r) || r <= 0 || r >= b) {
       throw new Error('invalid recon budget: reconMaxModelCalls and reconClosureReserve require integers with 0<R<B');
     }
+  }
+  if (profile.deployment !== undefined) assertDeploymentSettings(profile.deployment);
+}
+
+const isWildcardBind = (host: string) => ['0.0.0.0', '::', '::0'].includes(host.trim().replace(/^\[|\]$/g, ''));
+
+function assertDeploymentSettings(raw: unknown): void {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid deployment');
+  const deployment = raw as Record<string, unknown>;
+  const allowedKeys = new Set(['mode', 'route', 'sharedOriginBlocked', 'teamQuotaEnforced', 'callback']);
+  for (const key of Object.keys(deployment)) {
+    if (!allowedKeys.has(key)) throw new Error(`unknown deployment field ${key}`);
+  }
+  if (deployment.mode !== 'local-docker' && deployment.mode !== 'remote-competition') {
+    throw new Error('invalid deployment.mode');
+  }
+  if (deployment.route !== undefined) {
+    if (deployment.route !== 'public' && deployment.route !== 'vpn') throw new Error('invalid deployment.route');
+    if (deployment.mode === 'local-docker') throw new Error('invalid deployment.route for local-docker');
+  }
+  if (deployment.sharedOriginBlocked !== undefined && typeof deployment.sharedOriginBlocked !== 'boolean') {
+    throw new Error('invalid deployment.sharedOriginBlocked');
+  }
+  if (deployment.teamQuotaEnforced !== undefined && typeof deployment.teamQuotaEnforced !== 'boolean') {
+    throw new Error('invalid deployment.teamQuotaEnforced');
+  }
+  if (deployment.callback !== undefined) assertCallbackConfig(deployment.callback, deployment.mode);
+}
+
+function assertCallbackConfig(raw: unknown, mode: 'local-docker' | 'remote-competition'): void {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid deployment.callback');
+  const cb = raw as Record<string, unknown>;
+  const allowedKeys = new Set(['policy', 'backend', 'bindHost', 'httpPort', 'tcpPort', 'advertiseHost', 'endpointUrl', 'tokenEnv', 'returnPath']);
+  for (const key of Object.keys(cb)) {
+    if (!allowedKeys.has(key)) throw new Error(`unknown deployment.callback field ${key}`);
+  }
+  if (cb.policy !== 'disabled' && cb.policy !== 'prohibited' && cb.policy !== 'allowed') {
+    throw new Error('invalid deployment.callback.policy');
+  }
+  const allowedOnlyKeys = ['backend', 'bindHost', 'httpPort', 'tcpPort', 'advertiseHost', 'endpointUrl', 'tokenEnv', 'returnPath'];
+  if (cb.policy !== 'allowed') {
+    for (const key of allowedOnlyKeys) {
+      if (cb[key] !== undefined) throw new Error(`invalid deployment.callback.${key} when policy is ${cb.policy}`);
+    }
+    return;
+  }
+  if (cb.backend !== 'local-listener' && cb.backend !== 'remote-http-oast') {
+    throw new Error('invalid deployment.callback.backend');
+  }
+  if (cb.returnPath !== undefined && cb.returnPath !== 'verified' && cb.returnPath !== 'unknown') {
+    throw new Error('invalid deployment.callback.returnPath');
+  }
+  if (cb.backend === 'local-listener') {
+    if (cb.endpointUrl !== undefined || cb.tokenEnv !== undefined) {
+      throw new Error('invalid deployment.callback remote fields for local-listener');
+    }
+    if (cb.bindHost !== undefined && (typeof cb.bindHost !== 'string' || !cb.bindHost.trim())) {
+      throw new Error('invalid deployment.callback.bindHost');
+    }
+    if (cb.advertiseHost !== undefined && (typeof cb.advertiseHost !== 'string' || !cb.advertiseHost.trim() || isWildcardBind(cb.advertiseHost))) {
+      throw new Error('invalid deployment.callback.advertiseHost');
+    }
+    const wildcard = typeof cb.bindHost === 'string' && isWildcardBind(cb.bindHost);
+    if ((wildcard || mode === 'remote-competition') && (typeof cb.advertiseHost !== 'string' || !cb.advertiseHost.trim())) {
+      throw new Error('invalid deployment.callback.advertiseHost: explicit non-wildcard advertiseHost is required');
+    }
+    for (const key of ['httpPort', 'tcpPort'] as const) {
+      const p = cb[key];
+      if (p !== undefined && (typeof p !== 'number' || !Number.isSafeInteger(p) || p < 0 || p > 65535)) {
+        throw new Error(`invalid deployment.callback.${key}`);
+      }
+    }
+    return;
+  }
+  for (const key of ['bindHost', 'httpPort', 'tcpPort', 'advertiseHost'] as const) {
+    if (cb[key] !== undefined) throw new Error(`invalid deployment.callback.${key} for remote-http-oast`);
+  }
+  if (typeof cb.endpointUrl !== 'string' || !cb.endpointUrl) throw new Error('invalid deployment.callback.endpointUrl');
+  let url: URL;
+  try { url = new URL(cb.endpointUrl); } catch { throw new Error('invalid deployment.callback.endpointUrl'); }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password || !url.hostname) {
+    throw new Error('invalid deployment.callback.endpointUrl');
+  }
+  if (isBlockedPublicOastHost(url.hostname)) {
+    throw new Error('invalid deployment.callback.endpointUrl: third-party public OAST services are blocked');
+  }
+  if (cb.tokenEnv !== undefined && (typeof cb.tokenEnv !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(cb.tokenEnv))) {
+    throw new Error('invalid deployment.callback.tokenEnv');
   }
 }

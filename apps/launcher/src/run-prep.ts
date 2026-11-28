@@ -49,6 +49,8 @@ async function collect(challenge: Challenge, secrets: string[]): Promise<Pinned[
 /** What the control service needs to serve the intake tools: the pinned facts of one challenge, no host paths except `materialsDir`. */
 export interface PreparedChallenge {
   id: string; title: string | null; target: Challenge['target'] | null; reachability: Reachability | null;
+  extraTargets?: Challenge['extraTargets'];
+  extraReachability?: Reachability[];
   materials: Array<{ name: string; sha256: string; bytes: number }>;
   /** Host-side only; never returned to a model. */
   materialsDir: string;
@@ -61,18 +63,32 @@ export async function prepareRun(input: { challengesPath: string | undefined; wo
   for (const challenge of list.challenges) pinned.set(challenge.id, await collect(challenge, input.secrets));
 
   const reachability = new Map<string, Reachability>();
+  const extraReachability = new Map<string, Reachability[]>();
   await Promise.all(list.challenges.filter(c => c.target).map(async c => {
     reachability.set(c.id, await checkReachable(c.target!.host, c.target!.port, list.reachabilityTimeoutMs));
+    if (c.extraTargets?.length) {
+      extraReachability.set(c.id, await Promise.all(c.extraTargets.map(extra => checkReachable(extra.host, extra.port, list.reachabilityTimeoutMs))));
+    }
   }));
   const record = (c: Challenge) => ({
     id: c.id, ...(c.title ? { title: c.title } : {}),
     target: c.target ?? null, reachability: reachability.get(c.id) ?? null,
+    ...(c.extraTargets?.length ? { extraTargets: c.extraTargets, extraReachability: extraReachability.get(c.id) ?? [] } : {}),
     materials: (pinned.get(c.id) ?? []).map(({ name, source, sha256, bytes }) => ({ name, source: source ?? 'inline statement', sha256, bytes }))
   });
-  const unreachable = list.challenges.filter(c => reachability.get(c.id)?.reachable === false);
+  const unreachable = list.challenges.filter(c =>
+    reachability.get(c.id)?.reachable === false ||
+    (extraReachability.get(c.id) ?? []).some(r => !r.reachable)
+  );
   if (unreachable.length) {
     await writeFile(join(input.evidence, 'challenges.json'), JSON.stringify({ rejected: true, challengeList: list.path, challenges: list.challenges.map(record) }, null, 2), { flag: 'wx' });
-    throw new Blocked(`challenge target unreachable: ${unreachable.map(c => `${c.id} (${reachability.get(c.id)!.error})`).join(', ')}`);
+    const details = unreachable.map(c => {
+      const primary = reachability.get(c.id);
+      if (primary && !primary.reachable) return `${c.id} (${primary.error})`;
+      const bad = (extraReachability.get(c.id) ?? []).find(r => !r.reachable);
+      return `${c.id} (${bad?.error ?? 'unreachable'})`;
+    });
+    throw new Blocked(`challenge target unreachable: ${details.join(', ')}`);
   }
 
   for (const challenge of list.challenges) {
@@ -86,5 +102,6 @@ export async function prepareRun(input: { challengesPath: string | undefined; wo
   }
   await writeFile(join(input.evidence, 'challenges.json'), JSON.stringify({ rejected: false, challengeList: list.path, challenges: list.challenges.map(record) }, null, 2), { flag: 'wx' });
   return list.challenges.map(c => ({ id: c.id, title: c.title ?? null, target: c.target ?? null, reachability: reachability.get(c.id) ?? null,
+    ...(c.extraTargets?.length ? { extraTargets: c.extraTargets, extraReachability: extraReachability.get(c.id) ?? [] } : {}),
     materials: pinned.get(c.id)!.map(({ name, sha256, bytes }) => ({ name, sha256, bytes })), materialsDir: join(input.workspace, c.id, 'materials') }));
 }

@@ -4,6 +4,7 @@ import { filePage } from './file-page.js';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, sep } from 'node:path';
 import type { PreparedChallenge } from './run-prep.js';
+import type { CallbackAvailability } from './callback-tools.js';
 
 export const INTAKE_TOOLS = ['challenge.list', 'challenge.read'];
 /** Bytes of text per page; well below the 262144-byte `tool_output.max_bytes` of product/opencode/opencode.json. */
@@ -12,12 +13,23 @@ export const PAGE_BYTES = 32768;
 /** Thrown for any refusal; the control service turns `code` into a fixed denial message. */
 export class IntakeRefused extends Error { constructor(readonly code: string) { super(code); } }
 
-export function listChallenges(challenges: PreparedChallenge[], completion?: (challenge:PreparedChallenge)=>unknown) {
+function formatTarget(target: NonNullable<PreparedChallenge['target']>) {
+  return target.protocol === 'tcp'
+    ? { protocol: 'tcp', host: target.host, port: target.port }
+    : { protocol: target.protocol, url: target.url, ...(target.tls ? { tls: target.tls } : {}) };
+}
+
+export function listChallenges(
+  challenges: PreparedChallenge[],
+  completion?: (challenge: PreparedChallenge) => unknown,
+  environment?: { deployment: { mode: 'local-docker' | 'remote-competition'; route?: 'public' | 'vpn' }; callback: CallbackAvailability }
+) {
   return {
+    ...(environment ? { deployment: environment.deployment, callback: environment.callback } : {}),
     challenges: challenges.map(c => ({
-      id: c.id, title: c.title,...(completion?{completion:completion(c)}:{}),
-      target: c.target ? (c.target.protocol === 'tcp' ? { protocol: 'tcp', host: c.target.host, port: c.target.port } : { protocol: c.target.protocol, url: c.target.url })
-        : '無網路目標',
+      id: c.id, title: c.title, ...(completion ? { completion: completion(c) } : {}),
+      target: c.target ? formatTarget(c.target) : '無網路目標',
+      ...(c.extraTargets?.length ? { extraTargets: c.extraTargets.map(formatTarget) } : {}),
       reachabilityCheckedAt: c.reachability?.checkedAt ?? null,
       materials: c.materials
     }))

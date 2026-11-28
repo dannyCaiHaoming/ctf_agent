@@ -39,6 +39,7 @@ mode: subagent
 - 工作簿中仍有未回答的問題或未檢驗的假設，卻準備轉向與之無關的深挖時，先交回。
 - 上下文 `budget` 中的 `remaining_min`（本題剩餘分鐘）、`turn_elapsed_min`（本回合已用分鐘）、`turn_model_calls`（本回合模型調用數）是宿主提供的事實，用來判斷是否交回；宿主不會因這些值強制停止。
 - 方法細節按需載入 `recon-investigation` Skill。
+- 若本題需無回顯確認，先檢查 Intake 交付的 `callback` 可用狀態；未配置或受阻時保留為環境缺口，不自行開埠或重試猜測回連。
 
 ## 交回原因
 停止實驗並交回 Coordinator 時，說明屬於哪一種：

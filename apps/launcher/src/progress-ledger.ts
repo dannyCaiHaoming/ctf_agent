@@ -110,6 +110,9 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
     }
     case 'job.read': summary = { job: safeString(args.job, redactions), stream: safeString(args.stream, redactions), cursorPresent: args.cursor !== undefined }; break;
     case 'job.cancel': summary = { job: safeString(args.job, redactions) }; break;
+    case 'callback.create': summary = { protocol: safeString(args.protocol, redactions) ?? 'http', labelPresent: typeof args.label === 'string' && args.label.trim().length > 0 }; break;
+    case 'callback.poll': summary = { channel: safeString(args.channel, redactions), cursorPresent: args.cursor !== undefined, limit: typeof args.limit === 'number' ? args.limit : null, waitMs: typeof args.wait_ms === 'number' ? args.wait_ms : 0 }; break;
+    case 'callback.close': summary = { channel: safeString(args.channel, redactions) }; break;
     case 'artifact.publish': summary = { source: safeString(args.source, redactions), path: safeString(args.path, redactions) ?? null,
       job: safeString(args.job, redactions) ?? null, stream: safeString(args.stream, redactions) ?? null, resource: safeString(args.resource, redactions) ?? null }; break;
     case 'artifact.read': summary = { ref: safeString(args.ref, redactions), cursorPresent: args.cursor !== undefined }; break;

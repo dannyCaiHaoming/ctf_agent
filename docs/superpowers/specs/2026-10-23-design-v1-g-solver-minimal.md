@@ -1,6 +1,6 @@
 # design v1 G 最小版詳細 design：解題角色的工作區、HTTP／作業與題目綁定
 
-**狀態（2026-11-28）：進行中。核心工具接線、run 前依賴預取、`http.request` 耗時與共用上限及傳輸錯誤分類已落地並通過無模型驗收；雙模式遠端接入與最小「只收不發」被動回連方向已定（§4.2、§5.5），尚未實作或驗收，隔離部署、資源總量與 D／E 接口仍有未定項（§10）。**
+**狀態（2026-11-28）：進行中。核心工具接線、run 前依賴預取、`http.request` 耗時與共用上限、傳輸錯誤分類（含 TLS 校驗失敗）、雙模式遠端多入口／顯式 TLS scope，以及檔位 1 只收不發被動回連工具（`callback.*`）已落地並通過無模型確定性驗收（§9）；真實遠端／VPN 連通性、真實模型行為與隔離部署／資源總量／D 接口仍未驗證或待定（§10）。**
 
 本文是[核心設計 v1](2026-10-22-ctf-agent-design-v1.md) 第 2 節 G 的詳細子文件，定義解題角色的題目綁定、工作區、HTTP 與腳本執行能力，細節以本文為準。已選做法寫在正文，驗證條件集中在第 9 節。workspace 路徑用法的改善見 [run 復盤與路徑可發現性](2026-10-24-design-v1-g-run-review-and-path-affordance.md)。本文不構成執行或真實模型調用授權。
 
@@ -160,10 +160,10 @@
 
 ### 4.2 scope 核實
 
-- **origin 規則：** 題目 `target` 為 `http` 或 `https` 時，單入口題目維持單一授權 origin（scheme、host 小寫與規範化 port 完全相同）；遠端多埠或同 IP 不同虛擬主機題目須由可信接題資料逐一明列並各自授權，不因同 IP 或接上 VPN 自動擴大範圍。`target` 為 `tcp` 或無目標時，`http.request` 直接拒絕；離線題與 TCP 題不得經此工具訪問。
+- **origin 與虛擬主機規則：** 題目 `target` 為 `http` 或 `https` 時，單入口題目維持單一授權 origin（scheme、host 小寫與規範化 port 完全相同）；遠端多埠或同 IP 不同虛擬主機題目須由可信接題資料的 `extraTargets` 逐一明列並各自授權，不因同 IP 或接上 VPN 自動擴大範圍。`remote-competition` 模式下若模型自訂 `Host` 標頭，亦須符合任一已授權入口之主機／authority（`local-docker` 維持相容舊有單入口 `Host` 自訂契約）。`target` 與 `extraTargets` 僅含 `tcp` 或無目標時，`http.request` 直接拒絕。
 - **每一跳：** 重定向的 `Location` 解析後同樣比對授權 origin 清單，越界即停止並回報 `redirectChain` 中的越界位置，不發出該跳請求。
 - **連線位址：** 核實時解析的位址必須與實際連線位址一致（防止 DNS 重綁定）；目標 host 是 IP 字面量時直接使用。
-- **TLS：** 遠端公網入口預設正常校驗 TLS 憑證；本地或自簽／私有 CA 靶場僅在部署配置針對該授權入口顯式放寬時接受，其他 origin 不存在此例外（單一授權入口放寬已於第 9 節 G-V4 驗證；多入口清單與按入口顯式 TLS 配置已定方向、尚未實作）。
+- **TLS：** `remote-competition` 模式預設正常校驗 TLS 憑證，只有該 `https` 入口顯式配置 `tls: "insecure"` 時放寬；`local-docker` 模式維持對授權入口接受自簽憑證（除非顯式設 `tls: "strict"`）。其他 origin 不存在例外；單一入口、多入口與雙模式 TLS 切換均已實作並通過無模型確定性驗證（§9）。
 - **代理：** 忽略環境中的代理設定，避免請求經未核實的路徑出去。
 - **憑據：** 工具不注入任何平台或 provider 憑據；`Authorization` 只能來自模型自己提供的頭。
 
@@ -209,7 +209,7 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 
 **共用上限已實施（對單筆 `http.request` 生效，只收緊、不擴充）：** 每個目標 origin 一個令牌桶（持續速率、突發量），另有每 run 的送出跳數總額，跨題共用；每一跳在建立請求前准入，重定向的每一跳各算一次。超出時立即拒絕、不排隊、不自動重送，該跳不送出、不消耗額度；回給模型的拒絕是固定句（`http rate`、`http run total`）。總額已用完時，新呼叫在登記前就拒絕。初值為持續 20 跳／秒、突發 50、每 run 5000 跳，可由 profile 的 `budget.httpRatePerSecond`、`httpBurst`、`maxHttpHops` 調整。現有單筆用量（每 run 數十次、最密 5 分鐘約 40 次）遠低於這組值，不影響一般解題；值本身只是初值，未依目標服務的承受能力校準。帳本與限額都只在記憶體中，重啟不保留（§5.6）。
 
-**仍有的限制：** `Host` 依 §4.1 允許自訂，現行實作的 origin 核實只到單一 URL 層，尚未落地 §4.2 的多入口虛擬主機授權清單；在線賽事若採跨題或跨 run 的隊伍硬配額，現行記憶體帳本無法承接跨重啟餘額，無法強制時須於接入階段明示受阻。
+**仍有的限制：** `Host` 在 `local-docker` 下依 §4.1 允許自訂，在 `remote-competition` 下限於已授權入口清單；在線賽事若採跨題或跨 run 的隊伍硬配額，現行記憶體帳本無法承接跨重啟餘額，無法強制時由 `teamQuotaEnforced: false` 或 `sharedOriginBlocked: true` 於啟動前明示受阻並拒絕啟動。
 
 **待用戶決定：** 速率與總量初值是否依具體目標服務或賽事規則校準。
 
@@ -227,10 +227,11 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 | `connection reset` | `ECONNRESET`、`EPIPE` | 否 |
 | `dns failure` | `ENOTFOUND`、`EAI_AGAIN` | 否 |
 | `host unreachable` | `EHOSTUNREACH`、`ENETUNREACH` | 否（待定，見下） |
+| `tls verification failed` | Node TLS 憑證校驗碼（`DEPTH_ZERO_SELF_SIGNED_CERT`、`ERR_TLS_CERT_ALTNAME_INVALID` 等） | 否 |
 
 收到任何 HTTP 回應（含 5xx）照舊算完成，`timeout` 照舊；兩者語義都不變。
 
-**判定規則。** 只計題目 target origin、每跳一次，跨會話合計。收到任何 HTTP 回應即歸零；`timeout` 與其他錯誤既不計數也不歸零。拒絕次數達門檻、且第一次到最近一次至少相隔設定時長時，host 用 E 啟動前的同一個 TCP 可達性檢查（[E design §3](2026-10-23-design-v1-e-intake-minimal.md#3-run-準備) 第 6 步）連一次最近那次拒絕實際使用的地址與端口。連不上就成立事實；連得上則計數歸零，不成立事實。同一時間只有一個複核；複核期間收到回應，該次複核結果作廢。§4.2 已把請求限在 target origin，所以這裡的拒絕只說明該端口不在監聽。
+**判定規則。** 依 `(challengeId, origin)` 分別計數（跨會話合計，每跳一次），避免多入口題目某一入口正常回應掩蓋另一入口拒絕連線，或單入口異常波及其他入口。收到該 origin 任何 HTTP 回應即歸零；`timeout`、TLS 校驗失敗與其他錯誤既不計數也不歸零。拒絕次數達門檻、且第一次到最近一次至少相隔設定時長時，host 用 E 啟動前的同一個 TCP 可達性檢查（[E design §3](2026-10-23-design-v1-e-intake-minimal.md#3-run-準備) 第 6 步）連一次最近那次拒絕實際使用的地址與端口。連不上就成立事實；連得上則計數歸零，不成立事實。同一時間只有一個複核；複核期間收到回應，該次複核結果作廢。§4.2 已把請求限在授權 origin，所以這裡的拒絕只說明該端口不在監聽。
 
 **事實與呈現。** 事實記為 `{kind:"target.unreachable", origin, firstSeenAt, count, confirmedAt}`：成立與解除各寫一筆審計 `target.unreachable`（`state` 為 established／cleared），run 的 `state/run.json` 以 `targetUnreachable` 記每題最後一次事實與是否仍成立，並作為工作簿的 host 事實呈現（[團隊決策 §6.1](2026-11-07-design-v1-team-decision-context.md#61-題目工作簿第一片)）。
 
@@ -339,13 +340,13 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 
 測試由可信初始化側配置 NET_ADMIN 規則，作業非 root、capability 為零且無 socket；產品尚無相應建立／回收接線。此候選須與第 5.4 節一起定部署責任。動態 scope 更新、既有連線撤銷、瀏覽器及經授權目標轉送均未驗；不能宣稱完整作業 scope 通過。條件與反例見第 9 節。
 
-**雙模式遠端接入與受管被動回連（2026-11-28 用戶定案，尚未實作或驗收）：** 採**檔位 1——遠端 HTTP(S) 接入＋最小「只收不發」被動回連介面**，維持 `job --network none` 與單筆受管 `http.request`，不將 job 接入題目 bridge 或比賽 VPN。
+**雙模式遠端接入與受管被動回連（2026-11-28 已落地契約並通過無模型合成驗收）：** 採**檔位 1——遠端 HTTP(S) 接入＋最小「只收不發」被動回連介面**，維持 `job --network none` 與單筆受管 `http.request`，不將 job 接入題目 bridge 或比賽 VPN。
 
 - **已排除與延後方向：** 排除互動反彈 shell 監聽器與主動協議服務端（JNDI／LDAP／RMI、惡意 MySQL 等，檔位 3），排除放開 job 容器連網（檔位 4）。允許模型註冊固定靜態回應或 302 跳轉的能力（檔位 2）本階段不納入介面，後續遇到具體題型需求時再依[工具環境調研第四輪與雙場景複核](../analysis/2026-11-21-job-tool-environment-survey.md#本地靶場與在線比賽的複核)重新評估。
-- **雙環境 profile 與可插拔後端：** 以 `local-docker` 與 `remote-competition`（附加公網或指定 VPN 路由）區分題目管理權，支援本地靶場、在線賽事及後續外部在線靶場接入。模型側只使用固定薄工具介面（`callback.create`／`callback.poll`／`callback.close`，未實作）；底層接收後端由可信部署端配置——本地由宿主或隔離接收端監聽題目 bridge 可達介面，在線僅在賽事規則允許時對接主辦方設施或使用者自備 VPS／私有接收端，預設關閉，不自動連向第三方公網 OAST（如 `oast.pro`）。
-- **三條件分離與明確降級：** 參賽者可連目標、賽規允許外部回連、目標具回程路由三者各自獨立。交接與工具狀態須區分並明示「未配置」「賽規禁止」「回程未知」或「已觀察事件」；未配置接收端時普通 `http.request` 照常運作，依賴回連的路線明示受阻。
-- **安全與判定邊界：** 控制服務與 OpenCode RPC 維持僅綁定 loopback，正式部署接收端須與控制服務隔離且無特權／無憑據。接收端強制 run／challenge／session 生命週期綁定、連線並發與超時、單事件與總事件位元組上限，回傳內容標記為不可信觀察並執行秘密脫敏。單次被動回連僅作觀測證據，不替代獨立驗證或可信裁判的 `solved` 判定。
-- **待實作與驗收前提：** 正式接入在線 profile 須使用已驗證隔離的 runner（§5.4）；遇到共用平台入口無法區分管理操作、或無法承接隊伍硬配額時明示受阻。實作前另補精確工具 schema 與雙 profile 無模型合成驗收（正常入口、同 IP 未授權虛擬主機、越界重定向、額度耗盡、離線 job 與未配置降級）；特定公網或 VPN 部署的實際連通性須另以該環境驗證。
+- **雙環境 profile、啟動護欄與可插拔後端：** 在 release profile 新增可選 `deployment`（預設 `local-docker` 且 `callback.policy: "disabled"`），以 `local-docker` 與 `remote-competition`（`route: "public" | "vpn"`）區分部署環境。啟動器於 OpenCode 啟動前強制檢查：`remote-competition` 須啟用 `--tool-image` 隔離執行環境；若配置標明 `sharedOriginBlocked: true` 或 `teamQuotaEnforced: false` 則拒絕啟動並寫入 `run-prep-rejection.json`。模型側僅見固定薄介面 `callback.create`（`protocol: http|tcp`、`label`）、`callback.poll`（`channel`、`cursor`、`limit ≤ 50`、`wait_ms ≤ 10000`）與 `callback.close`（`channel`），無任何自訂回應或重導向參數。底層依 `callback.backend` 切換：`local-listener`（本地只收不發 HTTP 固定空 200／未知路徑 404 與 TCP 零寫回監聽，萬用位址綁定或遠端模式須顯式填寫非萬用 `advertiseHost`）或 `remote-http-oast`（對接自備 HTTP OAST 端點，寫死封鎖 `oast.pro`／`interact.sh`／`burpcollaborator.net`／`webhook.site` 等第三方公網 OAST；Token 僅經 `tokenEnv` 在宿主解析並進脫敏表，不進模型或證據）。
+- **三條件分離與明確降級：** 參賽者可連目標、賽規允許外部回連、目標具回程路由三者各自獨立。`challenge.list` 與 `callback.poll` 明確呈現 `unconfigured`／`prohibited`／`available` 及 `observationState`（`event_observed`／`return_path_unknown`／`no_events_yet`）；`disabled`／`prohibited` 時拒絕 `callback.create` 而普通 `http.request` 照常運作。
+- **安全上限、工作區落盤與清理：** 限制每會話 4、每題 8、每 run 16 條通道，每通道 50 事件與 512 KiB 總量，單事件 64 KiB 截斷、並發連線 16、單連線 5 秒超時；宿主 secrets 自 `path`／`headers`／`preview`／`work/callbacks/<channel>/<id>.bin`／證據與進度記錄脫敏；事件載體附 `untrusted: true` 與警語，寫入會話 `work/callbacks/` 可經 `workspace.read` 續讀及 `artifact.publish` 固定，但不替代獨立驗證或可信裁判的 `solved` 判定；會話撤銷、Recon 額度收束（只停 `callback.create`，保留 `poll`/`close`）與 `stopAll()`／run 結束關閉通道並寫入 `evidence/callbacks.json`。
+- **尚未驗證項：** 真實遠端公網或 VPN 賽事連通性與回程、真實 `remote-http-oast` 服務對接、產品控制容器獨立 sidecar runner 部署（§5.4）及真實模型使用行為均尚未驗證。
 
 ### 5.6 限制與計量
 
@@ -374,7 +375,7 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 | 角色 | 本文新增 | 不授予 |
 | --- | --- | --- |
 | `coordinator` | `challenge.assign`、`challenge.unassign`、受管 `task.stop`；原生早期引用與完成交付（依 §7.2.2；未新增通用進度工具） | 任意私有工作區讀取、HTTP、作業 |
-| `recon` | `workspace.*`（讀三根，寫 `work/`）、`http.request`、`job.*` | 寫 `materials/`、`published/` |
+| `recon` | `workspace.*`（讀三根，寫 `work/`）、`http.request`、`callback.create／poll／close`、`job.*` | 寫 `materials/`、`published/` |
 | `domain-solver` | 同 `recon` | 同 `recon` |
 | `engineer` | `workspace.*`、`job.*`（作業的網路未受限，見第 5.5 節） | `http.request`（H：默認無目標網路） |
 | `verifier` | `workspace.list`、`workspace.read`、`workspace.search`、`workspace.write`（僅 `work/`）、`job.*`（本地重算用途；隔離尚未成立） | `http.request`；`published/` 之外的他會話工作區。安全重放的 HTTP 能力待 D 的驗證模式決定 |
@@ -455,7 +456,7 @@ job RPC 按 min(timeout_ms + 4000ms, 綁定剩餘時間) + 5000ms 核准；60900
 
 ### 7.4 插件清單
 
-產品插件註冊本設計的 challenge.assign／unassign、workspace 四工具、http.request、job.run／read／cancel，launcher 傳入工具清單並按第 6 節設角色權限。模型可見性與 C 執行核准兩層都保留。受管 task.stop 與原生 background 映射已在隔離原型註冊並驗證（§7.2.2）；主線已接入，未新增通用進度工具。
+產品插件註冊本設計的 challenge.assign／unassign、workspace 工具、http.request、callback.create／poll／close、job.run／read／cancel，launcher 傳入工具清單並按第 6 節設角色權限。模型可見性與 C 執行核准兩層都保留。受管 task.stop 與原生 background 映射已在隔離原型註冊並驗證（§7.2.2）；主線已接入，未新增通用進度工具。
 
 移除已退場的 workspace.patch、workspace.unpack、observation.read、hypothesis.propose／conclude。candidate.register 屬 D，G 不註冊。接線經獨立工作區驗證及主 session 複核後，已接入主線。
 
@@ -466,7 +467,7 @@ job RPC 按 min(timeout_ms + 4000ms, 綁定剩餘時間) + 5000ms 核准；60900
 | 責任 | 實作位置 | 目前狀態 |
 | --- | --- | --- |
 | 題目宣告、綁定、資源登記、配額與停止 | apps/launcher/src/control-service.ts | 既有接線與異步 pending／聯合契約已在隔離原型驗證，已接入主區 |
-| 三根文件、HTTP、受管作業 | apps/launcher/src/workspace-tools.ts、http-tools.ts、job-tools.ts | 原型與產品入口已驗證；隔離及缺口不能由此推定成立 |
+| 三根文件、HTTP、被動回連、受管作業 | apps/launcher/src/workspace-tools.ts、http-tools.ts、callback-tools.ts、job-tools.ts | 原型、雙模式 HTTP 與只收不發 callback 契約已通過無模型驗證；隔離及未驗遠端連通性不能由此推定成立 |
 | RPC 信號與等待、工具參數及角色可見性 | control-rpc.ts、apps/opencode-plugin、launch.ts、product/opencode/opencode.json | 模型新參數、原生背景交付與 idle 收束已在隔離原型驗證，已接入主區 |
 | E/G 共用讀取實作 | intake-tools.ts、workspace-tools.ts 與 file-page.ts | c323 已共用 UTF-8 分頁／cursor／binary 判定；路徑授權仍由各適配器負責，同材料 parity 回歸通過；已接入主區 |
 | 產物發布、候選、獨立驗證與 oracle | D 的責任 | 本文不接線，不作 G 通過條件 |
@@ -505,6 +506,8 @@ job RPC 按 min(timeout_ms + 4000ms, 綁定剩餘時間) + 5000ms 核准；60900
 **影響設計的失敗均保留：** 跨輪宣告被提前清理、共同根接口不符真實佈局、DNS 超時後仍連線、落盤／目錄準備阻塞收尾、先 spawn 再開輸出文件導致未登記進程，以及首次准入前未建目錄。各報告保留修正前後的證據和測試 fixture 失敗；舊 V3–V5 完整報告未找到，不補造。舊敘述及詳細執行記錄保存在整理前快照，不作當前設計規則。
 
 **已並入擴充（2026-11-27，無模型驗證）：** `tests/manual/candidate-baseline.py` 新增 `--supply-gap-challenges`（僅用於報表計算分母與並列 `overall_solve_rate` / `actionable_solved`，已通過 `--self-test`）；[job-tools.ts](../../../apps/launcher/src/job-tools.ts) 與 [launch.ts](../../../apps/launcher/src/launch.ts) 為工具容器加入僅限容器的白名單變數 `CTF_DEPS=/opt/ctf-deps`（已覆蓋契約測試與手動容器檢查，宿主模式不轉發）。
+
+**雙模式遠端接入與檔位 1 被動回連無模型驗證（2026-11-28）：** 全套通過 `npm run typecheck`、`npm run build`、`npm run test:deterministic`（60 檔／930 項）及 `npm test`（71 檔／972 項）。新增 `tests/contract/dual-mode-callback.test.ts`（10 項）與更新 `tests/contract/opencode-config.test.ts`（2 項），以本地迴環測試服務與模擬 OpenCode bridge 覆蓋：`deployment` 與 `callback` schema 驗證（含阻擋第三方公網 OAST 與非萬用 `advertiseHost` 約束）、`extraTargets` 多入口與可達性拒登、`remote-competition` 啟動護欄（缺 `--tool-image`／`sharedOriginBlocked`／`teamQuotaEnforced`／缺 `tokenEnv`）、同 IP 未授權虛擬主機與 `Host` 標頭拒絕、跨授權入口與越界重導向、按入口顯式 TLS 與預設嚴格校驗、TLS 錯誤與多入口 `target.unreachable` 分離、`disabled`/`prohibited` 降級、本地只收不發 HTTP（空 200／404）／TCP（零寫回）事件上限與脫敏、`wait_ms` 喚醒、`work/callbacks/` 讀取與發布、Recon closure／跨會話／非授權角色拒絕、以及本地 stub `remote-http-oast` Bearer 頭傳遞與秘密不外洩。此批屬確定性契約驗收，不證明真實遠端／VPN 賽事連通性、真實外部 OAST 部署或真實模型遵循度。
 
 ### 9.1 G 已定接入的實作與主 session 核對（2026-10-24）
 
@@ -555,7 +558,7 @@ job RPC 按 min(timeout_ms + 4000ms, 綁定剩餘時間) + 5000ms 核准；60900
 | 延後項 | 本輪不展開的工作 | 保留的條件與限制 |
 | --- | --- | --- |
 | OS 隔離部署（§5.4） | 容器建立／回收者、宿主最小權限部署接口、外部執行服務、多部署及 rootless 相容方案（候選方向與待決見 §5.4，等產品控制容器建置時實施） | 原型機制與同 uid 失敗證據保留；不聲稱產品隔離完成，不將控制憑據或 Docker socket 交給求解程序 |
-| 通用作業網路部署（§5.5） | 全協議出口、代理架構、DNS 合法換址、動態 scope 與既有連線撤銷；批次與腳本化請求見 §4.6；雙模式遠端接入與最小「只收不發」被動回連（檔位 1）已定案待實作 | 已有受管 HTTP scope 保留；腳本直連限制與遠端多入口／顯式 TLS／被動回連皆未實作，不把 HTTP 工具檢查說成所有出口均受控 |
+| 通用作業網路部署（§5.5） | 全協議出口、代理架構、DNS 合法換址、動態 scope 與既有連線撤銷；批次與腳本化請求見 §4.6；真實遠端／VPN 與外部 OAST 環境實測（雙模式遠端接入與檔位 1 被動回連契約及本地後端已實作並通過無模型驗收） | 已有受管 HTTP 與被動回連邊界保留；腳本直連隔離（§5.4）、遠端／VPN 實測連通性與模型行為仍未完成，不把單一工具檢查說成所有出口均受控 |
 | 持久容量與完整資源計量（§3.3、§5.6） | 持久卷硬配額、累積寫入及 CPU 時間帳本、HTTP 帳本與上限的持久化（目前僅在記憶體）及上限數值校準、其他數值校準與發布環境完善 | 保留已有 timeout、輸出／單次大小、並發、取消、unknown 保額及當次預算記錄；128 MiB 總量與固定 PATH 未完成的結論不變 |
 | 跨重啟恢復 | 工作區／帳本自動恢復、存活作業接管與自動重跑 | 中斷後保存已知用量及 unknown，不重建服務清空額度，不假定舊作業已停止 |
 | 展示及通用調度 | 完整進度 UI、頻繁進度通知、通用排程或新增監工 Agent | 沿用已選自動交付與必要控制機會，不增加模型輪詢 |

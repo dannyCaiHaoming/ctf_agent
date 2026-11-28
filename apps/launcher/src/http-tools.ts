@@ -32,7 +32,15 @@ const TRANSPORT_CODES: Record<string, string> = {
   ECONNREFUSED: 'connection refused',
   ECONNRESET: 'connection reset', EPIPE: 'connection reset',
   ENOTFOUND: 'dns failure', EAI_AGAIN: 'dns failure',
-  EHOSTUNREACH: 'host unreachable', ENETUNREACH: 'host unreachable'
+  EHOSTUNREACH: 'host unreachable', ENETUNREACH: 'host unreachable',
+  DEPTH_ZERO_SELF_SIGNED_CERT: 'tls verification failed',
+  SELF_SIGNED_CERT_IN_CHAIN: 'tls verification failed',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'tls verification failed',
+  CERT_HAS_EXPIRED: 'tls verification failed',
+  CERT_NOT_YET_VALID: 'tls verification failed',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'tls verification failed',
+  UNABLE_TO_GET_ISSUER_CERT: 'tls verification failed',
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: 'tls verification failed'
 };
 
 function transportCode(error: unknown): string {
@@ -83,9 +91,21 @@ export class CookieJar {
   }
 }
 
+export interface AuthorizedHttpEntry {
+  url: string;
+  /** Explicit per-origin TLS override. Omitted defaults to `!defaultTlsStrict`. */
+  allowInsecureTls?: boolean;
+}
+
 export interface HttpToolOptions {
   /** The bound challenge's authorized origin (`http` or `https` URL). */
   target: string;
+  /** Additional authorized HTTP(S) origins (or explicit per-origin TLS overrides for `target` and extras). */
+  authorizedTargets?: readonly AuthorizedHttpEntry[];
+  /** When true (e.g. `remote-competition`), HTTPS defaults to strict certificate validation unless overridden per entry. */
+  defaultTlsStrict?: boolean;
+  /** When true (e.g. `remote-competition`), explicit `Host` headers must match an authorized entry's authority/hostname. */
+  enforceHostHeaderScope?: boolean;
   jar: CookieJar;
   /** Host-known secrets only; model arguments cannot set this list. */
   redactions?: readonly string[];
@@ -109,14 +129,43 @@ export interface HttpOperation {
   readonly deadline: number;
   capture?: (bytes: Buffer, complete: boolean, http: HttpResponseFacts) => void;
   /** Host accounting (G §5.6): an in-scope hop's request was created, its full response was read, or the connection
-   * was refused (G §4.7; `detail` is the address and port that hop actually connected to). */
-  onHop?: (event: 'started' | 'responded' | 'refused', detail?: { address: string; port: number }) => void;
+   * was refused (G §4.7; `detail` is the address and port that hop actually connected to, `origin` is its target origin). */
+  onHop?: (event: 'started' | 'responded' | 'refused', detail?: { address: string; port: number }, origin?: string) => void;
   /** Reserves a hop just before request creation. Returns a refusal code or a callback to undo an unused reservation. */
-  admitHop?: () => string | (() => void);
+  admitHop?: (origin?: string) => string | (() => void);
+}
+
+interface AuthorizedOrigin {
+  url: URL;
+  origin: string;
+  port: number;
+  allowInsecureTls: boolean;
 }
 
 export function createHttpTools(options: HttpToolOptions) {
-  const target = parseTarget(options.target);
+  const defaultAllowInsecure = !(options.defaultTlsStrict ?? false);
+  const authorizedByOrigin = new Map<string, AuthorizedOrigin>();
+  const registerEntry = (entry: AuthorizedHttpEntry) => {
+    const parsed = parseTarget(entry.url);
+    const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+    authorizedByOrigin.set(parsed.origin, {
+      url: parsed,
+      origin: parsed.origin,
+      port,
+      allowInsecureTls: entry.allowInsecureTls ?? defaultAllowInsecure
+    });
+  };
+  for (const entry of options.authorizedTargets ?? []) registerEntry(entry);
+  const primary = parseTarget(options.target);
+  if (!authorizedByOrigin.has(primary.origin)) registerEntry({ url: options.target });
+
+  const allowedHostValues = new Set<string>();
+  for (const entry of authorizedByOrigin.values()) {
+    allowedHostValues.add(entry.url.host.toLowerCase());
+    allowedHostValues.add(`${entry.url.hostname.toLowerCase()}:${entry.port}`);
+    allowedHostValues.add(entry.url.hostname.toLowerCase());
+  }
+
   const resolve = options.resolve ?? resolveAll;
   let sequence = 0;
 
@@ -127,7 +176,7 @@ export function createHttpTools(options: HttpToolOptions) {
     const deadline = Math.min(Date.now() + timeoutMs, operation.deadline);
     let reason: HttpRefused | undefined;
     /** The hop whose request exists and has no response yet; only its transport error can be a refused connection. */
-    let attempt: { address: string; port: number } | undefined;
+    let attempt: { address: string; port: number; origin: string } | undefined;
     let rejectStopped!: (error: HttpRefused) => void;
     const stopped = new Promise<never>((_, reject) => { rejectStopped = reject; });
     // A pre-aborted signal may reject before the first await; keep it handled in every path.
@@ -153,8 +202,13 @@ export function createHttpTools(options: HttpToolOptions) {
     try {
       check();
       const method = parseMethod(args.method);
-      const url = parseUrl(args.url, target);
+      const url = parseUrl(args.url, authorizedByOrigin);
       const headers = parseHeaders(args.headers);
+      if (options.enforceHostHeaderScope && typeof headers.host === 'string') {
+        if (/[\s\r\n\0]/.test(headers.host) || !allowedHostValues.has(headers.host.toLowerCase())) {
+          throw new HttpRefused('scope');
+        }
+      }
       const body = await resolveBody(args.body, args.body_base64, args.body_path, options.readBody);
       check();
       const followRedirects = parseFlag(args.follow_redirects);
@@ -166,21 +220,24 @@ export function createHttpTools(options: HttpToolOptions) {
       for (;;) {
         attempt = undefined;
         check();
+        const entry = authorizedByOrigin.get(current.origin);
+        if (!entry) throw new HttpRefused('scope');
         // System DNS itself cannot be cancelled; the wait is cancellable and late results have no continuation.
         const address = await Promise.race([pin(current, resolve), stopped]);
         check();
-        const admission = operation.admitHop?.();
+        const admission = operation.admitHop?.(current.origin);
         if (typeof admission === 'string') throw new HttpRefused(admission);
         let started = false;
         let pending: Promise<Sent>;
-        attempt = { address, port: Number(current.port) || (current.protocol === 'https:' ? 443 : 80) };
+        attempt = { address, port: Number(current.port) || (current.protocol === 'https:' ? 443 : 80), origin: current.origin };
         try {
           pending = send({
             url: current, method: currentMethod, headers, body: currentBody, address, jar: options.jar,
+            allowInsecureTls: entry.allowInsecureTls,
             onRequest: req => {
               started = true;
               requests.set(req, new Promise<void>(done => req.once('close', done)));
-              operation.onHop?.('started');
+              operation.onHop?.('started', undefined, current.origin);
             }
           });
         } finally {
@@ -188,8 +245,9 @@ export function createHttpTools(options: HttpToolOptions) {
           if (!started) admission?.();
         }
         const response = await Promise.race([pending, stopped]);
+        const respondedAttempt = attempt;
         attempt = undefined;
-        operation.onHop?.('responded');
+        operation.onHop?.('responded', undefined, respondedAttempt.origin);
         check();
         options.jar.store(current, response.headers['set-cookie']);
         chain.push({ origin: current.origin, path: current.pathname, status: response.statusCode });
@@ -199,7 +257,7 @@ export function createHttpTools(options: HttpToolOptions) {
         if (followRedirects && REDIRECT_STATUS.has(response.statusCode) && typeof location === 'string') {
           try { next = new URL(location, current); } catch { /* return this response */ }
         }
-        if (next && next.origin !== target.origin) {
+        if (next && !authorizedByOrigin.has(next.origin)) {
           chain.push({ origin: next.origin, path: next.pathname, status: null, stopped: 'out_of_scope' });
           next = undefined;
         } else if (next && chain.length > MAX_REDIRECTS) {
@@ -224,7 +282,7 @@ export function createHttpTools(options: HttpToolOptions) {
       if (reason) throw reason;
       if (error instanceof HttpRefused) throw error;
       const code = transportCode(error);
-      if (code === 'connection refused' && attempt) operation.onHop?.('refused', attempt);
+      if (code === 'connection refused' && attempt) operation.onHop?.('refused', { address: attempt.address, port: attempt.port }, attempt.origin);
       throw new HttpRefused(code);
     } finally {
       clearTimeout(timer);
@@ -247,7 +305,7 @@ export function createHttpTools(options: HttpToolOptions) {
       if (Buffer.byteLength(value) > MAX_HEADER_VALUE) return { value: null, status: 'omitted_over_limit' };
       return { value, status: 'present' };
     };
-    const origin = selected(target.origin);
+    const origin = selected(url.origin);
     return {
       method, status: response.statusCode,
       target: {
@@ -312,13 +370,13 @@ function parseMethod(value: unknown): string {
   return method;
 }
 
-/** Scheme, host, and port must equal the target's origin; `URL` normalizes host case and default ports. */
-function parseUrl(value: unknown, target: URL): URL {
+/** Scheme, host, and port must match one of the authorized origins; `URL` normalizes host case and default ports. */
+function parseUrl(value: unknown, authorized: ReadonlyMap<string, AuthorizedOrigin>): URL {
   if (typeof value !== 'string') throw new HttpRefused('url');
   let url: URL;
   try { url = new URL(value); } catch { throw new HttpRefused('url'); }
   if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) throw new HttpRefused('url');
-  if (url.origin !== target.origin) throw new HttpRefused('scope');
+  if (!authorized.has(url.origin)) throw new HttpRefused('scope');
   return url;
 }
 
@@ -407,6 +465,7 @@ interface SendInput {
   body: Buffer | undefined;
   address: string;
   jar: CookieJar;
+  allowInsecureTls: boolean;
   onRequest: (req: ClientRequest) => void;
 }
 
@@ -426,14 +485,14 @@ function send(input: SendInput): Promise<Sent> {
   if (input.body) headers['content-length'] = String(input.body.length);
   const secure = url.protocol === 'https:';
   return new Promise((resolvePromise, reject) => {
-    // `url` has already passed the origin check, so this relaxation applies only to the authorized origin.
+    // `url` has already passed the origin check, and TLS verification respects the entry/deployment policy.
     const open = secure ? httpsRequest : httpRequest;
     const req = open(url, {
       method: input.method,
       headers,
       agent: false,
       lookup: pinnedLookup(address),
-      ...(secure ? { rejectUnauthorized: false } : {})
+      ...(secure ? { rejectUnauthorized: !input.allowInsecureTls } : {})
     }, res => {
       const chunks: Buffer[] = [];
       let total = 0;

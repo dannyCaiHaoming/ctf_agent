@@ -27,7 +27,8 @@ it('grants package publish only to Engineer and bound read/prepare to Verifier; 
   const artifacts = ['ctf_artifact_publish', 'ctf_artifact_read'];
   const allowed: Record<string, string[]> = {
     coordinator: ['ctf_challenge_assign', 'ctf_challenge_unassign', 'ctf_task_stop', 'ctf_verification_read', 'ctf_completion_request', 'ctf_progress_read', 'ctf_progress_note'], intake: ['ctf_challenge_list', 'ctf_challenge_read'],
-    recon: [...workspace, ...jobs, ...artifacts, 'ctf_http_request'], 'domain-solver': [...workspace, ...jobs, ...artifacts, 'ctf_http_request'],
+    recon: [...workspace, ...jobs, ...artifacts, 'ctf_http_request', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close'],
+    'domain-solver': [...workspace, ...jobs, ...artifacts, 'ctf_http_request', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close'],
     engineer: [...workspace, ...jobs, ...artifacts, 'ctf_package_publish', 'ctf_package_read'], verifier: [...workspace, ...jobs, 'ctf_artifact_read', 'ctf_package_read', 'ctf_package_prepare', 'ctf_verification_report'], reference: [], strategy: [], 'recovery-critic': ['ctf_progress_read', 'ctf_progress_note']
   };
   for (const role of ['recon','domain-solver','engineer','reference']) allowed[role]!.push('ctf_experience_search','ctf_experience_read');

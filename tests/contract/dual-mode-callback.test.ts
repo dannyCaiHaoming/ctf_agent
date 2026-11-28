@@ -1,0 +1,796 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { connect, createServer as createNetServer, type AddressInfo } from 'node:net';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const fakeBridge = vi.hoisted(() => ({ start: vi.fn() }));
+vi.mock('@ctf/opencode-bridge', async importOriginal => ({
+  ...await importOriginal<object>(),
+  startManagedOpenCode: fakeBridge.start
+}));
+
+import { loadReleaseProfile, isBlockedPublicOastHost } from '../../apps/cli/src/composition/releaseProfile.js';
+import { loadChallengeList } from '../../apps/launcher/src/challenges.js';
+import { prepareRun } from '../../apps/launcher/src/run-prep.js';
+import { CookieJar, createHttpTools } from '../../apps/launcher/src/http-tools.js';
+import { ControlService } from '../../apps/launcher/src/control-service.js';
+import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
+import { launch } from '../../apps/launcher/src/launch.js';
+import {
+  CALLBACK_UNTRUSTED_NOTICE,
+  MAX_CALLBACKS_PER_SESSION,
+  MAX_EVENT_BYTES,
+  MAX_EVENTS_PER_CHANNEL
+} from '../../apps/launcher/src/callback-tools.js';
+import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+
+const hasOpenssl = spawnSync('openssl', ['version']).status === 0;
+const CONTROL_SECRET = 'synthetic-control-secret-0123456789';
+const OAST_SECRET = 'synthetic-oast-bearer-token-9876543210';
+
+let root: string;
+let tlsMaterial: { key: string; cert: string } | undefined;
+const servers: Server[] = [];
+const services: ControlService[] = [];
+const stores: ExperienceStore[] = [];
+
+async function listenHttp(handler: (req: IncomingMessage, res: ServerResponse) => void): Promise<{ server: Server; port: number; origin: string }> {
+  const server = createHttpServer(handler);
+  servers.push(server);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  return { server, port, origin: `http://127.0.0.1:${port}` };
+}
+
+async function listenHttps(handler: (req: IncomingMessage, res: ServerResponse) => void): Promise<{ server: Server; port: number; origin: string }> {
+  const server = createHttpsServer(tlsMaterial!, handler);
+  servers.push(server);
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  return { server, port, origin: `https://127.0.0.1:${port}` };
+}
+
+const freePort = () => new Promise<number>(resolve => {
+  const s = createNetServer();
+  s.listen(0, '127.0.0.1', () => {
+    const port = (s.address() as AddressInfo).port;
+    s.close(() => resolve(port));
+  });
+});
+
+beforeAll(async () => {
+  root = realpathSync(await mkdtemp(join(tmpdir(), 'dual-mode-cb-')));
+  if (hasOpenssl) {
+    const key = join(root, 'tls-key.pem');
+    const cert = join(root, 'tls-cert.pem');
+    execFileSync('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
+      '-days', '1', '-subj', '/CN=127.0.0.1',
+      '-addext', 'subjectAltName=IP:127.0.0.1,DNS:app.example.test,DNS:admin.example.test'
+    ], { stdio: 'ignore' });
+    tlsMaterial = { key: readFileSync(key, 'utf8'), cert: readFileSync(cert, 'utf8') };
+  }
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  fakeBridge.start.mockReset();
+  delete process.env.SYNTH_OAST_TOKEN;
+  delete process.env.SYNTH_PROVIDER_KEY;
+  await Promise.all(services.splice(0).map(s => s.stopAll('test end')));
+  for (const store of stores.splice(0)) store.close();
+  for (const s of servers.splice(0)) { s.closeAllConnections?.(); s.close(); }
+});
+
+afterAll(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+
+async function createControlFixture(options: {
+  challenges: Array<{ id: string; target?: any; extraTargets?: any[] }>;
+  deployment?: any;
+  callbackToken?: string;
+  budget?: Record<string, number>;
+  redactions?: string[];
+  targetClock?: () => number;
+  targetProbe?: (host: string, port: number, timeoutMs: number) => Promise<{ reachable: boolean; error?: string }>;
+}) {
+  const dir = await mkdtemp(join(root, 'ctrl-'));
+  const prepared = await Promise.all(options.challenges.map(async c => {
+    const materialsDir = join(dir, 'workspace', c.id, 'materials');
+    await mkdir(materialsDir, { recursive: true });
+    await writeFile(join(materialsDir, 'statement.md'), 'synthetic statement');
+    return {
+      id: c.id,
+      title: c.id,
+      target: c.target ?? null,
+      ...(c.extraTargets?.length ? { extraTargets: c.extraTargets } : {}),
+      reachability: c.target ? { checkedAt: '2026-11-28T00:00:00.000Z', reachable: true, timeoutMs: 3000 } : null,
+      materials: [],
+      materialsDir
+    };
+  }));
+  const workdir = join(dir, 'opencode');
+  const skillRoot = join(workdir, 'config', 'opencode', 'skills');
+  await mkdir(skillRoot, { recursive: true });
+  const experienceStore = new ExperienceStore(join(dir, 'experience.sqlite'), options.redactions);
+  stores.push(experienceStore);
+  const roles = new Map<string, string>();
+  const client = {
+    session: {
+      get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: sessionID === 'root' ? undefined : 'root', agent: roles.get(sessionID) } }),
+      children: async () => ({ data: [] }),
+      messages: async () => ({ data: [] }),
+      abort: async () => ({ data: true })
+    }
+  };
+  const service = new ControlService({
+    runId: 'run-dual',
+    client: client as never,
+    budget: { maxModelCalls: 100, maxObservableTokens: 1_000_000, ...options.budget },
+    expiresAt: Date.now() + 600_000,
+    workdir,
+    skillRoot,
+    challenges: prepared,
+    experienceStore,
+    redactions: options.redactions ?? [CONTROL_SECRET],
+    deployment: options.deployment,
+    callbackToken: options.callbackToken,
+    targetClock: options.targetClock,
+    targetProbe: options.targetProbe
+  });
+  services.push(service);
+  service.bindRoot('root');
+
+  let seq = 0;
+  const bindChild = async (sessionID: string, role: string, challengeId?: string, version?: string) => {
+    roles.set(sessionID, role);
+    if (challengeId) {
+      await service.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role, challenge: challengeId, ...(version ? { version } : {}) } });
+    }
+    await service.handle('root', 'tool.before', { tool: 'task', callID: `disp-${sessionID}`, args: { subagent_type: role, background: true } });
+    await service.handle('root', 'tool.after', { tool: 'task', callID: `disp-${sessionID}`, metadata: { sessionId: sessionID }, output: 'running' });
+    await service.handle(sessionID, 'chat.message', { agent: role });
+  };
+  const exec = async (sessionID: string, tool: string, args: Record<string, unknown> = {}) => {
+    const callID = `call-${++seq}`;
+    await service.handle(sessionID, 'tool.before', { tool: `ctf_${tool.replaceAll('.', '_')}`, callID, args });
+    return service.handle(sessionID, 'tool.execute', { tool, callID, args });
+  };
+  return { dir, service, bindChild, exec };
+}
+
+describe('deployment release profile & JSON schema validation', () => {
+  it('accepts valid local-docker and remote-competition deployment configs and rejects invalid ones', async () => {
+    const base = JSON.parse(await readFile('config/release-profile.m1-opencode.example.json', 'utf8'));
+    const dir = await mkdtemp(join(root, 'prof-'));
+    const path = join(dir, 'profile.json');
+    const load = async (deployment: unknown) => {
+      await writeFile(path, JSON.stringify({ ...base, ...(deployment === undefined ? {} : { deployment }) }));
+      return loadReleaseProfile(path);
+    };
+
+    await expect(load(undefined)).resolves.toBeDefined();
+    await expect(load({ mode: 'local-docker', callback: { policy: 'disabled' } })).resolves.toMatchObject({ deployment: { mode: 'local-docker' } });
+    await expect(load({ mode: 'local-docker', callback: { policy: 'prohibited' } })).resolves.toMatchObject({ deployment: { callback: { policy: 'prohibited' } } });
+    await expect(load({
+      mode: 'local-docker',
+      callback: { policy: 'allowed', backend: 'local-listener', bindHost: '0.0.0.0', advertiseHost: '172.17.0.1', httpPort: 0, tcpPort: 0 }
+    })).resolves.toBeDefined();
+    await expect(load({
+      mode: 'remote-competition',
+      route: 'vpn',
+      callback: { policy: 'allowed', backend: 'remote-http-oast', endpointUrl: 'https://oast.internal.example.test/api', tokenEnv: 'SYNTH_OAST_TOKEN', returnPath: 'unknown' }
+    })).resolves.toBeDefined();
+
+    // Blocked public OAST services
+    for (const host of ['oast.pro', 'sub.oast.pro', 'abc.interact.sh', 'xyz.burpcollaborator.net', 'dnslog.cn', 'webhook.site']) {
+      expect(isBlockedPublicOastHost(host)).toBe(true);
+      await expect(load({
+        mode: 'remote-competition',
+        callback: { policy: 'allowed', backend: 'remote-http-oast', endpointUrl: `https://${host}` }
+      })).rejects.toThrow(/public OAST/);
+    }
+
+    // Invalid combinations
+    await expect(load({ mode: 'local-docker', route: 'public' })).rejects.toThrow(/route for local-docker/);
+    await expect(load({ mode: 'local-docker', callback: { policy: 'disabled', backend: 'local-listener' } })).rejects.toThrow(/when policy is disabled/);
+    await expect(load({ mode: 'local-docker', callback: { policy: 'prohibited', endpointUrl: 'https://oast.example.test' } })).rejects.toThrow(/when policy is prohibited/);
+    await expect(load({ mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', bindHost: '0.0.0.0' } })).rejects.toThrow(/advertiseHost/);
+    await expect(load({ mode: 'remote-competition', callback: { policy: 'allowed', backend: 'local-listener' } })).rejects.toThrow(/advertiseHost/);
+    await expect(load({ mode: 'remote-competition', callback: { policy: 'allowed', backend: 'remote-http-oast', endpointUrl: 'https://oast.example.test', tokenEnv: 'lowercase_bad' } })).rejects.toThrow(/tokenEnv/);
+    await expect(load({ mode: 'remote-competition', unknownKey: 1 })).rejects.toThrow(/unknown deployment field/);
+
+    const schema = JSON.parse(await readFile('config/release-profile.schema.json', 'utf8'));
+    expect(schema.properties.deployment.properties.mode.enum).toEqual(['local-docker', 'remote-competition']);
+    expect(schema.properties.deployment.properties.callback.properties.policy.enum).toEqual(['disabled', 'prohibited', 'allowed']);
+  });
+
+  it('validates extraTargets, per-entry https tls, and multi-target run-prep reachability', async () => {
+    const dir = await mkdtemp(join(root, 'ch-'));
+    const srv1 = await listenHttp((_q, r) => r.end('1'));
+    const closedPort = await freePort();
+    const listPath = join(dir, 'challenges.json');
+
+    await writeFile(listPath, JSON.stringify({
+      challenges: [{ id: 'bad1', extraTargets: [{ protocol: 'http', url: srv1.origin }], statement: 's' }]
+    }));
+    await expect(loadChallengeList(listPath)).rejects.toThrow(/primary target/);
+
+    await writeFile(listPath, JSON.stringify({
+      challenges: [{ id: 'bad2', target: { protocol: 'http', url: srv1.origin, tls: 'insecure' } }]
+    }));
+    await expect(loadChallengeList(listPath)).rejects.toThrow(/only accepts/);
+
+    await writeFile(listPath, JSON.stringify({
+      challenges: [{
+        id: 'dup',
+        target: { protocol: 'http', url: srv1.origin },
+        extraTargets: [{ protocol: 'http', url: `${srv1.origin}/path` }]
+      }]
+    }));
+    await expect(loadChallengeList(listPath)).rejects.toThrow(/duplicate target/);
+
+    await writeFile(listPath, JSON.stringify({
+      reachabilityTimeoutMs: 1000,
+      challenges: [{
+        id: 'multi-down',
+        target: { protocol: 'http', url: srv1.origin },
+        extraTargets: [{ protocol: 'http', url: `http://127.0.0.1:${closedPort}` }]
+      }]
+    }));
+    await mkdir(join(dir, 'ws'));
+    await mkdir(join(dir, 'ev'));
+    await expect(prepareRun({ challengesPath: listPath, workspace: join(dir, 'ws'), evidence: join(dir, 'ev'), secrets: [] }))
+      .rejects.toThrow(/unreachable.*multi-down/);
+    const evidence = JSON.parse(await readFile(join(dir, 'ev', 'challenges.json'), 'utf8'));
+    expect(evidence.rejected).toBe(true);
+    expect(evidence.challenges[0].extraReachability[0].reachable).toBe(false);
+    expect(await readdir(join(dir, 'ws'))).toEqual([]);
+  });
+});
+
+describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
+  it('blocks unsafe remote-competition launches before OpenCode starts and scrubs callbackToken', async () => {
+    const srv = await listenHttp((_q, r) => r.end('ok'));
+    const makeCase = async (name: string, deployment: unknown) => {
+      const dir = join(root, `launch-${name}`);
+      await mkdir(dir, { recursive: true });
+      process.env.SYNTH_PROVIDER_KEY = 'provider-secret-12345678901234567890';
+      await writeFile(join(dir, 'opencode.json'), JSON.stringify({
+        model: 'fake/model',
+        provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } }
+      }));
+      await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'web', target: { protocol: 'http', url: srv.origin } }] }));
+      await writeFile(join(dir, 'profile.json'), JSON.stringify({
+        profileId: name,
+        opencode: { configPath: 'opencode.json' },
+        challenges: 'challenges.json',
+        reference: { enabled: false },
+        budget: { wallClockMs: 5000, maxSteps: 5, maxToolJobs: 1, maxObservableTokens: 10000 },
+        os: { platform: 'macos' },
+        deployment
+      }));
+      return { profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'r1' };
+    };
+
+    const cases = [
+      ['no-tool-image', { mode: 'remote-competition', route: 'public' }, /requires an isolated tool-image runner/],
+      ['shared-origin', { mode: 'local-docker', sharedOriginBlocked: true }, /shared platform origin/],
+      ['team-quota', { mode: 'local-docker', teamQuotaEnforced: false }, /team hard quota/],
+      ['missing-token-env', { mode: 'local-docker', callback: { policy: 'allowed', backend: 'remote-http-oast', endpointUrl: srv.origin, tokenEnv: 'SYNTH_OAST_TOKEN' } }, /SYNTH_OAST_TOKEN/]
+    ] as const;
+
+    for (const [name, deployment, pattern] of cases) {
+      const cfg = await makeCase(name, deployment);
+      const err = await launch({ ...cfg, deadlineMs: 2000 }).then(() => undefined, e => e as Error);
+      expect(err?.message).toMatch(/^blocked_configuration: /);
+      expect(err?.message).toMatch(pattern);
+      expect(fakeBridge.start).not.toHaveBeenCalled();
+      expect(await readdir(join(cfg.runsRoot, 'r1', 'workspace'))).toEqual([]);
+      const rej = JSON.parse(await readFile(join(cfg.runsRoot, 'r1', 'evidence', 'run-prep-rejection.json'), 'utf8'));
+      expect(rej.reason).toMatch(pattern);
+    }
+  });
+
+  it('wires remote-http-oast token via env only, runs via launch(), redacts secret, and closes channels cleanly', async () => {
+    const oastAuthSeen: string[] = [];
+    const deletedTokens: string[] = [];
+    let polledAfterClose = false;
+    const oastStub = await listenHttp((req, res) => {
+      oastAuthSeen.push(req.headers.authorization ?? '');
+      if (req.method === 'POST' && req.url === '/channels') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'chan-tok-1', url: 'http://oast.example.test/chan-tok-1', host: 'oast.example.test', port: 80 }));
+        return;
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/channels/chan-tok-1/events')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          events: [{
+            id: 1,
+            receivedAt: '2026-11-28T00:00:01.000Z',
+            protocol: 'http',
+            remoteAddress: '203.0.113.10',
+            method: 'POST',
+            path: `/chan-tok-1?leak=${OAST_SECRET}`,
+            headers: { 'x-leak': OAST_SECRET },
+            bodyBase64: Buffer.from(`flag{synthetic}-${OAST_SECRET}`).toString('base64')
+          }],
+          nextCursor: 1,
+          totalEvents: 1,
+          droppedEvents: 0,
+          closed: false
+        }));
+        return;
+      }
+      if (req.method === 'DELETE' && req.url === '/channels/chan-tok-1') {
+        deletedTokens.push('chan-tok-1');
+        polledAfterClose = true;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ totalEvents: 1, droppedEvents: 0 }));
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+
+    const target = await listenHttp((_q, r) => r.end('ok'));
+    const dir = join(root, 'launch-oast-e2e');
+    await mkdir(dir, { recursive: true });
+    process.env.SYNTH_PROVIDER_KEY = 'provider-secret-12345678901234567890';
+    process.env.SYNTH_OAST_TOKEN = OAST_SECRET;
+    await writeFile(join(dir, 'opencode.json'), JSON.stringify({
+      model: 'fake/model',
+      provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } }
+    }));
+    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'web', target: { protocol: 'http', url: target.origin } }] }));
+    await writeFile(join(dir, 'profile.json'), JSON.stringify({
+      profileId: 'oast-e2e',
+      opencode: { configPath: 'opencode.json' },
+      challenges: 'challenges.json',
+      reference: { enabled: false },
+      budget: { wallClockMs: 10000, maxSteps: 10, maxToolJobs: 2, maxObservableTokens: 10000 },
+      os: { platform: 'macos' },
+      deployment: {
+        mode: 'local-docker',
+        callback: { policy: 'allowed', backend: 'remote-http-oast', endpointUrl: oastStub.origin, tokenEnv: 'SYNTH_OAST_TOKEN', returnPath: 'unknown' }
+      }
+    }));
+
+    let capturedOpts!: { controlUrl: string; controlToken: string };
+    const client = {
+      app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
+      session: {
+        create: async () => ({ data: { id: 'root' } }),
+        promptAsync: async () => ({}),
+        get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: sessionID === 'root' ? undefined : 'root', agent: sessionID === 'root' ? 'coordinator' : 'domain-solver' } }),
+        children: async ({ sessionID }: { sessionID: string }) => ({ data: sessionID === 'root' ? [{ id: 'solver' }] : [] }),
+        messages: async ({ sessionID }: { sessionID: string }) => ({
+          data: sessionID === 'root'
+            ? [{ info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [{ type: 'tool', tool: 'task', callID: 'disp', state: { metadata: { sessionId: 'solver' } } }] },
+               { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 10, output: 5, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }]
+            : [{ info: { id: 'u2', role: 'user', time: { created: 1 } }, parts: [] },
+               { info: { id: 'a2', sessionID: 'solver', parentID: 'u2', role: 'assistant', agent: 'domain-solver', tokens: { input: 10, output: 5, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'ok' }] }]
+        }),
+        status: async () => ({ data: { root: { type: 'idle' } } }),
+        abort: async () => ({ data: true })
+      }
+    };
+    fakeBridge.start.mockImplementation(async (opts: { config: { plugin: Array<[string, { controlUrl: string; controlToken: string }]> }; environment?: Record<string, string> }) => {
+      // Never inject OAST token into OpenCode process env.
+      expect(JSON.stringify(opts.environment ?? {})).not.toContain(OAST_SECRET);
+      capturedOpts = opts.config.plugin[0]![1];
+      return { client, close: async () => {}, version: 'fake-1' };
+    });
+
+    let pollResult: Record<string, unknown> | undefined;
+    const res = await launch({
+      profile: join(dir, 'profile.json'),
+      runsRoot: join(dir, 'runs'),
+      runId: 'r-oast',
+      deadlineMs: 8000,
+      onStarted: async ({ rootId }) => {
+        const hooks = createCtfAgentHooks({ ...capturedOpts, tools: ['challenge.list', 'callback.create', 'callback.poll'] });
+        await hooks['chat.params']!({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' } } as never, { maxOutputTokens: 1000 } as never);
+        await fetch(capturedOpts.controlUrl, {
+          method: 'POST', headers: { authorization: `Bearer ${capturedOpts.controlToken}` },
+          body: JSON.stringify({ sessionID: rootId, operation: 'tool.execute', input: { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'web' } } })
+        });
+        await hooks['tool.execute.before']!({ sessionID: rootId, tool: 'task', callID: 'disp' }, { args: { subagent_type: 'domain-solver' } });
+        await hooks['chat.message']!({ sessionID: 'solver', agent: 'domain-solver' } as never, {} as never);
+
+        const created = await fetch(capturedOpts.controlUrl, {
+          method: 'POST', headers: { authorization: `Bearer ${capturedOpts.controlToken}` },
+          body: JSON.stringify({ sessionID: 'solver', operation: 'tool.execute', input: { tool: 'callback.create', callID: 'cb1', args: { protocol: 'http', label: 'blind-rce' } } })
+        }).then(r => r.json()) as { result: { channel: string; returnPath: string } };
+        expect(created.result.returnPath).toBe('unknown');
+
+        const polled = await fetch(capturedOpts.controlUrl, {
+          method: 'POST', headers: { authorization: `Bearer ${capturedOpts.controlToken}` },
+          body: JSON.stringify({ sessionID: 'solver', operation: 'tool.execute', input: { tool: 'callback.poll', callID: 'cb2', args: { channel: created.result.channel } } })
+        }).then(r => r.json()) as { result: Record<string, unknown> };
+        pollResult = polled.result;
+        await hooks['tool.execute.after']!({ sessionID: rootId, tool: 'task', callID: 'disp', args: {} }, { title: 'done', output: '<task id="solver" state="completed">\n</task>', metadata: { parentSessionId: rootId, sessionId: 'solver' } });
+      }
+    });
+
+    expect(res.status).toBe('completed');
+    expect(oastAuthSeen.every(h => h === `Bearer ${OAST_SECRET}`)).toBe(true);
+    expect(deletedTokens).toEqual(['chan-tok-1']);
+    expect(polledAfterClose).toBe(true);
+    expect(pollResult).toMatchObject({ observationState: 'event_observed', untrusted: true, notice: CALLBACK_UNTRUSTED_NOTICE });
+    expect(JSON.stringify(pollResult)).not.toContain(OAST_SECRET);
+    expect(JSON.stringify(pollResult)).toContain('flag{synthetic}-<redacted>');
+
+    const runDir = join(dir, 'runs', 'r-oast');
+    const cbEvidence = await readFile(join(runDir, 'evidence', 'callbacks.json'), 'utf8');
+    const runJson = await readFile(join(runDir, 'state', 'run.json'), 'utf8');
+    const progress = await readFile(join(runDir, 'progress.jsonl'), 'utf8');
+    expect(JSON.parse(cbEvidence)).toMatchObject({ policy: 'allowed', status: 'available', backend: 'remote-http-oast', returnPath: 'unknown' });
+    expect(JSON.parse(runJson).deployment).toMatchObject({ mode: 'local-docker', callback: { policy: 'allowed', backend: 'remote-http-oast' } });
+    for (const text of [cbEvidence, runJson, progress]) expect(text).not.toContain(OAST_SECRET);
+  });
+});
+
+describe('dual-profile HTTP scope, virtual hosts, TLS, quotas, and reachability separation', () => {
+  it('enforces extraTargets multi-origin, same-IP unauthorized virtual hosts, Host headers, and redirects', async () => {
+    const srvA = await listenHttp((req, res) => {
+      if (req.url === '/hop-b') { res.writeHead(302, { location: `${srvB.origin}/landed` }); res.end(); return; }
+      if (req.url === '/hop-out') { res.writeHead(302, { location: `${srvOut.origin}/nope` }); res.end(); return; }
+      res.writeHead(200); res.end(`A:${req.headers.host}`);
+    });
+    const srvB = await listenHttp((req, res) => { res.writeHead(200); res.end(`B:${req.headers.host}`); });
+    let outHits = 0;
+    const srvOut = await listenHttp((_q, res) => { outHits++; res.end('outside'); });
+
+    const { bindChild, exec } = await createControlFixture({
+      challenges: [{
+        id: 'multi',
+        target: { protocol: 'http', url: `http://app.example.test:${srvA.port}` },
+        extraTargets: [{ protocol: 'http', url: `http://api.example.test:${srvB.port}` }]
+      }],
+      deployment: { mode: 'remote-competition', route: 'vpn', callback: { policy: 'disabled' } }
+    });
+    // Direct http-tools test with fixed loopback resolver to test same-IP virtual host without external DNS.
+    const work = await mkdtemp(join(root, 'vhost-'));
+    const resolve = async () => ['127.0.0.1'];
+    const remoteAdapter = createHttpTools({
+      target: `http://app.example.test:${srvA.port}`,
+      authorizedTargets: [
+        { url: `http://app.example.test:${srvA.port}`, allowInsecureTls: false },
+        { url: `http://api.example.test:${srvA.port}`, allowInsecureTls: false }
+      ],
+      defaultTlsStrict: true,
+      enforceHostHeaderScope: true,
+      jar: new CookieJar(),
+      workDir: work,
+      resolve
+    });
+    const op = () => ({ run: 'r', sessionID: 's', callID: String(Math.random()), signal: new AbortController().signal, deadline: Date.now() + 10000 });
+
+    expect((await remoteAdapter.request({ url: `http://app.example.test:${srvA.port}/` }, op())).preview).toBe(`A:app.example.test:${srvA.port}`);
+    expect((await remoteAdapter.request({ url: `http://api.example.test:${srvA.port}/` }, op())).preview).toBe(`A:api.example.test:${srvA.port}`);
+    await expect(remoteAdapter.request({ url: `http://evil.example.test:${srvA.port}/` }, op())).rejects.toMatchObject({ code: 'scope' });
+    await expect(remoteAdapter.request({ url: `http://app.example.test:${srvA.port}/`, headers: { Host: 'evil.example.test' } }, op())).rejects.toMatchObject({ code: 'scope' });
+    expect((await remoteAdapter.request({ url: `http://app.example.test:${srvA.port}/`, headers: { Host: 'api.example.test' } }, op())).preview).toBe('A:api.example.test');
+
+    // ControlService multi-origin redirects: in-scope between primary and extra target succeeds, outside stops.
+    await bindChild('solver', 'domain-solver', 'multi');
+    const inScope = await exec('solver', 'http.request', { url: `http://127.0.0.1:${srvA.port}/hop-b` }).catch(() => null);
+    expect(inScope).toBeNull(); // 127.0.0.1 is NOT app.example.test!
+
+    const { bindChild: bindIp, exec: execIp } = await createControlFixture({
+      challenges: [{
+        id: 'ip-multi',
+        target: { protocol: 'http', url: srvA.origin },
+        extraTargets: [{ protocol: 'http', url: srvB.origin }]
+      }],
+      deployment: { mode: 'remote-competition', route: 'public', callback: { policy: 'disabled' } }
+    });
+    await bindIp('s2', 'domain-solver', 'ip-multi');
+    const rOk = await execIp('s2', 'http.request', { url: `${srvA.origin}/hop-b`, follow_redirects: true }) as { preview: string; redirectChain: Array<{ origin: string }> };
+    expect(rOk.preview).toContain('B:');
+    expect(rOk.redirectChain.map(h => h.origin)).toEqual([srvA.origin, srvB.origin]);
+
+    const rStop = await execIp('s2', 'http.request', { url: `${srvA.origin}/hop-out`, follow_redirects: true }) as { redirectChain: Array<{ stopped?: string }> };
+    expect(rStop.redirectChain.at(-1)?.stopped).toBe('out_of_scope');
+    expect(outHits).toBe(0);
+  });
+
+  it.skipIf(!hasOpenssl)('defaults to strict TLS under remote-competition, supports per-entry tls:insecure, and never marks TLS errors as target.unreachable', async () => {
+    const sStrict = await listenHttps((_q, r) => r.end('strict-ok'));
+    const sInsecure = await listenHttps((_q, r) => r.end('insecure-ok'));
+    const probes: unknown[] = [];
+
+    const { service, bindChild, exec } = await createControlFixture({
+      challenges: [{
+        id: 'tls-chal',
+        target: { protocol: 'https', url: sStrict.origin },
+        extraTargets: [{ protocol: 'https', url: sInsecure.origin, tls: 'insecure' }]
+      }],
+      deployment: { mode: 'remote-competition', route: 'public', callback: { policy: 'disabled' } },
+      budget: { targetUnreachableRefusals: 1, targetUnreachableSpanMs: 1 },
+      targetProbe: async (h, p, t) => { probes.push({ h, p, t }); return { reachable: false }; }
+    });
+    await bindChild('solver', 'domain-solver', 'tls-chal');
+
+    // Primary https target has no tls override -> strict -> self-signed fails with tls verification failed.
+    await expect(exec('solver', 'http.request', { url: `${sStrict.origin}/` })).rejects.toThrow('denied: tls verification failed');
+    // Extra target explicitly opts into tls: 'insecure' -> allowed.
+    const ok = await exec('solver', 'http.request', { url: `${sInsecure.origin}/` }) as { status: number; preview: string };
+    expect(ok).toMatchObject({ status: 200, preview: 'insecure-ok' });
+
+    // TLS error must NEVER establish target.unreachable or trigger TCP recheck.
+    expect(probes).toEqual([]);
+    expect(service.targetUnreachableSnapshot()).toEqual({});
+
+    // In local-docker mode, omitted tls stays relaxed (backward compatible) while explicit tls: 'strict' rejects self-signed.
+    const { bindChild: bindLocal, exec: execLocal } = await createControlFixture({
+      challenges: [{
+        id: 'tls-local',
+        target: { protocol: 'https', url: sInsecure.origin },
+        extraTargets: [{ protocol: 'https', url: sStrict.origin, tls: 'strict' }]
+      }],
+      deployment: { mode: 'local-docker', callback: { policy: 'disabled' } }
+    });
+    await bindLocal('ls', 'domain-solver', 'tls-local');
+    await expect(execLocal('ls', 'http.request', { url: `${sInsecure.origin}/` })).resolves.toMatchObject({ preview: 'insecure-ok' });
+    await expect(execLocal('ls', 'http.request', { url: `${sStrict.origin}/` })).rejects.toThrow('denied: tls verification failed');
+  });
+
+  it('tracks HTTP rate per hop origin, shares run hop cap, and isolates target.unreachable per origin', async () => {
+    const srvA = await listenHttp((_q, r) => r.end('A'));
+    const closedPort = await freePort();
+    const closedOrigin = `http://127.0.0.1:${closedPort}`;
+    let now = 1_000_000;
+    const { service, bindChild, exec } = await createControlFixture({
+      challenges: [{
+        id: 'origins',
+        target: { protocol: 'http', url: srvA.origin },
+        extraTargets: [{ protocol: 'http', url: closedOrigin }]
+      }],
+      deployment: { mode: 'remote-competition', route: 'public', callback: { policy: 'disabled' } },
+      budget: { httpRatePerSecond: 1, httpBurst: 2, maxHttpHops: 4, targetUnreachableRefusals: 2, targetUnreachableSpanMs: 1000 },
+      targetClock: () => now,
+      targetProbe: async () => ({ reachable: false, error: 'ECONNREFUSED' })
+    });
+    await bindChild('solver', 'domain-solver', 'origins');
+
+    // Origin A exhausts its burst of 2, while origin B still has its own bucket (refused at TCP).
+    await expect(exec('solver', 'http.request', { url: `${srvA.origin}/1` })).resolves.toMatchObject({ status: 200 });
+    await expect(exec('solver', 'http.request', { url: `${srvA.origin}/2` })).resolves.toMatchObject({ status: 200 });
+    await expect(exec('solver', 'http.request', { url: `${srvA.origin}/3` })).rejects.toThrow('denied: http rate');
+
+    await expect(exec('solver', 'http.request', { url: `${closedOrigin}/1` })).rejects.toThrow('denied: connection refused');
+    now += 2000;
+    await expect(exec('solver', 'http.request', { url: `${closedOrigin}/2` })).rejects.toThrow('denied: connection refused');
+    // 4 hops total started (2 to srvA + 2 to closedOrigin) -> next hop hits run total cap!
+    await expect(exec('solver', 'http.request', { url: `${closedOrigin}/3` })).rejects.toThrow('denied: http run total');
+
+    // Give the async TCP recheck probe a tick to settle, then verify origin B is marked unreachable even though origin A succeeded.
+    await new Promise(r => setTimeout(r, 20));
+    expect(service.targetUnreachableSnapshot()).toMatchObject({
+      origins: { origin: closedOrigin, count: 2, active: true }
+    });
+  });
+});
+
+describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cleanup)', () => {
+  it('degrades explicitly when disabled or prohibited while preserving http.request', async () => {
+    const srv = await listenHttp((_q, r) => r.end('ok'));
+    for (const [policy, expectedStatus, code] of [
+      ['disabled', 'unconfigured', 'denied: callback unconfigured'],
+      ['prohibited', 'prohibited', 'denied: callback prohibited']
+    ] as const) {
+      const { bindChild, exec } = await createControlFixture({
+        challenges: [{ id: 'web', target: { protocol: 'http', url: srv.origin } }],
+        deployment: { mode: 'remote-competition', route: 'vpn', callback: { policy } }
+      });
+      await bindChild('in', 'intake');
+      const listed = await exec('in', 'challenge.list') as Record<string, unknown>;
+      expect(listed.deployment).toEqual({ mode: 'remote-competition', route: 'vpn' });
+      expect(listed.callback).toEqual({ status: expectedStatus, returnPath: 'not_applicable', backend: null });
+
+      await bindChild('ds', 'domain-solver', 'web');
+      await expect(exec('ds', 'callback.create', { protocol: 'http' })).rejects.toThrow(code);
+      await expect(exec('ds', 'http.request', { url: `${srv.origin}/` })).resolves.toMatchObject({ status: 200, preview: 'ok' });
+    }
+  });
+
+  it('handles HTTP/TCP passive capture, empty 200 / 404 / zero-byte TCP, wait_ms wakeup, workspace read + publish, redaction, and caps', async () => {
+    const srv = await listenHttp((_q, r) => r.end('target'));
+    const { dir, service, bindChild, exec } = await createControlFixture({
+      challenges: [
+        { id: 'c1', target: { protocol: 'http', url: srv.origin } },
+        { id: 'c2', target: { protocol: 'http', url: srv.origin } }
+      ],
+      deployment: { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' } },
+      redactions: [CONTROL_SECRET]
+    });
+
+    await bindChild('in', 'intake');
+    const listed = await exec('in', 'challenge.list') as { callback: unknown };
+    expect(listed.callback).toEqual({ status: 'available', returnPath: 'unknown', backend: 'local-listener' });
+
+    await bindChild('ds1', 'domain-solver', 'c1');
+    await bindChild('ds2', 'domain-solver', 'c1');
+    await bindChild('ds_other', 'domain-solver', 'c2');
+
+    // HTTP channel
+    const httpCb = await exec('ds1', 'callback.create', { protocol: 'http', label: 'blind-rce' }) as {
+      channel: string; url: string; host: string; port: number; returnPath: string; untrusted: boolean; notice: string;
+    };
+    expect(httpCb.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+$/);
+    expect(httpCb.returnPath).toBe('unknown');
+    expect(httpCb.untrusted).toBe(true);
+    expect(httpCb.notice).toBe(CALLBACK_UNTRUSTED_NOTICE);
+
+    // Unknown token path returns 404 and records nothing.
+    const notFound = await fetch(`http://${httpCb.host}:${httpCb.port}/unknown-token-1234/probe`);
+    expect(notFound.status).toBe(404);
+    expect(await notFound.text()).toBe('');
+
+    // Initial poll -> return_path_unknown, 0 events.
+    const beforePoll = await exec('ds1', 'callback.poll', { channel: httpCb.channel }) as { observationState: string; events: unknown[]; nextCursor: string };
+    expect(beforePoll.observationState).toBe('return_path_unknown');
+    expect(beforePoll.events).toEqual([]);
+    expect(beforePoll.nextCursor).toBe('0');
+
+    // Start long-poll wait_ms=5000 and send HTTP callback concurrently -> wakes early!
+    const waitStarted = Date.now();
+    const pendingPoll = exec('ds1', 'callback.poll', { channel: httpCb.channel, wait_ms: 5000 });
+    await new Promise(r => setTimeout(r, 30));
+    const cbResp = await fetch(`${httpCb.url}/exfil?leak=${CONTROL_SECRET}`, {
+      method: 'POST',
+      headers: { 'x-token': CONTROL_SECRET, 'content-type': 'text/plain' },
+      body: `flag{synthetic}|secret=${CONTROL_SECRET}`
+    });
+    expect(cbResp.status).toBe(200);
+    expect(await cbResp.text()).toBe('');
+
+    const woken = await pendingPoll as {
+      observationState: string;
+      events: Array<{ id: number; method: string; path: string; headers: Record<string, string>; bodyPath: string; bodyBytes: number; bodyTruncated: boolean; preview: string }>;
+      nextCursor: string;
+    };
+    expect(Date.now() - waitStarted).toBeLessThan(3000);
+    expect(woken.observationState).toBe('event_observed');
+    expect(woken.events).toHaveLength(1);
+    const ev = woken.events[0]!;
+    expect(ev.method).toBe('POST');
+    expect(ev.path).toContain('<redacted>');
+    expect(ev.path).not.toContain(CONTROL_SECRET);
+    expect(ev.headers['x-token']).toBe('<redacted>');
+    expect(ev.preview).toContain('flag{synthetic}');
+    expect(ev.preview).not.toContain(CONTROL_SECRET);
+    expect(ev.bodyPath).toMatch(/^work\/callbacks\//);
+
+    // Body file is readable via workspace.read and publishable via artifact.publish!
+    const wsRead = await exec('ds1', 'workspace.read', { path: ev.bodyPath }) as { text: string };
+    expect(wsRead.text).toBe('flag{synthetic}|secret=<redacted>');
+    const pub = await exec('ds1', 'artifact.publish', { source: 'file', path: ev.bodyPath }) as { ref: string };
+    expect(pub.ref).toBeTruthy();
+
+    // Oversized body (> MAX_EVENT_BYTES) is truncated and event count > MAX_EVENTS_PER_CHANNEL counts droppedEvents.
+    const bigRes = await fetch(`${httpCb.url}/big`, { method: 'POST', body: Buffer.alloc(MAX_EVENT_BYTES + 2048, 0x41) });
+    expect(bigRes.status).toBe(200);
+    const bigPoll = await exec('ds1', 'callback.poll', { channel: httpCb.channel, cursor: woken.nextCursor }) as { events: Array<{ bodyBytes: number; bodyTruncated: boolean }>; nextCursor: string };
+    expect(bigPoll.events[0]).toMatchObject({ bodyBytes: MAX_EVENT_BYTES, bodyTruncated: true });
+
+    for (let i = 0; i < MAX_EVENTS_PER_CHANNEL; i++) {
+      const r = await fetch(`${httpCb.url}/spam/${i}`, { method: 'POST', body: 'x' });
+      expect(r.status).toBe(200);
+    }
+    const spamPoll = await exec('ds1', 'callback.poll', { channel: httpCb.channel, cursor: bigPoll.nextCursor, limit: 50 }) as { totalEvents: number; droppedEvents: number };
+    expect(spamPoll.totalEvents).toBe(MAX_EVENTS_PER_CHANNEL + 2);
+    expect(spamPoll.droppedEvents).toBe(2);
+
+    // Ownership isolation: another session on the same challenge or another challenge cannot poll or close.
+    await expect(exec('ds2', 'callback.poll', { channel: httpCb.channel })).rejects.toThrow('denied: callback handle');
+    await expect(exec('ds_other', 'callback.close', { channel: httpCb.channel })).rejects.toThrow('denied: callback handle');
+
+    // TCP channel: zero bytes written back by server, raw bytes captured.
+    const tcpCb = await exec('ds1', 'callback.create', { protocol: 'tcp', label: 'raw-tcp' }) as { channel: string; host: string; port: number; url?: string };
+    expect(tcpCb.url).toBeUndefined();
+    const tcpReply = await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const sock = connect({ host: tcpCb.host, port: tcpCb.port }, () => {
+        sock.end(Buffer.from('tcp-flag{synthetic}'));
+      });
+      sock.on('data', c => chunks.push(c));
+      sock.once('end', () => resolve(Buffer.concat(chunks)));
+      sock.once('error', reject);
+    });
+    expect(tcpReply.length).toBe(0);
+    const tcpPoll = await exec('ds1', 'callback.poll', { channel: tcpCb.channel, wait_ms: 1000 }) as { events: Array<{ bodyPath: string; preview: string }> };
+    expect(tcpPoll.events).toHaveLength(1);
+    expect(tcpPoll.events[0]!.preview).toBe('tcp-flag{synthetic}');
+
+    // Per-session limit (MAX_CALLBACKS_PER_SESSION = 4): already created 2, create 2 more, 5th fails.
+    const ch3 = await exec('ds1', 'callback.create', { protocol: 'http' }) as { channel: string };
+    const ch4 = await exec('ds1', 'callback.create', { protocol: 'tcp' }) as { channel: string; host: string; port: number };
+    expect(MAX_CALLBACKS_PER_SESSION).toBe(4);
+    await expect(exec('ds1', 'callback.create', { protocol: 'http' })).rejects.toThrow('denied: callback limit');
+
+    // Close one channel cleanly, and verify revoke() closes remaining open session channels (including TCP listener socket).
+    await expect(exec('ds1', 'callback.close', { channel: httpCb.channel })).resolves.toMatchObject({ closed: true });
+    expect((await fetch(`${httpCb.url}/after-close`)).status).toBe(404);
+    await service.revoke('ds1');
+    await expect(new Promise<void>((resolve, reject) => {
+      const s = connect({ host: ch4.host, port: ch4.port });
+      s.once('connect', () => { s.destroy(); reject(new Error('port still open')); });
+      s.once('error', () => resolve());
+    })).resolves.toBeUndefined();
+
+    // Unused ch3 was also closed by revoke; open one in ds2 and verify stopAll closes it too.
+    const ch5 = await exec('ds2', 'callback.create', { protocol: 'http' }) as { url: string; host: string; port: number };
+    expect((await fetch(`${ch5.url}/alive`)).status).toBe(200);
+    await service.stopAll('test stop');
+    await expect(fetch(`${ch5.url}/dead`)).rejects.toThrow();
+    void ch3; void dir;
+  });
+
+  it('denies callback tools to non-solver roles, gates callback.create during Recon closure, and exposes zero Tier-2 plugin args', async () => {
+    const srv = await listenHttp((_q, r) => r.end('ok'));
+    const { service, bindChild, exec } = await createControlFixture({
+      challenges: [{ id: 'web', target: { protocol: 'http', url: srv.origin } }],
+      deployment: { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener' } },
+      budget: { reconMaxModelCalls: 3, reconClosureReserve: 1 }
+    });
+
+    for (const [sid, role, challenge] of [
+      ['in', 'intake', undefined],
+      ['eng', 'engineer', 'web'],
+      ['ref', 'reference', undefined],
+      ['strat', 'strategy', undefined],
+      ['critic', 'recovery-critic', undefined]
+    ] as const) {
+      await bindChild(sid, role, challenge);
+      for (const tool of ['callback.create', 'callback.poll', 'callback.close']) {
+        await expect(service.handle(sid, 'tool.before', { tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b-${sid}-${tool}`, args: {} }))
+          .rejects.toThrow('denied: tool not permitted');
+        await expect(service.handle(sid, 'tool.execute', { tool, callID: `e-${sid}-${tool}`, args: {} }))
+          .rejects.toThrow('denied: tool not permitted');
+      }
+    }
+    // Verifier also denied callback.* at both tool.before and tool.execute
+    await exec('eng', 'workspace.write', { path: 'work/c.txt', content: 'x' });
+    const art = await exec('eng', 'artifact.publish', { source: 'file', path: 'work/c.txt' }) as { ref: string };
+    const pkg = await exec('eng', 'package.publish', { candidate: { ref: art.ref, start: 0, end: 1 }, files: [], extraction: 'all', premises: [] }) as { version: string };
+    await bindChild('ver', 'verifier', 'web', pkg.version);
+    for (const tool of ['callback.create', 'callback.poll', 'callback.close']) {
+      await expect(service.handle('ver', 'tool.before', { tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b-ver-${tool}`, args: {} }))
+        .rejects.toThrow('denied: tool not permitted');
+      await expect(service.handle('ver', 'tool.execute', { tool, callID: `e-ver-${tool}`, args: {} }))
+        .rejects.toThrow('denied: tool not permitted');
+    }
+    await expect(service.handle('root', 'tool.execute', { tool: 'callback.create', callID: 'e-root', args: {} }))
+      .rejects.toThrow('denied: tool not permitted');
+
+    // Recon closure allows poll & close, denies create.
+    await bindChild('rec', 'recon', 'web');
+    const created = await exec('rec', 'callback.create', { protocol: 'http' }) as { channel: string };
+    await service.handle('rec', 'model.call', { agent: 'recon' });
+    await service.handle('rec', 'model.call', { agent: 'recon' }); // 2 of 3 = closure starts (3 - 1 = 2)!
+    await expect(exec('rec', 'callback.create', { protocol: 'http' })).rejects.toThrow(/recon closure/);
+    await expect(exec('rec', 'callback.poll', { channel: created.channel })).resolves.toMatchObject({ status: 'open' });
+    await expect(exec('rec', 'callback.close', { channel: created.channel })).resolves.toMatchObject({ closed: true });
+
+    // Plugin registration check: strictly Tier-1 fields only, zero Tier-2 custom response/redirect args.
+    const hooks = createCtfAgentHooks({
+      controlUrl: 'http://127.0.0.1:43210/control',
+      controlToken: 'x'.repeat(40),
+      tools: ['callback.create', 'callback.poll', 'callback.close']
+    });
+    expect(Object.keys(hooks.tool!).sort()).toEqual(['ctf_callback_close', 'ctf_callback_create', 'ctf_callback_poll']);
+    expect(Object.keys(hooks.tool!.ctf_callback_create!.args).sort()).toEqual(['label', 'protocol']);
+    expect(Object.keys(hooks.tool!.ctf_callback_poll!.args).sort()).toEqual(['channel', 'cursor', 'limit', 'wait_ms']);
+    expect(Object.keys(hooks.tool!.ctf_callback_close!.args).sort()).toEqual(['channel']);
+  });
+});

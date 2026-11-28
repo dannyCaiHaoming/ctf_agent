@@ -56,7 +56,81 @@
       "dependentRequired": { "reconMaxModelCalls": ["reconClosureReserve"], "reconClosureReserve": ["reconMaxModelCalls"] },
       "additionalProperties": false
     },
-    "os": { "type": "object", "required": ["platform"], "properties": { "platform": { "enum": ["macos", "linux"] } }, "additionalProperties": false }
+    "os": { "type": "object", "required": ["platform"], "properties": { "platform": { "enum": ["macos", "linux"] } }, "additionalProperties": false },
+    "deployment": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "enum": ["local-docker", "remote-competition"] },
+        "route": { "enum": ["public", "vpn"] },
+        "sharedOriginBlocked": { "type": "boolean" },
+        "teamQuotaEnforced": { "type": "boolean" },
+        "callback": {
+          "type": "object",
+          "required": ["policy"],
+          "additionalProperties": false,
+          "properties": {
+            "policy": { "enum": ["disabled", "prohibited", "allowed"] },
+            "backend": { "enum": ["local-listener", "remote-http-oast"] },
+            "bindHost": { "type": "string", "minLength": 1 },
+            "httpPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
+            "tcpPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
+            "advertiseHost": { "type": "string", "minLength": 1 },
+            "endpointUrl": { "type": "string", "minLength": 1 },
+            "tokenEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
+            "returnPath": { "enum": ["verified", "unknown"] }
+          },
+          "allOf": [
+            {
+              "if": { "properties": { "policy": { "const": "allowed" } } },
+              "then": { "required": ["backend"] },
+              "else": {
+                "not": {
+                  "anyOf": [
+                    { "required": ["backend"] },
+                    { "required": ["bindHost"] },
+                    { "required": ["httpPort"] },
+                    { "required": ["tcpPort"] },
+                    { "required": ["advertiseHost"] },
+                    { "required": ["endpointUrl"] },
+                    { "required": ["tokenEnv"] },
+                    { "required": ["returnPath"] }
+                  ]
+                }
+              }
+            },
+            {
+              "if": { "properties": { "policy": { "const": "allowed" }, "backend": { "const": "local-listener" } } },
+              "then": {
+                "not": {
+                  "anyOf": [
+                    { "required": ["endpointUrl"] },
+                    { "required": ["tokenEnv"] }
+                  ]
+                }
+              }
+            },
+            {
+              "if": { "properties": { "policy": { "const": "allowed" }, "backend": { "const": "remote-http-oast" } } },
+              "then": {
+                "required": ["endpointUrl"],
+                "not": {
+                  "anyOf": [
+                    { "required": ["bindHost"] },
+                    { "required": ["httpPort"] },
+                    { "required": ["tcpPort"] },
+                    { "required": ["advertiseHost"] }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      },
+      "if": { "properties": { "mode": { "const": "local-docker" } } },
+      "then": { "not": { "required": ["route"] } }
+    }
   },
   "additionalProperties": false
 }

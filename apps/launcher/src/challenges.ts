@@ -6,18 +6,27 @@ import { dirname, resolve } from 'node:path';
 import { Blocked } from './blocked.js';
 
 export const DEFAULT_REACHABILITY_TIMEOUT_MS = 3000;
+export const MAX_EXTRA_TARGETS = 16;
 
-export type ChallengeTarget = { protocol: 'http' | 'https' | 'tcp'; host: string; port: number; url?: string };
+export type ChallengeTarget = {
+  protocol: 'http' | 'https' | 'tcp';
+  host: string;
+  port: number;
+  url?: string;
+  /** Only valid on https targets; omitted defers to deployment mode (strict in remote-competition, relaxed in local-docker). */
+  tls?: 'strict' | 'insecure';
+};
 export interface Challenge {
   id: string; title?: string;
   /** Exactly one of `file` / `text` is set when the challenge has a statement. */
   statement?: { file?: string; text?: string };
   materials: string[]; // absolute paths
   target?: ChallengeTarget;
+  extraTargets?: ChallengeTarget[];
 }
 export interface ChallengeList { path: string; reachabilityTimeoutMs: number; challenges: Challenge[] }
 
-const FIELDS = new Set(['id', 'title', 'statement', 'statementFile', 'materials', 'target']);
+const FIELDS = new Set(['id', 'title', 'statement', 'statementFile', 'materials', 'target', 'extraTargets']);
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
 async function requireRegularFile(path: string, what: string): Promise<void> {
@@ -27,11 +36,16 @@ async function requireRegularFile(path: string, what: string): Promise<void> {
   if (!info.isFile()) throw new Blocked(`${what} must be a regular file: ${path}`);
 }
 
+function targetIdentity(target: ChallengeTarget): string {
+  if (target.protocol === 'tcp') return `tcp:${target.host.toLowerCase()}:${target.port}`;
+  return new URL(target.url!).origin;
+}
+
 function parseTarget(id: string, value: unknown): ChallengeTarget {
   if (!isObject(value)) throw new Blocked(`challenge ${id}: target must be an object`);
   const { protocol } = value;
   if (protocol !== 'http' && protocol !== 'https' && protocol !== 'tcp') throw new Blocked(`challenge ${id}: target.protocol must be http, https or tcp`);
-  const allowed = protocol === 'tcp' ? ['protocol', 'host', 'port'] : ['protocol', 'url'];
+  const allowed = protocol === 'tcp' ? ['protocol', 'host', 'port'] : protocol === 'https' ? ['protocol', 'url', 'tls'] : ['protocol', 'url'];
   if (Object.keys(value).some(k => !allowed.includes(k))) throw new Blocked(`challenge ${id}: target for ${protocol} only accepts ${allowed.join(', ')}`);
   if (protocol === 'tcp') {
     if (typeof value.host !== 'string' || !value.host || !Number.isInteger(value.port) || (value.port as number) < 1 || (value.port as number) > 65535) {
@@ -43,7 +57,12 @@ function parseTarget(id: string, value: unknown): ChallengeTarget {
   let url: URL;
   try { url = new URL(value.url); } catch { throw new Blocked(`challenge ${id}: target.url is not a valid URL`); }
   if (url.protocol !== `${protocol}:` || !url.hostname) throw new Blocked(`challenge ${id}: target.url does not match protocol ${protocol}`);
-  return { protocol, url: value.url, host: url.hostname.replace(/^\[|\]$/g, ''), port: url.port ? Number(url.port) : protocol === 'https' ? 443 : 80 };
+  let tls: 'strict' | 'insecure' | undefined;
+  if (value.tls !== undefined) {
+    if (value.tls !== 'strict' && value.tls !== 'insecure') throw new Blocked(`challenge ${id}: target.tls must be strict or insecure`);
+    tls = value.tls;
+  }
+  return { protocol, url: value.url, host: url.hostname.replace(/^\[|\]$/g, ''), port: url.port ? Number(url.port) : protocol === 'https' ? 443 : 80, ...(tls ? { tls } : {}) };
 }
 
 export async function loadChallengeList(path: string): Promise<ChallengeList> {
@@ -89,6 +108,20 @@ export async function loadChallengeList(path: string): Promise<ChallengeList> {
       }
     }
     if (entry.target !== undefined) challenge.target = parseTarget(id, entry.target);
+    if (entry.extraTargets !== undefined) {
+      if (!challenge.target) throw new Blocked(`challenge ${id}: extraTargets requires a primary target`);
+      if (!Array.isArray(entry.extraTargets) || entry.extraTargets.length === 0 || entry.extraTargets.length > MAX_EXTRA_TARGETS) {
+        throw new Blocked(`challenge ${id}: extraTargets must be a non-empty array of at most ${MAX_EXTRA_TARGETS} targets`);
+      }
+      const seenTargets = new Set([targetIdentity(challenge.target)]);
+      challenge.extraTargets = entry.extraTargets.map(item => {
+        const parsed = parseTarget(id, item);
+        const key = targetIdentity(parsed);
+        if (seenTargets.has(key)) throw new Blocked(`challenge ${id}: duplicate target ${key}`);
+        seenTargets.add(key);
+        return parsed;
+      });
+    }
     if (!challenge.statement && challenge.materials.length === 0 && !challenge.target) {
       throw new Blocked(`challenge ${id}: needs at least one of statement, materials, target`);
     }
