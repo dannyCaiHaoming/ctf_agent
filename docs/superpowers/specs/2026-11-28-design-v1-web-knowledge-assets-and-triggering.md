@@ -1,6 +1,6 @@
 # design v1 B 詳細 design：Web 解題知識資產與觸發機制
 
-**狀態（2026-11-28）：已落地（無模型契約與靜態驗收通過）。** 真實模型的 Skill 選用率、Reference 讀取率與解題收益待後續獲授權配對 run 驗證。
+**狀態（2026-11-28）：已落地並經 r7 實測修正。** `method_index` 觸發已在 `EspressoCoffee` r7 觀察到生效（點名並載入 2 次），同時發現 OpenCode 1.19.3 `<skill_files>` 10 檔抽樣截斷；已拆為 5 個 Skill（單 Skill ≤ 10 份參考檔）並補強 `read` 指引、通過無模型驗收，解題收益待實測。
 
 本文是 [B 通用解題方法與耗時優化](2026-10-26-design-v1-b-method-generalization-and-efficiency.md) 的詳細子文件，並對齊 [Skill 找得到、用得對](2026-10-24-design-v1-skill-discovery-and-use.md) §10–11 與 [A／B 資產設計](2026-10-22-design-v1-ab-product-assets.md)。Web 領域知識資產結構、高頻 CVE 組織、`method_index` 與 `prior_skills` 產品接線及離線驗收標準，均以本文為準。
 
@@ -12,8 +12,8 @@
 
 | 維度 | 定稿決定 | 否決的替代方案與理由 |
 | --- | --- | --- |
-| 入口切分（A1） | 保留 `web-session-diagnosis` 專做會話／源碼／響應診斷；新增 `web-exploitation` 作為 Web 技術族與高頻 CVE 統一入口 Skill；另為 `recon-investigation` 補 `references/clue-map.md`。全產品共 4 個 Skill | A2（全塞進 `web-session-diagnosis`）：名稱與職責混雜，干擾純會話診斷。細拆 10–15 個微 Skill：增加 frontmatter 常駐長度與選錯成本 |
-| 觸發與承接（2b＋`prior_skills`） | 宿主從本 run 固定副本機械生成 `method_index`（每 Skill 一行摘要＋`references/` 檔名清單，全庫 < 1 KB），於首輪與 compaction 後注入 `recon`、`domain-solver`、`reference`、`coordinator`；同題同角色新 session 首輪附加 `prior_skills` | 2a（不列 reference 檔名）：4 個 Skill 下掛 10+ 份 reference，單句摘要看不出技術棧覆蓋。宿主按關鍵詞打分自動路由（VulnClaw 做法）：違反薄宿主與 [B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) |
+| 入口切分（A1，r7 後細分為 5 Skill） | 保留 `web-session-diagnosis` 專做會話／源碼／響應診斷；將 `web-exploitation`（8 份技術族）與 `web-cve-playbook`（4 份高頻 Web CVE）拆為兩個入口以滿足 OpenCode 1.19.3 單 Skill ≤ 10 檔上限；另為 `recon-investigation` 補 `references/clue-map.md`。全產品共 5 個 Skill | A2（全塞進 `web-session-diagnosis`）：職責混雜；單一 12 檔 `web-exploitation`：r7 實證觸發 OpenCode `<skill_files>` 10 檔抽樣截斷，漏列 `deserialization-and-chains.md`；細拆 15+ 微 Skill：增加 frontmatter 與選錯成本 |
+| 觸發與承接（2b＋`prior_skills`） | 宿主從本 run 固定副本機械生成 `method_index`（每 Skill 一行摘要＋`references/` 檔名清單，全庫 ≤ 1.5 KB），於首輪與 compaction 後注入 `recon`、`domain-solver`、`reference`、`coordinator`；同題同角色新 session 首輪附加 `prior_skills` | 2a（不列 reference 檔名）：單句摘要看不出技術棧覆蓋。宿主按關鍵詞打分自動路由（VulnClaw 做法）：違反薄宿主與 [B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) |
 | 高頻 Web CVE 組織 | 按技術棧拆 4 份短檔（Java／JVM、JS／Node、Python／PHP、HTTP／Proxy／Auth），由 `web-exploitation/SKILL.md` 檔頭指紋路由表指路；選題限通用 CTF／Web 高頻來源 | 合併成單一大型 `cves.md`：單次讀取將大量無關技術棧灌入上下文。按本倉題目挑選 CVE：屬注題解，破壞泛化評估 |
 | 驗證路徑 | `method_index` 與 `prior_skills` 直接依本文實作進產品，以無模型契約測試＋離線靜態與路由檢查驗收；取消 [Skill §10](2026-10-24-design-v1-skill-discovery-and-use.md#10-常駐原則與跨-session-的方法承接) 先跑兩批合成模型對照的前置門檻，將真實模型預算留給整題配對 run | 先跑約 6M token 合成對照再決定是否進產品：合成短上下文與真實長任務差異大，成本效益低於直接實作加整題配對驗證 |
 | 內容分工與語言 | 2026-11-28 撤銷不寫利用鏈邊界（[B §7.1](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)）後，由開發側參考已核 MIT 來源直接撰寫完整技術族與 CVE reference（含原理、判別觀察、失敗→改法範例與核心利用原語，不堆大字典）；統一繁體中文，保留英文專有名詞、組件名、錯誤特徵字串與 CVE ID | 保留空白 payload 槽待人工填補：造成結構與範例斷層，無法直接驗收；直接複製上游大字典：稀釋注意力且含違規外部工具指示 |
@@ -24,23 +24,23 @@
 
 本設計完全沿用現有載入鏈：`apps/launcher/src/launch.ts` 的 `collectLayer` 已遞歸複製 `product/skills/<name>/**`（含任意子層 `references/*.md`）、驗證 frontmatter `name`／`description` 與目錄名一致並寫入 `assets.json` 的 SHA-256；`apps/launcher/src/control-service.ts` 的 `checkReadPath` 已放行整個 `skillRoot` 內的唯讀 `read`。無需新增工具、改權限或另開第二條 `product/references/` 讀取路徑。
 
-### 2.1 四個產品 Skill 分工
+### 2.1 五個產品 Skill 分工（單 Skill ≤ 10 份參考檔硬上限）
+
+`EspressoCoffee` r7 實測證實 OpenCode 1.19.3 原生 `skill` 工具對 `<skill_files>` 有 **10 檔抽樣上限**（`Note: file list is sampled`），超過 10 份會靜默漏列檔案路徑。因此產品約束每個 Skill 目錄下 `references/*.md` 不得超過 **10 份**（由契約測試 `MAX_SKILL_REFERENCES = 10` 強制把關），並將原 12 份拆為 `web-exploitation`（8 份）與 `web-cve-playbook`（4 份）：
 
 | Skill 目錄 | 定位與變更 | 附屬 `references/` |
 | --- | --- | --- |
-| `web-session-diagnosis` | **維持既有定位**：登入／會話狀態、附件源碼與部署行為比對、HTTP 回應完整性與業務後置條件。只在 description 與開頭補一句與 `web-exploitation` 的邊界區分，不搬入利用鏈 | `source-version-and-behavior-comparison.md`、`input-to-observable-effect.md`（既有，不重寫） |
-| `python-runtime-diagnosis` | **不變**：Python 運行時審計／權限阻斷歸因 | `runtime-boundaries.md`（既有） |
-| `recon-investigation` | **維持定位＋補 1 份參考檔**：`SKILL.md` 加一行按需導航至 `references/clue-map.md`，整理常見線索（版本頭、備份／`.git`、註釋／JS、登入錯誤差、403 vs 404、附件類型）對應的調查方向與低成本判別，輸出直接對接工作簿 `facts`／`hypotheses`／`questions` | `clue-map.md`（新增） |
-| `web-exploitation` | **新增統一入口 Skill**：Web 漏洞利用方法、核心利用原語與高頻 Web CVE 排查。正文只放兩張路由表與簡短共用守則，細節全部留在按需讀取的短檔 | 8 份技術族短檔＋4 份 CVE 生態短檔（見下表） |
+| `web-session-diagnosis` | **維持既有定位**：登入／會話狀態、附件源碼與部署行為比對、HTTP 回應完整性與業務後置條件。開頭補一句與 `web-exploitation`／`web-cve-playbook` 的邊界區分 | `source-version-and-behavior-comparison.md`、`input-to-observable-effect.md`（2 份，既有） |
+| `python-runtime-diagnosis` | **不變**：Python 運行時審計／權限阻斷歸因 | `runtime-boundaries.md`（1 份，既有） |
+| `recon-investigation` | **維持定位＋補 1 份參考檔**：`SKILL.md` 指向 `references/clue-map.md`，整理常見線索的調查方向與低成本判別並明示呼叫原生 `read` 讀取 | `clue-map.md`（1 份，新增） |
+| `web-exploitation` | **新增技術族入口 Skill**：Web 漏洞利用原語與繞過手法路由表，正文開頭明確要求命中後立即呼叫原生 `read` 讀取 `<skill_files>` 對應 `<file>` 絕對路徑 | 8 份技術族短檔（見 §2.2） |
+| `web-cve-playbook` | **新增高頻 CVE 入口 Skill**：Web 框架、代理與元件版本指紋路由表，同樣要求命中後立即呼叫原生 `read` 讀取對應生態檔 | 4 份 CVE 生態短檔（見 §2.2） |
 
-### 2.2 `web-exploitation` 結構與 12 份 Reference 清單
+### 2.2 `web-exploitation`（8 份）與 `web-cve-playbook`（4 份）清單
 
-`product/skills/web-exploitation/SKILL.md` 目標 ≤ 120 行（上限 6 KB），採三段結構：
-1. **症狀／線索 → 技術族路由表**：每行標「觀察到的症狀或入口特徵｜先查維度｜最小判別觀察｜對應 reference 檔名」。
-2. **組件指紋／版本線索 → CVE 路由表**：按技術棧導向 4 份 CVE 生態短檔，強調只有實際觀察到組件／版本／框架特徵時才讀取。
-3. **共用守則**：按需只讀命中檔；先以低成本判別確認執行面或可控面，再構造利用鏈；區分「過濾／編碼層阻擋」與「底層機制不存在」，不得因單次被擋過早寫成 `refuted`（承接 [B §8.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#82-路线优先级的-skill-内容增量) 撤回判別規則時的防過早放棄教訓）；無回顯驗證若需帶外訊號，只使用宿主受管被動 callback（`ctf_callback_*`），未配置時保留環境缺口。
+兩個入口 `SKILL.md` 皆控制在 ≤ 120 行（上限 6 KB），開頭皆加「必讀步驟」提醒模型本檔僅為路由表、命中後必須接著呼叫原生 `read` 讀取對應 `<file>` 絕對路徑，並保留共用守則（先判別再組鏈、區分過濾阻擋與機制不存在防過早 `refuted`、無回顯只用受管 `ctf_callback_*`）。
 
-| 檔名（位於 `web-exploitation/references/`） | 覆蓋範圍 |
+| 檔名（8 份位於 `web-exploitation/references/`，4 份 `cve-*` 位於 `web-cve-playbook/references/`） | 覆蓋範圍 |
 | --- | --- |
 | `injection-sql-nosql-cmd.md` | SQLi（聯合、報錯、布林、時間盲注、二次注入）、NoSQL（MongoDB 運算符與正則 oracle）、OS 命令注入與常見過濾繞過原語 |
 | `template-and-expression.md` | SSTI（Jinja2、Twig、Freemarker、Velocity、Pebble、Pongo2）、EL／SpEL／OGNL（含成員存取、靜態呼叫與版本差異如 OGNL 3.x） |
@@ -68,10 +68,10 @@
 
 ### 3.1 `method_index`（2b 形態）
 
-- **資料來源**：宿主從本 run 已複製並通過 `collectLayer` 校驗的 `skillRoot` 讀取已安裝 Skill，按目錄名字母序遍歷，對每個 `<name>/SKILL.md` 提取 frontmatter `name` 與 `description` 首句（正規化空白、截斷上限 72 字元，使 4 個 Skill＋16 份 reference 總序列化長度同在 1024 UTF-8 bytes 與字元上限內），再機械列出 `<name>/references/*.md` 去掉 `.md` 副檔名且按字母排序的檔名清單。單次 run 內讀取一次並快取，同時記錄每個 Skill `SKILL.md` 的副本 SHA-256 前 12 碼供 `prior_skills` 使用。
+- **資料來源**：宿主從本 run 已複製並通過 `collectLayer` 校驗的 `skillRoot` 讀取已安裝 Skill，按目錄名字母序遍歷，對每個 `<name>/SKILL.md` 提取 frontmatter `name` 與 `description` 首句（正規化空白、截斷上限 72 字元），再機械列出 `<name>/references/*.md` 去掉 `.md` 副檔名且按字母排序的檔名清單。單次 run 內讀取一次並快取，同時記錄每個 Skill `SKILL.md` 的副本 SHA-256 前 12 碼供 `prior_skills` 使用。
 - **呈現格式**：每條以單行緊湊字串呈現，例如：
-  `web-exploitation — <description 首句> [refs: auth-jwt-and-access, cve-http-proxy-auth, ...]`
-  若該 Skill 無 `references/*.md`，則省略 `[refs: ...]`。全產品 4 個 Skill＋16 份 reference 總序列化長度目標 < 1 KB（靜態檢查硬上限 1024 bytes）。
+  `web-exploitation — <description 首句> [refs: auth-jwt-and-access, deserialization-and-chains, ...]`
+  若該 Skill 無 `references/*.md`，則省略 `[refs: ...]`。全產品 5 個 Skill＋16 份 reference 總序列化約 1.16 KB UTF-8（757 字元；靜態檢查硬上限 `METHOD_INDEX_MAX_BYTES = 1536` bytes）。
 - **角色覆蓋與呈現時機**：
 
 | 角色 | 注入 `method_index` | 注入位置與去重 | 理由 |
@@ -118,9 +118,9 @@
    - 結構一致性：frontmatter `name` 與目錄同名；`SKILL.md` 路由表與實際 `references/*.md` 雙向對齊（無死鏈、無孤兒檔）；體積符合 §2.3 上限；技術族五段與 CVE 五欄齊備。
    - 邊界禁詞檢查：掃描全產品資產，確認不含 `BLOCKED_PUBLIC_OAST_HOSTS` 公共回連網域、運行時安裝指令、writeup 外部搜尋指令，以及本倉既有題目名／專屬路由／真實位址。
    - 靜態路由覆蓋審查：以脫敏通用情境矩陣（涵蓋 8 大技術族、4 類 CVE 指紋、純會話診斷、純離線計算、過濾阻擋誤判反例）人工核對入口切分與路由唯一定位，不消耗模型 token。
-3. **真實模型收益驗證（另行授權）**：
-   - 2026-11-28 實作與無模型驗收結果：`npm run typecheck`、`npm run build` 與 `npm run test:deterministic`（61 個測試檔、938 項全過，含新增 `method-index-and-prior-skills.test.ts` 8 項與更新後 `index-summary.test.ts` 8 項）全數通過，涵蓋上方第 1、2 層全部契約、體積（4 Skill 序列化 ≤ 1024 bytes；`web-exploitation/SKILL.md` 5,971 bytes／44 行；`clue-map.md` 4,517 bytes；12 份參考檔均於 6,717–10,006 bytes）、結構與禁用詞檢查；狀態更新為「機制與資產已落地，模型收益待實測」。
-   - 後續另行獲 token 預算授權時，以同版本配對 run 檢驗，沿用 [B §8.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#82-路线优先级的-skill-内容增量) 防退化準則：核心機制證實率與權威 exact judge 解出率為否決門檻，Skill 載入率與 Reference 讀取數只作輔助觀察。
+3. **真實模型觀察與後續配對驗證（另行授權）**：
+   - 2026-11-28 初版（`da50fef4`，4 Skill）通過 `typecheck`、`build` 與全套 61 檔／938 項確定性測試。同日 `EspressoCoffee` r7 實測觀察到 `method_index` 正常注入（3 角色各 1 次 full）、Coordinator 兩度精準點名並促成 `recon`／`domain-solver` 各成功調用 1 次 `skill`；但同時揭露 OpenCode 1.19.3 `<skill_files>` 10 檔抽樣截斷（漏列 `deserialization-and-chains.md`）且全 run 0 次 `read` 參考檔，該題未解出（17.0 分、401K tokens，屬特化 JVM `Continuation` 機制＋Solver 0 次 HTTP／callback 早收束）。
+   - 2026-11-28 依 r7 發現拆出 `web-cve-playbook`（5 Skill，單 Skill ≤ 10 份參考檔並寫入契約測試）、補強 `SKILL.md` 與角色檔 `read` 參考檔指令；`npm run typecheck`、`npm run build` 與 5 組受影響契約測試（101 項）全過。參考檔讀取率與跨題解題收益仍待後續獲授權之通用 Web 題配對 run 驗證（沿用 [B §8.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#82-路线优先级的-skill-内容增量) 防退化否決門檻）。
 
 ## 6. 已知限制與未決項
 

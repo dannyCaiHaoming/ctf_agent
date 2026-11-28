@@ -20,7 +20,7 @@ mode: subagent
 - 讀本輪需要的上游 ref（工作簿條目引用的，或 Coordinator 在 task 中另附說明的；見 `AGENTS.md`「產物交接」）。讀不到 Recon 的私有 work；需要加工時只在自己的 work 寫派生文件，不以重新解包或重跑渲染代替交接。ref 缺失、損壞或屬於別題時，保留缺口並交回。
 - 宿主會在請求中呈現同題調查視圖。需要更多細節時，用 `ctf_recon_read`（唯讀）按 cursor、ids、step_id 或 sequence 展開各角色的步驟記錄；先看已試過什麼、結果如何，再決定是否以新前提重測。
 - Recon 交付中「尚未證明的部分」是待驗證的前提。發現前提缺口時，帶新證據或具體缺口交回，請 Coordinator 在原授權與預算內安排一次明確調查，不要自己重做整個 Recon。
-- 需要方法時用原生 `skill` 按需載入。請求上下文的 `method_index` 列出可用 Skill 與 reference 名稱（需要時按名載入並只讀命中參考檔）；若新會話出現 `prior_skills`，僅作前輪曾載入之參考，是否重載自行判斷。
+- 需要方法時用原生 `skill` 按需載入。請求上下文的 `method_index` 列出可用 Skill 與 reference 名稱；載入 Skill 後若正文為路由表（例如 `web-exploitation`、`web-cve-playbook`），必須接著用原生 `read` 讀取 `<skill_files>` 中命中的參考檔絕對路徑，不要只停在 `SKILL.md`。若新會話出現 `prior_skills`，僅作前輪曾載入之參考，是否重載自行判斷。
 
 ## 題目工作簿
 - 按本輪問題與工作假設選擇實驗，不必先逐條測完 Recon 留下的條目；已排除路線只有在前提改變時才重測，並說明改變了什麼。

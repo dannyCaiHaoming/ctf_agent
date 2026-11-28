@@ -159,9 +159,10 @@ description 與開頭呈現會話、供給源碼／路由／版本與行為對�
 
 | Skill | 入口（誰指向它） | 決策來源 | 驗證層次 |
 | --- | --- | --- | --- |
-| `web-session-diagnosis`（v8，含兩份 Reference） | 原生發現；`method_index`；`coordinator.md` 要求在 task 中點名適用 Skill | 本文 §4–9；[B §3.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#32-已选定的建设切片从-web-输入到可观察效果的机制辨识)；[Web 知識資產與觸發機制 §2.1](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#21-四個產品-skill-分工) | 內容與靜態接線已核；真實 run 中選用與收益未驗證 |
+| `web-session-diagnosis`（v8，含兩份 Reference） | 原生發現；`method_index`；`coordinator.md` 要求在 task 中點名適用 Skill | 本文 §4–9；[B §3.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#32-已选定的建设切片从-web-输入到可观察效果的机制辨识)；[Web 知識資產與觸發機制 §2.1](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#21-五個產品-skill-分工單-skill--10-份參考檔硬上限) | 內容與靜態接線已核；真實 run 中選用與收益未驗證 |
 | `python-runtime-diagnosis`（含一份 Reference） | `domain-solver.md`「實驗與修正」按名指向；`method_index`；Coordinator 點名規則 | [B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) | 離線五例自檢通過；3 次真實 run 驗收未過；合成案例出現誤觸發 1 例 |
-| `recon-investigation`（v6，含一份 Reference） | `recon.md` 的指向行；`method_index` | `clue-map.md` 見 [Web 知識資產與觸發機制 §2.1](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#21-四個產品-skill-分工) | 靜態結構與無模型契約驗收通過；選用與收益未驗證 |
-| `web-exploitation`（v1，含 12 份 Reference） | `method_index`；原生發現與 Coordinator 點名 | [Web 解題知識資產與觸發機制 §2](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#2-產品資產佈局與內容契約) | 內容與無模型契約／靜態驗收通過；真實模型選用與收益未驗證 |
+| `recon-investigation`（v7，含一份 Reference） | `recon.md` 的指向行；`method_index` | `clue-map.md` 見 [Web 知識資產與觸發機制 §2.1](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#21-五個產品-skill-分工單-skill--10-份參考檔硬上限) | 靜態結構與無模型契約驗收通過；r7 觀察到載入但未讀 `clue-map.md`，收益未驗證 |
+| `web-exploitation`（v2，含 8 份技術族 Reference） | `method_index`；原生發現與 Coordinator 點名 | [Web 解題知識資產與觸發機制 §2](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#2-產品資產佈局與內容契約) | r7 觀察到點名並載入；已依 10 檔上限拆出 CVE 並補 `read` 指引，無模型驗收通過，收益未驗證 |
+| `web-cve-playbook`（v1，含 4 份 CVE 生態 Reference） | `method_index`；原生發現與 Coordinator 點名 | [Web 解題知識資產與觸發機制 §2](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#2-產品資產佈局與內容契約) | r7 後由 `web-exploitation` 拆出（避開 OpenCode 10 檔抽樣截斷），無模型契約驗收通過，收益未驗證 |
 
 註：2026-11-25 曾新增 `discriminating-experiment`（`ca3b9298`），經 2026-11-26 同版本 18 run 配對驗證觀察到規則臂 2/9 載入但均未證實機制，且 `ac5a1bc0` 實解率由 5/6 降至 2/6，已依 [B §8.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#82-路线优先级的-skill-内容增量) 撤回。

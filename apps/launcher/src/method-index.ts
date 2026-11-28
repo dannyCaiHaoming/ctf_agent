@@ -3,7 +3,9 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const INDEX_HEAD_CHARS = 72;
-export const METHOD_INDEX_MAX_BYTES = 1024;
+export const METHOD_INDEX_MAX_BYTES = 1536;
+/** OpenCode 1.19.3 native `skill` samples `<skill_files>` at 10 entries; keep every Skill at or below this cap. */
+export const MAX_SKILL_REFERENCES = 10;
 export const PRIOR_SKILL_NOTE = '上一輪同題同角色曾載入；是否重新載入由你判斷。';
 
 export interface InstalledSkill {

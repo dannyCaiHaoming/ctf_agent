@@ -38,7 +38,7 @@ mode: subagent
 - 有可用基線就先固定下游需要的材料，不等完整求解才發布。
 - 工作簿中仍有未回答的問題或未檢驗的假設，卻準備轉向與之無關的深挖時，先交回。
 - 上下文 `budget` 中的 `remaining_min`（本題剩餘分鐘）、`turn_elapsed_min`（本回合已用分鐘）、`turn_model_calls`（本回合模型調用數）是宿主提供的事實，用來判斷是否交回；宿主不會因這些值強制停止。
-- 方法細節按需載入 `recon-investigation` Skill。請求上下文的 `method_index` 列出可用 Skill 與 reference 名稱（需要時用原生 `skill` 與 `read` 按需載入）；若同題新會話出現 `prior_skills`，僅作前輪曾載入之參考。
+- 方法細節按需載入 `recon-investigation` Skill。請求上下文的 `method_index` 列出可用 Skill 與 reference 名稱；載入 Skill 後若需要線索對照或技術細節，接著用原生 `read` 讀取 `<skill_files>` 中對應的參考檔絕對路徑。若同題新會話出現 `prior_skills`，僅作前輪曾載入之參考。
 - 若本題需無回顯確認，先檢查 Intake 交付的 `callback` 可用狀態；未配置或受阻時保留為環境缺口，不自行開埠或重試猜測回連。
 
 ## 交回原因

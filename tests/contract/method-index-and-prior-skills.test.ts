@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { collectLayer } from '../../apps/launcher/src/launch.js';
-import { loadInstalledSkills, METHOD_INDEX_MAX_BYTES, PRIOR_SKILL_NOTE } from '../../apps/launcher/src/method-index.js';
+import { loadInstalledSkills, MAX_SKILL_REFERENCES, METHOD_INDEX_MAX_BYTES, PRIOR_SKILL_NOTE } from '../../apps/launcher/src/method-index.js';
 import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -157,7 +157,7 @@ describe('Suite A: loadInstalledSkills and method_index formatting', () => {
     });
   });
 
-  it('loads real product skills via collectLayer within the 1024-byte method_index cap', async () => {
+  it('loads real product skills via collectLayer within the method_index byte cap', async () => {
     const root = makeTempDir('real-skills-');
     const skillRoot = join(root, 'skills');
     await copyRealSkillsTo(skillRoot);
@@ -166,16 +166,19 @@ describe('Suite A: loadInstalledSkills and method_index formatting', () => {
     expect(installed.map(s => s.name)).toEqual([
       'python-runtime-diagnosis',
       'recon-investigation',
+      'web-cve-playbook',
       'web-exploitation',
       'web-session-diagnosis'
     ]);
     expect(installed.find(s => s.name === 'recon-investigation')!.references).toEqual(['clue-map']);
-    expect(installed.find(s => s.name === 'web-exploitation')!.references).toEqual([
-      'auth-jwt-and-access',
+    expect(installed.find(s => s.name === 'web-cve-playbook')!.references).toEqual([
       'cve-http-proxy-auth',
       'cve-java-jvm',
       'cve-js-node',
-      'cve-python-php',
+      'cve-python-php'
+    ]);
+    expect(installed.find(s => s.name === 'web-exploitation')!.references).toEqual([
+      'auth-jwt-and-access',
       'deserialization-and-chains',
       'file-upload-and-path',
       'injection-sql-nosql-cmd',
@@ -184,6 +187,9 @@ describe('Suite A: loadInstalledSkills and method_index formatting', () => {
       'template-and-expression',
       'xxe-and-xml-parsers'
     ]);
+    for (const skill of installed) {
+      expect(skill.references.length).toBeLessThanOrEqual(MAX_SKILL_REFERENCES);
+    }
 
     const serialized = JSON.stringify(installed.map(s => s.line));
     expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(METHOD_INDEX_MAX_BYTES);
@@ -205,7 +211,7 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
       contextDeliveries: [{ version: reconFull.version, placement: 'chat.message', messageID: 'rm1' }]
     });
     expect(service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'recon-1').at(-1)!.detail).toMatchObject({
-      method_index_count: 4
+      method_index_count: 5
     });
 
     store.note({ run: 'A', challenge: 'X', session: 'recon-1', role: 'recon', call: 'f2', message: 'm2' }, { slot: 'facts', text: 'second fact' }, () => true);
@@ -237,7 +243,7 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
     expect(coordCompact).toMatchObject({ mode: 'full', method_index: expectedLines });
     expect(service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'root').at(-1)!.detail).toMatchObject({
       delivery: 'compaction_context',
-      method_index_count: 4
+      method_index_count: 5
     });
 
     // 4. reference: full -> unchanged on same visibleVersion -> compacting
@@ -253,7 +259,7 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
       contextDeliveries: [{ version: refFull.version, placement: 'chat.message', messageID: 'rf1' }]
     });
     expect(service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'ref-1').at(-1)!.detail).toMatchObject({
-      method_index_count: 4
+      method_index_count: 5
     });
 
     // 5. Excluded roles never receive method_index
@@ -277,7 +283,7 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
     const fNoWb = makeFixture({ context: { workbook: false, methodIndex: true } });
     await copyRealSkillsTo(fNoWb.skillRoot);
     const coord = parseBody(await prepare(fNoWb.service, 'root', { messageID: 'm5', placement: 'chat.message' }));
-    expect(coord.method_index).toHaveLength(4);
+    expect(coord.method_index).toHaveLength(5);
     await expect(prepare(fNoWb.service, 'critic-1', { messageID: 'm6', placement: 'chat.message' })).resolves.toEqual({});
   });
 });
@@ -405,12 +411,13 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       .rejects.toThrow(/denied: read path/);
   });
 
-  it('validates bidirectional reference links, size caps, hygiene禁詞 and required section/field structures', () => {
+  it('validates bidirectional reference links, <=10 refs/Skill OpenCode cap, size caps, hygiene and required structures', () => {
     const skillsDir = join(PRODUCT_DIR, 'skills');
     const skillDirs = readdirSync(skillsDir).sort();
     expect(skillDirs).toEqual([
       'python-runtime-diagnosis',
       'recon-investigation',
+      'web-cve-playbook',
       'web-exploitation',
       'web-session-diagnosis'
     ]);
@@ -420,13 +427,18 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       const skillText = readFileSync(join(dir, 'SKILL.md'), 'utf8');
       const refsDir = join(dir, 'references');
       const actualRefs = readdirSync(refsDir).filter(n => n.endsWith('.md')).sort();
+      // Guard against OpenCode 1.19.3 `<skill_files>` 10-file sampling truncation (observed in r7).
+      expect(actualRefs.length).toBeLessThanOrEqual(MAX_SKILL_REFERENCES);
       const linkedRefs = [...new Set([...skillText.matchAll(/references\/([a-z0-9-]+\.md)/g)].map(m => m[1]!))].sort();
       expect(linkedRefs).toEqual(actualRefs);
     }
 
-    const webSkill = readFileSync(join(skillsDir, 'web-exploitation', 'SKILL.md'), 'utf8');
-    expect(Buffer.byteLength(webSkill, 'utf8')).toBeLessThanOrEqual(6144);
-    expect(webSkill.split(/\r?\n/).length).toBeLessThanOrEqual(120);
+    for (const newSkill of ['web-exploitation', 'web-cve-playbook']) {
+      const text = readFileSync(join(skillsDir, newSkill, 'SKILL.md'), 'utf8');
+      expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(6144);
+      expect(text.split(/\r?\n/).length).toBeLessThanOrEqual(120);
+      expect(text).toContain('read');
+    }
 
     const clueMap = readFileSync(join(skillsDir, 'recon-investigation', 'references', 'clue-map.md'), 'utf8');
     expect(Buffer.byteLength(clueMap, 'utf8')).toBeLessThanOrEqual(5120);
@@ -442,17 +454,24 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
 
     const webRefsDir = join(skillsDir, 'web-exploitation', 'references');
     const webRefs = readdirSync(webRefsDir).filter(n => n.endsWith('.md')).sort();
-    expect(webRefs).toHaveLength(12);
+    expect(webRefs).toHaveLength(8);
     for (const file of webRefs) {
       const content = readFileSync(join(webRefsDir, file), 'utf8');
       const bytes = Buffer.byteLength(content, 'utf8');
       expect(bytes).toBeGreaterThanOrEqual(3072);
       expect(bytes).toBeLessThanOrEqual(10240);
-      if (file.startsWith('cve-')) {
-        for (const label of cveLabels) expect(content).toContain(label);
-      } else {
-        for (const heading of techHeadings) expect(content).toContain(heading);
-      }
+      for (const heading of techHeadings) expect(content).toContain(heading);
+    }
+
+    const cveRefsDir = join(skillsDir, 'web-cve-playbook', 'references');
+    const cveRefs = readdirSync(cveRefsDir).filter(n => n.endsWith('.md')).sort();
+    expect(cveRefs).toHaveLength(4);
+    for (const file of cveRefs) {
+      const content = readFileSync(join(cveRefsDir, file), 'utf8');
+      const bytes = Buffer.byteLength(content, 'utf8');
+      expect(bytes).toBeGreaterThanOrEqual(3072);
+      expect(bytes).toBeLessThanOrEqual(10240);
+      for (const label of cveLabels) expect(content).toContain(label);
     }
 
     // Hygiene scan across all product/skills/** files
