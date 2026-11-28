@@ -17,7 +17,8 @@ import { createHttpTools, CookieJar, HttpRefused, type AuthorizedHttpEntry } fro
 import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, type CallbackBackend } from './callback-tools.js';
-import { effectiveDeployment, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
+import { effectiveContext, effectiveDeployment, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
+import { loadInstalledSkills, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { checkReachable } from './run-prep.js';
 
@@ -179,8 +180,8 @@ interface Preparation {sessionID:string;execution:string;version:string;director
 interface Outside { execute: () => Promise<unknown> }
 
 export interface ControlOptions {
-  /** Projection content (Recon redesign §4); omitted means index summary with the workbook on. */
-  context?: {index:'summary'|'full';workbook:boolean};
+  /** Projection content (Recon redesign §4 / Web knowledge §3); omitted fields take defaults. */
+  context?: Partial<ContextSettings>;
   experienceStore?: ExperienceStore;
   completionJudges?:Readonly<Record<string,CompletionJudge>>;
   runId?: string;
@@ -459,6 +460,7 @@ export class ControlService {
             if(this.projectionFailures.has(sessionID))throw new ControlDenied('context projection unavailable');
             const deliveries=this.contextDeliveries(sessionID,body.contextDeliveries);
             const admitted=this.admit(binding!,body);
+            if(deliveries.length)this.presentedSessions.add(sessionID);
             for(const detail of deliveries)this.record(sessionID,'context.presented',true,undefined,{...detail,delivery:'model_request',admitNo:admitted.admitNo});
             return admitted;
           }
@@ -535,7 +537,17 @@ export class ControlService {
   }
   private async processEvent(sessionID:string,body:Record<string,unknown>) {
     const binding=this.bindings.get(sessionID),part=body.part as any;
-    if(!binding||!CHALLENGE_ROLES.includes(binding.role)||!binding.challengeId||part?.sessionID!==sessionID||part.type!=='tool'||!part.callID)return;
+    if(!binding||part?.sessionID!==sessionID||part.type!=='tool'||!part.callID)return;
+    if(part.tool==='skill') {
+      const pendingKey=`${sessionID}/${part.callID}`;
+      if(part.state?.status==='error'){this.pendingSkillCalls.delete(pendingKey);}
+      else if(part.state?.status==='completed') {
+        const rawName=typeof part.state?.input?.name==='string'&&part.state.input.name.trim()?part.state.input.name.trim():this.pendingSkillCalls.get(pendingKey);
+        this.pendingSkillCalls.delete(pendingKey);
+        this.recordCompletedSkill(binding,rawName);
+      }
+    }
+    if(!CHALLENGE_ROLES.includes(binding.role)||!binding.challengeId)return;
     if(String(part.tool).startsWith('ctf_recon_')||String(part.tool).startsWith('ctf_experience_'))return;
     const scope=this.processScope(binding,{callID:part.callID,messageID:part.messageID}),store=this.options.experienceStore;
     if(!store)return;
@@ -651,7 +663,50 @@ export class ControlService {
    * Any change sends the whole view; text is cleaned again at presentation so later-added secrets are covered.
    */
   private readonly coordinatorBases=new Map<string,Map<string,WorkbookBase>>();
-  private prepareCoordinatorContext(binding:Binding,body:Record<string,unknown>,store:ExperienceStore) {
+  private installedSkillsPromise?: Promise<InstalledSkill[]>;
+  private readonly pendingSkillCalls = new Map<string, string>();
+  private readonly sessionSkillLoads = new Map<string, { sessionID: string; challengeId: string; role: Role; skills: string[]; order: number }>();
+  private skillLoadOrder = 0;
+  private readonly presentedSessions = new Set<string>();
+  private getInstalledSkills(): Promise<InstalledSkill[]> {
+    if (!this.installedSkillsPromise) {
+      this.installedSkillsPromise = loadInstalledSkills(this.options.skillRoot).catch(error => {
+        this.installedSkillsPromise = undefined;
+        throw error;
+      });
+    }
+    return this.installedSkillsPromise;
+  }
+  private recordCompletedSkill(binding: Binding | undefined, skillName: unknown): void {
+    if (!binding || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return;
+    if (typeof skillName !== 'string') return;
+    const name = skillName.trim();
+    if (!name) return;
+    const existing = this.sessionSkillLoads.get(binding.sessionID);
+    if (!existing) {
+      this.sessionSkillLoads.set(binding.sessionID, { sessionID: binding.sessionID, challengeId: binding.challengeId, role: binding.role, skills: [name], order: ++this.skillLoadOrder });
+      return;
+    }
+    if (!existing.skills.includes(name)) {
+      existing.skills.push(name);
+      existing.order = ++this.skillLoadOrder;
+    }
+  }
+  private resolvePriorSkills(binding: Binding, installed: readonly InstalledSkill[]): PriorSkillsPayload | undefined {
+    if (!this.contextSettings().priorSkills || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
+    const byName = new Map(installed.map(s => [s.name, s]));
+    const prior = [...this.sessionSkillLoads.values()]
+      .filter(e => e.sessionID !== binding.sessionID && e.challengeId === binding.challengeId && e.role === binding.role)
+      .sort((a, b) => b.order - a.order);
+    for (const entry of prior) {
+      const matched = entry.skills.map(name => byName.get(name)).filter((s): s is InstalledSkill => !!s);
+      if (matched.length > 0) {
+        return { note: PRIOR_SKILL_NOTE, records: matched.map(s => ({ name: s.name, version: `sha256:${s.sha256.slice(0, 12)}`, source: 'product' as const })) };
+      }
+    }
+    return undefined;
+  }
+  private async prepareCoordinatorContext(binding:Binding,body:Record<string,unknown>,store:ExperienceStore) {
     const run=this.options.runId??'run',placement=body.placement,executions=this.executionSnapshot();
     const clean=(text:string)=>redactProgressText(String(store.clean(text)),this.options.redactions);
     const challenges=(this.options.challenges??[]).map(c=>{
@@ -664,6 +719,9 @@ export class ControlService {
           ...(unreachable?{target_unreachable:{origin:unreachable.origin,first_seen_at:new Date(unreachable.firstSeenAt).toISOString(),count:unreachable.count,confirmed_at:new Date(unreachable.confirmedAt).toISOString()}}:{})}};
     }).filter(c=>c.active).map(({active:_a,...c})=>c);
     const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-Date.now())/60000),clean,undefined,binding.role==='recovery-critic'?'recovery-critic':'coordinator');
+    const settings=this.contextSettings();
+    const installed=binding.role==='coordinator'&&settings.methodIndex?await this.getInstalledSkills():[];
+    const methodIndex=installed.map(s=>s.line);
     const current=coordinatorBase(workbook.view,digest),version=current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     ControlService.remember(this.coordinatorBases,binding.sessionID,version,current,16);
@@ -673,20 +731,44 @@ export class ControlService {
     const base=placement==='compacting'||!visible?undefined:this.coordinatorBases.get(binding.sessionID)?.get(visible);
     const delta=base?coordinatorDelta(workbook.view,current,base):null;
     const mode=delta?'delta':'full';
-    const text='[CTF investigation context]\n'+JSON.stringify(delta?{mode,version,base_version:visible,workbook:delta}:{mode,version,workbook:workbook.view});
+    const text='[CTF investigation context]\n'+JSON.stringify(delta?{mode,version,base_version:visible,workbook:delta}:{mode,version,workbook:workbook.view,...(methodIndex.length?{method_index:methodIndex}:{})});
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:null,version,mode,...(delta?{base_version:visible}:{}),placement,
+      ...(methodIndex.length&&!delta?{method_index_count:methodIndex.length}:{}),
       workbook:{sent:delta?'entries':'full',challenges:challenges.map(c=>c.id),included_ids:workbook.included_ids,omitted_ids:workbook.view.coverage.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),failed_ids:workbook.view.coverage.failed_ids,truncated_ids:workbook.view.coverage.truncated_ids,collapsed:workbook.view.coverage.collapsed,chars:workbook.chars},
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
     else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
     return {text,version};
   }
-  private contextSettings(){return this.options.context??{index:'summary' as const,workbook:true};}
+  private async prepareReferenceContext(binding:Binding,body:Record<string,unknown>) {
+    const installed=await this.getInstalledSkills();
+    const methodIndex=this.contextSettings().methodIndex?installed.map(s=>s.line):[];
+    const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
+    const placement=body.placement;
+    const isInitialFull=!visible&&placement!=='compacting'&&!this.presentedSessions.has(binding.sessionID);
+    const priorSkills=isInitialFull&&binding.role==='reference'?this.resolvePriorSkills(binding,installed):undefined;
+    if(methodIndex.length===0&&!priorSkills){this.projectionFailures.delete(binding.sessionID);return {};}
+    const version=digest({role:binding.role,method_index:methodIndex});
+    this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
+    this.projectionFailures.delete(binding.sessionID);
+    if(placement!=='compacting'&&visible===version)return {version,unchanged:true};
+    const payload={mode:'full',version,...(methodIndex.length?{method_index:methodIndex}:{}),...(priorSkills?{prior_skills:priorSkills}:{})};
+    const text='[CTF investigation context]\n'+JSON.stringify(payload);
+    const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId??null,version,mode:'full',placement,
+      method_index_count:methodIndex.length,...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
+      sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
+    if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
+    else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
+    return {text,version};
+  }
+  private contextSettings(){return effectiveContext(this.options.context);}
   private async prepareContext(binding:Binding,body:Record<string,unknown>) {
     const placement=body.placement;
     if(placement!=='chat.message'&&placement!=='tool.execute.after'&&placement!=='compacting')throw new ControlDenied('context placement');
     const store=this.options.experienceStore;
-    if(store&&(binding.role==='coordinator'||binding.role==='recovery-critic')){if(!this.contextSettings().workbook){this.projectionFailures.delete(binding.sessionID);return {};}return this.prepareCoordinatorContext(binding,body,store);}
+    if(binding.role==='recovery-critic'){if(!store||!this.contextSettings().workbook){this.projectionFailures.delete(binding.sessionID);return {};}return this.prepareCoordinatorContext(binding,body,store);}
+    if(binding.role==='coordinator'){if(store&&this.contextSettings().workbook)return this.prepareCoordinatorContext(binding,body,store);return this.prepareReferenceContext(binding,body);}
+    if(binding.role==='reference')return this.prepareReferenceContext(binding,body);
     if(!store||!binding.challengeId||!['recon','domain-solver','engineer'].includes(binding.role)){this.projectionFailures.delete(binding.sessionID);return {};}
     const run=this.options.runId??'run',challenge=findChallenge(this.options.challenges??[],binding.challengeId);
     const rows=store.allRecords(run,binding.challengeId);
@@ -700,12 +782,17 @@ export class ControlService {
     if(!lessons){lessons=signals.query?store.search({query:signals.query,limit:3}).results.map(r=>store.lessonSummary(r.id!,r.version)):[];this.lessonCache.set(binding.sessionID,{key,lessons});}
     const state=this.contextState(binding,view);
     const settings=this.contextSettings(),summaryMode=settings.index==='summary';
+    const isMethodRole=binding.role==='recon'||binding.role==='domain-solver';
+    const installed=isMethodRole&&(settings.methodIndex||settings.priorSkills)?await this.getInstalledSkills():[];
+    const methodIndex=isMethodRole&&settings.methodIndex?installed.map(s=>s.line):[];
     const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(binding,challenge,state.publications)):null;
     // Retrieval signals change with every observation; they go to the audit, not into the model-visible text.
     const experience={status:signals.query?'searched':'no_signals',source_limits:{statement_chars:8000,material_names:16,decision_rows:8,tool_rows:4},lessons,reference_only:true};
     // full: the version covers the complete store index (via its fingerprint); summary: only the mechanical summary (Recon redesign §4).
     const summary=summaryMode?indexSummary(view):null,summaryHash=summary?digest(summary):'';
-    const version=summaryMode?digest({summary,state,experience,workbook:workbook?.view}):digest({index:view.fingerprint,state,experience,workbook:workbook?.view});
+    const version=summaryMode
+      ?digest({summary,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{})})
+      :digest({index:view.fingerprint,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{})});
     // Per-field hashes: a delta carries only the state fields that changed, and the experience block only when the presented lesson set changed.
     const stateHashes=Object.fromEntries(Object.entries(state).map(([k,v])=>[k,digest(v)])),publicationHashes=new Map(state.publications.map(p=>[p.ref,digest(p)]));
     const experienceHash=digest({status:experience.status,lessons:lessons.map(l=>[l.id,l.version])}),wbBase=workbook?workbookBase(workbook.view,digest):null,workbookHash=wbBase?.hash??null;
@@ -717,27 +804,31 @@ export class ControlService {
     if(placement!=='compacting'&&visible===version)return {version,unchanged:true};
     // Append-only: a visible base yields only what changed since it; otherwise (first, compaction, restart) the full projection.
     const base=placement==='compacting'||!visible?undefined:this.contextBases.get(binding.sessionID)?.get(visible);
+    const isInitialFull=!base&&!visible&&placement!=='compacting'&&!this.presentedSessions.has(binding.sessionID);
+    const priorSkills=isInitialFull&&isMethodRole?this.resolvePriorSkills(binding,installed):undefined;
     const changed=base?view.all.filter(e=>base.entries.get(e.id)!==entries.get(e.id)):[];
     const workbookPart=()=>{if(!workbook||!wbBase)return {};if(!base)return {workbook:workbook.view};const d=base.workbook?workbookDelta(workbook.view,wbBase,base.workbook):{mode:'full',...workbook.view};return d?{workbook:d}:{};};
     // Summary mode: same-fingerprint hints replace the index as the visible record of what was already tried.
     const repeats=summaryMode?repeatsOf(view.all,base?changed.filter(e=>e.status!=='running'):[]):[];
     const recentRepeats=summaryMode&&!base?new Map(repeatsOf(view.all,view.all.filter(e=>view.recent.some(r=>r.id===e.id))).map(r=>[r.id,r.repeat_of])):new Map();
     const current_question={source:'the native dispatch message of this session, kept unmodified in history',execution:[...this.executions.values()].find(e=>e.childID===binding.sessionID&&e.state==='running')?.ref??null,role:binding.role};
+    const methodFields=!base?{...(methodIndex.length?{method_index:methodIndex}:{}),...(priorSkills?{prior_skills:priorSkills}:{})}:{};
     const payload:any=summaryMode
       ?(base?{mode:'delta',version,base_version:visible,...(base.summary!==summaryHash?{index_summary:summary}:{}),...(repeats.length?{repeats}:{}),
           ...ControlService.stateDelta(state,stateHashes,publicationHashes,base),...workbookPart(),...(base.experience!==experienceHash?{experience}:{})}
         :{mode:'full',version,current_question,index_summary:summary,recent:view.recent.map(r=>recentRepeats.has(r.id)?{...r,repeat_of:recentRepeats.get(r.id)}:r),state,...workbookPart(),experience,interpretation:view.interpretation,
-          guidance:SUMMARY_GUIDANCE})
+          guidance:SUMMARY_GUIDANCE,...methodFields})
       :(base?{mode:'delta',version,base_version:visible,
           index:{entries:changed,coverage:{total:view.all.length,changed_since_base:true}},
           ...ControlService.stateDelta(state,stateHashes,publicationHashes,base),...workbookPart(),...(base.experience!==experienceHash?{experience}:{})}
         :{mode:'full',version,current_question,
           index:{entries:view.index,coverage:view.coverage},recent:view.recent,state,...workbookPart(),experience,interpretation:view.interpretation,
-          guidance:FULL_INDEX_GUIDANCE});
+          guidance:FULL_INDEX_GUIDANCE,...methodFields});
     const text='[CTF investigation context]\n'+JSON.stringify(payload);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId,version,
       ...(base?{base_version:visible}:{}),mode:payload.mode,placement,record_ids:summaryMode?[]:payload.index.entries.map((e:any)=>e.id),recent_ids:base?[]:view.recent.map(s=>s.id),coverage:summaryMode?{total:view.all.length}:payload.index.coverage,
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8'),experience_refs:lessons.map(l=>`lesson:${l.id}@${l.version}`),retrieval:{query:signals.query??null,signals:signals.signals},
+      ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
       ...(workbook?{workbook:{hash:workbookHash,sent:!base?'full':base.workbook?.hash!==workbookHash?'entries':false,included_ids:workbook.included_ids,omitted_ids:workbook.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),chars:workbook.chars}}:{}),
       index_mode:settings.index,repeat_ids:summaryMode?[...repeats.map(r=>r.id),...recentRepeats.keys()]:[]};
     // Native compaction consumes the hook context immediately; other placements are presented with the next admitted request.
@@ -1210,6 +1301,9 @@ export class ControlService {
         return { allowed: true, taskBackground: background };
       }
       return { allowed: true, taskDescription: `[ctf:${ref}]`, taskBackground: background };
+    }
+    if (tool === 'skill' && typeof args.name === 'string' && args.name.trim() && typeof body.callID === 'string' && body.callID) {
+      this.pendingSkillCalls.set(`${binding.sessionID}/${body.callID}`, args.name.trim());
     }
     return { allowed: true };
   }
@@ -1897,6 +1991,13 @@ export class ControlService {
 
   /** Audit correlation only: ties the task call to the child session reported by OpenCode, and releases an unconsumed pending slot. */
   private toolAfter(sessionID: string, body: Record<string, unknown>): { ok: true } | Outside {
+    if (body.tool === 'skill') {
+      const callID = typeof body.callID === 'string' ? body.callID : '';
+      const name = callID ? this.pendingSkillCalls.get(`${sessionID}/${callID}`) : undefined;
+      if (callID) this.pendingSkillCalls.delete(`${sessionID}/${callID}`);
+      if (name) this.recordCompletedSkill(this.bindings.get(sessionID), name);
+      return { ok: true };
+    }
     if (body.tool === 'task') {
       const metadata = (body.metadata && typeof body.metadata === 'object' ? body.metadata : {}) as Record<string, unknown>;
       const child = typeof metadata.sessionId === 'string' ? metadata.sessionId : undefined;

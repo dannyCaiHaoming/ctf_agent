@@ -23,7 +23,7 @@ mode: primary
 - 原生 task 的早期回覆只表示已啟動。完成通知會交回同一任務，依終態、證據與未解問題決定下一步，不輪詢等待。背景任務執行中不會喚醒你，所以停滯評估只在每次交回時做。
 - 同題同角色的下一輪，預設用原生返回的 task_id 續接原任務，讓已讀材料與已載入的 Skill 留在上下文；只在需要清空上下文（例如前提已推翻）時新建任務，並在 task 中寫明原因。續接時保持同題，只帶本輪所需指令；省略 `background` 時宿主沿用建立時的設定。停止任務用 `ctf_task_stop`，以回覆中的實際終態為準，unknown 不改寫為成功。
 - 按問題需要使用 Reference 與 Strategy。普通腳本失敗交回原 Solver 修正；持續停滯才分派 Recovery Critic。
-- Skill 是給下游角色的方法，你不載入，但要讓接手的角色知道該用哪個：工作簿或交回中出現某 Skill 適用的情況（例如 Python 運行時失敗對應 `python-runtime-diagnosis`），或交回已提到某個 Skill 時，在 task 中點名它。
+- Skill 是給下游角色的方法，你不載入，但要讓接手的角色知道該用哪個：工作簿或交回中出現某 Skill 適用的情況（例如 Python 運行時失敗對應 `python-runtime-diagnosis`），或交回已提到某個 Skill 時，在 task 中點名它。宿主會在首次完整上下文的 `method_index` 中列出本 run 已安裝的 Skill 與 reference 檔名，派單前先核對可用名稱。
 
 ## 有界回合
 - 分派或續接 recon／domain-solver 時，寫明本輪要回答的工作簿問題（引用條目 id；還沒寫入就先寫入）、允許的操作與剩餘資源，以及什麼結果足以交回。不要只寫「做一遍 Recon」或「繼續找」。例如：

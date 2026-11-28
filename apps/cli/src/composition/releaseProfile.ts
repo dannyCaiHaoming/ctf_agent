@@ -1,8 +1,18 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
-export interface ContextSettings { index: 'summary' | 'full'; workbook: boolean }
-export const DEFAULT_CONTEXT: ContextSettings = { index: 'summary', workbook: true };
+export interface ContextSettings {
+  index: 'summary' | 'full';
+  workbook: boolean;
+  methodIndex: boolean;
+  priorSkills: boolean;
+}
+export const DEFAULT_CONTEXT: ContextSettings = {
+  index: 'summary',
+  workbook: true,
+  methodIndex: true,
+  priorSkills: true
+};
 /** Effective projection settings: omitted keys take the defaults. */
 export function effectiveContext(value: Partial<ContextSettings> | undefined): ContextSettings { return { ...DEFAULT_CONTEXT, ...(value ?? {}) }; }
 
@@ -127,9 +137,11 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   }
   if (profile.context !== undefined) {
     const context = profile.context as Record<string, unknown>;
-    if (!context || typeof context !== 'object' || Array.isArray(context) || Object.keys(context).some(k => !['index', 'workbook'].includes(k)) ||
+    if (!context || typeof context !== 'object' || Array.isArray(context) || Object.keys(context).some(k => !['index', 'workbook', 'methodIndex', 'priorSkills'].includes(k)) ||
       (context.index !== undefined && context.index !== 'summary' && context.index !== 'full') ||
-      (context.workbook !== undefined && typeof context.workbook !== 'boolean')) throw new Error('invalid context settings');
+      (context.workbook !== undefined && typeof context.workbook !== 'boolean') ||
+      (context.methodIndex !== undefined && typeof context.methodIndex !== 'boolean') ||
+      (context.priorSkills !== undefined && typeof context.priorSkills !== 'boolean')) throw new Error('invalid context settings');
   }
   const budget = profile.budget as Record<string, unknown>;
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('invalid budget');

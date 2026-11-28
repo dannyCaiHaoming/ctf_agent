@@ -1,6 +1,6 @@
 # design v1 B 詳細 design：Skill 找得到、用得對
 
-**狀態（2026-11-20）：已落地。Web Skill 入口與條件分區已提交（現為 v7），正確選用與收益未驗證（§9）；觸發位置的兩項候選已在 harness 備好單變量對照（無模型自檢通過），模型對照待授權，不進產品（§10）；三個 Skill 的現況見 §11。**
+**狀態（2026-11-28）：已落地（無模型契約與靜態驗收通過）。** Web Skill 入口與條件分區（現為 v8）收益未驗證（§9）；§10 兩項觸發機制（`method_index` 2b 與 `prior_skills`）已於 2026-11-28 落進產品並通過無模型契約驗收（細節見 [Web 解題知識資產與觸發機制](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md)），真實模型收益待驗證；資產現況見 §11。
 
 本文是 [核心設計 v1](2026-10-22-ctf-agent-design-v1.md) §2 B 的詳細子文件。沿用 [A／B 資產設計](2026-10-22-design-v1-ab-product-assets.md) 的原生發現、按需載入、固定副本與受控讀取，不另建知識路由系統。
 
@@ -130,7 +130,7 @@ description 與開頭呈現會話、供給源碼／路由／版本與行為對�
 
 ## 10. 常駐原則與跨 session 的方法承接
 
-**狀態（2026-11-27）：產品端暫緩；harness 端的單變量對照已備好，模型對照待授權。** [固定決策點診斷](2026-11-18-design-v1-fixed-decision-point-diagnosis.md)的 Q2、Q4 在現有對照中未成立，所以不改角色檔、不改 host。但真實 run 的觸發基礎率極低（先前 56 個有審計的 run 中 Solver 只有 2 個調用過 `skill`，384 次派單點名 Skill 只有 3 次，見 [runtime 復盤](../analysis/2026-11-18-runtime-attribution-run-review.md)；`manual-spotcheck-20261126` 同樣僅 `RustAction` 載入 1 次，解出的 `ac5a1bc0` 與 `ezoj` 均為 0 次），而合成短上下文兩變體都會載入，兩者的差距正是兩項候選要回答的問題。2026-11-27 用戶決定目前不換模型（固定 `deepseek-v4.1-flash`；所引 2026-11-18 內容邊界已於 2026-11-28 撤銷，見 [B §7.1](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)），本節維持產品端暫緩的主因仍是觸發基礎率極低，待[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)累積更多未解題歸因並確認方法知識缺口佔比後，再評估依先前門檻解凍常駐精簡索引對照。
+**狀態（2026-11-28）：產品端已落地並通過無模型契約驗收，取消先跑兩批合成模型對照的前置門檻；真實模型收益待實測。** [固定決策點診斷](2026-11-18-design-v1-fixed-decision-point-diagnosis.md)的 Q2、Q4 在現有對照中未成立，而真實 run 的觸發基礎率極低（56 個有審計的 run 中 Solver 僅 2 次調用 `skill`，384 次派單點名 Skill 僅 3 次，見 [runtime 復盤](../analysis/2026-11-18-runtime-attribution-run-review.md)；`manual-spotcheck-20261126` 同樣僅 `RustAction` 載入 1 次）。2026-11-28 撤銷不寫利用鏈邊界後（[B §7.1](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)），已將 `method_index`（2b：含 `references/` 檔名清單，覆蓋 `recon`、`domain-solver`、`reference`、`coordinator`）與 `prior_skills` 實作進產品並通過無模型契約測試，把真實模型預算留給後續整題配對 run；完整介面與驗收證據見 [Web 解題知識資產與觸發機制 §3、§5](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#3-觸發與承接機制method_index2b與-prior_skills)。以下保留原 harness 單變量對照準備紀錄供追溯。
 
 **常駐原則與按需知識的劃分。** 目前按需載入要求模型在最容易判斷錯誤時，先辨認自己缺哪項知識，再想到 Skill、選對名稱、載入、找到 Reference、採用並寫回工作簿；[B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) 的樣本已出現載入後未讀 Reference、交回修正但條目未改、新 session 未繼承方法三種不同失敗。候選做法：在固定位置常駐一份精簡方法索引，每個 Skill 一行（名稱與適用條件），正文仍按需載入。代價是常駐文字增加，且可能與既有 description 重複。
 
@@ -159,8 +159,9 @@ description 與開頭呈現會話、供給源碼／路由／版本與行為對�
 
 | Skill | 入口（誰指向它） | 決策來源 | 驗證層次 |
 | --- | --- | --- | --- |
-| `web-session-diagnosis`（v7，含兩份 Reference） | 原生發現；`coordinator.md` 要求在 task 中點名適用 Skill | 本文 §4–9；[B §3.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#32-已选定的建设切片从-web-输入到可观察效果的机制辨识) | 內容與靜態接線已核；真實 run 中選用與收益未驗證 |
-| `python-runtime-diagnosis`（含一份 Reference） | `domain-solver.md`「實驗與修正」按名指向；Coordinator 點名規則 | [B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) | 離線五例自檢通過；3 次真實 run 驗收未過；合成案例出現誤觸發 1 例 |
-| `recon-investigation`（v5） | `recon.md` 的指向行 | 尚無專屬 design 條目；載入統計見 [runtime 復盤](../analysis/2026-11-18-runtime-attribution-run-review.md) | 選用與收益未驗證；是否補設計條目待用戶決定 |
+| `web-session-diagnosis`（v8，含兩份 Reference） | 原生發現；`method_index`；`coordinator.md` 要求在 task 中點名適用 Skill | 本文 §4–9；[B §3.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#32-已选定的建设切片从-web-输入到可观察效果的机制辨识)；[Web 知識資產與觸發機制 §2.1](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#21-四個產品-skill-分工) | 內容與靜態接線已核；真實 run 中選用與收益未驗證 |
+| `python-runtime-diagnosis`（含一份 Reference） | `domain-solver.md`「實驗與修正」按名指向；`method_index`；Coordinator 點名規則 | [B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) | 離線五例自檢通過；3 次真實 run 驗收未過；合成案例出現誤觸發 1 例 |
+| `recon-investigation`（v6，含一份 Reference） | `recon.md` 的指向行；`method_index` | `clue-map.md` 見 [Web 知識資產與觸發機制 §2.1](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#21-四個產品-skill-分工) | 靜態結構與無模型契約驗收通過；選用與收益未驗證 |
+| `web-exploitation`（v1，含 12 份 Reference） | `method_index`；原生發現與 Coordinator 點名 | [Web 解題知識資產與觸發機制 §2](2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#2-產品資產佈局與內容契約) | 內容與無模型契約／靜態驗收通過；真實模型選用與收益未驗證 |
 
 註：2026-11-25 曾新增 `discriminating-experiment`（`ca3b9298`），經 2026-11-26 同版本 18 run 配對驗證觀察到規則臂 2/9 載入但均未證實機制，且 `ac5a1bc0` 實解率由 5/6 降至 2/6，已依 [B §8.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#82-路线优先级的-skill-内容增量) 撤回。

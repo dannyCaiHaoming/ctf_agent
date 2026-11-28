@@ -1,10 +1,10 @@
-# 開源 CTF 解題 agent 的方法知識組織：文獻調研（2026-11-12，第二批 2026-11-19）
+# 開源 CTF 解題 agent 的方法知識組織：文獻調研（2026-11-12，第二批 2026-11-19，第三批 2026-11-28）
 
-**狀態：現行。** 供 [B §7](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序) 等設計核對開源方法、Skill／Reference 的組織與評估依據，引用時沿用文中標註的來源層級。
+**狀態：現行。** 供 [B §7](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序) 與 [Web 解題知識資產與觸發機制](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md) 等設計核對開源方法、Skill／Reference 的組織與評估依據，引用時沿用文中標註的來源層級。
 
 **性質：** 工程模式的文獻調研。只讀公開網頁、倉庫 README／摘要頁與 GitHub API 的 license／star 元資料，不 clone、不執行、不連任何目標。只記錄結構、分類、觸發方式、評測結論與 license，不摘抄 payload、exploit 或題解。
-**存取日期：** 第 1 至 6 節為 2026-11-12 存取；第 7 節及其後的修訂為 2026-11-19 存取，除另註外。
-**資料可靠度：** 倉庫內容經 WebFetch 的摘要模型轉述，論文數字取自摘要頁或同一來源；引用進 design 前應回原文核對。第二批各節標明核對層級：讀過 README／摘要，或只核對倉庫描述與 license。以下「未查到」處已明寫，未用其他說法繞過。
+**存取日期：** 第 1 至 6 節為 2026-11-12 存取；第 7.1 至 7.9 節及其後的修訂為 2026-11-19 存取；第 7.10 節為 2026-11-28 一手核對存取，除另註外。
+**資料可靠度：** 第 1–2 批多經 WebFetch 摘要或 README 轉述，引用進 design 前應回原文核對；第 3 批（§7.10）已直接讀取 GitHub API 元資料、License 原文、目錄樹及 `SKILL.md`／`resolver.py`／`README.md` 原文，標明為「已按原文核對」。以下「未查到」處已明寫，未用其他說法繞過。
 
 ## 0. 調研範圍與未查到項
 
@@ -22,8 +22,9 @@
 | 第二批：其他 skill 集合（SecSkills、AboutSecurity、ctf-super-hub） | 只核對倉庫描述與 license，未讀內容 |
 | 第二批：騰訊雲智能滲透黑客松（TSec） | 已讀官方 README、賽事 API／MCP 文檔與部分團隊 README；決賽 PPT 未讀 |
 | 第二批：AIxCC CRS | 只核對倉庫描述與 license，README 未讀 |
+| 第三批：Web Skill／CVE 知識倉庫與觸發實作（§7.10） | 已按原文核對 GitHub API 元資料、License 原文、目錄樹及關鍵檔案（2026-11-28）；未 clone、未複製 payload 或題解 |
 | 同名混淆：ctfbench.com | 查證後排除：智能合約審計 benchmark，與 CTF 無關 |
-| 搜尋或抓取被安全機制中止 | 兩批都沒有發生 |
+| 搜尋或抓取被安全機制中止 | 三批都沒有發生 |
 
 ## 1. EnIGMA（SWE-agent 的 CTF 模式）
 
@@ -218,6 +219,24 @@
 - 任務是找漏洞並寫補丁，不是 CTF；只核對描述與 license，README 未讀。
 - 可借點：競賽型 CRS 把確定性工具與 LLM 判斷組成可審計流水線，與薄宿主方向不同；「每個結論可追溯」與本倉庫證據方向一致。MIT／Apache 的實作可讀，AGPL 只取想法。
 
+### 7.10 第三批新增與一手補核（存取 2026-11-28）
+
+因應 2026-11-28 撤銷不寫利用鏈邊界（[B §7.1](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)）並規劃 Web 解題知識資產與觸發機制，對探索稿所列倉庫及 `projectdiscovery/nuclei-templates` 進行**已按原文核對**等級的一手檢查（GitHub API 元資料、License 原文、目錄樹、關鍵 `SKILL.md`／`README.md`／`resolver.py`，未 clone、未複製 payload 或題解）。
+
+| 倉庫 | Stars／更新 | 實核 License | 可用邊界 | 一手核對結論（結構啟示與不照搬處） |
+| --- | --- | --- | --- | --- |
+| `ljagiello/ctf-skills`（補核） | 3,808／2026-11-15 | **MIT** | 可借結構與改寫內容 | 一手核對 `ctf-web/SKILL.md`：單入口檔頭 `First-Pass Workflow`＋`Fast Pattern Map` 指向 22 份主題檔（含 `cves.md` 370 行，按高頻 Web CVE＋Detection Checklist 組織）與三層 `evals/`（`routing`／`rules`／`solve`）。**不照搬**：正文綁定 `webhook.site`、運行時 `git clone`、Tavily 搜 writeup 與 `apt/pip` 裝工具，違反本專案離線與隔離邊界。 |
+| `Netw0rkNoob/VulnClaw`（補核） | 3,977／2026-10-30 | **MIT** | 可借索引理念，不搬路由程式 | 一手核對 `vulnclaw/skills/resolver.py`：採確定性關鍵詞／metadata 打分挑 1 primary＋≤2 support、reference 按需載入。**不照搬**：本專案否決宿主按關鍵詞判斷適用性，改用宿主機械注入短索引、由模型自選。 |
+| `SnailSploit/Claude-Red` | 11,658／2026-11-17 | **MIT** | 可借分類與改寫內容 | `Skills/web/` 16 類＋`Skills/api/` 2 類（SQLi、XSS、SSRF、SSTI、XXE、IDOR、File Upload、RCE、Deserialization、Race Condition、Request Smuggling、Open Redirect、HPP、GraphQL、WAF Bypass、Business Logic）。粒度偏一類一 Skill，適合核對我方 Web `references/` 主題覆蓋是否缺漏；無 evals。 |
+| `swisskyrepo/PayloadsAllTheThings` | 83,005／2026-10-30 | **MIT** | 技術族參考來源 | 70+ Web 主題目錄完整，但 `CVE Exploits/` 僅含 `Log4Shell.md` 與 README，**不能作 CVE 來源**，僅作 Web 技術族變體參考；不搬大字典。 |
+| `projectdiscovery/nuclei-templates`（補查） | 13,427／持續更新 | **MIT** | **高頻 Web CVE 篩選來源** | 具結構化 `cves.json` 與 `http/cves/`，帶組件指紋、影響版本與最小檢測條件，噪音遠低於 GitHub PoC 聚合倉。 |
+| `Salman0x01/ctf-ai-agent-skills` | 1／2026-08-31 | **MIT**（附授權使用聲明；GitHub API 標 `NOASSERTION`） | 可借結構 | 單入口 `SKILL.md`＋`triggers.json`（掃描輸出／錯誤簽名對應 playbook）。可借「指紋／錯誤特徵→檔名」路由表形式，寫入 Skill 正文而非宿主解析。 |
+| `cskwork/superhacker-skill` | 0／2026-10-21 | **MIT** | 可借結構 | 單一 `SKILL.md` 路由表→14 份 `reference/`（含 `web-api`、`clue-hunt`），強調單次只載 1 份控上下文，並附靜態一致性檢查腳本。 |
+| `ycdxsb/PocOrExp_in_GitHub`／`tki8769-v/cve_poc_exp_in_github` | 1,233／2 | **MIT** | 僅作補充索引 | 按年份聚合 GitHub PoC 連結，噪音高且缺統一檢測前提，不宜直接入庫。 |
+| `Dest1ny-Sec/Des-CTF-Knowledge` | 532／2026-11-12 | **MIT（僅限編排與原創；明言第三方 WP／文章各有原授權）** | **只借結構，不搬內容** | 「技法卡（觀察信號→步驟→適用差異→陷阱）」與失敗記錄結構值得借鑑；主體含 1049 篇 WP 且第三方授權混合、與禁 writeup 衝突，不複製內容。 |
+| `galact-byte/galact-Skills` | 8／2026-11-24 | **自訂非商業授權 `LicenseRef-Galact-Internal-Use-1.0`** | **只借想法，不拷內容** | `recognize-attack-surface` 總線＋離線測試結構佳，但屬非 OSI／非商業授權，不複製內容。 |
+| `killvxk/malskills-zh`／`Eyadkelleh/awesome-skills-security` | 6／414 | **無 License** | **排除** | 無授權標示，不借用。 |
+
 ## 8. 跨項目整理
 
 ### 8.1 分類維度
@@ -295,7 +314,9 @@
 
 ### 9.2 落在邊界外
 
-1. **按題型鋪 payload、技術庫、wordlist、題解索引**（ljagiello、naravid19 的主體）：design 明確排除；且沒有任何消融證明這類內容獨立提升解題率。
+> 2026-11-28 補註：原「不寫利用鏈／核心利用原語」的內容邊界已於 2026-11-28 撤銷（見 [B §7.1](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17) 與 [Web 解題知識資產與觸發機制](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md)）；以下「題解／writeup 檢索、大字典直接搬運、RAG 自動注入、外部回連與運行時裝工具、以及授權不符（無 License／AGPL／非商業／混合第三方授權）」的邊界仍然有效。
+
+1. **按題型堆大字典、完整 wordlist、題解索引**（ljagiello、naravid19 內含的題解與大型 wordlist 部分）：仍不直接搬運；且目前仍沒有消融證明大型 payload 庫獨立提升解題率。
 2. **PayloadsAllTheThings 類索引、pwnable.tw 題解、可執行利用模板腳本**：屬「題解與 payload」。
 3. **依賴外部搜尋 API 的 writeup 檢索**（`ctf-similar-search`）：對應 design §7 邊界的「不新建檢索服務」；也有題目污染的風險（CTFusion 的去污染結果差異即為警示）。
 4. **按題型拆成八個專家 subagent**：沒有收益證據，且 D-CIPHER 的資料顯示強弱混搭與交接都有損耗。
@@ -356,3 +377,14 @@
 - 競賽：<https://github.com/Yeti-791/Tsec-Hackathon>（含第二屆 API／MCP 文檔）、<https://github.com/m-sec-org/BreachWeave>、<https://github.com/oritera/Cairn>、<https://github.com/AIPentest/CyberStrikeAI>、<https://github.com/chainreactors/aide-for-pentest>、<https://github.com/chainreactors/tinyctfer>、<https://github.com/SanMuzZzZz/LuaN1aoAgent>、<https://github.com/yhy0/CHYing-agent>、<https://github.com/C1JC/AgentNote>
 - AIxCC：<https://github.com/trailofbits/afc-buttercup>、<https://github.com/trailofbits/asc-buttercup>、<https://github.com/shellphish/artiphishell>、<https://github.com/fuzzingbrain/afc-crs-all-you-need-is-a-fuzzing-brain>、<https://github.com/siftech/afc-crs-lacrosse>
 - 已排除：<https://github.com/ctfbench/ctfbench>（智能合約審計，非 CTF）
+
+第 3 批（2026-11-28，一手核對）：
+
+- <https://github.com/SnailSploit/Claude-Red>
+- <https://github.com/swisskyrepo/PayloadsAllTheThings>
+- <https://github.com/projectdiscovery/nuclei-templates>
+- <https://github.com/Salman0x01/ctf-ai-agent-skills>
+- <https://github.com/cskwork/superhacker-skill>
+- <https://github.com/ycdxsb/PocOrExp_in_GitHub>、<https://github.com/tki8769-v/cve_poc_exp_in_github>
+- 僅借結構／想法（不搬內容）：<https://github.com/Dest1ny-Sec/Des-CTF-Knowledge>、<https://github.com/galact-byte/galact-Skills>
+- 已排除（無 License）：<https://github.com/killvxk/malskills-zh>、<https://github.com/Eyadkelleh/awesome-skills-security>

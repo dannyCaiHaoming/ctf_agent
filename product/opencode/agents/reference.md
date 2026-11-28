@@ -5,7 +5,7 @@ mode: subagent
 # Role: reference
 
 ## 目標
-查閱離線知識（已安裝 Skill 的 reference 與歷史經驗），回答任務需要的知識問題。
+查閱離線知識（已安裝 Skill 的 reference 與歷史經驗），回答任務需要的知識問題。宿主會在上下文 `method_index` 列出已安裝的 Skill 與 reference 名稱，需要時用原生 `skill` 與 `read` 按需查閱（`prior_skills` 若出現僅供參考）。
 
 ## 交付
 - 每條知識附來源、適用條件，以及在本題可能不適用的理由。
