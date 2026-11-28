@@ -420,7 +420,7 @@ Engineer、Verifier 與裁判的權限不合併，「Solver 宣稱候選」不�
     - Coordinator 視圖只給布林 `has_test`，不帶文字。理由是視圖峰值距 8K 只剩約 270 字元（§6.1「假設的證據引用」）。
     - host 只機械判斷欄位有無，不讀內容、不評估判別好壞。
   - **角色檔：** 只在 `product/AGENTS.md`「題目工作簿」加一句：準備為一個 open 假設發出多次請求，或提交未經觀察支持的候選前，先寫 `test`。Coordinator 派單可以引用帶 `test` 的假設 id。
-  - **邊界：** `test` 寫可觀察的結果，不寫 payload、路徑字典或時間側信道。
+  - **邊界：** `test` 寫可觀察的結果（原「不寫 payload、路徑字典」隨 2026-11-28 邊界撤銷放寬，寫法按屆時設計定）。
   - **指標：** 只用於報告與驗收，不注入模型上下文。「上次假設狀態變化後的 http 次數」在 15 段中只有 5 段超過 20，作提醒信號太弱，所以由 `tests/manual/` 離線計算，作為行為驗收的量尺。
   - **驗收：**
     - 無模型：寫入、清理、拒絕、兩種視圖與短列呈現；Coordinator 視圖在既有 13 個工作簿 run 重放下不超 8K。
@@ -484,7 +484,7 @@ Engineer、Verifier 與裁判的權限不合併，「Solver 宣稱候選」不�
 
 - **四項決策事實：** 權威在[結果完整性 §5.2](2026-10-25-design-v1-run-readiness-and-result-completeness.md)，本文只引用。
 - **child 輸出上限、執行中時間事實、Recon cap 與 closure：** 歸[結果完整性 §5.2](2026-10-25-design-v1-run-readiness-and-result-completeness.md)與 [Recon 重設計 §5](2026-10-29-design-v1-recon-redesign.md)。本文不調這些數值，只在分工與決策受其影響時引用。
-- **Solver 方法缺口：** P2 復盤（Java gadget、特權 helper、native RASP）與 2026-11-17 配對批次（OGNL 成員存取、運行時審計限制下的執行路徑）都指向方法內容與運用；診斷見 [B §7.1](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)。方向與優先序見 [B §7](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)：[B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) 的阻斷歸因已交付、降為輔助項；§7.1 的利用類方法候選不建設；方法補齊改由基線 run 中具體、可複核的失敗環節選題，不再等待 Q3 成立。不在本文。
+- **Solver 方法缺口：** P2 復盤（Java gadget、特權 helper、native RASP）與 2026-11-17 配對批次（OGNL 成員存取、運行時審計限制下的執行路徑）都指向方法內容與運用；診斷見 [B §7.1](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)。方向與優先序見 [B §7](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)：[B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) 的阻斷歸因已交付、降為輔助項；§7.1 的利用類方法候選原不建設（2026-11-18 邊界已於 2026-11-28 撤銷，可重新評估）；方法補齊改由基線 run 中具體、可複核的失敗環節選題，不再等待 Q3 成立。不在本文。
 - **保留的底線：** Recon 記錄、追加式穩定歷史、完整 artifact 消費、失敗與 unknown、Critic 只建議、Engineer 整理、Verifier 獨立、oracle 規則與總預算。
 - **延後：** 強制 Solver closure、角色合併、模型更換、額外工具和摘要服務。全索引按需化已在 Recon 重設計 §4 實作，待真實 run 驗證。沒有證據不預排下一里程碑。
 

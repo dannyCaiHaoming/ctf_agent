@@ -34,9 +34,9 @@
 
 ### 2.1 Web 離線核心層與可維護環境表
 
-**現狀：已建置並通過無模型驗證（2026-11-27）；`EspressoCoffee` r4 實測已觀察到 `javac`／`javap`／`cfr` 與掛載執行環境使用且 0 次 `failed_to_start`，多題解出收益仍待後續觀察。** 產品首版主軸為 Web／Misc／Crypto（[核心設計 §1.1](2026-10-22-ctf-agent-design-v1.md#11-產品目標與首版範圍)）；先前為單題需求在基礎映像納入 Rust（528 MB）及 Pwn／Reverse／Mobile，卻讓 Web 層僅餘 3 個 Python 套件與附帶的單一 OpenJDK 21，結構失衡。既有的 Rust／Pwn／Reverse／Mobile 層保留不拆（冷建容器仍 0.11–0.14 秒），往後停止「撞到單題就往基礎 `Dockerfile` 硬塞專屬重型工具鏈」，改依四項準則維護基礎映像：**跨多題高頻、離線可用、體積與維護可控、不帶利用鏈與通用字典**。
+**現狀：已建置並通過無模型驗證（2026-11-27）；`EspressoCoffee` r4 實測已觀察到 `javac`／`javap`／`cfr` 與掛載執行環境使用且 0 次 `failed_to_start`，多題解出收益仍待後續觀察。** 產品首版主軸為 Web／Misc／Crypto（[核心設計 §1.1](2026-10-22-ctf-agent-design-v1.md#11-產品目標與首版範圍)）；先前為單題需求在基礎映像納入 Rust（528 MB）及 Pwn／Reverse／Mobile，卻讓 Web 層僅餘 3 個 Python 套件與附帶的單一 OpenJDK 21，結構失衡。既有的 Rust／Pwn／Reverse／Mobile 層保留不拆（冷建容器仍 0.11–0.14 秒），往後停止「撞到單題就往基礎 `Dockerfile` 硬塞專屬重型工具鏈」，改依四項準則維護基礎映像：**跨多題高頻、離線可用、體積與維護可控、不帶利用鏈與通用字典**（第四項原引 2026-11-18 內容邊界；該邊界已於 2026-11-28 撤銷，準則改以離線隔離與體積可控為由維持，暫不變動）。
 
-**與 §7.2 方案 B 及禁令的邊界：** 單題鎖定版本的第三方依賴與小眾專屬執行環境（如 Espresso JDK 24.1.1）走 §7.2 方案 B；瀏覽器／DOM 維持獨立延後（[核心設計 §2 G](2026-10-22-ctf-agent-design-v1.md#g-首版工具集領域入口與執行邊界)）；開源 CTF 容器常見的聯網掃描／爆破器（`nmap`、`gobuster`、`ffuf`、`nikto`、`sqlmap` 整包）與現成利用鏈工具（如 `ysoserial`）因 `--network none` 隔離與 2026-11-18 內容邊界不納入（見[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md)與[工具接入分析](../analysis/2026-10-29-ctf-tooling-analysis.md)）。後續依[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)確認屬於跨題高頻環境缺口時，再回頭追加至下表：
+**與 §7.2 方案 B 及禁令的邊界：** 單題鎖定版本的第三方依賴與小眾專屬執行環境（如 Espresso JDK 24.1.1）走 §7.2 方案 B；瀏覽器／DOM 維持獨立延後（[核心設計 §2 G](2026-10-22-ctf-agent-design-v1.md#g-首版工具集領域入口與執行邊界)）；開源 CTF 容器常見的聯網掃描／爆破器（`nmap`、`gobuster`、`ffuf`、`nikto`、`sqlmap` 整包）與現成利用鏈工具（如 `ysoserial`）因 `--network none` 隔離與體積可控準則暫不納入（原引 2026-11-18 內容邊界已撤銷；是否重新評估另待用戶）（見[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md)與[工具接入分析](../analysis/2026-10-29-ctf-tooling-analysis.md)）。後續依[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)確認屬於跨題高頻環境缺口時，再回頭追加至下表：
 
 | 能力類別 | 納入目標與理由 | 實測已納入版本（Ubuntu 24.04 ARM64） | 保留至 §7.2 方案 B 或後續按需項目 |
 | --- | --- | --- | --- |

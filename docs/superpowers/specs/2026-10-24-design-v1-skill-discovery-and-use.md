@@ -130,7 +130,7 @@ description 與開頭呈現會話、供給源碼／路由／版本與行為對�
 
 ## 10. 常駐原則與跨 session 的方法承接
 
-**狀態（2026-11-27）：產品端暫緩；harness 端的單變量對照已備好，模型對照待授權。** [固定決策點診斷](2026-11-18-design-v1-fixed-decision-point-diagnosis.md)的 Q2、Q4 在現有對照中未成立，所以不改角色檔、不改 host。但真實 run 的觸發基礎率極低（先前 56 個有審計的 run 中 Solver 只有 2 個調用過 `skill`，384 次派單點名 Skill 只有 3 次，見 [runtime 復盤](../analysis/2026-11-18-runtime-attribution-run-review.md)；`manual-spotcheck-20261126` 同樣僅 `RustAction` 載入 1 次，解出的 `ac5a1bc0` 與 `ezoj` 均為 0 次），而合成短上下文兩變體都會載入，兩者的差距正是兩項候選要回答的問題。2026-11-27 用戶決定目前不換模型（固定 `deepseek-v4.1-flash`）且先維持 2026-11-18 內容邊界，因此本節繼續維持產品端暫緩，待[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)累積更多未解題歸因並確認方法知識缺口佔比後，再評估依先前門檻解凍常駐精簡索引對照。
+**狀態（2026-11-27）：產品端暫緩；harness 端的單變量對照已備好，模型對照待授權。** [固定決策點診斷](2026-11-18-design-v1-fixed-decision-point-diagnosis.md)的 Q2、Q4 在現有對照中未成立，所以不改角色檔、不改 host。但真實 run 的觸發基礎率極低（先前 56 個有審計的 run 中 Solver 只有 2 個調用過 `skill`，384 次派單點名 Skill 只有 3 次，見 [runtime 復盤](../analysis/2026-11-18-runtime-attribution-run-review.md)；`manual-spotcheck-20261126` 同樣僅 `RustAction` 載入 1 次，解出的 `ac5a1bc0` 與 `ezoj` 均為 0 次），而合成短上下文兩變體都會載入，兩者的差距正是兩項候選要回答的問題。2026-11-27 用戶決定目前不換模型（固定 `deepseek-v4.1-flash`；所引 2026-11-18 內容邊界已於 2026-11-28 撤銷，見 [B §7.1](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)），本節維持產品端暫緩的主因仍是觸發基礎率極低，待[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)累積更多未解題歸因並確認方法知識缺口佔比後，再評估依先前門檻解凍常駐精簡索引對照。
 
 **常駐原則與按需知識的劃分。** 目前按需載入要求模型在最容易判斷錯誤時，先辨認自己缺哪項知識，再想到 Skill、選對名稱、載入、找到 Reference、採用並寫回工作簿；[B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) 的樣本已出現載入後未讀 Reference、交回修正但條目未改、新 session 未繼承方法三種不同失敗。候選做法：在固定位置常駐一份精簡方法索引，每個 Skill 一行（名稱與適用條件），正文仍按需載入。代價是常駐文字增加，且可能與既有 description 重複。
 

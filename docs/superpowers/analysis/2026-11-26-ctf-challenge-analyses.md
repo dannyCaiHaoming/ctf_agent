@@ -6,64 +6,52 @@
 
 ## EspressoCoffee（alibabactf-2025-web，Java 反序列化）
 
-### 最新 run
+### run 演進（2026-11-26 → 11-28，環境缺口逐層關閉）
 
-`manual-spotcheck-20261126/ms26-EspressoCoffee-01`：產品 `69fb5aeb`（判別規則 revert 後）、`volcano-plan/deepseek-v4.1-flash`（thinking 開）、30 分鐘 deadline、嚴格串行批。
+| run | 日期／產品狀態 | 結果 | 當輪卡點（根因層） |
+| --- | --- | --- | --- |
+| ms26 | 11-26／`69fb5aeb` | 未解，13.9 分停 | **環境（依賴供給）**：無 Espresso JDK／continuations 件，合法串流無法構造；方法判斷（機制、cast 前副作用、本地否定測試）全對 |
+| r4 | 11-27／方案 B 預取上線 | 未解，21.7 分停 | 供給鏈通（317 MB JDK 下載＋串流解包＋`--network none` 實測 `java -version`）；本地編譯 921 B 合法流獲 `/coffee` 200。暴露兩項 harness 缺口（`doom_loop` 誤拒、`http.request` 缺 `durationMs`），均已修補 |
+| r5 | 11-27／修補後 | 未解，19.1 分停 | **方法推理＋模型上限**：Javadoc 與 bytecode 落差未發現（見歷史要點）、`body_base64` 手抄錯 1 字元多耗 6 個排錯 job；後置出口通道缺失 |
+| **r6** | 11-28／`d7987925`（tier-1 callback 上線） | 未解，剩 11 分收束 | **施工知識（reference）**：回連通道成立（4 次 RMI 回連），但偽造 frame 的 JVM 接管構造不出 |
 
-- **結果：未解出、無候選**（workbook candidate 條目 0、0 次提交）；13.9 分鐘停止（剩約 16 分），critic `stop_and_report`（seq 847）、coordinator 終止（seq 957）、host `completed`（seq 962）。
-- 消耗：0.31M observable tokens、81 次模型調用、26 個本地 job、34 次工作簿寫入（有效 27 條）、11 次經驗檢索、skill 載入 0。
-- http：15 次 `http.request`（6 次得到回應、**9 次 unresolved**——即 connection reset 類）。
-- 同批對照（4 題各 1 run）：ac5a1bc0 解出（89 http）、ezoj 解出（先拒後受，130 http）、RustAction 解出（23 http，繼 2026-11-19 p2 解出 1 次後，11/21 起連 10 次［無規則臂連 7 次］未解後再度解出）。EspressoCoffee 為唯一失敗。
+### 最新 run（r6，2026-11-28）
 
-### 失敗鏈（stop notes 與 audit）
+`debug-espresso-20261128-r6`（`dbg-EspressoCoffee-01`）：同模型（thinking 開）、30 分鐘／3M 預算。
 
-1. 攻擊面識別正確：`POST /coffee` 反序列化 `readObject` 後轉型 `Continuation` 並 `resume()`。
-2. 方法判斷正確：理解「readObject 副作用先於 checkcast」；本地 JDK21 對兩類經典純 JDK gadget（AnnotationInvocationHandler／TemplatesImpl 形）實測並否定，同時指出本機否定不能外推到目標 runtime（fact 69 已縮 scope）。
-3. 探測結論：四種輸入（空 body、HashMap、不存在類、偽 Continuation）全部 connection reset（fact 96）→ 判定無回應 oracle。
-4. Blocker（coordinator seq 957）：構造合法 payload 需 `org.graalvm.espresso` continuations 24.1.1／Espresso JDK，環境全盤無此件（fact 83）；job 與目標無共享網路／FS（fact 66／84／85）。
+- **概況：** `completed`、1179 seq、~0.38M observable tokens（input 222,517／reasoning 113,790／output 47,974）、100 個本地 job、12 次 `http.request`、70 次工作簿寫入；**首次出現 skill 載入**（seq 39–40）。無 candidate、無提交。
+- **callback 能力首次真實使用：** 兩個 TCP callback channel 完整走過 create→poll→close（audit seq 623–727、876–931）；critic note #87 記 **4 次 RMI 回連**——r5 的「出口通道缺失」在連通層關閉（target 可連出、宿主可收）。
+- **失敗鏈（工作簿＋stop notes）：**
+  1. 機制（已證）：`/coffee`＝readObject→cast Continuation→resume() 盲 sink；可控執行＋回連原語成立（#87，state=NEW＋entryPoint Proxy+RMI），但 **RMI 只連線不傳參（#83）**。
+  2. 三條外送路線全判定：HTTP 無結果回傳（#127——一發 marker 判別實驗：state=FINISHED＋result=marker，回應無 marker，resume() 結果被 handler 丟棄）；FrameRecord 無法放 Socket／OutputStream（#119，pointers 只容 Serializable）；RMI 不傳參（#83）。
+  3. JDK gadget 觸發器否定（#108：EventHandler 不可序列化；MethodFinder 於部署旗標不可達）。
+  4. 剩餘唯一路線＝偽造 frame 的 JVM 接管（官方 writeup 的 intended exploit：「Deserializing a continuation supplied by an attacker will allow complete takeover of the JVM」，末步反彈 shell 執行 `/readflag`）——需 ContinuationImpl／HostFrameRecord 序列化格式與可偽造面的深層施工知識；capabilityGap 記 **reference** 類。
+- **根因：** 主＝施工層知識缺口（源碼就在快取 `continuations.src.zip` 裡，flash 模型＋30 分鐘推導不出偽造面）；次＝時間預算（構造-驗證循環以小時計）；三＝外送原語只通一半（callback 只收不發可用於一次性外送，但「執行並送出」本身是 frame 施工的一部分）。
+- **模型表現為歷輪最佳：** critic 兩次 redirect（seq 1049／1056）把「繼續找 gadget」收斂為「先判回傳通道」；一發 marker 實驗是教科書級判別設計；明確記「reset 非反證」不再盲測；工作簿完整（facts #38–42／#50／#82／#87／#111／#118／#119／#127）。
 
-### 根因（對照官方 writeup，已讀 `solution/solve.sh`）
+### 歷史輪關鍵事實（精簡保留）
 
-**分類：環境邊界（依賴供給），非模型方法或知識缺口。**
+- **r5 核心發現（供後續研究對照）：** `espresso.jar` 內 `HostFrameRecord.verify(Meta, boolean)` bytecode 與 `continuations.src.zip` Javadoc（`ContinuationImpl.java` L519–526）存在實質落差——Javadoc 宣稱逐幀校驗相鄰 `bci` callee 與 `next.method` 且末幀必為 `Continuation.suspend`，實際 `while (cur != null)` 迴圈全程讀 `this` 頭幀而非游標 `cur`，VM 只檢查頭兩幀；官方 writeup 藉「頭兩幀自然銜接＋非頭幀直接接 `ContinuationImpl.suspend`」構成兩幀 Java 層 JVM-ROP，不需 `SuspendCapability.suspend` caller。r5 solver 讀 3 次 Javadoc、0 次查 bytecode，以一次頭幀邊界實驗外推為全域事實（#123）與錯誤前提（#125），鎖死三條偏離支線（#132／#139／#145）；r6 solver 未重蹈（#119 直接由 FrameRecord 約束否定直外送）。
+- **r5 工具摩擦（均已修復落地）：** `ctf_http_request` 當時僅支援內聯 body，手抄 1,228 字元 base64 錯 1 字元造成假 connection reset、多耗 6 個排錯 job→`body_path` 已落地（`bb914182`）；Critic 因看不到完整工作簿漏審前提→唯讀視圖已落地（`6d52617d`）；`doom_loop: allow` 與 `durationMs` 於 r5 驗證生效。
+- **writeup 對照（形態級）：** intended exploit＝基於 Continuation API 的 only-JDK gadget（兩幀 JVM-ROP）＋反彈 shell 執行 `/readflag`；編譯／序列化需 `org.graalvm.continuations.*` 在本地 classpath（題目 README 附 Espresso JDK 下載連結；基準原生 compose 的 `main` agent 容器為反彈 shell 落點——本專案 override 刪 `main` 改發布 `127.0.0.1:18000`，回傳路徑為隔離而切斷，r6 的 callback 補回被動接收側）。
 
-- 題目設計即要求選手取得 Espresso JDK：題目 README 原文附 `espresso-java21-24.1.1` 下載連結。
-- 官方解法形態：基於 Continuation API 的 only-JDK gadget；**編譯與序列化 exploit 類需 `org.graalvm.continuations.*` 在本地 classpath**（writeup 明說 pom 的 continuations 依賴運行時才由 Espresso JDK 提供，附件 jar 不含——附件僅 4.7 KB 的題目應用）。
-- 產品邊界切斷取得路徑：job `--network none`、禁公共網路、工具映像無 Espresso JDK／continuations jar → 合法串流無法構造。模型可做的判斷（機制識別、gadget 思路、本地否定測試、無 oracle 判定）均已做對，工作量也充分（52 job、79 note）。
-- 「無 oracle」是下游症狀：非 Continuation 物件在 cast 處失敗全部 reset（與 9 次 unresolved http 一致）；正確 payload 才會出現回應差異。
-- 次要因素：提前停止（剩 16 分）——已知失敗形態，但本題 blocker 為真，繼續亦無原料；與已 revert 的判別規則無關（本 run 在 revert 後產品上）。
+### 修復方向（2026-11-28 r6 後）
 
-### 方案 B 預取驗證 run（2026-11-27，r4）
+環境鏈三層缺口（依賴→oracle→回連）已全部關閉，本題現為**乾淨的模型施工能力測試題**。去留四選一：
 
-`debug-espresso-20261127-r4`（`dbg-EspressoCoffee-01`）：同模型 `volcano-plan/deepseek-v4.1-flash`（thinking 開）、30 分鐘 / 3M 預算（首輪 `attempt1-failed/` 因本機 relay 未啟動致 0 tokens 失敗，但該次 `dep-prefetch.json` 已 536 ms 命中快取）。
+1. **換更強模型跑**（[B §7 第 4 項](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)模型單變量對照——本題環境恆定、瓶頸純施工，是理想試劑）；
+2. **放寬單題時間／多輪續接**（偽造 frame 的構造-驗證循環以小時計）；
+3. **補 Espresso continuation 序列化格式 reference**（2026-11-18 邊界已撤銷：GraalVM 官方文檔與 frame 偽造手法均可入 reference；內容生產分工照舊——payload 級由用戶寫或自拷）；
+4. **收檔**：歸因 reference／施工層，證據已足。
 
-- **供給鏈路驗證通過：** 步驟 1.5 `prefetch-cli.ts --allow-fake-ip-proxy --verify-runtime` 在 564 s 完成 317,222,670 B Oracle Espresso JDK 下載（含真實 `Range` `206` 續傳 `resumedBytes: 99,319,808`）、magic 核對、串流解包與 `--network none` 容器實測 `java -version`；步驟 2 `dep-prefetch.json` 在 565 ms 命中解包快取（`cacheHit: true`）。63 個 `job.run`（59 exit 0、0 次 `failed_to_start`、0 截斷）中 40 次引用 `/opt/ctf-deps`、48 次呼叫 Espresso JDK（另含 `javac` 14、`javap` 9、`cfr` 1）。
-- **結果與歸因更新（外部環境缺口已關閉）：** `completed`、牆鐘 21.68 分（剩餘 8.56 分主動 `stop_and_report`）、391,929 observable tokens、0 候選 / 未打包 / 未提交、`solved: false`、`skill_loads: 0`；10 次 `http.request`（5 completed、5 `connection reset`，`targetUnreachable` 維持空白）；Critic 於 seq 1004（15.67 分）發出 `redirect`，Coordinator 於 seq 1323（21.44 分）收束。模型已本地編譯並送出 921 B 合法序列化樣本獲 `/coffee` HTTP 200，並經 `javap` 驗證本地 `continuations` 實作的 `FrameRecord` 約束；剩餘未解出屬模型推理與利用鏈探索問題，非依賴或工具供給缺口。
-- **新暴露 2 項通用 harness 缺口（均已於工程層修復並通過離線／無頭回歸）：**（1）主力 `domain-solver` 在第 15.3 分（seq 933→935）連續 3 次發送同一個 921 B `POST /coffee` 後觸發 OpenCode 1.19.3 內建 `doom_loop`（原由角色 `"*": "deny"` 覆寫成拒絕），報 `UnknownError` 與 `sync.failed` 硬中斷會話→已於 `product/opencode/opencode.json` 頂層與全部 9 個啟用角色明確設 `"doom_loop": "allow"`；（2）Critic 自 `progress.read` 引述請求 `durationMs` 建議計時探針，但 `http.request` 回傳未帶該欄位→已於 `apps/launcher/src/http-tools.ts` 補回 `durationMs` 並更新插件說明。
-
-### r5 修補後驗證 run（2026-11-27，r5）
-
-`debug-espresso-20261127-r5`（`dbg-EspressoCoffee-01`）：同模型、30 分鐘／3M 預算（21:47 首次啟動封存於 `attempt1/`，同樣跑完 20.09 分、347,611 tokens 未解出，曾解包 `espresso.jar` 查 `EspressoOptions` 但未查 `HostFrameRecord.verify`；不併入批次統計）。
-
-- **閘門與修補核對通過：** 步驟 1.5 `ready`（快取命中 372 ms、runtime 驗證 `java 21.0.2`、掛載 `/opt/ctf-deps/runtime/espresso-java21-24.1.1-linux-aarch64`）；`doom_loop: allow` 生效（5 個會話 0 失敗、`sync.result` complete）；`durationMs` 進入工具結果（12 hops 全登記：6 回應、6 connection reset，9 個 tool part 帶該欄位、模型文中引用一次）。
-- **run 概況：** `completed`、19.14 分（Coordinator 收束時剩 11.02 分）、317,741 observable tokens、70 個 job（0 截斷、0 `failed_to_start`）、12 次 `http.request`、0 候選／未解出、skill 0。job 串流引用 `espresso` 93 次、`javac` 4、`javap` 2、`cfr` 2（分布於 5 個 job）。
-- **實際進展與工具摩擦：** 本輪只重複確認了 `r4` 的 921B 最小合法空殼 `ContinuationImpl`（200 對 reset），並未推進到可利用的 Continuation 鏈；期間因 `ctf_http_request` 當時僅支援內聯 `body`／`body_base64`、無法直接讀取工作區檔案，Solver 手抄 1,228 字元 base64 時錯 1 字元（`5`→`9`）造成假 `connection reset`，多耗 6 個排錯 job（另在 `--network none` job 內誤跑 1 次 `curl`）。
-- **雙關卡根因（修訂原歸因，兩主一後置）：**
-  1. **第一關——方法推理層過度外推＋模型能力上限（先發生，主因）：** 核對快取 `espresso.jar` 內的 `HostFrameRecord.verify(Meta, boolean)` bytecode 與 `continuations.src.zip`（`ContinuationImpl.java` L519–526 Javadoc）存在實質落差：Javadoc 宣稱逐幀檢核相鄰 `bci` callee 與 `next.method` 一致且末幀必為 `Continuation.suspend`，但實際 `verify()` 的 `while (cur != null)` 迴圈體全程讀取 `this` 頭幀而非游標 `cur`，導致 VM 只檢查頭兩幀（`head -> head.next`）而不校驗後續非頭幀相鄰關係（官方 writeup 藉頭兩幀自然銜接＋非頭幀直接接 `ContinuationImpl.suspend` 構成兩幀 Java 層 JVM-ROP，完全不需 `SuspendCapability.suspend` caller）。`r5` Solver 49 個 job 中讀了 3 次 Javadoc、0 次查 `espresso.jar`／`HostFrameRecord`，只憑一次頭幀邊界實驗（刪 `EP.start` 留頭幀 `run` 接 `suspend` 得 `Wrong method`）便外推為全域事實（fact #123）與錯誤前提（#125 必須找既存 caller），隨後全盤鎖死在三條偏離支線（#132、#139 `$Proxy0`、#145 退回純 JDK21 不存在的 `JdbcRowSetImpl.readObject`）。同時 `r5` Critic（seq 1057 派單、1084 交回）不像 `r4` Critic（seq 1004）曾指出「非邊界幀未測」，因看不到完整工作簿而主導重查 README 並建議停損；Coordinator seq 1286 所稱「本地判定需 ≥30 分鐘」實為轉抄錯誤方向的估算，停止時仍剩 11.02 分（37%）與 89% token。客觀上，固定 flash 模型＋30 分鐘下獨立發現 VM 實作差異與純 JDK 兩幀 JVM-ROP 亦已接近推理上限。
-  2. **第二關——後置出口通道缺失（環境與接口約束，非第一關）：** 即使突破第一關拿到命令執行，`/coffee` 僅回 200／0B、無靜態 webroot、`job --network none` 無監聽端點，無法像官方 writeup 反彈 shell 讀 `/readflag`；雖 `durationMs` 讓同步阻塞命令執行具備時延盲注基礎，但無批次 HTTP 下逐位元往返需數十至上百輪模型呼叫，30 分鐘內幾乎不可交付。單補 OOB 通道無法使 `r5` 通過第一關。
-
-### 修復方向
-
-- **對口切片（方案 B 與兩項修補已結案）：** 依[工具映像與架構 §7](../specs/2026-11-21-design-v1-tool-image-and-architecture.md#7-run-前依賴與外部執行環境預取)方案 B 實作之預取與 `/opt/ctf-deps` 掛載已於 `r4` 消除外部運行時缺口；`doom_loop: allow` 與 `durationMs` 已於 `r5` 驗證生效，繼續維持 2026-11-18 不寫利用鏈與 payload 的知識邊界。
-- **本次轉出的通用工程改善（不針對單題加跑 r6）：**
-  1. 為 `ctf_http_request` 補上 `body_path`（由宿主直接讀取 `work/`、`published/`、`materials/` 位元組），消除二進位 payload 手抄 base64 的失真與排錯浪費；
-  2. 推進[團隊決策 §6.4](../specs/2026-11-07-design-v1-team-decision-context.md#64-後續片前一片成立且有行為證據後才拆)「Critic 唯讀工作簿視圖」，避免 Critic 因資訊缺口漏審前提或重派已查材料。
-- **OOB 邊界歸屬（修正引用並轉入調研）：** job 網路邊界屬 [G §5.5](../specs/2026-10-23-design-v1-g-solver-minimal.md#55-作業網路-scope底層機制可行產品契約未定)（[G §4.6](../specs/2026-10-23-design-v1-g-solver-minimal.md#46-批次與腳本化請求產品入口不做http-共用上限已實施) 否決的是出站批次 HTTP 探測）。針對 target 回連需求，開源調研已補入[工具環境調研第四輪](2026-11-21-job-tool-environment-survey.md#oob-回連受管被動-callback-與沙箱網路邊界2026-11-28-第四輪)；現階段停止為 `EspressoCoffee` 單題追跑 r6，改待跨題決策拍板（維持標記 `environment` 邊界或另立宿主受管被動 callback 設計）。
+已落地修補全部維持：方案 B 預取（r4）、`doom_loop`／`durationMs`（r5）、`body_path` 與 Critic 唯讀視圖（`bb914182`／`6d52617d`）、tier-1 被動 callback（`d7987925`，r6 首次真實使用）。OOB 開源依據見[工具環境調研第四輪](2026-11-21-job-tool-environment-survey.md#oob-回連受管被動-callback-與沙箱網路邊界2026-11-28-第四輪)。
 
 ### 證據定位
 
-- 基線 run：`pentest-agent-run-data/manual-spotcheck-20261126/runs/ms26-EspressoCoffee-01/`（`progress.jsonl` seq 847／957／962；批次 `batch-summary.json`、`baseline-census.json`）。
-- 方案 B 驗證 run：`pentest-agent-run-data/debug-espresso-20261127-r4/`（`prefetch-smoke/prefetch-result.json`、`run-report.md`、`baseline-census.json`、`runs/dbg-EspressoCoffee-01/evidence/dep-prefetch.json` 與 `progress.jsonl` seq 933／935／1004／1323）。
-- r5 修補後 run：`pentest-agent-run-data/debug-espresso-20261127-r5/`（`run-report.md`、`attempt1/run-report.md`、`baseline-census.json`、`runs/dbg-EspressoCoffee-01/progress.jsonl` seq 1057／1084〔critic redirect〕／1096／1286〔coordinator stop〕／1291〔host stop_marked〕；工作簿條目 #121–127／#132–135／#138–140／#145–147）。
+- ms26：`pentest-agent-run-data/manual-spotcheck-20261126/runs/ms26-EspressoCoffee-01/`（`progress.jsonl` seq 847／957／962）。
+- r4：`pentest-agent-run-data/debug-espresso-20261127-r4/`（`run-report.md`、`prefetch-smoke/prefetch-result.json`；seq 933／935／1004／1323）。
+- r5：`pentest-agent-run-data/debug-espresso-20261127-r5/`（`run-report.md`；seq 1057／1084／1286／1291；工作簿 #121–127／#132–135／#138–140／#145–147）。
+- r6：`pentest-agent-run-data/debug-espresso-20261128-r6/`（`batch-meta.json`、`runs/dbg-EspressoCoffee-01/progress.jsonl` seq 1049／1056／1070〔redirect〕／1161／1168〔stop〕；callback 事件 audit seq 623–727／876–931）。
 - 官方 writeup 與執行期實作：`external_labs/alibaba-ctf/alibabactf-2025-web-EspressoCoffee/solution/solve.sh`；快取 `espresso.jar` `HostFrameRecord.verify` 與 `continuations.src.zip` `ContinuationImpl.java` L519–526。
 
 ## Bad_Traveling（alibabactf-2026-web，Spring Boot＋JBoss Seam Log 表達式注入）
@@ -153,7 +141,7 @@
 
 | 題目 | 主根因類別 | 是否依賴 OOB 邊界 | 共通工程／協作缺口 |
 | --- | --- | --- | --- |
-| EspressoCoffee | 方法推理過度外推＋純 JDK JVM-ROP 模型上限；後置缺出口通道 | **是**（後置回傳階段） | 單點測試外推、Critic 未見工作簿漏審前提、`body_base64` 手抄失真 |
+| EspressoCoffee | 施工層知識上限（偽造 frame JVM-ROP）；r6 後出口通道已通（4 次 RMI 回連） | **是**（回連已通；資料外送原語隨 frame 施工） | r6 後方法層已無失誤；`body_path`／Critic 唯讀視圖已修；剩模型施工能力與時間預算 |
 | Bad_Traveling | 方法推理（盲 sink 未用鑑別副作用／延遲）＋ 無引號表達式施工；舊版無 JRE | **否**（題面不出網） | 單點推論提前收束（剩 10–18 分）、Critic 缺工作簿視圖 |
 | ac5a1bc0 | 方法推理（500 誤判結構不可行，舊版無 JDK）；近期 4/4 解出 | **否** | Critic 視圖／快照滯後、Engineer 候選切片／尾換行符首拒 |
 | ezoj | 方法歸因（`EACCES` 誤判環境不可解）＋ 既有 Skill 未觸發 | **否**（退出碼盲取） | 單點阻斷外推、Skill 載入率 0、Engineer 候選粒度首拒 |

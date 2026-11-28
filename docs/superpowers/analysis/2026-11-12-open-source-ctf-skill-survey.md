@@ -88,7 +88,7 @@
 - **License：** MIT。
 - **分類維度：** 主軸按題型（13 個 skill：web、pwn、crypto、reverse、forensics、osint、malware、misc、ai-ml、writeup 等），另有 `solve-challenge` 作為入口分派。每個 skill 的 SKILL.md 本身混用三種維度：檔頭按「症狀→先讀哪個檔」的 Fast Pattern Map，主流程按階段（建圖、分類、最小驗證），支撐檔按技術族分組。
 - **載入方式：** frontmatter 的 description 約 700 字元，是長關鍵字清單，含觸發條件、漏洞族與明確排除（指向其他 skill）；`user-invocable: false`（由模型按 description 匹配）；同時提供 `/solve-challenge` 手動入口。SKILL.md 約 245 行／17 KB，作為路由器，細節在約 20 個連結檔，屬漸進披露。
-- **reference 分層：** SKILL.md（方法與路由，約占本體）＋技術筆記檔（大宗，ctf-web 23 檔、ctf-pwn 65 檔）＋可執行模板腳本＋ PayloadsAllTheThings 索引。**payload／技術條目占主體**，方法論只是檔頭的一小段。這正是本倉庫 design 劃在邊界外的那一類。
+- **reference 分層：** SKILL.md（方法與路由，約占本體）＋技術筆記檔（大宗，ctf-web 23 檔、ctf-pwn 65 檔）＋可執行模板腳本＋ PayloadsAllTheThings 索引。**payload／技術條目占主體**，方法論只是檔頭的一小段。這正是本倉庫 design 當時劃在邊界外的那一類（該邊界已於 2026-11-28 撤銷，見 B §7.1）。
 - **評測：** README 無成績聲明，但有 `evals/`（promptfoo）：**routing**（給題目描述，是否載入正確的 skill，不載入錯的；CI 門檻 90%）、**rules**（載入後是否遵守 8 條規則，每條有正例與陷阱反例）、**solve**（小型離線題在有無 skill 下的對比，只比較不擋 CI，flag 用 SHA-256 比對）。未公開任何通過率。
 - **啟示：** 評測設計值得借鑑，而不是內容：把「觸發」與「遵守」與「解題」三個層次分開量。這回答了 design §8.2 的 L1／L2 分層，且可離線、廉價地做。
 
@@ -321,7 +321,7 @@
 
 | 已知缺口 | 調研中的相關組織方式 | 判斷 |
 |---|---|---|
-| Java 序列化鏈施工 | 各倉庫都把此類放入 payload／技術庫 | 邊界外；若要補，只能寫成方法性步驟，不寫鏈與 payload |
+| Java 序列化鏈施工 | 各倉庫都把此類放入 payload／技術庫 | 歷史判定為邊界外（2026-11-28 撤銷後鏈與 payload 可入）；方法性步驟仍為首選形態 |
 | 目標特權 helper 的列舉與使用 | hatrickkkk 的提權階段清單；hackingBuddyGPT 的 `ExPrivEscLinuxLSE`（先列舉、再按提示編排） | 可借鑑「列舉優先於猜測」的清單與流程，內容留方法層，不搬腳本 |
 | native RASP | 無項目涉及 | 無可借鑑 |
 | 輸出截斷與時間不足 | EnIGMA 的 summarizer 消融；VulnClaw 的原文證據＋高信號預覽＋`evidence_view`；CyberStrikeAI 的統一輸出上限與可續接輪詢 | 屬工具／宿主能力，優於 Skill 內容；VulnClaw 給兩層做法，CyberStrikeAI 補「輪詢續接」 |

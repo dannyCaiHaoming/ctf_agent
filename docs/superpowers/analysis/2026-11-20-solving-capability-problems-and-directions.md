@@ -26,7 +26,7 @@
   - 基線（[B §7](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)、[摘要](../../gates/candidate-baseline-20261119-p1/summary.json)）：7 題各 2 次、14 個 run 全部正常結束（無 deadline／預算停止），合計約 5.37M 可觀測 token；6 個產出候選包並提交、原 run solved，8 個無候選。EspressoCoffee、RustAction、Bad_Traveling 三題 0/2。
   - 「內容缺失，不只是發現失敗」（[團隊決策 §1](../specs/2026-11-07-design-v1-team-decision-context.md#1-結論)）：配對批次 on-2／off-2 的 Reference 讀過現有 Web Skill 目錄與兩份 Reference（off-2 另讀 SKILL.md），內容沒有 OGNL 成員存取／靜態呼叫、運行時審計限制下替代執行路徑這類方法。
   - 排除協作與工具缺口：無候選續派合理性 a 16/19、無一次忽略換路訊號（[Q1 核對](2026-11-09-q1-redispatch-check.md)）；3 次 Critic 建議全部被承接；HTTP、artifact、package、verification、job 在成功 run 均正常（[B §7.1](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)）。
-- **解決辦法。** 依 [B §7](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序) 優先序第 5 項：從基線 run 中具體、可覆核的失敗環節選題（優先 1/2 的 ac5a1bc0、ezoj；0/2 題須能說明方法缺口才再投入），只補通用、無害的流程層方法；驗收看首次候選時間、候選數與整題解出，同版本配對 run 另行授權。利用類方法依 2026-11-18 用戶決定不建。
+- **解決辦法。** 依 [B §7](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序) 優先序第 5 項：從基線 run 中具體、可覆核的失敗環節選題（優先 1/2 的 ac5a1bc0、ezoj；0/2 題須能說明方法缺口才再投入），只補通用、無害的流程層方法；驗收看首次候選時間、候選數與整題解出，同版本配對 run 另行授權。利用類方法 2026-11-18 曾決定不建；2026-11-28 用戶撤銷該邊界（[B §7.1](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)），利用鏈與 payload 級知識可入資產。
 
 ### 問題 2：工作簿「能寫」但「不被維護」——修正不寫回、只增不取代、假設不關閉
 
@@ -74,7 +74,7 @@
 
 - **理由。** 瓶頸已被定位且唯一；主驗收已從「Skill 載入率」校正為「方法選擇與連續執行產出候選」，防止目標漂移——這本身是 B §7 記錄過的教訓。
 - **核心依據。** 問題 1 的全部證據；外部旁證（已按原文核對）：EnIGMA 去掉帶試錯過程的 demonstration 後整體解出率 29.5%→23.3%，是其最大消融項；PentestGPT 去掉外顯狀態管理後子任務完成數僅剩完整版的 53.6%、低於裸模型（[開源調研 §3、§8.4](2026-11-12-open-source-ctf-skill-survey.md#84-有消融證據的知識類別)）。「方法範例＋外顯狀態」是目前僅有的兩支有消融證據的知識類別。
-- **解決辦法。** 按「區分度選題 → 從失敗環節定義方法缺口 → 只寫通用、無害的流程層內容 → 同版本配對驗收」循環推進；內容形態優先 demonstration 形式（帶失敗→改法轉折的短範例，不含利用細節與題解），次選原則羅列；「已測≠已否定」的歸因方法、「列舉先於猜測」屬此類流程層。利用類方法依用戶邊界不建（[B §7.1](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)，2026-11-18 決定）。
+- **解決辦法。** 按「區分度選題 → 從失敗環節定義方法缺口 → 只寫通用、無害的流程層內容 → 同版本配對驗收」循環推進；內容形態優先 demonstration 形式（帶失敗→改法轉折的短範例，不含利用細節與題解），次選原則羅列；「已測≠已否定」的歸因方法、「列舉先於猜測」屬此類流程層。利用類方法原依用戶邊界不建（2026-11-18 決定；2026-11-28 已撤銷，[B §7.1](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)），現可入資產。
 
 ### 方向 2：方法在決策點的可見性（發現層：位置優先於措辭）
 
