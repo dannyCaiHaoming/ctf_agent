@@ -4,6 +4,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
+import {progressDigest} from '../../apps/launcher/src/progress-ledger.js';
 import {workbookView, workbookBase, workbookDelta, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
 
 // Team-decision design §6.1: workbook entries, supersede rules, fold, caps and injection. Synthetic data only.
@@ -758,12 +759,12 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
 
   it('rejects a refuted entry without premises, and premises on any other slot', async () => {
     const {service, note} = fixture();
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded without stating its basis'})).rejects.toThrow('refuted entries require premises');
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded without stating its basis'})).rejects.toThrow('refuted entries and refuted hypotheses require premises');
     for (const args of [{slot: 'facts', text: 'fact'}, {slot: 'hypotheses', text: 'h', status: 'open'}, {slot: 'questions', text: 'q'}]) {
-      await expect(note('recon', {...args, premises: ASSUMED})).rejects.toThrow('premises are only accepted on refuted entries');
+      await expect(note('recon', {...args, premises: ASSUMED})).rejects.toThrow('premises are only accepted on refuted entries and on hypotheses with status refuted');
     }
-    await expect(note('solver-a', {slot: 'candidate', text: 'c', premises: ASSUMED})).rejects.toThrow('premises are only accepted on refuted entries');
-    await expect(note('recon', {observation: 'plain decision', premises: ASSUMED})).rejects.toThrow('premises require slot refuted');
+    await expect(note('solver-a', {slot: 'candidate', text: 'c', premises: ASSUMED})).rejects.toThrow('premises are only accepted on refuted entries and on hypotheses with status refuted');
+    await expect(note('recon', {observation: 'plain decision', premises: ASSUMED})).rejects.toThrow('premises require slot refuted, or slot hypotheses with status refuted');
     await expect(service.stopAll('test')).resolves.toBeUndefined();
   });
 
@@ -864,3 +865,111 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
     await service.stopAll('test');
   });
 });
+
+// Unverified-premise design §2/§6 (2026-11-29): a hypothesis marked `status: refuted` is a refutation like any `refuted` entry and
+// follows the same premise rule, so the status value is not an exit around the gate. Synthetic data only.
+describe('refuted hypotheses carry their premises like refuted entries (unverified-premise design §6)', () => {
+  const HYP = {slot: 'hypotheses', text: 'synthetic hypothesis', status: 'refuted'} as const;
+  const HOST = {submission: null, packages: [], completions: [], executions: []} as never;
+  async function publish(service: ControlService, tag: string) {
+    await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: `ww-${tag}`, messageID: `wm-${tag}`, args: {path: `work/${tag}.txt`, content: `synthetic observation ${tag}`}});
+    return (await service.handle('recon', 'tool.execute', {tool: 'artifact.publish', callID: `ap-${tag}`, messageID: `am-${tag}`, args: {source: 'file', path: `work/${tag}.txt`}}) as {ref: string}).ref;
+  }
+
+  it('(a) rejects a refuted hypothesis without premises, from either role that can write hypotheses', async () => {
+    const {service, note} = fixture();
+    await expect(note('recon', HYP)).rejects.toThrow('refuted hypotheses require premises');
+    await expect(note('solver-a', HYP)).rejects.toThrow('refuted hypotheses require premises');
+    await expect(note('recon', {...HYP, premises: []})).rejects.toThrow('refuted hypotheses require premises');
+    await service.stopAll('test');
+  });
+
+  it('(b) an assumed premise needs an open question: refused with none, accepted when added or named', async () => {
+    const {service, note} = fixture();
+    await expect(note('recon', {...HYP, premises: ASSUMED})).rejects.toThrow('requires an open question');
+    const q = await note('recon', OPEN_QUESTION);
+    await expect(note('recon', {...HYP, premises: ASSUMED, related_ids: [q.id]})).resolves.toMatchObject({id: expect.any(Number)});
+    // The same check applies after the question is closed.
+    await note('recon', {slot: 'questions', text: 'settled', status: 'answered', supersedes: q.id});
+    await expect(note('recon', {...HYP, premises: ASSUMED})).rejects.toThrow('requires an open question');
+    // Superseding an open hypothesis with a refuted one stays in-slot and goes through the same check.
+    const q2 = await note('recon', OPEN_QUESTION);
+    const open = await note('recon', {slot: 'hypotheses', text: 'synthetic guess', status: 'open'});
+    const refuted = await note('recon', {...HYP, premises: ASSUMED, supersedes: open.id, related_ids: [q2.id]});
+    expect(refuted.id).toBeGreaterThan(open.id);
+    await service.stopAll('test');
+  });
+
+  it('(c) a tested premise must cite a ref on this entry: empty refs and refs outside the entry are refused', async () => {
+    const {service, note, store} = fixture();
+    await note('recon', OPEN_QUESTION);
+    const r1 = await publish(service, 'one'), r2 = await publish(service, 'two');
+    await expect(note('recon', {...HYP, premises: [{statement: 's', status: 'tested', refs: []}]})).rejects.toThrow('a tested premise cites at least one');
+    await expect(note('recon', {...HYP, evidence_refs: [r1], premises: [{statement: 's', status: 'tested', refs: [r2]}]})).rejects.toThrow('a premise ref must be one of the entry');
+    await expect(note('recon', {...HYP, premises: [{statement: 's', status: 'tested', refs: [r1]}]})).rejects.toThrow('a premise ref must be one of the entry');
+    const ok = await note('recon', {...HYP, evidence_refs: [r1], premises: [{statement: 'observed', status: 'tested', refs: [r1]}]});
+    expect((store.allRecords('A', 'X').find(r => Number(r.id) === ok.id) as any).note_json).toMatchObject({slot: 'hypotheses', status: 'refuted', premises: [{status: 'tested', refs: [r1]}]});
+    // Shape rules are shared with refuted entries: statement length and count caps.
+    await expect(note('recon', {...HYP, premises: [{statement: 'x'.repeat(81), status: 'assumed', refs: []}]})).rejects.toThrow();
+    await expect(note('recon', {...HYP, premises: Array.from({length: 5}, () => ASSUMED[0])})).rejects.toThrow();
+    await service.stopAll('test');
+  });
+
+  it('(d) open and supported hypotheses do not accept premises', async () => {
+    const {service, note} = fixture();
+    for (const status of ['open', 'supported']) {
+      await expect(note('recon', {slot: 'hypotheses', text: 'h', status, premises: ASSUMED})).rejects.toThrow('premises are only accepted on refuted entries and on hypotheses with status refuted');
+    }
+    await expect(note('recon', {slot: 'facts', text: 'f', premises: ASSUMED})).rejects.toThrow('premises are only accepted');
+    // Open and supported hypotheses without premises are unchanged.
+    await expect(note('recon', {slot: 'hypotheses', text: 'h', status: 'open'})).resolves.toHaveProperty('id');
+    await expect(note('recon', {slot: 'hypotheses', text: 'h2', status: 'supported'})).resolves.toHaveProperty('id');
+    await service.stopAll('test');
+  });
+
+  it('(e) views: Solver reads the premises, the Coordinator only counts, the Critic counts plus assumed text', async () => {
+    const {service, note, store} = fixture();
+    await note('recon', OPEN_QUESTION);
+    const h = await note('solver-a', {...HYP, premises: [...ASSUMED, {statement: 'assumed too', status: 'assumed', refs: []}]});
+    const rows = store.allRecords('A', 'X');
+    const solver = workbookView(rows, 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
+    expect(solver.slots.hypotheses).toEqual([expect.objectContaining({id: h.id, status: 'refuted', premises: expect.arrayContaining([expect.objectContaining({status: 'assumed'})])})]);
+    const recon = workbookView(rows, 'recon', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
+    expect(recon.slots.hypotheses[0].premises).toHaveLength(2);
+
+    const coordinator = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t).view as any;
+    const cEntry = coordinator.challenges[0].slots.hypotheses.find((e: any) => e.id === h.id);
+    expect(cEntry).toMatchObject({premises_count: 2, assumed_count: 2});
+    expect(cEntry).not.toHaveProperty('premises');
+    expect(cEntry).not.toHaveProperty('assumed_premises');
+
+    const critic = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t, undefined, 'recovery-critic').view as any;
+    const kEntry = critic.challenges[0].slots.hypotheses.find((e: any) => e.id === h.id);
+    expect(kEntry).toMatchObject({premises_count: 2, assumed_count: 2, assumed_premises: ['synthetic assumption behind the refutation', 'assumed too']});
+    expect(kEntry).not.toHaveProperty('premises');
+    await service.stopAll('test');
+  });
+
+  it('(f) under dense short-row pressure the counts stay and the Critic view stays within 8000 characters', async () => {
+    const {service, note, store} = fixture();
+    await note('recon', OPEN_QUESTION);
+    const dense = Array.from({length: 4}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []}));
+    for (let i = 0; i < 12; i++) await note('solver-a', {slot: 'hypotheses', text: `hypothesis ${i} `.padEnd(120, 'h'), status: 'refuted', premises: dense});
+    for (let i = 0; i < 20; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), premises: dense});
+    const rows = store.allRecords('A', 'X');
+    const critic = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t, undefined, 'recovery-critic');
+    expect(critic.chars).toBeLessThanOrEqual(8000);
+    const hyps = (critic.view as any).challenges[0].slots.hypotheses;
+    expect(hyps.length).toBeGreaterThan(0);
+    for (const e of hyps) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
+    const coordinator = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t);
+    expect(coordinator.chars).toBeLessThanOrEqual(8000);
+    for (const e of (coordinator.view as any).challenges[0].slots.hypotheses) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
+    // The Solver short rows carry the counts too.
+    const solver = workbookView(rows, 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}});
+    expect(solver.short_ids.length).toBeGreaterThan(0);
+    for (const e of (solver.view as any).slots.hypotheses.filter((x: any) => x.truncated)) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
+    await service.stopAll('test');
+  });
+});
+

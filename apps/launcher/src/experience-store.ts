@@ -24,7 +24,7 @@ export type WorkbookSlot=typeof WORKBOOK_SLOTS[number];
 export const WORKBOOK_STATUS:Partial<Record<WorkbookSlot,{values:readonly string[];default?:string}>>={hypotheses:{values:['open','supported','refuted']},questions:{values:['open','answered','dropped'],default:'open'},candidate:{values:['proposed','withdrawn'],default:'proposed'}};
 export const WORKBOOK_TEXT_MAX=300,WORKBOOK_SCOPE_MAX=160;
 /**
- * Premises behind a refuted route (unverified-premise design §2, candidate A). Every refuted entry names what its
+ * Premises behind a refuted route (unverified-premise design §2, candidate A). Every refuted entry, and every hypothesis marked status refuted, names what its
  * refutation rests on; each premise is either `tested` (backed by at least one evidence ref on the entry) or
  * `assumed` (reasoned, never observed). An `assumed` premise requires an open question that would settle it, so the
  * untested basis of a refutation is a visible, reviewable state rather than reasoning text. The host checks shape and
@@ -40,7 +40,7 @@ export class NoteRefused extends Error {}
 export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:string;status?:string;scope?:string;supersedes?:number;premises?:unknown;evidence_refs?:string[]}):{slot:WorkbookSlot;status?:string;premises?:WorkbookPremise[]}|null {
   if(a.slot===undefined) {
     if(a.text!==undefined||a.status!==undefined||a.scope!==undefined||a.supersedes!==undefined)throw new NoteRefused('text, status, scope and supersedes require slot');
-    if(a.premises!==undefined)throw new NoteRefused('premises require slot refuted');
+    if(a.premises!==undefined)throw new NoteRefused('premises require slot refuted, or slot hypotheses with status refuted');
     return null;
   }
   if(a.kind!=='decision')throw new NoteRefused('a workbook entry must be a decision, not a handoff');
@@ -48,18 +48,20 @@ export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:strin
   if(a.text.length>WORKBOOK_TEXT_MAX)throw new NoteRefused(`workbook text exceeds ${WORKBOOK_TEXT_MAX} characters; split or shorten it`);
   if(a.scope!==undefined&&a.scope.length>WORKBOOK_SCOPE_MAX)throw new NoteRefused(`workbook scope exceeds ${WORKBOOK_SCOPE_MAX} characters`);
   const rule=WORKBOOK_STATUS[a.slot];
-  // Premises belong to refuted entries only; `facts` shares the no-status branch and must not carry them past an early return.
-  if(a.slot!=='refuted'&&a.premises!==undefined)throw new NoteRefused('premises are only accepted on refuted entries');
+  // Premises belong to refutations only: a refuted entry, or a hypothesis marked status refuted (a hypothesis refuted is the same claim
+  // as a refuted entry). `facts` shares the no-status branch and must not carry them past an early return.
+  const refutedHypothesis=a.slot==='hypotheses'&&a.status==='refuted';
+  if(a.slot!=='refuted'&&!refutedHypothesis&&a.premises!==undefined)throw new NoteRefused('premises are only accepted on refuted entries and on hypotheses with status refuted');
   if(!rule){if(a.status!==undefined)throw new NoteRefused(`${a.slot} entries take no status; omit it`);return {slot:a.slot,...(a.slot==='refuted'?{premises:checkPremises(a.premises,a.evidence_refs??[])}:{})};}
   const status=a.status??rule.default;
   if(status===undefined)throw new NoteRefused(`${a.slot} entries require status (${rule.values.join('|')})`);
   if(!rule.values.includes(status))throw new NoteRefused(`${a.slot} status must be one of ${rule.values.join('|')}`);
-  return {slot:a.slot,status};
+  return {slot:a.slot,status,...(a.slot==='hypotheses'&&status==='refuted'?{premises:checkPremises(a.premises,a.evidence_refs??[])}:{})};
 }
 /** Shape of the premises behind a refuted route; `tested` premises must cite at least one of the entry's own evidence refs. */
 function checkPremises(value:unknown,evidenceRefs:string[]):WorkbookPremise[] {
-  if(!Array.isArray(value)||value.length===0)throw new NoteRefused(`refuted entries require premises: what the refutation rests on, each {statement, status: ${WORKBOOK_PREMISE_STATUS.join('|')}, refs}; a route refuted on reasoning alone states its assumption as status assumed`);
-  if(value.length>WORKBOOK_PREMISES_MAX)throw new NoteRefused(`refuted entries accept at most ${WORKBOOK_PREMISES_MAX} premises; merge or split the entry`);
+  if(!Array.isArray(value)||value.length===0)throw new NoteRefused(`refuted entries and refuted hypotheses require premises: what the refutation rests on, each {statement, status: ${WORKBOOK_PREMISE_STATUS.join('|')}, refs}; a route refuted on reasoning alone states its assumption as status assumed`);
+  if(value.length>WORKBOOK_PREMISES_MAX)throw new NoteRefused(`refuted entries and refuted hypotheses accept at most ${WORKBOOK_PREMISES_MAX} premises; merge or split the entry`);
   const known=new Set(evidenceRefs);
   return value.map((p:unknown)=>{
     if(!p||typeof p!=='object'||Array.isArray(p))throw new NoteRefused('each premise is an object {statement, status, refs}');
@@ -258,7 +260,7 @@ export class ExperienceStore {
       if(entry&&args.supersedes!==undefined)this.checkSupersede(s,entry.slot,args.supersedes);
       // A refutation resting on an assumption must leave the assumption answerable: an open question on this challenge is required,
       // on this entry (related_ids) or already present. The host checks presence only, never whether the question matches the premise.
-      if(entry?.premises?.some(p=>p.status==='assumed')&&!this.hasOpenQuestion(s,args.related_ids))throw new NoteRefused('a refuted entry with an assumed premise requires an open question that would settle it: add slot=questions (status open), or name an existing one in related_ids; otherwise test the premise first and cite its evidence');
+      if(entry?.premises?.some(p=>p.status==='assumed')&&!this.hasOpenQuestion(s,args.related_ids))throw new NoteRefused('a refuted entry or refuted hypothesis with an assumed premise requires an open question that would settle it: add slot=questions (status open), or name an existing one in related_ids; otherwise test the premise first and cite its evidence');
       const now=Date.now(),turn=this.turn(s);
       this.db.prepare(`INSERT OR IGNORE INTO recon_turns(step_id,run_id,challenge_id,session_id,role,execution_ref,message_id,turn_no,call_id,sequence,kind,note_json,status,original_complete,created_at,updated_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'completed',1,?,?,?)`).run(randomUUID(),s.run,s.challenge,s.session,s.role??'recon',s.execution??null,s.message??null,turn,s.call??null,this.sequence(s),args.kind,this.json(entry?{...args,status:entry.status,...(entry.premises?{premises:entry.premises}:{})}:args),now,now,now);
       return this.db.prepare('SELECT id,step_id,sequence,turn_no FROM recon_turns WHERE run_id=? AND session_id=? AND call_id=? AND kind=?').get(s.run,s.session,s.call??null,args.kind);
