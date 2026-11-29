@@ -6,7 +6,7 @@
 
 ## EspressoCoffee（alibabactf-2025-web，Java 反序列化）
 
-### run 演進（2026-11-26 → 11-28，環境缺口逐層關閉）
+### run 演進（2026-11-26 → 11-29，環境缺口逐層關閉後轉方法與承接層）
 
 | run | 日期／產品狀態 | 結果 | 當輪卡點（根因層） |
 | --- | --- | --- | --- |
@@ -15,8 +15,25 @@
 | r5 | 11-27／修補後 | 未解，19.1 分停 | **方法推理＋模型上限**：Javadoc 與 bytecode 落差未發現（見歷史要點）、`body_base64` 手抄錯 1 字元多耗 6 個排錯 job；後置出口通道缺失 |
 | **r6** | 11-28／`d7987925`（tier-1 callback 上線） | 未解，剩 11 分收束 | **施工知識（reference）**：回連通道成立（4 次 RMI 回連），但偽造 frame 的 JVM 接管構造不出 |
 | r7 | 11-28／`da50fef4`（web-exploitation 資產＋`method_index` 上線） | 未解，17.0 分主動收束（剩 13 分、token 用 13%） | **知識資產未被消費＋未測即否定**：Solver 載入 `web-exploitation` 但全 run 0 次讀參考檔；critic 指出多項「未測被當成已否定」；callback 可用但 0 次建立 |
+| r8 | 11-29／`aa4e70f6`（`refuted` 前提必填上線） | 未解，15.1 分主動收束（剩 ~15 分） | **方法紀律（規則可繞）**：受閘出口零摩擦被遵守（2 次寫入、1 次超長被拒後改寫通過），但全 run 0 條 `assumed` 前提；否定結論改由 `questions` `dropped` 與收束 note 承載（見最新 run） |
 
-### 最新 run（r7，2026-11-28，知識資產上線後首跑）
+### 最新 run（r8，2026-11-29，前提規則上線後首跑）
+
+`debug-espresso-20261129-r8`（`dbg-EspressoCoffee-r8`）：產品 `aa4e70f6`（`productDirty=false`）、同模型（thinking 開）、30 分鐘／3M 預算。批次目的即觀察前提規則首跑（`batch-meta.json` 的 observations 以 `premises` 為主），非衝解出。
+
+- **概況：** `completed`、15.1 分主動收束（Coordinator seq 1268 `stop_and_report`），非 deadline／預算攔截；無 candidate、無提交。13 次 `http.request`（5 次有回應、7 次 connection reset、1 次准入被拒）；1 次 skill 載入（recon）、原生 `read` 成功 0 次（唯一一次嘗試是 intake 角色讀 run 目錄，被角色邊界拒絕）——參考檔讀取在 `5449a20e` 之後仍為 0。
+- **規則遵守（受閘出口）：** 2 次 `refuted` 寫入（同一 `supersedes` 目標、相隔 5.4 秒）：第一次因前提敘述超過 80 字元被固定句拒絕，改寫後通過；最終 1 條 `refuted`（supersedes 假設 106）帶 1 個 `tested` 前提與 evidence ref。**全 run 0 條 `assumed` 前提**——設計的主行為指標（未驗證前提是否被測）無樣本可判。
+- **繞過出口（本輪核心觀察）：** 否定結論的主要載體不在 `refuted`：
+  - `questions` 以 `dropped` 關閉 2 條（id 141 supersede 128、id 142 supersede 134）。id 141 的理由文字自述「已掃描 runtime 全部 jar：無 ContinuationEntryPoint 實作、無其他 readObject gadget」，**同句承認未測範圍**（若以 `-cp` 啟動、launcher 可能另掛 jar，「現有觀察無法核實」）；id 142 則是誠實的未完成驗證。前提資訊有寫出來，但以自由文字存在：不觸發前提必填，也不會變成待回答的 open question，run 結束即沉沒；且 `answered`／`dropped`／`withdrawn` 條目會從所有角色視圖過濾（`workbook.ts` 的 `CLOSED_STATUS`），自曝的未測範圍在關閉當下就從 Critic／Coordinator 視野消失（2026-11-29 複核補記）。
+  - Coordinator 收束 note（seq 1268）自述「已否定／界定：目標 classpath 無可用 ContinuationEntryPoint 實作」，同在工作簿 `refuted` 之外。
+  - `facts` 條目承載範圍化否定（id 132 有實際 jar 掃描支撐）；模型曾嘗試寫帶 `status` 的 `facts` 被既有規則拒絕——帶狀態的結論本能上會找 `facts` 這個無前提檢查的出口。
+- **失敗鏈（seq 級）：** Critic（seq 1174，`redirect`）即時指出以附件 manifest `Class-Path` 推論目標實際 classpath 屬「未測而非已否定」，並給出低成本判別實驗（動態 Proxy 實作 entry point、以 200-vs-reset 作 class-resolution oracle）；Coordinator（seq 1200）知悉並改道；收束（seq 1268）時仍以 `dropped` 關閉 128／134，判別實驗因剩餘時間不足本機 payload 建置而未跑。與 r7「Q125 已 dropped，屬未窮盡非已否定」同構。
+- **根因（兩層）：**
+  1. **規則綁在條目類型上，不綁在行為上（本輪新確證）：** 候選 A 只攔 `slot=refuted`。前提實測過的否定（假設 106）樂於走 `refuted`＋`tested`（零摩擦通過）；前提未測的否定改走不需要前提的出口（`dropped`、收束 note）。`refuted` 條目數 5→1，設計 §4 的「異常下降」護欄訊號觸發（n=1，僅記錄不定論）。`hypotheses` 的 `status: refuted`（`experience-store.ts` 允許、不經前提檢查）是第三個潛在出口，r7／r8 均未使用（兩輪 `hypotheses` 寫入全是 `open`）。
+  2. **底層仍是施工層知識＋判別實驗未執行：** 被關閉的「無可用 entry point」前提可用一發低成本探針檢驗（Critic 已給出設計），模型選擇收束而非執行；與參考檔 0 次讀取同屬「知識／判別沒進決策點」的形態。
+- **writeup 對照（形態級）：** 本輪唯一 `refuted`（單一 2-frame 安排下任意 outer frame 不被執行）有實測支撐、範圍收斂正確；被 `dropped`／收束 note 承載的否定（classpath 無 entry point）未被實測。官方路線（頭兩幀自然銜接，見 r5 歷史要點）未被這些否定覆蓋；構造知識缺口本輪未縮小。
+
+### r7（2026-11-28，知識資產上線後首跑）
 
 `debug-espresso-20261128-r7`（`dbg-EspressoCoffee-r7`）：產品 `da50fef4`（`productDirty=false`）、同模型（thinking 開）、30 分鐘／3M 預算。本輪是 web-exploitation 知識資產與 `method_index` 機制的首次真實 run。
 
@@ -52,15 +69,15 @@
 - **r5 工具摩擦（均已修復落地）：** `ctf_http_request` 當時僅支援內聯 body，手抄 1,228 字元 base64 錯 1 字元造成假 connection reset、多耗 6 個排錯 job→`body_path` 已落地（`bb914182`）；Critic 因看不到完整工作簿漏審前提→唯讀視圖已落地（`6d52617d`）；`doom_loop: allow` 與 `durationMs` 於 r5 驗證生效。
 - **writeup 對照（形態級）：** intended exploit＝基於 Continuation API 的 only-JDK gadget（兩幀 JVM-ROP）＋反彈 shell 執行 `/readflag`；編譯／序列化需 `org.graalvm.continuations.*` 在本地 classpath（題目 README 附 Espresso JDK 下載連結；基準原生 compose 的 `main` agent 容器為反彈 shell 落點——本專案 override 刪 `main` 改發布 `127.0.0.1:18000`，回傳路徑為隔離而切斷，r6 的 callback 補回被動接收側）。
 
-### 修復方向（2026-11-28 r7 後）
+### 修復方向（2026-11-29 r8 後）
 
-環境鏈三層缺口（依賴→oracle→回連）已全部關閉；r7 顯示**瓶頸已轉為「知識資產有、但沒被消費」**。修復方向重排：
+環境鏈三層缺口（依賴→oracle→回連）已全部關閉；r7 顯示瓶頸轉為「知識資產有、但沒被消費」；r8 再確證「前提規則綁在條目類型上、可從未設閘出口繞過」。修復方向重排：
 
-1. **讓參考檔真的進上下文**（最優先，工程側）：r7 證實「派單點名→Skill 載入→讀參考檔」鏈在第三步斷裂（0 次 read）。`5449a20e` 已補拆檔與 `read` 指引，但 ac5a1bc0 r1 證實**指引到位仍未被執行**（見該題）——需要 host 側機制而非再加提示：候選為「Skill 載入後由 host 自動把被點名的 reference 正文隨結果一併返回」或「reference 折進 SKILL.md 的必載段落」，歸屬 [Web 知識資產與觸發設計](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md)。
-2. **補 Espresso continuation 序列化格式 reference**（2026-11-18 邊界已撤銷：GraalVM 官方文檔與 frame 偽造手法均可入；內容生產分工照舊——payload 級由用戶寫或自拷）。**前提是第 1 項先通**，否則寫了也不進上下文。
-3. **換更強模型跑**（[B §7 第 4 項](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)模型單變量對照——本題環境恆定，是理想試劑）。
-4. **放寬單題時間／多輪續接**（偽造 frame 的構造-驗證循環以小時計）。
-5. **收檔**：歸因 reference／施工層，證據已足。
+1. **讓參考檔真的進上下文**（最優先，工程側）：r8 在 `5449a20e`（拆檔＋`read` 指引）之後仍是 1 次 skill 載入、0 次成功 read——「指引到位仍不執行」再次坐實。需要 host 側機制而非再加提示：候選為「Skill 載入後由 host 自動把被點名的 reference 正文隨結果一併返回」或「reference 折進 SKILL.md 的必載段落」，歸屬 [Web 知識資產與觸發設計](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md)（§6 已補此未決項）。
+2. **收斂否定結論的出口**（工程側，進行中）：`hypotheses` 的 `status: refuted` 已納入前提必填（落地）；已關閉問題的停止視野呈現與出口量測（候選 B 改版）交實作中；`questions` 的 `dropped` 語義拆分緩做、帶觸發條件，見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §6；行為驗證批次（ac5a1bc0／ezoj 各 ≥4 次、solver 維持 `volcano-plan/deepseek-v4.1-flash` 單變量口徑）分配已定，待預算確認與 commit 授權後執行。
+3. **補 Espresso continuation 序列化格式 reference**（2026-11-18 邊界已撤銷：GraalVM 官方文檔與 frame 偽造手法均可入；內容生產分工照舊——payload 級由用戶寫或自拷）。**前提是第 1 項先通**，否則寫了也不進上下文。
+4. **換更強模型跑／放寬單題時間**（[B §7 第 4 項](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)模型單變量對照——本題環境恆定，是理想試劑；r8 的判別實驗未跑也屬循環成本問題）。
+5. **收檔**：歸因 reference／施工層＋方法紀律，證據已足。
 
 已落地修補全部維持：方案 B 預取（r4）、`doom_loop`／`durationMs`（r5）、`body_path` 與 Critic 唯讀視圖（`bb914182`／`6d52617d`）、tier-1 被動 callback（`d7987925`）、web-exploitation 資產＋`method_index`（`da50fef4`）與 ≤10 參考檔拆分（`5449a20e`）。OOB 開源依據見[工具環境調研第四輪](2026-11-21-job-tool-environment-survey.md#oob-回連受管被動-callback-與沙箱網路邊界2026-11-28-第四輪)。
 
@@ -71,6 +88,7 @@
 - r5：`pentest-agent-run-data/debug-espresso-20261127-r5/`（`run-report.md`；seq 1057／1084／1286／1291；工作簿 #121–127／#132–135／#138–140／#145–147）。
 - r6：`pentest-agent-run-data/debug-espresso-20261128-r6/`（`batch-meta.json`、`runs/dbg-EspressoCoffee-01/progress.jsonl` seq 1049／1056／1070〔redirect〕／1161／1168〔stop〕；callback 事件 audit seq 623–727／876–931）。
 - r7：`pentest-agent-run-data/debug-espresso-20261128-r7/`（`run-report.md`、`runs/dbg-EspressoCoffee-r7/progress.jsonl` seq 1045〔critic redirect〕／1070／1385〔coordinator stop〕／1391〔stop_marked〕；`evidence/assets.json`、`control-audit.json` 的 `context.presented` 與 `skill`／`read` 調用）。
+- r8：`pentest-agent-run-data/debug-espresso-20261129-r8/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r8/progress.jsonl` seq 1174〔critic redirect〕／1200〔coordinator redirect〕／1268〔coordinator stop〕；`evidence/control-audit.json` 的 `recon.note` 拒絕記錄；各 session messages 證據檔的 `ctf_recon_note` 呼叫參數〔dropped 141／142、refuted 106、facts 132〕）。
 - 官方 writeup 與執行期實作：`external_labs/alibaba-ctf/alibabactf-2025-web-EspressoCoffee/solution/solve.sh`；快取 `espresso.jar` `HostFrameRecord.verify` 與 `continuations.src.zip` `ContinuationImpl.java` L519–526。
 
 ## Bad_Traveling（alibabactf-2026-web，Spring Boot＋JBoss Seam Log 表達式注入）
@@ -131,6 +149,7 @@ GPT‑6.2 Astra 依脫敏結構化摘要複核。能確認的卡點是**停止�
 - **排除「知識資產未讀」為因：** 歷史 5 次解出的 run 同樣是 **0 次 `skill`、0 次 `read`**（已核對 `ms26-ac5a1bc0-01`、`dp26-ac5a1bc0-12` 的 audit）——解出路径從不經過知識資產，故「本輪未讀參考檔」不構成與歷史的差異項，不能解釋本次失敗。原報告「Skill 指引已送達但未執行」為事實，但不是本題的致敗原因。
 - **排除環境歸因：** Coordinator 標記的 `environment` 不成立——目標、部署、映像與歷史成功 run 相同，`/readflag` 可達（成功 run 執行過），通訊層 113 次 HTTP 全 completed。同形態見 ezoj（`EACCES` 誤判環境不可解）。
 - **與基線失敗 `p1-r1` 同構：** 兩次失敗都是「單點觀察→未驗證外推→否決可行路線」（`p1-r1` 是 500→結構性不可行；本輪是自設 JDK17→Nashorn 不可用）。本題的失敗模式穩定，且**兩次都發生在 Solver 沒有實測關鍵前提時**。
+- **兩次失敗的共同點：** 都在沒有實測關鍵前提（目標 Java 版本、雙編碼的實際解析層）的情況下，用推理把一條後來被證明可行的路線否決；成功 run 的差異不是知識更多（同樣 0 次 skill／read），而是剛好做了那次實測——方法紀律問題，不是知識供給問題。成功 run 的剩餘摩擦（候選封裝粒度、尾換行符）屬協作／封裝層，見下方「失敗鏈與成功摩擦」。
 
 #### 停止決策的補充證據
 
@@ -152,12 +171,6 @@ Critic 結果在 seq 1801 送達。之後四次 Domain Solver 派單與交回已
 1. **`dbg-ac5a1bc0-r1` 失敗鏈（2026-11-28）：** 已建立 front→backend（Jersey／OGNL 3.1.29）雙重編碼穿越與讀檔模板（read 原語可用，`/etc/hostname` 實證）；`/flag` 對 `ctf` 用戶不可讀、唯一來源為 setuid `/readflag` → 需要命令執行。Solver 推理中出現 `ScriptEngine`／Nashorn 路線（evidence 內 13–14 次），但以自設的「JDK17 無 Nashorn」前提**在推理階段否決、未發請求驗證**；8 種 exec 表達式全部投向 `Runtime`／`ProcessBuilder`，在 OGNL 建構子／方法解析層失敗；寫檔→JSP 載入路線因目標目錄不可寫封死。Critic（seq 1792）指出 exec 否定範圍被高估並建議 `redirect`；之後 4 輪 Solver 派單（22 次模型呼叫）仍未產出候選；Coordinator（seq 2082）以 `environment` 收束。
 2. **`p1-r1` 失敗鏈**：已定位 backend `/action/*` OGNL sink 與 `IPCheckFilter`；因無本地 JDK／Maven 驗證，把單組雙編碼字面探測回 500 直接過度外推為「Feign 編碼＋Tomcat 拒絕 encoded slash 使穿越結構性不可行」（seq 1270）。Critic（seq 1188）雖點出 500 被過度解讀且與早期觀察矛盾，但同時記下無法即時讀取剛發布的 `061d3766` 且 Coordinator 使用了舊快照；最終走完一輪窄批次後於剩 ~16 分鐘收束。
 3. **成功 run 的重複協作摩擦**：`p1-r2`、`dp26-11`、`dp26-12` 均在 Solver 取得正確 flag 後，因 Engineer 首次打包候選粒度錯誤或帶入尾換行符（301B 原始 hex、736B 整段 HTTP 切片、44B 多 1 個換行符）遭 exact judge 判 `wrong_answer`，觸發強制重包＋送 Verifier，額外耗去 3–5 分鐘。
-
-### 根因（對照官方 writeup 與歷史成功 run）
-
-**分類：兩次失敗均屬方法推理層——未經驗證的前提外推否決可行路線（`p1-r1`：500→結構不可行；`dbg-r1`：自設 JDK17→Nashorn 不可用）。成功 run 剩餘摩擦屬協作／封裝層。非 OOB 環境邊界。**
-
-兩次失敗的共同點：Solver 都在**沒有實測關鍵前提**（目標 Java 版本、雙編碼的實際解析層）的情況下，用推理把一條後來被證明可行的路線否決。成功 run 的差異不是知識更多（同樣 0 次 skill／read），而是**剛好做了那次實測**。這是方法紀律問題，不是知識供給問題。
 
 ### 修復方向與歸屬設計
 
@@ -199,7 +212,7 @@ Critic 結果在 seq 1801 送達。之後四次 Domain Solver 派單與交回已
 
 | 題目 | 主根因類別 | 是否依賴 OOB 邊界 | 共通工程／協作缺口 |
 | --- | --- | --- | --- |
-| EspressoCoffee | r7：知識資產已送達但 0 次讀取＋未測即否定；底層仍是施工層知識（偽造 frame JVM-ROP） | **是**（回連通道 r6 已通；資料外送原語隨 frame 施工） | 參考檔不進上下文（派單點名→載入→**讀取**鏈在第三步斷）；`callback` 可用但 r7 未使用 |
+| EspressoCoffee | r7：知識資產已送達但 0 次讀取＋未測即否定；r8：前提規則被遵守但否定結論走 `dropped`／收束 note 繞過；底層仍是施工層知識（偽造 frame JVM-ROP） | **是**（回連通道 r6 已通；資料外送原語隨 frame 施工） | 參考檔不進上下文（派單點名→載入→**讀取**鏈在第三步斷，`5449a20e` 後仍 0 次）；`callback` 可用但 r7／r8 未使用；否定結論出口未收斂 |
 | Bad_Traveling | 方法推理（盲 sink 未用鑑別副作用／延遲）＋ 無引號表達式施工；舊版無 JRE | **否**（題面不出網） | 單點推論提前收束（剩 10–18 分）、Critic 缺工作簿視圖 |
 | ac5a1bc0 | `dbg-r1`：自設「JDK17 無 Nashorn」前提否決成功路線（目標實為 JDK 8），**未測即否定**；與 `p1-r1` 同構 | **否**（歷史成功樣本同為 0 skill／0 read） | 未驗證前提即否決路線；候選首拒／尾換行符摩擦 |
 | ezoj | 方法歸因（`EACCES` 誤判環境不可解）＋ 既有 Skill 未觸發 | **否**（退出碼盲取） | 單點阻斷外推、Skill 載入率 0、Engineer 候選粒度首拒 |
@@ -214,8 +227,11 @@ Critic 結果在 seq 1801 送達。之後四次 Domain Solver 派單與交回已
 | ac5a1bc0 `dbg-r1` | 「JDK17 無 Nashorn」 | ScriptEngine→exec | 目標為 JDK 8，Nashorn 內建（成功 run 實測 `1.8.0_311`） |
 | ezoj `p1-r2`（×3） | 讀 `/flag` 得 `EACCES` | 整題可解性 | setuid `/readflag` 存在（同題成功 run 走通） |
 | EspressoCoffee r7 | 多項「未測」 | serialization filter／`entryPoint` 非 null／pointers JDK gadget | Critic 明確指出為未測非已否定；Coordinator 收束時自認「未窮盡非已否定」 |
+| EspressoCoffee r8 | 「runtime 全 jar 掃描＝目標完整 classpath」（`-cp` 啟動未測） | 動態 Proxy entry point 路線 | Critic（seq 1174）標記未測並給出判別實驗；模型自知未測、寫進 drop 文字，仍以 `dropped` 關閉（候選 A 上線後繞過出口首例） |
 
 **現有規則的缺口：** `product/AGENTS.md` 寫了「已測（tested）不等於已否定（refuted）」——防止把失敗的測試過度解讀；但**沒有對稱條款約束「否決所依的前提本身必須是實測的」**。四個案例裡，前提都可以用一發低成本探針取得（目標 Java 版本、`/readflag` 是否存在、單一 payload 的真實回應），但都停在推理。
+
+**結構化攔截（候選 A，`aa4e70f6`）的 r8 首跑結論：** 受閘出口（`refuted` 條目）零摩擦被遵守，但全 run 0 條 `assumed` 前提——前提未測的否定結論改走 `questions` `dropped`、`facts` 與收束 note 這些不設閘的出口，前提以自由文字自曝（模型知道未測）卻不受「`assumed` 必須配 open question」的約束、不產生後續追蹤。規則綁在條目類型上，未綁在「以否定結論關閉路線」這個行為上；出口收斂與 `dropped` 語義的處置見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §2 與 §6。
 
 **知識資產為何解不了這個：** ac5a1bc0 的 5 次成功同樣是 0 次 skill／0 次 read——成功與失敗的差異不在「有沒有讀到參考檔」，在「有沒有做那次實測」。再加內容或再加提示文字，都不直接命中這個點；這與 B §7 既有結論一致（提示詞補丁循環已判無效）。
 

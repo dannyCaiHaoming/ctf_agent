@@ -1,6 +1,6 @@
 # design v1 B 詳細 design：Web 解題知識資產與觸發機制
 
-**狀態（2026-11-28）：已落地並經 r7 實測修正。** `method_index` 觸發已在 `EspressoCoffee` r7 觀察到生效（點名並載入 2 次），同時發現 OpenCode 1.19.3 `<skill_files>` 10 檔抽樣截斷；已拆為 5 個 Skill（單 Skill ≤ 10 份參考檔）並補強 `read` 指引、通過無模型驗收，解題收益待實測。
+**狀態（2026-11-28）：已落地並經 r7 實測修正。** `method_index` 觸發已在 `EspressoCoffee` r7 觀察到生效（點名並載入 2 次），同時發現 OpenCode 1.19.3 `<skill_files>` 10 檔抽樣截斷；已拆為 5 個 Skill（單 Skill ≤ 10 份參考檔）並補強 `read` 指引、通過無模型驗收，解題收益待實測；r8 顯示參考檔讀取仍為 0（承接鏈第三步未通，見 §6）。
 
 本文是 [B 通用解題方法與耗時優化](2026-10-26-design-v1-b-method-generalization-and-efficiency.md) 的詳細子文件，並對齊 [Skill 找得到、用得對](2026-10-24-design-v1-skill-discovery-and-use.md) §10–11 與 [A／B 資產設計](2026-10-22-design-v1-ab-product-assets.md)。Web 領域知識資產結構、高頻 CVE 組織、`method_index` 與 `prior_skills` 產品接線及離線驗收標準，均以本文為準。
 
@@ -127,4 +127,5 @@
 - **模型行為收益未驗證**：開源調研至今沒有靜態方法索引或技術 reference 的獨立消融數據；模型即使在首輪看見 `method_index`，仍可能忽略、漏讀 reference 或未能將其轉化為正確實驗。
 - **領域範圍暫限 Web 與 Recon**：Misc、Crypto、Pwn、Reverse 不在本批範圍，待 Web 批實測後再決定是否按同一單入口＋按需短檔結構擴展。
 - **CVE 時效維護**：4 份高頻 Web CVE 短檔屬靜態離線快照，隨新年度高頻 CVE 出現會逐漸過時，需於開發側定期離線增修，不引入運行時聯網更新。
+- **參考檔讀取在拆檔後仍為 0（待決，獨立項）**：`5449a20e`（拆檔＋`read` 指引）之後，EspressoCoffee r8 仍是 1 次 skill 載入、0 次成功原生 `read`。「Skill 載入後由 host 自動帶回被點名 reference 正文」或「reference 折進 `SKILL.md` 必載段落」的 host 側機制尚未設計；承接鏈第三步（讀參考檔）仍未通，屬獨立待決項。
 - **工作簿配對腳本相容性**：若後續重啟工作簿開／關配對批次，須確認 `paired-control-product.py` 複製新增的 `web-exploitation` 與 `clue-map.md` 並在兩臂保持逐字節一致。

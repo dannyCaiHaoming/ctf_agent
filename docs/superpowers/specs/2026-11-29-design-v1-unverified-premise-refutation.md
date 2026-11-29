@@ -1,6 +1,6 @@
-# 未測即否定：修復方案（2026-11-29，候選，未實施）
+# 未測即否定：修復方案（2026-11-29）
 
-**狀態（2026-11-29）：候選 A 已實作並通過無模型驗收；行為效果未驗證，B、C 未做。** 針對逐題分析確認的最高頻失敗模式，提出三個候選與推薦順序。候選 A 的工程部分已完成（host 寫入校驗、三種視圖呈現、契約測試）；模型是否因此真的去測前提，需另行授權的 run 才能回答。觸發證據見[逐題分析·跨題共同失敗模式](../analysis/2026-11-26-ctf-challenge-analyses.md#跨題共同失敗模式2026-11-28-補)。
+**狀態（2026-11-29）：候選 A 與 B（改版）均已實作並通過無模型驗收；量測隨 B 落地；`dropped` 語義拆分緩做、帶觸發條件；行為驗證批次分配已定、待預算確認。** 模型行為是否因此改變仍未驗證，需授權 run。觸發證據[逐題分析·跨題共同失敗模式](../analysis/2026-11-26-ctf-challenge-analyses.md#跨題共同失敗模式2026-11-28-補)。
 
 ## 1. 問題的精確形狀
 
@@ -30,17 +30,34 @@
 
 **風險。** 模型可能一律填 `tested` 蒙混。對策：`tested` 必須帶 `evidence_refs`，host 只校驗 ref 存在，不判斷內容——這給複核留下可核對的錨點（填了 `tested` 但 ref 指向的證據不支持，事後可查）。另一風險是模型改寫 `facts` 條目繞過；需要在複核時統計 `refuted` 條目數有沒有異常下降。
 
+**r8 實測的出口移位（2026-11-29，n=1）。** 受閘出口被遵守，否定結論改由未受閘出口承接：
+
+| 出口 | r8 觀察 | 狀態 |
+| --- | --- | --- |
+| `questions` 以 `status=dropped` 關閉 | 2 條；其中一條的自由文字理由同時含否定結論與自述的未測範圍 | 未設閘，待決（§6） |
+| Coordinator 收束 note | 在工作簿 `refuted` 之外陳述否定結論 | 未設閘，記錄 |
+| `facts` | 可承載範圍化否定（本節原預警） | 未設閘，記錄 |
+| `hypotheses` 的 `status: refuted` | r7／r8 寫入全是 `open`，屬潛在出口，未實際使用 | **已關閉**：納入前提必填（§6 第 3 項） |
+
+護欄訊號「`refuted` 總數異常下降」在 r8 觸發：`refuted` 條目 5 → 1，dropped 問題 1 → 2。n=1，僅記錄、不定論。
+
 **成本。** 純 host 邏輯＋契約測試，無模型驗證即可完成工程部分；行為驗證另需 run。
 
-### 候選 B：停止前的前提盤點（host 機械呈現）
+### 候選 B（已定案，2026-11-29 改版）：已關閉問題回到停止決策與 Critic 的視野
 
-**做什麼。** Coordinator 的 `stop_and_report` note 若 `capabilityGap.kind` 為 `environment`，host 在 `progress.read` 的 digest 裡並列一欄「本次 run 的 `assumed` 前提清單」（條目 id＋statement，去敏）。不加閘門、不拒絕停止——只是把散落的未驗證前提收攏到停止決策的視野裡。
+**做什麼。** 三件事，全部機械呈現、不判內容：
 
-**為什麼。** ezoj 與 ac5a1bc0 r1 的 Coordinator 都把失敗歸為 `environment`，而環境與成功 run 相同。`environment` 是一個強聲明（「題目部署有問題」），現在任何觀察都能填進去，沒有對照。把 `assumed` 前提並列出來，是把「你說環境壞了，但你手上撐著這個結論的前提有 N 條沒測過」變成機械事實。
+1. `recon.note` 寫入工作簿條目（帶 `slot` 的 decision）成功後，宿主補記一筆審計事件：`slot`、`status`、條目 `id`、`supersedes`、前提計數（tested／assumed）與去敏截斷理由（≤120 字元）。
+2. `progress.read` 的 digest 新增 `workbookClosures` 欄位：本 run 以 `dropped`／`answered` 關閉的 questions，每條給 id、狀態、seq 與截斷理由，最多 8 條。
+3. recovery-critic 的工作簿視圖並列 `closed_questions`：同口徑（id＋狀態＋截斷文字，最多 8 條），計入既有 8K 容量預算；Coordinator 一般視圖不加。
 
-**與既有決定的關係。** 團隊決策 §6.3 明文否決過「有 open 條目時拒絕 root 結束」（違反薄 host）。候選 B 不拒絕任何事，只呈現，不與該決定衝突。
+**為什麼改成這個形狀（2026-11-29 複核＋代碼核對）。** 原設想「停止前並列 `assumed` 前提清單」依賴候選 A 產生資料，r8 實測 0 條 `assumed` 前提，沒有資料來源。同時核對出結構事實：`answered`／`dropped`／`withdrawn` 條目會從**所有**角色視圖過濾（`workbook.ts` 的 `CLOSED_STATUS`）——r8 的否定結論自曝在 drop 理由文字裡，關閉當下就從 Critic 與 Coordinator 視野消失。呈現已關閉問題與出口選擇無關（走 `dropped` 還是 `answered` 都看得到），也不依賴前提資料；coordinator 角色契約（[團隊決策 §6.3](2026-11-07-design-v1-team-decision-context.md#63-候選與收尾)引文）本就要求停止前以 `answered`／`dropped` 關閉 open 問題——r8 的模型是照契約辦事，缺的是關閉後的能見度。
 
-**依賴。** 需要候選 A 先有 `premises` 資料，否則沒東西可列。
+**與既有決定的關係。** 不攔截、不拒絕停止、不判內容，與團隊決策 §6.3 的閘門否決不衝突；角色檔零改動（機械欄位自明）。
+
+**量測（配套，同批實作）。** 第 1 項的機械事件同時供 `progress.md` 終態證據加一行出口統計：各 slot 各狀態計數（facts、hypotheses open／supported／refuted、refuted 條目數與 tested／assumed 前提計數、questions open／answered／dropped、candidate proposed／withdrawn）。§4 的「`refuted` 總數異常下降」護欄由每 run 機械讀出，跨 run 對比交離線分析；「關閉理由是否自述未測」屬內容判斷，只進離線複核抽樣，不進宿主。
+
+**依賴與成本。** 無資料依賴；審計事件一處、digest 一欄、Critic 視圖一段、終態證據一行＋契約測試。
 
 ### 候選 C：錯誤前提的 demonstration（知識資產）
 
@@ -63,7 +80,7 @@
 ## 3. 推薦順序與理由
 
 1. **候選 A**：直接命中結構缺口（前提不外顯），不依賴模型記得規則，不新增判據或閘門，改動最小且可離線驗收工程部分。
-2. **候選 B**：在 A 之上補停止決策的視野，成本低，但單獨做沒意義。
+2. **候選 B**：已定案改版（見上），與 A 同一行為驗證批次觀察——量到出口分布，也量到關閉後能見度有沒有被使用。
 3. **候選 C**：等資產承接鏈修好後再評估，不併入本批。
 
 候選 A 與「知識資產承接鏈第三步斷裂」（Skill 載入後自動帶回 reference 正文）是兩個獨立的工程切片，可並行，互不依賴。
@@ -75,7 +92,21 @@
 - 視圖呈現：Recon／Solver 視圖帶完整 `premises`；Critic 視圖帶 `assumed_premises`＋計數；Coordinator 視圖只帶計數；短行帶計數。
 - 容量：未做既有 run 的離線重放——舊 run 的 `refuted` 條目沒有 `premises`，重放時不增加任何位元組，通過也說明不了風險。改以合成最壞情況直接量測：Coordinator 全行每條 +約 37 字元；Critic 視圖 10 條密集 refuted 為 6,527 字元、20 條為 7,974 字元，均在 8K 內。
 
+**工程（無模型，B 變體＋量測）——已通過（2026-11-29 實作驗收）：**
+
+- 工作簿寫入成功（帶 `slot` 的 decision，含 Coordinator 的 questions 寫入）補記機械審計事件（`slot`／`status`／`id`／`supersedes`／前提計數／去敏截斷理由 ≤120 字元）；handoff 與無 `slot` 的決定不記；被拒寫入沿用既有 `tool.execute denied` 事件，不重複記。
+- `progress.read` digest 的 `workbookClosures`：僅 questions 的 `dropped`／`answered`，id＋狀態＋seq＋截斷理由，最多 8 條。
+- Critic 視圖 `closed_questions` 同口徑並計入 8K 容量；Coordinator 一般視圖不出現該欄位。
+- 終態證據新增出口統計一行（固定詞彙與計數，不輸出正文）；密集關閉壓力下 Critic 視圖仍 ≤8K（合成壓力 12 條關閉＋24 條 refuted 實測 7,510 字元）。
+
+**實作口徑（與上述規格的三處精確化）：** 終態統計數的是**摺疊後的現行條目**（事件依 `supersedes` 摺疊），不是寫入次數——先 open 後 dropped 的問題只計入 dropped；premises 計數合併 `refuted` 條目與 `status: refuted` 的 hypotheses（行上標明「含 refuted hypotheses」，`refuted=N` 只數 `refuted` slot）；`closed_questions` 無獨立的壓力縮減，計入 8K、由其他條目壓縮讓位，極端壓力下可能觸發 `capacity_shortfall`（屬可見訊號，非靜默丟失）。落點：`control-service.ts`（`recordWorkbookEntry`）、`progress-ledger.ts`（事件白名單、digest 欄位、出口統計行）、`workbook.ts`（Critic 視圖）、`opencode-plugin`（`progress.read` 描述）；新增 15 項契約測試。
+
 **行為（需授權 run）：**
+
+| run | 條件 | 結果 | 能說明什麼 |
+| --- | --- | --- | --- |
+| r8（EspressoCoffee，2026-11-29） | `aa4e70f6` 首跑；30 分鐘／3M | 未解，15.1 分主動收束；2 次 `refuted` 寫入（1 次前提敘述超 80 字元被拒、改寫後通過）；最終 1 條 `refuted` 帶 1 個 `tested` 前提與 evidence ref；全 run 0 條 `assumed` 前提；否定結論主要走 `dropped`／收束 note | 受閘出口零摩擦；主指標無樣本；未設閘出口承接了否定結論 |
+
 - 主指標：未解 run 中，`refuted` 條目帶 `assumed` 前提的比例，以及這些前提在停止時是否已轉為 `tested`。不看成敗，看前提有沒有被測。
 - 護欄：`refuted` 條目總數不異常下降（繞過偵測）；`tested` 的 evidence ref 在複核抽樣中確實支持該前提。
 - 對照：ac5a1bc0 與 ezoj 是理想試題——兩題都有同題成功 run，成功路線已知，可直接檢查失敗 run 是否又在同一個前提上摔倒。
@@ -90,7 +121,11 @@
 ## 6. 待決定
 
 1. ~~候選 A 的 schema 形狀~~——已定：`premises` 放在 `refuted` 條目內（改動最小，不動折疊邏輯）。
-2. 候選 B（停止前的前提盤點）是否實施：A 已產生 `assumed` 前提資料，B 現在可做。
-3. 行為驗證的 run 授權（題目、模型、每題次數、token 上限）。建議試題：ac5a1bc0 與 ezoj（皆有同題成功 run，可直接看失敗 run 是否又在同一個前提摔倒）。
+2. ~~候選 B 是否實施~~——已定案（2026-11-29，用戶採納）：按改版形狀實作（見候選 B 節），量測同批。
+3. ~~`hypotheses` 的 `status: refuted` 是否納入前提必填~~——已定案並實作（2026-11-29）：對稱、改動最小、關閉潛在出口。`status: refuted` 的 hypotheses 規則同 `refuted` 條目（`premises` 必填、`assumed` 需 open question、`tested` 引用本條目 `evidence_refs`）；`open`／`supported` 帶 `premises` 拒絕。視圖呈現與 `refuted` 條目一致。
+4. ~~`questions` 的 `dropped` 語義是否拆出否定性關閉~~——已定案（2026-11-29，用戶採納「c＋量測＋B 變體、a 緩做」）：**緩做**。觸發條件（兩者同時成立才考慮 a）：每題 ≥4 run 的樣本顯示 (1) `dropped` 是否定結論的主要出口；(2) `answered` 與收束 note 未吸收這些結論。若僅 `dropped`→`answered` 移位，a 無意義，停在呈現層；否定性關閉被誤標 `dropped` 的分類錯誤宿主無解，靠 B 變體的停止前能見度兜底。
+5. 行為驗證的 run 授權——分配已定（2026-11-29，用戶）：試題 ac5a1bc0 與 ezoj 各 ≥4 次；solver 模型維持 `volcano-plan/deepseek-v4.1-flash`（與 r6–r8 及兩題失敗對照 run 同口徑，單變量）；每 run 沿用 3M observable tokens／30 分鐘；批次執行與離線分析由工程 session 委派代理承擔。**啟動前待辦**：用戶確認預算口徑，以及 commit 授權（批次 preflight 需 pin 實作後的 HEAD、`product/` 乾淨）。
 
 **已知限制。** 模型可能一律填 `tested` 蒙混——`tested` 必須帶條目上的 evidence ref，事後可核對 ref 是否支持該前提，但這留給複核，不是硬保證。行為驗證需統計 `refuted` 條目總數有沒有異常下降（改寫 `facts` 繞過的偵測）。
+
+**出口移位觀察（n=1）。** 規則綁在條目類型上（`refuted` 與 `status: refuted` 的 hypotheses），沒有綁在「以否定結論關閉路線」這個行為上；r8 中否定結論改走 `dropped` 問題與收束 note。是否構成穩定模式，需要更多 run 才能判斷。
