@@ -1,6 +1,6 @@
 # 未測即否定：修復方案（2026-11-29）
 
-**狀態（2026-11-29）：候選 A 與 B（改版）均已實作並通過無模型驗收；量測隨 B 落地；`dropped` 語義拆分緩做、帶觸發條件；行為驗證批次分配已定、待預算確認。** 模型行為是否因此改變仍未驗證，需授權 run。觸發證據[逐題分析·跨題共同失敗模式](../analysis/2026-11-26-ctf-challenge-analyses.md#跨題共同失敗模式2026-11-28-補)。
+**狀態（2026-11-29）：A／B 已實作，行為驗證批次（8 run）完成：a 觸發條件不成立、緩做維持；assumed 前提 1/38、被推翻後未回寫；B 變體低頻使用（1 例生效）。** 殘餘缺口＝回寫、answered 過度概括、全 tested 但機制模型錯，屬後續候選未實作。觸發證據[逐題分析·跨題共同失敗模式](../analysis/2026-11-26-ctf-challenge-analyses.md#跨題共同失敗模式2026-11-28-補)。
 
 ## 1. 問題的精確形狀
 
@@ -112,6 +112,19 @@
 - 對照：ac5a1bc0 與 ezoj 是理想試題——兩題都有同題成功 run，成功路線已知，可直接檢查失敗 run 是否又在同一個前提上摔倒。
 - 樣本量沿用 B §7 既有結論：每格至少 4 次才看得到大方向。
 
+**行為驗證結果（2026-11-29 `validation-premise-20261129`，8 run；ac5a1bc0／ezoj 各 4，solver 維持 `volcano-plan/deepseek-v4.1-flash` 單變量；完整數據與證據定位見 `pentest-agent-run-data/validation-premise-20261129/run-report.md`）：**
+
+| 題 | 解出 | 現行受閘否定（premises tested／assumed） | questions answered／dropped | Critic redirect |
+| --- | --- | --- | --- | --- |
+| ac5a1bc0 r1–r4 | 3/4 | 1、1、0＋1 假設、3（2/0、2/0、3/1、5/0） | 4/0、7/0、4/0、4/1 | 0、0、0、2 |
+| ezoj r1–r4 | 1/4 | 0、1、3、3（0/0、2/0、5/0、8/0） | 3/0、3/1、4/0、5/1 | 0、0、1、1 |
+
+- 主指標：16 次受閘否定寫入、38 條前提，`assumed` 僅 1 條（2.6%，且在已解 run）；未解 run 現行受閘否定 10 條、assumed 0/10。該條（ac5a1bc0 r3 假設 234）符合 A 的結構（帶 open question），停止前被同 run 實測推翻（facts 360、question 143 answered），**但無條目 supersede 回寫**——可見性生效，回寫是缺口。
+- 護欄（基線更正）：歷史失敗 run 其實有 refuted 條目（dbg-ac5a1bc0-r1 8 條、p1-ezoj-r2 4 條），全部無前提欄位——A 補的正是這個，不是「歷史沒有否定條目」。本批密度 13/939 次調用＝1.4%，低於歷史 3.8%／5.1%，但 n 小、run 形態不同，僅記錄不判定；r8 的 dropped 移位未重現（本批 dropped 3／refuted 13）。tested 前提抽樣 4 條，ref 皆解析到同 run 具名 artifact 且同 run 有同結論條目。
+- 觸發條件（§6 第 4 項）：**兩條皆不成立，a 不觸發**。dropped 非主要出口（8 run 僅 3 條、每 run ≤1、多為部署／flag 位置類）；answered（5 個 run 共 9 條）與收束 note（4 個未解 run 全部）承接了否定結論。殘餘出口是 answered 的過度概括（ezoj r3 id 1022 把「judge 子程序非 root」寫成「所有可達路徑皆非 root」，被 Critic 糾正一例）。
+- B 變體使用：8 run 僅 3 次 recovery-critic 中途 `progress.read`（其餘為初始 digest）；唯一可歸因生效實例 ezoj r3（關閉 925／942 → read 956 → Critic 961 指其過寬 → facts 1039 收斂，停止理由由「所有路徑皆非 root」改為「DAC 前提」）；無任何 run 以 supersedes 重開已關閉問題。
+- 解出率 4/8 對照歷史失敗 run（零候選）不能歸因本設計——其間產品多處變更，本批單變量僅針對行為指標。
+
 ## 5. 不做的事
 
 - 不在 `domain-solver.md` 或 `coordinator.md` 加「記得驗證前提」類的提示句——屬 B §7 已判無效的路線。
@@ -123,9 +136,14 @@
 1. ~~候選 A 的 schema 形狀~~——已定：`premises` 放在 `refuted` 條目內（改動最小，不動折疊邏輯）。
 2. ~~候選 B 是否實施~~——已定案（2026-11-29，用戶採納）：按改版形狀實作（見候選 B 節），量測同批。
 3. ~~`hypotheses` 的 `status: refuted` 是否納入前提必填~~——已定案並實作（2026-11-29）：對稱、改動最小、關閉潛在出口。`status: refuted` 的 hypotheses 規則同 `refuted` 條目（`premises` 必填、`assumed` 需 open question、`tested` 引用本條目 `evidence_refs`）；`open`／`supported` 帶 `premises` 拒絕。視圖呈現與 `refuted` 條目一致。
-4. ~~`questions` 的 `dropped` 語義是否拆出否定性關閉~~——已定案（2026-11-29，用戶採納「c＋量測＋B 變體、a 緩做」）：**緩做**。觸發條件（兩者同時成立才考慮 a）：每題 ≥4 run 的樣本顯示 (1) `dropped` 是否定結論的主要出口；(2) `answered` 與收束 note 未吸收這些結論。若僅 `dropped`→`answered` 移位，a 無意義，停在呈現層；否定性關閉被誤標 `dropped` 的分類錯誤宿主無解，靠 B 變體的停止前能見度兜底。
-5. 行為驗證的 run 授權——分配已定（2026-11-29，用戶）：試題 ac5a1bc0 與 ezoj 各 ≥4 次；solver 模型維持 `volcano-plan/deepseek-v4.1-flash`（與 r6–r8 及兩題失敗對照 run 同口徑，單變量）；每 run 沿用 3M observable tokens／30 分鐘；批次執行與離線分析由工程 session 委派代理承擔。**啟動前待辦**：用戶確認預算口徑，以及 commit 授權（批次 preflight 需 pin 實作後的 HEAD、`product/` 乾淨）。
+4. ~~`questions` 的 `dropped` 語義是否拆出否定性關閉~~——已定案（2026-11-29，用戶採納「c＋量測＋B 變體、a 緩做」）並經批次評估：**兩條觸發條件皆不成立，a 不觸發，緩做維持**。dropped 非否定結論主要出口（8 run 3 條、每 run ≤1）；answered（9 條）與收束 note（未解 run 全部）承接了否定。重啟評估需「dropped 主導＋answered／note 不承接」的樣本；本批方向相反。分類錯誤（否定性關閉誤標 `dropped`）宿主無解，靠 B 變體的停止前能見度兜底。
+5. ~~行為驗證的 run 授權~~——已執行完畢（2026-11-29，用戶批准）：8 run（ac5a1bc0／ezoj 各 4）、每 run 3M observable tokens／30 分鐘、solver 維持 `volcano-plan/deepseek-v4.1-flash`；執行與離線分析由委派代理承擔（兩次執行器中斷已封存記錄、不計樣本）。結論見 §4。
 
 **已知限制。** 模型可能一律填 `tested` 蒙混——`tested` 必須帶條目上的 evidence ref，事後可核對 ref 是否支持該前提，但這留給複核，不是硬保證。行為驗證需統計 `refuted` 條目總數有沒有異常下降（改寫 `facts` 繞過的偵測）。
 
 **出口移位觀察（n=1）。** 規則綁在條目類型上（`refuted` 與 `status: refuted` 的 hypotheses），沒有綁在「以否定結論關閉路線」這個行為上；r8 中否定結論改走 `dropped` 問題與收束 note。是否構成穩定模式，需要更多 run 才能判斷。
+
+**驗證後的殘餘缺口（2026-11-29 批次新增，均屬後續候選、未實作）。** 三種形態是前提結構攔不下的：
+1. **回寫缺口**——assumed 前提被同 run 實測推翻後，沒有條目 supersede 舊否定（ac5a1bc0 r3：假設 234 與 facts 360 並存至停止），工作簿留下自相矛盾的現行狀態，且沒有角色消費它。
+2. **answered 過度概括**——把已測寫成已排除（ezoj r3 id 1022）；B 變體讓 Critic 在停止前看見並糾正過一次，但 `answered` 出口本身無結構約束，是當前否定結論最大的未設閘載體。
+3. **全 tested 但機制模型錯**——ac5a1bc0 r4 的否定由 5 條 tested 前提支撐（抽樣皆支持），結論卻與同批 3 個解出 run 的成功路線衝突；前提層正確、機制層錯誤的否定，宿主無法用結構攔截（題目層裁決屬實驗模式）。

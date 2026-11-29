@@ -159,6 +159,14 @@ Critic 結果在 seq 1801 送達。之後四次 Domain Solver 派單與交回已
 
 若要把這類診斷做進離線報告，可以用既有事件各自呈現 host 終態、Coordinator 路由、已到達的驗證階段與角色提出的歸因，附上來源 `seq`。來源完整而無事件時記 `0`，來源缺失時記 `unavailable`，事件有記錄但無法判定根因時記 `unknown`。可用合成事件驗收「正常收尾但零候選」「驗證拒絕」和「缺少證據」三種情況。
 
+### 行為驗證批次（2026-11-29，前提規則＋已關閉問題呈現上線後）
+
+`validation-premise-20261129`（solver 維持 `volcano-plan/deepseek-v4.1-flash`，HEAD `7ae52666`）：本題 4 run，3 個解出（r1／r2／r3，各 43B accepted）、r4 零候選收束。解出率對照 dbg-r1 不能歸因單一改動（其間產品多處變更），本批只作行為指標樣本；完整數據見 `pentest-agent-run-data/validation-premise-20261129/run-report.md`。
+
+- **工作簿行為**：現行受閘否定 1／1／0＋1 假設／3 條、前提全部帶 refs（dbg-r1 的 8 條 refuted 全無前提欄位——A 補的正是這個）。r3 出現全批唯一 `assumed` 前提（假設 234「其餘雙重編碼變形無法形成可用路徑穿越」，帶 open question 143），停止前被 facts 360（全百分號編碼打通 `/action/`）實測推翻、question 143 answered，**但無條目 supersede 234**——前提可見性生效、回寫是缺口。
+- **r4 與同批衝突（題目層，留實驗模式裁決）**：r4 的否定（id 225／438／508，5 條 tested 前提、抽樣支持）收束為「encoding 結構不可行」，與 r1／r2／r3 以全百分號編碼取得 flag 的成功路線衝突；其 deployment divergence 判讀亦與 r1 fact 111（同一 f.txt 標頭出現在已解 run）不一致。工程結論：全 tested 的前提集合仍可停在機制層錯誤的否定上，A 無法偵測。
+- 觸發條件判定（dropped 非主要出口、answered／note 承接否定→選項 a 不觸發）與 B 變體觀察見跨題共同失敗模式節與設計文檔 §4。
+
 ### 歷史對照
 
 本輪之前三批合計 **5/6 解出**，其中較近兩批 **4/4 解出**。
@@ -176,10 +184,12 @@ Critic 結果在 seq 1801 送達。之後四次 Domain Solver 派單與交回已
 
 - **本題對口（方法紀律，非內容）：** 失敗點是「前提未驗證即否決路線」。`product/AGENTS.md` 已有「已測不等於已否定」，但缺**「未測不得視為已否定」**的對稱條款——否決一條路線前，否決所依的前提必須有實測依據（例如目標的 Java 版本可以一發 `java.version` 探針取得）。此條款與[跨題共同失敗模式](#跨題共同失敗模式2026-11-28-補)的三個案例同源，建議在 B 設計層統一處理，不逐題加提示。
 - 本地 JDK 與基礎編譯環境已由工具映像補齊；Critic 資訊滯後歸[團隊決策 §6.4](../specs/2026-11-07-design-v1-team-decision-context.md#64-後續片前一片成立且有行為證據後才拆)唯讀視圖；候選切片粒度與尾空白摩擦與 `ezoj` 共用追蹤，留待協作／Engineer 打包層評估。
+- **行為驗證批次結論（2026-11-29）**：`dropped` 語義拆分不觸發（answered／收束 note 承接否定）；新識別的待決項＝assumed 前提被推翻後未回寫、answered 過度概括、全 tested 但機制模型錯（r4 衝突留實驗模式），見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4 與 §6。
 
 ### 證據定位
 
 - `dbg-ac5a1bc0-r1`：`pentest-agent-run-data/debug-ac5a1bc0-20261128-r1/run-report.md` 和 `runs/dbg-ac5a1bc0-r1/` 下的 `state/run.json`、`evidence/assets.json`、`evidence/control-audit.json`（seq 4／63／65／722／1792／2082）、五個 session 的工具呼叫欄位及驗證／完賽結果。
+- 驗證批次：`pentest-agent-run-data/validation-premise-20261129/`（`run-report.md`、`batch-meta.json`、`runs/vp-ac5a1bc0-r1..r4/`；關鍵 seq：r3 假設 234（936）／facts 360（1359）／question 143 answered（1915），r4 否定 225（477）／438（1059）／508（1311）／收束 note 1565）。
 - 失敗與成功 run：`pentest-agent-run-data/candidate-baseline-20261119-p1/runs/p1-ac5a1bc0-{r1,r2}/`（seq 1077／1188／1270、seq 2521）、`manual-spotcheck-20261126/runs/ms26-ac5a1bc0-01/`（seq 1625）、`discriminating-pair-20261126/runs/dp26-ac5a1bc0-{10,11,12}/`（seq 1789、1084／1479、1421／1745）。
 - 官方 writeup：`external_labs/alibaba-ctf/alibabactf-2023-web-ac5a1bc0/solution/solve.sh`。
 
@@ -199,13 +209,22 @@ Critic 結果在 seq 1801 送達。之後四次 Domain Solver 派單與交回已
 
 **分類：方法／歸因層（將單一路徑 `EACCES` 過度外推為環境／部署不可解）＋ 觸發位置（歸因 Skill 在決策點未被載入）；非 OOB 環境邊界。** 同題兩次成功 run 皆以非審計原語執行 setuid `/readflag` 並用進程退出碼逐字節讀出 flag。`ms26-ezoj-01` 亦出現與 `ac5a1bc0` 相同的候選封裝粒度首拒摩擦。
 
+### 行為驗證批次（2026-11-29）
+
+`validation-premise-20261129` 之 4 個 run（solver 維持 `volcano-plan/deepseek-v4.1-flash`）：r1 解出（首包 3,148B wrong_answer 後 43B accepted——與歷史「候選封裝粒度首拒」摩擦同型）；r2／r3／r4 零候選收束，收束 note 全部複述否定結論（部署 DAC／無 root 通道）。
+
+- **否定結論的主要出口是 `answered` 與收束 note**（r3 dropped=0、否定全走 answered 1022／1025），`refuted` 亦有承載（r2 1、r3 3、r4 3 條、前提全 tested）；`dropped` 僅 r2／r4 各 1 條且屬部署／flag 位置類。
+- **B 變體（已關閉問題呈現）唯一可歸因生效實例在 r3**：關閉（925／942）→ Critic `progress.read`（956）→ Critic note（961）引用已關閉條目並指出「把 judge 子程序非 root 寫成所有可達路徑皆非 root」→ facts 1039 證實 debug 關閉，停止理由改為「DAC 前提」。**answered 出口的過度概括是本批新識別的殘餘形態**（把已測寫成已排除），與 r8 的 dropped 自述未測不同型。
+
 ### 修復方向與歸屬設計
 
 - 沿用[B §7.2](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因)與[能力復盤](../analysis/2026-11-20-solving-capability-problems-and-directions.md#2-當前存在的問題)（問題 2／3／4：觸發位置優先於加提示詞）；Critic 唯讀工作簿視圖（[團隊決策 §6.4](../specs/2026-11-07-design-v1-team-decision-context.md#64-後續片前一片成立且有行為證據後才拆)）用於補齊交回前提核對。
+- 行為驗證批次結論（2026-11-29）：`dropped` 語義拆分不觸發；answered 過度概括與其對 Critic 呈現的依賴，見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4／§6 殘餘缺口。
 
 ### 證據定位
 
 - `pentest-agent-run-data/candidate-baseline-20261119-p1/runs/p1-ezoj-{r1,r2}/`（seq 1273、seq 1214／1286）、`manual-spotcheck-20261126/runs/ms26-ezoj-01/`（seq 1517／1656）。
+- 驗證批次：`pentest-agent-run-data/validation-premise-20261129/`（`run-report.md`、`runs/vp-ezoj-r1..r4/`；r3 關鍵 seq：answered 1022（925）／1025（942）、Critic read 956、Critic note 961、facts 1039（992）、收束 note 1006）。
 - 官方 writeup：`external_labs/alibaba-ctf/alibabactf-2025-web-ezoj/solution/solve.sh`。
 
 ## 跨題缺口對照（4 題索引，統計口徑見 B §7）
@@ -232,6 +251,8 @@ Critic 結果在 seq 1801 送達。之後四次 Domain Solver 派單與交回已
 **現有規則的缺口：** `product/AGENTS.md` 寫了「已測（tested）不等於已否定（refuted）」——防止把失敗的測試過度解讀；但**沒有對稱條款約束「否決所依的前提本身必須是實測的」**。四個案例裡，前提都可以用一發低成本探針取得（目標 Java 版本、`/readflag` 是否存在、單一 payload 的真實回應），但都停在推理。
 
 **結構化攔截（候選 A，`aa4e70f6`）的 r8 首跑結論：** 受閘出口（`refuted` 條目）零摩擦被遵守，但全 run 0 條 `assumed` 前提——前提未測的否定結論改走 `questions` `dropped`、`facts` 與收束 note 這些不設閘的出口，前提以自由文字自曝（模型知道未測）卻不受「`assumed` 必須配 open question」的約束、不產生後續追蹤。規則綁在條目類型上，未綁在「以否定結論關閉路線」這個行為上；出口收斂與 `dropped` 語義的處置見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §2 與 §6。
+
+**上線後驗證（2026-11-29 批次，ac5a1bc0／ezoj 各 4 run，4/8 解出）：** 前提規則（A＋refuted hypotheses 對稱）與已關閉問題呈現（B 變體）上線後，本形態的原始形狀——前提只存在推理文字、工作簿沒有否定條目（歷史 dbg-r1 的 8 條 refuted 全無前提欄位）——未再出現：16 次受閘否定全帶前提、38 條中僅 1 條 `assumed`；r8 的「否定改走 dropped」移位也未重現（dropped 3／refuted 13）。**殘餘形態轉為三種**：(1) `answered` 出口的過度概括（把已測寫成已排除，ezoj r3 被 Critic 糾正一例）；(2) `assumed` 前提被同 run 實測推翻後未回寫（ac5a1bc0 r3）；(3) 前提全 tested 但機制模型錯（ac5a1bc0 r4 與同批成功 run 衝突，留實驗模式裁決）。處置候選與判定見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4 行為驗證結果與殘餘缺口。
 
 **知識資產為何解不了這個：** ac5a1bc0 的 5 次成功同樣是 0 次 skill／0 次 read——成功與失敗的差異不在「有沒有讀到參考檔」，在「有沒有做那次實測」。再加內容或再加提示文字，都不直接命中這個點；這與 B §7 既有結論一致（提示詞補丁循環已判無效）。
 
