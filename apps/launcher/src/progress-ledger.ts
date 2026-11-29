@@ -46,6 +46,11 @@ interface FinalSummary {
 const PROGRESS_NOTE_STAGES = new Set(['intake', 'recon', 'strategy', 'solve', 'engineering', 'verification', 'recovery', 'finalize']);
 const PROGRESS_ROUTES = new Set(['continue', 'redirect', 'stop_and_report']);
 const CAPABILITY_GAPS = new Set(['skill', 'reference', 'tool', 'coordination', 'environment', 'harness_contract', 'unknown']);
+// Fixed vocabularies for the terminal-evidence section: anything outside them is rendered as `unknown`, never echoed.
+const STOP_REASONS = new Set(['completed', 'budget', 'deadline', 'error']);
+const RUN_STATUSES = new Set(['completed', 'failed', 'budget_exceeded', 'deadline_exceeded']);
+const VERIFICATION_JUDGMENTS = new Set(['verified', 'rejected', 'inconclusive']);
+const COMPLETION_OUTCOMES = new Set(['accepted', 'rejected', 'duplicate', 'invalid_state', 'closed']);
 const FLAG = /\b(?:flag|ctf|picoctf|htb|ductf|uiuctf|csawctf|asis|hitcon|tjctf)\{[^}\r\n]{1,512}\}/gi;
 
 function canonical(value: unknown): unknown {
@@ -342,6 +347,65 @@ function notesOf(events: readonly ProgressEvent[], kind: 'critic' | 'decision'):
   return events.filter(event => event.kind === kind).map(event => ({ event, note: ledgerNote(object(event.facts), []) }));
 }
 
+function vocab(value: unknown, allowed: ReadonlySet<string>): string {
+  return typeof value === 'string' && allowed.has(value) ? value : 'unknown';
+}
+
+function seqOf(event: ProgressEvent | undefined): string {
+  return event && Number.isSafeInteger(event.seq) && event.seq >= 0 ? String(event.seq) : 'unavailable';
+}
+
+function countOf(value: unknown): number | 'unknown' {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 'unknown';
+}
+
+/** Terminal evidence (design §3.6): fixed vocabulary, counts and seq only; never echoes note or candidate free text. */
+function terminalEvidence(events: readonly ProgressEvent[], summary: FinalSummary): string[] {
+  const live = events.filter(event => event.status !== 'denied');
+  const stop = live.findLast(event => event.op === 'stop_marked');
+  const complete = stop !== undefined;
+  const last = (op: string) => complete ? live.findLast(event => event.op === op) : undefined;
+  const notesBy = (kind: 'critic' | 'decision') => live.filter(event => event.kind === kind && event.op === 'progress.note');
+  const coordinator = notesBy('decision'), critic = notesBy('critic');
+
+  const lastDecision = coordinator.at(-1);
+  const decisionFacts = object(lastDecision?.facts);
+  const route = !complete ? 'unavailable' : lastDecision ? `route=${vocab(decisionFacts.route, PROGRESS_ROUTES)}, stage=${vocab(decisionFacts.stage, PROGRESS_NOTE_STAGES)}（seq ${seqOf(lastDecision)}）` : 'route=none, stage=none';
+  const attribution = (label: string, notes: readonly ProgressEvent[]) => {
+    const note = notes.at(-1);
+    if (!complete) return `${label}=unavailable`;
+    if (!note) return `${label}: notes=0, kind=none`;
+    return `${label}: notes=${notes.length}, kind=${vocab(object(object(note.facts).capabilityGap).kind, CAPABILITY_GAPS)}（seq ${seqOf(note)}）`;
+  };
+
+  const trusted = summary.trustedResults;
+  const candidates: number | 'unavailable' | 'unknown' = complete ? live.filter(event => event.op === 'package.published').length : 'unavailable';
+  const verifications: number | 'unavailable' | 'unknown' = trusted ? countOf(trusted.verifications) : 'unavailable';
+  const completions: number | 'unavailable' | 'unknown' = trusted ? countOf(trusted.completions) : 'unavailable';
+  const counts = [candidates, verifications, completions];
+  const num = (value: number | string) => typeof value === 'number' ? value : 0;
+  const stage = counts.includes('unavailable') ? 'unavailable' : counts.includes('unknown') ? 'unknown'
+    : num(completions) > 0 ? 'completion' : num(verifications) > 0 ? 'verification' : num(candidates) > 0 ? 'candidate' : 'no_candidate';
+  const counted = (value: number | string, op: string) => typeof value === 'string' ? value : value === 0 ? '0' : `${value}（最後 seq ${seqOf(last(op))}）`;
+  // Only a known zero supports claiming no result when the event is missing.
+  const fromEvent = (event: ProgressEvent | undefined, count: number | string, read: (facts: Record<string, unknown>) => string) =>
+    event ? read(object(event.facts)) : complete && count === 0 ? 'none' : 'unavailable';
+  const seqFor = (event: ProgressEvent | undefined, count: number | string) =>
+    event ? seqOf(event) : complete && count === 0 ? 'none' : 'unavailable';
+  const verification = last('verification.registered'), completion = last('completion.saved');
+  const judgment = fromEvent(verification, verifications, facts => vocab(facts.effectiveJudgment, VERIFICATION_JUDGMENTS));
+  const outcome = fromEvent(completion, completions, facts => vocab(facts.businessOutcome, COMPLETION_OUTCOMES));
+  const solved = fromEvent(completion, completions, facts => typeof facts.solved === 'boolean' ? String(facts.solved) : 'unknown');
+
+  return ['## 終態證據', '', '> 宿主事實與角色判斷分欄記錄，不合併成單一結論；只列固定詞彙、計數與 seq，不輸出 note 或候選自由文字。`root_idle` 不在事件流中，以 state/run.json 為準。',
+    '> 缺值三分：`0` 是來源完整而無事件；`unavailable` 是來源缺失；`unknown` 是有事件但無法判定。', '',
+    `- Host 終態: reason=${complete ? `${vocab(object(stop.facts).reason, STOP_REASONS)}（seq ${seqOf(stop)}）` : 'unavailable'}; status=${vocab(summary.status, RUN_STATUSES)}`,
+    `- Coordinator 路由（角色決策，非宿主事實）: decisions=${complete ? coordinator.length : 'unavailable'}; 最後一筆 ${route}`,
+    `- 角色歸因（各角色自述的 capabilityGap，未經驗證）: ${attribution('Coordinator', coordinator)}; ${attribution('Critic', critic)}`,
+    `- 已到達階段（宿主事實，取最高者）: **${stage}**; candidates=${counted(candidates, 'package.published')}; verifications=${counted(verifications, 'verification.registered')}; completions=${counted(completions, 'completion.saved')}`,
+    `- 最後驗證 effectiveJudgment=${judgment}（seq ${seqFor(verification, verifications)}）; 最後完成 businessOutcome=${outcome}, solved=${solved}（seq ${seqFor(completion, completions)}）`, ''];
+}
+
 export function renderProgressMarkdown(events: readonly ProgressEvent[], summary: FinalSummary): string {
   const lines: string[] = ['# CTF Agent run progress', '', '> 本檔是去敏的人工入口；完整原始訊息仍在 `evidence/`。事件只表示宿主可定位的事實，Critic 判斷不是 solved 依據。', ''];
   lines.push('## Run 摘要', '', `- Status: **${summary.status}**`, `- Model: \`${summary.model}\``,
@@ -355,6 +419,7 @@ export function renderProgressMarkdown(events: readonly ProgressEvent[], summary
       '- complete 只表示報告正常結束且有文字，不表示內容正確或 solved。', '');
   }
   if (summary.trustedResults) lines.push(`- 可信產物記錄數量：publications=${summary.trustedResults.publications}, verifications=${summary.trustedResults.verifications}, completions=${summary.trustedResults.completions}；記錄位於 evidence/publications.json、evidence/verification-results.json、evidence/completion-results.json；數量不代表 verified 或 solved。`, '');
+  lines.push(...terminalEvidence(events, summary));
   const latestByChallenge = new Map<string, ProgressEvent>();
   for (const event of events) if (event.challenge) latestByChallenge.set(event.challenge, event);
   lines.push('## Challenge 進度', '');

@@ -1,6 +1,6 @@
 # design v1 本地三題練習批次與人工進度帳本
 
-**狀態（2026-11-20）：進度帳本已落地並通過無模型驗證，仍有效。mfw、throwback 已在多次真實 run 經 exact judge 核對，seizurecipher 仍未核實。固定三題批框架未採用，題集與驗收由 [B §7](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序) 的 7 題基線及資格檢查承接，本三題框架不設正式成功率門檻。**
+**狀態（2026-11-29）：進度帳本已落地並通過無模型驗證，仍有效；§3.6 終態證據已實作。mfw、throwback 已在多次真實 run 經 exact judge 核對，seizurecipher 仍未核實。固定三題批框架未採用，題集與驗收由 [B §7](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序) 的 7 題基線及資格檢查承接，本三題框架不設正式成功率門檻。**
 
 **說明：** [CTF Agent 核心設計 v1](2026-10-22-ctf-agent-design-v1.md) 第 1.6 節與第 2 節 H 的詳細 design 子文件；本地三題練習批次及進度記錄的細節以本文為準。本文已按使用者決定收斂：本批只做記錄與人工復盤，不建立正式成功率門檻；不新增獨立 judge，只使用既有 Recovery Critic 判斷是否停滯、重複無效路線或應換路。本文只定義設計，不構成真實模型調用、Docker 啟動、commit 或 push 授權。
 
@@ -116,6 +116,22 @@ Recovery Critic 只用本帳本的白名單投影、必要的 ref 與目前用�
 | 是否還有新證據？ | artifact／package／verification／completion 事件與 Critic 說明 |
 | 是能力不足還是正常負向反饋？ | 先看工具結果碼，再看 Critic `capabilityGap`；不把 404／語法錯誤自動當工程缺陷 |
 | 要補 Skill／Reference 還是修協作？ | 能力缺口候選、Critic 下一步、Coordinator 是否有效交接 |
+| 為何停、停在哪一層？ | 終態證據（§3.6） |
+
+### 3.6 終態證據
+
+**決定（2026-11-29，已實作）：** `progress.md` 在「Run 摘要」後加一節「終態證據」，把停止相關的四類事實分欄並附來源 `seq`，不合併成單一結論。只從 `renderProgressMarkdown` 已有的 `events` 與 `FinalSummary` 推導；不改 `progressDigest`（`progress.read` 對模型可見），不改 launcher、角色或工具行為。觸發案例見[逐題分析 ac5a1bc0 停止決策的補充證據](../analysis/2026-11-26-ctf-challenge-analyses.md#停止決策的補充證據)：`completed` 只說明流程結束，Coordinator 的 `environment` 是角色歸因，兩者須分開呈現。
+
+| 欄 | 來源 | 呈現 |
+| --- | --- | --- |
+| Host 終態 | 最後一個 `stop_marked` 的 `facts.reason`；`summary.status` | reason＋seq；status 無 seq |
+| Coordinator 路由 | 非 Critic 的 `progress.note`（kind `decision`） | 決策數；最後一筆 route／stage＋seq |
+| 角色歸因 | Coordinator、Critic 各自最後一筆 note 的 `capabilityGap.kind` | 固定詞彙＋seq，標明是角色判斷、未經驗證 |
+| 已到達階段 | `package.published` 事件數；`summary.trustedResults` 的 verifications／completions；最後的 `verification.registered.effectiveJudgment`、`completion.saved` 的 `businessOutcome`／`solved` | `no_candidate`／`candidate`／`verification`／`completion` 取最高者，附各計數與最後一筆 seq |
+
+三種「沒有值」分開記：來源完整而無事件記 `0`；來源缺失記 `unavailable`；有事件但無法判定記 `unknown`。此摘要以含宿主記錄的 `stop_marked` 為事件流完整的判據，不計入被拒絕的事件，否則事件推導的計數與欄位全記 `unavailable`；`trustedResults` 缺失時 verifications／completions 與階段記 `unavailable`；有 note 但無 `capabilityGap`、或其 kind 本為 `unknown` 時，歸因記 `unknown`。找不到對應結果事件且計數未能確認為 0 時，最後結果和 seq 記 `unavailable`。
+
+本節不輸出 note 的 `summary`、`blocker`、`nextAction`、`capabilityGap.detail` 等自由文字，只用固定詞彙、計數與 seq；`state/run.json` 的 `root_idle` 不在事件流中，仍以 run.json 為準。無模型驗收用三個合成事件流：正常收尾但零候選、驗證拒絕、缺少證據（無 `stop_marked` 且無 `trustedResults`）。
 
 ## 4. Recovery Critic 與 Coordinator
 
