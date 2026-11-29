@@ -3,7 +3,7 @@
  * investigation record, never a second editable store. The host neither ranks nor selects entries by content:
  * caps choose which entries keep full text, pressure compresses before it drops, and every short row and omission is named.
  */
-import {WORKBOOK_SLOTS,type WorkbookSlot} from './experience-store.js';
+import {WORKBOOK_SLOTS,type WorkbookSlot,type WorkbookPremise} from './experience-store.js';
 
 export const SLOT_CAPS:Record<WorkbookSlot,number>={facts:20,hypotheses:8,refuted:20,questions:8,candidate:3};
 /** Statuses that keep an entry active (it can still be superseded) but out of the presented view. */
@@ -19,7 +19,7 @@ export interface WorkbookHost {
   goal:{challenge:string;materials:string[];submission:unknown};
   candidate_host:{packages:string[];completions:unknown[]};
 }
-export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;evidence_refs:string[];related_ids:number[]}
+export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;evidence_refs:string[];related_ids:number[];premises?:WorkbookPremise[]}
 
 /** Active entries: slotted decisions not superseded by any later slotted decision of the same challenge. */
 export function activeEntries(rows:any[]):WorkbookEntry[] {
@@ -27,7 +27,8 @@ export function activeEntries(rows:any[]):WorkbookEntry[] {
   const superseded=new Set(notes.map(r=>r.note_json.supersedes).filter((v:unknown)=>typeof v==='number'));
   return notes.filter(r=>!superseded.has(Number(r.id))).map(r=>{const n=r.note_json;return {
     id:Number(r.id),sequence:Number(r.sequence),slot:n.slot,role:r.role??'recon',...(typeof n.status==='string'?{status:n.status}:{}),text:String(n.text??''),
-    ...(typeof n.scope==='string'?{scope:n.scope}:{}),evidence_refs:Array.isArray(n.evidence_refs)?n.evidence_refs:[],related_ids:Array.isArray(n.related_ids)?n.related_ids:[]};});
+    ...(typeof n.scope==='string'?{scope:n.scope}:{}),evidence_refs:Array.isArray(n.evidence_refs)?n.evidence_refs:[],related_ids:Array.isArray(n.related_ids)?n.related_ids:[],
+    ...(Array.isArray(n.premises)?{premises:n.premises as WorkbookPremise[]}:{})};});
 }
 
 const present=({sequence:_s,...e}:WorkbookEntry)=>e;
@@ -54,7 +55,8 @@ const PRESSURE_GROUPS:((e:{slot:WorkbookSlot;status?:string})=>boolean)[]=[
 function shortRow(e:WorkbookEntry) {
   return {id:e.id,slot:e.slot,role:e.role,...(e.status===undefined?{}:{status:e.status}),
     text:Array.from(e.text.replace(/[\r\n\u2028\u2029]/g,'')).slice(0,SHORT_TEXT_CHARS).join('')+'…',truncated:true as const,
-    evidence_refs_count:e.evidence_refs.length,...(e.slot==='refuted'&&e.scope!==undefined?{scope_truncated:true as const}:{})};
+    evidence_refs_count:e.evidence_refs.length,...(e.slot==='refuted'&&e.scope!==undefined?{scope_truncated:true as const}:{}),
+    ...(e.premises?{premises_count:e.premises.length,assumed_count:e.premises.filter(p=>p.status==='assumed').length}:{})};
 }
 type Omission='slot_cap'|'total_cap';
 interface Pressured {short:boolean;slot:WorkbookSlot;status?:string;id:number;sequence:number}
@@ -118,10 +120,12 @@ export interface CoordinatorChallenge {
   id:string;rows:any[];
   host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string}};
 }
-type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;evidence_refs?:string[]};
+type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;evidence_refs?:string[];premises?:WorkbookPremise[]};
+/** Premise count summary: how many premises behind a refuted route are tested versus assumed, so an untested refutation stays visible even on a short row. */
+const premiseCount=(e:CoordinatorEntry)=>e.premises?.length?{premises_count:e.premises.length,assumed_count:e.premises.filter(p=>p.status==='assumed').length}:{};
 /** Coordinator short row: id, author role and status (the slot is the list it sits in); hypotheses and candidates keep their cleaned evidence refs. */
 const coordinatorShort=(e:CoordinatorEntry)=>({id:e.id,role:e.role,...(e.status===undefined?{}:{status:e.status}),
-  ...((e.slot==='hypotheses'||e.slot==='candidate')&&e.evidence_refs!==undefined?{evidence_refs:e.evidence_refs}:{})});
+  ...((e.slot==='hypotheses'||e.slot==='candidate')&&e.evidence_refs!==undefined?{evidence_refs:e.evidence_refs}:{}),...premiseCount(e)});
 export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:number|null,clean:(text:string)=>string,maxChars=COORDINATOR_MAX_CHARS,role:'coordinator'|'recovery-critic'='coordinator') {
   const failed:Record<number,'assembly_failed'>={},truncated:number[]=[],omitted=new Map<number,Omission>(),lost:number[]=[];
   type Row=Pressured&{e:CoordinatorEntry};
@@ -136,7 +140,11 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
         if(e.slot==='candidate'){entries.push({...base,status:e.status,evidence_refs:e.evidence_refs.map(clean)});continue;}
         let text=clean(raw.text);
         if((e.slot==='facts'||e.slot==='refuted')&&text.length>COORDINATOR_LINE){text=text.slice(0,COORDINATOR_LINE-1)+'…';truncated.push(e.id);}
-        entries.push({...base,...(e.status?{status:e.status}:{}),text,...(REF_SLOTS.has(e.slot)?{evidence_refs:e.evidence_refs.map(clean)}:{})});
+        // The entry keeps its (cleaned) premises whatever the role: short rows fall back to counts derived from them, so a refutation
+        // resting on assumptions stays visible after compression. Full Coordinator rows expose counts only (its view is near the size cap);
+        // Recovery Critic reads the premises themselves, because reviewing them is its job.
+        entries.push({...base,...(e.status?{status:e.status}:{}),text,...(REF_SLOTS.has(e.slot)?{evidence_refs:e.evidence_refs.map(clean)}:{}),
+          ...(e.slot==='refuted'&&e.premises?{premises:e.premises.map(p=>({statement:clean(p.statement),status:p.status,refs:p.refs.map(clean)}))}:{})});
       }catch{failed[e.id]='assembly_failed';}
     }
     const shown=new Map<WorkbookSlot,Row[]>();
@@ -152,7 +160,11 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
     remaining_min:remainingMin,
     challenges:sections.map(s=>s.collapsed
       ?{challenge:s.id,collapsed:true,active:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.length]))}
-      :{challenge:s.id,slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return coordinatorShort(r.e);const {sequence:_q,slot:_s,...e}=r.e;return e;})])),...s.host}),
+      :{challenge:s.id,slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,...e}=r.e;
+        // Coordinator: counts only. Recovery Critic: counts plus the text of the assumed premises — the ones it must review; tested
+        // premises are answerable from the entry's evidence refs, so their text is not repeated into a view that sits near its cap.
+        if(!premises)return e;if(role!=='recovery-critic')return {...e,...premiseCount(r.e)};
+        return {...e,...premiseCount(r.e),...(premises.some(p=>p.status==='assumed')?{assumed_premises:premises.filter(p=>p.status==='assumed').map(p=>p.statement)}:{})};})])),...s.host}),
     coverage:{failed_ids:Object.keys(failed).map(Number).sort((a,b)=>a-b),failed_reasons:failed,truncated_ids:[...truncated].sort((a,b)=>a-b),
       omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries(omitted),collapsed:sections.filter(s=>s.collapsed).map(s=>s.id),max_chars:maxChars,
       full_ids:ids(false),short_ids:ids(true),
