@@ -18,7 +18,7 @@
 | 驗證路徑 | `method_index` 與 `prior_skills` 直接依本文實作進產品，以無模型契約測試＋離線靜態與路由檢查驗收；取消 [Skill §10](2026-10-24-design-v1-skill-discovery-and-use.md#10-常駐原則與跨-session-的方法承接) 先跑兩批合成模型對照的前置門檻，將真實模型預算留給整題配對 run | 先跑約 6M token 合成對照再決定是否進產品：合成短上下文與真實長任務差異大，成本效益低於直接實作加整題配對驗證 |
 | 內容分工與語言 | 2026-11-28 撤銷不寫利用鏈邊界（[B §7.1](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)）後，由開發側參考已核 MIT 來源直接撰寫完整技術族與 CVE reference（含原理、判別觀察、失敗→改法範例與核心利用原語，不堆大字典）；統一繁體中文，保留英文專有名詞、組件名、錯誤特徵字串與 CVE ID | 保留空白 payload 槽待人工填補：造成結構與範例斷層，無法直接驗收；直接複製上游大字典：稀釋注意力且含違規外部工具指示 |
 
-**不可逾越的邊界。** 運行時維持禁用公共搜尋、禁止 writeup 檢索、禁止安裝依賴與禁止使用外部公共回連服務（如 `webhook.site`、`interact.sh`）。不強制每題載入 Skill，不向上下文注入 Skill 正文，不新增工具、角色、向量庫或獨立檢索服務；資產內容不得包含本倉 7 題或 `external_labs/` 的專屬路由、憑據或題解答案。
+**不可逾越的邊界。** 運行時維持禁用公共搜尋、禁止 writeup 檢索、禁止安裝依賴與禁止使用外部公共回連服務（如 `webhook.site`、`interact.sh`）。不強制每題載入 Skill，不新增工具、角色、向量庫或獨立檢索服務；資產內容不得包含本倉 7 題或 `external_labs/` 的專屬路由、憑據或題解答案。「不向上下文注入 Skill 正文」已於 2026-11-29 修訂（見[Skill 參考檔隨載入送達](2026-11-29-design-v1-skill-reference-delivery.md) §3）：未經載入的 Skill 不注入；已載入 Skill 的參考檔以有界區塊隨投影送達。
 
 ## 2. 產品資產佈局與內容契約
 
@@ -127,5 +127,5 @@
 - **模型行為收益未驗證**：開源調研至今沒有靜態方法索引或技術 reference 的獨立消融數據；模型即使在首輪看見 `method_index`，仍可能忽略、漏讀 reference 或未能將其轉化為正確實驗。
 - **領域範圍暫限 Web 與 Recon**：Misc、Crypto、Pwn、Reverse 不在本批範圍，待 Web 批實測後再決定是否按同一單入口＋按需短檔結構擴展。
 - **CVE 時效維護**：4 份高頻 Web CVE 短檔屬靜態離線快照，隨新年度高頻 CVE 出現會逐漸過時，需於開發側定期離線增修，不引入運行時聯網更新。
-- **參考檔讀取在拆檔後仍為 0（待決，獨立項）**：`5449a20e`（拆檔＋`read` 指引）之後，EspressoCoffee r8 仍是 1 次 skill 載入、0 次成功原生 `read`。「Skill 載入後由 host 自動帶回被點名 reference 正文」或「reference 折進 `SKILL.md` 必載段落」的 host 側機制尚未設計；承接鏈第三步（讀參考檔）仍未通，屬獨立待決項。
+- **參考檔讀取在拆檔後仍為 0（切片已實作，待行為驗證）**：`5449a20e`（拆檔＋`read` 指引）之後，EspressoCoffee r8 仍是 1 次 skill 載入、0 次成功原生 `read`。承接鏈第三步（讀參考檔）的 host 側機制已實作並通過無模型驗收——「Skill 參考檔隨載入送達」：載入後隨下次投影送達有界（≤24 KB）參考正文、compaction 後重送、`context.presented` 機械量測，見[子文件](2026-11-29-design-v1-skill-reference-delivery.md)；行為效果（方法消費是否提升）待授權 run。
 - **工作簿配對腳本相容性**：若後續重啟工作簿開／關配對批次，須確認 `paired-control-product.py` 複製新增的 `web-exploitation` 與 `clue-map.md` 並在兩臂保持逐字節一致。
