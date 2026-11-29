@@ -1,6 +1,6 @@
 import {investigationView,retrievalSignals,digest,indexSummary,repeatsOf} from './investigation-context.js';
-import {workbookView,coordinatorView,activeEntries,workbookBase,workbookDelta,coordinatorBase,coordinatorDelta,type WorkbookBase,type WorkbookHost,type WorkbookRole} from './workbook.js';
-import { ExperienceStore, NoteRefused, describeSource, type PreparedPayload, type ProcessScope } from './experience-store.js';
+import {workbookView,coordinatorView,activeEntries,workbookBase,workbookDelta,coordinatorBase,coordinatorDelta,COORDINATOR_LINE,type WorkbookBase,type WorkbookHost,type WorkbookRole} from './workbook.js';
+import { ExperienceStore, NoteRefused, checkWorkbookEntry, WORKBOOK_SLOTS, describeSource, type PreparedPayload, type ProcessScope } from './experience-store.js';
 import { classifyChildResult, unknownChildResult, type ChildSource, type ChildResult } from './child-result.js';
 import {CompletionRequests,type CompletionJudge} from './completion-tools.js';
 // Control service (design v1 C): lives in the launcher process, owns the session binding table, the run budget
@@ -575,8 +575,26 @@ export class ControlService {
     if(args.slot!=='questions'||(args.kind!==undefined&&args.kind!=='decision'))throw new ControlDenied('the Coordinator can only write questions entries');
     const scope:ProcessScope={run:this.options.runId??'run',challenge,session:binding.sessionID,role:'coordinator',
       message:typeof body.messageID==='string'?body.messageID:undefined,call:typeof body.callID==='string'?body.callID:undefined};
-    try{return store.note(scope,args,ref=>this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===scope.run&&p.source.challenge===challenge)||store.hasRef(ref));}
+    let note:{id:number;sequence:number};
+    try{note=store.note(scope,args,ref=>this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===scope.run&&p.source.challenge===challenge)||store.hasRef(ref)) as {id:number;sequence:number};}
     catch(error){if(error instanceof NoteRefused)throw new ControlDenied(error.message);throw error;}
+    this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,note);
+    return note;
+  }
+  /**
+   * Mechanical audit of a successful workbook write (unverified-premise design §2, candidate B): slot, id, sequence, status, supersedes, premise counts and a
+   * cleaned reason of at most one Coordinator line. Handoffs and decisions without a slot are not workbook entries; refused writes are already audited as denied tool calls.
+   */
+  private recordWorkbookEntry(sessionID:string,store:ExperienceStore,challenge:string,args:unknown,note:{id:number;sequence:number}) {
+    const a=args as Record<string,unknown>|null;
+    if(!a||typeof a!=='object'||typeof a.slot!=='string'||!(WORKBOOK_SLOTS as readonly string[]).includes(a.slot))return;
+    const entry=checkWorkbookEntry({...a,kind:a.kind??'decision'} as Parameters<typeof checkWorkbookEntry>[0]);
+    if(!entry)return;
+    const cleaned=redactProgressText(String(store.clean(String(a.text??''))),this.options.redactions),chars=Array.from(cleaned);
+    const text=chars.length>COORDINATOR_LINE?chars.slice(0,COORDINATOR_LINE-1).join('')+'…':cleaned;
+    this.record(sessionID,'workbook.entry',true,undefined,{challenge,slot:entry.slot,id:Number(note.id),sequence:Number(note.sequence),
+      ...(entry.status===undefined?{}:{status:entry.status}),...(typeof a.supersedes==='number'?{supersedes:a.supersedes}:{}),
+      ...(entry.premises?{premises_tested:entry.premises.filter(p=>p.status==='tested').length,premises_assumed:entry.premises.filter(p=>p.status==='assumed').length}:{}),text});
   }
   private checkExperience(binding:Binding,name:string) {
     if(!this.options.experienceStore)throw new ControlDenied('experience storage unavailable');
@@ -1335,7 +1353,7 @@ export class ControlService {
         if(binding.role==='domain-solver'&&!(args&&typeof args==='object'&&typeof (args as any).slot==='string'))throw new ControlDenied('solver notes must be workbook entries with slot');
         // Candidate material comes from solving: only the Solver proposes or withdraws candidate entries (team-decision §6.1).
         if(binding.role!=='domain-solver'&&args&&typeof args==='object'&&(args as any).slot==='candidate')throw new ControlDenied('candidate entries are written by the Domain Solver only');
-        try{const note=store.note(scope,args,ref=>this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===scope.run&&p.source.challenge===scope.challenge)||store.hasRef(ref));return (args as any).kind==='handoff'?{execute:()=>this.freezeHandoff(binding,note,scope)}:note;}
+        try{const note=store.note(scope,args,ref=>this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===scope.run&&p.source.challenge===scope.challenge)||store.hasRef(ref));if((args as any).kind==='handoff')return {execute:()=>this.freezeHandoff(binding,note,scope)};this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,note as {id:number;sequence:number});return note;}
         catch(error){if(error instanceof NoteRefused)throw new ControlDenied(error.message);if((error as {code?:string}).code?.startsWith('ERR_SQLITE'))this.pauseProcess(binding,scope.call);throw error;}
       }
       return {execute:async()=>{

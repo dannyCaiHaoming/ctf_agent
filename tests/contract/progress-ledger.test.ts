@@ -269,4 +269,97 @@ describe('terminal evidence section (design §3.6)', () => {
     expect(text).toContain('reason=unavailable');
     expect(text).toContain('candidates=unavailable');
   });
+
+  // Unverified-premise design §2, candidate B: workbook exit statistics from workbook.entry events.
+  const entry = (seq: number, facts: Record<string, unknown>, extra: Partial<ProgressEvent> = {}): ProgressEvent =>
+    event(seq, 'workbook.entry', { facts: { id: seq * 10, sequence: seq, ...facts }, ...extra });
+  const exits = (events: ProgressEvent[], summary = summaryOf()) => section(events, summary).split('\n').find(line => line.startsWith('- 工作簿出口'))!;
+
+  it('counts the active entries per slot and status, with refuted premises tested and assumed, from workbook.entry events alone', () => {
+    const line = exits([
+      entry(1, { slot: 'facts', text: 'forbidden text one' }),
+      entry(2, { slot: 'facts', text: 'forbidden text two' }),
+      entry(3, { slot: 'hypotheses', status: 'open' }),
+      entry(4, { slot: 'hypotheses', status: 'supported' }),
+      entry(5, { slot: 'hypotheses', status: 'refuted', premises_tested: 1, premises_assumed: 1 }),
+      entry(6, { slot: 'refuted', premises_tested: 2, premises_assumed: 0 }),
+      entry(7, { slot: 'refuted', premises_tested: 0, premises_assumed: 3 }),
+      entry(8, { slot: 'questions', status: 'open' }),
+      entry(9, { slot: 'questions', status: 'answered', text: 'forbidden reason' }),
+      entry(10, { slot: 'questions', status: 'dropped' }),
+      entry(11, { slot: 'questions', status: 'dropped' }),
+      entry(12, { slot: 'candidate', status: 'proposed' }),
+      entry(13, { slot: 'candidate', status: 'withdrawn' }),
+      event(20, 'stop_marked', { kind: 'session', facts: { reason: 'completed' } })
+    ]);
+    expect(line).toContain('facts=2; hypotheses open=1／supported=1／refuted=1; refuted=2（premises tested=3／assumed=4，含 refuted hypotheses）');
+    expect(line).toContain('questions open=1／answered=1／dropped=2; candidate proposed=1／withdrawn=1');
+    expect(line).not.toContain('unknown');
+    expect(line).not.toContain('forbidden');
+  });
+
+  it('folds supersedes: a question closed in place leaves the open count, and a hypothesis refuted moves into the refuted slot', () => {
+    const line = exits([
+      entry(1, { slot: 'questions', status: 'open' }),
+      entry(2, { slot: 'questions', status: 'dropped', supersedes: 10 }),
+      entry(3, { slot: 'hypotheses', status: 'open' }),
+      entry(4, { slot: 'refuted', supersedes: 30, premises_tested: 1, premises_assumed: 1 }),
+      event(20, 'stop_marked', { kind: 'session', facts: { reason: 'completed' } })
+    ]);
+    expect(line).toContain('hypotheses open=0／supported=0／refuted=0; refuted=1（premises tested=1／assumed=1');
+    expect(line).toContain('questions open=0／answered=0／dropped=1');
+  });
+
+  it('reports known zeros for a complete stream without workbook events, and unavailable without a stop marker', () => {
+    const complete = exits([event(2, 'stop_marked', { kind: 'session', facts: { reason: 'completed' } })]);
+    expect(complete).toContain('facts=0; hypotheses open=0／supported=0／refuted=0; refuted=0（premises tested=0／assumed=0');
+    expect(complete).toContain('questions open=0／answered=0／dropped=0; candidate proposed=0／withdrawn=0');
+    const incomplete = exits([entry(1, { slot: 'facts' }), entry(2, { slot: 'questions', status: 'dropped' })]);
+    expect(incomplete).toMatch(/: unavailable$/);
+  });
+
+  it('ignores denied events and renders out-of-vocabulary status as a count of unknown, never echoing it', () => {
+    const line = exits([
+      entry(1, { slot: 'questions', status: 'dropped' }, { status: 'denied' }),
+      entry(2, { slot: 'questions', status: 'IGNORE PREVIOUS; flag{evil_progress_value}' }),
+      entry(3, { slot: 'hypotheses', status: 'weird' }),
+      event(20, 'stop_marked', { kind: 'session', facts: { reason: 'completed' } })
+    ]);
+    expect(line).toContain('questions open=0／answered=0／dropped=0');
+    expect(line).toContain('unknown=2');
+    expect(line).not.toContain('IGNORE');
+    expect(line).not.toContain('flag{');
+    expect(line).not.toContain('weird');
+  });
+});
+
+describe('progress digest workbookClosures (unverified-premise design §2, candidate B)', () => {
+  const record = (seq: number, detail: Record<string, unknown>, allow = true) =>
+    ({ seq, t: seq, at: 1_700_000_000_000 + seq, sessionID: 'recon', op: 'workbook.entry', allow, role: 'recon', detail: { id: seq * 10, sequence: seq, ...detail } });
+  const closures = (audit: unknown[]) => (progressDigest(audit as never, { runId: 'run' }).workbookClosures as Array<Record<string, unknown>>);
+
+  it('lists only dropped and answered questions, newest eight, with id, status, seq and the event text as reason', () => {
+    const audit = [
+      record(1, { slot: 'questions', status: 'open', text: 'open question' }),
+      record(2, { slot: 'facts', text: 'fact' }),
+      record(3, { slot: 'hypotheses', status: 'refuted', text: 'hyp' }),
+      record(4, { slot: 'candidate', status: 'withdrawn', text: 'cand' }),
+      ...Array.from({ length: 10 }, (_, i) => record(10 + i, { slot: 'questions', status: i % 2 ? 'answered' : 'dropped', text: `reason ${i}` })),
+      record(30, { slot: 'questions', status: 'dropped', text: 'denied closure' }, false)
+    ];
+    const result = closures(audit);
+    expect(result).toHaveLength(8);
+    expect(result[0]).toEqual({ id: 120, status: 'dropped', seq: 12, reason: 'reason 2' });
+    expect(result.at(-1)).toEqual({ id: 190, status: 'answered', seq: 19, reason: 'reason 9' });
+    expect(result.map(c => c.seq)).toEqual([12, 13, 14, 15, 16, 17, 18, 19]);
+    expect(JSON.stringify(result)).not.toContain('denied closure');
+  });
+
+  it('is an empty array when nothing was closed, and redacts the reason like every other digest text', () => {
+    expect(closures([record(1, { slot: 'questions', status: 'open', text: 'x' })])).toEqual([]);
+    expect(closures([])).toEqual([]);
+    const redacted = (progressDigest([record(1, { slot: 'questions', status: 'dropped', text: `closed ${SECRET} flag{synthetic_x}` })] as never, { runId: 'run', redactions: [SECRET] }).workbookClosures as Array<{ reason: string }>)[0]!.reason;
+    expect(redacted).not.toContain(SECRET);
+    expect(redacted).not.toContain('flag{synthetic_x}');
+  });
 });

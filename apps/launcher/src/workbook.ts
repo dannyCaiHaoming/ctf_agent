@@ -126,13 +126,20 @@ const premiseCount=(e:CoordinatorEntry)=>e.premises?.length?{premises_count:e.pr
 /** Coordinator short row: id, author role and status (the slot is the list it sits in); hypotheses and candidates keep their cleaned evidence refs. */
 const coordinatorShort=(e:CoordinatorEntry)=>({id:e.id,role:e.role,...(e.status===undefined?{}:{status:e.status}),
   ...((e.slot==='hypotheses'||e.slot==='candidate')&&e.evidence_refs!==undefined?{evidence_refs:e.evidence_refs}:{}),...premiseCount(e)});
+/** Recovery Critic only: the newest closed (dropped or answered) questions of a challenge, so a closing reason stays reviewable after the entry leaves the slot lists. */
+const CLOSED_QUESTIONS_MAX=8;
+interface ClosedQuestion {id:number;sequence:number;status:string;text:string}
 export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:number|null,clean:(text:string)=>string,maxChars=COORDINATOR_MAX_CHARS,role:'coordinator'|'recovery-critic'='coordinator') {
   const failed:Record<number,'assembly_failed'>={},truncated:number[]=[],omitted=new Map<number,Omission>(),lost:number[]=[];
   type Row=Pressured&{e:CoordinatorEntry};
   const sections=challenges.map(c=>{
-    const entries:CoordinatorEntry[]=[];
+    const entries:CoordinatorEntry[]=[],closed:ClosedQuestion[]=[];
     for(const e of activeEntries(c.rows)) {
-      if(e.status&&CLOSED_STATUS.has(e.status))continue;
+      if(e.status&&CLOSED_STATUS.has(e.status)) {
+        // A closed question leaves the slot lists but stays visible to the Recovery Critic as a short cleaned line (its closing reason is the text).
+        if(e.slot==='questions'&&(e.status==='dropped'||e.status==='answered'))closed.push({id:e.id,sequence:e.sequence,status:e.status,text:clean(e.text)});
+        continue;
+      }
       try {
         const raw=c.rows.find(r=>Number(r.id)===e.id)?.note_json;
         if(typeof raw?.text!=='string')throw new Error('entry text is not a string');
@@ -141,10 +148,10 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
         let text=clean(raw.text);
         if((e.slot==='facts'||e.slot==='refuted')&&text.length>COORDINATOR_LINE){text=text.slice(0,COORDINATOR_LINE-1)+'…';truncated.push(e.id);}
         // The entry keeps its (cleaned) premises whatever the role: short rows fall back to counts derived from them, so a refutation
-        // resting on assumptions stays visible after compression. Full Coordinator rows expose counts only (its view is near the size cap);
+        // (a refuted entry or a hypothesis marked refuted) resting on assumptions stays visible after compression. Full Coordinator rows expose counts only (its view is near the size cap);
         // Recovery Critic reads the premises themselves, because reviewing them is its job.
         entries.push({...base,...(e.status?{status:e.status}:{}),text,...(REF_SLOTS.has(e.slot)?{evidence_refs:e.evidence_refs.map(clean)}:{}),
-          ...(e.slot==='refuted'&&e.premises?{premises:e.premises.map(p=>({statement:clean(p.statement),status:p.status,refs:p.refs.map(clean)}))}:{})});
+          ...((e.slot==='refuted'||e.slot==='hypotheses')&&e.premises?{premises:e.premises.map(p=>({statement:clean(p.statement),status:p.status,refs:p.refs.map(clean)}))}:{})});
       }catch{failed[e.id]='assembly_failed';}
     }
     const shown=new Map<WorkbookSlot,Row[]>();
@@ -153,14 +160,15 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
       shown.set(slot,all.map((e,i)=>({e,short:i<full,slot:e.slot,...(e.status===undefined?{}:{status:e.status}),id:e.id,sequence:e.sequence})));
     }
     const updated=Math.max(0,...c.rows.map(r=>Number(r.updated_at??r.created_at??0)));
-    return {id:c.id,updated,shown,host:c.host,collapsed:false};
+    const closedQuestions=closed.sort((a,b)=>a.sequence-b.sequence).slice(-CLOSED_QUESTIONS_MAX).map(({sequence:_q,text,...q})=>({...q,text:text.length>COORDINATOR_LINE?text.slice(0,COORDINATOR_LINE-1)+'…':text}));
+    return {id:c.id,updated,shown,host:c.host,collapsed:false,closedQuestions};
   });
   const ids=(short:boolean)=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat()).filter(r=>r.short===short).map(r=>r.id).sort((a,b)=>a-b);
   const build=()=>({
     remaining_min:remainingMin,
     challenges:sections.map(s=>s.collapsed
       ?{challenge:s.id,collapsed:true,active:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.length]))}
-      :{challenge:s.id,slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,...e}=r.e;
+      :{challenge:s.id,...(role==='recovery-critic'&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,...e}=r.e;
         // Coordinator: counts only. Recovery Critic: counts plus the text of the assumed premises — the ones it must review; tested
         // premises are answerable from the entry's evidence refs, so their text is not repeated into a view that sits near its cap.
         if(!premises)return e;if(role!=='recovery-critic')return {...e,...premiseCount(r.e)};

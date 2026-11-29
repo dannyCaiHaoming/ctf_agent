@@ -973,3 +973,185 @@ describe('refuted hypotheses carry their premises like refuted entries (unverifi
   });
 });
 
+// Unverified-premise design §2 candidate B: closed questions stay visible to stop decisions and the Recovery Critic. Synthetic data only.
+describe('workbook.entry audit events (unverified-premise design §2, candidate B)', () => {
+  const entries = (service: ControlService) => ((service as any).audit as any[]).filter(r => r.op === 'workbook.entry');
+  const publish = async (service: ControlService) => {
+    await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: 'ww1', messageID: 'wm1', args: {path: 'work/probe.txt', content: 'synthetic probe observation'}});
+    return ((await service.handle('recon', 'tool.execute', {tool: 'artifact.publish', callID: 'ap1', messageID: 'am1', args: {source: 'file', path: 'work/probe.txt'}})) as {ref: string}).ref;
+  };
+
+  it('records slot, id, sequence, effective status, supersedes and premise counts after a successful slotted write', async () => {
+    const {store, service, note} = fixture();
+    const ref = await publish(service);
+    const fact = await note('recon', {slot: 'facts', text: 'plain fact'});
+    const q = await note('recon', {slot: 'questions', text: 'open by default'});
+    const closed = await note('recon', {slot: 'questions', text: 'closed again', status: 'dropped', supersedes: q.id});
+    await note('recon', OPEN_QUESTION);
+    const refuted = await note('solver-a', {slot: 'refuted', text: 'route excluded', evidence_refs: [ref], premises: [{statement: 'seen', status: 'tested', refs: [ref]}, {statement: 'assumed', status: 'assumed', refs: []}]});
+    const hyp = await note('solver-a', {slot: 'hypotheses', text: 'hypothesis refuted', status: 'refuted', evidence_refs: [ref], premises: [{statement: 'seen', status: 'tested', refs: [ref]}]});
+    const open = await note('solver-a', {slot: 'hypotheses', text: 'plain hypothesis', status: 'open'});
+    const events = entries(service);
+    expect(events).toHaveLength(7);
+    const detail = (id: number) => events.find(r => r.detail.id === id).detail;
+    expect(detail(fact.id)).toEqual({challenge: 'X', slot: 'facts', id: fact.id, sequence: fact.sequence, text: 'plain fact'});
+    expect(detail(q.id)).toMatchObject({slot: 'questions', status: 'open'});
+    expect(detail(closed.id)).toMatchObject({slot: 'questions', status: 'dropped', supersedes: q.id, sequence: closed.sequence});
+    expect(detail(refuted.id)).toMatchObject({slot: 'refuted', premises_tested: 1, premises_assumed: 1});
+    expect(detail(refuted.id)).not.toHaveProperty('status');
+    expect(detail(hyp.id)).toMatchObject({slot: 'hypotheses', status: 'refuted', premises_tested: 1, premises_assumed: 0});
+    expect(detail(open.id)).not.toHaveProperty('premises_tested');
+    // The author role and challenge come from the binding and scope, not from the event body.
+    expect(events.find(r => r.detail.id === fact.id)).toMatchObject({sessionID: 'recon', role: 'recon', allow: true});
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('records no event for handoffs, decisions without slot, or refused writes', async () => {
+    const {store, service, note} = fixture();
+    await note('recon', {kind: 'handoff', observation: 'handoff'});
+    await note('recon', {observation: 'plain recon decision'});
+    await expect(note('recon', {slot: 'refuted', text: 'no premises'})).rejects.toThrow('require premises');
+    await expect(note('solver-a', {slot: 'facts', text: 'x', supersedes: 99999})).rejects.toThrow();
+    await expect(note('engineer', {slot: 'candidate', text: 'engineer entry'})).rejects.toThrow('tool not permitted');
+    expect(entries(service)).toEqual([]);
+    await note('recon', {slot: 'facts', text: 'accepted'});
+    expect(entries(service)).toHaveLength(1);
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('records the Coordinator\'s questions writes with the named challenge', async () => {
+    const {store, service} = fixture();
+    const q = await coordinatorNote(service, {challenge: 'Y', slot: 'questions', text: 'coordinator question'});
+    const closed = await coordinatorNote(service, {challenge: 'Y', slot: 'questions', text: 'coordinator closes it', status: 'answered', supersedes: q.id});
+    const events = entries(service);
+    expect(events.map(r => r.detail)).toEqual([
+      {challenge: 'Y', slot: 'questions', id: q.id, sequence: q.sequence, status: 'open', text: 'coordinator question'},
+      {challenge: 'Y', slot: 'questions', id: closed.id, sequence: closed.sequence, status: 'answered', supersedes: q.id, text: 'coordinator closes it'}]);
+    expect(events[0]).toMatchObject({role: 'coordinator', sessionID: 'root'});
+    await expect(coordinatorNote(service, {challenge: 'Y', slot: 'facts', text: 'refused'})).rejects.toThrow();
+    expect(entries(service)).toHaveLength(2);
+    store.close();
+  });
+
+  it('cleans the reason and truncates it to one Coordinator line', async () => {
+    const {store, service, note} = fixture();
+    const long = `closed because ${RUN_SECRET} flag{synthetic} ` + 'x'.repeat(200);
+    await note('recon', {slot: 'questions', text: long, status: 'dropped'});
+    const text = entries(service)[0].detail.text as string;
+    expect(Array.from(text).length).toBeLessThanOrEqual(120);
+    expect(text.endsWith('…')).toBe(true);
+    expect(text).not.toContain(RUN_SECRET);
+    expect(text).not.toContain('flag{synthetic}');
+    expect(text).toContain('closed because');
+    store.close();
+  });
+
+  it('feeds progress.read workbookClosures: only closed questions, the latest 8, reason truncated, empty without closures', async () => {
+    const {store, service, note} = fixture();
+    const digest = () => progressDigest((service as any).audit, {runId: 'A', redactions: [RUN_SECRET]}) as any;
+    expect(digest().workbookClosures).toEqual([]);
+    await note('recon', {slot: 'facts', text: 'a fact'});
+    const open = await note('recon', {slot: 'questions', text: 'stays open'});
+    expect(digest().workbookClosures).toEqual([]);
+    const ids: number[] = [];
+    for (let i = 0; i < 10; i++) {
+      const q = await note('recon', {slot: 'questions', text: `q${i}`});
+      const c = await note('recon', {slot: 'questions', text: `${i} ${'r'.repeat(200)}`, status: i % 2 ? 'answered' : 'dropped', supersedes: q.id});
+      ids.push(c.id);
+    }
+    await note('solver-a', {slot: 'hypotheses', text: 'a hypothesis is not a question closure', status: 'open'});
+    const closures = digest().workbookClosures;
+    expect(closures).toHaveLength(8);
+    expect(closures.map((c: any) => c.id)).toEqual(ids.slice(-8));
+    expect(closures.map((c: any) => c.status)).toEqual(ids.slice(-8).map((_, k) => (k + 2) % 2 ? 'answered' : 'dropped'));
+    for (const c of closures) {
+      expect(Object.keys(c).sort()).toEqual(['id', 'reason', 'seq', 'status']);
+      expect(Array.from(c.reason).length).toBeLessThanOrEqual(120);
+      expect(c.id).not.toBe(open.id);
+    }
+    expect(closures.map((c: any) => c.seq)).toEqual([...closures.map((c: any) => c.seq)].sort((a, b) => a - b));
+    store.close();
+  });
+});
+
+describe('Recovery Critic closed_questions (unverified-premise design §2, candidate B)', () => {
+  const HOST = {submission: null, packages: [], completions: [], executions: {}} as never;
+  const critic = (store: ExperienceStore, clean = (t: string) => t) => coordinatorProjection([{id: 'X', rows: store.allRecords('A', 'X'), host: HOST}], 30, clean, undefined, 'recovery-critic');
+  const coordinator = (store: ExperienceStore) => coordinatorProjection([{id: 'X', rows: store.allRecords('A', 'X'), host: HOST}], 30, (t: string) => t);
+  const challenge = (p: any) => p.view.challenges[0];
+
+  async function closeQuestions(note: ReturnType<typeof fixture>['note'], count: number, textOf = (i: number) => `closed ${i}`) {
+    const ids: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const q = await note('recon', {slot: 'questions', text: `question ${i}`});
+      ids.push((await note('recon', {slot: 'questions', text: textOf(i), status: i % 2 ? 'answered' : 'dropped', supersedes: q.id})).id);
+    }
+    return ids;
+  }
+
+  it('lists the newest 8 closed questions with id, status and cleaned truncated text; closed entries stay out of the slots', async () => {
+    const {store, note} = fixture();
+    const open = await note('recon', {slot: 'questions', text: 'still open'});
+    const ids = await closeQuestions(note, 10, i => `closed ${i} SYNTH-TOKEN ${'t'.repeat(200)}`);
+    const p = critic(store, t => t.split('SYNTH-TOKEN').join('<redacted>'));
+    const closed = challenge(p).closed_questions;
+    expect(closed).toHaveLength(8);
+    expect(closed.map((q: any) => q.id)).toEqual(ids.slice(-8));
+    expect(closed.map((q: any) => q.status)).toEqual(ids.slice(-8).map((_, k) => (k + 2) % 2 ? 'answered' : 'dropped'));
+    for (const q of closed) {
+      expect(Object.keys(q).sort()).toEqual(['id', 'status', 'text']);
+      expect(Array.from(q.text as string).length).toBeLessThanOrEqual(120);
+      expect(q.text).toContain('<redacted>');
+      expect(q.text).not.toContain('SYNTH-TOKEN');
+      expect((q.text as string).endsWith('…')).toBe(true);
+    }
+    // Closed questions are never slot entries; the open one is.
+    expect(challenge(p).slots.questions.map((e: any) => e.id)).toEqual([open.id]);
+    expect(p.included_ids).toEqual([open.id]);
+    expect(p.chars).toBeLessThanOrEqual(8000);
+    store.close();
+  });
+
+  it('keeps a short closed question whole and omits the field when nothing is closed', async () => {
+    const {store, note} = fixture();
+    await note('recon', {slot: 'questions', text: 'only open'});
+    expect(challenge(critic(store))).not.toHaveProperty('closed_questions');
+    const [id] = await closeQuestions(note, 1, () => 'short reason');
+    expect(challenge(critic(store)).closed_questions).toEqual([{id, status: 'dropped', text: 'short reason'}]);
+    store.close();
+  });
+
+  it('is absent from the Coordinator view', async () => {
+    const {store, note} = fixture();
+    await closeQuestions(note, 3);
+    expect(challenge(critic(store))).toHaveProperty('closed_questions');
+    expect(challenge(coordinator(store))).not.toHaveProperty('closed_questions');
+    expect(JSON.stringify(coordinator(store).view)).not.toContain('closed_questions');
+    store.close();
+  });
+
+  it('stays within 8000 characters under 12 closures plus 24 dense refuted entries, with slots and premise counts unchanged in kind', async () => {
+    const {service, note, store} = fixture();
+    await note('recon', OPEN_QUESTION);
+    const dense = Array.from({length: 4}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []}));
+    for (let i = 0; i < 24; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), premises: dense});
+    const ids = await closeQuestions(note, 12, i => `closure ${i} `.padEnd(200, 'c'));
+    const p = critic(store);
+    expect(p.chars).toBeLessThanOrEqual(8000);
+    expect(challenge(p).closed_questions.map((q: any) => q.id)).toEqual(ids.slice(-8));
+    expect(p.view.coverage).not.toHaveProperty('capacity_shortfall');
+    const slots = challenge(p).slots;
+    expect(slots.questions).toHaveLength(1);
+    for (const id of ids) expect(p.included_ids).not.toContain(id);
+    expect(slots.refuted.length).toBeGreaterThan(0);
+    for (const e of slots.refuted) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
+    // The Coordinator's own view is unaffected by the closures.
+    const c = coordinator(store);
+    expect(c.chars).toBeLessThanOrEqual(8000);
+    expect(JSON.stringify(c.view)).not.toContain('closure 11');
+    await service.stopAll('test');
+    store.close();
+  });
+});

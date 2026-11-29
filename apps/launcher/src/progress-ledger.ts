@@ -214,6 +214,7 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       return { ...note, ...(note.capabilityGap ? { capabilityGap: note.capabilityGap } : {}) };
     }
     case 'progress.read': return pick(detail, ['limit', 'eventCount'], redactions);
+    case 'workbook.entry': return pick(detail, ['slot', 'id', 'sequence', 'status', 'supersedes', 'premises_tested', 'premises_assumed', 'text'], redactions);
     case 'artifact.published': return pick(detail, ['ref', 'path', 'sha256', 'size'], redactions);
     case 'package.published': return pick(detail, ['ref', 'path', 'sha256', 'size'], redactions);
     case 'package.prepared': return pick(detail, ['preparation', 'directory', 'workspaceDirectory', 'manifestSha256'], redactions);
@@ -236,6 +237,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'tool.registered') return `${tool ?? 'tool'} started`;
   if (record.op === 'tool.settled') return `${tool ?? 'tool'} ${String(facts.result ?? 'settled')}`;
   if (record.op === 'progress.note') return `${record.role === 'recovery-critic' ? 'critic judgement' : 'coordinator decision'}: ${String(facts.route ?? 'observed')}`;
+  if (record.op === 'workbook.entry') return `workbook ${String(facts.slot ?? 'entry')}${typeof facts.status === 'string' ? ` ${facts.status}` : ''} #${String(facts.id ?? '')}`.trim();
   if (record.op === 'dispatch.register' || record.op === 'dispatch.resume') return `${record.op} ${String(facts.role ?? '')}`.trim();
   if (record.op === 'assign') return `assign ${String(facts.role ?? '')} to ${String(facts.challenge ?? '')}`.trim();
   if (record.op === 'artifact.published' || record.op === 'package.published') return `${record.op} ${String(facts.ref ?? '')}`.trim();
@@ -323,6 +325,14 @@ function repeated(events: readonly ProgressEvent[]): Array<{ tool: string; finge
   return [...groups.values()].filter(group => group.count >= 2).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool));
 }
 
+/** Questions closed in this run (workbook.entry events with status dropped or answered), newest last, at most WORKBOOK_CLOSURES_MAX; the reason is the event's truncated text. */
+const WORKBOOK_CLOSURES_MAX = 8;
+const CLOSED_QUESTION_STATUS = new Set(['dropped', 'answered']);
+function workbookClosures(events: readonly ProgressEvent[]): Array<{ id: unknown; status: unknown; seq: number; reason: unknown }> {
+  return events.filter(event => event.op === 'workbook.entry' && event.status !== 'denied' && event.facts?.slot === 'questions' && CLOSED_QUESTION_STATUS.has(String(event.facts.status)))
+    .slice(-WORKBOOK_CLOSURES_MAX).map(event => ({ id: event.facts!.id, status: event.facts!.status, seq: event.seq, reason: event.facts!.text ?? '' }));
+}
+
 export function progressDigest(audit: readonly AuditRecord[], input: { runId: string; redactions?: readonly string[]; limit?: number;
   usage?: { availability: string; input: number; output: number; reasoning: number; incomplete: boolean } }): Record<string, unknown> {
   const events = projectAudit(audit, input.runId, input.redactions);
@@ -335,6 +345,7 @@ export function progressDigest(audit: readonly AuditRecord[], input: { runId: st
     repeated: repeated(events).map(group => ({ ...group, fingerprint: group.fingerprint.slice(0, 16) })),
     latestCritic: [...events].reverse().find(event => event.kind === 'critic') ?? null,
     latestDecision: [...events].reverse().find(event => event.kind === 'decision') ?? null,
+    workbookClosures: workbookClosures(events),
     recent: events.slice(-limit).map(compact)
   };
 }
@@ -357,6 +368,31 @@ function seqOf(event: ProgressEvent | undefined): string {
 
 function countOf(value: unknown): number | 'unknown' {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 'unknown';
+}
+
+/**
+ * Workbook exit statistics: the active entries after folding workbook.entry events (an entry superseded by a later event leaves the count), as fixed
+ * vocabulary and counts only. Statuses outside the vocabulary are counted as `unknown`, never echoed.
+ */
+function workbookExits(live: readonly ProgressEvent[]): string {
+  const active = new Map<number, { slot: string; status: string; tested: number; assumed: number }>();
+  for (const event of live) {
+    if (event.op !== 'workbook.entry') continue;
+    const facts = object(event.facts);
+    if (typeof facts.supersedes === 'number') active.delete(facts.supersedes);
+    if (typeof facts.id !== 'number') continue;
+    active.set(facts.id, { slot: String(facts.slot), status: typeof facts.status === 'string' ? facts.status : '', tested: countOf(facts.premises_tested) === 'unknown' ? 0 : facts.premises_tested as number,
+      assumed: countOf(facts.premises_assumed) === 'unknown' ? 0 : facts.premises_assumed as number });
+  }
+  const entries = [...active.values()];
+  const count = (slot: string, status?: string) => entries.filter(e => e.slot === slot && (status === undefined || e.status === status)).length;
+  const split = (slot: string, statuses: readonly string[]) => statuses.map(status => `${status}=${count(slot, status)}`).join('／');
+  const known: Record<string, readonly string[]> = { hypotheses: ['open', 'supported', 'refuted'], questions: ['open', 'answered', 'dropped'], candidate: ['proposed', 'withdrawn'] };
+  const unknown = entries.filter(e => e.slot in known ? !known[e.slot]!.includes(e.status) : !['facts', 'refuted'].includes(e.slot)).length;
+  const refuted = entries.filter(e => e.slot === 'refuted' || (e.slot === 'hypotheses' && e.status === 'refuted'));
+  const premises = (key: 'tested' | 'assumed') => refuted.reduce((sum, e) => sum + e[key], 0);
+  return `facts=${count('facts')}; hypotheses ${split('hypotheses', known.hypotheses!)}; refuted=${count('refuted')}（premises tested=${premises('tested')}／assumed=${premises('assumed')}，含 refuted hypotheses）; `
+    + `questions ${split('questions', known.questions!)}; candidate ${split('candidate', known.candidate!)}${unknown ? `; unknown=${unknown}` : ''}`;
 }
 
 /** Terminal evidence (design §3.6): fixed vocabulary, counts and seq only; never echoes note or candidate free text. */
@@ -403,6 +439,7 @@ function terminalEvidence(events: readonly ProgressEvent[], summary: FinalSummar
     `- Coordinator 路由（角色決策，非宿主事實）: decisions=${complete ? coordinator.length : 'unavailable'}; 最後一筆 ${route}`,
     `- 角色歸因（各角色自述的 capabilityGap，未經驗證）: ${attribution('Coordinator', coordinator)}; ${attribution('Critic', critic)}`,
     `- 已到達階段（宿主事實，取最高者）: **${stage}**; candidates=${counted(candidates, 'package.published')}; verifications=${counted(verifications, 'verification.registered')}; completions=${counted(completions, 'completion.saved')}`,
+    `- 工作簿出口（現行條目，由 workbook.entry 事件摺疊；只列計數）: ${complete ? workbookExits(live) : 'unavailable'}`,
     `- 最後驗證 effectiveJudgment=${judgment}（seq ${seqFor(verification, verifications)}）; 最後完成 businessOutcome=${outcome}, solved=${solved}（seq ${seqFor(completion, completions)}）`, ''];
 }
 
