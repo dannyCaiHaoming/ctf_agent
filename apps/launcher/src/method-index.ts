@@ -103,3 +103,59 @@ async function loadReferenceNames(refsDir: string): Promise<string[]> {
     .map(e => e.name.slice(0, -3))
     .sort((a, b) => a.localeCompare(b));
 }
+
+/** Upper bound (UTF-8 bytes of file bodies) of one `skill_references` block. */
+export const SKILL_REFERENCES_MAX_BYTES = 24 * 1024;
+
+export interface SkillReferenceFile {
+  file: string;
+  bytes: number;
+  content: string;
+}
+
+export interface SkillReferencesBlock {
+  files: Array<{ name: string; file: string; bytes: number; content: string }>;
+  /** Read-path listing of whole files that did not fit the cap: `<skill>/<file>, ...`. */
+  remaining?: string;
+}
+
+/** Reads the whole `references/*.md` bodies of one installed Skill (alphabetical, regular files only; empty files skipped). */
+export async function loadSkillReferenceFiles(skillRoot: string, skill: Pick<InstalledSkill, 'name' | 'references'>): Promise<SkillReferenceFile[]> {
+  const files: SkillReferenceFile[] = [];
+  for (const base of skill.references) {
+    const path = join(skillRoot, skill.name, 'references', `${base}.md`);
+    try {
+      const stat = await lstat(path);
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      const content = await readFile(path, 'utf8');
+      if (!content.trim()) continue;
+      files.push({ file: `${base}.md`, bytes: Buffer.byteLength(content, 'utf8'), content });
+    } catch {
+      continue;
+    }
+  }
+  return files;
+}
+
+/**
+ * Assembles one bounded block from per-Skill file lists (already in delivery order): whole files only, in order, until the next
+ * whole file would exceed the cap; everything after that point is listed (not truncated) so the `read` path stays the fallback.
+ */
+export function assembleSkillReferences(groups: ReadonlyArray<{ name: string; files: readonly SkillReferenceFile[] }>, maxBytes = SKILL_REFERENCES_MAX_BYTES): { block: SkillReferencesBlock; count: number; bytes: number } | undefined {
+  const files: SkillReferencesBlock['files'] = [];
+  const remaining: string[] = [];
+  let bytes = 0, full = false;
+  for (const group of groups) {
+    for (const f of group.files) {
+      if (!full && bytes + f.bytes <= maxBytes) {
+        files.push({ name: group.name, file: f.file, bytes: f.bytes, content: f.content });
+        bytes += f.bytes;
+      } else {
+        full = true;
+        remaining.push(`${group.name}/${f.file}`);
+      }
+    }
+  }
+  if (files.length === 0 && remaining.length === 0) return undefined;
+  return { block: { files, ...(remaining.length ? { remaining: `remaining: ${remaining.join(', ')}` } : {}) }, count: files.length, bytes };
+}

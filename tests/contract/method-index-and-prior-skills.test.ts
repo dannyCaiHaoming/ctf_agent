@@ -487,3 +487,232 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
     }
   });
 });
+
+describe('Suite E: skill_references delivery after a successful skill load', () => {
+  const skillMd = (name: string) => `---\nname: ${name}\ndescription: Synthetic skill ${name}. Second sentence.\n---\nbody\n`;
+  function writeSkill(skillRoot: string, name: string, refs?: Record<string, string>) {
+    mkdirSync(join(skillRoot, name), { recursive: true });
+    writeFileSync(join(skillRoot, name, 'SKILL.md'), skillMd(name));
+    if (refs) {
+      mkdirSync(join(skillRoot, name, 'references'), { recursive: true });
+      for (const [file, content] of Object.entries(refs)) writeFileSync(join(skillRoot, name, 'references', file), content);
+    }
+  }
+  const small = { 'b-second.md': '# Second\nbeta body\n', 'a-first.md': '# First\nalpha body\n' };
+  const load = (service: ControlService, session: string, name: string, callID = `sk-${session}-${name}`) =>
+    service.handle(session, 'process.event', {
+      part: { type: 'tool', sessionID: session, messageID: `m-${callID}`, callID, tool: 'skill', state: { status: 'completed', input: { name }, output: 'loaded' } }
+    });
+  // Records the load without touching the experience store, so the projection version stays exactly the visible one.
+  const loadQuiet = (service: ControlService, session: string, name: string) =>
+    (service as any).recordCompletedSkill((service as any).bindings.get(session), name);
+  const present = (service: ControlService, session: string, res: any, messageID: string) =>
+    service.handle(session, 'model.call', {
+      agent: 'recon', provider: 'stub', model: 'scripted', messageID,
+      contextDeliveries: [{ version: res.version, placement: 'chat.message', messageID }]
+    });
+  const presentedDetail = (service: ControlService, session: string) =>
+    service.audit.filter(a => a.op === 'context.presented' && a.sessionID === session).at(-1)!.detail as any;
+
+  it('attaches the block to the next projection (whole files, alphabetical, bytes) on delta and on an otherwise unchanged version, without changing the version', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-small', small);
+    const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    expect(parseBody(full).skill_references).toBeUndefined();
+
+    loadQuiet(service, 'recon-1', 'synth-small');
+    // Version unchanged and no workbook change: the one-shot block still rides (supplement), the version stays the visible one.
+    const res = await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version });
+    expect(res.version).toBe(full.version);
+    expect(res.supplement).toBe(true);
+    const body = parseBody(res);
+    expect(body.mode).toBe('delta');
+    expect(body.skill_references).toEqual({
+      files: [
+        { name: 'synth-small', file: 'a-first.md', bytes: Buffer.byteLength(small['a-first.md']), content: small['a-first.md'] },
+        { name: 'synth-small', file: 'b-second.md', bytes: Buffer.byteLength(small['b-second.md']), content: small['b-second.md'] }
+      ]
+    });
+
+    // Audit: fixed fields, mechanical values.
+    await service.handle('recon-1', 'model.call', {
+      agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'm2',
+      contextDeliveries: [{ version: res.version, placement: 'tool.execute.after', callID: 'c1' }]
+    });
+    expect(presentedDetail(service, 'recon-1').skill_references).toEqual({
+      count: 2, bytes: Buffer.byteLength(small['a-first.md']) + Buffer.byteLength(small['b-second.md'])
+    });
+  });
+
+  it('sends the block only once per session and Skill; a later Skill sends only itself', async () => {
+    const { skillRoot, service, store } = makeFixture();
+    writeSkill(skillRoot, 'synth-small', small);
+    writeSkill(skillRoot, 'synth-other', { 'z.md': 'zeta\n' });
+    const full = await prepare(service, 'solver-1', { messageID: 'm1', placement: 'chat.message' });
+    await load(service, 'solver-1', 'synth-small');
+    const first = await prepare(service, 'solver-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version });
+    expect(parseBody(first).skill_references.files).toHaveLength(2);
+
+    // Same version again: nothing left to send -> unchanged. A state change: delta without the block.
+    await expect(prepare(service, 'solver-1', { placement: 'tool.execute.after', callID: 'c2', visibleVersion: first.version })).resolves.toEqual({ version: first.version, unchanged: true });
+    store.note({ run: 'A', challenge: 'X', session: 'solver-1', role: 'domain-solver', call: 'f9', message: 'm9' }, { slot: 'facts', text: 'later fact' }, () => true);
+    const delta = await prepare(service, 'solver-1', { placement: 'tool.execute.after', callID: 'c3', visibleVersion: first.version });
+    expect(parseBody(delta).mode).toBe('delta');
+    expect(parseBody(delta).skill_references).toBeUndefined();
+
+    // Duplicate load event of the same Skill does not resend; a new Skill sends only its own files.
+    await load(service, 'solver-1', 'synth-small', 'sk-dup');
+    await load(service, 'solver-1', 'synth-other');
+    const next = await prepare(service, 'solver-1', { placement: 'tool.execute.after', callID: 'c4', visibleVersion: delta.version });
+    expect(parseBody(next).skill_references.files.map((f: any) => `${f.name}/${f.file}`)).toEqual(['synth-other/z.md']);
+  });
+
+  it('does not send for sessions without a load, for failed or unknown loads, and not to other sessions', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-small', small);
+    await load(service, 'recon-1', 'synth-small');
+    expect(parseBody(await prepare(service, 'recon-2', { messageID: 'm1', placement: 'chat.message' })).skill_references).toBeUndefined();
+    expect(parseBody(await prepare(service, 'solver-1', { messageID: 'm2', placement: 'chat.message' })).skill_references).toBeUndefined();
+
+    await service.handle('solver-2', 'process.event', {
+      part: { type: 'tool', sessionID: 'solver-2', messageID: 'm3', callID: 'sk-err', tool: 'skill', state: { status: 'error', input: { name: 'synth-small' }, error: 'denied' } }
+    });
+    await load(service, 'solver-2', 'does-not-exist');
+    await load(service, 'solver-2', '../../etc');
+    const res = parseBody(await prepare(service, 'solver-2', { messageID: 'm4', placement: 'chat.message' }));
+    expect(res.skill_references).toBeUndefined();
+  });
+
+  it('never sends to coordinator, engineer or recovery-critic even if a load were recorded for them', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-small', small);
+    for (const id of ['root', 'engineer-1', 'critic-1']) await load(service, id, 'synth-small');
+    for (const id of ['root', 'engineer-1', 'critic-1'])
+      (service as any).sessionSkillLoads.set(id, { sessionID: id, challengeId: 'X', role: 'recon', skills: ['synth-small'], order: 99 });
+    for (const id of ['root', 'engineer-1', 'critic-1']) {
+      const full = await prepare(service, id, { messageID: `m-${id}`, placement: 'chat.message' });
+      expect(parseBody(full).skill_references).toBeUndefined();
+      const again = await prepare(service, id, { placement: 'tool.execute.after', callID: `c-${id}`, visibleVersion: full.version });
+      expect(again.unchanged === true || parseBody(again).skill_references === undefined).toBe(true);
+    }
+  });
+
+  it('resends after compaction (compaction text itself carries no block) and resets delivery state', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-small', small);
+    const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    await load(service, 'recon-1', 'synth-small');
+    const first = await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version });
+    expect(parseBody(first).skill_references.files).toHaveLength(2);
+
+    const compact = parseBody(await prepare(service, 'recon-1', { placement: 'compacting' }));
+    expect(compact.mode).toBe('full');
+    expect(compact.skill_references).toBeUndefined();
+
+    // History was replaced: no visible version; the next projection is full and carries the block again, once.
+    const after = await prepare(service, 'recon-1', { messageID: 'm2', placement: 'chat.message' });
+    expect(parseBody(after)).toMatchObject({ mode: 'full' });
+    expect(parseBody(after).skill_references.files.map((f: any) => f.file)).toEqual(['a-first.md', 'b-second.md']);
+    await expect(prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c2', visibleVersion: after.version })).resolves.toEqual({ version: after.version, unchanged: true });
+  });
+
+  it('keeps the block within 24 KB by whole files in alphabetical order and lists the rest', async () => {
+    const { skillRoot, service } = makeFixture();
+    const big = (tag: string, bytes: number) => `# ${tag}\n` + 'x'.repeat(bytes - tag.length - 3);
+    writeSkill(skillRoot, 'synth-big', { 'c-third.md': big('c', 10_000), 'a-first.md': big('a', 10_000), 'b-second.md': big('b', 10_000), 'd-fourth.md': big('d', 100) });
+    const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    await load(service, 'recon-1', 'synth-big');
+    const body = parseBody(await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version }));
+    const sent = body.skill_references.files;
+    expect(sent.map((f: any) => f.file)).toEqual(['a-first.md', 'b-second.md']);
+    for (const f of sent) { expect(f.bytes).toBe(10_000); expect(Buffer.byteLength(f.content, 'utf8')).toBe(10_000); expect(f.content.endsWith('x')).toBe(true); }
+    expect(sent.reduce((n: number, f: any) => n + f.bytes, 0)).toBeLessThanOrEqual(24 * 1024);
+    // Whole-file prefix rule: once a file does not fit, it and every later file are listed (read path unchanged), never truncated.
+    expect(body.skill_references.remaining).toBe('remaining: synth-big/c-third.md, synth-big/d-fourth.md');
+  });
+
+  it('counts UTF-8 bytes (not characters) against the cap', async () => {
+    const { skillRoot, service } = makeFixture();
+    const cjk = (n: number) => '測'.repeat(n);
+    writeSkill(skillRoot, 'synth-cjk', { 'a.md': cjk(5000), 'b.md': cjk(3200), 'c.md': 'tail' });
+    const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    await load(service, 'recon-1', 'synth-cjk');
+    const body = parseBody(await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version }));
+    expect(body.skill_references.files.map((f: any) => [f.file, f.bytes])).toEqual([['a.md', 15000]]);
+    expect(body.skill_references.remaining).toBe('remaining: synth-cjk/b.md, synth-cjk/c.md');
+  });
+
+  it('handles missing, empty and unreadable references without a block or a failure', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-norefs');
+    writeSkill(skillRoot, 'synth-empty', { 'empty.md': '', 'blank.md': ' \n' });
+    mkdirSync(join(skillRoot, 'synth-empty', 'references', 'dir.md'));
+    const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    loadQuiet(service, 'recon-1', 'synth-norefs');
+    loadQuiet(service, 'recon-1', 'synth-empty');
+    await expect(prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version })).resolves.toEqual({ version: full.version, unchanged: true });
+  });
+
+  it('is fully off with context.skillReferences:false and leaves versions untouched', async () => {
+    const off = makeFixture({ context: { skillReferences: false } });
+    const on = makeFixture();
+    for (const f of [off, on]) writeSkill(f.skillRoot, 'synth-small', small);
+    const fullOff = await prepare(off.service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    const fullOn = await prepare(on.service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    loadQuiet(off.service, 'recon-1', 'synth-small');
+    loadQuiet(on.service, 'recon-1', 'synth-small');
+    await expect(prepare(off.service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: fullOff.version })).resolves.toEqual({ version: fullOff.version, unchanged: true });
+    const withBlock = await prepare(on.service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: fullOn.version });
+    expect(withBlock.version).toBe(fullOn.version);
+    expect(parseBody(withBlock).skill_references.files).toHaveLength(2);
+    // The compaction / full path of the disabled run never carries it either.
+    expect(parseBody(await prepare(off.service, 'recon-1', { messageID: 'm2', placement: 'chat.message' })).skill_references).toBeUndefined();
+    expect(off.service.audit.filter(a => a.op === 'context.presented').every(a => (a.detail as any).skill_references === undefined)).toBe(true);
+  });
+
+  it('presence of the block never changes the projection version (same state, with and without)', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-small', small);
+    await load(service, 'recon-1', 'synth-small');
+    const withBlock = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    const without = await prepare(service, 'recon-1', { messageID: 'm2', placement: 'chat.message' });
+    expect(parseBody(withBlock).skill_references).toBeDefined();
+    expect(parseBody(without).skill_references).toBeUndefined();
+    expect(withBlock.version).toBe(without.version);
+  });
+
+  it('reference role: block after load, supplement on an unchanged version, once, never in compaction text', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-small', small);
+    const full = await prepare(service, 'ref-x1', { messageID: 'm1', placement: 'chat.message' });
+    expect(parseBody(full).skill_references).toBeUndefined();
+    await load(service, 'ref-x1', 'synth-small');
+    const res = await prepare(service, 'ref-x1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version });
+    expect(res.version).toBe(full.version);
+    expect(res.supplement).toBe(true);
+    expect(parseBody(res)).toMatchObject({ mode: 'delta', base_version: full.version });
+    expect(parseBody(res).method_index).toBeUndefined();
+    expect(parseBody(res).skill_references.files.map((f: any) => f.file)).toEqual(['a-first.md', 'b-second.md']);
+    await service.handle('ref-x1', 'model.call', {
+      agent: 'reference', provider: 'stub', model: 'scripted', messageID: 'm2',
+      contextDeliveries: [{ version: res.version, placement: 'tool.execute.after', callID: 'c1' }]
+    });
+    expect(presentedDetail(service, 'ref-x1').skill_references).toMatchObject({ count: 2 });
+    await expect(prepare(service, 'ref-x1', { placement: 'tool.execute.after', callID: 'c2', visibleVersion: full.version })).resolves.toEqual({ version: full.version, unchanged: true });
+
+    const compact = parseBody(await prepare(service, 'ref-x1', { placement: 'compacting' }));
+    expect(compact.skill_references).toBeUndefined();
+    const after = parseBody(await prepare(service, 'ref-x1', { messageID: 'm3', placement: 'chat.message' }));
+    expect(after.skill_references.files).toHaveLength(2);
+  });
+
+  it('reads reference bodies once per run (cached at load; later file edits are not picked up)', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-small', small);
+    await load(service, 'recon-1', 'synth-small');
+    await (service as any).skillReferenceFiles('synth-small');
+    writeFileSync(join(skillRoot, 'synth-small', 'references', 'a-first.md'), 'changed after load\n');
+    const body = parseBody(await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' }));
+    expect(body.skill_references.files[0].content).toBe(small['a-first.md']);
+  });
+});

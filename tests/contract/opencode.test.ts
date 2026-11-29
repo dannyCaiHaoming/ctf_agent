@@ -291,20 +291,21 @@ describe('Recon append-only context wiring (design §4)',()=>{
  type Call={sessionID:string;operation:string;input:any};
  // Scripted control service: per-session projection versions, optional failure, delivery log.
  function harness(){
-  const calls:Call[]=[],versions=new Map<string,number>([['A',1],['B',1]]),failing=new Set<string>();
+  const calls:Call[]=[],versions=new Map<string,number>([['A',1],['B',1]]),failing=new Set<string>(),supplements=new Set<string>();
   const mocked=vi.spyOn(globalThis,'fetch').mockImplementation(async(_url,init)=>{
    const b=JSON.parse(String(init?.body)) as Call;calls.push(b);
    const reply=(result:unknown)=>new Response(JSON.stringify({result}),{status:200});
    if(b.operation==='context.prepare'){
     if(failing.has(b.sessionID))return new Response(JSON.stringify({error:'denied: context projection unavailable'}),{status:403});
     const version=`${b.sessionID}-v${versions.get(b.sessionID)}`;
+    if(b.input.visibleVersion===version&&supplements.has(b.sessionID))return reply({version,supplement:true,text:`[CTF investigation context]\n${JSON.stringify({session:b.sessionID,version,mode:'delta',skill_references:{files:[]}})}`});
     if(b.input.visibleVersion===version)return reply({version,unchanged:true});
     return reply({version,text:`[CTF investigation context]\n${JSON.stringify({session:b.sessionID,version,mode:b.input.visibleVersion?'delta':'full'})}`});
    }
    if(b.operation==='model.call')return failing.has('model:'+b.sessionID)?new Response(JSON.stringify({error:'denied: context projection unavailable'}),{status:403}):reply({maxOutputTokens:100});
    return reply({});
   });
-  return {calls,versions,failing,mocked};
+  return {calls,versions,failing,supplements,mocked};
  }
  const hooks=async()=>{const {createCtfAgentHooks}=await import('../../apps/opencode-plugin/src/index.js');return createCtfAgentHooks({controlUrl:'http://127.0.0.1:12345',controlToken:'x'.repeat(40),tools:['recon.note','recon.read']});};
  const message=async(h:any,sessionID:string,id:string)=>{const output:any={message:{id,sessionID},parts:[{id:'prt_user',type:'text',text:'dispatch'}]};await h['chat.message']({sessionID,agent:'recon',messageID:id},output);return output;};
@@ -339,6 +340,18 @@ describe('Recon append-only context wiring (design §4)',()=>{
    expect(changed.output.startsWith('native result\n[CTF investigation context]\n')).toBe(true);expect(changed.output).toContain('A-v2');
    expect(calls.filter(c=>c.operation==='context.prepare').map(c=>[c.input.placement,c.input.visibleVersion,c.input.callID])).toEqual([['chat.message',undefined,undefined],['tool.execute.after','A-v1','c1'],['tool.execute.after','A-v1','c2']]);
    const resumed=await message(h,'A','u2');expect(contextParts(resumed)).toHaveLength(0);
+  }finally{mocked.mockRestore();}
+ });
+
+ it('appends a same-version supplement block (one-shot skill_references) but still drops plain same-version text',async()=>{
+  const {supplements,mocked}=harness();
+  try{
+   const h=await hooks();
+   await message(h,'A','u1');
+   const plain=await after(h,'A','c1');expect(plain.output).toBe('native result');
+   supplements.add('A');
+   const supplement=await after(h,'A','c2');
+   expect(supplement.output.startsWith('native result\n[CTF investigation context]\n')).toBe(true);expect(supplement.output).toContain('skill_references');expect(supplement.output).toContain('A-v1');
   }finally{mocked.mockRestore();}
  });
 

@@ -145,8 +145,9 @@ export function createCtfAgentHooks(options: CTFPluginOptions): Hooks {
   /** Projection failure propagates (fail closed); the same version is never appended twice to one session. */
   const appendContext=async(sessionID:string,delivery:Omit<Delivery,'version'>):Promise<string|undefined>=>{
     if(!contextEnabled)return;
-    const projection=await control(sessionID,'context.prepare',{...delivery,visibleVersion:visibleContext.get(sessionID)}) as {text?:string;version?:string;unchanged?:boolean};
-    if(!projection.text||!projection.version||projection.unchanged||visibleContext.get(sessionID)===projection.version)return;
+    const projection=await control(sessionID,'context.prepare',{...delivery,visibleVersion:visibleContext.get(sessionID)}) as {text?:string;version?:string;unchanged?:boolean;supplement?:boolean};
+    // `supplement`: a one-shot block (not part of the version) riding on the visible version; the same-version guard must not drop it.
+    if(!projection.text||!projection.version||projection.unchanged||visibleContext.get(sessionID)===projection.version&&projection.supplement!==true)return;
     visibleContext.set(sessionID,projection.version);
     pendingContext.set(sessionID,[...pendingContext.get(sessionID)??[],{version:projection.version,...delivery}]);
     return projection.text;

@@ -42,13 +42,14 @@ describe('context run settings', () => {
     return loadReleaseProfile(path);
   };
   it('defaults to summary with the workbook on and accepts explicit values', async () => {
-    expect(effectiveContext((await profile()).context)).toEqual({index: 'summary', workbook: true, methodIndex: true, priorSkills: true});
-    expect(effectiveContext((await profile({index: 'full', workbook: false})).context)).toEqual({index: 'full', workbook: false, methodIndex: true, priorSkills: true});
-    expect(effectiveContext((await profile({workbook: false, methodIndex: false, priorSkills: false})).context)).toEqual({index: 'summary', workbook: false, methodIndex: false, priorSkills: false});
-    expect(effectiveContext((await profile({methodIndex: false})).context)).toEqual({index: 'summary', workbook: true, methodIndex: false, priorSkills: true});
+    expect(effectiveContext((await profile()).context)).toEqual({index: 'summary', workbook: true, methodIndex: true, priorSkills: true, skillReferences: true});
+    expect(effectiveContext((await profile({index: 'full', workbook: false})).context)).toEqual({index: 'full', workbook: false, methodIndex: true, priorSkills: true, skillReferences: true});
+    expect(effectiveContext((await profile({workbook: false, methodIndex: false, priorSkills: false})).context)).toEqual({index: 'summary', workbook: false, methodIndex: false, priorSkills: false, skillReferences: true});
+    expect(effectiveContext((await profile({methodIndex: false})).context)).toEqual({index: 'summary', workbook: true, methodIndex: false, priorSkills: true, skillReferences: true});
+    expect(effectiveContext((await profile({skillReferences: false})).context)).toEqual({index: 'summary', workbook: true, methodIndex: true, priorSkills: true, skillReferences: false});
   });
   it('rejects unknown keys and values', async () => {
-    for (const bad of [{index: 'none'}, {workbook: 'yes'}, {methodIndex: 'yes'}, {priorSkills: 1}, {index: 'full', extra: 1}, []])
+    for (const bad of [{index: 'none'}, {workbook: 'yes'}, {methodIndex: 'yes'}, {priorSkills: 1}, {skillReferences: 'yes'}, {index: 'full', extra: 1}, []])
       await expect(profile(bad)).rejects.toThrow('invalid context settings');
   });
 });

@@ -18,7 +18,7 @@ import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, type CallbackBackend } from './callback-tools.js';
 import { effectiveContext, effectiveDeployment, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
-import { loadInstalledSkills, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload } from './method-index.js';
+import { assembleSkillReferences, loadInstalledSkills, loadSkillReferenceFiles, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferencesBlock } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { checkReachable } from './run-prep.js';
 
@@ -686,6 +686,10 @@ export class ControlService {
   private readonly sessionSkillLoads = new Map<string, { sessionID: string; challengeId: string; role: Role; skills: string[]; order: number }>();
   private skillLoadOrder = 0;
   private readonly presentedSessions = new Set<string>();
+  /** Reference bodies of loaded Skills: read once per run from the fixed copy under skillRoot, never re-read. */
+  private readonly skillReferenceCache = new Map<string, Promise<SkillReferenceFile[]>>();
+  /** Per session: Skills whose reference block was already delivered (cleared on compaction so the next projection resends). */
+  private readonly skillReferencesDelivered = new Map<string, Set<string>>();
   private getInstalledSkills(): Promise<InstalledSkill[]> {
     if (!this.installedSkillsPromise) {
       this.installedSkillsPromise = loadInstalledSkills(this.options.skillRoot).catch(error => {
@@ -703,13 +707,42 @@ export class ControlService {
     const existing = this.sessionSkillLoads.get(binding.sessionID);
     if (!existing) {
       this.sessionSkillLoads.set(binding.sessionID, { sessionID: binding.sessionID, challengeId: binding.challengeId, role: binding.role, skills: [name], order: ++this.skillLoadOrder });
-      return;
-    }
-    if (!existing.skills.includes(name)) {
+    } else if (!existing.skills.includes(name)) {
       existing.skills.push(name);
       existing.order = ++this.skillLoadOrder;
     }
+    if (this.contextSettings().skillReferences) void this.skillReferenceFiles(name);
   }
+  /** Loads (once) the reference bodies of an installed Skill; unknown names yield nothing and are never cached or read from disk. */
+  private async skillReferenceFiles(name: string): Promise<SkillReferenceFile[]> {
+    const cached = this.skillReferenceCache.get(name);
+    if (cached) return cached;
+    const skill = (await this.getInstalledSkills().catch(() => [] as InstalledSkill[])).find(s => s.name === name);
+    if (!skill) return [];
+    const raced = this.skillReferenceCache.get(name);
+    if (raced) return raced;
+    const loading = loadSkillReferenceFiles(this.options.skillRoot, skill).catch(() => [] as SkillReferenceFile[]);
+    this.skillReferenceCache.set(name, loading);
+    return loading;
+  }
+  /**
+   * One-shot `skill_references` block for the next projection of a session: loaded Skills not yet delivered, whole files in alphabetical
+   * order up to the cap. Marks them delivered when taken. Deliberately outside every version digest (presence must not flip dedup).
+   */
+  private async takeSkillReferences(binding: Binding): Promise<{ block: SkillReferencesBlock; count: number; bytes: number } | undefined> {
+    if (!this.contextSettings().skillReferences || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
+    const delivered = this.skillReferencesDelivered.get(binding.sessionID) ?? new Set<string>();
+    const queued = (this.sessionSkillLoads.get(binding.sessionID)?.skills ?? []).filter(n => !delivered.has(n));
+    if (!queued.length) return undefined;
+    const loaded = await Promise.all(queued.map(async name => ({ name, files: await this.skillReferenceFiles(name) })));
+    const groups = loaded.filter(g => !delivered.has(g.name));
+    if (!groups.length) return undefined;
+    this.skillReferencesDelivered.set(binding.sessionID, delivered);
+    for (const g of groups) delivered.add(g.name);
+    return assembleSkillReferences(groups);
+  }
+  /** Compaction replaced the visible history: forget what was delivered so the next projection carries the block again. */
+  private resetSkillReferences(sessionID: string): void { this.skillReferencesDelivered.delete(sessionID); }
   private resolvePriorSkills(binding: Binding, installed: readonly InstalledSkill[]): PriorSkillsPayload | undefined {
     if (!this.contextSettings().priorSkills || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
     const byName = new Map(installed.map(s => [s.name, s]));
@@ -765,19 +798,26 @@ export class ControlService {
     const placement=body.placement;
     const isInitialFull=!visible&&placement!=='compacting'&&!this.presentedSessions.has(binding.sessionID);
     const priorSkills=isInitialFull&&binding.role==='reference'?this.resolvePriorSkills(binding,installed):undefined;
-    if(methodIndex.length===0&&!priorSkills){this.projectionFailures.delete(binding.sessionID);return {};}
+    if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
+    const skillRefs=placement==='compacting'?undefined:await this.takeSkillReferences(binding);
+    if(methodIndex.length===0&&!priorSkills&&!skillRefs){this.projectionFailures.delete(binding.sessionID);return {};}
     const version=digest({role:binding.role,method_index:methodIndex});
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     this.projectionFailures.delete(binding.sessionID);
-    if(placement!=='compacting'&&visible===version)return {version,unchanged:true};
-    const payload={mode:'full',version,...(methodIndex.length?{method_index:methodIndex}:{}),...(priorSkills?{prior_skills:priorSkills}:{})};
+    if(placement!=='compacting'&&visible===version&&!skillRefs)return {version,unchanged:true};
+    // Same version with a pending one-shot block: send only the block (the visible projection is otherwise current).
+    const supplement=placement!=='compacting'&&visible===version&&!!skillRefs;
+    const payload=supplement
+      ?{mode:'delta',version,base_version:visible,skill_references:skillRefs!.block}
+      :{mode:'full',version,...(methodIndex.length?{method_index:methodIndex}:{}),...(priorSkills?{prior_skills:priorSkills}:{}),...(skillRefs?{skill_references:skillRefs.block}:{})};
     const text='[CTF investigation context]\n'+JSON.stringify(payload);
-    const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId??null,version,mode:'full',placement,
+    const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId??null,version,mode:payload.mode,placement,
       method_index_count:methodIndex.length,...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
+      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes}}:{}),
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
     else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
-    return {text,version};
+    return {text,version,...(supplement?{supplement:true}:{})};
   }
   private contextSettings(){return effectiveContext(this.options.context);}
   private async prepareContext(binding:Binding,body:Record<string,unknown>) {
@@ -803,6 +843,8 @@ export class ControlService {
     const isMethodRole=binding.role==='recon'||binding.role==='domain-solver';
     const installed=isMethodRole&&(settings.methodIndex||settings.priorSkills)?await this.getInstalledSkills():[];
     const methodIndex=isMethodRole&&settings.methodIndex?installed.map(s=>s.line):[];
+    if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
+    const skillRefs=isMethodRole&&placement!=='compacting'?await this.takeSkillReferences(binding):undefined;
     const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(binding,challenge,state.publications)):null;
     // Retrieval signals change with every observation; they go to the audit, not into the model-visible text.
     const experience={status:signals.query?'searched':'no_signals',source_limits:{statement_chars:8000,material_names:16,decision_rows:8,tool_rows:4},lessons,reference_only:true};
@@ -819,7 +861,8 @@ export class ControlService {
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     ControlService.remember(this.contextBases,binding.sessionID,version,{entries,state:stateHashes,publications:publicationHashes,experience:experienceHash,workbook:wbBase,summary:summaryHash},16);
     this.projectionFailures.delete(binding.sessionID);
-    if(placement!=='compacting'&&visible===version)return {version,unchanged:true};
+    // A pending one-shot skill_references block is never part of the version; it rides on the next projection even when the version is unchanged.
+    if(placement!=='compacting'&&visible===version&&!skillRefs)return {version,unchanged:true};
     // Append-only: a visible base yields only what changed since it; otherwise (first, compaction, restart) the full projection.
     const base=placement==='compacting'||!visible?undefined:this.contextBases.get(binding.sessionID)?.get(visible);
     const isInitialFull=!base&&!visible&&placement!=='compacting'&&!this.presentedSessions.has(binding.sessionID);
@@ -842,17 +885,19 @@ export class ControlService {
         :{mode:'full',version,current_question,
           index:{entries:view.index,coverage:view.coverage},recent:view.recent,state,...workbookPart(),experience,interpretation:view.interpretation,
           guidance:FULL_INDEX_GUIDANCE,...methodFields});
+    if(skillRefs)payload.skill_references=skillRefs.block;
     const text='[CTF investigation context]\n'+JSON.stringify(payload);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId,version,
       ...(base?{base_version:visible}:{}),mode:payload.mode,placement,record_ids:summaryMode?[]:payload.index.entries.map((e:any)=>e.id),recent_ids:base?[]:view.recent.map(s=>s.id),coverage:summaryMode?{total:view.all.length}:payload.index.coverage,
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8'),experience_refs:lessons.map(l=>`lesson:${l.id}@${l.version}`),retrieval:{query:signals.query??null,signals:signals.signals},
       ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
+      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes}}:{}),
       ...(workbook?{workbook:{hash:workbookHash,sent:!base?'full':base.workbook?.hash!==workbookHash?'entries':false,included_ids:workbook.included_ids,omitted_ids:workbook.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),chars:workbook.chars}}:{}),
       index_mode:settings.index,repeat_ids:summaryMode?[...repeats.map(r=>r.id),...recentRepeats.keys()]:[]};
     // Native compaction consumes the hook context immediately; other placements are presented with the next admitted request.
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
     else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
-    return {text,version};
+    return {text,version,...(visible===version&&skillRefs?{supplement:true}:{})};
   }
   private readonly handoffExports=new Map<number,Promise<unknown>>();
   private freezeHandoff(binding:Binding,note:any,scope:ProcessScope) {
