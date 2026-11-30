@@ -582,6 +582,33 @@ describe('dual-profile HTTP scope, virtual hosts, TLS, quotas, and reachability 
 });
 
 describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cleanup)', () => {
+  // progress.read carries only the host callback configuration so Coordinator and Critic can tell
+  // "unconfigured/prohibited" from "available but no channel/event this run"; no dynamic counts.
+  it('exposes callback configuration availability through the real progress.read entry for Coordinator and Critic', async () => {
+    const cases = [
+      [{ policy: 'disabled' }, { status: 'unconfigured', returnPath: 'not_applicable', backend: null }],
+      [{ policy: 'prohibited' }, { status: 'prohibited', returnPath: 'not_applicable', backend: null }],
+      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'verified' }, { status: 'available', returnPath: 'verified', backend: 'local-listener' }],
+      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' }, { status: 'available', returnPath: 'unknown', backend: 'local-listener' }]
+    ] as const;
+    for (const [callback, expected] of cases) {
+      const { bindChild, exec } = await createControlFixture({
+        challenges: [{ id: 'web' }],
+        deployment: { mode: 'local-docker', callback }
+      });
+      await bindChild('critic', 'recovery-critic');
+      for (const reader of ['root', 'critic']) {
+        const digest = await exec(reader, 'progress.read', { limit: 5 }) as Record<string, unknown>;
+        expect(digest.schema).toBe('progress-digest/v1');
+        expect(digest.callback).toEqual(expected);
+        expect(Object.keys(digest.callback as object).sort()).toEqual(['backend', 'returnPath', 'status']);
+        expect(digest).not.toHaveProperty('totalEvents');
+        expect(digest).not.toHaveProperty('activeChannels');
+      }
+      await expect(exec('critic', 'challenge.list')).rejects.toThrow('tool not permitted');
+    }
+  });
+
   it('degrades explicitly when disabled or prohibited while preserving http.request', async () => {
     const srv = await listenHttp((_q, r) => r.end('ok'));
     for (const [policy, expectedStatus, code] of [

@@ -1,6 +1,6 @@
 # design v1 本地三題練習批次與人工進度帳本
 
-**狀態（2026-11-29）：進度帳本已落地並通過無模型驗證，仍有效；§3.6 終態證據已實作。mfw、throwback 已在多次真實 run 經 exact judge 核對，seizurecipher 仍未核實。固定三題批框架未採用，題集與驗收由 [B §7](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序) 的 7 題基線及資格檢查承接，本三題框架不設正式成功率門檻。**
+**狀態（2026-11-30）：進度帳本與 §3.6 終態證據已落地並通過無模型驗證；§4.2 `progress.read` 補齊 `callback` 配置可用性已實作並通過無模型驗收（`dual-mode-callback.test.ts` 經真實入口覆蓋四種配置狀態）。** mfw、throwback 已在多次真實 run 經 exact judge 核對，seizurecipher 仍未核實；固定三題批框架未採用，題集與驗收由 [B §7](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序) 的 7 題基線承接。
 
 **說明：** [CTF Agent 核心設計 v1](2026-10-22-ctf-agent-design-v1.md) 第 1.6 節與第 2 節 H 的詳細 design 子文件；本地三題練習批次及進度記錄的細節以本文為準。本文已按使用者決定收斂：本批只做記錄與人工復盤，不建立正式成功率門檻；不新增獨立 judge，只使用既有 Recovery Critic 判斷是否停滯、重複無效路線或應換路。本文只定義設計，不構成真實模型調用、Docker 啟動、commit 或 push 授權。
 
@@ -164,6 +164,17 @@ Coordinator 與 Recovery Critic 可用受管的 `progress.read` 取得有界、�
 分類依據是 [stopReview](../../gates/tool-image-rust-run-20261121/summary.json) 的 seq 1613、1748、1135，seq 1122 為 `environment` 反例，而 [Recovery Critic 角色檔](../../../product/opencode/agents/recovery-critic.md) 因產品檔需用戶審閱而維持舊六類，模型是否選用新值尚未驗證。
 
 宿主填入來源角色、時間、session 與 run，不接受自填身份。Recovery Critic 寫入的是判斷；Coordinator 寫入的是最終決策，兩者在報告中不得混成同一層事實。
+
+#### `progress.read` 的 `callback` 配置可用性（2026-11-30 定稿，已實作並通過無模型驗收）
+
+**問題與依據。** `EspressoCoffee` r10 中，Recovery Critic 於 seq 992 呼叫 `progress.read`（`progress-digest/v1`），seq 999 自述「進度摘要未見被動回呼通道」；同時宿主 `callbacks.json` 為 `available／verified`、0 通道、0 事件（[逐題分析 EspressoCoffee 節](../analysis/2026-11-26-ctf-challenge-analyses.md#espressocoffeealibabactf-2025-webjava-反序列化)）。核對實作：`callbacks.availability()` 目前只附於 Intake 的 `challenge.list`，未出現在 `progress.read` 回應，使 Critic 無法從所讀摘要區分「宿主未配置／禁止回連」「配置可用但本輪尚未建立通道」「通道已建立但尚未收到事件」三個事實。
+
+**決定（最小落點與口徑）：**
+
+- **位置**：只在 `control-service.ts` 的 `progress.read` 宿主組合回應層併入 `callback: this.callbacks.availability()`（與既有即時 `completion`、`budget` 同層）。`progressDigest()` 保持純帳本函數，不改其輸入簽名；不把該欄位複製進 `workbook`、Coordinator 視圖或工作角色的 `contextState`（避免無直接證據的介面擴散與投影版本抖動）。
+- **欄位**：只輸出有權威配置來源的 `{ status, returnPath, backend? }`（與 `callbacks.availability()` 同型：`unconfigured`、`prohibited`、`available` 搭配 `verified`／`unknown`）。**不輸出** `totalEvents`（relay 計數與宿主記錄僅在 `poll`／`close` 同步，易誤導時效）或裸 `activeChannels`（無法區分「從未建立」與「已全數關閉」）。
+- **時點邊界**：屬 `progress.read` 呼叫當下的宿主即時配置查詢；不支援離線追溯重建歷史某個 `seq` 當下的快照（同 run 內配置固定，實際無變動）。
+- **無模型驗收**：經真實 `progress.read` 工具入口（非單測純 `progressDigest`）以合成配置覆蓋 `unconfigured`、`prohibited`、`available + verified`、`available + unknown` 四種狀態，驗證回傳僅含約定配置欄位、不含未約定動態計數；同時確認既有 Intake `challenge.list` 精確斷言與 Critic 唯讀契約測試全過。驗收目標限定為「讀者能區分配置可用與本輪通道／事件狀態」，不宣稱會改變特定 run 的收束決策。
 
 ## 5. 結果分層與記錄邊界
 
