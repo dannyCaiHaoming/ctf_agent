@@ -18,7 +18,7 @@ import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, type CallbackBackend } from './callback-tools.js';
 import { effectiveContext, effectiveDeployment, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
-import { assembleSkillReferences, loadInstalledSkills, loadSkillReferenceFiles, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferencesBlock } from './method-index.js';
+import { assembleSkillReferences, loadInstalledSkills, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { checkReachable } from './run-prep.js';
 
@@ -232,7 +232,7 @@ export class ControlService {
   readonly startedAt = Date.now();
   private tail: Promise<unknown> = Promise.resolve();
   private stopping?: Promise<void>;
-  private readonly pending = new Map<string, Map<Role, { callID: string; challengeId?: string; childID?: string; background?: boolean; version?: string }>>();
+  private readonly pending = new Map<string, Map<Role, { callID: string; challengeId?: string; childID?: string; background?: boolean; version?: string; dispatchText?: string }>>();
   private readonly versions = new Map<string, string>();
   private readonly declarations = new Map<string, Map<Role, string>>();
   private readonly syncCalls = new Map<string,SyncCall>();
@@ -688,8 +688,21 @@ export class ControlService {
   private readonly presentedSessions = new Set<string>();
   /** Reference bodies of loaded Skills: read once per run from the fixed copy under skillRoot, never re-read. */
   private readonly skillReferenceCache = new Map<string, Promise<SkillReferenceFile[]>>();
-  /** Per session: Skills whose reference block was already delivered (cleared on compaction so the next projection resends). */
-  private readonly skillReferencesDelivered = new Map<string, Set<string>>();
+  /** Per session and Skill: reference files already delivered and the last dispatch text sequence considered (cleared on compaction so the next projection resends). */
+  private readonly skillReferencesDelivered = new Map<string, Map<string, { files: Set<string>; seq: number }>>();
+  /** Per child session: the dispatch texts (description and prompt of the creating task call and of every resume) that may name reference files. Bounded; never shared across sessions. */
+  private readonly dispatchTexts = new Map<string, Array<{ seq: number; text: string }>>();
+  private dispatchSeq = 0;
+  private static dispatchText(args: Record<string, unknown>): string {
+    return [args.description, args.prompt].filter((v): v is string => typeof v === 'string').join('\n').slice(0, 16_000);
+  }
+  private recordDispatchText(childID: string, text: string | undefined): void {
+    if (!text) return;
+    const texts = this.dispatchTexts.get(childID) ?? [];
+    texts.push({ seq: ++this.dispatchSeq, text });
+    if (texts.length > 64) texts.splice(0, texts.length - 64);
+    this.dispatchTexts.set(childID, texts);
+  }
   private getInstalledSkills(): Promise<InstalledSkill[]> {
     if (!this.installedSkillsPromise) {
       this.installedSkillsPromise = loadInstalledSkills(this.options.skillRoot).catch(error => {
@@ -726,22 +739,44 @@ export class ControlService {
     return loading;
   }
   /**
-   * One-shot `skill_references` block for the next projection of a session: loaded Skills not yet delivered, whole files in alphabetical
-   * order up to the cap. Marks them delivered when taken. Deliberately outside every version digest (presence must not flip dedup).
+   * One-shot `skill_references` block for the next projection of a session, only for Skills this session has loaded. Per Skill:
+   * a reference file closed-set named by a dispatch text of this session is delivered whole (up to the cap) and the rest only listed;
+   * without any naming the first delivery is the alphabetical whole-file prefix. A later naming of a file not yet delivered
+   * (including one that fell into `remaining`) supplements exactly that file once. Marks delivered files when taken. Deliberately
+   * outside every version digest (presence must not flip dedup).
    */
-  private async takeSkillReferences(binding: Binding): Promise<{ block: SkillReferencesBlock; count: number; bytes: number } | undefined> {
+  private async takeSkillReferences(binding: Binding): Promise<AssembledSkillReferences | undefined> {
     if (!this.contextSettings().skillReferences || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
-    const delivered = this.skillReferencesDelivered.get(binding.sessionID) ?? new Set<string>();
-    const queued = (this.sessionSkillLoads.get(binding.sessionID)?.skills ?? []).filter(n => !delivered.has(n));
-    if (!queued.length) return undefined;
-    const loaded = await Promise.all(queued.map(async name => ({ name, files: await this.skillReferenceFiles(name) })));
-    const groups = loaded.filter(g => !delivered.has(g.name));
+    const loadedSkills = this.sessionSkillLoads.get(binding.sessionID)?.skills ?? [];
+    if (!loadedSkills.length) return undefined;
+    const loaded = await Promise.all(loadedSkills.map(async name => ({ name, files: await this.skillReferenceFiles(name) })));
+    const state = this.skillReferencesDelivered.get(binding.sessionID) ?? new Map<string, { files: Set<string>; seq: number }>();
+    const texts = this.dispatchTexts.get(binding.sessionID) ?? [];
+    const lastSeq = texts.at(-1)?.seq ?? 0;
+    const groups: SkillReferenceGroup[] = [];
+    for (const { name, files } of loaded) {
+      const done = state.get(name);
+      // First delivery (or after compaction) reads every dispatch text of the session; a later one only texts newer than the last take,
+      // so a file that fell into `remaining` is sent again only when a new dispatch names it.
+      const text = texts.filter(t => !done || t.seq > done.seq).map(t => t.text).join('\n');
+      const named = matchDispatchReferenceNames(text, files.map(f => f.file.replace(/\.md$/, ''))).map(b => files.find(f => f.file === `${b}.md`)!);
+      if (done) done.seq = lastSeq;
+      if (!done) {
+        state.set(name, { files: new Set<string>(), seq: lastSeq });
+        if (named.length) groups.push({ name, files: named, listed: files.filter(f => !named.includes(f)), targeted: true });
+        else groups.push({ name, files });
+      } else {
+        const fresh = named.filter(f => !done.files.has(f.file));
+        if (fresh.length) groups.push({ name, files: fresh, targeted: true });
+      }
+    }
     if (!groups.length) return undefined;
-    this.skillReferencesDelivered.set(binding.sessionID, delivered);
-    for (const g of groups) delivered.add(g.name);
-    return assembleSkillReferences(groups);
+    this.skillReferencesDelivered.set(binding.sessionID, state);
+    const assembled = assembleSkillReferences(groups);
+    for (const d of assembled?.delivered ?? []) state.get(d.name)!.files.add(d.file);
+    return assembled;
   }
-  /** Compaction replaced the visible history: forget what was delivered so the next projection carries the block again. */
+  /** Compaction replaced the visible history: forget what was delivered so the next projection carries the block again (dispatch namings are kept). */
   private resetSkillReferences(sessionID: string): void { this.skillReferencesDelivered.delete(sessionID); }
   private resolvePriorSkills(binding: Binding, installed: readonly InstalledSkill[]): PriorSkillsPayload | undefined {
     if (!this.contextSettings().priorSkills || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
@@ -813,7 +848,7 @@ export class ControlService {
     const text='[CTF investigation context]\n'+JSON.stringify(payload);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId??null,version,mode:payload.mode,placement,
       method_index_count:methodIndex.length,...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
-      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes}}:{}),
+      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`)}}:{}),
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
     else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
@@ -891,7 +926,7 @@ export class ControlService {
       ...(base?{base_version:visible}:{}),mode:payload.mode,placement,record_ids:summaryMode?[]:payload.index.entries.map((e:any)=>e.id),recent_ids:base?[]:view.recent.map(s=>s.id),coverage:summaryMode?{total:view.all.length}:payload.index.coverage,
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8'),experience_refs:lessons.map(l=>`lesson:${l.id}@${l.version}`),retrieval:{query:signals.query??null,signals:signals.signals},
       ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
-      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes}}:{}),
+      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`)}}:{}),
       ...(workbook?{workbook:{hash:workbookHash,sent:!base?'full':base.workbook?.hash!==workbookHash?'entries':false,included_ids:workbook.included_ids,omitted_ids:workbook.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),chars:workbook.chars}}:{}),
       index_mode:settings.index,repeat_ids:summaryMode?[...repeats.map(r=>r.id),...recentRepeats.keys()]:[]};
     // Native compaction consumes the hook context immediately; other placements are presented with the next admitted request.
@@ -1201,6 +1236,8 @@ export class ControlService {
     if (binding.challengeId) binding.workDir = this.roots(binding).workDir;
     this.bindings.set(sessionID, binding);
     this.dispatched.set(sessionID, { parent: info.parentID, role: info.agent, background: waiting.background === true });
+    this.dispatchTexts.delete(sessionID);
+    this.recordDispatchText(sessionID, waiting.dispatchText);
     const execution = [...this.executions.values()].find(e => e.parent === info.parentID && e.callID === waiting.callID);
     if (execution && (execution.state === 'starting' || execution.state === 'running')) { execution.childID = sessionID; execution.state = 'running'; } // A settled execution is never revived by a late bind.
     this.record(sessionID, 'bind', true, undefined, { role: binding.role, via: 'dispatch', sdkParentID: info.parentID, sdkAgent: info.agent, callID: waiting.callID, challengeId: waiting.challengeId, sdkMs });
@@ -1928,6 +1965,7 @@ export class ControlService {
       const declared = this.declarations.get(binding.sessionID)?.get(role);
       if (declared !== undefined && declared !== child.challengeId) throw new ControlDenied('dispatch', 'declared challenge differs from resumed session');
       this.declarations.get(binding.sessionID)?.delete(role);
+      this.recordDispatchText(child.sessionID, ControlService.dispatchText(args));
       this.record(binding.sessionID, 'dispatch.resume', true, undefined, { role, taskId, challengeId: child.challengeId, declarationConsumed: declared !== undefined });
       return;
     }
@@ -1936,7 +1974,7 @@ export class ControlService {
     const challengeId = this.declarations.get(binding.sessionID)?.get(role);
     if (CHALLENGE_ROLES.includes(role) && challengeId === undefined) throw new ControlDenied('dispatch', 'no challenge declared for role', 'call ctf_challenge_assign to declare this role\'s challenge first, then dispatch');
     if(role==='verifier'&&args.background!==true)throw new ControlDenied('verification execution');
-    byRole.set(role, { callID, challengeId, background: args.background === true,version:this.versions.get(binding.sessionID+'/'+role) });
+    byRole.set(role, { callID, challengeId, background: args.background === true,version:this.versions.get(binding.sessionID+'/'+role),dispatchText:ControlService.dispatchText(args) });
     this.declarations.get(binding.sessionID)?.delete(role);
     this.record(binding.sessionID, 'dispatch.register', true, undefined, { role, callID, challengeId, argsFingerprint: fingerprintJson(args) });
     this.pending.set(binding.sessionID, byRole);

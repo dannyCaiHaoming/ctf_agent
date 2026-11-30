@@ -138,10 +138,47 @@ export async function loadSkillReferenceFiles(skillRoot: string, skill: Pick<Ins
 }
 
 /**
+ * Strict closed-set match of a dispatch text against the reference basenames of installed Skills: `<base>` or `<base>.md`, not part of a
+ * longer name (neighbours must not be `[A-Za-z0-9_-]`). No scoring, synonyms or disk access; unknown names are ignored. Returns the
+ * matched basenames de-duplicated in order of first appearance in the text.
+ */
+export function matchDispatchReferenceNames(text: string, refNames: readonly string[]): string[] {
+  if (!text) return [];
+  const hits: Array<{ name: string; at: number }> = [];
+  for (const name of new Set(refNames)) {
+    if (!name) continue;
+    const re = new RegExp(`(?<![A-Za-z0-9_-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\.md)?(?![A-Za-z0-9_-])`);
+    const at = re.exec(text)?.index;
+    if (at !== undefined) hits.push({ name, at });
+  }
+  return hits.sort((a, b) => a.at - b.at || a.name.localeCompare(b.name)).map(h => h.name);
+}
+
+export interface SkillReferenceGroup {
+  name: string;
+  /** Files to deliver, in delivery order (whole files, until the cap). */
+  files: readonly SkillReferenceFile[];
+  /** Files only listed in `remaining` (never delivered by this block), e.g. the unnamed rest of a targeted Skill. */
+  listed?: readonly SkillReferenceFile[];
+  /** True when `files` were chosen by a dispatch naming rather than the alphabetical fallback. */
+  targeted?: boolean;
+}
+
+export interface AssembledSkillReferences {
+  block: SkillReferencesBlock;
+  count: number;
+  bytes: number;
+  /** Whether any group was chosen by a dispatch naming. */
+  targeted: boolean;
+  /** Files actually carried in the block (`{name, file}`), for delivery tracking and audit. */
+  delivered: Array<{ name: string; file: string }>;
+}
+
+/**
  * Assembles one bounded block from per-Skill file lists (already in delivery order): whole files only, in order, until the next
  * whole file would exceed the cap; everything after that point is listed (not truncated) so the `read` path stays the fallback.
  */
-export function assembleSkillReferences(groups: ReadonlyArray<{ name: string; files: readonly SkillReferenceFile[] }>, maxBytes = SKILL_REFERENCES_MAX_BYTES): { block: SkillReferencesBlock; count: number; bytes: number } | undefined {
+export function assembleSkillReferences(groups: readonly SkillReferenceGroup[], maxBytes = SKILL_REFERENCES_MAX_BYTES): AssembledSkillReferences | undefined {
   const files: SkillReferencesBlock['files'] = [];
   const remaining: string[] = [];
   let bytes = 0, full = false;
@@ -155,7 +192,13 @@ export function assembleSkillReferences(groups: ReadonlyArray<{ name: string; fi
         remaining.push(`${group.name}/${f.file}`);
       }
     }
+    for (const f of group.listed ?? []) remaining.push(`${group.name}/${f.file}`);
   }
   if (files.length === 0 && remaining.length === 0) return undefined;
-  return { block: { files, ...(remaining.length ? { remaining: `remaining: ${remaining.join(', ')}` } : {}) }, count: files.length, bytes };
+  return {
+    block: { files, ...(remaining.length ? { remaining: `remaining: ${remaining.join(', ')}` } : {}) },
+    count: files.length, bytes,
+    targeted: groups.some(g => g.targeted === true),
+    delivered: files.map(f => ({ name: f.name, file: f.file }))
+  };
 }
