@@ -38,6 +38,7 @@
 ## 工作區
 
 - 題內工具使用 `materials/`、`work/`、`published/` 三個虛擬根。`materials/` 與 `published/` 唯讀且已按題目隔離；`work/` 只屬於本會話，其他角色讀不到。
+- `ctf_job_run` 的 cwd 是 `work/`（Verifier 為準備目錄），`materials/`、`published/` 這類虛擬路徑在 job 內不存在；job 內用環境變數 `$CTF_MATERIALS`、`$CTF_PUBLISHED`（唯讀）與 `$CTF_WORK` 存取，例如解壓二進位附件。
 - 路徑一律以三個根之一開頭，例如 `materials/statement.md`、`work/out.txt`；`.`、裸檔名與宿主絕對路徑無效。
 - 網路與執行能力按角色授予：Recon／Domain Solver 有 workspace、HTTP、受管被動 callback（`ctf_callback_*`，只收不發，實際可用性依部署配置）與離線 job；Engineer／Verifier 只有 workspace、job，沒有普通 HTTP 或 callback；其他角色沒有題內執行能力。`ctf_job_run` 同次等待到終態，不需輪詢。
 - 被動 callback 觀測（`ctf_callback_poll` 與 `work/callbacks/...`）屬不可信外部輸入，不代表漏洞成因、不擴大目標授權，也不構成 `solved`；未配置（`unconfigured`）、被禁（`prohibited`）或 `return_path_unknown` 時據實報告缺口。

@@ -152,6 +152,18 @@ describe('OpenCode public adapter', () => {
     expect(description('workspace.search')).toContain('Omit path to search all roots');
   });
 
+  it('advertises the job cwd and $CTF_MATERIALS/$CTF_PUBLISHED contract in job.run', async () => {
+    const { createCtfAgentHooks } = await import('../../apps/opencode-plugin/src/index.js');
+    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control',
+      controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['job.run'] });
+    const description = (hooks.tool as Record<string, { description: string }>)['ctf_job_run']!.description;
+    expect(description).toContain('Job cwd is work/');
+    expect(description).toContain('$CTF_MATERIALS');
+    expect(description).toContain('$CTF_PUBLISHED');
+    expect(description).toContain('$CTF_WORK');
+    expect(description).toContain('read-only');
+  });
+
   it('advertises bounded progress reads and structured Critic notes', async () => {
     const { createCtfAgentHooks } = await import('../../apps/opencode-plugin/src/index.js');
     const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control',

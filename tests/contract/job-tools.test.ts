@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  JOB_OUTPUT_LIMIT, JOB_PAGE_BYTES, JobManager, JobRefused, type JobBinding
+  JOB_OUTPUT_LIMIT, JOB_PAGE_BYTES, JobManager, JobRefused, ToolContainers, type JobBinding
 } from '../../apps/launcher/src/job-tools.js';
 
 // Criteria are G-V5 in docs/superpowers/plans/2026-10-23-g-solver-verification.md section 2.
@@ -101,6 +101,60 @@ describe('job.run terminal excerpts', () => {
         stderr: { stream: 'stderr', offset: 0, encoding: 'utf8', data: 'partial err', capturedLength: 11, previewOmitted: false, truncated: false, nextCursor: null }
       });
     } finally { await manager.cancelAll(); }
+  });
+});
+
+describe('job.run materials/published contract', () => {
+  const text = async (manager: JobManager, b: JobBinding, job: string) => (await readAll(manager, b, job, 'stdout')).bytes.toString('utf8');
+
+  it('exposes CTF_WORK, CTF_MATERIALS and CTF_PUBLISHED in local mode with work as cwd', async () => {
+    const manager = new JobManager({ jobsRoot });
+    const b = binding('s-contract-local');
+    writeFileSync(join(b.materialsDir, 'attachment.bin'), Buffer.from([0, 1, 2, 255]));
+    const started = await manager.run(b, {
+      argv: ['sh', '-c', 'pwd -P; test ! -e materials && echo no-virtual-root; printf %s "$CTF_WORK|$CTF_MATERIALS|$CTF_PUBLISHED"; wc -c < "$CTF_MATERIALS/attachment.bin"'], wait_ms: 5000
+    });
+    expect(started.state).toBe('exited');
+    const out = await text(manager, b, started.job);
+    expect(out).toContain('no-virtual-root');
+    expect(out).toContain(`${b.workDir}|${b.materialsDir}|${b.publishedDir}`);
+    expect(out.split('\n')[0]).toBe(statRealpath(b.workDir));
+    expect(out).toMatch(/\b4\s*$/);
+  });
+
+  it('passes the same variables to docker exec and mounts materials and published read-only', async () => {
+    const base = mkdtempSync(join(root, 'docker-contract-'));
+    const fake = join(base, 'docker');
+    // Records every argv line; `run` prints a name, `exec` prints its own argv for the job output.
+    writeFileSync(fake, `#!/bin/sh\necho "$*" >> "${base}/calls"\ncase "$1" in exec) case "$*" in *"kill -"*) exit 1 ;; esac; printf "%s" "$*" ;; esac\nexit 0\n`, { mode: 0o755 });
+    const b = binding('s-contract-docker');
+    const containers = new ToolContainers({ image: 'img', prefix: 'ctf-contract', docker: fake });
+    const manager = new JobManager({ jobsRoot, containers });
+    const started = await manager.run(b, { argv: ['true'], wait_ms: 5000 });
+    await manager.waitSettled(b, started.job);
+    const calls = readFileSync(join(base, 'calls'), 'utf8').split('\n');
+    const run = calls.find(c => c.startsWith('run '))!;
+    expect(run).toContain(`-v ${b.workDir}:${b.workDir} `);
+    expect(run).toContain(`-v ${b.materialsDir}:${b.materialsDir}:ro`);
+    expect(run).toContain(`-v ${b.publishedDir}:${b.publishedDir}:ro`);
+    const exec = (await text(manager, b, started.job));
+    expect(exec).toContain(`-w ${b.workDir} `);
+    expect(exec).toContain(`CTF_WORK=${b.workDir}`);
+    expect(exec).toContain(`CTF_MATERIALS=${b.materialsDir}`);
+    expect(exec).toContain(`CTF_PUBLISHED=${b.publishedDir}`);
+  });
+
+  it('uses the preparation directory as cwd and CTF_WORK when the binding is redirected', async () => {
+    const manager = new JobManager({ jobsRoot });
+    const b = binding('s-contract-prep');
+    const prepared = join(b.workDir, 'prep-1');
+    mkdirSync(prepared, { recursive: true });
+    const started = await manager.run({ ...b, workDir: prepared }, {
+      argv: ['sh', '-c', 'pwd -P; printf %s "$CTF_WORK|$CTF_MATERIALS"'], wait_ms: 5000
+    });
+    const out = await text(manager, b, started.job);
+    expect(out.split('\n')[0]).toBe(statRealpath(prepared));
+    expect(out).toContain(`${prepared}|${b.materialsDir}`);
   });
 });
 
@@ -321,3 +375,7 @@ describe('G-V5 managed jobs', () => {
     }
   });
 });
+
+function statRealpath(path: string): string {
+  return realpathSync(path);
+}
