@@ -1,6 +1,6 @@
 # 未測即否定：修復方案（2026-11-29）
 
-**狀態（2026-11-29）：A／B 已實作，行為驗證批次（8 run）完成：a 觸發條件不成立、緩做維持；assumed 前提 1/38、被推翻後未回寫；B 變體低頻使用（1 例生效）。** 殘餘缺口＝回寫、answered 過度概括、全 tested 但機制模型錯，屬後續候選未實作。觸發證據[逐題分析·跨題共同失敗模式](../analysis/2026-11-26-ctf-challenge-analyses.md#跨題共同失敗模式2026-11-28-補)。
+**狀態（2026-11-30）：A／B 已實作，行為驗證另加 r9（EspressoCoffee）樣本：assumed→Critic→掃描→answered 首次完整走通閉環，同時再添一例「全 tested 但機制模型錯」。** 殘餘缺口（回寫、answered 過度概括、機制模型錯）仍未實作。觸發證據[逐題分析·跨題共同失敗模式](../analysis/2026-11-26-ctf-challenge-analyses.md#跨題共同失敗模式2026-11-28-補)。
 
 ## 1. 問題的精確形狀
 
@@ -106,6 +106,7 @@
 | run | 條件 | 結果 | 能說明什麼 |
 | --- | --- | --- | --- |
 | r8（EspressoCoffee，2026-11-29） | `aa4e70f6` 首跑；30 分鐘／3M | 未解，15.1 分主動收束；2 次 `refuted` 寫入（1 次前提敘述超 80 字元被拒、改寫後通過）；最終 1 條 `refuted` 帶 1 個 `tested` 前提與 evidence ref；全 run 0 條 `assumed` 前提；否定結論主要走 `dropped`／收束 note | 受閘出口零摩擦；主指標無樣本；未設閘出口承接了否定結論 |
+| r9（EspressoCoffee，2026-11-30） | `38b91a98`（送達機制上線後）；30 分鐘／3M | 未解，22.7 分主動收束；6 條 `refuted` 全帶前提（`tested` 12／`assumed` 1）；Q97 的 `assumed` 前提經 Critic 標記（19.7 分）→ 全覆蓋掃描 → Q141 `answered`（22.4 分），**assumed→Critic→掃描→answered 閉環首次完整走通**；3 條 `dropped` 均承載已測結論或誠實範圍收束，r8 的 dropped 移位未重現 | 閉環行為生效，但不檢驗前提來源——`assumed` 前提由 doc comment 契約模型推導，掃描在同一模型內作答，否定與官方路線正交；殘餘形態 (3)「全 tested 但機制模型錯」第二實例（詳見[逐題分析 EspressoCoffee 節](../analysis/2026-11-26-ctf-challenge-analyses.md#espressocoffeealibabactf-2025-webjava-反序列化)） |
 
 - 主指標：未解 run 中，`refuted` 條目帶 `assumed` 前提的比例，以及這些前提在停止時是否已轉為 `tested`。不看成敗，看前提有沒有被測。
 - 護欄：`refuted` 條目總數不異常下降（繞過偵測）；`tested` 的 evidence ref 在複核抽樣中確實支持該前提。
@@ -146,4 +147,4 @@
 **驗證後的殘餘缺口（2026-11-29 批次新增，均屬後續候選、未實作）。** 三種形態是前提結構攔不下的：
 1. **回寫缺口**——assumed 前提被同 run 實測推翻後，沒有條目 supersede 舊否定（ac5a1bc0 r3：假設 234 與 facts 360 並存至停止），工作簿留下自相矛盾的現行狀態，且沒有角色消費它。
 2. **answered 過度概括**——把已測寫成已排除（ezoj r3 id 1022）；B 變體讓 Critic 在停止前看見並糾正過一次，但 `answered` 出口本身無結構約束，是當前否定結論最大的未設閘載體。
-3. **全 tested 但機制模型錯**——ac5a1bc0 r4 的否定由 5 條 tested 前提支撐（抽樣皆支持），結論卻與同批 3 個解出 run 的成功路線衝突；前提層正確、機制層錯誤的否定，宿主無法用結構攔截（題目層裁決屬實驗模式）。
+3. **全 tested 但機制模型錯**——ac5a1bc0 r4 的否定由 5 條 tested 前提支撐（抽樣皆支持），結論卻與同批 3 個解出 run 的成功路線衝突；前提層正確、機制層錯誤的否定，宿主無法用結構攔截（題目層裁決屬實驗模式）。**第二實例（r9，2026-11-30）**：EspressoCoffee frame 路線的 `assumed` 前提經閉環掃描轉為 `tested`（§4 r9 行），但掃描驗證的是「doc comment 契約模型」本身的問題，與官方兩幀路線正交；閉環把錯誤前提測成「已測」，詳見[逐題分析 EspressoCoffee 節](../analysis/2026-11-26-ctf-challenge-analyses.md#espressocoffeealibabactf-2025-webjava-反序列化)。
