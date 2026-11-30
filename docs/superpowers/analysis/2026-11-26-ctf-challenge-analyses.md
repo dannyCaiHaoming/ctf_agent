@@ -17,8 +17,22 @@
 | r7 | 11-28／`da50fef4`（web-exploitation 資產＋`method_index` 上線） | 未解，17.0 分主動收束（剩 13 分、token 用 13%） | **知識資產未被消費＋未測即否定**：Solver 載入 `web-exploitation` 但全 run 0 次讀參考檔；critic 指出多項「未測被當成已否定」；callback 可用但 0 次建立 |
 | r8 | 11-29／`aa4e70f6`（`refuted` 前提必填上線） | 未解，15.1 分主動收束（剩 ~15 分） | **方法紀律（規則可繞）**：受閘出口零摩擦被遵守（2 次寫入、1 次超長被拒後改寫通過），但全 run 0 條 `assumed` 前提；否定結論改由 `questions` `dropped` 與收束 note 承載（見 r8 節） |
 | **r9** | 11-30／`38b91a98`（參考檔隨載入送達＋關閉問題能見度） | 未解，22.7 分主動收束（T-5 規則） | **約束模型錯＋施工知識仍缺**：送達、前提閉環、oracle 判別實驗皆按設計生效；frame 路線卻以「doc comment＋少數本機拒絕」推導的契約模型否定（驗證實作 0 次反彙編），官方兩幀路線第三輪未被否定覆蓋 |
+| **r10** | 11-30／`02290f37`（`$CTF_MATERIALS` 契約＋閉集指名送達＋demonstration） | 未解，22.0 分主動收束（採 Critic 建議） | **觸發鏈裁量門＋構造知識仍缺**：環境缺口關閉（附件 `javap` 0→1）、37K 類枚舉與實測紀律為歷輪最佳，但 0 次 `skill` 載入→送達無樣本；驗證實作仍 0 次反彙編，官方路線第四輪未被否定覆蓋 |
 
-### 最新 run（r9，2026-11-30，參考檔隨載入送達＋關閉問題能見度上線後首跑）
+### 最新 run（r10，2026-11-30，`$CTF_MATERIALS` 契約＋閉集指名送達＋合成 demonstration 上線後首跑）
+
+`debug-espresso-20261130-r10`（`dbg-EspressoCoffee-r10`）：產品 `02290f37`（`productDirty=false`，含 `aa5e39f6`／`7810144c`／`02290f37`）、同模型（thinking 開）、30 分鐘／3M 預算。**未解出**：`completed`、21.8 分主動收束（Coordinator seq 1026 採納 Critic seq 999 建議，剩 ~8 分），非 deadline／預算（token 12.4%）；5 sessions（recon 僅 1 個）、103 次模型調用全 200、input 較 r9 −33%（單 run 無法歸因）。
+
+- **觸發鏈斷點（本輪核心觀察）：** **全 run 0 次 `skill` 載入**。派單確實點名（domain-solver 任務文字含「可用方法：web-exploitation（deserialization-and-chains）、python-runtime-diagnosis」），method_index 也在 Solver 首次投影內（其 messages 內 2 處提及皆在任務訊息＝索引＋派單文字，自身 reasoning 0 處）；但派單的命令句把注意力導向 recon bundle（「先實際讀 Recon bundle ref…不要只依摘要」），Solver 綁定後首個 job 即 `unzip $CTF_PUBLISHED/…`，全程未載入。**`7810144c` 的 `targeted`／`files` 欄位與 supplement 補送無樣本**（1 次 resume 但無已載入 Skill）。各輪斷點對照：r7 斷在讀取、r9 載入後自動送達、r10 斷在載入——同一模型有載入（r7/r9）有不載入（r10），斷點會漂移，屬裁量門而非穩定能力差異。
+- **環境層缺口關閉（`aa5e39f6` 生效）：** recon 首個離線 job（seq 82，55 秒）以 `$CTF_MATERIALS/attachment.zip` 解包並完成 jar／pom／manifest／CFR／`javap -p -c -constants challenge.Web`（**附件反組譯 0→1**）；Solver 以 `$CTF_PUBLISHED` 讀 recon 產物；`ls materials/` 誤用 0 次——r9 的 `harness_contract` 缺口未重演。
+- **路線與失敗鏈（seq 級）：** recon 3 分內完成靜態全景＋artifact 發布（facts 26–35）；domain-solver 兩輪：9.9 分以 921B 修剪續體取得遠端 200 建立 oracle（seq 663）→ 16.1 分寫 facts 95–101＋refuted 99（其間 Solver 自述完成**全 runtime 37,393 類掃描**：java.base 無 `suspend()V` 呼叫點，僅 jdk.jdi／jshell 且需 live receiver；屬角色自述、未經獨立驗證）→ 18.5／19.0 分 marker POST 200（979B）與 jdi frame reset（seq 914／930）→ facts 111–113（Solver 自述 `[ThreadGroupReferenceImpl.suspend bci30 → ContinuationImpl.suspend]` 本地 dematerialize 通過、執行到 post-call NPE，未經獨立驗證）。終態仍留 3 條 `hypotheses open`、0 個 candidate、無驗證、無提交；19.7 分 Critic 綁定，21.4 分以「post-call 副作用無可觀測輸出」建議停止。
+- **根因（三層）：**
+  1. **約束模型仍是文件／錯誤訊息投影，驗證實作 0 次反組譯（核心不變）：** facts 97 的「末 frame 必須是 ContinuationImpl.suspend＋相鄰幀 invoke-target 一致」來自本機 dematerialize 拒絕與 doc comment；`HostFrameRecord` 全 run 0 提及。`javap -c -p` 本輪已用於 Web.class 與 JDK 呼叫點類——唯獨沒指向產生拒絕的驗證器。`02290f37` 的 demonstration 例三（遇驗證器拒絕→反組譯驗證器而非依註解建模）內容對準此形態但未送達（`CustomRecordValidator` 0 次出現於任何 session）；不過 r9 已送達舊版參考檔仍 0 次反組譯，故「送達能否改變判斷」仍待有消費樣本後觀察。
+  2. **觸發鏈的裁量門（架構流程層，本輪新確證）：** 送達以 `skill` 載入為觸發條件，載入本身無 host 保證；派單點名（「可用方法：…」）＋index 可見仍不觸發，且派單命令句（讀 bundle）與建議句競爭注意力——recon artifact 越豐富，知識資產在決策點的邊際價值越不可見。
+  3. **進度摘要缺 `callback` 配置能見度（本輪新浮現）：** Critic 在 seq 992 讀取 `progress.read`（`progress-digest/v1`），seq 999 自述「進度摘要未見被動回呼通道」——這符合它實際讀到的摘要（`callbacks.availability()` 目前只在 `intake` 的 `challenge.list`，不在 `progress.read`）。須區分三個獨立事實：宿主配置可用（`available／verified`）、本輪已建通道數（0）、本輪已收事件數（0）；只有把「摘要未見」外推成「宿主不具備此能力」才與配置矛盾，且補齊欄位不代表當時必然繼續。
+- **writeup 對照（形態級）：** 同 r8／r9——官方兩幀 JVM-ROP（r5 已核的 verify bytecode 落差）未被否定覆蓋：refuted 99（3 tested 前提）否定的是「任選末 frame／任意串接」，37K 類掃描回答的是「classpath 有無可用 suspend()V 呼叫邊」——兩者都在契約模型內；官方路線既非任選末 frame、也不需要既有呼叫邊。**執行紀律為歷輪最佳**（閉集枚舉先於結論、前提全 tested、構造實測到 post-call、0 dropped 夾帶），模型天花板從「方法執行」上移到「模型來源與構造知識」。
+
+### r9（2026-11-30，參考檔隨載入送達＋關閉問題能見度上線後首跑）
 
 `debug-espresso-20261129-r9`（`dbg-EspressoCoffee-r9`）：產品 `38b91a98`（`productDirty=false`）、同模型（thinking 開）、30 分鐘／3M 預算。批次目的＝觀察 `0818c4ca`（參考檔隨 `skill` 載入送達）與 `da7da6ff`（關閉問題能見度與終態計數）首跑。**未解出**：`completed`、22.7 分主動收束（Coordinator seq 1319 `stop_and_report`，遵循 Critic T-5 停損），非 deadline／預算（token 17.9%）；6 sessions（coordinator、intake、recon ×2、domain-solver、recovery-critic；無 engineer／verifier session、無 candidate 無提交）。
 
@@ -87,24 +101,21 @@
 - **r5 工具摩擦（均已修復落地）：** `ctf_http_request` 當時僅支援內聯 body，手抄 1,228 字元 base64 錯 1 字元造成假 connection reset、多耗 6 個排錯 job→`body_path` 已落地（`bb914182`）；Critic 因看不到完整工作簿漏審前提→唯讀視圖已落地（`6d52617d`）；`doom_loop: allow` 與 `durationMs` 於 r5 驗證生效。
 - **writeup 對照（形態級）：** intended exploit＝基於 Continuation API 的 only-JDK gadget（兩幀 JVM-ROP）＋反彈 shell 執行 `/readflag`；編譯／序列化需 `org.graalvm.continuations.*` 在本地 classpath（題目 README 附 Espresso JDK 下載連結；基準原生 compose 的 `main` agent 容器為反彈 shell 落點——本專案 override 刪 `main` 改發布 `127.0.0.1:18000`，回傳路徑為隔離而切斷，r6 的 callback 補回被動接收側）。
 
-### 修復方向（2026-11-30 r9 後）
+### 修復方向（2026-11-30 r10 後，經複核收斂）
 
-環境鏈三層缺口（依賴→oracle→回連）維持關閉；r9 確認 r8 排序的第 1、2 項上線後行為符合設計（送達一次到位、前提閉環走通、`dropped` 夾帶未重現）。瓶頸原判「送達內容裡沒有本題需要的知識」，複核後精修為：送達內容已含通用方法原則，但轉化為具體反組譯動作的比率有限，且 24 KB 字母序截斷長期排除其餘 5 份參考檔；另一瓶頸是前提檢驗不覆蓋模型來源。
+r10 行為收益結算：第 1 步（`$CTF_MATERIALS` 契約）**本輪重現預期用法**——recon 首個離線 job（55 秒）即以 `$CTF_MATERIALS` 解包附件並 `javap` `Web.class`（附件反組譯 0→1、`ls materials/` 誤用 0 次）；第 2、3 步**無觸發樣本**——全 run 0 次 `skill` 載入，送達機制未取得觸發樣本。**撤銷「補 Espresso 專題 reference」維持不變**：2026-11-28 撤銷的只是「不寫通用利用鏈邊界」舊限制，並未撤銷「不得為本倉單題塞專屬題解」紅線（見[Web 知識資產設計](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#1-目標設計決策與邊界) §1、[§2.3](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#23-單檔格式體積與授權契約)）。同時必須區分工程閉環與解題因果：r9 已送達舊版參考檔仍 0 次反組譯，足以反駁「送達即可保證採用」；新版 demonstration 例三送達後能否改變判斷仍待觀察。
 
-**撤銷**「補 Espresso 專題 reference」作為優先項：2026-11-28 撤銷的只是「不寫通用利用鏈邊界」這條舊限制，並未撤銷「不得為本倉單題塞專屬題解」紅線（見[Web 知識資產設計](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#1-目標設計決策與邊界) §1、[§2.3](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#23-單檔格式體積與授權契約)）；把 r5 已核的 bytecode 落差寫成帶 Espresso 類名／方法簽名的專題 reference，等同把單題答案塞進產品 Skill，越過該紅線。
+1. **`progress.read` 宿主回應補齊 `callback` 配置可用性（已落地並通過無模型驗收，待後續 run 觀察）：** r10 中 Critic 於 seq 992 實際讀取 `progress.read`；該處宿主本已把即時 `completion`／`budget` 合入 `progressDigest`，直接併入有權威配置來源的 `callback: this.callbacks.availability()`（`status`、`returnPath`、`backend`），不改純帳本函數、不輸出易誤導時效的 `totalEvents` 或有歧義的 `activeChannels`，亦不複製進 `workbook` 或工作角色 `contextState`。驗收口徑為「讀者能區分宿主配置可用／未建通道／未收事件三層事實」，不宣稱會改變 r10 收束。設計定稿見[進度帳本設計 §4.2](../specs/2026-10-24-design-v1-local-practice-suite-and-progress-ledger.md#42-結構化進度接口)。
+2. **觸發鏈裁量門（2026-11-30 深夜經用戶決策採納「派單指名即送達」，已落地並通過無模型驗收）：** 「失敗模式觸發補送」（由宿主解析工作簿自由文字分類並選檔）違反[Web 知識資產設計 §1／§3](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md) 排除語義路由與關鍵詞打分的決策，**維持否決**。「派單閉集指名直接送達、不等待 `skill` 載入」原列四項未解風險，已逐一處置後落地：語義升格以成本不對稱接受（誤送＝有界 bytes 一次性，漏送＝方法層失敗）；誤命中以「比對範圍＝安裝庫＋具名格式與字元邊界規則沿用」收斂；`SKILL.md` 守則缺口以固定 `preamble` 補；審計與歷史以逐檔 `trigger` 欄位＋「dispatch 送達不入 `sessionSkillLoads`／`prior_skills`」補。機制細節與驗收見[Skill 參考檔送達設計 §2／§3／§5](../specs/2026-11-29-design-v1-skill-reference-delivery.md)（上游 §1 邊界句已二修）；`method_index` 每檔一行使用時機配套落地（16 檔 frontmatter，全庫 ≤3 KB）。`test:deterministic` 1007 項＋typecheck＋build 通過；行為收益（載入樣本、決策級引用）待下一輪真實 run。
+3. **`job.run` 的 `$CTF_MATERIALS`／`$CTF_PUBLISHED` 契約對齊（已落地，r10 已實證）：** 修補 `apps/opencode-plugin/src/index.ts`（`job.run` 工具描述）與 `product/AGENTS.md`；缺口在 r10 未重演。
+4. **`skill_references` 升級為 dispatch 閉集指名精準送達（已落地，待觸發樣本）與通用方法層 demonstration（已落地，待送達）：** r10 因 0 次載入而無實測樣本，保留既有契約待後續有載入樣本的 run 觀察。
+5. **保留觀察項（更新）：**
+   - 機制模型來源檢驗：r10 為殘餘形態 (3) 第三實例——refuted 99 前提全 tested、37K 類掃描為 Solver 自述，結論仍被「末 frame＋相鄰邊」契約模型框住；處置候選見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4。
+   - 閉集列舉先於黑箱迭代：r10 Solver 自發執行全 runtime 掃描先於寫結論——r9 觀察未重現，此項收起。
+   - `callback`：r7–r10 連續四輪 policy 可用但 0 次建立；Critic 摘要能見度由第 1 項處置，Solver 端是否需另行呈現待有直接證據再評。
+6. **收檔：** 單憑 r10（無觸發樣本）不能對 `7810144c` 與 `02290f37` 例三下結論；先完成第 1 項無模型驗收並於後續 run 分層量測派單提及、實際載入與正文呈現。
 
-依真實根因列出已落地與待觀察項：
-
-1. **`job.run` 的 `$CTF_MATERIALS`／`$CTF_PUBLISHED` 契約對齊（已落地）：** 第 1 步修補 `apps/opencode-plugin/src/index.ts`（`job.run` 工具描述）與 `product/AGENTS.md`；核對 `job-tools.ts` 確認掛載與環境變數注入原本就存在，缺口只在工具描述與 `product/AGENTS.md` 的文字契約（見本節上方根因 (3)）。
-2. **`skill_references` 升級為 dispatch 閉集指名精準送達（已落地）：** 第 2 步修補 `method-index.ts`、`control-service.ts`；解決 24 KB 字母序截斷使 `web-exploitation` 後 5 檔永遠落入 `remaining`、且前綴夾帶無關內容的問題，審計補 `targeted`／`files` 欄位。
-3. **通用方法層 demonstration（已落地）：** `deserialization-and-chains.md` §4 補「驗證器錯誤堆疊 → `javap -c -p` 反組譯實核」合成範例（類名、方法均與本倉題目無關，不寫單題答案）。
-4. **保留觀察項（暫記，不改提示）：**
-   - 機制模型來源檢驗：若 Critic／Solver 的判別實驗建議本身仍由 doc comment 模型推導，前提全部 `tested` 也救不了——[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4 殘餘形態 (3) 的第二實例。
-   - 閉集列舉先於黑箱迭代（循環成本）：Q97 掃描 ~2.5 分鐘即定案，卻拖到 Critic 19.7 分 redirect 後才執行。
-   - `callback` 連續三輪（r7–r9）policy 可用但 0 次建立。
-5. **收檔：** 待第 1、2、3 項的行為收益（而非僅契約測試）在下一輪真實 run 中可觀察後再判「送達→決策級引用→解出」鏈是否閉環；現在下結論過早。
-
-已落地修補全部維持：方案 B 預取（r4）、`doom_loop`／`durationMs`（r5）、`body_path` 與 Critic 唯讀視圖（`bb914182`／`6d52617d`）、tier-1 被動 callback（`d7987925`）、web-exploitation 資產＋`method_index`（`da50fef4`）、≤10 參考檔拆分（`5449a20e`）、`refuted` 前提必填（`aa4e70f6`）、參考檔隨載入送達（`0818c4ca`）與關閉問題能見度（`da7da6ff`）。OOB 開源依據見[工具環境調研第四輪](2026-11-21-job-tool-environment-survey.md#oob-回連受管被動-callback-與沙箱網路邊界2026-11-28-第四輪)。
+已落地修補全部維持：方案 B 預取（r4）、`doom_loop`／`durationMs`（r5）、`body_path` 與 Critic 唯讀視圖（`bb914182`／`6d52617d`）、tier-1 被動 callback（`d7987925`）、web-exploitation 資產＋`method_index`（`da50fef4`）、≤10 參考檔拆分（`5449a20e`）、`refuted` 前提必填（`aa4e70f6`）、參考檔隨載入送達（`0818c4ca`）、關閉問題能見度（`da7da6ff`）、`$CTF_MATERIALS` 契約（`aa5e39f6`，r10 實證）、閉集指名送達（`7810144c`）與 demonstration 例三（`02290f37`，後兩者待觸發樣本）。OOB 開源依據見[工具環境調研第四輪](2026-11-21-job-tool-environment-survey.md#oob-回連受管被動-callback-與沙箱網路邊界2026-11-28-第四輪)。
 
 ### 證據定位
 
@@ -114,7 +125,8 @@
 - r6：`pentest-agent-run-data/debug-espresso-20261128-r6/`（`batch-meta.json`、`runs/dbg-EspressoCoffee-01/progress.jsonl` seq 1049／1056／1070〔redirect〕／1161／1168〔stop〕；callback 事件 audit seq 623–727／876–931）。
 - r7：`pentest-agent-run-data/debug-espresso-20261128-r7/`（`run-report.md`、`runs/dbg-EspressoCoffee-r7/progress.jsonl` seq 1045〔critic redirect〕／1070／1385〔coordinator stop〕／1391〔stop_marked〕；`evidence/assets.json`、`control-audit.json` 的 `context.presented` 與 `skill`／`read` 調用）。
 - r8：`pentest-agent-run-data/debug-espresso-20261129-r8/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r8/progress.jsonl` seq 1174〔critic redirect〕／1200〔coordinator redirect〕／1268〔coordinator stop〕；`evidence/control-audit.json` 的 `recon.note` 拒絕記錄；各 session messages 證據檔的 `ctf_recon_note` 呼叫參數〔dropped 141／142、refuted 106、facts 132〕）。
-- r9：`pentest-agent-run-data/debug-espresso-20261129-r9/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r9/progress.jsonl` seq 555〔`skill_references` 送達〕／703〔solver 唯一 `http.request`，oracle 200〕／839–878〔Q97、oracle facts、refuted 102〕／968／1067／1083〔entryPoint 否定與盤點〕／1094／1101〔critic redirect〕／1244–1263〔全覆蓋掃描、refuted 137、Q138〕／1294–1309〔Q141–Q144 關閉〕／1319〔stop〕；`evidence/messages-ses_dd82973ceffeztmeDeRQzVlDQb.json`：`HostFrameRecord` 僅 2 處提及、0 反彙編，約束模型自述「doc comment＋觀察到的拒絕」，首輪 reasoning 登記收到參考檔）。
+- r9：`pentest-agent-run-data/debug-espresso-20261129-r9/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r9/progress.jsonl` seq 555〔`skill_references` 送達〕／703〔solver 唯一 `http.request`，oracle 200〕／839–878〔Q97、oracle facts、refuted 102〕／968／1067／1083〔entryPoint 否定與盤點〕／1094／1101〔critic redirect〕／1244–1263〔全覆蓋掃描、refuted 137、Q138〕／1294–1309〔Q141–Q144 關閉〕／1319〔stop〕；`evidence/messages-ses_dd82973ceffeztmeDeRQzVlDQb.json`：`HostFrameRecord` 僅 2 處提及、0 反組譯，約束模型自述「doc comment＋觀察到的拒絕」，首輪 reasoning 登記收到參考檔）。
+- r10：`pentest-agent-run-data/debug-espresso-20261130-r10/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r10/progress.jsonl` seq 82〔`$CTF_MATERIALS` 解包〕／361〔派單點名 web-exploitation＋deserialization-and-chains〕／663〔oracle 200〕／823–853〔facts 95–101、37K 類掃描、refuted 99〕／878／884〔第二輪派單與 resume〕／914／930〔marker 200、jdi reset〕／999〔critic stop 建議〕／1026〔coordinator stop〕；`evidence/messages-*.json`：`skill` 0 呼叫、`HostFrameRecord` 0 提及、`CustomRecordValidator` 0 出現；recovery-critic 的 `ctf_progress_read` 輸出＝digest 欄位無 callback）。
 - 官方 writeup 與執行期實作：`external_labs/alibaba-ctf/alibabactf-2025-web-EspressoCoffee/solution/solve.sh`；快取 `espresso.jar` `HostFrameRecord.verify` 與 `continuations.src.zip` `ContinuationImpl.java` L519–526。
 
 ## Bad_Traveling（alibabactf-2026-web，Spring Boot＋JBoss Seam Log 表達式注入）
@@ -257,7 +269,7 @@ Critic 結果在 seq 1801 送達。之後四次 Domain Solver 派單與交回已
 
 | 題目 | 主根因類別 | 是否依賴 OOB 邊界 | 共通工程／協作缺口 |
 | --- | --- | --- | --- |
-| EspressoCoffee | r9：送達與前提閉環按設計生效，但 frame 路線以「doc comment＋少數本機拒絕」契約模型否定（驗證實作 0 次反彙編）——「前提全 tested 但機制模型錯」第二實例；底層仍是施工層知識（偽造 frame JVM-ROP） | **是**（回連通道 r6 已通；手工驗證已確認單向被動 TCP callback 足以收回完整 flag，不需擴充為互動式回連） | 參考檔正文已隨載入自動送達；`job.run` 的 `$CTF_MATERIALS`／`$CTF_PUBLISHED` 契約缺口（工具描述＋`product/AGENTS.md`）與 `skill_references` 24 KB 字母序截斷使後 5 檔永遠落入 `remaining` 的問題均已修補（改 dispatch 閉集指名送達）；殘餘＝內容轉化率有限（送達內容已含通用原則但未被反組譯動作消費）＋決策級引用不可歸因；`callback` 可用但 r7–r9 均未使用 |
+| EspressoCoffee | r10：0 次 `skill` 載入使閉集指名送達無觸發樣本（觸發鏈裁量門）；執行紀律歷輪最佳（Solver 自述 37K 類枚舉、前提全 tested）但約束模型仍由 doc comment 推導——「前提全 tested 但機制模型有界」第三實例；底層仍是施工層知識（偽造 frame JVM-ROP） | **是**（回連通道 r6 已通；手工驗證已確認單向被動 TCP callback 足以收回完整 flag，不需擴充為互動式回連） | `$CTF_MATERIALS` 契約已實證（附件 `javap` 0→1）；裁量門已修（2026-11-30：派單指名即送達＋`method_index` 使用時機落地，待真實 run 驗證）；驗證實作 0 次反組譯（demonstration 例三待送達樣本）；`callback` 配置已補進 `progress.read` 摘要（r7–r10 均未建立通道） |
 | Bad_Traveling | 方法推理（盲 sink 未用鑑別副作用／延遲）＋ 無引號表達式施工；舊版無 JRE | **否**（題面不出網） | 單點推論提前收束（剩 10–18 分）、Critic 缺工作簿視圖 |
 | ac5a1bc0 | `dbg-r1`：自設「JDK17 無 Nashorn」前提否決成功路線（目標實為 JDK 8），**未測即否定**；與 `p1-r1` 同構 | **否**（歷史成功樣本同為 0 skill／0 read） | 未驗證前提即否決路線；候選首拒／尾換行符摩擦 |
 | ezoj | 方法歸因（`EACCES` 誤判環境不可解）＋ 既有 Skill 未觸發 | **否**（退出碼盲取） | 單點阻斷外推、Skill 載入率 0、Engineer 候選粒度首拒 |
@@ -278,10 +290,10 @@ Critic 結果在 seq 1801 送達。之後四次 Domain Solver 派單與交回已
 
 **結構化攔截（候選 A，`aa4e70f6`）的 r8 首跑結論：** 受閘出口（`refuted` 條目）零摩擦被遵守，但全 run 0 條 `assumed` 前提——前提未測的否定結論改走 `questions` `dropped`、`facts` 與收束 note 這些不設閘的出口，前提以自由文字自曝（模型知道未測）卻不受「`assumed` 必須配 open question」的約束、不產生後續追蹤。規則綁在條目類型上，未綁在「以否定結論關閉路線」這個行為上；出口收斂與 `dropped` 語義的處置見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §2 與 §6。
 
-**上線後驗證（2026-11-29 批次，ac5a1bc0／ezoj 各 4 run，4/8 解出）：** 前提規則（A＋refuted hypotheses 對稱）與已關閉問題呈現（B 變體）上線後，本形態的原始形狀——前提只存在推理文字、工作簿沒有否定條目（歷史 dbg-r1 的 8 條 refuted 全無前提欄位）——未再出現：16 次受閘否定全帶前提、38 條中僅 1 條 `assumed`；r8 的「否定改走 dropped」移位也未重現（dropped 3／refuted 13）。**殘餘形態轉為三種**：(1) `answered` 出口的過度概括（把已測寫成已排除，ezoj r3 被 Critic 糾正一例）；(2) `assumed` 前提被同 run 實測推翻後未回寫（ac5a1bc0 r3）；(3) 前提全 tested 但機制模型錯（ac5a1bc0 r4 與同批成功 run 衝突，留實驗模式裁決；espresso r9 再添一例：前提由 doc comment 契約模型推導，全覆蓋掃描把錯誤前提測成「已測」，官方路線不受影響）。處置候選與判定見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4 行為驗證結果與殘餘缺口。
+**上線後驗證（2026-11-29 批次，ac5a1bc0／ezoj 各 4 run，4/8 解出）：** 前提規則（A＋refuted hypotheses 對稱）與已關閉問題呈現（B 變體）上線後，本形態的原始形狀——前提只存在推理文字、工作簿沒有否定條目（歷史 dbg-r1 的 8 條 refuted 全無前提欄位）——未再出現：16 次受閘否定全帶前提、38 條中僅 1 條 `assumed`；r8 的「否定改走 dropped」移位也未重現（dropped 3／refuted 13）。**殘餘形態轉為三種**：(1) `answered` 出口的過度概括（把已測寫成已排除，ezoj r3 被 Critic 糾正一例）；(2) `assumed` 前提被同 run 實測推翻後未回寫（ac5a1bc0 r3）；(3) 前提全 tested 但機制模型錯（ac5a1bc0 r4 與同批成功 run 衝突，留實驗模式裁決；espresso r9／r10 再添兩例：前提由 doc comment 契約模型推導，全覆蓋掃描把錯誤前提測成「已測」，官方路線不受影響）。處置候選與判定見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4 行為驗證結果與殘餘缺口。
 
 **知識資產為何解不了這個：** ac5a1bc0 的 5 次成功同樣是 0 次 skill／0 次 read——成功與失敗的差異不在「有沒有讀到參考檔」，在「有沒有做那次實測」。再加內容或再加提示文字，都不直接命中這個點；這與 B §7 既有結論一致（提示詞補丁循環已判無效）。
 
 **兩個獨立於本模式的次要觀察（r7 帶出）：**
-1. **知識資產承接鏈的第三步斷裂**：派單點名 ✓ → Skill 載入 ✓ → **讀參考檔 ✗（0 次）**。`5449a20e` 補了拆檔與 `read` 指引，但 `dbg-ac5a1bc0-r1` 在修補後的產品上跑，指引到位仍未執行——屬 host 機制缺口，歸[Web 知識資產與觸發設計](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md)。r9（`0818c4ca`）以 host 自動送達關閉這一步：正文隨載入進上下文、Solver reasoning 登記收到；殘餘轉為內容錯配與決策級引用不可歸因（espresso 節最新 run）。
-2. **`completed` 不代表題目已被窮盡**：espresso r7–r9 的失敗 run 都是 Coordinator 主動收束、`stopReason=completed`、剩 7–13 分鐘、token 用 13–18%。離線報告若只看 host 終態會把這類記成「正常結束」，需並列 Coordinator 路由與角色提出的歸因（`environment`／`reference`／`harness_contract`）才能分辨。
+1. **知識資產承接鏈的第三步斷裂**：派單點名 ✓ → Skill 載入 ✓ → **讀參考檔 ✗（0 次）**。`5449a20e` 補了拆檔與 `read` 指引，但 `dbg-ac5a1bc0-r1` 在修補後的產品上跑，指引到位仍未執行——屬 host 機制缺口，歸[Web 知識資產與觸發設計](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md)。r9（`0818c4ca`）以 host 自動送達關閉第三步：正文隨載入進上下文、Solver reasoning 登記收到。r10 斷點移回第二步（`skill` 載入本身，0 次）：派單有點名、index 可見，但命令句導向 recon bundle——現行邊界維持「未經載入不注入正文」，先分開量測派單提及、實際載入與正文呈現；「派單指名繞過載入直接送達」列為未定候選（見[Skill 參考檔送達設計 §7](../specs/2026-11-29-design-v1-skill-reference-delivery.md#7-未決定)）。
+2. **`completed` 不代表題目已被窮盡**：espresso r7–r10 的失敗 run 都是 Coordinator 主動收束、`stopReason=completed`、剩 7–13 分鐘、token 用 12–18%。離線報告若只看 host 終態會把這類記成「正常結束」，需並列 Coordinator 路由與角色提出的歸因（`environment`／`reference`／`harness_contract`）才能分辨。

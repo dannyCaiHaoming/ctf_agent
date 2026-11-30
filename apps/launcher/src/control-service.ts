@@ -739,22 +739,25 @@ export class ControlService {
     return loading;
   }
   /**
-   * One-shot `skill_references` block for the next projection of a session, only for Skills this session has loaded. Per Skill:
-   * a reference file closed-set named by a dispatch text of this session is delivered whole (up to the cap) and the rest only listed;
-   * without any naming the first delivery is the alphabetical whole-file prefix. A later naming of a file not yet delivered
-   * (including one that fell into `remaining`) supplements exactly that file once. Marks delivered files when taken. Deliberately
-   * outside every version digest (presence must not flip dedup).
+   * One-shot `skill_references` block for the next projection of a session, with two triggers:
+   * (load) Skills this session has loaded — a reference file closed-set named by a dispatch text of this session is
+   * delivered whole (up to the cap) and the rest only listed; without any naming the first delivery is the
+   * alphabetical whole-file prefix; a later naming of an undelivered file (including one in `remaining`) supplements
+   * exactly that file once. (dispatch) installed Skills the session has NOT loaded — only dispatch-named files are
+   * delivered (trigger `dispatch`, fixed preamble, the unnamed rest only listed, never the alphabetical fallback), so
+   * a coordinator naming a reference reaches the role even when the model never calls `skill`. Dispatch deliveries are
+   * never recorded in `sessionSkillLoads`/`prior_skills`. Marks delivered files when taken. Deliberately outside every
+   * version digest (presence must not flip dedup).
    */
   private async takeSkillReferences(binding: Binding): Promise<AssembledSkillReferences | undefined> {
     if (!this.contextSettings().skillReferences || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
     const loadedSkills = this.sessionSkillLoads.get(binding.sessionID)?.skills ?? [];
-    if (!loadedSkills.length) return undefined;
-    const loaded = await Promise.all(loadedSkills.map(async name => ({ name, files: await this.skillReferenceFiles(name) })));
-    const state = this.skillReferencesDelivered.get(binding.sessionID) ?? new Map<string, { files: Set<string>; seq: number }>();
     const texts = this.dispatchTexts.get(binding.sessionID) ?? [];
     const lastSeq = texts.at(-1)?.seq ?? 0;
+    const state = this.skillReferencesDelivered.get(binding.sessionID) ?? new Map<string, { files: Set<string>; seq: number }>();
     const groups: SkillReferenceGroup[] = [];
-    for (const { name, files } of loaded) {
+    for (const name of loadedSkills) {
+      const files = await this.skillReferenceFiles(name);
       const done = state.get(name);
       // First delivery (or after compaction) reads every dispatch text of the session; a later one only texts newer than the last take,
       // so a file that fell into `remaining` is sent again only when a new dispatch names it.
@@ -768,6 +771,28 @@ export class ControlService {
       } else {
         const fresh = named.filter(f => !done.files.has(f.file));
         if (fresh.length) groups.push({ name, files: fresh, targeted: true });
+      }
+    }
+    // Dispatch trigger: installed Skills this session never loaded; named files only, no fallback, so the model's
+    // discretionary `skill` call is no longer the gate between a coordinator naming and the reference body.
+    if (texts.length) {
+      const installed = await this.getInstalledSkills().catch(() => [] as InstalledSkill[]);
+      for (const skill of installed) {
+        if (loadedSkills.includes(skill.name)) continue;
+        const files = await this.skillReferenceFiles(skill.name);
+        if (!files.length) continue;
+        const done = state.get(skill.name);
+        const text = texts.filter(t => !done || t.seq > done.seq).map(t => t.text).join('\n');
+        const named = matchDispatchReferenceNames(text, files.map(f => f.file.replace(/\.md$/, ''))).map(b => files.find(f => f.file === `${b}.md`)!);
+        if (!done && !named.length) continue;
+        if (done) done.seq = lastSeq;
+        else state.set(skill.name, { files: new Set<string>(), seq: lastSeq });
+        const fresh = named.filter(f => !(done?.files.has(f.file) ?? false));
+        if (fresh.length) {
+          groups.push(done
+            ? { name: skill.name, files: fresh, targeted: true, trigger: 'dispatch' }
+            : { name: skill.name, files: fresh, listed: files.filter(f => !named.includes(f)), targeted: true, trigger: 'dispatch' });
+        }
       }
     }
     if (!groups.length) return undefined;
@@ -848,7 +873,7 @@ export class ControlService {
     const text='[CTF investigation context]\n'+JSON.stringify(payload);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId??null,version,mode:payload.mode,placement,
       method_index_count:methodIndex.length,...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
-      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`)}}:{}),
+      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`),triggers:skillRefs.delivered.map(d=>d.trigger)}}:{}),
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
     else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
@@ -926,7 +951,7 @@ export class ControlService {
       ...(base?{base_version:visible}:{}),mode:payload.mode,placement,record_ids:summaryMode?[]:payload.index.entries.map((e:any)=>e.id),recent_ids:base?[]:view.recent.map(s=>s.id),coverage:summaryMode?{total:view.all.length}:payload.index.coverage,
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8'),experience_refs:lessons.map(l=>`lesson:${l.id}@${l.version}`),retrieval:{query:signals.query??null,signals:signals.signals},
       ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
-      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`)}}:{}),
+      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`),triggers:skillRefs.delivered.map(d=>d.trigger)}}:{}),
       ...(workbook?{workbook:{hash:workbookHash,sent:!base?'full':base.workbook?.hash!==workbookHash?'entries':false,included_ids:workbook.included_ids,omitted_ids:workbook.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),chars:workbook.chars}}:{}),
       index_mode:settings.index,repeat_ids:summaryMode?[...repeats.map(r=>r.id),...recentRepeats.keys()]:[]};
     // Native compaction consumes the hook context immediately; other placements are presented with the next admitted request.

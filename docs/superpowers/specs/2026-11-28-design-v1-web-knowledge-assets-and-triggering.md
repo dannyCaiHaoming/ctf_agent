@@ -1,6 +1,6 @@
 # design v1 B 詳細 design：Web 解題知識資產與觸發機制
 
-**狀態（2026-11-28）：已落地並經 r7 實測修正。** `method_index` 觸發已在 `EspressoCoffee` r7 觀察到生效（點名並載入 2 次），同時發現 OpenCode 1.19.3 `<skill_files>` 10 檔抽樣截斷；已拆為 5 個 Skill（單 Skill ≤ 10 份參考檔）並補強 `read` 指引、通過無模型驗收，解題收益待實測；r8 顯示參考檔讀取仍為 0（承接鏈第三步未通，見 §6）。
+**狀態（2026-11-28）：已落地並經 r7 實測修正；2026-11-30 送達邊界二修與 `method_index` 使用時機同步落地。** `method_index` 觸發已在 `EspressoCoffee` r7 觀察到生效（點名並載入 2 次），同時發現 OpenCode 1.19.3 `<skill_files>` 10 檔抽樣截斷；已拆為 5 個 Skill（單 Skill ≤ 10 份參考檔）並補強 `read` 指引、通過無模型驗收，解題收益待實測；r8 顯示參考檔讀取仍為 0、r10 顯示 `skill` 載入本身為裁量門，子檔[Skill 參考檔隨載入送達](2026-11-29-design-v1-skill-reference-delivery.md)已升級為「派單指名即送達」並為 `method_index` 補每檔一行使用時機（見該檔 §2/§3，2026-11-30）。
 
 本文是 [B 通用解題方法與耗時優化](2026-10-26-design-v1-b-method-generalization-and-efficiency.md) 的詳細子文件，並對齊 [Skill 找得到、用得對](2026-10-24-design-v1-skill-discovery-and-use.md) §10–11 與 [A／B 資產設計](2026-10-22-design-v1-ab-product-assets.md)。Web 領域知識資產結構、高頻 CVE 組織、`method_index` 與 `prior_skills` 產品接線及離線驗收標準，均以本文為準。
 
@@ -13,12 +13,12 @@
 | 維度 | 定稿決定 | 否決的替代方案與理由 |
 | --- | --- | --- |
 | 入口切分（A1，r7 後細分為 5 Skill） | 保留 `web-session-diagnosis` 專做會話／源碼／響應診斷；將 `web-exploitation`（8 份技術族）與 `web-cve-playbook`（4 份高頻 Web CVE）拆為兩個入口以滿足 OpenCode 1.19.3 單 Skill ≤ 10 檔上限；另為 `recon-investigation` 補 `references/clue-map.md`。全產品共 5 個 Skill | A2（全塞進 `web-session-diagnosis`）：職責混雜；單一 12 檔 `web-exploitation`：r7 實證觸發 OpenCode `<skill_files>` 10 檔抽樣截斷，漏列 `deserialization-and-chains.md`；細拆 15+ 微 Skill：增加 frontmatter 與選錯成本 |
-| 觸發與承接（2b＋`prior_skills`） | 宿主從本 run 固定副本機械生成 `method_index`（每 Skill 一行摘要＋`references/` 檔名清單，全庫 ≤ 1.5 KB），於首輪與 compaction 後注入 `recon`、`domain-solver`、`reference`、`coordinator`；同題同角色新 session 首輪附加 `prior_skills` | 2a（不列 reference 檔名）：單句摘要看不出技術棧覆蓋。宿主按關鍵詞打分自動路由（VulnClaw 做法）：違反薄宿主與 [B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因) |
+| 觸發與承接（2b＋`prior_skills`） | 宿主從本 run 固定副本機械生成 `method_index`（每 Skill 一行摘要＋每參考檔一行使用時機〔各檔 frontmatter `description`，2026-11-30 起〕，全庫 ≤ 3 KB），於首輪與 compaction 後注入 `recon`、`domain-solver`、`reference`、`coordinator`；同題同角色新 session 首輪附加 `prior_skills` | 2a（不列 reference 檔名）：單句摘要看不出技術棧覆蓋。宿主按關鍵詞打分自動路由（VulnClaw 做法）：違反薄宿主與 [B §7.2](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#72-python-运行时阻断归因)；使用時機為作者預寫靜態內容、無條件注入，不屬宿主路由 |
 | 高頻 Web CVE 組織 | 按技術棧拆 4 份短檔（Java／JVM、JS／Node、Python／PHP、HTTP／Proxy／Auth），由 `web-exploitation/SKILL.md` 檔頭指紋路由表指路；選題限通用 CTF／Web 高頻來源 | 合併成單一大型 `cves.md`：單次讀取將大量無關技術棧灌入上下文。按本倉題目挑選 CVE：屬注題解，破壞泛化評估 |
 | 驗證路徑 | `method_index` 與 `prior_skills` 直接依本文實作進產品，以無模型契約測試＋離線靜態與路由檢查驗收；取消 [Skill §10](2026-10-24-design-v1-skill-discovery-and-use.md#10-常駐原則與跨-session-的方法承接) 先跑兩批合成模型對照的前置門檻，將真實模型預算留給整題配對 run | 先跑約 6M token 合成對照再決定是否進產品：合成短上下文與真實長任務差異大，成本效益低於直接實作加整題配對驗證 |
 | 內容分工與語言 | 2026-11-28 撤銷不寫利用鏈邊界（[B §7.1](2026-10-26-design-v1-b-method-generalization-and-efficiency.md#71-配对批次无候选复盘2026-11-17)）後，由開發側參考已核 MIT 來源直接撰寫完整技術族與 CVE reference（含原理、判別觀察、失敗→改法範例與核心利用原語，不堆大字典）；統一繁體中文，保留英文專有名詞、組件名、錯誤特徵字串與 CVE ID | 保留空白 payload 槽待人工填補：造成結構與範例斷層，無法直接驗收；直接複製上游大字典：稀釋注意力且含違規外部工具指示 |
 
-**不可逾越的邊界。** 運行時維持禁用公共搜尋、禁止 writeup 檢索、禁止安裝依賴與禁止使用外部公共回連服務（如 `webhook.site`、`interact.sh`）。不強制每題載入 Skill，不新增工具、角色、向量庫或獨立檢索服務；資產內容不得包含本倉 7 題或 `external_labs/` 的專屬路由、憑據或題解答案。「不向上下文注入 Skill 正文」已於 2026-11-29 修訂（見[Skill 參考檔隨載入送達](2026-11-29-design-v1-skill-reference-delivery.md) §3）：未經載入的 Skill 不注入；已載入 Skill 的參考檔以有界區塊隨投影送達。
+**不可逾越的邊界。** 運行時維持禁用公共搜尋、禁止 writeup 檢索、禁止安裝依賴與禁止使用外部公共回連服務（如 `webhook.site`、`interact.sh`）。不強制每題載入 Skill，不新增工具、角色、向量庫或獨立檢索服務；資產內容不得包含本倉 7 題或 `external_labs/` 的專屬路由、憑據或題解答案。「不向上下文注入 Skill 正文」已於 2026-11-29／11-30 兩度修訂（見[Skill 參考檔隨載入送達](2026-11-29-design-v1-skill-reference-delivery.md) §3）：**未被派單閉集指名且未經載入的 Skill 不注入正文；指名或已載入的參考檔以有界區塊隨投影送達**（宿主僅做閉集字串比對，語義選擇仍由 Coordinator 點名承擔）。
 
 ## 2. 產品資產佈局與內容契約
 

@@ -3,16 +3,25 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const INDEX_HEAD_CHARS = 72;
-export const METHOD_INDEX_MAX_BYTES = 1536;
+/** One `method_index` per installed library: skill line plus per-reference usage notes. */
+export const METHOD_INDEX_MAX_BYTES = 3072;
 /** OpenCode 1.19.3 native `skill` samples `<skill_files>` at 10 entries; keep every Skill at or below this cap. */
 export const MAX_SKILL_REFERENCES = 10;
 export const PRIOR_SKILL_NOTE = '上一輪同題同角色曾載入；是否重新載入由你判斷。';
+/**
+ * Fixed preamble for blocks that carry dispatch-triggered (not load-triggered) files: the SKILL.md routing table and
+ * shared rules were never presented by a native `skill` load, so the body must not arrive bare.
+ */
+export const DISPATCH_DELIVERY_PREAMBLE =
+  '宿主送達的參考檔正文（由 skill 載入或派單閉集指名觸發）。所屬 Skill 的症狀路由表與共用執行守則在其 SKILL.md（可用 skill 載入或原生 read 讀取）；remaining 檔案照舊可經 read 讀取。';
 
 export interface InstalledSkill {
   name: string;
   description: string;
   sha256: string;
   references: string[];
+  /** Reference basename -> authored one-line usage note (from each `references/*.md` frontmatter `description`). */
+  referenceNotes: Record<string, string>;
   line: string;
 }
 
@@ -32,12 +41,14 @@ function parseFrontmatter(text: string): Record<string, string> | undefined {
   return fields;
 }
 
-/** Formats one compact `method_index` entry (first sentence capped, plus sorted reference basenames). */
-export function formatMethodIndexLine(name: string, description: string, references: readonly string[]): string {
+/** Formats one compact `method_index` entry (first sentence capped, plus per-reference usage notes, `; `-separated). */
+export function formatMethodIndexLine(name: string, description: string, references: readonly string[], notes?: Readonly<Record<string, string>>): string {
   const normalized = description.trim().replace(/\s+/g, ' ');
   const firstSentence = normalized.match(/^.*?(?:[。！？]|[.!?](?= |$)|$)/u)?.[0] ?? normalized;
   const head = Array.from(`${name} — ${firstSentence}`).slice(0, INDEX_HEAD_CHARS).join('');
-  return references.length > 0 ? `${head} [refs: ${references.join(', ')}]` : head;
+  if (references.length === 0) return head;
+  const refs = references.map(r => (notes?.[r] ? `${r} — ${notes[r]}` : r)).join('; ');
+  return `${head} [refs: ${refs}]`;
 }
 
 function isMissingOrNotDir(error: unknown): boolean {
@@ -76,12 +87,14 @@ export async function loadInstalledSkills(skillRoot: string): Promise<InstalledS
 
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     const references = await loadReferenceNames(join(skillDir, 'references'));
+    const referenceNotes = await loadReferenceNotes(join(skillDir, 'references'), references);
     skills.push({
       name: fields.name,
       description: fields.description,
       sha256,
       references,
-      line: formatMethodIndexLine(fields.name, fields.description, references)
+      referenceNotes,
+      line: formatMethodIndexLine(fields.name, fields.description, references, referenceNotes)
     });
   }
   return skills;
@@ -104,6 +117,21 @@ async function loadReferenceNames(refsDir: string): Promise<string[]> {
     .sort((a, b) => a.localeCompare(b));
 }
 
+/** Reads the authored one-line usage note (`description` frontmatter) of each reference; unreadable or missing notes are skipped. */
+async function loadReferenceNotes(refsDir: string, references: readonly string[]): Promise<Record<string, string>> {
+  const notes: Record<string, string> = {};
+  for (const base of references) {
+    try {
+      const fields = parseFrontmatter(await readFile(join(refsDir, `${base}.md`), 'utf8'));
+      const note = fields?.description?.trim();
+      if (note) notes[base] = note;
+    } catch {
+      // No note for this reference; the index falls back to the bare name.
+    }
+  }
+  return notes;
+}
+
 /** Upper bound (UTF-8 bytes of file bodies) of one `skill_references` block. */
 export const SKILL_REFERENCES_MAX_BYTES = 24 * 1024;
 
@@ -114,6 +142,8 @@ export interface SkillReferenceFile {
 }
 
 export interface SkillReferencesBlock {
+  /** Present only when the block carries dispatch-triggered files: the SKILL.md rules were never presented by a load. */
+  preamble?: string;
   files: Array<{ name: string; file: string; bytes: number; content: string }>;
   /** Read-path listing of whole files that did not fit the cap: `<skill>/<file>, ...`. */
   remaining?: string;
@@ -162,6 +192,8 @@ export interface SkillReferenceGroup {
   listed?: readonly SkillReferenceFile[];
   /** True when `files` were chosen by a dispatch naming rather than the alphabetical fallback. */
   targeted?: boolean;
+  /** `load` (default): the session loaded this Skill, so its native `skill` call already presented SKILL.md. `dispatch`: named-only delivery without a load. */
+  trigger?: 'load' | 'dispatch';
 }
 
 export interface AssembledSkillReferences {
@@ -170,13 +202,14 @@ export interface AssembledSkillReferences {
   bytes: number;
   /** Whether any group was chosen by a dispatch naming. */
   targeted: boolean;
-  /** Files actually carried in the block (`{name, file}`), for delivery tracking and audit. */
-  delivered: Array<{ name: string; file: string }>;
+  /** Files actually carried in the block, each with its trigger, for delivery tracking and audit. */
+  delivered: Array<{ name: string; file: string; trigger: 'load' | 'dispatch' }>;
 }
 
 /**
  * Assembles one bounded block from per-Skill file lists (already in delivery order): whole files only, in order, until the next
  * whole file would exceed the cap; everything after that point is listed (not truncated) so the `read` path stays the fallback.
+ * A block carrying any `dispatch`-triggered group gets the fixed preamble.
  */
 export function assembleSkillReferences(groups: readonly SkillReferenceGroup[], maxBytes = SKILL_REFERENCES_MAX_BYTES): AssembledSkillReferences | undefined {
   const files: SkillReferencesBlock['files'] = [];
@@ -195,10 +228,15 @@ export function assembleSkillReferences(groups: readonly SkillReferenceGroup[], 
     for (const f of group.listed ?? []) remaining.push(`${group.name}/${f.file}`);
   }
   if (files.length === 0 && remaining.length === 0) return undefined;
+  const byName = new Map(groups.map(g => [g.name, g.trigger ?? 'load'] as const));
   return {
-    block: { files, ...(remaining.length ? { remaining: `remaining: ${remaining.join(', ')}` } : {}) },
+    block: {
+      ...(groups.some(g => g.trigger === 'dispatch') ? { preamble: DISPATCH_DELIVERY_PREAMBLE } : {}),
+      files,
+      ...(remaining.length ? { remaining: `remaining: ${remaining.join(', ')}` } : {})
+    },
     count: files.length, bytes,
     targeted: groups.some(g => g.targeted === true),
-    delivered: files.map(f => ({ name: f.name, file: f.file }))
+    delivered: files.map(f => ({ name: f.name, file: f.file, trigger: byName.get(f.name) ?? 'load' }))
   };
 }
