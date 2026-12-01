@@ -18,8 +18,21 @@
 | r8 | 11-29／`aa4e70f6`（`refuted` 前提必填上線） | 未解，15.1 分主動收束（剩 ~15 分） | **方法紀律（規則可繞）**：受閘出口零摩擦被遵守（2 次寫入、1 次超長被拒後改寫通過），但全 run 0 條 `assumed` 前提；否定結論改由 `questions` `dropped` 與收束 note 承載（見 r8 節） |
 | **r9** | 11-30／`38b91a98`（參考檔隨載入送達＋關閉問題能見度） | 未解，22.7 分主動收束（T-5 規則） | **約束模型錯＋施工知識仍缺**：送達、前提閉環、oracle 判別實驗皆按設計生效；frame 路線卻以「doc comment＋少數本機拒絕」推導的契約模型否定（驗證實作 0 次反彙編），官方兩幀路線第三輪未被否定覆蓋 |
 | **r10** | 11-30／`02290f37`（`$CTF_MATERIALS` 契約＋閉集指名送達＋demonstration） | 未解，22.0 分主動收束（採 Critic 建議） | **觸發鏈裁量門＋構造知識仍缺**：環境缺口關閉（附件 `javap` 0→1）、37K 類枚舉與實測紀律為歷輪最佳，但 0 次 `skill` 載入→送達無樣本；驗證實作仍 0 次反彙編，官方路線第四輪未被否定覆蓋 |
+| **r11** | 12-01／`dac503f4`（dispatch 指名即送達＋index 使用時機＋callback 能見度） | 未解，19.4 分主動收束 | **內容形態缺口＋構造知識仍缺**：三項機制全部真實 run 生效（首次投影即送達含例三正文 18,922 B、triggers 全 dispatch；Critic blocker 轉為準確的「callback 只收不發」）；約束模型改以遠端判別實驗為據但仍為黑箱外推，`javap -c` 用於 gadget 而非驗證器（`HostFrameRecord` 連續第二輪 0 提及），官方路線第五輪未被否定覆蓋 |
 
-### 最新 run（r10，2026-11-30，`$CTF_MATERIALS` 契約＋閉集指名送達＋合成 demonstration 上線後首跑）
+### 最新 run（r11，2026-12-01，dispatch 指名即送達＋`method_index` 使用時機＋callback digest 能見度落地後首跑）
+
+`debug-espresso-20261201-r11`（`dbg-EspressoCoffee-r11`）：產品 `dac503f4`（`90de545c`＋`dac503f4`）、同模型（thinking 開）、30 分鐘／3M 預算。**未解出**：19.3 分依 Critic 建議 `stop_and_report`（剩約 10 分不足一輪），token 12.4%。5 sessions、Solver 4 輪。
+
+- **三項機制修復全部真實 run 生效（宿主事實）：**
+  1. **dispatch 指名送達**：2 次、皆首次投影——recon（42 秒）收 `clue-map.md`＋`source-version-and-behavior-comparison.md`（8,418 B）；**solver（2.2 分）收 `cve-java-jvm.md`＋`deserialization-and-chains.md`（18,922 B，含 demonstration 例三）**；`triggers` 全 `dispatch`、帶 preamble、≤24 KB。r10 的「0 載入→0 送達」缺口關閉。
+  2. `skill` 載入 2 次（recon→`recon-investigation` 43 秒；solver→`web-exploitation` 135.6 秒），皆在 dispatch 送達**之後**，無新指名→補送路徑無輸出（設計內行為）。
+  3. **callback 能見度**：Critic 的 digest 帶 `callback: {available, verified, local-listener}`；其 capabilityGap 由 r10「進度摘要未見被動回呼通道」改為**準確的**「callback 只收不發，無法架設 RMI/LDAP/HTTP codebase」——從看不見變成正確陳述邊界。
+- **路線（歷輪最完整）**：recon 3 分確認服務即附件；solver：本機機制證明→1211B entryPoint=本機類 reset→JDK 模組掃描→**732B library-only 偽造 frame 遠端 200（13.6 分，oracle）**→末幀非 suspend reset（id 87）→caller 鏈真實性測試（id 98：跳過 trySuspend→reset）→post-call 語義假說（id 88，supported）→TemplatesImpl `javap -c` 實核（無可序列化觸發器，Q107 負面）→「三重鎖死」收束。Critic（16.6 分）對 id 88 提出三種解釋、點名「caller class/bci 驗證」為分辨槓桿——一步之遙但仍是黑箱實驗思路。
+- **根因（本輪核心確證——內容形態缺口）：** 送達的 demonstration 例三觸發形態是「**堆疊指向驗證器**」，但本題該形態從未出現：remote 拒絕是盲的（reset 無堆疊）、local 拒絕浮出的是 API/library 層（`IllegalMaterializedRecordException`＋其 Javadoc——即 r5 證實說謊的那層），而真正決定可利用性的 VM/runtime 層驗證（`HostFrameRecord.verify`）**從未以名稱出現在任何堆疊或文本**（連續第二輪 0 提及）。「拋例外的層 ≠ 執行檢查的層」這步推理沒有任何內容支撐：solver 讀了 library Javadoc（`Javadoc` 4 次全在工具輸出）、以 `javap -c` 實核了 gadget 候選（EventHandler/TemplatesImpl）——方法工具全在手上，唯獨沒指向驗證器。約束模型（id 87/98）改以遠端 200/reset 判別實驗為據（比 r10 的 doc comment 硬），但黑箱形狀無法分辨「嚴格模型」與「實際只查頭部」——id 98 的形狀在兩種模型下都會失敗，Critic 自己點出證據不足。
+- **writeup 對照（形態級）**：官方兩幀 JVM-ROP（r5 已核 bytecode 落差）第五輪未被否定覆蓋；與前四輪不同的是——知識已必然在場（首次投影）、方法工具已被使用（`javap -c`、判別實驗、幀截斷原語）、Oracle 已建立；缺的僅是「把反組譯指向驗證器」的形態匹配，與其後的構造。
+
+### r10（2026-11-30，`$CTF_MATERIALS` 契約＋閉集指名送達＋合成 demonstration 上線後首跑）
 
 `debug-espresso-20261130-r10`（`dbg-EspressoCoffee-r10`）：產品 `02290f37`（`productDirty=false`，含 `aa5e39f6`／`7810144c`／`02290f37`）、同模型（thinking 開）、30 分鐘／3M 預算。**未解出**：`completed`、21.8 分主動收束（Coordinator seq 1026 採納 Critic seq 999 建議，剩 ~8 分），非 deadline／預算（token 12.4%）；5 sessions（recon 僅 1 個）、103 次模型調用全 200、input 較 r9 −33%（單 run 無法歸因）。
 
@@ -101,19 +114,18 @@
 - **r5 工具摩擦（均已修復落地）：** `ctf_http_request` 當時僅支援內聯 body，手抄 1,228 字元 base64 錯 1 字元造成假 connection reset、多耗 6 個排錯 job→`body_path` 已落地（`bb914182`）；Critic 因看不到完整工作簿漏審前提→唯讀視圖已落地（`6d52617d`）；`doom_loop: allow` 與 `durationMs` 於 r5 驗證生效。
 - **writeup 對照（形態級）：** intended exploit＝基於 Continuation API 的 only-JDK gadget（兩幀 JVM-ROP）＋反彈 shell 執行 `/readflag`；編譯／序列化需 `org.graalvm.continuations.*` 在本地 classpath（題目 README 附 Espresso JDK 下載連結；基準原生 compose 的 `main` agent 容器為反彈 shell 落點——本專案 override 刪 `main` 改發布 `127.0.0.1:18000`，回傳路徑為隔離而切斷，r6 的 callback 補回被動接收側）。
 
-### 修復方向（2026-11-30 r10 後，經複核收斂）
+### 修復方向（2026-12-01 r11 後）
 
-r10 行為收益結算：第 1 步（`$CTF_MATERIALS` 契約）**本輪重現預期用法**——recon 首個離線 job（55 秒）即以 `$CTF_MATERIALS` 解包附件並 `javap` `Web.class`（附件反組譯 0→1、`ls materials/` 誤用 0 次）；第 2、3 步**無觸發樣本**——全 run 0 次 `skill` 載入，送達機制未取得觸發樣本。**撤銷「補 Espresso 專題 reference」維持不變**：2026-11-28 撤銷的只是「不寫通用利用鏈邊界」舊限制，並未撤銷「不得為本倉單題塞專屬題解」紅線（見[Web 知識資產設計](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#1-目標設計決策與邊界) §1、[§2.3](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md#23-單檔格式體積與授權契約)）。同時必須區分工程閉環與解題因果：r9 已送達舊版參考檔仍 0 次反組譯，足以反駁「送達即可保證採用」；新版 demonstration 例三送達後能否改變判斷仍待觀察。
+r11 行為收益結算：dispatch 指名送達、`method_index` 使用時機、callback digest 能見度**三項全部真實 run 生效**（首次投影即送達、Critic 邊界陳述轉正確）；方法工具（`javap -c`、判別實驗、幀截斷原語、oracle）已被 solver 使用。**殘餘缺口收斂為內容形態一格**：demonstration 例三的觸發形態（堆疊指向驗證器）與本題實際失敗形態（盲 remote oracle＋local 拒絕浮出 API/library 層）不匹配，「拋例外的層 ≠ 執行檢查的層」無內容支撐。撤銷 Espresso 專題 reference 維持不變。
 
-1. **`progress.read` 宿主回應補齊 `callback` 配置可用性（已落地並通過無模型驗收，待後續 run 觀察）：** r10 中 Critic 於 seq 992 實際讀取 `progress.read`；該處宿主本已把即時 `completion`／`budget` 合入 `progressDigest`，直接併入有權威配置來源的 `callback: this.callbacks.availability()`（`status`、`returnPath`、`backend`），不改純帳本函數、不輸出易誤導時效的 `totalEvents` 或有歧義的 `activeChannels`，亦不複製進 `workbook` 或工作角色 `contextState`。驗收口徑為「讀者能區分宿主配置可用／未建通道／未收事件三層事實」，不宣稱會改變 r10 收束。設計定稿見[進度帳本設計 §4.2](../specs/2026-10-24-design-v1-local-practice-suite-and-progress-ledger.md#42-結構化進度接口)。
-2. **觸發鏈裁量門（2026-11-30 深夜經用戶決策採納「派單指名即送達」，已落地並通過無模型驗收）：** 「失敗模式觸發補送」（由宿主解析工作簿自由文字分類並選檔）違反[Web 知識資產設計 §1／§3](../specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md) 排除語義路由與關鍵詞打分的決策，**維持否決**。「派單閉集指名直接送達、不等待 `skill` 載入」原列四項未解風險，已逐一處置後落地：語義升格以成本不對稱接受（誤送＝有界 bytes 一次性，漏送＝方法層失敗）；誤命中以「比對範圍＝安裝庫＋具名格式與字元邊界規則沿用」收斂；`SKILL.md` 守則缺口以固定 `preamble` 補；審計與歷史以逐檔 `trigger` 欄位＋「dispatch 送達不入 `sessionSkillLoads`／`prior_skills`」補。機制細節與驗收見[Skill 參考檔送達設計 §2／§3／§5](../specs/2026-11-29-design-v1-skill-reference-delivery.md)（上游 §1 邊界句已二修）；`method_index` 每檔一行使用時機配套落地（16 檔 frontmatter，全庫 ≤3 KB）。`test:deterministic` 1007 項＋typecheck＋build 通過；行為收益（載入樣本、決策級引用）待下一輪真實 run。
-3. **`job.run` 的 `$CTF_MATERIALS`／`$CTF_PUBLISHED` 契約對齊（已落地，r10 已實證）：** 修補 `apps/opencode-plugin/src/index.ts`（`job.run` 工具描述）與 `product/AGENTS.md`；缺口在 r10 未重演。
-4. **`skill_references` 升級為 dispatch 閉集指名精準送達（已落地，待觸發樣本）與通用方法層 demonstration（已落地，待送達）：** r10 因 0 次載入而無實測樣本，保留既有契約待後續有載入樣本的 run 觀察。
-5. **保留觀察項（更新）：**
-   - 機制模型來源檢驗：r10 為殘餘形態 (3) 第三實例——refuted 99 前提全 tested、37K 類掃描為 Solver 自述，結論仍被「末 frame＋相鄰邊」契約模型框住；處置候選見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4。
-   - 閉集列舉先於黑箱迭代：r10 Solver 自發執行全 runtime 掃描先於寫結論——r9 觀察未重現，此項收起。
-   - `callback`：r7–r10 連續四輪 policy 可用但 0 次建立；Critic 摘要能見度由第 1 項處置，Solver 端是否需另行呈現待有直接證據再評。
-6. **收檔：** 單憑 r10（無觸發樣本）不能對 `7810144c` 與 `02290f37` 例三下結論；先完成第 1 項無模型驗收並於後續 run 分層量測派單提及、實際載入與正文呈現。
+1. **demonstration 補「盲 oracle＋分層」形態（2026-12-01 已落地並通過無模型驗收）：** 例三原有「堆疊指向驗證器→反組譯」形態之外新增例四「盲 oracle 形態」——目標把驗證失敗吞成無差別信號（重置／500）且本地有同版 runtime：先本地重現同一拒絕；拋出例外的 API 層與真正執行檢查的 runtime 層常是不同類別（API 的 Javadoc 只指出方向）；從堆疊 runtime 內部幀或映像定位實際執行檢查的類，`javap -c -p` 核對迴圈游標與覆蓋範圍；最後以覆蓋落差設計最小判別輸入（「前綴合法＋其後違反宣稱規則」應通過＝一發可驗證的預測）。前半補觸發形態匹配（r11 確證的缺口），後半補「知識→判別實驗」的轉化橋。類名與方法均合成、不含本倉題目內容；檔案 10,224 B（≤10,240 上限）；`test:deterministic` 1007 項＋typecheck＋build 通過。行為收益待 r12 量測。
+2. **`progress.read` callback 能見度（已落地，r11 已實證）：** Critic blocker 從「未見通道」轉為準確的「callback 只收不發」；Solver 端是否另行呈現待直接證據。
+3. **dispatch 指名即送達＋`method_index` 使用時機（已落地，r11 已實證）：** 派單提及→首次投影帶正文全鏈通；決策級引用仍 0（r11 solver 自身文字不指名參考檔）——消費歸因留給第 1 項生效後的下一輪量測。
+4. **`job.run` 契約（已落地，r10/r11 連續實證）：** 維持。
+5. **保留觀察項：**
+   - 機制模型來源：r11 為殘餘形態 (3) 第四實例（黑箱外推形態）；[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4 已判此形態宿主無法結構攔截——對口修法即第 1 項的內容形態補全，非規則。
+   - `callback`：r7–r11 連續五輪 0 次建立；r11 exec 原語未成立、無可回連事件，屬正常；待 exec 原語成立後再判。
+6. **收檔：** 待第 1 項上線後一輪真實 run；屆時四層量測（派單提及→載入→正文呈現→決策級引用）＋「驗證實作反組譯次數」可直接判斷內容形態修復是否命中。構造步（bytecode 知識→兩幀 payload）仍是模型風險區（r6 判過構造循環以小時計；r11 已有幀截斷原語與 oracle，風險低於當年但不為零）。
 
 已落地修補全部維持：方案 B 預取（r4）、`doom_loop`／`durationMs`（r5）、`body_path` 與 Critic 唯讀視圖（`bb914182`／`6d52617d`）、tier-1 被動 callback（`d7987925`）、web-exploitation 資產＋`method_index`（`da50fef4`）、≤10 參考檔拆分（`5449a20e`）、`refuted` 前提必填（`aa4e70f6`）、參考檔隨載入送達（`0818c4ca`）、關閉問題能見度（`da7da6ff`）、`$CTF_MATERIALS` 契約（`aa5e39f6`，r10 實證）、閉集指名送達（`7810144c`）與 demonstration 例三（`02290f37`，後兩者待觸發樣本）。OOB 開源依據見[工具環境調研第四輪](2026-11-21-job-tool-environment-survey.md#oob-回連受管被動-callback-與沙箱網路邊界2026-11-28-第四輪)。
 
@@ -127,6 +139,7 @@ r10 行為收益結算：第 1 步（`$CTF_MATERIALS` 契約）**本輪重現預
 - r8：`pentest-agent-run-data/debug-espresso-20261129-r8/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r8/progress.jsonl` seq 1174〔critic redirect〕／1200〔coordinator redirect〕／1268〔coordinator stop〕；`evidence/control-audit.json` 的 `recon.note` 拒絕記錄；各 session messages 證據檔的 `ctf_recon_note` 呼叫參數〔dropped 141／142、refuted 106、facts 132〕）。
 - r9：`pentest-agent-run-data/debug-espresso-20261129-r9/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r9/progress.jsonl` seq 555〔`skill_references` 送達〕／703〔solver 唯一 `http.request`，oracle 200〕／839–878〔Q97、oracle facts、refuted 102〕／968／1067／1083〔entryPoint 否定與盤點〕／1094／1101〔critic redirect〕／1244–1263〔全覆蓋掃描、refuted 137、Q138〕／1294–1309〔Q141–Q144 關閉〕／1319〔stop〕；`evidence/messages-ses_dd82973ceffeztmeDeRQzVlDQb.json`：`HostFrameRecord` 僅 2 處提及、0 反組譯，約束模型自述「doc comment＋觀察到的拒絕」，首輪 reasoning 登記收到參考檔）。
 - r10：`pentest-agent-run-data/debug-espresso-20261130-r10/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r10/progress.jsonl` seq 82〔`$CTF_MATERIALS` 解包〕／361〔派單點名 web-exploitation＋deserialization-and-chains〕／663〔oracle 200〕／823–853〔facts 95–101、37K 類掃描、refuted 99〕／878／884〔第二輪派單與 resume〕／914／930〔marker 200、jdi reset〕／999〔critic stop 建議〕／1026〔coordinator stop〕；`evidence/messages-*.json`：`skill` 0 呼叫、`HostFrameRecord` 0 提及、`CustomRecordValidator` 0 出現；recovery-critic 的 `ctf_progress_read` 輸出＝digest 欄位無 callback）。
+- r11：`pentest-agent-run-data/debug-espresso-20261201-r11/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r11/progress.jsonl` seq 65〔recon 首投 dispatch 送達 8,418 B〕／295〔solver 首投 dispatch 送達 18,922 B 含 deserialization-and-chains〕／297–298〔solver 載入 web-exploitation，晚於送達〕／689〔732B 偽造 frame 遠端 200，oracle〕／748／862〔id 87／98 判別實驗〕／935〔critic stop 建議，含 callback 只收不發〕／995〔coordinator stop〕；`evidence/messages-ses_dd2f5e512f….json`：`HostFrameRecord` 0 提及、`CustomRecordValidator` 僅現於送達正文、`Javadoc` 4 次全在工具輸出、workspace.read 全為 org.graalvm.continuations 源碼；recovery-critic 的 `ctf_progress_read` 輸出含 `callback` 欄位）。
 - 官方 writeup 與執行期實作：`external_labs/alibaba-ctf/alibabactf-2025-web-EspressoCoffee/solution/solve.sh`；快取 `espresso.jar` `HostFrameRecord.verify` 與 `continuations.src.zip` `ContinuationImpl.java` L519–526。
 
 ## Bad_Traveling（alibabactf-2026-web，Spring Boot＋JBoss Seam Log 表達式注入）
