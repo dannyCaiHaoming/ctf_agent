@@ -739,19 +739,34 @@ export class ControlService {
     return loading;
   }
   /**
-   * One-shot `skill_references` block for the next projection of a session, with two triggers:
+   * One-shot `skill_references` block for the next projection of a session, with three triggers:
    * (load) Skills this session has loaded — a reference file closed-set named by a dispatch text of this session is
    * delivered whole (up to the cap) and the rest only listed; without any naming the first delivery is the
    * alphabetical whole-file prefix; a later naming of an undelivered file (including one in `remaining`) supplements
-   * exactly that file once. (dispatch) installed Skills the session has NOT loaded — only dispatch-named files are
-   * delivered (trigger `dispatch`, fixed preamble, the unnamed rest only listed, never the alphabetical fallback), so
-   * a coordinator naming a reference reaches the role even when the model never calls `skill`. Dispatch deliveries are
-   * never recorded in `sessionSkillLoads`/`prior_skills`. Marks delivered files when taken. Deliberately outside every
-   * version digest (presence must not flip dedup).
+   * exactly that file once. (dispatch) installed Skills no working-role session of this challenge has loaded — only
+   * dispatch-named files are delivered (trigger `dispatch`, fixed preamble, the unnamed rest only listed, never the
+   * alphabetical fallback), so a coordinator naming a reference reaches the role even when the model never calls
+   * `skill`. (peer) a successful `skill` load by a same-challenge working-role session (recon/domain-solver/reference)
+   * carries the same delivery force for this session as its own load (trigger `peer`, same per-skill rules: naming
+   * targeted, otherwise the alphabetical prefix) — r12 showed the coordinator may route knowledge through a reference
+   * session whose distillation is the only lossy carrier between the load and the consuming solver. Dispatch and peer
+   * deliveries are never recorded in `sessionSkillLoads`/`prior_skills` (a self-load keeps precedence as `load`).
+   * Marks delivered files when taken. Deliberately outside every version digest (presence must not flip dedup).
    */
   private async takeSkillReferences(binding: Binding): Promise<AssembledSkillReferences | undefined> {
     if (!this.contextSettings().skillReferences || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
-    const loadedSkills = this.sessionSkillLoads.get(binding.sessionID)?.skills ?? [];
+    const ownLoads = this.sessionSkillLoads.get(binding.sessionID)?.skills ?? [];
+    const peerLoads = binding.challengeId
+      ? [...this.sessionSkillLoads.values()]
+          .filter(e => e.sessionID !== binding.sessionID && e.challengeId === binding.challengeId && ['recon', 'domain-solver', 'reference'].includes(e.role))
+          .flatMap(e => e.skills.map(name => ({ name, order: e.order })))
+          .sort((a, b) => a.order - b.order)
+          .map(e => e.name)
+      : [];
+    const effective = new Map<string, 'load' | 'peer'>();
+    for (const name of peerLoads) if (!ownLoads.includes(name)) effective.set(name, 'peer');
+    for (const name of ownLoads) effective.set(name, 'load');
+    const loadedSkills = [...effective.keys()];
     const texts = this.dispatchTexts.get(binding.sessionID) ?? [];
     const lastSeq = texts.at(-1)?.seq ?? 0;
     const state = this.skillReferencesDelivered.get(binding.sessionID) ?? new Map<string, { files: Set<string>; seq: number }>();
@@ -766,15 +781,15 @@ export class ControlService {
       if (done) done.seq = lastSeq;
       if (!done) {
         state.set(name, { files: new Set<string>(), seq: lastSeq });
-        if (named.length) groups.push({ name, files: named, listed: files.filter(f => !named.includes(f)), targeted: true });
-        else groups.push({ name, files });
+        if (named.length) groups.push({ name, files: named, listed: files.filter(f => !named.includes(f)), targeted: true, trigger: effective.get(name) });
+        else groups.push({ name, files, trigger: effective.get(name) });
       } else {
         const fresh = named.filter(f => !done.files.has(f.file));
-        if (fresh.length) groups.push({ name, files: fresh, targeted: true });
+        if (fresh.length) groups.push({ name, files: fresh, targeted: true, trigger: effective.get(name) });
       }
     }
-    // Dispatch trigger: installed Skills this session never loaded; named files only, no fallback, so the model's
-    // discretionary `skill` call is no longer the gate between a coordinator naming and the reference body.
+    // Dispatch trigger: installed Skills no working-role session of this challenge has loaded; named files only, no fallback,
+    // so the model's discretionary `skill` call is no longer the gate between a coordinator naming and the reference body.
     if (texts.length) {
       const installed = await this.getInstalledSkills().catch(() => [] as InstalledSkill[]);
       for (const skill of installed) {

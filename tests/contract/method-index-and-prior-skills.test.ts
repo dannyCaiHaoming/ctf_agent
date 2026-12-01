@@ -195,7 +195,7 @@ describe('Suite A: loadInstalledSkills and method_index formatting', () => {
     // 方案 B: every product reference carries an authored one-line usage note that reaches the model via method_index.
     const web = installed.find(s => s.name === 'web-exploitation')!;
     expect(Object.keys(web.referenceNotes).sort()).toEqual(web.references.slice().sort());
-    expect(web.line).toContain('deserialization-and-chains — 序列化輸入被驗證器或過濾器拒絕');
+    expect(web.line).toContain('deserialization-and-chains — 被驗證器拒絕時：反組譯執行檢查的類（拋例外層≠檢查層）');
     expect(web.line).toContain('[refs: ');
     for (const skill of installed) {
       expect(Object.keys(skill.referenceNotes).length).toBe(skill.references.length);
@@ -579,20 +579,22 @@ describe('Suite E: skill_references delivery after a successful skill load', () 
     expect(parseBody(next).skill_references.files.map((f: any) => `${f.name}/${f.file}`)).toEqual(['synth-other/z.md']);
   });
 
-  it('does not send for sessions without a load, for failed or unknown loads, and not to other sessions', async () => {
+  it('does not send for failed or unknown loads (own or peer) anywhere in the challenge', async () => {
     const { skillRoot, service } = makeFixture();
     writeSkill(skillRoot, 'synth-small', small);
-    await load(service, 'recon-1', 'synth-small');
-    expect(parseBody(await prepare(service, 'recon-2', { messageID: 'm1', placement: 'chat.message' })).skill_references).toBeUndefined();
-    expect(parseBody(await prepare(service, 'solver-1', { messageID: 'm2', placement: 'chat.message' })).skill_references).toBeUndefined();
+    const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    expect(parseBody(full).skill_references).toBeUndefined();
+    expect(parseBody(await prepare(service, 'recon-2', { messageID: 'm2', placement: 'chat.message' })).skill_references).toBeUndefined();
+    expect(parseBody(await prepare(service, 'solver-1', { messageID: 'm3', placement: 'chat.message' })).skill_references).toBeUndefined();
 
     await service.handle('solver-2', 'process.event', {
-      part: { type: 'tool', sessionID: 'solver-2', messageID: 'm3', callID: 'sk-err', tool: 'skill', state: { status: 'error', input: { name: 'synth-small' }, error: 'denied' } }
+      part: { type: 'tool', sessionID: 'solver-2', messageID: 'm4', callID: 'sk-err', tool: 'skill', state: { status: 'error', input: { name: 'synth-small' }, error: 'denied' } }
     });
     await load(service, 'solver-2', 'does-not-exist');
     await load(service, 'solver-2', '../../etc');
-    const res = parseBody(await prepare(service, 'solver-2', { messageID: 'm4', placement: 'chat.message' }));
+    const res = parseBody(await prepare(service, 'solver-2', { messageID: 'm5', placement: 'chat.message' }));
     expect(res.skill_references).toBeUndefined();
+    // Cross-session isolation moved to Suite H (same-challenge working roles now share load force by design).
   });
 
   it('never sends to coordinator, engineer or recovery-critic even if a load were recorded for them', async () => {
@@ -1019,5 +1021,79 @@ describe('Suite G: dispatch-triggered delivery without a skill load (r10 discret
     dispatchText(off.service, 'recon-1', 'use xxe-and-xml-parsers');
     await expect(next(off.service, 'recon-1', full.version, 'c1')).resolves.toEqual({ version: full.version, unchanged: true });
     expect(off.service.audit.filter(a => a.op === 'context.presented').every(a => (a.detail as any).skill_references === undefined)).toBe(true);
+  });
+});
+
+describe('Suite H: peer-triggered delivery from a same-challenge working-role load (r12 relay fix)', () => {
+  const skillMd = (name: string) => `---\nname: ${name}\ndescription: Synthetic skill ${name}. Second sentence.\n---\nbody\n`;
+  function writeSkill(skillRoot: string, name: string, refs: Record<string, string>) {
+    mkdirSync(join(skillRoot, name, 'references'), { recursive: true });
+    writeFileSync(join(skillRoot, name, 'SKILL.md'), skillMd(name));
+    for (const [file, content] of Object.entries(refs)) writeFileSync(join(skillRoot, name, 'references', file), content);
+  }
+  const body = (tag: string, bytes: number) => `# ${tag}\n` + 'x'.repeat(bytes - tag.length - 3);
+  const eight = () => Object.fromEntries(['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => [`${n}.md`, body(n, 7000)]));
+  const loadQuiet = (service: ControlService, session: string, name: string) =>
+    (service as any).recordCompletedSkill((service as any).bindings.get(session), name);
+  const dispatchText = (service: ControlService, session: string, text: string) => (service as any).recordDispatchText(session, text);
+  const files = (res: any) => parseBody(res).skill_references?.files?.map((f: any) => `${f.name}/${f.file}`);
+  const next = (service: ControlService, session: string, visible: string, n: string) =>
+    prepare(service, session, { placement: 'tool.execute.after', callID: n, visibleVersion: visible });
+
+  it('a reference-role load of the same challenge delivers to the solver with the alphabetical prefix and trigger peer', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-web', eight());
+    const solverFull = await prepare(service, 'solver-1', { messageID: 'm1', placement: 'chat.message' });
+    expect(parseBody(solverFull).skill_references).toBeUndefined();
+    // The coordinator delegates knowledge to the reference role (r12 shape): the load happens in ref-x1, not solver-1.
+    loadQuiet(service, 'ref-x1', 'synth-web');
+    const res = await next(service, 'solver-1', solverFull.version, 'c1');
+    expect(res.supplement).toBe(true);
+    expect(files(res)).toEqual(['synth-web/auth-jwt.md', 'synth-web/deser.md', 'synth-web/file-upload.md']);
+    expect(parseBody(res).skill_references.preamble).toContain('SKILL.md');
+    await service.handle('solver-1', 'model.call', { agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID: 'm2', contextDeliveries: [{ version: res.version, placement: 'tool.execute.after', callID: 'c1' }] });
+    expect((service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail as any).skill_references.triggers)
+      .toEqual(['peer', 'peer', 'peer']);
+    // One-shot for the receiving session; the peer load never enters its own load history.
+    // (The model.call above moves the version, so the next projection is a delta; assert no block, not unchanged.)
+    expect((service as any).sessionSkillLoads.get('solver-1')).toBeUndefined();
+    expect(parseBody(await next(service, 'solver-1', solverFull.version, 'c2')).skill_references).toBeUndefined();
+  });
+
+  it('peer load plus the receiving session naming a file stays targeted (load-path rules); a self-load keeps trigger load', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-web', eight());
+    writeSkill(skillRoot, 'synth-other', { 'z.md': 'zeta\n' });
+    const solverFull = await prepare(service, 'solver-1', { messageID: 'm1', placement: 'chat.message' });
+    dispatchText(service, 'solver-1', 'use xxe-and-xml-parsers');
+    loadQuiet(service, 'ref-x1', 'synth-web');
+    const res = await next(service, 'solver-1', solverFull.version, 'c1');
+    expect(files(res)).toEqual(['synth-web/xxe-and-xml-parsers.md']);
+    await service.handle('solver-1', 'model.call', { agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID: 'm2', contextDeliveries: [{ version: res.version, placement: 'tool.execute.after', callID: 'c1' }] });
+    expect((service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail as any).skill_references).toMatchObject({ targeted: true, triggers: ['peer'] });
+    // The session itself loads the same Skill afterwards: nothing new arrives (supplement path, no fallback re-delivery).
+    loadQuiet(service, 'solver-1', 'synth-web');
+    expect(parseBody(await next(service, 'solver-1', solverFull.version, 'c2')).skill_references).toBeUndefined();
+    // A different Skill loaded by the session itself still arrives with trigger load.
+    loadQuiet(service, 'solver-1', 'synth-other');
+    const res2 = await next(service, 'solver-1', solverFull.version, 'c3');
+    expect(files(res2)).toEqual(['synth-other/z.md']);
+    await service.handle('solver-1', 'model.call', { agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID: 'm3', contextDeliveries: [{ version: res2.version, placement: 'tool.execute.after', callID: 'c3' }] });
+    expect((service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail as any).skill_references.triggers).toEqual(['load']);
+  });
+
+  it('peer loads stay per challenge and never reach coordinator, engineer or critic sessions', async () => {
+    const { skillRoot, service } = makeFixture();
+    writeSkill(skillRoot, 'synth-web', eight());
+    const solverFull = await prepare(service, 'solver-1', { messageID: 'm1', placement: 'chat.message' });
+    // Y-challenge and non-working-role loads must not deliver to solver-1 (challenge X).
+    loadQuiet(service, 'ref-y1', 'synth-web');
+    loadQuiet(service, 'root', 'synth-web');
+    loadQuiet(service, 'engineer-1', 'synth-web');
+    loadQuiet(service, 'critic-1', 'synth-web');
+    await expect(next(service, 'solver-1', solverFull.version, 'c1')).resolves.toEqual({ version: solverFull.version, unchanged: true });
+    // The same challenge's recon load does.
+    loadQuiet(service, 'recon-2', 'synth-web');
+    expect(files(await next(service, 'solver-1', solverFull.version, 'c2'))).toHaveLength(3);
   });
 });

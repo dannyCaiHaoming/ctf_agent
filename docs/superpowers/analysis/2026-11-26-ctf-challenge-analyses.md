@@ -19,8 +19,18 @@
 | **r9** | 11-30／`38b91a98`（參考檔隨載入送達＋關閉問題能見度） | 未解，22.7 分主動收束（T-5 規則） | **約束模型錯＋施工知識仍缺**：送達、前提閉環、oracle 判別實驗皆按設計生效；frame 路線卻以「doc comment＋少數本機拒絕」推導的契約模型否定（驗證實作 0 次反彙編），官方兩幀路線第三輪未被否定覆蓋 |
 | **r10** | 11-30／`02290f37`（`$CTF_MATERIALS` 契約＋閉集指名送達＋demonstration） | 未解，22.0 分主動收束（採 Critic 建議） | **觸發鏈裁量門＋構造知識仍缺**：環境缺口關閉（附件 `javap` 0→1）、37K 類枚舉與實測紀律為歷輪最佳，但 0 次 `skill` 載入→送達無樣本；驗證實作仍 0 次反彙編，官方路線第四輪未被否定覆蓋 |
 | **r11** | 12-01／`dac503f4`（dispatch 指名即送達＋index 使用時機＋callback 能見度） | 未解，19.4 分主動收束 | **內容形態缺口＋構造知識仍缺**：三項機制全部真實 run 生效（首次投影即送達含例三正文 18,922 B、triggers 全 dispatch；Critic blocker 轉為準確的「callback 只收不發」）；約束模型改以遠端判別實驗為據但仍為黑箱外推，`javap -c` 用於 gadget 而非驗證器（`HostFrameRecord` 連續第二輪 0 提及），官方路線第五輪未被否定覆蓋 |
+| **r12** | 12-01／`8a72ce7e`（例四盲 oracle 形態） | 未解，16.5 分主動收束 | **轉傳／應用層缺口**：歷史性進展（target JRMP 外連證實 facts 69、本機 frame patch 執行命令 facts 81、reference 角色首次決策級引用參考檔）；coordinator 改派 reference 角色承載知識→solver 派單無指名無送達，例四教學停在 reference 角色的蒸餾（判為「不適用」未轉傳）；frame 路線收於 caller 邊掃描（id 101），`HostFrameRecord` 連續第三輪 0 提及 |
 
-### 最新 run（r11，2026-12-01，dispatch 指名即送達＋`method_index` 使用時機＋callback digest 能見度落地後首跑）
+### 最新 run（r12，2026-12-01，例四「盲 oracle 形態」上線後首跑）
+
+`debug-espresso-20261201-r12`（`dbg-EspressoCoffee-r12`）：產品 `8a72ce7e`、同模型、30 分／3M。**未解出**（16.5 分收束、token 12.7%）。本輪同時出現**歷史性進展與新的斷點位移**：
+
+- **進展（seq 級）**：facts 69＝target 端 readObject 副作用經 `RemoteObjectInvocationHandler+UnicastRef` **主動外連**（callback 2 通道建立，r6 以來首次）；**facts 81＝本機捕捉 SUSPENDED continuation→patch frame pointer 命令字串→resume 以新字串執行 ProcessBuilder**（構造原語在本機成立）；facts 100＝entryPoint 可 null；facts 107＝BAVEE toString 觸發器存在（`javap` 核實）。
+- **斷點位移到轉傳層**：coordinator 本輪**改派 reference 角色承載知識**（r9–r11 無此角色）——4 次 `skill` 載入全在 reference session、其交接**首次決策級引用參考檔**（帶 Skill 版本與小節）——但 (i) solver 派單無指名→無 dispatch 送達；(ii) reference 蒸餾時把例四判為「只說明怎麼驗、不回答 Continuation 問題」，**「API 層≠檢查層→反組譯 VM 驗證器」未轉傳**；(iii) solver 的 `method_index` 註記（「…被驗證器或過濾器拒絕…」）在場未被行動化。
+- **收束鏈**：hypotheses 101（supported）＝「frames 必須解析 target 端類別＋resume 只從呼叫 `SuspendCapability.suspend` 的 frame 續行＋target classpath 無此類（掃描）」——caller 邊掃描收束（r9/r10 同族）；`HostFrameRecord` **連續第三輪 0 提及**（`javap` 49 處全用於觸發器／依賴）；官方路線第六輪未被否定覆蓋。
+- **本輪判定**：例四「在場」成立（reference 角色讀檔引用），「消費」斷在兩個裁量層（reference 蒸餾＋solver 應用）；機制鏈（送達→在場）全通，剩下的全部是模型層的轉化——與 B §7「模型單變量」判斷的對照點已到。
+
+### r11（2026-12-01，dispatch 指名即送達＋`method_index` 使用時機＋callback digest 能見度落地後首跑）
 
 `debug-espresso-20261201-r11`（`dbg-EspressoCoffee-r11`）：產品 `dac503f4`（`90de545c`＋`dac503f4`）、同模型（thinking 開）、30 分鐘／3M 預算。**未解出**：19.3 分依 Critic 建議 `stop_and_report`（剩約 10 分不足一輪），token 12.4%。5 sessions、Solver 4 輪。
 
@@ -118,7 +128,7 @@
 
 r11 行為收益結算：dispatch 指名送達、`method_index` 使用時機、callback digest 能見度**三項全部真實 run 生效**（首次投影即送達、Critic 邊界陳述轉正確）；方法工具（`javap -c`、判別實驗、幀截斷原語、oracle）已被 solver 使用。**殘餘缺口收斂為內容形態一格**：demonstration 例三的觸發形態（堆疊指向驗證器）與本題實際失敗形態（盲 remote oracle＋local 拒絕浮出 API/library 層）不匹配，「拋例外的層 ≠ 執行檢查的層」無內容支撐。撤銷 Espresso 專題 reference 維持不變。
 
-1. **demonstration 補「盲 oracle＋分層」形態（2026-12-01 已落地並通過無模型驗收）：** 例三原有「堆疊指向驗證器→反組譯」形態之外新增例四「盲 oracle 形態」——目標把驗證失敗吞成無差別信號（重置／500）且本地有同版 runtime：先本地重現同一拒絕；拋出例外的 API 層與真正執行檢查的 runtime 層常是不同類別（API 的 Javadoc 只指出方向）；從堆疊 runtime 內部幀或映像定位實際執行檢查的類，`javap -c -p` 核對迴圈游標與覆蓋範圍；最後以覆蓋落差設計最小判別輸入（「前綴合法＋其後違反宣稱規則」應通過＝一發可驗證的預測）。前半補觸發形態匹配（r11 確證的缺口），後半補「知識→判別實驗」的轉化橋。類名與方法均合成、不含本倉題目內容；檔案 10,224 B（≤10,240 上限）；`test:deterministic` 1007 項＋typecheck＋build 通過。行為收益待 r12 量測。
+1. **r12 三斷點修復（2026-12-01 已落地並通過無模型驗收，`test:deterministic` 1010 項）：** 核心判斷——①（coordinator 派單風格）與②（reference 蒸餾損耗）是同一問題的兩面：**載入效力綁在單一 session**，coordinator 改派 reference 角色後，載入與消費分屬兩個 session、中間只剩模型蒸餾這條有損通道。修復＝**同題載入共享（peer 觸發）**：同題工作角色（recon／domain-solver／reference）session 的成功 `skill` 載入，對本 session 具有與自身載入相同的送達效力（`trigger: 'peer'`，指名→targeted／無指名→前綴；不入 `sessionSkillLoads`／`prior_skills`）；③（solver 在場不行動）＝`deserialization-and-chains` 的 `method_index` 註記改為條件＋動作句（「被驗證器拒絕時：反組譯執行檢查的類（拋例外層≠檢查層），依 bytecode 判別」）。設計與驗收見[Skill 參考檔隨載入送達 §2／§3／§5](../specs/2026-11-29-design-v1-skill-reference-delivery.md)（邊界三修：未被指名且未經本 session 或同題工作角色載入不注入）。行為收益（solver 轉化、解出）待下一輪真實 run；**機制鏈三輪全通後，模型層轉化是唯一未測變量**，與 [B §7 第 4 項](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)（更強模型／更長時間的單變量對照，本題環境恆定）對照點已到，是否執行由用戶決定。
 2. **`progress.read` callback 能見度（已落地，r11 已實證）：** Critic blocker 從「未見通道」轉為準確的「callback 只收不發」；Solver 端是否另行呈現待直接證據。
 3. **dispatch 指名即送達＋`method_index` 使用時機（已落地，r11 已實證）：** 派單提及→首次投影帶正文全鏈通；決策級引用仍 0（r11 solver 自身文字不指名參考檔）——消費歸因留給第 1 項生效後的下一輪量測。
 4. **`job.run` 契約（已落地，r10/r11 連續實證）：** 維持。
