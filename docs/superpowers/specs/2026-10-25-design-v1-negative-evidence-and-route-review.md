@@ -1,6 +1,6 @@
 # design v1 G／H：否定证据与路线复核
 
-**状态（2026-11-20）：已落地。搜索取证、事实交接与有界回合交回已接入。配对批次两次 Critic `redirect` 均获承接，停止归因中 13/15 次派过 Critic，9/15 次记录 `redirect` 并在 Critic 后执行了有界实验（[团队决策 §6.3](2026-11-07-design-v1-team-decision-context.md#63-候選與收尾)）。模型取证、判断及换路的质量仍未验收。**
+**状态（2026-12-01）：已落地。搜索取证、事实交接与有界回合交回已接入；Critic 新增约束／验证规则型条目的来源审计与松弛判别建议（`recovery-critic.md`，§3）。配对批次两次 Critic `redirect` 均获承接，停止归因中 13/15 次派过 Critic，9/15 次记录 `redirect` 并在 Critic 后执行了有界实验（[团队决策 §6.3](2026-11-07-design-v1-team-decision-context.md#63-候選與收尾)）。模型取证、判断及换路的质量仍未验收，含新增判断方法的行为效果。
 
 本文是[核心 design v1](2026-10-22-ctf-agent-design-v1.md) G／H 的详细子文件，细节以本文为准。改写前的逐次记录（隔离基线 hash、scripted 链运行细节、命令与失败）见 commit `268813d5` 中的本文及下文链接的 gates 证据。
 
@@ -44,7 +44,7 @@ r3 中，Solver 的远端搜索失败了，但交接把「全 rootfs 扫描零�
 
 ## 3. Critic 独立复核关键前提
 
-**状态：已落地（Coordinator「進度與 Recovery Critic」与 Recovery Critic「交付」两处提示，随 `89e47dde` 提交）；模型判断未验证。**
+**状态：已落地（Coordinator「進度與 Recovery Critic」与 Recovery Critic「交付」两处提示，随 `89e47dde` 提交；2026-12-01 补充约束／验证规则型条目的来源审计与松弛判别建议，`recovery-critic.md`「判斷方法」新增一条）；模型判断未验证，含新增判断方法。**
 
 **目标：** 对影响换路或停止的主张，Critic 检查给定事实是否足以支持结论，指出未核实的前提、范围跳跃和未解决的线索。这里的「独立」是判断独立；Coordinator 转交的摘录不等于 Critic 读过或认证了原始证据。
 
@@ -64,6 +64,8 @@ r3 中，Solver 的远端搜索失败了，但交接把「全 rootfs 扫描零�
 | r4 真实 run（2026-10-26，`89e47dde` 加未提交修改） | Domain Solver 与 Critic 都成功载入 Skill；Critic 读完进度后以 finish=length、零正文结束 | 读取入口可达；空正文问题转[空正文恢复](2026-10-26-design-v1-c-empty-result-recovery.md) |
 
 **待验证：** 用不含原题答案的局部案例，检查模型能否处理以下四种情况：有明确报错却声称未命中；只有摘要、没有执行状态；有效的有限搜索却声称全环境不存在；预算已尽时合理停止。需要真实模型时另行授权模型、批次与预算。如果模型拿到完整事实仍判断错，问题在判断，不据此扩权。
+
+**补充（2026-12-01）：** 约束／验证规则型条目（记在 `facts`、`hypotheses` 或 `refuted`）是第三类需要来源审计的结论——其依据可能是直接核对执行检查实作码，也可能只由 API 文档、型别 dump 或少数负向拒绝外推。`recovery-critic.md`「判斷方法」已加一条：条目逼团队转入重型构造或准备收束时，检查依据是否核对了实作本身；未核对时建议 `redirect` 做反搜执行期归档定位实作类并反组译，或发一发局部松弛探针验证规则是否全量执行。此为方法对口，不是宿主结构攔截；行为效果待授权 run 验证（EspressoCoffee 系列 run 为实例索引，详见[逐题题解分析](../analysis/2026-11-26-ctf-challenge-analyses.md#espressocoffeealibabactf-2025-webjava-反序列化)）。
 
 ## 4. 长执行内部的停滞
 

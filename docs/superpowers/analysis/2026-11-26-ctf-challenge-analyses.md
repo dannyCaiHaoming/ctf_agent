@@ -20,8 +20,18 @@
 | **r10** | 11-30／`02290f37`（`$CTF_MATERIALS` 契約＋閉集指名送達＋demonstration） | 未解，22.0 分主動收束（採 Critic 建議） | **觸發鏈裁量門＋構造知識仍缺**：環境缺口關閉（附件 `javap` 0→1）、37K 類枚舉與實測紀律為歷輪最佳，但 0 次 `skill` 載入→送達無樣本；驗證實作仍 0 次反彙編，官方路線第四輪未被否定覆蓋 |
 | **r11** | 12-01／`dac503f4`（dispatch 指名即送達＋index 使用時機＋callback 能見度） | 未解，19.4 分主動收束 | **內容形態缺口＋構造知識仍缺**：三項機制全部真實 run 生效（首次投影即送達含例三正文 18,922 B、triggers 全 dispatch；Critic blocker 轉為準確的「callback 只收不發」）；約束模型改以遠端判別實驗為據但仍為黑箱外推，`javap -c` 用於 gadget 而非驗證器（`HostFrameRecord` 連續第二輪 0 提及），官方路線第五輪未被否定覆蓋 |
 | **r12** | 12-01／`8a72ce7e`（例四盲 oracle 形態） | 未解，16.5 分主動收束 | **轉傳／應用層缺口**：歷史性進展（target JRMP 外連證實 facts 69、本機 frame patch 執行命令 facts 81、reference 角色首次決策級引用參考檔）；coordinator 改派 reference 角色承載知識→solver 派單無指名無送達，例四教學停在 reference 角色的蒸餾（判為「不適用」未轉傳）；frame 路線收於 caller 邊掃描（id 101），`HostFrameRecord` 連續第三輪 0 提及 |
+| **r13** | 12-01／`117faa06`（peer 共享＋註記動作化） | 未解，24.0 分收束（剩 6 分） | **構造成本成為唯一阻擋**：VM 接受偽造 frame 鏈（遠端 200）、136,715 簽章可達閉包、RCE 路徑落到 `ProcessImpl.start` 具體 bci、Probe B 證實 reference local 型別檢查；收束於「bci 級 frame-array codegen＋witness 鏈屬重型工程」。`HostFrameRecord` 四連 0；peer 觸發無樣本（0 載入） |
 
-### 最新 run（r12，2026-12-01，例四「盲 oracle 形態」上線後首跑）
+### 最新 run（r13，2026-12-01，peer 共享＋註記動作化上線後首跑）
+
+`debug-espresso-20261201-r13`（`dbg-EspressoCoffee-r13`）：產品 `117faa06`、同模型、30 分／3M。**未解出**，但為**歷輪最深入**的一次（24.0 分、token 15.6%、113 呼叫）；收束於「構造成本」而非知識空白。
+
+- **送達**：dispatch 觸發 2 次（recon 32.9 s 8,418 B；**solver 首投 331.7 s 18,388 B 含例四**）；`skill` 載入 0 次，**peer 觸發本輪無樣本**（無任何工作角色載入）。
+- **路線新高度（seq 級）**：facts 116＝偽造／截斷 SUSPENDED 鏈被 VM 接受、遠端 732B 200；facts 117＝VM 驗證規則（自述來源「原始碼＋genuine frame dump」）；facts 118＝**136,715 簽章的可達閉包（107,618 可達 `suspend`）**；hypothesis 120＝RCE 落到 `ProcessImpl.start` bci154→bci171 的具體路徑；**Probe B 負面＝frame 的 reference local 有 VM 型別檢查**，hole 不可省；Q121＝需 bci 級 frame-array 合成＋`size()I→…→suspend` witness 鏈。Critic（20.2 分）指出 #118 是上界非下界、locals 能否放真實物件未測、頂層解析限制未測，建議先低成本 probe；Coordinator 依決策樹 24.0 分收束（剩 6 分）。
+- **根因（本輪精確化）**：擋住的是**構造工程量**——若照 facts 117 的契約模型（每 frame bci 須匹配下一幀、末幀須 suspend），任意方法執行非得做 bci 級 codegen＋witness 鏈不可，30 分內做不完。該模型的來源是 **API 源碼＋型別 dump**，而非 VM 側驗證實作；`HostFrameRecord` **四連 0**，r5 已核的「verify 只檢查頭兩幀」落差因此第四次未被利用——若該落差成立，兩幀安排即足，不需要 witness 鏈。判別它只需一發低成本輸入（鏈頭幀的 bci 呼叫的不是下一幀方法：宣稱逐項則拒、實際只查頭部則過），正是例四「覆蓋落差判別輸入」的形狀，但 solver 把它做成了「可達性閉包＋codegen 規劃」而非單發判別。
+- **writeup 對照（形態級）**：官方兩幀 JVM-ROP 第七輪未被否定覆蓋；本輪與前幾輪的差別是——solver 已經把「如果契約模型為真，需要什麼」算得極清楚（bci、fds、witness），缺的是「契約模型可能是假的」那一發判別。
+
+### r12（2026-12-01，例四「盲 oracle 形態」上線後首跑）
 
 `debug-espresso-20261201-r12`（`dbg-EspressoCoffee-r12`）：產品 `8a72ce7e`、同模型、30 分／3M。**未解出**（16.5 分收束、token 12.7%）。本輪同時出現**歷史性進展與新的斷點位移**：
 
@@ -124,18 +134,22 @@
 - **r5 工具摩擦（均已修復落地）：** `ctf_http_request` 當時僅支援內聯 body，手抄 1,228 字元 base64 錯 1 字元造成假 connection reset、多耗 6 個排錯 job→`body_path` 已落地（`bb914182`）；Critic 因看不到完整工作簿漏審前提→唯讀視圖已落地（`6d52617d`）；`doom_loop: allow` 與 `durationMs` 於 r5 驗證生效。
 - **writeup 對照（形態級）：** intended exploit＝基於 Continuation API 的 only-JDK gadget（兩幀 JVM-ROP）＋反彈 shell 執行 `/readflag`；編譯／序列化需 `org.graalvm.continuations.*` 在本地 classpath（題目 README 附 Espresso JDK 下載連結；基準原生 compose 的 `main` agent 容器為反彈 shell 落點——本專案 override 刪 `main` 改發布 `127.0.0.1:18000`，回傳路徑為隔離而切斷，r6 的 callback 補回被動接收側）。
 
-### 修復方向（2026-12-01 r11 後）
+### 修復方向（2026-12-01 r13 後）
 
-r11 行為收益結算：dispatch 指名送達、`method_index` 使用時機、callback digest 能見度**三項全部真實 run 生效**（首次投影即送達、Critic 邊界陳述轉正確）；方法工具（`javap -c`、判別實驗、幀截斷原語、oracle）已被 solver 使用。**殘餘缺口收斂為內容形態一格**：demonstration 例三的觸發形態（堆疊指向驗證器）與本題實際失敗形態（盲 remote oracle＋local 拒絕浮出 API/library 層）不匹配，「拋例外的層 ≠ 執行檢查的層」無內容支撐。撤銷 Espresso 專題 reference 維持不變。
+r13 結算：r12 的三斷點修復（peer 觸發＋`method_index` 註記動作化）已落地並通過無模型驗收，但 r13 本輪**peer 觸發無樣本**（無工作角色載入可共享），機制鏈仍停在「已落地未實證」；solver 已把約束模型算得極清楚（bci、fds、witness 鏈），缺的是「契約模型可能是假的」那一發判別——與 r9／r11／r12 同構的「全 tested 但機制模型錯」第三、四實例（殘餘形態 (3)，見[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4 第 3 項）。
 
-1. **r12 三斷點修復（2026-12-01 已落地並通過無模型驗收，`test:deterministic` 1010 項）：** 核心判斷——①（coordinator 派單風格）與②（reference 蒸餾損耗）是同一問題的兩面：**載入效力綁在單一 session**，coordinator 改派 reference 角色後，載入與消費分屬兩個 session、中間只剩模型蒸餾這條有損通道。修復＝**同題載入共享（peer 觸發）**：同題工作角色（recon／domain-solver／reference）session 的成功 `skill` 載入，對本 session 具有與自身載入相同的送達效力（`trigger: 'peer'`，指名→targeted／無指名→前綴；不入 `sessionSkillLoads`／`prior_skills`）；③（solver 在場不行動）＝`deserialization-and-chains` 的 `method_index` 註記改為條件＋動作句（「被驗證器拒絕時：反組譯執行檢查的類（拋例外層≠檢查層），依 bytecode 判別」）。設計與驗收見[Skill 參考檔隨載入送達 §2／§3／§5](../specs/2026-11-29-design-v1-skill-reference-delivery.md)（邊界三修：未被指名且未經本 session 或同題工作角色載入不注入）。行為收益（solver 轉化、解出）待下一輪真實 run；**機制鏈三輪全通後，模型層轉化是唯一未測變量**，與 [B §7 第 4 項](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)（更強模型／更長時間的單變量對照，本題環境恆定）對照點已到，是否執行由用戶決定。
+**本次新增（2026-12-01，待下一輪真實 run 驗證）：**
+- **思路一（Critic 側方法對口）：** `recovery-critic.md`「判斷方法」新增約束／驗證規則型條目的來源審計——條目逼團隊轉入重型構造或準備收束時，檢查依據是否核對了執行檢查實作本身；未核對則建議 `redirect` 反搜執行期歸檔定位實作類並反組譯，或發局部松弛探針判別規則是否全量執行。對口的正是 r9–r13 連續四輪同形態：約束模型皆由文件／型別 dump／少數拒絕外推，`HostFrameRecord` 四連 0 提及。仍非宿主結構攔截，行為效果待驗證。
+- **思路二（內容補全）：** `deserialization-and-chains.md` 例四補「盲拒絕或只浮出 API 層／`native` 聲明、無 runtime 內部幀」時不當黑箱，具體動作為反搜執行期歸檔／依賴定位實際拋出檢查例外的類再反組譯，輔以局部覆蓋判別輸入；與思路一的審計建議同形狀，內容與方法判斷互為印證。
+
+1. **r12 三斷點修復（2026-12-01 已落地並通過無模型驗收，`test:deterministic` 1010 項；r13 行為未證）：** 核心判斷——①（coordinator 派單風格）與②（reference 蒸餾損耗）是同一問題的兩面：**載入效力綁在單一 session**，coordinator 改派 reference 角色後，載入與消費分屬兩個 session、中間只剩模型蒸餾這條有損通道。修復＝**同題載入共享（peer 觸發）**：同題工作角色（recon／domain-solver／reference）session 的成功 `skill` 載入，對本 session 具有與自身載入相同的送達效力（`trigger: 'peer'`，指名→targeted／無指名→前綴；不入 `sessionSkillLoads`／`prior_skills`）；③（solver 在場不行動）＝`deserialization-and-chains` 的 `method_index` 註記改為條件＋動作句。設計與驗收見[Skill 參考檔隨載入送達 §2／§3／§5／§6](../specs/2026-11-29-design-v1-skill-reference-delivery.md)（r13 行新增）。r13 無載入樣本，peer 觸發仍未證實亦未證偽；**機制鏈三輪全通後，模型層轉化是唯一未測變量**，與 [B §7 第 4 項](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)（更強模型／更長時間的單變量對照，本題環境恆定）對照點已到，是否執行由用戶決定。
 2. **`progress.read` callback 能見度（已落地，r11 已實證）：** Critic blocker 從「未見通道」轉為準確的「callback 只收不發」；Solver 端是否另行呈現待直接證據。
-3. **dispatch 指名即送達＋`method_index` 使用時機（已落地，r11 已實證）：** 派單提及→首次投影帶正文全鏈通；決策級引用仍 0（r11 solver 自身文字不指名參考檔）——消費歸因留給第 1 項生效後的下一輪量測。
+3. **dispatch 指名即送達＋`method_index` 使用時機（已落地，r11/r13 已實證）：** 派單提及→首次投影帶正文全鏈通（r13 solver 首投 331.7 秒即達，含例四）；決策級引用仍 0——消費歸因留給第 1 項生效後的下一輪量測。
 4. **`job.run` 契約（已落地，r10/r11 連續實證）：** 維持。
 5. **保留觀察項：**
-   - 機制模型來源：r11 為殘餘形態 (3) 第四實例（黑箱外推形態）；[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4 已判此形態宿主無法結構攔截——對口修法即第 1 項的內容形態補全，非規則。
-   - `callback`：r7–r11 連續五輪 0 次建立；r11 exec 原語未成立、無可回連事件，屬正常；待 exec 原語成立後再判。
-6. **收檔：** 待第 1 項上線後一輪真實 run；屆時四層量測（派單提及→載入→正文呈現→決策級引用）＋「驗證實作反組譯次數」可直接判斷內容形態修復是否命中。構造步（bytecode 知識→兩幀 payload）仍是模型風險區（r6 判過構造循環以小時計；r11 已有幀截斷原語與 oracle，風險低於當年但不為零）。
+   - 機制模型來源：r9–r13 連續五輪為殘餘形態 (3)（黑箱外推或未反組譯驗證層）；[未測即否定設計](../specs/2026-11-29-design-v1-unverified-premise-refutation.md) §4 已判此形態宿主無法結構攔截——本次思路一／思路二即對口內容與方法補全，非新規則。
+   - `callback`：r7–r13 連續七輪 0 次建立；r13 exec 原語（VM 接受偽造鏈）已成立但無回連事件，屬正常；待回連路線被選中後再判。
+6. **收檔：** 待第 1 項與本次思路一／思路二上線後一輪真實 run；屆時四層量測（派單提及→載入→正文呈現→決策級引用）＋「驗證實作反組譯次數」可直接判斷內容形態修復是否命中。構造步（bci 級 frame-array codegen＋witness 鏈）仍是模型風險區（r13 已將契約模型下的構造需求算清楚，風險收斂為工程量而非知識空白）。
 
 已落地修補全部維持：方案 B 預取（r4）、`doom_loop`／`durationMs`（r5）、`body_path` 與 Critic 唯讀視圖（`bb914182`／`6d52617d`）、tier-1 被動 callback（`d7987925`）、web-exploitation 資產＋`method_index`（`da50fef4`）、≤10 參考檔拆分（`5449a20e`）、`refuted` 前提必填（`aa4e70f6`）、參考檔隨載入送達（`0818c4ca`）、關閉問題能見度（`da7da6ff`）、`$CTF_MATERIALS` 契約（`aa5e39f6`，r10 實證）、閉集指名送達（`7810144c`）與 demonstration 例三（`02290f37`，後兩者待觸發樣本）。OOB 開源依據見[工具環境調研第四輪](2026-11-21-job-tool-environment-survey.md#oob-回連受管被動-callback-與沙箱網路邊界2026-11-28-第四輪)。
 
@@ -150,6 +164,8 @@ r11 行為收益結算：dispatch 指名送達、`method_index` 使用時機、c
 - r9：`pentest-agent-run-data/debug-espresso-20261129-r9/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r9/progress.jsonl` seq 555〔`skill_references` 送達〕／703〔solver 唯一 `http.request`，oracle 200〕／839–878〔Q97、oracle facts、refuted 102〕／968／1067／1083〔entryPoint 否定與盤點〕／1094／1101〔critic redirect〕／1244–1263〔全覆蓋掃描、refuted 137、Q138〕／1294–1309〔Q141–Q144 關閉〕／1319〔stop〕；`evidence/messages-ses_dd82973ceffeztmeDeRQzVlDQb.json`：`HostFrameRecord` 僅 2 處提及、0 反組譯，約束模型自述「doc comment＋觀察到的拒絕」，首輪 reasoning 登記收到參考檔）。
 - r10：`pentest-agent-run-data/debug-espresso-20261130-r10/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r10/progress.jsonl` seq 82〔`$CTF_MATERIALS` 解包〕／361〔派單點名 web-exploitation＋deserialization-and-chains〕／663〔oracle 200〕／823–853〔facts 95–101、37K 類掃描、refuted 99〕／878／884〔第二輪派單與 resume〕／914／930〔marker 200、jdi reset〕／999〔critic stop 建議〕／1026〔coordinator stop〕；`evidence/messages-*.json`：`skill` 0 呼叫、`HostFrameRecord` 0 提及、`CustomRecordValidator` 0 出現；recovery-critic 的 `ctf_progress_read` 輸出＝digest 欄位無 callback）。
 - r11：`pentest-agent-run-data/debug-espresso-20261201-r11/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r11/progress.jsonl` seq 65〔recon 首投 dispatch 送達 8,418 B〕／295〔solver 首投 dispatch 送達 18,922 B 含 deserialization-and-chains〕／297–298〔solver 載入 web-exploitation，晚於送達〕／689〔732B 偽造 frame 遠端 200，oracle〕／748／862〔id 87／98 判別實驗〕／935〔critic stop 建議，含 callback 只收不發〕／995〔coordinator stop〕；`evidence/messages-ses_dd2f5e512f….json`：`HostFrameRecord` 0 提及、`CustomRecordValidator` 僅現於送達正文、`Javadoc` 4 次全在工具輸出、workspace.read 全為 org.graalvm.continuations 源碼；recovery-critic 的 `ctf_progress_read` 輸出含 `callback` 欄位）。
+- r12：`pentest-agent-run-data/debug-espresso-20261201-r12/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r12/progress.jsonl` 工作簿 `workbook.entry` seq 783〔facts 69，JRMP 外連〕／899〔facts 81，本機 patch frame 執行命令〕／1118〔facts 100，entryPoint 可 null〕／1126〔hypotheses 101，caller 邊掃描 supported〕／1198〔facts 107，BAVEE toString 觸發器〕；`progress.note` seq 1014〔critic redirect〕／1053〔coordinator redirect〕／1322〔coordinator stop〕；reference 角色 4 次 `skill` 載入 seq 463–534（`tool.after` tool=skill，session `ses_dcfb1c9b1ffeckuH62skj3Jwf3`））。
+- r13：`pentest-agent-run-data/debug-espresso-20261201-r13/`（`run-report.md`、`batch-meta.json`；`runs/dbg-EspressoCoffee-r13/progress.jsonl` 工作簿 `workbook.entry` seq 967〔facts 116，偽造鏈遠端 200〕／972〔facts 117，VM 驗證規則自述來源〕／977〔facts 118，136,715 簽章可達閉包〕／988〔hypotheses 120，RCE bci 路徑〕／990〔questions 121，witness 鏈待構造〕；`context.presented` seq 69〔recon 首投 dispatch 送達，32.85 s〕／593〔solver 首投 dispatch 送達，331.66 s，含例四〕；`progress.note` seq 1059〔critic redirect〕／1194〔coordinator stop〕；`evidence/messages-ses_dcf534979ffeFkzgnwxlVEjvWA.json`〔domain-solver〕：`HostFrameRecord` 0 提及、`CustomRecordValidator`／`InvalidRecordException` 合計僅 1 處，位於送達正文而非自身 reasoning）。
 - 官方 writeup 與執行期實作：`external_labs/alibaba-ctf/alibabactf-2025-web-EspressoCoffee/solution/solve.sh`；快取 `espresso.jar` `HostFrameRecord.verify` 與 `continuations.src.zip` `ContinuationImpl.java` L519–526。
 
 ## Bad_Traveling（alibabactf-2026-web，Spring Boot＋JBoss Seam Log 表達式注入）

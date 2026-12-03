@@ -78,6 +78,7 @@
 | --- | --- | --- | --- |
 | r9（EspressoCoffee，2026-11-30） | `38b91a98`（舊字母序前綴規則） | 派單未測指名／載入 1 次／送達 1 次（3 檔，21,852 B，含 `deserialization-and-chains.md`＋2 無關檔） | 送達通道與 24 KB 護欄生效；送達後行為同向但決策級引用 0、且驗證實作仍 0 次反組譯（反駁「送達即保證採用」）；暴露字母序前綴截斷後 5 檔與夾帶無關檔問題 |
 | r10（EspressoCoffee，2026-11-30） | `02290f37`（dispatch 閉集指名上線後） | 派單點名 `web-exploitation（deserialization-and-chains）`／**載入 0 次**／送達 0 次 | 載入本身為裁量門；`targeted`/`files`、首次帶正文 full、同版本 supplement 與 compaction 重送均無實測樣本，機制既未證實亦未證偽 |
+| r13（EspressoCoffee，2026-12-01） | `117faa06`（peer 觸發＋`method_index` 註記動作化上線後） | dispatch 送達 2 次（recon、solver 首投含例四）／`skill` 載入 0 次／**peer 觸發本輪無樣本**（無工作角色載入可共享） | peer 機制仍無實測樣本；送達通道與動作化註記均在場但未被行動化（驗證實作仍 0 次反組譯），約束模型來源問題第三、四實例（詳見[逐題分析 EspressoCoffee 節](../analysis/2026-11-26-ctf-challenge-analyses.md#espressocoffeealibabactf-2025-webjava-反序列化)） |
 
 詳見[逐題分析 EspressoCoffee 節](../analysis/2026-11-26-ctf-challenge-analyses.md#espressocoffeealibabactf-2025-webjava-反序列化)。
 
