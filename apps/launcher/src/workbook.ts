@@ -38,7 +38,7 @@ export interface WorkbookHost {
   goal:{challenge:string;materials:string[];submission:unknown};
   candidate_host:{packages:string[];completions:unknown[]};
 }
-export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;test?:string;evidence_refs:string[];related_ids:number[];premises?:WorkbookPremise[]}
+export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;test?:string;evidence_refs:string[];related_ids:number[];premises?:WorkbookPremise[];supersedes?:number}
 
 /** Active entries: slotted decisions not superseded by any later slotted decision of the same challenge. */
 export function activeEntries(rows:any[]):WorkbookEntry[] {
@@ -47,10 +47,11 @@ export function activeEntries(rows:any[]):WorkbookEntry[] {
   return notes.filter(r=>!superseded.has(Number(r.id))).map(r=>{const n=r.note_json;return {
     id:Number(r.id),sequence:Number(r.sequence),slot:n.slot,role:r.role??'recon',...(typeof n.status==='string'?{status:n.status}:{}),text:String(n.text??''),
     ...(typeof n.scope==='string'?{scope:n.scope}:{}),...(typeof n.test==='string'?{test:n.test}:{}),evidence_refs:Array.isArray(n.evidence_refs)?n.evidence_refs:[],related_ids:Array.isArray(n.related_ids)?n.related_ids:[],
-    ...(Array.isArray(n.premises)?{premises:n.premises as WorkbookPremise[]}:{})};});
+    ...(Array.isArray(n.premises)?{premises:n.premises as WorkbookPremise[]}:{}),...(typeof n.supersedes==='number'?{supersedes:n.supersedes}:{})};});
 }
 
-const present=({sequence:_s,...e}:WorkbookEntry)=>e;
+// Role views (Recon/Solver/Engineer) keep their established shape: revision provenance is a Recovery Critic field only.
+const present=({sequence:_s,supersedes:_p,...e}:WorkbookEntry)=>e;
 
 /**
  * Omission rule (team-decision design §6.1, 2026-11-19): compress to short rows before dropping anything, and never drop
@@ -134,6 +135,10 @@ export function workbookView(rows:any[],role:WorkbookRole,host:WorkbookHost) {
 
 /** Coordinator view (team-decision design §6.1): restricted fields, one-line facts, no candidate text, cleaned again at presentation. */
 export const COORDINATOR_MAX_CHARS=8000,COORDINATOR_LINE=120;
+/** Recovery Critic full rows: one-line text/scope cap for facts and refuted entries (reviewing their wording is its job); the Coordinator keeps COORDINATOR_LINE. */
+export const CRITIC_LINE=200;
+/** Recovery Critic full rows of refutations: at most this many tested premises, each a cleaned statement prefix plus its refs' mechanical kinds. */
+export const TESTED_PREMISES_MAX=4,TESTED_PREMISE_CHARS=80;
 /** Slots whose evidence refs the Coordinator sees next to the text: the support behind a fact, a refuted route or a hypothesis travels with it. */
 const REF_SLOTS=new Set<WorkbookSlot>(['facts','refuted','hypotheses']);
 export interface ChallengeProvenance {
@@ -147,7 +152,9 @@ export interface CoordinatorChallenge {
   host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string};unreviewed_refutations?:number[]};
   provenance?:ChallengeProvenance;
 }
-type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;scope?:string;test?:string;evidence_refs?:string[];ref_kinds?:EvidenceRefSourceKind[];premises?:WorkbookPremise[];tested_non_exec_count?:number;pre_critic_refs?:number};
+type TestedPremise={statement:string;ref_kinds:EvidenceRefSourceKind[]};
+type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;scope?:string;test?:string;evidence_refs?:string[];ref_kinds?:EvidenceRefSourceKind[];premises?:WorkbookPremise[];tested_non_exec_count?:number;pre_critic_refs?:number;supersedes?:number;tested_premises?:TestedPremise[]};
+const clip=(text:string,max:number)=>{const chars=Array.from(text);return chars.length>max?chars.slice(0,max-1).join('')+'…':text;};
 /** Premise count summary: tested vs assumed counts plus mechanical provenance/chronology flags when non-zero. */
 const premiseCount=(e:CoordinatorEntry)=>({
   ...(e.premises?.length?{premises_count:e.premises.length,assumed_count:e.premises.filter(p=>p.status==='assumed').length}:{}),
@@ -162,6 +169,7 @@ const coordinatorShort=(e:CoordinatorEntry)=>({id:e.id,role:e.role,...(e.status=
 const CLOSED_QUESTIONS_MAX=8;
 interface ClosedQuestion {id:number;sequence:number;status:string;text:string}
 export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:number|null,clean:(text:string)=>string,maxChars=COORDINATOR_MAX_CHARS,role:'coordinator'|'recovery-critic'='coordinator') {
+  const critic=role==='recovery-critic',line=critic?CRITIC_LINE:COORDINATOR_LINE;
   const failed:Record<number,'assembly_failed'>={},truncated:number[]=[],omitted=new Map<number,Omission>(),lost:number[]=[];
   type Row=Pressured&{e:CoordinatorEntry};
   const sections=challenges.map(c=>{
@@ -178,16 +186,19 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
         const base={id:e.id,sequence:e.sequence,slot:e.slot,role:e.role};
         if(e.slot==='candidate'){entries.push({...base,status:e.status,evidence_refs:e.evidence_refs.map(clean)});continue;}
         let text=clean(raw.text);
-        if((e.slot==='facts'||e.slot==='refuted')&&text.length>COORDINATOR_LINE){text=text.slice(0,COORDINATOR_LINE-1)+'…';truncated.push(e.id);}
+        if((e.slot==='facts'||e.slot==='refuted')&&Array.from(text).length>line){text=clip(text,line);truncated.push(e.id);}
         let scope:string|undefined;
-        if(role==='recovery-critic'&&REF_SLOTS.has(e.slot)&&typeof raw?.scope==='string'){
+        if(critic&&REF_SLOTS.has(e.slot)&&typeof raw?.scope==='string'){
           scope=clean(raw.scope);
-          if(scope.length>COORDINATOR_LINE)scope=scope.slice(0,COORDINATOR_LINE-1)+'…';
+          if(Array.from(scope).length>line)scope=clip(scope,line);
         }
         const test=e.slot==='hypotheses'&&typeof raw?.test==='string'?clean(raw.test):undefined;
         const ref_kinds=prov&&REF_SLOTS.has(e.slot)&&e.evidence_refs.length>0?summarizeEvidenceKinds(e.evidence_refs,prov.refKinds):undefined;
         const isRefutation=e.slot==='refuted'||(e.slot==='hypotheses'&&e.status==='refuted');
         const tested_non_exec_count=prov&&isRefutation&&e.premises?countTestedNonExecPremises(e.premises,prov.refKinds):0;
+        // Recovery Critic: what a refutation's tested premises claim and which kinds of evidence back them (statement cleaned twice, at most 80 characters).
+        const tested_premises=critic&&isRefutation&&e.premises?e.premises.filter(p=>p.status==='tested').slice(0,TESTED_PREMISES_MAX)
+          .map(p=>({statement:clip(clean(clean(p.statement)),TESTED_PREMISE_CHARS),ref_kinds:summarizeEvidenceKinds(p.refs,prov?.refKinds)})):[];
         let pre_critic_refs=0;
         if(prov&&isRefutation&&prov.lastCriticSeq!=null&&prov.entrySeq&&prov.refSeq){
           const entrySeq=prov.entrySeq.get(e.id);
@@ -205,7 +216,9 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
           ...(ref_kinds?{ref_kinds}:{}),
           ...((e.slot==='refuted'||e.slot==='hypotheses')&&e.premises?{premises:e.premises.map(p=>({statement:clean(p.statement),status:p.status,refs:p.refs.map(clean)}))}:{}),
           ...(tested_non_exec_count>0?{tested_non_exec_count}:{}),
-          ...(pre_critic_refs>0?{pre_critic_refs}:{})});
+          ...(pre_critic_refs>0?{pre_critic_refs}:{}),
+          ...(critic&&e.supersedes!==undefined?{supersedes:e.supersedes}:{}),
+          ...(tested_premises.length?{tested_premises}:{})});
       }catch{failed[e.id]='assembly_failed';}
     }
     const shown=new Map<WorkbookSlot,Row[]>();
@@ -214,7 +227,7 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
       shown.set(slot,all.map((e,i)=>({e,short:i<full,slot:e.slot,...(e.status===undefined?{}:{status:e.status}),id:e.id,sequence:e.sequence})));
     }
     const updated=Math.max(0,...c.rows.map(r=>Number(r.updated_at??r.created_at??0)));
-    const closedQuestions=closed.sort((a,b)=>a.sequence-b.sequence).slice(-CLOSED_QUESTIONS_MAX).map(({sequence:_q,text,...q})=>({...q,text:text.length>COORDINATOR_LINE?text.slice(0,COORDINATOR_LINE-1)+'…':text}));
+    const closedQuestions=closed.sort((a,b)=>a.sequence-b.sequence).slice(-CLOSED_QUESTIONS_MAX).map(({sequence:_q,text,...q})=>({...q,text:clip(text,COORDINATOR_LINE)}));
     return {id:c.id,updated,shown,host:c.host,collapsed:false,closedQuestions};
   });
   const ids=(short:boolean)=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat()).filter(r=>r.short===short).map(r=>r.id).sort((a,b)=>a-b);
@@ -222,16 +235,17 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
     remaining_min:remainingMin,
     challenges:sections.map(s=>s.collapsed
       ?{challenge:s.id,collapsed:true,active:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.length]))}
-      :{challenge:s.id,...(role==='recovery-critic'&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,...e}=r.e;const counts=premiseCount(r.e);
-        // Coordinator: counts only (plus has_test boolean). Recovery Critic: scope, ref_kinds, hypothesis test, counts plus the text of assumed premises; tested
-        // premises are answerable from the entry's evidence refs, so their text is not repeated into a view that sits near its cap.
-        if(role!=='recovery-critic')return {...e,...(test!==undefined?{has_test:true as const}:{}),...counts};
-        return {...e,...(scope!==undefined?{scope}:{}),...(ref_kinds?.length?{ref_kinds}:{}),...(test!==undefined?{test}:{}),...counts,...(premises?.some(p=>p.status==='assumed')?{assumed_premises:premises.filter(p=>p.status==='assumed').map(p=>p.statement)}:{})};})])),...s.host}),
+      :{challenge:s.id,...(critic&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,supersedes,tested_premises,...e}=r.e;const counts=premiseCount(r.e);
+        // Coordinator: counts only (plus has_test boolean). Recovery Critic: scope, ref_kinds, hypothesis test, counts, the text of assumed premises, the
+        // entry it superseded (supersedes_id, so a revised fact stays visible as a revision) and a short tested-premise summary with ref kinds.
+        if(!critic)return {...e,...(test!==undefined?{has_test:true as const}:{}),...counts};
+        return {...e,...(supersedes!==undefined?{supersedes_id:supersedes}:{}),...(scope!==undefined?{scope}:{}),...(ref_kinds?.length?{ref_kinds}:{}),...(test!==undefined?{test}:{}),...counts,
+          ...(premises?.some(p=>p.status==='assumed')?{assumed_premises:premises.filter(p=>p.status==='assumed').map(p=>p.statement)}:{}),...(tested_premises?.length?{tested_premises}:{})};})])),...s.host}),
     coverage:{failed_ids:Object.keys(failed).map(Number).sort((a,b)=>a-b),failed_reasons:failed,truncated_ids:[...truncated].sort((a,b)=>a-b),
       omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries(omitted),collapsed:sections.filter(s=>s.collapsed).map(s=>s.id),max_chars:maxChars,
       full_ids:ids(false),short_ids:ids(true),
       ...(lost.length?{capacity_shortfall:true as const,protected_omitted_ids:[...lost].sort((a,b)=>a-b)}:{})},
-    guidance:role==='recovery-critic'
+    guidance:critic
       ?'Read-only workbook view for Recovery Critic: entries written by Recon/Solver/Coordinator, cleaned and restricted; not tool facts. Short rows carry only id, slot, author role and status; open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. You cannot write workbook entries or call recon.read; inspect active entries and host state directly, and record your judgement with progress.note. Later context blocks carry changes by entry id.'
       :'Workbook entries written by Recon/Solver/Coordinator, cleaned and restricted for coordination; not tool facts. Short rows carry only id, slot, author role and status; open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. Write or close questions with recon.note (challenge, slot=questions, supersedes). Later context blocks carry changes by entry id: upserted entries (with challenge and slot) replace or add, removed ids leave the view, changed challenge headers (host facts or collapsed state) replace the header, and remaining_min/coverage are repeated only when they change.',
   });

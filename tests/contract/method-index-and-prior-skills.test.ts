@@ -276,8 +276,16 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
     // 5. Excluded roles never receive method_index
     const engFull = parseBody(await prepare(service, 'engineer-1', { messageID: 'em1', placement: 'chat.message' }));
     expect(engFull.method_index).toBeUndefined();
-    const criticFull = parseBody(await prepare(service, 'critic-1', { messageID: 'crm1', placement: 'chat.message' }));
-    expect(criticFull.method_index).toBeUndefined();
+    // Role-review design §2.2 (C2): the Recovery Critic's first full workbook view carries the same method_index as the Coordinator, and no delta repeats it.
+    const criticFullProjection = await prepare(service, 'critic-1', { messageID: 'crm1', placement: 'chat.message' });
+    const criticFull = parseBody(criticFullProjection);
+    expect(criticFull).toMatchObject({ mode: 'full', method_index: expectedLines });
+    store.note({ run: 'A', challenge: 'X', session: 'solver-1', role: 'domain-solver', call: 'q-critic', message: 'm-critic' }, { slot: 'questions', text: 'critic delta question' }, () => true);
+    const criticDelta = parseBody(await prepare(service, 'critic-1', { placement: 'tool.execute.after', callID: 'crc1', visibleVersion: criticFullProjection.version }));
+    expect(criticDelta.mode).toBe('delta');
+    expect(criticDelta.method_index).toBeUndefined();
+    expect(parseBody(await prepare(service, 'critic-1', { placement: 'compacting' }))).toMatchObject({ mode: 'full', method_index: expectedLines });
+    expect(service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'critic-1').at(-1)!.detail).toMatchObject({ delivery: 'compaction_context', method_index_count: 5 });
     await expect(prepare(service, 'verifier-1', { messageID: 'vm1', placement: 'chat.message' })).resolves.toEqual({});
     await expect(prepare(service, 'intake-1', { messageID: 'im1', placement: 'chat.message' })).resolves.toEqual({});
     await expect(prepare(service, 'strategy-1', { messageID: 'stm1', placement: 'chat.message' })).resolves.toEqual({});

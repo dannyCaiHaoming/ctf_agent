@@ -832,7 +832,7 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
     await service.stopAll('test');
   });
 
-  it('under view pressure the assumed count survives on short rows, and tested premise text never enters the Critic view', async () => {
+  it('under view pressure the assumed count survives on short rows; a tested premise reaches the Critic only as a short tested_premises summary', async () => {
     const {service, note, store} = fixture();
     await note('recon', OPEN_QUESTION);
     // Four premises per entry, three of them assumed, each at the statement cap: the densest legal refuted entry.
@@ -851,8 +851,8 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
     expect(coordinator.chars).toBeLessThanOrEqual(8000);
     expect(JSON.stringify(coordinator.view)).not.toContain('assumed_premises');
 
-    // A tested premise's text is not repeated into the Critic view; its evidence ref already answers it.
-    // A real published artifact supplies the evidence ref, as in any run.
+    // Role-review design §2.2 (C2): a tested premise reaches the Critic full row as {statement, ref_kinds} only, never as assumed_premises,
+    // and never reaches the Coordinator. A real published artifact supplies the evidence ref, as in any run.
     await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: 'ww-p', messageID: 'wm-p', args: {path: 'work/premise.txt', content: 'synthetic settling observation'}});
     const pub = await service.handle('recon', 'tool.execute', {tool: 'artifact.publish', callID: 'ap-p', messageID: 'am-p', args: {source: 'file', path: 'work/premise.txt'}}) as {ref: string};
     const testedOnly = await note('solver-a', {slot: 'refuted', text: 'route excluded on an observed premise', evidence_refs: [pub.ref], premises: [{statement: 'observed premise text', status: 'tested', refs: [pub.ref]}]});
@@ -861,7 +861,8 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
     const tEntry = critic2.challenges[0].slots.refuted.find((e: any) => e.id === testedOnly.id);
     expect(tEntry).toMatchObject({premises_count: 1, assumed_count: 0});
     expect(tEntry).not.toHaveProperty('assumed_premises');
-    expect(JSON.stringify(tEntry)).not.toContain('observed premise text');
+    expect(tEntry.tested_premises).toEqual([{statement: 'observed premise text', ref_kinds: ['unknown']}]);
+    expect(JSON.stringify(coordinatorProjection([{id: 'X', rows: rows2, host}], 30, (t: string) => t).view)).not.toContain('observed premise text');
     await service.stopAll('test');
   });
 });
@@ -1247,13 +1248,16 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     store.close();
   });
 
-  it('Gap 1: exposes cleaned, 120-char-bounded scope on Critic full rows while keeping Coordinator whitelisted', async () => {
+  it('Gap 1: exposes cleaned, CRITIC_LINE-bounded scope on Critic full rows while keeping Coordinator whitelisted', async () => {
     const {store, service, note} = fixture();
     withCritic(service);
     const factScope = `only checks header pair ${RUN_SECRET} ` + 's'.repeat(95);
+    // Store-cleaned on write (SECRET at the 160-char scope cap expands to a longer marker): a scope beyond CRITIC_LINE is truncated at presentation.
+    const longScope = (SECRET + ' ').repeat(4).slice(0, 160);
     const refScope = 'scan predicate: class filter on static index only';
     const hypScope = 'narrow branch path only';
     const f = await note('recon', {slot: 'facts', text: 'parsed header rule', scope: factScope});
+    const fLong = await note('recon', {slot: 'facts', text: 'second header rule', scope: longScope});
     await note('recon', OPEN_QUESTION);
     const r = await note('solver-a', {slot: 'refuted', text: 'no sink in filtered subset', scope: refScope, premises: ASSUMED});
     const h = await note('solver-a', {slot: 'hypotheses', text: 'alternate tail bypasses check', status: 'open', scope: hypScope});
@@ -1269,9 +1273,12 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(critic.projection.text).not.toContain(RUN_SECRET);
     const kx = section(critic.payload, 'X');
     const cf = kx.slots.facts.find((e: any) => e.id === f.id);
-    expect(Array.from(cf.scope as string).length).toBe(120);
-    expect((cf.scope as string).endsWith('…')).toBe(true);
+    expect(cf.scope).toContain('<redacted>');
+    expect(cf.scope.endsWith('…')).toBe(false);
     expect(cf.scope).not.toContain(RUN_SECRET);
+    const cfLong = kx.slots.facts.find((e: any) => e.id === fLong.id);
+    expect(cfLong.scope).not.toContain(SECRET);
+    expect(Array.from(cfLong.scope as string).length).toBeLessThanOrEqual(200);
     expect(critic.payload.workbook.coverage.truncated_ids).not.toContain(f.id);
     expect(kx.slots.refuted.find((e: any) => e.id === r.id).scope).toBe(refScope);
     expect(kx.slots.hypotheses.find((e: any) => e.id === h.id).scope).toBe(hypScope);
@@ -1281,7 +1288,7 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     store.close();
   });
 
-  it('Gap 3: classifies evidence_refs provenance mechanically, records non-exec tested counts without blocking, and never leaks tested text to Critic', async () => {
+  it('Gap 3: classifies evidence_refs provenance mechanically, records non-exec tested counts without blocking, and shows tested text only as Critic tested_premises', async () => {
     const kinds = new Map<string, string>([['ref-http', 'http'], ['ref-job', 'job'], ['ref-file', 'file']]);
     expect(classifyEvidenceRef('ref-http', kinds)).toBe('http');
     expect(classifyEvidenceRef('ref-job', kinds)).toBe('job');
@@ -1328,9 +1335,13 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(cx.slots.hypotheses.find((e: any) => e.id === execBacked.id)).not.toHaveProperty('tested_non_exec_count');
     expect(cx.slots.refuted.find((e: any) => e.id === nonExec.id)).not.toHaveProperty('ref_kinds');
 
+    // Role-review design §2.2 (C2) replaces the earlier no-tested-text rule: the Critic full row carries tested_premises (statement + ref_kinds); the Coordinator never does.
+    expect(coord.projection.text).not.toContain('secret tested premise wording');
+    expect(coord.projection.text).not.toContain('tested_premises');
     const critic = await criticView(service);
-    expect(critic.projection.text).not.toContain('secret tested premise wording must not reach Critic');
     const kx = section(critic.payload, 'X');
+    expect(kx.slots.refuted.find((e: any) => e.id === nonExec.id).tested_premises).toEqual([{statement: 'secret tested premise wording must not reach Critic', ref_kinds: ['file', 'lesson']}]);
+    expect(kx.slots.hypotheses.find((e: any) => e.id === execBacked.id).tested_premises).toEqual([{statement: 'job probe failed consistently', ref_kinds: ['job']}]);
     expect(kx.slots.refuted.find((e: any) => e.id === nonExec.id)).toMatchObject({ref_kinds: ['file', 'lesson'], tested_non_exec_count: 1});
     expect(kx.slots.hypotheses.find((e: any) => e.id === execBacked.id)).toMatchObject({ref_kinds: ['file', 'job']});
     expect(kx.slots.hypotheses.find((e: any) => e.id === execBacked.id)).not.toHaveProperty('tested_non_exec_count');

@@ -33,7 +33,7 @@ import { CandidatePackages } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
 import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, writeWorkspace, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
-import { fingerprintJson, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote } from './progress-ledger.js';
+import { criticReviewApplies, fingerprintJson, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, type CriticReview } from './progress-ledger.js';
 
 export const ROLES = ['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic'] as const;
 export type Role = typeof ROLES[number];
@@ -108,6 +108,13 @@ export interface RunBudget {
   targetUnreachableRefusals?: number;
   /** G §4.7: minimum span from the first to the latest counted refusal, in milliseconds. */
   targetUnreachableSpanMs?: number;
+  /**
+   * Role-review design §3.2 (M5): consecutive identical (tool, outcomeFingerprint) results of http.request/job.run within one
+   * domain-solver execution that switch it to closure. Safe integer >= 2; absent means OFF.
+   */
+  solverStagnationThreshold?: number;
+  /** Role-review design §3.2 (M5): remaining binding time (ms) at or below which a running domain-solver switches to closure. Positive safe integer; absent means OFF. */
+  solverClosureReserveMs?: number;
 }
 
 export interface Binding {
@@ -169,10 +176,17 @@ export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.sear
 export const EXPERIENCE_TOOLS = ['recon.note','recon.read','experience.search','experience.read'] as const;
 export const PROGRESS_TOOLS = ['progress.read', 'progress.note'] as const;
 export const MANAGED_TOOLS = [...INTAKE_TOOLS, 'challenge.assign', 'challenge.unassign', 'task.stop', 'verification.read', 'completion.request', ...PROGRESS_TOOLS, ...EXPERIENCE_TOOLS, ...SOLVER_TOOLS];
-interface Resource { run: string; sessionID: string; challengeId: string; callID: string; tool: string; state: 'active' | 'settled' | 'unknown'; result?: string; job?: string; controller: AbortController; deadline: number; execution?: string; timer?: ReturnType<typeof setTimeout>; done?: Promise<unknown>; detachRpc?: () => void }
+interface Resource { run: string; sessionID: string; challengeId: string; callID: string; tool: string; state: 'active' | 'settled' | 'unknown'; result?: string; job?: string; controller: AbortController; deadline: number; execution?: string; timer?: ReturnType<typeof setTimeout>; done?: Promise<unknown>; detachRpc?: () => void;
+  /** Hashed/structured facts of the captured result (status, body sha256, sizes) feeding outcomeFingerprint; never raw bytes. */
+  outcome?: Record<string, unknown> }
 interface TaskStopResult { state: 'stopped' | 'unknown' | 'completed' | 'failed'; resources: 'settled' | 'unknown'; sessionAbort: 'confirmed' | 'unknown' | 'not_required'; executionRef?: string }
 interface ReconTurns { admittedTurns: number; state: 'exploration' | 'closure' | 'exhausted' }
 interface ReconStop { reason: string; refs: string[]; result?: TaskStopResult }
+/** Role-review design §3.2 (M5): mechanical phase of one domain-solver execution; a new execution (new ref) starts in exploration. */
+interface SolverClosure { state: 'exploration' | 'closure'; reason?: string; lastOutcomeKey?: string; streak: number; seenArtifactHashes: Set<string> }
+/** Tools a domain-solver in closure may no longer start: new exploration only. Publication, workbook, reads and cancellation stay usable. */
+const SOLVER_CLOSURE_DENIED = ['http.request', 'job.run', 'callback.create'];
+const SOLVER_CLOSURE_DENIAL = 'solver closure: exploration disabled — publish needed materials, update workbook, and hand back to Coordinator';
 interface Execution { mode: 'sync' | 'background'; source: ChildSource; resultFacts: ChildResult | null; recon?: ReconTurns; reconStop?: ReconStop; version?: string; ref: string; run: string; parent: string; callID: string; role: Role; challengeId?: string; dispatchedAt?: number; modelCalls?: number; childID?: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'cancelled'; delivered: boolean; noticeMessageID?: string; delivery?: 'queued' | 'consumed' | 'suppressed' | 'stop_reply'; lateResult?: string; initialOutput?: string; result?: string }
 /** Result-delivery view of a synchronous dispatch. Identity, source and facts live only on its Execution (the accessors below), so the two cannot disagree. */
 interface SyncCall {parent:string;callID:string;role:Role;execution:string;childID?:string;source:ChildSource;state: 'active' | 'reading' | 'done'; fingerprint:string;displayed:boolean;facts?:ChildResult|null}
@@ -227,6 +241,8 @@ export class ControlService {
   private admittedJobs = 0;
   /** This ControlService owns one run. Challenge keys survive all recon executions/sessions in that run. */
   private readonly reconTurns = new Map<string, ReconTurns>();
+  /** Keyed by execution ref (not session), so every new domain-solver dispatch starts in exploration. */
+  private readonly solverClosures = new Map<string, SolverClosure>();
   private seq = 0;
   /** Epoch ms of construction; audit `t` is relative to it. */
   readonly startedAt = Date.now();
@@ -311,6 +327,9 @@ export class ControlService {
     } = options.budget;
     if (!Number.isSafeInteger(refusals) || refusals < 0) throw new Error('invalid target unreachable refusals');
     if (!Number.isSafeInteger(spanMs) || spanMs <= 0) throw new Error('invalid target unreachable span');
+    const { solverStagnationThreshold: stagnation, solverClosureReserveMs: reserve } = options.budget;
+    if (stagnation !== undefined && (!Number.isSafeInteger(stagnation) || stagnation < 2)) throw new Error('invalid solver stagnation threshold');
+    if (reserve !== undefined && (!Number.isSafeInteger(reserve) || reserve <= 0)) throw new Error('invalid solver closure reserve');
     this.reachability = new TargetReachability({ refusals, spanMs, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
       onChange: change => this.recordTargetUnreachable(change) });
     this.deployment = effectiveDeployment(options.deployment);
@@ -586,12 +605,17 @@ export class ControlService {
   }
   /** Mechanical provenance & audit-sequence facts for Coordinator/Critic workbook views; never judges truth. */
   private auditProvenance(run:string,challenge:string,rows:any[]) {
+    // Only Critic notes that apply to this challenge (naming it, or legacy notes naming none) count: a review of challenge A never clears B.
     let lastCriticSeq:number|null=null;
+    const reviews:CriticReview[]=[];
     const refSeq=new Map<string,number>(),entrySeq=new Map<number,number>();
     for(const a of this.audit) {
       if(!a.allow)continue;
       const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
-      if(a.op==='progress.note'&&a.role==='recovery-critic')lastCriticSeq=a.seq;
+      if(a.op==='progress.note'&&a.role==='recovery-critic') {
+        const review:CriticReview={seq:a.seq,...(typeof d?.challenge==='string'?{challenge:d.challenge}:{}),...(Array.isArray(d?.reviewed_ids)?{reviewed_ids:(d!.reviewed_ids as unknown[]).filter((id):id is number=>typeof id==='number')}:{})};
+        if(criticReviewApplies(review,challenge)){reviews.push(review);lastCriticSeq=a.seq;}
+      }
       if((a.op==='artifact.published'||a.op==='package.published'||a.op==='recon.snapshot')&&d&&typeof d.ref==='string') {
         const ch=a.challengeId??((d.source as Record<string,unknown>|undefined)?.challenge as string|undefined);
         if(!ch||ch===challenge)refSeq.set(d.ref,a.seq);
@@ -599,7 +623,7 @@ export class ControlService {
       if(a.op==='workbook.entry'&&d&&d.challenge===challenge&&typeof d.id==='number')entrySeq.set(d.id,a.seq);
     }
     const unreviewedRefutations=activeEntries(rows)
-      .filter(e=>(e.slot==='refuted'||(e.slot==='hypotheses'&&e.status==='refuted'))&&entrySeq.has(e.id)&&(lastCriticSeq===null||entrySeq.get(e.id)!>lastCriticSeq))
+      .filter(e=>(e.slot==='refuted'||(e.slot==='hypotheses'&&e.status==='refuted'))&&entrySeq.has(e.id)&&!isRefutationReviewed({id:e.id,challenge,seq:entrySeq.get(e.id)!},reviews))
       .sort((a,b)=>entrySeq.get(a.id)!-entrySeq.get(b.id)!)
       .slice(-16)
       .map(e=>e.id)
@@ -626,6 +650,7 @@ export class ControlService {
       ...(entry.status===undefined?{}:{status:entry.status}),...(typeof a.supersedes==='number'?{supersedes:a.supersedes}:{}),
       ...(entry.premises?{premises_tested:entry.premises.filter(p=>p.status==='tested').length,premises_assumed:entry.premises.filter(p=>p.status==='assumed').length,tested_non_exec}:{}),
       ...(evidence_kinds?{evidence_kinds}:{}),...(has_test?{has_test}:{}),text});
+    this.resetSolverStreak(sessionID);
   }
   private checkExperience(binding:Binding,name:string) {
     if(!this.options.experienceStore)throw new ControlDenied('experience storage unavailable');
@@ -661,7 +686,7 @@ export class ControlService {
     const run=this.options.runId??'run',challenge=binding.challengeId!,quota=this.reconTurns.get(challenge);
     const execution=[...this.executions.values()].find(e=>e.childID===binding.sessionID&&e.state==='running');
     const handoffs=view.all.filter(e=>e.kind==='handoff').map(e=>e.id);
-    const now=Date.now(),turn=this.turnExecution(binding);
+    const now=Date.now(),turn=this.turnExecution(binding),solver=this.refreshSolverClosure(binding);
     return {
       in_flight:{record_ids:view.in_flight_ids,resources:this.resourceSnapshot().filter(r=>r.run===run&&r.challengeId===challenge&&r.state!=='settled').map(r=>({session:r.sessionID,callID:r.callID,tool:r.tool,state:r.state,job:r.job??null,deadline:r.deadline}))},
       publications:this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===challenge).map(p=>({ref:p.ref,kind:p.source.kind,session:p.source.sessionID??null,sha256:p.sha256,size:p.size})),
@@ -671,7 +696,9 @@ export class ControlService {
         turn_elapsed_min:turn?.dispatchedAt===undefined?null:Math.floor(Math.max(0,now-turn.dispatchedAt)/60000),
         turn_model_calls:turn?(turn.modelCalls??0):null,
         recon:binding.role==='recon'&&this.options.budget.reconMaxModelCalls!==undefined?{admitted_turns:quota?.admittedTurns??0,max_turns:this.options.budget.reconMaxModelCalls,closure_reserve:this.options.budget.reconClosureReserve??null}:null},
-      closure:{state:binding.role==='recon'?quota?.state??'exploration':null,stop:execution?.reconStop?.reason??null,run_stop:this.stopReason??null},
+      // M5: only when a solver trigger is configured; otherwise the solver keeps the pre-existing closure shape.
+      closure:binding.role==='domain-solver'&&(this.options.budget.solverStagnationThreshold!==undefined||this.options.budget.solverClosureReserveMs!==undefined)?{state:solver?.state??'exploration',reason:solver?.reason??null,stop:null,run_stop:this.stopReason??null}:
+        {state:binding.role==='recon'?quota?.state??'exploration':null,stop:execution?.reconStop?.reason??null,run_stop:this.stopReason??null},
       handoff:{recorded_ids:handoffs,snapshots:this.audit.filter(a=>a.op==='recon.snapshot'&&a.allow&&handoffs.includes(Number((a.detail as any)?.handoff_id))).map(a=>({handoff_id:(a.detail as any).handoff_id,ref:(a.detail as any).ref}))},
       process_storage:this.processFailures.has(challenge)?{state:'paused',...this.processFailures.get(challenge)}:{state:'available'},
       gaps:[...view.gaps,...(this.processFailures.has(challenge)?['process storage paused; history may be incomplete']:[])],
@@ -880,7 +907,8 @@ export class ControlService {
     }).filter(c=>c.active).map(({active:_a,...c})=>c);
     const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-Date.now())/60000),clean,undefined,binding.role==='recovery-critic'?'recovery-critic':'coordinator');
     const settings=this.contextSettings();
-    const installed=binding.role==='coordinator'&&settings.methodIndex?await this.getInstalledSkills():[];
+    // The Recovery Critic gets the same method_index as the Coordinator, to check a skill/reference capabilityGap against what this run installed.
+    const installed=(binding.role==='coordinator'||binding.role==='recovery-critic')&&settings.methodIndex?await this.getInstalledSkills():[];
     const methodIndex=installed.map(s=>s.line);
     const current=coordinatorBase(workbook.view,digest),version=current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
@@ -1391,12 +1419,69 @@ export class ControlService {
     // The failed attempt's scope survives session replacement; reads, cancellation and fixed handoff remain usable.
     if(binding.challengeId&&this.processFailures.has(binding.challengeId)&&!PROCESS_CLOSURE_TOOLS.includes(name))
       throw new ControlDenied('history persistence failed; exploration paused for challenge');
+    this.checkSolverClosure(binding, name);
     const quota = this.reconQuota(binding);
     if (!quota) return;
     this.checkReconExhausted(binding, quota);
     if (quota.state === 'closure' && !['workspace.list', 'workspace.read', 'workspace.write', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'recon.read', 'recon.note', 'callback.poll', 'callback.close'].includes(name)) {
       throw new ControlDenied('recon closure: exploration disabled — publish needed materials and hand off');
     }
+  }
+
+  /** The running domain-solver execution of this session, when either M5 trigger is configured. */
+  private solverExecution(sessionID: string): Execution | undefined {
+    const { solverStagnationThreshold, solverClosureReserveMs } = this.options.budget;
+    if (solverStagnationThreshold === undefined && solverClosureReserveMs === undefined) return;
+    return [...this.executions.values()].find(e => e.childID === sessionID && e.role === 'domain-solver' && e.state === 'running');
+  }
+  private solverClosure(execution: Execution): SolverClosure {
+    let closure = this.solverClosures.get(execution.ref);
+    if (!closure) { closure = { state: 'exploration', streak: 0, seenArtifactHashes: new Set() }; this.solverClosures.set(execution.ref, closure); }
+    return closure;
+  }
+  private enterSolverClosure(sessionID: string, execution: Execution, closure: SolverClosure, reason: string, detail: Record<string, unknown>): void {
+    if (closure.state === 'closure') return;
+    closure.state = 'closure'; closure.reason = reason;
+    this.record(sessionID, 'solver.closure', true, undefined, { challengeId: execution.challengeId, execution: execution.ref, ...detail });
+  }
+  /** Time-reserve trigger (M5): pure clock comparison against the binding's expiry; returns the execution's current phase. */
+  private refreshSolverClosure(binding: Binding): SolverClosure | undefined {
+    if (binding.role !== 'domain-solver') return;
+    const execution = this.solverExecution(binding.sessionID);
+    if (!execution) return;
+    const closure = this.solverClosure(execution), reserve = this.options.budget.solverClosureReserveMs;
+    if (reserve !== undefined && closure.state === 'exploration') {
+      const remainingMs = binding.expiresAt - Date.now();
+      if (remainingMs <= reserve) this.enterSolverClosure(binding.sessionID, execution, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: Math.max(0, remainingMs), reserveMs: reserve });
+    }
+    return closure;
+  }
+  private checkSolverClosure(binding: Binding, name: string): void {
+    if (!SOLVER_CLOSURE_DENIED.includes(name)) { this.refreshSolverClosure(binding); return; }
+    if (this.refreshSolverClosure(binding)?.state === 'closure') throw new ControlDenied(SOLVER_CLOSURE_DENIAL);
+  }
+  /** Stagnation trigger (M5): consecutive identical (tool, outcomeFingerprint) settles of http.request/job.run in one execution. */
+  private noteSolverOutcome(resource: Resource, outcomeFingerprint: string): void {
+    const threshold = this.options.budget.solverStagnationThreshold;
+    if (threshold === undefined || (resource.tool !== 'http.request' && resource.tool !== 'job.run') || !resource.execution) return;
+    const execution = this.executions.get(resource.execution);
+    if (!execution || execution.role !== 'domain-solver') return;
+    const closure = this.solverClosure(execution), key = `${resource.tool}:${outcomeFingerprint}`;
+    closure.streak = closure.lastOutcomeKey === key ? closure.streak + 1 : 1;
+    closure.lastOutcomeKey = key;
+    if (closure.streak >= threshold) this.enterSolverClosure(resource.sessionID, execution, closure, 'stagnation',
+      { trigger: 'stagnation', streak: closure.streak, threshold, tool: resource.tool, outcomeFingerprint });
+  }
+  /** A workbook entry or a newly hashed publication breaks the streak while still exploring; closure lasts until this execution hands back. */
+  private resetSolverStreak(sessionID: string, artifactSha256?: string): void {
+    const execution = this.solverExecution(sessionID);
+    if (!execution) return;
+    const closure = this.solverClosure(execution);
+    if (artifactSha256 !== undefined) {
+      if (closure.seenArtifactHashes.has(artifactSha256)) return;
+      closure.seenArtifactHashes.add(artifactSha256);
+    }
+    if (closure.state === 'exploration') { closure.streak = 0; closure.lastOutcomeKey = undefined; }
   }
 
   private toolBefore(binding: Binding, body: Record<string, unknown>): unknown {
@@ -1531,6 +1616,9 @@ export class ControlService {
       this.checkProgress(binding, name);
       let note: ReturnType<typeof validateProgressNote>;
       try { note = validateProgressNote(body.args); } catch (error) { throw new ControlDenied(error instanceof Error ? error.message : 'progress note'); }
+      if (note.challenge !== undefined && this.options.challenges?.length && !this.options.challenges.some(c => c.id === note.challenge)) throw new ControlDenied('challenge outside run');
+      // Required checks are cleaned before they reach the audit, the digest or progress.md.
+      if (note.required_checks) note = { ...note, required_checks: note.required_checks.map(c => redactProgressText(c, this.options.redactions)) };
       this.record(binding.sessionID, 'progress.note', true, undefined, note);
       return { source: binding.role, ...note };
     }
@@ -1745,6 +1833,7 @@ export class ControlService {
                 return admission;
               } });
             if(!captured) throw new ControlDenied('http capture');
+            operation.outcome={status:captured.http.status,bodySha256:createHash('sha256').update(captured.bytes).digest('hex'),bodyBytes:captured.bytes.length,complete:captured.complete};
             if(operation.execution) this.outputSources.set(resource,{source:{...this.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete});
             result=operation.execution?{...response,resource}:response;
           } else if (name === 'job.run') {
@@ -1779,7 +1868,7 @@ export class ControlService {
               catch(error){this.pauseProcess(binding,call);throw error;}
               finally {
                 this.settleResource(operation, snapshot.reapIncomplete ? 'cleanup_unknown' : snapshot.state, snapshot.exitCode,
-                  this.jobs.terminalStreams(jobBinding, snapshot.job));
+                  this.jobs.terminalStreams(jobBinding, snapshot.job), { state: snapshot.state, signal: snapshot.signal, digests: this.jobs.streamDigests(jobBinding, snapshot.job) });
               }
             }).catch(error=>this.record(binding.sessionID,'process.terminal',false,'storage failure',String(error)));
             // Decision prototype: retain the same RPC/call until terminal cleanup, without a model polling loop.
@@ -1809,6 +1898,7 @@ export class ControlService {
             const publication=await this.publications.publish(roots.publishedDir,source,bytes,complete,args,()=>{ operation.controller.signal.throwIfAborted(); this.live(binding); });
             result=publication;
             this.record(binding.sessionID,'artifact.published',true,undefined,this.publicationSnapshot().find(p=>p.ref===publication.ref));
+            this.resetSolverStreak(binding.sessionID,publication.sha256);
           } else if(name==='package.publish') {
             if(!operation.execution) throw new ControlDenied('package execution');
             result=await this.packages.publish({source:this.source(binding,'package',call,operation.execution),dir:roots.publishedDir,challenge:this.options.challenges!.find(c=>c.id===binding.challengeId)!},args,()=>{operation.controller.signal.throwIfAborted();this.live(binding);});
@@ -1945,17 +2035,22 @@ export class ControlService {
     return { materialsDir: challenge.materialsDir, publishedDir: join(base, 'published'), workDir: join(base, 'work', binding.sessionID) };
   }
   private jobBinding(binding: Binding, roots: WorkspaceRoots): JobBinding { return { sessionId: binding.sessionID, challengeId: binding.challengeId!, ...roots }; }
-  private settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>): void {
+  private settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>): void {
     if (resource.state === 'settled') return;
     resource.state = result === 'cleanup_unknown' ? 'unknown' : 'settled';
     resource.result = result;
     if (resource.tool === 'http.request' && resource.state === 'settled') this.httpLedger.settled(resource.challengeId, result);
     clearTimeout(resource.timer);
     resource.detachRpc?.();
+    // Role-review design §3.1 (C4): a short hash of structured result facts only (result/error class, status, exit, sizes, content sha256), never raw output.
+    // The call's arguments are deliberately excluded, so a renamed script or changed argv with the same result keeps the same fingerprint.
+    const outcomeFingerprint = fingerprintJson({ tool: resource.tool, result, ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(streams ? { streams } : {}), ...(resource.outcome ?? {}), ...(outcome ?? {}) }).slice(0, 16);
     this.record(resource.sessionID, 'tool.settled', resource.state === 'settled', undefined, {
       callID: resource.callID, tool: resource.tool, job: resource.job, result,
-      ...(exitCode !== undefined ? { exitCode } : {}), ...(streams ? { streams } : {})
+      ...(exitCode !== undefined ? { exitCode } : {}), ...(streams ? { streams } : {}), outcomeFingerprint
     });
+    if (resource.state === 'settled') this.noteSolverOutcome(resource, outcomeFingerprint);
   }
   private async cancelResources(sessionID?: string): Promise<void> {
     const resources = [...this.resources.values()].filter(r => (!sessionID || r.sessionID === sessionID) && r.state !== 'settled');

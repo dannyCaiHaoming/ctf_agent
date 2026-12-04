@@ -1,0 +1,244 @@
+import {afterEach, describe, expect, it} from 'vitest';
+import {mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {createServer, type RequestListener} from 'node:http';
+import {loadReleaseProfile} from '../../apps/cli/src/composition/releaseProfile.js';
+import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
+import {ControlService, type RunBudget} from '../../apps/launcher/src/control-service.js';
+import {ProgressLedger, progressDigest} from '../../apps/launcher/src/progress-ledger.js';
+
+// Role-review design (2026-12-04) batch 2: C4 outcome fingerprint + progressDigest.stagnation, M5 optional domain-solver closure.
+// Synthetic local data only; every assertion is about mechanical hashes, counts, sequence and tool admission.
+const HEADER = '[CTF investigation context]\n';
+const SECRET = 'synthetic-output-secret-0123456789';
+const clean: Array<() => Promise<unknown> | unknown> = [];
+afterEach(async () => { for (const f of clean.splice(0).reverse()) await f(); });
+
+async function server(handler: RequestListener) {
+  const s = createServer(handler); await new Promise<void>(r => s.listen(0, '127.0.0.1', r));
+  clean.push(() => new Promise<void>(r => { s.close(() => r()); s.closeAllConnections(); }));
+  return `http://127.0.0.1:${(s.address() as {port: number}).port}`;
+}
+
+function fixture(budget: Partial<RunBudget> = {}, target?: string) {
+  const root = mkdtempSync(join(tmpdir(), 'solver-closure-'));
+  clean.push(() => rmSync(root, {recursive: true, force: true}));
+  const dirs = {X: join(root, 'workspace/X/materials'), Y: join(root, 'workspace/Y/materials')};
+  for (const dir of Object.values(dirs)) mkdirSync(dir, {recursive: true});
+  const store = new ExperienceStore(join(root, 'experience.sqlite'), []);
+  const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
+  const targetFact = target ? {protocol: 'http' as const, url: target, host: '127.0.0.1', port: Number(new URL(target).port)} : null;
+  const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000,
+    budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 40, ...budget}, redactions: [SECRET],
+    challenges: [{id: 'X', title: null, target: targetFact, reachability: null, materials: [], materialsDir: dirs.X}, {id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: dirs.Y}]});
+  service.bindRoot('root');
+  clean.push(() => service.stopAll('cleanup'));
+  const solver = (id: string, challenge: string, ref = `ex-${id}`) => {
+    service.bindings.set(id, {sessionID: id, role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 30 * 60000, state: 'active', boundAt: Date.now(), challengeId: challenge});
+    (service as any).executions.set(ref, {ref, childID: id, role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: {status: 'conflict'}});
+  };
+  solver('sx', 'X'); solver('sy', 'Y');
+  let n = 0;
+  const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
+  const before = (session: string, tool: string) => service.handle(session, 'tool.before', {tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b${++n}`, args: {}}) as Promise<any>;
+  const script = async (session: string, name: string, output: string) => call(session, 'workspace.write', {path: `work/${name}`, content: `process.stdout.write(${JSON.stringify(output)})`});
+  const run = (session: string, name: string) => call(session, 'job.run', {argv: [process.execPath, name]});
+  const state = async (session: string) => {
+    const projection = await service.handle(session, 'context.prepare', {placement: 'compacting'}) as any;
+    expect(projection.text.startsWith(HEADER)).toBe(true);
+    return JSON.parse(projection.text.slice(HEADER.length)).state;
+  };
+  const digest = () => progressDigest(service.audit as never, {runId: 'A'}) as any;
+  const signal = (challenge: string) => digest().stagnation.find((s: any) => s.challenge === challenge);
+  const closures = () => service.audit.filter(r => r.op === 'solver.closure');
+  return {root, service, solver, call, before, script, run, state, digest, signal, closures};
+}
+
+describe('C4: outcomeFingerprint and progressDigest.stagnation', () => {
+  it('counts identical outcomes across renamed scripts, resets on changed result, workbook entry or new artifact, and keeps challenges apart', async () => {
+    const {root, service, call, script, run, signal, digest} = fixture();
+    await script('sx', 'a.js', `same result ${SECRET}`);
+    await script('sx', 'b.js', `same result ${SECRET}`);
+    await script('sx', 'c.js', 'different result');
+    await script('sy', 'a.js', `same result ${SECRET}`);
+
+    await run('sx', 'a.js'); await run('sx', 'b.js'); await run('sy', 'a.js');
+    const settled = service.audit.filter(r => r.op === 'tool.settled' && (r.detail as any).tool === 'job.run');
+    const fingerprints = settled.map(r => (r.detail as any).outcomeFingerprint);
+    expect(fingerprints.every(f => /^[0-9a-f]{16}$/.test(f))).toBe(true);
+    // Different script names, identical exit and output: the same mechanical fingerprint, in every challenge.
+    expect(new Set(fingerprints).size).toBe(1);
+    expect(JSON.stringify(service.audit)).not.toContain(SECRET);
+    expect(signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 2, lastRepeatedTool: 'job.run', toolsSinceWorkbookChange: 2,
+      repeatedOutcomes: [{tool: 'job.run', outcomeFingerprint: fingerprints[0], count: 2}]});
+    // Y's identical outcome never adds to X's run.
+    expect(signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 1, repeatedOutcomes: []});
+
+    await run('sx', 'a.js');
+    expect(signal('X')).toMatchObject({consecutiveSameOutcome: 3, toolsSinceWorkbookChange: 3});
+    // A changed result breaks the consecutive run but not the cumulative tool count.
+    await run('sx', 'c.js');
+    expect(signal('X')).toMatchObject({consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 4});
+    await run('sx', 'a.js'); await run('sx', 'b.js');
+    expect(signal('X')).toMatchObject({consecutiveSameOutcome: 2, toolsSinceWorkbookChange: 6});
+
+    // A workbook entry resets both counters.
+    await call('sx', 'recon.note', {slot: 'facts', text: 'synthetic observation recorded'});
+    expect(signal('X')).toMatchObject({consecutiveSameOutcome: 0, lastRepeatedTool: null, toolsSinceWorkbookChange: 0});
+    await run('sx', 'a.js'); await run('sx', 'b.js');
+    expect(signal('X')).toMatchObject({consecutiveSameOutcome: 2, toolsSinceWorkbookChange: 2});
+
+    // A publication with a new sha256 resets; republishing the same bytes does not.
+    await call('sx', 'workspace.write', {path: 'work/note.txt', content: 'synthetic material'});
+    await call('sx', 'artifact.publish', {source: 'file', path: 'work/note.txt'});
+    expect(signal('X')).toMatchObject({consecutiveSameOutcome: 0, toolsSinceWorkbookChange: 0});
+    await run('sx', 'a.js'); await run('sx', 'b.js');
+    await call('sx', 'artifact.publish', {source: 'file', path: 'work/note.txt'});
+    expect(signal('X')).toMatchObject({consecutiveSameOutcome: 2, toolsSinceWorkbookChange: 2});
+    expect(signal('X').repeatedOutcomes[0]).toMatchObject({tool: 'job.run', count: 9});
+    expect(signal('Y')).toMatchObject({consecutiveSameOutcome: 1, toolsSinceWorkbookChange: 1});
+    // The legacy argument-fingerprint signal stays alongside.
+    expect(digest().repeated.length).toBeGreaterThan(0);
+
+    const dir = join(root, 'ledger'); mkdirSync(dir);
+    const ledger = new ProgressLedger({directory: dir, runId: 'A', redactions: [SECRET]});
+    await ledger.initialize();
+    for (const record of service.audit) ledger.append(record);
+    await ledger.finalize({status: 'completed', model: 'fake/model', budget: {maxModelCalls: 50, maxObservableTokens: 10000}, usage: {availability: 'reported', observableTokens: 0, lowerBound: false}});
+    const report = readFileSync(join(dir, 'progress.md'), 'utf8');
+    expect(report).toContain('非語義判定');
+    expect(report).toContain('- `X`: 最近連續相同結果 2 次（`job.run`）；距上次工作簿條目／新產物發布已執行 2 次；重複結果：`job.run`');
+    expect(report).toContain('- `Y`: 最近連續相同結果 1 次；距上次工作簿條目／新產物發布已執行 1 次');
+    const jsonl = readFileSync(join(dir, 'progress.jsonl'), 'utf8');
+    expect(jsonl).toContain('"outcomeFingerprint"');
+    expect(jsonl).not.toContain(SECRET);
+  });
+
+  it('fingerprints http.request by status and body hash, not by request arguments', async () => {
+    const target = await server((req, res) => { res.statusCode = req.url?.startsWith('/other') ? 404 : 200; res.end(req.url?.startsWith('/other') ? 'missing' : 'same body'); });
+    const {call, signal, service} = fixture({}, target);
+    await call('sx', 'http.request', {method: 'GET', url: `${target}/one`});
+    await call('sx', 'http.request', {method: 'GET', url: `${target}/two?q=1`});
+    expect(signal('X')).toMatchObject({consecutiveSameOutcome: 2, lastRepeatedTool: 'http.request', toolsSinceWorkbookChange: 2});
+    await call('sx', 'http.request', {method: 'GET', url: `${target}/other`});
+    expect(signal('X')).toMatchObject({consecutiveSameOutcome: 1, toolsSinceWorkbookChange: 3});
+    const prints = service.audit.filter(r => r.op === 'tool.settled').map(r => (r.detail as any).outcomeFingerprint);
+    expect(prints[0]).toBe(prints[1]);
+    expect(prints[2]).not.toBe(prints[1]);
+  });
+});
+
+describe('M5: optional domain-solver closure', () => {
+  const finishing = async (f: ReturnType<typeof fixture>) => {
+    await f.call('sx', 'workspace.write', {path: 'work/summary.txt', content: 'synthetic summary'});
+    expect(await f.call('sx', 'artifact.publish', {source: 'file', path: 'work/summary.txt'})).toHaveProperty('ref');
+    expect(await f.call('sx', 'recon.note', {slot: 'facts', text: 'synthetic closing fact'})).toHaveProperty('id');
+    expect(await f.call('sx', 'workspace.list', {path: 'work'})).toHaveProperty('entries');
+  };
+
+  it('stagnation threshold enters closure, denies exploration, keeps hand-back tools and resets on a new execution', async () => {
+    const f = fixture({solverStagnationThreshold: 3});
+    await f.script('sx', 'a.js', 'same'); await f.script('sx', 'b.js', 'same'); await f.script('sx', 'c.js', 'same');
+    const first = await f.run('sx', 'a.js');
+    await f.run('sx', 'b.js');
+    expect((await f.state('sx')).closure).toEqual({state: 'exploration', reason: null, stop: null, run_stop: null});
+    await f.run('sx', 'c.js');
+    expect(f.closures()).toHaveLength(1);
+    expect(f.closures()[0]).toMatchObject({sessionID: 'sx', allow: true, role: 'domain-solver', challengeId: 'X',
+      detail: {challengeId: 'X', execution: 'ex-sx', trigger: 'stagnation', streak: 3, threshold: 3, tool: 'job.run', outcomeFingerprint: expect.stringMatching(/^[0-9a-f]{16}$/)}});
+    expect((await f.state('sx')).closure).toEqual({state: 'closure', reason: 'stagnation', stop: null, run_stop: null});
+
+    for (const tool of ['job.run', 'http.request', 'callback.create']) {
+      await expect(f.before('sx', tool)).rejects.toThrow('solver closure: exploration disabled');
+      await expect(f.call('sx', tool, {argv: [process.execPath, 'a.js']})).rejects.toThrow('solver closure: exploration disabled');
+    }
+    expect(await f.call('sx', 'job.read', {job: first.job, stream: 'stdout'})).toMatchObject({state: 'exited'});
+    await finishing(f);
+    // A workbook entry or new publication does not reopen exploration inside the same execution.
+    await expect(f.before('sx', 'job.run')).rejects.toThrow('solver closure');
+    expect(f.closures()).toHaveLength(1);
+    const digestEvent = f.digest().recent.find((e: any) => e.op === 'solver.closure');
+    expect(digestEvent).toMatchObject({kind: 'budget', summary: 'solver closure: stagnation (3 identical job.run outcomes)', facts: {trigger: 'stagnation', streak: 3}});
+
+    // Another solver on another challenge is unaffected.
+    await f.script('sy', 'a.js', 'same');
+    expect(await f.run('sy', 'a.js')).toMatchObject({state: 'exited'});
+
+    // A new dispatch (new execution ref) starts in exploration.
+    (f.service as any).executions.get('ex-sx').state = 'completed';
+    f.solver('sx', 'X', 'ex-sx-2');
+    expect((await f.state('sx')).closure).toEqual({state: 'exploration', reason: null, stop: null, run_stop: null});
+    expect(await f.run('sx', 'a.js')).toMatchObject({state: 'exited'});
+  });
+
+  it('a workbook entry or a new artifact resets the streak while still exploring', async () => {
+    const f = fixture({solverStagnationThreshold: 3});
+    await f.script('sx', 'a.js', 'same');
+    await f.run('sx', 'a.js'); await f.run('sx', 'a.js');
+    await f.call('sx', 'recon.note', {slot: 'facts', text: 'synthetic progress'});
+    await f.run('sx', 'a.js'); await f.run('sx', 'a.js');
+    await f.call('sx', 'workspace.write', {path: 'work/n.txt', content: 'new material'});
+    await f.call('sx', 'artifact.publish', {source: 'file', path: 'work/n.txt'});
+    await f.run('sx', 'a.js'); await f.run('sx', 'a.js');
+    expect(f.closures()).toHaveLength(0);
+    // Republishing identical bytes is not progress.
+    await f.call('sx', 'artifact.publish', {source: 'file', path: 'work/n.txt'});
+    await f.run('sx', 'a.js');
+    expect(f.closures()).toHaveLength(1);
+    await expect(f.before('sx', 'job.run')).rejects.toThrow('solver closure');
+  });
+
+  it('time reserve enters closure at the first tool check inside the reserve and keeps finishing tools', async () => {
+    const f = fixture({solverClosureReserveMs: 60000});
+    expect(await f.before('sx', 'job.run')).toMatchObject({allowed: true});
+    expect(f.closures()).toHaveLength(0);
+    f.service.bindings.get('sx')!.expiresAt = Date.now() + 30000;
+    await expect(f.before('sx', 'job.run')).rejects.toThrow('solver closure: exploration disabled');
+    expect(f.closures()).toHaveLength(1);
+    expect(f.closures()[0]!.detail).toMatchObject({trigger: 'time_reserve', reserveMs: 60000, challengeId: 'X', execution: 'ex-sx'});
+    expect((f.closures()[0]!.detail as any).remainingMs).toBeLessThanOrEqual(60000);
+    await expect(f.before('sx', 'callback.create')).rejects.toThrow('solver closure');
+    await finishing(f);
+    expect((await f.state('sx')).closure).toEqual({state: 'closure', reason: 'time_reserve', stop: null, run_stop: null});
+    expect(f.closures()).toHaveLength(1);
+  });
+
+  it('without either threshold the solver never enters closure and keeps the previous closure shape', async () => {
+    const f = fixture();
+    await f.script('sx', 'a.js', 'same');
+    f.service.bindings.get('sx')!.expiresAt = Date.now() + 1000 * 60;
+    for (let i = 0; i < 6; i++) expect(await f.run('sx', 'a.js')).toMatchObject({state: 'exited'});
+    expect(f.closures()).toHaveLength(0);
+    expect(await f.before('sx', 'job.run')).toMatchObject({allowed: true});
+    expect((await f.state('sx')).closure).toEqual({state: null, stop: null, run_stop: null});
+    expect(f.signal('X')).toMatchObject({consecutiveSameOutcome: 6});
+  });
+
+  it('rejects invalid thresholds at construction', () => {
+    expect(() => fixture({solverStagnationThreshold: 1})).toThrow('invalid solver stagnation threshold');
+    expect(() => fixture({solverStagnationThreshold: 2.5})).toThrow('invalid solver stagnation threshold');
+    expect(() => fixture({solverClosureReserveMs: 0})).toThrow('invalid solver closure reserve');
+  });
+
+  it('release profile accepts valid solver closure budget fields and rejects invalid values', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'solver-profile-'));
+    clean.push(() => rmSync(dir, {recursive: true, force: true}));
+    const write = (name: string, extraBudget: Record<string, unknown>) => {
+      const file = join(dir, name);
+      writeFileSync(file, JSON.stringify({
+        profileId: 'synthetic-solver-closure',
+        opencode: {configPath: './opencode.json'},
+        reference: {enabled: false},
+        budget: {wallClockMs: 600000, maxSteps: 50, maxToolJobs: 20, maxObservableTokens: 50000, ...extraBudget},
+        os: {platform: 'macos'}
+      }));
+      return file;
+    };
+    const ok = await loadReleaseProfile(write('ok.json', {solverStagnationThreshold: 5, solverClosureReserveMs: 120000}));
+    expect(ok.budget.solverStagnationThreshold).toBe(5);
+    expect(ok.budget.solverClosureReserveMs).toBe(120000);
+    await expect(loadReleaseProfile(write('bad-stagnation.json', {solverStagnationThreshold: 1}))).rejects.toThrow('invalid budget.solverStagnationThreshold');
+    await expect(loadReleaseProfile(write('bad-reserve.json', {solverClosureReserveMs: 0}))).rejects.toThrow('invalid budget.solverClosureReserveMs');
+  });
+});

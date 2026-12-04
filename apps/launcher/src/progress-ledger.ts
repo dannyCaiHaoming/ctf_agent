@@ -32,7 +32,15 @@ interface LedgerNote {
   repeatedRoute?: string;
   nextAction?: string;
   capabilityGap?: { kind: string; detail: string };
+  /** Challenge this note reviews or decides; absent on legacy notes (applies to every challenge). */
+  challenge?: string;
+  /** Workbook entry ids the Critic actually reviewed; absent on legacy notes (falls back to the sequence rule). */
+  reviewed_ids?: number[];
+  /** At most three short, checkable actions a redirect requires. */
+  required_checks?: string[];
 }
+
+export const PROGRESS_NOTE_CHALLENGE_MAX = 128, PROGRESS_NOTE_REVIEWED_MAX = 32, PROGRESS_NOTE_CHECKS_MAX = 3, PROGRESS_NOTE_CHECK_CHARS = 160;
 
 interface FinalSummary {
   rootResult?: import('./root-result.js').RootResult;
@@ -140,7 +148,10 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
     case 'task.stop': summary = { taskId: safeString(args.task_id, redactions) }; break;
     case 'progress.read': summary = { limit: typeof args.limit === 'number' ? args.limit : null }; break;
     case 'progress.note': summary = { stage: safeString(args.stage, redactions), route: safeString(args.route, redactions),
-      capabilityGap: safeString(object(args.capabilityGap).kind, redactions) ?? null }; break;
+      capabilityGap: safeString(object(args.capabilityGap).kind, redactions) ?? null,
+      ...(typeof args.challenge === 'string' ? { challenge: shortText(args.challenge, redactions, PROGRESS_NOTE_CHALLENGE_MAX) } : {}),
+      ...(Array.isArray(args.reviewed_ids) ? { reviewedIdsCount: args.reviewed_ids.length } : {}),
+      ...(Array.isArray(args.required_checks) ? { requiredChecksCount: args.required_checks.length } : {}) }; break;
     default: summary = { argumentNames: Object.keys(args).sort().map(name => shortText(name, redactions, 100)) };
   }
   return { summary, fingerprint: fingerprintJson({ tool, args }) };
@@ -151,7 +162,7 @@ function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'model.call') return 'model';
   if (op.startsWith('tool.') || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
-  if (/^budget/.test(op)) return 'budget';
+  if (/^budget/.test(op) || op === 'solver.closure') return 'budget';
   if (/^(bind|aborted|revoke|stop_|usage\.)/.test(op)) return 'session';
   if (op === 'error') return 'error';
   return 'run';
@@ -186,8 +197,32 @@ function ledgerNote(detail: Record<string, unknown>, redactions: readonly string
     ...(typeof detail.blocker === 'string' ? { blocker: shortText(detail.blocker, redactions, 400) } : {}),
     ...(typeof detail.repeatedRoute === 'string' ? { repeatedRoute: shortText(detail.repeatedRoute, redactions, 400) } : {}),
     ...(typeof detail.nextAction === 'string' ? { nextAction: shortText(detail.nextAction, redactions, 400) } : {}),
-    ...(Object.keys(gap).length ? { capabilityGap: { kind: shortText(gap.kind, redactions, 40), detail: shortText(gap.detail, redactions, 500) } } : {})
+    ...(Object.keys(gap).length ? { capabilityGap: { kind: shortText(gap.kind, redactions, 40), detail: shortText(gap.detail, redactions, 500) } } : {}),
+    ...(typeof detail.challenge === 'string' && detail.challenge ? { challenge: shortText(detail.challenge, redactions, PROGRESS_NOTE_CHALLENGE_MAX) } : {}),
+    ...(Array.isArray(detail.reviewed_ids) ? { reviewed_ids: [...new Set(detail.reviewed_ids.filter((id): id is number => Number.isSafeInteger(id) && (id as number) > 0))].sort((a, b) => a - b).slice(0, PROGRESS_NOTE_REVIEWED_MAX) } : {}),
+    ...(Array.isArray(detail.required_checks) ? { required_checks: detail.required_checks.filter((c): c is string => typeof c === 'string').slice(0, PROGRESS_NOTE_CHECKS_MAX).map(c => shortText(c, redactions, PROGRESS_NOTE_CHECK_CHARS)) } : {})
   };
+}
+
+/** A Critic progress.note reduced to what review closure needs: its sequence, the challenge it names and the ids it lists. */
+export interface CriticReview { seq: number; challenge?: string; reviewed_ids?: readonly number[] }
+/**
+ * Review closure (role-review design §2.1), shared by the ledger and the control service: a refutation is reviewed when a later Critic note
+ * applies to its challenge (the note names that challenge or names none) and either lists the entry id or lists no ids at all (legacy note,
+ * sequence rule). A note that lists ids never clears an entry it does not list. Mechanical identity and sequence only; never reads text.
+ */
+export function isRefutationReviewed(entry: { id: number; challenge: string | null | undefined; seq: number }, reviews: readonly CriticReview[]): boolean {
+  return reviews.some(r => r.seq >= entry.seq && criticReviewApplies(r, entry.challenge) && (r.reviewed_ids === undefined || r.reviewed_ids.includes(entry.id)));
+}
+export function criticReviewApplies(review: CriticReview, challenge: string | null | undefined): boolean {
+  return review.challenge === undefined || review.challenge === challenge;
+}
+function criticReviews(live: readonly ProgressEvent[]): CriticReview[] {
+  return live.filter(event => event.kind === 'critic' && event.op === 'progress.note').map(event => {
+    const facts = object(event.facts);
+    return { seq: event.seq, ...(typeof facts.challenge === 'string' && facts.challenge ? { challenge: facts.challenge } : {}),
+      ...(Array.isArray(facts.reviewed_ids) ? { reviewed_ids: facts.reviewed_ids.filter((id): id is number => typeof id === 'number') } : {}) };
+  });
 }
 
 function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Record<string, unknown> {
@@ -200,7 +235,13 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
         safeArgs: Object.fromEntries(Object.entries(safeArgs).map(([k, v]) => [k, typeof v === 'string' ? shortText(v, redactions, 300) : v])),
         argFingerprint: safeString(detail.argFingerprint, redactions) };
     }
-    case 'tool.settled': return pick(detail, ['callID', 'tool', 'job', 'result', 'exitCode', 'durationMs'], redactions);
+    case 'tool.settled': {
+      const facts = pick(detail, ['callID', 'tool', 'job', 'result', 'exitCode', 'durationMs'], redactions);
+      // C4: a host-computed short hash of structured result facts; accepted only as a bounded hex string.
+      if (typeof detail.outcomeFingerprint === 'string' && /^[0-9a-f]{1,32}$/.test(detail.outcomeFingerprint)) facts.outcomeFingerprint = detail.outcomeFingerprint;
+      return facts;
+    }
+    case 'solver.closure': return pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs'], redactions);
     case 'tool.before': case 'tool.execute': case 'tool.after': return pick(detail, ['tool', 'callID', 'result'], redactions);
     case 'assign': case 'assign.clear': return pick(detail, ['role', 'challenge', 'version', 'cleared'], redactions);
     case 'dispatch.register': case 'dispatch.resume': return pick(detail, ['role', 'callID', 'taskId', 'challengeId', 'version', 'argsFingerprint', 'declarationConsumed'], redactions);
@@ -245,6 +286,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'completion.saved') return `completion ${String(facts.businessOutcome ?? facts.state ?? 'saved')}${facts.solved === true ? ' solved' : ''}`;
   if (record.op === 'root.continuation') return `root length continuation #${String(facts.sequence ?? '')}`;
   if (record.op === 'task.completion') return `child task ${String(facts.state ?? 'completed')}`;
+  if (record.op === 'solver.closure') return `solver closure: ${String(facts.trigger ?? 'entered')}${typeof facts.streak === 'number' ? ` (${facts.streak} identical ${String(facts.tool ?? 'tool')} outcomes)` : ''}`;
   return shortText(record.op, redactions, 300);
 }
 
@@ -325,6 +367,53 @@ function repeated(events: readonly ProgressEvent[]): Array<{ tool: string; finge
   return [...groups.values()].filter(group => group.count >= 2).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool));
 }
 
+/**
+ * Role-review design §3.1 (C4): per-challenge outcome stagnation from host-hashed results only (never text or arguments).
+ * Counts settled http.request/job.run results carrying outcomeFingerprint. A workbook entry or a publication with a not-yet-seen sha256 for
+ * the challenge breaks the consecutive run and restarts toolsSinceWorkbookChange. Mechanical facts, not a semantic dead-loop verdict.
+ */
+const STAGNATION_TOOLS = new Set(['http.request', 'job.run']);
+const STAGNATION_REPEATED_MAX = 5;
+interface StagnationSignal {
+  challenge: string;
+  consecutiveSameOutcome: number;
+  lastRepeatedTool: string | null;
+  toolsSinceWorkbookChange: number;
+  repeatedOutcomes: Array<{ tool: string; outcomeFingerprint: string; count: number }>;
+}
+function stagnation(events: readonly ProgressEvent[]): StagnationSignal[] {
+  const byChallenge = new Map<string, { consecutive: number; lastKey?: string; lastTool?: string; since: number; counts: Map<string, { tool: string; outcomeFingerprint: string; count: number }>; seen: Set<string> }>();
+  const state = (challenge: string) => {
+    let found = byChallenge.get(challenge);
+    if (!found) { found = { consecutive: 0, since: 0, counts: new Map(), seen: new Set() }; byChallenge.set(challenge, found); }
+    return found;
+  };
+  for (const event of events) {
+    if (!event.challenge || event.status === 'denied' || event.status === 'unknown') continue;
+    const facts = object(event.facts);
+    if (event.op === 'tool.settled') {
+      const tool = typeof facts.tool === 'string' ? facts.tool : '', outcomeFingerprint = typeof facts.outcomeFingerprint === 'string' ? facts.outcomeFingerprint : '';
+      if (!STAGNATION_TOOLS.has(tool) || !outcomeFingerprint) continue;
+      const s = state(event.challenge), key = `${tool}/${outcomeFingerprint}`;
+      s.consecutive = s.lastKey === key ? s.consecutive + 1 : 1;
+      s.lastKey = key; s.lastTool = tool; s.since++;
+      const group = s.counts.get(key);
+      if (group) group.count++; else s.counts.set(key, { tool, outcomeFingerprint, count: 1 });
+      continue;
+    }
+    const isNewArtifact = event.op === 'artifact.published' && typeof facts.sha256 === 'string' && !state(event.challenge).seen.has(facts.sha256);
+    if (event.op !== 'workbook.entry' && !isNewArtifact) continue;
+    const s = state(event.challenge);
+    if (isNewArtifact) s.seen.add(facts.sha256 as string);
+    s.consecutive = 0; s.lastKey = undefined; s.since = 0;
+  }
+  return [...byChallenge.entries()].filter(([, s]) => s.counts.size > 0).map(([challenge, s]) => ({
+    challenge, consecutiveSameOutcome: s.consecutive, lastRepeatedTool: s.consecutive >= 2 ? s.lastTool ?? null : null, toolsSinceWorkbookChange: s.since,
+    repeatedOutcomes: [...s.counts.values()].filter(g => g.count >= 2).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool) || a.outcomeFingerprint.localeCompare(b.outcomeFingerprint))
+      .slice(0, STAGNATION_REPEATED_MAX).map(g => ({ ...g }))
+  }));
+}
+
 /** Fold workbook.entry events by supersedes to compute currently active entries; shared across digest and terminal summary. */
 interface ActiveWorkbookRecord {
   id: number;
@@ -336,6 +425,7 @@ interface ActiveWorkbookRecord {
   assumed: number;
   testedNonExec: number | null;
   text: unknown;
+  hasTest: boolean;
 }
 function foldActiveWorkbookEntries(live: readonly ProgressEvent[]): ActiveWorkbookRecord[] {
   const active = new Map<number, ActiveWorkbookRecord>();
@@ -353,19 +443,21 @@ function foldActiveWorkbookEntries(live: readonly ProgressEvent[]): ActiveWorkbo
       tested: countOf(facts.premises_tested) === 'unknown' ? 0 : facts.premises_tested as number,
       assumed: countOf(facts.premises_assumed) === 'unknown' ? 0 : facts.premises_assumed as number,
       testedNonExec: countOf(facts.tested_non_exec) === 'unknown' ? null : facts.tested_non_exec as number,
-      text: facts.text ?? ''
+      text: facts.text ?? '',
+      hasTest: facts.has_test === true
     });
   }
   return [...active.values()];
 }
 
 const UNREVIEWED_REFUTATIONS_MAX = 8;
-/** Active refutations (refuted slot or hypotheses marked refuted) written after the latest Critic progress.note. */
+const isRefutationRecord = (e: ActiveWorkbookRecord) => e.slot === 'refuted' || (e.slot === 'hypotheses' && e.status === 'refuted');
+/** Active refutations (refuted slot or hypotheses marked refuted) no later applicable Critic progress.note has reviewed (see isRefutationReviewed). */
 function unreviewedRefutations(events: readonly ProgressEvent[]): Array<{ id: number; challenge: string | null; slot: string; seq: number; premises_assumed: number; tested_non_exec: number; reason: unknown }> {
   const live = events.filter(event => event.status !== 'denied');
-  const lastCriticSeq = live.findLast(event => event.kind === 'critic' && event.op === 'progress.note')?.seq ?? -1;
+  const reviews = criticReviews(live);
   return foldActiveWorkbookEntries(live)
-    .filter(e => (e.slot === 'refuted' || (e.slot === 'hypotheses' && e.status === 'refuted')) && e.seq > lastCriticSeq)
+    .filter(e => isRefutationRecord(e) && !isRefutationReviewed(e, reviews))
     .sort((a, b) => a.seq - b.seq)
     .slice(-UNREVIEWED_REFUTATIONS_MAX)
     .map(e => ({ id: e.id, challenge: e.challenge, slot: e.slot, seq: e.seq, premises_assumed: e.assumed, tested_non_exec: e.testedNonExec ?? 0, reason: e.text }));
@@ -379,6 +471,29 @@ function workbookClosures(events: readonly ProgressEvent[]): Array<{ id: unknown
     .slice(-WORKBOOK_CLOSURES_MAX).map(event => ({ id: event.facts!.id, status: event.facts!.status, seq: event.seq, reason: event.facts!.text ?? '' }));
 }
 
+/**
+ * The newest Critic progress.notes per challenge (already sanitized by the projection), so a later review can check what an earlier one required.
+ * Each challenge keeps its own newest CRITIC_HISTORY_MAX notes (notes without a challenge share one bucket), so one challenge's reviews never
+ * push another's out; the merged list is in seq order.
+ */
+const CRITIC_HISTORY_MAX = 4;
+function criticHistory(events: readonly ProgressEvent[]): Array<Record<string, unknown>> {
+  const buckets = new Map<string, Array<{ event: ProgressEvent; note: LedgerNote }>>();
+  for (const event of events) {
+    if (event.kind !== 'critic' || event.op !== 'progress.note' || event.status === 'denied') continue;
+    const note = ledgerNote(object(event.facts), []), key = note.challenge ?? '';
+    const bucket = buckets.get(key) ?? [];
+    bucket.push({ event, note });
+    if (bucket.length > CRITIC_HISTORY_MAX) bucket.shift();
+    buckets.set(key, bucket);
+  }
+  return [...buckets.values()].flat().sort((a, b) => a.event.seq - b.event.seq).map(({ event, note }) => {
+    return { seq: event.seq, at: event.at, challenge: note.challenge ?? null, stage: note.stage, route: note.route, summary: note.summary,
+      ...(note.blocker !== undefined ? { blocker: note.blocker } : {}), ...(note.nextAction !== undefined ? { nextAction: note.nextAction } : {}),
+      ...(note.reviewed_ids !== undefined ? { reviewed_ids: note.reviewed_ids } : {}), ...(note.required_checks !== undefined ? { required_checks: note.required_checks } : {}) };
+  });
+}
+
 export function progressDigest(audit: readonly AuditRecord[], input: { runId: string; redactions?: readonly string[]; limit?: number;
   usage?: { availability: string; input: number; output: number; reasoning: number; incomplete: boolean } }): Record<string, unknown> {
   const events = projectAudit(audit, input.runId, input.redactions);
@@ -389,8 +504,10 @@ export function progressDigest(audit: readonly AuditRecord[], input: { runId: st
     schema: 'progress-digest/v1', runId: input.runId, generatedAt: new Date().toISOString(), eventCount: events.length,
     usage: input.usage ? { availability: input.usage.availability, observableTokens: input.usage.input + input.usage.output + input.usage.reasoning, incomplete: input.usage.incomplete } : null,
     repeated: repeated(events).map(group => ({ ...group, fingerprint: group.fingerprint.slice(0, 16) })),
+    stagnation: stagnation(events),
     latestCritic: [...events].reverse().find(event => event.kind === 'critic') ?? null,
     latestDecision: [...events].reverse().find(event => event.kind === 'decision') ?? null,
+    criticHistory: criticHistory(events),
     workbookClosures: workbookClosures(events),
     unreviewedRefutations: unreviewedRefutations(events),
     recent: events.slice(-limit).map(compact)
@@ -430,11 +547,20 @@ function workbookExits(live: readonly ProgressEvent[]): string {
   const refuted = entries.filter(e => e.slot === 'refuted' || (e.slot === 'hypotheses' && e.status === 'refuted'));
   const premises = (key: 'tested' | 'assumed') => refuted.reduce((sum, e) => sum + e[key], 0);
   const nonExec = refuted.reduce((sum, e) => sum + (e.testedNonExec ?? 0), 0);
-  const lastCriticSeq = live.findLast(event => event.kind === 'critic' && event.op === 'progress.note')?.seq ?? -1;
-  const unreviewed = refuted.filter(e => e.seq > lastCriticSeq).length;
+  const reviews = criticReviews(live);
+  const unreviewed = refuted.filter(e => !isRefutationReviewed(e, reviews)).length;
+  // Open ids (questions/hypotheses open, candidates proposed) and hypothesis-test writes: the host states what was left, the report need not copy it.
+  const openIds = (slot: string, status: string) => {
+    const ids = entries.filter(e => e.slot === slot && e.status === status).map(e => e.id).sort((a, b) => a - b);
+    return `${slot}=[${ids.slice(0, OPEN_IDS_MAX).join(',')}${ids.length > OPEN_IDS_MAX ? `,…+${ids.length - OPEN_IDS_MAX}` : ''}]`;
+  };
+  const testWrites = live.filter(event => event.op === 'workbook.entry' && event.facts?.slot === 'hypotheses' && event.facts?.has_test === true).length;
+  const testActive = entries.filter(e => e.slot === 'hypotheses' && e.hasTest).length;
   return `facts=${count('facts')}; hypotheses ${split('hypotheses', known.hypotheses!)}; refuted=${count('refuted')}（premises tested=${premises('tested')}／assumed=${premises('assumed')}，含 refuted hypotheses）; `
-    + `questions ${split('questions', known.questions!)}; candidate ${split('candidate', known.candidate!)}${unknown ? `; unknown=${unknown}` : ''}${nonExec > 0 ? `; tested_non_exec=${nonExec}` : ''}; unreviewed_refutations=${unreviewed}`;
+    + `questions ${split('questions', known.questions!)}; candidate ${split('candidate', known.candidate!)}${unknown ? `; unknown=${unknown}` : ''}${nonExec > 0 ? `; tested_non_exec=${nonExec}` : ''}; unreviewed_refutations=${unreviewed}; `
+    + `open_ids ${openIds('questions', 'open')}／${openIds('hypotheses', 'open')}／${openIds('candidate', 'proposed')}; hypotheses_test_writes=${testWrites}（現行 has_test=${testActive}）`;
 }
+const OPEN_IDS_MAX = 32;
 
 /** Terminal evidence (design §3.6): fixed vocabulary, counts and seq only; never echoes note or candidate free text. */
 function terminalEvidence(events: readonly ProgressEvent[], summary: FinalSummary): string[] {
@@ -484,6 +610,15 @@ function terminalEvidence(events: readonly ProgressEvent[], summary: FinalSummar
     `- 最後驗證 effectiveJudgment=${judgment}（seq ${seqFor(verification, verifications)}）; 最後完成 businessOutcome=${outcome}, solved=${solved}（seq ${seqFor(completion, completions)}）`, ''];
 }
 
+/** Review binding of a note as host-recorded identity: challenge and reviewed ids (both optional; legacy notes have neither). */
+function noteBinding(note: LedgerNote): string {
+  const parts = [...(note.challenge ? [`challenge=\`${note.challenge}\``] : []), ...(note.reviewed_ids ? [`reviewed_ids=[${note.reviewed_ids.join(',')}]`] : [])];
+  return parts.length ? `［${parts.join('; ')}］` : '';
+}
+function noteChecks(note: LedgerNote): string {
+  return note.required_checks?.length ? `；必查項：${note.required_checks.map((c, i) => `(${i + 1}) ${c}`).join(' ')}` : '';
+}
+
 export function renderProgressMarkdown(events: readonly ProgressEvent[], summary: FinalSummary): string {
   const lines: string[] = ['# CTF Agent run progress', '', '> 本檔是去敏的人工入口；完整原始訊息仍在 `evidence/`。事件只表示宿主可定位的事實，Critic 判斷不是 solved 依據。', ''];
   lines.push('## Run 摘要', '', `- Status: **${summary.status}**`, `- Model: \`${summary.model}\``,
@@ -516,14 +651,18 @@ export function renderProgressMarkdown(events: readonly ProgressEvent[], summary
   const groups = repeated(events);
   if (!groups.length) lines.push('- 尚無相同工具參數 fingerprint 的重複。');
   else for (const group of groups) lines.push(`- \`${group.tool}\` 重複 ${group.count} 次；fingerprint \`${group.fingerprint.slice(0, 16)}\`；摘要：\`${JSON.stringify(group.summary)}\``);
+  lines.push('', '> 結果指紋（outcomeFingerprint）只是宿主對已捕獲結果的機械雜湊，不含參數或原文；連續相同結果不等於死循環，非語義判定。', '');
+  const signals = stagnation(events);
+  if (!signals.length) lines.push('- 尚無 http.request／job.run 結果指紋。');
+  else for (const signal of signals) lines.push(`- \`${signal.challenge}\`: 最近連續相同結果 ${signal.consecutiveSameOutcome} 次${signal.lastRepeatedTool ? `（\`${signal.lastRepeatedTool}\`）` : ''}；距上次工作簿條目／新產物發布已執行 ${signal.toolsSinceWorkbookChange} 次${signal.repeatedOutcomes.length ? `；重複結果：${signal.repeatedOutcomes.map(g => `\`${g.tool}\` \`${g.outcomeFingerprint}\` ×${g.count}`).join('、')}` : ''}`);
   lines.push('', '## Recovery Critic 判斷', '');
   const critic = notesOf(events, 'critic');
   if (!critic.length) lines.push('- 尚無 Recovery Critic 結構化判斷。');
-  else for (const { event, note } of critic) lines.push(`- **${note.route}**（${note.stage}）${note.summary}${note.blocker ? `；卡點：${note.blocker}` : ''}${note.repeatedRoute ? `；重複路線：${note.repeatedRoute}` : ''}${note.nextAction ? `；下一步：${note.nextAction}` : ''}`);
+  else for (const { note } of critic) lines.push(`- **${note.route}**（${note.stage}）${noteBinding(note)}${note.summary}${note.blocker ? `；卡點：${note.blocker}` : ''}${note.repeatedRoute ? `；重複路線：${note.repeatedRoute}` : ''}${note.nextAction ? `；下一步：${note.nextAction}` : ''}${noteChecks(note)}`);
   lines.push('', '## Coordinator 決策', '');
   const decisions = notesOf(events, 'decision');
   if (!decisions.length) lines.push('- 尚無 Coordinator 結構化決策。');
-  else for (const { note } of decisions) lines.push(`- **${note.route}**（${note.stage}）${note.summary}${note.nextAction ? `；下一步：${note.nextAction}` : ''}`);
+  else for (const { note } of decisions) lines.push(`- **${note.route}**（${note.stage}）${noteBinding(note)}${note.summary}${note.nextAction ? `；下一步：${note.nextAction}` : ''}${noteChecks(note)}`);
   lines.push('', '## 能力缺口候選', '');
   const gaps = [...critic, ...decisions].flatMap(({ note }) => note.capabilityGap ? [note.capabilityGap] : []);
   if (!gaps.length) lines.push('- 尚無已記錄的能力缺口。');
@@ -555,9 +694,28 @@ export function validateProgressNote(raw: unknown): LedgerNote {
     if (typeof gap.kind !== 'string' || !CAPABILITY_GAPS.has(gap.kind) || typeof gap.detail !== 'string' || !gap.detail.trim() || gap.detail.length > 500) throw new Error('progress capability gap');
     capabilityGap = { kind: gap.kind, detail: gap.detail.trim() };
   }
+  let challenge: string | undefined;
+  if (value.challenge !== undefined) {
+    if (typeof value.challenge !== 'string' || !value.challenge.trim() || value.challenge.trim().length > PROGRESS_NOTE_CHALLENGE_MAX) throw new Error(`progress challenge must be a non-empty challenge id of at most ${PROGRESS_NOTE_CHALLENGE_MAX} characters`);
+    challenge = value.challenge.trim();
+  }
+  let reviewed_ids: number[] | undefined;
+  if (value.reviewed_ids !== undefined) {
+    if (!Array.isArray(value.reviewed_ids) || value.reviewed_ids.length > PROGRESS_NOTE_REVIEWED_MAX || !value.reviewed_ids.every(id => Number.isSafeInteger(id) && (id as number) > 0))
+      throw new Error(`progress reviewed_ids must be at most ${PROGRESS_NOTE_REVIEWED_MAX} positive workbook entry ids`);
+    reviewed_ids = [...new Set(value.reviewed_ids as number[])].sort((a, b) => a - b);
+  }
+  let required_checks: string[] | undefined;
+  if (value.required_checks !== undefined) {
+    if (!Array.isArray(value.required_checks) || value.required_checks.length > PROGRESS_NOTE_CHECKS_MAX
+      || !value.required_checks.every(c => typeof c === 'string' && c.trim().length > 0 && c.trim().length <= PROGRESS_NOTE_CHECK_CHARS))
+      throw new Error(`progress required_checks must be at most ${PROGRESS_NOTE_CHECKS_MAX} non-empty checks of at most ${PROGRESS_NOTE_CHECK_CHARS} characters`);
+    required_checks = (value.required_checks as string[]).map(c => c.trim());
+  }
   return { stage, route: route as LedgerNote['route'], summary,
     ...(typeof value.blocker === 'string' ? { blocker: value.blocker.trim() } : {}),
     ...(typeof value.repeatedRoute === 'string' ? { repeatedRoute: value.repeatedRoute.trim() } : {}),
     ...(typeof value.nextAction === 'string' ? { nextAction: value.nextAction.trim() } : {}),
-    ...(capabilityGap ? { capabilityGap } : {}) };
+    ...(capabilityGap ? { capabilityGap } : {}),
+    ...(challenge !== undefined ? { challenge } : {}), ...(reviewed_ids !== undefined ? { reviewed_ids } : {}), ...(required_checks !== undefined ? { required_checks } : {}) };
 }

@@ -62,7 +62,7 @@
   1. **Coordinator 與 Critic 題目標頭**：當該題現行 `refuted` 或 `hypotheses(status='refuted')` 中存在寫於 `lastCriticSeq` 之後的條目（若從未有 Critic 紀錄，則計入該題所有現行否定），於題目標頭 `host` 附 `unreviewed_refutations: number[]`（條目 `id` 升序、最多保留最新 16 筆；空時省略）。此欄位隨題目標頭自動進入 `coordinatorBase`／`coordinatorDelta`，出現新否定時即時通知，寫下 Critic `progress.note` 後自動清除。
   2. **`progress.read` 摘要**：`progressDigest` 新增 `unreviewedRefutations`（最多最新 8 筆，無則 `[]`），每筆包含 `{ id, challenge, slot, seq, premises_assumed, tested_non_exec, reason }`（`reason` 經去敏）。
   3. **`progress.md` 終態證據**：「工作簿出口」列固定於尾端附加 `; unreviewed_refutations=N`。
-- **已知邊界（多題）**：沿用 `progress.note` 不含 `challenge` 欄位的既有限制（與[團隊決策 §6.3](2026-11-07-design-v1-team-decision-context.md#63-候選與收尾) `target_unreachable` 同口徑），`lastCriticSeq` 取全 run 最新一次 Critic `progress.note` 的 `seq`。
+- **已知邊界（多題）**：原首版採全 run 最新一次 Critic `progress.note` 之 `seq`；該限制已由[角色復核閉環與協調流程優化 §2.1](2026-12-04-design-v1-role-review-and-coordination-closure.md#21-c1審查對象綁定-challenge-reviewed_ids)以 `challenge` 與 `reviewed_ids` 精確口徑取代（同時該子設計 §2.2 將 Critic 完整列擴充為含精簡 `tested_premises`、`supersedes_id` 與 200 字元上限）。
 - **角色契約**：`coordinator.md`「無候選時結束」明定，除「本題還沒派過 Critic」外，若題目標頭列有 `unreviewed_refutations` 且 `remaining_min` 仍夠一輪複核，結束前先派一次 Critic 審視這些新否定條目（或在 `ctf_progress_note` 明寫不再復核的理由與條目 id）。
 
 ## 4. 驗收結果與待驗證邊界

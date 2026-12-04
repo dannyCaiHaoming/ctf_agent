@@ -1,7 +1,7 @@
 // Managed jobs (G design section 5), executed host-side or in a per-session tool container. argv runs directly with no shell, each job in its own process
 // group, with a whitelisted environment and /dev/null on stdin. Every handle is checked against the caller's binding.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -277,6 +277,14 @@ export class JobManager {
     const job = this.own(binding, handle);
     if (!job.settled) return undefined;
     return { stdout: streamMetadata(job.stdout), stderr: streamMetadata(job.stderr) };
+  }
+
+  /** sha256 of each stream's captured bytes, for the host's mechanical outcome fingerprint only; never returns the bytes. */
+  streamDigests(binding: JobBinding, handle: string) {
+    const job = this.own(binding, handle);
+    if (!job.settled) return undefined;
+    const digest = (stream: Stream) => createHash('sha256').update(Buffer.concat(stream.chunks)).digest('hex');
+    return { stdout: digest(job.stdout), stderr: digest(job.stderr) };
   }
 
   async cancelAll(sessionId?: string): Promise<void> {
