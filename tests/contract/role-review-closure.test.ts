@@ -301,3 +301,37 @@ describe('M4: host terminal facts in progress.md', () => {
     store.close();
   });
 });
+
+describe('P0-A: engineer dispatch requires an active proposed candidate', () => {
+  const assign = (service: ControlService, role: string, challenge = 'X') =>
+    service.handle('root', 'tool.execute', {tool: 'challenge.assign', callID: `assign-${role}-${Math.random()}`, messageID: 'm-assign', args: {role, challenge}}) as Promise<any>;
+  const REASON = 'engineer requires an active proposed candidate in the challenge workbook; use recon or domain-solver for investigation';
+
+  it('denies engineer without a candidate, allows it after a proposed candidate, denies again once withdrawn; recon and domain-solver unaffected', async () => {
+    const {service, note, store} = fixture();
+    await expect(assign(service, 'engineer')).rejects.toThrow(REASON);
+    await expect(assign(service, 'recon')).resolves.toBeDefined();
+    // Single-active-solver guard blocks a second domain-solver on X while ex-solver-a is still running; settle it first to test engineer guard independence.
+    (service as any).executions.get('ex-solver-a').state = 'completed';
+    await expect(assign(service, 'domain-solver')).resolves.toBeDefined();
+    // A candidate on another challenge never unlocks X.
+    await note('solver-y', {slot: 'candidate', text: 'candidate on Y'});
+    await expect(assign(service, 'engineer')).rejects.toThrow(REASON);
+
+    const cand = await note('solver-a', {slot: 'candidate', text: 'synthetic candidate'});
+    await expect(assign(service, 'engineer')).resolves.toBeDefined();
+    (service as any).declarations.get('root')?.delete('engineer');
+
+    await note('solver-a', {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: cand.id});
+    await expect(assign(service, 'engineer')).rejects.toThrow(REASON);
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('the guard also applies on the ctf_challenge_assign tool.before path', async () => {
+    const {service, store} = fixture();
+    await expect(service.handle('root', 'tool.before', {tool: 'ctf_challenge_assign', callID: 'b1', args: {role: 'engineer', challenge: 'X'}})).rejects.toThrow(REASON);
+    await service.stopAll('test');
+    store.close();
+  });
+});

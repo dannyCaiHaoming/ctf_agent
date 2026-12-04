@@ -117,6 +117,49 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     store.close();
   });
 
+  it('lets the Domain Solver close a Recon hypothesis (hypotheses or refuted); every other cross-role supersede stays refused', async () => {
+    const {store, note} = fixture();
+    await note('recon', OPEN_QUESTION);
+    const h1 = await note('recon', {slot: 'hypotheses', text: 'recon guess one', status: 'open'});
+    const h2 = await note('recon', {slot: 'hypotheses', text: 'recon guess two', status: 'open'});
+    const supported = await note('solver-a', {slot: 'hypotheses', text: 'recon guess one supported', status: 'supported', supersedes: h1.id});
+    const refuted = await note('solver-b', {slot: 'refuted', text: 'recon guess two did not hold', supersedes: h2.id, premises: ASSUMED});
+    const rows = store.allRecords('A', 'X');
+    expect(rows.find((r: any) => r.id === supported.id)?.role).toBe('domain-solver');
+    expect(rows.find((r: any) => r.id === refuted.id)?.role).toBe('domain-solver');
+    const view = workbookView(rows, 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
+    expect(view.slots.hypotheses.map((e: any) => e.id)).toEqual([supported.id]);
+    expect(view.slots.refuted.map((e: any) => e.id)).toContain(refuted.id);
+    // The Solver closes Recon hypotheses only: Recon facts, refuted and questions stay Recon's.
+    const h3 = await note('recon', {slot: 'hypotheses', text: 'recon guess three', status: 'open'});
+    await expect(note('solver-a', {slot: 'questions', text: 'hypothesis as question', supersedes: h3.id})).rejects.toThrow('its own role');
+    const fact = await note('recon', {slot: 'facts', text: 'recon fact'});
+    await expect(note('solver-a', {slot: 'facts', text: 'solver rewrites recon fact', supersedes: fact.id})).rejects.toThrow('its own role');
+    await expect(note('solver-a', {slot: 'refuted', text: 'solver retires recon fact', supersedes: fact.id, premises: ASSUMED})).rejects.toThrow('its own role');
+    await expect(note('solver-a', {slot: 'hypotheses', text: 'fact as hypothesis', status: 'open', supersedes: fact.id})).rejects.toThrow('its own role');
+    const reconRefuted = await note('recon', {slot: 'refuted', text: 'recon refutation', premises: ASSUMED});
+    await expect(note('solver-a', {slot: 'refuted', text: 'solver rewrites recon refutation', supersedes: reconRefuted.id, premises: ASSUMED})).rejects.toThrow('its own role');
+    const question = await note('recon', {slot: 'questions', text: 'recon question'});
+    await expect(note('solver-a', {slot: 'questions', text: 'solver answers recon question', status: 'answered', supersedes: question.id})).rejects.toThrow('its own role');
+    // The reverse direction stays closed: Recon cannot supersede a Solver hypothesis, including one that closed a Recon entry.
+    const s1 = await note('solver-a', {slot: 'hypotheses', text: 'solver guess', status: 'open'});
+    await expect(note('recon', {slot: 'hypotheses', text: 'recon rewrites solver', status: 'refuted', supersedes: s1.id, premises: ASSUMED})).rejects.toThrow('its own role');
+    await expect(note('recon', {slot: 'refuted', text: 'recon retires solver guess', supersedes: s1.id, premises: ASSUMED})).rejects.toThrow('its own role');
+    await expect(note('recon', {slot: 'hypotheses', text: 'recon reopens', status: 'open', supersedes: supported.id})).rejects.toThrow('its own role');
+    store.close();
+  });
+
+  it('tool descriptions state the Solver-over-Recon hypothesis supersede, direct experiment refs and the engineer assignment boundary', async () => {
+    const {createCtfAgentHooks} = await import('../../apps/opencode-plugin/src/index.js');
+    const hooks = createCtfAgentHooks({controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['recon.note', 'challenge.assign']});
+    const description = (name: string) => (hooks.tool as Record<string, {description: string}>)[`ctf_${name.replaceAll('.', '_')}`]!.description;
+    expect(description('recon.note')).toContain('the Domain Solver may also supersede a Recon hypotheses entry');
+    expect(description('recon.note')).toContain('cite its job/http capture ref');
+    expect(description('recon.note')).toContain('source="file"');
+    expect(description('challenge.assign')).toContain('Declare engineer only when the challenge workbook already has a proposed candidate');
+    expect(description('challenge.assign')).toContain('goes to recon or domain-solver');
+  });
+
   it('admits the Solver for workbook entries only; Engineer and Verifier cannot write; Recon decisions and handoffs unchanged', async () => {
     const {store, note} = fixture();
     await expect(note('solver-a', {observation: 'plain decision'})).rejects.toThrow('solver notes must be workbook entries');
@@ -794,6 +837,26 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
     // A question that was open but is later closed no longer supports a new assumed-premise refutation.
     await note('recon', {slot: 'questions', text: 'settled', status: 'answered', supersedes: q.id});
     await expect(note('recon', {slot: 'refuted', text: 'route excluded again', premises: ASSUMED})).rejects.toThrow('requires an open question');
+    await service.stopAll('test');
+  });
+
+  it('naming a question that was later answered or dropped in related_ids does not satisfy the open-question check', async () => {
+    const {service, note} = fixture();
+    const HYP = {slot: 'hypotheses', text: 'synthetic hypothesis', status: 'refuted'} as const;
+    // Q1 open, then answered by a superseding entry; no other open question exists.
+    const q1 = await note('recon', OPEN_QUESTION);
+    await note('recon', {slot: 'questions', text: 'settled', status: 'answered', supersedes: q1.id});
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: ASSUMED, related_ids: [q1.id]})).rejects.toThrow('requires an open question');
+    await expect(note('recon', {...HYP, premises: ASSUMED, related_ids: [q1.id]})).rejects.toThrow('requires an open question');
+    // Q2 open, then dropped by a superseding entry: the old id is refused the same way.
+    const q2 = await note('recon', OPEN_QUESTION);
+    await note('recon', {slot: 'questions', text: 'no longer relevant', status: 'dropped', supersedes: q2.id});
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: ASSUMED, related_ids: [q2.id]})).rejects.toThrow('requires an open question');
+    await expect(note('recon', {...HYP, premises: ASSUMED, related_ids: [q2.id]})).rejects.toThrow('requires an open question');
+    // Q3 still open and not superseded: naming it is accepted.
+    const q3 = await note('recon', OPEN_QUESTION);
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: ASSUMED, related_ids: [q3.id]})).resolves.toMatchObject({id: expect.any(Number)});
+    await expect(note('recon', {...HYP, premises: ASSUMED, related_ids: [q3.id]})).resolves.toMatchObject({id: expect.any(Number)});
     await service.stopAll('test');
   });
 

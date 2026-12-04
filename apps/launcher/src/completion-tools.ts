@@ -94,6 +94,26 @@ export class CompletionRequests {
   }
   return {challenge,judgeAvailable:!!judge,allowed:reasons.length===0,reasons,remaining,nextAllowedAt,limits:judge?.limits??{attempts:{kind:'unknown'}}};
  }
+ /**
+  * Point-in-time, display-only view of the submission state (role-compression design §3.3). Not authorization:
+  * request() never reads it and re-checks every rule live. No timestamp of its own, so identical state hashes identically.
+  */
+ submissionSnapshot(run:string,challenge:string,judge:CompletionJudge|undefined){
+  const st=this.status(run,challenge,judge);
+  const in_flight=this.busy.has(challengeKey(challenge,judge)),unknown_pending=this.history(challenge,judge).some(unresolved);
+  // Same non-content rules as request() applies to an oracle-first call (no Verifier result), plus the live admission reasons.
+  const failed:string[]=[];
+  if(!judge)failed.push('no judge');
+  else{
+   const lim=limitsSchema.safeParse(judge.limits);
+   if(!lim.success||lim.data.attempts.kind!=='unlimited')failed.push('submission attempts not unlimited');
+   else if(lim.data.cooldownMs!==undefined||lim.data.notBefore!==undefined||lim.data.blockedReason!==undefined)failed.push('submission cooldown or block');
+   if(this.history(challenge,judge).some(r=>r.state==='confirmed'&&r.rejection==='wrong_answer'))failed.push('prior wrong_answer');
+  }
+  const verification_required_reasons=[...new Set([...failed,...(st.allowed?[]:st.reasons)])];
+  return {judge_available:st.judgeAvailable,allowed:st.allowed,remaining:st.remaining,next_allowed_at:st.nextAllowedAt,in_flight,unknown_pending,reasons:st.reasons,
+   oracle_first:{eligible_now:verification_required_reasons.length===0,verification_required_reasons}};
+ }
  private async save(r:CompletionRecord){r.updatedAt=Date.now();await mkdir(this.directory,{recursive:true});const p=join(this.directory,r.intent+'.json'),tmp=p+'.'+randomUUID()+'.tmp';await writeFile(tmp,JSON.stringify(r,null,2),{flag:'wx'});await rename(tmp,p);}
  request(run:string,input:Record<string,unknown>,judge:CompletionJudge|undefined,eligible:()=>Promise<Buffer>,active:()=>void,signal?:AbortSignal,provenance?:(bytes:Buffer)=>string[]):Promise<CompletionRecord>{
   const parsed=completionSchema.safeParse(input);if(!parsed.success)deny('arguments');const a=parsed.data!;const key=challengeKey(a.challenge,judge);

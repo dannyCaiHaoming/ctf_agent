@@ -84,6 +84,17 @@
   - 僅在配置任一門檻時透過既有 `state.closure` 向 Solver 呈現 `{ state: 'exploration' | 'closure', reason, stop: null, run_stop }`（未配置門檻時維持原 `{ state: null, stop: null, run_stop }`，不影響關閉時的上下文）；兩欄位同步接入 `releaseProfile.ts` 與 `launch.ts` 以便從設定檔啟用。
   - `coordinator.md`「有界回合」：Solver 因 `solver closure` 交回時，`stagnation` 觸發先評估 Recovery Critic 或換路，不原樣續派；`time_reserve` 觸發優先收尾打包／送驗或評估收束。
 
+### 3.3 r18 實測暴露的護欄與角色對齊
+
+一次真實 run 暴露四處角色契約與實際用法不一致，均以小修對齊，不新增工具或權限：
+
+- **無候選不派 Engineer**：Engineer 只在工作簿已有 `proposed` 候選時整理打包；解包、掃描、讀碼與調查派 Recon 或 Domain Solver。工作簿啟用時宿主拒絕無候選的 Engineer 宣告；Engineer 被分派卻沒有候選時立即交回缺口，不自行探索（`coordinator.md`、`engineer.md`）。
+- **Solver 可接手 Recon 假設**：Domain Solver 可用新的 `hypotheses` 或 `refuted` 條目以 `supersedes` 取代 Recon 的現行 `hypotheses`，Coordinator 不必為關閉假設重派 Recon；其他跨角色取代規則不變（`product/AGENTS.md`、`domain-solver.md`、`coordinator.md`）。
+- **實驗前提直接引用執行捕獲**：實驗得出的 `tested` 前提直接發布並引用對應 `job`（stdout／stderr）或 `http` 的 ref，不把結果抄成 `work/` 筆記再以 `file` 發布，避免稀釋 `tested_non_exec_count`；`file` 只用於原始靜態檔案、導出的反組譯或無法由單一執行捕獲表達的衍生資料（`product/AGENTS.md`、`domain-solver.md`）。
+- **Critic 區分 API 層與執行期驗證實作**：約束來源審計中，讀到 API 或封裝庫層源碼不等於核對了實際執行檢查並拋出拒絕例外的驗證實作；單點修改被拒只證明該點受檢，不證明多層或非頭部結構全量覆蓋（`recovery-critic.md`）。
+
+這四項只改角色契約與宿主宣告檢查，行為效果待授權真實 run 觀察。
+
 ## 4. 不做的事與待決候選
 
 - **不做**：不新增自由文字關鍵字解析；不因 `unreviewed_refutations` 或 `stagnation` 在宿主強行阻斷 `stop_and_report`；不給 Critic／Coordinator 新增網路、job 或工作區寫入權限；不刪除 `strategy` 角色定義檔（避免破壞既有 9 角色權限測試）；不引入任何題目專屬規則或滲透利用指引。

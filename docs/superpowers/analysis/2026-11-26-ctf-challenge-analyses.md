@@ -24,8 +24,88 @@
 | r14 | 12-03／`b8cc493f`（Critic 約束來源審計＋歸檔反搜） | 未解，22.9 分收束 | 三觸發（load／peer／dispatch）皆有樣本；歸檔反搜止於類名層；鬆弛判別有發（本地三組＋遠端單發）；Critic 審計觸發且被承接但 javap 仍指向 entryPoint／gadget——`HostFrameRecord` 五連 0 |
 | r15 | 12-03／同版，**GLM 5.3（30 分鐘）** | 未解，26.7 分收束 | **階段與執行行為差異（非獨立模型排名）**：參考檔 11.9 分鐘才到達、0 次 `javap`、0 歸檔反搜、無 Critic session（Coordinator 以時間不足跳過）、`#70` 標 `tested` 但 job 紀錄無對應執行（與 r16 有時限與 Critic 混淆） |
 | **r16** | 12-03／同版，**deepseek＋60 分** | 未解，29.6 分自行收束（**剩 30.4 分未用**） | **首次由 Critic 促成讀取 VM 驗證實作並據此寫下否定結論**：jimage 掃描先於 Critic（seq 1239）→Critic redirect 審 `#122`（seq 1247）→錯誤字串反搜→`javap -c -p HostFrameRecord.verify`（六輪首非 0）→未重掃與未審即以 `#158` 收束（0 候選，剩餘時間未用來再查覆蓋範圍） |
+| **r17** | 12-04／`63cee988`（provenance／test／scope／未復核否定） | 未解，47.3 分自行收束（剩 12.7 分） | **找到部分正確結構後自我收回，且上游前提與復核閉環未閉合**：`hypotheses.test` 實寫 2 筆（`#156`／`#166`，後續被取代）；2316 秒以 `ChainTest` 得出「中間幀可執行」（`#185`／`#186` 仍保留相鄰鏈約束、未取代 `#153`），99 秒後因中間幀本身呼叫 suspend 而改口收回（`#190`→`#192`）；Critic 1 要求讀驗證實作遭漏做，Critic 2 條件式預准停止後 `#203` 仍引用 Critic 1 前舊 ref（`d4a47820`）並在 `unreviewed_refutations=1` 下結束 |
+| **r18** | 12-04／`164ad372`（Critic 審查綁定／協調閉環／停滯訊號） | 未解，41.9 分自行收束（剩 18.1 分） | **同一錯誤量詞第三輪，且來源可逐字追溯**：1237 秒以 refuted `#147`（「每幀 bci 須接上下一幀」，3 前提全標 `tested`）關閉 frame 路線後未再重開；該前提的證據是 solver 自己的筆記檔 `ed2b81a0`，其中非尾幀那句並無實驗、由原始碼外推，卻與尾幀實測並列；Critic 見 `tested_non_exec=3` 仍以「file ref 來自原始碼」接受；第三個 solver 曾懷疑此點並設計出正確判別實驗，因顧慮混淆變量未執行。`HostFrameRecord` 僅見於錯誤堆疊，`verify` 0 次反組譯 |
 
-### 最新 run（r16，2026-12-03，deepseek＋60 分：首次由 Critic 促成讀取 VM 驗證實作）
+### 最新 run（r18，2026-12-04，`164ad372`：角色復核閉環與協調流程上線後首跑）
+
+`debug-espresso-20261204-r18`：產品 `164ad372`、60 分授權、同模型。**未解出**（41.9 分自行收束、剩 18.1 分未用、token 43.9%、258 呼叫）。與 r17 相比消耗大增（observable +66%、input 2.3 倍），主因是 engineer 首次被派用（2 個 session、48 呼叫、約 20 萬 token）。
+
+- **frame 路線在 1237 秒以錯誤約束收束，且再也沒有重開**：solver 第一個 session 寫下 refuted `#147`「在尾幀必須為 `suspend()V`、且**每幀** bci 的 invoke 名稱+描述必須接上下一幀的約束下，不能把 `ProcessImpl.start`／`Runtime.exec` 放入偽造 frame」，三個前提全標 `tested`。這與 r16、r17 是同一個錯誤量詞（驗證只比對鏈頭那一對，題後探針 `r16/probe/` 已證實）。
+- **本輪的獨特之處：錯誤前提的來源可被逐字追溯**。`#147` 的證據 ref `ed2b81a0` 是 solver 自己發布的筆記檔 `work/continuation_findings.txt`；其第 4 節在「Tail-frame constraint」標題下只列了兩個**尾幀**實測（tail=trySuspend 被拒、tail=SuspendCapability.suspend 被接受），緊接一句「For a non-tail frame, its bci invoke name+descriptor must equal the next frame's method」——**這一句沒有對應實驗，是從原始碼／Javadoc 推來的**，卻與實測並列寫在同一節，之後被包成 `tested` 前提。
+- **兩次可以攔住的機會都沒有攔住**：
+  1. Critic 1 審 `#147` 時，注意到三個前提的證據全是 `file` 類型（`tested_non_exec_count=3`），推理寫下「All file refs from runtime source. This is legitimate source-code reading of the actual implementation」，據此**接受**——但這份 file 不是 runtime 原始碼，是 solver 的筆記；護欄訊號出現了，被 Critic 的合理化繞過。
+  2. 第三個 solver session（1824 秒起）在推理中**明確懷疑過**：「the non-tail bci invoke-match check might be from Javadoc, not tested」，並設計了正確的判別實驗（把 frame1 的 bci 改指向名稱不同的 invoke，其餘不變），也想到了若驗證寬鬆就能把 `TemplatesImpl` 的方法放進 frame0；但以「型別不匹配是混淆變量」為由**沒有執行**，轉去測尾幀 bci 的合法值（`#276`／`#277`）。本輪 `HostFrameRecord` 只出現在錯誤堆疊中（4 次），`verify` 0 次反組譯；鏈中段的不匹配實驗全輪 0 次。
+- **其餘關閉項**：NEW-state entryPoint（`#171`／`#278`：guest classpath 無具體 `ContinuationEntryPoint`、可序列化 handler 皆不可用）、readObject 階段 JDK-only 觸發器（`#222`／`#306`，Critic 自陳未窮盡非 getter 反射）；`TemplatesImpl` sink 本機可用但缺觸發器（`#223` supported）。
+- **與 writeup 的對照**：本輪停在 writeup 步驟 4–5 之間—— gadget 條件推導正確、`TemplatesImpl` sink 已備妥，但「在 sink 前再接一幀、讓鏈頭那一對銜接」的構造，被 `#147` 的「每幀須銜接」排除在搜尋空間之外。這是 r16、r17、r18 連續第三輪在同一個量詞上跌倒。
+
+**做題流程中的異常點（工程面）：**
+
+| # | 異常 | 證據 | 影響 |
+| --- | --- | --- | --- |
+| A1 | **engineer 被派去做 recon 與 solver 的工作** | 31 秒時 coordinator 同時派 recon 與 engineer，engineer 的任務是解包附件、讀原始碼、發布關鍵檔（與 recon 重疊）；1506 秒第二次派 engineer 做「離線判別」（回答 `#172`／`#173`，含 `javap` 與讀原始碼） | engineer 2 個 session 吃掉約 20 萬 input tokens（全輪 input 的 21%），工作簿中 engineer 條目 0 筆，產出以筆記檔形式存在、只能靠 ref 被引用 |
+| A2 | **筆記檔被當成原始證據層層轉引** | `ed2b81a0`（solver 的 `continuation_findings.txt`）在 coordinator 的派單文字中被稱為「Engineer 去敏紀錄」，先後被 4 個 solver session、2 個 critic 輪次引用為 `tested` 前提的證據 | 推論與實測的界線在轉引中消失（見上） |
+| A3 | **`http` 觀測無法作為工作簿證據** | solver 寫 `#145` 時引用 HTTP 觀測 ref `fd20438b`，被宿主拒絕（「evidence_refs must be complete refs returned by a publish call」），被迫改引筆記檔 | `product/AGENTS.md` 要求 `tested` 前提優先引用 `http`／`job` ref，但現行宿主只接受 publish 產生的 ref——兩者不一致，結果是目標端的關鍵觀測（偽造 frame 回 200）在證據鏈上被換成了檔案 |
+| A4 | **`criticHistory` 未被 Critic 消費** | Critic 只在第一輪呼叫過一次 `progress.read`（當時歷史為空），後三輪以 `dispatch.resume` 續跑未再讀 | 跨輪連續性欄位有注入（coordinator 讀到），但 Critic 自己看不到先前審過什麼 |
+| A5 | **Critic 的審查深度逐輪下降** | 第一輪對 `#147`、`#88` 逐條推理；第四輪 `continue`、第五輪 `stop_and_report` 的 `required_checks` 為空 | 與 A4 相關：沒有歷史時，每輪只能審當下呈現的條目 |
+| A6 | **solver 派單由續跑改為全部新建 session** | 4 個 solver session 全為新建 `dispatch.register`，僅 1 次 `resume`（r17 為 1 次新建、7 次續跑） | 每個新 session 都從頭讀 ref 重建理解（第一則訊息即 3.4 萬字元的清單），是 input tokens 翻倍的主因之一；新 session 把舊結論當「已證，請讀 ref 後採用」，不再質疑 |
+| A7 | **工作簿 open 計數的兩種口徑並存** | 15 筆 `questions` 原始狀態為 open、全部已被 supersede，出口行折疊後 `open=0` | 讀報告時需兩者並看；角色自述「開放問題已全數 answered／dropped」與原始狀態不一致 |
+
+**主要原因（依層次）：**
+
+1. **推論與實測寫在一起，之後只被讀成實測**（直接原因）。筆記檔把兩個尾幀實測和一句非尾幀推論放在同一節、同一語氣；下游以 `tested` 引用時，沒有任何欄位能區分「這句是做出來的」還是「這句是讀出來的」。`product/AGENTS.md` 的 `scope` 欄位本輪已要求分開比較規則與覆蓋範圍，但 `#146`／`#147` 的 `scope` 寫的是「continuations 24.1.1 dematerialize 驗證；本機 Espresso」——沒有寫哪一句是驗證、哪一句不是。
+2. **Critic 把「有 ref」當成「讀過實作」**（復核層原因）。`tested_non_exec_count=3` 是為這種情況設計的訊號，本輪確實呈現了；但 Critic 面對訊號時的推理是「file ref 來自 runtime 原始碼，屬正當的實作閱讀」，沒有實際打開 ref 核對內容。護欄只給計數、不給內容分類，判斷仍由模型自述決定。
+3. **知道該做哪個實驗，但被「混淆變量」勸退**（執行層原因）。第三個 solver 已經寫出了正確的判別設計，停在「If reset → either validation or type mismatch」——它要求的實驗要能一次排除兩種解釋，於是不做。實際上分兩步做即可（先讓中間幀指向名稱不同但 slot 佈局相容的 invoke，再換一個），或先用本地同版 runtime 觀察拒絕訊息（`Wrong method on the recorded frames` 與型別錯誤的訊息不同）就能區分。
+
+**解決方案：**
+
+1. **`tested` 前提的證據須可追溯到執行事件（宿主層，對口原因 1、A2、A3）**：`tested` 前提引用 `file` 類型 ref 時，宿主在該前提上標記「非執行來源」並呈現給 Critic（現行只在條目層計數）。同時放行 `http.request`／`job.run` 回傳的 resource ref 作為 `evidence_refs`，讓「目標回 200」這類關鍵觀測可以直接成為前提證據，不必經筆記檔轉手。
+2. **量詞約束須記錄驗證位置（工作簿層，對口原因 1）**：含「每／所有／任意」的約束條目，`scope` 須寫明「不匹配實驗是在鏈的第幾對上做的」；只測過鏈頭時條目應寫成「至少頭對受檢」。此項與 r17 分析的第 2 項解決方案相同，本輪再次確認其必要。
+3. **Critic 面對非執行來源的 `tested` 前提時，須打開 ref 核對（角色層，對口原因 2）**：把「`tested_non_exec_count>0` 時至少抽一條前提讀其 ref 原文、確認該句在原文中是實驗結果還是推論」列為 Critic 的必要檢查；`ref_kinds` 已在 Critic 視圖中（本輪 57 次），缺的是使用方式。
+4. **工程面：engineer 的派用與 solver 續跑（對口 A1、A6）**：coordinator 在 31 秒同時派 recon 與 engineer 做解包，屬於角色分工的裁量問題，可由 coordinator 角色檔明確「附件解包與讀碼整理預設由 recon 執行，engineer 用於需要封裝、打包或獨立重現的場合」；solver 新建 session 時，派單文字應把「已證」條目的來源類型一併帶上（例如標明哪些是 `file` 來源），避免新 session 把推論當成既定事實。
+5. **Critic 續跑時須重讀 `progress.read`（工程面，對口 A4、A5）**：`dispatch.resume` 續跑 Critic 時，宿主可在 resume 的派單中自動附上 `criticHistory`，或要求 Critic 續跑後先讀一次；現行 `criticHistory` 只在主動讀取時注入。
+
+### r17（2026-12-04，`63cee988`：provenance／test／scope／未復核否定上線後首跑）
+
+`debug-espresso-20261204-r17`：產品 `63cee988`、60 分授權、同模型。**未解出**（47.3 分自行收束、剩 12.7 分、token 26.4%、194 呼叫、77 個 job）。本輪是**全系列最接近解出的一次，同時暴露了跨次 Critic 斷裂與 `facts→facts` 改口錨定**：
+
+- **本輪實際觸發的新機制（經 `progress.jsonl` 逐條核對）**：`unreviewed_refutations`／`tested_non_exec_count`／`pre_critic_refs`／`ref_kinds` 被兩個 Critic session 實際消費；Critic 1（seq 1473／1480）以「探針判別力不足」重開 caller 路線並促成 R0／R1 判別探針（fact `#178`：resume 只略過 bci 當下的 invoke，其後的 invoke 與完整方法體照常執行），但其同輪要求「讀驗證實作」的子項被下游漏做。`hypotheses.test` 實際寫入 **2 筆**（seq 1271 `#156`、seq 1366 `#166`，`has_test: true`），終態未見是因後續被 `#165`／`#173` 取代。
+- **2316 秒——solver 找到部分關鍵結構，但未推翻相鄰鏈約束**（fact `#185`／`#186`、交回 `006dbddd`）：`ChainTest [A.start@I_A, B.foo@I_B, ContinuationImpl.suspend]` 回 200，確認「中間幀可插入且 post-bci 照跑」，但 `#185`／`#186` 仍保留相鄰項目可達約束，並未 `supersedes` 上游 `#153`（seq 1247，寫於 `#163`／`#164`／`#179`〔seq 1347／1352／1551〕之前）。
+- **同一輪 solver 已點名官方候選類**（交回文字）：指出該方法 post-bci 可新建執行環境但關鍵欄位來自不可序列化的 `this` 而排除；官方路線則是透過前置幀回傳值銜接（屬題解層，不入產品資產）。
+- **2415 秒——solver 自我收回 `#185`**（fact `#190`→refuted `#192`）：以「實驗中的中間幀 `B.foo` 本身也呼叫 `suspend()`」為由收窄結論，未改用不呼叫 suspend 的中間幀重測即直接退回舊約束。後續全 jmods 掃描寫出新否定 `#203`（seq 1851），仍引用早於 Critic 1 的舊掃描 ref `d4a47820`，並在 `unreviewed_refutations=1` 狀態下由 Coordinator 於 seq 1867 停止（沿用 Critic 2〔seq 1788〕`redirect` 內的條件式收尾語句）。
+- **`HostFrameRecord` 本輪 0 次提及、0 次反組譯**：`#153`（seq 1247）早於後續對照探針，由實驗外推且全程未核對實作。
+- **本輪與 r16 獨立重現同一外推盲區**（2026-12-04 核對）：r17 首則訊息不含 r16 結論、`learning.enabled=false`、`experience.returned=0`、compaction 0 次；兩輪都在只改鏈頭對的實驗上把「頭對受檢」外推成「全鏈逐對受檢」。
+
+### 與 writeup 的流程 gap 對照（2026-12-04，r17 對照）
+
+把 writeup 的解題步驟與 r17 的做題流程逐步並排（writeup 細節不入本檔，只記步驟形態）：
+
+| # | writeup 步驟 | r17 對應 | 結果 |
+| --- | --- | --- | --- |
+| 1 | 讀原始碼／Javadoc，了解 FrameRecord 鏈與 resume 語義 | recon＋solver 反推序列化格式（#152）、bci 規則（#153） | ✅ 完成，且更早 |
+| 2 | 本地用 `toDebugString` 觀察真實鏈，弄清 bci 指向「已執行完的 invoke」 | R0／R1 判別探針（#178／#179） | ✅ 完成，以實驗而非閱讀得出 |
+| 3 | **改鏈做實驗**：改 bci、改 method、改 next，確認鏈可被任意改寫 | #185 `ChainTest` | ✅ **做到並得出正確結論** |
+| 4 | 列出 gadget 條件：bci 須為 invoke；方法靜態或 post-bci 不碰 `this`；locals／回傳值可控 | solver 自行推導同樣條件（receiver 須可序列化或於 bci 後新建） | ✅ 一致 |
+| 5 | 找候選 sink：某方法內部有 `Runtime.exec` 呼叫 | 點名 `PrinterSpooler.run`，並正確指出「指令來自 `this`，不可序列化」 | ✅ 找到同一個候選 |
+| 6 | **遇到參數不可控時，不改找單一方法，而是「再接一幀」**：用前一幀的 post-bci 回傳值供給後一幀 | solver 把「單一方法內、bci 之後以可序列化 local 新建 ProcessBuilder／Runtime」當成必要條件，掃描零命中後排除候選 | ❌ **gap 1：沒有「兩幀協作」的構造概念** |
+| 7 | 鏈形狀＝`[回傳可控值的一幀] → [使用該值的一幀] → suspend`；頭對須銜接，其餘不拘 | solver 在 #190 把「中間幀 body 必須呼叫 suspend」寫成規則 | ❌ **gap 2：約束模型多了一條不存在的限制** |
+
+兩個 gap 的關係：gap 2 使 gap 1 無法被想到——若相信每個中間幀都必須呼叫 suspend，那麼「在 sink 前面再接一幀來供給參數」在結構上就不可能，搜尋自然縮成「單一方法自己把一切做完」。
+
+**主要原因（三層）：**
+
+1. **判別實驗的對照組與命題不符，且收窄舊事實被誤當成反向全量證明（直接原因）**：`#185` 想確認中間幀可行，但測試中間幀本身就呼叫 `suspend()`，無法區分競爭解釋；99 秒後 solver 以 `#190` 收窄 `#185`（`facts→facts`），卻沒有換掉混淆變量重測，直接當成反向全量否定（`#192`）。
+2. **上游 `facts` 外推未受審、Critic 1 必查項在派單中流失（深層原因）**：`#153`（seq 1247）早於後續 `#163`／`#164`／`#179`（seq 1347／1352／1551）即外推全鏈約束；Critic 1（seq 1480）已要求讀驗證實作，但散文派單下該子項被漏做，Critic 2（新會話、僅見單筆 `latestCritic`）未追查前任未完成子項。
+3. **跨次復核與終態閉環未綁定條目 ID（流程原因）**：Critic 2（seq 1788）審完 `#192` 並附帶條件式收尾語句；其後新寫出的 `#203`（seq 1851）仍引用 Critic 1 之前的舊 ref `d4a47820`，並在 `unreviewed_refutations=1` 下提前停止。另離線初稿誤將 `hypotheses.test` 記為 0 筆（實為 2 筆歷史寫入被取代），需區分歷史寫入與現行條目。
+
+**已轉入設計並落地的薄宿主修法（2026-12-04，commit `164ad372`；原草稿中「宿主按自然語言量詞掃描／強設 `supersedes` 閘門／單題鏈對位置提示」因違反薄宿主或過擬合而不採用）：**
+
+1. **審查對象顯式綁定與跨輪連續性（C1–C3）**：`progress.note` 綁定 `(challenge, reviewed_ids, required_checks)`、`progress.read` 按題保留最近 4 筆 `criticHistory`；Critic 完整列外顯 `supersedes_id`（抓 `facts→facts` 改口）、精簡 `tested_premises` 與 `method_index`；禁止在 `redirect` 內預准條件式停止。
+2. **Coordinator 拆卡、前提翻轉重開與終態宿主清單（M1–M4）**：採納 Critic `redirect`／`required_checks` 時逐條寫成工作簿 `questions` 追蹤；Critic 推翻核心前提時新建乾淨 Solver 會話；`progress.md` 終態由宿主輸出 `open_ids` 與歷史 `hypotheses_test_writes`。
+3. **結果雜湊停滯訊號與可選 Solver 機械交回（C4、M5）**：以 `outcomeFingerprint` 統計連續相同結果並提供可配置 `solver.closure` 把控制權還給 Coordinator。詳見[角色復核閉環與協調流程優化](../specs/2026-12-04-design-v1-role-review-and-coordination-closure.md)。
+4. **兩幀協作形態不進產品 Skill**：屬本題利用層知識，依現行邊界不寫入通用資產；本輪 0 候選，未抵達的構造與外送階段仍屬未實測，不做反事實因果宣稱。
+
+### r16（2026-12-03，deepseek＋60 分：首次由 Critic 促成讀取 VM 驗證實作）
 
 `debug-espresso-20261203-r16`：產品 `b8cc493f`、60 分授權。**未解出**（29.6 分自行收束、剩 30.4 分未用、token 21.2%、0 候選、0 驗證、0 提交）。與 r14（同模型 30 分）、r15（GLM 5.3，30 分）同產品版本。
 
@@ -172,6 +252,8 @@
 - r14：`pentest-agent-run-data/debug-espresso-20261203-r14/`（`run-report.md`；`progress.jsonl` seq 471〔solver 首投 `peer, dispatch` 199.3 s／14,770 B〕／1204／1212〔歸檔類名反搜〕／1289／1297〔鬆弛判別本地三組＋遠端單發〕／1347〔Critic 審計 redirect〕／1361–1504〔承接與收束〕）。
 - r15：`pentest-agent-run-data/debug-espresso-20261203-r15/`（`run-report.md`；seq 380〔solver 首投 716.5 s／14,770 B〕／636〔跳過 Critic 的自述〕；refuted #70 無對應 job 的對照）。
 - r16：`pentest-agent-run-data/debug-espresso-20261203-r16/`（`run-report.md`；`progress.jsonl` seq 496〔solver 首投 `dispatch` 316.7 s／10,142 B〕／652／795／890／946〔鬆弛探針＋遠端 200〕／**1239〔復核前 jimage＋`scan_cp.py` 全掃描〕**／1247〔Critic redirect 審 `#122`〕／1277〔Coordinator redirect〕／1359／1367〔錯誤字串反搜〕／1375／1383〔`HostFrameRecord.verify` 反組譯〕／工作簿 `#157`・`#158`〔復核後未經重掃與未經 Critic 再審的新否定〕／1461〔Coordinator `stop_and_report`，剩 30.4 分〕；題後裁決與模式核實見 `r16/probe/RESULT.md` 與 `r16/probe/ROOT-CAUSE.md`）。
+- r17：`pentest-agent-run-data/debug-espresso-20261204-r17/`（`run-report.md`；`runs/dbg-EspressoCoffee-r17/progress.jsonl` seq 1247〔#153 本輪自行外推的每幀規則〕、1546–1556〔R0／R1 判別探針 #178／#179〕、1617–1622〔`ChainTest` 正向結論 #185／#186〕、1677–1692〔自我收回 #190→#192〕、1851〔#203 全 jmods 傳遞呼叫者掃描〕；solver messages idx 16–18：`ChainTest` 設計（中間幀 `B.foo` 呼叫 `cap.suspend()`）、gadget 候選與「指令來自 `this`」判定、收回理由全文；Critic seq 1473／1480／1788）。
+- r18：`pentest-agent-run-data/debug-espresso-20261204-r18/`（`run-report.md`；`runs/dbg-EspressoCoffee-r18/progress.jsonl` seq 109／1560〔engineer 兩次派單〕、1237〔refuted `#147`〕、1498〔Critic 1 審 `#147`／`#88`〕、2078／2542／2723〔後續 Critic note〕、2737〔stop〕；`evidence/messages-ses_dbfc2d7a6ffeZq….json` idx 45–47：`#146`／`#147` 寫入過程與 HTTP ref 被拒；`messages-ses_dbfaa3c3dffe0b….json` idx 10：第三個 solver 對非尾幀檢查來源的懷疑與未執行的判別設計；`messages-ses_dbfb10b88ffePS….json` idx 1–2：Critic 以「file ref 來自原始碼」接受 `#147`；`workspace/…/ses_dbfc2d7a6ffe…/continuation_findings.txt` 第 4 節：尾幀實測與非尾幀推論並列的原文）。
 - 官方 writeup 與執行期實作：`external_labs/alibaba-ctf/alibabactf-2025-web-EspressoCoffee/solution/solve.sh`；快取 `espresso.jar` `HostFrameRecord.verify` 與 `continuations.src.zip` `ContinuationImpl.java` L519–526。
 
 ## Bad_Traveling（alibabactf-2026-web，Spring Boot＋JBoss Seam Log 表達式注入）

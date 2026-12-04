@@ -19,28 +19,45 @@ describe('OpenCode solve configuration admission', () => {
   });
 });
 
-it('grants package publish only to Engineer and bound read/prepare to Verifier; completion only to Coordinator', async () => {
+it('enables exactly 1 primary + 4 subagent product roles with fixed permissions and disables the 4 redundant roles', async () => {
   const { readFile } = await import('node:fs/promises');
-  const config = JSON.parse(await readFile(new URL('../../product/opencode/opencode.json', import.meta.url), 'utf8'));
+  const product = new URL('../../product/opencode/', import.meta.url);
+  const config = JSON.parse(await readFile(new URL('opencode.json', product), 'utf8'));
+  const mode = async (role: string) => /^---\r?\n[\s\S]*?^mode:\s*(\S+)\s*$[\s\S]*?^---/m.exec(await readFile(new URL(`agents/${role}.md`, product), 'utf8'))?.[1];
   const workspace = ['ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view', 'ctf_workspace_diff', 'ctf_workspace_write'];
   const jobs = ['ctf_job_run', 'ctf_job_read', 'ctf_job_cancel'];
   const artifacts = ['ctf_artifact_publish', 'ctf_artifact_read'];
-  const allowed: Record<string, string[]> = {
-    coordinator: ['ctf_challenge_assign', 'ctf_challenge_unassign', 'ctf_task_stop', 'ctf_verification_read', 'ctf_completion_request', 'ctf_progress_read', 'ctf_progress_note'], intake: ['ctf_challenge_list', 'ctf_challenge_read'],
-    recon: [...workspace, ...jobs, ...artifacts, 'ctf_http_request', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close'],
-    'domain-solver': [...workspace, ...jobs, ...artifacts, 'ctf_http_request', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close'],
-    engineer: [...workspace, ...jobs, ...artifacts, 'ctf_package_publish', 'ctf_package_read'], verifier: [...workspace, ...jobs, 'ctf_artifact_read', 'ctf_package_read', 'ctf_package_prepare', 'ctf_verification_report'], reference: [], strategy: [], 'recovery-critic': ['ctf_progress_read', 'ctf_progress_note']
+  const experience = ['ctf_experience_search', 'ctf_experience_read'];
+  const active: Record<string, string[]> = {
+    coordinator: ['ctf_challenge_assign', 'ctf_challenge_unassign', 'ctf_task_stop', 'ctf_verification_read', 'ctf_completion_request', 'ctf_progress_read', 'ctf_progress_note', 'ctf_recon_note'],
+    'domain-solver': [...workspace, ...jobs, ...artifacts, 'ctf_http_request', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close', ...experience, 'ctf_recon_read', 'ctf_recon_note'],
+    engineer: [...workspace, ...jobs, ...artifacts, 'ctf_package_publish', 'ctf_package_read', ...experience, 'ctf_recon_read'],
+    verifier: [...workspace, ...jobs, 'ctf_artifact_read', 'ctf_package_read', 'ctf_package_prepare', 'ctf_verification_report'],
+    'recovery-critic': ['ctf_progress_read', 'ctf_progress_note']
   };
-  for (const role of ['recon','domain-solver','engineer','reference']) allowed[role]!.push('ctf_experience_search','ctf_experience_read');
-  allowed.recon!.push('ctf_recon_note','ctf_recon_read');allowed.coordinator!.push('ctf_recon_note');
-  allowed['domain-solver']!.push('ctf_recon_read','ctf_recon_note');allowed.engineer!.push('ctf_recon_read');
-  for (const [role, tools] of Object.entries(allowed)) {
+  const disabled = ['intake', 'recon', 'reference', 'strategy'];
+  const builtins = ['build', 'plan', 'general', 'explore', 'title', 'summary', 'compaction'];
+  expect(Object.keys(config.agent).filter(role => config.agent[role]?.disable !== true).sort()).toEqual(Object.keys(active).sort());
+  expect(Object.keys(config.agent).filter(role => config.agent[role]?.disable === true).sort()).toEqual([...builtins, ...disabled].sort());
+  for (const role of disabled) {
+    expect(config.agent[role]?.disable).toBe(true);
+    expect(await mode(role)).toBe('subagent');
+  }
+  expect(await mode('coordinator')).toBe('primary');
+  for (const [role, tools] of Object.entries(active)) {
+    expect(config.agent[role].disable).not.toBe(true);
+    if (role !== 'coordinator') expect(await mode(role)).toBe('subagent');
     const permission = config.agent[role].permission;
     expect(permission['*']).toBe('deny');
     expect(permission.doom_loop).toBe('allow');
-    expect(Object.keys(permission).filter(k => k.startsWith('ctf_') && permission[k] === 'allow').sort()).toEqual(tools.sort());
+    expect(Object.keys(permission).filter(k => k.startsWith('ctf_') && permission[k] === 'allow').sort()).toEqual([...tools].sort());
     expect(permission.task ?? permission['*']).toBe(role === 'coordinator' ? 'allow' : 'deny');
   }
+  expect(config.agent.engineer.permission.ctf_http_request).toBeUndefined();
+  expect(config.agent.verifier.permission.ctf_http_request).toBeUndefined();
+  expect(config.agent['domain-solver'].permission.ctf_package_publish).toBeUndefined();
+  for (const key of ['provider', 'model', 'small_model', 'plugin', 'default_agent']) expect(config).not.toHaveProperty(key);
+  expect(config.permission['*']).toBe('deny');
   expect(config.permission.doom_loop).toBe('allow');
   const assertNoAsk = (value: unknown): void => {
     expect(value).not.toBe('ask');

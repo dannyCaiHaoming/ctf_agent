@@ -134,7 +134,7 @@ describe('index summary projection', () => {
 });
 
 describe('workbook switched off', () => {
-  it('injects no workbook, refuses slotted writes, keeps plain Recon notes, and gives the Coordinator nothing', async () => {
+  it('injects no workbook, refuses slotted writes, keeps plain Recon notes, and gives the Coordinator sanitized intake only', async () => {
     const {store, service, note} = fixture({index: 'summary', workbook: false});
     const first = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'chat.message'});
     expect(body(first.text)).not.toHaveProperty('workbook');
@@ -144,7 +144,10 @@ describe('workbook switched off', () => {
     await expect(note('recon', {observation: 'plain decision'})).resolves.toHaveProperty('id');
     const next = body((await prepare(service, 'solver-a', {placement: 'tool.execute.after', callID: 't1', visibleVersion: first.version})).text);
     expect(next).not.toHaveProperty('workbook');
-    await expect(prepare(service, 'root', {messageID: 'cu1', placement: 'chat.message'})).resolves.toEqual({});
+    const coord = await prepare(service, 'root', {messageID: 'cu1', placement: 'chat.message'});
+    const coordPayload = body(coord.text);
+    expect(coordPayload).not.toHaveProperty('workbook');
+    expect(coordPayload.intake.challenges.map((c: any) => c.id)).toEqual(['X']);
     store.close();
   });
 });

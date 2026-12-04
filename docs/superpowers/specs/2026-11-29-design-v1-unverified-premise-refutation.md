@@ -75,7 +75,7 @@
 2. **Critic 只讀 `assumed` 前提的原文。** 原方案寫「Critic 給全文」。改為 Critic 視圖輸出 `assumed_premises`（未驗證前提的 statement）＋計數；`tested` 前提只給計數，其證據 ref 已在條目上可查。Coordinator 視圖只給 `premises_count`／`assumed_count`。
 3. **短行必須保留計數。** 初版把計數平鋪在全行，條目被壓縮成短行後計數消失——被壓縮的否決正好是最需要看到信號的地方。改為條目一律保留 `premises`，輸出時才展開；短行帶 `premises_count`／`assumed_count`。已加回歸測試（24 條密集 refuted 壓力下，每一列仍帶計數）。
 
-**測試過程中抓到的兩個實作缺陷（均已修）：** `facts` 條目帶 `premises` 被靜默接受（無 status 規則的 slot 提早 return，跳過檢查）；`hasOpenQuestion` 把 SQL 回傳的 JSON 字串當物件讀，使任何未被取代的問題都被視為 open，問題被 `answered` 關閉後仍能通過。兩者都不是既有 34 個工作簿測試能發現的。
+**測試過程中抓到的兩個實作缺陷（均已修）：** `facts` 條目帶 `premises` 被靜默接受（無 status 規則的 slot 提早 return，跳過檢查）；`hasOpenQuestion` 把 SQL 回傳的 JSON 字串當物件讀，使任何未被取代的問題都被視為 open，問題被 `answered` 關閉後仍能通過。兩者都不是既有 34 個工作簿測試能發現的。**後續修正（2026-12-04）：** `hasOpenQuestion` 對 `related_ids` 指名的 ID 只讀該列原始狀態，未排除已被 `answered`／`dropped` 條目取代的舊問題，指名舊 ID 即可繞過 §4「關閉或被取代的不算」；現與備援掃描共用同一條件（未被取代且 status 為 open），回歸測試見 `tests/contract/workbook.test.ts`「naming a question that was later answered or dropped…」。
 
 ## 3. 推薦順序與理由
 

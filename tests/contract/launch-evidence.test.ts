@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,7 +37,8 @@ function makeClient() {
     promptAsync: async () => ({}),
     get: async ({ sessionID }: { sessionID: string }) => {
       if (sessionID === 'child' && ++childGets > 1 && mode === 'export') throw error('child export failed');
-      return { data: { id: sessionID, parentID: sessionID === 'root' ? undefined : 'root', agent: 'recon', title: sessionID } };
+      const childRole = mode === 'recon-cap' ? 'recon' : 'domain-solver';
+      return { data: { id: sessionID, parentID: sessionID === 'root' ? undefined : 'root', agent: childRole, title: sessionID } };
     },
     children: async ({ sessionID }: { sessionID: string }) => {
       if (mode === 'children') throw error('children failed');
@@ -71,16 +72,17 @@ beforeEach(async () => {
   fake.start.mockImplementation(async (options: { config: typeof config }) => { config = options.config; return { client, close, version: 'fake-sdk-1' }; });
 });
 afterEach(async () => { vi.restoreAllMocks();fake.failWrite = ''; delete process.env.LAUNCH_EVIDENCE_TEST_KEY; await rm(dir, { recursive: true, force: true }); });
-async function run(failInStart = false, deadlineMs?: number) {
-  return launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs, onStarted: async ({ rootId }) => {
+async function run(failInStart = false, deadlineMs?: number, product?: string) {
+  const childRole = mode === 'recon-cap' ? 'recon' : 'domain-solver';
+  return launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs, ...(product ? { product } : {}), onStarted: async ({ rootId }) => {
     const opts = config.plugin[0]![1];
     const hooks = createCtfAgentHooks({ ...opts, tools: [] });
     await hooks['chat.params']!({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' } } as never, { maxOutputTokens: 1000 } as never);
     await fetch(opts.controlUrl, { method: 'POST', headers: { authorization: `Bearer ${opts.controlToken}` },
-      body: JSON.stringify({ sessionID: rootId, operation: 'tool.execute', input: { tool: 'challenge.assign', args: { role: 'recon', challenge: 'offline' } } }) });
-    await hooks['tool.execute.before']!({ sessionID: rootId, tool: 'task', callID: 'dispatch' }, { args: { subagent_type: 'recon' } });
+      body: JSON.stringify({ sessionID: rootId, operation: 'tool.execute', input: { tool: 'challenge.assign', args: { role: childRole, challenge: 'offline' } } }) });
+    await hooks['tool.execute.before']!({ sessionID: rootId, tool: 'task', callID: 'dispatch' }, { args: { subagent_type: childRole } });
     if (mode !== 'pending') {
-      await hooks['chat.message']!({ sessionID: 'child', agent: 'recon' } as never, {} as never);
+      await hooks['chat.message']!({ sessionID: 'child', agent: childRole } as never, {} as never);
       if (mode === 'recon-cap') {
         const turn = () => hooks['chat.params']!({ sessionID: 'child', agent: 'recon', model: { providerID: 'fake', id: 'model' } } as never, { maxOutputTokens: 1000 } as never);
         await turn(); await turn();
@@ -118,7 +120,14 @@ describe('launch failure evidence with SDK stand-in only', () => {
     const path = join(dir, 'profile.json'), profile = JSON.parse(await readFile(path, 'utf8'));
     profile.budget.reconMaxModelCalls = 5; profile.budget.reconClosureReserve = 2;
     await writeFile(path, JSON.stringify(profile));
-    expect(await run()).toMatchObject({ code: 0, status: 'completed' });
+    // Historical recon-cap wiring test: use a temporary product copy with recon enabled so production product/ keeps recon disabled.
+    const reconProduct = join(dir, 'product-recon-enabled');
+    await cp(join(process.cwd(), 'product'), reconProduct, { recursive: true });
+    const cfgPath = join(reconProduct, 'opencode', 'opencode.json');
+    const cfg = JSON.parse(await readFile(cfgPath, 'utf8'));
+    delete cfg.agent.recon.disable;
+    await writeFile(cfgPath, JSON.stringify(cfg, null, 2));
+    expect(await run(false, undefined, reconProduct)).toMatchObject({ code: 0, status: 'completed' });
     const executions = await json('evidence/task-executions.json');
     expect(executions[0]).toMatchObject({ role: 'recon', state: 'cancelled', recon: { admittedTurns: 5, state: 'exhausted' }, resultFacts: { completeness: 'unknown' } });
     const audit = await json('evidence/control-audit.json');

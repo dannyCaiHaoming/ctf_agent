@@ -100,6 +100,7 @@ async function createControlFixture(options: {
   redactions?: string[];
   targetClock?: () => number;
   targetProbe?: (host: string, port: number, timeoutMs: number) => Promise<{ reachable: boolean; error?: string }>;
+  maxConcurrentSolversPerChallenge?: number;
 }) {
   const dir = await mkdtemp(join(root, 'ctrl-'));
   const prepared = await Promise.all(options.challenges.map(async c => {
@@ -143,7 +144,8 @@ async function createControlFixture(options: {
     deployment: options.deployment,
     callbackToken: options.callbackToken,
     targetClock: options.targetClock,
-    targetProbe: options.targetProbe
+    targetProbe: options.targetProbe,
+    ...(options.maxConcurrentSolversPerChallenge !== undefined ? { maxConcurrentSolversPerChallenge: options.maxConcurrentSolversPerChallenge } : {})
   });
   services.push(service);
   service.bindRoot('root');
@@ -638,7 +640,8 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
         { id: 'c2', target: { protocol: 'http', url: srv.origin } }
       ],
       deployment: { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' } },
-      redactions: [CONTROL_SECRET]
+      redactions: [CONTROL_SECRET],
+      maxConcurrentSolversPerChallenge: 0
     });
 
     await bindChild('in', 'intake');
@@ -770,6 +773,9 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
       deployment: { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener' } },
       budget: { reconMaxModelCalls: 3, reconClosureReserve: 1 }
     });
+    // Engineer dispatch requires an active proposed candidate in the challenge workbook.
+    await bindChild('ds', 'domain-solver', 'web');
+    await exec('ds', 'recon.note', { slot: 'candidate', text: 'synthetic candidate' });
 
     for (const [sid, role, challenge] of [
       ['in', 'intake', undefined],

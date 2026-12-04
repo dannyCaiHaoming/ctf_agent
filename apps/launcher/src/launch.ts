@@ -20,7 +20,7 @@ import { loadOpenCodeConfig, startManagedOpenCode } from '@ctf/opencode-bridge';
 import type { OpencodeClient } from '@opencode-ai/sdk/v2';
 import { Blocked } from './blocked.js';
 import { prepareRun, type PreparedChallenge } from './run-prep.js';
-import { ControlService, MANAGED_TOOLS, summarizeUsage, type Message, type SessionUsage } from './control-service.js';
+import { ControlService, MANAGED_TOOLS, ROLES, summarizeUsage, type Message, type Role, type SessionUsage } from './control-service.js';
 import { DEPS_MOUNT, TOOL_INVENTORY_PATH } from './job-tools.js';
 import { prefetchCrates } from './crate-prefetch.js';
 import { prefetchDeps } from './dep-prefetch.js';
@@ -33,7 +33,17 @@ import { loadReleaseProfile, effectiveContext, effectiveDeployment } from '../..
 export const ROOT_CONTINUATION_MESSAGE = '上一回合因單次輸出上限中斷，沒有產生可用正文。請依目前進度直接決定下一步：派單、提交，或給出最終報告；不要重複長篇分析。';
 const MAX_ROOT_CONTINUATIONS = 2; // consecutive, reset once Root produces a non-length turn
 
-export const START_MESSAGE = '開始運行。按產品運行約定，由 Coordinator 組織各角色並經 Intake 取得題目。';
+export const START_MESSAGE = '開始運行。按產品運行約定，由 Coordinator 依據宿主提供的題目資訊組織各活躍角色推進求解。';
+
+/** Role-compression design §2: product roles whose `agent` entry in the product opencode.json sets `disable: true`. */
+export function extractDisabledRoles(baseAgent: unknown): Role[] {
+  if (!baseAgent || typeof baseAgent !== 'object' || Array.isArray(baseAgent)) return [];
+  const agents = baseAgent as Record<string, unknown>;
+  return ROLES.filter(role => {
+    const entry = Object.hasOwn(agents, role) ? agents[role] : undefined;
+    return !!entry && typeof entry === 'object' && (entry as Record<string, unknown>).disable === true;
+  });
+}
 const COORDINATOR = 'coordinator';
 const DEFAULT_PROFILE = fileURLToPath(new URL('../../../config/release-profile.volcano-plan.example.json', import.meta.url));
 
@@ -319,7 +329,8 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const sessionIds = new Set<string>();
   const deadlineAt = Date.now() + deadlineMs; // one deadline for the launcher loop and for every binding's expiry
   const context = effectiveContext(profile.context);
-  const control = new ControlService({ context, experienceStore:experience, completionJudges:options.completionJudges, client, runId, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
+  const disabledRoles = extractDisabledRoles(baseConfig.agent);
+  const control = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
     reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
     httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops,
     targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs,

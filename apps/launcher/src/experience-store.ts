@@ -277,22 +277,26 @@ export class ExperienceStore {
     const noteOf=(id:number)=>this.parsedJson((this.db.prepare("SELECT note_json FROM recon_turns WHERE id=? AND run_id=? AND challenge_id=? AND kind='decision'").get(id,s.run,s.challenge) as {note_json:any}|undefined)?.note_json) as {slot?:string;status?:string;supersedes?:number}|undefined;
     // note_json is stored as JSON text: it must be parsed before its fields are read.
     const isOpen=(id:number)=>{const n=noteOf(id);return n?.slot==='questions'&&(n.status??'open')==='open';};
-    if(related.some(isOpen))return true;
-    // A superseded question is no longer active, whatever its own status; one closed in place (answered/dropped) is not open.
+    // Design §4: a question closed (answered/dropped) or superseded does not count. Only the row itself is judged: a superseded row
+    // fails even when its successor reopened the question; that successor is active and open, so the fallback scan still finds it.
+    // Named ids and the fallback scan share one condition, so naming an old id never revives a question that has been closed.
     const decisions=this.db.prepare("SELECT id,note_json FROM recon_turns WHERE run_id=? AND challenge_id=? AND kind='decision'").all(s.run,s.challenge) as {id:number;note_json:any}[];
     const superseded=new Set(decisions.map(r=>noteOf(Number(r.id))?.supersedes).filter((v):v is number=>typeof v==='number'));
-    return decisions.map(r=>Number(r.id)).some(id=>!superseded.has(id)&&isOpen(id));
+    const activeOpen=(id:number)=>!superseded.has(id)&&isOpen(id);
+    return related.some(activeOpen)||decisions.map(r=>Number(r.id)).some(activeOpen);
   }
-  /** Same run and challenge, a still-active workbook entry, the writer's own role (any of its sessions), same slot except hypotheses/facts -> refuted. */
+  /** Same run and challenge, a still-active workbook entry, the writer's own role (any of its sessions; Coordinator on questions and Domain Solver on Recon hypotheses cross roles), same slot except hypotheses/facts -> refuted. */
   private checkSupersede(s:ProcessScope,slot:WorkbookSlot,id:number) {
     const target=this.db.prepare("SELECT id,role,note_json FROM recon_turns WHERE id=? AND run_id=? AND challenge_id=? AND kind='decision'").get(id,s.run,s.challenge) as {id:number;role:string;note_json?:string}|undefined;
     const note=target?this.parsedJson(target.note_json):null;
     if(!target||!note||typeof note.slot!=='string')throw new NoteRefused('supersedes must name a workbook entry of this challenge');
     const active=this.activeEntryId(s.run,s.challenge,id);
     if(active!==id)throw new NoteRefused(`entry ${id} is already superseded; active entry is ${active}`);
-    // Question ordering is the Coordinator's: it may supersede any role's question; nobody else crosses roles.
+    // Question ordering is the Coordinator's: it may supersede any role's question. The Domain Solver tests what Recon proposed,
+    // so it may close a Recon hypothesis (new hypotheses status, or refuted); every other cross-role supersede is refused.
     const coordinatorQuestion=s.role==='coordinator'&&slot==='questions'&&note.slot==='questions';
-    if(!coordinatorQuestion&&target.role!==(s.role??'recon'))throw new NoteRefused(`an entry can only be superseded by its own role; to contradict entry ${id}, write your own entry with related_ids [${id}]`);
+    const solverReconHypothesis=(s.role??'recon')==='domain-solver'&&target.role==='recon'&&note.slot==='hypotheses'&&(slot==='hypotheses'||slot==='refuted');
+    if(!coordinatorQuestion&&!solverReconHypothesis&&target.role!==(s.role??'recon'))throw new NoteRefused(`an entry can only be superseded by its own role; to contradict entry ${id}, write your own entry with related_ids [${id}]`);
     // A refuted entry may retire a hypothesis or a fact that turned out wrong (team-decision design §6.1); every other slot change is refused.
     if(note.slot!==slot&&!((note.slot==='hypotheses'||note.slot==='facts')&&slot==='refuted'))throw new NoteRefused(`cannot supersede a ${note.slot} entry with a ${slot} entry; only hypotheses and facts may be superseded by a refuted entry`);
   }
