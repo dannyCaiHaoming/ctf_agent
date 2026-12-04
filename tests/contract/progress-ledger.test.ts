@@ -363,3 +363,56 @@ describe('progress digest workbookClosures (unverified-premise design §2, candi
     expect(redacted).not.toContain('flag{synthetic_x}');
   });
 });
+
+describe('unreviewedRefutations and provenance ledger projection (2026-12-04 design)', () => {
+  const entryRecord = (seq: number, detail: Record<string, unknown>, allow = true, challenge = 'X') =>
+    ({ seq, t: seq, at: 1_700_000_000_000 + seq, sessionID: 'solver-a', role: 'domain-solver', challengeId: challenge, op: 'workbook.entry', allow, detail: { challenge, id: seq * 10, sequence: seq, ...detail } });
+  const criticRecord = (seq: number, allow = true) =>
+    ({ seq, t: seq, at: 1_700_000_000_000 + seq, sessionID: 'critic', role: 'recovery-critic', op: 'progress.note', allow, detail: { stage: 'recovery', route: 'redirect', summary: 'reviewed earlier claims' } });
+
+  it('tracks unreviewedRefutations after the latest Critic note, folds supersedes, ignores denied records, and caps at 8', () => {
+    const audit: unknown[] = [
+      entryRecord(1, { slot: 'refuted', premises_tested: 1, premises_assumed: 0, tested_non_exec: 1, text: 'old refutation before critic' }),
+      criticRecord(2),
+      entryRecord(3, { slot: 'facts', text: 'non-refutation fact' }),
+      entryRecord(4, { slot: 'refuted', premises_tested: 1, premises_assumed: 1, tested_non_exec: 1, evidence_kinds: ['file'], text: `new unreviewed ${SECRET} flag{synthetic_u}` }),
+      entryRecord(5, { slot: 'hypotheses', status: 'refuted', premises_tested: 1, premises_assumed: 0, tested_non_exec: 0, has_test: true, evidence_kinds: ['job'], text: 'to be superseded' }),
+      entryRecord(6, { slot: 'refuted', supersedes: 50, premises_tested: 2, premises_assumed: 0, tested_non_exec: 1, text: 'superseding active refutation' }),
+      entryRecord(7, { slot: 'refuted', premises_tested: 1, premises_assumed: 0, text: 'denied write' }, false),
+    ];
+    const d1 = progressDigest(audit as never, { runId: 'run', redactions: [SECRET] }) as any;
+    expect(d1.unreviewedRefutations).toHaveLength(2);
+    expect(d1.unreviewedRefutations[0]).toMatchObject({ id: 40, challenge: 'X', slot: 'refuted', seq: 4, premises_assumed: 1, tested_non_exec: 1 });
+    expect(d1.unreviewedRefutations[0].reason).not.toContain(SECRET);
+    expect(d1.unreviewedRefutations[0].reason).not.toContain('flag{synthetic_u}');
+    expect(d1.unreviewedRefutations[1]).toMatchObject({ id: 60, slot: 'refuted', seq: 6, tested_non_exec: 1 });
+    expect(d1.recent.find((r: any) => r.seq === 5).facts).toMatchObject({ evidence_kinds: ['job'], has_test: true, tested_non_exec: 0 });
+
+    const dDeniedCritic = progressDigest([...audit, criticRecord(8, false)] as never, { runId: 'run' }) as any;
+    expect(dDeniedCritic.unreviewedRefutations).toHaveLength(2);
+    const dReviewed = progressDigest([...audit, criticRecord(9, true)] as never, { runId: 'run' }) as any;
+    expect(dReviewed.unreviewedRefutations).toEqual([]);
+
+    const many = Array.from({ length: 10 }, (_, i) => entryRecord(10 + i, { slot: 'refuted', premises_tested: 1, premises_assumed: 0, text: `u${i}` }));
+    const dMany = progressDigest(many as never, { runId: 'run' }) as any;
+    expect(dMany.unreviewedRefutations).toHaveLength(8);
+    expect(dMany.unreviewedRefutations.map((u: any) => u.seq)).toEqual([12, 13, 14, 15, 16, 17, 18, 19]);
+  });
+
+  it('appends unreviewed_refutations and non-zero tested_non_exec counts to terminal evidence workbookExits without leaking text', () => {
+    const base = { v: 1 as const, at: '2026-12-04T00:00:00.000Z', elapsedMs: 1, runId: 'run', sessionId: 'root' };
+    const summary = { status: 'completed', model: 'fake/model', budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
+      usage: { availability: 'reported', observableTokens: 1, lowerBound: false }, trustedResults: { publications: 0, verifications: 0, completions: 0 } };
+    const events: ProgressEvent[] = [
+      { ...base, seq: 1, kind: 'tool', op: 'workbook.entry', status: 'observed', summary: 'wb', facts: { id: 10, sequence: 1, slot: 'refuted', premises_tested: 1, premises_assumed: 0, tested_non_exec: 1, text: 'before critic' } },
+      { ...base, seq: 2, kind: 'critic', role: 'recovery-critic', op: 'progress.note', status: 'completed', summary: 'critic', facts: { stage: 'recovery', route: 'redirect', summary: 'c' } },
+      { ...base, seq: 3, kind: 'tool', op: 'workbook.entry', status: 'observed', summary: 'wb', facts: { id: 20, sequence: 2, slot: 'hypotheses', status: 'refuted', premises_tested: 2, premises_assumed: 0, tested_non_exec: 2, text: 'secret leaked? no' } },
+      { ...base, seq: 4, kind: 'session', op: 'stop_marked', status: 'observed', summary: 'stop', facts: { reason: 'completed' } }
+    ];
+    const report = renderProgressMarkdown(events, summary as never);
+    const exitsLine = report.split('\n').find(line => line.startsWith('- 工作簿出口'))!;
+    expect(exitsLine).toContain('tested_non_exec=3');
+    expect(exitsLine).toContain('unreviewed_refutations=1');
+    expect(exitsLine).not.toContain('secret leaked');
+  });
+});

@@ -36,7 +36,7 @@ mode: primary
 - 派 Recon 時要求其記錄關鍵路線的 decision，並在交回中給出 handoff 返回的 `snapshot.export.ref`（最終快照索引；`ctf_recon_read` 的普通匯出只是一頁）。把快照引用與覆蓋範圍、缺口一起交給同題 Solver。
 
 ## 題目工作簿
-- 宿主在你的請求中呈現各進行中題目的工作簿：未決問題、假設狀態、已排除路線（一行）、候選狀態，以及提交狀態、已打包 version 與各角色 execution 次數。這些是 Recon／Solver 寫入的判斷，不是工具事實；共同規則見 `AGENTS.md`「題目工作簿」。
+- 宿主在你的請求中呈現各進行中題目的工作簿：未決問題、假設狀態、已排除路線（一行）、候選狀態（並於相關條目／標頭呈現 `has_test`、`tested_non_exec_count`、`pre_critic_refs` 與 `unreviewed_refutations`），以及提交狀態、已打包 version 與各角色 execution 次數。這些是 Recon／Solver 寫入的判斷，不是工具事實；共同規則見 `AGENTS.md`「題目工作簿」。
 - 問題排序歸你。用 `ctf_recon_note({challenge, slot:"questions", text})` 寫下一個要回答的問題；問題已答或放棄時，以 `status: answered` 或 `dropped` 的新條目取代原條目（`supersedes`）。Recon／Solver 提出的問題也由你關閉。你只能寫 questions，不寫也不改事實、假設與已排除路線。
 - 不在 task 文字中手工維護已測／未測／已否定清單，也不轉抄工作簿已有的條目與 ref；下游角色看到的是同一份工作簿。派單只寫本輪特有的部分（見「有界回合」）。
 - 每次交回後先看工作簿的變化再決定下一步：假設被否定、問題已答或出現候選，都應改變派單。沒有新條目也沒有新事實時，不用「繼續嘗試」續派同一問題。
@@ -57,7 +57,7 @@ mode: primary
 ## 無候選時結束
 - `stop_and_report` 表示放棄本題剩餘的時間，不是一輪沒有進展後的預設動作。以本題前幾輪 Solver 的用時判斷剩餘時間（`remaining_min`）還夠再一輪時，結束前先做到：
   - 工作簿中每條 open 的問題，以 `answered` 或 `dropped` 條目取代並寫明原因；open 的假設由 Recon／Solver 改狀態，你在 `ctf_progress_note` 中逐條說明為何不再驗證（附條目 id）。
-  - Recovery Critic 建議 `redirect` 時，按建議換路，或在 `ctf_progress_note` 寫明不採納的理由與依據。本題還沒派過 Critic 的，先派一次，附上述未決條目。
+  - Recovery Critic 建議 `redirect` 時，按建議換路，或在 `ctf_progress_note` 寫明不採納的理由與依據。本題還沒派過 Critic，或工作簿該題標頭仍列有 `unreviewed_refutations`（最近一次 Critic 之後才出現的新否定條目）時，先派一次 Critic 復核新否定（附上述未決條目與新否定條目 id），或在 `ctf_progress_note` 寫明不再復核的理由與條目 id。
 - 工作簿該題標頭的 host 欄出現 `target_unreachable`（宿主複核確認目標端口持續拒絕連線）時，可直接以 `stop_and_report` 結束該題：不受上面剩餘時間的限制，也不必先派 Recovery Critic；`ctf_progress_note` 的 `capabilityGap` 記 `environment`，並寫明該事實的 `first_seen_at`。工作簿中有 proposed 候選時照舊：先派 Engineer 整理或請 Solver 撤回，因為 flag 可能在目標關閉前已取得，打包與驗證未必需要目標。該欄消失表示目標又有回應，改按原規則判斷。
 - `capabilityGap` 只記錄給題後復盤，不是結束理由；仍以現有能力處理其他未決問題。
 - 未決條目都已關閉或說明、Critic 建議已處理，或剩餘時間不夠一輪時，才以 `stop_and_report` 結束，並在 note 中寫明剩餘分鐘數與未處理的條目 id。

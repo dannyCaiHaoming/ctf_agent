@@ -214,7 +214,7 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       return { ...note, ...(note.capabilityGap ? { capabilityGap: note.capabilityGap } : {}) };
     }
     case 'progress.read': return pick(detail, ['limit', 'eventCount'], redactions);
-    case 'workbook.entry': return pick(detail, ['slot', 'id', 'sequence', 'status', 'supersedes', 'premises_tested', 'premises_assumed', 'text'], redactions);
+    case 'workbook.entry': return pick(detail, ['slot', 'id', 'sequence', 'status', 'supersedes', 'premises_tested', 'premises_assumed', 'tested_non_exec', 'evidence_kinds', 'has_test', 'text'], redactions);
     case 'artifact.published': return pick(detail, ['ref', 'path', 'sha256', 'size'], redactions);
     case 'package.published': return pick(detail, ['ref', 'path', 'sha256', 'size'], redactions);
     case 'package.prepared': return pick(detail, ['preparation', 'directory', 'workspaceDirectory', 'manifestSha256'], redactions);
@@ -325,6 +325,52 @@ function repeated(events: readonly ProgressEvent[]): Array<{ tool: string; finge
   return [...groups.values()].filter(group => group.count >= 2).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool));
 }
 
+/** Fold workbook.entry events by supersedes to compute currently active entries; shared across digest and terminal summary. */
+interface ActiveWorkbookRecord {
+  id: number;
+  challenge: string | null;
+  slot: string;
+  status: string;
+  seq: number;
+  tested: number;
+  assumed: number;
+  testedNonExec: number | null;
+  text: unknown;
+}
+function foldActiveWorkbookEntries(live: readonly ProgressEvent[]): ActiveWorkbookRecord[] {
+  const active = new Map<number, ActiveWorkbookRecord>();
+  for (const event of live) {
+    if (event.op !== 'workbook.entry') continue;
+    const facts = object(event.facts);
+    if (typeof facts.supersedes === 'number') active.delete(facts.supersedes);
+    if (typeof facts.id !== 'number') continue;
+    active.set(facts.id, {
+      id: facts.id,
+      challenge: event.challenge ?? null,
+      slot: String(facts.slot),
+      status: typeof facts.status === 'string' ? facts.status : '',
+      seq: event.seq,
+      tested: countOf(facts.premises_tested) === 'unknown' ? 0 : facts.premises_tested as number,
+      assumed: countOf(facts.premises_assumed) === 'unknown' ? 0 : facts.premises_assumed as number,
+      testedNonExec: countOf(facts.tested_non_exec) === 'unknown' ? null : facts.tested_non_exec as number,
+      text: facts.text ?? ''
+    });
+  }
+  return [...active.values()];
+}
+
+const UNREVIEWED_REFUTATIONS_MAX = 8;
+/** Active refutations (refuted slot or hypotheses marked refuted) written after the latest Critic progress.note. */
+function unreviewedRefutations(events: readonly ProgressEvent[]): Array<{ id: number; challenge: string | null; slot: string; seq: number; premises_assumed: number; tested_non_exec: number; reason: unknown }> {
+  const live = events.filter(event => event.status !== 'denied');
+  const lastCriticSeq = live.findLast(event => event.kind === 'critic' && event.op === 'progress.note')?.seq ?? -1;
+  return foldActiveWorkbookEntries(live)
+    .filter(e => (e.slot === 'refuted' || (e.slot === 'hypotheses' && e.status === 'refuted')) && e.seq > lastCriticSeq)
+    .sort((a, b) => a.seq - b.seq)
+    .slice(-UNREVIEWED_REFUTATIONS_MAX)
+    .map(e => ({ id: e.id, challenge: e.challenge, slot: e.slot, seq: e.seq, premises_assumed: e.assumed, tested_non_exec: e.testedNonExec ?? 0, reason: e.text }));
+}
+
 /** Questions closed in this run (workbook.entry events with status dropped or answered), newest last, at most WORKBOOK_CLOSURES_MAX; the reason is the event's truncated text. */
 const WORKBOOK_CLOSURES_MAX = 8;
 const CLOSED_QUESTION_STATUS = new Set(['dropped', 'answered']);
@@ -346,6 +392,7 @@ export function progressDigest(audit: readonly AuditRecord[], input: { runId: st
     latestCritic: [...events].reverse().find(event => event.kind === 'critic') ?? null,
     latestDecision: [...events].reverse().find(event => event.kind === 'decision') ?? null,
     workbookClosures: workbookClosures(events),
+    unreviewedRefutations: unreviewedRefutations(events),
     recent: events.slice(-limit).map(compact)
   };
 }
@@ -375,24 +422,18 @@ function countOf(value: unknown): number | 'unknown' {
  * vocabulary and counts only. Statuses outside the vocabulary are counted as `unknown`, never echoed.
  */
 function workbookExits(live: readonly ProgressEvent[]): string {
-  const active = new Map<number, { slot: string; status: string; tested: number; assumed: number }>();
-  for (const event of live) {
-    if (event.op !== 'workbook.entry') continue;
-    const facts = object(event.facts);
-    if (typeof facts.supersedes === 'number') active.delete(facts.supersedes);
-    if (typeof facts.id !== 'number') continue;
-    active.set(facts.id, { slot: String(facts.slot), status: typeof facts.status === 'string' ? facts.status : '', tested: countOf(facts.premises_tested) === 'unknown' ? 0 : facts.premises_tested as number,
-      assumed: countOf(facts.premises_assumed) === 'unknown' ? 0 : facts.premises_assumed as number });
-  }
-  const entries = [...active.values()];
+  const entries = foldActiveWorkbookEntries(live);
   const count = (slot: string, status?: string) => entries.filter(e => e.slot === slot && (status === undefined || e.status === status)).length;
   const split = (slot: string, statuses: readonly string[]) => statuses.map(status => `${status}=${count(slot, status)}`).join('／');
   const known: Record<string, readonly string[]> = { hypotheses: ['open', 'supported', 'refuted'], questions: ['open', 'answered', 'dropped'], candidate: ['proposed', 'withdrawn'] };
   const unknown = entries.filter(e => e.slot in known ? !known[e.slot]!.includes(e.status) : !['facts', 'refuted'].includes(e.slot)).length;
   const refuted = entries.filter(e => e.slot === 'refuted' || (e.slot === 'hypotheses' && e.status === 'refuted'));
   const premises = (key: 'tested' | 'assumed') => refuted.reduce((sum, e) => sum + e[key], 0);
+  const nonExec = refuted.reduce((sum, e) => sum + (e.testedNonExec ?? 0), 0);
+  const lastCriticSeq = live.findLast(event => event.kind === 'critic' && event.op === 'progress.note')?.seq ?? -1;
+  const unreviewed = refuted.filter(e => e.seq > lastCriticSeq).length;
   return `facts=${count('facts')}; hypotheses ${split('hypotheses', known.hypotheses!)}; refuted=${count('refuted')}（premises tested=${premises('tested')}／assumed=${premises('assumed')}，含 refuted hypotheses）; `
-    + `questions ${split('questions', known.questions!)}; candidate ${split('candidate', known.candidate!)}${unknown ? `; unknown=${unknown}` : ''}`;
+    + `questions ${split('questions', known.questions!)}; candidate ${split('candidate', known.candidate!)}${unknown ? `; unknown=${unknown}` : ''}${nonExec > 0 ? `; tested_non_exec=${nonExec}` : ''}; unreviewed_refutations=${unreviewed}`;
 }
 
 /** Terminal evidence (design §3.6): fixed vocabulary, counts and seq only; never echoes note or candidate free text. */

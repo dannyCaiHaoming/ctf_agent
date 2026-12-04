@@ -5,6 +5,25 @@
  */
 import {WORKBOOK_SLOTS,type WorkbookSlot,type WorkbookPremise} from './experience-store.js';
 
+export type EvidenceRefSourceKind='http'|'job'|'file'|'package'|'recon'|'episode'|'lesson'|'unknown';
+const KNOWN_PUBLICATION_KINDS=new Set<EvidenceRefSourceKind>(['http','job','file','package','recon']);
+const EXEC_REF_KINDS=new Set<EvidenceRefSourceKind>(['http','job']);
+/** Mechanical classification of an evidence ref from host publication source.kind and experience prefix; never judges semantic truth. */
+export function classifyEvidenceRef(ref:string,kinds?:ReadonlyMap<string,string>):EvidenceRefSourceKind {
+  const k=kinds?.get(ref);
+  if(k&&KNOWN_PUBLICATION_KINDS.has(k as EvidenceRefSourceKind))return k as EvidenceRefSourceKind;
+  if(/^episode:[\w-]+@\d+$/.test(ref))return 'episode';
+  if(/^lesson:[\w-]+@\d+$/.test(ref))return 'lesson';
+  return 'unknown';
+}
+export function summarizeEvidenceKinds(refs:readonly string[],kinds?:ReadonlyMap<string,string>):EvidenceRefSourceKind[] {
+  return [...new Set(refs.map(r=>classifyEvidenceRef(r,kinds)))].sort();
+}
+export function countTestedNonExecPremises(premises:readonly WorkbookPremise[]|undefined,kinds?:ReadonlyMap<string,string>):number {
+  if(!premises?.length)return 0;
+  return premises.filter(p=>p.status==='tested'&&!p.refs.some(r=>EXEC_REF_KINDS.has(classifyEvidenceRef(r,kinds)))).length;
+}
+
 export const SLOT_CAPS:Record<WorkbookSlot,number>={facts:20,hypotheses:8,refuted:20,questions:8,candidate:3};
 /** Statuses that keep an entry active (it can still be superseded) but out of the presented view. */
 const CLOSED_STATUS=new Set(['answered','dropped','withdrawn']);
@@ -19,7 +38,7 @@ export interface WorkbookHost {
   goal:{challenge:string;materials:string[];submission:unknown};
   candidate_host:{packages:string[];completions:unknown[]};
 }
-export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;evidence_refs:string[];related_ids:number[];premises?:WorkbookPremise[]}
+export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;test?:string;evidence_refs:string[];related_ids:number[];premises?:WorkbookPremise[]}
 
 /** Active entries: slotted decisions not superseded by any later slotted decision of the same challenge. */
 export function activeEntries(rows:any[]):WorkbookEntry[] {
@@ -27,7 +46,7 @@ export function activeEntries(rows:any[]):WorkbookEntry[] {
   const superseded=new Set(notes.map(r=>r.note_json.supersedes).filter((v:unknown)=>typeof v==='number'));
   return notes.filter(r=>!superseded.has(Number(r.id))).map(r=>{const n=r.note_json;return {
     id:Number(r.id),sequence:Number(r.sequence),slot:n.slot,role:r.role??'recon',...(typeof n.status==='string'?{status:n.status}:{}),text:String(n.text??''),
-    ...(typeof n.scope==='string'?{scope:n.scope}:{}),evidence_refs:Array.isArray(n.evidence_refs)?n.evidence_refs:[],related_ids:Array.isArray(n.related_ids)?n.related_ids:[],
+    ...(typeof n.scope==='string'?{scope:n.scope}:{}),...(typeof n.test==='string'?{test:n.test}:{}),evidence_refs:Array.isArray(n.evidence_refs)?n.evidence_refs:[],related_ids:Array.isArray(n.related_ids)?n.related_ids:[],
     ...(Array.isArray(n.premises)?{premises:n.premises as WorkbookPremise[]}:{})};});
 }
 
@@ -56,6 +75,7 @@ function shortRow(e:WorkbookEntry) {
   return {id:e.id,slot:e.slot,role:e.role,...(e.status===undefined?{}:{status:e.status}),
     text:Array.from(e.text.replace(/[\r\n\u2028\u2029]/g,'')).slice(0,SHORT_TEXT_CHARS).join('')+'…',truncated:true as const,
     evidence_refs_count:e.evidence_refs.length,...(e.slot==='refuted'&&e.scope!==undefined?{scope_truncated:true as const}:{}),
+    ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),
     ...(e.premises?{premises_count:e.premises.length,assumed_count:e.premises.filter(p=>p.status==='assumed').length}:{})};
 }
 type Omission='slot_cap'|'total_cap';
@@ -116,15 +136,27 @@ export function workbookView(rows:any[],role:WorkbookRole,host:WorkbookHost) {
 export const COORDINATOR_MAX_CHARS=8000,COORDINATOR_LINE=120;
 /** Slots whose evidence refs the Coordinator sees next to the text: the support behind a fact, a refuted route or a hypothesis travels with it. */
 const REF_SLOTS=new Set<WorkbookSlot>(['facts','refuted','hypotheses']);
+export interface ChallengeProvenance {
+  refKinds:ReadonlyMap<string,string>;
+  refSeq?:ReadonlyMap<string,number>;
+  entrySeq?:ReadonlyMap<number,number>;
+  lastCriticSeq?:number|null;
+}
 export interface CoordinatorChallenge {
   id:string;rows:any[];
-  host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string}};
+  host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string};unreviewed_refutations?:number[]};
+  provenance?:ChallengeProvenance;
 }
-type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;evidence_refs?:string[];premises?:WorkbookPremise[]};
-/** Premise count summary: how many premises behind a refuted route are tested versus assumed, so an untested refutation stays visible even on a short row. */
-const premiseCount=(e:CoordinatorEntry)=>e.premises?.length?{premises_count:e.premises.length,assumed_count:e.premises.filter(p=>p.status==='assumed').length}:{};
+type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;scope?:string;test?:string;evidence_refs?:string[];ref_kinds?:EvidenceRefSourceKind[];premises?:WorkbookPremise[];tested_non_exec_count?:number;pre_critic_refs?:number};
+/** Premise count summary: tested vs assumed counts plus mechanical provenance/chronology flags when non-zero. */
+const premiseCount=(e:CoordinatorEntry)=>({
+  ...(e.premises?.length?{premises_count:e.premises.length,assumed_count:e.premises.filter(p=>p.status==='assumed').length}:{}),
+  ...(e.tested_non_exec_count?{tested_non_exec_count:e.tested_non_exec_count}:{}),
+  ...(e.pre_critic_refs?{pre_critic_refs:e.pre_critic_refs}:{}),
+});
 /** Coordinator short row: id, author role and status (the slot is the list it sits in); hypotheses and candidates keep their cleaned evidence refs. */
 const coordinatorShort=(e:CoordinatorEntry)=>({id:e.id,role:e.role,...(e.status===undefined?{}:{status:e.status}),
+  ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),
   ...((e.slot==='hypotheses'||e.slot==='candidate')&&e.evidence_refs!==undefined?{evidence_refs:e.evidence_refs}:{}),...premiseCount(e)});
 /** Recovery Critic only: the newest closed (dropped or answered) questions of a challenge, so a closing reason stays reviewable after the entry leaves the slot lists. */
 const CLOSED_QUESTIONS_MAX=8;
@@ -133,7 +165,7 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
   const failed:Record<number,'assembly_failed'>={},truncated:number[]=[],omitted=new Map<number,Omission>(),lost:number[]=[];
   type Row=Pressured&{e:CoordinatorEntry};
   const sections=challenges.map(c=>{
-    const entries:CoordinatorEntry[]=[],closed:ClosedQuestion[]=[];
+    const entries:CoordinatorEntry[]=[],closed:ClosedQuestion[]=[],prov=c.provenance;
     for(const e of activeEntries(c.rows)) {
       if(e.status&&CLOSED_STATUS.has(e.status)) {
         // A closed question leaves the slot lists but stays visible to the Recovery Critic as a short cleaned line (its closing reason is the text).
@@ -147,11 +179,33 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
         if(e.slot==='candidate'){entries.push({...base,status:e.status,evidence_refs:e.evidence_refs.map(clean)});continue;}
         let text=clean(raw.text);
         if((e.slot==='facts'||e.slot==='refuted')&&text.length>COORDINATOR_LINE){text=text.slice(0,COORDINATOR_LINE-1)+'…';truncated.push(e.id);}
+        let scope:string|undefined;
+        if(role==='recovery-critic'&&REF_SLOTS.has(e.slot)&&typeof raw?.scope==='string'){
+          scope=clean(raw.scope);
+          if(scope.length>COORDINATOR_LINE)scope=scope.slice(0,COORDINATOR_LINE-1)+'…';
+        }
+        const test=e.slot==='hypotheses'&&typeof raw?.test==='string'?clean(raw.test):undefined;
+        const ref_kinds=prov&&REF_SLOTS.has(e.slot)&&e.evidence_refs.length>0?summarizeEvidenceKinds(e.evidence_refs,prov.refKinds):undefined;
+        const isRefutation=e.slot==='refuted'||(e.slot==='hypotheses'&&e.status==='refuted');
+        const tested_non_exec_count=prov&&isRefutation&&e.premises?countTestedNonExecPremises(e.premises,prov.refKinds):0;
+        let pre_critic_refs=0;
+        if(prov&&isRefutation&&prov.lastCriticSeq!=null&&prov.entrySeq&&prov.refSeq){
+          const entrySeq=prov.entrySeq.get(e.id);
+          if(entrySeq!==undefined&&entrySeq>prov.lastCriticSeq){
+            pre_critic_refs=e.evidence_refs.filter(r=>{const rs=prov.refSeq!.get(r);return rs!==undefined&&rs<prov.lastCriticSeq!;}).length;
+          }
+        }
         // The entry keeps its (cleaned) premises whatever the role: short rows fall back to counts derived from them, so a refutation
         // (a refuted entry or a hypothesis marked refuted) resting on assumptions stays visible after compression. Full Coordinator rows expose counts only (its view is near the size cap);
-        // Recovery Critic reads the premises themselves, because reviewing them is its job.
-        entries.push({...base,...(e.status?{status:e.status}:{}),text,...(REF_SLOTS.has(e.slot)?{evidence_refs:e.evidence_refs.map(clean)}:{}),
-          ...((e.slot==='refuted'||e.slot==='hypotheses')&&e.premises?{premises:e.premises.map(p=>({statement:clean(p.statement),status:p.status,refs:p.refs.map(clean)}))}:{})});
+        // Recovery Critic reads the premises themselves (plus scope, ref_kinds and hypothesis test), because reviewing them is its job.
+        entries.push({...base,...(e.status?{status:e.status}:{}),text,
+          ...(scope!==undefined?{scope}:{}),
+          ...(test!==undefined?{test}:{}),
+          ...(REF_SLOTS.has(e.slot)?{evidence_refs:e.evidence_refs.map(clean)}:{}),
+          ...(ref_kinds?{ref_kinds}:{}),
+          ...((e.slot==='refuted'||e.slot==='hypotheses')&&e.premises?{premises:e.premises.map(p=>({statement:clean(p.statement),status:p.status,refs:p.refs.map(clean)}))}:{}),
+          ...(tested_non_exec_count>0?{tested_non_exec_count}:{}),
+          ...(pre_critic_refs>0?{pre_critic_refs}:{})});
       }catch{failed[e.id]='assembly_failed';}
     }
     const shown=new Map<WorkbookSlot,Row[]>();
@@ -168,11 +222,11 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
     remaining_min:remainingMin,
     challenges:sections.map(s=>s.collapsed
       ?{challenge:s.id,collapsed:true,active:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.length]))}
-      :{challenge:s.id,...(role==='recovery-critic'&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,...e}=r.e;
-        // Coordinator: counts only. Recovery Critic: counts plus the text of the assumed premises — the ones it must review; tested
+      :{challenge:s.id,...(role==='recovery-critic'&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,...e}=r.e;const counts=premiseCount(r.e);
+        // Coordinator: counts only (plus has_test boolean). Recovery Critic: scope, ref_kinds, hypothesis test, counts plus the text of assumed premises; tested
         // premises are answerable from the entry's evidence refs, so their text is not repeated into a view that sits near its cap.
-        if(!premises)return e;if(role!=='recovery-critic')return {...e,...premiseCount(r.e)};
-        return {...e,...premiseCount(r.e),...(premises.some(p=>p.status==='assumed')?{assumed_premises:premises.filter(p=>p.status==='assumed').map(p=>p.statement)}:{})};})])),...s.host}),
+        if(role!=='recovery-critic')return {...e,...(test!==undefined?{has_test:true as const}:{}),...counts};
+        return {...e,...(scope!==undefined?{scope}:{}),...(ref_kinds?.length?{ref_kinds}:{}),...(test!==undefined?{test}:{}),...counts,...(premises?.some(p=>p.status==='assumed')?{assumed_premises:premises.filter(p=>p.status==='assumed').map(p=>p.statement)}:{})};})])),...s.host}),
     coverage:{failed_ids:Object.keys(failed).map(Number).sort((a,b)=>a-b),failed_reasons:failed,truncated_ids:[...truncated].sort((a,b)=>a-b),
       omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries(omitted),collapsed:sections.filter(s=>s.collapsed).map(s=>s.id),max_chars:maxChars,
       full_ids:ids(false),short_ids:ids(true),

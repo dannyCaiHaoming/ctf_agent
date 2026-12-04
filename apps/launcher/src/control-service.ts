@@ -1,5 +1,5 @@
 import {investigationView,retrievalSignals,digest,indexSummary,repeatsOf} from './investigation-context.js';
-import {workbookView,coordinatorView,activeEntries,workbookBase,workbookDelta,coordinatorBase,coordinatorDelta,COORDINATOR_LINE,type WorkbookBase,type WorkbookHost,type WorkbookRole} from './workbook.js';
+import {workbookView,coordinatorView,activeEntries,workbookBase,workbookDelta,coordinatorBase,coordinatorDelta,summarizeEvidenceKinds,countTestedNonExecPremises,COORDINATOR_LINE,type WorkbookBase,type WorkbookHost,type WorkbookRole} from './workbook.js';
 import { ExperienceStore, NoteRefused, checkWorkbookEntry, WORKBOOK_SLOTS, describeSource, type PreparedPayload, type ProcessScope } from './experience-store.js';
 import { classifyChildResult, unknownChildResult, type ChildSource, type ChildResult } from './child-result.js';
 import {CompletionRequests,type CompletionJudge} from './completion-tools.js';
@@ -581,6 +581,31 @@ export class ControlService {
     this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,note);
     return note;
   }
+  private challengeRefKinds(run:string,challenge:string):Map<string,string> {
+    return new Map(this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===challenge).map(p=>[p.ref,p.source.kind]));
+  }
+  /** Mechanical provenance & audit-sequence facts for Coordinator/Critic workbook views; never judges truth. */
+  private auditProvenance(run:string,challenge:string,rows:any[]) {
+    let lastCriticSeq:number|null=null;
+    const refSeq=new Map<string,number>(),entrySeq=new Map<number,number>();
+    for(const a of this.audit) {
+      if(!a.allow)continue;
+      const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
+      if(a.op==='progress.note'&&a.role==='recovery-critic')lastCriticSeq=a.seq;
+      if((a.op==='artifact.published'||a.op==='package.published'||a.op==='recon.snapshot')&&d&&typeof d.ref==='string') {
+        const ch=a.challengeId??((d.source as Record<string,unknown>|undefined)?.challenge as string|undefined);
+        if(!ch||ch===challenge)refSeq.set(d.ref,a.seq);
+      }
+      if(a.op==='workbook.entry'&&d&&d.challenge===challenge&&typeof d.id==='number')entrySeq.set(d.id,a.seq);
+    }
+    const unreviewedRefutations=activeEntries(rows)
+      .filter(e=>(e.slot==='refuted'||(e.slot==='hypotheses'&&e.status==='refuted'))&&entrySeq.has(e.id)&&(lastCriticSeq===null||entrySeq.get(e.id)!>lastCriticSeq))
+      .sort((a,b)=>entrySeq.get(a.id)!-entrySeq.get(b.id)!)
+      .slice(-16)
+      .map(e=>e.id)
+      .sort((a,b)=>a-b);
+    return {provenance:{refKinds:this.challengeRefKinds(run,challenge),refSeq,entrySeq,lastCriticSeq},unreviewedRefutations};
+  }
   /**
    * Mechanical audit of a successful workbook write (unverified-premise design §2, candidate B): slot, id, sequence, status, supersedes, premise counts and a
    * cleaned reason of at most one Coordinator line. Handoffs and decisions without a slot are not workbook entries; refused writes are already audited as denied tool calls.
@@ -590,11 +615,17 @@ export class ControlService {
     if(!a||typeof a!=='object'||typeof a.slot!=='string'||!(WORKBOOK_SLOTS as readonly string[]).includes(a.slot))return;
     const entry=checkWorkbookEntry({...a,kind:a.kind??'decision'} as Parameters<typeof checkWorkbookEntry>[0]);
     if(!entry)return;
+    const run=this.options.runId??'run',refKinds=this.challengeRefKinds(run,challenge);
+    const rawRefs=Array.isArray(a.evidence_refs)?a.evidence_refs.filter((r):r is string=>typeof r==='string'):[];
+    const evidence_kinds=rawRefs.length?summarizeEvidenceKinds(rawRefs,refKinds):undefined;
+    const tested_non_exec=entry.premises?countTestedNonExecPremises(entry.premises,refKinds):undefined;
+    const has_test=entry.slot==='hypotheses'&&typeof a.test==='string'&&a.test.trim()?true:undefined;
     const cleaned=redactProgressText(String(store.clean(String(a.text??''))),this.options.redactions),chars=Array.from(cleaned);
     const text=chars.length>COORDINATOR_LINE?chars.slice(0,COORDINATOR_LINE-1).join('')+'…':cleaned;
     this.record(sessionID,'workbook.entry',true,undefined,{challenge,slot:entry.slot,id:Number(note.id),sequence:Number(note.sequence),
       ...(entry.status===undefined?{}:{status:entry.status}),...(typeof a.supersedes==='number'?{supersedes:a.supersedes}:{}),
-      ...(entry.premises?{premises_tested:entry.premises.filter(p=>p.status==='tested').length,premises_assumed:entry.premises.filter(p=>p.status==='assumed').length}:{}),text});
+      ...(entry.premises?{premises_tested:entry.premises.filter(p=>p.status==='tested').length,premises_assumed:entry.premises.filter(p=>p.status==='assumed').length,tested_non_exec}:{}),
+      ...(evidence_kinds?{evidence_kinds}:{}),...(has_test?{has_test}:{}),text});
   }
   private checkExperience(binding:Binding,name:string) {
     if(!this.options.experienceStore)throw new ControlDenied('experience storage unavailable');
@@ -840,9 +871,12 @@ export class ControlService {
       const byRole:Record<string,{total:number;running:number}>={};
       for(const e of mine){const r=byRole[e.role]??={total:0,running:0};r.total++;if(e.state==='running')r.running++;}
       const unreachable=this.reachability.fact(c.id);
+      const {provenance,unreviewedRefutations}=this.auditProvenance(run,c.id,rows);
       return {id:c.id,rows,active:mine.length>0||activeEntries(rows).length>0,
         host:{submission:host.goal.submission,packages:host.candidate_host.packages,completions:host.candidate_host.completions,executions:byRole,
-          ...(unreachable?{target_unreachable:{origin:unreachable.origin,first_seen_at:new Date(unreachable.firstSeenAt).toISOString(),count:unreachable.count,confirmed_at:new Date(unreachable.confirmedAt).toISOString()}}:{})}};
+          ...(unreviewedRefutations.length?{unreviewed_refutations:unreviewedRefutations}:{}),
+          ...(unreachable?{target_unreachable:{origin:unreachable.origin,first_seen_at:new Date(unreachable.firstSeenAt).toISOString(),count:unreachable.count,confirmed_at:new Date(unreachable.confirmedAt).toISOString()}}:{})},
+        provenance};
     }).filter(c=>c.active).map(({active:_a,...c})=>c);
     const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-Date.now())/60000),clean,undefined,binding.role==='recovery-critic'?'recovery-critic':'coordinator');
     const settings=this.contextSettings();

@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {progressDigest} from '../../apps/launcher/src/progress-ledger.js';
-import {workbookView, workbookBase, workbookDelta, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
+import {workbookView, workbookBase, workbookDelta, coordinatorView as coordinatorProjection, classifyEvidenceRef, summarizeEvidenceKinds, countTestedNonExecPremises} from '../../apps/launcher/src/workbook.js';
 
 // Team-decision design §6.1: workbook entries, supersede rules, fold, caps and injection. Synthetic data only.
 const HEADER = '[CTF investigation context]\n';
@@ -1151,6 +1151,313 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     const c = coordinator(store);
     expect(c.chars).toBeLessThanOrEqual(8000);
     expect(JSON.stringify(c.view)).not.toContain('closure 11');
+    await service.stopAll('test');
+    store.close();
+  });
+});
+
+// Unified design 2026-12-04 (Gaps 1-5): hypothesis discriminating `test`, Critic `scope` visibility,
+// evidence ref provenance classification, pre-Critic ref chronology, and unreviewed refutations tracking.
+describe('claim escalation, provenance and review closure (2026-12-04 design)', () => {
+  const withCritic = (service: ControlService) => {
+    service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
+  };
+  const criticView = async (service: ControlService, input: Record<string, unknown> = {messageID: 'kc1', placement: 'chat.message'}) => {
+    const projection = await prepare(service, 'critic', input);
+    return {projection, payload: projection.text ? body(projection.text) : undefined};
+  };
+  const publishFile = async (service: ControlService, name: string, content = 'synthetic static file observation') => {
+    await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: `ww-${name}`, messageID: `wm-${name}`, args: {path: `work/${name}.txt`, content}});
+    return ((await service.handle('recon', 'tool.execute', {tool: 'artifact.publish', callID: `ap-${name}`, messageID: `am-${name}`, args: {source: 'file', path: `work/${name}.txt`}})) as {ref: string}).ref;
+  };
+  const publishJob = async (service: ControlService, tag: string) => {
+    const job = (await service.handle('solver-a', 'tool.execute', {
+      tool: 'job.run', callID: `jr-${tag}`, messageID: `jm-${tag}`,
+      args: {argv: [process.execPath, '-e', `process.stdout.write('synthetic-${tag}')`], timeout_ms: 5000}
+    })) as {job: string};
+    return ((await service.handle('solver-a', 'tool.execute', {
+      tool: 'artifact.publish', callID: `apj-${tag}`, messageID: `amj-${tag}`,
+      args: {source: 'job', job: job.job, stream: 'stdout'}
+    })) as {ref: string}).ref;
+  };
+
+  it('Gap 2: validates hypotheses.test (<=200 chars, non-empty, hypotheses-only), cleans secrets, and projects test vs has_test per role', async () => {
+    const {store, service, note} = fixture();
+    withCritic(service);
+    await expect(note('recon', {observation: 'plain note', test: 'if true A; if false B'})).rejects.toThrow('test is only accepted on hypotheses entries');
+    await expect(note('recon', {slot: 'facts', text: 'fact', test: 'if true A; if false B'})).rejects.toThrow('test is only accepted on hypotheses entries');
+    await expect(note('recon', {slot: 'refuted', text: 'ref', test: 'if true A; if false B', premises: ASSUMED})).rejects.toThrow('test is only accepted on hypotheses entries');
+    await expect(note('recon', {slot: 'questions', text: 'q', test: 'if true A; if false B'})).rejects.toThrow('test is only accepted on hypotheses entries');
+    await expect(note('solver-a', {slot: 'candidate', text: 'cand', test: 'if true A; if false B'})).rejects.toThrow('test is only accepted on hypotheses entries');
+    await expect(note('recon', {slot: 'hypotheses', text: 'h', status: 'open', test: '   '})).rejects.toThrow('test cannot be empty');
+    await expect(note('recon', {slot: 'hypotheses', text: 'h', status: 'open', test: 't'.repeat(201)})).rejects.toThrow('exceeds 200 characters');
+
+    const withTest = await note('solver-a', {slot: 'hypotheses', text: 'branch behavior differs on boundary input', status: 'open', test: `if header kept see ${SECRET} ${RUN_SECRET}; else see flag{synthetic}`});
+    const noTest = await note('solver-a', {slot: 'hypotheses', text: 'secondary hypothesis without test', status: 'open'});
+
+    // Recon/Solver full view keeps cleaned `test` and omits it when absent.
+    const rows = store.allRecords('A', 'X');
+    const solverFull = workbookView(rows, 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
+    const solverWithTest = solverFull.slots.hypotheses.find((e: any) => e.id === withTest.id);
+    const solverNoTest = solverFull.slots.hypotheses.find((e: any) => e.id === noTest.id);
+    expect(solverWithTest.test).toContain('<redacted>');
+    expect(solverWithTest.test).not.toContain(SECRET);
+    expect(solverWithTest.test).not.toContain('flag{synthetic}');
+    expect(solverNoTest).not.toHaveProperty('test');
+
+    // Fill 8 more hypotheses so `withTest`/`noTest` compress into short rows, then add a newest full hypothesis cleaned only at presentation.
+    for (let i = 0; i < 8; i++) await note('solver-a', {slot: 'hypotheses', text: `filler ${i}`, status: 'open'});
+    const withPresentationSecret = await note('solver-a', {slot: 'hypotheses', text: 'presentation cleanup', status: 'open', test: 'if true see presentation-secret-7788; else baseline'});
+    store.addRedactions(['presentation-secret-7788']);
+
+    const auditEntries = ((service as any).audit as any[]).filter(r => r.op === 'workbook.entry');
+    expect(auditEntries.find(r => r.detail.id === withTest.id).detail.has_test).toBe(true);
+    expect(auditEntries.find(r => r.detail.id === noTest.id).detail).not.toHaveProperty('has_test');
+
+    const solverCompressed = workbookView(store.allRecords('A', 'X'), 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
+    expect(solverCompressed.slots.hypotheses.find((e: any) => e.id === withTest.id)).toMatchObject({truncated: true, has_test: true});
+    expect(solverCompressed.slots.hypotheses.find((e: any) => e.id === noTest.id)).not.toHaveProperty('has_test');
+
+    // Coordinator gets `has_test: true` (no `test` text); Critic full row gets double-redacted `test`, short row gets `has_test: true`.
+    const coord = await coordinatorView(service);
+    expect(coord.projection.text).not.toContain('baseline');
+    expect(coord.projection.text).not.toContain('presentation-secret-7788');
+    const cx = section(coord.payload, 'X');
+    expect(cx.slots.hypotheses.find((e: any) => e.id === withTest.id)).toMatchObject({has_test: true});
+    expect(cx.slots.hypotheses.find((e: any) => e.id === noTest.id)).not.toHaveProperty('has_test');
+    expect(cx.slots.hypotheses.find((e: any) => e.id === withPresentationSecret.id)).not.toHaveProperty('test');
+    expect(cx.slots.hypotheses.find((e: any) => e.id === withPresentationSecret.id)).toMatchObject({has_test: true});
+
+    const critic = await criticView(service);
+    expect(critic.projection.text).not.toContain(RUN_SECRET);
+    expect(critic.projection.text).not.toContain('presentation-secret-7788');
+    const kx = section(critic.payload, 'X');
+    expect(kx.slots.hypotheses.find((e: any) => e.id === withTest.id)).toMatchObject({has_test: true}); // compressed as >8 newest
+    const criticPres = kx.slots.hypotheses.find((e: any) => e.id === withPresentationSecret.id);
+    expect(criticPres.test).toContain('<redacted>');
+    expect(criticPres.test).not.toContain('presentation-secret-7788');
+
+    // Plugin tool schema advertises test (<=200 chars) and unreviewedRefutations.
+    const {createCtfAgentHooks} = await import('../../apps/opencode-plugin/src/index.js');
+    const hooks = createCtfAgentHooks({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'progress.read']});
+    expect(hooks.tool!['ctf_recon_note']!.description).toContain('at most 200 characters');
+    expect(hooks.tool!['ctf_progress_read']!.description).toContain('unreviewedRefutations');
+
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('Gap 1: exposes cleaned, 120-char-bounded scope on Critic full rows while keeping Coordinator whitelisted', async () => {
+    const {store, service, note} = fixture();
+    withCritic(service);
+    const factScope = `only checks header pair ${RUN_SECRET} ` + 's'.repeat(95);
+    const refScope = 'scan predicate: class filter on static index only';
+    const hypScope = 'narrow branch path only';
+    const f = await note('recon', {slot: 'facts', text: 'parsed header rule', scope: factScope});
+    await note('recon', OPEN_QUESTION);
+    const r = await note('solver-a', {slot: 'refuted', text: 'no sink in filtered subset', scope: refScope, premises: ASSUMED});
+    const h = await note('solver-a', {slot: 'hypotheses', text: 'alternate tail bypasses check', status: 'open', scope: hypScope});
+    const q = await note('solver-a', {slot: 'questions', text: 'unscoped question', scope: 'must never appear on questions'});
+
+    const coord = await coordinatorView(service);
+    expect(coord.projection.text).not.toContain('scan predicate');
+    expect(coord.projection.text).not.toContain('narrow branch path');
+    const cx = section(coord.payload, 'X');
+    expect(cx.slots.facts.find((e: any) => e.id === f.id)).not.toHaveProperty('scope');
+
+    const critic = await criticView(service);
+    expect(critic.projection.text).not.toContain(RUN_SECRET);
+    const kx = section(critic.payload, 'X');
+    const cf = kx.slots.facts.find((e: any) => e.id === f.id);
+    expect(Array.from(cf.scope as string).length).toBe(120);
+    expect((cf.scope as string).endsWith('…')).toBe(true);
+    expect(cf.scope).not.toContain(RUN_SECRET);
+    expect(critic.payload.workbook.coverage.truncated_ids).not.toContain(f.id);
+    expect(kx.slots.refuted.find((e: any) => e.id === r.id).scope).toBe(refScope);
+    expect(kx.slots.hypotheses.find((e: any) => e.id === h.id).scope).toBe(hypScope);
+    expect(kx.slots.questions.find((e: any) => e.id === q.id)).not.toHaveProperty('scope');
+
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('Gap 3: classifies evidence_refs provenance mechanically, records non-exec tested counts without blocking, and never leaks tested text to Critic', async () => {
+    const kinds = new Map<string, string>([['ref-http', 'http'], ['ref-job', 'job'], ['ref-file', 'file']]);
+    expect(classifyEvidenceRef('ref-http', kinds)).toBe('http');
+    expect(classifyEvidenceRef('ref-job', kinds)).toBe('job');
+    expect(classifyEvidenceRef('ref-file', kinds)).toBe('file');
+    expect(classifyEvidenceRef('episode:ep1@1', kinds)).toBe('episode');
+    expect(classifyEvidenceRef('lesson:les1@2', kinds)).toBe('lesson');
+    expect(classifyEvidenceRef('missing', kinds)).toBe('unknown');
+    expect(summarizeEvidenceKinds(['ref-file', 'ref-http', 'ref-file'], kinds)).toEqual(['file', 'http']);
+    expect(countTestedNonExecPremises([
+      {statement: 'a', status: 'tested', refs: ['ref-file']},
+      {statement: 'b', status: 'tested', refs: ['ref-job', 'ref-file']},
+      {statement: 'c', status: 'assumed', refs: []},
+    ], kinds)).toBe(1);
+
+    const {store, service, note} = fixture();
+    withCritic(service);
+    const fileRef = await publishFile(service, 'static-scan');
+    const jobRef = await publishJob(service, 'exec-probe');
+    // Seed a completed lesson in ExperienceStore so a lesson:id@v ref is valid without mocking.
+    const ep = store.saveDraft({run_id: 'prev', challenge_id: 'X', outcome: 'solved', outcome_ref: {}, end_reason: 'completed', input: {sources: []}});
+    store.saveEpisode({...ep, episode_status: 'completed', content: {summary: 's', tech_tags: [], steps: [], failed_paths: [], unresolved: [], experience_refs: []}});
+    const withLesson = store.completeLessons({...ep, episode_status: 'completed'}, [{title: 't', tags: [], when: 'w', steps: [], checks: [], avoid: [], limits: []}]);
+    const lessonRef = `lesson:${withLesson.lesson_ids[0]}@1`;
+
+    // Non-blocking: tested premise backed only by file + lesson writes cleanly, but surfaces provenance & non-exec count.
+    const nonExec = await note('solver-a', {
+      slot: 'refuted', text: 'excluded on static file plus lesson only',
+      evidence_refs: [fileRef, lessonRef],
+      premises: [{statement: 'secret tested premise wording must not reach Critic', status: 'tested', refs: [fileRef, lessonRef]}]
+    });
+    const execBacked = await note('solver-a', {
+      slot: 'hypotheses', text: 'refuted with genuine job execution evidence', status: 'refuted',
+      evidence_refs: [jobRef, fileRef],
+      premises: [{statement: 'job probe failed consistently', status: 'tested', refs: [jobRef]}]
+    });
+
+    const auditEntries = ((service as any).audit as any[]).filter(r => r.op === 'workbook.entry');
+    expect(auditEntries.find(r => r.detail.id === nonExec.id).detail).toMatchObject({evidence_kinds: ['file', 'lesson'], tested_non_exec: 1});
+    expect(auditEntries.find(r => r.detail.id === execBacked.id).detail).toMatchObject({evidence_kinds: ['file', 'job'], tested_non_exec: 0});
+
+    const coord = await coordinatorView(service);
+    const cx = section(coord.payload, 'X');
+    expect(cx.slots.refuted.find((e: any) => e.id === nonExec.id)).toMatchObject({premises_count: 1, assumed_count: 0, tested_non_exec_count: 1});
+    expect(cx.slots.hypotheses.find((e: any) => e.id === execBacked.id)).not.toHaveProperty('tested_non_exec_count');
+    expect(cx.slots.refuted.find((e: any) => e.id === nonExec.id)).not.toHaveProperty('ref_kinds');
+
+    const critic = await criticView(service);
+    expect(critic.projection.text).not.toContain('secret tested premise wording must not reach Critic');
+    const kx = section(critic.payload, 'X');
+    expect(kx.slots.refuted.find((e: any) => e.id === nonExec.id)).toMatchObject({ref_kinds: ['file', 'lesson'], tested_non_exec_count: 1});
+    expect(kx.slots.hypotheses.find((e: any) => e.id === execBacked.id)).toMatchObject({ref_kinds: ['file', 'job']});
+    expect(kx.slots.hypotheses.find((e: any) => e.id === execBacked.id)).not.toHaveProperty('tested_non_exec_count');
+
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('Gap 4 & Gap 5: marks pre_critic_refs chronology, surfaces unreviewed_refutations across deltas, and clears them on Critic progress.note', async () => {
+    const {store, service, note} = fixture();
+    withCritic(service);
+    const oldScanRef = await publishJob(service, 'old-scan');
+    const firstRefuted = await note('solver-a', {
+      slot: 'refuted', text: 'pre-critic exclusion citing old scan',
+      evidence_refs: [oldScanRef], premises: [{statement: 'old scan tested', status: 'tested', refs: [oldScanRef]}]
+    });
+
+    // Before any Critic progress.note, firstRefuted appears in unreviewed_refutations, without pre_critic_refs.
+    const c1 = await coordinatorView(service, {messageID: 'cu-1', placement: 'chat.message'});
+    expect(section(c1.payload, 'X').unreviewed_refutations).toEqual([firstRefuted.id]);
+    expect(section(c1.payload, 'X').slots.refuted.find((e: any) => e.id === firstRefuted.id)).not.toHaveProperty('pre_critic_refs');
+    const k1 = await criticView(service, {messageID: 'ku-1', placement: 'chat.message'});
+    expect(section(k1.payload, 'X').unreviewed_refutations).toEqual([firstRefuted.id]);
+
+    // Critic writes progress.note -> firstRefuted is now reviewed; unreviewed_refutations disappears via delta.
+    await service.handle('critic', 'tool.execute', {
+      tool: 'progress.note', callID: 'cpn-1', messageID: 'cpm-1',
+      args: {stage: 'recovery', route: 'redirect', summary: 're-verify predicate before relying on scan'}
+    });
+    const c2 = await coordinatorView(service, {placement: 'tool.execute.after', callID: 'cd-2', visibleVersion: c1.projection.version});
+    expect(c2.payload.mode).toBe('delta');
+    expect(c2.payload.workbook.challenges.find((c: any) => c.challenge === 'X')).not.toHaveProperty('unreviewed_refutations');
+
+    // Publish post-Critic disassembly evidence, then write new refutation citing BOTH pre-Critic scan and post-Critic read!
+    const postCriticRef = await publishFile(service, 'post-critic-disasm');
+    const mixedNew = await note('solver-a', {
+      slot: 'refuted', text: 'new exclusion still built on pre-critic scan',
+      evidence_refs: [oldScanRef, postCriticRef],
+      premises: [{statement: 'combined prior scan and new read', status: 'tested', refs: [oldScanRef, postCriticRef]}]
+    });
+    const cleanNew = await note('solver-a', {
+      slot: 'hypotheses', text: 'clean post-critic refutation using new evidence only', status: 'refuted',
+      evidence_refs: [postCriticRef], premises: [{statement: 'only post-critic check', status: 'tested', refs: [postCriticRef]}]
+    });
+
+    const c3 = await coordinatorView(service, {placement: 'tool.execute.after', callID: 'cd-3', visibleVersion: c2.projection.version});
+    expect(c3.payload.mode).toBe('delta');
+    expect(c3.payload.workbook.challenges.find((c: any) => c.challenge === 'X').unreviewed_refutations).toEqual([mixedNew.id, cleanNew.id]);
+    const upsertedMixed = c3.payload.workbook.upserted.find((e: any) => e.id === mixedNew.id);
+    const upsertedClean = c3.payload.workbook.upserted.find((e: any) => e.id === cleanNew.id);
+    expect(upsertedMixed.pre_critic_refs).toBe(1);
+    expect(upsertedClean).not.toHaveProperty('pre_critic_refs');
+
+    const kFull = await criticView(service, {placement: 'compacting'});
+    expect(section(kFull.payload, 'X').unreviewed_refutations).toEqual([mixedNew.id, cleanNew.id]);
+    expect(section(kFull.payload, 'X').slots.refuted.find((e: any) => e.id === mixedNew.id).pre_critic_refs).toBe(1);
+
+    // Superseding a post-Critic refutation removes the superseded id and keeps the newest active id.
+    const replaced = await note('solver-a', {
+      slot: 'refuted', text: 'replaced post-critic exclusion', supersedes: mixedNew.id,
+      evidence_refs: [postCriticRef], premises: [{statement: 'updated', status: 'tested', refs: [postCriticRef]}]
+    });
+    const c4 = await coordinatorView(service, {placement: 'compacting'});
+    expect(section(c4.payload, 'X').unreviewed_refutations).toEqual([cleanNew.id, replaced.id]);
+
+    // A second Critic progress.note clears both remaining unreviewed refutations.
+    await service.handle('critic', 'tool.execute', {
+      tool: 'progress.note', callID: 'cpn-2', messageID: 'cpm-2',
+      args: {stage: 'recovery', route: 'continue', summary: 'reviewed updated refutations'}
+    });
+    const c5 = await coordinatorView(service, {placement: 'compacting'});
+    expect(section(c5.payload, 'X')).not.toHaveProperty('unreviewed_refutations');
+
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('8K worst-case pressure with scope, test, provenance, pre_critic_refs, and 12 closures keeps both views <= 8000 chars', async () => {
+    const {store, service, note} = fixture();
+    withCritic(service);
+    await note('recon', OPEN_QUESTION);
+    const staticRef = await publishFile(service, 'pre-critic-static');
+    await service.handle('critic', 'tool.execute', {
+      tool: 'progress.note', callID: 'cpn-stress', messageID: 'cpm-stress',
+      args: {stage: 'recovery', route: 'redirect', summary: 'baseline critic review'}
+    });
+    await note('solver-a', {slot: 'hypotheses', text: 'open hypothesis with test'.padEnd(180, 'h'), status: 'open', test: 'if true see response A; if false see baseline response B'.padEnd(200, 't'), scope: 'branch B only'});
+    const densePremises = [
+      ...Array.from({length: 3}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: [] as string[]})),
+      {statement: 'static non-exec tested premise'.padEnd(80, 't'), status: 'tested', refs: [staticRef]}
+    ];
+    for (let i = 0; i < 24; i++) {
+      await note('solver-a', {
+        slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), scope: `filtered subset ${i} `.padEnd(160, 's'),
+        evidence_refs: [staticRef], premises: densePremises
+      });
+    }
+    for (let i = 0; i < 12; i++) {
+      const q = await note('recon', {slot: 'questions', text: `question ${i}`});
+      await note('recon', {slot: 'questions', text: `closure ${i} `.padEnd(200, 'c'), status: i % 2 ? 'answered' : 'dropped', supersedes: q.id});
+    }
+
+    const critic = await criticView(service, {placement: 'compacting'});
+    const coord = await coordinatorView(service, {placement: 'compacting'});
+    expect(critic.projection.text.length).toBeLessThanOrEqual(8200); // payload + envelope header
+    expect(critic.payload.workbook.coverage.max_chars).toBe(8000);
+    expect(JSON.stringify(critic.payload.workbook).length).toBeLessThanOrEqual(8000);
+    expect(JSON.stringify(coord.payload.workbook).length).toBeLessThanOrEqual(8000);
+    expect(critic.payload.workbook.coverage).not.toHaveProperty('capacity_shortfall');
+    expect(coord.payload.workbook.coverage).not.toHaveProperty('capacity_shortfall');
+
+    const kx = section(critic.payload, 'X');
+    expect(kx.unreviewed_refutations).toHaveLength(16);
+    expect(kx.slots.hypotheses[0]).toMatchObject({test: expect.any(String)});
+    for (const e of kx.slots.refuted) {
+      expect(e).toMatchObject({premises_count: 4, assumed_count: 3, tested_non_exec_count: 1, pre_critic_refs: 1});
+      if (!('text' in e)) expect(e).not.toHaveProperty('scope');
+    }
+    const cx = section(coord.payload, 'X');
+    expect(cx.slots.hypotheses[0]).toMatchObject({has_test: true});
+    expect(cx.slots.hypotheses[0]).not.toHaveProperty('test');
+    for (const e of cx.slots.refuted) {
+      expect(e).toMatchObject({premises_count: 4, assumed_count: 3, tested_non_exec_count: 1, pre_critic_refs: 1});
+      expect(e).not.toHaveProperty('scope');
+      expect(e).not.toHaveProperty('ref_kinds');
+    }
+
     await service.stopAll('test');
     store.close();
   });

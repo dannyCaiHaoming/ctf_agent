@@ -22,7 +22,7 @@ const sortedNames=(names:Iterable<string>)=>[...new Set(names)].sort();
 export const WORKBOOK_SLOTS=['facts','hypotheses','refuted','questions','candidate'] as const;
 export type WorkbookSlot=typeof WORKBOOK_SLOTS[number];
 export const WORKBOOK_STATUS:Partial<Record<WorkbookSlot,{values:readonly string[];default?:string}>>={hypotheses:{values:['open','supported','refuted']},questions:{values:['open','answered','dropped'],default:'open'},candidate:{values:['proposed','withdrawn'],default:'proposed'}};
-export const WORKBOOK_TEXT_MAX=300,WORKBOOK_SCOPE_MAX=160;
+export const WORKBOOK_TEXT_MAX=300,WORKBOOK_SCOPE_MAX=160,WORKBOOK_TEST_MAX=200;
 /**
  * Premises behind a refuted route (unverified-premise design §2, candidate A). Every refuted entry, and every hypothesis marked status refuted, names what its
  * refutation rests on; each premise is either `tested` (backed by at least one evidence ref on the entry) or
@@ -37,16 +37,22 @@ export interface WorkbookPremise {statement:string;status:WorkbookPremiseStatus;
 /** Model-actionable note refusal (workbook entries, related_ids, evidence_refs): fixed text plus record ids and slot names only, never note content. */
 export class NoteRefused extends Error {}
 /** Validates the workbook fields of a note; returns the slot, effective status and normalized premises, or null for a plain decision/handoff. */
-export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:string;status?:string;scope?:string;supersedes?:number;premises?:unknown;evidence_refs?:string[]}):{slot:WorkbookSlot;status?:string;premises?:WorkbookPremise[]}|null {
+export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:string;status?:string;scope?:string;test?:string;supersedes?:number;premises?:unknown;evidence_refs?:string[]}):{slot:WorkbookSlot;status?:string;premises?:WorkbookPremise[]}|null {
   if(a.slot===undefined) {
     if(a.text!==undefined||a.status!==undefined||a.scope!==undefined||a.supersedes!==undefined)throw new NoteRefused('text, status, scope and supersedes require slot');
     if(a.premises!==undefined)throw new NoteRefused('premises require slot refuted, or slot hypotheses with status refuted');
+    if(a.test!==undefined)throw new NoteRefused('test is only accepted on hypotheses entries');
     return null;
   }
   if(a.kind!=='decision')throw new NoteRefused('a workbook entry must be a decision, not a handoff');
   if(!a.text?.trim())throw new NoteRefused('a workbook entry requires text');
   if(a.text.length>WORKBOOK_TEXT_MAX)throw new NoteRefused(`workbook text exceeds ${WORKBOOK_TEXT_MAX} characters; split or shorten it`);
   if(a.scope!==undefined&&a.scope.length>WORKBOOK_SCOPE_MAX)throw new NoteRefused(`workbook scope exceeds ${WORKBOOK_SCOPE_MAX} characters`);
+  if(a.test!==undefined) {
+    if(a.slot!=='hypotheses')throw new NoteRefused('test is only accepted on hypotheses entries');
+    if(typeof a.test!=='string'||!a.test.trim())throw new NoteRefused('test cannot be empty; omit it or state the discriminating observation');
+    if(a.test.length>WORKBOOK_TEST_MAX)throw new NoteRefused(`workbook test exceeds ${WORKBOOK_TEST_MAX} characters`);
+  }
   const rule=WORKBOOK_STATUS[a.slot];
   // Premises belong to refutations only: a refuted entry, or a hypothesis marked status refuted (a hypothesis refuted is the same claim
   // as a refuted entry). `facts` shares the no-status branch and must not carry them past an early return.
@@ -250,7 +256,7 @@ export class ExperienceStore {
   }
   note(s:ProcessScope,input:unknown,validEvidence:(r:string)=>boolean) {
     const args=z.object({kind:z.enum(['decision','handoff']).default('decision'),related_ids:z.array(z.number().int().positive()).max(40).default([]),evidence_refs:z.array(z.string().min(1).max(160)).max(32).default([]),observation:text.optional(),assessment:text.optional(),next_action:text.optional(),next_reason:text.optional(),
-      slot:z.enum(WORKBOOK_SLOTS).optional(),text:text.optional(),status:z.string().max(40).optional(),scope:text.optional(),supersedes:z.number().int().positive().optional(),
+      slot:z.enum(WORKBOOK_SLOTS).optional(),text:text.optional(),status:z.string().max(40).optional(),scope:text.optional(),test:text.optional(),supersedes:z.number().int().positive().optional(),
       premises:z.array(z.object({statement:z.string().max(4000),status:z.string().max(40),refs:z.array(z.string().max(4000))}).strict()).max(WORKBOOK_PREMISES_MAX).optional()}).strict().parse(input);
     const entry=checkWorkbookEntry(args);
     for(const id of args.related_ids)if(!this.db.prepare('SELECT id FROM recon_turns WHERE id=? AND run_id=? AND challenge_id=?').get(id,s.run,s.challenge))throw new NoteRefused(`related_ids ${id} is not a record of this challenge`);

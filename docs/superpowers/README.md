@@ -1,6 +1,6 @@
 # 文档索引
 
-通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-12-01。
+通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-12-04。
 
 ## 如何按需阅读
 
@@ -9,6 +9,7 @@
 - 需要确认全局架构、职责、授权或验收边界：读 [核心设计 v1](specs/2026-10-22-ctf-agent-design-v1.md) 的相关章节。
 - 修改某个具体能力：读对应详细 design；详细 design 是核心设计的子文件，具体决策及验证限制以它为准。
 - 执行已授权工作：读对应的现存 plan §0 及其引用的 design。plan 是临时交接物，不是另一份设计权威；没有 plan 不等于尚未实作。
+- 复盘未解题、排查失败时序或积累跨题通用经验：读 [未解题诊断与能力缺口复盘手册](../unsolved-challenge-diagnosis-playbook.md)（纯工程模式手册，永不注入产品运行上下文）。
 - 需要核对失败、版本或原始证据：沿 design 指定的位置读取必要记录，不默认加载整个 gates 或 run。历史迁移文档不作为当前任务清单。
 
 本索引只帮助选择文档，不会自动加载内容，也不向产品解题 Agent 注入这些开发资料。状态描述不授予真实模型运行、提交或部署权限；按用户当前目标推进，不由索引推导下一项任务。
@@ -20,7 +21,7 @@
 | 何时读取 | 文档 | 当前状态与未验证边界 |
 | --- | --- | --- |
 | 判断跨组件职责、产品范围或验收要求 | [核心设计 v1](specs/2026-10-22-ctf-agent-design-v1.md) | 当前架构依据（2026-11-28）：§1.5 允许 run 前白名单外部依赖预取但不开放 run 中联网或扩大 scope，并明确远端／VPN 路由不等同授权与外部回连默认关闭；§1.6 保留全题分母并可并列可行解出率；第 3 节仍有待决项（双模式远端接入与档位 1 被动回连已实作并通过无模型契约验收，真实远端／VPN 连通仍待实测）。 |
-| 排查 Coordinator／Recon／Solver 重复探索、交接后无推进，区分架构与能力问题 | [团队决策上下文](specs/2026-11-07-design-v1-team-decision-context.md) | 进行中（2026-11-28）：工作簿与假设证据引用已落地，解题收益未验证；停止规则只部分遵守，§6.3 已区分假设性环境归因（`ezoj`）与已证实外部供给缺口；未更新条目提示与候选交回提示不实作；工作簿省略优先压短列并保护关键条目；目标不可达收尾已写入角色档，行为未验证（§6.3）；§6.4 Critic 只读工作簿视图已落地并通过无模型契约测试（真实 run 效果待观察）；假设的判别观察仍为 §6.4 候选，未实作。 |
+| 排查 Coordinator／Recon／Solver 重复探索、交接后无推进，区分架构与能力问题 | [团队决策上下文](specs/2026-11-07-design-v1-team-decision-context.md) | 进行中（2026-12-04）：工作簿与假设证据引用已落地，解题收益未验证；停止规则只部分遵守，§6.3 已区分假设性环境归因（`ezoj`）与已证实外部供给缺口；未更新条目提示与候选交回提示不实作；工作簿省略优先压短列并保护关键条目；目标不可达收尾已写入角色档，行为未验证（§6.3）；§6.4 Critic 只读工作簿视图与假设判别观察（`test`）均已落地并通过无模型契约测试（真实 run 效果待观察）。 |
 | 判断一次失败卡在方法发现、内容、承接、派单措辞还是模型能力；改提示或 Skill 前先定位 | [固定决策点诊断](specs/2026-11-18-design-v1-fixed-decision-point-diagnosis.md) | 暂缓（2026-11-19）：合成对照结束，Q2–Q5 未成立，记为 unknown 并停止；harness 保留，已支持本地无害 job、用量与逐次理由记录，并用于候选交回与短列展开的合成案例；§9 仅作局部回归材料。 |
 | 修改产品资产布局、固定副本、原生 Skill／Reference 载入 | [A／B 产品资产与 Skill](specs/2026-10-22-design-v1-ab-product-assets.md) | 资产复制、metadata、版本记录已接入；历史无模型 skill → read 连通成立。当前角色准入与 Skill 根内受控 read 已接入，见下方 Skill 核对 §7.2；共用知识目录仍待按需推进。 |
 | 修改角色／Web Skill 中的工具用法，排查旧接口描述 | [产品角色与 Web Skill 契约对齐](specs/2026-10-24-design-v1-product-instruction-contract-alignment.md) | 六份产品文档清理已完成、无模型回归与复核通过；必要清理及剩余收口已提交（`31b10b58`、`f7ad776b`）。不证明模型遵循。 |
@@ -37,8 +38,9 @@
 | 改进通用解题方法、Skill／Reference 与失败归因 | [B 通用解题方法与耗时优化](specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md) | 进行中（2026-11-28）：同版本 7 题基线已建；判别规则已撤回（§8.2）；用户决定当前不换模型；2026-11-28 撤销 2026-11-18 不写利用链边界（B §7.1），改以[逐题题解分析](analysis/2026-11-26-ctf-challenge-analyses.md)作为 §7 上游诊断入口并并列可行解出率；Web 知识资产与触发机制已于下方子文件落地并通过无模型契约验收；泛化收益未验证。 |
 | 建设 Web 渗透知识资产、高频率 CVE 参考或 `method_index`／`prior_skills` 触发接线 | [Web 解题知识资产与触发机制](specs/2026-11-28-design-v1-web-knowledge-assets-and-triggering.md) | 已落地并经 r7 实测修正（2026-11-28）：B 子文件；`EspressoCoffee` r7 观察到 `method_index` 触发与点名生效（2 次载入），但发现 OpenCode 1.19.3 `<skill_files>` 10 档抽样截断且 0 次 `read` 参考档；已拆分为 5 Skill（`web-exploitation` 8 档＋`web-cve-playbook` 4 档＋`clue-map.md`，硬约束单 Skill ≤ 10 档）并补强 `read` 指引，通过 `typecheck`、`build` 与受影响契约测试；2026-11-30 送达边界二修（派单指名即送达，见子文件）与 `method_index` 每档一行使用时机（全库 ≤3 KB）落地；参考档读取与解题收益待实测。 |
 | 排查参考档不进上下文、设计 Skill 载入后的正文送达 | [Skill 参考档随载入送达](specs/2026-11-29-design-v1-skill-reference-delivery.md) | 三触发并通过无模型验收（2026-12-01 第三轮，`test:deterministic` 1010 项）：`skill` 载入（命中指名整档送达、未命中退字母序前缀）、**dispatch 触发（未载入的安装库 Skill 仅送派单闭集指名档，`trigger: dispatch`＋preamble，永不退前缀，首次投影即达）**与 **peer 触发（同题工作角色 session 的载入具有同等送达效力，`trigger: peer`——闭合 r12 的 reference 角色中继形态：载入在 reference session、蒸馏损耗使教学未达 solver）**；共用 ≤24 KB、一次性、supplement、compaction 重送；审计 `{count,bytes,targeted,files,triggers}`；dispatch／peer 送達不入 `sessionSkillLoads`／`prior_skills`。`method_index` 每档一行使用时机（条件＋动作句）同步落地。r9–r13 逐轮验证：通道成立→载入裁量门→中继损耗，均已闭合；r13 续证 peer 触发无样本；solver 层转化待真实 run。 |
-| 排查停滞未触发换路、Critic 复核关键前提或搜索结果有效性 | [否定证据与路线复核](specs/2026-10-25-design-v1-negative-evidence-and-route-review.md) | 搜索取证、事实交接与有界回合交回（§5 候选 D）已接入。配对批次两次 Critic `redirect` 均获承接，停止归因中 13/15 次派过 Critic，9/15 次记录 `redirect` 并在 Critic 后执行了有界实验（[团队决策 §6.3](specs/2026-11-07-design-v1-team-decision-context.md#63-候選與收尾)）。2026-12-01 补充约束／验证规则型条目的来源审计与松弛判别建议（`recovery-critic.md`，§3）。取证、判断及换路的质量仍未验收，含新增判断方法。 |
-| 排查「未测即否定」、`refuted` 条目或 refuted hypotheses 的前提外显 | [未测即否定修复方案](specs/2026-11-29-design-v1-unverified-premise-refutation.md) | A／B 已实作并通过行为验证（2026-11-29，8 run：ac5a1bc0／ezoj 各 4，4/8 解出）：16 次受闸否定全带前提、38 条中 1 条 assumed（被实测推翻后未回写）；r8 的 dropped 位移未重现，选项 a 触发条件不成立（缓做维持）；B 变体低频使用、ezoj r3 一例生效；残余缺口＝回写、answered 过度概括、全 tested 但机制模型错，均为后续候选。历史基线更正：dbg-r1／p1-r2 的 refuted 条目为 8／4 条（全无前提栏位）。另加 r9（EspressoCoffee，2026-11-30）样本：assumed→Critic→扫描→answered 闭环首次完整走通，同时再添一例「全 tested 但机制模型错」（r12／r13 续现同形态）；2026-12-01 为该形态补 Critic 侧方法对口（约束型条目来源审计，`recovery-critic.md`），仍非宿主结构拦截，行为待验证。 |
+| 排查停滞未触发换路、Critic 复核关键前提或搜索结果有效性 | [否定证据与路线复核](specs/2026-10-25-design-v1-negative-evidence-and-route-review.md) | 搜索取证、事实交接与有界回合交回（§5 候选 D）已接入。配对批次两次 Critic `redirect` 均获承接，停止归因中 13/15 次派过 Critic，9/15 次记录 `redirect` 并在 Critic 后执行了有界实验（[团队决策 §6.3](specs/2026-11-07-design-v1-team-decision-context.md#63-候選與收尾)）。2026-12-01 补充约束／验证规则型条目的来源审计与松弛判别建议（`recovery-critic.md`，§3）；2026-12-04 的 Critic `scope` 可见性、出处分类与终态再复核见下方「主张升级、证据出处与终态复核」。取证、判断及换路的质量仍未验收。 |
+| 排查「未测即否定」、`refuted` 条目或 refuted hypotheses 的前提外显 | [未测即否定修复方案](specs/2026-11-29-design-v1-unverified-premise-refutation.md) | A／B 已实作并通过行为验证（2026-11-29，8 run：ac5a1bc0／ezoj 各 4，4/8 解出）：16 次受闸否定全带前提、38 条中 1 条 assumed（被实测推翻后未回写）；r8 的 dropped 位移未重现，选项 a 触发条件不成立（缓做维持）；B 变体低频使用、ezoj r3 一例生效；残余缺口中回写与 answered 过宽仍为待定候选，第 3 项（证据出处、覆盖范围与终态再复核）已由下方「主张升级、证据出处与终态复核」承接并通过无模型契约验收（2026-12-04）。 |
+| 排查观察／读码范围膨胀、非判别实验、`tested` 脱离实测、扫描过时或终态未复核新否定 | [主张升级、证据出处与终态复核](specs/2026-12-04-design-v1-claim-escalation-and-review-closure.md) | 已落地／待真实 run 验证（2026-12-04）：Critic 完整列清理 `scope`、假设 `test`／`has_test`、`evidence_refs` 出处机械分类（`tested_non_exec_count`／`ref_kinds`）、`pre_critic_refs` 时序标记、题目标头 `unreviewed_refutations`＋`progress.read` `unreviewedRefutations`＋角色契约已实作，通过 8K 压力契约测试（Critic 7,612／Coordinator 7,966 字符）与全套 61 档／1,017 项确定性验收；行为效果待授权 run。 |
 | 修改同步任务交付身份、续接参数继承 | [任务参数继承与同步交付身份](specs/2026-10-25-design-v1-sync-resume-provenance.md) | 同步交付已实现并合入（merge `c120e143`），无模型验证通过；Q5 promotion 按可达性判定记录为限制、未实现。 |
 | 排查 finish=length、空正文或结果分类 | [生成到上限后的空正文与结果恢复](specs/2026-10-26-design-v1-c-empty-result-recovery.md) | 普通完成入口的多轮分类修复已合入；转后台、错误与不支持链的边界保留；实际额度接线与生成改善待验证。 |
 | 追溯旧 r4／r5 Verifier 拒绝原因 | [D 从证据到验证结论](specs/2026-10-26-design-v1-d-evidence-to-completion.md) | 历史问题与证据子文件；当前职责与提交策略以 D 最小版 §5–7 为准。 |
