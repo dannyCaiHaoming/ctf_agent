@@ -69,8 +69,8 @@
   - `job.run`：`result` + `state` + `exitCode` + `signal` + stdout/stderr 已保存位元組長度與預覽雜湊（若有）；
   - 其他工具：`result` + 拒絕／錯誤類別。
 - **`progressDigest.stagnation`（`progress-ledger.ts`）**：保留既有 `repeated`（向後相容），新增按題目計算的 `stagnation` 陣列，每題包含：
-  - `challenge`、`consecutiveSameOutcome`（最近一次執行起算，同題連續相同 `(tool, outcomeFingerprint)` 的次數）、`lastRepeatedTool`、`toolsSinceWorkbookChange`（最近一次 `workbook.entry` 或 `artifact.published` 之後累計的 `http.request`／`job.run` 次數），以及出現 ≥ 2 次的前 5 組 `(tool, outcomeFingerprint)` 摘要。
-  - `progress.md`「停滯／重複訊號」一節同步呈現 `stagnation` 事實；`ctf_progress_read` 工具說明列出該欄位並註明它只是機械雜湊訊號，`coordinator.md` 將其列入派 Critic 的評估訊號。
+  - `challenge`、`consecutiveSameOutcome`（最近一次執行起算，同題連續相同 `(tool, outcomeFingerprint)` 的次數）、`lastRepeatedTool`、`toolsSinceWorkbookChange`（最近一次 `workbook.entry` 或 `artifact.published` 之後累計的 `http.request`／`job.run` 次數）、`closuresSinceReview`（r23 新增：自最近一次適用該題的 `recovery-critic` `progress.note`〔先於 `event.challenge` 過濾處理，支援省略 `challenge` 的舊格式與跨題隔離〕或登記新候選〔`workbook.entry` 且 `facts.slot === 'candidate'`、`facts.status` 為 `undefined` 或 `'proposed'`，`withdrawn` 不歸零〕以來，該題累計的探索中斷型 `solver.closure` 次數，排除 `time_reserve`），以及出現 ≥ 2 次的前 5 組 `(tool, outcomeFingerprint)` 摘要。
+  - `progress.md`「停滯／重複訊號」一節同步呈現 `stagnation` 事實（純 closure 無工具結果指紋時明確寫「無工具結果指紋」，不印「最近連續相同結果 0 次」）；`ctf_progress_read` 工具說明列出該欄位並註明它只是機械訊號，`coordinator.md` 將其列入派 Critic 的評估訊號。
 
 ### 3.2 M5：推廣機械 `closure` 至 `domain-solver`
 
@@ -143,4 +143,5 @@
 - **r21 補充（§3.5）無模型契約驗收（2026-12-05）**：新增 `tests/contract/r21-rpc-keepalive-and-decision-hints.test.ts`（15 項：heartbeat 長成功／長拒絕／首間隔內原行為／無標頭 403／plugin 標頭門檻與前導換行解析／plugin 中止回 `control unavailable`／client 中止與 `close()` 無殘留計時器；`undelivered_skill_refs` 空工作簿、非 solver、送達後停止、跨題隔離與設定關閉；open 假設、Critic 後新條目、`skip_review_reason` 與 `target_unreachable` 抑制）。`coordinator.md` 5,280 bytes。
 - **r22 補充（§3.6）無模型契約驗收（2026-12-05）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**66 檔／1,087 項通過，0 失敗**）。新增 `tests/contract/r22-critic-view-and-warnings.test.ts`（7 項：單題槽位上限內零短列、顯式 `maxChars` 優先、Critic 短列前綴／`has_test`／`scope_truncated` 與候選無原文（含 delta）、完整列→短列與 `closed_questions` 標頭變更及題目折疊的 delta 重建、`refuted` 缺 `scope` 提醒（含 `supersedes` 與洗白提醒先後）、open `questions` 提醒（各作者、Critic 審查不消除、`target_unreachable` 與 `skip_review_reason` 抑制、多題隔離））；`role-review-closure`、`workbook`、`role-compression-deterministic`、`r21-rpc-keepalive-and-decision-hints` 的既有斷言按新上限與新提醒遷移，原 fixture 保留。`coordinator.md` 仍為 5,280 bytes。
   - **r22 壓力實測**（工作簿 JSON 字元數）：雙題滿載 Critic **11,845**（≤ 12,000；X 折疊、短列 35、省略 38、零 `capacity_shortfall`）、Coordinator **7,771**（≤ 8,000；X 折疊、短列 73、省略 0、截斷 96）；單題滿載 Critic **11,834**（未折疊、短列 21、省略 0）、Coordinator **7,842**（短列 7、省略 0）；單題槽位上限內（14 筆 280 字 `facts`、3 筆否定、6 筆 180 字關閉問題）Critic **9,263**，零短列、零截斷。上方 7,956／7,619 為 r22 前 8,000 字元上限下的歷史量測。
+- **r23 補充（§3.1 `closuresSinceReview` 與通用構建參考檔）無模型契約驗收（2026-12-05）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**66 檔／1,088 項通過，0 失敗**）。`solver-stagnation-closure.test.ts` 增至 11 項（覆蓋 `closuresSinceReview` 累加、`time_reserve` 排除、指定題與無 `challenge` 舊格式 Critic 歸零、候選 `proposed`/省略歸零與 `withdrawn` 不歸零、純 closure 無結果指紋之 `progress.md` 分支與 JSONL 頂層 `challenge`）；`coordinator.md` 5,311 bytes，`domain-solver.md`／`recovery-critic.md` 不動。
 - **待驗證邊界**：上述驗收僅證明宿主機械計算、權限隔離、設定檔接線與角色契約正確；實際解題率、Critic 審查準確度、Coordinator 拆寫問題與 `solver.closure` 的真實行為收益，須待另行授權的真實模型批次驗證。

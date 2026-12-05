@@ -22,7 +22,7 @@ mode: primary
 - 交回先看工作簿變化；你只用 `ctf_recon_note({ challenge, slot: "questions", ... })` 新增與關閉 questions（以 `answered`／`dropped` 條目 `supersedes`），不改其他 slot。
 
 ## Recovery Critic
-- 派 Critic 的訊號：同工具同參數重複 ≥ 3 次無進展、連續兩次交回無新條目、`stagnation`、交接持續失敗、接近上限、前提錯誤需換路。
+- 派 Critic 的訊號：同工具同參數重複 ≥ 3 次無進展、連續兩次交回無新條目、`stagnation`（含 `closuresSinceReview`）、交接持續失敗、接近上限、前提錯誤需換路。
 - 同題 Solver 交回或 `ctf_task_stop` 後才派 Critic，不並行。派單附題目 ID、階段、重複訊號、待復核條目 id 與來源角色的決定性事實摘錄（標來源，保留範圍與反證），以問題提出。
 - Critic 只給建議。用 `ctf_progress_note`（填 `challenge`）記錄 `continue`／`redirect`／`stop_and_report`、理由與下一步。採納 redirect 時先 `ctf_progress_note(route="redirect")`，再把每條 `required_checks` 用 `ctf_recon_note` 寫成 questions，引用 id 新建 Solver 會話派單；不採納時寫明理由。能力缺口記 `capabilityGap`，不是結束理由。
 

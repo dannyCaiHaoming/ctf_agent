@@ -70,10 +70,10 @@ describe('C4: outcomeFingerprint and progressDigest.stagnation', () => {
     // Different script names, identical exit and output: the same mechanical fingerprint, in every challenge.
     expect(new Set(fingerprints).size).toBe(1);
     expect(JSON.stringify(service.audit)).not.toContain(SECRET);
-    expect(signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 2, lastRepeatedTool: 'job.run', toolsSinceWorkbookChange: 2,
+    expect(signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 2, lastRepeatedTool: 'job.run', toolsSinceWorkbookChange: 2, closuresSinceReview: 0,
       repeatedOutcomes: [{tool: 'job.run', outcomeFingerprint: fingerprints[0], count: 2}]});
     // Y's identical outcome never adds to X's run.
-    expect(signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 1, repeatedOutcomes: []});
+    expect(signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 1, closuresSinceReview: 0, repeatedOutcomes: []});
 
     await run('sx', 'a.js');
     expect(signal('X')).toMatchObject({consecutiveSameOutcome: 3, toolsSinceWorkbookChange: 3});
@@ -253,6 +253,8 @@ describe('M5: optional domain-solver closure', () => {
     await ledger.finalize({status: 'completed', model: 'fake/model', budget: {maxModelCalls: 50, maxObservableTokens: 10000}, usage: {availability: 'reported', observableTokens: 0, lowerBound: false}});
     const closureLines = readFileSync(join(dir, 'progress.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter((e: any) => e.op === 'solver.closure');
     expect(closureLines).toHaveLength(2);
+    expect(closureLines[0].challenge).toBe('X');
+    expect(closureLines[1].challenge).toBe('X');
     expect(closureLines[0].facts).toMatchObject({trigger: 'turn_model_calls', modelCalls: 1, closureAfterModelCalls: 1});
   });
 
@@ -299,5 +301,80 @@ describe('M5: optional domain-solver closure', () => {
     expect((await loadReleaseProfile(write('no-calls.json', {}))).budget.solverClosureAfterModelCalls).toBeUndefined();
     for (const [i, bad] of [0, -3, 2.5, '4', Number.MAX_SAFE_INTEGER + 1].entries())
       await expect(loadReleaseProfile(write(`bad-calls-${i}.json`, {solverClosureAfterModelCalls: bad}))).rejects.toThrow('invalid budget.solverClosureAfterModelCalls');
+  });
+
+  it('tracks closuresSinceReview across exploration closures, ignores time_reserve, resets on scoped/legacy Critic notes and proposed candidates, and renders closure-only rows cleanly', async () => {
+    const f = fixture({solverClosureAfterModelCalls: 1, solverClosureReserveMs: 60000});
+    f.service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 30 * 60000, state: 'active', boundAt: Date.now()});
+    const model = (session: string) => f.service.handle(session, 'model.call', {agent: 'domain-solver'}) as Promise<any>;
+
+    // Pure closure without any job.run/http.request outcome fingerprints on X and Y.
+    await model('sx');
+    await model('sy');
+    expect(f.signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 0, lastRepeatedTool: null, toolsSinceWorkbookChange: 0, closuresSinceReview: 1, repeatedOutcomes: []});
+    expect(f.signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 0, lastRepeatedTool: null, toolsSinceWorkbookChange: 0, closuresSinceReview: 1, repeatedOutcomes: []});
+
+    // Pure-closure markdown rendering must distinguish missing outcome fingerprints from 0 identical outcomes.
+    const dir1 = join(f.root, 'ledger-pure'); mkdirSync(dir1);
+    const ledger1 = new ProgressLedger({directory: dir1, runId: 'P', redactions: [SECRET]});
+    await ledger1.initialize();
+    for (const record of f.service.audit) ledger1.append(record);
+    await ledger1.finalize({status: 'completed', model: 'fake/model', budget: {maxModelCalls: 50, maxObservableTokens: 10000}, usage: {availability: 'reported', observableTokens: 0, lowerBound: false}});
+    const md1 = readFileSync(join(dir1, 'progress.md'), 'utf8');
+    expect(md1).toContain('- `X`: 無工具結果指紋；自上次 Critic／候選後觸發探索 closure 1 次');
+    expect(md1).not.toContain('- `X`: 最近連續相同結果 0 次');
+
+    // Second exploration closure on X increments only X.
+    (f.service as any).executions.get('ex-sx').state = 'completed';
+    f.solver('sx', 'X', 'ex-sx-2');
+    await model('sx');
+    expect(f.signal('X')).toMatchObject({closuresSinceReview: 2});
+    expect(f.signal('Y')).toMatchObject({closuresSinceReview: 1});
+
+    // time_reserve closure does not increment closuresSinceReview.
+    (f.service as any).executions.get('ex-sy').state = 'completed';
+    f.solver('sy', 'Y', 'ex-sy-2');
+    f.service.bindings.get('sy')!.expiresAt = Date.now() + 30000;
+    await expect(f.before('sy', 'job.run')).rejects.toThrow('solver closure');
+    expect(f.signal('Y')).toMatchObject({closuresSinceReview: 1});
+
+    // Scoped Critic note on X resets only X (Y stays at 1).
+    await f.call('critic', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'synthetic scoped review', challenge: 'X', required_checks: ['synthetic check']});
+    expect(f.signal('X')).toBeUndefined();
+    expect(f.signal('Y')).toMatchObject({closuresSinceReview: 1});
+
+    // Legacy Critic note without challenge resets all tracked challenges (Y -> 0).
+    await f.call('critic', 'progress.note', {stage: 'recovery', route: 'continue', summary: 'synthetic legacy review'});
+    expect(f.signal('Y')).toBeUndefined();
+
+    // Candidate registration (proposed or omitted status) resets closuresSinceReview; withdrawn does not.
+    (f.service as any).executions.get('ex-sx-2').state = 'completed';
+    f.solver('sx', 'X', 'ex-sx-3');
+    await f.script('sx', 'a.js', 'synthetic');
+    await f.run('sx', 'a.js');
+    await model('sx');
+    expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
+
+    // Render mixed outcome + closure markdown row.
+    const dir2 = join(f.root, 'ledger-mixed'); mkdirSync(dir2);
+    const ledger2 = new ProgressLedger({directory: dir2, runId: 'M', redactions: [SECRET]});
+    await ledger2.initialize();
+    for (const record of f.service.audit) ledger2.append(record);
+    await ledger2.finalize({status: 'completed', model: 'fake/model', budget: {maxModelCalls: 50, maxObservableTokens: 10000}, usage: {availability: 'reported', observableTokens: 0, lowerBound: false}});
+    const md2 = readFileSync(join(dir2, 'progress.md'), 'utf8');
+    expect(md2).toContain('自上次 Critic／候選後觸發探索 closure 1 次');
+
+    await f.call('sx', 'workspace.write', {path: 'work/cand.txt', content: 'flag{synthetic}'});
+    const pub = await f.call('sx', 'artifact.publish', {source: 'file', path: 'work/cand.txt'});
+    const cand = await f.call('sx', 'recon.note', {slot: 'candidate', text: 'synthetic candidate', evidence_refs: [pub.ref]});
+    expect(f.signal('X')).toMatchObject({closuresSinceReview: 0});
+
+    // Closure after candidate followed by withdrawal does NOT reset closuresSinceReview.
+    (f.service as any).executions.get('ex-sx-3').state = 'completed';
+    f.solver('sx', 'X', 'ex-sx-4');
+    await model('sx');
+    expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
+    await f.call('sx', 'recon.note', {slot: 'candidate', status: 'withdrawn', supersedes: cand.id, text: 'synthetic withdrawn'});
+    expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
   });
 });

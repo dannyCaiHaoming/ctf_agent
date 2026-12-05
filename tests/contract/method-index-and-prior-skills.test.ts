@@ -180,6 +180,7 @@ describe('Suite A: loadInstalledSkills and method_index formatting', () => {
     ]);
     expect(installed.find(s => s.name === 'web-exploitation')!.references).toEqual([
       'auth-jwt-and-access',
+      'build-config-and-supply-chain',
       'deserialization-and-chains',
       'file-upload-and-path',
       'injection-sql-nosql-cmd',
@@ -473,7 +474,7 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
 
     const webRefsDir = join(skillsDir, 'web-exploitation', 'references');
     const webRefs = readdirSync(webRefsDir).filter(n => n.endsWith('.md')).sort();
-    expect(webRefs).toHaveLength(8);
+    expect(webRefs).toHaveLength(9);
     for (const file of webRefs) {
       const content = readFileSync(join(webRefsDir, file), 'utf8');
       const bytes = Buffer.byteLength(content, 'utf8');

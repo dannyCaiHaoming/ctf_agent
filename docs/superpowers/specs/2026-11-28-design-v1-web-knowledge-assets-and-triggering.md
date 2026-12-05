@@ -40,12 +40,13 @@
 
 兩個入口 `SKILL.md` 皆控制在 ≤ 120 行（上限 6 KB），開頭皆加「必讀步驟」提醒模型本檔僅為路由表、命中後必須接著呼叫原生 `read` 讀取對應 `<file>` 絕對路徑，並保留共用守則（先判別再組鏈、區分過濾阻擋與機制不存在防過早 `refuted`、無回顯只用受管 `ctf_callback_*`）。
 
-| 檔名（8 份位於 `web-exploitation/references/`，4 份 `cve-*` 位於 `web-cve-playbook/references/`） | 覆蓋範圍 |
+| 檔名（9 份位於 `web-exploitation/references/`，4 份 `cve-*` 位於 `web-cve-playbook/references/`） | 覆蓋範圍 |
 | --- | --- |
 | `injection-sql-nosql-cmd.md` | SQLi（聯合、報錯、布林、時間盲注、二次注入）、NoSQL（MongoDB 運算符與正則 oracle）、OS 命令注入與常見過濾繞過原語 |
 | `template-and-expression.md` | SSTI（Jinja2、Twig、Freemarker、Velocity、Pebble、Pongo2）、EL／SpEL／OGNL（含成員存取、靜態呼叫與版本差異如 OGNL 3.x） |
 | `deserialization-and-chains.md` | Java 原生與框架反序列化（入口識別、依賴與 **bytecode vs Javadoc 實核**、常見 gadget 鏈觸發前提與執行驗證）、PHP 反序列化與 `phar://`、Python `pickle`／YAML |
 | `file-upload-and-path.md` | 檔案上傳（前端／MIME／副檔名／魔術字節／二次渲染拆解、落地路徑與執行前提）、路徑遍歷／LFI／Zip Slip／Symlink |
+| `build-config-and-supply-chain.md` | 設定檔／Manifest 格式注入（TOML／YAML／INI／JSON）與主流構建／套件管理器（Node／Python／Rust／Java／Make／CMake／Go／Git）官方編譯／安裝期生命週期鉤子邊界（r23 補缺） |
 | `ssrf-and-http-parsing.md` | SSRF（協議、轉向、IP 表示繞過、盲打與被動 callback 觀察）、反向代理／Gateway 與後端路徑解析差異（path normalization、URL 重編碼、Host／Forwarded 頭）、HTTP Request Smuggling |
 | `auth-jwt-and-access.md` | JWT／JWS／JWE（`alg:none`、對稱／非對稱密鑰混淆、`kid`／`jku` 注入、弱密鑰）、OAuth／OIDC／SAML 邏輯邊界、水平／垂直越權與業務邏輯競爭條件（Race Condition） |
 | `node-and-client-side.md` | Prototype Pollution（server-side 轉模板／RCE 與 client-side）、JS 沙箱逃逸、DOM／反射／儲存型 XSS、CSP 繞過與 Admin Bot 觸發檢查 |
@@ -71,7 +72,7 @@
 - **資料來源**：宿主從本 run 已複製並通過 `collectLayer` 校驗的 `skillRoot` 讀取已安裝 Skill，按目錄名字母序遍歷，對每個 `<name>/SKILL.md` 提取 frontmatter `name` 與 `description` 首句（正規化空白、截斷上限 72 字元），再機械列出 `<name>/references/*.md` 去掉 `.md` 副檔名且按字母排序的檔名清單。單次 run 內讀取一次並快取，同時記錄每個 Skill `SKILL.md` 的副本 SHA-256 前 12 碼供 `prior_skills` 使用。
 - **呈現格式**：每條以單行緊湊字串呈現，例如：
   `web-exploitation — <description 首句> [refs: auth-jwt-and-access, deserialization-and-chains, ...]`
-  若該 Skill 無 `references/*.md`，則省略 `[refs: ...]`。全產品 5 個 Skill＋16 份 reference 總序列化約 1.16 KB UTF-8（757 字元；靜態檢查硬上限 `METHOD_INDEX_MAX_BYTES = 1536` bytes）。
+  若該 Skill 無 `references/*.md`，則省略 `[refs: ...]`。全產品 5 個 Skill＋17 份 reference 含一行用途註記的總序列化約 2,456 bytes UTF-8（靜態檢查硬上限 `METHOD_INDEX_MAX_BYTES = 3072` bytes，對齊 `method-index.ts`）。
 - **角色覆蓋與呈現時機**：
 
 | 角色 | 注入 `method_index` | 注入位置與去重 | 理由 |
