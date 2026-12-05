@@ -30,7 +30,7 @@ it('enables exactly 1 primary + 4 subagent product roles with fixed permissions 
   const experience = ['ctf_experience_search', 'ctf_experience_read'];
   const active: Record<string, string[]> = {
     coordinator: ['ctf_challenge_assign', 'ctf_challenge_unassign', 'ctf_task_stop', 'ctf_verification_read', 'ctf_completion_request', 'ctf_progress_read', 'ctf_progress_note', 'ctf_recon_note'],
-    'domain-solver': [...workspace, ...jobs, ...artifacts, 'ctf_http_request', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close', ...experience, 'ctf_recon_read', 'ctf_recon_note'],
+    'domain-solver': [...workspace, ...jobs, ...artifacts, 'ctf_http_request', 'ctf_http_batch', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close', ...experience, 'ctf_recon_read', 'ctf_recon_note'],
     engineer: [...workspace, ...jobs, ...artifacts, 'ctf_package_publish', 'ctf_package_read', ...experience, 'ctf_recon_read'],
     verifier: [...workspace, ...jobs, 'ctf_artifact_read', 'ctf_package_read', 'ctf_package_prepare', 'ctf_verification_report'],
     'recovery-critic': ['ctf_progress_read', 'ctf_progress_note']

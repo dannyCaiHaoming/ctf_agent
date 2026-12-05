@@ -233,6 +233,7 @@ describe('D artifact handoff: trusted snapshots, not candidate verification', ()
 
 import * as fs from 'node:fs/promises';
 import { ArtifactPublisher, snapshotFile } from '../../apps/launcher/src/artifact-tools.js';
+import { MAX_SAVED_BODY } from '../../apps/launcher/src/http-tools.js';
 import { JobManager } from '../../apps/launcher/src/job-tools.js';
 
 describe('D deterministic phase-controlled races and failures (not runtime)',()=>{
@@ -301,14 +302,14 @@ describe('D deterministic phase-controlled races and failures (not runtime)',()=
     const binding={sessionId:'solver',challengeId:'X',workDir:f.work,materialsDir:join(f.root,'X/materials'),publishedDir:f.published};
     const job=await manager.run(binding,{argv:[process.execPath,'-e','setInterval(()=>{},1000)'],wait_ms:0});
     expect(()=>manager.outputSnapshot(binding,job.job,'stdout')).toThrow('job not settled');await manager.cancelAll();
-    const server=createServer((q,r)=>{if(q.url==='/failed')r.destroy();else r.end('x'.repeat(1048577));});
+    const server=createServer((q,r)=>{if(q.url==='/failed')r.destroy();else r.end('x'.repeat(MAX_SAVED_BODY + 1));});
     await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
     try {
       const url=`http://127.0.0.1:${(server.address() as any).port}`;(f.service as any).options.challenges[0].target={protocol:'http',url};
       const h=await f.exec('domain-solver','http.request',{url});expect(h.bodyTruncated).toBe(true);
       const p=await f.exec('domain-solver','artifact.publish',{source:'http',resource:h.resource,start:0,end:2});
       expect(p.snapshotFixed).toBe(true);expect(p.rangeComplete).toBe(true);expect(p.originalComplete).toBe(false);expect(p.size).toBe(2);
-      await expect(f.exec('domain-solver','artifact.publish',{source:'http',resource:h.resource,start:2,end:1048577})).rejects.toThrow('denied');
+      await expect(f.exec('domain-solver','artifact.publish',{source:'http',resource:h.resource,start:2,end:MAX_SAVED_BODY + 1})).rejects.toThrow('denied');
       const before=f.service.publicationSnapshot().length;await expect(f.exec('domain-solver','http.request',{url:url+'/failed'})).rejects.toThrow('denied');
       expect(f.service.publicationSnapshot()).toHaveLength(before);
     } finally {await new Promise<void>(r=>server.close(()=>r()));}

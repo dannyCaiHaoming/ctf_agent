@@ -7,7 +7,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { CookieJar, createHttpTools, MAX_REQUEST_BODY, MAX_SAVED_BODY, MAX_HEADER_VALUE, MAX_REDIRECTS } from '../../apps/launcher/src/http-tools.js';
+import { CookieJar, createHttpTools, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_SAVED_BODY, MAX_HEADER_VALUE, MAX_REDIRECTS } from '../../apps/launcher/src/http-tools.js';
 import { readWorkspaceBytes, type WorkspaceRoots } from '../../apps/launcher/src/workspace-tools.js';
 
 import type { HttpResponseFacts } from '../../apps/launcher/src/artifact-tools.js';
@@ -194,7 +194,7 @@ describe('http.request (G-V4)', () => {
     });
   });
 
-  it('criterion 7: a response over 1 MiB is marked truncated and saved within the limit', async () => {
+  it('criterion 7: a response over the saved-body limit is marked truncated and saved within the limit', async () => {
     const tools = toolsFor(authOrigin);
     const result = await tools.request({ url: `${authOrigin}/big` });
     const saved = (await stat(join(root, ...result.bodyPath.split('/').slice(1)))).size;
@@ -493,8 +493,8 @@ describe('http.request body_path', () => {
     const workBin = Buffer.from([0xac, 0xed, 0x00, 0x05, 0x73, 0x72, 0xff, 0xfe, 0x00]);
     const matBin = Buffer.from([0x00, 0x01, 0x80, 0x99]);
     const pubBin = Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]);
-    const exactMax = Buffer.alloc(MAX_REQUEST_BODY, 0x42);
-    const overMax = Buffer.alloc(MAX_REQUEST_BODY + 1, 0x43);
+    const exactMax = Buffer.alloc(MAX_BODY_PATH_BYTES, 0x42);
+    const overMax = Buffer.alloc(MAX_BODY_PATH_BYTES + 1, 0x43);
     const pubRef = '11111111-2222-3333-4444-555555555555';
 
     await writeFile(join(roots.workDir, 'payload.bin'), workBin);
@@ -549,6 +549,7 @@ describe('http.request body_path', () => {
       expect(await outcome(exec({ url: `${origin}/x`, method: 'POST', body_base64: 'aGk=', body_path: 'work/payload.bin' }))).toBe('body');
       expect(await outcome(exec({ url: `${origin}/x`, method: 'POST', body_path: 123 }))).toBe('body');
       expect(await outcome(exec({ url: `${origin}/x`, method: 'POST', body_path: 'work/over-max.bin' }))).toBe('body');
+      expect(await outcome(exec({ url: `${origin}/x`, method: 'POST', body: 'x'.repeat(MAX_REQUEST_BODY + 1) }))).toBe('body');
 
       for (const badPath of ['../outside/secret.bin', '/etc/passwd', 'work', 'work/missing.bin', 'work/subdir', 'work/escape.bin', 'published/not-a-ref.txt', `published/other-${pubRef}.bin`]) {
         const err = await exec({ url: `${origin}/x`, method: 'POST', body_path: badPath }).then(
