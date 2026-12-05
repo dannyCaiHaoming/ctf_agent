@@ -93,6 +93,10 @@ export interface ReleaseProfile {
     reconClosureReserve?: number;
     /** G §4.6 HTTP limits per run: sustained hops/s and burst per target origin, total sent hops. Absent takes the launcher defaults (20, 50, 5000). */
     httpRatePerSecond?: number; httpBurst?: number; maxHttpHops?: number;
+    /** G §4.6 opt-in: allow the `http.batch` (2-8 concurrent requests) tool. Absent/false keeps the single-request product surface. */
+    allowHttpBatch?: boolean;
+    /** G §5.5 opt-in: allow host-managed static TCP replies on callback channels. Absent/false keeps receive-only. */
+    allowCallbackRespond?: boolean;
     /** G §4.7: refused connections before the TCP recheck (integer ≥0, 0 turns the judgement off; absent takes 10) and the minimum span in ms between the first and latest one (positive integer; absent takes 300000). */
     targetUnreachableRefusals?: number; targetUnreachableSpanMs?: number;
     /** Optional mechanical domain-solver closure triggers: consecutive identical outcome streak (integer ≥2), wall-clock reserve before deadline (positive integer ms) and admitted model calls per execution (integer ≥1). Absent means disabled. */
@@ -152,7 +156,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('invalid budget');
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
-  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls']);
+  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
   }
@@ -163,6 +167,8 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
     const v = budget[key];
     if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || (key !== 'httpRatePerSecond' && !Number.isSafeInteger(v)))) throw new Error(`invalid budget.${key}`);
   }
+  if (budget.allowHttpBatch !== undefined && typeof budget.allowHttpBatch !== 'boolean') throw new Error('invalid budget.allowHttpBatch');
+  if (budget.allowCallbackRespond !== undefined && typeof budget.allowCallbackRespond !== 'boolean') throw new Error('invalid budget.allowCallbackRespond');
   const refusals = budget.targetUnreachableRefusals, span = budget.targetUnreachableSpanMs;
   if (refusals !== undefined && (typeof refusals !== 'number' || !Number.isSafeInteger(refusals) || refusals < 0)) throw new Error('invalid budget.targetUnreachableRefusals');
   if (span !== undefined && (typeof span !== 'number' || !Number.isSafeInteger(span) || span <= 0)) throw new Error('invalid budget.targetUnreachableSpanMs');

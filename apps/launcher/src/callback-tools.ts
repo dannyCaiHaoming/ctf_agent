@@ -66,7 +66,7 @@ export interface CallbackEventView {
 }
 
 export interface CallbackBackend {
-  createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string }): Promise<{ token: string; url?: string; host: string; port: number }>;
+  createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string; responses?: Buffer[] }): Promise<{ token: string; url?: string; host: string; port: number }>;
   pollChannel(input: { token: string; cursor: number; limit: number; waitMs: number; signal: AbortSignal }): Promise<{ events: RawCallbackEvent[]; nextCursor: number; totalEvents: number; droppedEvents: number; closed: boolean }>;
   closeChannel(token: string): Promise<{ totalEvents: number; droppedEvents: number }>;
   closeAll(): Promise<{ cleanupUnknown: boolean }>;
@@ -152,6 +152,8 @@ function redactHeaders(headers: Record<string, string | string[]>, sortedSecrets
 interface LocalChannelState {
   token: string;
   protocol: 'http' | 'tcp';
+  /** Host-managed static TCP replies sent after each received chunk; browser-facing capability, opt-in by profile. */
+  responses?: Buffer[];
   closed: boolean;
   nextEventId: number;
   totalEventsSeen: number;
@@ -335,6 +337,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
         socket.destroy();
       };
       socket.setTimeout(CONNECTION_TIMEOUT_MS, () => recordAndClose(true));
+      let replyIndex = 0;
       socket.on('data', (chunk: Buffer) => {
         if (done) return;
         total += chunk.length;
@@ -343,6 +346,9 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
           const slice = chunk.subarray(0, remaining);
           chunks.push(slice);
           saved += slice.length;
+        }
+        if (channel.responses && replyIndex < channel.responses.length && !socket.destroyed) {
+          socket.write(channel.responses[replyIndex++]!);
         }
         if (total > MAX_EVENT_BYTES) recordAndClose(true);
       });
@@ -371,11 +377,12 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     });
   }
 
-  async createChannel(input: { protocol: 'http' | 'tcp' }): Promise<{ token: string; url?: string; host: string; port: number }> {
+  async createChannel(input: { protocol: 'http' | 'tcp'; responses?: Buffer[] }): Promise<{ token: string; url?: string; host: string; port: number }> {
     const token = randomBytes(12).toString('hex');
     const channel: LocalChannelState = {
       token,
       protocol: input.protocol,
+      ...(input.responses ? { responses: input.responses.map(r => Buffer.from(r)) } : {}),
       closed: false,
       nextEventId: 0,
       totalEventsSeen: 0,
@@ -515,7 +522,8 @@ export class RemoteHttpOastBackend implements CallbackBackend {
     };
   }
 
-  async createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string }): Promise<{ token: string; url?: string; host: string; port: number }> {
+  async createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string; responses?: Buffer[] }): Promise<{ token: string; url?: string; host: string; port: number }> {
+    if (input.responses) throw new CallbackRefused('callback backend');
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/channels`, {
@@ -740,9 +748,22 @@ export class CallbackManager {
     if (signal?.aborted) throw new CallbackRefused(signal.reason === 'deadline' ? 'timeout' : 'cancelled');
 
     const keys = Object.keys(args);
-    if (keys.some(k => k !== 'protocol' && k !== 'label')) throw new CallbackRefused('argument');
+    if (keys.some(k => k !== 'protocol' && k !== 'label' && k !== 'responses')) throw new CallbackRefused('argument');
     const protocol = args.protocol === undefined ? 'http' : args.protocol;
     if (protocol !== 'http' && protocol !== 'tcp') throw new CallbackRefused('argument');
+    let responses: Buffer[] | undefined;
+    if (args.responses !== undefined) {
+      if (protocol !== 'tcp' || !Array.isArray(args.responses) || args.responses.length < 1 || args.responses.length > 8) throw new CallbackRefused('argument');
+      let total = 0;
+      responses = args.responses.map(value => {
+        if (typeof value !== 'string' || value.length > 12000) throw new CallbackRefused('argument');
+        const bytes = Buffer.from(value, 'base64');
+        if (!bytes.length || bytes.length > 8192) throw new CallbackRefused('argument');
+        total += bytes.length;
+        if (total > 32768) throw new CallbackRefused('argument');
+        return bytes;
+      });
+    }
     let label: string | undefined;
     if (args.label !== undefined) {
       if (typeof args.label !== 'string' || args.label.includes('\0') || args.label.length > 120) {
@@ -763,7 +784,8 @@ export class CallbackManager {
       challengeId: binding.challengeId,
       sessionID: binding.sessionID,
       protocol,
-      ...(label ? { label } : {})
+      ...(label ? { label } : {}),
+      ...(responses ? { responses } : {})
     });
     if (signal?.aborted) {
       await this.backend.closeChannel(created.token).catch(() => undefined);

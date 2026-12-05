@@ -109,6 +109,10 @@ export interface RunBudget {
   httpRatePerSecond?: number;
   httpBurst?: number;
   maxHttpHops?: number;
+  /** G §4.6 opt-in for the concurrent `http.batch` tool; absent/false keeps the single-request surface. */
+  allowHttpBatch?: boolean;
+  /** G §5.5 opt-in for host-managed static TCP replies on callback channels; absent/false keeps receive-only. */
+  allowCallbackRespond?: boolean;
   /** G §4.7: refused connections (same challenge target) before the TCP recheck; 0 turns the judgement off. Absent takes DEFAULT_TARGET_UNREACHABLE. */
   targetUnreachableRefusals?: number;
   /** G §4.7: minimum span from the first to the latest counted refusal, in milliseconds. */
@@ -179,7 +183,7 @@ export function summarizeUsage(messages: Message[]): SessionUsage {
   return usage;
 }
 
-export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.search', 'workspace.view', 'workspace.diff', 'workspace.write', 'http.request', 'callback.create', 'callback.poll', 'callback.close', 'job.run', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'package.publish', 'package.read', 'package.prepare', 'verification.report'];
+export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.search', 'workspace.view', 'workspace.diff', 'workspace.write', 'http.request', 'http.batch', 'callback.create', 'callback.poll', 'callback.close', 'job.run', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'package.publish', 'package.read', 'package.prepare', 'verification.report'];
 export const EXPERIENCE_TOOLS = ['recon.note','recon.read','experience.search','experience.read'] as const;
 export const PROGRESS_TOOLS = ['progress.read', 'progress.note'] as const;
 export const MANAGED_TOOLS = [...INTAKE_TOOLS, 'challenge.assign', 'challenge.unassign', 'task.stop', 'verification.read', 'completion.request', ...PROGRESS_TOOLS, ...EXPERIENCE_TOOLS, ...SOLVER_TOOLS];
@@ -192,7 +196,7 @@ interface ReconStop { reason: string; refs: string[]; result?: TaskStopResult }
 /** Role-review design §3.2 (M5): mechanical phase of one domain-solver execution; a new execution (new ref) starts in exploration. */
 interface SolverClosure { state: 'exploration' | 'closure'; reason?: string; lastOutcomeKey?: string; streak: number; seenArtifactHashes: Set<string> }
 /** Tools a domain-solver in closure may no longer start: new exploration only. Publication, workbook, reads and cancellation stay usable. */
-const SOLVER_CLOSURE_DENIED = ['http.request', 'job.run', 'callback.create'];
+const SOLVER_CLOSURE_DENIED = ['http.request', 'http.batch', 'job.run', 'callback.create'];
 const SOLVER_CLOSURE_DENIAL = 'solver closure: exploration disabled — publish needed materials, update workbook, and hand back to Coordinator';
 interface Execution { mode: 'sync' | 'background'; source: ChildSource; resultFacts: ChildResult | null; recon?: ReconTurns; reconStop?: ReconStop; version?: string; ref: string; run: string; parent: string; callID: string; role: Role; challengeId?: string; dispatchedAt?: number; modelCalls?: number; childID?: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'cancelled'; delivered: boolean; noticeMessageID?: string; delivery?: 'queued' | 'consumed' | 'suppressed' | 'stop_reply'; lateResult?: string; initialOutput?: string; result?: string }
 /** Result-delivery view of a synchronous dispatch. Identity, source and facts live only on its Execution (the accessors below), so the two cannot disagree. */
@@ -421,6 +425,33 @@ export class ControlService {
     }));
   }
   private httpTarget(binding: Binding): string | undefined { return this.httpEntries(binding)[0]?.url; }
+  private httpAdapter(binding: Binding, roots: WorkspaceRoots): { adapter: ReturnType<typeof createHttpTools>; target: string } {
+    const entries = this.httpEntries(binding);
+    const target = entries[0]?.url;
+    if (!target) throw new ControlDenied('http target');
+    let adapter = this.http.get(binding.sessionID);
+    if (!adapter) {
+      const jar = this.jars.get(binding.challengeId!) ?? new CookieJar(); this.jars.set(binding.challengeId!, jar);
+      const run = this.options.runId ?? 'run';
+      const challengeId = binding.challengeId!;
+      const remoteMode = this.deployment.mode === 'remote-competition';
+      adapter = createHttpTools({
+        target,
+        authorizedTargets: entries,
+        defaultTlsStrict: remoteMode,
+        enforceHostHeaderScope: remoteMode,
+        jar,
+        workDir: roots.workDir,
+        redactions: this.options.redactions,
+        readBody: (path, maxBytes) => readWorkspaceBytes(roots, path, maxBytes, {
+          sizeCode: 'body',
+          readPublished: async ref => (await this.publications.bytes(run, challengeId, ref)).bytes
+        })
+      });
+      this.http.set(binding.sessionID, adapter);
+    }
+    return { adapter, target };
+  }
   resourceSnapshot() { return [...this.resources.values()].map(({ controller: _c, timer: _t, done: _d, detachRpc: _detach, ...record }) => record); }
   private serial<T>(fn: () => T): Promise<T> {
     const result = this.tail.then(fn); this.tail = result.catch(() => undefined); return result;
@@ -1869,7 +1900,7 @@ export class ControlService {
   }
   private checkSolver(binding: Binding, name: string): void {
     if (!binding.challengeId || !CHALLENGE_ROLES.includes(binding.role) ||
-      ((name === 'http.request' || ['callback.create', 'callback.poll', 'callback.close'].includes(name)) && !['recon', 'domain-solver'].includes(binding.role)) ||
+      ((name === 'http.request' || name === 'http.batch' || ['callback.create', 'callback.poll', 'callback.close'].includes(name)) && !['recon', 'domain-solver'].includes(binding.role)) ||
       (name === 'artifact.publish' && binding.role === 'verifier') ||
       (name === 'package.publish' && binding.role !== 'engineer') ||
       (name === 'package.read' && !['engineer','verifier'].includes(binding.role)) ||
@@ -1887,7 +1918,7 @@ export class ControlService {
       bounded(args.wait_ms, 5000, 30000, 0);
       if (args.completion !== undefined && args.completion !== 'terminal') throw new ControlDenied('job completion');
     }
-    const wait = name === 'http.request' ? bounded(args.timeout_ms, 15000, 60000) :
+    const wait = name === 'http.request' || name === 'http.batch' ? bounded(args.timeout_ms, 15000, 60000) :
       name === 'job.run' ? (args.completion === 'terminal' || args.wait_ms === undefined
         ? bounded(args.timeout_ms, 60000, 600000) + 4000
         : bounded(args.wait_ms, 5000, 30000, 0)) :
@@ -1909,16 +1940,19 @@ export class ControlService {
 
   private prepareSolver(binding: Binding, name: string, args: Record<string, unknown>, call: unknown, rpcSignal?: AbortSignal): Outside {
     this.checkSolver(binding, name);
+    if (name === 'http.batch' && this.options.budget.allowHttpBatch !== true) throw new ControlDenied('http batch disabled');
     this.checkReconTool(binding, name);
     if (typeof call !== 'string' || !/^[\w.-]{1,128}$/.test(call)) throw new ControlDenied('call id');
     const key = `${binding.sessionID}/${call}`;
     if (this.resources.has(key)) throw new ControlDenied('duplicate tool call');
     const active = [...this.resources.values()].filter(r => r.state !== 'settled');
-    if (name === 'http.request' && this.httpHopsAdmitted >= this.httpLimits.maxHopsPerRun) {
+    if ((name === 'http.request' || name === 'http.batch') && this.httpHopsAdmitted >= this.httpLimits.maxHopsPerRun) {
       this.httpLedger.denied(binding.challengeId!, 'http run total', this.httpTarget(binding));
       throw new ControlDenied('http run total');
     }
-    if (name === 'http.request' && active.filter(r => r.tool === name && r.challengeId === binding.challengeId).length >= 8) {
+    const batchSize = name === 'http.batch' && Array.isArray(args.requests) ? (args.requests as unknown[]).length : 1;
+    const activeHttp = active.filter(r => (r.tool === 'http.request' || r.tool === 'http.batch') && r.challengeId === binding.challengeId).length;
+    if ((name === 'http.request' || name === 'http.batch') && activeHttp + batchSize > 8) {
       this.httpLedger.denied(binding.challengeId!, 'http limit', this.httpTarget(binding));
       throw new ControlDenied('http limit');
     }
@@ -1933,7 +1967,7 @@ export class ControlService {
       this.checkToolJobs();
       this.admittedJobs++;
     }
-    const duration = name === 'http.request' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 15000, 60000) :
+    const duration = name === 'http.request' || name === 'http.batch' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 15000, 60000) :
       name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) :
       name === 'callback.poll' ? Math.min(typeof args.wait_ms === 'number' ? args.wait_ms : 0, 10000) + 5000 : 15000;
     const operation: Resource = { run: this.options.runId ?? 'run', sessionID: binding.sessionID, challengeId: binding.challengeId!, callID: call, tool: name,
@@ -1942,7 +1976,7 @@ export class ControlService {
     this.resources.set(key, operation);
     const safeArgs = summarizeToolArgs(name, args, this.options.redactions);
     this.record(binding.sessionID, 'tool.registered', true, undefined, { callID: call, tool: name, challengeId: binding.challengeId, deadline: operation.deadline, safeArgs: safeArgs.summary, argFingerprint: safeArgs.fingerprint });
-    if (name === 'http.request') this.httpLedger.registered(binding.challengeId!, this.httpTarget(binding));
+    if (name === 'http.request' || name === 'http.batch') this.httpLedger.registered(binding.challengeId!, this.httpTarget(binding));
     const abandon = () => { this.record(binding.sessionID, 'rpc.abandoned', true, undefined, { callID: call, tool: name, job: operation.job, delivery: 'not_finished' }); operation.controller.abort('rpc abandoned'); };
     rpcSignal?.addEventListener('abort', abandon, { once: true });
     operation.detachRpc = () => rpcSignal?.removeEventListener('abort', abandon);
@@ -1959,30 +1993,7 @@ export class ControlService {
           this.checkReconTool(binding, name);
           let result: unknown;
           if (name === 'http.request') {
-            const entries = this.httpEntries(binding);
-            const target = entries[0]?.url;
-            if (!target) throw new ControlDenied('http target');
-            let adapter = this.http.get(binding.sessionID);
-            if (!adapter) {
-              const jar = this.jars.get(binding.challengeId!) ?? new CookieJar(); this.jars.set(binding.challengeId!, jar);
-              const run = this.options.runId ?? 'run';
-              const challengeId = binding.challengeId!;
-              const remoteMode = this.deployment.mode === 'remote-competition';
-              adapter = createHttpTools({
-                target,
-                authorizedTargets: entries,
-                defaultTlsStrict: remoteMode,
-                enforceHostHeaderScope: remoteMode,
-                jar,
-                workDir: roots.workDir,
-                redactions: this.options.redactions,
-                readBody: (path, maxBytes) => readWorkspaceBytes(roots, path, maxBytes, {
-                  sizeCode: 'body',
-                  readPublished: async ref => (await this.publications.bytes(run, challengeId, ref)).bytes
-                })
-              });
-              this.http.set(binding.sessionID, adapter);
-            }
+            const { adapter, target } = this.httpAdapter(binding, roots);
             const resource=randomUUID(); let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
             const challengeId=binding.challengeId!;
             const response=await adapter.request(args, { ...operation, signal: operation.controller.signal, capture:(bytes,complete,http)=>{captured={bytes,complete,http};},
@@ -2002,6 +2013,41 @@ export class ControlService {
             operation.outcome={status:captured.http.status,bodySha256:createHash('sha256').update(captured.bytes).digest('hex'),bodyBytes:captured.bytes.length,complete:captured.complete};
             if(operation.execution) this.outputSources.set(resource,{source:{...this.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete});
             result=operation.execution?{...response,resource}:response;
+          } else if (name === 'http.batch') {
+            const items = args.requests as Array<Record<string, unknown>>;
+            if (!Array.isArray(items) || items.length < 2 || items.length > 8) throw new ControlDenied('http batch');
+            const { adapter, target } = this.httpAdapter(binding, roots);
+            const challengeId = binding.challengeId!;
+            const startedAt = Date.now();
+            type BatchResult = { ok: true; status: number; [key: string]: unknown } | { ok: false; error: string };
+            const results: BatchResult[] = await Promise.all(items.map(async (item, index): Promise<BatchResult> => {
+              const itemResource = randomUUID();
+              let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
+              try {
+                const response = await adapter.request(item, { ...operation, callID: `${call}:${index + 1}`, signal: operation.controller.signal,
+                  capture: (bytes, complete, http) => { captured = {bytes, complete, http}; },
+                  onHop: (event, detail, hopOrigin) => {
+                    const origin = hopOrigin ?? new URL(target).origin;
+                    if (event === 'started') this.httpLedger.hopStarted(challengeId);
+                    else if (event === 'responded') { this.httpLedger.hopResponded(challengeId); this.reachability.responded(challengeId, binding.sessionID, hopOrigin); }
+                    else if (detail) this.reachability.refused(challengeId, { origin, address: detail.address, port: detail.port, source: binding.sessionID,
+                      probeTimeoutMs: this.options.challenges?.find(c => c.id === challengeId)?.reachability?.timeoutMs ?? DEFAULT_REACHABILITY_TIMEOUT_MS });
+                  },
+                  admitHop: origin => {
+                    const admission = this.admitHttpHop(origin ?? target);
+                    if (typeof admission === 'string') this.httpLedger.hopRejected(challengeId, admission);
+                    return admission;
+                  } });
+                if (!captured) throw new ControlDenied('http capture');
+                if (operation.execution) this.outputSources.set(itemResource, {source:{...this.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete});
+                return { ok: true, ...response, ...(operation.execution ? { resource: itemResource } : {}) };
+              } catch (error) {
+                if (operation.controller.signal.aborted) return { ok: false, error: operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' };
+                return { ok: false, error: error instanceof HttpRefused ? error.code : 'error' };
+              }
+            }));
+            operation.outcome = { status: 'batch', results: results.map(r => r.ok ? r.status : r.error) };
+            result = { durationMs: Date.now() - startedAt, results };
           } else if (name === 'job.run') {
             const jobBinding = this.jobBinding(binding, roots);
             let association:Record<string,unknown>|undefined;
@@ -2155,6 +2201,7 @@ export class ControlService {
             result=await searchWorkspace(roots,args,published);
           }
           else if (name === 'callback.create') {
+            if (args.responses !== undefined && this.options.budget.allowCallbackRespond !== true) throw new ControlDenied('callback respond disabled');
             result = await this.callbacks.create({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID, workDir: roots.workDir }, args, operation.controller.signal);
           }
           else if (name === 'callback.poll') {
@@ -2205,7 +2252,7 @@ export class ControlService {
     if (resource.state === 'settled') return;
     resource.state = result === 'cleanup_unknown' ? 'unknown' : 'settled';
     resource.result = result;
-    if (resource.tool === 'http.request' && resource.state === 'settled') this.httpLedger.settled(resource.challengeId, result);
+    if ((resource.tool === 'http.request' || resource.tool === 'http.batch') && resource.state === 'settled') this.httpLedger.settled(resource.challengeId, result);
     clearTimeout(resource.timer);
     resource.detachRpc?.();
     // Role-review design §3.1 (C4): a short hash of structured result facts only (result/error class, status, exit, sizes, content sha256), never raw output.

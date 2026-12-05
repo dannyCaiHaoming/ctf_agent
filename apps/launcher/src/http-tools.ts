@@ -13,9 +13,11 @@ import type { HttpResponseFacts } from './artifact-tools.js';
 export const HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
 export const MAX_REDIRECTS = 5;
 export const MAX_REQUEST_BODY = 64 * 1024;
+/** `body_path` is read by the host and never crosses the RPC JSON limit; allow a larger single-request body. */
+export const MAX_BODY_PATH_BYTES = 2 * 1024 * 1024;
 export const MAX_HEADER_COUNT = 20;
 export const MAX_HEADER_VALUE = 2 * 1024;
-export const MAX_SAVED_BODY = 1024 * 1024;
+export const MAX_SAVED_BODY = 4 * 1024 * 1024;
 export const MAX_HEADER_OUTPUT = 16 * 1024;
 export const DEFAULT_TIMEOUT_MS = 15000;
 export const MAX_TIMEOUT_MS = 60000;
@@ -418,13 +420,13 @@ async function resolveBody(
   if (!readBody) throw new HttpRefused('body_path');
   let bytes: Buffer;
   try {
-    bytes = await readBody(bodyPath, MAX_REQUEST_BODY);
+    bytes = await readBody(bodyPath, MAX_BODY_PATH_BYTES);
   } catch (error) {
     if (error instanceof HttpRefused) throw error;
     if ((error as { code?: unknown } | null)?.code === 'body') throw new HttpRefused('body');
     throw new HttpRefused('body_path');
   }
-  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_REQUEST_BODY) throw new HttpRefused('body');
+  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_BODY_PATH_BYTES) throw new HttpRefused('body');
   return bytes;
 }
 
