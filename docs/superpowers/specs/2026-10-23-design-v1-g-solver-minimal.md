@@ -152,11 +152,13 @@
 | `method` | 預設 `GET`；允許 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`、`OPTIONS`；不允許 `CONNECT`、`TRACE` |
 | `url` | 絕對 URL；scheme、host、port 必須與題目 `target` 的 origin 完全相同（第 4.2 節） |
 | `headers` | 最多 20 項，單值 ≤ 2 KiB；拒絕 `connection`、`keep-alive`、`transfer-encoding`、`content-length`、`upgrade`、`proxy-*`；允許 `Host`（CTF 虛擬主機需要），連線位址仍由第 4.2 節決定 |
-| `body`、`body_base64` 或 `body_path` | 三者互斥，解碼／讀取後 ≤ 64 KiB；`body_path` 接受題內虛擬路徑 `work/...`、`published/<ref>.bin` 或 `materials/...`，由宿主直接讀取位元組送出，避免模型手抄二進位 base64 |
+| `body`、`body_base64` 或 `body_path` | 三者互斥；`body`／`body_base64` 解碼後 ≤ 64 KiB，`body_path` 由宿主直接讀取 ≤ 2 MiB；`body_path` 接受題內虛擬路徑 `work/...`、`published/<ref>.bin` 或 `materials/...`，避免模型手抄二進位 base64 |
 | `follow_redirects` | 預設 `false`；`true` 時最多 5 跳，每一跳都重新核實 origin（第 4.2 節） |
 | `timeout_ms` | 預設 15000，上限 60000 |
 
-回傳：狀態碼、`durationMs`（跨跳請求往返耗時，毫秒，不計本地落盤時間；`EspressoCoffee` r4 暴露 Critic 可從 `progress.read` 讀取 `durationMs` 而 Solver 回傳缺失後補回，已由確定性契約測試驗證）、響應頭（含 `Set-Cookie`，總量 ≤ 16 KiB）、`redirectChain`（每跳的 origin 與路徑，不含 body）、`bodyPath`（`work/http/<序號>.bin`）、`bodyBytes`、`bodyTruncated`（保存上限 1 MiB）、`preview`（前 2 KiB 的 UTF-8 文字，或二進位的開頭 8 字節十六進位）。完整內容由 `workspace.read` 續讀。
+回傳：狀態碼、`durationMs`（跨跳請求往返耗時，毫秒，不計本地落盤時間；`EspressoCoffee` r4 暴露 Critic 可從 `progress.read` 讀取 `durationMs` 而 Solver 回傳缺失後補回，已由確定性契約測試驗證）、響應頭（含 `Set-Cookie`，總量 ≤ 16 KiB）、`redirectChain`（每跳的 origin 與路徑，不含 body）、`bodyPath`（`work/http/<序號>.bin`）、`bodyBytes`、`bodyTruncated`（保存上限 4 MiB）、`preview`（前 2 KiB 的 UTF-8 文字，或二進位的開頭 8 字節十六進位）。完整內容由 `workspace.read` 續讀。
+
+`http.batch`（`ctf_http_batch`）同樣授予 `recon`、`domain-solver`，但只在 profile 的 `budget.allowHttpBatch` 為 `true` 時可用（預設關閉）。一次 2–8 項，每項欄位與 `http.request` 相同，各自套用 scope、redirect、header、body 與 response 保存規則；`timeout_ms` 是整批共享上限（預設 15000，上限 60000）。宿主先建立全部請求再一起寫出，個別項失敗不取消其他項；每項各自計 hop、令牌桶與 `work/http/` 保存，回傳 `{durationMs, results:[{ok:true,...}|{ok:false,error}]}`。
 
 ### 4.2 scope 核實
 
@@ -202,12 +204,14 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 
 | 候選 | 去向 |
 | --- | --- |
-| 維持單筆 `http.request`，Engineer 離線處理已取得的資料 | **採用。** 依賴上一個回應的需求仍只能逐個呼叫 |
+| 維持單筆 `http.request`；另加 opt-in 的 2–8 項併發批次（2026-12-05） | **部分採用。** 依賴上一個回應的需求仍只能逐個呼叫；需要同時到達的競態另用 `http.batch`，預設關閉 |
 | 控制層的受管固定列表批次 | **產品入口不做（用戶 2026-11-22 決定）。** 需求形狀滿足轉向條件（至少一個可在首個回應前完整列出，且省下有意義的往返），但讓解題角色自選大批請求並取得逐項計時，等於擴充自主探測能力，超出本專案「只做設計能力檢視與提升、不擴充利用與滲透能力」的邊界 |
 | job 內腳本經宿主 HTTP 代理 | 不採用。可表達依回應分支，能力擴充同上；代理端點的可達範圍、容器重用、撤權與代理證據也都會成為 §5.4 的部署責任 |
 | job 取得 namespace 規則約束的出口 | 不單獨採用。分不出共享 IP／port 的不同 origin（§5.5），連線數也還原不了 HTTP 次數與跳數 |
 
 **共用上限已實施（對單筆 `http.request` 生效，只收緊、不擴充）：** 每個目標 origin 一個令牌桶（持續速率、突發量），另有每 run 的送出跳數總額，跨題共用；每一跳在建立請求前准入，重定向的每一跳各算一次。超出時立即拒絕、不排隊、不自動重送，該跳不送出、不消耗額度；回給模型的拒絕是固定句（`http rate`、`http run total`）。總額已用完時，新呼叫在登記前就拒絕。初值為持續 20 跳／秒、突發 50、每 run 5000 跳，可由 profile 的 `budget.httpRatePerSecond`、`httpBurst`、`maxHttpHops` 調整。現有單筆用量（每 run 數十次、最密 5 分鐘約 40 次）遠低於這組值，不影響一般解題；值本身只是初值，未依目標服務的承受能力校準。帳本與限額都只在記憶體中，重啟不保留（§5.6）。
+
+**2026-12-05 更新：新增 opt-in `http.batch`。** 一個已授權 run 的 TOCTOU 需要兩個請求幾乎同時到達，單筆工具與同 session 序列化呼叫做不到；批次是比開放 job 網路更窄的做法，仍只送已授權 origin。為維持 2026-11-22 對自主探測的邊界，預設關閉，僅在使用者明確於 profile 開啟的實驗批次生效；不提供 100–1000 筆的大批請求、job 內腳本或 job 出口。逐項失敗、scope、hop 與令牌桶記帳由契約測試覆蓋，真實模型行為待授權 run 驗證。
 
 **仍有的限制：** `Host` 在 `local-docker` 下依 §4.1 允許自訂，在 `remote-competition` 下限於已授權入口清單；在線賽事若採跨題或跨 run 的隊伍硬配額，現行記憶體帳本無法承接跨重啟餘額，無法強制時由 `teamQuotaEnforced: false` 或 `sharedOriginBlocked: true` 於啟動前明示受阻並拒絕啟動。
 
@@ -342,8 +346,9 @@ HTTP 適配器由宿主提供 `{target, jar, workDir}`；每次請求另帶 `Htt
 
 **雙模式遠端接入與受管被動回連（2026-11-28 已落地契約並通過無模型合成驗收）：** 採**檔位 1——遠端 HTTP(S) 接入＋最小「只收不發」被動回連介面**，維持 `job --network none` 與單筆受管 `http.request`，不將 job 接入題目 bridge 或比賽 VPN。
 
-- **已排除與延後方向：** 排除互動反彈 shell 監聽器與主動協議服務端（JNDI／LDAP／RMI、惡意 MySQL 等，檔位 3），排除放開 job 容器連網（檔位 4）。允許模型註冊固定靜態回應或 302 跳轉的能力（檔位 2）本階段不納入介面，後續遇到具體題型需求時再依[工具環境調研第四輪與雙場景複核](../analysis/2026-11-21-job-tool-environment-survey.md#本地靶場與在線比賽的複核)重新評估。
-- **雙環境 profile、啟動護欄與可插拔後端：** 在 release profile 新增可選 `deployment`（預設 `local-docker` 且 `callback.policy: "disabled"`），以 `local-docker` 與 `remote-competition`（`route: "public" | "vpn"`）區分部署環境。啟動器於 OpenCode 啟動前強制檢查：`remote-competition` 須啟用 `--tool-image` 隔離執行環境；若配置標明 `sharedOriginBlocked: true` 或 `teamQuotaEnforced: false` 則拒絕啟動並寫入 `run-prep-rejection.json`。模型側僅見固定薄介面 `callback.create`（`protocol: http|tcp`、`label`）、`callback.poll`（`channel`、`cursor`、`limit ≤ 50`、`wait_ms ≤ 10000`）與 `callback.close`（`channel`），無任何自訂回應或重導向參數。底層依 `callback.backend` 切換：`local-listener`（本地只收不發 HTTP 固定空 200／未知路徑 404 與 TCP 零寫回監聽，萬用位址綁定或遠端模式須顯式填寫非萬用 `advertiseHost`）或 `remote-http-oast`（對接自備 HTTP OAST 端點，寫死封鎖 `oast.pro`／`interact.sh`／`burpcollaborator.net`／`webhook.site` 等第三方公網 OAST；Token 僅經 `tokenEnv` 在宿主解析並進脫敏表，不進模型或證據）。
+- **已排除與延後方向：** 排除互動反彈 shell 監聽器與主動協議服務端（JNDI／LDAP／RMI、惡意 MySQL 等，檔位 3），排除放開 job 容器連網（檔位 4）。允許模型註冊固定靜態回應或 302 跳轉（檔位 2）原先不納入；2026-12-05 因 JNDI 題型需求，只先落地 TCP 固定回應（見下），HTTP 自訂回應與 302 仍不做。
+- **檔位 2 的受管 TCP 固定回應（2026-12-05 opt-in）：** `callback.create` 的 TCP 通道可帶最多 8 個 base64 `responses`（每個 ≤8 KiB、合計 ≤32 KiB），宿主在每次收到資料後依序寫出下一個回應；沒有 `responses` 時仍是零寫回。此能力只在 profile `budget.allowCallbackRespond=true` 時開放，預設關閉；HTTP 通道仍固定空 200／404，不提供自訂回應或跳轉，也不放寬 `job --network none`。模型只提供位元組，不在宿主執行任何程式碼；總量與事件上限沿用既有通道限制。真實模型能否用靜態回應完成多步協議（例如 LDAP bind／search）待授權 run 驗證。
+- **雙環境 profile、啟動護欄與可插拔後端：** 在 release profile 新增可選 `deployment`（預設 `local-docker` 且 `callback.policy: "disabled"`），以 `local-docker` 與 `remote-competition`（`route: "public" | "vpn"`）區分部署環境。啟動器於 OpenCode 啟動前強制檢查：`remote-competition` 須啟用 `--tool-image` 隔離執行環境；若配置標明 `sharedOriginBlocked: true` 或 `teamQuotaEnforced: false` 則拒絕啟動並寫入 `run-prep-rejection.json`。模型側僅見固定薄介面 `callback.create`（`protocol: http|tcp`、`label`，以及 opt-in 的 TCP `responses`）、`callback.poll`（`channel`、`cursor`、`limit ≤ 50`、`wait_ms ≤ 10000`）與 `callback.close`（`channel`），無任何自訂回應或重導向參數。底層依 `callback.backend` 切換：`local-listener`（本地只收不發 HTTP 固定空 200／未知路徑 404 與 TCP 零寫回監聽，萬用位址綁定或遠端模式須顯式填寫非萬用 `advertiseHost`）或 `remote-http-oast`（對接自備 HTTP OAST 端點，寫死封鎖 `oast.pro`／`interact.sh`／`burpcollaborator.net`／`webhook.site` 等第三方公網 OAST；Token 僅經 `tokenEnv` 在宿主解析並進脫敏表，不進模型或證據）。
 - **三條件分離與明確降級：** 參賽者可連目標、賽規允許外部回連、目標具回程路由三者各自獨立。`challenge.list` 與 `callback.poll` 明確呈現 `unconfigured`／`prohibited`／`available` 及 `observationState`（`event_observed`／`return_path_unknown`／`no_events_yet`）；`disabled`／`prohibited` 時拒絕 `callback.create` 而普通 `http.request` 照常運作。
 - **安全上限、工作區落盤與清理：** 限制每會話 4、每題 8、每 run 16 條通道，每通道 50 事件與 512 KiB 總量，單事件 64 KiB 截斷、並發連線 16、單連線 5 秒超時；宿主 secrets 自 `path`／`headers`／`preview`／`work/callbacks/<channel>/<id>.bin`／證據與進度記錄脫敏；事件載體附 `untrusted: true` 與警語，寫入會話 `work/callbacks/` 可經 `workspace.read` 續讀及 `artifact.publish` 固定，但不替代獨立驗證或可信裁判的 `solved` 判定；會話撤銷、Recon 額度收束（只停 `callback.create`，保留 `poll`/`close`）與 `stopAll()`／run 結束關閉通道並寫入 `evidence/callbacks.json`。
 - **尚未驗證項：** 真實遠端公網或 VPN 賽事連通性與回程、真實 `remote-http-oast` 服務對接、產品控制容器獨立 sidecar runner 部署（§5.4）及真實模型使用行為均尚未驗證。
