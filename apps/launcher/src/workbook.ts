@@ -135,8 +135,12 @@ export function workbookView(rows:any[],role:WorkbookRole,host:WorkbookHost) {
 
 /** Coordinator view (team-decision design §6.1): restricted fields, one-line facts, no candidate text, cleaned again at presentation. */
 export const COORDINATOR_MAX_CHARS=8000,COORDINATOR_LINE=120;
-/** Recovery Critic full rows: one-line text/scope cap for facts and refuted entries (reviewing their wording is its job); the Coordinator keeps COORDINATOR_LINE. */
-export const CRITIC_LINE=200;
+/**
+ * Recovery Critic view (role-review design §2.2, r22): its own serialized-length budget, a full-row text/scope cap for facts and refuted
+ * entries equal to the stored workbook text limit (reviewing their wording is its job), and a cap for closed-question lines.
+ * The Coordinator keeps COORDINATOR_MAX_CHARS and COORDINATOR_LINE.
+ */
+export const CRITIC_MAX_CHARS=12000,CRITIC_LINE=300,CRITIC_CLOSED_QUESTION_LINE=200;
 /** Recovery Critic full rows of refutations: at most this many tested premises, each a cleaned statement prefix plus its refs' mechanical kinds. */
 export const TESTED_PREMISES_MAX=4,TESTED_PREMISE_CHARS=80;
 /** Slots whose evidence refs the Coordinator sees next to the text: the support behind a fact, a refuted route or a hypothesis travels with it. */
@@ -165,11 +169,20 @@ const premiseCount=(e:CoordinatorEntry)=>({
 const coordinatorShort=(e:CoordinatorEntry)=>({id:e.id,role:e.role,...(e.status===undefined?{}:{status:e.status}),
   ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),
   ...((e.slot==='hypotheses'||e.slot==='candidate')&&e.evidence_refs!==undefined?{evidence_refs:e.evidence_refs}:{}),...premiseCount(e)});
+/**
+ * Recovery Critic short row (r22): the Coordinator short row plus an 80-character one-line text prefix marked truncated, and scope_truncated when the
+ * entry had a scope. A candidate never carries text, in full rows, short rows or deltas.
+ */
+const criticShort=(e:CoordinatorEntry)=>({...coordinatorShort(e),
+  ...(e.slot!=='candidate'&&typeof e.text==='string'?{text:clip(e.text.replace(/[\r\n\u2028\u2029]/g,''),SHORT_TEXT_CHARS),truncated:true as const,
+    ...(e.scope!==undefined?{scope_truncated:true as const}:{})}:{})});
 /** Recovery Critic only: the newest closed (dropped or answered) questions of a challenge, so a closing reason stays reviewable after the entry leaves the slot lists. */
 const CLOSED_QUESTIONS_MAX=8;
 interface ClosedQuestion {id:number;sequence:number;status:string;text:string}
-export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:number|null,clean:(text:string)=>string,maxChars=COORDINATOR_MAX_CHARS,role:'coordinator'|'recovery-critic'='coordinator') {
+export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:number|null,clean:(text:string)=>string,maxChars?:number,role:'coordinator'|'recovery-critic'='coordinator') {
   const critic=role==='recovery-critic',line=critic?CRITIC_LINE:COORDINATOR_LINE;
+  // An explicit cap wins; otherwise each role has its own default budget.
+  const cap=maxChars??(critic?CRITIC_MAX_CHARS:COORDINATOR_MAX_CHARS);
   const failed:Record<number,'assembly_failed'>={},truncated:number[]=[],omitted=new Map<number,Omission>(),lost:number[]=[];
   type Row=Pressured&{e:CoordinatorEntry};
   const sections=challenges.map(c=>{
@@ -227,7 +240,7 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
       shown.set(slot,all.map((e,i)=>({e,short:i<full,slot:e.slot,...(e.status===undefined?{}:{status:e.status}),id:e.id,sequence:e.sequence})));
     }
     const updated=Math.max(0,...c.rows.map(r=>Number(r.updated_at??r.created_at??0)));
-    const closedQuestions=closed.sort((a,b)=>a.sequence-b.sequence).slice(-CLOSED_QUESTIONS_MAX).map(({sequence:_q,text,...q})=>({...q,text:clip(text,COORDINATOR_LINE)}));
+    const closedQuestions=closed.sort((a,b)=>a.sequence-b.sequence).slice(-CLOSED_QUESTIONS_MAX).map(({sequence:_q,text,...q})=>({...q,text:clip(text,CRITIC_CLOSED_QUESTION_LINE)}));
     return {id:c.id,updated,shown,host:c.host,collapsed:false,closedQuestions};
   });
   const ids=(short:boolean)=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat()).filter(r=>r.short===short).map(r=>r.id).sort((a,b)=>a-b);
@@ -235,28 +248,28 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
     remaining_min:remainingMin,
     challenges:sections.map(s=>s.collapsed
       ?{challenge:s.id,collapsed:true,active:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.length]))}
-      :{challenge:s.id,...(critic&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,supersedes,tested_premises,...e}=r.e;const counts=premiseCount(r.e);
+      :{challenge:s.id,...(critic&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return critic?criticShort(r.e):coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,supersedes,tested_premises,...e}=r.e;const counts=premiseCount(r.e);
         // Coordinator: counts only (plus has_test boolean). Recovery Critic: scope, ref_kinds, hypothesis test, counts, the text of assumed premises, the
         // entry it superseded (supersedes_id, so a revised fact stays visible as a revision) and a short tested-premise summary with ref kinds.
         if(!critic)return {...e,...(test!==undefined?{has_test:true as const}:{}),...counts};
         return {...e,...(supersedes!==undefined?{supersedes_id:supersedes}:{}),...(scope!==undefined?{scope}:{}),...(ref_kinds?.length?{ref_kinds}:{}),...(test!==undefined?{test}:{}),...counts,
           ...(premises?.some(p=>p.status==='assumed')?{assumed_premises:premises.filter(p=>p.status==='assumed').map(p=>p.statement)}:{}),...(tested_premises?.length?{tested_premises}:{})};})])),...s.host}),
     coverage:{failed_ids:Object.keys(failed).map(Number).sort((a,b)=>a-b),failed_reasons:failed,truncated_ids:[...truncated].sort((a,b)=>a-b),
-      omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries(omitted),collapsed:sections.filter(s=>s.collapsed).map(s=>s.id),max_chars:maxChars,
+      omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries(omitted),collapsed:sections.filter(s=>s.collapsed).map(s=>s.id),max_chars:cap,
       full_ids:ids(false),short_ids:ids(true),
       ...(lost.length?{capacity_shortfall:true as const,protected_omitted_ids:[...lost].sort((a,b)=>a-b)}:{})},
     guidance:critic
-      ?'Read-only workbook view for Recovery Critic: entries written by Recon/Solver/Coordinator, cleaned and restricted; not tool facts. Short rows carry only id, slot, author role and status; open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. You cannot write workbook entries or call recon.read; inspect active entries and host state directly, and record your judgement with progress.note. Later context blocks carry changes by entry id.'
+      ?'Read-only workbook view for Recovery Critic: entries written by Recon/Solver/Coordinator, cleaned and restricted; not tool facts. Short rows (truncated) carry id, author role, status and at most an 80-character text prefix; candidates never carry text; open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. You cannot write workbook entries or call recon.read; inspect active entries and host state directly, and record your judgement with progress.note. Later context blocks carry changes by entry id.'
       :'Workbook entries written by Recon/Solver/Coordinator, cleaned and restricted for coordination; not tool facts. Short rows carry only id, slot, author role and status; open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. Write or close questions with recon.note (challenge, slot=questions, supersedes). Later context blocks carry changes by entry id: upserted entries (with challenge and slot) replace or add, removed ids leave the view, changed challenge headers (host facts or collapsed state) replace the header, and remaining_min/coverage are repeated only when they change.',
   });
   let result=build();
   const size=()=>JSON.stringify(result).length;
   // Over the cap: compress every open challenge oldest first, then collapse the least recently updated challenges
   // (never the most recent one), then drop short rows of what remains open; never by content.
-  relieve(()=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat()),size,maxChars,
+  relieve(()=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat()),size,cap,
     r=>{r.short=true;result=build();},
     r=>{const s=sections.find(x=>!x.collapsed&&x.shown.get(r.slot)!.includes(r))!;s.shown.set(r.slot,s.shown.get(r.slot)!.filter(x=>x!==r));omitted.set(r.id,'total_cap');result=build();},lost,
-    ()=>{for(const s of [...sections].sort((a,b)=>a.updated-b.updated).slice(0,-1)){if(size()<=maxChars)break;s.collapsed=true;result=build();}});
+    ()=>{for(const s of [...sections].sort((a,b)=>a.updated-b.updated).slice(0,-1)){if(size()<=cap)break;s.collapsed=true;result=build();}});
   const included=sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat().map(r=>r.id)).sort((a,b)=>a-b);
   return {view:result,included_ids:included,short_ids:result.coverage.short_ids,...(lost.length?{capacity_shortfall:true as const}:{}),chars:JSON.stringify(result).length};
 }

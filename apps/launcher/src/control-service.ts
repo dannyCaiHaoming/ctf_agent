@@ -45,6 +45,8 @@ const SUMMARY_GUIDANCE='The step index is not inlined; index_summary gives count
 const PROCESS_CLOSURE_TOOLS=['read','skill','package.read','workspace.list','workspace.read','workspace.search','workspace.view','workspace.diff','workspace.write','job.read','job.cancel','artifact.publish','artifact.read','recon.read','recon.note','experience.read'];
 const PROCESS_ARTIFACT_THRESHOLD=16*1024;
 const FILE_LAUNDERING_WARNING='tested premises cite only file-sourced artifacts; publish execution output directly via artifact.publish(source="job"|"http") rather than copying output into work/';
+/** Role-review design §3.6 (r22): non-blocking; a refutation without its tested scope invites later over-generalization. */
+const MISSING_REFUTATION_SCOPE_WARNING='refuted entry omits scope; state the exact tested scope, layer, or filter criteria so later reviews do not over-generalize';
 const CHALLENGE_ROLES: readonly Role[] = ['recon', 'domain-solver', 'engineer', 'verifier'];
 const isRole = (value: unknown): value is Role => typeof value === 'string' && (ROLES as readonly string[]).includes(value);
 
@@ -118,6 +120,8 @@ export interface RunBudget {
   solverStagnationThreshold?: number;
   /** Role-review design §3.2 (M5): remaining binding time (ms) at or below which a running domain-solver switches to closure. Positive safe integer; absent means OFF. */
   solverClosureReserveMs?: number;
+  /** Role-review design §3.2 (M5): admitted model calls within one domain-solver execution after which it switches to closure. Safe integer >= 1; absent means OFF. */
+  solverClosureAfterModelCalls?: number;
 }
 
 export interface Binding {
@@ -336,9 +340,10 @@ export class ControlService {
     } = options.budget;
     if (!Number.isSafeInteger(refusals) || refusals < 0) throw new Error('invalid target unreachable refusals');
     if (!Number.isSafeInteger(spanMs) || spanMs <= 0) throw new Error('invalid target unreachable span');
-    const { solverStagnationThreshold: stagnation, solverClosureReserveMs: reserve } = options.budget;
+    const { solverStagnationThreshold: stagnation, solverClosureReserveMs: reserve, solverClosureAfterModelCalls: afterCalls } = options.budget;
     if (stagnation !== undefined && (!Number.isSafeInteger(stagnation) || stagnation < 2)) throw new Error('invalid solver stagnation threshold');
     if (reserve !== undefined && (!Number.isSafeInteger(reserve) || reserve <= 0)) throw new Error('invalid solver closure reserve');
+    if (afterCalls !== undefined && (!Number.isSafeInteger(afterCalls) || afterCalls < 1)) throw new Error('invalid solver closure model calls');
     this.reachability = new TargetReachability({ refusals, spanMs, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
       onChange: change => this.recordTargetUnreachable(change) });
     this.deployment = effectiveDeployment(options.deployment);
@@ -641,10 +646,74 @@ export class ControlService {
     return {provenance:{refKinds:this.challengeRefKinds(run,challenge),refSeq,entrySeq,lastCriticSeq},unreviewedRefutations};
   }
   /**
+   * Role-review design §3.6 (r21): a domain-solver assign is a decision point. When the challenge already has active workbook entries and no
+   * working-role projection of it has carried a skill_references block, the assign reply lists installed reference files for the Coordinator to name.
+   */
+  private skillRefsUndelivered(role:Role,challenge:string):boolean {
+    const settings=this.contextSettings(),store=this.options.experienceStore;
+    if(role!=='domain-solver'||!settings.methodIndex||!settings.skillReferences||!store||!settings.workbook)return false;
+    if(!activeEntries(store.allRecords(this.options.runId??'run',challenge)).length)return false;
+    return !this.audit.some(a=>{
+      const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
+      return a.allow&&a.op==='context.presented'&&d?.challenge===challenge&&!!d.skill_references;
+    });
+  }
+  private async undeliveredSkillRefs():Promise<{undelivered_skill_refs?:string[]}> {
+    const installed=await this.getInstalledSkills().catch(()=>[] as InstalledSkill[]);
+    const refs=installed.flatMap(s=>s.references.map(r=>s.referenceNotes[r]?`${r} — ${s.referenceNotes[r]}`:r));
+    return refs.length?{undelivered_skill_refs:refs}:{};
+  }
+  /**
+   * Role-review design §3.6 (M1/M3): non-blocking reminders on a Coordinator progress.note; the note itself is always accepted.
+   * stop_and_report without skip_review_reason: unreviewed refutations, open hypotheses, open questions or post-Critic entries (target not currently
+   * unreachable), or proposed candidates.
+   * redirect with required_checks: no Coordinator `questions` entry for that challenge since the latest applicable Critic note.
+   */
+  private coordinatorNoteWarnings(binding:Binding,note:ReturnType<typeof validateProgressNote>):string[] {
+    const store=this.options.experienceStore;
+    if(binding.role!=='coordinator'||!store||!this.contextSettings().workbook)return [];
+    const run=this.options.runId??'run',warnings:string[]=[];
+    if(note.route==='stop_and_report'&&note.skip_review_reason===undefined) {
+      const reachability=this.reachability.snapshot();
+      for(const ch of note.challenge!==undefined?[note.challenge]:(this.options.challenges??[]).map(c=>c.id)) {
+        const rows=store.allRecords(run,ch);
+        if(!reachability[ch]?.active) {
+          const {provenance,unreviewedRefutations}=this.auditProvenance(run,ch,rows);
+          if(unreviewedRefutations.length)warnings.push(`${ch}: unreviewed_refutations [${unreviewedRefutations.join(',')}] — dispatch recovery-critic first, or set skip_review_reason`);
+          // r21: open hypotheses and working-role progress written after the latest applicable Critic note.
+          const open=activeEntries(rows).filter(e=>e.slot==='hypotheses'&&(e.status??'open')==='open').map(e=>e.id);
+          if(open.length)warnings.push(`${ch}: open hypotheses [${open.join(',')}] — test and close them first, or set skip_review_reason`);
+          // r22: open questions of any author; only answering or dropping them (supersedes) clears this, a Critic review does not.
+          const openQuestions=activeEntries(rows).filter(e=>e.slot==='questions'&&(e.status??'open')==='open').map(e=>e.id);
+          if(openQuestions.length)warnings.push(`${ch}: open questions [${openQuestions.join(',')}] — answer or drop them first, or set skip_review_reason`);
+          const lastCritic=provenance.lastCriticSeq;
+          if(lastCritic!=null) {
+            const postCritic=activeEntries(rows).filter(e=>(e.slot==='facts'||e.slot==='hypotheses')&&(e.role==='domain-solver'||e.role==='recon')&&(provenance.entrySeq.get(e.id)??0)>lastCritic).map(e=>e.id);
+            if(postCritic.length)warnings.push(`${ch}: workbook entries after the latest Critic review [${postCritic.join(',')}] — dispatch recovery-critic to review them before stopping, or set skip_review_reason`);
+          }
+        }
+        const proposed=activeEntries(rows).filter(e=>e.slot==='candidate'&&(e.status??'proposed')==='proposed').map(e=>e.id);
+        if(proposed.length)warnings.push(`${ch}: proposed candidates [${proposed.join(',')}] — dispatch engineer, have domain-solver withdraw them, or set skip_review_reason`);
+      }
+    }
+    if(note.route==='redirect'&&note.challenge!==undefined&&(note.required_checks?.length??0)>0) {
+      let criticSeq=0;
+      for(const a of this.audit) {
+        if(!a.allow||a.op!=='progress.note'||a.role!=='recovery-critic')continue;
+        const d=(a.detail&&typeof a.detail==='object'?a.detail:{}) as Record<string,unknown>;
+        if(criticReviewApplies({seq:a.seq,...(typeof d.challenge==='string'?{challenge:d.challenge}:{})},note.challenge))criticSeq=a.seq;
+      }
+      const carded=this.audit.some(a=>a.seq>criticSeq&&a.allow&&a.op==='workbook.entry'&&a.role==='coordinator'
+        &&(a.detail as Record<string,unknown>|undefined)?.challenge===note.challenge&&(a.detail as Record<string,unknown>|undefined)?.slot==='questions');
+      if(!carded)warnings.push(`${note.challenge}: write each required_check as ctf_recon_note({ challenge, slot: "questions", text }) and dispatch citing those ids`);
+    }
+    return warnings;
+  }
+  /**
    * Mechanical audit of a successful workbook write (unverified-premise design §2, candidate B): slot, id, sequence, status, supersedes, premise counts and a
    * cleaned reason of at most one Coordinator line. Handoffs and decisions without a slot are not workbook entries; refused writes are already audited as denied tool calls.
    */
-  private recordWorkbookEntry(sessionID:string,store:ExperienceStore,challenge:string,args:unknown,note:{id:number;sequence:number}):{launderingWarning:boolean}|undefined {
+  private recordWorkbookEntry(sessionID:string,store:ExperienceStore,challenge:string,args:unknown,note:{id:number;sequence:number}):{warnings:string[]}|undefined {
     const a=args as Record<string,unknown>|null;
     if(!a||typeof a!=='object'||typeof a.slot!=='string'||!(WORKBOOK_SLOTS as readonly string[]).includes(a.slot))return undefined;
     const entry=checkWorkbookEntry({...a,kind:a.kind??'decision'} as Parameters<typeof checkWorkbookEntry>[0]);
@@ -662,8 +731,11 @@ export class ControlService {
       ...(evidence_kinds?{evidence_kinds}:{}),...(has_test?{has_test}:{}),text});
     this.resetSolverStreak(sessionID);
     // Role-compression design §3.4: non-blocking; artifact.publish stays the only content-evidence contract.
-    const refutation=entry.slot==='refuted'||(entry.slot==='hypotheses'&&entry.status==='refuted');
-    return {launderingWarning:refutation&&(tested_non_exec??0)>0};
+    // r22: a refutation (a refuted entry, or a hypothesis marked refuted, including one written through supersedes) without a non-blank scope of its own.
+    const refutation=entry.slot==='refuted'||(entry.slot==='hypotheses'&&entry.status==='refuted'),warnings:string[]=[];
+    if(refutation&&(tested_non_exec??0)>0)warnings.push(FILE_LAUNDERING_WARNING);
+    if(refutation&&(typeof a.scope!=='string'||!a.scope.trim()))warnings.push(MISSING_REFUTATION_SCOPE_WARNING);
+    return {warnings};
   }
   private checkExperience(binding:Binding,name:string) {
     if(!this.options.experienceStore)throw new ControlDenied('experience storage unavailable');
@@ -710,7 +782,7 @@ export class ControlService {
         turn_model_calls:turn?(turn.modelCalls??0):null,
         recon:binding.role==='recon'&&this.options.budget.reconMaxModelCalls!==undefined?{admitted_turns:quota?.admittedTurns??0,max_turns:this.options.budget.reconMaxModelCalls,closure_reserve:this.options.budget.reconClosureReserve??null}:null},
       // M5: only when a solver trigger is configured; otherwise the solver keeps the pre-existing closure shape.
-      closure:binding.role==='domain-solver'&&(this.options.budget.solverStagnationThreshold!==undefined||this.options.budget.solverClosureReserveMs!==undefined)?{state:solver?.state??'exploration',reason:solver?.reason??null,stop:null,run_stop:this.stopReason??null}:
+      closure:binding.role==='domain-solver'&&this.solverClosureConfigured()?{state:solver?.state??'exploration',reason:solver?.reason??null,stop:null,run_stop:this.stopReason??null}:
         {state:binding.role==='recon'?quota?.state??'exploration':null,stop:execution?.reconStop?.reason??null,run_stop:this.stopReason??null},
       handoff:{recorded_ids:handoffs,snapshots:this.audit.filter(a=>a.op==='recon.snapshot'&&a.allow&&handoffs.includes(Number((a.detail as any)?.handoff_id))).map(a=>({handoff_id:(a.detail as any).handoff_id,ref:(a.detail as any).ref}))},
       process_storage:this.processFailures.has(challenge)?{state:'paused',...this.processFailures.get(challenge)}:{state:'available'},
@@ -1422,6 +1494,10 @@ export class ControlService {
     }
     const turn = this.turnExecution(binding);
     if (turn) turn.modelCalls = (turn.modelCalls ?? 0) + 1;
+    // M5 model-call trigger: this call is admitted; later new exploration in the same execution is refused.
+    const afterCalls = this.options.budget.solverClosureAfterModelCalls;
+    if (turn && binding.role === 'domain-solver' && afterCalls !== undefined && turn.modelCalls! >= afterCalls)
+      this.enterSolverClosure(binding.sessionID, turn, this.solverClosure(turn), 'turn_model_calls', { trigger: 'turn_model_calls', modelCalls: turn.modelCalls, closureAfterModelCalls: afterCalls });
     this.admitted++;
     const requestMessageIDs = new Set(Array.isArray(body.requestMessageIDs) ? body.requestMessageIDs.filter((id): id is string => typeof id === 'string') : []);
     for (const e of this.executions.values()) if (e.parent === binding.sessionID && e.delivery === 'queued' && requestMessageIDs.has(e.noticeMessageID!)) { e.delivery = 'consumed'; this.record(binding.sessionID, 'task.delivered', true, undefined, {ref: e.ref, messageID: e.noticeMessageID, admitNo: this.admitted}); }
@@ -1478,10 +1554,14 @@ export class ControlService {
     }
   }
 
-  /** The running domain-solver execution of this session, when either M5 trigger is configured. */
+  /** Any M5 domain-solver closure trigger is configured. */
+  private solverClosureConfigured(): boolean {
+    const { solverStagnationThreshold, solverClosureReserveMs, solverClosureAfterModelCalls } = this.options.budget;
+    return solverStagnationThreshold !== undefined || solverClosureReserveMs !== undefined || solverClosureAfterModelCalls !== undefined;
+  }
+  /** The running domain-solver execution of this session, when any M5 trigger is configured. */
   private solverExecution(sessionID: string): Execution | undefined {
-    const { solverStagnationThreshold, solverClosureReserveMs } = this.options.budget;
-    if (solverStagnationThreshold === undefined && solverClosureReserveMs === undefined) return;
+    if (!this.solverClosureConfigured()) return;
     return [...this.executions.values()].find(e => e.childID === sessionID && e.role === 'domain-solver' && e.state === 'running');
   }
   private solverClosure(execution: Execution): SolverClosure {
@@ -1644,7 +1724,7 @@ export class ControlService {
         if(binding.role==='domain-solver'&&!(args&&typeof args==='object'&&typeof (args as any).slot==='string'))throw new ControlDenied('solver notes must be workbook entries with slot');
         // Candidate material comes from solving: only the Solver proposes or withdraws candidate entries (team-decision §6.1).
         if(binding.role!=='domain-solver'&&args&&typeof args==='object'&&(args as any).slot==='candidate')throw new ControlDenied('candidate entries are written by the Domain Solver only');
-        try{const note=store.note(scope,args,ref=>this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===scope.run&&p.source.challenge===scope.challenge)||store.hasRef(ref));if((args as any).kind==='handoff')return {execute:()=>this.freezeHandoff(binding,note,scope)};const written=this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,note as {id:number;sequence:number});return written?.launderingWarning?{...note,warnings:[FILE_LAUNDERING_WARNING]}:note;}
+        try{const note=store.note(scope,args,ref=>this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===scope.run&&p.source.challenge===scope.challenge)||store.hasRef(ref));if((args as any).kind==='handoff')return {execute:()=>this.freezeHandoff(binding,note,scope)};const written=this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,note as {id:number;sequence:number});return written?.warnings.length?{...note,warnings:written.warnings}:note;}
         catch(error){if(error instanceof NoteRefused)throw new ControlDenied(error.message);if((error as {code?:string}).code?.startsWith('ERR_SQLITE'))this.pauseProcess(binding,scope.call);throw error;}
       }
       return {execute:async()=>{
@@ -1669,8 +1749,10 @@ export class ControlService {
       if (note.challenge !== undefined && this.options.challenges?.length && !this.options.challenges.some(c => c.id === note.challenge)) throw new ControlDenied('challenge outside run');
       // Required checks are cleaned before they reach the audit, the digest or progress.md.
       if (note.required_checks) note = { ...note, required_checks: note.required_checks.map(c => redactProgressText(c, this.options.redactions)) };
+      if (note.skip_review_reason !== undefined) note = { ...note, skip_review_reason: redactProgressText(note.skip_review_reason, this.options.redactions) };
       this.record(binding.sessionID, 'progress.note', true, undefined, note);
-      return { source: binding.role, ...note };
+      const warnings = this.coordinatorNoteWarnings(binding, note);
+      return { source: binding.role, ...note, ...(warnings.length ? { warnings } : {}) };
     }
     if (name === 'task.stop') {
       const child = this.checkTaskStop(binding, body.args);
@@ -1694,8 +1776,11 @@ export class ControlService {
         if(version)this.versions.set(binding.sessionID+'/'+role,version);
         this.record(binding.sessionID,'assign',true,undefined,{role,challenge,version});return {challenge,version};
       };
-      if(version)return {execute:async()=>{await this.packages.candidateBytes(this.options.runId??'run',challenge!,version,()=>this.live(binding));return this.serial(commit);}};
-      return commit();
+      if(version)return {execute:async()=>{await this.packages.candidateBytes(this.options.runId??'run',challenge!,version,()=>this.live(binding));
+        const committed=await this.serial(commit);return this.skillRefsUndelivered(role,challenge!)?{...committed,...await this.undeliveredSkillRefs()}:committed;}};
+      const committed=commit();
+      // r21: the committed declaration is unchanged; only the installed-skill read happens outside the queue.
+      return this.skillRefsUndelivered(role,challenge!)?{execute:async()=>({...committed,...await this.undeliveredSkillRefs()})}:committed;
     }
     if(name==='verification.read') {
       if(binding.role!=='coordinator')throw new ControlDenied('tool not permitted');
@@ -2218,6 +2303,8 @@ export class ControlService {
       const declared = this.declarations.get(binding.sessionID)?.get(role);
       if (declared !== undefined && declared !== child.challengeId) throw new ControlDenied('dispatch', 'declared challenge differs from resumed session');
       if (role === 'domain-solver') this.checkSolverSlot(child.challengeId, child.sessionID);
+      if (role === 'domain-solver' && child.challengeId && this.solverPredatesRedirect(child))
+        throw new ControlDenied('dispatch', 'domain-solver session predates latest redirect', 'dispatch a fresh domain-solver without task_id');
       this.declarations.get(binding.sessionID)?.delete(role);
       this.recordDispatchText(child.sessionID, ControlService.dispatchText(args));
       this.record(binding.sessionID, 'dispatch.resume', true, undefined, { role, taskId, challengeId: child.challengeId, declarationConsumed: declared !== undefined });
@@ -2233,6 +2320,25 @@ export class ControlService {
     this.declarations.get(binding.sessionID)?.delete(role);
     this.record(binding.sessionID, 'dispatch.register', true, undefined, { role, callID, challengeId, argsFingerprint: fingerprintJson(args) });
     this.pending.set(binding.sessionID, byRole);
+  }
+
+  /**
+   * Role-review design §3.6 (M2): a domain-solver session created before the latest Coordinator `redirect` for its challenge is not resumed.
+   * Pure audit sequence: legacy redirects without a challenge apply only in single-challenge runs; a child with no creation record is never blocked.
+   */
+  private solverPredatesRedirect(child: Binding): boolean {
+    const single = (this.options.challenges?.length ?? 0) <= 1;
+    let redirectSeq: number | null = null, registerSeq: number | null = null, bindSeq: number | null = null;
+    for (const a of this.audit) {
+      if (!a.allow) continue;
+      const d = (a.detail && typeof a.detail === 'object' ? a.detail : {}) as Record<string, unknown>;
+      if (a.op === 'progress.note' && a.role === 'coordinator' && d.route === 'redirect'
+        && (d.challenge === child.challengeId || (d.challenge === undefined && single))) redirectSeq = a.seq;
+      if (a.op === 'dispatch.register' && child.dispatchCallID !== undefined && d.callID === child.dispatchCallID && registerSeq === null) registerSeq = a.seq;
+      if (a.op === 'bind' && a.sessionID === child.sessionID && bindSeq === null) bindSeq = a.seq;
+    }
+    const createdSeq = registerSeq ?? bindSeq;
+    return redirectSeq !== null && createdSeq !== null && redirectSeq > createdSeq;
   }
 
   /** The only place a synchronous call ends its execution; a terminal or cancelled execution is never revived or overwritten by a late event. */

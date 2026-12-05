@@ -215,10 +215,64 @@ describe('M5: optional domain-solver closure', () => {
     expect(f.signal('X')).toMatchObject({consecutiveSameOutcome: 6});
   });
 
+  it('solverClosureAfterModelCalls N=1: the first model call is admitted, then new exploration is refused while hand-back tools stay usable', async () => {
+    const f = fixture({solverClosureAfterModelCalls: 1});
+    const model = (session: string) => f.service.handle(session, 'model.call', {agent: 'domain-solver'}) as Promise<any>;
+    expect((await f.state('sx')).closure).toEqual({state: 'exploration', reason: null, stop: null, run_stop: null});
+    await f.script('sx', 'a.js', 'synthetic');
+    expect(await model('sx')).toMatchObject({role: 'domain-solver'});
+    expect(f.closures()).toHaveLength(1);
+    expect(f.closures()[0]).toMatchObject({sessionID: 'sx', allow: true, role: 'domain-solver', challengeId: 'X',
+      detail: {challengeId: 'X', execution: 'ex-sx', trigger: 'turn_model_calls', modelCalls: 1, closureAfterModelCalls: 1}});
+    expect((await f.state('sx')).closure).toEqual({state: 'closure', reason: 'turn_model_calls', stop: null, run_stop: null});
+    for (const tool of ['job.run', 'http.request', 'callback.create']) await expect(f.before('sx', tool)).rejects.toThrow('solver closure: exploration disabled');
+    await expect(f.run('sx', 'a.js')).rejects.toThrow('solver closure: exploration disabled');
+    await finishing(f);
+    // Later model calls in the same execution are still admitted and never record a second closure.
+    expect(await model('sx')).toMatchObject({role: 'domain-solver'});
+    expect(f.closures()).toHaveLength(1);
+    // The other challenge's solver has its own execution counter.
+    await f.script('sy', 'a.js', 'synthetic');
+    expect(await f.run('sy', 'a.js')).toMatchObject({state: 'exited'});
+    const digestEvent = f.digest().recent.find((e: any) => e.op === 'solver.closure');
+    expect(digestEvent).toMatchObject({kind: 'budget', summary: 'solver closure: turn_model_calls', facts: {trigger: 'turn_model_calls', modelCalls: 1, closureAfterModelCalls: 1}});
+
+    // A new dispatch/resume (new execution ref) starts in exploration with its own model-call count.
+    (f.service as any).executions.get('ex-sx').state = 'completed';
+    f.solver('sx', 'X', 'ex-sx-2');
+    expect((await f.state('sx')).closure).toEqual({state: 'exploration', reason: null, stop: null, run_stop: null});
+    expect(await f.run('sx', 'a.js')).toMatchObject({state: 'exited'});
+    await model('sx');
+    expect(f.closures()).toHaveLength(2);
+    expect(f.closures()[1]!.detail).toMatchObject({execution: 'ex-sx-2', modelCalls: 1});
+
+    const dir = join(f.root, 'ledger'); mkdirSync(dir);
+    const ledger = new ProgressLedger({directory: dir, runId: 'A', redactions: [SECRET]});
+    await ledger.initialize();
+    for (const record of f.service.audit) ledger.append(record);
+    await ledger.finalize({status: 'completed', model: 'fake/model', budget: {maxModelCalls: 50, maxObservableTokens: 10000}, usage: {availability: 'reported', observableTokens: 0, lowerBound: false}});
+    const closureLines = readFileSync(join(dir, 'progress.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter((e: any) => e.op === 'solver.closure');
+    expect(closureLines).toHaveLength(2);
+    expect(closureLines[0].facts).toMatchObject({trigger: 'turn_model_calls', modelCalls: 1, closureAfterModelCalls: 1});
+  });
+
+  it('solverClosureAfterModelCalls N=2: exploration stays open after the first call and closes at the second', async () => {
+    const f = fixture({solverClosureAfterModelCalls: 2});
+    const model = () => f.service.handle('sx', 'model.call', {agent: 'domain-solver'}) as Promise<any>;
+    await f.script('sx', 'a.js', 'synthetic');
+    await model();
+    expect(f.closures()).toHaveLength(0);
+    expect(await f.run('sx', 'a.js')).toMatchObject({state: 'exited'});
+    await model();
+    expect(f.closures()[0]!.detail).toMatchObject({trigger: 'turn_model_calls', modelCalls: 2, closureAfterModelCalls: 2});
+    await expect(f.before('sx', 'job.run')).rejects.toThrow('solver closure');
+  });
+
   it('rejects invalid thresholds at construction', () => {
     expect(() => fixture({solverStagnationThreshold: 1})).toThrow('invalid solver stagnation threshold');
     expect(() => fixture({solverStagnationThreshold: 2.5})).toThrow('invalid solver stagnation threshold');
     expect(() => fixture({solverClosureReserveMs: 0})).toThrow('invalid solver closure reserve');
+    for (const bad of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) expect(() => fixture({solverClosureAfterModelCalls: bad})).toThrow('invalid solver closure model calls');
   });
 
   it('release profile accepts valid solver closure budget fields and rejects invalid values', async () => {
@@ -240,5 +294,10 @@ describe('M5: optional domain-solver closure', () => {
     expect(ok.budget.solverClosureReserveMs).toBe(120000);
     await expect(loadReleaseProfile(write('bad-stagnation.json', {solverStagnationThreshold: 1}))).rejects.toThrow('invalid budget.solverStagnationThreshold');
     await expect(loadReleaseProfile(write('bad-reserve.json', {solverClosureReserveMs: 0}))).rejects.toThrow('invalid budget.solverClosureReserveMs');
+    const calls = await loadReleaseProfile(write('ok-calls.json', {solverClosureAfterModelCalls: 1}));
+    expect(calls.budget.solverClosureAfterModelCalls).toBe(1);
+    expect((await loadReleaseProfile(write('no-calls.json', {}))).budget.solverClosureAfterModelCalls).toBeUndefined();
+    for (const [i, bad] of [0, -3, 2.5, '4', Number.MAX_SAFE_INTEGER + 1].entries())
+      await expect(loadReleaseProfile(write(`bad-calls-${i}.json`, {solverClosureAfterModelCalls: bad}))).rejects.toThrow('invalid budget.solverClosureAfterModelCalls');
   });
 });

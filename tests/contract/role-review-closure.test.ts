@@ -14,14 +14,14 @@ const RUN_SECRET = 'synthetic-run-redaction-9876543210';
 const OPEN_QUESTION = {slot: 'questions', text: 'synthetic question that would settle the assumption'};
 const ROLES: Record<string, [string, string]> = {recon: ['recon', 'X'], 'solver-a': ['domain-solver', 'X'], 'recon-y': ['recon', 'Y'], 'solver-y': ['domain-solver', 'Y']};
 
-function fixture() {
+function fixture(extra: Record<string, unknown> = {}, xTarget: unknown = null) {
   const root = mkdtempSync(join(tmpdir(), 'role-review-')), materials = join(root, 'workspace/X/materials');
   mkdirSync(materials, {recursive: true});
   const store = new ExperienceStore(join(root, 'experience.sqlite'), [SECRET]);
   const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
   const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000 + 30000,
     budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3}, redactions: [RUN_SECRET],
-    challenges: [{id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: materials}, {id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: materials}]});
+    challenges: [{id: 'X', title: null, target: xTarget as never, reachability: null, materials: [], materialsDir: materials}, {id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: materials}], ...extra});
   service.bindRoot('root');
   for (const [id, [role, challenge]] of Object.entries(ROLES)) {
     service.bindings.set(id, {sessionID: id, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: challenge});
@@ -120,13 +120,15 @@ describe('C1: Critic review binds (challenge, reviewed_ids)', () => {
 });
 
 describe('C2: Critic structured view', () => {
-  it('Critic full rows carry supersedes_id, tested_premises (ref_kinds, cleaned twice) and 200-char lines; the Coordinator view carries none of them', async () => {
+  it('Critic full rows carry supersedes_id, tested_premises (ref_kinds, cleaned twice) and 300-char lines; the Coordinator view carries none of them', async () => {
     const {service, note, publishFile, store} = fixture();
     await note('recon', OPEN_QUESTION);
     const ref = await publishFile('recon', 'probe');
     const first = await note('recon', {slot: 'facts', text: 'header rule applies to every path'});
     const narrowed = await note('recon', {slot: 'facts', text: 'header rule applies to the documented path only', supersedes: first.id});
     const long = await note('recon', {slot: 'facts', text: `long fact `.padEnd(260, 'f')});
+    // Redaction inflation: a stored text within 300 code units that grows past 300 code points once cleaned (6 -> 15 per synthetic flag).
+    const inflated = await note('recon', {slot: 'facts', text: 'flag{} '.repeat(42)});
     const tested = await note('solver-a', {slot: 'refuted', text: 'route excluded on a tested premise', evidence_refs: [ref], premises: [
       {statement: `probe saw ${RUN_SECRET} only`, status: 'tested', refs: [ref]},
       {statement: 'store-level secret ' + SECRET, status: 'tested', refs: [ref]},
@@ -136,9 +138,15 @@ describe('C2: Critic structured view', () => {
     const kx = section(k, 'X');
     expect(kx.slots.facts.find((e: any) => e.id === narrowed.id).supersedes_id).toBe(first.id);
     expect(kx.slots.facts.find((e: any) => e.id === long.id)).not.toHaveProperty('supersedes_id');
+    // r22: a 260-char fact is within the 300-char Critic line, kept whole and not reported truncated.
     const longText = kx.slots.facts.find((e: any) => e.id === long.id).text as string;
-    expect(Array.from(longText).length).toBe(200);
-    expect(longText.endsWith('…')).toBe(true);
+    expect(longText).toBe(`long fact `.padEnd(260, 'f'));
+    expect(k.workbook.coverage.truncated_ids).not.toContain(long.id);
+    const inflatedText = kx.slots.facts.find((e: any) => e.id === inflated.id).text as string;
+    expect(Array.from(inflatedText).length).toBe(300);
+    expect(inflatedText.endsWith('…')).toBe(true);
+    expect(inflatedText).toContain('<redacted-flag>');
+    expect(k.workbook.coverage.truncated_ids).toContain(inflated.id);
     const row = kx.slots.refuted.find((e: any) => e.id === tested.id);
     expect(row.tested_premises).toHaveLength(2);
     for (const p of row.tested_premises) {
@@ -156,24 +164,27 @@ describe('C2: Critic structured view', () => {
     const text = JSON.stringify(c);
     for (const field of ['supersedes_id', 'tested_premises', 'assumed_premises']) expect(text).not.toContain(field);
     expect(Array.from(cx.slots.facts.find((e: any) => e.id === long.id).text as string).length).toBe(120);
+    expect(c.workbook.coverage.truncated_ids).toEqual(expect.arrayContaining([long.id, inflated.id]));
     expect(cx.slots.refuted.find((e: any) => e.id === tested.id)).toMatchObject({premises_count: 3, assumed_count: 1});
     await service.stopAll('test');
     store.close();
   });
 
-  it('truncation at the 200/120-char boundaries never splits a 4-byte character into a lone surrogate', async () => {
+  it('truncation at the 300/200/120-char boundaries never splits a 4-byte character into a lone surrogate', async () => {
     const {service, note, store} = fixture();
-    // Emoji at code points 118 and 197: the old code-unit slices would have cut each one in half.
-    const wide = 'a'.repeat(118) + '\u{1F600}' + 'a'.repeat(78) + '\u{1F600}' + 'a'.repeat(100);
+    // Emoji at code points 118, 198 and 298 of the cleaned text (the last one reached through redaction inflation, since a stored text holds
+    // at most 300 code units): the old code-unit slices would have cut each one in half.
+    const wide = 'a'.repeat(118) + '\u{1F600}' + 'a'.repeat(79) + '\u{1F600}' + 'flag{} '.repeat(6) + 'aaa' + '\u{1F600}' + 'a'.repeat(20);
+    expect(wide.length).toBeLessThanOrEqual(300);
     const fact = await note('recon', {slot: 'facts', text: wide});
     const q = await note('recon', {slot: 'questions', text: 'closing question'});
     await note('recon', {slot: 'questions', text: wide, status: 'answered', supersedes: q.id});
     const lone = (s: string) => /[\uD800-\uDFFF]/.test(s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''));
-    for (const [session, limit] of [['critic', 200], ['root', 120]] as const) {
+    for (const [session, limit] of [['critic', 300], ['root', 120]] as const) {
       const {payload} = await view(service, session);
       const x = section(payload, 'X'), row = x.slots.facts.find((e: any) => e.id === fact.id);
-      // Closed questions always use the 120-char Coordinator line.
-      const texts: Array<[string, number]> = [[row.text, limit], ...(session === 'critic' ? [[x.closed_questions[0].text, 120] as [string, number]] : [])];
+      // Closed questions (Critic only) use their own 200-char line.
+      const texts: Array<[string, number]> = [[row.text, limit], ...(session === 'critic' ? [[x.closed_questions[0].text, 200] as [string, number]] : [])];
       for (const [t, max] of texts) {
         expect(Array.from(t).length).toBe(max);
         expect(t.endsWith('…')).toBe(true);
@@ -185,7 +196,7 @@ describe('C2: Critic structured view', () => {
     store.close();
   });
 
-  it('8K worst case: dense facts/refutations with tested premises, supersedes, scopes, tests, protected entries and closures on two challenges keep both views <= 8000 chars with no capacity_shortfall', async () => {
+  it('worst case: dense facts/refutations with tested premises, supersedes, scopes, tests, protected entries and closures on two challenges keep the Coordinator view <= 8000 and the Critic view <= 12000 chars with no capacity_shortfall', async () => {
     const {service, note, publishFile, store} = fixture();
     const refX = await publishFile('recon', 'x-static');
     const refY = await publishFile('recon-y', 'y-static');
@@ -208,17 +219,34 @@ describe('C2: Critic structured view', () => {
     const critic = await view(service, 'critic');
     const coord = await view(service, 'root');
     const criticChars = JSON.stringify(critic.payload.workbook).length, coordChars = JSON.stringify(coord.payload.workbook).length;
-    console.log(`[8K worst case] critic workbook chars=${criticChars}, coordinator workbook chars=${coordChars}`);
-    expect(criticChars).toBeLessThanOrEqual(8000);
+    const state = (p: any) => {const c = p.payload.workbook.coverage; return `collapsed=[${c.collapsed}] short=${c.short_ids.length} omitted=${c.omitted_ids.length} truncated=${c.truncated_ids.length}`;};
+    console.log(`[two-challenge worst case] critic workbook chars=${criticChars} (${state(critic)}), coordinator workbook chars=${coordChars} (${state(coord)})`);
+    expect(criticChars).toBeLessThanOrEqual(12000);
     expect(coordChars).toBeLessThanOrEqual(8000);
-    for (const p of [critic, coord]) {
-      expect(p.payload.workbook.coverage.max_chars).toBe(8000);
+    for (const [p, cap] of [[critic, 12000], [coord, 8000]] as const) {
+      expect(p.payload.workbook.coverage.max_chars).toBe(cap);
       expect(p.payload.workbook.coverage).not.toHaveProperty('capacity_shortfall');
       expect(p.payload.workbook.coverage.omitted_ids.length + p.payload.workbook.coverage.short_ids.length).toBeGreaterThan(0);
     }
     const presented = service.audit.filter(r => r.op === 'context.presented').map(r => (r.detail as any).workbook);
     expect(presented).toHaveLength(2);
-    for (const w of presented) { expect(w).not.toHaveProperty('capacity_shortfall'); expect(w.chars).toBeLessThanOrEqual(8000); }
+    for (const [w, cap] of [[presented[0], 12000], [presented[1], 8000]] as const) { expect(w).not.toHaveProperty('capacity_shortfall'); expect(w.chars).toBeLessThanOrEqual(cap); }
+    // Whatever the pressure produced: a collapsed challenge is a header with counts only; Critic short rows of non-candidates carry an
+    // 80-char one-line prefix marked truncated, candidates never carry text; Coordinator short rows carry no text.
+    for (const [p, isCritic] of [[critic, true], [coord, false]] as const) {
+      const w = p.payload.workbook, short = new Set<number>(w.coverage.short_ids);
+      for (const c of w.challenges) {
+        if (c.collapsed) { expect(Object.keys(c).sort()).toEqual(['active', 'challenge', 'collapsed']); expect(w.coverage.collapsed).toContain(c.challenge); continue; }
+        for (const [slot, list] of Object.entries(c.slots) as [string, any[]][]) for (const e of list) {
+          if (slot === 'candidate') { expect(e).not.toHaveProperty('text'); continue; }
+          if (!short.has(e.id)) continue;
+          if (!isCritic) { expect(e).not.toHaveProperty('text'); continue; }
+          expect(e.truncated).toBe(true);
+          expect(Array.from(e.text as string).length).toBeLessThanOrEqual(80);
+          expect(e.text).not.toMatch(/[\r\n\u2028\u2029]/);
+        }
+      }
+    }
     // Protected entries of the most recent challenge survive (never omitted for space).
     const live = [critic, coord].map(p => p.payload.workbook.challenges.find((c: any) => !c.collapsed));
     for (const c of live) {
@@ -333,5 +361,216 @@ describe('P0-A: engineer dispatch requires an active proposed candidate', () => 
     await expect(service.handle('root', 'tool.before', {tool: 'ctf_challenge_assign', callID: 'b1', args: {role: 'engineer', challenge: 'X'}})).rejects.toThrow(REASON);
     await service.stopAll('test');
     store.close();
+  });
+});
+
+// Role-review design (2026-12-04) §3.6 closure: M1/M3 skip_review_reason + non-blocking warnings, M2 redirect resume guard.
+describe('M1/M3: progress.note skip_review_reason and non-blocking Coordinator warnings', () => {
+  const stop = (call: ReturnType<typeof fixture>['call'], args: Record<string, unknown> = {}) =>
+    call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', ...args});
+
+  it('validates skip_review_reason (trimmed, 1..300) and keeps it redacted in the audit and progress.md', async () => {
+    const {root, service, call, store} = fixture();
+    await expect(stop(call, {skip_review_reason: '   '})).rejects.toThrow('denied: invalid skip_review_reason');
+    await expect(stop(call, {skip_review_reason: 'x'.repeat(301)})).rejects.toThrow('denied: invalid skip_review_reason');
+    await expect(stop(call, {skip_review_reason: 42})).rejects.toThrow('denied: invalid skip_review_reason');
+    expect('denied: invalid skip_review_reason'.length).toBeLessThanOrEqual(200);
+    expect((await stop(call, {skip_review_reason: ` ${'y'.repeat(300)} `})).skip_review_reason).toBe('y'.repeat(300));
+    const ok = await stop(call, {challenge: 'X', skip_review_reason: `budget exhausted ${RUN_SECRET}`});
+    expect(ok.skip_review_reason).toContain('budget exhausted');
+    expect(ok.skip_review_reason).not.toContain(RUN_SECRET);
+    expect(JSON.stringify(service.audit)).not.toContain(RUN_SECRET);
+
+    const dir = mkdtempSync(join(root, 'run-'));
+    const ledger = new ProgressLedger({directory: dir, runId: 'A', redactions: [RUN_SECRET]});
+    await ledger.initialize();
+    for (const record of service.audit) ledger.append(record);
+    await ledger.finalize({status: 'completed', model: 'fake/model', budget: {maxModelCalls: 10, maxObservableTokens: 1000},
+      usage: {availability: 'reported', observableTokens: 1, lowerBound: false}});
+    const report = readFileSync(join(dir, 'progress.md'), 'utf8');
+    const decisions = report.slice(report.indexOf('## Coordinator 決策'), report.indexOf('## 能力缺口候選'));
+    expect(decisions).toContain('跳過復核理由：budget exhausted');
+    expect(report).not.toContain(RUN_SECRET);
+    expect(readFileSync(join(dir, 'progress.jsonl'), 'utf8')).not.toContain(RUN_SECRET);
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('stop_and_report with unreviewed refutations, open questions or proposed candidates returns warnings but is still recorded; skip_review_reason silences them', async () => {
+    const {service, call, note, criticNote, store} = fixture();
+    const question = await note('recon', OPEN_QUESTION);
+    const refuted = await note('solver-a', refutation('excluded route on X'));
+    const cand = await note('solver-a', {slot: 'candidate', text: 'synthetic candidate'});
+    const before = service.audit.filter(r => r.op === 'progress.note').length;
+    const warned = await stop(call, {challenge: 'X'});
+    expect(warned.warnings).toHaveLength(3);
+    expect(warned.warnings[0]).toContain(`X: unreviewed_refutations [${refuted.id}]`);
+    expect(warned.warnings[0]).toContain('recovery-critic');
+    expect(warned.warnings[1]).toContain(`X: open questions [${question.id}]`);
+    expect(warned.warnings[2]).toContain(`X: proposed candidates [${cand.id}]`);
+    expect(warned.warnings[2]).toContain('engineer');
+    expect(service.audit.filter(r => r.op === 'progress.note' && r.allow)).toHaveLength(before + 1);
+    expect(service.audit.at(-1)!.detail).not.toHaveProperty('warnings');
+
+    expect(await stop(call, {challenge: 'X', skip_review_reason: 'deadline reached'})).not.toHaveProperty('warnings');
+    // A Critic review clears the refutation warning only; the question warning stays until the question is answered or dropped,
+    // and the candidate warning stays until the candidate is withdrawn.
+    await criticNote({challenge: 'X', reviewed_ids: [refuted.id]});
+    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([expect.stringContaining(`open questions [${question.id}]`), expect.stringContaining('proposed candidates')]);
+    await note('recon', {...OPEN_QUESTION, status: 'answered', supersedes: question.id});
+    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([expect.stringContaining('proposed candidates')]);
+    await note('solver-a', {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: cand.id});
+    expect(await stop(call, {challenge: 'X'})).not.toHaveProperty('warnings');
+    // Other routes and the Critic never get warnings.
+    expect(await call('root', 'progress.note', {stage: 'solve', route: 'continue', summary: 'go on', challenge: 'X'})).not.toHaveProperty('warnings');
+    expect(await criticNote({route: 'stop_and_report', challenge: 'Y'})).not.toHaveProperty('warnings');
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('a note without challenge checks every challenge separately', async () => {
+    const {service, call, note, store} = fixture();
+    const qx = await note('recon', OPEN_QUESTION);
+    const rx = await note('solver-a', refutation('route on X'));
+    const cy = await note('solver-y', {slot: 'candidate', text: 'candidate on Y'});
+    const warned = await stop(call);
+    // X's open question never appears under Y, nor Y's candidate under X.
+    expect(warned.warnings).toEqual([expect.stringContaining(`X: unreviewed_refutations [${rx.id}]`), expect.stringContaining(`X: open questions [${qx.id}]`),
+      expect.stringContaining(`Y: proposed candidates [${cy.id}]`)]);
+    expect((await stop(call, {challenge: 'Y'})).warnings).toEqual([expect.stringContaining(`Y: proposed candidates [${cy.id}]`)]);
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('an active target_unreachable fact suppresses the refutation and open-question warnings for that challenge, not the candidate warning', async () => {
+    let clock = 1_700_000_000_000;
+    const {service, call, note, store} = fixture({budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3, targetUnreachableRefusals: 2, targetUnreachableSpanMs: 1},
+      targetClock: () => clock, targetProbe: async () => ({reachable: false, error: 'ECONNREFUSED'})},
+      {protocol: 'http', url: 'http://127.0.0.1:9', host: '127.0.0.1', port: 9});
+    await note('recon', OPEN_QUESTION);
+    const rx = await note('solver-a', refutation('route on X'));
+    const cand = await note('solver-a', {slot: 'candidate', text: 'synthetic candidate'});
+    expect((await stop(call, {challenge: 'X'})).warnings).toHaveLength(3);
+    const refused = {origin: 'http://127.0.0.1:9', address: '127.0.0.1', port: 9, probeTimeoutMs: 100, source: 'solver-a'};
+    (service as any).reachability.refused('X', refused); clock += 10; (service as any).reachability.refused('X', refused);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(service.targetUnreachableSnapshot().X?.active).toBe(true);
+    const warned = await stop(call, {challenge: 'X'});
+    expect(warned.warnings).toEqual([expect.stringContaining(`X: proposed candidates [${cand.id}]`)]);
+    expect(warned.warnings.join(' ')).not.toContain('unreviewed_refutations');
+    expect(warned.warnings.join(' ')).not.toContain('open questions');
+    // Y has no target fact, so its refutation and open-question checks still run.
+    const qy = await note('recon-y', OPEN_QUESTION), ry = await note('solver-y', refutation('route on Y'));
+    expect((await stop(call)).warnings).toEqual([expect.stringContaining(`X: proposed candidates`), expect.stringContaining(`Y: unreviewed_refutations [${ry.id}]`),
+      expect.stringContaining(`Y: open questions [${qy.id}]`)]);
+    expect(rx.id).toBeLessThan(ry.id);
+    await service.stopAll('test');
+    store.close();
+  });
+
+  it('redirect with required_checks warns until the Coordinator writes a questions entry after the latest applicable Critic note', async () => {
+    const {service, call, criticNote, store} = fixture();
+    const redirect = (args: Record<string, unknown> = {}) => call('root', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'adopt', challenge: 'X', required_checks: ['check the scope'], ...args});
+    await criticNote({challenge: 'X', required_checks: ['check the scope']});
+    const warned = await redirect();
+    expect(warned.warnings).toEqual([expect.stringContaining('ctf_recon_note({ challenge, slot: "questions", text })')]);
+    // Without required_checks, or without a challenge, there is nothing to card.
+    expect(await redirect({required_checks: undefined})).not.toHaveProperty('warnings');
+    expect(await call('root', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'adopt', required_checks: ['x']})).not.toHaveProperty('warnings');
+    // A questions entry on another challenge does not count.
+    await call('root', 'recon.note', {challenge: 'Y', slot: 'questions', text: 'check the scope on Y'});
+    expect((await redirect()).warnings).toHaveLength(1);
+    await call('root', 'recon.note', {challenge: 'X', slot: 'questions', text: 'check the scope'});
+    expect(await redirect()).not.toHaveProperty('warnings');
+    // A newer Critic note for X requires fresh cards; one for Y does not.
+    await criticNote({challenge: 'Y'});
+    expect(await redirect()).not.toHaveProperty('warnings');
+    await criticNote({challenge: 'X'});
+    expect((await redirect()).warnings).toHaveLength(1);
+    await service.stopAll('test');
+    store.close();
+  });
+});
+
+describe('M2: a Coordinator redirect retires older domain-solver sessions', () => {
+  const MESSAGE = 'denied: dispatch: domain-solver session predates latest redirect. dispatch a fresh domain-solver without task_id';
+  async function dispatchFixture(challengeIds: string[] = ['X', 'Y']) {
+    const root = mkdtempSync(join(tmpdir(), 'redirect-resume-'));
+    const store = new ExperienceStore(join(root, 'experience.sqlite'), []);
+    const agents = new Map<string, string>();
+    const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root', agent: agents.get(sessionID)}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
+    const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000,
+      budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3},
+      challenges: challengeIds.map(id => ({id, title: null, target: null, reachability: null, materials: [], materialsDir: join(root, `workspace/${id}/materials`)}))});
+    for (const id of challengeIds) mkdirSync(join(root, `workspace/${id}/materials`), {recursive: true});
+    service.bindRoot('root');
+    service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
+    let n = 0;
+    const exec = (sid: string, tool: string, args: object) => service.handle(sid, 'tool.execute', {tool, args, callID: `c${++n}`, messageID: `m${n}`}) as Promise<any>;
+    const register = async (sid: string, challenge: string) => {
+      agents.set(sid, 'domain-solver');
+      await exec('root', 'challenge.assign', {role: 'domain-solver', challenge});
+      const callID = `t${++n}`;
+      await service.handle('root', 'tool.before', {tool: 'task', callID, args: {subagent_type: 'domain-solver', background: true}});
+      return async () => {
+        await service.handle('root', 'tool.after', {tool: 'task', callID, metadata: {sessionId: sid}, output: 'running'});
+        await service.handle(sid, 'chat.message', {agent: 'domain-solver'});
+      };
+    };
+    const dispatch = async (sid: string, challenge: string) => { await (await register(sid, challenge))(); settle(sid); };
+    const settle = (sid: string) => { for (const e of (service as any).executions.values()) if (e.childID === sid) e.state = 'completed'; };
+    const resume = (sid: string) => service.handle('root', 'tool.before', {tool: 'task', callID: `r${++n}`, args: {subagent_type: 'domain-solver', task_id: sid, background: true}}) as Promise<any>;
+    const decide = (route: string, challenge?: string) => exec('root', 'progress.note', {stage: 'recovery', route, summary: 'synthetic decision', ...(challenge ? {challenge} : {})});
+    const cleanup = async () => { await service.stopAll('test'); store.close(); };
+    return {service, exec, register, dispatch, settle, resume, decide, cleanup};
+  }
+
+  it('multi-challenge: a redirect on X refuses resuming the older X solver only; a fresh solver is unaffected; the message stays under the plugin limit', async () => {
+    const f = await dispatchFixture();
+    await f.dispatch('sx', 'X'); await f.dispatch('sy', 'Y');
+    await f.decide('redirect', 'X');
+    await expect(f.resume('sx')).rejects.toThrow(MESSAGE);
+    expect(MESSAGE.length).toBeLessThanOrEqual(200);
+    expect(await f.resume('sy')).toMatchObject({allowed: true});
+    f.settle('sy');
+    // A legacy redirect without a challenge never crosses challenges in a multi-challenge run.
+    await f.decide('redirect');
+    expect(await f.resume('sy')).toMatchObject({allowed: true});
+    f.settle('sy');
+    // A solver dispatched after the redirect resumes normally.
+    await f.dispatch('sx2', 'X');
+    expect(await f.resume('sx2')).toMatchObject({allowed: true});
+    await f.cleanup();
+  });
+
+  it('single-challenge: a legacy redirect without challenge applies; continue and a lone Critic redirect never lock', async () => {
+    const f = await dispatchFixture(['X']);
+    await f.dispatch('s1', 'X');
+    await f.decide('continue', 'X');
+    expect(await f.resume('s1')).toMatchObject({allowed: true});
+    f.settle('s1');
+    // The Critic's redirect is a recommendation; only the Coordinator adopting it locks.
+    await f.exec('critic', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'critic suggestion', challenge: 'X'});
+    expect(await f.resume('s1')).toMatchObject({allowed: true});
+    f.settle('s1');
+    await f.decide('redirect');
+    await expect(f.resume('s1')).rejects.toThrow(MESSAGE);
+    const denied = f.service.audit.filter(r => r.op === 'tool.before' && !r.allow).at(-1);
+    expect(denied).toBeDefined();
+    await f.cleanup();
+  });
+
+  it('a session registered before the redirect but bound after it is still older and refused', async () => {
+    const f = await dispatchFixture();
+    const bind = await f.register('late', 'X');
+    await f.decide('redirect', 'X');
+    await bind();
+    f.settle('late');
+    await expect(f.resume('late')).rejects.toThrow(MESSAGE);
+    // A bare injected binding with no dispatch.register or bind record is never blocked.
+    f.service.bindings.set('injected', {sessionID: 'injected', role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'X'});
+    (f.service as any).dispatched.set('injected', {parent: 'root', role: 'domain-solver', background: true});
+    expect(await f.resume('injected')).toMatchObject({allowed: true});
+    await f.cleanup();
   });
 });

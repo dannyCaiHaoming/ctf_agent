@@ -38,9 +38,11 @@ interface LedgerNote {
   reviewed_ids?: number[];
   /** At most three short, checkable actions a redirect requires. */
   required_checks?: string[];
+  /** Why a Coordinator stop_and_report skips the pending Critic/Engineer review (redacted before audit); suppresses the non-blocking review warnings. */
+  skip_review_reason?: string;
 }
 
-export const PROGRESS_NOTE_CHALLENGE_MAX = 128, PROGRESS_NOTE_REVIEWED_MAX = 32, PROGRESS_NOTE_CHECKS_MAX = 3, PROGRESS_NOTE_CHECK_CHARS = 160;
+export const PROGRESS_NOTE_CHALLENGE_MAX = 128, PROGRESS_NOTE_REVIEWED_MAX = 32, PROGRESS_NOTE_CHECKS_MAX = 3, PROGRESS_NOTE_CHECK_CHARS = 160, PROGRESS_NOTE_SKIP_REASON_CHARS = 300;
 
 interface FinalSummary {
   rootResult?: import('./root-result.js').RootResult;
@@ -151,7 +153,8 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
       capabilityGap: safeString(object(args.capabilityGap).kind, redactions) ?? null,
       ...(typeof args.challenge === 'string' ? { challenge: shortText(args.challenge, redactions, PROGRESS_NOTE_CHALLENGE_MAX) } : {}),
       ...(Array.isArray(args.reviewed_ids) ? { reviewedIdsCount: args.reviewed_ids.length } : {}),
-      ...(Array.isArray(args.required_checks) ? { requiredChecksCount: args.required_checks.length } : {}) }; break;
+      ...(Array.isArray(args.required_checks) ? { requiredChecksCount: args.required_checks.length } : {}),
+      ...(typeof args.skip_review_reason === 'string' ? { skipReviewReason: true } : {}) }; break;
     default: summary = { argumentNames: Object.keys(args).sort().map(name => shortText(name, redactions, 100)) };
   }
   return { summary, fingerprint: fingerprintJson({ tool, args }) };
@@ -200,7 +203,8 @@ function ledgerNote(detail: Record<string, unknown>, redactions: readonly string
     ...(Object.keys(gap).length ? { capabilityGap: { kind: shortText(gap.kind, redactions, 40), detail: shortText(gap.detail, redactions, 500) } } : {}),
     ...(typeof detail.challenge === 'string' && detail.challenge ? { challenge: shortText(detail.challenge, redactions, PROGRESS_NOTE_CHALLENGE_MAX) } : {}),
     ...(Array.isArray(detail.reviewed_ids) ? { reviewed_ids: [...new Set(detail.reviewed_ids.filter((id): id is number => Number.isSafeInteger(id) && (id as number) > 0))].sort((a, b) => a - b).slice(0, PROGRESS_NOTE_REVIEWED_MAX) } : {}),
-    ...(Array.isArray(detail.required_checks) ? { required_checks: detail.required_checks.filter((c): c is string => typeof c === 'string').slice(0, PROGRESS_NOTE_CHECKS_MAX).map(c => shortText(c, redactions, PROGRESS_NOTE_CHECK_CHARS)) } : {})
+    ...(Array.isArray(detail.required_checks) ? { required_checks: detail.required_checks.filter((c): c is string => typeof c === 'string').slice(0, PROGRESS_NOTE_CHECKS_MAX).map(c => shortText(c, redactions, PROGRESS_NOTE_CHECK_CHARS)) } : {}),
+    ...(typeof detail.skip_review_reason === 'string' && detail.skip_review_reason ? { skip_review_reason: shortText(detail.skip_review_reason, redactions, PROGRESS_NOTE_SKIP_REASON_CHARS) } : {})
   };
 }
 
@@ -241,7 +245,7 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       if (typeof detail.outcomeFingerprint === 'string' && /^[0-9a-f]{1,32}$/.test(detail.outcomeFingerprint)) facts.outcomeFingerprint = detail.outcomeFingerprint;
       return facts;
     }
-    case 'solver.closure': return pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs'], redactions);
+    case 'solver.closure': return pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs', 'modelCalls', 'closureAfterModelCalls'], redactions);
     case 'tool.before': case 'tool.execute': case 'tool.after': return pick(detail, ['tool', 'callID', 'result'], redactions);
     case 'assign': case 'assign.clear': return pick(detail, ['role', 'challenge', 'version', 'cleared'], redactions);
     case 'dispatch.register': case 'dispatch.resume': return pick(detail, ['role', 'callID', 'taskId', 'challengeId', 'version', 'argsFingerprint', 'declarationConsumed'], redactions);
@@ -618,6 +622,9 @@ function noteBinding(note: LedgerNote): string {
 function noteChecks(note: LedgerNote): string {
   return note.required_checks?.length ? `；必查項：${note.required_checks.map((c, i) => `(${i + 1}) ${c}`).join(' ')}` : '';
 }
+function noteSkipReview(note: LedgerNote): string {
+  return note.skip_review_reason ? `；跳過復核理由：${note.skip_review_reason}` : '';
+}
 
 export function renderProgressMarkdown(events: readonly ProgressEvent[], summary: FinalSummary): string {
   const lines: string[] = ['# CTF Agent run progress', '', '> 本檔是去敏的人工入口；完整原始訊息仍在 `evidence/`。事件只表示宿主可定位的事實，Critic 判斷不是 solved 依據。', ''];
@@ -662,7 +669,7 @@ export function renderProgressMarkdown(events: readonly ProgressEvent[], summary
   lines.push('', '## Coordinator 決策', '');
   const decisions = notesOf(events, 'decision');
   if (!decisions.length) lines.push('- 尚無 Coordinator 結構化決策。');
-  else for (const { note } of decisions) lines.push(`- **${note.route}**（${note.stage}）${noteBinding(note)}${note.summary}${note.nextAction ? `；下一步：${note.nextAction}` : ''}${noteChecks(note)}`);
+  else for (const { note } of decisions) lines.push(`- **${note.route}**（${note.stage}）${noteBinding(note)}${note.summary}${note.nextAction ? `；下一步：${note.nextAction}` : ''}${noteChecks(note)}${noteSkipReview(note)}`);
   lines.push('', '## 能力缺口候選', '');
   const gaps = [...critic, ...decisions].flatMap(({ note }) => note.capabilityGap ? [note.capabilityGap] : []);
   if (!gaps.length) lines.push('- 尚無已記錄的能力缺口。');
@@ -712,10 +719,16 @@ export function validateProgressNote(raw: unknown): LedgerNote {
       throw new Error(`progress required_checks must be at most ${PROGRESS_NOTE_CHECKS_MAX} non-empty checks of at most ${PROGRESS_NOTE_CHECK_CHARS} characters`);
     required_checks = (value.required_checks as string[]).map(c => c.trim());
   }
+  let skip_review_reason: string | undefined;
+  if (value.skip_review_reason !== undefined) {
+    if (typeof value.skip_review_reason !== 'string' || !value.skip_review_reason.trim() || value.skip_review_reason.trim().length > PROGRESS_NOTE_SKIP_REASON_CHARS) throw new Error('invalid skip_review_reason');
+    skip_review_reason = value.skip_review_reason.trim();
+  }
   return { stage, route: route as LedgerNote['route'], summary,
     ...(typeof value.blocker === 'string' ? { blocker: value.blocker.trim() } : {}),
     ...(typeof value.repeatedRoute === 'string' ? { repeatedRoute: value.repeatedRoute.trim() } : {}),
     ...(typeof value.nextAction === 'string' ? { nextAction: value.nextAction.trim() } : {}),
     ...(capabilityGap ? { capabilityGap } : {}),
-    ...(challenge !== undefined ? { challenge } : {}), ...(reviewed_ids !== undefined ? { reviewed_ids } : {}), ...(required_checks !== undefined ? { required_checks } : {}) };
+    ...(challenge !== undefined ? { challenge } : {}), ...(reviewed_ids !== undefined ? { reviewed_ids } : {}), ...(required_checks !== undefined ? { required_checks } : {}),
+    ...(skip_review_reason !== undefined ? { skip_review_reason } : {}) };
 }

@@ -34,11 +34,12 @@
 
 ### 2.2 C2：Critic 結構化視野與 `method_index` 補齊
 
-不開放 `workspace` 或任意 `artifact` 讀權，先把工作簿已有結構資訊無損送進 Critic 完整列（仍維持 8,000 字元上限，且 Coordinator 視圖完全不增肥）：
+不開放 `workspace` 或任意 `artifact` 讀權，先把工作簿已有結構資訊無損送進 Critic 完整列（Critic 視圖自 r22 起有獨立的 12,000 字元上限，見下；Coordinator 視圖維持 8,000 字元且完全不增肥）：
 
 - **修訂來源外顯**：`WorkbookEntry`（`workbook.ts`）保留選填 `supersedes?: number`；Critic 完整列在條目存在 `supersedes` 時輸出 `supersedes_id`（特別讓 `facts → facts` 改口可被看見），短列與 Coordinator 視圖省略。
 - **精簡 `tested` 前提摘要**：Critic 完整列對 `refuted`／`hypotheses(status='refuted')` 且含 `status === 'tested'` 前提者，輸出 `tested_premises`（最多 4 筆，每筆 `{ statement, ref_kinds }`，其中 `statement` 經雙重去敏並限 80 字元，`ref_kinds` 為該前提 `refs` 的機械分類）。此項取代[主張升級子設計 §3.3](2026-12-04-design-v1-claim-escalation-and-review-closure.md#33-gap-3tested-前提出處分類與-tested_non_exec_count)原「Critic 不含任何 `tested` 前提文字」之限制；短列與 Coordinator 視圖仍維持僅計數、不含原文。
-- **放寬 Critic 完整列單欄上限**：Critic 完整列的 `facts`/`refuted` `text` 與 `scope` 上限由 120 字元放寬為 `CRITIC_LINE = 200` 字元（Coordinator 維持 120 字元）；`text`、`scope` 與 `closed_questions` 的截斷一律按 Unicode code point 經 `clip()` 計算，不切開 4-byte 字元的代理對；總容量壓縮與保護條目邏輯維持不變，8K 壓力測試須確保仍在 8,000 字元內且零 `capacity_shortfall`。
+- **Critic 視圖容量與單欄上限（r22 修訂）**：`coordinatorView` 的 `maxChars` 未顯式傳入時按角色取預設：Critic `CRITIC_MAX_CHARS = 12000`、Coordinator `COORDINATOR_MAX_CHARS = 8000`；呼叫端顯式數值優先，`coverage.max_chars` 回報實際上限。Critic 完整列的 `facts`/`refuted` `text` 與 `scope` 上限為 `CRITIC_LINE = 300`（等於入庫 `WORKBOOK_TEXT_MAX`；r22 前為 200），`closed_questions` 正文為 `CRITIC_CLOSED_QUESTION_LINE = 200`（原沿用 120）；Coordinator 維持 `COORDINATOR_LINE = 120`。截斷一律按 Unicode code point 經 `clip()` 計算，不切開 4-byte 字元的代理對；入庫後去敏佔位符可使正文超過 300 code points，此時仍截斷並記進 `truncated_ids`。總容量壓縮與保護條目邏輯不變。
+- **Critic 短列（r22）**：Critic 的短列在 Coordinator 短列欄位（`id`、`role`、`status`、`has_test`、`evidence_refs`、前提計數、`tested_non_exec_count`、`pre_critic_refs`）之外，對非 `candidate` 條目附單行化後最多 80 code points 的 `text` 前綴（超長為 79 + `…`）與 `truncated: true`，原有 `scope` 時附 `scope_truncated: true`；`candidate` 在完整列、短列與 delta 中一律無原文。Coordinator 短列仍無 `text`。同 id 由完整列壓為短列時，delta 以 `upserted` 整列取代（舊 `scope`、`tested_premises` 不殘留）；`closed_questions` 屬題目標頭，題目折疊時原展開條目 id 進入 `removed`。
 - **注入 `method_index`**：`control-service.ts` 的 `prepareCoordinatorContext` 同步為 `recovery-critic` 注入既有 `method_index`（與 Coordinator 同口徑），讓 Critic 診斷 `capabilityGap: skill/reference` 時能對照本 run 實際安裝的方法清單。
 
 ### 2.3 C3：跨次審查歷史與禁止條件式預准停止
@@ -95,6 +96,35 @@
 
 這四項只改角色契約與宿主宣告檢查，行為效果待授權真實 run 觀察。
 
+### 3.4 r20 收口：模型呼叫 closure、redirect 後新會話與停止前非阻斷提醒
+
+結論：M5 增加按模型呼叫次數的觸發；M2 的「redirect 後新建 Solver」由宿主強制；M1／M3 的停止前復核改為宿主非阻斷 `warnings` 加可審計的 `skip_review_reason`，仍不阻斷 `stop_and_report`（§4）。
+
+- **`solverClosureAfterModelCalls`（M5 第三觸發）**：`budget` 選填安全整數 `>= 1`，未配置為 OFF；`releaseProfile.ts` 白名單與驗證、`launch.ts` 透傳。`admit()` 在同一 execution 的 `modelCalls` 累加後達到 N 即記 `solver.closure`（`trigger: 'turn_model_calls'`、`modelCalls`、`closureAfterModelCalls`，帳本白名單同步）。第 N 次呼叫本身已獲准入，之後新探索工具以既有 `solver closure` 訊息拒絕，發布、工作簿、讀取與交回照常；新 execution（新派單或續接）重置為 `exploration`。`state.closure` 顯示條件納入此欄位。
+- **redirect 後拒絕續接舊 Solver（M2 宿主化）**：`registerDispatch` 續接 `domain-solver` 時，以審計序號比較該題最新 Coordinator `redirect` note 與子會話建立序號（優先其 `dispatch.register`，無則其 `bind`；皆無不擋）。無 `challenge` 的舊格式 redirect 只在單題 run 適用；Critic 的 `redirect` 只是建議，不鎖。拒絕訊息 `denied: dispatch: domain-solver session predates latest redirect. dispatch a fresh domain-solver without task_id`（111 字元，低於 plugin 200 字元透傳上限）。`continue` 與 redirect 後新建的會話照常續接。
+- **`skip_review_reason` 與非阻斷 `warnings`（M1／M3）**：`progress.note` 選填 `skip_review_reason`（trim 後 1–300 字元，否則 `denied: invalid skip_review_reason`），寫入審計前去敏，`progress.md` 的 Coordinator 決策行呈現「跳過復核理由」。僅 Coordinator 且工作簿啟用時計算 `warnings`，note 永遠照收：
+  - `stop_and_report` 未填理由：指定題（未填 `challenge` 則逐題）的 `target_unreachable` 非 active 時列出 `unreviewed_refutations`；有 `proposed` 候選時列出候選 id。
+  - `redirect` 帶 `challenge` 與 `required_checks`：該題最新適用 Critic note 之後沒有 Coordinator `questions` 條目時，提醒逐條以 `ctf_recon_note` 建卡。
+- **角色對齊**：`coordinator.md` 補 `method_index` 的 `[refs: ...]` 點名、`ctf_recon_note` 建卡、redirect 後新會話、Critic 不與活躍 Solver 並行、停止前 `skip_review_reason`／`warnings` 處置；`domain-solver.md` 補空工作簿首輪先沉澱、多層約束 `scope` 寫明實測位置、批量工具超時改輕量解析；`recovery-critic.md` 補「`ref_kinds` 含 `job` 不足以支持全量約束，單點負向外推全量判過度外推」。
+
+### 3.5 r21 補充：長 RPC 保活、assign 時的 reference 提示與停止前提醒擴充
+
+結論：只補傳輸保活、決策點提示與非阻斷提醒；`context.prepare` 的 `delta` 結構、M2 只綁 Coordinator `redirect`、`proposed` 候選檢查不受 `target_unreachable` 抑制均不變。
+
+- **長 RPC keepalive**：`startControlRpc(handler, {heartbeatIntervalMs})`（預設 30,000 ms，正整數）。只在請求帶 `x-ctf-heartbeat: 1` 時啟用：handler 超過一個間隔未完成即先回 HTTP 200 並每間隔寫 `\n`（JSON 前導空白），結束時以 `{ result }` 或 `{ error }` 收尾；首個間隔內完成維持原 200／403。`finally`、`close`、`aborted` 與 `close()` 都清除計時器，終結後不再寫入。plugin 在有效逾時 `> 60,000` ms 時附此標頭；讀 body 失敗且 `signal`／逾時已中止時回 `denied: control unavailable`，其餘仍是 `denied: control reply`。Node `requestTimeout`／`headersTimeout` 不動。
+- **`challenge.assign` 回傳 `undelivered_skill_refs`**：僅 `role: "domain-solver"`、`methodIndex`、`skillReferences`、`workbook` 皆啟用、該題已有現行工作簿條目，且審計中該題尚無帶 `skill_references` 的 `context.presented` 時，列出已安裝 reference（`名稱 — 用途說明`，無說明只列名稱）。宣告提交仍在佇列內同步完成，只有讀已安裝 Skill 移到佇列外；任一工作角色送達過一次即不再附帶，按題隔離。
+- **停止前提醒擴充（M1／M3）**：`stop_and_report` 未填 `skip_review_reason` 且該題 `target_unreachable` 非 active 時，另列 open `hypotheses` id，以及該題最新適用 Critic note 之後由 `recon`／`domain-solver` 寫入的現行 `facts`／`hypotheses` id；仍不拒收 note。
+- **角色對齊**：`coordinator.md` 的 `## 分派` 核對 `undelivered_skill_refs` 並於 `task`（含續接）點名 reference 檔名，採納 redirect 時先記 `route="redirect"` note 再建卡並新建 Solver；`domain-solver.md` 補「單一元素／位置被拒不排除整類路線、定期最小目標端驗證」；`recovery-critic.md` 補對應的 `redirect` 判斷。
+
+### 3.6 r22 補充：Critic 視圖放寬與兩條非阻斷提醒
+
+結論：只放寬 Critic 視圖投影、補兩條非阻斷 `warnings` 與一條通用判斷原則；`stop_and_report` 仍不被拒，`undelivered_skill_refs`、`coordinator.md` 與 Skill 參考檔不變。
+
+- **Critic 視圖放寬**：見 §2.2（`CRITIC_MAX_CHARS = 12000`、`CRITIC_LINE = 300`、`CRITIC_CLOSED_QUESTION_LINE = 200`、短列 80 字元前綴與候選無原文）。動機是 Critic 原 200 字元單欄與 8,000 字元總量會截斷否定條目的範圍說明；投影截斷與後續停止決策之間的關係屬投影觀察，歸因待真實 run 驗證。
+- **`refuted` 缺 `scope` 提醒**：`recordWorkbookEntry` 回傳 `{ warnings }`。否定條目（`refuted`，或 `hypotheses` 的 `status: "refuted"`，含經 `supersedes` 寫入者）自身無非空白 `scope` 時，`recon.note` 回覆附 `MISSING_REFUTATION_SCOPE_WARNING`；與既有 `FILE_LAUNDERING_WARNING` 並存時後者在前。新列不繼承被取代列的 `scope`；無提醒時回覆不帶 `warnings` 鍵。非字串或超長 `scope` 仍由入庫檢查拒絕。
+- **`stop_and_report` open `questions` 提醒**：未填 `skip_review_reason` 且該題 `target_unreachable` 非 active 時，另列任一作者的 open `questions` id（`status` 缺省視為 open）；只有以 `supersedes` 改為 `answered`／`dropped` 才消除，Critic 審查不關閉問題。`proposed` 候選提醒不受 `target_unreachable` 抑制；Critic 後新條目提醒仍只掃 `recon`／`domain-solver` 的 `facts`／`hypotheses`。
+- **角色對齊**：`domain-solver.md` 的 `## 判別實驗優先` 補「區分驗證器實測條件與推論附加前提；本地動態測試超時或缺少可核對輸出時以獨立副作用觀測區分阻塞與已觸發，未區分前記為未確定」，`## 工作簿` 補 `refuted` 填 `scope` 與 `warnings` 的處置（已寫入，補齊或記錄缺口，不重送）；`recovery-critic.md` 的 `## 判斷方法` 補對應審計原則，`required_checks` 只納入有證據支撐的篩選條件。
+
 ## 4. 不做的事與待決候選
 
 - **不做**：不新增自由文字關鍵字解析；不因 `unreviewed_refutations` 或 `stagnation` 在宿主強行阻斷 `stop_and_report`；不給 Critic／Coordinator 新增網路、job 或工作區寫入權限；不刪除 `strategy` 角色定義檔（避免破壞既有 9 角色權限測試）；不引入任何題目專屬規則或滲透利用指引。
@@ -109,4 +139,8 @@
   - `npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**63 檔／1,032 項通過，0 失敗**），含新增 `tests/contract/role-review-closure.test.ts`（7 項，含多題 `criticHistory` 互不擠出與 4-byte 字元截斷邊界）與 `tests/contract/solver-stagnation-closure.test.ts`（8 項，含 `loadReleaseProfile` 欄位驗證）。
   - **8K 最壞壓力實測**：雙題滿載下 Critic 視圖 **7,956 字元**、Coordinator 視圖 **7,619 字元**，均 ≤ 8,000 字元且零 `capacity_shortfall`。
   - 既有 `opencode.json` 權限與既有 61 份契約測試（除 4 處配合 C2 新契約同步調整的舊斷言）全數維持綠燈。
+- **r20 收口（§3.4）無模型契約驗收（2026-12-05 全部通過）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**64 檔／1,065 項通過，0 失敗**）；`solver-stagnation-closure.test.ts` 增至 10 項（`solverClosureAfterModelCalls` N=1／N=2、新 execution 重置、`progress.jsonl` 欄位、建構與 `loadReleaseProfile` 無效值拒絕），`role-review-closure.test.ts` 增至 17 項（`skip_review_reason` 邊界與去敏、停止前／redirect 建卡 `warnings` 與 `target_unreachable` 抑制、多題逐題提示、redirect 後續接拒絕的單題／多題隔離、先登記後 redirect 再綁定、`continue` 與 Critic 單獨 redirect 不鎖）。
+- **r21 補充（§3.5）無模型契約驗收（2026-12-05）**：新增 `tests/contract/r21-rpc-keepalive-and-decision-hints.test.ts`（15 項：heartbeat 長成功／長拒絕／首間隔內原行為／無標頭 403／plugin 標頭門檻與前導換行解析／plugin 中止回 `control unavailable`／client 中止與 `close()` 無殘留計時器；`undelivered_skill_refs` 空工作簿、非 solver、送達後停止、跨題隔離與設定關閉；open 假設、Critic 後新條目、`skip_review_reason` 與 `target_unreachable` 抑制）。`coordinator.md` 5,280 bytes。
+- **r22 補充（§3.6）無模型契約驗收（2026-12-05）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**66 檔／1,087 項通過，0 失敗**）。新增 `tests/contract/r22-critic-view-and-warnings.test.ts`（7 項：單題槽位上限內零短列、顯式 `maxChars` 優先、Critic 短列前綴／`has_test`／`scope_truncated` 與候選無原文（含 delta）、完整列→短列與 `closed_questions` 標頭變更及題目折疊的 delta 重建、`refuted` 缺 `scope` 提醒（含 `supersedes` 與洗白提醒先後）、open `questions` 提醒（各作者、Critic 審查不消除、`target_unreachable` 與 `skip_review_reason` 抑制、多題隔離））；`role-review-closure`、`workbook`、`role-compression-deterministic`、`r21-rpc-keepalive-and-decision-hints` 的既有斷言按新上限與新提醒遷移，原 fixture 保留。`coordinator.md` 仍為 5,280 bytes。
+  - **r22 壓力實測**（工作簿 JSON 字元數）：雙題滿載 Critic **11,845**（≤ 12,000；X 折疊、短列 35、省略 38、零 `capacity_shortfall`）、Coordinator **7,771**（≤ 8,000；X 折疊、短列 73、省略 0、截斷 96）；單題滿載 Critic **11,834**（未折疊、短列 21、省略 0）、Coordinator **7,842**（短列 7、省略 0）；單題槽位上限內（14 筆 280 字 `facts`、3 筆否定、6 筆 180 字關閉問題）Critic **9,263**，零短列、零截斷。上方 7,956／7,619 為 r22 前 8,000 字元上限下的歷史量測。
 - **待驗證邊界**：上述驗收僅證明宿主機械計算、權限隔離、設定檔接線與角色契約正確；實際解題率、Critic 審查準確度、Coordinator 拆寫問題與 `solver.closure` 的真實行為收益，須待另行授權的真實模型批次驗證。

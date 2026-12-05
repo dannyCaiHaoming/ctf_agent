@@ -905,7 +905,9 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
     const host = {submission: null, packages: [], completions: [], executions: []} as never;
     const critic = coordinatorProjection([{id: 'X', rows, host}], 30, (t: string) => t, undefined, 'recovery-critic');
     const refuted = (critic.view as any).challenges[0].slots.refuted;
-    expect(critic.chars).toBeLessThanOrEqual(8000);
+    // r22: the Critic view has its own 12000-char budget; the Coordinator keeps 8000.
+    expect(critic.chars).toBeLessThanOrEqual(12000);
+    expect((critic.view as any).coverage.max_chars).toBe(12000);
     // Every presented refuted row, full or short, still says how many assumptions stand behind it.
     expect(refuted.length).toBeGreaterThan(0);
     for (const e of refuted) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
@@ -1014,7 +1016,7 @@ describe('refuted hypotheses carry their premises like refuted entries (unverifi
     await service.stopAll('test');
   });
 
-  it('(f) under dense short-row pressure the counts stay and the Critic view stays within 8000 characters', async () => {
+  it('(f) under dense short-row pressure the counts stay; the Critic view stays within 12000 and the Coordinator view within 8000 characters', async () => {
     const {service, note, store} = fixture();
     await note('recon', OPEN_QUESTION);
     const dense = Array.from({length: 4}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []}));
@@ -1022,7 +1024,8 @@ describe('refuted hypotheses carry their premises like refuted entries (unverifi
     for (let i = 0; i < 20; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), premises: dense});
     const rows = store.allRecords('A', 'X');
     const critic = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t, undefined, 'recovery-critic');
-    expect(critic.chars).toBeLessThanOrEqual(8000);
+    expect(critic.chars).toBeLessThanOrEqual(12000);
+    expect((critic.view as any).coverage.max_chars).toBe(12000);
     const hyps = (critic.view as any).challenges[0].slots.hypotheses;
     expect(hyps.length).toBeGreaterThan(0);
     for (const e of hyps) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
@@ -1166,7 +1169,8 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     expect(closed.map((q: any) => q.status)).toEqual(ids.slice(-8).map((_, k) => (k + 2) % 2 ? 'answered' : 'dropped'));
     for (const q of closed) {
       expect(Object.keys(q).sort()).toEqual(['id', 'status', 'text']);
-      expect(Array.from(q.text as string).length).toBeLessThanOrEqual(120);
+      // r22: closed-question lines are capped at 200 code points (CRITIC_CLOSED_QUESTION_LINE).
+      expect(Array.from(q.text as string).length).toBe(200);
       expect(q.text).toContain('<redacted>');
       expect(q.text).not.toContain('SYNTH-TOKEN');
       expect((q.text as string).endsWith('…')).toBe(true);
@@ -1174,7 +1178,7 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     // Closed questions are never slot entries; the open one is.
     expect(challenge(p).slots.questions.map((e: any) => e.id)).toEqual([open.id]);
     expect(p.included_ids).toEqual([open.id]);
-    expect(p.chars).toBeLessThanOrEqual(8000);
+    expect(p.chars).toBeLessThanOrEqual(12000);
     store.close();
   });
 
@@ -1184,6 +1188,11 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     expect(challenge(critic(store))).not.toHaveProperty('closed_questions');
     const [id] = await closeQuestions(note, 1, () => 'short reason');
     expect(challenge(critic(store)).closed_questions).toEqual([{id, status: 'dropped', text: 'short reason'}]);
+    // A closing reason of exactly 200 code points is kept whole; one code point more is cut to 199 plus an ellipsis.
+    const [whole, cut] = await closeQuestions(note, 2, i => i ? 'r'.repeat(201) : 'w'.repeat(200));
+    const byId = new Map(challenge(critic(store)).closed_questions.map((q: any) => [q.id, q.text]));
+    expect(byId.get(whole)).toBe('w'.repeat(200));
+    expect(byId.get(cut)).toBe('r'.repeat(199) + '…');
     store.close();
   });
 
@@ -1196,14 +1205,15 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     store.close();
   });
 
-  it('stays within 8000 characters under 12 closures plus 24 dense refuted entries, with slots and premise counts unchanged in kind', async () => {
+  it('stays within 12000 characters under 12 closures plus 24 dense refuted entries, with slots and premise counts unchanged in kind', async () => {
     const {service, note, store} = fixture();
     await note('recon', OPEN_QUESTION);
     const dense = Array.from({length: 4}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []}));
     for (let i = 0; i < 24; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), premises: dense});
     const ids = await closeQuestions(note, 12, i => `closure ${i} `.padEnd(200, 'c'));
     const p = critic(store);
-    expect(p.chars).toBeLessThanOrEqual(8000);
+    expect(p.chars).toBeLessThanOrEqual(12000);
+    expect(p.view.coverage.max_chars).toBe(12000);
     expect(challenge(p).closed_questions.map((q: any) => q.id)).toEqual(ids.slice(-8));
     expect(p.view.coverage).not.toHaveProperty('capacity_shortfall');
     const slots = challenge(p).slots;
@@ -1319,8 +1329,11 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     const longScope = (SECRET + ' ').repeat(4).slice(0, 160);
     const refScope = 'scan predicate: class filter on static index only';
     const hypScope = 'narrow branch path only';
+    // Redaction inflation (6 -> 15 code points per synthetic flag): a 154-char scope is stored as 352 code points, past CRITIC_LINE (300).
+    const inflatedScope = 'flag{} '.repeat(22);
     const f = await note('recon', {slot: 'facts', text: 'parsed header rule', scope: factScope});
     const fLong = await note('recon', {slot: 'facts', text: 'second header rule', scope: longScope});
+    const fInflated = await note('recon', {slot: 'facts', text: 'third header rule', scope: inflatedScope});
     await note('recon', OPEN_QUESTION);
     const r = await note('solver-a', {slot: 'refuted', text: 'no sink in filtered subset', scope: refScope, premises: ASSUMED});
     const h = await note('solver-a', {slot: 'hypotheses', text: 'alternate tail bypasses check', status: 'open', scope: hypScope});
@@ -1341,7 +1354,12 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(cf.scope).not.toContain(RUN_SECRET);
     const cfLong = kx.slots.facts.find((e: any) => e.id === fLong.id);
     expect(cfLong.scope).not.toContain(SECRET);
-    expect(Array.from(cfLong.scope as string).length).toBeLessThanOrEqual(200);
+    expect(Array.from(cfLong.scope as string).length).toBeLessThanOrEqual(300);
+    const cfInflated = kx.slots.facts.find((e: any) => e.id === fInflated.id).scope as string;
+    expect(Array.from(cfInflated).length).toBe(300);
+    expect(cfInflated.endsWith('…')).toBe(true);
+    expect(cfInflated.startsWith('<redacted-flag> <redacted-flag>')).toBe(true);
+    expect(cfInflated).not.toContain('flag{');
     expect(critic.payload.workbook.coverage.truncated_ids).not.toContain(f.id);
     expect(kx.slots.refuted.find((e: any) => e.id === r.id).scope).toBe(refScope);
     expect(kx.slots.hypotheses.find((e: any) => e.id === h.id).scope).toBe(hypScope);
@@ -1482,7 +1500,7 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     store.close();
   });
 
-  it('8K worst-case pressure with scope, test, provenance, pre_critic_refs, and 12 closures keeps both views <= 8000 chars', async () => {
+  it('worst-case pressure with scope, test, provenance, pre_critic_refs, and 12 closures keeps the Coordinator view <= 8000 and the Critic view <= 12000 chars', async () => {
     const {store, service, note} = fixture();
     withCritic(service);
     await note('recon', OPEN_QUESTION);
@@ -1509,19 +1527,32 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
 
     const critic = await criticView(service, {placement: 'compacting'});
     const coord = await coordinatorView(service, {placement: 'compacting'});
-    expect(critic.projection.text.length).toBeLessThanOrEqual(8200); // payload + envelope header
-    expect(critic.payload.workbook.coverage.max_chars).toBe(8000);
-    expect(JSON.stringify(critic.payload.workbook).length).toBeLessThanOrEqual(8000);
-    expect(JSON.stringify(coord.payload.workbook).length).toBeLessThanOrEqual(8000);
+    expect(critic.projection.text.length).toBeLessThanOrEqual(12200); // payload + envelope header
+    expect(critic.payload.workbook.coverage.max_chars).toBe(12000);
+    expect(coord.payload.workbook.coverage.max_chars).toBe(8000);
+    const criticChars = JSON.stringify(critic.payload.workbook).length, coordChars = JSON.stringify(coord.payload.workbook).length;
+    const state = (w: any) => `collapsed=[${w.coverage.collapsed}] short=${w.coverage.short_ids.length} omitted=${w.coverage.omitted_ids.length} truncated=${w.coverage.truncated_ids.length}`;
+    console.log(`[single-challenge worst case] critic workbook chars=${criticChars} (${state(critic.payload.workbook)}), coordinator workbook chars=${coordChars} (${state(coord.payload.workbook)})`);
+    expect(criticChars).toBeLessThanOrEqual(12000);
+    expect(coordChars).toBeLessThanOrEqual(8000);
     expect(critic.payload.workbook.coverage).not.toHaveProperty('capacity_shortfall');
     expect(coord.payload.workbook.coverage).not.toHaveProperty('capacity_shortfall');
 
     const kx = section(critic.payload, 'X');
     expect(kx.unreviewed_refutations).toHaveLength(16);
     expect(kx.slots.hypotheses[0]).toMatchObject({test: expect.any(String)});
-    for (const e of kx.slots.refuted) {
-      expect(e).toMatchObject({premises_count: 4, assumed_count: 3, tested_non_exec_count: 1, pre_critic_refs: 1});
-      if (!('text' in e)) expect(e).not.toHaveProperty('scope');
+    for (const e of kx.slots.refuted) expect(e).toMatchObject({premises_count: 4, assumed_count: 3, tested_non_exec_count: 1, pre_critic_refs: 1});
+    // r22: Critic short rows (named by coverage.short_ids) keep an 80-code-point one-line prefix marked truncated and flag a dropped scope;
+    // a candidate short row never carries text, and a hypothesis short row keeps has_test.
+    const criticShort = new Set<number>(critic.payload.workbook.coverage.short_ids);
+    expect(criticShort.size).toBeGreaterThan(0);
+    for (const [slot, list] of Object.entries(kx.slots) as [string, any[]][]) for (const e of list) {
+      if (!criticShort.has(e.id)) continue;
+      expect(e).not.toHaveProperty('scope');
+      if (slot === 'candidate') { expect(e).not.toHaveProperty('text'); continue; }
+      expect(e.truncated).toBe(true);
+      expect(Array.from(e.text as string).length).toBeLessThanOrEqual(80);
+      if (slot === 'refuted') expect(e.scope_truncated).toBe(true);
     }
     const cx = section(coord.payload, 'X');
     expect(cx.slots.hypotheses[0]).toMatchObject({has_test: true});

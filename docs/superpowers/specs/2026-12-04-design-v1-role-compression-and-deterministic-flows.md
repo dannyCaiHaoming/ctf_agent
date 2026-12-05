@@ -72,7 +72,7 @@ r6–r18 顯示大量流程異常源自兩類重複設計：一是過多能力�
 
 ## 4. 提示詞瘦身與必留不變式
 
-停用 4 個冗餘角色並移除已由宿主強制或雙軌 `recon` 遺留的重複說明後，目標將 `product/` 總體積由 52,279 bytes 壓至約 24 KB 以下，其中 `coordinator.md` 由 15,211 bytes 壓至 ≤ 5,000 bytes（此為磁碟檔案大小；單次模型呼叫的實際 token 節省待真實 run 量測）。停用的 4 份角色檔（`intake.md`、`recon.md`、`reference.md`、`strategy.md`）保留合法 frontmatter 與單行停用說明，以相容靜態檔案掃描與歷史手動腳本。
+停用 4 個冗餘角色並移除已由宿主強制或雙軌 `recon` 遺留的重複說明後，目標將 `product/` 總體積由 52,279 bytes 壓至約 24 KB 以下，其中 `coordinator.md` 由 15,211 bytes 壓至 ≤ 5,000 bytes（此為磁碟檔案大小；單次模型呼叫的實際 token 節省待真實 run 量測）。r20 收口後上限放寬為 `coordinator.md` ≤ 5,600 bytes：新增的五條宿主契約（`method_index` 點名 reference 檔、`ctf_recon_note` 建卡、`redirect` 後新會話、Critic 不與活躍 Solver 並行、`skip_review_reason`／`warnings`）在合併重疊舊句後仍需約 120 bytes，見[角色復核閉環 §3.4](2026-12-04-design-v1-role-review-and-coordination-closure.md#34-r20-收口模型呼叫-closureredirect-後新會話與停止前非阻斷提醒)。停用的 4 份角色檔（`intake.md`、`recon.md`、`reference.md`、`strategy.md`）保留合法 frontmatter 與單行停用說明，以相容靜態檔案掃描與歷史手動腳本。
 
 瘦身過程中以下 6 項核心不變式**不可刪減或改弱**：
 
@@ -101,4 +101,5 @@ r6–r18 顯示大量流程異常源自兩類重複設計：一是過多能力�
 - **型別檢查、建置與確定性測試**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**64 檔／1,055 項通過，0 失敗**），含新建 `tests/contract/role-compression-deterministic.test.ts`（18 項）與對齊遷移後的 `opencode-config`、`launch-evidence`、`dual-mode-callback`、`role-review-closure`、`index-summary`。
 - **固定基線保留**：`d-candidate-package`（15）、`d-verification-result`（24）、`d-trusted-completion`（65）、`progress-ledger`（30）與 `g-team-integration`（5）原封不動通過。
 - **提示詞體積實測（磁碟位元組）**：`product/AGENTS.md` + 9 份角色檔合計由 **52,279 bytes → 24,189 bytes（-53.7%）**，其中 `coordinator.md` **15,211 → 4,981 bytes（-67.3%）**，`product/AGENTS.md` **8,682 → 5,433 bytes**，`domain-solver.md` **6,684 → 3,846 bytes**，`engineer.md` **2,694 → 1,629 bytes**，`verifier.md` **5,182 → 3,863 bytes**，`recovery-critic.md` **5,972 → 3,706 bytes**，4 份停用角色檔合計 **7,854 → 731 bytes**；不含題目特徵與密鑰。
+- **r20 收口後體積**：`coordinator.md` **5,103 bytes**、`domain-solver.md` **4,288 bytes**、`recovery-critic.md` **4,011 bytes**，`product/AGENTS.md` + 9 份角色檔合計 **25,058 bytes**；仍不含題目特徵與密鑰。
 - **剩餘未驗證邊界**：上述通過僅證明無模型工程鏈路、宿主授權與契約不變式成立，不能推論真實模型遵循度、實際輸入 token 節省量、多題解出率變化，或四角色與五角色在同預算下的淨收益差異；真實行為與效能收益需另行授權 run 驗證。
