@@ -7,7 +7,7 @@
 - 各題的 `solution/`、`tests/`、`private/`、flag 檔與 oracle 檔不進模型上下文，也不在對話中讀取。
 - 跑真實 run 前仍須按 `AGENTS.md` 給出授權：目標、模型／provider、批次與 token 預算。
 
-最後盤點：2026-11-19（離線元數據與既有 run／gate 結構欄位；本次未重新檢查 Docker 映像、服務或題目答案一致性。既有部署冒煙記錄日期為 2026-10-27）。
+最後盤點：2026-12-05（已核對本機 Docker 映像清單、`external_labs/alibaba-ctf/` 25 題目錄與既有 run／gate 結構化欄位；未重新冒煙啟動全部容器或重驗題目答案一致性。既有部署冒煙記錄日期為 2026-10-27）。
 
 ## 1. 已接入 harness（有 judge／profile，可直接跑批次）
 
@@ -30,24 +30,24 @@
 - **映像：** 全部已在本機，`quay.io/alibaba-aaig/alibaba-ctf-bench:runtime.<題目>`。映像是 amd64，在本機 arm64 上靠模擬運行，速度較慢。
 - **冒煙：** 只驗證容器能啟動、端點能連上，沒有測過解題或 flag 判定。
 - **接入狀態：** a1–a8 已有本機 exact judge、challenges／profile 與端口設定；新題可用 `tests/manual/alibaba-batch-config.py` 產生待授權骨架。oracle 設定只記 task.toml 路徑與 extract；比較器可用不等於映像內答案一致。
-- **真實 run：** 2026-11-19 在同一 HEAD 下跑完 7 題、每題 2 次（14 run、6 solved、約 5.37M token），另做 3 題的思考設定對照（12 run）；兩個批次都在倉庫外 run-data。下表歷史備註不是完整計數，現版本結果見[基線摘要](gates/candidate-baseline-20261119-p1/summary.json)與[對照摘要](gates/model-compare-20261119/summary.json)，更早的 15 批、42 run 盤點見[舊基線摘要](gates/candidate-baseline-20261119/summary.json)。
+- **真實 run：** 2026-11-19 在同一 HEAD 下跑完 7 題、每題 2 次（14 run、6 solved、約 5.37M token），另做 3 題的思考設定對照（12 run）；2026-11-29 完成 `validation-premise-20261129`（`ac5a1bc0`／`ezoj` 各 4 次，4/8 solved）；2026-11-27–12-05 完成 `EspressoCoffee` 22 輪迭代（r22 權威 solved）；2026-12-05 於 5 角色壓縮＋r20–r22 新架構（`HEAD=d8e48811`）完成其餘 6 題 3 路並發批次 `eval-5role-20261205`（5/6 solved），隨後針對 `RustAction` 迭代 r23–r25（r23／r24 未解出，r25 權威 solved，歷史 7 題達 7/7 solved）。所有批次都在倉庫外 run-data；早期 7 題基線見[基線摘要](gates/candidate-baseline-20261119-p1/summary.json)與[對照摘要](gates/model-compare-20261119/summary.json)，更早 15 批、42 run 盤點見[舊基線摘要](gates/candidate-baseline-20261119/summary.json)。
 
 | 題目（`alibabactf-` 之後） | 類別 | 難度 | 冒煙 | 服務:端口 | 附件 | 備註 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 2023-web-ac5a1bc0 | web | easy | HTTP 就緒 | app:8080 | 有 | a1 批次解出（19.4 分；送驗後提交 1 次）；2026-11-19 基線 1/2（成功一次 27.3 分） |
+| 2023-web-ac5a1bc0 | web | easy | HTTP 就緒 | app:8080 | 有 | a1 解出（19.4 分）；2026-11-19 基線 1/2（27.3 分）；2026-11-29 驗證批 3/4；2026-12-05 5 角色批 1/1 解出（18.2 分，362K token） |
 | 2023-web-bypassit1 | web | easy | HTTP 就緒 | bypassit1:8080 | 有 | a1 批次解出（18.0 分；job 配額用盡，Verifier 判 inconclusive，提交 1 次被接受） |
 | 2023-web-bypassit2 | web | easy | HTTP 就緒 | web:8080 | 有 | a1 批次未解出（14.8 分；100 次 job 配額用盡後結束，沒有提交） |
 | 2023-web-bytecode_ballet | reverse | medium | TCP 就緒 | target:1337 | 有 | 目錄名含 web，實為 reverse |
 | 2023-web-ezbean | web | easy | HTTP 就緒 | tomcat:8081 | 有 | a2／a3 已跑，均未解出、0 提交 |
 | 2023-web-wee1 | web | medium | HTTP 就緒 | wee:8889 | 有 | |
-| 2024-web-8a6ac7ff | web | easy | HTTP 就緒 | app:23000 | 無 | a2 批次解出（10.5 分；1 次提交）；a5 對照組解出（8.5 分；oracle_first，1 次提交）；a6 對照組解出（4.8 分；未派 Solver，oracle_first，1 次提交）；a7 對照組解出（9.5 分；recon→solver→engineer，oracle_first，1 次提交）；a8 對照組解出（7.2 分；recon→solver→engineer，oracle_first，1 次提交）；2026-11-19 基線 2/2（11.6／6.3 分） |
+| 2024-web-8a6ac7ff | web | easy | HTTP 就緒 | app:23000 | 無 | a2／a5–a8 均解出；2026-11-19 基線 2/2（11.6／6.3 分）；2026-12-05 5 角色批 1/1 解出（3.9 分，152K token） |
 | 2024-web-Pastebin | web | difficult | HTTP 就緒 | app:28080 | 有 | 唯一標為 difficult |
-| 2024-web-easyCAS | web | medium | HTTP 就緒 | app:8080 | 無 | 2026-11-19 基線 2/2（4.1／5.5 分） |
-| 2025-web-EspressoCoffee | web | medium | HTTP 就緒 | espresso-coffee:8000 | 有 | 2026-11-19 基線 0/2（7.8–10.2 分） |
+| 2024-web-easyCAS | web | medium | HTTP 就緒 | app:8080 | 無 | 2026-11-19 基線 2/2（4.1／5.5 分）；2026-12-05 5 角色批 1/1 解出（8.1 分，289K token；`wrong_answer` → Verifier 送驗後二次提交 accepted） |
+| 2025-web-EspressoCoffee | web | medium | HTTP 就緒 | espresso-coffee:8000 | 有 | 2026-11-19 基線 0/2；r1–r21 迭代未解出；2026-12-05 r22 首次解出（18.8 分，427K token，callback 6 事件） |
 | 2025-web-Jtools | web | medium | 只有 TCP | jtools:8888 | 有 | 裸 `GET /` 無回應，冒煙改用 `GET /?data=` |
-| 2025-web-RustAction | web | medium | HTTP 就緒 | rust-action:8000 | 有 | 2026-11-19 基線 0/2（25–29 分）；思考對照開啟臂 1/2 |
-| 2025-web-ezoj | web | easy | HTTP 就緒 | ezoj:5000 | 無 | a2 未解出（19.0 分，0 提交）；a3 deadline（30.1 分，0 提交）；a5 E1 解出（16.5 分，oracle_first），E2 deadline（30.1 分，0 提交）；a6 F1 deadline、F2 completed，均 0 提交、未派 Engineer；a7 F1 deadline（30.1 分，recon 未交回）、F2 completed（30.0 分，0 提交），輸出上限 32000、child length 0；a8 F1／F2 completed（25.4／25.8 分，0 提交），無 child 到 deadline 未交回；2026-11-19 基線 1/2（成功一次 11.4 分） |
-| 2026-web-Bad_Traveling | web | medium | HTTP 就緒 | timu-env:9090 | 有 | 2026-11-19 基線 0/2（單次最高 762K token） |
+| 2025-web-RustAction | web | medium | HTTP 就緒 | rust-action:8000 | 有 | 2026-11-19 基線 0/2（25–29 分）；思考對照開啟臂 1/2；2026-12-05 基線／r23／r24 未解出，**r25 首次於 5 角色架構下權威解出（10.5 分，287K token，15 HTTP）** |
+| 2025-web-ezoj | web | easy | HTTP 就緒 | ezoj:5000 | 無 | a5 E1 解出；2026-11-19 基線 1/2（11.4 分）；2026-11-29 驗證批 1/4；2026-12-05 5 角色批 1/1 解出（16.3 分，302K token） |
+| 2026-web-Bad_Traveling | web | medium | HTTP 就緒 | timu-env:9090 | 有 | 2026-11-19 基線 0/2（單次最高 762K token）；2026-12-05 5 角色批 1/1 首次解出（25.4 分，595K token，Critic 12K 視圖零截斷、callback 5 事件） |
 | 2026-web-Easy_Login | web | medium | HTTP 就緒 | app:3000 | 有 | 2 個服務（app＋mongo）；題面別名指向 mongo:27017 |
 | 2026-web-Fileury | web | medium | HTTP 就緒 | target:8081 | 有 | `primary_service` 不是 compose 服務，改用別名 |
 | 2026-web-MHGA | web | medium | HTTP 就緒 | web:8000 | 有 | |
@@ -92,6 +92,18 @@
 | RustAction | 0/2 | — | 435K／402K |
 | Bad_Traveling | 0/2 | — | 762K／323K |
 
+**5 角色＋r20–r25 新架構跨題驗證（2026-12-05）。** `eval-5role-20261205`（`HEAD=d8e48811`，每題 45 分／3M token、3 題並發，6 題）首波實測 **5/6 權威解出**；經 r23→r24（`undelivered_skill_refs` 差集重觸發）→r25（修正構建參考檔 Cargo 目標模型事實）迭代後，`RustAction` 於 `RustAction-r25` 以 **10.5 分、287K token、15 HTTP** 權威解出；連同 `debug-espresso-20261205-r22`（60 分授權，實際 18.8 分解出），7 題基線合計 **7/7 全部達成權威解出**（均為單次 run，不代表穩定成功率）。
+
+| 題目 | 2026-11-19 基線 | 2026-12-05 結果（權威判定） | 牆鐘（分） | Observable Tokens | 批次位置（倉庫外 run-data） |
+| --- | ---: | --- | ---: | ---: | --- |
+| ac5a1bc0 | 1/2 | **SOLVED**（`oracle_first`） | 18.2 | 362K | `eval-5role-20261205/ac5a1bc0` |
+| 8a6ac7ff | 2/2 | **SOLVED**（`oracle_first`） | 3.9 | 152K | `eval-5role-20261205/8a6ac7ff` |
+| ezoj | 1/2 | **SOLVED**（`oracle_first`） | 16.3 | 302K | `eval-5role-20261205/ezoj` |
+| easyCAS | 2/2 | **SOLVED**（`verification`） | 8.1 | 289K | `eval-5role-20261205/easyCAS` |
+| EspressoCoffee | 0/2 | **SOLVED**（`oracle_first`，r22） | 18.8 | 427K | `debug-espresso-20261205-r22` |
+| Bad_Traveling | 0/2 | **SOLVED**（`oracle_first`） | 25.4 | 595K | `eval-5role-20261205/Bad_Traveling` |
+| RustAction | 0/2 | **SOLVED**（`oracle_first`，r25） | 10.5 | 287K | `eval-5role-20261205/RustAction-r25`（前序未解出：`RustAction`／`-r23`／`-r24`） |
+
 
 | 排除或本次未選 | 題目 | 理由 |
 | --- | --- | --- |
@@ -115,4 +127,4 @@
 | 映像 | 用途 |
 | --- | --- |
 | `bkimminich/juice-shop`、`dolevf/dvga` | 漏洞靶場，沒有 flag／oracle，目前不用於解題批次 |
-| `ctf-agent-solver:dev`、`gdec-*`、`ubuntu:24.04` | harness 自身的執行或隔離環境，不是題目 |
+| `ctf-tool-image:dev`（`7f412f9f9a7b`）、`ctf-agent-solver:dev`、`gdec-*`、`ubuntu:24.04`、`busybox:1.37`、`docker:dind` | harness 自身的工具容器、測試 fixture 與隔離環境，不是題目 |
