@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""Read-only offline snapshot lock & post-fix verification helper (workflow Step 3-5).
+
+Zero model calls, zero Docker calls, zero repository writes. Outputs ONLY digests,
+counts, booleans, and seq numbers (never message text, tool payloads, flags, or secrets).
+
+Usage:
+  python3 -B -I tests/manual/post-fix-verify.py snapshot --repo . [--out <manifest.json>]
+  python3 -B -I tests/manual/post-fix-verify.py verify   --repo . --manifest <manifest.json>
+  python3 -B -I tests/manual/post-fix-verify.py check    <runDir>... [--manifest <manifest.json>] [--repo .] [--format md|json]
+  python3 -B -I tests/manual/post-fix-verify.py --self-test
+"""
+
+import argparse
+import collections
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+REQUIRED_MANIFEST_CHECKS = (
+    "authorization",
+    "independentAudit",
+    "deterministicTestsPassed",
+    "antiLeakClean",
+)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_git(repo: Path, *args: str) -> bytes:
+    return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
+
+
+def hash_tree(root: Path, rel_base: Path) -> dict[str, Any]:
+    """Deterministic SHA-256 over relative paths + file digests under root."""
+    if not root.exists():
+        return {"exists": False, "fileCount": 0, "sha256": None}
+    entries: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        for fname in filenames:
+            p = Path(dirpath) / fname
+            if p.is_symlink():
+                target = os.readlink(p)
+                digest = sha256_bytes(f"symlink:{target}".encode("utf-8"))
+            else:
+                digest = sha256_file(p)
+            rel = p.relative_to(rel_base).as_posix()
+            entries.append(f"{rel}\0{digest}\n")
+    joined = "".join(entries).encode("utf-8")
+    return {
+        "exists": True,
+        "fileCount": len(entries),
+        "sha256": sha256_bytes(joined),
+    }
+
+
+def compute_snapshot(repo: Path) -> dict[str, Any]:
+    repo = repo.resolve()
+    head = run_git(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+    # `git diff HEAD` captures BOTH staged and unstaged modifications to tracked files.
+    diff_apps_product = run_git(repo, "diff", "HEAD", "--", "apps/", "product/")
+    untracked_raw = run_git(
+        repo, "ls-files", "--others", "--exclude-standard", "--", "apps/", "product/"
+    ).decode("utf-8")
+    untracked_files: dict[str, str] = {}
+    for rel in sorted(line for line in untracked_raw.splitlines() if line.strip()):
+        p = repo / rel
+        if p.is_file():
+            untracked_files[rel] = sha256_file(p)
+    dist_info = hash_tree(repo / "dist", repo)
+    return {
+        "head": head,
+        "diffHeadAppsProductSha256": sha256_bytes(diff_apps_product),
+        "untrackedAppsProduct": untracked_files,
+        "dist": dist_info,
+    }
+
+
+def build_manifest_template(repo: Path) -> dict[str, Any]:
+    return {
+        "schemaVersion": 1,
+        "snapshot": compute_snapshot(repo),
+        "authorization": None,
+        "independentAudit": None,
+        "deterministicTestsPassed": None,
+        "antiLeakClean": None,
+        "boundaryChange": False,
+        "notes": "Fill authorization, independentAudit, deterministicTestsPassed, and antiLeakClean before Step 4.",
+    }
+
+
+def verify_manifest(repo: Path, manifest_path: Path) -> dict[str, Any]:
+    errors: list[str] = []
+    if not manifest_path.is_file():
+        return {"ok": False, "errors": [f"manifest_missing:{manifest_path}"]}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"ok": False, "errors": [f"manifest_invalid_json:{type(exc).__name__}"]}
+
+    if not isinstance(manifest, dict):
+        return {"ok": False, "errors": ["manifest_not_object"]}
+
+    for field in REQUIRED_MANIFEST_CHECKS:
+        val = manifest.get(field)
+        if field in ("deterministicTestsPassed", "antiLeakClean"):
+            if val is not True:
+                errors.append(f"check_not_true:{field}")
+        else:
+            if not val or (isinstance(val, str) and not val.strip()):
+                errors.append(f"field_missing:{field}")
+
+    audit = manifest.get("independentAudit")
+    if isinstance(audit, dict):
+        if audit.get("selfAudit") is True or audit.get("reviewer") == audit.get("author"):
+            errors.append("invalid_independent_audit:self_audit_disallowed")
+
+    expected = manifest.get("snapshot")
+    if not isinstance(expected, dict):
+        errors.append("snapshot_missing")
+        return {"ok": False, "errors": errors}
+
+    actual = compute_snapshot(repo)
+    for key in ("head", "diffHeadAppsProductSha256", "untrackedAppsProduct", "dist"):
+        if expected.get(key) != actual.get(key):
+            errors.append(f"snapshot_mismatch:{key}")
+
+    return {"ok": not errors, "errors": errors, "actual": actual}
+
+
+def load_json_safe(path: Path) -> Any:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def analyze_run(run_dir: Path) -> dict[str, Any]:
+    run_dir = run_dir.resolve()
+    name = run_dir.name
+    comp = load_json_safe(run_dir / "evidence" / "completion-results.json")
+    run_state = load_json_safe(run_dir / "state" / "run.json")
+    audit = load_json_safe(run_dir / "evidence" / "control-audit.json")
+    prog_path = run_dir / "progress.jsonl"
+
+    solved: bool | None = None
+    submissions = 0
+    if comp is not None:
+        items = comp if isinstance(comp, list) else comp.get("results", [comp])
+        if isinstance(items, list):
+            submissions = len(items)
+            solved = any(
+                isinstance(x, dict)
+                and x.get("solved") is True
+                and x.get("state") == "confirmed"
+                and x.get("businessOutcome") == "accepted"
+                for x in items
+            )
+
+    stop_reason = None
+    if isinstance(run_state, dict):
+        stop_reason = run_state.get("stopReason") or run_state.get("status")
+
+    critic_views = 0
+    critic_views_gt_8k = 0
+    critic_max_chars = 0
+    critic_truncated_seqs: list[int] = []
+    critic_short_row_seqs: list[int] = []
+    skill_refs_delivered = 0
+    undelivered_hints = 0
+    heartbeat_events = 0
+    rpc_error_seqs: list[int] = []
+    http_batch_ok = 0
+    http_batch_denied = 0
+    cb_create_ok = 0
+    cb_create_denied = 0
+    recon_note_denied = 0
+    skip_review_seqs: list[int] = []
+
+    if isinstance(audit, list):
+        for e in audit:
+            if not isinstance(e, dict):
+                continue
+            op = e.get("op") or ""
+            role = e.get("role") or ""
+            seq = e.get("seq")
+            allow = e.get("allow")
+            det = e.get("detail") if isinstance(e.get("detail"), dict) else {}
+            tool = det.get("tool") or det.get("name") or ""
+
+            if op == "context.presented":
+                if det.get("skill_references") or det.get("skillReferences"):
+                    skill_refs_delivered += 1
+                if role == "recovery-critic":
+                    wb = det.get("workbook")
+                    if isinstance(wb, dict) and wb.get("sent"):
+                        critic_views += 1
+                        chars = wb.get("chars")
+                        if isinstance(chars, int):
+                            critic_max_chars = max(critic_max_chars, chars)
+                            if chars > 8000:
+                                critic_views_gt_8k += 1
+                        if wb.get("truncated_ids") or wb.get("omitted_ids"):
+                            if isinstance(seq, int):
+                                critic_truncated_seqs.append(seq)
+                        if wb.get("short_ids"):
+                            if isinstance(seq, int):
+                                critic_short_row_seqs.append(seq)
+
+            if op == "tool.execute":
+                if tool == "http.batch":
+                    if allow is True:
+                        http_batch_ok += 1
+                    elif allow is False:
+                        http_batch_denied += 1
+                elif tool == "callback.create":
+                    if allow is True:
+                        cb_create_ok += 1
+                    elif allow is False:
+                        cb_create_denied += 1
+                elif tool == "recon.note" and allow is False:
+                    recon_note_denied += 1
+
+            # Inspect only structural keys / known signal flags without retaining text.
+            if "undelivered_skill_refs" in det or det.get("undelivered_skill_refs"):
+                undelivered_hints += 1
+            if det.get("heartbeat") or "heartbeat" in str(det.get("reason") or ""):
+                heartbeat_events += 1
+            if "skip_review_reason" in det or det.get("skipReviewReason"):
+                if isinstance(seq, int):
+                    skip_review_seqs.append(seq)
+            if op in ("rpc.error", "rpc.timeout") or (
+                allow is False and "rpc" in str(det.get("code") or det.get("error") or "").lower()
+            ):
+                if isinstance(seq, int):
+                    rpc_error_seqs.append(seq)
+
+    critic_notes = 0
+    closures: dict[str, int] = collections.Counter()
+    tested_premise_entry_ids: set[int] = set()
+    tested_non_exec_events = 0
+    tested_non_exec_entry_ids: set[int] = set()
+    tested_non_exec_first_seq: int | None = None
+    superseded_ids: set[int] = set()
+
+    if prog_path.is_file():
+        with prog_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(e, dict):
+                    continue
+                op = e.get("op") or ""
+                role = e.get("role") or ""
+                seq = e.get("seq")
+                facts = e.get("facts") if isinstance(e.get("facts"), dict) else {}
+
+                if op == "progress.note" and role == "recovery-critic":
+                    critic_notes += 1
+                elif op == "solver.closure":
+                    reason = str(facts.get("reason") or facts.get("trigger") or "unknown")
+                    closures[reason] += 1
+                elif op == "workbook.entry":
+                    eid = facts.get("id")
+                    sup = facts.get("supersedes") or facts.get("supersedes_id")
+                    if isinstance(sup, int):
+                        superseded_ids.add(sup)
+                    pt = facts.get("premises_tested")
+                    if isinstance(pt, int) and pt > 0 and isinstance(eid, int):
+                        tested_premise_entry_ids.add(eid)
+                    tne = facts.get("tested_non_exec")
+                    if isinstance(tne, int) and tne > 0:
+                        tested_non_exec_events += 1
+                        if isinstance(eid, int):
+                            tested_non_exec_entry_ids.add(eid)
+                        if tested_non_exec_first_seq is None and isinstance(seq, int):
+                            tested_non_exec_first_seq = seq
+
+    total_closures = sum(closures.values())
+    unreviewed_closure_anomaly = total_closures > 0 and critic_notes == 0
+    tne_terminal_ids = sorted(tested_non_exec_entry_ids - superseded_ids)
+
+    return {
+        "run": name,
+        "hasAudit": audit is not None,
+        "hasProgress": prog_path.is_file(),
+        "solved": solved,
+        "submissions": submissions,
+        "stopReason": stop_reason,
+        "critic": {
+            "notes": critic_notes,
+            "views": critic_views,
+            "viewsGt8k": critic_views_gt_8k,
+            "maxChars": critic_max_chars,
+            "truncatedViews": len(critic_truncated_seqs),
+            "firstTruncatedSeq": critic_truncated_seqs[0] if critic_truncated_seqs else None,
+            "shortRowViews": len(critic_short_row_seqs),
+            "skipReviewFlagged": len(skip_review_seqs),
+        },
+        "closures": {
+            "total": total_closures,
+            "byReason": dict(closures),
+            "anomalyZeroCritic": unreviewed_closure_anomaly,
+        },
+        "skillDelivery": {
+            "refsDeliveredEvents": skill_refs_delivered,
+            "undeliveredHints": undelivered_hints,
+        },
+        "testedNonExec": {
+            "events": tested_non_exec_events,
+            "testedPremiseEntries": len(tested_premise_entry_ids),
+            "distinctEntryIds": len(tested_non_exec_entry_ids),
+            "terminalUnsupersededIds": len(tne_terminal_ids),
+            "firstSeq": tested_non_exec_first_seq,
+        },
+        "tools": {
+            "reconNoteDenied": recon_note_denied,
+            "httpBatchOk": http_batch_ok,
+            "httpBatchDenied": http_batch_denied,
+            "callbackCreateOk": cb_create_ok,
+            "callbackCreateDenied": cb_create_denied,
+        },
+        "transport": {
+            "heartbeatEvents": heartbeat_events,
+            "rpcErrorCount": len(rpc_error_seqs),
+            "firstRpcErrorSeq": rpc_error_seqs[0] if rpc_error_seqs else None,
+        },
+    }
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    lines: list[str] = []
+    if "manifestVerification" in report:
+        mv = report["manifestVerification"]
+        status = "PASS" if mv.get("ok") else f"FAIL ({', '.join(mv.get('errors', []))})"
+        lines.append(f"Manifest verification: **{status}**")
+        lines.append("")
+
+    lines.append(
+        "| Run | Solved | Critic (notes / views / >8K / trunc) | Closures (zero-Critic?) | Refs deliv | P6 tested_non_exec (non-exec / terminal / denom / first seq) | recon.note denied | http.batch (ok/deny) | cb.create (ok/deny) |"
+    )
+    lines.append("| --- | --- | --- | --- | ---: | --- | ---: | --- | --- |")
+    for r in report["runs"]:
+        c = r["critic"]
+        cl = r["closures"]
+        tne = r["testedNonExec"]
+        t = r["tools"]
+        solved_s = "SOLVED" if r["solved"] is True else ("unsolved" if r["solved"] is False else "unknown")
+        critic_s = f"{c['notes']} / {c['views']} / {c['viewsGt8k']} / {c['truncatedViews']}"
+        if c["firstTruncatedSeq"] is not None:
+            critic_s += f" (seq {c['firstTruncatedSeq']})"
+        cl_s = f"{cl['total']}" + (" **CHECK**" if cl["anomalyZeroCritic"] else "")
+        tne_s = f"{tne['distinctEntryIds']} / {tne['terminalUnsupersededIds']} / {tne['testedPremiseEntries']}"
+        if tne["firstSeq"] is not None:
+            tne_s += f" (seq {tne['firstSeq']})"
+        lines.append(
+            f"| {r['run']} | {solved_s} | {critic_s} | {cl_s} | {r['skillDelivery']['refsDeliveredEvents']} | {tne_s} | {t['reconNoteDenied']} | {t['httpBatchOk']}/{t['httpBatchDenied']} | {t['callbackCreateOk']}/{t['callbackCreateDenied']} |"
+        )
+    return "\n".join(lines)
+
+
+def self_test() -> None:
+    with tempfile.TemporaryDirectory(prefix="post-fix-verify-self-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir()
+        subprocess.check_call(["git", "-C", str(repo), "init", "-q"])
+        subprocess.check_call(["git", "-C", str(repo), "config", "user.email", "test@example.test"])
+        subprocess.check_call(["git", "-C", str(repo), "config", "user.name", "Test"])
+        (repo / "apps").mkdir()
+        (repo / "product").mkdir()
+        (repo / "dist").mkdir()
+        (repo / "apps" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        (repo / "product" / "p.md").write_text("# doc\n", encoding="utf-8")
+        (repo / "dist" / "a.js").write_text("export const a = 1;\n", encoding="utf-8")
+        subprocess.check_call(["git", "-C", str(repo), "add", "apps/a.ts", "product/p.md"])
+        subprocess.check_call(["git", "-C", str(repo), "commit", "-q", "-m", "init"])
+
+        manifest_path = root / "audit-manifest.json"
+        m = build_manifest_template(repo)
+        # Missing required fields must fail.
+        manifest_path.write_text(json.dumps(m), encoding="utf-8")
+        res = verify_manifest(repo, manifest_path)
+        assert not res["ok"] and "field_missing:authorization" in res["errors"], res
+
+        # Self-audit must fail.
+        m.update(
+            {
+                "authorization": "user-2026-12-06",
+                "independentAudit": {"author": "a", "reviewer": "a", "selfAudit": True},
+                "deterministicTestsPassed": True,
+                "antiLeakClean": True,
+            }
+        )
+        manifest_path.write_text(json.dumps(m), encoding="utf-8")
+        res = verify_manifest(repo, manifest_path)
+        assert not res["ok"] and "invalid_independent_audit:self_audit_disallowed" in res["errors"], res
+
+        # Valid manifest must pass.
+        m["independentAudit"] = {"author": "opus", "reviewer": "astra", "selfAudit": False}
+        manifest_path.write_text(json.dumps(m), encoding="utf-8")
+        res = verify_manifest(repo, manifest_path)
+        assert res["ok"], res
+
+        # Staged change must be detected (unlike plain `git diff`).
+        (repo / "apps" / "a.ts").write_text("export const a = 2;\n", encoding="utf-8")
+        subprocess.check_call(["git", "-C", str(repo), "add", "apps/a.ts"])
+        res = verify_manifest(repo, manifest_path)
+        assert not res["ok"] and "snapshot_mismatch:diffHeadAppsProductSha256" in res["errors"], res
+        subprocess.check_call(["git", "-C", str(repo), "reset", "-q", "HEAD", "--", "apps/a.ts"])
+        subprocess.check_call(["git", "-C", str(repo), "checkout", "-q", "--", "apps/a.ts"])
+
+        # dist/ drift must be detected.
+        (repo / "dist" / "a.js").write_text("export const a = 999;\n", encoding="utf-8")
+        res = verify_manifest(repo, manifest_path)
+        assert not res["ok"] and "snapshot_mismatch:dist" in res["errors"], res
+        (repo / "dist" / "a.js").write_text("export const a = 1;\n", encoding="utf-8")
+
+        # Synthetic run check.
+        run_dir = root / "runs" / "synthetic-r1"
+        (run_dir / "evidence").mkdir(parents=True)
+        (run_dir / "state").mkdir(parents=True)
+        (run_dir / "state" / "run.json").write_text(json.dumps({"stopReason": "completed"}), encoding="utf-8")
+        (run_dir / "evidence" / "completion-results.json").write_text(json.dumps([]), encoding="utf-8")
+        (run_dir / "evidence" / "control-audit.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "seq": 10,
+                        "op": "context.presented",
+                        "role": "recovery-critic",
+                        "allow": True,
+                        "detail": {
+                            "skill_references": ["a.md"],
+                            "workbook": {"sent": "full", "chars": 9500, "truncated_ids": [7], "short_ids": []},
+                        },
+                    },
+                    {"seq": 20, "op": "tool.execute", "allow": True, "detail": {"tool": "http.batch"}},
+                    {"seq": 21, "op": "tool.execute", "allow": False, "detail": {"tool": "callback.create"}},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (run_dir / "progress.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps({"seq": 30, "op": "solver.closure", "facts": {"reason": "turn_model_calls"}}),
+                    json.dumps({"seq": 31, "op": "workbook.entry", "facts": {"id": 5, "premises_tested": 1, "tested_non_exec": 1}}),
+                    json.dumps({"seq": 32, "op": "workbook.entry", "facts": {"id": 6, "supersedes": 5, "premises_tested": 1, "tested_non_exec": 0}}),
+                    json.dumps({"seq": 33, "op": "workbook.entry", "facts": {"id": 7, "premises_tested": 2, "tested_non_exec": 2}}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        r = analyze_run(run_dir)
+        assert r["solved"] is False, r
+        assert r["critic"]["views"] == 1 and r["critic"]["viewsGt8k"] == 1 and r["critic"]["firstTruncatedSeq"] == 10, r
+        assert r["closures"]["total"] == 1 and r["closures"]["anomalyZeroCritic"] is True, r
+        assert r["testedNonExec"]["testedPremiseEntries"] == 3 and r["testedNonExec"]["distinctEntryIds"] == 2 and r["testedNonExec"]["terminalUnsupersededIds"] == 1, r
+        assert r["tools"]["httpBatchOk"] == 1 and r["tools"]["callbackCreateDenied"] == 1, r
+        md = render_markdown({"manifestVerification": verify_manifest(repo, manifest_path), "runs": [r]})
+        assert "**PASS**" in md and "**CHECK**" in md, md
+
+    print("self-test ok")
+
+
+def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        self_test()
+        return 0
+
+    parser = argparse.ArgumentParser(description="Read-only snapshot lock and post-fix run verifier.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_snap = sub.add_parser("snapshot", help="Compute snapshot digest and optionally write manifest template.")
+    p_snap.add_argument("--repo", default=".", help="Repository path.")
+    p_snap.add_argument("--out", help="Optional output path for audit-manifest.json.")
+
+    p_ver = sub.add_parser("verify", help="Verify repo + dist/ + required audit fields against manifest.")
+    p_ver.add_argument("--repo", default=".", help="Repository path.")
+    p_ver.add_argument("--manifest", required=True, help="Path to audit-manifest.json.")
+
+    p_chk = sub.add_parser("check", help="Summarize post-fix mechanism metrics for one or more run dirs.")
+    p_chk.add_argument("run_dirs", nargs="+", help="One or more run directories.")
+    p_chk.add_argument("--manifest", help="Optional audit-manifest.json to verify.")
+    p_chk.add_argument("--repo", default=".", help="Repository path (used with --manifest).")
+    p_chk.add_argument("--format", choices=("md", "json"), default="md")
+
+    args = parser.parse_args()
+    if args.cmd == "snapshot":
+        m = build_manifest_template(Path(args.repo))
+        text = json.dumps(m, ensure_ascii=False, indent=2) + "\n"
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(text, encoding="utf-8")
+        else:
+            sys.stdout.write(text)
+        return 0
+
+    if args.cmd == "verify":
+        res = verify_manifest(Path(args.repo), Path(args.manifest))
+        sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        return 0 if res["ok"] else 1
+
+    if args.cmd == "check":
+        report: dict[str, Any] = {"runs": [analyze_run(Path(p)) for p in args.run_dirs]}
+        exit_code = 0
+        if args.manifest:
+            mv = verify_manifest(Path(args.repo), Path(args.manifest))
+            report["manifestVerification"] = mv
+            if not mv["ok"]:
+                exit_code = 1
+        if args.format == "json":
+            sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        else:
+            sys.stdout.write(render_markdown(report) + "\n")
+        return exit_code
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

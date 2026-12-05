@@ -10,7 +10,7 @@
 - 修改某个具体能力：读对应详细 design；详细 design 是核心设计的子文件，具体决策及验证限制以它为准。
 - 执行已授权工作：读对应的现存 plan §0 及其引用的 design。plan 是临时交接物，不是另一份设计权威；没有 plan 不等于尚未实作。
 - 复盘未解题、排查失败时序或积累跨题通用经验：读 [未解题诊断与能力缺口复盘手册](../unsolved-challenge-diagnosis-playbook.md)（纯工程模式手册，永不注入产品运行上下文）。
-- 复用多模型协作迭代（Neon／Astra／Opus Fast／Deepseek Harness）与单题／并发实验跑题 SOP：读 [多模型协作开发与实验跑题工作流手册](../multi-model-dev-and-eval-workflow.md)（纯工程模式手册，永不注入产品运行上下文）。
+- 复用多模型协作迭代（Neon／Astra／Opus Fast／Deepseek Harness）、边界审计／受审快照锁定、并发与 worktree 隔离及解决后成效校验 SOP：读 [多模型协作开发与实验跑题工作流手册](../multi-model-dev-and-eval-workflow.md)（纯工程模式手册，永不注入产品运行上下文；离线核对脚本见 `tests/manual/post-fix-verify.py`）。
 - 需要核对失败、版本或原始证据：沿 design 指定的位置读取必要记录，不默认加载整个 gates 或 run。历史迁移文档不作为当前任务清单。
 
 本索引只帮助选择文档，不会自动加载内容，也不向产品解题 Agent 注入这些开发资料。状态描述不授予真实模型运行、提交或部署权限；按用户当前目标推进，不由索引推导下一项任务。
