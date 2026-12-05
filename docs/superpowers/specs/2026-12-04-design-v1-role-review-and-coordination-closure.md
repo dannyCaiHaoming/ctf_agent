@@ -112,18 +112,29 @@
 結論：只補傳輸保活、決策點提示與非阻斷提醒；`context.prepare` 的 `delta` 結構、M2 只綁 Coordinator `redirect`、`proposed` 候選檢查不受 `target_unreachable` 抑制均不變。
 
 - **長 RPC keepalive**：`startControlRpc(handler, {heartbeatIntervalMs})`（預設 30,000 ms，正整數）。只在請求帶 `x-ctf-heartbeat: 1` 時啟用：handler 超過一個間隔未完成即先回 HTTP 200 並每間隔寫 `\n`（JSON 前導空白），結束時以 `{ result }` 或 `{ error }` 收尾；首個間隔內完成維持原 200／403。`finally`、`close`、`aborted` 與 `close()` 都清除計時器，終結後不再寫入。plugin 在有效逾時 `> 60,000` ms 時附此標頭；讀 body 失敗且 `signal`／逾時已中止時回 `denied: control unavailable`，其餘仍是 `denied: control reply`。Node `requestTimeout`／`headersTimeout` 不動。
-- **`challenge.assign` 回傳 `undelivered_skill_refs`**：僅 `role: "domain-solver"`、`methodIndex`、`skillReferences`、`workbook` 皆啟用、該題已有現行工作簿條目，且審計中該題尚無帶 `skill_references` 的 `context.presented` 時，列出已安裝 reference（`名稱 — 用途說明`，無說明只列名稱）。宣告提交仍在佇列內同步完成，只有讀已安裝 Skill 移到佇列外；任一工作角色送達過一次即不再附帶，按題隔離。
+- **`challenge.assign` 回傳 `undelivered_skill_refs`**：僅 `role: "domain-solver"`、`methodIndex`、`skillReferences`、`workbook` 皆啟用、該題已有現行工作簿條目，且審計中該題尚無帶 `skill_references` 的 `context.presented` 時，列出已安裝 reference（`名稱 — 用途說明`，無說明只列名稱）。宣告提交仍在佇列內同步完成，只有讀已安裝 Skill 移到佇列外；任一工作角色送達過一次即不再附帶，按題隔離（r24 起改為差集與階段重觸發，見 §3.7）。
 - **停止前提醒擴充（M1／M3）**：`stop_and_report` 未填 `skip_review_reason` 且該題 `target_unreachable` 非 active 時，另列 open `hypotheses` id，以及該題最新適用 Critic note 之後由 `recon`／`domain-solver` 寫入的現行 `facts`／`hypotheses` id；仍不拒收 note。
 - **角色對齊**：`coordinator.md` 的 `## 分派` 核對 `undelivered_skill_refs` 並於 `task`（含續接）點名 reference 檔名，採納 redirect 時先記 `route="redirect"` note 再建卡並新建 Solver；`domain-solver.md` 補「單一元素／位置被拒不排除整類路線、定期最小目標端驗證」；`recovery-critic.md` 補對應的 `redirect` 判斷。
 
 ### 3.6 r22 補充：Critic 視圖放寬與兩條非阻斷提醒
 
-結論：只放寬 Critic 視圖投影、補兩條非阻斷 `warnings` 與一條通用判斷原則；`stop_and_report` 仍不被拒，`undelivered_skill_refs`、`coordinator.md` 與 Skill 參考檔不變。
+結論：只放寬 Critic 視圖投影、補兩條非阻斷 `warnings` 與一條通用判斷原則；`stop_and_report` 仍不被拒，`undelivered_skill_refs`（r22 當時；r24 擴充見 §3.7）、`coordinator.md` 與 Skill 參考檔不變。
 
 - **Critic 視圖放寬**：見 §2.2（`CRITIC_MAX_CHARS = 12000`、`CRITIC_LINE = 300`、`CRITIC_CLOSED_QUESTION_LINE = 200`、短列 80 字元前綴與候選無原文）。動機是 Critic 原 200 字元單欄與 8,000 字元總量會截斷否定條目的範圍說明；投影截斷與後續停止決策之間的關係屬投影觀察，歸因待真實 run 驗證。
 - **`refuted` 缺 `scope` 提醒**：`recordWorkbookEntry` 回傳 `{ warnings }`。否定條目（`refuted`，或 `hypotheses` 的 `status: "refuted"`，含經 `supersedes` 寫入者）自身無非空白 `scope` 時，`recon.note` 回覆附 `MISSING_REFUTATION_SCOPE_WARNING`；與既有 `FILE_LAUNDERING_WARNING` 並存時後者在前。新列不繼承被取代列的 `scope`；無提醒時回覆不帶 `warnings` 鍵。非字串或超長 `scope` 仍由入庫檢查拒絕。
 - **`stop_and_report` open `questions` 提醒**：未填 `skip_review_reason` 且該題 `target_unreachable` 非 active 時，另列任一作者的 open `questions` id（`status` 缺省視為 open）；只有以 `supersedes` 改為 `answered`／`dropped` 才消除，Critic 審查不關閉問題。`proposed` 候選提醒不受 `target_unreachable` 抑制；Critic 後新條目提醒仍只掃 `recon`／`domain-solver` 的 `facts`／`hypotheses`。
 - **角色對齊**：`domain-solver.md` 的 `## 判別實驗優先` 補「區分驗證器實測條件與推論附加前提；本地動態測試超時或缺少可核對輸出時以獨立副作用觀測區分阻塞與已觸發，未區分前記為未確定」，`## 工作簿` 補 `refuted` 填 `scope` 與 `warnings` 的處置（已寫入，補齊或記錄缺口，不重送）；`recovery-critic.md` 的 `## 判斷方法` 補對應審計原則，`required_checks` 只納入有證據支撐的篩選條件。
+
+### 3.7 r24 擴充：`undelivered_skill_refs` 差集與階段重觸發
+
+結論：擴充 §3.5 的 `undelivered_skill_refs` 契約——由「該題任一投影送達過即永不再附帶、列出全部已安裝 reference」改為「按題計算已呈現檔案的差集，並在工作簿形成後與每次轉向後重新判斷」。仍是純宿主審計序號計算，不改角色檔與 Skill 檔，宣告提交與回覆形狀不變。
+
+- **前置條件不變**：僅 `role: "domain-solver"`、`methodIndex`／`skillReferences`／`workbook` 皆啟用、存在 `experienceStore`，且該題已有現行工作簿條目。
+- **已送達檔案鍵**：只掃該題 `allow` 的 `context.presented`；`skill_references.files` 中的字串鍵（`skill/ref.md`）累入集合，出現新鍵才推進「最近新檔送達序號」。`files: []`（首檔即超 `SKILL_REFERENCES_MAX_BYTES`，僅列 `remaining`）與重複鍵不推進；缺 `files` 陣列的舊紀錄視為檔名未知的送達，推進「最近未知區塊序號」但不入集合。兩者取較大者為實質送達序號。`context.prepare` 未呈現不計。
+- **觸發判據（任一成立即附帶）**：(a) 從無實質送達；(b) 首筆可見 `workbook.entry`（`allow` 且 `detail.challenge` 為該題）存在，且實質送達全早於它——直接寫 `ExperienceStore` 不產生審計紀錄，此時首筆序號為空、(b) 不成立，絕不以 0 代替；(c) 最近一次適用的 Critic `progress.note` 或 Coordinator `route: "redirect"` 之後沒有新檔送達。
+- **適用口徑**：Critic note 沿用 `criticReviewApplies`（具名只對該題、無 `challenge` 對全部題）；Coordinator `redirect` 與 M2（§3.4 redirect 後拒絕續接舊 Solver）共用 `coordinatorRedirectApplies`：具名只對該題，無 `challenge` 只在單題 run 適用。`challenge: null` 等非法歷史值對兩者都不匹配，不當通配。
+- **差集與容錯**：以完整鍵 `skill/ref.md` 過濾已安裝 reference（同基名、不同 Skill 分開計），格式仍為 `名稱 — 用途說明`／`名稱`。差集為空、或讀已安裝 Skill 失敗（折成空清單）時不帶 `undelivered_skill_refs` 鍵；已提交的宣告照常回傳 `{ challenge, version? }`。
+- **證據等級邊界**：上述只保證宿主按審計序號機械計算；「工作簿形成後或轉向後重新點名 reference 能改善 Solver 取用」屬待真實 run 驗證的假設，`files` 只代表投影已呈現，不代表模型已採用。
 
 ## 4. 不做的事與待決候選
 
@@ -144,4 +155,5 @@
 - **r22 補充（§3.6）無模型契約驗收（2026-12-05）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**66 檔／1,087 項通過，0 失敗**）。新增 `tests/contract/r22-critic-view-and-warnings.test.ts`（7 項：單題槽位上限內零短列、顯式 `maxChars` 優先、Critic 短列前綴／`has_test`／`scope_truncated` 與候選無原文（含 delta）、完整列→短列與 `closed_questions` 標頭變更及題目折疊的 delta 重建、`refuted` 缺 `scope` 提醒（含 `supersedes` 與洗白提醒先後）、open `questions` 提醒（各作者、Critic 審查不消除、`target_unreachable` 與 `skip_review_reason` 抑制、多題隔離））；`role-review-closure`、`workbook`、`role-compression-deterministic`、`r21-rpc-keepalive-and-decision-hints` 的既有斷言按新上限與新提醒遷移，原 fixture 保留。`coordinator.md` 仍為 5,280 bytes。
   - **r22 壓力實測**（工作簿 JSON 字元數）：雙題滿載 Critic **11,845**（≤ 12,000；X 折疊、短列 35、省略 38、零 `capacity_shortfall`）、Coordinator **7,771**（≤ 8,000；X 折疊、短列 73、省略 0、截斷 96）；單題滿載 Critic **11,834**（未折疊、短列 21、省略 0）、Coordinator **7,842**（短列 7、省略 0）；單題槽位上限內（14 筆 280 字 `facts`、3 筆否定、6 筆 180 字關閉問題）Critic **9,263**，零短列、零截斷。上方 7,956／7,619 為 r22 前 8,000 字元上限下的歷史量測。
 - **r23 補充（§3.1 `closuresSinceReview` 與通用構建參考檔）無模型契約驗收（2026-12-05）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**66 檔／1,088 項通過，0 失敗**）。`solver-stagnation-closure.test.ts` 增至 11 項（覆蓋 `closuresSinceReview` 累加、`time_reserve` 排除、指定題與無 `challenge` 舊格式 Critic 歸零、候選 `proposed`/省略歸零與 `withdrawn` 不歸零、純 closure 無結果指紋之 `progress.md` 分支與 JSONL 頂層 `challenge`）；`coordinator.md` 5,311 bytes，`domain-solver.md`／`recovery-critic.md` 不動。
+- **r24 擴充（§3.7 `undelivered_skill_refs` 差集與階段重觸發）無模型契約驗收（2026-12-05）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**67 檔／1,101 項通過，0 失敗**）。落點 `apps/launcher/src/control-service.ts`（`skillRefsHintState` 取代 `skillRefsUndelivered`、`undeliveredSkillRefs(deliveredFiles)` 差集、`coordinatorRedirectApplies` 由 M2 `solverPredatesRedirect` 共用）。新增 `tests/contract/r24-undelivered-skill-refs-retrigger.test.ts`（13 項：同基名跨 Skill 鍵、`files: []` 與重複鍵不推進、缺 `files` 舊紀錄、真實呈現路徑與 prepare 未呈現；宿主 `recon.note`／直寫 store／混合三種工作簿來源；Critic 具名／無名與 `redirect` 路線、Coordinator 具名／單題無名／雙題無名 `redirect`、`challenge: null` 不通配；讀已安裝 Skill 失敗仍提交、差集為空不帶鍵）。既有 r21／M2 斷言未改動即通過；移除判據 (c) 的變異使 7 項失敗。角色檔與 Skill 檔不動。
 - **待驗證邊界**：上述驗收僅證明宿主機械計算、權限隔離、設定檔接線與角色契約正確；實際解題率、Critic 審查準確度、Coordinator 拆寫問題與 `solver.closure` 的真實行為收益，須待另行授權的真實模型批次驗證。

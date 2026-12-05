@@ -646,22 +646,52 @@ export class ControlService {
     return {provenance:{refKinds:this.challengeRefKinds(run,challenge),refSeq,entrySeq,lastCriticSeq},unreviewedRefutations};
   }
   /**
-   * Role-review design §3.6 (r21): a domain-solver assign is a decision point. When the challenge already has active workbook entries and no
-   * working-role projection of it has carried a skill_references block, the assign reply lists installed reference files for the Coordinator to name.
+   * Role-review design §3.6 (r21) / §3.7 (r24): a domain-solver assign is a decision point. When the challenge has active workbook entries and
+   * (a) no presented projection of it has newly carried a reference file, (b) every such delivery predates its first visible workbook entry, or
+   * (c) none happened since the latest applicable Critic note or Coordinator redirect, the assign reply lists the installed reference files not
+   * yet presented for that challenge. Pure audit sequence; returns the delivered file keys (`skill/ref.md`) or null when no hint applies.
    */
-  private skillRefsUndelivered(role:Role,challenge:string):boolean {
+  private skillRefsHintState(role:Role,challenge:string):{deliveredFiles:Set<string>}|null {
     const settings=this.contextSettings(),store=this.options.experienceStore;
-    if(role!=='domain-solver'||!settings.methodIndex||!settings.skillReferences||!store||!settings.workbook)return false;
-    if(!activeEntries(store.allRecords(this.options.runId??'run',challenge)).length)return false;
-    return !this.audit.some(a=>{
+    if(role!=='domain-solver'||!settings.methodIndex||!settings.skillReferences||!store||!settings.workbook)return null;
+    if(!activeEntries(store.allRecords(this.options.runId??'run',challenge)).length)return null;
+    let firstWorkbookSeq:number|null=null,lastNewFileSeq:number|null=null,lastUnknownBlockSeq:number|null=null,lastReviewOrRedirectSeq:number|null=null;
+    const deliveredFiles=new Set<string>();
+    for(const a of [...this.audit].sort((x,y)=>x.seq-y.seq)) {
+      if(!a.allow)continue;
       const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
-      return a.allow&&a.op==='context.presented'&&d?.challenge===challenge&&!!d.skill_references;
-    });
+      if(!d)continue;
+      if(a.op==='workbook.entry'&&d.challenge===challenge&&firstWorkbookSeq===null)firstWorkbookSeq=a.seq;
+      if(a.op==='context.presented'&&d.challenge===challenge&&d.skill_references&&typeof d.skill_references==='object') {
+        const sr=d.skill_references as Record<string,unknown>;
+        if(Array.isArray(sr.files)) {
+          let addedNew=false;
+          for(const f of sr.files)if(typeof f==='string'&&!deliveredFiles.has(f)){deliveredFiles.add(f);addedNew=true;}
+          if(addedNew)lastNewFileSeq=a.seq;
+        } else lastUnknownBlockSeq=a.seq;
+      }
+      if(a.op==='progress.note') {
+        if(a.role==='recovery-critic'&&(d.challenge===undefined||typeof d.challenge==='string')
+          &&criticReviewApplies({seq:a.seq,...(typeof d.challenge==='string'?{challenge:d.challenge}:{})},challenge))lastReviewOrRedirectSeq=a.seq;
+        if(a.role==='coordinator'&&d.route==='redirect'&&this.coordinatorRedirectApplies(d,challenge))lastReviewOrRedirectSeq=a.seq;
+      }
+    }
+    const effectiveDeliverySeq=lastNewFileSeq===null&&lastUnknownBlockSeq===null?null:Math.max(lastNewFileSeq??-1,lastUnknownBlockSeq??-1);
+    if(effectiveDeliverySeq===null)return {deliveredFiles};
+    if(firstWorkbookSeq!==null&&effectiveDeliverySeq<firstWorkbookSeq)return {deliveredFiles};
+    if(lastReviewOrRedirectSeq!==null&&effectiveDeliverySeq<lastReviewOrRedirectSeq)return {deliveredFiles};
+    return null;
   }
-  private async undeliveredSkillRefs():Promise<{undelivered_skill_refs?:string[]}> {
+  /** Installed reference files whose `skill/ref.md` key is not yet presented for the challenge; a failed installed-skill read folds into no hint. */
+  private async undeliveredSkillRefs(deliveredFiles:ReadonlySet<string>):Promise<{undelivered_skill_refs?:string[]}> {
     const installed=await this.getInstalledSkills().catch(()=>[] as InstalledSkill[]);
-    const refs=installed.flatMap(s=>s.references.map(r=>s.referenceNotes[r]?`${r} — ${s.referenceNotes[r]}`:r));
+    const refs=installed.flatMap(s=>s.references.filter(r=>!deliveredFiles.has(`${s.name}/${r}.md`)).map(r=>s.referenceNotes[r]?`${r} — ${s.referenceNotes[r]}`:r));
     return refs.length?{undelivered_skill_refs:refs}:{};
+  }
+  /** One rule for whether a Coordinator `redirect` note applies to a challenge (M2 and r24): unnamed applies only in single-challenge runs; null never matches. */
+  private coordinatorRedirectApplies(detail:Record<string,unknown>,challenge:string):boolean {
+    if(detail.challenge===undefined)return (this.options.challenges?.length??0)<=1;
+    return typeof detail.challenge==='string'&&detail.challenge===challenge;
   }
   /**
    * Role-review design §3.6 (M1/M3): non-blocking reminders on a Coordinator progress.note; the note itself is always accepted.
@@ -1777,10 +1807,11 @@ export class ControlService {
         this.record(binding.sessionID,'assign',true,undefined,{role,challenge,version});return {challenge,version};
       };
       if(version)return {execute:async()=>{await this.packages.candidateBytes(this.options.runId??'run',challenge!,version,()=>this.live(binding));
-        const committed=await this.serial(commit);return this.skillRefsUndelivered(role,challenge!)?{...committed,...await this.undeliveredSkillRefs()}:committed;}};
+        const committed=await this.serial(commit);const hint=this.skillRefsHintState(role,challenge!);return hint?{...committed,...await this.undeliveredSkillRefs(hint.deliveredFiles)}:committed;}};
       const committed=commit();
       // r21: the committed declaration is unchanged; only the installed-skill read happens outside the queue.
-      return this.skillRefsUndelivered(role,challenge!)?{execute:async()=>({...committed,...await this.undeliveredSkillRefs()})}:committed;
+      const hint=this.skillRefsHintState(role,challenge!);
+      return hint?{execute:async()=>({...committed,...await this.undeliveredSkillRefs(hint.deliveredFiles)})}:committed;
     }
     if(name==='verification.read') {
       if(binding.role!=='coordinator')throw new ControlDenied('tool not permitted');
@@ -2327,13 +2358,12 @@ export class ControlService {
    * Pure audit sequence: legacy redirects without a challenge apply only in single-challenge runs; a child with no creation record is never blocked.
    */
   private solverPredatesRedirect(child: Binding): boolean {
-    const single = (this.options.challenges?.length ?? 0) <= 1;
     let redirectSeq: number | null = null, registerSeq: number | null = null, bindSeq: number | null = null;
     for (const a of this.audit) {
       if (!a.allow) continue;
       const d = (a.detail && typeof a.detail === 'object' ? a.detail : {}) as Record<string, unknown>;
       if (a.op === 'progress.note' && a.role === 'coordinator' && d.route === 'redirect'
-        && (d.challenge === child.challengeId || (d.challenge === undefined && single))) redirectSeq = a.seq;
+        && child.challengeId !== undefined && this.coordinatorRedirectApplies(d, child.challengeId)) redirectSeq = a.seq;
       if (a.op === 'dispatch.register' && child.dispatchCallID !== undefined && d.callID === child.dispatchCallID && registerSeq === null) registerSeq = a.seq;
       if (a.op === 'bind' && a.sessionID === child.sessionID && bindSeq === null) bindSeq = a.seq;
     }
