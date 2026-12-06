@@ -51,9 +51,15 @@
         "maxHttpHops": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "G design §4.6: total sent HTTP hops per run across all targets. Absent takes the launcher default 5000." },
         "targetUnreachableRefusals": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "G design §4.7: refused connections to a challenge target before the host rechecks it with one TCP connect; 0 turns the judgement off. Absent takes the launcher default 10." },
         "targetUnreachableSpanMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "G design §4.7: minimum milliseconds between the first and the latest counted refusal before the recheck. Absent takes the launcher default 300000." },
-        "reconClosureReserve": { "type": "integer", "minimum": 1, "description": "Explicit closure reserve R within B, not extra calls: closure starts at B-R and exhaustion at B. Configure both safe integers together with 0<R<B, validated by loadReleaseProfile. Both fields absent means OFF/unavailable." }
+        "reconClosureReserve": { "type": "integer", "minimum": 1, "description": "Explicit closure reserve R within B, not extra calls: closure starts at B-R and exhaustion at B. Configure both safe integers together with 0<R<B, validated by loadReleaseProfile. Both fields absent means OFF/unavailable." },
+        "allowHttpBatch": { "type": "boolean", "description": "G design §4.6: opt-in for the concurrent http.batch tool. Absent or false keeps the single-request surface." },
+        "allowCallbackRespond": { "type": "boolean", "description": "G design §5.5: opt-in for host-managed static TCP replies on callback channels. Absent or false keeps receive-only." },
+        "solverStagnationThreshold": { "type": "integer", "minimum": 2, "maximum": 9007199254740991, "description": "Role-review design §3.2 (M5): consecutive identical http.request/job.run outcomes within one domain-solver execution that switch it to closure. Absent means off." },
+        "solverClosureReserveMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (M5): remaining binding time in ms at or below which a running domain-solver switches to closure. Absent means off." },
+        "solverClosureAfterModelCalls": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (M5): admitted model calls within one domain-solver execution after which it switches to closure. Absent means off." },
+        "solverClosureNoCandidateReserveMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (r27): smaller time reserve in ms used while the challenge has no active proposed workbook candidate and no package published in this run. Requires solverClosureReserveMs and must not exceed it (checked by loadReleaseProfile). Absent keeps the single reserve." }
       },
-      "dependentRequired": { "reconMaxModelCalls": ["reconClosureReserve"], "reconClosureReserve": ["reconMaxModelCalls"] },
+      "dependentRequired": { "reconMaxModelCalls": ["reconClosureReserve"], "reconClosureReserve": ["reconMaxModelCalls"], "solverClosureNoCandidateReserveMs": ["solverClosureReserveMs"] },
       "additionalProperties": false
     },
     "os": { "type": "object", "required": ["platform"], "properties": { "platform": { "enum": ["macos", "linux"] } }, "additionalProperties": false },

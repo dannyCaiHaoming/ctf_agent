@@ -206,8 +206,9 @@ export function createHttpTools(options: HttpToolOptions) {
       const method = parseMethod(args.method);
       const url = parseUrl(args.url, authorizedByOrigin);
       const headers = parseHeaders(args.headers);
-      if (options.enforceHostHeaderScope && typeof headers.host === 'string') {
-        if (/[\s\r\n\0]/.test(headers.host) || !allowedHostValues.has(headers.host.toLowerCase())) {
+      const hostHeader = findHeader(headers, 'host');
+      if (options.enforceHostHeaderScope && hostHeader !== undefined) {
+        if (/[\s\r\n\0]/.test(hostHeader) || !allowedHostValues.has(hostHeader.toLowerCase())) {
           throw new HttpRefused('scope');
         }
       }
@@ -388,14 +389,31 @@ function parseHeaders(value: unknown): OutgoingHttpHeaders {
   const entries = Object.entries(value);
   if (entries.length > MAX_HEADER_COUNT) throw new HttpRefused('header');
   const headers: OutgoingHttpHeaders = {};
+  const seen = new Set<string>();
   for (const [rawName, rawValue] of entries) {
     try { validateHeaderName(rawName); } catch { throw new HttpRefused('header'); }
-    const name = rawName.toLowerCase();
+    const lower = rawName.toLowerCase();
     if (typeof rawValue !== 'string' || Buffer.byteLength(rawValue) > MAX_HEADER_VALUE) throw new HttpRefused('header');
-    if (REFUSED_REQUEST_HEADERS.has(name) || name.startsWith('proxy-')) throw new HttpRefused('header');
-    headers[name] = rawValue;
+    if (REFUSED_REQUEST_HEADERS.has(lower) || lower.startsWith('proxy-')) throw new HttpRefused('header');
+    // Names differing only in case are ambiguous on the wire; refuse instead of letting one win.
+    if (seen.has(lower)) throw new HttpRefused('header');
+    seen.add(lower);
+    // The caller's spelling is sent as given; servers may compare names case-sensitively.
+    headers[rawName] = rawValue;
   }
   return headers;
+}
+
+/** Case-insensitive lookup in headers produced by parseHeaders (names are unique ignoring case). */
+function findHeader(headers: OutgoingHttpHeaders, lowerName: string): string | undefined {
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() === lowerName && typeof value === 'string') return value;
+  }
+  return undefined;
+}
+
+function hasHeader(headers: OutgoingHttpHeaders, lowerName: string): boolean {
+  return Object.keys(headers).some(name => name.toLowerCase() === lowerName);
 }
 
 function parseBody(text: unknown, base64: unknown): Buffer | undefined {
@@ -483,7 +501,7 @@ function send(input: SendInput): Promise<Sent> {
   const { url, address } = input;
   const headers: OutgoingHttpHeaders = { ...input.headers };
   const cookie = input.jar.header(url);
-  if (cookie && !('cookie' in headers)) headers.cookie = cookie;
+  if (cookie && !hasHeader(headers, 'cookie')) headers.cookie = cookie;
   if (input.body) headers['content-length'] = String(input.body.length);
   const secure = url.protocol === 'https:';
   return new Promise((resolvePromise, reject) => {

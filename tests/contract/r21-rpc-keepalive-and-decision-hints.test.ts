@@ -244,24 +244,26 @@ describe('r21 §3: stop_and_report reminders for open hypotheses and post-Critic
     const h = await note('solver-x', {slot: 'hypotheses', status: 'open', text: 'synthetic open hypothesis'});
     const before = service.audit.filter(a => a.op === 'progress.note' && a.allow).length;
     // r22: the open question (default status open) is listed after the open hypothesis.
-    expect((await stop(call)).warnings).toEqual([expect.stringContaining(`X: open hypotheses [${h.id}]`), expect.stringContaining(`X: open questions [${q.id}]`)]);
+    // r28: with no applicable Critic note yet, working-role facts/hypotheses are also listed.
+    expect((await stop(call)).warnings).toEqual([expect.stringContaining(`X: open hypotheses [${h.id}]`), expect.stringContaining(`X: open questions [${q.id}]`), expect.stringContaining(`X: no applicable recovery-critic note yet for workbook entries [${h.id}]`)]);
     expect(service.audit.filter(a => a.op === 'progress.note' && a.allow)).toHaveLength(before + 1);
     expect(await stop(call, {skip_review_reason: 'deadline reached'})).not.toHaveProperty('warnings');
-    await note('solver-x', {slot: 'hypotheses', status: 'supported', text: 'synthetic hypothesis supported', supersedes: h.id});
-    expect((await stop(call)).warnings).toEqual([expect.stringContaining(`X: open questions [${q.id}]`)]);
+    const hs = await note('solver-x', {slot: 'hypotheses', status: 'supported', text: 'synthetic hypothesis supported', supersedes: h.id});
+    const noCritic = expect.stringContaining(`X: no applicable recovery-critic note yet for workbook entries [${hs.id}]`);
+    expect((await stop(call)).warnings).toEqual([expect.stringContaining(`X: open questions [${q.id}]`), noCritic]);
     await note('recon-x', {...OPEN_QUESTION, status: 'answered', supersedes: q.id});
-    expect(await stop(call)).not.toHaveProperty('warnings');
+    expect((await stop(call)).warnings).toEqual([noCritic]);
   });
 
   it('lists facts/hypotheses written by working roles after the latest Critic note for that challenge; a newer Critic note clears it', async () => {
     const {call, note} = serviceFixture();
     const q1 = await note('recon-x', OPEN_QUESTION);
     const openQ = (ids: number[]) => expect.stringContaining(`X: open questions [${ids.join(',')}]`);
-    await note('recon-x', {slot: 'facts', text: 'synthetic fact before review'});
-    // No Critic note yet: nothing to date entries against. X's open question is reminded on X only.
-    await note('recon-y', {slot: 'facts', text: 'synthetic fact on Y before any review'});
-    expect(await stop(call, {challenge: 'Y'})).not.toHaveProperty('warnings');
-    expect((await stop(call)).warnings).toEqual([openQ([q1.id])]);
+    const fx0 = await note('recon-x', {slot: 'facts', text: 'synthetic fact before review'});
+    // No Critic note yet: r28 lists each challenge's working-role entries as unreviewed. X's open question is reminded on X only.
+    const fy0 = await note('recon-y', {slot: 'facts', text: 'synthetic fact on Y before any review'});
+    expect((await stop(call, {challenge: 'Y'})).warnings).toEqual([expect.stringContaining(`Y: no applicable recovery-critic note yet for workbook entries [${fy0.id}]`)]);
+    expect((await stop(call)).warnings).toEqual([openQ([q1.id]), expect.stringContaining(`X: no applicable recovery-critic note yet for workbook entries [${fx0.id}]`)]);
     // A Critic review never closes a question.
     await critic(call);
     expect((await stop(call)).warnings).toEqual([openQ([q1.id])]);
@@ -295,5 +297,45 @@ describe('r21 §3: stop_and_report reminders for open hypotheses and post-Critic
     expect((await stop(call)).warnings).toEqual([expect.stringContaining('open hypotheses'), expect.stringContaining('open questions'), expect.stringContaining('after the latest Critic review')]);
     vi.spyOn((service as any).reachability, 'snapshot').mockReturnValue({X: {active: true}});
     expect(await stop(call)).not.toHaveProperty('warnings');
+  });
+
+  // r28: with no applicable Critic note for a challenge, working-role facts/hypotheses get a non-blocking reminder.
+  const NO_CRITIC = 'no applicable recovery-critic note yet';
+  const stopAll = (call: ReturnType<typeof serviceFixture>['call']) =>
+    call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop'});
+
+  it('r28: an empty workbook or only Coordinator questions does not trigger the no-Critic reminder', async () => {
+    const {call} = serviceFixture();
+    expect(await stop(call)).not.toHaveProperty('warnings');
+    const q = await call('root', 'recon.note', {challenge: 'X', slot: 'questions', text: 'coordinator question'});
+    const warnings = (await stop(call)).warnings as string[];
+    expect(warnings).toEqual([expect.stringContaining(`X: open questions [${q.id}]`)]);
+    expect(warnings.some(w => w.includes(NO_CRITIC))).toBe(false);
+  });
+
+  it('r28: an active target_unreachable fact suppresses the no-Critic reminder for that challenge', async () => {
+    const {service, call, note} = serviceFixture();
+    const f = await note('recon-x', {slot: 'facts', text: 'synthetic fact without review'});
+    expect((await stop(call)).warnings).toEqual([expect.stringContaining(`X: ${NO_CRITIC} for workbook entries [${f.id}]`)]);
+    vi.spyOn((service as any).reachability, 'snapshot').mockReturnValue({X: {active: true}});
+    expect(await stop(call)).not.toHaveProperty('warnings');
+  });
+
+  it('r28: a named Critic note on X does not cover Y; an unnamed stop reminds Y only', async () => {
+    const {call, note} = serviceFixture();
+    await note('recon-x', {slot: 'facts', text: 'synthetic fact on X'});
+    const fy = await note('recon-y', {slot: 'facts', text: 'synthetic fact on Y'});
+    await critic(call);
+    expect((await stopAll(call)).warnings).toEqual([expect.stringContaining(`Y: ${NO_CRITIC} for workbook entries [${fy.id}]`)]);
+  });
+
+  it('r28: a legacy Critic note without challenge applies to every challenge', async () => {
+    const {service, call, note} = serviceFixture();
+    await note('recon-x', {slot: 'facts', text: 'synthetic fact on X'});
+    await note('solver-y', {slot: 'hypotheses', status: 'supported', text: 'synthetic supported hypothesis on Y'});
+    expect(((await stopAll(call)).warnings as string[]).filter(w => w.includes(NO_CRITIC))).toHaveLength(2);
+    await call('critic', 'progress.note', {stage: 'recovery', route: 'continue', summary: 'synthetic legacy review'});
+    expect(service.audit.some(a => a.op === 'progress.note' && a.allow && a.role === 'recovery-critic' && (a.detail as any)?.challenge === undefined)).toBe(true);
+    expect(await stopAll(call)).not.toHaveProperty('warnings');
   });
 });

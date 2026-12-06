@@ -151,7 +151,7 @@
 | --- | --- |
 | `method` | 預設 `GET`；允許 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`、`OPTIONS`；不允許 `CONNECT`、`TRACE` |
 | `url` | 絕對 URL；scheme、host、port 必須與題目 `target` 的 origin 完全相同（第 4.2 節） |
-| `headers` | 最多 20 項，單值 ≤ 2 KiB；拒絕 `connection`、`keep-alive`、`transfer-encoding`、`content-length`、`upgrade`、`proxy-*`；允許 `Host`（CTF 虛擬主機需要），連線位址仍由第 4.2 節決定 |
+| `headers` | 最多 20 項，單值 ≤ 2 KiB；拒絕 `connection`、`keep-alive`、`transfer-encoding`、`content-length`、`upgrade`、`proxy-*`（大小寫不敏感）；允許 `Host`（CTF 虛擬主機需要），連線位址仍由第 4.2 節決定。r27：鍵名按呼叫方原樣大小寫送出；僅大小寫不同的重複鍵整個請求拒絕（`header`）；`Host` 白名單與 `Cookie` 判定大小寫不敏感，呼叫方顯式給 `Cookie`（含空字串）時 cookie jar 不再補寫 |
 | `body`、`body_base64` 或 `body_path` | 三者互斥；`body`／`body_base64` 解碼後 ≤ 64 KiB，`body_path` 由宿主直接讀取 ≤ 2 MiB；`body_path` 接受題內虛擬路徑 `work/...`、`published/<ref>.bin` 或 `materials/...`，避免模型手抄二進位 base64 |
 | `follow_redirects` | 預設 `false`；`true` 時最多 5 跳，每一跳都重新核實 origin（第 4.2 節） |
 | `timeout_ms` | 預設 15000，上限 60000 |

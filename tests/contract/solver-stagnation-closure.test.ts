@@ -1,4 +1,4 @@
-import {afterEach, describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -376,5 +376,154 @@ describe('M5: optional domain-solver closure', () => {
     expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
     await f.call('sx', 'recon.note', {slot: 'candidate', status: 'withdrawn', supersedes: cand.id, text: 'synthetic withdrawn'});
     expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
+  });
+});
+
+// r27: optional no-candidate time reserve. Fixed Date.now; the reserve choice reads only publications and workbook rows of this run/challenge.
+describe('r27: solverClosureNoCandidateReserveMs', () => {
+  const FULL = 480000, SMALL = 120000;
+  let now = 1_900_000_000_000;
+  const freeze = () => { now = 1_900_000_000_000; const spy = vi.spyOn(Date, 'now').mockImplementation(() => now); clean.push(() => spy.mockRestore()); };
+  const setup = (budget: Partial<RunBudget> = {solverClosureReserveMs: FULL, solverClosureNoCandidateReserveMs: SMALL}) => {
+    const f = fixture(budget);
+    freeze();
+    const remaining = (session: string, ms: number) => { f.service.bindings.get(session)!.expiresAt = now + ms; };
+    const check = async (session: string) => outcomeOf(f.before(session, 'job.run'));
+    const fakePackages = (entries: Array<{run: string; challenge: string; kind: string}>) => {
+      const real = f.service.publicationSnapshot.bind(f.service);
+      (f.service as any).publicationSnapshot = () => [...real(), ...entries.map((s, i) => ({ref: `pkg-${i}`, sha256: '0'.repeat(64), size: 1, source: {...s, sessionID: 'eng', execution: null}}))];
+    };
+    return {...f, remaining, check, fakePackages};
+  };
+  const outcomeOf = (p: Promise<unknown>) => p.then(() => 'allowed', (e: Error) => e.message);
+
+  it('without candidates uses the smaller reserve with an inclusive boundary and records one event', async () => {
+    const f = setup();
+    f.remaining('sx', 300000); expect(await f.check('sx')).toBe('allowed');
+    f.remaining('sx', SMALL + 1); expect(await f.check('sx')).toBe('allowed');
+    expect(f.closures()).toHaveLength(0);
+    f.remaining('sx', SMALL); expect(await f.check('sx')).toMatch('solver closure');
+    expect(f.closures()).toHaveLength(1);
+    expect(f.closures()[0]!.detail).toMatchObject({trigger: 'time_reserve', remainingMs: SMALL, reserveMs: SMALL, execution: 'ex-sx'});
+    f.remaining('sx', 60000); expect(await f.check('sx')).toMatch('solver closure');
+    expect(f.closures()).toHaveLength(1);
+    f.remaining('sx', 0); expect(await f.check('sx')).toMatch('binding lapsed');
+    f.remaining('sx', -5); expect(await f.check('sx')).toMatch('binding lapsed');
+  });
+
+  it('a candidate withdrawn while exploring keeps the smaller reserve; another active proposed candidate restores the full one', async () => {
+    const f = setup();
+    f.remaining('sx', 600000);
+    const cand = await f.call('sx', 'recon.note', {slot: 'candidate', text: 'synthetic candidate'});
+    await f.call('sx', 'recon.note', {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: cand.id});
+    f.remaining('sx', 300000); expect(await f.check('sx')).toBe('allowed');
+    expect(f.closures()).toHaveLength(0);
+    await f.call('sx', 'recon.note', {slot: 'candidate', text: 'another synthetic candidate'});
+    expect(await f.check('sx')).toMatch('solver closure');
+    expect(f.closures()).toHaveLength(1);
+    expect(f.closures()[0]!.detail).toMatchObject({trigger: 'time_reserve', remainingMs: 300000, reserveMs: FULL});
+  });
+
+  it('closure is one-way within an execution; the next execution re-evaluates from its own state', async () => {
+    const f = setup();
+    f.remaining('sx', 300000);
+    const cand = await f.call('sx', 'recon.note', {slot: 'candidate', text: 'synthetic candidate'});
+    expect(await f.check('sx')).toMatch('solver closure');
+    expect(f.closures()[0]!.detail).toMatchObject({trigger: 'time_reserve', reserveMs: FULL});
+    await f.call('sx', 'recon.note', {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: cand.id});
+    expect(await f.check('sx')).toMatch('solver closure');
+    expect((await f.state('sx')).closure).toEqual({state: 'closure', reason: 'time_reserve', stop: null, run_stop: null});
+    expect(f.closures()).toHaveLength(1);
+    (f.service as any).executions.get('ex-sx').state = 'completed';
+    f.solver('sx', 'X', 'ex-sx-2');
+    f.remaining('sx', 300000);
+    expect(await f.check('sx')).toBe('allowed');
+    expect((await f.state('sx')).closure).toEqual({state: 'exploration', reason: null, stop: null, run_stop: null});
+    expect(f.closures()).toHaveLength(1);
+  });
+
+  it('a plain artifact does not count; another run\'s package does not count; this run\'s package does', async () => {
+    const f = setup();
+    f.remaining('sx', 300000);
+    await f.call('sx', 'workspace.write', {path: 'work/note.txt', content: 'synthetic'});
+    await f.call('sx', 'artifact.publish', {source: 'file', path: 'work/note.txt'});
+    expect(f.service.publicationSnapshot().some(p => p.source.challenge === 'X' && p.source.kind === 'file')).toBe(true);
+    expect(await f.check('sx')).toBe('allowed');
+    f.fakePackages([{run: 'B', challenge: 'X', kind: 'package'}, {run: 'A', challenge: 'Y', kind: 'package'}]);
+    expect(await f.check('sx')).toBe('allowed');
+    expect(f.closures()).toHaveLength(0);
+    f.fakePackages([{run: 'A', challenge: 'X', kind: 'package'}]);
+    expect(await f.check('sx')).toMatch('solver closure');
+    expect(f.closures()[0]!.detail).toMatchObject({trigger: 'time_reserve', reserveMs: FULL, challengeId: 'X'});
+  });
+
+  it('a candidate on one challenge does not change another challenge\'s reserve', async () => {
+    const f = setup();
+    f.remaining('sx', 300000); f.remaining('sy', 300000);
+    await f.call('sx', 'recon.note', {slot: 'candidate', text: 'synthetic candidate on X'});
+    expect(await f.check('sy')).toBe('allowed');
+    expect(await f.check('sx')).toMatch('solver closure');
+    expect(f.closures().map(r => (r.detail as any).challengeId)).toEqual(['X']);
+  });
+
+  it('an unavailable workbook (disabled or no store) keeps the full reserve', async () => {
+    const off = setup();
+    (off.service as any).options.context = {workbook: false};
+    off.remaining('sx', 300000);
+    expect(await off.check('sx')).toMatch('solver closure');
+    expect(off.closures()[0]!.detail).toMatchObject({reserveMs: FULL});
+    const none = setup();
+    (none.service as any).options.experienceStore = undefined;
+    none.remaining('sx', 300000);
+    expect(await none.check('sx')).toMatch('solver closure');
+    expect(none.closures()[0]!.detail).toMatchObject({reserveMs: FULL});
+  });
+
+  it('without the field the single reserve applies unchanged', async () => {
+    const f = setup({solverClosureReserveMs: FULL});
+    f.remaining('sx', 300000);
+    expect(await f.check('sx')).toMatch('solver closure');
+    expect(f.closures()[0]!.detail).toMatchObject({trigger: 'time_reserve', remainingMs: 300000, reserveMs: FULL});
+  });
+
+  it('ControlService, loadReleaseProfile and the JSON schema agree on valid and invalid values', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'solver-nocand-profile-'));
+    clean.push(() => rmSync(dir, {recursive: true, force: true}));
+    let i = 0;
+    const load = (extraBudget: Record<string, unknown>) => {
+      const file = join(dir, `p${++i}.json`);
+      writeFileSync(file, JSON.stringify({profileId: 'synthetic-nocand', opencode: {configPath: './opencode.json'}, reference: {enabled: false},
+        budget: {wallClockMs: 600000, maxSteps: 50, maxToolJobs: 20, maxObservableTokens: 50000, ...extraBudget}, os: {platform: 'macos'}}));
+      return loadReleaseProfile(file);
+    };
+    const schema = JSON.parse(readFileSync('config/release-profile.schema.json', 'utf8'));
+    const budgetSchema = schema.properties.budget;
+    const field = budgetSchema.properties.solverClosureNoCandidateReserveMs;
+    expect(field).toMatchObject({type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER});
+    expect(budgetSchema.dependentRequired.solverClosureNoCandidateReserveMs).toEqual(['solverClosureReserveMs']);
+    expect(budgetSchema.properties).toMatchObject({
+      allowHttpBatch: {type: 'boolean'}, allowCallbackRespond: {type: 'boolean'},
+      solverStagnationThreshold: {type: 'integer', minimum: 2}, solverClosureReserveMs: {type: 'integer', minimum: 1}, solverClosureAfterModelCalls: {type: 'integer', minimum: 1}
+    });
+    const schemaAccepts = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= field.minimum && v <= field.maximum;
+
+    expect((await load({})).budget.solverClosureNoCandidateReserveMs).toBeUndefined();
+    expect(() => fixture({})).not.toThrow();
+    for (const ok of [1, SMALL, FULL]) {
+      expect((await load({solverClosureReserveMs: FULL, solverClosureNoCandidateReserveMs: ok})).budget.solverClosureNoCandidateReserveMs).toBe(ok);
+      expect(() => fixture({solverClosureReserveMs: FULL, solverClosureNoCandidateReserveMs: ok})).not.toThrow();
+      expect(schemaAccepts(ok)).toBe(true);
+    }
+    // Missing reserve: rejected by both entries and by the schema's dependentRequired.
+    await expect(load({solverClosureNoCandidateReserveMs: SMALL})).rejects.toThrow('invalid budget.solverClosureNoCandidateReserveMs');
+    expect(() => fixture({solverClosureNoCandidateReserveMs: SMALL})).toThrow('invalid solver closure no-candidate reserve');
+    // Larger than the reserve: a cross-field rule the schema cannot state; both entries reject it.
+    await expect(load({solverClosureReserveMs: FULL, solverClosureNoCandidateReserveMs: FULL + 1})).rejects.toThrow('invalid budget.solverClosureNoCandidateReserveMs');
+    expect(() => fixture({solverClosureReserveMs: FULL, solverClosureNoCandidateReserveMs: FULL + 1})).toThrow('invalid solver closure no-candidate reserve');
+    for (const bad of [0, -1, 1.5, '120000', Number.MAX_SAFE_INTEGER + 1]) {
+      expect(schemaAccepts(bad)).toBe(false);
+      await expect(load({solverClosureReserveMs: Number.MAX_SAFE_INTEGER, solverClosureNoCandidateReserveMs: bad})).rejects.toThrow('invalid budget.solverClosureNoCandidateReserveMs');
+      expect(() => fixture({solverClosureReserveMs: Number.MAX_SAFE_INTEGER, solverClosureNoCandidateReserveMs: bad as number})).toThrow('invalid solver closure no-candidate reserve');
+    }
   });
 });

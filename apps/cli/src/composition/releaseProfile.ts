@@ -100,7 +100,9 @@ export interface ReleaseProfile {
     /** G §4.7: refused connections before the TCP recheck (integer ≥0, 0 turns the judgement off; absent takes 10) and the minimum span in ms between the first and latest one (positive integer; absent takes 300000). */
     targetUnreachableRefusals?: number; targetUnreachableSpanMs?: number;
     /** Optional mechanical domain-solver closure triggers: consecutive identical outcome streak (integer ≥2), wall-clock reserve before deadline (positive integer ms) and admitted model calls per execution (integer ≥1). Absent means disabled. */
-    solverStagnationThreshold?: number; solverClosureReserveMs?: number; solverClosureAfterModelCalls?: number };
+    solverStagnationThreshold?: number; solverClosureReserveMs?: number; solverClosureAfterModelCalls?: number;
+    /** r27: smaller wall-clock reserve (positive integer ms, ≤ solverClosureReserveMs, which it requires) used while the challenge has no active proposed workbook candidate and no package published in this run. Absent keeps the single reserve. */
+    solverClosureNoCandidateReserveMs?: number };
   os: { platform: 'macos' | 'linux' };
   deployment?: DeploymentSettings;
 }
@@ -156,7 +158,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('invalid budget');
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
-  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls']);
+  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
   }
@@ -188,6 +190,11 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   const solverAfterCalls = budget.solverClosureAfterModelCalls;
   if (solverAfterCalls !== undefined && (typeof solverAfterCalls !== 'number' || !Number.isSafeInteger(solverAfterCalls) || solverAfterCalls < 1)) {
     throw new Error('invalid budget.solverClosureAfterModelCalls');
+  }
+  const solverNoCandidateReserve = budget.solverClosureNoCandidateReserveMs;
+  if (solverNoCandidateReserve !== undefined && (typeof solverNoCandidateReserve !== 'number' || !Number.isSafeInteger(solverNoCandidateReserve) || solverNoCandidateReserve <= 0
+    || typeof solverReserve !== 'number' || solverNoCandidateReserve > solverReserve)) {
+    throw new Error('invalid budget.solverClosureNoCandidateReserveMs');
   }
   if (profile.deployment !== undefined) assertDeploymentSettings(profile.deployment);
 }

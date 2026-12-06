@@ -86,3 +86,21 @@ it('refuses a batch from a role without http permission and keeps the single-req
   const single = await c.handle('a', 'tool.execute', { tool: 'http.request', args: { url: `${target}/single` }, callID: 'single-1' });
   expect(single).toMatchObject({ status: 200 });
 });
+
+it('r27: refuses a case-duplicate or mixed-case forbidden header per item and keeps valid items with their header case', async () => {
+  const seen: Array<{ url: string; raw: string[] }> = [];
+  const target = await server((req, res) => { seen.push({ url: req.url ?? '/', raw: [...req.rawHeaders] }); res.writeHead(200); res.end('ok'); });
+  const { c } = await fixture(target);
+  const result = await batch(c, 'a', [
+    { url: `${target}/dup`, headers: { Authorization: '1', authorization: '2' } },
+    { url: `${target}/forbidden`, headers: { 'Transfer-Encoding': 'chunked' } },
+    { url: `${target}/ok`, headers: { 'X-Custom-Mixed': 'v', Authorization: 'Bearer t' } }
+  ]);
+  expect(result.results[0]).toMatchObject({ ok: false, error: 'header' });
+  expect(result.results[1]).toMatchObject({ ok: false, error: 'header' });
+  expect(result.results[2]).toMatchObject({ ok: true, status: 200 });
+  expect(seen.map(s => s.url)).toEqual(['/ok']);
+  const names = seen[0]!.raw.filter((_v, i) => i % 2 === 0);
+  expect(names).toEqual(expect.arrayContaining(['X-Custom-Mixed', 'Authorization']));
+  expect(names).not.toContain('x-custom-mixed');
+});

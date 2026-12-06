@@ -575,3 +575,101 @@ describe('http.request body_path', () => {
     }
   });
 });
+
+describe('r27 request header name case and case-insensitive duplicates', () => {
+  interface Seen { url: string; raw: string[] }
+  let seen: Seen[];
+  let wire: Counted;
+  let wireOrigin: string;
+
+  beforeAll(async () => {
+    wire = await countedServer((req, res) => {
+      seen.push({ url: req.url ?? '/', raw: [...req.rawHeaders] });
+      if (req.url === '/set-cookie') { res.writeHead(200, { 'set-cookie': 'sid=jar1; Path=/' }); res.end('set'); return; }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`host=${req.headers.host ?? ''}`);
+    });
+    wireOrigin = `http://127.0.0.1:${wire.port}`;
+  });
+  afterAll(() => { wire.server.closeAllConnections?.(); wire.server.close(); });
+  beforeEach(() => { seen = []; wire.connections = 0; wire.requests = 0; });
+
+  const pairs = (raw: string[]) => raw.flatMap((v, i) => i % 2 === 0 ? [[v, raw[i + 1]!] as const] : []);
+  const named = (raw: string[], lower: string) => pairs(raw).filter(([name]) => name.toLowerCase() === lower);
+
+  it('sends header names with the caller\'s exact case', async () => {
+    const tools = toolsFor(wireOrigin);
+    await tools.request({ url: `${wireOrigin}/case`, headers: { Authorization: 'Bearer t', 'X-Signature': 'sig', 'X-Custom-Mixed': 'm' } });
+    const names = pairs(seen[0]!.raw).map(([name]) => name);
+    expect(names).toEqual(expect.arrayContaining(['Authorization', 'X-Signature', 'X-Custom-Mixed']));
+    expect(names).not.toContain('authorization');
+    expect(names).not.toContain('x-signature');
+    expect(names).not.toContain('x-custom-mixed');
+  });
+
+  it('refuses mixed-case forbidden headers before connecting', async () => {
+    const tools = toolsFor(wireOrigin);
+    const forbidden: Record<string, string> = {
+      Connection: 'close', 'Content-Length': '0', 'Proxy-Authorization': 'Basic eA==',
+      'Transfer-Encoding': 'chunked', 'Keep-Alive': 'timeout=5', Upgrade: 'websocket', 'CONTENT-LENGTH': '0', 'PROXY-Connection': 'x'
+    };
+    const results: Record<string, string> = {};
+    for (const [name, value] of Object.entries(forbidden)) results[name] = await outcome(tools.request({ url: `${wireOrigin}/`, headers: { [name]: value } }));
+    expect(Object.values(results).every(code => code === 'header')).toBe(true);
+    expect({ connections: wire.connections, requests: wire.requests }).toEqual({ connections: 0, requests: 0 });
+  });
+
+  it('refuses names that differ only in case before connecting', async () => {
+    const tools = toolsFor(wireOrigin);
+    const duplicates = [
+      { Host: 'a', host: 'b' },
+      { Authorization: '1', authorization: '2' },
+      { Cookie: 'a=1', cookie: 'b=2' },
+      { 'X-Token': '1', 'x-TOKEN': '2' }
+    ];
+    const results = [];
+    for (const headers of duplicates) results.push(await outcome(tools.request({ url: `${wireOrigin}/`, headers })));
+    expect(results).toEqual(['header', 'header', 'header', 'header']);
+    expect({ connections: wire.connections, requests: wire.requests }).toEqual({ connections: 0, requests: 0 });
+  });
+
+  it('checks Host in any case against every authorized virtual host when host scope is enforced', async () => {
+    const resolve = async () => ['127.0.0.1'];
+    const adapter = createHttpTools({
+      target: `http://app.example.test:${wire.port}`,
+      authorizedTargets: [
+        { url: `http://app.example.test:${wire.port}` },
+        { url: `http://api.example.test:${wire.port}` }
+      ],
+      enforceHostHeaderScope: true,
+      jar: new CookieJar(),
+      workDir: root,
+      resolve
+    });
+    const exec = (headers: Record<string, string>) => adapter.request({ url: `http://app.example.test:${wire.port}/`, headers }, {
+      run: 'r27-host', sessionID: 's', callID: String(Math.random()), signal: new AbortController().signal, deadline: Date.now() + 10000
+    });
+    expect((await exec({ Host: 'api.example.test' })).preview).toBe('host=api.example.test');
+    expect((await exec({ HOST: 'API.example.test' })).preview).toBe('host=API.example.test');
+    expect((await exec({ host: `app.example.test:${wire.port}` })).preview).toBe(`host=app.example.test:${wire.port}`);
+    const allowedRequests = wire.requests;
+    expect(await outcome(exec({ Host: 'evil.example.test' }))).toBe('scope');
+    expect(await outcome(exec({ HOST: 'evil.example.test' }))).toBe('scope');
+    expect(await outcome(exec({ hOsT: 'api.example.test\r\nx' }))).not.toBe('allowed');
+    expect(wire.requests).toBe(allowedRequests);
+  });
+
+  it('an explicit Cookie (including empty) replaces the jar cookie instead of adding a second header', async () => {
+    const jar = new CookieJar();
+    const tools = toolsFor(wireOrigin, { jar });
+    await tools.request({ url: `${wireOrigin}/set-cookie` });
+    await tools.request({ url: `${wireOrigin}/jar` });
+    await tools.request({ url: `${wireOrigin}/manual`, headers: { Cookie: 'manual=1' } });
+    await tools.request({ url: `${wireOrigin}/empty`, headers: { Cookie: '' } });
+    const byUrl = Object.fromEntries(seen.map(s => [s.url, named(s.raw, 'cookie')]));
+    expect(byUrl['/jar']).toEqual([['cookie', 'sid=jar1']]);
+    expect(byUrl['/manual']).toEqual([['Cookie', 'manual=1']]);
+    expect(byUrl['/empty']!.length).toBeLessThanOrEqual(1);
+    expect(byUrl['/empty']!.every(([name, value]) => name === 'Cookie' && value === '')).toBe(true);
+  });
+});

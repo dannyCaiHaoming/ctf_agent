@@ -124,6 +124,11 @@ export interface RunBudget {
   solverStagnationThreshold?: number;
   /** Role-review design §3.2 (M5): remaining binding time (ms) at or below which a running domain-solver switches to closure. Positive safe integer; absent means OFF. */
   solverClosureReserveMs?: number;
+  /**
+   * Role-review design §3.2 (r27): optional smaller reserve used while the execution's challenge has no active proposed workbook candidate
+   * and no package published in this run. Requires solverClosureReserveMs and must not exceed it; absent keeps the single reserve.
+   */
+  solverClosureNoCandidateReserveMs?: number;
   /** Role-review design §3.2 (M5): admitted model calls within one domain-solver execution after which it switches to closure. Safe integer >= 1; absent means OFF. */
   solverClosureAfterModelCalls?: number;
 }
@@ -348,6 +353,10 @@ export class ControlService {
     if (stagnation !== undefined && (!Number.isSafeInteger(stagnation) || stagnation < 2)) throw new Error('invalid solver stagnation threshold');
     if (reserve !== undefined && (!Number.isSafeInteger(reserve) || reserve <= 0)) throw new Error('invalid solver closure reserve');
     if (afterCalls !== undefined && (!Number.isSafeInteger(afterCalls) || afterCalls < 1)) throw new Error('invalid solver closure model calls');
+    const noCandidateReserve = options.budget.solverClosureNoCandidateReserveMs;
+    if (noCandidateReserve !== undefined && (!Number.isSafeInteger(noCandidateReserve) || noCandidateReserve <= 0 || reserve === undefined || noCandidateReserve > reserve)) {
+      throw new Error('invalid solver closure no-candidate reserve');
+    }
     this.reachability = new TargetReachability({ refusals, spanMs, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
       onChange: change => this.recordTargetUnreachable(change) });
     this.deployment = effectiveDeployment(options.deployment);
@@ -726,8 +735,8 @@ export class ControlService {
   }
   /**
    * Role-review design §3.6 (M1/M3): non-blocking reminders on a Coordinator progress.note; the note itself is always accepted.
-   * stop_and_report without skip_review_reason: unreviewed refutations, open hypotheses, open questions or post-Critic entries (target not currently
-   * unreachable), or proposed candidates.
+   * stop_and_report without skip_review_reason: unreviewed refutations, open hypotheses, open questions, post-Critic entries or (r28) working-role
+   * entries with no applicable Critic note yet (target not currently unreachable), or proposed candidates.
    * redirect with required_checks: no Coordinator `questions` entry for that challenge since the latest applicable Critic note.
    */
   private coordinatorNoteWarnings(binding:Binding,note:ReturnType<typeof validateProgressNote>):string[] {
@@ -751,6 +760,10 @@ export class ControlService {
           if(lastCritic!=null) {
             const postCritic=activeEntries(rows).filter(e=>(e.slot==='facts'||e.slot==='hypotheses')&&(e.role==='domain-solver'||e.role==='recon')&&(provenance.entrySeq.get(e.id)??0)>lastCritic).map(e=>e.id);
             if(postCritic.length)warnings.push(`${ch}: workbook entries after the latest Critic review [${postCritic.join(',')}] — dispatch recovery-critic to review them before stopping, or set skip_review_reason`);
+          } else {
+            // r28: no applicable Critic note for this challenge yet; working-role facts/hypotheses have never been reviewed.
+            const unreviewedWork=activeEntries(rows).filter(e=>(e.slot==='facts'||e.slot==='hypotheses')&&(e.role==='domain-solver'||e.role==='recon')).map(e=>e.id);
+            if(unreviewedWork.length)warnings.push(`${ch}: no applicable recovery-critic note yet for workbook entries [${unreviewedWork.join(',')}] — dispatch recovery-critic before stopping, or set skip_review_reason`);
           }
         }
         const proposed=activeEntries(rows).filter(e=>e.slot==='candidate'&&(e.status??'proposed')==='proposed').map(e=>e.id);
@@ -1642,10 +1655,24 @@ export class ControlService {
     if (!execution) return;
     const closure = this.solverClosure(execution), reserve = this.options.budget.solverClosureReserveMs;
     if (reserve !== undefined && closure.state === 'exploration') {
+      const noCandidateReserve = this.options.budget.solverClosureNoCandidateReserveMs;
+      const effectiveReserve = noCandidateReserve === undefined || this.hasCandidateOrPackage(execution) ? reserve : noCandidateReserve;
       const remainingMs = binding.expiresAt - Date.now();
-      if (remainingMs <= reserve) this.enterSolverClosure(binding.sessionID, execution, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: Math.max(0, remainingMs), reserveMs: reserve });
+      if (remainingMs <= effectiveReserve) this.enterSolverClosure(binding.sessionID, execution, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: Math.max(0, remainingMs), reserveMs: effectiveReserve });
     }
     return closure;
+  }
+  /**
+   * r27: whether the full time reserve applies to this execution's challenge. True when this run published a package for it or the workbook
+   * holds an active proposed candidate; unknown sources (no challenge, no store, workbook off) also answer true so the reserve never shrinks blindly.
+   */
+  private hasCandidateOrPackage(execution: Execution): boolean {
+    const challenge = execution.challengeId;
+    if (challenge === undefined) return true;
+    if (this.publicationSnapshot().some(p => p.source.run === execution.run && p.source.challenge === challenge && p.source.kind === 'package')) return true;
+    const store = this.options.experienceStore;
+    if (!store || !this.contextSettings().workbook) return true;
+    return activeEntries(store.allRecords(execution.run, challenge)).some(e => e.slot === 'candidate' && (e.status ?? 'proposed') === 'proposed');
   }
   private checkSolverClosure(binding: Binding, name: string): void {
     if (!SOLVER_CLOSURE_DENIED.includes(name)) { this.refreshSolverClosure(binding); return; }
