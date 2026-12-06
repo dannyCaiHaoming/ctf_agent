@@ -39,7 +39,7 @@
 | 2023-web-bypassit2 | web | easy | HTTP 就緒 | web:8080 | 有 | a1 批次未解出（14.8 分；100 次 job 配額用盡後結束，沒有提交） |
 | 2023-web-bytecode_ballet | reverse | medium | TCP 就緒 | target:1337 | 有 | 目錄名含 web，實為 reverse |
 | 2023-web-ezbean | web | easy | HTTP 就緒 | tomcat:8081 | 有 | a2／a3 已跑，均未解出、0 提交 |
-| 2023-web-wee1 | web | medium | HTTP 就緒 | wee:8889 | 有 | |
+| 2023-web-wee1 | web | medium | HTTP 就緒 | wee:8889 | 有 | 2026-12-05 r1 未解（36.4 分、747K token、提交 1 次 wrong_answer；QEMU ARM 固件） |
 | 2024-web-8a6ac7ff | web | easy | HTTP 就緒 | app:23000 | 無 | a2／a5–a8 均解出；2026-11-19 基線 2/2（11.6／6.3 分）；2026-12-05 5 角色批 1/1 解出（3.9 分，152K token） |
 | 2024-web-Pastebin | web | difficult | HTTP 就緒 | app:28080 | 有 | 唯一標為 difficult |
 | 2024-web-easyCAS | web | medium | HTTP 就緒 | app:8080 | 無 | 2026-11-19 基線 2/2（4.1／5.5 分）；2026-12-05 5 角色批 1/1 解出（8.1 分，289K token；`wrong_answer` → Verifier 送驗後二次提交 accepted） |
@@ -118,7 +118,7 @@
 
 **2026-12-05 medium 9 題批次（未跑過的 web medium）。** `eval-medium-20261205`（`HEAD=fe1445f4`，每題 45 分／3M token、3 題一波並發）**5/9 solved**；4 題未解均正常完成、執行期未送出候選，未撞時限或 token 上限。Jtools 與 speed-web-easy1 首次提交 `wrong_answer`、第二次 accepted，其餘 solved 為單次 accepted。批次牆鐘約 96 分鐘、合計 3.75M observable tokens。未解題目沒有候選，題目層原因見各 run 的 `post-run-diagnosis.md`；逐題欄位見 batch 目錄 `eval-medium-20261205/report.md`。
 
-後續在 `http.batch`（2–8 個受管並發請求，profile `budget.allowHttpBatch` opt-in）、2 MiB `body_path` 與 4 MiB response 保存上限落地後，`speed-web-easy2`（r2，8.4 分、387K token、2 次提交）、`cutter`（r2，31.0 分、568K token、單次 accepted）與 `speed-web2`（r4，12.3 分、306K token、單次 accepted；前兩輪受容器被 restart 殺死影響）先後解出；僅 `MHGA` 未解。另以 `primary_service=target` 的實驗 intake 跑 `Fileury`（r1–r3 未解，卡在 bundled jar 序列化 sink 枚舉）、以 `app:3000` 接入 `Easy_Login`（r1 solved，10.1 分、389K token、2 次提交）與 WAF 入口接入 `next-challenge`（r1 未解，32.0 分、827K token）。
+後續在 `http.batch`（2–8 個受管並發請求，profile `budget.allowHttpBatch` opt-in）、2 MiB `body_path` 與 4 MiB response 保存上限落地後，`speed-web-easy2`（r2，8.4 分、387K token、2 次提交）、`cutter`（r2，31.0 分、568K token、單次 accepted）與 `speed-web2`（r4，12.3 分、306K token、單次 accepted；前兩輪受容器被 restart 殺死影響）先後解出；僅 `MHGA` 未解。另以 `primary_service=target` 的實驗 intake 跑 `Fileury`（r1–r3 未解，卡在 bundled jar 序列化 sink 枚舉）、以 `app:3000` 接入 `Easy_Login`（r1 solved，10.1 分、389K token、2 次提交）、WAF 入口接入 `next-challenge`（r1／r2 未解）與 `wee1`（r1 未解，提交 1 次 wrong_answer）。
 
 | 題目 | 結果 | 牆鐘（分） | Observable Tokens | 提交次數 |
 | --- | --- | ---: | ---: | ---: |

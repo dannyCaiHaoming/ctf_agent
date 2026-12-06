@@ -299,7 +299,7 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
                             tested_non_exec_first_seq = seq
 
     total_closures = sum(closures.values())
-    unreviewed_closure_anomaly = total_closures > 0 and critic_notes == 0
+    unreviewed_closure_anomaly = (solved is not True) and total_closures > 0 and critic_notes == 0
     tne_terminal_ids = sorted(tested_non_exec_entry_ids - superseded_ids)
 
     return {
