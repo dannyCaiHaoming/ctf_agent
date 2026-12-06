@@ -16,7 +16,8 @@ import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChal
 import { createHttpTools, CookieJar, HttpRefused, type AuthorizedHttpEntry } from './http-tools.js';
 import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
-import { CallbackManager, CallbackRefused, type CallbackBackend } from './callback-tools.js';
+import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION,
+  MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackBackend } from './callback-tools.js';
 import { effectiveContext, effectiveDeployment, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
 import { assembleSkillReferences, loadInstalledSkills, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
@@ -65,13 +66,19 @@ const INTAKE_BY_ID = new Map(INTAKE_TOOLS.map(name => [`ctf_${name.replaceAll('.
  * through the `hint` constructor argument, the same mechanism `dispatch` already uses for a role-dependent but
  * still-safe, non-dynamic sentence). */
 const FIXED_HINTS: Record<string, string> = {
-  'workspace path': 'path must be root-qualified: materials/..., work/... or published/<ref>.bin; omit path to list the three roots.',
+  'workspace path': 'path must be root-qualified: materials/..., work/..., published/<ref>.bin, or callbacks/... (read-only, only when passive callbacks are configured); omit path to list the roots.',
   'http rate': 'the per-target rate limit refused this HTTP hop before it was sent. Earlier hops may already have been sent.',
   'http run total': 'this run has used up its total of HTTP hops to targets. No further hop can be sent.',
   'tls verification failed': 'TLS certificate verification failed for this target origin; do not treat this as connection refused or port closed.',
   'callback unconfigured': 'passive callback reception is not configured for this run; continue with direct http.request or mark missing OOB reception as an environment gap.',
   'callback prohibited': 'passive callback reception is prohibited by the current deployment policy.',
-  'callback limit': 'this session, challenge, or run has reached its passive callback channel limit.',
+  'callback session active limit': `this session already has ${MAX_CALLBACKS_PER_SESSION} open passive callback channels; read and callback.close one you no longer need before creating another.`,
+  'callback challenge active limit': `this challenge already has ${MAX_CALLBACKS_PER_CHALLENGE} open passive callback channels across its sessions; close one before creating another.`,
+  'callback run active limit': `this run already has ${MAX_CALLBACKS_PER_RUN} open passive callback channels; close one before creating another.`,
+  'callback session total limit': `this session has created its total of ${MAX_CALLBACKS_CREATED_PER_SESSION} passive callback channels; closing channels does not restore this allowance. Reuse an open channel.`,
+  'callback challenge total limit': `this challenge has created its total of ${MAX_CALLBACKS_CREATED_PER_CHALLENGE} passive callback channels; closing channels does not restore this allowance. Reuse an open channel.`,
+  'callback run total limit': `this run has created its total of ${MAX_CALLBACKS_CREATED_PER_RUN} passive callback channels; closing channels does not restore this allowance. Reuse an open channel.`,
+  'callback tcp port in use': 'the configured fixed callback TCP port is held by another open TCP channel; close it or use an http channel.',
   'artifact source': 'ref must be a value actually returned by a prior artifact.publish (or package.publish) call in this run and challenge; a ref-looking string written in a note, handoff or your own reasoning is not one.',
 };
 /** Model-visible, per-role `read path` hints (C design section 3.2 item 1). Roles outside this set have no
@@ -1838,8 +1845,9 @@ export class ControlService {
       // Required checks are cleaned before they reach the audit, the digest or progress.md.
       if (note.required_checks) note = { ...note, required_checks: note.required_checks.map(c => redactProgressText(c, this.options.redactions)) };
       if (note.skip_review_reason !== undefined) note = { ...note, skip_review_reason: redactProgressText(note.skip_review_reason, this.options.redactions) };
-      this.record(binding.sessionID, 'progress.note', true, undefined, note);
-      const warnings = this.coordinatorNoteWarnings(binding, note);
+      // Warnings are computed before the record so the audit keeps the same reminders the Coordinator receives.
+      const warnings = this.coordinatorNoteWarnings(binding, note).map(w => redactProgressText(w, this.options.redactions));
+      this.record(binding.sessionID, 'progress.note', true, undefined, warnings.length ? { ...note, warnings } : note);
       return { source: binding.role, ...note, ...(warnings.length ? { warnings } : {}) };
     }
     if (name === 'task.stop') {
@@ -2014,7 +2022,8 @@ export class ControlService {
         let keep = false;
         try {
           const roots = this.roots(binding);
-          await Promise.all([mkdir(roots.workDir, { recursive: true }), mkdir(roots.publishedDir, { recursive: true })]);
+          await Promise.all([mkdir(roots.workDir, { recursive: true }), mkdir(roots.publishedDir, { recursive: true }),
+            ...(roots.callbacksDir ? [mkdir(roots.callbacksDir, { recursive: true })] : [])]);
           operation.controller.signal.throwIfAborted(); this.live(binding);
           // Preparation can await while another model admission crosses the boundary. No exploration has started yet.
           this.checkReconTool(binding, name);
@@ -2229,7 +2238,7 @@ export class ControlService {
           }
           else if (name === 'callback.create') {
             if (args.responses !== undefined && this.options.budget.allowCallbackRespond !== true) throw new ControlDenied('callback respond disabled');
-            result = await this.callbacks.create({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID, workDir: roots.workDir }, args, operation.controller.signal);
+            result = await this.callbacks.create({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID, callbacksDir: roots.callbacksDir ?? '' }, args, operation.controller.signal);
           }
           else if (name === 'callback.poll') {
             result = await this.callbacks.poll({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID }, args, operation.controller.signal);
@@ -2249,7 +2258,9 @@ export class ControlService {
           this.settleResource(operation, reason);
           // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
           const unreachable = reason === 'connection refused' ? this.reachability.fact(binding.challengeId!) : undefined;
-          throw error instanceof ControlDenied ? error : new ControlDenied(reason, undefined, unreachable
+          // Callback quota refusals keep their counters (scope, kind, count, limit) in the audit detail.
+          const detail = error instanceof CallbackRefused && error.detail ? JSON.stringify(error.detail) : undefined;
+          throw error instanceof ControlDenied ? error : new ControlDenied(reason, detail, unreachable
             ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.` : undefined);
         } finally { if (!keep) operation.detachRpc?.(); }
       })();
@@ -2261,7 +2272,8 @@ export class ControlService {
     let ready = this.rootsReady.get(binding.sessionID);
     if (!ready) {
       const roots = this.roots(binding);
-      ready = Promise.all([mkdir(roots.workDir, { recursive: true }), mkdir(roots.publishedDir, { recursive: true })]).then(() => {
+      ready = Promise.all([mkdir(roots.workDir, { recursive: true }), mkdir(roots.publishedDir, { recursive: true }),
+        ...(roots.callbacksDir ? [mkdir(roots.callbacksDir, { recursive: true })] : [])]).then(() => {
         if (this.stopReason) throw new ControlDenied('run stopped'); this.live(binding);
       });
       this.rootsReady.set(binding.sessionID, ready);
@@ -2272,7 +2284,9 @@ export class ControlService {
   private roots(binding: Binding): WorkspaceRoots {
     const challenge = this.options.challenges!.find(c => c.id === binding.challengeId)!;
     const base = dirname(challenge.materialsDir);
-    return { materialsDir: challenge.materialsDir, publishedDir: join(base, 'published'), workDir: join(base, 'work', binding.sessionID) };
+    // Callback bodies live in a host-owned sibling of work/, never under the container-writable work/ mount (read-only in containers).
+    const callbacksDir = this.callbacks.availability().status === 'available' ? { callbacksDir: join(base, 'callbacks', binding.sessionID) } : {};
+    return { materialsDir: challenge.materialsDir, publishedDir: join(base, 'published'), workDir: join(base, 'work', binding.sessionID), ...callbacksDir };
   }
   private jobBinding(binding: Binding, roots: WorkspaceRoots): JobBinding { return { sessionId: binding.sessionID, challengeId: binding.challengeId!, ...roots }; }
   private settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>): void {

@@ -71,7 +71,7 @@ await writeFile(join(root, 'challenges.json'), JSON.stringify({ challenges: [{ i
 await writeFile(join(root, 'profile.json'), JSON.stringify({ profileId: 'g-sync-local', challenges: 'challenges.json', opencode: { configPath: 'opencode.json', binaryPath: '/Users/caihaoming/.opencode/bin/opencode' }, reference: { enabled: false }, budget: { wallClockMs: 60000, maxSteps: 60, maxObservableTokens: 100000, maxToolJobs: 3 }, os: { platform: 'macos' } }));
 let result: Awaited<ReturnType<typeof launch>> | undefined;
 try {
-  result = await launch({ profile: join(root, 'profile.json'), runsRoot: join(root, 'runs'), runId: 'sync' });
+  result = await launch({ allowHostJobs: true, profile: join(root, 'profile.json'), runsRoot: join(root, 'runs'), runId: 'sync' });
   assert.equal(failure, undefined); assert.equal(result.status, 'completed'); assert.equal(phase, 6);
   const evidence = join(result.runDir!, 'evidence');
   const load = async (name: string) => JSON.parse(await readFile(join(evidence, name), 'utf8'));

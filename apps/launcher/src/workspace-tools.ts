@@ -4,9 +4,19 @@ import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 
-export interface WorkspaceRoots { materialsDir: string; workDir: string; publishedDir: string }
-const rootKeys = { materials: 'materialsDir', work: 'workDir', published: 'publishedDir' } as const;
+/**
+ * `callbacksDir` (optional) is the host-owned, read-only directory of saved callback bodies; it exists only when passive
+ * callbacks are configured and is never a writable mount of a tool container.
+ */
+export interface WorkspaceRoots { materialsDir: string; workDir: string; publishedDir: string; callbacksDir?: string }
+const rootKeys = { materials: 'materialsDir', work: 'workDir', published: 'publishedDir', callbacks: 'callbacksDir' } as const;
 export const WORKSPACE_ROOTS = ['materials', 'work', 'published'];
+/** Read-only root present only when the roots carry `callbacksDir`. */
+export const CALLBACKS_ROOT = 'callbacks';
+/** Root names available for these roots: the three fixed roots plus `callbacks` when configured. */
+export function workspaceRootNames(roots: WorkspaceRoots): string[] {
+  return typeof roots?.callbacksDir === 'string' ? [...WORKSPACE_ROOTS, CALLBACKS_ROOT] : [...WORKSPACE_ROOTS];
+}
 /** Public page size retained for adapter consumers; pagination is shared with Intake. */
 export const READ_PAGE_BYTES = 32768;
 export const WRITE_LIMIT_BYTES = 1024 * 1024;
@@ -28,7 +38,7 @@ export function splitWorkspacePath(path: unknown): string[] {
   if (typeof path !== 'string' || !path || path.includes('\0') || path.includes('\\') || isAbsolute(path)) refuse('workspace path');
   const segments = path.split('/');
   if (segments.some(s => !s || s === '.' || s === '..')) refuse('workspace path');
-  if (!WORKSPACE_ROOTS.includes(segments[0]!)) refuse('workspace path');
+  if (!WORKSPACE_ROOTS.includes(segments[0]!) && segments[0] !== CALLBACKS_ROOT) refuse('workspace path');
   return segments;
 }
 
@@ -83,8 +93,9 @@ async function describeEntry(dir: string, name: string, dirent: { isDirectory():
 
 export async function listWorkspace(root: WorkspaceRoots, args: Record<string, unknown>) {
   if (args.path === undefined || args.path === null) {
-    for (const name of WORKSPACE_ROOTS) await realRootOf(root, name);
-    return { path: '', entries: [...WORKSPACE_ROOTS].sort().map(name => ({ name, type: 'dir' as const })), truncated: false };
+    const names = workspaceRootNames(root);
+    for (const name of names) await realRootOf(root, name);
+    return { path: '', entries: names.sort().map(name => ({ name, type: 'dir' as const })), truncated: false };
   }
   const segments = splitWorkspacePath(args.path);
   const realRoot = await realRootOf(root, segments[0]!);
@@ -370,7 +381,7 @@ export async function searchWorkspace(root: WorkspaceRoots, args: Record<string,
   let scope: string;
   if (args.path === undefined || args.path === null) {
     scope = '';
-    for (const name of [...WORKSPACE_ROOTS].sort()) { if(name==='published' && published) {collectPublished('published');continue;} const realRoot = await realRootOf(root, name); await collectRoot(name, realRoot, realRoot); }
+    for (const name of workspaceRootNames(root).sort()) { if(name==='published' && published) {collectPublished('published');continue;} const realRoot = await realRootOf(root, name); await collectRoot(name, realRoot, realRoot); }
   } else {
     const segments = splitWorkspacePath(args.path);
     scope = segments.join('/');

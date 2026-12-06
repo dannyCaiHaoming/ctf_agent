@@ -291,7 +291,7 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
 
     for (const [name, deployment, pattern] of cases) {
       const cfg = await makeCase(name, deployment);
-      const err = await launch({ ...cfg, deadlineMs: 2000 }).then(() => undefined, e => e as Error);
+      const err = await launch({ ...cfg, allowHostJobs: true, deadlineMs: 2000 }).then(() => undefined, e => e as Error);
       expect(err?.message).toMatch(/^blocked_configuration: /);
       expect(err?.message).toMatch(pattern);
       expect(fakeBridge.start).not.toHaveBeenCalled();
@@ -299,6 +299,14 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
       const rej = JSON.parse(await readFile(join(cfg.runsRoot, 'r1', 'evidence', 'run-prep-rejection.json'), 'utf8'));
       expect(rej.reason).toMatch(pattern);
     }
+
+    // Fail closed: without a tool image, host-side jobs need the explicit opt-in even in local-docker mode.
+    const hostCfg = await makeCase('no-host-opt-in', { mode: 'local-docker' });
+    const hostErr = await launch({ ...hostCfg, deadlineMs: 2000 }).then(() => undefined, e => e as Error);
+    expect(hostErr?.message).toMatch(/^blocked_configuration: job isolation requires a tool image \(--tool-image\)/);
+    expect(fakeBridge.start).not.toHaveBeenCalled();
+    expect(await readdir(join(hostCfg.runsRoot, 'r1', 'workspace'))).toEqual([]);
+    expect(JSON.parse(await readFile(join(hostCfg.runsRoot, 'r1', 'evidence', 'run-prep-rejection.json'), 'utf8')).reason).toMatch(/--allow-host-jobs/);
   });
 
   it('wires remote-http-oast token via env only, runs via launch(), redacts secret, and closes channels cleanly', async () => {
@@ -393,6 +401,7 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
 
     let pollResult: Record<string, unknown> | undefined;
     const res = await launch({
+      allowHostJobs: true,
       profile: join(dir, 'profile.json'),
       runsRoot: join(dir, 'runs'),
       runId: 'r-oast',
@@ -699,13 +708,19 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
     expect(ev.headers['x-token']).toBe('<redacted>');
     expect(ev.preview).toContain('flag{synthetic}');
     expect(ev.preview).not.toContain(CONTROL_SECRET);
-    expect(ev.bodyPath).toMatch(/^work\/callbacks\//);
+    expect(ev.bodyPath).toMatch(/^callbacks\//);
 
     // Body file is readable via workspace.read and publishable via artifact.publish!
     const wsRead = await exec('ds1', 'workspace.read', { path: ev.bodyPath }) as { text: string };
     expect(wsRead.text).toBe('flag{synthetic}|secret=<redacted>');
     const pub = await exec('ds1', 'artifact.publish', { source: 'file', path: ev.bodyPath }) as { ref: string };
     expect(pub.ref).toBeTruthy();
+    // Host-owned read-only root: listed, readable, never writable, and not under the container-writable work/ directory.
+    const rootsListed = await exec('ds1', 'workspace.list', {}) as { entries: Array<{ name: string }> };
+    expect(rootsListed.entries.map(e => e.name)).toEqual(['callbacks', 'materials', 'published', 'work']);
+    await expect(exec('ds1', 'workspace.write', { path: ev.bodyPath, content: 'forged' })).rejects.toThrow('denied: write target');
+    await expect(exec('ds1', 'workspace.read', { path: 'work/callbacks' })).rejects.toThrow('denied: workspace path');
+    expect((await exec('ds1', 'workspace.search', { needle: 'flag{synthetic}' }) as { matches: Array<{ path: string }> }).matches.map(m => m.path)).toContain(ev.bodyPath);
 
     // Oversized body (> MAX_EVENT_BYTES) is truncated and event count > MAX_EVENTS_PER_CHANNEL counts droppedEvents.
     const bigRes = await fetch(`${httpCb.url}/big`, { method: 'POST', body: Buffer.alloc(MAX_EVENT_BYTES + 2048, 0x41) });
@@ -746,7 +761,9 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
     const ch3 = await exec('ds1', 'callback.create', { protocol: 'http' }) as { channel: string };
     const ch4 = await exec('ds1', 'callback.create', { protocol: 'tcp' }) as { channel: string; host: string; port: number };
     expect(MAX_CALLBACKS_PER_SESSION).toBe(4);
-    await expect(exec('ds1', 'callback.create', { protocol: 'http' })).rejects.toThrow('denied: callback limit');
+    await expect(exec('ds1', 'callback.create', { protocol: 'http' })).rejects.toThrow('denied: callback session active limit');
+    const limitAudit = service.audit.filter(a => !a.allow && (a.detail as { tool?: string } | undefined)?.tool === 'callback.create').at(-1);
+    expect(JSON.parse(String((limitAudit!.detail as { error?: string }).error))).toEqual({ scope: 'session', kind: 'active', count: 4, limit: 4 });
 
     // Close one channel cleanly, and verify revoke() closes remaining open session channels (including TCP listener socket).
     await expect(exec('ds1', 'callback.close', { channel: httpCb.channel })).resolves.toMatchObject({ closed: true });

@@ -36,6 +36,31 @@ export type WorkbookPremiseStatus=typeof WORKBOOK_PREMISE_STATUS[number];
 export interface WorkbookPremise {statement:string;status:WorkbookPremiseStatus;refs:string[]}
 /** Model-actionable note refusal (workbook entries, related_ids, evidence_refs): fixed text plus record ids and slot names only, never note content. */
 export class NoteRefused extends Error {}
+/** `<what> exceeds <max> characters (<field>: <n> characters, limit <max>)`: field name, actual length and limit in one refusal. */
+const tooLong=(what:string,field:string,length:number,max:number,advice?:string)=>new NoteRefused(`${what} exceeds ${max} characters (${field}: ${length} characters, limit ${max})${advice?`; ${advice}`:''}`);
+const NOTE_FIELDS=['kind','related_ids','evidence_refs','observation','assessment','next_action','next_reason','slot','text','status','scope','test','supersedes','premises'] as const;
+const issuePath=(path:readonly (string|number)[])=>path.length?path.map((p,i)=>typeof p==='number'?`[${p}]`:`${i?'.':''}${p}`).join(''):'arguments';
+const valueAt=(input:unknown,path:readonly (string|number)[])=>path.reduce<unknown>((v,k)=>v&&typeof v==='object'?(v as Record<string|number,unknown>)[k]:undefined,input);
+const safeName=(name:string)=>name.replace(/[^\w.-]/g,'?').slice(0,40);
+/**
+ * Model-actionable summary of schema issues for recon.note: field path, actual length/count and the limit, so one corrected
+ * call suffices. Only field names, sizes and fixed schema facts are echoed, never field content.
+ */
+export function describeNoteIssues(issues:readonly z.ZodIssue[],input:unknown):string {
+  const parts=issues.slice(0,3).map(issue=>{
+    const field=issuePath(issue.path),value=valueAt(input,issue.path);
+    const size=typeof value==='string'?`${value.length} characters`:Array.isArray(value)?`${value.length} items`:undefined;
+    switch(issue.code) {
+      case 'too_big':return `${field} too long (${field}: ${size??'value'}, limit ${String(issue.maximum)})`;
+      case 'too_small':return `${field} too short (${field}: ${size??'value'}, minimum ${String(issue.minimum)})`;
+      case 'unrecognized_keys':return `unknown field(s) ${issue.keys.map(safeName).join(', ')}${issue.path.length?` in ${field}`:`; accepted fields: ${NOTE_FIELDS.join(', ')}`}`;
+      case 'invalid_type':return `${field} must be ${issue.expected}, received ${issue.received}`;
+      case 'invalid_enum_value':return `${field} must be one of ${issue.options.map(String).join('|')}`;
+      default:return `${field} is invalid (${issue.code})`;
+    }
+  });
+  return `recon.note arguments rejected: ${parts.join('; ')}${issues.length>3?` (+${issues.length-3} more)`:''}`;
+}
 /** Validates the workbook fields of a note; returns the slot, effective status and normalized premises, or null for a plain decision/handoff. */
 export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:string;status?:string;scope?:string;test?:string;supersedes?:number;premises?:unknown;evidence_refs?:string[]}):{slot:WorkbookSlot;status?:string;premises?:WorkbookPremise[]}|null {
   if(a.slot===undefined) {
@@ -46,12 +71,12 @@ export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:strin
   }
   if(a.kind!=='decision')throw new NoteRefused('a workbook entry must be a decision, not a handoff');
   if(!a.text?.trim())throw new NoteRefused('a workbook entry requires text');
-  if(a.text.length>WORKBOOK_TEXT_MAX)throw new NoteRefused(`workbook text exceeds ${WORKBOOK_TEXT_MAX} characters; split or shorten it`);
-  if(a.scope!==undefined&&a.scope.length>WORKBOOK_SCOPE_MAX)throw new NoteRefused(`workbook scope exceeds ${WORKBOOK_SCOPE_MAX} characters`);
+  if(a.text.length>WORKBOOK_TEXT_MAX)throw tooLong('workbook text','text',a.text.length,WORKBOOK_TEXT_MAX,'split or shorten it');
+  if(a.scope!==undefined&&a.scope.length>WORKBOOK_SCOPE_MAX)throw tooLong('workbook scope','scope',a.scope.length,WORKBOOK_SCOPE_MAX);
   if(a.test!==undefined) {
     if(a.slot!=='hypotheses')throw new NoteRefused('test is only accepted on hypotheses entries');
     if(typeof a.test!=='string'||!a.test.trim())throw new NoteRefused('test cannot be empty; omit it or state the discriminating observation');
-    if(a.test.length>WORKBOOK_TEST_MAX)throw new NoteRefused(`workbook test exceeds ${WORKBOOK_TEST_MAX} characters`);
+    if(a.test.length>WORKBOOK_TEST_MAX)throw tooLong('workbook test','test',a.test.length,WORKBOOK_TEST_MAX);
   }
   const rule=WORKBOOK_STATUS[a.slot];
   // Premises belong to refutations only: a refuted entry, or a hypothesis marked status refuted (a hypothesis refuted is the same claim
@@ -67,15 +92,15 @@ export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:strin
 /** Shape of the premises behind a refuted route; `tested` premises must cite at least one of the entry's own evidence refs. */
 function checkPremises(value:unknown,evidenceRefs:string[]):WorkbookPremise[] {
   if(!Array.isArray(value)||value.length===0)throw new NoteRefused(`refuted entries and refuted hypotheses require premises: what the refutation rests on, each {statement, status: ${WORKBOOK_PREMISE_STATUS.join('|')}, refs}; a route refuted on reasoning alone states its assumption as status assumed`);
-  if(value.length>WORKBOOK_PREMISES_MAX)throw new NoteRefused(`refuted entries and refuted hypotheses accept at most ${WORKBOOK_PREMISES_MAX} premises; merge or split the entry`);
+  if(value.length>WORKBOOK_PREMISES_MAX)throw new NoteRefused(`refuted entries and refuted hypotheses accept at most ${WORKBOOK_PREMISES_MAX} premises (premises: ${value.length} items, limit ${WORKBOOK_PREMISES_MAX}); merge or split the entry`);
   const known=new Set(evidenceRefs);
-  return value.map((p:unknown)=>{
+  return value.map((p:unknown,index:number)=>{
     if(!p||typeof p!=='object'||Array.isArray(p))throw new NoteRefused('each premise is an object {statement, status, refs}');
     const keys=Object.keys(p).sort().join(','),q=p as Record<string,unknown>;
     const refs=q.refs;
     if(keys!=='refs,statement,status')throw new NoteRefused('each premise has exactly the fields statement, status and refs');
     if(typeof q.statement!=='string'||!q.statement.trim())throw new NoteRefused('a premise requires a statement');
-    if(q.statement.length>WORKBOOK_PREMISE_TEXT_MAX)throw new NoteRefused(`a premise statement exceeds ${WORKBOOK_PREMISE_TEXT_MAX} characters`);
+    if(q.statement.length>WORKBOOK_PREMISE_TEXT_MAX)throw tooLong('a premise statement',`premises[${index}].statement`,q.statement.length,WORKBOOK_PREMISE_TEXT_MAX);
     if(q.status!=='tested'&&q.status!=='assumed')throw new NoteRefused(`a premise status is one of ${WORKBOOK_PREMISE_STATUS.join('|')}`);
     if(refs===undefined||!Array.isArray(refs)||refs.some(r=>typeof r!=='string'))throw new NoteRefused('a premise carries refs as an array of the entry\'s evidence refs (empty for assumed)');
     if(q.status==='tested'&&refs.length===0)throw new NoteRefused('a tested premise cites at least one of the entry\'s evidence refs; otherwise its status is assumed');
@@ -255,9 +280,11 @@ export class ExperienceStore {
     });
   }
   note(s:ProcessScope,input:unknown,validEvidence:(r:string)=>boolean) {
-    const args=z.object({kind:z.enum(['decision','handoff']).default('decision'),related_ids:z.array(z.number().int().positive()).max(40).default([]),evidence_refs:z.array(z.string().min(1).max(160)).max(32).default([]),observation:text.optional(),assessment:text.optional(),next_action:text.optional(),next_reason:text.optional(),
+    const parsed=z.object({kind:z.enum(['decision','handoff']).default('decision'),related_ids:z.array(z.number().int().positive()).max(40).default([]),evidence_refs:z.array(z.string().min(1).max(160)).max(32).default([]),observation:text.optional(),assessment:text.optional(),next_action:text.optional(),next_reason:text.optional(),
       slot:z.enum(WORKBOOK_SLOTS).optional(),text:text.optional(),status:z.string().max(40).optional(),scope:text.optional(),test:text.optional(),supersedes:z.number().int().positive().optional(),
-      premises:z.array(z.object({statement:z.string().max(4000),status:z.string().max(40),refs:z.array(z.string().max(4000))}).strict()).max(WORKBOOK_PREMISES_MAX).optional()}).strict().parse(input);
+      premises:z.array(z.object({statement:z.string().max(4000),status:z.string().max(40),refs:z.array(z.string().max(4000))}).strict()).max(WORKBOOK_PREMISES_MAX).optional()}).strict().safeParse(input);
+    if(!parsed.success)throw new NoteRefused(describeNoteIssues(parsed.error.issues,input));
+    const args=parsed.data;
     const entry=checkWorkbookEntry(args);
     for(const id of args.related_ids)if(!this.db.prepare('SELECT id FROM recon_turns WHERE id=? AND run_id=? AND challenge_id=?').get(id,s.run,s.challenge))throw new NoteRefused(`related_ids ${id} is not a record of this challenge`);
     if(args.evidence_refs.some(r=>!validEvidence(r)))throw new NoteRefused('evidence_refs must be complete refs returned by a publish call of this challenge, or episode:id@version / lesson:id@version; shortened or copied-looking refs are not accepted');

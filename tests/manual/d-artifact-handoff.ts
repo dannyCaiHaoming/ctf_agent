@@ -90,7 +90,7 @@ await writeFile(join(root,'opencode.json'),JSON.stringify(config));
 await writeFile(join(root,'challenges.json'),JSON.stringify({challenges:[{id:'X',statement:'D public artifact fixture; no oracle',materials:['input.txt'],target:{protocol:'http',url:targetURL}}]}));
 await writeFile(join(root,'profile.json'),JSON.stringify({profileId:'d-local',challenges:'challenges.json',opencode:{configPath:'opencode.json',binaryPath:'/Users/caihaoming/.opencode/bin/opencode'},reference:{enabled:false},budget:{wallClockMs:60000,maxSteps:60,maxObservableTokens:100000,maxToolJobs:3},os:{platform:'macos'}}));
 try{
- result=await launch({profile:join(root,'profile.json'),runsRoot:join(root,'runs'),runId:'d-handoff',onStarted:async({client})=>{
+ result=await launch({allowHostJobs:true,profile:join(root,'profile.json'),runsRoot:join(root,'runs'),runId:'d-handoff',onStarted:async({client})=>{
   const stream=await client.event.subscribe({},{signal:abort.signal,throwOnError:true});void(async()=>{try{for await(const e of stream.stream)events.push({at:Date.now(),...e});}catch{/* closed */}})();
  }});
  assert.equal(failure,undefined);assert.equal(result.status,'completed');assert.equal(phase,6);

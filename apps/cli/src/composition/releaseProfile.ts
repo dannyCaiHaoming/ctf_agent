@@ -199,7 +199,8 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (profile.deployment !== undefined) assertDeploymentSettings(profile.deployment);
 }
 
-const isWildcardBind = (host: string) => ['0.0.0.0', '::', '::0'].includes(host.trim().replace(/^\[|\]$/g, ''));
+/** True for wildcard bind addresses (all interfaces). */
+export const isWildcardBind = (host: string) => ['0.0.0.0', '::', '::0'].includes(host.trim().replace(/^\[|\]$/g, ''));
 
 function assertDeploymentSettings(raw: unknown): void {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid deployment');

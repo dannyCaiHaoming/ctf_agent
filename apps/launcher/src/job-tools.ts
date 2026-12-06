@@ -33,6 +33,8 @@ export interface JobBinding {
   workDir: string;
   materialsDir: string;
   publishedDir: string;
+  /** Host-owned callback body directory; mounted read-only in containers and exposed as $CTF_CALLBACKS when present. */
+  callbacksDir?: string;
 }
 
 /** Thrown for any refusal; the control service turns `code` into a fixed denial message. */
@@ -75,6 +77,22 @@ export const DEPS_MOUNT = '/opt/ctf-deps';
 const CONTAINER_ENV_WHITELIST = new Set(['CTF_DEPS']);
 
 /**
+ * Hard per-container resource caps (docker run --memory/--memory-swap, --cpus, --pids-limit). Generous enough for normal
+ * builds and scripts, while an out-of-memory process or fork loop stays inside its container instead of the host.
+ */
+export interface ContainerLimits { memory: string; cpus: string; pidsLimit: number }
+export const DEFAULT_CONTAINER_LIMITS: Readonly<ContainerLimits> = Object.freeze({ memory: '2g', cpus: '2', pidsLimit: 256 });
+
+/** Validates limits and returns the docker run arguments; swap is pinned to the memory cap so memory cannot spill into swap. */
+export function containerLimitArgs(overrides: Partial<ContainerLimits> = {}): string[] {
+  const limits = { ...DEFAULT_CONTAINER_LIMITS, ...overrides };
+  if (!/^[1-9]\d{0,5}[kmg]$/i.test(limits.memory)) throw new Error('invalid tool container memory limit');
+  if (!/^(?:\d{1,3})(?:\.\d{1,2})?$/.test(limits.cpus) || Number(limits.cpus) <= 0) throw new Error('invalid tool container cpu limit');
+  if (!Number.isInteger(limits.pidsLimit) || limits.pidsLimit < 16 || limits.pidsLimit > 65536) throw new Error('invalid tool container pids limit');
+  return ['--memory', limits.memory, '--memory-swap', limits.memory, '--cpus', limits.cpus, '--pids-limit', String(limits.pidsLimit)];
+}
+
+/**
  * One container per solving session, created at its first job and reused until `removeAll` at the end of the run.
  * `--init` reaps orphans, so a cancelled group leaves no zombie members; materials and published are read-only.
  * Network defaults to none: job network scope is still open (G design 5.5).
@@ -84,14 +102,18 @@ export class ToolContainers implements JobContainers {
   readonly docker: string;
   readonly extraEnv?: Readonly<Record<string, string>>;
   private readonly started = new Map<string, Promise<string>>();
+  private readonly limitArgs: string[];
   constructor(private readonly options: { image: string; prefix: string; network?: string; user?: string; path?: string; docker?: string;
     /** Extra read-only mounts shared by every session container, e.g. prefetched crates/deps (design §7). */
     mounts?: ReadonlyArray<{ source: string; target: string }>;
     /** Extra environment variables passed only in container mode after whitelist filtering. */
-    extraEnv?: Readonly<Record<string, string>> }) {
+    extraEnv?: Readonly<Record<string, string>>;
+    /** Overrides for DEFAULT_CONTAINER_LIMITS; the caps themselves are always applied. */
+    limits?: Partial<ContainerLimits> }) {
     this.path = options.path ?? TOOL_IMAGE_PATH;
     this.docker = options.docker ?? 'docker';
     this.extraEnv = options.extraEnv;
+    this.limitArgs = containerLimitArgs(options.limits);
   }
 
   container(binding: JobBinding): Promise<string> {
@@ -131,8 +153,9 @@ export class ToolContainers implements JobContainers {
     const name = `${this.options.prefix}-${b.sessionId}`.replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 120);
     const user = this.options.user ?? `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`;
     const args = ['run', '-d', '--init', '--name', name, '--network', this.options.network ?? 'none', '--user', user,
-      '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '-v', `${b.workDir}:${b.workDir}`,
+      '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', ...this.limitArgs, '-v', `${b.workDir}:${b.workDir}`,
       '-v', `${b.materialsDir}:${b.materialsDir}:ro`, '-v', `${b.publishedDir}:${b.publishedDir}:ro`,
+      ...(b.callbacksDir ? ['-v', `${b.callbacksDir}:${b.callbacksDir}:ro`] : []),
       ...(this.options.mounts ?? []).flatMap(m => ['-v', `${m.source}:${m.target}:ro`]), this.options.image, 'sleep', 'infinity'];
     return new Promise((resolve, reject) => execFile(this.docker, args, error => error ? reject(new JobRefused('tool container')) : resolve(name)));
   }
@@ -314,7 +337,8 @@ export class JobManager {
       LANG: 'C.UTF-8',
       CTF_WORK: binding.workDir,
       CTF_MATERIALS: binding.materialsDir,
-      CTF_PUBLISHED: binding.publishedDir
+      CTF_PUBLISHED: binding.publishedDir,
+      ...(binding.callbacksDir ? { CTF_CALLBACKS: binding.callbacksDir } : {})
     };
     if (containers?.extraEnv) {
       for (const [key, value] of Object.entries(containers.extraEnv)) {

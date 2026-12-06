@@ -74,7 +74,7 @@ beforeEach(async () => {
 afterEach(async () => { vi.restoreAllMocks();fake.failWrite = ''; delete process.env.LAUNCH_EVIDENCE_TEST_KEY; await rm(dir, { recursive: true, force: true }); });
 async function run(failInStart = false, deadlineMs?: number, product?: string) {
   const childRole = mode === 'recon-cap' ? 'recon' : 'domain-solver';
-  return launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs, ...(product ? { product } : {}), onStarted: async ({ rootId }) => {
+  return launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs, ...(product ? { product } : {}), onStarted: async ({ rootId }) => {
     const opts = config.plugin[0]![1];
     const hooks = createCtfAgentHooks({ ...opts, tools: [] });
     await hooks['chat.params']!({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' } } as never, { maxOutputTokens: 1000 } as never);
@@ -234,6 +234,7 @@ describe('launch failure evidence with SDK stand-in only', () => {
     expect(await readFile(join(dir, 'runs/run/progress.jsonl'), 'utf8')).not.toContain(SECRET);
     const record = await json('state/run.json');
     expect(record.status).toBe('failed');
+    expect(record.jobRunner).toBe('host');
     expect(JSON.stringify(record.timeline)).toContain('injected write failure');
   });
   it('continues evidence writes and records a single-file write failure', async () => {
@@ -256,7 +257,7 @@ describe('root final report provenance', () => {
   ])('records %s report with text %s', async (finish, text, completeness, reason, extra = {}) => {
     rootSequence = [[user('root'), assistant(finish, text, extra)]];
     const waiting = reason === 'not_completed' || reason === 'tool_calls';
-    const result = await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: waiting ? 20 : 10000 });
+    const result = await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: waiting ? 20 : 10000 });
     expect(result.status).toBe(waiting ? 'deadline_exceeded' : 'completed');
     const record = await json('state/run.json');
     expect(record.rootResult).toMatchObject({ userMessageID: 'user-root', assistantMessageID: 'msg-root', finish, completeness, reason });
@@ -270,7 +271,7 @@ describe('root final report provenance', () => {
     rootSequence = [[user('root'), ...(fault === 'historical' ? [assistant('stop', 'old')] : []), latest,
       ...(fault === 'new-user' ? [{ info: { id: 'new-user', role: 'user', time: { created: 5 } } }] : []),
       ...(fault === 'tie' ? [assistant('stop', 'tie', { id: 'tie' })] : [])]];
-    expect((await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: 20 })).status).toBe('deadline_exceeded');
+    expect((await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: 20 })).status).toBe('deadline_exceeded');
     expect((await json('state/run.json')).rootResult.completeness).toBe('unknown');
   });
   it('restarts idle confirmation when source changes and freezes before cleanup', async () => {
@@ -278,7 +279,7 @@ describe('root final report provenance', () => {
     const second = assistant('stop', 'second', { id: 'second', time: { created: 4, completed: 5 } });
     rootSequence = [[first, user('root')], [first, user('root')], [second, user('root'), first], [second, user('root'), first], [first, second, user('root')], [first, second, user('root')],
       [user('root'), assistant('stop', '', { id: 'second', time: { created: 4, completed: 5 }, error: { name: 'MessageAbortedError' } })]];
-    expect((await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run' })).status).toBe('completed');
+    expect((await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run' })).status).toBe('completed');
     // Three rounds each read usage then idle; only the seventh read is the post-stop export.
     expect(reads).toBe(7);
     expect((await json('evidence/messages-root.json'))).toMatchObject([
@@ -289,18 +290,18 @@ describe('root final report provenance', () => {
   });
   it('accepts uniquely parent-linked messages created within the same millisecond', async () => {
     rootSequence = [[user('root'), assistant('stop', 'unsolved', { time: { created: 1, completed: 3 } })]];
-    expect((await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: 1500 })).status).toBe('completed');
+    expect((await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: 1500 })).status).toBe('completed');
     expect((await json('state/run.json')).rootResult.completeness).toBe('complete');
   });
   it('preserves a real APIError as failure even without completed metadata', async () => {
     rootSequence = [[user('root'), assistant('stop', '', { time: { created: 2 }, error: { name: 'APIError' } })]];
-    expect((await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: 20 })).status).toBe('failed');
+    expect((await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: 20 })).status).toBe('failed');
     expect((await json('state/run.json')).rootResult).toMatchObject({ hasError: true, completeness: 'incomplete', reason: 'error' });
   });
   it('marks unavailable exported root evidence unknown without inventing a path', async () => {
     fake.failWrite = '/messages-root.json';
     rootSequence = [[user('root'), assistant('stop', 'unsolved')]];
-    expect((await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run' })).status).toBe('failed');
+    expect((await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run' })).status).toBe('failed');
     expect((await json('state/run.json')).rootResult).toMatchObject({ completeness: 'unknown', reason: 'export_unavailable', evidence: null });
   });
 
@@ -309,13 +310,13 @@ describe('root final report provenance', () => {
     const profile = JSON.parse(await readFile(path, 'utf8')); profile.budget.maxObservableTokens = 1;
     await writeFile(path, JSON.stringify(profile));
     rootSequence = [[user('root'), assistant('stop', 'cleanup text')]];
-    expect((await launch({ profile: path, runsRoot: join(dir, 'runs'), runId: 'run' })).status).toBe('budget_exceeded');
+    expect((await launch({ allowHostJobs: true, profile: path, runsRoot: join(dir, 'runs'), runId: 'run' })).status).toBe('budget_exceeded');
     expect((await json('state/run.json')).rootResult).toMatchObject({ completeness: 'unknown', reason: 'snapshot_unavailable' });
   });
 
   it('does not hide a historical real abort behind a later normal report', async () => {
     rootSequence = [[user('root'), assistant('stop', 'old', { id: 'old', time: { created: 1, completed: 2 }, error: { name: 'MessageAbortedError' } }), assistant('stop', 'unsolved')]];
-    expect((await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run' })).status).toBe('failed');
+    expect((await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run' })).status).toBe('failed');
     expect((await json('state/run.json')).rootResult.completeness).toBe('complete');
   });
 
@@ -333,7 +334,7 @@ describe('root length continuation', () => {
       if (sessionID !== 'root') return { data: [] };
       return { data: [user('root'), ...stages[Math.min(stage, stages.length - 1)]!.map(([id, finish, text], i) => turn(id, finish, text, 2 + i * 2))] };
     }) as never;
-    const result = await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: extra.deadlineMs });
+    const result = await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: extra.deadlineMs });
     return { result, prompts };
   }
   const L = (id: string): [string, string, string] => [id, 'length', ''];
@@ -446,7 +447,7 @@ describe('runtime agent options', () => {
     await writeFile(join(product, 'opencode', 'agents', 'demo.md'), '---\ndescription: d\nmode: subagent\n---\nbody\n');
     await writeFile(join(product, 'opencode', 'opencode.json'), JSON.stringify({ agent: { demo: { description: 'kept', options: { a: 1, b: 2 } } } }));
     await setRuntimeAgent({ demo: { options: { b: 3, c: 4 } } });
-    expect(await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', product })).toMatchObject({ code: 0 });
+    expect(await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', product })).toMatchObject({ code: 0 });
     expect((config as unknown as { agent: unknown }).agent).toEqual({ demo: { description: 'kept', options: { a: 1, b: 3, c: 4 } } });
   });
   it.each([

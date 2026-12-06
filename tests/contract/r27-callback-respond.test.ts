@@ -35,7 +35,7 @@ it('rejects responses on HTTP channels and oversized reply tables', async () => 
   clean.push(() => backend.closeAll());
   const manager = new CallbackManager({ config: { policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', advertiseHost: '127.0.0.1' }, backend });
   clean.push(() => manager.closeAll());
-  const binding = { run: 'r', challengeId: 'c', sessionID: 's', workDir: dir };
+  const binding = { run: 'r', challengeId: 'c', sessionID: 's', callbacksDir: dir };
   await expect(manager.create(binding, { protocol: 'http', responses: ['T0FU'] })).rejects.toThrow('argument');
   await expect(manager.create(binding, { protocol: 'tcp', responses: ['A'.repeat(12001)] })).rejects.toThrow('argument');
 });

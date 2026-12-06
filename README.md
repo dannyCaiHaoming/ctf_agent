@@ -233,12 +233,12 @@ npm run build
 產品入口（需先取得本批模型調用與 token 預算授權）：
 
 ```bash
-npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>] [--tool-image ctf-tool-image:dev] \
+npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>] (--tool-image ctf-tool-image:dev | --allow-host-jobs) \
   [--runs-root <dir>] [--run-id <id>] [--deadline-ms <ms>]
 ```
 
 - 預設 profile 為 `config/release-profile.volcano-plan.example.json`（自訂火山 plan 網關的 `deepseek-v4.1-flash`），網關地址與密鑰由本地 `.env` 的 `VOLCANO_PLAN_BASE_URL`、`VOLCANO_PLAN_API_KEY` 載入；DeepSeek 官方 API 與火山 Ark Coding Plan 的配置保留，透過 `--profile` 選用。
-- `--tool-image` 啟用工具映像執行 job（預設關閉）；映像由 [`docker/tool-image`](docker/tool-image/Dockerfile) 構建。另有 `--dep-cache`、`--crate-cache`、`--dep-proxy`、`--dep-timeout-ms` 控制 run 前依賴預取。
+- `--tool-image` 讓 job 在每會話工具容器中執行（`--network none`、唯讀 materials／published／callbacks 掛載，預設硬上限 `--memory 2g`、`--cpus 2`、`--pids-limit 256`）；映像由 [`docker/tool-image`](docker/tool-image/Dockerfile) 構建。未給 `--tool-image` 時 launcher 拒絕啟動，除非顯式傳 `--allow-host-jobs` 讓 job 直接在宿主執行（無容器隔離；`remote-competition` 一律拒絕）；`state/run.json` 的 `jobRunner` 記錄實際方式。另有 `--dep-cache`、`--crate-cache`、`--dep-proxy`、`--dep-timeout-ms` 控制 run 前依賴預取。
 - 角色 options、上下文投影（`context.index`／`context.workbook`）等配置見 [配置說明](config/README.md)；本地 Docker 題目清單見 [`docs/local-challenges.md`](docs/local-challenges.md)。
 
 ---

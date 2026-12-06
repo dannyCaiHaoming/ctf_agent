@@ -295,6 +295,18 @@ describe('r22 §3.6: stop_and_report open-question reminder', () => {
     expect(await call('root', 'progress.note', {stage: 'solve', route: 'continue', summary: 'go on', challenge: 'Y'})).not.toHaveProperty('warnings');
   });
 
+  it('writes the returned warnings into the progress.note audit detail (and nothing when there are none)', async () => {
+    const {service, call, note} = fixture();
+    const q = await note('recon', OPEN_QUESTION);
+    const warned = await stop(call, {challenge: 'X'});
+    expect(warned.warnings).toEqual([openQ('X', [q.id])]);
+    const notes = service.audit.filter(a => a.op === 'progress.note' && a.allow);
+    expect((notes.at(-1)!.detail as {warnings?: string[]}).warnings).toEqual(warned.warnings);
+    const quiet = await stop(call, {challenge: 'X', skip_review_reason: 'deadline reached'});
+    expect(quiet).not.toHaveProperty('warnings');
+    expect(service.audit.filter(a => a.op === 'progress.note' && a.allow).at(-1)!.detail).not.toHaveProperty('warnings');
+  });
+
   it('an active target_unreachable fact suppresses it for that challenge while a proposed candidate is still reminded', async () => {
     const {service, call, note} = fixture();
     const q = await note('recon', OPEN_QUESTION);

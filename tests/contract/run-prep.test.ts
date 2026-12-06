@@ -28,7 +28,7 @@ async function attempt(list: unknown, files: Record<string, string | Buffer> = {
   await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 'test', opencode: { configPath: '../opencode.json' }, reference: { enabled: false },
     budget: { wallClockMs: 1000, maxSteps: 1, maxToolJobs: 1, maxObservableTokens: 1000 }, os: { platform: 'macos' }, ...profileExtra }));
   const runsRoot = join(dir, 'runs');
-  const result = await launch({ profile: join(dir, 'profile.json'), runsRoot, runId: 'r1', deadlineMs: 1000 }).then(() => undefined, e => e as Error);
+  const result = await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot, runId: 'r1', deadlineMs: 1000 }).then(() => undefined, e => e as Error);
   return { dir, runDir: join(runsRoot, 'r1'), error: result };
 }
 
@@ -173,10 +173,10 @@ describe('run preparation (behaviours 2-6)', () => {
     await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'a', statement: 'x y' }] }));
     await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', opencode: { configPath: '../opencode.json' }, challenges: 'challenges.json', reference: { enabled: false },
       budget: { wallClockMs: 1000, maxSteps: 1, maxToolJobs: 1, maxObservableTokens: 1000 }, os: { platform: 'macos' } }));
-    await expect(launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'r1' })).rejects.toThrow(/contains \.opencode\//);
+    await expect(launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'r1' })).rejects.toThrow(/contains \.opencode\//);
     await rm(join(dir, 'runs', 'r1', 'opencode', '.opencode'), { recursive: true });
     await writeFile(join(dir, 'runs', 'r1', 'opencode', 'stray'), 'x');
-    await expect(launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'r1' })).rejects.toThrow(/not empty/);
+    await expect(launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'r1' })).rejects.toThrow(/not empty/);
   });
 });
 

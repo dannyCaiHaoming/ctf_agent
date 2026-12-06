@@ -93,7 +93,7 @@ const results:any[]=[];
 try {
   for(const current of ['A','B']) {
     run=current;phase=0;
-    const result=await launch({profile:join(root,'profile.json'),runsRoot:join(root,'runs'),runId:run,completionJudges:{X:{id:'local-fixture',scope:`fixture-${run}`,timeoutMs:1000,limits:{attempts:{kind:'limited',max:1}},submit:async i=>({intent:i.intent,challenge:i.challenge,status:'accepted',completed:true})}}});
+    const result=await launch({allowHostJobs:true,profile:join(root,'profile.json'),runsRoot:join(root,'runs'),runId:run,completionJudges:{X:{id:'local-fixture',scope:`fixture-${run}`,timeoutMs:1000,limits:{attempts:{kind:'limited',max:1}},submit:async i=>({intent:i.intent,challenge:i.challenge,status:'accepted',completed:true})}}});
     results.push(result);assert.equal(failure,undefined);assert.equal(result.status,'completed');
     const learning=JSON.parse(await readFile(join(result.runDir!,'evidence/learning.json'),'utf8'));assert.equal(learning.status,'completed',JSON.stringify(learning));assert.equal(learning.requests,2);
     const db=new ExperienceStore(join(root,'runs/experience.sqlite'));

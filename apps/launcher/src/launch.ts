@@ -50,8 +50,13 @@ const DEFAULT_PROFILE = fileURLToPath(new URL('../../../config/release-profile.v
 
 export interface LaunchOptions {
   profile?: string; runsRoot?: string; runId?: string; product?: string; deadlineMs?: number;
-  /** Run jobs in per-session containers of this tool image (tool image design §4); absent keeps host-side jobs. */
+  /** Run jobs in per-session containers of this tool image (tool image design §4). Required unless `allowHostJobs` is set. */
   toolImage?: string;
+  /**
+   * Explicit opt-in to run managed jobs directly on the host (no container isolation) when no tool image is given.
+   * Without it, a launch with no `toolImage` is refused before anything starts; remote-competition refuses host jobs regardless.
+   */
+  allowHostJobs?: boolean;
   /** Shared cache of checksum-verified .crate files for the tool image's crate prefetch (design §7). */
   crateCache?: string;
   /** Shared cache of checksum-verified Maven artifacts & allowlisted runtimes (design §7.2). */
@@ -223,6 +228,10 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     }
     if (deployment.mode === 'remote-competition' && !options.toolImage) {
       throw new Blocked('remote-competition requires an isolated tool-image runner (--tool-image)');
+    }
+    // Fail closed: model-chosen jobs never fall back to host processes silently.
+    if (!options.toolImage && options.allowHostJobs !== true) {
+      throw new Blocked('job isolation requires a tool image (--tool-image); pass --allow-host-jobs to run jobs on the host explicitly');
     }
     if (deployment.callback?.policy === 'allowed' && deployment.callback.backend === 'remote-http-oast' && deployment.callback.tokenEnv) {
       const tokenValue = process.env[deployment.callback.tokenEnv];
@@ -544,7 +553,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   await save(join(real.evidence, 'assets.json'), { productRevision, copies });
   await save(join(real.state, 'run.json'), { runId, status, rootResult, rootSessionId: rootId || null, sessions: [...sessionIds], rootContinuations,
     deadlineMs, agentOptions: merged.effective, opencodeVersion: engine.version, model: loaded.config.model, configSha256: sha256(JSON.stringify({ ...config, plugin: undefined })), productRevision,
-    learning:learningSummary,context,deployment:control.deploymentSnapshot(),budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
+    learning:learningSummary,context,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
     paths: real, timeline });
   return { code: status === 'completed' ? 0 : 1, status, runDir };
 }
@@ -594,9 +603,15 @@ export function formatToolSummary(inventory: unknown, mounts?: ReadonlyArray<{ s
 export function parseLaunchArgs(argv: string[]): LaunchOptions {
   const values: Record<string, string> = {};
   let allowFakeIpProxy: boolean | undefined;
+  let allowHostJobs: boolean | undefined;
   for (let i = 0; i < argv.length; ) {
     const key = argv[i]!;
     if (!key.startsWith('--')) throw new Error(`invalid argument ${key}`);
+    if (key === '--allow-host-jobs') {
+      allowHostJobs = true;
+      i += 1;
+      continue;
+    }
     if (key === '--allow-fake-ip-proxy') {
       const next = argv[i + 1];
       if (next === 'true' || next === 'false') {
@@ -616,7 +631,8 @@ export function parseLaunchArgs(argv: string[]): LaunchOptions {
     deadlineMs: values['deadline-ms'] ? Number(values['deadline-ms']) : undefined, toolImage: values['tool-image'], crateCache: values['crate-cache'], depCache: values['dep-cache'],
     ...(values['dep-proxy'] ? { depProxy: values['dep-proxy'] } : {}),
     ...(values['dep-timeout-ms'] !== undefined ? { depTimeoutMs: Number(values['dep-timeout-ms']) } : {}),
-    ...(allowFakeIpProxy !== undefined ? { allowFakeIpProxy } : {}) };
+    ...(allowFakeIpProxy !== undefined ? { allowFakeIpProxy } : {}),
+    ...(allowHostJobs ? { allowHostJobs } : {}) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

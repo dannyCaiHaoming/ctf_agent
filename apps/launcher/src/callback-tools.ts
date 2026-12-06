@@ -2,15 +2,20 @@
 // Models never open listening sockets directly; they interact strictly through bounded create/poll/close tools
 // backed by a deployment-selected adapter (local isolated HTTP/TCP listener or self-hosted remote OAST endpoint).
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { createServer as createNetServer, isIP, type AddressInfo, type Server as NetServer, type Socket } from 'node:net';
 import { join } from 'node:path';
-import { isBlockedPublicOastHost, type CallbackDeploymentConfig } from '../../cli/src/composition/releaseProfile.js';
+import { isBlockedPublicOastHost, isWildcardBind, type CallbackDeploymentConfig } from '../../cli/src/composition/releaseProfile.js';
 
+/** Active (open, or not yet confirmed closed by the backend) channels; a channel frees its slot only after the backend confirms close. */
 export const MAX_CALLBACKS_PER_SESSION = 4;
 export const MAX_CALLBACKS_PER_CHALLENGE = 8;
 export const MAX_CALLBACKS_PER_RUN = 16;
+/** Cumulative creations, independent of close: caps open/close cycling. */
+export const MAX_CALLBACKS_CREATED_PER_SESSION = 8;
+export const MAX_CALLBACKS_CREATED_PER_CHALLENGE = 16;
+export const MAX_CALLBACKS_CREATED_PER_RUN = 32;
 export const MAX_EVENTS_PER_CHANNEL = 50;
 export const MAX_EVENT_BYTES = 64 * 1024;
 export const MAX_CHANNEL_TOTAL_BYTES = 512 * 1024;
@@ -28,8 +33,15 @@ const REMOTE_TIMEOUT_MS = 5000;
 
 /** Thrown for any callback refusal; `code` is a fixed short reason, never secret or payload content. */
 export class CallbackRefused extends Error {
-  constructor(readonly code: string) { super(code); }
+  /** Optional host-side counters for quota refusals (audit only); never secret or payload content. */
+  constructor(readonly code: string, readonly detail?: CallbackQuotaDetail) { super(code); }
 }
+
+export type CallbackQuotaScope = 'session' | 'challenge' | 'run';
+export type CallbackQuotaKind = 'active' | 'total';
+export interface CallbackQuotaDetail { scope: CallbackQuotaScope; kind: CallbackQuotaKind; count: number; limit: number }
+/** Fixed refusal code per quota scope and kind, e.g. `callback session active limit`. */
+export const callbackLimitCode = (scope: CallbackQuotaScope, kind: CallbackQuotaKind) => `callback ${scope} ${kind} limit`;
 
 export interface CallbackAvailability {
   status: 'unconfigured' | 'prohibited' | 'available';
@@ -311,7 +323,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
   private async startTcpChannel(channel: LocalChannelState): Promise<number> {
     if (this.configuredTcpPort > 0) {
       for (const existing of this.allChannels.values()) {
-        if (existing.protocol === 'tcp' && !existing.closed) throw new CallbackRefused('callback limit');
+        if (existing.protocol === 'tcp' && !existing.closed) throw new CallbackRefused('callback tcp port in use');
       }
     }
     const sockets = new Set<Socket>();
@@ -535,6 +547,8 @@ export class RemoteHttpOastBackend implements CallbackBackend {
           protocol: input.protocol,
           ...(input.label ? { label: input.label } : {})
         }),
+        // Never follow redirects: a redirect could carry the Authorization header to another origin.
+        redirect: 'error',
         signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS)
       });
     } catch {
@@ -561,7 +575,7 @@ export class RemoteHttpOastBackend implements CallbackBackend {
     try {
       response = await fetch(
         `${this.baseUrl}/channels/${encodeURIComponent(input.token)}/events?after=${input.cursor}&limit=${input.limit}&wait_ms=${input.waitMs}`,
-        { method: 'GET', headers: this.headers(false), signal: AbortSignal.any([input.signal, timeout]) }
+        { method: 'GET', headers: this.headers(false), redirect: 'error', signal: AbortSignal.any([input.signal, timeout]) }
       );
     } catch {
       if (input.signal.aborted) throw new CallbackRefused(input.signal.reason === 'deadline' ? 'timeout' : 'cancelled');
@@ -609,18 +623,20 @@ export class RemoteHttpOastBackend implements CallbackBackend {
   }
 
   async closeChannel(token: string): Promise<{ totalEvents: number; droppedEvents: number }> {
-    this.openTokens.delete(token);
+    // The token stays tracked until the endpoint confirms the close, so closeAll() retries a failed close.
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/channels/${encodeURIComponent(token)}`, {
         method: 'DELETE',
         headers: this.headers(false),
+        redirect: 'error',
         signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS)
       });
     } catch {
       throw new CallbackRefused('callback backend');
     }
     if (!response.ok) throw new CallbackRefused('callback backend');
+    this.openTokens.delete(token);
     let payload: Record<string, unknown> = {};
     try { payload = (await response.json()) as Record<string, unknown>; } catch { /* empty body allowed */ }
     return {
@@ -651,7 +667,8 @@ interface ChannelRecord {
   run: string;
   challengeId: string;
   sessionID: string;
-  workDir: string;
+  /** Host-owned body directory for this session; never a writable mount of a tool container. */
+  callbacksDir: string;
   protocol: 'http' | 'tcp';
   label?: string;
   open: boolean;
@@ -667,6 +684,11 @@ export interface CallbackSnapshot {
   status: CallbackAvailability['status'];
   returnPath: CallbackAvailability['returnPath'];
   backend: CallbackAvailability['backend'];
+  /** Local listener bind address actually configured (default 127.0.0.1); null for other backends. */
+  bindHost: string | null;
+  /** True when the local listener binds every interface (0.0.0.0 / ::). */
+  wildcardBind: boolean;
+  limits: { active: Record<CallbackQuotaScope, number>; total: Record<CallbackQuotaScope, number> };
   cleanupUnknown: boolean;
   channels: Array<{
     channel: string;
@@ -682,15 +704,48 @@ export interface CallbackSnapshot {
   }>;
 }
 
+const ACTIVE_LIMITS: Record<CallbackQuotaScope, number> = { session: MAX_CALLBACKS_PER_SESSION, challenge: MAX_CALLBACKS_PER_CHALLENGE, run: MAX_CALLBACKS_PER_RUN };
+const TOTAL_LIMITS: Record<CallbackQuotaScope, number> = { session: MAX_CALLBACKS_CREATED_PER_SESSION, challenge: MAX_CALLBACKS_CREATED_PER_CHALLENGE, run: MAX_CALLBACKS_CREATED_PER_RUN };
+
+interface Reservation { sessionID: string; challengeId: string }
+
+/**
+ * Writes one event body under the host-owned callbacks directory. The directory is never mounted writable into a tool
+ * container; symbolic links or non-directories on the path are refused anyway, and the file is created exclusively
+ * under a temporary name and renamed into place, so a planted link is replaced rather than followed.
+ */
+async function writeCallbackBody(root: string, channelId: string, id: number, bytes: Buffer, signal: AbortSignal): Promise<void> {
+  const storage = () => new CallbackRefused('callback storage');
+  await mkdir(root, { recursive: true }).catch(() => { throw storage(); });
+  const rootStat = await lstat(root).catch(() => { throw storage(); });
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw storage();
+  const dir = join(root, channelId);
+  await mkdir(dir).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'EEXIST') throw storage(); });
+  const dirStat = await lstat(dir).catch(() => { throw storage(); });
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw storage();
+  signal.throwIfAborted();
+  const temp = join(dir, `.${id}.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temp, bytes, { flag: 'wx', signal });
+    await rename(temp, join(dir, `${id}.bin`));
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 /**
  * Host-owned manager enforcing callback policy, per-session/challenge/run caps, ownership binding,
- * secret redaction, workspace persistence, and clean shutdown.
+ * secret redaction, host-owned body persistence, and clean shutdown.
+ * Caps are split into active channels (freed only once the backend confirms close) and cumulative creations;
+ * a slot is reserved synchronously before the backend call, so concurrent creates cannot exceed either cap.
  */
 export class CallbackManager {
   private readonly config: CallbackDeploymentConfig;
   private readonly sortedRedactions: string[];
   private readonly backend?: CallbackBackend;
   private readonly channels = new Map<string, ChannelRecord>();
+  private readonly reservations = new Set<Reservation>();
   private cleanupUnknown = false;
 
   constructor(options: {
@@ -737,14 +792,44 @@ export class CallbackManager {
     };
   }
 
+  /** Active and cumulative counts per scope for this binding, including in-flight reservations. */
+  private usage(binding: { challengeId: string; sessionID: string }) {
+    const records = [...this.channels.values()], pending = [...this.reservations];
+    const count = (match: (r: { sessionID: string; challengeId: string }) => boolean) => {
+      const reserved = pending.filter(match).length;
+      return { active: records.filter(r => r.open && match(r)).length + reserved, total: records.filter(match).length + reserved };
+    };
+    return {
+      session: count(r => r.sessionID === binding.sessionID),
+      challenge: count(r => r.challengeId === binding.challengeId),
+      run: count(() => true)
+    } satisfies Record<CallbackQuotaScope, { active: number; total: number }>;
+  }
+
+  /** Checks every cap and reserves one slot synchronously (no await between check and reservation). */
+  private reserve(binding: { challengeId: string; sessionID: string }): Reservation {
+    const usage = this.usage(binding);
+    for (const scope of ['session', 'challenge', 'run'] as const) {
+      // A cumulative cap cannot be relieved by closing, so it is reported first.
+      for (const kind of ['total', 'active'] as const) {
+        const limit = (kind === 'total' ? TOTAL_LIMITS : ACTIVE_LIMITS)[scope];
+        const count = usage[scope][kind];
+        if (count >= limit) throw new CallbackRefused(callbackLimitCode(scope, kind), { scope, kind, count, limit });
+      }
+    }
+    const reservation: Reservation = { sessionID: binding.sessionID, challengeId: binding.challengeId };
+    this.reservations.add(reservation);
+    return reservation;
+  }
+
   async create(
-    binding: { run: string; challengeId: string; sessionID: string; workDir: string },
+    binding: { run: string; challengeId: string; sessionID: string; callbacksDir: string },
     args: Record<string, unknown>,
     signal?: AbortSignal
   ) {
     if (this.config.policy === 'disabled') throw new CallbackRefused('callback unconfigured');
     if (this.config.policy === 'prohibited') throw new CallbackRefused('callback prohibited');
-    if (!this.backend) throw new CallbackRefused('callback unconfigured');
+    if (!this.backend || !binding.callbacksDir) throw new CallbackRefused('callback unconfigured');
     if (signal?.aborted) throw new CallbackRefused(signal.reason === 'deadline' ? 'timeout' : 'cancelled');
 
     const keys = Object.keys(args);
@@ -773,33 +858,30 @@ export class CallbackManager {
       if (trimmed) label = redactString(trimmed, this.sortedRedactions);
     }
 
-    const sessionCount = [...this.channels.values()].filter(c => c.sessionID === binding.sessionID).length;
-    if (sessionCount >= MAX_CALLBACKS_PER_SESSION) throw new CallbackRefused('callback limit');
-    const challengeCount = [...this.channels.values()].filter(c => c.challengeId === binding.challengeId).length;
-    if (challengeCount >= MAX_CALLBACKS_PER_CHALLENGE) throw new CallbackRefused('callback limit');
-    if (this.channels.size >= MAX_CALLBACKS_PER_RUN) throw new CallbackRefused('callback limit');
-
-    const created = await this.backend.createChannel({
-      run: binding.run,
-      challengeId: binding.challengeId,
-      sessionID: binding.sessionID,
-      protocol,
-      ...(label ? { label } : {}),
-      ...(responses ? { responses } : {})
-    });
-    if (signal?.aborted) {
-      await this.backend.closeChannel(created.token).catch(() => undefined);
-      throw new CallbackRefused(signal.reason === 'deadline' ? 'timeout' : 'cancelled');
+    const reservation = this.reserve(binding);
+    let created: Awaited<ReturnType<CallbackBackend['createChannel']>>;
+    try {
+      created = await this.backend.createChannel({
+        run: binding.run,
+        challengeId: binding.challengeId,
+        sessionID: binding.sessionID,
+        protocol,
+        ...(label ? { label } : {}),
+        ...(responses ? { responses } : {})
+      });
+    } catch (error) {
+      // Nothing was created: the reserved slot is returned.
+      this.reservations.delete(reservation);
+      throw error;
     }
 
-    const channelId = randomUUID();
     const record: ChannelRecord = {
-      channelId,
+      channelId: randomUUID(),
       token: created.token,
       run: binding.run,
       challengeId: binding.challengeId,
       sessionID: binding.sessionID,
-      workDir: binding.workDir,
+      callbacksDir: binding.callbacksDir,
       protocol,
       ...(label ? { label } : {}),
       open: true,
@@ -809,7 +891,19 @@ export class CallbackManager {
       droppedEvents: 0,
       savedBodyPaths: new Map()
     };
-    this.channels.set(channelId, record);
+    if (signal?.aborted) {
+      const closed = await this.backend.closeChannel(created.token).then(() => true, () => false);
+      this.reservations.delete(reservation);
+      if (!closed) {
+        // The backend may still hold the channel: keep it recorded (slot held) so session/run cleanup retries it.
+        this.cleanupUnknown = true;
+        this.channels.set(record.channelId, record);
+      }
+      throw new CallbackRefused(signal.reason === 'deadline' ? 'timeout' : 'cancelled');
+    }
+    this.reservations.delete(reservation);
+    this.channels.set(record.channelId, record);
+    const channelId = record.channelId;
 
     const avail = this.availability();
     return {
@@ -871,13 +965,9 @@ export class CallbackManager {
       const redactedBody = redactBytes(ev.body, this.sortedRedactions);
       let bodyPath = record.savedBodyPaths.get(ev.id);
       if (redactedBody.length > 0 && !bodyPath) {
-        const rel = `work/callbacks/${record.channelId}/${ev.id}.bin`;
-        const dir = join(record.workDir, 'callbacks', record.channelId);
-        await mkdir(dir, { recursive: true });
-        signal.throwIfAborted();
-        await writeFile(join(dir, `${ev.id}.bin`), redactedBody, { signal });
-        record.savedBodyPaths.set(ev.id, rel);
-        bodyPath = rel;
+        await writeCallbackBody(record.callbacksDir, record.channelId, ev.id, redactedBody, signal);
+        bodyPath = `callbacks/${record.channelId}/${ev.id}.bin`;
+        record.savedBodyPaths.set(ev.id, bodyPath);
       }
       const redactedPath = ev.path !== undefined ? redactString(ev.path, this.sortedRedactions) : undefined;
       const redactedHeaders = ev.headers ? redactHeaders(ev.headers, this.sortedRedactions) : undefined;
@@ -971,11 +1061,15 @@ export class CallbackManager {
 
   snapshot(): CallbackSnapshot {
     const avail = this.availability();
+    const bindHost = this.config.policy === 'allowed' && this.config.backend === 'local-listener' ? (this.config.bindHost ?? '127.0.0.1') : null;
     return {
       policy: this.config.policy,
       status: avail.status,
       returnPath: avail.returnPath,
       backend: avail.backend,
+      bindHost,
+      wildcardBind: bindHost !== null && isWildcardBind(bindHost),
+      limits: { active: { ...ACTIVE_LIMITS }, total: { ...TOTAL_LIMITS } },
       cleanupUnknown: this.cleanupUnknown,
       channels: [...this.channels.values()].map(c => ({
         channel: c.channelId,

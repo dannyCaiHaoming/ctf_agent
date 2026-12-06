@@ -133,7 +133,7 @@ await writeFile(join(root, 'opencode.json'), JSON.stringify({ model: 'stub/scrip
 await writeFile(join(root, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'X', statement: 'Local deterministic G wiring fixture; no oracle', materials: ['numbers.json', ...(crateSample ? ['crate-sample.zip'] : [])], target: { protocol: 'http', url: targetURL } }] }));
 await writeFile(join(root, 'profile.json'), JSON.stringify({ profileId: 'g-team-local', challenges: 'challenges.json', opencode: { configPath: 'opencode.json', binaryPath: '/Users/caihaoming/.opencode/bin/opencode' }, reference: { enabled: false }, budget: { wallClockMs: 60000, maxSteps: 80, maxObservableTokens: 100000, maxToolJobs: 5 }, os: { platform: 'macos' } }));
 try {
-  result = await launch({ profile: join(root, 'profile.json'), runsRoot: join(root, 'runs'), runId: 'team', toolImage, crateCache: process.env.TEAM_CRATE_CACHE || undefined, onStarted: async ({ client }) => {
+  result = await launch({ profile: join(root, 'profile.json'), runsRoot: join(root, 'runs'), runId: 'team', toolImage, allowHostJobs: !toolImage, crateCache: process.env.TEAM_CRATE_CACHE || undefined, onStarted: async ({ client }) => {
     const stream = await client.event.subscribe({}, { signal: abort.signal, throwOnError: true });
     void (async () => { try { for await (const e of stream.stream) events.push({ at: Date.now(), ...e }); } catch { /* closed */ } })();
   } });

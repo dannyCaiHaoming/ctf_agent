@@ -85,7 +85,10 @@ export class ArtifactPublisher {
     return {...record,encoding:'base64',data:bytes.subarray(offset,end).toString('base64'),offset,nextCursor:end<bytes.length?String(end):null,done:end===bytes.length};
   }
 }
+/** Snapshot of a file under work/, or under the host-owned read-only callbacks/ root when configured. */
 export async function snapshotWork(roots:WorkspaceRoots,path:unknown) {
-  const segments=splitWorkspacePath(path); if(segments[0]!=='work'||segments.length<2) deny();
+  const segments=splitWorkspacePath(path); if(segments.length<2) deny();
+  if(segments[0]==='callbacks'&&typeof roots.callbacksDir==='string') return snapshotFile(roots.callbacksDir,segments.slice(1));
+  if(segments[0]!=='work') deny();
   return snapshotFile(roots.workDir,segments.slice(1));
 }
