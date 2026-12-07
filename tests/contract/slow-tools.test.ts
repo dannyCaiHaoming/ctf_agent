@@ -575,15 +575,22 @@ it('creates the design-mapped private work directory before a child can request 
 
 // Long-job decision prototype: removing C's terminal wait makes the first assertion fail.
 it('terminal candidate keeps one execute pending beyond wait_ms, permits admission and incremental reads, then returns final result once', async () => {
-  const { c, bind } = await fixture(); await bind('b', 'Y');
+  const { c, dir, bind } = await fixture(); await bind('b', 'Y');
   let delivered = false;
-  const pending = execute(c, 'a', 'job.run', { argv: [process.execPath, '-e', "console.log('early');setTimeout(()=>console.log('late'),700)"], wait_ms: 20, timeout_ms: 2000, completion: 'terminal' }, 'terminal-one').then(value => { delivered = true; return value; });
+  // The child prints early, then polls a sentinel in its private work directory; late is printed only after the test creates it.
+  const script = "console.log('early');const fs=require('node:fs');const t=setInterval(()=>{if(!fs.existsSync('go'))return;clearInterval(t);console.log('late')},10)";
+  const pending = execute(c, 'a', 'job.run', { argv: [process.execPath, '-e', script], wait_ms: 20, timeout_ms: 15000, completion: 'terminal' }, 'terminal-one').then(value => { delivered = true; return value; });
   await vi.waitFor(() => expect(c.resourceSnapshot().find(r => r.callID === 'terminal-one')?.job).toBeTruthy());
-  await new Promise(r => setTimeout(r, 150)); expect(delivered).toBe(false);
   const handle = c.resourceSnapshot().find(r => r.callID === 'terminal-one')!.job!;
-  const early = await execute(c, 'a', 'job.read', { job: handle, stream: 'stdout' }) as { data: string; nextCursor: string; done: boolean };
-  expect(Buffer.from(early.data, 'base64').toString()).toBe('early\n'); expect(early.done).toBe(false);
-  expect(await Promise.race([c.handle('b', 'model.call', { agent: 'recon' }), new Promise(r => setTimeout(() => r('blocked'), 300))])).toMatchObject({ role: 'recon' });
+  let early!: { data: string; nextCursor: string; done: boolean };
+  await vi.waitFor(async () => {
+    early = await execute(c, 'a', 'job.read', { job: handle, stream: 'stdout' }) as typeof early;
+    expect(Buffer.from(early.data, 'base64').toString()).toBe('early\n');
+  }, { timeout: 10000, interval: 20 });
+  expect(delivered).toBe(false); expect(early.done).toBe(false);
+  expect(await Promise.race([c.handle('b', 'model.call', { agent: 'recon' }), new Promise(r => setTimeout(() => r('blocked'), 3000))])).toMatchObject({ role: 'recon' });
+  expect(delivered).toBe(false);
+  await writeFile(join(dir, 'X/work/a/go'), '');
   expect(await pending).toMatchObject({ job: handle, state: 'exited', exitCode: 0 });
   expect(await pending).toMatchObject({ excerpts: {
     stdout: { stream: 'stdout', offset: 0, encoding: 'utf8', data: 'early\nlate\n', capturedLength: 11, previewOmitted: false, truncated: false, nextCursor: null },
