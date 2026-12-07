@@ -112,7 +112,7 @@ describe('job.run materials/published contract', () => {
     const b = binding('s-contract-local');
     writeFileSync(join(b.materialsDir, 'attachment.bin'), Buffer.from([0, 1, 2, 255]));
     const started = await manager.run(b, {
-      argv: ['sh', '-c', 'pwd -P; test ! -e materials && echo no-virtual-root; printf %s "$CTF_WORK|$CTF_MATERIALS|$CTF_PUBLISHED"; wc -c < "$CTF_MATERIALS/attachment.bin"'], wait_ms: 5000
+      argv: ['sh', '-c', 'pwd -P; test ! -e materials && echo no-virtual-root; printf "%s\\n" "$CTF_WORK|$CTF_MATERIALS|$CTF_PUBLISHED"; wc -c < "$CTF_MATERIALS/attachment.bin"'], wait_ms: 5000
     });
     expect(started.state).toBe('exited');
     const out = await text(manager, b, started.job);

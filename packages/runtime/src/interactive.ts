@@ -59,11 +59,13 @@ const MAX_WRITE_BYTES = 1024 * 1024;
 // session/process group. The command inherits that group and a real controlling
 // terminal; killing the managed group also kills ordinary forked descendants.
 const PTY_BRIDGE = String.raw`
-import os, sys, select, subprocess, termios, fcntl, errno
+import os, sys, select, subprocess, termios, fcntl, errno, signal
 master, slave = os.openpty()
 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 child = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
 os.close(slave)
+# Linux sends SIGHUP to the session leader when the master closes; set after Popen so the command keeps the default.
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
 # Both directions must keep making progress when either PTY queue is full.
 # Stop reading a producer at the bound; select writable readiness and retain
 # every unwritten byte instead of blocking inside an entire-chunk write loop.
