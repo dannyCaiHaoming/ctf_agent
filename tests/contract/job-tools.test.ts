@@ -6,7 +6,7 @@ import {
   JOB_OUTPUT_LIMIT, JOB_PAGE_BYTES, JobManager, JobRefused, ToolContainers, type JobBinding
 } from '../../apps/launcher/src/job-tools.js';
 
-// Criteria are G-V5 in docs/superpowers/plans/2026-10-23-g-solver-verification.md section 2.
+// Criteria follow the G (solver workspace/HTTP/job) design verification section, now in git history at 8b00c8a9.
 const SENTINEL_NAME = 'CTF_PROBE_SENTINEL';
 const SENTINEL_VALUE = 'probe-sentinel-7f3a9c';
 

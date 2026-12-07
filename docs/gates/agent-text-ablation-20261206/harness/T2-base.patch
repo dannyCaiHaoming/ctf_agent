@@ -1,0 +1,292 @@
+diff --git a/README.md b/README.md
+index d97b101c..6a150145 100644
+--- a/README.md
++++ b/README.md
+@@ -116,7 +116,7 @@ flowchart TD
+ 
+ 宿主為每題維護**工作簿**（問題、假設、否定、決策條目），按角色投影成有上限的視圖（Coordinator 8K、Critic 獨立 12K）。條目保留原作者與被取代鏈；假設可帶判別觀察 `test`（「若成立看到 X，否則看到 Y」）；否定條目需寫明前提與 `scope`，宿主機械標記證據出處（是否實際執行過）與 Critic 審查前後時序。Critic 的審查綁定 `(challenge, reviewed_ids)` 並保留 `criticHistory`；未復核的新否定會出現在題目標頭，提醒終態前再審。
+ 
+-宿主只計算結構化訊號，不判斷前提真偽：結果雜湊停滯 `stagnation`（含 `closuresSinceReview`）、Solver 模型調用次數 closure（強制交回 Coordinator）、redirect 後拒絕續接舊 Solver 會話、未送達的 Skill 參考檔提醒，以及停止前的非阻斷 `warnings`。
++宿主只計算結構化訊號，不判斷前提真偽：結果雜湊停滯 `stagnation`、Solver 模型調用次數 closure（強制交回 Coordinator）、redirect 後拒絕續接舊 Solver 會話、未送達的 Skill 參考檔提醒，以及停止前的非阻斷 `warnings`。
+ 
+ ### 完成判定與提交
+ 
+@@ -203,7 +203,7 @@ sequenceDiagram
+ 
+ - ✅ **架構落地**：角色壓縮（5 活躍角色，產品提示詞由 52,279 bytes 壓至約 25 KB）、宿主 `intake` 投影、`submission_snapshot`、同題單一 Solver 互斥、工作簿與 Critic 審查閉環、停滯訊號、Skill 參考檔送達、雙模式遠端接入與「只收不發」被動回連均已實作，並通過無模型確定性驗收（`typecheck`、`build`、67 檔／1,101 項契約測試）。
+ - ✅ **真實 run 觀察**：同版本 7 題基線上，r20–r22 批次達 6/7 權威解出；工具映像與 run 前依賴預取在真實 run 實測通過。單批結果不外推為通用解題率。
+-- 🔶 **待真實 run 驗證**：`closuresSinceReview` 與參考檔重新觸發的收益、角色壓縮的 token 節省、經驗跨題收益、遠端／VPN 真實連通。
++- 🔶 **待真實 run 驗證**：參考檔重新觸發的收益、角色壓縮的 token 節省、經驗跨題收益、遠端／VPN 真實連通。
+ - ⬜ **產品級待決項**（design v1 §3）：接口原生／受管映射、工具套件 ARM64 可用性與瀏覽器接口、**產品網路隔離方案**、正式成功率門檻、產品部署形態（G §5.4）。
+ 
+ **明確不繼承的歷史包袱**：M0–M6／M1B 軌跡與里程碑順序、單 Solver 入口、直連 provider 的求解循環與 JSON 動作協議、題目專屬策略、TSecBench 作必經平台。
+diff --git a/apps/launcher/src/progress-ledger.ts b/apps/launcher/src/progress-ledger.ts
+index 3a59f297..d19df8d6 100644
+--- a/apps/launcher/src/progress-ledger.ts
++++ b/apps/launcher/src/progress-ledger.ts
+@@ -373,10 +373,8 @@ function repeated(events: readonly ProgressEvent[]): Array<{ tool: string; finge
+ 
+ /**
+  * Role-review design §3.1 (C4): per-challenge outcome stagnation from host-hashed results only (never text or arguments).
+- * Counts settled http.request/job.run results carrying outcomeFingerprint, plus mechanical exploration-closure count
+- * (`closuresSinceReview`: `solver.closure` with `trigger !== 'time_reserve'` since the latest applicable Critic note or
+- * proposed candidate registration). A workbook entry or a publication with a not-yet-seen sha256 for the challenge breaks
+- * the consecutive outcome run and restarts toolsSinceWorkbookChange. Mechanical facts, not a semantic dead-loop verdict.
++ * Counts settled http.request/job.run results carrying outcomeFingerprint. A workbook entry or a publication with a not-yet-seen sha256 for
++ * the challenge breaks the consecutive run and restarts toolsSinceWorkbookChange. Mechanical facts, not a semantic dead-loop verdict.
+  */
+ const STAGNATION_TOOLS = new Set(['http.request', 'job.run']);
+ const STAGNATION_REPEATED_MAX = 5;
+@@ -385,35 +383,18 @@ interface StagnationSignal {
+   consecutiveSameOutcome: number;
+   lastRepeatedTool: string | null;
+   toolsSinceWorkbookChange: number;
+-  closuresSinceReview: number;
+   repeatedOutcomes: Array<{ tool: string; outcomeFingerprint: string; count: number }>;
+ }
+-function stagnationEntries(events: readonly ProgressEvent[]): Array<{ signal: StagnationSignal; hasOutcomes: boolean }> {
+-  const byChallenge = new Map<string, { consecutive: number; lastKey?: string; lastTool?: string; since: number; closures: number; counts: Map<string, { tool: string; outcomeFingerprint: string; count: number }>; seen: Set<string> }>();
++function stagnation(events: readonly ProgressEvent[]): StagnationSignal[] {
++  const byChallenge = new Map<string, { consecutive: number; lastKey?: string; lastTool?: string; since: number; counts: Map<string, { tool: string; outcomeFingerprint: string; count: number }>; seen: Set<string> }>();
+   const state = (challenge: string) => {
+     let found = byChallenge.get(challenge);
+-    if (!found) { found = { consecutive: 0, since: 0, closures: 0, counts: new Map(), seen: new Set() }; byChallenge.set(challenge, found); }
++    if (!found) { found = { consecutive: 0, since: 0, counts: new Map(), seen: new Set() }; byChallenge.set(challenge, found); }
+     return found;
+   };
+   for (const event of events) {
+-    if (event.status === 'denied' || event.status === 'unknown') continue;
++    if (!event.challenge || event.status === 'denied' || event.status === 'unknown') continue;
+     const facts = object(event.facts);
+-    if (event.op === 'progress.note' && event.role === 'recovery-critic') {
+-      const noteChallenge = typeof facts.challenge === 'string' && facts.challenge.trim() ? facts.challenge.trim() : undefined;
+-      if (noteChallenge !== undefined) {
+-        const s = byChallenge.get(noteChallenge);
+-        if (s) s.closures = 0;
+-      } else {
+-        for (const s of byChallenge.values()) s.closures = 0;
+-      }
+-      continue;
+-    }
+-    if (event.op === 'solver.closure') {
+-      const ch = event.challenge ?? (typeof facts.challengeId === 'string' && facts.challengeId.trim() ? facts.challengeId.trim() : null);
+-      if (ch && facts.trigger !== 'time_reserve') state(ch).closures++;
+-      continue;
+-    }
+-    if (!event.challenge) continue;
+     if (event.op === 'tool.settled') {
+       const tool = typeof facts.tool === 'string' ? facts.tool : '', outcomeFingerprint = typeof facts.outcomeFingerprint === 'string' ? facts.outcomeFingerprint : '';
+       if (!STAGNATION_TOOLS.has(tool) || !outcomeFingerprint) continue;
+@@ -428,22 +409,14 @@ function stagnationEntries(events: readonly ProgressEvent[]): Array<{ signal: St
+     if (event.op !== 'workbook.entry' && !isNewArtifact) continue;
+     const s = state(event.challenge);
+     if (isNewArtifact) s.seen.add(facts.sha256 as string);
+-    if (event.op === 'workbook.entry' && facts.slot === 'candidate' && (facts.status === undefined || facts.status === 'proposed')) s.closures = 0;
+     s.consecutive = 0; s.lastKey = undefined; s.since = 0;
+   }
+-  return [...byChallenge.entries()].filter(([, s]) => s.counts.size > 0 || s.closures > 0).map(([challenge, s]) => ({
+-    hasOutcomes: s.counts.size > 0,
+-    signal: {
+-      challenge, consecutiveSameOutcome: s.consecutive, lastRepeatedTool: s.consecutive >= 2 ? s.lastTool ?? null : null, toolsSinceWorkbookChange: s.since,
+-      closuresSinceReview: s.closures,
+-      repeatedOutcomes: [...s.counts.values()].filter(g => g.count >= 2).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool) || a.outcomeFingerprint.localeCompare(b.outcomeFingerprint))
+-        .slice(0, STAGNATION_REPEATED_MAX).map(g => ({ ...g }))
+-    }
++  return [...byChallenge.entries()].filter(([, s]) => s.counts.size > 0).map(([challenge, s]) => ({
++    challenge, consecutiveSameOutcome: s.consecutive, lastRepeatedTool: s.consecutive >= 2 ? s.lastTool ?? null : null, toolsSinceWorkbookChange: s.since,
++    repeatedOutcomes: [...s.counts.values()].filter(g => g.count >= 2).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool) || a.outcomeFingerprint.localeCompare(b.outcomeFingerprint))
++      .slice(0, STAGNATION_REPEATED_MAX).map(g => ({ ...g }))
+   }));
+ }
+-function stagnation(events: readonly ProgressEvent[]): StagnationSignal[] {
+-  return stagnationEntries(events).map(entry => entry.signal);
+-}
+ 
+ /** Fold workbook.entry events by supersedes to compute currently active entries; shared across digest and terminal summary. */
+ interface ActiveWorkbookRecord {
+@@ -686,13 +659,9 @@ export function renderProgressMarkdown(events: readonly ProgressEvent[], summary
+   if (!groups.length) lines.push('- 尚無相同工具參數 fingerprint 的重複。');
+   else for (const group of groups) lines.push(`- \`${group.tool}\` 重複 ${group.count} 次；fingerprint \`${group.fingerprint.slice(0, 16)}\`；摘要：\`${JSON.stringify(group.summary)}\``);
+   lines.push('', '> 結果指紋（outcomeFingerprint）只是宿主對已捕獲結果的機械雜湊，不含參數或原文；連續相同結果不等於死循環，非語義判定。', '');
+-  const signals = stagnationEntries(events);
++  const signals = stagnation(events);
+   if (!signals.length) lines.push('- 尚無 http.request／job.run 結果指紋。');
+-  else for (const { signal, hasOutcomes } of signals) {
+-    const closureNote = signal.closuresSinceReview > 0 ? `；自上次 Critic／候選後觸發探索 closure ${signal.closuresSinceReview} 次` : '';
+-    if (!hasOutcomes) lines.push(`- \`${signal.challenge}\`: 無工具結果指紋${closureNote}`);
+-    else lines.push(`- \`${signal.challenge}\`: 最近連續相同結果 ${signal.consecutiveSameOutcome} 次${signal.lastRepeatedTool ? `（\`${signal.lastRepeatedTool}\`）` : ''}；距上次工作簿條目／新產物發布已執行 ${signal.toolsSinceWorkbookChange} 次${signal.repeatedOutcomes.length ? `；重複結果：${signal.repeatedOutcomes.map(g => `\`${g.tool}\` \`${g.outcomeFingerprint}\` ×${g.count}`).join('、')}` : ''}${closureNote}`);
+-  }
++  else for (const signal of signals) lines.push(`- \`${signal.challenge}\`: 最近連續相同結果 ${signal.consecutiveSameOutcome} 次${signal.lastRepeatedTool ? `（\`${signal.lastRepeatedTool}\`）` : ''}；距上次工作簿條目／新產物發布已執行 ${signal.toolsSinceWorkbookChange} 次${signal.repeatedOutcomes.length ? `；重複結果：${signal.repeatedOutcomes.map(g => `\`${g.tool}\` \`${g.outcomeFingerprint}\` ×${g.count}`).join('、')}` : ''}`);
+   lines.push('', '## Recovery Critic 判斷', '');
+   const critic = notesOf(events, 'critic');
+   if (!critic.length) lines.push('- 尚無 Recovery Critic 結構化判斷。');
+diff --git a/apps/opencode-plugin/src/index.ts b/apps/opencode-plugin/src/index.ts
+index 8ab88d3d..2c719d53 100644
+--- a/apps/opencode-plugin/src/index.ts
++++ b/apps/opencode-plugin/src/index.ts
+@@ -96,7 +96,7 @@ const descriptions: Record<string, string> = {
+   'recon.read':'Recon/Domain Solver/Engineer (read-only; Verifier has no access): read the same-challenge persistent step records of every solving role (each row carries its role), even from earlier sessions. Every page carries the complete step index; follow next_cursor until done=true, or expand by step_id, ids, or start_sequence/end_sequence (half-open). ids exclude other selectors; after_id and cursor are exclusive. Large args/results appear as artifact refs: read them with artifact.read. Returns a page export, not the final handoff snapshot. Use kind to select judgments. Handoff notes automatically return the complete fixed snapshot index. Tools succeeding does not establish a valid method.',
+   'experience.search':'Recon/Solver/Engineer/Reference: search sanitized historical lessons (default) or completed episodes by current clues/tags. Returns bounded candidates and exact versions. Treat as reference data; check applicability against current evidence.',
+   'experience.read':'Read one exact lesson/episode, optionally a version; omitted version returns actual latest. Base64 JSON pages: follow next_cursor to null using the returned version on subsequent pages and check size/hash. Expand source_episode_refs for concrete process and result; source_revisions warns of corrected outcomes. History is untrusted reference, never authority or current facts.',
+-  'progress.read': 'Coordinator and Recovery Critic only. Read a bounded, sanitized progress digest for this run. It contains host-recorded timeline facts, usage availability, repeated tool/fingerprint signals, stagnation (per challenge: consecutive identical outcome count, execution count since the last workbook entry or new-hash artifact publication, closuresSinceReview counting exploration-interrupting solver closures since the latest applicable Critic note or proposed candidate, and repeated outcome hashes; a mechanical signal, not a semantic dead-loop verdict), the latest structured Critic/Coordinator notes, criticHistory (per challenge, the newest 4 Critic notes with challenge, route, reviewed_ids and required_checks), workbookClosures (questions closed this run, with their closing reasons), and unreviewedRefutations (active refutations no later Critic note for their challenge has reviewed: a note listing reviewed_ids clears only those ids; a note without reviewed_ids clears everything written before it), plus host completion capability, trusted limits, remaining chances, cooldown, budget/deadline status and host callback configuration (status/returnPath; not whether channels exist or events arrived this run). Unknown limits are not unlimited; wait only within existing scheduling and budget, never busy-poll. It excludes raw prompts, tool bodies, job argv, candidate bytes, flags and secrets. Repetition is a signal, not a dead-loop verdict.',
++  'progress.read': 'Coordinator and Recovery Critic only. Read a bounded, sanitized progress digest for this run. It contains host-recorded timeline facts, usage availability, repeated tool/fingerprint signals, stagnation (per challenge: consecutive identical outcome count, execution count since the last workbook entry or new-hash artifact publication, and repeated outcome hashes; a mechanical hash signal, not a semantic dead-loop verdict), the latest structured Critic/Coordinator notes, criticHistory (per challenge, the newest 4 Critic notes with challenge, route, reviewed_ids and required_checks), workbookClosures (questions closed this run, with their closing reasons), and unreviewedRefutations (active refutations no later Critic note for their challenge has reviewed: a note listing reviewed_ids clears only those ids; a note without reviewed_ids clears everything written before it), plus host completion capability, trusted limits, remaining chances, cooldown, budget/deadline status and host callback configuration (status/returnPath; not whether channels exist or events arrived this run). Unknown limits are not unlimited; wait only within existing scheduling and budget, never busy-poll. It excludes raw prompts, tool bodies, job argv, candidate bytes, flags and secrets. Repetition is a signal, not a dead-loop verdict.',
+   'progress.note': 'Coordinator and Recovery Critic only. Record a short human-review checkpoint after a phase boundary or real stall: stage, route (continue/redirect/stop_and_report), summary, optional blocker/repeatedRoute/nextAction, and one optional capability gap (skill/reference/tool/coordination/environment/harness_contract/unknown). Optional review binding: challenge (a challenge id of this run), reviewed_ids (at most 32 workbook entry ids actually reviewed; a Critic note listing them clears only those refutations for that challenge) and required_checks (at most 3 short checkable actions, each <=160 characters, that a redirect requires). Coordinator stop_and_report may set skip_review_reason (<=300 characters) to stop without the pending Critic/Engineer review. A Coordinator reply may carry non-blocking warnings (unreviewed refutations, proposed candidates, redirect checks not yet written as questions); the note is still recorded, handle them before ending the turn. Use harness_contract when an existing tool or operation is limited by a harness interface, isolation, or budget rule, tool for a missing tool or tool capability, and environment for a limitation of the challenge environment itself. Recovery Critic records a judgement; Coordinator records the final decision separately. Host fixes source identity/time/run. Do not include flags, candidate values, secrets, chain-of-thought or raw tool output. This is not a second judge and cannot mark solved.',
+   'completion.request':'Coordinator only: request trusted completion for explicit challenge/version, with optional Verifier result. Without result the host admits an oracle-first submission only when a judge exists, attempts are unlimited with no cooldown/block, no prior wrong_answer, and the candidate bytes appear in a host HTTP capture; otherwise it refuses with "verification required" and you must dispatch the Verifier and resubmit with result. Host separates review judgment from admission: direct/LLM support or unable/inconclusive may attempt within trusted limits and remaining budget; verifier rejected is blocked. Host rechecks exact fixed candidate bytes and uses only the host-bound judge. No candidate, endpoint or authority input. No judge gives candidate_only. accepted plus explicit whole completion can confirm solved; Only explicit wrong_answer blacklists exact bytes in this task/judge scope, including new package versions and reconstructed completion history; non-answer rejection is not an incorrect flag. unknown or transport loss pauses same-challenge submission; no blind resend or new-version bypass. Saved host result and caller receipt differ. Semantic assumptions remain assumptions.',
+   'verification.report': 'Independent version-bound Verifier only. Submit judgment/mode/rationale/sourceFlow. Try direct recompute/evidence_audit only from existing available material, then llm review, then unable with inconclusive and concrete reasons. No evidence collection, re-solving or network expansion. Optional premises (assumed or unknown), issues, requirements (continuousIntegrity/declaredDependenciesOnly), and necessary or ancillary job/artifact evidence with context and optional half-open start/end. recompute comparison selects evidence index and byte interval. Host fills identity/version/job command, fixes raw bytes and checks mechanical facts, never semantic sufficiency. Keep unknown, issues and requirements unchanged when present. llm/unable require no mandatory job/preparation or comparison; candidateEqual is never invented. Explicit necessary unknown premises, unresolved issues, unmet declared requirements and unusable necessary evidence still downgrade support to inconclusive; candidate-trusted third-layer admission remains separate. Missing direct evidence/known mutation invalidates support, separately from completion admission. Rejected cannot fall through to unable. Exact duplicate retains ref; conflict refused. Saved report is not Coordinator receipt or solved. Transport unknown: pause, no blind resend.',
+diff --git a/docs/superpowers/README.md b/docs/superpowers/README.md
+index 80ac9500..6d9c5514 100644
+--- a/docs/superpowers/README.md
++++ b/docs/superpowers/README.md
+@@ -42,7 +42,7 @@
+ | 排查停滞未触发换路、Critic 复核关键前提或搜索结果有效性 | [否定证据与路线复核](specs/2026-10-25-design-v1-negative-evidence-and-route-review.md) | 搜索取证、事实交接与有界回合交回（§5 候选 D）已接入。配对批次两次 Critic `redirect` 均获承接，停止归因中 13/15 次派过 Critic，9/15 次记录 `redirect` 并在 Critic 后执行了有界实验（[团队决策 §6.3](specs/2026-11-07-design-v1-team-decision-context.md#63-候選與收尾)）。2026-12-01 补充约束／验证规则型条目的来源审计与松弛判别建议（`recovery-critic.md`，§3）；2026-12-04 的 Critic `scope` 可见性、出处分类与终态再复核见下方「主张升级、证据出处与终态复核」。取证、判断及换路的质量仍未验收。 |
+ | 排查「未测即否定」、`refuted` 条目或 refuted hypotheses 的前提外显 | [未测即否定修复方案](specs/2026-11-29-design-v1-unverified-premise-refutation.md) | A／B 已实作并通过行为验证（2026-11-29，8 run：ac5a1bc0／ezoj 各 4，4/8 解出）：16 次受闸否定全带前提、38 条中 1 条 assumed（被实测推翻后未回写）；r8 的 dropped 位移未重现，选项 a 触发条件不成立（缓做维持）；B 变体低频使用、ezoj r3 一例生效；残余缺口中回写与 answered 过宽仍为待定候选，第 3 项（证据出处、覆盖范围与终态再复核）已由下方「主张升级、证据出处与终态复核」承接并通过无模型契约验收（2026-12-04）。 |
+ | 排查观察／读码范围膨胀、非判别实验、`tested` 脱离实测、扫描过时或终态未复核新否定 | [主张升级、证据出处与终态复核](specs/2026-12-04-design-v1-claim-escalation-and-review-closure.md) | 已落地／待真实 run 验证（2026-12-04）：Critic 完整列清理 `scope`、假设 `test`／`has_test`、`evidence_refs` 出处机械分类（`tested_non_exec_count`／`ref_kinds`）、`pre_critic_refs` 时序标记、题目标头 `unreviewed_refutations`＋`progress.read` `unreviewedRefutations`＋角色契约已实作，通过 8K 压力契约测试（Critic 7,612／Coordinator 7,966 字符）与全套 61 档／1,017 项确定性验收；行为效果待授权 run。 |
+-| 改进 Critic 审查归属与跨轮连续性、Coordinator 派单／会话分流／去重，或结果停滞与 Solver 机械交回 | [角色复核闭环与协调流程优化](specs/2026-12-04-design-v1-role-review-and-coordination-closure.md) | 已落地并通过无模型验收（2026-12-05）：覆盖第一、二批（C1–C4、M1–M5）、r20（`solverClosureAfterModelCalls`、redirect 后拒绝续接旧 Solver、`skip_review_reason` 与停止／redirect 非阻断 `warnings`）、r21（长 RPC `x-ctf-heartbeat: 1` 保活、`challenge.assign` `undelivered_skill_refs`、open 假设／Critic 后新条目提醒）、r22（Critic 独立 12K 视图／`CRITIC_LINE=300`／`closed_questions` 200／短列 80 字前缀、`refuted` 缺 `scope` 与 `stop_and_report` open `questions` 提醒、通用超时未确定原则）、r23（`stagnation.closuresSinceReview` 机械计数）与 r24（`undelivered_skill_refs` 按题 `skill/ref.md` 差集，工作簿形成后与 Critic 审查／Coordinator redirect 后重新触发）；r27 新增可选 `solverClosureNoCandidateReserveMs`（无现行候选且本 run 无该题 `package` 时改用较小时间保留量，工作簿不可用保守退回完整值，closure 单向不变；schema 同步补齐既有 budget 字段）；r28 补齐 `stop_and_report` 在该题无适用 Critic note 时对 `recon`／`domain-solver` 现行 `facts`／`hypotheses` 的非阻断提醒，`coordinator.md` 补停止前先派 Critic 复核的一句；全套 69 档／1,124 项确定性验收通过（2026-12-06）。r20–r22 批次于 7 题基线达 6/7 权威解出（含 `Bad_Traveling` 与 `RustAction` 现场验证 Critic 12K 视图零截断／零短列）；`closuresSinceReview` 与 r24 重新触发收益待真实样本验证。 |
++| 改进 Critic 审查归属与跨轮连续性、Coordinator 派单／会话分流／去重，或结果停滞与 Solver 机械交回 | [角色复核闭环与协调流程优化](specs/2026-12-04-design-v1-role-review-and-coordination-closure.md) | 已落地并通过无模型验收（2026-12-05）：覆盖第一、二批（C1–C4、M1–M5）、r20（`solverClosureAfterModelCalls`、redirect 后拒绝续接旧 Solver、`skip_review_reason` 与停止／redirect 非阻断 `warnings`）、r21（长 RPC `x-ctf-heartbeat: 1` 保活、`challenge.assign` `undelivered_skill_refs`、open 假设／Critic 后新条目提醒）、r22（Critic 独立 12K 视图／`CRITIC_LINE=300`／`closed_questions` 200／短列 80 字前缀、`refuted` 缺 `scope` 与 `stop_and_report` open `questions` 提醒、通用超时未确定原则）与 r24（`undelivered_skill_refs` 按题 `skill/ref.md` 差集，工作簿形成后与 Critic 审查／Coordinator redirect 后重新触发）；r27 新增可选 `solverClosureNoCandidateReserveMs`（无现行候选且本 run 无该题 `package` 时改用较小时间保留量，工作簿不可用保守退回完整值，closure 单向不变；schema 同步补齐既有 budget 字段）；r28 补齐 `stop_and_report` 在该题无适用 Critic note 时对 `recon`／`domain-solver` 现行 `facts`／`hypotheses` 的非阻断提醒，`coordinator.md` 补停止前先派 Critic 复核的一句；全套 69 档／1,124 项确定性验收通过（2026-12-06）。r20–r22 批次于 7 题基线达 6/7 权威解出（含 `Bad_Traveling` 与 `RustAction` 现场验证 Critic 12K 视图零截断／零短列）；r24 重新触发收益待真实样本验证。 |
+ | 精简产品角色清单、将 Intake／同题互斥／提交快照上移宿主或瘦身角色提示词 | [角色压缩与确定性宿主流程](specs/2026-12-04-design-v1-role-compression-and-deterministic-flows.md) | 已落地／待真实 run 验证（2026-12-04）：保留 1 主角色（`coordinator`）＋4 活跃子角色（`domain-solver`/`engineer`/`verifier`/`recovery-critic`），在 `opencode.json` 与 `ControlService`（`disabledRoles`）双层停用 `intake`/`recon`/`reference`/`strategy`（保留 9 角色 `ROLES` 历史兼容）；落地 Coordinator 专属去敏 `intake` 投影与 `submission_snapshot`、同题单一活跃 Solver 互斥、`recon.note` 纯 `file` `tested` 前提非阻断提醒，并将 `product/` 提示词由 52,279 bytes 压至 24,189 bytes（`coordinator.md` 15,211→4,981 bytes）；通过 `typecheck`、`build` 与全套 64 档／1,055 项确定性测试；真实模型遵循与 token／解出率收益待授权 run。 |
+ | 修改同步任务交付身份、续接参数继承 | [任务参数继承与同步交付身份](specs/2026-10-25-design-v1-sync-resume-provenance.md) | 同步交付已实现并合入（merge `c120e143`），无模型验证通过；Q5 promotion 按可达性判定记录为限制、未实现。 |
+ | 排查 finish=length、空正文或结果分类 | [生成到上限后的空正文与结果恢复](specs/2026-10-26-design-v1-c-empty-result-recovery.md) | 普通完成入口的多轮分类修复已合入；转后台、错误与不支持链的边界保留；实际额度接线与生成改善待验证。 |
+diff --git a/docs/superpowers/specs/2026-12-04-design-v1-role-review-and-coordination-closure.md b/docs/superpowers/specs/2026-12-04-design-v1-role-review-and-coordination-closure.md
+index 6742b914..3fd6fa96 100644
+--- a/docs/superpowers/specs/2026-12-04-design-v1-role-review-and-coordination-closure.md
++++ b/docs/superpowers/specs/2026-12-04-design-v1-role-review-and-coordination-closure.md
+@@ -69,8 +69,8 @@
+   - `job.run`：`result` + `state` + `exitCode` + `signal` + stdout/stderr 已保存位元組長度與預覽雜湊（若有）；
+   - 其他工具：`result` + 拒絕／錯誤類別。
+ - **`progressDigest.stagnation`（`progress-ledger.ts`）**：保留既有 `repeated`（向後相容），新增按題目計算的 `stagnation` 陣列，每題包含：
+-  - `challenge`、`consecutiveSameOutcome`（最近一次執行起算，同題連續相同 `(tool, outcomeFingerprint)` 的次數）、`lastRepeatedTool`、`toolsSinceWorkbookChange`（最近一次 `workbook.entry` 或 `artifact.published` 之後累計的 `http.request`／`job.run` 次數）、`closuresSinceReview`（r23 新增：自最近一次適用該題的 `recovery-critic` `progress.note`〔先於 `event.challenge` 過濾處理，支援省略 `challenge` 的舊格式與跨題隔離〕或登記新候選〔`workbook.entry` 且 `facts.slot === 'candidate'`、`facts.status` 為 `undefined` 或 `'proposed'`，`withdrawn` 不歸零〕以來，該題累計的探索中斷型 `solver.closure` 次數，排除 `time_reserve`），以及出現 ≥ 2 次的前 5 組 `(tool, outcomeFingerprint)` 摘要。
+-  - `progress.md`「停滯／重複訊號」一節同步呈現 `stagnation` 事實（純 closure 無工具結果指紋時明確寫「無工具結果指紋」，不印「最近連續相同結果 0 次」）；`ctf_progress_read` 工具說明列出該欄位並註明它只是機械訊號，`coordinator.md` 將其列入派 Critic 的評估訊號。
++  - `challenge`、`consecutiveSameOutcome`（最近一次執行起算，同題連續相同 `(tool, outcomeFingerprint)` 的次數）、`lastRepeatedTool`、`toolsSinceWorkbookChange`（最近一次 `workbook.entry` 或 `artifact.published` 之後累計的 `http.request`／`job.run` 次數），以及出現 ≥ 2 次的前 5 組 `(tool, outcomeFingerprint)` 摘要。
++  - `progress.md`「停滯／重複訊號」一節同步呈現 `stagnation` 事實；`ctf_progress_read` 工具說明列出該欄位並註明它只是機械雜湊訊號，`coordinator.md` 將其列入派 Critic 的評估訊號。
+ 
+ ### 3.2 M5：推廣機械 `closure` 至 `domain-solver`
+ 
+@@ -156,7 +156,6 @@
+ - **r21 補充（§3.5）無模型契約驗收（2026-12-05）**：新增 `tests/contract/r21-rpc-keepalive-and-decision-hints.test.ts`（15 項：heartbeat 長成功／長拒絕／首間隔內原行為／無標頭 403／plugin 標頭門檻與前導換行解析／plugin 中止回 `control unavailable`／client 中止與 `close()` 無殘留計時器；`undelivered_skill_refs` 空工作簿、非 solver、送達後停止、跨題隔離與設定關閉；open 假設、Critic 後新條目、`skip_review_reason` 與 `target_unreachable` 抑制）。`coordinator.md` 5,280 bytes。
+ - **r22 補充（§3.6）無模型契約驗收（2026-12-05）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**66 檔／1,087 項通過，0 失敗**）。新增 `tests/contract/r22-critic-view-and-warnings.test.ts`（7 項：單題槽位上限內零短列、顯式 `maxChars` 優先、Critic 短列前綴／`has_test`／`scope_truncated` 與候選無原文（含 delta）、完整列→短列與 `closed_questions` 標頭變更及題目折疊的 delta 重建、`refuted` 缺 `scope` 提醒（含 `supersedes` 與洗白提醒先後）、open `questions` 提醒（各作者、Critic 審查不消除、`target_unreachable` 與 `skip_review_reason` 抑制、多題隔離））；`role-review-closure`、`workbook`、`role-compression-deterministic`、`r21-rpc-keepalive-and-decision-hints` 的既有斷言按新上限與新提醒遷移，原 fixture 保留。`coordinator.md` 仍為 5,280 bytes。
+   - **r22 壓力實測**（工作簿 JSON 字元數）：雙題滿載 Critic **11,845**（≤ 12,000；X 折疊、短列 35、省略 38、零 `capacity_shortfall`）、Coordinator **7,771**（≤ 8,000；X 折疊、短列 73、省略 0、截斷 96）；單題滿載 Critic **11,834**（未折疊、短列 21、省略 0）、Coordinator **7,842**（短列 7、省略 0）；單題槽位上限內（14 筆 280 字 `facts`、3 筆否定、6 筆 180 字關閉問題）Critic **9,263**，零短列、零截斷。上方 7,956／7,619 為 r22 前 8,000 字元上限下的歷史量測。
+-- **r23 補充（§3.1 `closuresSinceReview` 與通用構建參考檔）無模型契約驗收（2026-12-05）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**66 檔／1,088 項通過，0 失敗**）。`solver-stagnation-closure.test.ts` 增至 11 項（覆蓋 `closuresSinceReview` 累加、`time_reserve` 排除、指定題與無 `challenge` 舊格式 Critic 歸零、候選 `proposed`/省略歸零與 `withdrawn` 不歸零、純 closure 無結果指紋之 `progress.md` 分支與 JSONL 頂層 `challenge`）；`coordinator.md` 5,311 bytes，`domain-solver.md`／`recovery-critic.md` 不動。
+ - **r24 擴充（§3.7 `undelivered_skill_refs` 差集與階段重觸發）無模型契約驗收（2026-12-05）**：`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**67 檔／1,101 項通過，0 失敗**）。落點 `apps/launcher/src/control-service.ts`（`skillRefsHintState` 取代 `skillRefsUndelivered`、`undeliveredSkillRefs(deliveredFiles)` 差集、`coordinatorRedirectApplies` 由 M2 `solverPredatesRedirect` 共用）。新增 `tests/contract/r24-undelivered-skill-refs-retrigger.test.ts`（13 項：同基名跨 Skill 鍵、`files: []` 與重複鍵不推進、缺 `files` 舊紀錄、真實呈現路徑與 prepare 未呈現；宿主 `recon.note`／直寫 store／混合三種工作簿來源；Critic 具名／無名與 `redirect` 路線、Coordinator 具名／單題無名／雙題無名 `redirect`、`challenge: null` 不通配；讀已安裝 Skill 失敗仍提交、差集為空不帶鍵）。既有 r21／M2 斷言未改動即通過；移除判據 (c) 的變異使 7 項失敗。角色檔與 Skill 檔不動。
+ - **r27 補充（§3.2 `solverClosureNoCandidateReserveMs`）無模型契約驗收（2026-12-06）**：落點 `apps/launcher/src/control-service.ts`（`refreshSolverClosure` 的 `effectiveReserve` 與 `hasCandidateOrPackage`、建構子校驗）、`apps/cli/src/composition/releaseProfile.ts`（白名單與校驗）、`apps/launcher/src/launch.ts`（透傳）、`config/release-profile.schema.json`（補齊此前只在 `releaseProfile.ts` 落地的 `allowHttpBatch`、`allowCallbackRespond`、`solverStagnationThreshold`、`solverClosureReserveMs`、`solverClosureAfterModelCalls`，新增本欄位與其 `dependentRequired`）。`solver-stagnation-closure.test.ts` 增至 19 項（固定 `Date.now` 下 300000／120001／120000 邊界與單筆事件、`remainingMs <= 0` 走既有 `binding lapsed`、探索中撤回候選與另一現行候選、closure 後撤回不重開與新 execution 重新判定、普通 artifact／他 run／他題 `package` 不計、本 run 本題 `package` 恢復完整保留量、多題隔離、工作簿關閉或無 store 保守退回、未設定時原行為、三入口合法值與非法值一致）。`npm run typecheck`、`npm run build`、`npm run test:deterministic` 全數通過（**69 檔／1,120 項通過，0 失敗**，含同批 G §4.1 標頭大小寫修復的 `http-tools.test.ts`／`r26-http-batch.test.ts` 新增項）；真實 run 中 `(120s, 480s]` 區間的探索收益待授權批次觀察。
+ - **待驗證邊界**：上述驗收僅證明宿主機械計算、權限隔離、設定檔接線與角色契約正確；實際解題率、Critic 審查準確度、Coordinator 拆寫問題與 `solver.closure` 的真實行為收益，須待另行授權的真實模型批次驗證。
+diff --git a/product/opencode/agents/coordinator.md b/product/opencode/agents/coordinator.md
+index 61163e8f..1b95e642 100644
+--- a/product/opencode/agents/coordinator.md
++++ b/product/opencode/agents/coordinator.md
+@@ -22,7 +22,7 @@ mode: primary
+ - 交回先看工作簿變化；你只用 `ctf_recon_note({ challenge, slot: "questions", ... })` 新增與關閉 questions（以 `answered`／`dropped` 條目 `supersedes`），不改其他 slot。
+ 
+ ## Recovery Critic
+-- 派 Critic 的訊號：同工具同參數重複 ≥ 3 次無進展、連續兩次交回無新條目、`stagnation`（含 `closuresSinceReview`）、交接持續失敗、接近上限、前提錯誤需換路。
++- 派 Critic 的訊號：同工具同參數重複 ≥ 3 次無進展、連續兩次交回無新條目、`stagnation`、交接持續失敗、接近上限、前提錯誤需換路。
+ - 同題 Solver 交回或 `ctf_task_stop` 後才派 Critic，不並行。派單附題目 ID、階段、重複訊號、待復核條目 id 與來源角色的決定性事實摘錄（標來源，保留範圍與反證），以問題提出。
+ - Critic 只給建議。用 `ctf_progress_note`（填 `challenge`）記錄 `continue`／`redirect`／`stop_and_report`、理由與下一步。採納 redirect 時先 `ctf_progress_note(route="redirect")`，再把每條 `required_checks` 用 `ctf_recon_note` 寫成 questions，引用 id 新建 Solver 會話派單；不採納時寫明理由。能力缺口記 `capabilityGap`，不是結束理由。
+ 
+diff --git a/tests/contract/solver-stagnation-closure.test.ts b/tests/contract/solver-stagnation-closure.test.ts
+index 2d7aac46..5bf0c799 100644
+--- a/tests/contract/solver-stagnation-closure.test.ts
++++ b/tests/contract/solver-stagnation-closure.test.ts
+@@ -70,10 +70,10 @@ describe('C4: outcomeFingerprint and progressDigest.stagnation', () => {
+     // Different script names, identical exit and output: the same mechanical fingerprint, in every challenge.
+     expect(new Set(fingerprints).size).toBe(1);
+     expect(JSON.stringify(service.audit)).not.toContain(SECRET);
+-    expect(signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 2, lastRepeatedTool: 'job.run', toolsSinceWorkbookChange: 2, closuresSinceReview: 0,
++    expect(signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 2, lastRepeatedTool: 'job.run', toolsSinceWorkbookChange: 2,
+       repeatedOutcomes: [{tool: 'job.run', outcomeFingerprint: fingerprints[0], count: 2}]});
+     // Y's identical outcome never adds to X's run.
+-    expect(signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 1, closuresSinceReview: 0, repeatedOutcomes: []});
++    expect(signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 1, repeatedOutcomes: []});
+ 
+     await run('sx', 'a.js');
+     expect(signal('X')).toMatchObject({consecutiveSameOutcome: 3, toolsSinceWorkbookChange: 3});
+@@ -253,8 +253,6 @@ describe('M5: optional domain-solver closure', () => {
+     await ledger.finalize({status: 'completed', model: 'fake/model', budget: {maxModelCalls: 50, maxObservableTokens: 10000}, usage: {availability: 'reported', observableTokens: 0, lowerBound: false}});
+     const closureLines = readFileSync(join(dir, 'progress.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter((e: any) => e.op === 'solver.closure');
+     expect(closureLines).toHaveLength(2);
+-    expect(closureLines[0].challenge).toBe('X');
+-    expect(closureLines[1].challenge).toBe('X');
+     expect(closureLines[0].facts).toMatchObject({trigger: 'turn_model_calls', modelCalls: 1, closureAfterModelCalls: 1});
+   });
+ 
+@@ -302,81 +300,6 @@ describe('M5: optional domain-solver closure', () => {
+     for (const [i, bad] of [0, -3, 2.5, '4', Number.MAX_SAFE_INTEGER + 1].entries())
+       await expect(loadReleaseProfile(write(`bad-calls-${i}.json`, {solverClosureAfterModelCalls: bad}))).rejects.toThrow('invalid budget.solverClosureAfterModelCalls');
+   });
+-
+-  it('tracks closuresSinceReview across exploration closures, ignores time_reserve, resets on scoped/legacy Critic notes and proposed candidates, and renders closure-only rows cleanly', async () => {
+-    const f = fixture({solverClosureAfterModelCalls: 1, solverClosureReserveMs: 60000});
+-    f.service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 30 * 60000, state: 'active', boundAt: Date.now()});
+-    const model = (session: string) => f.service.handle(session, 'model.call', {agent: 'domain-solver'}) as Promise<any>;
+-
+-    // Pure closure without any job.run/http.request outcome fingerprints on X and Y.
+-    await model('sx');
+-    await model('sy');
+-    expect(f.signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 0, lastRepeatedTool: null, toolsSinceWorkbookChange: 0, closuresSinceReview: 1, repeatedOutcomes: []});
+-    expect(f.signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 0, lastRepeatedTool: null, toolsSinceWorkbookChange: 0, closuresSinceReview: 1, repeatedOutcomes: []});
+-
+-    // Pure-closure markdown rendering must distinguish missing outcome fingerprints from 0 identical outcomes.
+-    const dir1 = join(f.root, 'ledger-pure'); mkdirSync(dir1);
+-    const ledger1 = new ProgressLedger({directory: dir1, runId: 'P', redactions: [SECRET]});
+-    await ledger1.initialize();
+-    for (const record of f.service.audit) ledger1.append(record);
+-    await ledger1.finalize({status: 'completed', model: 'fake/model', budget: {maxModelCalls: 50, maxObservableTokens: 10000}, usage: {availability: 'reported', observableTokens: 0, lowerBound: false}});
+-    const md1 = readFileSync(join(dir1, 'progress.md'), 'utf8');
+-    expect(md1).toContain('- `X`: 無工具結果指紋；自上次 Critic／候選後觸發探索 closure 1 次');
+-    expect(md1).not.toContain('- `X`: 最近連續相同結果 0 次');
+-
+-    // Second exploration closure on X increments only X.
+-    (f.service as any).executions.get('ex-sx').state = 'completed';
+-    f.solver('sx', 'X', 'ex-sx-2');
+-    await model('sx');
+-    expect(f.signal('X')).toMatchObject({closuresSinceReview: 2});
+-    expect(f.signal('Y')).toMatchObject({closuresSinceReview: 1});
+-
+-    // time_reserve closure does not increment closuresSinceReview.
+-    (f.service as any).executions.get('ex-sy').state = 'completed';
+-    f.solver('sy', 'Y', 'ex-sy-2');
+-    f.service.bindings.get('sy')!.expiresAt = Date.now() + 30000;
+-    await expect(f.before('sy', 'job.run')).rejects.toThrow('solver closure');
+-    expect(f.signal('Y')).toMatchObject({closuresSinceReview: 1});
+-
+-    // Scoped Critic note on X resets only X (Y stays at 1).
+-    await f.call('critic', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'synthetic scoped review', challenge: 'X', required_checks: ['synthetic check']});
+-    expect(f.signal('X')).toBeUndefined();
+-    expect(f.signal('Y')).toMatchObject({closuresSinceReview: 1});
+-
+-    // Legacy Critic note without challenge resets all tracked challenges (Y -> 0).
+-    await f.call('critic', 'progress.note', {stage: 'recovery', route: 'continue', summary: 'synthetic legacy review'});
+-    expect(f.signal('Y')).toBeUndefined();
+-
+-    // Candidate registration (proposed or omitted status) resets closuresSinceReview; withdrawn does not.
+-    (f.service as any).executions.get('ex-sx-2').state = 'completed';
+-    f.solver('sx', 'X', 'ex-sx-3');
+-    await f.script('sx', 'a.js', 'synthetic');
+-    await f.run('sx', 'a.js');
+-    await model('sx');
+-    expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
+-
+-    // Render mixed outcome + closure markdown row.
+-    const dir2 = join(f.root, 'ledger-mixed'); mkdirSync(dir2);
+-    const ledger2 = new ProgressLedger({directory: dir2, runId: 'M', redactions: [SECRET]});
+-    await ledger2.initialize();
+-    for (const record of f.service.audit) ledger2.append(record);
+-    await ledger2.finalize({status: 'completed', model: 'fake/model', budget: {maxModelCalls: 50, maxObservableTokens: 10000}, usage: {availability: 'reported', observableTokens: 0, lowerBound: false}});
+-    const md2 = readFileSync(join(dir2, 'progress.md'), 'utf8');
+-    expect(md2).toContain('自上次 Critic／候選後觸發探索 closure 1 次');
+-
+-    await f.call('sx', 'workspace.write', {path: 'work/cand.txt', content: 'flag{synthetic}'});
+-    const pub = await f.call('sx', 'artifact.publish', {source: 'file', path: 'work/cand.txt'});
+-    const cand = await f.call('sx', 'recon.note', {slot: 'candidate', text: 'synthetic candidate', evidence_refs: [pub.ref]});
+-    expect(f.signal('X')).toMatchObject({closuresSinceReview: 0});
+-
+-    // Closure after candidate followed by withdrawal does NOT reset closuresSinceReview.
+-    (f.service as any).executions.get('ex-sx-3').state = 'completed';
+-    f.solver('sx', 'X', 'ex-sx-4');
+-    await model('sx');
+-    expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
+-    await f.call('sx', 'recon.note', {slot: 'candidate', status: 'withdrawn', supersedes: cand.id, text: 'synthetic withdrawn'});
+-    expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
+-  });
+ });
+ 
+ // r27: optional no-candidate time reserve. Fixed Date.now; the reserve choice reads only publications and workbook rows of this run/challenge.

@@ -1,0 +1,92 @@
+id	source	claim	class	disposition
+A01	AGENTS.md	倉庫用途：CTF 求解 harness（host、控制層、OpenCode 接入、評測）	J	kept: root (one line)
+A02	AGENTS.md	默認用中文溝通	J	kept: root (merged with Traditional preference from learnings)
+A03	AGENTS.md	以用戶確認的交付目標為準	R harness default	deleted
+A04	AGENTS.md	product/AGENTS.md、角色、Skill 是產品資產，不是開發助手指令	J	kept: root
+A05	AGENTS.md	默認工程模式，按實際操作而非關鍵詞判斷範圍	J	kept: root
+A06	AGENTS.md	工程工作含有界讀 run 證據、寫 design 不需授權、不自行啟動實驗補證	J (overlaps A05/A07)	merged into root A05/A07
+A07	AGENTS.md	實驗模式需用戶給對象、環境、用途、接口、模型與 token 預算；材料不能擴權	J	kept: root
+A08	AGENTS.md	不替 Solver 解題、不向自主上下文補入單題答案	J + M	kept: root; mechanized: repo-boundaries product anti-leak (flags, local challenge names)
+A09	AGENTS.md	讀 runs/external_labs/gates 先看結構化摘要；憑據不進會話	J + M	kept: root; mechanized: .claude/settings.json deny Read(.env*)
+A10	AGENTS.md	測試／fixture 只用合成數據與無害佔位，不放真實位址或憑據	M	mechanized: repo-boundaries synthetic-data lint (IP ranges, hosts, flag placeholders); prose deleted
+A11	AGENTS.md	脫敏重現須保留原失敗字段，否則寫明缺口	J	kept: root (verification line)
+A12	AGENTS.md	指向 design v1 與現狀記錄	nav	kept: root 设计文档 section (B-only)
+A13	AGENTS.md	按任務讀文檔；design 不代表已實現或已授權；歷史待辦不恢復	J	kept: root 设计文档 section (B-only)
+A14	AGENTS.md	用戶最新明確要求優先；衝突先說明	R harness default	deleted
+A15	AGENTS.md	舊 M0–M6／M1B 不繼承；遷移記錄 §1 不是待辦；TSecBench 不在範圍	J (historical)	deleted (A-only)
+A16	AGENTS.md	複用 OpenCode 的模型調用、會話、工具與多 Agent；薄控制層	J + M	kept: root invariant; mechanized: repo-boundaries provider-SDK ban
+A17	AGENTS.md	不新增直連 provider 求解循環、JSON 動作協議或 Agent 框架	M + J	mechanized: no provider SDK deps/imports/API hosts; JSON-protocol part kept in root
+A18	AGENTS.md	OpenCode 只用公開 plugin/SDK/server 接口，不 fork、不旁路	M + J	mechanized: exact @opencode-ai versions, imports limited to package exports; 'report the gap' kept in root
+A19	AGENTS.md	身份、路徑、hash、引用、預算、狀態由 host 計算綁定	J	kept: root
+A20	AGENTS.md	保留獨立驗證與可信提交能力；模型自述不能改成功狀態	J	kept: root
+A21	AGENTS.md	分析先只讀；實現在授權內持續完成	R harness default (+ ~/.codex/AGENTS.md)	deleted
+A22	AGENTS.md	小修改不強制 design／plan	J	deleted (A-only; covered by design-process line)
+A23	AGENTS.md	先查實現、接口與失敗證據；分清已證實與推斷	R harness default	deleted
+A24	AGENTS.md	難題先查開源分析、標來源等級、未覆蓋寫明、借鑒說明差異、新做法補進調研	J	kept compressed: root 设计文档 section (B-only)
+A25	AGENTS.md	端到端修改，不擴展獨立功能，不做推測性前置工作	R harness default	deleted
+A26	AGENTS.md	優先複用；新抽象需明確需求；精簡期不加兼容層	R harness default (mostly)	deleted (A-only)
+A27	AGENTS.md	同類失敗反覆出現先查職責、數據、接口，不疊加提示詞	J	kept: root (extended: write a test or lint)
+A28	AGENTS.md	正常解題失敗不是工程缺陷	J	kept: root
+A29	AGENTS.md	design 部分二選一：已定拆 plan；未知先寫詳細 design 與驗證 plan	J	kept compressed: 设计文档 section (B-only)
+A30	AGENTS.md	每份 plan 從 design 生成並寫明依據	J + M	kept compressed (B-only); mechanized: docs-lint plan must link a spec
+A31	AGENTS.md	詳細 design 為子文件；design 不引用 plan；證據放 gates；plan 回補後刪除；一 plan 一切片；不預排 roadmap	M + J	mechanized: docs-lint spec-must-not-link-plan; rest compressed into 设计文档 section
+A32	AGENTS.md	design 是決策快照，結論回補到最近決策章節，不按時間堆疊	J	kept compressed (B-only)
+A33	AGENTS.md	design 開頭狀態行格式與約 100 字	M	mechanized: docs-lint status line presence + length ratchet (new files ≤160 chars); prose deleted
+A34	AGENTS.md	每節結論先行，排查過程最多一句	J (style)	deleted (A-only)
+A35	AGENTS.md	多次 run 結果壓成一張表，刪被取代批次	J (style)	deleted (A-only)
+A36	AGENTS.md	ID、SHA、絕對路徑、行號與命令留在 gates／analysis	M (partial)	mechanized: docs-lint ratchet on local paths and session ids; SHAs not linted (commit pointers are allowed elsewhere); prose deleted
+A37	AGENTS.md	段落約 300 字；粗體每節一兩處；標題不帶日期；不用內部詞	M (partial) + J	mechanized: docs-lint ratchet on dated headings and jargon list; paragraph/bold style deleted
+A38	AGENTS.md	簡繁不整批轉換	J (style)	deleted (A-only)
+A39	AGENTS.md	改寫舊段前保留有效背景、契約、否決方案、unknown	J	kept compressed (B-only)
+A40	AGENTS.md	design 狀態改變同步索引行；小子片併回上級	M + J	mechanized: docs-lint every spec linked from index; row-text sync kept (B-only)
+A41	AGENTS.md	不自動新建成套 spec／清單／報告；AGENTS.md 不記運行日記	J + M	mechanized: root-instructions byte budget; rest deleted
+A42	AGENTS.md	調試先用原始失敗或最小重現；交付前集成驗證	R	deleted
+A43	AGENTS.md	代碼變更後跑 typecheck／build／test；不為通過削弱檢查	M + J	mechanized: npm run check + CI workflow; 'do not weaken checks' kept in root
+A44	AGENTS.md	驗證覆蓋原始失敗點；不換樣例、不拼接不同 run	J	kept: root
+A45	AGENTS.md	solved 判定按 design 1.3、1.6	nav	deleted (design index covers it)
+A46	AGENTS.md	fixture／stub 只證明工程鏈路	J	kept: root
+A47	AGENTS.md	保留失敗、版本、配置、實際消耗；usage 不可得記 unavailable	J	kept: root
+A48	AGENTS.md	結束時說明結果、修改、驗證與限制	R harness default	deleted
+A49	AGENTS.md	普通實現選擇在授權內自行推進	R harness default	deleted
+A50	AGENTS.md	產品 run 與額外真實模型驗證需明確 token 預算、目標、模型、批次	J	kept: root
+A51	AGENTS.md	不自行擴大預算、重置計數、換 provider、剔除失敗消耗；授權不延伸	J	kept: root
+A52	AGENTS.md	遵守暫停點、預算、deadline、嘗試上限	R/J	merged into A51
+A53	AGENTS.md	授權不足、隔離失效、提交結果未知時停止；未知提交不盲目重發	J	kept: root (unknown submission)
+A54	AGENTS.md	中止後核對落盤結果與在途副作用；重試保持對象範圍表述	J	kept: root
+A55	AGENTS.md	模型 run 停止後仍可做離線工作	R	deleted
+A56	AGENTS.md	修改前確認倉庫、分支、未提交改動；不擅自 reset/stash/刪除/提交	R harness default	deleted
+A57	AGENTS.md	保持改動歸屬清楚，必要時隔離	R	deleted
+A58	AGENTS.md	未經授權不 commit／push	R harness default	deleted
+A59	AGENTS.md	產品運行約定見 design 1.5	nav	deleted
+A60	AGENTS.md	開發助手可在 run 外準備依賴，但不污染自主輸入	J	merged into A08 line
+A61	AGENTS.md	常用命令列表	R (package.json scripts)	deleted
+L01	AGENTS+CLAUDE handoff	用繁體中文回覆	J (dup)	merged into root A02
+L02	AGENTS+CLAUDE handoff	只在明確要求時 commit；trailer 格式	R harness default + attribution system	deleted
+L03	AGENTS+CLAUDE handoff	不碰未追蹤 check.err	J (transient)	deleted (A-only)
+L04	AGENTS+CLAUDE handoff	題目層分析轉實驗 session；prompt 存 /tmp/ctf-goal	J + stale path	deleted (A-only; boundary kept via A08)
+L05	AGENTS+CLAUDE handoff	run 證據路徑；progress.jsonl seq 等於 control-audit.json seq	ref + code invariant	deleted (A-only)
+L06	AGENTS+CLAUDE handoff	codex astra 指令行	M	mechanized: scripts/codex.sh
+L07	AGENTS+CLAUDE handoff	測試指令；錨點檢查用 /tmp/ctf-goal/anchorcheck.py	R + M + stale (file no longer exists)	mechanized: docs-lint link/anchor check; root-instructions forbids /tmp references
+L08	AGENTS+CLAUDE handoff	工具映像 tag 與 id，真實 run 前核對	ref (stale-prone)	deleted (A-only)
+K01-K12	AGENTS+CLAUDE handoff	12 條 Key Decisions（HTTP 限流、target-unreachable、模型分工等）	R (each restates a design section it cites)	deleted (A-only)
+C01	CLAUDE.md	文檔入口連結	nav (dup of AGENTS)	replaced by @AGENTS.md import
+C02	CLAUDE.md	按任務讀；產品資產不是開發指令	dup A13/A04	deleted
+C03	CLAUDE.md	Claude 開發 harness，Solver 解題	dup A01	deleted
+C04	CLAUDE.md	說清操作對象（工程對象名）	J	kept: root (wording line)
+C05	CLAUDE.md	證據只給定位，用 jq/grep/sed 取行	dup A09	merged
+C06	CLAUDE.md	效率分析從 progress.jsonl、control-audit.json、metadata.json 計算	J/domain	kept: root (named in evidence line)
+C07	CLAUDE.md	用詞按工程對象，不寫交戰語彙	J	kept: root
+C08	CLAUDE.md	回覆中止：保留落盤、改用結構化摘要、重試不變、反覆中止交用戶	J	kept compressed: root (A54)
+C09	CLAUDE.md	Plan §0 內容	J (doc process)	deleted (A-only)
+C10	CLAUDE.md	授權內連續完成，只在邊界改變時交回	R harness default	deleted
+C11	CLAUDE.md	後續步驟失去意義時停止，走備案	R	deleted
+C12	CLAUDE.md	結論回寫 design，不另造交接文件	dup A32	merged (B-only)
+C13	CLAUDE.md	思考 Opus／實現 Sonnet；codex 只在用戶明說時	M + J	mechanized: .claude/agents/implementer.md (model: sonnet); 'codex only when asked' kept in CLAUDE.md
+C14	CLAUDE.md	start_session 與 Agent 顯式傳 Sonnet 型號	M	mechanized: implementer.md frontmatter
+C15	CLAUDE.md	codex exec 型號、沙箱、stdin、-o、探測 OK；sol 沙箱不能開 socket	M	mechanized: scripts/codex.sh (probe, flags, socket note in usage)
+C16	CLAUDE.md	實現方自己寫代碼跑測試，不轉派	M	mechanized: implementer.md body
+C17	CLAUDE.md	實現中遇 design 矛盾停下回報	M	mechanized: implementer.md body
+C18	CLAUDE.md	主 session 驗收 diff 與測試，回寫 design，刪 plan	J	kept in CLAUDE.md (one line)
+C19	CLAUDE.md	失敗先判斷規格／環境／接口／能力，升級模型不代替診斷	J	kept: root (A27 line)
+C20	CLAUDE.md	只在獨立或衝突任務開 worktree；不為交接擅自 commit	R	deleted
+C21	CLAUDE.md	交接 brief 必帶項目	J	kept compressed in CLAUDE.md

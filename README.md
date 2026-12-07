@@ -3,8 +3,8 @@
 一套由 **OpenCode 承載的多 Agent CTF 解題系統**：多個 AI Agent 協作，自主完成 CTF 比賽題與學習題，最終連同運行環境封裝為 Ubuntu ARM64 Docker 鏡像交付。
 
 > 本 README 是頂層導覽，概述初衷、架構、角色與現狀（更新於 2026-12-05）。
-> 權威設計以 [核心設計 v1](docs/superpowers/specs/2026-10-22-ctf-agent-design-v1.md) 及其詳細 design 子文件為準，
-> 各能力的落地狀態見 [文檔索引](docs/superpowers/README.md)，歷史取捨見 [現狀、教訓與遷移記錄](docs/superpowers/specs/2026-10-22-ctf-agent-current-state-and-migration.md)；
+> 設計、分析與工作流文件（`docs/superpowers/`、`config/README.md` 等）已依 2026-12-07 的盲測消融結果移出工作樹，原文在 git 歷史（commit `8b00c8a9`），
+> 依據見 [代理文字消融記錄](docs/gates/agent-text-ablation-20261206/README.md)；機械規則改由 `npm test` 中的 lint 檢查。
 > 開發規矩見 [`AGENTS.md`](AGENTS.md)，Claude Code 協作約定見 [`CLAUDE.md`](CLAUDE.md)。
 
 ---
@@ -78,7 +78,7 @@ flowchart TB
 
 ## 3. 角色與協作關係
 
-產品保留九項**責任**（Coordination、Intake/Triage、Target Recon、Reference、Strategy、Domain Solver、Solution Engineering、Verification、Recovery Critic），但經 2026-12-04 的[角色壓縮](docs/superpowers/specs/2026-12-04-design-v1-role-compression-and-deterministic-flows.md)後，只由 **5 個活躍角色**承擔：
+產品保留九項**責任**（Coordination、Intake/Triage、Target Recon、Reference、Strategy、Domain Solver、Solution Engineering、Verification、Recovery Critic），但經 2026-12-04 的角色壓縮後，只由 **5 個活躍角色**承擔：
 
 | 角色 | 狀態 | 承擔的責任 |
 |---|---|---|
@@ -213,9 +213,7 @@ sequenceDiagram
 ## 7. 開發方式
 
 - **工程模式與實驗模式分開**：預設在工程模式下開發 harness（源碼、測試、設計、文檔與不操作題目的本地驗證）；需要連接題目服務或啟動真實求解時改用實驗模式，先由用戶給出對象、環境、用途與 token 預算。
-- **design → plan 單向依賴**：plan 只引用 design；結論回寫 design，最小原始證據放 `docs/gates/`，plan 用完即刪。一份 plan 只覆蓋一個可獨立驗收的最小能力，不預排 roadmap。
 - **思考與實現分模型**：需求判斷、design、plan、驗收由主 session（Opus）完成；按已定 plan 改代碼與測試交 Sonnet。用戶明說用 codex 時才改用 codex 對應型號（見 [`CLAUDE.md`](CLAUDE.md)）。
-- **難題先查開源分析**：判斷方向前先讀 `docs/superpowers/analysis/` 的調研並標明來源等級。
 - **分層驗證陳述**：fixture／stub 全綠只證明工程鏈路；解題能力、模型遵循與發布形態只認對應層次的真實證據。
 
 ---
@@ -239,7 +237,7 @@ npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>] (--tool-i
 
 - 預設 profile 為 `config/release-profile.volcano-plan.example.json`（自訂火山 plan 網關的 `deepseek-v4.1-flash`），網關地址與密鑰由本地 `.env` 的 `VOLCANO_PLAN_BASE_URL`、`VOLCANO_PLAN_API_KEY` 載入；DeepSeek 官方 API 與火山 Ark Coding Plan 的配置保留，透過 `--profile` 選用。
 - `--tool-image` 讓 job 在每會話工具容器中執行（`--network none`、唯讀 materials／published／callbacks 掛載，預設硬上限 `--memory 2g`、`--cpus 2`、`--pids-limit 256`）；映像由 [`docker/tool-image`](docker/tool-image/Dockerfile) 構建。未給 `--tool-image` 時 launcher 拒絕啟動，除非顯式傳 `--allow-host-jobs` 讓 job 直接在宿主執行（無容器隔離；`remote-competition` 一律拒絕）；`state/run.json` 的 `jobRunner` 記錄實際方式。另有 `--dep-cache`、`--crate-cache`、`--dep-proxy`、`--dep-timeout-ms` 控制 run 前依賴預取。
-- 角色 options、上下文投影（`context.index`／`context.workbook`）等配置見 [配置說明](config/README.md)；本地 Docker 題目清單見 [`docs/local-challenges.md`](docs/local-challenges.md)。
+- 角色 options、上下文投影（`context.index`／`context.workbook`）等配置見 `config/` 下的範例檔與 `config/release-profile.schema.json`；本地 Docker 題目清單見 [`docs/local-challenges.md`](docs/local-challenges.md)。
 
 ---
 
@@ -256,7 +254,5 @@ npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>] (--tool-i
 | `docker/tool-image/` | 解題工具映像（Ubuntu 24.04 ARM64）與工具清單 |
 | `tests/` | `bootstrap`、`contract`（確定性）、`integration`、`manual` |
 | `fixtures/` | 確定性 fixture 與本地合成靶場（只證明接線，不證明解題能力） |
-| `docs/superpowers/specs/` | 核心設計 v1 與各詳細 design；入口見 [文檔索引](docs/superpowers/README.md) |
-| `docs/superpowers/analysis/` | 開源調研、一次性核對記錄與逐題分析 |
-| `docs/gates/` | 支撐 design 結論的最小原始證據 |
-| `docs/*.md` | 工程手冊：[未解題診斷](docs/unsolved-challenge-diagnosis-playbook.md)、[多模型開發與實驗跑題](docs/multi-model-dev-and-eval-workflow.md)、[本地題目清單](docs/local-challenges.md) |
+| `docs/gates/` | 最小原始證據（含[代理文字消融記錄](docs/gates/agent-text-ablation-20261206/README.md)） |
+| `docs/local-challenges.md` | 本地題目清單（`tests/manual/alibaba-eligibility.py` 會讀取） |
