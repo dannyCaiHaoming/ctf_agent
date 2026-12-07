@@ -1834,15 +1834,19 @@ export class ControlService {
       this.executions.set(ref, execution);
       this.versions.delete(binding.sessionID+'/'+String(args.subagent_type));
       this.record(binding.sessionID, 'task.execution', true, undefined, {...execution});
+      // r33: a fresh domain-solver dispatch releases the open callbacks of ended, superseded solver sessions of the same challenge.
+      const superseded = taskID === undefined && execution.role === 'domain-solver' && execution.challengeId !== undefined ? this.supersededSolverSessions(execution.challengeId) : [];
+      const withReclaim = (response: Record<string, unknown>): Record<string, unknown> | Outside =>
+        superseded.length ? { execute: async () => { await this.reclaimSupersededSolverCallbacks(superseded); return response; } } : response;
       if (!background) {
         this.syncCalls.set(key, {parent:binding.sessionID, callID:String(body.callID), role:args.subagent_type as Role, execution:ref,
           get childID() { return execution.childID; }, set childID(id) { execution.childID = id; },
           get source() { return execution.source; }, set source(source) { execution.source = source; },
           get facts() { return execution.resultFacts; }, set facts(facts) { execution.resultFacts = facts ?? null; },
           state:'active', fingerprint, displayed:false});
-        return { allowed: true, taskBackground: background };
+        return withReclaim({ allowed: true, taskBackground: background });
       }
-      return { allowed: true, taskDescription: `[ctf:${ref}]`, taskBackground: background };
+      return withReclaim({ allowed: true, taskDescription: `[ctf:${ref}]`, taskBackground: background });
     }
     if (tool === 'skill' && typeof args.name === 'string' && args.name.trim() && typeof body.callID === 'string' && body.callID) {
       this.pendingSkillCalls.set(`${binding.sessionID}/${body.callID}`, args.name.trim());
@@ -2388,6 +2392,24 @@ export class ControlService {
       ]);
       if (!completed) for (const resource of resources) if (resource.state === 'active') this.settleResource(resource, 'cleanup_unknown');
     } finally { clearTimeout(timer); }
+  }
+
+  /** r33: domain-solver sessions of a challenge with no starting or running execution (ended, superseded). */
+  private supersededSolverSessions(challengeId: string): string[] {
+    const activeSessions = new Set<string>();
+    for (const e of this.executions.values()) if ((e.state === 'starting' || e.state === 'running') && e.childID) activeSessions.add(e.childID);
+    return [...this.bindings.values()].filter(b => b.role === 'domain-solver' && b.challengeId === challengeId && !activeSessions.has(b.sessionID)).map(b => b.sessionID);
+  }
+  /** r33: closes leftover callbacks of superseded solver sessions with a bounded wait; never throws, so a new dispatch is never blocked. */
+  private async reclaimSupersededSolverCallbacks(sessionIDs: readonly string[]): Promise<void> {
+    if (sessionIDs.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(sessionIDs.map(sid => this.callbacks.closeSession(sid))),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, 4000); })
+      ]);
+    } catch { /* reclaim is best effort; the dispatch proceeds */ } finally { clearTimeout(timer); }
   }
 
   /** Dispatchable roles of a parent that the product has not disabled; named in role-disabled denials. */
