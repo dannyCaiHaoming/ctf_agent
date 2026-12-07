@@ -13,9 +13,9 @@ export const MAX_CALLBACKS_PER_SESSION = 4;
 export const MAX_CALLBACKS_PER_CHALLENGE = 8;
 export const MAX_CALLBACKS_PER_RUN = 16;
 /** Cumulative creations, independent of close: caps open/close cycling. */
-export const MAX_CALLBACKS_CREATED_PER_SESSION = 8;
-export const MAX_CALLBACKS_CREATED_PER_CHALLENGE = 16;
-export const MAX_CALLBACKS_CREATED_PER_RUN = 32;
+export const MAX_CALLBACKS_CREATED_PER_SESSION = 32;
+export const MAX_CALLBACKS_CREATED_PER_CHALLENGE = 64;
+export const MAX_CALLBACKS_CREATED_PER_RUN = 128;
 export const MAX_EVENTS_PER_CHANNEL = 50;
 export const MAX_EVENT_BYTES = 64 * 1024;
 export const MAX_CHANNEL_TOTAL_BYTES = 512 * 1024;

@@ -170,7 +170,7 @@ describe('A4: callbacks.json records the local listener bind', () => {
     expect(new CallbackManager({ config: { policy: 'allowed', backend: 'remote-http-oast', endpointUrl: 'http://127.0.0.1:9' }, backend: new FakeBackend() }).snapshot())
       .toMatchObject({ bindHost: null, wildcardBind: false });
     expect(new CallbackManager().snapshot()).toMatchObject({ policy: 'disabled', bindHost: null, wildcardBind: false,
-      limits: { active: { session: 4, challenge: 8, run: 16 }, total: { session: 8, challenge: 16, run: 32 } } });
+      limits: { active: { session: 4, challenge: 8, run: 16 }, total: { session: 32, challenge: 64, run: 128 } } });
   });
 });
 
@@ -212,13 +212,13 @@ describe('B: split active/cumulative callback quotas with reservations', () => {
       const ch = await manager.create(bind('s'), {});
       await manager.close(bind('s'), { channel: ch.channel });
     }
-    expect(await refusal(manager.create(bind('s'), {}))).toEqual({ code: 'callback session total limit', detail: { scope: 'session', kind: 'total', count: 8, limit: 8 } });
-    // Other sessions keep their own allowance until the challenge total (16) is reached.
-    for (let i = 0; i < 8; i++) {
+    expect(await refusal(manager.create(bind('s'), {}))).toEqual({ code: 'callback session total limit', detail: { scope: 'session', kind: 'total', count: 32, limit: 32 } });
+    // Other sessions keep their own allowance until the challenge total (64) is reached.
+    for (let i = 0; i < 32; i++) {
       const ch = await manager.create(bind('t'), {});
       await manager.close(bind('t'), { channel: ch.channel });
     }
-    expect((await refusal(manager.create(bind('u'), {}))).detail).toEqual({ scope: 'challenge', kind: 'total', count: 16, limit: 16 });
+    expect((await refusal(manager.create(bind('u'), {}))).detail).toEqual({ scope: 'challenge', kind: 'total', count: 64, limit: 64 });
   });
 
   it('reports challenge and run active limits across sessions', async () => {
