@@ -52,6 +52,13 @@ export function isBlockedPublicOastHost(hostname: string): boolean {
   return BLOCKED_PUBLIC_OAST_HOSTS.some(domain => normalized === domain || normalized.endsWith(`.${domain}`));
 }
 
+/** G §5.5 (2026-12-07): allowed range of `budget.callbackMaxActivePerSession`; absent takes 4. */
+export const CALLBACK_MAX_ACTIVE_PER_SESSION_RANGE = { min: 1, max: 6, default: 4 } as const;
+export function isCallbackMaxActivePerSession(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) &&
+    value >= CALLBACK_MAX_ACTIVE_PER_SESSION_RANGE.min && value <= CALLBACK_MAX_ACTIVE_PER_SESSION_RANGE.max;
+}
+
 /** Effective deployment settings: omitted deployment defaults to `local-docker` with callbacks disabled. */
 export function effectiveDeployment(value: Partial<DeploymentSettings> | undefined): DeploymentSettings {
   const mode = value?.mode ?? DEFAULT_DEPLOYMENT.mode;
@@ -97,6 +104,10 @@ export interface ReleaseProfile {
     allowHttpBatch?: boolean;
     /** G §5.5 opt-in: allow host-managed static TCP replies on callback channels. Absent/false keeps receive-only. */
     allowCallbackRespond?: boolean;
+    /** G §5.5 opt-in (2026-12-07): one host-managed static HTTP response per HTTP callback channel. Independent of allowCallbackRespond; requires an explicit `deployment.mode: local-docker` with an allowed `local-listener` callback. Absent/false keeps the fixed empty 200/404. */
+    allowCallbackHttpStatic?: boolean;
+    /** G §5.5 (2026-12-07): open callback channels per session, integer 1..6. Absent takes 4; challenge/run and cumulative caps are unchanged. */
+    callbackMaxActivePerSession?: number;
     /** G §4.7: refused connections before the TCP recheck (integer ≥0, 0 turns the judgement off; absent takes 10) and the minimum span in ms between the first and latest one (positive integer; absent takes 300000). */
     targetUnreachableRefusals?: number; targetUnreachableSpanMs?: number;
     /** Optional mechanical domain-solver closure triggers: consecutive identical outcome streak (integer ≥2), wall-clock reserve before deadline (positive integer ms) and admitted model calls per execution (integer ≥1). Absent means disabled. */
@@ -158,7 +169,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('invalid budget');
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
-  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs']);
+  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
   }
@@ -171,6 +182,8 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   }
   if (budget.allowHttpBatch !== undefined && typeof budget.allowHttpBatch !== 'boolean') throw new Error('invalid budget.allowHttpBatch');
   if (budget.allowCallbackRespond !== undefined && typeof budget.allowCallbackRespond !== 'boolean') throw new Error('invalid budget.allowCallbackRespond');
+  if (budget.allowCallbackHttpStatic !== undefined && typeof budget.allowCallbackHttpStatic !== 'boolean') throw new Error('invalid budget.allowCallbackHttpStatic');
+  if (budget.callbackMaxActivePerSession !== undefined && !isCallbackMaxActivePerSession(budget.callbackMaxActivePerSession)) throw new Error('invalid budget.callbackMaxActivePerSession');
   const refusals = budget.targetUnreachableRefusals, span = budget.targetUnreachableSpanMs;
   if (refusals !== undefined && (typeof refusals !== 'number' || !Number.isSafeInteger(refusals) || refusals < 0)) throw new Error('invalid budget.targetUnreachableRefusals');
   if (span !== undefined && (typeof span !== 'number' || !Number.isSafeInteger(span) || span <= 0)) throw new Error('invalid budget.targetUnreachableSpanMs');

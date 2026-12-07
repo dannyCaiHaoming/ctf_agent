@@ -18,7 +18,7 @@ import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION,
   MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackBackend } from './callback-tools.js';
-import { effectiveContext, effectiveDeployment, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
+import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
 import { assembleSkillReferences, loadInstalledSkills, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { checkReachable } from './run-prep.js';
@@ -65,6 +65,10 @@ const INTAKE_BY_ID = new Map(INTAKE_TOOLS.map(name => [`ctf_${name.replaceAll('.
  * ones with no workspace access at all, so its hint is computed per role in `checkReadPath` instead (passed
  * through the `hint` constructor argument, the same mechanism `dispatch` already uses for a role-dependent but
  * still-safe, non-dynamic sentence). */
+/** Session active-limit hint; ControlService renders it with the cap actually in force for the run. */
+function callbackSessionActiveHint(limit: number): string {
+  return `this session already has ${limit} open passive callback channels; read and callback.close one you no longer need before creating another.`;
+}
 const FIXED_HINTS: Record<string, string> = {
   'workspace path': 'path must be root-qualified: materials/..., work/..., published/<ref>.bin, or callbacks/... (read-only, only when passive callbacks are configured); omit path to list the roots.',
   'http rate': 'the per-target rate limit refused this HTTP hop before it was sent. Earlier hops may already have been sent.',
@@ -72,7 +76,7 @@ const FIXED_HINTS: Record<string, string> = {
   'tls verification failed': 'TLS certificate verification failed for this target origin; do not treat this as connection refused or port closed.',
   'callback unconfigured': 'passive callback reception is not configured for this run; continue with direct http.request or mark missing OOB reception as an environment gap.',
   'callback prohibited': 'passive callback reception is prohibited by the current deployment policy.',
-  'callback session active limit': `this session already has ${MAX_CALLBACKS_PER_SESSION} open passive callback channels; read and callback.close one you no longer need before creating another.`,
+  'callback session active limit': callbackSessionActiveHint(MAX_CALLBACKS_PER_SESSION),
   'callback challenge active limit': `this challenge already has ${MAX_CALLBACKS_PER_CHALLENGE} open passive callback channels across its sessions; close one before creating another.`,
   'callback run active limit': `this run already has ${MAX_CALLBACKS_PER_RUN} open passive callback channels; close one before creating another.`,
   'callback session total limit': `this session has created its total of ${MAX_CALLBACKS_CREATED_PER_SESSION} passive callback channels; closing channels does not restore this allowance. Reuse an open channel.`,
@@ -95,7 +99,7 @@ export class ControlDenied extends Error {
     const bare = code === 'budget' ? 'budget denied' : `denied: ${code}`;
     const fixedHint = FIXED_HINTS[code];
     super(code === 'dispatch' && detail ? `${bare}: ${detail}${hint ? `. ${hint}` : ''}`
-      : (code === 'read path' || code === 'connection refused') && hint ? `${bare}. ${hint}`
+      : (code === 'read path' || code === 'connection refused' || code === 'callback session active limit') && hint ? `${bare}. ${hint}`
       : fixedHint ? `${bare}. ${fixedHint}` : bare);
     this.auditMessage = bare;
   }
@@ -120,6 +124,11 @@ export interface RunBudget {
   allowHttpBatch?: boolean;
   /** G §5.5 opt-in for host-managed static TCP replies on callback channels; absent/false keeps receive-only. */
   allowCallbackRespond?: boolean;
+  /** G §5.5 opt-in (2026-12-07) for one host-managed static HTTP response per HTTP callback channel; independent of
+   * allowCallbackRespond and effective only with an explicit `deployment.mode: local-docker` and a `local-listener` callback. */
+  allowCallbackHttpStatic?: boolean;
+  /** G §5.5 (2026-12-07): open callback channels per session, integer 1..6; absent takes 4. */
+  callbackMaxActivePerSession?: number;
   /** G §4.7: refused connections (same challenge target) before the TCP recheck; 0 turns the judgement off. Absent takes DEFAULT_TARGET_UNREACHABLE. */
   targetUnreachableRefusals?: number;
   /** G §4.7: minimum span from the first to the latest counted refusal, in milliseconds. */
@@ -299,6 +308,7 @@ export class ControlService {
   private readonly jars = new Map<string, CookieJar>();
   private readonly jobs: JobManager;
   private readonly deployment: DeploymentSettings;
+  private readonly explicitDeploymentMode?: DeploymentSettings['mode'];
   private readonly callbacks: CallbackManager;
   private readonly publications = new ArtifactPublisher();
   private readonly packages = new CandidatePackages(this.publications);
@@ -366,12 +376,19 @@ export class ControlService {
     }
     this.reachability = new TargetReachability({ refusals, spanMs, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
       onChange: change => this.recordTargetUnreachable(change) });
+    // The raw mode is kept apart from the defaulted one: static HTTP responses need an explicit local-docker mode.
+    this.explicitDeploymentMode = options.deployment?.mode;
     this.deployment = effectiveDeployment(options.deployment);
+    const maxActivePerSession = options.budget.callbackMaxActivePerSession;
+    if (maxActivePerSession !== undefined && !isCallbackMaxActivePerSession(maxActivePerSession)) throw new Error('invalid callback max active per session');
     this.callbacks = new CallbackManager({
       config: this.deployment.callback,
       redactions: [...(options.redactions ?? []), ...(options.callbackToken ? [options.callbackToken] : [])],
       token: options.callbackToken,
-      backend: options.callbackBackend
+      backend: options.callbackBackend,
+      ...(this.explicitDeploymentMode ? { deploymentMode: this.explicitDeploymentMode } : {}),
+      allowHttpStatic: Boolean(options.budget.allowCallbackHttpStatic),
+      ...(maxActivePerSession !== undefined ? { maxActivePerSession } : {})
     });
   }
 
@@ -2238,6 +2255,8 @@ export class ControlService {
           }
           else if (name === 'callback.create') {
             if (args.responses !== undefined && this.options.budget.allowCallbackRespond !== true) throw new ControlDenied('callback respond disabled');
+            if (args.http_response !== undefined && !(this.options.budget.allowCallbackHttpStatic === true && this.explicitDeploymentMode === 'local-docker' &&
+              this.deployment.callback?.policy === 'allowed' && this.deployment.callback.backend === 'local-listener')) throw new ControlDenied('callback http static disabled');
             result = await this.callbacks.create({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID, callbacksDir: roots.callbacksDir ?? '' }, args, operation.controller.signal);
           }
           else if (name === 'callback.poll') {
@@ -2261,7 +2280,8 @@ export class ControlService {
           // Callback quota refusals keep their counters (scope, kind, count, limit) in the audit detail.
           const detail = error instanceof CallbackRefused && error.detail ? JSON.stringify(error.detail) : undefined;
           throw error instanceof ControlDenied ? error : new ControlDenied(reason, detail, unreachable
-            ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.` : undefined);
+            ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.`
+            : reason === 'callback session active limit' ? callbackSessionActiveHint(this.callbacks.limits().active.session) : undefined);
         } finally { if (!keep) operation.detachRpc?.(); }
       })();
       operation.done = work; return work;

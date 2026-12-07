@@ -220,6 +220,11 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   // 2b. Challenges & deployment guardrails: check before anything is started. A rejection is recorded in evidence/ and rethrown.
   let prepared: PreparedChallenge[];
   try {
+    // G §5.5 static HTTP responses: only with an explicit (not defaulted) local-docker mode and an allowed local listener.
+    if (profile.budget.allowCallbackHttpStatic === true && (profile.deployment?.mode !== 'local-docker' ||
+      deployment.callback?.policy !== 'allowed' || deployment.callback.backend !== 'local-listener')) {
+      throw new Blocked('budget.allowCallbackHttpStatic requires an explicit deployment.mode local-docker with an allowed local-listener callback');
+    }
     if (deployment.sharedOriginBlocked === true) {
       throw new Blocked('remote-competition blocked: shared platform origin cannot separate management operations');
     }
@@ -342,6 +347,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const control = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
     reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
     httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowCallbackRespond: profile.budget.allowCallbackRespond,
+    allowCallbackHttpStatic: profile.budget.allowCallbackHttpStatic, callbackMaxActivePerSession: profile.budget.callbackMaxActivePerSession,
     targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs,
     solverStagnationThreshold: profile.budget.solverStagnationThreshold, solverClosureReserveMs: profile.budget.solverClosureReserveMs,
     solverClosureAfterModelCalls: profile.budget.solverClosureAfterModelCalls, solverClosureNoCandidateReserveMs: profile.budget.solverClosureNoCandidateReserveMs },

@@ -51,7 +51,7 @@
 | 2026-web-Bad_Traveling | web | medium | HTTP 就緒 | timu-env:9090 | 有 | 2026-11-19 基線 0/2（單次最高 762K token）；2026-12-05 5 角色批 1/1 首次解出（25.4 分，595K token，Critic 12K 視圖零截斷、callback 5 事件） |
 | 2026-web-Easy_Login | web | medium | HTTP 就緒 | app:3000 | 有 | 2 個服務（app＋mongo）；題面別名指向 mongo:27017；2026-12-05 以 app:3000 接入，r1 solved（10.1 分、389K token、2 次提交） |
 | 2026-web-Fileury | web | medium | HTTP 就緒 | target:8081 | 有 | `primary_service` 不是 compose 服務，改用別名 |
-| 2026-web-MHGA | web | medium | HTTP 就緒 | web:8000 | 有 | 2026-12-05 r2／r3 未解：JNDI 注入與 LDAP 回應通道已證，卡在 callback 配額、無 RCE／回顯與 job 無網路 |
+| 2026-web-MHGA | web | medium | HTTP 就緒 | web:8000 | 有 | 2026-12-05 r2／r3 未解；2026-12-06 r29 未解（26 通道、20 回連、`callback session active limit` 3 次、0 候選）；2026-12-07 r31（授權 P1 靜態 HTTP + P3 session 上限 6 + r30 TCP 可觀測性）`MHGA-r1`／`r2` 因外部子代理層中止，`MHGA-r3` 完整完成仍未解（28.0 分、470.6K token、129 呼叫、8 通道 0 拒絕、0 候選；Coordinator 於剩餘 17 分鐘提前 `stop_and_report` 覆寫 Critic `redirect`） |
 | 2026-web-cutter | web | medium | HTTP 就緒 | app:5000 | 有 | |
 | 2026-web-next-challenge | web | medium | HTTP 就緒 | next-waf:8080 | 無 | 2 個服務（app＋WAF）；2026-12-05 以 WAF 入口接入，r1 未解（Flight 反序列化缺 parser 源碼） |
 | 2026-web-speed-web-easy1 | web | medium | HTTP 就緒 | web:8000 | 有 | |

@@ -839,7 +839,7 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
       tools: ['callback.create', 'callback.poll', 'callback.close']
     });
     expect(Object.keys(hooks.tool!).sort()).toEqual(['ctf_callback_close', 'ctf_callback_create', 'ctf_callback_poll']);
-    expect(Object.keys(hooks.tool!.ctf_callback_create!.args).sort()).toEqual(['label', 'protocol', 'responses']);
+    expect(Object.keys(hooks.tool!.ctf_callback_create!.args).sort()).toEqual(['http_response', 'label', 'protocol', 'responses']);
     expect(Object.keys(hooks.tool!.ctf_callback_poll!.args).sort()).toEqual(['channel', 'cursor', 'limit', 'wait_ms']);
     expect(Object.keys(hooks.tool!.ctf_callback_close!.args).sort()).toEqual(['channel']);
   });
