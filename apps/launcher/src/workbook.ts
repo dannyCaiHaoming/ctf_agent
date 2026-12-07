@@ -151,9 +151,13 @@ export interface ChallengeProvenance {
   entrySeq?:ReadonlyMap<number,number>;
   lastCriticSeq?:number|null;
 }
+/** r32: instantaneous host time-reserve fact of a challenge header; present only when solverClosureReserveMs is configured. */
+export interface ChallengeTimeReserveHost {
+  active:boolean;mode:'full'|'no_candidate';effective_reserve_ms:number;full_reserve_ms:number;no_candidate_reserve_ms?:number;remaining_before_reserve_min:number;
+}
 export interface CoordinatorChallenge {
   id:string;rows:any[];
-  host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string};unreviewed_refutations?:number[]};
+  host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string};unreviewed_refutations?:number[];time_reserve?:ChallengeTimeReserveHost};
   provenance?:ChallengeProvenance;
 }
 type TestedPremise={statement:string;ref_kinds:EvidenceRefSourceKind[]};

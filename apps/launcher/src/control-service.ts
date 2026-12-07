@@ -216,6 +216,11 @@ interface ReconTurns { admittedTurns: number; state: 'exploration' | 'closure' |
 interface ReconStop { reason: string; refs: string[]; result?: TaskStopResult }
 /** Role-review design §3.2 (M5): mechanical phase of one domain-solver execution; a new execution (new ref) starts in exploration. */
 interface SolverClosure { state: 'exploration' | 'closure'; reason?: string; lastOutcomeKey?: string; streak: number; seenArtifactHashes: Set<string> }
+/** r32: instantaneous per-challenge time-reserve fact (see challengeTimeReserve). */
+interface ChallengeTimeReserve {
+  active: boolean; mode: 'full' | 'no_candidate'; effectiveReserveMs: number; fullReserveMs: number; noCandidateReserveMs?: number;
+  remainingMs: number; remainingBeforeReserveMs: number; remainingBeforeReserveMin: number;
+}
 /** Tools a domain-solver in closure may no longer start: new exploration only. Publication, workbook, reads and cancellation stay usable. */
 const SOLVER_CLOSURE_DENIED = ['http.request', 'http.batch', 'job.run', 'callback.create'];
 const SOLVER_CLOSURE_DENIAL = 'solver closure: exploration disabled — publish needed materials, update workbook, and hand back to Coordinator';
@@ -752,15 +757,21 @@ export class ControlService {
     const refs=installed.flatMap(s=>s.references.filter(r=>!deliveredFiles.has(`${s.name}/${r}.md`)).map(r=>s.referenceNotes[r]?`${r} — ${s.referenceNotes[r]}`:r));
     return refs.length?{undelivered_skill_refs:refs}:{};
   }
-  /** One rule for whether a Coordinator `redirect` note applies to a challenge (M2 and r24): unnamed applies only in single-challenge runs; null never matches. */
-  private coordinatorRedirectApplies(detail:Record<string,unknown>,challenge:string):boolean {
+  /**
+   * Strict challenge attribution of a progress note (M2, r24, r32): a named note belongs to that challenge only; an unnamed note belongs to the
+   * only challenge of a single-challenge run and stays unattributed in a multi-challenge run; null never matches.
+   */
+  private challengeNoteAttributed(detail:Record<string,unknown>,challenge:string):boolean {
     if(detail.challenge===undefined)return (this.options.challenges?.length??0)<=1;
     return typeof detail.challenge==='string'&&detail.challenge===challenge;
   }
+  /** One rule for whether a Coordinator `redirect` note applies to a challenge (M2 and r24). */
+  private coordinatorRedirectApplies(detail:Record<string,unknown>,challenge:string):boolean { return this.challengeNoteAttributed(detail,challenge); }
   /**
    * Role-review design §3.6 (M1/M3): non-blocking reminders on a Coordinator progress.note; the note itself is always accepted.
    * stop_and_report without skip_review_reason: unreviewed refutations, open hypotheses, open questions, post-Critic entries or (r28) working-role
-   * entries with no applicable Critic note yet (target not currently unreachable), or proposed candidates.
+   * entries with no applicable Critic note yet, (r32) a latest attributed Critic redirect with required_checks and no later domain-solver
+   * dispatch.register for that challenge (all while the target is not currently unreachable), or proposed candidates.
    * redirect with required_checks: no Coordinator `questions` entry for that challenge since the latest applicable Critic note.
    */
   private coordinatorNoteWarnings(binding:Binding,note:ReturnType<typeof validateProgressNote>):string[] {
@@ -768,7 +779,7 @@ export class ControlService {
     if(binding.role!=='coordinator'||!store||!this.contextSettings().workbook)return [];
     const run=this.options.runId??'run',warnings:string[]=[];
     if(note.route==='stop_and_report'&&note.skip_review_reason===undefined) {
-      const reachability=this.reachability.snapshot();
+      const reachability=this.reachability.snapshot(),now=Date.now();
       for(const ch of note.challenge!==undefined?[note.challenge]:(this.options.challenges??[]).map(c=>c.id)) {
         const rows=store.allRecords(run,ch);
         if(!reachability[ch]?.active) {
@@ -788,6 +799,21 @@ export class ControlService {
             // r28: no applicable Critic note for this challenge yet; working-role facts/hypotheses have never been reviewed.
             const unreviewedWork=activeEntries(rows).filter(e=>(e.slot==='facts'||e.slot==='hypotheses')&&(e.role==='domain-solver'||e.role==='recon')).map(e=>e.id);
             if(unreviewedWork.length)warnings.push(`${ch}: no applicable recovery-critic note yet for workbook entries [${unreviewedWork.join(',')}] — dispatch recovery-critic before stopping, or set skip_review_reason`);
+          }
+          // r32: the latest Critic note attributed to this challenge recommended redirect with required_checks and no domain-solver dispatch was
+          // registered for it afterwards. A Coordinator redirect note or a resumed session is not a new registration.
+          let latestCritic:{seq:number;detail:Record<string,unknown>}|undefined;
+          for(const a of this.audit) {
+            if(!a.allow||a.op!=='progress.note'||a.role!=='recovery-critic')continue;
+            const d=(a.detail&&typeof a.detail==='object'?a.detail:{}) as Record<string,unknown>;
+            if(this.challengeNoteAttributed(d,ch))latestCritic={seq:a.seq,detail:d};
+          }
+          const checks=latestCritic?.detail.route==='redirect'&&Array.isArray(latestCritic.detail.required_checks)?latestCritic.detail.required_checks:[];
+          if(latestCritic&&checks.length>0&&!this.audit.some(a=>a.seq>latestCritic!.seq&&a.allow&&a.op==='dispatch.register'
+            &&(a.detail as Record<string,unknown>|undefined)?.role==='domain-solver'&&(a.detail as Record<string,unknown>|undefined)?.challengeId===ch)) {
+            const tr=this.challengeTimeReserve(ch,now);
+            const reserve=tr?` (time_reserve active=${tr.active}, effective_reserve_ms=${tr.effectiveReserveMs}, remaining_before_reserve_min=${tr.remainingBeforeReserveMin})`:'';
+            warnings.push(`${ch}: latest recovery-critic note (seq ${latestCritic.seq}) recommended redirect (${checks.length} required_checks) with no later domain-solver dispatch registered for this challenge${reserve} — review redirect or set skip_review_reason`);
           }
         }
         const proposed=activeEntries(rows).filter(e=>e.slot==='candidate'&&(e.status??'proposed')==='proposed').map(e=>e.id);
@@ -1100,7 +1126,7 @@ export class ControlService {
     return undefined;
   }
   private async prepareCoordinatorContext(binding:Binding,body:Record<string,unknown>,store:ExperienceStore) {
-    const run=this.options.runId??'run',placement=body.placement,executions=this.executionSnapshot();
+    const run=this.options.runId??'run',placement=body.placement,executions=this.executionSnapshot(),now=Date.now();
     const clean=(text:string)=>redactProgressText(String(store.clean(text)),this.options.redactions);
     const challenges=(this.options.challenges??[]).map(c=>{
       const rows=store.allRecords(run,c.id),mine=executions.filter(e=>e.challengeId===c.id),host=this.workbookHost(binding,c,this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===c.id).map(p=>({ref:p.ref,kind:p.source.kind,size:p.size})));
@@ -1108,13 +1134,16 @@ export class ControlService {
       for(const e of mine){const r=byRole[e.role]??={total:0,running:0};r.total++;if(e.state==='running')r.running++;}
       const unreachable=this.reachability.fact(c.id);
       const {provenance,unreviewedRefutations}=this.auditProvenance(run,c.id,rows);
+      const tr=this.challengeTimeReserve(c.id,now);
       return {id:c.id,rows,active:mine.length>0||activeEntries(rows).length>0,
         host:{submission:host.goal.submission,packages:host.candidate_host.packages,completions:host.candidate_host.completions,executions:byRole,
           ...(unreviewedRefutations.length?{unreviewed_refutations:unreviewedRefutations}:{}),
-          ...(unreachable?{target_unreachable:{origin:unreachable.origin,first_seen_at:new Date(unreachable.firstSeenAt).toISOString(),count:unreachable.count,confirmed_at:new Date(unreachable.confirmedAt).toISOString()}}:{})},
+          ...(unreachable?{target_unreachable:{origin:unreachable.origin,first_seen_at:new Date(unreachable.firstSeenAt).toISOString(),count:unreachable.count,confirmed_at:new Date(unreachable.confirmedAt).toISOString()}}:{}),
+          ...(tr?{time_reserve:{active:tr.active,mode:tr.mode,effective_reserve_ms:tr.effectiveReserveMs,full_reserve_ms:tr.fullReserveMs,
+            ...(tr.noCandidateReserveMs!==undefined?{no_candidate_reserve_ms:tr.noCandidateReserveMs}:{}),remaining_before_reserve_min:tr.remainingBeforeReserveMin}}:{})},
         provenance};
     }).filter(c=>c.active).map(({active:_a,...c})=>c);
-    const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-Date.now())/60000),clean,undefined,binding.role==='recovery-critic'?'recovery-critic':'coordinator');
+    const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-now)/60000),clean,undefined,binding.role==='recovery-critic'?'recovery-critic':'coordinator');
     const settings=this.contextSettings();
     // The Recovery Critic gets the same method_index as the Coordinator, to check a skill/reference capabilityGap against what this run installed.
     const installed=(binding.role==='coordinator'||binding.role==='recovery-critic')&&settings.methodIndex?await this.getInstalledSkills():[];
@@ -1672,31 +1701,43 @@ export class ControlService {
     closure.state = 'closure'; closure.reason = reason;
     this.record(sessionID, 'solver.closure', true, undefined, { challengeId: execution.challengeId, execution: execution.ref, ...detail });
   }
-  /** Time-reserve trigger (M5): pure clock comparison against the binding's expiry; returns the execution's current phase. */
+  /** Time-reserve trigger (M5): the shared r32 time-reserve fact against the binding's expiry; returns the execution's current phase (one-way closure). */
   private refreshSolverClosure(binding: Binding): SolverClosure | undefined {
     if (binding.role !== 'domain-solver') return;
     const execution = this.solverExecution(binding.sessionID);
     if (!execution) return;
-    const closure = this.solverClosure(execution), reserve = this.options.budget.solverClosureReserveMs;
-    if (reserve !== undefined && closure.state === 'exploration') {
-      const noCandidateReserve = this.options.budget.solverClosureNoCandidateReserveMs;
-      const effectiveReserve = noCandidateReserve === undefined || this.hasCandidateOrPackage(execution) ? reserve : noCandidateReserve;
-      const remainingMs = binding.expiresAt - Date.now();
-      if (remainingMs <= effectiveReserve) this.enterSolverClosure(binding.sessionID, execution, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: Math.max(0, remainingMs), reserveMs: effectiveReserve });
+    const closure = this.solverClosure(execution);
+    if (closure.state === 'exploration') {
+      const tr = this.challengeTimeReserve(execution.challengeId, Date.now(), binding.expiresAt, execution.run);
+      if (tr?.active) this.enterSolverClosure(binding.sessionID, execution, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: tr.remainingMs, reserveMs: tr.effectiveReserveMs });
     }
     return closure;
   }
   /**
-   * r27: whether the full time reserve applies to this execution's challenge. True when this run published a package for it or the workbook
+   * r27: whether the full time reserve applies to a challenge. True when this run published a package for it or the workbook
    * holds an active proposed candidate; unknown sources (no challenge, no store, workbook off) also answer true so the reserve never shrinks blindly.
    */
-  private hasCandidateOrPackage(execution: Execution): boolean {
-    const challenge = execution.challengeId;
+  private hasCandidateOrPackageForChallenge(run: string, challenge: string | undefined): boolean {
     if (challenge === undefined) return true;
-    if (this.publicationSnapshot().some(p => p.source.run === execution.run && p.source.challenge === challenge && p.source.kind === 'package')) return true;
+    if (this.publicationSnapshot().some(p => p.source.run === run && p.source.challenge === challenge && p.source.kind === 'package')) return true;
     const store = this.options.experienceStore;
     if (!store || !this.contextSettings().workbook) return true;
-    return activeEntries(store.allRecords(execution.run, challenge)).some(e => e.slot === 'candidate' && (e.status ?? 'proposed') === 'proposed');
+    return activeEntries(store.allRecords(run, challenge)).some(e => e.slot === 'candidate' && (e.status ?? 'proposed') === 'proposed');
+  }
+  /**
+   * r32: the one time-reserve fact shared by solver closure, the Coordinator/Critic header, progress.read and stop warnings. Instantaneous:
+   * withdrawing the last proposed candidate (no package) returns to no_candidate and may turn active off again; a solver closure stays one-way.
+   * Undefined when solverClosureReserveMs is not configured.
+   */
+  private challengeTimeReserve(challenge: string | undefined, now: number, expiresAt: number = this.options.expiresAt, run: string = this.options.runId ?? 'run'): ChallengeTimeReserve | undefined {
+    const fullReserveMs = this.options.budget.solverClosureReserveMs;
+    if (fullReserveMs === undefined) return undefined;
+    const noCandidateReserveMs = this.options.budget.solverClosureNoCandidateReserveMs;
+    const mode: 'full' | 'no_candidate' = noCandidateReserveMs === undefined || this.hasCandidateOrPackageForChallenge(run, challenge) ? 'full' : 'no_candidate';
+    const effectiveReserveMs = mode === 'full' ? fullReserveMs : noCandidateReserveMs!;
+    const remainingMs = Math.max(0, expiresAt - now), remainingBeforeReserveMs = Math.max(0, remainingMs - effectiveReserveMs);
+    return { active: remainingMs <= effectiveReserveMs, mode, effectiveReserveMs, fullReserveMs, ...(noCandidateReserveMs !== undefined ? { noCandidateReserveMs } : {}),
+      remainingMs, remainingBeforeReserveMs, remainingBeforeReserveMin: Math.floor(remainingBeforeReserveMs / 60000) };
   }
   private checkSolverClosure(binding: Binding, name: string): void {
     if (!SOLVER_CLOSURE_DENIED.includes(name)) { this.refreshSolverClosure(binding); return; }
@@ -1850,9 +1891,15 @@ export class ControlService {
     this.checkReconTool(binding, name);
     if (name === 'progress.read') {
       this.checkProgress(binding, name);
-      const args = (body.args ?? {}) as Record<string, unknown>;
+      const args = (body.args ?? {}) as Record<string, unknown>, now = Date.now();
+      // r32: per-challenge time-reserve facts keyed by validated challenge ids; booleans, a fixed enum and integer ms only.
+      const timeReserve = this.options.budget.solverClosureReserveMs === undefined ? undefined : Object.fromEntries((this.options.challenges ?? []).map(c => {
+        const tr = this.challengeTimeReserve(c.id, now)!;
+        return [c.id, { active: tr.active, mode: tr.mode, effectiveReserveMs: tr.effectiveReserveMs, fullReserveMs: tr.fullReserveMs,
+          ...(tr.noCandidateReserveMs !== undefined ? { noCandidateReserveMs: tr.noCandidateReserveMs } : {}), remainingMs: tr.remainingMs, remainingBeforeReserveMs: tr.remainingBeforeReserveMs }];
+      }));
       return {...progressDigest(this.audit, { runId: this.options.runId ?? 'run', redactions: this.options.redactions, limit: typeof args.limit === 'number' ? args.limit : undefined,
-        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null}},callback:this.callbacks.availability()};
+        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null}},callback:this.callbacks.availability(),...(timeReserve?{timeReserve}:{})};
     }
     if (name === 'progress.note') {
       this.checkProgress(binding, name);
