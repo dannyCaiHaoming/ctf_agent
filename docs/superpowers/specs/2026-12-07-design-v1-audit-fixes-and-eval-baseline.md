@@ -1,9 +1,9 @@
 # design v1 審計修復與可重現評估基線準備
 
-**狀態（2026-12-08）：MVP-1（`482be000`）與 MVP-2 #1（`a30b94ab`）、#2（`9434169c`）已過確定性測試（91 檔／1,343 項）及單題驗收；多題基線與 #3／#4 待授權。**
+**狀態（2026-12-08）：MVP-1 與 MVP-2 #1/#2 已完成確定性驗收（1,343 項）及 9 題凍結基線（5/9 SOLVED，1.99M tokens）；#3/#4 與 §4 暫不立項。**
 
 總設計依據：[核心設計 v1](2026-10-22-ctf-agent-design-v1.md)、[G 最小版](2026-10-23-design-v1-g-solver-minimal.md)、[角色復核閉環與協調流程優化](2026-12-04-design-v1-role-review-and-coordination-closure.md)、[Skill 參考檔隨載入送達](2026-11-29-design-v1-skill-reference-delivery.md)、[團隊決策上下文](2026-11-07-design-v1-team-decision-context.md)
-設計：MVP-1 與 MVP-2 #1／#2 已定並實施；實現：已完成 §2.2.1–§2.2.7 與 §3 #1–#2（`482be000`、`a30b94ab`、`9434169c`）；驗收：無模型確定性全套通過（91 檔／1,343 項）且完成 3 次單題端到端驗收（`speed-web-easy3`／`speed-web-easy4`）；交付：待推遠端，多題基線與跨角色模型實切待另行授權
+設計：MVP-1 與 MVP-2 #1／#2 已定並實施；實現：已完成 §2.2.1–§2.2.7 與 §3 #1–#2（`482be000`、`a30b94ab`、`9434169c`）；驗收：無模型確定性全套通過（91 檔／1,343 項）、3 次單題驗收與 9 題凍結基線（`f1ce8390`，5/9 SOLVED）完成並通過 Step 5 核對；交付：已推遠端，MVP-2 #3／#4 與 §4 依數據暫不立項，跨角色模型實切待後續需要時另行授權
 
 本文依 `fucxxx-codex-spec` 方法撰寫，複用專案既有 `docs/superpowers/specs/` 規格體系與索引，不另建第二套設計權威。
 
@@ -163,19 +163,21 @@
 2. **按角色覆寫模型（`mergeAgentOptions` 擴充，首選 `recovery-critic` 單變量 A/B）**：於 [launch.ts](../../../apps/launcher/src/launch.ts)（L145–L165）放行選填 `agent.<role>.model`（嚴格校驗為 `loaded.config` 已定義的 `provider/model`、寫入 `evidence/inventory.json` 與 run metadata、共用全 run token／呼叫預算）。僅於基線完成後對 `recovery-critic`（每 run 僅呼叫 1–3 次）做單變量驗證，不全面替換模型。
    - **進度（2026-12-08，已提交 `9434169c`，完成確定性測試與預設單模型路徑端到端驗收）**：`mergeAgentOptions` 放行選填 `agent.<role>.model`，每項只接受 `options`／`model`（至少一個），按第一個 `/` 切分並要求 provider 與 model 在運行設定中宣告為物件，拒保留名稱；依 OpenCode 1.19.3 語義核對 `disabled_providers`（優先）、`enabled_providers`（`[]` 全拒）、`whitelist`（`[]` 全拒）與 `blacklist`。[server.ts](../../../packages/opencode-bridge/src/server.ts) 的 `loadOpenCodeConfig` 於引擎啟動前檢核 provider 層與模型層 `provider.npm` 的預裝 adapter 白名單、清單型別與 `null` 模型項；`disabled_providers` 同步轉送求解與題後學習設定（學習仍只用頂層模型）。模型證據分三層落盤：`configuredAgentModels`（`state/run.json`、`evidence/inventory.json`、timeline `inventory` 事件）、原樣保留的 `agents[].model`、`admissions.json` 每筆准入的 `observedProvider`／`observedModel`（缺失記 `null`，回傳給 plugin 的值不變）。說明見 [config/README.md](../../../config/README.md)；新增 [mvp2-agent-models.test.ts](../../../tests/contract/mvp2-agent-models.test.ts) 70 項。預設單模型路徑端到端驗收（`eval-mvp2-2-verify-20261208-speed-web-easy4`，未啟用角色模型切換）一次解出（`speed-web-easy4`，2m14s，107,459 tokens，29 calls，0 拒絕），三層證據落盤完整一致。**待驗證**：跨角色模型實切分支與 `recovery-critic` 單變量 A/B run（依使用者指示暫不啟用模型切換）。
 3. **C5 候選：`recovery-critic` 對工作簿已引用 `evidence_refs` 的有界唯讀存取**：延續[角色復核閉環設計 §1](2026-12-04-design-v1-role-review-and-coordination-closure.md#1-核心決定與分批範圍)的未定候選，由宿主嚴格限定 Critic 僅可讀取本題現行工作簿 `evidence_refs` 白名單內的 `artifact`（含總位元組與次數上限，仍禁 `workspace.*` 與任意 `recon.read`）；是否立項取決於基線批次中「Solver 誤讀原件導致 Critic 繼承錯誤」的實際佔比。
+   - **2026-12-08 9 題基線判定（暫不立項）**：`eval-baseline-20261208-9web` 共 5 份 Critic 筆記、`P6 tested_non_exec = 0`，未解 4 題均非因 Critic 繼承 Solver 誤讀原件導致（0/9），未達觸發條件。
 4. **Callback 增量能力（以 `acdb7457`／`53511ef6` 為起點）**：基線若仍顯示需要頻繁輪換回應或超大靜態檔，再評估新增 `callback.update`（不扣累計建立額度）、靜態回應 `body_path` 支援，以及經獨立 SSRF／scope 風險審查後的 opt-in HTTP `302` 重定向。
+   - **2026-12-08 9 題基線判定（暫不立項）**：僅 2 題使用 callback（`MHGA` 7 create／0 deny、`speed-web2` 1 create／0 deny），其餘 7 題 0 次，現行 6 活躍槽位與累計建立額度均未觸頂。
 
 ---
 
 ## 4. 重要未知與候選
 
-| 問題及其對目標的影響 | 候選與代價 | 最小驗證 | 成立／不成立／證據不足後的去向 |
+| 問題及其對目標的影響 | 候選與代價 | 最小驗證 | 成立／不成立／證據不足後的去向（含 2026-12-08 9 題基線結論） |
 | --- | --- | --- | --- |
-| `http.batch` 停滯納入、2-step 交替（`job.run ↔ http.request`）、動態 nonce 去雜訊與 `recordWorkbookEntry` 無條件清零 streak：現行停滯偵測是否真的存在高頻漏報或誤報？ | 候選 A：維持現狀不動；候選 B：補 `http.batch` 每項 `bodySha256` 後納入停滯，並視誤報／漏報比例調整清零與周期規則（代價：啟發式過敏會提早中斷有效盲注或收窄探索）。 | 凍結 MVP-1 跑完授權基線後，使用 `tests/manual/closure-trigger-replay.py` 離線統計 5 項 closure 指標與 workbook 重置頻率。 | 成立（漏報／誤報顯著）：於下輪單獨設計並附離線重放回歸；不成立：維持現行規則；不足：補足樣本前不堆疊規則。 |
-| 進入 `solver.closure` 後因 `doom_loop: "allow"` 缺乏硬停止上限，模型是否實際會反覆呼叫被拒工具空燒 token？ | 候選 A：不加硬停，維持現有拒絕提示；候選 B：同次 execution 進 closure 後累計 N 次探索被拒或 M 次模型呼叫自動 `stopChild`（代價：可能打斷正要交回的最後一輪）。 | 離線統計基線 run 中 `solver.closure` 之後的 `tool.before` 被拒次數與消耗 token。 | 成立（空燒顯著）：新增可配置硬上限並保留至少 1 次純交回視窗；不成立：維持現狀；不足：先記錄於 `progress.md` 觀察。 |
-| `recovery-critic` 與同題活躍 `domain-solver` 並發目前僅靠 `coordinator.md` L26 約束，是否需要宿主強制互斥？ | 候選 A：維持提示詞約束；候選 B：宿主於 `registerDispatch` 按**同題**強制互斥（須等 Solver 執行真正 settled，不可只看 `task.stop` 已發出，絕不全域鎖他題）。 | 查核基線 run 審計紀錄中同題 Critic 與 Solver 重疊執行的發生次數。 | 成立（有實際重疊）：加入同題 settled 互斥檢查；不成立：維持提示詞契約；不足：先在 `post-fix-verify.py` 加離線告警。 |
-| `workspace.read` 全檔讀入記憶體與 `outputSources`／`job.stream.chunks` 常駐堆記憶體，在多題長 run 下是否造成 OOM 風險？ | 候選 A：維持記憶體來源並設定每 run 總保留額與額滿語義；候選 B：`workspace.read` 改為分區間讀取，可信捕獲溢寫至宿主私有 `state/`（非容器可寫的 `work/`，並維持重啟不自動恢復可信捕獲契約）。 | 壓測單 run 高頻 4 MiB HTTP 回應與大檔分頁讀取的 RSS 峰值。 | 成立（RSS 超安全水位）：實施分區間讀與私有 `state/` 溢寫；不成立：僅補文件化的記憶體上限；不足：先加入 `state/run.json` 峰值觀測。 |
-| `method_index` 僅剩 616 bytes（2,456／3,072），新增 Crypto／Misc／Reverse Skill 時將觸頂；且 `matchDispatchReferenceNames` 不辨否定語氣。 | 候選 A：收緊單檔說明字數先撐過現有 5 Skill；候選 B：將 `method_index` 依題型／兩層索引拆分，並對否定語境（如「不要用 X」）做最小詞法過濾。 | 新增第一個非 Web Skill 前量測 `method_index` 位元組數；離線掃描歷史派單檢視否定語氣誤觸次數。 | 成立：立項索引分層與否定過濾；不成立：維持現行扁平索引；不足：延後至實際新增第 6 個 Skill 時處理。 |
+| `http.batch` 停滯納入、2-step 交替（`job.run ↔ http.request`）、動態 nonce 去雜訊與 `recordWorkbookEntry` 無條件清零 streak：現行停滯偵測是否真的存在高頻漏報或誤報？ | 候選 A：維持現狀不動；候選 B：補 `http.batch` 每項 `bodySha256` 後納入停滯，並視誤報／漏報比例調整清零與周期規則（代價：啟發式過敏會提早中斷有效盲注或收窄探索）。 | 凍結 MVP-1 跑完授權基線後，使用 `tests/manual/closure-trigger-replay.py` 離線統計 5 項 closure 指標與 workbook 重置頻率。 | **9 題基線結論：維持現狀**（8/8 次 `solver.closure` 全由 `turn_model_calls = 24` 觸發，0 次由停滯觸發；`http.batch` 55/1 正常；成功回合 8–23 calls）。 |
+| 進入 `solver.closure` 後因 `doom_loop: "allow"` 缺乏硬停止上限，模型是否實際會反覆呼叫被拒工具空燒 token？ | 候選 A：不加硬停，維持現有拒絕提示；候選 B：同次 execution 進 closure 後累計 N 次探索被拒或 M 次模型呼叫自動 `stopChild`（代價：可能打斷正要交回的最後一輪）。 | 離線統計基線 run 中 `solver.closure` 之後的 `tool.before` 被拒次數與消耗 token。 | **9 題基線結論：不成立，不加硬停**（8 次 closure 後到該次 execution 交回平均 5.25 calls，探索被拒僅 0–1 次／closure，總計 4 次，無空燒）。 |
+| `recovery-critic` 與同題活躍 `domain-solver` 並發目前僅靠 `coordinator.md` L26 約束，是否需要宿主強制互斥？ | 候選 A：維持提示詞約束；候選 B：宿主於 `registerDispatch` 按**同題**強制互斥（須等 Solver 執行真正 settled，不可只看 `task.stop` 已發出，絕不全域鎖他題）。 | 查核基線 run 審計紀錄中同題 Critic 與 Solver 重疊執行的發生次數。 | **9 題基線結論：維持提示詞約束**（依 `task-executions.json` 精確執行區間，9 題 Critic 與同題 Solver 重疊次數 = 0）。 |
+| `workspace.read` 全檔讀入記憶體與 `outputSources`／`job.stream.chunks` 常駐堆記憶體，在多題長 run 下是否造成 OOM 風險？ | 候選 A：維持記憶體來源並設定每 run 總保留額與額滿語義；候選 B：`workspace.read` 改為分區間讀取，可信捕獲溢寫至宿主私有 `state/`（非容器可寫的 `work/`，並維持重啟不自動恢復可信捕獲契約）。 | 壓測單 run 高頻 4 MiB HTTP 回應與大檔分頁讀取的 RSS 峰值。 | **9 題基線結論：暫不改架構**（9/9 均正常完成 `hasError=false`，未見 OOM；4 MiB 高頻壓測按需另計）。 |
+| `method_index` 僅剩 616 bytes（2,456／3,072），新增 Crypto／Misc／Reverse Skill 時將觸頂；且 `matchDispatchReferenceNames` 不辨否定語氣。 | 候選 A：收緊單檔說明字數先撐過現有 5 Skill；候選 B：將 `method_index` 依題型／兩層索引拆分，並對否定語境（如「不要用 X」）做最小詞法過濾。 | 新增第一個非 Web Skill 前量測 `method_index` 位元組數；離線掃描歷史派單檢視否定語氣誤觸次數。 | **9 題基線結論：按原條件延後**（5 Skill 正常運作，Refs 送達 10 次分散於 6 題；待實際新增第 6 個 Skill 前再處理）。 |
 
 ---
 
@@ -228,6 +230,7 @@
 | MVP-2 #1 單題配對驗收 | `a30b94ab`；`speed-web-easy3`（同 `482be000` 條件配對、0 retry） | **SOLVED**（2 次提交：首筆 44 B `rejected` 後由 `verifier` 收斂、最終 43 B `accepted`），牆鐘 538.3 s、237,999 tokens（input 167,721）、81 calls／5 sessions；平均 input／call 2,445 → **2,071（−15.3%）**；路徑 deny 2→1（其餘 5 筆為既有契約護欄）；`post-fix-verify.py` PASS | run-data `eval-mvp2-1-plugin-desc-20261208-speed-web-easy3`（`run-report.md`、`summary.json`、`audit-manifest.json`） | 單題 n=1 樣本受模型輸出隨機性影響，不可單獨歸因總 token 變化；多題穩定性待授權批次 |
 | MVP-2 #2 按角色覆寫模型與載入／證據加固（無模型驗收） | `9434169c`（基於 `a30b94ab`，改 [launch.ts](../../../apps/launcher/src/launch.ts)、[episode-learning.ts](../../../apps/launcher/src/episode-learning.ts)、[control-service.ts](../../../apps/launcher/src/control-service.ts)、[server.ts](../../../packages/opencode-bridge/src/server.ts)；未改 `product/`） | `npm run typecheck`、`npm run build`、`npm run test:deterministic`（80 檔／1,301 項）與 `npm test` 全數通過：**91 檔／1,343 項通過，0 失敗**（含新增 [mvp2-agent-models.test.ts](../../../tests/contract/mvp2-agent-models.test.ts) 70 項、[opencode-config.test.ts](../../../tests/contract/opencode-config.test.ts) 產品資產無角色 `model` 1 項；[control-service.test.ts](../../../tests/contract/control-service.test.ts) 補上兩個 `null` 觀測欄位） | §3 #2；[config/README.md](../../../config/README.md) | 只證明配置校驗、轉送與證據分層；fake `@ctf/opencode-bridge` 不證明 OpenCode 實際按角色切換模型 |
 | MVP-2 #2 預設單模型路徑端到端驗收 | `9434169c`；`speed-web-easy4`（同配置、**未啟用**任何 `agent.<role>.model`、0 retry） | **SOLVED**（1 次 `accepted`／`oracle_first`），牆鐘 134.1 s（2m14s）、107,459 observable tokens、29 calls／3 sessions、`allow:false` **0** 筆、`http.batch` 2/0、`post-fix-verify.py` PASS；三層模型證據落盤完整：`state/run.json` 與 `inventory.json` 記 `configuredAgentModels={}`、引擎 5 角色 `model` 0 虛構、`admissions.json` 29/29 皆記 `observedProvider` 與 `observedModel` | run-data `eval-mvp2-2-verify-20261208-speed-web-easy4`（`run-report.md`、`summary.json`、`audit-manifest.json`） | 依指示未啟用角色模型切換，跨角色實切分支與 `recovery-critic` 單變量 A/B 均未曝露 |
+| 9 題中等／速度 Web 凍結基線批次 | `f1ce8390`（與 `9434169c` 相同 `dist/`）；9 題 × 1 次、2 題並行、`local-docker`、`--experience-db isolated`、`volcano-plan/volcengine/deepseek-v4.1-flash`（`thinking=enabled`、無角色模型覆寫）、單題 800k tokens／20m／120 calls／16 jobs、0 retry | **5/9 SOLVED**（`Jtools`、`speed-web-easy1`、`speed-web-easy2`〔由 12/05 未解翻正〕、`speed-web-easy3`、`speed-web-easy4`）；4/9 未解（`MHGA`、`cutter`、`speed-web2`、`speed-web4`，均 0 提交正常結束）。總消耗 **1,994,006 observable tokens**（總預算 27.7%）、546 calls、平均 2,474.1 input／call；`post-fix-verify.py verify/check` PASS、9/9 三層模型證據與隔離全過、Critic 5 筆記／9 視圖 0 截斷、`P6 tested_non_exec = 0`；依本批實測暫不立項 MVP-2 #3／#4 與 §4 五項。新觀察：全批 65 筆拒絕中 `workspace path`（19）與 `recon.note`（16）佔 53.8%；`MHGA`／`speed-web4` 撞 `maxToolJobs=16`；已解題 `speed-web-easy3`／`easy4` 在 `stop_and_report` 仍觸發非阻斷 Critic／候選提醒 | run-data `eval-baseline-20261208-9web`（`batch-report.md`、`audit-manifest.json`、`closure-replay.json` 及各題 `run-report.md`） | 每題 n=1（非 ×3 波動度批次）；與 12/05 基線預算上限不同不可作單變量歸因；跨角色模型實切仍未曝露 |
 
 ---
 
@@ -235,6 +238,6 @@
 
 - **涉及的整體決策與相鄰設計**：不變更[核心設計 v1](2026-10-22-ctf-agent-design-v1.md)架構不變條件；已同步更新 [G 最小版](2026-10-23-design-v1-g-solver-minimal.md#101-當前要接入的部分)（`http.batch`、`CookieJar`、`preview()`）、[Skill 參考檔隨載入送達](2026-11-29-design-v1-skill-reference-delivery.md#5-工程驗收無模型契約測試已通過)（三段送達狀態與 `redirect` 後重設）與[角色復核閉環與協調流程優化](2026-12-04-design-v1-role-review-and-coordination-closure.md#5-驗收結果與待驗證邊界)（`redirect` 建卡順序、筆數檢查與 `deliveredFiles` 重設）。
 - **文件入口同步**：本設計已登記並更新於 [docs/superpowers/README.md](../README.md)。
-- **尚待使用者決定的事項**：
-  1. 授權多題可重現基線評估批次（目標題集、重複次數、環境、模型／provider 與 token 預算），以量化整體解出率並作為 MVP-2 #3／#4 與 §4 五項未知的立項依據；
-  2. 後續需要時另行決定是否啟用 MVP-2 #2 跨角色實切驗證（`recovery-critic` 單變量 A/B）。
+- **後續可選推進方向（待使用者決定）**：
+  1. 針對本批基線浮現的高頻低成本問題立項微調（已解題 `stop_and_report` 免重複觸發 Critic／候選提醒、評估中等題 `maxToolJobs`/`maxSteps` 預設、`workspace path`／`recon.note` 摩擦）；
+  2. 後續需要時另行授權 MVP-2 #2 跨角色實切驗證（`recovery-critic` 單變量 A/B）或 6 題困難／5-role 基線批次。
