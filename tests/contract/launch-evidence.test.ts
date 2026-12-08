@@ -453,7 +453,7 @@ describe('runtime agent options', () => {
   it.each([
     ['prompt', { 'domain-solver': { prompt: 'x' } }],
     ['permission', { 'domain-solver': { options: {}, permission: { '*': 'allow' } } }],
-    ['model', { 'domain-solver': { options: {}, model: 'a/b' } }],
+    ['undeclared model', { 'domain-solver': { options: {}, model: 'a/b' } }],
     ['disable', { coordinator: { disable: true } }],
     ['unknown agent', { 'no-such-agent': { options: { a: 1 } } }]
   ])('blocks %s before OpenCode starts', async (_name, agent) => {
@@ -464,6 +464,8 @@ describe('runtime agent options', () => {
   it('without runtime agent leaves the product agent config unchanged and records no options', async () => {
     expect(await run()).toMatchObject({ code: 0 });
     expect((config as unknown as { agent: unknown }).agent).toEqual((await productAgents()));
-    expect((await checkEvidence()).agentOptions).toEqual({});
+    const record = await checkEvidence();
+    expect(record.agentOptions).toEqual({});
+    expect(record.configuredAgentModels).toEqual({});
   });
 });

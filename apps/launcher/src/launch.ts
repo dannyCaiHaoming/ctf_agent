@@ -144,27 +144,77 @@ export async function collectLayer(layer: string): Promise<Array<{ source: strin
   return items;
 }
 
-/** Runtime config may only add `agent.<name>.options` for agents the product defines; merge over the product's same-name options. */
-export function mergeAgentOptions(runtimeAgent: unknown, baseAgent: unknown, productAgents: ReadonlySet<string>): { agent?: Record<string, unknown>; effective: Record<string, Record<string, unknown>> } {
+export interface AgentModelAllowlist {
+  provider?: unknown;
+  enabledProviders?: unknown;
+  disabledProviders?: unknown;
+}
+
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const nameList = (value: unknown, field: string): string[] | undefined => {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) throw new Blocked(`runtime config ${field} must be an array of strings`);
+  return value as string[];
+};
+
+/** Checks `provider/model` against the declared providers with OpenCode 1.19.3 filtering: disabled wins over enabled, empty enabled/whitelist admit nothing. */
+function assertDeclaredModel(name: string, model: unknown, allowlist: AgentModelAllowlist | undefined): void {
+  const where = `runtime config agent.${name}.model`;
+  if (typeof model !== 'string' || model === '' || model.trim() !== model) throw new Blocked(`${where} must be a non-empty provider/model string without surrounding whitespace`);
+  const slash = model.indexOf('/');
+  const providerId = slash < 0 ? '' : model.slice(0, slash), modelId = slash < 0 ? '' : model.slice(slash + 1);
+  if (!providerId || !modelId || modelId.startsWith('/') || modelId.endsWith('/')) throw new Blocked(`${where} must be provider/model`);
+  if (RESERVED_KEYS.has(providerId) || RESERVED_KEYS.has(modelId)) throw new Blocked(`${where} uses a reserved name`);
+  const disabled = nameList(allowlist?.disabledProviders, 'disabled_providers');
+  const enabled = nameList(allowlist?.enabledProviders, 'enabled_providers');
+  if (disabled?.includes(providerId)) throw new Blocked(`${where} provider ${providerId} is in disabled_providers`);
+  if (enabled !== undefined && !enabled.includes(providerId)) throw new Blocked(`${where} provider ${providerId} is not in enabled_providers`);
+  const providers = allowlist?.provider;
+  if (!isPlainObject(providers) || !Object.hasOwn(providers, providerId) || !isPlainObject(providers[providerId])) {
+    throw new Blocked(`${where} provider ${providerId} is not declared in the runtime config`);
+  }
+  const provider = providers[providerId] as Record<string, unknown>;
+  const models = provider.models;
+  if (!isPlainObject(models) || !Object.hasOwn(models, modelId) || !isPlainObject(models[modelId])) {
+    throw new Blocked(`${where} model ${modelId} is not declared under provider ${providerId}`);
+  }
+  const whitelist = nameList(provider.whitelist, `provider.${providerId}.whitelist`);
+  const blacklist = nameList(provider.blacklist, `provider.${providerId}.blacklist`);
+  if (whitelist !== undefined && !whitelist.includes(modelId)) throw new Blocked(`${where} model ${modelId} is not in provider.${providerId}.whitelist`);
+  if (blacklist?.includes(modelId)) throw new Blocked(`${where} model ${modelId} is in provider.${providerId}.blacklist`);
+}
+
+/**
+ * Runtime config may only add `agent.<name>.options` and/or `agent.<name>.model` for agents the product defines.
+ * Options merge over the product's same-name options; a model must be a provider/model the runtime config declares.
+ */
+export function mergeAgentOptions(runtimeAgent: unknown, baseAgent: unknown, productAgents: ReadonlySet<string>, allowlist?: AgentModelAllowlist): {
+  agent?: Record<string, unknown>; effective: Record<string, Record<string, unknown>>; models: Record<string, string>;
+} {
   const effective: Record<string, Record<string, unknown>> = {};
-  if (runtimeAgent === undefined) return { effective };
-  const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-  if (!isObject(runtimeAgent)) throw new Blocked('runtime config "agent" must be an object');
-  const base = isObject(baseAgent) ? baseAgent : {};
+  const models: Record<string, string> = {};
+  if (runtimeAgent === undefined) return { effective, models };
+  if (!isPlainObject(runtimeAgent)) throw new Blocked('runtime config "agent" must be an object');
+  const base = isPlainObject(baseAgent) ? baseAgent : {};
   const agent: Record<string, unknown> = { ...base };
   for (const [name, entry] of Object.entries(runtimeAgent)) {
     if (!productAgents.has(name)) throw new Blocked(`runtime config agent.${name} is not an agent defined by the product`);
-    if (!isObject(entry)) throw new Blocked(`runtime config agent.${name} must be an object`);
-    const extra = Object.keys(entry).filter(key => key !== 'options');
-    if (extra.length) throw new Blocked(`runtime config agent.${name} may only set options; found ${extra.join(', ')}`);
-    if (!isObject(entry.options)) throw new Blocked(`runtime config agent.${name}.options must be an object`);
-    const product = isObject(base[name]) ? base[name] as Record<string, unknown> : {};
-    const productOptions = isObject(product.options) ? product.options : {};
-    const options = { ...productOptions, ...entry.options };
-    agent[name] = { ...product, options };
-    effective[name] = options;
+    if (!isPlainObject(entry)) throw new Blocked(`runtime config agent.${name} must be an object`);
+    const extra = Object.keys(entry).filter(key => key !== 'options' && key !== 'model');
+    if (extra.length) throw new Blocked(`runtime config agent.${name} may only set options or model; found ${extra.join(', ')}`);
+    const hasOptions = Object.hasOwn(entry, 'options'), hasModel = Object.hasOwn(entry, 'model');
+    if (!hasOptions && !hasModel) throw new Blocked(`runtime config agent.${name} must set options or model`);
+    if (hasOptions && !isPlainObject(entry.options)) throw new Blocked(`runtime config agent.${name}.options must be an object`);
+    if (hasModel) assertDeclaredModel(name, entry.model, allowlist);
+    const product = isPlainObject(base[name]) ? base[name] as Record<string, unknown> : {};
+    const productOptions = isPlainObject(product.options) ? product.options : {};
+    const options = hasOptions ? { ...productOptions, ...(entry.options as Record<string, unknown>) } : undefined;
+    agent[name] = { ...product, ...(options ? { options } : {}), ...(hasModel ? { model: entry.model } : {}) };
+    if (options) effective[name] = options;
+    if (hasModel) models[name] = entry.model as string;
   }
-  return { agent, effective };
+  return { agent, effective, models };
 }
 
 function assertNoAsk(value: unknown): void {
@@ -308,7 +358,9 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
 
   // 4. Merge runtime fields and start OpenCode through the managed launcher.
   const productAgents = new Set([...targets.keys()].filter(t => /^agents\/[^/]+\.md$/.test(t)).map(t => basename(t, '.md')));
-  const merged = mergeAgentOptions(loaded.config.agent, baseConfig.agent, productAgents);
+  const merged = mergeAgentOptions(loaded.config.agent, baseConfig.agent, productAgents, {
+    provider: loaded.config.provider, enabledProviders: loaded.config.enabled_providers, disabledProviders: loaded.config.disabled_providers
+  });
   const pluginEntry = join(repoRoot, 'apps', 'opencode-plugin', 'src', 'entry.ts');
   const toolImage = options.toolImage ? await inspectToolImage(options.toolImage) : undefined;
   if (toolImage) await writeFile(join(real.evidence, 'tool-image.json'), JSON.stringify(toolImage, null, 2), { flag: 'wx' });
@@ -338,7 +390,8 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const toolSummary = toolImage ? formatToolSummary(toolImage.inventory, toolMounts) : undefined;
   const config = {
     ...baseConfig, ...(merged.agent ? { agent: merged.agent } : {}), default_agent: COORDINATOR, plugin: [[pluginEntry, { controlUrl: rpc.url, controlToken: rpc.token, tools: MANAGED_TOOLS, ...(toolImage ? { toolInventory: TOOL_INVENTORY_PATH, ...(toolSummary ? { toolSummary } : {}) } : {}) }]], model: loaded.config.model, small_model: loaded.config.model,
-    provider: loaded.config.provider, ...(loaded.config.enabled_providers ? { enabled_providers: loaded.config.enabled_providers } : {})
+    provider: loaded.config.provider, ...(loaded.config.enabled_providers ? { enabled_providers: loaded.config.enabled_providers } : {}),
+    ...(loaded.config.disabled_providers ? { disabled_providers: loaded.config.disabled_providers } : {})
   };
   const deadlineMs = options.deadlineMs ?? profile.budget.wallClockMs;
   const timeline: Array<{ t: number; event: string; detail?: unknown }> = [];
@@ -413,8 +466,10 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   try {
     const agents = (await client.app.agents({}, { throwOnError: true })).data ?? [];
     const skills = (await client.app.skills({}, { throwOnError: true })).data ?? [];
-    mark('inventory', { agents: agents.map(a => ({ name: a.name, mode: a.mode })), skills: skills.map(s => ({ name: s.name, location: s.location })) });
-    await writeFile(join(real.evidence, 'inventory.json'), scrub(JSON.stringify({ agents, skills }, null, 2)), { flag: 'wx' });
+    // Configured intent (configuredAgentModels) and engine-listed agents[].model stay separate; agents are kept as returned.
+    mark('inventory', { agents: agents.map(a => ({ name: a.name, mode: a.mode, ...(a.model ? { model: a.model } : {}) })), skills: skills.map(s => ({ name: s.name, location: s.location })),
+      configuredAgentModels: merged.models });
+    await writeFile(join(real.evidence, 'inventory.json'), scrub(JSON.stringify({ agents, skills, configuredAgentModels: merged.models }, null, 2)), { flag: 'wx' });
     const session = await client.session.create({ title: 'CTF Agent run' }, { throwOnError: true });
     rootId = session.data!.id; sessionIds.add(rootId);
     control.bindRoot(rootId); // bound as coordinator before the first message, hence before the first model request
@@ -583,7 +638,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   await save(join(real.evidence, 'verification-results.json'), control.verificationResultSnapshot());
   await save(join(real.evidence, 'assets.json'), { productRevision, copies });
   await save(join(real.state, 'run.json'), { runId, status, rootResult, rootSessionId: rootId || null, sessions: [...sessionIds], rootContinuations,
-    deadlineMs, agentOptions: merged.effective, opencodeVersion: engine.version, model: loaded.config.model, configSha256: sha256(JSON.stringify({ ...config, plugin: undefined })), productRevision,
+    deadlineMs, agentOptions: merged.effective, configuredAgentModels: merged.models, opencodeVersion: engine.version, model: loaded.config.model, configSha256: sha256(JSON.stringify({ ...config, plugin: undefined })), productRevision,
     learning:learningSummary,context,experienceDbMode,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
     paths: real, timeline });
   return { code: status === 'completed' ? 0 : 1, status, runDir };

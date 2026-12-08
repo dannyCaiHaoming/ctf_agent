@@ -66,3 +66,18 @@ it('enables exactly 1 primary + 4 subagent product roles with fixed permissions 
   assertNoAsk(config.permission);
   assertNoAsk(config.agent);
 });
+
+it('product assets set no per-role model; role model overrides come only from the runtime config', async () => {
+  const { readFile, readdir } = await import('node:fs/promises');
+  const product = new URL('../../product/opencode/', import.meta.url);
+  const config = JSON.parse(await readFile(new URL('opencode.json', product), 'utf8'));
+  for (const [role, entry] of Object.entries(config.agent as Record<string, Record<string, unknown>>)) {
+    expect(entry, role).not.toHaveProperty('model');
+  }
+  const files = (await readdir(new URL('agents/', product))).filter(name => name.endsWith('.md'));
+  expect(files.length).toBeGreaterThan(0);
+  for (const name of files) {
+    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(await readFile(new URL(`agents/${name}`, product), 'utf8'))?.[1] ?? '';
+    expect(frontmatter, name).not.toMatch(/^model\s*:/m);
+  }
+});

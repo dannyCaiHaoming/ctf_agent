@@ -575,7 +575,10 @@ export class ControlService {
       });
       const result = prepared && typeof prepared === 'object' && 'execute' in prepared ? await (prepared as Outside).execute() : prepared;
       await this.recordProcess(binding, operation, body, 'completed', result);
-      this.record(sessionID, operation, true, undefined, operation === 'model.call' ? result : { tool: body.tool, callID: body.callID, result: 'returned' });
+      // Admission-time observation only (what chat.params reported), not upstream completion or billing; the plugin still gets `result` unchanged.
+      this.record(sessionID, operation, true, undefined, operation === 'model.call' ? { ...(result as Record<string, unknown>),
+        observedProvider: typeof body.provider === 'string' && body.provider ? body.provider : null,
+        observedModel: typeof body.model === 'string' && body.model ? body.model : null } : { tool: body.tool, callID: body.callID, result: 'returned' });
       return result;
     } catch (error) {
       if (operation === 'context.prepare') this.projectionFailures.add(sessionID);

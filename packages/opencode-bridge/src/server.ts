@@ -9,15 +9,46 @@ import { safeEnvironment } from '@ctf/policy';
 
 export const OPENCODE_RUNTIME_VERSION = '1.19.3';
 
+const ALLOWED_ADAPTERS = ['@ai-sdk/openai-compatible', '@ai-sdk/openai', '@ai-sdk/anthropic'];
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const blocked = (reason: string) => new Error(`blocked_configuration: ${reason}`);
+const assertNameList = (value: unknown, field: string): void => {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || item === '')) throw blocked(`${field} must be an array of non-empty strings`);
+};
+
+/** Structure and adapter checks before the engine starts: provider and per-model `npm` both stay inside the preinstalled adapters. */
+function assertProviderShape(config: Record<string, unknown>): void {
+  assertNameList(config.enabled_providers, 'enabled_providers');
+  assertNameList(config.disabled_providers, 'disabled_providers');
+  if (config.provider === undefined) return;
+  if (!isPlainObject(config.provider)) throw blocked('provider must be an object');
+  for (const [providerId, provider] of Object.entries(config.provider)) {
+    if (!isPlainObject(provider)) throw blocked(`provider.${providerId} must be an object`);
+    if (provider.npm !== undefined && (typeof provider.npm !== 'string' || !ALLOWED_ADAPTERS.includes(provider.npm))) {
+      throw blocked('provider adapter is not in the preinstalled OpenCode adapter allowlist');
+    }
+    assertNameList(provider.whitelist, `provider.${providerId}.whitelist`);
+    assertNameList(provider.blacklist, `provider.${providerId}.blacklist`);
+    if (provider.models === undefined) continue;
+    if (!isPlainObject(provider.models)) throw blocked(`provider.${providerId}.models must be an object`);
+    for (const [modelKey, model] of Object.entries(provider.models)) {
+      if (!isPlainObject(model)) throw blocked(`provider.${providerId}.models.${modelKey} must be an object`);
+      if (model.provider === undefined) continue;
+      if (!isPlainObject(model.provider)) throw blocked(`provider.${providerId}.models.${modelKey}.provider must be an object`);
+      const npm = model.provider.npm;
+      if (npm !== undefined && (typeof npm !== 'string' || !ALLOWED_ADAPTERS.includes(npm))) {
+        throw blocked('model provider adapter is not in the preinstalled OpenCode adapter allowlist');
+      }
+    }
+  }
+}
+
 export async function loadOpenCodeConfig(path: string): Promise<{ config: Config; secrets: string[]; environment: Record<string, string> }> {
   const raw = await readFile(path, 'utf8');
   const config = JSON.parse(raw) as Config;
   if (!config.model || !config.model.includes('/')) throw new Error('OpenCode config requires an explicit provider/model');
-  for (const provider of Object.values(config.provider ?? {})) {
-    if (provider.npm && !['@ai-sdk/openai-compatible', '@ai-sdk/openai', '@ai-sdk/anthropic'].includes(provider.npm)) {
-      throw new Error('blocked_configuration: provider adapter is not in the preinstalled OpenCode adapter allowlist');
-    }
-  }
+  assertProviderShape(config as unknown as Record<string, unknown>);
   if (raw.includes('{file:')) throw new Error('OpenCode solve config uses env credential references, not file substitution');
   const check = (value: unknown): void => {
     if (!value || typeof value !== 'object') return;

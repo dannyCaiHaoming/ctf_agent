@@ -114,7 +114,7 @@ describe('model admission after an in-flight usage query', () => {
         await expect(pending).resolves.toEqual({ maxOutputTokens: 1000, admitNo: 2, role: 'recon' });
         expect(service.admitted).toBe(admittedBefore + 1);
         expect(service.audit.filter(r => r.sessionID === 'child' && r.op === 'model.call'))
-          .toEqual([expect.objectContaining({ allow: true, detail: { maxOutputTokens: 1000, admitNo: 2, role: 'recon' } })]);
+          .toEqual([expect.objectContaining({ allow: true, detail: { maxOutputTokens: 1000, admitNo: 2, role: 'recon', observedProvider: null, observedModel: null } })]);
       }
     } finally {
       release.resolve();

@@ -15,13 +15,17 @@
 
 目前只完成配置改動，未對該網關發起真實請求，因此不證明端點可達、`deepseek-v4.1-flash` 這個模型名被接受或計費可用。`limit` 沿用同族的保守值（context 128000、output 8000），如網關另有上限需按實測調整。
 
-## 各角色 options（運行設定的 `agent` 欄位）
+## 各角色 options 與 model（運行設定的 `agent` 欄位）
 
-launcher 除了 `provider`、`model`、`enabled_providers`，還會讀取 profile 引用的 OpenCode 設定中的 `agent.<角色>.options`，與產品 `opencode.json` 中同名 agent 的 `options` 合併（運行設定覆蓋同名鍵），用於放只對特定 provider 有效的請求參數。限制：
+launcher 除了 `provider`、`model`、`enabled_providers`、`disabled_providers`，還會讀取 profile 引用的 OpenCode 設定中的 `agent.<角色>.options` 與 `agent.<角色>.model`。`options` 與產品 `opencode.json` 中同名 agent 的 `options` 合併（運行設定覆蓋同名鍵），用於放只對特定 provider 有效的請求參數；`model` 為該角色指定另一個已宣告的模型。限制：
 
-- 只接受 `options`；`prompt`、`permission`、`mode`、`steps`、`model`、`disable` 等其他鍵，或產品未定義的角色名，一律以 `blocked_configuration` 拒絕。
-- 沒有 `agent` 時行為不變。題後學習的設定另行組裝，不讀這個欄位。
+- 每個角色項只接受 `options`、`model`，且至少要有一個；空物件 `{}`、`prompt`、`permission`、`mode`、`steps`、`disable`、`tools` 等其他鍵，或產品未定義的角色名，一律以 `blocked_configuration` 拒絕。
+- `model` 寫成 `provider/model`，只按第一個 `/` 切分，所以 model ID 本身可以含 `/`（例如 `volcano-plan/volcengine/deepseek-v4.1-flash`）。provider 與 model 都必須在同一份運行設定的 `provider.<id>.models.<modelId>` 宣告為物件；`__proto__`、`constructor`、`prototype` 一律拒絕。
+- 過濾語義與 OpenCode 1.19.3 一致：`disabled_providers` 優先於 `enabled_providers`；`enabled_providers: []` 不接受任何角色模型；`provider.<id>.whitelist` 必須含該模型（`[]` 全拒），`blacklist` 不可含該模型。
+- 載入時另檢核結構：`provider.<id>.npm` 與模型層 `provider.<id>.models.<modelId>.provider.npm` 都只能是預裝 adapter（`@ai-sdk/openai-compatible`、`@ai-sdk/openai`、`@ai-sdk/anthropic`）；清單欄位必須是字串陣列，模型項不可為 `null`。憑據鍵仍須寫成 `{env:...}`，此檢查按鍵名比對，不保證涵蓋任意自訂 header 或 option 鍵。
+- 角色模型與頂層模型共用同一份求解階段准入次數（`maxModelCalls`）與已觀測 token 停止門檻（`maxObservableTokens`）。沒有 `agent` 時行為不變。題後學習的設定另行組裝，只用頂層 `model`、轉送 `disabled_providers`，不讀這個欄位，預算也獨立。
 - 生效的各角色 options 寫入 `state/run.json` 的 `agentOptions`（`configSha256` 也已涵蓋），可據此區分批次的兩組 run。
+- 模型證據分三層，口徑不同、不互相回填：`configuredAgentModels`（`state/run.json`、`evidence/inventory.json`、timeline 的 `inventory` 事件）只表示運行設定宣告了哪些覆寫；`evidence/inventory.json` 的 `agents[].model` 原樣保留 OpenCode 列出的值；`evidence/admissions.json` 每筆准入的 `observedProvider`／`observedModel` 是准入當下 plugin 回報的值（缺失記 `null`），不代表上游完成或計費。`progress.md` 的 `Model` 仍是頂層模型。
 
 只對 `domain-solver` 關閉思考的範例片段（加在運行設定的頂層，不新增範例設定檔；自訂火山網關認這個參數，`reasoning_effort` 無效）。r20 對比後，使用 `volcano-plan/deepseek-v4.1-flash` 的批次預設加上這一段；依據與未驗證範圍見[解題延遲與上下文成本](../docs/superpowers/specs/2026-11-04-design-v1-run-latency-and-context-cost.md) §3.2：
 
