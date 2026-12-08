@@ -202,15 +202,19 @@ describe('r24 §4: commit and fault tolerance', () => {
     expect(service.audit.filter(a => a.op === 'assign' && a.allow).at(-1)?.detail).toMatchObject({role: 'domain-solver', challenge: 'X'});
   });
 
-  it('once every installed file was presented for the challenge, a Critic note or redirect adds no undelivered_skill_refs key', async () => {
+  it('once every installed file was presented, a Critic note adds no hint, while a Coordinator redirect resets deliveredFiles for that challenge only', async () => {
     const {note, assign, presentFiles, critic, redirect} = fixture();
     await note('X');
+    await note('Y');
     presentFiles('X', 'skill-a/a-only.md', 'skill-a/shared.md', 'skill-b/shared.md');
+    presentFiles('Y', 'skill-a/a-only.md', 'skill-a/shared.md', 'skill-b/shared.md');
     await critic({challenge: 'X'});
     expect(await assign('X')).toEqual({challenge: 'X'});
     await redirect({challenge: 'X'});
-    expect(await assign('X')).toEqual({challenge: 'X'});
+    expect(await assign('X')).toEqual({challenge: 'X', undelivered_skill_refs: ALL});
     expect(await assign('Y')).toEqual({challenge: 'Y'});
+    presentFiles('X', 'skill-a/a-only.md');
+    expect(await assign('X')).toEqual({challenge: 'X'});
   });
 
   it('other roles never carry the hint', async () => {

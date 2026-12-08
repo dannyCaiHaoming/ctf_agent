@@ -4,6 +4,7 @@
 
 - `release-profile.schema.json`：release profile 的 schema。
 - `release-profile.volcano-plan.example.json`：自訂火山 plan，引用 `opencode.volcano-plan.example.json`（launcher 預設）。
+- `release-profile.eval-baseline.example.json`：local-docker 評估基線範例（顯式開啟 M5 參數、`allowHttpBatch`、`allowCallbackRespond`、`allowCallbackHttpStatic`、`callbackMaxActivePerSession: 6` 並關閉題後學習 `learning.enabled: false`）；搭配 `--experience-db isolated` 可避免跨 run 歷史注入。
 - `release-profile.volcano-coding.example.json`：火山 Ark Coding Plan，引用 `opencode.volcano-coding.example.json`。
 - `release-profile.m1-opencode.example.json`：引用 `opencode.m1.example.json`。
 - `release-profile.deepseek.example.json`：DeepSeek 官方 API，引用 `opencode.deepseek.example.json`。

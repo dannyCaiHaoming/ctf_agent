@@ -208,7 +208,7 @@ export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.sear
 export const EXPERIENCE_TOOLS = ['recon.note','recon.read','experience.search','experience.read'] as const;
 export const PROGRESS_TOOLS = ['progress.read', 'progress.note'] as const;
 export const MANAGED_TOOLS = [...INTAKE_TOOLS, 'challenge.assign', 'challenge.unassign', 'task.stop', 'verification.read', 'completion.request', ...PROGRESS_TOOLS, ...EXPERIENCE_TOOLS, ...SOLVER_TOOLS];
-interface Resource { run: string; sessionID: string; challengeId: string; callID: string; tool: string; state: 'active' | 'settled' | 'unknown'; result?: string; job?: string; controller: AbortController; deadline: number; execution?: string; timer?: ReturnType<typeof setTimeout>; done?: Promise<unknown>; detachRpc?: () => void;
+interface Resource { run: string; sessionID: string; challengeId: string; callID: string; tool: string; httpSlots?: number; state: 'active' | 'settled' | 'unknown'; result?: string; job?: string; controller: AbortController; deadline: number; execution?: string; timer?: ReturnType<typeof setTimeout>; done?: Promise<unknown>; detachRpc?: () => void;
   /** Hashed/structured facts of the captured result (status, body sha256, sizes) feeding outcomeFingerprint; never raw bytes. */
   outcome?: Record<string, unknown> }
 interface TaskStopResult { state: 'stopped' | 'unknown' | 'completed' | 'failed'; resources: 'settled' | 'unknown'; sessionAbort: 'confirmed' | 'unknown' | 'not_required'; executionRef?: string }
@@ -557,12 +557,14 @@ export class ControlService {
             });
             return completionDisplays.length ? { bound: true, completionDisplays } : { bound: true };
           }
-          case 'context.prepare': return {execute:()=>this.prepareContext(binding!,body)};
+          case 'context.prepare': return {execute:()=>this.prepareContextSerialized(binding!,body,signal)};
           case 'model.call': {
             // Fail closed: a failed projection is never replaced by a stale state on the outbound request.
             if(this.projectionFailures.has(sessionID))throw new ControlDenied('context projection unavailable');
-            const deliveries=this.contextDeliveries(sessionID,body.contextDeliveries);
+            const pendingCutoff=this.skillPendingSeq;
+            const {details:deliveries,keys:deliveryKeys}=this.contextDeliveries(sessionID,body.contextDeliveries);
             const admitted=this.admit(binding!,body);
+            this.commitPendingSkillRefs(sessionID,deliveryKeys,pendingCutoff);
             if(deliveries.length)this.presentedSessions.add(sessionID);
             for(const detail of deliveries)this.record(sessionID,'context.presented',true,undefined,{...detail,delivery:'model_request',admitNo:admitted.admitNo});
             return admitted;
@@ -577,6 +579,7 @@ export class ControlService {
       return result;
     } catch (error) {
       if (operation === 'context.prepare') this.projectionFailures.add(sessionID);
+      if (operation === 'model.call') this.clearAttemptedPendingSkillRefs(sessionID, body.contextDeliveries);
       try { await this.recordProcess(this.bindings.get(sessionID), operation, body, 'error', {error:String(error)}); } catch { /* preserve original failure; no side effect has been newly admitted */ }
       const denied = error instanceof ControlDenied ? error : new ControlDenied(error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused ? error.code : 'control error', String(error));
       this.record(sessionID, operation, false, denied.auditMessage, { tool: body.tool, callID: body.callID, error: denied.detail }); throw denied;
@@ -715,23 +718,31 @@ export class ControlService {
     return {provenance:{refKinds:this.challengeRefKinds(run,challenge),refSeq,entrySeq,lastCriticSeq},unreviewedRefutations};
   }
   /**
-   * Role-review design §3.6 (r21) / §3.7 (r24): a domain-solver assign is a decision point. When the challenge has active workbook entries and
-   * (a) no presented projection of it has newly carried a reference file, (b) every such delivery predates its first visible workbook entry, or
-   * (c) none happened since the latest applicable Critic note or Coordinator redirect, the assign reply lists the installed reference files not
-   * yet presented for that challenge. Pure audit sequence; returns the delivered file keys (`skill/ref.md`) or null when no hint applies.
+   * Role-review design §3.6 (r21) / §3.7 (r24) / audit-fixes §2.2.4: a domain-solver assign is a decision point. When the challenge has active
+   * workbook entries and (a) no presented projection of it has newly carried a reference file, (b) every such delivery predates its first visible
+   * workbook entry, or (c) none happened since the latest applicable Critic note or Coordinator redirect, the assign reply lists the installed
+   * reference files not yet presented for that challenge. After an applicable Coordinator redirect, `deliveredFiles` resets to count only
+   * `context.presented` records after `lastRedirectSeq`. Pure audit sequence; returns the delivered file keys (`skill/ref.md`) or null when no hint applies.
    */
   private skillRefsHintState(role:Role,challenge:string):{deliveredFiles:Set<string>}|null {
     const settings=this.contextSettings(),store=this.options.experienceStore;
     if(role!=='domain-solver'||!settings.methodIndex||!settings.skillReferences||!store||!settings.workbook)return null;
     if(!activeEntries(store.allRecords(this.options.runId??'run',challenge)).length)return null;
-    let firstWorkbookSeq:number|null=null,lastNewFileSeq:number|null=null,lastUnknownBlockSeq:number|null=null,lastReviewOrRedirectSeq:number|null=null;
+    const ordered=[...this.audit].sort((x,y)=>x.seq-y.seq);
+    let lastRedirectSeq:number|null=null;
+    for(const a of ordered) {
+      if(!a.allow||a.op!=='progress.note'||a.role!=='coordinator')continue;
+      const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
+      if(d&&d.route==='redirect'&&this.coordinatorRedirectApplies(d,challenge))lastRedirectSeq=a.seq;
+    }
+    let firstWorkbookSeq:number|null=null,lastNewFileSeq:number|null=null,lastUnknownBlockSeq:number|null=null,lastReviewOrRedirectSeq:number|null=lastRedirectSeq;
     const deliveredFiles=new Set<string>();
-    for(const a of [...this.audit].sort((x,y)=>x.seq-y.seq)) {
+    for(const a of ordered) {
       if(!a.allow)continue;
       const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
       if(!d)continue;
       if(a.op==='workbook.entry'&&d.challenge===challenge&&firstWorkbookSeq===null)firstWorkbookSeq=a.seq;
-      if(a.op==='context.presented'&&d.challenge===challenge&&d.skill_references&&typeof d.skill_references==='object') {
+      if(a.op==='context.presented'&&d.challenge===challenge&&d.skill_references&&typeof d.skill_references==='object'&&(lastRedirectSeq===null||a.seq>lastRedirectSeq)) {
         const sr=d.skill_references as Record<string,unknown>;
         if(Array.isArray(sr.files)) {
           let addedNew=false;
@@ -739,10 +750,9 @@ export class ControlService {
           if(addedNew)lastNewFileSeq=a.seq;
         } else lastUnknownBlockSeq=a.seq;
       }
-      if(a.op==='progress.note') {
-        if(a.role==='recovery-critic'&&(d.challenge===undefined||typeof d.challenge==='string')
-          &&criticReviewApplies({seq:a.seq,...(typeof d.challenge==='string'?{challenge:d.challenge}:{})},challenge))lastReviewOrRedirectSeq=a.seq;
-        if(a.role==='coordinator'&&d.route==='redirect'&&this.coordinatorRedirectApplies(d,challenge))lastReviewOrRedirectSeq=a.seq;
+      if(a.op==='progress.note'&&a.role==='recovery-critic'&&(d.challenge===undefined||typeof d.challenge==='string')
+        &&criticReviewApplies({seq:a.seq,...(typeof d.challenge==='string'?{challenge:d.challenge}:{})},challenge)) {
+        lastReviewOrRedirectSeq=lastReviewOrRedirectSeq===null?a.seq:Math.max(lastReviewOrRedirectSeq,a.seq);
       }
     }
     const effectiveDeliverySeq=lastNewFileSeq===null&&lastUnknownBlockSeq===null?null:Math.max(lastNewFileSeq??-1,lastUnknownBlockSeq??-1);
@@ -772,7 +782,7 @@ export class ControlService {
    * stop_and_report without skip_review_reason: unreviewed refutations, open hypotheses, open questions, post-Critic entries or (r28) working-role
    * entries with no applicable Critic note yet, (r32) a latest attributed Critic redirect with required_checks and no later domain-solver
    * dispatch.register for that challenge (all while the target is not currently unreachable), or proposed candidates.
-   * redirect with required_checks: no Coordinator `questions` entry for that challenge since the latest applicable Critic note.
+   * redirect with required_checks: fewer new Coordinator `questions` entries (excluding `supersedes`) for that challenge since the latest applicable Critic note than `required_checks.length`.
    */
   private coordinatorNoteWarnings(binding:Binding,note:ReturnType<typeof validateProgressNote>):string[] {
     const store=this.options.experienceStore;
@@ -827,9 +837,12 @@ export class ControlService {
         const d=(a.detail&&typeof a.detail==='object'?a.detail:{}) as Record<string,unknown>;
         if(criticReviewApplies({seq:a.seq,...(typeof d.challenge==='string'?{challenge:d.challenge}:{})},note.challenge))criticSeq=a.seq;
       }
-      const carded=this.audit.some(a=>a.seq>criticSeq&&a.allow&&a.op==='workbook.entry'&&a.role==='coordinator'
-        &&(a.detail as Record<string,unknown>|undefined)?.challenge===note.challenge&&(a.detail as Record<string,unknown>|undefined)?.slot==='questions');
-      if(!carded)warnings.push(`${note.challenge}: write each required_check as ctf_recon_note({ challenge, slot: "questions", text }) and dispatch citing those ids`);
+      const requiredCount=note.required_checks!.length;
+      const cardedCount=this.audit.filter(a=>a.seq>criticSeq&&a.allow&&a.op==='workbook.entry'&&a.role==='coordinator'
+        &&(a.detail as Record<string,unknown>|undefined)?.challenge===note.challenge
+        &&(a.detail as Record<string,unknown>|undefined)?.slot==='questions'
+        &&(a.detail as Record<string,unknown>|undefined)?.supersedes===undefined).length;
+      if(cardedCount<requiredCount)warnings.push(`${note.challenge}: found ${cardedCount}/${requiredCount} new Coordinator questions since latest Critic note (count check only) — write each required_check as ctf_recon_note({ challenge, slot: "questions", text }) and dispatch citing those ids`);
     }
     return warnings;
   }
@@ -882,14 +895,19 @@ export class ControlService {
     map.set(session,entries);
   }
   /** Only texts this host prepared for this session can be reported as presented; unknown claims deny the request. */
-  private contextDeliveries(sessionID:string,input:unknown):Record<string,unknown>[] {
-    if(input===undefined)return [];
+  private contextDeliveries(sessionID:string,input:unknown):{details:Record<string,unknown>[];keys:string[]} {
+    if(input===undefined)return {details:[],keys:[]};
     if(!Array.isArray(input)||input.length>64)throw new ControlDenied('context delivery');
-    return input.map(d=>{
-      const detail=d&&typeof d==='object'?this.contextPrepared.get(sessionID)?.get(ControlService.deliveryKey(d)):undefined;
-      if(!detail)throw new ControlDenied('context delivery');
-      return detail;
-    });
+    const details:Record<string,unknown>[]=[];
+    const keys:string[]=[];
+    for(const d of input) {
+      const key=d&&typeof d==='object'?ControlService.deliveryKey(d):undefined;
+      const detail=key!==undefined?this.contextPrepared.get(sessionID)?.get(key):undefined;
+      if(!detail||key===undefined)throw new ControlDenied('context delivery');
+      details.push(detail);
+      keys.push(key);
+    }
+    return {details,keys};
   }
   private contextState(binding:Binding,view:ReturnType<typeof investigationView>) {
     const run=this.options.runId??'run',challenge=binding.challengeId!,quota=this.reconTurns.get(challenge);
@@ -981,8 +999,15 @@ export class ControlService {
   private readonly presentedSessions = new Set<string>();
   /** Reference bodies of loaded Skills: read once per run from the fixed copy under skillRoot, never re-read. */
   private readonly skillReferenceCache = new Map<string, Promise<SkillReferenceFile[]>>();
-  /** Per session and Skill: reference files already delivered and the last dispatch text sequence considered (cleared on compaction so the next projection resends). */
+  /** Per session and Skill: reference files confirmed delivered by an admitted model.call (cleared on compaction). */
   private readonly skillReferencesDelivered = new Map<string, Map<string, { files: Set<string>; seq: number }>>();
+  /** Per session and deliveryKey: assembled reference files awaiting model.call admission (suppresses duplicate assembly until admitted or cleared). */
+  private readonly skillReferencesPending = new Map<string, Map<string, { order: number; updates: Array<{ name: string; files: string[]; seq: number }> }>>();
+  /** Per session and deliveryKey: prepared reference updates retained alongside contextPrepared so retried model.call admissions still promote them. */
+  private readonly contextPreparedSkillRefs = new Map<string, Map<string, Array<{ name: string; files: string[]; seq: number }>>>();
+  private skillPendingSeq = 0;
+  /** Per session queue for context.prepare so concurrent tool.execute.after projections on one session never race and double-assemble skill_references. */
+  private readonly sessionContextQueue = new Map<string, Promise<unknown>>();
   /** Per child session: the dispatch texts (description and prompt of the creating task call and of every resume) that may name reference files. Bounded; never shared across sessions. */
   private readonly dispatchTexts = new Map<string, Array<{ seq: number; text: string }>>();
   private dispatchSeq = 0;
@@ -1031,6 +1056,58 @@ export class ControlService {
     this.skillReferenceCache.set(name, loading);
     return loading;
   }
+  private static applySkillRefUpdates(target: Map<string, { files: Set<string>; seq: number }>, updates: ReadonlyArray<{ name: string; files: string[]; seq: number }>): void {
+    for (const u of updates) {
+      const existing = target.get(u.name);
+      if (!existing) target.set(u.name, { files: new Set(u.files), seq: u.seq });
+      else {
+        for (const f of u.files) existing.files.add(f);
+        existing.seq = Math.max(existing.seq, u.seq);
+      }
+    }
+  }
+  private effectiveSkillReferences(sessionID: string): Map<string, { files: Set<string>; seq: number }> {
+    const merged = new Map<string, { files: Set<string>; seq: number }>();
+    const committed = this.skillReferencesDelivered.get(sessionID);
+    if (committed) {
+      for (const [name, entry] of committed) merged.set(name, { files: new Set(entry.files), seq: entry.seq });
+    }
+    const pending = this.skillReferencesPending.get(sessionID);
+    if (pending) {
+      for (const entry of pending.values()) ControlService.applySkillRefUpdates(merged, entry.updates);
+    }
+    return merged;
+  }
+  private recordPendingSkillRefs(sessionID: string, key: string, updates: Array<{ name: string; files: string[]; seq: number }>): void {
+    ControlService.remember(this.contextPreparedSkillRefs, sessionID, key, updates, 64);
+    ControlService.remember(this.skillReferencesPending, sessionID, key, { order: ++this.skillPendingSeq, updates }, 64);
+  }
+  private commitPendingSkillRefs(sessionID: string, keys: readonly string[], cutoffOrder: number): void {
+    const prepared = this.contextPreparedSkillRefs.get(sessionID);
+    if (prepared && keys.length) {
+      let committed = this.skillReferencesDelivered.get(sessionID);
+      for (const key of keys) {
+        const updates = prepared.get(key);
+        if (!updates) continue;
+        if (!committed) { committed = new Map(); this.skillReferencesDelivered.set(sessionID, committed); }
+        ControlService.applySkillRefUpdates(committed, updates);
+      }
+    }
+    const pending = this.skillReferencesPending.get(sessionID);
+    if (!pending) return;
+    for (const key of keys) pending.delete(key);
+    for (const [key, entry] of pending) if (entry.order <= cutoffOrder) pending.delete(key);
+    if (pending.size === 0) this.skillReferencesPending.delete(sessionID);
+  }
+  private clearAttemptedPendingSkillRefs(sessionID: string, input: unknown): void {
+    if (!Array.isArray(input) || !input.length) return;
+    const pending = this.skillReferencesPending.get(sessionID);
+    if (!pending) return;
+    for (const d of input) {
+      if (d && typeof d === 'object') pending.delete(ControlService.deliveryKey(d));
+    }
+    if (pending.size === 0) this.skillReferencesPending.delete(sessionID);
+  }
   /**
    * One-shot `skill_references` block for the next projection of a session, with three triggers:
    * (load) Skills this session has loaded — a reference file closed-set named by a dispatch text of this session is
@@ -1044,9 +1121,11 @@ export class ControlService {
    * targeted, otherwise the alphabetical prefix) — r12 showed the coordinator may route knowledge through a reference
    * session whose distillation is the only lossy carrier between the load and the consuming solver. Dispatch and peer
    * deliveries are never recorded in `sessionSkillLoads`/`prior_skills` (a self-load keeps precedence as `load`).
-   * Marks delivered files when taken. Deliberately outside every version digest (presence must not flip dedup).
+   * Pure read against `committed ∪ pending`: never mutates delivery state directly; callers record pending state only
+   * after the prepared projection succeeds, and `model.call` admission promotes pending to committed.
+   * Deliberately outside every version digest (presence must not flip dedup).
    */
-  private async takeSkillReferences(binding: Binding): Promise<AssembledSkillReferences | undefined> {
+  private async takeSkillReferences(binding: Binding): Promise<{ assembled: AssembledSkillReferences; updates: Array<{ name: string; files: string[]; seq: number }> } | undefined> {
     if (!this.contextSettings().skillReferences || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
     const ownLoads = this.sessionSkillLoads.get(binding.sessionID)?.skills ?? [];
     const peerLoads = binding.challengeId
@@ -1062,8 +1141,9 @@ export class ControlService {
     const loadedSkills = [...effective.keys()];
     const texts = this.dispatchTexts.get(binding.sessionID) ?? [];
     const lastSeq = texts.at(-1)?.seq ?? 0;
-    const state = this.skillReferencesDelivered.get(binding.sessionID) ?? new Map<string, { files: Set<string>; seq: number }>();
+    const state = this.effectiveSkillReferences(binding.sessionID);
     const groups: SkillReferenceGroup[] = [];
+    const touchedSkills = new Set<string>();
     for (const name of loadedSkills) {
       const files = await this.skillReferenceFiles(name);
       const done = state.get(name);
@@ -1071,14 +1151,16 @@ export class ControlService {
       // so a file that fell into `remaining` is sent again only when a new dispatch names it.
       const text = texts.filter(t => !done || t.seq > done.seq).map(t => t.text).join('\n');
       const named = matchDispatchReferenceNames(text, files.map(f => f.file.replace(/\.md$/, ''))).map(b => files.find(f => f.file === `${b}.md`)!);
-      if (done) done.seq = lastSeq;
       if (!done) {
-        state.set(name, { files: new Set<string>(), seq: lastSeq });
+        touchedSkills.add(name);
         if (named.length) groups.push({ name, files: named, listed: files.filter(f => !named.includes(f)), targeted: true, trigger: effective.get(name) });
         else groups.push({ name, files, trigger: effective.get(name) });
       } else {
         const fresh = named.filter(f => !done.files.has(f.file));
-        if (fresh.length) groups.push({ name, files: fresh, targeted: true, trigger: effective.get(name) });
+        if (fresh.length) {
+          touchedSkills.add(name);
+          groups.push({ name, files: fresh, targeted: true, trigger: effective.get(name) });
+        }
       }
     }
     // Dispatch trigger: installed Skills no working-role session of this challenge has loaded; named files only, no fallback,
@@ -1093,10 +1175,9 @@ export class ControlService {
         const text = texts.filter(t => !done || t.seq > done.seq).map(t => t.text).join('\n');
         const named = matchDispatchReferenceNames(text, files.map(f => f.file.replace(/\.md$/, ''))).map(b => files.find(f => f.file === `${b}.md`)!);
         if (!done && !named.length) continue;
-        if (done) done.seq = lastSeq;
-        else state.set(skill.name, { files: new Set<string>(), seq: lastSeq });
         const fresh = named.filter(f => !(done?.files.has(f.file) ?? false));
         if (fresh.length) {
+          touchedSkills.add(skill.name);
           groups.push(done
             ? { name: skill.name, files: fresh, targeted: true, trigger: 'dispatch' }
             : { name: skill.name, files: fresh, listed: files.filter(f => !named.includes(f)), targeted: true, trigger: 'dispatch' });
@@ -1104,13 +1185,24 @@ export class ControlService {
       }
     }
     if (!groups.length) return undefined;
-    this.skillReferencesDelivered.set(binding.sessionID, state);
     const assembled = assembleSkillReferences(groups);
-    for (const d of assembled?.delivered ?? []) state.get(d.name)!.files.add(d.file);
-    return assembled;
+    if (!assembled) return undefined;
+    const deliveredBySkill = new Map<string, string[]>();
+    for (const name of touchedSkills) deliveredBySkill.set(name, []);
+    for (const d of assembled.delivered) {
+      const list = deliveredBySkill.get(d.name) ?? [];
+      list.push(d.file);
+      deliveredBySkill.set(d.name, list);
+    }
+    const updates = [...deliveredBySkill.entries()].map(([name, files]) => ({ name, files, seq: lastSeq }));
+    return { assembled, updates };
   }
-  /** Compaction replaced the visible history: forget what was delivered so the next projection carries the block again (dispatch namings are kept). */
-  private resetSkillReferences(sessionID: string): void { this.skillReferencesDelivered.delete(sessionID); }
+  /** Compaction replaced the visible history: forget committed and pending deliveries so the next projection carries the block again (dispatch namings are kept). */
+  private resetSkillReferences(sessionID: string): void {
+    this.skillReferencesDelivered.delete(sessionID);
+    this.skillReferencesPending.delete(sessionID);
+    this.contextPreparedSkillRefs.delete(sessionID);
+  }
   private resolvePriorSkills(binding: Binding, installed: readonly InstalledSkill[]): PriorSkillsPayload | undefined {
     if (!this.contextSettings().priorSkills || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
     const byName = new Map(installed.map(s => [s.name, s]));
@@ -1173,21 +1265,23 @@ export class ControlService {
     else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
     return {text,version};
   }
-  private async prepareReferenceContext(binding:Binding,body:Record<string,unknown>) {
+  private async prepareReferenceContext(binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
     const installed=await this.getInstalledSkills();
     const methodIndex=this.contextSettings().methodIndex?installed.map(s=>s.line):[];
     const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     const placement=body.placement;
     const isInitialFull=!visible&&placement!=='compacting'&&!this.presentedSessions.has(binding.sessionID);
     const priorSkills=isInitialFull&&binding.role==='reference'?this.resolvePriorSkills(binding,installed):undefined;
-    if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
-    const skillRefs=placement==='compacting'?undefined:await this.takeSkillReferences(binding);
+    const skillRefsResult=placement==='compacting'?undefined:await this.takeSkillReferences(binding);
+    const skillRefs=skillRefsResult?.assembled;
     // Workbook off: the Coordinator still receives the intake block (role-compression design §3.1), versioned by its digest.
     const store=this.options.experienceStore;
     const intake=this.intakeProjection(binding,text=>redactProgressText(store?String(store.clean(text)):text,this.options.redactions));
+    this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
+    if(signal?.aborted)throw new ControlDenied('rpc abandoned');
+    if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
     if(methodIndex.length===0&&!priorSkills&&!skillRefs&&!intake){this.projectionFailures.delete(binding.sessionID);return {};}
     const version=digest({role:binding.role,method_index:methodIndex,...(intake?{intake:digest(intake)}:{})});
-    this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     this.projectionFailures.delete(binding.sessionID);
     if(placement!=='compacting'&&visible===version&&!skillRefs)return {version,unchanged:true};
     // Same version with a pending one-shot block: send only the block (the visible projection is otherwise current).
@@ -1201,17 +1295,32 @@ export class ControlService {
       ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`),triggers:skillRefs.delivered.map(d=>d.trigger)}}:{}),
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
-    else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
+    else {
+      const deliveryKey=ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID});
+      ControlService.remember(this.contextPrepared,binding.sessionID,deliveryKey,detail,64);
+      if(skillRefsResult)this.recordPendingSkillRefs(binding.sessionID,deliveryKey,skillRefsResult.updates);
+    }
     return {text,version,...(supplement?{supplement:true}:{})};
   }
   private contextSettings(){return effectiveContext(this.options.context);}
-  private async prepareContext(binding:Binding,body:Record<string,unknown>) {
+  private prepareContextSerialized(binding:Binding,body:Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
+    if(signal?.aborted)return Promise.reject(new ControlDenied('rpc abandoned'));
+    const previous=this.sessionContextQueue.get(binding.sessionID)??Promise.resolve();
+    const run=previous.catch(()=>undefined).then(()=>this.prepareContext(binding,body,signal));
+    let tail!:Promise<void>;
+    const cleanup=()=>{ if(this.sessionContextQueue.get(binding.sessionID)===tail)this.sessionContextQueue.delete(binding.sessionID); };
+    tail=run.then(cleanup,cleanup);
+    this.sessionContextQueue.set(binding.sessionID,tail);
+    return run;
+  }
+  private async prepareContext(binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
+    if(signal?.aborted)throw new ControlDenied('rpc abandoned');
     const placement=body.placement;
     if(placement!=='chat.message'&&placement!=='tool.execute.after'&&placement!=='compacting')throw new ControlDenied('context placement');
     const store=this.options.experienceStore;
     if(binding.role==='recovery-critic'){if(!store||!this.contextSettings().workbook){this.projectionFailures.delete(binding.sessionID);return {};}return this.prepareCoordinatorContext(binding,body,store);}
-    if(binding.role==='coordinator'){if(store&&this.contextSettings().workbook)return this.prepareCoordinatorContext(binding,body,store);return this.prepareReferenceContext(binding,body);}
-    if(binding.role==='reference')return this.prepareReferenceContext(binding,body);
+    if(binding.role==='coordinator'){if(store&&this.contextSettings().workbook)return this.prepareCoordinatorContext(binding,body,store);return this.prepareReferenceContext(binding,body,signal);}
+    if(binding.role==='reference')return this.prepareReferenceContext(binding,body,signal);
     if(!store||!binding.challengeId||!['recon','domain-solver','engineer'].includes(binding.role)){this.projectionFailures.delete(binding.sessionID);return {};}
     const run=this.options.runId??'run',challenge=findChallenge(this.options.challenges??[],binding.challengeId);
     const rows=store.allRecords(run,binding.challengeId);
@@ -1228,8 +1337,8 @@ export class ControlService {
     const isMethodRole=binding.role==='recon'||binding.role==='domain-solver';
     const installed=isMethodRole&&(settings.methodIndex||settings.priorSkills)?await this.getInstalledSkills():[];
     const methodIndex=isMethodRole&&settings.methodIndex?installed.map(s=>s.line):[];
-    if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
-    const skillRefs=isMethodRole&&placement!=='compacting'?await this.takeSkillReferences(binding):undefined;
+    const skillRefsResult=isMethodRole&&placement!=='compacting'?await this.takeSkillReferences(binding):undefined;
+    const skillRefs=skillRefsResult?.assembled;
     const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(binding,challenge,state.publications)):null;
     // Retrieval signals change with every observation; they go to the audit, not into the model-visible text.
     const experience={status:signals.query?'searched':'no_signals',source_limits:{statement_chars:8000,material_names:16,decision_rows:8,tool_rows:4},lessons,reference_only:true};
@@ -1244,6 +1353,8 @@ export class ControlService {
     const entries=new Map(view.all.map(e=>[e.id,digest(e)]));
     const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
+    if(signal?.aborted)throw new ControlDenied('rpc abandoned');
+    if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
     ControlService.remember(this.contextBases,binding.sessionID,version,{entries,state:stateHashes,publications:publicationHashes,experience:experienceHash,workbook:wbBase,summary:summaryHash},16);
     this.projectionFailures.delete(binding.sessionID);
     // A pending one-shot skill_references block is never part of the version; it rides on the next projection even when the version is unchanged.
@@ -1281,7 +1392,11 @@ export class ControlService {
       index_mode:settings.index,repeat_ids:summaryMode?[...repeats.map(r=>r.id),...recentRepeats.keys()]:[]};
     // Native compaction consumes the hook context immediately; other placements are presented with the next admitted request.
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
-    else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
+    else {
+      const deliveryKey=ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID});
+      ControlService.remember(this.contextPrepared,binding.sessionID,deliveryKey,detail,64);
+      if(skillRefsResult)this.recordPendingSkillRefs(binding.sessionID,deliveryKey,skillRefsResult.updates);
+    }
     return {text,version,...(visible===version&&skillRefs?{supplement:true}:{})};
   }
   private readonly handoffExports=new Map<number,Promise<unknown>>();
@@ -2054,7 +2169,9 @@ export class ControlService {
       throw new ControlDenied('http run total');
     }
     const batchSize = name === 'http.batch' && Array.isArray(args.requests) ? (args.requests as unknown[]).length : 1;
-    const activeHttp = active.filter(r => (r.tool === 'http.request' || r.tool === 'http.batch') && r.challengeId === binding.challengeId).length;
+    const activeHttp = active
+      .filter(r => (r.tool === 'http.request' || r.tool === 'http.batch') && r.challengeId === binding.challengeId)
+      .reduce((sum, r) => sum + (r.httpSlots ?? 1), 0);
     if ((name === 'http.request' || name === 'http.batch') && activeHttp + batchSize > 8) {
       this.httpLedger.denied(binding.challengeId!, 'http limit', this.httpTarget(binding));
       throw new ControlDenied('http limit');
@@ -2074,6 +2191,7 @@ export class ControlService {
       name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) :
       name === 'callback.poll' ? Math.min(typeof args.wait_ms === 'number' ? args.wait_ms : 0, 10000) + 5000 : 15000;
     const operation: Resource = { run: this.options.runId ?? 'run', sessionID: binding.sessionID, challengeId: binding.challengeId!, callID: call, tool: name,
+      ...(name === 'http.request' || name === 'http.batch' ? { httpSlots: batchSize } : {}),
       execution: [...this.executions.values()].find(e => e.childID === binding.sessionID && e.state === 'running')?.ref,
       state: 'active', controller: new AbortController(), deadline: Math.min(binding.expiresAt, Date.now() + duration) };
     this.resources.set(key, operation);
@@ -2128,7 +2246,7 @@ export class ControlService {
               const itemResource = randomUUID();
               let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
               try {
-                const response = await adapter.request(item, { ...operation, callID: `${call}:${index + 1}`, signal: operation.controller.signal,
+                const response = await adapter.request({ ...item, timeout_ms: duration }, { ...operation, callID: `${call}:${index + 1}`, signal: operation.controller.signal,
                   capture: (bytes, complete, http) => { captured = {bytes, complete, http}; },
                   onHop: (event, detail, hopOrigin) => {
                     const origin = hopOrigin ?? new URL(target).origin;
@@ -2454,11 +2572,12 @@ export class ControlService {
     if(role==='verifier'&&(typeof version!=='string'||!version))throw new ControlDenied('verification version');
     if(role!=='verifier'&&version!==undefined)throw new ControlDenied('verification role');
     if(role==='domain-solver')this.checkSolverSlot(challenge);
-    // Host guard: Engineer builds against a proposed candidate; without one the work belongs to recon or domain-solver.
+    // Host guard: Engineer builds against a proposed candidate; without one the work belongs to the active investigation role.
     const store=this.options.experienceStore;
+    const investigator=this.disabledRoles.has('recon')?'domain-solver':'recon or domain-solver';
     if(role==='engineer'&&store&&this.contextSettings().workbook
       &&!activeEntries(store.allRecords(this.options.runId??'run',challenge)).some(e=>e.slot==='candidate'&&(e.status??'proposed')==='proposed'))
-      throw new ControlDenied('dispatch','engineer requires an active proposed candidate in the challenge workbook; use recon or domain-solver for investigation');
+      throw new ControlDenied('dispatch',`engineer requires an active proposed candidate in the challenge workbook; use ${investigator} for investigation`);
     return { role, challenge,version:version as string|undefined };
   }
 

@@ -169,7 +169,7 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     expect(description('recon.note')).toContain('cite its job/http capture ref');
     expect(description('recon.note')).toContain('source="file"');
     expect(description('challenge.assign')).toContain('Declare engineer only when the challenge workbook already has a proposed candidate');
-    expect(description('challenge.assign')).toContain('goes to recon or domain-solver');
+    expect(description('challenge.assign')).toContain('goes to domain-solver (recon is disabled by the default product config');
   });
 
   it('admits the Solver for workbook entries only; Engineer and Verifier cannot write; Recon decisions and handoffs unchanged', async () => {

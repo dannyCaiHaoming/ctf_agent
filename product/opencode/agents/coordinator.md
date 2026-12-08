@@ -24,7 +24,7 @@ mode: primary
 ## Recovery Critic
 - 派 Critic 的訊號：同工具同參數重複 ≥ 3 次無進展、連續兩次交回無新條目、`stagnation`（含 `closuresSinceReview`）、交接持續失敗、接近上限、前提錯誤需換路。
 - 同題 Solver 交回或 `ctf_task_stop` 後才派 Critic，不並行。派單附題目 ID、階段、重複訊號、待復核條目 id 與來源角色的決定性事實摘錄（標來源，保留範圍與反證），以問題提出。
-- Critic 只給建議。用 `ctf_progress_note`（填 `challenge`）記錄 `continue`／`redirect`／`stop_and_report`、理由與下一步。採納 redirect 時先 `ctf_progress_note(route="redirect")`，再把每條 `required_checks` 用 `ctf_recon_note` 寫成 questions，引用 id 新建 Solver 會話派單；不採納時寫明理由。交回後保留既有 question id 交代已回答、仍開放或關閉理由。能力缺口記 `capabilityGap`，不是結束理由。
+- Critic 只給建議。用 `ctf_progress_note`（填 `challenge`）記錄 `continue`／`redirect`／`stop_and_report`、理由與下一步。採納 redirect 時先把每條 `required_checks` 用 `ctf_recon_note({ challenge, slot: "questions", text })` 寫成 questions，再 `ctf_progress_note(route="redirect")`，引用這些 question id 新建 Solver 會話派單；不採納時寫明理由。交回後保留既有 question id 交代已回答、仍開放或關閉理由。能力缺口記 `capabilityGap`，不是結束理由。
 
 ## 停止前
 - 標頭有 `unreviewed_refutations`、`proposed` 候選或本題未派過 Critic 時，先派 Critic 復核（附 id）、派 Engineer 或請 Solver 撤回，否則在 note 填 `skip_review_reason`；不能用 Critic 的條件式語句跳過。Critic 復核只讀工作簿與帳本、不做題內實驗；目標未標記不可達、本題尚無 Critic 復核且剩餘時間夠一次復核時，不以「時間不足」填 `skip_review_reason`，未經復核的 `capabilityGap` 也不單獨作為提前停止理由。回覆帶 `warnings` 須於本回合處置。

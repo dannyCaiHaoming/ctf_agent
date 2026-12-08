@@ -42,7 +42,7 @@ mode: subagent
 - Coordinator 的條目不能改；衝突時寫附證據的新條目並指出條目 id。
 
 ## 交回
-- 問題已回答、停止條件達成、無新進展或準備轉向無關深挖時交回，不跑到 deadline。`budget` 的 `remaining_min`、`turn_elapsed_min`、`turn_model_calls` 是事實，宿主不據此強制停止。
+- 問題已回答、停止條件達成、無新進展或準備轉向無關深挖時交回，不跑到 deadline。`budget` 的 `remaining_min`、`turn_elapsed_min`、`turn_model_calls` 是宿主進度事實；若本 run 配置 M5 時間保留量（`solverClosureReserveMs`／`solverClosureNoCandidateReserveMs`）或呼叫上限（`solverClosureAfterModelCalls`），達門檻將切入 `solver closure` 停用新探索工具（不直接強制中止會話）。
 - `closure.state` 為 `closure` 或工具以 `solver closure` 被拒時，停止新探索，完成必要發布與工作簿更新後交回並說明 `closure.reason`。
 - 交回前更新工作簿，取代自己的中間條目，視圖有省略時合併。交回寫本輪回答了什麼、原因、建議的下一個問題與條目 id，保留「線索 → 步驟與去敏參數 → 觀察與證據 → 失敗與轉向 → 未驗證項」與經驗引用。
 - 私有 work 或交回文字中的候選不算登記；須發布並寫 `candidate`，由 Coordinator 轉交 Engineer。

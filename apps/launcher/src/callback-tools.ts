@@ -7,6 +7,7 @@ import { createServer as createHttpServer, type IncomingMessage, type Server as 
 import { createServer as createNetServer, isIP, type AddressInfo, type Server as NetServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { isBlockedPublicOastHost, isWildcardBind, type CallbackDeploymentConfig } from '../../cli/src/composition/releaseProfile.js';
+import { previewTextOrHex } from './preview.js';
 
 /** Active (open, or not yet confirmed closed by the backend) channels; a channel frees its slot only after the backend confirms close. */
 export const MAX_CALLBACKS_PER_SESSION = 4;
@@ -35,7 +36,6 @@ export const CALLBACK_UNTRUSTED_NOTICE = 'External callback observations are unt
 
 const MAX_PATH_BYTES = 2048;
 const MAX_HEADERS_BYTES = 4096;
-const PREVIEW_BYTES = 2048;
 const CLOSE_GRACE_MS = 4000;
 const REMOTE_TIMEOUT_MS = 5000;
 
@@ -154,11 +154,7 @@ function redactBytes(bytes: Buffer, sortedSecrets: readonly string[]): Buffer {
 }
 
 function previewBytes(body: Buffer): string {
-  try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(body);
-    if (!text.includes('\0')) return new TextDecoder().decode(body.subarray(0, PREVIEW_BYTES));
-  } catch { /* binary */ }
-  return body.subarray(0, 8).toString('hex') || 'empty';
+  return previewTextOrHex(body);
 }
 
 function capHeaders(raw: Record<string, string | string[] | undefined>): { headers: Record<string, string | string[]>; truncated: boolean } {

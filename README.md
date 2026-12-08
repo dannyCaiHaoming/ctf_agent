@@ -2,9 +2,9 @@
 
 一套由 **OpenCode 承載的多 Agent CTF 解題系統**：多個 AI Agent 協作，自主完成 CTF 比賽題與學習題，最終連同運行環境封裝為 Ubuntu ARM64 Docker 鏡像交付。
 
-> 本 README 是頂層導覽，概述初衷、架構、角色與現狀（更新於 2026-12-05）。
-> 設計、分析與工作流文件（`docs/superpowers/`、`config/README.md` 等）已依 2026-12-07 的盲測消融結果移出工作樹，原文在 git 歷史（commit `8b00c8a9`），
-> 依據見 [代理文字消融記錄](docs/gates/agent-text-ablation-20261206/README.md)；機械規則改由 `npm test` 中的 lint 檢查。
+> 本 README 是頂層導覽，概述初衷、架構、角色與現狀（更新於 2026-12-07）。
+> 設計規格索引見 [`docs/superpowers/README.md`](docs/superpowers/README.md)，配置說明見 [`config/README.md`](config/README.md)；
+> 過往代理文字消融記錄見 [代理文字消融記錄](docs/gates/agent-text-ablation-20261206/README.md)，文件與邊界規則由 `npm test` 中的 lint 檢查。
 > 開發規矩見 [`AGENTS.md`](AGENTS.md)，Claude Code 協作約定見 [`CLAUDE.md`](CLAUDE.md)。
 
 ---

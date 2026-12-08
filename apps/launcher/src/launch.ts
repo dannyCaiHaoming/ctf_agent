@@ -8,6 +8,7 @@ import {learnEpisodes} from './episode-learning.js';
 //
 // Usage: npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>]
 //          [--runs-root <dir>] [--run-id <id>] [--product <dir>] [--deadline-ms <n>]
+//          [--experience-db <isolated|path>]
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
@@ -50,6 +51,8 @@ const DEFAULT_PROFILE = fileURLToPath(new URL('../../../config/release-profile.v
 
 export interface LaunchOptions {
   profile?: string; runsRoot?: string; runId?: string; product?: string; deadlineMs?: number;
+  /** Experience SQLite location: omit for `join(runsRoot, 'experience.sqlite')`, `'isolated'` for `join(runDir, 'state', 'experience.sqlite')`, or a custom path outside the repository and product/. */
+  experienceDb?: string;
   /** Run jobs in per-session containers of this tool image (tool image design §4). Required unless `allowHostJobs` is set. */
   toolImage?: string;
   /**
@@ -213,6 +216,28 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   for (const path of Object.values(paths)) await mkdir(path, { recursive: true });
   const real = Object.fromEntries(await Promise.all(Object.entries(paths).map(async ([k, v]) => [k, await realpath(v)]))) as typeof paths;
 
+  let experienceDbPath: string;
+  let experienceDbMode: 'shared' | 'isolated' | 'custom';
+  if (options.experienceDb === undefined) {
+    experienceDbPath = join(runsRoot, 'experience.sqlite');
+    experienceDbMode = 'shared';
+  } else {
+    const rawExp = options.experienceDb.trim();
+    if (!rawExp) throw new Blocked('invalid experience database path');
+    if (rawExp === 'isolated') {
+      experienceDbPath = join(real.state, 'experience.sqlite');
+      experienceDbMode = 'isolated';
+    } else {
+      const resolvedExp = await resolveReal(rawExp);
+      if (forbiddenRoots.some(root => inside(resolvedExp, root)) || git(await nearest(resolvedExp), 'rev-parse', '--show-toplevel')) {
+        throw new Blocked('experience database path must be outside the repository and product/');
+      }
+      await mkdir(dirname(resolvedExp), { recursive: true });
+      experienceDbPath = resolvedExp;
+      experienceDbMode = 'custom';
+    }
+  }
+
   const secrets = [...loaded.secrets, rpc.token];
   const deployment = effectiveDeployment(profile.deployment);
   let callbackToken: string | undefined;
@@ -322,7 +347,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const scrub = (text: string) => secrets.reduce((acc, s) => (s ? acc.split(s).join('<redacted>') : acc), text);
   const progress = new ProgressLedger({ directory: runDir, runId, redactions: secrets, startedAt: t0 });
   await progress.initialize();
-  const experience = new ExperienceStore(join(runsRoot, 'experience.sqlite'),secrets);
+  const experience = new ExperienceStore(experienceDbPath,secrets);
   const controller = new AbortController();
   mark('start', { runId, deadlineMs });
   const engine = await startManagedOpenCode({ directory: real.opencode, config: config as never, environment: loaded.environment,
@@ -559,7 +584,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   await save(join(real.evidence, 'assets.json'), { productRevision, copies });
   await save(join(real.state, 'run.json'), { runId, status, rootResult, rootSessionId: rootId || null, sessions: [...sessionIds], rootContinuations,
     deadlineMs, agentOptions: merged.effective, opencodeVersion: engine.version, model: loaded.config.model, configSha256: sha256(JSON.stringify({ ...config, plugin: undefined })), productRevision,
-    learning:learningSummary,context,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
+    learning:learningSummary,context,experienceDbMode,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
     paths: real, timeline });
   return { code: status === 'completed' ? 0 : 1, status, runDir };
 }
@@ -635,6 +660,7 @@ export function parseLaunchArgs(argv: string[]): LaunchOptions {
   }
   return { profile: values.profile ?? DEFAULT_PROFILE, runsRoot: values['runs-root'], runId: values['run-id'], product: values.product,
     deadlineMs: values['deadline-ms'] ? Number(values['deadline-ms']) : undefined, toolImage: values['tool-image'], crateCache: values['crate-cache'], depCache: values['dep-cache'],
+    ...(values['experience-db'] !== undefined ? { experienceDb: values['experience-db'] } : {}),
     ...(values['dep-proxy'] ? { depProxy: values['dep-proxy'] } : {}),
     ...(values['dep-timeout-ms'] !== undefined ? { depTimeoutMs: Number(values['dep-timeout-ms']) } : {}),
     ...(allowFakeIpProxy !== undefined ? { allowFakeIpProxy } : {}),

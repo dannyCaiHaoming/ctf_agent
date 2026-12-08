@@ -65,6 +65,7 @@
 - 24 KB 上限：整檔納入、超限截斷並列出剩餘檔名；`references/` 缺失或空檔的 Skill 正常處理（空區塊或省略）。
 - `context.presented` 審計欄位 `{count, bytes, targeted, files, triggers}` 隨每次送達記錄。
 - 載入記錄、`prior_skills`、`method_index` 既有行為無回歸（`method_index` 行內容升級為帶使用時機）。
+- **MVP-1 送達生命週期與 `redirect` 後重設（已通過無模型確定性驗收）**：`takeSkillReferences` 改為純讀取 `committed ∪ pending`，組裝後先寫入 `skillReferencesPending`（經同 session 串行防並行重複組裝），僅於 `model.call` 准入且寫出 `delivery: 'model_request'` 後晉升至 `skillReferencesDelivered`，`model.call` 失敗／放棄則清出待確認項、`compacting` 同時清空待確認與已確認；`skillRefsHintState` 於 Coordinator `progress.note(route="redirect")` 後重設 `deliveredFiles` 僅累計 `seq > lastRedirectSeq` 的呈現紀錄。詳見[審計修復與可重現評估基線準備 §2.2.4](2026-12-07-design-v1-audit-fixes-and-eval-baseline.md#224-skill-references-送達生命週期修正與-redirect-後提示作用域對齊)。
 
 ## 6. 行為驗收（需另行授權 run）
 

@@ -6,7 +6,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { ControlDenied } from './control-service.js';
 
-const MAX_BODY_BYTES = 1024 * 1024;
+export const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 export type ControlHandler = (sessionID: string, operation: string, input: unknown, signal: AbortSignal) => Promise<unknown>;
 
@@ -45,7 +45,10 @@ export async function startControlRpc(handler: ControlHandler, options: { heartb
         let size = 0;
         for await (const chunk of request) {
           size += (chunk as Buffer).length;
-          if (size > MAX_BODY_BYTES) { response.writeHead(413).end('request too large'); return; }
+          if (size > MAX_BODY_BYTES) {
+            response.writeHead(413, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'denied: request too large' }));
+            return;
+          }
           chunks.push(Buffer.from(chunk));
         }
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;

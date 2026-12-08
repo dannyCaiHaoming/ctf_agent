@@ -9,6 +9,7 @@ import { request as httpsRequest } from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
 import { join } from 'node:path';
 import type { HttpResponseFacts } from './artifact-tools.js';
+import { previewTextOrHex } from './preview.js';
 
 export const HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
 export const MAX_REDIRECTS = 5;
@@ -21,10 +22,11 @@ export const MAX_SAVED_BODY = 4 * 1024 * 1024;
 export const MAX_HEADER_OUTPUT = 16 * 1024;
 export const DEFAULT_TIMEOUT_MS = 15000;
 export const MAX_TIMEOUT_MS = 60000;
-const PREVIEW_BYTES = 2048;
 const CLEANUP_GRACE_MS = 1000;
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const REFUSED_REQUEST_HEADERS = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-length', 'upgrade']);
+const REDIRECT_BODY_STRIP_HEADERS = new Set(['content-type']);
+const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization']);
 
 /** Thrown for any refusal; `code` is a fixed short reason, never request content. */
 export class HttpRefused extends Error { constructor(readonly code: string) { super(code); } }
@@ -62,34 +64,75 @@ export interface RedirectHop {
   stopped?: 'out_of_scope' | 'hop_limit';
 }
 
-/** Cookies per challenge, keyed by origin. The caller owns one jar per challenge and shares it between its sessions. */
-export class CookieJar {
-  private readonly byOrigin = new Map<string, Map<string, { value: string; path: string }>>();
+function defaultCookiePath(pathname: string): string {
+  if (!pathname || !pathname.startsWith('/')) return '/';
+  const lastSlash = pathname.lastIndexOf('/');
+  return lastSlash <= 0 ? '/' : pathname.slice(0, lastSlash);
+}
 
-  store(url: URL, setCookies: string[] | undefined): void {
+/** Cookies per challenge, keyed by origin and `(name, path)`. The caller owns one jar per challenge and shares it between its sessions. */
+export class CookieJar {
+  private readonly byOrigin = new Map<string, Map<string, { name: string; value: string; path: string; expiresAt?: number }>>();
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  store(url: URL, setCookies: string[] | undefined, nowMs = this.now()): void {
     for (const line of setCookies ?? []) {
       const [pair, ...attributes] = line.split(';');
       const eq = pair!.indexOf('=');
       if (eq <= 0) continue;
       const name = pair!.slice(0, eq).trim();
       const value = pair!.slice(eq + 1).trim();
-      const pathAttribute = attributes.map(a => a.trim()).find(a => a.toLowerCase().startsWith('path='));
-      const path = pathAttribute ? pathAttribute.slice('path='.length) || '/' : '/';
-      const cookies = this.byOrigin.get(url.origin) ?? new Map();
-      cookies.set(name, { value, path });
-      this.byOrigin.set(url.origin, cookies);
+      let path = defaultCookiePath(url.pathname);
+      let maxAgeSeconds: number | undefined;
+      let expiresParsed: number | undefined;
+      for (const rawAttr of attributes) {
+        const attr = rawAttr.trim();
+        const lower = attr.toLowerCase();
+        if (lower.startsWith('path=')) {
+          const val = attr.slice('path='.length).trim();
+          if (val.startsWith('/')) path = val;
+        } else if (lower.startsWith('max-age=')) {
+          const val = attr.slice('max-age='.length).trim();
+          if (/^-?\d+$/.test(val)) maxAgeSeconds = Number(val);
+        } else if (lower.startsWith('expires=')) {
+          const val = attr.slice('expires='.length).trim();
+          const parsed = Date.parse(val);
+          if (Number.isFinite(parsed)) expiresParsed = parsed;
+        }
+      }
+      const expiresAt = maxAgeSeconds !== undefined
+        ? (maxAgeSeconds <= 0 ? 0 : nowMs + maxAgeSeconds * 1000)
+        : expiresParsed;
+      const key = `${name}\0${path}`;
+      const cookies = this.byOrigin.get(url.origin);
+      if (expiresAt !== undefined && expiresAt <= nowMs) {
+        cookies?.delete(key);
+        continue;
+      }
+      const map = cookies ?? new Map<string, { name: string; value: string; path: string; expiresAt?: number }>();
+      map.set(key, { name, value, path, expiresAt });
+      this.byOrigin.set(url.origin, map);
     }
   }
 
-  /** `Cookie` header value for a request to `url`; same origin and path prefix only. */
-  header(url: URL): string {
+  /** `Cookie` header value for a request to `url`; unexpired, same origin, path-prefix matched, longest path first. */
+  header(url: URL, nowMs = this.now()): string {
     const cookies = this.byOrigin.get(url.origin);
     if (!cookies) return '';
     const pathname = url.pathname;
-    return [...cookies]
-      .filter(([, c]) => pathname === c.path || pathname.startsWith(c.path.endsWith('/') ? c.path : `${c.path}/`))
-      .map(([name, c]) => `${name}=${c.value}`)
-      .join('; ');
+    const matched: Array<{ name: string; value: string; path: string }> = [];
+    for (const [key, c] of cookies) {
+      if (c.expiresAt !== undefined && c.expiresAt <= nowMs) {
+        cookies.delete(key);
+        continue;
+      }
+      if (pathname === c.path || pathname.startsWith(c.path.endsWith('/') ? c.path : `${c.path}/`)) {
+        matched.push(c);
+      }
+    }
+    matched.sort((a, b) => b.path.length - a.path.length);
+    return matched.map(c => `${c.name}=${c.value}`).join('; ');
   }
 }
 
@@ -215,10 +258,12 @@ export function createHttpTools(options: HttpToolOptions) {
       const body = await resolveBody(args.body, args.body_base64, args.body_path, options.readBody);
       check();
       const followRedirects = parseFlag(args.follow_redirects);
+      const useCookies = args.use_cookies === undefined ? true : parseFlag(args.use_cookies);
       const chain: RedirectHop[] = [];
       let current = url;
       let currentMethod = method;
       let currentBody = body;
+      let currentHeaders: OutgoingHttpHeaders = { ...headers };
       const startedAt = Date.now();
       for (;;) {
         attempt = undefined;
@@ -235,8 +280,8 @@ export function createHttpTools(options: HttpToolOptions) {
         attempt = { address, port: Number(current.port) || (current.protocol === 'https:' ? 443 : 80), origin: current.origin };
         try {
           pending = send({
-            url: current, method: currentMethod, headers, body: currentBody, address, jar: options.jar,
-            allowInsecureTls: entry.allowInsecureTls,
+            url: current, method: currentMethod, headers: currentHeaders, body: currentBody, address, jar: options.jar,
+            useCookies, allowInsecureTls: entry.allowInsecureTls,
             onRequest: req => {
               started = true;
               requests.set(req, new Promise<void>(done => req.once('close', done)));
@@ -252,7 +297,7 @@ export function createHttpTools(options: HttpToolOptions) {
         attempt = undefined;
         operation.onHop?.('responded', undefined, respondedAttempt.origin);
         check();
-        options.jar.store(current, response.headers['set-cookie']);
+        if (useCookies) options.jar.store(current, response.headers['set-cookie']);
         chain.push({ origin: current.origin, path: current.pathname, status: response.statusCode });
 
         const location = response.headers.location;
@@ -275,9 +320,14 @@ export function createHttpTools(options: HttpToolOptions) {
           operation.capture?.(Buffer.from(response.body), !response.bodyTruncated, responseFacts(response, current, currentMethod));
           return result;
         }
-        if (response.statusCode === 303 || (currentMethod === 'POST' && (response.statusCode === 301 || response.statusCode === 302))) {
+        if ((response.statusCode === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD') ||
+          (currentMethod === 'POST' && (response.statusCode === 301 || response.statusCode === 302))) {
           currentMethod = 'GET';
           currentBody = undefined;
+          currentHeaders = stripHeaders(currentHeaders, REDIRECT_BODY_STRIP_HEADERS);
+        }
+        if (next.origin !== current.origin) {
+          currentHeaders = stripHeaders(currentHeaders, CROSS_ORIGIN_SENSITIVE_HEADERS);
         }
         current = next;
       }
@@ -412,6 +462,14 @@ function findHeader(headers: OutgoingHttpHeaders, lowerName: string): string | u
   return undefined;
 }
 
+function stripHeaders(headers: OutgoingHttpHeaders, lowerNames: ReadonlySet<string>): OutgoingHttpHeaders {
+  const out: OutgoingHttpHeaders = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (!lowerNames.has(name.toLowerCase())) out[name] = value;
+  }
+  return out;
+}
+
 function hasHeader(headers: OutgoingHttpHeaders, lowerName: string): boolean {
   return Object.keys(headers).some(name => name.toLowerCase() === lowerName);
 }
@@ -485,6 +543,7 @@ interface SendInput {
   body: Buffer | undefined;
   address: string;
   jar: CookieJar;
+  useCookies: boolean;
   allowInsecureTls: boolean;
   onRequest: (req: ClientRequest) => void;
 }
@@ -500,7 +559,7 @@ function pinnedLookup(address: string): LookupFunction {
 function send(input: SendInput): Promise<Sent> {
   const { url, address } = input;
   const headers: OutgoingHttpHeaders = { ...input.headers };
-  const cookie = input.jar.header(url);
+  const cookie = input.useCookies ? input.jar.header(url) : '';
   if (cookie && !hasHeader(headers, 'cookie')) headers.cookie = cookie;
   if (input.body) headers['content-length'] = String(input.body.length);
   const secure = url.protocol === 'https:';
@@ -557,11 +616,6 @@ function serializeHeaders(headers: IncomingHttpHeaders): { headers: Record<strin
   return { headers: out, truncated: false };
 }
 
-/** UTF-8 text of the first 2 KiB when the body is valid UTF-8 text; otherwise the first 8 bytes in hex. */
 function preview(body: Buffer): string {
-  try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(body);
-    if (!text.includes('\0')) return new TextDecoder().decode(body.subarray(0, PREVIEW_BYTES));
-  } catch { /* binary */ }
-  return body.subarray(0, 8).toString('hex') || 'empty';
+  return previewTextOrHex(body, { empty: '' });
 }
