@@ -16,10 +16,10 @@ export interface CTFPluginOptions {
 
 export const pluginId = 'ctf-agent-host-foundation';
 
-type DecisionFacts = { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean };
+type DecisionFacts = { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; closuresSinceReview?: number; unreviewedRefutations?: number };
 const duration = (ms: number) => { const t = Math.floor(Math.max(0, ms) / 1000), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60; return h ? `${h}h${String(m).padStart(2, '0')}m${String(sec).padStart(2, '0')}s` : `${m}m${String(sec).padStart(2, '0')}s`; };
 /** Numbers only; the host supplies the facts and no suggested action is rendered. */
-const decisionLine = (f?: DecisionFacts) => f ? `\ndecision facts: remaining=${duration(f.remainingMs)}, turn=${duration(f.turnMs)}, dispatches=${Object.entries(f.dispatches).map(([role, n]) => `${role}×${n}`).join(', ') || 'none'}, packaged=${f.packaged ? 'yes' : 'no'}` : '';
+const decisionLine = (f?: DecisionFacts) => f ? `\ndecision facts: remaining=${duration(f.remainingMs)}, turn=${duration(f.turnMs)}, dispatches=${Object.entries(f.dispatches).map(([role, n]) => `${role}×${n}`).join(', ') || 'none'}, packaged=${f.packaged ? 'yes' : 'no'}${typeof f.remainingJobs === 'number' ? `, jobs_left=${f.remainingJobs}` : ''}${typeof f.closuresSinceReview === 'number' && f.closuresSinceReview > 0 ? `, closures_since_review=${f.closuresSinceReview}` : ''}${typeof f.unreviewedRefutations === 'number' && f.unreviewedRefutations > 0 ? `, unreviewed_refutations=${f.unreviewedRefutations}` : ''}` : '';
 const withoutDecisionFacts = <T extends { decisionFacts?: unknown }>(d: T) => { const { decisionFacts: _omit, ...rest } = d; return rest; };
 
 const packageEntry={path:tool.schema.string(),purpose:tool.schema.enum(['script','input','evidence'])};

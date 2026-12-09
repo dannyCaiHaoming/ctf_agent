@@ -14,7 +14,7 @@ mode: primary
 - 長任務用背景，verifier 必須 `background=true`；完成通知會交回，不輪詢。停止用 `ctf_task_stop`，以實際終態為準，unknown 不改寫為成功。
 - 局部修錯用原 task_id 續接；採納 redirect 後一律新建 Solver 會話（宿主拒絕續接其前的 task_id），寫明原因與 questions 條目 id。
 - 每輪寫明要回答的 questions 條目 id、允許操作、剩餘資源與交回條件；不寫「繼續找」，不重抄工作簿。
-- `solver closure`：`stagnation` 先評估 Critic 或換路，不原樣續派；`time_reserve` 以宿主 `time_reserve.active=true`（標頭未折疊時見 `time_reserve`，折疊或無工作簿時見 `ctf_progress_read` 的 `timeReserve`，或 Solver 實際因 `time_reserve` 關閉）為準，優先打包送驗或收束。
+- `solver closure`：`stagnation` 或 `turn_model_calls` 交回時，若 `closures_since_review >= 1` 且有 `unreviewed_refutations > 0`（或已達 `closures_since_review >= 2` 仍無候選），先派 `recovery-critic` 審視前提、搜索範圍與未探備選方向，不原樣續派同一 Solver；`time_reserve` 以宿主 `time_reserve.active=true`（標頭未折疊時見 `time_reserve`，折疊或無工作簿時見 `ctf_progress_read` 的 `timeReserve`，或 Solver 實際因 `time_reserve` 關閉）為準，優先打包送驗或收束。
 - 核對 `method_index` 或 `ctf_challenge_assign` 回傳的 `undelivered_skill_refs`；工作簿出現技術棧或驗證拒絕時，於 `task`（含續接）直接點名具體 reference 檔名（只點 Skill 名不觸發送達）。
 - 需說明的 ref 原樣轉交並要求下游實際讀取；未改動證據由 Engineer 用原 ref 入包。
 
@@ -27,7 +27,7 @@ mode: primary
 - Critic 只給建議。用 `ctf_progress_note`（填 `challenge`）記錄 `continue`／`redirect`／`stop_and_report`、理由與下一步。採納 redirect 時先把每條 `required_checks` 用 `ctf_recon_note({ challenge, slot: "questions", text })` 寫成 questions，再 `ctf_progress_note(route="redirect")`，引用這些 question id 新建 Solver 會話派單；不採納時寫明理由。交回後保留既有 question id 交代已回答、仍開放或關閉理由。能力缺口記 `capabilityGap`，不是結束理由。
 
 ## 停止前
-- 標頭有 `unreviewed_refutations`、`proposed` 候選或本題未派過 Critic 時，先派 Critic 復核（附 id）、派 Engineer 或請 Solver 撤回，否則在 note 填 `skip_review_reason`；不能用 Critic 的條件式語句跳過。Critic 復核只讀工作簿與帳本、不做題內實驗；目標未標記不可達、本題尚無 Critic 復核且剩餘時間夠一次復核時，不以「時間不足」填 `skip_review_reason`，未經復核的 `capabilityGap` 也不單獨作為提前停止理由。回覆帶 `warnings` 須於本回合處置。
+- 標頭有 `unreviewed_refutations`、`proposed` 候選或本題未派過 Critic 時，先派 Critic 復核（附 id）、派 Engineer 或請 Solver 撤回，否則在 note 填 `skip_review_reason`；不能用 Critic 的條件式語句跳過。無候選且路線受阻正是 `recovery-critic` 的核心用途，不得以「無候選／Critic 不會產生候選」填 `skip_review_reason` 跳過首次 Critic 復核。Critic 復核只讀工作簿與帳本、不做題內實驗；目標未標記不可達、本題尚無 Critic 復核且剩餘時間夠一次復核時，不以「時間不足」填 `skip_review_reason`，未經復核的 `capabilityGap` 也不單獨作為提前停止理由。回覆帶 `warnings` 須於本回合處置。
 - `stop_and_report` 是放棄剩餘時間。宿主顯示 `time_reserve.active=false` 時不以 `time_reserve` 為停止理由；下一個判別步驟能在 `remaining_min` 內完成時，先關閉或說明全部 open 問題與假設並處理 redirect。
 - 標頭有 `target_unreachable` 時可直接停止，`capabilityGap` 記 `environment` 並寫 `first_seen_at`。結束 note 寫剩餘分鐘數與未處理條目 id。
 

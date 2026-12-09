@@ -331,11 +331,36 @@ export class ControlService {
   private readonly fileSources = new Map<string,{sha256:string;source:ArtifactSource}>();
   private readonly outputSources = new Map<string, {source: ArtifactSource; bytes?: Buffer; complete?: boolean}>();
   /** Display-only numbers at a hand-back boundary, all from existing host records; carries no advice. */
-  private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean } {
+  private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; closuresSinceReview?: number; unreviewedRefutations?: number } {
     const now = Date.now(), dispatches: Record<string, number> = {};
     for (const x of this.executions.values()) if (x.run === e.run && x.challengeId === e.challengeId) dispatches[x.role] = (dispatches[x.role] ?? 0) + 1;
+    let closuresSinceReview = 0;
+    let unreviewedRefutations = 0;
+    if (e.challengeId !== undefined) {
+      // r35: mirror progress-ledger.ts closuresSinceReview (non-time_reserve closures since latest applicable Critic note or proposed candidate).
+      for (const a of this.audit) {
+        if (!a.allow) continue;
+        const d = (a.detail && typeof a.detail === 'object' ? a.detail : null) as Record<string, unknown> | null;
+        if (a.op === 'progress.note' && a.role === 'recovery-critic') {
+          const noteCh = typeof d?.challenge === 'string' && d.challenge.trim() ? d.challenge.trim() : undefined;
+          if (noteCh === undefined || noteCh === e.challengeId) closuresSinceReview = 0;
+        } else if (a.op === 'workbook.entry' && d?.challenge === e.challengeId && d.slot === 'candidate' && (d.status === undefined || d.status === 'proposed')) {
+          closuresSinceReview = 0;
+        } else if (a.op === 'solver.closure' && d?.challengeId === e.challengeId && d.trigger !== 'time_reserve') {
+          closuresSinceReview++;
+        }
+      }
+      if (this.options.experienceStore && this.contextSettings().workbook) {
+        unreviewedRefutations = this.auditProvenance(e.run, e.challengeId, this.options.experienceStore.allRecords(e.run, e.challengeId)).unreviewedRefutations.length;
+      }
+    }
     return { remainingMs: Math.max(0, this.options.expiresAt - now), turnMs: Math.max(0, now - (e.dispatchedAt ?? now)), dispatches,
-      packaged: e.challengeId !== undefined && this.publicationSnapshot().some(p => p.source.run === e.run && p.source.challenge === e.challengeId && p.source.kind === 'package') };
+      packaged: e.challengeId !== undefined && this.publicationSnapshot().some(p => p.source.run === e.run && p.source.challenge === e.challengeId && p.source.kind === 'package'),
+      // r34: run-wide job.run quota, only when a job limit is configured.
+      ...(this.options.budget.maxToolJobs !== undefined ? { remainingJobs: Math.max(0, this.options.budget.maxToolJobs - this.admittedJobs) } : {}),
+      // r35: hand-back Critic-review signals, omitted when 0 so clean/no-workbook shapes are unchanged.
+      ...(closuresSinceReview > 0 ? { closuresSinceReview } : {}),
+      ...(unreviewedRefutations > 0 ? { unreviewedRefutations } : {}) };
   }
   publicationSnapshot() { return this.publications.snapshot(); }
   private source(binding: Binding, kind: ArtifactSource['kind'], resource: string, execution?: string): ArtifactSource {
@@ -928,7 +953,9 @@ export class ControlService {
         remaining_min:Math.floor(Math.max(0,this.options.expiresAt-now)/60000),
         turn_elapsed_min:turn?.dispatchedAt===undefined?null:Math.floor(Math.max(0,now-turn.dispatchedAt)/60000),
         turn_model_calls:turn?(turn.modelCalls??0):null,
-        recon:binding.role==='recon'&&this.options.budget.reconMaxModelCalls!==undefined?{admitted_turns:quota?.admittedTurns??0,max_turns:this.options.budget.reconMaxModelCalls,closure_reserve:this.options.budget.reconClosureReserve??null}:null},
+        recon:binding.role==='recon'&&this.options.budget.reconMaxModelCalls!==undefined?{admitted_turns:quota?.admittedTurns??0,max_turns:this.options.budget.reconMaxModelCalls,closure_reserve:this.options.budget.reconClosureReserve??null}:null,
+        // r34: run-wide job.run quota, only when a job limit is configured; omitted otherwise so the unlimited shape is unchanged.
+        ...(this.options.budget.maxToolJobs!==undefined?{admitted_jobs:this.admittedJobs,max_tool_jobs:this.options.budget.maxToolJobs,remaining_jobs:Math.max(0,this.options.budget.maxToolJobs-this.admittedJobs)}:{})},
       // M5: only when a solver trigger is configured; otherwise the solver keeps the pre-existing closure shape.
       closure:binding.role==='domain-solver'&&this.solverClosureConfigured()?{state:solver?.state??'exploration',reason:solver?.reason??null,stop:null,run_stop:this.stopReason??null}:
         {state:binding.role==='recon'?quota?.state??'exploration':null,stop:execution?.reconStop?.reason??null,run_stop:this.stopReason??null},
@@ -2023,8 +2050,19 @@ export class ControlService {
         return [c.id, { active: tr.active, mode: tr.mode, effectiveReserveMs: tr.effectiveReserveMs, fullReserveMs: tr.fullReserveMs,
           ...(tr.noCandidateReserveMs !== undefined ? { noCandidateReserveMs: tr.noCandidateReserveMs } : {}), remainingMs: tr.remainingMs, remainingBeforeReserveMs: tr.remainingBeforeReserveMs }];
       }));
-      return {...progressDigest(this.audit, { runId: this.options.runId ?? 'run', redactions: this.options.redactions, limit: typeof args.limit === 'number' ? args.limit : undefined,
-        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null}},callback:this.callbacks.availability(),...(timeReserve?{timeReserve}:{})};
+      const maxJobs = this.options.budget.maxToolJobs;
+      const jobBudget = maxJobs === undefined ? {} : { admittedJobs: this.admittedJobs, maxToolJobs: maxJobs, remainingJobs: Math.max(0, maxJobs - this.admittedJobs) };
+      const reply = {...progressDigest(this.audit, { runId: this.options.runId ?? 'run', redactions: this.options.redactions, limit: typeof args.limit === 'number' ? args.limit : undefined,
+        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),...(timeReserve?{timeReserve}:{})};
+      // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
+      // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
+      const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
+      if (!hints.length) return reply;
+      return { execute: async () => {
+        const undeliveredSkillRefs: Record<string, string[]> = {};
+        for (const [id, delivered] of hints) { const refs = (await this.undeliveredSkillRefs(delivered)).undelivered_skill_refs; if (refs?.length) undeliveredSkillRefs[id] = refs; }
+        return Object.keys(undeliveredSkillRefs).length ? { ...reply, undeliveredSkillRefs } : reply;
+      } };
     }
     if (name === 'progress.note') {
       this.checkProgress(binding, name);
