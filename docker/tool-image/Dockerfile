@@ -18,15 +18,17 @@ RUN apt-get update && $APT build-essential golang-go && rm -rf /var/lib/apt/list
 # Rust: the official stable toolchain pinned by version and the SHA-256 from the official channel manifest.
 # Ubuntu's rustc 1.75 cannot read lockfile version 4. Third-party crates come only from the launcher's
 # prefetch of a challenge Cargo.lock, mounted at /opt/ctf-crates (design §7).
+# RUST_ARCH follows the build platform (x86_64 host builds; keep the base digest multi-arch).
 ARG RUST_VERSION=1.100.0
 ARG RUST_DATE=2026-11-12
-ARG RUST_SHA256=a21f6a21818df07c1e2e7addb570af5444b3fa9dd61e3a207f4fb1c5a5e665c9
+ARG RUST_ARCH=x86_64-unknown-linux-gnu
+ARG RUST_SHA256=98ee6bec240e1cfe944f17e7092412dc5ef6e008484bb668c6936d35a7d15acd
 RUN curl -fsSL --retry 5 -o /tmp/rust.tar.xz \
-      "https://static.rust-lang.org/dist/${RUST_DATE}/rust-${RUST_VERSION}-aarch64-unknown-linux-gnu.tar.xz" \
+      "https://static.rust-lang.org/dist/${RUST_DATE}/rust-${RUST_VERSION}-${RUST_ARCH}.tar.xz" \
     && echo "${RUST_SHA256}  /tmp/rust.tar.xz" | sha256sum -c - \
     && mkdir /tmp/rust && tar -xJf /tmp/rust.tar.xz -C /tmp/rust --strip-components=1 \
     && /tmp/rust/install.sh --prefix=/usr/local --disable-ldconfig \
-         --components=rustc,cargo,rust-std-aarch64-unknown-linux-gnu \
+         --components=rustc,cargo,rust-std-${RUST_ARCH} \
     && rm -rf /tmp/rust /tmp/rust.tar.xz && rustc --version && cargo --version
 
 # Web parsing and Crypto mathematics.
@@ -57,8 +59,8 @@ RUN apt-get update && $APT -o Acquire::Retries=5 \
       php-cli php-mbstring php-xml php-sqlite3 php-zip \
       npm git sqlite3 ripgrep \
     && rm -rf /var/lib/apt/lists/* \
-    && update-alternatives --set java /usr/lib/jvm/java-21-openjdk-arm64/bin/java \
-    && update-alternatives --set javac /usr/lib/jvm/java-21-openjdk-arm64/bin/javac \
+    && update-alternatives --set java /usr/lib/jvm/java-21-openjdk-amd64/bin/java \
+    && update-alternatives --set javac /usr/lib/jvm/java-21-openjdk-amd64/bin/javac \
     && java -version && javac -version
 
 # Pure-JVM Java decompilers (cfr, jadx), pinned by SHA-256.

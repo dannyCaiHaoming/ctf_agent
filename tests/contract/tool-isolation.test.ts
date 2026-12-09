@@ -34,8 +34,8 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 describe('A2: tool container hard limits', () => {
   it('applies default memory/swap, cpu and pids caps and accepts overrides', () => {
     expect(DEFAULT_CONTAINER_LIMITS).toEqual({ memory: '2g', cpus: '2', pidsLimit: 256 });
-    expect(containerLimitArgs()).toEqual(['--memory', '2g', '--memory-swap', '2g', '--cpus', '2', '--pids-limit', '256']);
-    expect(containerLimitArgs({ memory: '4g', cpus: '1.5', pidsLimit: 512 })).toEqual(['--memory', '4g', '--memory-swap', '4g', '--cpus', '1.5', '--pids-limit', '512']);
+    expect(containerLimitArgs()).toEqual(['--memory', '2g', '--memory-swap', '2g', '--cpus', '2', '--pids-limit', '256', '--ulimit', 'nofile=65536:65536']);
+    expect(containerLimitArgs({ memory: '4g', cpus: '1.5', pidsLimit: 512 })).toEqual(['--memory', '4g', '--memory-swap', '4g', '--cpus', '1.5', '--pids-limit', '512', '--ulimit', 'nofile=65536:65536']);
   });
 
   it('rejects malformed or unbounded limits', () => {

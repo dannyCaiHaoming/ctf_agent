@@ -89,7 +89,9 @@ export function containerLimitArgs(overrides: Partial<ContainerLimits> = {}): st
   if (!/^[1-9]\d{0,5}[kmg]$/i.test(limits.memory)) throw new Error('invalid tool container memory limit');
   if (!/^(?:\d{1,3})(?:\.\d{1,2})?$/.test(limits.cpus) || Number(limits.cpus) <= 0) throw new Error('invalid tool container cpu limit');
   if (!Number.isInteger(limits.pidsLimit) || limits.pidsLimit < 16 || limits.pidsLimit > 65536) throw new Error('invalid tool container pids limit');
-  return ['--memory', limits.memory, '--memory-swap', limits.memory, '--cpus', limits.cpus, '--pids-limit', String(limits.pidsLimit)];
+  // A sane RLIMIT_NOFILE: hosts whose Docker daemon inherits an "unlimited" nofile make glibc/JVM processes abort with
+  // "unable to allocate file descriptor table - out of memory" before they can even start.
+  return ['--memory', limits.memory, '--memory-swap', limits.memory, '--cpus', limits.cpus, '--pids-limit', String(limits.pidsLimit), '--ulimit', 'nofile=65536:65536'];
 }
 
 /**
