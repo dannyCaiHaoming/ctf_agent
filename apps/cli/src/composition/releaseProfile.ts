@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { dirname, resolve } from 'node:path';
 
 export interface ContextSettings {
@@ -212,8 +213,85 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (profile.deployment !== undefined) assertDeploymentSettings(profile.deployment);
 }
 
-/** True for wildcard bind addresses (all interfaces). */
-export const isWildcardBind = (host: string) => ['0.0.0.0', '::', '::0'].includes(host.trim().replace(/^\[|\]$/g, ''));
+/** How a configured callback advertise host is classified: wildcard, loopback, or any other address/name. */
+export type CallbackAdvertiseScope = 'loopback' | 'wildcard' | 'address';
+
+/** Trimmed, bracket-stripped, lower-cased host text. */
+function normalizeHostText(host: string): string {
+  return host.trim().replace(/^\[|\]$/g, '').trim().toLowerCase();
+}
+
+/** Parses dotted IPv4 text into four octets; null when not a valid IPv4 literal. */
+function parseIPv4(text: string): [number, number, number, number] | null {
+  if (isIP(text) !== 4) return null;
+  const parts = text.split('.').map(Number);
+  return parts.length === 4 ? [parts[0]!, parts[1]!, parts[2]!, parts[3]!] : null;
+}
+
+/**
+ * Expands IPv6 text (any compression, embedded IPv4 tail, optional zone) into eight 16-bit hextets;
+ * null when the text is not a valid IPv6 literal.
+ */
+export function expandIPv6(host: string): number[] | null {
+  const text = normalizeHostText(host).replace(/%.*$/, '');
+  if (isIP(text) !== 6) return null;
+  let body = text;
+  let tail: number[] = [];
+  const lastColon = body.lastIndexOf(':');
+  const last = body.slice(lastColon + 1);
+  if (last.includes('.')) {
+    const v4 = parseIPv4(last);
+    if (!v4) return null;
+    tail = [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
+    body = body.slice(0, lastColon + 1);
+    if (body.endsWith(':') && !body.endsWith('::')) body = body.slice(0, -1);
+  }
+  const toHextets = (part: string) => (part ? part.split(':').filter(x => x !== '').map(x => parseInt(x, 16)) : []);
+  let hextets: number[];
+  const gap = body.indexOf('::');
+  if (gap >= 0) {
+    const head = toHextets(body.slice(0, gap));
+    const rest = toHextets(body.slice(gap + 2));
+    const fill = 8 - head.length - rest.length - tail.length;
+    if (fill < 0) return null;
+    hextets = [...head, ...new Array<number>(fill).fill(0), ...rest, ...tail];
+  } else {
+    hextets = [...toHextets(body), ...tail];
+  }
+  if (hextets.length !== 8 || hextets.some(h => !Number.isInteger(h) || h < 0 || h > 0xffff)) return null;
+  return hextets;
+}
+
+/** True for wildcard bind addresses (all interfaces): `0.0.0.0` and every IPv6 spelling of the all-zero address. */
+export function isWildcardBind(host: string): boolean {
+  const text = normalizeHostText(host);
+  if (text === '0.0.0.0') return true;
+  const v6 = expandIPv6(text);
+  return v6 !== null && v6.every(h => h === 0);
+}
+
+/**
+ * True for loopback hosts: `localhost` and `*.localhost` (case-insensitive, optional trailing dot), IPv4 `127.0.0.0/8`,
+ * every IPv6 spelling of `::1`, and IPv4-mapped loopback `::ffff:127.0.0.0/104`.
+ */
+export function isLoopbackHost(host: string): boolean {
+  const text = normalizeHostText(host);
+  const name = text.replace(/\.$/, '');
+  if (name === 'localhost' || name.endsWith('.localhost')) return true;
+  const v4 = parseIPv4(text);
+  if (v4) return v4[0] === 127;
+  const v6 = expandIPv6(text);
+  if (!v6) return false;
+  if (v6.slice(0, 7).every(h => h === 0) && v6[7] === 1) return true;
+  return v6.slice(0, 5).every(h => h === 0) && v6[5] === 0xffff && (v6[6]! >> 8) === 127;
+}
+
+/** Classifies a configured advertise host: wildcard first, then loopback, otherwise a concrete address or name. */
+export function classifyAdvertiseScope(host: string): CallbackAdvertiseScope {
+  if (isWildcardBind(host)) return 'wildcard';
+  if (isLoopbackHost(host)) return 'loopback';
+  return 'address';
+}
 
 function assertDeploymentSettings(raw: unknown): void {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid deployment');

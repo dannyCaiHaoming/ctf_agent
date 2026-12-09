@@ -6,7 +6,9 @@ import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { createServer as createNetServer, isIP, type AddressInfo, type Server as NetServer, type Socket } from 'node:net';
 import { join } from 'node:path';
-import { isBlockedPublicOastHost, isWildcardBind, type CallbackDeploymentConfig } from '../../cli/src/composition/releaseProfile.js';
+import { classifyAdvertiseScope, isBlockedPublicOastHost, isLoopbackHost, isWildcardBind, type CallbackAdvertiseScope, type CallbackDeploymentConfig } from '../../cli/src/composition/releaseProfile.js';
+
+export { classifyAdvertiseScope, isLoopbackHost, type CallbackAdvertiseScope };
 import { previewTextOrHex } from './preview.js';
 
 /** Active (open, or not yet confirmed closed by the backend) channels; a channel frees its slot only after the backend confirms close. */
@@ -55,7 +57,12 @@ export interface CallbackAvailability {
   status: 'unconfigured' | 'prohibited' | 'available';
   returnPath: 'verified' | 'unknown' | 'not_applicable';
   backend: 'local-listener' | 'remote-http-oast' | null;
+  /** Host classification of the configured advertise host; present only for an available local listener. */
+  advertiseScope?: CallbackAdvertiseScope;
 }
+
+/** Fixed warning code: a local-docker run advertises a loopback callback host that challenge containers cannot reach. */
+export const CALLBACK_ADVERTISE_LOOPBACK_WARNING = 'callback_advertise_loopback';
 
 export type CallbackCloseReason = 'peer_end' | 'timeout' | 'error' | 'size_limit' | 'unknown';
 
@@ -237,7 +244,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     this.configuredHttpPort = options.httpPort ?? 0;
     this.configuredTcpPort = options.tcpPort ?? 0;
     const rawAdvertise = options.advertiseHost ?? this.bindHost;
-    this.advertiseHost = ['0.0.0.0', '::', '::0'].includes(rawAdvertise) ? '127.0.0.1' : rawAdvertise;
+    this.advertiseHost = isWildcardBind(rawAdvertise) ? '127.0.0.1' : rawAdvertise;
     this.listenGate = options.listenGate;
   }
 
@@ -855,6 +862,10 @@ export interface CallbackSnapshot {
   bindHost: string | null;
   /** True when the local listener binds every interface (0.0.0.0 / ::). */
   wildcardBind: boolean;
+  /** Advertise host classification; present only for an available local listener. */
+  advertiseScope?: CallbackAdvertiseScope;
+  /** Fixed host warning codes (e.g. `callback_advertise_loopback`); `[]` when none. */
+  warnings: string[];
   limits: { active: Record<CallbackQuotaScope, number>; total: Record<CallbackQuotaScope, number> };
   /** Static HTTP responses enabled for this run (profile opt-in, explicit local-docker, local listener). */
   httpStatic: boolean;
@@ -941,6 +952,8 @@ export class CallbackManager {
   private readonly reservations = new Set<Reservation>();
   /** Explicit deployment mode only; a missing mode is never assumed to be local-docker. */
   private readonly deploymentMode?: 'local-docker' | 'remote-competition';
+  /** Effective deployment mode (defaults applied); used only for warnings, never for opt-in gates. */
+  private readonly effectiveDeploymentMode?: 'local-docker' | 'remote-competition';
   private readonly allowHttpStatic: boolean;
   private readonly activeLimits: Readonly<Record<CallbackQuotaScope, number>>;
   private readonly inFlightCreates = new Set<Promise<void>>();
@@ -954,6 +967,8 @@ export class CallbackManager {
     backend?: CallbackBackend;
     /** Raw `deployment.mode` from the profile, before defaults; static HTTP responses need it to be `local-docker`. */
     deploymentMode?: 'local-docker' | 'remote-competition';
+    /** Effective deployment mode after defaults; drives warnings only. Absent takes `deploymentMode`. */
+    effectiveDeploymentMode?: 'local-docker' | 'remote-competition';
     /** Profile opt-in `budget.allowCallbackHttpStatic`; default false. */
     allowHttpStatic?: boolean;
     /** Profile `budget.callbackMaxActivePerSession`, integer 1..6; default 4. */
@@ -965,6 +980,7 @@ export class CallbackManager {
     }
     this.activeLimits = Object.freeze({ ...ACTIVE_LIMITS, session });
     this.deploymentMode = options.deploymentMode;
+    this.effectiveDeploymentMode = options.effectiveDeploymentMode ?? options.deploymentMode;
     this.allowHttpStatic = options.allowHttpStatic === true;
     this.config = options.config ?? { policy: 'disabled' };
     this.sortedRedactions = [...new Set([...(options.redactions ?? []), ...(options.token ? [options.token] : [])])]
@@ -1008,11 +1024,23 @@ export class CallbackManager {
     if (this.config.policy === 'prohibited') {
       return { status: 'prohibited', returnPath: 'not_applicable', backend: null };
     }
+    const backend = this.config.backend ?? null;
     return {
       status: 'available',
       returnPath: this.config.returnPath ?? 'unknown',
-      backend: this.config.backend ?? null
+      backend,
+      ...(backend === 'local-listener'
+        ? { advertiseScope: classifyAdvertiseScope(this.config.advertiseHost ?? this.config.bindHost ?? '127.0.0.1') }
+        : {})
     };
+  }
+
+  /** Fixed host warning codes for this configuration; `[]` when none. */
+  warnings(): string[] {
+    const avail = this.availability();
+    return this.effectiveDeploymentMode === 'local-docker' && avail.advertiseScope === 'loopback'
+      ? [CALLBACK_ADVERTISE_LOOPBACK_WARNING]
+      : [];
   }
 
   /** Active and cumulative counts per scope for this binding, including in-flight reservations. */
@@ -1350,6 +1378,8 @@ export class CallbackManager {
       backend: avail.backend,
       bindHost,
       wildcardBind: bindHost !== null && isWildcardBind(bindHost),
+      ...(avail.advertiseScope !== undefined ? { advertiseScope: avail.advertiseScope } : {}),
+      warnings: this.warnings(),
       limits: this.limits(),
       httpStatic: this.httpStaticEnabled(),
       cleanupUnknown: this.cleanupUnknown,

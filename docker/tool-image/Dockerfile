@@ -1,7 +1,7 @@
 # Solver tool image (candidate). Design: docs/superpowers/specs/2026-11-21-design-v1-tool-image-and-architecture.md
 # One RUN per capability layer so `docker history` shows each layer's size.
-# Ubuntu ports (arm64) does not apply apt snapshots, so versions are pinned by the base digest plus the
-# installed-package manifest written to /opt/ctf-tools/packages.txt, not by a package snapshot.
+# Only x86_64 builds are supported. Versions are pinned by the base digest plus the installed-package
+# manifest written to /opt/ctf-tools/packages.txt, not by an apt package snapshot.
 FROM ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289
 
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
@@ -18,7 +18,7 @@ RUN apt-get update && $APT build-essential golang-go && rm -rf /var/lib/apt/list
 # Rust: the official stable toolchain pinned by version and the SHA-256 from the official channel manifest.
 # Ubuntu's rustc 1.75 cannot read lockfile version 4. Third-party crates come only from the launcher's
 # prefetch of a challenge Cargo.lock, mounted at /opt/ctf-crates (design §7).
-# RUST_ARCH follows the build platform (x86_64 host builds; keep the base digest multi-arch).
+# Only x86_64 builds are supported: RUST_ARCH and RUST_SHA256 name the x86_64 toolchain.
 ARG RUST_VERSION=1.100.0
 ARG RUST_DATE=2026-11-12
 ARG RUST_ARCH=x86_64-unknown-linux-gnu

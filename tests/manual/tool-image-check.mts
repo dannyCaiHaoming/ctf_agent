@@ -2,7 +2,9 @@
 // questions Q1-Q4. Every check goes through JobManager.run with per-session tool containers (no network, non-root).
 // Only self-written harmless samples are used. Output: JSON with booleans, counts and timings, no tool output text.
 //
-// Usage: npx tsx tests/manual/tool-image-check.mts <image> <out-dir outside the repo>
+// Usage: npx tsx tests/manual/tool-image-check.mts <image> <out-dir outside the repo> [--include-emulated-service]
+// The cross-architecture busybox service (linux/arm64 on a non-arm64 host) runs only with --include-emulated-service and
+// working binfmt; otherwise it is recorded as skipped. Any failed check sets a non-zero exit code.
 import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -12,8 +14,13 @@ import { JobManager, ToolContainers, TOOL_INVENTORY_PATH, type JobBinding } from
 import { inspectToolImage } from '../../apps/launcher/src/launch.ts';
 
 const run = promisify(execFile);
-const [image, outArg] = process.argv.slice(2);
-if (!image || !outArg) throw new Error('usage: tool-image-check.mts <image> <out-dir>');
+const cliArgs = process.argv.slice(2);
+const includeEmulatedService = cliArgs.includes('--include-emulated-service');
+const [imageArg, outArg] = cliArgs.filter(a => !a.startsWith('--'));
+if (!imageArg || !outArg || cliArgs.some(a => a.startsWith('--') && a !== '--include-emulated-service')) {
+  throw new Error('usage: tool-image-check.mts <image> <out-dir> [--include-emulated-service]');
+}
+const image: string = imageArg;
 const out = resolve(outArg);
 if (out.startsWith(resolve('.'))) throw new Error('out-dir must be outside the repository');
 mkdirSync(out, { recursive: true });
@@ -21,7 +28,7 @@ const root = mkdtempSync(join(out, 'run-'));
 import { TOOL_IMAGE_PATH as IMAGE_PATH } from '../../apps/launcher/src/job-tools.ts';
 const tag = `ctfchk${Date.now().toString(36)}`;
 const uid = process.getuid!(), gid = process.getgid!();
-const results: Record<string, unknown> = { image };
+const results: Record<string, unknown> = { image, hostPlatform: { platform: process.platform, arch: process.arch } };
 const checks: Record<string, boolean> = {};
 const ms = (t: number) => Math.round(performance.now() - t);
 const docker = async (...args: string[]) => (await run('docker', args, { maxBuffer: 64 << 20 })).stdout.trim();
@@ -68,6 +75,11 @@ async function job(b: JobBinding, argv: string[], timeout_ms = 120000, m: JobMan
 const sh = (script: string) => ['/bin/sh', '-c', script];
 const ok = (r: { state: string; exitCode: number | null }) => r.state === 'exited' && r.exitCode === 0;
 const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
+/** Native ELF arch name as pwntools reports it, derived from the job container's `uname -m`. */
+let expectedElfArch = 'unknown';
+const ELF_ARCH: Record<string, string> = { x86_64: 'amd64', aarch64: 'aarch64' };
+/** Service containers started by q4Service, removed again in the outer `finally`. */
+const serviceContainers = new Set<string>();
 
 async function q1() {
   const w = s1.workDir;
@@ -106,7 +118,7 @@ async function q1() {
   await f('misc_binwalk', `binwalk i.png | grep -ci png`, '1');
   await f('reverse_r2', `r2 -q -c 'aaa; afl~main' hello_c 2>/dev/null | grep -q main && echo found`, 'found');
   await f('reverse_checksec', `/usr/bin/checksec --file=hello_c --output=csv | grep -q hello_c && echo found`, 'found');
-  await f('pwn_pwntools', `python3 -c "from pwn import ELF, context; context.log_level='error'; print(ELF('hello_c', checksec=False).arch)"`, 'aarch64');
+  await f('pwn_pwntools', `python3 -c "from pwn import ELF, context; context.log_level='error'; print(ELF('hello_c', checksec=False).arch)"`, expectedElfArch);
   await f('mobile_apktool', `apktool --version`, '2.7');
   results.q1_functional = functional;
   checks.q1_compile_all = Object.values(compile).every(c => c.ok);
@@ -154,12 +166,14 @@ async function q2() {
       program_exit_ok: stubDone.state === 'exited' && stubDone.exitCode === 0, ms: ms(t) };
   }
   results.q2_debug = debug;
-  checks.q2_debug_all = Object.values(debug).every((d: any) => d.breakpoint_hit && d.args_read);
+  checks.q2_debug_all = Object.values(debug).every((d: any) => d.breakpoint_hit && d.args_read && d.program_exit_ok);
 
   const native = await job(s1, ['./loop_native']);
   const emulated = await job(s1, ['qemu-x86_64', '-L', '/usr/x86_64-linux-gnu', './loop64']);
-  results.q4_cpu_loop = { native_ms: native.ms, qemu_amd64_ms: emulated.ms, same_result: native.stdout === emulated.stdout,
+  const sameResult = ok(native) && ok(emulated) && native.stdout === emulated.stdout;
+  results.q4_cpu_loop = { native_ms: native.ms, qemu_amd64_ms: emulated.ms, same_result: sameResult,
     ratio: Math.round(emulated.ms / native.ms * 10) / 10 };
+  checks.q4_cpu_loop_same_result = sameResult;
 }
 
 async function groupOf(container: string, jobId: string) {
@@ -246,24 +260,61 @@ async function q4(coldMs: number[]) {
 }
 
 async function q4Service() {
-  // An emulated amd64 service versus the same service natively, measured from the host.
+  // A busybox service per platform, measured from the host. The cross-architecture one is opt-in on a non-arm64 host.
   const out: Record<string, unknown> = {};
-  for (const platform of ['linux/arm64', 'linux/amd64']) {
-    const name = `${tag}-svc-${platform.split('/')[1]}`;
-    const port = platform.endsWith('arm64') ? '18081' : '18082';
-    const t = performance.now();
-    await docker('run', '-d', '--name', name, '--platform', platform, '-p', `127.0.0.1:${port}:80`, 'busybox:1.37',
-      'sh', '-c', 'mkdir -p /w && echo ok > /w/index.html && httpd -f -p 80 -h /w');
-    let ready = -1;
-    for (let i = 0; i < 300; i++) {
-      try { const r = await fetch(`http://127.0.0.1:${port}/`); if (r.ok) { ready = ms(t); break; } } catch { /* not yet */ }
-      await new Promise(r => setTimeout(r, 50));
+  const hostDockerArch = process.arch === 'x64' ? 'amd64' : process.arch;
+  const unameOf: Record<string, string> = { arm64: 'aarch64', amd64: 'x86_64' };
+  let binfmt: boolean | undefined;
+  const probeBinfmt = async (platform: string) => {
+    const name = `${tag}-binfmt-${platform.split('/')[1]}`;
+    serviceContainers.add(name);
+    try {
+      return (await docker('run', '--rm', '--name', name, '--platform', platform, 'busybox:1.37', 'uname', '-m')) === unameOf[platform.split('/')[1]!];
+    } catch {
+      return false;
+    } finally {
+      await docker('rm', '-f', name).catch(() => undefined);
+      serviceContainers.delete(name);
     }
-    const lat: number[] = [];
-    for (let i = 0; i < 20; i++) { const s = performance.now(); await (await fetch(`http://127.0.0.1:${port}/`)).text(); lat.push(performance.now() - s); }
-    const arch = await docker('exec', name, 'uname', '-m');
-    out[platform] = { uname: arch, ready_ms: ready, request_ms_median: Math.round(median(lat) * 10) / 10 };
-    await docker('rm', '-f', name);
+  };
+  for (const platform of ['linux/arm64', 'linux/amd64']) {
+    const arch = platform.split('/')[1]!;
+    const emulated = arch !== hostDockerArch;
+    if (platform === 'linux/arm64' && emulated) {
+      if (!includeEmulatedService) { out[platform] = { skipped: true, reason: 'non_arm64_host' }; continue; }
+      binfmt ??= await probeBinfmt(platform);
+      if (!binfmt) { out[platform] = { skipped: true, reason: 'binfmt_unavailable' }; continue; }
+    }
+    const name = `${tag}-svc-${arch}`;
+    const port = arch === 'arm64' ? '18081' : '18082';
+    const t = performance.now();
+    const row: Record<string, unknown> = { emulated };
+    let started = false, ready = -1, removed = false, unameOk = false;
+    serviceContainers.add(name);
+    try {
+      await docker('run', '-d', '--name', name, '--platform', platform, '-p', `127.0.0.1:${port}:80`, 'busybox:1.37',
+        'sh', '-c', 'mkdir -p /w && echo ok > /w/index.html && httpd -f -p 80 -h /w');
+      started = true;
+      for (let i = 0; i < 300; i++) {
+        try { const r = await fetch(`http://127.0.0.1:${port}/`); if (r.ok) { ready = ms(t); break; } } catch { /* not yet */ }
+        await new Promise(r => setTimeout(r, 50));
+      }
+      if (ready >= 0) {
+        const lat: number[] = [];
+        for (let i = 0; i < 20; i++) { const s = performance.now(); await (await fetch(`http://127.0.0.1:${port}/`)).text(); lat.push(performance.now() - s); }
+        row.request_ms_median = Math.round(median(lat) * 10) / 10;
+      }
+      const uname = await docker('exec', name, 'uname', '-m');
+      row.uname = uname;
+      unameOk = uname === unameOf[arch];
+    } catch {
+      row.error = started ? 'service_check_failed' : 'start_failed';
+    } finally {
+      try { await docker('rm', '-f', name); removed = true; serviceContainers.delete(name); } catch { removed = false; }
+    }
+    Object.assign(row, { started, ready_ms: ready, removed });
+    out[platform] = row;
+    checks[`q4_service_${arch}`] = started && ready >= 0 && unameOk && removed;
   }
   results.q4_service = out;
 }
@@ -342,6 +393,11 @@ print('OK')
 
 try {
   const cold = [await startContainer(s1), await startContainer(s2)];
+  const unameJob = await job(s1, ['uname', '-m']);
+  const containerArch = ok(unameJob) ? unameJob.stdout.trim() : 'unknown';
+  results.containerArch = containerArch;
+  expectedElfArch = ELF_ARCH[containerArch] ?? 'unknown';
+  checks.container_arch_known = expectedElfArch !== 'unknown';
   await q1();
   await q2();
   await q3();
@@ -358,8 +414,12 @@ try {
   await jobs.cancelAll();
   await tool.removeAll();
   for (const name of containers.values()) await docker('rm', '-f', name).catch(() => undefined);
+  for (const name of serviceContainers) {
+    try { await docker('rm', '-f', name); serviceContainers.delete(name); } catch { checks.q4_service_cleanup = false; }
+  }
 }
 results.checks = checks;
 results.failed = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
 writeFileSync(join(out, 'summary.json'), JSON.stringify(results, null, 1) + '\n');
 console.log(JSON.stringify({ checks: Object.keys(checks).length, failed: results.failed }));
+if ((results.failed as string[]).length > 0) process.exitCode = 1;

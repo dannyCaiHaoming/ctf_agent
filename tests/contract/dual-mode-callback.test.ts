@@ -599,8 +599,8 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
     const cases = [
       [{ policy: 'disabled' }, { status: 'unconfigured', returnPath: 'not_applicable', backend: null }],
       [{ policy: 'prohibited' }, { status: 'prohibited', returnPath: 'not_applicable', backend: null }],
-      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'verified' }, { status: 'available', returnPath: 'verified', backend: 'local-listener' }],
-      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' }, { status: 'available', returnPath: 'unknown', backend: 'local-listener' }]
+      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'verified' }, { status: 'available', returnPath: 'verified', backend: 'local-listener', advertiseScope: 'loopback' }],
+      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' }, { status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: 'loopback' }]
     ] as const;
     for (const [callback, expected] of cases) {
       const { bindChild, exec } = await createControlFixture({
@@ -612,7 +612,8 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
         const digest = await exec(reader, 'progress.read', { limit: 5 }) as Record<string, unknown>;
         expect(digest.schema).toBe('progress-digest/v1');
         expect(digest.callback).toEqual(expected);
-        expect(Object.keys(digest.callback as object).sort()).toEqual(['backend', 'returnPath', 'status']);
+        expect(Object.keys(digest.callback as object).sort()).toEqual(
+          expected.status === 'available' ? ['advertiseScope', 'backend', 'returnPath', 'status'] : ['backend', 'returnPath', 'status']);
         expect(digest).not.toHaveProperty('totalEvents');
         expect(digest).not.toHaveProperty('activeChannels');
       }
@@ -655,7 +656,7 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
 
     await bindChild('in', 'intake');
     const listed = await exec('in', 'challenge.list') as { callback: unknown };
-    expect(listed.callback).toEqual({ status: 'available', returnPath: 'unknown', backend: 'local-listener' });
+    expect(listed.callback).toEqual({ status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: 'loopback' });
 
     await bindChild('ds1', 'domain-solver', 'c1');
     await bindChild('ds2', 'domain-solver', 'c1');

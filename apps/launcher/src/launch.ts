@@ -430,13 +430,16 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     solverStagnationThreshold: profile.budget.solverStagnationThreshold, solverClosureReserveMs: profile.budget.solverClosureReserveMs,
     solverClosureAfterModelCalls: profile.budget.solverClosureAfterModelCalls, solverClosureNoCandidateReserveMs: profile.budget.solverClosureNoCandidateReserveMs },
     expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
-    deployment, ...(callbackToken ? { callbackToken } : {}),
+    // Raw profile deployment: ControlService keeps an omitted `mode` apart from its defaulted value.
+    deployment: profile.deployment, ...(callbackToken ? { callbackToken } : {}),
     ...(toolImage ? {
       toolImage: toolImage.id,
       ...(toolMounts.length ? { toolMounts } : {}),
       ...(hasDepsMount ? { toolEnv: { CTF_DEPS: DEPS_MOUNT } } : {})
     } : {}) });
   attach(control);
+  const startupWarnings = control.callbackSnapshot().warnings;
+  if (startupWarnings.length) mark('startup_warning', { warnings: startupWarnings });
   const fail = (event: string, cause: unknown) => { status = 'failed'; mark(event, scrub(String(cause))); };
   const save = async (path: string, value: unknown) => {
     try { await writeFile(path, scrub(JSON.stringify(value, null, 2)), { flag: 'wx' }); }
@@ -632,7 +635,8 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   await save(join(real.evidence, 'control-audit.json'), control.audit);
   await save(join(real.evidence, 'tool-resources.json'), control.resourceSnapshot());
   await save(join(real.evidence, 'http-ledger.json'), control.httpLedgerSnapshot());
-  await save(join(real.evidence, 'callbacks.json'), control.callbackSnapshot());
+  const callbackSnapshot = control.callbackSnapshot();
+  await save(join(real.evidence, 'callbacks.json'), callbackSnapshot);
   await save(join(real.evidence, 'publications.json'), control.publicationSnapshot());
   await save(join(real.evidence, 'completion-results.json'), control.completionSnapshot());
   await save(join(real.evidence, 'verification-results.json'), control.verificationResultSnapshot());
@@ -640,7 +644,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   await save(join(real.state, 'run.json'), { runId, status, rootResult, rootSessionId: rootId || null, sessions: [...sessionIds], rootContinuations,
     deadlineMs, agentOptions: merged.effective, configuredAgentModels: merged.models, opencodeVersion: engine.version, model: loaded.config.model, configSha256: sha256(JSON.stringify({ ...config, plugin: undefined })), productRevision,
     learning:learningSummary,context,experienceDbMode,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
-    paths: real, timeline });
+    warnings: callbackSnapshot.warnings, paths: real, timeline });
   return { code: status === 'completed' ? 0 : 1, status, runDir };
 }
 

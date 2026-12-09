@@ -423,6 +423,7 @@ export class ControlService {
       token: options.callbackToken,
       backend: options.callbackBackend,
       ...(this.explicitDeploymentMode ? { deploymentMode: this.explicitDeploymentMode } : {}),
+      effectiveDeploymentMode: this.deployment.mode,
       allowHttpStatic: Boolean(options.budget.allowCallbackHttpStatic),
       ...(maxActivePerSession !== undefined ? { maxActivePerSession } : {})
     });

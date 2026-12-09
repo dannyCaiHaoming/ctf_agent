@@ -2,7 +2,7 @@
 """Write the tool inventory as JSON: capability, entry, version line, architecture and status.
 
 Run at image build time. Status is `installed` when the entry answers its version probe, `missing`
-when it does not, and `needs_build` for tools with no Ubuntu arm64 package. `tested` is never set
+when it does not, and `needs_build` for the maintained NEEDS_BUILD list (the image currently targets x86_64). `tested` is never set
 here: only a job-level check (tests/manual/tool-image-check.mts) can show that a capability works.
 """
 import json

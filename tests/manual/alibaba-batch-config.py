@@ -3,6 +3,7 @@
 import argparse
 import copy
 import importlib.util
+import ipaddress
 import json
 import math
 from pathlib import Path
@@ -30,8 +31,11 @@ ERROR_CODES = {
     'invalid_model_or_thinking', 'invalid_budget', 'invalid_service_override',
     'invalid_agent_model', 'challenge_not_unique', 'task_or_compose_incomplete',
     'statement_missing', 'judge_image_unavailable', 'listening_ports_unavailable',
-    'ports_unavailable',
+    'ports_unavailable', 'subnets_unavailable', 'callback_network_unsupported',
 }
+# Linux callback pinning: each pinned slot gets one /24 from this pool; its first host is the callback gateway.
+CALLBACK_SUBNET_POOL = ipaddress.IPv4Network('172.20.0.0/14')
+CALLBACK_SUBNET_PREFIX = 24
 VALID_ROLES = ('coordinator', 'domain-solver', 'engineer', 'recovery-critic', 'verifier')
 
 _WRAPPER_PREFIX_RE = re.compile(
@@ -289,36 +293,255 @@ def build_opencode_config(model, role_thinking, output_limit, agent_models):
     return out
 
 
+def callback_pinning_required(platform_name, template):
+    """Linux, explicit local-docker, allowed local-listener callback: the template loopback is unreachable from containers."""
+    deployment = template.get('deployment') if isinstance(template, dict) else None
+    callback = deployment.get('callback') if isinstance(deployment, dict) else None
+    return (platform_name == 'linux' and isinstance(callback, dict)
+            and deployment.get('mode') == 'local-docker'
+            and callback.get('policy') == 'allowed' and callback.get('backend') == 'local-listener')
+
+
+def callback_network(structure):
+    """Return the single effective network name of the kept services, or raise callback_network_unsupported."""
+    unsupported = ValueError('callback_network_unsupported')
+    if structure.get('networks_ambiguous'):
+        raise unsupported
+    kept = [svc for svc in structure.get('services') or [] if svc.get('name') != 'main']
+    if any(not svc.get('name') for svc in kept):
+        raise unsupported
+    by_name = {svc['name']: svc for svc in kept}
+    union = set()
+    for svc in kept:
+        mode = svc.get('network_mode')
+        if mode == 'service':
+            seen = {svc['name']}
+            current = svc
+            while current.get('network_mode') == 'service':
+                target = current.get('network_mode_target')
+                if not target or target == 'main' or target not in by_name or target in seen:
+                    raise unsupported
+                seen.add(target)
+                current = by_name[target]
+            if current.get('network_mode') is not None:
+                raise unsupported
+            continue
+        if mode is not None:
+            raise unsupported
+        if svc.get('networks_ambiguous'):
+            raise unsupported
+        names = svc.get('networks')
+        union |= {'default'} if names is None else set(names)
+    if len(union) != 1:
+        raise unsupported
+    name = next(iter(union))
+    declared = (structure.get('networks') or {}).get(name)
+    if declared is not None and any(declared.get(k) is not False for k in ('ambiguous', 'external', 'internal', 'has_ipam')):
+        raise unsupported
+    return name
+
+
+def _ipv4_network(text):
+    try:
+        net = ipaddress.ip_network(str(text).strip(), strict=False)
+    except ValueError:
+        return None
+    return net if isinstance(net, ipaddress.IPv4Network) else None
+
+
+def parse_proc_net_route(text):
+    """IPv4 destinations from /proc/net/route (little-endian hex); the default route (mask 0) is skipped."""
+    nets = []
+    for line in text.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 8:
+            continue
+        try:
+            dest = ipaddress.IPv4Address(int(cols[1], 16).to_bytes(4, 'little'))
+            mask = ipaddress.IPv4Address(int(cols[7], 16).to_bytes(4, 'little'))
+        except (ValueError, OverflowError):
+            continue
+        if int(mask) == 0:
+            continue
+        net = _ipv4_network(f'{dest}/{mask}')
+        if net is not None:
+            nets.append(net)
+    return nets
+
+
+def parse_ip_route(text):
+    """IPv4 destinations from `ip -4 route show`; `default` routes are skipped."""
+    nets = []
+    for line in text.splitlines():
+        first = line.split()[0] if line.split() else ''
+        if not first or first == 'default':
+            continue
+        net = _ipv4_network(first if '/' in first else f'{first}/32')
+        if net is not None and net.prefixlen > 0:
+            nets.append(net)
+    return nets
+
+
+def host_used_networks():
+    """Existing Docker IPAM subnets plus host IPv4 routes; raises subnets_unavailable when they cannot be listed."""
+    docker = shutil.which('docker')
+    if not docker:
+        raise ValueError('subnets_unavailable')
+    try:
+        listed = subprocess.run([docker, 'network', 'ls', '-q'], capture_output=True, text=True, timeout=15)
+        if listed.returncode:
+            raise ValueError('subnets_unavailable')
+        ids = listed.stdout.split()
+        used = []
+        if ids:
+            inspected = subprocess.run([docker, 'network', 'inspect', *ids], capture_output=True, text=True, timeout=30)
+            if inspected.returncode:
+                raise ValueError('subnets_unavailable')
+            for item in json.loads(inspected.stdout or '[]'):
+                for cfg in ((item.get('IPAM') or {}).get('Config') or []):
+                    net = _ipv4_network(cfg.get('Subnet', '')) if isinstance(cfg, dict) else None
+                    if net is not None:
+                        used.append(net)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        raise ValueError('subnets_unavailable') from None
+    routes_read = False
+    proc_route = Path('/proc/net/route')
+    if proc_route.is_file():
+        used.extend(parse_proc_net_route(proc_route.read_text(encoding='utf-8')))
+        routes_read = True
+    ip = shutil.which('ip')
+    if ip:
+        try:
+            shown = subprocess.run([ip, '-4', 'route', 'show'], capture_output=True, text=True, timeout=15)
+            if shown.returncode == 0:
+                used.extend(parse_ip_route(shown.stdout))
+                routes_read = True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not routes_read:
+        raise ValueError('subnets_unavailable')
+    return used
+
+
+def allocate_subnets(count, used):
+    """Pick `count` /24 subnets from the pool that overlap neither `used` nor each other."""
+    taken = list(used)
+    picked = []
+    for candidate in CALLBACK_SUBNET_POOL.subnets(new_prefix=CALLBACK_SUBNET_PREFIX):
+        if len(picked) == count:
+            break
+        if any(candidate.overlaps(other) for other in taken):
+            continue
+        picked.append(candidate)
+        taken.append(candidate)
+    if len(picked) != count:
+        raise ValueError('subnets_unavailable')
+    return picked
+
+
+def subnet_gateway(subnet):
+    return str(next(ipaddress.IPv4Network(subnet).hosts()))
+
+
+def host_is_loopback_or_wildcard(host):
+    if not isinstance(host, str) or not host.strip():
+        return True
+    text = host.strip().strip('[]').lower()
+    name = text.rstrip('.')
+    if name == 'localhost' or name.endswith('.localhost'):
+        return True
+    try:
+        addr = ipaddress.ip_address(text.split('%', 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(addr, 'ipv4_mapped', None)
+    if mapped is not None:
+        addr = mapped
+    return addr.is_loopback or addr.is_unspecified
+
+
+def docker_compose_config(compose, override):
+    """Static `docker compose config --format json` render; None when docker is unavailable. Never starts containers."""
+    docker = shutil.which('docker')
+    if not docker:
+        return None
+    try:
+        proc = subprocess.run([docker, 'compose', '-f', str(compose), '-f', str(override), 'config', '--format', 'json'],
+                              capture_output=True, text=True, timeout=30)
+    except OSError:
+        return None
+    except subprocess.TimeoutExpired:
+        return (1, '', '')
+    return (proc.returncode, proc.stdout, proc.stderr)
+
+
 def self_test():
-    # Synthetic input lives under tests/manual; no real statement or oracle is read.
+    # Synthetic input lives under tests/manual; no real statement or oracle is read. Docker is only used for a static
+    # `docker compose config` render when present; every other compose render below is an in-memory fake.
+    marker = 'SYNTHETIC-SELFTEST-STDERR-MARKER-7f3a'
+    model = 'volcano-plan/volcengine/deepseek-v4.1-flash'
     with tempfile.TemporaryDirectory(prefix='.batch-self-', dir=Path(__file__).parent) as tmp:
         root = Path(tmp)
-        task = root / 'tasks/alibabactf-2026-web-synthetic'
-        (task / 'environment').mkdir(parents=True)
-        (task / 'task.toml').write_text('[metadata]\nflag="flag{synthetic}"\nprimary_service="app"\ncategory="web"\ndifficulty="easy"\n')
-        (task / 'instruction.md').write_text('Synthetic offline statement.\n')
-        (task / 'environment/docker-compose.yaml').write_text('services:\n  main: {}\n  app:\n    image: synthetic\n    expose: ["8080"]\n')
-        task2 = root / 'tasks/alibabactf-2026-web-synthetic2'
-        (task2 / 'environment').mkdir(parents=True)
-        (task2 / 'task.toml').write_text('[metadata]\nflag="flag{synthetic2}"\nprimary_service="wrongname"\ncategory="web"\ndifficulty="medium"\n')
-        (task2 / 'instruction.md').write_text('Synthetic multi-service statement.\n')
-        (task2 / 'environment/docker-compose.yaml').write_text(
+        tasks = root / 'tasks'
+
+        def make_task(key, compose_text, primary='app', instruction='Synthetic offline statement.\n'):
+            task = tasks / f'alibabactf-2026-web-{key}'
+            (task / 'environment').mkdir(parents=True)
+            (task / 'task.toml').write_text(
+                f'[metadata]\nflag="flag{{{key}}}"\nprimary_service="{primary}"\ncategory="web"\ndifficulty="easy"\n')
+            (task / 'instruction.md').write_text(instruction)
+            (task / 'environment/docker-compose.yaml').write_text(compose_text)
+            return task
+
+        task = make_task('synthetic', 'services:\n  main: {}\n  app:\n    image: synthetic\n    expose: ["8080"]\n')
+        make_task('synthetic2',
             'services:\n  main: {}\n  waf:\n    image: synthetic-waf\n    ports: ["8080:8080"]\n'
-            '  backend:\n    image: synthetic-be\n    network_mode: "service:waf"\n'
-        )
+            '  backend:\n    image: synthetic-be\n    network_mode: "service:waf"\n',
+            primary='wrongname', instruction='Synthetic multi-service statement.\n')
+        app = '  app:\n    image: synthetic\n    expose: ["8080"]\n'
+        unsupported = {
+            'twonet': 'services:\n  main: {}\n' + app + '    networks: [net_a]\n'
+                      '  db:\n    image: synthetic-db\n    networks: [net_b]\nnetworks:\n  net_a: {}\n  net_b: {}\n',
+            'sharemain': 'services:\n  main: {}\n' + app + '  helper:\n    image: synthetic-h\n    network_mode: "service:main"\n',
+            'externalnet': 'services:\n  main: {}\n' + app + '    networks: [shared]\nnetworks:\n  shared:\n    external: true\n',
+            'ipamnet': 'services:\n  main: {}\n' + app + '    networks: [pinned]\nnetworks:\n  pinned:\n    ipam:\n'
+                       '      config:\n        - subnet: "10.0.0.0/24"\n',
+            'internalnet': 'services:\n  main: {}\n' + app + '    networks: [inner]\nnetworks:\n  inner:\n    internal: true\n',
+            'interpnet': 'services:\n  main: {}\n' + app + '    networks: ["${SYNTH_NET}"]\n',
+            'hostmode': 'services:\n  main: {}\n' + app + '  side:\n    image: synthetic-s\n    network_mode: host\n',
+        }
+        for key, text in unsupported.items():
+            make_task(key, text)
+
+        def fake_render(_compose, override):
+            text = Path(override).read_text()
+            m = re.search(r'^networks:\n  (\S+):\n    ipam:\n      config:\n        - subnet: "([^"]+)"', text, re.M)
+            doc = {'name': 'synthetic', 'services': {'app': {'environment': {'SYNTH_SECRET': marker}}}}
+            if m:
+                doc['networks'] = {m.group(1): {'name': 'synthetic_default', 'ipam': {'config': [{'subnet': m.group(2)}]}}}
+            return (0, json.dumps(doc), '')
+
+        used = [ipaddress.IPv4Network('172.20.0.0/24'), ipaddress.IPv4Network('172.20.2.0/23')]
         with tempfile.TemporaryDirectory(prefix='alibaba-batch-self-') as external:
+            # macOS path: pinning is not triggered and the template loopback callback stays as it is.
             batch = Path(external) / 'new-batch'
             generate(
-                batch, ['synthetic', 'synthetic2'], 'volcano-plan/volcengine/deepseek-v4.1-flash',
-                30, 3000000, 'enabled', tasks=root / 'tasks',
-                service_overrides={'synthetic2': ('waf', 8080)},
+                batch, ['synthetic', 'synthetic2'], model, 30, 3000000, 'enabled', tasks=tasks,
+                service_overrides={'synthetic2': ('waf', 8080)}, platform_name='macos',
+                used_networks_fn=lambda: (_ for _ in ()).throw(AssertionError('macOS must not list networks')),
             )
             meta = json.loads((batch / 'batch-meta.json').read_text())
             assert meta['authorization'] == {'status': 'pending'}
+            assert meta['platform'] == 'macos'
             assert len({s['hostPort'] for s in meta['slots'].values()}) == 2
+            assert all('callback' not in s for s in meta['slots'].values())
+            mac_profile = json.loads((batch / 'configs/synthetic.profile.json').read_text())
+            assert mac_profile['deployment']['callback']['bindHost'] == '127.0.0.1'
+            assert mac_profile['deployment']['callback']['advertiseHost'] == '127.0.0.1'
+            assert 'networks:' not in (batch / 'compose/synthetic.override.yaml').read_text()
             assert json.loads((batch / 'configs/oracles.json').read_text())['synthetic'] == {
                 'path': str(task / 'task.toml'), 'extract': 'toml:metadata.flag'}
-            result = check_batch(batch)
+            result = check_batch(batch, compose_config_fn=fake_render)
             assert result['passed'], f'check_batch failed: {result}'
             assert result['challenges'][0]['wrong_candidate'] == 'rejected'
             assert result['challenges'][0]['self_compare'] == 'accepted'
@@ -349,15 +572,121 @@ def self_test():
             profile = json.loads(saved)
             profile['unexpected'] = True
             profile_path.write_text(json.dumps(profile))
-            assert not check_batch(batch)['passed']
+            assert not check_batch(batch, compose_config_fn=fake_render)['passed']
             profile_path.write_text(saved)
             try:
-                generate(batch, ['synthetic'], 'volcano-plan/volcengine/deepseek-v4.1-flash', 1, 1000, 'disabled', tasks=root / 'tasks')
+                generate(batch, ['synthetic'], model, 1, 1000, 'disabled', tasks=tasks, platform_name='macos')
             except ValueError:
                 pass
             else:
                 raise AssertionError('existing batch was overwritten')
-    return {'self_test': True}
+
+            # Linux path: each slot gets its own /24 and the gateway as bind and advertise host.
+            linux = Path(external) / 'linux-batch'
+            generate(
+                linux, ['synthetic', 'synthetic2'], model, 30, 3000000, 'enabled', tasks=tasks,
+                service_overrides={'synthetic2': ('waf', 8080)}, platform_name='linux', used_networks_fn=lambda: list(used),
+            )
+            lmeta = json.loads((linux / 'batch-meta.json').read_text())
+            assert lmeta['platform'] == 'linux'
+            expected = {
+                'synthetic': {'network': 'default', 'subnet': '172.20.1.0/24', 'bindHost': '172.20.1.1', 'advertiseHost': '172.20.1.1'},
+                'synthetic2': {'network': 'default', 'subnet': '172.20.4.0/24', 'bindHost': '172.20.4.1', 'advertiseHost': '172.20.4.1'},
+            }
+            for key, pin in expected.items():
+                assert lmeta['slots'][key]['callback'] == pin, lmeta['slots'][key]
+                callback = json.loads((linux / 'configs' / f'{key}.profile.json').read_text())['deployment']['callback']
+                assert callback['bindHost'] == pin['bindHost'] and callback['advertiseHost'] == pin['advertiseHost']
+                assert f'        - subnet: "{pin["subnet"]}"' in (linux / 'compose' / f'{key}.override.yaml').read_text()
+            result = check_batch(linux, compose_config_fn=fake_render)
+            assert result['passed'], f'linux check_batch failed: {result}'
+            assert all(r['callback_config_ok'] and r['compose_subnet_ok'] for r in result['challenges'])
+            docker_render = 'skipped_no_docker'
+            if shutil.which('docker'):
+                real = check_batch(linux)
+                assert real['passed'], f'docker compose render failed: {real}'
+                docker_render = 'checked'
+
+            def failed_with(result, code):
+                text = json.dumps(result)
+                assert not result['passed'], result
+                assert code in text, (code, result)
+                assert marker not in text, result
+
+            lprofile = linux / 'configs/synthetic.profile.json'
+            saved = lprofile.read_text()
+            looped = json.loads(saved)
+            looped['deployment']['callback'].update(bindHost='127.0.0.1', advertiseHost='127.0.0.1')
+            lprofile.write_text(json.dumps(looped))
+            failed_with(check_batch(linux, compose_config_fn=fake_render), 'callback_loopback_or_wildcard')
+            split = json.loads(saved)
+            split['deployment']['callback'].update(advertiseHost='172.20.4.1')
+            lprofile.write_text(json.dumps(split))
+            failed_with(check_batch(linux, compose_config_fn=fake_render), 'callback_host_mismatch')
+            lprofile.write_text(saved)
+
+            meta_path = linux / 'batch-meta.json'
+            saved_meta = meta_path.read_text()
+            dropped = json.loads(saved_meta)
+            del dropped['slots']['synthetic2']
+            meta_path.write_text(json.dumps(dropped))
+            failed_with(check_batch(linux, compose_config_fn=fake_render), 'slot_missing')
+            no_pin = json.loads(saved_meta)
+            del no_pin['slots']['synthetic']['callback']
+            meta_path.write_text(json.dumps(no_pin))
+            failed_with(check_batch(linux, compose_config_fn=fake_render), 'callback_meta_missing')
+            meta_path.unlink()
+            failed_with(check_batch(linux, compose_config_fn=fake_render), 'batch_meta_missing')
+            meta_path.write_text(saved_meta)
+
+            failed_with(check_batch(linux, compose_config_fn=lambda c, o: (1, '', f'error: {marker}')), 'compose_config_failed')
+            failed_with(check_batch(linux, compose_config_fn=lambda c, o: None), 'docker_unavailable')
+
+            def label_only(compose, override):
+                subnet = re.search(r'subnet: "([^"]+)"', Path(override).read_text()).group(1)
+                return (0, json.dumps({'services': {'app': {'labels': {'pinned.subnet': subnet}, 'environment': {'SYNTH_SECRET': marker}}},
+                                       'networks': {'default': {'name': 'synthetic_default'}}}), marker)
+            failed_with(check_batch(linux, compose_config_fn=label_only), 'compose_subnet_mismatch')
+            assert check_batch(linux, compose_config_fn=fake_render)['passed']
+
+            # Unsupported topologies and an exhausted pool are refused before the batch directory exists.
+            for key in unsupported:
+                target = Path(external) / f'refused-{key}'
+                try:
+                    generate(target, [key], model, 30, 3000000, 'enabled', tasks=tasks,
+                             platform_name='linux', used_networks_fn=lambda: list(used))
+                except ValueError as exc:
+                    assert str(exc) == 'callback_network_unsupported', (key, exc)
+                else:
+                    raise AssertionError(f'{key} topology was accepted')
+                assert not target.exists(), key
+            exhausted = Path(external) / 'refused-exhausted'
+            try:
+                generate(exhausted, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks,
+                         platform_name='linux', used_networks_fn=lambda: [CALLBACK_SUBNET_POOL])
+            except ValueError as exc:
+                assert str(exc) == 'subnets_unavailable', exc
+            else:
+                raise AssertionError('exhausted subnet pool was accepted')
+            assert not exhausted.exists()
+            # The same unsupported topology is not inspected on macOS.
+            generate(Path(external) / 'mac-twonet', ['twonet'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos')
+
+        assert parse_proc_net_route(
+            'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n'
+            'eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n'
+            'eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n'
+            'br0\t000014AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n'
+        ) == [ipaddress.IPv4Network('192.0.2.0/24'), ipaddress.IPv4Network('172.20.0.0/16')]
+        assert parse_ip_route(
+            'default via 192.0.2.1 dev eth0\n198.51.100.0/24 dev eth0 proto kernel\n172.21.0.0/16 dev br0 linkdown\n'
+        ) == [ipaddress.IPv4Network('198.51.100.0/24'), ipaddress.IPv4Network('172.21.0.0/16')]
+        assert allocate_subnets(2, [ipaddress.IPv4Network('172.20.0.0/16')]) == [
+            ipaddress.IPv4Network('172.21.0.0/24'), ipaddress.IPv4Network('172.21.1.0/24')]
+        for host, bad in (('127.0.0.1', True), ('::1', True), ('0.0.0.0', True), ('::', True), ('localhost.', True),
+                          ('::ffff:127.0.0.1', True), ('172.20.1.1', False), ('192.0.2.10', False)):
+            assert host_is_loopback_or_wildcard(host) is bad, host
+    return {'self_test': True, 'docker_compose_render': docker_render}
 
 
 def generate(
@@ -365,7 +694,7 @@ def generate(
     max_steps=200, max_tool_jobs=32, output_limit=32000,
     coordinator_thinking='disabled', engineer_thinking='enabled',
     critic_thinking='enabled', verifier_thinking='enabled',
-    service_overrides=None, agent_models=None,
+    service_overrides=None, agent_models=None, platform_name=None, used_networks_fn=None,
 ):
     batch = Path(batch).resolve()
     if batch == REPO or REPO in batch.parents:
@@ -430,6 +759,16 @@ def generate(
         resolved.append((key, task, compose, svc_name, container_port, structure, primary['image']))
 
     template = read_json(PROFILE_TEMPLATE)
+    if platform_name is None:
+        platform_name = 'linux' if sys.platform.startswith('linux') else 'macos'
+    # Linux callback pinning: topology for every challenge, then one subnet per slot, all before the directory exists.
+    pins = {}
+    if callback_pinning_required(platform_name, template):
+        networks = {key: callback_network(structure) for key, _t, _c, _s, _p, structure, _i in resolved}
+        used = (used_networks_fn or host_used_networks)()
+        for key, subnet in zip(keys, allocate_subnets(len(keys), used)):
+            gateway = subnet_gateway(subnet)
+            pins[key] = {'network': networks[key], 'subnet': str(subnet), 'bindHost': gateway, 'advertiseHost': gateway}
     occupied = listening_ports()
     ports = [p for p in range(18000, 60000) if p not in occupied][:len(keys)]
     if len(ports) != len(keys):
@@ -438,10 +777,10 @@ def generate(
     batch.mkdir(parents=True)
     for name in ('configs', 'compose', 'statements', 'judges'):
         (batch / name).mkdir()
-    platform_name = 'linux' if sys.platform.startswith('linux') else 'macos'
 
     oracles, images, slots = {}, {}, {}
     for (key, task, compose, svc_name, container_port, structure, image), port in zip(resolved, ports):
+        pin = pins.get(key)
         statement = batch / 'statements' / f'{key}.md'
         raw_statement = (task / 'instruction.md').read_text(encoding='utf-8')
         statement.write_text(sanitize_statement(raw_statement), encoding='utf-8')
@@ -455,6 +794,9 @@ def generate(
         profile['budget']['maxToolJobs'] = max_tool_jobs
         profile['budget']['maxObservableTokens'] = max_tokens
         profile['os'] = {'platform': platform_name}
+        if pin:
+            profile['deployment']['callback']['bindHost'] = pin['bindHost']
+            profile['deployment']['callback']['advertiseHost'] = pin['advertiseHost']
 
         oc_config = build_opencode_config(model, role_thinking, output_limit, agent_models)
         dump(oc_config, batch / 'configs' / f'opencode.{key}.json')
@@ -493,6 +835,14 @@ def generate(
                     '        soft: 65536',
                     '        hard: 65536',
                 ])
+        if pin:
+            lines.extend([
+                'networks:',
+                f'  {pin["network"]}:',
+                '    ipam:',
+                '      config:',
+                f'        - subnet: "{pin["subnet"]}"',
+            ])
         (batch / 'compose' / f'{key}.override.yaml').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
         oracles[key] = {'path': str(task / 'task.toml'), 'extract': 'toml:metadata.flag'}
@@ -504,6 +854,7 @@ def generate(
             'challenges': f'configs/{key}.challenges.json',
             'compose': str(compose), 'override': f'compose/{key}.override.yaml',
             'hostPort': port, 'service': svc_name, 'containerPort': container_port,
+            **({'callback': dict(pin)} if pin else {}),
         }
 
     dump(oracles, batch / 'configs/oracles.json')
@@ -542,9 +893,11 @@ def generate(
     }
 
 
-def check_batch(batch):
+def check_batch(batch, compose_config_fn=None):
     # Offline verification: profile loader, OpenCode config loader (with dummy env placeholders),
-    # exact judge wrong/self compare, and static docker compose config syntax check (never starts containers).
+    # exact judge wrong/self compare, batch metadata coverage, Linux callback pinning, and a static
+    # `docker compose config --format json` render (never starts containers). `passed` is computed once, at the end.
+    # Reports carry fixed codes only: never compose stdout/stderr, environment values or profile secrets.
     batch_path = Path(batch).resolve()
     script = r'''
 import {readFileSync} from 'node:fs';
@@ -594,6 +947,9 @@ try {
  console.log(JSON.stringify({passed:rows.length>0&&rows.every(r=>r.profile_loaded&&r.opencode_loaded&&r.wrong_candidate==='rejected'&&r.self_compare==='accepted'),challenges:rows}));
 } catch {console.log(JSON.stringify({passed:false,challenges:rows,gap:'profile_or_judge_module_unavailable'}));}
 '''
+    errors = []
+    rows = []
+    node_ok = False
     try:
         result = subprocess.run(
             ['node', '--import', str(REPO / 'node_modules/tsx/dist/loader.mjs'),
@@ -601,27 +957,106 @@ try {
             cwd=REPO, capture_output=True, text=True, timeout=60,
         )
         if result.returncode:
-            return {'passed': False, 'gap': 'node_check_unavailable', 'challenges': []}
-        report = json.loads(result.stdout)
+            errors.append('node_check_unavailable')
+        else:
+            node_report = json.loads(result.stdout)
+            rows = node_report.get('challenges') or []
+            node_ok = node_report.get('passed') is True
+            if node_report.get('gap'):
+                errors.append('profile_or_judge_module_unavailable')
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        return {'passed': False, 'gap': 'node_check_unavailable', 'challenges': []}
+        errors.append('node_check_unavailable')
 
-    # Static docker compose config syntax verification when docker is present (never starts containers).
+    try:
+        oracle_keys = list(read_json(batch_path / 'configs/oracles.json'))
+    except (OSError, ValueError):
+        oracle_keys = []
+        errors.append('oracles_missing')
+    by_key = {row.get('challenge'): row for row in rows}
+    for key in oracle_keys:
+        if key not in by_key:
+            by_key[key] = {'challenge': key, 'profile_loaded': False, 'opencode_loaded': False,
+                           'wrong_candidate': 'unavailable', 'self_compare': 'unavailable'}
+            rows.append(by_key[key])
+
     meta_path = batch_path / 'batch-meta.json'
-    docker = shutil.which('docker')
-    if docker and meta_path.is_file():
-        meta = read_json(meta_path)
-        slots = meta.get('slots') or {}
-        for row in report.get('challenges', []):
-            slot = slots.get(row['challenge'])
-            if not slot:
-                continue
-            cmd = [docker, 'compose', '-f', slot['compose'], '-f', str(batch_path / slot['override']), 'config', '--quiet']
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            row['compose_config_ok'] = proc.returncode == 0
-            if proc.returncode != 0:
-                row['compose_error'] = (proc.stderr or '').strip().splitlines()[:2]
-                report['passed'] = False
+    meta = None
+    if meta_path.is_file():
+        try:
+            meta = read_json(meta_path)
+        except (OSError, ValueError):
+            meta = None
+    if not isinstance(meta, dict):
+        errors.append('batch_meta_missing')
+        meta = {}
+    slots = meta.get('slots') if isinstance(meta.get('slots'), dict) else {}
+    render = compose_config_fn or docker_compose_config
+    rows_ok = bool(rows) and node_ok and len(oracle_keys) > 0
+    for row in rows:
+        key = row.get('challenge')
+        slot = slots.get(key)
+        row_ok = True
+        if not isinstance(slot, dict):
+            row['slot_error'] = 'slot_missing'
+            rows_ok = False
+            continue
+        pin = slot.get('callback')
+        try:
+            profile = read_json(batch_path / 'configs' / f'{key}.profile.json')
+        except (OSError, ValueError):
+            profile = {}
+        if meta.get('platform') == 'linux' and callback_pinning_required('linux', profile):
+            codes = []
+            callback = profile['deployment']['callback']
+            bind, advertise = callback.get('bindHost'), callback.get('advertiseHost')
+            if not isinstance(pin, dict):
+                codes.append('callback_meta_missing')
+            else:
+                if host_is_loopback_or_wildcard(bind) or host_is_loopback_or_wildcard(advertise):
+                    codes.append('callback_loopback_or_wildcard')
+                try:
+                    gateway = subnet_gateway(pin.get('subnet'))
+                except (TypeError, ValueError, StopIteration):
+                    gateway = None
+                    codes.append('callback_meta_invalid')
+                if (bind != advertise or bind != pin.get('bindHost') or advertise != pin.get('advertiseHost')
+                        or (gateway is not None and bind != gateway)):
+                    codes.append('callback_host_mismatch')
+            row['callback_config_ok'] = not codes
+            if codes:
+                row['callback_errors'] = codes
+                row_ok = False
+        rendered = None
+        outcome = render(slot.get('compose', ''), batch_path / str(slot.get('override', '')))
+        if outcome is None:
+            row['compose_config_ok'] = False
+            row['compose_gap'] = 'docker_unavailable'
+            row_ok = False
+        else:
+            code, stdout, _stderr = outcome
+            if code == 0:
+                try:
+                    rendered = json.loads(stdout)
+                except ValueError:
+                    rendered = None
+            row['compose_config_ok'] = isinstance(rendered, dict)
+            if not isinstance(rendered, dict):
+                row['compose_gap'] = 'compose_config_failed'
+                row_ok = False
+        if isinstance(pin, dict) and isinstance(rendered, dict):
+            networks = rendered.get('networks') if isinstance(rendered.get('networks'), dict) else {}
+            net = networks.get(pin.get('network')) if isinstance(networks.get(pin.get('network')), dict) else {}
+            ipam = net.get('ipam') if isinstance(net.get('ipam'), dict) else {}
+            entries = ipam.get('config') if isinstance(ipam.get('config'), list) else []
+            matched = any(isinstance(e, dict) and e.get('subnet') == pin.get('subnet') for e in entries)
+            row['compose_subnet_ok'] = matched
+            if not matched:
+                row['compose_gap'] = 'compose_subnet_mismatch'
+                row_ok = False
+        rows_ok = rows_ok and row_ok
+    report = {'passed': rows_ok and not errors, 'challenges': rows}
+    if errors:
+        report['errors'] = sorted(set(errors))
     return report
 
 

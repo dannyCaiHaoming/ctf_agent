@@ -146,6 +146,68 @@ def verify_manifest(repo: Path, manifest_path: Path) -> dict[str, Any]:
     return {"ok": not errors, "errors": errors, "actual": actual}
 
 
+# Closed tool whitelist (launcher MANAGED_TOOLS plus known native tools); `ctf_*` plugin IDs fold into dotted names.
+MANAGED_TOOL_NAMES = (
+    "challenge.list", "challenge.read", "challenge.assign", "challenge.unassign", "task.stop",
+    "verification.read", "completion.request", "progress.read", "progress.note",
+    "recon.note", "recon.read", "experience.search", "experience.read",
+    "workspace.list", "workspace.read", "workspace.search", "workspace.view", "workspace.diff", "workspace.write",
+    "http.request", "http.batch", "callback.create", "callback.poll", "callback.close",
+    "job.run", "job.read", "job.cancel", "artifact.publish", "artifact.read",
+    "package.publish", "package.read", "package.prepare", "verification.report",
+)
+NATIVE_TOOL_NAMES = ("read", "skill", "task", "bash")
+TOOL_KEYS: dict[str, str] = {
+    **{name: name for name in (*MANAGED_TOOL_NAMES, *NATIVE_TOOL_NAMES)},
+    **{"ctf_" + name.replace(".", "_"): name for name in MANAGED_TOOL_NAMES},
+}
+# Closed reason whitelist: audit `reason` without the `denied: ` prefix -> fixed key. Anything else is `other`.
+DENIAL_REASON_KEYS: dict[str, str] = {
+    "budget denied": "budget",
+    "tool not permitted": "tool_not_permitted",
+    "workspace path": "workspace_path",
+    "read path": "read_path",
+    "job limit": "job_limit",
+    "argument": "argument",
+    "dispatch": "dispatch",
+    "solver closure": "solver_closure",
+    "callback unconfigured": "callback_unconfigured",
+    "callback prohibited": "callback_prohibited",
+    "callback session active limit": "callback_session_active_limit",
+    "callback challenge active limit": "callback_challenge_active_limit",
+    "callback run active limit": "callback_run_active_limit",
+    "callback session total limit": "callback_session_total_limit",
+    "callback challenge total limit": "callback_challenge_total_limit",
+    "callback run total limit": "callback_run_total_limit",
+    "callback http static disabled": "callback_http_static_disabled",
+    "callback respond disabled": "callback_respond_disabled",
+    "callback tcp port in use": "callback_tcp_port_in_use",
+    "http rate": "http_rate",
+    "http run total": "http_run_total",
+    "connection refused": "connection_refused",
+    "tls verification failed": "tls_verification_failed",
+    "artifact source": "artifact_source",
+    "run stopped": "run_stopped",
+    "timeout": "timeout",
+    "cancelled": "cancelled",
+    "context projection unavailable": "context_projection_unavailable",
+}
+
+
+def denial_tool_key(tool: Any) -> str:
+    return TOOL_KEYS.get(tool, "other") if isinstance(tool, str) else "other"
+
+
+def denial_reason_key(reason: Any) -> str:
+    """Map an audit reason onto a fixed key; the raw string never leaves this function."""
+    if reason is None or reason == "":
+        return "unspecified"
+    if not isinstance(reason, str):
+        return "other"
+    bare = reason[len("denied: "):] if reason.startswith("denied: ") else reason
+    return DENIAL_REASON_KEYS.get(bare, "other")
+
+
 def load_json_safe(path: Path) -> Any:
     if not path.is_file():
         return None
@@ -196,6 +258,7 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
     cb_create_denied = 0
     recon_note_denied = 0
     skip_review_seqs: list[int] = []
+    denials: dict[str, collections.Counter] = {}
 
     if isinstance(audit, list):
         for e in audit:
@@ -207,6 +270,10 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
             allow = e.get("allow")
             det = e.get("detail") if isinstance(e.get("detail"), dict) else {}
             tool = det.get("tool") or det.get("name") or ""
+
+            if op in ("tool.before", "tool.execute") and allow is False:
+                tool_key = denial_tool_key(det.get("tool"))
+                denials.setdefault(tool_key, collections.Counter())[denial_reason_key(e.get("reason"))] += 1
 
             if op == "context.presented":
                 if det.get("skill_references") or det.get("skillReferences"):
@@ -342,6 +409,7 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
             "callbackCreateOk": cb_create_ok,
             "callbackCreateDenied": cb_create_denied,
         },
+        "denialsByReason": {tool: dict(sorted(counts.items())) for tool, counts in sorted(denials.items())},
         "transport": {
             "heartbeatEvents": heartbeat_events,
             "rpcErrorCount": len(rpc_error_seqs),
@@ -359,9 +427,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
 
     lines.append(
-        "| Run | Solved | Critic (notes / views / >8K / trunc) | Closures (zero-Critic?) | Refs deliv | P6 tested_non_exec (non-exec / terminal / denom / first seq) | recon.note denied | http.batch (ok/deny) | cb.create (ok/deny) |"
+        "| Run | Solved | Critic (notes / views / >8K / trunc) | Closures (zero-Critic?) | Refs deliv | P6 tested_non_exec (non-exec / terminal / denom / first seq) | recon.note denied | http.batch (ok/deny) | cb.create (ok/deny) | Denials (by tool:reason) |"
     )
-    lines.append("| --- | --- | --- | --- | ---: | --- | ---: | --- | --- |")
+    lines.append("| --- | --- | --- | --- | ---: | --- | ---: | --- | --- | --- |")
     for r in report["runs"]:
         c = r["critic"]
         cl = r["closures"]
@@ -375,8 +443,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         tne_s = f"{tne['distinctEntryIds']} / {tne['terminalUnsupersededIds']} / {tne['testedPremiseEntries']}"
         if tne["firstSeq"] is not None:
             tne_s += f" (seq {tne['firstSeq']})"
+        denial_parts = [
+            f"{tool}:{reason}={count}"
+            for tool, reasons in (r.get("denialsByReason") or {}).items()
+            for reason, count in reasons.items()
+        ]
+        denial_parts.sort(key=lambda part: (-int(part.rsplit("=", 1)[1]), part))
+        denials_s = ", ".join(denial_parts) if denial_parts else "-"
         lines.append(
-            f"| {r['run']} | {solved_s} | {critic_s} | {cl_s} | {r['skillDelivery']['refsDeliveredEvents']} | {tne_s} | {t['reconNoteDenied']} | {t['httpBatchOk']}/{t['httpBatchDenied']} | {t['callbackCreateOk']}/{t['callbackCreateDenied']} |"
+            f"| {r['run']} | {solved_s} | {critic_s} | {cl_s} | {r['skillDelivery']['refsDeliveredEvents']} | {tne_s} | {t['reconNoteDenied']} | {t['httpBatchOk']}/{t['httpBatchDenied']} | {t['callbackCreateOk']}/{t['callbackCreateDenied']} | {denials_s} |"
         )
     return "\n".join(lines)
 
@@ -481,8 +556,69 @@ def self_test() -> None:
         assert r["closures"]["total"] == 1 and r["closures"]["anomalyZeroCritic"] is True, r
         assert r["testedNonExec"]["testedPremiseEntries"] == 3 and r["testedNonExec"]["distinctEntryIds"] == 2 and r["testedNonExec"]["terminalUnsupersededIds"] == 1, r
         assert r["tools"]["httpBatchOk"] == 1 and r["tools"]["callbackCreateDenied"] == 1, r
+        assert r["denialsByReason"] == {"callback.create": {"unspecified": 1}}, r
         md = render_markdown({"manifestVerification": verify_manifest(repo, manifest_path), "runs": [r]})
         assert "**PASS**" in md and "**CHECK**" in md, md
+        assert "callback.create:unspecified=1" in md, md
+
+        # Denial distribution: both phases, closed tool and reason maps, dynamic reasons never copied.
+        sensitive = "SYNTH-DENIAL-MARKER-c41d id=77 len=4096"
+        denial_dir = root / "runs" / "synthetic-denials"
+        (denial_dir / "evidence").mkdir(parents=True)
+        (denial_dir / "evidence" / "control-audit.json").write_text(
+            json.dumps(
+                [
+                    {"seq": 1, "op": "tool.before", "allow": False, "reason": "denied: workspace path",
+                     "detail": {"tool": "ctf_workspace_read", "error": sensitive}},
+                    {"seq": 2, "op": "tool.execute", "allow": False, "reason": "denied: workspace path",
+                     "detail": {"tool": "workspace.read", "error": sensitive}},
+                    {"seq": 3, "op": "tool.execute", "allow": False, "reason": f"denied: {sensitive}",
+                     "detail": {"tool": "recon.note", "error": sensitive}},
+                    {"seq": 4, "op": "tool.before", "allow": False, "reason": "budget denied", "detail": {"tool": "task"}},
+                    {"seq": 5, "op": "tool.before", "allow": False, "reason": "denied: tool not permitted",
+                     "detail": {"tool": f"mystery_{sensitive}"}},
+                    {"seq": 6, "op": "tool.execute", "allow": True, "reason": "denied: http rate", "detail": {"tool": "http.request"}},
+                    {"seq": 7, "op": "tool.execute", "allow": False, "reason": "denied: callback session active limit",
+                     "detail": {"tool": "callback.create"}},
+                    {"seq": 8, "op": "tool.execute", "allow": False, "reason": "", "detail": {"tool": "job.run"}},
+                    {"seq": 9, "op": "model.call", "allow": False, "reason": "budget denied", "detail": {}},
+                    {"seq": 10, "op": "tool.execute", "allow": False, "reason": "denied: http rate", "detail": {"tool": "ctf_http_request"}},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        d = analyze_run(denial_dir)
+        assert d["hasAudit"] is True, d
+        assert d["denialsByReason"] == {
+            "callback.create": {"callback_session_active_limit": 1},
+            "http.request": {"http_rate": 1},
+            "job.run": {"unspecified": 1},
+            "other": {"tool_not_permitted": 1},
+            "recon.note": {"other": 1},
+            "task": {"budget": 1},
+            "workspace.read": {"workspace_path": 2},
+        }, d
+        assert d["tools"]["reconNoteDenied"] == 1 and d["tools"]["callbackCreateDenied"] == 1, d
+        assert d["tools"]["httpBatchOk"] == 0 and d["tools"]["callbackCreateOk"] == 0, d
+        d_md = render_markdown({"runs": [d]})
+        assert "workspace.read:workspace_path=2" in d_md and "recon.note:other=1" in d_md, d_md
+        assert d_md.index("workspace.read:workspace_path=2") < d_md.index("recon.note:other=1"), d_md
+        for text in (json.dumps(d), d_md):
+            assert "SYNTH-DENIAL-MARKER" not in text and "mystery_" not in text, text
+
+        empty_dir = root / "runs" / "synthetic-empty"
+        (empty_dir / "evidence").mkdir(parents=True)
+        (empty_dir / "evidence" / "control-audit.json").write_text("[]", encoding="utf-8")
+        e = analyze_run(empty_dir)
+        assert e["hasAudit"] is True and e["denialsByReason"] == {}, e
+        assert "| - |" in render_markdown({"runs": [e]})
+        broken_dir = root / "runs" / "synthetic-broken"
+        (broken_dir / "evidence").mkdir(parents=True)
+        (broken_dir / "evidence" / "control-audit.json").write_text("[{not json", encoding="utf-8")
+        b = analyze_run(broken_dir)
+        assert b["hasAudit"] is False and b["denialsByReason"] == {}, b
+        missing = analyze_run(root / "runs" / "synthetic-missing")
+        assert missing["hasAudit"] is False and missing["denialsByReason"] == {}, missing
 
     print("self-test ok")
 

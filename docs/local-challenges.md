@@ -7,6 +7,7 @@
 - 各題的 `solution/`、`tests/`、`private/`、flag 檔與 oracle 檔不進模型上下文，也不在對話中讀取。
 - 跑真實 run 前仍須按 `AGENTS.md` 給出授權：目標、模型／provider、批次與 token 預算。
 - **本機隔離預設：** 題目容器的端口映射寫成 `127.0.0.1:<宿主端口>:<容器端口>`，不綁萬用介面；題目自帶的輔助服務（資料庫、快取等）若不需被宿主訪問，在 compose override 中放進 `internal: true` 的網路。launcher 的 callback `local-listener` 預設綁 `127.0.0.1`，實際綁定與是否萬用介面記在 run 的 `evidence/callbacks.json`（`bindHost`、`wildcardBind`）。倉庫內沒有 compose override 或 provider relay 腳本；在倉庫外自備時同樣遵循上述預設。
+- **Linux 容器拓撲下的回連：** 迴圈 `bindHost`／`advertiseHost` 只在呼叫端位於宿主時可達；題目容器回連時，`local-listener` 須綁定並公告題目網路的閘道位址（例如 `172.20.1.1`），由 `tests/manual/alibaba-batch-config.py` 在 Linux 上為每題釘選 `/24` 網段並寫入 profile 與 `batch-meta.json`。local-docker 搭配迴圈公告時，宿主在 `timeline` 記 `startup_warning`，並在 `evidence/callbacks.json`／`state/run.json` 的 `warnings` 記 `callback_advertise_loopback`；`progress.read` 等入口的 `callback.advertiseScope` 顯示 `loopback`／`wildcard`／`address`。批次啟動前可用 `tests/manual/callback-reachability-check.mts` 做合成連通檢查。
 
 最後盤點：2026-12-05（已核對本機 Docker 映像清單、`external_labs/alibaba-ctf/` 25 題目錄與既有 run／gate 結構化欄位；未重新冒煙啟動全部容器或重驗題目答案一致性。既有部署冒煙記錄日期為 2026-10-27）。
 
