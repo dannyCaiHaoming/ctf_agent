@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -600,6 +600,32 @@ describe('r36 A3: bounded two-layer method_index', () => {
       const index = body(await prepare(service, session, { messageID: `m-${session}`, placement: 'chat.message' })).method_index as string[];
       expect(index, session).toEqual(expected);
       expect(bytes(index), session).toBeLessThanOrEqual(METHOD_INDEX_MAX_BYTES);
+    }
+  });
+});
+
+describe('r36 B: deserialization reference contract', () => {
+  it('keeps exact frontmatter description, byte cap, ordered five level-2 headings, generic dual-track section, and none of the listed local challenge names', () => {
+    const file = join(REPO_ROOT, 'product', 'skills', 'web-exploitation', 'references', 'deserialization-and-chains.md');
+    const content = readFileSync(file, 'utf8');
+    const utf8Bytes = Buffer.byteLength(content, 'utf8');
+    expect(utf8Bytes).toBeGreaterThanOrEqual(3072);
+    expect(utf8Bytes).toBeLessThanOrEqual(10240);
+    expect(content.startsWith('---\ndescription: 被驗證器拒絕時：反組譯執行檢查的類（拋例外層≠檢查層），依 bytecode 判別\n---\n')).toBe(true);
+    const level2Headings = content.split(/\r?\n/).filter(l => /^## /.test(l));
+    expect(level2Headings).toEqual([
+      '## 1. 適用症狀與排除條件',
+      '## 2. 維度拆解與判別表',
+      '## 3. 核心利用原語與繞過形態',
+      '## 4. 失敗觀察 → 診斷 → 改法範例',
+      '## 5. 常見誤判與反例'
+    ]);
+    const level3Headings = content.split(/\r?\n/).filter(l => /^### /.test(l));
+    expect(level3Headings).toContain('### 非標準二進位序列化器與過濾清單／無回顯排查');
+    for (const phrase of ['軌道 A', '軌道 B', '次生原語', '無回顯／非 OOB 可觀測驗證']) expect(content).toContain(phrase);
+    const lower = content.toLowerCase();
+    for (const forbidden of ['fileury', 'fury', 'undertow', 'janino', 'guava', 'espressocoffee', 'mhga', 'ezbean', 'bad_traveling', 'ac5a1bc0']) {
+      expect(lower).not.toContain(forbidden);
     }
   });
 });
