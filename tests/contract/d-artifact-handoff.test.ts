@@ -241,6 +241,8 @@ describe('D deterministic phase-controlled races and failures (not runtime)',()=
   it.each(['same-length-in-place','rename-file','replace-parent','symlink-parent','symlink-leaf'] as const)('H5 %s rejects modified or out-of-root source with exact phase order',async(kind)=>{
     const root=await mkdtemp(join(tmpdir(),'d-race-'));const dir=join(root,'work'); await mkdir(join(dir,'sub'),{recursive:true});
     const path=join(dir,'sub/a');await writeFile(path,Buffer.alloc(131072,65));
+    // Seed a pre-existing mtime so same-length in-place writes advance mtime even on coarse-tick Linux tmpfs (no sleep).
+    const past=(Date.now()-2000)/1000;await fs.utimes(path,past,past);
     const outside=join(root,'outside');await mkdir(outside);await writeFile(join(outside,'a'),'PRIVATE_SENTINEL');
     const order:string[]=[];let mutated=false;
     const io={lstat:fs.lstat,open:async(...args:Parameters<typeof fs.open>)=>{
@@ -337,7 +339,8 @@ it('H4 visibility-independent C precheck rejects publish by wrong roles and miss
  await expect(f.service.handle('domain-solver','tool.before',{tool:'ctf_artifact_publish',callID:'revoked',args:{source:'file',path:'work/a'}})).rejects.toThrow('denied');
 });
 it('H5 external writer rendezvous between reads rejects a mixed buffer with deterministic order',async()=>{
- const root=await mkdtemp(join(tmpdir(),'d-barrier-'));await writeFile(join(root,'a'),Buffer.alloc(131072,65));
+ const root=await mkdtemp(join(tmpdir(),'d-barrier-'));const filePath=join(root,'a');await writeFile(filePath,Buffer.alloc(131072,65));
+ const past=(Date.now()-2000)/1000;await fs.utimes(filePath,past,past);
  let reached!:()=>void,release!:()=>void;const atBarrier=new Promise<void>(r=>reached=r),resume=new Promise<void>(r=>release=r);const order:string[]=[];
  const io={lstat:fs.lstat,open:async(...args:Parameters<typeof fs.open>)=>{
    const h=await fs.open(...args),read=h.read.bind(h);let reads=0;

@@ -8,26 +8,34 @@ import { splitWorkspacePath, WorkspaceRefused, type WorkspaceRoots } from './wor
 
 const deny = (): never => { throw new WorkspaceRefused('artifact source'); };
 const digest = (b: Buffer) => createHash('sha256').update(b).digest('hex');
-const unchanged = (a: import('node:fs').Stats, b: import('node:fs').Stats) =>
-  a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+type AnyStats = import('node:fs').Stats | import('node:fs').BigIntStats;
+const statSameTime = (a: AnyStats, b: AnyStats) =>
+  ('mtimeNs' in a && 'mtimeNs' in b && 'ctimeNs' in a && 'ctimeNs' in b)
+    ? (a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs)
+    : (a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs);
+const unchanged = (a: AnyStats, b: AnyStats) =>
+  a.dev === b.dev && a.ino === b.ino && a.size === b.size && statSameTime(a, b);
 export type SnapshotIO = Pick<typeof fs, 'lstat' | 'open'>;
 
-/** Bounded read with descriptor and full ancestry identity checks. O_NOFOLLOW protects only the final open. */
+/** Bounded read with descriptor and full ancestry identity checks. O_NOFOLLOW protects only the final open.
+ *  Uses nanosecond bigint stat where supported; note Linux coarse-tick filesystems cannot distinguish an in-place
+ *  same-length overwrite occurring within the same kernel timer tick as file creation. */
 export async function snapshotFile(root: string, segments: string[], io: SnapshotIO = fs): Promise<Buffer> {
   const paths = [root]; for (const s of segments) paths.push(join(paths.at(-1)!, s));
-  const before = [];
+  const before: AnyStats[] = [];
   for (const [i,p] of paths.entries()) {
-    const s=await io.lstat(p); if(s.isSymbolicLink() || (i<paths.length-1 ? !s.isDirectory() : !s.isFile())) deny();
+    const s=await io.lstat(p,{bigint:true}); if(s.isSymbolicLink() || (i<paths.length-1 ? !s.isDirectory() : !s.isFile())) deny();
     before.push(s);
   }
   const handle=await io.open(paths.at(-1)!,constants.O_RDONLY|constants.O_NOFOLLOW);
   try {
-    const start=await handle.stat(); if(!unchanged(start,before.at(-1)!) || start.size>1048576) deny();
+    const start=await handle.stat({bigint:true}); if(!unchanged(start,before.at(-1)!) || start.size>1048576n) deny();
+    const total=Number(start.size);
     const chunks: Buffer[]=[]; let offset=0;
-    while(offset<start.size) { const chunk=Buffer.alloc(Math.min(65536,start.size-offset)); const {bytesRead}=await handle.read(chunk,0,chunk.length,offset); if(!bytesRead) deny(); chunks.push(chunk.subarray(0,bytesRead)); offset+=bytesRead; }
-    if(!unchanged(start,await handle.stat())) deny();
+    while(offset<total) { const chunk=Buffer.alloc(Math.min(65536,total-offset)); const {bytesRead}=await handle.read(chunk,0,chunk.length,offset); if(!bytesRead) deny(); chunks.push(chunk.subarray(0,bytesRead)); offset+=bytesRead; }
+    if(!unchanged(start,await handle.stat({bigint:true}))) deny();
     for(const [i,p] of paths.entries()) {
-      const after=await io.lstat(p),prior=before[i]!;
+      const after=await io.lstat(p,{bigint:true}),prior=before[i]!;
       // Adding a sibling does not mutate this snapshot. Directory identity still detects replacement/symlinks.
       if(i===paths.length-1 ? !unchanged(prior,after) : after.isSymbolicLink()||!after.isDirectory()||prior.dev!==after.dev||prior.ino!==after.ino) deny();
     }
