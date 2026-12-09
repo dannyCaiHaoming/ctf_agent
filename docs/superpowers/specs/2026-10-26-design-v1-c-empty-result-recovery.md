@@ -40,7 +40,7 @@ OpenCode 1.19.3 的 task 不提供精确的最终 assistantID，所以 host 检�
 
 **普通完成链的选择规则：**
 1. 先核对完整的相关集合：冻结 user、session、parentID、重复 ID 与来源冲突；同 ID 要比较实际正文与工具状态，不能只比长度。不删除未完成或异常的消息来凑出唯一结果。
-2. 中间步骤：消息已完成、无 assistant error、所有工具状态为 completed 或 error，finish 为 tool-calls 或原生仍会继续循环的 stop。普通工具 error 是已结算的实验反馈，保留，不被后续正文抹去。providerExecuted、interrupted 等特殊路径一律 unknown。
+2. 中间步骤：消息已完成、无 assistant error、所有工具状态为 completed 或 error，finish 为 tool-calls 或原生仍会继续循环的 stop／length。普通工具 error 是已结算的实验反馈，保留，不被后续正文抹去。providerExecuted、interrupted 等特殊路径一律 unknown。
 3. 唯一终态：同轮恰有一个不带工具的已完成 assistant，finish 为 stop 或 length，其余都满足中间步骤条件。出现多个终态、终态之后还有相关步骤、或缺少判断所需的时间与状态，都记为 unknown。
 4. 报告含义：length（有没有正文都一样）为 incomplete；stop 带非空白正文才为 complete。complete 只表示报告形式完整，不代表内容正确或 solved。
 

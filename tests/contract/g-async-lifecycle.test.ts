@@ -185,12 +185,19 @@ it('two completed synchronous resumes on the same child keep independent users a
 });
 
 
-it.each(['tool-calls','stop'])('C settled %s tool step is intermediate even with body; duplicates and SDK order do not select terminal',async(finish)=>{
+it.each(['tool-calls','stop','length'])('C settled %s tool step is intermediate even with body; duplicates and SDK order do not select terminal',async(finish)=>{
  const f=await resultFixture();const ms=ordinaryChain('source-1','stop','report',1,finish);
  ms[1]!.parts.push({type:'text',text:'intermediate body'} as any);
  f.set([ms[2],ms[1],ms[0],structuredClone(ms[1])]);
  expect(await f.c.handle('root','chat.message',completion(f.c))).toMatchObject({completionDisplays:[{completeness:'complete',reason:'stop',textChars:6}]});
  expect(f.c.executionSnapshot()[0]).toMatchObject({resultFacts:{assistantMessageID:'terminal'}});
+});
+it('C settled length tool step followed by empty length terminal classifies as incomplete length instead of multiple_assistants',async()=>{
+ const f=await resultFixture();const ms=ordinaryChain('source-1','length','',2,'length');
+ ms[1]!.info.finish='tool-calls';
+ f.set(ms);
+ expect(await f.c.handle('root','chat.message',completion(f.c))).toMatchObject({completionDisplays:[{completeness:'incomplete',reason:'length',finish:'length',textChars:0}]});
+ expect(f.c.executionSnapshot()[0]).toMatchObject({resultFacts:{assistantMessageID:'terminal',completeness:'incomplete',reason:'length',finish:'length',textChars:0}});
 });
 it.each(['stop','length'])('C single %s message with settled tools is not a final report',async(finish)=>{
  const f=await resultFixture();const ms=ordinaryChain('source-1','stop','report',1,finish);ms.pop();

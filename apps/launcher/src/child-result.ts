@@ -59,7 +59,7 @@ export function classifyChildResult(messages: readonly ChildMessage[], childID: 
     if(!finiteTime(assistant.created) || !finiteTime(assistant.completed) || assistant.created>assistant.completed) return ambiguous;
     for(const step of assistants) {
       if(step===assistant) continue;
-      if(step.hasError || !step.tools.length || !['tool-calls','stop'].includes(step.finish??'') ||
+      if(step.hasError || !step.tools.length || !['tool-calls','stop','length'].includes(step.finish??'') ||
         !finiteTime(step.created) || !finiteTime(step.completed) || step.created>step.completed || step.completed>assistant.created ||
         step.tools.some(t=>!['completed','error'].includes(t.status??'') || t.providerExecuted!==false || t.interrupted!==false)) return ambiguous;
     }
