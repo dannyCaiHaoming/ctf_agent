@@ -423,7 +423,8 @@ try {
  const services = Object.entries(doc.services || {}).map(([name,s]) => ({name:safe(name),
    ports:[...(s.expose||[]),...(s.ports||[])].map(port).filter(x=>x!==null),
    environment_names:(Array.isArray(s.environment)?s.environment.map(x=>String(x).split('=')[0]):Object.keys(s.environment||{})).map(safe).filter(Boolean),
-   image:safe(s.image), build_present:!!s.build}));
+   image:safe(s.image), build_present:!!s.build,
+   shares_network:typeof s.network_mode==='string'&&s.network_mode.startsWith('service:')}));
  process.stdout.write(JSON.stringify({ok:services.length>0,services}));
 } catch { process.stdout.write(JSON.stringify({ok:false,services:[]})); }
 '''
