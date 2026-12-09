@@ -19,7 +19,7 @@ import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChan
 import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION,
   MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackBackend } from './callback-tools.js';
 import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
-import { assembleSkillReferences, loadInstalledSkills, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
+import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { checkReachable } from './run-prep.js';
 
@@ -208,7 +208,9 @@ export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.sear
 export const EXPERIENCE_TOOLS = ['recon.note','recon.read','experience.search','experience.read'] as const;
 export const PROGRESS_TOOLS = ['progress.read', 'progress.note'] as const;
 export const MANAGED_TOOLS = [...INTAKE_TOOLS, 'challenge.assign', 'challenge.unassign', 'task.stop', 'verification.read', 'completion.request', ...PROGRESS_TOOLS, ...EXPERIENCE_TOOLS, ...SOLVER_TOOLS];
-interface Resource { run: string; sessionID: string; challengeId: string; callID: string; tool: string; httpSlots?: number; state: 'active' | 'settled' | 'unknown'; result?: string; job?: string; controller: AbortController; deadline: number; execution?: string; timer?: ReturnType<typeof setTimeout>; done?: Promise<unknown>; detachRpc?: () => void;
+interface Resource { run: string; sessionID: string; challengeId: string; callID: string; tool: string; httpSlots?: number; state: 'active' | 'settled' | 'unknown'; result?: string; job?: string;
+  /** r36: `outputSources` keys (HTTP captures) created by this call; their `seq` moves to the `tool.settled` record when the call settles. */
+  outputKeys?: string[]; controller: AbortController; deadline: number; execution?: string; timer?: ReturnType<typeof setTimeout>; done?: Promise<unknown>; detachRpc?: () => void;
   /** Hashed/structured facts of the captured result (status, body sha256, sizes) feeding outcomeFingerprint; never raw bytes. */
   outcome?: Record<string, unknown> }
 interface TaskStopResult { state: 'stopped' | 'unknown' | 'completed' | 'failed'; resources: 'settled' | 'unknown'; sessionAbort: 'confirmed' | 'unknown' | 'not_required'; executionRef?: string }
@@ -329,7 +331,11 @@ export class ControlService {
     return e as Execution & {version:string};
   }
   private readonly fileSources = new Map<string,{sha256:string;source:ArtifactSource}>();
-  private readonly outputSources = new Map<string, {source: ArtifactSource; bytes?: Buffer; complete?: boolean}>();
+  /**
+   * Host-captured outputs by resource ref (HTTP capture id or job id). r36: `settled` marks a ref citable as workbook evidence (HTTP at capture;
+   * a job only at a known terminal result, never `cleanup_unknown`); `seq` is the audit seq of its `tool.settled` record once settled.
+   */
+  private readonly outputSources = new Map<string, {source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; seq: number; terminalResult?: string}>();
   /** Display-only numbers at a hand-back boundary, all from existing host records; carries no advice. */
   private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; closuresSinceReview?: number; unreviewedRefutations?: number } {
     const now = Date.now(), dispatches: Record<string, number> = {};
@@ -678,7 +684,7 @@ export class ControlService {
       else if(part.state?.status==='completed') {
         const rawName=typeof part.state?.input?.name==='string'&&part.state.input.name.trim()?part.state.input.name.trim():this.pendingSkillCalls.get(pendingKey);
         this.pendingSkillCalls.delete(pendingKey);
-        this.recordCompletedSkill(binding,rawName);
+        this.recordCompletedSkill(binding,rawName,part.callID);
       }
     }
     if(!CHALLENGE_ROLES.includes(binding.role)||!binding.challengeId)return;
@@ -710,13 +716,27 @@ export class ControlService {
     const scope:ProcessScope={run:this.options.runId??'run',challenge,session:binding.sessionID,role:'coordinator',
       message:typeof body.messageID==='string'?body.messageID:undefined,call:typeof body.callID==='string'?body.callID:undefined};
     let note:{id:number;sequence:number};
-    try{note=store.note(scope,args,ref=>this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===scope.run&&p.source.challenge===challenge)||store.hasRef(ref)) as {id:number;sequence:number};}
+    try{note=store.note(scope,args,ref=>this.isValidEvidenceRef(scope.run,challenge,store,ref)) as {id:number;sequence:number};}
     catch(error){if(error instanceof NoteRefused)throw new ControlDenied(error.message);throw error;}
     this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,note);
     return note;
   }
+  /** Settled host-captured `http`/`job` output of this run and challenge (r36: citable directly as workbook evidence). */
+  private settledOutput(ref:string,run:string,challenge:string) {
+    const out=this.outputSources.get(ref);
+    return out&&out.settled&&out.source.run===run&&out.source.challenge===challenge&&(out.source.kind==='http'||out.source.kind==='job')?out:undefined;
+  }
+  /** One rule for workbook `evidence_refs`: a publication of this run/challenge, a settled http/job resource of it, or a stored episode/lesson version. */
+  private isValidEvidenceRef(run:string,challenge:string,store:ExperienceStore,ref:string):boolean {
+    if(this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===run&&p.source.challenge===challenge))return true;
+    if(store.hasRef(ref))return true;
+    return this.settledOutput(ref,run,challenge)!==undefined;
+  }
   private challengeRefKinds(run:string,challenge:string):Map<string,string> {
-    return new Map(this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===challenge).map(p=>[p.ref,p.source.kind]));
+    const kinds=new Map<string,string>();
+    for(const [ref] of this.outputSources){const out=this.settledOutput(ref,run,challenge);if(out)kinds.set(ref,out.source.kind);}
+    for(const p of this.publicationSnapshot())if(p.source.run===run&&p.source.challenge===challenge)kinds.set(p.ref,p.source.kind);
+    return kinds;
   }
   /** Mechanical provenance & audit-sequence facts for Coordinator/Critic workbook views; never judges truth. */
   private auditProvenance(run:string,challenge:string,rows:any[]) {
@@ -737,6 +757,7 @@ export class ControlService {
       }
       if(a.op==='workbook.entry'&&d&&d.challenge===challenge&&typeof d.id==='number')entrySeq.set(d.id,a.seq);
     }
+    for(const [ref] of this.outputSources){const out=this.settledOutput(ref,run,challenge);if(out&&!refSeq.has(ref))refSeq.set(ref,out.seq);}
     const unreviewedRefutations=activeEntries(rows)
       .filter(e=>(e.slot==='refuted'||(e.slot==='hypotheses'&&e.status==='refuted'))&&entrySeq.has(e.id)&&!isRefutationReviewed({id:e.id,challenge,seq:entrySeq.get(e.id)!},reviews))
       .sort((a,b)=>entrySeq.get(a.id)!-entrySeq.get(b.id)!)
@@ -757,12 +778,7 @@ export class ControlService {
     if(role!=='domain-solver'||!settings.methodIndex||!settings.skillReferences||!store||!settings.workbook)return null;
     if(!activeEntries(store.allRecords(this.options.runId??'run',challenge)).length)return null;
     const ordered=[...this.audit].sort((x,y)=>x.seq-y.seq);
-    let lastRedirectSeq:number|null=null;
-    for(const a of ordered) {
-      if(!a.allow||a.op!=='progress.note'||a.role!=='coordinator')continue;
-      const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
-      if(d&&d.route==='redirect'&&this.coordinatorRedirectApplies(d,challenge))lastRedirectSeq=a.seq;
-    }
+    const lastRedirectSeq=this.latestRedirectSeq(challenge);
     let firstWorkbookSeq:number|null=null,lastNewFileSeq:number|null=null,lastUnknownBlockSeq:number|null=null,lastReviewOrRedirectSeq:number|null=lastRedirectSeq;
     const deliveredFiles=new Set<string>();
     for(const a of ordered) {
@@ -788,6 +804,35 @@ export class ControlService {
     if(firstWorkbookSeq!==null&&effectiveDeliverySeq<firstWorkbookSeq)return {deliveredFiles};
     if(lastReviewOrRedirectSeq!==null&&effectiveDeliverySeq<lastReviewOrRedirectSeq)return {deliveredFiles};
     return null;
+  }
+  /** Audit `seq` of the latest admitted Coordinator `progress.note(route="redirect")` that applies to the challenge, or null. */
+  private latestRedirectSeq(challenge:string):number|null {
+    let last:number|null=null;
+    for(const a of this.audit) {
+      if(!a.allow||a.op!=='progress.note'||a.role!=='coordinator')continue;
+      const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
+      if(d&&d.route==='redirect'&&this.coordinatorRedirectApplies(d,challenge)&&(last===null||a.seq>last))last=a.seq;
+    }
+    return last;
+  }
+  /**
+   * r36: `skill/ref.md` keys of admitted `context.presented` records. `peerRole`: other sessions of the same challenge and role after the
+   * latest applicable redirect (the dedup set for unnamed peer relays). `own`: this session at any time (a post-compaction re-send is never deduped).
+   */
+  private presentedSkillFiles(binding:Binding,lastRedirectSeq:number|null):{peerRole:Set<string>;own:Set<string>} {
+    const peerRole=new Set<string>(),own=new Set<string>();
+    for(const a of this.audit) {
+      if(!a.allow||a.op!=='context.presented')continue;
+      const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
+      const sr=d?.skill_references as Record<string,unknown>|undefined;
+      if(!sr||!Array.isArray(sr.files))continue;
+      const keys=sr.files.filter((f):f is string=>typeof f==='string');
+      if(a.sessionID===binding.sessionID){for(const f of keys)own.add(f);continue;}
+      if(a.role!==binding.role||(d!.challenge??a.challengeId)!==binding.challengeId)continue;
+      if(lastRedirectSeq!==null&&a.seq<=lastRedirectSeq)continue;
+      for(const f of keys)peerRole.add(f);
+    }
+    return {peerRole,own};
   }
   /** Installed reference files whose `skill/ref.md` key is not yet presented for the challenge; a failed installed-skill read folds into no hint. */
   private async undeliveredSkillRefs(deliveredFiles:ReadonlySet<string>):Promise<{undelivered_skill_refs?:string[]}> {
@@ -1027,7 +1072,10 @@ export class ControlService {
   }
   private installedSkillsPromise?: Promise<InstalledSkill[]>;
   private readonly pendingSkillCalls = new Map<string, string>();
-  private readonly sessionSkillLoads = new Map<string, { sessionID: string; challengeId: string; role: Role; skills: string[]; order: number }>();
+  /** Call keys (`sessionID/callID`) whose `skill` completion has already been recorded, so duplicate `tool.after` + `process.event` notifications never refresh `auditSeq` across a redirect. */
+  private readonly completedSkillCalls = new Set<string>();
+  /** Successful working-role `skill` loads per session; each Skill keeps its load order and the audit `seq` current when it was recorded. */
+  private readonly sessionSkillLoads = new Map<string, { sessionID: string; challengeId: string; role: Role; skills: Array<{ name: string; order: number; auditSeq: number }>; order: number }>();
   private skillLoadOrder = 0;
   private readonly presentedSessions = new Set<string>();
   /** Reference bodies of loaded Skills: read once per run from the fixed copy under skillRoot, never re-read. */
@@ -1063,17 +1111,28 @@ export class ControlService {
     }
     return this.installedSkillsPromise;
   }
-  private recordCompletedSkill(binding: Binding | undefined, skillName: unknown): void {
+  private recordCompletedSkill(binding: Binding | undefined, skillName: unknown, callID?: unknown): void {
     if (!binding || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return;
     if (typeof skillName !== 'string') return;
     const name = skillName.trim();
     if (!name) return;
+    if (typeof callID === 'string' && callID) {
+      const key = `${binding.sessionID}/${callID}`;
+      if (this.completedSkillCalls.has(key)) return;
+      this.completedSkillCalls.add(key);
+    }
     const existing = this.sessionSkillLoads.get(binding.sessionID);
     if (!existing) {
-      this.sessionSkillLoads.set(binding.sessionID, { sessionID: binding.sessionID, challengeId: binding.challengeId, role: binding.role, skills: [name], order: ++this.skillLoadOrder });
-    } else if (!existing.skills.includes(name)) {
-      existing.skills.push(name);
-      existing.order = ++this.skillLoadOrder;
+      const order = ++this.skillLoadOrder;
+      this.sessionSkillLoads.set(binding.sessionID, { sessionID: binding.sessionID, challengeId: binding.challengeId, role: binding.role, skills: [{ name, order, auditSeq: this.seq }], order });
+    } else {
+      const known = existing.skills.find(s => s.name === name);
+      // A repeated load keeps its order but moves its audit position, so a reload after a redirect counts as a fresh peer load.
+      if (known) known.auditSeq = this.seq;
+      else {
+        existing.order = ++this.skillLoadOrder;
+        existing.skills.push({ name, order: existing.order, auditSeq: this.seq });
+      }
     }
     if (this.contextSettings().skillReferences) void this.skillReferenceFiles(name);
   }
@@ -1160,11 +1219,13 @@ export class ControlService {
    */
   private async takeSkillReferences(binding: Binding): Promise<{ assembled: AssembledSkillReferences; updates: Array<{ name: string; files: string[]; seq: number }> } | undefined> {
     if (!this.contextSettings().skillReferences || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
-    const ownLoads = this.sessionSkillLoads.get(binding.sessionID)?.skills ?? [];
+    const ownLoads = (this.sessionSkillLoads.get(binding.sessionID)?.skills ?? []).map(s => s.name);
+    // r36: a same-challenge Coordinator redirect cuts peer force: only peer loads recorded after it still relay to this session.
+    const lastRedirectSeq = binding.challengeId ? this.latestRedirectSeq(binding.challengeId) : null;
     const peerLoads = binding.challengeId
       ? [...this.sessionSkillLoads.values()]
           .filter(e => e.sessionID !== binding.sessionID && e.challengeId === binding.challengeId && ['recon', 'domain-solver', 'reference'].includes(e.role))
-          .flatMap(e => e.skills.map(name => ({ name, order: e.order })))
+          .flatMap(e => e.skills.filter(s => lastRedirectSeq === null || s.auditSeq > lastRedirectSeq).map(s => ({ name: s.name, order: e.order })))
           .sort((a, b) => a.order - b.order)
           .map(e => e.name)
       : [];
@@ -1177,6 +1238,7 @@ export class ControlService {
     const state = this.effectiveSkillReferences(binding.sessionID);
     const groups: SkillReferenceGroup[] = [];
     const touchedSkills = new Set<string>();
+    let presented: { peerRole: Set<string>; own: Set<string> } | undefined;
     for (const name of loadedSkills) {
       const files = await this.skillReferenceFiles(name);
       const done = state.get(name);
@@ -1185,9 +1247,24 @@ export class ControlService {
       const text = texts.filter(t => !done || t.seq > done.seq).map(t => t.text).join('\n');
       const named = matchDispatchReferenceNames(text, files.map(f => f.file.replace(/\.md$/, ''))).map(b => files.find(f => f.file === `${b}.md`)!);
       if (!done) {
-        touchedSkills.add(name);
-        if (named.length) groups.push({ name, files: named, listed: files.filter(f => !named.includes(f)), targeted: true, trigger: effective.get(name) });
-        else groups.push({ name, files, trigger: effective.get(name) });
+        if (named.length) {
+          touchedSkills.add(name);
+          groups.push({ name, files: named, listed: files.filter(f => !named.includes(f)), targeted: true, trigger: effective.get(name) });
+        } else if (files.reduce((sum, f) => sum + f.bytes, 0) > SKILL_REFERENCES_MAX_BYTES) {
+          // r36: an unnamed Skill over the cap is never blind-filled by alphabetical prefix; every file is listed and a later naming supplements it.
+          touchedSkills.add(name);
+          groups.push({ name, files: [], listed: files, targeted: false, trigger: effective.get(name) });
+        } else {
+          // r36: an unnamed peer relay is skipped when another same-role session of this challenge was already presented every file of it
+          // since the latest redirect; cross-role relays, namings and post-compaction re-sends are unaffected.
+          if (effective.get(name) === 'peer' && files.length) {
+            presented ??= this.presentedSkillFiles(binding, lastRedirectSeq);
+            const resend = files.some(f => presented!.own.has(`${name}/${f.file}`));
+            if (!resend && files.every(f => presented!.peerRole.has(`${name}/${f.file}`))) continue;
+          }
+          touchedSkills.add(name);
+          groups.push({ name, files, trigger: effective.get(name) });
+        }
       } else {
         const fresh = named.filter(f => !done.files.has(f.file));
         if (fresh.length) {
@@ -1243,7 +1320,7 @@ export class ControlService {
       .filter(e => e.sessionID !== binding.sessionID && e.challengeId === binding.challengeId && e.role === binding.role)
       .sort((a, b) => b.order - a.order);
     for (const entry of prior) {
-      const matched = entry.skills.map(name => byName.get(name)).filter((s): s is InstalledSkill => !!s);
+      const matched = entry.skills.map(s => byName.get(s.name)).filter((s): s is InstalledSkill => !!s);
       if (matched.length > 0) {
         return { note: PRIOR_SKILL_NOTE, records: matched.map(s => ({ name: s.name, version: `sha256:${s.sha256.slice(0, 12)}`, source: 'product' as const })) };
       }
@@ -1272,7 +1349,7 @@ export class ControlService {
     const settings=this.contextSettings();
     // The Recovery Critic gets the same method_index as the Coordinator, to check a skill/reference capabilityGap against what this run installed.
     const installed=(binding.role==='coordinator'||binding.role==='recovery-critic')&&settings.methodIndex?await this.getInstalledSkills():[];
-    const methodIndex=installed.map(s=>s.line);
+    const methodIndex=formatMethodIndex(installed);
     // The intake digest is part of the version: a changed submission snapshot or challenge environment never leaves a stale `unchanged`.
     const intake=this.intakeProjection(binding,clean),intakeHash=intake?digest(intake):undefined;
     const current=coordinatorBase(workbook.view,digest),version=intakeHash?digest({workbook:current.hash,intake:intakeHash}):current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
@@ -1300,7 +1377,7 @@ export class ControlService {
   }
   private async prepareReferenceContext(binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
     const installed=await this.getInstalledSkills();
-    const methodIndex=this.contextSettings().methodIndex?installed.map(s=>s.line):[];
+    const methodIndex=this.contextSettings().methodIndex?formatMethodIndex(installed):[];
     const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     const placement=body.placement;
     const isInitialFull=!visible&&placement!=='compacting'&&!this.presentedSessions.has(binding.sessionID);
@@ -1369,7 +1446,7 @@ export class ControlService {
     const settings=this.contextSettings(),summaryMode=settings.index==='summary';
     const isMethodRole=binding.role==='recon'||binding.role==='domain-solver';
     const installed=isMethodRole&&(settings.methodIndex||settings.priorSkills)?await this.getInstalledSkills():[];
-    const methodIndex=isMethodRole&&settings.methodIndex?installed.map(s=>s.line):[];
+    const methodIndex=isMethodRole&&settings.methodIndex?formatMethodIndex(installed):[];
     const skillRefsResult=isMethodRole&&placement!=='compacting'?await this.takeSkillReferences(binding):undefined;
     const skillRefs=skillRefsResult?.assembled;
     const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(binding,challenge,state.publications)):null;
@@ -1658,13 +1735,14 @@ export class ControlService {
     return { sessions, total };
   }
 
-  private record(sessionID: string, op: string, allow: boolean, reason?: string, detail?: unknown): void {
+  private record(sessionID: string, op: string, allow: boolean, reason?: string, detail?: unknown): number {
     const binding = this.bindings.get(sessionID);
     const record: AuditRecord = { seq: ++this.seq, t: Date.now() - this.startedAt, at: Date.now(), sessionID, op, allow,
       ...(reason ? { reason } : {}), ...(detail === undefined ? {} : { detail }),
       ...(binding ? { role: binding.role } : {}), ...(binding?.challengeId ? { challengeId: binding.challengeId } : {}) };
     this.audit.push(record);
     this.options.onAudit?.(record);
+    return record.seq;
   }
 
   private async refreshObserved(): Promise<void> {
@@ -2029,7 +2107,7 @@ export class ControlService {
         if(binding.role==='domain-solver'&&!(args&&typeof args==='object'&&typeof (args as any).slot==='string'))throw new ControlDenied('solver notes must be workbook entries with slot');
         // Candidate material comes from solving: only the Solver proposes or withdraws candidate entries (team-decision §6.1).
         if(binding.role!=='domain-solver'&&args&&typeof args==='object'&&(args as any).slot==='candidate')throw new ControlDenied('candidate entries are written by the Domain Solver only');
-        try{const note=store.note(scope,args,ref=>this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===scope.run&&p.source.challenge===scope.challenge)||store.hasRef(ref));if((args as any).kind==='handoff')return {execute:()=>this.freezeHandoff(binding,note,scope)};const written=this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,note as {id:number;sequence:number});return written?.warnings.length?{...note,warnings:written.warnings}:note;}
+        try{const note=store.note(scope,args,ref=>this.isValidEvidenceRef(scope.run,scope.challenge,store,ref));if((args as any).kind==='handoff')return {execute:()=>this.freezeHandoff(binding,note,scope)};const written=this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,note as {id:number;sequence:number});return written?.warnings.length?{...note,warnings:written.warnings}:note;}
         catch(error){if(error instanceof NoteRefused)throw new ControlDenied(error.message);if((error as {code?:string}).code?.startsWith('ERR_SQLITE'))this.pauseProcess(binding,scope.call);throw error;}
       }
       return {execute:async()=>{
@@ -2288,7 +2366,7 @@ export class ControlService {
               } });
             if(!captured) throw new ControlDenied('http capture');
             operation.outcome={status:captured.http.status,bodySha256:createHash('sha256').update(captured.bytes).digest('hex'),bodyBytes:captured.bytes.length,complete:captured.complete};
-            if(operation.execution) this.outputSources.set(resource,{source:{...this.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete});
+            if(operation.execution) {this.outputSources.set(resource,{source:{...this.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,seq:this.seq});operation.outputKeys=[resource];}
             result=operation.execution?{...response,resource}:response;
           } else if (name === 'http.batch') {
             const items = args.requests as Array<Record<string, unknown>>;
@@ -2316,7 +2394,10 @@ export class ControlService {
                     return admission;
                   } });
                 if (!captured) throw new ControlDenied('http capture');
-                if (operation.execution) this.outputSources.set(itemResource, {source:{...this.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete});
+                if (operation.execution) {
+                  this.outputSources.set(itemResource, {source:{...this.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,seq:this.seq});
+                  (operation.outputKeys ??= []).push(itemResource);
+                }
                 return { ok: true, ...response, ...(operation.execution ? { resource: itemResource } : {}) };
               } catch (error) {
                 if (operation.controller.signal.aborted) return { ok: false, error: operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' };
@@ -2341,7 +2422,7 @@ export class ControlService {
               association={version:e.version,preparation:args.preparation,execution:e.ref,argv:args.argv,files:preparation.files,metadata:preparation.metadata,before:'matched',after:'pending',continuousIntegrity:'unknown',undeclaredDependencies:'unknown'};
               this.record(binding.sessionID,'verification.job.input',true,undefined,structuredClone(association));
             }
-            result = await this.jobs.run(jobBinding, args, { signal: operation.controller.signal, deadline: operation.deadline, onRegistered: job => { operation.job = job; if(operation.execution) this.outputSources.set(job,{source:{...this.source(binding,'job',job,operation.execution),callID:call}}); } });
+            result = await this.jobs.run(jobBinding, args, { signal: operation.controller.signal, deadline: operation.deadline, onRegistered: job => { operation.job = job; if(operation.execution) this.outputSources.set(job,{source:{...this.source(binding,'job',job,operation.execution),callID:call},settled:false,seq:this.seq}); } });
             const done = this.jobs.waitSettled(jobBinding, operation.job!).then(async terminal=>{
               // Keep the existing verification record/evidence shape; excerpts are reply-only diagnostics.
               const {excerpts,...snapshot}=terminal;
@@ -2357,7 +2438,7 @@ export class ControlService {
               catch(error){this.pauseProcess(binding,call);throw error;}
               finally {
                 this.settleResource(operation, snapshot.reapIncomplete ? 'cleanup_unknown' : snapshot.state, snapshot.exitCode,
-                  this.jobs.terminalStreams(jobBinding, snapshot.job), { state: snapshot.state, signal: snapshot.signal, digests: this.jobs.streamDigests(jobBinding, snapshot.job) });
+                  this.jobs.terminalStreams(jobBinding, snapshot.job), { state: snapshot.state, signal: snapshot.signal, digests: this.jobs.streamDigests(jobBinding, snapshot.job) }, !snapshot.reapIncomplete);
               }
             }).catch(error=>this.record(binding.sessionID,'process.terminal',false,'storage failure',String(error)));
             // Decision prototype: retain the same RPC/call until terminal cleanup, without a model polling loop.
@@ -2533,7 +2614,7 @@ export class ControlService {
     return { materialsDir: challenge.materialsDir, publishedDir: join(base, 'published'), workDir: join(base, 'work', binding.sessionID), ...callbacksDir };
   }
   private jobBinding(binding: Binding, roots: WorkspaceRoots): JobBinding { return { sessionId: binding.sessionID, challengeId: binding.challengeId!, ...roots }; }
-  private settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>): void {
+  private settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>, jobTerminalConfirmed = false): void {
     if (resource.state === 'settled') return;
     resource.state = result === 'cleanup_unknown' ? 'unknown' : 'settled';
     resource.result = result;
@@ -2544,10 +2625,19 @@ export class ControlService {
     // The call's arguments are deliberately excluded, so a renamed script or changed argv with the same result keeps the same fingerprint.
     const outcomeFingerprint = fingerprintJson({ tool: resource.tool, result, ...(exitCode !== undefined ? { exitCode } : {}),
       ...(streams ? { streams } : {}), ...(resource.outcome ?? {}), ...(outcome ?? {}) }).slice(0, 16);
-    this.record(resource.sessionID, 'tool.settled', resource.state === 'settled', undefined, {
+    const settledSeq = this.record(resource.sessionID, 'tool.settled', resource.state === 'settled', undefined, {
       callID: resource.callID, tool: resource.tool, job: resource.job, result,
       ...(exitCode !== undefined ? { exitCode } : {}), ...(streams ? { streams } : {}), outcomeFingerprint
     });
+    // r36: captured outputs take the exact seq returned by `tool.settled` (immune to synchronous onAudit re-entry);
+    // a job ref becomes citable only when `jobs.waitSettled` confirms a known terminal result (never on outer catch or cleanup_unknown).
+    for (const key of resource.outputKeys ?? []) { const out = this.outputSources.get(key); if (out) out.seq = settledSeq; }
+    const jobOut = resource.job !== undefined ? this.outputSources.get(resource.job) : undefined;
+    if (jobOut) {
+      jobOut.terminalResult = result;
+      jobOut.seq = settledSeq;
+      if (jobTerminalConfirmed && result !== 'cleanup_unknown') jobOut.settled = true;
+    }
     if (resource.state === 'settled') this.noteSolverOutcome(resource, outcomeFingerprint);
   }
   private async cancelResources(sessionID?: string): Promise<void> {
@@ -2838,7 +2928,7 @@ export class ControlService {
       const callID = typeof body.callID === 'string' ? body.callID : '';
       const name = callID ? this.pendingSkillCalls.get(`${sessionID}/${callID}`) : undefined;
       if (callID) this.pendingSkillCalls.delete(`${sessionID}/${callID}`);
-      if (name) this.recordCompletedSkill(this.bindings.get(sessionID), name);
+      if (name) this.recordCompletedSkill(this.bindings.get(sessionID), name, callID);
       return { ok: true };
     }
     if (body.tool === 'task') {

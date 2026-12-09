@@ -644,6 +644,8 @@ describe('Suite E: skill_references delivery after a successful skill load', () 
     const big = (tag: string, bytes: number) => `# ${tag}\n` + 'x'.repeat(bytes - tag.length - 3);
     writeSkill(skillRoot, 'synth-big', { 'c-third.md': big('c', 10_000), 'a-first.md': big('a', 10_000), 'b-second.md': big('b', 10_000), 'd-fourth.md': big('d', 100) });
     const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    // r36: a Skill over 24 KB is never blind-filled without a naming (every file is only listed); a multi-file naming keeps the cap rules.
+    (service as any).recordDispatchText('recon-1', 'read a-first, b-second, c-third and d-fourth');
     await load(service, 'recon-1', 'synth-big');
     const body = parseBody(await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version }));
     const sent = body.skill_references.files;
@@ -659,6 +661,8 @@ describe('Suite E: skill_references delivery after a successful skill load', () 
     const cjk = (n: number) => '測'.repeat(n);
     writeSkill(skillRoot, 'synth-cjk', { 'a.md': cjk(5000), 'b.md': cjk(3200), 'c.md': 'tail' });
     const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
+    // 24,604 UTF-8 bytes (8,204 characters) is over the cap: named explicitly so the whole-file cap rule (not the r36 listing) applies.
+    (service as any).recordDispatchText('recon-1', 'read a.md, b.md and c.md');
     await load(service, 'recon-1', 'synth-cjk');
     const body = parseBody(await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version }));
     expect(body.skill_references.files.map((f: any) => [f.file, f.bytes])).toEqual([['a.md', 15000]]);
@@ -840,17 +844,17 @@ describe('Suite F: dispatch-named skill_references (closed-set file names, per-f
     expect(parseBody(await next(service, 'recon-1', full.version, 'c3')).skill_references).toBeUndefined();
   });
 
-  it('falls back to the alphabetical 24 KB prefix when the dispatch names no reference file', async () => {
+  it('lists every file of a Skill over 24 KB (no alphabetical blind fill) when the dispatch names no reference file (r36)', async () => {
     const { skillRoot, service } = makeFixture();
     writeSkill(skillRoot, 'synth-web', eight());
     const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
     dispatchText(service, 'recon-1', 'investigate the login flow; mention of auth, jwt and templates alone must not match');
     loadQuiet(service, 'recon-1', 'synth-web');
     const res = await next(service, 'recon-1', full.version, 'c1');
-    expect(files(res)).toEqual(['synth-web/auth-jwt.md', 'synth-web/deser.md', 'synth-web/file-upload.md']);
-    expect(parseBody(res).skill_references.remaining).toBe('remaining: ' + ['injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
+    expect(files(res)).toEqual([]);
+    expect(parseBody(res).skill_references.remaining).toBe('remaining: ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
     await service.handle('recon-1', 'model.call', { agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'm2', contextDeliveries: [{ version: res.version, placement: 'tool.execute.after', callID: 'c1' }] });
-    expect((service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail as any).skill_references.targeted).toBe(false);
+    expect((service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail as any).skill_references).toEqual({ count: 0, bytes: 0, targeted: false, files: [], triggers: [] });
   });
 
   it('supplements a later-named file once after a resume dispatch, for both an alphabetical-prefix and a targeted first delivery', async () => {
@@ -861,7 +865,7 @@ describe('Suite F: dispatch-named skill_references (closed-set file names, per-f
       if (first) dispatchText(service, 'recon-1', `use ${first}`);
       loadQuiet(service, 'recon-1', 'synth-web');
       const a = await next(service, 'recon-1', full.version, 'c1');
-      expect(files(a)).toEqual(first ? ['synth-web/template-and-expression.md'] : ['synth-web/auth-jwt.md', 'synth-web/deser.md', 'synth-web/file-upload.md']);
+      expect(files(a)).toEqual(first ? ['synth-web/template-and-expression.md'] : []);
       await expect(next(service, 'recon-1', full.version, 'c2')).resolves.toEqual({ version: full.version, unchanged: true });
 
       // A resume dispatch names a file that fell into `remaining` (and one already delivered): only the new file is sent, once, as a supplement.
@@ -870,7 +874,8 @@ describe('Suite F: dispatch-named skill_references (closed-set file names, per-f
       expect(b.supplement).toBe(true);
       expect(b.version).toBe(full.version);
       expect(parseBody(b).mode).toBe('delta');
-      expect(files(b)).toEqual(['synth-web/xxe-and-xml-parsers.md']);
+      // r36: after an unnamed listing-only first delivery both named files are new; after a targeted one only the new file is.
+      expect(files(b)).toEqual(first ? ['synth-web/xxe-and-xml-parsers.md'] : ['synth-web/auth-jwt.md', 'synth-web/xxe-and-xml-parsers.md']);
       await expect(next(service, 'recon-1', full.version, 'c4')).resolves.toEqual({ version: full.version, unchanged: true });
       // A resume that names nothing new sends nothing.
       dispatchText(service, 'recon-1', 'continue with the same files');
@@ -898,9 +903,13 @@ describe('Suite F: dispatch-named skill_references (closed-set file names, per-f
     writeSkill(nameless.skillRoot, 'synth-web', eight());
     const f2 = await prepare(nameless.service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
     loadQuiet(nameless.service, 'recon-1', 'synth-web');
-    expect(files(await next(nameless.service, 'recon-1', f2.version, 'c1'))).toHaveLength(3);
+    const listed = await next(nameless.service, 'recon-1', f2.version, 'c1');
+    expect(files(listed)).toEqual([]);
+    expect(parseBody(listed).skill_references.remaining).toBe('remaining: ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
     await prepare(nameless.service, 'recon-1', { placement: 'compacting' });
-    expect(files(await prepare(nameless.service, 'recon-1', { messageID: 'm2', placement: 'chat.message' }))).toEqual(['synth-web/auth-jwt.md', 'synth-web/deser.md', 'synth-web/file-upload.md']);
+    const relisted = await prepare(nameless.service, 'recon-1', { messageID: 'm2', placement: 'chat.message' });
+    expect(files(relisted)).toEqual([]);
+    expect(parseBody(relisted).skill_references.remaining).toBe('remaining: ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
   });
 
   it('keeps dispatch namings per session and never delivers to coordinator, engineer or recovery-critic', async () => {
@@ -912,8 +921,10 @@ describe('Suite F: dispatch-named skill_references (closed-set file names, per-f
     loadQuiet(service, 'recon-1', 'synth-web');
     loadQuiet(service, 'recon-2', 'synth-web');
     expect(files(await next(service, 'recon-1', full.version, 'c1'))).toEqual(['synth-web/xxe-and-xml-parsers.md']);
-    // The other session loaded the same Skill but was never told about that file: fallback, not recon-1's naming.
-    expect(files(await next(service, 'recon-2', full2.version, 'c1'))).toEqual(['synth-web/auth-jwt.md', 'synth-web/deser.md', 'synth-web/file-upload.md']);
+    // The other session loaded the same Skill but was never told about that file: the r36 listing, not recon-1's naming.
+    const other = await next(service, 'recon-2', full2.version, 'c1');
+    expect(files(other)).toEqual([]);
+    expect(parseBody(other).skill_references.remaining).toBe('remaining: ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
     for (const id of ['root', 'engineer-1', 'critic-1']) {
       dispatchText(service, id, 'use xxe-and-xml-parsers');
       (service as any).sessionSkillLoads.set(id, { sessionID: id, challengeId: 'X', role: 'recon', skills: ['synth-web'], order: 99 });
@@ -970,7 +981,7 @@ describe('Suite G: dispatch-triggered delivery without a skill load (r10 discret
   const next = (service: ControlService, session: string, visible: string, n: string) =>
     prepare(service, session, { placement: 'tool.execute.after', callID: n, visibleVersion: visible });
 
-  it('delivers nothing when no reference is named; a later load keeps its full alphabetical first delivery', async () => {
+  it('delivers nothing when no reference is named; a later load of a Skill over 24 KB lists every file (r36)', async () => {
     const { skillRoot, service } = makeFixture();
     writeSkill(skillRoot, 'synth-web', eight());
     const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
@@ -978,7 +989,8 @@ describe('Suite G: dispatch-triggered delivery without a skill load (r10 discret
     await expect(next(service, 'recon-1', full.version, 'c1')).resolves.toEqual({ version: full.version, unchanged: true });
     loadQuiet(service, 'recon-1', 'synth-web');
     const res = await next(service, 'recon-1', full.version, 'c2');
-    expect(files(res)).toEqual(['synth-web/auth-jwt.md', 'synth-web/deser.md', 'synth-web/file-upload.md']);
+    expect(files(res)).toEqual([]);
+    expect(parseBody(res).skill_references.remaining).toBe('remaining: ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
     expect(parseBody(res).skill_references.preamble).toBeUndefined();
   });
 
@@ -1049,7 +1061,7 @@ describe('Suite H: peer-triggered delivery from a same-challenge working-role lo
   const next = (service: ControlService, session: string, visible: string, n: string) =>
     prepare(service, session, { placement: 'tool.execute.after', callID: n, visibleVersion: visible });
 
-  it('a reference-role load of the same challenge delivers to the solver with the alphabetical prefix and trigger peer', async () => {
+  it('a reference-role load of the same challenge reaches the solver as trigger peer; a Skill over 24 KB is only listed (r36)', async () => {
     const { skillRoot, service } = makeFixture();
     writeSkill(skillRoot, 'synth-web', eight());
     const solverFull = await prepare(service, 'solver-1', { messageID: 'm1', placement: 'chat.message' });
@@ -1058,11 +1070,12 @@ describe('Suite H: peer-triggered delivery from a same-challenge working-role lo
     loadQuiet(service, 'ref-x1', 'synth-web');
     const res = await next(service, 'solver-1', solverFull.version, 'c1');
     expect(res.supplement).toBe(true);
-    expect(files(res)).toEqual(['synth-web/auth-jwt.md', 'synth-web/deser.md', 'synth-web/file-upload.md']);
+    expect(files(res)).toEqual([]);
+    expect(parseBody(res).skill_references.remaining).toBe('remaining: ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
     expect(parseBody(res).skill_references.preamble).toContain('SKILL.md');
     await service.handle('solver-1', 'model.call', { agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID: 'm2', contextDeliveries: [{ version: res.version, placement: 'tool.execute.after', callID: 'c1' }] });
-    expect((service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail as any).skill_references.triggers)
-      .toEqual(['peer', 'peer', 'peer']);
+    expect((service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail as any).skill_references)
+      .toEqual({ count: 0, bytes: 0, targeted: false, files: [], triggers: [] });
     // One-shot for the receiving session; the peer load never enters its own load history.
     // (The model.call above moves the version, so the next projection is a delta; assert no block, not unchanged.)
     expect((service as any).sessionSkillLoads.get('solver-1')).toBeUndefined();
@@ -1103,6 +1116,8 @@ describe('Suite H: peer-triggered delivery from a same-challenge working-role lo
     await expect(next(service, 'solver-1', solverFull.version, 'c1')).resolves.toEqual({ version: solverFull.version, unchanged: true });
     // The same challenge's recon load does.
     loadQuiet(service, 'recon-2', 'synth-web');
-    expect(files(await next(service, 'solver-1', solverFull.version, 'c2'))).toHaveLength(3);
+    const relayed = await next(service, 'solver-1', solverFull.version, 'c2');
+    expect(files(relayed)).toEqual([]);
+    expect(parseBody(relayed).skill_references.remaining).toBe('remaining: ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
   });
 });

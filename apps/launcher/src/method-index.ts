@@ -3,8 +3,12 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const INDEX_HEAD_CHARS = 72;
-/** One `method_index` per installed library: skill line plus per-reference usage notes. */
-export const METHOD_INDEX_MAX_BYTES = 3072;
+/** UTF-8 bytes of the JSON-serialized `method_index` array (one per installed library); enforced by `formatMethodIndex`. */
+export const METHOD_INDEX_MAX_BYTES = 6144;
+/** Categories inferred from a Skill name prefix (`web-*` -> `web`); anything else without a frontmatter `category` is `general`. */
+export const KNOWN_SKILL_CATEGORIES = ['web', 'reverse', 'pwn', 'crypto', 'misc', 'mobile', 'general'] as const;
+/** Head length (characters) of a compact `method_index` line. */
+export const COMPACT_HEAD_CHARS = 48;
 /** OpenCode 1.19.3 native `skill` samples `<skill_files>` at 10 entries; keep every Skill at or below this cap. */
 export const MAX_SKILL_REFERENCES = 10;
 export const PRIOR_SKILL_NOTE = '上一輪同題同角色曾載入；是否重新載入由你判斷。';
@@ -22,7 +26,11 @@ export interface InstalledSkill {
   references: string[];
   /** Reference basename -> authored one-line usage note (from each `references/*.md` frontmatter `description`). */
   referenceNotes: Record<string, string>;
+  /** Frontmatter `category` (lower-cased) or the name-prefix category, else `general`. */
+  category: string;
   line: string;
+  /** `[<category>] <head> [refs: ...]` without per-reference usage notes; used when full lines exceed the index cap. */
+  compactLine: string;
 }
 
 export interface PriorSkillsPayload {
@@ -41,14 +49,70 @@ function parseFrontmatter(text: string): Record<string, string> | undefined {
   return fields;
 }
 
-/** Formats one compact `method_index` entry (first sentence capped, plus per-reference usage notes, `; `-separated). */
-export function formatMethodIndexLine(name: string, description: string, references: readonly string[], notes?: Readonly<Record<string, string>>): string {
+function indexHead(name: string, description: string, maxChars: number): string {
   const normalized = description.trim().replace(/\s+/g, ' ');
   const firstSentence = normalized.match(/^.*?(?:[。！？]|[.!?](?= |$)|$)/u)?.[0] ?? normalized;
-  const head = Array.from(`${name} — ${firstSentence}`).slice(0, INDEX_HEAD_CHARS).join('');
+  return Array.from(`${name} — ${firstSentence}`).slice(0, maxChars).join('');
+}
+
+/** Formats one compact `method_index` entry (first sentence capped, plus per-reference usage notes, `; `-separated). */
+export function formatMethodIndexLine(name: string, description: string, references: readonly string[], notes?: Readonly<Record<string, string>>): string {
+  const head = indexHead(name, description, INDEX_HEAD_CHARS);
   if (references.length === 0) return head;
   const refs = references.map(r => (notes?.[r] ? `${r} — ${notes[r]}` : r)).join('; ');
   return `${head} [refs: ${refs}]`;
+}
+
+/** Compact entry: `[<category>] <head(<=48 chars)> [refs: r1, r2]`, no per-reference usage notes. */
+export function formatCompactMethodIndexLine(category: string, name: string, description: string, references: readonly string[]): string {
+  const head = `[${category}] ${indexHead(name, description, COMPACT_HEAD_CHARS)}`;
+  return references.length === 0 ? head : `${head} [refs: ${references.join(', ')}]`;
+}
+
+/** Frontmatter `category` (lower-cased, simple token) wins; otherwise a known `<category>-` name prefix; otherwise `general`. */
+export function skillCategory(name: string, frontmatterCategory?: string): string {
+  const declared = frontmatterCategory?.trim().toLowerCase();
+  if (declared && /^[a-z][a-z0-9_-]{0,31}$/.test(declared)) return declared;
+  const prefix = KNOWN_SKILL_CATEGORIES.find(c => c !== 'general' && name.toLowerCase().startsWith(`${c}-`));
+  return prefix ?? 'general';
+}
+
+const jsonBytes = (lines: readonly string[]): number => Buffer.byteLength(JSON.stringify(lines), 'utf8');
+const byCategoryName = (a: InstalledSkill, b: InstalledSkill): number => a.category.localeCompare(b.category) || a.name.localeCompare(b.name);
+
+/**
+ * Bounded `method_index`: the serialized array (`JSON.stringify`, UTF-8 bytes) never exceeds `maxBytes`.
+ * Layer 1: every full line in installed order (no `expandedCategories`). Layer 2: `(category, name)` order, full lines for the expanded
+ * categories and `general`, compact lines for the rest. Layer 3: compact lines for all. Layer 4: minimal `[<category>] <name> (N refs)`
+ * lines, whole lines only, with a `... (+K more skills)` tail when it fits (earlier lines are dropped to make room for it, never the cap).
+ */
+export function formatMethodIndex(skills: readonly InstalledSkill[], options?: { maxBytes?: number; expandedCategories?: ReadonlySet<string> }): string[] {
+  const maxBytes = options?.maxBytes ?? METHOD_INDEX_MAX_BYTES;
+  if (skills.length === 0 || !(maxBytes >= 2)) return [];
+  const expanded = options?.expandedCategories;
+  if (!expanded) {
+    const full = skills.map(s => s.line);
+    if (jsonBytes(full) <= maxBytes) return full;
+  }
+  const sorted = [...skills].sort(byCategoryName);
+  if (expanded) {
+    const mixed = sorted.map(s => (expanded.has(s.category) || s.category === 'general' ? s.line : s.compactLine));
+    if (jsonBytes(mixed) <= maxBytes) return mixed;
+  }
+  const compact = sorted.map(s => s.compactLine);
+  if (jsonBytes(compact) <= maxBytes) return compact;
+  const minimal = sorted.map(s => (s.references.length ? `[${s.category}] ${s.name} (${s.references.length} refs)` : `[${s.category}] ${s.name}`));
+  const out: string[] = [];
+  for (const line of minimal) {
+    if (jsonBytes([...out, line]) > maxBytes) break;
+    out.push(line);
+  }
+  if (out.length === minimal.length) return out;
+  for (let n = out.length; n >= 0; n--) {
+    const withTail = [...out.slice(0, n), `... (+${minimal.length - n} more skills)`];
+    if (jsonBytes(withTail) <= maxBytes) return withTail;
+  }
+  return out;
 }
 
 function isMissingOrNotDir(error: unknown): boolean {
@@ -88,13 +152,16 @@ export async function loadInstalledSkills(skillRoot: string): Promise<InstalledS
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     const references = await loadReferenceNames(join(skillDir, 'references'));
     const referenceNotes = await loadReferenceNotes(join(skillDir, 'references'), references);
+    const category = skillCategory(fields.name, fields.category);
     skills.push({
       name: fields.name,
       description: fields.description,
       sha256,
       references,
       referenceNotes,
-      line: formatMethodIndexLine(fields.name, fields.description, references, referenceNotes)
+      category,
+      line: formatMethodIndexLine(fields.name, fields.description, references, referenceNotes),
+      compactLine: formatCompactMethodIndexLine(category, fields.name, fields.description, references)
     });
   }
   return skills;

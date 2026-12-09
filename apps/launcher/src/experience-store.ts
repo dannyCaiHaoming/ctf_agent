@@ -287,7 +287,7 @@ export class ExperienceStore {
     const args=parsed.data;
     const entry=checkWorkbookEntry(args);
     for(const id of args.related_ids)if(!this.db.prepare('SELECT id FROM recon_turns WHERE id=? AND run_id=? AND challenge_id=?').get(id,s.run,s.challenge))throw new NoteRefused(`related_ids ${id} is not a record of this challenge`);
-    if(args.evidence_refs.some(r=>!validEvidence(r)))throw new NoteRefused('evidence_refs must be complete refs returned by a publish call of this challenge, or episode:id@version / lesson:id@version; shortened or copied-looking refs are not accepted');
+    if(args.evidence_refs.some(r=>!validEvidence(r)))throw new NoteRefused('evidence_refs must be complete refs returned by a publish call, settled http/job resource of this challenge, or episode:id@version / lesson:id@version; shortened or copied-looking refs are not accepted');
     // Check-and-insert in one transaction: only a still-active entry can be superseded, so concurrent writers cannot fork it.
     return this.transaction(()=>{
       if(entry&&args.supersedes!==undefined)this.checkSupersede(s,entry.slot,args.supersedes);
