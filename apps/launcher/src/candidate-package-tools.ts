@@ -23,6 +23,45 @@ function relative(path:string){
  if(path.length>512||path.includes('\\')||path.includes(':')||path.split('/').some(s=>!s||s==='.'||s==='..'||/[\x00-\x1f\x7f]/.test(s)))deny();
  return path.normalize('NFC').toLowerCase();
 }
+export interface CandidateBoundaryFacts {
+  candidateSize: number;
+  sourceRef: string;
+  sourceRange: [number, number];
+  sourceSize: number;
+  sourceKind: ArtifactSource['kind'];
+  fullSourceRange: boolean;
+  leadingOrTrailingWhitespace: boolean;
+  looksStructuredWrapper: boolean;
+}
+/** Non-secret structural checks on exact candidate bytes (never exposes candidate content). */
+export function candidateBoundaryFacts(bytes: Buffer, source: { ref: string; start: number; end: number; size: number; kind: ArtifactSource['kind'] }): CandidateBoundaryFacts {
+  const leadingOrTrailingWhitespace = bytes.length > 0 && (bytes[0]! <= 0x20 || bytes[bytes.length - 1]! <= 0x20);
+  let lo = 0, hi = bytes.length - 1;
+  while (lo <= hi && bytes[lo]! <= 0x20) lo++;
+  while (hi >= lo && bytes[hi]! <= 0x20) hi--;
+  const first = lo <= hi ? bytes[lo] : -1, last = lo <= hi ? bytes[hi] : -1;
+  const looksStructuredWrapper = hi - lo >= 1 && (
+    (first === 0x7b && last === 0x7d) || // { ... }
+    (first === 0x5b && last === 0x5d) || // [ ... ]
+    (first === 0x3c && last === 0x3e)    // < ... >
+  );
+  return {
+    candidateSize: bytes.length,
+    sourceRef: source.ref,
+    sourceRange: [source.start, source.end],
+    sourceSize: source.size,
+    sourceKind: source.kind,
+    fullSourceRange: source.start === 0 && source.end === source.size,
+    leadingOrTrailingWhitespace,
+    looksStructuredWrapper,
+  };
+}
+export function candidateBoundaryWarnings(facts: CandidateBoundaryFacts): string[] {
+  const warnings: string[] = [];
+  if (facts.looksStructuredWrapper) warnings.push(`candidate bytes (${facts.candidateSize}B, range [${facts.sourceRange[0]},${facts.sourceRange[1]}) of ${facts.sourceSize}B ${facts.sourceKind} ref ${facts.sourceRef}) look like a structured wrapper (JSON/HTML/XML) — verify start/end selects only exact submission bytes`);
+  if (facts.leadingOrTrailingWhitespace) warnings.push(`candidate bytes (${facts.candidateSize}B) have leading or trailing whitespace/newline — verify start/end excludes surrounding whitespace`);
+  return warnings;
+}
 export class CandidatePackages {
  constructor(private readonly artifacts:ArtifactPublisher){}
  private async publication(run:string,challenge:string,ref:unknown){
@@ -47,7 +86,9 @@ export class CandidatePackages {
   const manifest:Manifest={schema:1,run,challenge,engineer:{sessionID:ctx.source.sessionID,execution:ctx.source.execution},candidate:{publication:fixed.record,start,end,size:bytes.length,sha256:hash(bytes),encoding:'base64',data:bytes.toString('base64')},files,argv:a.argv,argvStatus:'proposed',extraction:a.extraction,premises:a.premises};
   const serialized=Buffer.from(JSON.stringify(manifest));if(serialized.length>1048576)deny();active();
   const p=await this.artifacts.publish(ctx.dir,ctx.source,serialized,true,{},active);
-  return {version:p.ref,manifestSha256:p.sha256,manifestSize:p.size,snapshotFixed:true,candidateSize:bytes.length,candidateSha256:hash(bytes)};
+  const facts=candidateBoundaryFacts(bytes,{ref:fixed.record.ref,start,end,size:fixed.bytes.length,kind:fixed.record.source.kind});
+  const warnings=candidateBoundaryWarnings(facts);
+  return {version:p.ref,manifestSha256:p.sha256,manifestSize:p.size,snapshotFixed:true,candidateSize:bytes.length,candidateSha256:hash(bytes),...(warnings.length?{warnings}:{})};
  }
  async prepare(run:string,challenge:string,version:string,work:string,active:()=>void){
   const all=async(component:string,path?:string)=>{
@@ -76,6 +117,15 @@ export class CandidatePackages {
   const chunks:Buffer[]=[];let cursor:string|undefined;
   do{const p=await this.read(run,challenge,{version,component:'candidate',...(cursor?{cursor}:{})});chunks.push(Buffer.from(p.data,'base64'));cursor=p.nextCursor??undefined;active();}while(cursor);
   return Buffer.concat(chunks);
+ }
+ async candidateBoundary(run:string,challenge:string,version:string,active:()=>void):Promise<CandidateBoundaryFacts>{
+  const fixed=await this.artifacts.bytes(run,challenge,version);if(fixed.source.kind!=='package')deny();
+  const m=JSON.parse(fixed.bytes.toString('utf8')) as Manifest;
+  if(m.schema!==1||m.run!==run||m.challenge!==challenge||m.engineer.sessionID!==fixed.source.sessionID||m.engineer.execution!==fixed.source.execution)deny();
+  const original=await this.publication(run,challenge,m.candidate.publication.ref);active();
+  const bytes=Buffer.from(m.candidate.data,'base64');
+  if(!Number.isSafeInteger(m.candidate.start)||!Number.isSafeInteger(m.candidate.end)||m.candidate.start<0||m.candidate.end<=m.candidate.start||m.candidate.end>original.bytes.length||original.record.size!==m.candidate.publication.size||original.record.sha256!==m.candidate.publication.sha256||!bytes.equals(original.bytes.subarray(m.candidate.start,m.candidate.end))||bytes.length!==m.candidate.size||hash(bytes)!==m.candidate.sha256)deny();
+  return candidateBoundaryFacts(bytes,{ref:m.candidate.publication.ref,start:m.candidate.start,end:m.candidate.end,size:m.candidate.publication.size,kind:m.candidate.publication.source.kind});
  }
  async read(run:string,challenge:string,args:Record<string,unknown>){
   const parsed=readInput.safeParse(args);if(!parsed.success)deny();const a=parsed.data!;

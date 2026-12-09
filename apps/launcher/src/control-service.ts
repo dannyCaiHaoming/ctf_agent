@@ -30,7 +30,7 @@ export const DEFAULT_TARGET_UNREACHABLE = { refusals: 10, spanMs: 300000 };
 import { JobManager, JobRefused, ToolContainers, type JobBinding } from './job-tools.js';
 import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactSource } from './artifact-tools.js';
 import { VerificationResults,fixEvidence } from './verification-results.js';
-import { CandidatePackages } from './candidate-package-tools.js';
+import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
 import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, writeWorkspace, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
@@ -793,7 +793,10 @@ export class ControlService {
     const run=this.options.runId??'run',warnings:string[]=[];
     if(note.route==='stop_and_report'&&note.skip_review_reason===undefined) {
       const reachability=this.reachability.snapshot(),now=Date.now();
+      // Challenges already confirmed solved by a host-bound judge do not need pre-stop Critic/open-item reminders.
+      const solvedChallenges=new Set(this.completions.snapshot().filter(r=>r.run===run&&r.solved).map(r=>r.challenge));
       for(const ch of note.challenge!==undefined?[note.challenge]:(this.options.challenges??[]).map(c=>c.id)) {
+        if(solvedChallenges.has(ch)) continue;
         const rows=store.allRecords(run,ch);
         if(!reachability[ch]?.active) {
           const {provenance,unreviewedRefutations}=this.auditProvenance(run,ch,rows);
@@ -2074,6 +2077,7 @@ export class ControlService {
       const args=(body.args??{}) as Record<string,unknown>,run=this.options.runId??'run';
       const active=()=>{if(signal?.aborted)throw new ControlDenied('rpc abandoned');this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');if(Date.now()>=this.options.expiresAt)throw new ControlDenied('deadline');if(this.admitted>=this.options.budget.maxModelCalls||this.observed>=this.options.budget.maxObservableTokens)throw new ControlDenied('budget');};
       return {execute:async()=>{
+        let boundaryFacts:CandidateBoundaryFacts|undefined;
         const result=await this.completions.request(run,args,this.options.completionJudges?.[String(args.challenge)],async()=>{
           const oracleFirst=args.result===undefined;
           if(!oracleFirst){const page=await this.verificationResults.read(run,args,r=>this.checkVerification(r),active);
@@ -2081,13 +2085,23 @@ export class ControlService {
           const bytes=await this.packages.candidateBytes(run,String(args.challenge),String(args.version),active);
           // Recheck after bytes are loaded; do not mix results/versions across awaited reads.
           if(!oracleFirst){const check=await this.verificationResults.read(run,args,r=>this.checkVerification(r),active);if(!check.completionAdmission.allowed)throw new ControlDenied(check.completionAdmission.reasons.join('; '));}
-          const finalBytes=await this.packages.candidateBytes(run,String(args.challenge),String(args.version),active);if(!bytes.equals(finalBytes))throw new ControlDenied('fixed candidate changed');return finalBytes;
+          const finalBytes=await this.packages.candidateBytes(run,String(args.challenge),String(args.version),active);if(!bytes.equals(finalBytes))throw new ControlDenied('fixed candidate changed');
+          boundaryFacts=await this.packages.candidateBoundary(run,String(args.challenge),String(args.version),active);
+          return finalBytes;
         },active,signal,candidate=>{
           // Only this run/challenge's host HTTP captures count; job output and workspace files are model-controlled. Memory-only: empty after restart (fail-closed).
           const challenge=String(args.challenge);
           return [...this.outputSources.entries()].filter(([,o])=>o.source.kind==='http'&&o.source.run===run&&o.source.challenge===challenge&&o.bytes!==undefined&&o.bytes.includes(candidate)).map(([resource])=>resource);
         });
-        this.record(binding.sessionID,'completion.saved',true,undefined,result);return result;
+        this.record(binding.sessionID,'completion.saved',true,undefined,result);
+        if(result.state==='confirmed'&&result.rejection==='wrong_answer'&&boundaryFacts) {
+          const warnings=candidateBoundaryWarnings(boundaryFacts);
+          if(boundaryFacts.fullSourceRange&&boundaryFacts.sourceKind==='http'&&!warnings.length) {
+            warnings.push(`rejected candidate used full ${boundaryFacts.sourceSize}B HTTP capture (range [0,${boundaryFacts.sourceSize})) — verify whether an inner field/slice should be extracted instead`);
+          }
+          return {...result,candidateFacts:boundaryFacts,...(warnings.length?{warnings}:{})};
+        }
+        return result;
       }};
     }
     if (SOLVER_TOOLS.includes(name)) return this.prepareSolver(binding, name, (body.args ?? {}) as Record<string, unknown>, body.callID, signal);
