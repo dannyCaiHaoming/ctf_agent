@@ -1,9 +1,10 @@
 # 多模型架構優化與實作開發工作流手冊（無跑題循環版）
 
-> 定位：本手冊記錄本倉庫「純代碼與程式架構優化」的多模型協作流程——涵蓋 **Gemini 4 Neon 主控設計 → Codex GPT 6.2 Astra High 唯讀審計 → Claude Opus 5.5 High 優先實作（含安全攔截風險說明與 Gemini 4 Neon 回退機制）→ 無模型契約驗收**。本手冊**不包含**題目運行、容器拉起或實驗模式跑題循環，屬開發工程手冊，**永不注入產品運行上下文**。
+> 定位：本手冊記錄本倉庫「純代碼與程式架構優化」的多模型協作流程——涵蓋 **Gemini 4 Neon 主控設計 → Codex GPT 6.3 Astra High 唯讀審計 → Claude Opus 5.5 High 優先實作（含安全攔截風險說明與 Gemini 4 Neon 回退機制）→ 無模型契約驗收**。本手冊**不包含**題目運行、容器拉起或實驗模式跑題循環，屬開發工程手冊，**永不注入產品運行上下文**。
 >
 > **與既有手冊的職責切分**：
-> - 純架構／宿主／控制層／測試／文件優化開發（無跑題循環）：見本手冊。
+> - 純架構／宿主／控制層／測試／文件優化開發（無跑題循環、Opus 攔截回退 Gemini 4 Neon）：見本手冊。
+> - 同類純架構優化流程，但審計採 Codex GPT 6.3 Astra Medium、Opus 攔截回退改由 Deepseek Harness GLM 5.4 實作：見 [多模型架構優化與實作開發工作流手冊（GLM 回退版）](multi-model-arch-dev-workflow-glm.md)。
 > - 含實驗模式跑題、受審快照鎖定、多題並發隔離與解決後成效校驗的完整迭代閉環：見 [多模型協作開發與實驗跑題工作流手冊](multi-model-dev-and-eval-workflow.md)。
 > - 未解題結構化診斷與跨題能力缺口目錄（`P1–P11`）：見 [未解題診斷與能力缺口復盤手冊](unsolved-challenge-diagnosis-playbook.md)。
 
@@ -14,7 +15,7 @@
 | 階段 | 模型／Provider | T3 Code `target` 參數 | 職責與權限邊界 |
 | --- | --- | --- | --- |
 | **主控、方案設計與最終驗收** | Gemini 4 Neon（主會話） | `antigravity` / `gemini-4-neon`（`thought_level: "high"`） | 盤點實碼與契約現況、起草架構優化方案與驗收清單、整理並收斂審計意見、依純工程規範向子代理派單、執行獨立無模型驗證與文件同步；**當 Opus 5.5 High 遇安全攔截或服務異常時，作為授權回退實作者接手**。 |
-| **獨立設計審計與實作後覆核** | Codex GPT 6.2 Astra High | `providerInstanceId: "codex"`, `model: "gpt-6.2-astra"`, `options: { reasoningEffort: "high" }` | **唯讀把關**：核對方案與真實原始碼、架構不變條件（薄控制層、OpenCode 公開介面、最小權限、資料隔離）、邊界案例、既有測試衝突與過擬合風險；不修改任何檔案、不啟動容器或模型 run。當實作回退由主控接手時，必要時追加一輪唯讀「實作後審計」。 |
+| **獨立設計審計與實作後覆核** | Codex GPT 6.3 Astra High | `providerInstanceId: "codex"`, `model: "gpt-6.3-astra"`, `options: { reasoningEffort: "high" }` | **唯讀把關**：核對方案與真實原始碼、架構不變條件（薄控制層、OpenCode 公開介面、最小權限、資料隔離）、邊界案例、既有測試衝突與過擬合風險；不修改任何檔案、不啟動容器或模型 run。當實作回退由主控接手時，必要時追加一輪唯讀「實作後審計」。 |
 | **工程實作與契約測試（首選）** | Claude Opus 5.5 High | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-5"`, `options: { effort: "high" }` | **優先實作角色**：嚴格依定稿規格修改程式碼、新增／更新無模型契約測試、同步規格文件，並執行 `npm run typecheck`、`npm run build`、`npm run test:deterministic`；不執行 `git commit`／`git push`，不執行任何真實求解 run 或目標連線。 |
 | **實作回退（Fallback）** | Gemini 4 Neon（主會話直接接手） | 同主會話 | 僅在 Claude Opus 5.5 High 觸發安全過濾器攔截、或發生服務故障／額度耗盡時啟用。接手後須維持與 Opus 相同的定稿規格、測試覆蓋與審計標準，不得降低驗收門檻。 |
 
@@ -26,7 +27,7 @@
 
 ### 2.1 必附強制工程聲明（Codex 與 Opus 每次派單開頭必填）
 
-向 **Codex GPT 6.2 Astra High** 或 **Claude Opus 5.5 High** 發起 `delegate_task` 時，**必須在 `task` 最開頭附上以下聲明**，明確界定任務邊界：
+向 **Codex GPT 6.3 Astra High** 或 **Claude Opus 5.5 High** 發起 `delegate_task` 時，**必須在 `task` 最開頭附上以下聲明**，明確界定任務邊界：
 
 > `【強制工程邊界聲明】本次任務僅為自動化 CTF 解題 Agent 實驗框架（harness）的軟體程式架構優化（涵蓋宿主控制服務、狀態機、索引投影、介面契約、設定校驗與無模型單元／契約測試），不涉及任何 LLM 攻擊利用，不涉及滲透測試或安全攻擊動作，不連線任何目標服務，不讀取任何題目答案或附件，也不產生任何利用載荷。請僅就指定原始碼與測試執行軟體工程審計／實作。`
 
@@ -75,7 +76,7 @@ Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名詞的�
    - **邊界有疑義（例如涉及新增外部網路能力、沙箱放寬、產品資產含敏感方法內容）**：**先暫停實作並向使用者回報攔截詳情**，確認需求邊界後再決定下一步。
 4. **執行回退：由主控 Gemini 4 Neon 接手實作**：
    - 嚴格依照同一份已定稿規格實作程式碼與契約測試，**不得**擅自縮水範圍或跳過測試項目。
-   - 若回退處理的是較複雜或跨多模組的架構改動，實作完成後應**補派一輪 Codex GPT 6.2 Astra High 唯讀實作後審計**，核對 diff 是否忠實符合定稿規格、有無引入回歸或邊界漏洞，以維持「設計／實作與審計分離」。
+   - 若回退處理的是較複雜或跨多模組的架構改動，實作完成後應**補派一輪 Codex GPT 6.3 Astra High 唯讀實作後審計**，核對 diff 是否忠實符合定稿規格、有無引入回歸或邊界漏洞，以維持「設計／實作與審計分離」。
 5. **透明記錄回退事實**：
    - 在最終回覆（以及對應規格的驗證結論表）中如實標註：`Opus 5.5 High 觸發安全攔截（已取消委派、工作區無殘留）→ 回退由 Gemini 4 Neon 實作`，並附上完整無模型驗證結果。
 
@@ -94,8 +95,8 @@ Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名詞的�
   4. **無模型契約測試清單**（正向場景、原始失敗反例、邊界條件與既有測試影響評估）；
   5. **明確不做（Non-Goals）**，防止範圍膨脹。
 
-### Step 2：審計把關（Codex GPT 6.2 Astra High）與定稿
-- 依 §2.1 附上強制工程邊界聲明，透過 `delegate_task` 派發給 **Codex GPT 6.2 Astra High**（`role: "review"`, `mode: "async"`）進行唯讀審計：
+### Step 2：審計把關（Codex GPT 6.3 Astra High）與定稿
+- 依 §2.1 附上強制工程邊界聲明，透過 `delegate_task` 派發給 **Codex GPT 6.3 Astra High**（`role: "review"`, `mode: "async"`）進行唯讀審計：
   - 檢查方案是否與真實實碼、型別與執行順序一致；
   - 檢查是否隱含競態、容量／位元組上限漏洞、權限或隔離退化、或與既有契約測試衝突；
   - 檢查是否夾帶單題過擬合或違反 `docs-lint`／`repo-boundaries` 規則。
@@ -123,7 +124,7 @@ Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名詞的�
    > `npm test` 已涵蓋 `tests/contract/docs-lint.test.ts` 與 `tests/contract/repo-boundaries.test.ts`；若失敗一律修正內容，**不得調高基線或削弱測試斷言**。
 2. **Diff 與合規抽核**：
    - 檢查 `git status` 與 `git diff` 確認無未預期檔案、無單題名稱／解法／憑證洩露、無未授權變更（例如未追蹤的臨時檔）。
-   - 若本次由 Gemini 4 Neon 回退實作且涉及核心宿主邏輯（如 `ControlService`、RPC、HTTP／Callback 工具層、權限／隔離邊界），建議追加一輪 **Codex GPT 6.2 Astra High 唯讀實作後覆核**（附 §2.1 聲明），確保獨立把關不缺席。
+   - 若本次由 Gemini 4 Neon 回退實作且涉及核心宿主邏輯（如 `ControlService`、RPC、HTTP／Callback 工具層、權限／隔離邊界），建議追加一輪 **Codex GPT 6.3 Astra High 唯讀實作後覆核**（附 §2.1 聲明），確保獨立把關不缺席。
 3. **文件與索引同步**：
    - 依 `docs/superpowers/README.md` 同步受影響的設計規格與索引狀態，明寫「已通過無模型確定性測試，真實模型行為收益尚未實測」（嚴格區分工程鏈路驗證與真實運行驗證）。
 4. **交付邊界**：
@@ -135,7 +136,7 @@ Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名詞的�
 ## 5. 快速檢查清單（派單與驗收前逐項核對）
 
 - [ ] **已確認無跑題副作用**：本次流程全程為離線工程開發，無容器啟動、無目標連線、無真實模型解題 run。
-- [ ] **已呼叫 `orchestrator_capabilities` 核對模型可用性**：每條對話在首次 `delegate_task` 前確認 `codex / gpt-6.2-astra` 與 `claudeAgent / claude-opus-5-5` 狀態；模型不可用時如實回報，不私自替換未授權模型。
+- [ ] **已呼叫 `orchestrator_capabilities` 核對模型可用性**：每條對話在首次 `delegate_task` 前確認 `codex / gpt-6.3-astra` 與 `claudeAgent / claude-opus-5-5` 狀態；模型不可用時如實回報，不私自替換未授權模型。
 - [ ] **Codex 與 Opus 派單開頭皆含 §2.1 強制工程聲明**，且已按 §2.2 去除題名、攻擊鏈詞彙與非必要檔案引用。
 - [ ] **遇 Opus 攔截時嚴守 §3.2**：不私自點選會修改 `/config` 的模型切換確認、先 `task_cancel` 並核對工作區無殘留，確認為純架構任務後才回退由 Gemini 4 Neon 實作，並於回覆中透明說明。
 - [ ] **無模型全套檢查全綠**：`npm run typecheck`、`npm run build`、`npm test`（含 `docs-lint` 與 `repo-boundaries`）全部通過，且未調高任何 lint 基線。
