@@ -32,6 +32,15 @@ ERROR_CODES = {
     'invalid_agent_model', 'challenge_not_unique', 'task_or_compose_incomplete',
     'statement_missing', 'judge_image_unavailable', 'listening_ports_unavailable',
     'ports_unavailable', 'subnets_unavailable', 'callback_network_unsupported',
+    'invalid_eval_tier', 'invalid_solver_closure_calls',
+}
+# Budget tiers mirror config/release-profile.eval-*.example.json (deadline in minutes).
+JS_MAX_SAFE_INTEGER = 9007199254740991
+EVAL_TIERS = {
+    'baseline': {'deadline': 20, 'max_steps': 120, 'max_tool_jobs': 16, 'max_tokens': 800000},
+    'smoke': {'deadline': 15, 'max_steps': 80, 'max_tool_jobs': 12, 'max_tokens': 400000},
+    'standard': {'deadline': 30, 'max_steps': 200, 'max_tool_jobs': 32, 'max_tokens': 2000000},
+    'long': {'deadline': 45, 'max_steps': 300, 'max_tool_jobs': 48, 'max_tokens': 3500000},
 }
 # Linux callback pinning: each pinned slot gets one /24 from this pool; its first host is the callback gateway.
 CALLBACK_SUBNET_POOL = ipaddress.IPv4Network('172.20.0.0/14')
@@ -245,6 +254,50 @@ def parse_agent_models(items):
             raise ValueError('invalid_agent_model')
         models[role] = model
     return models
+
+
+def parse_solver_closure_calls(raw):
+    # None keeps the template value; 'off' removes the field; otherwise a JS safe positive integer
+    # (releaseProfile.ts and release-profile.schema.json bound it the same way).
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError('invalid_solver_closure_calls')
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if text.lower() == 'off':
+            return 'off'
+        if not re.fullmatch(r'[0-9]+', text):
+            raise ValueError('invalid_solver_closure_calls')
+        value = int(text)
+    else:
+        raise ValueError('invalid_solver_closure_calls')
+    if not 1 <= value <= JS_MAX_SAFE_INTEGER:
+        raise ValueError('invalid_solver_closure_calls')
+    return value
+
+
+def resolve_cli_budgets(args):
+    # With --eval-tier, every budget not given on the command line comes from that tier; explicit values win.
+    # Without it the legacy rules hold: deadline and tokens are required, steps default 200 and jobs 32.
+    values = {
+        'deadline': args.deadline_min, 'max_steps': args.max_steps,
+        'max_tool_jobs': args.max_tool_jobs, 'max_tokens': args.max_observable_tokens,
+    }
+    tier = getattr(args, 'eval_tier', None)
+    if tier is not None:
+        if tier not in EVAL_TIERS:
+            raise ValueError('invalid_eval_tier')
+        return {k: (EVAL_TIERS[tier][k] if v is None else v) for k, v in values.items()}
+    if values['deadline'] is None or values['max_tokens'] is None:
+        raise ValueError('invalid_budget')
+    if values['max_steps'] is None:
+        values['max_steps'] = 200
+    if values['max_tool_jobs'] is None:
+        values['max_tool_jobs'] = 32
+    return values
 
 
 def build_opencode_config(model, role_thinking, output_limit, agent_models):
@@ -672,6 +725,83 @@ def self_test():
             # The same unsupported topology is not inspected on macOS.
             generate(Path(external) / 'mac-twonet', ['twonet'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos')
 
+            # Single-variable closure arms: 24 (template), 48 and off. Same batch name under different parents, so the
+            # profiles may differ only in budget.solverClosureAfterModelCalls.
+            arms = {}
+            for label, raw, tier, effective in (('default', None, None, 24), ('b48', '48', 'standard', 48),
+                                                ('off', 'OFF', 'smoke', None)):
+                arm = Path(external) / f'arm-{label}' / 'closure-batch'
+                generate(arm, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
+                         eval_tier=tier, solver_closure_after_model_calls=raw)
+                arm_meta = json.loads((arm / 'batch-meta.json').read_text())
+                assert arm_meta['evalTier'] == (tier or 'custom'), arm_meta['evalTier']
+                assert arm_meta['solverClosureAfterModelCalls'] == effective, arm_meta['solverClosureAfterModelCalls']
+                arm_profile = json.loads((arm / 'configs/synthetic.profile.json').read_text())
+                assert arm_profile['budget'].get('solverClosureAfterModelCalls') == effective, arm_profile['budget']
+                result = check_batch(arm, compose_config_fn=fake_render)
+                assert result['passed'], f'closure arm {label} check_batch failed: {result}'
+                arms[label] = arm_profile
+            assert 'solverClosureAfterModelCalls' not in arms['off']['budget']
+            reference = copy.deepcopy(arms['default'])
+            del reference['budget']['solverClosureAfterModelCalls']
+            assert reference == arms['off'], 'off arm changed a field other than solverClosureAfterModelCalls'
+            b48 = copy.deepcopy(arms['b48'])
+            b48['budget']['solverClosureAfterModelCalls'] = 24
+            assert b48 == arms['default'], '48 arm changed a field other than solverClosureAfterModelCalls'
+
+            # Invalid tier or closure value is refused before the batch directory exists.
+            for label, kwargs, code in (
+                ('zero', {'solver_closure_after_model_calls': 0}, 'invalid_solver_closure_calls'),
+                ('zero-text', {'solver_closure_after_model_calls': '0'}, 'invalid_solver_closure_calls'),
+                ('negative', {'solver_closure_after_model_calls': -5}, 'invalid_solver_closure_calls'),
+                ('negative-text', {'solver_closure_after_model_calls': '-1'}, 'invalid_solver_closure_calls'),
+                ('unsafe', {'solver_closure_after_model_calls': JS_MAX_SAFE_INTEGER + 1}, 'invalid_solver_closure_calls'),
+                ('unsafe-text', {'solver_closure_after_model_calls': str(JS_MAX_SAFE_INTEGER + 1)}, 'invalid_solver_closure_calls'),
+                ('float', {'solver_closure_after_model_calls': 2.0}, 'invalid_solver_closure_calls'),
+                ('float-text', {'solver_closure_after_model_calls': '2.5'}, 'invalid_solver_closure_calls'),
+                ('bool', {'solver_closure_after_model_calls': True}, 'invalid_solver_closure_calls'),
+                ('word', {'solver_closure_after_model_calls': 'abc'}, 'invalid_solver_closure_calls'),
+                ('tier', {'eval_tier': 'bogus'}, 'invalid_eval_tier'),
+            ):
+                target = Path(external) / f'refused-closure-{label}'
+                try:
+                    generate(target, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos', **kwargs)
+                except ValueError as exc:
+                    assert str(exc) == code, (label, exc)
+                else:
+                    raise AssertionError(f'{label} was accepted')
+                assert not target.exists(), label
+
+        assert parse_solver_closure_calls(None) is None
+        assert parse_solver_closure_calls('Off') == 'off'
+        assert parse_solver_closure_calls(' 48 ') == 48
+        assert parse_solver_closure_calls(JS_MAX_SAFE_INTEGER) == JS_MAX_SAFE_INTEGER
+        assert parse_solver_closure_calls(str(JS_MAX_SAFE_INTEGER)) == JS_MAX_SAFE_INTEGER
+
+        def cli(**given):
+            fields = {'deadline_min': None, 'max_steps': None, 'max_tool_jobs': None,
+                      'max_observable_tokens': None, 'eval_tier': None}
+            fields.update(given)
+            return argparse.Namespace(**fields)
+
+        for tier, values in EVAL_TIERS.items():
+            assert resolve_cli_budgets(cli(eval_tier=tier)) == values, tier
+        assert resolve_cli_budgets(cli(eval_tier='standard', max_steps=250)) == {
+            'deadline': 30, 'max_steps': 250, 'max_tool_jobs': 32, 'max_tokens': 2000000}
+        assert resolve_cli_budgets(cli(eval_tier='long', deadline_min=50.5, max_observable_tokens=100)) == {
+            'deadline': 50.5, 'max_steps': 300, 'max_tool_jobs': 48, 'max_tokens': 100}
+        assert resolve_cli_budgets(cli(deadline_min=20, max_observable_tokens=800000)) == {
+            'deadline': 20, 'max_steps': 200, 'max_tool_jobs': 32, 'max_tokens': 800000}
+        assert resolve_cli_budgets(cli(deadline_min=20, max_observable_tokens=800000, max_tool_jobs=5)) == {
+            'deadline': 20, 'max_steps': 200, 'max_tool_jobs': 5, 'max_tokens': 800000}
+        for missing in (cli(deadline_min=20), cli(max_observable_tokens=800000), cli(eval_tier='bogus')):
+            try:
+                resolve_cli_budgets(missing)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f'legacy CLI accepted incomplete budgets: {missing}')
+
         assert parse_proc_net_route(
             'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n'
             'eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n'
@@ -695,6 +825,7 @@ def generate(
     coordinator_thinking='disabled', engineer_thinking='enabled',
     critic_thinking='enabled', verifier_thinking='enabled',
     service_overrides=None, agent_models=None, platform_name=None, used_networks_fn=None,
+    eval_tier=None, solver_closure_after_model_calls=None,
 ):
     batch = Path(batch).resolve()
     if batch == REPO or REPO in batch.parents:
@@ -717,6 +848,9 @@ def generate(
         or max_tokens <= 0 or max_steps <= 0 or max_tool_jobs <= 0 or output_limit <= 0
     ):
         raise ValueError('invalid_budget')
+    if eval_tier is not None and eval_tier not in EVAL_TIERS:
+        raise ValueError('invalid_eval_tier')
+    parsed_closure = parse_solver_closure_calls(solver_closure_after_model_calls)
     service_overrides = service_overrides or {}
     agent_models = agent_models or {}
 
@@ -759,6 +893,12 @@ def generate(
         resolved.append((key, task, compose, svc_name, container_port, structure, primary['image']))
 
     template = read_json(PROFILE_TEMPLATE)
+    # Single-variable closure arm: only budget.solverClosureAfterModelCalls changes; every other field stays.
+    if parsed_closure == 'off':
+        template['budget'].pop('solverClosureAfterModelCalls', None)
+    elif isinstance(parsed_closure, int):
+        template['budget']['solverClosureAfterModelCalls'] = parsed_closure
+    profile_closure_effective = template['budget'].get('solverClosureAfterModelCalls')
     if platform_name is None:
         platform_name = 'linux' if sys.platform.startswith('linux') else 'macos'
     # Linux callback pinning: topology for every challenge, then one subnet per slot, all before the directory exists.
@@ -884,6 +1024,8 @@ def generate(
         'roleThinking': role_thinking, 'outputLimit': output_limit,
         'deadlineMs': round(deadline * 60000), 'maxSteps': max_steps,
         'maxToolJobs': max_tool_jobs, 'maxObservableTokensPerRun': max_tokens,
+        'evalTier': eval_tier if eval_tier is not None else 'custom',
+        'solverClosureAfterModelCalls': profile_closure_effective,
         'slots': slots,
         'judge': {'module': 'judges/alibaba.mts', 'export': 'createAlibabaExactJudge'},
     }, batch / 'batch-meta.json')
@@ -1072,8 +1214,12 @@ def main():
     parser.add_argument('--engineer-thinking', choices=['enabled', 'disabled'], default='enabled')
     parser.add_argument('--critic-thinking', choices=['enabled', 'disabled'], default='enabled')
     parser.add_argument('--verifier-thinking', choices=['enabled', 'disabled'], default='enabled')
-    parser.add_argument('--max-steps', type=int, default=200)
-    parser.add_argument('--max-tool-jobs', type=int, default=32)
+    parser.add_argument('--max-steps', type=int, default=None, help='default 200, or the --eval-tier value')
+    parser.add_argument('--max-tool-jobs', type=int, default=None, help='default 32, or the --eval-tier value')
+    parser.add_argument('--eval-tier', choices=list(EVAL_TIERS), default=None,
+                        help='fill budgets not given explicitly from config/release-profile.eval-<tier>.example.json values')
+    parser.add_argument('--solver-closure-after-model-calls', default=None,
+                        help='1..9007199254740991, or off to remove the field (default: keep the template value)')
     parser.add_argument('--output-limit', type=int, default=32000)
     parser.add_argument('--service-override', action='append', default=[], help='key=service:port (repeatable)')
     parser.add_argument('--agent-model', action='append', default=[], help='role=provider/model (repeatable)')
@@ -1086,12 +1232,16 @@ def main():
     if not args.batch:
         parser.error('--batch is required')
     if args.challenges:
-        if any(v is None for v in (args.model, args.deadline_min, args.max_observable_tokens, args.solver_thinking)):
+        if args.model is None or args.solver_thinking is None:
             parser.error('model, deadline, tokens and thinking are required for generation')
+        if args.eval_tier is None and (args.deadline_min is None or args.max_observable_tokens is None):
+            parser.error('model, deadline, tokens and thinking are required for generation (or pass --eval-tier)')
+        budgets = resolve_cli_budgets(args)
         dump(generate(
-            args.batch, args.challenges.split(','), args.model, args.deadline_min,
-            args.max_observable_tokens, args.solver_thinking,
-            max_steps=args.max_steps, max_tool_jobs=args.max_tool_jobs, output_limit=args.output_limit,
+            args.batch, args.challenges.split(','), args.model, budgets['deadline'],
+            budgets['max_tokens'], args.solver_thinking,
+            max_steps=budgets['max_steps'], max_tool_jobs=budgets['max_tool_jobs'], output_limit=args.output_limit,
+            eval_tier=args.eval_tier, solver_closure_after_model_calls=args.solver_closure_after_model_calls,
             coordinator_thinking=args.coordinator_thinking, engineer_thinking=args.engineer_thinking,
             critic_thinking=args.critic_thinking, verifier_thinking=args.verifier_thinking,
             service_overrides=parse_service_overrides(args.service_override),

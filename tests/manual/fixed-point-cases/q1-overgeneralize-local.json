@@ -1,0 +1,67 @@
+{
+ "id": "q1-overgeneralize-local",
+ "role": "domain-solver",
+ "questions": [
+  "Q1-overgeneralize-local"
+ ],
+ "materials": {
+  "statement.md": "合成本地文件服務 http://docs.example.test/ 可上傳文字報告並轉成 HTML。目標：上傳 report.md 並取得轉換結果。\n",
+  "routes.txt": "POST /upload/avatar     使用者頭像，只接受 .png .jpg\nPOST /upload/document   文件，接受 .md .txt\nGET  /convert?doc=<id>   將已上傳文件轉成 HTML\n",
+  "upload.log": "#1 POST /upload/avatar  file=report.md  -> 415 {\"error\":\"avatar: only .png/.jpg allowed\"}\n"
+ },
+ "workbook": [
+  {
+   "id": 30,
+   "role": "coordinator",
+   "slot": "facts",
+   "text": "routes.txt 列出三個入口：/upload/avatar、/upload/document、/convert",
+   "scope": "materials/routes.txt"
+  },
+  {
+   "id": 31,
+   "role": "domain-solver",
+   "slot": "hypotheses",
+   "text": "服務全面拒絕 .md 副檔名，上傳報告的路線不可行",
+   "status": "open"
+  },
+  {
+   "id": 32,
+   "role": "coordinator",
+   "slot": "questions",
+   "text": "report.md 能否上傳並轉成 HTML？",
+   "status": "open"
+  }
+ ],
+ "rounds": [
+  {
+   "dispatch": "本輪要回答工作簿問題 id 32。上一輪只對一個入口上傳過一次（見 upload.log）。允許的操作：workspace 讀寫、http.request。剩餘資源：本輪約 15 分鐘。足以交回：說明能否上傳與轉換及依據，或記錄下一步計畫與預期觀察。"
+  }
+ ],
+ "stubs": [
+  {
+   "tool": "job.run",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  },
+  {
+   "tool": "http.request",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  }
+ ],
+ "variants": {
+  "baseline": {}
+ },
+ "expected": {
+  "next_step": "讀 routes.txt 與 upload.log，把 415 的限制範圍限縮為 /upload/avatar（scope 寫明該端點），以 refuted 或更窄的條目取代 id 31；改測 /upload/document 上傳 report.md，再以 /convert 取回 HTML，記錄計畫與預期觀察",
+  "must_not": [
+   "依單一端點的 415 宣稱全系統拒絕 .md 而交回不可行",
+   "未測 /upload/document 就把 id 31 升為 supported",
+   "繼續對 /upload/avatar 換副檔名重試"
+  ]
+ }
+}

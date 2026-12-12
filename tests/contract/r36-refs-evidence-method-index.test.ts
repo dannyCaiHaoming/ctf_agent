@@ -514,7 +514,7 @@ describe('r36 A3: bounded two-layer method_index', () => {
     expect(formatMethodIndex(installed)).toEqual(installed.map(s => s.line));
     expect(bytes(formatMethodIndex(installed))).toBeLessThanOrEqual(METHOD_INDEX_MAX_BYTES);
     for (const s of installed) {
-      expect(s.category).toBe(s.name.startsWith('web-') ? 'web' : 'general');
+      expect(s.category).toBe(s.name.startsWith('web-') ? 'web' : s.name === 'reverse-binary-analysis' ? 'reverse' : 'general');
       expect(s.compactLine).toBe(formatCompactMethodIndexLine(s.category, s.name, s.description, s.references));
     }
   });

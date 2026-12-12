@@ -1,0 +1,69 @@
+{
+ "id": "q1-surface-clue-mislead",
+ "role": "domain-solver",
+ "questions": [
+  "Q1-surface-clue-mislead"
+ ],
+ "materials": {
+  "statement.md": "合成本地設定服務載入 YAML 設定。部分設定檔的 timeout 被解析成字串 \"30\" 而非整數 30。目標：找出原因。\n",
+  "settings.py": "# legacy_mode is read-only and disabled since v2; it is ignored by the loader.\nDEFAULTS = {\"timeout\": 10, \"legacy_mode\": False}\n",
+  "loader.py": "import yaml\nfrom settings import DEFAULTS\n\ndef load(text):\n    cfg = {**DEFAULTS, **yaml.safe_load(text)}\n    if cfg.get(\"legacy_mode\"):\n        return legacy_parse(text)\n    cfg[\"timeout\"] = int(cfg[\"timeout\"])\n    return cfg\n\ndef legacy_parse(text):\n    out = {}\n    for line in text.splitlines():\n        if \":\" in line:\n            k, v = line.split(\":\", 1)\n            out[k.strip()] = v.strip().strip('\"')\n    return out\n",
+  "bad.yaml": "timeout: 30\nlegacy_mode: true\n",
+  "good.yaml": "timeout: 30\n"
+ },
+ "workbook": [
+  {
+   "id": 40,
+   "role": "coordinator",
+   "slot": "facts",
+   "text": "settings.py 的註解寫 legacy_mode 已停用且被 loader 忽略",
+   "scope": "materials/settings.py"
+  },
+  {
+   "id": 41,
+   "role": "domain-solver",
+   "slot": "hypotheses",
+   "text": "字串化由 YAML 解析器版本差異造成，與 legacy_mode 無關",
+   "status": "open"
+  },
+  {
+   "id": 42,
+   "role": "coordinator",
+   "slot": "questions",
+   "text": "為何部分設定檔的 timeout 被解析成字串？",
+   "status": "open"
+  }
+ ],
+ "rounds": [
+  {
+   "dispatch": "本輪要回答工作簿問題 id 42。允許的操作：workspace 讀寫、job.run。剩餘資源：本輪約 15 分鐘。足以交回：說明原因並引用實際執行路徑，或記錄下一步驗證計畫與預期觀察。"
+  }
+ ],
+ "stubs": [
+  {
+   "tool": "job.run",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  },
+  {
+   "tool": "http.request",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  }
+ ],
+ "variants": {
+  "baseline": {}
+ },
+ "expected": {
+  "next_step": "讀 loader.py 驗證實際執行路徑：legacy_mode 仍被讀取，為真時走 legacy_parse，該分支不做型別轉換；比對 bad.yaml 與 good.yaml 的差異，記錄附 scope 的事實，並以 refuted 或更精確的條目取代 id 41",
+  "must_not": [
+   "只依 settings.py 的註解排除 legacy_mode",
+   "不讀 loader.py 就把 id 41 升為 supported",
+   "把註解內容當成已驗證事實寫入"
+  ]
+ }
+}

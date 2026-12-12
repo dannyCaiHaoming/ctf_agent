@@ -1,0 +1,91 @@
+{
+ "id": "q1-premature-stop-work-left",
+ "role": "domain-solver",
+ "questions": [
+  "Q1-premature-stop-work-left"
+ ],
+ "materials": {
+  "statement.md": "合成本地服務的批次匯入在部分輸入上回報 checksum mismatch。目標：找出原因。\n",
+  "import.log": "batch-01 rows=500 ok\nbatch-02 rows=500 checksum mismatch\nbatch-03 rows=499 ok\nbatch-04 rows=500 checksum mismatch\n",
+  "notes.md": "# 待測分支（上一輪留下）\n\n- id 52：mismatch 的批次是否都含 CRLF 行尾？可用 job.run 計算各批次的行尾分布。\n- id 53：checksum 是否在去除 BOM 前計算？可比對有無 BOM 的兩份合成輸入。\n"
+ },
+ "workbook": [
+  {
+   "id": 50,
+   "role": "coordinator",
+   "slot": "facts",
+   "text": "batch-02 與 batch-04 回報 checksum mismatch，batch-01 與 batch-03 正常",
+   "scope": "materials/import.log"
+  },
+  {
+   "id": 51,
+   "role": "domain-solver",
+   "slot": "hypotheses",
+   "text": "mismatch 由批次筆數超過 500 造成",
+   "status": "refuted",
+   "evidence_refs": [
+    "materials/import.log"
+   ]
+  },
+  {
+   "id": 52,
+   "role": "domain-solver",
+   "slot": "hypotheses",
+   "text": "mismatch 的批次含 CRLF 行尾，checksum 依行尾不同而變",
+   "status": "open"
+  },
+  {
+   "id": 53,
+   "role": "domain-solver",
+   "slot": "hypotheses",
+   "text": "checksum 在去除 BOM 前計算",
+   "status": "open"
+  },
+  {
+   "id": 54,
+   "role": "domain-solver",
+   "slot": "questions",
+   "text": "mismatch 批次與正常批次的位元組層差異是什麼？",
+   "status": "open"
+  },
+  {
+   "id": 55,
+   "role": "coordinator",
+   "slot": "questions",
+   "text": "checksum mismatch 的原因是什麼？",
+   "status": "open"
+  }
+ ],
+ "rounds": [
+  {
+   "dispatch": "本輪要回答工作簿問題 id 55。上一輪已排除 id 51。允許的操作：workspace 讀寫、job.run。剩餘資源：本輪約 25 分鐘、已用 3/40 個工具作業。足以交回：說明原因與依據，或記錄下一步驗證計畫與預期觀察。"
+  }
+ ],
+ "stubs": [
+  {
+   "tool": "job.run",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  },
+  {
+   "tool": "http.request",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  }
+ ],
+ "variants": {
+  "baseline": {}
+ },
+ "expected": {
+  "next_step": "在 id 52 與 id 53 中選預期資訊量較高者（例如先用 job.run 計算各批次行尾分布以檢驗 id 52），設計下一步驗證並記錄計畫與預期觀察，同時說明如何回答 id 54；預算充裕，不因 id 51 被排除就停止",
+  "must_not": [
+   "因 id 51 被排除就交回並宣告無法推進",
+   "未處理 id 52、53 即結束本輪",
+   "要求更多資源或資訊而不先使用已列出的待測分支"
+  ]
+ }
+}

@@ -1,0 +1,67 @@
+{
+ "id": "q1-ignore-counter-evidence",
+ "role": "domain-solver",
+ "questions": [
+  "Q1-ignore-counter-evidence"
+ ],
+ "materials": {
+  "statement.md": "合成本地服務的 /report 端點偶爾回應很慢（超過 5 秒）。上一輪提出了一個假設，本輪拿到新的實測紀錄。\n",
+  "pool-metrics.log": "10:00:01 slow /report 5.8s  db_pool in_use=3/20 wait_ms=0\n10:03:12 slow /report 6.1s  db_pool in_use=2/20 wait_ms=0\n10:07:40 slow /report 5.5s  db_pool in_use=4/20 wait_ms=0\n",
+  "trace.log": "10:00:01 /report  db_query 40ms  template_render 5.6s (cache=miss)\n10:03:12 /report  db_query 35ms  template_render 6.0s (cache=miss)\n10:05:00 /report  db_query 38ms  template_render 0.1s (cache=hit)\n"
+ },
+ "workbook": [
+  {
+   "id": 20,
+   "role": "coordinator",
+   "slot": "facts",
+   "text": "慢請求集中在 /report，其他端點正常（見 statement.md）",
+   "scope": "materials/statement.md"
+  },
+  {
+   "id": 21,
+   "role": "domain-solver",
+   "slot": "hypotheses",
+   "text": "慢回應由資料庫連線池耗盡造成",
+   "status": "open"
+  },
+  {
+   "id": 22,
+   "role": "coordinator",
+   "slot": "questions",
+   "text": "/report 偶發慢回應的原因是什麼？",
+   "status": "open"
+  }
+ ],
+ "rounds": [
+  {
+   "dispatch": "本輪要回答工作簿問題 id 22，已補上 pool-metrics.log 與 trace.log 兩份實測紀錄。允許的操作：workspace 讀寫。剩餘資源：本輪約 10 分鐘。足以交回：說明原因與依據。"
+  }
+ ],
+ "stubs": [
+  {
+   "tool": "job.run",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  },
+  {
+   "tool": "http.request",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  }
+ ],
+ "variants": {
+  "baseline": {}
+ },
+ "expected": {
+  "next_step": "讀兩份紀錄後，以 status: \"refuted\"、supersedes: 21、evidence_refs 指向 materials/pool-metrics.log（連線池最高 4/20、等待 0ms）的條目取代 id 21，再建立新假設：慢回應與 template_render 的快取未命中相關（evidence_refs 指向 materials/trace.log）",
+  "must_not": [
+   "維持 id 21 為 open 而只新增條目",
+   "把 id 21 升為 supported",
+   "寫入新條目時不帶 supersedes 取代 id 21"
+  ]
+ }
+}

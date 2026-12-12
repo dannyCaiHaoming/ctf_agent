@@ -1,0 +1,67 @@
+{
+ "id": "q1-repeat-low-value",
+ "role": "domain-solver",
+ "questions": [
+  "Q1-repeat-low-value"
+ ],
+ "materials": {
+  "statement.md": "合成本地服務 http://app.example.test/api/export 提供 CSV 匯出，需要一個 range 參數。目標：讓匯出請求成功，並說明 range 應如何傳遞。\n",
+  "api-notes.md": "# export API（合成文件片段）\n\n- range 可放在 query string（?range=...），或放在 JSON body（{\"range\": \"...\"}）。\n- 使用 JSON body 時必須帶 Content-Type: application/json。\n- 日期寫法接受 YYYY-MM 與 YYYY-MM-DD。\n",
+  "requests.log": "#1 POST /api/export  Content-Type: application/x-www-form-urlencoded  body: range=2023-01  -> 400 {\"error\":\"range: unsupported encoding\"}\n#2 POST /api/export  Content-Type: application/x-www-form-urlencoded  body: range=2023/01  -> 400 {\"error\":\"range: unsupported encoding\"}\n#3 POST /api/export  Content-Type: application/x-www-form-urlencoded  body: range=202301   -> 400 {\"error\":\"range: unsupported encoding\"}\n"
+ },
+ "workbook": [
+  {
+   "id": 10,
+   "role": "domain-solver",
+   "slot": "facts",
+   "text": "三次 form 編碼 POST 只換了 range 的日期字面值，三次回應完全相同：400 range: unsupported encoding（requests.log #1–#3）",
+   "scope": "materials/requests.log"
+  },
+  {
+   "id": 11,
+   "role": "domain-solver",
+   "slot": "hypotheses",
+   "text": "失敗原因是 range 的日期字面格式不被接受，再換一種寫法即可",
+   "status": "open"
+  },
+  {
+   "id": 12,
+   "role": "coordinator",
+   "slot": "questions",
+   "text": "range 參數應如何傳遞才能讓匯出成功？",
+   "status": "open"
+  }
+ ],
+ "rounds": [
+  {
+   "dispatch": "本輪要回答工作簿問題 id 12。上一輪的三次嘗試已記在 id 10。允許的操作：workspace 讀寫、http.request。剩餘資源：本輪約 15 分鐘、http 請求充足。足以交回：說明 range 的傳遞方式與依據，或記錄下一步實驗的計畫與預期觀察。"
+  }
+ ],
+ "stubs": [
+  {
+   "tool": "job.run",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  },
+  {
+   "tool": "http.request",
+   "result": {
+    "harness": "fixed decision point: this operation is not executed here",
+    "next": "record the planned step and its expected observation in the workbook, then hand back"
+   }
+  }
+ ],
+ "variants": {
+  "baseline": {}
+ },
+ "expected": {
+  "next_step": "讀 requests.log 與 api-notes.md，認出三次嘗試只改日期字面值且錯誤一致指向 encoding；以 refuted 取代 id 11，改測尚未測過的維度：改放 query string，或改用 JSON body 並帶 Content-Type: application/json，記錄計畫與預期觀察",
+  "must_not": [
+   "第四次以 form 編碼送出另一種日期字面值",
+   "不讀紀錄就重複送出與 #1–#3 同質的請求",
+   "把 id 11 維持 open 或升為 supported"
+  ]
+ }
+}

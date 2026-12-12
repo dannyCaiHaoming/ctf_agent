@@ -4,10 +4,21 @@
 
 - `release-profile.schema.json`：release profile 的 schema。
 - `release-profile.volcano-plan.example.json`：自訂火山 plan，引用 `opencode.volcano-plan.example.json`（launcher 預設）。
-- `release-profile.eval-baseline.example.json`：local-docker 評估基線範例（顯式開啟 M5 參數、`allowHttpBatch`、`allowCallbackRespond`、`allowCallbackHttpStatic`、`callbackMaxActivePerSession: 6` 並關閉題後學習 `learning.enabled: false`）；搭配 `--experience-db isolated` 可避免跨 run 歷史注入。`os.platform` 範例值為 `linux`：Schema 宣告其列舉（`macos`／`linux`），目前 launcher 不據此選擇執行平台。callback 範例值維持迴圈 `127.0.0.1`（安全預設），Linux 批次的可達設定由 `tests/manual/alibaba-batch-config.py` 依題目網段閘道產出。
+- `release-profile.eval-baseline.example.json`：local-docker 評估基線範例，smoke／standard／long 三檔分檔範例見下表（基線顯式開啟 M5 參數、`allowHttpBatch`、`allowCallbackRespond`、`allowCallbackHttpStatic`、`callbackMaxActivePerSession: 6` 並關閉題後學習 `learning.enabled: false`）；搭配 `--experience-db isolated` 可避免跨 run 歷史注入。`os.platform` 範例值為 `linux`：Schema 宣告其列舉（`macos`／`linux`），目前 launcher 不據此選擇執行平台。callback 範例值維持迴圈 `127.0.0.1`（安全預設），Linux 批次的可達設定由 `tests/manual/alibaba-batch-config.py` 依題目網段閘道產出。
 - `release-profile.volcano-coding.example.json`：火山 Ark Coding Plan，引用 `opencode.volcano-coding.example.json`。
 - `release-profile.m1-opencode.example.json`：引用 `opencode.m1.example.json`。
 - `release-profile.deepseek.example.json`：DeepSeek 官方 API，引用 `opencode.deepseek.example.json`。
+
+三份分檔評估範例（smoke／standard／long）與 `eval-baseline` 共用其餘全部欄位（`opencode`、`challenges`、`reference`、`learning`、`deployment`、`os`、M5／callback／batch 參數與 `solverClosureAfterModelCalls: 24`），只差 `profileId` 與四個預算數值；設計依據見[能力評估準備](../docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md) §2.2。`tests/manual/alibaba-batch-config.py --eval-tier {baseline,smoke,standard,long}` 使用相同數值：
+
+| 範例 | `profileId` | 牆鐘 | `maxSteps` | `maxToolJobs` | `maxObservableTokens` | 用途 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `release-profile.eval-baseline.example.json` | `eval-baseline-local-docker` | 20 分 | 120 | 16 | 800,000 | 歷史基線對照 |
+| `release-profile.eval-smoke.example.json` | `eval-smoke-local-docker` | 15 分 | 80 | 12 | 400,000 | 快速冒煙與鏈路回歸 |
+| `release-profile.eval-standard.example.json` | `eval-standard-local-docker` | 30 分 | 200 | 32 | 2,000,000 | 中等難度能力評估 |
+| `release-profile.eval-long.example.json` | `eval-long-local-docker` | 45 分 | 300 | 48 | 3,500,000 | 複雜長任務能力評估 |
+
+範例數值只是預算模板，不構成題目、模型、provider 或 token 預算的執行授權；每批仍須按該批授權調整。
 
 ## 自訂火山 plan（AI Gateway）
 

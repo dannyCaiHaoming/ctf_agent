@@ -194,6 +194,24 @@ DENIAL_REASON_KEYS: dict[str, str] = {
 }
 
 
+# Closed closure-trigger whitelist (progress-ledger.ts writes facts.trigger). Anything else is `other`.
+ALLOWED_CLOSURE_REASONS = frozenset({"turn_model_calls", "stagnation", "time_reserve"})
+# Closed dispatch-role set for registered dispatch totals (first dispatches and re-dispatches together).
+DISPATCH_ROLES = ("domain-solver", "recovery-critic", "engineer", "verifier")
+
+
+def closure_reason_key(facts: dict[str, Any]) -> str:
+    """Map a solver.closure trigger (fallback: reason) onto a fixed key; the raw string never leaves this function."""
+    raw = facts.get("trigger")
+    if raw is None or raw == "":
+        raw = facts.get("reason")
+    if raw is None or raw == "":
+        return "unknown"
+    if isinstance(raw, str) and raw in ALLOWED_CLOSURE_REASONS:
+        return raw
+    return "other"
+
+
 def denial_tool_key(tool: Any) -> str:
     return TOOL_KEYS.get(tool, "other") if isinstance(tool, str) else "other"
 
@@ -259,6 +277,8 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
     recon_note_denied = 0
     skip_review_seqs: list[int] = []
     denials: dict[str, collections.Counter] = {}
+    # None when control-audit.json is missing or unreadable: never report an unknown count as 0.
+    dispatches: dict[str, int] | None = None if audit is None else {r: 0 for r in DISPATCH_ROLES}
 
     if isinstance(audit, list):
         for e in audit:
@@ -270,6 +290,11 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
             allow = e.get("allow")
             det = e.get("detail") if isinstance(e.get("detail"), dict) else {}
             tool = det.get("tool") or det.get("name") or ""
+
+            if op == "dispatch.register" and allow is True and dispatches is not None:
+                dispatch_role = det.get("role")
+                if isinstance(dispatch_role, str) and dispatch_role in dispatches:
+                    dispatches[dispatch_role] += 1
 
             if op in ("tool.before", "tool.execute") and allow is False:
                 tool_key = denial_tool_key(det.get("tool"))
@@ -347,8 +372,7 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
                 if op == "progress.note" and role == "recovery-critic":
                     critic_notes += 1
                 elif op == "solver.closure":
-                    reason = str(facts.get("reason") or facts.get("trigger") or "unknown")
-                    closures[reason] += 1
+                    closures[closure_reason_key(facts)] += 1
                 elif op == "workbook.entry":
                     eid = facts.get("id")
                     sup = facts.get("supersedes") or facts.get("supersedes_id")
@@ -391,6 +415,7 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
             "byReason": dict(closures),
             "anomalyZeroCritic": unreviewed_closure_anomaly,
         },
+        "dispatches": dispatches,
         "skillDelivery": {
             "refsDeliveredEvents": skill_refs_delivered,
             "undeliveredHints": undelivered_hints,
@@ -427,9 +452,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
 
     lines.append(
-        "| Run | Solved | Critic (notes / views / >8K / trunc) | Closures (zero-Critic?) | Refs deliv | P6 tested_non_exec (non-exec / terminal / denom / first seq) | recon.note denied | http.batch (ok/deny) | cb.create (ok/deny) | Denials (by tool:reason) |"
+        "| Run | Solved | Critic (notes / views / >8K / trunc) | Closures (zero-Critic?) | Solver disp | Refs deliv | P6 tested_non_exec (non-exec / terminal / denom / first seq) | recon.note denied | http.batch (ok/deny) | cb.create (ok/deny) | Denials (by tool:reason) |"
     )
-    lines.append("| --- | --- | --- | --- | ---: | --- | ---: | --- | --- | --- |")
+    lines.append("| --- | --- | --- | --- | ---: | ---: | --- | ---: | --- | --- | --- |")
     for r in report["runs"]:
         c = r["critic"]
         cl = r["closures"]
@@ -439,7 +464,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         critic_s = f"{c['notes']} / {c['views']} / {c['viewsGt8k']} / {c['truncatedViews']}"
         if c["firstTruncatedSeq"] is not None:
             critic_s += f" (seq {c['firstTruncatedSeq']})"
-        cl_s = f"{cl['total']}" + (" **CHECK**" if cl["anomalyZeroCritic"] else "")
+        cl_s = f"{cl['total']}"
+        if cl["byReason"]:
+            cl_s += " (" + ", ".join(f"{k}={v}" for k, v in sorted(cl["byReason"].items())) + ")"
+        if cl["anomalyZeroCritic"]:
+            cl_s += " **CHECK**"
+        disp = r.get("dispatches")
+        disp_s = "n/a" if disp is None else str(disp["domain-solver"])
         tne_s = f"{tne['distinctEntryIds']} / {tne['terminalUnsupersededIds']} / {tne['testedPremiseEntries']}"
         if tne["firstSeq"] is not None:
             tne_s += f" (seq {tne['firstSeq']})"
@@ -451,7 +482,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         denial_parts.sort(key=lambda part: (-int(part.rsplit("=", 1)[1]), part))
         denials_s = ", ".join(denial_parts) if denial_parts else "-"
         lines.append(
-            f"| {r['run']} | {solved_s} | {critic_s} | {cl_s} | {r['skillDelivery']['refsDeliveredEvents']} | {tne_s} | {t['reconNoteDenied']} | {t['httpBatchOk']}/{t['httpBatchDenied']} | {t['callbackCreateOk']}/{t['callbackCreateDenied']} | {denials_s} |"
+            f"| {r['run']} | {solved_s} | {critic_s} | {cl_s} | {disp_s} | {r['skillDelivery']['refsDeliveredEvents']} | {tne_s} | {t['reconNoteDenied']} | {t['httpBatchOk']}/{t['httpBatchDenied']} | {t['callbackCreateOk']}/{t['callbackCreateDenied']} | {denials_s} |"
         )
     return "\n".join(lines)
 
@@ -619,6 +650,66 @@ def self_test() -> None:
         assert b["hasAudit"] is False and b["denialsByReason"] == {}, b
         missing = analyze_run(root / "runs" / "synthetic-missing")
         assert missing["hasAudit"] is False and missing["denialsByReason"] == {}, missing
+
+        # Dispatch totals: allowed registrations per closed role; denied and unknown roles ignored.
+        assert r["dispatches"] == {"domain-solver": 0, "recovery-critic": 0, "engineer": 0, "verifier": 0}, r
+        assert e["dispatches"] == {"domain-solver": 0, "recovery-critic": 0, "engineer": 0, "verifier": 0}, e
+        for unknown in (b, missing):
+            assert unknown["dispatches"] is None, unknown
+            assert "| n/a |" in render_markdown({"runs": [unknown]}), unknown
+        dispatch_dir = root / "runs" / "synthetic-dispatch"
+        (dispatch_dir / "evidence").mkdir(parents=True)
+        (dispatch_dir / "evidence" / "control-audit.json").write_text(
+            json.dumps(
+                [
+                    {"seq": 1, "op": "dispatch.register", "allow": True, "detail": {"role": "domain-solver"}},
+                    {"seq": 2, "op": "dispatch.register", "allow": True, "detail": {"role": "domain-solver"}},
+                    {"seq": 3, "op": "dispatch.register", "allow": True, "detail": {"role": "recovery-critic"}},
+                    {"seq": 4, "op": "dispatch.register", "allow": True, "detail": {"role": "engineer"}},
+                    {"seq": 5, "op": "dispatch.register", "allow": True, "detail": {"role": "verifier"}},
+                    {"seq": 6, "op": "dispatch.register", "allow": False, "detail": {"role": "domain-solver"}},
+                    {"seq": 7, "op": "dispatch.register", "detail": {"role": "domain-solver"}},
+                    {"seq": 8, "op": "dispatch.register", "allow": True, "detail": {"role": "coordinator"}},
+                    {"seq": 9, "op": "dispatch.register", "allow": True, "detail": {"role": "synthetic-role"}},
+                    {"seq": 10, "op": "dispatch.register", "allow": True, "detail": {}},
+                    {"seq": 11, "op": "dispatch.resume", "allow": True, "detail": {"role": "domain-solver"}},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        # Closure attribution: facts.trigger first, facts.reason fallback, closed keys, dynamic strings -> other.
+        closure_marker = "SYNTH-CLOSURE-MARKER-9b2e path=/synthetic/leak"
+        (dispatch_dir / "progress.jsonl").write_text(
+            "\n".join(
+                json.dumps(line)
+                for line in [
+                    {"seq": 20, "op": "solver.closure", "facts": {"trigger": "turn_model_calls"}},
+                    {"seq": 21, "op": "solver.closure", "facts": {"trigger": "stagnation"}},
+                    {"seq": 22, "op": "solver.closure", "facts": {"trigger": "time_reserve"}},
+                    {"seq": 23, "op": "solver.closure", "facts": {"trigger": "stagnation", "reason": closure_marker}},
+                    {"seq": 24, "op": "solver.closure", "facts": {"trigger": "", "reason": "time_reserve"}},
+                    {"seq": 25, "op": "solver.closure", "facts": {}},
+                    {"seq": 26, "op": "solver.closure", "facts": {"trigger": "", "reason": ""}},
+                    {"seq": 27, "op": "solver.closure", "facts": {"trigger": closure_marker}},
+                    {"seq": 28, "op": "solver.closure", "facts": {"reason": closure_marker}},
+                    {"seq": 29, "op": "solver.closure", "facts": {"trigger": 24}},
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        dd = analyze_run(dispatch_dir)
+        assert dd["dispatches"] == {"domain-solver": 2, "recovery-critic": 1, "engineer": 1, "verifier": 1}, dd
+        assert dd["closures"]["total"] == 10, dd
+        assert dd["closures"]["byReason"] == {
+            "turn_model_calls": 1, "stagnation": 2, "time_reserve": 2, "unknown": 2, "other": 3,
+        }, dd
+        dd_md = render_markdown({"runs": [dd]})
+        assert "| 10 (other=3, stagnation=2, time_reserve=2, turn_model_calls=1, unknown=2) **CHECK** | 2 |" in dd_md, dd_md
+        for text in (json.dumps(dd), dd_md):
+            assert "SYNTH-CLOSURE-MARKER" not in text and "/synthetic/leak" not in text, text
+        # The original run's legacy facts.reason still maps onto the whitelist.
+        assert r["closures"]["byReason"] == {"turn_model_calls": 1}, r
 
     print("self-test ok")
 

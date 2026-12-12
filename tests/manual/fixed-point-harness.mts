@@ -15,10 +15,11 @@
 //   --allow-model: calls the provider of the given OpenCode config. Only inside an authorized experiment batch.
 // <dir> must not exist and must be outside the repository: it receives transcript.json (tool calls, workbook writes,
 // final texts; synthetic content only), summary.json (counts and observed usage), and review.json (manual verdict).
-import { existsSync } from 'node:fs';
+import { accessSync, constants, existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile, copyFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AppSkillsResponse, SessionMessagesResponses } from '@opencode-ai/sdk/v2';
@@ -33,7 +34,20 @@ import { snapshotWork } from '../../apps/launcher/src/artifact-tools.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const productDir = join(repoRoot, 'product');
-const OPENCODE = process.env.OPENCODE_BIN ?? '/Users/caihaoming/.opencode/bin/opencode';
+// OPENCODE_BIN (non-empty) wins; then the per-user install if executable; otherwise PATH resolves `opencode`,
+// as packages/opencode-bridge/src/server.ts does.
+function resolveOpenCodeBin(): string {
+  const fromEnv = process.env.OPENCODE_BIN?.trim();
+  if (fromEnv) return fromEnv;
+  const candidate = join(homedir(), '.opencode', 'bin', 'opencode');
+  try {
+    accessSync(candidate, constants.X_OK);
+    return candidate;
+  } catch {
+    return 'opencode';
+  }
+}
+const OPENCODE = resolveOpenCodeBin();
 
 // ---------- arguments ----------
 const argv = process.argv.slice(2);
