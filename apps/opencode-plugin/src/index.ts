@@ -252,8 +252,8 @@ export function createCtfAgentHooks(options: CTFPluginOptions): Hooks {
         if(!part||typeof part.type!=='string')return;
         if(part.type==='retry')reportModel(part.sessionID,{kind:'retry_part',...(typeof part.messageID==='string'?{messageID:part.messageID}:{}),
           ...(typeof part.attempt==='number'?{attempt:part.attempt}:{}),...errorFacts(part.error)});
-        // Tool parts are covered by process.event and tool.before (which settles the call); everything else is stream progress.
-        else if(part.type!=='tool')streamActivity(part.sessionID,part.messageID,part.type);
+        // Local bookkeeping/tool parts are not upstream stream progress (`step-start` fires before any token arrives).
+        else if(!['tool','step-start','step-finish','snapshot','patch','compaction'].includes(part.type))streamActivity(part.sessionID,part.messageID,part.type);
         return;
       }
       case 'message.part.delta': streamActivity(p.sessionID,p.messageID,'delta'); return; // OpenCode 1.19.3 runtime event; `delta` is never read.

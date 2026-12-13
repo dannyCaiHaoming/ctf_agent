@@ -431,6 +431,30 @@ describe('error classification whitelist and sanitization', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => { throw new Error('down'); });
     await expect(send({ type: 'session.status', properties: { sessionID: 'root', status: { type: 'busy' } } })).resolves.toBeUndefined();
   });
+
+  it('excludes local non-stream bookkeeping parts (step-start/step-finish/snapshot/patch/compaction) from stream_activity', async () => {
+    const requests: Array<{ operation: string; input: unknown }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { operation: string; input: unknown };
+      requests.push(body);
+      return new Response(JSON.stringify({ result: { recorded: true } }), { status: 200 });
+    });
+    const h = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: [] });
+    const send = (event: unknown) => h.event!({ event } as never);
+    for (const partType of ['step-start', 'step-finish', 'snapshot', 'patch', 'compaction']) {
+      await send({ type: 'message.part.updated', properties: { part: { type: partType, sessionID: 'root', messageID: 'a1' } } });
+    }
+    expect(requests.filter(r => r.operation === 'model.event')).toEqual([]);
+
+    const { t } = tracker({ modelRequestTimeoutMs: 5000, modelStreamIdleTimeoutMs: 1000, maxProviderRetries: 0 });
+    start(t, 100);
+    for (const partType of ['step-start', 'step-finish', 'tool', 'snapshot', 'patch', 'compaction']) {
+      t.event('root', { kind: 'stream_activity', messageID: 'a1', partType }, 150);
+    }
+    expect(call(t)).toMatchObject({ firstActivityAt: null, lastActivityAt: 100 });
+    t.event('root', { kind: 'stream_activity', messageID: 'a1', partType: 'reasoning' }, 400);
+    expect(call(t)).toMatchObject({ firstActivityAt: 400, lastActivityAt: 400 });
+  });
 });
 
 describe('shared usage criterion', () => {

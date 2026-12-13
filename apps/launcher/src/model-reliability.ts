@@ -218,6 +218,9 @@ export function finalFailureCategoryFor(stopReason: string | null | undefined): 
   }
 }
 
+/** Local OpenCode bookkeeping parts that do not represent upstream streamed token progress (`step-start` fires before any token). */
+export const NON_STREAM_PART_TYPES = new Set(['tool', 'step-start', 'step-finish', 'snapshot', 'patch', 'compaction']);
+
 export class ModelReliabilityTracker {
   readonly config: ModelReliabilityConfig;
   private readonly records: Internal[] = [];
@@ -259,6 +262,7 @@ export class ModelReliabilityTracker {
   event(sessionID: string, event: ModelEvent, now: number): void {
     switch (event.kind) {
       case 'stream_activity': {
+        if (event.partType && NON_STREAM_PART_TYPES.has(event.partType)) return;
         const record = this.active.get(sessionID);
         if (!record) return;
         const seen = this.seen.get(sessionID);
