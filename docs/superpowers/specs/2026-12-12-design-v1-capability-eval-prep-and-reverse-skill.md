@@ -1,6 +1,6 @@
 # 自主求解能力評估準備與首批逆向分析 Skill 設計 v1
 
-**狀態（2026-12-12）：Phase 1–3 離線實作已落地並通過無模型驗收（97 檔／1,413 項與離線自檢全綠），未跑真實模型與容器實測；Phase 4 暫緩，真實對照待授權。**
+**狀態（2026-12-12）：Phase 1–3 已提交（`cee9f6b`）並通過無模型驗收；容器腳本實跑與 Closure 24／48／off 對照已另行授權執行（三臂同為 5/9），其餘真實對照與 Phase 4 暫緩。**
 
 總設計依據：[核心設計 v1](2026-10-22-ctf-agent-design-v1.md)、[Linux 遷移遺留、回連可達性與求解能力缺口修復設計 v1](2026-12-09-design-v1-linux-callback-and-capability-gap-fixes.md)、[固定決策點診斷](2026-11-18-design-v1-fixed-decision-point-diagnosis.md)。
 工作流：[多模型架構優化與實作開發工作流手冊（GLM 回退版）](../../multi-model-arch-dev-workflow-glm.md)。本設計僅涵蓋授權範圍內的離線工程準備、合成診斷案例、知識資產與無模型契約測試，不授予真實模型 run、容器啟動或題目連線權限。
@@ -140,7 +140,7 @@
 
 ### 5.2 本階段不證明什麼與明確不做
 
-- **不證明真實模型解題能力**：無模型測試僅證明配置、評估腳本、決策案例與 Skill 發現／送達工程鏈路成立；Closure A/B/C 對照、合成決策案例模型實測、跨角色模型對照、逆向 Skill 在獨立未知題上的泛化收益、以及 `callback-reachability-check.mts`／`tool-image-check.mts` 容器實跑，均須另行授權。
+- **不證明真實模型解題能力**：無模型測試僅證明配置、評估腳本、決策案例與 Skill 發現／送達工程鏈路成立；Closure A/B/C 對照、合成決策案例模型實測、跨角色模型對照、逆向 Skill 在獨立未知題上的泛化收益、以及 `callback-reachability-check.mts`／`tool-image-check.mts` 容器實跑，均須另行授權。其中容器實跑與 Closure 對照已於另行授權後執行（見 §6），其餘三項尚未執行。
 - **明確不做**：不增減 5 角色、不自建 Agent Loop、不疊加角色提示詞、不放寬權限／隔離校驗、不引入 RAG／向量庫、不實施 Phase 4（Critic C5、非 HTTP 目標網路通道、跨會話共享私有工作目錄）、不寫入任何單題解法或答案。
 
 ---
@@ -150,5 +150,7 @@
 | 階段 | 基線／條件 | 驗證層次與結果 | 證據位置 | 未覆蓋或限制 |
 | --- | --- | --- | --- | --- |
 | 開發前檢查與設計起草 | `9779a02` | 完成實碼盤點並經 Codex GPT 6.3 Astra Medium 兩輪唯讀審計（閉合 M1–M6）放行 | §1–§5 | 未啟動容器、未跑真實模型 |
-| Phase 1–3 離線實作與無模型驗收 | `9779a02`（工作區未提交） | Claude Opus 5.5 High 分流派單（派單 A：配置／腳本／5 類合成決策案例；派單 B：`reverse-binary-analysis` Skill 與索引／送達測試，均無安全攔截回退）；主控獨立驗證 `npm run typecheck`、`npm run build`、`npm test`（97 檔／1,413 項）與 `post-fix-verify.py`／`alibaba-batch-config.py --self-test` 全數通過；6 Skill `method_index` 2,986／6,144 bytes，逆向 3 參考檔合計約 18 KiB < 24 KiB | §2–§5；[eval-prep-and-decision-cases.test.ts](../../../tests/contract/eval-prep-and-decision-cases.test.ts)；[method-index-and-prior-skills.test.ts](../../../tests/contract/method-index-and-prior-skills.test.ts) | 真實模型行為收益（Closure A/B/C、合成案例模型測試、跨角色模型對照、逆向 Skill 未知題泛化）與容器手動腳本實跑均尚未執行，待另行授權 |
+| Phase 1–3 離線實作與無模型驗收 | `9779a02`（其後提交為 `cee9f6b`） | Claude Opus 5.5 High 分流派單（派單 A：配置／腳本／5 類合成決策案例；派單 B：`reverse-binary-analysis` Skill 與索引／送達測試，均無安全攔截回退）；主控獨立驗證 `npm run typecheck`、`npm run build`、`npm test`（97 檔／1,413 項）與 `post-fix-verify.py`／`alibaba-batch-config.py --self-test` 全數通過；6 Skill `method_index` 2,986／6,144 bytes，逆向 3 參考檔合計約 18 KiB < 24 KiB | §2–§5；[eval-prep-and-decision-cases.test.ts](../../../tests/contract/eval-prep-and-decision-cases.test.ts)；[method-index-and-prior-skills.test.ts](../../../tests/contract/method-index-and-prior-skills.test.ts) | 本列只含無模型驗收；容器手動腳本實跑與 Closure 對照見下列兩列，合成案例模型測試、跨角色模型對照與逆向 Skill 未知題泛化尚未執行 |
+| Phase 1 容器手動腳本實跑 | `cee9f6b`；x86_64 Linux 主機、Docker 26.1.5、`ctf-tool-image:dev`；兩支腳本各 1 次 | `callback-reachability-check.mts` 4 項全過：容器內 loopback 與閘道位址的反例都不通（host 命中 0 次）、容器可達 host 閘道綁定的 callback（命中 1 次）、LAN 位址拒絕連線、無殘留。`tool-image-check.mts` 40 項全過：rust 離線／c／go／python 編譯、功能 11/11、amd64 靜態／動態與 i386 動態執行正確，amd64 與 i386 的 gdb 斷點、讀值、正常結束成立，取消約 0.6 秒且不留成員，逾時、缺少程式、串流截斷與環境變數分支符合預期 | run-data `closure-compare-20261212/phase1-manual-checks/tool-image-check.summary.json`（倉庫外）；回連檢查兩次執行的終端輸出 | 僅單一 x86_64 Linux 主機，工具映像檢查 1 次、回連檢查 2 次（結果相同），未覆蓋其他平台與併發壓力。回連檢查的 JSON 摘要只留在執行輸出，尚未存入 run-data。需要配置偽終端的測試須在檔案沙箱外執行 |
+| Phase 2.1 Closure 單變量對照（24／48／off） | `cee9f6b`；9 道 web medium／speed 題 × 三臂 × 1 次（27 run、2 並行）；`local-docker`、`--experience-db isolated`、`volcano-plan/volcengine/deepseek-v4.1-flash`（thinking 開啟、無角色模型覆寫）、單 run 20 分鐘／120 calls／16 jobs／800K tokens、0 retry；三臂僅 `budget.solverClosureAfterModelCalls` 不同；x86_64 Linux 主機 | 27/27 run `completed`，`post-fix-verify.py verify`／`check` 通過，27/27 三層模型證據與隔離一致，無容器、網路或端口殘留。**三臂同為 5/9 SOLVED，解出與未解的題目集合三臂完全相同**（與 12/08 基線一致）。`turn_model_calls` closure 在 24 臂觸發 5 run／6 次、48 臂 2 run／2 次、off 臂 0 次；`stagnation` 0 次，`time_reserve` 僅 off 臂 1 次。observable tokens 為 1.78M／1.52M／1.90M（合計 5.20M，占最壞上限 21.6M 的 24.1%），模型呼叫 521／455／494，run 秒數合計 7,719／5,785／5,338 | run-data `closure-compare-20261212/eval-closure{24,48,off}-20261212-9web/`（`audit-manifest.json`、`post-fix-verify.json`，倉庫外）；逐題結果見 [local-challenges.md](../../local-challenges.md) | 每格 n=1：結果相同的同一題在三臂間 tokens 最多相差約 1.9 倍，不足以判定 closure 門檻對成本或解出率的影響。closure 觸發後沒有任何未解題翻為解出，未解的 4 題三臂相同。24 臂 2 個、48 臂 1 個 run 在 closure 後由 coordinator 直接續派 Solver，最後帶 `skip_review_reason` 結束，全程沒有 Critic 審查（off 臂 0 個）；這是 coordinator 的路由選擇，成因待另立對照。主機架構與 12/08 基線的 arm64 主機不同，絕對數字不可直接比較 |
 | Phase 4（條件性範圍） | 暫緩 | 尚無新對照證據支持立項 | §1、§5.2 | 待授權對照產生明確缺口證據後再議 |

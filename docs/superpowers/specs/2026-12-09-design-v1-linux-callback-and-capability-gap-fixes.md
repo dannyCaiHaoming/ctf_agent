@@ -1,6 +1,6 @@
 # Linux 遷移遺留、回連可達性與求解能力缺口修復設計 v1
 
-**狀態（2026-12-10）：MVP-1 已實施並通過無模型確定性驗收（96 檔／1,395 項與離線自檢全綠），未跑容器手動腳本與真實模型；MVP-2 至 MVP-4 待授權。**
+**狀態（2026-12-12）：MVP-1 已提交（`9779a02`）並通過無模型確定性驗收（96 檔／1,395 項與離線自檢全綠）；兩支容器手動腳本已在 x86_64 Linux 實跑通過，MVP-2 的 closure 對照已以每組 1 次試跑，其餘實驗待授權。**
 
 總設計依據：[核心設計 v1](2026-10-22-ctf-agent-design-v1.md)、[審計修復與可重現評估基線準備](2026-12-07-design-v1-audit-fixes-and-eval-baseline.md)（本文依其 §1.1 的「外部診斷實碼核驗」方法撰寫）。
 設計：主 session，依使用者提供的 ChatGPT 分享分析（`https://chatgpt.com/s/t_6b1968e1d3e48191b6199926967de054`，該分析整合 Gemini 的結論，基於提交 `96da84e`），經 Codex GPT 6.2 Astra High 唯讀審計放行；實現：Claude Opus 5.5 High 依定稿規格實作 MVP-1（無安全攔截回退）；驗收：§5、§7（工作區未提交）。
@@ -197,12 +197,13 @@
 | 結論 | 基線／條件 | 驗證層次與結果 | 證據位置 | 未覆蓋或限制 |
 | --- | --- | --- | --- | --- |
 | 外部診斷核驗與設計定案 | `b7f5ea4`（外部分析基於 `96da84e`） | 靜態實碼核驗完成；工具映像 inventory 與映像內執行實測通過；本機合成連通測試證實迴圈公告不可達、閘道綁定可達。未修改產品碼，未啟動真實模型 run | 本設計 §1.1 | `tool-image-check.mts` 未實跑；12/08 原始 run 資料不在本機 |
-| MVP-1 實施與確定性驗收 | `b7f5ea4`（工作區未提交） | Codex GPT 6.2 Astra High 三輪唯讀設計審計放行；Claude Opus 5.5 High 實作完成；主控獨立驗證 `npm run typecheck`、`npm run build`、`npm test`（96 檔／1,395 項，含 `linux-callback-reachability.test.ts` 11 項、`docs-lint`、`repo-boundaries`）及 `post-fix-verify.py`／`alibaba-batch-config.py --self-test`（含 `docker compose config` 靜態渲染）全數通過 | §2、§5.1；[linux-callback-reachability.test.ts](../../../tests/contract/linux-callback-reachability.test.ts) | `callback-reachability-check.mts` 與 `tool-image-check.mts` 已實作並完成型別檢查，依離線架構流程未啟動容器實跑；真實模型行為收益尚未實測；macOS 實機未測 |
-| MVP-2 至 MVP-4 | 待使用者授權 | 未執行 | §3 | 每項需單獨授權與對照 |
+| MVP-1 實施與確定性驗收 | `b7f5ea4`（其後提交為 `9779a02`） | Codex GPT 6.2 Astra High 三輪唯讀設計審計放行；Claude Opus 5.5 High 實作完成；主控獨立驗證 `npm run typecheck`、`npm run build`、`npm test`（96 檔／1,395 項，含 `linux-callback-reachability.test.ts` 11 項、`docs-lint`、`repo-boundaries`）及 `post-fix-verify.py`／`alibaba-batch-config.py --self-test`（含 `docker compose config` 靜態渲染）全數通過 | §2、§5.1；[linux-callback-reachability.test.ts](../../../tests/contract/linux-callback-reachability.test.ts) | 兩支容器手動腳本其後於另行授權後在 x86_64 Linux 主機實跑通過（2026-12-12，腳本版本同 `9779a02`）：`callback-reachability-check.mts` 4 項全過，`tool-image-check.mts` 40 項全過，結果記於 [12-12 設計](2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md) §6 與 [工具映像與架構](2026-11-21-design-v1-tool-image-and-architecture.md) §6。真實模型行為收益尚未實測；macOS 實機未測 |
+| MVP-2 單次執行呼叫上限對照（24／48／停用） | `cee9f6b`；2026-12-12 另行授權，每組 1 次，低於 §3.1 每組至少 2 次的下限；其餘條件見 12-12 設計 §6 | 已執行：27 run 全部完成，三臂同為 5/9 SOLVED，解出與未解的題目集合相同；`turn_model_calls` closure 分別在 5／2／0 個 run 觸發，沒有未解題因此解出；observable tokens 為 1.78M／1.52M／1.90M | 12-12 設計 §6；run-data `closure-compare-20261212/`（倉庫外） | 每組只有 1 次，同一題的 tokens 在三臂間可相差約 1.9 倍，不足以判讀 §3.1 所列的 closure 次數、交回次數、Critic 派發與 token 指標。24 臂 2 個、48 臂 1 個 run 在 closure 後全程沒有 Critic 審查，成因未定 |
+| MVP-2 其餘三項、MVP-3 與 MVP-4 | 待使用者授權 | 未執行 | §3 | 每項需單獨授權與對照 |
 
 ## 8. 總設計與文件入口同步
 
 - 在 [文档索引](../README.md) 的「按任務查找 design」表新增本設計一行。
-- 索引中兩行受本次核驗影響，已同步：工具映像行補上 x86_64 建置與「`tool-image-check.mts` 尚未在 x86_64 實跑」的現況；Web 知識資產行的 `method_index` 上限說明補上 `2350c5b` 的調整。
-- 姊妹設計的狀態行留待 MVP-1 落地時一併更新：[工具映像與架構](2026-11-21-design-v1-tool-image-and-architecture.md) 在 `tool-image-check.mts` 於 x86_64 實跑後記錄結果；[G 最小版](2026-10-23-design-v1-g-solver-minimal.md) 在批次產生器與宿主分類落地後補上 Linux 容器拓撲下的迴圈公告缺口。兩份狀態行都受既有長度基線限制，改寫時不調高基線。
-- MVP-1 落地後，把 §7 第二行改為實際的提交、測試項數與手動檢查結果；本設計不授予真實模型 run、題目連線或預算變更權限。
+- 索引中兩行受本次核驗影響，已同步：工具映像行補上 x86_64 建置的現況；Web 知識資產行的 `method_index` 上限說明補上 `2350c5b` 的調整。
+- 姊妹設計的狀態行已於 MVP-1 落地後更新（2026-12-12）：[工具映像與架構](2026-11-21-design-v1-tool-image-and-architecture.md) 記錄 `tool-image-check.mts` 在 x86_64 實跑的結果；[G 最小版](2026-10-23-design-v1-g-solver-minimal.md) 補上 Linux 容器拓撲下的迴圈公告缺口。兩份狀態行都受既有長度基線限制，改寫時不調高基線。
+- §7 第二行已改為實際的提交與手動檢查結果；本設計不授予真實模型 run、題目連線或預算變更權限。

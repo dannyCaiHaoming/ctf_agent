@@ -1,6 +1,6 @@
 # design v1 解題工具映像與架構詳細 design
 
-**狀態（2026-11-27）：已建置並通過無模型驗證（含 §2.1 Web 離線核心層、§5 緊湊環境短表與動態掛載摘要進 `job.run` 說明、§7.2 方案 B Maven 與白名單官方執行環境 run 前預取）；方案 B 與新映像已在 `EspressoCoffee` r4 真實 run 證實外部運行時供給鏈路成立（預取 317 MB Espresso JDK 含 `Range` `206` 續傳與無網路容器實測、run 前 565 ms 命中快取、40/63 job 引用 `/opt/ctf-deps` 且 0 次 `failed_to_start`），該題仍因模型推理未解出。多題跨批解出率收益及產品部署／job 網路（G §5.4–5.5）仍尚未驗證。**
+**狀態（2026-12-12）：已建置並通過無模型驗證（含 §2.1 Web 離線核心層、§5 緊湊環境短表進 `job.run` 說明、§7.2 方案 B run 前預取）；方案 B 與新映像已在 `EspressoCoffee` r4 真實 run 證實外部運行時供給鏈路成立（預取 317 MB JDK 含 `Range` `206` 續傳、40/63 job 引用 `/opt/ctf-deps` 且 0 次 `failed_to_start`），該題仍因模型推理未解出。映像改為 x86_64 建置後，已在 Linux x86_64 宿主通過 40 項容器檢查（§6 末列）。多題跨批解出率收益及產品部署／job 網路（G §5.4–5.5）仍尚未驗證。**
 
 本文是 [design v1](2026-10-22-ctf-agent-design-v1.md) 第 2 節 F（Docker 可交付佈局）與 G（首版工具集）的子文件，承接第 3 節待決項「工具套件、版本與 ARM64 可用性」，工具供給的細節以本文為準。job 的契約（工作目錄、環境變數白名單、程序組、輸出上限、不臨時安裝）沿用 [G 詳細 design §5.3](2026-10-23-design-v1-g-solver-minimal.md#53-執行環境)，隔離方向與部署責任沿用 §5.4，網路以 §5.5 為準。調研原文與來源等級見[執行環境調研](../analysis/2026-11-21-job-tool-environment-survey.md)，驗證數字見 [gate 摘要](../../gates/tool-image-20261121/summary.json)。
 
@@ -49,6 +49,8 @@
 **建置實測結果（2026-11-27）：** 上表所有 apt 套件、SHA-256 驗證的純 JVM `cfr`/`jadx` 與 Python Web 套件皆於最新映像一次建置通過，新增 3 層未壓縮共約 759 MB（667 MB + 83 MB + 8.61 MB），`/opt/ctf-tools/inventory.json` 回報 49 項已安裝、0 項缺失；JDK 8/17/21 編譯位元組碼版本（major 52/61/65）、`cfr`/`jadx` 離線反編譯、PHP 擴展、Maven 與 Python Web 匯入皆已通過無模型功能驗證。
 
 ## 3. x86 程式的處理
+
+**2026-12-12 補記：** 映像其後改為 x86_64 建置（`b340a51`），在 Linux x86_64 宿主上 amd64 程式與工具原生執行；同一組 x86 執行與除錯檢查同樣通過，實跑結果見 §6 末列。以下為 arm64 時期的設計與量測。
 
 **工具一律用 ARM64 原生版本；需要執行的 x86 Linux 程式交給映像內的 QEMU user-mode。** 不依賴 Rosetta、宿主特權或 Docker socket。已驗證：自寫加法程式的 amd64 靜態、amd64 動態、i386 動態三版都輸出正確並載入 sysroot 內的 glibc 2.39；QEMU 的 gdb 介面接 gdb-multiarch，amd64 與 i386 都能命中具名函式、讀到參數值並讓程式正常結束。
 
@@ -100,6 +102,7 @@
 | 整題 run | 以腳本化 provider（0 次真實模型呼叫）跑 [G 團隊接線 fixture](../../../tests/manual/g-team-integration.ts) 接新映像 `sha256:7f412f9f9a7b...`（13 個階段全部完成、`gWiring: passed`）：工具映像模式為 3 個用到 job 的會話各建容器、以映像 id 啟動、run 結束後殘留容器為 0；模型收到的所有 `ctf_job_run` 說明均含 `inventoryPath` 與 `inventory.summary`。fixture 不走 `verification.report` 與完成判定 |
 | Linux arm64 Docker Engine | 見第 3 節 |
 | 真實模型是否先讀清單、工具缺口停止是否改變（Q5） | 新映像（Rust 1.100、預取題目 lockfile 的 crate）同題 2 個 run，對照舊映像（Rust 1.75、無預取）與宿主基線各 2 個 run。預取兩次都完成並掛載，量測見第 7 節。清單：1 個 run 由 recon 在第 1 次 job 讀了 `/opt/ctf-tools/inventory.json`；另 1 個 run 已記錄的 job 參數、控制層記錄與 Solver 推理都沒有清單路徑。建置：1 個 run 有 6 個 job 呼叫 `cargo build`，對象是 7 個模型自寫、沒有直接依賴的專案；這 6 個 job 的外層退出碼都是 0，其中 2 個的輸出含編譯錯誤，命令把輸出接進管道，外層 shell 的退出碼不代表 cargo 的結果。7 個 `target/` 中 4 個有 ELF，3 個沒有。沒有辨識到在題目自帶專案目錄執行的 cargo，該處也沒有 `target/`；另 1 個 run 沒有執行 cargo。停止歸因：新映像 environment 1、tool 1，最後的缺口描述都沒提到 Rust、crate、編譯或網路；舊映像 skill 1、tool 1；宿主基線 tool 2。新映像 2 個 run 都沒有提交。只作觀察，不改角色提示；token 與時間見 [gate](../../gates/tool-image-rust-run-20261121/summary.json) |
+| Linux x86_64 宿主（2026-12-12 補記） | 映像改為 x86_64 建置後，同一腳本 40 項全數通過（只跑 1 次）：inventory 為 x86_64、49 項已安裝／4 項待自建；amd64 靜態／動態與 i386 動態執行正確，amd64 與 i386 的 gdb 斷點、讀值、正常結束都成立；amd64 服務原生執行，未經模擬。代價高於 arm64 環境：冷建容器約 0.63–0.69 秒、每筆 job 中位數約 0.72 秒（宿主約 3 毫秒），QEMU 執行 amd64 版迴圈為原生的 1.8 倍。arm64 服務檢查因宿主架構略過 |
 
 **尚未定論：** 清單：舊映像 2 個 run 的指引已送達、也被注意到，卻沒有 job 讀；新映像有 1 個 run 由 recon 讀了 1 次，之後有沒有作用未定。crate：掛載能否供應題目專案的依賴，已有合成樣本有／無掛載的對照（第 7 節）；真實模型會不會去建置題目專案，這 2 個 run 沒有出現，照樣多跑也未必遇到，要先定出能分辨這一點的量測。停止歸因是否改變同樣樣本不足，不據此加角色提示（B §7 已停止提示位置補丁）。
 
