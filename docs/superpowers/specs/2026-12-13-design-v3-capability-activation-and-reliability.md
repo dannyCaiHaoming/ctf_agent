@@ -1,6 +1,6 @@
 # Capability Activation & Reliability V3：運行時可靠性、離線知識發現與 L3 驗收準備設計
 
-狀態（2026-12-13）：Phase 1–2 與 MVP 3.1 已提交 `22613da`；4 題 DeepSeek V4.1 L3 實跑已完成（0/4 提交、3/4 觸發離線參考送達、4/4 `model_stream_stalled` 可控中止），13 項能力矩陣已更新。
+狀態（2026-12-13）：V3 已提交 `22613da`/`158a535`；兩輪 4 題 DeepSeek V4.1 L3 實跑完成（r2 知識送達 4/4、3/4 工件命中獨立驗證器，但可信提交仍 0/4），13 項能力矩陣已更新。
 
 本文件承接 [Capability Expansion V2](2026-12-13-design-v2-capability-expansion.md) 與 [自主求解能力增強 V1](2026-12-13-design-v1-autonomous-solving-capability-enhancement.md)，在不改動預設模型（DeepSeek V4.1）、不改動既有 5 活躍角色架構、不引入 RAG／向量資料庫、不調高 `method_index`（6,144 bytes）與 `skill_references`（24 KiB）上限、不放鬆容器隔離與安全邊界的前提下，將已具備工具與知識基礎的離線分析能力由 L1／L2（工程與工具就緒）推進至 L3 就緒（運行時可靠且能被 Agent 穩定發現與使用）。
 
@@ -252,40 +252,40 @@
 
 ## 5. MVP 3.2–3.4 真實 DeepSeek V4.1 L3 實測結果與 13 項能力矩陣
 
-### 5.1 授權實跑摘要（批次 `eval-cap-v3-l3-20261213-4offline`，`HEAD=22613da`）
+### 5.1 授權實跑摘要（r1 與 r2 對照）
 
-- 授權範圍與設定：4 項無害離線任務（`target: null`）串行執行；模型 `volcano-plan/volcengine/deepseek-v4.1-flash`（Coordinator 關閉思考、子角色開啟思考）；環境本機隔離 `ctf-tool-image:dev`（`--network none`）＋ OpenCode `1.19.3`；單題上限 `wallClockMs=600,000`、`maxObservableTokens=250,000`、`maxSteps=60`、`maxToolJobs=32`；可靠性防護 `modelRequestTimeoutMs=120,000`、`modelStreamIdleTimeoutMs=60,000`、`maxProviderRetries=0`；整批累計上限 `1,000,000` tokens（每題按跨題帳本扣減）。
-- 批次總計：執行 `4/4` 題，總耗時 `811.2s`（13.5 分鐘），累計已觀測用量 `152,563` tokens（佔總授權預算 `15.3%`，4/4 題 `usageTotal.availability === 'reported'`），可信完成 `0/4`。
+- **r1（`eval-cap-v3-l3-20261213-4offline`，`HEAD=22613da`）**：4 項無害離線任務串行；模型 `volcano-plan/volcengine/deepseek-v4.1-flash`（Coordinator 關思考、子角色開思考）；隔離 `ctf-tool-image:dev`（`--network none`）＋ OpenCode `1.19.3`；單題上限 `10m / 250K tok / 60 calls / 32 jobs`；可靠性設定 `120s / 60s / retries=0`；整批上限 `1M tok`。實測總耗時 `811.2s`、`152,563` tokens（`4/4 reported`）、送達參考檔 `3/4` 題（7 檔）、`4/4` 遇 `model_stream_stalled` 可控中止、可信完成 `0/4`。
+- **r2（`eval-cap-v3-l3-20261213-4offline-r2`，`HEAD=158a535`，含 `step-start` 過濾）**：相同 4 項任務、模型與單題／整批預算；調整可靠性設定為有界恢復 `modelRequestTimeoutMs=180,000`、`modelStreamIdleTimeoutMs=90,000`、`maxProviderRetries=1`。實測總耗時 `1,922.4s`（32.0 分鐘）、`295,636` tokens（佔 1M 上限 `29.6%`，`4/4 reported`）、送達參考檔 **`4/4` 題（合計 10 檔，含跨域 4 檔並送 `24,343` B）**、`4/4` 均完成 `domain-solver` 求解並提出 `proposed candidate` 進入 `engineer`、獨立宿主驗證器核對落盤工件命中 **`3/4` 題 `EXACT_MATCH`**（`reverse`、`misc`、`cross`），但受後段 `engineer`/`verifier` 耗時與單請求超時／停滯影響，正式可信完成提交仍為 **`0/4`**。
 
-| 任務 | 終態 / `stopReason` | 耗時（s） | 模型呼叫（正常中位數） | 已觀測 Tokens | 工具 Jobs / 推進階段 | 離線候選發現（Discovered） | 參考檔送達（Delivered，`dispatch`） | 模型主動訊號（`skill` / `read`） | 可信驗證 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `v3-l3-reverse` | `failed` / `model_stream_stalled` | `241.8` | `20`（`5.46s`） | `57,639` | `5` jobs；Solver 提出 `candidate`，已派 `engineer`（發布 3 工件）後第 20 筆卡頓 64.0s 中止 | `reverse-binary-analysis` | `2` 檔（`12,819` B） | `0` / `0` | 未提交（`solved: false`） |
-| `v3-l3-misc` | `failed` / `model_stream_stalled` | `385.4` | `23`（`4.19s`） | `56,666` | `4` jobs；Solver 提出 `candidate`，已派 `engineer` 後第 23 筆串流 40s 後靜默 60s（總 104.8s）中止 | `misc-forensics-analysis` | `2` 檔（`12,305` B） | `0` / `0` | 未提交（`solved: false`） |
-| `v3-l3-crypto` | `failed` / `model_stream_stalled` | `92.6` | `5`（`6.58s`） | `28,187` | `0` jobs；Solver 讀完材料後第 5 筆停滯 64.6s 中止 | `crypto-mathematics-analysis` | `3` 檔（`17,339` B） | `0` / `0` | 未提交（`solved: false`） |
-| `v3-l3-cross` | `failed` / `model_stream_stalled` | `91.3` | `4`（`5.39s`） | `10,071` | `0` jobs；Coordinator 完成 `challenge.assign` 後第 4 筆（關閉思考）停滯 63.8s 中止 | 全部 `3` 領域（`reverse`/`misc`/`crypto`） | `0` 檔（尚未派進 Solver） | `0` / `0` | 未提交（`solved: false`） |
+| 任務（r2，`180s/90s/r=1`） | 終態 / `stopReason` | 耗時（s） | 呼叫數（正常中位數 / 最長） | 已觀測 Tokens | 推進里程碑 | 參考檔送達（`dispatch` / B） | 主動 `skill`/`read` | 獨立驗證器核對工件 / 正式提交 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `v3-l3-reverse` | `deadline_exceeded` / `deadline` | `607.2` | `23`（`16.2s` / `74.1s`） | `67,553` | 4 jobs；Solver 提出 `candidate` → Engineer 已 `package.published`（`candSize=719` 整檔未裁單行） | `1` 檔（`6,293` B） | `0` / `0` | 工件命中 `EXACT_MATCH`；package 候選 `format_mismatch` / 未提交 |
+| `v3-l3-misc` | `deadline_exceeded` / `deadline` | `606.8` | `43`（`5.4s` / `98.8s`） | `111,558` | 9 jobs；Solver `100s` 提出 `candidate` → Engineer `package.published` → Verifier `recompute` 判 `verified`（`candidateEqual=true`），因 `undeclared dependencies unknown` 降級 `inconclusive` | `2` 檔（`12,305` B） | `0` / `0` | **package 候選（46 B）命中 `EXACT_MATCH`** / 未提交 |
+| `v3-l3-crypto` | `failed` / `model_request_timeout` | `421.1` | `23`（`6.2s` / `49.4s`；#22 `180.5s`） | `59,582` | 4 jobs；Solver `188s` 提出 `candidate` → 已派 Engineer，第 22 筆達 `180.5s` 觸發 `request_timeout` | `3` 檔（`17,339` B） | `0` / `0` | 已發布工件未命中 / 未提交 |
+| `v3-l3-cross` | `failed` / `model_stream_stalled` | `287.3` | `16`（`4.4s` / `68.3s`；#16 `94.9s`） | `56,943` | 2 jobs；Solver 僅 `124s` 提出 `candidate` → 已派 Engineer，第 16 筆達 `94.9s` 觸發 `stream_stalled` | **`4` 檔跨三領域（`24,343` B）** | `0` / `0` | **工件命中 `EXACT_MATCH`** / 未提交 |
 
 ### 5.2 實證發現與新定位的工程細節
 
-1. **Phase 1 可靠性防護在真實執行期生效**：四題均在偵測到上游超過 `60s` 無新串流活動後於 `63.8s–104.8s` 內可控中止並完整清理（`retryAttempts=0`、無 10 分鐘 deadline 空耗、無殘留容器或進程、中止筆之 `observedUsage` 皆誠實記 `unavailable`/`null`）。同時證實上游 Volcano Plan `deepseek-v4.1-flash` 正常回應中位數為 `4.2s–6.6s`，但連關閉思考的 Coordinator 亦會隨機遭遇超過 `60s` 無回傳之停滯。
-2. **Phase 2 離線知識候選引導突破 0 送達瓶頸**：4/4 題精準命中對應離線領域（含 `.txt` 錯標與跨域三領域）；進入 `domain-solver` 的 3/3 題全部由 Coordinator 依候選點名觸發 `dispatch` 送達（合計送達 7 份參考檔，涵蓋全部三個 V2 離線領域）。四層審計亦誠實顯示模型主動 `skillCalls=0/4`、`referenceReads=0/4`，證實目前實際有效路徑為「宿主離線候選 → Coordinator 派單點名 → 宿主 `dispatch` 送達」。
-3. **實跑暴露的兩項工程優化**：
-   - **觀測精度（已落地並通過 L1／L2 驗收）**：OpenCode `1.19.3` 在發起上游請求約 `100ms` 內會發出本地 `step-start` part，使 `firstActivityAt` 提早觸發；已於 `apps/opencode-plugin/src/index.ts` 與 `apps/launcher/src/model-reliability.ts` 排除 `step-start`／`step-finish`／`snapshot`／`patch`／`compaction` 等本地記帳 part，確保 `firstActivityAt` 僅記錄實質上游串流內容／推理／`delta` 活動（補齊契約測試並重跑 L2 7/7 通過）。
-   - **任務恢復性（待另行授權複測）**：在 `maxProviderRetries=0` 下，任一單次上游 60s 停滯會直接終止整題（導致 `v3-l3-reverse` 與 `v3-l3-misc` 已進入 `engineer` 打包前一步即全題中斷）；後續在維持有界上限前提下，可針對真實高波動上游另行授權採用「有界單次重試（`maxProviderRetries=1`）＋ `modelStreamIdleTimeoutMs=90000`／`modelRequestTimeoutMs=180000`」複測四項離線任務。
+1. **Phase 1 可靠性與 `step-start` 過濾實證生效**：r2 排除 `step-start` 後，各筆正常請求的 `firstActivityAt - startedAt` 準確反映真實上游首包活動時間（`1.0s–9.2s`）。放寬至 `180s / 90s` 後，68s–99s 的正常長思考回合不再被誤斬（4/4 題皆順利走出 `domain-solver`），同時真正超過 `180s`（`crypto` #22）或靜默超過 `90s`（`cross` #16）的異常請求仍被精準可控中止並完整清理，4/4 題 `usageTotal.availability === 'reported'` 且中止筆維持 `unavailable`/`null`。
+2. **Phase 2 離線知識候選引導達成 4/4 全領域送達**：r2 全部 4 題均由 Coordinator 依 `offline_knowledge_candidates` 點名觸發 `dispatch` 送達（合計 10 份參考檔；`v3-l3-cross` 一次並送跨三領域 4 份核心檔共 `24,343` B ≤ `24,576` B 上限，零爆預算）。四層審計亦一致顯示模型主動 `skillCalls=0/4`、`referenceReads=0/4`，證實有效通路仍為宿主離線候選 → Coordinator 點名 → `dispatch` 送達。
+3. **L3 端到端未交卷的真實瓶頸已定位在後段打包與驗證鏈（非離線求解本身）**：
+   - `domain-solver` 在 3/4 題（`reverse`、`misc`、`cross`）已獨立算出經宿主驗證器確認 `EXACT_MATCH` 的正確答案；
+   - 阻礙正式可信提交的三個工程／流程瓶頸分別為：(a) `engineer`＋`verifier` 後段多輪交接疊加上游波動，使總耗時超出 10 分鐘 deadline；(b) `v3-l3-reverse` 中 `engineer` 將 719 B 整檔而非精確答案區間打包為 `candidate`；(c) `v3-l3-misc` 中 `verifier` 已 `recompute` 確認 `verified` 與 `candidateEqual=true`，卻因 `undeclared dependencies unknown` 被機械降級為 `inconclusive`。
 
-### 5.3 V2 十三項跨領域能力分層驗收矩陣（L1／L2／L3）
+### 5.3 V2 十三項跨領域能力分層驗收矩陣（L1／L2／L3，依 r1＋r2 更新）
 
 | 能力編號 | 領域與能力項目 | L1（契約／自檢） | L2（隔離工具映像實測） | L3（DeepSeek V4.1 實跑狀態與實證界線） |
 | --- | --- | --- | --- | --- |
-| **R1** | 二進位格式與節區識別（ELF／`file`／`readelf`） | 通過 | 通過（V2 + V3 容器 4/4） | **部分觀測，未完成 L3 通過**：`v3-l3-reverse` 經 2 份逆向參考送達與 5 次 `job.run` 完成分析並提出 `proposed candidate`，但在 `engineer` 打包前因 `model_stream_stalled` 中止，未達可信驗證提交。 |
-| **R2** | 靜態分析與常數／邏輯還原 | 通過 | 通過（V2 + V3 容器） | **部分觀測，未完成 L3 通過**：同 R1（候選已提出但未經 Verifier／Judge 驗證）。 |
-| **R3** | 位元組碼與封裝解包（`.class`／`.pyc`／JAR／APK） | 通過 | 通過（V2 30/30） | **尚未驗證**：本次 4 項任務未覆蓋 `.class`/`.pyc`/APK，待後續專項任務驗證。 |
-| **R4** | 跨架構動態觀察（QEMU／追蹤） | 通過 | 通過（V2 30/30） | **尚未驗證**：`cross-arch-dynamic-observation.md` 已於 `v3-l3-reverse` 送達，但任務無需動態模擬執行，未達 L3 驗證。 |
-| **M1** | 未知／錯標檔案格式識別 | 通過 | 通過（V2 + V3 容器） | **部分觀測，未完成 L3 通過**：`v3-l3-misc` 命中 `extension_mismatch` 並送達 2 份取證參考，Solver 跑完 4 次 `job.run` 並提出 `proposed candidate`，但在 `engineer` 打包前因 `model_stream_stalled` 中止。 |
-| **M2** | 多層編碼還原（Base64／Hex／URL／Unicode） | 通過 | 通過（V2 + V3 容器） | **部分觀測，未完成 L3 通過**：同 M1（已提出候選，未完成可信驗證提交）。 |
-| **M3** | 安全歸檔處理與限制檢查（ZIP／TAR／GZIP） | 通過 | 通過（V2 30/30 + 6/6 子案例 + V3 容器） | **部分觀測，未完成 L3 通過**：同 M1（已處理錯標 ZIP 並提出候選，未完成可信驗證提交）。 |
-| **M4** | 圖片中繼資料與區塊檢查（PNG／JPEG） | 通過 | 通過（V2 + V3 容器） | **部分觀測，未完成 L3 通過**：同 M1（`v3-l3-misc` 含 PNG 註解並已提出候選，未完成可信驗證提交）。 |
-| **M5** | 離線日誌時間線與封包擷取解析 | 通過 | 通過（V2 + V3 容器） | **部分觀測，未完成 L3 通過**：`v3-l3-misc` 涵蓋時間線日誌（未完成提交）；PCAP 尚未納入本次 L3 實跑。 |
-| **CR1** | 密碼學原語與標準向量核對（Hash／HMAC／對稱／公鑰） | 通過 | 通過（V2 + V3 容器） | **未完成 L3 通過**：`v3-l3-crypto` 已精準發現並送達全部 3 份參考檔（17,339 B），但於第 5 次請求即因 `model_stream_stalled` 中止，尚未執行計算。 |
-| **CR2** | 大整數與數論／模運算（模逆元／同餘／CRT） | 通過 | 通過（V2 + V3 容器） | **未完成 L3 通過**：同 CR1（尚未執行 `job.run` 即遇上游停滯中止）。 |
-| **CR3** | 確定性數學計算與獨立反驗 | 通過 | 通過（V2 + V3 容器） | **未完成 L3 通過**：同 CR1。 |
-| **CR4** | 跨領域組合分析（Reverse＋Misc＋Crypto） | 通過 | 通過（V2 + V3 容器） | **未完成 L3 通過**：`v3-l3-cross` 成功同時發現全部 3 個離線領域候選，但 Coordinator 在第 4 次請求即因 `model_stream_stalled` 中止，未進入求解階段。 |
+| **R1** | 二進位格式與節區識別（ELF／`file`／`readelf`） | 通過 | 通過（V2 + V3 容器 4/4） | **Solver 端正確產出，L3 完整提交未閉合**：r2 `v3-l3-reverse` 送達逆向參考後，Solver 以 4 jobs 於落盤工件算出 `EXACT_MATCH` 正確答案，但 Engineer 打包區間過寬（719 B）且撞 10m deadline，未達可信驗證提交。 |
+| **R2** | 靜態分析與常數／邏輯還原 | 通過 | 通過（V2 + V3 容器） | **Solver 端正確產出，L3 完整提交未閉合**：同 R1（落盤工件 `EXACT_MATCH`，未完成可信提交）。 |
+| **R3** | 位元組碼與封裝解包（`.class`／`.pyc`／JAR／APK） | 通過 | 通過（V2 30/30） | **尚未驗證**：r1／r2 四項任務未覆蓋 `.class`/`.pyc`/APK，待後續專項任務驗證。 |
+| **R4** | 跨架構動態觀察（QEMU／追蹤） | 通過 | 通過（V2 30/30） | **尚未驗證**：任務無需動態模擬執行，未達 L3 驗證。 |
+| **M1** | 未知／錯標檔案格式識別 | 通過 | 通過（V2 + V3 容器） | **Solver＋Engineer＋Verifier 重算正確，L3 正式提交未閉合**：r2 `v3-l3-misc` 命中 `extension_mismatch` 並送達 2 份參考，Solver `100s` 解出、Engineer 精確打包 46 B `EXACT_MATCH` 候選、Verifier `recompute` 判 `verified`（`candidateEqual=true`），因 `undeclared dependencies unknown` 降級 `inconclusive` 後撞 10m deadline 未提交。 |
+| **M2** | 多層編碼還原（Base64／Hex／URL／Unicode） | 通過 | 通過（V2 + V3 容器） | **Solver＋Engineer＋Verifier 重算正確，L3 正式提交未閉合**：同 M1（46 B package 候選經獨立驗證器確認 `EXACT_MATCH`）。 |
+| **M3** | 安全歸檔處理與限制檢查（ZIP／TAR／GZIP） | 通過 | 通過（V2 30/30 + 6/6 子案例 + V3 容器） | **Solver＋Engineer＋Verifier 重算正確，L3 正式提交未閉合**：同 M1。 |
+| **M4** | 圖片中繼資料與區塊檢查（PNG／JPEG） | 通過 | 通過（V2 + V3 容器） | **Solver＋Engineer＋Verifier 重算正確，L3 正式提交未閉合**：同 M1。 |
+| **M5** | 離線日誌時間線與封包擷取解析 | 通過 | 通過（V2 + V3 容器） | **時間線日誌 Solver／Verifier 端正確（未提交）；PCAP 尚未驗證**：r2 `v3-l3-misc` 涵蓋時間線日誌並達 46 B `EXACT_MATCH`，PCAP 待後續覆蓋。 |
+| **CR1** | 密碼學原語與標準向量核對（Hash／HMAC／對稱／公鑰） | 通過 | 通過（V2 + V3 容器） | **未通過 L3**：r2 `v3-l3-crypto` 送達全部 3 份參考檔並執行 4 jobs 提出候選，但已發布工件未命中獨立驗證器，且 Engineer 第 22 筆遇 `180.5s` `model_request_timeout` 中止。 |
+| **CR2** | 大整數與數論／模運算（模逆元／同餘／CRT） | 通過 | 通過（V2 + V3 容器） | **CR2 單題未命中，跨域組合題已命中**：r2 `v3-l3-crypto` 未命中驗證器；但 `v3-l3-cross` 中的模冪運算在 `number-theory-and-modular-arithmetic.md` 送達下由 Solver 算出 `EXACT_MATCH`（未完成提交）。 |
+| **CR3** | 確定性數學計算與獨立反驗 | 通過 | 通過（V2 + V3 容器） | **部分觀測，未通過 L3**：同 CR1／CR2。 |
+| **CR4** | 跨領域組合分析（Reverse＋Misc＋Crypto） | 通過 | 通過（V2 + V3 容器） | **Solver 端正確產出，L3 完整提交未閉合**：r2 `v3-l3-cross` 並送跨三領域 4 份參考檔（`24,343` B），Solver 僅用 2 jobs／`124s` 即於落盤工件算出 `EXACT_MATCH` 正確答案，惟 Engineer 第 16 筆遇 `94.9s` `model_stream_stalled` 中止而未打包提交。 |
