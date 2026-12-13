@@ -26,7 +26,11 @@
       "additionalProperties": false,
       "properties": {
         "index": { "enum": ["summary", "full"], "default": "summary" },
-        "workbook": { "type": "boolean", "default": true }
+        "workbook": { "type": "boolean", "default": true },
+        "methodIndex": { "type": "boolean", "default": true, "description": "Installed-skill method index in projections." },
+        "priorSkills": { "type": "boolean", "default": true, "description": "Prior skill hints in projections." },
+        "skillReferences": { "type": "boolean", "default": true, "description": "Skill reference delivery on load/dispatch/peer triggers." },
+        "offlineKnowledgeGuidance": { "type": "boolean", "default": true, "description": "V3 design §2.2.2: advisory offline-material knowledge candidates in projections. Omitted means true." }
       }
     },
     "learning": {
@@ -59,7 +63,11 @@
         "solverStagnationThreshold": { "type": "integer", "minimum": 2, "maximum": 9007199254740991, "description": "Role-review design §3.2 (M5): consecutive identical http.request/job.run outcomes within one domain-solver execution that switch it to closure. Absent means off." },
         "solverClosureReserveMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (M5): remaining binding time in ms at or below which a running domain-solver switches to closure. Absent means off." },
         "solverClosureAfterModelCalls": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (M5): admitted model calls within one domain-solver execution after which it switches to closure. Absent means off." },
-        "solverClosureNoCandidateReserveMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (r27): smaller time reserve in ms used while the challenge has no active proposed workbook candidate and no package published in this run. Requires solverClosureReserveMs and must not exceed it (checked by loadReleaseProfile). Absent keeps the single reserve." }
+        "solverClosureNoCandidateReserveMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (r27): smaller time reserve in ms used while the challenge has no active proposed workbook candidate and no package published in this run. Requires solverClosureReserveMs and must not exceed it (checked by loadReleaseProfile). Absent keeps the single reserve." },
+        "modelRequestTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: wait limit in ms for one model request; overrides every declared provider's OpenCode options.timeout (also false or larger values). Safe integer up to the Node.js timer limit; false is not accepted. Absent keeps the engine default." },
+        "modelHeaderTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: response-header wait limit in ms, passed to OpenCode options.headerTimeout. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
+        "modelStreamIdleTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: stream no-progress limit in ms for the host watchdog, passed to OpenCode options.chunkTimeout. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
+        "maxProviderRetries": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V3 design §2.1.1: OpenCode retry attempts tolerated per request before the run stops with provider_error. Absent: 0 when any model timeout is set, otherwise no interception." }
       },
       "dependentRequired": { "reconMaxModelCalls": ["reconClosureReserve"], "reconClosureReserve": ["reconMaxModelCalls"], "solverClosureNoCandidateReserveMs": ["solverClosureReserveMs"] },
       "additionalProperties": false

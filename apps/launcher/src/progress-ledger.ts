@@ -57,8 +57,12 @@ const PROGRESS_NOTE_STAGES = new Set(['intake', 'recon', 'strategy', 'solve', 'e
 const PROGRESS_ROUTES = new Set(['continue', 'redirect', 'stop_and_report']);
 const CAPABILITY_GAPS = new Set(['skill', 'reference', 'tool', 'coordination', 'environment', 'harness_contract', 'unknown']);
 // Fixed vocabularies for the terminal-evidence section: anything outside them is rendered as `unknown`, never echoed.
-const STOP_REASONS = new Set(['completed', 'budget', 'deadline', 'error']);
-const RUN_STATUSES = new Set(['completed', 'failed', 'budget_exceeded', 'deadline_exceeded']);
+const STOP_REASONS = new Set(['completed', 'budget', 'deadline', 'error', 'user_cancelled', 'model_request_timeout', 'model_stream_stalled', 'provider_error']);
+const RUN_STATUSES = new Set(['completed', 'failed', 'budget_exceeded', 'deadline_exceeded', 'cancelled']);
+// V3 §2.1.3 fixed vocabularies of model.settled / model.retry facts; anything else is dropped, never echoed.
+const MODEL_OUTCOMES = new Set(['completed', 'request_timeout', 'stream_stalled', 'provider_error', 'cancelled', 'deadline_exceeded', 'budget_exceeded', 'local_error', 'incomplete']);
+const MODEL_TIMEOUT_SOURCES = new Set(['none', 'overall_deadline', 'request_timeout', 'stream_idle_timeout', 'provider_retry_limit']);
+const MODEL_ERROR_CLASSES = new Set(['auth', 'rate_limit', 'server_error', 'client_error', 'context_overflow', 'content_filter', 'output_length', 'network_or_timeout', 'aborted', 'unknown']);
 const VERIFICATION_JUDGMENTS = new Set(['verified', 'rejected', 'inconclusive']);
 const COMPLETION_OUTCOMES = new Set(['accepted', 'rejected', 'duplicate', 'invalid_state', 'closed']);
 const FLAG = /\b(?:flag|ctf|picoctf|htb|ductf|uiuctf|csawctf|asis|hitcon|tjctf)\{[^}\r\n]{1,512}\}/gi;
@@ -162,7 +166,7 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
 
 function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'progress.note') return role === 'recovery-critic' ? 'critic' : 'decision';
-  if (op === 'model.call') return 'model';
+  if (op === 'model.call' || op === 'model.settled' || op === 'model.retry') return 'model';
   if (op.startsWith('tool.') || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
   if (/^budget/.test(op) || op === 'solver.closure') return 'budget';
@@ -174,6 +178,7 @@ function eventKind(op: string, role?: string): ProgressEvent['kind'] {
 function statusFor(record: AuditRecord, result?: unknown): string {
   if (!record.allow) return record.reason === 'cleanup_unknown' || (record.op === 'tool.settled' && result === 'cleanup_unknown') ? 'unknown' : 'denied';
   if (record.op === 'model.call') return 'admitted';
+  if (record.op === 'model.settled') return object(record.detail).outcome === 'completed' ? 'succeeded' : 'failed';
   if (record.op === 'tool.registered' || record.op === 'dispatch.register' || record.op === 'bind') return 'started';
   if (record.op === 'tool.settled') return result === 'completed' || (result === 'exited' && object(record.detail).exitCode === 0) ? 'succeeded' : 'failed';
   if (record.op === 'task.completion' || record.op === 'completion.saved' || record.op === 'progress.note' || record.op === 'verification.registered') return 'completed';
@@ -233,6 +238,15 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
   const detail = object(raw);
   switch (op) {
     case 'model.call': return pick(detail, ['admitNo', 'maxOutputTokens', 'role', 'provider', 'model'], redactions);
+    case 'model.settled': case 'model.retry': {
+      const facts = pick(detail, ['admitNo', 'attempt', 'retryAttempts', 'durationMs', 'cancelled', 'firstActivity'], redactions);
+      for (const [key, vocabulary] of [['outcome', MODEL_OUTCOMES], ['timeoutSource', MODEL_TIMEOUT_SOURCES], ['providerErrorClass', MODEL_ERROR_CLASSES]] as const) {
+        if (typeof detail[key] === 'string' && vocabulary.has(detail[key] as string)) facts[key] = detail[key];
+      }
+      if (typeof detail.httpStatusCode === 'number' && Number.isSafeInteger(detail.httpStatusCode) && detail.httpStatusCode >= 100 && detail.httpStatusCode <= 599) facts.httpStatusCode = detail.httpStatusCode;
+      if (detail.usage === 'reported' || detail.usage === 'unavailable') facts.usage = detail.usage;
+      return facts;
+    }
     case 'tool.registered': {
       const safeArgs = object(detail.safeArgs);
       return { callID: safeString(detail.callID, redactions), tool: safeString(detail.tool, redactions), challengeId: safeString(detail.challengeId, redactions),
@@ -279,6 +293,8 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (!record.allow) return shortText(`${record.op} denied: ${record.reason ?? 'unknown'}`, redactions, 300);
   const tool = typeof facts.tool === 'string' ? facts.tool : undefined;
   if (record.op === 'model.call') return `model call admitted${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''}`;
+  if (record.op === 'model.settled') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} ${String(facts.outcome ?? 'settled')}${typeof facts.providerErrorClass === 'string' ? ` (${facts.providerErrorClass})` : ''}`;
+  if (record.op === 'model.retry') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} provider retry${typeof facts.attempt === 'number' ? ` ${facts.attempt}` : ''}${typeof facts.providerErrorClass === 'string' ? ` (${facts.providerErrorClass})` : ''}`;
   if (record.op === 'tool.registered') return `${tool ?? 'tool'} started`;
   if (record.op === 'tool.settled') return `${tool ?? 'tool'} ${String(facts.result ?? 'settled')}`;
   if (record.op === 'progress.note') return `${record.role === 'recovery-critic' ? 'critic judgement' : 'coordinator decision'}: ${String(facts.route ?? 'observed')}`;

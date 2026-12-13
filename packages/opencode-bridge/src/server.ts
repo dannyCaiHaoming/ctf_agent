@@ -17,6 +17,11 @@ const assertNameList = (value: unknown, field: string): void => {
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || item === '')) throw blocked(`${field} must be an array of non-empty strings`);
 };
 
+/** Node.js setTimeout safe upper bound; larger timer values degrade to 1 ms inside the engine. */
+export const PROVIDER_TIMER_MAX_MS = 2_147_483_647;
+const PROVIDER_TIMEOUT_KEYS = ['timeout', 'headerTimeout', 'chunkTimeout'] as const;
+const isProviderTimer = (v: unknown) => v === false || (typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= PROVIDER_TIMER_MAX_MS);
+
 /** Structure and adapter checks before the engine starts: provider and per-model `npm` both stay inside the preinstalled adapters. */
 function assertProviderShape(config: Record<string, unknown>): void {
   assertNameList(config.enabled_providers, 'enabled_providers');
@@ -27,6 +32,14 @@ function assertProviderShape(config: Record<string, unknown>): void {
     if (!isPlainObject(provider)) throw blocked(`provider.${providerId} must be an object`);
     if (provider.npm !== undefined && (typeof provider.npm !== 'string' || !ALLOWED_ADAPTERS.includes(provider.npm))) {
       throw blocked('provider adapter is not in the preinstalled OpenCode adapter allowlist');
+    }
+    if (provider.options !== undefined) {
+      if (!isPlainObject(provider.options)) throw blocked(`provider.${providerId}.options must be an object`);
+      for (const key of PROVIDER_TIMEOUT_KEYS) {
+        if (provider.options[key] !== undefined && !isProviderTimer(provider.options[key])) {
+          throw blocked(`provider.${providerId}.options.${key} must be false or an integer 1..${PROVIDER_TIMER_MAX_MS}`);
+        }
+      }
     }
     assertNameList(provider.whitelist, `provider.${providerId}.whitelist`);
     assertNameList(provider.blacklist, `provider.${providerId}.blacklist`);
@@ -42,6 +55,30 @@ function assertProviderShape(config: Record<string, unknown>): void {
       }
     }
   }
+}
+
+export interface ModelReliabilityTimeouts { modelRequestTimeoutMs?: number; modelHeaderTimeoutMs?: number; modelStreamIdleTimeoutMs?: number }
+
+/**
+ * V3 §2.1.1: a copy of `config` (never mutated) where every explicitly configured limit overrides the matching OpenCode
+ * provider option of every declared provider, including `false` or larger values: request -> `timeout`,
+ * header -> `headerTimeout`, stream idle -> `chunkTimeout`. Limits left unset keep the opencode.json values.
+ */
+export function applyModelReliabilityToConfig<T extends object>(config: T, reliability: ModelReliabilityTimeouts | undefined): T {
+  const overrides: Array<[typeof PROVIDER_TIMEOUT_KEYS[number], number]> = [];
+  if (reliability?.modelRequestTimeoutMs !== undefined) overrides.push(['timeout', reliability.modelRequestTimeoutMs]);
+  if (reliability?.modelHeaderTimeoutMs !== undefined) overrides.push(['headerTimeout', reliability.modelHeaderTimeoutMs]);
+  if (reliability?.modelStreamIdleTimeoutMs !== undefined) overrides.push(['chunkTimeout', reliability.modelStreamIdleTimeoutMs]);
+  const copy = structuredClone(config) as T & { provider?: unknown };
+  for (const [, value] of overrides) if (typeof value !== 'number' || !isProviderTimer(value)) throw blocked(`model reliability timeouts must be integers 1..${PROVIDER_TIMER_MAX_MS}`);
+  if (!overrides.length || !isPlainObject(copy.provider)) return copy;
+  for (const [providerId, provider] of Object.entries(copy.provider)) {
+    if (!isPlainObject(provider)) continue;
+    const options = isPlainObject(provider.options) ? provider.options : {};
+    for (const [key, value] of overrides) options[key] = value;
+    (copy.provider as Record<string, unknown>)[providerId] = { ...provider, options };
+  }
+  return copy;
 }
 
 export async function loadOpenCodeConfig(path: string): Promise<{ config: Config; secrets: string[]; environment: Record<string, string> }> {

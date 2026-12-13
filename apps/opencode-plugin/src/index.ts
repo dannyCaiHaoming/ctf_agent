@@ -186,9 +186,83 @@ export function createCtfAgentHooks(options: CTFPluginOptions): Hooks {
       }
     });
   }
+  // V3 §2.1.2: non-blocking model lifecycle facts for the host's reliability tracker. Only ids, times, counts, finish,
+  // error names/status codes and fixed hint classes leave the plugin: never text, reasoning, deltas or credentials.
+  const reportModel=(sessionID:unknown,payload:Record<string,unknown>)=>{
+    if(typeof sessionID!=='string'||!sessionID)return;
+    void control(sessionID,'model.event',payload).catch(()=>undefined);
+  };
+  const ACTIVITY_MS=200;
+  const activityAt=new Map<string,number>(),activityPending=new Map<string,Record<string,unknown>>(),activityTimers=new Map<string,ReturnType<typeof setTimeout>>();
+  const streamActivity=(sessionID:unknown,messageID:unknown,partType:string)=>{
+    if(typeof sessionID!=='string'||!sessionID)return;
+    const payload={kind:'stream_activity',...(typeof messageID==='string'?{messageID}:{}),partType};
+    const now=Date.now(),last=activityAt.get(sessionID)??0;
+    if(now-last>=ACTIVITY_MS&&!activityTimers.has(sessionID)){activityAt.set(sessionID,now);reportModel(sessionID,payload);return;}
+    activityPending.set(sessionID,payload);
+    if(activityTimers.has(sessionID))return;
+    const timer=setTimeout(()=>{
+      activityTimers.delete(sessionID);
+      const pending=activityPending.get(sessionID);activityPending.delete(sessionID);
+      if(pending){activityAt.set(sessionID,Date.now());reportModel(sessionID,pending);}
+    },Math.max(1,ACTIVITY_MS-(now-last)));
+    (timer as {unref?:()=>void}).unref?.();
+    activityTimers.set(sessionID,timer);
+  };
+  const errorFacts=(error:unknown)=>{
+    if(!error||typeof error!=='object')return {};
+    const e=error as {name?:unknown;data?:{statusCode?:unknown;isRetryable?:unknown}};
+    return {...(typeof e.name==='string'?{errorName:e.name}:{}),...(typeof e.data?.statusCode==='number'?{statusCode:e.data.statusCode}:{}),
+      ...(typeof e.data?.isRetryable==='boolean'?{isRetryable:e.data.isRetryable}:{})};
+  };
+  const retryHint=(message:unknown):string|undefined=>{
+    if(typeof message!=='string')return undefined;
+    const m=message.slice(0,2000);
+    if(/rate.?limit|too many requests|quota/i.test(m))return 'rate_limit';
+    if(/context.?(?:overflow|length|window)|maximum context|prompt is too long/i.test(m))return 'context_overflow';
+    if(/unauthori[sz]ed|forbidden|invalid api key|authentication/i.test(m))return 'auth';
+    if(/time.?d? ?out|timeout|etimedout|econnreset|econnrefused|socket|network|fetch failed|terminated|sse read/i.test(m))return 'network_or_timeout';
+    if(/overloaded|unavailable|server.?error|internal|bad gateway/i.test(m))return 'server_error';
+    return 'unknown';
+  };
+  const observeModel=(event:{type?:string;properties?:Record<string,unknown>})=>{
+    const p=event.properties&&typeof event.properties==='object'?event.properties:{};
+    switch(event.type){
+      case 'session.status':{
+        const status=p.status as {type?:unknown;attempt?:unknown;next?:unknown;message?:unknown}|undefined;
+        if(status?.type==='idle'||status?.type==='busy')reportModel(p.sessionID,{kind:'status',status:status.type});
+        else if(status?.type==='retry')reportModel(p.sessionID,{kind:'status',status:'retry',...(typeof status.attempt==='number'?{attempt:status.attempt}:{}),
+          ...(typeof status.next==='number'?{next:status.next}:{}),hint:retryHint(status.message)});
+        return;
+      }
+      case 'session.idle': reportModel(p.sessionID,{kind:'status',status:'idle'}); return;
+      case 'session.error': reportModel(p.sessionID,{kind:'session_error',...errorFacts(p.error)}); return;
+      case 'message.updated':{
+        const info=p.info as {id?:unknown;sessionID?:unknown;role?:unknown;parentID?:unknown;time?:{created?:unknown;completed?:unknown};finish?:unknown;error?:unknown;tokens?:{input?:unknown;output?:unknown;reasoning?:unknown}}|undefined;
+        if(!info||info.role!=='assistant'||typeof info.id!=='string')return;
+        const t=info.tokens;
+        reportModel(info.sessionID,{kind:'message',messageID:info.id,...(typeof info.parentID==='string'?{parentID:info.parentID}:{}),
+          ...(typeof info.time?.created==='number'?{created:info.time.created}:{}),...(typeof info.time?.completed==='number'?{completed:info.time.completed}:{}),
+          ...(typeof info.finish==='string'?{finish:info.finish}:{}),...errorFacts(info.error),
+          ...(t&&typeof t.input==='number'&&typeof t.output==='number'&&typeof t.reasoning==='number'?{tokens:{input:t.input,output:t.output,reasoning:t.reasoning}}:{})});
+        return;
+      }
+      case 'message.part.updated':{
+        const part=p.part as {type?:unknown;sessionID?:unknown;messageID?:unknown;attempt?:unknown;error?:unknown}|undefined;
+        if(!part||typeof part.type!=='string')return;
+        if(part.type==='retry')reportModel(part.sessionID,{kind:'retry_part',...(typeof part.messageID==='string'?{messageID:part.messageID}:{}),
+          ...(typeof part.attempt==='number'?{attempt:part.attempt}:{}),...errorFacts(part.error)});
+        // Tool parts are covered by process.event and tool.before (which settles the call); everything else is stream progress.
+        else if(part.type!=='tool')streamActivity(part.sessionID,part.messageID,part.type);
+        return;
+      }
+      case 'message.part.delta': streamActivity(p.sessionID,p.messageID,'delta'); return; // OpenCode 1.19.3 runtime event; `delta` is never read.
+    }
+  };
   return {
     tool: tools,
     async event({event}) {
+      try { observeModel(event as unknown as {type?:string;properties?:Record<string,unknown>}); } catch { /* observation never blocks the stream */ }
       // Compaction replaced the visible history; the next append must carry the full projection again.
       if (event.type === 'session.compacted') { visibleContext.delete(event.properties.sessionID); return; }
       if (event.type !== 'message.part.updated') return;

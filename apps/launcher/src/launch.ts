@@ -17,11 +17,12 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { loadOpenCodeConfig, startManagedOpenCode } from '@ctf/opencode-bridge';
+import { applyModelReliabilityToConfig, loadOpenCodeConfig, startManagedOpenCode } from '@ctf/opencode-bridge';
 import type { OpencodeClient } from '@opencode-ai/sdk/v2';
 import { Blocked } from './blocked.js';
 import { prepareRun, type PreparedChallenge } from './run-prep.js';
-import { ControlService, MANAGED_TOOLS, ROLES, summarizeUsage, type Message, type Role, type SessionUsage } from './control-service.js';
+import { CLEANUP_SDK_TIMEOUT_MS, ControlService, MANAGED_TOOLS, ROLES, summarizeUsage, type Message, type Role, type SessionUsage } from './control-service.js';
+import { MAX_TIMER_MS, ModelReliabilityTracker, effectiveModelReliability } from './model-reliability.js';
 import { DEPS_MOUNT, TOOL_INVENTORY_PATH } from './job-tools.js';
 import { prefetchCrates } from './crate-prefetch.js';
 import { prefetchDeps } from './dep-prefetch.js';
@@ -74,6 +75,19 @@ export interface LaunchOptions {
   /** Host-only adapters include nonsecret submission limits; absent limits refuse submission. */
   completionJudges?:Readonly<Record<string,import('./completion-tools.js').CompletionJudge>>;
   onStarted?: (context: { client: OpencodeClient; rootId: string }) => Promise<void>;
+  /** V3 §2.1.2 #4: external cancellation. Before start nothing is launched; during startup the engine start is aborted; afterwards the run stops gracefully with `user_cancelled`. */
+  signal?: AbortSignal;
+}
+
+/** V3 §2.1.2 #4: the single stopReason -> run status mapping. */
+export function statusForStopReason(reason: string): 'completed' | 'deadline_exceeded' | 'budget_exceeded' | 'cancelled' | 'failed' {
+  switch (reason) {
+    case 'completed': return 'completed';
+    case 'deadline': return 'deadline_exceeded';
+    case 'budget': return 'budget_exceeded';
+    case 'user_cancelled': return 'cancelled';
+    default: return 'failed'; // model_request_timeout, model_stream_stalled, provider_error, error and anything unknown
+  }
 }
 interface Copy { path: string; sha256: string; source: string }
 
@@ -239,6 +253,8 @@ export async function launch(options: LaunchOptions): Promise<{ code: number; st
 }
 
 async function runLaunch(options: LaunchOptions, rpc: { url: string; token: string; close: () => Promise<void> }, attach: (service: ControlService) => void): Promise<{ code: number; status: string; runDir?: string }> {
+  // Pre-start cancellation: nothing is created or started.
+  if (options.signal?.aborted) return { code: 1, status: 'cancelled' };
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const productDir = await realpath(resolve(options.product ?? join(repoRoot, 'product')));
   const repoReal = await realpath(repoRoot);
@@ -388,11 +404,11 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     }, null, 2), { flag: 'wx' });
   }
   const toolSummary = toolImage ? formatToolSummary(toolImage.inventory, toolMounts) : undefined;
-  const config = {
+  const config = applyModelReliabilityToConfig({
     ...baseConfig, ...(merged.agent ? { agent: merged.agent } : {}), default_agent: COORDINATOR, plugin: [[pluginEntry, { controlUrl: rpc.url, controlToken: rpc.token, tools: MANAGED_TOOLS, ...(toolImage ? { toolInventory: TOOL_INVENTORY_PATH, ...(toolSummary ? { toolSummary } : {}) } : {}) }]], model: loaded.config.model, small_model: loaded.config.model,
     provider: loaded.config.provider, ...(loaded.config.enabled_providers ? { enabled_providers: loaded.config.enabled_providers } : {}),
     ...(loaded.config.disabled_providers ? { disabled_providers: loaded.config.disabled_providers } : {})
-  };
+  }, profile.budget);
   const deadlineMs = options.deadlineMs ?? profile.budget.wallClockMs;
   const timeline: Array<{ t: number; event: string; detail?: unknown }> = [];
   const t0 = Date.now();
@@ -401,10 +417,33 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const progress = new ProgressLedger({ directory: runDir, runId, redactions: secrets, startedAt: t0 });
   await progress.initialize();
   const experience = new ExperienceStore(experienceDbPath,secrets);
+  // Cancelled after preparation but before (or during) engine startup: a minimal cancelled record, no OpenCode left running.
+  const cancelledBeforeStart = async (phase: 'before_start' | 'startup') => {
+    experience.close();
+    mark('user_cancelled', { phase });
+    const reliability = new ModelReliabilityTracker(effectiveModelReliability(profile.budget));
+    await writeFile(join(real.evidence, 'model-calls.json'), '[]', { flag: 'wx' }).catch(() => undefined);
+    await writeFile(join(real.state, 'run.json'), scrub(JSON.stringify({ runId, status: 'cancelled', stopReason: 'user_cancelled', opencodeStarted: false, deadlineMs,
+      model: loaded.config.model, budget: profile.budget, modelReliability: reliability.summary('cancelled', 'user_cancelled'), paths: real, timeline }, null, 2)), { flag: 'wx' });
+    return { code: 1, status: 'cancelled', runDir };
+  };
+  if (options.signal?.aborted) return cancelledBeforeStart('before_start');
   const controller = new AbortController();
+  // Startup only: an external cancel kills the starting engine. Detached once started, so a later cancel stops gracefully instead.
+  const forwardStartupAbort = () => controller.abort();
+  options.signal?.addEventListener('abort', forwardStartupAbort, { once: true });
   mark('start', { runId, deadlineMs });
-  const engine = await startManagedOpenCode({ directory: real.opencode, config: config as never, environment: loaded.environment,
-    binaryPath: profile.opencode.binaryPath, signal: controller.signal }).catch(error=>{experience.close();throw error;});
+  let engine: Awaited<ReturnType<typeof startManagedOpenCode>>;
+  try {
+    engine = await startManagedOpenCode({ directory: real.opencode, config: config as never, environment: loaded.environment,
+      binaryPath: profile.opencode.binaryPath, signal: controller.signal });
+  } catch (error) {
+    options.signal?.removeEventListener('abort', forwardStartupAbort);
+    if (options.signal?.aborted) return cancelledBeforeStart('startup');
+    experience.close(); throw error;
+  }
+  options.signal?.removeEventListener('abort', forwardStartupAbort);
+  if (controller.signal.aborted) { try { await engine.close(); } catch { /* already stopped by the startup abort */ } return cancelledBeforeStart('startup'); }
   mark('opencode_started', { version: engine.version });
   const client = engine.client;
   let rootId = '';
@@ -428,7 +467,9 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     allowCallbackHttpStatic: profile.budget.allowCallbackHttpStatic, callbackMaxActivePerSession: profile.budget.callbackMaxActivePerSession,
     targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs,
     solverStagnationThreshold: profile.budget.solverStagnationThreshold, solverClosureReserveMs: profile.budget.solverClosureReserveMs,
-    solverClosureAfterModelCalls: profile.budget.solverClosureAfterModelCalls, solverClosureNoCandidateReserveMs: profile.budget.solverClosureNoCandidateReserveMs },
+    solverClosureAfterModelCalls: profile.budget.solverClosureAfterModelCalls, solverClosureNoCandidateReserveMs: profile.budget.solverClosureNoCandidateReserveMs,
+    modelRequestTimeoutMs: profile.budget.modelRequestTimeoutMs, modelHeaderTimeoutMs: profile.budget.modelHeaderTimeoutMs,
+    modelStreamIdleTimeoutMs: profile.budget.modelStreamIdleTimeoutMs, maxProviderRetries: profile.budget.maxProviderRetries },
     expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
     // Raw profile deployment: ControlService keeps an omitted `mode` apart from its defaulted value.
     deployment: profile.deployment, ...(callbackToken ? { callbackToken } : {}),
@@ -460,90 +501,121 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     if (enumerated.has(id)) return;
     enumerated.add(id);
     try {
-      const children = (await client.session.children({ sessionID: id }, { throwOnError: true })).data;
+      const children = (await client.session.children({ sessionID: id }, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) })).data;
       if (!children) throw new Error('children unavailable');
       for (const child of children) sessionIds.add(child.id);
       for (const child of children) await descendants(child.id);
     } catch (cause) { fail('session_enumeration_error', `${id}: ${String(cause)}`); }
   };
+  // Main-flow SDK calls and waits follow loopController: an external cancel or the deadline interrupts any blocked call,
+  // which then goes through the graceful stop below. Cleanup/export calls use their own bounded timeouts instead.
+  const loopController = new AbortController();
+  const signal = loopController.signal;
+  const abortLoop = () => { if (!signal.aborted) loopController.abort(); };
+  options.signal?.addEventListener('abort', abortLoop, { once: true });
+  if (options.signal?.aborted) abortLoop();
+  const deadlineDelay = deadlineAt - Date.now();
+  const deadlineTimer = deadlineDelay <= MAX_TIMER_MS ? setTimeout(abortLoop, Math.max(0, deadlineDelay)) : undefined;
+  deadlineTimer?.unref?.();
+  // Locked reason first, then user_cancelled -> deadline; budget and model reliability are checked in the loop in that order.
+  const runStopReason = (): string | undefined => control.stopReason ?? (options.signal?.aborted ? 'user_cancelled' : Date.now() >= deadlineAt ? 'deadline' : undefined);
+  const stopFor = async (reason: string) => {
+    status = statusForStopReason(reason);
+    mark(reason === 'deadline' ? 'deadline' : reason === 'budget' ? 'budget_stop' : reason);
+    if (!frozenRootResult) {
+      // checkBudget may already have started aborting sessions. Only a prior observation is trustworthy then.
+      if (!control.stopReason) {
+        try { rootResult = observeRoot((await client.session.messages({ sessionID: rootId }, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) })).data ?? []); rootResult.observedAt = Date.now(); }
+        catch { rootResult = { ...classifyRootResult([]), reason: 'snapshot_unavailable' }; }
+      } else if (rootResult.observedAt === null) rootResult = { ...classifyRootResult([]), reason: 'snapshot_unavailable' };
+      frozenRootResult = true;
+    }
+    await control.stopAll(reason); // marks every session first, then aborts them all
+    status = statusForStopReason(control.stopReason ?? reason);
+    await delay(500);
+  };
   try {
-    const agents = (await client.app.agents({}, { throwOnError: true })).data ?? [];
-    const skills = (await client.app.skills({}, { throwOnError: true })).data ?? [];
+    const agents = (await client.app.agents({}, { throwOnError: true, signal })).data ?? [];
+    const skills = (await client.app.skills({}, { throwOnError: true, signal })).data ?? [];
     // Configured intent (configuredAgentModels) and engine-listed agents[].model stay separate; agents are kept as returned.
     mark('inventory', { agents: agents.map(a => ({ name: a.name, mode: a.mode, ...(a.model ? { model: a.model } : {}) })), skills: skills.map(s => ({ name: s.name, location: s.location })),
       configuredAgentModels: merged.models });
     await writeFile(join(real.evidence, 'inventory.json'), scrub(JSON.stringify({ agents, skills, configuredAgentModels: merged.models }, null, 2)), { flag: 'wx' });
-    const session = await client.session.create({ title: 'CTF Agent run' }, { throwOnError: true });
+    const session = await client.session.create({ title: 'CTF Agent run' }, { throwOnError: true, signal });
     rootId = session.data!.id; sessionIds.add(rootId);
     control.bindRoot(rootId); // bound as coordinator before the first message, hence before the first model request
     mark('root_bound', { rootId });
-    await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: START_MESSAGE }] }, { throwOnError: true });
+    await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: START_MESSAGE }] }, { throwOnError: true, signal });
     mark('start_message_sent', { rootId });
     await options.onStarted?.({ client, rootId });
     let idleSeen = 0;
     let idleSource = '';
     while (true) {
-      await control.checkBudget();
+      if (!runStopReason()) await control.checkBudget(signal);
       if(!eagerLearningFailed&&control.completionSnapshot().some(r=>r.solved)) {
         try{await control.learningInputs(true);}
         catch(cause){eagerLearningFailed=true;learningFailure('settled_input',cause);}
       }
-      const reason = control.stopReason ?? (Date.now() >= deadlineAt ? 'deadline' : undefined);
-      if (reason) {
-        status = reason === 'deadline' ? 'deadline_exceeded' : 'budget_exceeded';
-        mark(reason === 'deadline' ? 'deadline' : 'budget_stop');
-        if (!frozenRootResult) {
-          // checkBudget may already have started aborting sessions. Only a prior observation is trustworthy then.
-          if (!control.stopReason) {
-            try { rootResult = observeRoot((await client.session.messages({ sessionID: rootId }, { throwOnError: true })).data ?? []); rootResult.observedAt = Date.now(); }
-            catch { rootResult = { ...classifyRootResult([]), reason: 'snapshot_unavailable' }; }
-          } else if (rootResult.observedAt === null) rootResult = { ...classifyRootResult([]), reason: 'snapshot_unavailable' };
-          frozenRootResult = true;
-        }
-        await control.stopAll(reason); // marks every session first, then aborts them all
-        await delay(500);
-        break;
+      let reason = runStopReason();
+      let statuses: Awaited<ReturnType<typeof client.session.status>>['data'];
+      if (!reason) {
+        statuses = (await client.session.status({}, { throwOnError: true, signal })).data;
+        if (!statuses) throw new Error('session status unavailable');
+        reason = runStopReason() ?? control.checkModelReliability(statuses, Date.now());
       }
-      const statuses = (await client.session.status({}, { throwOnError: true })).data;
-      if (!statuses) throw new Error('session status unavailable');
-      const current = statuses[rootId];
+      if (reason) { await stopFor(reason); break; }
+      const current = statuses![rootId];
       if (!current || current.type === 'idle') {
-        const messages = (await client.session.messages({ sessionID: rootId }, { throwOnError: true })).data ?? [];
+        const messages = (await client.session.messages({ sessionID: rootId }, { throwOnError: true, signal })).data ?? [];
         rootResult = observeRoot(messages);
-        if (rootResult.hasError) throw new Error('root assistant error');
-        if (rootResult.finish === 'length' && rootResult.completed && rootResult.assistantMessageID && !control.hasOutstandingWork(statuses)
+        if (rootResult.hasError) {
+          // A provider failure of the root request is attributed by the reliability tracker before the generic error path.
+          control.observeModelMessages(rootId, messages as unknown as Array<{ info: Record<string, unknown> }>);
+          const reliability = control.checkModelReliability(statuses, Date.now());
+          if (reliability) { await stopFor(reliability); break; }
+          throw new Error('root assistant error');
+        }
+        if (rootResult.finish === 'length' && rootResult.completed && rootResult.assistantMessageID && !control.hasOutstandingWork(statuses!)
           && trailingLengthTurns(messages) <= MAX_ROOT_CONTINUATIONS) {
           // Truncated by the per-turn output cap: continue instead of settling, unless budget or deadline already ended the run.
           idleSeen = 0; idleSource = '';
           if (rootResult.assistantMessageID !== lastContinuedAssistant) {
-            await control.checkBudget();
-            if (control.stopReason || Date.now() >= deadlineAt) continue;
+            await control.checkBudget(signal);
+            if (runStopReason()) continue;
             lastContinuedAssistant = rootResult.assistantMessageID;
             rootContinuations++;
             const at = Date.now();
             progress.append({ seq: control.audit.at(-1)?.seq ?? 0, t: at - t0, at, sessionID: rootId, op: 'root.continuation', allow: true,
               detail: { sequence: rootContinuations, assistantMessageID: lastContinuedAssistant } });
-            await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: ROOT_CONTINUATION_MESSAGE }] }, { throwOnError: true });
+            await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: ROOT_CONTINUATION_MESSAGE }] }, { throwOnError: true, signal });
           }
-          await delay(500);
+          await delay(500, undefined, { signal });
           continue;
         }
         const source = JSON.stringify(rootResult);
-        idleSeen = canSettleRoot(rootResult) && !control.hasOutstandingWork(statuses) ? (source === idleSource ? idleSeen + 1 : 1) : 0;
+        idleSeen = canSettleRoot(rootResult) && !control.hasOutstandingWork(statuses!) ? (source === idleSource ? idleSeen + 1 : 1) : 0;
         idleSource = source;
         rootResult.observedAt = Date.now();
         if (idleSeen >= 2) { rootResult.observedAt = Date.now(); frozenRootResult = true; mark('root_idle', { rootResult }); await control.stopAll('completed'); break; }
       } else idleSeen = 0;
-      await delay(500);
+      await delay(500, undefined, { signal });
     }
   } catch (cause) {
-    fail('error', cause);
-    if (!frozenRootResult) {
-      try { rootResult = observeRoot((await client.session.messages({ sessionID: rootId }, { throwOnError: true })).data ?? []); }
-      catch { rootResult = { ...classifyRootResult([]), reason: 'snapshot_unavailable' }; }
-      rootResult.observedAt = Date.now(); frozenRootResult = true;
+    // An interrupted call after cancel/deadline is the graceful stop path, not a local error.
+    const interrupted = signal.aborted ? runStopReason() : undefined;
+    if (interrupted && (!control.stopReason || control.stopReason === interrupted)) await stopFor(interrupted);
+    else {
+      fail('error', cause);
+      if (!frozenRootResult) {
+        try { rootResult = observeRoot((await client.session.messages({ sessionID: rootId }, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) })).data ?? []); }
+        catch { rootResult = { ...classifyRootResult([]), reason: 'snapshot_unavailable' }; }
+        rootResult.observedAt = Date.now(); frozenRootResult = true;
+      }
+      await control.stopAll('error');
     }
-    await control.stopAll('error');
+  } finally {
+    options.signal?.removeEventListener('abort', abortLoop);
+    if (deadlineTimer) clearTimeout(deadlineTimer);
   }
   await save(join(real.evidence, 'task-executions.json'), control.executionSnapshot());
   try { await control.closeCallbacks(); } catch (cause) { fail('callback_cleanup_error', cause); }
@@ -553,7 +625,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   if (rootId) await descendants(rootId);
   let finalStatus: Record<string, { type: string }> = {};
   try {
-    const data = (await client.session.status({}, { throwOnError: true })).data;
+    const data = (await client.session.status({}, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) })).data;
     if (!data) throw new Error('session status unavailable');
     finalStatus = data;
   } catch (cause) { fail('session_status_error', cause); }
@@ -564,13 +636,13 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     let messages: Message[] | undefined;
     const errors: string[] = [];
     try {
-      info = (await client.session.get({ sessionID: id }, { throwOnError: true })).data;
+      info = (await client.session.get({ sessionID: id }, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) })).data;
       if (!info) throw new Error('session info unavailable');
     } catch (cause) { errors.push(String(cause)); fail('session_info_error', `${id}: ${String(cause)}`); }
     try {
-      messages = (await client.session.messages({ sessionID: id }, { throwOnError: true })).data as Message[] | undefined;
+      messages = (await client.session.messages({ sessionID: id }, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) })).data as Message[] | undefined;
       if (!messages) throw new Error('messages unavailable');
-      if (control.bindings.has(id)) control.observeUsage(id, messages);
+      if (control.bindings.has(id)) { control.observeUsage(id, messages); control.observeModelMessages(id, messages as unknown as Array<{ info: Record<string, unknown> }>); }
       await save(join(real.evidence, `messages-${id}.json`), messages);
       if (id === rootId) {
         const exported = classifyRootResult(messages);
@@ -632,6 +704,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   await save(join(real.evidence, 'sessions.json'), sessions);
   await save(join(real.evidence, 'bindings.json'), [...control.bindings.values()]);
   await save(join(real.evidence, 'admissions.json'), control.audit.filter(r => r.op === 'model.call'));
+  await save(join(real.evidence, 'model-calls.json'), control.modelCallSnapshot());
   await save(join(real.evidence, 'control-audit.json'), control.audit);
   await save(join(real.evidence, 'tool-resources.json'), control.resourceSnapshot());
   await save(join(real.evidence, 'http-ledger.json'), control.httpLedgerSnapshot());
@@ -643,7 +716,8 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   await save(join(real.evidence, 'assets.json'), { productRevision, copies });
   await save(join(real.state, 'run.json'), { runId, status, rootResult, rootSessionId: rootId || null, sessions: [...sessionIds], rootContinuations,
     deadlineMs, agentOptions: merged.effective, configuredAgentModels: merged.models, opencodeVersion: engine.version, model: loaded.config.model, configSha256: sha256(JSON.stringify({ ...config, plugin: undefined })), productRevision,
-    learning:learningSummary,context,experienceDbMode,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal, targetUnreachable: control.targetUnreachableSnapshot(),
+    learning:learningSummary,context,experienceDbMode,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal,
+    modelReliability: control.modelReliabilitySummary(status, control.stopReason ?? null), targetUnreachable: control.targetUnreachableSnapshot(),
     warnings: callbackSnapshot.warnings, paths: real, timeline });
   return { code: status === 'completed' ? 0 : 1, status, runDir };
 }

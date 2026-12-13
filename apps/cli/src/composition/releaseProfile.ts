@@ -8,6 +8,9 @@ export interface ContextSettings {
   methodIndex: boolean;
   priorSkills: boolean;
   skillReferences: boolean;
+  /** V3 §2.2.2: advisory offline-material knowledge candidates in projections (reserved). Absent means true (see offlineKnowledgeGuidanceEnabled);
+   * kept out of DEFAULT_CONTEXT so the effective context (run.json) keeps its existing shape. */
+  offlineKnowledgeGuidance?: boolean;
 }
 export const DEFAULT_CONTEXT: ContextSettings = {
   index: 'summary',
@@ -16,6 +19,8 @@ export const DEFAULT_CONTEXT: ContextSettings = {
   priorSkills: true,
   skillReferences: true
 };
+/** V3 §2.2.2: offline knowledge guidance defaults to on; only an explicit false turns it off. */
+export function offlineKnowledgeGuidanceEnabled(value: Partial<ContextSettings> | undefined): boolean { return value?.offlineKnowledgeGuidance !== false; }
 /** Effective projection settings: omitted keys take the defaults. */
 export function effectiveContext(value: Partial<ContextSettings> | undefined): ContextSettings { return { ...DEFAULT_CONTEXT, ...(value ?? {}) }; }
 
@@ -114,7 +119,12 @@ export interface ReleaseProfile {
     /** Optional mechanical domain-solver closure triggers: consecutive identical outcome streak (integer ≥2), wall-clock reserve before deadline (positive integer ms) and admitted model calls per execution (integer ≥1). Absent means disabled. */
     solverStagnationThreshold?: number; solverClosureReserveMs?: number; solverClosureAfterModelCalls?: number;
     /** r27: smaller wall-clock reserve (positive integer ms, ≤ solverClosureReserveMs, which it requires) used while the challenge has no active proposed workbook candidate and no package published in this run. Absent keeps the single reserve. */
-    solverClosureNoCandidateReserveMs?: number };
+    solverClosureNoCandidateReserveMs?: number;
+    /** V3 §2.1.1: per-request model limits in ms (safe integers 1..2147483647, never false). Header and stream-idle limits must not exceed the request limit.
+     * Configured values override every declared provider's OpenCode `timeout`/`headerTimeout`/`chunkTimeout`. Absent keeps the engine defaults. */
+    modelRequestTimeoutMs?: number; modelHeaderTimeoutMs?: number; modelStreamIdleTimeoutMs?: number;
+    /** V3 §2.1.1: provider retries tolerated per request (safe integer 0..10). Absent: 0 when any model timeout is set, otherwise no interception. */
+    maxProviderRetries?: number };
   os: { platform: 'macos' | 'linux' };
   deployment?: DeploymentSettings;
 }
@@ -159,18 +169,20 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   }
   if (profile.context !== undefined) {
     const context = profile.context as Record<string, unknown>;
-    if (!context || typeof context !== 'object' || Array.isArray(context) || Object.keys(context).some(k => !['index', 'workbook', 'methodIndex', 'priorSkills', 'skillReferences'].includes(k)) ||
+    if (!context || typeof context !== 'object' || Array.isArray(context) || Object.keys(context).some(k => !['index', 'workbook', 'methodIndex', 'priorSkills', 'skillReferences', 'offlineKnowledgeGuidance'].includes(k)) ||
       (context.index !== undefined && context.index !== 'summary' && context.index !== 'full') ||
       (context.workbook !== undefined && typeof context.workbook !== 'boolean') ||
       (context.methodIndex !== undefined && typeof context.methodIndex !== 'boolean') ||
       (context.priorSkills !== undefined && typeof context.priorSkills !== 'boolean') ||
-      (context.skillReferences !== undefined && typeof context.skillReferences !== 'boolean')) throw new Error('invalid context settings');
+      (context.skillReferences !== undefined && typeof context.skillReferences !== 'boolean') ||
+      (context.offlineKnowledgeGuidance !== undefined && typeof context.offlineKnowledgeGuidance !== 'boolean')) throw new Error('invalid context settings');
   }
   const budget = profile.budget as Record<string, unknown>;
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('invalid budget');
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
-  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs']);
+  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs',
+    'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
   }
@@ -210,7 +222,23 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
     || typeof solverReserve !== 'number' || solverNoCandidateReserve > solverReserve)) {
     throw new Error('invalid budget.solverClosureNoCandidateReserveMs');
   }
+  const modelReliability = modelReliabilityBudgetError(budget);
+  if (modelReliability) throw new Error(`invalid ${modelReliability}`);
   if (profile.deployment !== undefined) assertDeploymentSettings(profile.deployment);
+}
+
+/** Node.js setTimeout safe upper bound (32-bit); larger values degrade to 1 ms. */
+export const MODEL_TIMER_MAX_MS = 2_147_483_647;
+/** V3 §2.1.1 checks of the optional model reliability budget; returns the offending field. */
+export function modelReliabilityBudgetError(budget: Record<string, unknown>): string | undefined {
+  const timer = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= MODEL_TIMER_MAX_MS;
+  for (const key of ['modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs']) if (budget[key] !== undefined && !timer(budget[key])) return `budget.${key}`;
+  const retries = budget.maxProviderRetries;
+  if (retries !== undefined && (typeof retries !== 'number' || !Number.isSafeInteger(retries) || retries < 0 || retries > 10)) return 'budget.maxProviderRetries';
+  const request = budget.modelRequestTimeoutMs as number | undefined;
+  if (request !== undefined && budget.modelHeaderTimeoutMs !== undefined && (budget.modelHeaderTimeoutMs as number) > request) return 'budget.modelHeaderTimeoutMs';
+  if (request !== undefined && budget.modelStreamIdleTimeoutMs !== undefined && (budget.modelStreamIdleTimeoutMs as number) > request) return 'budget.modelStreamIdleTimeoutMs';
+  return undefined;
 }
 
 /** How a configured callback advertise host is classified: wildcard, loopback, or any other address/name. */

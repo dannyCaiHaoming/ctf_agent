@@ -18,7 +18,8 @@ import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION,
   MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackBackend } from './callback-tools.js';
-import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
+import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, offlineKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
+import { detectOfflineKnowledgeCandidates, knowledgeReadSignalPath, knowledgeSkillSignalName, presentOfflineKnowledgeBlock, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
 import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { checkReachable } from './run-prep.js';
@@ -32,6 +33,7 @@ import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactS
 import { VerificationResults,fixEvidence } from './verification-results.js';
 import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
+import { ModelReliabilityTracker, effectiveModelReliability, isValidReportedUsage, modelReliabilityBudgetError, parseModelEvent, validTokens as validUsageTokens, type SessionStatusLike } from './model-reliability.js';
 import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, writeWorkspace, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
 import { criticReviewApplies, fingerprintJson, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, type CriticReview } from './progress-ledger.js';
@@ -147,6 +149,14 @@ export interface RunBudget {
   solverClosureNoCandidateReserveMs?: number;
   /** Role-review design §3.2 (M5): admitted model calls within one domain-solver execution after which it switches to closure. Safe integer >= 1; absent means OFF. */
   solverClosureAfterModelCalls?: number;
+  /** V3 §2.1.1: single model request wait limit (ms, 1..2147483647); absent means no host request watchdog. */
+  modelRequestTimeoutMs?: number;
+  /** V3 §2.1.1: response-header wait limit (ms, 1..2147483647, <= modelRequestTimeoutMs); passed to the engine. */
+  modelHeaderTimeoutMs?: number;
+  /** V3 §2.1.1: stream no-progress limit (ms, 1..2147483647, <= modelRequestTimeoutMs) for the host watchdog. */
+  modelStreamIdleTimeoutMs?: number;
+  /** V3 §2.1.1: provider retries tolerated per request (0..10). Absent: 0 with any model timeout set, otherwise no interception. */
+  maxProviderRetries?: number;
 }
 
 export interface Binding {
@@ -189,20 +199,24 @@ export interface SessionUsage {
 
 export interface Message { info: { id?: string; sessionID?: string; role: string; tokens?: { input: number; output: number; reasoning: number }; error?: { name?: string }; time?: { completed?: number } } }
 
-const validTokens = (tokens: Message['info']['tokens']): tokens is NonNullable<Message['info']['tokens']> =>
-  !!tokens && [tokens.input, tokens.output, tokens.reasoning].every(n => Number.isFinite(n) && n >= 0);
+const validTokens = (tokens: Message['info']['tokens']): tokens is NonNullable<Message['info']['tokens']> => validUsageTokens(tokens);
 
 export function summarizeUsage(messages: Message[]): SessionUsage {
   const usage: SessionUsage = { assistantMessages: 0, availability: 'unavailable', input: 0, output: 0, reasoning: 0, incomplete: false };
   for (const { info } of messages) {
     if (info.role !== 'assistant') continue;
     usage.assistantMessages++;
-    if (validTokens(info.tokens)) { usage.availability = 'reported'; usage.input += info.tokens.input; usage.output += info.tokens.output; usage.reasoning += info.tokens.reasoning; }
-    if (!validTokens(info.tokens) || info.error?.name === 'MessageAbortedError' || info.time?.completed === undefined) usage.incomplete = true;
+    // V3 §2.1.3: one shared criterion; an unfinished/aborted {0,0,0} placeholder is never promoted to reported usage.
+    const valid = isValidReportedUsage(info);
+    if (valid && validTokens(info.tokens)) { usage.availability = 'reported'; usage.input += info.tokens.input; usage.output += info.tokens.output; usage.reasoning += info.tokens.reasoning; }
+    if (!valid || info.error?.name === 'MessageAbortedError' || info.time?.completed === undefined) usage.incomplete = true;
   }
   if (!usage.assistantMessages) usage.incomplete = true;
   return usage;
 }
+
+/** V3 §2.1.2 #4: per-call bound for cleanup/export SDK calls, independent of the cancel signal. */
+export const CLEANUP_SDK_TIMEOUT_MS = 4000;
 
 export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.search', 'workspace.view', 'workspace.diff', 'workspace.write', 'http.request', 'http.batch', 'callback.create', 'callback.poll', 'callback.close', 'job.run', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'package.publish', 'package.read', 'package.prepare', 'verification.report'];
 export const EXPERIENCE_TOOLS = ['recon.note','recon.read','experience.search','experience.read'] as const;
@@ -282,6 +296,8 @@ export class ControlService {
   rootId?: string;
   admitted = 0;
   private admittedJobs = 0;
+  /** V3 §2.1.2: per-request reliability facts (evidence/model-calls.json, run.json modelReliability). */
+  readonly modelReliability: ModelReliabilityTracker;
   /** This ControlService owns one run. Challenge keys survive all recon executions/sessions in that run. */
   private readonly reconTurns = new Map<string, ReconTurns>();
   /** Keyed by execution ref (not session), so every new domain-solver dispatch starts in exploration. */
@@ -410,6 +426,14 @@ export class ControlService {
     if (noCandidateReserve !== undefined && (!Number.isSafeInteger(noCandidateReserve) || noCandidateReserve <= 0 || reserve === undefined || noCandidateReserve > reserve)) {
       throw new Error('invalid solver closure no-candidate reserve');
     }
+    const reliabilityError = modelReliabilityBudgetError(options.budget as unknown as Record<string, unknown>);
+    if (reliabilityError) throw new Error(`invalid ${reliabilityError}`);
+    this.modelReliability = new ModelReliabilityTracker(effectiveModelReliability(options.budget), {
+      onSettled: r => this.record(r.sessionID, 'model.settled', true, undefined, { admitNo: r.admitNo, outcome: r.outcome, timeoutSource: r.timeoutSource,
+        providerErrorClass: r.providerErrorClass, httpStatusCode: r.httpStatusCode, retryAttempts: r.retryAttempts, durationMs: r.durationMs, cancelled: r.cancelled,
+        firstActivity: r.firstActivityAt !== null, usage: r.observedUsage.availability }),
+      onRetry: f => this.record(f.sessionID, 'model.retry', true, undefined, { admitNo: f.admitNo, attempt: f.attempt, providerErrorClass: f.providerErrorClass, httpStatusCode: f.httpStatusCode })
+    });
     this.reachability = new TargetReachability({ refusals, spanMs, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
       onChange: change => this.recordTargetUnreachable(change) });
     // The raw mode is kept apart from the defaulted one: static HTTP responses need an explicit local-docker mode.
@@ -454,6 +478,21 @@ export class ControlService {
     this.record(change.source, 'target.unreachable', true, undefined, { state: change.state, challenge: change.challengeId, origin: fact.origin, count: fact.count,
       firstSeenAt: fact.firstSeenAt, confirmedAt: fact.confirmedAt, ...(change.clearedAt === undefined ? {} : { clearedAt: change.clearedAt }) });
   }
+
+  /** V3 §2.1.2: sanitized plugin lifecycle fact; bound sessions only. */
+  private modelEvent(sessionID: string, body: Record<string, unknown>): void {
+    if (!this.bindings.has(sessionID)) return;
+    const event = parseModelEvent(body);
+    if (event) this.modelReliability.event(sessionID, event, Date.now());
+  }
+  /** Reliability stop reason for the launcher loop (checked after user cancel, deadline and budget). */
+  checkModelReliability(statuses: Readonly<Record<string, SessionStatusLike | undefined>> | undefined, now = Date.now()) { return this.modelReliability.check(statuses, now); }
+  /** Final message export: binds ids and backfills usage; never changes a settled outcome. */
+  observeModelMessages(sessionID: string, messages: ReadonlyArray<{ info: Record<string, unknown> }>, now = Date.now()): void {
+    if (this.bindings.has(sessionID)) this.modelReliability.observeMessages(sessionID, messages, now);
+  }
+  modelCallSnapshot() { return this.modelReliability.snapshot(); }
+  modelReliabilitySummary(finalStatus: string, stopReason: string | null | undefined) { return this.modelReliability.summary(finalStatus, stopReason); }
 
   /** Removes every per-session tool container; call after all jobs have been stopped at the end of the run. */
   async releaseToolContainers(): Promise<void> {
@@ -543,7 +582,11 @@ export class ControlService {
     const body = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
     try {
       if (!sessionID || !/^[\w.-]{1,128}$/.test(sessionID)) throw new ControlDenied('unbound session');
-      if (!['chat.message', 'model.call', 'tool.before', 'tool.execute', 'tool.after', 'task.event', 'process.event', 'context.prepare'].includes(operation)) throw new ControlDenied('unknown operation');
+      if (!['chat.message', 'model.call', 'model.event', 'tool.before', 'tool.execute', 'tool.after', 'task.event', 'process.event', 'context.prepare'].includes(operation)) throw new ControlDenied('unknown operation');
+      // V3 §2.1.2: observation only, outside the queue; unbound sessions and unknown payloads are ignored, never bound or denied.
+      if (operation === 'model.event') { this.modelEvent(sessionID, body); return { recorded: true }; }
+      // A tool call means the model turn already produced output: settle its call so a slow tool never counts as a model timeout.
+      if (operation === 'tool.before' || operation === 'tool.execute') this.modelReliability.toolStarted(sessionID, Date.now());
       if (operation === 'process.event') { await this.processEvent(sessionID, body); return { recorded:true }; }
       if (operation === 'task.event') return await this.serial(() => this.taskEvent(sessionID, body));
       // Runtime-synthetic native completion is consumed once before admission; stopped runs retain it without waking.
@@ -567,7 +610,10 @@ export class ControlService {
         if (operation === 'tool.before' && body.tool === 'read') {
           // Reject closure before path I/O as well as again in the serialized tool precheck.
           await this.serial(() => { this.live(binding!); this.checkReconTool(binding!, 'read'); });
-          await this.checkReadPath((body.args ?? {}) as Record<string, unknown>, binding!.role);
+          const readPath = await this.checkReadPath((body.args ?? {}) as Record<string, unknown>, binding!.role);
+          // V3 §2.2.3 usedSignals: an admitted native read of a Skill file (relative to the skill root); other paths are not recorded.
+          const signalPath = knowledgeReadSignalPath(readPath);
+          if (signalPath) this.record(sessionID, 'knowledge.signal', true, undefined, { tool: 'read', path: signalPath });
         }
       }
       await this.recordProcess(binding, operation, body, 'running');
@@ -597,6 +643,7 @@ export class ControlService {
             const pendingCutoff=this.skillPendingSeq;
             const {details:deliveries,keys:deliveryKeys}=this.contextDeliveries(sessionID,body.contextDeliveries);
             const admitted=this.admit(binding!,body);
+            this.modelReliability.start({admitNo:admitted.admitNo,sessionID,role:binding!.role,provider:body.provider,model:body.model,userMessageID:body.messageID},Date.now());
             this.commitPendingSkillRefs(sessionID,deliveryKeys,pendingCutoff);
             if(deliveries.length)this.presentedSessions.add(sessionID);
             for(const detail of deliveries)this.record(sessionID,'context.presented',true,undefined,{...detail,delivery:'model_request',admitNo:admitted.admitNo});
@@ -1053,7 +1100,7 @@ export class ControlService {
    * Role-compression design §3.1: Coordinator-only, sanitized host facts of every prepared challenge, replacing the Intake subagent.
    * No statement body, host path, credential, URL query or userinfo. Lives outside the workbook (no 8K budget). Undefined for other roles.
    */
-  private intakeProjection(binding:Binding,clean:(text:string)=>string) {
+  private intakeProjection(binding:Binding,clean:(text:string)=>string,offline?:ReadonlyMap<string,OfflineKnowledgeBlock>) {
     const challenges=this.options.challenges??[];
     if(binding.role!=='coordinator'||challenges.length===0)return undefined;
     const run=this.options.runId??'run';
@@ -1070,6 +1117,8 @@ export class ControlService {
           ...(c.extraTargets?.length?{extra_target_count:c.extraTargets.length}:{}),
           reachability_checked_at:c.reachability?.checkedAt??null,
           materials:{count:c.materials.length,names:c.materials.slice(0,16).map(m=>clean(m.name))},
+          // V3 §2.2.2: advisory offline candidates only when non-empty; the key is absent otherwise (part of the intake digest either way).
+          ...(offline?.has(c.id)?{offline_knowledge_candidates:offline.get(c.id)!}:{}),
           submission_snapshot:this.completions.submissionSnapshot(run,c.id,this.options.completionJudges?.[c.id])};
       }),
     };
@@ -1115,6 +1164,26 @@ export class ControlService {
     }
     return this.installedSkillsPromise;
   }
+  /** V3 §2.2: per-challenge offline candidates (materials are pinned read-only, so the detection is cached per run); a failed read yields none. */
+  private readonly offlineCandidateCache=new Map<string,Promise<OfflineKnowledgeBlock|undefined>>();
+  private offlineGuidanceOn():boolean{return this.contextSettings().methodIndex&&offlineKnowledgeGuidanceEnabled(this.options.context);}
+  private async offlineCandidates(challenge:PreparedChallenge,clean:(text:string)=>string):Promise<OfflineKnowledgeBlock|undefined> {
+    if(!this.offlineGuidanceOn())return undefined;
+    let pending=this.offlineCandidateCache.get(challenge.id);
+    if(!pending){
+      pending=this.getInstalledSkills().then(installed=>detectOfflineKnowledgeCandidates(challenge,installed));
+      this.offlineCandidateCache.set(challenge.id,pending);
+      pending.catch(()=>{if(this.offlineCandidateCache.get(challenge.id)===pending)this.offlineCandidateCache.delete(challenge.id);});
+    }
+    return presentOfflineKnowledgeBlock(await pending.catch(()=>undefined),clean);
+  }
+  /** Coordinator intake: non-empty candidates per challenge id. */
+  private async offlineCandidateMap(binding:Binding,clean:(text:string)=>string):Promise<Map<string,OfflineKnowledgeBlock>|undefined> {
+    if(binding.role!=='coordinator'||!this.offlineGuidanceOn())return undefined;
+    const out=new Map<string,OfflineKnowledgeBlock>();
+    for(const c of this.options.challenges??[]){const block=await this.offlineCandidates(c,clean);if(block)out.set(c.id,block);}
+    return out.size?out:undefined;
+  }
   private recordCompletedSkill(binding: Binding | undefined, skillName: unknown, callID?: unknown): void {
     if (!binding || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return;
     if (typeof skillName !== 'string') return;
@@ -1138,6 +1207,9 @@ export class ControlService {
         existing.skills.push({ name, order: existing.order, auditSeq: this.seq });
       }
     }
+    // V3 §2.2.3 usedSignals: a successful native skill call (name-shaped only); not proof the model used it in reasoning.
+    const signalName = knowledgeSkillSignalName(name);
+    if (signalName) this.record(binding.sessionID, 'knowledge.signal', true, undefined, { tool: 'skill', name: signalName });
     if (this.contextSettings().skillReferences) void this.skillReferenceFiles(name);
   }
   /** Loads (once) the reference bodies of an installed Skill; unknown names yield nothing and are never cached or read from disk. */
@@ -1355,7 +1427,8 @@ export class ControlService {
     const installed=(binding.role==='coordinator'||binding.role==='recovery-critic')&&settings.methodIndex?await this.getInstalledSkills():[];
     const methodIndex=formatMethodIndex(installed);
     // The intake digest is part of the version: a changed submission snapshot or challenge environment never leaves a stale `unchanged`.
-    const intake=this.intakeProjection(binding,clean),intakeHash=intake?digest(intake):undefined;
+    const offline=await this.offlineCandidateMap(binding,clean);
+    const intake=this.intakeProjection(binding,clean,offline),intakeHash=intake?digest(intake):undefined;
     const current=coordinatorBase(workbook.view,digest),version=intakeHash?digest({workbook:current.hash,intake:intakeHash}):current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     ControlService.remember(this.coordinatorBases,binding.sessionID,version,{base:current,...(intakeHash?{intakeHash}:{})},16);
@@ -1373,6 +1446,7 @@ export class ControlService {
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:null,version,mode,...(isDelta?{base_version:visible}:{}),placement,
       ...(methodIndex.length&&!isDelta?{method_index_count:methodIndex.length}:{}),
       ...(intakeSent?{intake:{challenges:intake!.challenges.length}}:{}),
+      ...(intakeSent&&offline?{offline_knowledge_candidates:summarizeOfflineCandidateAudit([...offline.values()])}:{}),
       workbook:{sent:isDelta?(delta?'entries':'none'):'full',challenges:challenges.map(c=>c.id),included_ids:workbook.included_ids,omitted_ids:workbook.view.coverage.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),failed_ids:workbook.view.coverage.failed_ids,truncated_ids:workbook.view.coverage.truncated_ids,collapsed:workbook.view.coverage.collapsed,chars:workbook.chars},
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
@@ -1390,7 +1464,9 @@ export class ControlService {
     const skillRefs=skillRefsResult?.assembled;
     // Workbook off: the Coordinator still receives the intake block (role-compression design §3.1), versioned by its digest.
     const store=this.options.experienceStore;
-    const intake=this.intakeProjection(binding,text=>redactProgressText(store?String(store.clean(text)):text,this.options.redactions));
+    const cleanText=(text:string)=>redactProgressText(store?String(store.clean(text)):text,this.options.redactions);
+    const offline=await this.offlineCandidateMap(binding,cleanText);
+    const intake=this.intakeProjection(binding,cleanText,offline);
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     if(signal?.aborted)throw new ControlDenied('rpc abandoned');
     if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
@@ -1405,7 +1481,7 @@ export class ControlService {
       :{mode:'full',version,...(methodIndex.length?{method_index:methodIndex}:{}),...(priorSkills?{prior_skills:priorSkills}:{}),...(skillRefs?{skill_references:skillRefs.block}:{}),...(intake?{intake}:{})};
     const text='[CTF investigation context]\n'+JSON.stringify(payload);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId??null,version,mode:payload.mode,placement,
-      method_index_count:methodIndex.length,...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),...(intake&&!supplement?{intake:{challenges:intake.challenges.length}}:{}),
+      method_index_count:methodIndex.length,...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),...(intake&&!supplement?{intake:{challenges:intake.challenges.length}}:{}),...(intake&&!supplement&&offline?{offline_knowledge_candidates:summarizeOfflineCandidateAudit([...offline.values()])}:{}),
       ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`),triggers:skillRefs.delivered.map(d=>d.trigger)}}:{}),
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
@@ -1451,6 +1527,9 @@ export class ControlService {
     const isMethodRole=binding.role==='recon'||binding.role==='domain-solver';
     const installed=isMethodRole&&(settings.methodIndex||settings.priorSkills)?await this.getInstalledSkills():[];
     const methodIndex=isMethodRole&&settings.methodIndex?formatMethodIndex(installed):[];
+    // V3 §2.2.2: advisory offline candidates, only when non-empty; versioned like method_index and sent only on full projections.
+    const offline=isMethodRole?await this.offlineCandidates(challenge,text=>redactProgressText(String(store.clean(text)),this.options.redactions)):undefined;
+    const offlineField=offline?{offline_knowledge_candidates:offline}:{};
     const skillRefsResult=isMethodRole&&placement!=='compacting'?await this.takeSkillReferences(binding):undefined;
     const skillRefs=skillRefsResult?.assembled;
     const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(binding,challenge,state.publications)):null;
@@ -1459,8 +1538,8 @@ export class ControlService {
     // full: the version covers the complete store index (via its fingerprint); summary: only the mechanical summary (Recon redesign §4).
     const summary=summaryMode?indexSummary(view):null,summaryHash=summary?digest(summary):'';
     const version=summaryMode
-      ?digest({summary,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{})})
-      :digest({index:view.fingerprint,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{})});
+      ?digest({summary,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{}),...offlineField})
+      :digest({index:view.fingerprint,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{}),...offlineField});
     // Per-field hashes: a delta carries only the state fields that changed, and the experience block only when the presented lesson set changed.
     const stateHashes=Object.fromEntries(Object.entries(state).map(([k,v])=>[k,digest(v)])),publicationHashes=new Map(state.publications.map(p=>[p.ref,digest(p)]));
     const experienceHash=digest({status:experience.status,lessons:lessons.map(l=>[l.id,l.version])}),wbBase=workbook?workbookBase(workbook.view,digest):null,workbookHash=wbBase?.hash??null;
@@ -1483,7 +1562,7 @@ export class ControlService {
     const repeats=summaryMode?repeatsOf(view.all,base?changed.filter(e=>e.status!=='running'):[]):[];
     const recentRepeats=summaryMode&&!base?new Map(repeatsOf(view.all,view.all.filter(e=>view.recent.some(r=>r.id===e.id))).map(r=>[r.id,r.repeat_of])):new Map();
     const current_question={source:'the native dispatch message of this session, kept unmodified in history',execution:[...this.executions.values()].find(e=>e.childID===binding.sessionID&&e.state==='running')?.ref??null,role:binding.role};
-    const methodFields=!base?{...(methodIndex.length?{method_index:methodIndex}:{}),...(priorSkills?{prior_skills:priorSkills}:{})}:{};
+    const methodFields=!base?{...(methodIndex.length?{method_index:methodIndex}:{}),...offlineField,...(priorSkills?{prior_skills:priorSkills}:{})}:{};
     const payload:any=summaryMode
       ?(base?{mode:'delta',version,base_version:visible,...(base.summary!==summaryHash?{index_summary:summary}:{}),...(repeats.length?{repeats}:{}),
           ...ControlService.stateDelta(state,stateHashes,publicationHashes,base),...workbookPart(),...(base.experience!==experienceHash?{experience}:{})}
@@ -1500,7 +1579,7 @@ export class ControlService {
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId,version,
       ...(base?{base_version:visible}:{}),mode:payload.mode,placement,record_ids:summaryMode?[]:payload.index.entries.map((e:any)=>e.id),recent_ids:base?[]:view.recent.map(s=>s.id),coverage:summaryMode?{total:view.all.length}:payload.index.coverage,
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8'),experience_refs:lessons.map(l=>`lesson:${l.id}@${l.version}`),retrieval:{query:signals.query??null,signals:signals.signals},
-      ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
+      ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(offline&&!base?{offline_knowledge_candidates:summarizeOfflineCandidateAudit(offline)}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
       ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`),triggers:skillRefs.delivered.map(d=>d.trigger)}}:{}),
       ...(workbook?{workbook:{hash:workbookHash,sent:!base?'full':base.workbook?.hash!==workbookHash?'entries':false,included_ids:workbook.included_ids,omitted_ids:workbook.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),chars:workbook.chars}}:{}),
       index_mode:settings.index,repeat_ids:summaryMode?[...repeats.map(r=>r.id),...recentRepeats.keys()]:[]};
@@ -1600,6 +1679,7 @@ export class ControlService {
   stopAll(reason: string): Promise<void> {
     if (this.stopping) return this.stopping;
     this.stopReason = reason;
+    this.modelReliability.finalizeAll(reason, Date.now());
     for (const e of this.executions.values()) if (e.state === 'starting' || e.state === 'running') { e.state = 'cancelled'; e.delivered = true; e.delivery = 'suppressed'; }
     for (const e of this.executions.values()) if (e.delivery === 'queued') e.delivery = 'suppressed';
     this.declarations.clear();
@@ -1616,7 +1696,8 @@ export class ControlService {
         if (visited.has(id)) return;
         visited.add(id);
         try {
-          const children = (await this.options.client.session.children({ sessionID: id }, { throwOnError: true })).data;
+          // Cleanup SDK calls are bounded independently of any run/cancel signal (V3 §2.1.2 #4).
+          const children = (await this.options.client.session.children({ sessionID: id }, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) })).data;
           if (!children) throw new Error('children unavailable');
           for (const child of children) {
             all.add(child.id);
@@ -1626,7 +1707,7 @@ export class ControlService {
       };
       if (this.rootId) await visit(this.rootId);
       this.record(this.rootId ?? '', 'stop_enumerated', true, undefined, { sessions: [...all] });
-      await Promise.all([...all].map(id => this.childStops.get(id) ?? this.abortSession(id)));
+      await Promise.all([...all].map(id => this.childStops.get(id) ?? this.abortSession(id, CLEANUP_SDK_TIMEOUT_MS)));
     })();
     return this.stopping;
   }
@@ -1680,9 +1761,9 @@ export class ControlService {
   }
 
   /** Refreshes the observed token count and stops the run once the limit is reached. */
-  async checkBudget(): Promise<void> {
+  async checkBudget(signal?: AbortSignal): Promise<void> {
     if (this.stopReason) return;
-    await this.refreshObserved();
+    await this.refreshObserved(signal);
     if (this.observed >= this.options.budget.maxObservableTokens) {
       this.record(this.rootId ?? '', 'budget_reached', true, undefined, { observedTokens: this.observed });
       void this.stopAll('budget');
@@ -1749,10 +1830,10 @@ export class ControlService {
     return record.seq;
   }
 
-  private async refreshObserved(): Promise<void> {
+  private async refreshObserved(signal?: AbortSignal): Promise<void> {
     for (const id of this.bindings.keys()) {
       try {
-        const messages = (await this.options.client.session.messages({ sessionID: id }, { throwOnError: true })).data;
+        const messages = (await this.options.client.session.messages({ sessionID: id }, { throwOnError: true, ...(signal ? { signal } : {}) })).data;
         if (!messages) this.markUsageIncomplete(id);
         else this.observeUsage(id, messages as Message[]);
       } catch (error) {
@@ -2744,7 +2825,8 @@ export class ControlService {
     return 'outside';
   }
 
-  private async checkReadPath(args: Record<string, unknown>, role: Role): Promise<void> {
+  /** Returns the admitted path relative to the skill root (empty for the root itself). */
+  private async checkReadPath(args: Record<string, unknown>, role: Role): Promise<string> {
     const hint = CHALLENGE_ROLES.includes(role) ? READ_PATH_HINT_WORKSPACE : READ_PATH_HINT_NO_WORKSPACE;
     const raw = typeof args.filePath === 'string' ? args.filePath : typeof args.path === 'string' ? args.path : '';
     if (!raw) throw new ControlDenied('read path', 'rootTag=outside path=<missing>', hint);
@@ -2756,6 +2838,7 @@ export class ControlService {
       root = await realpath(this.options.skillRoot);
     } catch { throw new ControlDenied('read path', `rootTag=${this.readPathRootTag(target)} path=${raw}`, hint); }
     if (real !== root && !real.startsWith(root + sep)) throw new ControlDenied('read path', `rootTag=${this.readPathRootTag(real)} path=${raw}`, hint);
+    return real === root ? '' : real.slice(root.length + 1);
   }
 
   /** C design section 3.1: dispatch table, task_id ownership, one pending dispatch per parent and role. */
