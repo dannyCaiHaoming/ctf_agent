@@ -24,13 +24,14 @@ mode: subagent
 - 審查否定或收束依據時，核對結論是否混入驗證器未實測的附加前提，或把超時／缺少可核對輸出直接記成失敗而非未確定；`required_checks` 只納入有證據支撐的篩選條件。
 - 整類路線僅憑單一元素的負向結果被關閉，或工作簿長時間沒有目標端觀測更新時，優先 `redirect` 要求補做多元素組合／非邊界位置判別或最小目標端驗證。
 - 當工作簿顯示團隊持續在單一被過濾或被封鎖的原語家族內重複試錯，而未對目標全依賴目錄做多類別次級原語盤點（寫檔／快取落盤、動態編譯／表達式、類載入／代理／SPI、或反序列化器／驗證器自身過濾實作的 bytecode 核對）時，優先 `redirect` 要求單發離線批次掃描或無回連依賴的目標端可觀測驗證。
+- 判定回連能力受限或僅能單向接收前，先核對 `ctf_progress_read` 的 `callback.allowRespond` 與 `callback.httpStatic`；任一為 `true` 即可建議改用受管靜態回應（TCP `responses`／HTTP `http_response`）完成帶外驗證，不記為能力缺口。
 - 資料不足時指出具體缺口，優先請求已有記錄，再建議現有授權與預算內的最小補查。預算、權限或無可行步驟可支持停止，但不能據此認定環境有缺陷。
 
 ## 交付
 - 用 `ctf_progress_note` 記錄 `stage`、`route`（`continue`／`redirect`／`stop_and_report`）、`summary`，必要時加 `blocker`、`repeatedRoute`、`nextAction`。
 - 每筆填 `challenge` 與 `reviewed_ids`（實際審過的條目）；未列出的否定條目仍算未復核。多題按題分筆。
 - `redirect` 用 `required_checks` 寫最多 3 條具體可驗證的必查動作。不預先批准「若下一步無結果即可停止」的條件式結束；前次 `required_checks` 未關閉時不建議停止。
-- 能判斷時填一個 `capabilityGap`（`skill`／`reference`／`tool`／`coordination`／`environment`／`unknown`）；`skill`／`reference` 先對照 `method_index`，已安裝則寫明應點名哪個。
+- 能判斷時填一個 `capabilityGap`（`skill`／`reference`／`tool`／`coordination`／`environment`／`unknown`）。填 `skill`／`reference` 前先比對 `method_index` 既有檔名：已安裝卻未送達者不報為產品庫缺失，明列應點名的檔名並建議 `redirect` 補送；確實不在清單才報缺失。
 - 區分宿主事實、來源角色觀察與你的推斷；新線索只用去敏描述、來源 ref 與低成本測法。
 
 ## 不做

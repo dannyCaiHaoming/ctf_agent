@@ -599,8 +599,8 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
     const cases = [
       [{ policy: 'disabled' }, { status: 'unconfigured', returnPath: 'not_applicable', backend: null }],
       [{ policy: 'prohibited' }, { status: 'prohibited', returnPath: 'not_applicable', backend: null }],
-      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'verified' }, { status: 'available', returnPath: 'verified', backend: 'local-listener', advertiseScope: 'loopback' }],
-      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' }, { status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: 'loopback' }]
+      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'verified' }, { status: 'available', returnPath: 'verified', backend: 'local-listener', advertiseScope: 'loopback', allowRespond: false, httpStatic: false }],
+      [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' }, { status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: 'loopback', allowRespond: false, httpStatic: false }]
     ] as const;
     for (const [callback, expected] of cases) {
       const { bindChild, exec } = await createControlFixture({
@@ -613,7 +613,7 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
         expect(digest.schema).toBe('progress-digest/v1');
         expect(digest.callback).toEqual(expected);
         expect(Object.keys(digest.callback as object).sort()).toEqual(
-          expected.status === 'available' ? ['advertiseScope', 'backend', 'returnPath', 'status'] : ['backend', 'returnPath', 'status']);
+          expected.status === 'available' ? ['advertiseScope', 'allowRespond', 'backend', 'httpStatic', 'returnPath', 'status'] : ['backend', 'returnPath', 'status']);
         expect(digest).not.toHaveProperty('totalEvents');
         expect(digest).not.toHaveProperty('activeChannels');
       }
@@ -656,7 +656,7 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
 
     await bindChild('in', 'intake');
     const listed = await exec('in', 'challenge.list') as { callback: unknown };
-    expect(listed.callback).toEqual({ status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: 'loopback' });
+    expect(listed.callback).toEqual({ status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: 'loopback', allowRespond: false, httpStatic: false });
 
     await bindChild('ds1', 'domain-solver', 'c1');
     await bindChild('ds2', 'domain-solver', 'c1');

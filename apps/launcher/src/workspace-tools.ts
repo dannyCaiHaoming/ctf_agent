@@ -42,6 +42,18 @@ export function splitWorkspacePath(path: unknown): string[] {
   return segments;
 }
 
+/**
+ * Directory-tool variant (list/search only): one trailing `/` is stripped before the strict shape check, so `materials/`
+ * resolves like `materials`. `/`, `dir//` and every other shape `splitWorkspacePath` refuses stay refused; file tools keep
+ * using `splitWorkspacePath` and refuse any trailing slash.
+ */
+function splitWorkspaceDirPath(path: unknown): { segments: string[]; hadTrailingSlash: boolean } {
+  if (typeof path === 'string' && path.length > 1 && path.endsWith('/') && !path.endsWith('//')) {
+    return { segments: splitWorkspacePath(path.slice(0, -1)), hadTrailingSlash: true };
+  }
+  return { segments: splitWorkspacePath(path), hadTrailingSlash: false };
+}
+
 const byName = (a: { name: string }, b: { name: string }) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
 async function realRootOf(roots: WorkspaceRoots, name: string): Promise<string> {
@@ -97,7 +109,7 @@ export async function listWorkspace(root: WorkspaceRoots, args: Record<string, u
     for (const name of names) await realRootOf(root, name);
     return { path: '', entries: names.sort().map(name => ({ name, type: 'dir' as const })), truncated: false };
   }
-  const segments = splitWorkspacePath(args.path);
+  const { segments } = splitWorkspaceDirPath(args.path);
   const realRoot = await realRootOf(root, segments[0]!);
   const { abs, details } = await walk(realRoot, segments.slice(1), false);
   if (!details?.isDirectory()) refuse('workspace path');
@@ -383,13 +395,18 @@ export async function searchWorkspace(root: WorkspaceRoots, args: Record<string,
     scope = '';
     for (const name of workspaceRootNames(root).sort()) { if(name==='published' && published) {collectPublished('published');continue;} const realRoot = await realRootOf(root, name); await collectRoot(name, realRoot, realRoot); }
   } else {
-    const segments = splitWorkspacePath(args.path);
+    const { segments, hadTrailingSlash } = splitWorkspaceDirPath(args.path);
     scope = segments.join('/');
-    if(segments[0]==='published' && published) { collectPublished(scope); }
+    if(segments[0]==='published' && published) {
+      // In-memory published refs are files; only the root itself names a directory.
+      if (hadTrailingSlash && segments.length !== 1) refuse('workspace path');
+      collectPublished(scope);
+    }
     else {
       const realRoot = await realRootOf(root, segments[0]!);
       const { abs, details } = await walk(realRoot, segments.slice(1), false);
       if (!details) refuse('workspace path');
+      if (hadTrailingSlash && !details.isDirectory()) refuse('workspace path');
       await assertInside(realRoot, abs);
       await collectRoot(segments[0]!, abs, realRoot);
     }

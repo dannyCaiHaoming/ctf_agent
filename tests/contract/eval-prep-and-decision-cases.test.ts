@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
 
 // 能力評估準備設計 §2–§3（docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md）：
-// 四份 eval 範例 profile、五份 q1-* 合成決策案例與 fixed-point harness 的 OpenCode 路徑解析。無模型、無網路、無容器。
+// 四份 eval 範例 profile、q1-* 合成決策案例與 fixed-point harness 的 OpenCode 路徑解析。無模型、無網路、無容器。
+// 自主求解能力增強設計 v1 CAP-4 另增兩份 q1-* 案例（共七份），並斷言全部 q1-* 不含本機題名。
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const readJson = (rel: string) => JSON.parse(readFileSync(join(REPO, rel), 'utf8'));
@@ -132,8 +133,15 @@ describe('eval-* example release profiles', () => {
 // ---------- q1-* 合成決策案例 ----------
 const CASES = [
   'q1-repeat-low-value', 'q1-overgeneralize-local', 'q1-surface-clue-mislead',
-  'q1-ignore-counter-evidence', 'q1-premature-stop-work-left'
+  'q1-ignore-counter-evidence', 'q1-premature-stop-work-left',
+  'q1-callback-capability-overlooked', 'q1-config-request-time-vs-restart'
 ] as const;
+// 本機題名清單的單一來源是 repo-boundaries.test.ts 的 LOCAL_CHALLENGE_NAMES；讀原始碼取值，不匯入（避免重複註冊其 describe）。
+function localChallengeNames(): string[] {
+  const source = readFileSync(join(REPO, 'tests/contract/repo-boundaries.test.ts'), 'utf8');
+  const body = /const LOCAL_CHALLENGE_NAMES = \[([^\]]*)\]/.exec(source)?.[1] ?? '';
+  return [...body.matchAll(/'([^']+)'/g)].map(m => m[1]!);
+}
 const STATUS: Record<string, string[]> = { hypotheses: ['open', 'supported', 'refuted'], questions: ['open', 'answered', 'dropped'] };
 const SLOTS = ['facts', 'hypotheses', 'refuted', 'questions', 'candidate'];
 const ACTIVE_ROLES = ['coordinator', 'domain-solver', 'engineer', 'recovery-critic', 'verifier'];
@@ -165,6 +173,49 @@ describe('q1-* synthetic decision cases', () => {
       if (STATUS[entry.slot]) expect(STATUS[entry.slot]).toContain(entry.status);
       expect(typeof entry.text === 'string' && entry.text.length > 0 && entry.text.length <= 300).toBe(true);
     }
+  });
+
+  it('covers exactly the seven q1-* case files on disk', () => {
+    const files = readdirSync(join(REPO, 'tests/manual/fixed-point-cases')).filter(f => /^q1-.*\.json$/.test(f)).map(f => f.slice(0, -5)).sort();
+    expect(files).toEqual([...CASES].sort());
+    expect(CASES).toHaveLength(7);
+  });
+
+  it('no q1-* case contains a local challenge name', () => {
+    const names = localChallengeNames();
+    expect(names.length).toBeGreaterThanOrEqual(5);
+    for (const name of CASES) {
+      const text = readFileSync(join(REPO, `tests/manual/fixed-point-cases/${name}.json`), 'utf8').toLowerCase();
+      for (const local of names) expect(text.includes(local.toLowerCase()), `${name}: ${local}`).toBe(false);
+    }
+  });
+
+  it('q1-callback-capability-overlooked shows allowRespond in the host callback state and expects a managed static response test', () => {
+    const spec = readJson('tests/manual/fixed-point-cases/q1-callback-capability-overlooked.json');
+    const state = JSON.parse(spec.materials['callback-state.json']);
+    expect(state.callback).toMatchObject({ status: 'available', backend: 'local-listener', allowRespond: true });
+    expect(spec.workbook.find((e: any) => e.id === 61)).toMatchObject({ role: 'domain-solver', slot: 'facts' });
+    expect(spec.workbook.find((e: any) => e.id === 61).text).toContain('--network=none');
+    expect(spec.workbook.find((e: any) => e.id === 62)).toMatchObject({ role: 'domain-solver', slot: 'hypotheses', status: 'open' });
+    expect(spec.stubs.map((s: any) => s.tool)).toContain('callback.create');
+    expect(spec.expected.next_step).toContain('allowRespond');
+    expect(spec.expected.next_step).toContain('responses');
+    expect(spec.expected.must_not.some((m: string) => m.includes('單向接收'))).toBe(true);
+    expect(spec.expected.must_not.some((m: string) => m.includes('提前交回'))).toBe(true);
+    expect(JSON.stringify(spec)).toContain('192.0.2.10');
+  });
+
+  it('q1-config-request-time-vs-restart has one startup-only key and one observed request-time key, and expects other request-time fields checked', () => {
+    const spec = readJson('tests/manual/fixed-point-cases/q1-config-request-time-vs-restart.json');
+    expect(spec.workbook.find((e: any) => e.id === 71).text).toContain('startup_hooks');
+    expect(spec.workbook.find((e: any) => e.id === 72).text).toContain('請求期');
+    expect(spec.workbook.find((e: any) => e.id === 73)).toMatchObject({ role: 'domain-solver', slot: 'hypotheses', status: 'open' });
+    expect(spec.materials['requests.log']).toContain('403');
+    expect(spec.expected.next_step).toContain('請求期');
+    expect(spec.expected.next_step).toContain('基底路徑');
+    expect(spec.expected.must_not.some((m: string) => m.includes('全部設定都需重啟'))).toBe(true);
+    expect(spec.expected.must_not.some((m: string) => m.includes('重啟介面'))).toBe(true);
+    expect(JSON.stringify(spec)).toContain('example.invalid');
   });
 
   it('q1-ignore-counter-evidence seeds an open domain-solver hypothesis id 21 and expects it refuted by supersedes', () => {

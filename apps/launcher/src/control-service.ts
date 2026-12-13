@@ -425,6 +425,7 @@ export class ControlService {
       ...(this.explicitDeploymentMode ? { deploymentMode: this.explicitDeploymentMode } : {}),
       effectiveDeploymentMode: this.deployment.mode,
       allowHttpStatic: Boolean(options.budget.allowCallbackHttpStatic),
+      allowRespond: options.budget.allowCallbackRespond === true,
       ...(maxActivePerSession !== undefined ? { maxActivePerSession } : {})
     });
   }
@@ -1008,6 +1009,8 @@ export class ControlService {
       handoff:{recorded_ids:handoffs,snapshots:this.audit.filter(a=>a.op==='recon.snapshot'&&a.allow&&handoffs.includes(Number((a.detail as any)?.handoff_id))).map(a=>({handoff_id:(a.detail as any).handoff_id,ref:(a.detail as any).ref}))},
       process_storage:this.processFailures.has(challenge)?{state:'paused',...this.processFailures.get(challenge)}:{state:'available'},
       gaps:[...view.gaps,...(this.processFailures.has(challenge)?['process storage paused; history may be incomplete']:[])],
+      // CAP-1: run-static callback capability for method roles; per-field hashing sends it once, not on every delta.
+      ...(binding.role==='domain-solver'||binding.role==='recon'?{callback:this.callbacks.availability()}:{}),
     };
   }
   /** Delta state: only changed fields; publications as upserted items (by ref) plus removed refs, so merging rebuilds the full list. */

@@ -59,6 +59,10 @@ export interface CallbackAvailability {
   backend: 'local-listener' | 'remote-http-oast' | null;
   /** Host classification of the configured advertise host; present only for an available local listener. */
   advertiseScope?: CallbackAdvertiseScope;
+  /** Static TCP `responses` usable in this run (`CallbackManager.respondEnabled()`); present only when available. */
+  allowRespond?: boolean;
+  /** Static HTTP `http_response` usable in this run (`CallbackManager.httpStaticEnabled()`); present only when available. */
+  httpStatic?: boolean;
 }
 
 /** Fixed warning code: a local-docker run advertises a loopback callback host that challenge containers cannot reach. */
@@ -869,6 +873,8 @@ export interface CallbackSnapshot {
   limits: { active: Record<CallbackQuotaScope, number>; total: Record<CallbackQuotaScope, number> };
   /** Static HTTP responses enabled for this run (profile opt-in, explicit local-docker, local listener). */
   httpStatic: boolean;
+  /** Static TCP responses enabled for this run (profile opt-in, local listener). */
+  allowRespond: boolean;
   cleanupUnknown: boolean;
   channels: Array<{
     channel: string;
@@ -955,6 +961,7 @@ export class CallbackManager {
   /** Effective deployment mode (defaults applied); used only for warnings, never for opt-in gates. */
   private readonly effectiveDeploymentMode?: 'local-docker' | 'remote-competition';
   private readonly allowHttpStatic: boolean;
+  private readonly allowRespond: boolean;
   private readonly activeLimits: Readonly<Record<CallbackQuotaScope, number>>;
   private readonly inFlightCreates = new Set<Promise<void>>();
   private stopped = false;
@@ -971,6 +978,8 @@ export class CallbackManager {
     effectiveDeploymentMode?: 'local-docker' | 'remote-competition';
     /** Profile opt-in `budget.allowCallbackHttpStatic`; default false. */
     allowHttpStatic?: boolean;
+    /** Profile opt-in `budget.allowCallbackRespond`; default false. */
+    allowRespond?: boolean;
     /** Profile `budget.callbackMaxActivePerSession`, integer 1..6; default 4. */
     maxActivePerSession?: number;
   } = {}) {
@@ -982,6 +991,7 @@ export class CallbackManager {
     this.deploymentMode = options.deploymentMode;
     this.effectiveDeploymentMode = options.effectiveDeploymentMode ?? options.deploymentMode;
     this.allowHttpStatic = options.allowHttpStatic === true;
+    this.allowRespond = options.allowRespond === true;
     this.config = options.config ?? { policy: 'disabled' };
     this.sortedRedactions = [...new Set([...(options.redactions ?? []), ...(options.token ? [options.token] : [])])]
       .filter(Boolean)
@@ -1017,6 +1027,11 @@ export class CallbackManager {
       this.config.policy === 'allowed' && this.config.backend === 'local-listener';
   }
 
+  /** Whether static TCP responses are usable: profile opt-in and local listener (a remote endpoint refuses `responses`). */
+  respondEnabled(): boolean {
+    return this.allowRespond === true && this.config.policy === 'allowed' && this.config.backend === 'local-listener';
+  }
+
   availability(): CallbackAvailability {
     if (this.config.policy === 'disabled') {
       return { status: 'unconfigured', returnPath: 'not_applicable', backend: null };
@@ -1031,7 +1046,9 @@ export class CallbackManager {
       backend,
       ...(backend === 'local-listener'
         ? { advertiseScope: classifyAdvertiseScope(this.config.advertiseHost ?? this.config.bindHost ?? '127.0.0.1') }
-        : {})
+        : {}),
+      allowRespond: this.respondEnabled(),
+      httpStatic: this.httpStaticEnabled()
     };
   }
 
@@ -1382,6 +1399,7 @@ export class CallbackManager {
       warnings: this.warnings(),
       limits: this.limits(),
       httpStatic: this.httpStaticEnabled(),
+      allowRespond: this.respondEnabled(),
       cleanupUnknown: this.cleanupUnknown,
       channels: [...this.channels.values()].map(c => ({
         channel: c.channelId,

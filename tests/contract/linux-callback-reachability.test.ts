@@ -96,7 +96,7 @@ describe('CallbackManager advertiseScope and warnings', () => {
     ];
     for (const [config, scope] of cases) {
       const manager = new CallbackManager({ config: config as never, backend: new FakeBackend() });
-      expect(manager.availability(), scope).toEqual({ status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: scope });
+      expect(manager.availability(), scope).toEqual({ status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: scope, allowRespond: false, httpStatic: false });
       expect(manager.snapshot().advertiseScope, scope).toBe(scope);
     }
     for (const config of [{ policy: 'disabled' }, { policy: 'prohibited' }, { policy: 'allowed', backend: 'remote-http-oast', endpointUrl: 'http://192.0.2.10:9' }]) {
