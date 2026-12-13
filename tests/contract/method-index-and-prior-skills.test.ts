@@ -26,6 +26,25 @@ const FORBIDDEN_REPO_CHALLENGES = [
 
 const REVERSE_REFS = ['binary-format-and-static-analysis', 'bytecode-and-firmware-unpacking', 'cross-arch-dynamic-observation'];
 const REVERSE_REFS_TOTAL_MAX_BYTES = 22 * 1024;
+const MISC_REFS = ['archive-and-metadata-analysis', 'file-format-and-encoding', 'offline-log-and-pcap-analysis'];
+const CRYPTO_REFS = ['cryptographic-primitives', 'mathematical-computation-and-validation', 'number-theory-and-modular-arithmetic'];
+/** Non-Web domain Skills sharing one reference contract: frontmatter category, exactly 3 named refs, 3,072–8,192 B each, <= 22 KiB total. */
+const NON_WEB_SKILLS = [
+  { name: 'reverse-binary-analysis', category: 'reverse', refs: REVERSE_REFS },
+  { name: 'misc-forensics-analysis', category: 'misc', refs: MISC_REFS },
+  { name: 'crypto-mathematics-analysis', category: 'crypto', refs: CRYPTO_REFS }
+] as const;
+const NON_WEB_REFS_TOTAL_MAX_BYTES = REVERSE_REFS_TOTAL_MAX_BYTES;
+const EXPECTED_SKILLS = [
+  'crypto-mathematics-analysis',
+  'misc-forensics-analysis',
+  'python-runtime-diagnosis',
+  'recon-investigation',
+  'reverse-binary-analysis',
+  'web-cve-playbook',
+  'web-exploitation',
+  'web-session-diagnosis'
+];
 
 const tempDirs: string[] = [];
 const stores: ExperienceStore[] = [];
@@ -167,14 +186,7 @@ describe('Suite A: loadInstalledSkills and method_index formatting', () => {
     await copyRealSkillsTo(skillRoot);
 
     const installed = await loadInstalledSkills(skillRoot);
-    expect(installed.map(s => s.name)).toEqual([
-      'python-runtime-diagnosis',
-      'recon-investigation',
-      'reverse-binary-analysis',
-      'web-cve-playbook',
-      'web-exploitation',
-      'web-session-diagnosis'
-    ]);
+    expect(installed.map(s => s.name)).toEqual(EXPECTED_SKILLS);
     expect(installed.find(s => s.name === 'recon-investigation')!.references).toEqual(['clue-map']);
     expect(installed.find(s => s.name === 'web-cve-playbook')!.references).toEqual([
       'cve-http-proxy-auth',
@@ -198,6 +210,13 @@ describe('Suite A: loadInstalledSkills and method_index formatting', () => {
     expect(reverse.references).toEqual(REVERSE_REFS);
     expect(Object.keys(reverse.referenceNotes).sort()).toEqual(REVERSE_REFS);
     for (const ref of REVERSE_REFS) expect(reverse.line).toContain(`${ref} — ${reverse.referenceNotes[ref]}`);
+    for (const { name, category, refs } of NON_WEB_SKILLS) {
+      const skill = installed.find(s => s.name === name)!;
+      expect(skill.category).toBe(category);
+      expect(skill.references).toEqual([...refs]);
+      expect(Object.keys(skill.referenceNotes).sort()).toEqual([...refs]);
+      for (const ref of refs) expect(skill.line).toContain(`${ref} — ${skill.referenceNotes[ref]}`);
+    }
     for (const skill of installed) {
       expect(skill.references.length).toBeLessThanOrEqual(MAX_SKILL_REFERENCES);
     }
@@ -232,7 +251,7 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
       contextDeliveries: [{ version: reconFull.version, placement: 'chat.message', messageID: 'rm1' }]
     });
     expect(service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'recon-1').at(-1)!.detail).toMatchObject({
-      method_index_count: 6
+      method_index_count: 8
     });
 
     store.note({ run: 'A', challenge: 'X', session: 'recon-1', role: 'recon', call: 'f2', message: 'm2' }, { slot: 'facts', text: 'second fact' }, () => true);
@@ -264,7 +283,7 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
     expect(coordCompact).toMatchObject({ mode: 'full', method_index: expectedLines });
     expect(service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'root').at(-1)!.detail).toMatchObject({
       delivery: 'compaction_context',
-      method_index_count: 6
+      method_index_count: 8
     });
 
     // 4. reference: full -> unchanged on same visibleVersion -> compacting
@@ -280,7 +299,7 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
       contextDeliveries: [{ version: refFull.version, placement: 'chat.message', messageID: 'rf1' }]
     });
     expect(service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'ref-1').at(-1)!.detail).toMatchObject({
-      method_index_count: 6
+      method_index_count: 8
     });
 
     // 5. Excluded roles never receive method_index
@@ -295,7 +314,7 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
     expect(criticDelta.mode).toBe('delta');
     expect(criticDelta.method_index).toBeUndefined();
     expect(parseBody(await prepare(service, 'critic-1', { placement: 'compacting' }))).toMatchObject({ mode: 'full', method_index: expectedLines });
-    expect(service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'critic-1').at(-1)!.detail).toMatchObject({ delivery: 'compaction_context', method_index_count: 6 });
+    expect(service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'critic-1').at(-1)!.detail).toMatchObject({ delivery: 'compaction_context', method_index_count: 8 });
     await expect(prepare(service, 'verifier-1', { messageID: 'vm1', placement: 'chat.message' })).resolves.toEqual({});
     await expect(prepare(service, 'intake-1', { messageID: 'im1', placement: 'chat.message' })).resolves.toEqual({});
     await expect(prepare(service, 'strategy-1', { messageID: 'stm1', placement: 'chat.message' })).resolves.toEqual({});
@@ -312,7 +331,7 @@ describe('Suite B: method_index role coverage, delta dedup, compaction and confi
     const fNoWb = makeFixture({ context: { workbook: false, methodIndex: true } });
     await copyRealSkillsTo(fNoWb.skillRoot);
     const coord = parseBody(await prepare(fNoWb.service, 'root', { messageID: 'm5', placement: 'chat.message' }));
-    expect(coord.method_index).toHaveLength(6);
+    expect(coord.method_index).toHaveLength(8);
     await expect(prepare(fNoWb.service, 'critic-1', { messageID: 'm6', placement: 'chat.message' })).resolves.toEqual({});
   });
 });
@@ -443,14 +462,7 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
   it('validates bidirectional reference links, <=10 refs/Skill OpenCode cap, size caps, hygiene and required structures', () => {
     const skillsDir = join(PRODUCT_DIR, 'skills');
     const skillDirs = readdirSync(skillsDir).sort();
-    expect(skillDirs).toEqual([
-      'python-runtime-diagnosis',
-      'recon-investigation',
-      'reverse-binary-analysis',
-      'web-cve-playbook',
-      'web-exploitation',
-      'web-session-diagnosis'
-    ]);
+    expect(skillDirs).toEqual(EXPECTED_SKILLS);
 
     for (const skill of skillDirs) {
       const dir = join(skillsDir, skill);
@@ -463,7 +475,7 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       expect(linkedRefs).toEqual(actualRefs);
     }
 
-    for (const newSkill of ['web-exploitation', 'web-cve-playbook', 'reverse-binary-analysis']) {
+    for (const newSkill of ['web-exploitation', 'web-cve-playbook', 'reverse-binary-analysis', 'misc-forensics-analysis', 'crypto-mathematics-analysis']) {
       const text = readFileSync(join(skillsDir, newSkill, 'SKILL.md'), 'utf8');
       expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(6144);
       expect(text.split(/\r?\n/).length).toBeLessThanOrEqual(120);
@@ -511,23 +523,26 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       '## 4. 結果解釋與無害本地功能驗證',
       '## 5. 可複用分析工件與證據綁定'
     ];
-    const reverseSkill = readFileSync(join(skillsDir, 'reverse-binary-analysis', 'SKILL.md'), 'utf8');
-    expect(reverseSkill).toMatch(/^---\nname: reverse-binary-analysis\ncategory: reverse\ndescription: \S/);
-    const reverseRefsDir = join(skillsDir, 'reverse-binary-analysis', 'references');
-    const reverseRefs = readdirSync(reverseRefsDir).filter(n => n.endsWith('.md')).sort();
-    expect(reverseRefs).toEqual(REVERSE_REFS.map(r => `${r}.md`));
-    let reverseTotal = 0;
-    for (const file of reverseRefs) {
-      const content = readFileSync(join(reverseRefsDir, file), 'utf8');
-      const bytes = Buffer.byteLength(content, 'utf8');
-      expect(bytes).toBeGreaterThanOrEqual(3072);
-      expect(bytes).toBeLessThanOrEqual(8192);
-      reverseTotal += bytes;
-      expect(content).toMatch(/^---\ndescription: \S[^\n]*\n---\n/);
-      for (const heading of reverseHeadings) expect(content).toContain(heading);
+    // Same non-Web domain reference contract for reverse, misc and crypto.
+    for (const { name, category, refs } of NON_WEB_SKILLS) {
+      const skillMd = readFileSync(join(skillsDir, name, 'SKILL.md'), 'utf8');
+      expect(skillMd).toMatch(new RegExp(`^---\\nname: ${name}\\ncategory: ${category}\\ndescription: \\S`));
+      const refsDir = join(skillsDir, name, 'references');
+      const domainRefs = readdirSync(refsDir).filter(n => n.endsWith('.md')).sort();
+      expect(domainRefs).toEqual(refs.map(r => `${r}.md`));
+      let total = 0;
+      for (const file of domainRefs) {
+        const content = readFileSync(join(refsDir, file), 'utf8');
+        const bytes = Buffer.byteLength(content, 'utf8');
+        expect(bytes).toBeGreaterThanOrEqual(3072);
+        expect(bytes).toBeLessThanOrEqual(8192);
+        total += bytes;
+        expect(content).toMatch(/^---\ndescription: \S[^\n]*\n---\n/);
+        for (const heading of reverseHeadings) expect(content).toContain(heading);
+      }
+      expect(total).toBeLessThanOrEqual(NON_WEB_REFS_TOTAL_MAX_BYTES);
+      expect(total).toBeLessThan(SKILL_REFERENCES_MAX_BYTES);
     }
-    expect(reverseTotal).toBeLessThanOrEqual(REVERSE_REFS_TOTAL_MAX_BYTES);
-    expect(reverseTotal).toBeLessThan(SKILL_REFERENCES_MAX_BYTES);
 
     // Hygiene scan across all product/skills/** files
     const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap(e => {
@@ -543,7 +558,7 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
   });
 });
 
-describe('Suite D2: reverse-binary-analysis index expansion, native load delivery and dispatch naming (real product skills)', () => {
+describe('Suite D2: non-Web domain Skills (reverse, misc, crypto) index expansion, native load delivery, dispatch naming and shared cap (real product skills)', () => {
   const jsonBytes = (lines: readonly string[]) => Buffer.byteLength(JSON.stringify(lines), 'utf8');
   const presentedDetail = (service: ControlService, session: string) =>
     service.audit.filter(a => a.op === 'context.presented' && a.sessionID === session).at(-1)!.detail as any;
@@ -552,81 +567,160 @@ describe('Suite D2: reverse-binary-analysis index expansion, native load deliver
       agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID,
       contextDeliveries: [{ version: res.version, placement: 'chat.message', messageID }]
     });
+  const nativeLoad = (service: ControlService, session: string, name: string, callID: string) =>
+    service.handle(session, 'process.event', {
+      part: { type: 'tool', sessionID: session, messageID: `m-${callID}`, callID, tool: 'skill', state: { status: 'completed', input: { name }, output: 'loaded' } }
+    });
+  const diskRef = (skill: string, file: string) => readFileSync(join(PRODUCT_DIR, 'skills', skill, 'references', file), 'utf8');
 
-  it('expandedCategories keeps the full reverse line and compacts other non-general categories under a narrowed maxBytes', async () => {
-    const root = makeTempDir('reverse-index-');
-    const skillRoot = join(root, 'skills');
-    await copyRealSkillsTo(skillRoot);
-    const installed = await loadInstalledSkills(skillRoot);
-    expect(installed).toHaveLength(6);
-    const reverse = installed.find(s => s.name === 'reverse-binary-analysis')!;
+  for (const { name, category, refs } of NON_WEB_SKILLS) {
+    it(`expandedCategories ['${category}'] keeps the full ${name} line and compacts other non-general categories under a narrowed maxBytes`, async () => {
+      const root = makeTempDir(`${category}-index-`);
+      const skillRoot = join(root, 'skills');
+      await copyRealSkillsTo(skillRoot);
+      const installed = await loadInstalledSkills(skillRoot);
+      expect(installed).toHaveLength(8);
+      const target = installed.find(s => s.name === name)!;
+      expect(target.category).toBe(category);
 
-    // Narrowed below the full (layer 1) size so the expanded layer is the one that decides.
-    const maxBytes = jsonBytes(installed.map(s => s.line)) - 1;
-    const out = formatMethodIndex(installed, { maxBytes, expandedCategories: new Set(['reverse']) });
-    expect(jsonBytes(out)).toBeLessThanOrEqual(maxBytes);
-    expect(out).toHaveLength(6);
-    expect(out).toContain(reverse.line);
-    for (const ref of REVERSE_REFS) expect(reverse.line).toContain(`${ref} — ${reverse.referenceNotes[ref]}`);
-    for (const skill of installed) {
-      if (skill.category === 'reverse' || skill.category === 'general') expect(out).toContain(skill.line);
-      else {
-        expect(out).toContain(skill.compactLine);
-        expect(out).not.toContain(skill.line);
+      // Narrowed below the full (layer 1) size so the expanded layer is the one that decides.
+      const maxBytes = jsonBytes(installed.map(s => s.line)) - 1;
+      const out = formatMethodIndex(installed, { maxBytes, expandedCategories: new Set([category]) });
+      expect(jsonBytes(out)).toBeLessThanOrEqual(maxBytes);
+      expect(out).toHaveLength(8);
+      expect(out).toContain(target.line);
+      for (const ref of refs) expect(target.line).toContain(`${ref} — ${target.referenceNotes[ref]}`);
+      for (const skill of installed) {
+        if (skill.category === category || skill.category === 'general') expect(out).toContain(skill.line);
+        else {
+          expect(out).toContain(skill.compactLine);
+          expect(out).not.toContain(skill.line);
+        }
       }
-    }
 
-    // Contrast: the same cap without expansion compacts the reverse line too.
-    const plain = formatMethodIndex(installed, { maxBytes });
-    expect(plain).toContain(reverse.compactLine);
-    expect(plain).not.toContain(reverse.line);
-  });
+      // Contrast: the same cap without expansion compacts the target line too.
+      const plain = formatMethodIndex(installed, { maxBytes });
+      expect(plain).toContain(target.compactLine);
+      expect(plain).not.toContain(target.line);
+    });
 
-  it('a native skill load delivers all 3 reverse references whole on the first context.prepare and audits skill_references', async () => {
+    it(`a native skill load delivers all 3 ${name} references whole on the first context.prepare and audits skill_references`, async () => {
+      const { skillRoot, service } = makeFixture();
+      await copyRealSkillsTo(skillRoot);
+      await nativeLoad(service, 'solver-1', name, `sk-${category}`);
+      const res = await prepare(service, 'solver-1', { messageID: 'sm1', placement: 'chat.message' });
+      const block = parseBody(res).skill_references;
+      expect(block.files.map((f: any) => `${f.name}/${f.file}`)).toEqual(refs.map(r => `${name}/${r}.md`));
+      expect(block.remaining).toBeUndefined();
+      expect(block.preamble).toBeUndefined();
+      let total = 0;
+      for (const f of block.files) {
+        const disk = diskRef(name, f.file);
+        expect(f.content).toBe(disk);
+        expect(f.bytes).toBe(Buffer.byteLength(disk, 'utf8'));
+        total += f.bytes;
+      }
+      expect(total).toBeLessThanOrEqual(SKILL_REFERENCES_MAX_BYTES);
+
+      await present(service, 'solver-1', res, 'sm1');
+      expect(presentedDetail(service, 'solver-1').skill_references).toEqual({
+        count: 3, bytes: total, targeted: false,
+        files: refs.map(r => `${name}/${r}.md`),
+        triggers: ['load', 'load', 'load']
+      });
+    });
+
+    it(`a dispatch naming one ${name} reference delivers only that file (trigger dispatch) without a load and without prior_skills`, async () => {
+      const { skillRoot, service } = makeFixture();
+      await copyRealSkillsTo(skillRoot);
+      const [named, ...rest] = refs;
+      (service as any).recordDispatchText('solver-1', `Check the inputs first; see ${named}.md before choosing tools.`);
+      const res = await prepare(service, 'solver-1', { messageID: 'sm1', placement: 'chat.message' });
+      const block = parseBody(res).skill_references;
+      expect(block.files.map((f: any) => `${f.name}/${f.file}`)).toEqual([`${name}/${named}.md`]);
+      expect(block.files[0].content).toBe(diskRef(name, `${named}.md`));
+      expect(block.preamble).toContain('SKILL.md');
+      expect(block.remaining).toBe(`remaining: ${rest.map(r => `${name}/${r}.md`).join(', ')}`);
+
+      await present(service, 'solver-1', res, 'sm1');
+      expect(presentedDetail(service, 'solver-1').skill_references).toMatchObject({
+        count: 1, targeted: true, files: [`${name}/${named}.md`], triggers: ['dispatch']
+      });
+      expect((service as any).sessionSkillLoads.size).toBe(0);
+      expect(parseBody(await prepare(service, 'solver-2', { messageID: 's2m1', placement: 'chat.message' })).prior_skills).toBeUndefined();
+    });
+  }
+
+  it('misc + crypto loaded in one session share the 24 KiB cap: whole files in load order up to the cap, the overflow listed in remaining (never dropped)', async () => {
     const { skillRoot, service } = makeFixture();
     await copyRealSkillsTo(skillRoot);
-    await service.handle('solver-1', 'process.event', {
-      part: { type: 'tool', sessionID: 'solver-1', messageID: 'm-sk', callID: 'sk-rev', tool: 'skill', state: { status: 'completed', input: { name: 'reverse-binary-analysis' }, output: 'loaded' } }
-    });
+    const misc = MISC_REFS.map(r => ({ key: `misc-forensics-analysis/${r}.md`, bytes: Buffer.byteLength(diskRef('misc-forensics-analysis', `${r}.md`), 'utf8') }));
+    const crypto = CRYPTO_REFS.map(r => ({ key: `crypto-mathematics-analysis/${r}.md`, bytes: Buffer.byteLength(diskRef('crypto-mathematics-analysis', `${r}.md`), 'utf8') }));
+    const sum = (xs: Array<{ bytes: number }>) => xs.reduce((a, x) => a + x.bytes, 0);
+    // Each Skill fits the cap alone; together they do not.
+    expect(sum(misc)).toBeLessThan(SKILL_REFERENCES_MAX_BYTES);
+    expect(sum(crypto)).toBeLessThan(SKILL_REFERENCES_MAX_BYTES);
+    expect(sum(misc) + sum(crypto)).toBeGreaterThan(SKILL_REFERENCES_MAX_BYTES);
+
+    // Independent expectation: whole files in load order (misc, then crypto), stop at the first file that would exceed the cap.
+    const expectedFiles: string[] = [];
+    const expectedRemaining: string[] = [];
+    let expectedBytes = 0, full = false;
+    for (const f of [...misc, ...crypto]) {
+      if (!full && expectedBytes + f.bytes <= SKILL_REFERENCES_MAX_BYTES) { expectedFiles.push(f.key); expectedBytes += f.bytes; }
+      else { full = true; expectedRemaining.push(f.key); }
+    }
+    expect(expectedRemaining.length).toBeGreaterThan(0);
+
+    await nativeLoad(service, 'solver-1', 'misc-forensics-analysis', 'sk-misc');
+    await nativeLoad(service, 'solver-1', 'crypto-mathematics-analysis', 'sk-crypto');
     const res = await prepare(service, 'solver-1', { messageID: 'sm1', placement: 'chat.message' });
     const block = parseBody(res).skill_references;
-    expect(block.files.map((f: any) => `${f.name}/${f.file}`)).toEqual(REVERSE_REFS.map(r => `reverse-binary-analysis/${r}.md`));
-    expect(block.remaining).toBeUndefined();
-    expect(block.preamble).toBeUndefined();
-    const refsDir = join(PRODUCT_DIR, 'skills', 'reverse-binary-analysis', 'references');
-    let total = 0;
-    for (const f of block.files) {
-      const disk = readFileSync(join(refsDir, f.file), 'utf8');
-      expect(f.content).toBe(disk);
-      expect(f.bytes).toBe(Buffer.byteLength(disk, 'utf8'));
-      total += f.bytes;
-    }
-    expect(total).toBeLessThanOrEqual(SKILL_REFERENCES_MAX_BYTES);
+    const delivered = block.files.map((f: any) => `${f.name}/${f.file}`);
+    expect(delivered).toEqual(expectedFiles);
+    const deliveredBytes = block.files.reduce((a: number, f: any) => a + f.bytes, 0);
+    expect(deliveredBytes).toBe(expectedBytes);
+    expect(deliveredBytes).toBeLessThanOrEqual(SKILL_REFERENCES_MAX_BYTES);
+    for (const f of block.files) expect(f.content).toBe(diskRef(f.name, f.file));
+    expect(block.remaining).toBe(`remaining: ${expectedRemaining.join(', ')}`);
+    // Every one of the 6 files is either delivered whole or listed; none is lost or duplicated.
+    expect([...delivered, ...expectedRemaining].sort()).toEqual([...misc, ...crypto].map(f => f.key).sort());
+    expect(new Set(delivered).size).toBe(delivered.length);
 
     await present(service, 'solver-1', res, 'sm1');
     expect(presentedDetail(service, 'solver-1').skill_references).toEqual({
-      count: 3, bytes: total, targeted: false,
-      files: REVERSE_REFS.map(r => `reverse-binary-analysis/${r}.md`),
-      triggers: ['load', 'load', 'load']
+      count: expectedFiles.length, bytes: expectedBytes, targeted: false, files: expectedFiles,
+      triggers: expectedFiles.map(() => 'load')
     });
   });
 
-  it('a dispatch naming one reverse reference delivers only that file (trigger dispatch) without a load and without prior_skills', async () => {
-    const { skillRoot, service } = makeFixture();
+  it('peer trigger is unchanged by the new Skills: a same-challenge recon load of misc reaches the solver whole as trigger peer; other challenges and non-working roles do not relay', async () => {
+    const { skillRoot, service, bindRole } = makeFixture();
     await copyRealSkillsTo(skillRoot);
-    (service as any).recordDispatchText('solver-1', 'Identify the format first; see binary-format-and-static-analysis.md before choosing tools.');
-    const res = await prepare(service, 'solver-1', { messageID: 'sm1', placement: 'chat.message' });
-    const block = parseBody(res).skill_references;
-    expect(block.files.map((f: any) => `${f.name}/${f.file}`)).toEqual(['reverse-binary-analysis/binary-format-and-static-analysis.md']);
-    expect(block.preamble).toContain('SKILL.md');
-    expect(block.remaining).toBe('remaining: reverse-binary-analysis/bytecode-and-firmware-unpacking.md, reverse-binary-analysis/cross-arch-dynamic-observation.md');
+    bindRole('ref-y1', 'reference', 'Y');
+    const solverFull = await prepare(service, 'solver-1', { messageID: 'sm1', placement: 'chat.message' });
+    expect(parseBody(solverFull).skill_references).toBeUndefined();
+    await nativeLoad(service, 'ref-y1', 'crypto-mathematics-analysis', 'sk-y');
+    await nativeLoad(service, 'engineer-1', 'crypto-mathematics-analysis', 'sk-eng');
+    await nativeLoad(service, 'critic-1', 'crypto-mathematics-analysis', 'sk-critic');
+    const quiet = await prepare(service, 'solver-1', { placement: 'tool.execute.after', callID: 'c0', visibleVersion: solverFull.version });
+    expect(quiet.text === undefined ? undefined : parseBody(quiet).skill_references).toBeUndefined();
 
-    await present(service, 'solver-1', res, 'sm1');
-    expect(presentedDetail(service, 'solver-1').skill_references).toMatchObject({
-      count: 1, targeted: true, files: ['reverse-binary-analysis/binary-format-and-static-analysis.md'], triggers: ['dispatch']
+    await nativeLoad(service, 'recon-2', 'misc-forensics-analysis', 'sk-peer');
+    const res = await prepare(service, 'solver-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: solverFull.version });
+    const block = parseBody(res).skill_references;
+    expect(block.files.map((f: any) => `${f.name}/${f.file}`)).toEqual(MISC_REFS.map(r => `misc-forensics-analysis/${r}.md`));
+    expect(block.preamble).toContain('SKILL.md');
+    expect(block.remaining).toBeUndefined();
+    await service.handle('solver-1', 'model.call', {
+      agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID: 'sm2',
+      contextDeliveries: [{ version: res.version, placement: 'tool.execute.after', callID: 'c1' }]
     });
-    expect((service as any).sessionSkillLoads.size).toBe(0);
-    expect(parseBody(await prepare(service, 'solver-2', { messageID: 's2m1', placement: 'chat.message' })).prior_skills).toBeUndefined();
+    expect(presentedDetail(service, 'solver-1').skill_references).toMatchObject({
+      count: 3, targeted: false, triggers: ['peer', 'peer', 'peer']
+    });
+    // The peer load never enters the receiving session's own load history.
+    expect((service as any).sessionSkillLoads.get('solver-1')).toBeUndefined();
   });
 });
 

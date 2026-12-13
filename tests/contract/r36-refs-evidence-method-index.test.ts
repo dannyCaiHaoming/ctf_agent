@@ -513,8 +513,14 @@ describe('r36 A3: bounded two-layer method_index', () => {
     const installed = await loadInstalledSkills(skillRoot);
     expect(formatMethodIndex(installed)).toEqual(installed.map(s => s.line));
     expect(bytes(formatMethodIndex(installed))).toBeLessThanOrEqual(METHOD_INDEX_MAX_BYTES);
+    const nonWebCategories: Record<string, string> = {
+      'reverse-binary-analysis': 'reverse',
+      'misc-forensics-analysis': 'misc',
+      'crypto-mathematics-analysis': 'crypto'
+    };
+    expect(installed.map(s => s.name).filter(n => n in nonWebCategories).sort()).toEqual(Object.keys(nonWebCategories).sort());
     for (const s of installed) {
-      expect(s.category).toBe(s.name.startsWith('web-') ? 'web' : s.name === 'reverse-binary-analysis' ? 'reverse' : 'general');
+      expect(s.category).toBe(s.name.startsWith('web-') ? 'web' : nonWebCategories[s.name] ?? 'general');
       expect(s.compactLine).toBe(formatCompactMethodIndexLine(s.category, s.name, s.description, s.references));
     }
   });

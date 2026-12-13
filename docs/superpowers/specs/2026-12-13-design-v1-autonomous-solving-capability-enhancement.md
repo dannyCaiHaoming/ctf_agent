@@ -1,6 +1,6 @@
 # 自主求解能力增強 V1：失敗歸因與跨題可複用能力設計
 
-狀態（2026-12-13）：Phase 1–3 離線實作已落地並通過無模型 L1/L2 驗收（98 檔／1,430 測）；MVP 3.4 四題定向 L3 真實求解驗收待用戶另行授權。
+狀態（2026-12-13）：Phase 1–3 離線實作與無模型驗收已提交 `993bf5b`；L3 四題定向實跑完成（0/4 解出），實證 CAP-1／CAP-2 機制生效，同時暴露上游單次呼叫極端延遲與 CAP-3 純提示自載未生效。
 
 本設計承接 [自主求解能力評估準備與首批逆向分析 Skill 設計](2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md) 與 [Linux 遷移遺留、回連可達性與求解能力缺口修復設計](2026-12-09-design-v1-linux-callback-and-capability-gap-fixes.md)，目標是在凍結五角色架構、固定求解模型（DeepSeek V4.1）且不以調大預算或單題硬編碼繞過問題的前提下，針對三臂閉環對照仍未解出的四道代表性題目（`MHGA`、`cutter`、`speed-web2`、`speed-web4`），完成證據驅動的失敗歸因（Phase 1）與可複用能力增強設計（Phase 2）。
 
@@ -310,5 +310,22 @@
 
 ### 4.3 未驗證邊界
 
-- 上述 L1／L2 驗證僅證明宿主型別／投影契約、路徑正規化安全邊界、插件位元組上限、參考檔格式與衛生、以及合成案例結構相容性，**不證明真實模型遵循或真實解題收益**。
-- **MVP 3.4（L3 四題定向真實求解驗收）**與**五道已解題基線回歸**均尚未執行，須待用戶另行給出明確授權（對象、環境、模型／provider 與 token 預算）後方可啟動。
+- L1／L2 驗證僅證明宿主型別／投影契約、路徑正規化安全邊界、插件位元組上限、參考檔格式與衛生、以及合成案例結構相容性。
+- 五道已解題基線回歸尚未執行（四題定向 L3 批次不含已解題），仍待另行授權。
+
+### 4.4 L3 四題定向真實求解驗收結果
+
+在用戶明確授權下，於 Linux x86_64 主機以 `HEAD=993bf5b`、OpenCode `1.19.3`、`volcano-plan/volcengine/deepseek-v4.1-flash`（Solver thinking 開啟、無角色覆寫）、`local-docker`、`--experience-db isolated`、2 路並發、單題 30 分鐘／3M observable tokens／`maxSteps=10000`／`maxToolJobs=10000`／closure 停用、0 retry，對四道未解題各執行 1 次（批次目錄 `eval-cap-enhance-v1-20261213-4web`，總牆鐘 60.8 分鐘，合計 332,195 observable tokens，遠低於 12M 授權上限；`post-fix-verify.py check` Manifest 驗證 **PASS**，全程零殘留容器）：
+
+| 題目 | Run ID 前綴 | 狀態 | 結果 | 耗時 | 呼叫 | Tokens | Jobs | HTTP | CAP-1 靜態回連參數（TCP／HTTP） | CAP-2 `ws.list`／`http.header` 拒絕 | CAP-3 `skill` 呼叫／送達 | 單次最長 `model.call()` 延遲 |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |
+| `MHGA` | `run_35e6d0c9` | `deadline_exceeded` | 未解 | 1804s | 43 | 95,448 | 19 | 4/4 | **1／1**（4 通道、2 事件） | **0／0** | 0／0 | 429.3s（7.2m） |
+| `cutter` | `run_8d7a1c16` | `deadline_exceeded` | 未解 | 1805s | 17 | 56,539 | 3 | 8/8 | 0／0 | **0／0** | 0／0 | **974.2s（16.2m）** |
+| `speed-web2` | `run_7f8c1128` | `completed` | 未解 | 1633s | 29 | 71,152 | 1 | 58/47 | 0／0 | **0／0** | 0／0 | 396.1s（6.6m） |
+| `speed-web4` | `run_e3b86d37` | `deadline_exceeded` | 未解 | 1805s | 32 | 109,056 | 2 | 41/41 | 0／0 | **0／0** | 0／0 | **826.1s（13.8m）** |
+
+**實測結論與待解缺口：**
+1. **CAP-1 機制實證生效**：`MHGA` 首次實際使用 `callback.create` 的 TCP `responses`（1 次）與 HTTP `http_response`（1 次），打破先前 27 run 內 0/11 通道使用靜態回應的盲區（唯因上游延遲與剩餘呼叫不足未完成全鏈，`staticServes=0`）。
+2. **CAP-2 機制實證生效**：四題 `workspace.list: workspace path` 拒絕與 `http.request: header` 拒絕雙雙歸零（前批 37 次／5 次）；無網路容器內 `curl`/`rg`/`sleep` 浪費清零，`cutter`/`speed-web2`/`speed-web4` 僅耗用 1–3 jobs。
+3. **外部干擾（上游單次模型呼叫極端延遲）**：四題均遭遇 Volcano Engine 上游單次 `model.call()` 延遲 3.3–16.2 分鐘（例如 `cutter` 僅 3 次呼叫即佔用 27.4/30 分鐘、`speed-web4` 單次 13.8 分鐘），導致 30 分鐘內實際僅完成 17–43 次模型呼叫（56K–109K tokens，不足 3M 預算的 4%），`cutter` 與 `speed-web4` 工作簿條目為 0、全組 `recovery-critic` 派單 0 次，尚無法藉本批樣本評斷 CAP-4／CAP-5 在充足回合下的真實解題收益。
+4. **CAP-3 殘餘缺口（純提示自載仍為 0）**：Coordinator 依 CAP-3 停止 `t=0` 盲猜後，4/4 run 的 `skill` 工具呼叫與 `skill_references` 送達均為 0，證實純靠提示詞無法可靠觸發 Solver 主動載入 Skill；後續須改以宿主結構化觸發或明確機制解決，而非繼續加長提示詞。

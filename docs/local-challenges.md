@@ -158,6 +158,8 @@
 | speed-web2 | 未解，250K（closure 1） | 未解，248K（closure 1，無 Critic） | 未解，342K |
 | speed-web4 | 未解，397K（closure 2） | 未解，313K（closure 1） | 未解，418K |
 
+**2026-12-13 自主求解能力增強 V1 定向 L3 驗收批次（4 題）。** 在 x86_64 Linux 主機、`HEAD=993bf5b`，對上述 4 道跨臂未解題（`MHGA`、`cutter`、`speed-web2`、`speed-web4`）各跑 1 次（`eval-cap-enhance-v1-20261213-4web`，2 路並發、`local-docker`、`--experience-db isolated`、`volcano-plan/volcengine/deepseek-v4.1-flash` thinking 開啟、單題 30 分／3M token／calls 與 jobs 實質無限制／closure 停用、0 retry）。結果 **0/4 解出**（`MHGA` 43 calls／95K、`cutter` 17 calls／57K、`speed-web2` 29 calls／71K、`speed-web4` 32 calls／109K；總牆鐘 60.8 分、合計 332K observable tokens、`post-fix-verify.py` Manifest PASS）。機制驗證顯示 CAP-1（`MHGA` 首次實際使用 `callback.create` 之 TCP `responses` 與 HTTP `http_response`）與 CAP-2（`workspace.list`／`http.request: header` 拒絕雙歸零）均已生效；但上游單次 `model.call()` 延遲達 3.3–16.2 分鐘導致 30 分鐘僅完成 17–43 次呼叫，且 `skill` 工具呼叫仍為 0/4，詳見 [自主求解能力增強 V1 設計 §4.4](superpowers/specs/2026-12-13-design-v1-autonomous-solving-capability-enhancement.md#44-l3-四題定向真實求解驗收結果)。
+
 2026-11-19 先在倉庫外 `candidate-baseline-20261119-config-check-2/` 為全部 7 題生成骨架並執行 `alibaba-batch-config.py --check`（profile 可載入 7／7、合成錯誤候選 rejected 7／7、TOML 自比 accepted 7／7）；同日另建 `candidate-baseline-20261119-p1/` 正式批次，在用戶授權下跑完 14 個 run。全部題目沿用 a1 的 `toml:metadata.flag` extract，含以 compose 環境變數配置的題目，無須變更 exact judge；骨架本身不構成授權。
 
 與[配對 gate correction](gates/workbook-paired-20261117/summary.json)逐 run 對帳一致：posthoc accepted 共 5 run（開啟 3／關閉 2），配對批次原 solved 為 0／12；基線全部 42 run 的原 solved 為 8，來自其他歷史批次。correction 的 accepted package 合計是 6，因關閉組一個 run 有 2 個 accepted 包，不能當成 6 個 accepted run；其餘 7 個配對 run 無 correction，維持 null。
