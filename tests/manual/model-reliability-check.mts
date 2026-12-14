@@ -10,6 +10,10 @@
 // upstream message text; no retry part event and no HTTP status code reach plugins or the SDK. `httpStatusCode` must then be
 // null (recorded under interfaceGaps); if a status code is ever observed it must equal 503.
 //
+// V6.1 design §3 adds an eighth case, `background_child_isolation`: a scripted mock (still loopback, zero real model calls) lets the
+// root dispatch a background domain-solver whose stream stalls; the host isolates the child and wakes the idle root through the
+// public SDK `promptAsync`. The case collects every provider request body and checks the audit and the woken root request.
+//
 // Usage: npx tsx tests/manual/model-reliability-check.mts [--json] [--case <name>[,<name>...]] [--keep]
 // OpenCode binary: OPENCODE_BIN, else ~/.opencode/bin/opencode, else `opencode` on PATH (version must be 1.19.3).
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -209,6 +213,135 @@ async function runCase(c: Case, binary: string, keep: boolean): Promise<CaseResu
   return { name: c.name, pass: failures.length === 0, failures, facts };
 }
 
+// ---- V6.1 case 8: background_child_isolation ----------------------------------------------------------------------------
+const BG_CASE = 'background_child_isolation';
+const BG_CHILD_MARKER = 'BGISO_CHILD_MARKER';
+const BG_LIMITS = { request: 20000, streamIdle: 1500, deadline: 40000 };
+interface ProviderRequest { at: number; who: 'root' | 'child'; step: string; body: string }
+
+/** Loopback OpenAI-compatible provider scripted by the request content: the root assigns, dispatches a background child and goes idle;
+ * the child stalls after one chunk; a root request that carries the background failure notice finishes the run. */
+async function startScriptedMock(requests: ProviderRequest[]) {
+  const sockets = new Set<Socket>();
+  let otherRequests = 0, seq = 0;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(Buffer.from(c)));
+    req.on('end', () => {
+      if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) { otherRequests++; res.writeHead(404).end(); return; }
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let body: { messages?: Array<{ role: string; content?: unknown; tool_calls?: Array<{ function?: { name?: string } }> }> } = {};
+      try { body = JSON.parse(raw); } catch { /* recorded as-is below */ }
+      const messages = body.messages ?? [];
+      const firstUser = JSON.stringify(messages.find(m => m.role === 'user')?.content ?? '');
+      const who: ProviderRequest['who'] = firstUser.includes(BG_CHILD_MARKER) ? 'child' : 'root';
+      const all = JSON.stringify(messages);
+      const called = (name: string) => messages.some(m => m.role === 'assistant' && m.tool_calls?.some(c => c.function?.name === name));
+      const id = `chatcmpl-bg-${++seq}`;
+      const base = { id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: MODEL };
+      const send = (v: object) => res.write(`data: ${JSON.stringify({ ...base, ...v })}\n\n`);
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      if (who === 'child') {
+        requests.push({ at: Date.now(), who, step: 'stall', body: raw });
+        send({ choices: [{ index: 0, delta: { role: 'assistant', content: 'working ' }, finish_reason: null }] });
+        return; // then silence, socket kept open until the engine aborts it
+      }
+      let step: string, delta: Record<string, unknown>;
+      if (all.includes('Background task failed')) { step = 'final'; delta = { role: 'assistant', content: 'Run finished after the background child was isolated.' }; }
+      else if (called('task')) { step = 'idle'; delta = { role: 'assistant', content: 'Waiting for the background child.' }; }
+      else if (called('ctf_challenge_assign')) {
+        step = 'task';
+        delta = { role: 'assistant', tool_calls: [{ index: 0, id: `call_${seq}_0`, type: 'function', function: { name: 'task', arguments: JSON.stringify({ description: 'background child',
+          subagent_type: 'domain-solver', prompt: `${BG_CHILD_MARKER} explore the offline fixture`, background: true }) } }] };
+      } else {
+        step = 'assign';
+        delta = { role: 'assistant', tool_calls: [{ index: 0, id: `call_${seq}_0`, type: 'function', function: { name: 'ctf_challenge_assign',
+          arguments: JSON.stringify({ role: 'domain-solver', challenge: 'offline' }) } }] };
+      }
+      requests.push({ at: Date.now(), who, step, body: raw });
+      send({ choices: [{ index: 0, delta, finish_reason: null }] });
+      send({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' in delta ? 'tool_calls' : 'stop' }] });
+      send({ choices: [], usage: USAGE });
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('scripted mock provider did not bind');
+  return {
+    port: address.port,
+    get otherRequests() { return otherRequests; },
+    get openSockets() { return sockets.size; },
+    async close() { for (const s of sockets) s.destroy(); await new Promise<void>(done => server.close(() => done())); }
+  };
+}
+
+async function runBackgroundIsolationCase(binary: string, keep: boolean): Promise<CaseResult> {
+  const failures: string[] = [];
+  const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
+  const dir = await mkdtemp(join(tmpdir(), `model-reliability-${BG_CASE}-`));
+  const requests: ProviderRequest[] = [];
+  const mock = await startScriptedMock(requests);
+  const facts: Record<string, unknown> = {};
+  try {
+    process.env.MODEL_RELIABILITY_MOCK_KEY = 'mock-provider-key-not-a-secret-0001';
+    await writeFile(join(dir, 'opencode.json'), JSON.stringify({ model: `mock/${MODEL}`, provider: { mock: { npm: '@ai-sdk/openai-compatible', name: 'Mock',
+      options: { apiKey: '{env:MODEL_RELIABILITY_MOCK_KEY}', baseURL: `http://127.0.0.1:${mock.port}/v1` }, models: { [MODEL]: { name: 'Mock model' } } } } }));
+    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'Offline fixture used only for the reliability check.' }] }));
+    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: `model-reliability-${BG_CASE}`, opencode: { configPath: 'opencode.json', binaryPath: binary },
+      challenges: 'challenges.json', reference: { enabled: false }, learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 },
+      budget: { wallClockMs: BG_LIMITS.deadline, maxSteps: 20, maxToolJobs: 1, maxObservableTokens: 200000,
+        modelRequestTimeoutMs: BG_LIMITS.request, modelStreamIdleTimeoutMs: BG_LIMITS.streamIdle, maxProviderRetries: 0 }, os: { platform: 'linux' } }));
+    const started = Date.now();
+    const result = await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', allowHostJobs: true, experienceDb: 'isolated',
+      deadlineMs: BG_LIMITS.deadline });
+    const elapsedMs = Date.now() - started;
+    const runDir = join(dir, 'runs', 'run');
+    const run = JSON.parse(await readFile(join(runDir, 'state', 'run.json'), 'utf8')) as Record<string, any>;
+    const audit = JSON.parse(await readFile(join(runDir, 'evidence', 'control-audit.json'), 'utf8')) as Array<{ seq: number; op: string; allow: boolean; sessionID: string; detail?: any }>;
+    for (let i = 0; i < 20 && mock.openSockets > 0; i++) await delay(100);
+    const residual = residualProcesses(join(runDir, 'opencode'));
+    const isolated = audit.filter(r => r.op === 'model.child_isolated');
+    const wakes = audit.filter(r => r.op === 'model.child_isolated.wake');
+    const ref: string | undefined = isolated[0]?.detail?.ref ?? undefined;
+    const results = audit.filter(r => r.op === 'task.result' && r.detail?.ref === ref);
+    const delivered = audit.filter(r => r.op === 'task.delivered' && r.detail?.ref === ref);
+    const ignored = audit.filter(r => r.op === 'task.completion.ignored');
+    const wakeAt = requests.findIndex(r => r.who === 'root' && r.step === 'final');
+    const woken = wakeAt >= 0 ? requests[wakeAt]!.body : '';
+    const factsMarker = ref ? new RegExp(`\\[CTF host result facts\\][^\\n]*${ref}`) : null;
+    Object.assign(facts, { status: result.status, stopReason: run.stopReason, elapsedMs, providerRequests: requests.length, steps: requests.map(r => `${r.who}:${r.step}`),
+      otherProviderRequests: mock.otherRequests, childIsolated: isolated.map(r => ({ mode: r.detail?.mode, reason: r.detail?.reason })), wakeOutcomes: wakes.map(r => r.detail?.outcome),
+      taskResults: results.length, taskDelivered: delivered.length, completionIgnored: ignored.length, childIsolatedStops: run.modelReliability?.childIsolatedStops,
+      openSockets: mock.openSockets, residualProcesses: residual.length });
+    check(result.status === 'completed', `status ${result.status} != completed`);
+    check(run.status === 'completed' && run.stopReason === 'completed', `run.json ${run.status}/${run.stopReason} != completed/completed`);
+    check(isolated.length === 1 && isolated[0]!.detail?.mode === 'background' && isolated[0]!.detail?.reason === 'child_model_stream_stalled',
+      `model.child_isolated ${JSON.stringify(isolated.map(r => r.detail))} != one background child_model_stream_stalled`);
+    check(typeof ref === 'string' && /^[a-f0-9-]{36}$/.test(ref), 'isolated execution ref missing');
+    check(wakes.length === 1, `model.child_isolated.wake count ${wakes.length} != 1`);
+    check(wakes[0]?.detail?.outcome === 'sent' && wakes[0]?.allow === true && wakes[0]?.detail?.ref === ref, `wake ${JSON.stringify(wakes[0]?.detail)} is not outcome sent for ${ref}`);
+    check(results.length === 1 && results[0]!.detail?.resultFacts?.reason === 'child_model_stream_stalled', `task.result for ${ref}: ${JSON.stringify(results.map(r => r.detail?.resultFacts?.reason))}`);
+    check(delivered.length === 1, `task.delivered for ${ref}: ${delivered.length} != 1`);
+    check(ignored.length === 0, `${ignored.length} task.completion.ignored record(s)`);
+    check(!!woken, 'no root request after the wake');
+    check(!!ref && woken.includes(`Background task failed: [ctf:${ref}]`) && woken.includes('Host isolated background child session (child_model_stream_stalled)'),
+      'woken root request lacks the synthetic notice');
+    check(!!factsMarker && factsMarker.test(woken.replaceAll('\\"', '"')), 'woken root request lacks [CTF host result facts] of the same ref');
+    check(wakes.length === 1 && delivered.length === 1 && wakes[0]!.seq < delivered[0]!.seq, 'task.delivered precedes the wake record');
+    check(mock.openSockets === 0, `${mock.openSockets} mock provider connection(s) still open`);
+    check(residual.length === 0, `${residual.length} process(es) left in the run directory`);
+  } catch (error) {
+    failures.push(`launch error: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    await mock.close();
+    if (!keep) await rm(dir, { recursive: true, force: true });
+    else facts.dir = dir;
+  }
+  return { name: BG_CASE, pass: failures.length === 0, failures, facts };
+}
+
 const argv = process.argv.slice(2);
 const json = argv.includes('--json');
 const keep = argv.includes('--keep');
@@ -224,6 +357,11 @@ if (version !== OPENCODE_RUNTIME_VERSION) {
 const results: CaseResult[] = [];
 for (const c of CASES.filter(c => !only || only.has(c.name))) {
   const r = await runCase(c, binary, keep);
+  results.push(r);
+  if (!json) console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.name} ${JSON.stringify(r.facts)}${r.failures.length ? `\n  - ${r.failures.join('\n  - ')}` : ''}`);
+}
+if (!only || only.has(BG_CASE)) {
+  const r = await runBackgroundIsolationCase(binary, keep);
   results.push(r);
   if (!json) console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.name} ${JSON.stringify(r.facts)}${r.failures.length ? `\n  - ${r.failures.join('\n  - ')}` : ''}`);
 }

@@ -10,7 +10,7 @@ mode: primary
 - 宿主注入去敏 `intake`（題目、目標、材料、`submission_snapshot`）與各題工作簿，不另派 intake。`method_index` 列已安裝 Skill 與 `[refs: ...]` 檔名。
 
 ## 分派
-- 子角色：`domain-solver`（探索、求解並打包候選）、`verifier`、`recovery-critic`。先 `ctf_challenge_assign`，成功後用原生 `task`；放棄用 `ctf_challenge_unassign`。宿主每題只允許一個活躍 domain-solver。
+- 子角色：`domain-solver`（探索、求解並打包候選）與 `verifier` 須先 `ctf_challenge_assign`，成功後用原生 `task`（放棄用 `ctf_challenge_unassign`）；`recovery-critic` 為唯讀角色，無須 `ctf_challenge_assign`，直接以原生 `task` 分派。宿主每題只允許一個活躍 domain-solver。
 - 長任務用背景，verifier 必須 `background=true`；完成通知會交回，不輪詢。停止用 `ctf_task_stop`，以實際終態為準，unknown 不改寫為成功。
 - 子會話因 `child_model_*`（模型超時／斷流隔離）中止時，先核對工作簿與已落盤工件／候選包 version，已有可用 version 就直接進入提交與驗證；否則同題最多重派一次，並寫明已完成部分與待答 questions。
 - 局部修錯用原 task_id 續接；採納 redirect 後一律新建 Solver 會話（宿主拒絕續接其前的 task_id），寫明原因與 questions 條目 id。

@@ -914,7 +914,7 @@ describe('V4 §2.5 launch(): both reliability checkpoints', () => {
     const isolate = vi.spyOn(ControlService.prototype, 'isolateChildReliabilityStop');
     const result = await launch(options({ deadlineMs: 1800, onStarted: async () => hangingChild(captured!) }));
     expect(result).toMatchObject({ status: 'deadline_exceeded' });
-    expect(isolate).toHaveBeenCalledWith('child-1', 'model_request_timeout');
+    expect(isolate).toHaveBeenCalledWith('child-1', 'model_request_timeout', expect.any(AbortSignal));
     const run = await json('state/run.json');
     expect(run).toMatchObject({ stopReason: 'deadline', modelReliability: { childIsolatedStops: 1, finalFailureCategory: 'overall_deadline',
       config: { modelRequestTimeoutMs: 300, maxChildReliabilityStops: 2 } } });
@@ -944,7 +944,319 @@ describe('V4 §2.5 launch(): both reliability checkpoints', () => {
     expect(result).toMatchObject({ status: 'failed' });
     expect(check).toHaveBeenCalledTimes(3);
     for (const [, , opts] of check.mock.calls) expect(opts).toEqual({ rootSessionId: 'root' });
-    expect(isolate).toHaveBeenCalledWith('child-9', 'model_stream_stalled');
+    expect(isolate).toHaveBeenCalledWith('child-9', 'model_stream_stalled', expect.any(AbortSignal));
     expect(await json('state/run.json')).toMatchObject({ stopReason: 'provider_error' });
+  });
+});
+
+// V6.1 design §1 (V6.1-1): an isolated background child wakes its idle parent through the public SDK `promptAsync`.
+describe('V6.1 §1 background isolation wake', () => {
+  const services: ControlService[] = [];
+  afterEach(async () => { for (const s of services.splice(0)) await s.stopAll('test end'); });
+  const deferred = <T = unknown>() => { let resolve!: (v: T) => void, reject!: (e: unknown) => void; const promise = new Promise<T>((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+  type Prompt = (input: { sessionID: string; agent: string; parts: Array<{ type: string; synthetic: boolean; text: string }> }, opts: { throwOnError: boolean; signal: AbortSignal }) => Promise<unknown>;
+  const fixture = async (options: { promptAsync?: Prompt | null; ackMs?: number; wakeTimeoutMs?: number } = {}) => {
+    const materialsDir = join(dir, 'X', 'materials'); mkdirSync(materialsDir, { recursive: true });
+    const store = new ExperienceStore(join(dir, `experience-${Math.random().toString(36).slice(2)}.sqlite`), []);
+    const agents = new Map<string, string>();
+    let c!: ControlService;
+    const promptAsync = options.promptAsync === null ? undefined : vi.fn(options.promptAsync ?? (async () => ({ data: undefined })));
+    const client = { session: {
+      get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: 'root', agent: agents.get(sessionID) } }),
+      messages: async ({ sessionID }: { sessionID: string }): Promise<{ data: unknown[] }> => ({ data: sessionID === 'root' ? [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: c.audit
+        .filter(r => r.op === 'dispatch.register').map(r => { const callID = (r.detail as { callID: string }).callID; return { type: 'tool', tool: 'task', callID, state: { metadata: { sessionId: callID.slice(9) } } }; }) }] : [] }),
+      children: async () => ({ data: [] }),
+      abort: vi.fn(async (_input: { sessionID: string }) => ({ data: true })),
+      ...(promptAsync ? { promptAsync } : {})
+    } };
+    c = new ControlService({ client: client as never, runId: 'wake', experienceStore: store, budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 2,
+      modelRequestTimeoutMs: 1000 }, expiresAt: Date.now() + 60_000, workdir: join(dir, 'opencode'), skillRoot: join(dir, 'skills'),
+      challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir }],
+      ...(options.ackMs ? { isolationNoticeAckMs: options.ackMs } : {}), ...(options.wakeTimeoutMs ? { isolationWakeTimeoutMs: options.wakeTimeoutMs } : {}) } as never);
+    services.push(c);
+    c.bindRoot('root');
+    let n = 0;
+    const exec = (sid: string, tool: string, args: object) => c.handle(sid, 'tool.execute', { tool, args, callID: `x${++n}`, messageID: `m${n}` }) as Promise<any>;
+    const bind = async (sid: string, background: boolean) => {
+      agents.set(sid, 'domain-solver');
+      await exec('root', 'challenge.assign', { role: 'domain-solver', challenge: 'X' });
+      await c.handle('root', 'tool.before', { tool: 'task', callID: `dispatch-${sid}`, args: { subagent_type: 'domain-solver', background } });
+      await c.handle(sid, 'chat.message', { agent: 'domain-solver', messageID: `u-${sid}` });
+      await c.handle(sid, 'model.call', { agent: 'domain-solver', messageID: `u-${sid}` });
+    };
+    const execution = (sid: string) => c.executionSnapshot().find(e => e.childID === sid)!;
+    const live = (sid: string) => (c as unknown as { executions: Map<string, { childID?: string; isolationNotice?: string }> }).executions;
+    const isolate = (sid: string, signal?: AbortSignal) => {
+      const hit = c.checkModelReliabilityDetailed({}, Date.now() + 1500, { rootSessionId: 'root' });
+      expect(hit).toMatchObject({ action: 'isolate_child', sessionID: sid, reason: 'model_request_timeout' });
+      return c.isolateChildReliabilityStop(hit!.sessionID, hit!.reason, signal);
+    };
+    const wakes = () => c.audit.filter(r => r.op === 'model.child_isolated.wake');
+    const notice = (sid: string, ref: string, messageID: string, synthetic = true) => c.handle('root', 'chat.message', { agent: 'coordinator', messageID, parts: [{ type: 'text', synthetic,
+      text: `<task id="${sid}" state="error">\n<summary>Background task failed: [ctf:${ref}]</summary>` }] }) as Promise<any>;
+    return { c, client, promptAsync, bind, execution, live, isolate, wakes, notice };
+  };
+  const expectedText = (sid: string, ref: string) => `<task id="${sid}" state="error">\n<summary>Background task failed: [ctf:${ref}]</summary>\n`
+    + '<result>Host isolated background child session (child_model_request_timeout). Check workbook, publications and remaining budget before deciding next step.</result>\n</task>';
+
+  it('validates the two optional timing options as safe positive integers', () => {
+    const base = { client: { session: {} } as never, budget: { maxModelCalls: 1, maxObservableTokens: 1 }, expiresAt: Date.now() + 1000, workdir: '/nonexistent', skillRoot: '/nonexistent' };
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1, '5' as never]) {
+      expect(() => new ControlService({ ...base, isolationNoticeAckMs: bad })).toThrow('invalid isolationNoticeAckMs');
+      expect(() => new ControlService({ ...base, isolationWakeTimeoutMs: bad })).toThrow('invalid isolationWakeTimeoutMs');
+    }
+    expect(() => new ControlService({ ...base, isolationNoticeAckMs: 1, isolationWakeTimeoutMs: 1 })).not.toThrow();
+  });
+
+  it('pending -> sent -> delivered -> consumed: bounded keep-alive in every stage, the unconsumed queued notice is released after the ack window', async () => {
+    const gate = deferred();
+    const f = await fixture({ promptAsync: () => gate.promise, ackMs: 1000 });
+    await f.bind('bg', true);
+    const running = f.isolate('bg');
+    await vi.waitFor(() => expect(f.promptAsync).toHaveBeenCalledTimes(1));
+    const e = f.execution('bg');
+    expect(e).toMatchObject({ mode: 'background', state: 'cancelled', delivered: true, delivery: 'stop_reply', isolationNotice: 'pending' });
+    // pending has no time bound of its own (the two SDK races bound it).
+    expect(f.c.hasOutstandingWork({}, Date.now() + 3_600_000)).toBe(true);
+    const [input, opts] = f.promptAsync!.mock.calls[0]!;
+    expect(input).toEqual({ sessionID: 'root', agent: 'coordinator', parts: [{ type: 'text', synthetic: true, text: expectedText('bg', e.ref) }] });
+    expect(opts).toMatchObject({ throwOnError: true }); expect(opts.signal).toBeInstanceOf(AbortSignal);
+    gate.resolve({ data: undefined });
+    await expect(running).resolves.toMatchObject({ state: 'stopped' });
+    const sent = f.execution('bg');
+    expect(sent.isolationNotice).toBe('sent');
+    expect(sent.isolationNoticeSentAt).toBeTypeOf('number');
+    expect(f.c.hasOutstandingWork({}, sent.isolationNoticeSentAt! + 999)).toBe(true);
+    expect(f.c.hasOutstandingWork({}, sent.isolationNoticeSentAt! + 1000)).toBe(false);
+    expect(f.wakes()).toMatchObject([{ sessionID: 'bg', allow: true, detail: { ref: e.ref, role: 'domain-solver', challenge: 'X', reason: 'child_model_request_timeout', outcome: 'sent' } }]);
+    expect(f.wakes()[0]!.reason).toBeUndefined();
+    // OpenCode runs the synthetic wake through chat.message: the stop facts are delivered once and queued.
+    expect(await f.notice('bg', e.ref, 'wake-1')).toMatchObject({ completionDisplays: [{ ref: e.ref, reason: 'child_model_request_timeout' }] });
+    const queued = f.execution('bg');
+    expect(queued).toMatchObject({ isolationNotice: 'delivered', delivery: 'queued', noticeMessageID: 'wake-1' });
+    expect(f.c.hasOutstandingWork({}, queued.isolationNoticeQueuedAt! + 999)).toBe(true);
+    // Negative: a queued isolation notice that is never consumed stops keeping the run alive after the ack window.
+    expect(f.c.hasOutstandingWork({}, queued.isolationNoticeQueuedAt! + 1000)).toBe(false);
+    expect(f.c.hasOutstandingWork({}, Date.now() + 3_600_000)).toBe(false);
+    await f.c.handle('root', 'model.call', { agent: 'coordinator', messageID: 'wake-1', requestMessageIDs: ['wake-1'] });
+    expect(f.execution('bg').delivery).toBe('consumed');
+    expect(f.c.audit.filter(r => r.op === 'task.delivered')).toMatchObject([{ detail: { ref: e.ref, messageID: 'wake-1' } }]);
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+    await expect(f.notice('bg', e.ref, 'wake-2')).rejects.toThrow('duplicate completion');
+    expect(f.wakes()).toHaveLength(1);
+    expect(f.c.stopReason).toBeUndefined();
+  });
+
+  it('a non-isolated queued background completion keeps its unbounded keep-alive (unchanged condition)', async () => {
+    const f = await fixture();
+    await f.bind('plain', true);
+    const ref = f.execution('plain').ref;
+    await f.c.handle('root', 'chat.message', { agent: 'coordinator', messageID: 'done-1', parts: [{ type: 'text', synthetic: true,
+      text: `<task id="plain" state="completed">\n<summary>Background task completed: [ctf:${ref}]</summary>` }] });
+    expect(f.execution('plain')).toMatchObject({ delivery: 'queued' });
+    expect(f.execution('plain').isolationNotice).toBeUndefined();
+    expect(f.c.hasOutstandingWork({}, Date.now() + 3_600_000)).toBe(true);
+  });
+
+  it('a native notice that arrives during the child abort wins: one already_delivered record, zero promptAsync calls', async () => {
+    const f = await fixture();
+    await f.bind('bg', true);
+    const abortGate = deferred<{ data: boolean }>();
+    f.client.session.abort.mockImplementationOnce(() => abortGate.promise);
+    const running = f.isolate('bg');
+    await vi.waitFor(() => expect(f.client.session.abort).toHaveBeenCalledTimes(1));
+    const ref = f.execution('bg').ref;
+    expect(f.execution('bg').isolationNotice).toBe('pending');
+    await f.notice('bg', ref, 'native-1');
+    expect(f.execution('bg')).toMatchObject({ isolationNotice: 'delivered', delivery: 'queued', noticeMessageID: 'native-1' });
+    abortGate.resolve({ data: true });
+    await running;
+    expect(f.promptAsync).not.toHaveBeenCalled();
+    expect(f.wakes()).toMatchObject([{ allow: true, detail: { ref, outcome: 'already_delivered', reason: 'child_model_request_timeout' } }]);
+    expect(f.execution('bg').isolationNotice).toBe('delivered');
+    await expect(f.notice('bg', ref, 'native-2')).rejects.toThrow('duplicate completion');
+    expect(f.wakes()).toHaveLength(1);
+  });
+
+  it('a chat.message that lands while promptAsync is in flight is never downgraded from delivered', async () => {
+    let f!: Awaited<ReturnType<typeof fixture>>;
+    f = await fixture({ promptAsync: async input => { await f.c.handle(input.sessionID, 'chat.message', { agent: input.agent, messageID: 'wake-inflight', parts: input.parts }); return { data: undefined }; } });
+    await f.bind('bg', true);
+    await f.isolate('bg');
+    const e = f.execution('bg');
+    expect(f.promptAsync).toHaveBeenCalledTimes(1);
+    expect(e).toMatchObject({ isolationNotice: 'delivered', delivery: 'queued', noticeMessageID: 'wake-inflight' });
+    expect(e.isolationNoticeSentAt).toBeUndefined();
+    expect(f.wakes()).toMatchObject([{ allow: true, detail: { outcome: 'sent' } }]);
+    expect(f.c.audit.filter(r => r.op === 'task.result' && (r.detail as { ref: string }).ref === e.ref)).toHaveLength(1);
+  });
+
+  it('a promptAsync that never settles (ignoring its signal) is cut by the independent race: failed, and a late notice still hands back exactly once', async () => {
+    const f = await fixture({ promptAsync: () => new Promise(() => undefined), wakeTimeoutMs: 60 });
+    await f.bind('bg', true);
+    const started = Date.now();
+    await expect(f.isolate('bg')).resolves.toMatchObject({ state: 'stopped' });
+    expect(Date.now() - started).toBeLessThan(2000);
+    const e = f.execution('bg');
+    expect(e.isolationNotice).toBe('failed');
+    expect(f.wakes()).toMatchObject([{ allow: false, reason: 'wake failed', detail: { ref: e.ref, outcome: 'failed', reason: 'child_model_request_timeout' } }]);
+    expect(Object.keys(f.wakes()[0]!.detail as object).sort()).toEqual(['challenge', 'outcome', 'reason', 'ref', 'role']);
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.stopReason).toBeUndefined();
+    expect(await f.notice('bg', e.ref, 'late-1')).toMatchObject({ completionDisplays: [{ ref: e.ref }] });
+    expect(f.execution('bg')).toMatchObject({ isolationNotice: 'delivered', delivery: 'queued', noticeMessageID: 'late-1' });
+    expect(f.c.hasOutstandingWork({})).toBe(true);
+    await expect(f.notice('bg', e.ref, 'late-2')).rejects.toThrow('duplicate completion');
+    expect(f.c.audit.filter(r => r.op === 'task.result' && (r.detail as { ref: string }).ref === e.ref)).toHaveLength(1);
+    expect(f.wakes()).toHaveLength(1);
+  });
+
+  it('a rejecting promptAsync is a failed wake, never an uncaught error or a run stop', async () => {
+    const f = await fixture({ promptAsync: async () => { throw new Error(`sdk exploded ${SECRET}`); } });
+    await f.bind('bg', true);
+    await expect(f.isolate('bg')).resolves.toMatchObject({ state: 'stopped' });
+    expect(f.execution('bg').isolationNotice).toBe('failed');
+    expect(f.wakes()).toMatchObject([{ allow: false, reason: 'wake failed', detail: { outcome: 'failed' } }]);
+    expect(JSON.stringify(f.c.audit)).not.toContain(SECRET);
+    expect(f.c.stopReason).toBeUndefined();
+  });
+
+  it('caller abort ends the wake at once as skipped; a pre-aborted signal never calls promptAsync', async () => {
+    const f = await fixture({ promptAsync: () => new Promise(() => undefined), wakeTimeoutMs: 60_000 });
+    await f.bind('bg', true);
+    const cancel = new AbortController();
+    const started = Date.now();
+    const running = f.isolate('bg', cancel.signal);
+    await vi.waitFor(() => expect(f.promptAsync).toHaveBeenCalledTimes(1));
+    expect(f.promptAsync!.mock.calls[0]![1].signal.aborted).toBe(false);
+    cancel.abort();
+    await running;
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(f.promptAsync!.mock.calls[0]![1].signal.aborted).toBe(true);
+    expect(f.execution('bg').isolationNotice).toBe('failed');
+    expect(f.wakes()).toMatchObject([{ allow: true, detail: { outcome: 'skipped' } }]);
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+
+    const g = await fixture();
+    await g.bind('bg2', true);
+    await g.isolate('bg2', AbortSignal.abort());
+    expect(g.promptAsync).not.toHaveBeenCalled();
+    expect(g.wakes()).toMatchObject([{ allow: true, detail: { outcome: 'skipped' } }]);
+    expect(g.execution('bg2').isolationNotice).toBe('failed');
+  });
+
+  it('without session.promptAsync the wake is recorded unavailable (allow:false) and the run is not held', async () => {
+    const f = await fixture({ promptAsync: null });
+    await f.bind('bg', true);
+    await f.isolate('bg');
+    expect(f.execution('bg').isolationNotice).toBe('failed');
+    expect(f.wakes()).toMatchObject([{ allow: false, reason: 'wake unavailable', detail: { outcome: 'unavailable', reason: 'child_model_request_timeout' } }]);
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+  });
+
+  it('sync mode never sets a notice state nor sends a wake', async () => {
+    const f = await fixture();
+    await f.bind('sy', false);
+    await f.isolate('sy');
+    expect(f.execution('sy')).toMatchObject({ mode: 'sync', state: 'cancelled' });
+    expect(f.execution('sy').isolationNotice).toBeUndefined();
+    expect(f.promptAsync).not.toHaveBeenCalled();
+    expect(f.wakes()).toHaveLength(0);
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+  });
+
+  it('the progress ledger projects model.child_isolated.wake through a fixed vocabulary, also for allow:false, and never echoes error text', async () => {
+    const ledger = new ProgressLedger({ directory: dir, runId: 'run', redactions: [] });
+    await ledger.initialize();
+    ledger.append({ seq: 1, t: 1, at: Date.now(), sessionID: 'child', allow: true, op: 'model.child_isolated.wake', detail: { ref: 'r1', role: 'domain-solver', challenge: 'X',
+      reason: 'child_model_stream_stalled', outcome: 'sent', error: `boom ${SECRET}`, text: SECRET } });
+    ledger.append({ seq: 2, t: 2, at: Date.now(), sessionID: 'child', allow: false, reason: `wake failed ${SECRET}`, op: 'model.child_isolated.wake', detail: { ref: 'r1', role: 'domain-solver',
+      challenge: 'X', reason: 'child_model_stream_stalled', outcome: 'failed', error: SECRET } });
+    ledger.append({ seq: 3, t: 3, at: Date.now(), sessionID: 'child', allow: false, reason: 'wake unavailable', op: 'model.child_isolated.wake', detail: { reason: `forged ${SECRET}`, outcome: `forged ${SECRET}` } });
+    await ledger.finalize({ status: 'completed', model: 'mock/mock-model', budget: { maxModelCalls: 1, maxObservableTokens: 1 }, usage: { availability: 'unavailable', observableTokens: 0, lowerBound: true } });
+    const lines = (await readFile(join(dir, 'progress.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line)).filter(e => e.op === 'model.child_isolated.wake');
+    expect(lines[0]).toMatchObject({ kind: 'model', status: 'observed', summary: 'child isolation wake: sent',
+      facts: { ref: 'r1', role: 'domain-solver', challenge: 'X', reason: 'child_model_stream_stalled', outcome: 'sent' } });
+    expect(Object.keys(lines[0].facts).sort()).toEqual(['challenge', 'outcome', 'reason', 'ref', 'role']);
+    expect(lines[1]).toMatchObject({ kind: 'model', status: 'denied', summary: 'child isolation wake: failed', facts: { outcome: 'failed' } });
+    expect(Object.keys(lines[1].facts).sort()).toEqual(['challenge', 'outcome', 'reason', 'ref', 'role']);
+    expect(lines[2]).toMatchObject({ kind: 'model', status: 'denied', summary: 'child isolation wake: observed' });
+    expect(lines[2].facts ?? {}).toEqual({});
+    expect(await readFile(join(dir, 'progress.jsonl'), 'utf8') + await readFile(join(dir, 'progress.md'), 'utf8')).not.toContain(SECRET);
+  });
+});
+
+// V6.1 design §1.2 item 3: the launcher main loop with an idle root and an isolated background child.
+describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root instead of ending the run', () => {
+  let rootState = 'idle';
+  let captured: ControlService | undefined;
+  const wakeCalls: Array<{ sessionID: string; agent: string; parts: Array<{ type: string; synthetic?: boolean; text: string }> }> = [];
+  const client = () => ({ app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
+    create: async () => ({ data: { id: 'root' } }),
+    promptAsync: vi.fn(async (input: { sessionID: string; agent: string; parts: Array<{ type: string; synthetic?: boolean; text: string }> }) => {
+      if (input.parts[0]?.synthetic !== true) return {};
+      wakeCalls.push(input);
+      // Stand-in for OpenCode: the wake prompt runs through chat.message, then the next root request (model.call) consumes it.
+      setTimeout(() => void (async () => {
+        rootState = 'busy';
+        await captured!.handle('root', 'chat.message', { agent: input.agent, messageID: 'wake-msg', parts: input.parts });
+        await new Promise(r => setTimeout(r, 300));
+        await captured!.handle('root', 'model.call', { agent: input.agent, messageID: 'wake-msg', requestMessageIDs: ['wake-msg'] });
+        rootState = 'idle';
+      })(), 50);
+      return {};
+    }),
+    get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, title: sessionID } }),
+    children: async () => ({ data: [] }),
+    messages: async () => ({ data: [{ info: { id: 'u1', sessionID: 'root', role: 'user', time: { created: 1 } }, parts: [] },
+      { info: { id: 'a1', sessionID: 'root', role: 'assistant', parentID: 'u1', agent: 'coordinator', finish: 'stop', tokens: { input: 0, output: 0, reasoning: 0 }, time: { created: 2, completed: 3 } },
+        parts: [{ type: 'text', text: 'waiting for the background child' }] }] }),
+    status: async () => ({ data: { root: { type: rootState } } }),
+    abort: vi.fn(async () => ({ data: true }))
+  } });
+  beforeEach(() => { rootState = 'idle'; captured = undefined; wakeCalls.length = 0; });
+
+  it('isolation of a running background child: synthetic wake to the root, delivered and consumed before root_idle; completed, not cut short', async () => {
+    await writeFile(join(dir, 'oc.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } } }));
+    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'fixture' }] }));
+    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', opencode: { configPath: 'oc.json' }, challenges: 'challenges.json', reference: { enabled: false },
+      learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 }, budget: { ...baseBudget }, os: { platform: 'linux' } }));
+    fake.start.mockImplementation(async () => ({ client: client(), close: vi.fn(async () => undefined), version: 'fake-sdk-1' }));
+    const bindRoot = ControlService.prototype.bindRoot;
+    vi.spyOn(ControlService.prototype, 'bindRoot').mockImplementation(function (this: ControlService, id: string) { captured = this; return bindRoot.call(this, id); });
+    const ref = crypto.randomUUID();
+    let hit: unknown;
+    vi.spyOn(ControlService.prototype, 'checkModelReliabilityDetailed').mockImplementation(() => { const h = hit; hit = undefined; return h as never; });
+    const isolate = vi.spyOn(ControlService.prototype, 'isolateChildReliabilityStop');
+    const onStarted = async () => {
+      const control = captured!;
+      control.bindings.set('child-bg', { sessionID: 'child-bg', role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60_000, state: 'active', boundAt: Date.now(), challengeId: 'offline' } as never);
+      (control as unknown as { executions: Map<string, unknown> }).executions.set(ref, { mode: 'background', source: { status: 'unknown', userMessageID: null, observedAt: null, reason: 'pending' },
+        resultFacts: null, ref, run: 'run', parent: 'root', callID: 'call-bg', role: 'domain-solver', challengeId: 'offline', childID: 'child-bg', state: 'running', delivered: false });
+      // The root is idle while the background child runs; the child then fails its model request and is isolated.
+      setTimeout(() => { hit = { action: 'isolate_child', reason: 'model_stream_stalled', sessionID: 'child-bg', admitNo: 7 }; }, 700);
+    };
+    const result = await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', experienceDb: 'isolated', deadlineMs: 15_000, onStarted });
+    expect(result).toMatchObject({ status: 'completed' });
+    expect(isolate).toHaveBeenCalledWith('child-bg', 'model_stream_stalled', expect.any(AbortSignal));
+    expect(wakeCalls).toHaveLength(1);
+    expect(wakeCalls[0]).toEqual({ sessionID: 'root', agent: 'coordinator', parts: [{ type: 'text', synthetic: true, text: `<task id="child-bg" state="error">\n<summary>Background task failed: [ctf:${ref}]</summary>\n`
+      + '<result>Host isolated background child session (child_model_stream_stalled). Check workbook, publications and remaining budget before deciding next step.</result>\n</task>' }] });
+    const run = JSON.parse(await readFile(join(dir, 'runs/run/state/run.json'), 'utf8'));
+    expect(run).toMatchObject({ status: 'completed', stopReason: 'completed' });
+    const progress = (await readFile(join(dir, 'runs/run/progress.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+    const wake = progress.filter(e => e.op === 'model.child_isolated.wake');
+    expect(wake).toMatchObject([{ kind: 'model', summary: 'child isolation wake: sent', facts: { ref, outcome: 'sent', reason: 'child_model_stream_stalled' } }]);
+    const delivered = progress.find(e => e.op === 'task.delivered');
+    expect(delivered).toBeTruthy();
+    const isolated = progress.find(e => e.op === 'model.child_isolated');
+    const stop = progress.find(e => e.op === 'stop_marked');
+    expect(isolated.seq).toBeLessThan(wake[0].seq);
+    expect(wake[0].seq).toBeLessThan(delivered.seq);
+    expect(delivered.seq).toBeLessThan(stop.seq);
+    // The run did not end at the isolation: root_idle comes only after the wake was consumed.
+    const timeline = run.timeline as Array<{ event: string; t: number }>;
+    expect(timeline.map(e => e.event)).toContain('child_reliability_isolated');
+    expect(timeline.find(e => e.event === 'root_idle')!.t).toBeGreaterThan(timeline.find(e => e.event === 'child_reliability_isolated')!.t + 300);
   });
 });

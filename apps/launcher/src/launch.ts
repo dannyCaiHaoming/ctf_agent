@@ -539,13 +539,16 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   };
   // V4 §2.5: one reliability decision for both checkpoints. Child failures within the allowance are isolated (child stopped, run
   // continues) and checking goes on; only a root failure, a failure beyond the allowance or an earlier lock returns a run stop reason.
+  // V6.1 §1.2: set when a poll isolated a child, so the main loop restarts its root-idle count from scratch.
+  let isolatedChild = false;
   const pollReliability = async (statuses: Parameters<typeof control.checkModelReliabilityDetailed>[0], now = Date.now()): Promise<string | undefined> => {
     while (true) {
       const hit = control.checkModelReliabilityDetailed(statuses, now, rootId ? { rootSessionId: rootId } : {});
       if (!hit) return undefined;
       if (hit.action === 'stop_run') return hit.reason;
       mark('child_reliability_isolated', { sessionID: hit.sessionID, reason: hit.reason, admitNo: hit.admitNo });
-      await control.isolateChildReliabilityStop(hit.sessionID, hit.reason);
+      isolatedChild = true;
+      await control.isolateChildReliabilityStop(hit.sessionID, hit.reason, signal);
     }
   };
   try {
@@ -575,7 +578,10 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
       if (!reason) {
         statuses = (await client.session.status({}, { throwOnError: true, signal })).data;
         if (!statuses) throw new Error('session status unavailable');
+        isolatedChild = false;
         reason = runStopReason() ?? await pollReliability(statuses);
+        // An idle count from before the isolation must not settle the run one round later (V6.1 §1.2 item 3).
+        if (isolatedChild) { idleSeen = 0; idleSource = ''; }
       }
       if (reason) { await stopFor(reason); break; }
       const current = statuses![rootId];

@@ -64,6 +64,8 @@ const MODEL_OUTCOMES = new Set(['completed', 'request_timeout', 'stream_stalled'
 const MODEL_TIMEOUT_SOURCES = new Set(['none', 'overall_deadline', 'request_timeout', 'stream_idle_timeout', 'provider_retry_limit']);
 // V4 §2.5 model.child_isolated facts: local stop reasons and stop-result states; anything else is dropped.
 const CHILD_ISOLATION_REASONS = new Set(['child_model_request_timeout', 'child_model_stream_stalled', 'child_provider_error']);
+// V6.1 §1.2 model.child_isolated.wake outcomes; dynamic error text is never echoed.
+const CHILD_ISOLATION_WAKE_OUTCOMES = new Set(['sent', 'already_delivered', 'unavailable', 'failed', 'skipped']);
 const CHILD_STOP_STATES = new Set(['stopped', 'unknown', 'completed', 'failed']);
 const MODEL_ERROR_CLASSES = new Set(['auth', 'rate_limit', 'server_error', 'client_error', 'context_overflow', 'content_filter', 'output_length', 'network_or_timeout', 'aborted', 'unknown']);
 const VERIFICATION_JUDGMENTS = new Set(['verified', 'rejected', 'inconclusive']);
@@ -169,7 +171,7 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
 
 function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'progress.note') return role === 'recovery-critic' ? 'critic' : 'decision';
-  if (op === 'model.call' || op === 'model.settled' || op === 'model.retry' || op === 'model.child_isolated') return 'model';
+  if (op === 'model.call' || op === 'model.settled' || op === 'model.retry' || op === 'model.child_isolated' || op === 'model.child_isolated.wake') return 'model';
   if (op.startsWith('tool.') || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
   if (/^budget/.test(op) || op === 'solver.closure') return 'budget';
@@ -259,6 +261,12 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       if (detail.resources === 'settled' || detail.resources === 'unknown') facts.resources = detail.resources;
       return facts;
     }
+    case 'model.child_isolated.wake': {
+      const facts = pick(detail, ['ref', 'role', 'challenge'], redactions);
+      if (typeof detail.reason === 'string' && CHILD_ISOLATION_REASONS.has(detail.reason)) facts.reason = detail.reason;
+      if (typeof detail.outcome === 'string' && CHILD_ISOLATION_WAKE_OUTCOMES.has(detail.outcome)) facts.outcome = detail.outcome;
+      return facts;
+    }
     case 'tool.registered': {
       const safeArgs = object(detail.safeArgs);
       return { callID: safeString(detail.callID, redactions), tool: safeString(detail.tool, redactions), challengeId: safeString(detail.challengeId, redactions),
@@ -310,6 +318,8 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
 }
 
 function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redactions: readonly string[]): string {
+  // Fixed vocabulary also for allow:false (unavailable / failed): the audit reason is never echoed here.
+  if (record.op === 'model.child_isolated.wake') return `child isolation wake: ${String(facts.outcome ?? 'observed')}`;
   if (!record.allow) return shortText(`${record.op} denied: ${record.reason ?? 'unknown'}`, redactions, 300);
   const tool = typeof facts.tool === 'string' ? facts.tool : undefined;
   if (record.op === 'model.call') return `model call admitted${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''}`;

@@ -12,7 +12,7 @@ import { ControlService } from '../../apps/launcher/src/control-service.js';
 const services: ControlService[] = [];
 afterAll(async () => { await Promise.all(services.map(s => s.stopAll('test end'))); });
 
-async function fixture(expiresAt = Date.now() + 60000, target?: string) {
+async function fixture(expiresAt = Date.now() + 60000, target?: string, disabledRoles?: string[]) {
   const root = await mkdtemp(join(tmpdir(), 'c-denial-detail-'));
   const materialsDir = join(root, 'X/materials'); await mkdir(materialsDir, { recursive: true });
   const workdir = join(root, 'opencode'); await mkdir(workdir, { recursive: true });
@@ -24,7 +24,7 @@ async function fixture(expiresAt = Date.now() + 60000, target?: string) {
     messages: async () => ({ data: [] }),
   } };
   const service = new ControlService({ runId: 'c-denial', client: client as never, budget: { maxModelCalls: 100, maxObservableTokens: 100000 },
-    expiresAt, workdir, skillRoot,
+    expiresAt, workdir, skillRoot, ...(disabledRoles ? { disabledRoles: disabledRoles as never } : {}),
     challenges: [{ id: 'X', title: null, target: target ? { protocol: 'http' as const, url: target, host: '127.0.0.1', port: Number(new URL(target).port) } : null, reachability: null, materials: [], materialsDir }] });
   services.push(service); service.bindRoot('root');
   let n = 0;
@@ -132,5 +132,41 @@ describe('C design section 3.2 item 4: binding lapsed at the run deadline is exp
       expect(record.reason).toBe('denied: binding lapsed');
       expect((record.detail as { error?: string }).error).toBe(`expiresAt=${expiresAt} now=${expiresAt}`);
     } finally { vi.useRealTimers(); }
+  });
+});
+
+describe('V6.1 §2: recovery-critic is dispatched by native task, never through challenge.assign', () => {
+  const CRITIC_HINT = 'recovery-critic is read-only and does not use challenge.assign; dispatch it directly via native task';
+  const call = (service: ControlService, op: string, tool: string, args: object, callID: string) => service.handle('root', op, { tool, args, callID });
+  it.each([
+    ['tool.before', 'ctf_challenge_assign'], ['tool.before', 'ctf_challenge_unassign'],
+    ['tool.execute', 'challenge.assign'], ['tool.execute', 'challenge.unassign'],
+  ])('%s %s: fixed hint for the model, unchanged bare audit fields', async (op, tool) => {
+    const { service } = await fixture();
+    const err = await call(service, op, tool, { role: 'recovery-critic', challenge: 'X' }, 'k1').catch((e: Error) => e);
+    expect((err as Error).message).toBe(`denied: dispatch: role cannot accept challenge. ${CRITIC_HINT}`);
+    const record = service.audit.at(-1)!;
+    expect(record).toMatchObject({ sessionID: 'root', op, allow: false, reason: 'denied: dispatch' });
+    expect(record.detail).toEqual({ tool, callID: 'k1', error: 'role cannot accept challenge' });
+    expect(JSON.stringify(record)).not.toContain('native task');
+    // Nothing was declared: the critic needs no challenge declaration.
+    expect(service.audit.some(r => r.op === 'assign' && (r.detail as { role?: string })?.role === 'recovery-critic')).toBe(false);
+  });
+  it('a disabled recovery-critic keeps the role-disabled denial first (no critic hint)', async () => {
+    const { service } = await fixture(undefined, undefined, ['recovery-critic']);
+    for (const [op, tool] of [['tool.before', 'ctf_challenge_assign'], ['tool.execute', 'challenge.assign'], ['tool.execute', 'challenge.unassign']] as const) {
+      const err = await call(service, op, tool, { role: 'recovery-critic', challenge: 'X' }, 'k2').catch((e: Error) => e);
+      expect((err as Error).message).toMatch(/^denied: dispatch: role disabled\. active subagents: /);
+      expect((err as Error).message).not.toContain(CRITIC_HINT);
+      expect(service.audit.at(-1)!).toMatchObject({ allow: false, reason: 'denied: dispatch', detail: { error: 'role disabled' } });
+    }
+  });
+  it.each([['reference'], ['coordinator'], ['nobody'], [undefined]])('role %s outside CHALLENGE_ROLES keeps the bare denial without the critic hint', async role => {
+    const { service } = await fixture();
+    for (const [op, tool] of [['tool.before', 'ctf_challenge_assign'], ['tool.execute', 'challenge.assign'], ['tool.execute', 'challenge.unassign']] as const) {
+      const err = await call(service, op, tool, { ...(role === undefined ? {} : { role }), challenge: 'X' }, 'k3').catch((e: Error) => e);
+      expect((err as Error).message).toBe('denied: dispatch: role cannot accept challenge');
+      expect(service.audit.at(-1)!).toMatchObject({ allow: false, reason: 'denied: dispatch', detail: { tool, callID: 'k3', error: 'role cannot accept challenge' } });
+    }
   });
 });

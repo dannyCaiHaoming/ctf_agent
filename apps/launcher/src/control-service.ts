@@ -252,7 +252,9 @@ const SOLVER_CLOSURE_DENIED = ['http.request', 'http.batch', 'job.run', 'callbac
 const SOLVER_CLOSURE_DENIAL = 'solver closure: exploration disabled — publish needed materials, update workbook, and hand back to Coordinator';
 interface Execution { mode: 'sync' | 'background'; source: ChildSource; resultFacts: ChildResult | null; recon?: ReconTurns; reconStop?: ReconStop;
   /** V4 §2.5: local stop of this child after an isolated model reliability failure; handed back like a recon stop. */
-  reliabilityStop?: ReconStop; version?: string; ref: string; run: string; parent: string; callID: string; role: Role; challengeId?: string; dispatchedAt?: number; modelCalls?: number; childID?: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'cancelled'; delivered: boolean; noticeMessageID?: string; delivery?: 'queued' | 'consumed' | 'suppressed' | 'stop_reply'; lateResult?: string; initialOutput?: string; result?: string }
+  reliabilityStop?: ReconStop; version?: string; ref: string; run: string; parent: string; callID: string; role: Role; challengeId?: string; dispatchedAt?: number; modelCalls?: number; childID?: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'cancelled'; delivered: boolean; noticeMessageID?: string; delivery?: 'queued' | 'consumed' | 'suppressed' | 'stop_reply'; lateResult?: string; initialOutput?: string; result?: string;
+  /** V6.1 §1.1: wake state of the idle parent after a background reliability isolation; absent for every other execution. */
+  isolationNotice?: 'pending' | 'sent' | 'delivered' | 'failed'; isolationNoticeSentAt?: number; isolationNoticeQueuedAt?: number }
 /** Result-delivery view of a synchronous dispatch. Identity, source and facts live only on its Execution (the accessors below), so the two cannot disagree. */
 interface SyncCall {parent:string;callID:string;role:Role;execution:string;childID?:string;source:ChildSource;state: 'active' | 'reading' | 'done'; fingerprint:string;displayed:boolean;facts?:ChildResult|null}
 interface Preparation {sessionID:string;execution:string;version:string;directory:string;metadata:{path:string;sha256:string;size:number}[];files:{path:string;sha256:string;size:number}[]}
@@ -299,6 +301,10 @@ export interface ControlOptions {
   disabledRoles?: readonly Role[];
   /** Role-compression design §3.2: active domain-solver executions per challenge (pending, starting, running). Default 1; 0 or non-finite turns the limit off. */
   maxConcurrentSolversPerChallenge?: number;
+  /** V6.1 §1.1: bounded keep-alive (ms) of a background isolation notice while `sent` or `queued` awaits consumption. Default 5000. */
+  isolationNoticeAckMs?: number;
+  /** V6.1 §1.1: independent race limit (ms) of the one `promptAsync` wake call after a background isolation. Default 4000. */
+  isolationWakeTimeoutMs?: number;
 }
 
 /** V4 §2.2: hard byte cap of the serialized verification_target block. */
@@ -375,6 +381,8 @@ export class ControlService {
   private readonly childStops = new Map<string, Promise<TaskStopResult>>();
   /** V4 §2.5: one isolation per child session; repeated requests return the same promise and never count or audit twice. */
   private readonly isolatedChildStops = new Map<string, Promise<TaskStopResult | undefined>>();
+  private readonly isolationNoticeAckMs: number;
+  private readonly isolationWakeTimeoutMs: number;
   private readonly dispatched = new Map<string, { parent: string; role: Role; background: boolean }>();
   private readonly usageMessages = new Map<string, Map<string, Message>>();
   private readonly usageGaps = new Set<string>();
@@ -484,6 +492,10 @@ export class ControlService {
   private readonly disabledRoles: ReadonlySet<Role>;
   constructor(private readonly options: ControlOptions) {
     this.disabledRoles = new Set(options.disabledRoles ?? []);
+    for (const [name, value] of [['isolationNoticeAckMs', options.isolationNoticeAckMs], ['isolationWakeTimeoutMs', options.isolationWakeTimeoutMs]] as const)
+      if (value !== undefined && !(Number.isSafeInteger(value) && value >= 1)) throw new Error(`invalid ${name}`);
+    this.isolationNoticeAckMs = options.isolationNoticeAckMs ?? 5_000;
+    this.isolationWakeTimeoutMs = options.isolationWakeTimeoutMs ?? 4_000;
     this.completions=new CompletionRequests(join(options.workdir,'..','state','completion'),{requireVerification:options.budget.requireVerification===true});
     this.toolContainers = options.toolImage
       ? new ToolContainers({ image: options.toolImage, prefix: `ctf-${options.runId ?? 'run'}`, mounts: options.toolMounts, extraEnv: options.toolEnv })
@@ -585,7 +597,7 @@ export class ControlService {
    * V4 §2.5: stops one non-root child after an isolated reliability failure while the run continues. Its published artifacts,
    * packages and workbook stay untouched; the stop facts are handed back once through the existing native notice paths.
    */
-  isolateChildReliabilityStop(sessionID: string, reason: string): Promise<TaskStopResult | undefined> {
+  isolateChildReliabilityStop(sessionID: string, reason: string, signal?: AbortSignal): Promise<TaskStopResult | undefined> {
     const existing = this.isolatedChildStops.get(sessionID);
     if (existing) return existing;
     const target = this.bindings.get(sessionID);
@@ -603,20 +615,76 @@ export class ControlService {
         const sync = execution.mode === 'sync' ? this.syncCalls.get(execution.parent + '/' + execution.callID) : undefined;
         // settleSync() moves only the execution; the wait view is closed here so no later tool.after/task.event is needed to release it.
         if (sync && sync.state !== 'done') { sync.state = 'done'; sync.facts = unknownChildResult(sync.source, localReason); }
+        // V6.1 §1.1: an idle parent of a background child must be woken; until settled, the pending notice keeps the run alive (bounded).
+        if (execution.mode === 'background' && execution.childID && this.bindings.get(execution.parent)?.state === 'active') execution.isolationNotice = 'pending';
       }
       return { execution, stopped: this.stopChild(binding, !execution) };
     }).then(async step => {
       if (!step) return undefined;
-      const result = await step.stopped;
       const { execution } = step;
-      if (execution?.reliabilityStop) execution.reliabilityStop.result = result;
-      this.record(sessionID, 'model.child_isolated', true, undefined, { reason: localReason, role: target.role, challenge: target.challengeId ?? null,
-        ref: execution?.ref ?? null, mode: execution?.mode ?? null, refs: execution?.reliabilityStop?.refs.length ?? 0,
-        isolatedStops: this.modelReliability.isolatedChildStops, stopState: result.state, sessionAbort: result.sessionAbort, resources: result.resources });
-      return result;
+      try {
+        const result = await step.stopped;
+        if (execution?.reliabilityStop) execution.reliabilityStop.result = result;
+        this.record(sessionID, 'model.child_isolated', true, undefined, { reason: localReason, role: target.role, challenge: target.challengeId ?? null,
+          ref: execution?.ref ?? null, mode: execution?.mode ?? null, refs: execution?.reliabilityStop?.refs.length ?? 0,
+          isolatedStops: this.modelReliability.isolatedChildStops, stopState: result.state, sessionAbort: result.sessionAbort, resources: result.resources });
+        return result;
+      } finally {
+        if (execution?.mode === 'background' && execution.isolationNotice !== undefined)
+          await this.wakeIsolatedParent(execution, sessionID, localReason, { role: target.role, challenge: target.challengeId ?? null }, signal);
+      }
     });
     this.isolatedChildStops.set(sessionID, isolated);
     return isolated;
+  }
+  /**
+   * V6.1 §1.1 step 4: wakes the idle parent of an isolated background child through the public SDK `promptAsync`, reusing the native
+   * notice format so the plugin's existing hooks carry it. Writes exactly one `model.child_isolated.wake` record per isolation, never
+   * duplicates a native notice that already arrived, never downgrades `delivered`, and never throws or stops the run.
+   */
+  private async wakeIsolatedParent(e: Execution, childSessionID: string, localReason: string, who: { role: Role; challenge: string | null }, signal?: AbortSignal): Promise<void> {
+    const wake = (outcome: 'sent' | 'already_delivered' | 'unavailable' | 'failed' | 'skipped', allow = true, reason?: string) =>
+      this.record(childSessionID, 'model.child_isolated.wake', allow, reason, { ref: e.ref, role: who.role, challenge: who.challenge, reason: localReason, outcome });
+    let plan: { parentID: string; parentRole: Role; childID: string } | undefined;
+    try {
+      plan = await this.serial(() => {
+        if (e.isolationNotice === 'delivered' || Boolean(e.noticeMessageID) || e.delivery !== 'stop_reply') { e.isolationNotice = 'delivered'; wake('already_delivered'); return undefined; }
+        const parent = this.bindings.get(e.parent);
+        if (this.stopReason || signal?.aborted || !parent || parent.state !== 'active') { e.isolationNotice = 'failed'; wake('skipped'); return undefined; }
+        if (typeof this.options.client.session?.promptAsync !== 'function') { e.isolationNotice = 'failed'; wake('unavailable', false, 'wake unavailable'); return undefined; }
+        return { parentID: e.parent, parentRole: parent.role, childID: e.childID! };
+      });
+    } catch {
+      if (e.isolationNotice === 'pending') e.isolationNotice = 'failed';
+      return;
+    }
+    if (!plan) return;
+    const text = `<task id="${plan.childID}" state="error">\n<summary>Background task failed: [ctf:${e.ref}]</summary>\n<result>Host isolated background child session (${localReason}). Check workbook, publications and remaining budget before deciding next step.</result>\n</task>`;
+    let outcome: 'sent' | 'failed' | 'skipped';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      const timeoutSignal = AbortSignal.timeout(this.isolationWakeTimeoutMs);
+      const wakeSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+      const prompt = Promise.resolve().then(() => this.options.client.session.promptAsync({ sessionID: plan.parentID, agent: plan.parentRole,
+        parts: [{ type: 'text', synthetic: true, text }] }, { throwOnError: true, signal: wakeSignal }));
+      prompt.catch(() => undefined);
+      const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('wake result unknown')), this.isolationWakeTimeoutMs); });
+      const aborted = new Promise<'aborted'>(resolve => {
+        if (!signal) return;
+        if (signal.aborted) { resolve('aborted'); return; }
+        onAbort = () => resolve('aborted');
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      outcome = await Promise.race([prompt.then(() => 'sent' as const), timeout, aborted]) === 'sent' ? 'sent' : 'skipped';
+    } catch { outcome = signal?.aborted || this.stopReason ? 'skipped' : 'failed'; }
+    finally { clearTimeout(timer); if (onAbort) signal?.removeEventListener('abort', onAbort); }
+    try {
+      await this.serial(() => {
+        if (outcome === 'sent') { if (e.isolationNotice === 'pending') { e.isolationNotice = 'sent'; e.isolationNoticeSentAt = Date.now(); } wake('sent'); }
+        else { if (e.isolationNotice === 'pending') e.isolationNotice = 'failed'; if (outcome === 'skipped') wake('skipped'); else wake('failed', false, 'wake failed'); }
+      });
+    } catch { if (e.isolationNotice === 'pending') e.isolationNotice = 'failed'; }
   }
   /** Final message export: binds ids and backfills usage; never changes a settled outcome. */
   observeModelMessages(sessionID: string, messages: ReadonlyArray<{ info: Record<string, unknown> }>, now = Date.now()): void {
@@ -632,8 +700,15 @@ export class ControlService {
   }
 
   executionSnapshot() { return [...this.executions.values()].map(e => structuredClone(e)); }
-  hasOutstandingWork(status: Record<string, { type: string }>): boolean {
-    return [...this.executions.values()].some(e => e.state === 'starting' || e.state === 'running' || !e.delivered || e.delivery === 'queued') || [...this.pending.values()].some(p => p.size > 0) ||
+  hasOutstandingWork(status: Record<string, { type: string }>, now = Date.now()): boolean {
+    // V6.1 §1.2: an isolated background execution keeps the run alive only while its wake notice is pending, freshly sent or freshly
+    // queued; every other execution keeps the unchanged (unbounded) condition.
+    const ack = this.isolationNoticeAckMs;
+    return [...this.executions.values()].some(e => e.isolationNotice === undefined
+      ? e.state === 'starting' || e.state === 'running' || !e.delivered || e.delivery === 'queued'
+      : e.isolationNotice === 'pending'
+        || (e.isolationNotice === 'sent' && typeof e.isolationNoticeSentAt === 'number' && now - e.isolationNoticeSentAt < ack)
+        || (e.delivery === 'queued' && typeof e.isolationNoticeQueuedAt === 'number' && now - e.isolationNoticeQueuedAt < ack)) || [...this.pending.values()].some(p => p.size > 0) ||
       [...this.resources.values()].some(r => r.state !== 'settled') || [...this.syncCalls.values()].some(c => c.state !== 'done');
   }
 
@@ -3126,7 +3201,8 @@ export class ControlService {
     const args = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
     const role = args.role;
     if (isRole(role)) this.checkRoleEnabled(binding, role);
-    if (!isRole(role) || !CHALLENGE_ROLES.includes(role)) throw new ControlDenied('dispatch', 'role cannot accept challenge');
+    if (!isRole(role) || !CHALLENGE_ROLES.includes(role)) throw new ControlDenied('dispatch', 'role cannot accept challenge',
+      role === 'recovery-critic' ? 'recovery-critic is read-only and does not use challenge.assign; dispatch it directly via native task' : undefined);
     if (this.pending.get(binding.sessionID)?.has(role)) throw new ControlDenied('dispatch', 'pending dispatch exists for role');
     if (!assigning) return { role };
     if (this.declarations.get(binding.sessionID)?.has(role)) throw new ControlDenied('dispatch', 'challenge already declared');
@@ -3307,6 +3383,7 @@ export class ControlService {
           // A native local-abort notice can deliver stop facts, never a completed child report.
           e.noticeMessageID = typeof body.messageID === 'string' ? body.messageID : undefined;
           e.delivery = this.stopReason ? 'suppressed' : 'queued';
+          if (e.isolationNotice !== undefined) { e.isolationNotice = 'delivered'; if (e.delivery === 'queued') e.isolationNoticeQueuedAt = Date.now(); }
           accepted.push(e.ref);
           this.record(parent, 'task.result', true, undefined, { ref: e.ref, resultFacts: e.resultFacts, localStop });
           continue;
