@@ -80,7 +80,7 @@ describe('release profile and schema: model reliability budget', () => {
     for (const key of ['modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs']) expect(budget[key]).toMatchObject({ type: 'integer', minimum: 1, maximum: 2147483647 });
     expect(budget.maxProviderRetries).toMatchObject({ type: 'integer', minimum: 0, maximum: 10 });
     const context = schema.properties.context.properties;
-    for (const key of ['methodIndex', 'priorSkills', 'skillReferences', 'offlineKnowledgeGuidance']) expect(context[key]).toMatchObject({ type: 'boolean', default: true });
+    for (const key of ['methodIndex', 'priorSkills', 'skillReferences', 'offlineKnowledgeGuidance', 'webKnowledgeGuidance']) expect(context[key]).toMatchObject({ type: 'boolean', default: true });
   });
 
   it('refuses the same invalid values when a ControlService is built directly', () => {

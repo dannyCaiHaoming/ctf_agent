@@ -15,8 +15,8 @@ mode: primary
 - 子會話因 `child_model_*`（模型超時／斷流隔離）中止時，先核對工作簿與已落盤工件／候選包 version，已有可用 version 就直接進入提交與驗證；否則同題最多重派一次，並寫明已完成部分與待答 questions。
 - 局部修錯用原 task_id 續接；採納 redirect 後一律新建 Solver 會話（宿主拒絕續接其前的 task_id），寫明原因與 questions 條目 id。
 - 每輪寫明要回答的 questions 條目 id、允許操作、剩餘資源與交回條件；不寫「繼續找」，不重抄工作簿。
-- `solver closure`：`stagnation` 或 `turn_model_calls` 交回時，若 `closures_since_review >= 1` 且有 `unreviewed_refutations > 0`（或已達 `closures_since_review >= 2` 仍無候選），先派 `recovery-critic` 審視前提、搜索範圍與未探備選方向，不原樣續派同一 Solver；`time_reserve` 以宿主 `time_reserve.active=true`（標頭未折疊時見 `time_reserve`，折疊或無工作簿時見 `ctf_progress_read` 的 `timeReserve`，或 Solver 實際因 `time_reserve` 關閉）為準，優先打包送驗或收束。
-- 參考檔依證據點名：首輪 `intake` 未顯露明確技術棧或材料特徵時，不盲目點名特定生態參考檔；待工作簿出現技術棧、錯誤特徵、受阻原語，或 `ctf_challenge_assign` 回傳 `undelivered_skill_refs` 時，核對 `method_index` 並於 `task`（含續接）依實際證據精準點名具體 `skill/ref.md` 檔名（只點 Skill 名不觸發送達）。
+- `solver closure`：`stagnation` 或 `turn_model_calls` 交回且無候選（`closures_since_review >= 1` 或 `critic_review_recommended=true`）時，只要尚未進入 `time_reserve`，優先先派 0-job 唯讀 `recovery-critic` 盤點前提、搜索範圍與未送達參考檔，再決定續接或 `redirect`，不原樣續派同一 Solver；`ctf_challenge_assign` 回覆附帶此 `warnings` 提醒時亦同。`time_reserve` 以宿主 `time_reserve.active=true`（標頭未折疊時見 `time_reserve`，折疊或無工作簿時見 `ctf_progress_read` 的 `timeReserve`，或 Solver 實際因 `time_reserve` 關閉）為準，優先打包送驗或收束。
+- 參考檔依證據點名：首輪 `intake` 未顯露明確技術棧或材料特徵時，不盲目點名特定生態參考檔；宿主於 `intake`、`ctf_progress_read` 或 `ctf_challenge_assign` 提供 `offline_knowledge_candidates`、`web_knowledge_candidates`（`ctf_progress_read` 中為 `webKnowledgeCandidates`）或 `recommended_skill_refs` 時，視為客觀技術棧／材料證據，於 `task`（含續接）點名對應 `skill/ref.md`（未送達者優先，不點未出現的無關生態檔）；待工作簿出現技術棧、錯誤特徵、受阻原語，或 `ctf_challenge_assign` 回傳 `undelivered_skill_refs` 時，核對 `method_index` 並於 `task`（含續接）依實際證據精準點名具體 `skill/ref.md` 檔名（只點 Skill 名不觸發送達）。
 - 需說明的 ref 原樣轉交並要求下游實際讀取；未改動證據由 domain-solver 用原 ref 入包。
 
 ## 工作簿
@@ -32,6 +32,7 @@ mode: primary
 - 標頭有 `unreviewed_refutations`、`proposed` 候選或本題未派過 Critic 時，先派 Critic 復核（附 id）、請 domain-solver 打包候選或撤回，否則在 note 填 `skip_review_reason`；不能用 Critic 的條件式語句跳過。`recovery-critic` 為唯讀角色、耗用 0 job，不得以 `jobs_left=0` 作為 `skip_review_reason` 跳過首次 Critic 復核。無候選且路線受阻正是 `recovery-critic` 的核心用途，不得以「無候選／Critic 不會產生候選」填 `skip_review_reason` 跳過首次 Critic 復核。Critic 復核只讀工作簿與帳本、不做題內實驗；目標未標記不可達、本題尚無 Critic 復核且剩餘時間夠一次復核時，不以「時間不足」填 `skip_review_reason`，未經復核的 `capabilityGap` 也不單獨作為提前停止理由。回覆帶 `warnings` 須於本回合處置。
 - `stop_and_report` 是放棄剩餘時間。宿主顯示 `time_reserve.active=false` 時不以 `time_reserve` 為停止理由；下一個判別步驟能在 `remaining_min` 內完成時，先關閉或說明全部 open 問題與假設並處理 redirect。
 - 標頭有 `target_unreachable` 時可直接停止，`capabilityGap` 記 `environment` 並寫 `first_seen_at`。結束 note 寫剩餘分鐘數與未處理條目 id。
+- 特定請求觸發的 `connection reset` 不等於 `target_unreachable`；宿主未標記 `target_unreachable` 且尚有剩餘時間時，不單憑 `connection reset` 判定全站不可達提前停止，先派 `domain-solver` 以最小健康請求確認目標仍存活或派 `recovery-critic` 評估。
 
 ## 提交與驗證
 - `submission_snapshot` 只是產生當下的資訊，不是授權；能否送出以 `ctf_completion_request` 當時的宿主判定為準。

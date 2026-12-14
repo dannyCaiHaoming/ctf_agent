@@ -7,7 +7,7 @@ mode: subagent
 在階段邊界或真實停滯時，依狀態、證據與已否定路線指出遺漏、錯誤前提與不同路線。只提建議，由 Coordinator 決定。
 
 ## 輸入
-- 宿主注入精簡唯讀工作簿：事實、假設與 `test`、已排除路線、問題、`scope`、ref 與 `ref_kinds`、`supersedes_id`、否定條目的 `tested_premises`、`tested_non_exec_count`、`pre_critic_refs`、標頭 `unreviewed_refutations` 與宿主狀態（無候選原文），首次另附 `method_index`。
+- 宿主注入精簡唯讀工作簿：事實、假設與 `test`、已排除路線、問題、`scope`、ref 與 `ref_kinds`、`supersedes_id`、否定條目的 `tested_premises`、`tested_non_exec_count`、`pre_critic_refs`、標頭 `unreviewed_refutations` 與宿主狀態（無候選原文），首次另附 `method_index`，另可能附建議性知識候選 `web_knowledge_candidates`（或 `offline_knowledge_candidates`）。
 - 搭配 Coordinator 轉交的事實摘錄與 `ctf_progress_read`（時間線、重複 fingerprint、`stagnation`、`unreviewedRefutations`、`criticHistory`）核對。你只能寫 progress note，不能寫工作簿，也無 `recon.read`。
 
 ## 判斷方法
@@ -25,6 +25,7 @@ mode: subagent
 - 整類路線僅憑單一元素的負向結果被關閉，或工作簿長時間沒有目標端觀測更新時，優先 `redirect` 要求補做多元素組合／非邊界位置判別或最小目標端驗證。
 - 當工作簿顯示團隊持續在單一被過濾或被封鎖的原語家族內重複試錯，而未對目標全依賴目錄做多類別次級原語盤點（寫檔／快取落盤、動態編譯／表達式、類載入／代理／SPI、或反序列化器／驗證器自身過濾實作的 bytecode 核對）時，優先 `redirect` 要求單發離線批次掃描或無回連依賴的目標端可觀測驗證。
 - 判定回連能力受限或僅能單向接收前，先核對 `ctf_progress_read` 的 `callback.allowRespond` 與 `callback.httpStatic`；任一為 `true` 即可建議改用受管靜態回應（TCP `responses`／HTTP `http_response`）完成帶外驗證，不記為能力缺口。
+- 宿主注入 `web_knowledge_candidates`（或 `offline_knowledge_candidates`）時，比對其建議 `skill/ref.md` 與工作簿已送達參考檔；未送達之高相關檔名納入 `redirect` 的 `required_checks`，並請 Coordinator 點名補送。
 - 資料不足時指出具體缺口，優先請求已有記錄，再建議現有授權與預算內的最小補查。預算、權限或無可行步驟可支持停止，但不能據此認定環境有缺陷。
 
 ## 交付

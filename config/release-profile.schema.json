@@ -30,7 +30,8 @@
         "methodIndex": { "type": "boolean", "default": true, "description": "Installed-skill method index in projections." },
         "priorSkills": { "type": "boolean", "default": true, "description": "Prior skill hints in projections." },
         "skillReferences": { "type": "boolean", "default": true, "description": "Skill reference delivery on load/dispatch/peer triggers." },
-        "offlineKnowledgeGuidance": { "type": "boolean", "default": true, "description": "V3 design §2.2.2: advisory offline-material knowledge candidates in projections. Omitted means true." }
+        "offlineKnowledgeGuidance": { "type": "boolean", "default": true, "description": "V3 design §2.2.2: advisory offline-material knowledge candidates in projections. Omitted means true." },
+        "webKnowledgeGuidance": { "type": "boolean", "default": true, "description": "V5 design §2.1.1: advisory online-Web knowledge candidates in projections. Omitted means true." }
       }
     },
     "learning": {

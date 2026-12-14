@@ -11,6 +11,9 @@ export interface ContextSettings {
   /** V3 §2.2.2: advisory offline-material knowledge candidates in projections (reserved). Absent means true (see offlineKnowledgeGuidanceEnabled);
    * kept out of DEFAULT_CONTEXT so the effective context (run.json) keeps its existing shape. */
   offlineKnowledgeGuidance?: boolean;
+  /** V5 §2.1.1: advisory online-Web knowledge candidates in projections. Absent means true (see webKnowledgeGuidanceEnabled);
+   * kept out of DEFAULT_CONTEXT so the effective context (run.json) keeps its existing shape. */
+  webKnowledgeGuidance?: boolean;
 }
 export const DEFAULT_CONTEXT: ContextSettings = {
   index: 'summary',
@@ -21,6 +24,8 @@ export const DEFAULT_CONTEXT: ContextSettings = {
 };
 /** V3 §2.2.2: offline knowledge guidance defaults to on; only an explicit false turns it off. */
 export function offlineKnowledgeGuidanceEnabled(value: Partial<ContextSettings> | undefined): boolean { return value?.offlineKnowledgeGuidance !== false; }
+/** V5 §2.1.1: Web knowledge guidance defaults to on; only an explicit false turns it off. */
+export function webKnowledgeGuidanceEnabled(value: Partial<ContextSettings> | undefined): boolean { return value?.webKnowledgeGuidance !== false; }
 /** Effective projection settings: omitted keys take the defaults. */
 export function effectiveContext(value: Partial<ContextSettings> | undefined): ContextSettings { return { ...DEFAULT_CONTEXT, ...(value ?? {}) }; }
 
@@ -173,13 +178,14 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   }
   if (profile.context !== undefined) {
     const context = profile.context as Record<string, unknown>;
-    if (!context || typeof context !== 'object' || Array.isArray(context) || Object.keys(context).some(k => !['index', 'workbook', 'methodIndex', 'priorSkills', 'skillReferences', 'offlineKnowledgeGuidance'].includes(k)) ||
+    if (!context || typeof context !== 'object' || Array.isArray(context) || Object.keys(context).some(k => !['index', 'workbook', 'methodIndex', 'priorSkills', 'skillReferences', 'offlineKnowledgeGuidance', 'webKnowledgeGuidance'].includes(k)) ||
       (context.index !== undefined && context.index !== 'summary' && context.index !== 'full') ||
       (context.workbook !== undefined && typeof context.workbook !== 'boolean') ||
       (context.methodIndex !== undefined && typeof context.methodIndex !== 'boolean') ||
       (context.priorSkills !== undefined && typeof context.priorSkills !== 'boolean') ||
       (context.skillReferences !== undefined && typeof context.skillReferences !== 'boolean') ||
-      (context.offlineKnowledgeGuidance !== undefined && typeof context.offlineKnowledgeGuidance !== 'boolean')) throw new Error('invalid context settings');
+      (context.offlineKnowledgeGuidance !== undefined && typeof context.offlineKnowledgeGuidance !== 'boolean') ||
+      (context.webKnowledgeGuidance !== undefined && typeof context.webKnowledgeGuidance !== 'boolean')) throw new Error('invalid context settings');
   }
   const budget = profile.budget as Record<string, unknown>;
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('invalid budget');

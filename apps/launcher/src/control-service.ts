@@ -18,8 +18,9 @@ import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION,
   MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackBackend } from './callback-tools.js';
-import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, offlineKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
+import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
 import { detectOfflineKnowledgeCandidates, knowledgeReadSignalPath, knowledgeSkillSignalName, presentOfflineKnowledgeBlock, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
+import { buildWebKnowledgeBlock, detectWebHttpHeaderReasons, detectWebMaterialSignals, fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, webCandidateFiles, WEB_CONNECTION_RESET_THRESHOLD, type CriticWebKnowledgeBlock, type WebKnowledgeBlock, type WebReasonCode } from './web-knowledge-guidance.js';
 import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { checkReachable } from './run-prep.js';
@@ -411,25 +412,15 @@ export class ControlService {
    */
   private readonly outputSources = new Map<string, {source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; seq: number; terminalResult?: string}>();
   /** Display-only numbers at a hand-back boundary, all from existing host records; carries no advice. */
-  private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; closuresSinceReview?: number; unreviewedRefutations?: number } {
+  private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean } {
     const now = Date.now(), dispatches: Record<string, number> = {};
     for (const x of this.executions.values()) if (x.run === e.run && x.challengeId === e.challengeId) dispatches[x.role] = (dispatches[x.role] ?? 0) + 1;
     let closuresSinceReview = 0;
     let unreviewedRefutations = 0;
+    let criticReviewRecommended = false;
     if (e.challengeId !== undefined) {
-      // r35: mirror progress-ledger.ts closuresSinceReview (non-time_reserve closures since latest applicable Critic note or proposed candidate).
-      for (const a of this.audit) {
-        if (!a.allow) continue;
-        const d = (a.detail && typeof a.detail === 'object' ? a.detail : null) as Record<string, unknown> | null;
-        if (a.op === 'progress.note' && a.role === 'recovery-critic') {
-          const noteCh = typeof d?.challenge === 'string' && d.challenge.trim() ? d.challenge.trim() : undefined;
-          if (noteCh === undefined || noteCh === e.challengeId) closuresSinceReview = 0;
-        } else if (a.op === 'workbook.entry' && d?.challenge === e.challengeId && d.slot === 'candidate' && (d.status === undefined || d.status === 'proposed')) {
-          closuresSinceReview = 0;
-        } else if (a.op === 'solver.closure' && d?.challengeId === e.challengeId && d.trigger !== 'time_reserve') {
-          closuresSinceReview++;
-        }
-      }
+      closuresSinceReview = this.closuresSinceReview(e.challengeId);
+      criticReviewRecommended = this.criticReviewRecommended(e.challengeId, now, e.run);
       if (this.options.experienceStore && this.contextSettings().workbook) {
         unreviewedRefutations = this.auditProvenance(e.run, e.challengeId, this.options.experienceStore.allRecords(e.run, e.challengeId)).unreviewedRefutations.length;
       }
@@ -440,7 +431,41 @@ export class ControlService {
       ...(this.options.budget.maxToolJobs !== undefined ? { remainingJobs: Math.max(0, this.options.budget.maxToolJobs - this.admittedJobs) } : {}),
       // r35: hand-back Critic-review signals, omitted when 0 so clean/no-workbook shapes are unchanged.
       ...(closuresSinceReview > 0 ? { closuresSinceReview } : {}),
-      ...(unreviewedRefutations > 0 ? { unreviewedRefutations } : {}) };
+      ...(unreviewedRefutations > 0 ? { unreviewedRefutations } : {}),
+      // V5 §2.2.1: omitted unless the Closure-to-Critic review condition holds.
+      ...(criticReviewRecommended ? { criticReviewRecommended: true } : {}) };
+  }
+  /** r35: mirror progress-ledger.ts closuresSinceReview (non-time_reserve closures since latest applicable Critic note or proposed candidate). */
+  private closuresSinceReview(challenge: string): number {
+    let closures = 0;
+    for (const a of this.audit) {
+      if (!a.allow) continue;
+      const d = (a.detail && typeof a.detail === 'object' ? a.detail : null) as Record<string, unknown> | null;
+      if (a.op === 'progress.note' && a.role === 'recovery-critic') {
+        const noteCh = typeof d?.challenge === 'string' && d.challenge.trim() ? d.challenge.trim() : undefined;
+        if (noteCh === undefined || noteCh === challenge) closures = 0;
+      } else if (a.op === 'workbook.entry' && d?.challenge === challenge && d.slot === 'candidate' && (d.status === undefined || d.status === 'proposed')) {
+        closures = 0;
+      } else if (a.op === 'solver.closure' && d?.challengeId === challenge && d.trigger !== 'time_reserve') {
+        closures++;
+      }
+    }
+    return closures;
+  }
+  /**
+   * V5 §2.2.1: whether a Recovery Critic review is recommended before the same domain-solver route continues. Always false without an experience
+   * store or with the workbook off (no candidate state and no Critic workbook view). Otherwise true only when, for this challenge, at least one
+   * exploration closure happened since the latest applicable Critic note or proposed candidate, no package is published, no proposed candidate
+   * is active, the time reserve is not active and the target is not marked unreachable.
+   */
+  private criticReviewRecommended(challenge: string, now: number, run: string = this.options.runId ?? 'run'): boolean {
+    const store = this.options.experienceStore;
+    if (!store || !this.contextSettings().workbook) return false;
+    if (this.closuresSinceReview(challenge) < 1) return false;
+    if (this.publicationSnapshot().some(p => p.source.run === run && p.source.challenge === challenge && p.source.kind === 'package')) return false;
+    if (activeEntries(store.allRecords(run, challenge)).some(x => x.slot === 'candidate' && (x.status ?? 'proposed') === 'proposed')) return false;
+    if (this.challengeTimeReserve(challenge, now, this.options.expiresAt, run)?.active) return false;
+    return !this.reachability.fact(challenge);
   }
   publicationSnapshot() { return this.publications.snapshot(); }
   private source(binding: Binding, kind: ArtifactSource['kind'], resource: string, execution?: string): ArtifactSource {
@@ -1112,7 +1137,7 @@ export class ControlService {
     this.checkReconTool(binding,name);
   }
   /** Per session: projection versions it may still have visible (delta bases) and prepared texts it may report as delivered. */
-  private readonly contextBases=new Map<string,Map<string,{entries:Map<number,string>;state:Record<string,string>;publications:Map<string,string>;experience:string;workbook:WorkbookBase|null;summary:string}>>();
+  private readonly contextBases=new Map<string,Map<string,{entries:Map<number,string>;state:Record<string,string>;publications:Map<string,string>;experience:string;workbook:WorkbookBase|null;summary:string;webHash?:string}>>();
   private readonly contextPrepared=new Map<string,Map<string,Record<string,unknown>>>();
   private readonly projectionFailures=new Set<string>();
   private readonly lessonCache=new Map<string,{key:string;lessons:any[]}>();
@@ -1198,12 +1223,12 @@ export class ControlService {
    * Coordinator projection: only the restricted workbook view of active challenges (no index, steps, state or experience).
    * Any change sends the whole view; text is cleaned again at presentation so later-added secrets are covered.
    */
-  private readonly coordinatorBases=new Map<string,Map<string,{base:WorkbookBase;intakeHash?:string}>>();
+  private readonly coordinatorBases=new Map<string,Map<string,{base:WorkbookBase;intakeHash?:string;webHash?:string}>>();
   /**
    * Role-compression design §3.1: Coordinator-only, sanitized host facts of every prepared challenge, replacing the Intake subagent.
    * No statement body, host path, credential, URL query or userinfo. Lives outside the workbook (no 8K budget). Undefined for other roles.
    */
-  private intakeProjection(binding:Binding,clean:(text:string)=>string,offline?:ReadonlyMap<string,OfflineKnowledgeBlock>) {
+  private intakeProjection(binding:Binding,clean:(text:string)=>string,offline?:ReadonlyMap<string,OfflineKnowledgeBlock>,web?:ReadonlyMap<string,WebKnowledgeBlock>) {
     const challenges=this.options.challenges??[];
     if(binding.role!=='coordinator'||challenges.length===0)return undefined;
     const run=this.options.runId??'run';
@@ -1222,6 +1247,8 @@ export class ControlService {
           materials:{count:c.materials.length,names:c.materials.slice(0,16).map(m=>clean(m.name))},
           // V3 §2.2.2: advisory offline candidates only when non-empty; the key is absent otherwise (part of the intake digest either way).
           ...(offline?.has(c.id)?{offline_knowledge_candidates:offline.get(c.id)!}:{}),
+          // V5 §2.1.2: advisory Web candidates of an online challenge only when non-empty; part of the intake digest.
+          ...(web?.has(c.id)?{web_knowledge_candidates:web.get(c.id)!}:{}),
           submission_snapshot:this.completions.submissionSnapshot(run,c.id,this.options.completionJudges?.[c.id])};
       }),
     };
@@ -1286,6 +1313,75 @@ export class ControlService {
     const out=new Map<string,OfflineKnowledgeBlock>();
     for(const c of this.options.challenges??[]){const block=await this.offlineCandidates(c,clean);if(block)out.set(c.id,block);}
     return out.size?out:undefined;
+  }
+  /**
+   * V5 §2.1: per-challenge closed material reasons (pinned read-only materials, cached per run; a failed probe is evicted and yields none) and
+   * dynamic closed reasons from managed HTTP final response headers and transport resets. Only reason codes are kept, never header text.
+   */
+  private readonly webMaterialSignalCache=new Map<string,Promise<WebReasonCode[]>>();
+  private readonly webHttpSignals=new Map<string,{reasons:Set<WebReasonCode>;connectionResets:number}>();
+  private webGuidanceOn():boolean{return this.contextSettings().methodIndex&&webKnowledgeGuidanceEnabled(this.options.context);}
+  private webHttpState(challengeId:string){let state=this.webHttpSignals.get(challengeId);if(!state){state={reasons:new Set(),connectionResets:0};this.webHttpSignals.set(challengeId,state);}return state;}
+  /** Observation only: never throws into the HTTP tool path. */
+  private observeWebHttpHeaders(challengeId:string,headers:unknown):void {
+    try {
+      if(!this.webGuidanceOn())return;
+      const reasons=detectWebHttpHeaderReasons(headers);
+      if(!reasons.length)return;
+      const state=this.webHttpState(challengeId);
+      for(const r of reasons)state.reasons.add(r);
+    } catch { /* observation only */ }
+  }
+  /** A managed HTTP `connection reset` refusal (never an abort, timeout, cancellation or cleanup error); two or more raise http_connection_reset. */
+  private noteWebConnectionReset(challengeId:string):void {
+    if(!this.webGuidanceOn())return;
+    const state=this.webHttpState(challengeId);
+    state.connectionResets++;
+    if(state.connectionResets>=WEB_CONNECTION_RESET_THRESHOLD)state.reasons.add('http_connection_reset');
+  }
+  private webMaterialSignals(challenge:PreparedChallenge):Promise<WebReasonCode[]> {
+    let pending=this.webMaterialSignalCache.get(challenge.id);
+    if(!pending){
+      pending=detectWebMaterialSignals(challenge);
+      this.webMaterialSignalCache.set(challenge.id,pending);
+      pending.catch(()=>{if(this.webMaterialSignalCache.get(challenge.id)===pending)this.webMaterialSignalCache.delete(challenge.id);});
+    }
+    return pending.catch(()=>[] as WebReasonCode[]);
+  }
+  /** Advisory Web candidates of one online challenge (`target !== null`), only when non-empty; a failed installed-skill read yields none. */
+  private async webCandidates(challenge:PreparedChallenge):Promise<WebKnowledgeBlock|undefined> {
+    if(!this.webGuidanceOn()||challenge.target===null)return undefined;
+    const installed=await this.getInstalledSkills().catch(()=>undefined);
+    if(!installed)return undefined;
+    const material=await this.webMaterialSignals(challenge);
+    const http=this.webHttpSignals.get(challenge.id)?.reasons??new Set<WebReasonCode>();
+    return buildWebKnowledgeBlock([...material,...http],installed);
+  }
+  /** Non-empty Web candidates per challenge id (run order), or undefined. */
+  private async webCandidateMap(ids?:ReadonlySet<string>):Promise<Map<string,WebKnowledgeBlock>|undefined> {
+    if(!this.webGuidanceOn())return undefined;
+    const out=new Map<string,WebKnowledgeBlock>();
+    for(const c of this.options.challenges??[]){if(ids&&!ids.has(c.id))continue;const block=await this.webCandidates(c);if(block)out.set(c.id,block);}
+    return out.size?out:undefined;
+  }
+  /** `skill/ref.md` keys presented for a challenge after its latest applicable Coordinator redirect. */
+  private deliveredFilesSinceRedirect(challenge:string):Set<string> {
+    const lastRedirectSeq=this.latestRedirectSeq(challenge),out=new Set<string>();
+    for(const a of this.audit) {
+      if(!a.allow||a.op!=='context.presented'||(lastRedirectSeq!==null&&a.seq<=lastRedirectSeq))continue;
+      const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
+      const sr=d?.skill_references as Record<string,unknown>|undefined;
+      if(!d||d.challenge!==challenge||!sr||!Array.isArray(sr.files))continue;
+      for(const f of sr.files)if(typeof f==='string')out.add(f);
+    }
+    return out;
+  }
+  /** V5 §2.1.2: undelivered candidate reference files for a domain-solver assign (at most 8), only with skill references and Web guidance on. */
+  private async recommendedSkillRefs(challengeId:string,delivered:ReadonlySet<string>):Promise<{recommended_skill_refs?:string[]}> {
+    const challenge=this.options.challenges?.find(c=>c.id===challengeId);
+    if(!challenge||!this.contextSettings().skillReferences||!this.webGuidanceOn())return {};
+    const refs=webCandidateFiles(await this.webCandidates(challenge).catch(()=>undefined)).filter(f=>!delivered.has(f)).slice(0,8);
+    return refs.length?{recommended_skill_refs:refs}:{};
   }
   private recordCompletedSkill(binding: Binding | undefined, skillName: unknown, callID?: unknown): void {
     if (!binding || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return;
@@ -1531,25 +1627,34 @@ export class ControlService {
     const methodIndex=formatMethodIndex(installed);
     // The intake digest is part of the version: a changed submission snapshot or challenge environment never leaves a stale `unchanged`.
     const offline=await this.offlineCandidateMap(binding,clean);
-    const intake=this.intakeProjection(binding,clean,offline),intakeHash=intake?digest(intake):undefined;
-    const current=coordinatorBase(workbook.view,digest),version=intakeHash?digest({workbook:current.hash,intake:intakeHash}):current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
+    // V5 §2.1.2: Coordinator Web candidates ride per challenge in the intake; the Recovery Critic gets one bounded block of its active challenges.
+    const web=binding.role==='coordinator'?await this.webCandidateMap():undefined;
+    const criticWebMap=binding.role==='recovery-critic'?await this.webCandidateMap(new Set(challenges.map(c=>c.id))):undefined;
+    const criticWeb:CriticWebKnowledgeBlock|undefined=criticWebMap?fitCriticWebKnowledgeBlock([...criticWebMap].map(([challenge,block])=>({challenge,candidates:block.candidates}))):undefined;
+    const webHash=criticWeb?digest(criticWeb):undefined;
+    const intake=this.intakeProjection(binding,clean,offline,web),intakeHash=intake?digest(intake):undefined;
+    const current=coordinatorBase(workbook.view,digest),version=intakeHash||webHash?digest({workbook:current.hash,...(intakeHash?{intake:intakeHash}:{}),...(webHash?{web:webHash}:{})}):current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
-    ControlService.remember(this.coordinatorBases,binding.sessionID,version,{base:current,...(intakeHash?{intakeHash}:{})},16);
+    ControlService.remember(this.coordinatorBases,binding.sessionID,version,{base:current,...(intakeHash?{intakeHash}:{}),...(webHash?{webHash}:{})},16);
     this.projectionFailures.delete(binding.sessionID);
     if(placement!=='compacting'&&visible===version)return {version,unchanged:true};
     // Append-only: against a visible base only the changed entries/headers (and a changed intake) are sent; first, compaction and unknown bases get the full view.
     const base=placement==='compacting'||!visible?undefined:this.coordinatorBases.get(binding.sessionID)?.get(visible);
-    const workbookChanged=!!base&&base.base.hash!==current.hash,intakeChanged=!!base&&base.intakeHash!==intakeHash;
+    const workbookChanged=!!base&&base.base.hash!==current.hash,intakeChanged=!!base&&base.intakeHash!==intakeHash,webChanged=!!base&&base.webHash!==webHash;
     const delta=workbookChanged?coordinatorDelta(workbook.view,current,base!.base):null;
-    const isDelta=!!base&&(workbookChanged?!!delta:intakeChanged);
+    // A Web block that disappeared against a base that had one cannot be expressed as a delta: full projection.
+    const isDelta=!!base&&!(webChanged&&!criticWeb)&&(workbookChanged?!!delta:(intakeChanged||webChanged));
     const mode=isDelta?'delta':'full';
-    const text='[CTF investigation context]\n'+JSON.stringify(isDelta?{mode,version,base_version:visible,...(delta?{workbook:delta}:{}),...(intakeChanged&&intake?{intake}:{})}
-      :{mode,version,workbook:workbook.view,...(methodIndex.length?{method_index:methodIndex}:{}),...(intake?{intake}:{})});
+    const text='[CTF investigation context]\n'+JSON.stringify(isDelta?{mode,version,base_version:visible,...(delta?{workbook:delta}:{}),...(intakeChanged&&intake?{intake}:{}),...(webChanged&&criticWeb?{web_knowledge_candidates:criticWeb}:{})}
+      :{mode,version,workbook:workbook.view,...(methodIndex.length?{method_index:methodIndex}:{}),...(intake?{intake}:{}),...(criticWeb?{web_knowledge_candidates:criticWeb}:{})});
     const intakeSent=!!intake&&(!isDelta||intakeChanged);
+    const criticWebSent=!!criticWeb&&(!isDelta||webChanged);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:null,version,mode,...(isDelta?{base_version:visible}:{}),placement,
       ...(methodIndex.length&&!isDelta?{method_index_count:methodIndex.length}:{}),
       ...(intakeSent?{intake:{challenges:intake!.challenges.length}}:{}),
       ...(intakeSent&&offline?{offline_knowledge_candidates:summarizeOfflineCandidateAudit([...offline.values()])}:{}),
+      ...(intakeSent&&web?{web_knowledge_candidates:summarizeWebCandidateAudit([...web.values()])}:{}),
+      ...(criticWebSent?{web_knowledge_candidates:summarizeWebCandidateAudit(criticWeb!)}:{}),
       workbook:{sent:isDelta?(delta?'entries':'none'):'full',challenges:challenges.map(c=>c.id),included_ids:workbook.included_ids,omitted_ids:workbook.view.coverage.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),failed_ids:workbook.view.coverage.failed_ids,truncated_ids:workbook.view.coverage.truncated_ids,collapsed:workbook.view.coverage.collapsed,chars:workbook.chars},
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
@@ -1569,7 +1674,8 @@ export class ControlService {
     const store=this.options.experienceStore;
     const cleanText=(text:string)=>redactProgressText(store?String(store.clean(text)):text,this.options.redactions);
     const offline=await this.offlineCandidateMap(binding,cleanText);
-    const intake=this.intakeProjection(binding,cleanText,offline);
+    const web=binding.role==='coordinator'?await this.webCandidateMap():undefined;
+    const intake=this.intakeProjection(binding,cleanText,offline,web);
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     if(signal?.aborted)throw new ControlDenied('rpc abandoned');
     if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
@@ -1584,7 +1690,7 @@ export class ControlService {
       :{mode:'full',version,...(methodIndex.length?{method_index:methodIndex}:{}),...(priorSkills?{prior_skills:priorSkills}:{}),...(skillRefs?{skill_references:skillRefs.block}:{}),...(intake?{intake}:{})};
     const text='[CTF investigation context]\n'+JSON.stringify(payload);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId??null,version,mode:payload.mode,placement,
-      method_index_count:methodIndex.length,...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),...(intake&&!supplement?{intake:{challenges:intake.challenges.length}}:{}),...(intake&&!supplement&&offline?{offline_knowledge_candidates:summarizeOfflineCandidateAudit([...offline.values()])}:{}),
+      method_index_count:methodIndex.length,...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),...(intake&&!supplement?{intake:{challenges:intake.challenges.length}}:{}),...(intake&&!supplement&&offline?{offline_knowledge_candidates:summarizeOfflineCandidateAudit([...offline.values()])}:{}),...(intake&&!supplement&&web?{web_knowledge_candidates:summarizeWebCandidateAudit([...web.values()])}:{}),
       ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`),triggers:skillRefs.delivered.map(d=>d.trigger)}}:{}),
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
@@ -1700,6 +1806,10 @@ export class ControlService {
     // V3 §2.2.2: advisory offline candidates, only when non-empty; versioned like method_index and sent only on full projections.
     const offline=isMethodRole?await this.offlineCandidates(challenge,text=>redactProgressText(String(store.clean(text)),this.options.redactions)):undefined;
     const offlineField=offline?{offline_knowledge_candidates:offline}:{};
+    // V5 §2.1.2: advisory Web candidates of an online challenge (domain-solver only), versioned by their digest and sent on full projections,
+    // compaction and any delta whose base saw a different block.
+    const webBlock=binding.role==='domain-solver'?await this.webCandidates(challenge):undefined;
+    const webHash=webBlock?digest(webBlock):undefined;
     const skillRefsResult=isMethodRole&&placement!=='compacting'?await this.takeSkillReferences(binding):undefined;
     const skillRefs=skillRefsResult?.assembled;
     const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(binding,challenge,state.publications)):null;
@@ -1708,8 +1818,8 @@ export class ControlService {
     // full: the version covers the complete store index (via its fingerprint); summary: only the mechanical summary (Recon redesign §4).
     const summary=summaryMode?indexSummary(view):null,summaryHash=summary?digest(summary):'';
     const version=summaryMode
-      ?digest({summary,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{}),...offlineField})
-      :digest({index:view.fingerprint,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{}),...offlineField});
+      ?digest({summary,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{}),...offlineField,...(webHash?{web:webHash}:{})})
+      :digest({index:view.fingerprint,state,experience,workbook:workbook?.view,...(methodIndex.length?{method_index:methodIndex}:{}),...offlineField,...(webHash?{web:webHash}:{})});
     // Per-field hashes: a delta carries only the state fields that changed, and the experience block only when the presented lesson set changed.
     const stateHashes=Object.fromEntries(Object.entries(state).map(([k,v])=>[k,digest(v)])),publicationHashes=new Map(state.publications.map(p=>[p.ref,digest(p)]));
     const experienceHash=digest({status:experience.status,lessons:lessons.map(l=>[l.id,l.version])}),wbBase=workbook?workbookBase(workbook.view,digest):null,workbookHash=wbBase?.hash??null;
@@ -1718,12 +1828,15 @@ export class ControlService {
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     if(signal?.aborted)throw new ControlDenied('rpc abandoned');
     if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
-    ControlService.remember(this.contextBases,binding.sessionID,version,{entries,state:stateHashes,publications:publicationHashes,experience:experienceHash,workbook:wbBase,summary:summaryHash},16);
+    ControlService.remember(this.contextBases,binding.sessionID,version,{entries,state:stateHashes,publications:publicationHashes,experience:experienceHash,workbook:wbBase,summary:summaryHash,...(webHash?{webHash}:{})},16);
     this.projectionFailures.delete(binding.sessionID);
     // A pending one-shot skill_references block is never part of the version; it rides on the next projection even when the version is unchanged.
     if(placement!=='compacting'&&visible===version&&!skillRefs)return {version,unchanged:true};
     // Append-only: a visible base yields only what changed since it; otherwise (first, compaction, restart) the full projection.
-    const base=placement==='compacting'||!visible?undefined:this.contextBases.get(binding.sessionID)?.get(visible);
+    const visibleBase=placement==='compacting'||!visible?undefined:this.contextBases.get(binding.sessionID)?.get(visible);
+    // A Web block that disappeared against a base that had one cannot be expressed as a delta: full projection.
+    const base=visibleBase&&visibleBase.webHash!==webHash&&!webBlock?undefined:visibleBase;
+    const webDelta=!!base&&base.webHash!==webHash&&!!webBlock;
     const isInitialFull=!base&&!visible&&placement!=='compacting'&&!this.presentedSessions.has(binding.sessionID);
     const priorSkills=isInitialFull&&isMethodRole?this.resolvePriorSkills(binding,installed):undefined;
     const changed=base?view.all.filter(e=>base.entries.get(e.id)!==entries.get(e.id)):[];
@@ -1732,7 +1845,7 @@ export class ControlService {
     const repeats=summaryMode?repeatsOf(view.all,base?changed.filter(e=>e.status!=='running'):[]):[];
     const recentRepeats=summaryMode&&!base?new Map(repeatsOf(view.all,view.all.filter(e=>view.recent.some(r=>r.id===e.id))).map(r=>[r.id,r.repeat_of])):new Map();
     const current_question={source:'the native dispatch message of this session, kept unmodified in history',execution:[...this.executions.values()].find(e=>e.childID===binding.sessionID&&e.state==='running')?.ref??null,role:binding.role};
-    const methodFields=!base?{...(methodIndex.length?{method_index:methodIndex}:{}),...offlineField,...(priorSkills?{prior_skills:priorSkills}:{})}:{};
+    const methodFields=!base?{...(methodIndex.length?{method_index:methodIndex}:{}),...offlineField,...(webBlock?{web_knowledge_candidates:webBlock}:{}),...(priorSkills?{prior_skills:priorSkills}:{})}:{};
     const payload:any=summaryMode
       ?(base?{mode:'delta',version,base_version:visible,...(base.summary!==summaryHash?{index_summary:summary}:{}),...(repeats.length?{repeats}:{}),
           ...ControlService.stateDelta(state,stateHashes,publicationHashes,base),...workbookPart(),...(base.experience!==experienceHash?{experience}:{})}
@@ -1744,12 +1857,13 @@ export class ControlService {
         :{mode:'full',version,current_question,
           index:{entries:view.index,coverage:view.coverage},recent:view.recent,state,...workbookPart(),experience,interpretation:view.interpretation,
           guidance:FULL_INDEX_GUIDANCE,...methodFields});
+    if(webDelta)payload.web_knowledge_candidates=webBlock;
     if(skillRefs)payload.skill_references=skillRefs.block;
     const text='[CTF investigation context]\n'+JSON.stringify(payload);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId,version,
       ...(base?{base_version:visible}:{}),mode:payload.mode,placement,record_ids:summaryMode?[]:payload.index.entries.map((e:any)=>e.id),recent_ids:base?[]:view.recent.map(s=>s.id),coverage:summaryMode?{total:view.all.length}:payload.index.coverage,
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8'),experience_refs:lessons.map(l=>`lesson:${l.id}@${l.version}`),retrieval:{query:signals.query??null,signals:signals.signals},
-      ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(offline&&!base?{offline_knowledge_candidates:summarizeOfflineCandidateAudit(offline)}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
+      ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(offline&&!base?{offline_knowledge_candidates:summarizeOfflineCandidateAudit(offline)}:{}),...(webBlock&&(!base||webDelta)?{web_knowledge_candidates:summarizeWebCandidateAudit(webBlock)}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
       ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`),triggers:skillRefs.delivered.map(d=>d.trigger)}}:{}),
       ...(workbook?{workbook:{hash:workbookHash,sent:!base?'full':base.workbook?.hash!==workbookHash?'entries':false,included_ids:workbook.included_ids,omitted_ids:workbook.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),chars:workbook.chars}}:{}),
       index_mode:settings.index,repeat_ids:summaryMode?[...repeats.map(r=>r.id),...recentRepeats.keys()]:[]};
@@ -2390,11 +2504,17 @@ export class ControlService {
       // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
       // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
       const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
-      if (!hints.length) return reply;
+      // V5 §2.1.2: non-empty Web candidates per online challenge; the key is omitted when none.
+      const webEligible = this.webGuidanceOn() && (this.options.challenges ?? []).some(c => c.target !== null);
+      if (!hints.length && !webEligible) return reply;
       return { execute: async () => {
+        let out: Record<string, unknown> = reply;
         const undeliveredSkillRefs: Record<string, string[]> = {};
         for (const [id, delivered] of hints) { const refs = (await this.undeliveredSkillRefs(delivered)).undelivered_skill_refs; if (refs?.length) undeliveredSkillRefs[id] = refs; }
-        return Object.keys(undeliveredSkillRefs).length ? { ...reply, undeliveredSkillRefs } : reply;
+        if (Object.keys(undeliveredSkillRefs).length) out = { ...out, undeliveredSkillRefs };
+        const web = webEligible ? await this.webCandidateMap().catch(() => undefined) : undefined;
+        if (web) out = { ...out, webKnowledgeCandidates: Object.fromEntries(web) };
+        return out;
       } };
     }
     if (name === 'progress.note') {
@@ -2430,14 +2550,21 @@ export class ControlService {
         const declared=this.declarations.get(binding.sessionID)??new Map<Role,string>();
         declared.set(role,challenge!);this.declarations.set(binding.sessionID,declared);
         if(version)this.versions.set(binding.sessionID+'/'+role,version);
-        this.record(binding.sessionID,'assign',true,undefined,{role,challenge,version});return {challenge,version};
+        // V5 §2.2.1: non-blocking Closure-to-Critic reminder; omitted (and absent from the audit) unless the review condition holds.
+        const warnings=role==='domain-solver'&&this.criticReviewRecommended(challenge!,Date.now())
+          ?[redactProgressText(`${challenge}: closures_since_review=${this.closuresSinceReview(challenge!)} with no candidate and no recovery-critic review since closure — dispatch recovery-critic (0 jobs, read-only) before continuing the same domain-solver route`,this.options.redactions)]:[];
+        this.record(binding.sessionID,'assign',true,undefined,{role,challenge,version,...(warnings.length?{warnings}:{})});return {challenge,version,...(warnings.length?{warnings}:{})};
       };
+      // V5 §2.1.2: delivered files are read in the serial section; the candidate and installed-skill reads happen outside it.
+      const webRefs=role==='domain-solver'&&this.contextSettings().skillReferences&&this.webGuidanceOn()&&this.options.challenges?.find(c=>c.id===challenge)?.target;
+      const extras=async(hint:{deliveredFiles:Set<string>}|null,delivered:Set<string>|null)=>({...(hint?await this.undeliveredSkillRefs(hint.deliveredFiles):{}),...(delivered?await this.recommendedSkillRefs(challenge!,delivered):{})});
       if(version)return {execute:async()=>{await this.packages.candidateBytes(this.options.runId??'run',challenge!,version,()=>this.live(binding));
-        const committed=await this.serial(commit);const hint=this.skillRefsHintState(role,challenge!);return hint?{...committed,...await this.undeliveredSkillRefs(hint.deliveredFiles)}:committed;}};
+        const committed=await this.serial(commit);const hint=this.skillRefsHintState(role,challenge!),delivered=webRefs?this.deliveredFilesSinceRedirect(challenge!):null;
+        return hint||delivered?{...committed,...await extras(hint,delivered)}:committed;}};
       const committed=commit();
       // r21: the committed declaration is unchanged; only the installed-skill read happens outside the queue.
-      const hint=this.skillRefsHintState(role,challenge!);
-      return hint?{execute:async()=>({...committed,...await this.undeliveredSkillRefs(hint.deliveredFiles)})}:committed;
+      const hint=this.skillRefsHintState(role,challenge!),delivered=webRefs?this.deliveredFilesSinceRedirect(challenge!):null;
+      return hint||delivered?{execute:async()=>({...committed,...await extras(hint,delivered)})}:committed;
     }
     if(name==='verification.read') {
       if(binding.role!=='coordinator')throw new ControlDenied('tool not permitted');
@@ -2620,6 +2747,8 @@ export class ControlService {
                 return admission;
               } });
             if(!captured) throw new ControlDenied('http capture');
+            // V5 §2.1.2: closed reasons of the final response headers only (redirect hops are not observed).
+            this.observeWebHttpHeaders(challengeId,(response as {headers?:unknown}).headers);
             operation.outcome={status:captured.http.status,bodySha256:createHash('sha256').update(captured.bytes).digest('hex'),bodyBytes:captured.bytes.length,complete:captured.complete};
             if(operation.execution) {this.outputSources.set(resource,{source:{...this.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,seq:this.seq});operation.outputKeys=[resource];}
             result=operation.execution?{...response,resource}:response;
@@ -2649,6 +2778,7 @@ export class ControlService {
                     return admission;
                   } });
                 if (!captured) throw new ControlDenied('http capture');
+                this.observeWebHttpHeaders(challengeId, (response as { headers?: unknown }).headers);
                 if (operation.execution) {
                   this.outputSources.set(itemResource, {source:{...this.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,seq:this.seq});
                   (operation.outputKeys ??= []).push(itemResource);
@@ -2656,6 +2786,7 @@ export class ControlService {
                 return { ok: true, ...response, ...(operation.execution ? { resource: itemResource } : {}) };
               } catch (error) {
                 if (operation.controller.signal.aborted) return { ok: false, error: operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' };
+                if (error instanceof HttpRefused && error.code === 'connection reset') this.noteWebConnectionReset(challengeId);
                 return { ok: false, error: error instanceof HttpRefused ? error.code : 'error' };
               }
             }));
@@ -2835,6 +2966,8 @@ export class ControlService {
           const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused || error instanceof CallbackRefused ? error.code :
             operation.controller.signal.aborted ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'failed';
           this.settleResource(operation, reason);
+          // V5 §2.1.2: only a managed single-request `connection reset` refusal counts; aborts, timeouts and cancellations never do.
+          if (name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && error.code === 'connection reset') this.noteWebConnectionReset(binding.challengeId!);
           // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
           const unreachable = reason === 'connection refused' ? this.reachability.fact(binding.challengeId!) : undefined;
           // Callback quota refusals keep their counters (scope, kind, count, limit) in the audit detail.
