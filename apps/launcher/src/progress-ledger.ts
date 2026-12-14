@@ -271,7 +271,15 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       if (typeof detail.outcomeFingerprint === 'string' && /^[0-9a-f]{1,32}$/.test(detail.outcomeFingerprint)) facts.outcomeFingerprint = detail.outcomeFingerprint;
       return facts;
     }
-    case 'solver.closure': return pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs', 'modelCalls', 'closureAfterModelCalls'], redactions);
+    case 'solver.closure': {
+      const facts = pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs', 'modelCalls', 'closureAfterModelCalls'], redactions);
+      // V6 §2.1.3: turn wall-clock facts only as finite numbers; strings, booleans, arrays, null and NaN/Infinity never reach the projection.
+      for (const key of ['turnElapsedMs', 'closureAfterTurnMs'] as const) {
+        const v = detail[key];
+        if (typeof v === 'number' && Number.isFinite(v)) facts[key] = v;
+      }
+      return facts;
+    }
     case 'tool.before': case 'tool.execute': case 'tool.after': return pick(detail, ['tool', 'callID', 'result'], redactions);
     case 'assign': case 'assign.clear': return pick(detail, ['role', 'challenge', 'version', 'cleared'], redactions);
     case 'dispatch.register': case 'dispatch.resume': return pick(detail, ['role', 'callID', 'taskId', 'challengeId', 'version', 'argsFingerprint', 'declarationConsumed'], redactions);

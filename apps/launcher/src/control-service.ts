@@ -150,6 +150,11 @@ export interface RunBudget {
   solverClosureNoCandidateReserveMs?: number;
   /** Role-review design §3.2 (M5): admitted model calls within one domain-solver execution after which it switches to closure. Safe integer >= 1; absent means OFF. */
   solverClosureAfterModelCalls?: number;
+  /**
+   * V6 §2.1 (turn_wall_clock): wall-clock ms since one domain-solver execution's dispatchedAt (new dispatch or task_id resume) after which it
+   * switches to soft closure. Safe integer >= 1; absent means OFF. Never interrupts an in-flight model request or tool.
+   */
+  solverClosureAfterTurnMs?: number;
   /** V3 §2.1.1: single model request wait limit (ms, 1..2147483647); absent means no host request watchdog. */
   modelRequestTimeoutMs?: number;
   /** V3 §2.1.1: response-header wait limit (ms, 1..2147483647, <= modelRequestTimeoutMs); passed to the engine. */
@@ -505,6 +510,8 @@ export class ControlService {
     if (stagnation !== undefined && (!Number.isSafeInteger(stagnation) || stagnation < 2)) throw new Error('invalid solver stagnation threshold');
     if (reserve !== undefined && (!Number.isSafeInteger(reserve) || reserve <= 0)) throw new Error('invalid solver closure reserve');
     if (afterCalls !== undefined && (!Number.isSafeInteger(afterCalls) || afterCalls < 1)) throw new Error('invalid solver closure model calls');
+    const afterTurnMs = options.budget.solverClosureAfterTurnMs;
+    if (afterTurnMs !== undefined && (!Number.isSafeInteger(afterTurnMs) || afterTurnMs < 1)) throw new Error('invalid solver closure after turn ms');
     const noCandidateReserve = options.budget.solverClosureNoCandidateReserveMs;
     if (noCandidateReserve !== undefined && (!Number.isSafeInteger(noCandidateReserve) || noCandidateReserve <= 0 || reserve === undefined || noCandidateReserve > reserve)) {
       throw new Error('invalid solver closure no-candidate reserve');
@@ -1166,7 +1173,7 @@ export class ControlService {
     const run=this.options.runId??'run',challenge=binding.challengeId!,quota=this.reconTurns.get(challenge);
     const execution=[...this.executions.values()].find(e=>e.childID===binding.sessionID&&e.state==='running');
     const handoffs=view.all.filter(e=>e.kind==='handoff').map(e=>e.id);
-    const now=Date.now(),turn=this.turnExecution(binding),solver=this.refreshSolverClosure(binding);
+    const now=Date.now(),turn=this.turnExecution(binding),solver=this.refreshSolverClosure(binding,now);
     return {
       in_flight:{record_ids:view.in_flight_ids,resources:this.resourceSnapshot().filter(r=>r.run===run&&r.challengeId===challenge&&r.state!=='settled').map(r=>({session:r.sessionID,callID:r.callID,tool:r.tool,state:r.state,job:r.job??null,deadline:r.deadline}))},
       publications:this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===challenge).map(p=>({ref:p.ref,kind:p.source.kind,session:p.source.sessionID??null,sha256:p.sha256,size:p.size})),
@@ -2217,8 +2224,23 @@ export class ControlService {
     const turn = this.turnExecution(binding);
     if (turn) turn.modelCalls = (turn.modelCalls ?? 0) + 1;
     // M5 model-call trigger: this call is admitted; later new exploration in the same execution is refused.
-    const afterCalls = this.options.budget.solverClosureAfterModelCalls;
-    if (turn && binding.role === 'domain-solver' && afterCalls !== undefined && turn.modelCalls! >= afterCalls)
+    const afterCalls = this.options.budget.solverClosureAfterModelCalls, afterTurnMs = this.options.budget.solverClosureAfterTurnMs;
+    if (turn && binding.role === 'domain-solver' && afterTurnMs !== undefined) {
+      // V6 §2.1.2: with the turn wall-clock trigger configured, one `now` and a strict order: time_reserve, turn_wall_clock, turn_model_calls.
+      // Neither trigger refuses this already-admitted call; they only switch later new exploration of the same execution.
+      const now = Date.now(), closure = this.solverClosure(turn);
+      if (closure.state === 'exploration') {
+        const tr = this.challengeTimeReserve(turn.challengeId, now, binding.expiresAt, turn.run);
+        if (tr?.active) this.enterSolverClosure(binding.sessionID, turn, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: tr.remainingMs, reserveMs: tr.effectiveReserveMs });
+      }
+      if (closure.state === 'exploration' && typeof turn.dispatchedAt === 'number') {
+        const turnElapsedMs = Math.max(0, now - turn.dispatchedAt);
+        if (turnElapsedMs >= afterTurnMs)
+          this.enterSolverClosure(binding.sessionID, turn, closure, 'turn_wall_clock', { trigger: 'turn_wall_clock', turnElapsedMs, closureAfterTurnMs: afterTurnMs });
+      }
+      if (closure.state === 'exploration' && afterCalls !== undefined && turn.modelCalls! >= afterCalls)
+        this.enterSolverClosure(binding.sessionID, turn, closure, 'turn_model_calls', { trigger: 'turn_model_calls', modelCalls: turn.modelCalls, closureAfterModelCalls: afterCalls });
+    } else if (turn && binding.role === 'domain-solver' && afterCalls !== undefined && turn.modelCalls! >= afterCalls)
       this.enterSolverClosure(binding.sessionID, turn, this.solverClosure(turn), 'turn_model_calls', { trigger: 'turn_model_calls', modelCalls: turn.modelCalls, closureAfterModelCalls: afterCalls });
     this.admitted++;
     const requestMessageIDs = new Set(Array.isArray(body.requestMessageIDs) ? body.requestMessageIDs.filter((id): id is string => typeof id === 'string') : []);
@@ -2278,8 +2300,8 @@ export class ControlService {
 
   /** Any M5 domain-solver closure trigger is configured. */
   private solverClosureConfigured(): boolean {
-    const { solverStagnationThreshold, solverClosureReserveMs, solverClosureAfterModelCalls } = this.options.budget;
-    return solverStagnationThreshold !== undefined || solverClosureReserveMs !== undefined || solverClosureAfterModelCalls !== undefined;
+    const { solverStagnationThreshold, solverClosureReserveMs, solverClosureAfterModelCalls, solverClosureAfterTurnMs } = this.options.budget;
+    return solverStagnationThreshold !== undefined || solverClosureReserveMs !== undefined || solverClosureAfterModelCalls !== undefined || solverClosureAfterTurnMs !== undefined;
   }
   /** The running domain-solver execution of this session, when any M5 trigger is configured. */
   private solverExecution(sessionID: string): Execution | undefined {
@@ -2296,15 +2318,24 @@ export class ControlService {
     closure.state = 'closure'; closure.reason = reason;
     this.record(sessionID, 'solver.closure', true, undefined, { challengeId: execution.challengeId, execution: execution.ref, ...detail });
   }
-  /** Time-reserve trigger (M5): the shared r32 time-reserve fact against the binding's expiry; returns the execution's current phase (one-way closure). */
-  private refreshSolverClosure(binding: Binding): SolverClosure | undefined {
+  /**
+   * Time-reserve trigger (M5) then turn wall-clock trigger (V6 §2.1.2), both against one `now`; returns the execution's current phase (one-way closure).
+   * The wall-clock trigger needs a numeric dispatchedAt, so a hand-built execution without it never enters turn_wall_clock.
+   */
+  private refreshSolverClosure(binding: Binding, now: number = Date.now()): SolverClosure | undefined {
     if (binding.role !== 'domain-solver') return;
     const execution = this.solverExecution(binding.sessionID);
     if (!execution) return;
     const closure = this.solverClosure(execution);
     if (closure.state === 'exploration') {
-      const tr = this.challengeTimeReserve(execution.challengeId, Date.now(), binding.expiresAt, execution.run);
+      const tr = this.challengeTimeReserve(execution.challengeId, now, binding.expiresAt, execution.run);
       if (tr?.active) this.enterSolverClosure(binding.sessionID, execution, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: tr.remainingMs, reserveMs: tr.effectiveReserveMs });
+    }
+    const afterTurnMs = this.options.budget.solverClosureAfterTurnMs;
+    if (closure.state === 'exploration' && afterTurnMs !== undefined && typeof execution.dispatchedAt === 'number') {
+      const turnElapsedMs = Math.max(0, now - execution.dispatchedAt);
+      if (turnElapsedMs >= afterTurnMs)
+        this.enterSolverClosure(binding.sessionID, execution, closure, 'turn_wall_clock', { trigger: 'turn_wall_clock', turnElapsedMs, closureAfterTurnMs: afterTurnMs });
     }
     return closure;
   }

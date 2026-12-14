@@ -39,6 +39,7 @@ mode: subagent
   - 假設被支持或否定時以新條目取代；歷史 `recon` 的現行 `hypotheses` 也可直接 `supersedes` 更新或關閉；自己的事實不成立時以 `refuted` 取代；
   - 新解釋寫 open `hypotheses`，需他人回答的寫 `questions`。
 - 空工作簿首輪完成初探（結構、入口、關鍵假設與首個最小判別實驗）即先寫工作簿交回，不長回合空白。
+- 長探索中每完成約 4–6 次有效實驗，或準備切換路線、投入重型構造前，先把已確認的 `facts`／`hypotheses`／`refuted` 寫入工作簿；不只存在私有上下文，以免硬超時隔離時遺失。
 - 讀懂檢查或過濾實作時，分開核對單次比較規則與實際覆蓋的元素、迭代、分支或呼叫點；未核實覆蓋前 `scope` 只寫局部。
 - 涵蓋多層／多元素的約束 `facts`／`refuted`，`scope` 寫明實測的層級／位置或實際核對的執行期驗證函式；未實測位置不寫成全量禁止。
 - 離線掃描「零命中」寫成排除前，`scope` 寫明篩選條件；取得新實作約束後不沿用舊掃描關閉路線。
@@ -47,7 +48,7 @@ mode: subagent
 - Coordinator 的條目不能改；衝突時寫附證據的新條目並指出條目 id。
 
 ## 交回
-- 問題已回答、停止條件達成、無新進展或準備轉向無關深挖時交回，不跑到 deadline。`budget` 的 `remaining_min`、`turn_elapsed_min`、`turn_model_calls` 是宿主進度事實；若本 run 配置 M5 時間保留量（`solverClosureReserveMs`／`solverClosureNoCandidateReserveMs`）或呼叫上限（`solverClosureAfterModelCalls`），達門檻將切入 `solver closure` 停用新探索工具（不直接強制中止會話）。
+- 問題已回答、停止條件達成、無新進展或準備轉向無關深挖時交回，不跑到 deadline。`budget` 的 `remaining_min`、`turn_elapsed_min`、`turn_model_calls` 是宿主進度事實；若本 run 配置 M5 時間保留量（`solverClosureReserveMs`／`solverClosureNoCandidateReserveMs`）、單輪時間門檻（`solverClosureAfterTurnMs`，原因 `turn_wall_clock`）或呼叫上限（`solverClosureAfterModelCalls`），達門檻將切入 `solver closure` 停用新探索工具（不直接強制中止會話）。
 - `closure.state` 為 `closure` 或工具以 `solver closure` 被拒時，停止新探索，完成必要發布與工作簿更新後交回並說明 `closure.reason`。
 - 交回前更新工作簿，取代自己的中間條目，視圖有省略時合併。交回寫本輪回答了什麼、原因、建議的下一個問題與條目 id，保留「線索 → 步驟與去敏參數 → 觀察與證據 → 失敗與轉向 → 未驗證項」與經驗引用。
 - 私有 work 或交回文字中的候選不算登記；須發布、寫 `candidate` 並以 `ctf_package_publish` 固定，交回 version 由 Coordinator 決定提交或送驗。

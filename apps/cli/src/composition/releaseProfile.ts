@@ -125,6 +125,8 @@ export interface ReleaseProfile {
     solverStagnationThreshold?: number; solverClosureReserveMs?: number; solverClosureAfterModelCalls?: number;
     /** r27: smaller wall-clock reserve (positive integer ms, ≤ solverClosureReserveMs, which it requires) used while the challenge has no active proposed workbook candidate and no package published in this run. Absent keeps the single reserve. */
     solverClosureNoCandidateReserveMs?: number;
+    /** V6 §2.1: wall-clock ms (safe integer ≥1) since one domain-solver execution was dispatched or resumed after which it enters soft closure (turn_wall_clock). Absent means disabled. */
+    solverClosureAfterTurnMs?: number;
     /** V3 §2.1.1: per-request model limits in ms (safe integers 1..2147483647, never false). Header and stream-idle limits must not exceed the request limit.
      * Configured values override every declared provider's OpenCode `timeout`/`headerTimeout`/`chunkTimeout`. Absent keeps the engine defaults. */
     modelRequestTimeoutMs?: number; modelHeaderTimeoutMs?: number; modelStreamIdleTimeoutMs?: number;
@@ -191,7 +193,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('invalid budget');
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
-  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs',
+  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs', 'solverClosureAfterTurnMs',
     'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
@@ -227,6 +229,10 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   const solverAfterCalls = budget.solverClosureAfterModelCalls;
   if (solverAfterCalls !== undefined && (typeof solverAfterCalls !== 'number' || !Number.isSafeInteger(solverAfterCalls) || solverAfterCalls < 1)) {
     throw new Error('invalid budget.solverClosureAfterModelCalls');
+  }
+  const solverAfterTurnMs = budget.solverClosureAfterTurnMs;
+  if (solverAfterTurnMs !== undefined && (typeof solverAfterTurnMs !== 'number' || !Number.isSafeInteger(solverAfterTurnMs) || solverAfterTurnMs < 1)) {
+    throw new Error('invalid budget.solverClosureAfterTurnMs');
   }
   const solverNoCandidateReserve = budget.solverClosureNoCandidateReserveMs;
   if (solverNoCandidateReserve !== undefined && (typeof solverNoCandidateReserve !== 'number' || !Number.isSafeInteger(solverNoCandidateReserve) || solverNoCandidateReserve <= 0

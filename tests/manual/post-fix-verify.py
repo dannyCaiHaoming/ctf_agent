@@ -195,7 +195,7 @@ DENIAL_REASON_KEYS: dict[str, str] = {
 
 
 # Closed closure-trigger whitelist (progress-ledger.ts writes facts.trigger). Anything else is `other`.
-ALLOWED_CLOSURE_REASONS = frozenset({"turn_model_calls", "stagnation", "time_reserve"})
+ALLOWED_CLOSURE_REASONS = frozenset({"turn_model_calls", "turn_wall_clock", "stagnation", "time_reserve"})
 # Closed dispatch-role set for registered dispatch totals (first dispatches and re-dispatches together).
 DISPATCH_ROLES = ("domain-solver", "recovery-critic", "engineer", "verifier")
 
@@ -710,6 +710,37 @@ def self_test() -> None:
             assert "SYNTH-CLOSURE-MARKER" not in text and "/synthetic/leak" not in text, text
         # The original run's legacy facts.reason still maps onto the whitelist.
         assert r["closures"]["byReason"] == {"turn_model_calls": 1}, r
+
+        # V6 §2.1.3: turn_wall_clock is a whitelisted closure key; its numeric facts never alter attribution,
+        # and a dynamic marker in facts.reason never leaks.
+        wall_dir = root / "runs" / "synthetic-wall-clock"
+        (wall_dir / "evidence").mkdir(parents=True)
+        (wall_dir / "evidence" / "control-audit.json").write_text(
+            json.dumps([{"seq": 1, "op": "dispatch.register", "allow": True, "detail": {"role": "domain-solver"}}]),
+            encoding="utf-8",
+        )
+        wall_marker = "SYNTH-WALL-MARKER-4c1d path=/synthetic/wall"
+        (wall_dir / "progress.jsonl").write_text(
+            "\n".join(
+                json.dumps(line)
+                for line in [
+                    {"seq": 40, "op": "solver.closure",
+                     "facts": {"trigger": "turn_wall_clock", "turnElapsedMs": 600001, "closureAfterTurnMs": 600000}},
+                    {"seq": 41, "op": "solver.closure", "facts": {"trigger": "", "reason": "turn_wall_clock"}},
+                    {"seq": 42, "op": "solver.closure", "facts": {"trigger": "turn_wall_clock", "reason": wall_marker}},
+                    {"seq": 43, "op": "solver.closure", "facts": {"trigger": "turn_wall_clock_extra"}},
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        wd = analyze_run(wall_dir)
+        assert wd["closures"]["total"] == 4, wd
+        assert wd["closures"]["byReason"] == {"turn_wall_clock": 3, "other": 1}, wd
+        wd_md = render_markdown({"runs": [wd]})
+        assert "| 4 (other=1, turn_wall_clock=3) **CHECK** | 1 |" in wd_md, wd_md
+        for text in (json.dumps(wd), wd_md):
+            assert "SYNTH-WALL-MARKER" not in text and "/synthetic/wall" not in text, text
 
     print("self-test ok")
 

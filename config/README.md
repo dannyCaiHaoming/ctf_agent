@@ -69,6 +69,10 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 - `maxChildReliabilityStops`（`0..10`）：非 root 子會話遇模型超時／斷流／`provider_error` 時容許隔離中止並保留已落盤工件的次數上限（啟用任一模型可靠性欄位而省略時預設 `2`；設 `0` 停用隔離直接停全 run）。
 - `requireVerification`（布林，預設 `false`）：設為 `true` 時一律拒絕 `oracle-first`，強制每題必經獨立 Verifier 實證檢驗後方可提交。
 
+### 單輪牆鐘軟關閉（`budget.solverClosureAfterTurnMs`）
+
+可選安全正整數毫秒（`1..9007199254740991`），省略即停用；詳見 [V6 規格](../docs/superpowers/specs/2026-12-14-design-v6-turn-wall-clock-closure-and-workbook-persistence.md) §2.1。domain-solver 單次執行自派發（或 `task_id` 續接）起算的牆鐘時間達門檻時進入 closure（觸發原因 `turn_wall_clock`），停止接納 `http.request`、`http.batch`、`job.run`、`callback.create` 等新探索工具，工作簿、發布與讀取類工具保持可用。判定順序為 `time_reserve` → `turn_wall_clock` → `turn_model_calls`，以首次實際觀測進入者為準；屬軟關閉，不中斷在途模型請求或工具，也不保證硬牆鐘封頂。進入當下即寫入 `solver.closure` 審計並計入 `closuresSinceReview`；`progress.jsonl` 只輸出有限數值的 `turnElapsedMs`／`closureAfterTurnMs`。既有 `eval-*` 範例檔不含此欄位。
+
 ## DeepSeek 官方 API
 
 在倉庫根目錄的 `.env` 設置 `DEEPSEEK_API_KEY`（欄位範例見 `.env.example`）。launcher 從當前目錄讀取 `.env`，已有進程環境變量優先；密鑰只注入受管 OpenCode 進程，不寫入產品資產或 JSON 配置。`.env` 已被 Git 忽略。
