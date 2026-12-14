@@ -1,6 +1,6 @@
 # Web Dynamic Knowledge Guidance & Closure-to-Critic Discipline V5：線上 Web 技術棧知識候選引導與首輪 Closure 審查閉環設計
 
-狀態（2026-12-14）：V5 已落地並通過 L1／L2 驗收（104 檔／1,637 測試、L2 Mock 7/7）；派單 2 因 Opus 額度上限改由 GLM 5.4 回退完成；L3 線上 Web 實測待授權。
+狀態（2026-12-14）：V5 已提交 `ec5972c` 並完成 `cutter`／`speed-web2` 授權 L3 並發實測（`speed-web2` 翻正 SOLVED `719s`、`cutter` 未解惟實證 V5-1 3/3 送達與 V4 Phase B 隔離）。
 
 本文件承接 [自主求解能力增強 V1](2026-12-13-design-v1-autonomous-solving-capability-enhancement.md)、[Capability Activation & Reliability V3](2026-12-13-design-v3-capability-activation-and-reliability.md) 與 [Delivery & Empirical Verification Redesign V4](2026-12-14-design-v4-delivery-and-empirical-verification.md)，針對 2026-12-14 授權並發實跑 `cutter` 與 `speed-web2`（批次 `eval-v4-web-20261214-cutter-web2`，`HEAD=57b213b`，`0/2 SOLVED`）暴露的**中段探索瓶頸**，以最小、確定性、零過擬合的宿主工程與提示對齊補齊兩項關鍵缺口：
 
@@ -140,4 +140,25 @@
   2. `ControlService` 整合與版本／Delta 一致性（Coordinator 工作簿路徑於有可用 `base` 時推播 `intake` delta、無 `base` 或 `prepareReferenceContext` 無工作簿路徑於 `intake` 變更時推播 `full`；Critic 完整投影與 delta 重建一致性＋獨立斷言 `workbook.chars <= 12000` 與 `web_knowledge_candidates <= 1536` UTF-8 bytes；Solver 完整／delta／compacting 重建一致性；`challenge.assign` `recommended_skill_refs` 過濾已送達檔且 `skillReferences: false` 時省略；`progress.read` `webKnowledgeCandidates`；`context.webKnowledgeGuidance: false` 與 `methodIndex: false` 雙關閉守衛；新增資料流與 `context.presented` 審計零 header／cookie／JWT 原文外洩）；
   3. `V5-2` Closure-to-Critic 契約（`turn_model_calls` 與 `stagnation` 首次無候選 closure 觸發 `decisionFacts.criticReviewRecommended=true`、插件 `decisionLine()` 渲染 `critic_review_recommended=true` 與 `challenge.assign` 非阻斷 `warnings`；無 `experienceStore`／`workbook: false`／有 `proposed` 候選／已打包／已進 `time_reserve`／目標不可達／已有新 Critic note 七種負例皆不誤觸發）。
 - **L2（真實本地執行期，零真實模型）**：`tests/manual/model-reliability-check.mts --json`（7/7 零回歸）。
-- **L3（真實 DeepSeek V4.1 Web 實測，須另行授權）**：本期不自動重跑線上 Web 靶場；待全部 L1／L2 驗收通過後，由使用者另行授權對 `cutter`、`speed-web2`（或 4 道未解 Web 題）進行實跑驗證。
+- **L3（真實 DeepSeek V4.1 線上 Web 授權實測，見 §5）**：已於 `HEAD=ec5972c` 完成 `cutter` 與 `speed-web2` 並發實跑（`1/2 SOLVED`）。
+
+## 5. 授權 L3 線上 Web 實測結果（`HEAD=ec5972c`）
+
+- **批次與條件**：`eval-v5-web-20261214-cutter-web2`（`cutter`、`speed-web2` 並發 `parallel=2`、`local-docker`、`--experience-db isolated`、`volcano-plan/volcengine/deepseek-v4.1-flash`、`eval-baseline` 單題 `20m / 120 calls / 16 jobs / 800K tok / closure=24` ＋ `180s/90s/r=1`、`maxChildReliabilityStops=2`、`requireVerification=false`、`webKnowledgeGuidance=true`）；全部容器乾淨回收。
+
+| 題目 | 結果 | 耗時 | 呼叫（Coord/Solver/Critic） | 已觀測 Tokens | Jobs | HTTP（成功/未回） | `web_knowledge_candidates` | 實際送達參考檔 | `childIsolatedStops` |
+| --- | --- | ---: | --- | ---: | ---: | --- | --- | --- | ---: |
+| **`speed-web2`** | **SOLVED**（`oracle-first`） | `719s`（12.0m） | `58`（11/44/3） | `188,758` | `6` | `54 / 0` | `0`（無標準技術棧頭） | `0`（無盲猜錯檔） | `0` |
+| **`cutter`** | 未解 | `1,195s`（19.9m） | `55`（12/43/0） | `184,293` | `11` | `51 / 0` | 命中 `http_header_python_web`（`t=62.7s` Solver delta、`t=864.4s` Coord delta） | 3/3 精準送達（`runtime-boundaries`、`cve-python-php`、`file-upload-and-path`，於 `t=882.3s`） | `1`（#27 `180.4s` 超時隔離未殺全 run） |
+
+### 5.1 實證成果與新定位的結構缺口
+
+1. **三項機制均獲真實 L3 實證**：
+   - **V5-2**：`speed-web2` 於 `seq=255` 觸發首輪 `turn_model_calls` closure 後，Coordinator 企圖於 `seq=352` 直接續派 Solver 遭 `challenge.assign` 非阻斷 `warnings` 提醒，隨即改派 `recovery-critic`（`seq=389`）後於第 2 輪一次打包並以 `oracle-first` 正式 **SOLVED**（打破過去 4 輪未解）。
+   - **V5-1**：`cutter` 於 `t=62.7s` 首次 HTTP 即精準命中 `http_header_python_web` 並於次輪全數送達 3 份對題 Python 參考檔（對比 V4 的 0/3）。
+   - **V4 Phase B**：`cutter` Solver #1 遇單筆 `180.4s` `model_request_timeout` 時觸發 `childIsolatedStops=1` 單獨隔離子會話、保留主會話與 HTTP 訊號並成功續派 Solver #2。
+2. **新定位之 `cutter` 三層結構缺口（非單純小修補可解）**：
+   - `solverClosureAfterModelCalls=24` 只計呼叫次數、不計單輪牆鐘：長思考呼叫（`35s–136s`）讓 23 次呼叫吃掉 `14.4` 分鐘（72% 總預算）卻尚未觸發 closure；
+   - Solver #1 前 14.4 分鐘寫入 `0` 條工作簿紀錄，遭 `model_request_timeout` 硬中斷隔離後工作簿為空，即使立即派 Critic 亦缺乏可審查事實；
+   - 雖然 `t=62.7s` 即偵測出 `http_header_python_web`，但 `skillCalls=0` 使 3 份參考檔延至 `t=882.3s`（僅餘 5 分鐘）才透過下輪 `dispatch` 送達。
+3. **未覆蓋邊界**：`MHGA`、`speed-web4` 與歷史 5 道已解 Web 題回歸尚未授權實測。
