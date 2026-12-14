@@ -1,6 +1,6 @@
 # Turn Wall-Clock Soft Closure & Mid-Turn Workbook Persistence V6：單輪牆鐘軟關閉與中途落盤紀律設計
 
-狀態（2026-12-14）：V6 實作已通過 L1 契約（104 檔／1,647 測試與 Python 自檢）及 L2 Mock 7/7 可靠性回歸；L3 真實 Web 實測待另行授權。
+狀態（2026-12-14）：V6 已提交 `da16ca7`，通過 L1（104 檔／1,647 測試）與 L2 Mock 7/7；授權 L3 3 題 Web 實跑完成（0/3 SOLVED，6/6 輪精準觸發 `turn_wall_clock`、0 超時隔離）。
 
 本文件承接 [V5 線上 Web 技術棧知識候選引導與首輪 Closure 審查閉環設計](2026-12-14-design-v5-web-knowledge-guidance-and-closure-critic.md) 與 [角色復核閉環與協調流程優化](2026-12-04-design-v1-role-review-and-coordination-closure.md)，針對 V5 實跑 `cutter`（`run_6efb9b55`，`HEAD=ec5972c`）暴露的核心執行期治理缺口——**單輪探索只以呼叫次數（`solverClosureAfterModelCalls=24`）作為代理指標，導致高推理模型在 23 次呼叫內耗掉 14.4 分鐘（72% 總時限、`54,240` `reasoning_tokens`、0 條工作簿寫入）仍未觸發軟關閉**——設計最小、模型無關、零副作用的兩項改進：
 
@@ -95,4 +95,28 @@
 
 - **L1（無模型確定性契約）**：全套 `npm test` 與 `post-fix-verify.py --self-test` 證明配置校驗、單輪牆鐘軟關閉優先序與生命週期、純數字審計投影、`closuresSinceReview` 即時計數與 V5-2 審查提醒連動成立。
 - **L2（真實 OpenCode `1.19.3` 執行期，零真實模型）**：`tests/manual/model-reliability-check.mts --json`（7/7）僅驗證既有模型可靠性鏈路無回歸，**不直接驗證**新增 `solverClosureAfterTurnMs` 門檻或真實模型中途落盤遵循。
-- **L3（真實 DeepSeek V4.1 Web 實測，須另行授權）**：本期不自動重跑靶場；`solverClosureAfterTurnMs` 實際數值選擇與對 `cutter`／`MHGA`／`speed-web4` 解出率影響須另行授權實跑驗證。
+- **L3（真實 DeepSeek V4.1 線上 Web 授權實測，見 §5）**：已於 `HEAD=da16ca7` 完成 `cutter`、`MHGA`、`speed-web4` 3 題實跑（`0/3 SOLVED`，`694,227` observable tokens）。
+
+## 5. 授權 L3 線上 Web 實測結果（`HEAD=da16ca7`）
+
+- **批次與條件**：`eval-v6-web-20261214-3web`（`cutter`、`MHGA`、`speed-web4`，`parallel=2`、`local-docker`、`--experience-db isolated`、`volcano-plan/volcengine/deepseek-v4.1-flash`、`eval-baseline` 單題 `20m / 120 calls / 16 jobs / 800K tok / closure=24` ＋ **`solverClosureAfterTurnMs=300000`（5m）** ＋ `180s/90s/r=1`、`maxChildReliabilityStops=2`、`requireVerification=false`、`webKnowledgeGuidance=true`）；全部容器乾淨回收，合計耗用 `694,227 / 2,400,000` observable tokens（28.9%），3 題 `168/168` 模型呼叫全數正常完成（0 超時、0 隔離）。
+
+| 題目 | 結果 | 耗時 | 呼叫（Coord/Solver/Critic） | 已觀測 Tokens（含 Reasoning） | Jobs | HTTP（成功/未回） | `turn_wall_clock` 觸發 | 工作簿寫入（首寫時間） | 實際送達參考檔 |
+| --- | --- | ---: | --- | ---: | ---: | --- | --- | --- | --- |
+| **`cutter`** | 未解 | `1,173s`（19.6m） | `49`（10/36/3） | `257,614`（`91,251`） | `6` | `57 / 0` | 2 次（`t=337.1s`、`t=1049.7s`） | `18` 條（首寫 `t=374.4s`） | 6 檔（含次輪 `t=632.6s` 3 檔，較 V5 提前 4.5m） |
+| **`MHGA`** | 未解 | `1,031s`（17.2m） | `51`（13/38/0） | `152,896`（`49,213`） | `16`（滿額） | `4 / 0`（+3 callback） | 2 次（`t=360.4s`、`t=896.6s`） | `8` 條（首寫 `t=362.2s`） | 3 檔（首輪 `dispatch` 2 檔＋`t=31.7s` 主動 `skill/read` 1 檔） |
+| **`speed-web4`** | 未解 | `1,157s`（19.3m） | `68`（15/50/3） | `283,717`（`66,388`） | `5` | `67 / 0` | 2 次（`t=365.5s`、`t=1017.7s`） | `17` 條（首寫 `t=407.3s`） | 6 檔（首輪 `t=16.5s` 3 檔＋次輪 `t=703.8s` 3 檔） |
+
+### 5.1 實證成果與新定位之殘餘摩擦點
+
+1. **V6-1 `solverClosureAfterTurnMs=300000` 100% 精準生效**：
+   - 3 題全部 6 輪 Solver 均於 5–7 分鐘內觸發 `turn_wall_clock`（`turnElapsedMs` 介於 `301.6s–417.3s`），全批 `0` 次 `model_request_timeout` 與 `0` 次 `childIsolatedStops`；
+   - **`cutter` 較 V5 顯著改善**：首輪不再於 14.4m 遭硬超時隔離並歸零工作簿，而是於 `t=337.1s` 軟關閉後落盤 9 條工作簿事實，促使 Coordinator 於 `t=461.5s` 首次為 `cutter` 派出 `recovery-critic`（審查 9 條並 `redirect`），且 3 份 Python 參考檔送達時間由 V5 的 `t=882.3s` 提前至 `t=632.6s`（提早 4.2 分鐘）；
+   - **`speed-web4`** 亦於首輪即命中 `material_python_web` 並在 `t=16.5s` 送達 3 份參考檔、於 `t=528.1s` 完成 Critic `redirect`，整場僅用 68 calls／5 jobs（不再撞 120 calls／16 jobs 上限）；
+   - **`MHGA`** 命中 `material_jvm_stack` 並於 `t=31.7s` 首次出現 Web 題 Solver 主動呼叫原生 `skill`＋`read`（`web-exploitation/references/deserialization-and-chains.md`）。
+2. **純提示詞中途落盤紀律（V6-2）的行為現實**：
+   - 3/3 題的首次工作簿寫入均落在首輪 `turn_wall_clock` 觸發之後（`MHGA` `360.4s→362.2s`、`cutter` `337.1s→374.4s`、`speed-web4` `365.5s→407.3s`），顯示模型仍傾向在軟關閉後集中補寫；亦反證 V6-1 宿主級 `turn_wall_clock` 才是防止長輪零落盤的關鍵護欄。
+3. **新發現的兩項具體工程摩擦點（尚未排入本期修改）**：
+   - **`MHGA` Critic 分派誤判（`seq=277`）**：Coordinator 在 `t=530.0s` 企圖派 `recovery-critic` 時，因先呼叫 `ctf_challenge_assign` 而收到宿主 `denied: role cannot accept challenge`（`recovery-critic` 屬唯讀角色，無須 `assign`、應直接呼叫原生 `task`），導致 Coordinator 誤認宿主不允許派 Critic 而放棄審查並原樣續派 Solver；
+   - **`speed-web4` 集中補寫撞 300 字元上限**：Solver #2 於 `t=1029s–1077s` 補寫工作簿時因單筆超過 300 字元（309–725 字元）連續被拒 8 次，耗費約 50 秒重寫。
+4. **未覆蓋邊界**：本批 3 道高難 Web 題（`cutter`、`MHGA`、`speed-web4`）在 20m 標準檔內仍為 `0/3 SOLVED`，顯示單輪治理閉合後殘餘瓶頸已轉為題內高難漏洞利用推導能力與上述分派摩擦；歷史已解 5 道 Web 題在開啟 `solverClosureAfterTurnMs` 下的無回歸驗證仍待另行授權。
