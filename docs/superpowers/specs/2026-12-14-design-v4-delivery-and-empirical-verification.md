@@ -1,6 +1,6 @@
 # Delivery & Empirical Verification Redesign V4：交付鏈瘦身、實證重現驗證與子會話超時隔離設計
 
-狀態（2026-12-14）：Phase A＋B 已落地並通過 L1／L2 驗收（103 檔／1,612 測試、L2 Mock 7/7、容器 4/4）；L3 真實模型驗證待另行授權。
+狀態（2026-12-14）：Phase A＋B 已提交 `ddc6563` 並通過 L1／L2 與雙臂 L3 授權對照（Arm A 4/4、Arm B 4/4 全解出）；Phase B 子會話隔離實跑未觸發。
 
 本文件承接 [Capability Activation & Reliability V3](2026-12-13-design-v3-capability-activation-and-reliability.md) 與 [角色壓縮與確定性宿主流程](2026-12-04-design-v1-role-compression-and-deterministic-flows.md)，針對 V3 r2 四題離線實測暴露的後段交付瓶頸（`domain-solver` 已於 3/4 題獨立算出經宿主驗證器確認 `EXACT_MATCH` 的正確答案，卻因後段 `engineer`＋`verifier` 串行過重、`declaredDependenciesOnly` 形式化降級死鎖、以及子會話單筆超時殺全 run 導致正式提交 0/4），將驗證與交付鏈徹底改造為**「在獨立／乾淨環境下，重跑一次 PoC 或核對硬證據，回答能否實證重現（過濾假陽性）：能重現→`verified`，不能重現→`rejected`，缺證據→`inconclusive`」**。
 
@@ -155,4 +155,37 @@
 
 - **L1（無模型確定性契約）**：全套 `npm test`（含 `v4-delivery-and-verification.test.ts` 與子會話隔離測試）證明 4 角色權限、自動 prepare、`verification_target` 去敏有界（`<= 4,096` B）、移除形式化死鎖、嚴格 ASCII 空白與自動 `candidateEqual` 比對、`evidence_audit` 防 `file` 副本自證、`oracle-first`（含 `remaining >= 2` 與 `requireVerification: true`）及 `sync`/`background` 子會話超時隔離機制成立。
 - **L2（真實 OpenCode `1.19.3` 與容器執行期，零真實模型）**：`tests/manual/model-reliability-check.mts --json` 7/7 情境與 `tests/manual/capability-v3-l3-tasks.mts --verify-container --json` 4/4 全過。
-- **L3（真實 DeepSeek V4.1，須另行授權）**：本期不自動重跑真實模型；待全部 L1／L2 驗收通過後，再另行向使用者申請預算執行 4 項離線 L3 任務複測（可選對比 `requireVerification: false` 與 `requireVerification: true` 驗證真實 Verifier 耗時與端到端通過率）。
+- **L3（真實 DeepSeek V4.1，已授權完成雙臂對照，見 §5）**：於 `HEAD=ddc6563` 執行 4 項無害離線任務雙臂實跑（Arm A `requireVerification=false` 與 Arm B `requireVerification=true`），均達 **4/4 正式可信提交 SOLVED**。
+
+## 5. 授權 L3 雙臂對照實測結果（`HEAD=ddc6563`）
+
+### 5.1 實驗條件與總體對比
+
+- **對象與環境**：4 項無害離線任務（`v3-l3-reverse`、`v3-l3-misc`、`v3-l3-crypto`、`v3-l3-cross`）；`volcano-plan/volcengine/deepseek-v4.1-flash`（Coordinator 關思考、子角色開思考）；隔離 `ctf-tool-image:dev`（`--network none`）；可靠性參數與 V3 r2 一致（`180s/90s/retries=1`）並啟用 `maxChildReliabilityStops=2`；本地裁判 `attempts: limited(5)`。
+- **預算遵守**：Arm A 硬上限 `350K` tok（實耗 `195,486`，`4/4 reported`）；Arm B 硬上限 `400K` tok（實耗 `354,389`，`4/4 reported`）；兩臂皆零超支、零中斷。
+
+| 批次 | 設計版本與策略 | 正式 SOLVED | 總耗時（s） | 總 Tokens（reported） | 總模型呼叫 | `autoPrepared` / `manualPrepared` | Verifier `candidateEqual=true` | `childIsolatedStops` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **V3 r2**（`158a535`） | 5 角色含 Engineer ＋ 舊 Verifier | `0 / 4`（工件命中 `3/4`） | `1,922.4` | `295,636` | `105` | `0` / `1` | `1 / 1`（遭 `undeclared deps` 降級） | 不適用 |
+| **V4 Arm A**（`ddc6563`） | 4 角色 ＋ `requireVerification=false`（`oracle-first`） | **`4 / 4`** | **`291.2`**（快 6.6×） | **`195,486`**（-33.9%） | `79` | `0` / `0` | 免派 Verifier（`4/4 oracle-first`） | `0`（無超時） |
+| **V4 Arm B**（`ddc6563`） | 4 角色 ＋ `requireVerification=true`（強制獨立 Verifier） | **`4 / 4`** | **`665.5`**（快 2.9×） | `354,389` | `131` | **`4` / `0`** | **`4 / 4`**（`0` 條 `advisories` 死鎖） | `0`（無超時） |
+
+### 5.2 逐題明細（Arm A vs Arm B）
+
+| 任務 | Arm A（耗時 / calls / tok / 提交路徑） | Arm B（耗時 / calls［Coord/Solver/Verif］ / tok / Verifier 結果） |
+| --- | --- | --- |
+| `v3-l3-reverse` | `59.7s` / `16`（6/10/0） / `48,199` / SOLVED（`oracle-first`） | `184.2s` / `30`（11/12/7） / `83,225` / SOLVED（`reproduce`，`auto: true` `trimmed`，`candidateEqual=true`，`verified->inconclusive`：含自報 `unknown` premise／`issues`） |
+| `v3-l3-misc` | `84.1s` / `24`（6/18/0） / `53,618` / SOLVED（`oracle-first`） | `166.2s` / `40`（13/15/12） / `100,717` / SOLVED（`reproduce`，`exact`，`candidateEqual=true`，`verified->inconclusive`：含自報 `issues`） |
+| `v3-l3-crypto` | `76.1s` / `19`（5/14/0） / `50,968` / SOLVED（`oracle-first`） | `117.7s` / `31`（13/11/7） / `88,309` / SOLVED（`reproduce`，`trimmed`，`candidateEqual=true`，**`verified->verified`**） |
+| `v3-l3-cross` | `71.3s` / `20`（6/14/0） / `42,701` / SOLVED（`oracle-first`） | `197.4s` / `30`（11/8/11） / `82,138` / SOLVED（`reproduce`，`trimmed`，`candidateEqual=true`，**`verified->verified`**） |
+
+### 5.3 實證結論與未覆蓋邊界
+
+- **已於真實 DeepSeek V4.1 實證成立**：
+  1. 停用 `engineer` 改由 `domain-solver` 直接 `package.publish`：8/8 題皆一次產出精確候選包（零 `wrong_answer`、零整篇報告誤打包）。
+  2. Verifier 自動 prepare ＋ `verification_target`：Arm B 4/4 題 `autoPreparedCount=1`、`manualPreparedCount=0`，Verifier 呼叫數由 V3 r2 的 `14 calls / 300.2s` 降至 `7–12 calls`，零 `comparison range` 錯誤。
+  3. 實證重現與去死鎖：Arm B 4/4 題使用 `mode: 'reproduce'` 且 `candidateEqual=true`（含 `v3-l3-reverse` 首例 `auto: true` 自動比對）；`advisories` 零降級死鎖（`crypto`/`cross` 直接 `verified->verified`，`reverse`/`misc` 因模型主動填寫 `unknown`/`issues` 而如實標 `inconclusive` 且不誤阻提交）。
+  4. `oracle-first` 與 `requireVerification` 開關：Arm A 4/4 走 `oracle-first` 較 Arm B 省 `56.2%` 時間與 `44.8%` tokens；Arm B 4/4 強制經獨立 Verifier 並同樣達成 100% 正式解出。
+- **誠實未覆蓋邊界**：
+  - 兩臂 8 次實跑中上游延遲皆穩定（Arm A 最長單次 `13.2s`、Arm B 最長 `41.0s`，`failedCalls=0`），**Phase B 子會話超時隔離（`childIsolatedStops`）在本次真實 L3 中未觸發**，目前僅由 L1 確定性契約測試與 L2 OpenCode Mock 7/7 零回歸證明。
+  - Web 歷史 9 題基線回歸尚未另行授權實測，不外推至線上 Web 題解出率。
