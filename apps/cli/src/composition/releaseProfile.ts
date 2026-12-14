@@ -124,7 +124,11 @@ export interface ReleaseProfile {
      * Configured values override every declared provider's OpenCode `timeout`/`headerTimeout`/`chunkTimeout`. Absent keeps the engine defaults. */
     modelRequestTimeoutMs?: number; modelHeaderTimeoutMs?: number; modelStreamIdleTimeoutMs?: number;
     /** V3 §2.1.1: provider retries tolerated per request (safe integer 0..10). Absent: 0 when any model timeout is set, otherwise no interception. */
-    maxProviderRetries?: number };
+    maxProviderRetries?: number;
+    /** V4 §2.5: reliability stops of non-root child sessions isolated before the run stops (safe integer 0..10, 0 disables isolation). Absent: 2 when any model timeout or maxProviderRetries is set, otherwise unused. */
+    maxChildReliabilityStops?: number;
+    /** V4 §2.4: true makes every trusted completion require an independent Verifier result (oracle-first refused). Absent/false allows oracle-first when the host rules admit it. */
+    requireVerification?: boolean };
   os: { platform: 'macos' | 'linux' };
   deployment?: DeploymentSettings;
 }
@@ -182,7 +186,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
   const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs',
-    'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries']);
+    'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
   }
@@ -194,6 +198,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
     if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || (key !== 'httpRatePerSecond' && !Number.isSafeInteger(v)))) throw new Error(`invalid budget.${key}`);
   }
   if (budget.allowHttpBatch !== undefined && typeof budget.allowHttpBatch !== 'boolean') throw new Error('invalid budget.allowHttpBatch');
+  if (budget.requireVerification !== undefined && typeof budget.requireVerification !== 'boolean') throw new Error('invalid budget.requireVerification');
   if (budget.allowCallbackRespond !== undefined && typeof budget.allowCallbackRespond !== 'boolean') throw new Error('invalid budget.allowCallbackRespond');
   if (budget.allowCallbackHttpStatic !== undefined && typeof budget.allowCallbackHttpStatic !== 'boolean') throw new Error('invalid budget.allowCallbackHttpStatic');
   if (budget.callbackMaxActivePerSession !== undefined && !isCallbackMaxActivePerSession(budget.callbackMaxActivePerSession)) throw new Error('invalid budget.callbackMaxActivePerSession');
@@ -235,6 +240,8 @@ export function modelReliabilityBudgetError(budget: Record<string, unknown>): st
   for (const key of ['modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs']) if (budget[key] !== undefined && !timer(budget[key])) return `budget.${key}`;
   const retries = budget.maxProviderRetries;
   if (retries !== undefined && (typeof retries !== 'number' || !Number.isSafeInteger(retries) || retries < 0 || retries > 10)) return 'budget.maxProviderRetries';
+  const childStops = budget.maxChildReliabilityStops;
+  if (childStops !== undefined && (typeof childStops !== 'number' || !Number.isSafeInteger(childStops) || childStops < 0 || childStops > 10)) return 'budget.maxChildReliabilityStops';
   const request = budget.modelRequestTimeoutMs as number | undefined;
   if (request !== undefined && budget.modelHeaderTimeoutMs !== undefined && (budget.modelHeaderTimeoutMs as number) > request) return 'budget.modelHeaderTimeoutMs';
   if (request !== undefined && budget.modelStreamIdleTimeoutMs !== undefined && (budget.modelStreamIdleTimeoutMs as number) > request) return 'budget.modelStreamIdleTimeoutMs';

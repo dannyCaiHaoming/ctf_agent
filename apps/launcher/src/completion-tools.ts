@@ -37,11 +37,15 @@ const recordScope=(r:CompletionRecord)=>{
 };
 const challengeKey=(challenge:string,judge:CompletionJudge|undefined)=>JSON.stringify([challenge,judge?scopeOf(judge):null]);
 const unresolved=(r:CompletionRecord)=>['intent','sent','unknown'].includes(r.state);
+export interface CompletionPolicy {
+ /** V4 §2.4: true refuses every oracle-first request; absent/false lets the host rules decide. */
+ requireVerification?:boolean;
+}
 export class CompletionRequests {
  private records:CompletionRecord[]=[];
  private busy=new Map<string,Promise<CompletionRecord>>();
  private recoveryError?:string;
- constructor(private readonly directory:string){
+ constructor(private readonly directory:string,private readonly policy:CompletionPolicy={}){
   // Load before admitting any request. Legacy intent/sent is unresolved even when sent=false.
   let files:string[];
   try{files=readdirSync(directory);}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return;this.recoveryError='completion history unreadable; no resend';return;}
@@ -95,21 +99,34 @@ export class CompletionRequests {
   return {challenge,judgeAvailable:!!judge,allowed:reasons.length===0,reasons,remaining,nextAllowedAt,limits:judge?.limits??{attempts:{kind:'unknown'}}};
  }
  /**
-  * Point-in-time, display-only view of the submission state (role-compression design §3.3). Not authorization:
-  * request() never reads it and re-checks every rule live. No timestamp of its own, so identical state hashes identically.
+  * V4 §2.4: the single oracle-first rule set (no Verifier result), shared by submissionSnapshot() and request().
+  * `remaining` comes from the live status() ledger; request() passes its own intent as excludeIntent.
+  * Any failure sends the caller to the independent Verifier path.
   */
- submissionSnapshot(run:string,challenge:string,judge:CompletionJudge|undefined){
-  const st=this.status(run,challenge,judge);
-  const in_flight=this.busy.has(challengeKey(challenge,judge)),unknown_pending=this.history(challenge,judge).some(unresolved);
-  // Same non-content rules as request() applies to an oracle-first call (no Verifier result), plus the live admission reasons.
+ private oracleFirstEligibility(run:string,challenge:string,judge:CompletionJudge|undefined,excludeIntent?:string){
+  const st=this.status(run,challenge,judge,excludeIntent);
   const failed:string[]=[];
+  if(this.policy.requireVerification===true)failed.push('verification required by run policy');
   if(!judge)failed.push('no judge');
   else{
    const lim=limitsSchema.safeParse(judge.limits);
-   if(!lim.success||lim.data.attempts.kind!=='unlimited')failed.push('submission attempts not unlimited');
-   else if(lim.data.cooldownMs!==undefined||lim.data.notBefore!==undefined||lim.data.blockedReason!==undefined)failed.push('submission cooldown or block');
+   if(!lim.success||lim.data.attempts.kind==='unknown')failed.push('submission limits unknown');
+   else{
+    if(lim.data.attempts.kind==='limited'&&(st.remaining===null||st.remaining<2))failed.push('fewer than 2 submission attempts remaining');
+    if(lim.data.cooldownMs!==undefined||lim.data.notBefore!==undefined||lim.data.blockedReason!==undefined)failed.push('submission cooldown or block');
+   }
    if(this.history(challenge,judge).some(r=>r.state==='confirmed'&&r.rejection==='wrong_answer'))failed.push('prior wrong_answer');
   }
+  return {status:st,failed};
+ }
+ /**
+  * Point-in-time, display-only view of the submission state (role-compression design §3.3). Not authorization:
+  * request() re-checks every rule live. No timestamp of its own, so identical state hashes identically.
+  */
+ submissionSnapshot(run:string,challenge:string,judge:CompletionJudge|undefined){
+  const {status:st,failed}=this.oracleFirstEligibility(run,challenge,judge);
+  const in_flight=this.busy.has(challengeKey(challenge,judge)),unknown_pending=this.history(challenge,judge).some(unresolved);
+  // Same rules as request() applies to an oracle-first call, plus the live admission reasons.
   const verification_required_reasons=[...new Set([...failed,...(st.allowed?[]:st.reasons)])];
   return {judge_available:st.judgeAvailable,allowed:st.allowed,remaining:st.remaining,next_allowed_at:st.nextAllowedAt,in_flight,unknown_pending,reasons:st.reasons,
    oracle_first:{eligible_now:verification_required_reasons.length===0,verification_required_reasons}};
@@ -133,14 +150,8 @@ export class CompletionRequests {
    // Oracle-first (no Verifier result): deterministic host checks; any failure sends the caller to the Verifier path.
    let captureResources:string[]|undefined;
    if(a.result===undefined){
-    const failed:string[]=[];
-    if(!judge)failed.push('no judge');
-    else{
-     const lim=limitsSchema.safeParse(judge.limits);
-     if(!lim.success||lim.data.attempts.kind!=='unlimited')failed.push('submission attempts not unlimited');
-     else if(lim.data.cooldownMs!==undefined||lim.data.notBefore!==undefined||lim.data.blockedReason!==undefined)failed.push('submission cooldown or block');
-     if(this.history(a.challenge,judge).some(r=>r.state==='confirmed'&&r.rejection==='wrong_answer'))failed.push('prior wrong_answer');
-    }
+    // This request holds the challenge lock (busy) but has no record yet: exclude only that lock, never a stored attempt.
+    const {failed}=this.oracleFirstEligibility(run,a.challenge,judge,'new');
     captureResources=provenance?provenance(bytes):[];
     if(failed.length)throw new WorkspaceRefused('verification required: '+failed.join('; '));
    }

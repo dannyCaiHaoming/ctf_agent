@@ -38,7 +38,8 @@ describe('D interface two minimal package',()=>{
   const f=await fixture();for(const candidate of [{ref:f.source.ref,start:0,end:0},{ref:f.source.ref,start:3,end:2},{ref:f.source.ref,start:0.5,end:3},{ref:f.source.ref,start:-1,end:2},{ref:f.source.ref,start:0,end:999},{ref:f.source.ref,start:0},{ref:f.source.ref,start:0,end:2,sha256:'forged'}])await expect(f.exec('engineer','package.publish',{...f.args,candidate})).rejects.toThrow('denied');expect(f.packages()).toHaveLength(0);
  });
  it('P2 refuses forged, wrong run/challenge/role refs and material tampering',async()=>{
-  const f=await fixture();await expect(f.exec('domain-solver','package.publish',f.args)).rejects.toThrow('denied');await expect(f.s.handle('domain-solver','tool.before',{tool:'ctf_package_publish',args:f.args,callID:'role'})).rejects.toThrow('denied');
+  // V4 §2.1: domain-solver may publish; a role outside domain-solver/engineer is refused.
+  const f=await fixture();await f.bind('recon','recon');await expect(f.exec('recon','package.publish',f.args)).rejects.toThrow('denied');await expect(f.s.handle('recon','tool.before',{tool:'ctf_package_publish',args:f.args,callID:'role'})).rejects.toThrow('denied');
   await expect(f.exec('engineer','package.publish',{...f.args,candidate:{ref:'forged',start:0,end:1}})).rejects.toThrow('denied');
   await f.bind('other','engineer','Y');await expect(f.exec('other','package.publish',f.args)).rejects.toThrow('denied');const g=await fixture();await expect(g.exec('engineer','package.publish',f.args)).rejects.toThrow('denied');
   await writeFile(join(f.root,'X/materials/input.bin'),'tampered');await expect(f.exec('engineer','package.publish',f.args)).rejects.toThrow('denied');expect(f.packages()).toHaveLength(0);
@@ -105,14 +106,19 @@ describe('D interface two minimal package',()=>{
   }expect(f.packages()).toHaveLength(0);
  });
  // The C admission boundary must match the role whitelist even for direct managed calls.
- it('P2 limits publication to Engineer and allows only bound Verifier reads',async()=>{
+ it('P2 limits publication to Domain Solver/Engineer and allows only their and bound Verifier reads',async()=>{
   const f=await fixture();const p=await f.exec('engineer','package.publish',f.args);
   await f.bind('recon','recon');await f.bind('verifier','verifier','X',p.version);
-  for(const role of ['domain-solver','recon','verifier'])for(const [tool,args] of [['publish',f.args],['read',{version:p.version,component:'manifest'}]] as const){
+  for(const role of ['recon','verifier'])for(const [tool,args] of [['publish',f.args],['read',{version:p.version,component:'manifest'}]] as const){
    if(role==='verifier'&&tool==='read'){expect(await f.exec(role,'package.read',args)).toHaveProperty('data');continue;}
    await expect(f.exec(role,`package.${tool}`,args)).rejects.toThrow('denied');
    await expect(f.s.handle(role,'tool.before',{tool:`ctf_package_${tool}`,args,callID:`role-${role}-${tool}`})).rejects.toThrow('denied');
   }expect(f.packages()).toHaveLength(1);
+  // V4 §2.1: the Domain Solver publishes and reads its own package; still no completion, report or prepare.
+  const own=await f.exec('domain-solver','package.publish',f.args);expect(own.version).toBeTypeOf('string');
+  expect(await f.exec('domain-solver','package.read',{version:own.version,component:'manifest'})).toHaveProperty('data');expect(f.packages()).toHaveLength(2);
+  for(const tool of ['package.prepare','verification.report'])await expect(f.exec('domain-solver',tool,{})).rejects.toThrow('denied');
+  await expect(f.exec('domain-solver','completion.request',{challenge:'X',version:own.version})).rejects.toThrow('denied');
  });
 
 });

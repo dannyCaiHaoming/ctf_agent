@@ -12,7 +12,7 @@ import {extractDisabledRoles, START_MESSAGE} from '../../apps/launcher/src/launc
 const HEADER = '[CTF investigation context]\n';
 const SECRET = 'synthetic-store-secret-0123456789';
 const RUN_SECRET = 'synthetic-run-redaction-9876543210';
-const ACTIVE_SUBAGENTS = 'active subagents: domain-solver, engineer, verifier, recovery-critic';
+const ACTIVE_SUBAGENTS = 'active subagents: domain-solver, verifier, recovery-critic'; // V4 §2.1: engineer disabled
 const body = (text: string) => { expect(text.startsWith(HEADER)).toBe(true); return JSON.parse(text.slice(HEADER.length)); };
 
 type Sessions = Record<string, {parentID?: string; agent?: string}>;
@@ -61,7 +61,7 @@ function setup(o: SetupOptions = {}) {
 
 describe('dual-layer role authorization (role-compression design §2)', () => {
   it('extracts disable: true product roles and passes them through launch; the start message no longer routes through Intake', () => {
-    expect([...PRODUCT_DISABLED_ROLES]).toEqual(['intake', 'recon', 'reference', 'strategy']);
+    expect([...PRODUCT_DISABLED_ROLES]).toEqual(['intake', 'recon', 'reference', 'strategy', 'engineer']);
     expect(ROLES).toHaveLength(9); // historical parse set stays whole
     expect(extractDisabledRoles({recon: {disable: true}, intake: {disable: true, description: 'x'}, coordinator: {mode: 'primary'}, strategy: {disable: 'true'}, unknown: {disable: true}}))
       .toEqual(['intake', 'recon']);
@@ -84,7 +84,7 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
       await expect(task(`resume-${role}`, {subagent_type: role, task_id: `old-${role}`, background: false})).rejects.toThrow('role disabled');
     }
     // An unknown role still names only the active subagents.
-    await expect(task('bogus', {subagent_type: 'nobody'})).rejects.toThrow('subagent_type must be one of: domain-solver, engineer, verifier, recovery-critic');
+    await expect(task('bogus', {subagent_type: 'nobody'})).rejects.toThrow('subagent_type must be one of: domain-solver, verifier, recovery-critic');
     expect(service.audit.filter(a => a.op === 'dispatch.register')).toHaveLength(0);
     await service.stopAll('test');
   });
@@ -115,7 +115,8 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
     await dispatch('c-solver', 'solver-1', 'domain-solver', 'X');
     await expect(task('c-critic', {subagent_type: 'recovery-critic'})).resolves.toMatchObject({allowed: true});
     await expect(service.handle('solver-1', 'tool.execute', {tool: 'recon.note', callID: 'n1', args: {slot: 'candidate', text: 'synthetic candidate'}})).resolves.toHaveProperty('id');
-    await expect(assign('engineer', 'X')).resolves.toMatchObject({challenge: 'X'});
+    // V4 §2.1: engineer is a disabled product role; the Domain Solver packages its own candidate.
+    await expect(assign('engineer', 'X')).rejects.toThrow(`denied: dispatch: role disabled. ${ACTIVE_SUBAGENTS}`);
     await expect(service.handle('root', 'tool.before', {tool: 'ctf_challenge_assign', callID: 'v1', args: {role: 'verifier', challenge: 'X'}})).rejects.toThrow('verification version');
 
     const solverView = await prepare('solver-1', {placement: 'chat.message', messageID: 'p1'});
@@ -227,8 +228,11 @@ describe('submission snapshot (role-compression design §3.3)', () => {
       oracle_first: {eligible_now: true, verification_required_reasons: []}});
     expect(r.submissionSnapshot('R', 'X', open)).toEqual(r.submissionSnapshot('R', 'X', open)); // no volatile field
 
+    // V4 §2.4: limited attempts admit oracle-first with at least 2 remaining.
     const limited = r.submissionSnapshot('R', 'X', judge({attempts: {kind: 'limited', max: 3}}, reply('accepted')));
-    expect(limited).toMatchObject({allowed: true, remaining: 3, oracle_first: {eligible_now: false, verification_required_reasons: ['submission attempts not unlimited']}});
+    expect(limited).toMatchObject({allowed: true, remaining: 3, oracle_first: {eligible_now: true, verification_required_reasons: []}});
+    const last = r.submissionSnapshot('R', 'X', judge({attempts: {kind: 'limited', max: 1}}, reply('accepted')));
+    expect(last).toMatchObject({allowed: true, remaining: 1, oracle_first: {eligible_now: false, verification_required_reasons: ['fewer than 2 submission attempts remaining']}});
     const cooldown = r.submissionSnapshot('R', 'X', judge({attempts: {kind: 'unlimited'}, cooldownMs: 1000}, reply('accepted')));
     expect(cooldown).toMatchObject({allowed: true, oracle_first: {eligible_now: false, verification_required_reasons: ['submission cooldown or block']}});
     const blocked = r.submissionSnapshot('R', 'X', judge({attempts: {kind: 'unlimited'}, blockedReason: 'synthetic block'}, reply('accepted')));
@@ -251,7 +255,7 @@ describe('submission snapshot (role-compression design §3.3)', () => {
     const changing = judge({attempts: {kind: 'unlimited'}}, reply('accepted'));
     expect(r.submissionSnapshot('R', 'Y', changing).oracle_first.eligible_now).toBe(true);
     changing.limits = {attempts: {kind: 'limited', max: 1}};
-    await expect(r.request('R', {challenge: 'Y', version: 'v1'}, changing, bytes('y'), noop)).rejects.toThrow('verification required: submission attempts not unlimited');
+    await expect(r.request('R', {challenge: 'Y', version: 'v1'}, changing, bytes('y'), noop)).rejects.toThrow('verification required: fewer than 2 submission attempts remaining');
   });
 
   it('shows in_flight while a submission runs and unknown_pending after an unrelated reply', async () => {
@@ -330,7 +334,7 @@ describe('Coordinator-only intake projection (role-compression design §3.1)', (
     const delta = body(changed.text);
     expect(delta).toMatchObject({mode: 'delta', base_version: first.version});
     expect(delta).not.toHaveProperty('workbook');
-    expect(delta.intake.challenges[0].submission_snapshot).toMatchObject({remaining: 1, oracle_first: {eligible_now: false, verification_required_reasons: ['submission attempts not unlimited']}});
+    expect(delta.intake.challenges[0].submission_snapshot).toMatchObject({remaining: 1, oracle_first: {eligible_now: false, verification_required_reasons: ['fewer than 2 submission attempts remaining']}});
 
     // Compaction always sends the full view with intake.
     const compact = body((await prepare('root', {placement: 'compacting', visibleVersion: changed.version})).text);

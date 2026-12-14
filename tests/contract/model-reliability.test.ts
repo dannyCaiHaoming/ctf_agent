@@ -3,7 +3,7 @@
 // Fixtures and stand-ins only: no OpenCode process, no provider, no network beyond the loopback control RPC.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -18,6 +18,7 @@ import {
 } from '../../apps/launcher/src/model-reliability.js';
 import { ControlService, summarizeUsage } from '../../apps/launcher/src/control-service.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
+import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
 import { launch, statusForStopReason } from '../../apps/launcher/src/launch.js';
 
@@ -60,7 +61,7 @@ describe('release profile and schema: model reliability budget', () => {
   });
 
   it('derives effective values: absent everywhere means no interception, any timeout defaults retries to 0', () => {
-    expect(effectiveModelReliability({})).toEqual({ modelRequestTimeoutMs: null, modelHeaderTimeoutMs: null, modelStreamIdleTimeoutMs: null, maxProviderRetries: null });
+    expect(effectiveModelReliability({})).toEqual({ modelRequestTimeoutMs: null, modelHeaderTimeoutMs: null, modelStreamIdleTimeoutMs: null, maxProviderRetries: null, maxChildReliabilityStops: null });
     expect(effectiveModelReliability({ modelStreamIdleTimeoutMs: 3000 })).toMatchObject({ modelStreamIdleTimeoutMs: 3000, maxProviderRetries: 0 });
     expect(effectiveModelReliability({ modelRequestTimeoutMs: 3000, maxProviderRetries: 2 })).toMatchObject({ maxProviderRetries: 2 });
     expect(effectiveModelReliability({ maxProviderRetries: 1 })).toMatchObject({ modelRequestTimeoutMs: null, maxProviderRetries: 1 });
@@ -124,7 +125,7 @@ describe('OpenCode provider options: validation and pass-through', () => {
 });
 
 const cfg = (over: Partial<ModelReliabilityConfig> = {}): ModelReliabilityConfig =>
-  ({ modelRequestTimeoutMs: 6000, modelHeaderTimeoutMs: null, modelStreamIdleTimeoutMs: 3000, maxProviderRetries: 0, ...over });
+  ({ modelRequestTimeoutMs: 6000, modelHeaderTimeoutMs: null, modelStreamIdleTimeoutMs: 3000, maxProviderRetries: 0, maxChildReliabilityStops: 2, ...over });
 const tracker = (over: Partial<ModelReliabilityConfig> = {}) => {
   const settled: unknown[] = [], retries: unknown[] = [];
   const t = new ModelReliabilityTracker(cfg(over), { onSettled: r => settled.push(r), onRetry: r => retries.push(r) });
@@ -613,5 +614,337 @@ describe('launch(): cancellation, terminal mapping and evidence', () => {
     const run = await json('state/run.json');
     expect(run).toMatchObject({ stopReason: 'deadline', modelReliability: { finalFailureCategory: 'overall_deadline', config: { maxProviderRetries: null } } });
     expect(await json('evidence/model-calls.json')).toMatchObject([{ outcome: 'deadline_exceeded', timeoutSource: 'overall_deadline' }]);
+  });
+});
+
+// V4 design §2.5 (Phase B): isolation of model reliability failures of non-root child sessions.
+describe('V4 §2.5 budget.maxChildReliabilityStops', () => {
+  it('accepts 0..10, keeps it absent by default and documents it in the schema', async () => {
+    expect((await profileWith({})).budget.maxChildReliabilityStops).toBeUndefined();
+    for (const value of [0, 2, 10]) expect((await profileWith({ modelRequestTimeoutMs: 1000, maxChildReliabilityStops: value })).budget.maxChildReliabilityStops).toBe(value);
+    const schema = JSON.parse(await readFile('config/release-profile.schema.json', 'utf8'));
+    expect(schema.properties.budget.properties.maxChildReliabilityStops).toMatchObject({ type: 'integer', minimum: 0, maximum: 10 });
+  });
+
+  it.each([-1, 11, 1.5, '2', false, null])('rejects budget.maxChildReliabilityStops = %j in the profile and in a directly built ControlService', async value => {
+    await expect(profileWith({ modelRequestTimeoutMs: 1000, maxChildReliabilityStops: value })).rejects.toThrow('invalid budget.maxChildReliabilityStops');
+    const client = { session: { messages: async () => ({ data: [] }) } };
+    expect(() => new ControlService({ client: client as never, budget: { maxModelCalls: 1, maxObservableTokens: 1, modelRequestTimeoutMs: 1000, maxChildReliabilityStops: value as never },
+      expiresAt: Date.now() + 1000, workdir: '/nonexistent', skillRoot: '/nonexistent' })).toThrow('invalid budget.maxChildReliabilityStops');
+  });
+
+  it('effective value: 2 with any reliability limit, explicit 0 disables isolation, null without any reliability field', () => {
+    expect(effectiveModelReliability({}).maxChildReliabilityStops).toBeNull();
+    expect(effectiveModelReliability(undefined).maxChildReliabilityStops).toBeNull();
+    expect(effectiveModelReliability({ modelRequestTimeoutMs: 1000 }).maxChildReliabilityStops).toBe(2);
+    expect(effectiveModelReliability({ modelHeaderTimeoutMs: 1000 }).maxChildReliabilityStops).toBe(2);
+    expect(effectiveModelReliability({ modelStreamIdleTimeoutMs: 1000 }).maxChildReliabilityStops).toBe(2);
+    expect(effectiveModelReliability({ maxProviderRetries: 0 }).maxChildReliabilityStops).toBe(2);
+    expect(effectiveModelReliability({ modelRequestTimeoutMs: 1000, maxChildReliabilityStops: 0 }).maxChildReliabilityStops).toBe(0);
+    expect(effectiveModelReliability({ modelRequestTimeoutMs: 1000, maxChildReliabilityStops: 5 }).maxChildReliabilityStops).toBe(5);
+  });
+});
+
+describe('V4 §2.5 ModelReliabilityTracker.checkDetailed: graded decision', () => {
+  const opts = { rootSessionId: 'root' };
+  const startChild = (t: ModelReliabilityTracker, sessionID: string, admitNo: number, now = 0) =>
+    t.start({ admitNo, sessionID, role: 'domain-solver', provider: 'mock', model: 'mock-model', userMessageID: `u-${sessionID}` }, now);
+
+  type Trigger = (t: ModelReliabilityTracker) => number;
+  const cases: Array<[string, string, string, Partial<ModelReliabilityConfig>, Trigger]> = [
+    ['model_request_timeout', 'request_timeout', 'request_timeout', { modelStreamIdleTimeoutMs: null }, () => 6000],
+    ['model_stream_stalled', 'stream_stalled', 'stream_idle_timeout', {}, t => { activity(t, 100, undefined, 'child'); return 3100; }],
+    ['provider_error', 'provider_error', 'provider_retry_limit', {}, t => {
+      t.event('child', parseModelEvent({ kind: 'retry_part', attempt: 1, errorName: 'APIError', statusCode: 503 })!, 50); return 60; }]
+  ];
+  it.each(cases)('a child %s is isolated without locking the run; the root call keeps running', (reason, outcome, timeoutSource, over, trigger) => {
+    const { t, settled } = tracker(over);
+    start(t, 1000);
+    startChild(t, 'child', 2);
+    const at = trigger(t);
+    activity(t, at - 10);
+    expect(t.checkDetailed({}, at, opts)).toEqual({ action: 'isolate_child', reason, sessionID: 'child', admitNo: 2 });
+    expect(call(t, 2)).toMatchObject({ outcome, timeoutSource, observedUsage: { availability: 'unavailable', input: null, output: null, reasoning: null } });
+    expect(call(t, 1)).toMatchObject({ outcome: null });
+    expect(settled).toHaveLength(1);
+    // Settled and out of the active set: the next tick neither counts it again nor stops the run.
+    expect(t.checkDetailed({}, at + 1, opts)).toBeUndefined();
+    expect(t.check({}, at + 1)).toBeUndefined();
+    expect(t.summary('running', null)).toMatchObject({ childIsolatedStops: 1, failedCalls: 1 });
+    // The root request still stops the run with the V3 behavior, and the lock holds.
+    const rootStop = t.checkDetailed({}, 7000, opts);
+    expect(rootStop).toMatchObject({ action: 'stop_run', sessionID: 'root', admitNo: 1 });
+    expect(t.checkDetailed({}, 7001, opts)).toEqual(rootStop);
+    expect(t.summary('failed', rootStop!.reason)).toMatchObject({ childIsolatedStops: 1 });
+  });
+
+  it('a root failure always stops the run, also when no child was isolated', () => {
+    const { t } = tracker({ modelStreamIdleTimeoutMs: null });
+    start(t, 0);
+    startChild(t, 'child', 2, 5000);
+    expect(t.checkDetailed({}, 6000, opts)).toEqual({ action: 'stop_run', reason: 'model_request_timeout', sessionID: 'root', admitNo: 1 });
+    expect(t.summary('failed', 'model_request_timeout').childIsolatedStops).toBe(0);
+  });
+
+  it('escalates to a run stop once maxChildReliabilityStops isolations are used and keeps the lock', () => {
+    const { t } = tracker({ modelStreamIdleTimeoutMs: null });
+    startChild(t, 'c1', 1, 0); startChild(t, 'c2', 2, 0); startChild(t, 'c3', 3, 0);
+    expect(t.checkDetailed({}, 6000, opts)).toMatchObject({ action: 'isolate_child', sessionID: 'c1' });
+    expect(t.checkDetailed({}, 6000, opts)).toMatchObject({ action: 'isolate_child', sessionID: 'c2' });
+    expect(t.checkDetailed({}, 6000, opts)).toEqual({ action: 'stop_run', reason: 'model_request_timeout', sessionID: 'c3', admitNo: 3 });
+    startChild(t, 'c4', 4, 6000);
+    expect(t.checkDetailed({}, 6001, opts)).toEqual({ action: 'stop_run', reason: 'model_request_timeout', sessionID: 'c3', admitNo: 3 });
+    expect(t.check({}, 6001)).toBe('model_request_timeout');
+    expect(t.summary('failed', 'model_request_timeout').childIsolatedStops).toBe(2);
+  });
+
+  it('maxChildReliabilityStops 0 stops the run at the first child failure', () => {
+    const { t } = tracker({ maxChildReliabilityStops: 0, modelStreamIdleTimeoutMs: null });
+    startChild(t, 'child', 1);
+    expect(t.checkDetailed({}, 6000, opts)).toEqual({ action: 'stop_run', reason: 'model_request_timeout', sessionID: 'child', admitNo: 1 });
+    expect(t.summary('failed', 'model_request_timeout').childIsolatedStops).toBe(0);
+  });
+
+  it('check() and checkDetailed() without rootSessionId keep the V3 single-stop behavior for every session', () => {
+    const a = tracker({ modelStreamIdleTimeoutMs: null }).t; startChild(a, 'child', 1);
+    expect(a.check({}, 6000)).toBe('model_request_timeout');
+    const b = tracker({ modelStreamIdleTimeoutMs: null }).t; startChild(b, 'child', 1);
+    expect(b.checkDetailed({}, 6000)).toMatchObject({ action: 'stop_run', sessionID: 'child' });
+    const off = new ModelReliabilityTracker(effectiveModelReliability({})); startChild(off, 'child', 1);
+    expect(off.checkDetailed({}, 10_000_000, opts)).toBeUndefined();
+    expect(off.summary('completed', 'completed').childIsolatedStops).toBe(0);
+  });
+
+  it('the progress ledger projects model.child_isolated through a whitelist', async () => {
+    const ledger = new ProgressLedger({ directory: dir, runId: 'run', redactions: [SECRET] });
+    await ledger.initialize();
+    ledger.append({ seq: 1, t: 1, at: Date.now(), sessionID: 'child', allow: true, op: 'model.child_isolated', detail: { reason: 'child_model_stream_stalled', role: 'domain-solver',
+      challenge: 'X', ref: 'r1', mode: 'background', refs: 2, isolatedStops: 1, stopState: 'stopped', sessionAbort: 'confirmed', resources: 'settled', raw: SECRET, message: SECRET } });
+    ledger.append({ seq: 2, t: 2, at: Date.now(), sessionID: 'child', allow: true, op: 'model.child_isolated', detail: { reason: `forged ${SECRET}`, mode: 'other', stopState: 'x' } });
+    await ledger.finalize({ status: 'completed', model: 'mock/mock-model', budget: { maxModelCalls: 1, maxObservableTokens: 1 }, usage: { availability: 'unavailable', observableTokens: 0, lowerBound: true } });
+    const lines = (await readFile(join(dir, 'progress.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line)).filter(e => e.op === 'model.child_isolated');
+    expect(lines[0]).toMatchObject({ kind: 'model', facts: { reason: 'child_model_stream_stalled', role: 'domain-solver', challenge: 'X', ref: 'r1', mode: 'background', refs: 2,
+      isolatedStops: 1, stopState: 'stopped', sessionAbort: 'confirmed', resources: 'settled' } });
+    expect(Object.keys(lines[0].facts).sort()).toEqual(['challenge', 'isolatedStops', 'mode', 'reason', 'ref', 'refs', 'resources', 'role', 'sessionAbort', 'stopState']);
+    expect(lines[1].facts ?? {}).toEqual({});
+    expect(await readFile(join(dir, 'progress.jsonl'), 'utf8') + await readFile(join(dir, 'progress.md'), 'utf8')).not.toContain(SECRET);
+  });
+});
+
+describe('V4 §2.5 ControlService.isolateChildReliabilityStop', () => {
+  const services: ControlService[] = [];
+  afterEach(async () => { for (const s of services.splice(0)) await s.stopAll('test end'); });
+  const fixture = async (budget: Record<string, unknown> = {}) => {
+    const materialsDir = join(dir, 'X', 'materials'); mkdirSync(materialsDir, { recursive: true });
+    const store = new ExperienceStore(join(dir, 'experience.sqlite'), []);
+    const agents = new Map<string, string>();
+    let c!: ControlService;
+    const client = { session: {
+      get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: 'root', agent: agents.get(sessionID) } }),
+      // Native task parts of the root: each registered dispatch `dispatch-<sid>` names its child session.
+      messages: async ({ sessionID }: { sessionID: string }): Promise<{ data: unknown[] }> => ({ data: sessionID === 'root' ? [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: c.audit
+        .filter(r => r.op === 'dispatch.register').map(r => { const callID = (r.detail as { callID: string }).callID; return { type: 'tool', tool: 'task', callID, state: { metadata: { sessionId: callID.slice(9) } } }; }) }] : [] }),
+      children: async () => ({ data: [] }),
+      abort: vi.fn(async (_input: { sessionID: string }) => ({ data: true }))
+    } };
+    c = new ControlService({ client: client as never, runId: 'iso', experienceStore: store, budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 2,
+      modelRequestTimeoutMs: 1000, ...budget }, expiresAt: Date.now() + 60_000, workdir: join(dir, 'opencode'), skillRoot: join(dir, 'skills'),
+      challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir }] } as never);
+    services.push(c);
+    c.bindRoot('root');
+    let n = 0;
+    const exec = (sid: string, tool: string, args: object) => c.handle(sid, 'tool.execute', { tool, args, callID: `x${++n}`, messageID: `m${n}` }) as Promise<any>;
+    const bind = async (sid: string, background: boolean) => {
+      agents.set(sid, 'domain-solver');
+      await exec('root', 'challenge.assign', { role: 'domain-solver', challenge: 'X' });
+      await c.handle('root', 'tool.before', { tool: 'task', callID: `dispatch-${sid}`, args: { subagent_type: 'domain-solver', background } });
+      await c.handle(sid, 'chat.message', { agent: 'domain-solver', messageID: `u-${sid}` });
+      await c.handle(sid, 'model.call', { agent: 'domain-solver', messageID: `u-${sid}` });
+      // Durable work of the child before its model request hangs: an artifact, a candidate package and a workbook entry.
+      await exec(sid, 'workspace.write', { path: 'work/out.txt', content: Buffer.from('candidate-bytes\n').toString('base64'), encoding: 'base64' });
+      const artifact = await exec(sid, 'artifact.publish', { source: 'file', path: 'work/out.txt' });
+      const pkg = await exec(sid, 'package.publish', { candidate: { ref: artifact.ref }, extraction: 'whole artifact without surrounding whitespace' });
+      await exec(sid, 'recon.note', { slot: 'candidate', text: 'synthetic candidate from the child' });
+      // Each tool start settled the earlier call as completed; this next request is the one that hangs.
+      await c.handle(sid, 'model.call', { agent: 'domain-solver', messageID: `u2-${sid}` });
+      return { artifact, pkg };
+    };
+    const execution = (sid: string) => c.executionSnapshot().find(e => e.childID === sid)!;
+    const isolate = async (sid: string) => {
+      const hit = c.checkModelReliabilityDetailed({}, Date.now() + 1500, { rootSessionId: 'root' });
+      expect(hit).toMatchObject({ action: 'isolate_child', sessionID: sid, reason: 'model_request_timeout' });
+      return c.isolateChildReliabilityStop(hit!.sessionID, hit!.reason);
+    };
+    return { c, client, store, exec, bind, execution, isolate };
+  };
+
+  it('background: stops only the child, keeps its artifacts, package and workbook, hands back once and refuses a late notice', async () => {
+    const f = await fixture();
+    const { artifact, pkg } = await f.bind('bg', true);
+    expect(pkg.version).toBeTypeOf('string');
+    const publications = structuredClone(f.c.publicationSnapshot());
+    const workbook = structuredClone(f.store.allRecords('iso', 'X'));
+    expect(workbook.length).toBeGreaterThan(0);
+    const stopAll = vi.spyOn(f.c, 'stopAll');
+    const result = await f.isolate('bg');
+    expect(result).toMatchObject({ state: 'stopped', sessionAbort: 'confirmed', resources: 'settled' });
+    expect(f.c.stopReason).toBeUndefined(); expect(stopAll).not.toHaveBeenCalled();
+    expect(f.client.session.abort.mock.calls.map(([arg]) => arg.sessionID)).toEqual(['bg']);
+    expect(f.c.bindings.get('bg')?.state).toBe('revoked');
+    const e = f.execution('bg');
+    expect(e).toMatchObject({ state: 'cancelled', delivered: true, delivery: 'stop_reply', resultFacts: { completeness: 'unknown', reason: 'child_model_request_timeout' },
+      reliabilityStop: { reason: 'child_model_request_timeout', result: { state: 'stopped' } } });
+    expect(e.reliabilityStop!.refs).toContain(artifact.ref);
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.publicationSnapshot()).toEqual(publications);
+    expect(f.store.allRecords('iso', 'X')).toEqual(workbook);
+    expect(f.c.modelCallSnapshot().filter(r => r.sessionID === 'bg').map(r => r.outcome)).toEqual(['completed', 'request_timeout']);
+    expect(f.c.modelCallSnapshot().filter(r => r.sessionID === 'bg').at(-1)).toMatchObject({ outcome: 'request_timeout', timeoutSource: 'request_timeout', observedUsage: { availability: 'unavailable' } });
+    expect(f.c.audit.filter(r => r.op === 'model.child_isolated')).toMatchObject([{ sessionID: 'bg', detail: { reason: 'child_model_request_timeout', mode: 'background', isolatedStops: 1, stopState: 'stopped' } }]);
+    // Idempotent: the same promise, no second count or audit.
+    expect(f.c.isolateChildReliabilityStop('bg', 'model_request_timeout')).toBe(f.c.isolateChildReliabilityStop('bg', 'model_request_timeout'));
+    await f.c.isolateChildReliabilityStop('bg', 'model_stream_stalled');
+    expect(f.c.audit.filter(r => r.op === 'model.child_isolated')).toHaveLength(1);
+    expect(f.c.modelReliabilitySummary('running', null).childIsolatedStops).toBe(1);
+    // The root and a fresh dispatch keep working.
+    await expect(f.c.handle('root', 'model.call', { agent: 'coordinator' })).resolves.toMatchObject({ role: 'coordinator' });
+    // The first native notice of the aborted background task is consumed once with the local stop facts.
+    const body = (messageID: string) => ({ agent: 'coordinator', messageID, parts: [{ type: 'text', synthetic: true,
+      text: `<task id="bg" state="error">\n<summary>Background task failed: [ctf:${e.ref}]</summary>` }] });
+    expect(await f.c.handle('root', 'chat.message', body('notice-1'))).toMatchObject({ completionDisplays: [{ ref: e.ref, completeness: 'unknown', reason: 'child_model_request_timeout',
+      localStop: { reason: 'child_model_request_timeout', refs: e.reliabilityStop!.refs, result: { state: 'stopped' } } }] });
+    expect(f.execution('bg')).toMatchObject({ state: 'cancelled', delivery: 'queued', noticeMessageID: 'notice-1' });
+    for (const id of ['notice-1', 'notice-2']) await expect(f.c.handle('root', 'chat.message', body(id))).rejects.toThrow('duplicate completion');
+    expect(f.c.audit.filter(r => r.op === 'task.completion.ignored')).toMatchObject([{ detail: { reason: 'duplicate or late' } }, { detail: { reason: 'duplicate or late' } }]);
+    expect(f.c.stopReason).toBeUndefined();
+  });
+
+  it('sync with tool.after: the wait view closes at isolation and the stop facts render once', async () => {
+    const f = await fixture();
+    await f.bind('sy', false);
+    const publications = structuredClone(f.c.publicationSnapshot());
+    await f.isolate('sy');
+    const sync = (f.c as unknown as { syncCalls: Map<string, { state: string; displayed: boolean; facts: { reason: string } }> }).syncCalls.get('root/dispatch-sy')!;
+    expect(sync).toMatchObject({ state: 'done', displayed: false, facts: { reason: 'child_model_request_timeout' } });
+    expect(f.execution('sy')).toMatchObject({ mode: 'sync', state: 'cancelled', reliabilityStop: { reason: 'child_model_request_timeout' } });
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+    const after = () => f.c.handle('root', 'tool.after', { tool: 'task', callID: 'dispatch-sy', metadata: { sessionId: 'sy', parentSessionId: 'root' },
+      output: '<task id="sy" state="error">aborted</task>' }) as Promise<any>;
+    const first = await after();
+    expect(first).toMatchObject({ ok: true, syncDisplay: { callID: 'dispatch-sy', completeness: 'unknown', reason: 'child_model_request_timeout',
+      localStop: { reason: 'child_model_request_timeout', result: { state: 'stopped' } } } });
+    expect(await after()).toEqual({ ok: true });
+    await f.c.handle('root', 'task.event', { callID: 'dispatch-sy', state: 'error' });
+    expect(sync.facts.reason).toBe('child_model_request_timeout');
+    expect(f.c.audit.some(r => r.op === 'sync.failed')).toBe(false);
+    expect(f.c.publicationSnapshot()).toEqual(publications);
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.stopReason).toBeUndefined();
+  });
+
+  it('sync with only a task.event error (no tool.after): released at once, child_* facts are not overwritten by native_error', async () => {
+    const f = await fixture();
+    await f.bind('se', false);
+    const publications = structuredClone(f.c.publicationSnapshot());
+    const workbook = structuredClone(f.store.allRecords('iso', 'X'));
+    await f.isolate('se');
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+    await f.c.handle('root', 'task.event', { callID: 'dispatch-se', state: 'error' });
+    const sync = (f.c as unknown as { syncCalls: Map<string, { state: string; facts: { reason: string } }> }).syncCalls.get('root/dispatch-se')!;
+    expect(sync).toMatchObject({ state: 'done', facts: { reason: 'child_model_request_timeout' } });
+    expect(f.execution('se').resultFacts).toMatchObject({ reason: 'child_model_request_timeout' });
+    expect(f.c.audit.some(r => r.op === 'sync.failed')).toBe(false);
+    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.publicationSnapshot()).toEqual(publications);
+    expect(f.store.allRecords('iso', 'X')).toEqual(workbook);
+  });
+
+  it('refuses the root, unknown or revoked sessions without counting or auditing', async () => {
+    const f = await fixture();
+    await expect(f.c.isolateChildReliabilityStop('root', 'model_request_timeout')).resolves.toBeUndefined();
+    await expect(f.c.isolateChildReliabilityStop('nobody', 'model_request_timeout')).resolves.toBeUndefined();
+    await f.bind('gone', true);
+    await f.c.revoke('gone');
+    await expect(f.c.isolateChildReliabilityStop('gone', 'model_request_timeout')).resolves.toBeUndefined();
+    expect(f.c.audit.some(r => r.op === 'model.child_isolated')).toBe(false);
+    expect(f.c.bindings.get('root')?.state).toBe('active');
+  });
+
+  it('with maxChildReliabilityStops 0 a child timeout is a run stop decision, never an isolation', async () => {
+    const f = await fixture({ maxChildReliabilityStops: 0 });
+    await f.bind('zero', true);
+    expect(f.c.checkModelReliabilityDetailed({}, Date.now() + 1500, { rootSessionId: 'root' })).toMatchObject({ action: 'stop_run', reason: 'model_request_timeout', sessionID: 'zero' });
+  });
+});
+
+describe('V4 §2.5 launch(): both reliability checkpoints', () => {
+  let rootError = false;
+  let rootState = 'busy';
+  let captured: ControlService | undefined;
+  const client = () => ({ app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
+    create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}),
+    get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, title: sessionID } }),
+    children: async () => ({ data: [] }),
+    messages: async () => ({ data: [{ info: { id: 'u1', sessionID: 'root', role: 'user', time: { created: 1 } }, parts: [] },
+      { info: { id: 'a1', sessionID: 'root', role: 'assistant', parentID: 'u1', agent: 'coordinator', tokens: { input: 0, output: 0, reasoning: 0 }, time: { created: Date.now(), completed: Date.now() },
+        ...(rootError ? { error: { name: 'APIError', data: { statusCode: 503 } } } : {}) }, parts: [] }] }),
+    status: async () => ({ data: { root: { type: rootState } } }),
+    abort: vi.fn(async () => ({ data: true }))
+  } });
+  const setup = async (budget: Record<string, unknown>) => {
+    await writeFile(join(dir, 'oc.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } } }));
+    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'fixture' }] }));
+    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', opencode: { configPath: 'oc.json' }, challenges: 'challenges.json', reference: { enabled: false },
+      learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 }, budget: { ...baseBudget, ...budget }, os: { platform: 'linux' } }));
+    fake.start.mockImplementation(async () => ({ client: client(), close: vi.fn(async () => undefined), version: 'fake-sdk-1' }));
+    const bindRoot = ControlService.prototype.bindRoot;
+    vi.spyOn(ControlService.prototype, 'bindRoot').mockImplementation(function (this: ControlService, id: string) { captured = this; return bindRoot.call(this, id); });
+  };
+  const json = async (name: string) => JSON.parse(await readFile(join(dir, 'runs/run', name), 'utf8'));
+  const options = (extra: Record<string, unknown> = {}) => ({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', experienceDb: 'isolated', ...extra });
+  // A bound child with one admitted model request that will cross the request limit (no dispatch flow needed for the tracker).
+  const hangingChild = (control: ControlService) => {
+    control.bindings.set('child-1', { sessionID: 'child-1', role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60_000, state: 'active', boundAt: Date.now(), challengeId: 'offline' } as never);
+    control.modelReliability.start({ admitNo: 99, sessionID: 'child-1', role: 'domain-solver', userMessageID: 'u-child' }, Date.now());
+  };
+  beforeEach(() => { rootError = false; rootState = 'busy'; captured = undefined; });
+
+  it('main loop: a hanging child is isolated end to end, the run continues to its own end and run.json records childIsolatedStops', async () => {
+    await setup({ modelRequestTimeoutMs: 300 });
+    const isolate = vi.spyOn(ControlService.prototype, 'isolateChildReliabilityStop');
+    const result = await launch(options({ deadlineMs: 1800, onStarted: async () => hangingChild(captured!) }));
+    expect(result).toMatchObject({ status: 'deadline_exceeded' });
+    expect(isolate).toHaveBeenCalledWith('child-1', 'model_request_timeout');
+    const run = await json('state/run.json');
+    expect(run).toMatchObject({ stopReason: 'deadline', modelReliability: { childIsolatedStops: 1, finalFailureCategory: 'overall_deadline',
+      config: { modelRequestTimeoutMs: 300, maxChildReliabilityStops: 2 } } });
+    expect(run.timeline.map((e: { event: string }) => e.event)).toContain('child_reliability_isolated');
+    expect(await json('evidence/model-calls.json')).toMatchObject([{ admitNo: 99, sessionID: 'child-1', outcome: 'request_timeout', timeoutSource: 'request_timeout' }]);
+    const progress = (await readFile(join(dir, 'runs/run/progress.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+    expect(progress.find(e => e.op === 'model.child_isolated')).toMatchObject({ kind: 'model', facts: { reason: 'child_model_request_timeout', role: 'domain-solver', isolatedStops: 1 } });
+  });
+
+  it('main loop with maxChildReliabilityStops 0: the same child failure stops the whole run (V3 behavior)', async () => {
+    await setup({ modelRequestTimeoutMs: 300, maxChildReliabilityStops: 0 });
+    const isolate = vi.spyOn(ControlService.prototype, 'isolateChildReliabilityStop');
+    const result = await launch(options({ deadlineMs: 5000, onStarted: async () => hangingChild(captured!) }));
+    expect(result).toMatchObject({ status: 'failed' });
+    expect(isolate).not.toHaveBeenCalled();
+    expect(await json('state/run.json')).toMatchObject({ stopReason: 'model_request_timeout', modelReliability: { childIsolatedStops: 0, finalFailureCategory: 'request_timeout' } });
+  });
+
+  it('rootResult.hasError checkpoint: isolates child hits, then applies the run stop decision', async () => {
+    await setup({ modelRequestTimeoutMs: 60_000 });
+    rootState = 'idle'; rootError = true;
+    const hits = [undefined, { action: 'isolate_child', reason: 'model_stream_stalled', sessionID: 'child-9', admitNo: 4 },
+      { action: 'stop_run', reason: 'provider_error', sessionID: 'root', admitNo: 1 }];
+    const check = vi.spyOn(ControlService.prototype, 'checkModelReliabilityDetailed').mockImplementation(() => hits.shift() as never);
+    const isolate = vi.spyOn(ControlService.prototype, 'isolateChildReliabilityStop').mockResolvedValue(undefined);
+    const result = await launch(options({ deadlineMs: 5000 }));
+    expect(result).toMatchObject({ status: 'failed' });
+    expect(check).toHaveBeenCalledTimes(3);
+    for (const [, , opts] of check.mock.calls) expect(opts).toEqual({ rootSessionId: 'root' });
+    expect(isolate).toHaveBeenCalledWith('child-9', 'model_stream_stalled');
+    expect(await json('state/run.json')).toMatchObject({ stopReason: 'provider_error' });
   });
 });

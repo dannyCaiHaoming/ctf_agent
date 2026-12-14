@@ -19,7 +19,7 @@ describe('OpenCode solve configuration admission', () => {
   });
 });
 
-it('enables exactly 1 primary + 4 subagent product roles with fixed permissions and disables the 4 redundant roles', async () => {
+it('enables exactly 1 primary + 3 subagent product roles with fixed permissions and disables the 5 redundant roles', async () => {
   const { readFile } = await import('node:fs/promises');
   const product = new URL('../../product/opencode/', import.meta.url);
   const config = JSON.parse(await readFile(new URL('opencode.json', product), 'utf8'));
@@ -30,12 +30,12 @@ it('enables exactly 1 primary + 4 subagent product roles with fixed permissions 
   const experience = ['ctf_experience_search', 'ctf_experience_read'];
   const active: Record<string, string[]> = {
     coordinator: ['ctf_challenge_assign', 'ctf_challenge_unassign', 'ctf_task_stop', 'ctf_verification_read', 'ctf_completion_request', 'ctf_progress_read', 'ctf_progress_note', 'ctf_recon_note'],
-    'domain-solver': [...workspace, ...jobs, ...artifacts, 'ctf_http_request', 'ctf_http_batch', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close', ...experience, 'ctf_recon_read', 'ctf_recon_note'],
-    engineer: [...workspace, ...jobs, ...artifacts, 'ctf_package_publish', 'ctf_package_read', ...experience, 'ctf_recon_read'],
+    // V4 §2.1: the Domain Solver packages its own exact candidate; engineer is disabled.
+    'domain-solver': [...workspace, ...jobs, ...artifacts, 'ctf_package_publish', 'ctf_package_read', 'ctf_http_request', 'ctf_http_batch', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close', ...experience, 'ctf_recon_read', 'ctf_recon_note'],
     verifier: [...workspace, ...jobs, 'ctf_artifact_read', 'ctf_package_read', 'ctf_package_prepare', 'ctf_verification_report'],
     'recovery-critic': ['ctf_progress_read', 'ctf_progress_note']
   };
-  const disabled = ['intake', 'recon', 'reference', 'strategy'];
+  const disabled = ['intake', 'recon', 'reference', 'strategy', 'engineer'];
   const builtins = ['build', 'plan', 'general', 'explore', 'title', 'summary', 'compaction'];
   expect(Object.keys(config.agent).filter(role => config.agent[role]?.disable !== true).sort()).toEqual(Object.keys(active).sort());
   expect(Object.keys(config.agent).filter(role => config.agent[role]?.disable === true).sort()).toEqual([...builtins, ...disabled].sort());
@@ -55,7 +55,7 @@ it('enables exactly 1 primary + 4 subagent product roles with fixed permissions 
   }
   expect(config.agent.engineer.permission.ctf_http_request).toBeUndefined();
   expect(config.agent.verifier.permission.ctf_http_request).toBeUndefined();
-  expect(config.agent['domain-solver'].permission.ctf_package_publish).toBeUndefined();
+  for (const tool of ['ctf_completion_request', 'ctf_verification_report', 'ctf_package_prepare']) expect(config.agent['domain-solver'].permission[tool]).toBeUndefined();
   for (const key of ['provider', 'model', 'small_model', 'plugin', 'default_agent']) expect(config).not.toHaveProperty(key);
   expect(config.permission['*']).toBe('deny');
   expect(config.permission.doom_loop).toBe('allow');

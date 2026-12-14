@@ -469,7 +469,9 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     solverStagnationThreshold: profile.budget.solverStagnationThreshold, solverClosureReserveMs: profile.budget.solverClosureReserveMs,
     solverClosureAfterModelCalls: profile.budget.solverClosureAfterModelCalls, solverClosureNoCandidateReserveMs: profile.budget.solverClosureNoCandidateReserveMs,
     modelRequestTimeoutMs: profile.budget.modelRequestTimeoutMs, modelHeaderTimeoutMs: profile.budget.modelHeaderTimeoutMs,
-    modelStreamIdleTimeoutMs: profile.budget.modelStreamIdleTimeoutMs, maxProviderRetries: profile.budget.maxProviderRetries },
+    modelStreamIdleTimeoutMs: profile.budget.modelStreamIdleTimeoutMs, maxProviderRetries: profile.budget.maxProviderRetries,
+    ...(profile.budget.maxChildReliabilityStops !== undefined ? { maxChildReliabilityStops: profile.budget.maxChildReliabilityStops } : {}),
+    ...(profile.budget.requireVerification !== undefined ? { requireVerification: profile.budget.requireVerification } : {}) },
     expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
     // Raw profile deployment: ControlService keeps an omitted `mode` apart from its defaulted value.
     deployment: profile.deployment, ...(callbackToken ? { callbackToken } : {}),
@@ -534,6 +536,17 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     status = statusForStopReason(control.stopReason ?? reason);
     await delay(500);
   };
+  // V4 §2.5: one reliability decision for both checkpoints. Child failures within the allowance are isolated (child stopped, run
+  // continues) and checking goes on; only a root failure, a failure beyond the allowance or an earlier lock returns a run stop reason.
+  const pollReliability = async (statuses: Parameters<typeof control.checkModelReliabilityDetailed>[0], now = Date.now()): Promise<string | undefined> => {
+    while (true) {
+      const hit = control.checkModelReliabilityDetailed(statuses, now, rootId ? { rootSessionId: rootId } : {});
+      if (!hit) return undefined;
+      if (hit.action === 'stop_run') return hit.reason;
+      mark('child_reliability_isolated', { sessionID: hit.sessionID, reason: hit.reason, admitNo: hit.admitNo });
+      await control.isolateChildReliabilityStop(hit.sessionID, hit.reason);
+    }
+  };
   try {
     const agents = (await client.app.agents({}, { throwOnError: true, signal })).data ?? [];
     const skills = (await client.app.skills({}, { throwOnError: true, signal })).data ?? [];
@@ -561,7 +574,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
       if (!reason) {
         statuses = (await client.session.status({}, { throwOnError: true, signal })).data;
         if (!statuses) throw new Error('session status unavailable');
-        reason = runStopReason() ?? control.checkModelReliability(statuses, Date.now());
+        reason = runStopReason() ?? await pollReliability(statuses);
       }
       if (reason) { await stopFor(reason); break; }
       const current = statuses![rootId];
@@ -571,7 +584,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
         if (rootResult.hasError) {
           // A provider failure of the root request is attributed by the reliability tracker before the generic error path.
           control.observeModelMessages(rootId, messages as unknown as Array<{ info: Record<string, unknown> }>);
-          const reliability = control.checkModelReliability(statuses, Date.now());
+          const reliability = await pollReliability(statuses);
           if (reliability) { await stopFor(reliability); break; }
           throw new Error('root assistant error');
         }

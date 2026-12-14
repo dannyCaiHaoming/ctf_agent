@@ -142,6 +142,8 @@
         "ctf_callback_close": "allow",
         "ctf_artifact_publish": "allow",
         "ctf_artifact_read": "allow",
+        "ctf_package_publish": "allow",
+        "ctf_package_read": "allow",
         "ctf_experience_search": "allow",
         "ctf_experience_read": "allow",
         "ctf_recon_read": "allow",
@@ -149,6 +151,7 @@
       }
     },
     "engineer": {
+      "disable": true,
       "permission": {
         "*": "deny",
         "doom_loop": "allow",

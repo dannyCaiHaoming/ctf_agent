@@ -658,7 +658,7 @@ describe('MVP-1 §2.2.4: skill_references 3-stage delivery & post-redirect hint 
   });
 });
 
-describe('MVP-1 §2.2.5 & §2.2.7: redirect card count & disabled-recon engineer denial', () => {
+describe('MVP-1 §2.2.5 & §2.2.7: redirect card count & disabled engineer / disabled-recon engineer denial', () => {
   it('checks exact Coordinator questions card count against required_checks.length excluding supersedes', async () => {
     const { dispatch, callTool } = await makeControlFixture({ disabledRoles: PRODUCT_DISABLED_ROLES });
     await dispatch('critic-1', 'recovery-critic');
@@ -696,8 +696,13 @@ describe('MVP-1 §2.2.5 & §2.2.7: redirect card count & disabled-recon engineer
     });
     expect(wOk.warnings).toBeUndefined();
 
-    // When recon is disabled, engineer denial omits recon.
+    // V4 §2.1: the product configuration disables engineer at the control-layer entry.
     await expect(callTool('root', 'challenge.assign', { role: 'engineer', challenge: 'X' }))
+      .rejects.toThrow('denied: dispatch: role disabled. active subagents: domain-solver, verifier, recovery-critic');
+
+    // With engineer explicitly enabled and recon disabled, the engineer denial still omits recon.
+    const legacy = await makeControlFixture({ disabledRoles: PRODUCT_DISABLED_ROLES.filter(role => role !== 'engineer') });
+    await expect(legacy.callTool('root', 'challenge.assign', { role: 'engineer', challenge: 'X' }))
       .rejects.toThrow('engineer requires an active proposed candidate in the challenge workbook; use domain-solver for investigation');
   });
 });

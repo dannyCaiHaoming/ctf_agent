@@ -218,7 +218,10 @@ describe('D artifact handoff: trusted snapshots, not candidate verification', ()
       expect(report.effectiveJudgment).toBe('inconclusive');
       const saved=f.service.verificationResultSnapshot()[0]! as any;
       expect(saved.evidence[0].source.http).toEqual(expected);
-      expect(saved.hostChecks.blockers).toEqual(expect.arrayContaining(['necessary source incomplete or unknown','required premise unknown','unresolved verifier issues','undeclared dependencies unknown']));
+      expect(saved.hostChecks.blockers).toEqual(expect.arrayContaining(['necessary source incomplete or unknown','required premise unknown','unresolved verifier issues']));
+      // V4 §2.3: the formal dependency requirement is advisory; an HTTP-captured necessary artifact satisfies the evidence_audit source rule.
+      expect(saved.hostChecks.blockers).not.toContain('undeclared dependencies unknown');expect(saved.hostChecks.advisories).toEqual(['undeclared dependencies unknown']);
+      expect(saved.hostChecks.blockers).not.toContain('evidence_audit requires host-captured source');
       for(const secret of ['PATH_SECRET','QUERY_SECRET','FRAGMENT_SECRET','COOKIE_SECRET','BODY_SECRET','AUTH_SECRET']) expect(JSON.stringify(m)+JSON.stringify(saved.evidence.map((e:any)=>e.source))).not.toContain(secret);
     } finally { await new Promise<void>(r=>server.close(()=>r())); }
   });

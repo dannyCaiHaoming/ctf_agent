@@ -10,6 +10,9 @@ export const MAX_TIMER_MS = MODEL_TIMER_MAX_MS;
 /** Shared validation of the four optional budget fields (release profile and RunBudget); returns the offending field. */
 export { modelReliabilityBudgetError };
 export const MAX_PROVIDER_RETRIES_LIMIT = 10;
+/** V4 §2.5: upper bound of budget.maxChildReliabilityStops and its default when any reliability limit is configured. */
+export const MAX_CHILD_RELIABILITY_STOPS_LIMIT = 10;
+export const DEFAULT_CHILD_RELIABILITY_STOPS = 2;
 /** Slack between the engine's own chunk timer and the host-observed last activity (plugin RPC latency, throttling). */
 export const STALL_TOLERANCE_MS = 250;
 
@@ -29,6 +32,7 @@ export interface ModelReliabilityBudget {
   modelHeaderTimeoutMs?: number;
   modelStreamIdleTimeoutMs?: number;
   maxProviderRetries?: number;
+  maxChildReliabilityStops?: number;
 }
 export interface ModelReliabilityConfig {
   modelRequestTimeoutMs: number | null;
@@ -36,17 +40,25 @@ export interface ModelReliabilityConfig {
   modelStreamIdleTimeoutMs: number | null;
   /** null: no retry interception (all four budget fields absent). */
   maxProviderRetries: number | null;
+  /** V4 §2.5: child-session reliability stops isolated before the run stops; 0 disables isolation, null when no reliability limit is configured. */
+  maxChildReliabilityStops: number | null;
 }
 
-/** Effective values: a configured timeout without maxProviderRetries means 0 retries; nothing configured means no interception (null). */
+/**
+ * Effective values: a configured timeout without maxProviderRetries means 0 retries; nothing configured means no interception (null).
+ * V4 §2.5: with any timeout or maxProviderRetries configured, an absent maxChildReliabilityStops means 2 (explicit 0 disables isolation);
+ * without them the field stays unused (its explicit value, otherwise null).
+ */
 export function effectiveModelReliability(budget: ModelReliabilityBudget | undefined): ModelReliabilityConfig {
   const b = budget ?? {};
   const anyTimeout = b.modelRequestTimeoutMs !== undefined || b.modelHeaderTimeoutMs !== undefined || b.modelStreamIdleTimeoutMs !== undefined;
+  const enabled = anyTimeout || b.maxProviderRetries !== undefined;
   return {
     modelRequestTimeoutMs: b.modelRequestTimeoutMs ?? null,
     modelHeaderTimeoutMs: b.modelHeaderTimeoutMs ?? null,
     modelStreamIdleTimeoutMs: b.modelStreamIdleTimeoutMs ?? null,
-    maxProviderRetries: b.maxProviderRetries ?? (anyTimeout ? 0 : null)
+    maxProviderRetries: b.maxProviderRetries ?? (anyTimeout ? 0 : null),
+    maxChildReliabilityStops: b.maxChildReliabilityStops ?? (enabled ? DEFAULT_CHILD_RELIABILITY_STOPS : null)
   };
 }
 
@@ -196,6 +208,14 @@ export function parseModelEvent(raw: unknown): ModelEvent | undefined {
 
 export interface SessionStatusLike { type?: string; attempt?: unknown; message?: unknown; next?: unknown }
 
+/** V4 §2.5: graded reliability decision. `stop_run` locks the run; `isolate_child` settled one child call without locking the run. */
+export interface ReliabilityHit {
+  action: 'stop_run' | 'isolate_child';
+  reason: ReliabilityStopReason;
+  sessionID: string;
+  admitNo: number;
+}
+
 export interface ModelReliabilityHooks {
   onSettled?: (record: ModelCallRecord) => void;
   onRetry?: (fact: { admitNo: number; sessionID: string; attempt: number; providerErrorClass: ProviderErrorClass; httpStatusCode: number | null }) => void;
@@ -228,8 +248,10 @@ export class ModelReliabilityTracker {
   private readonly byAssistant = new Map<string, Internal>();
   /** Per session: assistant and user message ids bound to earlier calls; their late activity never counts for a newer call. */
   private readonly seen = new Map<string, Set<string>>();
-  private locked?: { reason: ReliabilityStopReason; admitNo: number };
+  private locked?: { reason: ReliabilityStopReason; admitNo: number; sessionID: string };
   private finalized = false;
+  /** V4 §2.5: child-session reliability failures settled without stopping the run. */
+  private childIsolatedStops = 0;
 
   constructor(config: ModelReliabilityConfig, private readonly hooks: ModelReliabilityHooks = {}) { this.config = config; }
 
@@ -332,7 +354,17 @@ export class ModelReliabilityTracker {
    * (user_cancelled, deadline, budget) are checked by the caller before this.
    */
   check(statuses: Readonly<Record<string, SessionStatusLike | undefined>> | undefined, now: number): ReliabilityStopReason | undefined {
-    if (this.locked) return this.locked.reason;
+    return this.checkDetailed(statuses, now)?.reason;
+  }
+
+  /**
+   * V4 §2.5 graded check. A failure of the root session (or of any session when `rootSessionId` is absent), or one beyond
+   * `maxChildReliabilityStops` isolated child failures, locks the run (`stop_run`). A failure of a non-root child session within
+   * the allowance settles only that call (outcome, timeout source, unavailable usage, `model.settled`) and returns `isolate_child`;
+   * the settled call leaves the active set, so a later check never counts it twice.
+   */
+  checkDetailed(statuses: Readonly<Record<string, SessionStatusLike | undefined>> | undefined, now: number, options: { rootSessionId?: string } = {}): ReliabilityHit | undefined {
+    if (this.locked) return { action: 'stop_run', ...this.locked };
     if (this.finalized) return undefined;
     if (statuses) for (const [sessionID, status] of Object.entries(statuses)) {
       const record = this.active.get(sessionID);
@@ -363,9 +395,17 @@ export class ModelReliabilityTracker {
     if (chosen.reason === 'provider_error') record.providerErrorClass = this.errorClass(record);
     else if (record.errorName || record.failure) { const cls = this.errorClass(record); record.providerErrorClass = cls === 'unknown' ? null : cls; }
     this.settle(record, chosen.reason === 'model_request_timeout' ? 'request_timeout' : chosen.reason === 'model_stream_stalled' ? 'stream_stalled' : 'provider_error', chosen.source, now);
-    this.locked = { reason: chosen.reason, admitNo: record.admitNo };
-    return chosen.reason;
+    const child = options.rootSessionId !== undefined && record.sessionID !== options.rootSessionId;
+    if (child && this.childIsolatedStops < (this.config.maxChildReliabilityStops ?? 0)) {
+      this.childIsolatedStops++;
+      return { action: 'isolate_child', reason: chosen.reason, sessionID: record.sessionID, admitNo: record.admitNo };
+    }
+    this.locked = { reason: chosen.reason, admitNo: record.admitNo, sessionID: record.sessionID };
+    return { action: 'stop_run', ...this.locked };
   }
+
+  /** V4 §2.5: child-session reliability failures isolated so far. */
+  get isolatedChildStops(): number { return this.childIsolatedStops; }
 
   /** Run stop: every unsettled call takes the outcome of the run-level reason; the call that caused a reliability stop keeps its own. */
   finalizeAll(stopReason: string, now: number): void {
@@ -415,7 +455,8 @@ export class ModelReliabilityTracker {
       providerErrorCounts: count(records.map(r => r.providerErrorClass)),
       finalTaskState: finalStatus,
       finalFailureCategory: finalFailureCategoryFor(stopReason ?? null),
-      cancelled: stopReason === 'user_cancelled'
+      cancelled: stopReason === 'user_cancelled',
+      childIsolatedStops: this.childIsolatedStops
     };
   }
 

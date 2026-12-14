@@ -62,6 +62,9 @@ const RUN_STATUSES = new Set(['completed', 'failed', 'budget_exceeded', 'deadlin
 // V3 §2.1.3 fixed vocabularies of model.settled / model.retry facts; anything else is dropped, never echoed.
 const MODEL_OUTCOMES = new Set(['completed', 'request_timeout', 'stream_stalled', 'provider_error', 'cancelled', 'deadline_exceeded', 'budget_exceeded', 'local_error', 'incomplete']);
 const MODEL_TIMEOUT_SOURCES = new Set(['none', 'overall_deadline', 'request_timeout', 'stream_idle_timeout', 'provider_retry_limit']);
+// V4 §2.5 model.child_isolated facts: local stop reasons and stop-result states; anything else is dropped.
+const CHILD_ISOLATION_REASONS = new Set(['child_model_request_timeout', 'child_model_stream_stalled', 'child_provider_error']);
+const CHILD_STOP_STATES = new Set(['stopped', 'unknown', 'completed', 'failed']);
 const MODEL_ERROR_CLASSES = new Set(['auth', 'rate_limit', 'server_error', 'client_error', 'context_overflow', 'content_filter', 'output_length', 'network_or_timeout', 'aborted', 'unknown']);
 const VERIFICATION_JUDGMENTS = new Set(['verified', 'rejected', 'inconclusive']);
 const COMPLETION_OUTCOMES = new Set(['accepted', 'rejected', 'duplicate', 'invalid_state', 'closed']);
@@ -166,7 +169,7 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
 
 function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'progress.note') return role === 'recovery-critic' ? 'critic' : 'decision';
-  if (op === 'model.call' || op === 'model.settled' || op === 'model.retry') return 'model';
+  if (op === 'model.call' || op === 'model.settled' || op === 'model.retry' || op === 'model.child_isolated') return 'model';
   if (op.startsWith('tool.') || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
   if (/^budget/.test(op) || op === 'solver.closure') return 'budget';
@@ -247,6 +250,15 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       if (detail.usage === 'reported' || detail.usage === 'unavailable') facts.usage = detail.usage;
       return facts;
     }
+    case 'model.child_isolated': {
+      const facts = pick(detail, ['ref', 'role', 'challenge', 'refs', 'isolatedStops'], redactions);
+      if (typeof detail.reason === 'string' && CHILD_ISOLATION_REASONS.has(detail.reason)) facts.reason = detail.reason;
+      if (detail.mode === 'sync' || detail.mode === 'background') facts.mode = detail.mode;
+      if (typeof detail.stopState === 'string' && CHILD_STOP_STATES.has(detail.stopState)) facts.stopState = detail.stopState;
+      if (detail.sessionAbort === 'confirmed' || detail.sessionAbort === 'unknown' || detail.sessionAbort === 'not_required') facts.sessionAbort = detail.sessionAbort;
+      if (detail.resources === 'settled' || detail.resources === 'unknown') facts.resources = detail.resources;
+      return facts;
+    }
     case 'tool.registered': {
       const safeArgs = object(detail.safeArgs);
       return { callID: safeString(detail.callID, redactions), tool: safeString(detail.tool, redactions), challengeId: safeString(detail.challengeId, redactions),
@@ -294,6 +306,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   const tool = typeof facts.tool === 'string' ? facts.tool : undefined;
   if (record.op === 'model.call') return `model call admitted${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''}`;
   if (record.op === 'model.settled') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} ${String(facts.outcome ?? 'settled')}${typeof facts.providerErrorClass === 'string' ? ` (${facts.providerErrorClass})` : ''}`;
+  if (record.op === 'model.child_isolated') return `child session isolated${typeof facts.reason === 'string' ? ` (${facts.reason})` : ''}; run continues`;
   if (record.op === 'model.retry') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} provider retry${typeof facts.attempt === 'number' ? ` ${facts.attempt}` : ''}${typeof facts.providerErrorClass === 'string' ? ` (${facts.providerErrorClass})` : ''}`;
   if (record.op === 'tool.registered') return `${tool ?? 'tool'} started`;
   if (record.op === 'tool.settled') return `${tool ?? 'tool'} ${String(facts.result ?? 'settled')}`;
