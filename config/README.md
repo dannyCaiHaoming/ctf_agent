@@ -48,16 +48,26 @@ launcher 除了 `provider`、`model`、`enabled_providers`、`disabled_providers
 
 ## 投影內容（運行設定的 `context` 欄位）
 
-release profile 可選的 `context` 欄位決定 host 注入給角色的上下文內容，依據見 [Recon 重設計](../docs/superpowers/specs/2026-10-29-design-v1-recon-redesign.md) §4「索引按需讀取」：
+release profile 可選的 `context` 欄位決定 host 注入給角色的上下文內容，依據見 [Recon 重設計](../docs/superpowers/specs/2026-10-29-design-v1-recon-redesign.md) §4「索引按需讀取」與 [V3 可靠性與知識發現](../docs/superpowers/specs/2026-12-13-design-v3-capability-activation-and-reliability.md) §2.2：
 
 - `index`：`summary`（預設）只帶索引摘要與重複提示（`repeat_of`），完整步驟由 `ctf_recon_read` 讀取；`full` 帶完整步驟索引，與之前的行為相同。
 - `workbook`：`true`（預設）注入題目工作簿；`false` 不注入，帶 `slot` 的 `ctf_recon_note` 一律拒絕，Recon 的普通 decision／handoff 不受影響。角色檔不隨設定切換。
+- `methodIndex`／`priorSkills`／`skillReferences`／`offlineKnowledgeGuidance`：控制 Skill 目錄、參考檔送達與離線材料候選引導（皆預設 `true`；`methodIndex: false` 時同步停用候選引導）。
 
 生效值寫入 `state/run.json` 的 `context`，可據此區分配對對照的兩組 run。省略整個欄位等於 `{"index": "summary", "workbook": true}`：
 
 ```json
 "context": { "index": "full", "workbook": false }
 ```
+
+## 模型可靠性與驗證策略（`budget` 欄位擴充）
+
+`release-profile.schema.json` 的 `budget` 另支援以下 V3／V4 可選欄位（詳見 [V3 規格](../docs/superpowers/specs/2026-12-13-design-v3-capability-activation-and-reliability.md) §2.1 與 [V4 規格](../docs/superpowers/specs/2026-12-14-design-v4-delivery-and-empirical-verification.md) §2.4–2.5）：
+
+- `modelRequestTimeoutMs`／`modelHeaderTimeoutMs`／`modelStreamIdleTimeoutMs`：單次模型請求總超時、首活動等待上限與串流靜默上限（毫秒）。
+- `maxProviderRetries`（`0..10`）：單次請求容許的 provider 重試次數（設定任一模型超時而省略時預設 `0`）。
+- `maxChildReliabilityStops`（`0..10`）：非 root 子會話遇模型超時／斷流／`provider_error` 時容許隔離中止並保留已落盤工件的次數上限（啟用任一模型可靠性欄位而省略時預設 `2`；設 `0` 停用隔離直接停全 run）。
+- `requireVerification`（布林，預設 `false`）：設為 `true` 時一律拒絕 `oracle-first`，強制每題必經獨立 Verifier 實證檢驗後方可提交。
 
 ## DeepSeek 官方 API
 

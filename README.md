@@ -2,7 +2,7 @@
 
 一套由 **OpenCode 承載的多 Agent CTF 解題系統**：多個 AI Agent 協作，自主完成 CTF 比賽題與學習題，最終連同運行環境封裝為 Ubuntu ARM64 Docker 鏡像交付。
 
-> 本 README 是頂層導覽，概述初衷、架構、角色與現狀（更新於 2026-12-07）。
+> 本 README 是頂層導覽，概述初衷、架構、角色與現狀（更新於 2026-12-14）。
 > 設計規格索引見 [`docs/superpowers/README.md`](docs/superpowers/README.md)，配置說明見 [`config/README.md`](config/README.md)；
 > 過往代理文字消融記錄見 [代理文字消融記錄](docs/gates/agent-text-ablation-20261206/README.md)，文件與邊界規則由 `npm test` 中的 lint 檢查。
 > 開發規矩見 [`AGENTS.md`](AGENTS.md)，Claude Code 協作約定見 [`CLAUDE.md`](CLAUDE.md)。
@@ -11,7 +11,7 @@
 
 ## 1. 項目初衷
 
-用多個協作 Agent **自主**完成 CTF 題目：從已授權的題目來源開始，完成材料準備、觀察、假設、實驗、局部修正、換路、候選整理、獨立審閱，直到可信裁判確認整題完成。首版支持 Web／Misc／Crypto。
+用多個協作 Agent **自主**完成 CTF 題目：從已授權的題目來源開始，完成材料準備、觀察、假設、實驗、局部修正、換路、候選固定、實證驗證，直到可信裁判確認整題完成。覆蓋 Web／Reverse／Misc／Crypto 與跨領域離線分析。
 
 兩條貫穿全局的理念：
 
@@ -42,12 +42,12 @@ flowchart TB
         CORE["模型調用 · 主/子會話 · 工具循環 · 原生 task / skill · 上下文壓縮"]
         subgraph ASSET["產品運行資產（product/）"]
             PA["產品 AGENTS.md"]
-            RD["1 主角色 + 4 子角色"]
-            SK["5 個 Skill + 按需 Reference"]
+            RD["1 主角色 + 3 子角色"]
+            SK["8 個 Skill + 26 份按需 Reference"]
         end
     end
 
-    IMG[("工具映像<br/>Ubuntu 24.04 ARM64<br/>job 以 --network none 執行")]
+    IMG[("工具映像<br/>Ubuntu 24.04（x86_64／ARM64）<br/>job 以 --network none 執行")]
     DATA[("run 資料目錄<br/>工作區 · 證據 · 狀態 · progress")]
     ORACLE["平台 / local oracle<br/>（宿主持憑據）"]
 
@@ -66,46 +66,42 @@ flowchart TB
 | 代號 | 能力 | 要點與當前狀態 |
 |---|---|---|
 | **A** | 獨立產品運行資產包 | 產品指令與開發指令分離；`coordinator` 為 primary Agent；資產每次 run 複製固定副本並記錄版本 |
-| **B** | 原生 Skill + 受控 Reference | 原生 `skill` 按需載入；`method_index` 列出每份參考檔的使用時機，派單指名、同題角色載入時參考檔隨之送達；知識隨發布固定版本 |
-| **C** | 原生多 Agent + 薄控制層 | 採原生 `task`（已定稿）；宿主在首次模型／工具操作前綁定身份與預算，負責停止、到期與交接證據 |
-| **D** | 候選與驗證 | 固定產物與候選封包、三層 Verifier、oracle 優先提交、錯誤候選去重、unknown 不盲重發 |
+| **B** | 原生 Skill + 受控 Reference | 8 個 Skill／26 份參考檔；`method_index` 列出每份參考檔的使用時機，離線材料候選自動引導 Coordinator 派單指名送達；知識隨發布固定版本 |
+| **C** | 原生多 Agent + 薄控制層 | 採原生 `task`（已定稿）；宿主在首次模型／工具操作前綁定身份與預算，支援請求／串流超時防護與子會話超時隔離（`maxChildReliabilityStops`） |
+| **D** | 候選與實證驗證 | `domain-solver` 直接發布固定候選封包、Verifier 自動 prepare 與實證重現（`mode: 'reproduce'`／`evidence_audit`）、務實 `oracle-first`（`remaining >= 2`）與 `requireVerification` 開關、錯誤候選去重、unknown 不盲重發 |
 | **E** | 取題與做題分開 | 宿主準備材料並向 Coordinator 注入去敏 `intake` 投影；支援本地靶場、遠端比賽（多入口／顯式 TLS）與直接附件 |
-| **F** | Docker 交付佈局 | ARM64、冷啟動不下載依賴、持久資料目錄、秘密運行時注入；工具映像開發部署已落地 |
-| **G** | 工具集與執行邊界 | 受管 workspace／job／HTTP／被動回連；job 在無網路容器執行，HTTP 有共用速率與跳數上限；產品網路隔離仍為待決項 |
-| **H** | 控制層接口與角色權限 | 9 項語義能力接口；產品層只授權 5 個活躍角色，停用角色在配置與 ControlService 雙層拒絕 |
+| **F** | Docker 交付佈局 | x86_64／ARM64 自適應、冷啟動不下載依賴、持久資料目錄、秘密運行時注入；工具映像開發部署已落地 |
+| **G** | 工具集與執行邊界 | 受管 workspace／job／HTTP（含 `http.batch`）／被動回連（TCP 回覆與靜態 HTTP 回覆）；job 在無網路容器執行，HTTP 有共用速率與跳數上限；產品網路隔離仍為待決項 |
+| **H** | 控制層接口與角色權限 | 9 項語義能力接口；產品層只授權 **4 個活躍角色**，5 個停用角色在配置與 ControlService 雙層拒絕 |
 
 ---
 
 ## 3. 角色與協作關係
 
-產品保留九項**責任**（Coordination、Intake/Triage、Target Recon、Reference、Strategy、Domain Solver、Solution Engineering、Verification、Recovery Critic），但經 2026-12-04 的角色壓縮後，只由 **5 個活躍角色**承擔：
+產品保留九項**責任**（Coordination、Intake/Triage、Target Recon、Reference、Strategy、Domain Solver、Solution Engineering、Verification、Recovery Critic），經 2026-12-04 角色壓縮與 2026-12-14 V4 交付鏈瘦身後，由 **4 個活躍角色**承擔：
 
 | 角色 | 狀態 | 承擔的責任 |
 |---|---|---|
-| `coordinator` | primary | 全局協調、維護工作簿問題、派單與會話分流、讀取驗證結果、請求可信提交 |
-| `domain-solver` | 子角色 | 探索與求解合一（承接原 Recon）：觀察、實驗、腳本、發布產物與候選 |
-| `engineer` | 子角色 | 有活躍 `proposed` 候選時，整理解法與證據為固定候選封包 |
-| `verifier` | 子角色 | 對固定候選版本做獨立審閱，零 HTTP，不繼承 Solver 推理 |
+| `coordinator` | primary | 全局協調、維護工作簿問題、派單與會話分流、依 `submission_snapshot` 決策提交或派驗證、請求可信提交 |
+| `domain-solver` | 子角色 | 探索、求解並直接發布精確候選封包（`package.publish`／`package.read`），承接原 Recon 與 Engineer |
+| `verifier` | 子角色 | 宿主自動 prepare 隔離目錄並注入 `verification_target`，對固定候選做獨立實證重現（`reproduce`）或硬證據審計（`evidence_audit`），零 HTTP，不繼承 Solver 推理 |
 | `recovery-critic` | 子角色 | 獨立唯讀復核前提、審查已否定路線、停滯時建議換路 |
-| `intake`／`recon`／`reference`／`strategy` | 停用 | 分別由宿主 `intake` 投影、`domain-solver`、`method_index` 與參考檔送達、Coordinator＋Critic 承接；名稱保留供歷史證據解析 |
+| `intake`／`recon`／`reference`／`strategy`／`engineer` | 停用 | 分別由宿主 `intake` 投影、`domain-solver`、`method_index`＋離線知識引導、Coordinator＋Critic 承接；名稱保留供歷史證據與向後相容解析 |
 
 ```mermaid
 flowchart TD
-    HOST["🛠️ 宿主<br/>intake 投影 · submission_snapshot<br/>工作簿 · 停滯訊號"]
+    HOST["🛠️ 宿主<br/>intake 投影 · submission_snapshot<br/>自動 prepare · 工作簿 · 可靠性隔離"]
     COORD["🧭 Coordinator"]
-    SOLVER["⚙️ Domain Solver<br/>（同題同時最多 1 個）"]
-    ENG["🔧 Engineer"]
-    VERIF["✅ Verifier"]
+    SOLVER["⚙️ Domain Solver<br/>（同題同時最多 1 個；求解並打包候選）"]
+    VERIF["✅ Verifier<br/>（獨立實證重現 / 硬證據審計）"]
     CRITIC["🧩 Recovery Critic"]
     PLAT["🛂 Platform / Local Oracle"]
 
     HOST -.注入上下文.-> COORD
-    COORD -->|派單：問題 + 證據引用| SOLVER
-    SOLVER -->|產物 / 候選 / 否定證據 / 交回| COORD
-    COORD -->|有 proposed 候選| ENG
-    ENG -->|固定候選封包| COORD
-    COORD -->|需審閱時| VERIF
-    VERIF -->|直接核實 / LLM 審閱 / 無法確定 / rejected| COORD
+    COORD -->|派單：問題 + 證據引用 + 指名參考檔| SOLVER
+    SOLVER -->|產物 / 固定候選封包 version / 否定證據| COORD
+    COORD -->|verification required 時| VERIF
+    VERIF -->|reproduce / evidence_audit 結論| COORD
     COORD -->|停滯或終態前復核| CRITIC
     CRITIC -->|redirect / 前提質疑| COORD
     COORD -->|completion.request| PLAT
@@ -122,9 +118,9 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    A["固定候選<br/>精確 bytes + 版本 + 來源"] --> Q{"oracle 優先條件？<br/>有裁判·次數不限·無冷卻·同題未答錯"}
+    A["固定候選<br/>精確 bytes + 版本 + 來源"] --> Q{"oracle-first 條件？<br/>requireVerification=false · 有裁判<br/>不限次或 remaining>=2 · 無冷卻 · 未答錯"}
     Q -->|是| S["直接 completion.request"]
-    Q -->|否：verification required| V["Verifier 三層審閱<br/>直接核實 → LLM 審閱 → 無法確定"]
+    Q -->|否：verification required| V["Verifier 獨立實證檢驗<br/>自動 prepare → reproduce / evidence_audit"]
     V -->|未被反證| S
     S --> R{"權威回執"}
     R -->|整題接受| OK["solved"]
@@ -133,8 +129,8 @@ flowchart LR
     R -->|結果未知| U["unknown（不盲重發）"]
 ```
 
-- **verified 不再是提交前置**（2026-10-28 起）：審閱意見與提交准入分開；Verifier 明確反證記為 `rejected`，無法確定時保留缺口日誌，Coordinator 按題目提交限制與剩餘預算請求裁判。
-- `submission_snapshot` 只是提交狀態的資訊快照，宿主送出前一律重新核對固定 bytes、雜湊、同題互斥與歷史結果。
+- **實證重現與提交准入分離**：Verifier 在宿主自動 prepare 的隔離目錄執行 `reproduce`（免手算 byte offset 自動比對）或 `evidence_audit`（強制宿主捕獲來源，禁 `file` 副本自證），形式化元證明要求改列非阻斷 `advisories`；明確反證記 `rejected` 阻斷提交，無法確定記 `inconclusive` 並保留缺口日誌；可透過 `budget.requireVerification: true` 強制每題必經獨立 Verifier。
+- `submission_snapshot` 只是提交狀態的資訊快照，宿主送出前一律重新核對固定 bytes、雜湊、同題互斥、即時剩餘額度與歷史結果。
 - 平台判錯的候選按題目與精確 bytes 去重；超時、斷連、限流不當作錯誤 flag。
 
 ### 角色權限摘要
@@ -142,9 +138,8 @@ flowchart LR
 | 角色 | 允許能力（摘） | 關鍵不授予 |
 |---|---|---|
 | Coordinator | 狀態與工作簿讀寫、分派／停止子任務、驗證結果讀取、提交請求 | 不直接做目標實驗、不簽驗證、不讀控制秘密 |
-| Domain Solver | 題內材料、工作區、job／HTTP／被動回連、產物發布與候選登記 | 無提交、無驗證簽署、不自生 Agent |
-| Engineer | 已交付材料、專屬工作區、本地執行、候選封包發布 | 默認無目標網路；需重新採樣時交回 Solver |
-| **Verifier** | 固定候選與現有材料、獨立工作區、已獲准的本地重算、審閱登記 | **零 HTTP、不改候選、不補證、無提交** |
+| Domain Solver | 題內材料、工作區、job／HTTP／被動回連、產物發布與候選封包發布（`package.publish`/`package.read`） | 無提交、無驗證簽署、無 `package.prepare`、不自生 Agent |
+| **Verifier** | 自動 prepare 隔離工作區與 `verification_target`、本地重跑、實證報告登記 | **零 HTTP、不改候選、不補證、無提交** |
 | Recovery Critic | 唯讀工作簿視圖、已否定路線與知識 | 默認無實驗、寫候選、分派或平台操作 |
 
 工具可見性與執行許可都要約束：宿主以可信會話、run、題目 scope 與角色核對每次調用，不依賴模型傳入的 role 字段。
@@ -159,26 +154,24 @@ sequenceDiagram
     participant C as Coordinator
     participant S as Domain Solver
     participant K as Critic
-    participant E as Engineer
     participant V as Verifier
     participant P as Platform/Oracle
 
-    L->>L: 讀 profile 與題目配置、固定材料、淨化題面、可達性檢查、預取白名單依賴
+    L->>L: 讀 profile 與題目配置、固定材料、淨化題面、可達性檢查、離線知識偵測、預取白名單依賴
     L->>C: 新建 OpenCode 工作目錄、載入產品資產、注入 intake 投影與 method_index
     loop 直到解出、預算或時限停止
         C->>S: 派單（問題、證據引用、指名 Skill 參考檔）
-        S-->>C: 產物、候選或否定證據；超出調用次數時機械交回
+        S-->>C: 產物、固定候選封包 version 或否定證據；超出調用次數或子會話超時隔離時交回
         opt 停滯或終態前有未復核否定
             C->>K: 獨立復核
             K-->>C: redirect 或前提質疑（舊 Solver 會話不再續接）
         end
     end
-    C->>E: 整理固定候選封包
-    alt 滿足 oracle 優先
+    alt 滿足 oracle-first（requireVerification=false 且 remaining>=2）
         C->>P: completion.request
     else verification required
-        C->>V: 獨立審閱
-        V-->>C: 審閱結論
+        C->>V: 派發獨立 Verifier（宿主自動 prepare ＋ 注入 verification_target）
+        V-->>C: 實證重現 / 硬證據審計結論
         C->>P: completion.request
     end
     P-->>C: 權威回執
@@ -199,12 +192,14 @@ sequenceDiagram
 
 ---
 
-## 6. 當前狀態（2026-12-05）
+## 6. 當前狀態（2026-12-14）
 
-- ✅ **架構落地**：角色壓縮（5 活躍角色，產品提示詞由 52,279 bytes 壓至約 25 KB）、宿主 `intake` 投影、`submission_snapshot`、同題單一 Solver 互斥、工作簿與 Critic 審查閉環、停滯訊號、Skill 參考檔送達、雙模式遠端接入與「只收不發」被動回連均已實作，並通過無模型確定性驗收（`typecheck`、`build`、67 檔／1,101 項契約測試）。
-- ✅ **真實 run 觀察**：同版本 7 題基線上，r20–r22 批次達 6/7 權威解出；工具映像與 run 前依賴預取在真實 run 實測通過。單批結果不外推為通用解題率。
-- 🔶 **待真實 run 驗證**：`closuresSinceReview` 與參考檔重新觸發的收益、角色壓縮的 token 節省、經驗跨題收益、遠端／VPN 真實連通。
-- ⬜ **產品級待決項**（design v1 §3）：接口原生／受管映射、工具套件 ARM64 可用性與瀏覽器接口、**產品網路隔離方案**、正式成功率門檻、產品部署形態（G §5.4）。
+- ✅ **架構落地（V1–V4）**：4 活躍角色架構（雙層停用 `engineer`，由 `domain-solver` 直接打包候選）、Verifier 自動 prepare 與去敏有界 `verification_target`（`<= 4,096` B）、實證重現 `verification.report`（移除形式化死鎖、免手算自動比對、`evidence_audit` 防 `file` 副本自證）、務實 `oracle-first`（`remaining >= 2`）與 `requireVerification` 開關、模型請求／串流超時與子會話超時隔離（`maxChildReliabilityStops`）、8 個跨領域 Skill（26 份參考檔）與離線知識候選引導、雙模式遠端接入與被動回連均已實作；通過無模型確定性驗收（`typecheck`、`build`、**103 檔／1,612 項契約測試**，零基線調高）及 L2 真實執行期驗收（OpenCode `1.19.3` Mock **7/7**、工具映像跨領域功能 **30/30＋6/6**、離線容器驗證 **4/4**）。
+- ✅ **真實 L3 授權實跑觀察**：
+  - **V4 雙臂 4 項無害離線任務對照**（`HEAD=ddc6563`，DeepSeek V4.1，`180s/90s/retries=1`，詳見 [V4 規格](docs/superpowers/specs/2026-12-14-design-v4-delivery-and-empirical-verification.md) §5）：**Arm A（`requireVerification=false`）4/4 SOLVED**（`291.2s`，較 V3 r2 快 6.6×，`195,486` tok，4/4 `oracle-first`）；**Arm B（`requireVerification=true`）4/4 SOLVED**（`665.5s`，`354,389` tok，4/4 `autoPrepared=1`、4/4 `reproduce` 且 `candidateEqual=true`）。
+  - 歷史 Web 9 題凍結基線（2026-12-08）達 5/9 SOLVED。單批結果不外推為通用解題率。
+- 🔶 **待後續授權驗證**：Phase B 子會話超時隔離於真實上游超時情境之實測（V4 雙臂 8 場零超時故未觸發）、V4 架構對歷史 Web 9 題基線之回歸對照、R3／R4／PCAP 專項 L3 任務、經驗跨題收益與遠端／VPN 真實連通。
+- ⬜ **產品級待決項**（design v1 §3）：接口原生／受管映射、瀏覽器接口、**產品網路隔離方案**、正式成功率門檻、產品部署形態（G §5.4）。
 
 **明確不繼承的歷史包袱**：M0–M6／M1B 軌跡與里程碑順序、單 Solver 入口、直連 provider 的求解循環與 JSON 動作協議、題目專屬策略、TSecBench 作必經平台。
 

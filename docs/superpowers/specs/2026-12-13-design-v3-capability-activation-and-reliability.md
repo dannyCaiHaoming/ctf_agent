@@ -1,6 +1,6 @@
 # Capability Activation & Reliability V3：運行時可靠性、離線知識發現與 L3 驗收準備設計
 
-狀態（2026-12-13）：V3 已提交 `22613da`/`158a535`；兩輪 4 題 DeepSeek V4.1 L3 實跑完成（r2 知識送達 4/4、3/4 工件命中獨立驗證器，但可信提交仍 0/4），13 項能力矩陣已更新。
+狀態（2026-12-14）：V3 已提交 `22613da`/`158a535`（r2 知識送達 4/4、3/4 工件命中、提交 0/4）；後段瓶頸已由 V4（`ddc6563`）解決並達 L3 雙臂 4/4 SOLVED，下表已同步。
 
 本文件承接 [Capability Expansion V2](2026-12-13-design-v2-capability-expansion.md) 與 [自主求解能力增強 V1](2026-12-13-design-v1-autonomous-solving-capability-enhancement.md)，在不改動預設模型（DeepSeek V4.1）、不改動既有 5 活躍角色架構、不引入 RAG／向量資料庫、不調高 `method_index`（6,144 bytes）與 `skill_references`（24 KiB）上限、不放鬆容器隔離與安全邊界的前提下，將已具備工具與知識基礎的離線分析能力由 L1／L2（工程與工具就緒）推進至 L3 就緒（運行時可靠且能被 Agent 穩定發現與使用）。
 
@@ -272,20 +272,22 @@
    - `domain-solver` 在 3/4 題（`reverse`、`misc`、`cross`）已獨立算出經宿主驗證器確認 `EXACT_MATCH` 的正確答案；
    - 阻礙正式可信提交的三個工程／流程瓶頸分別為：(a) `engineer`＋`verifier` 後段多輪交接疊加上游波動，使總耗時超出 10 分鐘 deadline；(b) `v3-l3-reverse` 中 `engineer` 將 719 B 整檔而非精確答案區間打包為 `candidate`；(c) `v3-l3-misc` 中 `verifier` 已 `recompute` 確認 `verified` 與 `candidateEqual=true`，卻因 `undeclared dependencies unknown` 被機械降級為 `inconclusive`。
 
-### 5.3 V2 十三項跨領域能力分層驗收矩陣（L1／L2／L3，依 r1＋r2 更新）
+### 5.3 V2 十三項跨領域能力分層驗收矩陣（L1／L2／L3，依 V3 r1/r2 與 V4 雙臂對照更新）
+
+> 註：V3 r2 暴露的後段交付瓶頸已由 [V4 交付鏈瘦身與實證驗證設計](2026-12-14-design-v4-delivery-and-empirical-verification.md)（`HEAD=ddc6563`）移除；下表 L3 欄位同步反映 V4 雙臂授權實跑結果（Arm A `requireVerification=false` 4/4 SOLVED `291.2s`；Arm B `requireVerification=true` 4/4 SOLVED `665.5s`）。
 
 | 能力編號 | 領域與能力項目 | L1（契約／自檢） | L2（隔離工具映像實測） | L3（DeepSeek V4.1 實跑狀態與實證界線） |
 | --- | --- | --- | --- | --- |
-| **R1** | 二進位格式與節區識別（ELF／`file`／`readelf`） | 通過 | 通過（V2 + V3 容器 4/4） | **Solver 端正確產出，L3 完整提交未閉合**：r2 `v3-l3-reverse` 送達逆向參考後，Solver 以 4 jobs 於落盤工件算出 `EXACT_MATCH` 正確答案，但 Engineer 打包區間過寬（719 B）且撞 10m deadline，未達可信驗證提交。 |
-| **R2** | 靜態分析與常數／邏輯還原 | 通過 | 通過（V2 + V3 容器） | **Solver 端正確產出，L3 完整提交未閉合**：同 R1（落盤工件 `EXACT_MATCH`，未完成可信提交）。 |
-| **R3** | 位元組碼與封裝解包（`.class`／`.pyc`／JAR／APK） | 通過 | 通過（V2 30/30） | **尚未驗證**：r1／r2 四項任務未覆蓋 `.class`/`.pyc`/APK，待後續專項任務驗證。 |
+| **R1** | 二進位格式與節區識別（ELF／`file`／`readelf`） | 通過 | 通過（V2 + V3 容器 4/4） | **L3 雙臂通過（V4 `ddc6563`）**：`v3-l3-reverse` 於 Arm A（`59.7s`）與 Arm B（`184.2s`，Verifier `reproduce` `auto: true` `candidateEqual=true`）雙雙正式 SOLVED（對比 V3 r2 僅工件命中未提交）。 |
+| **R2** | 靜態分析與常數／邏輯還原 | 通過 | 通過（V2 + V3 容器） | **L3 雙臂通過（V4 `ddc6563`）**：同 R1（雙臂皆精確打包並經裁判正式 SOLVED）。 |
+| **R3** | 位元組碼與封裝解包（`.class`／`.pyc`／JAR／APK） | 通過 | 通過（V2 30/30） | **尚未驗證**：四項離線 L3 任務未覆蓋 `.class`/`.pyc`/APK，待後續專項任務驗證。 |
 | **R4** | 跨架構動態觀察（QEMU／追蹤） | 通過 | 通過（V2 30/30） | **尚未驗證**：任務無需動態模擬執行，未達 L3 驗證。 |
-| **M1** | 未知／錯標檔案格式識別 | 通過 | 通過（V2 + V3 容器） | **Solver＋Engineer＋Verifier 重算正確，L3 正式提交未閉合**：r2 `v3-l3-misc` 命中 `extension_mismatch` 並送達 2 份參考，Solver `100s` 解出、Engineer 精確打包 46 B `EXACT_MATCH` 候選、Verifier `recompute` 判 `verified`（`candidateEqual=true`），因 `undeclared dependencies unknown` 降級 `inconclusive` 後撞 10m deadline 未提交。 |
-| **M2** | 多層編碼還原（Base64／Hex／URL／Unicode） | 通過 | 通過（V2 + V3 容器） | **Solver＋Engineer＋Verifier 重算正確，L3 正式提交未閉合**：同 M1（46 B package 候選經獨立驗證器確認 `EXACT_MATCH`）。 |
-| **M3** | 安全歸檔處理與限制檢查（ZIP／TAR／GZIP） | 通過 | 通過（V2 30/30 + 6/6 子案例 + V3 容器） | **Solver＋Engineer＋Verifier 重算正確，L3 正式提交未閉合**：同 M1。 |
-| **M4** | 圖片中繼資料與區塊檢查（PNG／JPEG） | 通過 | 通過（V2 + V3 容器） | **Solver＋Engineer＋Verifier 重算正確，L3 正式提交未閉合**：同 M1。 |
-| **M5** | 離線日誌時間線與封包擷取解析 | 通過 | 通過（V2 + V3 容器） | **時間線日誌 Solver／Verifier 端正確（未提交）；PCAP 尚未驗證**：r2 `v3-l3-misc` 涵蓋時間線日誌並達 46 B `EXACT_MATCH`，PCAP 待後續覆蓋。 |
-| **CR1** | 密碼學原語與標準向量核對（Hash／HMAC／對稱／公鑰） | 通過 | 通過（V2 + V3 容器） | **未通過 L3**：r2 `v3-l3-crypto` 送達全部 3 份參考檔並執行 4 jobs 提出候選，但已發布工件未命中獨立驗證器，且 Engineer 第 22 筆遇 `180.5s` `model_request_timeout` 中止。 |
-| **CR2** | 大整數與數論／模運算（模逆元／同餘／CRT） | 通過 | 通過（V2 + V3 容器） | **CR2 單題未命中，跨域組合題已命中**：r2 `v3-l3-crypto` 未命中驗證器；但 `v3-l3-cross` 中的模冪運算在 `number-theory-and-modular-arithmetic.md` 送達下由 Solver 算出 `EXACT_MATCH`（未完成提交）。 |
-| **CR3** | 確定性數學計算與獨立反驗 | 通過 | 通過（V2 + V3 容器） | **部分觀測，未通過 L3**：同 CR1／CR2。 |
-| **CR4** | 跨領域組合分析（Reverse＋Misc＋Crypto） | 通過 | 通過（V2 + V3 容器） | **Solver 端正確產出，L3 完整提交未閉合**：r2 `v3-l3-cross` 並送跨三領域 4 份參考檔（`24,343` B），Solver 僅用 2 jobs／`124s` 即於落盤工件算出 `EXACT_MATCH` 正確答案，惟 Engineer 第 16 筆遇 `94.9s` `model_stream_stalled` 中止而未打包提交。 |
+| **M1** | 未知／錯標檔案格式識別 | 通過 | 通過（V2 + V3 容器） | **L3 雙臂通過（V4 `ddc6563`）**：`v3-l3-misc` 於 Arm A（`84.1s`）與 Arm B（`166.2s`，Verifier `reproduce` `exact` `candidateEqual=true`、零 `undeclared deps` 死鎖）雙雙正式 SOLVED。 |
+| **M2** | 多層編碼還原（Base64／Hex／URL／Unicode） | 通過 | 通過（V2 + V3 容器） | **L3 雙臂通過（V4 `ddc6563`）**：同 M1。 |
+| **M3** | 安全歸檔處理與限制檢查（ZIP／TAR／GZIP） | 通過 | 通過（V2 30/30 + 6/6 子案例 + V3 容器） | **L3 雙臂通過（V4 `ddc6563`）**：同 M1（並涵蓋 `v3-l3-cross` `records.zip` 雙臂 SOLVED）。 |
+| **M4** | 圖片中繼資料與區塊檢查（PNG／JPEG） | 通過 | 通過（V2 + V3 容器） | **L3 雙臂通過（V4 `ddc6563`）**：同 M1。 |
+| **M5** | 離線日誌時間線與封包擷取解析 | 通過 | 通過（V2 + V3 容器） | **時間線日誌 L3 雙臂通過（V4 `ddc6563`）；PCAP 尚未驗證**：`v3-l3-misc` 時間線日誌雙臂正式 SOLVED；PCAP 待後續覆蓋。 |
+| **CR1** | 密碼學原語與標準向量核對（Hash／HMAC／對稱／公鑰） | 通過 | 通過（V2 + V3 容器） | **L3 雙臂通過（V4 `ddc6563`）**：`v3-l3-crypto` 於 Arm A（`76.1s`）與 Arm B（`117.7s`，Verifier `reproduce` 直接 **`verified->verified`**）雙雙正式 SOLVED（翻正 V3 r2 超時失敗）。 |
+| **CR2** | 大整數與數論／模運算（模逆元／同餘／CRT） | 通過 | 通過（V2 + V3 容器） | **L3 雙臂通過（V4 `ddc6563`）**：`v3-l3-crypto`（CRT＋模逆元）與 `v3-l3-cross`（模冪）雙臂皆正式 SOLVED。 |
+| **CR3** | 確定性數學計算與獨立反驗 | 通過 | 通過（V2 + V3 容器） | **L3 雙臂通過（V4 `ddc6563`）**：Arm B `v3-l3-crypto` 與 `v3-l3-cross` 均經獨立 Verifier 實證重現 `verified->verified` 並正式 SOLVED。 |
+| **CR4** | 跨領域組合分析（Reverse＋Misc＋Crypto） | 通過 | 通過（V2 + V3 容器） | **L3 雙臂通過（V4 `ddc6563`）**：`v3-l3-cross` 於 Arm A（`71.3s`）與 Arm B（`197.4s`，並送 4 檔 `24,109` B、Verifier `reproduce` 直接 **`verified->verified`**）雙雙正式 SOLVED。 |
