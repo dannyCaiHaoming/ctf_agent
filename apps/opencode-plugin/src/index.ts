@@ -267,12 +267,14 @@ export function createCtfAgentHooks(options: CTFPluginOptions): Hooks {
         return;
       }
       case 'message.part.updated':{
-        const part=p.part as {type?:unknown;sessionID?:unknown;messageID?:unknown;attempt?:unknown;error?:unknown}|undefined;
+        const part=p.part as {type?:unknown;sessionID?:unknown;messageID?:unknown;attempt?:unknown;error?:unknown;state?:{status?:unknown}}|undefined;
         if(!part||typeof part.type!=='string')return;
         if(part.type==='retry')reportModel(part.sessionID,{kind:'retry_part',...(typeof part.messageID==='string'?{messageID:part.messageID}:{}),
           ...(typeof part.attempt==='number'?{attempt:part.attempt}:{}),...errorFacts(part.error)});
-        // Local bookkeeping/tool parts are not upstream stream progress (`step-start` fires before any token arrives).
-        else if(!['tool','step-start','step-finish','snapshot','patch','compaction'].includes(part.type))streamActivity(part.sessionID,part.messageID,part.type);
+        // V10-1A: a pending tool part is the model streaming a tool call; later states are local execution. Only the status is read, never input/output.
+        else if(part.type==='tool'){if(part.state?.status==='pending')streamActivity(part.sessionID,part.messageID,'tool-call');}
+        // Local bookkeeping parts are not upstream stream progress (`step-start` fires before any token arrives).
+        else if(!['step-start','step-finish','snapshot','patch','compaction'].includes(part.type))streamActivity(part.sessionID,part.messageID,part.type);
         return;
       }
       case 'message.part.delta': streamActivity(p.sessionID,p.messageID,'delta'); return; // OpenCode 1.19.3 runtime event; `delta` is never read.

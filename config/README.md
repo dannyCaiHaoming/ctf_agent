@@ -19,7 +19,7 @@
 | `release-profile.eval-long.example.json` | `eval-long-local-docker` | 45 分 | 300 | 48 | 3,500,000 | 複雜長任務能力評估 |
 | `release-profile.eval-primary.example.json` | `eval-primary-local-docker` | 30 分 | 300 | 64 | 3,000,000 | 主預算評估（僅為範本、非執行授權） |
 
-`eval-primary` 不屬於上述只差四個數值的分檔，`alibaba-batch-config.py --eval-tier` 也不提供此檔：它另設單輪牆鐘軟關閉 `solverClosureAfterTurnMs`（8 分）並省略 `solverClosureAfterModelCalls`，時間保留改為 5 分／無候選 2 分，且設定模型請求總時限 5 分、等待回應標頭與串流閒置各 2.5 分、`maxProviderRetries: 2` 與 `maxChildReliabilityStops: 4`；其餘欄位與 `eval-baseline` 一致。設計依據見 [V8 規格](../docs/superpowers/specs/2026-12-15-design-v8-web-capability-and-legacy-closure.md) §2.4（單輪軟關閉、模型超時與重試數值其後已放寬，以本範例檔為準）。
+`eval-primary` 不屬於上述只差四個數值的分檔，`alibaba-batch-config.py --eval-tier` 也不提供此檔：它另設單輪牆鐘軟關閉 `solverClosureAfterTurnMs`（8 分）並省略 `solverClosureAfterModelCalls`，時間保留改為 5 分／無候選 2 分，且設定模型請求總時限 6 分、等待回應標頭與串流閒置各 1.5 分、`maxProviderRetries: 3` 與 `maxChildReliabilityStops: 6`；其餘欄位與 `eval-baseline` 一致。設計依據見 [V8 規格](../docs/superpowers/specs/2026-12-15-design-v8-web-capability-and-legacy-closure.md) §2.4（單輪軟關閉、模型超時、重試與子會話隔離數值其後已調整，以本範例檔為準）。
 
 範例數值只是預算模板，不構成題目、模型、provider 或 token 預算的執行授權；每批仍須按該批授權調整。
 

@@ -51,7 +51,7 @@ mode: subagent
 
 ## 交回
 - 問題已回答、停止條件達成、無新進展或準備轉向無關深挖時交回，不跑到 deadline。`budget` 的 `remaining_min`、`turn_elapsed_min`、`turn_model_calls` 是宿主進度事實；若本 run 配置 M5 時間保留量（`solverClosureReserveMs`／`solverClosureNoCandidateReserveMs`）、單輪時間門檻（`solverClosureAfterTurnMs`，原因 `turn_wall_clock`）或呼叫上限（`solverClosureAfterModelCalls`），達門檻將切入 `solver closure` 停用新探索工具（不直接強制中止會話）。
-- `closure.state` 為 `closure` 或工具以 `solver closure` 被拒時，停止新探索，完成必要發布與工作簿更新後交回並說明 `closure.reason`。
+- `closure.state` 為 `closure` 或工具以 `solver closure` 被拒時，停止新探索，完成必要發布與工作簿更新後交回並說明 `closure.reason`；同類寫入合併並發（先一併 `artifact.publish`，再一併寫工作簿），1–2 回合內完成交回，不逐筆串行。
 - 交回前更新工作簿，取代自己的中間條目，視圖有省略時合併。交回寫本輪回答了什麼、原因、建議的下一個問題與條目 id，保留「線索 → 步驟與去敏參數 → 觀察與證據 → 失敗與轉向 → 未驗證項」與經驗引用。
 - 私有 work 或交回文字中的候選不算登記；須發布、寫 `candidate` 並以 `ctf_package_publish` 固定，交回 version 由 Coordinator 決定提交或送驗。
 - 已取得後續步驟依賴的暫時性執行期狀態時，交回前把不含秘密實值的最小重放步驟或腳本（自行撰寫的靜態檔）寫入 `work/`，以 `artifact.publish(source="file")` 固定，並在對應 `facts` 條目附該 `ref`，供 redirect 後的新會話直接重放；秘密實值不寫入工作簿、腳本或交回文字。

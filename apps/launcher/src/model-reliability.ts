@@ -15,6 +15,12 @@ export const MAX_CHILD_RELIABILITY_STOPS_LIMIT = 10;
 export const DEFAULT_CHILD_RELIABILITY_STOPS = 2;
 /** Slack between the engine's own chunk timer and the host-observed last activity (plugin RPC latency, throttling). */
 export const STALL_TOLERANCE_MS = 250;
+/**
+ * V10-1B: the engine's `chunkTimeout` equals the host stream-idle limit. While a retry is still allowed, the host waits this much longer
+ * so the engine times out first and retries in-session. Idle limits below the minimum keep exact enforcement.
+ */
+export const ENGINE_RETRY_GRACE_MS = 5_000;
+export const ENGINE_RETRY_GRACE_MIN_IDLE_MS = 10_000;
 
 export const PROVIDER_ERROR_CLASSES = ['auth', 'rate_limit', 'server_error', 'client_error', 'context_overflow', 'content_filter',
   'output_length', 'network_or_timeout', 'aborted', 'unknown'] as const;
@@ -163,6 +169,8 @@ interface Internal extends ModelCallRecord {
   hintClass: ProviderErrorClass | null;
   /** A failure signal waiting for `check()`: a provider error or a retry beyond the limit, with when it was seen. */
   failure?: { kind: 'error' | 'retry_limit'; at: number };
+  /** V10-1A: true after a `tool-call` (`pending` tool part) activity; OpenCode 1.19.3 emits no further deltas during tool-argument streaming, so the host idle check defers to the engine's `chunkTimeout` + host request limit until another activity or retry arrives. */
+  streamingToolCall: boolean;
 }
 
 export type ModelEvent =
@@ -268,7 +276,7 @@ export class ModelReliabilityTracker {
       model: typeof input.model === 'string' && input.model ? input.model.slice(0, 128) : null,
       userMessageID, assistantMessageID: null, startedAt: now, firstActivityAt: null, lastActivityAt: now, endedAt: null, durationMs: null,
       outcome: null, timeoutSource: 'none', providerErrorClass: null, httpStatusCode: null, retryAttempts: 0, cancelled: false, finish: null,
-      observedUsage: { ...EMPTY_USAGE }, settled: false, completedSignal: false, errorName: null, hintClass: null
+      observedUsage: { ...EMPTY_USAGE }, settled: false, completedSignal: false, errorName: null, hintClass: null, streamingToolCall: false
     };
     this.records.push(record);
     if (this.finalized) { this.settle(record, 'incomplete', 'none', now); return; }
@@ -293,6 +301,7 @@ export class ModelReliabilityTracker {
         if (!ok) return;
         record.lastActivityAt = Math.max(record.lastActivityAt, now);
         record.firstActivityAt ??= now;
+        record.streamingToolCall = event.partType === 'tool-call';
         return;
       }
       case 'message': return this.onMessage(sessionID, event, now);
@@ -381,7 +390,9 @@ export class ModelReliabilityTracker {
       // Within one call the earliest crossing wins; across calls the fixed priority order decides.
       const crossings: Array<{ reason: ReliabilityStopReason; source: TimeoutSource; at: number }> = [];
       if (request !== null && now - record.startedAt >= request) crossings.push({ reason: 'model_request_timeout', source: 'request_timeout', at: record.startedAt + request });
-      if (idle !== null && now - record.lastActivityAt >= idle) crossings.push({ reason: 'model_stream_stalled', source: 'stream_idle_timeout', at: record.lastActivityAt + idle });
+      const retryGrace = idle !== null && idle >= ENGINE_RETRY_GRACE_MIN_IDLE_MS && this.config.maxProviderRetries !== null
+        && record.retryAttempts < this.config.maxProviderRetries ? ENGINE_RETRY_GRACE_MS : 0;
+      if (idle !== null && !record.streamingToolCall && now - record.lastActivityAt >= idle + retryGrace) crossings.push({ reason: 'model_stream_stalled', source: 'stream_idle_timeout', at: record.lastActivityAt + idle + retryGrace });
       if (record.failure) {
         const timed = this.timingReason(record, record.failure.at);
         crossings.push(timed ? { ...timed, at: record.failure.at } : { reason: 'provider_error', source: record.failure.kind === 'retry_limit' ? 'provider_retry_limit' : 'none', at: record.failure.at });
@@ -521,11 +532,17 @@ export class ModelReliabilityTracker {
     if (statusCode !== undefined) record.httpStatusCode = statusCode;
     if (hint) record.hintClass = classifyProviderError(undefined, undefined, hint);
     const n = attempt ?? record.retryAttempts + 1;
-    if (n > record.retryAttempts) {
+    const advanced = n > record.retryAttempts;
+    if (advanced) {
       record.retryAttempts = n;
       this.hooks.onRetry?.({ admitNo: record.admitNo, sessionID: record.sessionID, attempt: n, providerErrorClass: this.errorClass(record), httpStatusCode: record.httpStatusCode });
     }
     if (this.config.maxProviderRetries !== null && record.retryAttempts > this.config.maxProviderRetries && !record.failure) record.failure = { kind: 'retry_limit', at: now };
+    // V10-1B: a new allowed retry starts a fresh attempt with a full stream-idle window (re-enabling host idle watch); repeated polls of the same attempt do not keep extending it.
+    if (advanced && !record.failure) {
+      record.lastActivityAt = Math.max(record.lastActivityAt, now);
+      record.streamingToolCall = false;
+    }
   }
 
   private onError(record: Internal, errorName: string | undefined, statusCode: number | undefined, hint: string | undefined, now: number): void {
