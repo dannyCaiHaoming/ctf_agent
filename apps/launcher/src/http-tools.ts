@@ -8,6 +8,7 @@ import { request as httpRequest, validateHeaderName, type ClientRequest, type In
 import { request as httpsRequest } from 'node:https';
 import { isIP, type LookupFunction } from 'node:net';
 import { join } from 'node:path';
+import type { TLSSocket } from 'node:tls';
 import type { HttpResponseFacts } from './artifact-tools.js';
 import { previewTextOrHex } from './preview.js';
 
@@ -28,8 +29,18 @@ const REFUSED_REQUEST_HEADERS = new Set(['connection', 'keep-alive', 'transfer-e
 const REDIRECT_BODY_STRIP_HEADERS = new Set(['content-type']);
 const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization']);
 
-/** Thrown for any refusal; `code` is a fixed short reason, never request content. */
-export class HttpRefused extends Error { constructor(readonly code: string) { super(code); } }
+/** How far one hop got before its transport failed (V8 §2.2). */
+export type HttpTransportPhase = 'connect' | 'write' | 'response_head' | 'response_body';
+/** Closed enum and non-negative integers only: never a URL, path, header, body or credential. */
+export interface HttpTransportDiagnostics {
+  phase: HttpTransportPhase;
+  durationMs: number;
+  bytesReceived: number;
+  statusCode?: number;
+}
+
+/** Thrown for any refusal; `code` is a fixed short reason, never request content. `diagnostics` accompanies only `connection reset`. */
+export class HttpRefused extends Error { constructor(readonly code: string, readonly diagnostics?: HttpTransportDiagnostics) { super(code); } }
 
 /** G §4.7: Node transport error codes mapped to the fixed refusal codes; anything unlisted stays `network`. */
 const TRANSPORT_CODES: Record<string, string> = {
@@ -564,6 +575,22 @@ function send(input: SendInput): Promise<Sent> {
   if (input.body) headers['content-length'] = String(input.body.length);
   const secure = url.protocol === 'https:';
   return new Promise((resolvePromise, reject) => {
+    // Per-hop state: a redirect's next hop starts over and never reports the previous hop's status or bytes.
+    const hopStartedAt = Date.now();
+    let phase: HttpTransportPhase = 'connect';
+    let bytesReceived = 0;
+    let statusCode: number | undefined;
+    let settled = false;
+    const connected = () => { if (phase === 'connect') phase = 'write'; };
+    /** Shared by request and response errors: the first terminal event wins, later ones are ignored. */
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      // A host stop destroys the request with its own HttpRefused, which is passed on without diagnostics.
+      reject(!(error instanceof HttpRefused) && transportCode(error) === 'connection reset'
+        ? new HttpRefused('connection reset', { phase, durationMs: Math.max(0, Date.now() - hopStartedAt), bytesReceived, ...(statusCode !== undefined ? { statusCode } : {}) })
+        : error);
+    };
     // `url` has already passed the origin check, and TLS verification respects the entry/deployment policy.
     const open = secure ? httpsRequest : httpRequest;
     const req = open(url, {
@@ -576,29 +603,43 @@ function send(input: SendInput): Promise<Sent> {
       const chunks: Buffer[] = [];
       let total = 0;
       let saved = 0;
+      phase = 'response_body';
+      statusCode = typeof res.statusCode === 'number' ? res.statusCode : undefined;
       res.on('data', (chunk: Buffer) => {
         total += chunk.length;
+        bytesReceived = total;
         const part = chunk.subarray(0, MAX_SAVED_BODY - saved);
         if (part.length) chunks.push(part);
         saved += part.length;
       });
-      res.on('end', () => resolvePromise({
-        statusCode: res.statusCode ?? 0,
-        headers: res.headers,
-        body: Buffer.concat(chunks),
-        bodyTruncated: total > MAX_SAVED_BODY
-      }));
-      res.on('error', reject);
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolvePromise({
+          statusCode: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+          bodyTruncated: total > MAX_SAVED_BODY
+        });
+      });
+      res.on('error', fail);
     });
     input.onRequest(req);
     req.once('socket', socket => {
       const check = () => {
         if (plainAddress(socket.remoteAddress) !== plainAddress(address)) req.destroy(new HttpRefused('address'));
+        else if (!secure) connected();
       };
+      if (secure) {
+        // TCP alone is not a usable HTTPS connection: the handshake still belongs to `connect`.
+        if ((socket as TLSSocket).authorized) connected();
+        else socket.once('secureConnect', connected);
+      }
       if (socket.connecting) socket.once('connect', check);
       else check();
     });
-    req.on('error', reject);
+    req.once('finish', () => { if (phase === 'connect' || phase === 'write') phase = 'response_head'; });
+    req.on('error', fail);
     req.end(input.body);
   });
 }

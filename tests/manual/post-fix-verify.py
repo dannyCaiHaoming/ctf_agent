@@ -16,6 +16,7 @@ import collections
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -226,6 +227,57 @@ def denial_reason_key(reason: Any) -> str:
     return DENIAL_REASON_KEYS.get(bare, "other")
 
 
+# Closed vocabularies of state/run.json (launch.ts statusForStopReason, model-reliability.ts stop reasons, progress-ledger.ts).
+ALLOWED_RUN_STATUSES = frozenset(
+    {"completed", "failed", "budget_exceeded", "deadline_exceeded", "cancelled", "stopped", "blocked_configuration"}
+)
+ALLOWED_STOP_REASONS = frozenset(
+    {"completed", "budget", "deadline", "error", "user_cancelled", "model_request_timeout", "model_stream_stalled", "provider_error"}
+) | ALLOWED_RUN_STATUSES
+COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def closed_key(value: Any, allowed: frozenset[str]) -> str | None:
+    """Map a run-state string onto a closed vocabulary: unknown text is `other`, missing or non-string is None."""
+    if not isinstance(value, str) or value == "":
+        return None
+    return value if value in allowed else "other"
+
+
+def stop_reason_key(run_state: dict[str, Any]) -> str | None:
+    """stopReason first, the legacy status fallback second; both go through the same closed vocabulary."""
+    key = closed_key(run_state.get("stopReason"), ALLOWED_STOP_REASONS)
+    return key if key is not None else closed_key(run_state.get("status"), ALLOWED_STOP_REASONS)
+
+
+def usage_summary(raw: Any) -> dict[str, Any]:
+    """Observable tokens only when reported with three valid counts; an unknown amount is None, never 0."""
+    total = raw if isinstance(raw, dict) else {}
+    availability = total.get("availability")
+    if not isinstance(availability, str) or availability not in ("reported", "unavailable"):
+        availability = "unknown"
+    counts = [total.get(key) for key in ("input_tokens", "output_tokens", "reasoning_tokens")]
+    valid = all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in counts)
+    lower_bound = total.get("lowerBound")
+    return {
+        "availability": availability,
+        "observableTokens": sum(counts) if availability == "reported" and valid else None,
+        "lowerBound": lower_bound if isinstance(lower_bound, bool) else None,
+    }
+
+
+def revision_summary(run_state: dict[str, Any]) -> dict[str, Any]:
+    raw = run_state.get("productRevision")
+    product = raw if isinstance(raw, dict) else {}
+    commit, dirty, config = product.get("commit"), product.get("productDirty"), run_state.get("configSha256")
+    return {
+        "commit": commit if isinstance(commit, str) and COMMIT_RE.fullmatch(commit) else None,
+        "productDirty": dirty if isinstance(dirty, bool) else None,
+        "configSha256": config if isinstance(config, str) and SHA256_RE.fullmatch(config) else None,
+    }
+
+
 def load_json_safe(path: Path) -> Any:
     if not path.is_file():
         return None
@@ -257,9 +309,7 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
                 for x in items
             )
 
-    stop_reason = None
-    if isinstance(run_state, dict):
-        stop_reason = run_state.get("stopReason") or run_state.get("status")
+    state: dict[str, Any] = run_state if isinstance(run_state, dict) else {}
 
     critic_views = 0
     critic_views_gt_8k = 0
@@ -399,7 +449,10 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
         "hasProgress": prog_path.is_file(),
         "solved": solved,
         "submissions": submissions,
-        "stopReason": stop_reason,
+        "status": closed_key(state.get("status"), ALLOWED_RUN_STATUSES),
+        "stopReason": stop_reason_key(state),
+        "usage": usage_summary(state.get("usageTotal")),
+        "revision": revision_summary(state),
         "critic": {
             "notes": critic_notes,
             "views": critic_views,
@@ -443,6 +496,20 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
     }
 
 
+def usage_cell(usage: dict[str, Any]) -> str:
+    tokens = usage["observableTokens"]
+    if usage["availability"] != "reported":
+        return usage["availability"]
+    if tokens is None:
+        return "reported (count unknown)"
+    return f">={tokens} (lb)" if usage["lowerBound"] is True else str(tokens)
+
+
+def commit_cell(revision: dict[str, Any]) -> str:
+    commit = revision["commit"]
+    return (commit[:12] if commit else "unknown") + ("*" if revision["productDirty"] is True else "")
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     lines: list[str] = []
     if "manifestVerification" in report:
@@ -452,15 +519,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
 
     lines.append(
-        "| Run | Solved | Critic (notes / views / >8K / trunc) | Closures (zero-Critic?) | Solver disp | Refs deliv | P6 tested_non_exec (non-exec / terminal / denom / first seq) | recon.note denied | http.batch (ok/deny) | cb.create (ok/deny) | Denials (by tool:reason) |"
+        "| Run | Solved | Status / Stop | Usage | Commit | Critic (notes / views / >8K / trunc) | Closures (zero-Critic?) | Solver disp | Refs deliv | P6 tested_non_exec (non-exec / terminal / denom / first seq) | recon.note denied | http.batch (ok/deny) | cb.create (ok/deny) | Denials (by tool:reason) |"
     )
-    lines.append("| --- | --- | --- | --- | ---: | ---: | --- | ---: | --- | --- | --- |")
+    lines.append("| --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | --- | ---: | --- | --- | --- |")
     for r in report["runs"]:
         c = r["critic"]
         cl = r["closures"]
         tne = r["testedNonExec"]
         t = r["tools"]
         solved_s = "SOLVED" if r["solved"] is True else ("unsolved" if r["solved"] is False else "unknown")
+        status_s = f"{r['status'] or 'unknown'} / {r['stopReason'] or 'unknown'}"
         critic_s = f"{c['notes']} / {c['views']} / {c['viewsGt8k']} / {c['truncatedViews']}"
         if c["firstTruncatedSeq"] is not None:
             critic_s += f" (seq {c['firstTruncatedSeq']})"
@@ -482,7 +550,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         denial_parts.sort(key=lambda part: (-int(part.rsplit("=", 1)[1]), part))
         denials_s = ", ".join(denial_parts) if denial_parts else "-"
         lines.append(
-            f"| {r['run']} | {solved_s} | {critic_s} | {cl_s} | {disp_s} | {r['skillDelivery']['refsDeliveredEvents']} | {tne_s} | {t['reconNoteDenied']} | {t['httpBatchOk']}/{t['httpBatchDenied']} | {t['callbackCreateOk']}/{t['callbackCreateDenied']} | {denials_s} |"
+            f"| {r['run']} | {solved_s} | {status_s} | {usage_cell(r['usage'])} | {commit_cell(r['revision'])} | {critic_s} | {cl_s} | {disp_s} | {r['skillDelivery']['refsDeliveredEvents']} | {tne_s} | {t['reconNoteDenied']} | {t['httpBatchOk']}/{t['httpBatchDenied']} | {t['callbackCreateOk']}/{t['callbackCreateDenied']} | {denials_s} |"
         )
     return "\n".join(lines)
 
@@ -741,6 +809,99 @@ def self_test() -> None:
         assert "| 4 (other=1, turn_wall_clock=3) **CHECK** | 1 |" in wd_md, wd_md
         for text in (json.dumps(wd), wd_md):
             assert "SYNTH-WALL-MARKER" not in text and "/synthetic/wall" not in text, text
+
+        # V8 §2.4: status, stopReason, usage and revision come from state/run.json through closed vocabularies.
+        commit, config_sha = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567", "ab" * 32
+        marker = "SYNTH-STATE-MARKER-71fe path=/synthetic/state"
+
+        def state_run(label: str, run_json: Any, solved: bool = False) -> tuple[dict[str, Any], str]:
+            state_dir = root / "runs" / f"synthetic-state-{label}"
+            (state_dir / "state").mkdir(parents=True)
+            (state_dir / "evidence").mkdir()
+            (state_dir / "state" / "run.json").write_text(json.dumps(run_json), encoding="utf-8")
+            done = [{"solved": True, "state": "confirmed", "businessOutcome": "accepted"}] if solved else []
+            (state_dir / "evidence" / "completion-results.json").write_text(json.dumps(done), encoding="utf-8")
+            result = analyze_run(state_dir)
+            return result, render_markdown({"runs": [result]})
+
+        def usage_total(**extra: Any) -> dict[str, Any]:
+            return {"availability": "reported", "input_tokens": 1000, "output_tokens": 200, "reasoning_tokens": 34, "lowerBound": False, **extra}
+
+        # status=completed never implies solved.
+        s, s_md = state_run("completed-unsolved", {
+            "status": "completed", "stopReason": None, "usageTotal": usage_total(),
+            "productRevision": {"commit": commit, "productDirty": False}, "configSha256": config_sha,
+        })
+        assert s["solved"] is False and s["status"] == "completed" and s["stopReason"] == "completed", s
+        assert s["usage"] == {"availability": "reported", "observableTokens": 1234, "lowerBound": False}, s
+        assert s["revision"] == {"commit": commit, "productDirty": False, "configSha256": config_sha}, s
+        assert "| Run | Solved | Status / Stop | Usage | Commit |" in s_md, s_md
+        assert f"| unsolved | completed / completed | 1234 | {commit[:12]} |" in s_md, s_md
+        header, rule, row = s_md.splitlines()
+        assert header.count("|") == rule.count("|") == row.count("|"), s_md
+        s, s_md = state_run("solved", {"status": "completed", "stopReason": "completed"}, solved=True)
+        assert s["solved"] is True and "| SOLVED | completed / completed |" in s_md, s_md
+
+        # Every status / stop pair the launcher writes, then the legacy status-only fallback.
+        for status, reason in [
+            ("deadline_exceeded", "deadline"), ("budget_exceeded", "budget"), ("cancelled", "user_cancelled"), ("failed", "error"),
+            ("failed", "model_request_timeout"), ("failed", "model_stream_stalled"), ("failed", "provider_error"),
+        ]:
+            s, s_md = state_run(f"pair-{reason}", {"status": status, "stopReason": reason})
+            assert (s["status"], s["stopReason"]) == (status, reason) and f"| {status} / {reason} |" in s_md, s
+        for status in sorted(ALLOWED_RUN_STATUSES):
+            s, _ = state_run(f"legacy-{status}", {"status": status})
+            assert (s["status"], s["stopReason"]) == (status, status), s
+
+        # Dynamic text on either path maps to `other`; wrong types are unknown; nothing is echoed.
+        for label, run_json, expected in [
+            ("dynamic-both", {"status": marker, "stopReason": marker}, ("other", "other")),
+            ("dynamic-fallback", {"status": marker}, ("other", "other")),
+            ("dynamic-stop", {"status": "failed", "stopReason": marker}, ("failed", "other")),
+            ("trailing-newline", {"status": "completed\n", "stopReason": "deadline "}, ("other", "other")),
+            ("wrong-types", {"status": ["completed"], "stopReason": {"a": marker}}, (None, None)),
+            ("missing", {}, (None, None)),
+            ("not-an-object", [marker], (None, None)),
+        ]:
+            s, s_md = state_run(label, run_json)
+            assert (s["status"], s["stopReason"]) == expected, s
+            assert "SYNTH-STATE-MARKER" not in json.dumps(s) + s_md and "/synthetic/state" not in json.dumps(s) + s_md, s
+            assert s["usage"] == {"availability": "unknown", "observableTokens": None, "lowerBound": None}, s
+            assert s["revision"] == {"commit": None, "productDirty": None, "configSha256": None}, s
+            assert "| unknown | unknown |" in s_md, s_md
+
+        # Usage: an unavailable or malformed amount stays None, never 0; bool is not an integer.
+        for label, raw, expected, shown in [
+            ("unavailable", usage_total(availability="unavailable", input_tokens=0, output_tokens=0, reasoning_tokens=0, lowerBound=True), ("unavailable", None, True), "unavailable"),
+            ("lower-bound", usage_total(lowerBound=True), ("reported", 1234, True), ">=1234 (lb)"),
+            ("zero", usage_total(input_tokens=0, output_tokens=0, reasoning_tokens=0), ("reported", 0, False), "0"),
+            ("bool-count", usage_total(reasoning_tokens=True), ("reported", None, False), "reported (count unknown)"),
+            ("negative", usage_total(output_tokens=-1), ("reported", None, False), "reported (count unknown)"),
+            ("float", usage_total(output_tokens=1.5), ("reported", None, False), "reported (count unknown)"),
+            ("missing-count", {"availability": "reported"}, ("reported", None, None), "reported (count unknown)"),
+            ("int-lower-bound", usage_total(lowerBound=1), ("reported", 1234, None), "1234"),
+            ("dynamic-availability", usage_total(availability=marker), ("unknown", None, False), "unknown"),
+            ("unhashable-availability", usage_total(availability=[marker]), ("unknown", None, False), "unknown"),
+        ]:
+            s, s_md = state_run(f"usage-{label}", {"status": "completed", "usageTotal": raw})
+            assert s["usage"] == dict(zip(("availability", "observableTokens", "lowerBound"), expected)), s
+            assert f"| completed / completed | {shown} | unknown |" in s_md and "SYNTH-STATE-MARKER" not in json.dumps(s) + s_md, s_md
+
+        # Revision: strict lowercase hex and real booleans only; a dirty product tree is starred.
+        for label, product, config, expected, shown in [
+            ("dirty", {"commit": commit, "productDirty": True}, config_sha, (commit, True, config_sha), f"{commit[:12]}*"),
+            ("short", {"commit": commit[:7], "productDirty": False}, None, (commit[:7], False, None), commit[:7]),
+            ("unavailable", {"commit": "unavailable", "productDirty": True}, "ab" * 31, (None, True, None), "unknown*"),
+            ("six", {"commit": commit[:6], "productDirty": "true"}, "AB" * 32, (None, None, None), "unknown"),
+            ("upper", {"commit": commit.upper(), "productDirty": 1}, config_sha + "\n", (None, None, None), "unknown"),
+            ("newline", {"commit": commit + "\n", "productDirty": None}, marker, (None, None, None), "unknown"),
+            ("long", {"commit": commit + "0", "productDirty": False}, 7, (None, False, None), "unknown"),
+            ("dynamic", {"commit": marker}, [marker], (None, None, None), "unknown"),
+            ("not-an-object", marker, config_sha, (None, None, config_sha), "unknown"),
+        ]:
+            s, s_md = state_run(f"revision-{label}", {"status": "completed", "productRevision": product, "configSha256": config})
+            assert s["revision"] == dict(zip(("commit", "productDirty", "configSha256"), expected)), s
+            assert f"| unknown | {shown} |" in s_md and "SYNTH-STATE-MARKER" not in json.dumps(s) + s_md, s_md
 
     print("self-test ok")
 

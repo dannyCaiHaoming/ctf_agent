@@ -554,7 +554,7 @@ function workbookClosures(events: readonly ProgressEvent[]): Array<{ id: unknown
  * Each challenge keeps its own newest CRITIC_HISTORY_MAX notes (notes without a challenge share one bucket), so one challenge's reviews never
  * push another's out; the merged list is in seq order.
  */
-const CRITIC_HISTORY_MAX = 4;
+export const CRITIC_HISTORY_MAX = 4;
 function criticHistory(events: readonly ProgressEvent[]): Array<Record<string, unknown>> {
   const buckets = new Map<string, Array<{ event: ProgressEvent; note: LedgerNote }>>();
   for (const event of events) {

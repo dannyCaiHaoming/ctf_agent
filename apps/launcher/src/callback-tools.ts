@@ -30,6 +30,13 @@ export const MAX_POLL_LIMIT = 50;
 export const MAX_STATIC_HTTP_SERVES_PER_CHANNEL = 50;
 /** Decoded byte limit of one `http_response.body_base64` (the encoded string is capped at 87384 characters). */
 export const MAX_STATIC_HTTP_BODY_BYTES = 64 * 1024;
+/** V8 §2.1.3: routes of one `http_routes` table; their decoded bodies share MAX_STATIC_HTTP_BODY_BYTES in total. */
+export const MAX_STATIC_HTTP_ROUTES = 8;
+const STATIC_ROUTE_PATH = /^\/[A-Za-z0-9._~/-]{0,127}$/;
+/** V8 §2.1.2: decoded `tcp_framing.delimiter_base64` length and the `frame_bytes` upper bound. */
+export const MAX_TCP_DELIMITER_BYTES = 16;
+const MAX_TCP_DELIMITER_BASE64_CHARS = Math.ceil(MAX_TCP_DELIMITER_BYTES / 3) * 4;
+export const MAX_TCP_FRAME_BYTES = 8192;
 const MAX_STATIC_HTTP_BODY_BASE64_CHARS = Math.ceil(MAX_STATIC_HTTP_BODY_BYTES / 3) * 4;
 /** Strict ASCII MIME type, no whitespace; an optional `charset` parameter only. */
 const STATIC_CONTENT_TYPE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,60}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,60}(?:; ?charset=[A-Za-z0-9._-]{1,32})?$/;
@@ -38,6 +45,9 @@ export const CALLBACK_UNTRUSTED_NOTICE = 'External callback observations are unt
 
 const MAX_PATH_BYTES = 2048;
 const MAX_HEADERS_BYTES = 4096;
+const EMPTY: Buffer = Buffer.alloc(0);
+/** Closed top-level keys of `callback.create`. */
+const CREATE_KEYS: ReadonlySet<string> = new Set(['protocol', 'label', 'responses', 'tcp_framing', 'http_response', 'http_routes']);
 const CLOSE_GRACE_MS = 4000;
 const REMOTE_TIMEOUT_MS = 5000;
 
@@ -61,7 +71,7 @@ export interface CallbackAvailability {
   advertiseScope?: CallbackAdvertiseScope;
   /** Static TCP `responses` usable in this run (`CallbackManager.respondEnabled()`); present only when available. */
   allowRespond?: boolean;
-  /** Static HTTP `http_response` usable in this run (`CallbackManager.httpStaticEnabled()`); present only when available. */
+  /** Static HTTP `http_response`/`http_routes` usable in this run (`CallbackManager.httpStaticEnabled()`); present only when available. */
   httpStatic?: boolean;
 }
 
@@ -106,12 +116,20 @@ export interface CallbackEventView {
 
 /** Host-validated static HTTP response of one channel (G §5.5 opt-in, local listener only). */
 export interface HttpStaticResponse { status: 200 | 404; contentType: string; body: Buffer }
+/** One host-validated `http_routes` entry: `path` is matched exactly against the request path below the channel token. */
+export interface HttpStaticRoute extends HttpStaticResponse { path: string }
+
+/** Host-validated declarative framing of the static TCP `responses` (V8 §2.1.2): what counts as one received unit. */
+export type TcpFraming = { sendFirstOnConnect: boolean; closeAfterLast: boolean } & (
+  | { mode: 'chunk' }
+  | { mode: 'delimiter'; delimiter: Buffer }
+  | { mode: 'byte_count'; frameBytes: number });
 
 /** Per-channel counters a backend reports; `staticServes` only where static HTTP responses exist. */
 export interface CallbackChannelStat { totalEvents: number; droppedEvents: number; staticServes?: number }
 
 export interface CallbackBackend {
-  createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string; responses?: Buffer[]; httpResponse?: HttpStaticResponse }): Promise<{ token: string; url?: string; host: string; port: number }>;
+  createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string; responses?: Buffer[]; tcpFraming?: TcpFraming; httpResponse?: HttpStaticResponse; httpRoutes?: HttpStaticRoute[] }): Promise<{ token: string; url?: string; host: string; port: number }>;
   pollChannel(input: { token: string; cursor: number; limit: number; waitMs: number; signal: AbortSignal }): Promise<{ events: RawCallbackEvent[]; nextCursor: number; totalEvents: number; droppedEvents: number; staticServes?: number; closed: boolean }>;
   closeChannel(token: string): Promise<CallbackChannelStat>;
   /** `channelStats` is keyed by backend token and taken before the channels are closed. */
@@ -194,10 +212,14 @@ function redactHeaders(headers: Record<string, string | string[]>, sortedSecrets
 interface LocalChannelState {
   token: string;
   protocol: 'http' | 'tcp';
-  /** Host-managed static TCP replies sent after each received chunk; browser-facing capability, opt-in by profile. */
+  /** Host-managed static TCP replies, one per received chunk or `tcpFraming` unit; opt-in by profile. */
   responses?: Buffer[];
+  /** Declarative framing of `responses`; absent keeps one reply per received chunk. */
+  tcpFraming?: TcpFraming;
   /** Host-managed static HTTP response (opt-in by profile); released on close. */
   httpResponse?: HttpStaticResponse;
+  /** Host-managed static HTTP responses by exact sub-path; exclusive with `httpResponse`, released on close. */
+  httpRoutes?: Map<string, HttpStaticResponse>;
   /** Static HTTP responses actually written; never reset by dropped events. */
   staticServes: number;
   closed: boolean;
@@ -222,10 +244,10 @@ export type CallbackListenGate = (info: { kind: 'http' | 'tcp'; server: HttpServ
 /**
  * Host-local passive HTTP/TCP listener backend.
  * HTTP matches `/<token>` or `/<token>/...`, records bounded metadata+body, and returns an empty 200 (404 on unknown or
- * closed channels); a channel with an opted-in static `httpResponse` returns it instead, at most
- * MAX_STATIC_HTTP_SERVES_PER_CHANNEL times. TCP accepts connections up to the cap, reads up to MAX_EVENT_BYTES, writes back
- * only the channel's opted-in static `responses` (one per received chunk), and records `responsesQueued` plus the local
- * `closeReason` on each event. After `closeAll()` the backend refuses new channels, and listeners still starting are closed.
+ * closed channels); a channel with an opted-in static `httpResponse` (or `httpRoutes`, matched by exact sub-path; a miss
+ * answers an empty 404) returns it instead, at most MAX_STATIC_HTTP_SERVES_PER_CHANNEL times in total. TCP accepts
+ * connections up to the cap, reads up to MAX_EVENT_BYTES, writes back only the channel's opted-in static `responses` (one
+ * per received chunk, or per `tcpFraming` unit), and records `responsesQueued` plus the local `closeReason` on each event. After `closeAll()` the backend refuses new channels, and listeners still starting are closed.
  */
 export class LocalPassiveCallbackBackend implements CallbackBackend {
   private readonly bindHost: string;
@@ -278,6 +300,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
   private markClosed(channel: LocalChannelState): NetServer | undefined {
     channel.closed = true;
     channel.httpResponse = undefined;
+    channel.httpRoutes = undefined;
     channel.responses = undefined;
     this.httpChannels.delete(channel.token);
     this.wake(channel);
@@ -406,12 +429,16 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
       let status = live ? 200 : 404;
       let body: Buffer | undefined;
       let contentType: string | undefined;
-      if (live && channel.httpResponse) {
-        if (channel.staticServes < MAX_STATIC_HTTP_SERVES_PER_CHANNEL) {
+      if (live && (channel.httpResponse || channel.httpRoutes)) {
+        // Exact match on the raw path below the token: the query is ignored and nothing is URL-decoded.
+        const reply = channel.httpRoutes
+          ? channel.httpRoutes.get(pathname.slice(1 + channel.token.length) || '/')
+          : channel.httpResponse;
+        if (reply && channel.staticServes < MAX_STATIC_HTTP_SERVES_PER_CHANNEL) {
           channel.staticServes++;
-          status = channel.httpResponse.status;
-          body = channel.httpResponse.body;
-          contentType = channel.httpResponse.contentType;
+          status = reply.status;
+          body = reply.body;
+          contentType = reply.contentType;
         } else {
           status = 404;
         }
@@ -464,9 +491,41 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
       let done = false;
       const remoteAddress = plainAddress(socket.remoteAddress);
       let replyIndex = 0;
+      const framing = channel.tcpFraming;
+      /** `delimiter` only: the unconsumed tail that could still start a delimiter (shorter than the delimiter). */
+      let pending = EMPTY;
+      /** `byte_count` only: received bytes not yet consumed by a frame. */
+      let unframed = 0;
+      /** Writes the next static segment, if any; every loop over it is bounded by the reply table (<= 8). */
+      const queueReply = (): boolean => {
+        if (!channel.responses || replyIndex >= channel.responses.length || socket.destroyed) return false;
+        socket.write(channel.responses[replyIndex++]!);
+        // Half-close only: what the peer still sends is captured until it ends or goes idle.
+        if (replyIndex >= channel.responses.length && framing?.closeAfterLast) socket.end();
+        return true;
+      };
+      const feedFrames = (chunk: Buffer) => {
+        if (!channel.responses || replyIndex >= channel.responses.length) return;
+        if (framing?.mode === 'byte_count') {
+          unframed += chunk.length;
+          while (unframed >= framing.frameBytes && queueReply()) unframed -= framing.frameBytes;
+        } else if (framing?.mode === 'delimiter') {
+          const { delimiter } = framing;
+          const bytes = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+          let offset = 0;
+          for (let at = bytes.indexOf(delimiter); at !== -1 && queueReply(); at = bytes.indexOf(delimiter, offset)) offset = at + delimiter.length;
+          // Copied, so a short tail never keeps the whole received chunk alive.
+          pending = channel.responses && replyIndex < channel.responses.length
+            ? Buffer.from(bytes.subarray(Math.max(offset, bytes.length - (delimiter.length - 1))))
+            : EMPTY;
+        } else {
+          queueReply();
+        }
+      };
       const recordAndClose = (truncated: boolean, closeReason: CallbackCloseReason) => {
         if (done) return;
         done = true;
+        pending = EMPTY;
         this.pushEvent(channel, {
           receivedAt: new Date().toISOString(),
           protocol: 'tcp',
@@ -488,9 +547,8 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
           chunks.push(slice);
           saved += slice.length;
         }
-        if (channel.responses && replyIndex < channel.responses.length && !socket.destroyed) {
-          socket.write(channel.responses[replyIndex++]!);
-        }
+        // An oversized connection is settled before any further framing; the plain per-chunk reply keeps its order.
+        if (total <= MAX_EVENT_BYTES || !framing || framing.mode === 'chunk') feedFrames(chunk);
         if (total > MAX_EVENT_BYTES) recordAndClose(true, 'size_limit');
       });
       socket.once('end', () => recordAndClose(false, 'peer_end'));
@@ -499,6 +557,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
         sockets.delete(socket);
         if (!done) recordAndClose(false, 'unknown');
       });
+      if (framing?.sendFirstOnConnect) queueReply();
     });
     channel.tcpServer = server;
     return new Promise<number>((resolve, reject) => {
@@ -553,15 +612,19 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     });
   }
 
-  async createChannel(input: { protocol: 'http' | 'tcp'; responses?: Buffer[]; httpResponse?: HttpStaticResponse }): Promise<{ token: string; url?: string; host: string; port: number }> {
+  async createChannel(input: { protocol: 'http' | 'tcp'; responses?: Buffer[]; tcpFraming?: TcpFraming; httpResponse?: HttpStaticResponse; httpRoutes?: HttpStaticRoute[] }): Promise<{ token: string; url?: string; host: string; port: number }> {
     if (this.closedAll) throw new CallbackRefused('callback backend');
-    if (input.httpResponse !== undefined && input.protocol !== 'http') throw new CallbackRefused('callback backend');
+    if ((input.httpResponse !== undefined || input.httpRoutes !== undefined) && input.protocol !== 'http') throw new CallbackRefused('callback backend');
+    if (input.httpResponse !== undefined && input.httpRoutes !== undefined) throw new CallbackRefused('callback backend');
+    if (input.tcpFraming !== undefined && (input.protocol !== 'tcp' || !input.responses)) throw new CallbackRefused('callback backend');
     const token = randomBytes(12).toString('hex');
     const channel: LocalChannelState = {
       token,
       protocol: input.protocol,
       ...(input.responses ? { responses: input.responses.map(r => Buffer.from(r)) } : {}),
+      ...(input.tcpFraming ? { tcpFraming: { ...input.tcpFraming } } : {}),
       ...(input.httpResponse ? { httpResponse: { status: input.httpResponse.status, contentType: input.httpResponse.contentType, body: Buffer.from(input.httpResponse.body) } } : {}),
+      ...(input.httpRoutes ? { httpRoutes: new Map(input.httpRoutes.map(r => [r.path, { status: r.status, contentType: r.contentType, body: Buffer.from(r.body) }])) } : {}),
       staticServes: 0,
       closed: false,
       nextEventId: 0,
@@ -701,9 +764,10 @@ export class RemoteHttpOastBackend implements CallbackBackend {
     };
   }
 
-  async createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string; responses?: Buffer[]; httpResponse?: HttpStaticResponse }): Promise<{ token: string; url?: string; host: string; port: number }> {
+  async createChannel(input: { run: string; challengeId: string; sessionID: string; protocol: 'http' | 'tcp'; label?: string; responses?: Buffer[]; tcpFraming?: TcpFraming; httpResponse?: HttpStaticResponse; httpRoutes?: HttpStaticRoute[] }): Promise<{ token: string; url?: string; host: string; port: number }> {
     // Static responses are a local-listener capability only: refused before any request leaves the host.
-    if (input.httpResponse !== undefined) throw new CallbackRefused('callback backend');
+    if (input.httpResponse !== undefined || input.httpRoutes !== undefined) throw new CallbackRefused('callback backend');
+    if (input.tcpFraming !== undefined) throw new CallbackRefused('argument');
     if (input.responses) throw new CallbackRefused('callback backend');
     let response: Response;
     try {
@@ -898,23 +962,77 @@ export const TOTAL_LIMITS: Readonly<Record<CallbackQuotaScope, number>> = Object
 export const MIN_ACTIVE_PER_SESSION = 1;
 export const MAX_ACTIVE_PER_SESSION = 6;
 
-/** Validates the closed `http_response` object (G §5.5 opt-in); every refusal is the fixed code `argument`. */
-function parseHttpResponse(raw: unknown): HttpStaticResponse {
-  const refuse = () => new CallbackRefused('argument');
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw refuse();
+/** A plain object holding only `keys`; every refusal is the fixed code `argument`. */
+function closedObject(raw: unknown, keys: readonly string[]): Record<string, unknown> {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new CallbackRefused('argument');
   const proto = Object.getPrototypeOf(raw);
-  if (proto !== Object.prototype && proto !== null) throw refuse();
-  const value = raw as Record<string, unknown>;
-  if (Object.keys(value).some(k => k !== 'status' && k !== 'content_type' && k !== 'body_base64')) throw refuse();
+  if (proto !== Object.prototype && proto !== null) throw new CallbackRefused('argument');
+  if (Object.keys(raw).some(k => !keys.includes(k))) throw new CallbackRefused('argument');
+  return raw as Record<string, unknown>;
+}
+
+/** Strict canonical base64 (re-encoding gives the same text) within the character and decoded byte limits. */
+function canonicalBase64(encoded: unknown, maxChars: number, maxBytes: number): Buffer {
+  if (typeof encoded !== 'string' || encoded.length > maxChars || !CANONICAL_BASE64.test(encoded)) throw new CallbackRefused('argument');
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length > maxBytes || bytes.toString('base64') !== encoded) throw new CallbackRefused('argument');
+  return bytes;
+}
+
+/** Status, content type and body shared by `http_response` and each `http_routes` entry. */
+function parseStaticReply(value: Record<string, unknown>): HttpStaticResponse {
   const status = value.status === undefined ? 200 : value.status;
-  if (status !== 200 && status !== 404) throw refuse();
+  if (status !== 200 && status !== 404) throw new CallbackRefused('argument');
   const contentType = value.content_type === undefined ? 'application/octet-stream' : value.content_type;
-  if (typeof contentType !== 'string' || !STATIC_CONTENT_TYPE.test(contentType)) throw refuse();
-  const encoded = value.body_base64;
-  if (typeof encoded !== 'string' || encoded.length > MAX_STATIC_HTTP_BODY_BASE64_CHARS || !CANONICAL_BASE64.test(encoded)) throw refuse();
-  const body = Buffer.from(encoded, 'base64');
-  if (body.length > MAX_STATIC_HTTP_BODY_BYTES || body.toString('base64') !== encoded) throw refuse();
-  return { status, contentType, body };
+  if (typeof contentType !== 'string' || !STATIC_CONTENT_TYPE.test(contentType)) throw new CallbackRefused('argument');
+  return { status, contentType, body: canonicalBase64(value.body_base64, MAX_STATIC_HTTP_BODY_BASE64_CHARS, MAX_STATIC_HTTP_BODY_BYTES) };
+}
+
+/** Validates the closed `http_response` object (G §5.5 opt-in). */
+function parseHttpResponse(raw: unknown): HttpStaticResponse {
+  return parseStaticReply(closedObject(raw, ['status', 'content_type', 'body_base64']));
+}
+
+/** Validates the closed `http_routes` table (V8 §2.1.3): unique plain paths, decoded bodies capped in total. */
+function parseHttpRoutes(raw: unknown): HttpStaticRoute[] {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_STATIC_HTTP_ROUTES) throw new CallbackRefused('argument');
+  const routes: HttpStaticRoute[] = [];
+  let total = 0;
+  for (const item of raw) {
+    const value = closedObject(item, ['path', 'status', 'content_type', 'body_base64']);
+    const path = value.path;
+    if (typeof path !== 'string' || !STATIC_ROUTE_PATH.test(path) || path.includes('//') ||
+      path.split('/').some(segment => segment === '.' || segment === '..') || routes.some(r => r.path === path)) throw new CallbackRefused('argument');
+    const reply = parseStaticReply(value);
+    total += reply.body.length;
+    if (total > MAX_STATIC_HTTP_BODY_BYTES) throw new CallbackRefused('argument');
+    routes.push({ path, ...reply });
+  }
+  return routes;
+}
+
+/** Validates the closed `tcp_framing` object (V8 §2.1.2); mode-specific keys are required in their mode and refused elsewhere. */
+function parseTcpFraming(raw: unknown): TcpFraming {
+  const value = closedObject(raw, ['mode', 'delimiter_base64', 'frame_bytes', 'send_first_on_connect', 'close_after_last']);
+  const flag = (input: unknown): boolean => {
+    if (input !== undefined && typeof input !== 'boolean') throw new CallbackRefused('argument');
+    return input === true;
+  };
+  const flags = { sendFirstOnConnect: flag(value.send_first_on_connect), closeAfterLast: flag(value.close_after_last) };
+  const mode = value.mode === undefined ? 'chunk' : value.mode;
+  if (mode !== 'chunk' && mode !== 'delimiter' && mode !== 'byte_count') throw new CallbackRefused('argument');
+  if ((mode !== 'delimiter' && value.delimiter_base64 !== undefined) || (mode !== 'byte_count' && value.frame_bytes !== undefined)) throw new CallbackRefused('argument');
+  if (mode === 'delimiter') {
+    const delimiter = canonicalBase64(value.delimiter_base64, MAX_TCP_DELIMITER_BASE64_CHARS, MAX_TCP_DELIMITER_BYTES);
+    if (!delimiter.length) throw new CallbackRefused('argument');
+    return { ...flags, mode, delimiter };
+  }
+  if (mode === 'byte_count') {
+    const frameBytes = value.frame_bytes;
+    if (typeof frameBytes !== 'number' || !Number.isSafeInteger(frameBytes) || frameBytes < 1 || frameBytes > MAX_TCP_FRAME_BYTES) throw new CallbackRefused('argument');
+    return { ...flags, mode, frameBytes };
+  }
+  return { ...flags, mode };
 }
 
 interface Reservation { sessionID: string; challengeId: string }
@@ -1102,15 +1220,18 @@ export class CallbackManager {
     if (signal?.aborted) throw new CallbackRefused(signal.reason === 'deadline' ? 'timeout' : 'cancelled');
 
     const keys = Object.keys(args);
-    if (keys.some(k => k !== 'protocol' && k !== 'label' && k !== 'responses' && k !== 'http_response')) throw new CallbackRefused('argument');
+    if (keys.some(k => !CREATE_KEYS.has(k))) throw new CallbackRefused('argument');
     const protocol = args.protocol === undefined ? 'http' : args.protocol;
     if (protocol !== 'http' && protocol !== 'tcp') throw new CallbackRefused('argument');
     let httpResponse: HttpStaticResponse | undefined;
-    if (args.http_response !== undefined) {
+    let httpRoutes: HttpStaticRoute[] | undefined;
+    if (args.http_response !== undefined || args.http_routes !== undefined) {
       // Fail closed before any reservation, listener or backend call.
       if (!this.httpStaticEnabled()) throw new CallbackRefused('callback http static disabled');
+      if (args.http_response !== undefined && args.http_routes !== undefined) throw new CallbackRefused('argument');
       if (protocol !== 'http') throw new CallbackRefused('argument');
-      httpResponse = parseHttpResponse(args.http_response);
+      if (args.http_routes !== undefined) httpRoutes = parseHttpRoutes(args.http_routes);
+      else httpResponse = parseHttpResponse(args.http_response);
     }
     let responses: Buffer[] | undefined;
     if (args.responses !== undefined) {
@@ -1124,6 +1245,11 @@ export class CallbackManager {
         if (total > 32768) throw new CallbackRefused('argument');
         return bytes;
       });
+    }
+    let tcpFraming: TcpFraming | undefined;
+    if (args.tcp_framing !== undefined) {
+      if (protocol !== 'tcp' || !responses) throw new CallbackRefused('argument');
+      tcpFraming = parseTcpFraming(args.tcp_framing);
     }
     let label: string | undefined;
     if (args.label !== undefined) {
@@ -1149,7 +1275,9 @@ export class CallbackManager {
           protocol,
           ...(label ? { label } : {}),
           ...(responses ? { responses } : {}),
-          ...(httpResponse ? { httpResponse } : {})
+          ...(tcpFraming ? { tcpFraming } : {}),
+          ...(httpResponse ? { httpResponse } : {}),
+          ...(httpRoutes ? { httpRoutes } : {})
         });
       } catch (error) {
         // Nothing was created: the reserved slot is returned.

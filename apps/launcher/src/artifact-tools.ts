@@ -85,6 +85,13 @@ export class ArtifactPublisher {
     if(bytes.length!==record.size||digest(bytes)!==record.sha256) deny();
     return {bytes,record:this.public(record),source:structuredClone(record.source)};
   }
+  /** V8 §2.3.2: run-scoped read for the Recovery Critic. Only publications of challenges the host loaded into this run; an empty allow-set refuses everything. */
+  async bytesForRun(run:string,ref:unknown,allowedChallenges:ReadonlySet<string>) {
+    const found=typeof ref==='string'?this.records.get(ref):undefined;
+    if(allowedChallenges.size===0||!found||found.record.source.run!==run||!allowedChallenges.has(found.record.source.challenge)) deny();
+    const {bytes,record,source}=await this.bytes(run,found!.record.source.challenge,ref);
+    return {bytes,record,challenge:source.challenge};
+  }
   async read(run:string,challenge:string,args:Record<string,unknown>) {
     const {bytes,record}=await this.bytes(run,challenge,args.ref);
     const cursor=args.cursor ?? '0';

@@ -1,6 +1,6 @@
 # design v1 G 最小版詳細 design：解題角色的工作區、HTTP／作業與題目綁定
 
-**狀態（2026-12-10）：進行中。核心工具、run 前預取、HTTP 限流與 TLS 分類、雙模式遠端與被動回連（含 Linux 迴圈 `advertiseScope` 分類／`callback_advertise_loopback` 警告）已通過無模型驗收（§9）；容器實跑、遠端／VPN 連通、真實模型行為與隔離部署／D 接口未驗證（§10）。**
+**狀態（2026-12-15）：進行中。核心工具、run 前預取、HTTP 限流／TLS／V8 `connection reset` 階段診斷、雙模式遠端與靜態被動回連（含 V8 `tcp_framing`／`http_routes`）過無模型驗收；遠端／VPN 與隔離部署仍未驗證（§10）。**
 
 本文是[核心設計 v1](2026-10-22-ctf-agent-design-v1.md) 第 2 節 G 的詳細子文件，定義解題角色的題目綁定、工作區、HTTP 與腳本執行能力，細節以本文為準。已選做法寫在正文，驗證條件集中在第 9 節。workspace 路徑用法的改善見 [run 復盤與路徑可發現性](2026-10-24-design-v1-g-run-review-and-path-affordance.md)。本文不構成執行或真實模型調用授權。
 

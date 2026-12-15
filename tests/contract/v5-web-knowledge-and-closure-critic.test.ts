@@ -572,7 +572,9 @@ describe('V5-1 managed HTTP observation', () => {
     expect(state()).toMatchObject({ connectionResets: 1 });
     expect(state()!.reasons.has('http_connection_reset')).toBe(false);
     const result = await batch([{ url: `${target}/b1` }, { url: `${target}/b2` }]);
-    expect(result.results).toEqual([{ ok: false, error: 'connection reset' }, { ok: false, error: 'connection reset' }]);
+    // V8 §2.2: each reset item also carries the closed transport diagnostics of its hop (accepted, then destroyed before any response).
+    const reset = { ok: false, error: 'connection reset', transport: { phase: 'response_head', durationMs: expect.any(Number), bytesReceived: 0 } };
+    expect(result.results).toEqual([reset, reset]);
     expect(state()).toMatchObject({ connectionResets: 3 });
     expect([...state()!.reasons]).toEqual(['http_connection_reset']);
   });

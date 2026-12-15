@@ -371,7 +371,7 @@ describe('2. closed http_response parameters (plugin entry and host entry)', () 
     });
     cleanups.push(() => rpc.close());
     const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create'] });
-    expect(Object.keys(hooks.tool!.ctf_callback_create!.args).sort()).toEqual(['http_response', 'label', 'protocol', 'responses']);
+    expect(Object.keys(hooks.tool!.ctf_callback_create!.args).sort()).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
     const context = { sessionID: 'ds', messageID: 'm1', agent: 'domain-solver', directory: '/', worktree: '/', abort: new AbortController().signal, metadata() {}, ask: async () => {} };
     let seq = 0;
     const viaPlugin = async (args: Record<string, unknown>) => {

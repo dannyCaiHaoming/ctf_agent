@@ -13,7 +13,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OpencodeClient } from '@opencode-ai/sdk/v2';
 import type { ToolResult } from '@opencode-ai/plugin/tool';
 import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
-import { createHttpTools, CookieJar, HttpRefused, type AuthorizedHttpEntry } from './http-tools.js';
+import { createHttpTools, CookieJar, HttpRefused, type AuthorizedHttpEntry, type HttpTransportDiagnostics } from './http-tools.js';
 import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION,
@@ -37,7 +37,7 @@ import { filePage } from './file-page.js';
 import { ModelReliabilityTracker, effectiveModelReliability, isValidReportedUsage, modelReliabilityBudgetError, parseModelEvent, validTokens as validUsageTokens, type SessionStatusLike } from './model-reliability.js';
 import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, writeWorkspace, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
-import { criticReviewApplies, fingerprintJson, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, type CriticReview } from './progress-ledger.js';
+import { CRITIC_HISTORY_MAX, PROGRESS_NOTE_CHALLENGE_MAX, criticReviewApplies, fingerprintJson, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, type CriticReview } from './progress-ledger.js';
 
 export const ROLES = ['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic'] as const;
 export type Role = typeof ROLES[number];
@@ -94,15 +94,19 @@ const FIXED_HINTS: Record<string, string> = {
 const READ_PATH_HINT_WORKSPACE = 'read is limited to the Skill directory; for materials/work/published use workspace.read (or workspace.list/workspace.search/workspace.view) with a path rooted at materials/, work/ or published/.';
 const READ_PATH_HINT_NO_WORKSPACE = 'read is limited to the Skill directory; your role has no workspace.* grant and no other file access to materials/work/published.';
 
+/** V8 §2.2: closed enum and integers of one failed hop; never request or response content. */
+const transportHint = (d: HttpTransportDiagnostics) =>
+  `phase=${d.phase} durationMs=${d.durationMs} bytesReceived=${d.bytesReceived}${d.statusCode !== undefined ? ` status=${d.statusCode}` : ''}`;
+
 export class ControlDenied extends Error {
   /** Model-visible message; `dispatch` and `read path` denials carry only their hard-coded reason (+ fixed hint),
-   * never dynamic detail. Audit keeps the bare form in `auditMessage`. */
+   * never dynamic detail; `connection reset` adds only the transport phase and counters. Audit keeps the bare form in `auditMessage`. */
   readonly auditMessage: string;
   constructor(code: string, readonly detail?: string, hint?: string) {
     const bare = code === 'budget' ? 'budget denied' : `denied: ${code}`;
     const fixedHint = FIXED_HINTS[code];
     super(code === 'dispatch' && detail ? `${bare}: ${detail}${hint ? `. ${hint}` : ''}`
-      : (code === 'read path' || code === 'connection refused' || code === 'callback session active limit') && hint ? `${bare}. ${hint}`
+      : (code === 'read path' || code === 'connection refused' || code === 'connection reset' || code === 'callback session active limit') && hint ? `${bare}. ${hint}`
       : fixedHint ? `${bare}. ${fixedHint}` : bare);
     this.auditMessage = bare;
   }
@@ -232,7 +236,7 @@ export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.sear
 export const EXPERIENCE_TOOLS = ['recon.note','recon.read','experience.search','experience.read'] as const;
 export const PROGRESS_TOOLS = ['progress.read', 'progress.note'] as const;
 export const MANAGED_TOOLS = [...INTAKE_TOOLS, 'challenge.assign', 'challenge.unassign', 'task.stop', 'verification.read', 'completion.request', ...PROGRESS_TOOLS, ...EXPERIENCE_TOOLS, ...SOLVER_TOOLS];
-interface Resource { run: string; sessionID: string; challengeId: string; callID: string; tool: string; httpSlots?: number; state: 'active' | 'settled' | 'unknown'; result?: string; job?: string;
+interface Resource { run: string; sessionID: string; /** Undefined only for the run-scoped Recovery Critic `artifact.read`. */ challengeId?: string; callID: string; tool: string; httpSlots?: number; state: 'active' | 'settled' | 'unknown'; result?: string; job?: string;
   /** r36: `outputSources` keys (HTTP captures) created by this call; their `seq` moves to the `tool.settled` record when the call settles. */
   outputKeys?: string[]; controller: AbortController; deadline: number; execution?: string; timer?: ReturnType<typeof setTimeout>; done?: Promise<unknown>; detachRpc?: () => void;
   /** Hashed/structured facts of the captured result (status, body sha256, sizes) feeding outcomeFingerprint; never raw bytes. */
@@ -353,6 +357,86 @@ export function fitVerificationTarget(input: VerificationTarget): VerificationTa
   let filesOmitted = t.files_omitted ?? 0;
   while (!fits() && t.files.length) { t.files.pop(); t.files_omitted = ++filesOmitted; }
   return t;
+}
+
+/** V8 §2.3.1: UTF-8 bytes of `JSON.stringify(entries)`, separate from the 12,000-character Critic workbook budget. */
+export const CRITIC_HISTORY_MAX_BYTES = 1_536;
+const CRITIC_HISTORY_SUMMARY_CHARS = 160, CRITIC_HISTORY_CHECK_CHARS = 120, CRITIC_HISTORY_CHECKS_MAX = 3;
+export interface CriticHistoryProjectionEntry { seq: number; challenge?: string; stage: string; route: string; summary: string; reviewed_ids?: number[]; required_checks?: string[] }
+/**
+ * Newest CRITIC_HISTORY_MAX Critic notes per challenge applying to the given challenges (notes naming none share one bucket), in seq order.
+ * `clean` runs again at presentation, before any clipping, so a secret registered after the note is masked as a whole.
+ */
+export function buildCriticHistory(audit: readonly AuditRecord[], challenges: readonly string[], clean: (text: string) => string): CriticHistoryProjectionEntry[] | undefined {
+  const buckets = new Map<string | undefined, CriticHistoryProjectionEntry[]>();
+  for (const a of audit) {
+    if (a.allow !== true || a.op !== 'progress.note' || a.role !== 'recovery-critic') continue;
+    const d = (a.detail && typeof a.detail === 'object' ? a.detail : {}) as Record<string, unknown>;
+    const challenge = typeof d.challenge === 'string' ? d.challenge : undefined;
+    if (!challenges.some(id => criticReviewApplies({ seq: a.seq, ...(challenge !== undefined ? { challenge } : {}) }, id))) continue;
+    const reviewed = (Array.isArray(d.reviewed_ids) ? d.reviewed_ids : []).filter((id): id is number => Number.isSafeInteger(id) && (id as number) > 0);
+    const checks = (Array.isArray(d.required_checks) ? d.required_checks : []).filter((c): c is string => typeof c === 'string').slice(0, CRITIC_HISTORY_CHECKS_MAX);
+    const bucket = buckets.get(challenge) ?? [];
+    bucket.push({ seq: a.seq, ...(challenge !== undefined ? { challenge: clipChars(clean(challenge), PROGRESS_NOTE_CHALLENGE_MAX) } : {}),
+      stage: clean(String(d.stage ?? '')), route: clean(String(d.route ?? '')), summary: clipChars(clean(String(d.summary ?? '')), CRITIC_HISTORY_SUMMARY_CHARS),
+      ...(reviewed.length ? { reviewed_ids: reviewed } : {}),
+      ...(checks.length ? { required_checks: checks.map(c => clipChars(clean(c), CRITIC_HISTORY_CHECK_CHARS)) } : {}) });
+    if (bucket.length > CRITIC_HISTORY_MAX) bucket.shift();
+    buckets.set(challenge, bucket);
+  }
+  const entries = [...buckets.values()].flat().sort((a, b) => a.seq - b.seq);
+  return entries.length ? fitCriticHistory(entries) : undefined;
+}
+/** Deterministic fit: drop the oldest entries down to one, then that entry's required_checks and reviewed_ids from the tail, then shorten its summary by code point. */
+export function fitCriticHistory(input: readonly CriticHistoryProjectionEntry[], maxBytes = CRITIC_HISTORY_MAX_BYTES): CriticHistoryProjectionEntry[] {
+  const entries = [...input];
+  const fits = () => Buffer.byteLength(JSON.stringify(entries), 'utf8') <= maxBytes;
+  while (entries.length > 1 && !fits()) entries.shift();
+  if (!entries.length || fits()) return entries;
+  const last: CriticHistoryProjectionEntry = structuredClone(entries[0]!);
+  entries[0] = last;
+  for (const key of ['required_checks', 'reviewed_ids'] as const) {
+    while (last[key] && !fits()) { last[key]!.pop(); if (!last[key]!.length) delete last[key]; }
+  }
+  const chars = Array.from(last.summary);
+  while (chars.length && !fits()) { chars.pop(); last.summary = `${chars.join('')}…`; }
+  return entries;
+}
+
+/** V8 §2.3.2: UTF-8 bytes per sanitized page of a Recovery Critic `artifact.read`. */
+export const CRITIC_ARTIFACT_PAGE_BYTES = 8_192;
+const CRITIC_BINARY_SUMMARY = 'binary artifact omitted for recovery-critic (read-only sanitized view)';
+/** Strict UTF-8 text of an artifact, or undefined when it is binary: NUL, invalid UTF-8, or more than 30% non-printing control bytes. */
+function criticArtifactText(bytes: Buffer): string | undefined {
+  if (bytes.includes(0x00)) return undefined;
+  let control = 0;
+  for (const b of bytes) if ((b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) || b === 0x7f) control++;
+  if (control > bytes.length * 0.3) return undefined;
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return undefined; }
+}
+const CREDENTIAL_KEY = String.raw`(?:cookie|passw(?:or)?d|secret(?:[_-]?key)?|api[_-]?key|access[_-]?token)\\{0,8}["']?\s*[=:]\s*`;
+/** A quoted value, also with JSON-escaped quotes; a missing closing quote masks to the end of the line. */
+const CREDENTIAL_QUOTED = new RegExp(String.raw`(${CREDENTIAL_KEY})("(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|\\{1,8}["'](?:(?!\\{1,8}["'])[^\r\n])*(?:\\{1,8}["'])?)`, 'gi');
+/** An unquoted cookie header keeps several `name=value` pairs: masked up to the end of the line, an escaped line break or a closing quote. */
+const CREDENTIAL_COOKIE = /(cookie\\{0,8}["']?\s*[=:]\s*)(?:"[^"\r\n]*"(?=\s*(?:;|[\r\n]|$))|(?!\\[rn])[^\r\n"'])+/gi;
+const CREDENTIAL_BARE = new RegExp(String.raw`(${CREDENTIAL_KEY})[^\s,;"']+`, 'gi');
+/**
+ * Whole-text sanitizer of the Recovery Critic artifact view; pages are cut only afterwards. Without an experience store the fixed masks still apply.
+ * A flag opener with no closing brace on its line is masked to the line end first: that covers truncated captures and keeps the store's flag
+ * pattern linear on up to 1 MiB of artifact text.
+ */
+export function sanitizeCriticArtifactText(text: string, store: Pick<ExperienceStore, 'clean'> | undefined, redactions: readonly string[] = []): string {
+  let out = text.replace(/[^\r\n]+/g, line => {
+    const tail = line.lastIndexOf('}') + 1, open = line.slice(tail).search(/(?:flag|ctf)\{/i);
+    return open < 0 ? line : `${line.slice(0, tail + open)}<redacted-flag>`;
+  });
+  if (store) out = String(store.clean(out));
+  return redactProgressText(out, redactions)
+    .replace(/(?:flag|ctf)\{[^}\r\n]*\}/gi, '<redacted-flag>')
+    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9+/=._~-]+/gi, '<redacted-auth>')
+    .replace(CREDENTIAL_QUOTED, (_match, key: string, value: string) => { const quote = /^\\*["']/.exec(value)![0]; return `${key}${quote}<redacted>${quote}`; })
+    .replace(CREDENTIAL_COOKIE, '$1<redacted>')
+    .replace(CREDENTIAL_BARE, '$1<redacted>');
 }
 
 export class ControlService {
@@ -1305,7 +1389,7 @@ export class ControlService {
    * Coordinator projection: only the restricted workbook view of active challenges (no index, steps, state or experience).
    * Any change sends the whole view; text is cleaned again at presentation so later-added secrets are covered.
    */
-  private readonly coordinatorBases=new Map<string,Map<string,{base:WorkbookBase;intakeHash?:string;webHash?:string}>>();
+  private readonly coordinatorBases=new Map<string,Map<string,{base:WorkbookBase;intakeHash?:string;webHash?:string;criticHistoryHash?:string}>>();
   /**
    * Role-compression design §3.1: Coordinator-only, sanitized host facts of every prepared challenge, replacing the Intake subagent.
    * No statement body, host path, credential, URL query or userinfo. Lives outside the workbook (no 8K budget). Undefined for other roles.
@@ -1714,21 +1798,24 @@ export class ControlService {
     const criticWebMap=binding.role==='recovery-critic'?await this.webCandidateMap(new Set(challenges.map(c=>c.id))):undefined;
     const criticWeb:CriticWebKnowledgeBlock|undefined=criticWebMap?fitCriticWebKnowledgeBlock([...criticWebMap].map(([challenge,block])=>({challenge,candidates:block.candidates}))):undefined;
     const webHash=criticWeb?digest(criticWeb):undefined;
+    // V8 §2.3.1: the Critic's own earlier notes, beside (not inside) the workbook; same version/delta rules as the Web block.
+    const criticHistory=binding.role==='recovery-critic'?buildCriticHistory(this.audit,challenges.map(c=>c.id),clean):undefined;
+    const criticHistoryHash=criticHistory?digest(criticHistory):undefined;
     const intake=this.intakeProjection(binding,clean,offline,web),intakeHash=intake?digest(intake):undefined;
-    const current=coordinatorBase(workbook.view,digest),version=intakeHash||webHash?digest({workbook:current.hash,...(intakeHash?{intake:intakeHash}:{}),...(webHash?{web:webHash}:{})}):current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
+    const current=coordinatorBase(workbook.view,digest),version=intakeHash||webHash||criticHistoryHash?digest({workbook:current.hash,...(intakeHash?{intake:intakeHash}:{}),...(webHash?{web:webHash}:{}),...(criticHistoryHash?{critic_history:criticHistoryHash}:{})}):current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
-    ControlService.remember(this.coordinatorBases,binding.sessionID,version,{base:current,...(intakeHash?{intakeHash}:{}),...(webHash?{webHash}:{})},16);
+    ControlService.remember(this.coordinatorBases,binding.sessionID,version,{base:current,...(intakeHash?{intakeHash}:{}),...(webHash?{webHash}:{}),...(criticHistoryHash?{criticHistoryHash}:{})},16);
     this.projectionFailures.delete(binding.sessionID);
     if(placement!=='compacting'&&visible===version)return {version,unchanged:true};
     // Append-only: against a visible base only the changed entries/headers (and a changed intake) are sent; first, compaction and unknown bases get the full view.
     const base=placement==='compacting'||!visible?undefined:this.coordinatorBases.get(binding.sessionID)?.get(visible);
-    const workbookChanged=!!base&&base.base.hash!==current.hash,intakeChanged=!!base&&base.intakeHash!==intakeHash,webChanged=!!base&&base.webHash!==webHash;
+    const workbookChanged=!!base&&base.base.hash!==current.hash,intakeChanged=!!base&&base.intakeHash!==intakeHash,webChanged=!!base&&base.webHash!==webHash,criticHistoryChanged=!!base&&base.criticHistoryHash!==criticHistoryHash;
     const delta=workbookChanged?coordinatorDelta(workbook.view,current,base!.base):null;
-    // A Web block that disappeared against a base that had one cannot be expressed as a delta: full projection.
-    const isDelta=!!base&&!(webChanged&&!criticWeb)&&(workbookChanged?!!delta:(intakeChanged||webChanged));
+    // A Web block or Critic history that disappeared against a base that had one cannot be expressed as a delta: full projection.
+    const isDelta=!!base&&!(webChanged&&!criticWeb)&&!(criticHistoryChanged&&!criticHistory)&&(workbookChanged?!!delta:(intakeChanged||webChanged||criticHistoryChanged));
     const mode=isDelta?'delta':'full';
-    const text='[CTF investigation context]\n'+JSON.stringify(isDelta?{mode,version,base_version:visible,...(delta?{workbook:delta}:{}),...(intakeChanged&&intake?{intake}:{}),...(webChanged&&criticWeb?{web_knowledge_candidates:criticWeb}:{})}
-      :{mode,version,workbook:workbook.view,...(methodIndex.length?{method_index:methodIndex}:{}),...(intake?{intake}:{}),...(criticWeb?{web_knowledge_candidates:criticWeb}:{})});
+    const text='[CTF investigation context]\n'+JSON.stringify(isDelta?{mode,version,base_version:visible,...(delta?{workbook:delta}:{}),...(intakeChanged&&intake?{intake}:{}),...(webChanged&&criticWeb?{web_knowledge_candidates:criticWeb}:{}),...(criticHistoryChanged&&criticHistory?{critic_history:criticHistory}:{})}
+      :{mode,version,workbook:workbook.view,...(methodIndex.length?{method_index:methodIndex}:{}),...(intake?{intake}:{}),...(criticWeb?{web_knowledge_candidates:criticWeb}:{}),...(criticHistory?{critic_history:criticHistory}:{})});
     const intakeSent=!!intake&&(!isDelta||intakeChanged);
     const criticWebSent=!!criticWeb&&(!isDelta||webChanged);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:null,version,mode,...(isDelta?{base_version:visible}:{}),placement,
@@ -1737,6 +1824,7 @@ export class ControlService {
       ...(intakeSent&&offline?{offline_knowledge_candidates:summarizeOfflineCandidateAudit([...offline.values()])}:{}),
       ...(intakeSent&&web?{web_knowledge_candidates:summarizeWebCandidateAudit([...web.values()])}:{}),
       ...(criticWebSent?{web_knowledge_candidates:summarizeWebCandidateAudit(criticWeb!)}:{}),
+      ...(criticHistory&&(!isDelta||criticHistoryChanged)?{critic_history_count:criticHistory.length}:{}),
       workbook:{sent:isDelta?(delta?'entries':'none'):'full',challenges:challenges.map(c=>c.id),included_ids:workbook.included_ids,omitted_ids:workbook.view.coverage.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),failed_ids:workbook.view.coverage.failed_ids,truncated_ids:workbook.view.coverage.truncated_ids,collapsed:workbook.view.coverage.collapsed,chars:workbook.chars},
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
@@ -2734,7 +2822,10 @@ export class ControlService {
   private checkProgress(binding: Binding, name: string): void {
     if (!['coordinator', 'recovery-critic'].includes(binding.role)) throw new ControlDenied('tool not permitted', name);
   }
+  /** V8 §2.3.2: the one solver tool of the run-scoped Recovery Critic; it needs no challenge binding and no workspace. */
+  private criticArtifactRead(binding: Binding, name: string): boolean { return name === 'artifact.read' && binding.role === 'recovery-critic'; }
   private checkSolver(binding: Binding, name: string): void {
+    if (this.criticArtifactRead(binding, name)) return;
     if (!binding.challengeId || !CHALLENGE_ROLES.includes(binding.role) ||
       ((name === 'http.request' || name === 'http.batch' || ['callback.create', 'callback.poll', 'callback.close'].includes(name)) && !['recon', 'domain-solver'].includes(binding.role)) ||
       (name === 'artifact.publish' && binding.role === 'verifier') ||
@@ -2808,7 +2899,7 @@ export class ControlService {
     const duration = name === 'http.request' || name === 'http.batch' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 15000, 60000) :
       name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) :
       name === 'callback.poll' ? Math.min(typeof args.wait_ms === 'number' ? args.wait_ms : 0, 10000) + 5000 : 15000;
-    const operation: Resource = { run: this.options.runId ?? 'run', sessionID: binding.sessionID, challengeId: binding.challengeId!, callID: call, tool: name,
+    const operation: Resource = { run: this.options.runId ?? 'run', sessionID: binding.sessionID, challengeId: binding.challengeId, callID: call, tool: name,
       ...(name === 'http.request' || name === 'http.batch' ? { httpSlots: batchSize } : {}),
       execution: [...this.executions.values()].find(e => e.childID === binding.sessionID && e.state === 'running')?.ref,
       state: 'active', controller: new AbortController(), deadline: Math.min(binding.expiresAt, Date.now() + duration) };
@@ -2825,6 +2916,13 @@ export class ControlService {
       const work = (async () => {
         let keep = false;
         try {
+          if (this.criticArtifactRead(binding, name)) {
+            operation.controller.signal.throwIfAborted(); this.live(binding);
+            const page = await this.readCriticArtifact(operation.run, args);
+            operation.controller.signal.throwIfAborted(); this.live(binding);
+            this.settleResource(operation, 'completed');
+            return page;
+          }
           const roots = this.roots(binding);
           await Promise.all([mkdir(roots.workDir, { recursive: true }), mkdir(roots.publishedDir, { recursive: true }),
             ...(roots.callbacksDir ? [mkdir(roots.callbacksDir, { recursive: true })] : [])]);
@@ -2861,7 +2959,7 @@ export class ControlService {
             const { adapter, target } = this.httpAdapter(binding, roots);
             const challengeId = binding.challengeId!;
             const startedAt = Date.now();
-            type BatchResult = { ok: true; status: number; [key: string]: unknown } | { ok: false; error: string };
+            type BatchResult = { ok: true; status: number; [key: string]: unknown } | { ok: false; error: string; transport?: HttpTransportDiagnostics };
             const results: BatchResult[] = await Promise.all(items.map(async (item, index): Promise<BatchResult> => {
               const itemResource = randomUUID();
               let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
@@ -2890,7 +2988,8 @@ export class ControlService {
               } catch (error) {
                 if (operation.controller.signal.aborted) return { ok: false, error: operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' };
                 if (error instanceof HttpRefused && error.code === 'connection reset') this.noteWebConnectionReset(challengeId);
-                return { ok: false, error: error instanceof HttpRefused ? error.code : 'error' };
+                return { ok: false, error: error instanceof HttpRefused ? error.code : 'error',
+                  ...(error instanceof HttpRefused && error.diagnostics ? { transport: error.diagnostics } : {}) };
               }
             }));
             operation.outcome = { status: 'batch', results: results.map(r => r.ok ? r.status : r.error) };
@@ -3048,8 +3147,8 @@ export class ControlService {
             result=await searchWorkspace(roots,args,published);
           }
           else if (name === 'callback.create') {
-            if (args.responses !== undefined && this.options.budget.allowCallbackRespond !== true) throw new ControlDenied('callback respond disabled');
-            if (args.http_response !== undefined && !(this.options.budget.allowCallbackHttpStatic === true && this.explicitDeploymentMode === 'local-docker' &&
+            if ((args.responses !== undefined || args.tcp_framing !== undefined) && this.options.budget.allowCallbackRespond !== true) throw new ControlDenied('callback respond disabled');
+            if ((args.http_response !== undefined || args.http_routes !== undefined) && !(this.options.budget.allowCallbackHttpStatic === true && this.explicitDeploymentMode === 'local-docker' &&
               this.deployment.callback?.policy === 'allowed' && this.deployment.callback.backend === 'local-listener')) throw new ControlDenied('callback http static disabled');
             result = await this.callbacks.create({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID, callbacksDir: roots.callbacksDir ?? '' }, args, operation.controller.signal);
           }
@@ -3074,14 +3173,38 @@ export class ControlService {
           // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
           const unreachable = reason === 'connection refused' ? this.reachability.fact(binding.challengeId!) : undefined;
           // Callback quota refusals keep their counters (scope, kind, count, limit) in the audit detail.
-          const detail = error instanceof CallbackRefused && error.detail ? JSON.stringify(error.detail) : undefined;
+          // A managed connection reset that was not caused by a stop keeps its transport phase and counters there too.
+          const transport = name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && reason === 'connection reset' ? error.diagnostics : undefined;
+          const detail = error instanceof CallbackRefused && error.detail ? JSON.stringify(error.detail) : transport ? JSON.stringify(transport) : undefined;
           throw error instanceof ControlDenied ? error : new ControlDenied(reason, detail, unreachable
             ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.`
+            : transport ? transportHint(transport)
             : reason === 'callback session active limit' ? callbackSessionActiveHint(this.callbacks.limits().active.session) : undefined);
         } finally { if (!keep) operation.detachRpc?.(); }
       })();
       operation.done = work; return work;
     } };
+  }
+
+  /** Sanitized read-only view of any publication of this run's challenges. Binary content yields a fixed summary only, never bytes or a hex prefix. */
+  private async readCriticArtifact(run: string, args: Record<string, unknown>) {
+    const refuse = (): never => { throw new WorkspaceRefused('artifact source'); };
+    if (Object.keys(args).some(k => k !== 'ref' && k !== 'cursor')) refuse();
+    const cursor = args.cursor === undefined ? '0' : args.cursor;
+    if (typeof cursor !== 'string' || !/^\d{1,15}$/.test(cursor)) return refuse();
+    const { bytes, record, challenge } = await this.publications.bytesForRun(run, args.ref, new Set((this.options.challenges ?? []).map(c => c.id)));
+    const text = criticArtifactText(bytes);
+    if (text === undefined) {
+      if (cursor !== '0') refuse();
+      return { ...record, challenge, encoding: 'summary', sanitized: true, binary: true, summary: CRITIC_BINARY_SUMMARY, offset: 0, nextCursor: null, done: true };
+    }
+    const cleaned = Buffer.from(sanitizeCriticArtifactText(text, this.options.experienceStore, this.options.redactions), 'utf8'), offset = Number(cursor);
+    const continuation = (at: number) => at < cleaned.length && (cleaned[at]! & 0xc0) === 0x80;
+    if (offset > cleaned.length || continuation(offset)) refuse();
+    let end = Math.min(offset + CRITIC_ARTIFACT_PAGE_BYTES, cleaned.length);
+    while (end > offset && continuation(end)) end--;
+    return { ...record, challenge, encoding: 'utf8', sanitized: true, binary: false, data: cleaned.subarray(offset, end).toString('utf8'), cleanedBytes: cleaned.length,
+      offset, nextCursor: end < cleaned.length ? String(end) : null, done: end === cleaned.length };
   }
 
   private initializeRoots(binding: Binding): Promise<void> {
@@ -3109,7 +3232,7 @@ export class ControlService {
     if (resource.state === 'settled') return;
     resource.state = result === 'cleanup_unknown' ? 'unknown' : 'settled';
     resource.result = result;
-    if ((resource.tool === 'http.request' || resource.tool === 'http.batch') && resource.state === 'settled') this.httpLedger.settled(resource.challengeId, result);
+    if ((resource.tool === 'http.request' || resource.tool === 'http.batch') && resource.state === 'settled' && resource.challengeId) this.httpLedger.settled(resource.challengeId, result);
     clearTimeout(resource.timer);
     resource.detachRpc?.();
     // Role-review design §3.1 (C4): a short hash of structured result facts only (result/error class, status, exit, sizes, content sha256), never raw output.

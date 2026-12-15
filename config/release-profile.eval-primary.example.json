@@ -1,0 +1,37 @@
+{
+  "profileId": "eval-primary-local-docker",
+  "opencode": { "configPath": "opencode.volcano-plan.example.json" },
+  "challenges": "challenges.example.json",
+  "reference": { "enabled": false },
+  "budget": {
+    "wallClockMs": 1800000,
+    "maxSteps": 300,
+    "maxToolJobs": 64,
+    "maxObservableTokens": 3000000,
+    "allowHttpBatch": true,
+    "allowCallbackRespond": true,
+    "allowCallbackHttpStatic": true,
+    "callbackMaxActivePerSession": 6,
+    "solverStagnationThreshold": 4,
+    "solverClosureAfterTurnMs": 360000,
+    "solverClosureReserveMs": 300000,
+    "solverClosureNoCandidateReserveMs": 120000,
+    "modelRequestTimeoutMs": 180000,
+    "modelHeaderTimeoutMs": 90000,
+    "modelStreamIdleTimeoutMs": 90000,
+    "maxProviderRetries": 1,
+    "maxChildReliabilityStops": 4,
+    "requireVerification": false
+  },
+  "learning": { "enabled": false, "maxObservableTokens": 40000, "wallClockMs": 120000 },
+  "deployment": {
+    "mode": "local-docker",
+    "callback": {
+      "policy": "allowed",
+      "backend": "local-listener",
+      "bindHost": "127.0.0.1",
+      "advertiseHost": "127.0.0.1"
+    }
+  },
+  "os": { "platform": "linux" }
+}

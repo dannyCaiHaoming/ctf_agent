@@ -1,6 +1,6 @@
 # design v1 C／H：角色復核閉環與協調流程優化
 
-**狀態（2026-12-04）：已落地（第一批與第二批均通過無模型契約驗收，待另行授權真實 run 驗證行為收益）。**
+**狀態（2026-12-15）：一二批已落地；C5 與 r18 A4／A5 已由 V8 承接閉合。**
 
 本文是[核心 design v1](2026-10-22-ctf-agent-design-v1.md) C／H 的詳細子文件，承接[主張升級、證據出處與終態復核](2026-12-04-design-v1-claim-escalation-and-review-closure.md)、[Coordinator 角色檔去重審閱](../analysis/2026-11-19-coordinator-role-audit.md)與[角色維度解題流程優化分析與開源對照](../analysis/2026-12-04-role-workflow-optimization-and-oss-benchmark.md)，聚焦解題實驗流程、角色協作與宿主機械訊號，不涉及任何滲透利用方法或單題邏輯。
 
@@ -14,7 +14,7 @@
 | --- | --- | --- | --- |
 | **第一批** | C1–C3、M1–M4 | Critic 審查綁定 `(challenge, reviewed_ids)`、Critic 結構化視圖與 `method_index` 補齊、`criticHistory`＋`required_checks`、Coordinator 拆寫 `questions`／前提翻轉新建會話／角色檔去重／終態宿主清單、`strategy` 暫置選用 | 無模型契約與 8K 壓力測試 |
 | **第二批** | C4、M5 | 結果雜湊停滯訊號（`stagnation`）＋ Solver 可配置機械 `closure`（連續相同結果或尾段保留時間線觸發，強制交回 Coordinator） | 無模型契約與執行生命週期測試 |
-| **未定候選** | C5 | 運行期 Critic 對工作簿已引用 ref 的有界唯讀 `artifact.read` | 視第一、二批真實 run 觀察再決定是否立項對照 |
+| **已承接（V8）** | C5 | 運行期 Critic 對已發布 ref 的去敏唯讀 `artifact.read` 與上下文 `critic_history`（1,536 B）自動投影 | 已由 [V8 規格](2026-12-15-design-v8-web-capability-and-legacy-closure.md) §2.3 實作並通過無模型契約驗收 |
 
 ## 2. 第一批設計：審查可追溯與協調閉環
 

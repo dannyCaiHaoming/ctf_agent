@@ -17,6 +17,9 @@
 | `release-profile.eval-smoke.example.json` | `eval-smoke-local-docker` | 15 分 | 80 | 12 | 400,000 | 快速冒煙與鏈路回歸 |
 | `release-profile.eval-standard.example.json` | `eval-standard-local-docker` | 30 分 | 200 | 32 | 2,000,000 | 中等難度能力評估 |
 | `release-profile.eval-long.example.json` | `eval-long-local-docker` | 45 分 | 300 | 48 | 3,500,000 | 複雜長任務能力評估 |
+| `release-profile.eval-primary.example.json` | `eval-primary-local-docker` | 30 分 | 300 | 64 | 3,000,000 | 主預算評估（僅為範本、非執行授權） |
+
+`eval-primary` 不屬於上述只差四個數值的分檔，`alibaba-batch-config.py --eval-tier` 也不提供此檔：它另設單輪牆鐘軟關閉 `solverClosureAfterTurnMs`（6 分）並省略 `solverClosureAfterModelCalls`，時間保留改為 5 分／無候選 2 分，且設定模型請求超時、`maxProviderRetries: 1` 與 `maxChildReliabilityStops: 4`；其餘欄位與 `eval-baseline` 一致。設計依據見 [V8 規格](../docs/superpowers/specs/2026-12-15-design-v8-web-capability-and-legacy-closure.md) §2.4。
 
 範例數值只是預算模板，不構成題目、模型、provider 或 token 預算的執行授權；每批仍須按該批授權調整。
 
@@ -71,7 +74,7 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 
 ### 單輪牆鐘軟關閉（`budget.solverClosureAfterTurnMs`）
 
-可選安全正整數毫秒（`1..9007199254740991`），省略即停用；詳見 [V6 規格](../docs/superpowers/specs/2026-12-14-design-v6-turn-wall-clock-closure-and-workbook-persistence.md) §2.1。domain-solver 單次執行自派發（或 `task_id` 續接）起算的牆鐘時間達門檻時進入 closure（觸發原因 `turn_wall_clock`），停止接納 `http.request`、`http.batch`、`job.run`、`callback.create` 等新探索工具，工作簿、發布與讀取類工具保持可用。判定順序為 `time_reserve` → `turn_wall_clock` → `turn_model_calls`，以首次實際觀測進入者為準；屬軟關閉，不中斷在途模型請求或工具，也不保證硬牆鐘封頂。進入當下即寫入 `solver.closure` 審計並計入 `closuresSinceReview`；`progress.jsonl` 只輸出有限數值的 `turnElapsedMs`／`closureAfterTurnMs`。既有 `eval-*` 範例檔不含此欄位。
+可選安全正整數毫秒（`1..9007199254740991`），省略即停用；詳見 [V6 規格](../docs/superpowers/specs/2026-12-14-design-v6-turn-wall-clock-closure-and-workbook-persistence.md) §2.1。domain-solver 單次執行自派發（或 `task_id` 續接）起算的牆鐘時間達門檻時進入 closure（觸發原因 `turn_wall_clock`），停止接納 `http.request`、`http.batch`、`job.run`、`callback.create` 等新探索工具，工作簿、發布與讀取類工具保持可用。判定順序為 `time_reserve` → `turn_wall_clock` → `turn_model_calls`，以首次實際觀測進入者為準；屬軟關閉，不中斷在途模型請求或工具，也不保證硬牆鐘封頂。進入當下即寫入 `solver.closure` 審計並計入 `closuresSinceReview`；`progress.jsonl` 只輸出有限數值的 `turnElapsedMs`／`closureAfterTurnMs`。`eval-*` 範例檔中只有 `eval-primary` 設定此欄位。
 
 ## DeepSeek 官方 API
 

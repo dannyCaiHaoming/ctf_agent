@@ -1,6 +1,6 @@
 # Background Child Isolation Wake & Critic Dispatch Alignment V6.1：背景子會話隔離喚醒與 Critic 分派對齊設計
 
-狀態（2026-12-14）：V6.1 實作已通過 L1 契約（104 檔／1,668 測試）與 L2 OpenCode `1.19.3` 8/8（含 `background_child_isolation` 實證）；L3 重跑待另行授權。
+狀態（2026-12-15）：V6.1 已提交 `7a7499c` 並過 L1／L2（8/8）；授權 L3 `EspressoCoffee` 實證隔離喚醒（`wake=sent`）與 Critic 零誤調，未解。
 
 本文件承接 [V4 交付鏈瘦身、實證重現驗證與子會話超時隔離設計](2026-12-14-design-v4-delivery-and-empirical-verification.md) 與 [V6 單輪牆鐘軟關閉與中途落盤紀律設計](2026-12-14-design-v6-turn-wall-clock-closure-and-workbook-persistence.md)，針對 2026-12-14 兩場真實 L3 Web 實測暴露的兩項確定性工程缺陷提供最小、無副作用修復：
 
@@ -11,6 +11,10 @@
 - **零插件變更**：不修改 `apps/opencode-plugin/src/index.ts`（驗收以 `git diff apps/opencode-plugin/src/index.ts` 為空確認，工具說明位元組 0 變動）。靜態核對顯示 `chat.message`、`experimental.chat.messages.transform`、`chat.params` 三個既有 hook 與合成通知格式相容；OpenCode `1.19.3` 實際保留 `synthetic: true` 並完整走通三 hook 之行為由 L2 第 8 案 `background_child_isolation` 實跑證實。
 - **不放寬 `recon.note` 300 字元上限**：維持現有工作簿精煉上限與 12K Critic 視圖契約。
 - **不改動 `ctf_task_stop`、`reconStop` 與 `mode: "sync"` 隔離語義**：本次喚醒狀態機僅作用於 `isolateChildReliabilityStop()` 處理之 `mode: "background"` 子執行。
+
+### 授權 L3 實場驗證摘要（補記）
+- `eval-v6-1-web-20261214-espresso`（`HEAD=7a7499c`，`run_56879917`，20m／800K／16 jobs）：2/2 次子會話隔離皆恢復且零提早 `root_idle`，1 次 Critic `redirect` 且零 `challenge.assign` 誤調，因撞 16/16 job 上限未解。
+- `eval-v7-web-20261215-espresso-30m`（`HEAD=dac263f`，`run_4df8909d`，30m／3M／64 jobs）：於 `t=944.5s` 首次在真實 L3 觸發並證實 `model.child_isolated.wake(outcome='sent')` 現場挽救。
 
 ## 1. V6.1-1：背景子會話隔離喚醒契約
 

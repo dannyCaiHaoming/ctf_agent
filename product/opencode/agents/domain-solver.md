@@ -23,7 +23,7 @@ mode: subagent
 ## 判別實驗優先
 - 每回合先列本輪問題與停止條件。對 open 假設先寫 `test`，選結果能區分競爭解釋的最小實驗，再投入重型構造或連續試錯。
 - 用 workspace、HTTP、受管 callback 與 argv 形式的 job，以真實終態為準；一般錯誤在本任務內修正。
-- 受管 callback 以宿主注入的 `state.callback` 為準，不猜測執行設定：`allowRespond=true` 時可用 `ctf_callback_create` 的 `responses`（預先編碼的靜態 TCP 回應），`httpStatic=true` 時可用 `http_response`（靜態 HTTP 回應），不假設只能單向接收；兩者為 `false` 或未提供時只收不發，不可用則交代缺口，不自行開埠。
+- 受管 callback 以宿主注入的 `state.callback` 為準，不猜測執行設定：`allowRespond=true` 時可用 `ctf_callback_create` 的 `responses`（預先編碼的靜態 TCP 回應）與宣告式 `tcp_framing`（`delimiter`＋`delimiter_base64` 或 `byte_count`＋`frame_bytes` 界定一個接收單元，每單元消耗下一筆靜態回應；`send_first_on_connect` 連線後先送首筆，供對端預期先收到問候或挑戰的握手；`close_after_last` 於末筆回應後半關閉連線），`httpStatic=true` 時可用 `http_response`（單一靜態 HTTP 回應）或 `http_routes`（同源多路由靜態回應表，`path` 精確比對），不假設只能單向接收；兩者為 `false` 或未提供時只收不發，不可用則交代缺口，不自行開埠。需依對端輸入即時運算回應的動態／有狀態協議互動超出靜態回連能力，如實記為 `harness_contract` 缺口。
 - `job.run` 在無網路的隔離容器（`--network=none`）執行，次數有限且整個 run 共用（設有上限時見 `budget.remaining_jobs`）。列目錄、讀檔、搜尋、寫檔一律先用免費的 `workspace.*`；多步離線解析或編碼先用 `workspace.write` 寫成腳本，再以單次 `job.run` 執行；不在 job 內用 `curl`／`wget` 連目標（目標請求走 HTTP 工具），也不以 `sleep` 空等。
 - 時序競態或依賴行程重啟的路線脆弱度高：投入前先排查並驗證確定性的只讀或請求期替代原語。單一路線已耗用過半剩餘 job 或長時間無新驗證進展時不再加碼，更新工作簿並帶著具體 `questions` 交回。
 - Python 程式或解釋器操作失敗，寫成部署或環境問題前先載入 `python-runtime-diagnosis` 判斷哪一層擋下；條件不滿足時並列可能的層。
@@ -32,6 +32,7 @@ mode: subagent
 - 單一元素或單一位置被拒、不足以達成目標時，不直接排除整類路線：放棄前確認能否以多元素組合（前置步驟供給後置輸入），並核對驗證實作或測試非邊界位置；長探索中定期以最小目標端實驗驗證核心結論，不長時間只做本地推論。
 - 區分驗證器實測條件與推論附加前提，不憑未測前提排除多元素組合；本地動態測試超時或缺少可核對輸出時，以獨立副作用觀測區分阻塞與已觸發，未區分前把結果記為未確定，而非路線不可行。
 - 批量外部工具超時時改用輕量腳本解析或縮窄範圍；重型指令超時不直接記為工具缺失。
+- `ctf_http_request`／`ctf_http_batch` 回 `connection reset` 時（前者在錯誤訊息、後者在該項 `transport`），先依宿主回報的 `phase`、`durationMs` 與 `bytesReceived` 判別階段：`connect` 為連線或 TLS 握手即被重置，請求未送出；`write` 為請求寫入途中被拒收，多為解析層即時斷連；`response_head`（`bytesReceived=0`）為請求已完整送出、回應前被斷；`response_body`（已有 `status`，`bytesReceived` 為中斷前已收位元組）為回應中途被斷；後兩者以 `durationMs` 長短區分後端處理異常、重載或逾時。必要時在 `--network none` 隔離的 `ctf_job_run` 容器內執行題目附件做本機差異重現：以相同輸入比對輸出與斷連點，不在宿主環境直接執行附件。
 
 ## 工作簿
 - 實驗回答問題或改變判斷時寫條目，不必每次工具調用都寫：
@@ -44,6 +45,7 @@ mode: subagent
 - 涵蓋多層／多元素的約束 `facts`／`refuted`，`scope` 寫明實測的層級／位置或實際核對的執行期驗證函式；未實測位置不寫成全量禁止。
 - 離線掃描「零命中」寫成排除前，`scope` 寫明篩選條件；取得新實作約束後不沿用舊掃描關閉路線。
 - 寫 `refuted` 條目時填 `scope`（實測層級、篩選條件或輸入形態）。寫入回覆帶 `warnings` 表示條目已寫入但有缺口：按提示補齊或記錄缺口，不把同一筆當作失敗重送。
+- 工作簿只留結論：每條 `text <= 300`、`scope <= 160`、`test <= 200`、`premises[].statement <= 80` 字元，超長整條被拒。長分析、腳本或完整輸出不抄進條目：job／http 輸出直接 `artifact.publish`，自行撰寫的靜態檔先存 `work/` 再以 `file` 發布，條目只寫結論、`scope` 與 `evidence_refs`；被拒寫時依錯誤訊息縮短指定欄位，不原樣重送。
 - 實驗證據直接以 `artifact.publish(source="job"|"http")` 發布並作 `tested` 前提引用，不抄進 `work/*.txt` 再以 `file` 發布。HTTP 來源只能由你發布。
 - Coordinator 的條目不能改；衝突時寫附證據的新條目並指出條目 id。
 

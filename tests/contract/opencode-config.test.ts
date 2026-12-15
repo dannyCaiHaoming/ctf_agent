@@ -33,7 +33,8 @@ it('enables exactly 1 primary + 3 subagent product roles with fixed permissions 
     // V4 §2.1: the Domain Solver packages its own exact candidate; engineer is disabled.
     'domain-solver': [...workspace, ...jobs, ...artifacts, 'ctf_package_publish', 'ctf_package_read', 'ctf_http_request', 'ctf_http_batch', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close', ...experience, 'ctf_recon_read', 'ctf_recon_note'],
     verifier: [...workspace, ...jobs, 'ctf_artifact_read', 'ctf_package_read', 'ctf_package_prepare', 'ctf_verification_report'],
-    'recovery-critic': ['ctf_progress_read', 'ctf_progress_note']
+    // V8 §2.4: the run-scoped Recovery Critic additionally reads sanitized, published artifacts of this run.
+    'recovery-critic': ['ctf_progress_read', 'ctf_progress_note', 'ctf_artifact_read']
   };
   const disabled = ['intake', 'recon', 'reference', 'strategy', 'engineer'];
   const builtins = ['build', 'plan', 'general', 'explore', 'title', 'summary', 'compaction'];

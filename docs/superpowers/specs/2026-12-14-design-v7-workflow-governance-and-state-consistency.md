@@ -1,6 +1,6 @@
 # Workflow Governance & State Consistency V7：工作流程治理與狀態一致性設計
 
-狀態（2026-12-14）：MVP 1–5 完成；T1 零行為變更合併時間類 closure 判定、T2 澄清角色文件；104 檔／1,671 測試與可靠性模擬 8/8 通過；未做真實模型驗證。
+狀態（2026-12-15）：V7 已提交 `dac263f`（L1 104 檔／1,671 測、L2 8/8）；後續授權 L3 `run_4df8909d` 與報表稽核缺口由 V8 承接閉合。
 
 本文件承接[核心設計 v1](2026-10-22-ctf-agent-design-v1.md)、[V4 交付鏈瘦身與實證重現驗證設計](2026-12-14-design-v4-delivery-and-empirical-verification.md)、[V6 單輪牆鐘軟關閉設計](2026-12-14-design-v6-turn-wall-clock-closure-and-workbook-persistence.md)與 [V6.1 背景子會話隔離喚醒設計](2026-12-14-design-v6-1-bg-isolation-wake-and-critic-dispatch.md)。它是治理與設計債務文件，不新增能力：以基線 `HEAD=7a7499c` 的實碼、契約測試與既有 L2 證據為準，盤點關鍵流程與判斷規則，審計職責、狀態、資料與驗證契約，只修正有確定性證據的工程缺陷。
 
@@ -9,6 +9,10 @@
 - 不啟動真實題目運行、不做模型對照、不重跑歷史題目；所有重現只用無模型、無目標的本機確定性測試。
 - 不因 `control-service.ts`（3,493 行）體積大而拆檔；不為減少條件而放寬工具權限、隔離、驗證標準、資源與時間邊界、異常處理、審計資訊或失敗時的安全預設。
 - 不把理論風險轉成必做任務；不以發現數量為驗收目標；不宣稱已證明不存在其他隱藏缺陷。
+
+### 後續授權 L3 與報表稽核銜接（補記）
+- 基線 `dac263f` 另行授權執行 `eval-v7-web-20261215-espresso-30m`（`run_4df8909d`，30m／3M tokens／64 jobs／300 steps，未解，428,552 tokens，36/64 jobs，4 Solver／3 Critic，31 筆工作簿，13 件工件），現場觸發 V6.1 `model.child_isolated.wake(outcome='sent')`。
+- 針對 6 批次 38 筆執行紀錄之唯讀稽核所指報表缺口（`status` vs `solved`、`usageTotal.lowerBound`、`productRevision.commit` 並列呈現）已移交 [V8 規格](2026-12-15-design-v8-web-capability-and-legacy-closure.md) §2.4 閉合。
 
 ## 1. 範圍、基線與證據方法
 
