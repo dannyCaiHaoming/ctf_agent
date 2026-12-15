@@ -416,8 +416,8 @@ describe('V8-2 sanitizeCriticArtifactText', () => {
 describe('V8-3 eval-primary example profile', () => {
   const read = (name: string) => JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8'));
   const BUDGET = {
-    wallClockMs: 1_800_000, maxObservableTokens: 3_000_000, maxSteps: 300, maxToolJobs: 64, solverClosureAfterTurnMs: 360_000, solverClosureReserveMs: 300_000,
-    solverClosureNoCandidateReserveMs: 120_000, modelRequestTimeoutMs: 180_000, modelHeaderTimeoutMs: 90_000, modelStreamIdleTimeoutMs: 90_000, maxProviderRetries: 1,
+    wallClockMs: 1_800_000, maxObservableTokens: 3_000_000, maxSteps: 300, maxToolJobs: 64, solverClosureAfterTurnMs: 480_000, solverClosureReserveMs: 300_000,
+    solverClosureNoCandidateReserveMs: 120_000, modelRequestTimeoutMs: 300_000, modelHeaderTimeoutMs: 150_000, modelStreamIdleTimeoutMs: 150_000, maxProviderRetries: 2,
     maxChildReliabilityStops: 4, allowHttpBatch: true, allowCallbackRespond: true, allowCallbackHttpStatic: true, callbackMaxActivePerSession: 6, requireVerification: false
   };
   it('carries the V8 budget, matches the schema budget keys and bounds, and loads', async () => {

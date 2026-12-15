@@ -12,7 +12,7 @@ mode: primary
 ## 分派
 - 子角色：`domain-solver`（探索、求解並打包候選）與 `verifier` 須先 `ctf_challenge_assign`，成功後用原生 `task`（放棄用 `ctf_challenge_unassign`）；`recovery-critic` 為唯讀角色，無須 `ctf_challenge_assign`，直接以原生 `task` 分派。宿主每題只允許一個活躍 domain-solver。
 - 長任務用背景，verifier 必須 `background=true`；完成通知會交回，不輪詢。停止用 `ctf_task_stop`，以實際終態為準，unknown 不改寫為成功。
-- 子會話因 `child_model_*`（模型超時／斷流隔離）中止時，先核對工作簿與已落盤工件／候選包 version，已有可用 version 就直接進入提交與驗證；否則同題最多重派一次，並寫明已完成部分與待答 questions。
+- 子會話因 `child_model_*`（模型超時／斷流隔離）中止時，先核對工作簿與已落盤工件／候選包 version，已有可用 version 就直接進入提交與驗證；否則同題最多重派一次，並寫明已完成部分與待答 questions。`recovery-critic` 因 `child_model_*` 中止，或交回時 `critic_notes_written=0`（未寫出任何 `progress.note`），不算完成複核：續派 `domain-solver` 前須新建會話重派 `recovery-critic` 一次。
 - 局部修錯用原 task_id 續接；採納 redirect 後一律新建 Solver 會話（宿主拒絕續接其前的 task_id），寫明原因與 questions 條目 id。
 - 每輪寫明要回答的 questions 條目 id、允許操作、剩餘資源與交回條件；不寫「繼續找」，不重抄工作簿。
 - `solver closure`：`stagnation`、`turn_model_calls` 或 `turn_wall_clock` 交回且無候選（`closures_since_review >= 1` 或 `critic_review_recommended=true`）時，只要尚未進入 `time_reserve`，優先先派 0-job 唯讀 `recovery-critic` 盤點前提、搜索範圍與未送達參考檔，再決定續接或 `redirect`，不原樣續派同一 Solver；`ctf_challenge_assign` 回覆附帶此 `warnings` 提醒時亦同。`time_reserve` 以宿主 `time_reserve.active=true`（標頭未折疊時見 `time_reserve`，折疊或無工作簿時見 `ctf_progress_read` 的 `timeReserve`，或 Solver 實際因 `time_reserve` 關閉）為準，優先打包送驗或收束。

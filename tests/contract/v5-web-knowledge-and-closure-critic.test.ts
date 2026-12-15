@@ -163,7 +163,7 @@ describe('V5-1 candidates, installed filter and byte bounds', () => {
       { skill: 'web-cve-playbook', refs: ['cve-python-php'], reasons: ['material_python_web'], sources: ['material'] },
       { skill: 'web-exploitation', refs: ['auth-jwt-and-access', 'file-upload-and-path'], reasons: ['material_python_web', 'http_header_jwt_auth'], sources: ['material', 'http_header'] },
       { skill: 'python-runtime-diagnosis', refs: ['runtime-boundaries'], reasons: ['material_python_web'], sources: ['material'] },
-      { skill: 'web-session-diagnosis', refs: ['input-to-observable-effect'], reasons: ['http_connection_reset'], sources: ['http_transport'] }
+      { skill: 'web-session-diagnosis', refs: ['input-to-observable-effect', 'source-version-and-behavior-comparison'], reasons: ['http_connection_reset'], sources: ['http_transport'] }
     ] });
     // Every mapped reference really exists in the installed product Skills.
     const refsOf = new Map(installed.map(s => [s.name, new Set(s.references)]));
@@ -232,7 +232,7 @@ describe('V5-1 candidates, installed filter and byte bounds', () => {
     const a = buildWebKnowledgeBlock(['http_header_jwt_auth'], installed)!, b = buildWebKnowledgeBlock(['http_header_xml', 'http_connection_reset'], installed)!;
     const summary = summarizeWebCandidateAudit([a, b]);
     expect(summary).toEqual({ count: 3, skills: ['web-exploitation', 'web-session-diagnosis'],
-      refs: ['web-exploitation/auth-jwt-and-access', 'web-exploitation/xxe-and-xml-parsers', 'web-session-diagnosis/input-to-observable-effect'],
+      refs: ['web-exploitation/auth-jwt-and-access', 'web-exploitation/xxe-and-xml-parsers', 'web-session-diagnosis/input-to-observable-effect', 'web-session-diagnosis/source-version-and-behavior-comparison'],
       reasons: ['http_connection_reset', 'http_header_jwt_auth', 'http_header_xml'] });
     expect(summarizeWebCandidateAudit(fitCriticWebKnowledgeBlock([{ challenge: 'W', candidates: a.candidates }])!)).toEqual(summarizeWebCandidateAudit(a));
     const forged = { advisory: true, note: 'n', candidates: [{ skill: 'evil', refs: ['x'], reasons: ['y'], sources: [] }, { skill: 'web-exploitation', refs: ['../x', 'ok-ref'], reasons: ['nope', 'http_header_xml'], sources: [] }] } as unknown as WebKnowledgeBlock;
@@ -244,7 +244,7 @@ describe('V5-1 candidates, installed filter and byte bounds', () => {
       { op: 'context.presented', allow: true, detail: { web_knowledge_candidates: { skills: ['evil'], refs: ['web-exploitation/not-installed', 'reverse-binary-analysis/binary-format-and-static-analysis'], reasons: ['bad'] } } }
     ], installed);
     expect(life).toEqual({ presentations: 2, candidateSkills: ['web-exploitation', 'web-session-diagnosis'], candidateRefs: summary.refs, reasons: summary.reasons,
-      deliveredCandidateFiles: ['web-exploitation/xxe-and-xml-parsers.md'], undeliveredCandidateRefs: ['web-exploitation/auth-jwt-and-access', 'web-session-diagnosis/input-to-observable-effect'] });
+      deliveredCandidateFiles: ['web-exploitation/xxe-and-xml-parsers.md'], undeliveredCandidateRefs: ['web-exploitation/auth-jwt-and-access', 'web-session-diagnosis/input-to-observable-effect', 'web-session-diagnosis/source-version-and-behavior-comparison'] });
   });
 });
 

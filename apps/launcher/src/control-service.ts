@@ -94,6 +94,9 @@ const FIXED_HINTS: Record<string, string> = {
 const READ_PATH_HINT_WORKSPACE = 'read is limited to the Skill directory; for materials/work/published use workspace.read (or workspace.list/workspace.search/workspace.view) with a path rooted at materials/, work/ or published/.';
 const READ_PATH_HINT_NO_WORKSPACE = 'read is limited to the Skill directory; your role has no workspace.* grant and no other file access to materials/work/published.';
 
+/** V9-3: fixed hint of a Recovery Critic `artifact.read` whose ref is an http/job resource of this run instead of a published artifact. */
+const CRITIC_UNPUBLISHED_RESOURCE_HINT = 'ref is an unpublished http/job resource, not a published artifact; recovery-critic artifact.read only reads published artifact refs (artifact.publish).';
+
 /** V8 §2.2: closed enum and integers of one failed hop; never request or response content. */
 const transportHint = (d: HttpTransportDiagnostics) =>
   `phase=${d.phase} durationMs=${d.durationMs} bytesReceived=${d.bytesReceived}${d.statusCode !== undefined ? ` status=${d.statusCode}` : ''}`;
@@ -106,7 +109,7 @@ export class ControlDenied extends Error {
     const bare = code === 'budget' ? 'budget denied' : `denied: ${code}`;
     const fixedHint = FIXED_HINTS[code];
     super(code === 'dispatch' && detail ? `${bare}: ${detail}${hint ? `. ${hint}` : ''}`
-      : (code === 'read path' || code === 'connection refused' || code === 'connection reset' || code === 'callback session active limit') && hint ? `${bare}. ${hint}`
+      : (code === 'read path' || code === 'connection refused' || code === 'connection reset' || code === 'callback session active limit' || code === 'artifact source') && hint ? `${bare}. ${hint}`
       : fixedHint ? `${bare}. ${fixedHint}` : bare);
     this.auditMessage = bare;
   }
@@ -509,12 +512,13 @@ export class ControlService {
    */
   private readonly outputSources = new Map<string, {source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; seq: number; terminalResult?: string}>();
   /** Display-only numbers at a hand-back boundary, all from existing host records; carries no advice. */
-  private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean } {
+  private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean } {
     const now = Date.now(), dispatches: Record<string, number> = {};
     for (const x of this.executions.values()) if (x.run === e.run && x.challengeId === e.challengeId) dispatches[x.role] = (dispatches[x.role] ?? 0) + 1;
     let closuresSinceReview = 0;
     let unreviewedRefutations = 0;
     let criticReviewRecommended = false;
+    let criticNotesWritten: number | undefined;
     if (e.challengeId !== undefined) {
       closuresSinceReview = this.closuresSinceReview(e.challengeId);
       criticReviewRecommended = this.criticReviewRecommended(e.challengeId, now, e.run);
@@ -522,10 +526,18 @@ export class ControlService {
         unreviewedRefutations = this.auditProvenance(e.run, e.challengeId, this.options.experienceStore.allRecords(e.run, e.challengeId)).unreviewedRefutations.length;
       }
     }
+    // V9-2: a Critic execution that ended without any admitted note reviewed nothing. It has no challenge binding, so the pending review signal is the
+    // maximum over this run's challenges that still need one. A Critic that did write a note keeps the previous shape.
+    if (e.role === 'recovery-critic' && !this.audit.some(a => a.allow === true && a.op === 'progress.note' && a.role === 'recovery-critic' && e.childID !== undefined && a.sessionID === e.childID)) {
+      criticNotesWritten = 0;
+      const pending = (this.options.challenges ?? []).filter(c => this.criticReviewRecommended(c.id, now, e.run)).map(c => this.closuresSinceReview(c.id));
+      if (pending.length) { closuresSinceReview = Math.max(...pending); criticReviewRecommended = true; }
+    }
     return { remainingMs: Math.max(0, this.options.expiresAt - now), turnMs: Math.max(0, now - (e.dispatchedAt ?? now)), dispatches,
       packaged: e.challengeId !== undefined && this.publicationSnapshot().some(p => p.source.run === e.run && p.source.challenge === e.challengeId && p.source.kind === 'package'),
       // r34: run-wide job.run quota, only when a job limit is configured.
       ...(this.options.budget.maxToolJobs !== undefined ? { remainingJobs: Math.max(0, this.options.budget.maxToolJobs - this.admittedJobs) } : {}),
+      ...(criticNotesWritten === 0 ? { criticNotesWritten } : {}),
       // r35: hand-back Critic-review signals, omitted when 0 so clean/no-workbook shapes are unchanged.
       ...(closuresSinceReview > 0 ? { closuresSinceReview } : {}),
       ...(unreviewedRefutations > 0 ? { unreviewedRefutations } : {}),
@@ -3166,6 +3178,7 @@ export class ControlService {
           return result;
         } catch (error) {
           const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused || error instanceof CallbackRefused ? error.code :
+            error instanceof ControlDenied && error.auditMessage === 'denied: artifact source' && this.criticArtifactRead(binding, name) ? 'artifact source' :
             operation.controller.signal.aborted ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'failed';
           this.settleResource(operation, reason);
           // V5 §2.1.2: only a managed single-request `connection reset` refusal counts; aborts, timeouts and cancellations never do.
@@ -3192,7 +3205,14 @@ export class ControlService {
     if (Object.keys(args).some(k => k !== 'ref' && k !== 'cursor')) refuse();
     const cursor = args.cursor === undefined ? '0' : args.cursor;
     if (typeof cursor !== 'string' || !/^\d{1,15}$/.test(cursor)) return refuse();
-    const { bytes, record, challenge } = await this.publications.bytesForRun(run, args.ref, new Set((this.options.challenges ?? []).map(c => c.id)));
+    const allowedChallenges = new Set((this.options.challenges ?? []).map(c => c.id));
+    const { bytes, record, challenge } = await this.publications.bytesForRun(run, args.ref, allowedChallenges).catch((error: unknown) => {
+      // V9-3: only an http/job resource of this run and its loaded challenges gets the specific hint; every other ref keeps the generic refusal.
+      const out = error instanceof WorkspaceRefused && error.code === 'artifact source' && typeof args.ref === 'string' ? this.outputSources.get(args.ref) : undefined;
+      if (out && (out.source.kind === 'http' || out.source.kind === 'job') && out.source.run === run && allowedChallenges.has(out.source.challenge))
+        throw new ControlDenied('artifact source', undefined, CRITIC_UNPUBLISHED_RESOURCE_HINT);
+      throw error;
+    });
     const text = criticArtifactText(bytes);
     if (text === undefined) {
       if (cursor !== '0') refuse();

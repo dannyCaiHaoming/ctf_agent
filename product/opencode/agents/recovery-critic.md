@@ -18,7 +18,7 @@ mode: subagent
   - 讀到 API 或封裝層源碼，不等於核對了真正拋出拒絕的執行期驗證器。
   - 單點修改被拒只證明該點受檢，不證明多層或非頭部結構全量覆蓋。
 - 核對 `tested_premises` 與 `ref_kinds`：`tested` 只引用 `file` 或經驗而無 `job`／`http` 時，確認是否真有執行；前提與結論範圍不符一併指出。
-- 關鍵否定或約束類條目可抽查：以 `ctf_artifact_read`（`{ref, cursor?}`，`nextCursor` 為 `null` 才算讀完）讀其 `evidence_refs` 對應的去敏唯讀工件（文字每頁 `<= 8,192` B；二進位只回固定安全摘要），核對上游摘要與原始工具輸出是否一致；不符時點名條目並 `redirect`。
+- 關鍵否定或約束類條目可抽查：以 `ctf_artifact_read`（`{ref, cursor?}`，`nextCursor` 為 `null` 才算讀完）讀其 `evidence_refs` 對應的去敏唯讀工件（文字每頁 `<= 8,192` B；二進位只回固定安全摘要；只接受已發布的 `artifact` ref，未發布的 `http`／`job` 資源 UUID 會被拒絕，需要其輸出時在 `redirect` 請求先發布，不重試），核對上游摘要與原始工具輸出是否一致；不符時點名條目並 `redirect`。
 - 標為 `tested` 的全量／逐項約束，`ref_kinds` 含 `job` 不足為證：須核對 `scope` 與 `tested_premises` 是否給出執行期驗證實作的核對依據，或非邊界／深層位置的獨立鬆弛測試；僅有單點負向測試卻外推全量禁止時判過度外推並 `redirect`。
 - 核對 `supersedes_id`：改口的 `facts` 是收窄範圍，還是被當成反向全量結論。
 - 核對 `pre_critic_refs`、`scope` 與 `test`：新否定是否引用舊掃描，篩選條件是否符合新實作證據，局部比較或無判別力的探針是否被外推成全量排除。

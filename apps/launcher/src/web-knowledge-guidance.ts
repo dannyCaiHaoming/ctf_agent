@@ -78,7 +78,7 @@ export const WEB_REASON_REFS: Readonly<Record<WebReasonCode, readonly SkillRef[]
   http_header_proxy: PROXY_REFS,
   http_header_jwt_auth: [[WEB, 'auth-jwt-and-access']],
   http_header_xml: [[WEB, 'xxe-and-xml-parsers']],
-  http_connection_reset: [[SESSION, 'input-to-observable-effect']]
+  http_connection_reset: [[SESSION, 'input-to-observable-effect'], [SESSION, 'source-version-and-behavior-comparison']]
 });
 const sourceOf = (reason: WebReasonCode): WebSource => reason.startsWith('material_') ? 'material' : reason === 'http_connection_reset' ? 'http_transport' : 'http_header';
 const REASON_SET = new Set<string>(WEB_REASON_CODES);
@@ -93,7 +93,8 @@ const PYTHON_NAMES = ['requirements.txt', 'pyproject.toml', 'pipfile', 'wsgi.py'
 const PHP_NAMES = ['composer.json'];
 const NODE_NAMES = ['package.json', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml'];
 const BUILD_NAMES = ['dockerfile', 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml', 'gunicorn.conf.py', 'uwsgi.ini', 'supervisord.conf',
-  'settings.py', 'config.json', 'application.yml', 'application.yaml', 'application.properties'];
+  'settings.py', 'config.json', 'application.yml', 'application.yaml', 'application.properties',
+  'config.ini', 'config.yml', 'config.yaml', 'config.toml', 'settings.ini', 'cargo.toml', 'makefile'];
 const PROXY_NAMES = ['nginx.conf', 'httpd.conf', 'haproxy.cfg', 'caddyfile', 'traefik.yml'];
 
 /** Closed reasons of one file or ZIP entry name (its last path segment, case-insensitive). Pure. */
