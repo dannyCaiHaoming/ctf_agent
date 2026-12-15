@@ -22,10 +22,12 @@ mode: subagent
 
 ## 判別實驗優先
 - 每回合先列本輪問題與停止條件。對 open 假設先寫 `test`，選結果能區分競爭解釋的最小實驗，再投入重型構造或連續試錯。
+- 首輪讀完題面與關鍵入口後，盡早執行第一個最小目標端或隔離容器實測（`job.run`／`http.request`），不把整輪牆鐘全耗在純靜態閱讀或反組譯。
 - 用 workspace、HTTP、受管 callback 與 argv 形式的 job，以真實終態為準；一般錯誤在本任務內修正。
 - 受管 callback 以宿主注入的 `state.callback` 為準，不猜測執行設定：`allowRespond=true` 時可用 `ctf_callback_create` 的 `responses`（預先編碼的靜態 TCP 回應）與宣告式 `tcp_framing`（`delimiter`＋`delimiter_base64` 或 `byte_count`＋`frame_bytes` 界定一個接收單元，每單元消耗下一筆靜態回應；`send_first_on_connect` 連線後先送首筆，供對端預期先收到問候或挑戰的握手；`close_after_last` 於末筆回應後半關閉連線），`httpStatic=true` 時可用 `http_response`（單一靜態 HTTP 回應）或 `http_routes`（同源多路由靜態回應表，`path` 精確比對），不假設只能單向接收；兩者為 `false` 或未提供時只收不發，不可用則交代缺口，不自行開埠。需依對端輸入即時運算回應的動態／有狀態協議互動超出靜態回連能力，如實記為 `harness_contract` 缺口。
 - `job.run` 在無網路的隔離容器（`--network=none`）執行，次數有限且整個 run 共用（設有上限時見 `budget.remaining_jobs`）。列目錄、讀檔、搜尋、寫檔一律先用免費的 `workspace.*`；多步離線解析或編碼先用 `workspace.write` 寫成腳本，再以單次 `job.run` 執行；不在 job 內用 `curl`／`wget` 連目標（目標請求走 HTTP 工具），也不以 `sleep` 空等。
 - 時序競態或依賴行程重啟的路線脆弱度高：投入前先排查並驗證確定性的只讀或請求期替代原語。單一路線已耗用過半剩餘 job 或長時間無新驗證進展時不再加碼，更新工作簿並帶著具體 `questions` 交回。
+- 已取得設定檔寫入原語但某鉤子僅啟動期生效時，先逐一核對該設定檔所有請求期重讀的消費點（如儲存基底目錄、模板／路由／白名單鍵）再評估重啟；已取得精確路徑只讀但無法列目錄時，先排查確定性只讀來源，再視框架與請求處理路徑評估暫存檔／fd 並發或除錯入口，不重複猜固定檔名。
 - Python 程式或解釋器操作失敗，寫成部署或環境問題前先載入 `python-runtime-diagnosis` 判斷哪一層擋下；條件不滿足時並列可能的層。
 - 看圖用 `ctf_workspace_view`，字形需逐字核對。
 - 已排除路線只在前提改變時重測，並說明改變了什麼。

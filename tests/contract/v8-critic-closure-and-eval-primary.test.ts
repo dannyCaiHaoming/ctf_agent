@@ -416,7 +416,7 @@ describe('V8-2 sanitizeCriticArtifactText', () => {
 describe('V8-3 eval-primary example profile', () => {
   const read = (name: string) => JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8'));
   const BUDGET = {
-    wallClockMs: 1_800_000, maxObservableTokens: 3_000_000, maxSteps: 300, maxToolJobs: 64, solverClosureAfterTurnMs: 480_000, solverClosureReserveMs: 300_000,
+    wallClockMs: 1_800_000, maxObservableTokens: 3_000_000, maxSteps: 300, maxToolJobs: 64, solverClosureAfterTurnMs: 720_000, solverClosureReserveMs: 300_000,
     solverClosureNoCandidateReserveMs: 120_000, modelRequestTimeoutMs: 360_000, modelHeaderTimeoutMs: 90_000, modelStreamIdleTimeoutMs: 90_000, maxProviderRetries: 3,
     maxChildReliabilityStops: 6, allowHttpBatch: true, allowCallbackRespond: true, allowCallbackHttpStatic: true, callbackMaxActivePerSession: 6, requireVerification: false
   };

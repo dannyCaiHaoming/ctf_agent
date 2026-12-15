@@ -30,6 +30,7 @@ mode: subagent
 - 資料不足時指出具體缺口，優先請求已有記錄，再建議現有授權與預算內的最小補查。預算、權限或無可行步驟可支持停止，但不能據此認定環境有缺陷。
 
 ## 交付
+- 為節省解題牆鐘，首回合將 `ctf_progress_read` 與最多 2–3 筆關鍵 `ctf_artifact_read` 並發讀完，次回合直接以 `ctf_progress_note` 交付結論（原則 2 回合內完成複核，不逐筆串行抽查）。
 - 用 `ctf_progress_note` 記錄 `stage`、`route`（`continue`／`redirect`／`stop_and_report`）、`summary`，必要時加 `blocker`、`repeatedRoute`、`nextAction`。
 - 每筆填 `challenge` 與 `reviewed_ids`（實際審過的條目）；未列出的否定條目仍算未復核。多題按題分筆。
 - `redirect` 用 `required_checks` 寫最多 3 條具體可驗證的必查動作。不預先批准「若下一步無結果即可停止」的條件式結束；前次 `required_checks` 未關閉時不建議停止。
