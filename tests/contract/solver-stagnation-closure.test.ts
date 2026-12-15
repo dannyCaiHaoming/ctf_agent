@@ -856,3 +856,45 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     expect(JSON.stringify(lines)).not.toContain(SECRET);
   });
 });
+
+describe('V7-T1: shared timed-closure evaluation and closure-count parity', () => {
+  const model = (f: ReturnType<typeof fixture>, session: string) => f.service.handle(session, 'model.call', {agent: 'domain-solver'}) as Promise<any>;
+  const triggers = (f: ReturnType<typeof fixture>) => f.closures().map(r => (r.detail as any).trigger);
+  // F-DUP-5: the ControlService counter and the ledger digest must report the same closuresSinceReview (missing signal = 0).
+  const expectParity = (f: ReturnType<typeof fixture>, challenge: string, expected: number) => {
+    expect((f.service as any).closuresSinceReview(challenge)).toBe(expected);
+    expect(f.signal(challenge)?.closuresSinceReview ?? 0).toBe(expected);
+  };
+
+  it('keeps ControlService and ledger closuresSinceReview equal across turn_model_calls, a Critic note reset, and time_reserve', async () => {
+    const f = fixture({solverClosureAfterModelCalls: 1, solverClosureReserveMs: 60000});
+    f.service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 30 * 60000, state: 'active', boundAt: Date.now()});
+    expectParity(f, 'X', 0);
+    await model(f, 'sx');
+    expect(triggers(f)).toEqual(['turn_model_calls']);
+    expectParity(f, 'X', 1);
+    await f.call('critic', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'synthetic scoped review', challenge: 'X', required_checks: ['synthetic check']});
+    expectParity(f, 'X', 0);
+    // time_reserve on Y is not counted by either side.
+    f.service.bindings.get('sy')!.expiresAt = Date.now() + 30000;
+    await expect(f.before('sy', 'job.run')).rejects.toThrow('solver closure');
+    expect(triggers(f)).toEqual(['turn_model_calls', 'time_reserve']);
+    expectParity(f, 'Y', 0);
+  });
+
+  it('with solverClosureAfterTurnMs set, an active time reserve at admit() is recorded as time_reserve and not counted by either side', async () => {
+    const f = fixture({solverClosureAfterTurnMs: 600000, solverClosureAfterModelCalls: 1, solverClosureReserveMs: 60000});
+    f.service.bindings.get('sx')!.expiresAt = Date.now() + 30000;
+    await model(f, 'sx');
+    expect(triggers(f)).toEqual(['time_reserve']);
+    expectParity(f, 'X', 0);
+  });
+
+  it('records no solver.closure on model.call when no closure field is configured', async () => {
+    const f = fixture();
+    f.service.bindings.get('sx')!.expiresAt = Date.now() + 30000;
+    expect(await model(f, 'sx')).toMatchObject({role: 'domain-solver'});
+    expect(f.closures()).toHaveLength(0);
+    expectParity(f, 'X', 0);
+  });
+});

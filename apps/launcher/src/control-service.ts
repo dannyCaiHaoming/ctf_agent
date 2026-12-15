@@ -2301,21 +2301,14 @@ export class ControlService {
     // M5 model-call trigger: this call is admitted; later new exploration in the same execution is refused.
     const afterCalls = this.options.budget.solverClosureAfterModelCalls, afterTurnMs = this.options.budget.solverClosureAfterTurnMs;
     if (turn && binding.role === 'domain-solver' && afterTurnMs !== undefined) {
-      // V6 §2.1.2: with the turn wall-clock trigger configured, one `now` and a strict order: time_reserve, turn_wall_clock, turn_model_calls.
-      // Neither trigger refuses this already-admitted call; they only switch later new exploration of the same execution.
+      // V6 §2.1.2 compatibility gate: only with solverClosureAfterTurnMs set does admit() evaluate the timed triggers (shared with refreshSolverClosure, V7 §4.2);
+      // one `now`, strict order: time_reserve, turn_wall_clock, turn_model_calls. None refuses this already-admitted call.
       const now = Date.now(), closure = this.solverClosure(turn);
-      if (closure.state === 'exploration') {
-        const tr = this.challengeTimeReserve(turn.challengeId, now, binding.expiresAt, turn.run);
-        if (tr?.active) this.enterSolverClosure(binding.sessionID, turn, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: tr.remainingMs, reserveMs: tr.effectiveReserveMs });
-      }
-      if (closure.state === 'exploration' && typeof turn.dispatchedAt === 'number') {
-        const turnElapsedMs = Math.max(0, now - turn.dispatchedAt);
-        if (turnElapsedMs >= afterTurnMs)
-          this.enterSolverClosure(binding.sessionID, turn, closure, 'turn_wall_clock', { trigger: 'turn_wall_clock', turnElapsedMs, closureAfterTurnMs: afterTurnMs });
-      }
+      this.evaluateTimedClosure(binding.sessionID, turn, closure, binding.expiresAt, now);
       if (closure.state === 'exploration' && afterCalls !== undefined && turn.modelCalls! >= afterCalls)
         this.enterSolverClosure(binding.sessionID, turn, closure, 'turn_model_calls', { trigger: 'turn_model_calls', modelCalls: turn.modelCalls, closureAfterModelCalls: afterCalls });
     } else if (turn && binding.role === 'domain-solver' && afterCalls !== undefined && turn.modelCalls! >= afterCalls)
+      // Without solverClosureAfterTurnMs admit() only judges turn_model_calls; the time reserve is observed at tool.before / context.prepare.
       this.enterSolverClosure(binding.sessionID, turn, this.solverClosure(turn), 'turn_model_calls', { trigger: 'turn_model_calls', modelCalls: turn.modelCalls, closureAfterModelCalls: afterCalls });
     this.admitted++;
     const requestMessageIDs = new Set(Array.isArray(body.requestMessageIDs) ? body.requestMessageIDs.filter((id): id is string => typeof id === 'string') : []);
@@ -2393,6 +2386,19 @@ export class ControlService {
     closure.state = 'closure'; closure.reason = reason;
     this.record(sessionID, 'solver.closure', true, undefined, { challengeId: execution.challengeId, execution: execution.ref, ...detail });
   }
+  /** Time-reserve then turn wall-clock triggers against one `now`; shared by admit() and refreshSolverClosure() (V7 §4.2). */
+  private evaluateTimedClosure(sessionID: string, execution: Execution, closure: SolverClosure, expiresAt: number, now: number): void {
+    if (closure.state === 'exploration') {
+      const tr = this.challengeTimeReserve(execution.challengeId, now, expiresAt, execution.run);
+      if (tr?.active) this.enterSolverClosure(sessionID, execution, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: tr.remainingMs, reserveMs: tr.effectiveReserveMs });
+    }
+    const afterTurnMs = this.options.budget.solverClosureAfterTurnMs;
+    if (closure.state === 'exploration' && afterTurnMs !== undefined && typeof execution.dispatchedAt === 'number') {
+      const turnElapsedMs = Math.max(0, now - execution.dispatchedAt);
+      if (turnElapsedMs >= afterTurnMs)
+        this.enterSolverClosure(sessionID, execution, closure, 'turn_wall_clock', { trigger: 'turn_wall_clock', turnElapsedMs, closureAfterTurnMs: afterTurnMs });
+    }
+  }
   /**
    * Time-reserve trigger (M5) then turn wall-clock trigger (V6 §2.1.2), both against one `now`; returns the execution's current phase (one-way closure).
    * The wall-clock trigger needs a numeric dispatchedAt, so a hand-built execution without it never enters turn_wall_clock.
@@ -2402,16 +2408,7 @@ export class ControlService {
     const execution = this.solverExecution(binding.sessionID);
     if (!execution) return;
     const closure = this.solverClosure(execution);
-    if (closure.state === 'exploration') {
-      const tr = this.challengeTimeReserve(execution.challengeId, now, binding.expiresAt, execution.run);
-      if (tr?.active) this.enterSolverClosure(binding.sessionID, execution, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: tr.remainingMs, reserveMs: tr.effectiveReserveMs });
-    }
-    const afterTurnMs = this.options.budget.solverClosureAfterTurnMs;
-    if (closure.state === 'exploration' && afterTurnMs !== undefined && typeof execution.dispatchedAt === 'number') {
-      const turnElapsedMs = Math.max(0, now - execution.dispatchedAt);
-      if (turnElapsedMs >= afterTurnMs)
-        this.enterSolverClosure(binding.sessionID, execution, closure, 'turn_wall_clock', { trigger: 'turn_wall_clock', turnElapsedMs, closureAfterTurnMs: afterTurnMs });
-    }
+    this.evaluateTimedClosure(binding.sessionID, execution, closure, binding.expiresAt, now);
     return closure;
   }
   /**

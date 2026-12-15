@@ -18,6 +18,8 @@ r6–r18 顯示大量流程異常源自兩類重複設計：一是過多能力�
 
 **決定：產品預設啟用 5 個角色（1 個主角色 `coordinator`，4 個可派子角色 `domain-solver`、`engineer`、`verifier`、`recovery-critic`），停用 4 個冗餘角色（`intake`、`recon`、`reference`、`strategy`）。**
 
+> 被替代範圍：本節「`engineer` 活躍」已由 [V4 交付鏈瘦身設計](2026-12-14-design-v4-delivery-and-empirical-verification.md)替代。現行產品停用 `engineer`（`PRODUCT_DISABLED_ROLES` 與 `opencode.json` 一致），活躍角色為 1 個主角色加 `domain-solver`、`verifier`、`recovery-critic` 3 個子角色；下表保留為本設計當時的決策紀錄。
+
 | 角色 | 新狀態 | 理由與承接方式 |
 | --- | --- | --- |
 | `coordinator` | 活躍（`primary`） | 全局協調、工作簿問題維護、派單、驗證讀取與可信提交。 |
