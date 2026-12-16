@@ -3,7 +3,7 @@
 **狀態（2026-12-12）：Phase 1–3 已提交（`cee9f6b`）並通過無模型驗收；容器腳本實跑與 Closure 24／48／off 對照已另行授權執行（三臂同為 5/9），其餘真實對照與 Phase 4 暫緩。**
 
 總設計依據：[核心設計 v1](2026-10-22-ctf-agent-design-v1.md)、[Linux 遷移遺留、回連可達性與求解能力缺口修復設計 v1](2026-12-09-design-v1-linux-callback-and-capability-gap-fixes.md)、[固定決策點診斷](2026-11-18-design-v1-fixed-decision-point-diagnosis.md)。
-工作流：[多模型架構優化與實作開發工作流手冊（GLM 回退版）](../../multi-model-arch-dev-workflow-glm.md)。本設計僅涵蓋授權範圍內的離線工程準備、合成診斷案例、知識資產與無模型契約測試，不授予真實模型 run、容器啟動或題目連線權限。
+工作流：[多模型开发工作流手册](../../multi-model-arch-dev-workflow.md)。本設計僅涵蓋授權範圍內的離線工程準備、合成診斷案例、知識資產與無模型契約測試，不授予真實模型 run、容器啟動或題目連線權限。
 
 ---
 

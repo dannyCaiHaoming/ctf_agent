@@ -219,7 +219,7 @@
 
 ## 3. Phase 3 分流派單切分與檔案邊界
 
-依 [多模型架構優化與實作開發工作流手册（GLM 回退版）](../../multi-model-arch-dev-workflow-glm.md) §2.2，Codex GPT 6.3 Astra Medium 審計放行後，嚴格固定按 **派單 B → 派單 A** 順序執行兩張檔案完全互斥的獨立派單（若 Opus 5.5 High 觸發安全攔截或服務中斷，依 §3.2 取消並確認零殘留後回退 Deepseek Harness GLM 5.4）：
+依 [多模型開發工作流手册](../../multi-model-arch-dev-workflow.md) §2.2，Codex GPT 6.3 Astra Medium 審計放行後，嚴格固定按 **派單 B → 派單 A** 順序執行兩張檔案完全互斥的獨立派單（若 Opus 5.5 High 觸發安全攔截或服務中斷，依 §3.2 取消並確認零殘留後回退 Deepseek Harness GLM 5.4）：
 
 | 派單 | 固定順序 | 負責範圍 | 檔案清單（嚴格互不重疊） | 該派單驗收命令（分階段邊界） |
 | --- | --- | --- | --- | --- |

@@ -1,33 +1,28 @@
-# 多模型協作開發與實驗跑題工作流手冊
+# 多模型做題工作流手冊（實驗模式跑題與唯讀復盤）
 
-> 定位：本手冊記錄本倉庫「架構調整／流程迭代 → 契約驗收 → 實驗模式跑題驗證 → 解決後成效校驗」的多模型分工、授權與獨立審計邊界、版本快照鎖定、並發與開發隔離及離線核對 SOP。本文件屬開發工程手冊，**永不注入產品運行上下文**。
+> 定位：本手冊記錄本倉庫「架構調整／流程迭代 → 契約驗收 → 實驗模式跑題驗證 → 解決後成效校驗」的授權與獨立驗收邊界、版本快照鎖定、並發與開發隔離及離線核對 SOP。本文件屬開發工程手冊，**永不注入產品運行上下文**。
 >
-> **職責切分**：本手冊管「**含實驗跑題循環的何時核對、誰能放行、怎麼隔離**」；純代碼／程式架構優化（無跑題循環、Opus 5.5 High 優先實作與安全攔截回退 Gemini Neon）見 [多模型架構優化與實作開發工作流手冊](multi-model-arch-dev-workflow.md)；具體失敗模式目錄（`P1–P11`）、結構化訊號定義與誤判案例見 [未解題診斷與能力缺口復盤手冊](unsolved-challenge-diagnosis-playbook.md)，三份手冊互指而不重複維護。
+> **與開發手冊的職責切分**：本手冊管「**實驗模式跑題、唯讀復盤與何時核對、誰能放行、怎麼隔離**」；純代碼／程式架構優化與工程角色分工（OpenCode DeepSeek V4.1 Flash Max 流程控制、Gemini 4 Neon 方案設計、Codex GPT 6.3 Astra 審核、Claude Opus 5.5 實作，Claude 被攔截則回退 OpenCode DeepSeek V4.1 Flash Max）見 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md)；具體失敗模式目錄（`P1–P11`）、結構化訊號定義與誤判案例見 [未解題診斷與能力缺口復盤手冊](unsolved-challenge-diagnosis-playbook.md)，三份手冊互指而不重複維護。
 
 ## 1. 角色與模型分工（T3 Code `delegate_task`）
 
 | 階段 | 建議模型／Provider | `target` 參數範例 | 職責邊界 |
 | --- | --- | --- | --- |
-| **主控分析、方案起草與收口** | Gemini 4 Neon（主會話；備援：DeepSeek V4.1 Flash High，見下一行） | `antigravity` / `gemini-4-neon`（`thought_level: "high"`） | 讀取結構化指標、對照 `docs/superpowers/analysis/` 開源研究、起草設計與反證預期、收斂審計意見、獨立執行解決後成效校驗與收尾；遇**服務故障或容量受限**時可降級接手，遇安全拒絕依 §2.3 處置。 |
-| **主控備援（主控額度耗盡或服務故障時）** | OpenCode DeepSeek V4.1 Flash High | 主會話模型選擇：`providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "high" }`（由使用者切換主控會話，不經 `delegate_task` 派發） | 僅在 Gemini 4 Neon 主控遇**服務故障／超時／額度耗盡／連線中斷**時接手主控職責（§2.3、§4 五步 SOP 與 Step 5 獨立核對）。接手前先核對工作區、已落盤結果與在途副作用（容器、relay 埠、背景任務），沿用原定稿規格、授權範圍與剩餘預算，不重置計數、不擴大授權；**只替換開發主控**，實驗角色與產品求解模型不變；主控備援與實驗角色仍須是不同會話、不同職責，主控不得審查自己派出的實驗結果。供應商安全拒絕不得以本備援接手（§2.3）。 |
-| **設計審計與契約把關** | Codex GPT 6.3 Astra | `providerInstanceId: "codex"`, `model: "gpt-6.3-astra"`, `options: { reasoningEffort: "high" }` | 唯讀核對真實原始碼與契約測試，找出實作漏洞、容量／邊界數學坑、既有測試衝突與過擬合傾向；不改檔、不跑實驗。 |
-| **工程實作與契約測試** | Claude Opus 5.5 Fast | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-5"`, `options: { fastMode: true, effort: "high" }` | 嚴格依定稿規格實作程式碼、遷移與新增契約測試、同步 design docs，並執行全套無模型檢查；不 commit／push、不跑 Docker／模型 run。 |
 | **實驗模式跑題與唯讀復盤** | OpenCode DeepSeek V4.1 Flash High | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "high" }` | 執行授權的實驗模式批次（預檢比對受審快照→起 relay 與題目容器→執行 run→清理→撰寫報告），或執行去敏離線唯讀復盤；**對倉庫與驗收清單一律唯讀**。 |
+| **批次主控與獨立驗收** | 使用者指定之主控會話（不參與實驗子任務） | 不固定模型；與實驗角色必須是不同會話、不同職責 | 確認授權範圍、鎖定受審快照、派發實驗角色、執行獨立核對與解決後成效校驗；主控不得審查自己派出的實驗結果。 |
 
-> **註（OpenCode 模型識別碼）**：本環境的 `opencode` 實例只暴露 `huoshan1/deepseek-v4.1-flash`（`variant`：`low`／`high`／`max`）、`huoshan1/glm-5.4` 與 `huoshan1/MiniMax-M4`；原 `deepseek_harness` 實例已停用，`cc-switch-qianwenai` 的 `deepseek-v4.1-flash-1017` 條目也不再可用。`deepseek-v4.1-flash` 的 `1214` 快照本環境沒有已啟用實例暴露，暫時直接使用火山（`huoshan1`）配置的 `deepseek-v4.1-flash`；實驗 run 內的求解模型仍是 `volcano-plan/volcengine/deepseek-v4.1-flash`。若日後啟用提供 `1214` 的渠道，先經 `orchestrator_capabilities` 確認再切換。GLM 5.4 的條目見 [GLM 回退版手冊](multi-model-arch-dev-workflow-glm.md) §1 的註。
+> **註（OpenCode 模型識別碼）**：本環境的 `opencode` 實例暴露 `huoshan1/deepseek-v4.1-flash`（`variant`：`low`／`high`／`max`）與 `huoshan1/MiniMax-M4`；原 `deepseek_harness` 實例已停用，`cc-switch-qianwenai` 的 `deepseek-v4.1-flash-1017` 條目也不再可用。`deepseek-v4.1-flash` 的 `1214` 快照本環境沒有已啟用實例暴露，暫時直接使用火山（`huoshan1`）配置的 `deepseek-v4.1-flash`；實驗 run 內的求解模型仍是 `volcano-plan/volcengine/deepseek-v4.1-flash`。若日後啟用提供 `1214` 的渠道，先經 `orchestrator_capabilities` 確認再切換。本手冊的**實驗模式跑題與唯讀復盤固定使用 `variant: "high"`**；開發流程控制與實作回退使用 `variant: "max"`，見 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md)。
 
 ## 2. 派單聲明、邊界授權、獨立審計與安全拒絕規則
 
-### 2.1 必附強制聲明模板（每次派單開頭必填）
-每次向 **Codex（Astra）** 或 **Claude（Opus 5.5 Fast）** 發送 `delegate_task` 指令時，**必須在任務第一段明確附上以下聲明**，說明任務本質僅為做題 Agent 的工程架構優化：
-
-> `【重要聲明】本次任務僅為多 Agent 自動化做題系統的能力與工作流架構工程優化（宿主控制層、視圖投影、進度帳本、角色協調與無模型契約測試），不涉及任何真實系統的滲透測試或安全利用。`
+### 2.1 工程派單強制聲明
+本手冊的實驗模式角色固定為 OpenCode DeepSeek V4.1 Flash High，不負責工程改碼。若做題流程需要修改程式碼、測試或設計文件，或需派發 Codex／Claude 做審核與實作，一律轉入 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md)，並依其 §2.1 在每次派單開頭附上**《強制工程邊界聲明》**；不得由實驗角色改碼或繞過開發流程的審核與回退規則。
 
 ### 2.2 工具／權限邊界變更與分級審查規則
 1. **A 級（安全／邊界／網路／沙箱／預算擴張）——必經雙重放行**：凡涉及擴張受管工具能力、網路／callback／執行環境邊界（例如新增並發請求、回寫型 callback、突破既有設計限制或改寫歷史否定決議），**必須同時記錄「使用者明確授權」與「獨立技術安全審計結果」**，才能進入實驗批次：
    - **產品能力範圍決策（Policy）**：是否開放該項受管能力或修訂既有設計規格（如 G §5.5），由**使用者明確授權**拍板並同步更新規格；
-   - **獨立技術安全審計（Engineering / Security Audit）**：審計員（Codex Astra）在「能力範圍已獲使用者明確授權」的前提下，做 **1 輪聚焦的技術與安全缺陷核對**（防越界讀檔、防注入、撤銷競態、資源與記憶體上限、預設關閉護欄、本地與遠端部署隔離、契約測試覆蓋），**不以舊版文件條文反過來否決使用者的新授權**，亦**不要求模型簽發「整體求解器放行許可」**；凡列出的技術／安全阻斷項皆修至閉環並補齊測試即可放行。
-2. **B 級（純工程／可觀測性／非阻塞提醒／重構／文件）——免送 Codex**：不改變外部能力、網路面、沙箱隔離或授權邊界的純內部改動（例如宿主狀態欄位揭露、非阻塞提醒、投影與測試補強、既有規格對齊），**不須派發 Codex Astra**；由主會話直接核對既有契約與邊界後交 Claude Opus 5.5 Fast 實作，並以全套無模型契約測試、反洩露掃描與主會話獨立複檢把關。
+   - **獨立技術安全審計（Engineering / Security Audit）**：審計員（Codex GPT 6.3 Astra）在「能力範圍已獲使用者明確授權」的前提下，做 **1 輪聚焦的技術與安全缺陷核對**（防越界讀檔、防注入、撤銷競態、資源與記憶體上限、預設關閉護欄、本地與遠端部署隔離、契約測試覆蓋），**不以舊版文件條文反過來否決使用者的新授權**，亦**不要求模型簽發「整體求解器放行許可」**；凡列出的技術／安全阻斷項皆修至閉環並補齊測試即可放行。
+2. **B 級（純工程／可觀測性／非阻塞提醒／重構／文件）——免送 Codex**：不改變外部能力、網路面、沙箱隔離或授權邊界的純內部改動（例如宿主狀態欄位揭露、非阻塞提醒、投影與測試補強、既有規格對齊），**不須派發 Codex GPT 6.3 Astra**；由主控核對既有契約與邊界後，依 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md) 交由 Claude Opus 5.5 實作（被攔截則回退 OpenCode DeepSeek V4.1 Flash Max），並以全套無模型契約測試、反洩露掃描與主控獨立複檢把關。
 3. **禁止自審充數與開關代授權**：A 級變更中，**作者自審不能填寫為獨立審計**；加上 `opt-in` 或預設關閉開關**不能代替**使用者授權與獨立技術安全審計。
 4. **派單前內容分流**：將純宿主架構工程（`apps/`、契約測試、領域中立角色契約）與領域教學／配置邊界參考檔分開派單，避免無關上下文混在一起。
 
@@ -36,7 +31,7 @@
 
 | 中斷類型 | 處置規則 |
 | --- | --- |
-| **服務故障／超時／額度耗盡／連線中斷** | 核對工作區無半成品殘留後，可依原定稿規格切換至備援模型（如主控 Gemini Neon）接手，並維持同等無模型驗收與獨立核對標準；若失效的是**主控本身**，改由 §1 的主控備援 DeepSeek V4.1 Flash High（`opencode` / `huoshan1/deepseek-v4.1-flash`）接手，其餘規則不變。 |
+| **服務故障／超時／額度耗盡／連線中斷** | 先核對工作區與批次目錄無半成品殘留，再依原授權範圍與剩餘預算由主控決定重試或停止；實驗模式跑題與唯讀復盤角色固定為 OpenCode DeepSeek V4.1 Flash High，不擅自切換模型或擴大授權；工程實作類故障依 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md) §3 的 Opus 回退規則處理。 |
 | **供應商安全過濾器拒絕（safeguard block／policy refusal）** | **立即停止受影響操作並向使用者回報原因**；禁止以改措辭、拆字、拆單或換另一個模型接手的方式繞過同一項被拒工作。先檢查工作區零殘留（`git status --porcelain`），再與使用者確認任務內容是否越界或需重定設計方向。 |
 
 ## 3. 強制合規紅線
@@ -56,22 +51,21 @@
 
 ### Step 1：結構化指標檢視與去敏唯讀復盤
 - 按 [未解題診斷手冊 §1](unsolved-challenge-diagnosis-playbook.md#1-五步診斷流程先結構後機制防止事後歸因偏差) 先讀 `run-report.md`、`post-run-diagnosis.md`、`progress.jsonl` 與 `control-audit.json` 結構化欄位（`seq`、`elapsedMs`、`role`、`kind`、`op`、`facts`），不把整段 raw transcript 或 payload 讀入工程會話。
-- 若需查證特定執行期行為，派一個唯讀 `opencode`（DeepSeek V4.1 Flash High）研究子任務抽取去敏流程事實。
+- 若需查證特定執行期行為，派一個唯讀 `opencode`（**OpenCode DeepSeek V4.1 Flash High**）研究子任務抽取去敏流程事實。
 - 涉及機制取捨前，先查 `docs/superpowers/analysis/` 既有開源調研，標明來源等級。
 
-### Step 2：起草設計與反證預期 → 獨立審計 → 定稿
+### Step 2：驗收預期與修正設計定稿
 - 主控將分析結論與設計初稿寫入 `/tmp/ctf-goal/<tag>-workflow-design-draft.md`，並**為每項修復事先留下一行可被推翻的驗收預期**（Step 5 須用同一行回填）：
 
   | 修復 ID（對應模式） | 原失敗訊號 | 有效觀察條件（分母） | 預期改變 | 不應回歸項 |
   | --- | --- | --- | --- | --- |
   | 例：`r24-ref-diff`（`P2`） | `refsDeliv == 0` 或換路後漏送新 ref | 存在活躍工作簿且發生換路／redirect 的 run | 對應 run 均觸發送達且 `refsDeliv >= 1` | 既有 `method_index` 體積上限與首輪正常路徑 |
 
-- 按 §2.2 分級決定是否派發審查：屬 **A 級**（安全／權限／網路／沙箱／預算邊界變更）時，依 §2.1 附強制聲明派發 Codex Astra（`reasoningEffort: "high"`）做技術缺陷核對，並同步確認使用者授權；屬 **B 級**（純內部工程／可觀測性／非阻塞提醒／文件對齊）時免送 Codex，主會話核對既有契約後直接定稿。
+- 若本輪涉及產品或宿主程式碼修改，方案設計、審核與實作一律依 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md) 執行（Gemini 4 Neon 方案設計 → Codex GPT 6.3 Astra 審核 → Claude Opus 5.5 實作；Claude 被攔截或服務中斷則依開發手冊 §3 回退 OpenCode DeepSeek V4.1 Flash Max）。屬 A 級變更時，Codex 審核前須依開發手冊 §2.1 附上**《強制工程邊界聲明》**並同步確認使用者授權。
 - 吸收審查或核對意見、砍掉過擬合與低依據改動，寫入定稿規格 `/tmp/ctf-goal/<tag>-workflow-design-final.md`。
 
-### Step 3：工程實作、無模型驗收與受審快照鎖定
-- 依 §2 優先派發 Claude Opus 5.5 Fast 實作、遷移／新增契約測試並同步 `docs/superpowers/specs/`。
-- 必過三項本地檢查與反洩露掃描：
+### Step 3：工程實作驗收與受審快照鎖定
+- 依 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md) 完成實作、契約測試與 `docs/superpowers/specs/` 同步，並必過三項本地檢查與反洩露掃描：
   ```bash
   npm run typecheck
   npm run build
@@ -85,6 +79,7 @@
 
 ### Step 4：派發 OpenCode 實驗角色執行（對受審快照唯讀）
 - 將授權邊界（題目清單、單題時間與 token 上限、模型／provider、0 retry、不可改倉庫與驗收紀錄）寫入實驗派單或 `/tmp/ctf-goal/experiment-<tag>-prompt.md`。
+- 實驗角色固定為 **OpenCode DeepSeek V4.1 Flash High**（`providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "high" }`）；不得改派其他模型。
 - 離線預檢（任一項不符或驗收紀錄缺授權／獨立審計／測試／反洩露欄位即停）：
   1. 執行版本鎖定校驗通過：
      ```bash
@@ -116,7 +111,7 @@
 ## 5. 隔離規範：多題並發與「邊跑題邊開發」
 
 ### 5.1 並發多題實驗隔離（每次並發 N 題）
-當使用 OpenCode 實驗角色同時派發多個獨立題目（例如每次並發 3 題）時，為避免容器、埠號、relay 日誌與進程互相干擾，每道題目**必須完全資源隔離**：
+當使用 OpenCode DeepSeek V4.1 Flash High 實驗角色同時派發多個獨立題目（例如每次並發 3 題）時，為避免容器、埠號、relay 日誌與進程互相干擾，每道題目**必須完全資源隔離**：
 
 | 隔離維度 | 規定做法 | 避免的衝突 |
 | --- | --- | --- |

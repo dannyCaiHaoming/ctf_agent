@@ -273,7 +273,7 @@
 
 ## 3. Phase 3 實作派單切分與 L1／L2／L3 驗收計畫（MVP 2.3）
 
-依 [多模型架構優化與實作開發工作流手册（GLM 回退版）](../../multi-model-arch-dev-workflow-glm.md) §2.2，Codex GPT 6.3 Astra Medium 審計放行後，Phase 3 拆為兩張不重疊檔案的獨立派單，交由 Claude Opus 5.5 High 順序實作（若遇安全攔截或服務異常則按 §3.2 退回並委派 Deepseek Harness GLM 5.4）：
+依 [多模型開發工作流手册](../../multi-model-arch-dev-workflow.md) §2.2，Codex GPT 6.3 Astra Medium 審計放行後，Phase 3 拆為兩張不重疊檔案的獨立派單，交由 Claude Opus 5.5 High 順序實作（若遇安全攔截或服務異常則按 §3.2 退回並委派 Deepseek Harness GLM 5.4）：
 
 | 派單 | 範圍 | 修改／新增檔案（互不重疊） | 對應能力 |
 | --- | --- | --- | --- |
