@@ -62,6 +62,26 @@ Non-Goals：
 - `required_checks` 分測 plugin schema 與 host `validateProgressNote` 的邊界差異（160/161、3/4 條、純空白、首尾空白、代理對字元），不靜默截斷或改上限。
 - 停止警告以凍結 `Date.now()` 補 `effectiveReserveMs + 180000` 與 `+179999` 毫秒邊界，以及只有 open 條目、沒有新工作角色條目時不出現時間後綴；保留既有 `skip_review_reason` 例外。
 
+配置分表（回溯記錄；當批生效配置不進入共用 fixture）：
+
+| 欄位 | 共用 `eval-primary` 範例 | V12 批次生效配置（外部批次） |
+| --- | ---: | ---: |
+| `wallClockMs` | 1,800,000 | 2,100,000 |
+| `solverClosureAfterTurnMs` | 660,000 | 660,000 |
+| `solverClosureGraceCalls` | 4 | 4 |
+| `solverClosureGraceMs` | 180,000 | 180,000 |
+| `solverClosureReserveMs` | 300,000 | 180,000 |
+| `solverClosureNoCandidateReserveMs` | 120,000 | 60,000 |
+| `allowHttpBodyPacing` | false | true |
+| `allowHttpBatch` / callback 兩開關／活動上限 | true / true / true / 6 | 相同 |
+| `solverStagnationThreshold` | 4 | 4 |
+| `modelRequestTimeoutMs` / header / idle | 360,000 / 90,000 / 90,000 | 相同 |
+| `maxProviderRetries` / `maxChildReliabilityStops` | 3 / 6 | 相同 |
+| `maxSteps` / `maxToolJobs` / `maxObservableTokens` | 300 / 64 / 3,000,000 | 相同 |
+| `requireVerification` / `solverClosureAfterModelCalls` | false / 省略 | 相同 |
+
+共用範例維持 30 分鐘與預設關閉；V12 批次的 35 分鐘、3 分鐘／1 分鐘保留區與 pacing 開啟只記錄於外部批次 profile、run state 與本表，不寫入共用期望 fixture。
+
 ### V13 文件與後續（V13-06）
 
 本文件與 `docs/superpowers/README.md` 索引已同步。既有 V9–V12 缺失設計文件不在本次補造，V13-06 的歷史規格整理、舊測試逐條映射與 `product/` 通用性審查列為後續另案；不得把既有具體角色條文直接搬入 Skill、fixture 或規格。
