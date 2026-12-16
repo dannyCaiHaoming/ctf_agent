@@ -8,10 +8,13 @@
 
 | 階段 | 建議模型／Provider | `target` 參數範例 | 職責邊界 |
 | --- | --- | --- | --- |
-| **主控分析、方案起草與收口** | Gemini 4 Neon（主會話） | `antigravity` / `gemini-4-neon`（`thought_level: "high"`） | 讀取結構化指標、對照 `docs/superpowers/analysis/` 開源研究、起草設計與反證預期、收斂審計意見、獨立執行解決後成效校驗與收尾；遇**服務故障或容量受限**時可降級接手，遇安全拒絕依 §2.3 處置。 |
-| **設計審計與契約把關** | Codex GPT 6.2 Astra | `providerInstanceId: "codex"`, `model: "gpt-6.2-astra"`, `options: { reasoningEffort: "high" }` | 唯讀核對真實原始碼與契約測試，找出實作漏洞、容量／邊界數學坑、既有測試衝突與過擬合傾向；不改檔、不跑實驗。 |
+| **主控分析、方案起草與收口** | Gemini 4 Neon（主會話；備援：DeepSeek V4.1 Flash High，見下一行） | `antigravity` / `gemini-4-neon`（`thought_level: "high"`） | 讀取結構化指標、對照 `docs/superpowers/analysis/` 開源研究、起草設計與反證預期、收斂審計意見、獨立執行解決後成效校驗與收尾；遇**服務故障或容量受限**時可降級接手，遇安全拒絕依 §2.3 處置。 |
+| **主控備援（主控額度耗盡或服務故障時）** | OpenCode DeepSeek V4.1 Flash High | 主會話模型選擇：`providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "high" }`（由使用者切換主控會話，不經 `delegate_task` 派發） | 僅在 Gemini 4 Neon 主控遇**服務故障／超時／額度耗盡／連線中斷**時接手主控職責（§2.3、§4 五步 SOP 與 Step 5 獨立核對）。接手前先核對工作區、已落盤結果與在途副作用（容器、relay 埠、背景任務），沿用原定稿規格、授權範圍與剩餘預算，不重置計數、不擴大授權；**只替換開發主控**，實驗角色與產品求解模型不變；主控備援與實驗角色仍須是不同會話、不同職責，主控不得審查自己派出的實驗結果。供應商安全拒絕不得以本備援接手（§2.3）。 |
+| **設計審計與契約把關** | Codex GPT 6.3 Astra | `providerInstanceId: "codex"`, `model: "gpt-6.3-astra"`, `options: { reasoningEffort: "high" }` | 唯讀核對真實原始碼與契約測試，找出實作漏洞、容量／邊界數學坑、既有測試衝突與過擬合傾向；不改檔、不跑實驗。 |
 | **工程實作與契約測試** | Claude Opus 5.5 Fast | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-5"`, `options: { fastMode: true, effort: "high" }` | 嚴格依定稿規格實作程式碼、遷移與新增契約測試、同步 design docs，並執行全套無模型檢查；不 commit／push、不跑 Docker／模型 run。 |
-| **實驗模式跑題與唯讀復盤** | Deepseek Harness | `providerInstanceId: "deepseek_harness"`, `model: '["cc-switch-qianwenai","deepseek-v4.1-flash-1017"]'` | 執行授權的實驗模式批次（預檢比對受審快照→起 relay 與題目容器→執行 run→清理→撰寫報告），或執行去敏離線唯讀復盤；**對倉庫與驗收清單一律唯讀**。 |
+| **實驗模式跑題與唯讀復盤** | OpenCode DeepSeek V4.1 Flash High | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "high" }` | 執行授權的實驗模式批次（預檢比對受審快照→起 relay 與題目容器→執行 run→清理→撰寫報告），或執行去敏離線唯讀復盤；**對倉庫與驗收清單一律唯讀**。 |
+
+> **註（OpenCode 模型識別碼）**：本環境的 `opencode` 實例只暴露 `huoshan1/deepseek-v4.1-flash`（`variant`：`low`／`high`／`max`）、`huoshan1/glm-5.4` 與 `huoshan1/MiniMax-M4`；原 `deepseek_harness` 實例已停用，`cc-switch-qianwenai` 的 `deepseek-v4.1-flash-1017` 條目也不再可用。`deepseek-v4.1-flash` 的 `1214` 快照本環境沒有已啟用實例暴露，暫時直接使用火山（`huoshan1`）配置的 `deepseek-v4.1-flash`；實驗 run 內的求解模型仍是 `volcano-plan/volcengine/deepseek-v4.1-flash`。若日後啟用提供 `1214` 的渠道，先經 `orchestrator_capabilities` 確認再切換。GLM 5.4 的條目見 [GLM 回退版手冊](multi-model-arch-dev-workflow-glm.md) §1 的註。
 
 ## 2. 派單聲明、邊界授權、獨立審計與安全拒絕規則
 
@@ -33,7 +36,7 @@
 
 | 中斷類型 | 處置規則 |
 | --- | --- |
-| **服務故障／超時／額度耗盡／連線中斷** | 核對工作區無半成品殘留後，可依原定稿規格切換至備援模型（如主控 Gemini Neon）接手，並維持同等無模型驗收與獨立核對標準。 |
+| **服務故障／超時／額度耗盡／連線中斷** | 核對工作區無半成品殘留後，可依原定稿規格切換至備援模型（如主控 Gemini Neon）接手，並維持同等無模型驗收與獨立核對標準；若失效的是**主控本身**，改由 §1 的主控備援 DeepSeek V4.1 Flash High（`opencode` / `huoshan1/deepseek-v4.1-flash`）接手，其餘規則不變。 |
 | **供應商安全過濾器拒絕（safeguard block／policy refusal）** | **立即停止受影響操作並向使用者回報原因**；禁止以改措辭、拆字、拆單或換另一個模型接手的方式繞過同一項被拒工作。先檢查工作區零殘留（`git status --porcelain`），再與使用者確認任務內容是否越界或需重定設計方向。 |
 
 ## 3. 強制合規紅線
@@ -53,7 +56,7 @@
 
 ### Step 1：結構化指標檢視與去敏唯讀復盤
 - 按 [未解題診斷手冊 §1](unsolved-challenge-diagnosis-playbook.md#1-五步診斷流程先結構後機制防止事後歸因偏差) 先讀 `run-report.md`、`post-run-diagnosis.md`、`progress.jsonl` 與 `control-audit.json` 結構化欄位（`seq`、`elapsedMs`、`role`、`kind`、`op`、`facts`），不把整段 raw transcript 或 payload 讀入工程會話。
-- 若需查證特定執行期行為，派一個唯讀 `deepseek_harness` 研究子任務抽取去敏流程事實。
+- 若需查證特定執行期行為，派一個唯讀 `opencode`（DeepSeek V4.1 Flash High）研究子任務抽取去敏流程事實。
 - 涉及機制取捨前，先查 `docs/superpowers/analysis/` 既有開源調研，標明來源等級。
 
 ### Step 2：起草設計與反證預期 → 獨立審計 → 定稿
@@ -80,7 +83,7 @@
   ```
   > 註：單純比對 `git diff -- apps/ product/` 會漏掉已暫存（staged）修改與實際執行的 `dist/`，一律改以上述快照摘要為準。
 
-### Step 4：派發 Deepseek Harness 實驗模式執行（對受審快照唯讀）
+### Step 4：派發 OpenCode 實驗角色執行（對受審快照唯讀）
 - 將授權邊界（題目清單、單題時間與 token 上限、模型／provider、0 retry、不可改倉庫與驗收紀錄）寫入實驗派單或 `/tmp/ctf-goal/experiment-<tag>-prompt.md`。
 - 離線預檢（任一項不符或驗收紀錄缺授權／獨立審計／測試／反洩露欄位即停）：
   1. 執行版本鎖定校驗通過：
@@ -113,7 +116,7 @@
 ## 5. 隔離規範：多題並發與「邊跑題邊開發」
 
 ### 5.1 並發多題實驗隔離（每次並發 N 題）
-當使用 Deepseek Harness 同時派發多個獨立題目（例如每次並發 3 題）時，為避免容器、埠號、relay 日誌與進程互相干擾，每道題目**必須完全資源隔離**：
+當使用 OpenCode 實驗角色同時派發多個獨立題目（例如每次並發 3 題）時，為避免容器、埠號、relay 日誌與進程互相干擾，每道題目**必須完全資源隔離**：
 
 | 隔離維度 | 規定做法 | 避免的衝突 |
 | --- | --- | --- |

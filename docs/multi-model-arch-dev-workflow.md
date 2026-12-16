@@ -4,7 +4,7 @@
 >
 > **與既有手冊的職責切分**：
 > - 純架構／宿主／控制層／測試／文件優化開發（無跑題循環、Opus 攔截回退 Gemini 4 Neon）：見本手冊。
-> - 同類純架構優化流程，但審計採 Codex GPT 6.3 Astra Medium、Opus 攔截回退改由 Deepseek Harness GLM 5.4 實作：見 [多模型架構優化與實作開發工作流手冊（GLM 回退版）](multi-model-arch-dev-workflow-glm.md)。
+> - 同類純架構優化流程，但審計採 Codex GPT 6.3 Astra Medium、Opus 攔截回退改由 OpenCode GLM 5.4 實作：見 [多模型架構優化與實作開發工作流手冊（GLM 回退版）](multi-model-arch-dev-workflow-glm.md)。
 > - 含實驗模式跑題、受審快照鎖定、多題並發隔離與解決後成效校驗的完整迭代閉環：見 [多模型協作開發與實驗跑題工作流手冊](multi-model-dev-and-eval-workflow.md)。
 > - 未解題結構化診斷與跨題能力缺口目錄（`P1–P11`）：見 [未解題診斷與能力缺口復盤手冊](unsolved-challenge-diagnosis-playbook.md)。
 
@@ -20,6 +20,8 @@
 | **實作回退（Fallback）** | Gemini 4 Neon（主會話直接接手） | 同主會話 | 僅在 Claude Opus 5.5 High 觸發安全過濾器攔截、或發生服務故障／額度耗盡時啟用。接手後須維持與 Opus 相同的定稿規格、測試覆蓋與審計標準，不得降低驗收門檻。 |
 
 > **原則說明**：本工作流明確以 **Claude Opus 5.5 High 作為預設且優先的實作模型**；只有在完成純工程化派單後仍被安全攔截、或供應商服務不可用時，才依 §3 規則回退至 Gemini 4 Neon。
+>
+> **主控備援**：主控 Gemini 4 Neon 遇服務故障／額度耗盡／連線中斷時，改由 OpenCode DeepSeek V4.1 Flash High（`providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "high" }`）接手同一套流程；接手規則見 [多模型協作開發與實驗跑題工作流手冊](multi-model-dev-and-eval-workflow.md) §1 的主控備援列，本手冊不重複維護。
 
 ---
 
