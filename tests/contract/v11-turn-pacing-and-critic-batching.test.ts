@@ -11,8 +11,9 @@ import { ControlService } from '../../apps/launcher/src/control-service.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MINUTE = 60_000;
-/** V11-1: one domain-solver turn enters soft closure after 12 minutes of wall clock (V8..V10 used 8). */
-const TURN_MS = 12 * MINUTE;
+/** V11-1 raised the domain-solver turn wall clock from 8 to 12 minutes; V12-2 sets 11 and adds the post-closure admission limits. */
+const TURN_MS = 11 * MINUTE;
+const V12_CLOSURE_GRACE = { solverClosureGraceCalls: 4, solverClosureGraceMs: 3 * MINUTE };
 const PRIMARY = 'release-profile.eval-primary.example.json';
 const BASELINE = 'release-profile.eval-baseline.example.json';
 const load = (name: string) => loadReleaseProfile(join(REPO, 'config', name));
@@ -42,11 +43,11 @@ const openCode = () => JSON.parse(readFileSync(join(REPO, 'product', 'opencode',
 const allowedTools = (role: string) => new Set(Object.entries(openCode().agent[role]!.permission).filter(([, verdict]) => verdict === 'allow').map(([tool]) => tool));
 const readmeRow = () => readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n').find(line => line.includes('`solverClosureAfterTurnMs`（')) ?? '';
 
-describe('V11-1: eval-primary turns enter soft closure after 12 minutes instead of 8', () => {
-  it('loads with the 12-minute turn wall clock, the V10 reliability limits and every other budget value unchanged', async () => {
-    expect((await load(PRIMARY)).budget).toEqual({ wallClockMs: 30 * MINUTE, maxSteps: 300, maxToolJobs: 64, maxObservableTokens: 3_000_000, allowHttpBatch: true,
+describe('V11-1: eval-primary turns enter soft closure after 11 minutes (V12-2) instead of 8', () => {
+  it('loads with the 11-minute turn wall clock, the V10 reliability limits and every other budget value unchanged', async () => {
+    expect((await load(PRIMARY)).budget).toEqual({ wallClockMs: 30 * MINUTE, maxSteps: 300, maxToolJobs: 64, maxObservableTokens: 3_000_000, allowHttpBatch: true, allowHttpBodyPacing: false,
       allowCallbackRespond: true, allowCallbackHttpStatic: true, callbackMaxActivePerSession: 6, solverStagnationThreshold: 4, solverClosureAfterTurnMs: TURN_MS,
-      solverClosureReserveMs: 5 * MINUTE, solverClosureNoCandidateReserveMs: 2 * MINUTE, ...V10_RELIABILITY, requireVerification: false });
+      solverClosureReserveMs: 5 * MINUTE, solverClosureNoCandidateReserveMs: 2 * MINUTE, ...V12_CLOSURE_GRACE, ...V10_RELIABILITY, requireVerification: false });
   });
 
   it('keeps two full turns and the closure reserve inside the 30-minute wall clock', async () => {
@@ -63,11 +64,11 @@ describe('V11-1: eval-primary turns enter soft closure after 12 minutes instead 
   });
 
   it('documents the new turn wall clock in config/README.md', () => {
-    expect(readmeRow()).toContain('`solverClosureAfterTurnMs`（12 分）');
-    expect(readmeRow()).not.toContain('`solverClosureAfterTurnMs`（8 分）');
+    expect(readmeRow()).toContain('`solverClosureAfterTurnMs`（11 分）');
+    for (const old of ['`solverClosureAfterTurnMs`（8 分）', '`solverClosureAfterTurnMs`（12 分）']) expect(readmeRow()).not.toContain(old);
   });
 
-  it('the host control layer admits exploration at the former 8-minute cut and refuses it at 12 minutes', async () => {
+  it('the host control layer admits exploration at the former 8-minute cut and refuses it at 11 minutes', async () => {
     const { budget } = await load(PRIMARY);
     const start = Date.now();
     vi.spyOn(Date, 'now').mockImplementation(() => start);

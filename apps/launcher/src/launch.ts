@@ -316,6 +316,10 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
       deployment.callback?.policy !== 'allowed' || deployment.callback.backend !== 'local-listener')) {
       throw new Blocked('budget.allowCallbackHttpStatic requires an explicit deployment.mode local-docker with an allowed local-listener callback');
     }
+    // V12-1 body pacing: same explicit (not defaulted) local-docker requirement.
+    if (profile.budget.allowHttpBodyPacing === true && profile.deployment?.mode !== 'local-docker') {
+      throw new Blocked('budget.allowHttpBodyPacing requires an explicit deployment.mode local-docker');
+    }
     if (deployment.sharedOriginBlocked === true) {
       throw new Blocked('remote-competition blocked: shared platform origin cannot separate management operations');
     }
@@ -463,12 +467,13 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const disabledRoles = extractDisabledRoles(baseConfig.agent);
   const control = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
     reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
-    httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowCallbackRespond: profile.budget.allowCallbackRespond,
+    httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowHttpBodyPacing: profile.budget.allowHttpBodyPacing, allowCallbackRespond: profile.budget.allowCallbackRespond,
     allowCallbackHttpStatic: profile.budget.allowCallbackHttpStatic, callbackMaxActivePerSession: profile.budget.callbackMaxActivePerSession,
     targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs,
     solverStagnationThreshold: profile.budget.solverStagnationThreshold, solverClosureReserveMs: profile.budget.solverClosureReserveMs,
     solverClosureAfterModelCalls: profile.budget.solverClosureAfterModelCalls, solverClosureNoCandidateReserveMs: profile.budget.solverClosureNoCandidateReserveMs,
     solverClosureAfterTurnMs: profile.budget.solverClosureAfterTurnMs,
+    solverClosureGraceCalls: profile.budget.solverClosureGraceCalls, solverClosureGraceMs: profile.budget.solverClosureGraceMs,
     modelRequestTimeoutMs: profile.budget.modelRequestTimeoutMs, modelHeaderTimeoutMs: profile.budget.modelHeaderTimeoutMs,
     modelStreamIdleTimeoutMs: profile.budget.modelStreamIdleTimeoutMs, maxProviderRetries: profile.budget.maxProviderRetries,
     ...(profile.budget.maxChildReliabilityStops !== undefined ? { maxChildReliabilityStops: profile.budget.maxChildReliabilityStops } : {}),

@@ -23,6 +23,13 @@ export const MAX_SAVED_BODY = 4 * 1024 * 1024;
 export const MAX_HEADER_OUTPUT = 16 * 1024;
 export const DEFAULT_TIMEOUT_MS = 15000;
 export const MAX_TIMEOUT_MS = 60000;
+/** V12-1 bounds of the opt-in `body_pacing` of one `http.request`; the single source for validation and for every projection of them. */
+export const MIN_BODY_PACING_CHUNK_BYTES = 1;
+export const MAX_BODY_PACING_CHUNK_BYTES = 65_536;
+export const MIN_BODY_PACING_INTERVAL_MS = 100;
+export const MAX_BODY_PACING_INTERVAL_MS = 30_000;
+export const MAX_BODY_PACING_CHUNKS = 60;
+export const MAX_BODY_PACING_DURATION_MS = 45_000;
 const CLEANUP_GRACE_MS = 1000;
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const REFUSED_REQUEST_HEADERS = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-length', 'upgrade']);
@@ -270,6 +277,7 @@ export function createHttpTools(options: HttpToolOptions) {
       check();
       const followRedirects = parseFlag(args.follow_redirects);
       const useCookies = args.use_cookies === undefined ? true : parseFlag(args.use_cookies);
+      const bodyPacing = parseBodyPacing(args.body_pacing, body, followRedirects, timeoutMs);
       const chain: RedirectHop[] = [];
       let current = url;
       let currentMethod = method;
@@ -292,7 +300,7 @@ export function createHttpTools(options: HttpToolOptions) {
         try {
           pending = send({
             url: current, method: currentMethod, headers: currentHeaders, body: currentBody, address, jar: options.jar,
-            useCookies, allowInsecureTls: entry.allowInsecureTls,
+            useCookies, allowInsecureTls: entry.allowInsecureTls, ...(bodyPacing ? { bodyPacing } : {}), signal: lifetime.signal,
             onRequest: req => {
               started = true;
               requests.set(req, new Promise<void>(done => req.once('close', done)));
@@ -529,6 +537,29 @@ function parseFlag(value: unknown): boolean {
   return value;
 }
 
+export interface BodyPacing { chunkBytes: number; intervalMs: number; chunks: number }
+
+/**
+ * V12-1: strict, closed-shape validation before DNS or any socket. The planned span only has to fit the request's own timeout;
+ * it never extends a deadline. Pacing is single-hop: redirects must be off, and there must be a body of at least two chunks.
+ */
+export function parseBodyPacing(raw: unknown, body: Buffer | undefined, followRedirects: boolean, timeoutMs: number): BodyPacing | undefined {
+  if (raw === undefined) return undefined;
+  const refuse = (): never => { throw new HttpRefused('body_pacing'); };
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return refuse();
+  const prototype: unknown = Object.getPrototypeOf(raw);
+  if (prototype !== Object.prototype && prototype !== null) return refuse();
+  const keys = Reflect.ownKeys(raw);
+  if (keys.length !== 2 || !keys.includes('chunk_bytes') || !keys.includes('interval_ms')) return refuse();
+  const { chunk_bytes: chunkBytes, interval_ms: intervalMs } = raw as Record<string, unknown>;
+  const within = (value: unknown, min: number, max: number): value is number => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max;
+  if (!body || body.length === 0 || followRedirects !== false) return refuse();
+  if (!within(chunkBytes, MIN_BODY_PACING_CHUNK_BYTES, MAX_BODY_PACING_CHUNK_BYTES) || !within(intervalMs, MIN_BODY_PACING_INTERVAL_MS, MAX_BODY_PACING_INTERVAL_MS)) return refuse();
+  const chunks = Math.ceil(body.length / chunkBytes), plannedMs = (chunks - 1) * intervalMs;
+  if (chunks < 2 || chunks > MAX_BODY_PACING_CHUNKS || plannedMs > MAX_BODY_PACING_DURATION_MS || plannedMs >= timeoutMs) return refuse();
+  return { chunkBytes, intervalMs, chunks };
+}
+
 async function resolveAll(hostname: string): Promise<string[]> {
   const records = await dnsLookup(hostname, { all: true, verbatim: true });
   return records.map(record => record.address);
@@ -556,7 +587,43 @@ interface SendInput {
   jar: CookieJar;
   useCookies: boolean;
   allowInsecureTls: boolean;
+  /** V12-1: validated pacing of this hop's body; absent writes the body at once. */
+  bodyPacing?: BodyPacing;
+  /** Aborted when the host stops the whole request (cancel or deadline). */
+  signal: AbortSignal;
   onRequest: (req: ClientRequest) => void;
+}
+
+/** Resolves after `ms` or as soon as `signal` aborts; neither outcome leaves a timer or listener behind. */
+function pacingDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) { resolve(); return; }
+    const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+/** Resolves on the next `drain` or as soon as `signal` aborts. Listens synchronously, so call it in the tick of the write that returned false. */
+function pacingDrain(req: ClientRequest, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) { resolve(); return; }
+    const done = () => { req.removeListener('drain', done); signal.removeEventListener('abort', done); resolve(); };
+    req.once('drain', done);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+/** Writes the body in order, one chunk per interval, then ends the request; returns without ending it once `signal` aborts. */
+async function writePacedBody(req: ClientRequest, body: Buffer, pacing: BodyPacing, signal: AbortSignal): Promise<void> {
+  for (let i = 0; i < pacing.chunks; i++) {
+    if (i > 0) await pacingDelay(pacing.intervalMs, signal);
+    if (signal.aborted || req.destroyed) return;
+    const flushed = req.write(body.subarray(i * pacing.chunkBytes, (i + 1) * pacing.chunkBytes));
+    if (i === 0) req.flushHeaders();
+    if (!flushed) await pacingDrain(req, signal);
+  }
+  if (!signal.aborted && !req.destroyed) req.end();
 }
 
 /** Answers the socket's lookup with the address already checked, so no second resolution happens. */
@@ -582,10 +649,14 @@ function send(input: SendInput): Promise<Sent> {
     let statusCode: number | undefined;
     let settled = false;
     const connected = () => { if (phase === 'connect') phase = 'write'; };
+    /** V12-1: ends the paced writer on the first of host stop, failure, request close or an early response. */
+    const pacingAbort = new AbortController();
+    const stopPacing = () => pacingAbort.abort();
     /** Shared by request and response errors: the first terminal event wins, later ones are ignored. */
     const fail = (error: unknown) => {
       if (settled) return;
       settled = true;
+      stopPacing();
       // A host stop destroys the request with its own HttpRefused, which is passed on without diagnostics.
       reject(!(error instanceof HttpRefused) && transportCode(error) === 'connection reset'
         ? new HttpRefused('connection reset', { phase, durationMs: Math.max(0, Date.now() - hopStartedAt), bytesReceived, ...(statusCode !== undefined ? { statusCode } : {}) })
@@ -600,6 +671,7 @@ function send(input: SendInput): Promise<Sent> {
       lookup: pinnedLookup(address),
       ...(secure ? { rejectUnauthorized: !input.allowInsecureTls } : {})
     }, res => {
+      stopPacing();
       const chunks: Buffer[] = [];
       let total = 0;
       let saved = 0;
@@ -640,7 +712,12 @@ function send(input: SendInput): Promise<Sent> {
     });
     req.once('finish', () => { if (phase === 'connect' || phase === 'write') phase = 'response_head'; });
     req.on('error', fail);
-    req.end(input.body);
+    if (!input.bodyPacing || !input.body) { req.end(input.body); return; }
+    req.once('close', stopPacing);
+    if (input.signal.aborted) stopPacing();
+    else input.signal.addEventListener('abort', stopPacing, { once: true });
+    void writePacedBody(req, input.body, input.bodyPacing, pacingAbort.signal).catch(fail)
+      .finally(() => input.signal.removeEventListener('abort', stopPacing));
   });
 }
 

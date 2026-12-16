@@ -27,13 +27,14 @@ mode: subagent
 - 當工作簿顯示團隊持續在單一被過濾或被封鎖的原語家族內重複試錯，而未對目標全依賴目錄做多類別次級原語盤點（寫檔／快取落盤、動態編譯／表達式、類載入／代理／SPI、或反序列化器／驗證器自身過濾實作的 bytecode 核對）時，優先 `redirect` 要求單發離線批次掃描或無回連依賴的目標端可觀測驗證。
 - 判定回連能力受限或僅能單向接收前，先核對 `ctf_progress_read` 的 `callback.allowRespond` 與 `callback.httpStatic`。`allowRespond=true` 時 `ctf_callback_create` 支援受限靜態 TCP `responses` 與宣告式 `tcp_framing`（`delimiter`／`byte_count`、`send_first_on_connect`、`close_after_last`），可應對握手或多幀靜態交換；`httpStatic=true` 時支援本地靜態 HTTP `http_response` 或同源多路由 `http_routes`。任一為 `true` 即可建議改用上述靜態回應完成帶外驗證，不記為能力缺口。需依對端執行期輸入即時運算回應的動態／有狀態協議互動超出靜態回連能力，屬實質 `harness_contract` 缺口，應如實記錄，不可壓制。
 - 宿主注入 `web_knowledge_candidates`（或 `offline_knowledge_candidates`）時，比對其建議 `skill/ref.md` 與工作簿已送達參考檔；未送達之高相關檔名納入 `redirect` 的 `required_checks`，並請 Coordinator 點名補送。
+- 同意 `stop_and_report` 或 `environment`／`harness_contract` 缺口前，先核對 `ctf_progress_read` 的 `httpBounds`、`prefetchedMounts`、`callbackUsage`（帶外通道建立數）與 `timeReserve`；`active=false` 且 `remaining_before_reserve_min <= 5` 時改給 1–2 請求的精簡微輪 `required_checks`。
 - 資料不足時指出具體缺口，優先請求已有記錄，再建議現有授權與預算內的最小補查。預算、權限或無可行步驟可支持停止，但不能據此認定環境有缺陷。
 
 ## 交付
 - 為節省解題牆鐘，首回合將 `ctf_progress_read` 與最多 2–3 筆關鍵 `ctf_artifact_read` 並發讀完，次回合直接以 `ctf_progress_note` 交付結論（原則 2 回合內完成複核，不逐筆串行抽查）。
 - 用 `ctf_progress_note` 記錄 `stage`、`route`（`continue`／`redirect`／`stop_and_report`）、`summary`，必要時加 `blocker`、`repeatedRoute`、`nextAction`。
 - 每筆填 `challenge` 與 `reviewed_ids`（實際審過的條目）；未列出的否定條目仍算未復核。多題按題分筆。
-- `redirect` 用 `required_checks` 寫最多 3 條具體可驗證的必查動作。不預先批准「若下一步無結果即可停止」的條件式結束；前次 `required_checks` 未關閉時不建議停止。
+- `redirect` 用 `required_checks` 寫最多 3 條具體可驗證的必查動作，每條 `<= 160` 字元，寫明區分哪些競爭假說與各自預期結果；不以單一窄變體的失敗關閉同族假說。不預先批准「若下一步無結果即可停止」的條件式結束；前次 `required_checks` 未關閉時不建議停止。
 - 能判斷時填一個 `capabilityGap`（`skill`／`reference`／`tool`／`coordination`／`environment`／`harness_contract`／`unknown`）。填 `skill`／`reference` 前先比對 `method_index` 既有檔名：已安裝卻未送達者不報為產品庫缺失，明列應點名的檔名並建議 `redirect` 補送；確實不在清單才報缺失。
 - 區分宿主事實、來源角色觀察與你的推斷；新線索只用去敏描述、來源 ref 與低成本測法。
 

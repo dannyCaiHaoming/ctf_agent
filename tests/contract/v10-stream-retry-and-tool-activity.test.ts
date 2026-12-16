@@ -246,7 +246,7 @@ describe('V10-1C eval-primary bounds and V10-2 closure hand-back', () => {
   const profile = (name: string) => join(REPO, 'config', `release-profile.${name}.example.json`);
 
   it('loads with the authorized bounds, keeps the turn closure, and leaves eval-baseline without them', async () => {
-    expect((await loadReleaseProfile(profile('eval-primary'))).budget).toMatchObject({ ...BOUNDS, solverClosureAfterTurnMs: 720_000 });
+    expect((await loadReleaseProfile(profile('eval-primary'))).budget).toMatchObject({ ...BOUNDS, solverClosureAfterTurnMs: 660_000 });
     const baseline = JSON.parse(readFileSync(profile('eval-baseline'), 'utf8')).budget;
     for (const key of Object.keys(BOUNDS)) expect(baseline).not.toHaveProperty(key);
     const line = readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n').find(l => l.startsWith('`eval-primary` '))!;

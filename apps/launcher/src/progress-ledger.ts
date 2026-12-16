@@ -66,6 +66,9 @@ const MODEL_TIMEOUT_SOURCES = new Set(['none', 'overall_deadline', 'request_time
 const CHILD_ISOLATION_REASONS = new Set(['child_model_request_timeout', 'child_model_stream_stalled', 'child_provider_error']);
 // V6.1 §1.2 model.child_isolated.wake outcomes; dynamic error text is never echoed.
 const CHILD_ISOLATION_WAKE_OUTCOMES = new Set(['sent', 'already_delivered', 'unavailable', 'failed', 'skipped']);
+// V12-2 solver.closure.cap / solver.closure.cap.wake facts; anything else is dropped. The wake shares the outcome vocabulary above.
+const SOLVER_CLOSURE_REASONS = new Set(['stagnation', 'turn_model_calls', 'turn_wall_clock', 'time_reserve']);
+const CLOSURE_CAP_REASON = 'solver_closure_grace_exhausted';
 const CHILD_STOP_STATES = new Set(['stopped', 'unknown', 'completed', 'failed']);
 const MODEL_ERROR_CLASSES = new Set(['auth', 'rate_limit', 'server_error', 'client_error', 'context_overflow', 'content_filter', 'output_length', 'network_or_timeout', 'aborted', 'unknown']);
 const VERIFICATION_JUDGMENTS = new Set(['verified', 'rejected', 'inconclusive']);
@@ -114,6 +117,7 @@ function cleanUrl(value: unknown, redactions: readonly string[]): string | undef
 /** A deliberately small, model-visible projection: bodies and values never leave the raw evidence store. */
 export function summarizeToolArgs(tool: string, args: Record<string, unknown>, redactions: readonly string[] = []): ToolArgumentSummary {
   let summary: Record<string, unknown>;
+  const safeInt = (value: unknown) => Number.isSafeInteger(value) ? value as number : null;
   switch (tool) {
     case 'workspace.list': summary = { path: safeString(args.path, redactions) ?? null }; break;
     case 'workspace.read': summary = { path: safeString(args.path, redactions), cursorPresent: args.cursor !== undefined }; break;
@@ -123,7 +127,9 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
       const headers = object(args.headers);
       summary = { method: typeof args.method === 'string' ? args.method : 'GET', url: cleanUrl(args.url, redactions),
         headerNames: Object.keys(headers).map(name => shortText(name, redactions, 100)).sort(), bodyBytes: typeof args.body === 'string' ? Buffer.byteLength(args.body) : typeof args.body_base64 === 'string' ? Buffer.byteLength(args.body_base64, 'base64') : 0,
-        ...(typeof args.body_path === 'string' ? { bodyPath: safeString(args.body_path, redactions) } : {}) };
+        ...(typeof args.body_path === 'string' ? { bodyPath: safeString(args.body_path, redactions) } : {}),
+        // V12-1: the two pacing integers only; any other value is null and never echoed.
+        ...(args.body_pacing !== undefined ? { bodyPacing: { chunkBytes: safeInt(object(args.body_pacing).chunk_bytes), intervalMs: safeInt(object(args.body_pacing).interval_ms) } } : {}) };
       break;
     }
     case 'job.run': {
@@ -174,7 +180,7 @@ function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'model.call' || op === 'model.settled' || op === 'model.retry' || op === 'model.child_isolated' || op === 'model.child_isolated.wake') return 'model';
   if (op.startsWith('tool.') || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
-  if (/^budget/.test(op) || op === 'solver.closure') return 'budget';
+  if (/^budget/.test(op) || op === 'solver.closure' || op === 'solver.closure.cap' || op === 'solver.closure.cap.wake') return 'budget';
   if (/^(bind|aborted|revoke|stop_|usage\.)/.test(op)) return 'session';
   if (op === 'error') return 'error';
   return 'run';
@@ -288,6 +294,22 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       }
       return facts;
     }
+    case 'solver.closure.cap': {
+      const facts = pick(detail, ['challengeId', 'execution'], redactions);
+      if (typeof detail.closureReason === 'string' && SOLVER_CLOSURE_REASONS.has(detail.closureReason)) facts.closureReason = detail.closureReason;
+      for (const key of ['closureCalls', 'closureElapsedMs', 'graceCalls', 'graceMs', 'refs'] as const) {
+        const v = detail[key];
+        if (typeof v === 'number' && Number.isFinite(v)) facts[key] = v;
+      }
+      if (detail.mode === 'sync' || detail.mode === 'background') facts.mode = detail.mode;
+      return facts;
+    }
+    case 'solver.closure.cap.wake': {
+      const facts = pick(detail, ['ref', 'role', 'challenge'], redactions);
+      if (detail.reason === CLOSURE_CAP_REASON) facts.reason = detail.reason;
+      if (typeof detail.outcome === 'string' && CHILD_ISOLATION_WAKE_OUTCOMES.has(detail.outcome)) facts.outcome = detail.outcome;
+      return facts;
+    }
     case 'tool.before': case 'tool.execute': case 'tool.after': return pick(detail, ['tool', 'callID', 'result'], redactions);
     case 'assign': case 'assign.clear': return pick(detail, ['role', 'challenge', 'version', 'cleared'], redactions);
     case 'dispatch.register': case 'dispatch.resume': return pick(detail, ['role', 'callID', 'taskId', 'challengeId', 'version', 'argsFingerprint', 'declarationConsumed'], redactions);
@@ -320,6 +342,7 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
 function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redactions: readonly string[]): string {
   // Fixed vocabulary also for allow:false (unavailable / failed): the audit reason is never echoed here.
   if (record.op === 'model.child_isolated.wake') return `child isolation wake: ${String(facts.outcome ?? 'observed')}`;
+  if (record.op === 'solver.closure.cap.wake') return `closure cap wake: ${String(facts.outcome ?? 'observed')}`;
   if (!record.allow) return shortText(`${record.op} denied: ${record.reason ?? 'unknown'}`, redactions, 300);
   const tool = typeof facts.tool === 'string' ? facts.tool : undefined;
   if (record.op === 'model.call') return `model call admitted${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''}`;
@@ -338,6 +361,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'root.continuation') return `root length continuation #${String(facts.sequence ?? '')}`;
   if (record.op === 'task.completion') return `child task ${String(facts.state ?? 'completed')}`;
   if (record.op === 'solver.closure') return `solver closure: ${String(facts.trigger ?? 'entered')}${typeof facts.streak === 'number' ? ` (${facts.streak} identical ${String(facts.tool ?? 'tool')} outcomes)` : ''}`;
+  if (record.op === 'solver.closure.cap') return `solver closure cap: child stopped after ${typeof facts.closureCalls === 'number' ? facts.closureCalls : 'unknown'} post-closure model calls; run continues`;
   return shortText(record.op, redactions, 300);
 }
 

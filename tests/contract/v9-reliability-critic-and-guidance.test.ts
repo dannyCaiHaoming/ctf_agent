@@ -74,12 +74,12 @@ function fixture({ workbook = true, store = true, ids = ['X', 'Y'] as readonly s
 
 describe('V9-1 eval-primary reliability envelope', () => {
   const read = (name: string) => JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8'));
-  const CHANGED = { solverClosureAfterTurnMs: 720_000, modelRequestTimeoutMs: 360_000, modelHeaderTimeoutMs: 90_000, modelStreamIdleTimeoutMs: 90_000, maxProviderRetries: 3 };
+  const CHANGED = { solverClosureAfterTurnMs: 660_000, solverClosureGraceCalls: 4, solverClosureGraceMs: 180_000, modelRequestTimeoutMs: 360_000, modelHeaderTimeoutMs: 90_000, modelStreamIdleTimeoutMs: 90_000, maxProviderRetries: 3 };
 
   it('carries exactly the authorized values next to the unchanged budget, and loads', async () => {
     const name = 'release-profile.eval-primary.example.json';
     expect(read(name).budget).toEqual({ ...CHANGED, wallClockMs: 1_800_000, maxObservableTokens: 3_000_000, maxSteps: 300, maxToolJobs: 64, solverStagnationThreshold: 4, solverClosureReserveMs: 300_000,
-      solverClosureNoCandidateReserveMs: 120_000, maxChildReliabilityStops: 6, allowHttpBatch: true, allowCallbackRespond: true, allowCallbackHttpStatic: true, callbackMaxActivePerSession: 6, requireVerification: false });
+      solverClosureNoCandidateReserveMs: 120_000, maxChildReliabilityStops: 6, allowHttpBatch: true, allowHttpBodyPacing: false, allowCallbackRespond: true, allowCallbackHttpStatic: true, callbackMaxActivePerSession: 6, requireVerification: false });
     expect((await loadReleaseProfile(join(REPO, 'config', name))).budget).toMatchObject(CHANGED);
     // The stage timeouts stay inside the request bound, and one request bound inside a solver turn.
     expect(CHANGED.modelHeaderTimeoutMs).toBeLessThan(CHANGED.modelRequestTimeoutMs);
@@ -90,7 +90,7 @@ describe('V9-1 eval-primary reliability envelope', () => {
   it('leaves eval-baseline without any of these settings, and the README describes the new values', () => {
     for (const key of Object.keys(CHANGED)) expect(read('release-profile.eval-baseline.example.json').budget).not.toHaveProperty(key);
     const line = readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n').find(l => l.startsWith('`eval-primary` '))!;
-    for (const text of ['`solverClosureAfterTurnMs`（12 分）', '總時限 6 分', '各 1.5 分', '`maxProviderRetries: 3`']) expect(line).toContain(text);
+    for (const text of ['`solverClosureAfterTurnMs`（11 分）', '總時限 6 分', '各 1.5 分', '`maxProviderRetries: 3`']) expect(line).toContain(text);
   });
 });
 

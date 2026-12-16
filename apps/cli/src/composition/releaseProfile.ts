@@ -113,6 +113,8 @@ export interface ReleaseProfile {
     httpRatePerSecond?: number; httpBurst?: number; maxHttpHops?: number;
     /** G §4.6 opt-in: allow the `http.batch` (2-8 concurrent requests) tool. Absent/false keeps the single-request product surface. */
     allowHttpBatch?: boolean;
+    /** V12-1 opt-in: bounded chunked body pacing (`body_pacing`) on single `http.request` calls. Requires an explicit `deployment.mode: local-docker`. Absent/false refuses it. */
+    allowHttpBodyPacing?: boolean;
     /** G §5.5 opt-in: allow host-managed static TCP replies on callback channels. Absent/false keeps receive-only. */
     allowCallbackRespond?: boolean;
     /** G §5.5 opt-in (2026-12-07): one host-managed static HTTP response per HTTP callback channel. Independent of allowCallbackRespond; requires an explicit `deployment.mode: local-docker` with an allowed `local-listener` callback. Absent/false keeps the fixed empty 200/404. */
@@ -127,6 +129,8 @@ export interface ReleaseProfile {
     solverClosureNoCandidateReserveMs?: number;
     /** V6 §2.1: wall-clock ms (safe integer ≥1) since one domain-solver execution was dispatched or resumed after which it enters soft closure (turn_wall_clock). Absent means disabled. */
     solverClosureAfterTurnMs?: number;
+    /** V12-2: model calls (safe integer 1..20) and wall-clock ms (safe integer 1000..600000) still admitted to one domain-solver execution after it entered closure; the next model call at or beyond either limit is refused and the child is stopped. Absent means no such limit. */
+    solverClosureGraceCalls?: number; solverClosureGraceMs?: number;
     /** V3 §2.1.1: per-request model limits in ms (safe integers 1..2147483647, never false). Header and stream-idle limits must not exceed the request limit.
      * Configured values override every declared provider's OpenCode `timeout`/`headerTimeout`/`chunkTimeout`. Absent keeps the engine defaults. */
     modelRequestTimeoutMs?: number; modelHeaderTimeoutMs?: number; modelStreamIdleTimeoutMs?: number;
@@ -193,7 +197,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('invalid budget');
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
-  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs', 'solverClosureAfterTurnMs',
+  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowHttpBodyPacing', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs', 'solverClosureAfterTurnMs', 'solverClosureGraceCalls', 'solverClosureGraceMs',
     'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
@@ -206,6 +210,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
     if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || (key !== 'httpRatePerSecond' && !Number.isSafeInteger(v)))) throw new Error(`invalid budget.${key}`);
   }
   if (budget.allowHttpBatch !== undefined && typeof budget.allowHttpBatch !== 'boolean') throw new Error('invalid budget.allowHttpBatch');
+  if (budget.allowHttpBodyPacing !== undefined && typeof budget.allowHttpBodyPacing !== 'boolean') throw new Error('invalid budget.allowHttpBodyPacing');
   if (budget.requireVerification !== undefined && typeof budget.requireVerification !== 'boolean') throw new Error('invalid budget.requireVerification');
   if (budget.allowCallbackRespond !== undefined && typeof budget.allowCallbackRespond !== 'boolean') throw new Error('invalid budget.allowCallbackRespond');
   if (budget.allowCallbackHttpStatic !== undefined && typeof budget.allowCallbackHttpStatic !== 'boolean') throw new Error('invalid budget.allowCallbackHttpStatic');
@@ -239,9 +244,20 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
     || typeof solverReserve !== 'number' || solverNoCandidateReserve > solverReserve)) {
     throw new Error('invalid budget.solverClosureNoCandidateReserveMs');
   }
+  const closureGrace = solverClosureGraceBudgetError(budget);
+  if (closureGrace) throw new Error(`invalid ${closureGrace}`);
   const modelReliability = modelReliabilityBudgetError(budget);
   if (modelReliability) throw new Error(`invalid ${modelReliability}`);
   if (profile.deployment !== undefined) assertDeploymentSettings(profile.deployment);
+}
+
+/** V12-2 checks of the optional post-closure admission limits; returns the offending field. */
+export function solverClosureGraceBudgetError(budget: Record<string, unknown>): string | undefined {
+  for (const [key, min, max] of [['solverClosureGraceCalls', 1, 20], ['solverClosureGraceMs', 1_000, 600_000]] as const) {
+    const v = budget[key];
+    if (v !== undefined && !(typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max)) return `budget.${key}`;
+  }
+  return undefined;
 }
 
 /** Node.js setTimeout safe upper bound (32-bit); larger values degrade to 1 ms. */

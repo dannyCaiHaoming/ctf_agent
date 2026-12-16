@@ -267,8 +267,7 @@ export class ModelReliabilityTracker {
   get enabled(): boolean { return this.config.maxProviderRetries !== null; }
 
   start(input: { admitNo: number; sessionID: string; role: string; provider?: unknown; model?: unknown; userMessageID?: unknown }, now: number): void {
-    const previous = this.active.get(input.sessionID);
-    if (previous) this.settle(previous, previous.completedSignal ? 'completed' : 'incomplete', 'none', now);
+    this.superseded(input.sessionID, now);
     const userMessageID = safeId(input.userMessageID);
     const record: Internal = {
       admitNo: input.admitNo, sessionID: input.sessionID, role: input.role,
@@ -281,6 +280,12 @@ export class ModelReliabilityTracker {
     this.records.push(record);
     if (this.finalized) { this.settle(record, 'incomplete', 'none', now); return; }
     this.active.set(input.sessionID, record);
+  }
+
+  /** The session asks for its next model call, so a still open earlier one has ended; also used when the host refuses that next call. */
+  superseded(sessionID: string, now: number): void {
+    const previous = this.active.get(sessionID);
+    if (previous) this.settle(previous, previous.completedSignal ? 'completed' : 'incomplete', 'none', now);
   }
 
   /** A tool call started in this session: the model turn already produced output, so a slow tool never counts as a model timeout. */

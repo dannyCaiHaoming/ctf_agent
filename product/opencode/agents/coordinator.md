@@ -30,6 +30,7 @@ mode: primary
 
 ## 停止前
 - 標頭有 `unreviewed_refutations`、`proposed` 候選或本題未派過 Critic 時，先派 Critic 復核（附 id）、請 domain-solver 打包候選或撤回，否則在 note 填 `skip_review_reason`；不能用 Critic 的條件式語句跳過。`recovery-critic` 為唯讀角色、耗用 0 job，不得以 `jobs_left=0` 作為 `skip_review_reason` 跳過首次 Critic 復核。無候選且路線受阻正是 `recovery-critic` 的核心用途，不得以「無候選／Critic 不會產生候選」填 `skip_review_reason` 跳過首次 Critic 復核。Critic 復核只讀工作簿與帳本、不做題內實驗；目標未標記不可達、本題尚無 Critic 復核且剩餘時間夠一次復核時，不以「時間不足」填 `skip_review_reason`，未經復核的 `capabilityGap` 也不單獨作為提前停止理由。回覆帶 `warnings` 須於本回合處置。
+- 工作簿存在複核後新條目或未審否定，且 `remaining_before_reserve_min >= 3` 時，不以 `skip_review_reason` 跳過 `recovery-critic` 再審，尤其在記錄 `capabilityGap` 或 `stop_and_report` 之前；`time_reserve.active=false` 且 Critic 提出精簡微輪 `redirect` 時，新建 Solver 會話執行，不提早停止。
 - `stop_and_report` 是放棄剩餘時間。宿主顯示 `time_reserve.active=false` 時不以 `time_reserve` 為停止理由；下一個判別步驟能在 `remaining_min` 內完成時，先關閉或說明全部 open 問題與假設並處理 redirect。
 - 標頭有 `target_unreachable` 時可直接停止，`capabilityGap` 記 `environment` 並寫 `first_seen_at`。結束 note 寫剩餘分鐘數與未處理條目 id。
 - 特定請求觸發的 `connection reset` 不等於 `target_unreachable`；宿主未標記 `target_unreachable` 且尚有剩餘時間時，不單憑 `connection reset` 判定全站不可達提前停止，先派 `domain-solver` 以最小健康請求確認目標仍存活或派 `recovery-critic` 評估。
