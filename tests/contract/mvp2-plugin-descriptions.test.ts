@@ -76,4 +76,16 @@ describe('MVP-2 #1 plugin tool description budget', () => {
     for (const [name, phrases] of Object.entries(required))
       for (const phrase of phrases) expect(description(name), `${name}: ${phrase}`).toContain(phrase);
   });
+
+  it('http.batch lists exactly its own item fields, the shared timeout and independent failures', () => {
+    const text = description('http.batch');
+    const batch = (hooks.tool as unknown as Record<string, { args: { requests: { element: { shape: Record<string, unknown> } } } }>)[managedToolId('http.batch')]!;
+    const listed = /Item fields: ([^.]+)\./.exec(text)?.[1]?.split(', ') ?? [];
+    expect([...listed].sort()).toEqual(Object.keys(batch.args.requests.element.shape).sort());
+    for (const phrase of ['Send 2-8 managed requests concurrently', 'timeout_ms is one shared budget (default 15000, max 60000)', 'failures do not cancel others']) expect(text).toContain(phrase);
+    // An item is not a full http.request: no own timeout, no body pacing, no inherited rules.
+    for (const phrase of ['body_pacing', 'http.request fields', 'per item', 'per-item']) expect(text).not.toContain(phrase);
+    expect(listed).not.toContain('timeout_ms');
+    expect(bytes('http.batch')).toBeLessThanOrEqual(294);
+  });
 });

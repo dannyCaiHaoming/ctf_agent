@@ -13,6 +13,7 @@ import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
 import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { EVAL_PRIMARY_EXPECTED_BUDGET } from './eval-profile-expectations.js';
 
 // V8 dispatch 2 (§2.3, §2.4 items 3-4). Synthetic data only; no model, no container, no network.
 
@@ -415,15 +416,10 @@ describe('V8-2 sanitizeCriticArtifactText', () => {
 
 describe('V8-3 eval-primary example profile', () => {
   const read = (name: string) => JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8'));
-  const BUDGET = {
-    wallClockMs: 1_800_000, maxObservableTokens: 3_000_000, maxSteps: 300, maxToolJobs: 64, solverClosureAfterTurnMs: 660_000, solverClosureGraceCalls: 4, solverClosureGraceMs: 180_000, solverClosureReserveMs: 300_000,
-    solverClosureNoCandidateReserveMs: 120_000, modelRequestTimeoutMs: 360_000, modelHeaderTimeoutMs: 90_000, modelStreamIdleTimeoutMs: 90_000, maxProviderRetries: 3,
-    maxChildReliabilityStops: 6, allowHttpBatch: true, allowHttpBodyPacing: false, allowCallbackRespond: true, allowCallbackHttpStatic: true, callbackMaxActivePerSession: 6, requireVerification: false
-  };
   it('carries the V8 budget, matches the schema budget keys and bounds, and loads', async () => {
     const raw = read('release-profile.eval-primary.example.json'), schema = read('release-profile.schema.json');
     expect(raw.profileId).toBe('eval-primary-local-docker');
-    expect(raw.budget).toEqual({ ...BUDGET, solverStagnationThreshold: 4 });
+    expect(raw.budget).toEqual(EVAL_PRIMARY_EXPECTED_BUDGET);
     expect(raw.budget).not.toHaveProperty('solverClosureAfterModelCalls');
     for (const key of schema.required) expect(raw).toHaveProperty(key);
     for (const key of Object.keys(raw)) expect(Object.keys(schema.properties)).toContain(key);
@@ -436,7 +432,7 @@ describe('V8-3 eval-primary example profile', () => {
       if (rule.type === 'integer') { expect(Number.isInteger(value), key).toBe(true); expect(value as number, key).toBeGreaterThanOrEqual(rule.minimum ?? 0); expect(value as number, key).toBeLessThanOrEqual(rule.maximum ?? Infinity); }
       else expect(typeof value, key).toBe(rule.type);
     }
-    expect((await loadReleaseProfile(join(REPO, 'config', 'release-profile.eval-primary.example.json'))).budget).toMatchObject(BUDGET);
+    expect((await loadReleaseProfile(join(REPO, 'config', 'release-profile.eval-primary.example.json'))).budget).toMatchObject(EVAL_PRIMARY_EXPECTED_BUDGET);
   });
   it('shares every other field with eval-baseline and is documented as a template, not an authorization', () => {
     const strip = ({ profileId: _p, budget: _b, ...rest }: Record<string, unknown>) => rest;

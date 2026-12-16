@@ -27,8 +27,9 @@ import {
   MAX_BODY_PACING_INTERVAL_MS, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_TIMEOUT_MS, MIN_BODY_PACING_CHUNK_BYTES, MIN_BODY_PACING_INTERVAL_MS
 } from '../../apps/launcher/src/http-tools.js';
 import { launch } from '../../apps/launcher/src/launch.js';
-import { ProgressLedger, progressDigest, summarizeToolArgs } from '../../apps/launcher/src/progress-ledger.js';
+import { ProgressLedger, progressDigest, summarizeToolArgs, validateProgressNote } from '../../apps/launcher/src/progress-ledger.js';
 import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { CLOSURE_CAP_EXPECTED, EVAL_PRIMARY_EXPECTED_BUDGET } from './eval-profile-expectations.js';
 
 // V12 contract tests: synthetic data, loopback listeners and role-document reads only; no model, no container, no external network.
 
@@ -368,6 +369,39 @@ describe('V12-1 admission: opt-in, deployment, concurrency, batch', () => {
     expect((await f.call('solver-X', 'http.batch', { requests: [plain, plain] })).results).toMatchObject([{ ok: true }, { ok: true }]);
   });
 
+  it('http.batch size: plugin schema, host bound and description agree on 2 to 8 items', async () => {
+    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: MANAGED_TOOLS });
+    const batch = (hooks.tool as unknown as Record<string, { description: string; args: Record<string, any> }>).ctf_http_batch!;
+    const items = (count: number) => Array.from({ length: count }, () => ({ url: 'http://127.0.0.1/' }));
+    expect([1, 2, 8, 9].map(count => batch.args.requests.safeParse(items(count)).success)).toEqual([false, true, true, false]);
+    const { batchMax } = (await hostFixture().call('root', 'progress.read')).httpBounds;
+    expect(batchMax).toBe(8);
+    expect(batch.description).toContain(`Send 2-${batchMax} managed requests concurrently`);
+    // The host judges the size on its own, whatever the plugin let through.
+    const target = await httpTarget(), f = hostFixture({ target: target.url });
+    const send = (count: number) => messageOf(f.call('solver-X', 'http.batch', { requests: items(count).map(() => ({ url: target.url })) }));
+    expect(await send(1)).not.toBe('allowed');
+    expect(await send(9)).not.toBe('allowed');
+    expect(target.requests()).toBe(0);
+    expect(await send(8)).toBe('allowed');
+    expect(target.requests()).toBe(8);
+  });
+
+  it('http.batch seats are a separate layer: a valid batch is refused while its challenge lacks free seats', async () => {
+    const release: Array<() => void> = [];
+    const target = await httpTarget((req, res) => { req.resume(); req.on('end', () => { if (req.url === '/hold') release.push(() => res.end('ok')); else res.end('ok'); }); });
+    const f = hostFixture({ target: target.url });
+    const batch = (session: string, count: number) => messageOf(f.call(session, 'http.batch', { requests: Array.from({ length: count }, () => ({ url: target.url })) }));
+    const held = f.call('solver-X', 'http.request', { url: `${target.url}/hold` });
+    await vi.waitFor(() => expect(release).toHaveLength(1));
+    expect(await batch('solver-X', 8)).toBe('denied: http limit');
+    expect(await batch('solver-X', 7)).toBe('allowed');
+    expect(await batch('solver-Y', 8)).toBe('allowed');
+    release[0]!();
+    await held;
+    expect(await batch('solver-X', 8)).toBe('allowed');
+  });
+
   it('the ledger summary keeps safe integers only', () => {
     const pacing = (body_pacing: unknown) => summarizeToolArgs('http.request', { url: 'http://127.0.0.1/', body: 'x', body_pacing }, [SECRET]).summary.bodyPacing;
     expect(pacing({ chunk_bytes: 4, interval_ms: 100 })).toEqual({ chunkBytes: 4, intervalMs: 100 });
@@ -425,27 +459,44 @@ describe('V12 budget fields: schema, profile loader, launcher and ControlService
     }
   });
 
-  const start = (p: { file: string; dir: string }) => launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4000 });
+  const start = (p: { file: string; dir: string }, deadline: { deadlineMs?: number } = { deadlineMs: 4000 }) => launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, ...deadline });
   it.each([['omitted', undefined], ['remote-competition', { mode: 'remote-competition', route: 'vpn' }]])('launch() refuses the pacing opt-in with deployment %s before starting the engine', async (_name, deployment) => {
     expect(await messageOf(start(profile({ allowHttpBodyPacing: true }, deployment)))).toMatch(/^blocked_configuration: budget\.allowHttpBodyPacing requires an explicit deployment\.mode local-docker/);
     expect(fakeBridge.start).not.toHaveBeenCalled();
   });
 
-  it('launch() forwards the three fields and the explicit mode to ControlService', async () => {
+  /** An engine whose root answers at once; returns the ControlService that launch() builds. */
+  const answeringEngine = () => {
     const done = [{ info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] }, { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 1, output: 1, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }];
     fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
       session: { create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}), get: async () => ({ data: { id: 'root' } }), children: async () => ({ data: [] }), messages: async () => ({ data: done }), status: async () => ({ data: { root: { type: 'idle' } } }), abort: async () => ({ data: true }) } } });
     let seen: ControlService | undefined;
     const original = ControlService.prototype.bindRoot;
     vi.spyOn(ControlService.prototype, 'bindRoot').mockImplementation(function (this: ControlService, id: string) { seen = this; return original.call(this, id); });
+    return () => seen!;
+  };
+
+  it('launch() forwards the three fields and the explicit mode to ControlService', async () => {
+    const seen = answeringEngine();
     await start(profile({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 }, { mode: 'local-docker' }));
-    expect((seen as any).options.budget).toMatchObject({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 });
-    expect((seen as any).httpBodyPacingEnabled()).toBe(true);
+    expect((seen() as any).options.budget).toMatchObject({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 });
+    expect((seen() as any).httpBodyPacingEnabled()).toBe(true);
   });
+
+  it.each([['shorter than wallClockMs', { deadlineMs: 4_000 }, 4_000], ['longer than wallClockMs', { deadlineMs: 45_000 }, 45_000], ['omitted, so wallClockMs applies', {}, 20_000]] as const)(
+    'launch() deadlineMs %s decides the run deadline', async (_name, deadline, expected) => {
+      const seen = answeringEngine(), p = profile({ wallClockMs: 20_000 }), before = Date.now();
+      await start(p, deadline);
+      const after = Date.now(), expiresAt = (seen() as any).options.expiresAt as number;
+      expect(expiresAt).toBeGreaterThanOrEqual(before + expected);
+      expect(expiresAt).toBeLessThanOrEqual(after + expected);
+      expect(JSON.parse(readFileSync(join(p.dir, 'runs', 'r1', 'state', 'run.json'), 'utf8')).deadlineMs).toBe(expected);
+    });
 
   it('eval-primary sets the closure limits and keeps pacing off; eval-baseline carries none of the fields; the README documents them', async () => {
     const path = (name: string) => join(REPO, 'config', `release-profile.${name}.example.json`);
-    expect((await loadReleaseProfile(path('eval-primary'))).budget).toMatchObject({ solverClosureAfterTurnMs: 660_000, solverClosureGraceCalls: 4, solverClosureGraceMs: 180_000, allowHttpBodyPacing: false });
+    expect((await loadReleaseProfile(path('eval-primary'))).budget).toMatchObject(CLOSURE_CAP_EXPECTED);
+    expect(EVAL_PRIMARY_EXPECTED_BUDGET).toMatchObject(CLOSURE_CAP_EXPECTED);
     const baseline = JSON.parse(readFileSync(path('eval-baseline'), 'utf8')).budget, readme = readFileSync(join(REPO, 'config', 'README.md'), 'utf8');
     for (const key of ['solverClosureGraceCalls', 'solverClosureGraceMs', 'allowHttpBodyPacing']) { expect(baseline).not.toHaveProperty(key); expect(readme).toContain(`budget.${key}`); }
   });
@@ -739,6 +790,75 @@ describe('V12-3 stop warning states the time left for a Critic re-review', () =>
   it('is absent below three minutes or without a configured reserve; skip_review_reason still silences the warning', async () => {
     for (const list of [await warnings(2), await warnings(20, {})]) { expect(list).toHaveLength(1); expect(list[0]).not.toMatch(HINT); expect(list[0]!.endsWith('or set skip_review_reason')).toBe(true); }
     expect(await warnings(20, undefined, { skip_review_reason: 'synthetic reason' })).toEqual([]);
+  });
+
+  describe('at the exact millisecond', () => {
+    const NOW = 1_800_000_000_000;
+    /** One step of the synthetic history: the Critic review, or a solver workbook entry in the named slot. */
+    type Step = 'review' | 'facts' | 'hypotheses' | 'questions';
+    /** Frozen clock: exactly `beforeReserveMs` are left before the reserve in force starts. */
+    async function frozen(beforeReserveMs: number, reserveMs: number, budget: Partial<RunBudget>, steps: readonly Step[], extra: Record<string, unknown> = {}) {
+      vi.spyOn(Date, 'now').mockReturnValue(NOW);
+      const f = hostFixture({ budget, ids: ['X'], expiresInMs: reserveMs + beforeReserveMs });
+      for (const step of steps) {
+        if (step === 'review') await f.call('critic', 'progress.note', { stage: 'recovery', route: 'continue', summary: 'synthetic review', challenge: 'X' });
+        else await f.call('solver-X', 'recon.note', { slot: step, text: `synthetic ${step} entry`, ...(step === 'hypotheses' ? { status: 'open' } : {}) });
+      }
+      const time = (await f.call('root', 'progress.read')).timeReserve?.X;
+      const reply = await f.call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X', ...extra });
+      return { warnings: (reply.warnings ?? []) as string[], time };
+    }
+    // The shorter reserve is the one in force while the challenge has no candidate.
+    const MODES = [['full', 300_000, { solverClosureReserveMs: 300_000 }], ['no_candidate', 120_000, { solverClosureReserveMs: 300_000, solverClosureNoCandidateReserveMs: 120_000 }]] as const;
+
+    it.each(MODES)('%s reserve: 180,000 ms before it state 3 minutes, 179,999 ms state nothing', async (mode, reserve, budget) => {
+      const at = await frozen(180_000, reserve, budget, ['review', 'facts']);
+      expect(at.time).toMatchObject({ mode, effectiveReserveMs: reserve });
+      expect(at.warnings).toHaveLength(1);
+      expect(HINT.exec(at.warnings[0]!)![1]).toBe('3');
+      const below = await frozen(179_999, reserve, budget, ['review', 'facts']);
+      expect(below.warnings).toHaveLength(1);
+      expect(below.warnings[0]).toContain('workbook entries after the latest Critic review');
+      expect(below.warnings[0]!.endsWith('or set skip_review_reason')).toBe(true);
+    });
+
+    it('open hypotheses and questions without new work after the review keep their own warnings and carry no time', async () => {
+      const open = ['hypotheses', 'questions', 'review'] as const;
+      const { warnings: list } = await frozen(600_000, RESERVE, { solverClosureReserveMs: RESERVE }, open);
+      expect(list).toHaveLength(2);
+      expect(list[0]).toMatch(/^X: open hypotheses \[\d+\] — .* or set skip_review_reason$/);
+      expect(list[1]).toMatch(/^X: open questions \[\d+\] — .* or set skip_review_reason$/);
+      expect(list.join()).not.toContain('remaining_before_reserve_min');
+      expect((await frozen(600_000, RESERVE, { solverClosureReserveMs: RESERVE }, open, { skip_review_reason: 'synthetic reason' })).warnings).toEqual([]);
+    });
+  });
+});
+
+describe('required_checks bounds: plugin schema and host validator', () => {
+  const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: MANAGED_TOOLS });
+  const schema = (hooks.tool as unknown as Record<string, { args: Record<string, any> }>).ctf_progress_note!.args.required_checks!;
+  const host = (required_checks: unknown) => validateProgressNote({ stage: 'recovery', route: 'redirect', summary: 'synthetic', required_checks }).required_checks;
+  const PAIR = '\u{1F9EA}';
+  const ERROR = 'progress required_checks must be at most 3 non-empty checks of at most 160 characters';
+
+  it.each<[string, string[], boolean, string[] | null]>([
+    ['160 characters', ['a'.repeat(160)], true, ['a'.repeat(160)]],
+    ['161 characters', ['a'.repeat(161)], false, null],
+    ['three checks', ['a', 'b', 'c'], true, ['a', 'b', 'c']],
+    ['four checks', ['a', 'b', 'c', 'd'], false, null],
+    ['an empty check', [''], false, null],
+    // The two layers differ on purpose: only the host trims.
+    ['only spaces', ['   '], true, null],
+    ['160 characters inside spaces', [` ${'a'.repeat(160)} `], false, ['a'.repeat(160)]],
+    // Length counts UTF-16 code units, so one astral character counts twice.
+    ['80 surrogate pairs', [PAIR.repeat(80)], true, [PAIR.repeat(80)]],
+    ['81 surrogate pairs', [PAIR.repeat(81)], false, null]
+  ])('%s', (_name, checks, pluginAccepts, hostKeeps) => {
+    const parsed = schema.safeParse(checks);
+    expect(parsed.success).toBe(pluginAccepts);
+    // Accepted text arrives whole: neither layer shortens a check.
+    if (pluginAccepts) expect(parsed.data).toEqual(checks);
+    if (hostKeeps) expect(host(checks)).toEqual(hostKeeps); else expect(() => host(checks)).toThrow(ERROR);
   });
 });
 

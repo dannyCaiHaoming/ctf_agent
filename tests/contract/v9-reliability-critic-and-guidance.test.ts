@@ -15,6 +15,7 @@ import {
   WEB_KNOWLEDGE_CANDIDATES_MAX_BYTES, WEB_REASON_CODES, WEB_REASON_REFS
 } from '../../apps/launcher/src/web-knowledge-guidance.js';
 import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
 
 // V9 contract tests: synthetic data only; no model, no container, loopback HTTP only.
 
@@ -74,12 +75,11 @@ function fixture({ workbook = true, store = true, ids = ['X', 'Y'] as readonly s
 
 describe('V9-1 eval-primary reliability envelope', () => {
   const read = (name: string) => JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8'));
-  const CHANGED = { solverClosureAfterTurnMs: 660_000, solverClosureGraceCalls: 4, solverClosureGraceMs: 180_000, modelRequestTimeoutMs: 360_000, modelHeaderTimeoutMs: 90_000, modelStreamIdleTimeoutMs: 90_000, maxProviderRetries: 3 };
+  const CHANGED = RELIABILITY_ENVELOPE_CHANGED;
 
   it('carries exactly the authorized values next to the unchanged budget, and loads', async () => {
     const name = 'release-profile.eval-primary.example.json';
-    expect(read(name).budget).toEqual({ ...CHANGED, wallClockMs: 1_800_000, maxObservableTokens: 3_000_000, maxSteps: 300, maxToolJobs: 64, solverStagnationThreshold: 4, solverClosureReserveMs: 300_000,
-      solverClosureNoCandidateReserveMs: 120_000, maxChildReliabilityStops: 6, allowHttpBatch: true, allowHttpBodyPacing: false, allowCallbackRespond: true, allowCallbackHttpStatic: true, callbackMaxActivePerSession: 6, requireVerification: false });
+    expect(read(name).budget).toEqual({ ...EVAL_PRIMARY_EXPECTED_BUDGET, ...CHANGED });
     expect((await loadReleaseProfile(join(REPO, 'config', name))).budget).toMatchObject(CHANGED);
     // The stage timeouts stay inside the request bound, and one request bound inside a solver turn.
     expect(CHANGED.modelHeaderTimeoutMs).toBeLessThan(CHANGED.modelRequestTimeoutMs);

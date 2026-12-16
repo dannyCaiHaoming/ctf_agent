@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
+import { EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS } from './eval-profile-expectations.js';
 
 // V11 contract tests: release-profile, role-document and OpenCode-config reads, plus one frozen clock driving the host control layer.
 // No model, no container, no target contact. Every assertion is about numbers, wording, permissions and host-computed admission.
@@ -13,12 +14,9 @@ const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MINUTE = 60_000;
 /** V11-1 raised the domain-solver turn wall clock from 8 to 12 minutes; V12-2 sets 11 and adds the post-closure admission limits. */
 const TURN_MS = 11 * MINUTE;
-const V12_CLOSURE_GRACE = { solverClosureGraceCalls: 4, solverClosureGraceMs: 3 * MINUTE };
 const PRIMARY = 'release-profile.eval-primary.example.json';
 const BASELINE = 'release-profile.eval-baseline.example.json';
 const load = (name: string) => loadReleaseProfile(join(REPO, 'config', name));
-/** V10 reliability limits of eval-primary; V11 changes none of them. */
-const V10_RELIABILITY = { modelRequestTimeoutMs: 6 * MINUTE, modelHeaderTimeoutMs: 90_000, modelStreamIdleTimeoutMs: 90_000, maxProviderRetries: 3, maxChildReliabilityStops: 6 };
 /** Byte ceilings of the role documents V11 edits. Lower them only; the documents are prompt resident. */
 const ROLE_DOC_MAX_BYTES = { 'recovery-critic.md': 7_680 };
 /** Execution tools a read-only reviewer must never gain. */
@@ -45,9 +43,7 @@ const readmeRow = () => readFileSync(join(REPO, 'config', 'README.md'), 'utf8').
 
 describe('V11-1: eval-primary turns enter soft closure after 11 minutes (V12-2) instead of 8', () => {
   it('loads with the 11-minute turn wall clock, the V10 reliability limits and every other budget value unchanged', async () => {
-    expect((await load(PRIMARY)).budget).toEqual({ wallClockMs: 30 * MINUTE, maxSteps: 300, maxToolJobs: 64, maxObservableTokens: 3_000_000, allowHttpBatch: true, allowHttpBodyPacing: false,
-      allowCallbackRespond: true, allowCallbackHttpStatic: true, callbackMaxActivePerSession: 6, solverStagnationThreshold: 4, solverClosureAfterTurnMs: TURN_MS,
-      solverClosureReserveMs: 5 * MINUTE, solverClosureNoCandidateReserveMs: 2 * MINUTE, ...V12_CLOSURE_GRACE, ...V10_RELIABILITY, requireVerification: false });
+    expect((await load(PRIMARY)).budget).toEqual({ ...EVAL_PRIMARY_EXPECTED_BUDGET, wallClockMs: 30 * MINUTE, solverClosureAfterTurnMs: TURN_MS, ...RELIABILITY_BOUNDS });
   });
 
   it('keeps two full turns and the closure reserve inside the 30-minute wall clock', async () => {
@@ -60,7 +56,7 @@ describe('V11-1: eval-primary turns enter soft closure after 11 minutes (V12-2) 
   it('leaves eval-baseline alone: it carries neither the turn wall clock nor the V10 reliability limits', async () => {
     const { budget } = await load(BASELINE);
     expect(budget).not.toHaveProperty('solverClosureAfterTurnMs');
-    for (const key of Object.keys(V10_RELIABILITY)) expect(budget).not.toHaveProperty(key);
+    for (const key of Object.keys(RELIABILITY_BOUNDS)) expect(budget).not.toHaveProperty(key);
   });
 
   it('documents the new turn wall clock in config/README.md', () => {

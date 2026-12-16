@@ -7,6 +7,7 @@ import {
   ENGINE_RETRY_GRACE_MIN_IDLE_MS, ENGINE_RETRY_GRACE_MS, ModelReliabilityTracker, NON_STREAM_PART_TYPES, parseModelEvent, type ModelReliabilityConfig
 } from '../../apps/launcher/src/model-reliability.js';
 import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS } from './eval-profile-expectations.js';
 
 // V10 contract tests: synthetic events and explicit clocks only; no model, no container, no network.
 
@@ -242,11 +243,11 @@ describe('V10-1B grace for the engine chunk timer', () => {
 });
 
 describe('V10-1C eval-primary bounds and V10-2 closure hand-back', () => {
-  const BOUNDS = { modelRequestTimeoutMs: 360_000, modelHeaderTimeoutMs: 90_000, modelStreamIdleTimeoutMs: 90_000, maxProviderRetries: 3, maxChildReliabilityStops: 6 };
+  const BOUNDS = RELIABILITY_BOUNDS;
   const profile = (name: string) => join(REPO, 'config', `release-profile.${name}.example.json`);
 
   it('loads with the authorized bounds, keeps the turn closure, and leaves eval-baseline without them', async () => {
-    expect((await loadReleaseProfile(profile('eval-primary'))).budget).toMatchObject({ ...BOUNDS, solverClosureAfterTurnMs: 660_000 });
+    expect((await loadReleaseProfile(profile('eval-primary'))).budget).toMatchObject({ ...BOUNDS, solverClosureAfterTurnMs: EVAL_PRIMARY_EXPECTED_BUDGET.solverClosureAfterTurnMs });
     const baseline = JSON.parse(readFileSync(profile('eval-baseline'), 'utf8')).budget;
     for (const key of Object.keys(BOUNDS)) expect(baseline).not.toHaveProperty(key);
     const line = readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n').find(l => l.startsWith('`eval-primary` '))!;

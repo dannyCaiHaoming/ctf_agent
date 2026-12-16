@@ -7,7 +7,7 @@ counts, booleans, and seq numbers (never message text, tool payloads, flags, or 
 Usage:
   python3 -B -I tests/manual/post-fix-verify.py snapshot --repo . [--out <manifest.json>]
   python3 -B -I tests/manual/post-fix-verify.py verify   --repo . --manifest <manifest.json>
-  python3 -B -I tests/manual/post-fix-verify.py check    <runDir>... [--manifest <manifest.json>] [--repo .] [--format md|json]
+  python3 -B -I tests/manual/post-fix-verify.py check    <runDir>... [--manifest <manifest.json>] [--repo .] [--format md|json] [--diagnostics]
   python3 -B -I tests/manual/post-fix-verify.py --self-test
 """
 
@@ -15,6 +15,7 @@ import argparse
 import collections
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -278,26 +279,74 @@ def revision_summary(run_state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def load_json_safe(path: Path) -> Any:
-    if not path.is_file():
+# The only files a report reads, relative to the run directory.
+RUN_FILES = {
+    "state": "state/run.json",
+    "completion": "evidence/completion-results.json",
+    "audit": "evidence/control-audit.json",
+    "progress": "progress.jsonl",
+}
+
+
+def read_run_file(run_dir: Path, rel: str) -> tuple[str, bytes | None]:
+    """Reads one file of an already resolved run directory once: `ok`, `missing`, `escaped` (a link out of the run) or `unreadable`."""
+    try:
+        real = (run_dir / rel).resolve(strict=True)
+        if not real.is_relative_to(run_dir):
+            return "escaped", None
+        if not real.is_file():
+            return "missing", None
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", None
+    except (OSError, RuntimeError):
+        return "unreadable", None
+    try:
+        return "ok", real.read_bytes()
+    except OSError:
+        return "unreadable", None
+
+
+class RunSnapshot:
+    """One read of the fixed structured files; the report and its diagnostics see the same bytes."""
+
+    def __init__(self, run_dir: Path) -> None:
+        self.status: dict[str, str] = {}
+        raw: dict[str, bytes | None] = {}
+        for key, rel in RUN_FILES.items():
+            self.status[key], raw[key] = read_run_file(run_dir, rel)
+        self.state, self.completion, self.audit = (parse_json(raw[key]) for key in ("state", "completion", "audit"))
+        # Invalid UTF-8 or JSON costs its own line only.
+        self.progress: list[Any] = []
+        self.progress_bad_lines = 0
+        for line in (raw["progress"] or b"").split(b"\n"):
+            if not line.strip():
+                continue
+            row = parse_json(line)
+            if row is None:
+                self.progress_bad_lines += 1
+            else:
+                self.progress.append(row)
+
+
+def parse_json(raw: bytes | None) -> Any:
+    if raw is None:
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(raw.decode("utf-8"))
     except Exception:
         return None
 
 
-def analyze_run(run_dir: Path) -> dict[str, Any]:
+def analyze_run(run_dir: Path, diagnostics: bool = False) -> dict[str, Any]:
     run_dir = run_dir.resolve()
     name = run_dir.name
-    comp = load_json_safe(run_dir / "evidence" / "completion-results.json")
-    run_state = load_json_safe(run_dir / "state" / "run.json")
-    audit = load_json_safe(run_dir / "evidence" / "control-audit.json")
-    prog_path = run_dir / "progress.jsonl"
+    snap = RunSnapshot(run_dir)
+    comp, run_state, audit = snap.completion, snap.state, snap.audit
+    has_progress = snap.status["progress"] in ("ok", "unreadable")
 
     solved: bool | None = None
     submissions = 0
-    if comp is not None:
+    if isinstance(comp, (list, dict)):
         items = comp if isinstance(comp, list) else comp.get("results", [comp])
         if isinstance(items, list):
             submissions = len(items)
@@ -405,39 +454,33 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
     tested_non_exec_first_seq: int | None = None
     superseded_ids: set[int] = set()
 
-    if prog_path.is_file():
-        with prog_path.open("r", encoding="utf-8") as f:
-            for line in f:
-                try:
-                    e = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(e, dict):
-                    continue
-                op = e.get("op") or ""
-                role = e.get("role") or ""
-                seq = e.get("seq")
-                facts = e.get("facts") if isinstance(e.get("facts"), dict) else {}
+    for e in snap.progress:
+        if not isinstance(e, dict):
+            continue
+        op = e.get("op") or ""
+        role = e.get("role") or ""
+        seq = e.get("seq")
+        facts = e.get("facts") if isinstance(e.get("facts"), dict) else {}
 
-                if op == "progress.note" and role == "recovery-critic":
-                    critic_notes += 1
-                elif op == "solver.closure":
-                    closures[closure_reason_key(facts)] += 1
-                elif op == "workbook.entry":
-                    eid = facts.get("id")
-                    sup = facts.get("supersedes") or facts.get("supersedes_id")
-                    if isinstance(sup, int):
-                        superseded_ids.add(sup)
-                    pt = facts.get("premises_tested")
-                    if isinstance(pt, int) and pt > 0 and isinstance(eid, int):
-                        tested_premise_entry_ids.add(eid)
-                    tne = facts.get("tested_non_exec")
-                    if isinstance(tne, int) and tne > 0:
-                        tested_non_exec_events += 1
-                        if isinstance(eid, int):
-                            tested_non_exec_entry_ids.add(eid)
-                        if tested_non_exec_first_seq is None and isinstance(seq, int):
-                            tested_non_exec_first_seq = seq
+        if op == "progress.note" and role == "recovery-critic":
+            critic_notes += 1
+        elif op == "solver.closure":
+            closures[closure_reason_key(facts)] += 1
+        elif op == "workbook.entry":
+            eid = facts.get("id")
+            sup = facts.get("supersedes") or facts.get("supersedes_id")
+            if isinstance(sup, int):
+                superseded_ids.add(sup)
+            pt = facts.get("premises_tested")
+            if isinstance(pt, int) and pt > 0 and isinstance(eid, int):
+                tested_premise_entry_ids.add(eid)
+            tne = facts.get("tested_non_exec")
+            if isinstance(tne, int) and tne > 0:
+                tested_non_exec_events += 1
+                if isinstance(eid, int):
+                    tested_non_exec_entry_ids.add(eid)
+                if tested_non_exec_first_seq is None and isinstance(seq, int):
+                    tested_non_exec_first_seq = seq
 
     total_closures = sum(closures.values())
     unreviewed_closure_anomaly = (solved is not True) and total_closures > 0 and critic_notes == 0
@@ -446,7 +489,7 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
     return {
         "run": name,
         "hasAudit": audit is not None,
-        "hasProgress": prog_path.is_file(),
+        "hasProgress": has_progress,
         "solved": solved,
         "submissions": submissions,
         "status": closed_key(state.get("status"), ALLOWED_RUN_STATUSES),
@@ -493,6 +536,7 @@ def analyze_run(run_dir: Path) -> dict[str, Any]:
             "rpcErrorCount": len(rpc_error_seqs),
             "firstRpcErrorSeq": rpc_error_seqs[0] if rpc_error_seqs else None,
         },
+        **({"diagnostics": diagnose_run(snap)} if diagnostics else {}),
     }
 
 
@@ -552,7 +596,1745 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"| {r['run']} | {solved_s} | {status_s} | {usage_cell(r['usage'])} | {commit_cell(r['revision'])} | {critic_s} | {cl_s} | {disp_s} | {r['skillDelivery']['refsDeliveredEvents']} | {tne_s} | {t['reconNoteDenied']} | {t['httpBatchOk']}/{t['httpBatchDenied']} | {t['callbackCreateOk']}/{t['callbackCreateDenied']} | {denials_s} |"
         )
+    for position, r in enumerate(report["runs"], 1):
+        if "diagnostics" in r:
+            lines += ["", *render_diagnostics(position, r["diagnostics"])[:-1]]
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- V13 `check --diagnostics`
+#
+# One closed builder per section. Only fixed keys, closed enums, booleans, counts, milliseconds, ratios and sequence numbers leave it:
+# raw ids, refs, paths, reasons and argument text are used as in-memory join keys and then dropped.
+# Conventions: an unknown value is None, never 0; a zero is reported only when its source stream lost nothing; a problem that touches a
+# section makes it `partial`; a section without its source is `unavailable`.
+
+DIAGNOSTICS_VERSION = 1
+MAX_SAFE_INTEGER = 2**53 - 1
+RUN_ROLES = ("coordinator", "intake", "recon", "reference", "strategy", "domain-solver", "engineer", "verifier", "recovery-critic")
+LIFECYCLE_ROLES = ("domain-solver", "recovery-critic", "recon", "engineer", "verifier", "other")
+NOTE_ROLE = "recovery-critic"
+CLOSURE_ROLE = "domain-solver"
+MODEL_OUTCOMES = frozenset({"completed", "request_timeout", "stream_stalled", "provider_error", "cancelled", "deadline_exceeded",
+                            "budget_exceeded", "local_error", "incomplete"})
+# Run-level reliability stops (model-reliability.ts) and the call outcome that locks each of them.
+PROVIDER_STOP_OUTCOMES = {"provider_error": "provider_error", "model_request_timeout": "request_timeout", "model_stream_stalled": "stream_stalled"}
+CHILD_TIMEOUT_OUTCOMES = frozenset({"request_timeout", "stream_stalled"})
+CHILD_TIMEOUT_REASONS = frozenset({"child_model_request_timeout", "child_model_stream_stalled"})
+INTERRUPTIONS = ("provider_path", "global_deadline", "child_timeout_observed", "none", "unknown")
+EXPOSURE_KEYS = ("solverExecution", "criticReview", "solverClosure", "closureCap", "providerRetry", "childIsolation")
+EXPOSURE_CLASSES = {"valid": "valid", "not_exposed": "notExposed", "unknown": "unknown", "interrupted": "interrupted"}
+SECTIONS = ("timing", "lifecycle", "tools", "termination")
+PROBLEM_CODES = frozenset({
+    # sources and identity
+    "state_missing", "audit_missing", "progress_missing", "completion_missing", "source_invalid", "source_escaped", "empty_stream",
+    "run_id_missing", "run_id_mismatch", "audit_unbound",
+    # streams
+    "malformed_event", "out_of_order", "time_reversed", "duplicate_event", "conflicting_event", "seq_gap", "tail_missing", "unpaired_event",
+    "stream_conflict", "invalid_number",
+    # model calls and the observation window
+    "duplicate_admission", "unsettled_call", "duplicate_settlement", "settled_without_admission", "pair_mismatch", "interval_inverted",
+    "duration_mismatch", "unknown_outcome", "interval_out_of_window", "tool_duration_missing", "window_truncated", "window_unverified",
+    "launcher_close_missing", "launcher_close_conflict",
+    # executions
+    "malformed_execution", "duplicate_execution", "dispatch_unmatched", "dispatch_without_execution", "binding_conflict", "binding_unconfirmed",
+    "session_scope_ambiguous", "execution_end_unknown", "unknown_execution_ref", "unattributed_note", "duplicate_isolation",
+    "isolation_ref_missing", "isolation_unattributed", "cap_facts_invalid",
+    # tools and termination
+    "duplicate_registration", "settled_without_registration", "settle_status_conflict", "unlinked_denial", "job_result_conflict",
+    "stop_reason_conflict", "terminal_role_unresolved", "unconfirmed_retry", "diagnostics_failed",
+})
+
+
+def safe_int(value: Any, minimum: int = 0) -> int | None:
+    """A JSON integer in [minimum, 2^53-1]; bool, float, negative and out-of-range values are None."""
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= MAX_SAFE_INTEGER:
+        return None
+    return value
+
+
+def safe_ms(value: Any) -> int | float | None:
+    """A finite, non-negative number of milliseconds; integral floats become integers, fractions are kept."""
+    if isinstance(value, float):
+        if not math.isfinite(value) or not 0 <= value <= MAX_SAFE_INTEGER:
+            return None
+        return int(value) if value.is_integer() else value
+    return safe_int(value)
+
+
+def tidy(value: int | float | None) -> int | float | None:
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+def text_key(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def obj(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def canonical_row(value: Any) -> str | None:
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=True)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+class SectionQuality:
+    """Closed problem codes with a count and the first affected seq; the only place a section's completeness is decided."""
+
+    def __init__(self) -> None:
+        self.problems: dict[str, dict[str, int | None]] = {}
+
+    def note(self, code: str, seq: int | None = None, count: int = 1) -> None:
+        if code not in PROBLEM_CODES:
+            raise ValueError("problem code outside the closed set")
+        entry = self.problems.setdefault(code, {"count": 0, "firstSeq": None})
+        entry["count"] = (entry["count"] or 0) + count
+        if seq is not None and (entry["firstSeq"] is None or seq < entry["firstSeq"]):
+            entry["firstSeq"] = seq
+
+    def absorb(self, problems: list[tuple[str, int | None, int]]) -> None:
+        for code, seq, count in problems:
+            self.note(code, seq, count)
+
+    def shape(self, available: bool) -> dict[str, Any]:
+        return {"status": "unavailable" if not available else "partial" if self.problems else "complete",
+                "problems": dict(sorted(self.problems.items()))}
+
+
+class Stream:
+    """One seq-ordered event stream. `lossy`: at least one event is missing or contested, so a zero count proves nothing."""
+
+    def __init__(self, available: bool) -> None:
+        self.available = available
+        self.events: list[dict[str, Any]] = []
+        self.problems: list[tuple[str, int | None, int]] = []
+        self.lossy = not available
+        self.clock_ok = True
+
+    def problem(self, code: str, seq: int | None = None, count: int = 1, lossy: bool = False) -> None:
+        self.problems.append((code, seq, count))
+        self.lossy = self.lossy or lossy
+
+    def last_seq(self) -> int | None:
+        return self.events[-1]["seq"] if self.events else None
+
+
+def normalize_stream(rows: list[Any], well_formed: Any) -> Stream:
+    """Reports raw order, duplicates, conflicts, gaps and clock reversals, then keeps each uncontested event once, ordered by seq.
+
+    `well_formed(row)` returns the normalized event or None. Streams start at seq 1 (control-service.ts `record`).
+    """
+    stream = Stream(True)
+    by_seq: dict[int, list[tuple[str | None, dict[str, Any]]]] = {}
+    seen: set[int] = set()
+    previous: int | None = None
+    for row in rows:
+        seq = safe_int(row.get("seq"), 1) if isinstance(row, dict) else None
+        event = well_formed(row) if seq is not None else None
+        if seq is not None:
+            seen.add(seq)
+        if event is None:
+            stream.problem("malformed_event", seq, lossy=True)
+            continue
+        if previous is not None and seq < previous:
+            stream.problem("out_of_order", seq)
+        previous = seq
+        by_seq.setdefault(seq, []).append((canonical_row(row), event))
+    if not seen and not stream.problems:
+        stream.problem("empty_stream", lossy=True)
+    expected = 1
+    for seq in sorted(seen):
+        if seq > expected:
+            stream.problem("seq_gap", expected, seq - expected, lossy=True)
+        expected = seq + 1
+    last_t: int | float | None = None
+    for seq in sorted(by_seq):
+        variants = by_seq[seq]
+        first = variants[0][0]
+        if len(variants) > 1:
+            if first is not None and all(text == first for text, _ in variants):
+                stream.problem("duplicate_event", seq, len(variants) - 1)
+            else:
+                stream.problem("conflicting_event", seq, lossy=True)
+                continue
+        event = variants[0][1]
+        if last_t is not None and event["t"] < last_t:
+            stream.problem("time_reversed", seq)
+            stream.clock_ok = False
+        last_t = event["t"]
+        stream.events.append(event)
+    return stream
+
+
+def audit_event(row: dict[str, Any]) -> dict[str, Any] | None:
+    t, op, session, allow = safe_ms(row.get("t")), text_key(row.get("op")), row.get("sessionID"), row.get("allow")
+    if t is None or op is None or not isinstance(session, str) or not isinstance(allow, bool):
+        return None
+    return {"seq": row["seq"], "t": t, "op": op, "session": session, "allow": allow, "role": text_key(row.get("role")),
+            "reason": row.get("reason"), "detail": obj(row.get("detail"))}
+
+
+def progress_event(row: dict[str, Any]) -> dict[str, Any] | None:
+    t, op, session, status = safe_ms(row.get("elapsedMs")), text_key(row.get("op")), row.get("sessionId"), text_key(row.get("status"))
+    if t is None or op is None or not isinstance(session, str) or status is None:
+        return None
+    return {"seq": row["seq"], "t": t, "op": op, "session": session, "status": status, "role": text_key(row.get("role")),
+            "detail": obj(row.get("facts"))}
+
+
+class RunIndex:
+    """One event index per run, built once from the snapshot and shared by every section."""
+
+    def __init__(self, snap: RunSnapshot) -> None:
+        self.snap = snap
+        self.identity: list[tuple[str, int | None, int]] = []
+        self.state_problems: list[tuple[str, int | None, int]] = []
+        self.state = snap.state if isinstance(snap.state, dict) else None
+        if self.state is None:
+            self.state_problems.append((source_problem(snap.status["state"], "state_missing"), None, 1))
+        self.run_id = text_key((self.state or {}).get("runId"))
+        if self.run_id is None:
+            self.identity.append(("run_id_missing", None, 1))
+        self.progress = self._progress_stream()
+        self.audit = self._audit_stream()
+        self._bind_streams()
+        timeline = (self.state or {}).get("timeline")
+        self.timeline = [item for item in timeline if isinstance(item, dict)] if isinstance(timeline, list) else []
+        self.budget = obj((self.state or {}).get("budget"))
+        self.by_op: dict[str, list[dict[str, Any]]] = {}
+        self.by_session: dict[str, list[dict[str, Any]]] = {}
+        for event in self.audit.events:
+            self.by_op.setdefault(event["op"], []).append(event)
+            self.by_session.setdefault(event["session"], []).append(event)
+        self.call_problems: list[tuple[str, int | None, int]] = []
+        self.calls = self._pair_model_calls()
+        self.stop = next(iter(self.ops("stop_marked")), None)
+
+    def ops(self, op: str, allow: bool | None = True) -> list[dict[str, Any]]:
+        return [e for e in self.by_op.get(op, []) if allow is None or e["allow"] is allow]
+
+    def _progress_stream(self) -> Stream:
+        snap = self.snap
+        if snap.status["progress"] != "ok":
+            stream = Stream(False)
+            stream.problem(source_problem(snap.status["progress"], "progress_missing"))
+            return stream
+        # `root.continuation` is written by the launcher on its own clock and repeats the last audit seq (launch.ts): not a service event.
+        rows = [row for row in snap.progress if not (isinstance(row, dict) and row.get("op") == "root.continuation")]
+        ids = {row["runId"] for row in rows if isinstance(row, dict) and text_key(row.get("runId"))}
+        reference = self.run_id if self.run_id is not None else next(iter(ids)) if len(ids) == 1 else None
+        if self.run_id is None:
+            self.run_id = reference
+        foreign: list[int | None] = []
+        missing: list[int | None] = []
+        kept: list[Any] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                kept.append(row)
+                continue
+            run = text_key(row.get("runId"))
+            if run is None:
+                missing.append(safe_int(row.get("seq"), 1))
+            elif run != reference:
+                foreign.append(safe_int(row.get("seq"), 1))
+                continue
+            kept.append(row)
+        stream = normalize_stream(kept, progress_event)
+        if snap.progress_bad_lines:
+            stream.problem("malformed_event", None, snap.progress_bad_lines, lossy=True)
+        for seq in foreign:
+            stream.problem("run_id_mismatch", seq, lossy=True)
+        for seq in missing:
+            stream.problem("run_id_missing", seq)
+        return stream
+
+    def _audit_stream(self) -> Stream:
+        if not isinstance(self.snap.audit, list):
+            stream = Stream(False)
+            stream.problem(source_problem(self.snap.status["audit"], "audit_missing"))
+            return stream
+        return normalize_stream(self.snap.audit, audit_event)
+
+    def _bind_streams(self) -> None:
+        """The audit carries no run id: it is bound through the same seq, op, session, role, clock and admission in progress.jsonl.
+
+        A contested event is dropped from both streams; an event only one stream has is reported against the sections that join them.
+        """
+        self.join_problems: list[tuple[str, int | None, int]] = []
+        audit, progress = self.audit, self.progress
+        if not audit.available:
+            return
+        if not progress.available:
+            self.identity.append(("audit_unbound", None, 1))
+            return
+        left = {e["seq"]: e for e in audit.events}
+        right = {e["seq"]: e for e in progress.events}
+        contested = {seq for seq in left.keys() & right.keys() if any(left[seq][k] != right[seq][k] for k in ("op", "session", "role", "t"))
+                     or left[seq]["allow"] is (right[seq]["status"] in ("denied", "unknown"))}
+        if not (left.keys() & right.keys()) - contested:
+            self.identity.append(("audit_unbound", None, 1))
+        if contested:
+            for stream in (audit, progress):
+                stream.problem("stream_conflict", min(contested), len(contested), lossy=True)
+                stream.events = [e for e in stream.events if e["seq"] not in contested]
+        only = left.keys() ^ right.keys()
+        if only:
+            self.join_problems.append(("unpaired_event", min(only), len(only)))
+        ends = max(left, default=0), max(right, default=0)
+        for stream, own, other in ((audit, *ends), (progress, *reversed(ends))):
+            if own < other:
+                stream.problem("tail_missing", own + 1, other - own, lossy=True)
+
+    def _pair_model_calls(self) -> dict[int, dict[str, Any]]:
+        """admitNo -> one admission with its unique settlement (same session and role), or the admission alone with `settled` None."""
+        note = lambda code, seq: self.call_problems.append((code, seq, 1))
+        admissions: dict[int, list[dict[str, Any]]] = {}
+        settlements: dict[int, list[dict[str, Any]]] = {}
+        for op, groups in (("model.call", admissions), ("model.settled", settlements)):
+            for event in self.ops(op):
+                number = safe_int(event["detail"].get("admitNo"), 1)
+                if number is None:
+                    note("invalid_number", event["seq"])
+                else:
+                    groups.setdefault(number, []).append(event)
+        calls: dict[int, dict[str, Any]] = {}
+        for number, events in admissions.items():
+            start = events[0]
+            call = {"no": number, "start": start, "settled": None, "durationMs": None, "outcome": None, "unique": len(events) == 1}
+            calls[number] = call
+            if len(events) > 1:
+                note("duplicate_admission", events[1]["seq"])
+                continue
+            ends = settlements.get(number, [])
+            if not ends:
+                note("unsettled_call", start["seq"])
+                continue
+            if len(ends) > 1:
+                note("duplicate_settlement", ends[1]["seq"])
+                continue
+            end = ends[0]
+            if end["session"] != start["session"] or end["role"] != start["role"]:
+                note("pair_mismatch", end["seq"])
+                continue
+            if end["seq"] < start["seq"] or end["t"] < start["t"]:
+                note("interval_inverted", end["seq"])
+                continue
+            duration, outcome = safe_ms(end["detail"].get("durationMs")), end["detail"].get("outcome")
+            if duration is None:
+                note("invalid_number", end["seq"])
+            elif abs((end["t"] - start["t"]) - duration) > 1:
+                note("duration_mismatch", end["seq"])
+            if not isinstance(outcome, str) or outcome not in MODEL_OUTCOMES:
+                note("unknown_outcome", end["seq"])
+                outcome = None
+            call.update(settled=end, durationMs=duration, outcome=outcome)
+        for number, events in settlements.items():
+            if number not in admissions:
+                note("settled_without_admission", events[0]["seq"])
+        return calls
+
+
+def source_problem(status: str, missing_code: str) -> str:
+    return {"missing": missing_code, "escaped": "source_escaped"}.get(status, "source_invalid")
+
+
+def known(count: int, lossy: bool) -> int | None:
+    """A zero from a stream that lost events is unknown, never 0."""
+    return None if lossy and count == 0 else count
+
+
+def tally(values: list[bool | None]) -> int | None:
+    """Number of True facts; 0 only when every fact is known."""
+    hits = sum(1 for v in values if v is True)
+    return None if hits == 0 and any(v is None for v in values) else hits
+
+
+def merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for start, end in sorted(intervals):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def covered(merged: list[tuple[float, float]]) -> int | float:
+    return sum(end - start for start, end in merged)
+
+
+def overlap(left: list[tuple[float, float]], right: list[tuple[float, float]]) -> int | float:
+    total, i, j = 0, 0, 0
+    while i < len(left) and j < len(right):
+        total += max(0, min(left[i][1], right[j][1]) - max(left[i][0], right[j][0]))
+        if left[i][1] <= right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
+def exclusive_quantile(sorted_values: list[int | float], numerator: int, denominator: int) -> int | float | None:
+    """Linear interpolation at the exclusive rank (n+1)*p; None when that rank falls outside 1..n."""
+    rank, remainder = divmod((len(sorted_values) + 1) * numerator, denominator)
+    if rank < 1 or rank > len(sorted_values) or (rank == len(sorted_values) and remainder):
+        return None
+    low = sorted_values[rank - 1]
+    return tidy(low if not remainder else low + (sorted_values[rank] - low) * remainder / denominator)
+
+
+def window_truncated(index: RunIndex) -> bool | None:
+    """False only for a fully recorded end: terminal state, matching stop_marked, the stop sequence in both streams and opencode_closed.
+
+    A deadline or provider stop recorded to its end is a complete window. None: a source needed to judge it is absent.
+    """
+    if index.state is None or not index.audit.available or not index.progress.available:
+        return None
+    reason = closed_key(index.state.get("stopReason"), ALLOWED_STOP_REASONS)
+    stop = index.stop
+    ended = stop is not None and any(e["seq"] > stop["seq"] for e in index.ops("stop_enumerated"))
+    recorded = ended and any(e["op"] == "stop_enumerated" for e in index.progress.events) and index.progress.last_seq() == index.audit.last_seq()
+    closed = any(item.get("event") == "opencode_closed" for item in index.timeline)
+    return not (closed_key(index.state.get("status"), ALLOWED_RUN_STATUSES) not in (None, "other") and reason not in (None, "other")
+                and recorded and stop["detail"].get("reason") == index.state.get("stopReason") and closed)
+
+
+def diagnose_timing(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
+    q.absorb(index.identity + index.state_problems + index.audit.problems + index.progress.problems + index.join_problems + index.call_problems)
+    audit, progress = index.audit, index.progress
+    window = progress.events[-1]["t"] if progress.events else None
+    truncated = window_truncated(index)
+    if truncated is not False:
+        q.note("window_truncated" if truncated else "window_unverified")
+    closes = [item for item in index.timeline if item.get("event") == "opencode_closed"]
+    closed_ms = safe_ms(closes[0].get("t")) if len(closes) == 1 else None
+    if index.state is not None and closed_ms is None:
+        q.note("launcher_close_missing" if not closes else "launcher_close_conflict" if len(closes) > 1 else "invalid_number")
+
+    calls = list(index.calls.values())
+    paired = [c for c in calls if c["settled"] is not None]
+    durations = [c["durationMs"] for c in paired]
+    durations_known = all(d is not None for d in durations) and bool(paired or not calls and not audit.lossy)
+    completed = sorted(c["durationMs"] for c in paired if c["outcome"] == "completed" and c["durationMs"] is not None)
+    completed_known = durations_known and all(c["outcome"] is not None for c in paired)
+
+    spans = [(c["start"]["t"], c["settled"]["t"]) for c in paired]
+    union = None if len(paired) != len(calls) or audit.lossy or not audit.clock_ok else covered(merge_intervals(spans))
+    tools: list[tuple[float, float]] | None = [] if not progress.lossy and progress.clock_ok else None
+    in_window = window is not None
+    if window is not None:
+        late = [c["settled"]["seq"] for c in paired if c["settled"]["t"] > window]
+        if late:
+            q.note("interval_out_of_window", min(late), len(late))
+            in_window = False
+    for event in progress.events:
+        if event["op"] != "tool.settled":
+            continue
+        raw = event["detail"].get("durationMs")
+        duration = safe_ms(raw)
+        if duration is None:
+            q.note("tool_duration_missing" if raw is None else "invalid_number", event["seq"])
+            tools = None
+        elif duration > event["t"]:
+            q.note("interval_out_of_window", event["seq"])
+            tools = None
+        elif tools is not None:
+            tools.append((event["t"] - duration, event["t"]))
+    tool_only = None
+    if tools is not None and union is not None:
+        merged = merge_intervals(tools)
+        tool_only = covered(merged) - overlap(merged, merge_intervals(spans))
+    exact = in_window and union is not None
+    return {
+        "serviceWindowMs": window,
+        "launcherClosedMs": closed_ms,
+        "windowTruncated": truncated,
+        "admitted": known(len(calls), audit.lossy),
+        "paired": known(len(paired), audit.lossy),
+        "sumDurationMs": tidy(sum(durations)) if durations_known else None,
+        "unionMs": tidy(union),
+        "coverageRatio": union / window if exact and window and truncated is False else None,
+        "toolOnlyMs": tidy(tool_only),
+        "residualMs": tidy(window - union - tool_only) if exact and tool_only is not None else None,
+        "completedCount": known(len(completed), audit.lossy) if completed_known else None,
+        "completedP50Ms": exclusive_quantile(completed, 1, 2) if completed_known else None,
+        "completedP90ExclusiveMs": exclusive_quantile(completed, 9, 10) if completed_known else None,
+        "completedMaxMs": completed[-1] if completed_known and completed else None,
+        "allMaxMs": max(durations) if durations_known and durations else None,
+    }
+
+
+# Host events that end one execution. `sync.result` and a last settled model call are deliberately absent: neither proves an end.
+EXECUTION_END_OPS = ("task.completion", "sync.settled", "task.start.failed", "task.cancel", "solver.closure.cap")
+
+
+def lifecycle_role(value: Any) -> str:
+    return value if isinstance(value, str) and value in LIFECYCLE_ROLES else "other"
+
+
+def collect_executions(index: RunIndex, q: SectionQuality) -> tuple[list[dict[str, Any]], bool]:
+    """Main index of the lifecycle section: one entry per `task.execution`, with its dispatch, child session and end."""
+    lossy = index.audit.lossy
+    executions: list[dict[str, Any]] = []
+    refs: set[str] = set()
+    for event in index.ops("task.execution"):
+        d = event["detail"]
+        ref, call = text_key(d.get("ref")), text_key(d.get("callID"))
+        if ref is None or call is None or d.get("parent") != event["session"]:
+            q.note("malformed_execution", event["seq"])
+            lossy = True
+            continue
+        run = text_key(d.get("run"))
+        if run is None:
+            q.note("run_id_missing", event["seq"])
+        elif index.run_id is not None and run != index.run_id:
+            q.note("run_id_mismatch", event["seq"])
+            lossy = True
+            continue
+        if ref in refs:
+            q.note("duplicate_execution", event["seq"])
+            continue
+        refs.add(ref)
+        executions.append({"ref": ref, "call": call, "parent": event["session"], "seq": event["seq"], "t": event["t"], "role": lifecycle_role(d.get("role")),
+                           "mode": d.get("mode") if d.get("mode") in ("sync", "background") else None, "resumed": text_key(d.get("childID")),
+                           "dispatch": None, "child": None, "bound": None, "end": None, "endKind": None})
+
+    registers: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for event in index.ops("dispatch.register"):
+        registers.setdefault((event["session"], str(event["detail"].get("callID"))), []).append(event)
+    resumes: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for event in index.ops("dispatch.resume"):
+        resumes.setdefault((event["session"], str(event["detail"].get("taskId")), lifecycle_role(event["detail"].get("role"))), []).append(event)
+    resumed: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    used: set[int] = set()
+    for e in executions:
+        if e["resumed"]:
+            resumed.setdefault((e["parent"], e["resumed"], e["role"]), []).append(e)
+            continue
+        found = registers.get((e["parent"], e["call"]), [])
+        if len(found) == 1 and found[0]["seq"] < e["seq"] and lifecycle_role(found[0]["detail"].get("role")) == e["role"]:
+            e["dispatch"] = found[0]
+            used.add(found[0]["seq"])
+    # A resume has no callID: it is matched only when resumes and executions of that session alternate one to one.
+    for key, group in resumed.items():
+        found = resumes.get(key, [])
+        if len(found) == len(group) and all(r["seq"] < e["seq"] and (i + 1 == len(found) or e["seq"] < found[i + 1]["seq"])
+                                            for i, (r, e) in enumerate(zip(found, group))):
+            for r, e in zip(found, group):
+                e["dispatch"] = r
+                used.add(r["seq"])
+    for e in executions:
+        if e["dispatch"] is None:
+            q.note("dispatch_unmatched", e["seq"])
+    for event in index.ops("dispatch.register") + index.ops("dispatch.resume"):
+        if event["seq"] not in used:
+            q.note("dispatch_without_execution", event["seq"])
+
+    binds = [b for b in index.ops("bind") if b["detail"].get("via") == "dispatch"]
+    by_call: dict[tuple[Any, Any], set[str]] = {}
+    bind_of: dict[str, dict[str, Any]] = {}
+    for b in binds:
+        by_call.setdefault((text_key(b["detail"].get("sdkParentID")), text_key(b["detail"].get("callID"))), set()).add(b["session"])
+        bind_of.setdefault(b["session"], b)
+    for c in index.ops("task.correlate"):
+        child = text_key(c["detail"].get("childSessionID"))
+        if child and c["detail"].get("childBoundToCaller") is True:
+            by_call.setdefault((c["session"], text_key(c["detail"].get("callID"))), set()).add(child)
+    ends: dict[str, dict[str, Any]] = {}
+    for op in EXECUTION_END_OPS:
+        for event in index.ops(op):
+            ref = event["detail"].get("execution" if op == "solver.closure.cap" else "ref")
+            if isinstance(ref, str) and (ref not in ends or event["seq"] < ends[ref]["seq"]):
+                ends[ref] = event
+    for e in executions:
+        if e["resumed"]:
+            bind = bind_of.get(e["resumed"])
+            if bind and bind["seq"] < e["seq"] and bind["detail"].get("sdkParentID") == e["parent"] and lifecycle_role(bind["detail"].get("role")) == e["role"]:
+                e["child"], e["bound"] = e["resumed"], True
+            else:
+                q.note("binding_unconfirmed", e["seq"])
+        else:
+            found_children = by_call.get((e["parent"], e["call"]), set())
+            bind = bind_of.get(next(iter(found_children))) if len(found_children) == 1 else None
+            if len(found_children) > 1 or bind and lifecycle_role(bind["detail"].get("role")) != e["role"]:
+                q.note("binding_conflict", e["seq"])
+            elif found_children:
+                e["child"], e["bound"] = next(iter(found_children)), True
+            elif not lossy:
+                e["bound"] = False
+        end = ends.get(e["ref"])
+        if end is not None and text_key(end["detail"].get("childID")) and e["child"] and end["detail"]["childID"] != e["child"]:
+            q.note("binding_conflict", e["seq"])
+            e["child"], e["bound"] = None, None
+        if end is not None and (index.stop is None or end["seq"] < index.stop["seq"]):
+            e["end"] = end
+            state = end["detail"].get("state")
+            e["endKind"] = {"solver.closure.cap": "closure_cap", "task.start.failed": "start_failed", "task.cancel": "task_stopped"}.get(end["op"]) \
+                or (state if state in ("completed", "failed", "cancelled") else None)
+        elif index.stop is not None:
+            e["end"], e["endKind"] = index.stop, "global_stop"
+        if e["endKind"] is None:
+            q.note("execution_end_unknown", e["seq"])
+    return executions, lossy
+
+
+def scope_executions(index: RunIndex, executions: list[dict[str, Any]], q: SectionQuality) -> None:
+    """Splits the events of a session among the executions that reused it; `events` stays None when the ranges are not provably disjoint."""
+    by_child: dict[str, list[dict[str, Any]]] = {}
+    for e in executions:
+        e["events"] = None
+        if e["child"]:
+            by_child.setdefault(e["child"], []).append(e)
+    for child, group in by_child.items():
+        group.sort(key=lambda e: e["seq"])
+        if any(a["end"] is None or a["end"]["seq"] > b["seq"] or not b["resumed"] for a, b in zip(group, group[1:])):
+            q.note("session_scope_ambiguous", group[1]["seq"], len(group))
+            continue
+        for e in group:
+            e["events"] = []
+        position = -1
+        for event in index.by_session.get(child, []):
+            while position + 1 < len(group) and group[position + 1]["seq"] < event["seq"]:
+                position += 1
+            if position >= 0:
+                group[position]["events"].append(event)
+
+
+def attribute_isolations(index: RunIndex, executions: list[dict[str, Any]], lossy: bool, q: SectionQuality) -> list[dict[str, Any]]:
+    """Counts one isolation per child session and ties it to an execution by ref, or by the launcher's own record of the failed call."""
+    by_ref = {e["ref"]: e for e in executions}
+    for e in executions:
+        e["isolated"], e["isolationRefs"], e["isolatedByRef"] = (None if lossy else False), None, False
+    isolations: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    launcher: dict[str, list[dict[str, Any]]] = {}
+    for item in index.timeline:
+        detail = obj(item.get("detail"))
+        if item.get("event") == "child_reliability_isolated" and text_key(detail.get("sessionID")):
+            launcher.setdefault(detail["sessionID"], []).append(detail)
+    for event in index.ops("model.child_isolated"):
+        if event["session"] in seen:
+            q.note("duplicate_isolation", event["seq"])
+            continue
+        seen.add(event["session"])
+        isolations.append(event)
+        d, owner = event["detail"], None
+        session_executions = [e for e in executions if e["child"] == event["session"]]
+        if text_key(d.get("ref")):
+            owner = by_ref.get(d["ref"])
+            if owner is not None and owner["child"] not in (None, event["session"]):
+                owner = None
+            if owner is not None:
+                owner["isolationRefs"], owner["isolatedByRef"] = safe_int(d.get("refs")), True
+                if owner["endKind"] == "task_stopped":
+                    owner["endKind"] = "isolated"
+        else:
+            # Host default for a missing execution is refs=0: no statement about what the session published.
+            q.note("isolation_ref_missing", event["seq"])
+            records = launcher.get(event["session"], [])
+            numbers = {safe_int(r.get("admitNo"), 1) for r in records if f"child_{r.get('reason')}" == d.get("reason")}
+            call = index.calls.get(next(iter(numbers))) if len(numbers) == 1 and None not in numbers else None
+            if call is not None and call["unique"] and call["start"]["session"] == event["session"]:
+                owners = [e for e in session_executions if e["events"] is not None and any(x["seq"] == call["start"]["seq"] for x in e["events"])]
+                owner = owners[0] if len(owners) == 1 else None
+            stops = {s["detail"].get("executionRef") for s in index.by_session.get(event["session"], []) if s["op"] == "task.stop.result"} - {None}
+            if owner is not None and stops and stops != {owner["ref"]}:
+                owner = None
+        if owner is None:
+            q.note("isolation_unattributed", event["seq"])
+            for e in session_executions or [e for e in executions if e["child"] is None]:
+                e["isolated"] = None
+        else:
+            owner["isolated"] = True
+    return isolations
+
+
+def closure_phase(index: RunIndex, e: dict[str, Any], closure: dict[str, Any] | None, cap: dict[str, Any] | None, calls: list[dict[str, Any]] | None,
+                  lossy: bool, q: SectionQuality) -> str | None:
+    """How the turn and grace limits ended for one Solver execution; limits are admission checks, so an in-flight call can outlast them."""
+    if cap is not None:
+        d = cap["detail"]
+        pairs = [(safe_ms(d.get("closureCalls")), safe_ms(d.get("graceCalls"))), (safe_ms(d.get("closureElapsedMs")), safe_ms(d.get("graceMs")))]
+        by_calls, by_time = (v is not None and limit is not None and v >= limit for v, limit in pairs)
+        if not by_calls and not by_time:
+            q.note("cap_facts_invalid", cap["seq"])
+            return None
+        return "cap_both" if by_calls and by_time else "cap_calls" if by_calls else "cap_time"
+    if index.state is None or e["end"] is None or calls is None or (closure is None and lossy):
+        return None
+    limit = safe_ms(index.budget.get("solverClosureGraceMs" if closure else "solverClosureAfterTurnMs"))
+    if limit is None:
+        return "uncapped" if closure else "not_entered"
+    due = (closure or e)["t"] + limit
+    if e["end"]["t"] < due:
+        return "within_grace" if closure else "not_entered"
+    in_flight = any(c["start"]["t"] <= due and (c["settled"] is None or due < c["settled"]["t"]) for c in calls)
+    if lossy and not in_flight:
+        return None
+    return ("grace" if closure else "turn") + ("_elapsed_in_flight" if in_flight else "_elapsed_idle")
+
+
+def diagnose_lifecycle(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
+    q.absorb(index.identity + index.state_problems + index.audit.problems + index.call_problems)
+    if not index.audit.available:
+        return {"byRole": None, "isolationCount": None, "executions": None}
+    executions, lossy = collect_executions(index, q)
+    scope_executions(index, executions, q)
+    isolations = attribute_isolations(index, executions, lossy, q)
+    by_ref = {e["ref"]: e for e in executions}
+
+    def first_by_ref(op: str, key: str, accept: Any = lambda d: True) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for event in index.ops(op):
+            ref = text_key(event["detail"].get(key))
+            if not accept(event["detail"]):
+                continue
+            if ref is None or ref not in by_ref:
+                q.note("unknown_execution_ref", event["seq"])
+            else:
+                out.setdefault(ref, event)
+        return out
+
+    closures = first_by_ref("solver.closure", "execution")
+    caps = first_by_ref("solver.closure.cap", "execution")
+    stops = first_by_ref("task.stop.result", "executionRef", lambda d: d.get("state") == "stopped")
+    wakes = {**first_by_ref("solver.closure.cap.wake", "ref", lambda d: d.get("outcome") == "sent"),
+             **first_by_ref("model.child_isolated.wake", "ref", lambda d: d.get("outcome") == "sent")}
+    delivered = first_by_ref("task.delivered", "ref")
+    calls_by_seq = {c["start"]["seq"]: c for c in index.calls.values() if c["unique"]}
+    attributed_notes: set[int] = set()
+    fact = lambda hit: True if hit else None if lossy else False
+
+    rows: list[dict[str, Any]] = []
+    for e in executions:
+        events = e["events"]
+        calls = [calls_by_seq[x["seq"]] for x in events or [] if x["seq"] in calls_by_seq]
+        notes = [x for x in events or [] if x["op"] == "progress.note" and x["allow"]]
+        attributed_notes.update(x["seq"] for x in notes)
+        first = notes[0] if notes else None
+        before = [c for c in calls if first is not None and c["start"]["seq"] < first["seq"]]
+        count = lambda op: None if events is None else known(sum(1 for x in events if x["allow"] and x["op"] in op), lossy)
+        model_ms = lambda group: tidy(sum(c["durationMs"] for c in group)) if all(c["durationMs"] is not None for c in group) else None
+        notes_apply = e["role"] == NOTE_ROLE and events is not None
+        closure, cap = closures.get(e["ref"]), caps.get(e["ref"])
+        e["hasNote"] = fact(first) if events is not None else None
+        e["row"] = {
+            "dispatchSeq": e["dispatch"]["seq"] if e["dispatch"] else None,
+            "executionSeq": e["seq"],
+            "role": e["role"],
+            "dispatchKind": "resume" if e["resumed"] else "register",
+            "mode": e["mode"],
+            "bound": e["bound"],
+            "calls": None if events is None else known(len(calls), lossy),
+            "completedCalls": None if events is None else known(sum(1 for c in calls if c["outcome"] == "completed"), lossy),
+            "modelMs": model_ms(calls) if events is not None and (calls or not lossy) else None,
+            "observedMs": tidy(e["end"]["t"] - e["t"]) if e["endKind"] is not None and e["end"]["t"] >= e["t"] else None,
+            "endKind": e["endKind"],
+            # First-note facts describe the review hand-over, so they exist for the Recovery Critic only.
+            "firstNoteReached": e["hasNote"] if notes_apply else None,
+            "callsToFirstNote": len(before) if notes_apply and first is not None else None,
+            "modelMsToFirstNote": model_ms(before) if notes_apply and first is not None else None,
+            "msToFirstNote": tidy(first["t"] - e["t"]) if notes_apply and first is not None else None,
+            "closureEntered": fact(closure),
+            "closurePhase": closure_phase(index, e, closure, cap, None if events is None else calls, lossy, q) if e["role"] == CLOSURE_ROLE else None,
+            "capDenied": fact(cap),
+            "stopConfirmed": fact(e["ref"] in stops),
+            # Only a background execution stopped by the host with a known ref gets a wake; a sync one returns through its own call.
+            "wakeExpected": None if e["mode"] is None else e["mode"] == "background" and (cap is not None or e["isolatedByRef"]),
+            "wakeSent": fact(e["ref"] in wakes),
+            "deliveryObserved": fact(e["ref"] in delivered),
+            "isolated": e["isolated"],
+            "isolationRefCount": e["isolationRefs"],
+            "toolSettledCount": count(("tool.settled",)),
+            "workbookWriteCount": count(("workbook.entry",)),
+            "publicationCount": count(("artifact.published", "package.published")),
+        }
+        rows.append(e["row"])
+    note_events: dict[str, int] = {}
+    for event in index.ops("progress.note"):
+        if event["role"] == "coordinator":
+            continue
+        role = lifecycle_role(event["role"])
+        note_events[role] = note_events.get(role, 0) + 1
+        if event["seq"] not in attributed_notes:
+            q.note("unattributed_note", event["seq"])
+
+    by_role: dict[str, dict[str, int | None]] = {}
+    for role in LIFECYCLE_ROLES:
+        group = [e for e in executions if e["role"] == role]
+        column = lambda key: tally([e["row"][key] for e in group]) if group else known(0, lossy)
+        cut = [None if e["hasNote"] is None or e["endKind"] is None else e["hasNote"] is False and e["endKind"] == "global_stop" for e in group]
+        by_role[role] = {
+            "dispatched": known(len(group), lossy),
+            "resumed": known(sum(1 for e in group if e["resumed"]), lossy),
+            "bound": column("bound"),
+            "notesAccepted": known(note_events.get(role, 0), lossy),
+            "executionsWithNote": tally([e["hasNote"] for e in group]) if group else known(0, lossy),
+            # Not a fact about roles that never write notes.
+            "noNoteBeforeGlobalStop": (tally(cut) if group else known(0, lossy)) if role == NOTE_ROLE else None,
+            "closureEntered": column("closureEntered"),
+            "capDenied": column("capDenied"),
+            "stopConfirmed": column("stopConfirmed"),
+            "wakeSent": column("wakeSent"),
+            "deliveryObserved": column("deliveryObserved"),
+            "isolationCount": known(sum(1 for i in isolations if lifecycle_role(i["detail"].get("role")) == role), lossy),
+        }
+    rows.sort(key=lambda r: (r["dispatchSeq"] if r["dispatchSeq"] is not None else r["executionSeq"], r["executionSeq"]))
+    return {"byRole": by_role, "isolationCount": known(len(isolations), lossy), "executions": rows}
+
+
+# Exact audit reasons (without `denied: `) -> diagnostics cause. Separate from DENIAL_REASON_KEYS, whose keys and meaning stay unchanged.
+DENIAL_CAUSES = ("policy", "closure", "transport", "validation", "artifact_source", "other")
+DENIAL_CAUSE_REASONS: dict[str, tuple[str, ...]] = {
+    "policy": (
+        "budget denied", "tool not permitted", "dispatch", "agent mismatch", "read path", "workspace path", "scope", "address",
+        "job limit", "job limit; remainingJobs=0", "session job limit", "challenge job limit", "http rate", "http run total", "http limit",
+        "http batch disabled", "http body pacing disabled", "http body pacing not allowed in batch", "http body pacing concurrency",
+        "callback unconfigured", "callback prohibited", "callback http static disabled", "callback respond disabled",
+        "callback session active limit", "callback challenge active limit", "callback run active limit",
+        "callback session total limit", "callback challenge total limit", "callback run total limit",
+        "challenge outside run", "candidate entries are written by the Domain Solver only", "the Coordinator can only write questions entries",
+        "challenge is bound by the host; only the Coordinator names it", "workbook disabled for this run",
+    ),
+    "closure": (
+        "solver closure", "solver closure: grace budget exhausted",
+        "solver closure: exploration disabled — publish needed materials, update workbook, and hand back to Coordinator",
+        "recon closure: exploration disabled — publish needed materials and hand off", "recon closure: model-call budget exhausted",
+    ),
+    "transport": ("connection refused", "connection reset", "tls verification failed", "network"),
+    "validation": (
+        "argument", "argv", "body", "body_path", "body_pacing", "header", "method", "url", "operation", "http batch", "call id", "duplicate tool call",
+        "cursor", "stream", "job handle", "job not settled", "job arguments", "artifact arguments", "prepare arguments", "preparation",
+        "content", "content size", "encoding", "needle", "needles", "view arguments", "image size", "image type", "write target", "diff output size",
+        "progress stage", "progress route", "progress summary", "progress blocker", "progress repeatedRoute", "progress nextAction",
+        "progress capability gap", "progress challenge must be a non-empty challenge id of at most 128 characters",
+        "progress reviewed_ids must be at most 32 positive workbook entry ids",
+        "progress required_checks must be at most 3 non-empty checks of at most 160 characters", "invalid skip_review_reason",
+        "solver notes must be workbook entries with slot", "the Coordinator must name a challenge of this run",
+    ),
+    "artifact_source": ("artifact source",),
+}
+DENIAL_CAUSE_OF = {reason: cause for cause, reasons in DENIAL_CAUSE_REASONS.items() for reason in reasons}
+HTTP_TOOL_KEYS = frozenset({"http.request", "http.batch"})
+
+
+def denial_cause(tool: str, reason: Any) -> str:
+    """Whole-reason match only; `timeout` is a transport fact for the managed HTTP tools and unclassified elsewhere."""
+    if not isinstance(reason, str):
+        return "other"
+    bare = reason[len("denied: "):] if reason.startswith("denied: ") else reason
+    if bare == "timeout" and tool in HTTP_TOOL_KEYS:
+        return "transport"
+    return DENIAL_CAUSE_OF.get(bare, "other")
+
+
+def settle_class(detail: dict[str, Any]) -> str | None:
+    """progress-ledger.ts `statusFor` on the closed result: `exited` succeeds only with exitCode 0."""
+    result = detail.get("result")
+    if not isinstance(result, str) or not result:
+        return None
+    if result == "cleanup_unknown":
+        return "unknown"
+    code = detail.get("exitCode")
+    return "ok" if result == "completed" or (result == "exited" and isinstance(code, int) and not isinstance(code, bool) and code == 0) else "failed"
+
+
+def intact_ref(detail: dict[str, Any]) -> str | None:
+    """The registered artifact ref when it is provably whole: present, below the ledger's cut length and not redacted."""
+    ref = obj(detail.get("safeArgs")).get("ref")
+    return ref if isinstance(ref, str) and 0 < len(ref) < 300 and "<redacted" not in ref else None
+
+
+TOOL_COUNTS = ("beforeDenied", "executeDenied", "executeDeniedAfterRegistration", "distinctDeniedCalls", "registered", "settledOk", "settledFailed",
+               "cleanupUnknown", "unsettled")
+
+
+def diagnose_tools(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
+    q.absorb(index.identity + index.audit.problems + index.progress.problems + index.join_problems)
+    audit, progress = index.audit, index.progress
+    if not audit.available and not progress.available:
+        return {"totals": None, "byTool": None, "artifactSourceDenials": None}
+    rows: dict[str, dict[str, Any]] = {}
+
+    def row(tool: str) -> dict[str, Any]:
+        return rows.setdefault(tool, {**{key: 0 for key in TOOL_COUNTS}, "beforeCauses": {}, "executeCauses": {}, "calls": set(), "contested": False})
+
+    # Registrations and settlements: the audit when present, otherwise the ledger's copy of the same host facts.
+    source = audit if audit.available else progress
+    status_of = {e["seq"]: e["status"] for e in progress.events if e["op"] == "tool.settled"}
+    registered: dict[tuple[str, str], dict[str, Any]] = {}
+    settled: dict[tuple[str, str], dict[str, Any]] = {}
+    unknown: set[tuple[str, str]] = set()
+    jobs: dict[str, list[dict[str, Any]]] = {}
+    for event in source.events:
+        if event["op"] not in ("tool.registered", "tool.settled"):
+            continue
+        d, call = event["detail"], text_key(event["detail"].get("callID"))
+        if call is None:
+            q.note("malformed_event", event["seq"])
+            continue
+        key, tool = (event["session"], call), denial_tool_key(d.get("tool"))
+        if event["op"] == "tool.registered":
+            if key in registered:
+                q.note("duplicate_registration", event["seq"])
+                continue
+            registered[key] = event
+            row(tool)["registered"] += 1
+            continue
+        if key not in registered:
+            q.note("settled_without_registration", event["seq"])
+        elif denial_tool_key(registered[key]["detail"].get("tool")) != tool:
+            q.note("pair_mismatch", event["seq"])
+            continue
+        outcome, ledger = settle_class(d), status_of.get(event["seq"])
+        if outcome is None or ledger is not None and ledger != {"ok": "succeeded", "failed": "failed", "unknown": "unknown"}[outcome]:
+            q.note("settle_status_conflict", event["seq"])
+            row(tool)["contested"] = True
+            continue
+        if outcome == "unknown":
+            # A later confirmed settlement of the same call is the same call, not a second attempt.
+            if key not in unknown:
+                unknown.add(key)
+                row(tool)["cleanupUnknown"] += 1
+            continue
+        if key in settled:
+            q.note("duplicate_settlement", event["seq"])
+            continue
+        settled[key] = event
+        row(tool)["settledOk" if outcome == "ok" else "settledFailed"] += 1
+        if tool == "job.run" and text_key(d.get("job")):
+            jobs.setdefault(d["job"], []).append(event)
+    for key, event in registered.items():
+        if key not in settled:
+            row(denial_tool_key(event["detail"].get("tool")))["unsettled"] += 1
+
+    denied_calls: set[tuple[str, str]] = set()
+    refs: set[str] = set()
+    artifact = {"events": 0, "distinctRefs": 0, "unresolvedRefEvents": 0, "priorExitedJobMatches": 0}
+    for event in audit.events:
+        if event["op"] not in ("tool.before", "tool.execute") or event["allow"]:
+            continue
+        tool, call = denial_tool_key(event["detail"].get("tool")), text_key(event["detail"].get("callID"))
+        cause, target, phase = denial_cause(tool, event["reason"]), row(tool), "before" if event["op"] == "tool.before" else "execute"
+        target[phase + "Denied"] += 1
+        target[phase + "Causes"][cause] = target[phase + "Causes"].get(cause, 0) + 1
+        start = None
+        if call is None:
+            q.note("unlinked_denial", event["seq"])
+        else:
+            key = (event["session"], call)
+            target["calls"].add(key)
+            denied_calls.add(key)
+            start = registered.get(key)
+            if start is not None and (start["seq"] > event["seq"] or denial_tool_key(start["detail"].get("tool")) != tool):
+                start = None
+            if phase == "execute" and start is not None:
+                target["executeDeniedAfterRegistration"] += 1
+        if cause != "artifact_source" or tool != "artifact.read":
+            continue
+        artifact["events"] += 1
+        ref = intact_ref(start["detail"]) if start is not None else None
+        if ref is None:
+            artifact["unresolvedRefEvents"] += 1
+            continue
+        refs.add(ref)
+        # A historical association only: an exited job settled before this read was registered. It says nothing about read rights.
+        prior = [j for j in jobs.get(ref, []) if j["seq"] < start["seq"]]
+        if len(prior) > 1:
+            q.note("job_result_conflict", event["seq"])
+        elif prior and prior[0]["detail"].get("result") == "exited":
+            artifact["priorExitedJobMatches"] += 1
+    artifact["distinctRefs"] = len(refs)
+
+    denial_keys = ("beforeDenied", "executeDenied", "executeDeniedAfterRegistration", "distinctDeniedCalls")
+    lossy = lambda key: audit.lossy if key in denial_keys else source.lossy
+    by_tool: dict[str, dict[str, Any]] = {}
+    for tool in sorted(rows):
+        r = rows[tool]
+        r["distinctDeniedCalls"] = len(r["calls"])
+        by_tool[tool] = {key: None if r["contested"] and key in ("settledOk", "settledFailed", "unsettled") else known(r[key], lossy(key)) for key in TOOL_COUNTS}
+        for causes in ("beforeCauses", "executeCauses"):
+            by_tool[tool][causes] = {c: r[causes][c] for c in DENIAL_CAUSES if c in r[causes]}
+    totals = {key: None if any(t[key] is None for t in by_tool.values()) else known(sum(t[key] for t in by_tool.values()), lossy(key)) for key in TOOL_COUNTS}
+    totals["distinctDeniedCalls"] = known(len(denied_calls), audit.lossy)
+    return {"totals": totals, "byTool": by_tool, "artifactSourceDenials": {key: known(value, audit.lossy) for key, value in artifact.items()}}
+
+
+def authoritative_result(snap: RunSnapshot) -> str:
+    """Closed view of completion-results.json; the report's `solved` stays the only verdict and is never derived from this."""
+    comp = snap.completion
+    items = comp if isinstance(comp, list) else comp.get("results", [comp]) if isinstance(comp, dict) else None
+    if not isinstance(items, list):
+        return "unavailable"
+    rows = [obj(item) for item in items]
+    if any(r.get("solved") is True and r.get("state") == "confirmed" and r.get("businessOutcome") == "accepted" for r in rows):
+        return "confirmed_accepted"
+    if any(r.get("solved") is True for r in rows):
+        return "unconfirmed_claim"
+    if any(r.get("state") in ("intent", "sent", "unknown") for r in rows):
+        return "outcome_unknown"
+    return "not_accepted" if rows else "no_submission"
+
+
+def terminal_role(index: RunIndex, reason: str | None, isolated_calls: set[int], isolated_sessions: set[str]) -> str | None:
+    """The role the run ended in, only when one recorded call or the root lifecycle proves it; never the role that logged stop_marked."""
+    stop = index.stop
+    if stop is None or index.audit.lossy:
+        return None
+    settled = [c for c in index.calls.values() if c["settled"] is not None and c["settled"]["seq"] < stop["seq"]]
+    if reason in ("deadline", "deadline_exceeded"):
+        found = [c for c in settled if c["outcome"] == "deadline_exceeded" and c["settled"]["detail"].get("timeoutSource") == "overall_deadline"]
+    elif reason in PROVIDER_STOP_OUTCOMES:
+        # `output_length` settles as provider_error without ever stopping a run.
+        found = [c for c in settled if c["outcome"] == PROVIDER_STOP_OUTCOMES[reason] and c["settled"]["detail"].get("providerErrorClass") != "output_length"
+                 and c["no"] not in isolated_calls and c["start"]["session"] not in isolated_sessions]
+    elif reason == "completed":
+        root = text_key((index.state or {}).get("rootSessionId"))
+        bound = any(b["session"] == root and b["role"] == "coordinator" and b["detail"].get("via") == "root" for b in index.ops("bind"))
+        idle = any(item.get("event") == "root_idle" for item in index.timeline)
+        return "coordinator" if root and bound and idle and stop["session"] == root and stop["detail"].get("reason") == "completed" else None
+    else:
+        return None
+    role = found[0]["start"]["role"] if len(found) == 1 else None
+    return role if role in RUN_ROLES else None
+
+
+def diagnose_termination(index: RunIndex, lifecycle: dict[str, Any], q: SectionQuality) -> dict[str, Any]:
+    q.absorb(index.identity + index.state_problems + index.audit.problems + index.call_problems)
+    state, audit = index.state or {}, index.audit
+    result = authoritative_result(index.snap)
+    if result == "unavailable":
+        q.note(source_problem(index.snap.status["completion"], "completion_missing"))
+    status, reason = closed_key(state.get("status"), ALLOWED_RUN_STATUSES), stop_reason_key(state)
+    agreed = True
+    recorded = closed_key(state.get("stopReason"), ALLOWED_STOP_REASONS)
+    if recorded is not None and index.stop is not None and index.stop["detail"].get("reason") != state.get("stopReason"):
+        q.note("stop_reason_conflict", index.stop["seq"])
+        agreed = False
+
+    root = text_key(state.get("rootSessionId"))
+    isolations = {e["session"]: e for e in index.ops("model.child_isolated")}
+    launcher_isolated = [obj(item.get("detail")) for item in index.timeline if item.get("event") == "child_reliability_isolated"]
+    isolated_calls = {n for n in (safe_int(d.get("admitNo"), 1) for d in launcher_isolated) if n is not None}
+    child_timeouts = any(e["detail"].get("reason") in CHILD_TIMEOUT_REASONS for e in isolations.values()) or any(
+        c["outcome"] in CHILD_TIMEOUT_OUTCOMES and (c["start"]["session"] != root if root else c["start"]["role"] != "coordinator")
+        for c in index.calls.values())
+    role = terminal_role(index, reason, isolated_calls, set(isolations)) if agreed else None
+    if role is None and (reason in ("deadline", "deadline_exceeded", "completed") or reason in PROVIDER_STOP_OUTCOMES):
+        q.note("terminal_role_unresolved")
+
+    found: set[str] = set()
+    if reason in PROVIDER_STOP_OUTCOMES:
+        found.add("provider_path")
+    if reason in ("deadline", "deadline_exceeded"):
+        found.add("global_deadline")
+    if child_timeouts:
+        found.add("child_timeout_observed")
+    run_level_known = bool(found & {"provider_path", "global_deadline"}) or (reason == "completed" and status == "completed")
+    if not run_level_known or not agreed:
+        found.add("unknown")
+    elif not found:
+        found.add("none" if not audit.lossy else "unknown")
+
+    retries = index.ops("model.retry")
+    retried: set[int] = set()
+    for event in retries:
+        call = index.calls.get(safe_int(event["detail"].get("admitNo"), 1) or 0)
+        if call is not None and call["unique"] and call["start"]["session"] == event["session"] and call["start"]["seq"] < event["seq"]:
+            retried.add(call["no"])
+        else:
+            q.note("unconfirmed_retry", event["seq"])
+    calls_with_retry = None if retries and not retried else known(len(retried), audit.lossy)
+    usage = usage_summary(state.get("usageTotal"))
+
+    roles = lifecycle["byRole"] or {}
+    solver = roles.get(CLOSURE_ROLE, {})
+    cut_short = reason != "completed" or status != "completed"
+
+    def exposure(observed: int | None, interrupted: int | None = 0) -> str:
+        """valid: seen to its own end; interrupted: cut by the run stop, or absent from a run that ended early; not_exposed: a full run without it."""
+        if observed:
+            return "valid"
+        if interrupted or observed == 0 and cut_short and index.state is not None:
+            return "interrupted"
+        return "not_exposed" if observed == 0 and index.state is not None else "unknown"
+
+    def concluded(role: str) -> str:
+        """Executions of a role that ended on their own or wrote their note, against those the run stop cut off."""
+        rows = [e for e in lifecycle["executions"] or [] if e["role"] == role]
+        done = tally([True if e["firstNoteReached"] else None if e["endKind"] is None else e["endKind"] != "global_stop" for e in rows])
+        return exposure(done if rows else known(0, audit.lossy), len(rows) if done == 0 else 0)
+
+    exposures = dict(zip(EXPOSURE_KEYS, (
+        concluded(CLOSURE_ROLE),
+        concluded(NOTE_ROLE),
+        exposure(solver.get("closureEntered")),
+        exposure(solver.get("capDenied")),
+        exposure(known(len(retries), audit.lossy)),
+        exposure(lifecycle["isolationCount"]),
+    )))
+    return {
+        "runStatus": status,
+        "stopReason": reason,
+        "terminalRole": role,
+        "interruption": [value for value in INTERRUPTIONS if value in found],
+        "retryEvents": known(len(retries), audit.lossy),
+        "callsWithRetry": calls_with_retry,
+        "isolatedChildren": known(len(isolations), audit.lossy),
+        "usageAvailability": usage["availability"],
+        "lowerBound": usage["lowerBound"],
+        "authoritativeResult": result,
+        "exposure": exposures,
+        "exposureCounts": {name: sum(1 for v in exposures.values() if v == key) for key, name in EXPOSURE_CLASSES.items()},
+    }
+
+
+def diagnose_run(snap: RunSnapshot) -> dict[str, Any]:
+    """The `diagnostics` object of one run. It never changes another field of the report and never raises with run data in the message."""
+    qualities = {section: SectionQuality() for section in SECTIONS}
+    try:
+        index = RunIndex(snap)
+        lifecycle = diagnose_lifecycle(index, qualities["lifecycle"])
+        sections = {"timing": diagnose_timing(index, qualities["timing"]), "lifecycle": lifecycle, "tools": diagnose_tools(index, qualities["tools"]),
+                    "termination": diagnose_termination(index, lifecycle, qualities["termination"])}
+        either = index.audit.available or index.progress.available
+        available = {"timing": either, "lifecycle": index.audit.available, "tools": either,
+                     "termination": index.state is not None or index.audit.available}
+    except Exception:  # A shape nobody foresaw: reported by its fixed code only, the exception text may quote run data.
+        qualities = {section: SectionQuality() for section in SECTIONS}
+        for q in qualities.values():
+            q.note("diagnostics_failed")
+        sections, available = {section: None for section in SECTIONS}, {section: False for section in SECTIONS}
+    return {"version": DIAGNOSTICS_VERSION, "quality": {s: qualities[s].shape(available[s]) for s in SECTIONS}, **sections}
+
+
+def scalar_cell(value: Any) -> str:
+    """Fixed enums, booleans and numbers only; None is `n/a`."""
+    if value is None:
+        return "n/a"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return f"{value:.3f}".rstrip("0").rstrip(".")
+    return str(value)
+
+
+def counts_cell(counts: dict[str, int]) -> str:
+    return ", ".join(f"{key}={value}" for key, value in counts.items()) or "-"
+
+
+def table(headers: list[str], rows: list[list[Any]]) -> list[str]:
+    return ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |",
+            *("| " + " | ".join(scalar_cell(cell) for cell in row) + " |" for row in rows), ""]
+
+
+def render_diagnostics(position: int, diag: dict[str, Any]) -> list[str]:
+    """Markdown of one run, named by its position in the input; printed after the whole main table."""
+    lines = [f"### Diagnostics: run #{position}", ""]
+    lines += table(["Section", "Quality", "Problems (code=count, first seq)"], [
+        [s, diag["quality"][s]["status"], ", ".join(f"{code}={p['count']}" + (f" (seq {p['firstSeq']})" if p["firstSeq"] is not None else "")
+                                                    for code, p in diag["quality"][s]["problems"].items()) or "-"] for s in SECTIONS])
+    timing, lifecycle, tools, termination = (diag[s] for s in SECTIONS)
+    if timing is not None:
+        lines += table(["Timing", "Value"], [[key, f"{value:.2%}" if key == "coverageRatio" and value is not None else value] for key, value in timing.items()])
+    if lifecycle is not None and lifecycle["byRole"] is not None:
+        columns = list(lifecycle["byRole"][CLOSURE_ROLE])
+        lines += table(["Role", *columns], [[role, *counts.values()] for role, counts in lifecycle["byRole"].items()])
+        if lifecycle["executions"]:
+            columns = list(lifecycle["executions"][0])
+            lines += table(columns, [list(e.values()) for e in lifecycle["executions"]])
+    if tools is not None and tools["byTool"] is not None:
+        rows = [[name, *(r[key] for key in TOOL_COUNTS), counts_cell(r.get("beforeCauses", {})), counts_cell(r.get("executeCauses", {}))]
+                for name, r in [*tools["byTool"].items(), ("total", tools["totals"])]]
+        lines += table(["Tool", *TOOL_COUNTS, "beforeCauses", "executeCauses"], rows)
+        lines += table(["Artifact source denials", "Value"], [[k, v] for k, v in tools["artifactSourceDenials"].items()])
+    if termination is not None:
+        cells = {**termination, "interruption": ", ".join(termination["interruption"]), "exposure": counts_cell(termination["exposure"]),
+                 "exposureCounts": counts_cell(termination["exposureCounts"])}
+        lines += table(["Termination", "Value"], [[k, v] for k, v in cells.items()])
+    return lines
+
+
+class SyntheticRun:
+    """Writes one fictional run in the launcher's shape: each logged event goes to the audit and, projected as by progress-ledger.ts, to progress.jsonl."""
+
+    def __init__(self, root: Path, label: str, run_id: str = "synthetic-run") -> None:
+        self.dir, self.run_id, self.label = root / "runs" / f"diag-{label}", run_id, label
+        self.audit: list[Any] = []
+        self.progress: list[Any] = []
+        self.timeline: list[dict[str, Any]] = [{"t": 0, "event": "start"}]
+        self.state: dict[str, Any] = {"runId": run_id, "rootSessionId": "root", "budget": {"solverClosureAfterTurnMs": 660_000, "solverClosureGraceMs": 180_000},
+                                      "usageTotal": {"availability": "reported", "input_tokens": 5, "output_tokens": 5, "reasoning_tokens": 0, "lowerBound": True}}
+        self.completion: Any = []
+        self.started: dict[tuple[str, str], Any] = {}
+        self.log(0, "bind", "root", "coordinator", {"role": "coordinator", "via": "root"})
+
+    def log(self, t: Any, op: str, session: str, role: str | None, detail: dict[str, Any] | None = None, allow: bool = True, reason: str | None = None) -> int:
+        seq, d = len(self.audit) + 1, detail or {}
+        self.audit.append({"seq": seq, "t": t, "at": 1_000_000 + t, "sessionID": session, "op": op, "allow": allow, "detail": d,
+                           **({"reason": reason} if reason else {}), **({"role": role} if role else {})})
+        facts, key = dict(d), (session, str(d.get("callID")))
+        if op == "tool.registered":
+            self.started[key] = t
+        if op == "tool.settled" and key in self.started:
+            facts["durationMs"] = t - self.started[key]
+        settled_ok = d.get("result") == "completed" or d.get("result") == "exited" and d.get("exitCode") == 0
+        status = ("unknown" if d.get("result") == "cleanup_unknown" else "denied") if not allow else \
+            ("succeeded" if settled_ok else "failed") if op == "tool.settled" else "observed"
+        self.progress.append({"v": 1, "seq": seq, "elapsedMs": t, "runId": self.run_id, "sessionId": session, "op": op, "status": status, "facts": facts,
+                              **({"role": role} if role else {})})
+        return seq
+
+    def call(self, number: int, start: Any, end: Any, session: str = "root", role: str = "coordinator", outcome: str = "completed", **extra: Any) -> tuple[Any, ...]:
+        return number, start, end, session, role, outcome, extra
+
+    def calls(self, *calls: tuple[Any, ...]) -> None:
+        """Logs admissions and settlements of possibly overlapping calls in time order."""
+        edges = [(start, 1, number, c) for c in calls for number, start in [(c[0], c[1])]] + [(c[2], 0, c[0], c) for c in calls if c[2] is not None]
+        for t, admission, number, (_, start, _, session, role, outcome, extra) in sorted(edges, key=lambda e: e[:3]):
+            if admission:
+                self.log(t, "model.call", session, role, {"admitNo": number, "role": role})
+            else:
+                self.log(t, "model.settled", session, role, {"admitNo": number, "outcome": outcome, "timeoutSource": "none", "durationMs": t - start, **extra})
+
+    def tool(self, start: Any, end: Any, call: str, tool: str, session: str, role: str, result: str = "completed", **detail: Any) -> None:
+        self.log(start, "tool.registered", session, role, {"callID": call, "tool": tool, "safeArgs": detail.pop("safeArgs", {})})
+        self.log(end, "tool.settled", session, role, {"callID": call, "tool": tool, "result": result, **detail}, allow=result != "cleanup_unknown")
+
+    def dispatch(self, t: Any, role: str, child: str, mode: str = "background", resume: bool = False) -> str:
+        call, ref = f"dispatch-{child}-{t}", f"ref-{child}-{t}"
+        self.log(t, "dispatch.resume" if resume else "dispatch.register", "root", "coordinator", {"role": role, **({"taskId": child} if resume else {"callID": call})})
+        self.log(t, "task.execution", "root", "coordinator", {"mode": mode, "ref": ref, "run": self.run_id, "parent": "root", "callID": call, "role": role,
+                                                              **({"childID": child} if resume else {})})
+        if not resume:
+            self.log(t, "bind", child, role, {"role": role, "via": "dispatch", "sdkParentID": "root", "callID": call})
+        return ref
+
+    def finish(self, t: Any, reason: str = "completed", status: str = "completed", settle: tuple[tuple[int, Any, str, str], ...] = ()) -> None:
+        for number, start, session, role in settle:
+            self.log(t, "model.settled", session, role, {"admitNo": number, "outcome": "deadline_exceeded", "timeoutSource": "overall_deadline", "durationMs": t - start})
+        self.log(t, "stop_marked", "root", "coordinator", {"reason": reason})
+        self.log(t, "stop_enumerated", "root", "coordinator", {"sessions": ["root"]})
+        self.state.update(status=status, stopReason=reason)
+        self.timeline += ([{"t": t + 30, "event": "root_idle"}] if reason == "completed" else []) + [{"t": t + 37, "event": "opencode_closed"}]
+
+    def write(self) -> Path:
+        for sub in ("state", "evidence"):
+            (self.dir / sub).mkdir(parents=True, exist_ok=True)
+        (self.dir / "state" / "run.json").write_text(json.dumps({**self.state, "timeline": self.timeline}), encoding="utf-8")
+        (self.dir / "evidence" / "completion-results.json").write_text(json.dumps(self.completion), encoding="utf-8")
+        (self.dir / "evidence" / "control-audit.json").write_text(json.dumps(self.audit), encoding="utf-8")
+        (self.dir / "progress.jsonl").write_text("".join(json.dumps(row) + "\n" for row in self.progress), encoding="utf-8")
+        return self.dir
+
+    def diagnose(self) -> dict[str, Any]:
+        """Analyzes the run with diagnostics and checks that the rest of the report is untouched by the option."""
+        run_dir = self.write()
+        report = analyze_run(run_dir, True)
+        diag = report.pop("diagnostics")
+        assert report == analyze_run(run_dir), self.label
+        assert "diagnostics_failed" not in json.dumps(diag), diag
+        render_diagnostics(1, diag)
+        return diag
+
+
+def self_test_timing(root: Path) -> None:
+    def run(label: str, *calls: tuple[Any, ...], end: int = 120, tools: tuple[tuple[int, int], ...] = ()) -> SyntheticRun:
+        r = SyntheticRun(root, label)
+        r.calls(*[r.call(*c[:3], **(c[3] if len(c) > 3 else {})) for c in calls])
+        for i, (start, stop) in enumerate(tools):
+            r.tool(start, stop, f"t{i}", "http.request", "s", "domain-solver")
+        r.finish(end)
+        return r
+
+    # Two overlapping calls and one tool call: sum 140, union 100, tool only 10, residual 10 in a 120 ms window.
+    r = SyntheticRun(root, "timing")
+    for at, op, session, detail in (
+        (0, "model.call", "a", {"admitNo": 1}), (40, "model.call", "b", {"admitNo": 2}), (80, "model.settled", "a", {"admitNo": 1, "outcome": "completed", "durationMs": 80}),
+        (90, "tool.registered", "a", {"callID": "t", "tool": "http.request"}), (100, "model.settled", "b", {"admitNo": 2, "outcome": "completed", "durationMs": 60}),
+        (110, "tool.settled", "a", {"callID": "t", "tool": "http.request", "result": "completed"})):
+        r.log(at, op, session, "coordinator", detail)
+    r.finish(120)
+    d = r.diagnose()
+    t = d["timing"]
+    assert (t["sumDurationMs"], t["unionMs"], t["toolOnlyMs"], t["residualMs"]) == (140, 100, 10, 10), t
+    assert t["serviceWindowMs"] == 120 and t["launcherClosedMs"] == 157 and t["windowTruncated"] is False, t
+    assert t["coverageRatio"] == 100 / 120 and t["admitted"] == t["paired"] == t["completedCount"] == 2, t
+    assert (t["completedP50Ms"], t["completedP90ExclusiveMs"], t["completedMaxMs"], t["allMaxMs"]) == (70, None, 80, 80), t
+    assert all(d["quality"][s] == {"status": "complete", "problems": {}} for s in SECTIONS), d["quality"]
+
+    # The longest call failed: it is the overall maximum and no completed percentile. Outcomes may share one duration legitimately.
+    t = run("failed-longest", (1, 0, 10), (2, 10, 110, {"outcome": "request_timeout"})).diagnose()["timing"]
+    assert t["completedMaxMs"] == 10 and t["allMaxMs"] == 100 and t["completedCount"] == 1 and t["completedP50Ms"] == 10, t
+    t = run("same-duration", (1, 0, 50), (2, 50, 100, {"outcome": "request_timeout"})).diagnose()["timing"]
+    assert t["completedMaxMs"] == t["allMaxMs"] == 50, t
+
+    # Exclusive percentiles: rank (n+1)*p, interpolated, None outside the sample; one sample still has a median and a maximum.
+    assert exclusive_quantile(list(range(1, 9)), 9, 10) is None and exclusive_quantile(list(range(1, 10)), 9, 10) == 9
+    assert exclusive_quantile([7], 1, 2) == 7 and exclusive_quantile([7], 9, 10) is None
+    assert exclusive_quantile([], 1, 2) is None and exclusive_quantile([1, 2], 1, 2) == 1.5
+    assert abs((exclusive_quantile([i * 10 for i in range(1, 12)], 9, 10) or 0) - 108) < 1e-9
+    for n, p90 in ((8, None), (9, 9)):
+        at, calls = 0, []
+        for i in range(1, n + 1):
+            calls.append((i, at, at + i))
+            at += i
+        t = run(f"p90-{n}", *calls, end=at + 1).diagnose()["timing"]
+        assert t["completedP90ExclusiveMs"] == p90 and t["completedMaxMs"] == n and t["completedP50Ms"] == (n + 1) / 2, t
+    t = run("no-calls").diagnose()["timing"]
+    assert t["admitted"] == t["sumDurationMs"] == t["unionMs"] == t["completedCount"] == 0 and t["coverageRatio"] == 0, t
+    assert t["completedP50Ms"] is None and t["completedMaxMs"] is None and t["allMaxMs"] is None, t
+    t = run("zero-window", end=0).diagnose()["timing"]
+    assert t["serviceWindowMs"] == 0 and t["coverageRatio"] is None, t
+    r = run("fraction", (1, 0, 1), (2, 1, 2.5))
+    t = r.diagnose()["timing"]
+    assert t["sumDurationMs"] == 2.5 and t["completedP50Ms"] == 1.25, t
+
+    # A refused admission is no call; deadline and provider stops recorded to the end are complete windows.
+    for reason, status in (("deadline", "deadline_exceeded"), ("provider_error", "failed")):
+        r = SyntheticRun(root, f"window-{reason}")
+        r.calls(r.call(1, 0, 60))
+        r.log(60, "model.call", "root", "coordinator", {"error": "x"}, allow=False, reason="budget denied")
+        r.finish(120, reason, status)
+        t = r.diagnose()["timing"]
+        assert t["windowTruncated"] is False and t["coverageRatio"] == 0.5 and t["admitted"] == 1, t
+
+    base = [(1, 0, 80, {"session": "a"}), (2, 40, 100, {"session": "b"})]
+
+    def broken(label: str, change: Any, code: str, **expected: Any) -> None:
+        r = run(label, *base)
+        change(r)
+        d = r.diagnose()
+        assert code in d["quality"]["timing"]["problems"] and d["quality"]["timing"]["status"] == "partial", (label, d["quality"])
+        assert {key: d["timing"][key] for key in expected} == expected, (label, d["timing"])
+
+    def row(r: SyntheticRun, op: str, nth: int = 0) -> tuple[dict[str, Any], dict[str, Any]]:
+        i = [k for k, e in enumerate(r.audit) if e["op"] == op][nth]
+        return r.audit[i], r.progress[i]
+
+    def patch(op: str, nth: int = 0, detail: dict[str, Any] | None = None, **top: Any) -> Any:
+        def change(r: SyntheticRun) -> None:
+            a, p = row(r, op, nth)
+            a["detail"].update(detail or {})
+            p["facts"].update(detail or {})
+            a.update(top)
+            p.update({{"sessionID": "sessionId", "t": "elapsedMs"}.get(k, k): v for k, v in top.items()})
+        return change
+
+    broken("no-end", lambda r: (r.audit.__setitem__(slice(-2, None), []), r.progress.__setitem__(slice(-2, None), [])), "window_truncated",
+           windowTruncated=True, coverageRatio=None, unionMs=100)
+    broken("no-close", lambda r: r.timeline.pop(), "window_truncated", windowTruncated=True, coverageRatio=None, launcherClosedMs=None, serviceWindowMs=120)
+    broken("unsettled", lambda r: patch("model.settled", 1, {"admitNo": 9})(r), "unsettled_call", unionMs=None, coverageRatio=None, residualMs=None, paired=1, admitted=2,
+           sumDurationMs=80)
+    broken("readmitted", patch("model.call", 1, {"admitNo": 1}), "duplicate_admission", admitted=1, paired=0, unionMs=None, sumDurationMs=None)
+    broken("cross-session", patch("model.settled", 0, sessionID="other"), "pair_mismatch", paired=1, unionMs=None)
+    broken("cross-role", patch("model.settled", 0, role="engineer"), "pair_mismatch", paired=1, coverageRatio=None)
+    for label, bad in (("negative", -5), ("bool", True), ("nan", float("nan")), ("infinite", float("inf")), ("text", "80"), ("huge", 10**400)):
+        broken(f"duration-{label}", patch("model.settled", 0, {"durationMs": bad}), "invalid_number", sumDurationMs=None, completedP50Ms=None, allMaxMs=None, unionMs=100)
+    broken("duration-differs", patch("model.settled", 0, {"durationMs": 60}), "duration_mismatch", unionMs=100, sumDurationMs=120)
+    broken("outcome", patch("model.settled", 0, {"outcome": "SYNTH"}), "unknown_outcome", completedCount=None, allMaxMs=80)
+    for label, bad in (("bool", True), ("float", 1.5), ("zero", 0)):
+        broken(f"admit-{label}", patch("model.call", 0, {"admitNo": bad}), "invalid_number", admitted=1)
+    # Raw order, duplicates, gaps and conflicts are detected before sorting.
+    broken("swapped", lambda r: (r.audit.insert(1, r.audit.pop(2)), r.progress.insert(1, r.progress.pop(2))), "out_of_order", unionMs=100, sumDurationMs=140)
+    broken("repeated", lambda r: r.audit.append(dict(r.audit[-1])), "duplicate_event", admitted=2, sumDurationMs=140, coverageRatio=100 / 120)
+    broken("gap", lambda r: (r.audit.pop(1), r.progress.pop(1)), "seq_gap", coverageRatio=None, unionMs=None)
+    broken("conflict", lambda r: r.audit.append({**r.audit[1], "t": 3}), "conflicting_event", admitted=1, coverageRatio=None)
+    broken("clock-back", patch("stop_marked", t=1), "time_reversed", coverageRatio=None, unionMs=None, sumDurationMs=140)
+    broken("streams-differ", lambda r: r.progress[2].update(op="tool.before"), "stream_conflict", coverageRatio=None)
+    broken("audit-cut", lambda r: r.audit.pop(), "tail_missing", coverageRatio=None, serviceWindowMs=120)
+    broken("bad-seq", lambda r: r.progress[1].update(seq=True), "malformed_event", toolOnlyMs=None)
+    broken("other-run", lambda r: [p.update(runId="another") for p in r.progress], "run_id_mismatch", serviceWindowMs=None, coverageRatio=None, sumDurationMs=140)
+    broken("no-run-id", lambda r: r.state.pop("runId"), "run_id_missing", serviceWindowMs=120)
+    broken("close-twice", lambda r: r.timeline.append({"t": 999, "event": "opencode_closed"}), "launcher_close_conflict", launcherClosedMs=None)
+
+    r = run("tools", (1, 0, 10), tools=((20, 40), (30, 50)), end=60)
+    r.audit.sort(key=lambda e: e["t"]), r.progress.sort(key=lambda e: e["elapsedMs"])
+    for i, (a, p) in enumerate(zip(r.audit, r.progress), 1):
+        a["seq"] = p["seq"] = i
+    # The launcher's own root.continuation line repeats a seq on another clock and is no service event.
+    r.progress.insert(3, {**r.progress[2], "op": "root.continuation", "elapsedMs": 9_999})
+    d = r.diagnose()
+    assert d["timing"]["toolOnlyMs"] == 30 and d["timing"]["residualMs"] == 20 and d["quality"]["timing"]["status"] == "complete", d
+    for bad, code in ((None, "tool_duration_missing"), (-1, "invalid_number"), (1_000, "interval_out_of_window")):
+        settled = next(p for p in r.progress if p["op"] == "tool.settled")
+        settled["facts"]["durationMs"] = bad
+        d = r.diagnose()
+        assert code in d["quality"]["timing"]["problems"] and d["timing"]["toolOnlyMs"] is None and d["timing"]["residualMs"] is None, d
+        assert d["timing"]["unionMs"] == 10, d
+
+
+def self_test_lifecycle(root: Path) -> None:
+    def rows(d: dict[str, Any], role: str) -> list[dict[str, Any]]:
+        return [e for e in d["lifecycle"]["executions"] if e["role"] == role]
+
+    # Two reviews: one wrote its note, the second was in flight at the run deadline. A refused note is never an accepted one.
+    r = SyntheticRun(root, "critics")
+    one = r.dispatch(10, "recovery-critic", "c1")
+    r.calls(r.call(1, 20, 30, "c1", "recovery-critic"), r.call(2, 30, 45, "c1", "recovery-critic"))
+    r.log(45, "progress.note", "c1", "recovery-critic", {"route": "redirect"}, allow=False, reason="denied: progress stage")
+    r.log(46, "progress.note", "c1", "recovery-critic", {"route": "redirect"})
+    r.calls(r.call(3, 47, 50, "c1", "recovery-critic"))
+    r.log(55, "task.completion", "root", "coordinator", {"ref": one, "childID": "c1", "state": "completed"})
+    r.dispatch(60, "recovery-critic", "c2")
+    r.calls(r.call(4, 70, None, "c2", "recovery-critic"))
+    r.finish(100, "deadline", "deadline_exceeded", settle=((4, 70, "c2", "recovery-critic"),))
+    d = r.diagnose()
+    critic = d["lifecycle"]["byRole"]["recovery-critic"]
+    assert (critic["dispatched"], critic["notesAccepted"], critic["executionsWithNote"], critic["noNoteBeforeGlobalStop"]) == (2, 1, 1, 1), critic
+    first, second = rows(d, "recovery-critic")
+    assert (first["calls"], first["callsToFirstNote"], first["modelMsToFirstNote"], first["msToFirstNote"], first["endKind"]) == (3, 2, 25, 36, "completed"), first
+    assert (second["calls"], second["firstNoteReached"], second["callsToFirstNote"], second["endKind"]) == (1, False, None, "global_stop"), second
+    assert first["dispatchSeq"] < second["dispatchSeq"] and d["quality"]["lifecycle"]["status"] == "complete", d["quality"]
+    # A review that handed back without a note is no review cut off by the stop.
+    r = SyntheticRun(root, "critic-silent")
+    silent = r.dispatch(10, "recovery-critic", "c1")
+    r.calls(r.call(1, 20, 30, "c1", "recovery-critic"))
+    r.log(35, "task.completion", "root", "coordinator", {"ref": silent, "childID": "c1", "state": "completed"})
+    r.finish(100, "deadline", "deadline_exceeded")
+    critic = r.diagnose()["lifecycle"]["byRole"]["recovery-critic"]
+    assert (critic["dispatched"], critic["executionsWithNote"], critic["noNoteBeforeGlobalStop"]) == (1, 0, 0), critic
+    assert d["lifecycle"]["byRole"]["domain-solver"]["noNoteBeforeGlobalStop"] is None and d["termination"]["exposure"]["criticReview"] == "valid", d
+
+    # Four closures, two caps; both background children were stopped and woken. A sync cap expects no wake.
+    r = SyntheticRun(root, "closures")
+    t, number = 0, 0
+    for child, mode, end in (("s1", "background", "cap_calls"), ("s2", "background", "cap_time"), ("s3", "background", "completed"), ("s4", "sync", "late")):
+        ref = r.dispatch(t, "domain-solver", child, mode)
+        number += 1
+        r.calls(r.call(number, t + 10, t + 20, child, "domain-solver"))
+        r.log(t + 30, "solver.closure", child, "domain-solver", {"execution": ref, "trigger": "turn_wall_clock"})
+        if end.startswith("cap"):
+            calls, elapsed = (4, 500) if end == "cap_calls" else (1, 180_000)
+            r.log(t + 30 + elapsed, "solver.closure.cap", child, "domain-solver",
+                  {"execution": ref, "closureCalls": calls, "closureElapsedMs": elapsed, "graceCalls": 4, "graceMs": 180_000, "mode": mode, "refs": 0})
+            r.log(t + 30 + elapsed, "task.cancel", child, "domain-solver", {"ref": ref})
+            r.log(t + 30 + elapsed, "model.call", child, "domain-solver", {"error": "x"}, allow=False, reason="denied: solver closure: grace budget exhausted")
+            r.log(t + 31 + elapsed, "task.stop.result", child, "domain-solver", {"executionRef": ref, "state": "stopped"})
+            r.log(t + 32 + elapsed, "solver.closure.cap.wake", child, "domain-solver", {"ref": ref, "outcome": "sent"})
+            r.log(t + 40 + elapsed, "task.delivered", "root", "coordinator", {"ref": ref})
+            t += 41 + elapsed
+        elif end == "completed":
+            # A background completion may still be followed by a late settle of the same session.
+            r.log(t + 60, "task.completion", "root", "coordinator", {"ref": ref, "childID": child, "state": "completed"})
+            t += 61
+        else:
+            # The grace time passes while a call is in flight; no admission ever judged it, and a sync.result alone is no end.
+            number += 1
+            r.log(t + 40, "model.call", child, "domain-solver", {"admitNo": number})
+            r.log(t + 50, "sync.result", "root", "coordinator", {"childID": child, "callID": f"dispatch-{child}-{t}"})
+            stop_at = t + 30 + 180_001
+            r.log(stop_at, "model.settled", child, "domain-solver", {"admitNo": number, "outcome": "incomplete", "durationMs": stop_at - t - 40})
+            r.log(stop_at, "progress.read", child, "domain-solver")
+            t = stop_at
+    solo = r.dispatch(t, "domain-solver", "s5", "sync")
+    number += 1
+    r.calls(r.call(number, t + 1, t + 700_000, "s5", "domain-solver"))
+    r.log(t + 700_001, "sync.settled", "root", "coordinator", {"ref": solo, "childID": "s5", "state": "completed"})
+    r.finish(t + 700_010)
+    d = r.diagnose()
+    solver = d["lifecycle"]["byRole"]["domain-solver"]
+    assert (solver["dispatched"], solver["closureEntered"], solver["capDenied"], solver["stopConfirmed"], solver["wakeSent"], solver["deliveryObserved"]) == (5, 4, 2, 2, 2, 2), solver
+    assert [e["closurePhase"] for e in rows(d, "domain-solver")] == ["cap_calls", "cap_time", "within_grace", "grace_elapsed_in_flight", "turn_elapsed_in_flight"], d
+    assert [e["endKind"] for e in rows(d, "domain-solver")] == ["closure_cap", "closure_cap", "completed", "global_stop", "completed"], d
+    assert [e["wakeExpected"] for e in rows(d, "domain-solver")] == [True, True, False, False, False] and rows(d, "domain-solver")[3]["wakeSent"] is False, d
+    assert d["timing"]["admitted"] == 6 and solver["isolationCount"] == 0, d
+
+    # Completion failed, then the late settle, then the isolation without a ref: one isolation, tied by the launcher's record of the call.
+    def late_isolation(label: str, launcher: bool = True, reused: bool = False) -> dict[str, Any]:
+        r = SyntheticRun(root, label)
+        ref = r.dispatch(0, "domain-solver", "s", "background")
+        if reused:
+            r.calls(r.call(1, 1, 2, "s", "domain-solver"))
+            r.log(3, "task.completion", "root", "coordinator", {"ref": ref, "childID": "s", "state": "completed"})
+            ref = r.dispatch(4, "domain-solver", "s", "background", resume=True)
+        r.log(5, "model.call", "s", "domain-solver", {"admitNo": 7})
+        for i in range(39):
+            r.tool(10 + i, 10 + i, f"x{i}", "workspace.read", "s", "domain-solver")
+        r.log(60, "task.completion", "root", "coordinator", {"ref": ref, "childID": "s", "state": "failed"})
+        r.log(70, "model.settled", "s", "domain-solver", {"admitNo": 7, "outcome": "request_timeout", "timeoutSource": "request_timeout", "durationMs": 65})
+        if launcher:
+            r.timeline.append({"t": 75, "event": "child_reliability_isolated", "detail": {"sessionID": "s", "reason": "model_request_timeout", "admitNo": 7}})
+        r.log(71, "task.stop.result", "s", "domain-solver", {"executionRef": ref, "state": "stopped"})
+        r.log(72, "model.child_isolated", "s", "domain-solver", {"reason": "child_model_request_timeout", "role": "domain-solver", "ref": None, "mode": None, "refs": 0})
+        r.finish(100)
+        return r.diagnose()
+
+    d = late_isolation("isolated-late")
+    (e,) = rows(d, "domain-solver")
+    assert d["lifecycle"]["isolationCount"] == 1 and e["isolated"] is True and e["isolationRefCount"] is None and e["endKind"] == "failed", d
+    assert "isolation_ref_missing" in d["quality"]["lifecycle"]["problems"] and d["quality"]["lifecycle"]["status"] == "partial", d
+    # Settled tools without a publication stay exactly that: no content, success, extra wake or delivery is derived.
+    assert (e["toolSettledCount"], e["workbookWriteCount"], e["publicationCount"], e["wakeSent"], e["wakeExpected"], e["deliveryObserved"]) == (39, 0, 0, False, False, False), e
+    assert d["termination"]["interruption"] == ["child_timeout_observed"] and d["termination"]["terminalRole"] == "coordinator", d
+    d = late_isolation("isolated-unrecorded", launcher=False)
+    assert d["lifecycle"]["isolationCount"] == 1 and rows(d, "domain-solver")[0]["isolated"] is None, d
+    d = late_isolation("isolated-reused", reused=True)
+    early, late = rows(d, "domain-solver")
+    assert (early["dispatchKind"], early["isolated"], early["calls"], late["dispatchKind"], late["isolated"], late["calls"], late["bound"]) == ("register", False, 1, "resume", True, 1, True), d
+    assert d["lifecycle"]["byRole"]["domain-solver"] | {"dispatched": 2, "resumed": 1} == d["lifecycle"]["byRole"]["domain-solver"], d
+
+    # A reused session whose first execution has no recorded end cannot be split; a known ref ends the same child as isolated.
+    r = SyntheticRun(root, "ambiguous")
+    r.dispatch(0, "domain-solver", "s")
+    r.calls(r.call(1, 1, 2, "s", "domain-solver"))
+    r.dispatch(4, "domain-solver", "s", resume=True)
+    r.finish(10)
+    d = r.diagnose()
+    assert "session_scope_ambiguous" in d["quality"]["lifecycle"]["problems"] and all(e["calls"] is None for e in rows(d, "domain-solver")), d
+    assert d["lifecycle"]["byRole"]["domain-solver"]["executionsWithNote"] is None, d
+    r = SyntheticRun(root, "isolated-ref")
+    ref = r.dispatch(0, "domain-solver", "s")
+    r.log(5, "task.cancel", "s", "domain-solver", {"ref": ref})
+    r.log(6, "model.child_isolated", "s", "domain-solver", {"reason": "child_provider_error", "role": "domain-solver", "ref": ref, "refs": 2})
+    r.finish(10)
+    d = r.diagnose()
+    (e,) = rows(d, "domain-solver")
+    assert (e["endKind"], e["isolated"], e["isolationRefCount"], e["wakeExpected"], e["wakeSent"]) == ("isolated", True, 2, True, False), e
+    assert d["lifecycle"]["byRole"]["domain-solver"]["wakeSent"] == 0, d
+    assert d["quality"]["lifecycle"]["status"] == "complete" and d["termination"]["interruption"] == ["none"], d
+    # An execution of another run is refused, an unbound one has no session facts, and a dispatch without execution is reported.
+    r = SyntheticRun(root, "foreign-execution")
+    r.dispatch(0, "engineer", "e")
+    r.audit[2]["detail"]["run"] = "another"
+    r.log(1, "dispatch.register", "root", "coordinator", {"role": "verifier", "callID": "v"})
+    r.log(1, "task.execution", "root", "coordinator", {"mode": "sync", "ref": "v-ref", "run": r.run_id, "parent": "root", "callID": "v", "role": "verifier"})
+    r.finish(10)
+    d = r.diagnose()
+    assert {"run_id_mismatch", "dispatch_without_execution"} <= d["quality"]["lifecycle"]["problems"].keys(), d["quality"]
+    assert d["lifecycle"]["byRole"]["engineer"]["dispatched"] is None and rows(d, "verifier")[0]["calls"] is None, d
+
+
+def self_test_tools(root: Path) -> None:
+    # The same seq holds a closure refusal before execution in one run and a policy refusal at execution in the other.
+    first, second = SyntheticRun(root, "denied-before", "run-a"), SyntheticRun(root, "denied-execute", "run-b")
+    first.log(5, "tool.before", "s", "domain-solver", {"tool": "ctf_http_batch", "callID": "k"}, allow=False,
+              reason="denied: solver closure: exploration disabled — publish needed materials, update workbook, and hand back to Coordinator")
+    second.log(5, "tool.execute", "s", "domain-solver", {"tool": "http.batch", "callID": "k"}, allow=False, reason="denied: http body pacing not allowed in batch")
+    for r, phase, cause in ((first, "before", "closure"), (second, "execute", "policy")):
+        r.finish(10)
+        row = r.diagnose()["tools"]["byTool"]["http.batch"]
+        assert (row["beforeDenied"], row["executeDenied"]) == ((1, 0) if phase == "before" else (0, 1)) and row[phase + "Causes"] == {cause: 1}, row
+        report = analyze_run(r.dir)
+        # The old columns keep their own meaning: httpBatchDenied counts execute only, denialsByReason both phases.
+        assert report["tools"]["httpBatchDenied"] == (phase == "execute") and report["denialsByReason"] == {"http.batch": {"other": 1}}, report
+
+    # Three successes and one reset: four attempts. The refusal that reports the reset is no fifth one.
+    r = SyntheticRun(root, "transport")
+    for i in range(4):
+        r.tool(10 * i, 10 * i + 5, f"h{i}", "http.request", "s", "domain-solver", "completed" if i < 3 else "connection reset")
+    r.log(36, "tool.execute", "s", "domain-solver", {"tool": "http.request", "callID": "h3"}, allow=False, reason="denied: connection reset")
+    # A pre-check and its execution refuse one call twice; a refusal without a call id stays an unlinked event.
+    r.log(37, "tool.before", "s", "domain-solver", {"tool": "ctf_http_request", "callID": "h9"}, allow=False, reason="denied: http rate")
+    r.log(37, "tool.execute", "s", "domain-solver", {"tool": "http.request", "callID": "h9"}, allow=False, reason="denied: http rate")
+    r.log(38, "tool.execute", "s", "domain-solver", {"tool": "http.request"}, allow=False, reason="denied: SYNTH-DYNAMIC")
+    # An unknown cleanup that settles later is one registration; one that never settles stays open.
+    r.tool(40, 41, "j1", "job.run", "s", "domain-solver", "cleanup_unknown")
+    r.log(45, "tool.settled", "s", "domain-solver", {"callID": "j1", "tool": "job.run", "job": "job-1", "result": "exited", "exitCode": 0})
+    r.tool(46, 47, "j2", "job.run", "s", "domain-solver", "cleanup_unknown")
+    r.tool(48, 49, "j3", "job.run", "s", "domain-solver", "exited", exitCode=3, job="job-3")
+    r.log(50, "tool.registered", "s", "domain-solver", {"callID": "j4", "tool": "job.run"})
+    r.finish(60)
+    d = r.diagnose()
+    http, job = d["tools"]["byTool"]["http.request"], d["tools"]["byTool"]["job.run"]
+    assert (http["registered"], http["settledOk"], http["settledFailed"], http["unsettled"]) == (4, 3, 1, 0), http
+    assert (http["beforeDenied"], http["executeDenied"], http["executeDeniedAfterRegistration"], http["distinctDeniedCalls"]) == (1, 3, 1, 2), http
+    assert http["executeCauses"] == {"policy": 1, "transport": 1, "other": 1} and "unlinked_denial" in d["quality"]["tools"]["problems"], d
+    assert (job["registered"], job["settledOk"], job["settledFailed"], job["cleanupUnknown"], job["unsettled"]) == (4, 1, 1, 2, 2), job
+
+    # Seven refused artifact reads, four references; only exited jobs of this run settled before the read match.
+    def artifacts(label: str, run_id: str, jobs: bool) -> dict[str, Any]:
+        r = SyntheticRun(root, label, run_id)
+        if jobs:
+            r.tool(1, 2, "ja", "job.run", "s", "domain-solver", "exited", exitCode=0, job="ref-a")
+            r.tool(3, 4, "jb", "job.run", "s", "domain-solver", "exited", exitCode=1, job="ref-b")
+            r.tool(5, 6, "jc", "job.run", "s", "domain-solver", "timeout", job="ref-c")
+        for i, ref in enumerate(("ref-a", "ref-b", "ref-a", "ref-c", "ref-d", "ref-c", "ref-d")):
+            r.tool(10 + i, 10 + i, f"a{i}", "artifact.read", "c", "recovery-critic", "artifact source", safeArgs={"ref": ref, "cursorPresent": False})
+            r.log(10 + i, "tool.execute", "c", "recovery-critic", {"tool": "artifact.read", "callID": f"a{i}"}, allow=False, reason="denied: artifact source")
+        # Cut, redacted or missing references and a later job of the same name prove nothing.
+        for i, args in enumerate(({"ref": "z" * 300}, {"ref": "<redacted>-tail"}, {})):
+            if not jobs:
+                break
+            r.tool(30 + i, 30 + i, f"b{i}", "artifact.read", "c", "recovery-critic", "artifact source", safeArgs=args)
+            r.log(30 + i, "tool.execute", "c", "recovery-critic", {"tool": "artifact.read", "callID": f"b{i}"}, allow=False, reason="denied: artifact source")
+        r.tool(40, 41, "jd", "job.run", "s", "domain-solver", "exited", exitCode=0, job="ref-d")
+        r.tool(50, 51, "ok", "artifact.read", "c", "recovery-critic", safeArgs={"ref": "ref-published"})
+        r.finish(60)
+        d = r.diagnose()
+        assert d["quality"]["tools"]["status"] == "complete" and "ref-" not in json.dumps(d), d
+        return d["tools"]
+
+    t = artifacts("artifacts", "run-a", True)
+    assert t["artifactSourceDenials"] == {"events": 10, "distinctRefs": 4, "unresolvedRefEvents": 3, "priorExitedJobMatches": 3}, t
+    assert t["byTool"]["artifact.read"]["settledOk"] == 1 and t["byTool"]["artifact.read"]["executeCauses"] == {"artifact_source": 10}, t
+    # The same references in another run have no job there: never matched across runs.
+    t = artifacts("artifacts-elsewhere", "run-b", False)
+    assert t["artifactSourceDenials"] == {"events": 7, "distinctRefs": 4, "unresolvedRefEvents": 0, "priorExitedJobMatches": 0}, t
+
+    r = SyntheticRun(root, "settle-conflict")
+    r.tool(1, 2, "x", "http.request", "s", "domain-solver")
+    r.progress[-1]["status"] = "failed"
+    r.finish(5)
+    d = r.diagnose()
+    assert "settle_status_conflict" in d["quality"]["tools"]["problems"] and d["tools"]["byTool"]["http.request"]["settledOk"] is None, d
+    assert [denial_cause(tool, "denied: timeout") for tool in ("http.request", "job.run")] == ["transport", "other"]
+    assert denial_cause("http.request", "denied: connection reset by SYNTH") == denial_cause("http.request", None) == "other"
+    assert set(DENIAL_CAUSE_REASONS) | {"other"} == set(DENIAL_CAUSES) and sum(map(len, DENIAL_CAUSE_REASONS.values())) == len(DENIAL_CAUSE_OF)
+
+
+def self_test_termination(root: Path) -> None:
+    runs: dict[str, SyntheticRun] = {}
+    # One: the root provider path failed after an isolated child failure of the same kind.
+    r = runs["provider"] = SyntheticRun(root, "end-provider")
+    ref = r.dispatch(0, "domain-solver", "s")
+    r.log(1, "model.call", "s", "domain-solver", {"admitNo": 1})
+    for attempt in (1, 2, 3):
+        r.log(2, "model.retry", "s", "domain-solver", {"admitNo": 1, "attempt": attempt})
+    r.log(5, "model.settled", "s", "domain-solver", {"admitNo": 1, "outcome": "provider_error", "timeoutSource": "provider_retry_limit", "durationMs": 4})
+    r.timeline.append({"t": 6, "event": "child_reliability_isolated", "detail": {"sessionID": "s", "reason": "provider_error", "admitNo": 1}})
+    r.log(6, "task.cancel", "s", "domain-solver", {"ref": ref})
+    r.log(6, "model.child_isolated", "s", "domain-solver", {"reason": "child_provider_error", "role": "domain-solver", "ref": ref, "refs": 0})
+    r.calls(r.call(2, 10, 20, outcome="provider_error", timeoutSource="provider_retry_limit"))
+    r.finish(20, "provider_error", "failed")
+    # Two: the deadline caught the Critic's only open call; the Coordinator logged the stop.
+    r = runs["deadline"] = SyntheticRun(root, "end-deadline")
+    r.dispatch(0, "recovery-critic", "c")
+    r.log(1, "model.call", "c", "recovery-critic", {"admitNo": 1})
+    r.finish(50, "deadline", "deadline_exceeded", settle=((1, 1, "c", "recovery-critic"),))
+    # Three: completed, with an isolated child timeout on the way.
+    r = runs["completed"] = SyntheticRun(root, "end-completed")
+    ref = r.dispatch(0, "domain-solver", "s")
+    r.calls(r.call(1, 1, 30, "s", "domain-solver", "request_timeout"))
+    r.log(30, "task.cancel", "s", "domain-solver", {"ref": ref})
+    r.log(31, "model.child_isolated", "s", "domain-solver", {"reason": "child_model_request_timeout", "role": "domain-solver", "ref": ref, "refs": 0})
+    r.finish(50)
+    d = {key: run.diagnose()["termination"] for key, run in runs.items()}
+    assert [(v["terminalRole"], v["interruption"]) for v in d.values()] == [
+        ("coordinator", ["provider_path"]), ("recovery-critic", ["global_deadline"]), ("coordinator", ["child_timeout_observed"])], d
+    assert (d["provider"]["retryEvents"], d["provider"]["callsWithRetry"], d["provider"]["isolatedChildren"]) == (3, 1, 1), d
+    assert d["completed"]["runStatus"] == "completed" and d["deadline"]["exposure"]["criticReview"] == "interrupted", d
+    assert d["deadline"]["exposure"]["solverClosure"] == "interrupted" and d["completed"]["exposure"]["solverClosure"] == "not_exposed", d
+    # Every run stays in the report with its own verdict and lower bound, whatever its reliability label.
+    report = {"runs": [analyze_run(run.dir, True) for run in runs.values()]}
+    assert [(x["solved"], x["usage"]["lowerBound"], x["diagnostics"]["termination"]["lowerBound"]) for x in report["runs"]] == [(False, True, True)] * 3, report
+    text = render_markdown(report)
+    plain = render_markdown({"runs": [{k: v for k, v in x.items() if k != "diagnostics"} for x in report["runs"]]})
+    assert text.startswith(plain + "\n\n### Diagnostics: run #1\n") and text.count("### Diagnostics: run #") == 3, text
+
+    # Two open calls at the deadline prove no single role; a stop reason that differs from the audit proves none either.
+    r = SyntheticRun(root, "end-ambiguous")
+    r.calls(r.call(1, 1, None), r.call(2, 2, None, "c", "recovery-critic"))
+    r.finish(50, "deadline", "deadline_exceeded", settle=((1, 1, "root", "coordinator"), (2, 2, "c", "recovery-critic")))
+    t = r.diagnose()["termination"]
+    assert t["terminalRole"] is None and t["interruption"] == ["global_deadline"], t
+    r.state.update(stopReason="completed", status="completed")
+    d = r.diagnose()
+    assert d["termination"]["terminalRole"] is None and "stop_reason_conflict" in d["quality"]["termination"]["problems"] and d["termination"]["interruption"] == ["unknown"], d
+    r = SyntheticRun(root, "end-clean")
+    r.calls(r.call(1, 1, 5))
+    r.log(6, "model.retry", "root", "coordinator", {"admitNo": 99, "attempt": 1})
+    r.finish(50)
+    d = r.diagnose()
+    assert d["termination"]["interruption"] == ["none"] and d["termination"]["callsWithRetry"] is None and "unconfirmed_retry" in d["quality"]["termination"]["problems"], d
+    r.timeline = [i for i in r.timeline if i["event"] != "root_idle"]
+    assert r.diagnose()["termination"]["terminalRole"] is None
+    r.finish(60, "budget", "budget_exceeded")
+    r.audit, r.progress = r.audit[:-4] + r.audit[-2:], r.progress[:-4] + r.progress[-2:]
+    assert r.diagnose()["termination"]["interruption"] == ["unknown"]
+
+    # Authoritative results stay separate from any claim; a missing usage is unknown and an unavailable one stays unavailable.
+    accepted = {"solved": True, "state": "confirmed", "businessOutcome": "accepted"}
+    for completion, solved, label in (([], False, "no_submission"), ([accepted], True, "confirmed_accepted"), ([{"solved": True}], False, "unconfirmed_claim"),
+                                      ([{"solved": False, "state": "unknown"}], False, "outcome_unknown"), ({"results": [{"state": "confirmed", "businessOutcome": "rejected"}]}, False, "not_accepted"),
+                                      ("solved", None, "unavailable"), (7, None, "unavailable"), (True, None, "unavailable")):
+        r.completion = completion
+        x = analyze_run(r.write(), True)
+        assert x["solved"] is solved and x["diagnostics"]["termination"]["authoritativeResult"] == label, x
+    (r.dir / "evidence" / "completion-results.json").unlink()
+    x = analyze_run(r.dir, True)
+    assert x["solved"] is None and "completion_missing" in x["diagnostics"]["quality"]["termination"]["problems"], x
+    for usage, shown in ((None, "unknown"), ({"availability": "unavailable", "lowerBound": True}, "unavailable")):
+        r.state["usageTotal"] = usage
+        t = r.diagnose()["termination"]
+        assert t["usageAvailability"] == shown and t["lowerBound"] == (True if usage else None), t
+
+
+def self_test_sources(root: Path) -> None:
+    """Missing, broken, foreign and hostile sources: null, never zero, and nothing of their text in any output."""
+    marker = "SYNTH-DIAG-MARKER-5e2a"
+    r = SyntheticRun(root, "hostile")
+    r.dispatch(0, marker, f"child {marker}")
+    r.log(1, "model.call", marker, marker, {"admitNo": 1, "model": marker})
+    r.log(2, "model.settled", marker, marker, {"admitNo": 1, "outcome": marker, "durationMs": 1})
+    r.tool(3, 4, marker, f"tool_{marker}", marker, marker, marker, safeArgs={"ref": marker, "url": f"https://{marker}.example.test/"})
+    r.tool(5, 6, "a", "artifact.read", marker, marker, "artifact source", safeArgs={"ref": marker})
+    r.log(6, "tool.execute", marker, marker, {"tool": "artifact.read", "callID": "a", "error": marker}, allow=False, reason="denied: artifact source")
+    r.log(7, "tool.execute", marker, marker, {"tool": marker, "callID": marker, "error": marker}, allow=False, reason=f"denied: {marker}")
+    r.log(8, f"op.{marker}", marker, marker, {marker: marker})
+    r.finish(9, marker, marker)
+    r.timeline.append({"t": marker, "event": marker, "detail": {"sessionID": marker, "reason": marker, "admitNo": marker}})
+    r.state["usageTotal"] = {"availability": marker}
+    r.completion = [{"solved": marker, "state": marker}]
+    report = {"runs": [analyze_run(r.write(), True)]}
+    for text in (json.dumps(report), render_markdown(report)):
+        assert "SYNTH-DIAG-MARKER" not in text and "dispatch-" not in text, text
+
+    base = SyntheticRun(root, "sources")
+    base.calls(base.call(1, 1, 5))
+    base.tool(6, 8, "x", "http.request", "s", "domain-solver")
+    base.finish(10)
+    files = {"state": "state/run.json", "audit": "evidence/control-audit.json", "progress": "progress.jsonl"}
+    nothing = {"state": ("timing", "lifecycle", "termination"), "audit": ("timing", "lifecycle", "tools", "termination"), "progress": ("timing", "tools", "lifecycle")}
+    outside = root / "outside.json"
+    outside.write_text(json.dumps([{"seq": 1, "marker": marker}]), encoding="utf-8")
+    for key, rel in files.items():
+        for how, code in (("missing", f"{key}_missing"), ("escaped", "source_escaped"), ("broken", "malformed_event" if key == "progress" else "source_invalid")):
+            path = base.write() / rel
+            path.unlink()
+            if how == "escaped":
+                path.symlink_to(outside)
+            elif how == "broken":
+                path.write_bytes(b'{"seq": 1, "op": "\xff\xfe ' + marker.encode() + b'\n')
+            x = analyze_run(base.dir, True)
+            quality = x["diagnostics"]["quality"]
+            first = nothing[key][0]
+            assert code in quality[first]["problems"] and all(quality[s]["status"] != "complete" for s in nothing[key]), (key, how, quality)
+            assert marker not in json.dumps(x) + render_markdown({"runs": [x]}), x
+            if key == "audit":
+                assert quality["lifecycle"]["status"] == "unavailable" and x["diagnostics"]["timing"]["admitted"] is None and x["diagnostics"]["termination"]["retryEvents"] is None, x
+                assert x["diagnostics"]["tools"]["byTool"]["http.request"]["registered"] == 1 and x["diagnostics"]["tools"]["totals"]["beforeDenied"] is None, x
+            if key == "progress":
+                assert x["diagnostics"]["timing"]["serviceWindowMs"] is None and x["diagnostics"]["timing"]["sumDurationMs"] == 4, x
+            path.unlink(missing_ok=True)
+    # A link that stays inside the run is the run's own file; one bad progress line costs itself only and other sections stay complete.
+    run_dir = base.write()
+    (run_dir / "state" / "run.json").rename(run_dir / "state" / "moved.json")
+    (run_dir / "state" / "run.json").symlink_to("moved.json")
+    assert analyze_run(run_dir, True)["diagnostics"]["quality"]["timing"]["status"] == "complete"
+    (run_dir / "state" / "run.json").unlink()
+    with (base.write() / "progress.jsonl").open("ab") as f:
+        f.write(b'\xff\xfe{"seq": 99}\n')
+    x = analyze_run(base.dir, True)
+    assert x["hasProgress"] is True and x["diagnostics"]["quality"]["timing"]["problems"] == {"malformed_event": {"count": 1, "firstSeq": None}}, x
+    assert x["diagnostics"]["quality"]["lifecycle"]["status"] == x["diagnostics"]["quality"]["termination"]["status"] == "complete", x
+
+    absent = analyze_run(root / "runs" / "diag-absent", True)["diagnostics"]
+    assert all(absent["quality"][s]["status"] == "unavailable" for s in SECTIONS), absent
+    assert all(v is None for s in ("timing", "lifecycle", "tools") for v in absent[s].values()), absent
+    assert absent["termination"]["interruption"] == ["unknown"] and set(absent["termination"]["exposure"].values()) == {"unknown"}, absent
+
+    # An unforeseen failure reports its fixed code and never its message.
+    snap = RunSnapshot(base.dir.resolve())
+    snap.status = None  # type: ignore[assignment]
+    failed = diagnose_run(snap)
+    assert all(failed["quality"][s] == {"status": "unavailable", "problems": {"diagnostics_failed": {"count": 1, "firstSeq": None}}} for s in SECTIONS), failed
+    assert render_diagnostics(1, failed)
 
 
 def self_test() -> None:
@@ -903,6 +2685,10 @@ def self_test() -> None:
             assert s["revision"] == dict(zip(("commit", "productDirty", "configSha256"), expected)), s
             assert f"| unknown | {shown} |" in s_md and "SYNTH-STATE-MARKER" not in json.dumps(s) + s_md, s_md
 
+        # V13: `check --diagnostics` over fictional runs in the launcher's shape.
+        for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_sources):
+            check(root)
+
     print("self-test ok")
 
 
@@ -927,6 +2713,7 @@ def main() -> int:
     p_chk.add_argument("--manifest", help="Optional audit-manifest.json to verify.")
     p_chk.add_argument("--repo", default=".", help="Repository path (used with --manifest).")
     p_chk.add_argument("--format", choices=("md", "json"), default="md")
+    p_chk.add_argument("--diagnostics", action="store_true", help="Append timing, lifecycle, tool and termination diagnostics per run.")
 
     args = parser.parse_args()
     if args.cmd == "snapshot":
@@ -946,7 +2733,7 @@ def main() -> int:
         return 0 if res["ok"] else 1
 
     if args.cmd == "check":
-        report: dict[str, Any] = {"runs": [analyze_run(Path(p)) for p in args.run_dirs]}
+        report: dict[str, Any] = {"runs": [analyze_run(Path(p), args.diagnostics) for p in args.run_dirs]}
         exit_code = 0
         if args.manifest:
             mv = verify_manifest(Path(args.repo), Path(args.manifest))
