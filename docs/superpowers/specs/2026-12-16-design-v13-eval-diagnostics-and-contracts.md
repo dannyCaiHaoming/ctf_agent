@@ -1,12 +1,12 @@
 # 評估診斷與契約校正設計 V13
 
-**狀態（2026-12-16）：** V13-01～V13-05 已實作並通過無模型驗收（`typecheck`、`build`、`npm test`、`post-fix-verify.py --self-test`）；V13-06 歷史文件清單留待另案授權。本文件不授予真實模型、容器或新一輪評測權限。
+**狀態（2026-12-17）：** V13-01～V13-06 已完成並通過無模型驗收（`typecheck`、`build`、`npm test`、`post-fix-verify.py --self-test`）；V13-06 只做通用條文重整與回溯整理；真實模型收益未實測。
 
 ## 1. 背景與範圍
 
 本設計承接 2026-12-15／16 的四輪 Web 評測觀察與 Codex GPT 6.3 Astra High 的獨立設計審計，目標是先把**評測可信度、計時口徑、執行生命週期與工具契約**修到可機械核對，再討論任何能力擴張。設計草案先經主控整理為實作定稿，再由獨立 Codex 審計吸收 M1–M6，交 Claude Opus 5.5 High 實作，主控完成獨立驗收。
 
-本輪全部為 B 級純工程變更：只動離線報告腳本、工具靜態描述、契約測試與設計文件；不改 runtime 行為、不改模型／provider／OpenCode 接入、不改預算或網路／隔離／讀取權限、不重跑歷史 run。
+本輪全部為 B 級純工程變更：只動離線報告腳本、工具靜態描述、契約測試與設計文件；V13-06 另改 `domain-solver.md` 一條提示詞為通用描述。不改 runtime 行為、不改模型／provider／OpenCode 接入、不改預算或網路／隔離／讀取權限、不重跑歷史 run。
 
 Non-Goals：
 - 不擴張 HTTP、輪詢、callback、artifact 讀取、執行環境或資源上限。
@@ -82,9 +82,26 @@ Non-Goals：
 
 共用範例維持 30 分鐘與預設關閉；V12 批次的 35 分鐘、3 分鐘／1 分鐘保留區與 pacing 開啟只記錄於外部批次 profile、run state 與本表，不寫入共用期望 fixture。
 
-### V13 文件與後續（V13-06）
+### V13-06 測試與文件整理（完成記錄）
 
-本文件與 `docs/superpowers/README.md` 索引已同步。既有 V9–V12 缺失設計文件不在本次補造，V13-06 的歷史規格整理、舊測試逐條映射與 `product/` 通用性審查列為後續另案；不得把既有具體角色條文直接搬入 Skill、fixture 或規格。
+本項已完成 B 級文件與測試整理，未新增 runtime 行為或提高 lint 基線：
+
+- 回溯規格：原 V9–V12 定稿未入庫，已新增 [V9](2026-12-15-design-v9-reliability-critic-and-guidance.md)、[V10](2026-12-15-design-v10-stream-retry-and-tool-activity.md)、[V11](2026-12-16-design-v11-turn-pacing-and-critic-batching.md)、[V12](2026-12-16-design-v12-body-pacing-closure-cap-and-visibility.md) 回溯整理；每條記錄版本／來源、當時實際預設、原反例、已驗／未曝露／未知與替代決議，均標明非原定稿，不製造歷史審計結果。
+- 舊測試映射（保留原檔與原斷言，除 V11-3 斷言隨通用化改寫外不因行數刪除）：
+
+| 測試 | 對應規格／契約 | 保留重點 |
+| --- | --- | --- |
+| `tests/contract/v8-critic-closure-and-eval-primary.test.ts` | V8 與共用 `eval-primary` 期望 | 完整預算、schema、缺欄、報表回歸 |
+| `tests/contract/v9-reliability-critic-and-guidance.test.ts` | V9 回溯整理 | 可靠度包絡、Critic 零筆記、artifact 提示、Web 路由 |
+| `tests/contract/v10-stream-retry-and-tool-activity.test.ts` | V10 回溯整理 | 工具串流活動、重試視窗、界限與收束批次提示 |
+| `tests/contract/v11-turn-pacing-and-critic-batching.test.ts` | V11 回溯整理 | 牆鐘門檻、Critic 批讀、早期實測與改寫後通用消費點條文 |
+| `tests/contract/v12-body-pacing-closure-cap-and-visibility.test.ts` | V12 回溯整理與 V13-05 契約 | pacing 安全邊界、closure cap、可見性、批次席位、deadline、required_checks、警告毫秒邊界 |
+| `tests/contract/mvp2-plugin-descriptions.test.ts` | 插件靜態描述預算 | 29 工具描述上下界、安全措辭與 `http.batch` 精確欄位 |
+| `tests/contract/eval-profile-expectations.ts` | V13-05 共用期望 | 獨立凍結字面值；不引入歷史批次資料 |
+| `tests/manual/post-fix-verify.py` 與 `tests/contract/v13-eval-diagnostics-and-contracts.test.ts` | V13-01～04 | `--diagnostics` 診斷、預設輸出不變、合成與 launcher 整合案例 |
+
+- V11-3 通用性審查：第二條原文以特定重載與目錄受限流程舉例，過度貼近個別流程形狀；已改寫為「先盤點同一資料在啟動期與請求期的實際消費點，優先排查不依賴猜測的確定性只讀或替代原語，再決定是否投入重啟、暫存或時序競態路線；不反覆猜測固定名稱」，保留第一條早期實測原則；同步更新 V11 契約測試。未將具體例子移至 Skill、fixture、規格或其他角色。
+- 實測文字大小（UTF-8）：`recovery-critic.md` 7618／7680 B，`domain-solver.md` 11194 B，`coordinator.md` 8891 B；插件 29 個靜態描述合計 10993／11264 B，`domain-solver` 角色工具描述 6791／6800 B（V12 當時為 10967／6765 B，V13-05 的 `http.batch` 描述增加 26 B），`http.request` 描述 492 B（`http.batch` 285 B）；未提高任何上下界或 lint 基線。
 
 ## 3. 驗證與邊界
 

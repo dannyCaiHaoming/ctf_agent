@@ -118,24 +118,24 @@ describe('V11-2: the Recovery Critic reads in one batched turn and delivers in t
   });
 });
 
-describe('V11-3: the Domain Solver reaches a live test early and inventories config consumers', () => {
+describe('V11-3: the Domain Solver reaches a live test early and inventories runtime sources generically', () => {
   const experiments = () => section(agentDoc('domain-solver'), '判別實驗優先');
   const earlyLine = () => linesWith(experiments(), '首輪讀完題面與關鍵入口後')[0] ?? '';
-  const consumersLine = () => linesWith(experiments(), '請求期重讀的消費點')[0] ?? '';
+  const consumersLine = () => linesWith(experiments(), '先盤點同一資料在啟動期與請求期的實際消費點')[0] ?? '';
 
   it('判別實驗優先 asks for the first minimal live or isolated test right after the first reading pass', () => {
     for (const phrase of ['盡早執行第一個最小目標端或隔離容器實測（job.run／http.request）', '不把整輪牆鐘全耗在純靜態閱讀或反組譯']) expect(plain(earlyLine())).toContain(phrase);
   });
 
-  it('asks for every request-time reader of a writable config to be checked before a restart is weighed, and for deterministic read-only sources before more guessed file names', () => {
-    for (const phrase of ['已取得設定檔寫入原語但某鉤子僅啟動期生效時', '先逐一核對該設定檔所有請求期重讀的消費點', '再評估重啟', '已取得精確路徑只讀但無法列目錄時', '先排查確定性只讀來源', '暫存檔／fd 並發或除錯入口', '不重複猜固定檔名']) {
+  it('asks for runtime consumers and deterministic read-only alternatives before a restart, cache or timing route, without fixed names', () => {
+    for (const phrase of ['已取得寫入或讀取原語時', '先盤點同一資料在啟動期與請求期的實際消費點', '不依賴猜測的確定性只讀或替代原語', '再決定是否投入重啟、暫存或時序競態路線', '不反覆猜測固定名稱']) {
       expect(plain(consumersLine())).toContain(phrase);
     }
   });
 
-  it('keeps both additions strictly generic: the only Latin identifiers are the named tools and the file-descriptor abbreviation', () => {
+  it('keeps both additions strictly generic: the only Latin identifiers are the named tools', () => {
     expect(latinIdentifiers(earlyLine())).toEqual(['http.request', 'job.run']);
-    expect(latinIdentifiers(consumersLine())).toEqual(['fd']);
+    expect(latinIdentifiers(consumersLine())).toEqual([]);
     expect(latinIdentifiers(paceLineForV11_3())).toEqual(['ctf_artifact_read', 'ctf_progress_note', 'ctf_progress_read']);
   });
 
