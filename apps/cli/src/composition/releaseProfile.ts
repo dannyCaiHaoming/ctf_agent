@@ -139,7 +139,17 @@ export interface ReleaseProfile {
     /** V4 §2.5: reliability stops of non-root child sessions isolated before the run stops (safe integer 0..10, 0 disables isolation). Absent: 2 when any model timeout or maxProviderRetries is set, otherwise unused. */
     maxChildReliabilityStops?: number;
     /** V4 §2.4: true makes every trusted completion require an independent Verifier result (oracle-first refused). Absent/false allows oracle-first when the host rules admit it. */
-    requireVerification?: boolean };
+    requireVerification?: boolean;
+    /** V14: least binding time (safe integer 1000..600000 ms, below wallClockMs and the launch deadline) a domain-solver or recovery-critic dispatch may start with. Absent means off. */
+    minDispatchRemainingMs?: number;
+    /** V14 opt-in: `job.run` with `wait_ms` and no `completion: 'terminal'` returns a running handle. Absent/false refuses it. */
+    allowAsyncJobs?: boolean;
+    /** V14 opt-in reserved for the read-only static-analyst role; `staticAnalystMaxModelCalls` (safe integer 1..30) requires it to be true. Absent/false keeps it off. */
+    allowParallelStaticAnalysis?: boolean; staticAnalystMaxModelCalls?: number;
+    /** V14 opt-in: recovery-critic reads of cleanly settled, unpublished http/job output. Absent/false keeps published refs only. */
+    allowCriticSettledOutputRead?: boolean;
+    /** V14 opt-in: host-counted inventory line in the hand-back of a locally stopped child. Absent/false keeps the existing notice. */
+    allowIsolationSalvageSummary?: boolean };
   os: { platform: 'macos' | 'linux' };
   deployment?: DeploymentSettings;
 }
@@ -198,7 +208,8 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
   const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowHttpBodyPacing', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs', 'solverClosureAfterTurnMs', 'solverClosureGraceCalls', 'solverClosureGraceMs',
-    'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification']);
+    'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification',
+    'minDispatchRemainingMs', 'allowAsyncJobs', 'allowParallelStaticAnalysis', 'staticAnalystMaxModelCalls', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
   }
@@ -246,9 +257,30 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   }
   const closureGrace = solverClosureGraceBudgetError(budget);
   if (closureGrace) throw new Error(`invalid ${closureGrace}`);
+  const concurrency = concurrencyBudgetError(budget);
+  if (concurrency) throw new Error(`invalid ${concurrency}`);
+  if (budget.minDispatchRemainingMs !== undefined && !dispatchReserveFits(budget.minDispatchRemainingMs as number, budget.wallClockMs)) throw new Error('invalid budget.minDispatchRemainingMs');
   const modelReliability = modelReliabilityBudgetError(budget);
   if (modelReliability) throw new Error(`invalid ${modelReliability}`);
   if (profile.deployment !== undefined) assertDeploymentSettings(profile.deployment);
+}
+
+/** V14 checks of the optional concurrency budget, shared by the loader and the control service; returns the offending field. */
+export function concurrencyBudgetError(budget: Record<string, unknown>): string | undefined {
+  for (const key of ['allowAsyncJobs', 'allowParallelStaticAnalysis', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary'] as const) {
+    if (budget[key] !== undefined && typeof budget[key] !== 'boolean') return `budget.${key}`;
+  }
+  for (const [key, min, max] of [['minDispatchRemainingMs', 1_000, 600_000], ['staticAnalystMaxModelCalls', 1, 30]] as const) {
+    const v = budget[key];
+    if (v !== undefined && !(typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max)) return `budget.${key}`;
+  }
+  if (budget.staticAnalystMaxModelCalls !== undefined && budget.allowParallelStaticAnalysis !== true) return 'budget.staticAnalystMaxModelCalls';
+  return undefined;
+}
+
+/** V14: the dispatch reserve only makes sense strictly inside a time limit given as a positive safe integer of ms. */
+export function dispatchReserveFits(minDispatchRemainingMs: number, limitMs: unknown): boolean {
+  return typeof limitMs === 'number' && Number.isSafeInteger(limitMs) && limitMs > 0 && minDispatchRemainingMs < limitMs;
 }
 
 /** V12-2 checks of the optional post-closure admission limits; returns the offending field. */

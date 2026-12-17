@@ -20,7 +20,7 @@ const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'tests', 'manual', 'post-fix-verify.py');
 /** Planted wherever a run record can hold free text; no diagnostics output may contain any of it. */
 const MARK = 'synthetic-v13-marker';
-const SECTIONS = ['timing', 'lifecycle', 'tools', 'termination'] as const;
+const SECTIONS = ['timing', 'lifecycle', 'tools', 'termination', 'concurrency'] as const;
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => { for (const f of cleanups.splice(0).reverse()) await f(); vi.restoreAllMocks(); fakeBridge.start.mockReset(); });
 const tempDir = () => { const dir = mkdtempSync(join(tmpdir(), 'v13-')); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
@@ -74,7 +74,7 @@ describe('V13 check --diagnostics: the option and the report without it', () => 
     const plain = JSON.parse(off.stdout), full = JSON.parse(on.stdout);
     expect(off.stdout).not.toContain('diagnostics');
     for (const run of full.runs) {
-      expect(run.diagnostics).toMatchObject({ version: 1 });
+      expect(run.diagnostics).toMatchObject({ version: 2 });
       expect(Object.keys(run.diagnostics)).toEqual(['version', 'quality', ...SECTIONS]);
       expect(Object.keys(run.diagnostics.quality)).toEqual([...SECTIONS]);
       delete run.diagnostics;

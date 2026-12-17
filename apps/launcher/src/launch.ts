@@ -30,7 +30,7 @@ import { classifyRootResult, canSettleRoot, trailingLengthTurns, type RootResult
 import { ProgressLedger } from './progress-ledger.js';
 import { startControlRpc } from './control-rpc.js';
 import { loadLocalEnv } from '../../cli/src/composition/localEnv.js';
-import { loadReleaseProfile, effectiveContext, effectiveDeployment } from '../../cli/src/composition/releaseProfile.js';
+import { loadReleaseProfile, effectiveContext, effectiveDeployment, dispatchReserveFits, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
 
 export const ROOT_CONTINUATION_MESSAGE = '上一回合因單次輸出上限中斷，沒有產生可用正文。請依目前進度直接決定下一步：派單、提交，或給出最終報告；不要重複長篇分析。';
 const MAX_ROOT_CONTINUATIONS = 2; // consecutive, reset once Root produces a non-length turn
@@ -45,6 +45,12 @@ export function extractDisabledRoles(baseAgent: unknown): Role[] {
     const entry = Object.hasOwn(agents, role) ? agents[role] : undefined;
     return !!entry && typeof entry === 'object' && (entry as Record<string, unknown>).disable === true;
   });
+}
+/** V14: the product ships `static-analyst` disabled; only the budget opt-in removes that marker from this run's agent map. The input is never changed. */
+export function applyStaticAnalystOptIn(baseAgent: unknown, budget: { allowParallelStaticAnalysis?: boolean }): unknown {
+  if (budget.allowParallelStaticAnalysis !== true || !isPlainObject(baseAgent) || !isPlainObject(baseAgent['static-analyst'])) return baseAgent;
+  const { disable: _disable, ...entry } = baseAgent['static-analyst'];
+  return { ...baseAgent, 'static-analyst': entry };
 }
 const COORDINATOR = 'coordinator';
 const DEFAULT_PROFILE = fileURLToPath(new URL('../../../config/release-profile.volcano-plan.example.json', import.meta.url));
@@ -237,6 +243,14 @@ function assertNoAsk(value: unknown): void {
 }
 
 export async function launch(options: LaunchOptions): Promise<{ code: number; status: string; runDir?: string }> {
+  // Pre-start cancellation: nothing is created or started.
+  if (options.signal?.aborted) return { code: 1, status: 'cancelled' };
+  // The profile and the effective deadline are checked before the RPC, any directory or any container exists.
+  const profile = await loadReleaseProfile(options.profile ?? DEFAULT_PROFILE);
+  const deadlineMs = options.deadlineMs ?? profile.budget.wallClockMs;
+  if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= 0) throw new Blocked('run deadline must be a positive integer of milliseconds');
+  const dispatchReserve = profile.budget.minDispatchRemainingMs;
+  if (dispatchReserve !== undefined && !dispatchReserveFits(dispatchReserve, deadlineMs)) throw new Blocked('budget.minDispatchRemainingMs must be below the run deadline');
   // Control service RPC: the handler is attached once the SDK client exists; until then every request is denied.
   let control: ControlService | undefined;
   const rpc = await startControlRpc(async (sessionID, operation, input, signal) => {
@@ -245,15 +259,15 @@ export async function launch(options: LaunchOptions): Promise<{ code: number; st
   });
   let closed = false;
   const closeRpc = async () => { if (!closed) { closed = true; await rpc.close(); } };
-  try { return await runLaunch(options, { ...rpc, close: closeRpc }, service => { control = service; }); }
+  try { return await runLaunch(options, profile, deadlineMs, { ...rpc, close: closeRpc }, service => { control = service; }); }
   catch (error) {
     try { await closeRpc(); } catch (cleanup) { throw new AggregateError([error, cleanup], 'launch and RPC cleanup failed'); }
     throw error;
   } finally { await closeRpc(); }
 }
 
-async function runLaunch(options: LaunchOptions, rpc: { url: string; token: string; close: () => Promise<void> }, attach: (service: ControlService) => void): Promise<{ code: number; status: string; runDir?: string }> {
-  // Pre-start cancellation: nothing is created or started.
+async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadlineMs: number, rpc: { url: string; token: string; close: () => Promise<void> }, attach: (service: ControlService) => void): Promise<{ code: number; status: string; runDir?: string }> {
+  // Cancelled while the profile was loading: still nothing created beyond the RPC, which launch() closes.
   if (options.signal?.aborted) return { code: 1, status: 'cancelled' };
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const productDir = await realpath(resolve(options.product ?? join(repoRoot, 'product')));
@@ -261,7 +275,6 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
   const mainRepo = git(repoRoot, 'rev-parse', '--git-common-dir');
   const forbiddenRoots = [repoReal, productDir, ...(mainRepo ? [dirname(await realpath(resolve(repoRoot, mainRepo)))] : [])];
 
-  const profile = await loadReleaseProfile(options.profile ?? DEFAULT_PROFILE);
   const loaded = await loadOpenCodeConfig(profile.opencode.configPath);
 
   // 1. Run data location: outside the repository / product, never inside any git work tree; realpath before use.
@@ -362,6 +375,7 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     if (key in baseConfig) throw new Blocked(`product opencode.json must not contain runtime field ${key}`);
   }
   assertNoAsk(baseConfig);
+  if (baseConfig.agent !== undefined) baseConfig.agent = applyStaticAnalystOptIn(baseConfig.agent, profile.budget);
   const copies: Copy[] = [];
   for (const [target, source] of [...targets].sort()) {
     const bytes = await readFile(source);
@@ -413,7 +427,6 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     provider: loaded.config.provider, ...(loaded.config.enabled_providers ? { enabled_providers: loaded.config.enabled_providers } : {}),
     ...(loaded.config.disabled_providers ? { disabled_providers: loaded.config.disabled_providers } : {})
   }, profile.budget);
-  const deadlineMs = options.deadlineMs ?? profile.budget.wallClockMs;
   const timeline: Array<{ t: number; event: string; detail?: unknown }> = [];
   const t0 = Date.now();
   const mark = (event: string, detail?: unknown) => timeline.push({ t: Date.now() - t0, event, ...(detail === undefined ? {} : { detail }) });
@@ -477,7 +490,10 @@ async function runLaunch(options: LaunchOptions, rpc: { url: string; token: stri
     modelRequestTimeoutMs: profile.budget.modelRequestTimeoutMs, modelHeaderTimeoutMs: profile.budget.modelHeaderTimeoutMs,
     modelStreamIdleTimeoutMs: profile.budget.modelStreamIdleTimeoutMs, maxProviderRetries: profile.budget.maxProviderRetries,
     ...(profile.budget.maxChildReliabilityStops !== undefined ? { maxChildReliabilityStops: profile.budget.maxChildReliabilityStops } : {}),
-    ...(profile.budget.requireVerification !== undefined ? { requireVerification: profile.budget.requireVerification } : {}) },
+    ...(profile.budget.requireVerification !== undefined ? { requireVerification: profile.budget.requireVerification } : {}),
+    minDispatchRemainingMs: profile.budget.minDispatchRemainingMs, allowAsyncJobs: profile.budget.allowAsyncJobs,
+    allowParallelStaticAnalysis: profile.budget.allowParallelStaticAnalysis, staticAnalystMaxModelCalls: profile.budget.staticAnalystMaxModelCalls,
+    allowCriticSettledOutputRead: profile.budget.allowCriticSettledOutputRead, allowIsolationSalvageSummary: profile.budget.allowIsolationSalvageSummary },
     expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
     // Raw profile deployment: ControlService keeps an omitted `mode` apart from its defaulted value.
     deployment: profile.deployment, ...(callbackToken ? { callbackToken } : {}),

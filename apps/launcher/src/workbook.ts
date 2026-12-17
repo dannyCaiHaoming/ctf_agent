@@ -27,12 +27,16 @@ export function countTestedNonExecPremises(premises:readonly WorkbookPremise[]|u
 export const SLOT_CAPS:Record<WorkbookSlot,number>={facts:20,hypotheses:8,refuted:20,questions:8,candidate:3};
 /** Statuses that keep an entry active (it can still be superseded) but out of the presented view. */
 const CLOSED_STATUS=new Set(['answered','dropped','withdrawn']);
-export type WorkbookRole='recon'|'domain-solver'|'engineer';
+export type WorkbookRole='recon'|'domain-solver'|'engineer'|'static-analyst';
 const VIEWS:Record<WorkbookRole,{slots:readonly WorkbookSlot[];host:readonly ('goal'|'candidate_host')[];maxChars:number}>={
   'domain-solver':{slots:WORKBOOK_SLOTS,host:['goal','candidate_host'],maxChars:12000},
   recon:{slots:['facts','hypotheses','refuted','questions'],host:['goal'],maxChars:12000},
   engineer:{slots:['candidate'],host:['candidate_host'],maxChars:4000},
+  // V14: no candidate_host, whose package refs this role cannot read.
+  'static-analyst':{slots:WORKBOOK_SLOTS,host:['goal'],maxChars:12000},
 };
+/** V14: the static-analyst neither writes entries nor has recon.read, so it is told about neither. */
+const READ_ONLY_GUIDANCE='Current state of this challenge as written by the solving roles, not tool facts; read-only for you. Entries marked truncated are short rows and cannot be expanded here. Open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. Artifacts you may read are listed once, in state.publications of this context. Later context blocks carry workbook changes by entry id: upserted entries replace or add (each names its slot), removed ids leave the view, and only changed parts (goal, coverage) are repeated.';
 /** The published-artifact catalog is not a workbook part: the same context block already carries it, uncapped and delta-by-ref, as `state.publications`. */
 export interface WorkbookHost {
   goal:{challenge:string;materials:string[];submission:unknown};
@@ -121,7 +125,7 @@ export function workbookView(rows:any[],role:WorkbookRole,host:WorkbookHost) {
       full_ids:ids(false),short_ids:ids(true),
       ...(lost.length?{capacity_shortfall:true as const,protected_omitted_ids:[...lost].sort((a,b)=>a-b)}:{}),
     },
-    guidance:'Current state of this challenge as written by Recon/Solver, not tool facts. Entries marked truncated are short rows: expand them with recon.read by id. Open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. Supersede your own role\'s entry to update it; read omitted ids with recon.read. Published artifacts are listed once, in state.publications of this context. Later context blocks carry workbook changes by entry id: upserted entries replace or add (each names its slot), removed ids leave the view, and only changed parts (goal, candidate_host, coverage) are repeated.',
+    guidance:role==='static-analyst'?READ_ONLY_GUIDANCE:'Current state of this challenge as written by Recon/Solver, not tool facts. Entries marked truncated are short rows: expand them with recon.read by id. Open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. Supersede your own role\'s entry to update it; read omitted ids with recon.read. Published artifacts are listed once, in state.publications of this context. Later context blocks carry workbook changes by entry id: upserted entries replace or add (each names its slot), removed ids leave the view, and only changed parts (goal, candidate_host, coverage) are repeated.',
   });
   let result=build();
   const size=()=>JSON.stringify(result).length;

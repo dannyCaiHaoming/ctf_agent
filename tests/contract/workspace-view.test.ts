@@ -15,7 +15,7 @@ import * as workspace from '../../apps/launcher/src/workspace-tools.js';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
 const jpeg = Buffer.from('/9j/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9sAQwACAgICAgIDAgIDBQMDAwUGBQUFBQYIBgYGBgYICggICAgICAoKCgoKCgoKDAwMDAwMDg4ODg4PDw8PDw8PDw8P/9sAQwECAgIEBAQHBAQHEAsJCxAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ/90ABAAB/9oADAMBAAIRAxEAPwD4vooor+Uz/fw//9k=', 'base64');
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-const workspaceRoles: Role[] = ['recon', 'domain-solver', 'engineer', 'verifier'];
+const workspaceRoles: Role[] = ['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst'];
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
@@ -34,7 +34,7 @@ async function fixture() {
     children: async () => ({ data: [] }), messages: async () => ({ data: [] }), abort: async () => ({ data: true })
   } };
   const service = new ControlService({ client: client as never, runId: 'view-test', challenges,
-    budget: { maxModelCalls: 100, maxObservableTokens: 100000 }, expiresAt: Date.now() + 60000,
+    budget: { maxModelCalls: 100, maxObservableTokens: 100000, allowParallelStaticAnalysis: true }, expiresAt: Date.now() + 60000,
     workdir: join(dir, 'opencode'), skillRoot: join(dir, 'skills'), redactions: ['PRIVATE_SENTINEL'] });
   cleanup.push(() => service.stopAll('test cleanup'));
   service.bindRoot('root');
@@ -155,7 +155,7 @@ describe('workspace.view plumbing only (no model visibility or reading claim)', 
   it('grants exactly the read/search workspace roles in both host gates and role configuration', async () => {
     const f = await fixture(); const p = await f.publish();
     const pkg = await f.exec('engineer', 'package.publish', { candidate: { ref: p.ref, start: 0, end: 1 }, files: [], extraction: 'synthetic byte', premises: [] }) as { version: string };
-    await f.bind('recon'); await f.bind('verifier', 'verifier', 'X', pkg.version);
+    await f.bind('recon'); await f.bind('static-analyst'); await f.bind('verifier', 'verifier', 'X', pkg.version);
     for (const role of ['intake', 'reference', 'strategy', 'recovery-critic'] as const) await f.bind(role);
     const config = JSON.parse(await readFile(new URL('../../product/opencode/opencode.json', import.meta.url), 'utf8'));
     for (const role of ROLES) {

@@ -69,6 +69,8 @@ const CHILD_ISOLATION_WAKE_OUTCOMES = new Set(['sent', 'already_delivered', 'una
 // V12-2 solver.closure.cap / solver.closure.cap.wake facts; anything else is dropped. The wake shares the outcome vocabulary above.
 const SOLVER_CLOSURE_REASONS = new Set(['stagnation', 'turn_model_calls', 'turn_wall_clock', 'time_reserve']);
 const CLOSURE_CAP_REASON = 'solver_closure_grace_exhausted';
+// V14 static_analyst.cap / static_analyst.cap.wake facts, under the same rule.
+const STATIC_ANALYST_CAP_REASON = 'static_analyst_model_calls_exhausted';
 const CHILD_STOP_STATES = new Set(['stopped', 'unknown', 'completed', 'failed']);
 const MODEL_ERROR_CLASSES = new Set(['auth', 'rate_limit', 'server_error', 'client_error', 'context_overflow', 'content_filter', 'output_length', 'network_or_timeout', 'aborted', 'unknown']);
 const VERIFICATION_JUDGMENTS = new Set(['verified', 'rejected', 'inconclusive']);
@@ -180,7 +182,7 @@ function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'model.call' || op === 'model.settled' || op === 'model.retry' || op === 'model.child_isolated' || op === 'model.child_isolated.wake') return 'model';
   if (op.startsWith('tool.') || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
-  if (/^budget/.test(op) || op === 'solver.closure' || op === 'solver.closure.cap' || op === 'solver.closure.cap.wake') return 'budget';
+  if (/^budget/.test(op) || op === 'solver.closure' || op === 'solver.closure.cap' || op === 'solver.closure.cap.wake' || op === 'static_analyst.cap' || op === 'static_analyst.cap.wake') return 'budget';
   if (/^(bind|aborted|revoke|stop_|usage\.)/.test(op)) return 'session';
   if (op === 'error') return 'error';
   return 'run';
@@ -304,9 +306,18 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       if (detail.mode === 'sync' || detail.mode === 'background') facts.mode = detail.mode;
       return facts;
     }
-    case 'solver.closure.cap.wake': {
+    case 'static_analyst.cap': {
+      const facts = pick(detail, ['challengeId', 'execution'], redactions);
+      for (const key of ['modelCalls', 'maxModelCalls', 'refs'] as const) {
+        const v = detail[key];
+        if (typeof v === 'number' && Number.isFinite(v)) facts[key] = v;
+      }
+      if (detail.mode === 'sync' || detail.mode === 'background') facts.mode = detail.mode;
+      return facts;
+    }
+    case 'solver.closure.cap.wake': case 'static_analyst.cap.wake': {
       const facts = pick(detail, ['ref', 'role', 'challenge'], redactions);
-      if (detail.reason === CLOSURE_CAP_REASON) facts.reason = detail.reason;
+      if (detail.reason === (op === 'solver.closure.cap.wake' ? CLOSURE_CAP_REASON : STATIC_ANALYST_CAP_REASON)) facts.reason = detail.reason;
       if (typeof detail.outcome === 'string' && CHILD_ISOLATION_WAKE_OUTCOMES.has(detail.outcome)) facts.outcome = detail.outcome;
       return facts;
     }
@@ -343,6 +354,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   // Fixed vocabulary also for allow:false (unavailable / failed): the audit reason is never echoed here.
   if (record.op === 'model.child_isolated.wake') return `child isolation wake: ${String(facts.outcome ?? 'observed')}`;
   if (record.op === 'solver.closure.cap.wake') return `closure cap wake: ${String(facts.outcome ?? 'observed')}`;
+  if (record.op === 'static_analyst.cap.wake') return `static-analyst cap wake: ${String(facts.outcome ?? 'observed')}`;
   if (!record.allow) return shortText(`${record.op} denied: ${record.reason ?? 'unknown'}`, redactions, 300);
   const tool = typeof facts.tool === 'string' ? facts.tool : undefined;
   if (record.op === 'model.call') return `model call admitted${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''}`;
@@ -362,6 +374,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'task.completion') return `child task ${String(facts.state ?? 'completed')}`;
   if (record.op === 'solver.closure') return `solver closure: ${String(facts.trigger ?? 'entered')}${typeof facts.streak === 'number' ? ` (${facts.streak} identical ${String(facts.tool ?? 'tool')} outcomes)` : ''}`;
   if (record.op === 'solver.closure.cap') return `solver closure cap: child stopped after ${typeof facts.closureCalls === 'number' ? facts.closureCalls : 'unknown'} post-closure model calls; run continues`;
+  if (record.op === 'static_analyst.cap') return `static-analyst cap: child stopped after ${typeof facts.modelCalls === 'number' ? facts.modelCalls : 'unknown'} model calls; run continues`;
   return shortText(record.op, redactions, 300);
 }
 

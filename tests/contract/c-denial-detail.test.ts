@@ -147,7 +147,7 @@ describe('V6.1 §2: recovery-critic is dispatched by native task, never through 
     expect((err as Error).message).toBe(`denied: dispatch: role cannot accept challenge. ${CRITIC_HINT}`);
     const record = service.audit.at(-1)!;
     expect(record).toMatchObject({ sessionID: 'root', op, allow: false, reason: 'denied: dispatch' });
-    expect(record.detail).toEqual({ tool, callID: 'k1', error: 'role cannot accept challenge' });
+    expect(record.detail).toEqual({ tool, callID: 'k1', error: 'role cannot accept challenge', denialCategory: 'dispatch' });
     expect(JSON.stringify(record)).not.toContain('native task');
     // Nothing was declared: the critic needs no challenge declaration.
     expect(service.audit.some(r => r.op === 'assign' && (r.detail as { role?: string })?.role === 'recovery-critic')).toBe(false);

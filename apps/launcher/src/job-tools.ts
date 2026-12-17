@@ -23,6 +23,8 @@ const DEFAULT_WAIT_MS = 5000;
 const MAX_WAIT_MS = 30000;
 /** Maximum JSON-encoded excerpt data per stream (excluding its surrounding quotes and metadata). */
 const EXCERPT_DATA_BYTES = 2048;
+/** V14: maximum JSON-encoded tail data per stream of a timed-out or cancelled job (binary: 768 raw bytes, 1024 base64 characters). */
+export const TAIL_EXCERPT_DATA_BYTES = 1024;
 
 export type JobState = 'running' | 'exited' | 'timed_out' | 'cancelled' | 'failed_to_start';
 
@@ -36,6 +38,8 @@ export interface JobBinding {
   /** Host-owned callback body directory; mounted read-only in containers and exposed as $CTF_CALLBACKS when present. */
   callbacksDir?: string;
 }
+
+type JobOwner = Pick<JobBinding, 'sessionId' | 'challengeId'>;
 
 /** Thrown for any refusal; the control service turns `code` into a fixed denial message. */
 export class JobRefused extends Error { constructor(readonly code: string) { super(code); } }
@@ -279,12 +283,17 @@ export class JobManager {
   }
 
   /** Fixed host-memory output from the real stream, never an editable work file. D prototype. */
-  outputSnapshot(binding: JobBinding, handle: unknown, which: unknown) {
+  outputSnapshot(binding: JobOwner, handle: unknown, which: unknown) {
     const job=this.own(binding,handle);
     if(!job.settled || job.reapIncomplete) throw new JobRefused('job not settled');
     const stream=which==='stdout'?job.stdout:which==='stderr'?job.stderr:undefined;
     if(!stream) throw new JobRefused('stream');
     return {bytes:Buffer.concat(stream.chunks),complete:!stream.truncated && job.state==='exited',state:job.state};
+  }
+
+  /** V14: the same settled, fully reaped output for a host reader that holds only the recorded owner of the job, not a session binding. */
+  settledOutputSnapshot(sessionId: string, challengeId: string, handle: unknown, which: unknown) {
+    return this.outputSnapshot({ sessionId, challengeId }, handle, which);
   }
 
   /** Ends the job's process group and returns the final state once the job has settled. */
@@ -318,7 +327,7 @@ export class JobManager {
     await Promise.all(jobs.map(j => j.done.promise));
   }
 
-  private own(binding: JobBinding, handle: unknown): Job {
+  private own(binding: JobOwner, handle: unknown): Job {
     const job = typeof handle === 'string' ? this.jobs.get(handle) : undefined;
     if (!job || job.sessionId !== binding.sessionId || job.challengeId !== binding.challengeId) throw new JobRefused('job handle');
     return job;
@@ -429,20 +438,90 @@ function snapshot(job: Job) {
 
 /** A quick look at captured bytes only; neither this preview nor a null cursor proves complete evidence. */
 function terminalSnapshot(job: Job) {
+  // V14: only closed streams have a final end, and only an interrupted job is likely to end with the line that explains it.
+  const withTail = job.settled && (job.state === 'timed_out' || job.state === 'cancelled');
   return { ...snapshot(job), excerpts: {
-    stdout: streamExcerpt(job.stdout, 'stdout', job.settled),
-    stderr: streamExcerpt(job.stderr, 'stderr', job.settled)
+    stdout: streamExcerpt(job.stdout, 'stdout', job.settled, withTail),
+    stderr: streamExcerpt(job.stderr, 'stderr', job.settled, withTail)
   } };
 }
 
-function streamExcerpt(stream: Stream, name: 'stdout' | 'stderr', settled: boolean) {
+export interface TailExcerpt {
+  /** Byte offset of `data` in the captured stream; never below the prefix excerpt's end. */
+  offset: number;
+  encoding: 'utf8' | 'base64';
+  data: string;
+  /** Raw bytes covered by `data`. */
+  length: number;
+  /** The capture limit dropped later output, so this is the end of the captured window, not of the real output. */
+  fromTruncatedStream: boolean;
+}
+
+/** Removes the reply-only tails from a job result. Anything persisted or shared beyond the calling session takes this copy. */
+export function stripExcerptsTail<T>(result: T): T {
+  const excerpts = result && typeof result === 'object' ? (result as { excerpts?: unknown }).excerpts : undefined;
+  if (!excerpts || typeof excerpts !== 'object') return result;
+  const stripped = Object.fromEntries(Object.entries(excerpts).map(([name, excerpt]) => {
+    if (!excerpt || typeof excerpt !== 'object') return [name, excerpt];
+    const { tail: _tail, ...rest } = excerpt as Record<string, unknown>;
+    return [name, rest];
+  }));
+  return { ...result, excerpts: stripped };
+}
+
+/** The last `count` captured bytes, copied without joining the whole capture. */
+function lastBytes(stream: Stream, count: number): Buffer {
+  const parts: Buffer[] = [];
+  let missing = count;
+  for (let i = stream.chunks.length - 1; i >= 0 && missing > 0; i--) {
+    const chunk = stream.chunks[i]!, part = chunk.subarray(Math.max(0, chunk.length - missing));
+    parts.unshift(part);
+    missing -= part.length;
+  }
+  return Buffer.concat(parts);
+}
+
+/** The end of the captured bytes that the prefix excerpt (`prefixLength` raw bytes) left out; never overlaps it. */
+function tailExcerpt(stream: Stream, prefixLength: number): TailExcerpt {
+  const window = lastBytes(stream, Math.min(stream.bytes - prefixLength, TAIL_EXCERPT_DATA_BYTES));
+  // The window may open inside a codepoint: its remaining continuation bytes (at most three) are left to job.read.
+  let start = 0;
+  while (start < 3 && start < window.length && (window[start]! & 0xc0) === 0x80) start++;
+  let data = '', length = 0;
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(window.subarray(start));
+    if (!CONTROL_CHARACTERS.test(text)) {
+      let encodedBytes = 0;
+      const kept: string[] = [];
+      for (const character of Array.from(text).reverse()) {
+        const cost = Buffer.byteLength(JSON.stringify(character)) - 2;
+        if (encodedBytes + cost > TAIL_EXCERPT_DATA_BYTES) break;
+        kept.push(character);
+        length += Buffer.byteLength(character);
+        encodedBytes += cost;
+      }
+      data = kept.reverse().join('');
+    }
+  } catch { /* Invalid UTF-8, including a cut final codepoint, is returned byte-exactly as base64. */ }
+  const encoding = length > 0 ? 'utf8' as const : 'base64' as const;
+  if (encoding === 'base64') {
+    const bytes = window.subarray(Math.max(0, window.length - Math.floor(TAIL_EXCERPT_DATA_BYTES / 4) * 3));
+    data = bytes.toString('base64');
+    length = bytes.length;
+  }
+  return { offset: stream.bytes - length, encoding, data, length, fromTruncatedStream: stream.truncated };
+}
+
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
+
+function streamExcerpt(stream: Stream, name: 'stdout' | 'stderr', settled: boolean, withTail: boolean) {
   // Copy only the bounded prefix from host memory, never an editable output file or the entire stream.
   const prefix = Buffer.concat(stream.chunks, Math.min(stream.bytes, EXCERPT_DATA_BYTES));
   let text: string | undefined;
   try {
     // Streaming decoding leaves a partial final codepoint for job.read instead of inventing a replacement.
     const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(prefix, { stream: prefix.length < stream.bytes });
-    if (!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(decoded)) text = decoded;
+    if (!CONTROL_CHARACTERS.test(decoded)) text = decoded;
   } catch { /* Invalid UTF-8 is returned byte-exactly as base64. */ }
   let encoding: 'utf8' | 'base64';
   let data: string;
@@ -467,7 +546,8 @@ function streamExcerpt(stream: Stream, name: 'stdout' | 'stderr', settled: boole
   }
   return { stream: name, offset: 0, encoding, data, capturedLength: stream.bytes,
     previewOmitted: length < stream.bytes, truncated: stream.truncated,
-    nextCursor: settled && length >= stream.bytes ? null : String(length) };
+    nextCursor: settled && length >= stream.bytes ? null : String(length),
+    ...(withTail && stream.bytes > length ? { tail: tailExcerpt(stream, length) } : {}) };
 }
 
 /** Shape check only: 1–32 items, each a string of at most 4 KiB without `\0`. */

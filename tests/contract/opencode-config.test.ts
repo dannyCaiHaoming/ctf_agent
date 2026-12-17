@@ -19,7 +19,7 @@ describe('OpenCode solve configuration admission', () => {
   });
 });
 
-it('enables exactly 1 primary + 3 subagent product roles with fixed permissions and disables the 5 redundant roles', async () => {
+it('enables exactly 1 primary + 3 subagent product roles with fixed permissions and disables the 5 redundant roles and the opt-in static-analyst', async () => {
   const { readFile } = await import('node:fs/promises');
   const product = new URL('../../product/opencode/', import.meta.url);
   const config = JSON.parse(await readFile(new URL('opencode.json', product), 'utf8'));
@@ -36,7 +36,7 @@ it('enables exactly 1 primary + 3 subagent product roles with fixed permissions 
     // V8 §2.4: the run-scoped Recovery Critic additionally reads sanitized, published artifacts of this run.
     'recovery-critic': ['ctf_progress_read', 'ctf_progress_note', 'ctf_artifact_read']
   };
-  const disabled = ['intake', 'recon', 'reference', 'strategy', 'engineer'];
+  const disabled = ['intake', 'recon', 'reference', 'strategy', 'engineer', 'static-analyst'];
   const builtins = ['build', 'plan', 'general', 'explore', 'title', 'summary', 'compaction'];
   expect(Object.keys(config.agent).filter(role => config.agent[role]?.disable !== true).sort()).toEqual(Object.keys(active).sort());
   expect(Object.keys(config.agent).filter(role => config.agent[role]?.disable === true).sort()).toEqual([...builtins, ...disabled].sort());
@@ -54,6 +54,9 @@ it('enables exactly 1 primary + 3 subagent product roles with fixed permissions 
     expect(Object.keys(permission).filter(k => k.startsWith('ctf_') && permission[k] === 'allow').sort()).toEqual([...tools].sort());
     expect(permission.task ?? permission['*']).toBe(role === 'coordinator' ? 'allow' : 'deny');
   }
+  // V14: the opt-in static-analyst reads only. Exact map, so any added grant fails here.
+  const analyst = ['ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view', 'ctf_workspace_diff', 'ctf_artifact_read', ...experience];
+  expect(config.agent['static-analyst']).toEqual({ disable: true, permission: { '*': 'deny', ...Object.fromEntries(['doom_loop', 'read', 'skill', ...analyst].map(k => [k, 'allow'])) } });
   expect(config.agent.engineer.permission.ctf_http_request).toBeUndefined();
   expect(config.agent.verifier.permission.ctf_http_request).toBeUndefined();
   for (const tool of ['ctf_completion_request', 'ctf_verification_report', 'ctf_package_prepare']) expect(config.agent['domain-solver'].permission[tool]).toBeUndefined();

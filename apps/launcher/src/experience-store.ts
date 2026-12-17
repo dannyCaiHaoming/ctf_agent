@@ -395,6 +395,11 @@ export class ExperienceStore {
   }
   private row(r:any) {return {...r,args_json:r.args_json?JSON.parse(String(r.args_json)):null,args_meta:r.args_meta_json?JSON.parse(String(r.args_meta_json)):null,args_shape:r.args_shape_json?JSON.parse(String(r.args_shape_json)):null,result_json:r.result_json?JSON.parse(String(r.result_json)):null,result_meta:r.result_meta_json?JSON.parse(String(r.result_meta_json)):null,note_json:r.note_json?JSON.parse(String(r.note_json)):null,original_complete:r.original_complete===1,association:r.message_id?'native_assistant':'unknown'};}
   allRecords(run:string,challenge:string):any[] {return this.db.prepare('SELECT * FROM recon_turns WHERE run_id=? AND challenge_id=? ORDER BY sequence,id').all(run,challenge).map(r=>this.row(r));}
+  /** V14: workbook entries only. Never selects tool arguments, results or their metadata, so nothing of another session's calls is even loaded. */
+  workbookRecords(run:string,challenge:string):Array<{id:number;sequence:number;kind:string;role:string|null;note_json:any}> {
+    return this.db.prepare("SELECT id,sequence,kind,role,note_json FROM recon_turns WHERE run_id=? AND challenge_id=? AND kind='decision' AND json_extract(note_json,'$.slot') IS NOT NULL ORDER BY sequence,id").all(run,challenge)
+      .map((r:any)=>({id:Number(r.id),sequence:Number(r.sequence),kind:r.kind,role:r.role,note_json:JSON.parse(String(r.note_json))}));
+  }
   saveDraft(input:Omit<Episode,'episode_id'|'version'|'input_hash'|'content'|'episode_status'|'lesson_status'|'lesson_ids'|'usage'|'requests'|'created_at'>):Episode {
     const cleaned=this.clean(input.input);
     if(input.input.sources)cleaned.sources=input.input.sources.map((s:any)=>({...this.clean(s),ref:s.ref}));

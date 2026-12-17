@@ -19,7 +19,7 @@ async function fixture() {
   const sessions: Record<string, { parentID: string; agent: string }> = {};
   const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, ...sessions[sessionID] } }),
     messages: async ({ sessionID }: { sessionID: string }) => ({ data: sessionID === 'root' ? [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: c.audit.filter(r => r.op === 'dispatch.register').map(r => { const callID = (r.detail as { callID: string }).callID; return { type: 'tool', tool: 'task', callID, state: { metadata: { sessionId: callID.slice(9) } } }; }) }] : [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const c = new ControlService({ client: client as never, budget: { maxModelCalls: 100, maxObservableTokens: 10000 }, expiresAt: Date.now() + 60000,
+  const c = new ControlService({ client: client as never, budget: { maxModelCalls: 100, maxObservableTokens: 10000, allowParallelStaticAnalysis: true }, expiresAt: Date.now() + 60000,
     workdir: join(dir, 'opencode'), skillRoot: join(dir, 'skills'), challenges });
   c.bindRoot('root'); cleanup.push(() => c.stopAll('cleanup'));
   async function bind(id: string, role: string) {
@@ -32,7 +32,7 @@ async function fixture() {
       const p=await c.handle(engineer,'tool.execute',{tool:'package.publish',callID:'d-package-publish',args:{candidate:{ref:a.ref,start:0,end:1},files:[],extraction:'all',premises:[]}}) as {version:string};
       version=p.version;
     }
-    if (['recon', 'domain-solver', 'engineer', 'verifier'].includes(role)) await c.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { challenge: 'X', role,...(version?{version}:{}) } });
+    if (['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst'].includes(role)) await c.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { challenge: 'X', role,...(version?{version}:{}) } });
     await c.handle('root', 'tool.before', { tool: 'task', callID: `dispatch-${id}`, args: { subagent_type: role,background:role==='engineer'||role==='verifier' } });
     if(role==='engineer'||role==='verifier')await c.handle('root','tool.after',{tool:'task',callID:`dispatch-${id}`,metadata:{sessionId:id},output:'running'});
     await c.handle(id, 'chat.message', { agent: role });
@@ -120,9 +120,10 @@ it('records bounded Critic judgement and Coordinator decision separately and den
 });
 
 // C must deny direct execution as well as hook visibility; Verifier keeps local recomputation only.
-it('enforces all nine roles at both hooks and execution, with independent Verifier work', async () => {
+it('enforces all ten roles at both hooks and execution, with independent Verifier work', async () => {
   const { bind, execute, c } = await fixture();
-  for (const role of ['intake', 'reference', 'strategy', 'recovery-critic']) {
+  // V14: the static-analyst has a challenge and a workspace, yet is refused exactly like the roles without one.
+  for (const role of ['intake', 'reference', 'strategy', 'recovery-critic', 'static-analyst']) {
     await bind(role, role);
     for (const tool of ['workspace.write', 'job.run', 'http.request']) {
       await expect(execute(role, tool, { path: 'work/x', content: 'no', argv: [process.execPath, '-e', ''], url: 'http://127.0.0.1:1' })).rejects.toThrow('tool not permitted');

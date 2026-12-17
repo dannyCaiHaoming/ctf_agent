@@ -609,10 +609,11 @@ def render_markdown(report: dict[str, Any]) -> str:
 # Conventions: an unknown value is None, never 0; a zero is reported only when its source stream lost nothing; a problem that touches a
 # section makes it `partial`; a section without its source is `unavailable`.
 
-DIAGNOSTICS_VERSION = 1
+DIAGNOSTICS_VERSION = 2
 MAX_SAFE_INTEGER = 2**53 - 1
-RUN_ROLES = ("coordinator", "intake", "recon", "reference", "strategy", "domain-solver", "engineer", "verifier", "recovery-critic")
-LIFECYCLE_ROLES = ("domain-solver", "recovery-critic", "recon", "engineer", "verifier", "other")
+RUN_ROLES = ("coordinator", "intake", "recon", "reference", "strategy", "domain-solver", "engineer", "verifier", "recovery-critic",
+             "static-analyst")
+LIFECYCLE_ROLES = ("domain-solver", "recovery-critic", "recon", "engineer", "verifier", "static-analyst", "other")
 NOTE_ROLE = "recovery-critic"
 CLOSURE_ROLE = "domain-solver"
 MODEL_OUTCOMES = frozenset({"completed", "request_timeout", "stream_stalled", "provider_error", "cancelled", "deadline_exceeded",
@@ -624,7 +625,7 @@ CHILD_TIMEOUT_REASONS = frozenset({"child_model_request_timeout", "child_model_s
 INTERRUPTIONS = ("provider_path", "global_deadline", "child_timeout_observed", "none", "unknown")
 EXPOSURE_KEYS = ("solverExecution", "criticReview", "solverClosure", "closureCap", "providerRetry", "childIsolation")
 EXPOSURE_CLASSES = {"valid": "valid", "not_exposed": "notExposed", "unknown": "unknown", "interrupted": "interrupted"}
-SECTIONS = ("timing", "lifecycle", "tools", "termination")
+SECTIONS = ("timing", "lifecycle", "tools", "termination", "concurrency")
 PROBLEM_CODES = frozenset({
     # sources and identity
     "state_missing", "audit_missing", "progress_missing", "completion_missing", "source_invalid", "source_escaped", "empty_stream",
@@ -1070,7 +1071,9 @@ def diagnose_timing(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
 
 
 # Host events that end one execution. `sync.result` and a last settled model call are deliberately absent: neither proves an end.
-EXECUTION_END_OPS = ("task.completion", "sync.settled", "task.start.failed", "task.cancel", "solver.closure.cap")
+EXECUTION_END_OPS = ("task.completion", "sync.settled", "task.start.failed", "task.cancel", "solver.closure.cap", "static_analyst.cap")
+# Local call limits: these two events name their execution under `execution`, the other ones under `ref`.
+CAP_OPS = ("solver.closure.cap", "static_analyst.cap")
 
 
 def lifecycle_role(value: Any) -> str:
@@ -1148,7 +1151,7 @@ def collect_executions(index: RunIndex, q: SectionQuality) -> tuple[list[dict[st
     ends: dict[str, dict[str, Any]] = {}
     for op in EXECUTION_END_OPS:
         for event in index.ops(op):
-            ref = event["detail"].get("execution" if op == "solver.closure.cap" else "ref")
+            ref = event["detail"].get("execution" if op in CAP_OPS else "ref")
             if isinstance(ref, str) and (ref not in ends or event["seq"] < ends[ref]["seq"]):
                 ends[ref] = event
     for e in executions:
@@ -1174,7 +1177,8 @@ def collect_executions(index: RunIndex, q: SectionQuality) -> tuple[list[dict[st
         if end is not None and (index.stop is None or end["seq"] < index.stop["seq"]):
             e["end"] = end
             state = end["detail"].get("state")
-            e["endKind"] = {"solver.closure.cap": "closure_cap", "task.start.failed": "start_failed", "task.cancel": "task_stopped"}.get(end["op"]) \
+            e["endKind"] = {"solver.closure.cap": "closure_cap", "static_analyst.cap": "static_analyst_cap", "task.start.failed": "start_failed",
+                            "task.cancel": "task_stopped"}.get(end["op"]) \
                 or (state if state in ("completed", "failed", "cancelled") else None)
         elif index.stop is not None:
             e["end"], e["endKind"] = index.stop, "global_stop"
@@ -1301,9 +1305,10 @@ def diagnose_lifecycle(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
         return out
 
     closures = first_by_ref("solver.closure", "execution")
-    caps = first_by_ref("solver.closure.cap", "execution")
+    caps = {ref: event for op in CAP_OPS for ref, event in first_by_ref(op, "execution").items()}
     stops = first_by_ref("task.stop.result", "executionRef", lambda d: d.get("state") == "stopped")
     wakes = {**first_by_ref("solver.closure.cap.wake", "ref", lambda d: d.get("outcome") == "sent"),
+             **first_by_ref("static_analyst.cap.wake", "ref", lambda d: d.get("outcome") == "sent"),
              **first_by_ref("model.child_isolated.wake", "ref", lambda d: d.get("outcome") == "sent")}
     delivered = first_by_ref("task.delivered", "ref")
     calls_by_seq = {c["start"]["seq"]: c for c in index.calls.values() if c["unique"]}
@@ -1394,7 +1399,8 @@ DENIAL_CAUSE_REASONS: dict[str, tuple[str, ...]] = {
     "policy": (
         "budget denied", "tool not permitted", "dispatch", "agent mismatch", "read path", "workspace path", "scope", "address",
         "job limit", "job limit; remainingJobs=0", "session job limit", "challenge job limit", "http rate", "http run total", "http limit",
-        "http batch disabled", "http body pacing disabled", "http body pacing not allowed in batch", "http body pacing concurrency",
+        "http batch disabled", "http body pacing disabled", "http body pacing not allowed in batch", "http body pacing concurrency", "async jobs disabled",
+        "static-analyst: model-call budget exhausted",
         "callback unconfigured", "callback prohibited", "callback http static disabled", "callback respond disabled",
         "callback session active limit", "callback challenge active limit", "callback run active limit",
         "callback session total limit", "callback challenge total limit", "callback run total limit",
@@ -1565,6 +1571,154 @@ def diagnose_tools(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
     return {"totals": totals, "byTool": by_tool, "artifactSourceDenials": {key: known(value, audit.lossy) for key, value in artifact.items()}}
 
 
+# Facts about a settlement's duration or outcome: concurrency uses only the two timestamps of a call.
+CALL_PROBLEMS_WITHOUT_SPAN = frozenset({"duration_mismatch", "unknown_outcome"})
+DELIVERY_OPS = {"completed": ("task.completion",), "resultObserved": ("task.result",), "delivered": ("task.delivered",), "ignoredCompletions": ("task.completion.ignored",),
+                "stopped": ("model.child_isolated", *CAP_OPS, "task.cancel"),
+                "wakeSent": ("model.child_isolated.wake", "solver.closure.cap.wake", "static_analyst.cap.wake")}
+DELIVERY_KEYS = ("dispatched", *DELIVERY_OPS)
+CLEANUP_KEYS = ("settledOk", "settledFailed", "cleanupUnknownEvents", "cleanupUnknownFinal")
+
+
+def overlap_counts(spans: list[tuple[float, float]]) -> tuple[int, int]:
+    """(peak, strictly overlapping pairs) of half-open intervals: a zero-length one covers nothing and an end precedes a start at the same time."""
+    edges = sorted(edge for start, end in spans if end > start for edge in ((start, 1), (end, 0)))
+    active = peak = pairs = 0
+    for _, opens in edges:
+        if opens:
+            pairs += active
+            active += 1
+            peak = max(peak, active)
+        else:
+            active -= 1
+    return peak, pairs
+
+
+def model_spans(index: RunIndex) -> list[tuple[float, float]]:
+    """One [admission, settlement) interval per admitNo. A repeated record counts once, as its first occurrence; the repetition is in `call_problems`."""
+    first: dict[str, dict[int, dict[str, Any]]] = {}
+    for op in ("model.call", "model.settled"):
+        first[op] = {}
+        for event in index.ops(op):
+            number = safe_int(event["detail"].get("admitNo"), 1)
+            if number is not None:
+                first[op].setdefault(number, event)
+    spans = []
+    for number, start in first["model.call"].items():
+        end = first["model.settled"].get(number)
+        if end is not None and (end["session"], end["role"]) == (start["session"], start["role"]) and end["seq"] > start["seq"] and end["t"] >= start["t"]:
+            spans.append((start["t"], end["t"]))
+    return spans
+
+
+def tool_overlaps(progress: Stream, q: SectionQuality) -> tuple[int | None, int | None]:
+    """(sessions, pairs) of tool calls that ran at the same time in one session. Durations exist only in progress.jsonl, so the audit is never read here."""
+    spans: dict[str, list[tuple[float, float]]] = {}
+    seen: set[tuple[str, str]] = set()
+    usable = progress.available and progress.clock_ok
+    for event in progress.events:
+        if event["op"] != "tool.settled":
+            continue
+        call = text_key(event["detail"].get("callID"))
+        if call is None:
+            q.note("malformed_event", event["seq"])
+            usable = False
+            continue
+        if (event["session"], call) in seen:
+            continue  # A late cleanup confirmation, or a duplicate reported by `resource_cleanup`: never a second interval of the same call.
+        seen.add((event["session"], call))
+        raw = event["detail"].get("durationMs")
+        duration = safe_ms(raw)
+        if duration is None or duration > event["t"]:
+            q.note("interval_out_of_window" if duration is not None else "tool_duration_missing" if raw is None else "invalid_number", event["seq"])
+            usable = False
+            continue
+        spans.setdefault(event["session"], []).append((event["t"] - duration, event["t"]))
+    if not usable:
+        return None, None
+    pairs = [overlap_counts(group)[1] for group in spans.values()]
+    return known(sum(1 for n in pairs if n), progress.lossy), known(sum(pairs), progress.lossy)
+
+
+def background_deliveries(index: RunIndex, q: SectionQuality) -> dict[str, int | None]:
+    """Background executions that reached each host event, counted by execution ref and never by session order: a resumed session has several."""
+    modes: dict[str, Any] = {}
+    for event in index.ops("task.execution"):
+        ref = text_key(event["detail"].get("ref"))
+        if ref is None or event["detail"].get("mode") not in ("sync", "background"):
+            q.note("malformed_execution", event["seq"])
+        elif ref in modes:
+            q.note("duplicate_execution", event["seq"])
+        else:
+            modes[ref] = event["detail"]["mode"]
+    reached: dict[str, set[str]] = {"dispatched": {ref for ref, mode in modes.items() if mode == "background"}}
+    for key, ops in DELIVERY_OPS.items():
+        reached[key] = set()
+        for op in ops:
+            for event in index.ops(op):
+                d = event["detail"]
+                if key == "wakeSent" and d.get("outcome") != "sent":
+                    continue
+                ref = text_key(d.get("execution" if op in CAP_OPS else "ref"))
+                if ref is None:
+                    q.note("isolation_ref_missing" if op == "model.child_isolated" else "malformed_event", event["seq"])
+                elif ref not in modes:
+                    q.note("unknown_execution_ref", event["seq"])
+                elif modes[ref] == "background":
+                    reached[key].add(ref)
+    return {key: known(len(reached[key]), index.audit.lossy) for key in DELIVERY_KEYS}
+
+
+def resource_cleanup(source: Stream, q: SectionQuality) -> dict[str, int | None]:
+    """Final settlements, and unknown cleanups twice: every one that occurred, and those that no later settlement of the same call confirmed."""
+    counts = dict.fromkeys(CLEANUP_KEYS, 0)
+    settled: set[tuple[str, str]] = set()
+    unknown: set[tuple[str, str]] = set()
+    for event in source.events:
+        if event["op"] != "tool.settled":
+            continue
+        call, outcome = text_key(event["detail"].get("callID")), settle_class(event["detail"])
+        if call is None or outcome is None:
+            q.note("malformed_event", event["seq"])
+            continue
+        key = (event["session"], call)
+        if key in settled or outcome == "unknown" and key in unknown:
+            q.note("duplicate_settlement", event["seq"])
+        elif outcome == "unknown":
+            unknown.add(key)
+            counts["cleanupUnknownEvents"] += 1
+        else:
+            settled.add(key)
+            counts["settledOk" if outcome == "ok" else "settledFailed"] += 1
+    counts["cleanupUnknownFinal"] = len(unknown - settled)
+    return {key: known(value, source.lossy) for key, value in counts.items()}
+
+
+def diagnose_concurrency(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
+    q.absorb(index.identity + index.audit.problems + index.progress.problems + index.join_problems)
+    q.absorb([p for p in index.call_problems if p[0] not in CALL_PROBLEMS_WITHOUT_SPAN])
+    audit, progress = index.audit, index.progress
+    spans = model_spans(index) if audit.available and audit.clock_ok else None
+    total = union = peak = None
+    if spans is not None:
+        total, union, peak = sum(end - start for start, end in spans), covered(merge_intervals(spans)), overlap_counts(spans)[0]
+    exact = not audit.lossy and all(c["settled"] is not None for c in index.calls.values())
+    sessions, pairs = tool_overlaps(progress, q)
+    return {
+        "modelSpanSumMs": None if total is None else known(tidy(total), audit.lossy),
+        "modelSpanUnionMs": None if union is None else known(tidy(union), audit.lossy),
+        "modelAvgInFlight": total / union if exact and total is not None and union else None,
+        "modelPeakInFlight": None if peak is None else known(peak, audit.lossy),
+        "modelOverlapMs": None if total is None or union is None else known(tidy(max(0, total - union)), audit.lossy),
+        "toolSessionsWithOverlap": sessions,
+        "toolOverlapPairs": pairs,
+        # No record of the host carries the native messageID of a tool call, and closeness in time does not prove one model turn.
+        "sameTurnAttribution": "unknown",
+        "backgroundDeliveries": background_deliveries(index, q) if audit.available else None,
+        "resourceCleanup": resource_cleanup(audit if audit.available else progress, q) if audit.available or progress.available else None,
+    }
+
+
 def authoritative_result(snap: RunSnapshot) -> str:
     """Closed view of completion-results.json; the report's `solved` stays the only verdict and is never derived from this."""
     comp = snap.completion
@@ -1701,10 +1855,11 @@ def diagnose_run(snap: RunSnapshot) -> dict[str, Any]:
         index = RunIndex(snap)
         lifecycle = diagnose_lifecycle(index, qualities["lifecycle"])
         sections = {"timing": diagnose_timing(index, qualities["timing"]), "lifecycle": lifecycle, "tools": diagnose_tools(index, qualities["tools"]),
-                    "termination": diagnose_termination(index, lifecycle, qualities["termination"])}
+                    "termination": diagnose_termination(index, lifecycle, qualities["termination"]),
+                    "concurrency": diagnose_concurrency(index, qualities["concurrency"])}
         either = index.audit.available or index.progress.available
         available = {"timing": either, "lifecycle": index.audit.available, "tools": either,
-                     "termination": index.state is not None or index.audit.available}
+                     "termination": index.state is not None or index.audit.available, "concurrency": either}
     except Exception:  # A shape nobody foresaw: reported by its fixed code only, the exception text may quote run data.
         qualities = {section: SectionQuality() for section in SECTIONS}
         for q in qualities.values():
@@ -1739,7 +1894,7 @@ def render_diagnostics(position: int, diag: dict[str, Any]) -> list[str]:
     lines += table(["Section", "Quality", "Problems (code=count, first seq)"], [
         [s, diag["quality"][s]["status"], ", ".join(f"{code}={p['count']}" + (f" (seq {p['firstSeq']})" if p["firstSeq"] is not None else "")
                                                     for code, p in diag["quality"][s]["problems"].items()) or "-"] for s in SECTIONS])
-    timing, lifecycle, tools, termination = (diag[s] for s in SECTIONS)
+    timing, lifecycle, tools, termination, concurrency = (diag[s] for s in SECTIONS)
     if timing is not None:
         lines += table(["Timing", "Value"], [[key, f"{value:.2%}" if key == "coverageRatio" and value is not None else value] for key, value in timing.items()])
     if lifecycle is not None and lifecycle["byRole"] is not None:
@@ -1757,6 +1912,11 @@ def render_diagnostics(position: int, diag: dict[str, Any]) -> list[str]:
         cells = {**termination, "interruption": ", ".join(termination["interruption"]), "exposure": counts_cell(termination["exposure"]),
                  "exposureCounts": counts_cell(termination["exposureCounts"])}
         lines += table(["Termination", "Value"], [[k, v] for k, v in cells.items()])
+    if concurrency is not None:
+        rows = []
+        for key, value in concurrency.items():
+            rows += [[f"{key}.{name}", count] for name, count in value.items()] if isinstance(value, dict) else [[key, value]]
+        lines += table(["Concurrency", "Value"], rows)
     return lines
 
 
@@ -2045,6 +2205,27 @@ def self_test_lifecycle(root: Path) -> None:
     assert [e["wakeExpected"] for e in rows(d, "domain-solver")] == [True, True, False, False, False] and rows(d, "domain-solver")[3]["wakeSent"] is False, d
     assert d["timing"]["admitted"] == 6 and solver["isolationCount"] == 0, d
 
+    # V14: the model-call cap of a background static-analyst beside a running solver is its own end kind, with one wake and no isolation or closure.
+    r = SyntheticRun(root, "static-analyst")
+    r.dispatch(0, "domain-solver", "s")
+    ref = r.dispatch(5, "static-analyst", "a")
+    r.calls(r.call(1, 10, 20, "a", "static-analyst"))
+    r.log(30, "static_analyst.cap", "a", "static-analyst", {"execution": ref, "modelCalls": 1, "maxModelCalls": 1, "mode": "background", "refs": 0})
+    r.log(30, "task.cancel", "a", "static-analyst", {"ref": ref})
+    r.log(30, "model.call", "a", "static-analyst", {"error": "x"}, allow=False, reason="denied: static-analyst: model-call budget exhausted")
+    r.log(31, "task.stop.result", "a", "static-analyst", {"executionRef": ref, "state": "stopped"})
+    r.log(32, "static_analyst.cap.wake", "a", "static-analyst", {"ref": ref, "outcome": "sent"})
+    r.log(40, "task.delivered", "root", "coordinator", {"ref": ref})
+    r.finish(50)
+    d = r.diagnose()
+    (e,) = rows(d, "static-analyst")
+    assert (e["endKind"], e["capDenied"], e["stopConfirmed"], e["wakeExpected"], e["wakeSent"], e["deliveryObserved"]) == ("static_analyst_cap", True, True, True, True, True), e
+    assert (e["calls"], e["isolated"], e["closureEntered"], e["closurePhase"]) == (1, False, False, None), e
+    analyst = d["lifecycle"]["byRole"]["static-analyst"]
+    assert (analyst["dispatched"], analyst["capDenied"], analyst["wakeSent"], analyst["isolationCount"]) == (1, 1, 1, 0), analyst
+    assert d["lifecycle"]["byRole"]["other"]["dispatched"] == 0 and d["lifecycle"]["byRole"]["domain-solver"]["capDenied"] == 0, d
+    assert DENIAL_CAUSE_OF["static-analyst: model-call budget exhausted"] == "policy"
+
     # Completion failed, then the late settle, then the isolation without a ref: one isolation, tied by the launcher's record of the call.
     def late_isolation(label: str, launcher: bool = True, reused: bool = False) -> dict[str, Any]:
         r = SyntheticRun(root, label)
@@ -2265,6 +2446,69 @@ def self_test_termination(root: Path) -> None:
         assert t["usageAvailability"] == shown and t["lowerBound"] == (True if usage else None), t
 
 
+def self_test_concurrency(root: Path) -> None:
+    # Half-open model intervals: [0,80) and [40,100) overlap, [100,130) touches, [50,50) covers nothing.
+    r = SyntheticRun(root, "conc")
+    r.calls(r.call(1, 0, 80), r.call(2, 40, 100, "b"), r.call(3, 100, 130))
+    r.log(50, "model.call", "c", "coordinator", {"admitNo": 4})
+    r.log(50, "model.settled", "c", "coordinator", {"admitNo": 4, "outcome": "completed", "durationMs": 0})
+    for start, end, call, session in ((200, 240, "a", "s"), (220, 260, "b", "s"), (260, 270, "c", "s"), (265, 265, "d", "s"), (200, 260, "e", "other")):
+        r.tool(start, end, call, "http.request", session, "domain-solver")
+    for stream in (r.audit, r.progress):  # The helper logs call by call: put the records back on one clock.
+        stream.sort(key=lambda row: row.get("t", row.get("elapsedMs")))
+        for seq, row in enumerate(stream, 1):
+            row["seq"] = seq
+    r.finish(300)
+    d = r.diagnose()
+    c = d["concurrency"]
+    assert d["quality"]["concurrency"] == {"status": "complete", "problems": {}}, d["quality"]
+    assert (c["modelSpanSumMs"], c["modelSpanUnionMs"], c["modelPeakInFlight"], c["modelOverlapMs"]) == (170, 130, 2, 40) and c["modelAvgInFlight"] == 170 / 130, c
+    assert (c["toolSessionsWithOverlap"], c["toolOverlapPairs"], c["sameTurnAttribution"]) == (1, 1, "unknown"), c
+    assert c["resourceCleanup"] == {"settledOk": 5, "settledFailed": 0, "cleanupUnknownEvents": 0, "cleanupUnknownFinal": 0}, c
+    assert "| modelPeakInFlight | 2 |" in render_diagnostics(1, d) and "| resourceCleanup.settledOk | 5 |" in render_diagnostics(1, d)
+
+    # A reported duration that disagrees with the clock changes nothing here; repeated records count once and leave the section partial.
+    r = SyntheticRun(root, "conc-duplicates")
+    r.calls(r.call(1, 0, 10, durationMs=9_000), r.call(2, 5, 20, "b"))
+    assert r.diagnose()["concurrency"]["modelSpanSumMs"] == 25
+    r.log(20, "model.settled", "root", "coordinator", {"admitNo": 1, "outcome": "completed", "durationMs": 20})
+    r.log(21, "model.call", "b", "coordinator", {"admitNo": 2})
+    r.finish(30)
+    d = r.diagnose()
+    c = d["concurrency"]
+    assert (c["modelSpanSumMs"], c["modelSpanUnionMs"], c["modelPeakInFlight"], c["modelAvgInFlight"]) == (25, 20, 2, None), c
+    assert d["quality"]["concurrency"]["status"] == "partial" and {"duplicate_admission", "duplicate_settlement"} <= d["quality"]["concurrency"]["problems"].keys(), d
+
+    # Deliveries by execution ref: one session resumed, one stopped child recorded by two host events, one sync execution left out.
+    r = SyntheticRun(root, "conc-deliveries")
+    first = r.dispatch(1, "domain-solver", "bg")
+    r.log(5, "task.completion", "root", "coordinator", {"ref": first, "childID": "bg", "state": "completed"})
+    r.log(5, "task.result", "root", "coordinator", {"ref": first})
+    r.log(6, "task.delivered", "root", "coordinator", {"ref": first})
+    r.log(7, "task.completion.ignored", "root", "coordinator", {"ref": first})
+    r.log(7, "task.completion.ignored", "root", "coordinator", {"ref": first})
+    second = r.dispatch(8, "domain-solver", "bg", resume=True)
+    r.log(9, "solver.closure.cap", "bg", "domain-solver", {"execution": second})
+    r.log(9, "task.cancel", "bg", "domain-solver", {"ref": second})
+    r.log(10, "solver.closure.cap.wake", "bg", "domain-solver", {"ref": second, "outcome": "sent"})
+    sync = r.dispatch(11, "recovery-critic", "cr", "sync")
+    r.log(12, "model.child_isolated", "cr", "recovery-critic", {"ref": sync})
+    for at, call, result in ((13, "x", "cleanup_unknown"), (15, "y", "cleanup_unknown"), (17, "z", "cancelled")):
+        r.tool(at, at + 1, call, "job.run", "bg", "domain-solver", result)
+    r.log(18, "tool.settled", "bg", "domain-solver", {"callID": "x", "tool": "job.run", "result": "cancelled"})
+    r.finish(20)
+    d = r.diagnose()
+    c = d["concurrency"]
+    assert c["backgroundDeliveries"] == {"dispatched": 2, "completed": 1, "resultObserved": 1, "delivered": 1, "ignoredCompletions": 1, "stopped": 1, "wakeSent": 1}, c
+    assert c["resourceCleanup"] == {"settledOk": 0, "settledFailed": 2, "cleanupUnknownEvents": 2, "cleanupUnknownFinal": 1}, c
+    assert d["quality"]["concurrency"]["status"] == "complete", d["quality"]
+
+    # A lost event: a zero is unknown, what was seen stays a count.
+    del r.audit[1], r.progress[1]
+    c = r.diagnose()["concurrency"]
+    assert c["modelSpanSumMs"] is None and c["modelPeakInFlight"] is None and c["toolOverlapPairs"] is None and c["backgroundDeliveries"]["completed"] == 1, c
+
+
 def self_test_sources(root: Path) -> None:
     """Missing, broken, foreign and hostile sources: null, never zero, and nothing of their text in any output."""
     marker = "SYNTH-DIAG-MARKER-5e2a"
@@ -2290,7 +2534,8 @@ def self_test_sources(root: Path) -> None:
     base.tool(6, 8, "x", "http.request", "s", "domain-solver")
     base.finish(10)
     files = {"state": "state/run.json", "audit": "evidence/control-audit.json", "progress": "progress.jsonl"}
-    nothing = {"state": ("timing", "lifecycle", "termination"), "audit": ("timing", "lifecycle", "tools", "termination"), "progress": ("timing", "tools", "lifecycle")}
+    nothing = {"state": ("timing", "lifecycle", "termination"), "audit": ("timing", "lifecycle", "tools", "termination", "concurrency"),
+               "progress": ("timing", "tools", "lifecycle", "concurrency")}
     outside = root / "outside.json"
     outside.write_text(json.dumps([{"seq": 1, "marker": marker}]), encoding="utf-8")
     for key, rel in files.items():
@@ -2309,8 +2554,12 @@ def self_test_sources(root: Path) -> None:
             if key == "audit":
                 assert quality["lifecycle"]["status"] == "unavailable" and x["diagnostics"]["timing"]["admitted"] is None and x["diagnostics"]["termination"]["retryEvents"] is None, x
                 assert x["diagnostics"]["tools"]["byTool"]["http.request"]["registered"] == 1 and x["diagnostics"]["tools"]["totals"]["beforeDenied"] is None, x
+                c = x["diagnostics"]["concurrency"]
+                assert c["modelSpanSumMs"] is c["modelPeakInFlight"] is c["backgroundDeliveries"] is None and c["resourceCleanup"]["settledOk"] == 1, c
             if key == "progress":
                 assert x["diagnostics"]["timing"]["serviceWindowMs"] is None and x["diagnostics"]["timing"]["sumDurationMs"] == 4, x
+                c = x["diagnostics"]["concurrency"]
+                assert c["toolOverlapPairs"] is c["toolSessionsWithOverlap"] is None and c["modelSpanSumMs"] == 4, c
             path.unlink(missing_ok=True)
     # A link that stays inside the run is the run's own file; one bad progress line costs itself only and other sections stay complete.
     run_dir = base.write()
@@ -2327,6 +2576,7 @@ def self_test_sources(root: Path) -> None:
     absent = analyze_run(root / "runs" / "diag-absent", True)["diagnostics"]
     assert all(absent["quality"][s]["status"] == "unavailable" for s in SECTIONS), absent
     assert all(v is None for s in ("timing", "lifecycle", "tools") for v in absent[s].values()), absent
+    assert {v for k, v in absent["concurrency"].items() if k != "sameTurnAttribution"} == {None} and absent["concurrency"]["sameTurnAttribution"] == "unknown", absent
     assert absent["termination"]["interruption"] == ["unknown"] and set(absent["termination"]["exposure"].values()) == {"unknown"}, absent
 
     # An unforeseen failure reports its fixed code and never its message.
@@ -2686,7 +2936,7 @@ def self_test() -> None:
             assert f"| unknown | {shown} |" in s_md and "SYNTH-STATE-MARKER" not in json.dumps(s) + s_md, s_md
 
         # V13: `check --diagnostics` over fictional runs in the launcher's shape.
-        for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_sources):
+        for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_concurrency, self_test_sources):
             check(root)
 
     print("self-test ok")
@@ -2713,7 +2963,7 @@ def main() -> int:
     p_chk.add_argument("--manifest", help="Optional audit-manifest.json to verify.")
     p_chk.add_argument("--repo", default=".", help="Repository path (used with --manifest).")
     p_chk.add_argument("--format", choices=("md", "json"), default="md")
-    p_chk.add_argument("--diagnostics", action="store_true", help="Append timing, lifecycle, tool and termination diagnostics per run.")
+    p_chk.add_argument("--diagnostics", action="store_true", help="Append timing, lifecycle, tool, termination and concurrency diagnostics per run.")
 
     args = parser.parse_args()
     if args.cmd == "snapshot":

@@ -62,7 +62,7 @@ function setup(o: SetupOptions = {}) {
 describe('dual-layer role authorization (role-compression design §2)', () => {
   it('extracts disable: true product roles and passes them through launch; the start message no longer routes through Intake', () => {
     expect([...PRODUCT_DISABLED_ROLES]).toEqual(['intake', 'recon', 'reference', 'strategy', 'engineer']);
-    expect(ROLES).toHaveLength(9); // historical parse set stays whole
+    expect(ROLES).toHaveLength(10); // historical parse set stays whole
     expect(extractDisabledRoles({recon: {disable: true}, intake: {disable: true, description: 'x'}, coordinator: {mode: 'primary'}, strategy: {disable: 'true'}, unknown: {disable: true}}))
       .toEqual(['intake', 'recon']);
     for (const value of [undefined, null, 'agent', [], {recon: null}]) expect(extractDisabledRoles(value)).toEqual([]);
@@ -70,7 +70,7 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
     const product = join(__dirname, '../../product/opencode/opencode.json');
     if (existsSync(product)) {
       const config = JSON.parse(readFileSync(product, 'utf8')) as {agent?: unknown};
-      expect(extractDisabledRoles(config.agent).sort()).toEqual([...PRODUCT_DISABLED_ROLES].sort());
+      expect(extractDisabledRoles(config.agent).sort()).toEqual([...PRODUCT_DISABLED_ROLES, 'static-analyst'].sort()); // V14: opt-in role, shipped disabled
     }
   });
 

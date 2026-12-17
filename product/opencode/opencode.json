@@ -206,6 +206,23 @@
         "ctf_progress_note": "allow",
         "ctf_artifact_read": "allow"
       }
+    },
+    "static-analyst": {
+      "disable": true,
+      "permission": {
+        "*": "deny",
+        "doom_loop": "allow",
+        "read": "allow",
+        "skill": "allow",
+        "ctf_workspace_list": "allow",
+        "ctf_workspace_read": "allow",
+        "ctf_workspace_search": "allow",
+        "ctf_workspace_view": "allow",
+        "ctf_workspace_diff": "allow",
+        "ctf_artifact_read": "allow",
+        "ctf_experience_search": "allow",
+        "ctf_experience_read": "allow"
+      }
     }
   }
 }

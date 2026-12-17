@@ -1073,7 +1073,7 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
     const events = entries(service);
     expect(events).toHaveLength(7);
     const detail = (id: number) => events.find(r => r.detail.id === id).detail;
-    expect(detail(fact.id)).toEqual({challenge: 'X', slot: 'facts', id: fact.id, sequence: fact.sequence, text: 'plain fact'});
+    expect(detail(fact.id)).toEqual({challenge: 'X', slot: 'facts', id: fact.id, sequence: fact.sequence, text: 'plain fact', execution: 'ex-recon'});
     expect(detail(q.id)).toMatchObject({slot: 'questions', status: 'open'});
     expect(detail(closed.id)).toMatchObject({slot: 'questions', status: 'dropped', supersedes: q.id, sequence: closed.sequence});
     expect(detail(refuted.id)).toMatchObject({slot: 'refuted', premises_tested: 1, premises_assumed: 1});
@@ -1106,8 +1106,8 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
     const closed = await coordinatorNote(service, {challenge: 'Y', slot: 'questions', text: 'coordinator closes it', status: 'answered', supersedes: q.id});
     const events = entries(service);
     expect(events.map(r => r.detail)).toEqual([
-      {challenge: 'Y', slot: 'questions', id: q.id, sequence: q.sequence, status: 'open', text: 'coordinator question'},
-      {challenge: 'Y', slot: 'questions', id: closed.id, sequence: closed.sequence, status: 'answered', supersedes: q.id, text: 'coordinator closes it'}]);
+      {challenge: 'Y', slot: 'questions', id: q.id, sequence: q.sequence, status: 'open', text: 'coordinator question', execution: null},
+      {challenge: 'Y', slot: 'questions', id: closed.id, sequence: closed.sequence, status: 'answered', supersedes: q.id, text: 'coordinator closes it', execution: null}]);
     expect(events[0]).toMatchObject({role: 'coordinator', sessionID: 'root'});
     await expect(coordinatorNote(service, {challenge: 'Y', slot: 'facts', text: 'refused'})).rejects.toThrow();
     expect(entries(service)).toHaveLength(2);

@@ -19,7 +19,7 @@ import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION,
   MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackBackend } from './callback-tools.js';
-import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
+import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
 import { detectOfflineKnowledgeCandidates, knowledgeReadSignalPath, knowledgeSkillSignalName, presentOfflineKnowledgeBlock, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
 import { buildWebKnowledgeBlock, detectWebHttpHeaderReasons, detectWebMaterialSignals, fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, webCandidateFiles, WEB_CONNECTION_RESET_THRESHOLD, type CriticWebKnowledgeBlock, type WebKnowledgeBlock, type WebReasonCode } from './web-knowledge-guidance.js';
 import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
@@ -41,17 +41,17 @@ const CRITIC_REREVIEW_MIN_MINUTES = 3;
 const SOLVER_CLOSURE_GRACE_EXHAUSTED = 'solver_closure_grace_exhausted';
 /** G §4.7 initial values: refused connections per challenge before the TCP recheck (0 disables), and the minimum span between the first and the latest. */
 export const DEFAULT_TARGET_UNREACHABLE = { refusals: 10, spanMs: 300000 };
-import { JobManager, JobRefused, ToolContainers, type JobBinding } from './job-tools.js';
-import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactSource } from './artifact-tools.js';
+import { JobManager, JobRefused, stripExcerptsTail, ToolContainers, type JobBinding } from './job-tools.js';
+import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactSource, type Publication } from './artifact-tools.js';
 import { VerificationResults,fixEvidence } from './verification-results.js';
 import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts, type PackageManifest } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
 import { ModelReliabilityTracker, effectiveModelReliability, isValidReportedUsage, modelReliabilityBudgetError, parseModelEvent, validTokens as validUsageTokens, type SessionStatusLike } from './model-reliability.js';
-import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, writeWorkspace, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
+import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
 import { CRITIC_HISTORY_MAX, PROGRESS_NOTE_CHALLENGE_MAX, criticReviewApplies, fingerprintJson, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, type CriticReview } from './progress-ledger.js';
 
-export const ROLES = ['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic'] as const;
+export const ROLES = ['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic', 'static-analyst'] as const;
 export type Role = typeof ROLES[number];
 /** Role-compression design §2: product roles disabled by product config; still parseable for history, never authorizable. */
 export const PRODUCT_DISABLED_ROLES = ['intake', 'recon', 'reference', 'strategy', 'engineer'] as const satisfies readonly Role[];
@@ -63,7 +63,23 @@ const PROCESS_ARTIFACT_THRESHOLD=16*1024;
 const FILE_LAUNDERING_WARNING='tested premises cite only file-sourced artifacts; publish execution output directly via artifact.publish(source="job"|"http") rather than copying output into work/';
 /** Role-review design §3.6 (r22): non-blocking; a refutation without its tested scope invites later over-generalization. */
 const MISSING_REFUTATION_SCOPE_WARNING='refuted entry omits scope; state the exact tested scope, layer, or filter criteria so later reviews do not over-generalize';
-const CHALLENGE_ROLES: readonly Role[] = ['recon', 'domain-solver', 'engineer', 'verifier'];
+const CHALLENGE_ROLES: readonly Role[] = ['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst'];
+/** V14: roles whose calls enter the shared investigation history. The static-analyst never writes there, nor has payloads auto-published. */
+const PROCESS_RECORDING_ROLES: readonly Role[] = ['recon', 'domain-solver', 'engineer', 'verifier'];
+/** V14: every managed solver tool of the read-only static-analyst; all others are refused whatever the product config grants. */
+const STATIC_ANALYST_TOOLS: readonly string[] = ['workspace.list', 'workspace.read', 'workspace.search', 'workspace.view', 'workspace.diff', 'artifact.read'];
+const STATIC_ANALYST_DEFAULT_MAX_CALLS = 12;
+const STATIC_ANALYST_CAP_EXHAUSTED = 'static_analyst_model_calls_exhausted';
+/** `fixed` covers the parts that only a full projection repeats (method index and offline candidates). */
+interface StaticAnalystBase { fixed: string; workbook: WorkbookBase | null; publications: Map<string, string>; webHash?: string }
+/** Cleans the free text of a workbook note again at presentation, so later-added secrets are covered; ids, refs and statuses stay as stored. */
+function cleanWorkbookNote(note: any, clean: (text: string) => string): any {
+  if (!note || typeof note !== 'object') return note;
+  const out = { ...note };
+  for (const key of ['text', 'scope', 'test']) if (typeof out[key] === 'string') out[key] = clean(out[key]);
+  if (Array.isArray(out.premises)) out.premises = out.premises.map((p: any) => p && typeof p.statement === 'string' ? { ...p, statement: clean(p.statement) } : p);
+  return out;
+}
 const isRole = (value: unknown): value is Role => typeof value === 'string' && (ROLES as readonly string[]).includes(value);
 
 /** C design section 5: only the coordinator dispatches, and it may dispatch every other role. */
@@ -109,6 +125,9 @@ const READ_PATH_HINT_NO_WORKSPACE = 'read is limited to the Skill directory; you
 /** V9-3: fixed hint of a Recovery Critic `artifact.read` whose ref is an http/job resource of this run instead of a published artifact. */
 const CRITIC_UNPUBLISHED_RESOURCE_HINT = 'ref is an unpublished http/job resource, not a published artifact; recovery-critic artifact.read only reads published artifact refs (artifact.publish).';
 
+/** V14: the one refusal of a Recovery Critic `artifact.read` while settled-output reads are on. Every failure gets this same text, so it tells nothing about which refs exist. */
+export const CRITIC_SETTLED_READ_GENERIC_HINT = 'the request does not name output that recovery-critic can read in this run. Pass a published ref, or a cleanly settled http/job resource with its challenge (and stream stdout or stderr for a job); pass nextCursor unchanged.';
+
 /** V8 §2.2: closed enum and integers of one failed hop; never request or response content. */
 const transportHint = (d: HttpTransportDiagnostics) =>
   `phase=${d.phase} durationMs=${d.durationMs} bytesReceived=${d.bytesReceived}${d.statusCode !== undefined ? ` status=${d.statusCode}` : ''}`;
@@ -117,6 +136,8 @@ export class ControlDenied extends Error {
   /** Model-visible message; `dispatch` and `read path` denials carry only their hard-coded reason (+ fixed hint),
    * never dynamic detail; `connection reset` adds only the transport phase and counters. Audit keeps the bare form in `auditMessage`. */
   readonly auditMessage: string;
+  /** V14: closed class of the fixed code, for audit statistics only; never derived from `detail` and never shown to a model. */
+  readonly category: DenialCategory;
   constructor(code: string, readonly detail?: string, hint?: string) {
     const bare = code === 'budget' ? 'budget denied' : `denied: ${code}`;
     const fixedHint = FIXED_HINTS[code];
@@ -124,8 +145,11 @@ export class ControlDenied extends Error {
       : (code === 'read path' || code === 'connection refused' || code === 'connection reset' || code === 'callback session active limit' || code === 'artifact source') && hint ? `${bare}. ${hint}`
       : fixedHint ? `${bare}. ${fixedHint}` : bare);
     this.auditMessage = bare;
+    this.category = DENIAL_CATEGORY_BY_CODE.get(code) ?? 'other';
   }
 }
+
+export type DenialCategory = 'policy' | 'closure' | 'budget' | 'dispatch' | 'validation' | 'artifact_source' | 'transport' | 'state' | 'other';
 
 export interface RunBudget {
   /** Upper bound on admitted model calls (release profile `maxSteps`, transitional mapping). */
@@ -192,6 +216,18 @@ export interface RunBudget {
   maxChildReliabilityStops?: number;
   /** V4 §2.4: true refuses oracle-first completion (every trusted submission needs a Verifier result). Absent means false. */
   requireVerification?: boolean;
+  /** V14: least binding time (ms, 1000..600000) a new or resumed domain-solver/recovery-critic/static-analyst dispatch may start with; exactly this much is allowed. Absent means OFF. */
+  minDispatchRemainingMs?: number;
+  /** V14 opt-in: `job.run` with `wait_ms` and no `completion: 'terminal'` returns a running handle. Never for a Verifier. Absent/false refuses it. */
+  allowAsyncJobs?: boolean;
+  /** V14 opt-in: the read-only static-analyst role, at most one per challenge, beside an active domain-solver. Absent/false disables the role. */
+  allowParallelStaticAnalysis?: boolean;
+  /** V14: model calls per static-analyst execution (1..30, default 12); requires allowParallelStaticAnalysis true. */
+  staticAnalystMaxModelCalls?: number;
+  /** V14 opt-in: Recovery Critic reads of cleanly settled, unpublished http/job output. Absent/false keeps published refs only. */
+  allowCriticSettledOutputRead?: boolean;
+  /** V14 opt-in: host-counted inventory line in the hand-back of a locally stopped child. Absent/false keeps the existing notice and its timing. */
+  allowIsolationSalvageSummary?: boolean;
 }
 
 export interface Binding {
@@ -261,14 +297,24 @@ interface Resource { run: string; sessionID: string; /** Undefined only for the 
   /** r36: `outputSources` keys (HTTP captures) created by this call; their `seq` moves to the `tool.settled` record when the call settles. */
   outputKeys?: string[]; controller: AbortController; deadline: number; execution?: string; timer?: ReturnType<typeof setTimeout>; done?: Promise<unknown>; detachRpc?: () => void;
   /** Hashed/structured facts of the captured result (status, body sha256, sizes) feeding outcomeFingerprint; never raw bytes. */
-  outcome?: Record<string, unknown> }
+  outcome?: Record<string, unknown>;
+  /** V14: registration order of a domain-solver http.request/job.run within its execution, and whether the stagnation bookkeeping took its outcome. */
+  outcomeOrder?: number; outcomeRecorded?: boolean;
+  /** V14: the call was once settled as `cleanup_unknown`, even if a late confirmation followed. */
+  hadCleanupUnknown?: boolean;
+  /** V14: an opt-in async `job.run`, whose RPC returns while the job may still run. */
+  background?: boolean }
 interface TaskStopResult { state: 'stopped' | 'unknown' | 'completed' | 'failed'; resources: 'settled' | 'unknown'; sessionAbort: 'confirmed' | 'unknown' | 'not_required'; executionRef?: string }
 interface ReconTurns { admittedTurns: number; state: 'exploration' | 'closure' | 'exhausted' }
 interface ReconStop { reason: string; refs: string[]; result?: TaskStopResult }
 /** Role-review design §3.2 (M5): mechanical phase of one domain-solver execution; a new execution (new ref) starts in exploration. */
 interface SolverClosure { state: 'exploration' | 'closure'; reason?: string;
   /** V12-2: when closure was entered, and the model calls admitted since. */
-  enteredAt?: number; closureCalls: number; lastOutcomeKey?: string; streak: number; seenArtifactHashes: Set<string> }
+  enteredAt?: number; closureCalls: number; lastOutcomeKey?: string; streak: number; seenArtifactHashes: Set<string>;
+  /** V14: outcomes are judged in registration order, so concurrent calls give the same streak whatever order they settle in. Orders up to `evaluatedUpTo` are done; orders up to `resetFloor` no longer count. */
+  nextOutcomeOrder: number; evaluatedUpTo: number; resetFloor: number; settledOutcomes: Map<number, SettledOutcome> }
+/** `break`: the call's outcome is unknown, so it neither extends a streak nor blocks the ones behind it. */
+type SettledOutcome = { kind: 'fingerprint'; tool: string; fingerprint: string } | { kind: 'break' };
 /** r32: instantaneous per-challenge time-reserve fact (see challengeTimeReserve). */
 interface ChallengeTimeReserve {
   active: boolean; mode: 'full' | 'no_candidate'; effectiveReserveMs: number; fullReserveMs: number; noCandidateReserveMs?: number;
@@ -277,17 +323,67 @@ interface ChallengeTimeReserve {
 /** Tools a domain-solver in closure may no longer start: new exploration only. Publication, workbook, reads and cancellation stay usable. */
 const SOLVER_CLOSURE_DENIED = ['http.request', 'http.batch', 'job.run', 'callback.create'];
 const SOLVER_CLOSURE_DENIAL = 'solver closure: exploration disabled — publish needed materials, update workbook, and hand back to Coordinator';
+const SOLVER_CLOSURE_GRACE_DENIAL = 'solver closure: grace budget exhausted';
+const STATIC_ANALYST_CAP_DENIAL = 'static-analyst: model-call budget exhausted';
+const RECON_EXHAUSTED_DENIAL = 'recon closure: model-call budget exhausted';
+const RECON_CLOSURE_DENIAL = 'recon closure: exploration disabled — publish needed materials and hand off';
+const ASYNC_JOBS_DENIAL = 'async jobs disabled';
+const isAsyncJob = (name: string, args: Record<string, unknown>): boolean => name === 'job.run' && args.wait_ms !== undefined && args.completion !== 'terminal';
+/** V14: exact fixed codes only; a code not listed (including refusals with a composed text) is `other`. */
+const DENIAL_CATEGORY_BY_CODE: ReadonlyMap<string, DenialCategory> = new Map(Object.entries({
+  budget: ['budget', 'job limit; remainingJobs=0', 'http run total', 'http rate', 'http limit', 'http body pacing concurrency', STATIC_ANALYST_CAP_DENIAL,
+    'callback session active limit', 'callback challenge active limit', 'callback run active limit', 'callback session total limit', 'callback challenge total limit', 'callback run total limit'],
+  closure: [SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL],
+  dispatch: ['dispatch'],
+  artifact_source: ['artifact source'],
+  policy: ['tool not permitted', 'read path', 'workspace path', 'http batch disabled', 'http body pacing disabled', 'http body pacing not allowed in batch', ASYNC_JOBS_DENIAL,
+    'callback respond disabled', 'callback http static disabled', 'callback unconfigured', 'callback prohibited'],
+  transport: ['connection reset', 'connection refused', 'tls verification failed', 'rpc abandoned', 'timeout', 'cancelled'],
+  validation: ['call id', 'tool timeout', 'job completion', 'job arguments', 'artifact arguments', 'prepare arguments', 'cursor', 'argv', 'malformed request', 'context placement'],
+  state: ['run stopped', 'stale parent', 'duplicate tool call', 'verification execution', 'verification version', 'verification role', 'verification job', 'verification evidence',
+    'preparation', 'artifact execution', 'package execution', 'static-analyst execution', 'fixed candidate changed', 'job not settled', 'callback tcp port in use', 'deadline']
+} satisfies Partial<Record<DenialCategory, string[]>>).flatMap(([category, codes]) => codes.map(code => [code, category as DenialCategory] as const)));
 interface Execution { mode: 'sync' | 'background'; source: ChildSource; resultFacts: ChildResult | null; recon?: ReconTurns; reconStop?: ReconStop;
   /** V4 §2.5: local stop of this child after an isolated model reliability failure; handed back like a recon stop. */
   reliabilityStop?: ReconStop;
   /** V12-2: local stop after the post-closure admissions were used up; never a model reliability failure. */
-  closureCapStop?: ReconStop; version?: string; ref: string; run: string; parent: string; callID: string; role: Role; challengeId?: string; dispatchedAt?: number; modelCalls?: number; childID?: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'cancelled'; delivered: boolean; noticeMessageID?: string; delivery?: 'queued' | 'consumed' | 'suppressed' | 'stop_reply'; lateResult?: string; initialOutput?: string; result?: string;
+  closureCapStop?: ReconStop;
+  /** V14: local stop after the model calls of one static-analyst execution were used up; never a model reliability failure. */
+  staticAnalystCapStop?: ReconStop; version?: string; ref: string; run: string; parent: string; callID: string; role: Role; challengeId?: string; dispatchedAt?: number; modelCalls?: number; childID?: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'cancelled'; delivered: boolean; noticeMessageID?: string; delivery?: 'queued' | 'consumed' | 'suppressed' | 'stop_reply'; lateResult?: string; initialOutput?: string; result?: string;
   /** V6.1 §1.1: wake state of the idle parent after a background reliability isolation; absent for every other execution. */
-  isolationNotice?: 'pending' | 'sent' | 'delivered' | 'failed'; isolationNoticeSentAt?: number; isolationNoticeQueuedAt?: number }
+  isolationNotice?: 'pending' | 'sent' | 'delivered' | 'failed'; isolationNoticeSentAt?: number; isolationNoticeQueuedAt?: number;
+  /** V14: final inventory of a locally stopped execution, plain data only (this record is structuredClone'd). */
+  salvageSealed?: ExecutionSalvageSummary }
+/** V14: host counters of one execution. Integers, HTTP status codes and publication refs only; never text, paths, URLs or arguments. */
+interface ExecutionTelemetry {
+  published: number; publishedRefs: string[]; workbookEntries: number;
+  http: { ok: number; failed: number; statusCodes: Record<string, number> };
+  job: { exited: number; timedOut: number; other: number; exitCodes: number[] };
+  cleanupUnknown: number;
+}
+export interface ExecutionSalvageSummary extends ExecutionTelemetry { execution: string;
+  /** The child stop had not finished when this view was taken. */
+  stopPending?: true;
+  /** The child stop itself failed; the counts are what the host had recorded by then. */
+  stopFailed?: true }
+const TELEMETRY_STATUS_KEYS = 8, TELEMETRY_EXIT_CODES = 16, TELEMETRY_PUBLISHED_REFS = 16;
+/** V14: UTF-8 byte cap of the inventory line handed to the parent. */
+export const SALVAGE_LINE_MAX_BYTES = 256;
+/** One fixed-format line; refs are dropped from the tail until it fits, and counts are clamped so the fixed part always does. */
+export function formatSalvageLine(s: ExecutionSalvageSummary): string {
+  const n = (value: number) => String(Math.min(value, 999_999));
+  const head = `salvage(exec=${s.execution}): pub=${n(s.published)} wb=${n(s.workbookEntries)} http=${n(s.http.ok)}/${n(s.http.failed)} job=${n(s.job.exited)}/${n(s.job.timedOut)}/${n(s.job.other)} unk=${n(s.cleanupUnknown)}` +
+    (s.stopPending ? ' stop_pending=true' : '') + (s.stopFailed ? ' stop_failed=true' : '');
+  for (let count = s.publishedRefs.length; count > 0; count--) {
+    const line = `${head} refs=[${s.publishedRefs.slice(0, count).join(',')}]`;
+    if (Buffer.byteLength(line) <= SALVAGE_LINE_MAX_BYTES) return line;
+  }
+  return head;
+}
 /** The local stop of an execution, whichever host rule caused it; handed back through the one native notice path. */
-const localStopFor = (e: Execution): ReconStop | undefined => e.reconStop ?? e.reliabilityStop ?? e.closureCapStop;
+const localStopFor = (e: Execution): ReconStop | undefined => e.reconStop ?? e.reliabilityStop ?? e.closureCapStop ?? e.staticAnalystCapStop;
 /** Audit op of the parent wake after a stopped background child. */
-type ParentWakeOp = 'model.child_isolated.wake' | 'solver.closure.cap.wake';
+type ParentWakeOp = 'model.child_isolated.wake' | 'solver.closure.cap.wake' | 'static_analyst.cap.wake';
 /** Result-delivery view of a synchronous dispatch. Identity, source and facts live only on its Execution (the accessors below), so the two cannot disagree. */
 interface SyncCall {parent:string;callID:string;role:Role;execution:string;childID?:string;source:ChildSource;state: 'active' | 'reading' | 'done'; fingerprint:string;displayed:boolean;facts?:ChildResult|null}
 interface Preparation {sessionID:string;execution:string;version:string;directory:string;metadata:{path:string;sha256:string;size:number}[];files:{path:string;sha256:string;size:number}[]}
@@ -501,6 +597,19 @@ export class ControlService {
   private readonly usageGaps = new Set<string>();
 
   private readonly resources = new Map<string, Resource>();
+  /** V14, by resource key: resolves once a `job.run` has stored its terminal result and settled (or failed to start). Kept apart from Resource, which is snapshotted. */
+  private readonly resourceTerminalDone = new Map<string, Promise<void>>();
+  /** V14, by child session: the cancellation of background jobs an ended execution left running. The session is not resumed while it is listed. */
+  private readonly cleaningSessions = new Map<string, Promise<void>>();
+  /** V14, by execution ref: refs this execution itself published, whoever produced the content. */
+  private readonly publishedByExecution = new Map<string, Set<string>>();
+  /** V14: refs of successful `artifact.publish` calls only, never packages, exports, hand-off parts or automatic history snapshots. */
+  private readonly explicitPublishedRefs = new Set<string>();
+  private readonly executionTelemetry = new Map<string, ExecutionTelemetry>();
+  /** V14, by execution ref: settles with the sealed inventory once the child stop ended. Only present with allowIsolationSalvageSummary. */
+  private readonly salvageReady = new Map<string, Promise<ExecutionSalvageSummary>>();
+  /** V14, by execution ref: the line a native notice delivered; never rewritten afterwards. */
+  private readonly salvageDelivered = new Map<string, string>();
   private readonly http = new Map<string, ReturnType<typeof createHttpTools>>();
   /** G §5.6: what http.request actually sent per challenge target. */
   readonly httpLedger: HttpLedger;
@@ -535,8 +644,9 @@ export class ControlService {
   /**
    * Host-captured outputs by resource ref (HTTP capture id or job id). r36: `settled` marks a ref citable as workbook evidence (HTTP at capture;
    * a job only at a known terminal result, never `cleanup_unknown`); `seq` is the audit seq of its `tool.settled` record once settled.
+   * V14: `cleanlySettled` is stricter: the whole call ended by itself, was never aborted and never had an unknown cleanup.
    */
-  private readonly outputSources = new Map<string, {source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; seq: number; terminalResult?: string}>();
+  private readonly outputSources = new Map<string, {source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; cleanlySettled: boolean; seq: number; terminalResult?: string}>();
   /** Display-only numbers at a hand-back boundary, all from existing host records; carries no advice. */
   private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean } {
     const now = Date.now(), dispatches: Record<string, number> = {};
@@ -603,6 +713,19 @@ export class ControlService {
     return !this.reachability.fact(challenge);
   }
   publicationSnapshot() { return this.publications.snapshot(); }
+  /** V14: the one rule for what a static-analyst may see of `published/`, shared by its projection and every read tool. */
+  private isStaticAnalystVisiblePublication(run: string, challenge: string, p: Publication): boolean {
+    return this.explicitPublishedRefs.has(p.ref) && p.source.run === run && p.source.challenge === challenge && p.source.kind !== 'recon' && p.source.kind !== 'package';
+  }
+  /** Publications of the bound challenge this binding may list, search or be shown. */
+  private visiblePublications(binding: Binding, run: string): Publication[] {
+    return this.publicationSnapshot().filter(p => p.source.run === run && p.source.challenge === binding.challengeId &&
+      (binding.role !== 'static-analyst' || this.isStaticAnalystVisiblePublication(run, binding.challengeId!, p)));
+  }
+  /** Refuses a ref outside that set; an internal publication is answered exactly like an unknown one. Other roles keep the publisher's own checks. */
+  private checkVisibleRef(binding: Binding, run: string, ref: unknown): void {
+    if (binding.role === 'static-analyst' && !this.visiblePublications(binding, run).some(p => p.ref === ref)) throw new ControlDenied('artifact source');
+  }
   private source(binding: Binding, kind: ArtifactSource['kind'], resource: string, execution?: string): ArtifactSource {
     const e=execution ?? [...this.executions.values()].find(e=>e.childID===binding.sessionID && e.state==='running')?.ref;
     if(!e) throw new ControlDenied('artifact execution');
@@ -613,7 +736,8 @@ export class ControlService {
   private readonly toolContainers?: ToolContainers;
   private readonly disabledRoles: ReadonlySet<Role>;
   constructor(private readonly options: ControlOptions) {
-    this.disabledRoles = new Set(options.disabledRoles ?? []);
+    // V14: the opt-in is checked here too, so a directly constructed service has the same default as a launched run.
+    this.disabledRoles = new Set([...(options.disabledRoles ?? []), ...(options.budget.allowParallelStaticAnalysis === true ? [] : ['static-analyst' as const])]);
     for (const [name, value] of [['isolationNoticeAckMs', options.isolationNoticeAckMs], ['isolationWakeTimeoutMs', options.isolationWakeTimeoutMs]] as const)
       if (value !== undefined && !(Number.isSafeInteger(value) && value >= 1)) throw new Error(`invalid ${name}`);
     this.isolationNoticeAckMs = options.isolationNoticeAckMs ?? 5_000;
@@ -653,6 +777,8 @@ export class ControlService {
     if (options.budget.allowHttpBodyPacing !== undefined && typeof options.budget.allowHttpBodyPacing !== 'boolean') throw new Error('invalid budget.allowHttpBodyPacing');
     const graceError = solverClosureGraceBudgetError(options.budget as unknown as Record<string, unknown>);
     if (graceError) throw new Error(`invalid ${graceError}`);
+    const concurrencyError = concurrencyBudgetError(options.budget as unknown as Record<string, unknown>);
+    if (concurrencyError) throw new Error(`invalid ${concurrencyError}`);
     const reliabilityError = modelReliabilityBudgetError(options.budget as unknown as Record<string, unknown>);
     if (reliabilityError) throw new Error(`invalid ${reliabilityError}`);
     this.modelReliability = new ModelReliabilityTracker(effectiveModelReliability(options.budget), {
@@ -736,7 +862,9 @@ export class ControlService {
         execution.reliabilityStop = this.localStop(execution, binding, localReason);
         this.releaseParentWait(execution, localReason);
       }
-      return { execution, stopped: this.stopChild(binding, !execution) };
+      const stopped = this.stopChild(binding, !execution);
+      if (execution) this.beginSalvage(execution, stopped);
+      return { execution, stopped };
     }).then(async step => {
       if (!step) return undefined;
       const { execution } = step;
@@ -745,8 +873,13 @@ export class ControlService {
         if (execution?.reliabilityStop) execution.reliabilityStop.result = result;
         this.record(sessionID, 'model.child_isolated', true, undefined, { reason: localReason, role: target.role, challenge: target.challengeId ?? null,
           ref: execution?.ref ?? null, mode: execution?.mode ?? null, refs: execution?.reliabilityStop?.refs.length ?? 0,
-          isolatedStops: this.modelReliability.isolatedChildStops, stopState: result.state, sessionAbort: result.sessionAbort, resources: result.resources });
+          isolatedStops: this.modelReliability.isolatedChildStops, stopState: result.state, sessionAbort: result.sessionAbort, resources: result.resources,
+          ...(execution?.salvageSealed ? { salvage: execution.salvageSealed } : {}) });
         return result;
+      } catch (error) {
+        if (execution?.salvageSealed) this.record(sessionID, 'model.child_isolated', false, 'stop failed', { reason: localReason, role: target.role, challenge: target.challengeId ?? null,
+          ref: execution.ref, mode: execution.mode, refs: execution.reliabilityStop?.refs.length ?? 0, isolatedStops: this.modelReliability.isolatedChildStops, salvage: execution.salvageSealed });
+        throw error;
       } finally {
         if (execution?.mode === 'background' && execution.isolationNotice !== undefined)
           await this.wakeStoppedChildParent(execution, sessionID, localReason, { role: target.role, challenge: target.challengeId ?? null }, 'model.child_isolated.wake', signal);
@@ -755,10 +888,70 @@ export class ControlService {
     this.isolatedChildStops.set(sessionID, isolated);
     return isolated;
   }
-  /** Stop facts of one execution: the reason and the artifacts its session published for the bound challenge in this run. */
+  /** Stop facts of one execution: the reason and the refs this execution itself published for the bound challenge in this run (V14: not those of an earlier turn of the session, nor automatic history snapshots). */
   private localStop(execution: Execution, binding: Binding, reason: string): ReconStop {
-    return { reason, refs: this.publicationSnapshot().filter(p => p.source.sessionID === binding.sessionID &&
-      p.source.run === execution.run && p.source.challenge === binding.challengeId).map(p => p.ref) };
+    const published = this.publishedByExecution.get(execution.ref);
+    return { reason, refs: published ? this.publicationSnapshot().filter(p => published.has(p.ref) && p.source.sessionID === binding.sessionID &&
+      p.source.run === execution.run && p.source.challenge === binding.challengeId).map(p => p.ref) : [] };
+  }
+  /** Called right after an explicit artifact.publish or package.publish linearized; automatic `recon` snapshots never come here. */
+  private notePublished(execution: string, ref: string): void {
+    const refs = this.publishedByExecution.get(execution) ?? new Set<string>();
+    refs.add(ref); this.publishedByExecution.set(execution, refs);
+    const telemetry = this.telemetry(execution);
+    telemetry.published++;
+    if (telemetry.publishedRefs.length < TELEMETRY_PUBLISHED_REFS && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(ref)) telemetry.publishedRefs.push(ref);
+  }
+  private telemetry(execution: string): ExecutionTelemetry {
+    let telemetry = this.executionTelemetry.get(execution);
+    if (!telemetry) {
+      telemetry = { published: 0, publishedRefs: [], workbookEntries: 0, http: { ok: 0, failed: 0, statusCodes: {} }, job: { exited: 0, timedOut: 0, other: 0, exitCodes: [] }, cleanupUnknown: 0 };
+      this.executionTelemetry.set(execution, telemetry);
+    }
+    return telemetry;
+  }
+  /** One call lands in one bucket: an unknown cleanup stays counted as unknown even if it is confirmed later. */
+  private countSettled(resource: Resource, result: string, exitCode: number | null | undefined, jobTerminalConfirmed: boolean): void {
+    const http = resource.tool === 'http.request' || resource.tool === 'http.batch';
+    if (!resource.execution || (!http && resource.tool !== 'job.run')) return;
+    const telemetry = this.telemetry(resource.execution);
+    if (result === 'cleanup_unknown') { telemetry.cleanupUnknown++; return; }
+    if (http) {
+      const items = resource.tool === 'http.batch' && Array.isArray(resource.outcome?.results) ? resource.outcome.results as unknown[]
+        : Array.from({ length: resource.httpSlots ?? 1 }, () => result === 'completed' ? resource.outcome?.status : undefined);
+      for (const status of items) {
+        if (typeof status !== 'number') { telemetry.http.failed++; continue; }
+        telemetry.http.ok++;
+        if (!Number.isInteger(status) || status < 100 || status > 599) continue;
+        const codes = telemetry.http.statusCodes, key = String(status);
+        if (codes[key] === undefined && Object.keys(codes).length >= TELEMETRY_STATUS_KEYS) {
+          // The first overflow folds the rarest code into `other`, so the table never exceeds its key limit.
+          if (codes.other === undefined) {
+            const rarest = Object.keys(codes).reduce((a, b) => codes[b]! < codes[a]! ? b : a);
+            codes.other = codes[rarest]!; delete codes[rarest];
+          }
+          codes.other++;
+        } else codes[key] = (codes[key] ?? 0) + 1;
+      }
+      return;
+    }
+    const state = jobTerminalConfirmed ? result : 'other';
+    if (state === 'exited') telemetry.job.exited++; else if (state === 'timed_out') telemetry.job.timedOut++; else telemetry.job.other++;
+    if (typeof exitCode === 'number' && Number.isSafeInteger(exitCode) && telemetry.job.exitCodes.length < TELEMETRY_EXIT_CODES) telemetry.job.exitCodes.push(exitCode);
+  }
+  /**
+   * V14 (opt-in): at the stop decision, starts the one inventory of this execution. It is sealed only after the child stop ended, so cancelled
+   * calls and unknown cleanups are counted; later events never change it. Never rejects. A no-op without allowIsolationSalvageSummary.
+   */
+  private beginSalvage(execution: Execution, stopped?: Promise<unknown>): void {
+    if (this.options.budget.allowIsolationSalvageSummary !== true || this.salvageReady.has(execution.ref)) return;
+    const seal = (failed: boolean) => execution.salvageSealed = { execution: execution.ref, ...structuredClone(this.telemetry(execution.ref)), ...(failed ? { stopFailed: true as const } : {}) };
+    this.salvageReady.set(execution.ref, stopped ? stopped.then(() => seal(false), () => seal(true)) : Promise.resolve(seal(true)));
+  }
+  /** The inventory line as it stands now; never waits for the child stop, which may itself be waiting for this notice. */
+  private salvageLine(execution: Execution): string | undefined {
+    if (!this.salvageReady.has(execution.ref)) return undefined;
+    return formatSalvageLine(execution.salvageSealed ?? { execution: execution.ref, ...structuredClone(this.telemetry(execution.ref)), stopPending: true });
   }
   /** Synchronously ends the parent's wait for a locally stopped execution; a background one is marked for exactly one wake. */
   private releaseParentWait(execution: Execution, reason: string): void {
@@ -793,8 +986,10 @@ export class ControlService {
     }
     if (!plan) return;
     const what = op === 'solver.closure.cap.wake' ? `Host stopped background child session after its closure hand-back allowance was used up (${localReason}); not a model failure.`
+      : op === 'static_analyst.cap.wake' ? `Host stopped background child session after its model-call allowance was used up (${localReason}); not a model failure.`
       : `Host isolated background child session (${localReason}).`;
-    const text = `<task id="${plan.childID}" state="error">\n<summary>Background task failed: [ctf:${e.ref}]</summary>\n<result>${what} Check workbook, publications and remaining budget before deciding next step.</result>\n</task>`;
+    const salvage = this.salvageLine(e);
+    const text = `<task id="${plan.childID}" state="error">\n<summary>Background task failed: [ctf:${e.ref}]</summary>\n<result>${what} Check workbook, publications and remaining budget before deciding next step.${salvage ? `\n${salvage}` : ''}</result>\n</task>`;
     let outcome: 'sent' | 'failed' | 'skipped';
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
@@ -903,7 +1098,9 @@ export class ControlService {
     }
     return { adapter, target };
   }
-  resourceSnapshot() { return [...this.resources.values()].map(({ controller: _c, timer: _t, done: _d, detachRpc: _detach, ...record }) => record); }
+  resourceSnapshot() {
+    return [...this.resources.values()].map(({ controller: _c, timer: _t, done: _d, detachRpc: _detach, outcomeOrder: _order, outcomeRecorded: _recorded, hadCleanupUnknown: _unknown, background: _background, ...record }) => record);
+  }
   private serial<T>(fn: () => T): Promise<T> {
     const result = this.tail.then(fn); this.tail = result.catch(() => undefined); return result;
   }
@@ -972,9 +1169,9 @@ export class ControlService {
               const child = e.childID ? this.bindings.get(e.childID) : undefined;
               const localStop = localStopFor(e);
               if (e.parent !== sessionID || e.noticeMessageID !== body.messageID || e.delivery !== 'queued' || !child || child.state !== 'active' && !localStop || Date.now() >= child.expiresAt) throw new ControlDenied('completion correlation');
-              const f = e.resultFacts!;
+              const f = e.resultFacts!, salvage = this.salvageDelivered.get(ref);
               return { ref: e.ref, role: e.role, completeness: f.completeness, reason: f.reason, finish: f.finish, textChars: f.completeness === 'unknown' ? null : f.textChars, source: e.source.status,
-                decisionFacts: this.decisionFacts(e), ...(localStop ? { localStop } : {}) };
+                decisionFacts: this.decisionFacts(e), ...(localStop ? { localStop } : {}), ...(salvage ? { salvage } : {}) };
             });
             return completionDisplays.length ? { bound: true, completionDisplays } : { bound: true };
           }
@@ -1007,7 +1204,8 @@ export class ControlService {
       if (operation === 'model.call') this.clearAttemptedPendingSkillRefs(sessionID, body.contextDeliveries);
       try { await this.recordProcess(this.bindings.get(sessionID), operation, body, 'error', {error:String(error)}); } catch { /* preserve original failure; no side effect has been newly admitted */ }
       const denied = error instanceof ControlDenied ? error : new ControlDenied(error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused ? error.code : 'control error', String(error));
-      this.record(sessionID, operation, false, denied.auditMessage, { tool: body.tool, callID: body.callID, error: denied.detail }); throw denied;
+      this.record(sessionID, operation, false, denied.auditMessage, { tool: body.tool, callID: body.callID, error: denied.detail,
+        ...(operation === 'tool.before' || operation === 'tool.execute' ? { denialCategory: denied.category } : {}) }); throw denied;
     }
   }
 
@@ -1048,7 +1246,7 @@ export class ControlService {
     throw new ControlDenied('history persistence failed; exploration paused for challenge');
   }
   private async recordProcess(binding:Binding|undefined,op:string,body:Record<string,unknown>,status:string,result?:unknown) {
-    const store=this.options.experienceStore;if(!store||!binding||!CHALLENGE_ROLES.includes(binding.role)||!binding.challengeId)return;
+    const store=this.options.experienceStore;if(!store||!binding||!PROCESS_RECORDING_ROLES.includes(binding.role)||!binding.challengeId)return;
     const raw=String(body.tool??''),name=raw.startsWith('ctf_')?MANAGED_TOOLS.find(n=>`ctf_${n.replaceAll('.','_')}`===raw)??raw:raw;
     if(!['tool.before','tool.execute'].includes(op)||name.startsWith('recon.')||name.startsWith('experience.'))return;
     if(status==='running')this.checkReconTool(binding,name);
@@ -1061,6 +1259,8 @@ export class ControlService {
       }
       else if(op==='tool.execute'||status==='error') {
         const state=name==='job.run'&&result&&typeof result==='object'?(result as any).state:status;
+        // V14: tails are for the calling session's reply only and never enter the shared history.
+        if(name==='job.run')result=stripExcerptsTail(result);
         const payload=await this.prepareProcessPayload(binding,store,scope,result,'result');
         store.finish(scope,state??status,result,{...(state==='running'?{priority:10}:{}),prepared:payload});
       }
@@ -1078,7 +1278,7 @@ export class ControlService {
         this.recordCompletedSkill(binding,rawName,part.callID);
       }
     }
-    if(!CHALLENGE_ROLES.includes(binding.role)||!binding.challengeId)return;
+    if(!PROCESS_RECORDING_ROLES.includes(binding.role)||!binding.challengeId)return;
     if(String(part.tool).startsWith('ctf_recon_')||String(part.tool).startsWith('ctf_experience_'))return;
     const scope=this.processScope(binding,{callID:part.callID,messageID:part.messageID}),store=this.options.experienceStore;
     if(!store)return;
@@ -1335,10 +1535,12 @@ export class ControlService {
     const has_test=entry.slot==='hypotheses'&&typeof a.test==='string'&&a.test.trim()?true:undefined;
     const cleaned=redactProgressText(String(store.clean(String(a.text??''))),this.options.redactions),chars=Array.from(cleaned);
     const text=chars.length>COORDINATOR_LINE?chars.slice(0,COORDINATOR_LINE-1).join('')+'…':cleaned;
+    const binding=this.bindings.get(sessionID),execution=binding?this.turnExecution(binding)?.ref??null:null;
     this.record(sessionID,'workbook.entry',true,undefined,{challenge,slot:entry.slot,id:Number(note.id),sequence:Number(note.sequence),
       ...(entry.status===undefined?{}:{status:entry.status}),...(typeof a.supersedes==='number'?{supersedes:a.supersedes}:{}),
       ...(entry.premises?{premises_tested:entry.premises.filter(p=>p.status==='tested').length,premises_assumed:entry.premises.filter(p=>p.status==='assumed').length,tested_non_exec}:{}),
-      ...(evidence_kinds?{evidence_kinds}:{}),...(has_test?{has_test}:{}),text});
+      ...(evidence_kinds?{evidence_kinds}:{}),...(has_test?{has_test}:{}),text,execution});
+    if(execution)this.telemetry(execution).workbookEntries++;
     this.resetSolverStreak(sessionID);
     // Role-compression design §3.4: non-blocking; artifact.publish stays the only content-evidence contract.
     // r22: a refutation (a refuted entry, or a hypothesis marked refuted, including one written through supersedes) without a non-blank scope of its own.
@@ -1353,7 +1555,7 @@ export class ControlService {
     // questions for a named challenge of this run. The args are checked in executeManaged. Verifier stays independent.
     const noteByCoordinator=name==='recon.note'&&binding.role==='coordinator';
     if(name.startsWith('recon.')&&!noteByCoordinator&&(!binding.challengeId||!(name==='recon.read'?['recon','domain-solver','engineer']:['recon','domain-solver']).includes(binding.role)))throw new ControlDenied('tool not permitted');
-    if(name.startsWith('experience.')&&!['recon','domain-solver','engineer','reference'].includes(binding.role))throw new ControlDenied('tool not permitted');
+    if(name.startsWith('experience.')&&!['recon','domain-solver','engineer','reference','static-analyst'].includes(binding.role))throw new ControlDenied('tool not permitted');
     this.checkReconTool(binding,name);
   }
   /** Per session: projection versions it may still have visible (delta bases) and prepared texts it may report as delivered. */
@@ -1618,7 +1820,8 @@ export class ControlService {
       if(!a.allow||a.op!=='context.presented'||(lastRedirectSeq!==null&&a.seq<=lastRedirectSeq))continue;
       const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
       const sr=d?.skill_references as Record<string,unknown>|undefined;
-      if(!d||d.challenge!==challenge||!sr||!Array.isArray(sr.files))continue;
+      // V14: what a static-analyst was shown never counts as delivered to the solving roles.
+      if(!d||a.role==='static-analyst'||d.challenge!==challenge||!sr||!Array.isArray(sr.files))continue;
       for(const f of sr.files)if(typeof f==='string')out.add(f);
     }
     return out;
@@ -1738,13 +1941,14 @@ export class ControlService {
    * Pure read against `committed ∪ pending`: never mutates delivery state directly; callers record pending state only
    * after the prepared projection succeeds, and `model.call` admission promotes pending to committed.
    * Deliberately outside every version digest (presence must not flip dedup).
+   * V14: a static-analyst gets the dispatch trigger only; it neither records loads nor receives or feeds peer relays.
    */
   private async takeSkillReferences(binding: Binding): Promise<{ assembled: AssembledSkillReferences; updates: Array<{ name: string; files: string[]; seq: number }> } | undefined> {
-    if (!this.contextSettings().skillReferences || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
+    if (!this.contextSettings().skillReferences || !['recon', 'domain-solver', 'reference', 'static-analyst'].includes(binding.role)) return undefined;
     const ownLoads = (this.sessionSkillLoads.get(binding.sessionID)?.skills ?? []).map(s => s.name);
     // r36: a same-challenge Coordinator redirect cuts peer force: only peer loads recorded after it still relay to this session.
     const lastRedirectSeq = binding.challengeId ? this.latestRedirectSeq(binding.challengeId) : null;
-    const peerLoads = binding.challengeId
+    const peerLoads = binding.challengeId && binding.role !== 'static-analyst'
       ? [...this.sessionSkillLoads.values()]
           .filter(e => e.sessionID !== binding.sessionID && e.challengeId === binding.challengeId && ['recon', 'domain-solver', 'reference'].includes(e.role))
           .flatMap(e => e.skills.filter(s => lastRedirectSeq === null || s.auditSeq > lastRedirectSeq).map(s => ({ name: s.name, order: e.order })))
@@ -2019,6 +2223,59 @@ export class ControlService {
     else ControlService.remember(this.contextPrepared,binding.sessionID,ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID}),detail,64);
     return {text,version};
   }
+  /** V14, per session: versions a static-analyst may still have visible, as delta bases. */
+  private readonly staticAnalystBases=new Map<string,Map<string,StaticAnalystBase>>();
+  /**
+   * V14: the read-only projection of a static-analyst. Holds workbook entries, explicitly published refs, the method index, advisory candidates
+   * and dispatch-named Skill references; never the step index, raw arguments or results, other sessions' work or internal publications.
+   */
+  private async prepareStaticAnalystContext(binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
+    const run=this.options.runId??'run',challenge=findChallenge(this.options.challenges??[],binding.challengeId),placement=body.placement,compacting=placement==='compacting';
+    const store=this.options.experienceStore,settings=this.contextSettings();
+    const clean=(text:string)=>redactProgressText(store?String(store.clean(text)):text,this.options.redactions);
+    const methodIndex=settings.methodIndex?formatMethodIndex(await this.getInstalledSkills()):[];
+    const offline=await this.offlineCandidates(challenge,clean),web=await this.webCandidates(challenge);
+    const skillRefsResult=compacting?undefined:await this.takeSkillReferences(binding),skillRefs=skillRefsResult?.assembled;
+    this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
+    if(signal?.aborted)throw new ControlDenied('rpc abandoned');
+    // Read after the last await, so the workbook and the publications are of one moment.
+    const publications=this.visiblePublications(binding,run).map(p=>({ref:p.ref,kind:p.source.kind,sha256:p.sha256,size:p.size}));
+    const host=this.workbookHost(binding,challenge,publications);
+    const workbook=store&&settings.workbook?workbookView(store.workbookRecords(run,challenge.id).map(r=>({...r,note_json:cleanWorkbookNote(r.note_json,clean)})),
+      'static-analyst',{...host,goal:{...host.goal,materials:host.goal.materials.map(clean)}}):null;
+    const fixed={...(methodIndex.length?{method_index:methodIndex}:{}),...(offline?{offline_knowledge_candidates:offline}:{})};
+    const webField=web?{web_knowledge_candidates:web}:{},webHash=web?digest(web):undefined,fixedHash=digest(fixed);
+    const version=digest({role:binding.role,workbook:workbook?.view??null,publications,...fixed,...webField});
+    const base:StaticAnalystBase={fixed:fixedHash,workbook:workbook?workbookBase(workbook.view,digest):null,publications:new Map(publications.map(p=>[p.ref,digest(p)])),...(webHash?{webHash}:{})};
+    if(compacting)this.resetSkillReferences(binding.sessionID);
+    ControlService.remember(this.staticAnalystBases,binding.sessionID,version,base,16);
+    this.projectionFailures.delete(binding.sessionID);
+    const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
+    if(!compacting&&visible===version&&!skillRefs)return {version,unchanged:true};
+    const known=compacting||!visible?undefined:this.staticAnalystBases.get(binding.sessionID)?.get(visible);
+    // A changed fixed part, or a Web block that disappeared, cannot be expressed as a delta: full projection.
+    const prior=known&&known.fixed===fixedHash&&!!known.workbook===!!workbook&&(known.webHash===webHash||web)?known:undefined;
+    const workbookPart=workbook&&prior?workbookDelta(workbook.view,base.workbook!,prior.workbook!):null;
+    const changedPublications=prior?{upserted:publications.filter(p=>prior.publications.get(p.ref)!==base.publications.get(p.ref)),removed:[...prior.publications.keys()].filter(ref=>!base.publications.has(ref))}:undefined;
+    const payload=prior
+      ?{mode:'delta',version,base_version:visible,...(changedPublications!.upserted.length||changedPublications!.removed.length?{state:{publications:changedPublications}}:{}),
+        ...(workbookPart?{workbook:workbookPart}:{}),...(prior.webHash!==webHash?webField:{}),...(skillRefs?{skill_references:skillRefs.block}:{})}
+      :{mode:'full',version,state:{publications},...(workbook?{workbook:workbook.view}:{}),...fixed,...webField,...(skillRefs?{skill_references:skillRefs.block}:{})};
+    const text='[CTF investigation context]\n'+JSON.stringify(payload),sendsWeb=!!web&&(!prior||prior.webHash!==webHash);
+    const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:challenge.id,version,
+      ...(prior?{base_version:visible}:{}),mode:payload.mode,placement,publication_count:publications.length,
+      ...(methodIndex.length&&!prior?{method_index_count:methodIndex.length}:{}),...(offline&&!prior?{offline_knowledge_candidates:summarizeOfflineCandidateAudit(offline)}:{}),...(sendsWeb?{web_knowledge_candidates:summarizeWebCandidateAudit(web!)}:{}),
+      ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`),triggers:skillRefs.delivered.map(d=>d.trigger)}}:{}),
+      ...(workbook?{workbook:{sent:prior?workbookPart?'entries':false:'full',included_ids:workbook.included_ids,omitted_ids:workbook.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),chars:workbook.chars}}:{}),
+      sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
+    if(compacting)this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
+    else {
+      const deliveryKey=ControlService.deliveryKey({version,placement,messageID:body.messageID,callID:body.callID});
+      ControlService.remember(this.contextPrepared,binding.sessionID,deliveryKey,detail,64);
+      if(skillRefsResult)this.recordPendingSkillRefs(binding.sessionID,deliveryKey,skillRefsResult.updates);
+    }
+    return {text,version,...(visible===version&&skillRefs?{supplement:true}:{})};
+  }
   private prepareContextSerialized(binding:Binding,body:Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
     if(signal?.aborted)return Promise.reject(new ControlDenied('rpc abandoned'));
     const previous=this.sessionContextQueue.get(binding.sessionID)??Promise.resolve();
@@ -2038,6 +2295,7 @@ export class ControlService {
     if(binding.role==='coordinator'){if(store&&this.contextSettings().workbook)return this.prepareCoordinatorContext(binding,body,store);return this.prepareReferenceContext(binding,body,signal);}
     if(binding.role==='reference')return this.prepareReferenceContext(binding,body,signal);
     if(binding.role==='verifier'&&binding.challengeId)return this.prepareVerifierContext(binding,body,signal);
+    if(binding.role==='static-analyst'&&binding.challengeId)return this.prepareStaticAnalystContext(binding,body,signal);
     if(!store||!binding.challengeId||!['recon','domain-solver','engineer'].includes(binding.role)){this.projectionFailures.delete(binding.sessionID);return {};}
     const run=this.options.runId??'run',challenge=findChallenge(this.options.challenges??[],binding.challengeId);
     const rows=store.allRecords(run,binding.challengeId);
@@ -2215,7 +2473,7 @@ export class ControlService {
     if (this.stopping) return this.stopping;
     this.stopReason = reason;
     this.modelReliability.finalizeAll(reason, Date.now());
-    for (const e of this.executions.values()) if (e.state === 'starting' || e.state === 'running') { e.state = 'cancelled'; e.delivered = true; e.delivery = 'suppressed'; }
+    for (const e of this.executions.values()) if (e.state === 'starting' || e.state === 'running') { e.state = 'cancelled'; e.delivered = true; e.delivery = 'suppressed'; this.solverClosures.get(e.ref)?.settledOutcomes.clear(); }
     for (const e of this.executions.values()) if (e.delivery === 'queued') e.delivery = 'suppressed';
     this.declarations.clear();
     this.pending.clear();
@@ -2270,7 +2528,7 @@ export class ControlService {
     const existing = this.childStops.get(child.sessionID); if (existing) return existing;
     const execution = [...this.executions.values()].reverse().find(e => e.childID === child.sessionID);
     if (!forceRevoke && execution && (execution.state === 'completed' || execution.state === 'failed')) return Promise.resolve({ state: execution.state, resources: this.resourceSnapshot().some(r => r.sessionID === child.sessionID && r.state !== 'settled') ? 'unknown' : 'settled', sessionAbort: 'not_required', executionRef: execution.ref });
-    if (execution && (execution.state === 'starting' || execution.state === 'running')) { execution.state = 'cancelled'; execution.delivered = true; execution.delivery = 'stop_reply'; this.record(child.sessionID, 'task.cancel', true, undefined, { ref: execution.ref, callID: execution.callID }); }
+    if (execution && (execution.state === 'starting' || execution.state === 'running')) { execution.state = 'cancelled'; execution.delivered = true; execution.delivery = 'stop_reply'; this.solverClosures.get(execution.ref)?.settledOutcomes.clear(); this.record(child.sessionID, 'task.cancel', true, undefined, { ref: execution.ref, callID: execution.callID }); }
     child.state = 'revoked';
     this.clearDispatchState(child.sessionID);
     this.record(child.sessionID, 'revoke', true);
@@ -2467,6 +2725,7 @@ export class ControlService {
     }
     const turn = this.turnExecution(binding);
     if (turn && binding.role === 'domain-solver') this.admitClosureCall(binding, turn);
+    if (binding.role === 'static-analyst') this.admitStaticAnalystCall(binding, turn);
     if (turn) turn.modelCalls = (turn.modelCalls ?? 0) + 1;
     // M5 model-call trigger: this call is admitted; later new exploration in the same execution is refused.
     const afterCalls = this.options.budget.solverClosureAfterModelCalls, afterTurnMs = this.options.budget.solverClosureAfterTurnMs;
@@ -2508,19 +2767,44 @@ export class ControlService {
     this.modelReliability.superseded(binding.sessionID, now);
     this.record(binding.sessionID, 'solver.closure.cap', true, undefined, { challengeId: turn.challengeId, execution: turn.ref, closureReason: closure.reason,
       closureCalls: closure.closureCalls, closureElapsedMs, ...(graceCalls !== undefined ? { graceCalls } : {}), ...(graceMs !== undefined ? { graceMs } : {}), mode: turn.mode, refs: stop.refs.length });
-    void (async () => {
-      try { stop.result = await this.stopChild(binding); }
-      catch (error) {
-        // Fail closed: the child stays refused and its execution terminal, so the wake below still hands the stop facts back.
-        binding.state = 'revoked';
-        if (turn.state === 'starting' || turn.state === 'running') { turn.state = 'cancelled'; turn.delivered = true; turn.delivery = 'stop_reply'; }
-        this.record(binding.sessionID, 'task.stop.result', false, 'stop failed', String(error));
-      } finally {
-        if (turn.mode === 'background' && turn.isolationNotice !== undefined)
-          await this.wakeStoppedChildParent(turn, binding.sessionID, localReason, { role: binding.role, challenge: binding.challengeId ?? null }, 'solver.closure.cap.wake');
-      }
-    })();
-    throw new ControlDenied('solver closure: grace budget exhausted');
+    void this.stopCappedChild(binding, turn, stop, localReason, 'solver.closure.cap');
+    throw new ControlDenied(SOLVER_CLOSURE_GRACE_DENIAL);
+  }
+  /**
+   * V14: the per-execution model-call limit of a static-analyst, judged before anything is counted. Without exactly one running execution the
+   * limit cannot be attributed, so the call is refused. Beyond the limit the child is stopped like a post-closure cap.
+   */
+  private admitStaticAnalystCall(binding: Binding, turn: Execution | undefined): void {
+    if (!turn) throw new ControlDenied('static-analyst execution');
+    const maxModelCalls = this.options.budget.staticAnalystMaxModelCalls ?? STATIC_ANALYST_DEFAULT_MAX_CALLS, modelCalls = turn.modelCalls ?? 0;
+    if (modelCalls < maxModelCalls) return;
+    const stop = this.localStop(turn, binding, STATIC_ANALYST_CAP_EXHAUSTED);
+    turn.staticAnalystCapStop = stop;
+    this.releaseParentWait(turn, STATIC_ANALYST_CAP_EXHAUSTED);
+    this.modelReliability.superseded(binding.sessionID, Date.now());
+    this.record(binding.sessionID, 'static_analyst.cap', true, undefined, { challengeId: turn.challengeId, execution: turn.ref, modelCalls, maxModelCalls, mode: turn.mode, refs: stop.refs.length });
+    void this.stopCappedChild(binding, turn, stop, STATIC_ANALYST_CAP_EXHAUSTED, 'static_analyst.cap');
+    throw new ControlDenied(STATIC_ANALYST_CAP_DENIAL);
+  }
+  /** Outside the state queue: stops a child whose call limit was reached, seals its inventory and wakes a background parent once. Never throws. */
+  private async stopCappedChild(binding: Binding, turn: Execution, stop: ReconStop, localReason: string, op: 'solver.closure.cap' | 'static_analyst.cap'): Promise<void> {
+    try {
+      const stopped = this.stopChild(binding);
+      this.beginSalvage(turn, stopped);
+      stop.result = await stopped;
+    } catch (error) {
+      this.beginSalvage(turn); // Only effective when stopChild threw before it returned a promise.
+      // Fail closed: the child stays refused and its execution terminal, so the wake below still hands the stop facts back.
+      binding.state = 'revoked';
+      if (turn.state === 'starting' || turn.state === 'running') { turn.state = 'cancelled'; turn.delivered = true; turn.delivery = 'stop_reply'; }
+      this.record(binding.sessionID, 'task.stop.result', false, 'stop failed', String(error));
+    } finally {
+      const salvage = turn.salvageSealed;
+      if (salvage) this.record(binding.sessionID, `${op}.settled`, salvage.stopFailed !== true, salvage.stopFailed ? 'stop failed' : undefined,
+        { challengeId: turn.challengeId, execution: turn.ref, ...(stop.result ? { stopState: stop.result.state } : {}), salvage });
+      if (turn.mode === 'background' && turn.isolationNotice !== undefined)
+        await this.wakeStoppedChildParent(turn, binding.sessionID, localReason, { role: binding.role, challenge: binding.challengeId ?? null }, `${op}.wake`);
+    }
   }
 
   private reconQuota(binding: Binding): ReconTurns | undefined {
@@ -2548,7 +2832,7 @@ export class ControlService {
 
   private checkReconExhausted(binding: Binding, quota: ReconTurns): void {
     if (quota.state !== 'exhausted') return;
-    const reason = 'recon closure: model-call budget exhausted';
+    const reason = RECON_EXHAUSTED_DENIAL;
     const execution = this.reconExecution(binding);
     execution.reconStop = { reason, refs: this.publicationSnapshot().filter(p => p.source.sessionID === binding.sessionID &&
       p.source.run === execution.run && p.source.challenge === binding.challengeId).map(p => p.ref) };
@@ -2569,7 +2853,7 @@ export class ControlService {
     if (!quota) return;
     this.checkReconExhausted(binding, quota);
     if (quota.state === 'closure' && !['workspace.list', 'workspace.read', 'workspace.write', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'recon.read', 'recon.note', 'callback.poll', 'callback.close'].includes(name)) {
-      throw new ControlDenied('recon closure: exploration disabled — publish needed materials and hand off');
+      throw new ControlDenied(RECON_CLOSURE_DENIAL);
     }
   }
 
@@ -2585,7 +2869,7 @@ export class ControlService {
   }
   private solverClosure(execution: Execution): SolverClosure {
     let closure = this.solverClosures.get(execution.ref);
-    if (!closure) { closure = { state: 'exploration', closureCalls: 0, streak: 0, seenArtifactHashes: new Set() }; this.solverClosures.set(execution.ref, closure); }
+    if (!closure) { closure = { state: 'exploration', closureCalls: 0, streak: 0, seenArtifactHashes: new Set(), nextOutcomeOrder: 0, evaluatedUpTo: 0, resetFloor: 0, settledOutcomes: new Map() }; this.solverClosures.set(execution.ref, closure); }
     return closure;
   }
   private enterSolverClosure(sessionID: string, execution: Execution, closure: SolverClosure, reason: string, detail: Record<string, unknown>, now: number = Date.now()): void {
@@ -2648,17 +2932,43 @@ export class ControlService {
     if (!SOLVER_CLOSURE_DENIED.includes(name)) { this.refreshSolverClosure(binding); return; }
     if (this.refreshSolverClosure(binding)?.state === 'closure') throw new ControlDenied(SOLVER_CLOSURE_DENIAL);
   }
-  /** Stagnation trigger (M5): consecutive identical (tool, outcomeFingerprint) settles of http.request/job.run in one execution. */
-  private noteSolverOutcome(resource: Resource, outcomeFingerprint: string): void {
-    const threshold = this.options.budget.solverStagnationThreshold;
-    if (threshold === undefined || (resource.tool !== 'http.request' && resource.tool !== 'job.run') || !resource.execution) return;
+  /** V14: gives a domain-solver http.request/job.run its place in the stagnation order, at registration and inside the state queue. */
+  private registerOutcomeOrder(resource: Resource): void {
+    if (this.options.budget.solverStagnationThreshold === undefined || (resource.tool !== 'http.request' && resource.tool !== 'job.run') || !resource.execution) return;
     const execution = this.executions.get(resource.execution);
-    if (!execution || execution.role !== 'domain-solver') return;
-    const closure = this.solverClosure(execution), key = `${resource.tool}:${outcomeFingerprint}`;
-    closure.streak = closure.lastOutcomeKey === key ? closure.streak + 1 : 1;
-    closure.lastOutcomeKey = key;
-    if (closure.streak >= threshold) this.enterSolverClosure(resource.sessionID, execution, closure, 'stagnation',
-      { trigger: 'stagnation', streak: closure.streak, threshold, tool: resource.tool, outcomeFingerprint });
+    if (execution?.role !== 'domain-solver') return;
+    resource.outcomeOrder = ++this.solverClosure(execution).nextOutcomeOrder;
+    resource.outcomeRecorded = false;
+  }
+  /**
+   * Stagnation trigger (M5): consecutive identical (tool, outcomeFingerprint) results of http.request/job.run in one execution, judged in
+   * registration order (V14). Idempotent per call for this bookkeeping only: settleResource() itself still accepts a late cleanup confirmation.
+   */
+  private recordStagnationOutcome(resource: Resource, outcome: SettledOutcome): void {
+    if (resource.outcomeOrder === undefined || resource.outcomeRecorded) return;
+    resource.outcomeRecorded = true;
+    const execution = this.executions.get(resource.execution!);
+    if (execution?.state !== 'running') return; // An ended execution has no streak left to judge.
+    const closure = this.solverClosure(execution);
+    if (closure.state !== 'exploration' || resource.outcomeOrder <= closure.resetFloor) return;
+    closure.settledOutcomes.set(resource.outcomeOrder, outcome);
+    this.advanceStagnation(resource.sessionID, execution, closure);
+  }
+  /** Consumes the gap-free run of settled outcomes after `evaluatedUpTo`; an earlier call still in flight holds back the later ones. */
+  private advanceStagnation(sessionID: string, execution: Execution, closure: SolverClosure): void {
+    const threshold = this.options.budget.solverStagnationThreshold!;
+    for (let next; (next = closure.settledOutcomes.get(closure.evaluatedUpTo + 1)) !== undefined;) {
+      closure.settledOutcomes.delete(++closure.evaluatedUpTo);
+      if (next.kind === 'break') { closure.streak = 0; closure.lastOutcomeKey = undefined; continue; }
+      const key = `${next.tool}:${next.fingerprint}`;
+      closure.streak = closure.lastOutcomeKey === key ? closure.streak + 1 : 1;
+      closure.lastOutcomeKey = key;
+      if (closure.streak < threshold) continue;
+      this.enterSolverClosure(sessionID, execution, closure, 'stagnation',
+        { trigger: 'stagnation', streak: closure.streak, threshold, tool: next.tool, outcomeFingerprint: next.fingerprint });
+      closure.settledOutcomes.clear();
+      return;
+    }
   }
   /** A workbook entry or a newly hashed publication breaks the streak while still exploring; closure lasts until this execution hands back. */
   private resetSolverStreak(sessionID: string, artifactSha256?: string): void {
@@ -2669,7 +2979,12 @@ export class ControlService {
       if (closure.seenArtifactHashes.has(artifactSha256)) return;
       closure.seenArtifactHashes.add(artifactSha256);
     }
-    if (closure.state === 'exploration') { closure.streak = 0; closure.lastOutcomeKey = undefined; }
+    if (closure.state !== 'exploration') return;
+    closure.streak = 0; closure.lastOutcomeKey = undefined;
+    // V14: calls registered before this progress, in flight or already settled, belong to the streak it broke.
+    closure.resetFloor = closure.nextOutcomeOrder;
+    closure.evaluatedUpTo = Math.max(closure.evaluatedUpTo, closure.resetFloor);
+    for (const order of closure.settledOutcomes.keys()) if (order <= closure.resetFloor) closure.settledOutcomes.delete(order);
   }
 
   private toolBefore(binding: Binding, body: Record<string, unknown>): unknown {
@@ -2810,7 +3125,7 @@ export class ControlService {
       const maxJobs = this.options.budget.maxToolJobs, prefetchedMounts = this.prefetchedMountTargets();
       const jobBudget = maxJobs === undefined ? {} : { admittedJobs: this.admittedJobs, maxToolJobs: maxJobs, remainingJobs: Math.max(0, maxJobs - this.admittedJobs) };
       const reply = {...progressDigest(this.audit, { runId: this.options.runId ?? 'run', redactions: this.options.redactions, limit: typeof args.limit === 'number' ? args.limit : undefined,
-        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.callbackUsage(),...(timeReserve?{timeReserve}:{})};
+        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.callbackUsage(),...(timeReserve?{timeReserve}:{}),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
       // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
       // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
       const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
@@ -2951,6 +3266,7 @@ export class ControlService {
       (name === 'package.publish' && !['domain-solver','engineer'].includes(binding.role)) ||
       (name === 'package.read' && !['domain-solver','engineer','verifier'].includes(binding.role)) ||
       (['package.prepare','verification.report'].includes(name) && binding.role !== 'verifier')) throw new ControlDenied('tool not permitted');
+    if (binding.role === 'static-analyst' && !STATIC_ANALYST_TOOLS.includes(name)) throw new ControlDenied('tool not permitted');
     if (!this.options.challenges?.some(c => c.id === binding.challengeId)) throw new ControlDenied('challenge outside run');
   }
 
@@ -2961,8 +3277,16 @@ export class ControlService {
       return value;
     };
     if (name === 'job.run') {
+      // Both limits are judged here whichever of them sets the wait, so a bad value never costs a job admission.
+      bounded(args.timeout_ms, 60000, 600000);
       bounded(args.wait_ms, 5000, 30000, 0);
       if (args.completion !== undefined && args.completion !== 'terminal') throw new ControlDenied('job completion');
+      // A prepared package belongs to a Verifier's execution; from any other role it was silently ignored.
+      if (args.preparation !== undefined && binding.role !== 'verifier') throw new ControlDenied('job arguments');
+      if (isAsyncJob(name, args)) {
+        if (this.options.budget.allowAsyncJobs !== true) throw new ControlDenied(ASYNC_JOBS_DENIAL);
+        if (binding.role === 'verifier') throw new ControlDenied('job arguments');
+      }
     }
     const wait = name === 'http.request' || name === 'http.batch' ? bounded(args.timeout_ms, 15000, 60000) :
       name === 'job.run' ? (args.completion === 'terminal' || args.wait_ms === undefined
@@ -2990,6 +3314,7 @@ export class ControlService {
     // V12-1: single calls only, judged before the batch is registered, so a refused batch sends none of its items.
     if (name === 'http.batch' && Array.isArray(args.requests) && args.requests.some(item => (item as { body_pacing?: unknown } | null | undefined)?.body_pacing !== undefined))
       throw new ControlDenied('http body pacing not allowed in batch');
+    if (name === 'artifact.read' && binding.role !== 'recovery-critic' && (args.challenge !== undefined || args.stream !== undefined)) throw new ControlDenied('artifact arguments');
     const paced = name === 'http.request' && args.body_pacing !== undefined;
     if (paced && !this.httpBodyPacingEnabled()) throw new ControlDenied('http body pacing disabled');
     this.checkReconTool(binding, name);
@@ -3029,10 +3354,15 @@ export class ControlService {
       name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) :
       name === 'callback.poll' ? Math.min(typeof args.wait_ms === 'number' ? args.wait_ms : 0, 10000) + 5000 : 15000;
     const operation: Resource = { run: this.options.runId ?? 'run', sessionID: binding.sessionID, challengeId: binding.challengeId, callID: call, tool: name,
-      ...(name === 'http.request' || name === 'http.batch' ? { httpSlots: batchSize } : {}), ...(paced ? { paced: true } : {}),
+      ...(name === 'http.request' || name === 'http.batch' ? { httpSlots: batchSize } : {}), ...(paced ? { paced: true } : {}), ...(isAsyncJob(name, args) ? { background: true } : {}),
       execution: [...this.executions.values()].find(e => e.childID === binding.sessionID && e.state === 'running')?.ref,
       state: 'active', controller: new AbortController(), deadline: Math.min(binding.expiresAt, Date.now() + duration) };
     this.resources.set(key, operation);
+    this.registerOutcomeOrder(operation);
+    // V14: a job may outlive this RPC and the execution, so its terminal row is bound to the identity that started it.
+    const pinnedScope = name === 'job.run' ? this.processScope(binding, { callID: call }) : undefined;
+    let terminalDone = (): void => undefined;
+    if (name === 'job.run') this.resourceTerminalDone.set(key, new Promise<void>(resolve => { terminalDone = resolve; }));
     const safeArgs = summarizeToolArgs(name, args, this.options.redactions);
     this.record(binding.sessionID, 'tool.registered', true, undefined, { callID: call, tool: name, challengeId: binding.challengeId, deadline: operation.deadline, safeArgs: safeArgs.summary, argFingerprint: safeArgs.fingerprint });
     if (name === 'http.request' || name === 'http.batch') this.httpLedger.registered(binding.challengeId!, this.httpTarget(binding));
@@ -3053,8 +3383,7 @@ export class ControlService {
             return page;
           }
           const roots = this.roots(binding);
-          await Promise.all([mkdir(roots.workDir, { recursive: true }), mkdir(roots.publishedDir, { recursive: true }),
-            ...(roots.callbacksDir ? [mkdir(roots.callbacksDir, { recursive: true })] : [])]);
+          await this.createRoots(binding, roots);
           operation.controller.signal.throwIfAborted(); this.live(binding);
           // Preparation can await while another model admission crosses the boundary. No exploration has started yet.
           this.checkReconTool(binding, name);
@@ -3080,7 +3409,7 @@ export class ControlService {
             // V5 §2.1.2: closed reasons of the final response headers only (redirect hops are not observed).
             this.observeWebHttpHeaders(challengeId,(response as {headers?:unknown}).headers);
             operation.outcome={status:captured.http.status,bodySha256:createHash('sha256').update(captured.bytes).digest('hex'),bodyBytes:captured.bytes.length,complete:captured.complete};
-            if(operation.execution) {this.outputSources.set(resource,{source:{...this.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,seq:this.seq});operation.outputKeys=[resource];}
+            if(operation.execution) {this.outputSources.set(resource,{source:{...this.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:this.seq});operation.outputKeys=[resource];}
             result=operation.execution?{...response,resource}:response;
           } else if (name === 'http.batch') {
             const items = args.requests as Array<Record<string, unknown>>;
@@ -3110,7 +3439,7 @@ export class ControlService {
                 if (!captured) throw new ControlDenied('http capture');
                 this.observeWebHttpHeaders(challengeId, (response as { headers?: unknown }).headers);
                 if (operation.execution) {
-                  this.outputSources.set(itemResource, {source:{...this.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,seq:this.seq});
+                  this.outputSources.set(itemResource, {source:{...this.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:this.seq});
                   (operation.outputKeys ??= []).push(itemResource);
                 }
                 return { ok: true, ...response, ...(operation.execution ? { resource: itemResource } : {}) };
@@ -3139,7 +3468,7 @@ export class ControlService {
               association={version:e.version,preparation:args.preparation,execution:e.ref,argv:args.argv,files:preparation.files,metadata:preparation.metadata,before:'matched',after:'pending',continuousIntegrity:'unknown',undeclaredDependencies:'unknown'};
               this.record(binding.sessionID,'verification.job.input',true,undefined,structuredClone(association));
             }
-            result = await this.jobs.run(jobBinding, args, { signal: operation.controller.signal, deadline: operation.deadline, onRegistered: job => { operation.job = job; if(operation.execution) this.outputSources.set(job,{source:{...this.source(binding,'job',job,operation.execution),callID:call},settled:false,seq:this.seq}); } });
+            result = await this.jobs.run(jobBinding, args, { signal: operation.controller.signal, deadline: operation.deadline, onRegistered: job => { operation.job = job; if(operation.execution) this.outputSources.set(job,{source:{...this.source(binding,'job',job,operation.execution),callID:call},settled:false,cleanlySettled:false,seq:this.seq}); } });
             const done = this.jobs.waitSettled(jobBinding, operation.job!).then(async terminal=>{
               // Keep the existing verification record/evidence shape; excerpts are reply-only diagnostics.
               const {excerpts,...snapshot}=terminal;
@@ -3151,13 +3480,17 @@ export class ControlService {
             });
             keep = true;
             void done.then(snapshot => {
-              try {if(this.options.experienceStore && CHALLENGE_ROLES.includes(binding.role))this.options.experienceStore.finish(this.processScope(binding,{callID:call}),snapshot.reapIncomplete?'unknown':snapshot.state,snapshot);}
+              try {if(this.options.experienceStore && PROCESS_RECORDING_ROLES.includes(binding.role))this.options.experienceStore.finish(pinnedScope!,snapshot.reapIncomplete?'unknown':snapshot.state,stripExcerptsTail(snapshot));}
               catch(error){this.pauseProcess(binding,call);throw error;}
               finally {
                 this.settleResource(operation, snapshot.reapIncomplete ? 'cleanup_unknown' : snapshot.state, snapshot.exitCode,
                   this.jobs.terminalStreams(jobBinding, snapshot.job), { state: snapshot.state, signal: snapshot.signal, digests: this.jobs.streamDigests(jobBinding, snapshot.job) }, !snapshot.reapIncomplete);
               }
-            }).catch(error=>this.record(binding.sessionID,'process.terminal',false,'storage failure',String(error)));
+            }, error => {
+              // The terminal result itself could not be read: the job's cleanup stays unknown instead of leaving the call active forever.
+              this.settleResource(operation, 'cleanup_unknown');
+              throw error;
+            }).catch(error=>this.record(binding.sessionID,'process.terminal',false,'storage failure',String(error))).catch(()=>undefined).finally(terminalDone);
             // Decision prototype: retain the same RPC/call until terminal cleanup, without a model polling loop.
             if (args.completion === 'terminal' || args.wait_ms === undefined) result = await done;
           } else if (name === 'artifact.publish') {
@@ -3185,10 +3518,13 @@ export class ControlService {
             const publication=await this.publications.publish(roots.publishedDir,source,bytes,complete,args,()=>{ operation.controller.signal.throwIfAborted(); this.live(binding); });
             result=publication;
             this.record(binding.sessionID,'artifact.published',true,undefined,this.publicationSnapshot().find(p=>p.ref===publication.ref));
+            this.explicitPublishedRefs.add(publication.ref);
+            this.notePublished(operation.execution,publication.ref);
             this.resetSolverStreak(binding.sessionID,publication.sha256);
           } else if(name==='package.publish') {
             if(!operation.execution) throw new ControlDenied('package execution');
             result=await this.packages.publish({source:this.source(binding,'package',call,operation.execution),dir:roots.publishedDir,challenge:this.options.challenges!.find(c=>c.id===binding.challengeId)!},args,()=>{operation.controller.signal.throwIfAborted();this.live(binding);});
+            this.notePublished(operation.execution,(result as {version:string}).version);
             this.record(binding.sessionID,'package.published',true,undefined,this.publicationSnapshot().find(p=>p.ref===(result as {version:string}).version));
           } else if(name==='package.read') result=await this.packages.read(operation.run,binding.challengeId!,args);
           else if(name==='verification.report') {
@@ -3218,20 +3554,23 @@ export class ControlService {
             this.record(binding.sessionID,'package.prepared',true,undefined,{...p,execution:e.ref,version:e.version});
             result={...p,execution:e.ref,version:e.version};
           }
-          else if(name==='artifact.read') result=await this.publications.read(operation.run,binding.challengeId!,args);
+          else if(name==='artifact.read') { this.checkVisibleRef(binding,operation.run,args.ref); result=await this.publications.read(operation.run,binding.challengeId!,args); }
           else if (name === 'job.read') result = this.jobs.read(this.jobBinding(binding, roots), args);
           else if (name === 'job.cancel') result = await this.jobs.cancel(this.jobBinding(binding, roots), args.job);
           else if (name === 'workspace.list') {
             if(args.path==='published') {
-              const records=this.publicationSnapshot().filter(p=>p.source.run===operation.run&&p.source.challenge===binding.challengeId);
+              const records=this.visiblePublications(binding,operation.run);
               for(const r of records) await this.publications.bytes(operation.run,binding.challengeId!,r.ref);
               result={path:'published',entries:records.map(r=>({name:`${r.ref}.bin`,type:'file',size:r.size})).sort((a,b)=>a.name.localeCompare(b.name)),truncated:false};
             } else if(typeof args.path==='string'&&args.path.startsWith('published/')) throw new ControlDenied('workspace path');
+            // The root listing checks that every root exists; a static-analyst does not create `published/`, so it gets the same fixed names.
+            else if(binding.role==='static-analyst'&&(args.path===undefined||args.path===null)) result={path:'',entries:workspaceRootNames(roots).sort().map(name=>({name,type:'dir'})),truncated:false};
             else result=await listWorkspace(roots,args);
           }
           else if (name === 'workspace.read') {
             if(typeof args.path==='string' && args.path.startsWith('published/')) {
               const match=/^published\/([\w-]+)\.bin$/.exec(args.path); if(!match) throw new ControlDenied('artifact source');
+              this.checkVisibleRef(binding,operation.run,match[1]);
               const fixed=await this.publications.bytes(operation.run,binding.challengeId!,match[1]);
               result={path:args.path,size:fixed.bytes.length,sha256:fixed.record.sha256,...filePage(fixed.bytes,args.cursor,()=>{throw new ControlDenied('cursor');})};
             } else result=await readWorkspace(roots,args);
@@ -3242,6 +3581,7 @@ export class ControlService {
             if (segments[0] === 'published') {
               const match = /^published\/([\w-]+)\.bin$/.exec(args.path as string);
               if (!match) throw new ControlDenied('artifact source');
+              this.checkVisibleRef(binding, operation.run, match[1]);
               const fixed = await this.publications.bytes(operation.run, binding.challengeId!, match[1]);
               published.push({ path: args.path as string, bytes: fixed.bytes });
             }
@@ -3261,6 +3601,7 @@ export class ControlService {
               if (segments[0] !== 'published') continue;
               const match = /^published\/([\w-]+)\.bin$/.exec(path as string);
               if (!match) throw new ControlDenied('artifact source');
+              this.checkVisibleRef(binding, operation.run, match[1]);
               const fixed = await this.publications.bytes(operation.run, binding.challengeId!, match[1]);
               published.push({ path: path as string, bytes: fixed.bytes });
             }
@@ -3269,7 +3610,7 @@ export class ControlService {
           else if (name === 'workspace.search') {
             const published=[];
             if(args.path===undefined || args.path===null || typeof args.path==='string'&&args.path.startsWith('published')) {
-              for(const r of this.publicationSnapshot().filter(p=>p.source.run===operation.run&&p.source.challenge===binding.challengeId)) {
+              for(const r of this.visiblePublications(binding,operation.run)) {
                 const fixed=await this.publications.bytes(operation.run,binding.challengeId!,r.ref);published.push({path:r.path,bytes:fixed.bytes});
               }
             }
@@ -3291,7 +3632,9 @@ export class ControlService {
             const written=await writeWorkspace(roots,args);result=written;
             if(operation.execution) this.fileSources.set(`${binding.sessionID}/${written.path}`,{sha256:written.sha256,source:{...this.source(binding,'file',call,operation.execution),path:written.path,callID:call}});
           }
-          if (!keep) this.settleResource(operation, 'completed');
+          // V14: an aborted batch still returns its per-item results, but the call as a whole did not complete.
+          if (!keep) this.settleResource(operation, name === 'http.batch' && operation.controller.signal.aborted
+            ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'completed');
           return result;
         } catch (error) {
           const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused || error instanceof CallbackRefused ? error.code :
@@ -3310,7 +3653,7 @@ export class ControlService {
             ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.`
             : transport ? transportHint(transport)
             : reason === 'callback session active limit' ? callbackSessionActiveHint(this.callbacks.limits().active.session) : undefined);
-        } finally { if (!keep) operation.detachRpc?.(); }
+        } finally { if (!keep) { operation.detachRpc?.(); terminalDone(); } }
       })();
       operation.done = work; return work;
     } };
@@ -3318,6 +3661,11 @@ export class ControlService {
 
   /** Sanitized read-only view of any publication of this run's challenges. Binary content yields a fixed summary only, never bytes or a hex prefix. */
   private async readCriticArtifact(run: string, args: Record<string, unknown>) {
+    if (this.options.budget.allowCriticSettledOutputRead === true) {
+      // One refusal for every failure: the reply never tells an unknown ref from a foreign, unsettled or damaged one.
+      try { return await this.readCriticOutput(run, args); }
+      catch { throw new ControlDenied('artifact source', undefined, CRITIC_SETTLED_READ_GENERIC_HINT); }
+    }
     const refuse = (): never => { throw new WorkspaceRefused('artifact source'); };
     if (Object.keys(args).some(k => k !== 'ref' && k !== 'cursor')) refuse();
     const cursor = args.cursor === undefined ? '0' : args.cursor;
@@ -3330,17 +3678,46 @@ export class ControlService {
         throw new ControlDenied('artifact source', undefined, CRITIC_UNPUBLISHED_RESOURCE_HINT);
       throw error;
     });
+    return { ...record, challenge, ...this.criticPage(bytes, cursor) };
+  }
+  /** V14 (opt-in): a published ref as before, or the output of a cleanly settled http/job call named together with its challenge. Any error means refused. */
+  private async readCriticOutput(run: string, args: Record<string, unknown>) {
+    const refuse = (): never => { throw new WorkspaceRefused('artifact source'); };
+    const { ref, cursor = '0', challenge, stream, ...unknown } = args;
+    if (Object.keys(unknown).length || typeof ref !== 'string' || typeof cursor !== 'string' || !/^\d{1,15}$/.test(cursor)) return refuse();
+    const allowedChallenges = new Set((this.options.challenges ?? []).map(c => c.id));
+    if (this.publicationSnapshot().some(p => p.ref === ref)) {
+      // A published ref is judged as a publication only: one that fails its integrity check never falls back to the live output.
+      const published = await this.publications.bytesForRun(run, ref, allowedChallenges);
+      if (stream !== undefined || (challenge !== undefined && challenge !== published.challenge)) refuse();
+      return { ...published.record, challenge: published.challenge, ...this.criticPage(published.bytes, cursor) };
+    }
+    const out = this.outputSources.get(ref);
+    if (typeof challenge !== 'string' || !allowedChallenges.has(challenge) || !out || out.source.run !== run || out.source.challenge !== challenge || !out.cleanlySettled) return refuse();
+    let bytes: Buffer, originalComplete: boolean;
+    if (out.source.kind === 'http') {
+      if (stream !== undefined || out.bytes === undefined) return refuse();
+      bytes = out.bytes; originalComplete = out.complete === true;
+    } else if (out.source.kind === 'job') {
+      if (stream !== 'stdout' && stream !== 'stderr') return refuse();
+      const output = this.jobs.settledOutputSnapshot(out.source.sessionID, challenge, ref, stream);
+      bytes = output.bytes; originalComplete = output.complete;
+    } else return refuse();
+    return { ref, challenge, published: false, sourceKind: out.source.kind, ...(stream !== undefined ? { stream } : {}), snapshotFixed: false, originalComplete, ...this.criticPage(bytes, cursor) };
+  }
+  private criticPage(bytes: Buffer, cursor: string) {
+    const refuse = (): never => { throw new WorkspaceRefused('artifact source'); };
     const text = criticArtifactText(bytes);
     if (text === undefined) {
       if (cursor !== '0') refuse();
-      return { ...record, challenge, encoding: 'summary', sanitized: true, binary: true, summary: CRITIC_BINARY_SUMMARY, offset: 0, nextCursor: null, done: true };
+      return { encoding: 'summary', sanitized: true, binary: true, summary: CRITIC_BINARY_SUMMARY, offset: 0, nextCursor: null, done: true };
     }
     const cleaned = Buffer.from(sanitizeCriticArtifactText(text, this.options.experienceStore, this.options.redactions), 'utf8'), offset = Number(cursor);
     const continuation = (at: number) => at < cleaned.length && (cleaned[at]! & 0xc0) === 0x80;
     if (offset > cleaned.length || continuation(offset)) refuse();
     let end = Math.min(offset + CRITIC_ARTIFACT_PAGE_BYTES, cleaned.length);
     while (end > offset && continuation(end)) end--;
-    return { ...record, challenge, encoding: 'utf8', sanitized: true, binary: false, data: cleaned.subarray(offset, end).toString('utf8'), cleanedBytes: cleaned.length,
+    return { encoding: 'utf8', sanitized: true, binary: false, data: cleaned.subarray(offset, end).toString('utf8'), cleanedBytes: cleaned.length,
       offset, nextCursor: end < cleaned.length ? String(end) : null, done: end === cleaned.length };
   }
 
@@ -3348,8 +3725,7 @@ export class ControlService {
     let ready = this.rootsReady.get(binding.sessionID);
     if (!ready) {
       const roots = this.roots(binding);
-      ready = Promise.all([mkdir(roots.workDir, { recursive: true }), mkdir(roots.publishedDir, { recursive: true }),
-        ...(roots.callbacksDir ? [mkdir(roots.callbacksDir, { recursive: true })] : [])]).then(() => {
+      ready = this.createRoots(binding, roots).then(() => {
         if (this.stopReason) throw new ControlDenied('run stopped'); this.live(binding);
       });
       this.rootsReady.set(binding.sessionID, ready);
@@ -3357,11 +3733,16 @@ export class ControlService {
     return ready;
   }
 
+  /** V14: a static-analyst creates only its private work directory; the shared `published/` may therefore be missing for it. */
+  private async createRoots(binding: Binding, roots: WorkspaceRoots): Promise<void> {
+    await Promise.all([roots.workDir, ...(binding.role === 'static-analyst' ? [] : [roots.publishedDir, ...(roots.callbacksDir ? [roots.callbacksDir] : [])])]
+      .map(dir => mkdir(dir, { recursive: true })));
+  }
   private roots(binding: Binding): WorkspaceRoots {
     const challenge = this.options.challenges!.find(c => c.id === binding.challengeId)!;
     const base = dirname(challenge.materialsDir);
     // Callback bodies live in a host-owned sibling of work/, never under the container-writable work/ mount (read-only in containers).
-    const callbacksDir = this.callbacks.availability().status === 'available' ? { callbacksDir: join(base, 'callbacks', binding.sessionID) } : {};
+    const callbacksDir = binding.role !== 'static-analyst' && this.callbacks.availability().status === 'available' ? { callbacksDir: join(base, 'callbacks', binding.sessionID) } : {};
     return { materialsDir: challenge.materialsDir, publishedDir: join(base, 'published'), workDir: join(base, 'work', binding.sessionID), ...callbacksDir };
   }
   private jobBinding(binding: Binding, roots: WorkspaceRoots): JobBinding { return { sessionId: binding.sessionID, challengeId: binding.challengeId!, ...roots }; }
@@ -3369,6 +3750,8 @@ export class ControlService {
     if (resource.state === 'settled') return;
     resource.state = result === 'cleanup_unknown' ? 'unknown' : 'settled';
     resource.result = result;
+    if (!resource.hadCleanupUnknown) this.countSettled(resource, result, exitCode, jobTerminalConfirmed);
+    if (resource.state === 'unknown') resource.hadCleanupUnknown = true;
     if ((resource.tool === 'http.request' || resource.tool === 'http.batch') && resource.state === 'settled' && resource.challengeId) this.httpLedger.settled(resource.challengeId, result);
     clearTimeout(resource.timer);
     resource.detachRpc?.();
@@ -3382,14 +3765,34 @@ export class ControlService {
     });
     // r36: captured outputs take the exact seq returned by `tool.settled` (immune to synchronous onAudit re-entry);
     // a job ref becomes citable only when `jobs.waitSettled` confirms a known terminal result (never on outer catch or cleanup_unknown).
-    for (const key of resource.outputKeys ?? []) { const out = this.outputSources.get(key); if (out) out.seq = settledSeq; }
+    // V14: readable unpublished by a Recovery Critic (opt-in) only when the whole call ended by itself with a known cleanup.
+    const clean = resource.state === 'settled' && !resource.hadCleanupUnknown && !resource.controller.signal.aborted;
+    for (const key of resource.outputKeys ?? []) { const out = this.outputSources.get(key); if (out) { out.seq = settledSeq; if (clean && result === 'completed') out.cleanlySettled = true; } }
     const jobOut = resource.job !== undefined ? this.outputSources.get(resource.job) : undefined;
     if (jobOut) {
       jobOut.terminalResult = result;
       jobOut.seq = settledSeq;
       if (jobTerminalConfirmed && result !== 'cleanup_unknown') jobOut.settled = true;
+      if (jobTerminalConfirmed && clean) jobOut.cleanlySettled = true;
     }
-    if (resource.state === 'settled') this.noteSolverOutcome(resource, outcomeFingerprint);
+    this.recordStagnationOutcome(resource, resource.state === 'settled' ? { kind: 'fingerprint', tool: resource.tool, fingerprint: outcomeFingerprint } : { kind: 'break' });
+  }
+  /** When a call is really over: a job once its terminal result is stored and settled, any other call when its RPC work ends. */
+  private resourceDone(resource: Resource): Promise<unknown> | undefined { return this.resourceTerminalDone.get(`${resource.sessionID}/${resource.callID}`) ?? resource.done; }
+  /**
+   * V14: a child execution ended by itself (completed or failed). Runs inside the state queue: its stagnation buffer is dropped, and background
+   * jobs it left running are cancelled outside the queue while the session is listed as cleaning, so a resume never shares the session with them.
+   * A call whose RPC is still open is not touched: that RPC owns it and its own execution checks refuse it after a rebind.
+   */
+  private executionEnded(execution: Execution): void {
+    this.solverClosures.get(execution.ref)?.settledOutcomes.clear();
+    const sessionID = execution.childID, left = [...this.resources.values()].filter(r => r.background === true && r.execution === execution.ref && r.state === 'active');
+    if (!sessionID || !left.length) return;
+    const cleanup = Promise.resolve().then(async () => {
+      for (const resource of left) resource.controller.abort('execution ended');
+      await Promise.allSettled(left.map(r => this.resourceDone(r)));
+    }).finally(() => { if (this.cleaningSessions.get(sessionID) === cleanup) this.cleaningSessions.delete(sessionID); });
+    this.cleaningSessions.set(sessionID, cleanup);
   }
   private async cancelResources(sessionID?: string): Promise<void> {
     const resources = [...this.resources.values()].filter(r => (!sessionID || r.sessionID === sessionID) && r.state !== 'settled');
@@ -3400,7 +3803,7 @@ export class ControlService {
         Promise.allSettled([
           this.jobs.cancelAll(sessionID),
           sessionID ? this.callbacks.closeSession(sessionID) : this.callbacks.closeAll(),
-          ...resources.map(r => r.done)
+          ...resources.map(r => this.resourceDone(r))
         ]).then(() => true),
         new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 4000); })
       ]);
@@ -3432,15 +3835,15 @@ export class ControlService {
     if (this.disabledRoles.has(role)) throw new ControlDenied('dispatch', 'role disabled', 'active subagents: ' + this.activeDispatchRoles(parent.role).join(', '));
   }
   /**
-   * Role-compression design §3.2: domain-solver work on one challenge that has not settled — executions starting or running and
+   * Role-compression design §3.2: work of one role on one challenge that has not settled — executions starting or running and
    * every pending dispatch (including an unknown start). Keyed by parent/callID so an execution and its pending entry count once.
    */
-  private activeSolverCount(challenge: string, excludeChildID?: string): number {
+  private activeRoleCount(role: Role, challenge: string, excludeChildID?: string): number {
     const active = new Set<string>();
     for (const e of this.executions.values())
-      if (e.challengeId === challenge && e.role === 'domain-solver' && (e.state === 'starting' || e.state === 'running') && (!excludeChildID || e.childID !== excludeChildID)) active.add(`${e.parent}/${e.callID}`);
+      if (e.challengeId === challenge && e.role === role && (e.state === 'starting' || e.state === 'running') && (!excludeChildID || e.childID !== excludeChildID)) active.add(`${e.parent}/${e.callID}`);
     for (const [parent, byRole] of this.pending) {
-      const waiting = byRole.get('domain-solver');
+      const waiting = byRole.get(role);
       if (waiting && waiting.challengeId === challenge && (!excludeChildID || waiting.childID !== excludeChildID)) active.add(`${parent}/${waiting.callID}`);
     }
     return active.size;
@@ -3448,8 +3851,14 @@ export class ControlService {
   private checkSolverSlot(challenge: string | undefined, excludeChildID?: string): void {
     const max = this.options.maxConcurrentSolversPerChallenge ?? 1;
     if (challenge === undefined || !Number.isFinite(max) || max <= 0) return;
-    if (this.activeSolverCount(challenge, excludeChildID) >= max)
+    if (this.activeRoleCount('domain-solver', challenge, excludeChildID) >= max)
       throw new ControlDenied('dispatch', 'active domain-solver already exists for challenge', 'wait for or stop the active domain-solver execution before dispatching another on the same challenge');
+  }
+
+  /** V14: at most one unsettled static-analyst per challenge, counted like the solver slot and independent of it. */
+  private checkStaticAnalystSlot(challenge: string | undefined, excludeChildID?: string): void {
+    if (challenge !== undefined && this.activeRoleCount('static-analyst', challenge, excludeChildID) >= 1)
+      throw new ControlDenied('dispatch', 'active static-analyst already exists for challenge', 'wait for or stop the active static-analyst execution before dispatching another on the same challenge');
   }
 
   /** G §2.1: declarations are distinct from in-flight dispatches and survive model admissions. */
@@ -3469,6 +3878,7 @@ export class ControlService {
     if(role==='verifier'&&(typeof version!=='string'||!version))throw new ControlDenied('verification version');
     if(role!=='verifier'&&version!==undefined)throw new ControlDenied('verification role');
     if(role==='domain-solver')this.checkSolverSlot(challenge);
+    if(role==='static-analyst')this.checkStaticAnalystSlot(challenge);
     // Host guard: Engineer builds against a proposed candidate; without one the work belongs to the active investigation role.
     const store=this.options.experienceStore;
     const investigator=this.disabledRoles.has('recon')?'domain-solver':'recon or domain-solver';
@@ -3508,6 +3918,13 @@ export class ControlService {
     return real === root ? '' : real.slice(root.length + 1);
   }
 
+  /** V14: last check before a dispatch changes any state, so a refusal consumes no declaration. Verifier dispatches keep the tail of the run for verification. */
+  private checkDispatchTime(role: Role): void {
+    const min = this.options.budget.minDispatchRemainingMs;
+    if (min === undefined || (role !== 'domain-solver' && role !== 'recovery-critic' && role !== 'static-analyst')) return;
+    if (this.options.expiresAt - Date.now() < min) throw new ControlDenied('dispatch', 'insufficient remaining time for new dispatch');
+  }
+
   /** C design section 3.1: dispatch table, task_id ownership, one pending dispatch per parent and role. */
   private registerDispatch(binding: Binding, callID: string, args: Record<string, unknown>): void {
     const role = args.subagent_type;
@@ -3525,12 +3942,15 @@ export class ControlService {
       if (!child) throw new ControlDenied('dispatch', 'task id not owned');
       this.live(child);
       if ([...this.executions.values()].some(e => e.childID === taskId && (e.state === 'starting' || e.state === 'running'))) throw new ControlDenied('dispatch', 'execution still active');
+      if (this.cleaningSessions.has(child.sessionID)) throw new ControlDenied('dispatch', 'previous execution cleanup still in progress');
       if(role==='verifier'&&!this.versions.has(binding.sessionID+'/'+role))throw new ControlDenied('verification version');
       const declared = this.declarations.get(binding.sessionID)?.get(role);
       if (declared !== undefined && declared !== child.challengeId) throw new ControlDenied('dispatch', 'declared challenge differs from resumed session');
       if (role === 'domain-solver') this.checkSolverSlot(child.challengeId, child.sessionID);
+      if (role === 'static-analyst') this.checkStaticAnalystSlot(child.challengeId, child.sessionID);
       if (role === 'domain-solver' && child.challengeId && this.solverPredatesRedirect(child))
         throw new ControlDenied('dispatch', 'domain-solver session predates latest redirect', 'dispatch a fresh domain-solver without task_id');
+      this.checkDispatchTime(role);
       this.declarations.get(binding.sessionID)?.delete(role);
       this.recordDispatchText(child.sessionID, ControlService.dispatchText(args));
       this.record(binding.sessionID, 'dispatch.resume', true, undefined, { role, taskId, challengeId: child.challengeId, declarationConsumed: declared !== undefined });
@@ -3542,6 +3962,8 @@ export class ControlService {
     if (CHALLENGE_ROLES.includes(role) && challengeId === undefined) throw new ControlDenied('dispatch', 'no challenge declared for role', 'call ctf_challenge_assign to declare this role\'s challenge first, then dispatch');
     if(role==='verifier'&&args.background!==true)throw new ControlDenied('verification execution');
     if(role==='domain-solver')this.checkSolverSlot(challengeId);
+    if(role==='static-analyst')this.checkStaticAnalystSlot(challengeId);
+    this.checkDispatchTime(role);
     byRole.set(role, { callID, challengeId, background: args.background === true,version:this.versions.get(binding.sessionID+'/'+role),dispatchText:ControlService.dispatchText(args) });
     this.declarations.get(binding.sessionID)?.delete(role);
     this.record(binding.sessionID, 'dispatch.register', true, undefined, { role, callID, challengeId, argsFingerprint: fingerprintJson(args) });
@@ -3571,6 +3993,7 @@ export class ControlService {
     const e = this.executions.get(c.execution);
     if (!e || (e.state !== 'starting' && e.state !== 'running')) return;
     e.state = state;
+    if (state === 'cancelled') this.solverClosures.get(e.ref)?.settledOutcomes.clear(); else this.executionEnded(e);
     this.record(c.parent, 'sync.settled', true, undefined, {ref: e.ref, callID: e.callID, childID: e.childID, state});
   }
 
@@ -3642,12 +4065,15 @@ export class ControlService {
           e.delivery = this.stopReason ? 'suppressed' : 'queued';
           if (e.isolationNotice !== undefined) { e.isolationNotice = 'delivered'; if (e.delivery === 'queued') e.isolationNoticeQueuedAt = Date.now(); }
           accepted.push(e.ref);
-          this.record(parent, 'task.result', true, undefined, { ref: e.ref, resultFacts: e.resultFacts, localStop });
+          // V14: delivered as it stands, and only when the host's own wake text does not already carry it. Never waits for the child stop.
+          const salvage = this.salvageLine(e);
+          if (salvage && !part.text.includes(salvage)) this.salvageDelivered.set(e.ref, salvage);
+          this.record(parent, 'task.result', true, undefined, { ref: e.ref, resultFacts: e.resultFacts, localStop, ...(salvage ? { salvage } : {}) });
           continue;
         }
         if (e.delivered) { e.lateResult=part.text;this.record(parent,'task.completion.ignored',true,undefined,{ref:e.ref,reason:'duplicate or late',messageID:body.messageID});throw new ControlDenied('duplicate completion'); }
         accepted.push(e.ref);
-        e.state=match[2]==='completed'?'completed':'failed';e.result=part.text;
+        e.state=match[2]==='completed'?'completed':'failed';e.result=part.text;this.executionEnded(e);
         e.noticeMessageID=typeof body.messageID==='string'?body.messageID:undefined;
         e.delivered=true;e.delivery=this.stopReason?'suppressed':'queued';
         e.resultFacts=unknownChildResult(e.source,this.stopReason?'stopped':e.source.status==='conflict'?'source_conflict':'missing_source');
@@ -3702,16 +4128,18 @@ export class ControlService {
       if (c && execution && localStop && !c.displayed && child === c.childID && metadata.parentSessionId === sessionID) {
         // Guarded by `displayed`, not by state: a reliability isolation already closed the wait view (state 'done') without a display.
         return { execute: async () => {
-          const result = await this.childStops.get(child!);
+          // V14: with the inventory on, the hand-back is immediate (the stop may still be running); otherwise it waits for the stop as before.
+          const salvaged = this.salvageReady.has(execution.ref), result = salvaged ? localStop.result : await this.childStops.get(child!);
           return this.serial(() => {
             if (c.displayed) return { ok: true };
+            const salvage = this.salvageLine(execution);
             c.state = 'done'; c.displayed = true;
             c.facts = unknownChildResult(c.source, localStop.reason);
-            this.record(sessionID, 'sync.result', true, undefined, { callID, childID: child, facts: c.facts, localStop });
+            this.record(sessionID, 'sync.result', true, undefined, { callID, childID: child, facts: c.facts, localStop, ...(salvage ? { salvage } : {}) });
             // The existing plugin renders syncDisplay verbatim; no plugin/transport changes are needed.
             if (this.stopReason || this.bindings.get(sessionID)?.state !== 'active' || Date.now() >= this.options.expiresAt) return { ok: true };
             return { ok: true, syncDisplay: { callID, role: c.role, completeness: 'unknown', reason: localStop.reason,
-              finish: null, textChars: null, source: c.source.status, decisionFacts: this.decisionFacts(execution), localStop: { ...localStop, result } } };
+              finish: null, textChars: null, source: c.source.status, decisionFacts: this.decisionFacts(execution), localStop: { ...localStop, ...(salvaged && !result ? {} : { result }) }, ...(salvage ? { salvage } : {}) } };
           });
         } };
       }

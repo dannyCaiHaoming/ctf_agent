@@ -74,9 +74,17 @@
         "modelStreamIdleTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: stream no-progress limit in ms for the host watchdog, passed to OpenCode options.chunkTimeout. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
         "maxProviderRetries": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V3 design §2.1.1: OpenCode retry attempts tolerated per request before the run stops with provider_error. Absent: 0 when any model timeout is set, otherwise no interception." },
         "maxChildReliabilityStops": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V4 design §2.5: model request timeouts, stream stalls or provider errors of non-root child sessions isolated (child stopped, run continues) before such a failure stops the whole run; 0 disables isolation. A root-session failure always stops the run. Absent: 2 when any model timeout or maxProviderRetries is set, otherwise unused." },
-        "requireVerification": { "type": "boolean", "description": "V4 design §2.4: true refuses oracle-first completion and requires an independent Verifier result for every trusted submission. Absent or false lets the host admit oracle-first when its deterministic rules hold." }
+        "requireVerification": { "type": "boolean", "description": "V4 design §2.4: true refuses oracle-first completion and requires an independent Verifier result for every trusted submission. Absent or false lets the host admit oracle-first when its deterministic rules hold." },
+        "minDispatchRemainingMs": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "V14: least binding time in ms a domain-solver or recovery-critic dispatch (new or resumed) may start with; exactly this much left is allowed. Must be below wallClockMs and below the effective launch deadline (checked by the loader and the launcher). Verifier dispatches and completion.request are exempt. Absent means off." },
+        "allowAsyncJobs": { "type": "boolean", "description": "V14: opt-in for job.run wait_ms without completion=terminal, which returns a running handle for job.read/job.cancel. Never available to the Verifier. Absent or false refuses it." },
+        "allowParallelStaticAnalysis": { "type": "boolean", "description": "V14: opt-in reserved for the read-only static-analyst role beside a domain-solver. Absent or false keeps it off." },
+        "staticAnalystMaxModelCalls": { "type": "integer", "minimum": 1, "maximum": 30, "description": "V14: model calls admitted to one static-analyst execution. Requires allowParallelStaticAnalysis true." },
+        "allowCriticSettledOutputRead": { "type": "boolean", "description": "V14: opt-in for recovery-critic artifact.read of cleanly settled but unpublished http/job output, sanitized and paged. Absent or false keeps published refs only." },
+        "allowIsolationSalvageSummary": { "type": "boolean", "description": "V14: opt-in for a host-counted one-line inventory (<=256 bytes) in the hand-back of a locally stopped child execution. Absent or false keeps the existing notice." }
       },
       "dependentRequired": { "reconMaxModelCalls": ["reconClosureReserve"], "reconClosureReserve": ["reconMaxModelCalls"], "solverClosureNoCandidateReserveMs": ["solverClosureReserveMs"] },
+      "if": { "required": ["staticAnalystMaxModelCalls"] },
+      "then": { "required": ["allowParallelStaticAnalysis"], "properties": { "allowParallelStaticAnalysis": { "const": true } } },
       "additionalProperties": false
     },
     "os": { "type": "object", "required": ["platform"], "properties": { "platform": { "enum": ["macos", "linux"] } }, "additionalProperties": false },
