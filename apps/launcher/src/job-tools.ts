@@ -20,7 +20,7 @@ const ARG_MAX_BYTES = 4096;
 const DEFAULT_TIMEOUT_MS = 60000;
 const MAX_TIMEOUT_MS = 600000;
 const DEFAULT_WAIT_MS = 5000;
-const MAX_WAIT_MS = 30000;
+export const MAX_WAIT_MS = 30000;
 /** Maximum JSON-encoded excerpt data per stream (excluding its surrounding quotes and metadata). */
 const EXCERPT_DATA_BYTES = 2048;
 /** V14: maximum JSON-encoded tail data per stream of a timed-out or cancelled job (binary: 768 raw bytes, 1024 base64 characters). */

@@ -41,7 +41,7 @@ const CRITIC_REREVIEW_MIN_MINUTES = 3;
 const SOLVER_CLOSURE_GRACE_EXHAUSTED = 'solver_closure_grace_exhausted';
 /** G §4.7 initial values: refused connections per challenge before the TCP recheck (0 disables), and the minimum span between the first and the latest. */
 export const DEFAULT_TARGET_UNREACHABLE = { refusals: 10, spanMs: 300000 };
-import { JobManager, JobRefused, stripExcerptsTail, ToolContainers, type JobBinding } from './job-tools.js';
+import { JobManager, JobRefused, MAX_WAIT_MS, stripExcerptsTail, ToolContainers, type JobBinding } from './job-tools.js';
 import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactSource, type Publication } from './artifact-tools.js';
 import { VerificationResults,fixEvidence } from './verification-results.js';
 import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts, type PackageManifest } from './candidate-package-tools.js';
@@ -664,7 +664,8 @@ export class ControlService {
     }
     // V9-2: a Critic execution that ended without any admitted note reviewed nothing. It has no challenge binding, so the pending review signal is the
     // maximum over this run's challenges that still need one. A Critic that did write a note keeps the previous shape.
-    if (e.role === 'recovery-critic' && !this.audit.some(a => a.allow === true && a.op === 'progress.note' && a.role === 'recovery-critic' && e.childID !== undefined && a.sessionID === e.childID)) {
+    // V14.1: notes are attributed to this execution, so an earlier note of a resumed session does not count for it.
+    if (e.role === 'recovery-critic' && !this.criticExecutionWroteNote(e, this.executionStartSeq(e.ref))) {
       criticNotesWritten = 0;
       const pending = (this.options.challenges ?? []).filter(c => this.criticReviewRecommended(c.id, now, e.run)).map(c => this.closuresSinceReview(c.id));
       if (pending.length) { closuresSinceReview = Math.max(...pending); criticReviewRecommended = true; }
@@ -679,6 +680,29 @@ export class ControlService {
       ...(unreviewedRefutations > 0 ? { unreviewedRefutations } : {}),
       // V5 §2.2.1: omitted unless the Closure-to-Critic review condition holds.
       ...(criticReviewRecommended ? { criticReviewRecommended: true } : {}) };
+  }
+  /** V14.1: audit seq of the dispatch that created this execution; 0 when no such record exists, so every note of its session counts. */
+  private executionStartSeq(ref: string): number {
+    return this.audit.find(a => a.op === 'task.execution' && (a.detail as { ref?: unknown } | undefined)?.ref === ref)?.seq ?? 0;
+  }
+  /** V14.1: whether the Critic session of this execution wrote an admitted note after the execution was dispatched. */
+  private criticExecutionWroteNote(e: Execution, startSeq: number): boolean {
+    return e.childID !== undefined && this.audit.some(a => a.seq > startSeq && a.allow === true && a.op === 'progress.note' && a.role === 'recovery-critic' && a.sessionID === e.childID);
+  }
+  /**
+   * V14.1: whether the most recently dispatched recovery-critic execution of this run that has ended wrote no note. Dispatch order, not completion
+   * order, decides which one is the latest; a note of a Critic dispatched after it, even one still running, already answers the reminder.
+   */
+  private latestCriticZeroNote(run: string): boolean {
+    const critics: Array<{ e: Execution; seq: number }> = [];
+    for (const a of this.audit) {
+      if (a.op !== 'task.execution') continue;
+      const d = a.detail as { role?: unknown; ref?: unknown } | undefined;
+      const e = d?.role === 'recovery-critic' && typeof d.ref === 'string' ? this.executions.get(d.ref) : undefined;
+      if (e?.run === run) critics.push({ e, seq: a.seq });
+    }
+    const latest = critics.filter(c => c.e.state === 'completed' || c.e.state === 'failed' || c.e.state === 'cancelled').at(-1);
+    return latest !== undefined && !critics.some(c => c.seq >= latest.seq && this.criticExecutionWroteNote(c.e, c.seq));
   }
   /** r35: mirror progress-ledger.ts closuresSinceReview (non-time_reserve closures since latest applicable Critic note or proposed candidate). */
   private closuresSinceReview(challenge: string): number {
@@ -1608,6 +1632,8 @@ export class ControlService {
       gaps:[...view.gaps,...(this.processFailures.has(challenge)?['process storage paused; history may be incomplete']:[])],
       // CAP-1: run-static callback capability for method roles; per-field hashing sends it once, not on every delta.
       ...(binding.role==='domain-solver'||binding.role==='recon'?{callback:this.callbacks.availability()}:{}),
+      // V14.1: run-static; absent when off or for any other role, so the state and its version are otherwise unchanged.
+      ...(binding.role==='domain-solver'&&this.options.budget.allowAsyncJobs===true?{async_jobs:{enabled:true,max_wait_ms:MAX_WAIT_MS}}:{}),
     };
   }
   /** Delta state: only changed fields; publications as upserted items (by ref) plus removed refs, so merging rebuilds the full list. */
@@ -1688,6 +1714,9 @@ export class ControlService {
       // V12-3: run-static tool facts; each key is absent when off or empty, so the block and its digest are otherwise unchanged.
       ...(this.httpBodyPacingEnabled()?{http_body_pacing:{enabled:true,max_duration_ms:MAX_BODY_PACING_DURATION_MS,max_chunks:MAX_BODY_PACING_CHUNKS,max_timeout_ms:MAX_TIMEOUT_MS}}:{}),
       ...(mounts.length?{prefetched_mounts:mounts}:{}),
+      // V14.1: same rule; also absent when a launch still disables the role.
+      ...(this.options.budget.allowParallelStaticAnalysis===true&&!this.disabledRoles.has('static-analyst')
+        ?{parallel_static_analysis:{enabled:true,max_model_calls:this.options.budget.staticAnalystMaxModelCalls??STATIC_ANALYST_DEFAULT_MAX_CALLS}}:{}),
       challenges:challenges.map(c=>{
         const title=c.title===null?null:Array.from(clean(c.title)).slice(0,120).join('');
         return {id:c.id,title,target:c.target?{protocol:c.target.protocol,endpoint:endpoint(c.target)}:null,
@@ -3176,8 +3205,12 @@ export class ControlService {
         declared.set(role,challenge!);this.declarations.set(binding.sessionID,declared);
         if(version)this.versions.set(binding.sessionID+'/'+role,version);
         // V5 §2.2.1: non-blocking Closure-to-Critic reminder; omitted (and absent from the audit) unless the review condition holds.
-        const warnings=role==='domain-solver'&&this.criticReviewRecommended(challenge!,Date.now())
+        const now=Date.now();
+        const warnings=role==='domain-solver'&&this.criticReviewRecommended(challenge!,now)
           ?[redactProgressText(`${challenge}: closures_since_review=${this.closuresSinceReview(challenge!)} with no candidate and no recovery-critic review since closure — dispatch recovery-critic (0 jobs, read-only) before continuing the same domain-solver route`,this.options.redactions)]:[];
+        // V14.1: non-blocking too, and independent of the closure signal; silent once the time reserve is active.
+        if(role==='domain-solver'&&this.latestCriticZeroNote(this.options.runId??'run')&&!this.challengeTimeReserve(challenge!,now)?.active)
+          warnings.push(redactProgressText(`${challenge}: latest recovery-critic execution ended with 0 progress.note (critic_notes_written=0) — dispatch a new recovery-critic session before continuing domain-solver`,this.options.redactions));
         this.record(binding.sessionID,'assign',true,undefined,{role,challenge,version,...(warnings.length?{warnings}:{})});return {challenge,version,...(warnings.length?{warnings}:{})};
       };
       // V5 §2.1.2: delivered files are read in the serial section; the candidate and installed-skill reads happen outside it.

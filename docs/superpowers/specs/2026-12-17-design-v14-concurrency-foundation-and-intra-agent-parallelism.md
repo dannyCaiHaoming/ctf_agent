@@ -1,6 +1,6 @@
 # 並發地基、狀態契約與受控 Agent 內並發設計 V14
 
-**狀態（2026-12-17）：** V14-1A～1C、V14-2A～2C 已實作；已通過無模型確定性測試，真實模型行為收益尚未實測。新能力全部預設關閉。
+**狀態（2026-12-17）：** V14-1A～1C、V14-2A～2C 與 V14.1 增補已實作；已通過無模型確定性測試，真實模型行為收益尚未實測。新能力全部預設關閉。
 
 ## 1. 背景與範圍
 
@@ -114,3 +114,20 @@ JSON Schema、CLI、launcher 與宿主各自驗證；有效期限在建立任何
 - 無模型驗收使用合成資料、假的 OpenCode client、本機迴路與短程序；不連線題目服務，也不呼叫模型。
 - 尚未證明：模型是否會主動使用並行角色或非同步 job、並行是否縮短求解時間或提高解出率、額外 token 成本。真實 run 須另行取得對象、環境、模型與預算授權。
 - 啟用並行角色會共用 run 的模型呼叫與 token 額度；單次 execution 上限不等於整個 run 的上限，重複派發仍受 run 預算約束。
+
+## 6. V14.1 增補：開關可見性與零筆記 Critic 提醒
+
+V14 的開關只在宿主內生效，模型看不到，無法據此安排並行。V14.1 只補可見性、一條非阻塞提醒與角色引導，不新增能力，也不改任何上限。
+
+- **`intake.parallel_static_analysis`**：只給 Coordinator，內容為 `{ enabled: true, max_model_calls }`（未設定時為 12）。開關關閉或 launch 仍停用 `static-analyst` 時整個鍵缺席，`intake` 與其摘要和 V14 相同；Recovery Critic 仍看不到 `intake`。
+- **`state.async_jobs`**：只給 `domain-solver`，內容為 `{ enabled: true, max_wait_ms: 30000 }`，數值取自 `job.run` 的同一常量。關閉時鍵缺席；作為 `state` 的一個欄位按欄位摘要發送：全量投影一次，增量不重送，壓縮後重送。
+- **零筆記 Critic 提醒**：`challenge.assign` 宣告 `domain-solver` 時，若按派發順序最新、且已結束的 `recovery-critic` execution 沒有被受理的 `progress.note`，回覆與審計附加 `critic_notes_written=0` 提醒；之後派發的 Critic 只要寫下 note（即使仍在執行）即解除。啟動失敗而沒有子會話的 execution 也算零筆記。時間保留量生效時（剩餘時間等於保留量也算）不提醒。提醒不阻擋宣告，與既有 `closures_since_review` 提醒各自判斷、可以並列。
+- **execution 歸屬**：note 只計入 execution 派發之後的部分，因此續接同一會話時，前一次的 note 不算在後一次頭上。交回時 `decisionFacts` 的 `criticNotesWritten` 採同一規則；找不到派發審計紀錄時退回計入該會話全部 note，與 V9 行為一致。
+- **角色檔**：Coordinator 在開關可見且有題目材料時，首輪以背景同時派出 `domain-solver` 與 `static-analyst`；Solver 在開關可見時，對耗時較長的離線建置或掃描用 `wait_ms` 先取執行中句柄，前景繼續工作。兩檔只壓縮未受測的重複措辭，維持在 7,800 B 與 9,800 B 以內。
+
+| 角色檔 | V14 | V14.1 | 上限 |
+| --- | ---: | ---: | ---: |
+| `coordinator.md` | 7,798 B | 7,798 B | 7,800 B |
+| `domain-solver.md` | 9,797 B | 9,797 B | 9,800 B |
+
+契約測試 `v14-1-visibility-and-critic-reminder.test.ts` 覆蓋：兩個欄位在開關關閉、顯式 `false`、角色停用時缺席且摘要不變；只投給對應角色；增量與壓縮的送達；提醒在各種結束方式、續接、逆序完成、較新 Critic、時間保留量邊界與其他角色下的結果；兩份角色檔的上限與引導條文。尚未證明模型會因此實際使用並行，真實 run 仍須另行授權。
