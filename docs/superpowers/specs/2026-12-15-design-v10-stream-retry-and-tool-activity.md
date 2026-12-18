@@ -4,7 +4,7 @@
 
 ## 來源與邊界
 
-原 V10 設計定稿未隨提交入庫；本文件由提交訊息、原始碼 diff、[V10 契約測試](../../../tests/contract/v10-stream-retry-and-tool-activity.test.ts)與後續文件回溯整理。只寫可核對事實，未補造當時審計結果；V10 部分預設其後由 V11／V12 調整。
+原 V10 設計定稿未隨提交入庫；本文件由提交訊息、原始碼 diff、[V10 契約測試](../../../tests/contract/model-reliability-tracker.test.ts)與後續文件回溯整理。只寫可核對事實，未補造當時審計結果；V10 部分預設其後由 V11／V12 調整。
 
 ## 條目
 

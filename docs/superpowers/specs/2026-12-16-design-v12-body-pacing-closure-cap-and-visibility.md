@@ -4,7 +4,7 @@
 
 ## 來源與邊界
 
-原 V12 設計定稿未隨提交入庫；本文件由提交訊息、原始碼 diff、[V12 契約測試](../../../tests/contract/v12-body-pacing-closure-cap-and-visibility.test.ts)、V12 批次核對表與 V13 設計文件回溯整理。提交訊息記載當時經 Codex GPT 6.3 Astra High 與 OpenCode GLM 5.4 High 回退審計；本回溯不重驗該歷史授權或審計手續，也不把它沿用為新先例。預設值以提交與通路紀錄為準。
+原 V12 設計定稿未隨提交入庫；本文件由提交訊息、原始碼 diff、[V12 契約測試](../../../tests/contract/http-batch-pacing-and-lifecycle.test.ts)、V12 批次核對表與 V13 設計文件回溯整理。提交訊息記載當時經 Codex GPT 6.3 Astra High 與 OpenCode GLM 5.4 High 回退審計；本回溯不重驗該歷史授權或審計手續，也不把它沿用為新先例。預設值以提交與通路紀錄為準。
 
 ## 條目
 

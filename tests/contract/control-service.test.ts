@@ -1,17 +1,19 @@
-import { afterAll, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { describe, expect, it, vi } from 'vitest';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
+import { createServer, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ControlService } from '../../apps/launcher/src/control-service.js';
-import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
+import { ControlDenied, ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { MAX_BODY_BYTES, startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { createPluginHarness, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { createNativeFixture, holdingTarget } from './helpers/native-dispatch-fixture.js';
+import { createControlHarness, messageOf } from './helpers/control-service-harness.js';
+import { deferred } from './helpers/async-utils.js';
 
-const fixtureRoot = mkdtempSync(join(tmpdir(), 'control-contract-'));
-let fixtureNo = 0;
-function materials(id: string) { const dir = join(fixtureRoot, String(++fixtureNo), id, 'materials'); mkdirSync(dir, { recursive: true }); return dir; }
-afterAll(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); vi.useRealTimers(); } });
+function materials(id: string) { const dir = join(temp.tempDir('control-contract-'), id, 'materials'); mkdirSync(dir, { recursive: true }); return dir; }
 
 /** SDK stand-in: session.get answers from a table, nothing else is needed without a model. */
 function fakeService(sessions: Record<string, { parentID?: string; agent?: string }>, options: {
@@ -62,11 +64,6 @@ function fakeService(sessions: Record<string, { parentID?: string; agent?: strin
 }
 const task = (role: string, extra: object = {}) => ({ tool: 'task', callID: `call-${Math.random()}`, args: { subagent_type: role,...(role==='verifier'?{background:true}:{}), ...extra } });
 
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>(done => { resolve = done; });
-  return { promise, resolve };
-}
 
 describe('model admission after an in-flight usage query', () => {
   it.each([
@@ -553,5 +550,478 @@ describe('ControlService http.request body_path integration', () => {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
+  });
+});
+
+// C design section 3.2: four denial classes observed in the alibaba-easy a2-a8 batches.
+async function cDenialFixture(expiresAt = Date.now() + 60000, target?: string, disabledRoles?: string[]) {
+  const h = createControlHarness(temp, {
+    runId: 'c-denial',
+    budget: { maxModelCalls: 100, maxObservableTokens: 100000 },
+    expiresAt,
+    challenges: [{ id: 'X', target: target ?? null }],
+    ...(disabledRoles ? { disabledRoles: disabledRoles as never } : {})
+  });
+  const exec = (sid: string, tool: string, args: object = {}) => h.execute(sid, tool, args);
+  const before = (sid: string, tool: string, args: object = {}) => h.before(sid, tool, args);
+  async function bind(sid: string, role = 'domain-solver', challenge = 'X') {
+    await h.dispatch(sid, { role, challenge, background: true, toolAfter: true });
+  }
+  // Roles outside CHALLENGE_ROLES (e.g. `reference`, `recovery-critic`) are dispatched without a declared
+  // challenge, same as the production dispatch table.
+  async function bindPlain(sid: string, role: string) {
+    await h.dispatch(sid, { role, background: true, toolAfter: true });
+  }
+  await bind('solver');
+  return { root: h.dir, workdir: h.workdir, skillRoot: h.skillRoot, service: h.service, exec, before, bind, bindPlain };
+}
+
+describe('C design section 3.2 item 1: read path denial carries rootTag diagnostics, never widens access', () => {
+  it('classifies materials/work/published-looking sandbox paths and skill-adjacent paths, never allowing them', async () => {
+    const { workdir, before, service } = await cDenialFixture();
+    for (const [sub, tag] of [['materials/statement.md', 'materials'], ['work/ses_x/note.txt', 'work'],
+      ['published/abc.bin', 'published'], ['config/opencode/skills/x/SKILL.md', 'skill']] as const) {
+      const err = await before('solver', 'read', { filePath: join(workdir, sub) }).catch((e: Error) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe('denied: read path. read is limited to the Skill directory; '
+        + 'for materials/work/published use workspace.read (or workspace.list/workspace.search/workspace.view) with a path rooted at materials/, work/ or published/.');
+      const record = service.audit.at(-1)!;
+      expect(record.detail).toMatchObject({ error: `rootTag=${tag} path=${join(workdir, sub)}` });
+    }
+  });
+  it('classifies a wholly unrelated host path as outside', async () => {
+    const { before, service } = await cDenialFixture();
+    await before('solver', 'read', { filePath: '/opt/synthetic/outside.txt' }).catch((e: Error) => e);
+    expect(service.audit.at(-1)!.detail).toMatchObject({ error: 'rootTag=outside path=/opt/synthetic/outside.txt' });
+  });
+  it('a real file inside the Skill root is still allowed', async () => {
+    const { skillRoot, before } = await cDenialFixture();
+    await writeFile(join(skillRoot, 'note.md'), 'hi');
+    await expect(before('solver', 'read', { filePath: join(skillRoot, 'note.md') })).resolves.toMatchObject({ allowed: true });
+  });
+  it('a role with no workspace.* grant (e.g. reference, recovery-critic) gets a different hint, never told to use workspace.read', async () => {
+    const { workdir, before, bindPlain } = await cDenialFixture();
+    await bindPlain('ref', 'reference');
+    const err = await before('ref', 'read', { filePath: join(workdir, 'materials/statement.md') }).catch((e: Error) => e);
+    expect((err as Error).message).toBe('denied: read path. read is limited to the Skill directory; '
+      + 'your role has no workspace.* grant and no other file access to materials/work/published.');
+  });
+});
+
+describe('C design section 3.2 item 2: artifact.read on an unpublished ref is a model mistake, not a registration gap', () => {
+  it('a ref string the model invented in its own notes was never published and is refused with a fixed hint', async () => {
+    const { exec } = await cDenialFixture();
+    await expect(exec('solver', 'artifact.read', { ref: '3e374c14-707c-4c07-8efe-a39e535a1a16' }))
+      .rejects.toThrow('denied: artifact source. ref must be a value actually returned by a prior artifact.publish (or package.publish) call '
+        + 'in this run and challenge; a ref-looking string written in a note, handoff or your own reasoning is not one.');
+  });
+  it('registering the ref via artifact.publish first makes the same ref readable', async () => {
+    const { exec, workdir } = await cDenialFixture();
+    await mkdir(join(workdir, '../X/work/solver'), { recursive: true });
+    await writeFile(join(workdir, '../X/work/solver/out.txt'), 'evidence');
+    const published = await exec('solver', 'artifact.publish', { source: 'file', path: 'work/out.txt' }) as { ref: string };
+    await expect(exec('solver', 'artifact.read', { ref: published.ref })).resolves.toMatchObject({ ref: published.ref });
+  });
+});
+
+describe('C design section 3.2 item 3: the 4 recorded http.request timeout denials were deadline races, not bad arguments', () => {
+  it('the recorded timeout_ms values (absent, absent, 20000, 20000), with a synthetic request, all pass argument validation against a fast target', async () => {
+    const server = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('ok'); });
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as { port: number }).port;
+    const target = `http://127.0.0.1:${port}`;
+    try {
+      const { exec, workdir } = await cDenialFixture(Date.now() + 60000, target);
+      await mkdir(join(workdir, '../X/work/solver'), { recursive: true });
+      for (const timeout_ms of [undefined, undefined, 20000, 20000]) {
+        const result = await exec('solver', 'http.request', { method: 'POST', url: `${target}/synthetic`,
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ probe: 'synthetic' }),
+          ...(timeout_ms === undefined ? {} : { timeout_ms }) }) as { status: number };
+        expect(result.status).toBe(200); // reached the target; no `tool timeout` or `timeout` denial from these arguments
+      }
+    } finally { await new Promise<void>(r => server.close(() => r())); }
+  });
+});
+
+describe('C design section 3.2 item 4: binding lapsed at the run deadline is expected, and now self-documents in the audit', () => {
+  it('a call denied exactly at expiresAt records the race in the audit detail, never in the model-visible message', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const expiresAt = Date.now() + 1000;
+      const { exec, service } = await cDenialFixture(expiresAt);
+      vi.setSystemTime(expiresAt);
+      const err = await exec('solver', 'workspace.list', {}).catch((e: Error) => e);
+      expect((err as Error).message).toBe('denied: binding lapsed');
+      const record = service.audit.at(-1)!;
+      expect(record.allow).toBe(false);
+      expect(record.reason).toBe('denied: binding lapsed');
+      expect((record.detail as { error?: string }).error).toBe(`expiresAt=${expiresAt} now=${expiresAt}`);
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe('V6.1 §2: recovery-critic is dispatched by native task, never through challenge.assign', () => {
+  const CRITIC_HINT = 'recovery-critic is read-only and does not use challenge.assign; dispatch it directly via native task';
+  const call = (service: ControlService, op: string, tool: string, args: object, callID: string) => service.handle('root', op, { tool, args, callID });
+  it.each([
+    ['tool.before', 'ctf_challenge_assign'], ['tool.before', 'ctf_challenge_unassign'],
+    ['tool.execute', 'challenge.assign'], ['tool.execute', 'challenge.unassign'],
+  ])('%s %s: fixed hint for the model, unchanged bare audit fields', async (op, tool) => {
+    const { service } = await cDenialFixture();
+    const err = await call(service, op, tool, { role: 'recovery-critic', challenge: 'X' }, 'k1').catch((e: Error) => e);
+    expect((err as Error).message).toBe(`denied: dispatch: role cannot accept challenge. ${CRITIC_HINT}`);
+    const record = service.audit.at(-1)!;
+    expect(record).toMatchObject({ sessionID: 'root', op, allow: false, reason: 'denied: dispatch' });
+    expect(record.detail).toEqual({ tool, callID: 'k1', error: 'role cannot accept challenge', denialCategory: 'dispatch' });
+    expect(JSON.stringify(record)).not.toContain('native task');
+    // Nothing was declared: the critic needs no challenge declaration.
+    expect(service.audit.some(r => r.op === 'assign' && (r.detail as { role?: string })?.role === 'recovery-critic')).toBe(false);
+  });
+  it('a disabled recovery-critic keeps the role-disabled denial first (no critic hint)', async () => {
+    const { service } = await cDenialFixture(undefined, undefined, ['recovery-critic']);
+    for (const [op, tool] of [['tool.before', 'ctf_challenge_assign'], ['tool.execute', 'challenge.assign'], ['tool.execute', 'challenge.unassign']] as const) {
+      const err = await call(service, op, tool, { role: 'recovery-critic', challenge: 'X' }, 'k2').catch((e: Error) => e);
+      expect((err as Error).message).toMatch(/^denied: dispatch: role disabled\. active subagents: /);
+      expect((err as Error).message).not.toContain(CRITIC_HINT);
+      expect(service.audit.at(-1)!).toMatchObject({ allow: false, reason: 'denied: dispatch', detail: { error: 'role disabled' } });
+    }
+  });
+  it.each([['reference'], ['coordinator'], ['nobody'], [undefined]])('role %s outside CHALLENGE_ROLES keeps the bare denial without the critic hint', async role => {
+    const { service } = await cDenialFixture();
+    for (const [op, tool] of [['tool.before', 'ctf_challenge_assign'], ['tool.execute', 'challenge.assign'], ['tool.execute', 'challenge.unassign']] as const) {
+      const err = await call(service, op, tool, { ...(role === undefined ? {} : { role }), challenge: 'X' }, 'k3').catch((e: Error) => e);
+      expect((err as Error).message).toBe('denied: dispatch: role cannot accept challenge');
+      expect(service.audit.at(-1)!).toMatchObject({ allow: false, reason: 'denied: dispatch', detail: { tool, callID: 'k3', error: 'role cannot accept challenge' } });
+    }
+  });
+});
+
+// r21 (role-review design §3.6): long control RPC keepalive. Synthetic data only.
+const rpcSleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const rpcGate = () => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; };
+/** Tracks intervals created and cleared through the globals, so a test can assert no heartbeat timer outlives its request. */
+function intervalLedger() {
+  const created = new Set<unknown>(), cleared = new Set<unknown>();
+  const realSet = globalThis.setInterval, realClear = globalThis.clearInterval;
+  vi.spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void, ms?: number) => { const t = realSet(fn, ms); created.add(t); return t; }) as never);
+  vi.spyOn(globalThis, 'clearInterval').mockImplementation(((t: any) => { cleared.add(t); return realClear(t); }) as never);
+  return { created, live: () => [...created].filter(t => !cleared.has(t)) };
+}
+const postHeartbeat = async (rpc: { url: string; token: string }, input: Record<string, unknown>, opts: { heartbeat?: boolean; signal?: AbortSignal } = {}) =>
+  fetch(rpc.url, { method: 'POST', signal: opts.signal, headers: { authorization: `Bearer ${rpc.token}`, ...(opts.heartbeat ? { 'x-ctf-heartbeat': '1' } : {}) },
+    body: JSON.stringify({ sessionID: 's1', operation: 'tool.execute', input }) });
+
+describe('r21 §1: long control RPC keepalive', () => {
+  it('a long successful heartbeat request gets leading newlines and then the { result } body', async () => {
+    const ledger = intervalLedger();
+    const rpc = await startControlRpc(async () => { await rpcSleep(120); return { ok: 'synthetic' }; }, { heartbeatIntervalMs: 25 }); temp.register(rpc.close);
+    const response = await postHeartbeat(rpc, { tool: 'synthetic' }, { heartbeat: true });
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).toMatch(/^\n{2,}\{/);
+    expect(JSON.parse(text)).toEqual({ result: { ok: 'synthetic' } });
+    expect(ledger.created.size).toBe(1);
+    expect(ledger.live()).toEqual([]);
+  });
+
+  it('a handler settling before the first tick keeps the original replies (200 { result } / 403 { error }) even with the header', async () => {
+    const rpc = await startControlRpc(async (_id, _op, input) => {
+      if ((input as { deny?: boolean }).deny) throw new ControlDenied('synthetic refusal');
+      return 'fast';
+    }, { heartbeatIntervalMs: 1000 }); temp.register(rpc.close);
+    const ok = await postHeartbeat(rpc, {}, { heartbeat: true });
+    expect(ok.status).toBe(200); expect(await ok.text()).toBe('{"result":"fast"}');
+    const denied = await postHeartbeat(rpc, { deny: true }, { heartbeat: true });
+    expect(denied.status).toBe(403); expect(await denied.json()).toEqual({ error: 'denied: synthetic refusal' });
+  });
+
+  it('without the header a long handler sends no heartbeat and a refusal is still HTTP 403', async () => {
+    const rpc = await startControlRpc(async () => { await rpcSleep(80); throw new ControlDenied('synthetic refusal'); }, { heartbeatIntervalMs: 20 }); temp.register(rpc.close);
+    const response = await postHeartbeat(rpc, {});
+    expect(response.status).toBe(403);
+    expect(await response.text()).toBe('{"error":"denied: synthetic refusal"}');
+  });
+
+  it('a long ControlDenied after heartbeats ends the 200 stream with { error } and the plugin throws the original refusal', async () => {
+    const rpc = await startControlRpc(async (_id, operation) => {
+      if (operation === 'tool.before') return { allowed: true, rpcTimeoutMs: 70_000 };
+      await rpcSleep(100); throw new ControlDenied('synthetic late refusal');
+    }, { heartbeatIntervalMs: 20 }); temp.register(rpc.close);
+    const raw = await postHeartbeat(rpc, {}, { heartbeat: true });
+    expect(raw.status).toBe(200);
+    const text = await raw.text();
+    expect(text.startsWith('\n')).toBe(true);
+    expect(JSON.parse(text)).toEqual({ error: 'denied: synthetic late refusal' });
+
+    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
+    await expect(plugin.run('http.request', { url: 'http://127.0.0.1:1' }, { sessionID: 's1', callID: 'late', signal: new AbortController().signal })).rejects.toThrow('denied: synthetic late refusal');
+  });
+
+  it('the plugin sends x-ctf-heartbeat only above 60s and parses a newline-prefixed reply', async () => {
+    const seen: Array<{ operation: string; headers: IncomingHttpHeaders }> = [];
+    const server = createServer(async (request, response) => {
+      const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(chunk as Buffer);
+      const operation = JSON.parse(Buffer.concat(chunks).toString()).operation as string;
+      seen.push({ operation, headers: request.headers });
+      if (operation === 'tool.before') { response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ result: { allowed: true, rpcTimeoutMs: seen.length === 1 ? 70_000 : 30_000 } })); return; }
+      response.writeHead(200, { 'content-type': 'application/json' }); response.write('\n'); await rpcSleep(20); response.write('\n');
+      response.end(JSON.stringify({ result: { synthetic: true } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    temp.register(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
+    const port = (server.address() as { port: number }).port;
+    const plugin = createPluginHarness({ controlUrl: `http://127.0.0.1:${port}/control`, controlToken: 'synthetic-token-0123456789abcdef0123', tools: ['http.request'] });
+    const signal = new AbortController().signal;
+    expect(await plugin.run('http.request', { url: 'http://127.0.0.1:1' }, { sessionID: 's1', callID: 'long', signal })).toEqual({ content: [{ type: 'text', text: '{"synthetic":true}' }], output: '{"synthetic":true}' });
+    await plugin.run('http.request', { url: 'http://127.0.0.1:1' }, { sessionID: 's1', callID: 'short', signal });
+    const executes = seen.filter(s => s.operation === 'tool.execute');
+    expect(executes.map(s => s.headers['x-ctf-heartbeat'])).toEqual(['1', undefined]);
+    // Hooks using the 15s default never ask for heartbeats.
+    expect(seen.filter(s => s.operation === 'tool.before').every(s => s.headers['x-ctf-heartbeat'] === undefined)).toBe(true);
+  });
+
+  it('a plugin abort after heartbeats began keeps the transport-loss refusal (control unavailable), not a reply error', async () => {
+    let handlerSignal: AbortSignal | undefined;
+    const rpc = await startControlRpc(async (_id, operation, _input, signal) => {
+      if (operation === 'tool.before') return { allowed: true, rpcTimeoutMs: 70_000 };
+      handlerSignal = signal;
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      return 'never sent';
+    }, { heartbeatIntervalMs: 20 }); temp.register(rpc.close);
+    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
+    const args = { url: 'http://127.0.0.1:1' }, abort = new AbortController();
+    await plugin.toolBefore({ sessionID: 's1', tool: 'ctf_http_request', callID: 'aborted', input: args });
+    const pending = plugin.executeTool('ctf_http_request', args, { sessionID: 's1', callID: 'aborted', signal: abort.signal });
+    await rpcSleep(80); abort.abort();
+    await expect(pending).rejects.toThrow('denied: control unavailable');
+    await vi.waitFor(() => expect(handlerSignal?.aborted).toBe(true));
+  });
+
+  it('a client abort during heartbeats aborts the handler signal and leaves no live interval', async () => {
+    const ledger = intervalLedger();
+    const ticking = rpcGate(), aborted = rpcGate();
+    const rpc = await startControlRpc(async (_id, _op, _input, signal) => {
+      setTimeout(ticking.resolve, 60);
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      aborted.resolve(); return 'late';
+    }, { heartbeatIntervalMs: 20 }); temp.register(rpc.close);
+    const client = new AbortController();
+    const response = await postHeartbeat(rpc, {}, { heartbeat: true, signal: client.signal });
+    expect(response.status).toBe(200);
+    await ticking.promise;
+    client.abort();
+    await aborted.promise;
+    await vi.waitFor(() => expect(ledger.live()).toEqual([]));
+    expect(ledger.created.size).toBe(1);
+  });
+
+  it('close() ends an in-flight heartbeat request cleanly', async () => {
+    const ledger = intervalLedger();
+    let handlerSignal: AbortSignal | undefined;
+    const rpc = await startControlRpc(async (_id, _op, _input, signal) => {
+      handlerSignal = signal;
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      return 'never sent';
+    }, { heartbeatIntervalMs: 20 });
+    const response = await postHeartbeat(rpc, {}, { heartbeat: true });
+    expect(response.status).toBe(200);
+    const body = response.text().catch(error => error);
+    await rpcSleep(50);
+    await rpc.close();
+    expect(handlerSignal?.aborted).toBe(true);
+    const settled = await body;
+    expect(typeof settled === 'string' ? settled : '').not.toContain('never sent');
+    expect(ledger.live()).toEqual([]);
+  });
+
+  it('rejects a non-positive or non-integer heartbeat interval', async () => {
+    await expect(startControlRpc(async () => null, { heartbeatIntervalMs: 0 })).rejects.toThrow('heartbeatIntervalMs');
+    await expect(startControlRpc(async () => null, { heartbeatIntervalMs: 1.5 })).rejects.toThrow('heartbeatIntervalMs');
+  });
+});
+
+describe('MVP-1 §2.2.3: control-rpc 8 MiB request cap & JSON 413', () => {
+  it('permits 1 MiB base64 and 1 MiB utf8 control-char workspace.write, enforces 1 MiB decoded cap, and returns JSON 413 over 8 MiB', async () => {
+    expect(MAX_BODY_BYTES).toBe(8 * 1024 * 1024);
+    const h = createControlHarness(temp, {
+      runId: 'run-mvp1',
+      budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 10 },
+      store: {},
+      expiresInMs: 120_000,
+      challengeLayout: 'workspace',
+      challenges: [{ id: 'X' }, { id: 'Y' }]
+    });
+    await h.dispatch('solver-1', { role: 'domain-solver', challenge: 'X', background: false, callID: 'dispatch-solver-1' });
+
+    const rpc = await startControlRpc((sid, op, input, signal) => h.service.handle(sid, op, input, signal));
+    temp.register(rpc.close);
+    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.write'] });
+    const execWrite = (callID: string, args: Record<string, unknown>) =>
+      plugin.run('workspace.write', structuredClone(args), { sessionID: 'solver-1', messageID: 'm-w1', callID, signal: new AbortController().signal });
+
+    // 1 MiB base64 (~1.33 MiB RPC payload)
+    const rawBin = Buffer.alloc(1024 * 1024, 0xab);
+    await execWrite('w-b64', { path: 'work/bin.dat', content: rawBin.toString('base64'), encoding: 'base64' });
+    expect((await stat(join(h.dir, 'workspace', 'X', 'work', 'solver-1', 'bin.dat'))).size).toBe(1024 * 1024);
+
+    // 1 MiB utf8 \x01 (~6 MiB JSON-escaped RPC payload)
+    await execWrite('w-ctrl', { path: 'work/ctrl.bin', content: '\x01'.repeat(1024 * 1024), encoding: 'utf8' });
+    expect((await stat(join(h.dir, 'workspace', 'X', 'work', 'solver-1', 'ctrl.bin'))).size).toBe(1024 * 1024);
+
+    // 1 MiB + 1 decoded byte is still refused by workspace.write's own 1 MiB cap.
+    const overDecoded = Buffer.alloc(1024 * 1024 + 1, 0x01).toString('base64');
+    await expect(execWrite('w-over-decoded', { path: 'work/over.dat', content: overDecoded, encoding: 'base64' }))
+      .rejects.toThrow('denied: content size');
+
+    // Raw HTTP > 8 MiB returns 413 JSON, and plugin surfaces 'denied: request too large'.
+    const bigRaw = await fetch(rpc.url, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${rpc.token}`, 'content-type': 'application/json' },
+      body: 'x'.repeat(MAX_BODY_BYTES + 16)
+    });
+    expect(bigRaw.status).toBe(413);
+    expect(bigRaw.headers.get('content-type')).toContain('application/json');
+    expect(await bigRaw.json()).toEqual({ error: 'denied: request too large' });
+
+    const hugeArgs = { path: 'work/huge.txt', content: '\x01'.repeat(1_500_000), encoding: 'utf8' };
+    await expect(plugin.toolBefore({ sessionID: 'solver-1', tool: 'ctf_workspace_write', callID: 'w-8m', input: hugeArgs }))
+      .rejects.toThrow('denied: request too large');
+  });
+});
+
+// V14-1B contract tests: stop refs by execution, the dispatch time reserve and denial categories.
+
+/** Native dispatch path: `dispatch` registers the task call that names the child session, then the child's first message binds it. */
+const stateFixture = ({ budget = {} as Partial<RunBudget>, url = null as string | null, ids = ['X'] as readonly string[] } = {}) =>
+  createNativeFixture(temp, { runId: 'state', budget, url, ids });
+
+describe('V14-1B stop refs are those the stopped execution itself published', () => {
+  it('a resumed session lists what this turn published, including old content and an older source, and nothing of the earlier turn', async () => {
+    const t = await holdingTarget(temp), f = stateFixture({ url: t.url });
+    await f.dispatch('s');
+    await f.write('s', 'work/old.txt', 'old content');
+    const first = await f.publish('s', 'work/old.txt');
+    const captured = (await f.exec('s', 'http.request', { url: `${t.url}/captured` })).resource as string;
+    expect(captured).toEqual(expect.any(String));
+    await f.complete('s');
+
+    await f.dispatch('s', { resume: true });
+    const again = await f.publish('s', 'work/old.txt');
+    const older = (await f.exec('s', 'artifact.publish', { source: 'http', resource: captured })).ref as string;
+    // The candidate package is a publication of this turn although its content came from the first one.
+    const { version } = await f.exec('s', 'package.publish', { candidate: { ref: first, start: 0, end: 11 }, files: [], extraction: 'all', premises: [] });
+    expect(f.c.publicationSnapshot().find(p => p.ref === older)!.source.execution).not.toBe(f.execution('s').ref);
+    await f.stop('s');
+    expect([...f.stopRefs('s')].sort()).toEqual([again, older, version].sort());
+    expect(f.stopRefs('s')).not.toContain(first);
+  });
+
+  it('automatic history snapshots never count, and a turn that published nothing has none', async () => {
+    const f = stateFixture();
+    await f.dispatch('s');
+    await f.write('s', 'work/large.txt', 'a'.repeat(40_000));
+    expect(f.c.publicationSnapshot().map(p => p.source.kind)).toContain('recon');
+    await f.stop('s');
+    expect(f.stopRefs('s')).toEqual([]);
+  });
+});
+
+describe('V14-1B minDispatchRemainingMs', () => {
+  const REFUSED = 'denied: dispatch: insufficient remaining time for new dispatch', budget = { minDispatchRemainingMs: 60_000 };
+  /** Freezes the host clock with exactly `remaining` ms left. */
+  const remaining = (f: ReturnType<typeof stateFixture>, ms: number) => { const at = f.options.expiresAt - ms; vi.spyOn(Date, 'now').mockImplementation(() => at); };
+
+  it('refuses strictly below the reserve, allows exactly it, and a refusal consumes no declaration', async () => {
+    const f = stateFixture({ budget });
+    await f.assign('domain-solver');
+    remaining(f, 59_999);
+    expect(await messageOf(f.before('d1', { subagent_type: 'domain-solver', background: true }))).toBe(REFUSED);
+    expect(f.c.executionSnapshot()).toEqual([]);
+    expect([f.ops('dispatch.register'), f.ops('task.execution')]).toEqual([[], []]);
+    expect(f.c.audit.at(-1)).toMatchObject({ op: 'tool.before', allow: false, detail: { denialCategory: 'dispatch' } });
+    remaining(f, 60_000);
+    // The same declaration still serves the next attempt.
+    expect(await f.before('d2', { subagent_type: 'domain-solver', background: true })).toMatchObject({ allowed: true });
+  });
+
+  it('covers the Recovery Critic and resumes, with the declaration of a refused resume left in place', async () => {
+    const f = stateFixture({ budget });
+    await f.dispatch('s'); await f.complete('s');
+    await f.assign('domain-solver');
+    remaining(f, 59_999);
+    expect(await messageOf(f.before('c1', { subagent_type: 'recovery-critic', background: true }))).toBe(REFUSED);
+    expect(await messageOf(f.before('r1', { subagent_type: 'domain-solver', background: true, task_id: 's' }))).toBe(REFUSED);
+    expect(f.ops('dispatch.resume')).toEqual([]);
+    remaining(f, 60_000);
+    expect(await f.before('r2', { subagent_type: 'domain-solver', background: true, task_id: 's' })).toMatchObject({ allowed: true });
+    expect(f.ops('dispatch.resume')).toMatchObject([{ detail: { declarationConsumed: true } }]);
+  });
+
+  it('a replay of an admitted synchronous call stays allowed after the reserve is reached', async () => {
+    const f = stateFixture({ budget }), args = { subagent_type: 'domain-solver', background: false };
+    await f.assign('domain-solver');
+    const first = await f.before('sync', args);
+    remaining(f, 1);
+    expect(await f.before('sync', args)).toEqual(first);
+    expect(f.ops('task.execution')).toHaveLength(1);
+  });
+
+  it('never concerns the Verifier, whose dispatch keeps its own checks', async () => {
+    const f = stateFixture({ budget });
+    await f.dispatch('s');
+    await f.write('s', 'work/c.txt', 'candidate');
+    const { version } = await f.exec('s', 'package.publish', { candidate: { ref: await f.publish('s', 'work/c.txt'), start: 0, end: 9 }, files: [], extraction: 'all', premises: [] });
+    remaining(f, 10_000);
+    await f.exec('root', 'challenge.assign', { role: 'verifier', challenge: 'X', version });
+    expect(await f.before('v', { subagent_type: 'verifier', background: true })).toMatchObject({ allowed: true });
+  });
+
+  it('is off by default', async () => {
+    const f = stateFixture();
+    await f.assign('domain-solver');
+    remaining(f, 10);
+    expect(await f.before('d', { subagent_type: 'domain-solver', background: true })).toMatchObject({ allowed: true });
+  });
+});
+
+describe('V14-1B denial categories', () => {
+  it.each([
+    ['budget', 'budget denied', 'budget'],
+    ['http run total', 'denied: http run total', 'budget'],
+    ['solver closure: grace budget exhausted', 'denied: solver closure: grace budget exhausted', 'closure'],
+    ['recon closure: model-call budget exhausted', 'denied: recon closure: model-call budget exhausted', 'closure'],
+    ['dispatch', 'denied: dispatch', 'dispatch'],
+    ['tool not permitted', 'denied: tool not permitted', 'policy'],
+    ['async jobs disabled', 'denied: async jobs disabled', 'policy'],
+    ['job arguments', 'denied: job arguments', 'validation'],
+    ['artifact source', 'denied: artifact source', 'artifact_source'],
+    ['connection reset', 'denied: connection reset', 'transport'],
+    ['duplicate tool call', 'denied: duplicate tool call', 'state'],
+    ['a code nobody listed', 'denied: a code nobody listed', 'other'],
+    ['toString', 'denied: toString', 'other']
+  ] as const)('%s is %s-classified by its exact code and keeps its message', (code, audit, category) => {
+    const denied = new ControlDenied(code, 'synthetic detail', undefined);
+    expect([denied.auditMessage, denied.category]).toEqual([audit, category]);
+    expect(denied.message.startsWith(audit)).toBe(true);
+    expect(denied.message).not.toContain(`category`);
+  });
+
+  it('the detail never decides the category', () => {
+    expect(new ControlDenied('unlisted', 'budget').category).toBe('other');
+    expect(new ControlDenied('budget ').category).toBe('other');
+  });
+
+  it('only the audit of a refused tool check or call carries it', async () => {
+    const f = stateFixture();
+    await f.dispatch('s');
+    const reply = await messageOf(f.exec('s', 'http.batch', { requests: [] }));
+    expect(reply).toBe('denied: http batch disabled');
+    expect(await messageOf(f.before('none', { subagent_type: 'domain-solver', background: true }))).toContain('no challenge declared for role');
+    await messageOf(f.c.handle('ghost', 'model.call', { agent: 'domain-solver' }));
+    const denials = f.c.audit.filter(r => !r.allow);
+    expect(denials.find(r => r.op === 'tool.execute')!.detail).toMatchObject({ tool: 'http.batch', denialCategory: 'policy' });
+    expect(denials.find(r => r.op === 'tool.before')!.detail).toMatchObject({ denialCategory: 'dispatch' });
+    expect(denials.filter(r => r.op !== 'tool.execute' && r.op !== 'tool.before').length).toBeGreaterThan(0);
+    for (const r of denials) if (r.op !== 'tool.execute' && r.op !== 'tool.before') expect(r.detail ?? {}).not.toHaveProperty('denialCategory');
   });
 });

@@ -1,0 +1,883 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Schema } from 'effect';
+import defaultPluginModule, {
+  pluginId, pluginModule, strictStruct
+} from '../../apps/opencode-plugin/src/index.js';
+import {
+  acceptsArgs, backgroundResult, contentText, createPluginHarness, decodeArgs, denied, mockControl, nestedShape, settle,
+  type PluginHarness
+} from './helpers/v2-plugin-test-harness.js';
+import { deferred } from './helpers/async-utils.js';
+
+// OpenCode v2 plugin (V17-P5a): V15 groups 6-10 and the plugin/tracker cases of group 13. Synthetic data only.
+const ADMIT = { maxOutputTokens: 100, admitNo: 1 };
+const MODEL = { providerID: 'p', id: 'm' };
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// 6. Tool binding
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('V15 group 6: composite trusted-call binding', () => {
+  it('isolates the same callID across sessions by the composite session/message/call key', async () => {
+    const control = mockControl(call => call.operation === 'tool.execute' ? { echo: call.sessionID } : {});
+    const h = createPluginHarness({ tools: ['workspace.read'] });
+    try {
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c1', messageID: 'm1', input: { path: 'materials/a' } });
+      await h.toolBefore({ sessionID: 'B', tool: 'workspace.read', callID: 'c1', messageID: 'm1', input: { path: 'materials/a' } });
+      expect(h.controller.inspect.pendingCalls.size).toBe(2);
+      const a = await h.executeTool('workspace.read', { path: 'materials/a' }, { sessionID: 'A', messageID: 'm1', callID: 'c1' });
+      expect(a.output).toContain('"echo":"A"');
+      await expect(h.executeTool('workspace.read', { path: 'materials/a' }, { sessionID: 'A', messageID: 'm1', callID: 'c1' })).rejects.toThrow('missing trusted call');
+      const b = await h.executeTool('workspace.read', { path: 'materials/a' }, { sessionID: 'B', messageID: 'm1', callID: 'c1' });
+      expect(b.output).toContain('"echo":"B"');
+      // Different messageID is a different composite key.
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c1', messageID: 'm2', input: { path: 'materials/a' } });
+      expect(h.controller.inspect.pendingCalls.size).toBe(1);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('refuses concurrent duplicate registration of one key', async () => {
+    const gate = deferred();
+    const control = mockControl(async call => { if (call.operation === 'tool.before') await gate.promise; return {}; });
+    const h = createPluginHarness({ tools: ['workspace.read'] });
+    try {
+      const first = h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c1', messageID: 'm1', input: { path: 'materials/a' } });
+      await settle(1);
+      await expect(h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c1', messageID: 'm1', input: { path: 'materials/a' } })).rejects.toThrow('denied: duplicate call');
+      gate.resolve();
+      await first;
+      await expect(h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c1', messageID: 'm1', input: { path: 'materials/a' } })).rejects.toThrow('denied: duplicate call');
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('cleans pending calls on session deletion, execution failure/interruption and an epoch change during approval', async () => {
+    const gate = deferred();
+    let deferBefore = false;
+    const control = mockControl(async call => { if (call.operation === 'tool.before' && deferBefore) await gate.promise; return {}; });
+    const h = createPluginHarness({ tools: ['workspace.read'] });
+    try {
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c1', input: { path: 'materials/a' } });
+      await h.event('session.execution.interrupted', { sessionID: 'A', reason: 'user' });
+      expect(h.controller.inspect.pendingCalls.has('A\0msg-1\0c1')).toBe(false);
+      await expect(h.executeTool('workspace.read', { path: 'materials/a' }, { sessionID: 'A', callID: 'c1' })).rejects.toThrow('missing trusted call');
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c2', input: { path: 'materials/a' } });
+      await h.event('session.execution.failed', { sessionID: 'A', error: { type: 'provider' } });
+      expect(h.controller.inspect.pendingCalls.has('A\0msg-1\0c2')).toBe(false);
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c3', input: { path: 'materials/a' } });
+      await h.event('session.deleted', { sessionID: 'A' });
+      expect(h.controller.inspect.pendingCalls.size).toBe(0);
+      deferBefore = true;
+      const pending = h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c4', input: { path: 'materials/a' } });
+      await settle(1);
+      await h.event('session.deleted', { sessionID: 'A' });
+      gate.resolve();
+      await expect(pending).rejects.toThrow('denied: session stopped');
+      expect(h.controller.inspect.pendingCalls.size).toBe(0);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('consumes a trusted call synchronously once, verifies the decoded argument digest and rejects invalid arguments before RPC', async () => {
+    const gate = deferred();
+    const control = mockControl(async call => { if (call.operation === 'tool.execute') await gate.promise; return { ok: true }; });
+    const h = createPluginHarness({ tools: ['workspace.read'] });
+    try {
+      await expect(h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'bad', input: { path: 123 } })).rejects.toThrow('denied: argument');
+      expect(control.calls).toHaveLength(0);
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c1', input: { path: 'materials/a', cursor: 'x' } });
+      const first = h.executeTool('workspace.read', { cursor: 'x', path: 'materials/a' }, { sessionID: 'A', callID: 'c1' });
+      const second = h.executeTool('workspace.read', { path: 'materials/a', cursor: 'x' }, { sessionID: 'A', callID: 'c1' });
+      await expect(second).rejects.toThrow('missing trusted call');
+      gate.resolve();
+      await first;
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'c2', input: { path: 'materials/a' } });
+      await expect(h.executeTool('workspace.read', { path: 'materials/b' }, { sessionID: 'A', callID: 'c2' })).rejects.toThrow('missing trusted call');
+      expect(control.ops('tool.execute')).toHaveLength(1);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('forwards toolCtx.signal and toolCtx.id, validates rpcTimeoutMs and prunes expired calls', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const bodies: any[] = [];
+    let approvalTimeout: unknown;
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      const result = body.operation === 'tool.before' ? (approvalTimeout !== undefined ? { rpcTimeoutMs: approvalTimeout } : {}) : { ok: true };
+      return new Response(JSON.stringify({ result }), { status: 200 });
+    });
+    const h = createPluginHarness({ tools: ['workspace.read'] });
+    try {
+      const controller = new AbortController();
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'ctx-call', messageID: 'm1', input: { path: 'materials/a' } });
+      await h.executeTool('workspace.read', { path: 'materials/a' }, { sessionID: 'A', messageID: 'm1', callID: 'ctx-call', signal: controller.signal });
+      const execBody = bodies.find(b => b.operation === 'tool.execute');
+      expect(execBody).toMatchObject({ sessionID: 'A', input: { tool: 'workspace.read', callID: 'ctx-call', messageID: 'm1', args: { path: 'materials/a' } } });
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal!.aborted).toBe(false);
+      controller.abort();
+      expect(capturedSignal!.aborted).toBe(true);
+      for (const bad of [0, -1, 1.5, 609001, '1000', null]) {
+        approvalTimeout = bad;
+        const before = bodies.length;
+        await expect(h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: `t-${String(bad)}`, input: { path: 'materials/a' } })).rejects.toThrow(/denied: control reply/);
+        expect(bodies.length).toBe(before + 1); // tool.before RPC happened, no pending call registered
+      }
+      approvalTimeout = undefined;
+      let now = 1_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'old', input: { path: 'materials/a' } });
+      expect(h.controller.inspect.pendingCalls.has('A\0msg-1\0old')).toBe(true);
+      now += 15 * 60_000 + 1;
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'new', input: { path: 'materials/a' } });
+      expect(h.controller.inspect.pendingCalls.has('A\0msg-1\0old')).toBe(false);
+      await expect(h.executeTool('workspace.read', { path: 'materials/a' }, { sessionID: 'A', callID: 'old' })).rejects.toThrow('missing trusted call');
+    } finally { spy.mockRestore(); h.dispose(); }
+  });
+
+  it('times out a hung tool execution through the approved rpcTimeoutMs', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.operation === 'tool.before') return Promise.resolve(new Response(JSON.stringify({ result: { rpcTimeoutMs: 30 } }), { status: 200 }));
+      return new Promise((_resolve, reject) => {
+        const signal = init?.signal as AbortSignal | undefined;
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    });
+    const h = createPluginHarness({ tools: ['workspace.read'] });
+    try {
+      await h.toolBefore({ sessionID: 'A', tool: 'workspace.read', callID: 'slow', input: { path: 'materials/a' } });
+      await expect(h.executeTool('workspace.read', { path: 'materials/a' }, { sessionID: 'A', callID: 'slow' })).rejects.toThrow('denied: control unavailable');
+    } finally { spy.mockRestore(); h.dispose(); }
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// 7. Strict schema
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('V15 group 7: 33 tool schemas, descriptions and strict fail-closed validation', () => {
+  const ALL_TOOLS = [
+    'artifact.publish', 'artifact.read', 'callback.close', 'callback.create', 'callback.poll', 'challenge.assign', 'challenge.list',
+    'challenge.read', 'challenge.unassign', 'completion.request', 'experience.read', 'experience.search', 'http.batch', 'http.request',
+    'job.cancel', 'job.read', 'job.run', 'package.prepare', 'package.publish', 'package.read', 'progress.note', 'progress.read',
+    'recon.note', 'recon.read', 'task.stop', 'verification.read', 'verification.report', 'workspace.diff', 'workspace.list',
+    'workspace.read', 'workspace.search', 'workspace.view', 'workspace.write'
+  ];
+  // The 33-tool registry, STRICT_TOOLS, the description table keys, the generic fallback and the 29 description budgets moved to
+  // tool-contracts-and-budgets.test.ts (V17-P1).
+
+  it('keeps unknown keys through decoding on every strict top-level and nested object', () => {
+    const shapes: Array<[string, Array<string | number>, string[]]> = [
+      ['callback.create', [], ['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']],
+      ['package.publish', [], ['argv', 'candidate', 'extraction', 'files', 'premises']],
+      ['verification.report', [], ['comparison', 'evidence', 'issues', 'judgment', 'mode', 'premises', 'rationale', 'requirements', 'sourceFlow']],
+      ['recon.note', ['premises', '[]'], ['refs', 'statement', 'status']],
+      ['http.request', ['body_pacing'], ['chunk_bytes', 'interval_ms']],
+      ['callback.create', ['tcp_framing'], ['close_after_last', 'delimiter_base64', 'frame_bytes', 'mode', 'send_first_on_connect']],
+      ['callback.create', ['http_routes', '[]'], ['body_base64', 'content_type', 'path', 'status']],
+      ['callback.create', ['http_response'], ['body_base64', 'content_type', 'status']],
+      ['package.publish', ['candidate'], ['end', 'ref', 'start']],
+      ['package.publish', ['files', '[]', 0], ['kind', 'path', 'purpose', 'ref']],
+      ['package.publish', ['files', '[]', 1], ['kind', 'name', 'path', 'purpose']],
+      ['verification.report', ['premises', '[]'], ['statement', 'status']],
+      ['verification.report', ['requirements'], ['continuousIntegrity', 'declaredDependenciesOnly']],
+      ['verification.report', ['evidence', '[]', 0], ['context', 'end', 'job', 'kind', 'necessary', 'start', 'stream']],
+      ['verification.report', ['evidence', '[]', 1], ['context', 'end', 'kind', 'necessary', 'ref', 'start']],
+      ['verification.report', ['comparison', 0], ['end', 'evidence', 'start']],
+      ['verification.report', ['comparison', 1], ['evidence', 'match']]
+    ];
+    for (const [tool, path, keys] of shapes) {
+      const shape = nestedShape(tool, path);
+      expect(shape.keepsUnknown, `${tool} ${path.join('.')}`).toBe(true);
+      expect(shape.keys, `${tool} ${path.join('.')}`).toEqual([...keys].sort());
+    }
+    expect(nestedShape('http.request', ['body_pacing'])).toMatchObject({ required: ['chunk_bytes', 'interval_ms'] });
+    expect(nestedShape('recon.note', ['premises', '[]'])).toMatchObject({ required: ['refs', 'statement', 'status'] });
+    expect(nestedShape('package.publish', ['candidate'])).toMatchObject({ required: ['ref'] });
+    expect(nestedShape('verification.report', ['requirements'])).toMatchObject({ required: ['continuousIntegrity', 'declaredDependenciesOnly'] });
+  });
+
+  it('rejects unknown keys at both decode and execute.before with zero RPC/reservation', async () => {
+    const validReport = { judgment: 'verified', mode: 'reproduce', rationale: 'r', sourceFlow: 's' };
+    const validPackage = { candidate: { ref: 'r' }, extraction: 'x' };
+    const cases: Array<[string, unknown]> = [
+      ['callback.create', { extra: 1 }],
+      ['package.publish', { ...validPackage, extra: 1 }],
+      ['package.publish', { candidate: { ref: 'r', extra: 1 }, extraction: 'x' }],
+      ['package.publish', { ...validPackage, files: [{ kind: 'artifact', ref: 'r', path: 'p', purpose: 'script', extra: 1 }] }],
+      ['verification.report', { ...validReport, extra: 1 }],
+      ['verification.report', { ...validReport, premises: [{ statement: 'x', status: 'tested', extra: 1 }] }],
+      ['verification.report', { ...validReport, requirements: { continuousIntegrity: true, declaredDependenciesOnly: true, extra: 1 } }],
+      ['verification.report', { ...validReport, evidence: [{ kind: 'job', job: 'j', stream: 'stdout', necessary: true, context: 'c', extra: 1 }] }],
+      ['verification.report', { ...validReport, comparison: { evidence: 0, start: 0, end: 1, extra: 1 } }],
+      ['verification.report', { ...validReport, comparison: { evidence: 0, match: 'exact', extra: 1 } }],
+      ['recon.note', { slot: 'facts', premises: [{ statement: 'x', status: 'tested', refs: ['r'], extra: 1 }] }],
+      ['http.request', { url: 'http://127.0.0.1/', body_pacing: { chunk_bytes: 1, interval_ms: 100, extra: 1 } }],
+      ['callback.create', { tcp_framing: { mode: 'chunk', extra: 1 } }],
+      ['callback.create', { http_routes: [{ path: '/x', body_base64: '', extra: 1 }] }],
+      ['callback.create', { http_response: { status: 200, extra: 1 } }]
+    ];
+    const control = mockControl();
+    const h = createPluginHarness({ tools: [...ALL_TOOLS] });
+    try {
+      for (const [tool, bad] of cases) {
+        expect(() => decodeArgs(tool, bad), `${tool} decode`).toThrow();
+        expect(acceptsArgs(tool, bad), `${tool} accepts`).toBe(false);
+        const before = control.calls.length;
+        await expect(h.toolBefore({ sessionID: 'A', tool, callID: `bad-${tool}`, input: bad }), `${tool} before`).rejects.toThrow('denied: argument');
+        expect(control.calls.length, `${tool} RPC`).toBe(before);
+        expect(h.controller.inspect.pendingCalls.size).toBe(0);
+      }
+      // Valid strict objects still decode.
+      expect(acceptsArgs('package.publish', validPackage)).toBe(true);
+      expect(acceptsArgs('verification.report', validReport)).toBe(true);
+      expect(acceptsArgs('callback.create', {})).toBe(true);
+      expect(acceptsArgs('verification.report', { ...validReport, requirements: { continuousIntegrity: true, declaredDependenciesOnly: false },
+        evidence: [{ kind: 'artifact', ref: 'r', necessary: true, context: 'c' }], comparison: { evidence: 0, match: 'exact' } })).toBe(true);
+      expect(acceptsArgs('package.publish', { candidate: { ref: 'r', start: 0, end: 2 }, extraction: 'x', files: [{ kind: 'material', name: 'm', path: 'p', purpose: 'input' }] })).toBe(true);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('enforces integer bounds, regexes, unions, diffPath, list limits and bothOrNeither', () => {
+    const ok = (tool: string, args: unknown, expected = true) => expect(acceptsArgs(tool, args), `${tool} ${JSON.stringify(args)}`).toBe(expected);
+    // recon.read regex/integer/list bounds
+    ok('recon.read', { cursor: '1:2' }); ok('recon.read', { cursor: '0:1' }, false); ok('recon.read', { cursor: '1:' }, false);
+    ok('recon.read', { start_sequence: 0 }); ok('recon.read', { start_sequence: -1 }, false); ok('recon.read', { end_sequence: 1 }); ok('recon.read', { end_sequence: 0 }, false);
+    ok('recon.read', { limit: 1 }); ok('recon.read', { limit: 40 }); ok('recon.read', { limit: 0 }, false); ok('recon.read', { limit: 41 }, false); ok('recon.read', { limit: 1.5 }, false);
+    ok('recon.read', { kind: 'tool' }); ok('recon.read', { kind: 'other' }, false); ok('recon.read', { ids: Array(40).fill(1) }); ok('recon.read', { ids: Array(41).fill(1) }, false); ok('recon.read', { ids: [0] }, false);
+    // progress.read / progress.note unions and limits
+    ok('progress.read', {}); ok('progress.read', { limit: 200 }); ok('progress.read', { limit: 201 }, false);
+    ok('progress.note', { stage: 'recovery', route: 'redirect', summary: 's' }); ok('progress.note', { stage: 'nope', route: 'continue', summary: 's' }, false);
+    ok('progress.note', { stage: 'solve', route: 'continue', summary: 'x'.repeat(800) }); ok('progress.note', { stage: 'solve', route: 'continue', summary: 'x'.repeat(801) }, false);
+    ok('progress.note', { stage: 'solve', route: 'continue', summary: 's', reviewed_ids: Array(32).fill(1) }); ok('progress.note', { stage: 'solve', route: 'continue', summary: 's', reviewed_ids: Array(33).fill(1) }, false);
+    ok('progress.note', { stage: 'solve', route: 'continue', summary: 's', required_checks: Array(3).fill('c') }); ok('progress.note', { stage: 'solve', route: 'continue', summary: 's', required_checks: Array(4).fill('c') }, false);
+    ok('progress.note', { stage: 'solve', route: 'continue', summary: 's', required_checks: ['x'.repeat(161)] }, false);
+    ok('progress.note', { stage: 'solve', route: 'continue', summary: 's', capabilityGap: { kind: 'harness_contract', detail: 'd' } });
+    ok('progress.note', { stage: 'solve', route: 'continue', summary: 's', capabilityGap: { kind: 'bad', detail: 'd' } }, false);
+    // recon.note lengths and premises max
+    ok('recon.note', { text: 'x'.repeat(300) }); ok('recon.note', { text: 'x'.repeat(301) }, false);
+    ok('recon.note', { test: 'x'.repeat(200) }); ok('recon.note', { test: 'x'.repeat(201) }, false);
+    const premise = { statement: 'x', status: 'tested', refs: ['r'] };
+    ok('recon.note', { premises: Array(4).fill(premise) }); ok('recon.note', { premises: Array(5).fill(premise) }, false);
+    ok('recon.note', { premises: [{ ...premise, statement: 'x'.repeat(81) }] }, false);
+    // diffPath
+    for (const path of ['materials/a', 'work/dir/a', 'published/ref.bin']) { ok('workspace.view', { path }); ok('workspace.diff', { a: path, b: path }); }
+    for (const path of ['callbacks/a', 'materials/../a', 'materials/./a', 'materials//a', 'materials/', 'a', '/materials/a', 'materials\\a', 'materials/a\0b']) {
+      ok('workspace.view', { path }, false); ok('workspace.diff', { a: path, b: 'work/x' }, false);
+    }
+    // bothOrNeither
+    ok('package.publish', { candidate: { ref: 'r' }, extraction: 'x' });
+    ok('package.publish', { candidate: { ref: 'r', start: 0, end: 1 }, extraction: 'x' });
+    ok('package.publish', { candidate: { ref: 'r', start: 0 }, extraction: 'x' }, false);
+    ok('package.publish', { candidate: { ref: 'r', end: 1 }, extraction: 'x' }, false);
+    ok('package.publish', { candidate: { ref: 'r', start: -1, end: 1 }, extraction: 'x' }, false);
+    ok('package.publish', { candidate: { ref: 'r', start: 0, end: 1.5 }, extraction: 'x' }, false);
+    // callback.create/poll/job/http unions and bounds
+    ok('callback.create', { protocol: 'tcp' }); ok('callback.create', { protocol: 'udp' }, false);
+    ok('callback.create', { http_routes: [{ path: '/a', body_base64: '' }] }); ok('callback.create', { http_routes: [] }, false); ok('callback.create', { http_routes: Array(9).fill({ path: '/a', body_base64: '' }) }, false);
+    ok('callback.create', { http_response: { status: 200, body_base64: '' } }); ok('callback.create', { http_response: { status: 201, body_base64: '' } }, false);
+    ok('callback.create', { tcp_framing: { frame_bytes: 1 } }); ok('callback.create', { tcp_framing: { frame_bytes: 0 } }, false); ok('callback.create', { tcp_framing: { frame_bytes: 8193 } }, false);
+    const uuid = '123e4567-e89b-12d3-a456-426614174000';
+    ok('callback.poll', { channel: uuid, cursor: '123', limit: 50, wait_ms: 10000 }); ok('callback.poll', { channel: 'nope' }, false); ok('callback.poll', { channel: uuid, cursor: 'a' }, false);
+    ok('callback.poll', { channel: uuid, limit: 51 }, false); ok('callback.poll', { channel: uuid, wait_ms: 10001 }, false);
+    ok('job.run', { argv: ['sh', '-c', 'true'] }); ok('job.run', { argv: [] }, false); ok('job.run', { argv: Array(33).fill('a') }, false);
+    ok('job.run', { argv: ['a'], timeout_ms: 600000, wait_ms: 30000 }); ok('job.run', { argv: ['a'], timeout_ms: 600001 }, false); ok('job.run', { argv: ['a'], wait_ms: 30001 }, false);
+    ok('job.read', { job: uuid, stream: 'stdout' }); ok('job.read', { job: 'bad', stream: 'stdout' }, false); ok('job.read', { job: uuid, stream: 'other' }, false);
+    ok('http.request', { url: 'http://127.0.0.1:1/x', method: 'POST', timeout_ms: 60000 }); ok('http.request', { url: 'not a url' }, false); ok('http.request', { url: 'http://127.0.0.1/', method: 'TRACE' }, false);
+    ok('http.request', { url: 'http://127.0.0.1/', timeout_ms: 0 }, false); ok('http.request', { url: 'http://127.0.0.1/', timeout_ms: 60001 }, false);
+    ok('http.request', { url: 'http://127.0.0.1/', body: 'x'.repeat(65536) }); ok('http.request', { url: 'http://127.0.0.1/', body: 'x'.repeat(65537) }, false);
+    ok('http.batch', { requests: [{ url: 'http://127.0.0.1/' }, { url: 'http://127.0.0.1/' }] }); ok('http.batch', { requests: [{ url: 'http://127.0.0.1/' }] }, false);
+    ok('http.batch', { requests: Array(9).fill({ url: 'http://127.0.0.1/' }) }, false);
+    ok('workspace.write', { path: 'work/a', content: 'x', encoding: 'base64' }); ok('workspace.write', { path: 'work/a', content: 'x', encoding: 'utf16' }, false);
+    ok('challenge.assign', { role: 'domain-solver', challenge: 'X' }); ok('challenge.assign', { role: 'coordinator', challenge: 'X' }, false);
+    ok('challenge.list', {}); ok('challenge.list', { extra: 1 });
+    // strictStruct helper directly
+    const strict = strictStruct({ a: Schema.String });
+    expect(() => Schema.decodeUnknownSync(strict as any)({ a: 'x', extra: 1 })).toThrow(/Unknown key/);
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// 8. Synthetic context
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('V15 group 8: synthetic context acceptance, idempotent replay and compaction', () => {
+  const display = { ref: 'r1', role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated' };
+  const notice = backgroundResult({ sessionID: 'child', state: 'completed', description: '[ctf:ref-1]' });
+
+  it('accepts only canonical type=synthetic records, identifies same-text different ids and ignores ordinary user imitation', async () => {
+    let calls = 0;
+    const control = mockControl(call => {
+      if (call.operation === 'context.prepare') { calls++; return { version: `v${calls}`, text: '[CTX]' }; }
+      if (call.operation === 'chat.message') return { completionDisplays: [display] };
+      if (call.operation === 'model.call') return ADMIT;
+      return {};
+    });
+    const h = createPluginHarness({ tools: ['recon.note'] });
+    try {
+      h.record('root', { id: 'syn-a', type: 'synthetic', text: notice });
+      h.record('root', { id: 'syn-b', type: 'synthetic', text: notice });
+      const ev = await h.context({ sessionID: 'root', model: MODEL });
+      const chats = control.ops('chat.message');
+      expect(chats.map(c => c.input.messageID)).toEqual(['syn-a', 'syn-b']);
+      expect(chats.every(c => c.input.parts[0].synthetic === true && c.input.parts[0].text === notice)).toBe(true);
+      expect(control.ops('model.call').at(-1)!.input.requestMessageIDs).toEqual(['syn-a', 'syn-b']);
+      expect(contentText(ev.messages.at(-1)!.content)).toContain('[CTF host result facts]');
+      expect(contentText(ev.messages.at(-1)!.content)).toContain('[CTX]');
+      expect(control.ops('model.call').at(-1)!.input.contextDeliveries).toHaveLength(2);
+      // Ordinary user text that looks like a notice is never admitted as a synthetic notice.
+      const fresh = createPluginHarness({ tools: ['recon.note'] });
+      fresh.record('root', { id: 'forged', type: 'user', text: notice });
+      await fresh.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('chat.message')).toHaveLength(2);
+      expect(control.ops('model.call').at(-1)!.input.requestMessageIDs).toEqual([]);
+      // A canonical notice with no matching request message refuses before model.call.
+      const before = control.ops('model.call').length;
+      const mismatch = createPluginHarness({ tools: ['recon.note'] });
+      mismatch.record('root', { id: 'syn-x', type: 'synthetic', text: notice });
+      await expect(mismatch.context({ sessionID: 'root', model: MODEL, messages: [] })).rejects.toThrow('does not match the canonical context');
+      expect(control.ops('model.call')).toHaveLength(before);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('replays the same synthetic id idempotently after projection failure, after consumption and concurrently', async () => {
+    let prepareCalls = 0;
+    let failOnce = true;
+    const control = mockControl(async call => {
+      if (call.operation === 'context.prepare') {
+        prepareCalls++;
+        if (failOnce) { failOnce = false; return denied('denied: context projection unavailable'); }
+        return { version: `v${prepareCalls}`, text: '[CTX]' };
+      }
+      if (call.operation === 'chat.message') return { completionDisplays: [display] };
+      if (call.operation === 'model.call') return ADMIT;
+      return {};
+    });
+    const h = createPluginHarness({ tools: ['recon.note'] });
+    try {
+      h.record('root', { id: 'syn1', type: 'synthetic', text: notice });
+      await expect(h.context({ sessionID: 'root', model: MODEL })).rejects.toThrow('context projection');
+      expect(control.ops('chat.message')).toHaveLength(1);
+      expect(h.controller.inspect.pendingContext.has('root')).toBe(false);
+      const ev = await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('chat.message')).toHaveLength(1);
+      expect(control.ops('context.prepare')).toHaveLength(2);
+      expect(control.ops('model.call').at(-1)!.input.contextDeliveries).toHaveLength(1);
+      expect(contentText(ev.messages.at(-1)!.content)).toContain('[CTX]');
+      // Already consumed: a later context hook with the same id does not redo chat.message or context.prepare.
+      const again = await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('chat.message')).toHaveLength(1);
+      expect(control.ops('context.prepare')).toHaveLength(2);
+      expect(control.ops('model.call').at(-1)!.input.requestMessageIDs).toEqual(['syn1']);
+      expect(control.ops('model.call').at(-1)!.input.contextDeliveries).toEqual([]);
+      expect(contentText(again.messages.at(-1)!.content)).toContain('[CTF host result facts]');
+    } finally { control.restore(); h.dispose(); }
+
+    // Concurrent callers share one in-flight synthetic processing.
+    const gate = deferred();
+    let chatCalls = 0, prepareCalls2 = 0;
+    const control2 = mockControl(async call => {
+      if (call.operation === 'chat.message') { chatCalls++; return { completionDisplays: [display] }; }
+      if (call.operation === 'context.prepare') { prepareCalls2++; await gate.promise; return { version: 'v1', text: '[CTX]' }; }
+      if (call.operation === 'model.call') return ADMIT;
+      return {};
+    });
+    const concurrent = createPluginHarness({ tools: ['recon.note'] });
+    try {
+      concurrent.record('root', { id: 'syn-c', type: 'synthetic', text: notice });
+      const first = concurrent.context({ sessionID: 'root', model: MODEL });
+      const second = concurrent.context({ sessionID: 'root', model: MODEL });
+      await settle();
+      expect(chatCalls).toBe(1);
+      expect(prepareCalls2).toBe(1);
+      gate.resolve();
+      await Promise.all([first, second]);
+      expect(chatCalls).toBe(1);
+      expect(prepareCalls2).toBe(1);
+    } finally { control2.restore(); concurrent.dispose(); }
+  });
+
+  it('propagates pendingContext deliveries, retains them on model.call failure and clears them after success', async () => {
+    let failModel = true;
+    let version = 0;
+    const control = mockControl(call => {
+      if (call.operation === 'context.prepare') { version++; return { version: `v${version}`, text: `[CTX v${version}]` }; }
+      if (call.operation === 'model.call') return failModel ? denied('denied: budget') : ADMIT;
+      return {};
+    });
+    const h = createPluginHarness({ tools: ['recon.note'] });
+    try {
+      const text = await h.prompt({ sessionID: 'root', messageID: 'u1', text: 'dispatch' });
+      expect(text).toContain('[CTX v1]');
+      expect(h.controller.inspect.pendingContext.get('root')).toEqual([{ version: 'v1', placement: 'chat.message', messageID: 'u1' }]);
+      await expect(h.context({ sessionID: 'root', model: MODEL })).rejects.toThrow('denied');
+      expect(h.controller.inspect.pendingContext.get('root')).toHaveLength(1);
+      failModel = false;
+      await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('model.call').at(-1)!.input.contextDeliveries).toEqual([{ version: 'v1', placement: 'chat.message', messageID: 'u1' }]);
+      expect(h.controller.inspect.pendingContext.has('root')).toBe(false);
+      await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('model.call').at(-1)!.input.contextDeliveries).toEqual([]);
+      // A projection failure never adds a pending delivery and propagates.
+      const failing = mockControl(call => call.operation === 'context.prepare' ? denied('denied: projection failed') : ADMIT);
+      const h2 = createPluginHarness({ tools: ['recon.note'] });
+      try {
+        await expect(h2.prompt({ sessionID: 'root', messageID: 'u2', text: 'x' })).rejects.toThrow('projection failed');
+        expect(h2.controller.inspect.pendingContext.has('root')).toBe(false);
+      } finally { failing.restore(); h2.dispose(); }
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('clears only visibleContext on compaction while preserving synthetic delivery state', async () => {
+    const visibleVersions: Array<string | undefined> = [];
+    let version = 0;
+    const control = mockControl(call => {
+      if (call.operation === 'context.prepare') {
+        visibleVersions.push(call.input.visibleVersion);
+        version++;
+        return { version: `v${version}`, text: `[CTX v${version}]` };
+      }
+      if (call.operation === 'chat.message') return { completionDisplays: [display] };
+      if (call.operation === 'model.call') return ADMIT;
+      return {};
+    });
+    const h = createPluginHarness({ tools: ['recon.note'] });
+    try {
+      h.record('root', { id: 'syn1', type: 'synthetic', text: notice });
+      await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('chat.message')).toHaveLength(1);
+      await h.prompt({ sessionID: 'root', messageID: 'u2', text: 'next', record: false });
+      expect(visibleVersions.at(-1)).toBe('v1');
+      await h.event('session.compaction.ended', { sessionID: 'root' });
+      await h.prompt({ sessionID: 'root', messageID: 'u3', text: 'after', record: false });
+      expect(visibleVersions.at(-1)).toBeUndefined();
+      // The synthetic state survived compaction: no second chat.message for the same canonical id.
+      await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('chat.message').filter(c => c.input.messageID === 'syn1')).toHaveLength(1);
+    } finally { control.restore(); h.dispose(); }
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// 9. Retry (R2-01)
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('V15 group 9: retry de-duplication and auxiliary constraints', () => {
+  const eventModel = (h: PluginHarness, control: ReturnType<typeof mockControl>) => {
+    const calls = control.calls.filter(c => c.operation === 'model.event').map(c => c.input);
+    return calls;
+  };
+
+  it('reports retry parts for decision.retry false and refuses免扣 when identity is empty', async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('model.call')).toHaveLength(1);
+      await h.retry({ sessionID: 'root', model: MODEL, attempt: 1, retry: false, error: { type: 'provider', message: 'server error', status: 503 } });
+      await settle();
+      expect(control.ops('model.event').map(c => c.input)).toContainEqual({ kind: 'retry_part', attempt: 1, statusCode: 503, errorName: 'APIError', hint: 'server_error' });
+      expect(h.controller.inspect.pendingRetry.size).toBe(0);
+      await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('model.call')).toHaveLength(2);
+      // Empty assistantMessageID (no canonical pending assistant) cannot免扣.
+      await h.retry({ sessionID: 'root', model: MODEL, attempt: 1, retry: true });
+      expect(h.controller.inspect.pendingRetry.size).toBe(0);
+      await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('model.call')).toHaveLength(3);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('accepts a full event-source or canonical-source retry identity and consumes it with Math.min output cap', async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1', started: 1 }, { seq: 1 });
+      await h.event('session.retry.scheduled', { sessionID: 'root', assistantMessageID: 'a1', attempt: 1, at: 5000, error: { type: 'provider', status: 503, message: 'server error' } }, { seq: 2 });
+      await settle();
+      expect(h.controller.inspect.activeAdmission.get('root')).toMatchObject({ assistantMessageID: 'a1', scheduledAssistantID: 'a1', scheduledAttempt: 1 });
+      await h.retry({ sessionID: 'root', model: MODEL, attempt: 1, retry: true, error: { type: 'provider', status: 503, message: 'server error' } });
+      expect(h.controller.inspect.pendingRetry.get('root')).toMatchObject({ admitNo: 1, assistantMessageID: 'a1', attempt: 1 });
+      const ev = await h.context({ sessionID: 'root', model: MODEL, maxTokens: 500 });
+      expect(control.ops('model.call')).toHaveLength(1);
+      expect(ev.options.maxTokens).toBe(100);
+      expect(h.controller.inspect.pendingRetry.size).toBe(0);
+    } finally { control.restore(); h.dispose(); }
+    const control2 = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h2 = createPluginHarness();
+    try {
+      h2.record('root', { id: 'u1', type: 'user', text: 'go' });
+      await h2.context({ sessionID: 'root', model: MODEL });
+      h2.record('root', { id: 'a1', type: 'assistant', retry: { attempt: 1 }, time: { created: 50 } });
+      await h2.retry({ sessionID: 'root', model: MODEL, attempt: 1, retry: true });
+      expect(h2.controller.inspect.pendingRetry.get('root')).toMatchObject({ assistantMessageID: 'a1', attempt: 1 });
+      const ev = await h2.context({ sessionID: 'root', model: MODEL, maxTokens: 50 });
+      expect(control2.ops('model.call')).toHaveLength(1);
+      expect(ev.options.maxTokens).toBe(50);
+    } finally { control2.restore(); h2.dispose(); }
+  });
+
+  it('forbids cross-source assistant/attempt mixing and same-trigger different-assistant reuse', async () => {
+    // Event assistantMessageID a2 (after step.started) vs scheduled a1, canonical a2 retry attempt 2 -> attempt 1 must not免扣.
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1', started: 1 }, { seq: 1 });
+      await h.event('session.retry.scheduled', { sessionID: 'root', assistantMessageID: 'a1', attempt: 1, at: 1 }, { seq: 2 });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a2', started: 2 }, { seq: 3 });
+      h.record('root', { id: 'a2', type: 'assistant', retry: { attempt: 2 }, time: { created: 60 } });
+      await h.retry({ sessionID: 'root', model: MODEL, attempt: 1, retry: true });
+      expect(h.controller.inspect.pendingRetry.get('root')).toMatchObject({ assistantMessageID: 'a2', attempt: 1 });
+      await h.context({ sessionID: 'root', model: MODEL });
+      expect(control.ops('model.call')).toHaveLength(2);
+    } finally { control.restore(); h.dispose(); }
+    // Canonical assistant a1 attempt 1, but retry hook attempt 2 -> no canonical source match, no event source.
+    const control2 = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h2 = createPluginHarness();
+    try {
+      h2.record('root', { id: 'u1', type: 'user', text: 'go' });
+      await h2.context({ sessionID: 'root', model: MODEL });
+      h2.record('root', { id: 'a1', type: 'assistant', retry: { attempt: 1 }, time: { created: 60 } });
+      await h2.retry({ sessionID: 'root', model: MODEL, attempt: 2, retry: true });
+      expect(h2.controller.inspect.pendingRetry.get('root')).toMatchObject({ assistantMessageID: 'a1', attempt: 2 });
+      await h2.context({ sessionID: 'root', model: MODEL });
+      expect(control2.ops('model.call')).toHaveLength(2);
+    } finally { control2.restore(); h2.dispose(); }
+    // Same trigger but a different canonical latest assistant a2.
+    const control3 = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h3 = createPluginHarness();
+    try {
+      h3.record('root', { id: 'u1', type: 'user', text: 'go' });
+      await h3.context({ sessionID: 'root', model: MODEL });
+      h3.record('root', { id: 'a1', type: 'assistant', retry: { attempt: 1 }, time: { created: 60 } });
+      await h3.retry({ sessionID: 'root', model: MODEL, attempt: 1, retry: true });
+      h3.record('root', { id: 'a2', type: 'assistant', retry: { attempt: 1 }, time: { created: 61 } });
+      await h3.context({ sessionID: 'root', model: MODEL });
+      expect(control3.ops('model.call')).toHaveLength(2);
+    } finally { control3.restore(); h3.dispose(); }
+  });
+
+  it('isolates retries across sessions and rejects model/agent changes', async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('A', { id: 'ua', type: 'user', text: 'go' });
+      await h.context({ sessionID: 'A', model: MODEL });
+      h.record('A', { id: 'aa', type: 'assistant', retry: { attempt: 1 }, time: { created: 60 } });
+      await h.retry({ sessionID: 'A', model: MODEL, attempt: 1, retry: true });
+      expect(h.controller.inspect.pendingRetry.has('A')).toBe(true);
+      h.record('B', { id: 'ub', type: 'user', text: 'go' });
+      await h.context({ sessionID: 'B', model: MODEL });
+      expect(control.ops('model.call')).toHaveLength(2);
+      expect(h.controller.inspect.pendingRetry.has('A')).toBe(true);
+      // Different model does not match the pending retry.
+      await h.context({ sessionID: 'A', model: { providerID: 'p', id: 'm2' } });
+      expect(control.ops('model.call')).toHaveLength(3);
+      expect(h.controller.inspect.pendingRetry.has('A')).toBe(false);
+      // Different provider/agent too: establish a clean valid pending retry for MODEL first, then switch agent.
+      await h.context({ sessionID: 'A', model: MODEL });
+      expect(control.ops('model.call')).toHaveLength(4);
+      h.record('A', { id: 'aa2', type: 'assistant', retry: { attempt: 1 }, time: { created: 61 } });
+      await h.retry({ sessionID: 'A', model: MODEL, attempt: 1, retry: true });
+      expect(h.controller.inspect.pendingRetry.has('A')).toBe(true);
+      await h.context({ sessionID: 'A', agent: 'domain-solver', model: MODEL });
+      expect(control.ops('model.call')).toHaveLength(5);
+      expect(h.controller.inspect.pendingRetry.has('A')).toBe(false);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('rejects missing/invalid admission output caps and applies Math.min on new admissions', async () => {
+    let reply: any = ADMIT;
+    const control = mockControl(call => call.operation === 'model.call' ? reply : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      const ev1 = await h.context({ sessionID: 'root', model: MODEL, maxTokens: 500 });
+      expect(ev1.options.maxTokens).toBe(100);
+      const ev2 = await h.context({ sessionID: 'root', model: MODEL, maxTokens: 50 });
+      expect(ev2.options.maxTokens).toBe(50);
+      const ev3 = await h.context({ sessionID: 'root', model: MODEL });
+      expect(ev3.options.maxTokens).toBe(100);
+      for (const bad of [
+        { admitNo: 1, maxOutputTokens: 0 }, { admitNo: 1, maxOutputTokens: -1 }, { admitNo: 1, maxOutputTokens: 1.5 },
+        { admitNo: 1, maxOutputTokens: '100' }, { admitNo: 1 }, { admitNo: 0, maxOutputTokens: 100 },
+        { admitNo: '1', maxOutputTokens: 100 }, { maxOutputTokens: 100 }, null
+      ]) {
+        reply = bad;
+        await expect(h.context({ sessionID: 'root', model: MODEL }), JSON.stringify(bad)).rejects.toThrow('denied: control reply');
+      }
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('disables title/generate and enforces compaction admission and context-disabled refusal', async () => {
+    const h = createPluginHarness({ tools: ['recon.note'] });
+    await expect(h.controller.onTitle()).rejects.toThrow('denied: auxiliary title disabled');
+    await expect(h.controller.onGenerate()).rejects.toThrow('denied: auxiliary generate disabled');
+    const control = mockControl(call => {
+      if (call.operation === 'context.prepare') return { version: 'v1', text: '[CTX]' };
+      if (call.operation === 'model.call') return ADMIT;
+      return {};
+    });
+    try {
+      const ev = await h.compaction({ sessionID: 'root', agent: 'coordinator', model: MODEL, maxTokens: 500 });
+      expect(ev.system).toContainEqual({ type: 'text', text: '[CTX]' });
+      expect(ev.options.maxTokens).toBe(100);
+      const calls = control.calls.map(c => ({ op: c.operation, input: c.input }));
+      expect(calls).toContainEqual({ op: 'context.prepare', input: { placement: 'compacting' } });
+      expect(calls).toContainEqual({ op: 'model.call', input: { agent: 'coordinator', provider: 'p', model: 'm', requestMessageIDs: [], contextDeliveries: [] } });
+      control.spy.mockImplementation(async (_url, init) => {
+        const call = JSON.parse(String(init?.body));
+        return new Response(JSON.stringify({ result: call.operation === 'context.prepare' ? { version: 'v1', text: '' } : { maxOutputTokens: 0 } }), { status: 200 });
+      });
+      await expect(h.compaction({ sessionID: 'root', agent: 'coordinator', model: MODEL })).rejects.toThrow('denied: control reply');
+    } finally { control.restore(); h.dispose(); }
+    const disabled = createPluginHarness({ tools: [] });
+    try {
+      await expect(disabled.compaction({ sessionID: 'root', agent: 'coordinator', model: MODEL })).rejects.toThrow('denied: compaction disabled');
+    } finally { disabled.dispose(); }
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// 10. Events (R2-04)
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('V15 group 10: event projection, tool lifecycle and late-event isolation', () => {
+  const eventCalls = (control: ReturnType<typeof mockControl>, operation: string) => control.ops(operation).map(c => c.input);
+
+  it('updates session agents on created/agent.selected and clears all session state on session.deleted', async () => {
+    let contextVersion = 0;
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : call.operation === 'context.prepare' ? { version: `v${++contextVersion}`, text: '[CTX]' } : {});
+    const h = createPluginHarness({ tools: ['recon.note', 'workspace.read'] });
+    try {
+      await h.event('session.created', { sessionID: 'root', agent: 'domain-solver' });
+      await h.prompt({ sessionID: 'root', messageID: 'u1', text: 'x', record: false });
+      expect(control.ops('chat.message').at(-1)!.input.agent).toBe('domain-solver');
+      await h.event('session.agent.selected', { sessionID: 'root', agent: 'verifier' });
+      await h.prompt({ sessionID: 'root', messageID: 'u2', text: 'x', record: false });
+      expect(control.ops('chat.message').at(-1)!.input.agent).toBe('verifier');
+      // Pending tool call, active admission and pending context are all cleared by session.deleted.
+      await h.toolBefore({ sessionID: 'root', tool: 'workspace.read', callID: 'c1', input: { path: 'materials/a' } });
+      h.record('root', { id: 'u3', type: 'user', text: 'go' });
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.prompt({ sessionID: 'root', messageID: 'u4', text: 'later', record: false });
+      expect(h.controller.inspect.pendingCalls.size).toBe(1);
+      expect(h.controller.inspect.activeAdmission.has('root')).toBe(true);
+      expect(h.controller.inspect.pendingContext.has('root')).toBe(true);
+      await h.event('session.deleted', { sessionID: 'root' });
+      expect(h.controller.inspect.pendingCalls.size).toBe(0);
+      expect(h.controller.inspect.activeAdmission.size).toBe(0);
+      expect(h.controller.inspect.pendingContext.size).toBe(0);
+      await expect(h.executeTool('workspace.read', { path: 'materials/a' }, { sessionID: 'root', callID: 'c1' })).rejects.toThrow('missing trusted call');
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('maps step.started/stream deltas/tool input events and throttles activity without reading delta text', async () => {
+    const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      // Admit one model call so active admission exists for step.started.
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1', started: 123, system: 'SECRET' }, { seq: 12 });
+      await settle();
+      const events = eventCalls(control, 'model.event');
+      expect(events).toContainEqual({ kind: 'message', messageID: 'a1', created: 123 });
+      expect(events).toContainEqual({ kind: 'status', status: 'busy' });
+      expect(h.controller.inspect.activeAdmission.get('root')).toMatchObject({ assistantMessageID: 'a1', hasStepStarted: true, stepTerminalObserved: false, minDurableSeq: 12 });
+      // Each part type is reported on its own session so the 200ms throttle cannot merge them.
+      const types: Array<[string, Record<string, unknown>, string]> = [
+        ['session.step.first-token', { assistantMessageID: 'a1' }, 'first-token'],
+        ['session.text.delta', { assistantMessageID: 'a1', delta: 'SECRET' }, 'delta'],
+        ['session.reasoning.delta', { assistantMessageID: 'a1', delta: 'SECRET' }, 'reasoning'],
+        ['session.tool.input.started', { assistantMessageID: 'a1', id: 'c1', name: 'workspace.read' }, 'tool-call-delta'],
+        ['session.tool.input.delta', { assistantMessageID: 'a1', id: 'c1', delta: 'SECRET' }, 'tool-call-delta'],
+        ['session.tool.input.ended', { assistantMessageID: 'a1', id: 'c1', text: 'SECRET' }, 'tool-call-delta']
+      ];
+      for (let i = 0; i < types.length; i++) {
+        const [type, data, partType] = types[i]!;
+        await h.event(type, { sessionID: `s${i}`, ...data });
+        await wait(250);
+        expect(eventCalls(control, 'model.event')).toContainEqual({ kind: 'stream_activity', messageID: 'a1', partType });
+      }
+      expect(JSON.stringify(eventCalls(control, 'model.event'))).not.toContain('SECRET');
+      // Repeated deltas on one session are throttled into at most one pending report.
+      const before = eventCalls(control, 'model.event').length;
+      for (let i = 0; i < 4; i++) await h.event('session.tool.input.delta', { sessionID: 'throttle', assistantMessageID: 'a1', id: 'c1' });
+      expect(eventCalls(control, 'model.event').length).toBe(before + 1);
+      await wait(250);
+      expect(eventCalls(control, 'model.event').length).toBe(before + 2);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('maps step.ended/step.failed, retry.scheduled and execution terminal events with exact fields and ordering', async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1', started: 1 }, { seq: 10 });
+      await h.event('session.retry.scheduled', { sessionID: 'root', assistantMessageID: 'a1', attempt: 2, at: 5000, error: { type: 'provider', status: 503, message: 'rate limit exceeded' } }, { seq: 11 });
+      await settle();
+      expect(eventCalls(control, 'model.event')).toContainEqual({ kind: 'status', status: 'retry', messageID: 'a1', attempt: 2, next: 5000, statusCode: 503, hint: 'rate_limit' });
+      await h.event('session.step.ended', { sessionID: 'root', assistantMessageID: 'a1', finish: 'stop', tokens: { input: 1, output: 2, reasoning: 3, extra: 4 } }, { created: 999, seq: 13 });
+      await settle();
+      expect(h.controller.inspect.activeAdmission.size).toBe(0);
+      expect(eventCalls(control, 'model.event')).toContainEqual({ kind: 'message', messageID: 'a1', completed: 999, finish: 'stop', tokens: { input: 1, output: 2, reasoning: 3 } });
+      // step.failed sends message error facts and session_error.
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a2', started: 1 }, { seq: 20 });
+      await h.event('session.step.failed', { sessionID: 'root', assistantMessageID: 'a2', error: { type: 'provider', status: 503, message: 'x' }, tokens: { input: 1, output: 2, reasoning: 3 } }, { created: 1000, seq: 21 });
+      await settle();
+      const events = eventCalls(control, 'model.event');
+      expect(events).toContainEqual({ kind: 'message', messageID: 'a2', completed: 1000, errorName: 'APIError', statusCode: 503, tokens: { input: 1, output: 2, reasoning: 3 } });
+      expect(events).toContainEqual({ kind: 'session_error', errorName: 'APIError', statusCode: 503 });
+      expect(h.controller.inspect.activeAdmission.size).toBe(0);
+      // execution.failed clears pendingCalls, sends session_error then idle.
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a3', started: 1 }, { seq: 30 });
+      await h.toolBefore({ sessionID: 'root', tool: 'workspace.read', callID: 'c1', input: { path: 'materials/a' } });
+      control.calls.length = 0;
+      await h.event('session.execution.failed', { sessionID: 'root', error: { type: 'provider', status: 503 } }, { seq: 31 });
+      await settle();
+      expect(h.controller.inspect.pendingCalls.size).toBe(0);
+      const failedEvents = eventCalls(control, 'model.event');
+      expect(failedEvents.slice(0, 2)).toEqual([
+        { kind: 'session_error', errorName: 'APIError', statusCode: 503 },
+        { kind: 'status', status: 'idle' }
+      ]);
+      // execution.interrupted sends MessageAbortedError with reason then idle.
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a4', started: 1 }, { seq: 40 });
+      control.calls.length = 0;
+      await h.event('session.execution.interrupted', { sessionID: 'root', reason: 'user_cancelled' }, { seq: 41 });
+      await settle();
+      expect(eventCalls(control, 'model.event').slice(0, 2)).toEqual([
+        { kind: 'session_error', errorName: 'MessageAbortedError', reason: 'user_cancelled' },
+        { kind: 'status', status: 'idle' }
+      ]);
+      // execution.succeeded clears admission and sends idle once.
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a5', started: 1 }, { seq: 50 });
+      control.calls.length = 0;
+      await h.event('session.execution.succeeded', { sessionID: 'root' }, { seq: 51 });
+      await h.event('session.idle', { sessionID: 'root' });
+      await settle();
+      expect(eventCalls(control, 'model.event')).toEqual([{ kind: 'status', status: 'idle' }]);
+      expect(h.controller.inspect.activeAdmission.size).toBe(0);
+      // A new execution clears the idle dedupe.
+      await h.event('session.execution.started', { sessionID: 'root' });
+      await h.event('session.idle', { sessionID: 'root' });
+      await settle();
+      expect(eventCalls(control, 'model.event').filter(e => e.kind === 'status' && e.status === 'idle')).toHaveLength(2);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('forwards tool.called/success/failed terminal process events and refuses to guess a missing name', async () => {
+    const control = mockControl();
+    const h = createPluginHarness();
+    try {
+      const call = async (tool: string | undefined, terminal: 'success' | 'failed', data: Record<string, unknown> = {}) => {
+        if (tool !== undefined) await h.event('session.tool.input.started', { sessionID: 'root', assistantMessageID: 'a1', id: 'c1', name: tool });
+        await h.event('session.tool.called', { sessionID: 'root', assistantMessageID: 'a1', id: 'c1', input: { path: 'x' } });
+        await h.event(`session.tool.${terminal}`, { sessionID: 'root', assistantMessageID: 'a1', id: 'c1', ...data });
+        await settle();
+      };
+      await call('workspace.read', 'success', { content: [{ type: 'text', text: 'output text' }] });
+      expect(eventCalls(control, 'process.event').at(-2)!.part.state).toEqual({ status: 'running', input: { path: 'x' } });
+      expect(eventCalls(control, 'process.event').at(-1)!.part.state).toEqual({ status: 'completed', input: { path: 'x' }, output: 'output text' });
+      await call('ctf_workspace_read', 'success', { content: [{ type: 'text', text: 'managed body' }] });
+      expect(eventCalls(control, 'process.event').at(-1)!.part.state).toEqual({ status: 'completed', input: { path: 'x' } });
+      await call('subagent', 'failed', { error: { message: 'child failed' } });
+      const tail = control.calls.filter(c => c.operation === 'process.event' || c.operation === 'task.event').slice(-2);
+      expect(tail.map(c => c.operation)).toEqual(['process.event', 'task.event']);
+      expect(tail[0]!.input.part.state).toEqual({ status: 'error', input: { path: 'x' }, error: 'child failed' });
+      expect(tail[1]!.input).toEqual({ callID: 'c1', state: 'error', error: 'child failed' });
+      const before = control.ops('process.event').length;
+      await h.event('session.tool.success', { sessionID: 'root', assistantMessageID: 'a1', id: 'unknown', content: [{ type: 'text', text: 'body' }] });
+      await settle();
+      expect(control.ops('process.event')).toHaveLength(before);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('blocks late execution.* events by durable seq after step.started advances minDurableSeq', async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1', started: 1 }, { seq: 12 });
+      await settle();
+      control.calls.length = 0;
+      for (const type of ['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted']) {
+        await h.event(type, { sessionID: 'root', reason: 'late', error: { type: 'provider', status: 503 } }, { seq: 11 });
+      }
+      await settle();
+      expect(eventCalls(control, 'model.event')).toEqual([]);
+      expect(h.controller.inspect.activeAdmission.has('root')).toBe(true);
+      // A newer seq is accepted and clears the admission.
+      await h.event('session.execution.succeeded', { sessionID: 'root' }, { seq: 13 });
+      await settle();
+      expect(h.controller.inspect.activeAdmission.size).toBe(0);
+      expect(eventCalls(control, 'model.event')).toEqual([{ kind: 'status', status: 'idle' }]);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('never clears or settles a new admission on a seq-less session.idle until the step terminal was observed', async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      await h.context({ sessionID: 'root', model: MODEL });
+      h.record('root', { id: 'a1', type: 'assistant', retry: { attempt: 1 }, time: { created: 50 } });
+      await h.retry({ sessionID: 'root', model: MODEL, attempt: 1, retry: true });
+      expect(h.controller.inspect.pendingRetry.has('root')).toBe(true);
+      control.calls.length = 0;
+      await h.event('session.idle', { sessionID: 'root' });
+      await settle();
+      expect(h.controller.inspect.activeAdmission.has('root')).toBe(true);
+      expect(h.controller.inspect.pendingRetry.has('root')).toBe(true);
+      expect(eventCalls(control, 'model.event')).toEqual([]);
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1', started: 1 }, { seq: 12 });
+      await h.event('session.idle', { sessionID: 'root' });
+      await settle();
+      expect(h.controller.inspect.activeAdmission.has('root')).toBe(true);
+      expect(eventCalls(control, 'model.event').filter(e => e.kind === 'status' && e.status === 'idle')).toEqual([]);
+      await h.event('session.step.ended', { sessionID: 'root', assistantMessageID: 'a1', finish: 'stop' }, { created: 2, seq: 13 });
+      await h.event('session.idle', { sessionID: 'root' });
+      await settle();
+      expect(h.controller.inspect.activeAdmission.size).toBe(0);
+      expect(eventCalls(control, 'model.event').filter(e => e.kind === 'status' && e.status === 'idle')).toHaveLength(1);
+      // Late step events for a different assistantMessageID do not clear the current admission.
+      await h.context({ sessionID: 'root', model: MODEL });
+      await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a2', started: 3 }, { seq: 20 });
+      await h.event('session.step.ended', { sessionID: 'root', assistantMessageID: 'old', finish: 'stop' }, { created: 4, seq: 21 });
+      expect(h.controller.inspect.activeAdmission.has('root')).toBe(true);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// 13. L2 runtime regressions (plugin and tracker)
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('V15 Group 13: L2-uncovered v2.5.1 runtime regressions', () => {
+  it('exports default pluginModule from apps/opencode-plugin/src/index.ts for tsconfig path resolution', () => {
+    expect(defaultPluginModule).toBe(pluginModule);
+    expect((defaultPluginModule as { id?: string }).id).toBe(pluginId);
+  });
+
+});

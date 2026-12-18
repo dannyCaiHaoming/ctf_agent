@@ -1,12 +1,11 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { describe, expect, it } from 'vitest';
+import { readFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProgressLedger, progressDigest, type ProgressEvent, renderProgressMarkdown, summarizeToolArgs, validateProgressNote } from '../../apps/launcher/src/progress-ledger.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
 
-const cleanup: Array<() => Promise<unknown>> = [];
-afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
+const temp = useTempCleanup();
 const SECRET = 'provider-secret-progress-0123456789';
 const CANDIDATE = 'flag{fictional_progress_candidate}';
 
@@ -63,8 +62,7 @@ describe('progress ledger safe projection', () => {
   });
 
   it('writes an append-only safe timeline and a manual report with separate fact layers', async () => {
-    const dir = realpathSync(await mkdtemp(join(tmpdir(), 'progress-ledger-')));
-    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const dir = realpathSync(temp.tempDir('progress-ledger-'));
     const startedAt = Date.now();
     const ledger = new ProgressLedger({ directory: dir, runId: 'run-progress', redactions: [SECRET], startedAt });
     await ledger.initialize();
@@ -104,8 +102,7 @@ describe('progress ledger safe projection', () => {
   });
 
   it('preserves harness_contract and existing note forms in the timeline and report', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'progress-gap-'));
-    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const dir = temp.tempDir('progress-gap-');
     const startedAt = Date.parse('2026-10-24T00:00:00.000Z');
     const ledger = new ProgressLedger({ directory: dir, runId: 'run-gap', startedAt });
     await ledger.initialize();

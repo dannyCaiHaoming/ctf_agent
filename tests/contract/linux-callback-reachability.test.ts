@@ -1,7 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { describe, expect, it, vi } from 'vitest';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const fakeBridge = vi.hoisted(() => ({ start: vi.fn() }));
@@ -15,48 +13,24 @@ import {
   CallbackManager,
   CallbackRefused,
   classifyAdvertiseScope as reexportedClassify,
-  isLoopbackHost as reexportedLoopback,
-  type CallbackBackend,
-  type HttpStaticResponse
+  isLoopbackHost as reexportedLoopback
 } from '../../apps/launcher/src/callback-tools.js';
-import { ControlService } from '../../apps/launcher/src/control-service.js';
-import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { launch } from '../../apps/launcher/src/launch.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { RecordingCallbackBackend, createControlFixture, idleLaunchClient, realTempDir, writeLaunchProfile } from './helpers/http-and-callback-harness.js';
 
 // Linux callback reachability design §2.2.2 / §2.3: advertise-scope classification, startup warning and persisted
 // warnings. Synthetic data and reserved addresses only; no model, no container, no listener is opened.
 
-const cleanups: Array<() => Promise<unknown> | unknown> = [];
-afterEach(async () => {
-  fakeBridge.start.mockReset();
-  delete process.env.SYNTH_PROVIDER_KEY;
-  for (const f of cleanups.splice(0).reverse()) await f();
-});
-
-async function tempDir(prefix: string): Promise<string> {
-  const dir = realpathSync(await mkdtemp(join(tmpdir(), prefix)));
-  cleanups.push(() => rm(dir, { recursive: true, force: true }));
-  return dir;
-}
+const temp = useTempCleanup({ before: () => { fakeBridge.start.mockReset(); } });
 
 const WILDCARD = ['0.0.0.0', '::', '::0', '[::]', '0:0:0:0:0:0:0:0', '0000::0000', '::0.0.0.0', ' :: '];
 const LOOPBACK = ['127.0.0.1', '127.0.0.2', '::1', '[::1]', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:7f00:0001',
   'localhost', 'LOCALHOST.', 'sub.localhost', 'sub.localhost.', ' 127.0.0.1 '];
 const ADDRESS = ['172.20.0.1', '192.0.2.10', 'cb.example.test', 'localhost.example.test', '::ffff:192.0.2.10', '::2'];
 
-class FakeBackend implements CallbackBackend {
-  creates: Array<{ protocol: string; httpResponse?: HttpStaticResponse }> = [];
-  async createChannel(input: { protocol: 'http' | 'tcp'; httpResponse?: HttpStaticResponse }) {
-    this.creates.push({ protocol: input.protocol, ...(input.httpResponse ? { httpResponse: input.httpResponse } : {}) });
-    const token = `tok-${this.creates.length}`;
-    return { token, url: `http://192.0.2.10:1/${token}`, host: '192.0.2.10', port: 1 };
-  }
-  async pollChannel(input: { token: string; cursor: number }) {
-    return { events: [], nextCursor: input.cursor, totalEvents: 0, droppedEvents: 0, closed: false };
-  }
-  async closeChannel() { return { totalEvents: 0, droppedEvents: 0 }; }
-  async closeAll() { return { cleanupUnknown: false, channelStats: {} }; }
-}
+/** Records backend calls without a listener; channels advertise a reserved documentation address. */
+const FakeBackend = class extends RecordingCallbackBackend { constructor() { super('192.0.2.10'); } };
 
 const local = (extra: Record<string, unknown> = {}) => ({ policy: 'allowed' as const, backend: 'local-listener' as const, ...extra });
 const staticArgs = { protocol: 'http', http_response: { status: 200, content_type: 'text/plain', body_base64: Buffer.from('synthetic').toString('base64') } };
@@ -119,10 +93,10 @@ describe('CallbackManager advertiseScope and warnings', () => {
   });
 
   it('refuses http_response for an implicit mode before any reservation or backend call, even with an effective local-docker mode', async () => {
-    const dir = await tempDir('linux-cb-mgr-');
+    const dir = realTempDir(temp, 'linux-cb-mgr-');
     const backend = new FakeBackend();
     const manager = new CallbackManager({ config: local(), backend, allowHttpStatic: true, effectiveDeploymentMode: 'local-docker', maxActivePerSession: 1 });
-    cleanups.push(() => manager.closeAll());
+    temp.register(() => manager.closeAll());
     const bind = { run: 'r', challengeId: 'c', sessionID: 's', callbacksDir: join(dir, 's') };
     for (let i = 0; i < 3; i++) {
       const error = await manager.create(bind, staticArgs).then(() => undefined, e => e as CallbackRefused);
@@ -136,53 +110,12 @@ describe('CallbackManager advertiseScope and warnings', () => {
   });
 });
 
-async function createControlFixture(deployment: unknown, budget: Record<string, unknown> = {}, backend = new FakeBackend()) {
-  const dir = await tempDir('linux-cb-ctrl-');
-  const materialsDir = join(dir, 'workspace', 'web', 'materials');
-  await mkdir(materialsDir, { recursive: true });
-  await writeFile(join(materialsDir, 'statement.md'), 'synthetic statement');
-  const workdir = join(dir, 'opencode');
-  const skillRoot = join(workdir, 'config', 'opencode', 'skills');
-  await mkdir(skillRoot, { recursive: true });
-  const experienceStore = new ExperienceStore(join(dir, 'experience.sqlite'), []);
-  const roles = new Map<string, string>();
-  const client = {
-    session: {
-      get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: sessionID === 'root' ? undefined : 'root', agent: roles.get(sessionID) } }),
-      children: async () => ({ data: [] }),
-      messages: async () => ({ data: [] }),
-      abort: async () => ({ data: true })
-    }
-  };
-  const service = new ControlService({
-    runId: 'run-linux-cb',
-    client: client as never,
+async function linuxControl(deployment: unknown, budget: Record<string, unknown> = {}, backend = new FakeBackend()) {
+  const { service, dispatch: bindChild, exec } = await createControlFixture(temp, {
+    runId: 'run-linux-cb', statement: true, store: { redactions: [] }, redactions: [],
     budget: { maxModelCalls: 100, maxObservableTokens: 1_000_000, ...budget } as never,
-    expiresAt: Date.now() + 600_000,
-    workdir,
-    skillRoot,
-    challenges: [{ id: 'web', title: 'web', target: null, reachability: null, materials: [], materialsDir }] as never,
-    experienceStore,
-    redactions: [],
-    deployment: deployment as never,
-    callbackBackend: backend,
-    maxConcurrentSolversPerChallenge: 0
+    deployment, callbackBackend: backend, maxConcurrentSolversPerChallenge: 0
   });
-  cleanups.push(async () => { await service.stopAll('test end'); experienceStore.close(); });
-  service.bindRoot('root');
-  let seq = 0;
-  const bindChild = async (sessionID: string, role: string, challenge?: string) => {
-    roles.set(sessionID, role);
-    if (challenge) await service.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role, challenge } });
-    await service.handle('root', 'tool.before', { tool: 'task', callID: `disp-${sessionID}`, args: { subagent_type: role, background: true } });
-    await service.handle('root', 'tool.after', { tool: 'task', callID: `disp-${sessionID}`, metadata: { sessionId: sessionID }, output: 'running' });
-    await service.handle(sessionID, 'chat.message', { agent: role });
-  };
-  const exec = async (sessionID: string, tool: string, args: Record<string, unknown> = {}) => {
-    const callID = `call-${++seq}`;
-    await service.handle(sessionID, 'tool.before', { tool: `ctf_${tool.replaceAll('.', '_')}`, callID, args });
-    return service.handle(sessionID, 'tool.execute', { tool, callID, args });
-  };
   return { service, bindChild, exec, backend };
 }
 
@@ -195,7 +128,7 @@ describe('ControlService read entries', () => {
       [local({ bindHost: '0.0.0.0', advertiseHost: '192.0.2.10' }), 'address'],
       [local({ bindHost: '172.20.0.1', advertiseHost: '172.20.0.1', returnPath: 'verified' }), 'address']
     ] as const) {
-      const { service, bindChild, exec } = await createControlFixture({ mode: 'local-docker', callback });
+      const { service, bindChild, exec } = await linuxControl({ mode: 'local-docker', callback });
       const digest = await exec('root', 'progress.read', { limit: 5 }) as { callback: Record<string, unknown> };
       expect(digest.callback).toMatchObject({ status: 'available', backend: 'local-listener', advertiseScope: scope });
       await bindChild('in', 'intake');
@@ -208,7 +141,7 @@ describe('ControlService read entries', () => {
       expect(service.callbackSnapshot().warnings).toEqual(scope === 'loopback' ? ['callback_advertise_loopback'] : []);
     }
     for (const callback of [{ policy: 'disabled' }, { policy: 'prohibited' }, { policy: 'allowed', backend: 'remote-http-oast', endpointUrl: 'http://192.0.2.10:9' }]) {
-      const { service, exec } = await createControlFixture({ mode: 'local-docker', callback });
+      const { service, exec } = await linuxControl({ mode: 'local-docker', callback });
       const digest = await exec('root', 'progress.read', { limit: 5 }) as { callback: Record<string, unknown> };
       expect(digest.callback).not.toHaveProperty('advertiseScope');
       expect(service.callbackSnapshot().warnings).toEqual([]);
@@ -217,7 +150,7 @@ describe('ControlService read entries', () => {
 
   it('keeps http_response fail-closed for an implicit mode while the effective local-docker mode still drives the warning', async () => {
     for (const deployment of [{ callback: local({ bindHost: '127.0.0.1' }) }, undefined]) {
-      const { service, bindChild, exec, backend } = await createControlFixture(deployment, { allowCallbackHttpStatic: true, callbackMaxActivePerSession: 1 });
+      const { service, bindChild, exec, backend } = await linuxControl(deployment, { allowCallbackHttpStatic: true, callbackMaxActivePerSession: 1 });
       await bindChild('ds', 'domain-solver', 'web');
       for (let i = 0; i < 2; i++) await expect(exec('ds', 'callback.create', staticArgs)).rejects.toThrow('denied: callback http static disabled');
       expect(backend.creates).toEqual([]);
@@ -228,50 +161,22 @@ describe('ControlService read entries', () => {
 });
 
 describe('launch() startup warning and persisted warnings', () => {
-  async function writeCase(name: string, budget: Record<string, unknown>, deployment: unknown) {
-    const dir = await tempDir(`linux-cb-launch-${name}-`);
-    process.env.SYNTH_PROVIDER_KEY = 'provider-secret-12345678901234567890';
-    await writeFile(join(dir, 'opencode.json'), JSON.stringify({
-      model: 'fake/model',
-      provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } }
-    }));
-    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'web', statement: 'synthetic statement' }] }));
-    await writeFile(join(dir, 'profile.json'), JSON.stringify({
+  function writeCase(name: string, budget: Record<string, unknown>, deployment: unknown) {
+    return writeLaunchProfile(temp, realTempDir(temp, `linux-cb-launch-${name}-`), {
       profileId: name,
-      opencode: { configPath: 'opencode.json' },
-      challenges: 'challenges.json',
-      reference: { enabled: false },
+      challenges: [{ id: 'web', statement: 'synthetic statement' }],
       budget: { wallClockMs: 10000, maxSteps: 10, maxToolJobs: 2, maxObservableTokens: 10000, ...budget },
-      os: { platform: 'linux' },
-      ...(deployment === undefined ? {} : { deployment })
-    }));
-    return { dir, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs') };
+      os: 'linux',
+      deployment
+    });
   }
-
-  function idleClient() {
-    return {
-      track: () => undefined,
-      app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
-      session: {
-        create: async () => ({ data: { id: 'root' } }),
-        promptAsync: async () => ({}),
-        get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, agent: 'coordinator' } }),
-        children: async () => ({ data: [] }),
-        messages: async () => ({
-          data: [{ info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] },
-            { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 10, output: 5, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }]
-        }),
-        status: async () => ({ data: { root: { type: 'idle' } } }),
-        abort: async () => ({ data: true })
-      }
-    };
-  }
+  const idleClient = idleLaunchClient;
 
   it.each([
     ['loopback', { bindHost: '127.0.0.1', advertiseHost: '127.0.0.1' }, 'loopback', ['callback_advertise_loopback']],
     ['address', { bindHost: '192.0.2.10', advertiseHost: '192.0.2.10' }, 'address', []]
   ] as const)('local-docker %s', async (name, hosts, scope, warnings) => {
-    const cfg = await writeCase(name, {}, { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', ...hosts } });
+    const cfg = writeCase(name, {}, { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', ...hosts } });
     fakeBridge.start.mockImplementation(async () => ({ client: idleClient(), close: async () => {}, version: 'fake-1' }));
     const res = await launch({ allowHostJobs: true, profile: cfg.profile, runsRoot: cfg.runsRoot, runId: 'r1', deadlineMs: 8000 });
     expect(res.status).toBe('completed');
@@ -291,7 +196,7 @@ describe('launch() startup warning and persisted warnings', () => {
   });
 
   it('keeps warnings an empty array when callbacks are disabled', async () => {
-    const cfg = await writeCase('disabled', {}, { mode: 'local-docker', callback: { policy: 'disabled' } });
+    const cfg = writeCase('disabled', {}, { mode: 'local-docker', callback: { policy: 'disabled' } });
     fakeBridge.start.mockImplementation(async () => ({ client: idleClient(), close: async () => {}, version: 'fake-1' }));
     const res = await launch({ allowHostJobs: true, profile: cfg.profile, runsRoot: cfg.runsRoot, runId: 'r1', deadlineMs: 8000 });
     expect(res.status).toBe('completed');
@@ -303,7 +208,7 @@ describe('launch() startup warning and persisted warnings', () => {
   });
 
   it('refuses an http static opt-in without an explicit deployment mode before starting OpenCode', async () => {
-    const cfg = await writeCase('implicit', { allowCallbackHttpStatic: true }, undefined);
+    const cfg = writeCase('implicit', { allowCallbackHttpStatic: true }, undefined);
     const err = await launch({ allowHostJobs: true, profile: cfg.profile, runsRoot: cfg.runsRoot, runId: 'r1', deadlineMs: 2000 }).then(() => undefined, e => e as Error);
     expect(err?.message).toMatch(/^blocked_configuration: budget\.allowCallbackHttpStatic requires an explicit deployment\.mode local-docker/);
     expect(fakeBridge.start).not.toHaveBeenCalled();
@@ -319,7 +224,7 @@ describe('launch() startup warning and persisted warnings', () => {
       { bindHost: '0000::0000' },
       { bindHost: '::0.0.0.0' }
     ]) {
-      const cfg = await writeCase('wildcard', {}, { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', ...callback } });
+      const cfg = writeCase('wildcard', {}, { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', ...callback } });
       await expect(loadReleaseProfile(cfg.profile), JSON.stringify(callback)).rejects.toThrow(/invalid deployment\.callback\.advertiseHost/);
     }
   });

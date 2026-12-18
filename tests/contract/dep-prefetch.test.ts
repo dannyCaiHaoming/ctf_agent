@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { cargoConfig, CRATES_MOUNT, parseCargoLock, prefetchCrates, selectRegistryCrates } from '../../apps/launcher/src/crate-prefetch.js';
 import {
   DEFAULT_RUNTIME_ALLOWLIST,
   DEFAULT_RUNTIME_REDIRECT_ALLOWLIST,
@@ -24,18 +24,25 @@ import {
   safeOfficialFetch,
   verifyArchiveMagic
 } from '../../apps/launcher/src/dep-prefetch.js';
+import { parseLaunchArgs } from '../../apps/launcher/src/launch.js';
 import { parsePrefetchArgs } from '../../apps/launcher/src/prefetch-cli.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
 
-const temps: string[] = [];
-async function makeTemp(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  temps.push(dir);
-  return dir;
-}
+// Dependency prefetch (Maven, runtimes, crates) and its official-download guards (V17-P6). DNS answers and transports
+// are synthetic; the only listener is a 127.0.0.1 HTTP server for the stream transport case. No real network access.
 
-afterEach(async () => {
-  await Promise.all(temps.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
+const temp = useTempCleanup();
+
+/** Synthetic DNS answer with one public address (fresh array per call); the fetch guard pins the connection to it. */
+const publicDns = async () => [{ address: '151.101.1.140', family: 4 as const }];
+
+/** Synthetic stream-transport body yielding the given chunks in order. */
+const asyncBytes = (...parts: Buffer[]) => ({
+  async *[Symbol.asyncIterator]() { for (const p of parts) yield p; }
 });
+
+/** Image architecture probe answer used by every prefetchDeps case. */
+const linuxArm64 = async () => ({ os: 'linux', arch: 'arm64' });
 
 function sha256(buf: string | Uint8Array): string {
   return createHash('sha256').update(buf).digest('hex');
@@ -70,7 +77,6 @@ describe('dep-prefetch security guards and parsers', () => {
 
   it('enforces https, host allowlist, DNS SSRF check, safe redirects, and byte caps in safeOfficialFetch', async () => {
     const allowlist = new Set([MAVEN_CENTRAL_HOST, ...DEFAULT_RUNTIME_ALLOWLIST]);
-    const publicDns = async () => [{ address: '151.101.1.140', family: 4 as const }];
 
     await expect(safeOfficialFetch('http://repo1.maven.org/maven2/a.jar', { allowlist, maxBytes: 1024, dnsLookup: publicDns }))
       .rejects.toMatchObject({ reason: 'scheme_denied' });
@@ -242,7 +248,7 @@ describe('dep-prefetch security guards and parsers', () => {
   });
 
   it('resolves Maven parent/BOM/transitive artifacts, verifies sha256/sha1, reuses cache, and rejects bad checksums', async () => {
-    const work = await makeTemp('dep-mvn-');
+    const work = temp.tempDir('dep-mvn-');
     const cacheDir = join(work, 'cache');
     const stateA = join(work, 'state-a');
     const stateB = join(work, 'state-b');
@@ -308,7 +314,7 @@ describe('dep-prefetch security guards and parsers', () => {
       cacheDir,
       stateDir: stateA,
       scan: async () => ({ poms: [{ challenge: 'c1', path: 'challenge.zip!app/pom.xml', content: challengePom }], texts: [], skipped: 0 }),
-      inspectArch: async () => ({ os: 'linux', arch: 'arm64' }),
+      inspectArch: linuxArm64,
       fetch: mockFetch
     });
 
@@ -331,14 +337,14 @@ describe('dep-prefetch security guards and parsers', () => {
       cacheDir,
       stateDir: stateB,
       scan: async () => ({ poms: [{ challenge: 'c1', path: 'pom.xml', content: challengePom }], texts: [], skipped: 0 }),
-      inspectArch: async () => ({ os: 'linux', arch: 'arm64' }),
+      inspectArch: linuxArm64,
       fetch: mockFetch
     });
     expect(networkFetches).toBe(fetchesBefore);
     expect(recB.maven.cacheHits).toBe(6);
 
     // Tampered checksum fails without throwing and mounts nothing
-    const badCache = await makeTemp('dep-bad-');
+    const badCache = temp.tempDir('dep-bad-');
     files.set('https://repo1.maven.org/maven2/org/example/lib-b/4.5.6/lib-b-4.5.6.jar.sha1', Buffer.from('0'.repeat(40)));
     files.delete('https://repo1.maven.org/maven2/org/example/lib-b/4.5.6/lib-b-4.5.6.jar.sha256');
     const recBad = await prefetchDeps({
@@ -347,7 +353,7 @@ describe('dep-prefetch security guards and parsers', () => {
       cacheDir: badCache,
       stateDir: join(badCache, 'state'),
       scan: async () => ({ poms: [{ challenge: 'c1', path: 'pom.xml', content: challengePom }], texts: [], skipped: 0 }),
-      inspectArch: async () => ({ os: 'linux', arch: 'arm64' }),
+      inspectArch: linuxArm64,
       fetch: mockFetch
     });
     expect(recBad.result).toBe('failed');
@@ -369,7 +375,7 @@ describe('dep-prefetch security guards and parsers', () => {
     expect(urls).toEqual(['https://gds.oracle.com/download/graalvm/21/latest/graalvm-jdk-21_linux-aarch64_bin.tar.gz']);
     expect(DEPS_MOUNT).toBe('/opt/ctf-deps');
 
-    const work = await makeTemp('dep-rt-');
+    const work = temp.tempDir('dep-rt-');
     const cacheDir = join(work, 'cache');
     const state1 = join(work, 'state1');
     const state2 = join(work, 'state2');
@@ -385,7 +391,7 @@ describe('dep-prefetch security guards and parsers', () => {
         texts: [{ challenge: 'c1', path: 'statement.md', content: 'Runtime: https://gds.oracle.com/download/graalvm-jdk-21_linux-aarch64_bin.tar.gz' }],
         skipped: 0
       }),
-      inspectArch: async () => ({ os: 'linux', arch: 'arm64' }),
+      inspectArch: linuxArm64,
       fetch: async () => { fetched++; return Buffer.from('fake-tar-gz-bytes'); },
       unpack: async ({ destDir }) => {
         await mkdir(join(destDir, 'bin'), { recursive: true });
@@ -416,7 +422,7 @@ describe('dep-prefetch security guards and parsers', () => {
         texts: [{ challenge: 'c1', path: 'statement.md', content: 'Runtime: https://gds.oracle.com/download/graalvm-jdk-21_linux-aarch64_bin.tar.gz' }],
         skipped: 0
       }),
-      inspectArch: async () => ({ os: 'linux', arch: 'arm64' }),
+      inspectArch: linuxArm64,
       fetch: async () => { fetched++; return Buffer.from('should-not-refetch'); },
       unpack: async ({ destDir }) => { await mkdir(destDir, { recursive: true }); }
     });
@@ -435,7 +441,7 @@ describe('dep-prefetch security guards and parsers', () => {
         texts: [{ challenge: 'c1', path: 'statement.md', content: 'Runtime: https://gds.oracle.com/download/graalvm-jdk-21_linux-aarch64_bin.tar.gz' }],
         skipped: 0
       }),
-      inspectArch: async () => ({ os: 'linux', arch: 'arm64' }),
+      inspectArch: linuxArm64,
       fetch: async () => Buffer.from('unused'),
       unpack: async ({ destDir }) => {
         await mkdir(destDir, { recursive: true });
@@ -452,16 +458,10 @@ describe('dep-prefetch security guards and parsers', () => {
   });
 
   it('streams downloads to disk with Range/206 resume, fallback, 416 handling, and SSRF/size cleanup', async () => {
-    const dir = await makeTemp('dep-dl-');
+    const dir = temp.tempDir('dep-dl-');
     const allowlist = new Set(DEFAULT_RUNTIME_ALLOWLIST);
     const fullBytes = Buffer.from('0123456789abcdefghij');
     const expectedSha = sha256(fullBytes);
-    const publicDns = async () => [{ address: '151.101.1.140', family: 4 as const }];
-    const asyncBytes = (...parts: Buffer[]) => ({
-      async *[Symbol.asyncIterator]() {
-        for (const p of parts) yield p;
-      }
-    });
 
     // 1. Mid-stream truncation -> Range resume -> 206 completion
     const p1 = join(dir, 't1.part');
@@ -602,7 +602,7 @@ describe('dep-prefetch security guards and parsers', () => {
   });
 
   it('preserves leading and tail bytes in defaultHttpsStreamTransport without flowing-mode loss and enforces idle timeout', async () => {
-    const dir = await makeTemp('dep-real-stream-');
+    const dir = temp.tempDir('dep-real-stream-');
     const gzipPayload = Buffer.concat([Buffer.from([0x1f, 0x8b, 0x08, 0x00]), Buffer.alloc(128 * 1024 - 4, 0x41)]);
     const tailPayload = Buffer.alloc(3223, 0x7a);
 
@@ -683,13 +683,9 @@ describe('dep-prefetch security guards and parsers', () => {
   });
 
   it('supports progress-aware retries, backoff, 429/503 Retry-After, archive magic validation, and prefetch CLI args', async () => {
-    const dir = await makeTemp('dep-p0-p1-');
+    const dir = temp.tempDir('dep-p0-p1-');
     const allowlist = new Set(DEFAULT_RUNTIME_ALLOWLIST);
-    const publicDns = async () => [{ address: '151.101.1.140', family: 4 as const }];
     const full = Buffer.concat([Buffer.from([0x1f, 0x8b]), Buffer.from('abcdefghijklmnopqrstuv')]); // 24 bytes
-    const asyncBytes = (...parts: Buffer[]) => ({
-      async *[Symbol.asyncIterator]() { for (const p of parts) yield p; }
-    });
 
     // Progress-aware retry: 6 drops advancing 4 bytes each succeed even with maxRetries=2
     const pProg = join(dir, 'prog.part');
@@ -786,4 +782,84 @@ describe('dep-prefetch security guards and parsers', () => {
       depTimeoutMs: 2400000
     });
   });
+});
+
+// ---------------------------------------------------------------- crates pinned by Cargo.lock
+
+// Tool image design §7: crates pinned by a challenge Cargo.lock, checked against the lockfile before any mount.
+const IO = 'registry+https://github.com/rust-lang/crates.io-index';
+const sum = (s: string) => createHash('sha256').update(s).digest('hex');
+const lock = (version: number | null, body: string) => `# generated\n${version === null ? '' : `version = ${version}\n`}\n${body}`;
+const pkg = (name: string, v: string, extra = '') => `[[package]]\nname = "${name}"\nversion = "${v}"\n${extra}\n`;
+
+describe('Cargo.lock reading', () => {
+  it('reads v4 packages and skips dependency arrays', () => {
+    const text = lock(4, pkg('app', '0.1.0', 'dependencies = [\n "itoa",\n "serde 1.0.1",\n]') +
+      pkg('itoa', '1.0.0', `source = "${IO}"\nchecksum = "${sum('itoa')}"`));
+    const parsed = parseCargoLock(text);
+    expect(parsed.version).toBe(4);
+    expect(parsed.packages).toEqual([{ name: 'app', version: '0.1.0' }, { name: 'itoa', version: '1.0.0', source: IO, checksum: sum('itoa') }]);
+  });
+
+  it('treats a lockfile without a version line as v1 and an empty text as nothing', () => {
+    expect(parseCargoLock(lock(null, pkg('a', '1.0.0'))).version).toBe(1);
+    expect(parseCargoLock('')).toEqual({ version: null, packages: [] });
+  });
+
+  it('keeps only crates.io packages with a checksum and counts the rest', () => {
+    const { crates, skipped } = selectRegistryCrates([
+      { name: 'app', version: '0.1.0' },
+      { name: 'g', version: '0.1.0', source: 'git+https://example.invalid/g#abc' },
+      { name: 'o', version: '1.0.0', source: 'registry+https://example.invalid/index', checksum: sum('o') },
+      { name: 'n', version: '1.0.0', source: IO },
+      { name: 'b', version: '2.0.0', source: IO, checksum: sum('b') },
+      { name: 'b', version: '2.0.0', source: IO, checksum: sum('b') },
+    ]);
+    expect(crates).toEqual([{ name: 'b', version: '2.0.0', checksum: sum('b') }]);
+    expect(skipped).toEqual({ path: 1, git: 1, otherRegistry: 1, missingChecksum: 1 });
+  });
+
+  it('refuses one crate version with two checksums', () => {
+    expect(() => selectRegistryCrates([{ name: 'b', version: '1.0.0', source: IO, checksum: sum('x') },
+      { name: 'b', version: '1.0.0', source: IO, checksum: sum('y') }])).toThrow('checksum conflict');
+  });
+
+  it('points crates.io to the read-only mount and turns cargo offline', () => {
+    expect(cargoConfig()).toContain(`directory = "${CRATES_MOUNT}"`);
+    expect(cargoConfig()).toContain('replace-with = "ctf-prefetched"');
+    expect(cargoConfig()).toContain('offline = true');
+  });
+});
+
+describe('prefetch outcome', () => {
+  const base = async () => ({ image: 'unused', materials: [{ challenge: 'X', dir: '/unused' }],
+    cacheDir: temp.tempDir('crate-cache-'), stateDir: temp.tempDir('crate-state-') });
+
+  it('skips without mounts when the materials have no Cargo.lock', async () => {
+    const r = await prefetchCrates({ ...await base(), find: async () => ({ files: [], skipped: 0 }), fetch: async () => { throw new Error('no fetch'); } });
+    expect(r).toMatchObject({ result: 'skipped', reason: 'no Cargo.lock in materials', mounts: [] });
+  });
+
+  it('fails without mounts or cached bytes when a download does not match the lockfile checksum', async () => {
+    const options = await base();
+    const text = lock(4, pkg('itoa', '1.0.0', `source = "${IO}"\nchecksum = "${sum('expected')}"`));
+    const fetched: string[] = [];
+    const r = await prefetchCrates({ ...options, find: async () => ({ files: [{ challenge: 'X', path: 'a.zip!p/Cargo.lock', content: text }], skipped: 0 }),
+      fetch: async url => { fetched.push(url); return new TextEncoder().encode('tampered'); } });
+    expect(fetched).toEqual(['https://static.crates.io/crates/itoa/itoa-1.0.0.crate']);
+    expect(r).toMatchObject({ result: 'failed', reason: 'checksum mismatch', crates: 1, downloaded: 0, mounts: [],
+      lockfiles: [{ challenge: 'X', path: 'a.zip!p/Cargo.lock', version: 4 }] });
+    expect(await readdir(options.cacheDir)).toEqual([]);
+  });
+
+  it('skips when the lockfile pins only path and git packages', async () => {
+    const text = lock(4, pkg('app', '0.1.0') + pkg('g', '0.1.0', 'source = "git+https://example.invalid/g#abc"'));
+    const r = await prefetchCrates({ ...await base(), find: async () => ({ files: [{ challenge: 'X', path: 'Cargo.lock', content: text }], skipped: 0 }) });
+    expect(r).toMatchObject({ result: 'skipped', reason: 'no crates.io packages', skipped: { path: 1, git: 1 }, mounts: [] });
+  });
+});
+
+it('parses --crate-cache', () => {
+  expect(parseLaunchArgs(['--crate-cache', '/tmp/c']).crateCache).toBe('/tmp/c');
+  expect(parseLaunchArgs([]).crateCache).toBeUndefined();
 });

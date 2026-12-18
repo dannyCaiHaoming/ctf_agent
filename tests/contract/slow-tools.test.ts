@@ -1,13 +1,13 @@
-import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { expect, it, vi } from 'vitest';
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createServer, type RequestListener } from 'node:http';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { JOB_OUTPUT_LIMIT } from '../../apps/launcher/src/job-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
+import { listenHttp, type Handler } from './helpers/http-and-callback-harness.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 const fsGate = vi.hoisted(() => ({ suffix: '', entered: undefined as (() => void) | undefined, wait: undefined as Promise<void> | undefined }));
 vi.mock('node:fs/promises', async original => {
@@ -17,16 +17,13 @@ vi.mock('node:fs/promises', async original => {
     return fs.mkdir(...args);
   } };
 });
-const clean: Array<() => Promise<unknown>> = [];
-afterEach(async () => { fsGate.suffix = ''; fsGate.wait = undefined; fsGate.entered = undefined; vi.useRealTimers(); for (const f of clean.splice(0).reverse()) await f(); });
+// The node:fs/promises mock above stays file-scoped; each case owns its temporary root, listeners, RPC servers and
+// ControlService through its own cleanup registry.
+const temp = useTempCleanup({ before: () => { fsGate.suffix = ''; fsGate.wait = undefined; fsGate.entered = undefined; vi.useRealTimers(); } });
 function gate() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
-async function server(handler: RequestListener) {
-  const s = createServer(handler); await new Promise<void>(r => s.listen(0, '127.0.0.1', r));
-  clean.push(() => new Promise<void>(r => { s.close(() => r()); s.closeAllConnections(); }));
-  return `http://127.0.0.1:${(s.address() as { port: number }).port}`;
-}
+const server = async (handler: Handler) => (await listenHttp(temp, handler)).origin;
 async function fixture(target?: string, expiresAt = Date.now() + 60000, maxToolJobs?: number, reconBudget: { reconMaxModelCalls?: number; reconClosureReserve?: number } = {}, maxModelCalls = 50) {
-  const dir = await mkdtemp(join(tmpdir(), 'g-c-slow-')); clean.push(() => rm(dir, { recursive: true, force: true }));
+  const dir = temp.tempDir('g-c-slow-');
   const challenges = await Promise.all(['X', 'Y'].map(async id => {
     const materialsDir = join(dir, id, 'materials'); await mkdir(materialsDir, { recursive: true });
     return { id, title: null, reachability: null, materials: [], materialsDir,
@@ -35,7 +32,7 @@ async function fixture(target?: string, expiresAt = Date.now() + 60000, maxToolJ
   const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { parentID: 'root', agent: sessionID.startsWith('eng') ? 'engineer' : 'recon' } }),
     messages: async ({ sessionID }: { sessionID: string }) => ({ data: sessionID === 'root' ? [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: c.audit.filter(r => r.op === 'dispatch.register').map(r => { const callID = (r.detail as { callID: string }).callID; return { type: 'tool', tool: 'task', callID, state: { metadata: { sessionId: callID.slice(9) } } }; }) }] : [] }), children: async () => ({ data: [] }), abort: vi.fn(async (_input: { sessionID: string }): Promise<{ data: boolean }> => ({ data: true })) } };
   const c = new ControlService({ client: client as never, runId: 'run-fixture', budget: { maxModelCalls, maxObservableTokens: 10000, maxToolJobs, allowAsyncJobs: true, ...reconBudget }, expiresAt,
-    workdir: join(dir, 'opencode'), skillRoot: dir, challenges } as never); c.bindRoot('root'); clean.push(() => c.stopAll('cleanup'));
+    workdir: join(dir, 'opencode'), skillRoot: dir, challenges } as never); c.bindRoot('root'); temp.register(() => c.stopAll('cleanup'));
   async function bind(id: string, challenge = 'X', background = false) {
     const role = id.startsWith('eng') ? 'engineer' : 'recon';
     await c.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role, challenge } });
@@ -173,7 +170,7 @@ it('recon exhaustion uses local stopChild, preserves unknown and delivers local 
   expect(client.session.abort.mock.calls.map(([arg]) => arg.sessionID)).toEqual(['a']);
   expect(c.bindings.get('a')?.state).toBe('revoked'); expect(stopAll).not.toHaveBeenCalled();
   expect(c.stopReason).toBeUndefined();
-  const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); clean.push(rpc.close);
+  const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); temp.register(rpc.close);
   const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: [] });
   await c.handle('root', 'task.event', { callID: 'dispatch-a', state: 'error' });
   const output = await plugin.toolAfter({ sessionID: 'root', tool: 'task', callID: 'dispatch-a', output: '<task id="a" state="error">aborted</task>', metadata: { sessionId: 'a', parentSessionId: 'root' } });
@@ -423,7 +420,7 @@ it('real C enforces eight HTTP slots per challenge, with independent capacity fo
 
 it('RPC disconnect cancels the real registered operation and preserves its session/call trace', async () => {
   const entered = gate(); const target = await server((_req, res) => { res.writeHead(200); res.write('held'); entered.resolve(); });
-  const { c } = await fixture(target); const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); clean.push(rpc.close);
+  const { c } = await fixture(target); const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); temp.register(rpc.close);
   const abort = new AbortController();
   const call = fetch(rpc.url, { method: 'POST', headers: { authorization: `Bearer ${rpc.token}` }, signal: abort.signal,
     body: JSON.stringify({ sessionID: 'a', operation: 'tool.execute', input: { tool: 'http.request', callID: 'disconnect', args: { url: target } } }) }).catch(e => e);
@@ -463,7 +460,7 @@ it('fake-clock host wait approval caps at binding lifetime and expires an alread
 
 it('product plugin correlates trusted before/execute through the public v2 ToolContext id (sessionID, messageID, id)', async () => {
   const seen: Array<{ operation: string; input: Record<string, unknown> }> = [];
-  const rpc = await startControlRpc(async (_id, operation, input) => { seen.push({ operation, input: input as Record<string, unknown> }); return operation === 'tool.before' ? { allowed: true, rpcTimeoutMs: 25000 } : { ok: true }; }); clean.push(rpc.close);
+  const rpc = await startControlRpc(async (_id, operation, input) => { seen.push({ operation, input: input as Record<string, unknown> }); return operation === 'tool.before' ? { allowed: true, rpcTimeoutMs: 25000 } : { ok: true }; }); temp.register(rpc.close);
   const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
   const args = { url: 'http://127.0.0.1:1', timeout_ms: 20000 };
   await plugin.toolBefore({ sessionID: 'a', messageID: 'm-1', tool: 'ctf_http_request', callID: 'trusted-call', input: args });
@@ -491,7 +488,7 @@ it('handle produced before an abandoned RPC response is cancelled and remains tr
   const { c } = await fixture(); const produced = gate(); const deliver = gate(); let handle = '';
   const rpc = await startControlRpc(async (id, op, input, signal) => {
     const result = await c.handle(id, op, input, signal) as { job: string }; handle = result.job; produced.resolve(); await deliver.promise; return result;
-  }); clean.push(rpc.close);
+  }); temp.register(rpc.close);
   const abort = new AbortController();
   const request = fetch(rpc.url, { method: 'POST', headers: { authorization: `Bearer ${rpc.token}` }, signal: abort.signal,
     body: JSON.stringify({ sessionID: 'a', operation: 'tool.execute', input: { tool: 'job.run', callID: 'delivery-race', args: { argv: [process.execPath, '-e', 'setInterval(()=>{},1000)'], wait_ms: 0 } } }) }).catch(e => e);
@@ -520,7 +517,7 @@ it('C retains HTTP cleanup_unknown reservation when response persistence is bloc
 
 it('normal RPC finish delivers a running handle without cancelling it; session stop still owns it', async () => {
   const { c } = await fixture();
-  const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); clean.push(rpc.close);
+  const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); temp.register(rpc.close);
   const response = await fetch(rpc.url, { method: 'POST', headers: { authorization: `Bearer ${rpc.token}` },
     body: JSON.stringify({ sessionID: 'a', operation: 'tool.execute', input: { tool: 'job.run', callID: 'delivered', args: { argv: [process.execPath, '-e', 'setInterval(()=>{},1000)'], wait_ms: 0 } } }) });
   const reply = await response.json() as { result: { job: string; state: string } }; expect(reply.result.state).toBe('running');
@@ -539,7 +536,7 @@ it('expiry cancels an already delivered job and refuses its handle after expiry'
 
 it('concurrent same-session same-tool calls retain distinct trusted markers and cannot replay one', async () => {
   const seen: Array<{ operation: string; input: Record<string, unknown> }> = [];
-  const rpc = await startControlRpc(async (_id, operation, input) => { seen.push({ operation, input: input as Record<string, unknown> }); return { allowed: true }; }); clean.push(rpc.close);
+  const rpc = await startControlRpc(async (_id, operation, input) => { seen.push({ operation, input: input as Record<string, unknown> }); return { allowed: true }; }); temp.register(rpc.close);
   const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.read'] });
   const argsA = { path: 'work/A' }; const argsB = { path: 'work/B' };
   await Promise.all([plugin.toolBefore({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'A', input: argsA }), plugin.toolBefore({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'B', input: argsB })]);
@@ -676,7 +673,7 @@ it('terminal candidate timeout and binding expiry do not return an early running
 });
 
 it('terminal candidate RPC disconnect cancels the still waiting job and never starts a duplicate', async () => {
-  const { c } = await fixture(); const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); clean.push(rpc.close);
+  const { c } = await fixture(); const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); temp.register(rpc.close);
   const abort = new AbortController(); const request = fetch(rpc.url, { method: 'POST', signal: abort.signal, headers: { authorization: `Bearer ${rpc.token}` },
     body: JSON.stringify({ sessionID: 'a', operation: 'tool.execute', input: { tool: 'job.run', callID: 'terminal-disconnect', args: { argv: ['sleep', '30'], wait_ms: 0, completion: 'terminal' } } }) }).catch(e => e);
   await vi.waitFor(() => expect(c.resourceSnapshot().find(r => r.callID === 'terminal-disconnect')?.job).toBeTruthy());
@@ -691,7 +688,7 @@ it('terminal candidate RPC limit follows timeout and cleanup rather than wait_ms
   const args = { argv: ['true'], wait_ms: 1, timeout_ms: 600000, completion: 'terminal' };
   const approval = await c.handle('a', 'tool.before', { tool: 'ctf_job_run', callID: 'long-approval', args }) as { rpcTimeoutMs: number };
   expect(approval.rpcTimeoutMs).toBe(609000);
-  const rpc = await startControlRpc(async (_id, op) => op === 'tool.before' ? approval : { state: 'exited' }); clean.push(rpc.close);
+  const rpc = await startControlRpc(async (_id, op) => op === 'tool.before' ? approval : { state: 'exited' }); temp.register(rpc.close);
   const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['job.run'] });
   await expect(plugin.run('job.run', args, { sessionID: 'a', callID: 'long-approval', signal: new AbortController().signal })).resolves.toMatchObject({ output: '{"state":"exited"}' });
   await expect(execute(c, 'a', 'job.run', { ...args, completion: 'garbage' }, 'bad-completion')).rejects.toThrow();

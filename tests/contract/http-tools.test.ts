@@ -1,16 +1,39 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync, execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { mkdir, stat, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
+import { createServer as createTcpServer, type AddressInfo, type Server as TcpServer, type Socket } from 'node:net';
+import { createServer as createTlsServer } from 'node:tls';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AddressInfo } from 'node:net';
-import { CookieJar, createHttpTools, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_SAVED_BODY, MAX_HEADER_VALUE, MAX_REDIRECTS } from '../../apps/launcher/src/http-tools.js';
+
+/** V8-1B: when set, `http.request` inside http-tools returns this scripted request instead of opening a socket; otherwise real. */
+const scripted = vi.hoisted(() => ({ open: undefined as undefined | ((onResponse: (res: unknown) => void) => unknown) }));
+vi.mock('node:http', async importOriginal => {
+  const real = await importOriginal<typeof import('node:http')>();
+  return { ...real, request: (...args: unknown[]) => scripted.open
+    ? scripted.open(args.at(-1) as (res: unknown) => void)
+    : (real.request as (...a: unknown[]) => unknown)(...args) };
+});
+
+import { ControlDenied } from '../../apps/launcher/src/control-service.js';
+import { CookieJar, createHttpTools, HttpRefused, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_SAVED_BODY, MAX_HEADER_VALUE, MAX_REDIRECTS } from '../../apps/launcher/src/http-tools.js';
 import { readWorkspaceBytes, type WorkspaceRoots } from '../../apps/launcher/src/workspace-tools.js';
 
 import type { HttpResponseFacts } from '../../apps/launcher/src/artifact-tools.js';
+import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { createControlFixture, listenHttp, listenOn, localCallbackBackend, realTempDir } from './helpers/http-and-callback-harness.js';
+import { deferred } from './helpers/async-utils.js';
+
+// http.request adapter contracts (G-V4 and later), the MVP-1 §2.2.2 CookieJar / redirect hygiene and the V8-1B connection reset
+// diagnostics (V17-P3). Synthetic data and loopback listeners only; no model, no container, no external network. The file-level
+// `node:http` mock is a pass-through unless a V8-1B scripted-request case sets `scripted.open`, which afterEach clears.
+
+const temp = useTempCleanup({ before: () => { scripted.open = undefined; }, after: () => { vi.restoreAllMocks(); } });
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
@@ -39,6 +62,7 @@ let authOrigin: string;
 let outOrigin: string;
 let secureAuthorized: Counted | undefined;
 let secureOutside: Counted | undefined;
+let tlsMaterial: { key: string; cert: string } | undefined;
 
 /** Authorized origin's routes. `/redirect-out` points at `outOriginValue()` (a different origin). */
 function authHandler(outOriginValue: () => string): Handler {
@@ -80,33 +104,34 @@ const outsideHandler: Handler = (_req, res) => {
 };
 
 beforeAll(async () => {
-  root = await mkdtemp(join(tmpdir(), 'http-tools-test-'));
-  outside = await countedServer(outsideHandler);
-  authorized = await countedServer(authHandler(() => `http://127.0.0.1:${outside.port}`));
+  if (hasOpenssl) {
+    const tlsDir = await mkdtemp(join(tmpdir(), 'http-tools-tls-'));
+    try {
+      const key = join(tlsDir, 'key.pem');
+      const cert = join(tlsDir, 'cert.pem');
+      execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
+        '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
+      tlsMaterial = { key: readFileSync(key, 'utf8'), cert: readFileSync(cert, 'utf8') };
+    } finally {
+      await rm(tlsDir, { recursive: true, force: true });
+    }
+  }
+});
+
+const closeCounted = (counted: Counted) => new Promise<void>(done => { counted.server.closeAllConnections?.(); counted.server.close(() => done()); });
+
+beforeEach(async () => {
+  root = temp.tempDir('http-tools-case-');
+  outside = await countedServer(outsideHandler); temp.register(() => closeCounted(outside));
+  authorized = await countedServer(authHandler(() => `http://127.0.0.1:${outside.port}`)); temp.register(() => closeCounted(authorized));
   authOrigin = `http://127.0.0.1:${authorized.port}`;
   outOrigin = `http://127.0.0.1:${outside.port}`;
-  if (hasOpenssl) {
-    const key = join(root, 'key.pem');
-    const cert = join(root, 'cert.pem');
-    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
-      '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
-    const material = { key: readFileSync(key, 'utf8'), cert: readFileSync(cert, 'utf8') };
-    secureOutside = await countedServer(outsideHandler, material);
-    secureAuthorized = await countedServer(authHandler(() => `https://127.0.0.1:${secureOutside!.port}`), material);
-  }
-});
-
-afterAll(async () => {
-  for (const counted of [authorized, outside, secureAuthorized, secureOutside]) {
-    counted?.server.close();
-    counted?.server.closeAllConnections?.();
-  }
-  await rm(root, { recursive: true, force: true });
-});
-
-beforeEach(() => {
-  for (const counted of [authorized, outside, secureAuthorized, secureOutside]) {
-    if (counted) { counted.connections = 0; counted.requests = 0; }
+  if (hasOpenssl && tlsMaterial) {
+    secureOutside = await countedServer(outsideHandler, tlsMaterial); temp.register(() => closeCounted(secureOutside!));
+    secureAuthorized = await countedServer(authHandler(() => `https://127.0.0.1:${secureOutside!.port}`), tlsMaterial); temp.register(() => closeCounted(secureAuthorized!));
+  } else {
+    secureOutside = undefined;
+    secureAuthorized = undefined;
   }
 });
 
@@ -396,11 +421,6 @@ describe('G §4.7 transport error classification', () => {
 });
 
 describe('http.request durationMs', () => {
-  const deferred = () => {
-    let resolve!: () => void;
-    const promise = new Promise<void>(r => { resolve = r; });
-    return { promise, resolve };
-  };
 
   it('returns non-negative integer durationMs on a normal single-hop request', async () => {
     const result = await toolsFor(authOrigin).request({ url: `${authOrigin}/` });
@@ -582,17 +602,17 @@ describe('r27 request header name case and case-insensitive duplicates', () => {
   let wire: Counted;
   let wireOrigin: string;
 
-  beforeAll(async () => {
+  beforeEach(async () => {
+    seen = [];
     wire = await countedServer((req, res) => {
       seen.push({ url: req.url ?? '/', raw: [...req.rawHeaders] });
       if (req.url === '/set-cookie') { res.writeHead(200, { 'set-cookie': 'sid=jar1; Path=/' }); res.end('set'); return; }
       res.writeHead(200, { 'content-type': 'text/plain' });
       res.end(`host=${req.headers.host ?? ''}`);
     });
+    temp.register(() => closeCounted(wire));
     wireOrigin = `http://127.0.0.1:${wire.port}`;
   });
-  afterAll(() => { wire.server.closeAllConnections?.(); wire.server.close(); });
-  beforeEach(() => { seen = []; wire.connections = 0; wire.requests = 0; });
 
   const pairs = (raw: string[]) => raw.flatMap((v, i) => i % 2 === 0 ? [[v, raw[i + 1]!] as const] : []);
   const named = (raw: string[], lower: string) => pairs(raw).filter(([name]) => name.toLowerCase() === lower);
@@ -671,5 +691,424 @@ describe('r27 request header name case and case-insensitive duplicates', () => {
     expect(byUrl['/manual']).toEqual([['Cookie', 'manual=1']]);
     expect(byUrl['/empty']!.length).toBeLessThanOrEqual(1);
     expect(byUrl['/empty']!.every(([name, value]) => name === 'Cookie' && value === '')).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------- MVP-1 §2.2.2 CookieJar and redirect hygiene
+
+/** MVP-1 control fixture: challenge X with the target, Y without; foreground dispatches resolved from the root transcript. */
+async function mvp1Control(target: string) {
+  const { service, dispatchSync, exec } = await createControlFixture(temp, {
+    runId: 'run-mvp1', store: { redactions: [] }, dispatchTranscript: true, expiresInMs: 120_000,
+    budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 10, allowHttpBatch: true },
+    challenges: [{ id: 'X', target }, { id: 'Y' }]
+  });
+  let message = 0;
+  const callTool = (sessionID: string, tool: string, args: Record<string, unknown>, callID?: string) =>
+    exec(sessionID, tool, args, { ...(callID ? { callID } : {}), messageID: `m-${++message}` });
+  return { service, dispatch: dispatchSync, callTool };
+}
+
+describe('MVP-1 §2.2.2: CookieJar expiration, paths, redirect hygiene & use_cookies', () => {
+  it('handles Max-Age TTL/deletion, Expires precedence, RFC 6265 default paths, and longest-path-first ordering', () => {
+    let now = 10_000;
+    const jar = new CookieJar(() => now);
+    const base = new URL('http://example.test/app/sub/login');
+
+    jar.store(base, ['sid=v1; Max-Age=10', 'root=r1; Path=/', 'admin=a1; Path=/admin', 'dup=root; Path=/', 'dup=admin; Path=/admin']);
+    expect(jar.header(new URL('http://example.test/app/sub/next'))).toBe('sid=v1; root=r1; dup=root');
+    expect(jar.header(new URL('http://example.test/app/other'))).toBe('root=r1; dup=root');
+    expect(jar.header(new URL('http://example.test/admin/panel'))).toBe('admin=a1; dup=admin; root=r1; dup=root');
+
+    // Before TTL expiry (t = 19_999) still present; at t = 20_000 expired & pruned.
+    now = 19_999;
+    expect(jar.header(new URL('http://example.test/app/sub/'))).toContain('sid=v1');
+    now = 20_000;
+    expect(jar.header(new URL('http://example.test/app/sub/'))).toBe('root=r1; dup=root');
+
+    // Delete /admin dup with Max-Age=0 without clobbering / dup.
+    jar.store(new URL('http://example.test/admin/panel'), ['dup=dead; Path=/admin; Max-Age=0; Expires=Wed, 21 Oct 2099 07:28:00 GMT']);
+    expect(jar.header(new URL('http://example.test/admin/panel'))).toBe('admin=a1; root=r1; dup=root');
+
+    // Positive Max-Age takes precedence over a past Expires.
+    jar.store(base, ['resilient=ok; Max-Age=5; Expires=Thu, 01 Jan 1970 00:00:00 GMT']);
+    expect(jar.header(new URL('http://example.test/app/sub'))).toBe('resilient=ok; root=r1; dup=root');
+
+    // Past Expires deletes immediately when Max-Age is absent; negative Max-Age deletes too.
+    jar.store(base, ['resilient=gone; Expires=Thu, 01 Jan 1970 00:00:00 GMT', 'admin=gone; Path=/admin; Max-Age=-3']);
+    expect(jar.header(new URL('http://example.test/admin/panel'))).toBe('root=r1; dup=root');
+  });
+
+  it('sanitizes POST/302/303 method/headers, strips cross-origin credentials, and respects use_cookies=false across redirects', async () => {
+    const workDir = temp.tempDir('mvp1-http-');
+    const seenA: Array<{ url: string; method: string; headers: IncomingHttpHeaders; body: string }> = [];
+    const seenB: Array<{ url: string; method: string; headers: IncomingHttpHeaders; body: string }> = [];
+
+    const readReq = async (req: import('node:http').IncomingMessage) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      return Buffer.concat(chunks).toString('utf8');
+    };
+
+    let originB = '';
+    const srvB = await listenHttp(temp, async (req, res) => {
+      seenB.push({ url: req.url ?? '/', method: req.method ?? 'GET', headers: req.headers, body: await readReq(req) });
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(String(req.headers.cookie ?? 'no-cookie'));
+    });
+    originB = srvB.origin;
+
+    const srvA = await listenHttp(temp, async (req, res) => {
+      const body = await readReq(req);
+      seenA.push({ url: req.url ?? '/', method: req.method ?? 'GET', headers: req.headers, body });
+      if (req.url === '/post-302') {
+        res.writeHead(302, { location: '/landing' });
+        res.end();
+      } else if (req.url === '/head-303') {
+        res.writeHead(303, { location: '/landing' });
+        res.end();
+      } else if (req.url === '/post-303') {
+        res.writeHead(303, { location: '/landing' });
+        res.end();
+      } else if (req.url === '/cross-origin') {
+        res.writeHead(302, { location: `${originB}/dest` });
+        res.end();
+      } else if (req.url === '/same-origin-auth') {
+        res.writeHead(302, { location: '/landing' });
+        res.end();
+      } else if (req.url === '/seed') {
+        res.writeHead(200, { 'set-cookie': ['shared=seed; Path=/', 'sub=ok; Path=/c'] });
+        res.end('seeded');
+      } else if (req.url === '/nocookie-redir') {
+        res.writeHead(302, { location: '/nocookie-final', 'set-cookie': 'hop1=nope; Path=/' });
+        res.end();
+      } else if (req.url === '/nocookie-final') {
+        res.writeHead(200, { 'set-cookie': 'hop2=nope; Path=/' });
+        res.end(String(req.headers.cookie ?? 'none'));
+      } else {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end(`${req.method}:${body}`);
+      }
+    });
+
+    const jar = new CookieJar();
+    jar.store(new URL(originB), ['bjar=keep; Path=/']);
+    const tools = createHttpTools({
+      target: srvA.origin,
+      authorizedTargets: [{ url: srvA.origin }, { url: originB }],
+      jar,
+      workDir
+    });
+    const op = (callID: string) => ({
+      run: 'r1', sessionID: 's1', callID,
+      signal: new AbortController().signal, deadline: Date.now() + 10_000
+    });
+
+    // POST -> 302 -> GET drops Content-Type and body while keeping other headers.
+    await tools.request({
+      url: `${srvA.origin}/post-302`, method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Trace': 'yes' },
+      body: '{"secret":1}', follow_redirects: true
+    }, op('o1'));
+    expect(seenA.at(-1)).toMatchObject({ url: '/landing', method: 'GET', body: '' });
+    expect(seenA.at(-1)!.headers['content-type']).toBeUndefined();
+    expect(seenA.at(-1)!.headers['x-trace']).toBe('yes');
+
+    // HEAD -> 303 keeps HEAD.
+    await tools.request({ url: `${srvA.origin}/head-303`, method: 'HEAD', follow_redirects: true }, op('o2'));
+    expect(seenA.at(-1)).toMatchObject({ url: '/landing', method: 'HEAD' });
+
+    // POST -> 303 -> GET strips Content-Type and body.
+    await tools.request({
+      url: `${srvA.origin}/post-303`, method: 'POST',
+      headers: { 'content-type': 'text/plain' }, body: 'payload', follow_redirects: true
+    }, op('o3'));
+    expect(seenA.at(-1)).toMatchObject({ url: '/landing', method: 'GET', body: '' });
+    expect(seenA.at(-1)!.headers['content-type']).toBeUndefined();
+
+    // Same-origin redirect keeps explicit Authorization.
+    await tools.request({
+      url: `${srvA.origin}/same-origin-auth`, headers: { Authorization: 'Bearer same-tok' }, follow_redirects: true
+    }, op('o4'));
+    expect(seenA.at(-1)!.headers.authorization).toBe('Bearer same-tok');
+
+    // Authorized cross-origin redirect strips explicit Cookie, Authorization, Proxy-Authorization, but keeps originB's own jar cookie.
+    const cross = await tools.request({
+      url: `${srvA.origin}/cross-origin`,
+      headers: { Cookie: 'manual=1', Authorization: 'Bearer origA', 'X-Safe': 'keep' },
+      follow_redirects: true
+    }, op('o5'));
+    expect(cross.preview).toBe('bjar=keep');
+    expect(seenB.at(-1)!.headers.authorization).toBeUndefined();
+    expect(seenB.at(-1)!.headers['x-safe']).toBe('keep');
+
+    // use_cookies: false neither reads nor writes shared jar across full redirect chain, while preserving explicit Cookie.
+    await tools.request({ url: `${srvA.origin}/seed` }, op('o6'));
+    const noCookieRes = await tools.request({
+      url: `${srvA.origin}/nocookie-redir`,
+      use_cookies: false,
+      follow_redirects: true,
+      headers: { Cookie: 'explicit=only' }
+    }, op('o7'));
+    expect(noCookieRes.preview).toBe('explicit=only');
+    expect(seenA.at(-2)!.headers.cookie).toBe('explicit=only');
+    expect(seenA.at(-1)!.headers.cookie).toBe('explicit=only');
+    expect(jar.header(new URL(`${srvA.origin}/c/test`))).toBe('sub=ok; shared=seed');
+
+    await expect(tools.request({ url: `${srvA.origin}/landing`, use_cookies: 'false' }, op('o8')))
+      .rejects.toBeInstanceOf(HttpRefused);
+
+    // http.batch forwards per-item use_cookies and plugin schema accepts use_cookies on both http.request and http.batch.
+    const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['http.request', 'http.batch'] });
+    const reqSchema = plugin.schemaOf('http.request');
+    const batchSchema = plugin.schemaOf('http.batch');
+    expect(reqSchema.safeParse({ url: `${srvA.origin}/1`, use_cookies: false }).success).toBe(true);
+    expect(reqSchema.safeParse({ url: `${srvA.origin}/1`, use_cookies: 'false' }).success).toBe(false);
+    expect(batchSchema.safeParse({ requests: [{ url: `${srvA.origin}/1`, use_cookies: false }, { url: `${srvA.origin}/2` }] }).success).toBe(true);
+
+    const fBatch = await mvp1Control(srvA.origin);
+    await fBatch.dispatch('solver-b', 'domain-solver', 'X');
+    await fBatch.callTool('solver-b', 'http.request', { url: `${srvA.origin}/seed` }, 'seed-b');
+    const batchCookies = await fBatch.callTool('solver-b', 'http.batch', {
+      requests: [
+        { url: `${srvA.origin}/nocookie-final`, use_cookies: false },
+        { url: `${srvA.origin}/nocookie-redir`, follow_redirects: true }
+      ]
+    }, 'batch-cookies');
+    expect(batchCookies.results[0]).toMatchObject({ ok: true, preview: 'none' });
+    expect(batchCookies.results[1]).toMatchObject({ ok: true, preview: 'shared=seed; hop1=nope' });
+  });
+});
+
+// ---------------------------------------------------------------- V8-1B transport diagnostics
+
+/** Listener whose accepted sockets (and TLS client errors) never raise; closed with every socket on cleanup. */
+async function listenTracked(server: Server | TcpServer): Promise<number> {
+  server.on('tlsClientError', () => {});
+  return listenOn(temp, server);
+}
+/** Raw server: `onRequest` runs once per connection when the first request bytes arrive. */
+const rawServer = async (onRequest: (socket: Socket, head: string) => void) =>
+  `http://127.0.0.1:${await listenTracked(createTcpServer(s => { s.on('error', () => {}); s.once('data', d => onRequest(s, d.toString('latin1'))); }))}`;
+const PARTIAL = 'HTTP/1.1 206 Partial Content\r\ncontent-length: 100\r\n\r\nabcde';
+/** Answers the head and 5 of 100 body bytes, then breaks the connection. */
+const partialThenBreak = (s: Socket) => { s.write(PARTIAL); setTimeout(() => s.destroy(), 40); };
+
+async function httpTools(target: string) {
+  const adapter = createHttpTools({ target, jar: new CookieJar(), workDir: realTempDir(temp, 'v8-p1-') });
+  return (args: Record<string, unknown> = {}, signal = new AbortController().signal) =>
+    adapter.request({ url: `${target}/`, ...args }, { run: 'r', sessionID: 's', callID: '1', signal, deadline: Date.now() + 60_000 });
+}
+const httpRefusal = (promise: Promise<unknown>) => promise.then(() => { throw new Error('expected a refusal'); }, e => e as HttpRefused);
+const resetError = (code = 'ECONNRESET') => Object.assign(new Error('synthetic'), { code });
+
+/** V8 control fixture: one domain-solver `ds` on challenge `web` with the given target, local callbacks and http.batch on. */
+async function v8Control(target: string) {
+  const { service, dispatch, exec: run } = await createControlFixture(temp, {
+    runId: 'run-v8', store: false,
+    budget: { maxModelCalls: 100, maxObservableTokens: 1_000_000, allowHttpBatch: true } as never,
+    challenges: [{ id: 'web', target }],
+    deployment: { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', advertiseHost: '127.0.0.1' } },
+    callbackBackend: localCallbackBackend(temp), maxConcurrentSolversPerChallenge: 0
+  });
+  await dispatch('ds', 'domain-solver', 'web');
+  const exec = (tool: string, args: Record<string, unknown>) => run('ds', tool, args);
+  return { service, exec };
+}
+
+describe('V8-1B connection reset phases (http-tools, real sockets)', () => {
+  it('response_head: no status and zero bytes when the peer breaks after the request', async () => {
+    const error = await httpRefusal((await httpTools(await rawServer(s => s.destroy())))());
+    expect(error).toBeInstanceOf(HttpRefused);
+    expect(error.code).toBe('connection reset');
+    expect(error.diagnostics).toEqual({ phase: 'response_head', durationMs: expect.any(Number), bytesReceived: 0 });
+    expect(Object.keys(error.diagnostics!)).not.toContain('statusCode');
+  });
+
+  it('response_body: carries the status and the body bytes received so far', async () => {
+    const error = await httpRefusal((await httpTools(await rawServer(partialThenBreak)))());
+    expect(error.diagnostics).toEqual({ phase: 'response_body', durationMs: expect.any(Number), bytesReceived: 5, statusCode: 206 });
+    expect(Number.isSafeInteger(error.diagnostics!.durationMs) && error.diagnostics!.durationMs >= 0).toBe(true);
+  });
+
+  it('resets phase, status, bytes and clock on every redirect hop', async () => {
+    const target = await rawServer((s, head) => {
+      if (head.startsWith('GET /hop')) setTimeout(() => s.end('HTTP/1.1 302 Found\r\nlocation: /final\r\ncontent-length: 7\r\nconnection: close\r\n\r\nhopbody'), 600);
+      else if (head.startsWith('GET /final')) s.destroy();
+      else partialThenBreak(s);
+    });
+    const request = await httpTools(target);
+    const error = await httpRefusal(request({ url: `${target}/hop`, follow_redirects: true }));
+    expect(error.diagnostics).toEqual({ phase: 'response_head', durationMs: expect.any(Number), bytesReceived: 0 });
+    expect(error.diagnostics!.durationMs).toBeLessThan(600);
+  });
+
+  it.skipIf(!hasOpenssl)('HTTPS: a reset during the handshake is still `connect`; afterwards the same phases apply', async () => {
+    const plain = (await rawServer(s => s.destroy())).replace('http:', 'https:');
+    expect((await httpRefusal((await httpTools(plain))())).diagnostics).toEqual({ phase: 'connect', durationMs: expect.any(Number), bytesReceived: 0 });
+    const port = await listenTracked(createTlsServer(tlsMaterial!, s => {
+      s.on('error', () => {});
+      s.once('data', d => { if (d.toString('latin1').startsWith('GET /body')) partialThenBreak(s); else s.destroy(); });
+    }));
+    const target = `https://127.0.0.1:${port}`;
+    const request = await httpTools(target);
+    expect((await httpRefusal(request())).diagnostics).toEqual({ phase: 'response_head', durationMs: expect.any(Number), bytesReceived: 0 });
+    expect((await httpRefusal(request({ url: `${target}/body` }))).diagnostics).toEqual({ phase: 'response_body', durationMs: expect.any(Number), bytesReceived: 5, statusCode: 206 });
+  });
+
+  it('cancellation and timeout win over the transport error and carry no diagnostics; other refusals carry none either', async () => {
+    const request = await httpTools(await rawServer(s => { s.write(PARTIAL); }));
+    const controller = new AbortController();
+    const pending = httpRefusal(request({}, controller.signal));
+    setTimeout(() => controller.abort('cancelled'), 80);
+    expect(await pending).toMatchObject({ code: 'cancelled', diagnostics: undefined });
+    expect(await httpRefusal(request({ timeout_ms: 80 }))).toMatchObject({ code: 'timeout', diagnostics: undefined });
+    const closed = createTcpServer();
+    const port = await new Promise<number>(r => closed.listen(0, '127.0.0.1', () => r((closed.address() as AddressInfo).port)));
+    await new Promise<void>(r => closed.close(() => r()));
+    expect(await httpRefusal((await httpTools(`http://127.0.0.1:${port}`))())).toMatchObject({ code: 'connection refused', diagnostics: undefined });
+  });
+});
+
+describe('V8-1B connection reset phases (scripted request: order and races)', () => {
+  class FakeSocket extends EventEmitter { connecting = true; remoteAddress = '127.0.0.1'; }
+  class FakeRequest extends EventEmitter {
+    constructor(readonly onResponse: (res: unknown) => void) { super(); }
+    end() {}
+    destroy(error?: Error) { if (error) this.emit('error', error); queueMicrotask(() => this.emit('close')); return this; }
+  }
+  /** Runs `script` against the request opened by http-tools and returns the refusal. */
+  async function play(script: (req: FakeRequest, socket: FakeSocket, abort: () => void) => void) {
+    const opened = new Promise<FakeRequest>(resolve => { scripted.open = onResponse => { const req = new FakeRequest(onResponse); resolve(req); return req; }; });
+    const controller = new AbortController();
+    const refusal = httpRefusal((await httpTools('http://127.0.0.1:9'))({}, controller.signal));
+    const req = await opened;
+    const socket = new FakeSocket();
+    req.emit('socket', socket);
+    script(req, socket, () => controller.abort('cancelled'));
+    return refusal;
+  }
+  const response = (statusCode: number | undefined) => Object.assign(new EventEmitter(), { statusCode, headers: {} });
+
+  it('connect until the socket connects, write until the request is flushed, then response_head; EPIPE maps the same', async () => {
+    expect((await play(req => req.emit('error', resetError()))).diagnostics).toMatchObject({ phase: 'connect', bytesReceived: 0 });
+    expect((await play((req, socket) => { socket.emit('connect'); req.emit('error', resetError('EPIPE')); }))).toMatchObject({ code: 'connection reset', diagnostics: { phase: 'write' } });
+    expect((await play((req, socket) => { socket.emit('connect'); req.emit('finish'); req.emit('error', resetError()); })).diagnostics).toMatchObject({ phase: 'response_head' });
+  });
+
+  it('never moves backwards: late connect/finish events after an early response keep response_body', async () => {
+    const error = await play((req, socket) => {
+      const res = response(413);
+      req.onResponse(res);
+      res.emit('data', Buffer.from('abc'));
+      socket.emit('connect'); req.emit('finish');
+      res.emit('data', Buffer.from('de'));
+      res.emit('error', resetError());
+    });
+    expect(error.diagnostics).toMatchObject({ phase: 'response_body', bytesReceived: 5, statusCode: 413 });
+    expect((await play(req => { const res = response(undefined); req.onResponse(res); res.emit('error', resetError()); })).diagnostics).not.toHaveProperty('statusCode');
+  });
+
+  it('only the first terminal event counts between request and response errors', async () => {
+    const error = await play(req => {
+      const res = response(200);
+      req.onResponse(res);
+      res.emit('data', Buffer.from('abc'));
+      req.emit('error', resetError());
+      res.emit('data', Buffer.from('late'));
+      res.emit('error', Object.assign(new Error('late'), { code: 'EACCES' }));
+      res.emit('end');
+    });
+    expect(error).toMatchObject({ code: 'connection reset', diagnostics: { phase: 'response_body', bytesReceived: 3, statusCode: 200 } });
+    expect(await play(req => { req.emit('error', resetError('EACCES')); req.emit('error', resetError()); })).toMatchObject({ code: 'network', diagnostics: undefined });
+  });
+
+  it('a cancellation in the same tick wins, whichever side comes first', async () => {
+    expect(await play((req, _s, abort) => { abort(); req.emit('error', resetError()); })).toMatchObject({ code: 'cancelled', diagnostics: undefined });
+    expect(await play((req, _s, abort) => { req.emit('error', resetError()); abort(); })).toMatchObject({ code: 'cancelled', diagnostics: undefined });
+  });
+});
+
+describe('V8-1B host and plugin surfaces', () => {
+  const SECRET = 'SYNTHETIC-V8-CREDENTIAL';
+  const secretArgs = (target: string, path: string) => ({ url: `${target}${path}?token=${SECRET}`, method: 'POST', headers: { authorization: `Bearer ${SECRET}` }, body: SECRET });
+
+  it('http.request: fixed hint for the model, bare reason plus JSON diagnostics in the audit, no request content anywhere', async () => {
+    const target = await rawServer((s, head) => head.startsWith('POST /body') ? partialThenBreak(s) : s.destroy());
+    const { service, exec } = await v8Control(target);
+    const denied = async (path: string) => exec('http.request', secretArgs(target, path)).then(() => { throw new Error('expected a refusal'); }, e => e as ControlDenied);
+    const head = await denied('/head'), body = await denied('/body');
+    expect(head.message).toMatch(/^denied: connection reset\. phase=response_head durationMs=\d+ bytesReceived=0$/);
+    expect(body.message).toMatch(/^denied: connection reset\. phase=response_body durationMs=\d+ bytesReceived=5 status=206$/);
+    const audits = service.audit.filter(a => !a.allow && (a.detail as { tool?: string } | undefined)?.tool === 'http.request');
+    expect(audits).toHaveLength(2);
+    for (const [i, error] of [head, body].entries()) {
+      expect(error).toBeInstanceOf(ControlDenied);
+      expect(error.message.length).toBeLessThanOrEqual(115);
+      expect(error.auditMessage).toBe('denied: connection reset');
+      expect(audits[i]!.reason).toBe('denied: connection reset');
+      expect(JSON.parse((audits[i]!.detail as { error: string }).error)).toEqual({ phase: i ? 'response_body' : 'response_head', durationMs: expect.any(Number), bytesReceived: i ? 5 : 0, ...(i ? { statusCode: 206 } : {}) });
+      for (const text of [error.message, error.detail!, JSON.stringify(audits[i])]) for (const leaked of [SECRET, target, '/head', '/body']) expect(text).not.toContain(leaked);
+    }
+    expect((service as any).webHttpSignals.get('web')).toMatchObject({ connectionResets: 2 });
+  });
+
+  it('the longest possible hint stays within 115 characters', () => {
+    const hint = `phase=response_head durationMs=${Number.MAX_SAFE_INTEGER} bytesReceived=${Number.MAX_SAFE_INTEGER} status=599`;
+    expect(new ControlDenied('connection reset', undefined, hint).message.length).toBeLessThanOrEqual(115);
+  });
+
+  it('http.batch: a reset item carries `transport`, other items keep their shape', async () => {
+    const target = await rawServer((s, head) => {
+      if (head.startsWith('POST /body')) partialThenBreak(s);
+      else s.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok');
+    });
+    const { exec } = await v8Control(target);
+    const { results } = await exec('http.batch', { requests: [secretArgs(target, '/body'), { url: `${target}/ok` }, { url: 'http://127.0.0.1:1/' }] });
+    expect(results[0]).toEqual({ ok: false, error: 'connection reset', transport: { phase: 'response_body', durationMs: expect.any(Number), bytesReceived: 5, statusCode: 206 } });
+    expect(results[1]).toMatchObject({ ok: true, status: 200 });
+    expect(results[1]).not.toHaveProperty('transport');
+    expect(results[2]).toEqual({ ok: false, error: 'scope' });
+    expect(JSON.stringify(results[0])).not.toContain(SECRET);
+  });
+
+  it('a connection reset without diagnostics keeps the former shapes', async () => {
+    const target = 'http://127.0.0.1:9';
+    const { service, exec } = await v8Control(target);
+    const real = (service as any).httpAdapter.bind(service);
+    (service as any).httpAdapter = (...args: unknown[]) => ({ ...real(...args), adapter: { request: async () => { throw new HttpRefused('connection reset'); } } });
+    const { results } = await exec('http.batch', { requests: [{ url: `${target}/a` }, { url: `${target}/b` }] });
+    expect(results).toEqual([{ ok: false, error: 'connection reset' }, { ok: false, error: 'connection reset' }]);
+    const error = await exec('http.request', { url: `${target}/a` }).then(() => undefined, e => e as ControlDenied);
+    expect(error).toMatchObject({ message: 'denied: connection reset', auditMessage: 'denied: connection reset', detail: undefined });
+  });
+
+  it('a reset raised after the operation was stopped gets neither hint nor audit diagnostics', async () => {
+    const target = 'http://127.0.0.1:9';
+    const { service, exec } = await v8Control(target);
+    const real = (service as any).httpAdapter.bind(service);
+    (service as any).httpAdapter = (...args: unknown[]) => ({ ...real(...args), adapter: { request: async (_a: unknown, op: { controller: AbortController }) => {
+      op.controller.abort('cancelled');
+      throw new HttpRefused('connection reset', { phase: 'write', durationMs: 1, bytesReceived: 0 });
+    } } });
+    const error = await exec('http.request', { url: `${target}/a` }).then(() => undefined, e => e as ControlDenied);
+    expect(error?.message).not.toContain('phase=');
+    expect(error?.detail).toBeUndefined();
+  });
+
+  it('the plugin relays a host refusal of up to 400 characters whole, and replaces a longer or non-string one whole', async () => {
+    let reply: unknown;
+    const server = createServer((req, res) => { req.resume(); res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: reply })); });
+    const controlUrl = `http://127.0.0.1:${await listenTracked(server)}/control`;
+    const plugin = createPluginHarness({ controlUrl, controlToken: 'x'.repeat(40), tools: ['http.request'] });
+    const relayed = async (error: unknown) => {
+      reply = error;
+      return plugin.toolBefore({ sessionID: 'ds', tool: 'ctf_http_request', callID: 'c', input: { url: 'http://127.0.0.1:9/' } }).then(() => 'allowed', e => (e as Error).message);
+    };
+    const text = (length: number) => `denied: ${'y'.repeat(length - 8)}`;
+    for (const length of [200, 201, 400]) expect(await relayed(text(length)), String(length)).toBe(text(length));
+    for (const bad of [text(401), 42, null, { message: 'x' }, ['x'], undefined]) expect(await relayed(bad)).toBe('denied: control reply');
+    const reset = 'denied: connection reset. phase=response_body durationMs=40 bytesReceived=5 status=206';
+    expect(await relayed(reset)).toBe(reset);
   });
 });

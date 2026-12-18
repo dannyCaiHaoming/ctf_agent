@@ -4,7 +4,7 @@
 
 ## 來源與邊界
 
-原 V11 設計定稿未隨提交入庫；本文件由提交訊息、diff、[V11 契約測試](../../../tests/contract/v11-turn-pacing-and-critic-batching.test.ts)與 V12/V13 文件回溯整理。V11 的部分數值與角色條文其後已由 V12／V13 調整，本文記當時版本。
+原 V11 設計定稿未隨提交入庫；本文件由提交訊息、diff、[V11 契約測試](../../../tests/contract/closure-cap-and-pacing.test.ts)與 V12/V13 文件回溯整理。V11 的部分數值與角色條文其後已由 V12／V13 調整，本文記當時版本。
 
 ## 條目
 

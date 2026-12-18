@@ -1,0 +1,673 @@
+import { describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Release profiles, the profile schema and the run budget fields (V17-P1). Merged from the capability eval prep (eval-* profiles, q1-*
+// decision cases, fixed-point harness), V14 budget config validation, the model reliability profile cases and the eval-primary
+// checks of V8-3, V9-1, V10-1C, V11-1, V12 and V13-05. Synthetic profiles and a scripted engine only; no model, no container, no network.
+
+// The engine start is faked for every launch() in this file. The control RPC wrapper only counts starts and then calls the real
+// startControlRpc, so the cases that do not count starts see the unchanged function.
+const fakeBridge = vi.hoisted(() => ({ start: vi.fn() }));
+const rpcStart = vi.hoisted(() => ({ calls: 0 }));
+vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedOpenCode: fakeBridge.start }));
+vi.mock('../../apps/launcher/src/control-rpc.js', async importOriginal => {
+  const real = await importOriginal<typeof import('../../apps/launcher/src/control-rpc.js')>();
+  return { ...real, startControlRpc: (...args: Parameters<typeof real.startControlRpc>) => { rpcStart.calls++; return real.startControlRpc(...args); } };
+});
+
+import {
+  concurrencyBudgetError, dispatchReserveFits, effectiveContext, loadReleaseProfile, offlineKnowledgeGuidanceEnabled
+} from '../../apps/cli/src/composition/releaseProfile.js';
+import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
+import { launch } from '../../apps/launcher/src/launch.js';
+import { effectiveModelReliability, MAX_TIMER_MS } from '../../apps/launcher/src/model-reliability.js';
+import { CLOSURE_CAP_EXPECTED, EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const readJson = (rel: string) => JSON.parse(readFileSync(join(REPO, rel), 'utf8'));
+const messageOf = (p: Promise<unknown>) => p.then(() => 'accepted', (e: Error) => e.message);
+
+const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); fakeBridge.start.mockReset(); rpcStart.calls = 0; } });
+
+/** A synthetic profile next to a fake provider config and one challenge, in a fresh directory of this case; the key is a stubbed env var. */
+function syntheticProfile({ profileId, base, budget = {}, challenge = 'X', deployment }: { profileId: string; base: Record<string, unknown>; budget?: Record<string, unknown>; challenge?: string; deployment?: unknown }) {
+  const dir = temp.tempDir('release-profile-'), file = join(dir, 'profile.json');
+  vi.stubEnv('SYNTH_PROVIDER_KEY', 'synthetic-provider-key-1234567890');
+  writeFileSync(join(dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } } }));
+  writeFileSync(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: challenge, statement: 'synthetic statement' }] }));
+  writeFileSync(file, JSON.stringify({ profileId, opencode: { configPath: 'opencode.json' }, challenges: 'challenges.json', reference: { enabled: false },
+    budget: { ...base, ...budget }, os: { platform: 'linux' }, ...(deployment ? { deployment } : {}) }));
+  return { file, dir };
+}
+/** An engine whose root answers at once; returns the ControlService that launch() builds. */
+function answeringEngine() {
+  const done = [{ info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] }, { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 1, output: 1, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }];
+  fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
+    session: { create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}), get: async () => ({ data: { id: 'root' } }), children: async () => ({ data: [] }), messages: async () => ({ data: done }), status: async () => ({ data: { root: { type: 'idle' } } }), abort: async () => ({ data: true }) } } });
+  let seen: ControlService | undefined;
+  const original = ControlService.prototype.bindRoot;
+  vi.spyOn(ControlService.prototype, 'bindRoot').mockImplementation(function (this: ControlService, id: string) { seen = this; return original.call(this, id); });
+  return () => seen!;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// 能力評估準備設計 §2–§3（docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md）：
+// 四份 eval 範例 profile、q1-* 合成決策案例與 fixed-point harness 的 OpenCode 路徑解析。無模型、無網路、無容器。
+// 自主求解能力增強設計 v1 CAP-4 另增兩份 q1-* 案例（共七份），並斷言全部 q1-* 不含本機題名。
+
+// ---------- JSON Schema 子集（release-profile.schema.json 用到的關鍵字） ----------
+type Schema = Record<string, any>;
+const typeOk = (type: string, v: unknown) =>
+  type === 'object' ? typeof v === 'object' && v !== null && !Array.isArray(v)
+    : type === 'integer' ? Number.isInteger(v)
+      : type === 'number' ? typeof v === 'number' && Number.isFinite(v)
+        : type === 'array' ? Array.isArray(v)
+          : typeof v === type;
+
+function validate(schema: Schema, value: unknown, path = '$'): string[] {
+  const errors: string[] = [];
+  if (schema.type && !typeOk(schema.type, value)) return [`${path}: expected ${schema.type}`];
+  if (schema.enum && !schema.enum.includes(value)) errors.push(`${path}: not in enum`);
+  if ('const' in schema && schema.const !== value) errors.push(`${path}: not const`);
+  if (typeof value === 'number') {
+    if (schema.minimum !== undefined && value < schema.minimum) errors.push(`${path}: below minimum`);
+    if (schema.maximum !== undefined && value > schema.maximum) errors.push(`${path}: above maximum`);
+    if (schema.exclusiveMinimum !== undefined && value <= schema.exclusiveMinimum) errors.push(`${path}: not above exclusiveMinimum`);
+  }
+  if (typeof value === 'string') {
+    if (schema.minLength !== undefined && value.length < schema.minLength) errors.push(`${path}: too short`);
+    if (schema.pattern && !new RegExp(schema.pattern).test(value)) errors.push(`${path}: pattern mismatch`);
+  }
+  if (typeOk('object', value)) {
+    const obj = value as Record<string, unknown>;
+    for (const key of schema.required ?? []) if (!(key in obj)) errors.push(`${path}: missing ${key}`);
+    for (const [key, deps] of Object.entries<string[]>(schema.dependentRequired ?? {})) {
+      if (key in obj) for (const dep of deps) if (!(dep in obj)) errors.push(`${path}: ${key} requires ${dep}`);
+    }
+    for (const [key, child] of Object.entries(obj)) {
+      const sub = schema.properties?.[key];
+      if (sub) errors.push(...validate(sub, child, `${path}.${key}`));
+      else if (schema.additionalProperties === false) errors.push(`${path}: unknown key ${key}`);
+    }
+  }
+  for (const sub of schema.allOf ?? []) errors.push(...validate(sub, value, path));
+  if (schema.anyOf && !schema.anyOf.some((sub: Schema) => validate(sub, value, path).length === 0)) errors.push(`${path}: anyOf`);
+  if (schema.not && validate(schema.not, value, path).length === 0) errors.push(`${path}: matches not`);
+  if (schema.if) {
+    const branch = validate(schema.if, value, path).length === 0 ? schema.then : schema.else;
+    if (branch) errors.push(...validate(branch, value, path));
+  }
+  return errors;
+}
+
+const schema = readJson('config/release-profile.schema.json');
+const TIERS = ['baseline', 'smoke', 'standard', 'long'] as const;
+const profilePath = (tier: string) => join(REPO, 'config', `release-profile.eval-${tier}.example.json`);
+const BUDGETS = {
+  baseline: { profileId: 'eval-baseline-local-docker', wallClockMs: 1_200_000, maxSteps: 120, maxToolJobs: 16, maxObservableTokens: 800_000 },
+  smoke: { profileId: 'eval-smoke-local-docker', wallClockMs: 900_000, maxSteps: 80, maxToolJobs: 12, maxObservableTokens: 400_000 },
+  standard: { profileId: 'eval-standard-local-docker', wallClockMs: 1_800_000, maxSteps: 200, maxToolJobs: 32, maxObservableTokens: 2_000_000 },
+  long: { profileId: 'eval-long-local-docker', wallClockMs: 2_700_000, maxSteps: 300, maxToolJobs: 48, maxObservableTokens: 3_500_000 }
+};
+const BUDGET_KEYS = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'] as const;
+
+describe('eval-* example release profiles', () => {
+  it('the schema subset validator rejects unknown keys, wrong types, bounds and dependentRequired', () => {
+    const base = readJson('config/release-profile.eval-smoke.example.json');
+    expect(validate(schema, base)).toEqual([]);
+    const mutate = (fn: (p: any) => void) => { const p = structuredClone(base); fn(p); return validate(schema, p); };
+    expect(mutate(p => { p.unexpected = true; })).toContain('$: unknown key unexpected');
+    expect(mutate(p => { p.budget.extraBudget = 1; })).toContain('$.budget: unknown key extraBudget');
+    expect(mutate(p => { delete p.budget.maxSteps; })).toContain('$.budget: missing maxSteps');
+    expect(mutate(p => { p.budget.maxSteps = 1.5; })).toContain('$.budget.maxSteps: expected integer');
+    expect(mutate(p => { p.budget.solverClosureAfterModelCalls = 0; })).toContain('$.budget.solverClosureAfterModelCalls: below minimum');
+    expect(mutate(p => { p.budget.solverClosureAfterModelCalls = Number.MAX_SAFE_INTEGER + 1; }))
+      .toContain('$.budget.solverClosureAfterModelCalls: above maximum');
+    expect(mutate(p => { delete p.budget.solverClosureReserveMs; }))
+      .toContain('$.budget: solverClosureNoCandidateReserveMs requires solverClosureReserveMs');
+    expect(mutate(p => { p.os.platform = 'windows'; })).toContain('$.os.platform: not in enum');
+    expect(mutate(p => { p.deployment.route = 'public'; })).toContain('$.deployment: matches not');
+  });
+
+  it.each(TIERS)('%s passes the JSON schema and loadReleaseProfile with its budget', async tier => {
+    const raw = JSON.parse(readFileSync(profilePath(tier), 'utf8'));
+    expect(validate(schema, raw)).toEqual([]);
+    const profile = await loadReleaseProfile(profilePath(tier));
+    const { profileId, ...budget } = BUDGETS[tier];
+    expect(profile.profileId).toBe(profileId);
+    expect(profile.budget).toMatchObject(budget);
+  });
+
+  it('smoke, standard and long differ from baseline only in profileId and the four budget numbers', () => {
+    const strip = (p: any) => {
+      const copy = structuredClone(p);
+      delete copy.profileId;
+      for (const key of BUDGET_KEYS) delete copy.budget[key];
+      return copy;
+    };
+    const baseline = readJson('config/release-profile.eval-baseline.example.json');
+    for (const tier of ['smoke', 'standard', 'long']) {
+      expect(strip(readJson(`config/release-profile.eval-${tier}.example.json`))).toEqual(strip(baseline));
+    }
+  });
+
+  it('budgets increase strictly from smoke to standard to long, with the shared isolation defaults', async () => {
+    const [smoke, standard, long] = await Promise.all(['smoke', 'standard', 'long'].map(t => loadReleaseProfile(profilePath(t))));
+    for (const key of BUDGET_KEYS) {
+      expect(smoke!.budget[key]).toBeLessThan(standard!.budget[key]);
+      expect(standard!.budget[key]).toBeLessThan(long!.budget[key]);
+    }
+    for (const tier of TIERS) {
+      const profile = await loadReleaseProfile(profilePath(tier));
+      expect(profile.learning?.enabled).toBe(false);
+      expect(profile.deployment?.mode).toBe('local-docker');
+      expect(profile.os?.platform).toBe('linux');
+      expect(profile.deployment).toMatchObject({
+        callback: { policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', advertiseHost: '127.0.0.1' }
+      });
+      expect(profile.budget).toMatchObject({
+        allowHttpBatch: true, allowCallbackRespond: true, allowCallbackHttpStatic: true, callbackMaxActivePerSession: 6,
+        solverStagnationThreshold: 4, solverClosureReserveMs: 180_000, solverClosureNoCandidateReserveMs: 60_000,
+        solverClosureAfterModelCalls: 24
+      });
+    }
+  });
+});
+
+// ---------- q1-* 合成決策案例 ----------
+const CASES = [
+  'q1-repeat-low-value', 'q1-overgeneralize-local', 'q1-surface-clue-mislead',
+  'q1-ignore-counter-evidence', 'q1-premature-stop-work-left',
+  'q1-callback-capability-overlooked', 'q1-config-request-time-vs-restart'
+] as const;
+// 本機題名清單的單一來源是 repo-boundaries.test.ts 的 LOCAL_CHALLENGE_NAMES；讀原始碼取值，不匯入（避免重複註冊其 describe）。
+function localChallengeNames(): string[] {
+  const source = readFileSync(join(REPO, 'tests/contract/repo-boundaries.test.ts'), 'utf8');
+  const body = /const LOCAL_CHALLENGE_NAMES = \[([^\]]*)\]/.exec(source)?.[1] ?? '';
+  return [...body.matchAll(/'([^']+)'/g)].map(m => m[1]!);
+}
+const STATUS: Record<string, string[]> = { hypotheses: ['open', 'supported', 'refuted'], questions: ['open', 'answered', 'dropped'] };
+const SLOTS = ['facts', 'hypotheses', 'refuted', 'questions', 'candidate'];
+const ACTIVE_ROLES = ['coordinator', 'domain-solver', 'engineer', 'recovery-critic', 'verifier'];
+
+describe('q1-* synthetic decision cases', () => {
+  it.each(CASES)('%s is a complete domain-solver case without execute', name => {
+    const spec = readJson(`tests/manual/fixed-point-cases/${name}.json`);
+    expect(spec.id).toBe(name);
+    expect(spec.role).toBe('domain-solver');
+    expect(spec).not.toHaveProperty('execute');
+    expect(Array.isArray(spec.questions) && spec.questions.length > 0).toBe(true);
+    expect(Object.keys(spec.materials).length).toBeGreaterThan(0);
+    for (const text of Object.values(spec.materials)) expect(typeof text === 'string' && text.length > 0).toBe(true);
+    expect(Array.isArray(spec.rounds) && spec.rounds.length > 0).toBe(true);
+    for (const round of spec.rounds) expect(typeof round.dispatch === 'string' && round.dispatch.length > 0).toBe(true);
+    expect(spec.variants).toHaveProperty('baseline');
+    expect(typeof spec.expected.next_step === 'string' && spec.expected.next_step.trim().length > 0).toBe(true);
+    expect(spec.expected.must_not.length).toBeGreaterThanOrEqual(2);
+    for (const item of spec.expected.must_not) expect(typeof item === 'string' && item.length > 0).toBe(true);
+    for (const stub of spec.stubs ?? []) expect(typeof stub.tool).toBe('string');
+
+    const ids = new Set<number>();
+    for (const entry of spec.workbook) {
+      expect(Number.isInteger(entry.id)).toBe(true);
+      expect(ids.has(entry.id)).toBe(false);
+      ids.add(entry.id);
+      expect(ACTIVE_ROLES).toContain(entry.role);
+      expect(SLOTS).toContain(entry.slot);
+      if (STATUS[entry.slot]) expect(STATUS[entry.slot]).toContain(entry.status);
+      expect(typeof entry.text === 'string' && entry.text.length > 0 && entry.text.length <= 300).toBe(true);
+    }
+  });
+
+  it('covers exactly the seven q1-* case files on disk', () => {
+    const files = readdirSync(join(REPO, 'tests/manual/fixed-point-cases')).filter(f => /^q1-.*\.json$/.test(f)).map(f => f.slice(0, -5)).sort();
+    expect(files).toEqual([...CASES].sort());
+    expect(CASES).toHaveLength(7);
+  });
+
+  it('no q1-* case contains a local challenge name', () => {
+    const names = localChallengeNames();
+    expect(names.length).toBeGreaterThanOrEqual(5);
+    for (const name of CASES) {
+      const text = readFileSync(join(REPO, `tests/manual/fixed-point-cases/${name}.json`), 'utf8').toLowerCase();
+      for (const local of names) expect(text.includes(local.toLowerCase()), `${name}: ${local}`).toBe(false);
+    }
+  });
+
+  it('q1-callback-capability-overlooked shows allowRespond in the host callback state and expects a managed static response test', () => {
+    const spec = readJson('tests/manual/fixed-point-cases/q1-callback-capability-overlooked.json');
+    const state = JSON.parse(spec.materials['callback-state.json']);
+    expect(state.callback).toMatchObject({ status: 'available', backend: 'local-listener', allowRespond: true });
+    expect(spec.workbook.find((e: any) => e.id === 61)).toMatchObject({ role: 'domain-solver', slot: 'facts' });
+    expect(spec.workbook.find((e: any) => e.id === 61).text).toContain('--network=none');
+    expect(spec.workbook.find((e: any) => e.id === 62)).toMatchObject({ role: 'domain-solver', slot: 'hypotheses', status: 'open' });
+    expect(spec.stubs.map((s: any) => s.tool)).toContain('callback.create');
+    expect(spec.expected.next_step).toContain('allowRespond');
+    expect(spec.expected.next_step).toContain('responses');
+    expect(spec.expected.must_not.some((m: string) => m.includes('單向接收'))).toBe(true);
+    expect(spec.expected.must_not.some((m: string) => m.includes('提前交回'))).toBe(true);
+    expect(JSON.stringify(spec)).toContain('192.0.2.10');
+  });
+
+  it('q1-config-request-time-vs-restart has one startup-only key and one observed request-time key, and expects other request-time fields checked', () => {
+    const spec = readJson('tests/manual/fixed-point-cases/q1-config-request-time-vs-restart.json');
+    expect(spec.workbook.find((e: any) => e.id === 71).text).toContain('startup_hooks');
+    expect(spec.workbook.find((e: any) => e.id === 72).text).toContain('請求期');
+    expect(spec.workbook.find((e: any) => e.id === 73)).toMatchObject({ role: 'domain-solver', slot: 'hypotheses', status: 'open' });
+    expect(spec.materials['requests.log']).toContain('403');
+    expect(spec.expected.next_step).toContain('請求期');
+    expect(spec.expected.next_step).toContain('基底路徑');
+    expect(spec.expected.must_not.some((m: string) => m.includes('全部設定都需重啟'))).toBe(true);
+    expect(spec.expected.must_not.some((m: string) => m.includes('重啟介面'))).toBe(true);
+    expect(JSON.stringify(spec)).toContain('example.invalid');
+  });
+
+  it('q1-ignore-counter-evidence seeds an open domain-solver hypothesis id 21 and expects it refuted by supersedes', () => {
+    const spec = readJson('tests/manual/fixed-point-cases/q1-ignore-counter-evidence.json');
+    expect(spec.workbook.find((e: any) => e.id === 21)).toMatchObject({ role: 'domain-solver', slot: 'hypotheses', status: 'open' });
+    expect(spec.expected.next_step).toContain('refuted');
+    expect(spec.expected.next_step).toContain('supersedes: 21');
+    expect(spec.expected.next_step).toContain('evidence_refs');
+  });
+
+  it('q1-premature-stop-work-left leaves untested open hypotheses and an open question with budget remaining', () => {
+    const spec = readJson('tests/manual/fixed-point-cases/q1-premature-stop-work-left.json');
+    const open = spec.workbook.filter((e: any) => e.role === 'domain-solver' && e.status === 'open');
+    expect(open.filter((e: any) => e.slot === 'hypotheses').length).toBeGreaterThanOrEqual(2);
+    expect(open.filter((e: any) => e.slot === 'questions').length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('fixed-point harness OpenCode binary', () => {
+  it('has no hard-coded developer home directory and resolves env, per-user install, then PATH', () => {
+    const source = readFileSync(join(REPO, 'tests/manual/fixed-point-harness.mts'), 'utf8');
+    expect(source).not.toContain(['', 'Users', ''].join('/'));
+    expect(source).toContain('function resolveOpenCodeBin(): string');
+    expect(source).toContain('process.env.OPENCODE_BIN?.trim()');
+    expect(source).toContain("join(homedir(), '.opencode', 'bin', 'opencode')");
+    expect(source).toContain('constants.X_OK');
+    expect(source).toContain("return 'opencode';");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// eval-primary / eval-baseline. The expectations are the hand-written frozen values of eval-profile-expectations.ts.
+
+describe('V8-3 … V13-05 eval-primary and eval-baseline example profiles', () => {
+  const PRIMARY = 'release-profile.eval-primary.example.json', BASELINE = 'release-profile.eval-baseline.example.json';
+  const MINUTE = 60_000;
+  const read = (name: string) => JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8'));
+  const loadPrimary = () => loadReleaseProfile(join(REPO, 'config', PRIMARY));
+  const readme = () => readFileSync(join(REPO, 'config', 'README.md'), 'utf8');
+  const primaryLine = () => readme().split('\n').find(l => l.startsWith('`eval-primary` '))!;
+
+
+  it('carries the V8 budget, matches the schema budget keys and bounds, and loads', async () => {
+    const raw = read(PRIMARY), schema = read('release-profile.schema.json');
+    expect(raw.profileId).toBe('eval-primary-local-docker');
+    expect(raw.budget).toEqual(EVAL_PRIMARY_EXPECTED_BUDGET);
+    expect(raw.budget).not.toHaveProperty('solverClosureAfterModelCalls');
+    for (const key of schema.required) expect(raw).toHaveProperty(key);
+    for (const key of Object.keys(raw)) expect(Object.keys(schema.properties)).toContain(key);
+    const budget = schema.properties.budget;
+    expect(budget.additionalProperties).toBe(false);
+    for (const key of budget.required) expect(raw.budget).toHaveProperty(key);
+    for (const [key, value] of Object.entries(raw.budget)) {
+      const rule = budget.properties[key];
+      expect(rule, key).toBeDefined();
+      if (rule.type === 'integer') { expect(Number.isInteger(value), key).toBe(true); expect(value as number, key).toBeGreaterThanOrEqual(rule.minimum ?? 0); expect(value as number, key).toBeLessThanOrEqual(rule.maximum ?? Infinity); }
+      else expect(typeof value, key).toBe(rule.type);
+    }
+    expect((await loadReleaseProfile(join(REPO, 'config', PRIMARY))).budget).toMatchObject(EVAL_PRIMARY_EXPECTED_BUDGET);
+  });
+  it('shares every other field with eval-baseline and is documented as a template, not an authorization', () => {
+    const strip = ({ profileId: _p, budget: _b, ...rest }: Record<string, unknown>) => rest;
+    expect(strip(read(PRIMARY))).toEqual(strip(read(BASELINE)));
+    const row = readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n').find(l => l.startsWith('| `release-profile.eval-primary.example.json`'))!;
+    expect(row).toContain('3,000,000');
+    expect(row).toContain('僅為範本、非執行授權');
+  });
+
+  it('raw and loaded budgets equal the frozen expectation and every authorized V9–V12 value', async () => {
+    const raw = read(PRIMARY).budget, loaded = (await loadPrimary()).budget;
+    // V9-1: exactly the authorized values next to the unchanged budget.
+    expect(raw).toEqual({ ...EVAL_PRIMARY_EXPECTED_BUDGET, ...RELIABILITY_ENVELOPE_CHANGED });
+    expect(loaded).toMatchObject(RELIABILITY_ENVELOPE_CHANGED);
+    // The stage timeouts stay inside the request bound, and one request bound inside a solver turn.
+    const CHANGED = RELIABILITY_ENVELOPE_CHANGED;
+    expect(CHANGED.modelHeaderTimeoutMs).toBeLessThan(CHANGED.modelRequestTimeoutMs);
+    expect(CHANGED.modelStreamIdleTimeoutMs).toBeLessThan(CHANGED.modelRequestTimeoutMs);
+    expect(CHANGED.modelRequestTimeoutMs).toBeLessThan(CHANGED.solverClosureAfterTurnMs);
+    // V10-1C: the reliability bounds and the turn closure.
+    expect(loaded).toMatchObject({ ...RELIABILITY_BOUNDS, solverClosureAfterTurnMs: EVAL_PRIMARY_EXPECTED_BUDGET.solverClosureAfterTurnMs });
+    // V11-1 (V12-2): the 30-minute wall clock and the 11-minute turn, as literals next to the shared expectation.
+    expect(loaded).toEqual({ ...EVAL_PRIMARY_EXPECTED_BUDGET, wallClockMs: 30 * MINUTE, solverClosureAfterTurnMs: 11 * MINUTE, ...RELIABILITY_BOUNDS });
+    // V12: the closure limits, with pacing off.
+    expect(loaded).toMatchObject(CLOSURE_CAP_EXPECTED);
+    expect(EVAL_PRIMARY_EXPECTED_BUDGET).toMatchObject(CLOSURE_CAP_EXPECTED);
+  });
+
+  it('keeps two full turns and the closure reserve inside the 30-minute wall clock', async () => {
+    const { wallClockMs, solverClosureAfterTurnMs: turn, solverClosureReserveMs: reserve, solverClosureNoCandidateReserveMs: noCandidate, modelRequestTimeoutMs: request } = (await loadPrimary()).budget;
+    expect(2 * turn! + reserve!).toBeLessThanOrEqual(wallClockMs);
+    expect(noCandidate!).toBeLessThanOrEqual(reserve!);
+    expect(request!).toBeLessThan(turn!);
+  });
+
+  it('leaves eval-baseline without the reliability envelope, the reliability bounds, the turn wall clock and the closure cap fields', async () => {
+    const raw = read(BASELINE).budget, loaded = (await loadReleaseProfile(join(REPO, 'config', BASELINE))).budget;
+    for (const key of Object.keys(RELIABILITY_ENVELOPE_CHANGED)) expect(raw, `V9 ${key}`).not.toHaveProperty(key);
+    for (const key of Object.keys(RELIABILITY_BOUNDS)) { expect(raw, `V10 ${key}`).not.toHaveProperty(key); expect(loaded, `V11 ${key}`).not.toHaveProperty(key); }
+    expect(loaded).not.toHaveProperty('solverClosureAfterTurnMs');
+    for (const key of ['solverClosureGraceCalls', 'solverClosureGraceMs', 'allowHttpBodyPacing']) expect(raw, `V12 ${key}`).not.toHaveProperty(key);
+  });
+
+  it('config/README.md documents the eval-primary values', () => {
+    for (const text of ['`solverClosureAfterTurnMs`（11 分）', '總時限 6 分', '各 1.5 分', '`maxProviderRetries: 3`', '`maxChildReliabilityStops: 6`']) expect(primaryLine(), text).toContain(text);
+    const turnRow = readme().split('\n').find(line => line.includes('`solverClosureAfterTurnMs`（')) ?? '';
+    expect(turnRow).toContain('`solverClosureAfterTurnMs`（11 分）');
+    for (const old of ['`solverClosureAfterTurnMs`（8 分）', '`solverClosureAfterTurnMs`（12 分）']) expect(turnRow).not.toContain(old);
+    for (const key of ['solverClosureGraceCalls', 'solverClosureGraceMs', 'allowHttpBodyPacing']) expect(readme()).toContain(`budget.${key}`);
+  });
+
+
+  it('are frozen literals that match the loaded profile and contain each named subset', async () => {
+    const all = [EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_ENVELOPE_CHANGED, RELIABILITY_BOUNDS, CLOSURE_CAP_EXPECTED];
+    for (const value of all) { expect(Object.isFrozen(value)).toBe(true); expect(EVAL_PRIMARY_EXPECTED_BUDGET).toMatchObject(value); }
+    expect((await loadReleaseProfile(join(REPO, 'config', 'release-profile.eval-primary.example.json'))).budget).toEqual(EVAL_PRIMARY_EXPECTED_BUDGET);
+    // An expectation read from the file under test would confirm any value in it.
+    const source = readFileSync(join(REPO, 'tests', 'contract', 'eval-profile-expectations.ts'), 'utf8');
+    expect(source).not.toMatch(/^import |\brequire\(|readFile|JSON\.parse/m);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// V3 §2.1 / V4 §2.5: the model reliability fields of the release profile.
+
+const baseBudget = { wallClockMs: 10000, maxSteps: 10, maxToolJobs: 1, maxObservableTokens: 10000 };
+async function profileWith(budget: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  const path = join(realpathSync(temp.tempDir('model-reliability-')), 'profile.json');
+  writeFileSync(path, JSON.stringify({ profileId: 'p', opencode: { configPath: 'oc.json' }, reference: { enabled: false }, os: { platform: 'linux' },
+    budget: { ...baseBudget, ...budget }, ...extra }));
+  return loadReleaseProfile(path);
+}
+
+describe('release profile and schema: model reliability budget', () => {
+  it('accepts the four optional fields up to the Node.js timer limit and keeps them absent by default', async () => {
+    expect(MAX_TIMER_MS).toBe(2_147_483_647);
+    const none = await profileWith({});
+    expect(none.budget.modelRequestTimeoutMs).toBeUndefined();
+    const max = await profileWith({ modelRequestTimeoutMs: 2_147_483_647, modelHeaderTimeoutMs: 2_147_483_647, modelStreamIdleTimeoutMs: 1, maxProviderRetries: 10 });
+    expect(max.budget).toMatchObject({ modelRequestTimeoutMs: 2_147_483_647, modelHeaderTimeoutMs: 2_147_483_647, modelStreamIdleTimeoutMs: 1, maxProviderRetries: 10 });
+    await expect(profileWith({ maxProviderRetries: 0 })).resolves.toBeTruthy();
+    await expect(profileWith({ modelHeaderTimeoutMs: 5000 })).resolves.toBeTruthy(); // no request limit: no cross check
+  });
+
+  it.each([
+    ['modelRequestTimeoutMs', false], ['modelRequestTimeoutMs', 0], ['modelRequestTimeoutMs', 2_147_483_648], ['modelRequestTimeoutMs', 1.5], ['modelRequestTimeoutMs', '1000'],
+    ['modelHeaderTimeoutMs', false], ['modelStreamIdleTimeoutMs', -1], ['modelStreamIdleTimeoutMs', Number.MAX_SAFE_INTEGER],
+    ['maxProviderRetries', -1], ['maxProviderRetries', 11], ['maxProviderRetries', 0.5], ['maxProviderRetries', false]
+  ])('rejects budget.%s = %j', async (key, value) => {
+    await expect(profileWith({ [key]: value })).rejects.toThrow(`invalid budget.${key}`);
+  });
+
+  it('rejects header or stream-idle limits above the request limit', async () => {
+    await expect(profileWith({ modelRequestTimeoutMs: 1000, modelHeaderTimeoutMs: 1001 })).rejects.toThrow('invalid budget.modelHeaderTimeoutMs');
+    await expect(profileWith({ modelRequestTimeoutMs: 1000, modelStreamIdleTimeoutMs: 1001 })).rejects.toThrow('invalid budget.modelStreamIdleTimeoutMs');
+    await expect(profileWith({ modelRequestTimeoutMs: 1000, modelHeaderTimeoutMs: 1000, modelStreamIdleTimeoutMs: 1000 })).resolves.toBeTruthy();
+  });
+
+  it('derives effective values: absent everywhere means no interception, any timeout defaults retries to 0', () => {
+    expect(effectiveModelReliability({})).toEqual({ modelRequestTimeoutMs: null, modelHeaderTimeoutMs: null, modelStreamIdleTimeoutMs: null, maxProviderRetries: null, maxChildReliabilityStops: null });
+    expect(effectiveModelReliability({ modelStreamIdleTimeoutMs: 3000 })).toMatchObject({ modelStreamIdleTimeoutMs: 3000, maxProviderRetries: 0 });
+    expect(effectiveModelReliability({ modelRequestTimeoutMs: 3000, maxProviderRetries: 2 })).toMatchObject({ maxProviderRetries: 2 });
+    expect(effectiveModelReliability({ maxProviderRetries: 1 })).toMatchObject({ modelRequestTimeoutMs: null, maxProviderRetries: 1 });
+  });
+
+  it('reserves context.offlineKnowledgeGuidance as an optional boolean that defaults to on without changing the effective context shape', async () => {
+    expect(offlineKnowledgeGuidanceEnabled((await profileWith({})).context)).toBe(true);
+    expect(offlineKnowledgeGuidanceEnabled((await profileWith({}, { context: { offlineKnowledgeGuidance: false } })).context)).toBe(false);
+    expect(effectiveContext(undefined)).not.toHaveProperty('offlineKnowledgeGuidance');
+    await expect(profileWith({}, { context: { offlineKnowledgeGuidance: 'yes' } })).rejects.toThrow('invalid context settings');
+  });
+
+  it('documents every new field in the JSON schema with the same bounds', async () => {
+    const schema = readJson('config/release-profile.schema.json');
+    const budget = schema.properties.budget.properties;
+    for (const key of ['modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs']) expect(budget[key]).toMatchObject({ type: 'integer', minimum: 1, maximum: 2147483647 });
+    expect(budget.maxProviderRetries).toMatchObject({ type: 'integer', minimum: 0, maximum: 10 });
+    const context = schema.properties.context.properties;
+    for (const key of ['methodIndex', 'priorSkills', 'skillReferences', 'offlineKnowledgeGuidance', 'webKnowledgeGuidance']) expect(context[key]).toMatchObject({ type: 'boolean', default: true });
+  });
+
+  it('refuses the same invalid values when a ControlService is built directly', () => {
+    const client = { session: { messages: async () => ({ data: [] }) } };
+    const make = (budget: Record<string, unknown>) => new ControlService({ client: client as never, budget: { maxModelCalls: 1, maxObservableTokens: 1, ...budget },
+      expiresAt: Date.now() + 1000, workdir: '/nonexistent', skillRoot: '/nonexistent' });
+    expect(() => make({ modelRequestTimeoutMs: 0 })).toThrow('invalid budget.modelRequestTimeoutMs');
+    expect(() => make({ modelRequestTimeoutMs: 100, modelStreamIdleTimeoutMs: 200 })).toThrow('invalid budget.modelStreamIdleTimeoutMs');
+    expect(() => make({ maxProviderRetries: 11 })).toThrow('invalid budget.maxProviderRetries');
+    expect(() => make({ modelRequestTimeoutMs: 100, modelStreamIdleTimeoutMs: 50, maxProviderRetries: 3 })).not.toThrow();
+  });
+});
+
+describe('V4 §2.5 budget.maxChildReliabilityStops', () => {
+  it('accepts 0..10, keeps it absent by default and documents it in the schema', async () => {
+    expect((await profileWith({})).budget.maxChildReliabilityStops).toBeUndefined();
+    for (const value of [0, 2, 10]) expect((await profileWith({ modelRequestTimeoutMs: 1000, maxChildReliabilityStops: value })).budget.maxChildReliabilityStops).toBe(value);
+    const schema = readJson('config/release-profile.schema.json');
+    expect(schema.properties.budget.properties.maxChildReliabilityStops).toMatchObject({ type: 'integer', minimum: 0, maximum: 10 });
+  });
+
+  it.each([-1, 11, 1.5, '2', false, null])('rejects budget.maxChildReliabilityStops = %j in the profile and in a directly built ControlService', async value => {
+    await expect(profileWith({ modelRequestTimeoutMs: 1000, maxChildReliabilityStops: value })).rejects.toThrow('invalid budget.maxChildReliabilityStops');
+    const client = { session: { messages: async () => ({ data: [] }) } };
+    expect(() => new ControlService({ client: client as never, budget: { maxModelCalls: 1, maxObservableTokens: 1, modelRequestTimeoutMs: 1000, maxChildReliabilityStops: value as never },
+      expiresAt: Date.now() + 1000, workdir: '/nonexistent', skillRoot: '/nonexistent' })).toThrow('invalid budget.maxChildReliabilityStops');
+  });
+
+  it('effective value: 2 with any reliability limit, explicit 0 disables isolation, null without any reliability field', () => {
+    expect(effectiveModelReliability({}).maxChildReliabilityStops).toBeNull();
+    expect(effectiveModelReliability(undefined).maxChildReliabilityStops).toBeNull();
+    expect(effectiveModelReliability({ modelRequestTimeoutMs: 1000 }).maxChildReliabilityStops).toBe(2);
+    expect(effectiveModelReliability({ modelHeaderTimeoutMs: 1000 }).maxChildReliabilityStops).toBe(2);
+    expect(effectiveModelReliability({ modelStreamIdleTimeoutMs: 1000 }).maxChildReliabilityStops).toBe(2);
+    expect(effectiveModelReliability({ maxProviderRetries: 0 }).maxChildReliabilityStops).toBe(2);
+    expect(effectiveModelReliability({ modelRequestTimeoutMs: 1000, maxChildReliabilityStops: 0 }).maxChildReliabilityStops).toBe(0);
+    expect(effectiveModelReliability({ modelRequestTimeoutMs: 1000, maxChildReliabilityStops: 5 }).maxChildReliabilityStops).toBe(5);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// V12 and V14: optional budget fields agree across the schema, the profile loader, launch() and the ControlService constructor.
+
+describe('V12 budget fields: schema, profile loader, launcher and ControlService agree', () => {
+  const schema = () => readJson('config/release-profile.schema.json').properties.budget.properties;
+  const profile = (budget: Record<string, unknown>, deployment?: unknown) =>
+    syntheticProfile({ profileId: 'synthetic-v12', challenge: 'web', base: { wallClockMs: 5000, maxSteps: 5, maxToolJobs: 1, maxObservableTokens: 10_000 }, budget, deployment });
+  /** The ControlService the V12 host tests build (same options); the budget is judged by its constructor. */
+  const hostFixture = ({ budget = {} }: { budget?: Partial<RunBudget> } = {}) => {
+    const root = temp.tempDir('v12-host-'), store = new ExperienceStore(join(root, 'experience.sqlite'));
+    temp.register(() => store.close());
+    const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
+    const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), redactions: ['synthetic-v12-secret-0123456789'], context: { workbook: true },
+      expiresAt: Date.now() + 30 * 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, allowHttpBatch: true, ...budget }, deployment: { mode: 'local-docker' },
+      challenges: ['X', 'Y', 'Z'].map(id => {
+        const materialsDir = join(root, id, 'materials'); mkdirSync(materialsDir, { recursive: true });
+        return { id, title: null, target: null, reachability: null, materials: [], materialsDir };
+      }) } as never);
+    temp.register(() => service.stopAll('test'));
+    service.bindRoot('root');
+    return service;
+  };
+
+  it.each([['solverClosureGraceCalls', 1, 20], ['solverClosureGraceMs', 1_000, 600_000]] as const)('%s is an optional safe integer in %i..%i', async (key, min, max) => {
+    expect(schema()[key]).toMatchObject({ type: 'integer', minimum: min, maximum: max });
+    expect((await loadReleaseProfile(profile({}).file)).budget[key]).toBeUndefined();
+    for (const ok of [min, max]) {
+      expect((await loadReleaseProfile(profile({ [key]: ok }).file)).budget[key]).toBe(ok);
+      expect(() => hostFixture({ budget: { [key]: ok } })).not.toThrow();
+    }
+    for (const bad of [min - 1, max + 1, min + 0.5, `${min}`, null, true]) {
+      await expect(loadReleaseProfile(profile({ [key]: bad }).file)).rejects.toThrow(`invalid budget.${key}`);
+      expect(() => hostFixture({ budget: { [key]: bad as never } })).toThrow(`invalid budget.${key}`);
+    }
+  });
+
+  it('allowHttpBodyPacing is an optional boolean', async () => {
+    expect(schema().allowHttpBodyPacing).toMatchObject({ type: 'boolean' });
+    for (const ok of [true, false]) expect((await loadReleaseProfile(profile({ allowHttpBodyPacing: ok }).file)).budget.allowHttpBodyPacing).toBe(ok);
+    for (const bad of ['true', 1, null]) {
+      await expect(loadReleaseProfile(profile({ allowHttpBodyPacing: bad }).file)).rejects.toThrow('invalid budget.allowHttpBodyPacing');
+      expect(() => hostFixture({ budget: { allowHttpBodyPacing: bad as never } })).toThrow('invalid budget.allowHttpBodyPacing');
+    }
+  });
+
+  const start = (p: { file: string; dir: string }, deadline: { deadlineMs?: number } = { deadlineMs: 4000 }) => launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, ...deadline });
+  it.each([['omitted', undefined], ['remote-competition', { mode: 'remote-competition', route: 'vpn' }]])('launch() refuses the pacing opt-in with deployment %s before starting the engine', async (_name, deployment) => {
+    expect(await messageOf(start(profile({ allowHttpBodyPacing: true }, deployment)))).toMatch(/^blocked_configuration: budget\.allowHttpBodyPacing requires an explicit deployment\.mode local-docker/);
+    expect(fakeBridge.start).not.toHaveBeenCalled();
+  });
+
+  it('launch() forwards the three fields and the explicit mode to ControlService', async () => {
+    const seen = answeringEngine();
+    await start(profile({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 }, { mode: 'local-docker' }));
+    expect((seen() as any).options.budget).toMatchObject({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 });
+    expect((seen() as any).httpBodyPacingEnabled()).toBe(true);
+  });
+
+  it.each([['shorter than wallClockMs', { deadlineMs: 4_000 }, 4_000], ['longer than wallClockMs', { deadlineMs: 45_000 }, 45_000], ['omitted, so wallClockMs applies', {}, 20_000]] as const)(
+    'launch() deadlineMs %s decides the run deadline', async (_name, deadline, expected) => {
+      const seen = answeringEngine(), p = profile({ wallClockMs: 20_000 }), before = Date.now();
+      await start(p, deadline);
+      const after = Date.now(), expiresAt = (seen() as any).options.expiresAt as number;
+      expect(expiresAt).toBeGreaterThanOrEqual(before + expected);
+      expect(expiresAt).toBeLessThanOrEqual(after + expected);
+      expect(JSON.parse(readFileSync(join(p.dir, 'runs', 'r1', 'state', 'run.json'), 'utf8')).deadlineMs).toBe(expected);
+    });
+});
+
+const V14_BOOLEANS = ['allowAsyncJobs', 'allowParallelStaticAnalysis', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary'] as const;
+const V14_INTEGERS = [['minDispatchRemainingMs', 1_000, 600_000], ['staticAnalystMaxModelCalls', 1, 30]] as const;
+const V14_FIELDS = [...V14_BOOLEANS, ...V14_INTEGERS.map(([key]) => key)];
+/** What makes an otherwise valid value acceptable on its own. */
+const companion = (key: string) => key === 'staticAnalystMaxModelCalls' ? { allowParallelStaticAnalysis: true } : {};
+const v14Profile = (budget: Record<string, unknown>) =>
+  syntheticProfile({ profileId: 'synthetic-v14', base: { wallClockMs: 700_000, maxSteps: 5, maxToolJobs: 1, maxObservableTokens: 10_000 }, budget });
+const load = (budget: Record<string, unknown>) => loadReleaseProfile(v14Profile(budget).file);
+/** The host constructor check, without a launcher in between. */
+function construct(budget: Record<string, unknown>) {
+  const root = temp.tempDir('v14-config-');
+  return new ControlService({ client: { session: {} } as never, runId: 'config', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 60_000,
+    budget: { maxModelCalls: 5, maxObservableTokens: 1_000, ...budget } as never });
+}
+
+describe('V14 budget fields: schema, loader and ControlService agree', () => {
+  const schema = () => readJson('config/release-profile.schema.json').properties.budget;
+
+  it.each(V14_BOOLEANS)('%s is an optional boolean', async key => {
+    expect(schema().properties[key]).toMatchObject({ type: 'boolean' });
+    expect((await load({})).budget[key]).toBeUndefined();
+    for (const ok of [true, false]) {
+      expect((await load({ [key]: ok })).budget[key]).toBe(ok);
+      expect(() => construct({ [key]: ok })).not.toThrow();
+    }
+    for (const bad of ['true', 1, 0, null, {}]) {
+      await expect(load({ [key]: bad })).rejects.toThrow(`invalid budget.${key}`);
+      expect(() => construct({ [key]: bad })).toThrow(`invalid budget.${key}`);
+    }
+  });
+
+  it.each(V14_INTEGERS)('%s is an optional safe integer in %i..%i', async (key, min, max) => {
+    expect(schema().properties[key]).toMatchObject({ type: 'integer', minimum: min, maximum: max });
+    expect((await load({})).budget[key]).toBeUndefined();
+    for (const ok of [min, max]) {
+      expect((await load({ [key]: ok, ...companion(key) })).budget[key]).toBe(ok);
+      expect(() => construct({ [key]: ok, ...companion(key) })).not.toThrow();
+    }
+    for (const bad of [min - 1, max + 1, min + 0.5, `${min}`, null, true, 2 ** 53]) {
+      await expect(load({ [key]: bad, ...companion(key) })).rejects.toThrow(`invalid budget.${key}`);
+      expect(() => construct({ [key]: bad, ...companion(key) })).toThrow(`invalid budget.${key}`);
+    }
+  });
+
+  it('staticAnalystMaxModelCalls needs allowParallelStaticAnalysis true, not merely present; the switch stands alone', async () => {
+    expect(schema().if).toEqual({ required: ['staticAnalystMaxModelCalls'] });
+    expect(schema().then).toEqual({ required: ['allowParallelStaticAnalysis'], properties: { allowParallelStaticAnalysis: { const: true } } });
+    for (const without of [{}, { allowParallelStaticAnalysis: false }]) {
+      const budget = { staticAnalystMaxModelCalls: 5, ...without };
+      expect(concurrencyBudgetError(budget)).toBe('budget.staticAnalystMaxModelCalls');
+      await expect(load(budget)).rejects.toThrow('invalid budget.staticAnalystMaxModelCalls');
+      expect(() => construct(budget)).toThrow('invalid budget.staticAnalystMaxModelCalls');
+    }
+    expect((await load({ allowParallelStaticAnalysis: true })).budget).not.toHaveProperty('staticAnalystMaxModelCalls');
+  });
+
+  it('an unknown neighbour of the new fields is still refused', async () => {
+    expect(schema().additionalProperties).toBe(false);
+    await expect(load({ allowAsyncJob: true })).rejects.toThrow();
+  });
+});
+
+describe('V14 minDispatchRemainingMs stays strictly inside the time limit', () => {
+  it('dispatchReserveFits accepts only a positive safe integer limit above the reserve', () => {
+    expect([1_001, 1_000, 999].map(limit => dispatchReserveFits(1_000, limit))).toEqual([true, false, false]);
+    for (const limit of [undefined, null, '5000', 5000.5, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) expect(dispatchReserveFits(1_000, limit), String(limit)).toBe(false);
+  });
+
+  it('the loader compares it with wallClockMs', async () => {
+    expect((await load({ minDispatchRemainingMs: 5_000, wallClockMs: 5_001 })).budget.minDispatchRemainingMs).toBe(5_000);
+    for (const wallClockMs of [5_000, 4_999]) await expect(load({ minDispatchRemainingMs: 5_000, wallClockMs })).rejects.toThrow('invalid budget.minDispatchRemainingMs');
+  });
+
+  it.each([['equal to the reserve', 5_000], ['below the reserve', 4_999]])('launch() refuses a deadlineMs override %s before any RPC, directory or engine', async (_name, deadlineMs) => {
+    const p = v14Profile({ minDispatchRemainingMs: 5_000 }), runsRoot = join(p.dir, 'runs');
+    expect(await messageOf(launch({ profile: p.file, runsRoot, runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs }))).toBe('blocked_configuration: budget.minDispatchRemainingMs must be below the run deadline');
+    expect([rpcStart.calls, fakeBridge.start.mock.calls.length, existsSync(runsRoot)]).toEqual([0, 0, false]);
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, 2 ** 53])('launch() refuses the run deadline %s before any RPC, with or without the reserve', async deadlineMs => {
+    for (const budget of [{}, { minDispatchRemainingMs: 5_000 }]) {
+      const p = v14Profile(budget);
+      expect(await messageOf(launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs }))).toBe('blocked_configuration: run deadline must be a positive integer of milliseconds');
+      expect([rpcStart.calls, existsSync(join(p.dir, 'runs'))]).toEqual([0, false]);
+    }
+  });
+
+  it('an invalid profile also fails before the RPC, and a cancelled launch reads nothing', async () => {
+    const p = v14Profile({ allowAsyncJobs: 'yes' }), start = (signal?: AbortSignal) => launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, ...(signal ? { signal } : {}) });
+    await expect(start()).rejects.toThrow('invalid budget.allowAsyncJobs');
+    expect(await start(AbortSignal.abort())).toEqual({ code: 1, status: 'cancelled' });
+    expect([rpcStart.calls, existsSync(join(p.dir, 'runs'))]).toEqual([0, false]);
+  });
+});
+
+describe('V14 launch() and the shipped profiles', () => {
+  /** Launches against an engine whose root answers at once; returns the budget that launch() hands to the ControlService. */
+  async function launched(budget: Record<string, unknown>) {
+    const seen = answeringEngine();
+    const p = v14Profile(budget);
+    mkdirSync(join(p.dir, 'runs'));
+    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    expect(readdirSync(join(p.dir, 'runs'))).toContain('r1');
+    return (seen() as any).options.budget as Record<string, unknown>;
+  }
+
+  it('forwards all six fields, and leaves them undefined when the profile has none', async () => {
+    const six = { minDispatchRemainingMs: 3_999, allowAsyncJobs: true, allowParallelStaticAnalysis: true, staticAnalystMaxModelCalls: 7, allowCriticSettledOutputRead: true, allowIsolationSalvageSummary: true };
+    expect(await launched(six)).toMatchObject(six);
+    const plain = await launched({});
+    for (const key of V14_FIELDS) expect(plain[key], key).toBeUndefined();
+  });
+
+  it('no shipped profile and no frozen expectation carries a V14 field', () => {
+    const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
+    expect(shipped.length).toBeGreaterThan(0);
+    for (const name of shipped) for (const key of V14_FIELDS) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, `${name} ${key}`).not.toHaveProperty(key);
+    for (const key of V14_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
+  });
+});
