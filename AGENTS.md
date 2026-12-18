@@ -23,3 +23,28 @@
 - 404、登录失败、脚本错误、路线被否定是正常解题反馈，不是工程缺陷。
 - 验证覆盖原始失败点：不削弱检查、不换失败样例、不拼接不同 run 的结果；脱敏重现保留不了原失败字段就写明缺口。fixture／stub 通过只证明工程链路，不证明真实模型行为。usage 不可得记 `unavailable`，不以 0 或估算代替。
 - 外部提交结果未知时不盲目重发。回复或运行中止后先核对已落盘结果与在途副作用，重试时对象、范围与表述不变。
+
+<!-- handoff:learnings:begin -->
+## Session Learnings (auto-updated by handoff)
+
+### Implicit Rules
+- Reply in Chinese, user prefers Traditional
+- Implementer sub-agent must not commit; main session does acceptance
+- product/, AGENTS.md, CLAUDE.md, docs/ off-limits for this dispatch
+- Dispatches 1→2→3 strictly serial because they share control-service.ts
+- Real runs / target contact / real model calls need explicit user authorization with object, env, model/provider, token budget
+- Lint baselines (docs-lint, repo-boundaries) never raised
+- Commit messages end with Co-Authored-By: Claude Opus 5.5 trailer
+
+### Key Decisions
+- Decision: gate on settings.methodIndex && offlineKnowledgeGuidanceEnabled(context) — Reason: brief specifies both; methodIndex off also disables candidates
+- Decision: per-challenge Promise cache in ControlService, failure evicted and folds to undefined — Reason: materialsDir pinned read-only; detection must never fail a projection
+- Decision: field omitted entirely when empty; included in intakeHash (coordinator) and version digest (solver/recon) only when non-empty — Reason: zero shape/version change for existing Web/no-material tests
+- Decision: candidate file names passed through store.clean + redactions at presentation, then re-fit to 1536 B — Reason: cache holds raw names; later-added secrets must still be redacted
+- Decision: new audit op knowledge.signal {tool:'skill',name} recorded after sessionSkillLoads update and {tool:'read',path} after checkReadPath (now returns path relative to skillRoot) — Reason: existing audit lacks skill names/read paths so usedSignals would be empty in real runs; placed after auditSeq update to keep existing seq semantics; flagged as beyond brief
+- Decision: audit summary refs use skill/ref keys, coordinator folds multiple challenge blocks into one summary — Reason: avoid ref-name collisions, whitelist-only no file names
+- Decision: stricter magic rules: GZIP needs 1F8B08, pcapng needs byte-order magic at offset 8, pyc check moved after other magics (pcapng 0A0D0D0A collided), tar checked last; base64 rejects intra-line spaces and needs mixed case plus digit/symbol; statement.md crypto/number-theory only when target===null — Reason: reduce false positives per strict no-mis-trigger rule
+- Decision: 16-material slice includes statement.md — Reason: matches existing intake names slice(0,16)
+- Decision: truncation clamps names to 64 chars, then round-robin pops files from last candidate backward, then reasons, then whole tail candidates — Reason: deterministic interpretation of spec §2.2.2
+
+<!-- handoff:learnings:end -->
