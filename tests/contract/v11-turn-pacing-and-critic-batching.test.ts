@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { agentAllowedActions, readProductConfig } from './helpers/v2-plugin-test-harness.js';
+import { agentAllowedActions, agentPermission, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,7 @@ import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS } from './eval-profile-expectations.js';
 
 // V11 contract tests: release-profile, role-document and OpenCode-config reads, plus one frozen clock driving the host control layer.
-// No model, no container, no target contact. Every assertion is about numbers, wording, permissions and host-computed admission.
+// No model, no container, no target contact. Every assertion is about numbers, permissions and host-computed admission.
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MINUTE = 60_000;
@@ -18,8 +18,8 @@ const TURN_MS = 11 * MINUTE;
 const PRIMARY = 'release-profile.eval-primary.example.json';
 const BASELINE = 'release-profile.eval-baseline.example.json';
 const load = (name: string) => loadReleaseProfile(join(REPO, 'config', name));
-/** Byte ceilings of the role documents V11 edits. Lower them only; the documents are prompt resident. */
-const ROLE_DOC_MAX_BYTES = { 'recovery-critic.md': 7_680 };
+/** Byte ceilings of the role documents V11 edits (V16-2 lowered recovery-critic.md to 3,500 B). Lower them only; the documents are prompt resident. */
+const ROLE_DOC_MAX_BYTES = { 'recovery-critic.md': 3_500 };
 /** Execution tools a read-only reviewer must never gain. */
 const EXECUTION_TOOLS = ['ctf_job_run', 'ctf_http_request', 'ctf_workspace_write', 'ctf_callback_create'];
 
@@ -27,17 +27,9 @@ const cleanups: Array<() => unknown> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.restoreAllMocks(); });
 
 const agentDoc = (role: string) => readFileSync(join(REPO, 'product', 'opencode', 'agents', `${role}.md`), 'utf8');
-/** Body of one `## heading` section: the heading line and every section after it are removed. */
-const section = (doc: string, heading: string) => {
-  const hit = doc.split(/^## /m).slice(1).find(part => part.slice(0, part.indexOf('\n')).trim() === heading);
-  return hit ? hit.slice(hit.indexOf('\n') + 1) : '';
-};
-const linesWith = (text: string, needle: string) => text.split('\n').filter(line => line.includes(needle));
 /** Wording without Markdown code spans, so the checks below do not depend on markup. */
 const plain = (text: string) => text.replaceAll('`', '');
 const toolIds = (text: string) => [...new Set(plain(text).match(/ctf_[a-z_]+/g) ?? [])];
-/** Latin identifiers in guidance text; everything else is expected to be written in the shared working language. */
-const latinIdentifiers = (text: string) => [...new Set(plain(text).match(/[A-Za-z][A-Za-z0-9_.]*/g) ?? [])].sort();
 const allowedTools = (role: string) => new Set(agentAllowedActions(readProductConfig(join(REPO, 'product', 'opencode', 'opencode.json')), role));
 const readmeRow = () => readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n').find(line => line.includes('`solverClosureAfterTurnMs`（')) ?? '';
 
@@ -94,57 +86,53 @@ describe('V11-1: eval-primary turns enter soft closure after 11 minutes (V12-2) 
   });
 });
 
-describe('V11-2: the Recovery Critic reads in one batched turn and delivers in the next', () => {
+// V16-1: the section names (交付／不做／判別實驗優先), the located lines (首回合／首輪讀完題面與關鍵入口後／先盤點同一資料…),
+// their verbatim phrases and the exact Latin-identifier sets of recovery-critic.md and domain-solver.md are no longer locked here.
+// Replacements, none of which depends on a sentence of the role documents:
+// - read-only Critic / no experiments: effective permissions (below) and the host refusal of every execution tool (below);
+// - tools named by the Critic: every `ctf_*` id anywhere in recovery-critic.md is checked against its effective permissions (below);
+// - generic wording / no leak: repo-boundaries (product/** carries no flag pattern or local challenge name, with violating samples);
+// - byte ceiling: recovery-critic.md stays within 3,500 B (below; V16-2 lowered it from 7,680 B).
+// Two-turn batching, early live testing and runtime-consumer inventory are guidance: V16 P2 manual review and V16-4 observation.
+describe('V11-2: the Recovery Critic stays a read-only reviewer', () => {
   const critic = () => agentDoc('recovery-critic');
-  const paceLine = () => linesWith(section(critic(), '交付'), '首回合')[0] ?? '';
+  const config = () => readProductConfig(join(REPO, 'product', 'opencode', 'opencode.json'));
 
-  it('交付 states the two-turn discipline: concurrent reads first, one progress note second, no serial spot checks', () => {
-    for (const phrase of ['首回合將 ctf_progress_read 與最多 2–3 筆關鍵 ctf_artifact_read 並發讀完', '次回合直接以 ctf_progress_note 交付結論', '原則 2 回合內完成複核', '不逐筆串行抽查']) {
-      expect(plain(paceLine())).toContain(phrase);
-    }
-    expect(linesWith(critic(), '逐筆串行')).toHaveLength(1);
+  it('its effective managed tools are exactly the three read/note tools; execution and dispatch stay denied', () => {
+    expect([...allowedTools('recovery-critic')].filter(tool => tool.startsWith('ctf_')).sort()).toEqual(['ctf_artifact_read', 'ctf_progress_note', 'ctf_progress_read']);
+    for (const tool of [...EXECUTION_TOOLS, 'bash', 'edit', 'write', 'subagent', 'task']) expect(agentPermission(config(), 'recovery-critic', tool), tool).not.toBe('allow');
   });
 
-  it('names only tools the Critic may call and leaves its read-only boundary in place', () => {
+  it('every ctf_* tool its document names is one it may call', () => {
     const allowed = allowedTools('recovery-critic');
-    expect(toolIds(paceLine()).length).toBeGreaterThan(0);
-    for (const tool of toolIds(paceLine())) expect(allowed).toContain(tool);
-    for (const tool of EXECUTION_TOOLS) expect(allowed).not.toContain(tool);
-    expect(section(critic(), '不做')).toContain('不做實驗');
+    for (const tool of toolIds(critic())) expect(allowed, tool).toContain(tool);
   });
 
-  it('stays concise: the role document fits its byte ceiling', () => {
+  it('the host refuses every execution tool to a Critic session and still admits its reads', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'v11-critic-'));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const materialsDir = join(root, 'X', 'materials');
+    mkdirSync(materialsDir, { recursive: true });
+    const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
+    const service = new ControlService({ client: client as never, runId: 'A', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * MINUTE,
+      budget: { maxModelCalls: 10, maxObservableTokens: 10_000, maxToolJobs: 4 }, challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir }] });
+    cleanups.push(() => service.stopAll('test'));
+    service.bindRoot('root');
+    service.bindings.set('critic', { sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 20 * MINUTE, state: 'active', boundAt: Date.now() });
+    const before = (tool: string) => service.handle('critic', 'tool.before', { tool, callID: `c-${tool}`, args: {} });
+    for (const tool of ['ctf_progress_read', 'ctf_artifact_read']) await expect(before(tool), tool).resolves.toMatchObject({ allowed: true });
+    for (const tool of [...EXECUTION_TOOLS, 'ctf_http_batch', 'ctf_artifact_publish', 'bash', 'subagent']) await expect(before(tool), tool).rejects.toThrow('tool not permitted');
+  });
+
+  it('stays concise: the role document fits its 3,500-byte ceiling', () => {
+    expect(Buffer.byteLength(critic(), 'utf8')).toBeGreaterThan(0);
     expect(Buffer.byteLength(critic(), 'utf8')).toBeLessThanOrEqual(ROLE_DOC_MAX_BYTES['recovery-critic.md']!);
   });
 });
 
-describe('V11-3: the Domain Solver reaches a live test early and inventories runtime sources generically', () => {
-  const experiments = () => section(agentDoc('domain-solver'), '判別實驗優先');
-  const earlyLine = () => linesWith(experiments(), '首輪讀完題面與關鍵入口後')[0] ?? '';
-  const consumersLine = () => linesWith(experiments(), '先盤點同一資料在啟動期與請求期的實際消費點')[0] ?? '';
-
-  it('判別實驗優先 asks for the first minimal live or isolated test right after the first reading pass', () => {
-    for (const phrase of ['盡早執行第一個最小目標端或隔離容器實測（job.run／http.request）', '不把整輪牆鐘全耗在純靜態閱讀或反組譯']) expect(plain(earlyLine())).toContain(phrase);
-  });
-
-  it('asks for runtime consumers and deterministic read-only alternatives before a restart, cache or timing route, without fixed names', () => {
-    for (const phrase of ['已取得寫入或讀取原語時', '先盤點同一資料在啟動期與請求期的實際消費點', '不依賴猜測的確定性只讀或替代原語', '再決定是否投入重啟、暫存或時序競態路線', '不反覆猜測固定名稱']) {
-      expect(plain(consumersLine())).toContain(phrase);
-    }
-  });
-
-  it('keeps both additions strictly generic: the only Latin identifiers are the named tools', () => {
-    expect(latinIdentifiers(earlyLine())).toEqual(['http.request', 'job.run']);
-    expect(latinIdentifiers(consumersLine())).toEqual([]);
-    expect(latinIdentifiers(paceLineForV11_3())).toEqual(['ctf_artifact_read', 'ctf_progress_note', 'ctf_progress_read']);
-  });
-
-  it('names only tools the Domain Solver may call', () => {
+describe('V11-3: the Domain Solver may run the live tests its guidance asks for', () => {
+  it('job.run and http.request are allowed to the Domain Solver', () => {
     const allowed = allowedTools('domain-solver');
     for (const tool of ['job.run', 'http.request']) expect(allowed).toContain(`ctf_${tool.replaceAll('.', '_')}`);
   });
 });
-
-function paceLineForV11_3() {
-  return linesWith(section(agentDoc('recovery-critic'), '交付'), '首回合')[0] ?? '';
-}

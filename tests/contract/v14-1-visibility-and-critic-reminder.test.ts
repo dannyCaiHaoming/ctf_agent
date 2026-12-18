@@ -3,9 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { ControlService, normalizeNativeToolArgs, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { MAX_WAIT_MS } from '../../apps/launcher/src/job-tools.js';
+import { agentPermission, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 
 // V14.1 contract tests: the V14 switches are visible to the one role that uses each of them, and a Critic that ended without a note
 // is named at the next solver declaration. Synthetic data only; no model, no container, no network.
@@ -315,26 +316,33 @@ describe('V14.1 challenge.assign names a Critic that ended without a note', () =
   });
 });
 
+// V16-1: the Coordinator's `parallel_static_analysis` line and the Solver's `async_jobs` line (their wording, `background=true`
+// and the `wait_ms` range text) are no longer locked here. Host guarantees stay tested: the switches reach only their role in
+// this file (intake / state projections, digests, versions) and `MAX_WAIT_MS` equals the projected `max_wait_ms`; job.run's
+// `wait_ms` schema bounds are in v14-async-jobs-and-tail; native `subagent` always runs in the background (v15-opencode-v2-migration,
+// `normalizeNativeToolArgs` refuses background=false; repeated below). Effective permissions of the named tools are checked below.
+// Dispatch order in the first round and foreground use of a running handle are guidance: V16 P2 manual review and V16-4 observation.
 describe('V14.1 role documents', () => {
   const doc = (role: string) => readFileSync(join(REPO, 'product/opencode/agents', `${role}.md`), 'utf8');
-  const rule = (role: string, needle: string) => {
-    const hits = doc(role).split('\n').filter(line => line.includes(needle));
-    expect(hits, `${role} / ${needle}`).toHaveLength(1);
-    return hits[0]!;
-  };
 
-  it.each([['coordinator', 7_800], [SOLVER, 9_800]])('%s.md stays within %i bytes', (role, max) => {
+  it.each([['coordinator', 4_000], [SOLVER, 4_500]])('%s.md stays within %i bytes (V16-2)', (role, max) => {
+    expect(Buffer.byteLength(doc(role as string), 'utf8')).toBeGreaterThan(0);
     expect(Buffer.byteLength(doc(role as string), 'utf8')).toBeLessThanOrEqual(max as number);
   });
 
-  it('the Coordinator dispatches both roles in the background in the first round, on the projected switch only', () => {
-    const line = rule('coordinator', 'parallel_static_analysis');
-    for (const text of ['`intake.parallel_static_analysis.enabled=true`', '有題目材料', '首輪', '`background=true`', '`domain-solver`', '`static-analyst`', '不以同步阻塞串行', '只是線索', '由 Solver 查證', '未啟用或被拒不重試']) expect(line).toContain(text);
+  it('only the Coordinator may dispatch, and its native subagent dispatch always runs in the background', () => {
+    const config = readProductConfig();
+    expect(agentPermission(config, 'coordinator', 'subagent')).toBe('allow');
+    for (const role of [SOLVER, CRITIC, ANALYST]) expect(agentPermission(config, role, 'subagent'), role).not.toBe('allow');
+    expect(normalizeNativeToolArgs('subagent', { agent: ANALYST, background: true })).toMatchObject({ subagent_type: ANALYST, background: true });
+    expect(() => normalizeNativeToolArgs('subagent', { agent: ANALYST, background: false })).toThrow(/subagent always runs in the background/);
   });
 
-  it('the Solver takes a running handle on the projected switch only, with the host bound', () => {
-    const line = rule(SOLVER, 'async_jobs');
-    expect(line.startsWith('- `job.run`')).toBe(true);
-    for (const text of ['`state.async_jobs.enabled=true`', `\`wait_ms\`（\`0–${MAX_WAIT_MS}\`）`, '`job.read`', '`job.cancel`', '目標請求只走 HTTP 工具', '前景繼續']) expect(line).toContain(text);
+  it('the running-handle tools are the Solver\'s own: allowed to it, not to the Coordinator', () => {
+    const config = readProductConfig();
+    for (const tool of ['ctf_job_run', 'ctf_job_read', 'ctf_job_cancel']) {
+      expect(agentPermission(config, SOLVER, tool), tool).toBe('allow');
+      expect(agentPermission(config, 'coordinator', tool), tool).not.toBe('allow');
+    }
   });
 });

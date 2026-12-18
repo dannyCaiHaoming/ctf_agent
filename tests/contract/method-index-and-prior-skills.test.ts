@@ -35,6 +35,10 @@ const NON_WEB_SKILLS = [
   { name: 'crypto-mathematics-analysis', category: 'crypto', refs: CRYPTO_REFS }
 ] as const;
 const NON_WEB_REFS_TOTAL_MAX_BYTES = REVERSE_REFS_TOTAL_MAX_BYTES;
+/** V16-3 triage-router cap for every product SKILL.md (UTF-8 bytes, frontmatter included). */
+const SKILL_ENTRY_MAX_BYTES = 2500;
+/** V16-3 shared cap for every product reference file; stricter group caps still apply. */
+const REFERENCE_MAX_BYTES = 10240;
 const EXPECTED_SKILLS = [
   'crypto-mathematics-analysis',
   'misc-forensics-analysis',
@@ -481,6 +485,31 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       expect(text.split(/\r?\n/).length).toBeLessThanOrEqual(120);
       expect(text).toContain('read');
     }
+
+    // V16-3: every SKILL.md is a triage router of at most 2,500 UTF-8 bytes (frontmatter and newlines included),
+    // keeps name/description frontmatter, and every slimmed router still tells the agent to `read` its references.
+    for (const skill of skillDirs) {
+      const text = readFileSync(join(skillsDir, skill, 'SKILL.md'), 'utf8');
+      const bytes = Buffer.byteLength(text, 'utf8');
+      expect(bytes, skill).toBeGreaterThan(0);
+      expect(bytes, skill).toBeLessThanOrEqual(SKILL_ENTRY_MAX_BYTES);
+      expect(text, skill).toMatch(new RegExp(`^---\\nname: ${skill}\\n(?:category: [a-z]+\\n)?description: \\S[^\\n]*\\n---\\n`));
+      if (skill !== 'python-runtime-diagnosis') expect(text, skill).toContain('read');
+    }
+
+    // V16-3: shared cap for every existing reference file; stricter per-group caps below still apply.
+    for (const skill of skillDirs) {
+      const refsDir = join(skillsDir, skill, 'references');
+      for (const file of readdirSync(refsDir).filter(n => n.endsWith('.md'))) {
+        const content = readFileSync(join(refsDir, file), 'utf8');
+        const bytes = Buffer.byteLength(content, 'utf8');
+        expect(bytes, `${skill}/${file}`).toBeGreaterThan(0);
+        expect(bytes, `${skill}/${file}`).toBeLessThanOrEqual(REFERENCE_MAX_BYTES);
+        expect(content, `${skill}/${file}`).toMatch(/^---\ndescription: \S[^\n]*\n---\n# \S/);
+      }
+    }
+    const allRefCount = skillDirs.reduce((n, skill) => n + readdirSync(join(skillsDir, skill, 'references')).filter(f => f.endsWith('.md')).length, 0);
+    expect(allRefCount).toBe(26);
 
     const clueMap = readFileSync(join(skillsDir, 'recon-investigation', 'references', 'clue-map.md'), 'utf8');
     expect(Buffer.byteLength(clueMap, 'utf8')).toBeLessThanOrEqual(5120);

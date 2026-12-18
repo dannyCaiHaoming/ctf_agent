@@ -1,6 +1,6 @@
 # 文档索引
 
-通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-12-17。
+通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-12-18。
 
 ## 如何按需阅读
 
@@ -63,6 +63,7 @@
 | 离线核对评测运行的时间占比、执行归属、拒绝归因、终止分类，或对齐工具描述与配置期望契约 | [V13：评估诊断与契约校正设计](specs/2026-12-16-design-v13-eval-diagnostics-and-contracts.md) | V13-01～V13-06 已完成并通过无模型验收（2026-12-17）：`post-fix-verify.py check --diagnostics` 提供 timing／lifecycle／tools／termination 与 quality 诊断（默认关闭、原报表不变），补 `http.batch` 描述与配置期望 fixture、`required_checks`、停止警告边界测试，并完成 V9–V12 回溯规格、旧测试映射与 V11-3 通用化重整；经 Codex GPT 6.3 Astra High 审计 M1–M6 吸收、Claude Opus 5.5 High 实作与验收、主控独立验证；真实模型行为收益尚未实测。 |
 | 离线量测模型／工具并发，修改停止产物归属、停滞判定、派发时间下限或拒绝分类，启用异步 job、只读并行角色 `static-analyst`、Critic 读取已结算输出，或核对工具契约矩阵与角色档字节上限 | [V14：并发地基、状态契约与受控 Agent 内并发设计](specs/2026-12-17-design-v14-concurrency-foundation-and-intra-agent-parallelism.md) | V14-1A～1C、V14-2A～2C 已实现（2026-12-17）；六个 `budget.*` 开关全部默认关闭；已通过无模型确定性测试，真实模型行为收益尚未实测。 |
 | 迁移 OpenCode Runtime 至 v2.5.1、核对 v1→v2 配置翻译、插件接口与 L2 引擎行为 | [OpenCode v2.5.1 Runtime 迁移 V15](specs/2026-12-17-design-v15-opencode-v2-5-1-migration.md) | 已实现并通过 L1 无模型确定性验收（120 档／2,136 项）与 L2 真实 OpenCode v2.5.1 无模型探针（12/12，含 `httpStatusCode===503` 与 4 项 SF-06 引擎行为）；真实模型解题行为尚未实测。 |
+| 松绑角色 Prompt 文案锁、精简共用规则与角色提示词、将胖 `SKILL.md` 收敛为分诊路由表 | [V16：上下文瘦身、文案锁松绑与测试治理设计](specs/2026-12-18-design-v16-context-slimming-and-test-governance.md) | V16-1～V16-3 已离线实作并通过无模型验收（2026-12-18，120 档／2,131 项；四档提示词 14,198 B、八份 Skill 入口 18,194 B）；§2 的 L3 对照基线与 V16-4 未执行（用户选择先离线实作），真实模型行为收益尚未实测；量测与实码依据见 [宿主控制、测试锁与上下文预算分析](analysis/2026-12-18-host-control-test-locks-and-context-budget-analysis.md)。 |
 | 精简产品角色清单、将 Intake／同题互斥／提交快照上移宿主或瘦身角色提示词 | [角色压缩与确定性宿主流程](specs/2026-12-04-design-v1-role-compression-and-deterministic-flows.md) | 已落地／待真实 run 验证（2026-12-04）：保留 1 主角色（`coordinator`）＋4 活跃子角色（`domain-solver`/`engineer`/`verifier`/`recovery-critic`）（`engineer` 其后由 V4 停用，现行为 1 主角色＋3 子角色），在 `opencode.json` 与 `ControlService`（`disabledRoles`）双层停用 `intake`/`recon`/`reference`/`strategy`（保留 9 角色 `ROLES` 历史兼容）；落地 Coordinator 专属去敏 `intake` 投影与 `submission_snapshot`、同题单一活跃 Solver 互斥、`recon.note` 纯 `file` `tested` 前提非阻断提醒，并将 `product/` 提示词由 52,279 bytes 压至 24,189 bytes（`coordinator.md` 15,211→4,981 bytes）；通过 `typecheck`、`build` 与全套 64 档／1,055 项确定性测试；真实模型遵循与 token／解出率收益待授权 run。 |
 | 修改同步任务交付身份、续接参数继承 | [任务参数继承与同步交付身份](specs/2026-10-25-design-v1-sync-resume-provenance.md) | 同步交付已实现并合入（merge `c120e143`），无模型验证通过；Q5 promotion 按可达性判定记录为限制、未实现。 |
 | 排查 finish=length、空正文或结果分类 | [生成到上限后的空正文与结果恢复](specs/2026-10-26-design-v1-c-empty-result-recovery.md) | 普通完成入口的多轮分类修复已合入；转后台、错误与不支持链的边界保留；实际额度接线与生成改善待验证。 |

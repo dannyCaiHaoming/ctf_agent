@@ -862,65 +862,17 @@ describe('required_checks bounds: plugin schema and host validator', () => {
   });
 });
 
-describe('V12-4 role documents: generic workflow rules', () => {
+// V16-1: the six V12-4 rule lines of domain-solver.md, recovery-critic.md and coordinator.md (their section/needle location,
+// verbatim phrases and exact Latin-identifier sets) are no longer locked here. Their executable limits stay tested in this file
+// against the host: body_pacing bounds and admission (V12-1), the post-closure grace cap (V12-2), the time-reserve and
+// re-review warning at the exact millisecond (V12-3) and the required_checks bounds. Generic wording without leaks is checked
+// by repo-boundaries. Hypothesis-family closure, micro-round redirects and re-review choices are guidance:
+// V16 P2 manual review and V16-4 observation.
+describe('V12-4 role documents', () => {
   const agentDoc = (role: string) => readFileSync(join(REPO, 'product', 'opencode', 'agents', `${role}.md`), 'utf8');
-  /** The one line of a `## heading` section that contains `needle`; fails when the rule is missing, duplicated or in another section. */
-  const rule = (role: string, heading: string, needle: string) => {
-    const part = agentDoc(role).split(/^## /m).slice(1).find(p => p.slice(0, p.indexOf('\n')).trim() === heading) ?? '';
-    const hits = part.split('\n').filter(line => line.includes(needle));
-    expect(hits, `${role} / ${heading} / ${needle}`).toHaveLength(1);
-    return hits[0]!;
-  };
-  const expectPhrases = (line: string, phrases: string[]) => { for (const phrase of phrases) expect(line).toContain(phrase); };
-  const latinIdentifiers = (text: string) => [...new Set(text.match(/[A-Za-z][A-Za-z0-9_.]*/g) ?? [])].sort();
 
-  const pacing = () => rule('domain-solver', '判別實驗優先', '`http_body_pacing`');
-  const family = () => rule('domain-solver', '判別實驗優先', '欲關閉整個假說家族前');
-  const grace = () => rule('domain-solver', '交回', '收束寬限上限');
-  const gapCheck = () => rule('recovery-critic', '判斷方法', '`httpBounds`');
-  const checks = () => rule('recovery-critic', '交付', '用 `required_checks` 寫最多 3 條');
-  const rereview = () => rule('coordinator', '停止前', '複核後新條目');
-
-  it('recovery-critic.md stays within its 7,680-byte ceiling', () => {
-    expect(Buffer.byteLength(agentDoc('recovery-critic'), 'utf8')).toBeLessThanOrEqual(7_680);
-  });
-
-  it('domain-solver: body_pacing preconditions match the host bounds, and body_path carries exact bytes', () => {
-    expectPhrases(pacing(), ['`http.request`', '`body_pacing: { chunk_bytes, interval_ms }`', '`follow_redirects=false`', '`timeout_ms` 嚴格大於 `(chunks-1)*interval_ms`',
-      `\`<=${MAX_TIMEOUT_MS}\``, `段數 2–${MAX_BODY_PACING_CHUNKS}`, `總間隔 \`<=${MAX_BODY_PACING_DURATION_MS}\``, '精確位元組', '`body_path`', '隱含包裝']);
-  });
-
-  it('domain-solver: one local negative does not close a hypothesis family, and an unused callback channel is untested', () => {
-    expectPhrases(family(), ['本地單一變體', '未測結構或非邊界變體', '依賴帶外觀測且 `callback` 可用', '是否已建立並使用 callback 通道', '記為未測']);
-  });
-
-  it('domain-solver: the post-closure grace cap sits on the closure rule, next to the 1–2 turn hand-back', () => {
-    expect(grace().startsWith('- `closure.state`')).toBe(true);
-    expectPhrases(grace(), ['`solver closure`', '1–2 回合內完成交回', '有限追加呼叫數／時間', '超限由宿主終止會話並喚醒 Coordinator']);
-  });
-
-  it('recovery-critic: each required check is bounded and names the hypotheses it separates', () => {
-    expectPhrases(checks(), ['具體可驗證的必查動作', '每條 `<= 160` 字元', '區分哪些競爭假說與各自預期結果', '不以單一窄變體的失敗關閉同族假說', '前次 `required_checks` 未關閉時不建議停止']);
-  });
-
-  it('recovery-critic: host facts are checked before a stop or a gap is endorsed, with a micro-round near the reserve', () => {
-    expectPhrases(gapCheck(), ['`stop_and_report`', '`environment`／`harness_contract` 缺口前', '`ctf_progress_read`', '`prefetchedMounts`', '`callbackUsage`', '`timeReserve`',
-      '`active=false` 且 `remaining_before_reserve_min <= 5`', '1–2 請求的精簡微輪 `required_checks`']);
-  });
-
-  it('coordinator: no skip_review_reason while a re-review still fits, and a micro-round redirect gets a new Solver session', () => {
-    expectPhrases(rereview(), ['未審否定', '`remaining_before_reserve_min >= 3`', '不以 `skip_review_reason` 跳過 `recovery-critic` 再審', '`capabilityGap` 或 `stop_and_report` 之前',
-      '`time_reserve.active=false`', '精簡微輪 `redirect`', '新建 Solver 會話執行', '不提早停止']);
-  });
-
-  it('the new rules stay generic: their only Latin identifiers are host tools, fields, roles and routes', () => {
-    expect(latinIdentifiers(pacing())).toEqual(['body_pacing', 'body_path', 'chunk_bytes', 'chunks', 'false', 'follow_redirects', 'http.request', 'http_body_pacing', 'interval_ms', 'timeout_ms']);
-    expect(latinIdentifiers(family())).toEqual(['callback']);
-    expect(latinIdentifiers(grace())).toEqual(['Coordinator', 'artifact.publish', 'closure', 'closure.reason', 'closure.state', 'run', 'solver']);
-    expect(latinIdentifiers(checks())).toEqual(['redirect', 'required_checks']);
-    expect(latinIdentifiers(gapCheck())).toEqual(['active', 'callbackUsage', 'ctf_progress_read', 'environment', 'false', 'harness_contract', 'httpBounds', 'prefetchedMounts',
-      'remaining_before_reserve_min', 'required_checks', 'stop_and_report', 'timeReserve']);
-    expect(latinIdentifiers(rereview())).toEqual(['Critic', 'Solver', 'capabilityGap', 'critic', 'false', 'recovery', 'redirect', 'remaining_before_reserve_min', 'skip_review_reason',
-      'stop_and_report', 'time_reserve.active']);
+  it('recovery-critic.md stays within its 3,500-byte ceiling (V16-2)', () => {
+    expect(Buffer.byteLength(agentDoc('recovery-critic'), 'utf8')).toBeGreaterThan(0);
+    expect(Buffer.byteLength(agentDoc('recovery-critic'), 'utf8')).toBeLessThanOrEqual(3_500);
   });
 });

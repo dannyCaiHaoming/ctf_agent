@@ -6,7 +6,7 @@ import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfil
 import {
   ENGINE_RETRY_GRACE_MIN_IDLE_MS, ENGINE_RETRY_GRACE_MS, ModelReliabilityTracker, NON_STREAM_PART_TYPES, parseModelEvent, TOOL_CALL_DELTA, type ModelReliabilityConfig
 } from '../../apps/launcher/src/model-reliability.js';
-import { createPluginHarness, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { agentPermission, createPluginHarness, readProductConfig, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS } from './eval-profile-expectations.js';
 
 // V10 contract tests: synthetic events and explicit clocks only; no model, no container, no network.
@@ -250,9 +250,13 @@ describe('V10-1C eval-primary bounds and V10-2 closure hand-back', () => {
     for (const text of ['總時限 6 分', '各 1.5 分', '`maxProviderRetries: 3`', '`maxChildReliabilityStops: 6`']) expect(line).toContain(text);
   });
 
-  it('tells the solver to batch closure writes and hand back within one or two turns', () => {
-    const handBack = readFileSync(join(REPO, 'product', 'opencode', 'agents', 'domain-solver.md'), 'utf8').split('## 交回')[1]!;
-    const line = handBack.split('\n').find(l => l.startsWith('- `closure.state`'))!;
-    for (const text of ['合併並發', '`artifact.publish`', '工作簿', '1–2 回合內完成交回', '`closure.reason`']) expect(line).toContain(text);
+  // V16-1: the `## 交回` section, the `- \`closure.state\`` line start and the batching phrases of domain-solver.md are no longer
+  // locked here. Host guarantees stay tested elsewhere: closure keeps the hand-back tools and refuses exploration
+  // (solver-stagnation-closure), and the post-closure grace cap stops the session and wakes the Coordinator (v12 V12-2).
+  // The tools a hand-back needs are checked below by effective permission. Batching into 1–2 turns is guidance:
+  // V16 P2 manual review and V16-4 observation.
+  it('the solver may call the hand-back tools it needs in closure: publish and workbook write', () => {
+    const config = readProductConfig();
+    for (const tool of ['ctf_artifact_publish', 'ctf_recon_note']) expect(agentPermission(config, 'domain-solver', tool), tool).toBe('allow');
   });
 });

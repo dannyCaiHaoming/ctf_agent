@@ -14,7 +14,7 @@ import {
   buildWebKnowledgeBlock, detectWebMaterialReasons, detectWebMaterialSignals, detectWebNameReasons, fitCriticWebKnowledgeBlock,
   WEB_KNOWLEDGE_CANDIDATES_MAX_BYTES, WEB_REASON_CODES, WEB_REASON_REFS
 } from '../../apps/launcher/src/web-knowledge-guidance.js';
-import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { agentDisabled, agentPermission, createPluginHarness, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 import { EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
 
 // V9 contract tests: synthetic data only; no model, no container, loopback HTTP only.
@@ -24,7 +24,6 @@ const cleanups: Array<() => unknown> = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); vi.restoreAllMocks(); });
 const tempDir = () => { const dir = mkdtempSync(join(tmpdir(), 'v9-')); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v), 'utf8');
-const agentDoc = (name: string) => readFileSync(join(REPO, 'product', 'opencode', 'agents', `${name}.md`), 'utf8');
 
 function fixture({ workbook = true, store = true, ids = ['X', 'Y'] as readonly string[], target = null as string | null, budget = {} as Record<string, unknown> } = {}) {
   const root = tempDir();
@@ -206,9 +205,15 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
     }
   });
 
-  it('the Coordinator rule: such a Critic is not a completed review and is dispatched once more', () => {
-    const rule = agentDoc('coordinator').split('\n').find(l => l.includes('critic_notes_written=0'))!;
-    for (const text of ['`recovery-critic`', '`child_model_*`', '不算完成複核', '重派 `recovery-critic` 一次']) expect(rule).toContain(text);
+  // V16-1: the fixed wording of the Coordinator's zero-note re-dispatch line is no longer locked here. What the host guarantees
+  // stays tested above (the fact `critic_notes_written=0` reaches the Coordinator; a fresh Critic can be dispatched after an
+  // isolation) and in v14-1 (`challenge.assign` names the zero-note Critic). The permission that the re-dispatch needs is checked
+  // below. Whether the model re-dispatches once is guidance: V16 P2 manual review and V16-4 observation.
+  it('the Coordinator alone may dispatch a new recovery-critic, which is an enabled role', () => {
+    const config = readProductConfig();
+    expect(agentPermission(config, 'coordinator', 'subagent')).toBe('allow');
+    for (const role of ['recovery-critic', 'domain-solver', 'static-analyst']) expect(agentPermission(config, role, 'subagent'), role).not.toBe('allow');
+    expect(agentDisabled(config, 'recovery-critic')).toBe(false);
   });
 });
 
@@ -283,9 +288,20 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
     expect(await messageOf(none.call('critic', 'artifact.read', { ref: 'same-run' }))).toBe(GENERIC);
   });
 
-  it('the Critic prompt says which refs are readable and to request publishing instead of retrying', () => {
-    const rule = agentDoc('recovery-critic').split('\n').find(l => l.includes('`nextCursor`'))!;
-    for (const text of ['只接受已發布的 `artifact` ref', '未發布的 `http`／`job` 資源 UUID', '`redirect` 請求先發布', '不重試']) expect(rule).toContain(text);
+  // V16-1: the fixed wording of the Critic's `nextCursor` line is no longer locked here. The refusal itself and its hint (which
+  // tells the Critic to have the resource published) are host text and stay tested above; the V14 opt-in read of settled output
+  // (`allowCriticSettledOutputRead`) is covered by v14-critic-settled-read-and-salvage. Below: the Critic can read but cannot
+  // publish, so publishing has to be requested. Not retrying is guidance: V16 P2 manual review and V16-4 observation.
+  it('the Critic may read artifacts but neither publish nor run anything: by effective permission and at the host', async () => {
+    const config = readProductConfig();
+    expect(agentPermission(config, 'recovery-critic', 'ctf_artifact_read')).toBe('allow');
+    for (const tool of ['ctf_artifact_publish', 'ctf_package_publish', 'ctf_job_run', 'ctf_http_request']) expect(agentPermission(config, 'recovery-critic', tool), tool).not.toBe('allow');
+    const f = fixture({ ids: ['X'] });
+    expect((f.service as any).options.budget).not.toHaveProperty('allowCriticSettledOutputRead');
+    await f.critic();
+    await expect(f.service.handle('critic', 'tool.before', { tool: 'ctf_artifact_read', callID: 'b-read', args: {} })).resolves.toMatchObject({ allowed: true });
+    for (const tool of ['ctf_artifact_publish', 'ctf_job_run'])
+      await expect(f.service.handle('critic', 'tool.before', { tool, callID: `b-${tool}`, args: {} }), tool).rejects.toThrow('tool not permitted');
   });
 });
 

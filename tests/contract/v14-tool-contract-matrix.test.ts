@@ -212,10 +212,31 @@ describe('V14-1C tool contract matrix: what the host accepts', { timeout: 30_000
   });
 });
 
+// V16-2 (spec 2026-12-18 §4.1): UTF-8 byte ceilings of the shared rules and role files, frontmatter and newlines included.
+// verifier.md and static-analyst.md are unchanged by V16-2; their ceilings pin the current files.
 describe('V14-1C role files', () => {
-  it.each([['recovery-critic', 6_800], ['domain-solver', 9_800], ['coordinator', 7_800], ['static-analyst', 2_500]])('%s.md is at most %i bytes', (role, max) => {
-    const text = readFileSync(join(REPO, 'product/opencode/agents', `${role}.md`));
-    expect(text.length).toBeGreaterThan(0);
-    expect(text.length).toBeLessThanOrEqual(max as number);
+  const ROLE_FILE_MAX_BYTES: Record<string, number> = {
+    'product/AGENTS.md': 3_000,
+    'product/opencode/agents/domain-solver.md': 4_500,
+    'product/opencode/agents/coordinator.md': 4_000,
+    'product/opencode/agents/recovery-critic.md': 3_500,
+    'product/opencode/agents/verifier.md': 3_039,
+    'product/opencode/agents/static-analyst.md': 2_000
+  };
+  const bytes = (path: string) => Buffer.byteLength(readFileSync(join(REPO, path), 'utf8'), 'utf8');
+  const SLIMMED = ['product/AGENTS.md', 'product/opencode/agents/domain-solver.md', 'product/opencode/agents/coordinator.md', 'product/opencode/agents/recovery-critic.md'];
+  const sum = (paths: string[]) => paths.reduce((total, path) => total + bytes(path), 0);
+
+  it.each(Object.entries(ROLE_FILE_MAX_BYTES))('%s is more than 0 and at most %i bytes', (path, max) => {
+    expect(bytes(path)).toBeGreaterThan(0);
+    expect(bytes(path)).toBeLessThanOrEqual(max);
+  });
+
+  it('the shared rules and the three slimmed roles total at most 15,000 bytes', () => {
+    expect(sum(SLIMMED)).toBeLessThanOrEqual(15_000);
+  });
+
+  it('with the unchanged Verifier, the shared rules and default roles total at most 18,039 bytes', () => {
+    expect(sum([...SLIMMED, 'product/opencode/agents/verifier.md'])).toBeLessThanOrEqual(18_039);
   });
 });

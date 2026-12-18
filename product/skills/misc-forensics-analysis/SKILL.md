@@ -6,30 +6,26 @@ description: 題目材料是未知或錯標類型的檔案、多層編碼文本�
 
 # 雜項資料與離線取證分析方法
 
-Version: 1
+Version: 2
 
-適用情況：`materials/` 中出現副檔名與內容不符的檔案、Hex／Base64／URL／Unicode 等多層編碼文本、ZIP／GZIP／TAR／7z 歸檔（含巢狀或損壞）、PNG／JPEG／GIF 圖片及其中繼資料、本地日誌或標準 libpcap 封包擷取檔，需要確認真實類型、逐層還原內容、列出歸檔成員或整理事件時間線。只需與遠端服務互動的 Web 題不適用；ELF／PE／`.class`／`.pyc`／APK／韌體映像等編譯產物與封裝映像改用 `reverse-binary-analysis`，本 Skill 不重複其格式判讀。
+適用：上方描述所列材料。不適用：只需與遠端服務互動的 Web 題；ELF／PE／`.class`／`.pyc`／APK／韌體映像改用 `reverse-binary-analysis`；需要金鑰或密碼學計算改用 `crypto-mathematics-analysis`。
 
-**必讀步驟**：本檔僅為症狀路由表與共用守則，不含各格式的判讀細節、安全上限與工具限制。命中下表對應特徵後，**必須立即呼叫原生 `read` 讀取 `<skill_files>` 中對應的 `<file>` 絕對路徑**（或 `<Base directory>/references/<檔名>.md`），不要只停在本檔。
+**必讀**：本檔只是路由表與共用守則，判讀細節、安全上限與工具限制都在參考檔。命中後**立即用原生 `read` 讀 `<skill_files>` 中對應 `<file>` 的絕對路徑**（或 `<Base directory>/references/<檔名>.md`）。
 
-## 1. 症狀與檔案特徵 → 參考檔
+| 檔案特徵或需求 | 參考檔 |
+| --- | --- |
+| 副檔名與內容不符、魔術字節未知、Hex／Base64／URL／Unicode 多層編碼、Hash | [file-format-and-encoding](references/file-format-and-encoding.md) |
+| ZIP／GZIP／TAR／7z 歸檔，或 PNG／JPEG／GIF 結構與中繼資料 | [archive-and-metadata-analysis](references/archive-and-metadata-analysis.md) |
+| 本地日誌、時間線，或 libpcap 封包擷取檔 | [offline-log-and-pcap-analysis](references/offline-log-and-pcap-analysis.md) |
 
-| 觀察到的檔案特徵或需求 | 先查維度 | 最小判別觀察 | 參考檔 |
-| --- | --- | --- | --- |
-| 副檔名與 `file` 結論不符、魔術字節未知，或文本只含 `0-9a-f`、`A-Za-z0-9+/=`、`%XX`、`\uXXXX` 等字元集 | 真實類型、字元集與長度特徵、編碼層數、是否其實是壓縮／加密／Hash | `file` 與 `xxd` 前 32 位元組；每解一層記錄字元集、長度與 SHA-256 | [file-format-and-encoding](references/file-format-and-encoding.md) |
-| `PK\x03\x04`、`1F 8B`、`ustar`、`7z\xBC\xAF`，或 PNG／JPEG／GIF 圖片需要讀尺寸、EXIF 與註解欄位 | 成員清單、巢狀層數、損壞位置、安全解壓上限；圖片區塊結構與中繼資料 | 先列成員與大小、檢查路徑與連結類型，再在上限內解壓；圖片先跑結構檢查再讀欄位 | [archive-and-metadata-analysis](references/archive-and-metadata-analysis.md) |
-| 本地日誌、帶時間戳的紀錄檔，或 `D4 C3 B2 A1`／`A1 B2 C3 D4` 開頭的封包擷取檔 | 時間格式與時區、事件排序、檔案時間與 Hash 一致性；封包層級與協定分佈 | 以腳本解析並排序事件；封包以 Python `struct` 讀檔頭與記錄頭後統計 | [offline-log-and-pcap-analysis](references/offline-log-and-pcap-analysis.md) |
+命中多列時先按最外層讀，取出內層後重新識別類型再回到對應列。
 
-一個材料常同時命中多列（例如歸檔內含編碼日誌、圖片中繼資料含 Base64 字串）：先按最外層讀對應列，取出內層後重新識別類型並回到對應列；遇到解出的內層是 ELF、`.class` 或韌體映像時轉讀 `reverse-binary-analysis`。
+## 共用守則
 
-## 2. 共用執行守則
-
-1. **先識別、再處理**：以 `file`、魔術字節、字元集與長度判斷類型或編碼，不按副檔名、檔名或題目敘述直接假定；每一層結論都要能指回原始位元組。
-2. **逐層記錄**：每解一層（解碼、解壓、切割）記錄輸入 SHA-256、所用方法、輸出長度與 SHA-256；不要一次遞迴全解後只看最終結果。
-3. **區分編碼、壓縮、加密與 Hash**：編碼可逆且無金鑰；壓縮可逆且有格式檔頭；加密需要金鑰；Hash 不可逆。看起來像亂碼不等於加密，固定長度十六進位字串不等於可還原的內容；涉及密碼學計算時改讀 `crypto-mathematics-analysis`。
-4. **安全處理歸檔**：解壓前先列成員並在宿主可控的上限內處理，拒絕路徑穿越、絕對路徑、連結與特殊檔；上限與拒絕條件見 `archive-and-metadata-analysis.md`，不要對未檢查的歸檔直接全量解壓。
-5. **本地無害小樣本驗證**：解碼、解析或切割腳本先用自寫已知內容的小樣本在 `work/` 內驗證正向與反向結果一致，再套到題目材料；驗證樣本與題目材料分開存放。
-6. **離線與授權範圍**：只分析題目提供或自行合成的離線材料；不主動擷取網路流量、不連線外部服務、不蒐集個人資料或憑證；材料中出現的憑證或個人資料只記錄其存在與位置，不展開或外傳。
-7. **環境邊界**：工具容器無網路，只使用工具清單已列出的工具與 Python 標準庫或已預裝模組；`tshark`、`tcpdump`、`scapy`、`dpkt` 未安裝，封包解析改用 Python `struct`；缺工具時記錄為環境缺口，不在工作區安裝外部套件。
-8. **分析工件綁定**：可複用的解析腳本、成員清單、時間線與統計結果，用 `ctf_artifact_publish` 發布並在工作簿以返回的 ref 引用；由 `ctf_job_run` 實際執行得到的結論優先以 `source="job"` 發布。
-9. **候選交付**：取得確切結果後，依工作簿規範發布來源 artifact ref 與區間並交回，不把候選原文寫進工作簿正文。
+1. 以 `file`、魔術字節、字元集與長度判斷類型，不按副檔名或題述假定；每層結論能指回原始位元組。
+2. 每解一層記錄輸入 SHA-256、方法、輸出長度與 SHA-256，不一次遞迴全解只看結果。
+3. 看起來像亂碼不等於加密，固定長度十六進位不等於可還原內容。
+4. 歸檔先列成員，在上限內解壓並拒絕路徑穿越、絕對路徑、連結與特殊檔。
+5. 腳本先用自寫已知內容的小樣本在 `work/` 內驗證正反向一致，再套到題目材料，樣本與材料分開存放。
+6. 只分析題目提供或自行合成的離線材料，不擷取網路流量、不連外部服務；材料中的憑證或個人資料只記存在與位置，不展開或外傳。
+7. 工具容器無網路，`tshark`、`scapy` 等未安裝，封包改用 Python `struct`；缺工具記環境缺口，不安裝套件。
