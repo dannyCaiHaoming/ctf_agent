@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
 
 const fixtureRoot = mkdtempSync(join(tmpdir(), 'control-contract-'));
 let fixtureNo = 0;
@@ -208,35 +208,37 @@ describe('control service permission layer', () => {
 });
 
 describe('plugin denies when the control service cannot answer', () => {
-  const hookInput = { sessionID: 'root', agent: 'coordinator', model: { providerID: 'p', id: 'm' } } as never;
-  const output = () => ({ maxOutputTokens: 1000 } as never);
+  const context = (h: PluginHarness) => h.context({ sessionID: 'root', agent: 'coordinator', model: { providerID: 'p', id: 'm' }, maxTokens: 1000 });
 
   it('rejects a wrong transport credential and accepts the right one', async () => {
-    const rpc = await startControlRpc(async () => ({ maxOutputTokens: 500 }));
+    const rpc = await startControlRpc(async () => ({ maxOutputTokens: 500, admitNo: 1 }));
     try {
-      const wrong = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: 'x'.repeat(48), tools: [] });
-      await expect(wrong['chat.params']!(hookInput, output())).rejects.toThrow('denied');
-      const right = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: [] });
-      const out = { maxOutputTokens: 1000 };
-      await right['chat.params']!(hookInput, out as never);
-      expect(out.maxOutputTokens).toBe(500);
+      const wrong = createPluginHarness({ controlUrl: rpc.url, controlToken: 'x'.repeat(48) });
+      await expect(context(wrong)).rejects.toThrow('denied');
+      const right = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token });
+      const out = await context(right);
+      expect(out.options.maxTokens).toBe(500);
     } finally { await rpc.close(); }
   });
 
   it('rejects when the service never replies, is unreachable, or replies with something unusable', async () => {
     const silent = await startControlRpc(() => new Promise(() => undefined));
     try {
-      const hooks = createCtfAgentHooks({ controlUrl: silent.url, controlToken: silent.token, tools: [], requestTimeoutMs: 200 });
-      await expect(hooks['chat.params']!(hookInput, output())).rejects.toThrow('denied');
-      await expect(hooks['tool.execute.before']!({ tool: 'read', sessionID: 'root', callID: 'c' }, { args: {} })).rejects.toThrow('denied');
+      const h = createPluginHarness({ controlUrl: silent.url, controlToken: silent.token, requestTimeoutMs: 200 });
+      await expect(context(h)).rejects.toThrow('denied');
+      await expect(h.toolBefore({ tool: 'read', sessionID: 'root', callID: 'c', input: {} })).rejects.toThrow('denied');
     } finally { await silent.close(); }
     const garbage = await startControlRpc(async () => 'not an admission');
     try {
-      const hooks = createCtfAgentHooks({ controlUrl: garbage.url, controlToken: garbage.token, tools: [] });
-      await expect(hooks['chat.params']!(hookInput, output())).rejects.toThrow('denied');
+      await expect(context(createPluginHarness({ controlUrl: garbage.url, controlToken: garbage.token }))).rejects.toThrow('denied');
     } finally { await garbage.close(); }
-    const gone = createCtfAgentHooks({ controlUrl: silent.url, controlToken: silent.token, tools: [] });
-    await expect(gone['chat.message']!({ sessionID: 'root' }, {} as never)).rejects.toThrow('denied');
+    // An admission without a positive admitNo is no admission either.
+    const partial = await startControlRpc(async () => ({ maxOutputTokens: 500 }));
+    try {
+      await expect(context(createPluginHarness({ controlUrl: partial.url, controlToken: partial.token }))).rejects.toThrow('denied: control reply');
+    } finally { await partial.close(); }
+    const gone = createPluginHarness({ controlUrl: silent.url, controlToken: silent.token });
+    await expect(gone.prompt({ sessionID: 'root', messageID: 'm' })).rejects.toThrow('denied');
   });
 });
 

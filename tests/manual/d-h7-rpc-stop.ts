@@ -9,6 +9,8 @@ import {execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {launch} from '../../apps/launcher/src/launch.js';
+/** V15: OpenCode v2.5.1 binary (`opencode --version` must print 2.5.1). */
+const OPENCODE_BIN=process.env.OPENCODE_BIN||'opencode';
 const label=process.argv[2];assert(label&&/^[\w-]+$/.test(label),'fresh batch required');
 const base=resolve('docs/gates/d-h7-rpc-stop-20261024',...(label.startsWith('integration-')?['integration',label]:[label]));await fs.mkdir(base);
 const scenarios=process.argv[3]?[process.argv[3]]:['control','R1','R2','R3'];
@@ -74,11 +76,11 @@ for(const scenario of scenarios){
  process.env.H7_STUB_KEY='local-nonsecret';process.env.HTTP_PROXY=process.env.HTTPS_PROXY=process.env.ALL_PROXY='http://127.0.0.1:9';process.env.NO_PROXY='127.0.0.1,localhost';
  const config={model:'stub/scripted',enabled_providers:['stub'],provider:{stub:{npm:'@ai-sdk/openai-compatible',options:{baseURL:`http://127.0.0.1:${(stub.address() as any).port}/v1`,apiKey:'{env:H7_STUB_KEY}'},models:{scripted:{limit:{context:65536,output:2048}}}}}};assert.deepEqual(config.enabled_providers,['stub']);assert.equal(new URL(config.provider.stub.options.baseURL).hostname,'127.0.0.1');
  await fs.writeFile(join(out,'provider-config.json'),JSON.stringify({...config,proxy:{HTTP_PROXY:process.env.HTTP_PROXY,HTTPS_PROXY:process.env.HTTPS_PROXY,ALL_PROXY:process.env.ALL_PROXY,NO_PROXY:process.env.NO_PROXY}},null,2));await fs.writeFile(join(root,'opencode.json'),JSON.stringify(config));
- await fs.writeFile(join(out,'versions.json'),JSON.stringify({node:process.version,opencode:execFileSync('/Users/caihaoming/.opencode/bin/opencode',['--version'],{encoding:'utf8'}).trim(),sdk:JSON.parse(await fs.readFile('node_modules/@opencode-ai/sdk/package.json','utf8')).version,plugin:JSON.parse(await fs.readFile('node_modules/@opencode-ai/plugin/package.json','utf8')).version},null,2));
- await fs.writeFile(join(root,'challenges.json'),JSON.stringify({challenges:[{id:'X',statement:'H7 public nonsecret fixture; no oracle'}]}));await fs.writeFile(join(root,'profile.json'),JSON.stringify({profileId:'h7-local',challenges:'challenges.json',opencode:{configPath:'opencode.json',binaryPath:'/Users/caihaoming/.opencode/bin/opencode'},reference:{enabled:false},budget:{wallClockMs:25000,maxSteps:40,maxObservableTokens:100000,maxToolJobs:3},os:{platform:'macos'}}));
+ await fs.writeFile(join(out,'versions.json'),JSON.stringify({node:process.version,opencode:execFileSync(OPENCODE_BIN,['--version'],{encoding:'utf8'}).trim(),client:JSON.parse(await fs.readFile('node_modules/@opencode/client/package.json','utf8')).version,plugin:JSON.parse(await fs.readFile('node_modules/@opencode/plugin/package.json','utf8')).version},null,2));
+ await fs.writeFile(join(root,'challenges.json'),JSON.stringify({challenges:[{id:'X',statement:'H7 public nonsecret fixture; no oracle'}]}));await fs.writeFile(join(root,'profile.json'),JSON.stringify({profileId:'h7-local',challenges:'challenges.json',opencode:{configPath:'opencode.json',binaryPath:OPENCODE_BIN},reference:{enabled:false},budget:{wallClockMs:25000,maxSteps:40,maxObservableTokens:100000,maxToolJobs:3},os:{platform:'macos'}}));
  const abort=new AbortController();
  try{
-  result=await launch({allowHostJobs:true,profile:join(root,'profile.json'),runsRoot:join(root,'runs'),runId:scenario,onStarted:async({client})=>{const s=await client.event.subscribe({},{signal:abort.signal,throwOnError:true});void(async()=>{try{for await(const e of s.stream)events.push({at:Date.now(),...e});}catch{}})();}});
+  result=await launch({allowHostJobs:true,profile:join(root,'profile.json'),runsRoot:join(root,'runs'),runId:scenario,onStarted:async({client})=>{const s=client.raw.event.subscribe({signal:abort.signal});void(async()=>{try{for await(const e of s)events.push({at:Date.now(),...e});}catch{}})();}});
   assert.equal(failure,undefined);assert.equal(result.status,'completed');assert.equal(phase,9);
   const ev=join(result.runDir,'evidence');const load=async(n:string)=>JSON.parse(await fs.readFile(join(ev,n),'utf8'));const pubs=await load('publications.json'),resources=await load('tool-resources.json'),executions=await load('task-executions.json'),audit=await load('control-audit.json');
   assert.equal(pubs.length,scenario==='R2'?0:1);assert.equal(provider.flatMap(p=>p.calls).filter(c=>c.name==='ctf_job_run').length,1);assert.equal(provider.flatMap(p=>p.calls).filter(c=>c.name==='ctf_artifact_publish').length,1);assert(resources.every((r:any)=>r.state==='settled'));assert.equal(resources.filter((r:any)=>r.tool==='job.run').length,1);

@@ -28,7 +28,7 @@ import {
 } from '../../apps/launcher/src/http-tools.js';
 import { launch } from '../../apps/launcher/src/launch.js';
 import { ProgressLedger, progressDigest, summarizeToolArgs, validateProgressNote } from '../../apps/launcher/src/progress-ledger.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { acceptsArgs, createPluginHarness, decodeArgs, nestedShape } from './helpers/v2-plugin-test-harness.js';
 import { CLOSURE_CAP_EXPECTED, EVAL_PRIMARY_EXPECTED_BUDGET } from './eval-profile-expectations.js';
 
 // V12 contract tests: synthetic data, loopback listeners and role-document reads only; no model, no container, no external network.
@@ -370,10 +370,10 @@ describe('V12-1 admission: opt-in, deployment, concurrency, batch', () => {
   });
 
   it('http.batch size: plugin schema, host bound and description agree on 2 to 8 items', async () => {
-    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: MANAGED_TOOLS });
-    const batch = (hooks.tool as unknown as Record<string, { description: string; args: Record<string, any> }>).ctf_http_batch!;
+    const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: MANAGED_TOOLS });
+    const batch = { description: plugin.description('http.batch') };
     const items = (count: number) => Array.from({ length: count }, () => ({ url: 'http://127.0.0.1/' }));
-    expect([1, 2, 8, 9].map(count => batch.args.requests.safeParse(items(count)).success)).toEqual([false, true, true, false]);
+    expect([1, 2, 8, 9].map(count => acceptsArgs('http.batch', { requests: items(count) }))).toEqual([false, true, true, false]);
     const { batchMax } = (await hostFixture().call('root', 'progress.read')).httpBounds;
     expect(batchMax).toBe(8);
     expect(batch.description).toContain(`Send 2-${batchMax} managed requests concurrently`);
@@ -410,17 +410,16 @@ describe('V12-1 admission: opt-in, deployment, concurrency, batch', () => {
   });
 
   it('the plugin offers a strict body_pacing on http.request only, with the host bounds', () => {
-    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: MANAGED_TOOLS });
-    const tools = hooks.tool as unknown as Record<string, { description: string; args: Record<string, any> }>;
-    const schema = tools.ctf_http_request!.args.body_pacing!;
-    const ok = (value: unknown) => schema.safeParse(value).success;
+    const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: MANAGED_TOOLS });
+    const ok = (value: unknown) => acceptsArgs('http.request', { url: 'http://127.0.0.1/', ...(value === undefined ? {} : { body_pacing: value }) });
     expect(ok(undefined)).toBe(true);
     for (const c of [MIN_BODY_PACING_CHUNK_BYTES, MAX_BODY_PACING_CHUNK_BYTES]) for (const i of [MIN_BODY_PACING_INTERVAL_MS, MAX_BODY_PACING_INTERVAL_MS]) expect(ok({ chunk_bytes: c, interval_ms: i })).toBe(true);
     for (const bad of [{ chunk_bytes: 0, interval_ms: 100 }, { chunk_bytes: MAX_BODY_PACING_CHUNK_BYTES + 1, interval_ms: 100 }, { chunk_bytes: 1, interval_ms: MIN_BODY_PACING_INTERVAL_MS - 1 },
       { chunk_bytes: 1, interval_ms: MAX_BODY_PACING_INTERVAL_MS + 1 }, { chunk_bytes: 1 }, { chunk_bytes: 1, interval_ms: 100, extra: 1 }]) expect(ok(bad)).toBe(false);
-    expect(Buffer.byteLength(tools.ctf_http_request!.description, 'utf8')).toBe(492);
-    expect(tools.ctf_http_batch!.args.requests.element.shape).not.toHaveProperty('body_pacing');
-    expect(tools.ctf_http_batch!.description).not.toContain('body_pacing');
+    expect(nestedShape('http.request', ['body_pacing'])).toMatchObject({ keys: ['chunk_bytes', 'interval_ms'], required: ['chunk_bytes', 'interval_ms'], keepsUnknown: true });
+    expect(Buffer.byteLength(plugin.description('http.request'), 'utf8')).toBe(492);
+    expect(nestedShape('http.batch', ['requests', '[]']).keys).not.toContain('body_pacing');
+    expect(plugin.description('http.batch')).not.toContain('body_pacing');
   });
 });
 
@@ -468,7 +467,7 @@ describe('V12 budget fields: schema, profile loader, launcher and ControlService
   /** An engine whose root answers at once; returns the ControlService that launch() builds. */
   const answeringEngine = () => {
     const done = [{ info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] }, { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 1, output: 1, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }];
-    fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
+    fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
       session: { create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}), get: async () => ({ data: { id: 'root' } }), children: async () => ({ data: [] }), messages: async () => ({ data: done }), status: async () => ({ data: { root: { type: 'idle' } } }), abort: async () => ({ data: true }) } } });
     let seen: ControlService | undefined;
     const original = ControlService.prototype.bindRoot;
@@ -567,7 +566,8 @@ describe('V12-2 post-closure admission cap', () => {
     expect(f.prompt).toHaveBeenCalledTimes(1);
     const sent = f.prompt.mock.calls[0]![0];
     expect(sent).toMatchObject({ sessionID: 'root', agent: 'coordinator', parts: [{ type: 'text', synthetic: true }] });
-    expect(sent.parts[0]!.text.startsWith(`<task id="bg" state="error">\n<summary>Background task failed: [ctf:${ref}]</summary>\n`)).toBe(true);
+    expect(sent.parts[0]!.text.startsWith(`<background-result kind="subagent" sessionID="bg" state="error" description="[ctf:${ref}]">\n`)).toBe(true);
+    expect(sent.parts[0]!.text.endsWith('\n</background-result>')).toBe(true);
     expect(sent.parts[0]!.text).toContain(REASON);
     expect(sent.parts[0]!.text).not.toContain('Host isolated background child session');
     // The wake itself is received as a completion notice, with the stop facts, exactly once.
@@ -835,8 +835,8 @@ describe('V12-3 stop warning states the time left for a Critic re-review', () =>
 });
 
 describe('required_checks bounds: plugin schema and host validator', () => {
-  const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: MANAGED_TOOLS });
-  const schema = (hooks.tool as unknown as Record<string, { args: Record<string, any> }>).ctf_progress_note!.args.required_checks!;
+  const note = { stage: 'recovery', route: 'redirect', summary: 'synthetic' };
+  const schema = { safeParse: (required_checks: string[]) => { try { return { success: true, data: (decodeArgs('progress.note', { ...note, required_checks }) as { required_checks: string[] }).required_checks }; } catch { return { success: false, data: undefined }; } } };
   const host = (required_checks: unknown) => validateProgressNote({ stage: 'recovery', route: 'redirect', summary: 'synthetic', required_checks }).required_checks;
   const PAIR = '\u{1F9EA}';
   const ERROR = 'progress required_checks must be at most 3 non-empty checks of at most 160 characters';

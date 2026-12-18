@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { agentPermission, createPluginHarness, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 const clean: Array<() => Promise<unknown>> = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const f of clean.splice(0).reverse()) await f(); });
 async function fixture(target?: string) {
@@ -40,9 +40,9 @@ async function exec(c: ControlService, id: string, tool: string, args: object, c
 }
 it('Coordinator product plugin stops only owned child, idempotently through real RPC', async () => {
   const { c, abort } = await fixture(); const rpc = await startControlRpc((id,op,input,signal)=>c.handle(id,op,input,signal)); clean.push(rpc.close);
-  const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['task.stop'] });
-  async function stop() { const args={task_id:'a'}; await hooks['tool.execute.before']!({sessionID:'root',tool:'ctf_task_stop',callID:`stop-${Math.random()}`},{args}); return hooks.tool!.ctf_task_stop!.execute(args as never,{sessionID:'root',abort:new AbortController().signal} as never); }
-  const results=await Promise.all([stop(),stop()]); expect(results.map(r=>JSON.parse((r as {output:string}).output).state)).toEqual(['stopped','stopped']);
+  const h = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['task.stop'] });
+  async function stop() { return h.run('task.stop', { task_id: 'a' }, { sessionID: 'root', callID: `stop-${Math.random()}`, signal: new AbortController().signal }); }
+  const results=await Promise.all([stop(),stop()]); expect(results.map(r=>JSON.parse(r.output).state)).toEqual(['stopped','stopped']);
   expect(abort.mock.calls.filter(([p])=>(p as {sessionID:string}).sessionID==='a')).toHaveLength(1);
   expect(c.bindings.get('a')?.state).toBe('revoked'); expect(c.bindings.get('b')?.state).toBe('active');
   await expect(c.handle('a','model.call',{agent:'recon'})).rejects.toThrow('session revoked');
@@ -95,7 +95,9 @@ it('actual completion and stop race settles resource exactly once and repeated s
  await exec(c,'root','task.stop',{task_id:'a'});expect(abort.mock.calls.filter(([p])=>(p as {sessionID:string}).sessionID==='a')).toHaveLength(1);
 });
 it('tool visibility grants stop exclusively to Coordinator',async()=>{
- const config=JSON.parse(await readFile('product/opencode/opencode.json','utf8'));for(const [role,entry] of Object.entries(config.agent) as Array<[string,{permission?:Record<string,string>}]>) if(entry.permission)expect(entry.permission.ctf_task_stop==='allow').toBe(role==='coordinator');
+ const config=readProductConfig();const roles=Object.keys(config.agents).filter(role=>config.agents[role]!.permissions);expect(roles).toContain('coordinator');
+ for(const role of roles)expect(agentPermission(config,role,'ctf_task_stop')==='allow').toBe(role==='coordinator');
+ expect(config.permissions.some(r=>r.action==='ctf_task_stop'&&r.effect==='allow')).toBe(false);
 });
 it('an unreturned SDK abort is bounded and cached as unknown, with no blind retry',async()=>{
  const {c,abort}=await fixture();abort.mockImplementationOnce(()=>new Promise(()=>{}));vi.useFakeTimers();

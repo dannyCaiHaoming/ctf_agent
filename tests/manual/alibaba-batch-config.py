@@ -300,6 +300,26 @@ def resolve_cli_budgets(args):
     return values
 
 
+def template_provider(template, prov_id):
+    """Provider entry of an OpenCode example config: native v2 `providers` (V15) or the v1 `provider` container.
+
+    Both key styles inside the entry (`package`/`npm`, `settings`/`options`) are kept as written; the launcher's
+    loader translates them and refuses a conflicting pair. The two containers must agree when both name the provider.
+    """
+    found = []
+    for key in ('providers', 'provider'):
+        container = template.get(key)
+        if isinstance(container, dict) and isinstance(container.get(prov_id), dict):
+            found.append(container[prov_id])
+    if len(found) == 2 and found[0] != found[1]:
+        raise ValueError('template_provider_conflict')
+    entry = found[0] if found else {}
+    settings = [entry.get(key) for key in ('settings', 'options') if key in entry]
+    if len(settings) == 2 and settings[0] != settings[1]:
+        raise ValueError('template_provider_conflict')
+    return entry
+
+
 def build_opencode_config(model, role_thinking, output_limit, agent_models):
     all_models = [model, *agent_models.values()]
     providers = {}
@@ -312,7 +332,7 @@ def build_opencode_config(model, role_thinking, output_limit, agent_models):
                 tmpl = read_json(tmpl_path)
                 if schema is None and isinstance(tmpl.get('$schema'), str):
                     schema = tmpl['$schema']
-                base_prov = copy.deepcopy((tmpl.get('provider') or {}).get(prov_id) or {})
+                base_prov = copy.deepcopy(template_provider(tmpl, prov_id))
                 base_prov['models'] = {}
                 providers[prov_id] = base_prov
             else:

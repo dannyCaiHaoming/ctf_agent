@@ -12,7 +12,7 @@ import {
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { EVAL_PRIMARY_EXPECTED_BUDGET } from './eval-profile-expectations.js';
 
 // V8 dispatch 2 (§2.3, §2.4 items 3-4). Synthetic data only; no model, no container, no network.
@@ -375,8 +375,7 @@ describe('V8-2 Recovery Critic artifact.read', () => {
   });
 
   it('the plugin description names the Critic view and keeps the required phrases', () => {
-    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['artifact.read'] });
-    const text = hooks.tool!.ctf_artifact_read!.description;
+    const text = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['artifact.read'] }).description('artifact.read');
     for (const phrase of ['Recovery Critic', 'sanitized', 'binary omitted', 'ref-looking', 'refused', 'nextCursor']) expect(text).toContain(phrase);
   });
 });

@@ -162,9 +162,9 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
   });
 
   it('tool descriptions state the Solver-over-Recon hypothesis supersede, direct experiment refs and the engineer assignment boundary', async () => {
-    const {createCtfAgentHooks} = await import('../../apps/opencode-plugin/src/index.js');
-    const hooks = createCtfAgentHooks({controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['recon.note', 'challenge.assign']});
-    const description = (name: string) => (hooks.tool as Record<string, {description: string}>)[`ctf_${name.replaceAll('.', '_')}`]!.description;
+    const {createPluginHarness} = await import('./helpers/v2-plugin-test-harness.js');
+    const hooks = createPluginHarness({controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['recon.note', 'challenge.assign']});
+    const description = (name: string) => hooks.description(name);
     expect(description('recon.note')).toContain('the Domain Solver may also supersede a Recon hypotheses entry');
     expect(description('recon.note')).toContain('cite its job/http capture ref');
     expect(description('recon.note')).toContain('source="file"');
@@ -382,7 +382,7 @@ describe('workbook injection', () => {
 
   it('end to end through the product plugin: a Recon entry reaches the next Solver request', async () => {
     const {vi} = await import('vitest');
-    const {createCtfAgentHooks} = await import('../../apps/opencode-plugin/src/index.js');
+    const {createPluginHarness} = await import('./helpers/v2-plugin-test-harness.js');
     const {store, service} = fixture();
     const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const b = JSON.parse(String(init?.body));
@@ -390,13 +390,13 @@ describe('workbook injection', () => {
       catch (error) { return new Response(JSON.stringify({error: String((error as Error).message)}), {status: 403}); }
     });
     try {
-      const h = createCtfAgentHooks({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'recon.read']});
+      const h = createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'recon.read']});
       const entry = await service.handle('recon', 'tool.execute', {tool: 'recon.note', callID: 'e1', messageID: 'rm1', args: {slot: 'hypotheses', text: 'hypothesis handed to the solver', status: 'open'}}) as any;
-      const output: any = {message: {id: 'su1'}, parts: [{id: 'p', type: 'text', text: 'dispatch'}]};
-      await h['chat.message']!({sessionID: 'solver-a', agent: 'domain-solver', messageID: 'su1'} as never, output);
-      const appended = body(output.parts.at(-1).text);
+      const prompt = await h.prompt({sessionID: 'solver-a', agent: 'domain-solver', messageID: 'su1', text: 'dispatch'});
+      expect(prompt.startsWith('dispatch\n\n')).toBe(true);
+      const appended = body(prompt.slice('dispatch\n\n'.length));
       expect(appended.workbook.slots.hypotheses).toEqual([expect.objectContaining({id: entry.id, role: 'recon', status: 'open', text: 'hypothesis handed to the solver'})]);
-      await h['chat.params']!({sessionID: 'solver-a', agent: 'domain-solver', message: {id: 'su1'}, model: {providerID: 'stub', id: 'scripted'}} as never, {} as never);
+      await h.context({sessionID: 'solver-a', agent: 'domain-solver', messageID: 'su1', model: {providerID: 'stub', id: 'scripted'}});
       const presented = service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'solver-a').map(a => a.detail as any);
       expect(presented.at(-1).workbook.included_ids).toEqual([entry.id]);
     } finally { mocked.mockRestore(); store.close(); }
@@ -593,7 +593,7 @@ describe('Coordinator workbook injection', () => {
 
   it('end to end through the product plugin: a Solver question reaches the Coordinator, is answered, and leaves the next Solver view', async () => {
     const {vi} = await import('vitest');
-    const {createCtfAgentHooks} = await import('../../apps/opencode-plugin/src/index.js');
+    const {createPluginHarness} = await import('./helpers/v2-plugin-test-harness.js');
     const {store, service} = fixture();
     const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const b = JSON.parse(String(init?.body));
@@ -601,16 +601,14 @@ describe('Coordinator workbook injection', () => {
       catch (error) { return new Response(JSON.stringify({error: String((error as Error).message)}), {status: 403}); }
     });
     try {
-      const h = createCtfAgentHooks({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'recon.read']});
+      const h = createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'recon.read']});
       const q = await service.handle('solver-a', 'tool.execute', {tool: 'recon.note', callID: 'sq', messageID: 'sm', args: {slot: 'questions', text: 'does the parser accept nested input?'}}) as any;
-      const toolOutput = {title: 't', output: 'native', metadata: {}};
-      await h['tool.execute.after']!({sessionID: 'root', tool: 'task', callID: 'task1', args: {}}, toolOutput);
+      const toolOutput = await h.toolAfter({sessionID: 'root', tool: 'task', callID: 'task1', output: 'native', metadata: {}});
       const coordinator = body(toolOutput.output.slice('native\n'.length));
       expect(section(coordinator, 'X').slots.questions).toEqual([expect.objectContaining({id: q.id, role: 'domain-solver', text: 'does the parser accept nested input?'})]);
       await coordinatorNote(service, {challenge: 'X', slot: 'questions', text: 'answered by the last solver round', status: 'answered', supersedes: q.id});
-      const output: any = {message: {id: 'su9'}, parts: [{id: 'p', type: 'text', text: 'dispatch'}]};
-      await h['chat.message']!({sessionID: 'solver-b', agent: 'domain-solver', messageID: 'su9'} as never, output);
-      expect(body(output.parts.at(-1).text).workbook.slots.questions).toEqual([]);
+      const prompt = await h.prompt({sessionID: 'solver-b', agent: 'domain-solver', messageID: 'su9', text: 'dispatch'});
+      expect(body(prompt.slice('dispatch\n\n'.length)).workbook.slots.questions).toEqual([]);
     } finally { mocked.mockRestore(); store.close(); }
   });
 });
@@ -1324,10 +1322,10 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(criticPres.test).not.toContain('presentation-secret-7788');
 
     // Plugin tool schema advertises test (<=200 chars) and unreviewedRefutations.
-    const {createCtfAgentHooks} = await import('../../apps/opencode-plugin/src/index.js');
-    const hooks = createCtfAgentHooks({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'progress.read']});
-    expect(hooks.tool!['ctf_recon_note']!.description).toContain('at most 200 characters');
-    expect(hooks.tool!['ctf_progress_read']!.description).toContain('unreviewedRefutations');
+    const {createPluginHarness} = await import('./helpers/v2-plugin-test-harness.js');
+    const hooks = createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'progress.read']});
+    expect(hooks.description('ctf_recon_note')).toContain('at most 200 characters');
+    expect(hooks.description('ctf_progress_read')).toContain('unreviewedRefutations');
 
     await service.stopAll('test');
     store.close();

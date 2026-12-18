@@ -3,12 +3,11 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { tool } from '@opencode-ai/plugin';
-import type { ToolResult } from '@opencode-ai/plugin/tool';
 import { ControlService, ROLES, type Role } from '../../apps/launcher/src/control-service.js';
 import type { ArtifactPublisher } from '../../apps/launcher/src/artifact-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { agentPermission, createPluginHarness, readProductConfig, requiredKeys, schemaKeys } from './helpers/v2-plugin-test-harness.js';
+import type { ToolContent } from '../../apps/opencode-plugin/src/index.js';
 import * as workspace from '../../apps/launcher/src/workspace-tools.js';
 
 // Valid synthetic 1x1 images, with no challenge answer or model invocation.
@@ -58,11 +57,13 @@ async function fixture() {
   return { dir, service, exec, bind, roots, publish };
 }
 
+type ToolResult = workspace.WorkspaceViewResult;
 function expectImage(result: ToolResult, path: string, mime: string, bytes: Buffer) {
   expect(typeof result).toBe('object');
-  const value = result as Exclude<ToolResult, string>;
+  const value = result;
   expect(JSON.parse(value.output)).toEqual({ path, mime, sha256: digest(bytes), size: bytes.length });
-  expect(value.attachments).toEqual([{ type: 'file', mime, url: `data:${mime};base64,${bytes.toString('base64')}` }]);
+  // V15: host-owned WorkspaceViewResult (no engine type tag); the plugin turns it into a v2 `file` content item.
+  expect(value.attachments).toEqual([{ mime, url: `data:${mime};base64,${bytes.toString('base64')}` }]);
   expect(Buffer.from(value.attachments![0]!.url.split(',')[1]!, 'base64')).toEqual(bytes);
 }
 
@@ -81,18 +82,22 @@ describe('workspace.view plumbing only (no model visibility or reading claim)', 
   it('preserves the structured attachment through real control RPC and plugin execute', async () => {
     const f = await fixture();
     const rpc = await startControlRpc((id, op, input, signal) => f.service.handle(id, op, input, signal)); cleanup.push(rpc.close);
-    const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.view', 'workspace.read'] });
+    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.view', 'workspace.read'] });
     const args = { path: 'materials/image.bin' };
-    const context = { sessionID: 'domain-solver', abort: new AbortController().signal } as never;
-    await expect(hooks.tool!.ctf_workspace_view!.execute(args, context)).rejects.toThrow('missing trusted call');
-    await hooks['tool.execute.before']!({ sessionID: 'domain-solver', tool: 'ctf_workspace_view', callID: 'plugin-view' }, { args });
-    expectImage(await hooks.tool!.ctf_workspace_view!.execute(args, context), args.path, 'image/png', png);
-    await expect(hooks.tool!.ctf_workspace_view!.execute(args, context)).rejects.toThrow('missing trusted call');
+    const context = { sessionID: 'domain-solver', callID: 'plugin-view', signal: new AbortController().signal };
+    await expect(plugin.executeTool('ctf_workspace_view', args, context)).rejects.toThrow('missing trusted call');
+    await plugin.toolBefore({ sessionID: 'domain-solver', tool: 'ctf_workspace_view', callID: 'plugin-view', input: args });
+    // V15: the host result becomes v2 Tool.Result content: the JSON text, then one `file` item with the exact bytes.
+    const viewed = await plugin.executeTool('ctf_workspace_view', args, context);
+    expect(viewed.content).toHaveLength(2);
+    expectImage({ output: viewed.output, attachments: viewed.content.slice(1).map(c => { const file = c as Extract<ToolContent, { type: 'file' }>; return { mime: file.mime, url: file.uri }; }) }, args.path, 'image/png', png);
+    expect(viewed.content[1]).toEqual({ type: 'file', uri: `data:image/png;base64,${png.toString('base64')}`, mime: 'image/png' });
+    await expect(plugin.executeTool('ctf_workspace_view', args, context)).rejects.toThrow('missing trusted call');
     // Existing non-image managed results retain their JSON text contract.
     const readArgs = { path: 'materials/image.bin' };
-    await hooks['tool.execute.before']!({ sessionID: 'domain-solver', tool: 'ctf_workspace_read', callID: 'plugin-read' }, { args: readArgs });
-    const read = await hooks.tool!.ctf_workspace_read!.execute(readArgs, context) as Exclude<ToolResult, string>;
-    expect(read.attachments).toBeUndefined(); expect(JSON.parse(read.output)).toMatchObject({ size: png.length });
+    await plugin.toolBefore({ sessionID: 'domain-solver', tool: 'ctf_workspace_read', callID: 'plugin-read', input: readArgs });
+    const read = await plugin.executeTool('ctf_workspace_read', readArgs, { sessionID: 'domain-solver', callID: 'plugin-read' });
+    expect(read.content).toEqual([{ type: 'text', text: read.output }]); expect(JSON.parse(read.output)).toMatchObject({ size: png.length });
   });
 
   it('refuses non-images despite an image suffix and refuses oversized local or fixed bytes', async () => {
@@ -157,13 +162,13 @@ describe('workspace.view plumbing only (no model visibility or reading claim)', 
     const pkg = await f.exec('engineer', 'package.publish', { candidate: { ref: p.ref, start: 0, end: 1 }, files: [], extraction: 'synthetic byte', premises: [] }) as { version: string };
     await f.bind('recon'); await f.bind('static-analyst'); await f.bind('verifier', 'verifier', 'X', pkg.version);
     for (const role of ['intake', 'reference', 'strategy', 'recovery-critic'] as const) await f.bind(role);
-    const config = JSON.parse(await readFile(new URL('../../product/opencode/opencode.json', import.meta.url), 'utf8'));
+    const config = readProductConfig();
     for (const role of ROLES) {
       const id = role === 'coordinator' ? 'root' : role;
-      const permission = config.agent[role].permission;
-      expect(permission.ctf_workspace_view === 'allow').toBe(workspaceRoles.includes(role));
-      expect(permission.ctf_workspace_view).toBe(permission.ctf_workspace_read);
-      expect(permission.ctf_workspace_view).toBe(permission.ctf_workspace_search);
+      const permission = (tool: string) => agentPermission(config, role, tool);
+      expect(permission('ctf_workspace_view') === 'allow').toBe(workspaceRoles.includes(role));
+      expect(permission('ctf_workspace_view')).toBe(permission('ctf_workspace_read'));
+      expect(permission('ctf_workspace_view')).toBe(permission('ctf_workspace_search'));
       for (const name of ['workspace.read', 'workspace.search', 'workspace.view']) {
         const precheck = f.service.handle(id, 'tool.before', { tool: `ctf_${name.replace('.', '_')}`, callID: `gate-${name}`, args: { path: 'materials/image.bin' } });
         if (workspaceRoles.includes(role)) await expect(precheck).resolves.toMatchObject({ allowed: true });
@@ -193,10 +198,10 @@ describe('workspace.view plumbing only (no model visibility or reading claim)', 
   });
 
   it('exposes exactly one required root-qualified path in the plugin schema', () => {
-    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['workspace.view'] });
-    const definition = hooks.tool!.ctf_workspace_view!;
-    expect(Object.keys(definition.args)).toEqual(['path']);
-    const schema = tool.schema.object(definition.args);
+    const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['workspace.view'] });
+    expect(schemaKeys('workspace.view')).toEqual(['path']);
+    expect(requiredKeys('workspace.view')).toEqual(['path']);
+    const schema = plugin.schemaOf('workspace.view');
     expect(schema.safeParse({ path: 'materials/image.bin' }).success).toBe(true);
     for (const path of [undefined, null, '.', 'work', 'file.png', '/tmp/a', 'work/../a', 'work/./a', 'work//a', 'data:image/png;base64,abc', 'https://example.com/a']) {
       expect(schema.safeParse({ path }).success).toBe(false);

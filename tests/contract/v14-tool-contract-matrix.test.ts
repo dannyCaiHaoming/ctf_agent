@@ -7,7 +7,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ControlService, MANAGED_TOOLS, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
-import { createCtfAgentHooks, managedToolId } from '../../apps/opencode-plugin/src/index.js';
+import { managedToolId } from '../../apps/opencode-plugin/src/index.js';
+import { acceptsArgs, createPluginHarness, requiredKeys, schemaKeys } from './helpers/v2-plugin-test-harness.js';
 
 // V14-1C contract tests: one table of what the plugin offers, what only the host accepts, what belongs to one role and what needs a switch,
 // checked against the plugin schemas and against direct host calls. Loopback and short local processes only; no model, no container.
@@ -112,31 +113,32 @@ async function fixture(budget: Partial<RunBudget> = {}) {
 const OK = [process.execPath, '-e', ''];
 
 describe('V14-1C tool contract matrix: the plugin schemas', () => {
-  const tools = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: [...MANAGED_TOOLS] }).tool as Record<string, any>;
-  const args = (tool: string) => tools[managedToolId(tool)].args as Record<string, { safeParse(v: unknown): { success: boolean } }>;
+  const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: [...MANAGED_TOOLS] });
+  const description = (tool: string) => plugin.description(tool);
 
   it('every managed tool has exactly the public keys of the table, required and optional alike', () => {
     expect(Object.keys(PUBLIC).sort()).toEqual([...MANAGED_TOOLS].sort());
+    expect(plugin.toolIds()).toEqual([...MANAGED_TOOLS].map(managedToolId).sort());
     for (const [tool, { required, optional }] of Object.entries(PUBLIC)) {
-      const keys = Object.keys(args(tool)), needed = keys.filter(k => !args(tool)[k]!.safeParse(undefined).success);
-      expect([needed.sort(), keys.filter(k => !needed.includes(k)).sort()], tool).toEqual([[...required].sort(), [...optional].sort()]);
+      const keys = schemaKeys(tool), needed = requiredKeys(tool);
+      expect([needed, keys.filter(k => !needed.includes(k)).sort()], tool).toEqual([[...required].sort(), [...optional].sort()]);
     }
   });
 
   it('internal keys are not offered, while role and switch keys are, and their descriptions say so', () => {
-    for (const { tool, key } of INTERNAL) expect(args(tool), `${tool}.${key}`).not.toHaveProperty(key);
-    for (const { tool, key } of [...ROLE_ONLY, ...SWITCHED]) expect(args(tool), `${tool}.${key}`).toHaveProperty(key);
-    expect(tools.ctf_job_run.description).toContain('Verifier passes preparation');
-    expect(tools.ctf_job_run.description).toContain('opt-in');
-    expect(tools.ctf_artifact_read.description).toMatch(/Recovery Critic: .*opt-in settled http\/job with challenge and job stream/);
+    for (const { tool, key } of INTERNAL) expect(schemaKeys(tool), `${tool}.${key}`).not.toContain(key);
+    for (const { tool, key } of [...ROLE_ONLY, ...SWITCHED]) expect(schemaKeys(tool), `${tool}.${key}`).toContain(key);
+    expect(description('job.run')).toContain('Verifier passes preparation');
+    expect(description('job.run')).toContain('opt-in');
+    expect(description('artifact.read')).toMatch(/Recovery Critic: .*opt-in settled http\/job with challenge and job stream/);
   });
 
   it('both assignment tools know static-analyst; the assign text is fixed at 608 bytes', () => {
     for (const tool of ['challenge.assign', 'challenge.unassign'])
-      expect(['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst', 'recovery-critic', 'coordinator'].map(r => args(tool).role!.safeParse(r).success), tool).toEqual([true, true, true, true, true, false, false]);
-    const { description } = tools.ctf_challenge_assign;
-    expect(Buffer.byteLength(description, 'utf8')).toBe(608);
-    expect(description).toContain('opt-in static-analyst is read-only and may run in parallel');
+      expect(['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst', 'recovery-critic', 'coordinator'].map(role => acceptsArgs(tool, { role, ...(tool === 'challenge.assign' ? { challenge: 'X' } : {}) })), tool).toEqual([true, true, true, true, true, false, false]);
+    const text = description('challenge.assign');
+    expect(Buffer.byteLength(text, 'utf8')).toBe(608);
+    expect(text).toContain('opt-in static-analyst is read-only and may run in parallel');
   });
 });
 

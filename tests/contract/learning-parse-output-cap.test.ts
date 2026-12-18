@@ -5,9 +5,9 @@ import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 const calls=vi.hoisted(()=>({start:vi.fn()}));
-vi.mock('@ctf/opencode-bridge',()=>({startManagedOpenCode:calls.start}));
+vi.mock('@ctf/opencode-bridge',async importOriginal=>({...await importOriginal<object>(),startManagedOpenCode:calls.start}));
 import {learnEpisodes,prepareEpisodeInput,modelOutputLimit,decodeLearningResponse} from '../../apps/launcher/src/episode-learning.js';
-import {createCtfAgentHooks} from '../../apps/opencode-plugin/src/index.js';
+import {createPluginHarness,hostPluginOptions} from './helpers/v2-plugin-test-harness.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import {prepareRelearn} from '../manual/relearn-episodes.js';
 beforeEach(()=>{calls.start.mockReset();});
@@ -23,8 +23,8 @@ function fixture(model='local/script',providers?:any) {
 /** Scripted replies in order; records the output limit each request was admitted with and how many sessions were created. */
 function script(responses:any[],finish='stop') {
  const seen={limits:[] as number[],created:0};let i=-1;
- calls.start.mockImplementation(async(input:any)=>{const hooks=createCtfAgentHooks(input.config.plugin[0][1]);return {close:async()=>{},client:{session:{create:async()=>{seen.created++;return {data:{id:'s1'}};},promptAsync:async()=>{
-  i++;const out:any={maxOutputTokens:1e9};await hooks['chat.params']!({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},message:{id:'u'+i}} as never,out as never);seen.limits.push(out.maxOutputTokens);
+ calls.start.mockImplementation(async(input:any)=>{const plugin=createPluginHarness(hostPluginOptions(input.config));return {close:async()=>{},client:{session:{create:async()=>{seen.created++;return {data:{id:'s1'}};},promptAsync:async()=>{
+  i++;const out:any={maxOutputTokens:1e9};await (out.maxOutputTokens=(await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u'+i,maxTokens:out.maxOutputTokens})).options.maxTokens!);seen.limits.push(out.maxOutputTokens);
  },messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish,tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(responses[Math.min(i,responses.length-1)])}]}]})}}};});
  return seen;
 }

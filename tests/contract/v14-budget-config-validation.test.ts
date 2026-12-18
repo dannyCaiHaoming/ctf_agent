@@ -135,7 +135,7 @@ describe('V14 launch() and the shipped profiles', () => {
   /** An engine whose root answers at once; returns the budget that launch() hands to the ControlService. */
   async function launched(budget: Record<string, unknown>) {
     const done = [{ info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] }, { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 1, output: 1, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }];
-    fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
+    fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
       session: { create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}), get: async () => ({ data: { id: 'root' } }), children: async () => ({ data: [] }), messages: async () => ({ data: done }), status: async () => ({ data: { root: { type: 'idle' } } }), abort: async () => ({ data: true }) } } });
     let seen: ControlService | undefined;
     const original = ControlService.prototype.bindRoot;

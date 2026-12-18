@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { formatToolSummary, parseLaunchArgs } from '../../apps/launcher/src/launch.js';
 import { DEPS_MOUNT, JobManager, TOOL_INVENTORY_PATH } from '../../apps/launcher/src/job-tools.js';
 
@@ -11,16 +11,16 @@ const base = { controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.r
 
 describe('tool image option', () => {
   it('leaves the job.run description unchanged without a tool inventory', () => {
-    const hooks = createCtfAgentHooks(base);
-    expect(hooks.tool!['ctf_job_run']!.description).not.toContain('inventory');
+    const hooks = createPluginHarness(base);
+    expect(hooks.description('ctf_job_run')).not.toContain('inventory');
   });
 
   it('points job.run, and only job.run, to the tool inventory when the tool image is on', () => {
-    const plain = createCtfAgentHooks(base);
-    const hooks = createCtfAgentHooks({ ...base, toolInventory: TOOL_INVENTORY_PATH });
-    expect(hooks.tool!['ctf_job_run']!.description).toContain(TOOL_INVENTORY_PATH);
-    expect(hooks.tool!['ctf_job_run']!.description.startsWith(plain.tool!['ctf_job_run']!.description)).toBe(true);
-    expect(hooks.tool!['ctf_job_read']!.description).toBe(plain.tool!['ctf_job_read']!.description);
+    const plain = createPluginHarness(base);
+    const hooks = createPluginHarness({ ...base, toolInventory: TOOL_INVENTORY_PATH });
+    expect(hooks.description('ctf_job_run')).toContain(TOOL_INVENTORY_PATH);
+    expect(hooks.description('ctf_job_run').startsWith(plain.description('ctf_job_run'))).toBe(true);
+    expect(hooks.description('ctf_job_read')).toBe(plain.description('ctf_job_read'));
   });
 
   it('parses --tool-image, --dep-cache, --dep-proxy, --dep-timeout-ms, and --allow-fake-ip-proxy cleanly', () => {
@@ -46,15 +46,15 @@ describe('tool image option', () => {
   });
 
   it('appends compact toolSummary to job.run only when toolInventory is set', () => {
-    const plain = createCtfAgentHooks(base);
-    const hooks = createCtfAgentHooks({ ...base, toolInventory: TOOL_INVENTORY_PATH, toolSummary: 'Web core ready: php 8.3, mvn 3.8' });
-    const desc = hooks.tool!['ctf_job_run']!.description;
+    const plain = createPluginHarness(base);
+    const hooks = createPluginHarness({ ...base, toolInventory: TOOL_INVENTORY_PATH, toolSummary: 'Web core ready: php 8.3, mvn 3.8' });
+    const desc = hooks.description('ctf_job_run');
     expect(desc).toContain(TOOL_INVENTORY_PATH);
     expect(desc).toContain('Web core ready: php 8.3, mvn 3.8');
-    expect(hooks.tool!['ctf_job_read']!.description).toBe(plain.tool!['ctf_job_read']!.description);
+    expect(hooks.description('ctf_job_read')).toBe(plain.description('ctf_job_read'));
 
-    const withoutInventory = createCtfAgentHooks({ ...base, toolSummary: 'Should not show alone' });
-    expect(withoutInventory.tool!['ctf_job_run']!.description).not.toContain('Should not show alone');
+    const withoutInventory = createPluginHarness({ ...base, toolSummary: 'Should not show alone' });
+    expect(withoutInventory.description('ctf_job_run')).not.toContain('Should not show alone');
   });
 
   it('formats compact inventory summary and mounted deps without leaking host paths', () => {

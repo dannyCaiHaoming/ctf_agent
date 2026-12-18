@@ -164,7 +164,7 @@ describe('V13 diagnostics read what the launcher writes', () => {
     const answer = [{ info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] },
       { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 1, output: 1, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }];
     const dispatches = () => ({ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: children.map(child => ({ type: 'tool', tool: 'task', callID: `dispatch-${child}`, state: { metadata: { sessionId: child } } })) });
-    fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
+    fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
       create: async () => ({ data: { id: 'root' } }), abort: async () => ({ data: true }), children: async () => ({ data: [] }),
       get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, agent: agents.get(sessionID), ...(sessionID === 'root' ? {} : { parentID: 'root' }) } }),
       messages: async ({ sessionID }: { sessionID: string }) => ({ data: sessionID === 'root' ? [...answer, dispatches()] : [] }),
@@ -180,14 +180,14 @@ describe('V13 diagnostics read what the launcher writes', () => {
     const refused: string[] = [];
     const dir = await launched({ wallClockMs: 3_000, solverClosureAfterModelCalls: 1 }, async ({ handle, dispatch, exec }) => {
       await dispatch('solver', 'domain-solver');
-      for (let i = 0; i < 2; i++) await handle('solver', 'model.call', { agent: 'domain-solver', messageID: 'u-solver' });
+      for (let i = 0; i < 2; i++) await handle('solver', 'model.call', { agent: 'domain-solver', provider: 'fake', model: 'model', messageID: 'u-solver' });
       await exec('solver', 'workspace.write', { path: 'work/out.txt', content: MARK });
       await exec('solver', 'job.run', { argv: ['true'] }).catch((e: Error) => refused.push(e.message));
       await dispatch('critic', 'recovery-critic');
-      await handle('critic', 'model.call', { agent: 'recovery-critic', messageID: 'u-critic' });
+      await handle('critic', 'model.call', { agent: 'recovery-critic', provider: 'fake', model: 'model', messageID: 'u-critic' });
       await exec('critic', 'progress.note', { stage: 'recovery', route: 'continue', summary: MARK, challenge: 'X' });
-      // Still in flight when the run deadline passes.
-      await handle('root', 'model.call', { agent: 'coordinator', messageID: 'u-root' });
+      // Still in flight when the run deadline passes. (V15: the host admits only the configured provider/model the plugin always sends.)
+      await handle('root', 'model.call', { agent: 'coordinator', provider: 'fake', model: 'model', messageID: 'u-root' });
     });
     expect(refused).toEqual([expect.stringMatching(/^denied: solver closure: exploration disabled — /)]);
     const { diagnostics } = report(dir), { timing, lifecycle, tools, termination } = diagnostics;

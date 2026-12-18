@@ -30,7 +30,7 @@ import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { launch } from '../../apps/launcher/src/launch.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness, hostPluginOptions, schemaKeys } from './helpers/v2-plugin-test-harness.js';
 
 // r31 (G §5.5, 2026-12-07 opt-ins): P1 `budget.allowCallbackHttpStatic` and P3 `budget.callbackMaxActivePerSession`.
 // Synthetic data and loopback listeners only; no model, no container.
@@ -370,14 +370,11 @@ describe('2. closed http_response parameters (plugin entry and host entry)', () 
       return service.handle(sessionID, operation, input, signal);
     });
     cleanups.push(() => rpc.close());
-    const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create'] });
-    expect(Object.keys(hooks.tool!.ctf_callback_create!.args).sort()).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
-    const context = { sessionID: 'ds', messageID: 'm1', agent: 'domain-solver', directory: '/', worktree: '/', abort: new AbortController().signal, metadata() {}, ask: async () => {} };
+    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create'] });
+    expect(schemaKeys('callback.create')).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
     let seq = 0;
     const viaPlugin = async (args: Record<string, unknown>) => {
-      const output = { args: structuredClone(args) };
-      await hooks['tool.execute.before']!({ sessionID: 'ds', tool: 'ctf_callback_create', callID: `p-${++seq}` } as never, output as never);
-      const result = await hooks.tool!.ctf_callback_create!.execute(output.args as never, context as never) as { output: string };
+      const result = await plugin.run('callback.create', structuredClone(args), { sessionID: 'ds', messageID: 'm1', callID: `p-${++seq}`, signal: new AbortController().signal });
       return JSON.parse(result.output) as { url: string };
     };
 
@@ -679,6 +676,7 @@ describe('5. P3 session active cap: pass-through and per-instance isolation', ()
     }));
     let capturedOpts!: { controlUrl: string; controlToken: string };
     const client = {
+      track: () => undefined,
       app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
       session: {
         create: async () => ({ data: { id: 'root' } }),
@@ -696,8 +694,8 @@ describe('5. P3 session active cap: pass-through and per-instance isolation', ()
         abort: async () => ({ data: true })
       }
     };
-    fakeBridge.start.mockImplementation(async (opts: { config: { plugin: Array<[string, { controlUrl: string; controlToken: string }]> } }) => {
-      capturedOpts = opts.config.plugin[0]![1];
+    fakeBridge.start.mockImplementation(async (opts: { config: unknown }) => {
+      capturedOpts = hostPluginOptions(opts.config);
       return { client, close: async () => {}, version: 'fake-1' };
     });
 
@@ -709,20 +707,17 @@ describe('5. P3 session active cap: pass-through and per-instance isolation', ()
       runId: 'r-e2e',
       deadlineMs: 8000,
       onStarted: async ({ rootId }) => {
-        const hooks = createCtfAgentHooks({ ...capturedOpts, tools: ['challenge.list', 'callback.create'] });
-        await hooks['chat.params']!({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' } } as never, { maxOutputTokens: 1000 } as never);
+        const plugin = createPluginHarness({ ...capturedOpts, tools: ['challenge.list', 'callback.create'] });
+        await plugin.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
         await fetch(capturedOpts.controlUrl, {
           method: 'POST', headers: { authorization: `Bearer ${capturedOpts.controlToken}` },
           body: JSON.stringify({ sessionID: rootId, operation: 'tool.execute', input: { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'web' } } })
         });
-        await hooks['tool.execute.before']!({ sessionID: rootId, tool: 'task', callID: 'disp' }, { args: { subagent_type: 'domain-solver' } });
-        await hooks['chat.message']!({ sessionID: 'solver', agent: 'domain-solver' } as never, {} as never);
-        const context = { sessionID: 'solver', messageID: 'm1', agent: 'domain-solver', directory: '/', worktree: '/', abort: new AbortController().signal, metadata() {}, ask: async () => {} };
+        await plugin.toolBefore({ sessionID: rootId, tool: 'task', callID: 'disp', input: { subagent_type: 'domain-solver' } });
+        await plugin.prompt({ sessionID: 'solver', agent: 'domain-solver', messageID: 'u2' });
         let seq = 0;
         const create = async (args: Record<string, unknown>) => {
-          const output = { args: structuredClone(args) };
-          await hooks['tool.execute.before']!({ sessionID: 'solver', tool: 'ctf_callback_create', callID: `cb-${++seq}` } as never, output as never);
-          const result = await hooks.tool!.ctf_callback_create!.execute(output.args as never, context as never) as { output: string };
+          const result = await plugin.run('callback.create', structuredClone(args), { sessionID: 'solver', messageID: 'm1', callID: `cb-${++seq}`, signal: new AbortController().signal });
           return JSON.parse(result.output) as { url: string };
         };
         const first = await create(staticArgs);
@@ -730,7 +725,7 @@ describe('5. P3 session active cap: pass-through and per-instance isolation', ()
         observed.opened = 1;
         for (let i = 0; i < 5; i++) { await create({ protocol: 'http' }); observed.opened++; }
         observed.denial = await create({ protocol: 'http' }).then(() => 'created', e => (e as Error).message);
-        await hooks['tool.execute.after']!({ sessionID: rootId, tool: 'task', callID: 'disp', args: {} }, { title: 'done', output: '<task id="solver" state="completed">\n</task>', metadata: { parentSessionId: rootId, sessionId: 'solver' } });
+        await plugin.toolAfter({ sessionID: rootId, tool: 'task', callID: 'disp', output: '<task id="solver" state="completed">\n</task>', metadata: { parentSessionId: rootId, sessionId: 'solver' } });
       }
     });
 

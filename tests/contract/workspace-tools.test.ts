@@ -4,8 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile 
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { tool } from '@opencode-ai/plugin';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import {
   WorkspaceRefused, diffWorkspace, listWorkspace, readWorkspace, searchWorkspace, writeWorkspace
 } from '../../apps/launcher/src/workspace-tools.js';
@@ -135,8 +134,7 @@ describe('workspace.diff: saved literal lines only', () => {
   });
 
   it('requires two root-qualified paths in the plugin schema', () => {
-    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['workspace.diff'] });
-    const schema = tool.schema.object(hooks.tool!['ctf_workspace_diff']!.args);
+    const schema = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['workspace.diff'] }).schemaOf('workspace.diff');
     expect(schema.safeParse({ a: 'work/before.txt', b: 'published/snapshot.bin' }).success).toBe(true);
     for (const args of [{}, { a: 'work/a' }, { a: '.', b: 'work/b' }, { a: 'a', b: 'work/b' }, { a: 'work/a', b: '/tmp/b' }]) {
       expect(schema.safeParse(args).success).toBe(false);
@@ -261,8 +259,7 @@ describe('workspace tools (G-V3)', () => {
     for (const args of [{}, { needle: '' }, { needles: [] }, { needles: [''] }, { needles: ['ok', 1] }, { needles: 'ok' }, { needles: null }]) {
       await expect(searchWorkspace(roots, args)).rejects.toBeInstanceOf(WorkspaceRefused);
     }
-    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['workspace.search'] });
-    const schema = tool.schema.object(hooks.tool!['ctf_workspace_search']!.args);
+    const schema = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['workspace.search'] }).schemaOf('workspace.search');
     expect(schema.safeParse({ needle: 'ok' }).success).toBe(true);
     expect(schema.safeParse({ needle: '' }).success).toBe(false);
     expect(schema.safeParse({ needles: ['alpha', 'beta'] }).success).toBe(true);

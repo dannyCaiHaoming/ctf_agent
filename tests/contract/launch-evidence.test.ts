@@ -3,7 +3,7 @@ import { cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/pr
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness, hostPluginOptions } from './helpers/v2-plugin-test-harness.js';
 
 const fake = vi.hoisted(() => ({ start: vi.fn(), failWrite: '' }));
 vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedOpenCode: fake.start }));
@@ -27,12 +27,12 @@ let dir: string;
 let mode: string;
 let reads: number;
 let childGets: number;
-let config: { plugin: Array<[string, { controlUrl: string; controlToken: string }]> };
+let config: { plugins: Array<{ package: string; options: Record<string, unknown> }>; agents?: Record<string, Record<string, unknown>> };
 let client: ReturnType<typeof makeClient>;
 let close: ReturnType<typeof vi.fn>;
 const error = (text: string) => new Error(`${text}: ${SECRET}`);
 function makeClient() {
-  return { app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
+  return { track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
     create: async () => ({ data: { id: 'root' } }),
     promptAsync: async () => ({}),
     get: async ({ sessionID }: { sessionID: string }) => {
@@ -75,26 +75,25 @@ afterEach(async () => { vi.restoreAllMocks();fake.failWrite = ''; delete process
 async function run(failInStart = false, deadlineMs?: number, product?: string) {
   const childRole = mode === 'recon-cap' ? 'recon' : 'domain-solver';
   return launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs, ...(product ? { product } : {}), onStarted: async ({ rootId }) => {
-    const opts = config.plugin[0]![1];
-    const hooks = createCtfAgentHooks({ ...opts, tools: [] });
-    await hooks['chat.params']!({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' } } as never, { maxOutputTokens: 1000 } as never);
+    const opts = hostPluginOptions(config);
+    const h = createPluginHarness({ ...opts, tools: [] });
+    await h.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
     await fetch(opts.controlUrl, { method: 'POST', headers: { authorization: `Bearer ${opts.controlToken}` },
       body: JSON.stringify({ sessionID: rootId, operation: 'tool.execute', input: { tool: 'challenge.assign', args: { role: childRole, challenge: 'offline' } } }) });
-    await hooks['tool.execute.before']!({ sessionID: rootId, tool: 'task', callID: 'dispatch' }, { args: { subagent_type: childRole } });
+    await h.toolBefore({ sessionID: rootId, tool: 'task', callID: 'dispatch', input: { subagent_type: childRole } });
     if (mode !== 'pending') {
-      await hooks['chat.message']!({ sessionID: 'child', agent: childRole } as never, {} as never);
+      await h.prompt({ sessionID: 'child', agent: childRole, messageID: 'user-child' });
       if (mode === 'recon-cap') {
-        const turn = () => hooks['chat.params']!({ sessionID: 'child', agent: 'recon', model: { providerID: 'fake', id: 'model' } } as never, { maxOutputTokens: 1000 } as never);
+        const turn = () => h.context({ sessionID: 'child', agent: 'recon', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
         await turn(); await turn();
-        await expect(hooks['tool.execute.before']!({ sessionID: 'child', tool: 'ctf_job_run', callID: 'pre-cap' }, { args: { argv: ['true'] } })).resolves.toBeUndefined();
+        await expect(h.toolBefore({ sessionID: 'child', tool: 'ctf_job_run', callID: 'pre-cap', input: { argv: ['true'] } })).resolves.toEqual({ argv: ['true'] });
         await turn();
-        await expect(hooks['tool.execute.before']!({ sessionID: 'child', tool: 'ctf_job_run', callID: 'closure' }, { args: { argv: ['true'] } })).rejects.toThrow('recon closure: exploration disabled');
+        await expect(h.toolBefore({ sessionID: 'child', tool: 'ctf_job_run', callID: 'closure', input: { argv: ['true'] } })).rejects.toThrow('recon closure: exploration disabled');
         await turn(); await turn();
         await expect(turn()).rejects.toThrow(/recon closure.*exhausted/);
       }
-      const output = {title:'done', output:'native terminal', metadata:{parentSessionId:rootId, sessionId:'child'}};
-      await hooks['tool.execute.after']!({ sessionID: rootId, tool: 'task', callID: 'dispatch', args: {} }, output);
-      if (mode === 'recon-cap') expect(output.output).toContain('recon closure: model-call budget exhausted');
+      const after = await h.toolAfter({ sessionID: rootId, tool: 'task', callID: 'dispatch', output: 'native terminal', metadata: { parentSessionId: rootId, sessionId: 'child' } });
+      if (mode === 'recon-cap') expect(after.output).toContain('recon closure: model-call budget exhausted');
     }
     if (failInStart) throw error('original run failed');
   } });
@@ -125,7 +124,7 @@ describe('launch failure evidence with SDK stand-in only', () => {
     await cp(join(process.cwd(), 'product'), reconProduct, { recursive: true });
     const cfgPath = join(reconProduct, 'opencode', 'opencode.json');
     const cfg = JSON.parse(await readFile(cfgPath, 'utf8'));
-    delete cfg.agent.recon.disable;
+    delete cfg.agents.recon.disabled;
     await writeFile(cfgPath, JSON.stringify(cfg, null, 2));
     expect(await run(false, undefined, reconProduct)).toMatchObject({ code: 0, status: 'completed' });
     const executions = await json('evidence/task-executions.json');
@@ -428,15 +427,15 @@ describe('runtime agent options', () => {
     if (agent !== undefined) value.agent = agent;
     await writeFile(path, JSON.stringify(value));
   };
-  const productAgents = async () => JSON.parse(await readFile(join(process.cwd(), 'product/opencode/opencode.json'), 'utf8')).agent;
+  const productAgents = async () => JSON.parse(await readFile(join(process.cwd(), 'product/opencode/opencode.json'), 'utf8')).agents;
   const thinking = { type: 'disabled' };
   it('merges options over same-name product agent and leaves other agents unchanged', async () => {
     await setRuntimeAgent({ 'domain-solver': { options: { thinking } }, recon: { options: { reasoningEffort: 'low' } } });
     expect(await run()).toMatchObject({ code: 0, status: 'completed' });
     const base = await productAgents();
-    const agent = (config as unknown as { agent: Record<string, Record<string, unknown>> }).agent;
-    expect(agent['domain-solver']).toEqual({ ...base['domain-solver'], options: { ...base['domain-solver']?.options, thinking } });
-    expect(agent.recon).toEqual({ ...base.recon, options: { ...base.recon?.options, reasoningEffort: 'low' } });
+    const agent = config.agents as Record<string, Record<string, any>>;
+    expect(agent['domain-solver']).toEqual({ ...base['domain-solver'], request: { ...base['domain-solver']?.request, body: { ...base['domain-solver']?.request?.body, thinking } } });
+    expect(agent.recon).toEqual({ ...base.recon, request: { ...base.recon?.request, body: { ...base.recon?.request?.body, reasoningEffort: 'low' } } });
     expect(agent.build).toEqual(base.build);
     const record = await checkEvidence();
     expect(record.agentOptions).toEqual({ 'domain-solver': { thinking }, recon: { reasoningEffort: 'low' } });
@@ -445,10 +444,10 @@ describe('runtime agent options', () => {
     const product = join(dir, 'product');
     await mkdir(join(product, 'opencode', 'agents'), { recursive: true });
     await writeFile(join(product, 'opencode', 'agents', 'demo.md'), '---\ndescription: d\nmode: subagent\n---\nbody\n');
-    await writeFile(join(product, 'opencode', 'opencode.json'), JSON.stringify({ agent: { demo: { description: 'kept', options: { a: 1, b: 2 } } } }));
+    await writeFile(join(product, 'opencode', 'opencode.json'), JSON.stringify({ agents: { demo: { description: 'kept', request: { body: { a: 1, b: 2 } } } } }));
     await setRuntimeAgent({ demo: { options: { b: 3, c: 4 } } });
     expect(await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', product })).toMatchObject({ code: 0 });
-    expect((config as unknown as { agent: unknown }).agent).toEqual({ demo: { description: 'kept', options: { a: 1, b: 3, c: 4 } } });
+    expect(config.agents).toEqual({ demo: { description: 'kept', request: { body: { a: 1, b: 3, c: 4 } } } });
   });
   it.each([
     ['prompt', { 'domain-solver': { prompt: 'x' } }],
@@ -463,7 +462,7 @@ describe('runtime agent options', () => {
   });
   it('without runtime agent leaves the product agent config unchanged and records no options', async () => {
     expect(await run()).toMatchObject({ code: 0 });
-    expect((config as unknown as { agent: unknown }).agent).toEqual((await productAgents()));
+    expect(config.agents).toEqual((await productAgents()));
     const record = await checkEvidence();
     expect(record.agentOptions).toEqual({});
     expect(record.configuredAgentModels).toEqual({});

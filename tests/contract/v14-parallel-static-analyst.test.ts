@@ -76,19 +76,21 @@ const payloadOf = (projection: { text: string }) => JSON.parse(projection.text.s
 
 describe('V14-2B static-analyst is off in four layers', () => {
   it('the product entry is disabled, names no model and allows exactly the read-only tools', () => {
-    const entry = JSON.parse(readFileSync(join(REPO, 'product/opencode/opencode.json'), 'utf8')).agent[ROLE];
-    expect(entry.disable).toBe(true);
+    const entry = JSON.parse(readFileSync(join(REPO, 'product/opencode/opencode.json'), 'utf8')).agents[ROLE];
+    expect(entry.disabled).toBe(true);
     expect(entry).not.toHaveProperty('model');
     expect(readFileSync(join(REPO, 'product/opencode/agents/static-analyst.md'), 'utf8').split('---')[1]).not.toMatch(/^model:/m);
-    expect(entry.permission).toEqual({ '*': 'deny', doom_loop: 'allow', ...Object.fromEntries(['read', 'skill', 'ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view',
-      'ctf_workspace_diff', 'ctf_artifact_read', 'ctf_experience_search', 'ctf_experience_read'].map(k => [k, 'allow'])) });
+    expect(entry.permissions).toEqual([{ action: '*', resource: '*', effect: 'deny' }, ...['doom_loop', 'read', 'skill', 'ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view',
+      'ctf_workspace_diff', 'ctf_artifact_read', 'ctf_experience_search', 'ctf_experience_read'].map(action => ({ action, resource: '*', effect: 'allow' }))]);
   });
 
   it('the launcher lifts the marker for an exact true only and never changes its input', () => {
-    const agent = { [ROLE]: { disable: true, permission: { '*': 'deny' } }, recon: { disable: true } }, before = structuredClone(agent);
+    const agent = { [ROLE]: { disabled: true, permissions: [{ action: '*', resource: '*', effect: 'deny' }] }, recon: { disabled: true } }, before = structuredClone(agent);
     for (const budget of [{}, { allowParallelStaticAnalysis: false }, { allowParallelStaticAnalysis: 'true' as never }]) expect(applyStaticAnalystOptIn(agent, budget)).toEqual(before);
-    expect(applyStaticAnalystOptIn(agent, ON)).toEqual({ [ROLE]: { permission: { '*': 'deny' } }, recon: { disable: true } });
+    expect(applyStaticAnalystOptIn(agent, ON)).toEqual({ [ROLE]: { permissions: [{ action: '*', resource: '*', effect: 'deny' }] }, recon: { disabled: true } });
     expect(agent).toEqual(before);
+    // A legacy v1 spelling is lifted the same way (never left half-disabled).
+    expect(applyStaticAnalystOptIn({ [ROLE]: { disable: true } }, ON)).toEqual({ [ROLE]: {} });
   });
 
   it.each([[{}], [{ allowParallelStaticAnalysis: false }]])('the host refuses declaration, dispatch, binding, tools and admission with %j', async budget => {

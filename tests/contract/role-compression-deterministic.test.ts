@@ -65,12 +65,15 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
     expect(ROLES).toHaveLength(10); // historical parse set stays whole
     expect(extractDisabledRoles({recon: {disable: true}, intake: {disable: true, description: 'x'}, coordinator: {mode: 'primary'}, strategy: {disable: 'true'}, unknown: {disable: true}}))
       .toEqual(['intake', 'recon']);
+    // V15: the native v2 key is `disabled`; the v1 spelling is still read so a legacy map never re-enables a role.
+    expect(extractDisabledRoles({recon: {disabled: true}, intake: {disabled: true, description: 'x'}, coordinator: {mode: 'primary'}, strategy: {disabled: 'true'}, engineer: {disabled: false, disable: true}, unknown: {disabled: true}}))
+      .toEqual(['intake', 'recon', 'engineer']);
     for (const value of [undefined, null, 'agent', [], {recon: null}]) expect(extractDisabledRoles(value)).toEqual([]);
     expect(START_MESSAGE).not.toContain('Intake');
     const product = join(__dirname, '../../product/opencode/opencode.json');
     if (existsSync(product)) {
-      const config = JSON.parse(readFileSync(product, 'utf8')) as {agent?: unknown};
-      expect(extractDisabledRoles(config.agent).sort()).toEqual([...PRODUCT_DISABLED_ROLES, 'static-analyst'].sort()); // V14: opt-in role, shipped disabled
+      const config = JSON.parse(readFileSync(product, 'utf8')) as {agents?: unknown};
+      expect(extractDisabledRoles(config.agents).sort()).toEqual([...PRODUCT_DISABLED_ROLES, 'static-analyst'].sort()); // V14: opt-in role, shipped disabled
     }
   });
 

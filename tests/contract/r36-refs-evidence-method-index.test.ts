@@ -10,7 +10,8 @@ import {
   COMPACT_HEAD_CHARS, formatCompactMethodIndexLine, formatMethodIndex, formatMethodIndexLine, KNOWN_SKILL_CATEGORIES, loadInstalledSkills,
   METHOD_INDEX_MAX_BYTES, SKILL_REFERENCES_MAX_BYTES, skillCategory, type InstalledSkill
 } from '../../apps/launcher/src/method-index.js';
-import { createCtfAgentHooks, managedToolId } from '../../apps/opencode-plugin/src/index.js';
+import { managedToolId } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 
 // r36 A1/A2/A3: unnamed reference delivery without blind fill, settled http/job refs as workbook evidence, bounded two-layer method_index.
 // Synthetic skills, synthetic outputs and offline services only; no target service, no model.
@@ -461,8 +462,8 @@ describe('r36 A2: settled http/job resource refs as workbook evidence_refs', () 
   });
 
   it('refusal text and the recon.note description name http/job resource refs', () => {
-    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['recon.note'] });
-    const description = (hooks.tool as Record<string, { description: string } | undefined>)[managedToolId('recon.note')]!.description;
+    const hooks = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['recon.note'] });
+    const description = hooks.description(managedToolId('recon.note'));
     expect(description.endsWith('evidence_refs: artifact refs, http/job resource refs, or episode:id@version / lesson:id@version. No secrets.')).toBe(true);
     expect(EVIDENCE_REFUSAL.startsWith('evidence_refs must be complete refs')).toBe(true);
   });

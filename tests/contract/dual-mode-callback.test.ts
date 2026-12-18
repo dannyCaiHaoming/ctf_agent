@@ -28,7 +28,7 @@ import {
   MAX_EVENT_BYTES,
   MAX_EVENTS_PER_CHANNEL
 } from '../../apps/launcher/src/callback-tools.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness, hostPluginOptions, schemaKeys } from './helpers/v2-plugin-test-harness.js';
 
 const hasOpenssl = spawnSync('openssl', ['version']).status === 0;
 const CONTROL_SECRET = 'synthetic-control-secret-0123456789';
@@ -376,6 +376,7 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
     let capturedOpts!: { controlUrl: string; controlToken: string };
     const client = {
       app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
+      track: () => undefined,
       session: {
         create: async () => ({ data: { id: 'root' } }),
         promptAsync: async () => ({}),
@@ -392,10 +393,10 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
         abort: async () => ({ data: true })
       }
     };
-    fakeBridge.start.mockImplementation(async (opts: { config: { plugin: Array<[string, { controlUrl: string; controlToken: string }]> }; environment?: Record<string, string> }) => {
+    fakeBridge.start.mockImplementation(async (opts: { config: unknown; environment?: Record<string, string> }) => {
       // Never inject OAST token into OpenCode process env.
       expect(JSON.stringify(opts.environment ?? {})).not.toContain(OAST_SECRET);
-      capturedOpts = opts.config.plugin[0]![1];
+      capturedOpts = hostPluginOptions(opts.config);
       return { client, close: async () => {}, version: 'fake-1' };
     });
 
@@ -407,14 +408,14 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
       runId: 'r-oast',
       deadlineMs: 8000,
       onStarted: async ({ rootId }) => {
-        const hooks = createCtfAgentHooks({ ...capturedOpts, tools: ['challenge.list', 'callback.create', 'callback.poll'] });
-        await hooks['chat.params']!({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' } } as never, { maxOutputTokens: 1000 } as never);
+        const h = createPluginHarness({ ...capturedOpts, tools: ['challenge.list', 'callback.create', 'callback.poll'] });
+        await h.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
         await fetch(capturedOpts.controlUrl, {
           method: 'POST', headers: { authorization: `Bearer ${capturedOpts.controlToken}` },
           body: JSON.stringify({ sessionID: rootId, operation: 'tool.execute', input: { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'web' } } })
         });
-        await hooks['tool.execute.before']!({ sessionID: rootId, tool: 'task', callID: 'disp' }, { args: { subagent_type: 'domain-solver' } });
-        await hooks['chat.message']!({ sessionID: 'solver', agent: 'domain-solver' } as never, {} as never);
+        await h.toolBefore({ sessionID: rootId, tool: 'task', callID: 'disp', input: { subagent_type: 'domain-solver' } });
+        await h.prompt({ sessionID: 'solver', agent: 'domain-solver', messageID: 'u2' });
 
         const created = await fetch(capturedOpts.controlUrl, {
           method: 'POST', headers: { authorization: `Bearer ${capturedOpts.controlToken}` },
@@ -427,7 +428,7 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
           body: JSON.stringify({ sessionID: 'solver', operation: 'tool.execute', input: { tool: 'callback.poll', callID: 'cb2', args: { channel: created.result.channel } } })
         }).then(r => r.json()) as { result: Record<string, unknown> };
         pollResult = polled.result;
-        await hooks['tool.execute.after']!({ sessionID: rootId, tool: 'task', callID: 'disp', args: {} }, { title: 'done', output: '<task id="solver" state="completed">\n</task>', metadata: { parentSessionId: rootId, sessionId: 'solver' } });
+        await h.toolAfter({ sessionID: rootId, tool: 'task', callID: 'disp', output: '<task id="solver" state="completed">\n</task>', metadata: { parentSessionId: rootId, sessionId: 'solver' } });
       }
     });
 
@@ -834,14 +835,14 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
     await expect(exec('rec', 'callback.close', { channel: created.channel })).resolves.toMatchObject({ closed: true });
 
     // Plugin registration check: strictly Tier-1 fields only, zero Tier-2 custom response/redirect args.
-    const hooks = createCtfAgentHooks({
+    const h = createPluginHarness({
       controlUrl: 'http://127.0.0.1:43210/control',
       controlToken: 'x'.repeat(40),
       tools: ['callback.create', 'callback.poll', 'callback.close']
     });
-    expect(Object.keys(hooks.tool!).sort()).toEqual(['ctf_callback_close', 'ctf_callback_create', 'ctf_callback_poll']);
-    expect(Object.keys(hooks.tool!.ctf_callback_create!.args).sort()).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
-    expect(Object.keys(hooks.tool!.ctf_callback_poll!.args).sort()).toEqual(['channel', 'cursor', 'limit', 'wait_ms']);
-    expect(Object.keys(hooks.tool!.ctf_callback_close!.args).sort()).toEqual(['channel']);
+    expect(h.toolIds()).toEqual(['ctf_callback_close', 'ctf_callback_create', 'ctf_callback_poll']);
+    expect(schemaKeys('callback.create')).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
+    expect(schemaKeys('callback.poll')).toEqual(['channel', 'cursor', 'limit', 'wait_ms']);
+    expect(schemaKeys('callback.close')).toEqual(['channel']);
   });
 });

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { agentPermission, readProductConfig, ruleEffect } from './helpers/v2-plugin-test-harness.js';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile, chmod } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
@@ -129,14 +130,17 @@ describe('intake tools: listing (criterion 5)', () => {
 
 describe('visibility configuration (criterion 6)', () => {
   it('allows the two tools for intake only', async () => {
-    const config = JSON.parse(await readFile(join(__dirname, '..', '..', 'product', 'opencode', 'opencode.json'), 'utf8')) as { permission: Record<string, string>; agent: Record<string, { permission?: Record<string, string> }> };
+    const config = readProductConfig(join(__dirname, '..', '..', 'product', 'opencode', 'opencode.json'));
     const tools = ['ctf_challenge_list', 'ctf_challenge_read'];
-    for (const tool of tools) expect(config.permission[tool]).toBeUndefined();
-    expect(config.permission['*']).toBe('deny');
-    for (const [name, agent] of Object.entries(config.agent)) {
-      if (agent.permission === undefined) continue;
-      for (const tool of tools) expect(agent.permission[tool] === 'allow', `${name} ${tool}`).toBe(name === 'intake');
-      if (name !== 'intake') expect(agent.permission['*']).toBe('deny');
+    for (const tool of tools) expect(config.permissions.some(rule => rule.action === tool)).toBe(false);
+    expect(ruleEffect(config.permissions, 'ctf_challenge_list')).toBe('deny');
+    let checked = 0;
+    for (const [name, agent] of Object.entries(config.agents)) {
+      if (agent.permissions === undefined) continue;
+      checked++;
+      for (const tool of tools) expect(agentPermission(config, name, tool) === 'allow', `${name} ${tool}`).toBe(name === 'intake');
+      if (name !== 'intake') expect(agent.permissions[0]).toEqual({ action: '*', resource: '*', effect: 'deny' });
     }
+    expect(checked).toBeGreaterThan(1);
   });
 });

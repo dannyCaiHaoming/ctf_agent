@@ -1,5 +1,12 @@
-import { tool, type Hooks } from '@opencode-ai/plugin';
-import type { ToolResult } from '@opencode-ai/plugin/tool';
+import { createHash } from 'node:crypto';
+import { Schema } from 'effect';
+import { Plugin } from '@opencode/plugin';
+
+/**
+ * V15 §3.3: the host foundation plugin for OpenCode v2.5.1. It decides nothing: it forwards to the authenticated
+ * loopback control service and obeys. Any transport failure, malformed reply or silence is a denial.
+ * Only `@opencode/plugin`, `effect` and Node built-ins are imported.
+ */
 
 export interface CTFPluginOptions {
   controlUrl: string;
@@ -15,107 +22,157 @@ export interface CTFPluginOptions {
 }
 
 export const pluginId = 'ctf-agent-host-foundation';
+export const managedToolId = (name: string) => `ctf_${name.replaceAll('.', '_')}`;
 
 type DecisionFacts = { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean };
+type CompletionDisplay = { ref: string; role: string; completeness: string; reason: string; finish: string | null; textChars: number | null; source: string; decisionFacts?: DecisionFacts };
 const duration = (ms: number) => { const t = Math.floor(Math.max(0, ms) / 1000), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60; return h ? `${h}h${String(m).padStart(2, '0')}m${String(sec).padStart(2, '0')}s` : `${m}m${String(sec).padStart(2, '0')}s`; };
 /** Numbers only; the host supplies the facts and no suggested action is rendered. */
 const decisionLine = (f?: DecisionFacts) => f ? `\ndecision facts: remaining=${duration(f.remainingMs)}, turn=${duration(f.turnMs)}, dispatches=${Object.entries(f.dispatches).map(([role, n]) => `${role}×${n}`).join(', ') || 'none'}, packaged=${f.packaged ? 'yes' : 'no'}${typeof f.remainingJobs === 'number' ? `, jobs_left=${f.remainingJobs}` : ''}${f.criticNotesWritten === 0 ? ', critic_notes_written=0' : ''}${typeof f.closuresSinceReview === 'number' && f.closuresSinceReview > 0 ? `, closures_since_review=${f.closuresSinceReview}` : ''}${typeof f.unreviewedRefutations === 'number' && f.unreviewedRefutations > 0 ? `, unreviewed_refutations=${f.unreviewedRefutations}` : ''}${f.criticReviewRecommended === true ? ', critic_review_recommended=true' : ''}` : '';
 const withoutDecisionFacts = <T extends { decisionFacts?: unknown }>(d: T) => { const { decisionFacts: _omit, ...rest } = d; return rest; };
+const RESULT_CAVEAT = '\nExecution ended does not imply a complete report; complete does not imply correct or solved.';
+const completionText = (fact: CompletionDisplay) => '[CTF host result facts] ' + JSON.stringify(withoutDecisionFacts(fact)) + RESULT_CAVEAT + decisionLine(fact.decisionFacts);
+const syncText = (display: { decisionFacts?: DecisionFacts }) => '[CTF host synchronous result facts] ' + JSON.stringify(withoutDecisionFacts(display)) + RESULT_CAVEAT + decisionLine(display.decisionFacts);
 
-const packageEntry={path:tool.schema.string(),purpose:tool.schema.enum(['script','input','evidence'])};
-const reportSelection={start:tool.schema.number().int().nonnegative().optional(),end:tool.schema.number().int().nonnegative().optional(),necessary:tool.schema.boolean(),context:tool.schema.string()};
-const diffPath = tool.schema.string().refine(path => {
+// -----------------------------------------------------------------------------------------------------------------
+// Managed tool schemas (Effect Schema). Plain structs drop unknown top-level keys like before; `strictStruct` keeps
+// every key through decoding and then refuses any key it does not declare, so nothing is stripped before
+// `execute.before` and both layers fail closed.
+// -----------------------------------------------------------------------------------------------------------------
+
+type AnySchema = Schema.Top;
+type Fields = Schema.Struct.Fields;
+const opt = <S extends AnySchema>(schema: S) => Schema.optionalKey(schema);
+const str = Schema.String;
+const bool = Schema.Boolean;
+const strMax = (max: number) => Schema.String.check(Schema.isMaxLength(max));
+const strMin = (min: number) => Schema.String.check(Schema.isMinLength(min));
+const strLen = (min: number, max: number) => Schema.String.check(Schema.isMinLength(min), Schema.isMaxLength(max));
+const intMin = (min: number) => Schema.Int.check(Schema.isGreaterThanOrEqualTo(min));
+const intRange = (min: number, max: number) => Schema.Int.check(Schema.isGreaterThanOrEqualTo(min), Schema.isLessThanOrEqualTo(max));
+const nonNegative = intMin(0);
+const positive = intMin(1);
+const literals = <const L extends readonly [string, ...string[]]>(values: L) => Schema.Literals(values);
+const list = <S extends AnySchema>(item: S, bounds: { min?: number; max?: number } = {}) => {
+  const base = Schema.Array(item);
+  if (bounds.min !== undefined && bounds.max !== undefined) return base.check(Schema.isMinLength(bounds.min), Schema.isMaxLength(bounds.max));
+  if (bounds.max !== undefined) return base.check(Schema.isMaxLength(bounds.max));
+  if (bounds.min !== undefined) return base.check(Schema.isMinLength(bounds.min));
+  return base;
+};
+const url = Schema.String.check(Schema.makeFilter((value: string) => URL.canParse(value) || 'Invalid url'));
+const uuid = Schema.String.check(Schema.isPattern(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/));
+const diffPath = Schema.String.check(Schema.makeFilter((path: string) => {
   const segments = path.split('/');
-  return !path.includes('\\') && !path.includes('\0') &&
+  return (!path.includes('\\') && !path.includes('\0') &&
     ['materials', 'work', 'published'].includes(segments[0]!) && segments.length > 1 &&
-    segments.every(segment => segment !== '' && segment !== '.' && segment !== '..');
-}, 'Use a root-qualified file path under materials/, work/, published/ or (read-only, when callbacks are configured) callbacks/.');
-const schemas = {
-  'recon.note': {kind:tool.schema.enum(['decision','handoff']).optional(),related_ids:tool.schema.array(tool.schema.number().int().positive()).max(40).optional(),evidence_refs:tool.schema.array(tool.schema.string()).max(32).optional(),observation:tool.schema.string().max(4000).optional(),assessment:tool.schema.string().max(4000).optional(),next_action:tool.schema.string().max(4000).optional(),next_reason:tool.schema.string().max(4000).optional(),slot:tool.schema.enum(['facts','hypotheses','refuted','questions','candidate']).optional(),text:tool.schema.string().max(300).optional(),status:tool.schema.string().max(40).optional(),scope:tool.schema.string().max(160).optional(),test:tool.schema.string().max(200).optional(),supersedes:tool.schema.number().int().positive().optional(),premises:tool.schema.array(tool.schema.object({statement:tool.schema.string().max(80),status:tool.schema.enum(['tested','assumed']),refs:tool.schema.array(tool.schema.string())}).strict()).max(4).optional(),challenge:tool.schema.string().max(128).optional()},
-  'recon.read': {kind:tool.schema.enum(['tool','decision','handoff']).optional(),after_id:tool.schema.number().int().nonnegative().optional(),ids:tool.schema.array(tool.schema.number().int().positive()).max(40).optional(),step_id:tool.schema.string().min(1).max(128).optional(),cursor:tool.schema.string().regex(/^[1-9]\d{0,9}:[1-9]\d{0,9}$/).optional(),start_sequence:tool.schema.number().int().nonnegative().optional(),end_sequence:tool.schema.number().int().positive().optional(),limit:tool.schema.number().int().min(1).max(40).optional()},
-  'experience.search': {query:tool.schema.string().min(1).max(500),tags:tool.schema.array(tool.schema.string()).max(32).optional(),kind:tool.schema.enum(['lesson','episode']).optional(),limit:tool.schema.number().int().min(1).max(8).optional()},
-  'experience.read': {kind:tool.schema.enum(['lesson','episode']),id:tool.schema.string().min(1).max(128),version:tool.schema.number().int().positive().optional(),cursor:tool.schema.string().optional()},
-  'progress.read': { limit: tool.schema.number().int().min(1).max(200).optional() },
-  'progress.note': {
-    stage: tool.schema.enum(['intake', 'recon', 'strategy', 'solve', 'engineering', 'verification', 'recovery', 'finalize']),
-    route: tool.schema.enum(['continue', 'redirect', 'stop_and_report']),
-    summary: tool.schema.string().min(1).max(800),
-    blocker: tool.schema.string().max(500).optional(),
-    repeatedRoute: tool.schema.string().max(500).optional(),
-    nextAction: tool.schema.string().max(500).optional(),
-    capabilityGap: tool.schema.object({ kind: tool.schema.enum(['skill', 'reference', 'tool', 'coordination', 'environment', 'harness_contract', 'unknown']), detail: tool.schema.string().min(1).max(500) }).optional(),
-    challenge: tool.schema.string().min(1).max(128).optional(),
-    reviewed_ids: tool.schema.array(tool.schema.number().int().positive()).max(32).optional(),
-    required_checks: tool.schema.array(tool.schema.string().min(1).max(160)).max(3).optional(),
-    skip_review_reason: tool.schema.string().min(1).max(300).optional()
-  },
-  'completion.request':{challenge:tool.schema.string(),version:tool.schema.string(),result:tool.schema.string().optional()},
-  'verification.report':{
-    judgment:tool.schema.enum(['verified','rejected','inconclusive']),mode:tool.schema.enum(['reproduce','recompute','evidence_audit','replay','llm','unable']),rationale:tool.schema.string(),sourceFlow:tool.schema.string(),
-    premises:tool.schema.array(tool.schema.object({statement:tool.schema.string(),status:tool.schema.enum(['assumed','unknown'])})).optional(),issues:tool.schema.array(tool.schema.string()).optional(),
-    requirements:tool.schema.object({continuousIntegrity:tool.schema.boolean(),declaredDependenciesOnly:tool.schema.boolean()}).optional(),
-    evidence:tool.schema.array(tool.schema.discriminatedUnion('kind',[
-      tool.schema.object({kind:tool.schema.literal('job'),job:tool.schema.string(),stream:tool.schema.enum(['stdout','stderr']),...reportSelection}),
-      tool.schema.object({kind:tool.schema.literal('artifact'),ref:tool.schema.string(),...reportSelection})
-    ])).optional(),comparison:tool.schema.object({evidence:tool.schema.number().int().nonnegative(),start:tool.schema.number().int().nonnegative().optional(),end:tool.schema.number().int().nonnegative().optional(),match:tool.schema.enum(['exact','trimmed','line']).optional()}).optional()
-  },
-  'verification.read':{challenge:tool.schema.string(),version:tool.schema.string(),result:tool.schema.string(),cursor:tool.schema.string().optional()},
-  'package.prepare': {},
-  'package.publish': {candidate:tool.schema.object({ref:tool.schema.string(),start:tool.schema.number().int().nonnegative().optional(),end:tool.schema.number().int().nonnegative().optional()}),files:tool.schema.array(tool.schema.discriminatedUnion('kind',[tool.schema.object({kind:tool.schema.literal('artifact'),ref:tool.schema.string(),...packageEntry}),tool.schema.object({kind:tool.schema.literal('material'),name:tool.schema.string(),...packageEntry})])).max(32).optional(),argv:tool.schema.array(tool.schema.string()).max(32).optional(),extraction:tool.schema.string(),premises:tool.schema.array(tool.schema.string()).max(32).optional()},
-  'package.read': {version:tool.schema.string(),component:tool.schema.enum(['manifest','candidate','file']),path:tool.schema.string().optional(),cursor:tool.schema.string().optional()},
-  'artifact.publish': {source:tool.schema.enum(['file','job','http']),path:tool.schema.string().optional(),job:tool.schema.string().optional(),stream:tool.schema.enum(['stdout','stderr']).optional(),resource:tool.schema.string().optional(),start:tool.schema.number().int().nonnegative().optional(),end:tool.schema.number().int().nonnegative().optional()},
-  'artifact.read': {ref:tool.schema.string(),cursor:tool.schema.string().optional(),challenge:tool.schema.string().min(1).max(128).optional(),stream:tool.schema.enum(['stdout', 'stderr']).optional()},
-  'challenge.assign': { role: tool.schema.enum(['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst']), challenge: tool.schema.string().min(1), version:tool.schema.string().optional() },
-  'challenge.unassign': { role: tool.schema.enum(['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst']) },
-  'workspace.list': { path: tool.schema.string().optional() },
-  'workspace.read': { path: tool.schema.string(), cursor: tool.schema.string().optional() },
-  'workspace.view': { path: diffPath },
-  'workspace.search': { path: tool.schema.string().optional(), needle: tool.schema.string().min(1).optional(), needles: tool.schema.array(tool.schema.string().min(1)).min(1).optional() },
-  'workspace.diff': { a: diffPath, b: diffPath },
-  'workspace.write': { path: tool.schema.string(), content: tool.schema.string(), encoding: tool.schema.enum(['utf8', 'base64']).optional() },
-  'task.stop': { task_id: tool.schema.string().min(1).max(128) },
-  'job.run': { preparation:tool.schema.string().optional(), argv: tool.schema.array(tool.schema.string()).min(1).max(32), timeout_ms: tool.schema.number().int().positive().max(600000).optional(), wait_ms: tool.schema.number().int().min(0).max(30000).optional() },
-  'job.read': { job: tool.schema.string().uuid(), stream: tool.schema.enum(['stdout', 'stderr']), cursor: tool.schema.string().optional() },
-  'job.cancel': { job: tool.schema.string().uuid() },
-  'http.request': { url: tool.schema.string().url(), method: tool.schema.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']).optional(),
-    body: tool.schema.string().max(65536).optional(), body_base64: tool.schema.string().optional(), body_path: tool.schema.string().min(1).max(512).optional(), headers: tool.schema.record(tool.schema.string(), tool.schema.string()).optional(),
-    follow_redirects: tool.schema.boolean().optional(), use_cookies: tool.schema.boolean().optional(), timeout_ms: tool.schema.number().int().positive().max(60000).optional(),
-    body_pacing: tool.schema.object({ chunk_bytes: tool.schema.number().int().min(1).max(65536), interval_ms: tool.schema.number().int().min(100).max(30000) }).strict().optional() },
-  'http.batch': { requests: tool.schema.array(tool.schema.object({
-      url: tool.schema.string().url(), method: tool.schema.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']).optional(),
-      body: tool.schema.string().max(65536).optional(), body_base64: tool.schema.string().optional(), body_path: tool.schema.string().min(1).max(512).optional(),
-      headers: tool.schema.record(tool.schema.string(), tool.schema.string()).optional(), follow_redirects: tool.schema.boolean().optional(), use_cookies: tool.schema.boolean().optional()
-    })).min(2).max(8), timeout_ms: tool.schema.number().int().positive().max(60000).optional() },
-  'callback.create': { protocol: tool.schema.enum(['http', 'tcp']).optional(), label: tool.schema.string().max(120).optional(), responses: tool.schema.array(tool.schema.string()).max(8).optional(),
-    tcp_framing: tool.schema.object({ mode: tool.schema.enum(['chunk', 'delimiter', 'byte_count']).optional(), delimiter_base64: tool.schema.string().max(24).optional(), frame_bytes: tool.schema.number().int().min(1).max(8192).optional(), send_first_on_connect: tool.schema.boolean().optional(), close_after_last: tool.schema.boolean().optional() }).strict().optional(),
-    http_routes: tool.schema.array(tool.schema.object({ path: tool.schema.string().min(1).max(128), status: tool.schema.union([tool.schema.literal(200), tool.schema.literal(404)]).optional(), content_type: tool.schema.string().max(128).optional(), body_base64: tool.schema.string().max(87384) }).strict()).min(1).max(8).optional(),
-    http_response: tool.schema.object({ status: tool.schema.union([tool.schema.literal(200), tool.schema.literal(404)]).optional(), content_type: tool.schema.string().max(128).optional(), body_base64: tool.schema.string().max(87384) }).strict().optional() },
-  'callback.poll': { channel: tool.schema.string().uuid(), cursor: tool.schema.string().regex(/^\d{1,10}$/).optional(), limit: tool.schema.number().int().min(1).max(50).optional(), wait_ms: tool.schema.number().int().min(0).max(10000).optional() },
-  'callback.close': { channel: tool.schema.string().uuid() },
-  'challenge.list': {},
-  'challenge.read': { id: tool.schema.string().min(1), path: tool.schema.string().min(1), cursor: tool.schema.string().regex(/^\d{1,15}$/).optional() }
-};
-/** Tools whose arguments are closed at the plugin entry too: unknown top-level or nested keys are refused, never stripped. */
-const offsetArg=tool.schema.number().int().nonnegative();
+    segments.every(segment => segment !== '' && segment !== '.' && segment !== '..')) ||
+    'Use a root-qualified file path under materials/, work/, published/ or (read-only, when callbacks are configured) callbacks/.';
+}));
+
+/** Closed object: unknown keys survive decoding and are then refused; `refine` adds whole-object rules. */
+export function strictStruct<F extends Fields>(fields: F, refine?: (value: Record<string, unknown>) => true | string) {
+  return Schema.StructWithRest(Schema.Struct(fields), [Schema.Record(Schema.String, Schema.Unknown)]).pipe(Schema.check(Schema.makeFilter((value: object) => {
+    const record = value as Record<string, unknown>;
+    const unknown = Object.keys(record).filter(key => !Object.hasOwn(fields, key));
+    if (unknown.length) return `Unknown key(s): ${unknown.join(', ')}`;
+    return refine ? refine(record) : true;
+  })));
+}
 /** V4: both range sides or neither; never one side alone. */
-const bothOrNeither=(r:{start?:number;end?:number})=>(r.start===undefined)===(r.end===undefined);
-const strictArgs: Partial<Record<string, { safeParse(value: unknown): { success: boolean } }>> = {
-  'callback.create': tool.schema.object(schemas['callback.create']).strict(),
-  'package.publish': tool.schema.object({...schemas['package.publish'],
-    candidate:tool.schema.object({ref:tool.schema.string(),start:offsetArg.optional(),end:offsetArg.optional()}).strict().refine(bothOrNeither),
-    files:tool.schema.array(tool.schema.discriminatedUnion('kind',[tool.schema.object({kind:tool.schema.literal('artifact'),ref:tool.schema.string(),...packageEntry}).strict(),tool.schema.object({kind:tool.schema.literal('material'),name:tool.schema.string(),...packageEntry}).strict()])).max(32).optional()}).strict(),
-  'verification.report': tool.schema.object({...schemas['verification.report'],
-    premises:tool.schema.array(tool.schema.object({statement:tool.schema.string(),status:tool.schema.enum(['assumed','unknown'])}).strict()).optional(),
-    requirements:tool.schema.object({continuousIntegrity:tool.schema.boolean(),declaredDependenciesOnly:tool.schema.boolean()}).strict().optional(),
-    evidence:tool.schema.array(tool.schema.discriminatedUnion('kind',[
-      tool.schema.object({kind:tool.schema.literal('job'),job:tool.schema.string(),stream:tool.schema.enum(['stdout','stderr']),...reportSelection}).strict(),
-      tool.schema.object({kind:tool.schema.literal('artifact'),ref:tool.schema.string(),...reportSelection}).strict()
-    ])).optional(),
-    comparison:tool.schema.union([
-      tool.schema.object({evidence:offsetArg,start:offsetArg,end:offsetArg}).strict(),
-      tool.schema.object({evidence:offsetArg,match:tool.schema.enum(['exact','trimmed','line']).optional()}).strict()
-    ]).optional()}).strict()
+const bothOrNeither = (r: Record<string, unknown>) => (r.start === undefined) === (r.end === undefined) || 'Give both start and end, or neither';
+
+const packageEntry = { path: str, purpose: literals(['script', 'input', 'evidence']) };
+const reportSelection = { start: opt(nonNegative), end: opt(nonNegative), necessary: bool, context: str };
+const httpMethod = literals(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+const roles = literals(['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst']);
+const stream = literals(['stdout', 'stderr']);
+const callbackStatus = Schema.Literals([200, 404]);
+
+const schemas: Record<string, AnySchema> = {
+  'recon.note': Schema.Struct({ kind: opt(literals(['decision', 'handoff'])), related_ids: opt(list(positive, { max: 40 })), evidence_refs: opt(list(str, { max: 32 })),
+    observation: opt(strMax(4000)), assessment: opt(strMax(4000)), next_action: opt(strMax(4000)), next_reason: opt(strMax(4000)),
+    slot: opt(literals(['facts', 'hypotheses', 'refuted', 'questions', 'candidate'])), text: opt(strMax(300)), status: opt(strMax(40)), scope: opt(strMax(160)),
+    test: opt(strMax(200)), supersedes: opt(positive),
+    premises: opt(list(strictStruct({ statement: strMax(80), status: literals(['tested', 'assumed']), refs: list(str) }), { max: 4 })), challenge: opt(strMax(128)) }),
+  'recon.read': Schema.Struct({ kind: opt(literals(['tool', 'decision', 'handoff'])), after_id: opt(nonNegative), ids: opt(list(positive, { max: 40 })), step_id: opt(strLen(1, 128)),
+    cursor: opt(Schema.String.check(Schema.isPattern(/^[1-9]\d{0,9}:[1-9]\d{0,9}$/))), start_sequence: opt(nonNegative), end_sequence: opt(positive), limit: opt(intRange(1, 40)) }),
+  'experience.search': Schema.Struct({ query: strLen(1, 500), tags: opt(list(str, { max: 32 })), kind: opt(literals(['lesson', 'episode'])), limit: opt(intRange(1, 8)) }),
+  'experience.read': Schema.Struct({ kind: literals(['lesson', 'episode']), id: strLen(1, 128), version: opt(positive), cursor: opt(str) }),
+  'progress.read': Schema.Struct({ limit: opt(intRange(1, 200)) }),
+  'progress.note': Schema.Struct({
+    stage: literals(['intake', 'recon', 'strategy', 'solve', 'engineering', 'verification', 'recovery', 'finalize']),
+    route: literals(['continue', 'redirect', 'stop_and_report']),
+    summary: strLen(1, 800),
+    blocker: opt(strMax(500)),
+    repeatedRoute: opt(strMax(500)),
+    nextAction: opt(strMax(500)),
+    capabilityGap: opt(Schema.Struct({ kind: literals(['skill', 'reference', 'tool', 'coordination', 'environment', 'harness_contract', 'unknown']), detail: strLen(1, 500) })),
+    challenge: opt(strLen(1, 128)),
+    reviewed_ids: opt(list(positive, { max: 32 })),
+    required_checks: opt(list(strLen(1, 160), { max: 3 })),
+    skip_review_reason: opt(strLen(1, 300))
+  }),
+  'completion.request': Schema.Struct({ challenge: str, version: str, result: opt(str) }),
+  'verification.report': strictStruct({
+    judgment: literals(['verified', 'rejected', 'inconclusive']), mode: literals(['reproduce', 'recompute', 'evidence_audit', 'replay', 'llm', 'unable']), rationale: str, sourceFlow: str,
+    premises: opt(Schema.Array(strictStruct({ statement: str, status: literals(['assumed', 'unknown']) }))), issues: opt(Schema.Array(str)),
+    requirements: opt(strictStruct({ continuousIntegrity: bool, declaredDependenciesOnly: bool })),
+    evidence: opt(Schema.Array(Schema.Union([
+      strictStruct({ kind: Schema.Literal('job'), job: str, stream, ...reportSelection }),
+      strictStruct({ kind: Schema.Literal('artifact'), ref: str, ...reportSelection })
+    ]))),
+    comparison: opt(Schema.Union([
+      strictStruct({ evidence: nonNegative, start: nonNegative, end: nonNegative }),
+      strictStruct({ evidence: nonNegative, match: opt(literals(['exact', 'trimmed', 'line'])) })
+    ]))
+  }),
+  'verification.read': Schema.Struct({ challenge: str, version: str, result: str, cursor: opt(str) }),
+  'package.prepare': Schema.Struct({}),
+  'package.publish': strictStruct({
+    candidate: strictStruct({ ref: str, start: opt(nonNegative), end: opt(nonNegative) }, bothOrNeither),
+    files: opt(list(Schema.Union([strictStruct({ kind: Schema.Literal('artifact'), ref: str, ...packageEntry }), strictStruct({ kind: Schema.Literal('material'), name: str, ...packageEntry })]), { max: 32 })),
+    argv: opt(list(str, { max: 32 })), extraction: str, premises: opt(list(str, { max: 32 }))
+  }),
+  'package.read': Schema.Struct({ version: str, component: literals(['manifest', 'candidate', 'file']), path: opt(str), cursor: opt(str) }),
+  'artifact.publish': Schema.Struct({ source: literals(['file', 'job', 'http']), path: opt(str), job: opt(str), stream: opt(stream), resource: opt(str), start: opt(nonNegative), end: opt(nonNegative) }),
+  'artifact.read': Schema.Struct({ ref: str, cursor: opt(str), challenge: opt(strLen(1, 128)), stream: opt(stream) }),
+  'challenge.assign': Schema.Struct({ role: roles, challenge: strMin(1), version: opt(str) }),
+  'challenge.unassign': Schema.Struct({ role: roles }),
+  'workspace.list': Schema.Struct({ path: opt(str) }),
+  'workspace.read': Schema.Struct({ path: str, cursor: opt(str) }),
+  'workspace.view': Schema.Struct({ path: diffPath }),
+  'workspace.search': Schema.Struct({ path: opt(str), needle: opt(strMin(1)), needles: opt(list(strMin(1), { min: 1 })) }),
+  'workspace.diff': Schema.Struct({ a: diffPath, b: diffPath }),
+  'workspace.write': Schema.Struct({ path: str, content: str, encoding: opt(literals(['utf8', 'base64'])) }),
+  'task.stop': Schema.Struct({ task_id: strLen(1, 128) }),
+  'job.run': Schema.Struct({ preparation: opt(str), argv: list(str, { min: 1, max: 32 }), timeout_ms: opt(intRange(1, 600000)), wait_ms: opt(intRange(0, 30000)) }),
+  'job.read': Schema.Struct({ job: uuid, stream, cursor: opt(str) }),
+  'job.cancel': Schema.Struct({ job: uuid }),
+  'http.request': Schema.Struct({ url, method: opt(httpMethod),
+    body: opt(strMax(65536)), body_base64: opt(str), body_path: opt(strLen(1, 512)), headers: opt(Schema.Record(Schema.String, Schema.String)),
+    follow_redirects: opt(bool), use_cookies: opt(bool), timeout_ms: opt(intRange(1, 60000)),
+    body_pacing: opt(strictStruct({ chunk_bytes: intRange(1, 65536), interval_ms: intRange(100, 30000) })) }),
+  'http.batch': Schema.Struct({ requests: list(Schema.Struct({
+    url, method: opt(httpMethod),
+    body: opt(strMax(65536)), body_base64: opt(str), body_path: opt(strLen(1, 512)),
+    headers: opt(Schema.Record(Schema.String, Schema.String)), follow_redirects: opt(bool), use_cookies: opt(bool)
+  }), { min: 2, max: 8 }), timeout_ms: opt(intRange(1, 60000)) }),
+  'callback.create': strictStruct({ protocol: opt(literals(['http', 'tcp'])), label: opt(strMax(120)), responses: opt(list(str, { max: 8 })),
+    tcp_framing: opt(strictStruct({ mode: opt(literals(['chunk', 'delimiter', 'byte_count'])), delimiter_base64: opt(strMax(24)), frame_bytes: opt(intRange(1, 8192)), send_first_on_connect: opt(bool), close_after_last: opt(bool) })),
+    http_routes: opt(list(strictStruct({ path: strLen(1, 128), status: opt(callbackStatus), content_type: opt(strMax(128)), body_base64: strMax(87384) }), { min: 1, max: 8 })),
+    http_response: opt(strictStruct({ status: opt(callbackStatus), content_type: opt(strMax(128)), body_base64: strMax(87384) })) }),
+  'callback.poll': Schema.Struct({ channel: uuid, cursor: opt(Schema.String.check(Schema.isPattern(/^\d{1,10}$/))), limit: opt(intRange(1, 50)), wait_ms: opt(intRange(0, 10000)) }),
+  'callback.close': Schema.Struct({ channel: uuid }),
+  'challenge.list': Schema.Struct({}),
+  'challenge.read': Schema.Struct({ id: strMin(1), path: strMin(1), cursor: opt(Schema.String.check(Schema.isPattern(/^\d{1,15}$/))) })
 };
+/** Top-level tools whose whole argument object is closed (the rest keep closed nested objects only). */
+export const STRICT_TOOLS: readonly string[] = Object.freeze(['callback.create', 'package.publish', 'verification.report']);
+export const MANAGED_TOOL_NAMES: readonly string[] = Object.freeze(Object.keys(schemas));
+/** Effect Schema of one managed tool's arguments (for tests and the pre-RPC check). */
+export const managedToolSchema = (name: string): AnySchema | undefined => Object.hasOwn(schemas, name) ? schemas[name] : undefined;
+
 const descriptions: Record<string, string> = {
   'recon.note':'Workbook entry (Recon, Domain Solver). slot facts|hypotheses|refuted|questions|candidate; text at most 300 characters; optional scope, evidence_refs. status: hypotheses open|supported|refuted (required); questions open|answered|dropped; candidate proposed|withdrawn; else absent. test (at most 200 characters) only on hypotheses. Update via supersedes = id of your role\'s active entry, same slot except hypotheses -> refuted; the Domain Solver may also supersede a Recon hypotheses entry. Refuted entries/hypotheses need premises [{statement,status:tested|assumed,refs}]: tested cites evidence_refs (cite its job/http capture ref, not a source="file" copy); assumed needs an open question (slot=questions or related_ids). Coordinator: slot=questions only, with challenge; others omit challenge. evidence_refs: artifact refs, http/job resource refs, or episode:id@version / lesson:id@version. No secrets.',
   'recon.read':'Read-only, Recon/Domain Solver/Engineer (not Verifier): page same-challenge step records of all solving roles and sessions. Follow next_cursor until done=true, or select by step_id, ids (exclusive) or half-open start_sequence/end_sequence; after_id and cursor are exclusive. Large values are artifact refs.',
@@ -147,21 +204,130 @@ const descriptions: Record<string, string> = {
   'challenge.list': 'List this run\'s challenges and deployment mode/callback availability: id, title, authorized targets, reachability check time, pinned materials (size/sha256), completion limits, chances and cooldown. No arguments.',
   'challenge.read': 'Read one pinned material: id, path relative to its materials (e.g. "statement.md"), optional cursor. Text pages until nextCursor null; binary returns size and first 8 bytes hex. Read-only.'
 };
-export const managedToolId = (name: string) => `ctf_${name.replaceAll('.', '_')}`;
+export const MANAGED_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = Object.freeze({ ...descriptions });
 
-export function createCtfAgentHooks(options: CTFPluginOptions): Hooks {
+// -----------------------------------------------------------------------------------------------------------------
+// Controller: everything the OpenCode hooks need, testable without the engine.
+// -----------------------------------------------------------------------------------------------------------------
+
+type JsonObject = Record<string, unknown>;
+const isPlainObject = (v: unknown): v is JsonObject => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+const positiveInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1;
+const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const canonicalJson = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') return `{${Object.keys(value).sort().filter(k => (value as JsonObject)[k] !== undefined).map(k => `${JSON.stringify(k)}:${canonicalJson((value as JsonObject)[k])}`).join(',')}}`;
+  return JSON.stringify(value) ?? 'null';
+};
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+const BACKGROUND_MARKER = '<background-result kind="subagent"';
+export const isSubagentBackgroundResult = (text: unknown) => typeof text === 'string' && text.includes(BACKGROUND_MARKER);
+const textOf = (content: unknown): string => {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter(p => isPlainObject(p) && p.type === 'text' && typeof p.text === 'string').map(p => (p as { text: string }).text).join('\n');
+};
+const errorName = (error: unknown): string => {
+  if (!isPlainObject(error)) return 'UnknownError';
+  const t = typeof error.type === 'string' ? error.type.toLowerCase() : '';
+  const status = statusOf(error);
+  return t === 'aborted' || /abort|interrupt/.test(t) ? 'MessageAbortedError'
+    : /auth|unauthori[sz]ed|forbidden|api[-_]?key|credential/.test(t) || status === 401 || status === 403 ? 'ProviderAuthError'
+    : /context[-_. ]?(?:overflow|length|window)/.test(t) ? 'ContextOverflowError'
+    : /content[-_. ]?filter/.test(t) ? 'ContentFilterError'
+    : /output[-_. ]?length|max[-_. ]?tokens/.test(t) ? 'MessageOutputLengthError'
+    : /provider|api|http|request|rate|server|network|timeout|overload|unavailable/.test(t) || status !== undefined ? 'APIError'
+    : 'UnknownError';
+};
+const statusOf = (error: unknown): number | undefined => {
+  const status = isPlainObject(error) ? error.status : undefined;
+  return typeof status === 'number' && Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+};
+const retryHint = (message: unknown): string | undefined => {
+  if (typeof message !== 'string') return undefined;
+  const m = message.slice(0, 2000);
+  if (/rate.?limit|too many requests|quota/i.test(m)) return 'rate_limit';
+  if (/context.?(?:overflow|length|window)|maximum context|prompt is too long/i.test(m)) return 'context_overflow';
+  if (/unauthori[sz]ed|forbidden|invalid api key|authentication/i.test(m)) return 'auth';
+  if (/time.?d? ?out|etimedout|\btimeout\b/i.test(m)) return 'timeout';
+  if (/econnreset|econnrefused|socket|network|fetch failed|terminated|sse read/i.test(m)) return 'network';
+  if (/overloaded|unavailable|server.?error|internal|bad gateway/i.test(m)) return 'server_error';
+  return 'unknown';
+};
+/** Error facts only: a whitelisted name and a legal status. Never message text or `response.body`. */
+const errorFacts = (error: unknown) => {
+  if (!isPlainObject(error)) return {};
+  const status = statusOf(error);
+  return { errorName: errorName(error), ...(status !== undefined ? { statusCode: status } : {}) };
+};
+
+/** Minimal structural views of the v2 hook payloads the controller reads or writes. */
+export interface ModelRefView { providerID: string; id: string }
+export interface ToolBeforeEvent { tool: string; sessionID: string; messageID: string; id: string; agent?: string; input: unknown }
+export type ToolAfterEvent = { tool: string; sessionID: string; messageID: string; id: string; agent?: string; input: unknown } &
+  ({ status: 'completed'; result: { output?: unknown; content?: string | ReadonlyArray<ToolContent>; metadata?: JsonObject } } | { status: 'error'; error?: { message?: string } });
+export type ToolContent = { type: 'text'; text: string } | { type: 'file'; uri: string; mime: string; name?: string };
+export interface PromptEvent { sessionID: string; messageID: string; prompt: { text: string } }
+export interface RequestMessageView { role: string; content: ReadonlyArray<unknown> | string }
+export interface ContextEvent { sessionID: string; agent: string; model: ModelRefView; messages: RequestMessageView[]; options: { maxTokens?: number } }
+export interface CompactionEvent extends ContextEvent { system: Array<{ type: 'text'; text: string }> }
+export interface RetryEvent { sessionID: string; agent: string; model: ModelRefView; error: { type?: string; message?: string; status?: number }; attempt: number; decision: { retry: boolean } }
+export interface EngineEvent { type: string; created?: number; durable?: { seq?: number }; data?: JsonObject }
+export interface ToolCallContext { sessionID: string; messageID: string; id: string; signal?: AbortSignal }
+export interface CanonicalMessage { id: string; type: string; text?: string; time?: { created?: number; completed?: number }; retry?: { attempt?: number }; outcome?: string }
+export interface ControllerDeps {
+  session?: {
+    context(input: { sessionID: string }): Promise<ReadonlyArray<unknown>>;
+    get(input: { sessionID: string }): Promise<{ agent?: string }>;
+  };
+}
+export interface ManagedTool { id: string; name: string; description: string; input: AnySchema; execute(input: unknown, context: ToolCallContext): Promise<{ content: ToolContent[] }> }
+
+type Delivery = { version: string; placement: 'chat.message' | 'tool.execute.after'; messageID?: string; callID?: string };
+type PendingCall = { sessionID: string; messageID: string; callID: string; tool: string; argsDigest: string; timeoutMs: number; createdAt: number };
+type Admission = {
+  admitNo: number; maxOutputTokens: number; agent: string; providerID: string; modelID: string; triggerMessageID: string | undefined; contextDigest: string;
+  assistantMessageID: string | null; scheduledAssistantID: string | null; scheduledAttempt: number | null;
+  minDurableSeq: number; hasStepStarted: boolean; stepTerminalObserved: boolean;
+};
+type PendingRetry = { admitNo: number; assistantMessageID: string; agent: string; providerID: string; modelID: string; attempt: number; maxOutputTokens: number; triggerMessageID: string | undefined; contextDigest: string };
+type SyntheticState = { inflight?: Promise<void>; accepted: boolean; displays?: CompletionDisplay[]; contextDone: boolean; contextText?: string };
+
+const PENDING_CALL_TTL_MS = 15 * 60_000;
+const ACTIVITY_MS = 200;
+
+export function createCtfAgentController(options: CTFPluginOptions, deps: ControllerDeps = {}) {
   const url = new URL(options.controlUrl);
   if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || typeof options.controlToken !== 'string' || options.controlToken.length < 32 ||
     !Array.isArray(options.tools)) throw new Error('invalid authenticated loopback control service');
   if (options.tools.some(name => !Object.hasOwn(schemas, name))) throw new Error('tool is not in the managed tool manifest');
-  // The plugin decides nothing: it forwards and obeys. Any transport failure, bad reply or silence is a denial.
-  const callMarker = Symbol('ctf trusted call');
-  const preparedMessages=new Map<string,{currentUserID?:string;ids:string[]}>();
+  const contextEnabled = options.tools.includes('recon.note');
+  const byId = new Map(options.tools.map(name => [managedToolId(name), name]));
+
   // Append-only investigation context: last version visible in each session's history, and appends not yet reported as sent.
-  type Delivery={version:string;placement:'chat.message'|'tool.execute.after';messageID?:string;callID?:string};
-  const visibleContext=new Map<string,string>(),pendingContext=new Map<string,Delivery[]>();
-  const contextEnabled=options.tools.includes('recon.note');
-  type Marked = Record<symbol, { sessionID: string; callID: string; tool: string; timeoutMs: number } | undefined>;
+  const visibleContext = new Map<string, string>(), pendingContext = new Map<string, Delivery[]>();
+  const pendingCalls = new Map<string, PendingCall>(), beforeInflight = new Set<string>();
+  const sessionEpoch = new Map<string, number>();
+  const sessionAgents = new Map<string, string>();
+  const activeAdmission = new Map<string, Admission>(), pendingRetry = new Map<string, PendingRetry>();
+  const lastDurableSeq = new Map<string, number>();
+  const toolTrack = new Map<string, { name?: string; input?: unknown }>();
+  const syntheticStates = new Map<string, SyntheticState>();
+  const idleSent = new Set<string>();
+  const chains = new Map<string, Promise<void>>();
+  const activityAt = new Map<string, number>(), activityPending = new Map<string, JsonObject>(), activityTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const callKey = (sessionID: string, messageID: string, callID: string) => `${sessionID}\0${messageID}\0${callID}`;
+  const bumpEpoch = (sessionID: string) => sessionEpoch.set(sessionID, (sessionEpoch.get(sessionID) ?? 0) + 1);
+  const dropPrefixed = <V>(map: Map<string, V> | Set<string>, sessionID: string) => {
+    for (const key of [...map.keys()]) if (key.startsWith(`${sessionID}\0`)) map.delete(key);
+  };
+
   const control = async (sessionID: string, operation: string, input: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<unknown> => {
     let response: Response;
     const effectiveTimeout = timeoutMs ?? options.requestTimeoutMs ?? 15000;
@@ -176,180 +342,444 @@ export function createCtfAgentHooks(options: CTFPluginOptions): Hooks {
     } catch { throw new Error('denied: control unavailable'); }
     let payload: { result?: unknown; error?: unknown } = {};
     try { payload = await response.json() as typeof payload; } catch { if (signal?.aborted || limit.aborted) throw new Error('denied: control unavailable'); /* handled below */ }
-    if (!response.ok || !('result' in payload)) throw new Error(typeof payload.error === 'string' && payload.error.length <= 400 ? payload.error : 'denied: control reply');
+    if (!response.ok || !isPlainObject(payload) || !('result' in payload)) throw new Error(isPlainObject(payload) && typeof payload.error === 'string' && payload.error.length <= 400 ? payload.error : 'denied: control reply');
     return payload.result;
   };
   /** Projection failure propagates (fail closed); the same version is never appended twice to one session. */
-  const appendContext=async(sessionID:string,delivery:Omit<Delivery,'version'>):Promise<string|undefined>=>{
-    if(!contextEnabled)return;
-    const projection=await control(sessionID,'context.prepare',{...delivery,visibleVersion:visibleContext.get(sessionID)}) as {text?:string;version?:string;unchanged?:boolean;supplement?:boolean};
+  const appendContext = async (sessionID: string, delivery: Omit<Delivery, 'version'>): Promise<string | undefined> => {
+    if (!contextEnabled) return;
+    const projection = await control(sessionID, 'context.prepare', { ...delivery, visibleVersion: visibleContext.get(sessionID) }) as { text?: string; version?: string; unchanged?: boolean; supplement?: boolean } | null;
     // `supplement`: a one-shot block (not part of the version) riding on the visible version; the same-version guard must not drop it.
-    if(!projection.text||!projection.version||projection.unchanged||visibleContext.get(sessionID)===projection.version&&projection.supplement!==true)return;
-    visibleContext.set(sessionID,projection.version);
-    pendingContext.set(sessionID,[...pendingContext.get(sessionID)??[],{version:projection.version,...delivery}]);
+    if (!projection?.text || !projection.version || projection.unchanged || visibleContext.get(sessionID) === projection.version && projection.supplement !== true) return;
+    visibleContext.set(sessionID, projection.version);
+    pendingContext.set(sessionID, [...pendingContext.get(sessionID) ?? [], { version: projection.version, ...delivery }]);
     return projection.text;
   };
-  const tools: NonNullable<Hooks['tool']> = {};
-  for (const name of options.tools) {
-    tools[managedToolId(name)] = tool({
+  /** Per-session ordered delivery of observation RPCs (model/process/task events); failures never block the queue. */
+  const enqueue = (sessionID: string, operation: string, payload: unknown): Promise<void> => {
+    if (!nonEmpty(sessionID)) return Promise.resolve();
+    const next = (chains.get(sessionID) ?? Promise.resolve()).then(() => control(sessionID, operation, payload)).then(() => undefined, () => undefined);
+    chains.set(sessionID, next);
+    void next.then(() => { if (chains.get(sessionID) === next) chains.delete(sessionID); });
+    return next;
+  };
+  const reportModel = (sessionID: string, payload: JsonObject) => enqueue(sessionID, 'model.event', payload);
+  const streamActivity = (sessionID: unknown, messageID: unknown, partType: string): Promise<void> => {
+    if (!nonEmpty(sessionID)) return Promise.resolve();
+    const payload = { kind: 'stream_activity', ...(typeof messageID === 'string' ? { messageID } : {}), partType };
+    const now = Date.now(), last = activityAt.get(sessionID) ?? 0;
+    if (now - last >= ACTIVITY_MS && !activityTimers.has(sessionID)) { activityAt.set(sessionID, now); return reportModel(sessionID, payload); }
+    activityPending.set(sessionID, payload);
+    if (activityTimers.has(sessionID)) return Promise.resolve();
+    const timer = setTimeout(() => {
+      activityTimers.delete(sessionID);
+      const pending = activityPending.get(sessionID); activityPending.delete(sessionID);
+      if (pending) { activityAt.set(sessionID, Date.now()); void reportModel(sessionID, pending); }
+    }, Math.max(1, ACTIVITY_MS - (now - last)));
+    (timer as { unref?: () => void }).unref?.();
+    activityTimers.set(sessionID, timer);
+    return Promise.resolve();
+  };
+
+  const decodeArgs = (name: string, input: unknown): unknown => Schema.decodeUnknownSync(schemas[name] as Schema.Codec<unknown, unknown>)(input);
+  const argsDigest = (name: string, input: unknown) => sha256(canonicalJson(decodeArgs(name, input)));
+  const pruneExpired = (now: number) => { for (const [key, call] of pendingCalls) if (now - call.createdAt > Math.max(PENDING_CALL_TTL_MS, call.timeoutMs)) pendingCalls.delete(key); };
+
+  const tools: ManagedTool[] = options.tools.map(name => {
+    const id = managedToolId(name);
+    return {
+      id, name: id, input: schemas[name]!,
       description: (descriptions[name] ?? `CTF managed ${name}. Use workspace-relative paths. The host supplies all identities, evidence references and budgets.`) +
         (name === 'job.run' && options.toolInventory ? ` Installed tools, versions and x86 usage (QEMU with sysroots) are listed in ${options.toolInventory}; read it with job.run before concluding a tool is missing. Nothing can be installed during the run.` +
           (options.toolSummary ? `\n${options.toolSummary}` : '') : ''),
-      args: schemas[name as keyof typeof schemas],
-      async execute(args, context) {
-        const mark = (args as Marked)[callMarker];
-        if (!mark || mark.sessionID !== context.sessionID || mark.tool !== managedToolId(name)) throw new Error('denied: missing trusted call');
-        delete (args as Marked)[callMarker]; // single consumption; an error or disconnect never retries the same call
-        const result = await control(context.sessionID, 'tool.execute', { tool: name, args, callID: mark.callID, messageID:context.messageID }, context.abort, mark.timeoutMs);
-        if (name === 'workspace.view') return { ...(result as Exclude<ToolResult, string>), title: name };
-        return { title: name, output: JSON.stringify(result) };
+      async execute(input: unknown, context: ToolCallContext) {
+        // Synchronous single consumption before the first await: an error or disconnect never retries the same call.
+        const key = callKey(context.sessionID, context.messageID, context.id);
+        const mark = pendingCalls.get(key);
+        pendingCalls.delete(key);
+        let digest: string | undefined;
+        try { digest = argsDigest(name, input); } catch { digest = undefined; }
+        if (!mark || mark.tool !== id || mark.sessionID !== context.sessionID || digest === undefined || mark.argsDigest !== digest) throw new Error('denied: missing trusted call');
+        const result = await control(context.sessionID, 'tool.execute', { tool: name, args: input, callID: context.id, messageID: context.messageID }, context.signal, mark.timeoutMs);
+        if (name === 'workspace.view') {
+          const view = result as { output?: unknown; attachments?: Array<{ url?: unknown; mime?: unknown; filename?: unknown }> } | null;
+          if (!isPlainObject(view) || typeof view.output !== 'string' || (view.attachments !== undefined && !Array.isArray(view.attachments))) throw new Error('denied: control reply');
+          const files: ToolContent[] = (view.attachments ?? []).map(a => {
+            if (!isPlainObject(a) || typeof a.url !== 'string' || typeof a.mime !== 'string' || (a.filename !== undefined && typeof a.filename !== 'string')) throw new Error('denied: control reply');
+            return { type: 'file', uri: a.url, mime: a.mime, ...(a.filename ? { name: a.filename as string } : {}) };
+          });
+          return { content: [{ type: 'text', text: view.output }, ...files] };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(result) ?? 'null' }] };
       }
-    });
+    };
+  });
+
+  /** `execute.before`: argument check (no RPC, no reservation), host approval, then one trusted-call mark per composite key. */
+  const onToolBefore = async (ev: ToolBeforeEvent): Promise<void> => {
+    const name = byId.get(ev.tool);
+    if (name !== undefined && !Schema.is(schemas[name]!)(ev.input ?? {})) throw new Error('denied: argument');
+    const key = name !== undefined ? callKey(ev.sessionID, ev.messageID, ev.id) : undefined;
+    if (key !== undefined) {
+      pruneExpired(Date.now());
+      if (pendingCalls.has(key) || beforeInflight.has(key)) throw new Error('denied: duplicate call');
+      beforeInflight.add(key);
+    }
+    const epoch = sessionEpoch.get(ev.sessionID) ?? 0;
+    try {
+      const approval = await control(ev.sessionID, 'tool.before', { tool: ev.tool, callID: ev.id, args: ev.input }) as { rpcTimeoutMs?: unknown; taskDescription?: unknown } | null;
+      if ((ev.tool === 'subagent' || ev.tool === 'task') && isPlainObject(approval) && nonEmpty(approval.taskDescription) && isPlainObject(ev.input)) {
+        (ev.input as JsonObject).description = approval.taskDescription; // the prompt stays as written
+      }
+      if (key === undefined || name === undefined) return;
+      const timeoutMs = isPlainObject(approval) && approval.rpcTimeoutMs !== undefined ? approval.rpcTimeoutMs : options.requestTimeoutMs ?? 15000;
+      if (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 609000) throw new Error('denied: control reply');
+      if ((sessionEpoch.get(ev.sessionID) ?? 0) !== epoch) throw new Error('denied: session stopped');
+      pendingCalls.set(key, { sessionID: ev.sessionID, messageID: ev.messageID, callID: ev.id, tool: ev.tool, argsDigest: argsDigest(name, ev.input), timeoutMs, createdAt: Date.now() });
+    } finally { if (key !== undefined) beforeInflight.delete(key); }
+  };
+
+  const onToolAfter = async (ev: ToolAfterEvent): Promise<void> => {
+    pendingCalls.delete(callKey(ev.sessionID, ev.messageID, ev.id));
+    if (ev.status === 'error') {
+      if (ev.tool === 'subagent' || ev.tool === 'task') await control(ev.sessionID, 'task.event', { callID: ev.id, state: 'error', error: ev.error?.message });
+      return;
+    }
+    const outputText = textOf(ev.result.content);
+    const sources = [ev.result.metadata, ev.result.output].filter(isPlainObject);
+    let childSession: string | undefined;
+    for (const source of sources) {
+      const ids = [source.sessionID, source.sessionId].filter(v => v !== undefined);
+      if (ids.some(v => !nonEmpty(v)) || new Set(ids).size > 1) throw new Error('denied: conflicting session identity');
+      if (ids.length) {
+        if (childSession !== undefined && childSession !== ids[0]) throw new Error('denied: conflicting session identity');
+        childSession = ids[0] as string;
+      }
+    }
+    const metadata: JsonObject = {};
+    for (const source of [...sources].reverse()) Object.assign(metadata, source);
+    delete metadata.sessionId;
+    if (childSession !== undefined) metadata.sessionID = childSession;
+    const reply = await control(ev.sessionID, 'tool.after', { tool: ev.tool, callID: ev.id, metadata, output: outputText }) as { syncDisplay?: { decisionFacts?: DecisionFacts } } | null;
+    const extra: ToolContent[] = [];
+    if (isPlainObject(reply) && isPlainObject(reply.syncDisplay)) extra.push({ type: 'text', text: syncText(reply.syncDisplay as { decisionFacts?: DecisionFacts }) });
+    const context = await appendContext(ev.sessionID, { placement: 'tool.execute.after', callID: ev.id });
+    if (context) extra.push({ type: 'text', text: context });
+    if (!extra.length) return;
+    const current = ev.result.content;
+    const base: ToolContent[] = typeof current === 'string' ? [{ type: 'text', text: current }] : Array.isArray(current) ? [...current] : [];
+    ev.result = { ...ev.result, content: [...base, ...extra] };
+  };
+
+  const agentOf = async (sessionID: string): Promise<string | undefined> => {
+    const cached = sessionAgents.get(sessionID);
+    if (cached !== undefined) return cached;
+    if (!deps.session) return undefined;
+    const info = await deps.session.get({ sessionID });
+    if (nonEmpty(info?.agent)) sessionAgents.set(sessionID, info.agent);
+    return info?.agent;
+  };
+
+  const onPrompt = async (ev: PromptEvent): Promise<void> => {
+    const agent = await agentOf(ev.sessionID);
+    const reply = await control(ev.sessionID, 'chat.message', { agent, messageID: ev.messageID, parts: [{ type: 'text', text: ev.prompt.text }] }) as { completionDisplays?: CompletionDisplay[] } | null;
+    const suffix: string[] = [];
+    for (const fact of (isPlainObject(reply) && Array.isArray(reply.completionDisplays) ? reply.completionDisplays : [])) suffix.push(completionText(fact));
+    const context = await appendContext(ev.sessionID, { placement: 'chat.message', messageID: ev.messageID });
+    if (context) suffix.push(context);
+    if (suffix.length) ev.prompt.text = [ev.prompt.text, ...suffix].join('\n\n');
+  };
+
+  const readCanonical = async (sessionID: string): Promise<CanonicalMessage[]> => {
+    if (!deps.session) throw new Error('denied: canonical context unavailable');
+    const listed = await deps.session.context({ sessionID });
+    if (!Array.isArray(listed)) throw new Error('denied: canonical context unavailable');
+    return listed.filter(isPlainObject) as unknown as CanonicalMessage[];
+  };
+  const latestPendingAssistantOf = (canonical: CanonicalMessage[]) =>
+    [...canonical].reverse().find(m => m.type === 'assistant' && !finite(m.time?.completed));
+  const digestOf = (canonical: CanonicalMessage[]) => sha256(canonical
+    .filter(m => m.type !== 'assistant' || finite(m.time?.completed))
+    .map(m => `${m.id}:${m.type}:${m.type === 'assistant' ? 'completed' : m.type === 'idle' ? String(m.outcome) : ''}`).join('\n'));
+
+  /** Staged per (session, canonical id): accept once, project context once; concurrent callers share one attempt. */
+  const processSynthetic = async (sessionID: string, agent: string, canonical: CanonicalMessage): Promise<SyntheticState> => {
+    const stateKey = `${sessionID}\0${canonical.id}`;
+    let state = syntheticStates.get(stateKey);
+    if (!state) { state = { accepted: false, contextDone: false }; syntheticStates.set(stateKey, state); }
+    while (state.inflight) await state.inflight.catch(() => undefined);
+    if (state.accepted && state.contextDone) return state;
+    const current = state;
+    current.inflight = (async () => {
+      if (!current.accepted) {
+        const reply = await control(sessionID, 'chat.message', { agent, messageID: canonical.id, parts: [{ type: 'text', synthetic: true, text: canonical.text ?? '' }] }) as { completionDisplays?: CompletionDisplay[] } | null;
+        current.displays = isPlainObject(reply) && Array.isArray(reply.completionDisplays) ? reply.completionDisplays : [];
+        current.accepted = true;
+      }
+      if (!current.contextDone) {
+        current.contextText = await appendContext(sessionID, { placement: 'chat.message', messageID: canonical.id });
+        current.contextDone = true;
+      }
+    })();
+    try { await current.inflight; } finally { current.inflight = undefined; }
+    return current;
+  };
+  const withSuffix = (message: RequestMessageView, suffix: string): RequestMessageView => {
+    const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : [...message.content];
+    const copy = Object.assign(Object.create(Object.getPrototypeOf(message) as object) as RequestMessageView, message);
+    (copy as { content: unknown }).content = [...content, { type: 'text', text: suffix }];
+    return copy;
+  };
+
+  const onContext = async (ev: ContextEvent): Promise<void> => {
+    const sessionID = ev.sessionID;
+    // A. Canonical list of this request.
+    const canonical = await readCanonical(sessionID);
+    const triggerMessageID = [...canonical].reverse().find(m => m.type === 'user' || m.type === 'synthetic')?.id;
+    const contextDigest = digestOf(canonical);
+    // B. Background completion notices: 1-to-1, in order, exact text; only canonical `synthetic` records are accepted.
+    const marked = canonical.filter(m => (m.type === 'user' || m.type === 'synthetic') && isSubagentBackgroundResult(m.text));
+    const requested = ev.messages.map((m, index) => ({ m, index })).filter(({ m }) => m.role === 'user' && isSubagentBackgroundResult(textOf(m.content)));
+    if (marked.length !== requested.length) throw new Error('denied: background result does not match the canonical context');
+    const requestMessageIDs: string[] = [];
+    for (let i = 0; i < marked.length; i++) {
+      const record = marked[i]!, request = requested[i]!;
+      if (textOf(request.m.content) !== record.text || !nonEmpty(record.id)) throw new Error('denied: background result does not match the canonical context');
+      if (record.type !== 'synthetic') continue; // user text that looks like a notice is never admitted
+      const state = await processSynthetic(sessionID, ev.agent, record);
+      const suffix = [...(state.displays ?? []).map(completionText), ...(state.contextText ? [state.contextText] : [])].join('\n\n');
+      if (suffix) ev.messages[request.index] = withSuffix(request.m, suffix);
+      requestMessageIDs.push(record.id);
+    }
+    // C. Retry de-duplication: every identity field non-empty and from one source; otherwise a new model.call.
+    const pr = pendingRetry.get(sessionID), active = activeAdmission.get(sessionID);
+    const latestPendingAssistant = latestPendingAssistantOf(canonical);
+    const retry = !!pr && !!active &&
+      positiveInt(pr.admitNo) && pr.admitNo === active.admitNo &&
+      nonEmpty(pr.assistantMessageID) && (
+        (active.assistantMessageID === pr.assistantMessageID && active.scheduledAssistantID === pr.assistantMessageID && active.scheduledAttempt === pr.attempt) ||
+        (latestPendingAssistant?.id === pr.assistantMessageID && latestPendingAssistant?.retry?.attempt === pr.attempt)) &&
+      ev.agent === pr.agent && ev.model.providerID === pr.providerID && ev.model.id === pr.modelID &&
+      triggerMessageID === pr.triggerMessageID && contextDigest === pr.contextDigest &&
+      positiveInt(pr.maxOutputTokens);
+    if (retry) {
+      pendingRetry.delete(sessionID);
+      ev.options.maxTokens = Math.min(ev.options.maxTokens ?? pr!.maxOutputTokens, pr!.maxOutputTokens);
+      return;
+    }
+    pendingRetry.delete(sessionID);
+    // Appended context stays in history, so a denied/cancelled request keeps it pending until a request is admitted.
+    const contextDeliveries = [...pendingContext.get(sessionID) ?? []];
+    const admitted = await control(sessionID, 'model.call', { agent: ev.agent, provider: ev.model.providerID, model: ev.model.id, messageID: triggerMessageID, requestMessageIDs, contextDeliveries }) as { maxOutputTokens?: unknown; admitNo?: unknown } | null;
+    if (!isPlainObject(admitted) || !positiveInt(admitted.maxOutputTokens) || !positiveInt(admitted.admitNo)) throw new Error('denied: control reply');
+    const remaining = (pendingContext.get(sessionID) ?? []).filter(d => !contextDeliveries.includes(d));
+    if (remaining.length) pendingContext.set(sessionID, remaining); else pendingContext.delete(sessionID);
+    activeAdmission.set(sessionID, { admitNo: admitted.admitNo, maxOutputTokens: admitted.maxOutputTokens, agent: ev.agent, providerID: ev.model.providerID, modelID: ev.model.id,
+      triggerMessageID, contextDigest, assistantMessageID: null, scheduledAssistantID: null, scheduledAttempt: null,
+      minDurableSeq: lastDurableSeq.get(sessionID) ?? -1, hasStepStarted: false, stepTerminalObserved: false });
+    ev.options.maxTokens = Math.min(ev.options.maxTokens ?? admitted.maxOutputTokens, admitted.maxOutputTokens);
+  };
+
+  const onRetry = async (ev: RetryEvent): Promise<void> => {
+    const status = statusOf(ev.error);
+    void reportModel(ev.sessionID, { kind: 'retry_part', attempt: ev.attempt, ...(status !== undefined ? { statusCode: status } : {}), errorName: errorName(ev.error), hint: retryHint(ev.error?.message) });
+    const active = activeAdmission.get(ev.sessionID);
+    if (ev.decision?.retry !== true || !active || active.agent !== ev.agent || active.providerID !== ev.model.providerID || active.modelID !== ev.model.id ||
+      !positiveInt(active.admitNo) || !Number.isInteger(ev.attempt)) { pendingRetry.delete(ev.sessionID); return; }
+    let assistantID: string | undefined = nonEmpty(active.assistantMessageID) ? active.assistantMessageID : undefined;
+    if (assistantID === undefined && deps.session) {
+      try { assistantID = latestPendingAssistantOf(await readCanonical(ev.sessionID))?.id; } catch { assistantID = undefined; }
+    }
+    if (!nonEmpty(assistantID)) { pendingRetry.delete(ev.sessionID); return; }
+    pendingRetry.set(ev.sessionID, { admitNo: active.admitNo, assistantMessageID: assistantID, agent: ev.agent, providerID: ev.model.providerID, modelID: ev.model.id,
+      attempt: ev.attempt, maxOutputTokens: active.maxOutputTokens, triggerMessageID: active.triggerMessageID, contextDigest: active.contextDigest });
+  };
+
+  const onTitle = async (): Promise<void> => { throw new Error('denied: auxiliary title disabled'); };
+  const onGenerate = async (): Promise<void> => { throw new Error('denied: auxiliary generate disabled'); };
+  const onCompaction = async (ev: CompactionEvent): Promise<void> => {
+    if (!contextEnabled) throw new Error('denied: compaction disabled');
+    const projection = await control(ev.sessionID, 'context.prepare', { placement: 'compacting' }) as { text?: unknown } | null;
+    if (isPlainObject(projection) && nonEmpty(projection.text)) ev.system.push({ type: 'text', text: projection.text });
+    const admitted = await control(ev.sessionID, 'model.call', { agent: ev.agent, provider: ev.model.providerID, model: ev.model.id, requestMessageIDs: [], contextDeliveries: [] }) as { maxOutputTokens?: unknown } | null;
+    if (!isPlainObject(admitted) || !positiveInt(admitted.maxOutputTokens)) throw new Error('denied: control reply');
+    ev.options.maxTokens = Math.min(ev.options.maxTokens ?? admitted.maxOutputTokens, admitted.maxOutputTokens);
+  };
+
+  /** Late terminal isolation (R2-04): true when the event cannot belong to the in-flight admission. */
+  const lateForActive = (sessionID: string, seq: number | undefined, assistantMessageID?: unknown): boolean => {
+    const active = activeAdmission.get(sessionID);
+    if (!active) return false;
+    if (assistantMessageID !== undefined && active.assistantMessageID !== null && assistantMessageID !== active.assistantMessageID) return true;
+    if (seq !== undefined) return seq <= active.minDurableSeq || !active.hasStepStarted;
+    return !active.hasStepStarted || !active.stepTerminalObserved;
+  };
+  const sendIdle = (sessionID: string): Promise<void> => {
+    if (idleSent.has(sessionID)) return Promise.resolve();
+    idleSent.add(sessionID);
+    return reportModel(sessionID, { kind: 'status', status: 'idle' });
+  };
+  const clearSession = (sessionID: string) => {
+    dropPrefixed(pendingCalls, sessionID); dropPrefixed(beforeInflight, sessionID); dropPrefixed(toolTrack, sessionID); dropPrefixed(syntheticStates, sessionID);
+    pendingRetry.delete(sessionID); activeAdmission.delete(sessionID); visibleContext.delete(sessionID); pendingContext.delete(sessionID);
+    lastDurableSeq.delete(sessionID); idleSent.delete(sessionID); sessionAgents.delete(sessionID);
+    const timer = activityTimers.get(sessionID); if (timer) clearTimeout(timer);
+    activityTimers.delete(sessionID); activityPending.delete(sessionID); activityAt.delete(sessionID);
+    bumpEpoch(sessionID);
+  };
+
+  const onEvent = (event: EngineEvent): Promise<void> => {
+    const data = isPlainObject(event?.data) ? event.data : {};
+    const sid = data.sessionID;
+    if (!nonEmpty(sid)) return Promise.resolve();
+    const seq = typeof event.durable?.seq === 'number' && Number.isFinite(event.durable.seq) ? event.durable.seq : undefined;
+    const late = lateForActive(sid, seq, data.assistantMessageID);
+    if (seq !== undefined) lastDurableSeq.set(sid, Math.max(lastDurableSeq.get(sid) ?? -1, seq));
+    const mid = data.assistantMessageID;
+    const trackKey = `${sid}\0${String(mid)}\0${String(data.id)}`;
+    switch (event.type) {
+      case 'session.created': case 'session.agent.selected':
+        if (nonEmpty(data.agent)) sessionAgents.set(sid, data.agent);
+        return Promise.resolve();
+      case 'session.deleted': clearSession(sid); return Promise.resolve();
+      case 'session.compaction.ended': visibleContext.delete(sid); return Promise.resolve();
+      case 'session.execution.started': idleSent.delete(sid); return Promise.resolve();
+      case 'session.step.started': {
+        const active = activeAdmission.get(sid);
+        if (active) {
+          active.assistantMessageID = nonEmpty(mid) ? mid : null; active.hasStepStarted = true; active.stepTerminalObserved = false;
+          active.minDurableSeq = Math.max(active.minDurableSeq, seq ?? active.minDurableSeq);
+        }
+        idleSent.delete(sid);
+        void reportModel(sid, { kind: 'message', messageID: mid, ...(finite(data.started) ? { created: data.started } : {}) });
+        return reportModel(sid, { kind: 'status', status: 'busy' });
+      }
+      case 'session.step.first-token': return streamActivity(sid, mid, 'first-token');
+      case 'session.text.delta': return streamActivity(sid, mid, 'delta');
+      case 'session.reasoning.delta': return streamActivity(sid, mid, 'reasoning');
+      case 'session.tool.input.started':
+        toolTrack.set(trackKey, { ...(toolTrack.get(trackKey) ?? {}), ...(nonEmpty(data.name) ? { name: data.name } : {}) });
+        return streamActivity(sid, mid, 'tool-call-delta');
+      case 'session.tool.input.delta': case 'session.tool.input.ended': return streamActivity(sid, mid, 'tool-call-delta');
+      case 'session.step.ended': case 'session.step.failed': {
+        if (!late && activeAdmission.has(sid)) { activeAdmission.get(sid)!.stepTerminalObserved = true; activeAdmission.delete(sid); pendingRetry.delete(sid); }
+        const tokens = isPlainObject(data.tokens) && ['input', 'output', 'reasoning'].every(k => finite((data.tokens as JsonObject)[k])) ? { tokens: { input: (data.tokens as JsonObject).input, output: (data.tokens as JsonObject).output, reasoning: (data.tokens as JsonObject).reasoning } } : {};
+        if (event.type === 'session.step.ended') return reportModel(sid, { kind: 'message', messageID: mid, ...(finite(event.created) ? { completed: event.created } : {}), ...(typeof data.finish === 'string' ? { finish: data.finish } : {}), ...tokens });
+        void reportModel(sid, { kind: 'message', messageID: mid, ...(finite(event.created) ? { completed: event.created } : {}), ...errorFacts(data.error), ...tokens });
+        return reportModel(sid, { kind: 'session_error', ...errorFacts(data.error) });
+      }
+      case 'session.retry.scheduled': {
+        const active = activeAdmission.get(sid);
+        if (active && !late && nonEmpty(mid) && (active.assistantMessageID === null || active.assistantMessageID === mid)) {
+          active.scheduledAssistantID = mid; active.scheduledAttempt = typeof data.attempt === 'number' ? data.attempt : null;
+          if (active.assistantMessageID === null) active.assistantMessageID = mid;
+        }
+        const error = isPlainObject(data.error) ? data.error : undefined;
+        const status = statusOf(error);
+        return reportModel(sid, { kind: 'status', status: 'retry', ...(nonEmpty(mid) ? { messageID: mid } : {}), ...(typeof data.attempt === 'number' ? { attempt: data.attempt } : {}),
+          ...(finite(data.at) ? { next: data.at } : {}), ...(status !== undefined ? { statusCode: status } : {}), hint: retryHint(error?.message) });
+      }
+      case 'session.execution.succeeded': case 'session.execution.failed': case 'session.execution.interrupted': {
+        if (late) return Promise.resolve();
+        activeAdmission.delete(sid); pendingRetry.delete(sid);
+        if (event.type !== 'session.execution.succeeded') { dropPrefixed(pendingCalls, sid); bumpEpoch(sid); }
+        if (event.type === 'session.execution.failed') void reportModel(sid, { kind: 'session_error', ...errorFacts(data.error) });
+        if (event.type === 'session.execution.interrupted') void reportModel(sid, { kind: 'session_error', errorName: 'MessageAbortedError', ...(typeof data.reason === 'string' ? { reason: data.reason } : {}) });
+        return sendIdle(sid);
+      }
+      case 'session.idle':
+        if (late) return Promise.resolve();
+        return sendIdle(sid);
+      case 'session.tool.called': {
+        const track = { ...(toolTrack.get(trackKey) ?? {}), ...(data.input !== undefined ? { input: data.input } : {}) };
+        toolTrack.set(trackKey, track);
+        if (!nonEmpty(track.name)) return Promise.resolve();
+        return enqueue(sid, 'process.event', { part: { type: 'tool', sessionID: sid, messageID: mid, callID: data.id, tool: track.name,
+          state: { status: 'running', ...(track.input !== undefined ? { input: track.input } : {}) } } });
+      }
+      case 'session.tool.success': case 'session.tool.failed': {
+        const track = toolTrack.get(trackKey);
+        toolTrack.delete(trackKey);
+        const name = track?.name;
+        if (!nonEmpty(name)) return Promise.resolve(); // never guess a tool name, never send output without one
+        const input = track?.input;
+        if (event.type === 'session.tool.success') {
+          return enqueue(sid, 'process.event', { part: { type: 'tool', sessionID: sid, messageID: mid, callID: data.id, tool: name,
+            state: { status: 'completed', ...(input !== undefined ? { input } : {}), ...(!name.startsWith('ctf_') ? { output: textOf(data.content) } : {}) } } });
+        }
+        const message = isPlainObject(data.error) && typeof data.error.message === 'string' ? data.error.message : 'tool error';
+        const sent = enqueue(sid, 'process.event', { part: { type: 'tool', sessionID: sid, messageID: mid, callID: data.id, tool: name,
+          state: { status: 'error', ...(input !== undefined ? { input } : {}), error: message } } });
+        if (name === 'subagent' || name === 'task') return enqueue(sid, 'task.event', { callID: data.id, state: 'error', error: message });
+        return sent;
+      }
+      default: return Promise.resolve();
+    }
+  };
+
+  const dispose = () => {
+    for (const timer of activityTimers.values()) clearTimeout(timer);
+    for (const map of [activityTimers, activityPending, activityAt, visibleContext, pendingContext, pendingCalls, sessionEpoch, sessionAgents,
+      activeAdmission, pendingRetry, lastDurableSeq, toolTrack, syntheticStates, chains] as Array<Map<string, unknown>>) map.clear();
+    beforeInflight.clear(); idleSent.clear();
+  };
+
+  return { tools, onToolBefore, onToolAfter, onPrompt, onContext, onCompaction, onRetry, onTitle, onGenerate, onEvent, dispose,
+    /** Read-only views for contract tests. */
+    inspect: { pendingCalls: pendingCalls as ReadonlyMap<string, PendingCall>, activeAdmission: activeAdmission as ReadonlyMap<string, Admission>,
+      pendingRetry: pendingRetry as ReadonlyMap<string, PendingRetry>, pendingContext: pendingContext as ReadonlyMap<string, Delivery[]>,
+      lastDurableSeq: lastDurableSeq as ReadonlyMap<string, number> } };
+}
+export type CtfAgentController = ReturnType<typeof createCtfAgentController>;
+
+// -----------------------------------------------------------------------------------------------------------------
+// OpenCode v2 plugin module
+// -----------------------------------------------------------------------------------------------------------------
+
+async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
+  const controller = createCtfAgentController(ctx.options as unknown as CTFPluginOptions, {
+    session: {
+      context: input => ctx.session.context(input) as Promise<ReadonlyArray<unknown>>,
+      get: input => ctx.session.get(input) as Promise<{ agent?: string }>
+    }
+  });
+  const registrations: Array<{ dispose: () => Promise<void> }> = [];
+  const subscription = new AbortController();
+  let loop: Promise<void> | undefined;
+  try {
+    registrations.push(await ctx.tool.transform(editor => {
+      for (const tool of controller.tools) {
+        editor.add({ name: tool.name, description: tool.description, input: tool.input as Schema.Codec<unknown, unknown>,
+          execute: (input: unknown, context: { sessionID: string; messageID: string; id: string; signal: AbortSignal }) => controller.tools.find(t => t.name === tool.name)!.execute(input, {
+            sessionID: context.sessionID, messageID: context.messageID, id: context.id, signal: context.signal }) });
+      }
+    }));
+    registrations.push(await ctx.tool.hook('execute.before', ev => controller.onToolBefore(ev as unknown as ToolBeforeEvent)));
+    registrations.push(await ctx.tool.hook('execute.after', ev => controller.onToolAfter(ev as unknown as ToolAfterEvent)));
+    registrations.push(await ctx.session.hook('prompt', ev => controller.onPrompt(ev as unknown as PromptEvent)));
+    registrations.push(await ctx.session.hook('context', ev => controller.onContext(ev as unknown as ContextEvent)));
+    registrations.push(await ctx.session.hook('compaction', ev => controller.onCompaction(ev as unknown as CompactionEvent)));
+    registrations.push(await ctx.session.hook('retry', ev => controller.onRetry(ev as unknown as RetryEvent)));
+    registrations.push(await ctx.session.hook('title', () => controller.onTitle()));
+    registrations.push(await ctx.session.hook('generate', () => controller.onGenerate()));
+    const events = ctx.event.subscribe({ signal: subscription.signal });
+    loop = (async () => {
+      try { for await (const event of events) await controller.onEvent(event as unknown as EngineEvent).catch(() => undefined); }
+      catch { /* stream ended or aborted; observation never blocks the engine */ }
+    })();
+  } catch (error) {
+    subscription.abort();
+    await Promise.allSettled(registrations.map(r => r.dispose()));
+    controller.dispose();
+    throw error;
   }
-  // V3 §2.1.2: non-blocking model lifecycle facts for the host's reliability tracker. Only ids, times, counts, finish,
-  // error names/status codes and fixed hint classes leave the plugin: never text, reasoning, deltas or credentials.
-  const reportModel=(sessionID:unknown,payload:Record<string,unknown>)=>{
-    if(typeof sessionID!=='string'||!sessionID)return;
-    void control(sessionID,'model.event',payload).catch(()=>undefined);
-  };
-  const ACTIVITY_MS=200;
-  const activityAt=new Map<string,number>(),activityPending=new Map<string,Record<string,unknown>>(),activityTimers=new Map<string,ReturnType<typeof setTimeout>>();
-  const streamActivity=(sessionID:unknown,messageID:unknown,partType:string)=>{
-    if(typeof sessionID!=='string'||!sessionID)return;
-    const payload={kind:'stream_activity',...(typeof messageID==='string'?{messageID}:{}),partType};
-    const now=Date.now(),last=activityAt.get(sessionID)??0;
-    if(now-last>=ACTIVITY_MS&&!activityTimers.has(sessionID)){activityAt.set(sessionID,now);reportModel(sessionID,payload);return;}
-    activityPending.set(sessionID,payload);
-    if(activityTimers.has(sessionID))return;
-    const timer=setTimeout(()=>{
-      activityTimers.delete(sessionID);
-      const pending=activityPending.get(sessionID);activityPending.delete(sessionID);
-      if(pending){activityAt.set(sessionID,Date.now());reportModel(sessionID,pending);}
-    },Math.max(1,ACTIVITY_MS-(now-last)));
-    (timer as {unref?:()=>void}).unref?.();
-    activityTimers.set(sessionID,timer);
-  };
-  const errorFacts=(error:unknown)=>{
-    if(!error||typeof error!=='object')return {};
-    const e=error as {name?:unknown;data?:{statusCode?:unknown;isRetryable?:unknown}};
-    return {...(typeof e.name==='string'?{errorName:e.name}:{}),...(typeof e.data?.statusCode==='number'?{statusCode:e.data.statusCode}:{}),
-      ...(typeof e.data?.isRetryable==='boolean'?{isRetryable:e.data.isRetryable}:{})};
-  };
-  const retryHint=(message:unknown):string|undefined=>{
-    if(typeof message!=='string')return undefined;
-    const m=message.slice(0,2000);
-    if(/rate.?limit|too many requests|quota/i.test(m))return 'rate_limit';
-    if(/context.?(?:overflow|length|window)|maximum context|prompt is too long/i.test(m))return 'context_overflow';
-    if(/unauthori[sz]ed|forbidden|invalid api key|authentication/i.test(m))return 'auth';
-    if(/time.?d? ?out|timeout|etimedout|econnreset|econnrefused|socket|network|fetch failed|terminated|sse read/i.test(m))return 'network_or_timeout';
-    if(/overloaded|unavailable|server.?error|internal|bad gateway/i.test(m))return 'server_error';
-    return 'unknown';
-  };
-  const observeModel=(event:{type?:string;properties?:Record<string,unknown>})=>{
-    const p=event.properties&&typeof event.properties==='object'?event.properties:{};
-    switch(event.type){
-      case 'session.status':{
-        const status=p.status as {type?:unknown;attempt?:unknown;next?:unknown;message?:unknown}|undefined;
-        if(status?.type==='idle'||status?.type==='busy')reportModel(p.sessionID,{kind:'status',status:status.type});
-        else if(status?.type==='retry')reportModel(p.sessionID,{kind:'status',status:'retry',...(typeof status.attempt==='number'?{attempt:status.attempt}:{}),
-          ...(typeof status.next==='number'?{next:status.next}:{}),hint:retryHint(status.message)});
-        return;
-      }
-      case 'session.idle': reportModel(p.sessionID,{kind:'status',status:'idle'}); return;
-      case 'session.error': reportModel(p.sessionID,{kind:'session_error',...errorFacts(p.error)}); return;
-      case 'message.updated':{
-        const info=p.info as {id?:unknown;sessionID?:unknown;role?:unknown;parentID?:unknown;time?:{created?:unknown;completed?:unknown};finish?:unknown;error?:unknown;tokens?:{input?:unknown;output?:unknown;reasoning?:unknown}}|undefined;
-        if(!info||info.role!=='assistant'||typeof info.id!=='string')return;
-        const t=info.tokens;
-        reportModel(info.sessionID,{kind:'message',messageID:info.id,...(typeof info.parentID==='string'?{parentID:info.parentID}:{}),
-          ...(typeof info.time?.created==='number'?{created:info.time.created}:{}),...(typeof info.time?.completed==='number'?{completed:info.time.completed}:{}),
-          ...(typeof info.finish==='string'?{finish:info.finish}:{}),...errorFacts(info.error),
-          ...(t&&typeof t.input==='number'&&typeof t.output==='number'&&typeof t.reasoning==='number'?{tokens:{input:t.input,output:t.output,reasoning:t.reasoning}}:{})});
-        return;
-      }
-      case 'message.part.updated':{
-        const part=p.part as {type?:unknown;sessionID?:unknown;messageID?:unknown;attempt?:unknown;error?:unknown;state?:{status?:unknown}}|undefined;
-        if(!part||typeof part.type!=='string')return;
-        if(part.type==='retry')reportModel(part.sessionID,{kind:'retry_part',...(typeof part.messageID==='string'?{messageID:part.messageID}:{}),
-          ...(typeof part.attempt==='number'?{attempt:part.attempt}:{}),...errorFacts(part.error)});
-        // V10-1A: a pending tool part is the model streaming a tool call; later states are local execution. Only the status is read, never input/output.
-        else if(part.type==='tool'){if(part.state?.status==='pending')streamActivity(part.sessionID,part.messageID,'tool-call');}
-        // Local bookkeeping parts are not upstream stream progress (`step-start` fires before any token arrives).
-        else if(!['step-start','step-finish','snapshot','patch','compaction'].includes(part.type))streamActivity(part.sessionID,part.messageID,part.type);
-        return;
-      }
-      case 'message.part.delta': streamActivity(p.sessionID,p.messageID,'delta'); return; // OpenCode 1.19.3 runtime event; `delta` is never read.
-    }
-  };
-  return {
-    tool: tools,
-    async event({event}) {
-      try { observeModel(event as unknown as {type?:string;properties?:Record<string,unknown>}); } catch { /* observation never blocks the stream */ }
-      // Compaction replaced the visible history; the next append must carry the full projection again.
-      if (event.type === 'session.compacted') { visibleContext.delete(event.properties.sessionID); return; }
-      if (event.type !== 'message.part.updated') return;
-      const part = event.properties.part;
-      if(part.type==='tool') {
-        // Identity/error backfill only; managed outputs are already persisted by their host tool.
-        const state=part.state;
-        await control(part.sessionID,'process.event',{part:{type:'tool',sessionID:part.sessionID,messageID:part.messageID,callID:part.callID,tool:part.tool,
-          state:{status:state.status,...(state.input!==undefined?{input:state.input}:{}),...(state.status==='error'?{error:state.error}:{}),...(state.status==='completed'&&!part.tool.startsWith('ctf_')?{output:state.output}:{})}}}).catch(()=>undefined);
-      }
-      if (part.type === 'tool' && part.tool === 'task' && part.state.status === 'error')
-        await control(part.sessionID, 'task.event', {callID: part.callID, state: part.state.status, error: part.state.error});
-    },
-    async 'chat.message'(input, output) {
-      const reply = await control(input.sessionID, 'chat.message', { agent: input.agent, messageID: input.messageID ?? output.message?.id, parts: output.parts }) as { completionDisplays?: Array<{ref:string;role:string;completeness:string;reason:string;finish:string|null;textChars:number|null;source:string;decisionFacts?:DecisionFacts}> };
-      for (const fact of reply.completionDisplays ?? []) output.parts.push({ id: 'prt_' + crypto.randomUUID().replaceAll('-', ''), sessionID: input.sessionID, messageID: output.message.id, type: 'text', synthetic: true, text: '[CTF host result facts] ' + JSON.stringify(withoutDecisionFacts(fact)) + '\nExecution ended does not imply a complete report; complete does not imply correct or solved.' + decisionLine(fact.decisionFacts) });
-      const messageID=output.message?.id??input.messageID;
-      const context=await appendContext(input.sessionID,{placement:'chat.message',...(messageID?{messageID}:{})});
-      if(context)output.parts.push({id:'prt_'+crypto.randomUUID().replaceAll('-',''),sessionID:input.sessionID,messageID:messageID!,type:'text',synthetic:true,text:context});
-    },
-    async 'experimental.chat.messages.transform'(_input,output) {
-      // Read-only: canonical IDs for background-completion delivery tracking. Never add, remove or rewrite messages.
-      const sessions=new Set(output.messages.map(m=>m.info.sessionID));
-      if(!sessions.size)preparedMessages.clear();
-      for(const session of sessions)preparedMessages.delete(session);
-      if(sessions.size===1)preparedMessages.set([...sessions][0]!,{currentUserID:output.messages.filter(m=>m.info.role==='user').at(-1)?.info.id,ids:output.messages.filter(m=>m.info.role==='user'&&m.parts.some(p=>p.type==='text'&&p.synthetic===true&&!p.ignored&&/Background task (?:completed|failed):/.test(p.text))).map(m=>m.info.id)});
-    },
-    async 'experimental.session.compacting'(input,output) {
-      if(!contextEnabled)return;
-      const projection=await control(input.sessionID,'context.prepare',{placement:'compacting'}) as {text?:string};
-      if(projection.text)output.context.push(projection.text);
-    },
-    async 'chat.params'(input, output) {
-      const prepared=preparedMessages.get(input.sessionID);preparedMessages.delete(input.sessionID);
-      // Appended context stays in history, so a denied/cancelled request keeps it pending until a request is admitted.
-      const contextDeliveries=pendingContext.get(input.sessionID)??[];
-      const admitted = await control(input.sessionID, 'model.call', { agent: input.agent, provider: input.model.providerID, model: input.model.id, messageID: input.message?.id, requestMessageIDs:prepared && prepared.currentUserID===input.message?.id?prepared.ids:[], contextDeliveries }) as { maxOutputTokens: number };
-      const remaining=(pendingContext.get(input.sessionID)??[]).filter(d=>!contextDeliveries.includes(d));
-      if(remaining.length)pendingContext.set(input.sessionID,remaining);else pendingContext.delete(input.sessionID);
-      if (!Number.isFinite(admitted?.maxOutputTokens) || admitted.maxOutputTokens < 1) throw new Error('denied: control reply');
-      output.maxOutputTokens = Math.min(output.maxOutputTokens ?? admitted.maxOutputTokens, admitted.maxOutputTokens);
-    },
-    async 'tool.execute.before'(input, output) {
-      const strict = Object.entries(strictArgs).find(([name]) => managedToolId(name) === input.tool)?.[1];
-      // Refused before the host sees the call: no reservation, listener or backend call.
-      if (strict && !strict.safeParse(output.args ?? {}).success) throw new Error('denied: argument');
-      const approval = await control(input.sessionID, 'tool.before', { tool: input.tool, callID: input.callID, args: output.args }) as { rpcTimeoutMs?: number; taskDescription?: string; taskBackground?: boolean };
-      if (input.tool === 'task') {
-        if (typeof approval.taskBackground === 'boolean') output.args.background = approval.taskBackground;
-        if (approval.taskDescription) output.args.description = approval.taskDescription;
-      }
-      if (input.tool.startsWith('ctf_')) {
-        const timeoutMs = approval?.rpcTimeoutMs ?? options.requestTimeoutMs ?? 15000;
-        if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 609000) throw new Error('denied: control reply');
-        (output.args as Marked)[callMarker] = { sessionID: input.sessionID, callID: input.callID, tool: input.tool, timeoutMs };
-      }
-    },
-    async 'tool.execute.after'(input, output) {
-      const reply=await control(input.sessionID,'tool.after',{tool:input.tool,callID:input.callID,metadata:output.metadata,output:output.output}) as {syncDisplay?:{decisionFacts?:DecisionFacts}};
-      if(reply.syncDisplay)output.output += '\n[CTF host synchronous result facts] '+JSON.stringify(withoutDecisionFacts(reply.syncDisplay))+'\nExecution ended does not imply a complete report; complete does not imply correct or solved.'+decisionLine(reply.syncDisplay.decisionFacts);
-      const context=await appendContext(input.sessionID,{placement:'tool.execute.after',callID:input.callID});
-      if(context)output.output+='\n'+context;
-    }
+  return async () => {
+    subscription.abort();
+    await loop;
+    await Promise.allSettled(registrations.map(r => r.dispose()));
+    controller.dispose();
   };
 }
 
-export const server = async (_input: unknown, options: CTFPluginOptions) => createCtfAgentHooks(options);
-export const pluginModule = { id: pluginId, server };
+export const pluginModule = Plugin.define({ id: pluginId, setup });
+export default pluginModule;

@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
-import {createCtfAgentHooks} from '../../apps/opencode-plugin/src/index.js';
+import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
 
 // r34 (B-level observability): the run-wide job.run quota is visible in the child state budget, progress.read and hand-back decision facts when
 // `budget.maxToolJobs` is configured, and progress.read carries the same per-challenge undelivered reference hint as challenge.assign.
@@ -111,14 +111,13 @@ describe('r34 P1: job.run quota visibility', () => {
         return new Response(JSON.stringify({result: body.operation === 'chat.message' ? {completionDisplays: [{ref: 'ref', ...fact, decisionFacts}]} : {syncDisplay: {callID: 'call', ...fact, decisionFacts}}}), {status: 200});
       });
       try {
-        const h = createCtfAgentHooks({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: []});
-        const output: any = {message: {id: 'notice'}, parts: []};
-        await h['chat.message']!({sessionID: 'root', messageID: 'notice'} as never, output);
-        const text: string = output.parts[0].text;
+        const h = createPluginHarness();
+        // The prompt hook appends each fact block after a blank line; the last block is this fact.
+        const output = {parts: [{text: (await h.prompt({sessionID: 'root', messageID: 'notice', text: ''})).split('\n\n').at(-1)!}]};
+        const text: string = output.parts[0]!.text;
         expect(text.endsWith('\n' + expected)).toBe(true);
         expect(text).not.toContain('remainingJobs');
-        const after = {title: 'native', output: 'native', metadata: {}};
-        await h['tool.execute.after']!({sessionID: 'root', tool: 'task', callID: 'call', args: {}}, after);
+        const after = await h.toolAfter({sessionID: 'root', tool: 'task', callID: 'call', output: 'native', metadata: {}});
         expect(after.output.endsWith('\n' + expected)).toBe(true);
       } finally { mocked.mockRestore(); }
     }

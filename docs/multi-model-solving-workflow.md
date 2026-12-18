@@ -86,7 +86,7 @@
      python3 -B -I tests/manual/post-fix-verify.py verify --repo . --manifest <batch>/audit-manifest.json
      ```
   2. `docker image inspect ctf-tool-image:dev --format '{{.Id}}'` 一致；
-  3. `opencode --version` 一致（目前 `1.19.3`）；
+  3. `opencode --version` 一致（目前 `2.5.1`）；
   4. 所需目標埠與 relay 埠均空閒（`lsof -iTCP:<port> -sTCP:LISTEN`）；
   5. 啟動 relay 後 `GET http://127.0.0.1:<relayPort>/healthz` 回 200。
 - **實驗角色對 `audit-manifest.json` 與倉庫來源只讀**；嚴禁由實驗角色改碼後自行重算摘要放行。

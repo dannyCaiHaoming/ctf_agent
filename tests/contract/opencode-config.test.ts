@@ -3,6 +3,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { loadOpenCodeConfig } from '../../packages/opencode-bridge/src/server.js';
+import { assertV2ConfigStrict } from '../../packages/opencode-bridge/src/v2-config.js';
+import { agentDisabled, agentManagedTools, agentPermission, readProductConfig, ruleEffect } from './helpers/v2-plugin-test-harness.js';
 
 describe('OpenCode solve configuration admission', () => {
   it('rejects plaintext credentials and uninstalled provider adapters before server startup', async () => {
@@ -22,7 +24,7 @@ describe('OpenCode solve configuration admission', () => {
 it('enables exactly 1 primary + 3 subagent product roles with fixed permissions and disables the 5 redundant roles and the opt-in static-analyst', async () => {
   const { readFile } = await import('node:fs/promises');
   const product = new URL('../../product/opencode/', import.meta.url);
-  const config = JSON.parse(await readFile(new URL('opencode.json', product), 'utf8'));
+  const config = readProductConfig();
   const mode = async (role: string) => /^---\r?\n[\s\S]*?^mode:\s*(\S+)\s*$[\s\S]*?^---/m.exec(await readFile(new URL(`agents/${role}.md`, product), 'utf8'))?.[1];
   const workspace = ['ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view', 'ctf_workspace_diff', 'ctf_workspace_write'];
   const jobs = ['ctf_job_run', 'ctf_job_read', 'ctf_job_cancel'];
@@ -38,44 +40,53 @@ it('enables exactly 1 primary + 3 subagent product roles with fixed permissions 
   };
   const disabled = ['intake', 'recon', 'reference', 'strategy', 'engineer', 'static-analyst'];
   const builtins = ['build', 'plan', 'general', 'explore', 'title', 'summary', 'compaction'];
-  expect(Object.keys(config.agent).filter(role => config.agent[role]?.disable !== true).sort()).toEqual(Object.keys(active).sort());
-  expect(Object.keys(config.agent).filter(role => config.agent[role]?.disable === true).sort()).toEqual([...builtins, ...disabled].sort());
+  const roles = Object.keys(config.agents);
+  expect(roles.filter(role => !agentDisabled(config, role)).sort()).toEqual(Object.keys(active).sort());
+  expect(roles.filter(role => agentDisabled(config, role)).sort()).toEqual([...builtins, ...disabled].sort());
+  for (const role of builtins) expect(config.agents[role]).toEqual({ disabled: true });
   for (const role of disabled) {
-    expect(config.agent[role]?.disable).toBe(true);
+    expect(config.agents[role]?.disabled).toBe(true);
     expect(await mode(role)).toBe('subagent');
   }
   expect(await mode('coordinator')).toBe('primary');
   for (const [role, tools] of Object.entries(active)) {
-    expect(config.agent[role].disable).not.toBe(true);
+    expect(config.agents[role]!.disabled).not.toBe(true);
     if (role !== 'coordinator') expect(await mode(role)).toBe('subagent');
-    const permission = config.agent[role].permission;
-    expect(permission['*']).toBe('deny');
-    expect(permission.doom_loop).toBe('allow');
-    expect(Object.keys(permission).filter(k => k.startsWith('ctf_') && permission[k] === 'allow').sort()).toEqual([...tools].sort());
-    expect(permission.task ?? permission['*']).toBe(role === 'coordinator' ? 'allow' : 'deny');
+    const rules = config.agents[role]!.permissions!;
+    expect(rules[0]).toEqual({ action: '*', resource: '*', effect: 'deny' });
+    expect(agentPermission(config, role, 'doom_loop')).toBe('allow');
+    expect(agentPermission(config, role, 'some_unlisted_tool')).toBe('deny');
+    expect(agentManagedTools(config, role)).toEqual([...tools].sort());
+    // v2 dispatch is the native `subagent` tool; only the Coordinator may dispatch (v1 `task` is denied everywhere).
+    expect(agentPermission(config, role, 'subagent')).toBe(role === 'coordinator' ? 'allow' : 'deny');
+    expect(agentPermission(config, role, 'task')).toBe('deny');
   }
-  // V14: the opt-in static-analyst reads only. Exact map, so any added grant fails here.
+  // V14: the opt-in static-analyst reads only. Exact rule list, so any added grant fails here.
   const analyst = ['ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view', 'ctf_workspace_diff', 'ctf_artifact_read', ...experience];
-  expect(config.agent['static-analyst']).toEqual({ disable: true, permission: { '*': 'deny', ...Object.fromEntries(['doom_loop', 'read', 'skill', ...analyst].map(k => [k, 'allow'])) } });
-  expect(config.agent.engineer.permission.ctf_http_request).toBeUndefined();
-  expect(config.agent.verifier.permission.ctf_http_request).toBeUndefined();
-  for (const tool of ['ctf_completion_request', 'ctf_verification_report', 'ctf_package_prepare']) expect(config.agent['domain-solver'].permission[tool]).toBeUndefined();
-  for (const key of ['provider', 'model', 'small_model', 'plugin', 'default_agent']) expect(config).not.toHaveProperty(key);
-  expect(config.permission['*']).toBe('deny');
-  expect(config.permission.doom_loop).toBe('allow');
+  expect(config.agents['static-analyst']).toEqual({ disabled: true, permissions: [{ action: '*', resource: '*', effect: 'deny' },
+    ...['doom_loop', 'read', 'skill', ...analyst].map(action => ({ action, resource: '*', effect: 'allow' }))] });
+  expect(agentPermission(config, 'engineer', 'ctf_http_request')).toBe('deny');
+  expect(agentPermission(config, 'verifier', 'ctf_http_request')).toBe('deny');
+  for (const tool of ['ctf_completion_request', 'ctf_verification_report', 'ctf_package_prepare']) expect(agentPermission(config, 'domain-solver', tool)).toBe('deny');
+  for (const key of ['provider', 'providers', 'model', 'small_model', 'plugin', 'plugins', 'default_agent', 'skills', 'policies', 'agent', 'permission']) expect(config).not.toHaveProperty(key);
+  expect(config.permissions[0]).toEqual({ action: '*', resource: '*', effect: 'deny' });
+  expect(ruleEffect(config.permissions, 'doom_loop')).toBe('allow');
+  expect(ruleEffect(config.permissions, 'subagent')).toBe('deny');
   const assertNoAsk = (value: unknown): void => {
     expect(value).not.toBe('ask');
     if (value && typeof value === 'object') Object.values(value).forEach(assertNoAsk);
   };
-  assertNoAsk(config.permission);
-  assertNoAsk(config.agent);
+  assertNoAsk(config.permissions);
+  assertNoAsk(config.agents);
+  // The product file is a native v2.5.1 Config (strict keys), the launcher only adds runtime sections.
+  expect(() => assertV2ConfigStrict(config)).not.toThrow();
 });
 
 it('product assets set no per-role model; role model overrides come only from the runtime config', async () => {
   const { readFile, readdir } = await import('node:fs/promises');
   const product = new URL('../../product/opencode/', import.meta.url);
-  const config = JSON.parse(await readFile(new URL('opencode.json', product), 'utf8'));
-  for (const [role, entry] of Object.entries(config.agent as Record<string, Record<string, unknown>>)) {
+  const config = readProductConfig();
+  for (const [role, entry] of Object.entries(config.agents)) {
     expect(entry, role).not.toHaveProperty('model');
   }
   const files = (await readdir(new URL('agents/', product))).filter(name => name.endsWith('.md'));

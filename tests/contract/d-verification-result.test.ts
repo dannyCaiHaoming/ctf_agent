@@ -130,9 +130,8 @@ describe('D minimal review contract',()=>{
 });
 
 it('plugin schema admits minimal LLM/unable reports to the host without adding claims',async()=>{
- const {createCtfAgentHooks}=await import('../../apps/opencode-plugin/src/index.js');const {tool}=await import('@opencode-ai/plugin');
- const hooks=createCtfAgentHooks({controlUrl:'http://127.0.0.1:12345',controlToken:'x'.repeat(40),tools:['verification.report']});
- const schema=tool.schema.object(hooks.tool!.ctf_verification_report!.args);
+ const {createPluginHarness}=await import('./helpers/v2-plugin-test-harness.js');
+ const schema=createPluginHarness({tools:['verification.report']}).schemaOf('verification.report');
  for(const [mode,judgment] of [['llm','verified'],['unable','inconclusive']]){const a={mode,judgment,rationale:'Existing materials review',sourceFlow:'Fixed explanation'};expect(schema.parse(a)).toEqual(a);}
 });
 

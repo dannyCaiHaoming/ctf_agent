@@ -7,6 +7,8 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {launch} from '../../apps/launcher/src/launch.js';
+/** V15: OpenCode v2.5.1 binary (`opencode --version` must print 2.5.1). */
+const OPENCODE_BIN=process.env.OPENCODE_BIN||'opencode';
 const label=process.argv[2];assert(label && /^[\w-]+$/.test(label),'requires fresh batch label');
 const out=resolve('docs/gates/d-artifact-handoff-20261024',...(label.startsWith('integration-')?['integration',label]:[label]));await mkdir(out); // Never overwrite any prior batch.
 const sourceFiles=['AGENTS.md','package-lock.json',...['coordinator','recon','domain-solver','engineer','verifier'].map(role=>`product/opencode/agents/${role}.md`),'apps/launcher/src/artifact-tools.ts','apps/launcher/src/control-service.ts','apps/launcher/src/http-tools.ts','apps/launcher/src/job-tools.ts','apps/launcher/src/workspace-tools.ts','apps/launcher/src/launch.ts','apps/opencode-plugin/src/index.ts','product/opencode/opencode.json','tests/contract/d-artifact-handoff.test.ts','tests/contract/opencode-config.test.ts','tests/manual/d-artifact-handoff.ts','docs/superpowers/specs/2026-10-24-design-v1-d-candidate-verification-minimal.md'];
@@ -85,13 +87,13 @@ await writeFile(join(root,'input.txt'),'nonsecret frozen E material');
 const config={model:'stub/scripted',enabled_providers:['stub'],provider:{stub:{npm:'@ai-sdk/openai-compatible',options:{baseURL:`http://127.0.0.1:${(stub.address() as any).port}/v1`,apiKey:'{env:D_STUB_KEY}'},models:{scripted:{limit:{context:65536,output:2048}}}}}};
 assert.deepEqual(config.enabled_providers,['stub']);assert.equal(new URL(config.provider.stub.options.baseURL).hostname,'127.0.0.1');
 await writeFile(join(out,'provider-config.json'),JSON.stringify({...config,proxy:{HTTP_PROXY:process.env.HTTP_PROXY,HTTPS_PROXY:process.env.HTTPS_PROXY,ALL_PROXY:process.env.ALL_PROXY,NO_PROXY:process.env.NO_PROXY}},null,2));
-await writeFile(join(out,'versions.json'),JSON.stringify({node:process.version,opencode:execFileSync('/Users/caihaoming/.opencode/bin/opencode',['--version'],{encoding:'utf8'}).trim(),sdk:JSON.parse(await readFile('node_modules/@opencode-ai/sdk/package.json','utf8')).version,plugin:JSON.parse(await readFile('node_modules/@opencode-ai/plugin/package.json','utf8')).version},null,2));
+await writeFile(join(out,'versions.json'),JSON.stringify({node:process.version,opencode:execFileSync(OPENCODE_BIN,['--version'],{encoding:'utf8'}).trim(),client:JSON.parse(await readFile('node_modules/@opencode/client/package.json','utf8')).version,plugin:JSON.parse(await readFile('node_modules/@opencode/plugin/package.json','utf8')).version},null,2));
 await writeFile(join(root,'opencode.json'),JSON.stringify(config));
 await writeFile(join(root,'challenges.json'),JSON.stringify({challenges:[{id:'X',statement:'D public artifact fixture; no oracle',materials:['input.txt'],target:{protocol:'http',url:targetURL}}]}));
-await writeFile(join(root,'profile.json'),JSON.stringify({profileId:'d-local',challenges:'challenges.json',opencode:{configPath:'opencode.json',binaryPath:'/Users/caihaoming/.opencode/bin/opencode'},reference:{enabled:false},budget:{wallClockMs:60000,maxSteps:60,maxObservableTokens:100000,maxToolJobs:3},os:{platform:'macos'}}));
+await writeFile(join(root,'profile.json'),JSON.stringify({profileId:'d-local',challenges:'challenges.json',opencode:{configPath:'opencode.json',binaryPath:OPENCODE_BIN},reference:{enabled:false},budget:{wallClockMs:60000,maxSteps:60,maxObservableTokens:100000,maxToolJobs:3},os:{platform:'macos'}}));
 try{
  result=await launch({allowHostJobs:true,profile:join(root,'profile.json'),runsRoot:join(root,'runs'),runId:'d-handoff',onStarted:async({client})=>{
-  const stream=await client.event.subscribe({},{signal:abort.signal,throwOnError:true});void(async()=>{try{for await(const e of stream.stream)events.push({at:Date.now(),...e});}catch{/* closed */}})();
+  const stream=client.raw.event.subscribe({signal:abort.signal});void(async()=>{try{for await(const e of stream)events.push({at:Date.now(),...e});}catch{/* closed */}})();
  }});
  assert.equal(failure,undefined);assert.equal(result.status,'completed');assert.equal(phase,6);
  const ev=join(result.runDir!,'evidence');const load=async(name:string)=>JSON.parse(await readFile(join(ev,name),'utf8'));

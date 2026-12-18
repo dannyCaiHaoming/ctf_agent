@@ -25,7 +25,7 @@ import {
 import { ControlDenied, ControlService } from '../../apps/launcher/src/control-service.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { CookieJar, createHttpTools, HttpRefused } from '../../apps/launcher/src/http-tools.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness, schemaKeys } from './helpers/v2-plugin-test-harness.js';
 
 // V8 dispatch 1 (§2.1, §2.2). Synthetic data and loopback listeners only; no model, no container, no external network.
 
@@ -458,15 +458,11 @@ describe('V8-1A host switches and the plugin entry', () => {
     const seen: string[] = [];
     const rpc = await startControlRpc(async (sessionID, operation, input, signal) => { seen.push(operation); return service.handle(sessionID, operation, input, signal); });
     cleanups.push(() => rpc.close());
-    const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create'] });
-    expect(Object.keys(hooks.tool!.ctf_callback_create!.args).sort()).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
-    const context = { sessionID: 'ds', messageID: 'm', agent: 'domain-solver', directory: '/', worktree: '/', abort: new AbortController().signal, metadata() {}, ask: async () => {} };
+    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create'] });
+    expect(schemaKeys('callback.create')).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
     let seq = 0;
-    const call = async (args: Record<string, unknown>) => {
-      const output = { args: structuredClone(args) };
-      await hooks['tool.execute.before']!({ sessionID: 'ds', tool: 'ctf_callback_create', callID: `p-${++seq}` } as never, output as never);
-      return JSON.parse((await hooks.tool!.ctf_callback_create!.execute(output.args as never, context as never) as { output: string }).output) as { url: string; port: number };
-    };
+    const call = async (args: Record<string, unknown>) =>
+      JSON.parse((await plugin.run('callback.create', structuredClone(args), { sessionID: 'ds', messageID: 'm', callID: `p-${++seq}`, signal: new AbortController().signal })).output) as { url: string; port: number };
     const tcp = await call(framed);
     const c = await client(tcp.port);
     c.socket.write('x\n'); await c.seen(MARKER);
@@ -707,10 +703,10 @@ describe('V8-1B host and plugin surfaces', () => {
     let reply: unknown;
     const server = createHttpServer((req, res) => { req.resume(); res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: reply })); });
     const controlUrl = `http://127.0.0.1:${await listen(server)}/control`;
-    const hooks = createCtfAgentHooks({ controlUrl, controlToken: 'x'.repeat(40), tools: ['http.request'] });
+    const plugin = createPluginHarness({ controlUrl, controlToken: 'x'.repeat(40), tools: ['http.request'] });
     const relayed = async (error: unknown) => {
       reply = error;
-      return hooks['tool.execute.before']!({ sessionID: 'ds', tool: 'ctf_http_request', callID: 'c' } as never, { args: { url: 'http://127.0.0.1:9/' } } as never).then(() => 'allowed', e => (e as Error).message);
+      return plugin.toolBefore({ sessionID: 'ds', tool: 'ctf_http_request', callID: 'c', input: { url: 'http://127.0.0.1:9/' } }).then(() => 'allowed', e => (e as Error).message);
     };
     const text = (length: number) => `denied: ${'y'.repeat(length - 8)}`;
     for (const length of [200, 201, 400]) expect(await relayed(text(length)), String(length)).toBe(text(length));

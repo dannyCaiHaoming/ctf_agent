@@ -78,13 +78,41 @@ export function isExactSemver(v: string): boolean {
   return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(v);
 }
 
+/** Node exports resolution: an exact key wins, else the most specific `*` pattern; a `null` target excludes the subpath. */
 export function subpathExported(exportsField: Record<string, unknown>, subpath: string): boolean {
   const key = subpath === '' ? '.' : `./${subpath}`;
-  return Object.keys(exportsField).some((k) => {
-    if (k === key) return true;
+  if (Object.hasOwn(exportsField, key)) return exportsField[key] !== null;
+  const patterns = Object.keys(exportsField).filter((k) => {
     const star = k.indexOf('*');
-    return star !== -1 && key.startsWith(k.slice(0, star)) && key.endsWith(k.slice(star + 1));
-  });
+    return star !== -1 && key.length >= k.length - 1 && key.startsWith(k.slice(0, star)) && key.endsWith(k.slice(star + 1));
+  }).sort((x, y) => y.indexOf('*') - x.indexOf('*') || y.length - x.length);
+  return patterns.length > 0 && exportsField[patterns[0]!] !== null;
+}
+
+/** V15 §3.1: OpenCode runtime and Effect versions are pinned exactly. */
+export function isPinnedRuntimePackage(name: string): boolean {
+  return name === 'effect' || name.startsWith('@opencode/') || name.startsWith(['@opencode', 'ai/'].join('-'));
+}
+/** V15 §2: v1 packages and the in-process SDK/core are never used (process isolation, no native PTY dependency). */
+export function isForbiddenOpenCodePackage(name: string): boolean {
+  return name.startsWith(['@opencode', 'ai/'].join('-')) || name === '@opencode/sdk' || name === '@opencode/core';
+}
+/** `node_modules/<forbidden package>` written as a path (pattern assembled from parts so this file never matches itself). */
+const FORBIDDEN_MODULE_PATH = new RegExp(`node_modules/(?:${['@opencode', 'ai'].join('-')}/|@opencode/(?:sdk|core)(?:/|\\b))`, 'g');
+/** Packages the host foundation plugin may import (plus `node:` built-ins, which have no package name). */
+const PLUGIN_ALLOWED_PACKAGES = ['@opencode/plugin', 'effect'];
+/** `@opencode/<pkg>[/<subpath>]` -> full package name (the exports cache key) and subpath. */
+export function opencodeImport(specifier: string): { packageName: string; subpath: string } | undefined {
+  const m = /^(@opencode\/[^/]+)(?:\/(.+))?$/.exec(specifier);
+  return m ? { packageName: m[1]!, subpath: m[2] ?? '' } : undefined;
+}
+/** A package's `exports`, or the reason it cannot be checked (missing package.json, missing or non-object exports). */
+export function readExports(packageName: string, root = REPO): Record<string, unknown> | string {
+  const pkgJson = join(root, 'node_modules', ...packageName.split('/'), 'package.json');
+  if (!existsSync(pkgJson)) return `${packageName} 缺 package.json`;
+  const exp = (JSON.parse(readFileSync(pkgJson, 'utf8')) as { exports?: unknown }).exports;
+  if (!exp || typeof exp !== 'object' || Array.isArray(exp)) return `${packageName} 缺 exports`;
+  return exp as Record<string, unknown>;
 }
 
 export function isReservedIPv4(ip: string): boolean {
@@ -195,30 +223,72 @@ describe('repo-boundaries: 真實倉庫', () => {
     expect(problems).toEqual([]);
   });
 
-  it('@opencode-ai 依賴為精確版本，匯入的 subpath 都在 exports 中', () => {
+  it('OpenCode 與 effect 依賴為精確版本（@opencode/*、@opencode-ai/*、effect）', () => {
     const problems: string[] = [];
+    let pinned = 0;
     for (const m of manifests) {
       const deps = depsOf(JSON.parse(readFileSync(join(REPO, m), 'utf8')) as Record<string, unknown>);
       for (const [name, v] of Object.entries(deps)) {
-        if (name.startsWith('@opencode-ai/') && !isExactSemver(v)) problems.push(`${m}: ${name}@${v} 不是精確 semver`);
+        if (!isPinnedRuntimePackage(name)) continue;
+        pinned++;
+        if (!isExactSemver(v)) problems.push(`${m}: ${name}@${v} 不是精確 semver`);
       }
     }
-    const exportsCache = new Map<string, Record<string, unknown> | undefined>();
+    expect(problems).toEqual([]);
+    expect(pinned).toBeGreaterThanOrEqual(3); // @opencode/client、@opencode/plugin、effect
+  });
+
+  it('apps/ 與 packages/ 匯入的 @opencode/* subpath 都在對應套件 exports 中（缺 package.json 或 exports 明確失敗）', () => {
+    const problems: string[] = [];
+    const exportsCache = new Map<string, Record<string, unknown> | string>();
+    let checked = 0;
     for (const f of sourceFiles) {
       const text = readText(f);
       if (text === undefined) continue;
       for (const spec of importSpecifiers(text)) {
-        const mm = /^@opencode-ai\/([^/]+)(?:\/(.+))?$/.exec(spec);
-        if (!mm) continue;
-        const pkgName = mm[1]!;
-        const pkgJson = join(REPO, 'node_modules/@opencode-ai', pkgName, 'package.json');
-        if (!exportsCache.has(pkgName)) {
-          exportsCache.set(pkgName, existsSync(pkgJson)
-            ? ((JSON.parse(readFileSync(pkgJson, 'utf8')) as { exports?: Record<string, unknown> }).exports)
-            : undefined);
-        }
-        const exp = exportsCache.get(pkgName);
-        if (exp && !subpathExported(exp, mm[2] ?? '')) problems.push(`${f}: ${spec} 不在 exports 中`);
+        const target = opencodeImport(spec);
+        if (!target) continue;
+        checked++;
+        if (!exportsCache.has(target.packageName)) exportsCache.set(target.packageName, readExports(target.packageName));
+        const exp = exportsCache.get(target.packageName)!;
+        if (typeof exp === 'string') problems.push(`${f}: ${spec}: ${exp}`);
+        else if (!subpathExported(exp, target.subpath)) problems.push(`${f}: ${spec} 不在 ${target.packageName} 的 exports 中`);
+      }
+    }
+    expect(problems).toEqual([]);
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it('apps/、packages/ 與 tests/ 不匯入也不依賴 @opencode-ai/*、@opencode/sdk、@opencode/core', () => {
+    const problems: string[] = [];
+    for (const m of manifests) {
+      const deps = depsOf(JSON.parse(readFileSync(join(REPO, m), 'utf8')) as Record<string, unknown>);
+      for (const name of Object.keys(deps)) if (isForbiddenOpenCodePackage(name)) problems.push(`${m}: 依賴 ${name}`);
+    }
+    for (const f of ALL.filter((x) => /^(apps|packages|tests)\/.+\.(ts|mts|cts|js|mjs|cjs)$/.test(x))) {
+      const text = readText(f);
+      if (text === undefined) continue;
+      for (const spec of importSpecifiers(text)) {
+        const name = packageNameOf(spec);
+        if (name && isForbiddenOpenCodePackage(name)) problems.push(`${f}: 匯入 ${spec}`);
+      }
+      // Generated imports (`resolve('node_modules/<pkg>/...')`) are dependencies too.
+      for (const m of text.matchAll(FORBIDDEN_MODULE_PATH)) problems.push(`${f}: 路徑 ${m[0]}`);
+    }
+    expect(problems).toEqual([]);
+  });
+
+  it('apps/opencode-plugin/src/** 不匯入 zod（插件只依賴 @opencode/plugin、effect 與 Node 內建）', () => {
+    const problems: string[] = [];
+    const files = sourceFiles.filter((f) => f.startsWith('apps/opencode-plugin/src/'));
+    expect(files.length).toBeGreaterThan(0);
+    for (const f of files) {
+      const text = readText(f);
+      if (text === undefined) continue;
+      for (const spec of importSpecifiers(text)) {
+        const name = packageNameOf(spec);
+        if (name === 'zod') problems.push(`${f}: 匯入 ${spec}`);
+        else if (name && !PLUGIN_ALLOWED_PACKAGES.includes(name)) problems.push(`${f}: 匯入非允許套件 ${spec}`);
       }
     }
     expect(problems).toEqual([]);
@@ -257,7 +327,8 @@ describe('repo-boundaries: 純函式自檢', () => {
     expect(isForbiddenProvider('@anthropic-ai/sdk')).toBe(true);
     expect(isForbiddenProvider('ai')).toBe(true);
     expect(isForbiddenProvider('aixyz')).toBe(false);
-    expect(isForbiddenProvider('@opencode-ai/sdk')).toBe(false);
+    expect(isForbiddenProvider(['@opencode', 'ai/sdk'].join('-'))).toBe(false);
+    expect(isForbiddenProvider('@opencode/client')).toBe(false);
     expect(importSpecifiers("import a from 'openai';\nconst b = require('ollama');\nawait import('x/y');\nexport * from './z'"))
       .toEqual(['openai', 'ollama', 'x/y', './z']);
     expect(packageNameOf('@scope/p/sub')).toBe('@scope/p');
@@ -266,6 +337,26 @@ describe('repo-boundaries: 純函式自檢', () => {
 
   it('OpenCode 版本與 exports', () => {
     expect(isExactSemver('1.19.0')).toBe(true);
+    expect(isExactSemver('2.5.1')).toBe(true);
+    for (const name of ['@opencode/client', '@opencode/plugin', 'effect', ['@opencode', 'ai/plugin'].join('-')]) expect(isPinnedRuntimePackage(name), name).toBe(true);
+    for (const name of ['effect-ts', 'zod', '@opencodex/x']) expect(isPinnedRuntimePackage(name), name).toBe(false);
+    for (const name of [['@opencode', 'ai/sdk'].join('-'), ['@opencode', 'ai/plugin'].join('-'), '@opencode/sdk', '@opencode/core']) expect(isForbiddenOpenCodePackage(name), name).toBe(true);
+    for (const name of ['@opencode/client', '@opencode/plugin', 'opencode', '@opencode/sdk-extra']) expect(isForbiddenOpenCodePackage(name), name).toBe(false);
+    expect(opencodeImport('@opencode/client')).toEqual({ packageName: '@opencode/client', subpath: '' });
+    expect(opencodeImport('@opencode/plugin/effect')).toEqual({ packageName: '@opencode/plugin', subpath: 'effect' });
+    expect(opencodeImport('effect')).toBeUndefined();
+    expect(readExports('@opencode/does-not-exist')).toBe('@opencode/does-not-exist 缺 package.json');
+    expect(typeof readExports('@opencode/client')).toBe('object');
+    expect(subpathExported(readExports('@opencode/plugin') as Record<string, unknown>, '')).toBe(true);
+    expect(subpathExported(readExports('@opencode/plugin') as Record<string, unknown>, 'effect')).toBe(true);
+    for (const blockedPath of ['gui/host', 'gui/builtin', 'gui/anything']) expect(subpathExported(readExports('@opencode/plugin') as Record<string, unknown>, blockedPath), blockedPath).toBe(false);
+    expect(subpathExported({ '.': {}, './x/*': {}, './x/private/*': null }, 'x/private/a')).toBe(false);
+    expect(subpathExported({ '.': {}, './x/*': {}, './x/private/*': null }, 'x/public/a')).toBe(true);
+    const sample = ['import a from ', "'", ['@opencode', 'ai/plugin'].join('-'), "';"].join('');
+    expect(importSpecifiers(sample).map(packageNameOf).filter((n): n is string => !!n).some(isForbiddenOpenCodePackage)).toBe(true);
+    expect([...`resolve('node_modules/${['@opencode', 'ai'].join('-')}/plugin/dist/tool.js')`.matchAll(FORBIDDEN_MODULE_PATH)]).toHaveLength(1);
+    const mod = (pkg: string) => ['node_modules', '@opencode', pkg].join('/');
+    expect([...`${mod('core/x')} ${mod('sdk')} ${mod('client/x')}`.matchAll(FORBIDDEN_MODULE_PATH)]).toHaveLength(2);
     for (const v of ['^1.19.0', '~1.19.0', '*', 'git:x', 'github:a/b', 'file:../x', 'link:x', 'http://x']) expect(isExactSemver(v)).toBe(false);
     const exp = { '.': {}, './tool': {}, './v2/*': {} };
     expect(subpathExported(exp, '')).toBe(true);

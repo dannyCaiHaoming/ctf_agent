@@ -17,8 +17,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applyModelReliabilityToConfig, loadOpenCodeConfig, startManagedOpenCode } from '@ctf/opencode-bridge';
-import type { OpencodeClient } from '@opencode-ai/sdk/v2';
+import { applyModelReliabilityToConfig, assertV2ConfigStrict, formatModelRef, isModelAllowedByConfig, loadOpenCodeConfig, lookupDeclaredModel, parseModelRef,
+  startManagedOpenCode, toV2ServerConfig, type EffectiveAllowedModels, type NormalizedMessage, type V2Agent, type V2Client, type V2Config, type V2Policy } from '@ctf/opencode-bridge';
 import { Blocked } from './blocked.js';
 import { prepareRun, type PreparedChallenge } from './run-prep.js';
 import { CLEANUP_SDK_TIMEOUT_MS, ControlService, MANAGED_TOOLS, ROLES, summarizeUsage, type Message, type Role, type SessionUsage } from './control-service.js';
@@ -32,25 +32,30 @@ import { startControlRpc } from './control-rpc.js';
 import { loadLocalEnv } from '../../cli/src/composition/localEnv.js';
 import { loadReleaseProfile, effectiveContext, effectiveDeployment, dispatchReserveFits, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
 
+/** V15: exported v2 messages (`NormalizedMessage`) feed the root classifier unchanged; this fails to compile otherwise. */
+export const ROOT_RESULT_ACCEPTS_V2_MESSAGES: NormalizedMessage[] extends Parameters<typeof classifyRootResult>[0] ? true : never = true;
+
 export const ROOT_CONTINUATION_MESSAGE = '上一回合因單次輸出上限中斷，沒有產生可用正文。請依目前進度直接決定下一步：派單、提交，或給出最終報告；不要重複長篇分析。';
 const MAX_ROOT_CONTINUATIONS = 2; // consecutive, reset once Root produces a non-length turn
 
 export const START_MESSAGE = '開始運行。按產品運行約定，由 Coordinator 依據宿主提供的題目資訊組織各活躍角色推進求解。';
 
-/** Role-compression design §2: product roles whose `agent` entry in the product opencode.json sets `disable: true`. */
-export function extractDisabledRoles(baseAgent: unknown): Role[] {
-  if (!baseAgent || typeof baseAgent !== 'object' || Array.isArray(baseAgent)) return [];
-  const agents = baseAgent as Record<string, unknown>;
+/**
+ * Role-compression design §2: product roles whose entry in the product opencode.json `agents` map sets `disabled: true`
+ * (V15 v2 key; the v1 spelling `disable: true` is still read so a legacy map can never re-enable a role).
+ */
+export function extractDisabledRoles(baseAgents: unknown): Role[] {
+  if (!isPlainObject(baseAgents)) return [];
   return ROLES.filter(role => {
-    const entry = Object.hasOwn(agents, role) ? agents[role] : undefined;
-    return !!entry && typeof entry === 'object' && (entry as Record<string, unknown>).disable === true;
+    const entry = Object.hasOwn(baseAgents, role) ? baseAgents[role] : undefined;
+    return isPlainObject(entry) && (entry.disabled === true || entry.disable === true);
   });
 }
 /** V14: the product ships `static-analyst` disabled; only the budget opt-in removes that marker from this run's agent map. The input is never changed. */
-export function applyStaticAnalystOptIn(baseAgent: unknown, budget: { allowParallelStaticAnalysis?: boolean }): unknown {
-  if (budget.allowParallelStaticAnalysis !== true || !isPlainObject(baseAgent) || !isPlainObject(baseAgent['static-analyst'])) return baseAgent;
-  const { disable: _disable, ...entry } = baseAgent['static-analyst'];
-  return { ...baseAgent, 'static-analyst': entry };
+export function applyStaticAnalystOptIn(baseAgents: unknown, budget: { allowParallelStaticAnalysis?: boolean }): unknown {
+  if (budget.allowParallelStaticAnalysis !== true || !isPlainObject(baseAgents) || !isPlainObject(baseAgents['static-analyst'])) return baseAgents;
+  const { disabled: _disabled, disable: _disable, ...entry } = baseAgents['static-analyst'];
+  return { ...baseAgents, 'static-analyst': entry };
 }
 const COORDINATOR = 'coordinator';
 const DEFAULT_PROFILE = fileURLToPath(new URL('../../../config/release-profile.volcano-plan.example.json', import.meta.url));
@@ -80,7 +85,7 @@ export interface LaunchOptions {
   /** Test seam: called once after the start message is sent, with the launcher's own SDK client. */
   /** Host-only adapters include nonsecret submission limits; absent limits refuse submission. */
   completionJudges?:Readonly<Record<string,import('./completion-tools.js').CompletionJudge>>;
-  onStarted?: (context: { client: OpencodeClient; rootId: string }) => Promise<void>;
+  onStarted?: (context: { client: V2Client; rootId: string }) => Promise<void>;
   /** V3 §2.1.2 #4: external cancellation. Before start nothing is launched; during startup the engine start is aborted; afterwards the run stops gracefully with `user_cancelled`. */
   signal?: AbortSignal;
 }
@@ -164,13 +169,20 @@ export async function collectLayer(layer: string): Promise<Array<{ source: strin
   return items;
 }
 
+/**
+ * Startup-time model admission of a runtime agent override. `config` is the validated external document (v2 `providers`
+ * or legacy `provider`, whitelist/blacklist, enabled/disabled providers); `effectiveAllowedModels` is the host admission
+ * computed from it. Load-time structure checks stay in `loadOpenCodeConfig`; this runs at startup, before the engine.
+ */
 export interface AgentModelAllowlist {
+  config?: unknown;
+  effectiveAllowedModels?: EffectiveAllowedModels;
+  /** Legacy fields, still honored when given directly. */
   provider?: unknown;
   enabledProviders?: unknown;
   disabledProviders?: unknown;
 }
 
-const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const nameList = (value: unknown, field: string): string[] | undefined => {
   if (value === undefined) return undefined;
@@ -178,36 +190,46 @@ const nameList = (value: unknown, field: string): string[] | undefined => {
   return value as string[];
 };
 
-/** Checks `provider/model` against the declared providers with OpenCode 1.19.3 filtering: disabled wins over enabled, empty enabled/whitelist admit nothing. */
-function assertDeclaredModel(name: string, model: unknown, allowlist: AgentModelAllowlist | undefined): void {
+/**
+ * Checks a runtime agent model with `parseModelRef` (first `/` splits provider from a model id that may contain `/`;
+ * `#variant` allowed) and own-key lookups only (`toString`, `hasOwnProperty`, `__proto__` are never declared models).
+ * Disabled providers win over enabled ones; empty enabled/whitelist admit nothing; disabled models refuse.
+ */
+function assertDeclaredModel(name: string, model: unknown, allowlist: AgentModelAllowlist | undefined): string {
   const where = `runtime config agent.${name}.model`;
-  if (typeof model !== 'string' || model === '' || model.trim() !== model) throw new Blocked(`${where} must be a non-empty provider/model string without surrounding whitespace`);
-  const slash = model.indexOf('/');
-  const providerId = slash < 0 ? '' : model.slice(0, slash), modelId = slash < 0 ? '' : model.slice(slash + 1);
-  if (!providerId || !modelId || modelId.startsWith('/') || modelId.endsWith('/')) throw new Blocked(`${where} must be provider/model`);
-  if (RESERVED_KEYS.has(providerId) || RESERVED_KEYS.has(modelId)) throw new Blocked(`${where} uses a reserved name`);
-  const disabled = nameList(allowlist?.disabledProviders, 'disabled_providers');
-  const enabled = nameList(allowlist?.enabledProviders, 'enabled_providers');
-  if (disabled?.includes(providerId)) throw new Blocked(`${where} provider ${providerId} is in disabled_providers`);
-  if (enabled !== undefined && !enabled.includes(providerId)) throw new Blocked(`${where} provider ${providerId} is not in enabled_providers`);
-  const providers = allowlist?.provider;
-  if (!isPlainObject(providers) || !Object.hasOwn(providers, providerId) || !isPlainObject(providers[providerId])) {
-    throw new Blocked(`${where} provider ${providerId} is not declared in the runtime config`);
+  if (typeof model === 'string' && (model === '' || model.trim() !== model)) throw new Blocked(`${where} must be a non-empty provider/model string without surrounding whitespace`);
+  let ref: ReturnType<typeof parseModelRef>;
+  try { ref = parseModelRef(model); } catch { throw new Blocked(`${where} must be provider/model[#variant]`); }
+  const { providerID, modelID } = ref;
+  const config = allowlist?.config ?? (allowlist?.provider !== undefined ? { provider: allowlist.provider } : undefined);
+  const raw = isPlainObject(config) ? config : {};
+  const disabled = nameList(allowlist?.disabledProviders ?? raw.disabled_providers, 'disabled_providers');
+  const enabled = nameList(allowlist?.enabledProviders ?? raw.enabled_providers, 'enabled_providers');
+  if (disabled?.includes(providerID)) throw new Blocked(`${where} provider ${providerID} is in disabled_providers`);
+  if (enabled !== undefined && !enabled.includes(providerID)) throw new Blocked(`${where} provider ${providerID} is not in enabled_providers`);
+  let declared: ReturnType<typeof lookupDeclaredModel>;
+  try { declared = lookupDeclaredModel(raw, model); } catch { declared = undefined; }
+  if (!declared) {
+    const providerKnown = ['providers', 'provider'].some(key => isPlainObject(raw[key]) && Object.hasOwn(raw[key] as object, providerID) && isPlainObject((raw[key] as Record<string, unknown>)[providerID]));
+    throw new Blocked(providerKnown ? `${where} model ${modelID} is not declared under provider ${providerID}` : `${where} provider ${providerID} is not declared in the runtime config`);
   }
-  const provider = providers[providerId] as Record<string, unknown>;
-  const models = provider.models;
-  if (!isPlainObject(models) || !Object.hasOwn(models, modelId) || !isPlainObject(models[modelId])) {
-    throw new Blocked(`${where} model ${modelId} is not declared under provider ${providerId}`);
-  }
-  const whitelist = nameList(provider.whitelist, `provider.${providerId}.whitelist`);
-  const blacklist = nameList(provider.blacklist, `provider.${providerId}.blacklist`);
-  if (whitelist !== undefined && !whitelist.includes(modelId)) throw new Blocked(`${where} model ${modelId} is not in provider.${providerId}.whitelist`);
-  if (blacklist?.includes(modelId)) throw new Blocked(`${where} model ${modelId} is in provider.${providerId}.blacklist`);
+  const whitelist = nameList(declared.provider.whitelist, `provider.${providerID}.whitelist`);
+  const blacklist = nameList(declared.provider.blacklist, `provider.${providerID}.blacklist`);
+  if (whitelist !== undefined && !whitelist.includes(modelID)) throw new Blocked(`${where} model ${modelID} is not in provider.${providerID}.whitelist`);
+  if (blacklist?.includes(modelID)) throw new Blocked(`${where} model ${modelID} is in provider.${providerID}.blacklist`);
+  if (declared.model.disabled === true) throw new Blocked(`${where} model ${modelID} is disabled`);
+  if (allowlist?.effectiveAllowedModels && !isModelAllowedByConfig(allowlist.effectiveAllowedModels, { providerID, modelID })) throw new Blocked(`${where} model ${modelID} is not admitted by the runtime config`);
+  return formatModelRef(ref);
 }
 
+/** Keys a runtime agent override may set: `model`, and the request body as v1 `options` or v2 `request.body`. */
+const AGENT_OVERRIDE_KEYS = ['model', 'options', 'request'];
+
 /**
- * Runtime config may only add `agent.<name>.options` and/or `agent.<name>.model` for agents the product defines.
- * Options merge over the product's same-name options; a model must be a provider/model the runtime config declares.
+ * Runtime config may only set the model and the request body (`options` or `request.body`) of agents the product
+ * defines; `request.headers`, `permissions`, `disabled`, `system`, `temperature` and every other key refuse. The body
+ * merges over the product's same-name `request.body`; a model must be a provider/model the runtime config declares.
+ * Input entries may use either spelling (`agent`/`agents` already merged by the loader); the result is v2 `agents`.
  */
 export function mergeAgentOptions(runtimeAgent: unknown, baseAgent: unknown, productAgents: ReadonlySet<string>, allowlist?: AgentModelAllowlist): {
   agent?: Record<string, unknown>; effective: Record<string, Record<string, unknown>>; models: Record<string, string>;
@@ -219,27 +241,53 @@ export function mergeAgentOptions(runtimeAgent: unknown, baseAgent: unknown, pro
   const base = isPlainObject(baseAgent) ? baseAgent : {};
   const agent: Record<string, unknown> = { ...base };
   for (const [name, entry] of Object.entries(runtimeAgent)) {
-    if (!productAgents.has(name)) throw new Blocked(`runtime config agent.${name} is not an agent defined by the product`);
+    if (!productAgents.has(name) || !Object.hasOwn(runtimeAgent, name)) throw new Blocked(`runtime config agent.${name} is not an agent defined by the product`);
     if (!isPlainObject(entry)) throw new Blocked(`runtime config agent.${name} must be an object`);
-    const extra = Object.keys(entry).filter(key => key !== 'options' && key !== 'model');
-    if (extra.length) throw new Blocked(`runtime config agent.${name} may only set options or model; found ${extra.join(', ')}`);
-    const hasOptions = Object.hasOwn(entry, 'options'), hasModel = Object.hasOwn(entry, 'model');
-    if (!hasOptions && !hasModel) throw new Blocked(`runtime config agent.${name} must set options or model`);
-    if (hasOptions && !isPlainObject(entry.options)) throw new Blocked(`runtime config agent.${name}.options must be an object`);
-    if (hasModel) assertDeclaredModel(name, entry.model, allowlist);
+    const extra = Object.keys(entry).filter(key => !AGENT_OVERRIDE_KEYS.includes(key));
+    if (extra.length) throw new Blocked(`runtime config agent.${name} may only set options (request.body) or model; found ${extra.join(', ')}`);
+    let requestBody: Record<string, unknown> | undefined;
+    if (Object.hasOwn(entry, 'request')) {
+      if (!isPlainObject(entry.request)) throw new Blocked(`runtime config agent.${name}.request must be an object`);
+      const requestExtra = Object.keys(entry.request).filter(key => key !== 'body');
+      if (requestExtra.length) throw new Blocked(`runtime config agent.${name} may only set options (request.body) or model; found ${requestExtra.map(k => `request.${k}`).join(', ')}`);
+      if (!isPlainObject(entry.request.body)) throw new Blocked(`runtime config agent.${name}.request.body must be an object`);
+      requestBody = entry.request.body;
+    }
+    if (Object.hasOwn(entry, 'options') && !isPlainObject(entry.options)) throw new Blocked(`runtime config agent.${name}.options must be an object`);
+    const options = Object.hasOwn(entry, 'options') ? entry.options as Record<string, unknown> : undefined;
+    if (options && requestBody && JSON.stringify(options) !== JSON.stringify(requestBody)) throw new Blocked(`runtime config agent.${name}.options and request.body disagree`);
+    const body = options ?? requestBody;
+    const hasModel = Object.hasOwn(entry, 'model');
+    if (body === undefined && !hasModel) throw new Blocked(`runtime config agent.${name} must set options or model`);
+    const model = hasModel ? assertDeclaredModel(name, entry.model, allowlist) : undefined;
     const product = isPlainObject(base[name]) ? base[name] as Record<string, unknown> : {};
-    const productOptions = isPlainObject(product.options) ? product.options : {};
-    const options = hasOptions ? { ...productOptions, ...(entry.options as Record<string, unknown>) } : undefined;
-    agent[name] = { ...product, ...(options ? { options } : {}), ...(hasModel ? { model: entry.model } : {}) };
-    if (options) effective[name] = options;
-    if (hasModel) models[name] = entry.model as string;
+    const productRequest = isPlainObject(product.request) ? product.request : {};
+    const productBody = isPlainObject(productRequest.body) ? productRequest.body : {};
+    const merged = body ? { ...productBody, ...body } : undefined;
+    agent[name] = { ...product, ...(merged ? { request: { ...productRequest, body: merged } } : {}), ...(model !== undefined ? { model } : {}) };
+    if (merged) effective[name] = merged;
+    if (model !== undefined) models[name] = model;
   }
   return { agent, effective, models };
 }
 
+/** Product permissions never ask: v2 rule arrays (`effect: 'ask'`) and the legacy object form (`"ask"` values) both refuse. */
 function assertNoAsk(value: unknown): void {
   if (value === 'ask') throw new Blocked('product configuration must not use permission "ask"');
+  if (isPlainObject(value) && value.effect === 'ask') throw new Blocked('product configuration must not use permission "ask"');
   if (value && typeof value === 'object') Object.values(value).forEach(assertNoAsk);
+}
+/** Runtime fields the product opencode.json must never carry (the launcher alone injects them). */
+const PRODUCT_FORBIDDEN_KEYS = ['provider', 'providers', 'model', 'small_model', 'plugin', 'plugins', 'default_agent'];
+/** Logical stand-in for the host-injected run skill directory in `configSha256` (stable across runs). */
+const RUN_SKILLS_ROOT = '<run-skills-root>';
+/**
+ * R2-06: digest of the effective engine config without run-specific values: `plugin`/`plugins` (control URL and token)
+ * are removed and the host-injected skill directory becomes `<run-skills-root>`. Every other config change still changes it.
+ */
+export function configDigest(config: Record<string, unknown>): string {
+  const { plugin: _plugin, plugins: _plugins, ...rest } = config;
+  return sha256(JSON.stringify({ ...rest, ...(rest.skills !== undefined ? { skills: [RUN_SKILLS_ROOT] } : {}) }));
 }
 
 export async function launch(options: LaunchOptions): Promise<{ code: number; status: string; runDir?: string }> {
@@ -371,11 +419,16 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     }
   }
   const baseConfig = JSON.parse(await readFile(join(productDir, 'opencode', 'opencode.json'), 'utf8')) as Record<string, unknown>;
-  for (const key of ['provider', 'model', 'small_model', 'plugin', 'default_agent']) {
-    if (key in baseConfig) throw new Blocked(`product opencode.json must not contain runtime field ${key}`);
+  if (!isPlainObject(baseConfig)) throw new Blocked('product opencode.json must be an object');
+  for (const key of PRODUCT_FORBIDDEN_KEYS) {
+    if (Object.hasOwn(baseConfig, key)) throw new Blocked(`product opencode.json must not contain runtime field ${key}`);
+  }
+  // Host-owned v2 sections assembled below; a product copy would be silently replaced, so it refuses instead.
+  for (const key of ['skills', 'policies']) {
+    if (Object.hasOwn(baseConfig, key)) throw new Blocked(`product opencode.json must not contain host-owned field ${key}`);
   }
   assertNoAsk(baseConfig);
-  if (baseConfig.agent !== undefined) baseConfig.agent = applyStaticAnalystOptIn(baseConfig.agent, profile.budget);
+  if (baseConfig.agents !== undefined) baseConfig.agents = applyStaticAnalystOptIn(baseConfig.agents, profile.budget);
   const copies: Copy[] = [];
   for (const [target, source] of [...targets].sort()) {
     const bytes = await readFile(source);
@@ -392,10 +445,11 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
 
   // 4. Merge runtime fields and start OpenCode through the managed launcher.
   const productAgents = new Set([...targets.keys()].filter(t => /^agents\/[^/]+\.md$/.test(t)).map(t => basename(t, '.md')));
-  const merged = mergeAgentOptions(loaded.config.agent, baseConfig.agent, productAgents, {
-    provider: loaded.config.provider, enabledProviders: loaded.config.enabled_providers, disabledProviders: loaded.config.disabled_providers
-  });
-  const pluginEntry = join(repoRoot, 'apps', 'opencode-plugin', 'src', 'entry.ts');
+  const productSkills = [...new Set([...targets.keys()].map(t => /^skills\/([^/]+)\//.exec(t)?.[1]).filter((n): n is string => !!n))].sort();
+  // The loader merged `agent`/`agents` (synonym conflicts already refused); only model and request body may be overridden.
+  const runtimeAgents = loaded.config.agents !== undefined || loaded.config.agent !== undefined ? loaded.v2.agents : undefined;
+  const merged = mergeAgentOptions(runtimeAgents, baseConfig.agents, productAgents, { config: loaded.config, effectiveAllowedModels: loaded.effectiveAllowedModels });
+  const pluginPackage = join(repoRoot, 'apps', 'opencode-plugin');
   const toolImage = options.toolImage ? await inspectToolImage(options.toolImage) : undefined;
   if (toolImage) await writeFile(join(real.evidence, 'tool-image.json'), JSON.stringify(toolImage, null, 2), { flag: 'wx' });
   // Design §7: crates & offline web/Java deps prefetched before the run clock starts; failure only skips the mounts.
@@ -422,11 +476,19 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     }, null, 2), { flag: 'wx' });
   }
   const toolSummary = toolImage ? formatToolSummary(toolImage.inventory, toolMounts) : undefined;
-  const config = applyModelReliabilityToConfig({
-    ...baseConfig, ...(merged.agent ? { agent: merged.agent } : {}), default_agent: COORDINATOR, plugin: [[pluginEntry, { controlUrl: rpc.url, controlToken: rpc.token, tools: MANAGED_TOOLS, ...(toolImage ? { toolInventory: TOOL_INVENTORY_PATH, ...(toolSummary ? { toolSummary } : {}) } : {}) }]], model: loaded.config.model, small_model: loaded.config.model,
-    provider: loaded.config.provider, ...(loaded.config.enabled_providers ? { enabled_providers: loaded.config.enabled_providers } : {}),
-    ...(loaded.config.disabled_providers ? { disabled_providers: loaded.config.disabled_providers } : {})
-  }, profile.budget);
+  // V15: strict v2.5.1 server config. External sections are translated by the loader; plugins, skills and skill policies
+  // are host-owned: every skill is denied, then each product CTF skill is allowed (last match wins, as in v2-config).
+  const skillPolicies: V2Policy[] = [{ action: 'skill.use', resource: '*', effect: 'deny' },
+    ...productSkills.map(name => ({ action: 'skill.use', resource: name, effect: 'allow' as const }))];
+  const { agents: _productAgentMap, ...productBase } = baseConfig;
+  const built = toV2ServerConfig({ external: loaded.v2, base: productBase,
+    agents: (merged.agent ?? baseConfig.agents ?? {}) as Record<string, V2Agent>,
+    plugins: [{ package: pluginPackage, options: { controlUrl: rpc.url, controlToken: rpc.token, tools: MANAGED_TOOLS, ...(toolImage ? { toolInventory: TOOL_INVENTORY_PATH, ...(toolSummary ? { toolSummary } : {}) } : {}) } }],
+    skills: [join(configDirectory, 'skills')], policies: skillPolicies, defaultAgent: COORDINATOR });
+  const config: V2Config = applyModelReliabilityToConfig(built.config, profile.budget);
+  assertV2ConfigStrict(config);
+  const effectiveAllowedModels = built.effectiveAllowedModels;
+  const runModel = loaded.v2.model;
   const timeline: Array<{ t: number; event: string; detail?: unknown }> = [];
   const t0 = Date.now();
   const mark = (event: string, detail?: unknown) => timeline.push({ t: Date.now() - t0, event, ...(detail === undefined ? {} : { detail }) });
@@ -441,7 +503,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     const reliability = new ModelReliabilityTracker(effectiveModelReliability(profile.budget));
     await writeFile(join(real.evidence, 'model-calls.json'), '[]', { flag: 'wx' }).catch(() => undefined);
     await writeFile(join(real.state, 'run.json'), scrub(JSON.stringify({ runId, status: 'cancelled', stopReason: 'user_cancelled', opencodeStarted: false, deadlineMs,
-      model: loaded.config.model, budget: profile.budget, modelReliability: reliability.summary('cancelled', 'user_cancelled'), paths: real, timeline }, null, 2)), { flag: 'wx' });
+      model: runModel, budget: profile.budget, modelReliability: reliability.summary('cancelled', 'user_cancelled'), paths: real, timeline }, null, 2)), { flag: 'wx' });
     return { code: 1, status: 'cancelled', runDir };
   };
   if (options.signal?.aborted) return cancelledBeforeStart('before_start');
@@ -452,8 +514,8 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   mark('start', { runId, deadlineMs });
   let engine: Awaited<ReturnType<typeof startManagedOpenCode>>;
   try {
-    engine = await startManagedOpenCode({ directory: real.opencode, config: config as never, environment: loaded.environment,
-      binaryPath: profile.opencode.binaryPath, signal: controller.signal });
+    engine = await startManagedOpenCode({ directory: real.opencode, config, environment: loaded.environment,
+      binaryPath: profile.opencode.binaryPath, signal: controller.signal, expectedPluginPaths: [pluginPackage] });
   } catch (error) {
     options.signal?.removeEventListener('abort', forwardStartupAbort);
     if (options.signal?.aborted) return cancelledBeforeStart('startup');
@@ -477,8 +539,8 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   const sessionIds = new Set<string>();
   const deadlineAt = Date.now() + deadlineMs; // one deadline for the launcher loop and for every binding's expiry
   const context = effectiveContext(profile.context);
-  const disabledRoles = extractDisabledRoles(baseConfig.agent);
-  const control = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
+  const disabledRoles = extractDisabledRoles(baseConfig.agents);
+  const control = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, effectiveAllowedModels, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
     reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
     httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowHttpBodyPacing: profile.budget.allowHttpBodyPacing, allowCallbackRespond: profile.budget.allowCallbackRespond,
     allowCallbackHttpStatic: profile.budget.allowCallbackHttpStatic, callbackMaxActivePerSession: profile.budget.callbackMaxActivePerSession,
@@ -579,8 +641,9 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     mark('inventory', { agents: agents.map(a => ({ name: a.name, mode: a.mode, ...(a.model ? { model: a.model } : {}) })), skills: skills.map(s => ({ name: s.name, location: s.location })),
       configuredAgentModels: merged.models });
     await writeFile(join(real.evidence, 'inventory.json'), scrub(JSON.stringify({ agents, skills, configuredAgentModels: merged.models }, null, 2)), { flag: 'wx' });
-    const session = await client.session.create({ title: 'CTF Agent run' }, { throwOnError: true, signal });
+    const session = await client.session.create({ title: 'CTF Agent run', agent: COORDINATOR }, { throwOnError: true, signal });
     rootId = session.data!.id; sessionIds.add(rootId);
+    client.track(rootId); // session.status also checks the root inbox, so queued input is never settled as an idle root
     control.bindRoot(rootId); // bound as coordinator before the first message, hence before the first model request
     mark('root_bound', { rootId });
     await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: START_MESSAGE }] }, { throwOnError: true, signal });
@@ -612,7 +675,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
         if (rootResult.hasError) {
           // A provider failure of the root request is attributed by the reliability tracker before the generic error path.
           control.observeModelMessages(rootId, messages as unknown as Array<{ info: Record<string, unknown> }>);
-          const reliability = await pollReliability(statuses);
+          const reliability = await pollReliability(statuses!);
           if (reliability) { await stopFor(reliability); break; }
           throw new Error('root assistant error');
         }
@@ -738,7 +801,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     control.audit.some(r => r.op === 'stop_enumerated' && !r.allow);
   const usageTotal = { availability: total.availability, input_tokens: total.input, output_tokens: total.output,
     reasoning_tokens: total.reasoning, lowerBound: total.incomplete || (!!control.stopReason && control.stopReason !== 'completed') };
-  try { await progress.finalize({ status, rootResult, trustedResults: { publications: control.publicationSnapshot().length, verifications: control.verificationResultSnapshot().length, completions: control.completionSnapshot().length }, model: loaded.config.model ?? 'unavailable',
+  try { await progress.finalize({ status, rootResult, trustedResults: { publications: control.publicationSnapshot().length, verifications: control.verificationResultSnapshot().length, completions: control.completionSnapshot().length }, model: runModel ?? 'unavailable',
     budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens },
     usage: { availability: usageTotal.availability, observableTokens: total.input + total.output + total.reasoning, lowerBound: usageTotal.lowerBound } }); }
   catch (cause) { fail('progress_write_error', cause); }
@@ -756,7 +819,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   await save(join(real.evidence, 'verification-results.json'), control.verificationResultSnapshot());
   await save(join(real.evidence, 'assets.json'), { productRevision, copies });
   await save(join(real.state, 'run.json'), { runId, status, rootResult, rootSessionId: rootId || null, sessions: [...sessionIds], rootContinuations,
-    deadlineMs, agentOptions: merged.effective, configuredAgentModels: merged.models, opencodeVersion: engine.version, model: loaded.config.model, configSha256: sha256(JSON.stringify({ ...config, plugin: undefined })), productRevision,
+    deadlineMs, agentOptions: merged.effective, configuredAgentModels: merged.models, opencodeVersion: engine.version, model: runModel, configSha256: configDigest(config), productRevision,
     learning:learningSummary,context,experienceDbMode,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal,
     modelReliability: control.modelReliabilitySummary(status, control.stopReason ?? null), targetUnreachable: control.targetUnreachableSnapshot(),
     warnings: callbackSnapshot.warnings, paths: real, timeline });

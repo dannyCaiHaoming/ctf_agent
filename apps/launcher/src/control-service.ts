@@ -10,8 +10,8 @@ import {CompletionRequests,type CompletionJudge} from './completion-tools.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, readFile, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { OpencodeClient } from '@opencode-ai/sdk/v2';
-import type { ToolResult } from '@opencode-ai/plugin/tool';
+import { isDeepStrictEqual } from 'node:util';
+import { createMessageID, isModelAllowedByConfig, type EffectiveAllowedModels, type V2Client } from '@ctf/opencode-bridge';
 import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
 import { createHttpTools, CookieJar, HttpRefused, DEFAULT_TIMEOUT_MS, MAX_BODY_PACING_CHUNKS, MAX_BODY_PACING_DURATION_MS, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_TIMEOUT_MS,
   type AuthorizedHttpEntry, type HttpTransportDiagnostics } from './http-tools.js';
@@ -47,7 +47,7 @@ import { VerificationResults,fixEvidence } from './verification-results.js';
 import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts, type PackageManifest } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
 import { ModelReliabilityTracker, effectiveModelReliability, isValidReportedUsage, modelReliabilityBudgetError, parseModelEvent, validTokens as validUsageTokens, type SessionStatusLike } from './model-reliability.js';
-import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
+import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots, type WorkspaceViewResult } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
 import { CRITIC_HISTORY_MAX, PROGRESS_NOTE_CHALLENGE_MAX, criticReviewApplies, fingerprintJson, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, type CriticReview } from './progress-ledger.js';
 
@@ -84,8 +84,43 @@ const isRole = (value: unknown): value is Role => typeof value === 'string' && (
 
 /** C design section 5: only the coordinator dispatches, and it may dispatch every other role. */
 const DISPATCH: Partial<Record<Role, readonly Role[]>> = { coordinator: ROLES.filter(role => role !== 'coordinator') };
-/** First-version native capability table (managed tools are not part of this step, so every other tool is denied). */
-const NATIVE_TOOL_ROLES: Record<string, readonly Role[]> = { skill: ROLES, read: ROLES, task: ['coordinator'] };
+/**
+ * Native capability table (managed tools are checked separately, so every other tool is denied). V15: `subagent` is the
+ * OpenCode v2 dispatch tool; `task` stays as a transitional, defensive alias with the same single owner.
+ */
+const NATIVE_TOOL_ROLES: Record<string, readonly Role[]> = { skill: ROLES, read: ROLES, subagent: ['coordinator'], task: ['coordinator'] };
+/** Native dispatch tools: v2 `subagent` (always background) and the transitional v1 `task`. */
+const isDispatchTool = (tool: unknown): tool is 'subagent' | 'task' => tool === 'subagent' || tool === 'task';
+
+/**
+ * V15: the single entry for native tool arguments. v2 spellings (`subagent` agent/sessionID, `read` path, `skill` id)
+ * and the transitional v1 spellings (`task` subagent_type/task_id, `read` filePath, `skill` name) map to one canonical
+ * shape: dispatch `{ subagent_type, task_id, description, prompt, background }`, read `{ filePath }`, skill `{ name }`.
+ * Two spellings of one argument with different values refuse; `subagent` is always background.
+ */
+export function normalizeNativeToolArgs(tool: string, raw: unknown): Record<string, unknown> {
+  const args: Record<string, unknown> = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {};
+  const pick = (canonical: string, alias: string): unknown => {
+    const a = args[canonical], b = args[alias];
+    if (a !== undefined && b !== undefined && !isDeepStrictEqual(a, b)) throw new ControlDenied('native arguments', `${alias} and ${canonical} disagree`);
+    delete args[canonical]; delete args[alias];
+    return a !== undefined ? a : b;
+  };
+  const put = (key: string, value: unknown) => { if (value !== undefined) args[key] = value; };
+  if (isDispatchTool(tool)) {
+    put('subagent_type', pick('subagent_type', 'agent'));
+    put('task_id', pick('task_id', 'sessionID'));
+    if (tool === 'subagent') {
+      if (args.background !== undefined && args.background !== true) throw new ControlDenied('dispatch', 'subagent always runs in the background');
+      args.background = true;
+    }
+  } else if (tool === 'read') put('filePath', pick('filePath', 'path'));
+  else if (tool === 'skill') put('name', pick('name', 'id'));
+  return args;
+}
+/** Model-visible dispatch wording for `subagent`: its arguments are `agent` and `sessionID`, not the v1 names. */
+const SUBAGENT_WORDING: ReadonlyArray<readonly [RegExp, string]> = [[/\bsubagent_type\b/g, 'agent'], [/\btask_id\b/g, 'sessionID'],
+  [/\btask must include\b/g, 'subagent must include'], [/\bdispatch a new task\b/g, 'dispatch a new subagent']];
 
 /** Managed intake tools (E design section 4): OpenCode reports them under their plugin ids, the plugin executes them under their names. */
 const INTAKE_BY_ID = new Map(INTAKE_TOOLS.map(name => [`ctf_${name.replaceAll('.', '_')}`, name]));
@@ -114,6 +149,8 @@ const FIXED_HINTS: Record<string, string> = {
   'callback challenge total limit': `this challenge has created its total of ${MAX_CALLBACKS_CREATED_PER_CHALLENGE} passive callback channels; closing channels does not restore this allowance. Reuse an open channel.`,
   'callback run total limit': `this run has created its total of ${MAX_CALLBACKS_CREATED_PER_RUN} passive callback channels; closing channels does not restore this allowance. Reuse an open channel.`,
   'callback tcp port in use': 'the configured fixed callback TCP port is held by another open TCP channel; close it or use an http channel.',
+  'native arguments': 'two spellings of one argument disagree (agent/subagent_type, sessionID/task_id, path/filePath, id/name); pass only one.',
+  'model not allowed': 'the requested provider/model is not admitted by this run configuration.',
   'artifact source': 'ref must be a value actually returned by a prior artifact.publish (or package.publish) call in this run and challenge; a ref-looking string written in a note, handoff or your own reasoning is not one.',
 };
 /** Model-visible, per-role `read path` hints (C design section 3.2 item 1). Roles outside this set have no
@@ -268,6 +305,13 @@ export interface SessionUsage {
   incomplete: boolean;
 }
 
+/** V15: the slice of the v2 host client (`@ctf/opencode-bridge` `V2Client`) the control service uses. */
+export interface ControlClient {
+  /** Adds a session to the inbox check of `session.status` (woken parents). */
+  track?(sessionID: string): void;
+  session: Pick<V2Client['session'], 'promptAsync' | 'messages' | 'children' | 'abort' | 'get'>;
+}
+
 export interface Message { info: { id?: string; sessionID?: string; role: string; tokens?: { input: number; output: number; reasoning: number }; error?: { name?: string }; time?: { completed?: number } } }
 
 const validTokens = (tokens: Message['info']['tokens']): tokens is NonNullable<Message['info']['tokens']> => validUsageTokens(tokens);
@@ -336,10 +380,10 @@ const DENIAL_CATEGORY_BY_CODE: ReadonlyMap<string, DenialCategory> = new Map(Obj
   closure: [SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL],
   dispatch: ['dispatch'],
   artifact_source: ['artifact source'],
-  policy: ['tool not permitted', 'read path', 'workspace path', 'http batch disabled', 'http body pacing disabled', 'http body pacing not allowed in batch', ASYNC_JOBS_DENIAL,
+  policy: ['tool not permitted', 'model not allowed', 'read path', 'workspace path', 'http batch disabled', 'http body pacing disabled', 'http body pacing not allowed in batch', ASYNC_JOBS_DENIAL,
     'callback respond disabled', 'callback http static disabled', 'callback unconfigured', 'callback prohibited'],
   transport: ['connection reset', 'connection refused', 'tls verification failed', 'rpc abandoned', 'timeout', 'cancelled'],
-  validation: ['call id', 'tool timeout', 'job completion', 'job arguments', 'artifact arguments', 'prepare arguments', 'cursor', 'argv', 'malformed request', 'context placement'],
+  validation: ['native arguments', 'call id', 'tool timeout', 'job completion', 'job arguments', 'artifact arguments', 'prepare arguments', 'cursor', 'argv', 'malformed request', 'context placement'],
   state: ['run stopped', 'stale parent', 'duplicate tool call', 'verification execution', 'verification version', 'verification role', 'verification job', 'verification evidence',
     'preparation', 'artifact execution', 'package execution', 'static-analyst execution', 'fixed candidate changed', 'job not settled', 'callback tcp port in use', 'deadline']
 } satisfies Partial<Record<DenialCategory, string[]>>).flatMap(([category, codes]) => codes.map(code => [code, category as DenialCategory] as const)));
@@ -352,6 +396,8 @@ interface Execution { mode: 'sync' | 'background'; source: ChildSource; resultFa
   staticAnalystCapStop?: ReconStop; version?: string; ref: string; run: string; parent: string; callID: string; role: Role; challengeId?: string; dispatchedAt?: number; modelCalls?: number; childID?: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'cancelled'; delivered: boolean; noticeMessageID?: string; delivery?: 'queued' | 'consumed' | 'suppressed' | 'stop_reply'; lateResult?: string; initialOutput?: string; result?: string;
   /** V6.1 §1.1: wake state of the idle parent after a background reliability isolation; absent for every other execution. */
   isolationNotice?: 'pending' | 'sent' | 'delivered' | 'failed'; isolationNoticeSentAt?: number; isolationNoticeQueuedAt?: number;
+  /** V15: id of the host's own wake synthetic message and at most one paired native abort companion notice. */
+  isolationWakeMessageID?: string; isolationCompanionMessageID?: string;
   /** V14: final inventory of a locally stopped execution, plain data only (this record is structuredClone'd). */
   salvageSealed?: ExecutionSalvageSummary }
 /** V14: host counters of one execution. Integers, HTTP status codes and publication refs only; never text, paths, URLs or arguments. */
@@ -380,6 +426,25 @@ export function formatSalvageLine(s: ExecutionSalvageSummary): string {
   }
   return head;
 }
+/** One background completion notice: the child it names, its terminal state and the host execution ref from `[ctf:<ref>]`. */
+interface CompletionNotice { childID: string; state: 'completed' | 'error'; ref: string; text: string }
+const V1_COMPLETION_NOTICE = /^<task id="([\w.-]+)" state="(completed|error)">\n<summary>Background task (?:completed|failed): \[ctf:([a-f0-9-]{36})\]<\/summary>/;
+const V2_COMPLETION_NOTICE = /^\s*<background-result kind="subagent"((?:\s+[A-Za-z][\w-]*="[^"<>]*")*)\s*>/;
+/** v2 terminal states of a background subagent; every non-`completed` one is a failed execution. Others are not notices. */
+const V2_NOTICE_STATES: Readonly<Record<string, CompletionNotice['state']>> = { completed: 'completed', error: 'error', failed: 'error', cancelled: 'error', interrupted: 'error' };
+/** Parses the opening of a native background notice; a repeated attribute, a missing child id or not exactly one `[ctf:<ref>]` is no notice. */
+export function parseCompletionNotice(text: string): CompletionNotice | undefined {
+  const v1 = V1_COMPLETION_NOTICE.exec(text);
+  if (v1) return { childID: v1[1]!, state: v1[2] as CompletionNotice['state'], ref: v1[3]!, text };
+  const v2 = V2_COMPLETION_NOTICE.exec(text);
+  if (!v2) return undefined;
+  const attrs = new Map<string, string>();
+  for (const m of v2[1]!.matchAll(/([A-Za-z][\w-]*)="([^"<>]*)"/g)) { if (attrs.has(m[1]!)) return undefined; attrs.set(m[1]!, m[2]!); }
+  const childID = attrs.get('sessionID'), state = Object.hasOwn(V2_NOTICE_STATES, attrs.get('state') ?? '') ? V2_NOTICE_STATES[attrs.get('state')!] : undefined;
+  const refs = new Set([...(attrs.get('description') ?? '').matchAll(/\[ctf:([a-f0-9-]{36})\]/g)].map(m => m[1]!));
+  if (!childID || !/^[\w.-]{1,128}$/.test(childID) || !state || refs.size !== 1) return undefined;
+  return { childID, state, ref: [...refs][0]!, text };
+}
 /** The local stop of an execution, whichever host rule caused it; handed back through the one native notice path. */
 const localStopFor = (e: Execution): ReconStop | undefined => e.reconStop ?? e.reliabilityStop ?? e.closureCapStop ?? e.staticAnalystCapStop;
 /** Audit op of the parent wake after a stopped background child. */
@@ -395,8 +460,13 @@ export interface ControlOptions {
   experienceStore?: ExperienceStore;
   completionJudges?:Readonly<Record<string,CompletionJudge>>;
   runId?: string;
-  client: OpencodeClient;
+  client: ControlClient;
   budget: RunBudget;
+  /**
+   * V15: host-computed model admission of the effective OpenCode config (`toV2ServerConfig`). When present every
+   * `model.call` must name an admitted provider/model; absent keeps the previous behavior (no host-side model filter).
+   */
+  effectiveAllowedModels?: EffectiveAllowedModels;
   /** Monotonic milliseconds for HTTP refill and peak windows. Defaults to performance.now(). */
   httpMonotonicNow?: () => number;
   /** Absolute time (epoch ms) after which every binding lapses. */
@@ -610,6 +680,8 @@ export class ControlService {
   private readonly salvageReady = new Map<string, Promise<ExecutionSalvageSummary>>();
   /** V14, by execution ref: the line a native notice delivered; never rewritten afterwards. */
   private readonly salvageDelivered = new Map<string, string>();
+  /** R2-03: first `chat.message` reply per `${parentSessionID}\0${canonicalMessageID}` that delivered completion displays. */
+  private readonly completionReplies = new Map<string, { bound: boolean; completionDisplays: Array<{ ref: string }> }>();
   private readonly http = new Map<string, ReturnType<typeof createHttpTools>>();
   /** G §5.6: what http.request actually sent per challenge target. */
   readonly httpLedger: HttpLedger;
@@ -995,14 +1067,16 @@ export class ControlService {
   private async wakeStoppedChildParent(e: Execution, childSessionID: string, localReason: string, who: { role: Role; challenge: string | null }, op: ParentWakeOp, signal?: AbortSignal): Promise<void> {
     const wake = (outcome: 'sent' | 'already_delivered' | 'unavailable' | 'failed' | 'skipped', allow = true, reason?: string) =>
       this.record(childSessionID, op, allow, reason, { ref: e.ref, role: who.role, challenge: who.challenge, reason: localReason, outcome });
-    let plan: { parentID: string; parentRole: Role; childID: string } | undefined;
+    let plan: { parentID: string; parentRole: Role; childID: string; wakeMessageID: string } | undefined;
     try {
       plan = await this.serial(() => {
         if (e.isolationNotice === 'delivered' || Boolean(e.noticeMessageID) || e.delivery !== 'stop_reply') { e.isolationNotice = 'delivered'; wake('already_delivered'); return undefined; }
         const parent = this.bindings.get(e.parent);
         if (this.stopReason || signal?.aborted || !parent || parent.state !== 'active') { e.isolationNotice = 'failed'; wake('skipped'); return undefined; }
         if (typeof this.options.client.session?.promptAsync !== 'function') { e.isolationNotice = 'failed'; wake('unavailable', false, 'wake unavailable'); return undefined; }
-        return { parentID: e.parent, parentRole: parent.role, childID: e.childID! };
+        const wakeMessageID = createMessageID();
+        e.isolationWakeMessageID = wakeMessageID;
+        return { parentID: e.parent, parentRole: parent.role, childID: e.childID!, wakeMessageID };
       });
     } catch {
       if (e.isolationNotice === 'pending') e.isolationNotice = 'failed';
@@ -1013,15 +1087,18 @@ export class ControlService {
       : op === 'static_analyst.cap.wake' ? `Host stopped background child session after its model-call allowance was used up (${localReason}); not a model failure.`
       : `Host isolated background child session (${localReason}).`;
     const salvage = this.salvageLine(e);
-    const text = `<task id="${plan.childID}" state="error">\n<summary>Background task failed: [ctf:${e.ref}]</summary>\n<result>${what} Check workbook, publications and remaining budget before deciding next step.${salvage ? `\n${salvage}` : ''}</result>\n</task>`;
+    // V15: the native v2 background notice shape, delivered as a synthetic inbox message (never a user prompt).
+    const text = `<background-result kind="subagent" sessionID="${plan.childID}" state="error" description="[ctf:${e.ref}]">\n${what} Check workbook, publications and remaining budget before deciding next step.${salvage ? `\n${salvage}` : ''}\n</background-result>`;
     let outcome: 'sent' | 'failed' | 'skipped';
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     try {
       const timeoutSignal = AbortSignal.timeout(this.isolationWakeTimeoutMs);
       const wakeSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+      // `session.status` must check the woken parent's inbox, so a queued wake is never settled as an idle parent.
+      this.options.client.track?.(plan.parentID);
       const prompt = Promise.resolve().then(() => this.options.client.session.promptAsync({ sessionID: plan.parentID, agent: plan.parentRole,
-        parts: [{ type: 'text', synthetic: true, text }] }, { throwOnError: true, signal: wakeSignal }));
+        messageID: plan.wakeMessageID, parts: [{ type: 'text', synthetic: true, text }] }, { throwOnError: true, signal: wakeSignal }));
       prompt.catch(() => undefined);
       const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('wake result unknown')), this.isolationWakeTimeoutMs); });
       const aborted = new Promise<'aborted'>(resolve => {
@@ -1151,8 +1228,17 @@ export class ControlService {
       if (operation === 'tool.before' || operation === 'tool.execute') this.modelReliability.toolStarted(sessionID, Date.now());
       if (operation === 'process.event') { await this.processEvent(sessionID, body); return { recorded:true }; }
       if (operation === 'task.event') return await this.serial(() => this.taskEvent(sessionID, body));
+      // R2-03: a same-ID replay of an accepted completion notice returns the first reply unchanged and redoes no transition.
+      const replayKey = operation === 'chat.message' && typeof body.messageID === 'string' && body.messageID ? `${sessionID}\0${body.messageID}` : undefined;
+      const cachedReply = replayKey !== undefined ? this.completionReplies.get(replayKey) : undefined;
+      if (cachedReply) {
+        if (this.stopReason) throw new ControlDenied('run stopped');
+        this.record(sessionID, 'task.completion.replayed', true, undefined, { messageID: body.messageID, refs: cachedReply.completionDisplays.map(d => d.ref) });
+        return structuredClone(cachedReply);
+      }
       // Runtime-synthetic native completion is consumed once before admission; stopped runs retain it without waking.
-      const completionRefs = operation === 'chat.message' ? await this.receiveCompletion(sessionID, body) : [];
+      const completion = operation === 'chat.message' ? await this.receiveCompletion(sessionID, body) : { refs: [], replayed: new Set<string>() };
+      const completionRefs = completion.refs;
       let binding: Binding | undefined;
       if (operation !== 'tool.after') {
         const hookAgent = typeof body.agent === 'string' ? body.agent : undefined;
@@ -1172,7 +1258,7 @@ export class ControlService {
         if (operation === 'tool.before' && body.tool === 'read') {
           // Reject closure before path I/O as well as again in the serialized tool precheck.
           await this.serial(() => { this.live(binding!); this.checkReconTool(binding!, 'read'); });
-          const readPath = await this.checkReadPath((body.args ?? {}) as Record<string, unknown>, binding!.role);
+          const readPath = await this.checkReadPath(normalizeNativeToolArgs('read', body.args), binding!.role);
           // V3 §2.2.3 usedSignals: an admitted native read of a Skill file (relative to the skill root); other paths are not recorded.
           const signalPath = knowledgeReadSignalPath(readPath);
           if (signalPath) this.record(sessionID, 'knowledge.signal', true, undefined, { tool: 'read', path: signalPath });
@@ -1192,12 +1278,17 @@ export class ControlService {
               const e = this.executions.get(ref)!;
               const child = e.childID ? this.bindings.get(e.childID) : undefined;
               const localStop = localStopFor(e);
-              if (e.parent !== sessionID || e.noticeMessageID !== body.messageID || e.delivery !== 'queued' || !child || child.state !== 'active' && !localStop || Date.now() >= child.expiresAt) throw new ControlDenied('completion correlation');
+              // A same-ID replay may find its notice already consumed by a model request; that is not a new delivery.
+              const deliverable = e.delivery === 'queued' || completion.replayed.has(ref) && e.delivery === 'consumed';
+              if (e.parent !== sessionID || e.noticeMessageID !== body.messageID || !deliverable || !child || child.state !== 'active' && !localStop || Date.now() >= child.expiresAt) throw new ControlDenied('completion correlation');
               const f = e.resultFacts!, salvage = this.salvageDelivered.get(ref);
               return { ref: e.ref, role: e.role, completeness: f.completeness, reason: f.reason, finish: f.finish, textChars: f.completeness === 'unknown' ? null : f.textChars, source: e.source.status,
                 decisionFacts: this.decisionFacts(e), ...(localStop ? { localStop } : {}), ...(salvage ? { salvage } : {}) };
             });
-            return completionDisplays.length ? { bound: true, completionDisplays } : { bound: true };
+            if (!completionDisplays.length) return { bound: true };
+            const reply = { bound: true, completionDisplays };
+            if (replayKey !== undefined) this.completionReplies.set(replayKey, structuredClone(reply));
+            return reply;
           }
           case 'context.prepare': return {execute:()=>this.prepareContextSerialized(binding!,body,signal)};
           case 'model.call': {
@@ -1297,7 +1388,9 @@ export class ControlService {
       const pendingKey=`${sessionID}/${part.callID}`;
       if(part.state?.status==='error'){this.pendingSkillCalls.delete(pendingKey);}
       else if(part.state?.status==='completed') {
-        const rawName=typeof part.state?.input?.name==='string'&&part.state.input.name.trim()?part.state.input.name.trim():this.pendingSkillCalls.get(pendingKey);
+        // V15: the same normalized name as tool.before (v2 `id`, v1 `name`); conflicting spellings fall back to the admitted name.
+        let inputName: unknown; try { inputName = normalizeNativeToolArgs('skill', part.state?.input).name; } catch { inputName = undefined; }
+        const rawName=typeof inputName==='string'&&inputName.trim()?inputName.trim():this.pendingSkillCalls.get(pendingKey);
         this.pendingSkillCalls.delete(pendingKey);
         this.recordCompletedSkill(binding,rawName,part.callID);
       }
@@ -2681,22 +2774,53 @@ export class ControlService {
     if (now >= binding.expiresAt) throw new ControlDenied('binding lapsed', `expiresAt=${binding.expiresAt} now=${now}`);
   }
 
+  /**
+   * R2-05: the child named by the parent's own dispatch part (`subagent`, or transitional `task`) of this exact call.
+   * Main path: the part's `metadata.sessionID ?? metadata.sessionId` (two different spellings refuse). Before `tool.after`
+   * the running `subagent` part may carry no child id yet; then the child is accepted only when that part is the one
+   * running match among all parent messages and four server-side facts agree: child.parentID is the dispatching parent,
+   * child.agent is the dispatched role, child.title carries `[ctf:<execution ref>]`, and the part's `input.description`
+   * equals child.title. Anything else leaves the child unproven (undefined).
+   */
+  private static nativeDispatchChild(messages: ReadonlyArray<{ parts: ReadonlyArray<unknown> }>, callID: string, childID: string,
+    child: { parentID?: string; agent?: string; title?: string }, execution: { ref: string; parent: string; role: Role } | undefined): string | undefined {
+    type ToolView = { type: 'tool'; tool: string; callID: string; state?: { status?: string; input?: unknown; metadata?: Record<string, unknown> } };
+    const parts = messages.flatMap(m => m.parts).filter((p): p is ToolView => !!p && typeof p === 'object' && (p as ToolView).type === 'tool' &&
+      isDispatchTool((p as ToolView).tool) && (p as ToolView).callID === callID);
+    const named = parts.map(p => {
+      const meta = p.state?.metadata && typeof p.state.metadata === 'object' ? p.state.metadata : {};
+      const a = meta.sessionID, b = meta.sessionId;
+      if (typeof a === 'string' && typeof b === 'string' && a !== b) throw new ControlDenied('unbound session', 'native dispatch metadata conflict');
+      return typeof a === 'string' ? a : typeof b === 'string' ? b : undefined;
+    }).filter((id): id is string => id !== undefined);
+    if (new Set(named).size > 1) throw new ControlDenied('unbound session', 'native dispatch metadata conflict');
+    if (named.length) return named[0];
+    // Pre-`tool.after` exact path: one running `subagent` part and four agreeing server-side facts.
+    if (parts.length !== 1 || !execution) return undefined;
+    const part = parts[0]!;
+    const input = part.state?.input && typeof part.state.input === 'object' ? part.state.input as Record<string, unknown> : {};
+    const title = child.title;
+    if (part.tool !== 'subagent' || part.state?.status !== 'running' || typeof title !== 'string' || !title) return undefined;
+    return child.parentID === execution.parent && child.agent === execution.role && title.includes(`[ctf:${execution.ref}]`) &&
+      input.description === title ? childID : undefined;
+  }
+
   /** C design section 3.2: first hook of an unknown session; facts come only from the launcher's own SDK queries. */
   private async bindFromSdk(sessionID: string, hookAgent: string | undefined): Promise<Binding> {
     if (this.stopReason) throw new ControlDenied('run stopped');
     const started = Date.now();
-    let info: { parentID?: string; agent?: string } | undefined;
+    let info: { parentID?: string; agent?: string; title?: string } | undefined;
     try { info = (await this.options.client.session.get({ sessionID }, { throwOnError: true })).data; } catch { throw new ControlDenied('unbound session', 'session lookup failed'); }
     // The native running tool part binds a child ID to this exact creation call.
     // Parent/role alone is insufficient once an earlier creation can arrive late.
     const candidate = info?.parentID && isRole(info.agent) ? this.pending.get(info.parentID)?.get(info.agent) : undefined;
     let nativeChild: string | undefined;
     if (candidate && !candidate.childID && info?.parentID) {
-      try {
-        const messages = (await this.options.client.session.messages({ sessionID: info.parentID }, { throwOnError: true })).data ?? [];
-        const part = messages.flatMap(m => m.parts).find(p => p.type === 'tool' && p.tool === 'task' && p.callID === candidate.callID);
-        if (part?.type === 'tool' && 'metadata' in part.state && typeof part.state.metadata?.sessionId === 'string') nativeChild = part.state.metadata.sessionId;
-      } catch { throw new ControlDenied('unbound session', 'native dispatch correlation unavailable'); }
+      let messages: Array<{ parts: ReadonlyArray<unknown> }>;
+      try { messages = (await this.options.client.session.messages({ sessionID: info.parentID }, { throwOnError: true })).data ?? []; }
+      catch { throw new ControlDenied('unbound session', 'native dispatch correlation unavailable'); }
+      const execution = [...this.executions.values()].find(e => e.parent === info!.parentID && e.callID === candidate.callID);
+      nativeChild = ControlService.nativeDispatchChild(messages, candidate.callID, sessionID, info, execution);
     }
     return this.serial(() => {
     if (this.stopReason) throw new ControlDenied('run stopped');
@@ -2734,8 +2858,15 @@ export class ControlService {
     // Stop, revocation or expiry may have occurred while the SDK usage query was pending.
     if (this.stopReason) throw new ControlDenied('run stopped');
     this.live(binding);
+    // V15: host-side model admission of the effective config (provider policies, list filters, disabled models); fail closed.
+    const allowedModels = this.options.effectiveAllowedModels;
+    if (allowedModels && (typeof body.provider !== 'string' || !body.provider || typeof body.model !== 'string' || !body.model ||
+      !isModelAllowedByConfig(allowedModels, { providerID: body.provider, modelID: body.model }))) {
+      throw new ControlDenied('model not allowed', JSON.stringify({ provider: typeof body.provider === 'string' ? body.provider : null, model: typeof body.model === 'string' ? body.model : null }));
+    }
     const { maxModelCalls, maxObservableTokens } = this.options.budget;
-    if (this.admitted >= maxModelCalls || this.observed >= maxObservableTokens) {
+    // Room for at least one whole output token is part of the budget check: the reply must carry a positive integer.
+    if (this.admitted >= maxModelCalls || this.observed >= maxObservableTokens || Math.floor(maxObservableTokens - this.observed) < 1) {
       void this.stopAll('budget');
       throw new ControlDenied('budget', JSON.stringify({ admitted: this.admitted, observedTokens: this.observed }));
     }
@@ -2771,7 +2902,8 @@ export class ControlService {
     this.admitted++;
     const requestMessageIDs = new Set(Array.isArray(body.requestMessageIDs) ? body.requestMessageIDs.filter((id): id is string => typeof id === 'string') : []);
     for (const e of this.executions.values()) if (e.parent === binding.sessionID && e.delivery === 'queued' && requestMessageIDs.has(e.noticeMessageID!)) { e.delivery = 'consumed'; this.record(binding.sessionID, 'task.delivered', true, undefined, {ref: e.ref, messageID: e.noticeMessageID, admitNo: this.admitted}); }
-    return { maxOutputTokens: maxObservableTokens - this.observed, admitNo: this.admitted, role: binding.role };
+    // The plugin requires two positive integers: admitNo counts from 1 and the budget check above leaves >= 1 whole token.
+    return { maxOutputTokens: Math.floor(maxObservableTokens - this.observed), admitNo: this.admitted, role: binding.role };
   }
 
   /**
@@ -3040,67 +3172,85 @@ export class ControlService {
     if (intake) { this.checkIntake(binding, intake, body.args); return { allowed: true }; }
     const allowed = Object.hasOwn(NATIVE_TOOL_ROLES, tool) && NATIVE_TOOL_ROLES[tool]!.includes(binding.role);
     if (!allowed) throw new ControlDenied('tool not permitted', tool);
-    let args = (body.args && typeof body.args === 'object' ? body.args : {}) as Record<string, unknown>;
+    const args = normalizeNativeToolArgs(tool, body.args);
 
-    if (tool === 'task') {
-      if (args.background !== undefined && typeof args.background !== 'boolean') throw new ControlDenied('dispatch', 'background must be boolean');
-      let background = args.background === true;
-      if (args.background === undefined && args.task_id !== undefined && args.task_id !== null && args.task_id !== '') {
-        const owned = typeof args.task_id === 'string' ? this.dispatched.get(args.task_id) : undefined;
-        // Distinct reasons: a resume that only omits subagent_type must not read as an ownership failure (it made the Coordinator open a new session instead).
-        const resumeDenial = ControlService.resumeDenial(owned, binding.sessionID, args.subagent_type);
-        if (resumeDenial || !owned) throw new ControlDenied('dispatch', (resumeDenial ?? 'task id not owned') + '; cannot inherit background');
-        if (typeof owned.background !== 'boolean') throw new ControlDenied('dispatch', 'creation background unavailable');
-        background = owned.background;
-      }
-      args = { ...args, background };
-      const key = binding.sessionID + '/' + body.callID;
-      const prior = this.syncCalls.get(key);
-      if (!prior && [...this.executions.values()].some(e => e.parent === binding.sessionID && e.callID === body.callID)) throw new ControlDenied('duplicate dispatch call');
-      const fingerprint = fingerprintJson(args);
-      if (prior) {
-        if (prior.state === 'done') throw new ControlDenied('sync call terminal');
-        if (prior.fingerprint !== fingerprint) {
-          prior.source = {...prior.source, status:'conflict', reason:'different_call', observedAt:Date.now()};
-          this.record(prior.parent, 'sync.source', true, undefined, {callID:prior.callID, childID:prior.childID, source:{...prior.source}});
-          throw new ControlDenied('sync call conflict');
-        }
-        return {allowed:true, taskBackground: background};
-      }
-      const active = [...this.syncCalls.values()].filter(c => c.parent === binding.sessionID && c.state !== 'done' && typeof args.task_id === 'string' && c.childID === args.task_id);
-      if (active.length) {
-        for (const c of active) {
-          c.source = {...c.source, status:'conflict', reason:'multiple_calls', observedAt:Date.now()};
-          this.record(c.parent, 'sync.source', true, undefined, {callID:c.callID, childID:c.childID, source:{...c.source}});
-        }
-        throw new ControlDenied('sync active call');
-      }
-      this.registerDispatch(binding, typeof body.callID === 'string' ? body.callID : '', args);
-      // Both modes mint the one execution identity of this call; background/sync only decides how the result is awaited and delivered.
-      const ref = randomUUID();
-      const taskID = typeof args.task_id === 'string' ? args.task_id : undefined;
-      const execution: Execution = { mode: background ? 'background' : 'sync', source: {status:'unknown',userMessageID:null,observedAt:null,reason:'missing_source'}, resultFacts:null, ref, run: this.options.runId ?? 'run', parent: binding.sessionID, callID: String(body.callID), role: args.subagent_type as Role, version: this.versions.get(binding.sessionID+'/'+String(args.subagent_type)), challengeId: taskID ? this.bindings.get(taskID)?.challengeId : this.pending.get(binding.sessionID)?.get(args.subagent_type as Role)?.challengeId, dispatchedAt: Date.now(), childID: taskID, state: taskID ? 'running' : 'starting', delivered: !background };
-      this.executions.set(ref, execution);
-      this.versions.delete(binding.sessionID+'/'+String(args.subagent_type));
-      this.record(binding.sessionID, 'task.execution', true, undefined, {...execution});
-      // r33: a fresh domain-solver dispatch releases the open callbacks of ended, superseded solver sessions of the same challenge.
-      const superseded = taskID === undefined && execution.role === 'domain-solver' && execution.challengeId !== undefined ? this.supersededSolverSessions(execution.challengeId) : [];
-      const withReclaim = (response: Record<string, unknown>): Record<string, unknown> | Outside =>
-        superseded.length ? { execute: async () => { await this.reclaimSupersededSolverCallbacks(superseded); return response; } } : response;
-      if (!background) {
-        this.syncCalls.set(key, {parent:binding.sessionID, callID:String(body.callID), role:args.subagent_type as Role, execution:ref,
-          get childID() { return execution.childID; }, set childID(id) { execution.childID = id; },
-          get source() { return execution.source; }, set source(source) { execution.source = source; },
-          get facts() { return execution.resultFacts; }, set facts(facts) { execution.resultFacts = facts ?? null; },
-          state:'active', fingerprint, displayed:false});
-        return withReclaim({ allowed: true, taskBackground: background });
-      }
-      return withReclaim({ allowed: true, taskDescription: `[ctf:${ref}]`, taskBackground: background });
+    if (isDispatchTool(tool)) {
+      try { return this.nativeDispatch(binding, body, args); }
+      catch (error) { throw tool === 'subagent' ? ControlService.subagentWording(error) : error; }
     }
     if (tool === 'skill' && typeof args.name === 'string' && args.name.trim() && typeof body.callID === 'string' && body.callID) {
       this.pendingSkillCalls.set(`${binding.sessionID}/${body.callID}`, args.name.trim());
     }
     return { allowed: true };
+  }
+
+  /** Model-visible dispatch denials of `subagent` name its own arguments (`agent`, `sessionID`); codes and audit stay unchanged. */
+  private static subagentWording(error: unknown): unknown {
+    if (!(error instanceof ControlDenied) || error.auditMessage !== 'denied: dispatch' || !error.message.startsWith('denied: dispatch: ')) return error;
+    let text = error.message.slice('denied: dispatch: '.length);
+    for (const [pattern, replacement] of SUBAGENT_WORDING) text = text.replace(pattern, replacement);
+    return text === error.message.slice('denied: dispatch: '.length) ? error : new ControlDenied('dispatch', text);
+  }
+
+  /**
+   * Native dispatch admission for `subagent` (v2, always background) and the transitional `task`, on normalized
+   * arguments. Both mint one execution identity; the background description `[ctf:<ref>]` becomes the child title.
+   */
+  private nativeDispatch(binding: Binding, body: Record<string, unknown>, normalized: Record<string, unknown>): Record<string, unknown> | Outside {
+    let args = normalized;
+    if (args.background !== undefined && typeof args.background !== 'boolean') throw new ControlDenied('dispatch', 'background must be boolean');
+    let background = args.background === true;
+    if (args.background === undefined && args.task_id !== undefined && args.task_id !== null && args.task_id !== '') {
+      const owned = typeof args.task_id === 'string' ? this.dispatched.get(args.task_id) : undefined;
+      // Distinct reasons: a resume that only omits subagent_type must not read as an ownership failure (it made the Coordinator open a new session instead).
+      const resumeDenial = ControlService.resumeDenial(owned, binding.sessionID, args.subagent_type);
+      if (resumeDenial || !owned) throw new ControlDenied('dispatch', (resumeDenial ?? 'task id not owned') + '; cannot inherit background');
+      if (typeof owned.background !== 'boolean') throw new ControlDenied('dispatch', 'creation background unavailable');
+      background = owned.background;
+    }
+    args = { ...args, background };
+    const key = binding.sessionID + '/' + body.callID;
+    const prior = this.syncCalls.get(key);
+    if (!prior && [...this.executions.values()].some(e => e.parent === binding.sessionID && e.callID === body.callID)) throw new ControlDenied('duplicate dispatch call');
+    const fingerprint = fingerprintJson(args);
+    if (prior) {
+      if (prior.state === 'done') throw new ControlDenied('sync call terminal');
+      if (prior.fingerprint !== fingerprint) {
+        prior.source = {...prior.source, status:'conflict', reason:'different_call', observedAt:Date.now()};
+        this.record(prior.parent, 'sync.source', true, undefined, {callID:prior.callID, childID:prior.childID, source:{...prior.source}});
+        throw new ControlDenied('sync call conflict');
+      }
+      return {allowed:true, taskBackground: background};
+    }
+    const active = [...this.syncCalls.values()].filter(c => c.parent === binding.sessionID && c.state !== 'done' && typeof args.task_id === 'string' && c.childID === args.task_id);
+    if (active.length) {
+      for (const c of active) {
+        c.source = {...c.source, status:'conflict', reason:'multiple_calls', observedAt:Date.now()};
+        this.record(c.parent, 'sync.source', true, undefined, {callID:c.callID, childID:c.childID, source:{...c.source}});
+      }
+      throw new ControlDenied('sync active call');
+    }
+    this.registerDispatch(binding, typeof body.callID === 'string' ? body.callID : '', args);
+    // Both modes mint the one execution identity of this call; background/sync only decides how the result is awaited and delivered.
+    const ref = randomUUID();
+    const taskID = typeof args.task_id === 'string' ? args.task_id : undefined;
+    const execution: Execution = { mode: background ? 'background' : 'sync', source: {status:'unknown',userMessageID:null,observedAt:null,reason:'missing_source'}, resultFacts:null, ref, run: this.options.runId ?? 'run', parent: binding.sessionID, callID: String(body.callID), role: args.subagent_type as Role, version: this.versions.get(binding.sessionID+'/'+String(args.subagent_type)), challengeId: taskID ? this.bindings.get(taskID)?.challengeId : this.pending.get(binding.sessionID)?.get(args.subagent_type as Role)?.challengeId, dispatchedAt: Date.now(), childID: taskID, state: taskID ? 'running' : 'starting', delivered: !background };
+    this.executions.set(ref, execution);
+    this.versions.delete(binding.sessionID+'/'+String(args.subagent_type));
+    this.record(binding.sessionID, 'task.execution', true, undefined, {...execution});
+    // r33: a fresh domain-solver dispatch releases the open callbacks of ended, superseded solver sessions of the same challenge.
+    const superseded = taskID === undefined && execution.role === 'domain-solver' && execution.challengeId !== undefined ? this.supersededSolverSessions(execution.challengeId) : [];
+    const withReclaim = (response: Record<string, unknown>): Record<string, unknown> | Outside =>
+      superseded.length ? { execute: async () => { await this.reclaimSupersededSolverCallbacks(superseded); return response; } } : response;
+    if (!background) {
+      this.syncCalls.set(key, {parent:binding.sessionID, callID:String(body.callID), role:args.subagent_type as Role, execution:ref,
+        get childID() { return execution.childID; }, set childID(id) { execution.childID = id; },
+        get source() { return execution.source; }, set source(source) { execution.source = source; },
+        get facts() { return execution.resultFacts; }, set facts(facts) { execution.resultFacts = facts ?? null; },
+        state:'active', fingerprint, displayed:false});
+      return withReclaim({ allowed: true, taskBackground: background });
+    }
+    return withReclaim({ allowed: true, taskDescription: `[ctf:${ref}]`, taskBackground: background });
   }
 
   /** Both layers (tool.before and tool.execute) run this: role must be intake, the challenge must belong to this run. */
@@ -3624,8 +3774,8 @@ export class ControlService {
             // <=4*ceil(1 MiB/3) base64 characters plus bounded metadata; never put image bytes in output.
             result = {
               output: JSON.stringify({ path: redactProgressText(segments.join('/'), this.options.redactions).slice(0, 500), mime: image.mime, sha256: image.sha256, size: image.size }),
-              attachments: [{ type: 'file', mime: image.mime, url: `data:${image.mime};base64,${image.bytes.toString('base64')}` }]
-            } satisfies ToolResult;
+              attachments: [{ mime: image.mime, url: `data:${image.mime};base64,${image.bytes.toString('base64')}` }]
+            } satisfies WorkspaceViewResult;
           }
           else if (name === 'workspace.diff') {
             const published = [];
@@ -4034,8 +4184,11 @@ export class ControlService {
     const sync=this.syncCalls.get(parent+'/'+body.callID);
     if(sync && body.state==='error' && sync.state!=='done'){sync.state='done';sync.facts=unknownChildResult(sync.source,'native_error');this.settleSync(sync,'failed');for(const [role,waiting] of this.pending.get(parent)??[])if(waiting.callID===sync.callID)this.pending.get(parent)!.delete(role);this.record(parent,'sync.failed',true,undefined,{callID:sync.callID,childID:sync.childID,source:{...sync.source},facts:{...sync.facts}});}
     const execution = [...this.executions.values()].find(e => e.parent === parent && e.callID === body.callID);
-    if (!execution || execution.mode !== 'background' || body.state !== 'error' || execution.state !== 'starting') return {ok: true};
+    // V15: a resumed dispatch starts as `running` (its child already bound); a native start failure ends it the same way.
+    if (!execution || execution.mode !== 'background' || body.state !== 'error' || (execution.state !== 'starting' && execution.state !== 'running')) return {ok: true};
+    const wasRunning = execution.state === 'running';
     execution.state = 'failed'; execution.delivered = true; execution.delivery = 'stop_reply'; execution.result = typeof body.error === 'string' ? body.error : 'native task error';
+    if (wasRunning) this.executionEnded(execution);
     for (const [role, waiting] of this.pending.get(parent) ?? []) if (waiting.callID === execution.callID) this.pending.get(parent)!.delete(role);
     this.record(parent, 'task.start.failed', true, undefined, {ref: execution.ref, callID: execution.callID});
     return {ok: true};
@@ -4079,21 +4232,61 @@ export class ControlService {
     }
   }
 
-  private async receiveCompletion(parent: string, body: Record<string, unknown>): Promise<string[]> {
+  /**
+   * V15: background notices of one `chat.message`, in the native v2 shape `<background-result kind="subagent" ...>` or the
+   * transitional v1 `<task id=... state=...>`. Only synthetic text counts: a part flagged `synthetic: true`, or an unflagged
+   * part (the v2 plugin forwards the canonical text without the flag) that the launcher's own SDK export shows as a
+   * synthetic message with exactly this id and text. Unproven text is ordinary text; an unavailable export refuses.
+   */
+  private async completionNotices(parent: string, body: Record<string, unknown>): Promise<CompletionNotice[]> {
+    if (!Array.isArray(body.parts)) return [];
+    const found: Array<CompletionNotice & { flagged: boolean }> = [];
+    for (const part of body.parts as Array<{type?: string; synthetic?: boolean; text?: string}>) {
+      if (!part || part.type !== 'text' || typeof part.text !== 'string') continue;
+      const notice = parseCompletionNotice(part.text);
+      if (notice) found.push({ ...notice, flagged: part.synthetic === true });
+    }
+    if (found.every(n => n.flagged)) return found;
+    const messageID = typeof body.messageID === 'string' && body.messageID ? body.messageID : undefined;
+    let synthetic = new Set<string>();
+    if (messageID !== undefined) {
+      let messages: Array<{ info: { id?: string }; parts: ReadonlyArray<unknown> }>;
+      try { messages = (await this.options.client.session.messages({ sessionID: parent }, { throwOnError: true })).data ?? []; }
+      catch { throw new ControlDenied('completion correlation', 'synthetic notice lookup failed'); }
+      const records = messages.filter(m => m.info.id === messageID);
+      if (records.length === 1) synthetic = new Set(records[0]!.parts.filter((p): p is { type: 'text'; text: string; synthetic: true } =>
+        !!p && typeof p === 'object' && (p as { type?: unknown }).type === 'text' && (p as { synthetic?: unknown }).synthetic === true && typeof (p as { text?: unknown }).text === 'string').map(p => p.text));
+    }
+    return found.filter(n => n.flagged || synthetic.has(n.text));
+  }
+
+  private async receiveCompletion(parent: string, body: Record<string, unknown>): Promise<{ refs: string[]; replayed: Set<string> }> {
     const accepted: string[] = [];
+    const replayed = new Set<string>();
     let suppressed = false;
+    const messageID = typeof body.messageID === 'string' && body.messageID ? body.messageID : undefined;
+    const notices = await this.completionNotices(parent, body);
     const reads = await this.serial(() => {
       const pending: Array<{ref:string;childID:string;source:ChildSource;ordinaryCompleted:boolean}> = [];
-      if (!Array.isArray(body.parts)) return pending;
-      for (const part of body.parts as Array<{type?: string; synthetic?: boolean; text?: string}>) {
-        if (part.type !== 'text' || part.synthetic !== true || typeof part.text !== 'string') continue;
-        const match = /^<task id="([\w.-]+)" state="(completed|error)">\n<summary>Background task (?:completed|failed): \[ctf:([a-f0-9-]{36})\]<\/summary>/.exec(part.text);
-        if (!match) continue;
-        const e = this.executions.get(match[3]!);
-        if (!e || e.parent !== parent || e.childID !== match[1]) throw new ControlDenied('completion correlation');
+      for (const notice of notices) {
+        const part = { text: notice.text };
+        const e = this.executions.get(notice.ref);
+        if (!e || e.parent !== parent || e.childID !== notice.childID) throw new ControlDenied('completion correlation');
+        // R2-03: the same canonical message again is a replay of an accepted notice, never a second delivery or transition.
+        if (messageID !== undefined && e.noticeMessageID === messageID) {
+          if (!replayed.has(e.ref)) { accepted.push(e.ref); replayed.add(e.ref); }
+          this.record(parent, 'task.completion.replayed', true, undefined, { ref: e.ref, messageID });
+          continue;
+        }
+        if (messageID !== undefined && e.isolationCompanionMessageID === messageID) continue;
         const localStop = localStopFor(e);
         if (localStop && e.delivery === 'stop_reply' && !e.noticeMessageID) {
           // A native local-abort notice can deliver stop facts, never a completed child report.
+          if (notice.state === 'completed') {
+            e.lateResult = part.text;
+            this.record(parent, 'task.completion.ignored', true, undefined, { ref: e.ref, reason: 'completed after local stop', messageID: body.messageID });
+            throw new ControlDenied('duplicate completion');
+          }
           e.noticeMessageID = typeof body.messageID === 'string' ? body.messageID : undefined;
           e.delivery = this.stopReason ? 'suppressed' : 'queued';
           if (e.isolationNotice !== undefined) { e.isolationNotice = 'delivered'; if (e.delivery === 'queued') e.isolationNoticeQueuedAt = Date.now(); }
@@ -4104,9 +4297,19 @@ export class ControlService {
           this.record(parent, 'task.result', true, undefined, { ref: e.ref, resultFacts: e.resultFacts, localStop, ...(salvage ? { salvage } : {}) });
           continue;
         }
+        // V15: OpenCode v2.5.1 natively delivers a synthetic `<background-result ... state="interrupted">` to the parent
+        // inbox when a background subagent is interrupted, alongside the host's own wake notice (`isolationWakeMessageID`).
+        // Pair at most one non-completed companion notice with the host wake without re-delivering or rejecting; any third
+        // notice or a `completed` notice still throws `duplicate completion`.
+        if (localStop && e.isolationNotice !== undefined && e.isolationWakeMessageID && !e.isolationCompanionMessageID
+          && notice.state !== 'completed' && messageID !== undefined
+          && (messageID === e.isolationWakeMessageID || e.noticeMessageID === e.isolationWakeMessageID)) {
+          e.isolationCompanionMessageID = messageID;
+          continue;
+        }
         if (e.delivered) { e.lateResult=part.text;this.record(parent,'task.completion.ignored',true,undefined,{ref:e.ref,reason:'duplicate or late',messageID:body.messageID});throw new ControlDenied('duplicate completion'); }
         accepted.push(e.ref);
-        e.state=match[2]==='completed'?'completed':'failed';e.result=part.text;this.executionEnded(e);
+        e.state=notice.state==='completed'?'completed':'failed';e.result=part.text;this.executionEnded(e);
         e.noticeMessageID=typeof body.messageID==='string'?body.messageID:undefined;
         e.delivered=true;e.delivery=this.stopReason?'suppressed':'queued';
         e.resultFacts=unknownChildResult(e.source,this.stopReason?'stopped':e.source.status==='conflict'?'source_conflict':'missing_source');
@@ -4134,7 +4337,7 @@ export class ControlService {
       });
     }
     if(this.stopReason || suppressed) throw new ControlDenied('run stopped');
-    return accepted;
+    return { refs: accepted, replayed };
   }
 
   /** Audit correlation only: ties the task call to the child session reported by OpenCode, and releases an unconsumed pending slot. */
@@ -4146,9 +4349,11 @@ export class ControlService {
       if (name) this.recordCompletedSkill(this.bindings.get(sessionID), name, callID);
       return { ok: true };
     }
-    if (body.tool === 'task') {
+    if (isDispatchTool(body.tool)) {
       const metadata = (body.metadata && typeof body.metadata === 'object' ? body.metadata : {}) as Record<string, unknown>;
-      const child = typeof metadata.sessionId === 'string' ? metadata.sessionId : undefined;
+      // R2-05: v2 reports `sessionID`, v1 `sessionId`; two different values are a correlation conflict, never a choice.
+      if (typeof metadata.sessionID === 'string' && typeof metadata.sessionId === 'string' && metadata.sessionID !== metadata.sessionId) throw new ControlDenied('completion correlation');
+      const child = typeof metadata.sessionID === 'string' ? metadata.sessionID : typeof metadata.sessionId === 'string' ? metadata.sessionId : undefined;
       const callID = typeof body.callID === 'string' ? body.callID : '';
       this.record(sessionID, 'task.correlate', true, undefined, { callID, childSessionID: child ?? null,
         childBoundToCaller: child ? this.bindings.get(child)?.parentID === sessionID : false });

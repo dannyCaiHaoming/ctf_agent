@@ -22,9 +22,9 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AppSkillsResponse, SessionMessagesResponses } from '@opencode-ai/sdk/v2';
 import { summarizeCandidateHandback, summarizeUsage, usageMatchesMessages, reviewSkeleton, type UsageRound } from './fixed-point-records.js';
 import { startManagedOpenCode, loadOpenCodeConfig } from '../../packages/opencode-bridge/src/server.js';
+import { toV2ServerConfig, translateExternalConfig, type NormalizedMessage, type TranslatedExternalConfig, type EffectiveAllowedModels, type V2Agent, type V2Policy } from '../../packages/opencode-bridge/src/index.js';
 import { collectLayer, mergeAgentOptions } from '../../apps/launcher/src/launch.js';
 import { MANAGED_TOOLS } from '../../apps/launcher/src/control-service.js';
 import { workbookView, activeEntries, SHORT_TEXT_CHARS, type WorkbookRole } from '../../apps/launcher/src/workbook.js';
@@ -348,7 +348,8 @@ async function readInstalledMethodIndex(files: string[]) {
 }
 
 let installedIndex: Awaited<ReturnType<typeof readInstalledMethodIndex>> = [];
-let discoveredSkills: AppSkillsResponse = [];
+/** v2 `skill.list` entries (name and the frontmatter description the method index is built from). */
+let discoveredSkills: Array<{ name: string; description?: string }> = [];
 const triggerContext = new Map<number, { actual: string; paired?: string }>();
 const contextText = (role: WorkbookRole, arm = variant, activeDecision = true) => {
   const host = { goal: { challenge: spec.id, materials: Object.keys(spec.materials).map(n => `materials/${n}`), submission: { available: false } }, candidate_host: { packages: [], completions: [] } };
@@ -609,22 +610,33 @@ if (triggerProbe) {
   skillAssetsDigest = createHash('sha256').update(JSON.stringify(hashes)).digest('hex');
 }
 const baseConfig = JSON.parse(await readFile(join(productDir, 'opencode', 'opencode.json'), 'utf8')) as Record<string, any>;
-let provider: Record<string, unknown>, model: string, environment: Record<string, string> = {}, runtimeAgent: unknown;
+// V15: the external provider section is admitted and translated like the launcher's (v1 or native v2 keys), then the strict
+// v2.5.1 server config is built with the host plugin package, the product Skills directory and skill policies.
+let external: TranslatedExternalConfig, externalDocument: unknown, effectiveAllowedModels: EffectiveAllowedModels, environment: Record<string, string> = {};
 if (mock) {
-  model = 'stub/scripted';
-  provider = { stub: { npm: '@ai-sdk/openai-compatible', options: { baseURL: `http://127.0.0.1:${(mockServer!.address() as any).port}/v1`, apiKey: 'local-only' }, models: { scripted: { limit: { context: 131072, output: 8192 } } } } };
+  externalDocument = { model: 'stub/scripted', providers: { stub: { package: '@ai-sdk/openai-compatible', settings: { baseURL: `http://127.0.0.1:${(mockServer!.address() as any).port}/v1`, apiKey: 'local-only' }, models: { scripted: { limit: { context: 131072, output: 8192 } } } } },
+    policies: [{ action: 'provider.use', resource: '*', effect: 'deny' }, { action: 'provider.use', resource: 'stub', effect: 'allow' }] };
+  ({ v2: external, effectiveAllowedModels } = translateExternalConfig(externalDocument));
   process.env.HTTP_PROXY = process.env.HTTPS_PROXY = process.env.ALL_PROXY = 'http://127.0.0.1:9';
   process.env.NO_PROXY = '127.0.0.1,localhost';
 } else {
   const loaded = await loadOpenCodeConfig(resolve(configPath!));
-  model = loaded.config.model!; provider = loaded.config.provider as Record<string, unknown>; environment = loaded.environment; runtimeAgent = (loaded.config as any).agent;
+  externalDocument = loaded.config; external = loaded.v2; effectiveAllowedModels = loaded.effectiveAllowedModels; environment = loaded.environment;
 }
+const model = external.model;
 const productAgents = new Set([...targets.keys()].filter(t => /^agents\/[^/]+\.md$/.test(t)).map(t => t.slice('agents/'.length, -'.md'.length)));
-const merged = mergeAgentOptions(runtimeAgent, baseConfig.agent, productAgents);
-const agent = { ...(merged.agent ?? baseConfig.agent) } as Record<string, any>;
-agent[spec.role] = { ...(agent[spec.role] ?? {}), mode: 'all' }; // prompted directly instead of through a Coordinator task
-const config = { ...baseConfig, agent, default_agent: spec.role, model, small_model: model, provider, enabled_providers: Object.keys(provider),
-  plugin: [[join(repoRoot, 'apps', 'opencode-plugin', 'src', 'entry.ts'), { controlUrl, controlToken: token, tools: MANAGED_TOOLS }]] };
+const runtimeAgents = Object.keys(external.agents).length ? external.agents : undefined;
+const merged = mergeAgentOptions(runtimeAgents, baseConfig.agents, productAgents, { config: externalDocument, effectiveAllowedModels });
+const agent = { ...(merged.agent ?? baseConfig.agents) } as Record<string, V2Agent>;
+// Prompted directly instead of through a Coordinator dispatch; a product-disabled role is enabled for this one session.
+const { disabled: _disabled, ...roleEntry } = (agent[spec.role] ?? {}) as V2Agent;
+agent[spec.role] = { ...roleEntry, mode: 'all' };
+const productSkills = [...new Set([...targets.keys()].map(t => /^skills\/([^/]+)\//.exec(t)?.[1]).filter((n): n is string => !!n))].sort();
+const skillPolicies: V2Policy[] = [{ action: 'skill.use', resource: '*', effect: 'deny' }, ...productSkills.map(name => ({ action: 'skill.use', resource: name, effect: 'allow' as const }))];
+const { agents: _productAgents, ...productBase } = baseConfig;
+const config = toV2ServerConfig({ external, base: productBase, agents: agent, defaultAgent: spec.role, policies: skillPolicies,
+  skills: [join(runtimeDir, 'config', 'opencode', 'skills')],
+  plugins: [{ package: join(repoRoot, 'apps', 'opencode-plugin'), options: { controlUrl, controlToken: token, tools: MANAGED_TOOLS } }] }).config;
 
 // ---------- run ----------
 const abort = new AbortController();
@@ -636,26 +648,27 @@ const skills: string[] = [];
 let failure: string | undefined;
 let engine: Awaited<ReturnType<typeof startManagedOpenCode>> | undefined;
 try {
-  engine = await startManagedOpenCode({ directory: runtimeDir, binaryPath: OPENCODE, signal: abort.signal, environment, config: config as never });
+  engine = await startManagedOpenCode({ directory: runtimeDir, binaryPath: OPENCODE, signal: abort.signal, environment, config });
   const client = engine.client;
-  discoveredSkills = (await client.app.skills({}, { throwOnError: true })).data ?? [];
+  discoveredSkills = (await client.raw.skill.list({ location: { directory: client.directory } })).data.map(s => ({ name: s.name, ...(s.description !== undefined ? { description: s.description } : {}) }));
   for (const s of discoveredSkills) skills.push(s.name);
   for (const [i, round] of rounds.entries()) {
     roundIndex = i;
     roundStartSequences[i] = sequence;
     newSessionForRound = !activeSession || round.session !== 'same';
     const session: string = newSessionForRound
-      ? (await client.session.create({ title: `${spec.id} ${variantName} r${i}` }, { throwOnError: true })).data!.id
+      ? (await client.session.create({ title: `${spec.id} ${variantName} r${i}`, agent: spec.role }, { throwOnError: true })).data!.id
       : activeSession!;
     activeSession = session;
     record('round.start', { round: i, session, sessionMode: i === 0 && !triggerProbe ? 'first' : round.session ?? 'new' });
-    let messages: SessionMessagesResponses[200] = [];
+    let messages: NormalizedMessage[] = [];
     let usageReadError: unknown;
+    let prompted = false;
     try {
-      const { data } = await client.session.prompt({ sessionID: session, agent: spec.role, parts: [{ type: 'text', text: round.dispatch }] }, { throwOnError: true });
-      if (trackCandidateHandback && data?.info && !data.info.error) {
-        record('round.handback', { round: i, active_candidates: activeCandidates().length });
-      }
+      // v2: enqueue the dispatch, then wait until the session's execution settles.
+      await client.session.promptAsync({ sessionID: session, agent: spec.role, parts: [{ type: 'text', text: round.dispatch }] }, { throwOnError: true, signal: abort.signal });
+      await client.raw.session.wait({ sessionID: session }, { signal: abort.signal });
+      prompted = true;
     } finally {
       // A rejected/aborted prompt may still have incurred usage. Read before closing OpenCode, preserving its error.
       try {
@@ -668,6 +681,9 @@ try {
     }
     if (usageReadError) throw usageReadError;
     const last = [...messages].reverse().find((m: any) => m.info.role === 'assistant');
+    if (prompted && trackCandidateHandback && last && !last.info.error) {
+      record('round.handback', { round: i, active_candidates: activeCandidates().length });
+    }
     const text = (last?.parts ?? []).filter((p: any) => p.type === 'text').map((p: any) => p.text).join('\n');
     finals.push({ round: i, session, text });
     record('round.end', { round: i, session, textChars: text.length, error: last ? Boolean((last.info as any).error) : null });

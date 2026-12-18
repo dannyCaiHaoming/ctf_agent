@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { agentAllowedActions, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -37,8 +38,7 @@ const plain = (text: string) => text.replaceAll('`', '');
 const toolIds = (text: string) => [...new Set(plain(text).match(/ctf_[a-z_]+/g) ?? [])];
 /** Latin identifiers in guidance text; everything else is expected to be written in the shared working language. */
 const latinIdentifiers = (text: string) => [...new Set(plain(text).match(/[A-Za-z][A-Za-z0-9_.]*/g) ?? [])].sort();
-const openCode = () => JSON.parse(readFileSync(join(REPO, 'product', 'opencode', 'opencode.json'), 'utf8')) as { agent: Record<string, { permission: Record<string, string> }> };
-const allowedTools = (role: string) => new Set(Object.entries(openCode().agent[role]!.permission).filter(([, verdict]) => verdict === 'allow').map(([tool]) => tool));
+const allowedTools = (role: string) => new Set(agentAllowedActions(readProductConfig(join(REPO, 'product', 'opencode', 'opencode.json')), role));
 const readmeRow = () => readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n').find(line => line.includes('`solverClosureAfterTurnMs`（')) ?? '';
 
 describe('V11-1: eval-primary turns enter soft closure after 11 minutes (V12-2) instead of 8', () => {

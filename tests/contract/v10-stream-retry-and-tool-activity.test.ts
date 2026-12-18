@@ -4,9 +4,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
 import {
-  ENGINE_RETRY_GRACE_MIN_IDLE_MS, ENGINE_RETRY_GRACE_MS, ModelReliabilityTracker, NON_STREAM_PART_TYPES, parseModelEvent, type ModelReliabilityConfig
+  ENGINE_RETRY_GRACE_MIN_IDLE_MS, ENGINE_RETRY_GRACE_MS, ModelReliabilityTracker, NON_STREAM_PART_TYPES, parseModelEvent, TOOL_CALL_DELTA, type ModelReliabilityConfig
 } from '../../apps/launcher/src/model-reliability.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS } from './eval-profile-expectations.js';
 
 // V10 contract tests: synthetic events and explicit clocks only; no model, no container, no network.
@@ -14,9 +14,9 @@ import { EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS } from './eval-profile
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SECRET = 'fictional-v10-secret-0123456789';
 
-describe('V10-1A pending tool parts count as stream activity', () => {
+describe('V10-1A / V15 live tool-argument streaming counts as stream activity', () => {
   let requests: Array<{ operation: string; input: Record<string, unknown> }>;
-  let send: (event: unknown) => Promise<void>;
+  let plugin: PluginHarness;
   beforeEach(() => {
     requests = [];
     vi.useFakeTimers({ now: 1_000_000 });
@@ -24,70 +24,66 @@ describe('V10-1A pending tool parts count as stream activity', () => {
       requests.push(JSON.parse(String(init?.body)));
       return new Response(JSON.stringify({ result: { recorded: true } }), { status: 200 });
     });
-    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: [] });
-    send = event => hooks.event!({ event } as never) as Promise<void>;
+    plugin = createPluginHarness();
   });
-  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+  afterEach(() => { plugin.dispose(); vi.useRealTimers(); vi.restoreAllMocks(); });
   const modelEvents = () => requests.filter(r => r.operation === 'model.event').map(r => r.input);
-  const toolPart = (state?: Record<string, unknown>) => ({ type: 'message.part.updated', properties: { part: {
-    type: 'tool', tool: 'ctf_recon_note', callID: 'c1', sessionID: 'root', messageID: 'a1', ...(state ? { state } : {}) } } });
+  const toolInput = (type: string, extra: Record<string, unknown> = {}) => plugin.event(type, { sessionID: 'root', assistantMessageID: 'a1', id: 'c1', ...extra });
 
-  it('reports only the sanitized part type and adds no read of input, output or raw', async () => {
-    // The separate `process.event` ledger channel reads `input` for every tool state; a silent `running` part gives its reads alone.
-    const readsFor = async (status: string) => {
-      const touched: string[] = [], state = { status };
-      for (const key of ['input', 'output', 'raw']) Object.defineProperty(state, key, { enumerable: true, get: () => { touched.push(key); return SECRET; } });
-      await send(toolPart(state));
-      return touched;
-    };
-    const running = await readsFor('running');
-    expect(modelEvents()).toEqual([]);
-    expect(await readsFor('pending')).toEqual(running);
-    expect(running).not.toContain('output');
-    expect(running).not.toContain('raw');
-    expect(modelEvents()).toEqual([{ kind: 'stream_activity', messageID: 'a1', partType: 'tool-call' }]);
+  it('reports only the sanitized part type and adds no read of delta, input or raw', async () => {
+    const touched: string[] = [];
+    const data: Record<string, unknown> = { sessionID: 'root', assistantMessageID: 'a1', id: 'c1' };
+    for (const key of ['delta', 'input', 'raw']) Object.defineProperty(data, key, { enumerable: true, get: () => { touched.push(key); return SECRET; } });
+    await plugin.event('session.tool.input.delta', data);
+    expect(touched).toEqual([]);
+    expect(modelEvents()).toEqual([{ kind: 'stream_activity', messageID: 'a1', partType: 'tool-call-delta' }]);
     expect(JSON.stringify(modelEvents())).not.toContain(SECRET);
   });
 
-  it('throttles repeated pending updates like any other stream activity', async () => {
-    for (let i = 0; i < 5; i++) await send(toolPart({ status: 'pending', input: {}, raw: SECRET }));
+  it('throttles repeated argument deltas like any other stream activity (started, delta and ended all count)', async () => {
+    await toolInput('session.tool.input.started', { name: 'ctf_recon_note' });
+    for (let i = 0; i < 4; i++) await toolInput('session.tool.input.delta', { delta: SECRET });
+    await toolInput('session.tool.input.ended');
     expect(modelEvents()).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(250);
-    expect(modelEvents()).toEqual(Array(2).fill({ kind: 'stream_activity', messageID: 'a1', partType: 'tool-call' }));
+    expect(modelEvents()).toEqual(Array(2).fill({ kind: 'stream_activity', messageID: 'a1', partType: 'tool-call-delta' }));
   });
 
   it.each([
-    ['running', { status: 'running', input: { value: SECRET } }], ['completed', { status: 'completed', input: {}, output: SECRET }],
-    ['error', { status: 'error', input: {}, error: SECRET }], ['a state without status', { input: {} }], ['no state', undefined]
-  ])('stays silent for a tool part with %s', async (_name, state) => {
-    // The `process.event` ledger channel after the observer requires a state; only the model observation is under test here.
-    await send(toolPart(state)).catch(() => undefined);
+    ['called', 'session.tool.called', { input: { value: SECRET } }], ['success', 'session.tool.success', { content: [{ type: 'text', text: SECRET }] }],
+    ['failed', 'session.tool.failed', { error: { message: SECRET } }], ['called without input', 'session.tool.called', {}], ['success without content', 'session.tool.success', {}]
+  ])('stays silent (no stream activity) for tool lifecycle event %s', async (_name, type, extra) => {
+    await toolInput(type, extra);
     await vi.advanceTimersByTimeAsync(1000);
     expect(modelEvents()).toEqual([]);
   });
 
-  it('keeps the other local part types excluded, even with a pending state', async () => {
-    for (const type of ['step-start', 'step-finish', 'snapshot', 'patch', 'compaction'])
-      await send({ type: 'message.part.updated', properties: { part: { type, sessionID: 'root', messageID: 'a1', state: { status: 'pending' } } } });
+  it('keeps local bookkeeping events excluded', async () => {
+    for (const type of ['session.step.ended', 'session.compaction.ended', 'session.agent.selected', 'session.created'])
+      await plugin.event(type, { sessionID: 'root', assistantMessageID: 'a1' });
     await vi.advanceTimersByTimeAsync(1000);
-    expect(modelEvents()).toEqual([]);
+    expect(modelEvents().filter(e => e.kind === 'stream_activity')).toEqual([]);
   });
 
-  it('the host counts the forwarded event as progress, while a bare `tool` part type stays excluded', async () => {
-    await send(toolPart({ status: 'pending', input: {} }));
+  it('the host counts the forwarded event as progress without deferring the idle check; the legacy silent `tool-call` still defers', async () => {
+    await toolInput('session.tool.input.delta');
     const forwarded = parseModelEvent(modelEvents()[0])!;
-    expect(forwarded).toEqual({ kind: 'stream_activity', messageID: 'a1', partType: 'tool-call' });
+    expect(forwarded).toEqual({ kind: 'stream_activity', messageID: 'a1', partType: TOOL_CALL_DELTA });
     expect(NON_STREAM_PART_TYPES.has('tool')).toBe(true);
-    expect(NON_STREAM_PART_TYPES.has('tool-call')).toBe(false);
+    expect(NON_STREAM_PART_TYPES.has(TOOL_CALL_DELTA)).toBe(false);
     const { t, record } = tracker({ maxProviderRetries: 0 });
     t.event('root', { kind: 'stream_activity', messageID: 'a1', partType: 'tool' }, 50_000);
     expect(record()).toMatchObject({ firstActivityAt: null, lastActivityAt: 0 });
     t.event('root', forwarded, 60_000);
     expect(record()).toMatchObject({ firstActivityAt: 60_000, lastActivityAt: 60_000 });
-    // While streaming tool-call arguments (OpenCode 1.19.3 emits no further deltas), host idle check defers to engine chunkTimeout + host request limit.
-    expect(t.check(undefined, 60_000 + IDLE + 30_000)).toBeUndefined();
-    // Engine chunkTimeout retry beyond maxProviderRetries=0 still stops immediately as stream_stalled; request limit still bounds the call.
-    expect(t.check(undefined, 360_000)).toBe('model_request_timeout');
+    // v2.5.1 streams argument deltas live: the host idle check stays active during argument streaming.
+    expect(t.check(undefined, 60_000 + IDLE - 1)).toBeUndefined();
+    expect(t.check(undefined, 60_000 + IDLE)).toBe('model_stream_stalled');
+    // Legacy 1.19.3 `tool-call` activity (no further deltas) defers to the engine chunkTimeout + host request limit.
+    const legacy = tracker({ maxProviderRetries: 0 });
+    legacy.t.event('root', { kind: 'stream_activity', messageID: 'a1', partType: 'tool-call' }, 60_000);
+    expect(legacy.t.check(undefined, 60_000 + IDLE + 30_000)).toBeUndefined();
+    expect(legacy.t.check(undefined, 360_000)).toBe('model_request_timeout');
   });
 
   it('re-enables host idle check after a retry or non-tool-call stream activity, and ignores duplicate retry polls', () => {

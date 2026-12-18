@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { tool } from '@opencode-ai/plugin/tool';
 import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders, type RequestListener } from 'node:http';
@@ -21,7 +20,7 @@ import { CookieJar, createHttpTools, HttpRefused } from '../../apps/launcher/src
 import { launch, parseLaunchArgs } from '../../apps/launcher/src/launch.js';
 import { previewTextOrHex } from '../../apps/launcher/src/preview.js';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
@@ -421,9 +420,9 @@ describe('MVP-1 §2.2.2: CookieJar expiration, paths, redirect hygiene & use_coo
       .rejects.toBeInstanceOf(HttpRefused);
 
     // http.batch forwards per-item use_cookies and plugin schema accepts use_cookies on both http.request and http.batch.
-    const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['http.request', 'http.batch'] });
-    const reqSchema = tool.schema.object(hooks.tool!.ctf_http_request!.args);
-    const batchSchema = tool.schema.object(hooks.tool!.ctf_http_batch!.args);
+    const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['http.request', 'http.batch'] });
+    const reqSchema = plugin.schemaOf('http.request');
+    const batchSchema = plugin.schemaOf('http.batch');
     expect(reqSchema.safeParse({ url: `${srvA.origin}/1`, use_cookies: false }).success).toBe(true);
     expect(reqSchema.safeParse({ url: `${srvA.origin}/1`, use_cookies: 'false' }).success).toBe(false);
     expect(batchSchema.safeParse({ requests: [{ url: `${srvA.origin}/1`, use_cookies: false }, { url: `${srvA.origin}/2` }] }).success).toBe(true);
@@ -450,14 +449,9 @@ describe('MVP-1 §2.2.3: control-rpc 8 MiB request cap & JSON 413', () => {
 
     const rpc = await startControlRpc((sid, op, input, signal) => service.handle(sid, op, input, signal));
     cleanups.push(rpc.close);
-    const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.write'] });
-    const ctx = { sessionID: 'solver-1', messageID: 'm-w1', abort: new AbortController().signal } as never;
-
-    const execWrite = async (callID: string, args: Record<string, unknown>) => {
-      const box = { args: structuredClone(args) };
-      await hooks['tool.execute.before']!({ sessionID: 'solver-1', tool: 'ctf_workspace_write', callID } as never, box as never);
-      return hooks.tool!.ctf_workspace_write!.execute(box.args as never, ctx) as Promise<{ title: string; output: string }>;
-    };
+    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.write'] });
+    const execWrite = (callID: string, args: Record<string, unknown>) =>
+      plugin.run('workspace.write', structuredClone(args), { sessionID: 'solver-1', messageID: 'm-w1', callID, signal: new AbortController().signal });
 
     // 1 MiB base64 (~1.33 MiB RPC payload)
     const rawBin = Buffer.alloc(1024 * 1024, 0xab);
@@ -484,7 +478,7 @@ describe('MVP-1 §2.2.3: control-rpc 8 MiB request cap & JSON 413', () => {
     expect(await bigRaw.json()).toEqual({ error: 'denied: request too large' });
 
     const hugeArgs = { path: 'work/huge.txt', content: '\x01'.repeat(1_500_000), encoding: 'utf8' };
-    await expect(hooks['tool.execute.before']!({ sessionID: 'solver-1', tool: 'ctf_workspace_write', callID: 'w-8m' } as never, { args: hugeArgs } as never))
+    await expect(plugin.toolBefore({ sessionID: 'solver-1', tool: 'ctf_workspace_write', callID: 'w-8m', input: hugeArgs }))
       .rejects.toThrow('denied: request too large');
   });
 });
@@ -757,6 +751,7 @@ describe('MVP-1 §2.2.7: eval-baseline profile & --experience-db isolation', () 
       version: 'fake-1',
       close: async () => {},
       client: {
+        track: () => undefined,
         app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
         session: {
           create: async () => ({ data: { id: 'root' } }),

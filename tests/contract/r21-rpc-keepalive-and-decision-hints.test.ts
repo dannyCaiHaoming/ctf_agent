@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {startControlRpc} from '../../apps/launcher/src/control-rpc.js';
 import {ControlDenied, ControlService} from '../../apps/launcher/src/control-service.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
-import {createCtfAgentHooks} from '../../apps/opencode-plugin/src/index.js';
+import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
 
 // r21 (role-review design §3.6 / §3.7): long control RPC keepalive, challenge.assign undelivered_skill_refs and
 // Coordinator stop_and_report reminders for open hypotheses and post-Critic workbook progress. Synthetic data only.
@@ -69,10 +69,8 @@ describe('r21 §1: long control RPC keepalive', () => {
     expect(text.startsWith('\n')).toBe(true);
     expect(JSON.parse(text)).toEqual({error: 'denied: synthetic late refusal'});
 
-    const hooks = createCtfAgentHooks({controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request']});
-    const args = {url: 'http://127.0.0.1:1'};
-    await hooks['tool.execute.before']!({sessionID: 's1', tool: 'ctf_http_request', callID: 'late'}, {args});
-    await expect(hooks.tool!.ctf_http_request!.execute(args as never, {sessionID: 's1', abort: new AbortController().signal} as never)).rejects.toThrow('denied: synthetic late refusal');
+    const plugin = createPluginHarness({controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request']});
+    await expect(plugin.run('http.request', {url: 'http://127.0.0.1:1'}, {sessionID: 's1', callID: 'late', signal: new AbortController().signal})).rejects.toThrow('denied: synthetic late refusal');
   });
 
   it('the plugin sends x-ctf-heartbeat only above 60s and parses a newline-prefixed reply', async () => {
@@ -87,13 +85,10 @@ describe('r21 §1: long control RPC keepalive', () => {
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve)); cleanups.push(() => new Promise(r => server.close(r)));
     const port = (server.address() as {port: number}).port;
-    const hooks = createCtfAgentHooks({controlUrl: `http://127.0.0.1:${port}/control`, controlToken: 'synthetic-token-0123456789abcdef0123', tools: ['http.request']});
-    const args = {url: 'http://127.0.0.1:1'}, context = {sessionID: 's1', abort: new AbortController().signal} as never;
-    await hooks['tool.execute.before']!({sessionID: 's1', tool: 'ctf_http_request', callID: 'long'}, {args});
-    expect(await hooks.tool!.ctf_http_request!.execute(args as never, context)).toEqual({title: 'http.request', output: '{"synthetic":true}'});
-    const args2 = {url: 'http://127.0.0.1:1'};
-    await hooks['tool.execute.before']!({sessionID: 's1', tool: 'ctf_http_request', callID: 'short'}, {args: args2});
-    await hooks.tool!.ctf_http_request!.execute(args2 as never, context);
+    const plugin = createPluginHarness({controlUrl: `http://127.0.0.1:${port}/control`, controlToken: 'synthetic-token-0123456789abcdef0123', tools: ['http.request']});
+    const signal = new AbortController().signal;
+    expect(await plugin.run('http.request', {url: 'http://127.0.0.1:1'}, {sessionID: 's1', callID: 'long', signal})).toEqual({content: [{type: 'text', text: '{"synthetic":true}'}], output: '{"synthetic":true}'});
+    await plugin.run('http.request', {url: 'http://127.0.0.1:1'}, {sessionID: 's1', callID: 'short', signal});
     const executes = seen.filter(s => s.operation === 'tool.execute');
     expect(executes.map(s => s.headers['x-ctf-heartbeat'])).toEqual(['1', undefined]);
     // Hooks using the 15s default never ask for heartbeats.
@@ -108,10 +103,10 @@ describe('r21 §1: long control RPC keepalive', () => {
       await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), {once: true}));
       return 'never sent';
     }, {heartbeatIntervalMs: 20}); cleanups.push(rpc.close);
-    const hooks = createCtfAgentHooks({controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request']});
+    const plugin = createPluginHarness({controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request']});
     const args = {url: 'http://127.0.0.1:1'}, abort = new AbortController();
-    await hooks['tool.execute.before']!({sessionID: 's1', tool: 'ctf_http_request', callID: 'aborted'}, {args});
-    const pending = hooks.tool!.ctf_http_request!.execute(args as never, {sessionID: 's1', abort: abort.signal} as never);
+    await plugin.toolBefore({sessionID: 's1', tool: 'ctf_http_request', callID: 'aborted', input: args});
+    const pending = plugin.executeTool('ctf_http_request', args, {sessionID: 's1', callID: 'aborted', signal: abort.signal});
     await sleep(80); abort.abort();
     await expect(pending).rejects.toThrow('denied: control unavailable');
     await vi.waitFor(() => expect(handlerSignal?.aborted).toBe(true));

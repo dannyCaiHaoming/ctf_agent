@@ -6,7 +6,8 @@ import {mkdtempSync,mkdirSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
-import {createCtfAgentHooks,managedToolId} from '../../apps/opencode-plugin/src/index.js';
+import {managedToolId} from '../../apps/opencode-plugin/src/index.js';
+import {agentPermission,createPluginHarness,readProductConfig} from './helpers/v2-plugin-test-harness.js';
 import {ControlService,fitVerificationTarget,candidatePreview,VERIFIER_TARGET_MAX_BYTES,type VerificationTarget} from '../../apps/launcher/src/control-service.js';
 import {isAsciiWhitespace,asciiTrimRange,trimAsciiWhitespace,candidateBoundaryFacts,candidateBoundaryWarnings} from '../../apps/launcher/src/candidate-package-tools.js';
 import {candidateMatches,reportSchema} from '../../apps/launcher/src/verification-results.js';
@@ -23,13 +24,12 @@ afterAll(async()=>{await Promise.all(services.map(s=>s.stopAll('test end')));});
 // §1.2 / §2.1.3 tool description budget, including the dispatch-2 domain-solver permission preview.
 const DESCRIBED_TOOLS=['recon.note','recon.read','experience.search','experience.read','progress.read','progress.note','completion.request','verification.report','verification.read','package.prepare','challenge.assign','package.publish','package.read','artifact.publish','artifact.read','workspace.list','workspace.read','workspace.view','workspace.search','workspace.diff','workspace.write','job.run','http.request','http.batch','callback.create','callback.poll','callback.close','challenge.list','challenge.read'] as const;
 const TOTAL_MAX_BYTES=11_264,DOMAIN_SOLVER_MAX_BYTES=6_800;
-const hooks=createCtfAgentHooks({controlUrl:'http://127.0.0.1:43210/control',controlToken:'bridge-test-token-that-is-long-enough-123',tools:[...DESCRIBED_TOOLS]});
-const description=(name:string)=>(hooks.tool as Record<string,{description:string}|undefined>)[managedToolId(name)]?.description??'';
+const plugin=createPluginHarness({controlUrl:'http://127.0.0.1:43210/control',controlToken:'bridge-test-token-that-is-long-enough-123',tools:[...DESCRIBED_TOOLS]});
+const description=(name:string)=>plugin.tools.find(t=>t.id===managedToolId(name))?.description??'';
 const bytes=(name:string)=>Buffer.byteLength(description(name),'utf8');
 async function domainSolverAllowed(){
- const config=JSON.parse(await readFile(new URL('../../product/opencode/opencode.json',import.meta.url),'utf8')) as {agent:Record<string,{permission?:Record<string,string>}>};
- const permission=config.agent['domain-solver']?.permission??{};
- return DESCRIBED_TOOLS.filter(name=>permission[managedToolId(name)]==='allow');
+ const config=readProductConfig();
+ return DESCRIBED_TOOLS.filter(name=>agentPermission(config,'domain-solver',managedToolId(name))==='allow');
 }
 describe('V4 tool description budget',()=>{
  it('keeps the 29-tool total and the current domain-solver set within the unchanged limits',async()=>{
@@ -52,8 +52,8 @@ describe('V4 tool description budget',()=>{
  it('plugin strictArgs refuse one-sided ranges and mixed comparison before the host sees them',async()=>{
   const seen:unknown[]=[];
   const fetchSpy=vi.spyOn(globalThis,'fetch').mockImplementation(async(_u,init)=>{seen.push(JSON.parse(String(init!.body)));return new Response(JSON.stringify({result:{}}),{status:200});});
-  const before=hooks['tool.execute.before']!;
-  const call=(tool:string,args:Record<string,unknown>)=>before({tool:managedToolId(tool),sessionID:'s',callID:'c'} as never,{args} as never);
+  let seq=0;
+  const call=(tool:string,args:Record<string,unknown>)=>plugin.toolBefore({tool:managedToolId(tool),sessionID:'s',callID:`c-${++seq}`,input:args});
   await expect(call('package.publish',{candidate:{ref:'r',start:1},extraction:'x'})).rejects.toThrow('denied: argument');
   await expect(call('verification.report',{judgment:'verified',mode:'reproduce',rationale:'r',sourceFlow:'s',comparison:{evidence:0,start:0,end:1,match:'exact'}})).rejects.toThrow('denied: argument');
   await expect(call('verification.report',{judgment:'verified',mode:'reproduce',rationale:'r',sourceFlow:'s',comparison:{evidence:0,end:1}})).rejects.toThrow('denied: argument');

@@ -250,6 +250,7 @@ describe('launch() startup warning and persisted warnings', () => {
 
   function idleClient() {
     return {
+      track: () => undefined,
       app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
       session: {
         create: async () => ({ data: { id: 'root' } }),

@@ -38,8 +38,8 @@ flowchart TB
         TOOLS["受管工具 ctf_*<br/>workspace · job · http · callback<br/>artifact · package · verification · completion"]
     end
 
-    subgraph OC["OpenCode（固定 1.19.3）"]
-        CORE["模型調用 · 主/子會話 · 工具循環 · 原生 task / skill · 上下文壓縮"]
+    subgraph OC["OpenCode（固定 2.5.1）"]
+        CORE["模型調用 · 主/子會話 · 工具循環 · 原生 subagent / skill · 上下文壓縮"]
         subgraph ASSET["產品運行資產（product/）"]
             PA["產品 AGENTS.md"]
             RD["1 主角色 + 3 子角色"]
@@ -216,12 +216,14 @@ sequenceDiagram
 ## 8. 常用命令
 
 ```bash
-npm ci                     # run 外安裝依賴
+npm install --legacy-peer-deps # run 外安裝依賴（解決 @opencode/plugin 可選 peer vite>=6 與 vitest 2.x vite@5 版本衝突）
 npm test                   # 全套測試
 npm run test:deterministic # 無模型確定性測試（bootstrap + contract）
 npm run typecheck
 npm run build
 ```
+
+> V15 已將 OpenCode Runtime 固定為 `2.5.1`（`@opencode/client`／`@opencode/plugin` `2.5.1`、`effect` `4.1.0`），完成 Bridge、插件、Launcher、ControlService、Episode Learning 與產品資產遷移；設計與驗證紀錄見 [V15 規格](docs/superpowers/specs/2026-12-17-design-v15-opencode-v2-5-1-migration.md)。因 `@opencode/plugin` 的可選 peer `vite>=6` 與 `vitest@2.1.8` 使用的 `vite@5` 衝突，安裝依賴需使用 `npm install --legacy-peer-deps`。
 
 產品入口（需先取得本批模型調用與 token 預算授權）：
 

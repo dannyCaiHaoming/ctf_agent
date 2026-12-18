@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness, hostPluginOptions } from './helpers/v2-plugin-test-harness.js';
 
 // MVP-2 #2: optional runtime `agent.<role>.model`, load-time adapter/list checks, and three separate model evidence layers.
 const fake = vi.hoisted(() => ({ start: vi.fn() }));
@@ -13,18 +13,21 @@ import { learnEpisodes } from '../../apps/launcher/src/episode-learning.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { loadOpenCodeConfig } from '../../packages/opencode-bridge/src/server.js';
 
-type Sent = { plugin: Array<[string, { controlUrl: string; controlToken: string }]>; agent?: Record<string, Record<string, unknown>> } & Record<string, unknown>;
+type Sent = { plugins: Array<{ package: string; options: Record<string, unknown> }>; agents?: Record<string, Record<string, any>>; policies?: Array<{ action: string; resource: string; effect: string }> } & Record<string, unknown>;
+/** provider.use rules of the strict v2 server config, in last-match-wins order. */
+const providerRules = (config: Sent) => (config.policies ?? []).filter(p => p.action === 'provider.use');
 const SECRET = 'fictional-mvp2-model-key-0123456789';
 const SLASH_MODEL = 'volcengine/deepseek-v4.1-flash';
 let dir: string;
 let sent: Sent;
 let agentsData: unknown[];
 let rawAdmission: unknown;
+let rawExplicit: unknown;
 const msg = (sessionID: string) => ({ info: { id: `msg-${sessionID}`, sessionID, role: 'assistant', agent: 'coordinator',
   tokens: { input: 400, output: 150, reasoning: 50 }, parentID: `user-${sessionID}`, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] });
 const user = (id: string) => ({ info: { id: `user-${id}`, role: 'user', time: { created: 1 } },
   parts: id === 'root' ? [{ type: 'tool', tool: 'task', callID: 'dispatch', state: { metadata: { sessionId: 'child' } } }] : [] });
-const makeClient = () => ({ app: { agents: async () => ({ data: agentsData }), skills: async () => ({ data: [] }) }, session: {
+const makeClient = () => ({ track: () => undefined, app: { agents: async () => ({ data: agentsData }), skills: async () => ({ data: [] }) }, session: {
   create: async () => ({ data: { id: 'root' } }),
   promptAsync: async () => ({}),
   get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: sessionID === 'root' ? undefined : 'root', agent: 'domain-solver', title: sessionID } }),
@@ -41,11 +44,11 @@ const withAgent = async (agent: unknown, patch: (c: Record<string, any>) => void
   const value = baseConfig(); patch(value); value.agent = agent; await writeConfig(value);
 };
 const json = async (name: string) => JSON.parse(await readFile(join(dir, 'runs/run', name), 'utf8'));
-const productAgents = async () => JSON.parse(await readFile(join(process.cwd(), 'product/opencode/opencode.json'), 'utf8')).agent;
+const productAgents = async () => JSON.parse(await readFile(join(process.cwd(), 'product/opencode/opencode.json'), 'utf8')).agents;
 
 beforeEach(async () => {
   dir = realpathSync(await mkdtemp(join(tmpdir(), 'mvp2-agent-models-')));
-  agentsData = []; rawAdmission = undefined;
+  agentsData = []; rawAdmission = undefined; rawExplicit = undefined;
   process.env.MVP2_MODEL_TEST_KEY = SECRET;
   await writeConfig(baseConfig());
   await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'fixture' }] }));
@@ -58,17 +61,19 @@ afterEach(async () => { delete process.env.MVP2_MODEL_TEST_KEY; await rm(dir, { 
 
 async function run() {
   return launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', onStarted: async ({ rootId }) => {
-    const opts = sent.plugin[0]![1];
-    const hooks = createCtfAgentHooks({ ...opts, tools: [] });
+    const opts = hostPluginOptions(sent);
+    const h = createPluginHarness({ ...opts, tools: [] });
     const post = (operation: string, input: unknown) => fetch(opts.controlUrl, { method: 'POST', headers: { authorization: `Bearer ${opts.controlToken}` },
       body: JSON.stringify({ sessionID: rootId, operation, input }) });
-    await hooks['chat.params']!({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' } } as never, { maxOutputTokens: 1000 } as never);
-    // A model.call that carries no provider/model: the audit must record null rather than a configured or default model.
+    await h.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
+    // A model.call that carries no provider/model: V15 host admission refuses it (effective allowed models) and the audit
+    // records what was sent, never a configured or default model.
     rawAdmission = await (await post('model.call', { agent: 'coordinator', provider: '', requestMessageIDs: [], contextDeliveries: [] })).json();
+    rawExplicit = await (await post('model.call', { agent: 'coordinator', provider: 'fake', model: 'model', requestMessageIDs: [], contextDeliveries: [] })).json();
     await post('tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'offline' } });
-    await hooks['tool.execute.before']!({ sessionID: rootId, tool: 'task', callID: 'dispatch' }, { args: { subagent_type: 'domain-solver' } });
-    await hooks['chat.message']!({ sessionID: 'child', agent: 'domain-solver' } as never, {} as never);
-    await hooks['tool.execute.after']!({ sessionID: rootId, tool: 'task', callID: 'dispatch', args: {} }, { title: 'done', output: 'native terminal', metadata: { parentSessionId: rootId, sessionId: 'child' } });
+    await h.toolBefore({ sessionID: rootId, tool: 'task', callID: 'dispatch', input: { subagent_type: 'domain-solver' } });
+    await h.prompt({ sessionID: 'child', agent: 'domain-solver', messageID: 'user-child' });
+    await h.toolAfter({ sessionID: rootId, tool: 'task', callID: 'dispatch', output: 'native terminal', metadata: { parentSessionId: rootId, sessionId: 'child' } });
   } });
 }
 const expectBlocked = async () => {
@@ -81,9 +86,10 @@ describe('runtime agent model override: accepted declarations', () => {
     await withAgent({ 'recovery-critic': { model: 'fake/alt' } });
     expect(await run()).toMatchObject({ code: 0, status: 'completed' });
     const base = await productAgents();
-    expect(sent.agent!['recovery-critic']).toEqual({ ...base['recovery-critic'], model: 'fake/alt' });
-    expect(sent.agent!['recovery-critic']).not.toHaveProperty('options', {});
-    expect(sent.agent!.coordinator).toEqual(base.coordinator);
+    expect(sent.agents!['recovery-critic']).toEqual({ ...base['recovery-critic'], model: 'fake/alt' });
+    expect(sent.agents!['recovery-critic']).not.toHaveProperty('request');
+    expect(sent.agents!['recovery-critic']).not.toHaveProperty('options');
+    expect(sent.agents!.coordinator).toEqual(base.coordinator);
     expect(sent.model).toBe('fake/model');
     const state = await json('state/run.json');
     expect(state.configuredAgentModels).toEqual({ 'recovery-critic': 'fake/alt' });
@@ -100,7 +106,7 @@ describe('runtime agent model override: accepted declarations', () => {
     });
     expect(await run()).toMatchObject({ code: 0 });
     const base = await productAgents();
-    expect(sent.agent!['domain-solver']).toEqual({ ...base['domain-solver'], options: { ...base['domain-solver']?.options, reasoningEffort: 'low' }, model: `volcano-plan/${SLASH_MODEL}` });
+    expect(sent.agents!['domain-solver']).toEqual({ ...base['domain-solver'], request: { ...base['domain-solver']?.request, body: { ...base['domain-solver']?.request?.body, reasoningEffort: 'low' } }, model: `volcano-plan/${SLASH_MODEL}` });
     const state = await json('state/run.json');
     expect(state.configuredAgentModels).toEqual({ 'domain-solver': `volcano-plan/${SLASH_MODEL}` });
     expect(state.agentOptions).toEqual({ 'domain-solver': { reasoningEffort: 'low' } });
@@ -110,28 +116,35 @@ describe('runtime agent model override: accepted declarations', () => {
       c.provider.second = { npm: '@ai-sdk/anthropic', models: { m2: {} } };
     });
     expect(await run()).toMatchObject({ code: 0 });
-    expect(sent.agent!.verifier!.model).toBe('second/m2');
-    expect(sent.agent!['recovery-critic']!.model).toBe('fake/alt');
+    expect(sent.agents!.verifier!.model).toBe('second/m2');
+    expect(sent.agents!['recovery-critic']!.model).toBe('fake/alt');
+    expect(sent.providers).toMatchObject({ fake: { package: '@ai-sdk/openai-compatible' }, second: { package: '@ai-sdk/anthropic' } });
     expect((await json('state/run.json')).configuredAgentModels).toEqual({ verifier: 'second/m2', 'recovery-critic': 'fake/alt' });
   });
   it('without runtime agent: product agents unchanged, configuredAgentModels and agentOptions are empty', async () => {
     expect(await run()).toMatchObject({ code: 0 });
-    expect(sent.agent).toEqual(await productAgents());
+    expect(sent.agents).toEqual(await productAgents());
     const state = await json('state/run.json');
     expect(state.configuredAgentModels).toEqual({});
     expect(state.agentOptions).toEqual({});
     expect((await json('evidence/inventory.json')).configuredAgentModels).toEqual({});
   });
-  it('omitted enabled_providers admits any declared provider; a listed one is forwarded unchanged', async () => {
+  it('omitted enabled_providers admits any declared provider; a listed one becomes native provider.use policies', async () => {
+    await withAgent({ verifier: { model: 'fake/alt' } });
+    expect(await run()).toMatchObject({ code: 0 });
+    expect(providerRules(sent)).toEqual([]);
+    await rm(join(dir, 'runs'), { recursive: true, force: true });
     await withAgent({ verifier: { model: 'fake/alt' } }, c => { c.enabled_providers = ['fake']; });
     expect(await run()).toMatchObject({ code: 0 });
-    expect(sent.enabled_providers).toEqual(['fake']);
+    expect(providerRules(sent)).toEqual([{ action: 'provider.use', resource: '*', effect: 'deny' }, { action: 'provider.use', resource: 'fake', effect: 'allow' }]);
+    expect(sent).not.toHaveProperty('enabled_providers');
     expect(sent).not.toHaveProperty('disabled_providers');
   });
-  it('a legal disabled_providers is forwarded to the solve config', async () => {
+  it('a legal disabled_providers becomes a trailing provider.use deny in the solve config', async () => {
     await withAgent({ verifier: { model: 'fake/alt' } }, c => { c.disabled_providers = ['unused']; });
     expect(await run()).toMatchObject({ code: 0 });
-    expect(sent.disabled_providers).toEqual(['unused']);
+    expect(providerRules(sent)).toEqual([{ action: 'provider.use', resource: 'unused', effect: 'deny' }]);
+    expect(sent).not.toHaveProperty('disabled_providers');
   });
   it('a model-level provider.npm inside the preinstalled adapters is accepted', async () => {
     await withAgent({ verifier: { model: 'fake/alt' } }, c => { c.provider.fake.models.alt = { provider: { npm: '@ai-sdk/openai' } }; });
@@ -248,18 +261,25 @@ describe('model evidence layers stay separate', () => {
     expect(event.detail.agents).toEqual([{ name: 'verifier', mode: 'subagent', model: listed.model }, { name: 'coordinator', mode: 'primary' }]);
     expect(event.detail.configuredAgentModels).toEqual({ verifier: 'fake/alt' });
   });
-  it('records admission-time observedProvider/observedModel, null when absent, without changing the plugin reply', async () => {
+  it('records admission-time observedProvider/observedModel, refuses a call without provider/model, without changing the plugin reply', async () => {
     await withAgent({ verifier: { model: 'fake/alt' } });
     expect(await run()).toMatchObject({ code: 0 });
-    const admissions = (await json('evidence/admissions.json')).filter((r: { allow: boolean }) => r.allow);
+    const records = await json('evidence/admissions.json');
+    const admissions = records.filter((r: { allow: boolean }) => r.allow);
     expect(admissions.length).toBeGreaterThanOrEqual(2);
     expect(admissions[0].detail).toMatchObject({ observedProvider: 'fake', observedModel: 'model', role: 'coordinator' });
-    expect(admissions[1].detail).toMatchObject({ observedProvider: null, observedModel: null, role: 'coordinator' });
+    expect(admissions[1].detail).toMatchObject({ observedProvider: 'fake', observedModel: 'model', role: 'coordinator' });
+    // Absent provider/model: no admission and no invented model; the refusal records exactly what was sent.
+    expect((rawAdmission as { error: string }).error).toMatch(/^denied: model not allowed/);
+    const refused = records.filter((r: { allow: boolean }) => !r.allow);
+    expect(refused).toHaveLength(1);
+    expect(refused[0]).toMatchObject({ op: 'model.call', reason: 'denied: model not allowed' });
+    expect(JSON.parse(refused[0].detail.error)).toEqual({ provider: '', model: null });
     const audit = (await json('evidence/control-audit.json')).filter((r: { op: string; allow: boolean }) => r.op === 'model.call' && r.allow);
     expect(audit.map((r: { detail: unknown }) => r.detail)).toEqual(admissions.map((r: { detail: unknown }) => r.detail));
-    const reply = (rawAdmission as { result: Record<string, unknown> }).result;
+    const reply = (rawExplicit as { result: Record<string, unknown> }).result;
     expect(Object.keys(reply).sort()).toEqual(['admitNo', 'maxOutputTokens', 'role']);
-    expect(admissions[1].detail).toEqual({ ...reply, observedProvider: null, observedModel: null });
+    expect(admissions[1].detail).toEqual({ ...reply, observedProvider: 'fake', observedModel: 'model' });
   });
 });
 
@@ -288,10 +308,11 @@ describe('post-run learning stays on the top-level model', () => {
       await learnEpisodes({ store, episodes: [e], directory: join(root, 'learning'), environment: {}, budget: { maxObservableTokens: 20000, wallClockMs: 3000 },
         config: { model: 'fake/model', provider: { fake: { models: { model: {}, alt: {} } } }, disabled_providers: ['unused'], agent: { verifier: { model: 'fake/alt' } } } as never });
       expect(learningConfig).toBeDefined();
-      expect(learningConfig!.disabled_providers).toEqual(['unused']);
+      expect(providerRules(learningConfig!)).toEqual([{ action: 'provider.use', resource: 'unused', effect: 'deny' }]);
+      expect(learningConfig).not.toHaveProperty('disabled_providers');
       expect(learningConfig!.model).toBe('fake/model');
-      expect(learningConfig!.small_model).toBe('fake/model');
-      expect(JSON.stringify(learningConfig!.agent)).not.toContain('fake/alt');
+      expect(learningConfig).not.toHaveProperty('small_model');
+      expect(JSON.stringify(learningConfig!.agents)).not.toContain('fake/alt');
     } finally { store.close(); await rm(root, { recursive: true, force: true }); }
   });
 });

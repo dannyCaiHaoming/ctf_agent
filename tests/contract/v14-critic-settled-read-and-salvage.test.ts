@@ -230,7 +230,7 @@ describe('V14-2C inventory of a locally stopped child', { timeout: 20_000 }, () 
     const f = await worked({});
     await f.isolate('s');
     const text = f.prompt.mock.calls[0]![0].parts[0].text as string;
-    expect(text).toContain(`\n${f.line()}</result>`);
+    expect(text).toContain(`\n${f.line()}\n</background-result>`);
     expect(f.ops('model.child_isolated')).toMatchObject([{ allow: true, detail: { salvage: { execution: f.execution('s').ref, publishedRefs: [f.ref], ...summary } } }]);
     const reply = await f.c.handle('root', 'chat.message', { agent: 'coordinator', messageID: 'wake-1', parts: f.prompt.mock.calls[0]![0].parts }) as any;
     expect(reply.completionDisplays).toHaveLength(1);
@@ -308,8 +308,8 @@ describe('V14-2C inventory of a locally stopped child', { timeout: 20_000 }, () 
   it('off by default: no line, no new audit fields, and the notice text of before', async () => {
     const f = await worked({ allowIsolationSalvageSummary: undefined, ...CAP });
     await f.isolate('s');
-    expect(f.prompt.mock.calls[0]![0].parts[0].text).toBe(`<task id="s" state="error">\n<summary>Background task failed: [ctf:${f.execution('s').ref}]</summary>\n` +
-      '<result>Host isolated background child session (child_model_request_timeout). Check workbook, publications and remaining budget before deciding next step.</result>\n</task>');
+    expect(f.prompt.mock.calls[0]![0].parts[0].text).toBe(`<background-result kind="subagent" sessionID="s" state="error" description="[ctf:${f.execution('s').ref}]">\n` +
+      'Host isolated background child session (child_model_request_timeout). Check workbook, publications and remaining budget before deciding next step.\n</background-result>');
     expect(JSON.stringify(f.c.audit)).not.toContain('salvage');
     expect(f.ops('solver.closure.cap.settled')).toEqual([]);
     expect((f.c as any).salvageReady.size).toBe(0);

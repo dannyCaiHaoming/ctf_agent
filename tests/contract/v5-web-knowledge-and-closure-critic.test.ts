@@ -18,7 +18,7 @@ import {
   WEB_REASON_CODES, WEB_REASON_REFS, zipEntryNames, type WebKnowledgeBlock, type WebKnowledgeCandidate
 } from '../../apps/launcher/src/web-knowledge-guidance.js';
 import { effectiveContext, loadReleaseProfile, webKnowledgeGuidanceEnabled, type ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import type { PreparedChallenge } from '../../apps/launcher/src/run-prep.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -704,12 +704,11 @@ describe('V5-2 Closure-to-Critic signal', () => {
         return new Response(JSON.stringify({ result: body.operation === 'chat.message' ? { completionDisplays: [{ ref: 'ref', ...fact, decisionFacts }] } : { syncDisplay: { callID: 'call', ...fact, decisionFacts } } }), { status: 200 });
       });
       try {
-        const h = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: [] });
-        const output: any = { message: { id: 'notice' }, parts: [] };
-        await h['chat.message']!({ sessionID: 'root', messageID: 'notice' } as never, output);
-        expect(output.parts[0].text.endsWith('\n' + expected)).toBe(true);
-        const after = { title: 'native', output: 'native', metadata: {} };
-        await h['tool.execute.after']!({ tool: 'task', sessionID: 'root', callID: 'call', args: {} } as never, after);
+        const h = createPluginHarness();
+        // The prompt hook appends each fact block after a blank line; the last block is this fact.
+        const text = (await h.prompt({ sessionID: 'root', messageID: 'notice', text: '' })).split('\n\n').at(-1)!;
+        expect(text.endsWith('\n' + expected)).toBe(true);
+        const after = await h.toolAfter({ tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {} });
         expect(after.output.endsWith('\n' + expected)).toBe(true);
       } finally { mocked.mockRestore(); }
     }

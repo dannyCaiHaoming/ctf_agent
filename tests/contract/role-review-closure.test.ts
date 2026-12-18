@@ -107,13 +107,13 @@ describe('C1: Critic review binds (challenge, reviewed_ids)', () => {
     // Denied notes never count as reviews.
     expect(service.audit.filter(r => r.op === 'progress.note' && r.allow)).toHaveLength(1);
 
-    const {createCtfAgentHooks} = await import('../../apps/opencode-plugin/src/index.js');
-    const hooks = createCtfAgentHooks({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['progress.note', 'progress.read']});
-    expect(hooks.tool!['ctf_progress_note']!.description).toContain('reviewed_ids');
-    expect(hooks.tool!['ctf_progress_note']!.description).toContain('required_checks');
-    expect(Object.keys(hooks.tool!['ctf_progress_note']!.args)).toEqual(expect.arrayContaining(['challenge', 'reviewed_ids', 'required_checks']));
-    expect(hooks.tool!['ctf_progress_read']!.description).toContain('criticHistory');
-    expect(hooks.tool!['ctf_progress_read']!.description).toContain('stagnation');
+    const {createPluginHarness, schemaKeys} = await import('./helpers/v2-plugin-test-harness.js');
+    const hooks = createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['progress.note', 'progress.read']});
+    expect(hooks.description('ctf_progress_note')).toContain('reviewed_ids');
+    expect(hooks.description('ctf_progress_note')).toContain('required_checks');
+    expect(schemaKeys('progress.note')).toEqual(expect.arrayContaining(['challenge', 'reviewed_ids', 'required_checks']));
+    expect(hooks.description('ctf_progress_read')).toContain('criticHistory');
+    expect(hooks.description('ctf_progress_read')).toContain('stagnation');
     await service.stopAll('test');
     store.close();
   });

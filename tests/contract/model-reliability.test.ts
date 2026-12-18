@@ -19,7 +19,7 @@ import {
 import { ControlService, summarizeUsage } from '../../apps/launcher/src/control-service.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness, hostPluginOptions, settle } from './helpers/v2-plugin-test-harness.js';
 import { launch, statusForStopReason } from '../../apps/launcher/src/launch.js';
 
 const SECRET = 'fictional-reliability-secret-0123456789';
@@ -404,48 +404,64 @@ describe('error classification whitelist and sanitization', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       requests.push(JSON.parse(String(init?.body))); return new Response(JSON.stringify({ result: {} }), { status: 200 });
     });
-    const h = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: [] });
-    const send = (event: unknown) => h.event!({ event } as never);
-    await send({ type: 'session.status', properties: { sessionID: 'root', status: { type: 'retry', attempt: 1, next: 99, message: `upstream unavailable ${SECRET}` } } });
-    await send({ type: 'session.error', properties: { sessionID: 'root', error: { name: 'APIError', data: { message: SECRET, statusCode: 503, isRetryable: true, responseBody: SECRET } } } });
-    await send({ type: 'message.updated', properties: { info: { id: 'a1', sessionID: 'root', role: 'assistant', parentID: 'u1', time: { created: 1, completed: 2 }, finish: 'stop',
-      tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } }, error: { name: 'APIError', data: { message: SECRET, statusCode: 500, isRetryable: false } }, system: SECRET } } });
-    await send({ type: 'message.updated', properties: { info: { id: 'u9', sessionID: 'root', role: 'user', time: { created: 1 } } } });
-    await send({ type: 'message.part.delta', properties: { sessionID: 'root', messageID: 'a1', partID: 'p1', field: 'text', delta: SECRET } });
-    await send({ type: 'message.part.delta', properties: { sessionID: 'root', messageID: 'a1', partID: 'p1', field: 'text', delta: SECRET } });
-    await send({ type: 'message.part.updated', properties: { part: { type: 'text', sessionID: 'root', messageID: 'a1', text: SECRET }, delta: SECRET } });
-    await send({ type: 'message.part.updated', properties: { part: { type: 'retry', sessionID: 'root', messageID: 'a1', attempt: 2, error: { name: 'APIError', data: { message: SECRET, statusCode: 503, isRetryable: true } } } } });
+    const h = createPluginHarness();
+    await h.event('session.retry.scheduled', { sessionID: 'root', assistantMessageID: 'a1', attempt: 1, at: 99, error: { type: 'provider', status: 503, message: `upstream unavailable ${SECRET}`, response: { body: SECRET } } });
+    await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1', started: 1, system: SECRET });
+    await h.event('session.step.failed', { sessionID: 'root', assistantMessageID: 'a1', error: { type: 'api', status: 500, message: SECRET, response: { body: SECRET } },
+      tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } } }, { created: 2 });
+    await h.event('session.execution.failed', { sessionID: 'root', error: { type: 'api', status: 503, message: SECRET, response: { body: SECRET } } });
+    await h.event('session.text.delta', { sessionID: 'root', assistantMessageID: 'a1', delta: SECRET });
+    await h.event('session.text.delta', { sessionID: 'root', assistantMessageID: 'a1', delta: SECRET });
+    await h.event('session.reasoning.delta', { sessionID: 'root', assistantMessageID: 'a1', delta: SECRET });
+    await h.retry({ sessionID: 'root', attempt: 2, retry: true, error: { type: 'provider', status: 503, message: SECRET } });
+    await settle();
     const model = requests.filter(r => r.operation === 'model.event');
     expect(JSON.stringify(requests)).not.toContain(SECRET);
     expect(model.map(r => r.input)).toEqual([
-      { kind: 'status', status: 'retry', attempt: 1, next: 99, hint: 'server_error' },
-      { kind: 'session_error', errorName: 'APIError', statusCode: 503, isRetryable: true },
-      { kind: 'message', messageID: 'a1', parentID: 'u1', created: 1, completed: 2, finish: 'stop', errorName: 'APIError', statusCode: 500, isRetryable: false, tokens: { input: 3, output: 4, reasoning: 0 } },
+      { kind: 'status', status: 'retry', messageID: 'a1', attempt: 1, next: 99, statusCode: 503, hint: 'server_error' },
+      { kind: 'message', messageID: 'a1', created: 1 },
+      { kind: 'status', status: 'busy' },
+      { kind: 'message', messageID: 'a1', completed: 2, errorName: 'APIError', statusCode: 500, tokens: { input: 3, output: 4, reasoning: 0 } },
+      { kind: 'session_error', errorName: 'APIError', statusCode: 500 },
+      { kind: 'session_error', errorName: 'APIError', statusCode: 503 },
+      { kind: 'status', status: 'idle' },
       { kind: 'stream_activity', messageID: 'a1', partType: 'delta' },
-      { kind: 'retry_part', messageID: 'a1', attempt: 2, errorName: 'APIError', statusCode: 503, isRetryable: true }
+      { kind: 'retry_part', attempt: 2, statusCode: 503, errorName: 'APIError', hint: 'unknown' }
     ]);
-    // The second delta and the text part fell inside the 200 ms window; one trailing report follows, still without text.
+    // The second delta and the reasoning delta fell inside the 200 ms window; one trailing report follows, still without text.
     await new Promise(resolve => setTimeout(resolve, 260));
     const trailing = requests.filter(r => r.operation === 'model.event').slice(model.length);
-    expect(trailing.map(r => r.input)).toEqual([{ kind: 'stream_activity', messageID: 'a1', partType: 'text' }]);
-    // A failing control endpoint never blocks or throws from the event hook.
+    expect(trailing.map(r => r.input)).toEqual([{ kind: 'stream_activity', messageID: 'a1', partType: 'reasoning' }]);
+    // A failing control endpoint never blocks or throws from the event subscription.
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => { throw new Error('down'); });
-    await expect(send({ type: 'session.status', properties: { sessionID: 'root', status: { type: 'busy' } } })).resolves.toBeUndefined();
+    await expect(h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a2' })).resolves.toBeUndefined();
+    h.dispose();
   });
 
-  it('excludes local non-stream bookkeeping parts (step-start/step-finish/snapshot/patch/compaction) from stream_activity', async () => {
+  it('excludes local non-stream bookkeeping events (step start/end, tool calls, compaction) from stream_activity; tool input streaming counts', async () => {
     const requests: Array<{ operation: string; input: unknown }> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const body = JSON.parse(String(init?.body)) as { operation: string; input: unknown };
       requests.push(body);
       return new Response(JSON.stringify({ result: { recorded: true } }), { status: 200 });
     });
-    const h = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: [] });
-    const send = (event: unknown) => h.event!({ event } as never);
-    for (const partType of ['step-start', 'step-finish', 'snapshot', 'patch', 'compaction']) {
-      await send({ type: 'message.part.updated', properties: { part: { type: partType, sessionID: 'root', messageID: 'a1' } } });
-    }
-    expect(requests.filter(r => r.operation === 'model.event')).toEqual([]);
+    const h = createPluginHarness();
+    const activity = () => requests.filter(r => r.operation === 'model.event' && (r.input as { kind: string }).kind === 'stream_activity');
+    await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1' });
+    await h.event('session.step.ended', { sessionID: 'root', assistantMessageID: 'a1', finish: 'tool-calls' });
+    await h.event('session.tool.called', { sessionID: 'root', assistantMessageID: 'a1', id: 't1', input: {} });
+    await h.event('session.tool.success', { sessionID: 'root', assistantMessageID: 'a1', id: 't1', content: [] });
+    await h.event('session.compaction.ended', { sessionID: 'root' });
+    await h.event('session.execution.succeeded', { sessionID: 'root' });
+    await settle();
+    expect(activity()).toEqual([]);
+    // Streaming a tool call's input is upstream progress: reported as 'tool-call-delta' (throttled), never its content.
+    await h.event('session.tool.input.started', { sessionID: 'root', assistantMessageID: 'a2', id: 't2', name: 'bash' });
+    await h.event('session.tool.input.delta', { sessionID: 'root', assistantMessageID: 'a2', id: 't2', delta: SECRET });
+    await new Promise(resolve => setTimeout(resolve, 260));
+    expect(activity().map(r => r.input)).toEqual([{ kind: 'stream_activity', messageID: 'a2', partType: 'tool-call-delta' }, { kind: 'stream_activity', messageID: 'a2', partType: 'tool-call-delta' }]);
+    expect(JSON.stringify(requests)).not.toContain(SECRET);
+    h.dispose();
 
     const { t } = tracker({ modelRequestTimeoutMs: 5000, modelStreamIdleTimeoutMs: 1000, maxProviderRetries: 0 });
     start(t, 100);
@@ -524,8 +540,8 @@ describe('launch(): cancellation, terminal mapping and evidence', () => {
 
   let rootStatus: string;
   let lastStartSignal: AbortSignal | undefined;
-  let startConfig: { plugin: Array<[string, { controlUrl: string; controlToken: string }]>; provider: Record<string, { options: Record<string, unknown> }> };
-  const client = () => ({ app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
+  let startConfig: { plugins: unknown[]; providers: Record<string, { settings: Record<string, unknown> }> };
+  const client = () => ({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
     create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}),
     get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, title: sessionID } }),
     children: async () => ({ data: [] }),
@@ -547,8 +563,8 @@ describe('launch(): cancellation, terminal mapping and evidence', () => {
     });
   };
   const admit = async (rootId: string) => {
-    const hooks = createCtfAgentHooks({ ...startConfig.plugin[0]![1], tools: [] });
-    await hooks['chat.params']!({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, message: { id: 'u1' } } as never, { maxOutputTokens: 1000 } as never);
+    const plugin = createPluginHarness({ ...hostPluginOptions(startConfig), tools: [] });
+    await plugin.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, messageID: 'u1', maxTokens: 1000 });
   };
   const json = async (name: string) => JSON.parse(await readFile(join(dir, 'runs/run', name), 'utf8'));
   const options = (signal?: AbortSignal, extra: Record<string, unknown> = {}) => ({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run',
@@ -601,7 +617,7 @@ describe('launch(): cancellation, terminal mapping and evidence', () => {
     await setup({ modelRequestTimeoutMs: 300, modelStreamIdleTimeoutMs: 300 }, { timeout: false, chunkTimeout: 900_000, headerTimeout: 1000 });
     const result = await launch(options(undefined, { onStarted: async ({ rootId }: { rootId: string }) => admit(rootId) }));
     expect(result).toMatchObject({ code: 1, status: 'failed' });
-    expect(startConfig.provider.fake!.options).toMatchObject({ timeout: 300, chunkTimeout: 300, headerTimeout: 1000 });
+    expect(startConfig.providers.fake!.settings).toMatchObject({ timeout: 300, chunkTimeout: 300, headerTimeout: 1000 });
     const run = await json('state/run.json');
     expect(run).toMatchObject({ status: 'failed', stopReason: 'model_request_timeout', modelReliability: { finalFailureCategory: 'request_timeout', failedCalls: 1 } });
     expect(await json('evidence/model-calls.json')).toMatchObject([{ outcome: 'request_timeout', timeoutSource: 'request_timeout' }]);
@@ -814,8 +830,12 @@ describe('V4 §2.5 ControlService.isolateChildReliabilityStop', () => {
     expect(await f.c.handle('root', 'chat.message', body('notice-1'))).toMatchObject({ completionDisplays: [{ ref: e.ref, completeness: 'unknown', reason: 'child_model_request_timeout',
       localStop: { reason: 'child_model_request_timeout', refs: e.reliabilityStop!.refs, result: { state: 'stopped' } } }] });
     expect(f.execution('bg')).toMatchObject({ state: 'cancelled', delivery: 'queued', noticeMessageID: 'notice-1' });
-    for (const id of ['notice-1', 'notice-2']) await expect(f.c.handle('root', 'chat.message', body(id))).rejects.toThrow('duplicate completion');
-    expect(f.c.audit.filter(r => r.op === 'task.completion.ignored')).toMatchObject([{ detail: { reason: 'duplicate or late' } }, { detail: { reason: 'duplicate or late' } }]);
+    // R2-03: the same canonical notice id replays idempotently (cached display, no new transition); another id is refused.
+    const queued = structuredClone(f.execution('bg'));
+    expect(await f.c.handle('root', 'chat.message', body('notice-1'))).toMatchObject({ completionDisplays: [{ ref: e.ref, completeness: 'unknown', reason: 'child_model_request_timeout' }] });
+    expect(f.execution('bg')).toEqual(queued);
+    for (const id of ['notice-2', 'notice-3']) await expect(f.c.handle('root', 'chat.message', body(id))).rejects.toThrow('duplicate completion');
+    expect(f.c.audit.filter(r => r.op === 'task.completion.ignored')).toMatchObject([{ detail: { reason: 'duplicate or late', messageID: 'notice-2' } }, { detail: { reason: 'duplicate or late', messageID: 'notice-3' } }]);
     expect(f.c.stopReason).toBeUndefined();
   });
 
@@ -881,7 +901,7 @@ describe('V4 §2.5 launch(): both reliability checkpoints', () => {
   let rootError = false;
   let rootState = 'busy';
   let captured: ControlService | undefined;
-  const client = () => ({ app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
+  const client = () => ({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
     create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}),
     get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, title: sessionID } }),
     children: async () => ({ data: [] }),
@@ -996,8 +1016,8 @@ describe('V6.1 §1 background isolation wake', () => {
       text: `<task id="${sid}" state="error">\n<summary>Background task failed: [ctf:${ref}]</summary>` }] }) as Promise<any>;
     return { c, client, promptAsync, bind, execution, live, isolate, wakes, notice };
   };
-  const expectedText = (sid: string, ref: string) => `<task id="${sid}" state="error">\n<summary>Background task failed: [ctf:${ref}]</summary>\n`
-    + '<result>Host isolated background child session (child_model_request_timeout). Check workbook, publications and remaining budget before deciding next step.</result>\n</task>';
+  const expectedText = (sid: string, ref: string) => `<background-result kind="subagent" sessionID="${sid}" state="error" description="[ctf:${ref}]">\n`
+    + 'Host isolated background child session (child_model_request_timeout). Check workbook, publications and remaining budget before deciding next step.\n</background-result>';
 
   it('validates the two optional timing options as safe positive integers', () => {
     const base = { client: { session: {} } as never, budget: { maxModelCalls: 1, maxObservableTokens: 1 }, expiresAt: Date.now() + 1000, workdir: '/nonexistent', skillRoot: '/nonexistent' };
@@ -1019,7 +1039,7 @@ describe('V6.1 §1 background isolation wake', () => {
     // pending has no time bound of its own (the two SDK races bound it).
     expect(f.c.hasOutstandingWork({}, Date.now() + 3_600_000)).toBe(true);
     const [input, opts] = f.promptAsync!.mock.calls[0]!;
-    expect(input).toEqual({ sessionID: 'root', agent: 'coordinator', parts: [{ type: 'text', synthetic: true, text: expectedText('bg', e.ref) }] });
+    expect(input).toEqual({ sessionID: 'root', agent: 'coordinator', messageID: expect.stringMatching(/^msg_/), parts: [{ type: 'text', synthetic: true, text: expectedText('bg', e.ref) }] });
     expect(opts).toMatchObject({ throwOnError: true }); expect(opts.signal).toBeInstanceOf(AbortSignal);
     gate.resolve({ data: undefined });
     await expect(running).resolves.toMatchObject({ state: 'stopped' });
@@ -1191,7 +1211,7 @@ describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root 
   let rootState = 'idle';
   let captured: ControlService | undefined;
   const wakeCalls: Array<{ sessionID: string; agent: string; parts: Array<{ type: string; synthetic?: boolean; text: string }> }> = [];
-  const client = () => ({ app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
+  const client = () => ({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
     create: async () => ({ data: { id: 'root' } }),
     promptAsync: vi.fn(async (input: { sessionID: string; agent: string; parts: Array<{ type: string; synthetic?: boolean; text: string }> }) => {
       if (input.parts[0]?.synthetic !== true) return {};
@@ -1201,7 +1221,7 @@ describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root 
         rootState = 'busy';
         await captured!.handle('root', 'chat.message', { agent: input.agent, messageID: 'wake-msg', parts: input.parts });
         await new Promise(r => setTimeout(r, 300));
-        await captured!.handle('root', 'model.call', { agent: input.agent, messageID: 'wake-msg', requestMessageIDs: ['wake-msg'] });
+        await captured!.handle('root', 'model.call', { agent: input.agent, provider: 'fake', model: 'model', messageID: 'wake-msg', requestMessageIDs: ['wake-msg'] });
         rootState = 'idle';
       })(), 50);
       return {};
@@ -1240,8 +1260,8 @@ describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root 
     expect(result).toMatchObject({ status: 'completed' });
     expect(isolate).toHaveBeenCalledWith('child-bg', 'model_stream_stalled', expect.any(AbortSignal));
     expect(wakeCalls).toHaveLength(1);
-    expect(wakeCalls[0]).toEqual({ sessionID: 'root', agent: 'coordinator', parts: [{ type: 'text', synthetic: true, text: `<task id="child-bg" state="error">\n<summary>Background task failed: [ctf:${ref}]</summary>\n`
-      + '<result>Host isolated background child session (child_model_stream_stalled). Check workbook, publications and remaining budget before deciding next step.</result>\n</task>' }] });
+    expect(wakeCalls[0]).toEqual({ sessionID: 'root', agent: 'coordinator', messageID: expect.stringMatching(/^msg_/), parts: [{ type: 'text', synthetic: true, text: `<background-result kind="subagent" sessionID="child-bg" state="error" description="[ctf:${ref}]">\n`
+      + 'Host isolated background child session (child_model_stream_stalled). Check workbook, publications and remaining budget before deciding next step.\n</background-result>' }] });
     const run = JSON.parse(await readFile(join(dir, 'runs/run/state/run.json'), 'utf8'));
     expect(run).toMatchObject({ status: 'completed', stopReason: 'completed' });
     const progress = (await readFile(join(dir, 'runs/run/progress.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));

@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {startControlRpc} from '../../apps/launcher/src/control-rpc.js';
-import {createCtfAgentHooks,managedToolId} from '../../apps/opencode-plugin/src/index.js';
+import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
 
 function barrier(){let release!:()=>void;const promise=new Promise<void>(r=>release=r);return {promise,release};}
 async function fixture(mode:'drop'|'before'|'after'){
@@ -20,8 +20,8 @@ async function fixture(mode:'drop'|'before'|'after'){
   if(publish&&mode!=='before'){publicationReply=JSON.parse(payload);entered.release();if(mode==='after')await resume.promise;if(mode==='drop'){r.destroy();return;}}
   r.writeHead(response.status,{'content-type':'application/json'}).end(payload);
  })().catch(()=>{r.destroy();});});await new Promise<void>(r=>proxy.listen(0,'127.0.0.1',r));
- const hooks=createCtfAgentHooks({controlUrl:`http://127.0.0.1:${(proxy.address() as any).port}/control`,controlToken:rpc.token,tools:['workspace.write','artifact.publish','task.stop']});let seq=0;
- async function call(sid:string,name:string,args:any){const id=managedToolId(name);await hooks['tool.execute.before']!({sessionID:sid,tool:id,callID:`c${++seq}`} as never,{args});return hooks.tool![id]!.execute(args,{sessionID:sid,abort:new AbortController().signal} as never);}
+ const h=createPluginHarness({controlUrl:`http://127.0.0.1:${(proxy.address() as any).port}/control`,controlToken:rpc.token,tools:['workspace.write','artifact.publish','task.stop']});let seq=0;
+ async function call(sid:string,name:string,args:any){return h.run(name,args,{sessionID:sid,callID:`c${++seq}`,signal:new AbortController().signal});}
  await call('solver','workspace.write',{path:'work/a',content:'fixed-h7-bytes'});
  return {root,service,entered,resume,call,get publishRequests(){return publishRequests;},get publicationReply(){return publicationReply;},close:async()=>{resume.release();await service.stopAll('test end');await new Promise<void>(r=>{proxy.close(()=>r());proxy.closeAllConnections();});await rpc.close();}};
 }

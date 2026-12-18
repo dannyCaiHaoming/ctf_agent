@@ -101,6 +101,12 @@ const HINT_PATTERNS: Array<[RegExp, ProviderErrorClass]> = [
   [/abort/i, 'aborted']
 ];
 
+/** Explicit timeout evidence (distinct from non-timeout network resets like ECONNRESET or `SSE read failed: ECONNRESET`); never matches the enum string `network_or_timeout`. */
+const EXPLICIT_TIMEOUT_HINT = /time[ _-]?d?\s*out|etimedout|\btimeout\b/i;
+const isExplicitTimeoutHint = (v: unknown): boolean => typeof v === 'string' && v !== 'network_or_timeout' && EXPLICIT_TIMEOUT_HINT.test(v.slice(0, 2000));
+/** Caps the clock-skew tolerance on short limits so e.g. a 250 ms idle limit never treats a 1 ms reset as a stall. */
+const timingTolerance = (limit: number): number => Math.min(STALL_TOLERANCE_MS, Math.floor(limit / 4));
+
 /** Whitelisted classification; the hint is only matched, never stored or echoed. */
 export function classifyProviderError(errorName: unknown, statusCode: unknown, messageHint?: unknown): ProviderErrorClass {
   switch (errorName) {
@@ -167,18 +173,25 @@ interface Internal extends ModelCallRecord {
   errorName: string | null;
   /** Classified hint only (enum); raw text is discarded at once. */
   hintClass: ProviderErrorClass | null;
+  /** True only when the sanitized error hint carried explicit timeout evidence (not generic ECONNRESET/socket). */
+  timeoutHint: boolean;
   /** A failure signal waiting for `check()`: a provider error or a retry beyond the limit, with when it was seen. */
   failure?: { kind: 'error' | 'retry_limit'; at: number };
-  /** V10-1A: true after a `tool-call` (`pending` tool part) activity; OpenCode 1.19.3 emits no further deltas during tool-argument streaming, so the host idle check defers to the engine's `chunkTimeout` + host request limit until another activity or retry arrives. */
+  /**
+   * V10-1A: true after a legacy `tool-call` (`pending` tool part) activity; OpenCode 1.19.3 emitted no further deltas during
+   * tool-argument streaming, so the host idle check deferred to the engine's `chunkTimeout` + host request limit until another
+   * activity or retry arrived. V15: OpenCode v2.5.1 streams `session.tool.input.*` live as `tool-call-delta`, which refreshes
+   * `lastActivityAt` like any delta and never sets this flag, so the host idle check stays active during argument streaming.
+   */
   streamingToolCall: boolean;
 }
 
 export type ModelEvent =
-  | { kind: 'status'; status: 'idle' | 'busy' | 'retry'; attempt?: number; next?: number; hint?: string; statusCode?: number }
-  | { kind: 'session_error'; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string }
+  | { kind: 'status'; status: 'idle' | 'busy' | 'retry'; attempt?: number; next?: number; hint?: string; timeoutHint?: boolean; statusCode?: number }
+  | { kind: 'session_error'; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean }
   | { kind: 'message'; messageID: string; parentID?: string; created?: number; completed?: number; finish?: string; errorName?: string; statusCode?: number;
-      isRetryable?: boolean; hint?: string; tokens?: { input: number; output: number; reasoning: number } }
-  | { kind: 'retry_part'; messageID?: string; attempt?: number; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string }
+      isRetryable?: boolean; hint?: string; timeoutHint?: boolean; tokens?: { input: number; output: number; reasoning: number } }
+  | { kind: 'retry_part'; messageID?: string; attempt?: number; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean }
   | { kind: 'stream_activity'; messageID?: string; partType?: string };
 
 /** Sanitizes an untrusted plugin payload into a ModelEvent; anything unknown is dropped. */
@@ -186,14 +199,17 @@ export function parseModelEvent(raw: unknown): ModelEvent | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const b = raw as Record<string, unknown>;
   const hint = typeof b.hint === 'string' ? classifyProviderError(undefined, undefined, b.hint) : undefined;
+  const timeoutHint = b.timeoutHint === true || isExplicitTimeoutHint(b.hint);
   const common = { ...(safeErrorName(b.errorName) ? { errorName: safeErrorName(b.errorName)! } : {}),
     ...(safeStatusCode(b.statusCode) !== null ? { statusCode: safeStatusCode(b.statusCode)! } : {}),
-    ...(typeof b.isRetryable === 'boolean' ? { isRetryable: b.isRetryable } : {}), ...(hint && hint !== 'unknown' ? { hint } : {}) };
+    ...(typeof b.isRetryable === 'boolean' ? { isRetryable: b.isRetryable } : {}), ...(hint && hint !== 'unknown' ? { hint } : {}),
+    ...(timeoutHint ? { timeoutHint: true } : {}) };
   switch (b.kind) {
     case 'status': {
       if (b.status !== 'idle' && b.status !== 'busy' && b.status !== 'retry') return undefined;
       return { kind: 'status', status: b.status, ...(safeAttempt(b.attempt) !== null ? { attempt: safeAttempt(b.attempt)! } : {}),
         ...(safeTime(b.next) !== null ? { next: safeTime(b.next)! } : {}), ...(common.hint ? { hint: common.hint } : {}),
+        ...(common.timeoutHint ? { timeoutHint: true } : {}),
         ...(common.statusCode !== undefined ? { statusCode: common.statusCode } : {}) };
     }
     case 'session_error': return { kind: 'session_error', ...common };
@@ -248,6 +264,10 @@ export function finalFailureCategoryFor(stopReason: string | null | undefined): 
 
 /** Local OpenCode bookkeeping parts that do not represent upstream streamed token progress (`step-start` fires before any token). */
 export const NON_STREAM_PART_TYPES = new Set(['tool', 'step-start', 'step-finish', 'snapshot', 'patch', 'compaction']);
+/** Legacy (OpenCode 1.19.3) tool part activity after which no deltas arrive until the call ends. */
+const LEGACY_SILENT_TOOL_CALL = 'tool-call';
+/** V15: v2.5.1 live tool-argument stream (`session.tool.input.started/delta/ended`); refreshes activity, never defers idle. */
+export const TOOL_CALL_DELTA = 'tool-call-delta';
 
 export class ModelReliabilityTracker {
   readonly config: ModelReliabilityConfig;
@@ -275,7 +295,7 @@ export class ModelReliabilityTracker {
       model: typeof input.model === 'string' && input.model ? input.model.slice(0, 128) : null,
       userMessageID, assistantMessageID: null, startedAt: now, firstActivityAt: null, lastActivityAt: now, endedAt: null, durationMs: null,
       outcome: null, timeoutSource: 'none', providerErrorClass: null, httpStatusCode: null, retryAttempts: 0, cancelled: false, finish: null,
-      observedUsage: { ...EMPTY_USAGE }, settled: false, completedSignal: false, errorName: null, hintClass: null, streamingToolCall: false
+      observedUsage: { ...EMPTY_USAGE }, settled: false, completedSignal: false, errorName: null, hintClass: null, timeoutHint: false, streamingToolCall: false
     };
     this.records.push(record);
     if (this.finalized) { this.settle(record, 'incomplete', 'none', now); return; }
@@ -306,7 +326,9 @@ export class ModelReliabilityTracker {
         if (!ok) return;
         record.lastActivityAt = Math.max(record.lastActivityAt, now);
         record.firstActivityAt ??= now;
-        record.streamingToolCall = event.partType === 'tool-call';
+        record.timeoutHint = false;
+        // `tool-call-delta` (v2 live argument streaming) is ordinary activity; only the legacy silent `tool-call` defers the idle check.
+        record.streamingToolCall = event.partType === LEGACY_SILENT_TOOL_CALL;
         return;
       }
       case 'message': return this.onMessage(sessionID, event, now);
@@ -317,19 +339,19 @@ export class ModelReliabilityTracker {
           if (!record.failure && !record.errorName) this.settle(record, 'completed', 'none', now);
           return;
         }
-        if (event.status === 'retry') this.onRetry(record, event.attempt, undefined, event.statusCode, event.hint, now);
+        if (event.status === 'retry') this.onRetry(record, event.attempt, undefined, event.statusCode, event.hint, now, event.timeoutHint);
         return;
       }
       case 'retry_part': {
         const record = this.findForMessage(sessionID, event.messageID);
         if (!record || record.settled) return;
-        this.onRetry(record, event.attempt, event.errorName, event.statusCode, event.hint, now);
+        this.onRetry(record, event.attempt, event.errorName, event.statusCode, event.hint, now, event.timeoutHint);
         return;
       }
       case 'session_error': {
         const record = this.active.get(sessionID);
         if (!record) return;
-        this.onError(record, event.errorName, event.statusCode, event.hint, now);
+        this.onError(record, event.errorName, event.statusCode, event.hint, now, event.timeoutHint);
         return;
       }
     }
@@ -524,18 +546,19 @@ export class ModelReliabilityTracker {
       return;
     }
     if (event.finish) record.finish = event.finish;
-    if (errored) { this.onError(record, event.errorName, event.statusCode, event.hint, now); return; }
+    if (errored) { this.onError(record, event.errorName, event.statusCode, event.hint, now, event.timeoutHint); return; }
     if (event.completed !== undefined) {
       record.completedSignal = true;
       this.settle(record, 'completed', 'none', now);
     }
   }
 
-  private onRetry(record: Internal, attempt: number | undefined, errorName: string | undefined, statusCode: number | undefined, hint: string | undefined, now: number): void {
+  private onRetry(record: Internal, attempt: number | undefined, errorName: string | undefined, statusCode: number | undefined, hint: string | undefined, now: number, timeoutHint?: boolean): void {
     if (record.settled) return;
     if (errorName) record.errorName = errorName;
     if (statusCode !== undefined) record.httpStatusCode = statusCode;
     if (hint) record.hintClass = classifyProviderError(undefined, undefined, hint);
+    if (timeoutHint !== undefined || hint !== undefined || errorName !== undefined) record.timeoutHint = timeoutHint === true || isExplicitTimeoutHint(hint);
     const n = attempt ?? record.retryAttempts + 1;
     const advanced = n > record.retryAttempts;
     if (advanced) {
@@ -547,14 +570,16 @@ export class ModelReliabilityTracker {
     if (advanced && !record.failure) {
       record.lastActivityAt = Math.max(record.lastActivityAt, now);
       record.streamingToolCall = false;
+      record.timeoutHint = false;
     }
   }
 
-  private onError(record: Internal, errorName: string | undefined, statusCode: number | undefined, hint: string | undefined, now: number): void {
+  private onError(record: Internal, errorName: string | undefined, statusCode: number | undefined, hint: string | undefined, now: number, timeoutHint?: boolean): void {
     if (record.settled) return;
     record.errorName = errorName ?? record.errorName ?? 'UnknownError';
     if (statusCode !== undefined) record.httpStatusCode = statusCode;
     if (hint) record.hintClass = classifyProviderError(undefined, undefined, hint);
+    record.timeoutHint = timeoutHint === true || isExplicitTimeoutHint(hint);
     const cls = this.errorClass(record);
     if (cls === 'aborted') {
       // Our own stop, a task.stop of a child or an engine-side timer abort: only timing can make it a reliability failure.
@@ -577,12 +602,15 @@ export class ModelReliabilityTracker {
    */
   private timingReason(record: Internal, at: number): { reason: ReliabilityStopReason; source: TimeoutSource } | undefined {
     const cls = this.errorClass(record);
-    if (record.httpStatusCode !== null || !['network_or_timeout', 'aborted', 'unknown'].includes(cls)) return undefined;
+    // Only no-status errors or 200 OK mid-stream errors can be reclassified by timing; 1xx/3xx/4xx/5xx HTTP statuses are never timing stalls.
+    if ((record.httpStatusCode !== null && record.httpStatusCode !== 200) || !['network_or_timeout', 'aborted', 'unknown'].includes(cls)) return undefined;
     const { modelRequestTimeoutMs: request, modelStreamIdleTimeoutMs: idle, modelHeaderTimeoutMs: header } = this.config;
-    if (request !== null && at - record.startedAt >= request - STALL_TOLERANCE_MS) return { reason: 'model_request_timeout', source: 'request_timeout' };
-    if (idle !== null && cls === 'network_or_timeout' && record.firstActivityAt !== null) return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
-    if (idle !== null && at - record.lastActivityAt >= idle - STALL_TOLERANCE_MS) return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
-    if (header !== null && record.firstActivityAt === null && at - record.startedAt >= header - STALL_TOLERANCE_MS) return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
+    if (request !== null && at - record.startedAt >= request - timingTolerance(request)) return { reason: 'model_request_timeout', source: 'request_timeout' };
+    if (idle !== null && at - record.lastActivityAt >= idle - timingTolerance(idle)) return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
+    if (idle !== null && record.timeoutHint && cls === 'network_or_timeout' && record.firstActivityAt !== null) {
+      return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
+    }
+    if (header !== null && record.firstActivityAt === null && at - record.startedAt >= header - timingTolerance(header)) return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
     return undefined;
   }
 

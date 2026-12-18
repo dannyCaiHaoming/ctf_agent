@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
-import {createCtfAgentHooks} from '../../apps/opencode-plugin/src/index.js';
+import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
 
 // r35 (B-level observability): hand-back decisionFacts surfaces positive closuresSinceReview and
 // unreviewedRefutations for the execution's challenge, and the plugin decisionLine renders them
@@ -111,12 +111,11 @@ describe('r35: hand-back decisionFacts Critic signals', () => {
         return new Response(JSON.stringify({result: body.operation === 'chat.message' ? {completionDisplays: [{ref: 'ref', ...fact, decisionFacts}]} : {syncDisplay: {callID: 'call', ...fact, decisionFacts}}}), {status: 200});
       });
       try {
-        const h = createCtfAgentHooks({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: []});
-        const output: any = {message: {id: 'notice'}, parts: []};
-        await h['chat.message']!({sessionID: 'root', messageID: 'notice'} as never, output);
-        expect(output.parts[0].text.endsWith('\n' + expected)).toBe(true);
-        const after = {title: 'native', output: 'native', metadata: {}};
-        await h['tool.execute.after']!({tool: 'task', sessionID: 'root', callID: 'call', args: {}} as never, after);
+        const h = createPluginHarness();
+        // The prompt hook appends each fact block after a blank line; the last block is this fact.
+        const output = {parts: [{text: (await h.prompt({sessionID: 'root', messageID: 'notice', text: ''})).split('\n\n').at(-1)!}]};
+        expect(output.parts[0]!.text.endsWith('\n' + expected)).toBe(true);
+        const after = await h.toolAfter({tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {}});
         expect(after.output.endsWith('\n' + expected)).toBe(true);
       } finally { mocked.mockRestore(); }
     }

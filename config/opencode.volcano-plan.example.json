@@ -1,11 +1,11 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "volcano-plan/deepseek-v4.1-flash",
-  "provider": {
+  "providers": {
     "volcano-plan": {
-      "npm": "@ai-sdk/openai-compatible",
+      "package": "@ai-sdk/openai-compatible",
       "name": "Volcano Custom Plan (AI Gateway)",
-      "options": {
+      "settings": {
         "baseURL": "{env:VOLCANO_PLAN_BASE_URL}",
         "apiKey": "{env:VOLCANO_PLAN_API_KEY}"
       },

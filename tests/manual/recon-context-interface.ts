@@ -5,7 +5,7 @@ import {mkdtemp,writeFile,readFile,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
-import {startManagedOpenCode} from '../../packages/opencode-bridge/src/server.js';
+import {PLUGIN_ID,startManagedOpenCode} from '../../packages/opencode-bridge/src/server.js';
 
 type Candidate='native_text_part'|'synthetic_text_part'|'tool_output_only'|'synthetic_appended_message'|'append_only_combo';
 const allCandidates:Candidate[]=['native_text_part','synthetic_text_part','tool_output_only','synthetic_appended_message','append_only_combo'];
@@ -20,79 +20,63 @@ const wait=(ms:number)=>new Promise<void>(done=>setTimeout(done,ms));
 async function within<T>(label:string,value:Promise<T>,ms=5000):Promise<T>{let timer:NodeJS.Timeout|undefined;try{return await Promise.race([value,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('probe timeout: '+label)),ms);})]);}finally{if(timer)clearTimeout(timer);}}
 const save=()=>writeFile(statePath,JSON.stringify(state));
 await save();
-const plugin=join(root,'probe.ts');
-await writeFile(plugin,`
+// V15: the probe is an OpenCode v2.5.1 directory plugin (`Plugin.define`); the host injects `@opencode/plugin` and `effect`.
+// It takes the host plugin id so the managed readiness gate (which waits for that id) admits it in this isolated runtime.
+const plugin=join(root,'probe-plugin');
+await mkdir(plugin,{recursive:true});
+await writeFile(join(plugin,'package.json'),JSON.stringify({name:'@ctf/context-placement-probe',private:true,type:'module',exports:{'.':'./index.js'}}));
+await writeFile(join(plugin,'index.js'),`
 import {readFile,writeFile,appendFile} from 'node:fs/promises';
-import {tool} from ${JSON.stringify(resolve('node_modules/@opencode-ai/plugin/dist/tool.js'))};
+import {Plugin} from '@opencode/plugin';
+import {Schema} from 'effect';
 const statePath=${JSON.stringify(statePath)},eventsPath=${JSON.stringify(eventsPath)};
 const lastVisible=new Map();
 const event=(value)=>appendFile(eventsPath,JSON.stringify(value)+'\\n');
-const partId=()=> 'prt_'+crypto.randomUUID().replaceAll('-','');
-const messageId=()=> 'msg_'+crypto.randomUUID().replaceAll('-','');
 async function projection(sessionID){
  const all=JSON.parse(await readFile(statePath,'utf8')),value=all[sessionID];
  if(!value||value.fail){await event({hook:'projection.error',sessionID,reason:'unavailable'});throw new Error('probe projection unavailable');}
  return {...value,marker:'[PROJECTION '+value.label+' v'+value.version+' candidate='+value.candidate+'] facts=local; lesson=local@1'};
 }
-function textPart(input,value,messageID,synthetic){
- const part={id:partId(),sessionID:input.sessionID,messageID,type:'text',text:value.marker};
- if(synthetic)part.synthetic=true;
- return part;
-}
-function appendSyntheticMessage(out,user,value){
- const id=messageId();
- out.messages.push({info:{...user.info,id,time:{created:Date.now()}},parts:[{
-   id:partId(),sessionID:user.info.sessionID,messageID:id,type:'text',synthetic:true,text:value.marker
- }]});
-}
-export default {id:'context-placement-probe',server:async()=>({
- tool:{probe_update:tool({description:'Update local probe state',args:{},async execute(_,ctx){const all=JSON.parse(await readFile(statePath,'utf8'));all[ctx.sessionID].version++;await writeFile(statePath,JSON.stringify(all));return 'local state updated';}})},
- async event({event:value}){
-   if(value.type==='session.compacted'){
-     const sessionID=value.properties?.sessionID??value.data?.sessionID;
-     if(sessionID)lastVisible.delete(sessionID);
-     await event({hook:'session.compacted',sessionID});
-   }
- },
- async 'chat.message'(input,output){
-   const value=await projection(input.sessionID);
+async function setup(ctx){
+ const registrations=[];
+ registrations.push(await ctx.tool.transform(editor=>editor.add({name:'probe_update',description:'Update local probe state',input:Schema.Struct({}),
+   execute:async(_input,toolCtx)=>{const all=JSON.parse(await readFile(statePath,'utf8'));all[toolCtx.sessionID].version++;await writeFile(statePath,JSON.stringify(all));return {content:[{type:'text',text:'local state updated'}]};}})));
+ // v2 prompt hook: the only place a user prompt can carry text; native and synthetic text parts both become prompt text.
+ registrations.push(await ctx.session.hook('prompt',async ev=>{
+   const value=await projection(ev.sessionID);
    if(!['native_text_part','synthetic_text_part','append_only_combo'].includes(value.candidate))return;
-   if(value.candidate==='append_only_combo'&&lastVisible.get(input.sessionID)===value.version){
-     await event({hook:'chat.message.skip_same_version',sessionID:input.sessionID,version:value.version});
-     return;
-   }
-   output.parts.push(textPart(input,value,output.message.id,value.candidate!=='native_text_part'));
-   lastVisible.set(input.sessionID,value.version);
-   await event({hook:'chat.message.append',candidate:value.candidate,sessionID:input.sessionID,version:value.version});
- },
- async 'tool.execute.after'(input,output){
-   const value=await projection(input.sessionID);
-   if(!['tool_output_only','append_only_combo'].includes(value.candidate))return;
-   if(value.candidate==='append_only_combo'&&lastVisible.get(input.sessionID)===value.version){
-     await event({hook:'tool.after.skip_same_version',sessionID:input.sessionID,version:value.version});
-     return;
-   }
-   output.output+='\\n'+value.marker;
-   lastVisible.set(input.sessionID,value.version);
-   await event({hook:'tool.after.append',candidate:value.candidate,sessionID:input.sessionID,version:value.version,callID:input.callID});
- },
- async 'experimental.chat.messages.transform'(_,out){
-   const sessions=[...new Set(out.messages.map((message)=>message.info.sessionID))];
-   if(sessions.length!==1)throw new Error('probe binding ambiguous');
-   const value=await projection(sessions[0]);
-   await event({hook:'transform',candidate:value.candidate,sessionID:sessions[0],version:value.version,messages:out.messages.length});
+   if(value.candidate==='append_only_combo'&&lastVisible.get(ev.sessionID)===value.version){await event({hook:'prompt.skip_same_version',sessionID:ev.sessionID,version:value.version});return;}
+   ev.prompt.text+='\\n'+value.marker;
+   lastVisible.set(ev.sessionID,value.version);
+   await event({hook:'prompt.append',candidate:value.candidate,sessionID:ev.sessionID,version:value.version});
+ }));
+ registrations.push(await ctx.tool.hook('execute.after',async ev=>{
+   const value=await projection(ev.sessionID);
+   if(ev.status!=='completed'||!['tool_output_only','append_only_combo'].includes(value.candidate))return;
+   if(value.candidate==='append_only_combo'&&lastVisible.get(ev.sessionID)===value.version){await event({hook:'tool.after.skip_same_version',sessionID:ev.sessionID,version:value.version});return;}
+   ev.result={...ev.result,content:[...(ev.result.content??[]),{type:'text',text:value.marker}]};
+   lastVisible.set(ev.sessionID,value.version);
+   await event({hook:'tool.after.append',candidate:value.candidate,sessionID:ev.sessionID,version:value.version,callID:ev.id});
+ }));
+ // v2 context hook (before every model request): request-only additions, never persisted.
+ registrations.push(await ctx.session.hook('context',async ev=>{
+   const value=await projection(ev.sessionID);
+   await event({hook:'context',candidate:value.candidate,sessionID:ev.sessionID,version:value.version,messages:ev.messages.length});
    if(value.candidate!=='synthetic_appended_message')return;
-   const user=out.messages.filter((message)=>message.info.role==='user').at(-1);
-   if(!user)throw new Error('no user message');
-   appendSyntheticMessage(out,user,value);
- },
- async 'experimental.session.compacting'(input,output){
-   const value=await projection(input.sessionID);
-   const marker='[COMPACTION PROJECTION '+value.label+' v'+value.version+' candidate='+value.candidate+'] '+value.marker;
-   output.context.push(marker);
-   await event({hook:'compacting.append',candidate:value.candidate,sessionID:input.sessionID,version:value.version});
- }
-})};
+   ev.messages.push({role:'user',content:[{type:'text',text:value.marker}]});
+ }));
+ registrations.push(await ctx.session.hook('compaction',async ev=>{
+   const value=await projection(ev.sessionID);
+   ev.system.push({type:'text',text:'[COMPACTION PROJECTION '+value.label+' v'+value.version+' candidate='+value.candidate+'] '+value.marker});
+   await event({hook:'compaction.append',candidate:value.candidate,sessionID:ev.sessionID,version:value.version});
+ }));
+ const subscription=new AbortController();
+ const loop=(async()=>{try{for await(const value of ctx.event.subscribe({signal:subscription.signal})){
+   if(value.type==='session.compaction.ended'&&value.data?.sessionID){lastVisible.delete(value.data.sessionID);await event({hook:'session.compaction.ended',sessionID:value.data.sessionID});}
+ }}catch{/* closed */}})();
+ return async()=>{subscription.abort();await loop;await Promise.allSettled(registrations.map(r=>r.dispose()));};
+}
+export default Plugin.define({id:${JSON.stringify(PLUGIN_ID)},setup});
 `);
 let seq=0,holdLabel:string|undefined,heldResponse:ServerResponse|undefined,heldResolve:()=>void=()=>{};
 const held=new Promise<void>(resolveHeld=>{heldResolve=resolveHeld;});
@@ -184,24 +168,30 @@ const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),240000);
 let engine:Awaited<ReturnType<typeof startManagedOpenCode>>|undefined,error:string|undefined;
 try{
  engine=await startManagedOpenCode({
-   directory:join(root,'runtime'),binaryPath:'/Users/caihaoming/.opencode/bin/opencode',signal:abort.signal,environment:{},
+   directory:join(root,'runtime'),binaryPath:process.env.OPENCODE_BIN||'opencode',signal:abort.signal,environment:{},
+   // V15: strict native v2.5.1 config; only the loopback stub provider may be used, only probe_update may be called.
    config:{
-     model:'stub/scripted',small_model:'stub/scripted',enabled_providers:['stub'],plugin:[plugin],
-     agent:{
-       'probe-a':{mode:'all',prompt:'PROBE_AGENT_A local placement interface only',tools:{'*':false,probe_update:true}},
-       'probe-b':{mode:'all',prompt:'PROBE_AGENT_B local placement interface only',tools:{'*':false,probe_update:true}}
+     model:'stub/scripted',update:'disable',share:'disabled',snapshots:false,websearch:false,compaction:{auto:false},
+     policies:[{action:'provider.use',resource:'*',effect:'deny'},{action:'provider.use',resource:'stub',effect:'allow'},{action:'skill.use',resource:'*',effect:'deny'}],
+     plugins:[{package:plugin}],
+     permissions:[{action:'*',resource:'*',effect:'deny'}],
+     agents:{
+       'probe-a':{mode:'all',system:'PROBE_AGENT_A local placement interface only',permissions:[{action:'*',resource:'*',effect:'deny'},{action:'probe_update',resource:'*',effect:'allow'}]},
+       'probe-b':{mode:'all',system:'PROBE_AGENT_B local placement interface only',permissions:[{action:'*',resource:'*',effect:'deny'},{action:'probe_update',resource:'*',effect:'allow'}]}
      },
-     provider:{stub:{npm:'@ai-sdk/openai-compatible',options:{baseURL:'http://127.0.0.1:'+(stub.address() as any).port+'/v1',apiKey:'local-only'},models:{scripted:{limit:{context:65536,output:4096}}}}}
+     providers:{stub:{package:'@ai-sdk/openai-compatible',settings:{baseURL:'http://127.0.0.1:'+(stub.address() as any).port+'/v1',apiKey:'local-only'},models:{scripted:{limit:{context:65536,output:4096}}}}}
    }
  });
  const client=engine.client;
  for(const candidate of candidates){
-   const sessionA=(await client.session.create({title:candidate+' A'},{throwOnError:true})).data!;
-   const sessionB=(await client.session.create({title:candidate+' B'},{throwOnError:true})).data!;
+   const sessionA=(await client.session.create({title:candidate+' A',agent:'probe-a'},{throwOnError:true})).data!;
+   const sessionB=(await client.session.create({title:candidate+' B',agent:'probe-b'},{throwOnError:true})).data!;
    state[sessionA.id]={candidate,label:'A',version:1,fail:false};state[sessionB.id]={candidate,label:'B',version:1,fail:false};await save();
    const prompt=async(session:any,label:'A'|'B',phase:string,text:string)=>{
      const from=requests.length;
-     const result=await client.session.prompt({sessionID:session.id,agent:label==='A'?'probe-a':'probe-b',parts:[{type:'text',text:'PROBE:'+candidate+':'+label+' phase='+phase+'\n'+text}]},{throwOnError:true});
+     // v2: enqueue the prompt, then wait for the session's execution to settle (the engine reports a failed execution as an error).
+     const result=await client.session.promptAsync({sessionID:session.id,agent:label==='A'?'probe-a':'probe-b',parts:[{type:'text',text:'PROBE:'+candidate+':'+label+' phase='+phase+'\n'+text}]},{throwOnError:true})
+       .then(async queued=>{await client.raw.session.wait({sessionID:session.id});return queued;});
      for(const request of requests.slice(from))request.phase=phase;
      return {result,requests:requests.slice(from)};
    };
@@ -242,7 +232,7 @@ try{
    addCheck(candidate,'concurrent sessions remain isolated',parallelA.length===1&&parallelB.length===1&&parallelA.every(request=>request.markers.every((marker:any)=>marker.label==='A'))&&parallelB.every(request=>request.markers.every((marker:any)=>marker.label==='B')),{requests:parallel.map(requestSummary)});
 
    const fromCompact=requests.length;
-   await client.session.summarize({sessionID:sessionA.id,providerID:'stub',modelID:'scripted',auto:false},{throwOnError:true});
+   await client.raw.session.compact({sessionID:sessionA.id});await client.raw.session.wait({sessionID:sessionA.id});
    for(let index=0;index<100;index++){const statuses=(await client.session.status({},{throwOnError:true})).data;if(!statuses?.[sessionA.id]||statuses[sessionA.id]?.type==='idle')break;await new Promise(resolveWait=>setTimeout(resolveWait,50));}
    const compactRequests=requests.slice(fromCompact);for(const request of compactRequests)request.phase='explicit_compaction';
    stage.compaction=compactRequests.map(requestSummary);

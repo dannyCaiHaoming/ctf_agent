@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
-import { createCtfAgentHooks, managedToolId } from '../../apps/opencode-plugin/src/index.js';
+import { managedToolId } from '../../apps/opencode-plugin/src/index.js';
+import { agentPermission, createPluginHarness, nestedShape, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 
 // MVP-2 #1: managed tool descriptions are a per-call resident cost. Lock the byte budget and the
 // refusal/safety wording that must survive any further trimming.
@@ -17,10 +17,9 @@ const TOTAL_MAX_BYTES = 11_264;
 const DOMAIN_SOLVER_MAX_BYTES = 6_800;
 const FALLBACK_PREFIX = 'CTF managed ';
 
-const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control',
+const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control',
   controlToken: 'bridge-test-token-that-is-long-enough-123', tools: [...DESCRIBED_TOOLS] });
-const description = (name: string) =>
-  (hooks.tool as Record<string, { description: string } | undefined>)[managedToolId(name)]?.description ?? '';
+const description = (name: string) => plugin.tools.find(t => t.id === managedToolId(name))?.description ?? '';
 const bytes = (name: string) => Buffer.byteLength(description(name), 'utf8');
 
 describe('MVP-2 #1 plugin tool description budget', () => {
@@ -39,10 +38,8 @@ describe('MVP-2 #1 plugin tool description budget', () => {
   });
 
   it('keeps the domain-solver active tool descriptions within budget', async () => {
-    const config = JSON.parse(await readFile(new URL('../../product/opencode/opencode.json', import.meta.url), 'utf8')) as
-      { agent: Record<string, { permission?: Record<string, string> }> };
-    const permission = config.agent['domain-solver']?.permission ?? {};
-    const active = DESCRIBED_TOOLS.filter(name => permission[managedToolId(name)] === 'allow');
+    const config = readProductConfig();
+    const active = DESCRIBED_TOOLS.filter(name => agentPermission(config, 'domain-solver', managedToolId(name)) === 'allow');
     expect(active.length).toBeGreaterThan(0);
     const total = active.reduce((sum, name) => sum + bytes(name), 0);
     expect(total).toBeLessThanOrEqual(DOMAIN_SOLVER_MAX_BYTES);
@@ -79,9 +76,8 @@ describe('MVP-2 #1 plugin tool description budget', () => {
 
   it('http.batch lists exactly its own item fields, the shared timeout and independent failures', () => {
     const text = description('http.batch');
-    const batch = (hooks.tool as unknown as Record<string, { args: { requests: { element: { shape: Record<string, unknown> } } } }>)[managedToolId('http.batch')]!;
     const listed = /Item fields: ([^.]+)\./.exec(text)?.[1]?.split(', ') ?? [];
-    expect([...listed].sort()).toEqual(Object.keys(batch.args.requests.element.shape).sort());
+    expect([...listed].sort()).toEqual(nestedShape('http.batch', ['requests', '[]']).keys);
     for (const phrase of ['Send 2-8 managed requests concurrently', 'timeout_ms is one shared budget (default 15000, max 60000)', 'failures do not cancel others']) expect(text).toContain(phrase);
     // An item is not a full http.request: no own timeout, no body pacing, no inherited rules.
     for (const phrase of ['body_pacing', 'http.request fields', 'per item', 'per-item']) expect(text).not.toContain(phrase);

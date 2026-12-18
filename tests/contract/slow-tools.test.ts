@@ -6,7 +6,7 @@ import { createServer, type RequestListener } from 'node:http';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { JOB_OUTPUT_LIMIT } from '../../apps/launcher/src/job-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
 
 const fsGate = vi.hoisted(() => ({ suffix: '', entered: undefined as (() => void) | undefined, wait: undefined as Promise<void> | undefined }));
@@ -174,10 +174,9 @@ it('recon exhaustion uses local stopChild, preserves unknown and delivers local 
   expect(c.bindings.get('a')?.state).toBe('revoked'); expect(stopAll).not.toHaveBeenCalled();
   expect(c.stopReason).toBeUndefined();
   const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); clean.push(rpc.close);
-  const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: [] });
-  const output = { title: 'native abort', output: '<task id="a" state="error">aborted</task>', metadata: { sessionId: 'a', parentSessionId: 'root' } };
+  const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: [] });
   await c.handle('root', 'task.event', { callID: 'dispatch-a', state: 'error' });
-  await hooks['tool.execute.after']!({ sessionID: 'root', tool: 'task', callID: 'dispatch-a', args: {} }, output);
+  const output = await plugin.toolAfter({ sessionID: 'root', tool: 'task', callID: 'dispatch-a', output: '<task id="a" state="error">aborted</task>', metadata: { sessionId: 'a', parentSessionId: 'root' } });
   expect(output.output).toContain('recon closure: model-call budget exhausted');
   expect(output.output).toContain(p.ref); expect(output.output).toContain('"completeness":"unknown"');
   expect(output.output).toContain('"sessionAbort":"unknown"');
@@ -213,7 +212,12 @@ it('background recon local stop uses its existing correlated native completion n
     text: `<task id="bg" state="error">\n<summary>Background task failed: [ctf:${e.ref}]</summary>` }] };
   expect(await c.handle('root', 'chat.message', body)).toMatchObject({ completionDisplays: [{ completeness: 'unknown', reason: 'recon closure: model-call budget exhausted', localStop: { result: { state: 'stopped' } } }] });
   expect(c.executionSnapshot().find(e => e.childID === 'bg')).toMatchObject({ state: 'cancelled', delivery: 'queued', resultFacts: { completeness: 'unknown' } });
-  await expect(c.handle('root', 'chat.message', body)).rejects.toThrow('duplicate completion');
+  // R2-03: replaying the same canonical notice id returns the cached display without a new state transition;
+  // the same notice under another id is still a duplicate completion.
+  const first = c.executionSnapshot().find(e => e.childID === 'bg');
+  expect(await c.handle('root', 'chat.message', body)).toMatchObject({ completionDisplays: [{ completeness: 'unknown', reason: 'recon closure: model-call budget exhausted' }] });
+  expect(c.executionSnapshot().find(e => e.childID === 'bg')).toEqual(first);
+  await expect(c.handle('root', 'chat.message', { ...body, messageID: 'local-notice-replayed' })).rejects.toThrow('duplicate completion');
   expect(c.stopReason).toBeUndefined();
 });
 
@@ -457,14 +461,17 @@ it('fake-clock host wait approval caps at binding lifetime and expires an alread
   expect(c.httpLedgerSnapshot().challenges[0]?.hops).toEqual({ started: 1, responded: 0, unresolved: 1, rejected: {} });
 });
 
-it('product plugin correlates trusted before/execute args without a non-public ToolContext.callID', async () => {
+it('product plugin correlates trusted before/execute through the public v2 ToolContext id (sessionID, messageID, id)', async () => {
   const seen: Array<{ operation: string; input: Record<string, unknown> }> = [];
   const rpc = await startControlRpc(async (_id, operation, input) => { seen.push({ operation, input: input as Record<string, unknown> }); return operation === 'tool.before' ? { allowed: true, rpcTimeoutMs: 25000 } : { ok: true }; }); clean.push(rpc.close);
-  const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
+  const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
   const args = { url: 'http://127.0.0.1:1', timeout_ms: 20000 };
-  await hooks['tool.execute.before']!({ sessionID: 'a', tool: 'ctf_http_request', callID: 'trusted-call' }, { args });
-  await hooks.tool!.ctf_http_request!.execute(args as never, { sessionID: 'a', abort: new AbortController().signal } as never);
-  expect(seen.find(r => r.operation === 'tool.execute')?.input.callID).toBe('trusted-call');
+  await plugin.toolBefore({ sessionID: 'a', messageID: 'm-1', tool: 'ctf_http_request', callID: 'trusted-call', input: args });
+  // Another message's call with the same id is not this approval.
+  await expect(plugin.executeTool('ctf_http_request', args, { sessionID: 'a', messageID: 'm-2', callID: 'trusted-call' })).rejects.toThrow('missing trusted call');
+  await plugin.toolBefore({ sessionID: 'a', messageID: 'm-1', tool: 'ctf_http_request', callID: 'trusted-call-2', input: args });
+  await plugin.executeTool('ctf_http_request', args, { sessionID: 'a', messageID: 'm-1', callID: 'trusted-call-2', signal: new AbortController().signal });
+  expect(seen.filter(r => r.operation === 'tool.execute').map(r => [r.input.callID, r.input.messageID])).toEqual([['trusted-call-2', 'm-1']]);
 });
 
 
@@ -533,13 +540,15 @@ it('expiry cancels an already delivered job and refuses its handle after expiry'
 it('concurrent same-session same-tool calls retain distinct trusted markers and cannot replay one', async () => {
   const seen: Array<{ operation: string; input: Record<string, unknown> }> = [];
   const rpc = await startControlRpc(async (_id, operation, input) => { seen.push({ operation, input: input as Record<string, unknown> }); return { allowed: true }; }); clean.push(rpc.close);
-  const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.read'] });
+  const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.read'] });
   const argsA = { path: 'work/A' }; const argsB = { path: 'work/B' };
-  await Promise.all([hooks['tool.execute.before']!({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'A' }, { args: argsA }), hooks['tool.execute.before']!({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'B' }, { args: argsB })]);
-  const context = { sessionID: 'a', abort: new AbortController().signal } as never;
-  await Promise.all([hooks.tool!.ctf_workspace_read!.execute(argsB as never, context), hooks.tool!.ctf_workspace_read!.execute(argsA as never, context)]);
+  await Promise.all([plugin.toolBefore({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'A', input: argsA }), plugin.toolBefore({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'B', input: argsB })]);
+  // Arguments of one approval never run under another call's id (argument fingerprint), and the mark is consumed anyway.
+  await expect(plugin.executeTool('ctf_workspace_read', argsA, { sessionID: 'a', callID: 'B' })).rejects.toThrow('missing trusted call');
+  await plugin.toolBefore({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'B', input: argsB });
+  await Promise.all([plugin.executeTool('ctf_workspace_read', argsB, { sessionID: 'a', callID: 'B' }), plugin.executeTool('ctf_workspace_read', argsA, { sessionID: 'a', callID: 'A' })]);
   expect(seen.filter(r => r.operation === 'tool.execute').map(r => [r.input.callID, (r.input.args as { path: string }).path])).toEqual([['B', 'work/B'], ['A', 'work/A']]);
-  await expect(hooks.tool!.ctf_workspace_read!.execute(argsA as never, context)).rejects.toThrow('missing trusted call');
+  await expect(plugin.executeTool('ctf_workspace_read', argsA, { sessionID: 'a', callID: 'A' })).rejects.toThrow('missing trusted call');
 });
 
 it('real C applies session and challenge job limits with independent capacity in another challenge', async () => {
@@ -683,9 +692,8 @@ it('terminal candidate RPC limit follows timeout and cleanup rather than wait_ms
   const approval = await c.handle('a', 'tool.before', { tool: 'ctf_job_run', callID: 'long-approval', args }) as { rpcTimeoutMs: number };
   expect(approval.rpcTimeoutMs).toBe(609000);
   const rpc = await startControlRpc(async (_id, op) => op === 'tool.before' ? approval : { state: 'exited' }); clean.push(rpc.close);
-  const hooks = createCtfAgentHooks({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['job.run'] });
-  await hooks['tool.execute.before']!({ sessionID: 'a', tool: 'ctf_job_run', callID: 'long-approval' }, { args });
-  await expect(hooks.tool!.ctf_job_run!.execute(args as never, { sessionID: 'a', abort: new AbortController().signal } as never)).resolves.toMatchObject({ output: '{"state":"exited"}' });
+  const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['job.run'] });
+  await expect(plugin.run('job.run', args, { sessionID: 'a', callID: 'long-approval', signal: new AbortController().signal })).resolves.toMatchObject({ output: '{"state":"exited"}' });
   await expect(execute(c, 'a', 'job.run', { ...args, completion: 'garbage' }, 'bad-completion')).rejects.toThrow();
 });
 

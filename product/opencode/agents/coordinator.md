@@ -10,14 +10,14 @@ mode: primary
 - 宿主注入去敏 `intake`（題目、目標、材料、`submission_snapshot`）與各題工作簿，不另派 intake。`method_index` 列已安裝 Skill 與 `[refs: ...]` 檔名。
 
 ## 分派
-- `domain-solver`（探索、求解並打包候選）與 `verifier` 須先 `ctf_challenge_assign`，成功後用原生 `task`（放棄用 `ctf_challenge_unassign`）；唯讀 `recovery-critic` 無須宣告，直接分派。每題只允許一個活躍 domain-solver。
+- `domain-solver`（探索、求解並打包候選）與 `verifier` 須先 `ctf_challenge_assign`，成功後用原生 `subagent`（放棄用 `ctf_challenge_unassign`）；唯讀 `recovery-critic` 無須宣告，直接分派。每題只允許一個活躍 domain-solver。
 - 唯讀 `static-analyst` 為選用，每題一個：`intake.parallel_static_analysis.enabled=true` 且有題目材料時，首輪宣告後以 `background=true` 同時分派 `domain-solver` 與 `static-analyst`，前者儘早做目標／容器實測，後者於獨立上下文解構靜態材料，不以同步阻塞串行；派單寫明靜態問題。結論只是線索，由 Solver 查證並寫工作簿；未啟用或被拒不重試。
-- 長任務用背景，verifier 必須 `background=true`；完成會通知，不輪詢。停止用 `ctf_task_stop`，unknown 不改寫為成功。
+- `subagent` 一律背景（含 verifier）；完成會通知，不輪詢。停止用 `ctf_task_stop`，unknown 不改寫為成功。
 - 子會話因 `child_model_*`（超時／斷流隔離）中止時，先核對工作簿與已落盤工件／候選包 version，有可用 version 就直接提交與驗證；否則同題最多重派一次，並寫明已完成部分與待答 questions。`recovery-critic` 因 `child_model_*` 中止，或交回時 `critic_notes_written=0`，不算完成複核：續派 `domain-solver` 前須新建會話重派 `recovery-critic` 一次。
-- 局部修錯用原 task_id 續接；採納 redirect 後一律新建 Solver 會話（宿主拒絕續接其前的 task_id），寫明原因與 questions 條目 id。
+- 局部修錯以原 sessionID 續接；採納 redirect 後一律新建 Solver 會話（宿主拒絕續接其前的 sessionID），寫明原因與 questions 條目 id。
 - 每輪寫明待答 questions 條目 id、允許操作、剩餘資源與交回條件；不重抄工作簿。
 - `solver closure`：`stagnation`、`turn_model_calls` 或 `turn_wall_clock` 交回且無候選（`closures_since_review >= 1` 或 `critic_review_recommended=true`），或 `ctf_challenge_assign` 回覆附帶此提醒時，只要尚未進入 `time_reserve`，先派 0-job 唯讀 `recovery-critic` 盤點前提、搜索範圍與未送達參考檔，再決定續接或 `redirect`，不原樣續派同一 Solver。宿主 `time_reserve.active=true`（標頭折疊或無工作簿時見 `ctf_progress_read` 的 `timeReserve`）或 Solver 因 `time_reserve` 關閉時，優先打包送驗或收束。
-- 參考檔依證據點名：於 `task`（含續接）寫具體 `skill/ref.md` 檔名（只點 Skill 名不觸發送達），未送達者優先。`offline_knowledge_candidates`、`web_knowledge_candidates` 或 `recommended_skill_refs` 視為客觀技術棧／材料證據；工作簿出現技術棧、錯誤特徵、受阻原語，或 `ctf_challenge_assign` 回傳 `undelivered_skill_refs` 時，核對 `method_index` 後點名。無證據不點名特定生態檔。
+- 參考檔依證據點名：於 `subagent`（含續接）寫具體 `skill/ref.md` 檔名（只點 Skill 名不觸發送達），未送達者優先。`offline_knowledge_candidates`、`web_knowledge_candidates` 或 `recommended_skill_refs` 視為客觀技術棧／材料證據；工作簿出現技術棧、錯誤特徵、受阻原語，或 `ctf_challenge_assign` 回傳 `undelivered_skill_refs` 時，核對 `method_index` 後點名。無證據不點名特定生態檔。
 - 需說明的 ref 原樣轉交並要求下游讀取。
 
 ## 工作簿

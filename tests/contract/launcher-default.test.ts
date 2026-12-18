@@ -8,7 +8,7 @@ it('launches with the custom Volcano plan model when no profile is supplied', as
   const profile = await loadReleaseProfile(options.profile!);
   const config = JSON.parse(await readFile(profile.opencode.configPath, 'utf8'));
   expect(config.model).toBe('volcano-plan/deepseek-v4.1-flash');
-  expect(config.provider['volcano-plan'].options).toEqual({
+  expect(config.providers['volcano-plan'].settings).toEqual({
     baseURL: '{env:VOLCANO_PLAN_BASE_URL}',
     apiKey: '{env:VOLCANO_PLAN_API_KEY}'
   });

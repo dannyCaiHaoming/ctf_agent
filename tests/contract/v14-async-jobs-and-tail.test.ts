@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { JOB_OUTPUT_LIMIT, stripExcerptsTail, TAIL_EXCERPT_DATA_BYTES } from '../../apps/launcher/src/job-tools.js';
-import { createCtfAgentHooks } from '../../apps/opencode-plugin/src/index.js';
+import { acceptsArgs, createPluginHarness, schemaKeys } from './helpers/v2-plugin-test-harness.js';
 
 // V14-2A contract tests: opt-in running job handles, cleanup when their execution ends, and the tail preview of interrupted jobs.
 // Short local node processes only; no model, no container, no network.
@@ -284,26 +284,27 @@ describe('V14-2A tail preview of an interrupted job', { timeout: 20_000 }, () =>
 });
 
 describe('V14-2A plugin interface', () => {
-  const hooks = createCtfAgentHooks({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['job.run', 'artifact.read', 'challenge.assign'] });
-  const tools = hooks.tool as unknown as Record<string, { description: string; args: Record<string, any> }>;
+  const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['job.run', 'artifact.read', 'challenge.assign'] });
+  /** One argument judged by the registered tool schema, the other arguments minimal and valid (omitted when undefined). */
+  const field = (tool: string, base: Record<string, unknown>, key: string) => (value: unknown) => acceptsArgs(tool, { ...base, ...(value === undefined ? {} : { [key]: value }) });
 
   it('job.run offers wait_ms within the host bounds and says that it is opt-in', () => {
-    const { args, description } = tools.ctf_job_run!, ok = (value: unknown) => args.wait_ms.safeParse(value).success;
+    const description = plugin.description('job.run'), ok = field('job.run', { argv: ['true'] }, 'wait_ms');
     expect([undefined, 0, 30_000].map(ok)).toEqual([true, true, true]);
     expect([-1, 30_001, 1.5, '0', null].map(ok)).toEqual([false, false, false, false, false]);
-    expect(Object.keys(args).sort()).toEqual(['argv', 'preparation', 'timeout_ms', 'wait_ms']);
+    expect(schemaKeys('job.run')).toEqual(['argv', 'preparation', 'timeout_ms', 'wait_ms']);
     for (const phrase of ['wait_ms (0-30000, opt-in)', 'job.read/job.cancel', 'not complete evidence']) expect(description).toContain(phrase);
     expect(Buffer.byteLength(description, 'utf8')).toBe(452);
   });
 
   it('artifact.read offers challenge and stream; challenge.assign documents opt-in static-analyst within budget', () => {
-    const { args, description } = tools.ctf_artifact_read!;
-    expect(Object.keys(args).sort()).toEqual(['challenge', 'cursor', 'ref', 'stream']);
-    expect([undefined, 'stdout', 'stderr', 'both'].map(v => args.stream.safeParse(v).success)).toEqual([true, true, true, false]);
-    expect([undefined, 'X', '', 'x'.repeat(129)].map(v => args.challenge.safeParse(v).success)).toEqual([true, true, false, false]);
+    const description = plugin.description('artifact.read');
+    expect(schemaKeys('artifact.read')).toEqual(['challenge', 'cursor', 'ref', 'stream']);
+    expect([undefined, 'stdout', 'stderr', 'both'].map(field('artifact.read', { ref: 'r' }, 'stream'))).toEqual([true, true, true, false]);
+    expect([undefined, 'X', '', 'x'.repeat(129)].map(field('artifact.read', { ref: 'r' }, 'challenge'))).toEqual([true, true, false, false]);
     expect(description).toContain('opt-in settled http/job');
     expect(Buffer.byteLength(description, 'utf8')).toBe(414);
-    expect(tools.ctf_challenge_assign!.description).toContain('opt-in static-analyst is read-only and may run in parallel');
-    expect(Buffer.byteLength(tools.ctf_challenge_assign!.description, 'utf8')).toBe(608);
+    expect(plugin.description('challenge.assign')).toContain('opt-in static-analyst is read-only and may run in parallel');
+    expect(Buffer.byteLength(plugin.description('challenge.assign'), 'utf8')).toBe(608);
   });
 });

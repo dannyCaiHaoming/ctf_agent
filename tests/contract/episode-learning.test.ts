@@ -3,9 +3,9 @@ import {mkdtempSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 const calls=vi.hoisted(()=>({start:vi.fn()}));
-vi.mock('@ctf/opencode-bridge',()=>({startManagedOpenCode:calls.start}));
+vi.mock('@ctf/opencode-bridge',async importOriginal=>({...await importOriginal<object>(),startManagedOpenCode:calls.start}));
 import {learnEpisodes} from '../../apps/launcher/src/episode-learning.js';
-import {createCtfAgentHooks} from '../../apps/opencode-plugin/src/index.js';
+import {createPluginHarness,hostPluginOptions} from './helpers/v2-plugin-test-harness.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 beforeEach(()=>{calls.start.mockReset();});
 describe('learning lifecycle',()=>{
@@ -32,9 +32,9 @@ function configuredFixture() {
 it('persists unknown receipt and refuses to repeat it after restart',async()=>{
  const {store,e,options}=configuredFixture();let admissions=0;
  calls.start.mockImplementation(async(input:any)=>{
-  const hooks=createCtfAgentHooks(input.config.plugin[0][1]);
+  const plugin=createPluginHarness(hostPluginOptions(input.config));
   return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{
-   const output={maxOutputTokens:4096};await hooks['chat.params']!({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},message:{id:'u1'}} as never,output as never);admissions++;throw new Error('lost response after admission');
+   const output={maxOutputTokens:4096};await (output.maxOutputTokens=(await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u1',maxTokens:output.maxOutputTokens})).options.maxTokens!);admissions++;throw new Error('lost response after admission');
   }}}};
  });
  const r=await learnEpisodes(options);expect(r.requests).toBe(1);expect(admissions).toBe(1);expect(store.getEpisode(e.episode_id)!.episode_status).toBe('unknown');
@@ -58,9 +58,9 @@ it('binds host final judge alongside inconclusive verifier and validates only pr
 it.each(['length','tool-calls',undefined])('retains finish=%s response and usage, never parses it as complete or creates lessons',async(finish)=>{
  const {store,e,options}=configuredFixture();
  calls.start.mockImplementation(async(input:any)=>{
-  const hooks=createCtfAgentHooks(input.config.plugin[0][1]);
+  const plugin=createPluginHarness(hostPluginOptions(input.config));
   return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{
-   await hooks['chat.params']!({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},message:{id:'u1'}} as never,{maxOutputTokens:4096} as never);
+   await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u1',maxTokens:4096});
   },messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish,tokens:{input:10,output:3073,reasoning:1023}},parts:[{type:'text',text:'{"summary":"valid JSON must still fail"}'}]}]})}}};
  });
  const r=await learnEpisodes(options),saved=store.getEpisode(e.episode_id)!;
@@ -72,7 +72,7 @@ it('rejects an existing but omitted source rather than treating all stored IDs a
  e.input.sources=Array.from({length:90},(_,i)=>({ref:`recon:${i}`,content:'x'.repeat(2000)}));
  const prepared=prepareEpisodeInput(e),omitted='recon:not-in-list';expect(prepared.coverage.omitted_refs.length).toBeGreaterThan(0);
  const response={summary:'bounded',tech_tags:[],steps:[{stage:'recon',action:'check',observation:'observed',reason:'compare',source_refs:[omitted]}],failed_paths:[],unresolved:[],experience_refs:[]};
- calls.start.mockImplementation(async(input:any)=>{const hooks=createCtfAgentHooks(input.config.plugin[0][1]);return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{await hooks['chat.params']!({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},message:{id:'u1'}} as never,{maxOutputTokens:4096} as never);},messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish:'stop',tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(response)}]}]})}}};});
+ calls.start.mockImplementation(async(input:any)=>{const plugin=createPluginHarness(hostPluginOptions(input.config));return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u1',maxTokens:4096});},messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish:'stop',tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(response)}]}]})}}};});
  await learnEpisodes({...options,budget:{maxObservableTokens:100000,wallClockMs:3000}});const saved=store.getEpisode(e.episode_id)!;expect(saved.error).toContain('unbound episode step source');expect(saved.content).toBeNull();expect(saved.lesson_status).toBe('pending');expect((saved.model_input as any).sources.some((s:any)=>s.ref===omitted)).toBe(false);store.close();
 });
 
@@ -148,7 +148,7 @@ it('host fills source_range over the complete trajectory and keeps drafts idempo
 });
 
 function scripted(response:any){
- calls.start.mockImplementation(async(input:any)=>{const hooks=createCtfAgentHooks(input.config.plugin[0][1]);return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{await hooks['chat.params']!({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},message:{id:'u1'}} as never,{maxOutputTokens:4096} as never);},messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish:'stop',tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(response)}]}]})}}};});
+ calls.start.mockImplementation(async(input:any)=>{const plugin=createPluginHarness(hostPluginOptions(input.config));return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u1',maxTokens:4096});},messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish:'stop',tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(response)}]}]})}}};});
 }
 const step=(r:string)=>({stage:'recon',action:'a',observation:'o',reason:'r',source_refs:[r]});
 it.each([
@@ -209,7 +209,7 @@ it('drops single-step families before multi-step ones when excerpts overflow',as
 // r17: bounds relaxed per design §7 (summary 1,200; tags/failed/unresolved 12; other strings 600; lesson arrays 8, strings 600).
 function sequenced(responses:any[],finish='stop'){
  let i=-1;
- calls.start.mockImplementation(async(input:any)=>{const hooks=createCtfAgentHooks(input.config.plugin[0][1]);return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{i++;await hooks['chat.params']!({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},message:{id:'u'+i}} as never,{maxOutputTokens:4096} as never);},messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish,tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(responses[Math.min(i,responses.length-1)])}]}]})}}};});
+ calls.start.mockImplementation(async(input:any)=>{const plugin=createPluginHarness(hostPluginOptions(input.config));return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{i++;await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u'+i,maxTokens:4096});},messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish,tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(responses[Math.min(i,responses.length-1)])}]}]})}}};});
 }
 async function boundsFixture(){
  const {prepareEpisodeInput}=await import('../../apps/launcher/src/episode-learning.js');const f=configuredFixture();

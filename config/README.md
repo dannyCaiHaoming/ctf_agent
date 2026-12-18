@@ -34,8 +34,8 @@
 launcher 除了 `provider`、`model`、`enabled_providers`、`disabled_providers`，還會讀取 profile 引用的 OpenCode 設定中的 `agent.<角色>.options` 與 `agent.<角色>.model`。`options` 與產品 `opencode.json` 中同名 agent 的 `options` 合併（運行設定覆蓋同名鍵），用於放只對特定 provider 有效的請求參數；`model` 為該角色指定另一個已宣告的模型。限制：
 
 - 每個角色項只接受 `options`、`model`，且至少要有一個；空物件 `{}`、`prompt`、`permission`、`mode`、`steps`、`disable`、`tools` 等其他鍵，或產品未定義的角色名，一律以 `blocked_configuration` 拒絕。
-- `model` 寫成 `provider/model`，只按第一個 `/` 切分，所以 model ID 本身可以含 `/`（例如 `volcano-plan/volcengine/deepseek-v4.1-flash`）。provider 與 model 都必須在同一份運行設定的 `provider.<id>.models.<modelId>` 宣告為物件；`__proto__`、`constructor`、`prototype` 一律拒絕。
-- 過濾語義與 OpenCode 1.19.3 一致：`disabled_providers` 優先於 `enabled_providers`；`enabled_providers: []` 不接受任何角色模型；`provider.<id>.whitelist` 必須含該模型（`[]` 全拒），`blacklist` 不可含該模型。
+- `model` 寫成 `provider/model`，只按第一個 `/` 切分，所以 model ID 本身可以含 `/`（例如 `volcano-plan/volcengine/deepseek-v4.1-flash`）；provider 與 model 都必須在同一份運行設定的 `provider.<id>.models.<modelId>` 宣告為物件；`__proto__`、`constructor`、`prototype` 一律拒絕。
+- 過濾語義與 OpenCode 2.5.1 一致：`disabled_providers` 優先於 `enabled_providers`；`enabled_providers: []` 不接受任何角色模型；原生 `providers.<id>` 與 `policies`（`provider.use`）採最後匹配規則為準（last-match-wins），外部設定可續用向後相容的 `provider`／`agent` 與 `options`／`prompt`／`disable` 等舊鍵，由載入器逐層翻譯為 `providers`／`agents`／`settings`／`system`／`disabled`；`provider.<id>.whitelist` 必須含該模型（`[]` 全拒），`blacklist` 不可含該模型，翻譯後以模型 `disabled: true` 及宿主有效准入集合強制執行。
 - 載入時另檢核結構：`provider.<id>.npm` 與模型層 `provider.<id>.models.<modelId>.provider.npm` 都只能是預裝 adapter（`@ai-sdk/openai-compatible`、`@ai-sdk/openai`、`@ai-sdk/anthropic`）；清單欄位必須是字串陣列，模型項不可為 `null`。憑據鍵仍須寫成 `{env:...}`，此檢查按鍵名比對，不保證涵蓋任意自訂 header 或 option 鍵。
 - 角色模型與頂層模型共用同一份求解階段准入次數（`maxModelCalls`）與已觀測 token 停止門檻（`maxObservableTokens`）。沒有 `agent` 時行為不變。題後學習的設定另行組裝，只用頂層 `model`、轉送 `disabled_providers`，不讀這個欄位，預算也獨立。
 - 生效的各角色 options 寫入 `state/run.json` 的 `agentOptions`（`configSha256` 也已涵蓋），可據此區分批次的兩組 run。
