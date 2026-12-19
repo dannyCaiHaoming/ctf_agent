@@ -423,9 +423,13 @@ describe('M1/M3: progress.note skip_review_reason and non-blocking Coordinator w
     // and the candidate warning stays until the candidate is withdrawn.
     await criticNote({challenge: 'X', reviewed_ids: [refuted.id]});
     expect((await stop(call, {challenge: 'X'})).warnings).toEqual([expect.stringContaining(`open questions [${question.id}]`), expect.stringContaining('proposed candidates')]);
-    await note('recon', {...OPEN_QUESTION, status: 'answered', supersedes: question.id});
-    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([expect.stringContaining('proposed candidates')]);
+    const answered = await note('recon', {...OPEN_QUESTION, status: 'answered', supersedes: question.id});
+    // V18: the closure written after the latest Critic note is listed until a later Critic note covers it.
+    const closure = expect.stringContaining(`X: post_critic_question_closures [${answered.id}]`);
+    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([closure, expect.stringContaining('proposed candidates')]);
     await note('solver-a', {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: cand.id});
+    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([closure]);
+    await criticNote({challenge: 'X', reviewed_ids: [answered.id]});
     expect(await stop(call, {challenge: 'X'})).not.toHaveProperty('warnings');
     // Other routes and the Critic never get warnings.
     expect(await call('root', 'progress.note', {stage: 'solve', route: 'continue', summary: 'go on', challenge: 'X'})).not.toHaveProperty('warnings');
@@ -643,10 +647,14 @@ describe('r22 §3.6: stop_and_report open-question reminder', () => {
     // A Critic review (even one listing the ids) never closes a question.
     await call('critic', 'progress.note', {stage: 'recovery', route: 'continue', summary: 'synthetic review', challenge: 'X', reviewed_ids: [qRecon.id, qSolver.id, qCoord.id]});
     expect((await stop(call, {challenge: 'X'})).warnings).toEqual([openQ('X', [qRecon.id, qSolver.id, qCoord.id])]);
-    await note('recon', {...OPEN_QUESTION, status: 'answered', supersedes: qRecon.id});
-    await note('solver-x', {slot: 'questions', text: 'solver question', status: 'dropped', supersedes: qSolver.id});
-    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([openQ('X', [qCoord.id])]);
-    await call('root', 'recon.note', {challenge: 'X', slot: 'questions', text: 'coordinator question settled', status: 'answered', supersedes: qCoord.id});
+    const aRecon = await note('recon', {...OPEN_QUESTION, status: 'answered', supersedes: qRecon.id});
+    const dSolver = await note('solver-x', {slot: 'questions', text: 'solver question', status: 'dropped', supersedes: qSolver.id});
+    const closures = (ids: number[]) => expect.stringContaining(`X: post_critic_question_closures [${ids.join(',')}]`);
+    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([openQ('X', [qCoord.id]), closures([aRecon.id, dSolver.id])]);
+    const aCoord = await call('root', 'recon.note', {challenge: 'X', slot: 'questions', text: 'coordinator question settled', status: 'answered', supersedes: qCoord.id});
+    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([closures([aRecon.id, dSolver.id, aCoord.id])]);
+    // V18: a later Critic note listing the closures clears them.
+    await call('critic', 'progress.note', {stage: 'recovery', route: 'continue', summary: 'synthetic review', challenge: 'X', reviewed_ids: [aRecon.id, dSolver.id, aCoord.id]});
     expect(await stop(call, {challenge: 'X'})).not.toHaveProperty('warnings');
     // Y is untouched by X's closures.
     expect((await stop(call)).warnings).toEqual([openQ('Y', [qy.id])]);

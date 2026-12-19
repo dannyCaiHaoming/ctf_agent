@@ -1192,6 +1192,26 @@ export class CallbackManager {
     } satisfies Record<CallbackQuotaScope, { active: number; total: number }>;
   }
 
+  /**
+   * V18 WP-P1: read-only quota projection per scope. `active`/`total` already include in-flight reservations once (as the cap check counts them);
+   * `reservations` reports them apart and the remaining counts never subtract them a second time. Without a session or challenge those scopes are omitted.
+   */
+  quotaSnapshot(binding: { challengeId?: string; sessionID?: string } = {}): Partial<Record<CallbackQuotaScope, { active: number; total: number; reservations: number;
+    activeLimit: number; totalLimit: number; activeRemaining: number; totalRemaining: number }>> {
+    const records = [...this.channels.values()], pending = [...this.reservations];
+    const scope = (name: CallbackQuotaScope, match: (r: { sessionID: string; challengeId: string }) => boolean) => {
+      const reservations = pending.filter(match).length;
+      const active = records.filter(r => r.open && match(r)).length + reservations, total = records.filter(match).length + reservations;
+      const activeLimit = this.activeLimits[name], totalLimit = TOTAL_LIMITS[name];
+      return { active, total, reservations, activeLimit, totalLimit, activeRemaining: Math.max(0, activeLimit - active), totalRemaining: Math.max(0, totalLimit - total) };
+    };
+    return {
+      ...(binding.sessionID !== undefined ? { session: scope('session', r => r.sessionID === binding.sessionID) } : {}),
+      ...(binding.challengeId !== undefined ? { challenge: scope('challenge', r => r.challengeId === binding.challengeId) } : {}),
+      run: scope('run', () => true)
+    };
+  }
+
   /** Checks every cap and reserves one slot synchronously (no await between check and reservation). */
   private reserve(binding: { challengeId: string; sessionID: string }): Reservation {
     const usage = this.usage(binding);

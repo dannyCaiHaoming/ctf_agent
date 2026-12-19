@@ -1,5 +1,5 @@
 import {investigationView,retrievalSignals,digest,indexSummary,repeatsOf} from './investigation-context.js';
-import {workbookView,coordinatorView,activeEntries,workbookBase,workbookDelta,coordinatorBase,coordinatorDelta,summarizeEvidenceKinds,countTestedNonExecPremises,COORDINATOR_LINE,type WorkbookBase,type WorkbookHost,type WorkbookRole} from './workbook.js';
+import {workbookView,coordinatorView,activeEntries,workbookBase,workbookDelta,coordinatorBase,coordinatorDelta,summarizeEvidenceKinds,countTestedNonExecPremises,provenanceTier,COORDINATOR_LINE,type WorkbookBase,type WorkbookHost,type WorkbookRole} from './workbook.js';
 import { ExperienceStore, NoteRefused, checkWorkbookEntry, WORKBOOK_SLOTS, describeSource, type PreparedPayload, type ProcessScope } from './experience-store.js';
 import { classifyChildResult, unknownChildResult, type ChildSource, type ChildResult } from './child-result.js';
 import {CompletionRequests,type CompletionJudge} from './completion-tools.js';
@@ -9,7 +9,7 @@ import {CompletionRequests,type CompletionJudge} from './completion-tools.js';
 // contain words OpenCode could classify as retryable.
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, readFile, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createMessageID, isModelAllowedByConfig, type EffectiveAllowedModels, type V2Client } from '@ctf/opencode-bridge';
 import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
@@ -19,11 +19,12 @@ import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION,
   MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackBackend } from './callback-tools.js';
-import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
+import { STOP_GATE_MAX_CONTINUATIONS, STOP_GATE_MIN_CRITIC_MS, effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings, type HardeningBudget } from '../../cli/src/composition/releaseProfile.js';
 import { detectOfflineKnowledgeCandidates, knowledgeReadSignalPath, knowledgeSkillSignalName, presentOfflineKnowledgeBlock, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
 import { buildWebKnowledgeBlock, detectWebHttpHeaderReasons, detectWebMaterialSignals, fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, webCandidateFiles, WEB_CONNECTION_RESET_THRESHOLD, type CriticWebKnowledgeBlock, type WebKnowledgeBlock, type WebReasonCode } from './web-knowledge-guidance.js';
 import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
+import { computeKnowledgeFunnel } from './knowledge-funnel.js';
 import { checkReachable } from './run-prep.js';
 
 /** G §4.6 initial values, configurable per run: sustained hops/s and burst per target origin, and sent hops per run. */
@@ -46,10 +47,10 @@ import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactS
 import { VerificationResults,fixEvidence } from './verification-results.js';
 import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts, type PackageManifest } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
-import { ModelReliabilityTracker, effectiveModelReliability, isValidReportedUsage, modelReliabilityBudgetError, parseModelEvent, validTokens as validUsageTokens, type SessionStatusLike } from './model-reliability.js';
-import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots, type WorkspaceViewResult } from './workspace-tools.js';
+import { ModelReliabilityTracker, effectiveModelReliability, isValidReportedUsage, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, validTokens as validUsageTokens, type SessionStatusLike } from './model-reliability.js';
+import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, validateWorkspaceArgsShape, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots, type WorkspaceViewResult } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
-import { CRITIC_HISTORY_MAX, PROGRESS_NOTE_CHALLENGE_MAX, criticReviewApplies, fingerprintJson, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, type CriticReview } from './progress-ledger.js';
+import { CRITIC_HISTORY_MAX, PROGRESS_NOTE_CHALLENGE_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, isPostCriticPending, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, type CriticReview } from './progress-ledger.js';
 
 export const ROLES = ['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic', 'static-analyst'] as const;
 export type Role = typeof ROLES[number];
@@ -62,6 +63,12 @@ const PROCESS_CLOSURE_TOOLS=['read','skill','package.read','workspace.list','wor
 const PROCESS_ARTIFACT_THRESHOLD=16*1024;
 const FILE_LAUNDERING_WARNING='tested premises cite only file-sourced artifacts; publish execution output directly via artifact.publish(source="job"|"http") rather than copying output into work/';
 /** Role-review design §3.6 (r22): non-blocking; a refutation without its tested scope invites later over-generalization. */
+/** V18 WP-P1: non-blocking; a supported hypothesis whose own refs include no http/job output. */
+const SUPPORTED_NON_EXEC_WARNING='supported_non_exec: supported hypothesis cites no http/job execution output; keep it as static analysis until an executed check backs it';
+/** R2-MF-03: a review mode makes coverage explicit; a stop review without reviewed_ids is accepted but covers nothing. */
+const STOP_REVIEW_WITHOUT_IDS_WARNING='review_mode stop_review without reviewed_ids clears nothing: list the workbook ids you reviewed (refutations, post-Critic entries, closed questions)';
+/** V18 WP-P2: non-blocking; an open hypothesis with no discriminating test while the challenge already has facts to test it against. */
+const OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING='open hypothesis without discriminating test: state test (the observation that separates it from its rivals) before acting on it';
 const MISSING_REFUTATION_SCOPE_WARNING='refuted entry omits scope; state the exact tested scope, layer, or filter criteria so later reviews do not over-generalize';
 const CHALLENGE_ROLES: readonly Role[] = ['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst'];
 /** V14: roles whose calls enter the shared investigation history. The static-analyst never writes there, nor has payloads auto-published. */
@@ -71,12 +78,12 @@ const STATIC_ANALYST_TOOLS: readonly string[] = ['workspace.list', 'workspace.re
 const STATIC_ANALYST_DEFAULT_MAX_CALLS = 12;
 const STATIC_ANALYST_CAP_EXHAUSTED = 'static_analyst_model_calls_exhausted';
 /** `fixed` covers the parts that only a full projection repeats (method index and offline candidates). */
-interface StaticAnalystBase { fixed: string; workbook: WorkbookBase | null; publications: Map<string, string>; webHash?: string }
+interface StaticAnalystBase { fixed: string; workbook: WorkbookBase | null; publications: Map<string, string>; webHash?: string; closureHash?: string }
 /** Cleans the free text of a workbook note again at presentation, so later-added secrets are covered; ids, refs and statuses stay as stored. */
 function cleanWorkbookNote(note: any, clean: (text: string) => string): any {
   if (!note || typeof note !== 'object') return note;
   const out = { ...note };
-  for (const key of ['text', 'scope', 'test']) if (typeof out[key] === 'string') out[key] = clean(out[key]);
+  for (const key of ['text', 'scope', 'test', 'prediction', 'filter']) if (typeof out[key] === 'string') out[key] = clean(out[key]);
   if (Array.isArray(out.premises)) out.premises = out.premises.map((p: any) => p && typeof p.statement === 'string' ? { ...p, statement: clean(p.statement) } : p);
   return out;
 }
@@ -136,7 +143,7 @@ function callbackSessionActiveHint(limit: number): string {
   return `this session already has ${limit} open passive callback channels; read and callback.close one you no longer need before creating another.`;
 }
 const FIXED_HINTS: Record<string, string> = {
-  'workspace path': 'path must be root-qualified: materials/..., work/..., published/<ref>.bin, or callbacks/... (read-only, only when passive callbacks are configured); omit path to list the roots.',
+  'workspace path': 'path must be root-qualified: materials/..., work/..., published/<ref>.bin, or callbacks/... (read-only, only when passive callbacks are configured); omit path to list the roots. A path through a regular file (such as an archive) is refused: extract it into work/ first.',
   'http rate': 'the per-target rate limit refused this HTTP hop before it was sent. Earlier hops may already have been sent.',
   'http run total': 'this run has used up its total of HTTP hops to targets. No further hop can be sent.',
   'tls verification failed': 'TLS certificate verification failed for this target origin; do not treat this as connection refused or port closed.',
@@ -151,6 +158,7 @@ const FIXED_HINTS: Record<string, string> = {
   'callback tcp port in use': 'the configured fixed callback TCP port is held by another open TCP channel; close it or use an http channel.',
   'native arguments': 'two spellings of one argument disagree (agent/subagent_type, sessionID/task_id, path/filePath, id/name); pass only one.',
   'model not allowed': 'the requested provider/model is not admitted by this run configuration.',
+  'job exploration limit': 'no job.run is left for this execution (the run keeps its remaining jobs for verification, or this execution used its job limit); http, callback and workspace tools stay available: publish results and hand back.',
   'artifact source': 'ref must be a value actually returned by a prior artifact.publish (or package.publish) call in this run and challenge; a ref-looking string written in a note, handoff or your own reasoning is not one.',
 };
 /** Model-visible, per-role `read path` hints (C design section 3.2 item 1). Roles outside this set have no
@@ -179,7 +187,7 @@ export class ControlDenied extends Error {
     const bare = code === 'budget' ? 'budget denied' : `denied: ${code}`;
     const fixedHint = FIXED_HINTS[code];
     super(code === 'dispatch' && detail ? `${bare}: ${detail}${hint ? `. ${hint}` : ''}`
-      : (code === 'read path' || code === 'connection refused' || code === 'connection reset' || code === 'callback session active limit' || code === 'artifact source') && hint ? `${bare}. ${hint}`
+      : (code === 'read path' || code === 'connection refused' || code === 'connection reset' || code === 'callback session active limit' || code === 'artifact source' || code === 'workspace path') && hint ? `${bare}. ${hint}`
       : fixedHint ? `${bare}. ${fixedHint}` : bare);
     this.auditMessage = bare;
     this.category = DENIAL_CATEGORY_BY_CODE.get(code) ?? 'other';
@@ -188,7 +196,8 @@ export class ControlDenied extends Error {
 
 export type DenialCategory = 'policy' | 'closure' | 'budget' | 'dispatch' | 'validation' | 'artifact_source' | 'transport' | 'state' | 'other';
 
-export interface RunBudget {
+/** V18 WP-P1/P5 opt-in fields (`HardeningBudget`): job reserve, per-execution job cap, stagnation mode, stop gate, role output caps, root continuations. */
+export interface RunBudget extends HardeningBudget {
   /** Upper bound on admitted model calls (release profile `maxSteps`, transitional mapping). */
   maxModelCalls: number;
   /** Upper bound on observed input+output+reasoning tokens (release profile `maxObservableTokens`). */
@@ -344,6 +353,8 @@ interface Resource { run: string; sessionID: string; /** Undefined only for the 
   outcome?: Record<string, unknown>;
   /** V14: registration order of a domain-solver http.request/job.run within its execution, and whether the stagnation bookkeeping took its outcome. */
   outcomeOrder?: number; outcomeRecorded?: boolean;
+  /** V18: bounded call-family hash (stagnationMode family_and_outcome only); never raw arguments. */
+  familyFingerprint?: string;
   /** V14: the call was once settled as `cleanup_unknown`, even if a late confirmation followed. */
   hadCleanupUnknown?: boolean;
   /** V14: an opt-in async `job.run`, whose RPC returns while the job may still run. */
@@ -358,7 +369,33 @@ interface SolverClosure { state: 'exploration' | 'closure'; reason?: string;
   /** V14: outcomes are judged in registration order, so concurrent calls give the same streak whatever order they settle in. Orders up to `evaluatedUpTo` are done; orders up to `resetFloor` no longer count. */
   nextOutcomeOrder: number; evaluatedUpTo: number; resetFloor: number; settledOutcomes: Map<number, SettledOutcome> }
 /** `break`: the call's outcome is unknown, so it neither extends a streak nor blocks the ones behind it. */
-type SettledOutcome = { kind: 'fingerprint'; tool: string; fingerprint: string } | { kind: 'break' };
+type SettledOutcome = { kind: 'fingerprint'; tool: string; fingerprint: string; family?: string } | { kind: 'break' };
+/** V18 WP-P1: version of the call-family summary below; part of the hashed input, so a new rule never matches an old fingerprint. */
+export const FAMILY_FINGERPRINT_VERSION = 1;
+const familySegment = (seg: string) => /^\d+$/.test(seg) ? ':n' : /^[0-9a-f-]{8,}$/i.test(seg) ? ':h' : seg.length > 32 ? ':s' : seg;
+const familyNames = (names: readonly string[]) => [...new Set(names.map(n => n.toLowerCase().slice(0, 32)))].sort().slice(0, 16);
+/**
+ * V18 WP-P1 (MF-14): the host's bounded canonical summary of an http.request/job.run call family, from listed fields only (method, origin, path
+ * shape, query/header names, body kind; executable basename, argv count, flag names), hashed. Values, bodies and raw arguments never enter it.
+ */
+export function familyFingerprint(tool: string, args: Record<string, unknown>): string {
+  let summary: Record<string, unknown>;
+  if (tool === 'http.request') {
+    let origin = null, path: string[] = [], query: string[] = [];
+    try {
+      const url = new URL(String(args.url));
+      origin = url.origin; path = url.pathname.split('/').filter(Boolean).slice(0, 8).map(familySegment); query = familyNames([...url.searchParams.keys()]);
+    } catch { /* an unparsable URL keeps a null origin */ }
+    const headers = args.headers && typeof args.headers === 'object' && !Array.isArray(args.headers) ? Object.keys(args.headers) : [];
+    summary = { method: typeof args.method === 'string' ? args.method.toUpperCase().slice(0, 16) : 'GET', origin, path, query, headers: familyNames(headers),
+      body: typeof args.body === 'string' ? 'text' : typeof args.body_base64 === 'string' ? 'base64' : typeof args.body_path === 'string' ? 'path' : 'none' };
+  } else {
+    const argv = Array.isArray(args.argv) ? args.argv.filter((a): a is string => typeof a === 'string') : [];
+    summary = { executable: argv[0] !== undefined ? basename(argv[0]).slice(0, 64) : null, argc: Math.min(argv.length, 16),
+      flags: familyNames(argv.slice(1).filter(a => a.startsWith('-')).map(a => a.split('=', 1)[0]!)), preparation: args.preparation !== undefined };
+  }
+  return fingerprintJson({ v: FAMILY_FINGERPRINT_VERSION, tool, ...summary }).slice(0, 16);
+}
 /** r32: instantaneous per-challenge time-reserve fact (see challengeTimeReserve). */
 interface ChallengeTimeReserve {
   active: boolean; mode: 'full' | 'no_candidate'; effectiveReserveMs: number; fullReserveMs: number; noCandidateReserveMs?: number;
@@ -372,10 +409,12 @@ const STATIC_ANALYST_CAP_DENIAL = 'static-analyst: model-call budget exhausted';
 const RECON_EXHAUSTED_DENIAL = 'recon closure: model-call budget exhausted';
 const RECON_CLOSURE_DENIAL = 'recon closure: exploration disabled — publish needed materials and hand off';
 const ASYNC_JOBS_DENIAL = 'async jobs disabled';
+/** V18 WP-P1: refusal of a job.run beyond the exploration share (Verifier reserve) or the per-execution job limit. */
+const JOB_EXPLORATION_LIMIT = 'job exploration limit';
 const isAsyncJob = (name: string, args: Record<string, unknown>): boolean => name === 'job.run' && args.wait_ms !== undefined && args.completion !== 'terminal';
 /** V14: exact fixed codes only; a code not listed (including refusals with a composed text) is `other`. */
 const DENIAL_CATEGORY_BY_CODE: ReadonlyMap<string, DenialCategory> = new Map(Object.entries({
-  budget: ['budget', 'job limit; remainingJobs=0', 'http run total', 'http rate', 'http limit', 'http body pacing concurrency', STATIC_ANALYST_CAP_DENIAL,
+  budget: ['budget', 'job limit; remainingJobs=0', JOB_EXPLORATION_LIMIT, 'http run total', 'http rate', 'http limit', 'http body pacing concurrency', STATIC_ANALYST_CAP_DENIAL,
     'callback session active limit', 'callback challenge active limit', 'callback run active limit', 'callback session total limit', 'callback challenge total limit', 'callback run total limit'],
   closure: [SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL],
   dispatch: ['dispatch'],
@@ -385,7 +424,7 @@ const DENIAL_CATEGORY_BY_CODE: ReadonlyMap<string, DenialCategory> = new Map(Obj
   transport: ['connection reset', 'connection refused', 'tls verification failed', 'rpc abandoned', 'timeout', 'cancelled'],
   validation: ['native arguments', 'call id', 'tool timeout', 'job completion', 'job arguments', 'artifact arguments', 'prepare arguments', 'cursor', 'argv', 'malformed request', 'context placement'],
   state: ['run stopped', 'stale parent', 'duplicate tool call', 'verification execution', 'verification version', 'verification role', 'verification job', 'verification evidence',
-    'preparation', 'artifact execution', 'package execution', 'static-analyst execution', 'fixed candidate changed', 'job not settled', 'callback tcp port in use', 'deadline']
+    'preparation', 'artifact execution', 'package execution', 'static-analyst execution', 'job execution', 'fixed candidate changed', 'job not settled', 'callback tcp port in use', 'deadline']
 } satisfies Partial<Record<DenialCategory, string[]>>).flatMap(([category, codes]) => codes.map(code => [code, category as DenialCategory] as const)));
 interface Execution { mode: 'sync' | 'background'; source: ChildSource; resultFacts: ChildResult | null; recon?: ReconTurns; reconStop?: ReconStop;
   /** V4 §2.5: local stop of this child after an isolated model reliability failure; handed back like a recon stop. */
@@ -557,7 +596,7 @@ export function fitVerificationTarget(input: VerificationTarget): VerificationTa
 /** V8 §2.3.1: UTF-8 bytes of `JSON.stringify(entries)`, separate from the 12,000-character Critic workbook budget. */
 export const CRITIC_HISTORY_MAX_BYTES = 1_536;
 const CRITIC_HISTORY_SUMMARY_CHARS = 160, CRITIC_HISTORY_CHECK_CHARS = 120, CRITIC_HISTORY_CHECKS_MAX = 3;
-export interface CriticHistoryProjectionEntry { seq: number; challenge?: string; stage: string; route: string; summary: string; reviewed_ids?: number[]; required_checks?: string[] }
+export interface CriticHistoryProjectionEntry { seq: number; challenge?: string; stage: string; route: string; summary: string; reviewed_ids?: number[]; required_checks?: string[]; review_mode?: 'triage' | 'stop_review' }
 /**
  * Newest CRITIC_HISTORY_MAX Critic notes per challenge applying to the given challenges (notes naming none share one bucket), in seq order.
  * `clean` runs again at presentation, before any clipping, so a secret registered after the note is masked as a whole.
@@ -575,7 +614,8 @@ export function buildCriticHistory(audit: readonly AuditRecord[], challenges: re
     bucket.push({ seq: a.seq, ...(challenge !== undefined ? { challenge: clipChars(clean(challenge), PROGRESS_NOTE_CHALLENGE_MAX) } : {}),
       stage: clean(String(d.stage ?? '')), route: clean(String(d.route ?? '')), summary: clipChars(clean(String(d.summary ?? '')), CRITIC_HISTORY_SUMMARY_CHARS),
       ...(reviewed.length ? { reviewed_ids: reviewed } : {}),
-      ...(checks.length ? { required_checks: checks.map(c => clipChars(clean(c), CRITIC_HISTORY_CHECK_CHARS)) } : {}) });
+      ...(checks.length ? { required_checks: checks.map(c => clipChars(clean(c), CRITIC_HISTORY_CHECK_CHARS)) } : {}),
+      ...(d.review_mode === 'triage' || d.review_mode === 'stop_review' ? { review_mode: d.review_mode } : {}) });
     if (bucket.length > CRITIC_HISTORY_MAX) bucket.shift();
     buckets.set(challenge, bucket);
   }
@@ -634,6 +674,79 @@ export function sanitizeCriticArtifactText(text: string, store: Pick<ExperienceS
     .replace(CREDENTIAL_BARE, '$1<redacted>');
 }
 
+/** V18 WP-P1 (MF-08): run/challenge resources and the roles able to use them. Host-computed counts and closed enums; workspace roots by logical name only. */
+export interface ChallengeChannelSnapshot {
+  challenge: string;
+  http: { applicable: boolean; remainingHops: number; targetUnreachable: boolean; batch: boolean; bodyPacing: boolean };
+  jobs: { remaining: number | 'unavailable'; explorationRemaining?: number; reserve?: number };
+  callback: { status: 'unconfigured' | 'prohibited' | 'available'; challengeActiveRemaining?: number; challengeTotalRemaining?: number; runActiveRemaining?: number; runTotalRemaining?: number };
+  workspace: { roots: string[] };
+  roles: Role[];
+  /** Hint only, never the sole reason to stop: some observation channel (http, job or callback) still has capacity. */
+  anyActiveObservationChannel: boolean;
+}
+/** V18 WP-P1 (MF-08): what the current session may use: its role's tool families, its callback slots and its execution's job allowance. */
+export interface BindingChannelSnapshot {
+  role: Role;
+  tools: { http: boolean; jobs: boolean; callback: boolean; workspace: boolean };
+  callbackSession?: { active: number; activeRemaining: number; totalRemaining: number };
+  roleJobsRemaining?: number;
+}
+
+const channelsHeader = (c: ChallengeChannelSnapshot | undefined): { channels?: Record<string, unknown> } => c ? { channels: compactChannels(c) } : {};
+/** V18 WP-P1: the fixed stop-readiness blocker codes (also read by tests/manual/post-fix-verify.py). */
+export const STOP_BLOCKERS = ['unreviewed_refutations', 'post_critic_entries', 'post_critic_closed_questions', 'no_critic_review', 'critic_redirect_unexecuted',
+  'open_hypotheses', 'open_questions', 'proposed_candidates', 'latest_critic_zero_note'] as const;
+export type StopBlocker = typeof STOP_BLOCKERS[number];
+/** Visible ids at most (overflow beyond it is counted, never hidden from the counts); closed questions at most 8 of them. */
+export const STOP_READINESS_IDS_MAX = 16, STOP_READINESS_CLOSED_QUESTIONS_MAX = 8;
+export interface StopReadiness {
+  challenge: string;
+  status: 'ready' | 'blocked' | 'exempt';
+  exempt?: 'solved' | 'target_unreachable' | 'time_reserve';
+  /** Full counts per code, computed before any trimming. */
+  blockers: Record<StopBlocker, number>;
+  /** Visible workbook ids per code, trimmed after the full sets were computed. */
+  ids: Partial<Record<StopBlocker, number[]>>;
+  overflow: boolean;
+  remainingMs: number;
+  activeChannels: boolean;
+}
+/** V18 WP-P2: host phase of a challenge, from mechanical facts only (see ControlService.challengePhase). */
+export const CHALLENGE_PHASES = ['explore', 'integrate', 'verify_ready'] as const;
+export type ChallengePhase = typeof CHALLENGE_PHASES[number];
+/**
+ * V18 WP-P2: non-authoritative candidate readiness of one immutable package version, recomputed from host records: `verified` (a trusted
+ * verification result of this run/challenge/version that still reads verified), `submissionEligible` (the existing completion rules would
+ * admit a request now) and `unknownPending` (an earlier external result is still unknown). A failed lookup is `unavailable`, never an error.
+ */
+export type CandidateReadiness = { version: string; status: 'available'; verified: boolean; submissionEligible: boolean; unknownPending: boolean } | { version: string; status: 'unavailable' };
+/** V18 WP-P4/P5b: UTF-8 bytes of the whole `host_facts` block of the Coordinator/Critic context. */
+export const HOST_FACTS_MAX_BYTES = 1_024;
+/** V18: the Static Analyst's next admitted model call is its last (best effort: only a new context.prepare carries it). */
+const STATIC_ANALYST_LAST_CALL = 'the next admitted model call is the last one allowed: return your findings in it';
+const STOP_GATE_REASONS = ['ready', 'disabled', 'exhausted', 'root_incomplete', 'run_stopping', 'deadline', 'budget', 'model_calls', 'critic_unavailable', 'min_critic_time',
+  'dispatch_reserve', 'outstanding_work', 'same_assistant', 'unchanged', 'all_exempt'] as const;
+export type StopGateReason = typeof STOP_GATE_REASONS[number];
+const STOP_GATE_PREFIX = '[CTF host stop gate]';
+
+/** V18 WP-P1: the bounded, mostly enum view of a channel snapshot used in model-visible headers and Solver state (counts only where already shown). */
+export function compactChannels(c: ChallengeChannelSnapshot, b?: BindingChannelSnapshot): Record<string, unknown> {
+  const callbackRoom = (c.callback.challengeActiveRemaining ?? 0) > 0 && (c.callback.challengeTotalRemaining ?? 0) > 0 && (c.callback.runActiveRemaining ?? 0) > 0 && (c.callback.runTotalRemaining ?? 0) > 0;
+  return { http: !c.http.applicable ? 'not_applicable' : c.http.targetUnreachable ? 'unreachable' : c.http.remainingHops > 0 ? 'available' : 'exhausted',
+    jobs: c.jobs.remaining, ...(c.jobs.explorationRemaining !== undefined ? { exploration_jobs: c.jobs.explorationRemaining } : {}),
+    callback: c.callback.status !== 'available' ? c.callback.status : callbackRoom ? 'available' : 'exhausted', any_active: c.anyActiveObservationChannel,
+    ...(b?.roleJobsRemaining !== undefined ? { role_jobs: b.roleJobsRemaining } : {}),
+    ...(b?.callbackSession ? { callback_session_remaining: Math.min(b.callbackSession.activeRemaining, b.callbackSession.totalRemaining) } : {}) };
+}
+
+/** V18 WP-P1: `finish=length` steps and an empty known child result, only when non-zero; an unknown result says nothing. */
+function childTruncationFacts(f: ChildResult | null | undefined): { childLengthTruncations?: number; emptyChildResult?: boolean } {
+  if (!f || f.completeness === 'unknown') return {};
+  const truncations = f.lengthSteps ?? (f.finish === 'length' ? 1 : 0);
+  return { ...(truncations > 0 ? { childLengthTruncations: truncations } : {}), ...(f.textChars === 0 ? { emptyChildResult: true } : {}) };
+}
+
 export class ControlService {
   readonly bindings = new Map<string, Binding>();
   readonly audit: AuditRecord[] = [];
@@ -641,6 +754,8 @@ export class ControlService {
   rootId?: string;
   admitted = 0;
   private admittedJobs = 0;
+  /** V18: job.run admissions per domain-solver execution ref (solverTurnMaxJobs). */
+  private readonly executionJobs = new Map<string, number>();
   /** V3 §2.1.2: per-request reliability facts (evidence/model-calls.json, run.json modelReliability). */
   readonly modelReliability: ModelReliabilityTracker;
   /** This ControlService owns one run. Challenge keys survive all recon executions/sessions in that run. */
@@ -660,6 +775,17 @@ export class ControlService {
   private readonly childStops = new Map<string, Promise<TaskStopResult>>();
   /** V4 §2.5: one isolation per child session; repeated requests return the same promise and never count or audit twice. */
   private readonly isolatedChildStops = new Map<string, Promise<TaskStopResult | undefined>>();
+  /** V18 WP-P5: admission output cap and host projection bytes per admitNo, for `model.call` and the final `model.usage` facts. */
+  private readonly admissionCaps = new Map<number, number>();
+  private readonly admissionProjectionBytes = new Map<number, number>();
+  /** V18 WP-P1: stop readiness/gate state. Gate continuations are run-wide and counted apart from root truncation continuations. */
+  private stopReadinessRecorded = false;
+  private skipReviewWithActiveChannels = false;
+  private stopGateSent = 0;
+  private stopGateAssistant: string | null = null;
+  private stopGateSignature?: string;
+  /** V18 WP-P1: admitNo values whose final `model.usage` fact was written (once each). */
+  private readonly usageRecorded = new Set<number>();
   private readonly isolationNoticeAckMs: number;
   private readonly isolationWakeTimeoutMs: number;
   private readonly dispatched = new Map<string, { parent: string; role: Role; background: boolean }>();
@@ -720,7 +846,8 @@ export class ControlService {
    */
   private readonly outputSources = new Map<string, {source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; cleanlySettled: boolean; seq: number; terminalResult?: string}>();
   /** Display-only numbers at a hand-back boundary, all from existing host records; carries no advice. */
-  private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean } {
+  private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean;
+    childLengthTruncations?: number; emptyChildResult?: boolean } {
     const now = Date.now(), dispatches: Record<string, number> = {};
     for (const x of this.executions.values()) if (x.run === e.run && x.challengeId === e.challengeId) dispatches[x.role] = (dispatches[x.role] ?? 0) + 1;
     let closuresSinceReview = 0;
@@ -751,7 +878,9 @@ export class ControlService {
       ...(closuresSinceReview > 0 ? { closuresSinceReview } : {}),
       ...(unreviewedRefutations > 0 ? { unreviewedRefutations } : {}),
       // V5 §2.2.1: omitted unless the Closure-to-Critic review condition holds.
-      ...(criticReviewRecommended ? { criticReviewRecommended: true } : {}) };
+      ...(criticReviewRecommended ? { criticReviewRecommended: true } : {}),
+      // V18: child truncation facts, omitted when zero so existing shapes are unchanged.
+      ...childTruncationFacts(e.resultFacts) };
   }
   /** V14.1: audit seq of the dispatch that created this execution; 0 when no such record exists, so every note of its session counts. */
   private executionStartSeq(ref: string): number {
@@ -877,6 +1006,8 @@ export class ControlService {
     if (concurrencyError) throw new Error(`invalid ${concurrencyError}`);
     const reliabilityError = modelReliabilityBudgetError(options.budget as unknown as Record<string, unknown>);
     if (reliabilityError) throw new Error(`invalid ${reliabilityError}`);
+    const hardeningError = hardeningBudgetError(options.budget as unknown as Record<string, unknown>);
+    if (hardeningError) throw new Error(`invalid ${hardeningError}`);
     this.modelReliability = new ModelReliabilityTracker(effectiveModelReliability(options.budget), {
       onSettled: r => this.record(r.sessionID, 'model.settled', true, undefined, { admitNo: r.admitNo, outcome: r.outcome, timeoutSource: r.timeoutSource,
         providerErrorClass: r.providerErrorClass, httpStatusCode: r.httpStatusCode, retryAttempts: r.retryAttempts, durationMs: r.durationMs, cancelled: r.cancelled,
@@ -1122,6 +1253,23 @@ export class ControlService {
     if (this.bindings.has(sessionID)) this.modelReliability.observeMessages(sessionID, messages, now);
   }
   modelCallSnapshot() { return this.modelReliability.snapshot(); }
+  /**
+   * V18 WP-P1: one `model.usage` fact per admitNo from the final snapshot. Called after the final message observation and the RPC shutdown and
+   * before `progress.finalize()`; a repeated call writes nothing new. A reported 0 stays 0; a usage the tracker could not bind stays unavailable.
+   */
+  recordModelUsage(): number {
+    let written = 0;
+    for (const r of this.modelReliability.snapshot()) {
+      if (this.usageRecorded.has(r.admitNo)) continue;
+      this.usageRecorded.add(r.admitNo);
+      const reported = r.observedUsage.availability === 'reported';
+      this.record(r.sessionID, 'model.usage', true, undefined, { admitNo: r.admitNo, finish: modelUsageFinish(r.finish), availability: r.observedUsage.availability,
+        input: reported ? r.observedUsage.input : null, output: reported ? r.observedUsage.output : null, reasoning: reported ? r.observedUsage.reasoning : null,
+        maxOutputTokens: this.admissionCaps.get(r.admitNo) ?? null });
+      written++;
+    }
+    return written;
+  }
   modelReliabilitySummary(finalStatus: string, stopReason: string | null | undefined) { return this.modelReliability.summary(finalStatus, stopReason); }
 
   /** Removes every per-session tool container; call after all jobs have been stopped at the end of the run. */
@@ -1200,7 +1348,7 @@ export class ControlService {
     return { adapter, target };
   }
   resourceSnapshot() {
-    return [...this.resources.values()].map(({ controller: _c, timer: _t, done: _d, detachRpc: _detach, outcomeOrder: _order, outcomeRecorded: _recorded, hadCleanupUnknown: _unknown, background: _background, ...record }) => record);
+    return [...this.resources.values()].map(({ controller: _c, timer: _t, done: _d, detachRpc: _detach, outcomeOrder: _order, outcomeRecorded: _recorded, familyFingerprint: _family, hadCleanupUnknown: _unknown, background: _background, ...record }) => record);
   }
   private serial<T>(fn: () => T): Promise<T> {
     const result = this.tail.then(fn); this.tail = result.catch(() => undefined); return result;
@@ -1297,6 +1445,8 @@ export class ControlService {
             const pendingCutoff=this.skillPendingSeq;
             const {details:deliveries,keys:deliveryKeys}=this.contextDeliveries(sessionID,body.contextDeliveries);
             const admitted=this.admit(binding!,body);
+            // V18 WP-P5: bytes of the host projections presented with this request only; never the provider request size.
+            this.admissionProjectionBytes.set(admitted.admitNo,deliveries.reduce((sum,d)=>sum+(typeof d.bytes==='number'?d.bytes:0),0));
             this.modelReliability.start({admitNo:admitted.admitNo,sessionID,role:binding!.role,provider:body.provider,model:body.model,userMessageID:body.messageID},Date.now());
             this.commitPendingSkillRefs(sessionID,deliveryKeys,pendingCutoff);
             if(deliveries.length)this.presentedSessions.add(sessionID);
@@ -1311,6 +1461,7 @@ export class ControlService {
       await this.recordProcess(binding, operation, body, 'completed', result);
       // Admission-time observation only (what chat.params reported), not upstream completion or billing; the plugin still gets `result` unchanged.
       this.record(sessionID, operation, true, undefined, operation === 'model.call' ? { ...(result as Record<string, unknown>),
+        hostProjectionBytes: this.admissionProjectionBytes.get((result as { admitNo: number }).admitNo) ?? 0,
         observedProvider: typeof body.provider === 'string' && body.provider ? body.provider : null,
         observedModel: typeof body.model === 'string' && body.model ? body.model : null } : { tool: body.tool, callID: body.callID, result: 'returned' });
       return result;
@@ -1318,7 +1469,8 @@ export class ControlService {
       if (operation === 'context.prepare') this.projectionFailures.add(sessionID);
       if (operation === 'model.call') this.clearAttemptedPendingSkillRefs(sessionID, body.contextDeliveries);
       try { await this.recordProcess(this.bindings.get(sessionID), operation, body, 'error', {error:String(error)}); } catch { /* preserve original failure; no side effect has been newly admitted */ }
-      const denied = error instanceof ControlDenied ? error : new ControlDenied(error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused ? error.code : 'control error', String(error));
+      const denied = error instanceof ControlDenied ? error : new ControlDenied(error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused ? error.code : 'control error', String(error),
+        error instanceof WorkspaceRefused ? error.hint : undefined);
       this.record(sessionID, operation, false, denied.auditMessage, { tool: body.tool, callID: body.callID, error: denied.detail,
         ...(operation === 'tool.before' || operation === 'tool.execute' ? { denialCategory: denied.category } : {}) }); throw denied;
     }
@@ -1456,7 +1608,7 @@ export class ControlService {
       if(!a.allow)continue;
       const d=(a.detail&&typeof a.detail==='object'?a.detail:null) as Record<string,unknown>|null;
       if(a.op==='progress.note'&&a.role==='recovery-critic') {
-        const review:CriticReview={seq:a.seq,...(typeof d?.challenge==='string'?{challenge:d.challenge}:{}),...(Array.isArray(d?.reviewed_ids)?{reviewed_ids:(d!.reviewed_ids as unknown[]).filter((id):id is number=>typeof id==='number')}:{})};
+        const review:CriticReview=criticReviewOf(a.seq,d??{});
         if(criticReviewApplies(review,challenge)){reviews.push(review);lastCriticSeq=a.seq;}
       }
       if((a.op==='artifact.published'||a.op==='package.published'||a.op==='recon.snapshot')&&d&&typeof d.ref==='string') {
@@ -1472,7 +1624,13 @@ export class ControlService {
       .slice(-16)
       .map(e=>e.id)
       .sort((a,b)=>a-b);
-    return {provenance:{refKinds:this.challengeRefKinds(run,challenge),refSeq,entrySeq,lastCriticSeq},unreviewedRefutations};
+    // V18: publication and Recovery Critic read eligibility of a ref (published refs; cleanly settled http/job output only with the settled-read opt-in).
+    const evidenceAccess=(ref:string)=>{
+      const published=this.publicationSnapshot().some(p=>p.ref===ref&&p.source.run===run&&p.source.challenge===challenge);
+      const out=published?undefined:this.outputSources.get(ref);
+      return {published,readable:published||(this.options.budget.allowCriticSettledOutputRead===true&&!!out&&out.cleanlySettled&&out.source.run===run&&out.source.challenge===challenge&&(out.source.kind==='http'||out.source.kind==='job'))};
+    };
+    return {provenance:{refKinds:this.challengeRefKinds(run,challenge),refSeq,entrySeq,lastCriticSeq,evidenceAccess},unreviewedRefutations};
   }
   /**
    * Role-review design §3.6 (r21) / §3.7 (r24) / audit-fixes §2.2.4: a domain-solver assign is a decision point. When the challenge has active
@@ -1587,7 +1745,8 @@ export class ControlService {
           if(openQuestions.length)warnings.push(`${ch}: open questions [${openQuestions.join(',')}] — answer or drop them first, or set skip_review_reason`);
           const lastCritic=provenance.lastCriticSeq;
           if(lastCritic!=null) {
-            const postCritic=activeEntries(rows).filter(e=>(e.slot==='facts'||e.slot==='hypotheses')&&(e.role==='domain-solver'||e.role==='recon')&&(provenance.entrySeq.get(e.id)??0)>lastCritic).map(e=>e.id);
+            // V18 (MF-09): per-entry coverage, the same rule as stop readiness; a later note that does not cover an entry never hides it.
+            const postCritic=this.postCriticPendingEntries(run,ch,rows).filter(e=>(e.slot==='facts'||e.slot==='hypotheses')&&(e.role==='domain-solver'||e.role==='recon')).map(e=>e.id).sort((a,b)=>a-b);
             // V12-3: while enough time is left, say so; a Critic review costs no job.
             const tr=postCritic.length?this.challengeTimeReserve(ch,now):undefined;
             const fits=tr&&tr.remainingBeforeReserveMin>=CRITIC_REREVIEW_MIN_MINUTES?` (remaining_before_reserve_min=${tr.remainingBeforeReserveMin} — enough time for a 0-job recovery-critic re-review)`:'';
@@ -1597,6 +1756,9 @@ export class ControlService {
             const unreviewedWork=activeEntries(rows).filter(e=>(e.slot==='facts'||e.slot==='hypotheses')&&(e.role==='domain-solver'||e.role==='recon')).map(e=>e.id);
             if(unreviewedWork.length)warnings.push(`${ch}: no applicable recovery-critic note yet for workbook entries [${unreviewedWork.join(',')}] — dispatch recovery-critic before stopping, or set skip_review_reason`);
           }
+          // V18 (MF-09): questions answered or dropped after the latest applicable Critic note and not covered by a later one (reviewed_ids clears them).
+          const closures=this.postCriticPendingEntries(run,ch,rows).filter(e=>e.slot==='questions'&&(e.status==='answered'||e.status==='dropped')).map(e=>e.id).sort((a,b)=>a-b);
+          if(closures.length)warnings.push(`${ch}: post_critic_question_closures [${closures.slice(0,STOP_READINESS_CLOSED_QUESTIONS_MAX).join(',')}${closures.length>STOP_READINESS_CLOSED_QUESTIONS_MAX?',…':''}] — questions closed after the latest Critic review; dispatch recovery-critic to confirm them, or set skip_review_reason`);
           // r32: the latest Critic note attributed to this challenge recommended redirect with required_checks and no domain-solver dispatch was
           // registered for it afterwards. A Coordinator redirect note or a resumed session is not a new registration.
           let latestCritic:{seq:number;detail:Record<string,unknown>}|undefined;
@@ -1650,13 +1812,19 @@ export class ControlService {
     const evidence_kinds=rawRefs.length?summarizeEvidenceKinds(rawRefs,refKinds):undefined;
     const tested_non_exec=entry.premises?countTestedNonExecPremises(entry.premises,refKinds):undefined;
     const has_test=entry.slot==='hypotheses'&&typeof a.test==='string'&&a.test.trim()?true:undefined;
+    const has_prediction=entry.slot==='hypotheses'&&typeof a.prediction==='string'&&a.prediction.trim()?true:undefined;
+    const has_filter=typeof a.filter==='string'&&a.filter.trim()?true:undefined;
+    // V18 WP-P1: provenance tier of facts and supported hypotheses, from host ref kinds only.
+    const tiered=entry.slot==='facts'||(entry.slot==='hypotheses'&&entry.status==='supported');
+    const provenance_tier=tiered?provenanceTier(rawRefs,refKinds):undefined;
     const cleaned=redactProgressText(String(store.clean(String(a.text??''))),this.options.redactions),chars=Array.from(cleaned);
     const text=chars.length>COORDINATOR_LINE?chars.slice(0,COORDINATOR_LINE-1).join('')+'…':cleaned;
     const binding=this.bindings.get(sessionID),execution=binding?this.turnExecution(binding)?.ref??null:null;
     this.record(sessionID,'workbook.entry',true,undefined,{challenge,slot:entry.slot,id:Number(note.id),sequence:Number(note.sequence),
       ...(entry.status===undefined?{}:{status:entry.status}),...(typeof a.supersedes==='number'?{supersedes:a.supersedes}:{}),
       ...(entry.premises?{premises_tested:entry.premises.filter(p=>p.status==='tested').length,premises_assumed:entry.premises.filter(p=>p.status==='assumed').length,tested_non_exec}:{}),
-      ...(evidence_kinds?{evidence_kinds}:{}),...(has_test?{has_test}:{}),text,execution});
+      ...(evidence_kinds?{evidence_kinds}:{}),...(has_test?{has_test}:{}),...(has_prediction?{has_prediction}:{}),...(has_filter?{has_filter}:{}),text,execution,
+      scope_present:typeof a.scope==='string'&&a.scope.trim()!=='',evidence_ref_count:rawRefs.length,...(provenance_tier?{provenance_tier}:{})});
     if(execution)this.telemetry(execution).workbookEntries++;
     this.resetSolverStreak(sessionID);
     // Role-compression design §3.4: non-blocking; artifact.publish stays the only content-evidence contract.
@@ -1664,6 +1832,8 @@ export class ControlService {
     const refutation=entry.slot==='refuted'||(entry.slot==='hypotheses'&&entry.status==='refuted'),warnings:string[]=[];
     if(refutation&&(tested_non_exec??0)>0)warnings.push(FILE_LAUNDERING_WARNING);
     if(refutation&&(typeof a.scope!=='string'||!a.scope.trim()))warnings.push(MISSING_REFUTATION_SCOPE_WARNING);
+    if(entry.slot==='hypotheses'&&entry.status==='supported'&&provenance_tier!=='exec')warnings.push(SUPPORTED_NON_EXEC_WARNING);
+    if(entry.slot==='hypotheses'&&entry.status==='open'&&!has_test&&activeEntries(store.workbookRecords(run,challenge)).some(e=>e.slot==='facts'))warnings.push(OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING);
     return {warnings};
   }
   private checkExperience(binding:Binding,name:string) {
@@ -1725,8 +1895,12 @@ export class ControlService {
       gaps:[...view.gaps,...(this.processFailures.has(challenge)?['process storage paused; history may be incomplete']:[])],
       // CAP-1: run-static callback capability for method roles; per-field hashing sends it once, not on every delta.
       ...(binding.role==='domain-solver'||binding.role==='recon'?{callback:this.callbacks.availability()}:{}),
+      // V18 WP-P1: compact channel facts of the bound challenge and this session (method roles only).
+      ...(binding.role==='domain-solver'||binding.role==='recon'?(()=>{const ch=this.channelCapabilities(binding);return ch.challenge?{channels:compactChannels(ch.challenge,ch.binding)}:{};})():{}),
       // V14.1: run-static; absent when off or for any other role, so the state and its version are otherwise unchanged.
       ...(binding.role==='domain-solver'&&this.options.budget.allowAsyncJobs===true?{async_jobs:{enabled:true,max_wait_ms:MAX_WAIT_MS}}:{}),
+      // V18 WP-P2: host phase of the bound challenge (Domain Solver only); a closed enum, sent again only when it changes.
+      ...(binding.role==='domain-solver'?{phase:this.challengePhase(challenge)}:{}),
     };
   }
   /** Delta state: only changed fields; publications as upserted items (by ref) plus removed refs, so merging rebuilds the full list. */
@@ -1764,7 +1938,7 @@ export class ControlService {
    * Coordinator projection: only the restricted workbook view of active challenges (no index, steps, state or experience).
    * Any change sends the whole view; text is cleaned again at presentation so later-added secrets are covered.
    */
-  private readonly coordinatorBases=new Map<string,Map<string,{base:WorkbookBase;intakeHash?:string;webHash?:string;criticHistoryHash?:string}>>();
+  private readonly coordinatorBases=new Map<string,Map<string,{base:WorkbookBase;intakeHash?:string;webHash?:string;criticHistoryHash?:string;hostFactsHash?:string}>>();
   /** V12-1: the opt-in and its explicit (not defaulted) local-docker deployment. */
   private httpBodyPacingEnabled(): boolean { return this.options.budget.allowHttpBodyPacing === true && this.explicitDeploymentMode === 'local-docker'; }
   /** V12-3: container paths of the read-only prefetched mounts, sanitized and bounded; host source paths are never read here. */
@@ -2190,7 +2364,9 @@ export class ControlService {
           ...(unreviewedRefutations.length?{unreviewed_refutations:unreviewedRefutations}:{}),
           ...(unreachable?{target_unreachable:{origin:unreachable.origin,first_seen_at:new Date(unreachable.firstSeenAt).toISOString(),count:unreachable.count,confirmed_at:new Date(unreachable.confirmedAt).toISOString()}}:{}),
           ...(tr?{time_reserve:{active:tr.active,mode:tr.mode,effective_reserve_ms:tr.effectiveReserveMs,full_reserve_ms:tr.fullReserveMs,
-            ...(tr.noCandidateReserveMs!==undefined?{no_candidate_reserve_ms:tr.noCandidateReserveMs}:{}),remaining_before_reserve_min:tr.remainingBeforeReserveMin}}:{})},
+            ...(tr.noCandidateReserveMs!==undefined?{no_candidate_reserve_ms:tr.noCandidateReserveMs}:{}),remaining_before_reserve_min:tr.remainingBeforeReserveMin}}:{}),
+          // V18 WP-P1: per-challenge channel facts for the run-scoped Coordinator/Critic header (compact; never paths, tokens or URLs).
+          ...channelsHeader(this.channelCapabilities(undefined,c.id).challenge)},
         provenance};
     }).filter(c=>c.active).map(({active:_a,...c})=>c);
     const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-now)/60000),clean,undefined,binding.role==='recovery-critic'?'recovery-critic':'coordinator');
@@ -2209,20 +2385,23 @@ export class ControlService {
     const criticHistory=binding.role==='recovery-critic'?buildCriticHistory(this.audit,challenges.map(c=>c.id),clean):undefined;
     const criticHistoryHash=criticHistory?digest(criticHistory):undefined;
     const intake=this.intakeProjection(binding,clean,offline,web),intakeHash=intake?digest(intake):undefined;
-    const current=coordinatorBase(workbook.view,digest),version=intakeHash||webHash||criticHistoryHash?digest({workbook:current.hash,...(intakeHash?{intake:intakeHash}:{}),...(webHash?{web:webHash}:{}),...(criticHistoryHash?{critic_history:criticHistoryHash}:{})}):current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
+    // V18 WP-P4/P5b: bounded host facts of the projected challenges, read after the last await (same moment as the version).
+    const hostFacts=this.hostFacts(challenges.map(c=>c.id),Date.now()),hostFactsHash=hostFacts?digest(hostFacts):undefined;
+    const current=coordinatorBase(workbook.view,digest),version=intakeHash||webHash||criticHistoryHash||hostFactsHash?digest({workbook:current.hash,...(intakeHash?{intake:intakeHash}:{}),...(webHash?{web:webHash}:{}),...(criticHistoryHash?{critic_history:criticHistoryHash}:{}),...(hostFactsHash?{host_facts:hostFactsHash}:{})}):current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
-    ControlService.remember(this.coordinatorBases,binding.sessionID,version,{base:current,...(intakeHash?{intakeHash}:{}),...(webHash?{webHash}:{}),...(criticHistoryHash?{criticHistoryHash}:{})},16);
+    ControlService.remember(this.coordinatorBases,binding.sessionID,version,{base:current,...(intakeHash?{intakeHash}:{}),...(webHash?{webHash}:{}),...(criticHistoryHash?{criticHistoryHash}:{}),...(hostFactsHash?{hostFactsHash}:{})},16);
     this.projectionFailures.delete(binding.sessionID);
     if(placement!=='compacting'&&visible===version)return {version,unchanged:true};
     // Append-only: against a visible base only the changed entries/headers (and a changed intake) are sent; first, compaction and unknown bases get the full view.
     const base=placement==='compacting'||!visible?undefined:this.coordinatorBases.get(binding.sessionID)?.get(visible);
-    const workbookChanged=!!base&&base.base.hash!==current.hash,intakeChanged=!!base&&base.intakeHash!==intakeHash,webChanged=!!base&&base.webHash!==webHash,criticHistoryChanged=!!base&&base.criticHistoryHash!==criticHistoryHash;
+    const workbookChanged=!!base&&base.base.hash!==current.hash,intakeChanged=!!base&&base.intakeHash!==intakeHash,webChanged=!!base&&base.webHash!==webHash,criticHistoryChanged=!!base&&base.criticHistoryHash!==criticHistoryHash,hostFactsChanged=!!base&&base.hostFactsHash!==hostFactsHash;
     const delta=workbookChanged?coordinatorDelta(workbook.view,current,base!.base):null;
-    // A Web block or Critic history that disappeared against a base that had one cannot be expressed as a delta: full projection.
-    const isDelta=!!base&&!(webChanged&&!criticWeb)&&!(criticHistoryChanged&&!criticHistory)&&(workbookChanged?!!delta:(intakeChanged||webChanged||criticHistoryChanged));
+    // A Web block, Critic history or host facts block that disappeared against a base that had one cannot be expressed as a delta: full projection.
+    const isDelta=!!base&&!(webChanged&&!criticWeb)&&!(criticHistoryChanged&&!criticHistory)&&!(hostFactsChanged&&!hostFacts)&&(workbookChanged?!!delta:(intakeChanged||webChanged||criticHistoryChanged||hostFactsChanged));
     const mode=isDelta?'delta':'full';
-    const text='[CTF investigation context]\n'+JSON.stringify(isDelta?{mode,version,base_version:visible,...(delta?{workbook:delta}:{}),...(intakeChanged&&intake?{intake}:{}),...(webChanged&&criticWeb?{web_knowledge_candidates:criticWeb}:{}),...(criticHistoryChanged&&criticHistory?{critic_history:criticHistory}:{})}
-      :{mode,version,workbook:workbook.view,...(methodIndex.length?{method_index:methodIndex}:{}),...(intake?{intake}:{}),...(criticWeb?{web_knowledge_candidates:criticWeb}:{}),...(criticHistory?{critic_history:criticHistory}:{})});
+    const text='[CTF investigation context]\n'+JSON.stringify(isDelta?{mode,version,base_version:visible,...(delta?{workbook:delta}:{}),...(intakeChanged&&intake?{intake}:{}),...(webChanged&&criticWeb?{web_knowledge_candidates:criticWeb}:{}),...(criticHistoryChanged&&criticHistory?{critic_history:criticHistory}:{}),...(hostFactsChanged&&hostFacts?{host_facts:hostFacts}:{})}
+      :{mode,version,workbook:workbook.view,...(methodIndex.length?{method_index:methodIndex}:{}),...(intake?{intake}:{}),...(criticWeb?{web_knowledge_candidates:criticWeb}:{}),...(criticHistory?{critic_history:criticHistory}:{}),...(hostFacts?{host_facts:hostFacts}:{})});
+    const hostFactsSent=!!hostFacts&&(!isDelta||hostFactsChanged);
     const intakeSent=!!intake&&(!isDelta||intakeChanged);
     const criticWebSent=!!criticWeb&&(!isDelta||webChanged);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:null,version,mode,...(isDelta?{base_version:visible}:{}),placement,
@@ -2232,6 +2411,7 @@ export class ControlService {
       ...(intakeSent&&web?{web_knowledge_candidates:summarizeWebCandidateAudit([...web.values()])}:{}),
       ...(criticWebSent?{web_knowledge_candidates:summarizeWebCandidateAudit(criticWeb!)}:{}),
       ...(criticHistory&&(!isDelta||criticHistoryChanged)?{critic_history_count:criticHistory.length}:{}),
+      ...(hostFactsSent?{host_facts:{challenges:(hostFacts!.challenges as unknown[]).length,bytes:Buffer.byteLength(JSON.stringify(hostFacts),'utf8'),...(hostFacts!.omitted?{omitted:hostFacts!.omitted}:{})}}:{}),
       workbook:{sent:isDelta?(delta?'entries':'none'):'full',challenges:challenges.map(c=>c.id),included_ids:workbook.included_ids,omitted_ids:workbook.view.coverage.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),failed_ids:workbook.view.coverage.failed_ids,truncated_ids:workbook.view.coverage.truncated_ids,collapsed:workbook.view.coverage.collapsed,chars:workbook.chars},
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8')};
     if(placement==='compacting')this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});
@@ -2365,27 +2545,32 @@ export class ControlService {
     const host=this.workbookHost(binding,challenge,publications);
     const workbook=store&&settings.workbook?workbookView(store.workbookRecords(run,challenge.id).map(r=>({...r,note_json:cleanWorkbookNote(r.note_json,clean)})),
       'static-analyst',{...host,goal:{...host.goal,materials:host.goal.materials.map(clean)}}):null;
+    // V18 (MF-15): when exactly one admitted call is left to this execution, the next one is the last; best effort (no new prepare, no reminder), never consumes a call.
+    const turn=this.turnExecution(binding),maxCalls=this.options.budget.staticAnalystMaxModelCalls??STATIC_ANALYST_DEFAULT_MAX_CALLS;
+    const closure=turn&&maxCalls-(turn.modelCalls??0)===1?{state:'last_allowed_call' as const,remaining_calls:1 as const,message:STATIC_ANALYST_LAST_CALL}:undefined;
+    const closureHash=closure?digest(closure):undefined;
     const fixed={...(methodIndex.length?{method_index:methodIndex}:{}),...(offline?{offline_knowledge_candidates:offline}:{})};
     const webField=web?{web_knowledge_candidates:web}:{},webHash=web?digest(web):undefined,fixedHash=digest(fixed);
-    const version=digest({role:binding.role,workbook:workbook?.view??null,publications,...fixed,...webField});
-    const base:StaticAnalystBase={fixed:fixedHash,workbook:workbook?workbookBase(workbook.view,digest):null,publications:new Map(publications.map(p=>[p.ref,digest(p)])),...(webHash?{webHash}:{})};
+    const version=digest({role:binding.role,workbook:workbook?.view??null,publications,...fixed,...webField,...(closure?{closure}:{})});
+    const base:StaticAnalystBase={fixed:fixedHash,workbook:workbook?workbookBase(workbook.view,digest):null,publications:new Map(publications.map(p=>[p.ref,digest(p)])),...(webHash?{webHash}:{}),...(closureHash?{closureHash}:{})};
     if(compacting)this.resetSkillReferences(binding.sessionID);
     ControlService.remember(this.staticAnalystBases,binding.sessionID,version,base,16);
     this.projectionFailures.delete(binding.sessionID);
     const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     if(!compacting&&visible===version&&!skillRefs)return {version,unchanged:true};
     const known=compacting||!visible?undefined:this.staticAnalystBases.get(binding.sessionID)?.get(visible);
-    // A changed fixed part, or a Web block that disappeared, cannot be expressed as a delta: full projection.
-    const prior=known&&known.fixed===fixedHash&&!!known.workbook===!!workbook&&(known.webHash===webHash||web)?known:undefined;
+    // A changed fixed part, or a Web block or last-call reminder that disappeared, cannot be expressed as a delta: full projection.
+    const prior=known&&known.fixed===fixedHash&&!!known.workbook===!!workbook&&(known.webHash===webHash||web)&&(known.closureHash===closureHash||closure)?known:undefined;
     const workbookPart=workbook&&prior?workbookDelta(workbook.view,base.workbook!,prior.workbook!):null;
     const changedPublications=prior?{upserted:publications.filter(p=>prior.publications.get(p.ref)!==base.publications.get(p.ref)),removed:[...prior.publications.keys()].filter(ref=>!base.publications.has(ref))}:undefined;
+    const closureChanged=!!prior&&prior.closureHash!==closureHash&&!!closure,publicationsChanged=!!changedPublications&&(changedPublications.upserted.length>0||changedPublications.removed.length>0);
     const payload=prior
-      ?{mode:'delta',version,base_version:visible,...(changedPublications!.upserted.length||changedPublications!.removed.length?{state:{publications:changedPublications}}:{}),
+      ?{mode:'delta',version,base_version:visible,...(publicationsChanged||closureChanged?{state:{...(publicationsChanged?{publications:changedPublications}:{}),...(closureChanged?{closure}:{})}}:{}),
         ...(workbookPart?{workbook:workbookPart}:{}),...(prior.webHash!==webHash?webField:{}),...(skillRefs?{skill_references:skillRefs.block}:{})}
-      :{mode:'full',version,state:{publications},...(workbook?{workbook:workbook.view}:{}),...fixed,...webField,...(skillRefs?{skill_references:skillRefs.block}:{})};
+      :{mode:'full',version,state:{publications,...(closure?{closure}:{})},...(workbook?{workbook:workbook.view}:{}),...fixed,...webField,...(skillRefs?{skill_references:skillRefs.block}:{})};
     const text='[CTF investigation context]\n'+JSON.stringify(payload),sendsWeb=!!web&&(!prior||prior.webHash!==webHash);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:challenge.id,version,
-      ...(prior?{base_version:visible}:{}),mode:payload.mode,placement,publication_count:publications.length,
+      ...(prior?{base_version:visible}:{}),mode:payload.mode,placement,publication_count:publications.length,...(closure&&(!prior||closureChanged)?{closure:closure.state}:{}),
       ...(methodIndex.length&&!prior?{method_index_count:methodIndex.length}:{}),...(offline&&!prior?{offline_knowledge_candidates:summarizeOfflineCandidateAudit(offline)}:{}),...(sendsWeb?{web_knowledge_candidates:summarizeWebCandidateAudit(web!)}:{}),
       ...(skillRefs?{skill_references:{count:skillRefs.count,bytes:skillRefs.bytes,targeted:skillRefs.targeted,files:skillRefs.delivered.map(d=>`${d.name}/${d.file}`),triggers:skillRefs.delivered.map(d=>d.trigger)}}:{}),
       ...(workbook?{workbook:{sent:prior?workbookPart?'entries':false:'full',included_ids:workbook.included_ids,omitted_ids:workbook.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),chars:workbook.chars}}:{}),
@@ -2903,7 +3088,11 @@ export class ControlService {
     const requestMessageIDs = new Set(Array.isArray(body.requestMessageIDs) ? body.requestMessageIDs.filter((id): id is string => typeof id === 'string') : []);
     for (const e of this.executions.values()) if (e.parent === binding.sessionID && e.delivery === 'queued' && requestMessageIDs.has(e.noticeMessageID!)) { e.delivery = 'consumed'; this.record(binding.sessionID, 'task.delivered', true, undefined, {ref: e.ref, messageID: e.noticeMessageID, admitNo: this.admitted}); }
     // The plugin requires two positive integers: admitNo counts from 1 and the budget check above leaves >= 1 whole token.
-    return { maxOutputTokens: Math.floor(maxObservableTokens - this.observed), admitNo: this.admitted, role: binding.role };
+    // V18 WP-P5: a configured role cap only tightens this admission cap, never raises it.
+    const tokenRoom = Math.floor(maxObservableTokens - this.observed), roleCap = this.options.budget.roleMaxOutputTokens?.[binding.role];
+    const maxOutputTokens = roleCap !== undefined ? Math.min(tokenRoom, roleCap) : tokenRoom;
+    this.admissionCaps.set(this.admitted, maxOutputTokens);
+    return { maxOutputTokens, admitNo: this.admitted, role: binding.role };
   }
 
   /**
@@ -3094,12 +3283,14 @@ export class ControlService {
     if (this.refreshSolverClosure(binding)?.state === 'closure') throw new ControlDenied(SOLVER_CLOSURE_DENIAL);
   }
   /** V14: gives a domain-solver http.request/job.run its place in the stagnation order, at registration and inside the state queue. */
-  private registerOutcomeOrder(resource: Resource): void {
+  private registerOutcomeOrder(resource: Resource, args: Record<string, unknown> = {}): void {
     if (this.options.budget.solverStagnationThreshold === undefined || (resource.tool !== 'http.request' && resource.tool !== 'job.run') || !resource.execution) return;
     const execution = this.executions.get(resource.execution);
     if (execution?.role !== 'domain-solver') return;
     resource.outcomeOrder = ++this.solverClosure(execution).nextOutcomeOrder;
     resource.outcomeRecorded = false;
+    // V18: the family is fixed at registration by the host, so a call's later outcome never changes which family it belongs to.
+    if (this.options.budget.stagnationMode === 'family_and_outcome') resource.familyFingerprint = familyFingerprint(resource.tool, args);
   }
   /**
    * Stagnation trigger (M5): consecutive identical (tool, outcomeFingerprint) results of http.request/job.run in one execution, judged in
@@ -3121,12 +3312,14 @@ export class ControlService {
     for (let next; (next = closure.settledOutcomes.get(closure.evaluatedUpTo + 1)) !== undefined;) {
       closure.settledOutcomes.delete(++closure.evaluatedUpTo);
       if (next.kind === 'break') { closure.streak = 0; closure.lastOutcomeKey = undefined; continue; }
-      const key = `${next.tool}:${next.fingerprint}`;
+      // V18: with family_and_outcome the streak key also carries the host call-family hash; otherwise the existing tool:outcome key.
+      const key = next.family !== undefined ? `${next.tool}:${next.family}:${next.fingerprint}` : `${next.tool}:${next.fingerprint}`;
       closure.streak = closure.lastOutcomeKey === key ? closure.streak + 1 : 1;
       closure.lastOutcomeKey = key;
       if (closure.streak < threshold) continue;
       this.enterSolverClosure(sessionID, execution, closure, 'stagnation',
-        { trigger: 'stagnation', streak: closure.streak, threshold, tool: next.tool, outcomeFingerprint: next.fingerprint });
+        { trigger: 'stagnation', streak: closure.streak, threshold, tool: next.tool, outcomeFingerprint: next.fingerprint,
+          ...(next.family !== undefined ? { stagnationMode: 'family_and_outcome', familyFingerprint: next.family } : {}) });
       closure.settledOutcomes.clear();
       return;
     }
@@ -3165,7 +3358,9 @@ export class ControlService {
     const managed = SOLVER_TOOLS.find(name => `ctf_${name.replaceAll('.', '_')}` === tool);
     if (managed) {
       this.checkSolver(binding, managed);
-      const jobs = managed === 'job.run' ? { remainingJobs: this.checkToolJobs() } : {};
+      // V18 WP-P1: the same pure path-shape rules execution applies first; never a filesystem judgement here.
+      if (managed.startsWith('workspace.')) validateWorkspaceArgsShape(managed, (body.args && typeof body.args === 'object' ? body.args : {}) as Record<string, unknown>);
+      const jobs = managed === 'job.run' ? { remainingJobs: this.checkToolJobs(binding) } : {};
       return { allowed: true, ...jobs, rpcTimeoutMs: this.waitLimit(binding, managed, (body.args ?? {}) as Record<string, unknown>) + 5000 };
     }
     const intake = INTAKE_BY_ID.get(tool);
@@ -3304,15 +3499,22 @@ export class ControlService {
       const maxJobs = this.options.budget.maxToolJobs, prefetchedMounts = this.prefetchedMountTargets();
       const jobBudget = maxJobs === undefined ? {} : { admittedJobs: this.admittedJobs, maxToolJobs: maxJobs, remainingJobs: Math.max(0, maxJobs - this.admittedJobs) };
       const reply = {...progressDigest(this.audit, { runId: this.options.runId ?? 'run', redactions: this.options.redactions, limit: typeof args.limit === 'number' ? args.limit : undefined,
-        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.callbackUsage(),...(timeReserve?{timeReserve}:{}),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
+        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.callbackUsage(),...(timeReserve?{timeReserve}:{}),channels:this.progressChannels(binding),phase:Object.fromEntries((this.options.challenges??[]).map(c=>[c.id,this.challengePhase(c.id)])),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
       // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
       // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
       const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
       // V5 §2.1.2: non-empty Web candidates per online challenge; the key is omitted when none.
       const webEligible = this.webGuidanceOn() && (this.options.challenges ?? []).some(c => c.target !== null);
-      if (!hints.length && !webEligible) return reply;
+      // V18 WP-P2: current candidate readiness of each challenge's newest package, recomputed outside the serialized section.
+      const packages = this.latestPackages();
+      if (!hints.length && !webEligible && !packages.length) return reply;
       return { execute: async () => {
         let out: Record<string, unknown> = reply;
+        if (packages.length) {
+          const readiness: Record<string, CandidateReadiness> = {};
+          for (const [id, version] of packages) readiness[id] = await this.candidateReadiness(id, version);
+          out = { ...out, readiness };
+        }
         const undeliveredSkillRefs: Record<string, string[]> = {};
         for (const [id, delivered] of hints) { const refs = (await this.undeliveredSkillRefs(delivered)).undelivered_skill_refs; if (refs?.length) undeliveredSkillRefs[id] = refs; }
         if (Object.keys(undeliveredSkillRefs).length) out = { ...out, undeliveredSkillRefs };
@@ -3326,11 +3528,21 @@ export class ControlService {
       let note: ReturnType<typeof validateProgressNote>;
       try { note = validateProgressNote(body.args); } catch (error) { throw new ControlDenied(error instanceof Error ? error.message : 'progress note'); }
       if (note.challenge !== undefined && this.options.challenges?.length && !this.options.challenges.some(c => c.id === note.challenge)) throw new ControlDenied('challenge outside run');
+      // V18 WP-P2/P4: role-bound fields, judged against the host binding (never the model's claim of its role).
+      if (note.stop_reason_code !== undefined && binding.role !== 'coordinator') throw new ControlDenied('progress stop_reason_code is only accepted from the Coordinator');
+      if (note.review_mode !== undefined && binding.role !== 'recovery-critic') throw new ControlDenied('progress review_mode is only accepted from the Recovery Critic');
+      if (note.unverified_risks) { const store = this.options.experienceStore; note = { ...note, unverified_risks: note.unverified_risks.map(r => redactProgressText(store ? String(store.clean(r)) : r, this.options.redactions)) }; }
       // Required checks are cleaned before they reach the audit, the digest or progress.md.
       if (note.required_checks) note = { ...note, required_checks: note.required_checks.map(c => redactProgressText(c, this.options.redactions)) };
       if (note.skip_review_reason !== undefined) note = { ...note, skip_review_reason: redactProgressText(note.skip_review_reason, this.options.redactions) };
       // Warnings are computed before the record so the audit keeps the same reminders the Coordinator receives.
-      const warnings = this.coordinatorNoteWarnings(binding, note).map(w => redactProgressText(w, this.options.redactions));
+      const warnings = [...this.coordinatorNoteWarnings(binding, note),
+        // R2-MF-03: with a review mode only listed ids count, so a stop review that lists none clears nothing.
+        ...(note.review_mode === 'stop_review' && note.reviewed_ids === undefined ? [STOP_REVIEW_WITHOUT_IDS_WARNING] : [])].map(w => redactProgressText(w, this.options.redactions));
+      // V18 WP-P1: whether a skipped review happened while an observation channel was still open, fixed at the time of the note.
+      if (binding.role === 'coordinator' && note.route === 'stop_and_report' && note.skip_review_reason !== undefined &&
+        (note.challenge !== undefined ? [note.challenge] : (this.options.challenges ?? []).map(c => c.id)).some(id => this.channelCapabilities(undefined, id).challenge?.anyActiveObservationChannel))
+        this.skipReviewWithActiveChannels = true;
       this.record(binding.sessionID, 'progress.note', true, undefined, warnings.length ? { ...note, warnings } : note);
       return { source: binding.role, ...note, ...(warnings.length ? { warnings } : {}) };
     }
@@ -3482,13 +3694,296 @@ export class ControlService {
     return Math.max(0, Math.min(wait, binding.expiresAt - Date.now()));
   }
 
-  private checkToolJobs(): number | 'unavailable' {
+  private checkToolJobs(binding?: Binding): number | 'unavailable' {
     const max = this.options.budget.maxToolJobs;
     if (max === undefined) return 'unavailable';
     const remainingJobs = Math.max(0, max - this.admittedJobs);
     // Keep the reason in the message: the existing RPC transports denial messages only.
     if (remainingJobs === 0) throw new ControlDenied('job limit; remainingJobs=0');
+    // V18 WP-P1: fixed reserve level for the Verifier; the same check at precheck and execute, never consumed or refunded here.
+    if (binding && binding.role !== 'verifier' && this.explorationJobsRemaining() === 0) throw new ControlDenied(JOB_EXPLORATION_LIMIT, 'verification reserve');
+    const turnCap = this.options.budget.solverTurnMaxJobs;
+    if (binding?.role === 'domain-solver' && turnCap !== undefined) {
+      const turn = this.turnExecution(binding);
+      if (!turn) throw new ControlDenied('job execution');
+      if ((this.executionJobs.get(turn.ref) ?? 0) >= turnCap) throw new ControlDenied(JOB_EXPLORATION_LIMIT, 'solver turn jobs');
+    }
     return remainingJobs;
+  }
+  /**
+   * V18 WP-P1 (MF-08): read-only channel facts. The challenge layer needs a challenge (a run-scoped Coordinator/Critic names one; a challenge
+   * binding defaults to its own); the binding layer needs a binding. Pure projection: nothing is reserved, consumed or audited.
+   */
+  channelCapabilities(binding?: Binding, challengeId?: string): { challenge?: ChallengeChannelSnapshot; binding?: BindingChannelSnapshot } {
+    const id = challengeId ?? binding?.challengeId;
+    const challenge = id !== undefined ? this.options.challenges?.find(c => c.id === id) : undefined;
+    const callbackStatus = this.callbacks.availability().status;
+    let challengeSnapshot: ChallengeChannelSnapshot | undefined;
+    if (challenge) {
+      const quota = this.callbacks.quotaSnapshot({ challengeId: challenge.id });
+      const remainingHops = Math.max(0, this.httpLimits.maxHopsPerRun - this.httpHopsAdmitted);
+      const targetUnreachable = !!this.reachability.fact(challenge.id), applicable = challenge.target !== null;
+      const max = this.options.budget.maxToolJobs, exploration = this.explorationJobsRemaining();
+      const jobsRemaining = max === undefined ? 'unavailable' as const : Math.max(0, max - this.admittedJobs);
+      const callbackRoom = callbackStatus === 'available' && (quota.challenge?.activeRemaining ?? 0) > 0 && (quota.challenge?.totalRemaining ?? 0) > 0 &&
+        (quota.run?.activeRemaining ?? 0) > 0 && (quota.run?.totalRemaining ?? 0) > 0;
+      challengeSnapshot = { challenge: challenge.id,
+        http: { applicable, remainingHops, targetUnreachable, batch: this.options.budget.allowHttpBatch === true, bodyPacing: this.httpBodyPacingEnabled() },
+        jobs: { remaining: jobsRemaining, ...(exploration !== undefined ? { explorationRemaining: exploration, reserve: this.options.budget.verificationJobReserve! } : {}) },
+        callback: { status: callbackStatus, ...(callbackStatus === 'available' ? { challengeActiveRemaining: quota.challenge!.activeRemaining, challengeTotalRemaining: quota.challenge!.totalRemaining,
+          runActiveRemaining: quota.run!.activeRemaining, runTotalRemaining: quota.run!.totalRemaining } : {}) },
+        workspace: { roots: ['materials', 'work', 'published', ...(callbackStatus === 'available' ? ['callbacks'] : [])] },
+        roles: CHALLENGE_ROLES.filter(role => !this.disabledRoles.has(role)),
+        anyActiveObservationChannel: (applicable && !targetUnreachable && remainingHops > 0) || (jobsRemaining === 'unavailable' || (exploration ?? jobsRemaining) > 0) || callbackRoom };
+    }
+    let bindingSnapshot: BindingChannelSnapshot | undefined;
+    if (binding) {
+      const challengeRole = CHALLENGE_ROLES.includes(binding.role) && binding.challengeId !== undefined;
+      const observing = challengeRole && (binding.role === 'recon' || binding.role === 'domain-solver');
+      const tools = { http: observing, jobs: challengeRole && binding.role !== 'static-analyst', callback: observing && callbackStatus === 'available', workspace: challengeRole };
+      const session = tools.callback ? this.callbacks.quotaSnapshot({ sessionID: binding.sessionID }).session : undefined;
+      const roleJobs = tools.jobs ? this.roleJobsRemaining(binding) : undefined;
+      bindingSnapshot = { role: binding.role, tools, ...(session ? { callbackSession: { active: session.active, activeRemaining: session.activeRemaining, totalRemaining: session.totalRemaining } } : {}),
+        ...(roleJobs !== undefined ? { roleJobsRemaining: roleJobs } : {}) };
+    }
+    return { ...(challengeSnapshot ? { challenge: challengeSnapshot } : {}), ...(bindingSnapshot ? { binding: bindingSnapshot } : {}) };
+  }
+  /** V18: applicable Critic reviews of a challenge, in audit order (admitted Recovery Critic progress.note records only). */
+  private criticReviewsFor(challenge: string): CriticReview[] {
+    const reviews: CriticReview[] = [];
+    for (const a of this.audit) {
+      if (!a.allow || a.op !== 'progress.note' || a.role !== 'recovery-critic') continue;
+      const review = criticReviewOf(a.seq, (a.detail && typeof a.detail === 'object' ? a.detail : {}) as Record<string, unknown>);
+      if (criticReviewApplies(review, challenge)) reviews.push(review);
+    }
+    return reviews;
+  }
+  /** V18: active terminal workbook entries written after an applicable Critic note and not covered by a later one (MF-09), with their audit seq. */
+  private postCriticPendingEntries(run: string, challenge: string, rows: any[]): Array<ReturnType<typeof activeEntries>[number] & { seq: number }> {
+    const reviews = this.criticReviewsFor(challenge), entrySeq = new Map<number, number>();
+    for (const a of this.audit) {
+      const d = (a.detail && typeof a.detail === 'object' ? a.detail : null) as Record<string, unknown> | null;
+      if (a.allow && a.op === 'workbook.entry' && d && d.challenge === challenge && typeof d.id === 'number') entrySeq.set(d.id, a.seq);
+    }
+    void run;
+    return activeEntries(rows).flatMap(e => {
+      const seq = entrySeq.get(e.id);
+      return seq !== undefined && isPostCriticPending({ id: e.id, challenge, seq }, reviews) ? [{ ...e, seq }] : [];
+    });
+  }
+  /**
+   * V18 WP-P1: read-only stop readiness of one challenge. Exempt when solved by a trusted result, the target is confirmed unreachable or the time
+   * reserve is active. Blocker sets are computed in full first; the visible ids are trimmed afterwards (16 in all, 8 closed questions).
+   */
+  stopReadiness(challengeId: string, now = Date.now()): StopReadiness {
+    const run = this.options.runId ?? 'run', store = this.options.experienceStore, workbook = !!store && this.contextSettings().workbook;
+    const ids: Record<StopBlocker, number[]> = Object.fromEntries(STOP_BLOCKERS.map(code => [code, []])) as unknown as Record<StopBlocker, number[]>;
+    const counts: Record<StopBlocker, number> = Object.fromEntries(STOP_BLOCKERS.map(code => [code, 0])) as Record<StopBlocker, number>;
+    const reviews = this.criticReviewsFor(challengeId);
+    if (workbook) {
+      const rows = store!.allRecords(run, challengeId), active = activeEntries(rows), { provenance } = this.auditProvenance(run, challengeId, rows);
+      const refutation = (e: { slot: string; status?: string }) => e.slot === 'refuted' || (e.slot === 'hypotheses' && e.status === 'refuted');
+      ids.unreviewed_refutations = active.filter(e => refutation(e) && provenance.entrySeq.has(e.id) && !isRefutationReviewed({ id: e.id, challenge: challengeId, seq: provenance.entrySeq.get(e.id)! }, reviews))
+        .map(e => e.id);
+      const pending = this.postCriticPendingEntries(run, challengeId, rows).filter(e => e.role !== 'recovery-critic');
+      const closedQuestion = (e: { slot: string; status?: string }) => e.slot === 'questions' && (e.status === 'answered' || e.status === 'dropped');
+      ids.post_critic_closed_questions = pending.filter(closedQuestion).map(e => e.id);
+      ids.post_critic_entries = pending.filter(e => !refutation(e) && !closedQuestion(e)).map(e => e.id);
+      ids.open_hypotheses = active.filter(e => e.slot === 'hypotheses' && (e.status ?? 'open') === 'open').map(e => e.id);
+      ids.open_questions = active.filter(e => e.slot === 'questions' && (e.status ?? 'open') === 'open').map(e => e.id);
+      ids.proposed_candidates = active.filter(e => e.slot === 'candidate' && (e.status ?? 'proposed') === 'proposed').map(e => e.id);
+    }
+    for (const code of STOP_BLOCKERS) counts[code] = ids[code].length;
+    if (!this.disabledRoles.has('recovery-critic') && reviews.length === 0) counts.no_critic_review = 1;
+    let latestCritic: { seq: number; detail: Record<string, unknown> } | undefined;
+    for (const a of this.audit) {
+      if (!a.allow || a.op !== 'progress.note' || a.role !== 'recovery-critic') continue;
+      const d = (a.detail && typeof a.detail === 'object' ? a.detail : {}) as Record<string, unknown>;
+      if (this.challengeNoteAttributed(d, challengeId)) latestCritic = { seq: a.seq, detail: d };
+    }
+    if (latestCritic?.detail.route === 'redirect' && !this.audit.some(a => a.seq > latestCritic!.seq && a.allow && a.op === 'dispatch.register'
+      && (a.detail as Record<string, unknown> | undefined)?.role === 'domain-solver' && (a.detail as Record<string, unknown> | undefined)?.challengeId === challengeId)) counts.critic_redirect_unexecuted = 1;
+    if (this.latestCriticZeroNote(run)) counts.latest_critic_zero_note = 1;
+    // Trim only after the full sets: closed questions first (at most 8), then the other codes in fixed order up to 16 ids in all.
+    let room = STOP_READINESS_IDS_MAX, overflow = false;
+    const visible: Partial<Record<StopBlocker, number[]>> = {};
+    for (const code of ['post_critic_closed_questions', ...STOP_BLOCKERS.filter(c => c !== 'post_critic_closed_questions')] as StopBlocker[]) {
+      const all = [...ids[code]].sort((a, b) => a - b);
+      if (!all.length) continue;
+      const take = Math.min(all.length, room, code === 'post_critic_closed_questions' ? STOP_READINESS_CLOSED_QUESTIONS_MAX : room);
+      if (take < all.length) overflow = true;
+      if (take > 0) visible[code] = all.slice(0, take);
+      room -= take;
+    }
+    const solved = this.completions.snapshot().some(r => r.run === run && r.challenge === challengeId && r.solved);
+    const unreachable = this.reachability.snapshot()[challengeId]?.active === true, reserve = this.challengeTimeReserve(challengeId, now)?.active === true;
+    const exempt = solved ? 'solved' as const : unreachable ? 'target_unreachable' as const : reserve ? 'time_reserve' as const : undefined;
+    const blocked = STOP_BLOCKERS.some(code => counts[code] > 0);
+    return { challenge: challengeId, status: exempt ? 'exempt' : blocked ? 'blocked' : 'ready', ...(exempt ? { exempt } : {}), blockers: counts, ids: visible, overflow,
+      remainingMs: Math.max(0, this.options.expiresAt - now), activeChannels: this.channelCapabilities(undefined, challengeId).challenge?.anyActiveObservationChannel ?? false };
+  }
+  /** V18 WP-P1: the run-level aggregate of every challenge's readiness (blocked if any non-exempt challenge is blocked; exempt only when all are). */
+  stopReadinessSummary(now = Date.now()) {
+    const all = (this.options.challenges ?? []).map(c => this.stopReadiness(c.id, now)), open = all.filter(r => r.status !== 'exempt');
+    const blockers = Object.fromEntries(STOP_BLOCKERS.map(code => [code, code === 'latest_critic_zero_note' ? Math.max(0, ...open.map(r => r.blockers[code]))
+      : open.reduce((sum, r) => sum + r.blockers[code], 0)])) as Record<StopBlocker, number>;
+    return { status: (all.length && !open.length ? 'exempt' : open.some(r => r.status === 'blocked') ? 'blocked' : 'ready') as StopReadiness['status'],
+      remainingMs: Math.max(0, this.options.expiresAt - now), activeChannels: (open.length ? open : all).some(r => r.activeChannels),
+      skipReviewUsedWithActiveChannels: this.skipReviewWithActiveChannels, blockers, overflow: open.some(r => r.overflow), challenges: all };
+  }
+  /**
+   * V18 WP-P2: host phase of one challenge. `verify_ready`: a package is published or a candidate is proposed; `integrate`: at least 3 active
+   * facts, a supported hypothesis, a solver closure (other than time reserve), or half of the exploration job allowance admitted; else `explore`.
+   * Counts and statuses only; never reads entry text.
+   */
+  challengePhase(challengeId: string): ChallengePhase {
+    const run = this.options.runId ?? 'run', store = this.options.experienceStore;
+    const active = store && this.contextSettings().workbook ? activeEntries(store.workbookRecords(run, challengeId)) : [];
+    if (this.publicationSnapshot().some(p => p.source.run === run && p.source.challenge === challengeId && p.source.kind === 'package')
+      || active.some(e => e.slot === 'candidate' && (e.status ?? 'proposed') === 'proposed')) return 'verify_ready';
+    const facts = active.filter(e => e.slot === 'facts').length, supported = active.some(e => e.slot === 'hypotheses' && e.status === 'supported');
+    const closure = this.audit.some(a => a.allow && a.op === 'solver.closure' && (a.detail as Record<string, unknown> | undefined)?.challengeId === challengeId
+      && (a.detail as Record<string, unknown>).trigger !== 'time_reserve');
+    const max = this.options.budget.maxToolJobs, capacity = max === undefined ? undefined : max - (this.options.budget.verificationJobReserve ?? 0);
+    const halfJobs = capacity !== undefined && capacity > 0 && this.admittedJobs * 2 >= capacity;
+    return facts >= 3 || supported || closure || halfJobs ? 'integrate' : 'explore';
+  }
+  /**
+   * V18 WP-P2 (MF-16): candidate readiness of one package version. Reuses the completion admission (verification re-read through checkVerification,
+   * submissionSnapshot rules) and changes no admission. Async I/O: call it outside the serialized section; every failure folds into `unavailable`.
+   */
+  async candidateReadiness(challenge: string, version: string): Promise<CandidateReadiness> {
+    const run = this.options.runId ?? 'run';
+    try {
+      const judge = this.options.completionJudges?.[challenge];
+      let verified = false, admitted = false;
+      const results = this.verificationResults.snapshot().filter(r => r.run === run && r.challenge === challenge && r.version === version && r.effectiveJudgment === 'verified').reverse();
+      for (const r of results) {
+        const page = await this.verificationResults.read(run, { challenge, version, result: r.result }, x => this.checkVerification(x), () => {});
+        if (page.effectiveJudgment !== 'verified') continue;
+        verified = true;
+        if (page.completionAdmission.allowed) { admitted = true; break; }
+      }
+      // Read after the last await, so the submission facts are of one moment.
+      const snap = this.completions.submissionSnapshot(run, challenge, judge);
+      const submissionEligible = !snap.in_flight && (verified ? admitted && snap.allowed : snap.oracle_first.eligible_now);
+      return { version, status: 'available', verified, submissionEligible, unknownPending: snap.unknown_pending };
+    } catch { return { version, status: 'unavailable' }; }
+  }
+  /** V18 WP-P2: the newest package version of each challenge of the run that has one (the readiness targets of progress.read). */
+  private latestPackages(): Array<[string, string]> {
+    const run = this.options.runId ?? 'run', latest = new Map<string, string>();
+    for (const p of this.publicationSnapshot()) if (p.source.run === run && p.source.kind === 'package' && p.source.challenge) latest.set(p.source.challenge, p.ref);
+    return (this.options.challenges ?? []).flatMap(c => latest.has(c.id) ? [[c.id, latest.get(c.id)!] as [string, string]] : []);
+  }
+  /**
+   * V18 WP-P4/P5b: the `host_facts` block of the Coordinator/Critic context: per challenge (in run order) its phase, stop readiness (status and
+   * non-zero blocker counts) and compact channels. Time-invariant between state changes (no remaining time). At most HOST_FACTS_MAX_BYTES:
+   * deterministic trimming from the last challenge backwards, first channels, then blocker counts, then whole challenges, each counted in `omitted`.
+   */
+  private hostFacts(ids: readonly string[], now: number): Record<string, unknown> | undefined {
+    if (!ids.length) return undefined;
+    const entries = ids.map(id => {
+      const r = this.stopReadiness(id, now), channels = this.channelCapabilities(undefined, id).challenge;
+      const blockers = Object.fromEntries(STOP_BLOCKERS.filter(code => r.blockers[code] > 0).map(code => [code, r.blockers[code]]));
+      return { challenge: id, phase: this.challengePhase(id),
+        stop_readiness: { status: r.status, ...(r.exempt ? { exempt: r.exempt } : {}), ...(Object.keys(blockers).length ? { blockers } : {}), ...(r.overflow ? { overflow: true } : {}) } as Record<string, unknown>,
+        ...(channels ? { channels: compactChannels(channels) } : {}) } as Record<string, unknown>;
+    });
+    const omitted = { channels: 0, blockers: 0, challenges: 0 };
+    const build = () => ({ challenges: entries, ...(omitted.channels || omitted.blockers || omitted.challenges
+      ? { omitted: Object.fromEntries(Object.entries(omitted).filter(([, n]) => n > 0)) } : {}) });
+    const fits = () => Buffer.byteLength(JSON.stringify(build()), 'utf8') <= HOST_FACTS_MAX_BYTES;
+    for (const level of ['channels', 'blockers', 'challenges'] as const) {
+      for (let i = entries.length - 1; i >= 0 && !fits(); i--) {
+        const e = entries[i]!;
+        if (level === 'channels' && e.channels !== undefined) { delete e.channels; omitted.channels++; }
+        else if (level === 'blockers' && (e.stop_readiness as Record<string, unknown>).blockers !== undefined) { delete (e.stop_readiness as Record<string, unknown>).blockers; omitted.blockers++; }
+        else if (level === 'challenges') { entries.splice(i, 1); omitted.challenges++; }
+      }
+      if (fits()) break;
+    }
+    return build();
+  }
+  /**
+   * V18 WP-P3 (SF-04): writes the run's fixed knowledge funnel aggregate (knowledge-funnel/v1) once, as the `knowledge.funnel` audit event, before the
+   * ledger is finalized. Never throws and never blocks the stop: an unreadable installed-skill list writes nothing (the replay reports unavailable).
+   */
+  private knowledgeFunnelRecorded = false;
+  async recordKnowledgeFunnel(): Promise<boolean> {
+    if (this.knowledgeFunnelRecorded) return false;
+    this.knowledgeFunnelRecorded = true;
+    try {
+      const installed = await this.getInstalledSkills();
+      this.record(this.rootId ?? '', 'knowledge.funnel', true, undefined, computeKnowledgeFunnel(this.audit, installed));
+      return true;
+    } catch { return false; }
+  }
+  /** V18 WP-P1: one fixed-field `stop.readiness` audit at the normal stop, whatever the gate setting; a repeated call writes nothing. */
+  recordStopReadiness(now = Date.now()): void {
+    if (this.stopReadinessRecorded) return;
+    this.stopReadinessRecorded = true;
+    const r = this.stopReadinessSummary(now);
+    this.record(this.rootId ?? '', 'stop.readiness', true, undefined, { status: r.status, remainingMs: r.remainingMs, activeChannels: r.activeChannels,
+      skipReviewUsedWithActiveChannels: r.skipReviewUsedWithActiveChannels, blockers: r.blockers, overflow: r.overflow,
+      exemptChallenges: r.challenges.filter(c => c.status === 'exempt').length, blockedChallenges: r.challenges.filter(c => c.status === 'blocked').length,
+      enforced: this.options.budget.enforceStopGate === true });
+  }
+  /**
+   * V18 WP-P1 (R2-MF-01): the opt-in stop gate, asked only where the launcher was about to stop the run as completed after two stable idles.
+   * Returns the one aggregated continuation text, or the closed reason for letting the stop proceed. Every evaluation is audited as `stop.gate`.
+   * Never applies to cancel, deadline, budget, model failure or trusted completion; never treats "no work in flight" as an exemption.
+   */
+  stopGate(input: { assistantMessageID: string | null; rootComplete: boolean; outstandingWork: boolean; now?: number }): { action: 'continue'; text: string } | { action: 'stop'; reason: StopGateReason } {
+    const now = input.now ?? Date.now(), budget = this.options.budget, max = budget.stopGateMaxContinuations ?? STOP_GATE_MAX_CONTINUATIONS.default;
+    const minCritic = budget.stopGateMinCriticMs ?? STOP_GATE_MIN_CRITIC_MS.default, remainingMs = Math.max(0, this.options.expiresAt - now);
+    const stop = (reason: StopGateReason, extra: Record<string, unknown> = {}) => {
+      this.record(this.rootId ?? '', 'stop.gate', true, undefined, { action: 'stop', reason, sequence: this.stopGateSent, remainingMs, ...extra });
+      return { action: 'stop' as const, reason };
+    };
+    if (budget.enforceStopGate !== true) return { action: 'stop', reason: 'disabled' };
+    if (this.stopReason || this.stopping) return stop('run_stopping');
+    if (!input.rootComplete) return stop('root_incomplete');
+    // Exempt challenges first, so a fully exempt run never spends a continuation.
+    const readiness = (this.options.challenges ?? []).map(c => this.stopReadiness(c.id, now)), blocked = readiness.filter(r => r.status === 'blocked');
+    const counts = Object.fromEntries(STOP_BLOCKERS.map(code => [code, blocked.reduce((sum, r) => sum + r.blockers[code], 0)]));
+    if (readiness.length && readiness.every(r => r.status === 'exempt')) return stop('all_exempt');
+    if (!blocked.length) return stop('ready');
+    if (this.stopGateSent >= max) return stop('exhausted', { blockers: counts });
+    if (now >= this.options.expiresAt) return stop('deadline');
+    if (this.observed >= budget.maxObservableTokens) return stop('budget');
+    if (this.admitted >= budget.maxModelCalls) return stop('model_calls');
+    if (this.disabledRoles.has('recovery-critic')) return stop('critic_unavailable');
+    if (remainingMs < minCritic) return stop('min_critic_time');
+    if (budget.minDispatchRemainingMs !== undefined && remainingMs < budget.minDispatchRemainingMs) return stop('dispatch_reserve');
+    if (input.outstandingWork) return stop('outstanding_work');
+    if (input.assistantMessageID !== null && input.assistantMessageID === this.stopGateAssistant) return stop('same_assistant');
+    const signature = digest(blocked.map(r => [r.challenge, r.blockers, r.ids]));
+    if (signature === this.stopGateSignature) return stop('unchanged', { blockers: counts });
+    this.stopGateSent++;
+    this.stopGateAssistant = input.assistantMessageID;
+    this.stopGateSignature = signature;
+    this.record(this.rootId ?? '', 'stop.gate', true, undefined, { action: 'continue', reason: 'blocked', sequence: this.stopGateSent, remainingMs, challenges: blocked.length, blockers: counts });
+    const lines = blocked.map(r => `${r.challenge}: ${STOP_BLOCKERS.filter(code => r.blockers[code] > 0).map(code => `${code}=${r.blockers[code]}${r.ids[code]?.length ? ` [${r.ids[code]!.join(',')}]` : ''}`).join(', ')}${r.overflow ? ' (more not listed)' : ''}`);
+    return { action: 'continue', text: `${STOP_GATE_PREFIX} 停止前檢查未完成（宿主機械計數，非結論）：\n${lines.join('\n')}\n請派 recovery-critic 覆核（progress.note 以 reviewed_ids 列出已覆核項），或處理、關閉上列項目後再給最終報告；確實無法處理時，在 stop_and_report 的 skip_review_reason 寫明原因。` };
+  }
+  /** V18 WP-P1: `progress.read.channels`: every challenge of the run by id, plus the caller's binding layer. */
+  private progressChannels(binding: Binding): { challenges: Record<string, Omit<ChallengeChannelSnapshot, 'challenge'>>; binding: BindingChannelSnapshot } {
+    const challenges: Record<string, Omit<ChallengeChannelSnapshot, 'challenge'>> = {};
+    for (const c of this.options.challenges ?? []) { const { challenge: _id, ...rest } = this.channelCapabilities(undefined, c.id).challenge!; challenges[c.id] = rest; }
+    return { challenges, binding: this.channelCapabilities(binding).binding! };
+  }
+  /** V18: job.run admissions left below the Verifier reserve level; undefined without a reserve. */
+  private explorationJobsRemaining(): number | undefined {
+    const max = this.options.budget.maxToolJobs, reserve = this.options.budget.verificationJobReserve;
+    return max === undefined || reserve === undefined ? undefined : Math.max(0, max - reserve - this.admittedJobs);
+  }
+  /** V18: job.run admissions left to this binding's execution under solverTurnMaxJobs; undefined when not limited or not attributable. */
+  private roleJobsRemaining(binding: Binding): number | undefined {
+    const cap = this.options.budget.solverTurnMaxJobs;
+    if (cap === undefined || binding.role !== 'domain-solver') return undefined;
+    const turn = this.turnExecution(binding);
+    return turn ? Math.max(0, cap - (this.executionJobs.get(turn.ref) ?? 0)) : undefined;
   }
 
   private prepareSolver(binding: Binding, name: string, args: Record<string, unknown>, call: unknown, rpcSignal?: AbortSignal): Outside {
@@ -3530,8 +4025,11 @@ export class ControlService {
     if (name === 'job.run') {
       // handle's serial section owns this check+consume, before any async preparation/spawn.
       // Prechecks never consume; failed starts/cancellation never refund an admitted call.
-      this.checkToolJobs();
+      this.checkToolJobs(binding);
       this.admittedJobs++;
+      // V18: counted per host execution ref (never per session); failed starts and cancellation never refund it.
+      const turn = binding.role === 'domain-solver' && this.options.budget.solverTurnMaxJobs !== undefined ? this.turnExecution(binding) : undefined;
+      if (turn) this.executionJobs.set(turn.ref, (this.executionJobs.get(turn.ref) ?? 0) + 1);
     }
     const duration = name === 'http.request' || name === 'http.batch' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 15000, 60000) :
       name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) :
@@ -3541,7 +4039,7 @@ export class ControlService {
       execution: [...this.executions.values()].find(e => e.childID === binding.sessionID && e.state === 'running')?.ref,
       state: 'active', controller: new AbortController(), deadline: Math.min(binding.expiresAt, Date.now() + duration) };
     this.resources.set(key, operation);
-    this.registerOutcomeOrder(operation);
+    this.registerOutcomeOrder(operation, args);
     // V14: a job may outlive this RPC and the execution, so its terminal row is bound to the identity that started it.
     const pinnedScope = name === 'job.run' ? this.processScope(binding, { callID: call }) : undefined;
     let terminalDone = (): void => undefined;
@@ -3709,6 +4207,8 @@ export class ControlService {
             result=await this.packages.publish({source:this.source(binding,'package',call,operation.execution),dir:roots.publishedDir,challenge:this.options.challenges!.find(c=>c.id===binding.challengeId)!},args,()=>{operation.controller.signal.throwIfAborted();this.live(binding);});
             this.notePublished(operation.execution,(result as {version:string}).version);
             this.record(binding.sessionID,'package.published',true,undefined,this.publicationSnapshot().find(p=>p.ref===(result as {version:string}).version));
+            // V18 WP-P2 (MF-16): non-blocking readiness of the version just fixed; the existing output fields stay as they are and a failed lookup is `unavailable`.
+            result={...(result as Record<string,unknown>),readiness:await this.candidateReadiness(binding.challengeId!,(result as {version:string}).version)};
           } else if(name==='package.read') result=await this.packages.read(operation.run,binding.challengeId!,args);
           else if(name==='verification.report') {
             const e=this.verifierExecution(binding);
@@ -3835,7 +4335,8 @@ export class ControlService {
           throw error instanceof ControlDenied ? error : new ControlDenied(reason, detail, unreachable
             ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.`
             : transport ? transportHint(transport)
-            : reason === 'callback session active limit' ? callbackSessionActiveHint(this.callbacks.limits().active.session) : undefined);
+            : reason === 'callback session active limit' ? callbackSessionActiveHint(this.callbacks.limits().active.session)
+            : error instanceof WorkspaceRefused && error.hint ? error.hint : undefined);
         } finally { if (!keep) { operation.detachRpc?.(); terminalDone(); } }
       })();
       operation.done = work; return work;
@@ -3958,7 +4459,8 @@ export class ControlService {
       if (jobTerminalConfirmed && result !== 'cleanup_unknown') jobOut.settled = true;
       if (jobTerminalConfirmed && clean) jobOut.cleanlySettled = true;
     }
-    this.recordStagnationOutcome(resource, resource.state === 'settled' ? { kind: 'fingerprint', tool: resource.tool, fingerprint: outcomeFingerprint } : { kind: 'break' });
+    this.recordStagnationOutcome(resource, resource.state === 'settled' ? { kind: 'fingerprint', tool: resource.tool, fingerprint: outcomeFingerprint,
+      ...(resource.familyFingerprint !== undefined ? { family: resource.familyFingerprint } : {}) } : { kind: 'break' });
   }
   /** When a call is really over: a job once its terminal result is stored and settled, any other call when its RPC work ends. */
   private resourceDone(resource: Resource): Promise<unknown> | undefined { return this.resourceTerminalDone.get(`${resource.sessionID}/${resource.callID}`) ?? resource.done; }

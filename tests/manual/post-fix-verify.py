@@ -7,7 +7,7 @@ counts, booleans, and seq numbers (never message text, tool payloads, flags, or 
 Usage:
   python3 -B -I tests/manual/post-fix-verify.py snapshot --repo . [--out <manifest.json>]
   python3 -B -I tests/manual/post-fix-verify.py verify   --repo . --manifest <manifest.json>
-  python3 -B -I tests/manual/post-fix-verify.py check    <runDir>... [--manifest <manifest.json>] [--repo .] [--format md|json] [--diagnostics]
+  python3 -B -I tests/manual/post-fix-verify.py check    <runDir>... [--manifest <manifest.json>] [--repo .] [--format md|json] [--diagnostics] [--replay-metrics]
   python3 -B -I tests/manual/post-fix-verify.py --self-test
 """
 
@@ -286,14 +286,33 @@ RUN_FILES = {
     "audit": "evidence/control-audit.json",
     "progress": "progress.jsonl",
 }
+# V18 `--replay-metrics` only: the two further structured files of the fixed six-source set.
+REPLAY_FILES = {
+    "modelCalls": "evidence/model-calls.json",
+    "toolResources": "evidence/tool-resources.json",
+}
+# Areas a fixed source must never resolve into, even through a link that stays inside the run: transcripts and solving data.
+FORBIDDEN_TOP_DIRS = frozenset({"workspace", "opencode", "learning"})
+FORBIDDEN_ANY_DIRS = frozenset({"materials", "transcripts"})
+TRANSCRIPT_NAME_RE = re.compile(r"(?:messages-.*|.*transcript.*)", re.IGNORECASE)
+
+
+def forbidden_target(run_dir: Path, real: Path) -> bool:
+    """True when a resolved source path lies in a transcript or solving-data area of the run."""
+    parts = real.relative_to(run_dir).parts
+    return bool(parts) and (parts[0] in FORBIDDEN_TOP_DIRS or any(part in FORBIDDEN_ANY_DIRS for part in parts[:-1])
+                            or TRANSCRIPT_NAME_RE.fullmatch(parts[-1]) is not None)
 
 
 def read_run_file(run_dir: Path, rel: str) -> tuple[str, bytes | None]:
-    """Reads one file of an already resolved run directory once: `ok`, `missing`, `escaped` (a link out of the run) or `unreadable`."""
+    """Reads one file of an already resolved run directory once: `ok`, `missing`, `escaped` (a link out of the run),
+    `forbidden` (a link into a transcript or solving-data area of the run) or `unreadable`."""
     try:
         real = (run_dir / rel).resolve(strict=True)
         if not real.is_relative_to(run_dir):
             return "escaped", None
+        if forbidden_target(run_dir, real):
+            return "forbidden", None
         if not real.is_file():
             return "missing", None
     except (FileNotFoundError, NotADirectoryError):
@@ -309,12 +328,14 @@ def read_run_file(run_dir: Path, rel: str) -> tuple[str, bytes | None]:
 class RunSnapshot:
     """One read of the fixed structured files; the report and its diagnostics see the same bytes."""
 
-    def __init__(self, run_dir: Path) -> None:
+    def __init__(self, run_dir: Path, replay: bool = False) -> None:
         self.status: dict[str, str] = {}
         raw: dict[str, bytes | None] = {}
-        for key, rel in RUN_FILES.items():
+        for key, rel in {**RUN_FILES, **(REPLAY_FILES if replay else {})}.items():
             self.status[key], raw[key] = read_run_file(run_dir, rel)
         self.state, self.completion, self.audit = (parse_json(raw[key]) for key in ("state", "completion", "audit"))
+        # Read only for `--replay-metrics`; None otherwise.
+        self.model_calls, self.tool_resources = (parse_json(raw.get(key)) for key in REPLAY_FILES)
         # Invalid UTF-8 or JSON costs its own line only.
         self.progress: list[Any] = []
         self.progress_bad_lines = 0
@@ -337,10 +358,10 @@ def parse_json(raw: bytes | None) -> Any:
         return None
 
 
-def analyze_run(run_dir: Path, diagnostics: bool = False) -> dict[str, Any]:
+def analyze_run(run_dir: Path, diagnostics: bool = False, replay: bool = False) -> dict[str, Any]:
     run_dir = run_dir.resolve()
     name = run_dir.name
-    snap = RunSnapshot(run_dir)
+    snap = RunSnapshot(run_dir, replay)
     comp, run_state, audit = snap.completion, snap.state, snap.audit
     has_progress = snap.status["progress"] in ("ok", "unreadable")
 
@@ -537,6 +558,7 @@ def analyze_run(run_dir: Path, diagnostics: bool = False) -> dict[str, Any]:
             "firstRpcErrorSeq": rpc_error_seqs[0] if rpc_error_seqs else None,
         },
         **({"diagnostics": diagnose_run(snap)} if diagnostics else {}),
+        **({"replayMetrics": replay_metrics(snap)} if replay else {}),
     }
 
 
@@ -599,6 +621,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     for position, r in enumerate(report["runs"], 1):
         if "diagnostics" in r:
             lines += ["", *render_diagnostics(position, r["diagnostics"])[:-1]]
+    for position, r in enumerate(report["runs"], 1):
+        if "replayMetrics" in r:
+            lines += ["", *render_replay(position, r["replayMetrics"])[:-1]]
     return "\n".join(lines)
 
 
@@ -939,7 +964,7 @@ class RunIndex:
 
 
 def source_problem(status: str, missing_code: str) -> str:
-    return {"missing": missing_code, "escaped": "source_escaped"}.get(status, "source_invalid")
+    return {"missing": missing_code, "escaped": "source_escaped", "forbidden": "source_escaped"}.get(status, "source_invalid")
 
 
 def known(count: int, lossy: bool) -> int | None:
@@ -1920,6 +1945,458 @@ def render_diagnostics(position: int, diag: dict[str, Any]) -> list[str]:
     return lines
 
 
+# ---------------------------------------------------------------- V18 `check --replay-metrics`
+#
+# Offline failure indicators over the six fixed structured sources only (state/run.json, evidence/completion-results.json,
+# evidence/control-audit.json, progress.jsonl, evidence/model-calls.json, evidence/tool-resources.json); transcripts, workspace and
+# materials are never read. Output keys are fixed names and closed enums; ids, refs, paths, roles outside the closed set, reasons and
+# exception text are used as in-memory join keys at most and never leave. An unknown value is None, never 0. Each section carries its own
+# quality: `unavailable` (its source is absent), `partial` (a closed code explains what is missing) or `complete`.
+# Host events this reads when present (older runs lack them and report `unavailable`/`field_absent` instead of guessing from text):
+#   `stop.readiness` detail {status, remainingMs, activeChannels, skipReviewUsedWithActiveChannels, blockers: {code: count}},
+#   `knowledge.funnel` detail (knowledge-funnel/v1, apps/launcher/src/knowledge-funnel.ts), and `workbook.entry` detail fields
+#   `scope_present` and `provenance_tier`.
+
+REPLAY_SCHEMA = "replay-metrics/v1"
+REPLAY_SECTIONS = ("truncation", "jobBurn", "evidenceReadability", "scopeAndProvenance", "postCriticWrites", "stopReadiness", "knowledgeFunnel")
+REPLAY_SOURCE_KEYS = ("state", "completion", "audit", "progress", "modelCalls", "toolResources")
+REPLAY_ROLES = (*RUN_ROLES, "other")
+REPLAY_CODES = frozenset({
+    "state_missing", "completion_missing", "audit_missing", "progress_missing", "model_calls_missing", "tool_resources_missing",
+    "source_invalid", "source_escaped", "source_forbidden", "audit_lossy", "duplicate_event", "duplicate_record", "conflicting_record",
+    "malformed_record", "usage_unavailable", "execution_unlinked", "ref_unlinked", "field_absent", "event_absent", "repeated_snapshot",
+    "invalid_aggregate", "replay_failed",
+})
+SOURCE_MISSING_CODES = {"state": "state_missing", "completion": "completion_missing", "audit": "audit_missing", "progress": "progress_missing",
+                        "modelCalls": "model_calls_missing", "toolResources": "tool_resources_missing"}
+READINESS_STATUSES = frozenset({"ready", "blocked", "exempt"})
+STOP_BLOCKERS = ("unreviewed_refutations", "post_critic_entries", "post_critic_closed_questions", "no_critic_review", "critic_redirect_unexecuted",
+                 "open_hypotheses", "open_questions", "proposed_candidates", "latest_critic_zero_note")
+FUNNEL_COUNTS = ("installedRefs", "suggested", "delivered", "read", "suggestedDelivered", "suggestedRead")
+FUNNEL_POST = ("newToolFamilies", "workbookEntries", "hypothesesWithTest")
+CLOSED_QUESTION = frozenset({"answered", "dropped"})
+
+
+class ReplayQuality:
+    def __init__(self) -> None:
+        self.codes: set[str] = set()
+        self.available = True
+
+    def code(self, code: str) -> None:
+        if code not in REPLAY_CODES:
+            raise ValueError("quality code outside the closed set")
+        self.codes.add(code)
+
+    def unavailable(self, code: str) -> None:
+        self.code(code)
+        self.available = False
+
+    def shape(self) -> dict[str, Any]:
+        return {"status": "unavailable" if not self.available else "partial" if self.codes else "complete", "codes": sorted(self.codes)}
+
+
+def replay_source_status(snap: RunSnapshot, key: str) -> str:
+    """Closed state of one fixed source: ok, missing, escaped, forbidden or invalid (unreadable, not JSON or of the wrong shape)."""
+    status = snap.status.get(key, "missing")
+    if status != "ok":
+        return status if status in ("missing", "escaped", "forbidden") else "invalid"
+    if key == "progress":
+        return "ok"
+    value = {"state": snap.state, "completion": snap.completion, "audit": snap.audit, "modelCalls": snap.model_calls, "toolResources": snap.tool_resources}[key]
+    shape_ok = isinstance(value, dict) if key == "state" else isinstance(value, (list, dict)) if key == "completion" else isinstance(value, list)
+    return "ok" if shape_ok else "invalid"
+
+
+def replay_source_code(key: str, status: str) -> str:
+    return {"missing": SOURCE_MISSING_CODES[key], "escaped": "source_escaped", "forbidden": "source_forbidden"}.get(status, "source_invalid")
+
+
+def unique_records(rows: Any, key_of: Any) -> tuple[dict[Any, dict[str, Any]] | None, set[str], bool]:
+    """key -> one record; identical repeats are reported once, differing repeats are dropped. Returns (records, codes, lossy)."""
+    if not isinstance(rows, list):
+        return None, set(), True
+    seen: dict[Any, tuple[str | None, dict[str, Any]]] = {}
+    contested: set[Any] = set()
+    codes: set[str] = set()
+    lossy = False
+    for row in rows:
+        key = key_of(row) if isinstance(row, dict) else None
+        if key is None:
+            codes.add("malformed_record")
+            lossy = True
+            continue
+        text = canonical_row(row)
+        if key in seen:
+            if seen[key][0] is not None and seen[key][0] == text:
+                codes.add("duplicate_record")
+            else:
+                codes.add("conflicting_record")
+                contested.add(key)
+                lossy = True
+            continue
+        seen[key] = (text, row)
+    return {key: row for key, (_, row) in seen.items() if key not in contested}, codes, lossy
+
+
+class ReplayContext:
+    """The shared, normalized view of one run for every replay section."""
+
+    def __init__(self, snap: RunSnapshot) -> None:
+        self.snap = snap
+        self.sources = {key: replay_source_status(snap, key) for key in REPLAY_SOURCE_KEYS}
+        self.index = RunIndex(snap)
+        audit = self.index.audit
+        self.audit_ok = audit.available
+        self.audit_codes: set[str] = set()
+        if not audit.available:
+            self.audit_codes.add(replay_source_code("audit", self.sources["audit"]))
+        else:
+            if audit.lossy:
+                self.audit_codes.add("audit_lossy")
+            if any(code == "duplicate_event" for code, _, _ in audit.problems):
+                self.audit_codes.add("duplicate_event")
+            # progress.jsonl is the cross-check of the audit: without it the audit stays usable but unverified.
+            if self.sources["progress"] != "ok":
+                self.audit_codes.add(replay_source_code("progress", self.sources["progress"]))
+        self.lossy = audit.lossy
+        self.events = audit.events
+        self.state = self.index.state
+        # (session, callID) of the first registration of each call; a repeated registration of the same call counts once.
+        self.registered: dict[tuple[str, str], dict[str, Any]] = {}
+        for event in self.events:
+            call = text_key(event["detail"].get("callID"))
+            if event["op"] == "tool.registered" and event["allow"] and call is not None:
+                self.registered.setdefault((event["session"], call), event)
+        self.model_calls, self.model_codes, self.model_lossy = unique_records(
+            snap.model_calls if self.sources["modelCalls"] == "ok" else None, lambda row: safe_int(row.get("admitNo"), 1))
+        self.resources, self.resource_codes, _ = unique_records(
+            snap.tool_resources if self.sources["toolResources"] == "ok" else None,
+            lambda row: (row["sessionID"], row["callID"]) if text_key(row.get("sessionID")) and text_key(row.get("callID")) else None)
+
+    def ops(self, op: str) -> list[dict[str, Any]]:
+        return [e for e in self.events if e["op"] == op and e["allow"]]
+
+    def use_audit(self, q: ReplayQuality) -> bool:
+        for code in self.audit_codes:
+            q.code(code)
+        if not self.audit_ok:
+            q.available = False
+        return self.audit_ok
+
+    def known(self, count: int) -> int | None:
+        return known(count, self.lossy)
+
+
+def replay_role(value: Any) -> str:
+    return value if isinstance(value, str) and value in RUN_ROLES else "other"
+
+
+def replay_truncation(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any]:
+    out: dict[str, Any] = {"totalCalls": None, "lengthCalls": None, "emptyOutputLengthCalls": None, "byRole": None, "emptyChildCompletions": None}
+    calls = ctx.model_calls
+    if calls is None:
+        q.unavailable(replay_source_code("modelCalls", ctx.sources["modelCalls"]))
+    else:
+        for code in ctx.model_codes:
+            q.code(code)
+        lossy = ctx.model_lossy
+        length = [c for c in calls.values() if c.get("finish") == "length"]
+        empty = unknown = 0
+        for c in length:
+            usage = obj(c.get("observedUsage"))
+            output = safe_int(usage.get("output"))
+            if usage.get("availability") == "reported" and output is not None:
+                empty += output == 0
+            else:
+                unknown += 1
+        if unknown:
+            q.code("usage_unavailable")
+        by_role: dict[str, dict[str, int]] = {}
+        for c in calls.values():
+            row = by_role.setdefault(replay_role(c.get("role")), {"total": 0, "length": 0})
+            row["total"] += 1
+            row["length"] += c.get("finish") == "length"
+        out.update(totalCalls=known(len(calls), lossy), lengthCalls=known(len(length), lossy),
+                   emptyOutputLengthCalls=None if empty == 0 and (unknown or lossy) else empty,
+                   byRole={role: by_role[role] for role in REPLAY_ROLES if role in by_role})
+    # Only child results whose facts the host confirmed: a known completeness and an integer text length of zero.
+    if ctx.audit_ok:
+        for code in ctx.audit_codes:
+            q.code(code)
+        facts: dict[str, bool] = {}
+        for event in ctx.ops("task.result"):
+            ref, f = text_key(event["detail"].get("ref")), obj(event["detail"].get("resultFacts"))
+            chars = safe_int(f.get("textChars"))
+            if ref is not None and f.get("completeness") in ("complete", "incomplete") and chars is not None:
+                facts[ref] = chars == 0
+        out["emptyChildCompletions"] = ctx.known(sum(facts.values()))
+    else:
+        q.code(replay_source_code("audit", ctx.sources["audit"]))
+    return out
+
+
+def replay_job_burn(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any]:
+    out: dict[str, Any] = {"admitted": None, "maxToolJobs": None, "exhaustedAtElapsedMs": None, "maxSingleExecutionShare": None, "postExhaustionHttpCalls": None}
+    if ctx.state is None:
+        q.code(replay_source_code("state", ctx.sources["state"]))
+    max_jobs = safe_int(obj((ctx.state or {}).get("budget")).get("maxToolJobs"), 1)
+    out["maxToolJobs"] = max_jobs
+    if not ctx.use_audit(q):
+        return out
+    jobs = sorted((e for e in ctx.registered.values() if denial_tool_key(e["detail"].get("tool")) == "job.run"), key=lambda e: e["seq"])
+    out["admitted"] = ctx.known(len(jobs))
+    exhausted = jobs[max_jobs - 1] if max_jobs is not None and len(jobs) >= max_jobs else None
+    if exhausted is not None:
+        out["exhaustedAtElapsedMs"] = tidy(exhausted["t"])
+        settled = {(e["session"], e["detail"].get("callID")) for e in ctx.events
+                   if e["op"] == "tool.settled" and e["seq"] > exhausted["seq"] and denial_tool_key(e["detail"].get("tool")) in HTTP_TOOL_KEYS}
+        out["postExhaustionHttpCalls"] = ctx.known(len(settled))
+    elif max_jobs is not None:
+        out["postExhaustionHttpCalls"] = ctx.known(0)
+    if jobs:
+        if ctx.resources is None:
+            q.code(replay_source_code("toolResources", ctx.sources["toolResources"]))
+        else:
+            for code in ctx.resource_codes:
+                q.code(code)
+            executions = [text_key(obj(ctx.resources.get((e["session"], e["detail"]["callID"]))).get("execution")) for e in jobs]
+            if any(x is None for x in executions):
+                q.code("execution_unlinked")
+            else:
+                out["maxSingleExecutionShare"] = round(max(collections.Counter(executions).values()) / len(jobs), 4)
+    return out
+
+
+def replay_evidence_readability(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any]:
+    out: dict[str, Any] = {"criticArtifactSourceDenials": None, "criticLaterRecoveredReads": None, "workspacePathDenials": None, "beforeExecuteMismatches": None}
+    if not ctx.use_audit(q):
+        return out
+    denials = [e for e in ctx.events if e["op"] in ("tool.before", "tool.execute") and not e["allow"]]
+    critic = [e for e in denials if e["role"] == NOTE_ROLE and denial_tool_key(e["detail"].get("tool")) == "artifact.read"
+              and denial_cause("artifact.read", e["reason"]) == "artifact_source"]
+    # Clean critic reads, by the ref of their own registration.
+    read_ok: list[tuple[int, str]] = []
+    for e in ctx.events:
+        call = text_key(e["detail"].get("callID"))
+        start = ctx.registered.get((e["session"], call)) if call is not None else None
+        if e["op"] == "tool.settled" and e["allow"] and e["role"] == NOTE_ROLE and start is not None and settle_class(e["detail"]) == "ok" \
+                and denial_tool_key(start["detail"].get("tool")) == "artifact.read":
+            ref = intact_ref(start["detail"])
+            if ref is not None:
+                read_ok.append((e["seq"], ref))
+    recovered = unresolved = 0
+    for e in critic:
+        call = text_key(e["detail"].get("callID"))
+        start = ctx.registered.get((e["session"], call)) if call is not None else None
+        ref = intact_ref(start["detail"]) if start is not None and start["seq"] <= e["seq"] else None
+        if ref is None:
+            unresolved += 1
+        elif any(seq > e["seq"] and r == ref for seq, r in read_ok):
+            recovered += 1
+    if unresolved:
+        q.code("ref_unlinked")
+    before_ok: dict[tuple[str, str], dict[str, Any]] = {}
+    for e in ctx.events:
+        call = text_key(e["detail"].get("callID"))
+        if e["op"] == "tool.before" and e["allow"] and call is not None:
+            before_ok.setdefault((e["session"], call), e)
+    mismatched: set[tuple[str, str]] = set()
+    for e in denials:
+        call = text_key(e["detail"].get("callID"))
+        before = before_ok.get((e["session"], call)) if e["op"] == "tool.execute" and call is not None else None
+        if before is not None and before["seq"] < e["seq"] and denial_tool_key(before["detail"].get("tool")) == denial_tool_key(e["detail"].get("tool")):
+            mismatched.add((e["session"], call))
+    workspace = sum(1 for e in denials if isinstance(e["reason"], str) and e["reason"].removeprefix("denied: ") == "workspace path")
+    out.update(criticArtifactSourceDenials=ctx.known(len(critic)), criticLaterRecoveredReads=None if recovered == 0 and (unresolved or ctx.lossy) else recovered,
+               workspacePathDenials=ctx.known(workspace), beforeExecuteMismatches=ctx.known(len(mismatched)))
+    return out
+
+
+def workbook_entries(ctx: ReplayContext) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(all admitted non-Critic entries in seq order, the terminal ones: neither superseded nor rewritten later under the same id)."""
+    entries = []
+    for e in ctx.ops("workbook.entry"):
+        d = e["detail"]
+        if e["role"] == NOTE_ROLE or safe_int(d.get("id"), 1) is None or not text_key(d.get("challenge")):
+            continue
+        entries.append({"seq": e["seq"], "key": (d["challenge"], d["id"]), "challenge": d["challenge"], "id": d["id"], "d": d})
+    superseded = {(x["challenge"], sup) for x in entries for sup in [safe_int(x["d"].get("supersedes"), 1)] if sup is not None}
+    last: dict[tuple[str, int], dict[str, Any]] = {}
+    for x in entries:
+        last[x["key"]] = x
+    return entries, [x for x in last.values() if x["key"] not in superseded]
+
+
+def replay_scope_provenance(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any]:
+    out: dict[str, Any] = {"refutationsMissingScope": None, "testedNonExecEntries": None, "supportedHypothesesFileOnly": None,
+                           "openHypothesesWithoutTest": None, "staticAnalystZeroRefCaps": None}
+    if not ctx.use_audit(q):
+        return out
+    _, terminal = workbook_entries(ctx)
+
+    def flagged(rows: list[dict[str, Any]], field: str, hit: Any) -> int | None:
+        """Count of rows whose host field satisfies `hit`; rows without the field (older runs) are never guessed."""
+        present = [x for x in rows if field in x["d"]]
+        if len(present) < len(rows):
+            q.code("field_absent")
+        count = sum(1 for x in present if hit(x["d"][field]))
+        return None if count == 0 and len(present) < len(rows) else ctx.known(count)
+
+    refutations = [x for x in terminal if x["d"].get("slot") == "refuted" or x["d"].get("slot") == "hypotheses" and x["d"].get("status") == "refuted"]
+    hypotheses = [x for x in terminal if x["d"].get("slot") == "hypotheses"]
+    supported = [x for x in hypotheses if x["d"].get("status") == "supported"]
+    caps = [e for e in ctx.ops("static_analyst.cap") if safe_int(e["detail"].get("refs")) == 0]
+    out.update(refutationsMissingScope=flagged(refutations, "scope_present", lambda v: v is False),
+               testedNonExecEntries=ctx.known(sum(1 for x in terminal if (safe_int(x["d"].get("tested_non_exec")) or 0) > 0)),
+               supportedHypothesesFileOnly=flagged(supported, "provenance_tier", lambda v: v == "static_only"),
+               openHypothesesWithoutTest=ctx.known(sum(1 for x in hypotheses if x["d"].get("status", "open") == "open" and x["d"].get("has_test") is not True)),
+               staticAnalystZeroRefCaps=ctx.known(len(caps)))
+    return out
+
+
+def critic_reviews(ctx: ReplayContext) -> list[dict[str, Any]]:
+    reviews = []
+    for e in ctx.ops("progress.note"):
+        if e["role"] != NOTE_ROLE:
+            continue
+        challenge, ids, mode = e["detail"].get("challenge"), e["detail"].get("reviewed_ids"), e["detail"].get("review_mode")
+        # R2-MF-03 (progress-ledger.ts criticReviewOf): with a review mode only listed ids count, so an absent list covers none.
+        reviews.append({"seq": e["seq"], "challenge": challenge if isinstance(challenge, str) else None,
+                        "ids": {i for i in ids if safe_int(i, 1) is not None} if isinstance(ids, list) else set() if mode in ("triage", "stop_review") else None})
+    return reviews
+
+
+def replay_post_critic(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any]:
+    out: dict[str, Any] = {"lastCriticSeqCount": None, "postCriticEntryIds": None, "postCriticClosedQuestionIds": None, "skipReviewUsedWithActiveChannels": None}
+    if not ctx.use_audit(q):
+        return out
+    reviews = critic_reviews(ctx)
+    _, terminal = workbook_entries(ctx)
+    applies = lambda r, challenge: r["challenge"] is None or r["challenge"] == challenge
+    # Each entry keeps its own seq: it is pending when an applicable review came before it and none applicable and covering it came after.
+    pending = [x for x in terminal
+               if any(r["seq"] < x["seq"] and applies(r, x["challenge"]) for r in reviews)
+               and not any(r["seq"] > x["seq"] and applies(r, x["challenge"]) and (r["ids"] is None or x["id"] in r["ids"]) for r in reviews)]
+    challenges = {x["challenge"] for x in terminal} | {r["challenge"] for r in reviews if r["challenge"] is not None}
+    readiness = ctx.ops("stop.readiness")
+    skip = [e["detail"].get("skipReviewUsedWithActiveChannels") for e in readiness]
+    if not readiness or any(not isinstance(v, bool) for v in skip):
+        q.code("event_absent" if not readiness else "field_absent")
+        skip_value = True if any(v is True for v in skip) else None
+    else:
+        skip_value = any(skip)
+    out.update(lastCriticSeqCount=ctx.known(sum(1 for c in challenges if any(applies(r, c) for r in reviews))),
+               postCriticEntryIds=ctx.known(len(pending)),
+               postCriticClosedQuestionIds=ctx.known(sum(1 for x in pending if x["d"].get("slot") == "questions" and x["d"].get("status") in CLOSED_QUESTION)),
+               skipReviewUsedWithActiveChannels=skip_value)
+    return out
+
+
+def replay_stop_readiness(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any]:
+    out: dict[str, Any] = {"status": None, "stopReason": None, "remainingMsAtStop": None, "observableTokensUsed": None, "maxObservableTokens": None,
+                           "zeroCandidateEarlyStop": None, "activeChannelsAtStop": None, "blockers": None}
+    state = ctx.state
+    if state is None:
+        q.code(replay_source_code("state", ctx.sources["state"]))
+    else:
+        out.update(stopReason=stop_reason_key(state), observableTokensUsed=usage_summary(state.get("usageTotal"))["observableTokens"],
+                   maxObservableTokens=safe_int(obj(state.get("budget")).get("maxObservableTokens"), 1))
+    if not ctx.use_audit(q):
+        # The state-derived fields stand on their own; without the state as well, nothing does.
+        q.available = state is not None
+        return out
+    readiness = ctx.ops("stop.readiness")
+    if not readiness:
+        q.code("event_absent")
+    else:
+        if len(readiness) > 1:
+            q.code("repeated_snapshot")
+        d = readiness[-1]["detail"]
+        status, channels, blockers = d.get("status"), d.get("activeChannels"), obj(d.get("blockers"))
+        out.update(status=status if isinstance(status, str) and status in READINESS_STATUSES else "other" if isinstance(status, str) else None,
+                   remainingMsAtStop=tidy(safe_ms(d.get("remainingMs"))), activeChannelsAtStop=channels if isinstance(channels, bool) else None,
+                   blockers={code: n for code in STOP_BLOCKERS for n in [safe_int(blockers.get(code))] if n is not None})
+        if out["status"] is None or out["remainingMsAtStop"] is None or out["activeChannelsAtStop"] is None:
+            q.code("field_absent")
+    result = authoritative_result(ctx.snap)
+    if result == "unavailable":
+        q.code(replay_source_code("completion", ctx.sources["completion"]))
+    if out["stopReason"] is not None and result != "unavailable":
+        # An ordinary completion without an accepted result and without a single candidate entry; a lossy audit cannot prove "none".
+        if out["stopReason"] != "completed" or result == "confirmed_accepted":
+            out["zeroCandidateEarlyStop"] = False
+        elif any(e["detail"].get("slot") == "candidate" for e in ctx.ops("workbook.entry")):
+            out["zeroCandidateEarlyStop"] = False
+        else:
+            out["zeroCandidateEarlyStop"] = None if ctx.lossy else True
+    return out
+
+
+def replay_knowledge_funnel(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any] | None:
+    """The host's fixed `knowledge.funnel` aggregate, read as is: never recomputed here."""
+    if not ctx.use_audit(q):
+        return None
+    events = ctx.ops("knowledge.funnel")
+    if not events:
+        q.unavailable("event_absent")
+        return None
+    if len(events) > 1:
+        q.code("repeated_snapshot")
+    d = events[-1]["detail"]
+    counts = {key: safe_int(d.get(key)) for key in FUNNEL_COUNTS}
+    post = {key: safe_int(obj(d.get("postDeliveryEvents")).get(key)) for key in FUNNEL_POST}
+    rates_raw = obj(d.get("rates"))
+    rate = lambda v: tidy(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 <= v <= 1 else None
+    rates = {key: rate(rates_raw.get(key)) for key in ("delivery", "read")}
+    proxy = d.get("appliedProxyObserved")
+    if d.get("schema") != "knowledge-funnel/v1" or any(v is None for v in (*counts.values(), *post.values())) or not isinstance(proxy, bool):
+        q.unavailable("invalid_aggregate")
+        return None
+    return {**counts, "rates": rates, "postDeliveryEvents": post, "appliedProxyObserved": proxy}
+
+
+REPLAY_BUILDERS = {"truncation": replay_truncation, "jobBurn": replay_job_burn, "evidenceReadability": replay_evidence_readability,
+                   "scopeAndProvenance": replay_scope_provenance, "postCriticWrites": replay_post_critic, "stopReadiness": replay_stop_readiness,
+                   "knowledgeFunnel": replay_knowledge_funnel}
+
+
+def replay_metrics(snap: RunSnapshot) -> dict[str, Any]:
+    """The `replayMetrics` object of one run. It never changes another field of the report and never raises with run data in the message."""
+    qualities = {section: ReplayQuality() for section in REPLAY_SECTIONS}
+    sources = {key: "missing" for key in REPLAY_SOURCE_KEYS}
+    try:
+        ctx = ReplayContext(snap)
+        sources = ctx.sources
+        sections = {section: REPLAY_BUILDERS[section](ctx, qualities[section]) for section in REPLAY_SECTIONS}
+    except Exception:  # A shape nobody foresaw: its fixed code only, the exception text may quote run data.
+        qualities = {section: ReplayQuality() for section in REPLAY_SECTIONS}
+        for q in qualities.values():
+            q.unavailable("replay_failed")
+        sections = {section: None for section in REPLAY_SECTIONS}
+    return {"schema": REPLAY_SCHEMA, "sources": sources, "quality": {s: qualities[s].shape() for s in REPLAY_SECTIONS}, **sections}
+
+
+def render_replay(position: int, metrics: dict[str, Any]) -> list[str]:
+    """Markdown of one run's replay metrics, named by its position in the input; printed after the main table and any diagnostics."""
+    lines = [f"### Replay metrics: run #{position}", ""]
+    lines += table(["Source", "Status"], [[key, metrics["sources"][key]] for key in REPLAY_SOURCE_KEYS])
+    lines += table(["Section", "Quality", "Codes"], [[s, metrics["quality"][s]["status"], ", ".join(metrics["quality"][s]["codes"]) or "-"] for s in REPLAY_SECTIONS])
+    rows: list[list[Any]] = []
+
+    def flatten(prefix: str, value: Any) -> None:
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                flatten(f"{prefix}.{key}", inner)
+        else:
+            rows.append([prefix, value])
+
+    for section in REPLAY_SECTIONS:
+        if metrics[section] is not None:
+            flatten(section, metrics[section])
+    lines += table(["Metric", "Value"], rows)
+    return lines
+
+
 class SyntheticRun:
     """Writes one fictional run in the launcher's shape: each logged event goes to the audit and, projected as by progress-ledger.ts, to progress.jsonl."""
 
@@ -2587,6 +3064,30 @@ def self_test_sources(root: Path) -> None:
     assert render_diagnostics(1, failed)
 
 
+def self_test_replay(root: Path) -> None:
+    """replay-metrics/v1: fixed keys, a link into a transcript area refused, and an unforeseen failure reported by its code only."""
+    marker = "SYNTH-REPLAY-MARKER-71c4"
+    r = SyntheticRun(root, "replay")
+    r.calls(r.call(1, 1, 5))
+    r.tool(6, 8, "j1", "job.run", "s", "domain-solver")
+    r.finish(10)
+    run_dir = r.write()
+    (run_dir / "evidence" / f"messages-{marker}.json").write_text(json.dumps([{"admitNo": 1, "finish": "length", "role": marker}]), encoding="utf-8")
+    (run_dir / "evidence" / "model-calls.json").symlink_to(f"messages-{marker}.json")
+    report = analyze_run(run_dir, False, True)
+    metrics = report.pop("replayMetrics")
+    assert report == analyze_run(run_dir), report
+    assert list(metrics) == ["schema", "sources", "quality", *REPLAY_SECTIONS] and metrics["schema"] == REPLAY_SCHEMA, metrics
+    assert metrics["sources"]["modelCalls"] == "forbidden" and metrics["quality"]["truncation"]["status"] == "unavailable", metrics
+    assert metrics["jobBurn"]["admitted"] == 1 and metrics["quality"]["knowledgeFunnel"] == {"status": "unavailable", "codes": ["event_absent"]}, metrics
+    assert marker not in json.dumps(metrics) and marker not in "\n".join(render_replay(1, metrics)), metrics
+    snap = RunSnapshot(run_dir.resolve(), True)
+    snap.status = None  # type: ignore[assignment]
+    failed = replay_metrics(snap)
+    assert all(failed["quality"][s] == {"status": "unavailable", "codes": ["replay_failed"]} and failed[s] is None for s in REPLAY_SECTIONS), failed
+    assert render_replay(1, failed)
+
+
 def self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="post-fix-verify-self-") as tmp:
         root = Path(tmp)
@@ -2936,7 +3437,7 @@ def self_test() -> None:
             assert f"| unknown | {shown} |" in s_md and "SYNTH-STATE-MARKER" not in json.dumps(s) + s_md, s_md
 
         # V13: `check --diagnostics` over fictional runs in the launcher's shape.
-        for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_concurrency, self_test_sources):
+        for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_concurrency, self_test_sources, self_test_replay):
             check(root)
 
     print("self-test ok")
@@ -2964,6 +3465,7 @@ def main() -> int:
     p_chk.add_argument("--repo", default=".", help="Repository path (used with --manifest).")
     p_chk.add_argument("--format", choices=("md", "json"), default="md")
     p_chk.add_argument("--diagnostics", action="store_true", help="Append timing, lifecycle, tool, termination and concurrency diagnostics per run.")
+    p_chk.add_argument("--replay-metrics", action="store_true", help="Append the replay-metrics/v1 failure indicators per run (six fixed sources).")
 
     args = parser.parse_args()
     if args.cmd == "snapshot":
@@ -2983,7 +3485,7 @@ def main() -> int:
         return 0 if res["ok"] else 1
 
     if args.cmd == "check":
-        report: dict[str, Any] = {"runs": [analyze_run(Path(p), args.diagnostics) for p in args.run_dirs]}
+        report: dict[str, Any] = {"runs": [analyze_run(Path(p), args.diagnostics, args.replay_metrics) for p in args.run_dirs]}
         exit_code = 0
         if args.manifest:
             mv = verify_manifest(Path(args.repo), Path(args.manifest))

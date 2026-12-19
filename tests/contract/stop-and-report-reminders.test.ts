@@ -92,10 +92,14 @@ describe('r21 §3: stop_and_report reminders for open hypotheses and post-Critic
     await critic(call);
     expect((await stop(call)).warnings).toEqual([openQ([q1.id, q2.id, q3.id])]);
     // Only answering or dropping a question (supersedes) clears it, whoever wrote it.
-    await note('recon-x', {...OPEN_QUESTION, status: 'dropped', supersedes: q1.id});
-    await note('recon-x', {...OPEN_QUESTION, status: 'answered', supersedes: q2.id});
-    expect((await stop(call)).warnings).toEqual([openQ([q3.id])]);
-    await call('root', 'recon.note', {challenge: 'X', slot: 'questions', text: 'coordinator question settled', status: 'answered', supersedes: q3.id});
+    const d1 = await note('recon-x', {...OPEN_QUESTION, status: 'dropped', supersedes: q1.id});
+    const a2 = await note('recon-x', {...OPEN_QUESTION, status: 'answered', supersedes: q2.id});
+    // V18: closures after the latest Critic note are listed until a later Critic note covers them.
+    const closures = (ids: number[]) => expect.stringContaining(`X: post_critic_question_closures [${ids.join(',')}]`);
+    expect((await stop(call)).warnings).toEqual([openQ([q3.id]), closures([d1.id, a2.id])]);
+    const a3 = await call('root', 'recon.note', {challenge: 'X', slot: 'questions', text: 'coordinator question settled', status: 'answered', supersedes: q3.id});
+    expect((await stop(call)).warnings).toEqual([closures([d1.id, a2.id, a3.id])]);
+    await critic(call, {reviewed_ids: [d1.id, a2.id, a3.id]});
     expect(await stop(call)).not.toHaveProperty('warnings');
     // Y's own review dates Y entries only.
     const fy = await note('solver-y', {slot: 'facts', text: 'synthetic fact on Y'});

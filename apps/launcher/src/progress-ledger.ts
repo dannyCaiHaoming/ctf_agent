@@ -40,7 +40,18 @@ interface LedgerNote {
   required_checks?: string[];
   /** Why a Coordinator stop_and_report skips the pending Critic/Engineer review (redacted before audit); suppresses the non-blocking review warnings. */
   skip_review_reason?: string;
+  /** V18 WP-P4: closed-set reason of a Coordinator stop_and_report; a role claim, never a success state (`solved` changes nothing). */
+  stop_reason_code?: StopReasonCode;
+  /** V18 WP-P4: at most three short risks the Coordinator or Critic could not verify (cleaned before audit). */
+  unverified_risks?: string[];
+  /** V18 WP-P2: Recovery Critic only; with a mode, review coverage follows the listed reviewed_ids alone (see criticReviewOf). */
+  review_mode?: ReviewMode;
 }
+export const STOP_REASON_CODES = ['solved', 'target_unreachable', 'budget_exhausted', 'time_reserve', 'channels_exhausted', 'hypotheses_exhausted', 'capability_gap', 'other'] as const;
+export type StopReasonCode = typeof STOP_REASON_CODES[number];
+export const REVIEW_MODES = ['triage', 'stop_review'] as const;
+export type ReviewMode = typeof REVIEW_MODES[number];
+export const PROGRESS_NOTE_RISKS_MAX = 3, PROGRESS_NOTE_RISK_CHARS = 120;
 
 export const PROGRESS_NOTE_CHALLENGE_MAX = 128, PROGRESS_NOTE_REVIEWED_MAX = 32, PROGRESS_NOTE_CHECKS_MAX = 3, PROGRESS_NOTE_CHECK_CHARS = 160, PROGRESS_NOTE_SKIP_REASON_CHARS = 300;
 
@@ -61,6 +72,11 @@ const STOP_REASONS = new Set(['completed', 'budget', 'deadline', 'error', 'user_
 const RUN_STATUSES = new Set(['completed', 'failed', 'budget_exceeded', 'deadline_exceeded', 'cancelled']);
 // V3 §2.1.3 fixed vocabularies of model.settled / model.retry facts; anything else is dropped, never echoed.
 const MODEL_OUTCOMES = new Set(['completed', 'request_timeout', 'stream_stalled', 'provider_error', 'cancelled', 'deadline_exceeded', 'budget_exceeded', 'local_error', 'incomplete']);
+// V18 stop.readiness / stop.gate blocker codes (control-service.ts STOP_BLOCKERS); anything else is dropped.
+const STOP_BLOCKER_CODES = ['unreviewed_refutations', 'post_critic_entries', 'post_critic_closed_questions', 'no_critic_review', 'critic_redirect_unexecuted',
+  'open_hypotheses', 'open_questions', 'proposed_candidates', 'latest_critic_zero_note'] as const;
+// V18 model.usage finish vocabulary (model-reliability.ts MODEL_USAGE_FINISHES).
+const MODEL_USAGE_FINISHES = new Set(['stop', 'length', 'tool-calls', 'content-filter', 'error', 'other', 'unknown']);
 const MODEL_TIMEOUT_SOURCES = new Set(['none', 'overall_deadline', 'request_timeout', 'stream_idle_timeout', 'provider_retry_limit']);
 // V4 §2.5 model.child_isolated facts: local stop reasons and stop-result states; anything else is dropped.
 const CHILD_ISOLATION_REASONS = new Set(['child_model_request_timeout', 'child_model_stream_stalled', 'child_provider_error']);
@@ -179,7 +195,7 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
 
 function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'progress.note') return role === 'recovery-critic' ? 'critic' : 'decision';
-  if (op === 'model.call' || op === 'model.settled' || op === 'model.retry' || op === 'model.child_isolated' || op === 'model.child_isolated.wake') return 'model';
+  if (op === 'model.call' || op === 'model.settled' || op === 'model.usage' || op === 'model.retry' || op === 'model.child_isolated' || op === 'model.child_isolated.wake') return 'model';
   if (op.startsWith('tool.') || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
   if (/^budget/.test(op) || op === 'solver.closure' || op === 'solver.closure.cap' || op === 'solver.closure.cap.wake' || op === 'static_analyst.cap' || op === 'static_analyst.cap.wake') return 'budget';
@@ -222,12 +238,32 @@ function ledgerNote(detail: Record<string, unknown>, redactions: readonly string
     ...(typeof detail.challenge === 'string' && detail.challenge ? { challenge: shortText(detail.challenge, redactions, PROGRESS_NOTE_CHALLENGE_MAX) } : {}),
     ...(Array.isArray(detail.reviewed_ids) ? { reviewed_ids: [...new Set(detail.reviewed_ids.filter((id): id is number => Number.isSafeInteger(id) && (id as number) > 0))].sort((a, b) => a - b).slice(0, PROGRESS_NOTE_REVIEWED_MAX) } : {}),
     ...(Array.isArray(detail.required_checks) ? { required_checks: detail.required_checks.filter((c): c is string => typeof c === 'string').slice(0, PROGRESS_NOTE_CHECKS_MAX).map(c => shortText(c, redactions, PROGRESS_NOTE_CHECK_CHARS)) } : {}),
-    ...(typeof detail.skip_review_reason === 'string' && detail.skip_review_reason ? { skip_review_reason: shortText(detail.skip_review_reason, redactions, PROGRESS_NOTE_SKIP_REASON_CHARS) } : {})
+    ...(typeof detail.skip_review_reason === 'string' && detail.skip_review_reason ? { skip_review_reason: shortText(detail.skip_review_reason, redactions, PROGRESS_NOTE_SKIP_REASON_CHARS) } : {}),
+    ...(typeof detail.stop_reason_code === 'string' && (STOP_REASON_CODES as readonly string[]).includes(detail.stop_reason_code) ? { stop_reason_code: detail.stop_reason_code as StopReasonCode } : {}),
+    ...(Array.isArray(detail.unverified_risks) ? { unverified_risks: detail.unverified_risks.filter((r): r is string => typeof r === 'string' && r.length > 0).slice(0, PROGRESS_NOTE_RISKS_MAX).map(r => shortText(r, redactions, PROGRESS_NOTE_RISK_CHARS)) } : {}),
+    ...(typeof detail.review_mode === 'string' && (REVIEW_MODES as readonly string[]).includes(detail.review_mode) ? { review_mode: detail.review_mode as ReviewMode } : {})
   };
 }
 
-/** A Critic progress.note reduced to what review closure needs: its sequence, the challenge it names and the ids it lists. */
-export interface CriticReview { seq: number; challenge?: string; reviewed_ids?: readonly number[] }
+/** A Critic progress.note reduced to what review closure needs: its sequence, the challenge it names, the ids it lists and its review mode. */
+export interface CriticReview { seq: number; challenge?: string; reviewed_ids?: readonly number[]; review_mode?: ReviewMode }
+/**
+ * V18 (R2-MF-03) review coverage matrix, the one constructor of a CriticReview from an admitted Critic note detail (or projected facts):
+ *
+ * | review_mode     | reviewed_ids absent              | reviewed_ids []  | reviewed_ids [ids]   |
+ * | absent (legacy) | covers every earlier entry       | covers none      | covers listed only   |
+ * | triage          | covers none                      | covers none      | covers listed only   |
+ * | stop_review     | covers none                      | covers none      | covers listed only   |
+ *
+ * With a mode the listed ids are the whole claim, so an absent list is normalized to an empty one here and every rule below needs no
+ * mode branch. Any applicable note still counts as a Critic review (no_critic_review) and as the boundary after which later entries are
+ * post-Critic writes; one that does not cover an entry never makes it disappear.
+ */
+export function criticReviewOf(seq: number, detail: Record<string, unknown>): CriticReview {
+  const mode = typeof detail.review_mode === 'string' && (REVIEW_MODES as readonly string[]).includes(detail.review_mode) ? detail.review_mode as ReviewMode : undefined;
+  const ids = Array.isArray(detail.reviewed_ids) ? detail.reviewed_ids.filter((id): id is number => typeof id === 'number') : mode ? [] : undefined;
+  return { seq, ...(typeof detail.challenge === 'string' && detail.challenge ? { challenge: detail.challenge } : {}), ...(ids ? { reviewed_ids: ids } : {}), ...(mode ? { review_mode: mode } : {}) };
+}
 /**
  * Review closure (role-review design §2.1), shared by the ledger and the control service: a refutation is reviewed when a later Critic note
  * applies to its challenge (the note names that challenge or names none) and either lists the entry id or lists no ids at all (legacy note,
@@ -236,21 +272,36 @@ export interface CriticReview { seq: number; challenge?: string; reviewed_ids?: 
 export function isRefutationReviewed(entry: { id: number; challenge: string | null | undefined; seq: number }, reviews: readonly CriticReview[]): boolean {
   return reviews.some(r => r.seq >= entry.seq && criticReviewApplies(r, entry.challenge) && (r.reviewed_ids === undefined || r.reviewed_ids.includes(entry.id)));
 }
+/**
+ * V18 (MF-09): per-entry post-Critic coverage, shared by stop readiness, warnings and the offline replay. An entry keeps its own audit seq: it is
+ * pending when an applicable Critic note came before it and no applicable note after it covers it (no ids listed: legacy, covers all; ids listed:
+ * only those; an empty list covers none). A later note that does not cover it never makes it disappear.
+ */
+export function isPostCriticPending(entry: { id: number; challenge: string | null | undefined; seq: number }, reviews: readonly CriticReview[]): boolean {
+  const applicable = reviews.filter(r => criticReviewApplies(r, entry.challenge));
+  return applicable.some(r => r.seq < entry.seq) && !applicable.some(r => r.seq > entry.seq && (r.reviewed_ids === undefined || r.reviewed_ids.includes(entry.id)));
+}
 export function criticReviewApplies(review: CriticReview, challenge: string | null | undefined): boolean {
   return review.challenge === undefined || review.challenge === challenge;
 }
 function criticReviews(live: readonly ProgressEvent[]): CriticReview[] {
-  return live.filter(event => event.kind === 'critic' && event.op === 'progress.note').map(event => {
-    const facts = object(event.facts);
-    return { seq: event.seq, ...(typeof facts.challenge === 'string' && facts.challenge ? { challenge: facts.challenge } : {}),
-      ...(Array.isArray(facts.reviewed_ids) ? { reviewed_ids: facts.reviewed_ids.filter((id): id is number => typeof id === 'number') } : {}) };
-  });
+  return live.filter(event => event.kind === 'critic' && event.op === 'progress.note').map(event => criticReviewOf(event.seq, object(event.facts)));
 }
 
 function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Record<string, unknown> {
   const detail = object(raw);
   switch (op) {
-    case 'model.call': return pick(detail, ['admitNo', 'maxOutputTokens', 'role', 'provider', 'model'], redactions);
+    case 'model.call': return pick(detail, ['admitNo', 'maxOutputTokens', 'hostProjectionBytes', 'role', 'provider', 'model'], redactions);
+    case 'model.usage': {
+      const facts = pick(detail, ['admitNo', 'maxOutputTokens'], redactions);
+      if (typeof detail.finish === 'string' && MODEL_USAGE_FINISHES.has(detail.finish)) facts.finish = detail.finish;
+      if (detail.availability === 'reported' || detail.availability === 'unavailable') facts.availability = detail.availability;
+      for (const key of ['input', 'output', 'reasoning'] as const) {
+        const v = detail[key];
+        if (v === null || typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) facts[key] = v;
+      }
+      return facts;
+    }
     case 'model.settled': case 'model.retry': {
       const facts = pick(detail, ['admitNo', 'attempt', 'retryAttempts', 'durationMs', 'cancelled', 'firstActivity'], redactions);
       for (const [key, vocabulary] of [['outcome', MODEL_OUTCOMES], ['timeoutSource', MODEL_TIMEOUT_SOURCES], ['providerErrorClass', MODEL_ERROR_CLASSES]] as const) {
@@ -289,6 +340,9 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
     }
     case 'solver.closure': {
       const facts = pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs', 'modelCalls', 'closureAfterModelCalls'], redactions);
+      // V18: descriptive only (the closure decision stays with the control service): the stagnation mode and the bounded family hash.
+      if (detail.stagnationMode === 'family_and_outcome') facts.stagnationMode = detail.stagnationMode;
+      if (typeof detail.familyFingerprint === 'string' && /^[0-9a-f]{1,32}$/.test(detail.familyFingerprint)) facts.familyFingerprint = detail.familyFingerprint;
       // V6 §2.1.3: turn wall-clock facts only as finite numbers; strings, booleans, arrays, null and NaN/Infinity never reach the projection.
       for (const key of ['turnElapsedMs', 'closureAfterTurnMs'] as const) {
         const v = detail[key];
@@ -334,14 +388,46 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       return { ...note, ...(note.capabilityGap ? { capabilityGap: note.capabilityGap } : {}) };
     }
     case 'progress.read': return pick(detail, ['limit', 'eventCount'], redactions);
-    case 'workbook.entry': return pick(detail, ['slot', 'id', 'sequence', 'status', 'supersedes', 'premises_tested', 'premises_assumed', 'tested_non_exec', 'evidence_kinds', 'has_test', 'text'], redactions);
+    case 'workbook.entry': {
+      const facts = pick(detail, ['slot', 'id', 'sequence', 'status', 'supersedes', 'premises_tested', 'premises_assumed', 'tested_non_exec', 'evidence_kinds', 'has_test', 'has_prediction', 'has_filter', 'text', 'scope_present', 'evidence_ref_count'], redactions);
+      if (detail.provenance_tier === 'exec' || detail.provenance_tier === 'static_only' || detail.provenance_tier === 'none') facts.provenance_tier = detail.provenance_tier;
+      return facts;
+    }
     case 'artifact.published': return pick(detail, ['ref', 'path', 'sha256', 'size'], redactions);
     case 'package.published': return pick(detail, ['ref', 'path', 'sha256', 'size'], redactions);
     case 'package.prepared': return pick(detail, ['preparation', 'directory', 'workspaceDirectory', 'manifestSha256'], redactions);
     case 'verification.registered': return pick(detail, ['challenge', 'version', 'result', 'judgment', 'mode', 'effectiveJudgment'], redactions);
     case 'verification.job.terminal': return pick(detail, ['job', 'state', 'exitCode', 'command'], redactions);
     case 'completion.saved': return pick(detail, ['challenge', 'version', 'result', 'judge', 'admission', 'captureResources', 'candidateSha256', 'candidateSize', 'state', 'solved', 'businessOutcome'], redactions);
-    case 'root.continuation': return pick(detail, ['sequence', 'assistantMessageID'], redactions);
+    case 'stop.readiness': {
+      const facts = pick(detail, ['remainingMs', 'activeChannels', 'skipReviewUsedWithActiveChannels', 'overflow', 'exemptChallenges', 'blockedChallenges', 'enforced'], redactions);
+      if (detail.status === 'ready' || detail.status === 'blocked' || detail.status === 'exempt') facts.status = detail.status;
+      const blockers = object(detail.blockers);
+      facts.blockers = Object.fromEntries(STOP_BLOCKER_CODES.flatMap(code => Number.isSafeInteger(blockers[code]) && (blockers[code] as number) >= 0 ? [[code, blockers[code]]] : []));
+      return facts;
+    }
+    case 'stop.gate': {
+      const facts = pick(detail, ['sequence', 'remainingMs', 'challenges'], redactions);
+      if (detail.action === 'continue' || detail.action === 'stop') facts.action = detail.action;
+      if (typeof detail.reason === 'string' && /^[a-z_]{1,32}$/.test(detail.reason)) facts.reason = detail.reason;
+      const blockers = object(detail.blockers);
+      if (Object.keys(blockers).length) facts.blockers = Object.fromEntries(STOP_BLOCKER_CODES.flatMap(code => Number.isSafeInteger(blockers[code]) && (blockers[code] as number) >= 0 ? [[code, blockers[code]]] : []));
+      return facts;
+    }
+    case 'root.continuation': return pick(detail, ['sequence', 'assistantMessageID', 'trigger'], redactions);
+    case 'knowledge.funnel': {
+      // V18 WP-P3: the fixed aggregate only (knowledge-funnel/v1): counts, bounded rates and one boolean; anything else is dropped.
+      const facts: Record<string, unknown> = {};
+      if (detail.schema === 'knowledge-funnel/v1') facts.schema = detail.schema;
+      const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+      for (const key of ['installedRefs', 'suggested', 'delivered', 'read', 'suggestedDelivered', 'suggestedRead'] as const) if (count(detail[key])) facts[key] = detail[key];
+      const rates = object(detail.rates), rate = (v: unknown) => v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1);
+      facts.rates = Object.fromEntries((['delivery', 'read'] as const).flatMap(key => rate(rates[key]) ? [[key, rates[key]]] : []));
+      const post = object(detail.postDeliveryEvents);
+      facts.postDeliveryEvents = Object.fromEntries((['newToolFamilies', 'workbookEntries', 'hypothesesWithTest'] as const).flatMap(key => count(post[key]) ? [[key, post[key]]] : []));
+      if (typeof detail.appliedProxyObserved === 'boolean') facts.appliedProxyObserved = detail.appliedProxyObserved;
+      return facts;
+    }
     case 'budget_reached': return pick(detail, ['observedTokens'], redactions);
     case 'stop_marked': return pick(detail, ['reason'], redactions);
     case 'target.unreachable': return pick(detail, ['state', 'challenge', 'origin', 'count', 'firstSeenAt', 'confirmedAt', 'clearedAt'], redactions);
@@ -359,6 +445,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   const tool = typeof facts.tool === 'string' ? facts.tool : undefined;
   if (record.op === 'model.call') return `model call admitted${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''}`;
   if (record.op === 'model.settled') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} ${String(facts.outcome ?? 'settled')}${typeof facts.providerErrorClass === 'string' ? ` (${facts.providerErrorClass})` : ''}`;
+  if (record.op === 'model.usage') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} usage ${String(facts.availability ?? 'unavailable')}${typeof facts.finish === 'string' ? ` (${facts.finish})` : ''}`;
   if (record.op === 'model.child_isolated') return `child session isolated${typeof facts.reason === 'string' ? ` (${facts.reason})` : ''}; run continues`;
   if (record.op === 'model.retry') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} provider retry${typeof facts.attempt === 'number' ? ` ${facts.attempt}` : ''}${typeof facts.providerErrorClass === 'string' ? ` (${facts.providerErrorClass})` : ''}`;
   if (record.op === 'tool.registered') return `${tool ?? 'tool'} started`;
@@ -370,7 +457,10 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'artifact.published' || record.op === 'package.published') return `${record.op} ${String(facts.ref ?? '')}`.trim();
   if (record.op === 'verification.registered') return `verification ${String(facts.effectiveJudgment ?? facts.judgment ?? facts.result ?? 'registered')}`;
   if (record.op === 'completion.saved') return `completion ${String(facts.businessOutcome ?? facts.state ?? 'saved')}${facts.solved === true ? ' solved' : ''}`;
+  if (record.op === 'stop.readiness') return `stop readiness: ${String(facts.status ?? 'unknown')}`;
+  if (record.op === 'stop.gate') return `stop gate: ${String(facts.action ?? 'observed')}${typeof facts.reason === 'string' ? ` (${facts.reason})` : ''}`;
   if (record.op === 'root.continuation') return `root length continuation #${String(facts.sequence ?? '')}`;
+  if (record.op === 'knowledge.funnel') return `knowledge funnel: delivered ${String(facts.delivered ?? 'unknown')}, read ${String(facts.read ?? 'unknown')} of ${String(facts.suggested ?? 'unknown')} suggested`;
   if (record.op === 'task.completion') return `child task ${String(facts.state ?? 'completed')}`;
   if (record.op === 'solver.closure') return `solver closure: ${String(facts.trigger ?? 'entered')}${typeof facts.streak === 'number' ? ` (${facts.streak} identical ${String(facts.tool ?? 'tool')} outcomes)` : ''}`;
   if (record.op === 'solver.closure.cap') return `solver closure cap: child stopped after ${typeof facts.closureCalls === 'number' ? facts.closureCalls : 'unknown'} post-closure model calls; run continues`;
@@ -605,7 +695,8 @@ function criticHistory(events: readonly ProgressEvent[]): Array<Record<string, u
   return [...buckets.values()].flat().sort((a, b) => a.event.seq - b.event.seq).map(({ event, note }) => {
     return { seq: event.seq, at: event.at, challenge: note.challenge ?? null, stage: note.stage, route: note.route, summary: note.summary,
       ...(note.blocker !== undefined ? { blocker: note.blocker } : {}), ...(note.nextAction !== undefined ? { nextAction: note.nextAction } : {}),
-      ...(note.reviewed_ids !== undefined ? { reviewed_ids: note.reviewed_ids } : {}), ...(note.required_checks !== undefined ? { required_checks: note.required_checks } : {}) };
+      ...(note.reviewed_ids !== undefined ? { reviewed_ids: note.reviewed_ids } : {}), ...(note.required_checks !== undefined ? { required_checks: note.required_checks } : {}),
+      ...(note.review_mode !== undefined ? { review_mode: note.review_mode } : {}) };
   });
 }
 
@@ -727,7 +818,7 @@ function terminalEvidence(events: readonly ProgressEvent[], summary: FinalSummar
 
 /** Review binding of a note as host-recorded identity: challenge and reviewed ids (both optional; legacy notes have neither). */
 function noteBinding(note: LedgerNote): string {
-  const parts = [...(note.challenge ? [`challenge=\`${note.challenge}\``] : []), ...(note.reviewed_ids ? [`reviewed_ids=[${note.reviewed_ids.join(',')}]`] : [])];
+  const parts = [...(note.challenge ? [`challenge=\`${note.challenge}\``] : []), ...(note.review_mode ? [`review_mode=${note.review_mode}`] : []), ...(note.reviewed_ids ? [`reviewed_ids=[${note.reviewed_ids.join(',')}]`] : [])];
   return parts.length ? `［${parts.join('; ')}］` : '';
 }
 function noteChecks(note: LedgerNote): string {
@@ -735,6 +826,10 @@ function noteChecks(note: LedgerNote): string {
 }
 function noteSkipReview(note: LedgerNote): string {
   return note.skip_review_reason ? `；跳過復核理由：${note.skip_review_reason}` : '';
+}
+/** V18: the closed stop reason code (a role claim, not a host fact) and the cleaned unverified risks. */
+function noteStopFacts(note: LedgerNote): string {
+  return `${note.stop_reason_code ? `；停止原因碼（角色自述）：${note.stop_reason_code}` : ''}${note.unverified_risks?.length ? `；未驗證風險：${note.unverified_risks.map((r, i) => `(${i + 1}) ${r}`).join(' ')}` : ''}`;
 }
 
 export function renderProgressMarkdown(events: readonly ProgressEvent[], summary: FinalSummary): string {
@@ -780,11 +875,11 @@ export function renderProgressMarkdown(events: readonly ProgressEvent[], summary
   lines.push('', '## Recovery Critic 判斷', '');
   const critic = notesOf(events, 'critic');
   if (!critic.length) lines.push('- 尚無 Recovery Critic 結構化判斷。');
-  else for (const { note } of critic) lines.push(`- **${note.route}**（${note.stage}）${noteBinding(note)}${note.summary}${note.blocker ? `；卡點：${note.blocker}` : ''}${note.repeatedRoute ? `；重複路線：${note.repeatedRoute}` : ''}${note.nextAction ? `；下一步：${note.nextAction}` : ''}${noteChecks(note)}`);
+  else for (const { note } of critic) lines.push(`- **${note.route}**（${note.stage}）${noteBinding(note)}${note.summary}${note.blocker ? `；卡點：${note.blocker}` : ''}${note.repeatedRoute ? `；重複路線：${note.repeatedRoute}` : ''}${note.nextAction ? `；下一步：${note.nextAction}` : ''}${noteChecks(note)}${noteStopFacts(note)}`);
   lines.push('', '## Coordinator 決策', '');
   const decisions = notesOf(events, 'decision');
   if (!decisions.length) lines.push('- 尚無 Coordinator 結構化決策。');
-  else for (const { note } of decisions) lines.push(`- **${note.route}**（${note.stage}）${noteBinding(note)}${note.summary}${note.nextAction ? `；下一步：${note.nextAction}` : ''}${noteChecks(note)}${noteSkipReview(note)}`);
+  else for (const { note } of decisions) lines.push(`- **${note.route}**（${note.stage}）${noteBinding(note)}${note.summary}${note.nextAction ? `；下一步：${note.nextAction}` : ''}${noteChecks(note)}${noteSkipReview(note)}${noteStopFacts(note)}`);
   lines.push('', '## 能力缺口候選', '');
   const gaps = [...critic, ...decisions].flatMap(({ note }) => note.capabilityGap ? [note.capabilityGap] : []);
   if (!gaps.length) lines.push('- 尚無已記錄的能力缺口。');
@@ -839,11 +934,30 @@ export function validateProgressNote(raw: unknown): LedgerNote {
     if (typeof value.skip_review_reason !== 'string' || !value.skip_review_reason.trim() || value.skip_review_reason.trim().length > PROGRESS_NOTE_SKIP_REASON_CHARS) throw new Error('invalid skip_review_reason');
     skip_review_reason = value.skip_review_reason.trim();
   }
+  let stop_reason_code: StopReasonCode | undefined;
+  if (value.stop_reason_code !== undefined) {
+    if (typeof value.stop_reason_code !== 'string' || !(STOP_REASON_CODES as readonly string[]).includes(value.stop_reason_code)) throw new Error(`progress stop_reason_code must be one of ${STOP_REASON_CODES.join('|')}`);
+    if (route !== 'stop_and_report') throw new Error('progress stop_reason_code is only accepted with route stop_and_report');
+    stop_reason_code = value.stop_reason_code as StopReasonCode;
+  }
+  let unverified_risks: string[] | undefined;
+  if (value.unverified_risks !== undefined) {
+    if (!Array.isArray(value.unverified_risks) || value.unverified_risks.length > PROGRESS_NOTE_RISKS_MAX
+      || !value.unverified_risks.every(r => typeof r === 'string' && r.trim().length > 0 && r.trim().length <= PROGRESS_NOTE_RISK_CHARS))
+      throw new Error(`progress unverified_risks must be at most ${PROGRESS_NOTE_RISKS_MAX} non-empty risks of at most ${PROGRESS_NOTE_RISK_CHARS} characters`);
+    unverified_risks = (value.unverified_risks as string[]).map(r => r.trim());
+  }
+  let review_mode: ReviewMode | undefined;
+  if (value.review_mode !== undefined) {
+    if (typeof value.review_mode !== 'string' || !(REVIEW_MODES as readonly string[]).includes(value.review_mode)) throw new Error(`progress review_mode must be one of ${REVIEW_MODES.join('|')}`);
+    review_mode = value.review_mode as ReviewMode;
+  }
   return { stage, route: route as LedgerNote['route'], summary,
     ...(typeof value.blocker === 'string' ? { blocker: value.blocker.trim() } : {}),
     ...(typeof value.repeatedRoute === 'string' ? { repeatedRoute: value.repeatedRoute.trim() } : {}),
     ...(typeof value.nextAction === 'string' ? { nextAction: value.nextAction.trim() } : {}),
     ...(capabilityGap ? { capabilityGap } : {}),
     ...(challenge !== undefined ? { challenge } : {}), ...(reviewed_ids !== undefined ? { reviewed_ids } : {}), ...(required_checks !== undefined ? { required_checks } : {}),
-    ...(skip_review_reason !== undefined ? { skip_review_reason } : {}) };
+    ...(skip_review_reason !== undefined ? { skip_review_reason } : {}), ...(stop_reason_code !== undefined ? { stop_reason_code } : {}),
+    ...(unverified_risks !== undefined ? { unverified_risks } : {}), ...(review_mode !== undefined ? { review_mode } : {}) };
 }

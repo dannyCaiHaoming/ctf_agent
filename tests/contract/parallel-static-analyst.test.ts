@@ -404,3 +404,50 @@ describe('V14-2B attribution in the progress ledger and the offline diagnostics'
     expect(concurrency.backgroundDeliveries).toMatchObject({ dispatched: 2, stopped: 1, wakeSent: 1 });
   });
 });
+
+describe('V18 static-analyst last allowed call reminder (MF-15)', () => {
+  const cap = (calls: number) => fixture({ budget: { ...ON, staticAnalystMaxModelCalls: calls } });
+  const LAST = { state: 'last_allowed_call', remaining_calls: 1, message: expect.stringContaining('next admitted model call is the last one allowed') };
+
+  it('max=1: the first full projection already says the next admitted call is the last; projecting consumes no call', async () => {
+    const f = cap(1);
+    await f.dispatch('a', { role: ROLE });
+    const full = await f.project('a', 'chat.message'), body = parseContext(full.text);
+    expect(body).toMatchObject({ mode: 'full', state: { closure: LAST } });
+    expect(Object.keys(body.state)).toEqual(['publications', 'closure']);
+    expect(f.c.admitted).toBe(0);
+    expect(await f.model('a')).toBe('allowed');
+    expect(await f.model('a')).toBe(REFUSED);
+  });
+
+  it('one call left: a delta carries state.closure alone, a retry with no new data is unchanged, compaction repeats it in full', async () => {
+    const f = cap(3);
+    await f.dispatch('a', { role: ROLE });
+    const first = await f.project('a', 'chat.message');
+    expect(parseContext(first.text).state).not.toHaveProperty('closure');
+    expect(await f.model('a')).toBe('allowed');
+    // Two calls left: nothing changed for the projection.
+    expect(await f.project('a', 'tool.execute.after', first.version)).toEqual({ version: first.version, unchanged: true });
+    expect(await f.model('a')).toBe('allowed');
+    const delta = await f.project('a', 'tool.execute.after', first.version), changed = parseContext(delta.text);
+    expect(changed).toEqual({ mode: 'delta', version: delta.version, base_version: first.version, state: { closure: LAST } });
+    // A retried request sees the same count: same version, no repeat.
+    expect(await f.project('a', 'tool.execute.after', delta.version)).toEqual({ version: delta.version, unchanged: true });
+    expect(parseContext((await f.project('a', 'compacting')).text)).toMatchObject({ mode: 'full', state: { closure: LAST } });
+    expect(f.c.admitted).toBe(2);
+    expect(await f.model('a')).toBe('allowed');
+    expect(await f.model('a')).toBe(REFUSED);
+  });
+
+  it('a reminder that no longer applies (fresh execution count) cannot be expressed as a delta: full projection without it', async () => {
+    const f = cap(2);
+    await f.dispatch('a', { role: ROLE });
+    expect(await f.model('a')).toBe('allowed');
+    const shown = await f.project('a', 'chat.message');
+    expect(parseContext(shown.text).state.closure).toMatchObject({ state: 'last_allowed_call' });
+    [...(f.c as any).executions.values()].find((e: any) => e.childID === 'a').modelCalls = 0; // a resumed execution starts its own count
+    const next = parseContext((await f.project('a', 'tool.execute.after', shown.version)).text);
+    expect(next.mode).toBe('full');
+    expect(next.state).not.toHaveProperty('closure');
+  });
+});

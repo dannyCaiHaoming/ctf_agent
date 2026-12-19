@@ -10,6 +10,7 @@ import {
 } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
+import { digest } from '../../apps/launcher/src/investigation-context.js';
 import { agentPermission, createPluginHarness, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
@@ -73,9 +74,10 @@ describe('V8-2 critic_history projection', () => {
     const before = await f.prepare('critic');
     expect(before.body.mode).toBe('full');
     expect(before.body).not.toHaveProperty('critic_history');
-    // Without history (and without other extras) the version stays the bare workbook hash.
+    // Without history the version covers the workbook and (V18) the host_facts block only: no history hash is part of it.
     const bases = (f.service as any).coordinatorBases.get('critic').get(before.res.version);
-    expect(bases.base.hash).toBe(before.res.version);
+    expect(Object.keys(bases).sort()).toEqual(['base', 'hostFactsHash']);
+    expect(before.res.version).toBe(digest({ workbook: bases.base.hash, host_facts: bases.hostFactsHash }));
     expect(bases).not.toHaveProperty('criticHistoryHash');
 
     await f.criticNote({ challenge: 'X' });

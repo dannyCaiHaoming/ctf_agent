@@ -35,7 +35,9 @@ export const SEARCH_SNIPPET_CHARS = 200;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 /** Thrown for any refusal; callers turn `code` into a fixed denial message. */
-export class WorkspaceRefused extends Error { constructor(readonly code: string) { super(code); } }
+export class WorkspaceRefused extends Error { constructor(readonly code: string, readonly hint?: string) { super(code); } }
+/** V18 WP-P1: fixed hint of a `workspace path` refusal whose middle segment is a regular file (for example an archive); decided by `walk()` only. */
+export const WORKSPACE_FILE_SEGMENT_HINT = 'a middle segment of path is a regular file (such as an archive), not a directory: extract it into work/ with job.run, then read the extracted files there.';
 
 function refuse(code: string): never { throw new WorkspaceRefused(code); }
 
@@ -58,6 +60,23 @@ function splitWorkspaceDirPath(path: unknown): { segments: string[]; hadTrailing
     return { segments: splitWorkspacePath(path.slice(0, -1)), hadTrailingSlash: true };
   }
   return { segments: splitWorkspacePath(path), hadTrailingSlash: false };
+}
+
+/**
+ * V18 WP-P1: the pure path-shape check of a workspace tool's arguments, exactly the shape rules its execution applies first (no filesystem
+ * access, so it can run in `tool.before`). Whatever passes here may still be refused by the filesystem walk at execution.
+ */
+export function validateWorkspaceArgsShape(tool: string, args: Record<string, unknown>): void {
+  // Only supplied paths are prejudged; a missing argument is left to execution, which refuses it with the same code.
+  const given = (value: unknown) => value !== undefined && value !== null;
+  switch (tool) {
+    case 'workspace.list': case 'workspace.search': if (given(args.path)) splitWorkspaceDirPath(args.path); return;
+    // A `published/` read is matched by the control service's own ref pattern at execution, so its shape is not prejudged here.
+    case 'workspace.read': if (!given(args.path) || typeof args.path === 'string' && args.path.startsWith('published/')) return; splitWorkspacePath(args.path); return;
+    case 'workspace.write': if (given(args.path)) splitWorkspacePath(args.path); return;
+    case 'workspace.view': if (given(args.path) && splitWorkspacePath(args.path).length < 2) refuse('workspace path'); return;
+    case 'workspace.diff': if (given(args.a)) splitWorkspacePath(args.a); if (given(args.b)) splitWorkspacePath(args.b); return;
+  }
 }
 
 const byName = (a: { name: string }, b: { name: string }) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -91,7 +110,11 @@ async function walk(realRoot: string, segments: string[], creating: boolean): Pr
       await mkdir(current).catch(() => refuse('workspace path'));
       continue;
     }
-    if (details.isSymbolicLink() || (!last && !details.isDirectory())) refuse('workspace path');
+    if (details.isSymbolicLink()) refuse('workspace path');
+    if (!last && !details.isDirectory()) {
+      if (details.isFile()) throw new WorkspaceRefused('workspace path', WORKSPACE_FILE_SEGMENT_HINT);
+      refuse('workspace path');
+    }
   }
   return { abs: current, details };
 }

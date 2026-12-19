@@ -269,6 +269,30 @@ const LEGACY_SILENT_TOOL_CALL = 'tool-call';
 /** V15: v2.5.1 live tool-argument stream (`session.tool.input.started/delta/ended`); refreshes activity, never defers idle. */
 export const TOOL_CALL_DELTA = 'tool-call-delta';
 
+/**
+ * V18 WP-P1: truncation counts over the final call records. `emptyOutputLength` needs reported usage with output 0; an unavailable usage is
+ * never read as 0. `byRole` keys are the admitted role names.
+ */
+export interface TruncationStats { total: number; length: number; emptyOutputLength: number; byRole: Record<string, { total: number; length: number }> }
+export function truncationStats(records: readonly ModelCallRecord[]): TruncationStats {
+  const byRole: Record<string, { total: number; length: number }> = {};
+  let length = 0, emptyOutputLength = 0;
+  for (const r of records) {
+    const row = byRole[r.role] ??= { total: 0, length: 0 };
+    row.total++;
+    if (r.finish !== 'length') continue;
+    row.length++; length++;
+    if (r.observedUsage.availability === 'reported' && r.observedUsage.output === 0) emptyOutputLength++;
+  }
+  return { total: records.length, length, emptyOutputLength, byRole };
+}
+/** V18: closed `finish` vocabulary of the `model.usage` audit fact; a missing finish is `unknown`, anything else `other`. */
+export const MODEL_USAGE_FINISHES = ['stop', 'length', 'tool-calls', 'content-filter', 'error', 'other', 'unknown'] as const;
+export function modelUsageFinish(finish: string | null): typeof MODEL_USAGE_FINISHES[number] {
+  if (finish === null) return 'unknown';
+  return (MODEL_USAGE_FINISHES as readonly string[]).includes(finish) ? finish as typeof MODEL_USAGE_FINISHES[number] : 'other';
+}
+
 export class ModelReliabilityTracker {
   readonly config: ModelReliabilityConfig;
   private readonly records: Internal[] = [];
@@ -494,7 +518,8 @@ export class ModelReliabilityTracker {
       finalTaskState: finalStatus,
       finalFailureCategory: finalFailureCategoryFor(stopReason ?? null),
       cancelled: stopReason === 'user_cancelled',
-      childIsolatedStops: this.childIsolatedStops
+      childIsolatedStops: this.childIsolatedStops,
+      truncationStats: truncationStats(records)
     };
   }
 

@@ -7,6 +7,8 @@ export interface ChildResult {
   userMessageID: string | null; assistantMessageID: string | null;
   finish: string | null; completed: boolean; textChars: number; hasError: boolean;
   completeness: 'complete' | 'incomplete' | 'unknown'; reason: string; observedAt: number;
+  /** V18: `finish=length` steps of this result (ignored empty intermediate steps plus the chosen one); present only when intermediate steps were ignored. */
+  lengthSteps?: number;
 }
 export type ChildMessage = {
   info: { id?: string; sessionID?: string; role: string; parentID?: string; finish?: string; error?: unknown; time?: { created?: number; completed?: number } };
@@ -50,23 +52,30 @@ export function classifyChildResult(messages: readonly ChildMessage[], childID: 
   const assistants=[...unique.values()].filter(m=>m.role==='assistant'&&m.parentID===source.userMessageID);
   if(!assistants.length) return {...result,reason:'missing_assistant'};
   let assistant=assistants[0]!;
+  const intermediate=new Set<ReturnType<typeof projection>>();
   if(assistants.length>1) {
     const ambiguous = {...result,reason:'multiple_assistants'};
     if(!ordinaryCompleted) return ambiguous;
     const terminals=assistants.filter(m=>!m.tools.length && !m.hasError && finiteTime(m.completed) && (m.finish==='stop'||m.finish==='length'));
-    if(terminals.length!==1) return ambiguous;
-    assistant=terminals[0]!;
-    if(!finiteTime(assistant.created) || !finiteTime(assistant.completed) || assistant.created>assistant.completed) return ambiguous;
+    if(!terminals.length) return ambiguous;
+    // V18: earlier empty `length` steps are intermediate only when every terminal is strictly ordered (no tie, no overlap); the last one decides.
+    const ordered=[...terminals].sort((a,b)=>(a.created??0)-(b.created??0));
+    if(ordered.some(m=>!finiteTime(m.created) || !finiteTime(m.completed) || m.created>m.completed) ||
+      ordered.some((m,i)=>i>0 && !(ordered[i-1]!.completed! < m.created!)) ||
+      ordered.slice(0,-1).some(m=>m.finish!=='length' || m.text.trim()!=='')) return ambiguous;
+    for(const m of ordered.slice(0,-1)) intermediate.add(m);
+    assistant=ordered.at(-1)!;
     for(const step of assistants) {
-      if(step===assistant) continue;
+      if(step===assistant || intermediate.has(step)) continue;
       if(step.hasError || !step.tools.length || !['tool-calls','stop','length'].includes(step.finish??'') ||
-        !finiteTime(step.created) || !finiteTime(step.completed) || step.created>step.completed || step.completed>assistant.created ||
+        !finiteTime(step.created) || !finiteTime(step.completed) || step.created>step.completed || step.completed>assistant.created! ||
         step.tools.some(t=>!['completed','error'].includes(t.status??'') || t.providerExecuted!==false || t.interrupted!==false)) return ambiguous;
     }
   }
   result.assistantMessageID=assistant.id;result.finish=assistant.finish;
   result.completed=finiteTime(assistant.completed);
   result.textChars=assistant.text.length;result.hasError=assistant.hasError;
+  if(intermediate.size>0)result.lengthSteps=intermediate.size+(assistant.finish==='length'?1:0);
   if(result.hasError){result.completeness='incomplete';result.reason='error';}
   else if(!result.completed)result.reason='not_completed';
   // Even a single stop-with-tools message is still a tool step, not a report.

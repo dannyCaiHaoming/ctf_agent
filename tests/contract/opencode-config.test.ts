@@ -446,7 +446,7 @@ describe('MVP-2 #2 runtime agent model overrides', () => {
       expect(audit.map((r: { detail: unknown }) => r.detail)).toEqual(admissions.map((r: { detail: unknown }) => r.detail));
       const reply = (rawExplicit as { result: Record<string, unknown> }).result;
       expect(Object.keys(reply).sort()).toEqual(['admitNo', 'maxOutputTokens', 'role']);
-      expect(admissions[1].detail).toEqual({ ...reply, observedProvider: 'fake', observedModel: 'model' });
+      expect(admissions[1].detail).toEqual({ ...reply, hostProjectionBytes: 0, observedProvider: 'fake', observedModel: 'model' });
     });
   });
 

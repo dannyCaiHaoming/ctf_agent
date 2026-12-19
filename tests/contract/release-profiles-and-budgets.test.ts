@@ -671,3 +671,89 @@ describe('V14 launch() and the shipped profiles', () => {
     for (const key of V14_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// V18 WP-P1/P5 hardening budget fields (docs/superpowers/specs/2026-12-19-design-v18-p0-p5-reliability-workflow-and-context-hardening.md):
+// schema, loader and ControlService agree; launch() forwards only present fields and records one stop.readiness at a normal stop.
+const V18_FIELDS = ['verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'enforceStopGate', 'stopGateMinCriticMs', 'stopGateMaxContinuations', 'roleMaxOutputTokens', 'maxRootContinuations'] as const;
+const v18Profile = (budget: Record<string, unknown>) =>
+  syntheticProfile({ profileId: 'synthetic-v18', base: { wallClockMs: 700_000, maxSteps: 5, maxToolJobs: 3, maxObservableTokens: 10_000 }, budget });
+
+describe('V18 hardening budget fields: schema, loader and ControlService agree', () => {
+  const budgetSchema = () => readJson('config/release-profile.schema.json').properties.budget;
+  const loadV18 = (budget: Record<string, unknown>) => loadReleaseProfile(v18Profile(budget).file);
+  const VALID = { verificationJobReserve: 1, solverTurnMaxJobs: 2, stagnationMode: 'family_and_outcome', enforceStopGate: true, stopGateMinCriticMs: 30_000,
+    stopGateMaxContinuations: 2, roleMaxOutputTokens: { coordinator: 4_096, 'domain-solver': 256 }, maxRootContinuations: 0 };
+  const INVALID: Array<[string, Record<string, unknown>]> = [
+    ['verificationJobReserve', { verificationJobReserve: 3 }], ['verificationJobReserve', { verificationJobReserve: -1 }],
+    ['solverTurnMaxJobs', { solverTurnMaxJobs: 4 }], ['solverTurnMaxJobs', { solverTurnMaxJobs: 0 }],
+    ['stagnationMode', { stagnationMode: 'family' }], ['enforceStopGate', { enforceStopGate: 'true' }],
+    ['stopGateMinCriticMs', { stopGateMinCriticMs: 600_001 }], ['stopGateMaxContinuations', { stopGateMaxContinuations: 3 }],
+    ['maxRootContinuations', { maxRootContinuations: 6 }], ['roleMaxOutputTokens.recon', { roleMaxOutputTokens: { recon: 131_073 } }],
+    ['roleMaxOutputTokens.unknown', { roleMaxOutputTokens: { root: 1_000 } }]];
+
+  it('every field is optional and declared; absent fields stay absent', async () => {
+    for (const key of V18_FIELDS) expect(budgetSchema().properties, key).toHaveProperty(key);
+    expect(budgetSchema().dependentRequired).toMatchObject({ verificationJobReserve: ['maxToolJobs'], solverTurnMaxJobs: ['maxToolJobs'] });
+    const plain = (await loadV18({})).budget as unknown as Record<string, unknown>;
+    for (const key of V18_FIELDS) expect(plain[key], key).toBeUndefined();
+    expect((await loadV18(VALID)).budget).toMatchObject(VALID);
+    expect(validate(budgetSchema(), { ...readJson('config/release-profile.eval-smoke.example.json').budget, maxToolJobs: 3, ...VALID })).toEqual([]);
+    expect(() => construct({ maxToolJobs: 3, ...VALID })).not.toThrow();
+  });
+
+  it.each(INVALID)('refuses %s in the loader and the constructor', async (field, bad) => {
+    await expect(loadV18(bad)).rejects.toThrow(`invalid budget.${field}`);
+    expect(() => construct({ maxToolJobs: 3, ...bad })).toThrow(`invalid budget.${field}`);
+  });
+
+  it('the schema refuses an unknown role and the job fields without maxToolJobs', () => {
+    expect(validate(budgetSchema(), { ...readJson('config/release-profile.eval-smoke.example.json').budget, maxToolJobs: 3, roleMaxOutputTokens: { root: 1_000 } })).toContain('$.roleMaxOutputTokens: unknown key root');
+    const { maxToolJobs: _drop, ...noJobs } = { ...readJson('config/release-profile.eval-smoke.example.json').budget, maxToolJobs: 3 } as Record<string, unknown>;
+    expect(validate(budgetSchema(), { ...noJobs, verificationJobReserve: 0 })).toContain('$: verificationJobReserve requires maxToolJobs');
+    expect(validate(budgetSchema(), { ...noJobs, solverTurnMaxJobs: 1 })).toContain('$: solverTurnMaxJobs requires maxToolJobs');
+  });
+});
+
+describe('V18 launch() forwarding and stop readiness', () => {
+  async function launchedService(budget: Record<string, unknown>) {
+    const seen = answeringEngine();
+    const p = v18Profile(budget);
+    mkdirSync(join(p.dir, 'runs'));
+    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    return seen() as any;
+  }
+
+  it('forwards present fields only and records one stop.readiness audit at the normal stop', async () => {
+    const service = await launchedService({ verificationJobReserve: 1, maxRootContinuations: 1 });
+    expect(service.options.budget).toMatchObject({ verificationJobReserve: 1, maxRootContinuations: 1 });
+    for (const key of V18_FIELDS.filter(k => k !== 'verificationJobReserve' && k !== 'maxRootContinuations')) expect(service.options.budget[key], key).toBeUndefined();
+    const readiness = service.audit.filter((a: any) => a.op === 'stop.readiness');
+    expect(readiness).toHaveLength(1);
+    expect(Object.keys(readiness[0].detail.blockers).sort()).toEqual(['critic_redirect_unexecuted', 'latest_critic_zero_note', 'no_critic_review', 'open_hypotheses', 'open_questions',
+      'post_critic_closed_questions', 'post_critic_entries', 'proposed_candidates', 'unreviewed_refutations']);
+    expect(readiness[0].detail).toMatchObject({ enforced: false, skipReviewUsedWithActiveChannels: false });
+    expect(['ready', 'blocked', 'exempt']).toContain(readiness[0].detail.status);
+  });
+
+  it('enforceStopGate: one bounded continuation at the normal stop, then the stop proceeds; readiness is still recorded once', async () => {
+    const seen = answeringEngine();
+    const p = v18Profile({ enforceStopGate: true, stopGateMinCriticMs: 30_000 });
+    mkdirSync(join(p.dir, 'runs'));
+    const result = await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 120_000 });
+    const service = seen() as any;
+    const gates = service.audit.filter((a: any) => a.op === 'stop.gate').map((a: any) => [a.detail.action, a.detail.reason]);
+    expect(gates[0]).toEqual(['continue', 'blocked']);
+    expect(gates.slice(1).every(([action]: string[]) => action === 'stop')).toBe(true);
+    expect(gates.filter(([action]: string[]) => action === 'continue')).toHaveLength(1);
+    expect(service.audit.filter((a: any) => a.op === 'stop.readiness')).toHaveLength(1);
+    expect(service.audit.find((a: any) => a.op === 'stop.readiness').detail).toMatchObject({ enforced: true, status: 'blocked' });
+    expect(result.status).toBe('completed');
+  }, 30_000);
+
+  it('no shipped profile and no frozen expectation carries a V18 field', () => {
+    const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
+    for (const name of shipped) for (const key of V18_FIELDS) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, `${name} ${key}`).not.toHaveProperty(key);
+    for (const key of V18_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
+  });
+});

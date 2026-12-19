@@ -66,7 +66,8 @@ function rawClient(impl: Record<string, (...args: any[]) => any> = {}) {
       switchAgent: fn('session.switchAgent', () => ({})),
       prompt: fn('session.prompt', () => ({})),
       synthetic: fn('session.synthetic', () => ({})),
-      interrupt: fn('session.interrupt', () => ({ interrupted: true }))
+      interrupt: fn('session.interrupt', () => ({ interrupted: true })),
+      compact: fn('session.compact', (input: any) => ({ id: input.id, sessionID: input.sessionID, type: 'compaction', time: { created: 1 }, payload: {}, delivery: input.delivery ?? 'steer' }))
     }
   };
   return { raw: raw as RawOpenCodeClient, calls: (key: string) => calls.get(key) ?? [] };
@@ -698,6 +699,104 @@ describe('V15 group 5: abort semantics', () => {
     const timedOut = wrapV2Client(timeout.raw, '/dir');
     const aborted = new AbortController(); aborted.abort();
     await expect(timedOut.session.abort({ sessionID: 's1' }, { signal: aborted.signal })).rejects.toThrow();
+  });
+});
+
+describe('V18 WP-P5a: session.compact thin wrapper (bridge contract only)', () => {
+  const compaction = (id: string, sessionID = 's1') => ({ id, sessionID, type: 'compaction', time: { created: 1 }, payload: {}, delivery: 'steer' });
+
+  it('forwards the public SessionCompactInput with one fixed id and the caller signal, and returns the SessionInboxCompaction', async () => {
+    const fake = rawClient();
+    const client = wrapV2Client(fake.raw, '/dir');
+    const controller = new AbortController();
+    const fixed = await client.session.compact({ sessionID: 's1', id: 'msg_compact', delivery: 'queue' }, { signal: controller.signal });
+    expect(fixed.data).toEqual({ state: 'enqueued', id: 'msg_compact', confirmedBy: 'reply',
+      compaction: { id: 'msg_compact', sessionID: 's1', type: 'compaction', time: { created: 1 }, payload: {}, delivery: 'queue' } });
+    expect(fake.calls('session.compact')[0]).toEqual([{ sessionID: 's1', id: 'msg_compact', delivery: 'queue' }, { signal: controller.signal }]);
+    const generated = await client.session.compact({ sessionID: 's1' });
+    expect(generated.data.id).toMatch(/^msg_/);
+    expect(fake.calls('session.compact')[1]).toEqual([{ sessionID: 's1', id: generated.data.id }, undefined]);
+    await expect(client.session.compact({ sessionID: 's1', id: 'bad-id' })).rejects.toThrow(/id must start with msg_/);
+    await expect(client.session.compact({ sessionID: '' })).rejects.toThrow(/sessionID is required/);
+    await expect(client.session.compact({ sessionID: 's1', delivery: 'later' as any })).rejects.toThrow(/delivery must be steer or queue/);
+    expect(fake.calls('session.compact')).toHaveLength(2);
+    // Nothing else is called on success, and existing operations keep their own shapes.
+    expect(fake.calls('session.inbox.list')).toHaveLength(0);
+    expect(fake.calls('session.prompt')).toHaveLength(0);
+  });
+
+  it('serializes with promptAsync in the same per-session queue and leaves other sessions independent', async () => {
+    const order: string[] = [];
+    const gate = deferred();
+    const fake = rawClient({
+      'session.prompt': async (input: any) => { order.push(`prompt-start:${input.id}`); await gate.promise; order.push(`prompt-end:${input.id}`); return {}; },
+      'session.compact': async (input: any) => { order.push(`compact:${input.sessionID}:${input.id}`); return compaction(input.id, input.sessionID); }
+    });
+    const client = wrapV2Client(fake.raw, '/dir');
+    const prompt = client.session.promptAsync({ sessionID: 's1', messageID: 'msg_p', parts: [{ type: 'text', text: 'go' }] });
+    const compact = client.session.compact({ sessionID: 's1', id: 'msg_c' });
+    const other = client.session.compact({ sessionID: 's2', id: 'msg_o' });
+    await settle();
+    expect(order).toEqual(['prompt-start:msg_p', 'compact:s2:msg_o']);
+    gate.resolve();
+    await prompt;
+    expect((await compact).data.state).toBe('enqueued');
+    expect((await other).data.state).toBe('enqueued');
+    expect(order).toEqual(['prompt-start:msg_p', 'compact:s2:msg_o', 'prompt-end:msg_p', 'compact:s1:msg_c']);
+  });
+
+  it('a pre-aborted signal sends nothing; an abort or timeout mid-request stays unknown without a status read or a second enqueue', async () => {
+    const fake = rawClient({ 'session.compact': async (_input: any, opts: any) => { opts?.signal?.throwIfAborted(); throw new Error('unreachable'); } });
+    const client = wrapV2Client(fake.raw, '/dir');
+    const aborted = new AbortController(); aborted.abort();
+    expect((await client.session.compact({ sessionID: 's1', id: 'msg_a' }, { signal: aborted.signal })).data).toEqual({ state: 'not_sent', id: 'msg_a', reason: 'aborted' });
+    expect(fake.calls('session.compact')).toHaveLength(0);
+
+    const slow = rawClient({ 'session.compact': (_input: any, opts: any) =>
+      new Promise((_, reject) => opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true })) });
+    const slowClient = wrapV2Client(slow.raw, '/dir');
+    const timeout = new AbortController();
+    const result = slowClient.session.compact({ sessionID: 's1', id: 'msg_t' }, { signal: timeout.signal });
+    await settle();
+    timeout.abort(new DOMException('timed out', 'TimeoutError'));
+    expect((await result).data).toEqual({ state: 'unknown', id: 'msg_t', reason: 'aborted' });
+    expect(slow.calls('session.compact')).toHaveLength(1);
+    expect(slow.calls('session.inbox.list')).toHaveLength(0);
+  });
+
+  it('a failed request checks the inbox once for the same id: a hit confirms, a miss, a foreign entry or a failed check stays unknown', async () => {
+    let inbox: unknown = [];
+    let inboxFails = false;
+    const fake = rawClient({
+      'session.compact': () => { throw new Error('lost response'); },
+      'session.inbox.list': () => { if (inboxFails) throw new Error('inbox down'); return inbox; }
+    });
+    const client = wrapV2Client(fake.raw, '/dir');
+    const controller = new AbortController();
+    inbox = [{ id: 'msg_x', type: 'user' }, compaction('msg_other'), compaction('msg_r')];
+    expect((await client.session.compact({ sessionID: 's1', id: 'msg_r' }, { signal: controller.signal })).data)
+      .toEqual({ state: 'enqueued', id: 'msg_r', compaction: compaction('msg_r'), confirmedBy: 'inbox' });
+    expect(fake.calls('session.inbox.list')[0]).toEqual([{ sessionID: 's1' }, { signal: controller.signal }]);
+    inbox = [compaction('msg_other'), { id: 'msg_m', type: 'user' }];
+    expect((await client.session.compact({ sessionID: 's1', id: 'msg_m' })).data).toEqual({ state: 'unknown', id: 'msg_m', reason: 'error' });
+    inbox = { not: 'an array' };
+    expect((await client.session.compact({ sessionID: 's1', id: 'msg_n' })).data).toEqual({ state: 'unknown', id: 'msg_n', reason: 'error' });
+    inboxFails = true;
+    expect((await client.session.compact({ sessionID: 's1', id: 'msg_f' })).data).toEqual({ state: 'unknown', id: 'msg_f', reason: 'error' });
+    // One enqueue attempt per call, never a retry.
+    expect(fake.calls('session.compact').map(c => c[0].id)).toEqual(['msg_r', 'msg_m', 'msg_n', 'msg_f']);
+    expect(fake.calls('session.inbox.list')).toHaveLength(4);
+  });
+
+  it.each([
+    ['null', null], ['wrong id', { id: 'msg_else', type: 'compaction' }], ['wrong type', { id: 'msg_w', type: 'user' }],
+    ['foreign session', { id: 'msg_w', sessionID: 's9', type: 'compaction' }], ['array', []]
+  ])('a malformed reply (%s) is unknown and is not re-enqueued', async (_name, reply) => {
+    const fake = rawClient({ 'session.compact': () => reply });
+    const client = wrapV2Client(fake.raw, '/dir');
+    expect((await client.session.compact({ sessionID: 's1', id: 'msg_w' })).data).toEqual({ state: 'unknown', id: 'msg_w', reason: 'malformed_reply' });
+    expect(fake.calls('session.compact')).toHaveLength(1);
+    expect(fake.calls('session.inbox.list')).toHaveLength(0);
   });
 });
 

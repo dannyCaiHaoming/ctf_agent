@@ -149,7 +149,7 @@ export interface ReleaseProfile {
     /** V14 opt-in: recovery-critic reads of cleanly settled, unpublished http/job output. Absent/false keeps published refs only. */
     allowCriticSettledOutputRead?: boolean;
     /** V14 opt-in: host-counted inventory line in the hand-back of a locally stopped child. Absent/false keeps the existing notice. */
-    allowIsolationSalvageSummary?: boolean };
+    allowIsolationSalvageSummary?: boolean } & HardeningBudget;
   os: { platform: 'macos' | 'linux' };
   deployment?: DeploymentSettings;
 }
@@ -209,7 +209,8 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
   const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowHttpBodyPacing', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs', 'solverClosureAfterTurnMs', 'solverClosureGraceCalls', 'solverClosureGraceMs',
     'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification',
-    'minDispatchRemainingMs', 'allowAsyncJobs', 'allowParallelStaticAnalysis', 'staticAnalystMaxModelCalls', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary']);
+    'minDispatchRemainingMs', 'allowAsyncJobs', 'allowParallelStaticAnalysis', 'staticAnalystMaxModelCalls', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary',
+    'verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'enforceStopGate', 'stopGateMinCriticMs', 'stopGateMaxContinuations', 'roleMaxOutputTokens', 'maxRootContinuations']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
   }
@@ -262,7 +263,57 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (budget.minDispatchRemainingMs !== undefined && !dispatchReserveFits(budget.minDispatchRemainingMs as number, budget.wallClockMs)) throw new Error('invalid budget.minDispatchRemainingMs');
   const modelReliability = modelReliabilityBudgetError(budget);
   if (modelReliability) throw new Error(`invalid ${modelReliability}`);
+  const hardening = hardeningBudgetError(budget);
+  if (hardening) throw new Error(`invalid ${hardening}`);
   if (profile.deployment !== undefined) assertDeploymentSettings(profile.deployment);
+}
+
+/** V18 WP-P1/P5: role names accepted by `budget.roleMaxOutputTokens` (the control service's ROLES, kept in step by a contract test). */
+export const HARDENING_ROLES = ['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic', 'static-analyst'] as const;
+export type HardeningRole = typeof HARDENING_ROLES[number];
+/** V18 WP-P1/P5 opt-in budget fields; every one absent keeps the existing behaviour. */
+export interface HardeningBudget {
+  /** Job admissions kept for the Verifier (fixed reserve level, 0 <= r < maxToolJobs; requires maxToolJobs). Non-verifier job.run is admitted only below maxToolJobs - r. Never refunded. */
+  verificationJobReserve?: number;
+  /** job.run admissions per domain-solver execution (1..maxToolJobs); only later job.run calls are refused, HTTP/callback/workspace stay available. */
+  solverTurnMaxJobs?: number;
+  /** Stagnation streak key: `outcome_only` (default) or `family_and_outcome` (host-bounded call-family fingerprint plus outcome). */
+  stagnationMode?: 'outcome_only' | 'family_and_outcome';
+  /** Opt-in bounded host continuation at the normal root completion while stop-readiness blockers remain. Absent/false only records readiness. */
+  enforceStopGate?: boolean;
+  /** Least remaining time (30000..600000 ms, default 120000) for the stop gate to ask for one more review round. */
+  stopGateMinCriticMs?: number;
+  /** Run-wide stop-gate continuations (0..2, default 1), counted apart from root truncation continuations. */
+  stopGateMaxContinuations?: number;
+  /** Per-role output-token caps (256..131072); they only tighten the admission cap, never raise it. */
+  roleMaxOutputTokens?: Partial<Record<HardeningRole, number>>;
+  /** Root continuations (0..5). Absent keeps length-only continuation up to 2; configured counts length and empty stop together, 0 turns both off. */
+  maxRootContinuations?: number;
+}
+export const STOP_GATE_MIN_CRITIC_MS = { min: 30_000, max: 600_000, default: 120_000 } as const;
+export const STOP_GATE_MAX_CONTINUATIONS = { min: 0, max: 2, default: 1 } as const;
+export const ROLE_MAX_OUTPUT_TOKENS = { min: 256, max: 131_072 } as const;
+export const MAX_ROOT_CONTINUATIONS_LIMIT = 5;
+/** V18 checks of the optional hardening budget, shared by the loader and the control service; returns the offending field. */
+export function hardeningBudgetError(budget: Record<string, unknown>): string | undefined {
+  const int = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
+  const maxJobs = budget.maxToolJobs;
+  const jobsKnown = typeof maxJobs === 'number' && Number.isSafeInteger(maxJobs) && maxJobs >= 1;
+  if (budget.verificationJobReserve !== undefined && !(jobsKnown && int(budget.verificationJobReserve, 0, (maxJobs as number) - 1))) return 'budget.verificationJobReserve';
+  if (budget.solverTurnMaxJobs !== undefined && !(jobsKnown && int(budget.solverTurnMaxJobs, 1, maxJobs as number))) return 'budget.solverTurnMaxJobs';
+  if (budget.stagnationMode !== undefined && budget.stagnationMode !== 'outcome_only' && budget.stagnationMode !== 'family_and_outcome') return 'budget.stagnationMode';
+  if (budget.enforceStopGate !== undefined && typeof budget.enforceStopGate !== 'boolean') return 'budget.enforceStopGate';
+  if (budget.stopGateMinCriticMs !== undefined && !int(budget.stopGateMinCriticMs, STOP_GATE_MIN_CRITIC_MS.min, STOP_GATE_MIN_CRITIC_MS.max)) return 'budget.stopGateMinCriticMs';
+  if (budget.stopGateMaxContinuations !== undefined && !int(budget.stopGateMaxContinuations, STOP_GATE_MAX_CONTINUATIONS.min, STOP_GATE_MAX_CONTINUATIONS.max)) return 'budget.stopGateMaxContinuations';
+  if (budget.maxRootContinuations !== undefined && !int(budget.maxRootContinuations, 0, MAX_ROOT_CONTINUATIONS_LIMIT)) return 'budget.maxRootContinuations';
+  const caps = budget.roleMaxOutputTokens;
+  if (caps !== undefined) {
+    if (!caps || typeof caps !== 'object' || Array.isArray(caps)) return 'budget.roleMaxOutputTokens';
+    for (const [role, value] of Object.entries(caps)) {
+      if (!(HARDENING_ROLES as readonly string[]).includes(role) || !int(value, ROLE_MAX_OUTPUT_TOKENS.min, ROLE_MAX_OUTPUT_TOKENS.max)) return `budget.roleMaxOutputTokens.${(HARDENING_ROLES as readonly string[]).includes(role) ? role : 'unknown'}`;
+    }
+  }
+  return undefined;
 }
 
 /** V14 checks of the optional concurrency budget, shared by the loader and the control service; returns the offending field. */

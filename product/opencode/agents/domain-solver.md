@@ -11,8 +11,9 @@ mode: subagent
 - 依 `method_index` 用 `skill` 載入方法，路由表命中的參考檔用 `read` 讀；確認語言、框架或原語後，未送達的對應參考檔先讀再否定整類路線。
 
 ## 實驗
-- 每回合先列問題與停止條件；對 open 假設寫 `test`，選能區分競爭解釋的最小實驗。首輪盡早做第一個最小實測，不只做靜態閱讀。以工具真實終態為準，一般錯誤自行修正；已排除路線只在前提改變時重測。
+- 每回合一個微輪：列問題與停止條件，open 假設寫 `test` 與 `prediction`（各解釋的預期差異）→ 能區分它們的最小實驗 → 發布結果、寫工作簿 → 短交回或進下一輪。首輪盡早做第一個最小實測，不只做靜態閱讀。以工具真實終態為準，一般錯誤自行修正；已排除路線只在前提改變時重測。
 - `job.run` 在無網路隔離容器執行且次數有限；讀寫搜檔先用免費的 `workspace.*`，多步解析寫成腳本單次執行，不以 `sleep` 空等。`state.async_jobs.enabled=true` 時可用 `wait_ms` 取句柄，以 `job.read`／`job.cancel` 處理並前景繼續。
+- 渠道以 `state.channels` 為準：標 `exhausted`／`unreachable`／`prohibited` 或 job 餘量為 0 的不再嘗試，改用仍可用者或記缺口交回；`state.phase=integrate` 時整合已有事實，`verify_ready` 時優先候選與交回。
 - `body_pacing` 須 `follow_redirects=false`，`timeout_ms` 嚴格大於 `(chunks-1)*interval_ms` 且 `<=60000`，段數 2–60、總間隔 `<=45000`；精確位元組用 `body_path`。由 schema 與宿主校驗，被拒不重試。
 - callback 以 `state.callback` 為準：`allowRespond`／`httpStatic` 為 `true` 時可用靜態 `responses`／`tcp_framing`／`http_routes`；不可用時記缺口，不自行開埠；動態／有狀態協議記 `harness_contract` 缺口。
 - `connection reset` 依 `phase`（`connect`／`write`／`response_head`／`response_body`）與 `durationMs`／`bytesReceived` 判別；需比對時在 `job.run` 容器執行附件。
@@ -23,12 +24,11 @@ mode: subagent
 
 ## 工作簿
 - 空工作簿首輪完成初探即寫入交回；每 4–6 次有效實驗或換路、重型構造前先寫入。
-- `facts`／`refuted` 的 `scope` 只寫實測範圍，讀檢查實作時分開比較規則與實際覆蓋；回覆帶 `warnings` 時補齊或記缺口，不重送。
+- `facts`／`refuted` 的 `scope` 只寫實測範圍、`filter` 寫實際掃描謂詞，讀檢查實作時分開比較規則與實際覆蓋；回覆帶 `warnings` 時補齊或記缺口，不重送。
 - `tested` 前提直接以 `artifact.publish(source="job"|"http")` 發布引用，不抄成 `file`；HTTP 來源只能由你發布。
-- 不改 Coordinator 條目；衝突時寫附證據新條目。
 
 ## 候選
-- 寫 `candidate` 條目（ref、byte 區間、提取方式）；精確 bytes 先發布再以 `ctf_package_publish` 打包：`candidate` 只框候選，省略 `start`／`end` 時宿主剝除首尾空白，`files`／`premises` 按實填。version 不等於 verified 或 solved；私有 work 或交回文字中的候選不算登記。
+- 寫 `candidate` 條目（ref、byte 區間、提取方式）；精確 bytes 先發布再以 `ctf_package_publish` 打包：`candidate` 只框候選，省略 `start`／`end` 時宿主剝除首尾空白，`files`／`premises` 按實填。私有 work 或交回文字中的候選不算登記。
 
 ## 交回
 - 問題已回答、無進展或達停止條件即交回，不跑到 deadline。

@@ -10,7 +10,7 @@ import {
 import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
-  copyRealSkillsTo, createMethodIndexFixture, createSolverRefsFixture, lastPresentedDetail, nativeSkillLoad, presentContext, PRODUCT_DIR, REPO_ROOT, writeSkill
+  copyRealSkillsTo, createMethodIndexFixture, createSolverRefsFixture, lastPresentedDetail, nativeSkillLoad, presentContext, PRODUCT_DIR, recordDispatchText, REPO_ROOT, writeSkill
 } from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody } from './helpers/control-service-harness.js';
 
@@ -36,6 +36,16 @@ const NON_WEB_SKILLS = [
   { name: 'crypto-mathematics-analysis', category: 'crypto', refs: CRYPTO_REFS }
 ] as const;
 const NON_WEB_REFS_TOTAL_MAX_BYTES = REVERSE_REFS_TOTAL_MAX_BYTES;
+/** V18 WP-P3: recon-investigation routes to the clue map plus two generic method cards (exact, sorted). */
+const RECON_REFS = ['clue-map', 'discriminating-experiments-and-negative-claims', 'quota-and-channel-strategy'];
+const RECON_METHOD_CARDS: Record<string, string> = {
+  'discriminating-experiments-and-negative-claims': '多個解釋並存、要寫否定結論，或結論依賴未驗證前提時，設計判別實驗並界定否定範圍',
+  'quota-and-channel-strategy': '工作配額偏緊、渠道受限，或要判斷是否還有可用觀察渠道與帶外結果時，規劃配額與渠道使用順序'
+};
+const SESSION_REFS = ['input-to-observable-effect', 'source-version-and-behavior-comparison'];
+/** V18 WP-P3: pre-change size of source-version-and-behavior-comparison.md and the allowed generic increment. */
+const SOURCE_VERSION_BASE_BYTES = 8070;
+const SOURCE_VERSION_MAX_INCREMENT_BYTES = 1500;
 /** V16-3 triage-router cap for every product SKILL.md (UTF-8 bytes, frontmatter included). */
 const SKILL_ENTRY_MAX_BYTES = 2500;
 /** V16-3 shared cap for every product reference file; stricter group caps still apply. */
@@ -96,7 +106,13 @@ describe('Suite A: loadInstalledSkills and method_index formatting', () => {
 
     const installed = await loadInstalledSkills(skillRoot);
     expect(installed.map(s => s.name)).toEqual(EXPECTED_SKILLS);
-    expect(installed.find(s => s.name === 'recon-investigation')!.references).toEqual(['clue-map']);
+    const recon = installed.find(s => s.name === 'recon-investigation')!;
+    expect(recon.references).toEqual(RECON_REFS);
+    expect(Object.keys(recon.referenceNotes).sort()).toEqual(RECON_REFS);
+    for (const [ref, note] of Object.entries(RECON_METHOD_CARDS)) {
+      expect(recon.referenceNotes[ref]).toBe(note);
+      expect(recon.line).toContain(`${ref} — ${note}`);
+    }
     expect(installed.find(s => s.name === 'web-cve-playbook')!.references).toEqual([
       'cve-http-proxy-auth',
       'cve-java-jvm',
@@ -414,7 +430,7 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       }
     }
     const allRefCount = skillDirs.reduce((n, skill) => n + readdirSync(join(skillsDir, skill, 'references')).filter(f => f.endsWith('.md')).length, 0);
-    expect(allRefCount).toBe(26);
+    expect(allRefCount).toBe(28);
 
     const clueMap = readFileSync(join(skillsDir, 'recon-investigation', 'references', 'clue-map.md'), 'utf8');
     expect(Buffer.byteLength(clueMap, 'utf8')).toBeLessThanOrEqual(5120);
@@ -648,6 +664,134 @@ describe('Suite D2: non-Web domain Skills (reverse, misc, crypto) index expansio
     // The peer load never enters the receiving session's own load history.
     expect((service as any).sessionSkillLoads.get('solver-1')).toBeUndefined();
   });
+});
+
+// V18 WP-P3: generic recon method cards, the recon triage router and their competition for the shared 24 KiB projection cap.
+describe('V18 WP-P3: recon method cards, triage routing and 24 KiB projection competition (real product skills)', () => {
+  const skillsDir = join(PRODUCT_DIR, 'skills');
+  const diskRef = (skill: string, file: string) => readFileSync(join(skillsDir, skill, 'references', file), 'utf8');
+  const refBytes = (skill: string, ref: string) => Buffer.byteLength(diskRef(skill, `${ref}.md`), 'utf8');
+  const level2 = (text: string) => text.split(/\r?\n/).filter(l => /^## /.test(l));
+
+  it('method cards: exact frontmatter note, 3,072–10,240 B, one H1, generic-only text; recon refs fit the cap together', () => {
+    const reconRefsDir = join(skillsDir, 'recon-investigation', 'references');
+    expect(readdirSync(reconRefsDir).filter(n => n.endsWith('.md')).sort()).toEqual(RECON_REFS.map(r => `${r}.md`));
+    for (const [ref, note] of Object.entries(RECON_METHOD_CARDS)) {
+      const content = diskRef('recon-investigation', `${ref}.md`);
+      const bytes = Buffer.byteLength(content, 'utf8');
+      expect(bytes, ref).toBeGreaterThanOrEqual(3072);
+      expect(bytes, ref).toBeLessThanOrEqual(REFERENCE_MAX_BYTES);
+      expect(content.startsWith(`---\ndescription: ${note}\n---\n# `), ref).toBe(true);
+      expect(content.split(/\r?\n/).filter(l => /^# /.test(l)), ref).toHaveLength(1);
+      expect(level2(content).length, ref).toBeGreaterThanOrEqual(4);
+      // Generic only: no URLs or paths (endpoints), addresses, code blocks (payloads), flag-shaped strings or package tooling.
+      expect(content, ref).not.toMatch(/https?:\/\/|```|\b\d{1,3}(?:\.\d{1,3}){3}\b|\/[A-Za-z_.]/);
+      expect(content, ref).not.toMatch(/[A-Za-z0-9_]+\{[^}\n]*\}/);
+      const lower = content.toLowerCase();
+      for (const word of ['npm ', 'pip', 'maven', 'composer', 'cargo ', 'gem install', 'go get', 'writeup']) expect(lower, `${ref}: ${word}`).not.toContain(word);
+    }
+    // Discriminating-experiment card covers its five required topics; the quota card its channel and callback rules.
+    const disc = diskRef('recon-investigation', 'discriminating-experiments-and-negative-claims.md');
+    for (const phrase of ['判別預測矩陣', 'tested', 'assumed', 'scope', 'filter', '單一負向不等於整類排除', 'Artifact-first', '陽性對照']) expect(disc).toContain(phrase);
+    const quota = diskRef('recon-investigation', 'quota-and-channel-strategy.md');
+    for (const phrase of ['workspace', '合併多步', '保留驗證配額', 'job 歸零', 'HTTP', 'callback', '陽性對照', '未判定']) expect(quota).toContain(phrase);
+    // Unnamed native load never falls into listing-only mode: the three recon refs together stay under the shared cap.
+    const reconTotal = RECON_REFS.reduce((n, r) => n + refBytes('recon-investigation', r), 0);
+    expect(reconTotal).toBeLessThan(SKILL_REFERENCES_MAX_BYTES);
+  });
+
+  it('recon SKILL.md is a <=2,500 B triage table routing each reference exactly once and keeps the note/handoff contract', () => {
+    const text = readFileSync(join(skillsDir, 'recon-investigation', 'SKILL.md'), 'utf8');
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(SKILL_ENTRY_MAX_BYTES);
+    expect(text.startsWith('---\nname: recon-investigation\ndescription: Recon 需要在題目材料或授權觀察中區分互相競爭的解釋、評估基線調查是否還值得繼續，或續接已記錄的問題，再把有證據的路線交給 Domain Solver 時使用。\n---\n')).toBe(true);
+    expect(level2(text)).toEqual(['## 分診', '## 共用守則']);
+    const rows = text.split(/\r?\n/).filter(l => /^\| .*\]\(references\/[a-z0-9-]+\.md\) \|$/.test(l));
+    expect(rows.map(l => l.match(/\]\(references\/([a-z0-9-]+)\.md\)/)![1])).toEqual(RECON_REFS);
+    for (const ref of RECON_REFS) expect(text.split(`references/${ref}.md`).length - 1, ref).toBe(1);
+    for (const phrase of ['`read`', '<skill_files>', 'ctf_recon_read', 'ctf_recon_note', 'decision', 'related_ids', 'evidence_refs', 'kind:"handoff"', 'snapshot.export.ref', 'ctf_artifact_publish'])
+      expect(text, phrase).toContain(phrase);
+  });
+
+  it('source-version reference gains one generic source/runtime divergence section within +1,500 B and keeps the evidence-limits tail', () => {
+    const content = diskRef('web-session-diagnosis', 'source-version-and-behavior-comparison.md');
+    const bytes = Buffer.byteLength(content, 'utf8');
+    expect(bytes).toBeGreaterThan(SOURCE_VERSION_BASE_BYTES);
+    expect(bytes - SOURCE_VERSION_BASE_BYTES).toBeLessThanOrEqual(SOURCE_VERSION_MAX_INCREMENT_BYTES);
+    expect(bytes).toBeLessThanOrEqual(REFERENCE_MAX_BYTES);
+    expect(content.startsWith('---\ndescription: 附件源碼、版本或歷史需與實際服務行為逐點比對時\n---\n# 源碼版本與行為比對\n')).toBe(true);
+    const headings = level2(content);
+    expect(headings.slice(-2)).toEqual(['## 7. 源碼／執行期分歧與設定生效時機', '## 證據限制']);
+    const section = content.slice(content.indexOf('## 7. '), content.indexOf('## 證據限制'));
+    for (const phrase of ['設定來源與優先序', '讀取時機', '執行模式分支', '建置產物', '依賴解析']) expect(section).toContain(phrase);
+    expect(section).not.toMatch(/https?:\/\/|```/);
+  });
+
+  it('a recon-investigation native load alone delivers all 3 references whole on the first projection', async () => {
+    const { skillRoot, service } = makeFixture();
+    await copyRealSkillsTo(skillRoot);
+    await nativeSkillLoad(service, 'recon-1', 'recon-investigation', 'sk-recon');
+    const res = await prepare(service, 'recon-1', { messageID: 'rm1', placement: 'chat.message' });
+    const block = parseBody(res).skill_references;
+    expect(block.files.map((f: any) => `${f.name}/${f.file}`)).toEqual(RECON_REFS.map(r => `recon-investigation/${r}.md`));
+    for (const f of block.files) expect(f.content).toBe(diskRef(f.name, f.file));
+    expect(block.remaining).toBeUndefined();
+    await presentContext(service, 'recon-1', res, 'rm1', 'recon');
+    expect(lastPresentedDetail(service, 'recon-1').skill_references).toMatchObject({
+      count: 3, bytes: RECON_REFS.reduce((n, r) => n + refBytes('recon-investigation', r), 0), targeted: false, triggers: ['load', 'load', 'load']
+    });
+  });
+
+  for (const order of [['recon-investigation', 'web-session-diagnosis'], ['web-session-diagnosis', 'recon-investigation']] as const) {
+    it(`${order.join(' then ')} in one session compete for 24 KiB: whole files in load order, overflow listed, a later naming re-delivers exactly that file`, async () => {
+      const { skillRoot, service } = makeFixture();
+      await copyRealSkillsTo(skillRoot);
+      const refsOf: Record<string, string[]> = { 'recon-investigation': RECON_REFS, 'web-session-diagnosis': SESSION_REFS };
+      const all = order.flatMap(skill => refsOf[skill]!.map(r => ({ skill, ref: r, key: `${skill}/${r}.md`, bytes: refBytes(skill, r) })));
+      const sum = (xs: Array<{ bytes: number }>) => xs.reduce((a, x) => a + x.bytes, 0);
+      // Each Skill fits the cap alone; together they do not.
+      for (const skill of order) expect(sum(all.filter(f => f.skill === skill))).toBeLessThan(SKILL_REFERENCES_MAX_BYTES);
+      expect(sum(all)).toBeGreaterThan(SKILL_REFERENCES_MAX_BYTES);
+
+      // Independent expectation: whole files in load order, stop at the first file that would exceed the cap.
+      const expectedFiles: string[] = [];
+      const overflow: typeof all = [];
+      let expectedBytes = 0, full = false;
+      for (const f of all) {
+        if (!full && expectedBytes + f.bytes <= SKILL_REFERENCES_MAX_BYTES) { expectedFiles.push(f.key); expectedBytes += f.bytes; }
+        else { full = true; overflow.push(f); }
+      }
+      expect(overflow.length).toBeGreaterThan(0);
+
+      for (const [i, skill] of order.entries()) await nativeSkillLoad(service, 'recon-1', skill, `sk-${i}`);
+      const res = await prepare(service, 'recon-1', { messageID: 'rm1', placement: 'chat.message' });
+      const block = parseBody(res).skill_references;
+      const delivered = block.files.map((f: any) => `${f.name}/${f.file}`);
+      expect(delivered).toEqual(expectedFiles);
+      expect(block.files.reduce((a: number, f: any) => a + f.bytes, 0)).toBe(expectedBytes);
+      for (const f of block.files) expect(f.content).toBe(diskRef(f.name, f.file));
+      expect(block.remaining).toBe(`remaining: ${overflow.map(f => f.key).join(', ')}`);
+      expect([...delivered, ...overflow.map(f => f.key)].sort()).toEqual(all.map(f => f.key).sort());
+      await presentContext(service, 'recon-1', res, 'rm1', 'recon');
+      expect(lastPresentedDetail(service, 'recon-1').skill_references).toEqual({
+        count: expectedFiles.length, bytes: expectedBytes, targeted: false, files: expectedFiles, triggers: expectedFiles.map(() => 'load')
+      });
+
+      // Re-delivery: a later dispatch naming one overflowed file supplements exactly that file, once.
+      const named = overflow[0]!;
+      recordDispatchText(service, 'recon-1', `continue; read ${named.ref} first`);
+      const again = await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: res.version });
+      const supplement = parseBody(again).skill_references;
+      expect(supplement.files.map((f: any) => `${f.name}/${f.file}`)).toEqual([named.key]);
+      expect(supplement.files[0].content).toBe(diskRef(named.skill, `${named.ref}.md`));
+      await service.handle('recon-1', 'model.call', {
+        agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'rm2',
+        contextDeliveries: [{ version: again.version, placement: 'tool.execute.after', callID: 'c1' }]
+      });
+      expect(lastPresentedDetail(service, 'recon-1').skill_references).toMatchObject({ count: 1, bytes: named.bytes, targeted: true, files: [named.key] });
+      const quiet = await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c2', visibleVersion: again.version });
+      expect(quiet.text === undefined ? undefined : parseBody(quiet).skill_references).toBeUndefined();
+    });
+  }
 });
 
 // r36 A3 / B (moved from r36-refs-evidence-method-index in V17-P4): bounded two-layer method_index and the deserialization reference contract.

@@ -736,3 +736,16 @@ describe('stage-1 optimizations: solved stop_and_report silencing and wrong_answ
     expect(pkgExact.candidateSize).toBe(oracle.length);
   });
 });
+
+// V18 WP-P2 (MF-16): package.publish returns the readiness of the version it fixed; oracle-first eligibility follows the existing rule set.
+describe('V18 package.publish readiness',()=>{
+ const judge={id:'synthetic-oracle',timeoutMs:1000,limits:{attempts:{kind:'unlimited' as const}},submit:async(i:any)=>({intent:i.intent,challenge:i.challenge,status:'accepted' as const,completed:true})};
+ for(const [label,opts,eligible] of [['no judge',{},false],['oracle-first judge',{judge},true],['verification required by policy',{judge,requireVerification:true},false]] as const)
+  it(`${label}: unverified readiness of the published version, eligible ${eligible}`,async()=>{
+   const f=await createSolverDeliveryFixture(temp,opts as any);const a=await f.publish('work/c.txt','flag{synthetic-readiness}');
+   const p=await f.pkg({candidate:{ref:a.ref},extraction:'whole file'});
+   expect(p.readiness).toEqual({version:p.version,status:'available',verified:false,submissionEligible:eligible,unknownPending:false});
+   // Readiness is reply-only: never written into the immutable manifest.
+   expect(JSON.stringify(await manifestOf(f,p.version))).not.toContain('readiness');
+  });
+});

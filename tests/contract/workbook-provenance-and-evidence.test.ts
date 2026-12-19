@@ -303,6 +303,12 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(kx.slots.refuted.find((e: any) => e.id === nonExec.id)).toMatchObject({ref_kinds: ['file', 'lesson'], tested_non_exec_count: 1});
     expect(kx.slots.hypotheses.find((e: any) => e.id === execBacked.id)).toMatchObject({ref_kinds: ['file', 'job']});
     expect(kx.slots.hypotheses.find((e: any) => e.id === execBacked.id)).not.toHaveProperty('tested_non_exec_count');
+    // V18: Critic-only evidence_meta per ref (kind, publication, read eligibility); a lesson ref is no publication.
+    expect(kx.slots.refuted.find((e: any) => e.id === nonExec.id).evidence_meta).toEqual([
+      {ref: fileRef, kind: 'file', published: true, readable: true}, {ref: lessonRef, kind: 'lesson', published: false, readable: false}]);
+    expect(kx.slots.hypotheses.find((e: any) => e.id === execBacked.id).evidence_meta).toEqual([
+      {ref: jobRef, kind: 'job', published: true, readable: true}, {ref: fileRef, kind: 'file', published: true, readable: true}]);
+    expect(coord.projection.text).not.toContain('evidence_meta');
 
     await service.stopAll('test');
     store.close();
@@ -623,5 +629,30 @@ describe('r36 A2: settled http/job resource refs as workbook evidence_refs', () 
     const description = hooks.description(managedToolId('recon.note'));
     expect(description.endsWith('evidence_refs: artifact refs, http/job resource refs, or episode:id@version / lesson:id@version. No secrets.')).toBe(true);
     expect(EVIDENCE_REFUSAL.startsWith('evidence_refs must be complete refs')).toBe(true);
+  });
+});
+
+describe('V18 workbook.entry prediction/filter facts and the open-hypothesis warning (WP-P2/P4)', () => {
+  const OPEN_WITHOUT_TEST = 'open hypothesis without discriminating test';
+  it('audits has_prediction/has_filter as booleans only, never their text', async () => {
+    const {service, note} = fixture();
+    await note('recon', {slot: 'hypotheses', status: 'open', text: 'synthetic hypothesis', prediction: `would show ${SECRET}`});
+    await note('recon', {slot: 'facts', text: 'synthetic fact', filter: 'synthetic predicate'});
+    await note('recon', {slot: 'facts', text: 'plain fact'});
+    const entries = service.audit.filter(a => a.op === 'workbook.entry').map(a => a.detail as any);
+    expect(entries.map(d => [d.slot, d.has_prediction ?? null, d.has_filter ?? null])).toEqual([['hypotheses', true, null], ['facts', null, true], ['facts', null, null]]);
+    expect(JSON.stringify(entries)).not.toMatch(/would show|synthetic predicate/);
+  });
+
+  it('warns on an open hypothesis without test only once the challenge has facts; a test, another status or another challenge does not', async () => {
+    const {note} = fixture();
+    const accepted = (r: any) => { expect(r.id).toEqual(expect.any(Number)); return r; };
+    expect(accepted(await note('recon', {slot: 'hypotheses', status: 'open', text: 'before any fact'}))).not.toHaveProperty('warnings');
+    await note('recon', {slot: 'facts', text: 'synthetic fact'});
+    expect((await note('recon', {slot: 'hypotheses', status: 'open', text: 'after a fact'})).warnings).toEqual([expect.stringContaining(OPEN_WITHOUT_TEST)]);
+    expect(accepted(await note('recon', {slot: 'hypotheses', status: 'open', text: 'with a test', test: 'synthetic discriminating observation'}))).not.toHaveProperty('warnings');
+    expect(await note('recon', {slot: 'hypotheses', status: 'open', text: 'with only a prediction', prediction: 'p'}).then(r => r.warnings)).toEqual([expect.stringContaining(OPEN_WITHOUT_TEST)]);
+    // Y has no facts of its own.
+    expect(accepted(await note('recon-y', {slot: 'hypotheses', status: 'open', text: 'other challenge'}))).not.toHaveProperty('warnings');
   });
 });

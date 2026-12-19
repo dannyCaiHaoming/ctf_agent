@@ -820,3 +820,41 @@ describe('H7 real HTTP failure boundary (component regression)',()=>{
   const f=await rpcStopFixture('after');try{const pending=f.call('solver','artifact.publish',{source:'file',path:'work/a'});await f.entered.promise;expect(f.service.publicationSnapshot()).toHaveLength(1);const stopped=await f.call('root','task.stop',{task_id:'solver'}) as any;expect(JSON.parse(stopped.output).state).toBe('stopped');f.resume.release();const late=await pending as any;expect(JSON.parse(late.output).ref).toBe(f.service.publicationSnapshot()[0]!.ref);expect(f.service.executionSnapshot()[0]).toMatchObject({state:'cancelled',delivery:'stop_reply',delivered:true});await expect(f.service.handle('solver','tool.before',{tool:'ctf_artifact_publish',callID:'late',args:{}})).rejects.toThrow('session revoked');expect(f.publishRequests).toBe(1);}finally{await f.close();}
  });
 });
+
+// ---- V18 WP-P2 (MF-16): candidate readiness is a non-authoritative read of the existing admission, bound to one package version.
+describe('V18 candidate readiness',()=>{
+ const keys=['status','submissionEligible','unknownPending','verified','version'];
+ it('package.publish carries unverified readiness; a verified report flips verified and eligibility; progress.read shows the newest version',async()=>{
+  const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));
+  expect(Object.keys(f.p.readiness).sort()).toEqual(keys);expect(f.p.readiness).toMatchObject({version:f.p.version,status:'available',verified:false,unknownPending:false});
+  const r=await f.exec('verifier','verification.report',report(f.j.job));
+  expect(await f.s.candidateReadiness('X',f.p.version)).toEqual({version:f.p.version,status:'available',verified:true,submissionEligible:true,unknownPending:false});
+  // Another version of the same challenge is not verified by this result, and the newest package is what progress.read reports.
+  const next=await f.exec('engineer','package.publish',f.args);expect(next.readiness).toMatchObject({version:next.version,status:'available',verified:false});
+  expect((await f.exec('root','progress.read',{})).readiness).toEqual({X:{version:next.version,status:'available',verified:false,submissionEligible:next.readiness.submissionEligible,unknownPending:false}});
+  expect(await f.s.candidateReadiness('X',f.p.version)).toMatchObject({verified:true,submissionEligible:true});
+  // Readiness is a read: no judge call, and the admission still decides.
+  expect(seen).toHaveLength(0);const c=await f.exec('root','completion.request',aRequest(f,r));expect(c.solved).toBe(true);expect(seen).toHaveLength(1);
+  // Readiness mirrors the existing admission and adds no rule: unlimited attempts stay allowed after acceptance, and a repeat request replays
+  // the saved result without a second judge call.
+  expect(await f.s.candidateReadiness('X',f.p.version)).toMatchObject({status:'available',verified:true,submissionEligible:true,unknownPending:false});
+  expect((await f.exec('root','completion.request',aRequest(f,r))).intent).toBe(c.intent);expect(seen).toHaveLength(1);
+ });
+ it('without a completion judge a verified version is not submission eligible',async()=>{
+  const f=await ready();await f.exec('verifier','verification.report',report(f.j.job));
+  expect(await f.s.candidateReadiness('X',f.p.version)).toEqual({version:f.p.version,status:'available',verified:true,submissionEligible:false,unknownPending:false});
+ });
+ it('an unknown earlier external result is unknownPending and blocks eligibility',async()=>{
+  const f=await ready(undefined,false,{id:'lost',timeoutMs:1000,submit:async()=>{throw new Error('transport lost after receive');}});const r=await f.exec('verifier','verification.report',report(f.j.job));
+  expect((await f.exec('root','completion.request',aRequest(f,r))).state).toBe('unknown');
+  expect(await f.s.candidateReadiness('X',f.p.version)).toEqual({version:f.p.version,status:'available',verified:true,submissionEligible:false,unknownPending:true});
+  const n=await f.exec('engineer','package.publish',f.args);expect(n.readiness).toMatchObject({status:'available',verified:false,submissionEligible:false,unknownPending:true});
+ });
+ it('a failed lookup is unavailable and never fails package.publish or progress.read',async()=>{
+  const f=await ready(undefined,false,judgeFor([]));
+  vi.spyOn((f.s as any).completions,'submissionSnapshot').mockImplementation(()=>{throw new Error('synthetic snapshot failure');});
+  expect(await f.s.candidateReadiness('X',f.p.version)).toEqual({version:f.p.version,status:'unavailable'});
+  const n=await f.exec('engineer','package.publish',f.args);expect(n.version).toEqual(expect.any(String));expect(n.readiness).toEqual({version:n.version,status:'unavailable'});
+  const p=await f.exec('root','progress.read',{});expect(p.readiness).toEqual({X:{version:n.version,status:'unavailable'}});expect(p.phase.X).toBe('verify_ready');
+ });
+});

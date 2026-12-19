@@ -24,6 +24,11 @@ export type WorkbookSlot=typeof WORKBOOK_SLOTS[number];
 export const WORKBOOK_STATUS:Partial<Record<WorkbookSlot,{values:readonly string[];default?:string}>>={hypotheses:{values:['open','supported','refuted']},questions:{values:['open','answered','dropped'],default:'open'},candidate:{values:['proposed','withdrawn'],default:'proposed'}};
 export const WORKBOOK_TEXT_MAX=300,WORKBOOK_SCOPE_MAX=160,WORKBOOK_TEST_MAX=200;
 /**
+ * V18 WP-P4: a hypothesis may state its discriminating `prediction` (what would be observed if it held, or the pre-mortem of acting on it);
+ * a fact, a refuted entry or a refuted hypothesis may state the `filter` (scan predicate) it was established under. Shape and length only.
+ */
+export const WORKBOOK_PREDICTION_MAX=160,WORKBOOK_FILTER_MAX=120;
+/**
  * Premises behind a refuted route (unverified-premise design §2, candidate A). Every refuted entry, and every hypothesis marked status refuted, names what its
  * refutation rests on; each premise is either `tested` (backed by at least one evidence ref on the entry) or
  * `assumed` (reasoned, never observed). An `assumed` premise requires an open question that would settle it, so the
@@ -38,7 +43,7 @@ export interface WorkbookPremise {statement:string;status:WorkbookPremiseStatus;
 export class NoteRefused extends Error {}
 /** `<what> exceeds <max> characters (<field>: <n> characters, limit <max>)`: field name, actual length and limit in one refusal. */
 const tooLong=(what:string,field:string,length:number,max:number,advice?:string)=>new NoteRefused(`${what} exceeds ${max} characters (${field}: ${length} characters, limit ${max})${advice?`; ${advice}`:''}`);
-const NOTE_FIELDS=['kind','related_ids','evidence_refs','observation','assessment','next_action','next_reason','slot','text','status','scope','test','supersedes','premises'] as const;
+const NOTE_FIELDS=['kind','related_ids','evidence_refs','observation','assessment','next_action','next_reason','slot','text','status','scope','test','prediction','filter','supersedes','premises'] as const;
 const issuePath=(path:readonly (string|number)[])=>path.length?path.map((p,i)=>typeof p==='number'?`[${p}]`:`${i?'.':''}${p}`).join(''):'arguments';
 const valueAt=(input:unknown,path:readonly (string|number)[])=>path.reduce<unknown>((v,k)=>v&&typeof v==='object'?(v as Record<string|number,unknown>)[k]:undefined,input);
 const safeName=(name:string)=>name.replace(/[^\w.-]/g,'?').slice(0,40);
@@ -61,12 +66,16 @@ export function describeNoteIssues(issues:readonly z.ZodIssue[],input:unknown):s
   });
   return `recon.note arguments rejected: ${parts.join('; ')}${issues.length>3?` (+${issues.length-3} more)`:''}`;
 }
+const PREDICTION_SLOT='prediction is only accepted on hypotheses entries';
+const FILTER_SLOT='filter is only accepted on facts, refuted entries and hypotheses with status refuted';
 /** Validates the workbook fields of a note; returns the slot, effective status and normalized premises, or null for a plain decision/handoff. */
-export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:string;status?:string;scope?:string;test?:string;supersedes?:number;premises?:unknown;evidence_refs?:string[]}):{slot:WorkbookSlot;status?:string;premises?:WorkbookPremise[]}|null {
+export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:string;status?:string;scope?:string;test?:string;prediction?:string;filter?:string;supersedes?:number;premises?:unknown;evidence_refs?:string[]}):{slot:WorkbookSlot;status?:string;premises?:WorkbookPremise[]}|null {
   if(a.slot===undefined) {
     if(a.text!==undefined||a.status!==undefined||a.scope!==undefined||a.supersedes!==undefined)throw new NoteRefused('text, status, scope and supersedes require slot');
     if(a.premises!==undefined)throw new NoteRefused('premises require slot refuted, or slot hypotheses with status refuted');
     if(a.test!==undefined)throw new NoteRefused('test is only accepted on hypotheses entries');
+    if(a.prediction!==undefined)throw new NoteRefused(PREDICTION_SLOT);
+    if(a.filter!==undefined)throw new NoteRefused(FILTER_SLOT);
     return null;
   }
   if(a.kind!=='decision')throw new NoteRefused('a workbook entry must be a decision, not a handoff');
@@ -77,6 +86,16 @@ export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:strin
     if(a.slot!=='hypotheses')throw new NoteRefused('test is only accepted on hypotheses entries');
     if(typeof a.test!=='string'||!a.test.trim())throw new NoteRefused('test cannot be empty; omit it or state the discriminating observation');
     if(a.test.length>WORKBOOK_TEST_MAX)throw tooLong('workbook test','test',a.test.length,WORKBOOK_TEST_MAX);
+  }
+  if(a.prediction!==undefined) {
+    if(a.slot!=='hypotheses')throw new NoteRefused(PREDICTION_SLOT);
+    if(typeof a.prediction!=='string'||!a.prediction.trim())throw new NoteRefused('prediction cannot be empty; omit it or state what would be observed if the hypothesis held');
+    if(a.prediction.length>WORKBOOK_PREDICTION_MAX)throw tooLong('workbook prediction','prediction',a.prediction.length,WORKBOOK_PREDICTION_MAX);
+  }
+  if(a.filter!==undefined) {
+    if(a.slot!=='facts'&&a.slot!=='refuted'&&!(a.slot==='hypotheses'&&a.status==='refuted'))throw new NoteRefused(FILTER_SLOT);
+    if(typeof a.filter!=='string'||!a.filter.trim())throw new NoteRefused('filter cannot be empty; omit it or state the scan predicate the entry was established under');
+    if(a.filter.length>WORKBOOK_FILTER_MAX)throw tooLong('workbook filter','filter',a.filter.length,WORKBOOK_FILTER_MAX);
   }
   const rule=WORKBOOK_STATUS[a.slot];
   // Premises belong to refutations only: a refuted entry, or a hypothesis marked status refuted (a hypothesis refuted is the same claim
@@ -281,7 +300,7 @@ export class ExperienceStore {
   }
   note(s:ProcessScope,input:unknown,validEvidence:(r:string)=>boolean) {
     const parsed=z.object({kind:z.enum(['decision','handoff']).default('decision'),related_ids:z.array(z.number().int().positive()).max(40).default([]),evidence_refs:z.array(z.string().min(1).max(160)).max(32).default([]),observation:text.optional(),assessment:text.optional(),next_action:text.optional(),next_reason:text.optional(),
-      slot:z.enum(WORKBOOK_SLOTS).optional(),text:text.optional(),status:z.string().max(40).optional(),scope:text.optional(),test:text.optional(),supersedes:z.number().int().positive().optional(),
+      slot:z.enum(WORKBOOK_SLOTS).optional(),text:text.optional(),status:z.string().max(40).optional(),scope:text.optional(),test:text.optional(),prediction:text.optional(),filter:text.optional(),supersedes:z.number().int().positive().optional(),
       premises:z.array(z.object({statement:z.string().max(4000),status:z.string().max(40),refs:z.array(z.string().max(4000))}).strict()).max(WORKBOOK_PREMISES_MAX).optional()}).strict().safeParse(input);
     if(!parsed.success)throw new NoteRefused(describeNoteIssues(parsed.error.issues,input));
     const args=parsed.data;

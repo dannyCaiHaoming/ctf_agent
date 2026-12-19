@@ -26,17 +26,29 @@ import { MAX_TIMER_MS, ModelReliabilityTracker, effectiveModelReliability } from
 import { DEPS_MOUNT, TOOL_INVENTORY_PATH } from './job-tools.js';
 import { prefetchCrates } from './crate-prefetch.js';
 import { prefetchDeps } from './dep-prefetch.js';
-import { classifyRootResult, canSettleRoot, trailingLengthTurns, type RootResult } from './root-result.js';
+import { classifyRootResult, canSettleRoot, trailingContinuableTurns, trailingLengthTurns, type RootResult } from './root-result.js';
 import { ProgressLedger } from './progress-ledger.js';
 import { startControlRpc } from './control-rpc.js';
 import { loadLocalEnv } from '../../cli/src/composition/localEnv.js';
-import { loadReleaseProfile, effectiveContext, effectiveDeployment, dispatchReserveFits, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
+import { loadReleaseProfile, effectiveContext, effectiveDeployment, dispatchReserveFits, STOP_GATE_MAX_CONTINUATIONS, STOP_GATE_MIN_CRITIC_MS, type HardeningBudget, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
 
 /** V15: exported v2 messages (`NormalizedMessage`) feed the root classifier unchanged; this fails to compile otherwise. */
 export const ROOT_RESULT_ACCEPTS_V2_MESSAGES: NormalizedMessage[] extends Parameters<typeof classifyRootResult>[0] ? true : never = true;
 
 export const ROOT_CONTINUATION_MESSAGE = '上一回合因單次輸出上限中斷，沒有產生可用正文。請依目前進度直接決定下一步：派單、提交，或給出最終報告；不要重複長篇分析。';
 const MAX_ROOT_CONTINUATIONS = 2; // consecutive, reset once Root produces a non-length turn
+/** V18: continuation of a completed root turn without text, only with an explicit `budget.maxRootContinuations`. */
+export const ROOT_EMPTY_CONTINUATION_MESSAGE = '上一回合沒有產生可用正文。請依目前進度直接決定下一步：派單、提交，或給出最終報告；不要重複長篇分析。';
+/**
+ * V18 WP-P1: whether the root's latest turn takes a host continuation. Absent `maxRootContinuations` keeps the HEAD rule (length only, at most
+ * MAX_ROOT_CONTINUATIONS in a row); a configured value counts `length` and empty `stop` turns together and 0 turns both off.
+ */
+export function rootContinuationTrigger(result: RootResult, messages: Parameters<typeof trailingLengthTurns>[0], maxRootContinuations: number | undefined): 'length' | 'missing_text' | undefined {
+  if (!result.completed || !result.assistantMessageID || result.hasError) return undefined;
+  if (maxRootContinuations === undefined) return result.finish === 'length' && trailingLengthTurns(messages) <= MAX_ROOT_CONTINUATIONS ? 'length' : undefined;
+  const trigger = result.finish === 'length' ? 'length' : result.reason === 'missing_text' ? 'missing_text' : undefined;
+  return trigger && maxRootContinuations > 0 && trailingContinuableTurns(messages) <= maxRootContinuations ? trigger : undefined;
+}
 
 export const START_MESSAGE = '開始運行。按產品運行約定，由 Coordinator 依據宿主提供的題目資訊組織各活躍角色推進求解。';
 
@@ -88,6 +100,34 @@ export interface LaunchOptions {
   onStarted?: (context: { client: V2Client; rootId: string }) => Promise<void>;
   /** V3 §2.1.2 #4: external cancellation. Before start nothing is launched; during startup the engine start is aborted; afterwards the run stops gracefully with `user_cancelled`. */
   signal?: AbortSignal;
+}
+
+/** V18: the opt-in hardening fields of a release profile budget, copied only when present so an absent field keeps the existing behaviour. */
+export function hardeningBudget(budget: ReleaseProfile['budget']): HardeningBudget {
+  const out: HardeningBudget = {};
+  for (const key of HARDENING_BUDGET_KEYS) if (budget[key] !== undefined) (out as Record<string, unknown>)[key] = budget[key];
+  return out;
+}
+const HARDENING_BUDGET_KEYS = ['verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'enforceStopGate', 'stopGateMinCriticMs', 'stopGateMaxContinuations',
+  'roleMaxOutputTokens', 'maxRootContinuations'] as const satisfies ReadonlyArray<keyof HardeningBudget>;
+
+/** V18 WP-P5: effective output limit at or below which a launch warns; the warning never changes the limit itself. */
+export const MODEL_OUTPUT_LIMIT_LOW = 8192;
+/**
+ * V18 WP-P5: `model_output_limit_low` when any active role's effective output limit (declared `limit.output` of its merged model, tightened by
+ * `roleMaxOutputTokens`) is at or below MODEL_OUTPUT_LIMIT_LOW. An unknown limit without a role cap never warns.
+ */
+export function outputLimitWarnings(input: { config: unknown; defaultModel?: unknown; agentModels: Readonly<Record<string, string>>; roles: readonly string[];
+  roleMaxOutputTokens?: Readonly<Partial<Record<string, number>>> }): string[] {
+  for (const role of input.roles) {
+    const model = input.agentModels[role] ?? input.defaultModel;
+    let declared: ReturnType<typeof lookupDeclaredModel>;
+    try { declared = model === undefined ? undefined : lookupDeclaredModel(input.config, model); } catch { declared = undefined; }
+    const limit = isPlainObject(declared?.model.limit) ? (declared!.model.limit as Record<string, unknown>).output : undefined;
+    const caps = [typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 ? limit : undefined, input.roleMaxOutputTokens?.[role]].filter((v): v is number => v !== undefined);
+    if (caps.length && Math.min(...caps) <= MODEL_OUTPUT_LIMIT_LOW) return ['model_output_limit_low'];
+  }
+  return [];
 }
 
 /** V3 §2.1.2 #4: the single stopReason -> run status mapping. */
@@ -555,7 +595,8 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     ...(profile.budget.requireVerification !== undefined ? { requireVerification: profile.budget.requireVerification } : {}),
     minDispatchRemainingMs: profile.budget.minDispatchRemainingMs, allowAsyncJobs: profile.budget.allowAsyncJobs,
     allowParallelStaticAnalysis: profile.budget.allowParallelStaticAnalysis, staticAnalystMaxModelCalls: profile.budget.staticAnalystMaxModelCalls,
-    allowCriticSettledOutputRead: profile.budget.allowCriticSettledOutputRead, allowIsolationSalvageSummary: profile.budget.allowIsolationSalvageSummary },
+    allowCriticSettledOutputRead: profile.budget.allowCriticSettledOutputRead, allowIsolationSalvageSummary: profile.budget.allowIsolationSalvageSummary,
+    ...hardeningBudget(profile.budget) },
     expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
     // Raw profile deployment: ControlService keeps an omitted `mode` apart from its defaulted value.
     deployment: profile.deployment, ...(callbackToken ? { callbackToken } : {}),
@@ -565,7 +606,9 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
       ...(hasDepsMount ? { toolEnv: { CTF_DEPS: DEPS_MOUNT } } : {})
     } : {}) });
   attach(control);
-  const startupWarnings = control.callbackSnapshot().warnings;
+  const outputWarnings = outputLimitWarnings({ config, defaultModel: runModel, agentModels: merged.models, roleMaxOutputTokens: profile.budget.roleMaxOutputTokens,
+    roles: ROLES.filter(role => productAgents.has(role) && !disabledRoles.includes(role) && (role !== 'static-analyst' || profile.budget.allowParallelStaticAnalysis === true)) });
+  const startupWarnings = [...control.callbackSnapshot().warnings, ...outputWarnings];
   if (startupWarnings.length) mark('startup_warning', { warnings: startupWarnings });
   const fail = (event: string, cause: unknown) => { status = 'failed'; mark(event, scrub(String(cause))); };
   const save = async (path: string, value: unknown) => {
@@ -679,8 +722,8 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
           if (reliability) { await stopFor(reliability); break; }
           throw new Error('root assistant error');
         }
-        if (rootResult.finish === 'length' && rootResult.completed && rootResult.assistantMessageID && !control.hasOutstandingWork(statuses!)
-          && trailingLengthTurns(messages) <= MAX_ROOT_CONTINUATIONS) {
+        const continuation = rootContinuationTrigger(rootResult, messages, profile.budget.maxRootContinuations);
+        if (continuation && rootResult.assistantMessageID && !control.hasOutstandingWork(statuses!)) {
           // Truncated by the per-turn output cap: continue instead of settling, unless budget or deadline already ended the run.
           idleSeen = 0; idleSource = '';
           if (rootResult.assistantMessageID !== lastContinuedAssistant) {
@@ -690,8 +733,8 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
             rootContinuations++;
             const at = Date.now();
             progress.append({ seq: control.audit.at(-1)?.seq ?? 0, t: at - t0, at, sessionID: rootId, op: 'root.continuation', allow: true,
-              detail: { sequence: rootContinuations, assistantMessageID: lastContinuedAssistant } });
-            await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: ROOT_CONTINUATION_MESSAGE }] }, { throwOnError: true, signal });
+              detail: { sequence: rootContinuations, assistantMessageID: lastContinuedAssistant, ...(profile.budget.maxRootContinuations !== undefined ? { trigger: continuation } : {}) } });
+            await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: continuation === 'length' ? ROOT_CONTINUATION_MESSAGE : ROOT_EMPTY_CONTINUATION_MESSAGE }] }, { throwOnError: true, signal });
           }
           await delay(500, undefined, { signal });
           continue;
@@ -700,7 +743,24 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
         idleSeen = canSettleRoot(rootResult) && !control.hasOutstandingWork(statuses!) ? (source === idleSource ? idleSeen + 1 : 1) : 0;
         idleSource = source;
         rootResult.observedAt = Date.now();
-        if (idleSeen >= 2) { rootResult.observedAt = Date.now(); frozenRootResult = true; mark('root_idle', { rootResult }); await control.stopAll('completed'); break; }
+        if (idleSeen >= 2) {
+          // V18 WP-P1: the opt-in stop gate, only here (two stable idles before a completed stop). Budget, deadline and stop reason are rechecked
+          // right before anything is sent; the gate's own decision rechecks the remaining conditions and bounds itself run-wide.
+          if (profile.budget.enforceStopGate === true) {
+            await control.checkBudget(signal);
+            if (runStopReason()) continue;
+            const gate = control.stopGate({ assistantMessageID: rootResult.assistantMessageID, rootComplete: rootResult.completeness === 'complete', outstandingWork: control.hasOutstandingWork(statuses!) });
+            if (gate.action === 'continue') {
+              idleSeen = 0; idleSource = '';
+              mark('stop_gate_continuation', { assistantMessageID: rootResult.assistantMessageID });
+              await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: gate.text }] }, { throwOnError: true, signal });
+              await delay(500, undefined, { signal });
+              continue;
+            }
+          }
+          control.recordStopReadiness();
+          rootResult.observedAt = Date.now(); frozenRootResult = true; mark('root_idle', { rootResult }); await control.stopAll('completed'); break;
+        }
       } else idleSeen = 0;
       await delay(500, undefined, { signal });
     }
@@ -781,6 +841,9 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   let episodes:import('./experience-store.js').Episode[]=[];
   try { episodes=await control.learningInputs(); await saveLearning(join(real.evidence,'episode-inputs.json'),episodes.map(e=>({id:e.episode_id,version:e.version,input_hash:e.input_hash,outcome:e.outcome}))); }
   catch(cause){learningFailure('final_input',cause);}
+  // V18 WP-P3: the fixed knowledge funnel aggregate, once, after the final message observation and before OpenCode closes (so it stays inside the
+  // service window) and before the ledger is finalized; a failed lookup writes nothing and never blocks the stop.
+  await control.recordKnowledgeFunnel().catch(() => false);
   try { await engine.close(); mark('opencode_closed'); } catch (cause) { fail('opencode_close_error', cause); }
   try { await rpc.close(); } catch (cause) { fail('rpc_close_error', cause); }
   try {
@@ -801,6 +864,8 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     control.audit.some(r => r.op === 'stop_enumerated' && !r.allow);
   const usageTotal = { availability: total.availability, input_tokens: total.input, output_tokens: total.output,
     reasoning_tokens: total.reasoning, lowerBound: total.incomplete || (!!control.stopReason && control.stopReason !== 'completed') };
+  // V18 WP-P1: final per-call usage facts, after the last message observation and the RPC shutdown, before the ledger is finalized.
+  control.recordModelUsage();
   try { await progress.finalize({ status, rootResult, trustedResults: { publications: control.publicationSnapshot().length, verifications: control.verificationResultSnapshot().length, completions: control.completionSnapshot().length }, model: runModel ?? 'unavailable',
     budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens },
     usage: { availability: usageTotal.availability, observableTokens: total.input + total.output + total.reasoning, lowerBound: usageTotal.lowerBound } }); }
@@ -822,7 +887,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     deadlineMs, agentOptions: merged.effective, configuredAgentModels: merged.models, opencodeVersion: engine.version, model: runModel, configSha256: configDigest(config), productRevision,
     learning:learningSummary,context,experienceDbMode,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal,
     modelReliability: control.modelReliabilitySummary(status, control.stopReason ?? null), targetUnreachable: control.targetUnreachableSnapshot(),
-    warnings: callbackSnapshot.warnings, paths: real, timeline });
+    warnings: [...callbackSnapshot.warnings, ...outputWarnings], paths: real, timeline });
   return { code: status === 'completed' ? 0 : 1, status, runDir };
 }
 

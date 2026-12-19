@@ -3,7 +3,7 @@
  * investigation record, never a second editable store. The host neither ranks nor selects entries by content:
  * caps choose which entries keep full text, pressure compresses before it drops, and every short row and omission is named.
  */
-import {WORKBOOK_SLOTS,type WorkbookSlot,type WorkbookPremise} from './experience-store.js';
+import {WORKBOOK_SLOTS,WORKBOOK_PREDICTION_MAX,WORKBOOK_FILTER_MAX,type WorkbookSlot,type WorkbookPremise} from './experience-store.js';
 
 export type EvidenceRefSourceKind='http'|'job'|'file'|'package'|'recon'|'episode'|'lesson'|'unknown';
 const KNOWN_PUBLICATION_KINDS=new Set<EvidenceRefSourceKind>(['http','job','file','package','recon']);
@@ -24,6 +24,16 @@ export function countTestedNonExecPremises(premises:readonly WorkbookPremise[]|u
   return premises.filter(p=>p.status==='tested'&&!p.refs.some(r=>EXEC_REF_KINDS.has(classifyEvidenceRef(r,kinds)))).length;
 }
 
+/** V18 WP-P1: provenance tier of an entry's own evidence refs: any http/job output is `exec`, other recognised refs `static_only`, nothing `none`. `exec` never means the claim is true. */
+export type ProvenanceTier='exec'|'static_only'|'none';
+export function provenanceTier(refs:readonly string[],kinds?:ReadonlyMap<string,string>):ProvenanceTier {
+  const classes=refs.map(r=>classifyEvidenceRef(r,kinds));
+  return classes.some(k=>EXEC_REF_KINDS.has(k))?'exec':classes.some(k=>k!=='unknown')?'static_only':'none';
+}
+/** V18 WP-P1: Critic evidence facts per ref: source kind, whether it is a publication, and whether the Recovery Critic may read it (eligibility, not a read result). */
+export interface EvidenceMeta {ref:string;kind:EvidenceRefSourceKind;published:boolean;readable:boolean}
+export const EVIDENCE_META_MAX=4;
+
 export const SLOT_CAPS:Record<WorkbookSlot,number>={facts:20,hypotheses:8,refuted:20,questions:8,candidate:3};
 /** Statuses that keep an entry active (it can still be superseded) but out of the presented view. */
 const CLOSED_STATUS=new Set(['answered','dropped','withdrawn']);
@@ -42,15 +52,28 @@ export interface WorkbookHost {
   goal:{challenge:string;materials:string[];submission:unknown};
   candidate_host:{packages:string[];completions:unknown[]};
 }
-export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;test?:string;evidence_refs:string[];related_ids:number[];premises?:WorkbookPremise[];supersedes?:number}
+export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;test?:string;prediction?:string;filter?:string;evidence_refs:string[];related_ids:number[];premises?:WorkbookPremise[];supersedes?:number}
 
+/**
+ * V18 WP-P4: `prediction` (hypotheses) and `filter` (facts, refuted, refuted hypotheses) as stored, defended against history written before the
+ * fields existed or outside their rules: only a non-blank string on an applicable slot, clipped to its write limit.
+ */
+const clipChars=(text:string,max:number)=>Array.from(text).slice(0,max).join('');
+export function workbookPrediction(n:{slot?:unknown;prediction?:unknown}):string|undefined {
+  return n.slot==='hypotheses'&&typeof n.prediction==='string'&&n.prediction.trim()?clipChars(n.prediction,WORKBOOK_PREDICTION_MAX):undefined;
+}
+export function workbookFilter(n:{slot?:unknown;status?:unknown;filter?:unknown}):string|undefined {
+  const applies=n.slot==='facts'||n.slot==='refuted'||(n.slot==='hypotheses'&&n.status==='refuted');
+  return applies&&typeof n.filter==='string'&&n.filter.trim()?clipChars(n.filter,WORKBOOK_FILTER_MAX):undefined;
+}
 /** Active entries: slotted decisions not superseded by any later slotted decision of the same challenge. */
 export function activeEntries(rows:any[]):WorkbookEntry[] {
   const notes=rows.filter(r=>r.kind==='decision'&&r.note_json&&typeof r.note_json.slot==='string'&&(WORKBOOK_SLOTS as readonly string[]).includes(r.note_json.slot));
   const superseded=new Set(notes.map(r=>r.note_json.supersedes).filter((v:unknown)=>typeof v==='number'));
-  return notes.filter(r=>!superseded.has(Number(r.id))).map(r=>{const n=r.note_json;return {
+  return notes.filter(r=>!superseded.has(Number(r.id))).map(r=>{const n=r.note_json,prediction=workbookPrediction(n),filter=workbookFilter(n);return {
     id:Number(r.id),sequence:Number(r.sequence),slot:n.slot,role:r.role??'recon',...(typeof n.status==='string'?{status:n.status}:{}),text:String(n.text??''),
-    ...(typeof n.scope==='string'?{scope:n.scope}:{}),...(typeof n.test==='string'?{test:n.test}:{}),evidence_refs:Array.isArray(n.evidence_refs)?n.evidence_refs:[],related_ids:Array.isArray(n.related_ids)?n.related_ids:[],
+    ...(typeof n.scope==='string'?{scope:n.scope}:{}),...(typeof n.test==='string'?{test:n.test}:{}),
+    ...(prediction!==undefined?{prediction}:{}),...(filter!==undefined?{filter}:{}),evidence_refs:Array.isArray(n.evidence_refs)?n.evidence_refs:[],related_ids:Array.isArray(n.related_ids)?n.related_ids:[],
     ...(Array.isArray(n.premises)?{premises:n.premises as WorkbookPremise[]}:{}),...(typeof n.supersedes==='number'?{supersedes:n.supersedes}:{})};});
 }
 
@@ -80,9 +103,11 @@ function shortRow(e:WorkbookEntry) {
   return {id:e.id,slot:e.slot,role:e.role,...(e.status===undefined?{}:{status:e.status}),
     text:Array.from(e.text.replace(/[\r\n\u2028\u2029]/g,'')).slice(0,SHORT_TEXT_CHARS).join('')+'…',truncated:true as const,
     evidence_refs_count:e.evidence_refs.length,...(e.slot==='refuted'&&e.scope!==undefined?{scope_truncated:true as const}:{}),
-    ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),
+    ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(e),
     ...(e.premises?{premises_count:e.premises.length,assumed_count:e.premises.filter(p=>p.status==='assumed').length}:{})};
 }
+/** V18 WP-P4: short rows and Coordinator rows carry only whether a prediction or filter was written, never its text. */
+const predictionFilterFlags=(e:{prediction?:string;filter?:string})=>({...(e.prediction!==undefined?{has_prediction:true as const}:{}),...(e.filter!==undefined?{has_filter:true as const}:{})});
 type Omission='slot_cap'|'total_cap';
 interface Pressured {short:boolean;slot:WorkbookSlot;status?:string;id:number;sequence:number}
 /**
@@ -154,6 +179,8 @@ export interface ChallengeProvenance {
   refSeq?:ReadonlyMap<string,number>;
   entrySeq?:ReadonlyMap<number,number>;
   lastCriticSeq?:number|null;
+  /** V18: Recovery Critic only; publication and read eligibility of a ref, from host records. */
+  evidenceAccess?:(ref:string)=>{published:boolean;readable:boolean};
 }
 /** r32: instantaneous host time-reserve fact of a challenge header; present only when solverClosureReserveMs is configured. */
 export interface ChallengeTimeReserveHost {
@@ -161,11 +188,11 @@ export interface ChallengeTimeReserveHost {
 }
 export interface CoordinatorChallenge {
   id:string;rows:any[];
-  host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string};unreviewed_refutations?:number[];time_reserve?:ChallengeTimeReserveHost};
+  host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string};unreviewed_refutations?:number[];time_reserve?:ChallengeTimeReserveHost;channels?:Record<string,unknown>};
   provenance?:ChallengeProvenance;
 }
 type TestedPremise={statement:string;ref_kinds:EvidenceRefSourceKind[]};
-type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;scope?:string;test?:string;evidence_refs?:string[];ref_kinds?:EvidenceRefSourceKind[];premises?:WorkbookPremise[];tested_non_exec_count?:number;pre_critic_refs?:number;supersedes?:number;tested_premises?:TestedPremise[]};
+type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;scope?:string;test?:string;prediction?:string;filter?:string;evidence_refs?:string[];ref_kinds?:EvidenceRefSourceKind[];evidence_meta?:EvidenceMeta[];premises?:WorkbookPremise[];tested_non_exec_count?:number;pre_critic_refs?:number;supersedes?:number;tested_premises?:TestedPremise[]};
 const clip=(text:string,max:number)=>{const chars=Array.from(text);return chars.length>max?chars.slice(0,max-1).join('')+'…':text;};
 /** Premise count summary: tested vs assumed counts plus mechanical provenance/chronology flags when non-zero. */
 const premiseCount=(e:CoordinatorEntry)=>({
@@ -175,7 +202,7 @@ const premiseCount=(e:CoordinatorEntry)=>({
 });
 /** Coordinator short row: id, author role and status (the slot is the list it sits in); hypotheses and candidates keep their cleaned evidence refs. */
 const coordinatorShort=(e:CoordinatorEntry)=>({id:e.id,role:e.role,...(e.status===undefined?{}:{status:e.status}),
-  ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),
+  ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(e),
   ...((e.slot==='hypotheses'||e.slot==='candidate')&&e.evidence_refs!==undefined?{evidence_refs:e.evidence_refs}:{}),...premiseCount(e)});
 /**
  * Recovery Critic short row (r22): the Coordinator short row plus an 80-character one-line text prefix marked truncated, and scope_truncated when the
@@ -214,6 +241,7 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
           if(Array.from(scope).length>line)scope=clip(scope,line);
         }
         const test=e.slot==='hypotheses'&&typeof raw?.test==='string'?clean(raw.test):undefined;
+        const prediction=e.prediction!==undefined?clipChars(clean(e.prediction),WORKBOOK_PREDICTION_MAX):undefined,filter=e.filter!==undefined?clipChars(clean(e.filter),WORKBOOK_FILTER_MAX):undefined;
         const ref_kinds=prov&&REF_SLOTS.has(e.slot)&&e.evidence_refs.length>0?summarizeEvidenceKinds(e.evidence_refs,prov.refKinds):undefined;
         const isRefutation=e.slot==='refuted'||(e.slot==='hypotheses'&&e.status==='refuted');
         const tested_non_exec_count=prov&&isRefutation&&e.premises?countTestedNonExecPremises(e.premises,prov.refKinds):0;
@@ -233,12 +261,14 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
         entries.push({...base,...(e.status?{status:e.status}:{}),text,
           ...(scope!==undefined?{scope}:{}),
           ...(test!==undefined?{test}:{}),
+          ...(prediction!==undefined?{prediction}:{}),...(filter!==undefined?{filter}:{}),
           ...(REF_SLOTS.has(e.slot)?{evidence_refs:e.evidence_refs.map(clean)}:{}),
           ...(ref_kinds?{ref_kinds}:{}),
           ...((e.slot==='refuted'||e.slot==='hypotheses')&&e.premises?{premises:e.premises.map(p=>({statement:clean(p.statement),status:p.status,refs:p.refs.map(clean)}))}:{}),
           ...(tested_non_exec_count>0?{tested_non_exec_count}:{}),
           ...(pre_critic_refs>0?{pre_critic_refs}:{}),
           ...(critic&&e.supersedes!==undefined?{supersedes:e.supersedes}:{}),
+          ...(critic&&prov?.evidenceAccess&&REF_SLOTS.has(e.slot)&&e.evidence_refs.length?{evidence_meta:e.evidence_refs.slice(0,EVIDENCE_META_MAX).map(r=>({ref:clean(r),kind:classifyEvidenceRef(r,prov.refKinds),...prov.evidenceAccess!(r)}))}:{}),
           ...(tested_premises.length?{tested_premises}:{})});
       }catch{failed[e.id]='assembly_failed';}
     }
@@ -256,11 +286,12 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
     remaining_min:remainingMin,
     challenges:sections.map(s=>s.collapsed
       ?{challenge:s.id,collapsed:true,active:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.length]))}
-      :{challenge:s.id,...(critic&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return critic?criticShort(r.e):coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,supersedes,tested_premises,...e}=r.e;const counts=premiseCount(r.e);
+      :{challenge:s.id,...(critic&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return critic?criticShort(r.e):coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,prediction,filter,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,supersedes,tested_premises,...e}=r.e;const counts=premiseCount(r.e);
         // Coordinator: counts only (plus has_test boolean). Recovery Critic: scope, ref_kinds, hypothesis test, counts, the text of assumed premises, the
         // entry it superseded (supersedes_id, so a revised fact stays visible as a revision) and a short tested-premise summary with ref kinds.
-        if(!critic)return {...e,...(test!==undefined?{has_test:true as const}:{}),...counts};
-        return {...e,...(supersedes!==undefined?{supersedes_id:supersedes}:{}),...(scope!==undefined?{scope}:{}),...(ref_kinds?.length?{ref_kinds}:{}),...(test!==undefined?{test}:{}),...counts,
+        if(!critic)return {...e,...(test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(r.e),...counts};
+        return {...e,...(supersedes!==undefined?{supersedes_id:supersedes}:{}),...(scope!==undefined?{scope}:{}),...(ref_kinds?.length?{ref_kinds}:{}),...(test!==undefined?{test}:{}),
+          ...(prediction!==undefined?{prediction}:{}),...(filter!==undefined?{filter}:{}),...counts,
           ...(premises?.some(p=>p.status==='assumed')?{assumed_premises:premises.filter(p=>p.status==='assumed').map(p=>p.statement)}:{}),...(tested_premises?.length?{tested_premises}:{})};})])),...s.host}),
     coverage:{failed_ids:Object.keys(failed).map(Number).sort((a,b)=>a-b),failed_reasons:failed,truncated_ids:[...truncated].sort((a,b)=>a-b),
       omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries(omitted),collapsed:sections.filter(s=>s.collapsed).map(s=>s.id),max_chars:cap,

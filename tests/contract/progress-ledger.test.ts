@@ -413,3 +413,43 @@ describe('unreviewedRefutations and provenance ledger projection (2026-12-04 des
     expect(exitsLine).not.toContain('secret leaked');
   });
 });
+
+describe('V18 progress.note stop facts and the knowledge.funnel aggregate', () => {
+  const base = { stage: 'recovery', route: 'stop_and_report', summary: 'Synthetic stop' };
+  it('validates stop_reason_code, unverified_risks and review_mode at their edges', () => {
+    expect(validateProgressNote({ ...base, stop_reason_code: 'channels_exhausted', unverified_risks: ['a'.repeat(120), ' b ', 'c'] })).toMatchObject({ stop_reason_code: 'channels_exhausted', unverified_risks: ['a'.repeat(120), 'b', 'c'] });
+    expect(validateProgressNote({ stage: 'recovery', route: 'continue', summary: 's', review_mode: 'stop_review', reviewed_ids: [] })).toMatchObject({ review_mode: 'stop_review', reviewed_ids: [] });
+    for (const bad of [
+      { ...base, stop_reason_code: 'gave_up' },
+      { ...base, route: 'continue', stop_reason_code: 'solved' },
+      { ...base, unverified_risks: ['a', 'b', 'c', 'd'] },
+      { ...base, unverified_risks: ['a'.repeat(121)] },
+      { ...base, unverified_risks: ['   '] },
+      { ...base, unverified_risks: 'one risk' },
+      { ...base, review_mode: 'full' }
+    ]) expect(() => validateProgressNote(bad)).toThrow();
+  });
+
+  it('progress.jsonl and progress.md carry the stop facts labelled as role statements; knowledge.funnel keeps only its fixed aggregate', async () => {
+    const dir = temp.tempDir('progress-v18-');
+    const startedAt = Date.parse('2026-12-19T00:00:00.000Z');
+    const ledger = new ProgressLedger({ directory: dir, runId: 'run-v18', startedAt });
+    await ledger.initialize();
+    const note = validateProgressNote({ ...base, stop_reason_code: 'hypotheses_exhausted', unverified_risks: ['multi-byte 風險 one', 'risk two'] });
+    ledger.append({ seq: 1, t: 1, at: startedAt + 1, sessionID: 'root', role: 'coordinator', op: 'progress.note', allow: true, detail: note });
+    ledger.append({ seq: 2, t: 2, at: startedAt + 2, sessionID: 'root', role: 'coordinator', op: 'knowledge.funnel', allow: true, detail: {
+      schema: 'knowledge-funnel/v1', installedRefs: 4, suggested: 2, delivered: 1, read: 1, suggestedDelivered: 1, suggestedRead: 1,
+      rates: { delivery: 0.5, read: 2, extra: 0.1 }, postDeliveryEvents: { newToolFamilies: 1, workbookEntries: -1, hypothesesWithTest: 0, path: 'x' },
+      appliedProxyObserved: true, refs: ['skill/ref.md'], text: SECRET } });
+    await ledger.finalize({ status: 'failed', model: 'fake/model', budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
+      usage: { availability: 'reported', observableTokens: 1, lowerBound: false } });
+    const events = (await readFile(join(dir, 'progress.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(events[0].facts).toMatchObject({ stop_reason_code: 'hypotheses_exhausted', unverified_risks: ['multi-byte 風險 one', 'risk two'] });
+    expect(events[1].facts).toEqual({ schema: 'knowledge-funnel/v1', installedRefs: 4, suggested: 2, delivered: 1, read: 1, suggestedDelivered: 1, suggestedRead: 1,
+      rates: { delivery: 0.5 }, postDeliveryEvents: { newToolFamilies: 1, hypothesesWithTest: 0 }, appliedProxyObserved: true });
+    const report = await readFile(join(dir, 'progress.md'), 'utf8');
+    expect(report).toContain('停止原因碼（角色自述）：hypotheses_exhausted');
+    expect(report).toContain('未驗證風險：(1) multi-byte 風險 one (2) risk two');
+    expect(report).not.toContain(SECRET);
+  });
+});

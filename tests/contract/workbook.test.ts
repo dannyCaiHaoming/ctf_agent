@@ -1050,7 +1050,8 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
     const events = entries(service);
     expect(events).toHaveLength(7);
     const detail = (id: number) => events.find(r => r.detail.id === id).detail;
-    expect(detail(fact.id)).toEqual({challenge: 'X', slot: 'facts', id: fact.id, sequence: fact.sequence, text: 'plain fact', execution: 'ex-recon'});
+    expect(detail(fact.id)).toEqual({challenge: 'X', slot: 'facts', id: fact.id, sequence: fact.sequence, text: 'plain fact', execution: 'ex-recon',
+      scope_present: false, evidence_ref_count: 0, provenance_tier: 'none'});
     expect(detail(q.id)).toMatchObject({slot: 'questions', status: 'open'});
     expect(detail(closed.id)).toMatchObject({slot: 'questions', status: 'dropped', supersedes: q.id, sequence: closed.sequence});
     expect(detail(refuted.id)).toMatchObject({slot: 'refuted', premises_tested: 1, premises_assumed: 1});
@@ -1083,8 +1084,9 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
     const closed = await coordinatorNote(service, {challenge: 'Y', slot: 'questions', text: 'coordinator closes it', status: 'answered', supersedes: q.id});
     const events = entries(service);
     expect(events.map(r => r.detail)).toEqual([
-      {challenge: 'Y', slot: 'questions', id: q.id, sequence: q.sequence, status: 'open', text: 'coordinator question', execution: null},
-      {challenge: 'Y', slot: 'questions', id: closed.id, sequence: closed.sequence, status: 'answered', supersedes: q.id, text: 'coordinator closes it', execution: null}]);
+      {challenge: 'Y', slot: 'questions', id: q.id, sequence: q.sequence, status: 'open', text: 'coordinator question', execution: null, scope_present: false, evidence_ref_count: 0},
+      {challenge: 'Y', slot: 'questions', id: closed.id, sequence: closed.sequence, status: 'answered', supersedes: q.id, text: 'coordinator closes it', execution: null, scope_present: false,
+        evidence_ref_count: 0}]);
     expect(events[0]).toMatchObject({role: 'coordinator', sessionID: 'root'});
     await expect(coordinatorNote(service, {challenge: 'Y', slot: 'facts', text: 'refused'})).rejects.toThrow();
     expect(entries(service)).toHaveLength(2);
@@ -1129,5 +1131,77 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
     }
     expect(closures.map((c: any) => c.seq)).toEqual([...closures.map((c: any) => c.seq)].sort((a, b) => a - b));
     store.close();
+  });
+});
+
+describe('V18 workbook prediction and filter (WP-P4)', () => {
+  it('prediction on hypotheses, filter on facts, refuted entries and refuted hypotheses; every other placement is refused with its rule', async () => {
+    const {store, note} = fixture();
+    await note('recon', {slot: 'hypotheses', status: 'open', text: 'synthetic hypothesis', test: 'synthetic test', prediction: 'p'.repeat(160)});
+    await note('recon', {slot: 'facts', text: 'synthetic fact', filter: 'f'.repeat(120)});
+    await note('recon', OPEN_QUESTION);
+    await note('recon', {slot: 'refuted', text: 'synthetic refuted route', premises: ASSUMED, filter: 'synthetic scan predicate'});
+    await note('recon', {slot: 'hypotheses', status: 'refuted', text: 'synthetic refuted hypothesis', premises: ASSUMED, filter: 'synthetic scan predicate', prediction: 'synthetic prediction'});
+    const stored = store.allRecords('A', 'X').map(r => r.note_json).filter(n => n.prediction !== undefined || n.filter !== undefined);
+    expect(stored.map(n => [n.slot, n.status ?? null, n.prediction?.length ?? null, n.filter?.length ?? null])).toEqual([
+      ['hypotheses', 'open', 160, null], ['facts', null, null, 120], ['refuted', null, null, 24], ['hypotheses', 'refuted', 20, 24]]);
+    const PREDICTION = 'prediction is only accepted on hypotheses entries', FILTER = 'filter is only accepted on facts, refuted entries and hypotheses with status refuted';
+    await expect(note('recon', {slot: 'facts', text: 'ok', prediction: 'p'})).rejects.toThrow(PREDICTION);
+    await expect(note('recon', {slot: 'questions', text: 'ok', prediction: 'p'})).rejects.toThrow(PREDICTION);
+    await expect(note('recon', {kind: 'decision', observation: 'no slot', prediction: 'p'})).rejects.toThrow(PREDICTION);
+    await expect(note('recon', {slot: 'hypotheses', status: 'open', text: 'ok', filter: 'f'})).rejects.toThrow(FILTER);
+    await expect(note('recon', {slot: 'hypotheses', status: 'supported', text: 'ok', filter: 'f'})).rejects.toThrow(FILTER);
+    await expect(note('recon', {slot: 'questions', text: 'ok', filter: 'f'})).rejects.toThrow(FILTER);
+    await expect(note('recon', {kind: 'decision', observation: 'no slot', filter: 'f'})).rejects.toThrow(FILTER);
+    await expect(note('recon', {slot: 'hypotheses', status: 'open', text: 'ok', prediction: 'p'.repeat(161)})).rejects.toThrow('(prediction: 161 characters, limit 160)');
+    await expect(note('recon', {slot: 'facts', text: 'ok', filter: 'f'.repeat(121)})).rejects.toThrow('(filter: 121 characters, limit 120)');
+    await expect(note('recon', {slot: 'hypotheses', status: 'open', text: 'ok', prediction: '  '})).rejects.toThrow('prediction cannot be empty');
+    await expect(note('recon', {slot: 'facts', text: 'ok', filter: ''})).rejects.toThrow('filter cannot be empty');
+    await expect(note('recon', {slot: 'facts', text: 'ok', filter: 7})).rejects.toThrow('filter must be string, received number');
+    await expect(note('recon', {slot: 'facts', text: 'ok', colour: 'x'})).rejects.toThrow(/accepted fields: .*test, prediction, filter, supersedes/);
+    store.close();
+  });
+
+  it('full rows carry the text, short and Coordinator rows only has_prediction/has_filter, the Critic reads both; history outside the rules is ignored', () => {
+    let id = 0;
+    const row = (note: Record<string, unknown>, role = 'recon') => ({id: ++id, sequence: id, kind: 'decision', role, note_json: note});
+    const rows = [
+      // History written outside the rules: a prediction on a fact, a filter on an open hypothesis, a non-string field.
+      row({slot: 'facts', text: 'old fact', prediction: 'stale prediction', filter: 9}),
+      row({slot: 'hypotheses', status: 'open', text: 'old hypothesis', filter: 'stale filter', prediction: 'old prediction'}),
+      // An over-long stored prediction is clipped to its write limit.
+      row({slot: 'hypotheses', status: 'open', text: 'long prediction', prediction: '預'.repeat(200)}),
+      ...Array.from({length: 7}, (_, i) => row({slot: 'hypotheses', status: 'open', text: `hypothesis ${i}`, prediction: `prediction ${i}`})),
+      row({slot: 'facts', text: 'filtered fact', filter: 'synthetic predicate'}),
+    ];
+    const view = workbookView(rows, 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
+    const facts = view.slots.facts, hypotheses = view.slots.hypotheses;
+    expect(facts.find((e: any) => e.text === 'old fact')).not.toHaveProperty('prediction');
+    expect(facts.find((e: any) => e.text === 'old fact')).not.toHaveProperty('filter');
+    expect(facts.find((e: any) => e.text === 'filtered fact').filter).toBe('synthetic predicate');
+    // Nine open hypotheses against a cap of eight: the oldest is a short row with flags only.
+    const short = hypotheses.filter((e: any) => e.truncated);
+    expect(short.map((e: any) => e.id)).toEqual([2]);
+    expect(short[0]).toMatchObject({has_prediction: true});
+    expect(short[0]).not.toHaveProperty('has_filter');
+    expect(short[0]).not.toHaveProperty('prediction');
+    const long = hypotheses.find((e: any) => e.id === 3);
+    expect(Array.from(long.prediction)).toHaveLength(160);
+    expect(hypotheses.find((e: any) => e.id === 4).prediction).toBe('prediction 0');
+
+    const clean = (s: string) => s;
+    const challenges = [{id: 'X', rows, host: {submission: null, packages: [], completions: [], executions: {}}}];
+    const coordinator = coordinatorProjection(challenges, 10, clean).view as any, critic = coordinatorProjection(challenges, 10, clean, undefined, 'recovery-critic').view as any;
+    const c = coordinator.challenges[0].slots, r = critic.challenges[0].slots;
+    const byId = (list: any[], n: number) => list.find((e: any) => e.id === n);
+    expect(byId(c.hypotheses, 4)).toMatchObject({has_prediction: true});
+    expect(byId(c.hypotheses, 4)).not.toHaveProperty('prediction');
+    expect(byId(c.facts, 11)).toMatchObject({has_filter: true});
+    expect(byId(c.facts, 11)).not.toHaveProperty('filter');
+    expect(byId(r.hypotheses, 4).prediction).toBe('prediction 0');
+    expect(byId(r.facts, 11).filter).toBe('synthetic predicate');
+    expect(byId(r.facts, 1)).not.toHaveProperty('prediction');
+    expect(JSON.stringify(coordinator)).not.toContain('stale');
+    expect(JSON.stringify(critic)).not.toContain('stale');
   });
 });

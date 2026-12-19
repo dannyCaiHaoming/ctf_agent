@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { OpenCode, isSessionNotFoundError, type OpenCodeClient, type SessionInfo, type SessionMessageInfo } from '@opencode/client';
+import { OpenCode, isSessionNotFoundError, type OpenCodeClient, type SessionCompactInput, type SessionInboxCompaction, type SessionInfo, type SessionMessageInfo } from '@opencode/client';
 
 /**
  * V15 §3.2(b): host adapter over the public `@opencode/client@2.5.1` promise client. It keeps the call shape the
@@ -16,6 +16,17 @@ export interface V2SkillSummary { id: string; name: string; location: string }
 export type V2SessionInfo = SessionInfo;
 export type SessionStatusMap = Record<string, { type: 'busy' | 'idle' }>;
 export interface PromptPart { type: 'text'; text: string; synthetic?: boolean }
+export type { SessionCompactInput, SessionInboxCompaction };
+/**
+ * V18 WP-P5a: outcome of one `session.compact` enqueue. `enqueued` only means the engine accepted the compaction into the
+ * session inbox — never that it ran or finished. `not_sent`: the caller's signal was already aborted before the request was
+ * made. `unknown`: the request may or may not have been accepted (lost reply, timeout, abort mid-request, malformed reply);
+ * the wrapper never re-enqueues, and a later retry must reuse the same `id` so the engine's idempotent enqueue drops a duplicate.
+ */
+export type CompactOutcome =
+  | { state: 'enqueued'; id: string; compaction: SessionInboxCompaction; confirmedBy: 'reply' | 'inbox' }
+  | { state: 'not_sent'; id: string; reason: 'aborted' }
+  | { state: 'unknown'; id: string; reason: 'aborted' | 'error' | 'malformed_reply' };
 
 export interface NormalizedError { name: string; data: { message?: string; statusCode?: number; type?: string } }
 export interface NormalizedMessageInfo {
@@ -357,6 +368,40 @@ export function wrapV2Client(raw: RawOpenCodeClient, directory: string) {
         const running = await active(opts);
         if (Object.hasOwn(running, input.sessionID)) return { data: false };
         return { data: (await inboxCount(input.sessionID, opts)) === 0 };
+      },
+      /**
+       * V18 WP-P5a: thin wrapper over the public `raw.session.compact` (bridge contract only; the launcher never triggers it).
+       * One logical enqueue = one fixed `id` (the caller's or one generated id), sent through the same per-session queue as
+       * `promptAsync`, with the caller's AbortSignal forwarded. A failed request is never retried here: when the caller's
+       * signal is still live the inbox is read once for the same id (a hit confirms the enqueue), otherwise the outcome stays
+       * `unknown`. An inbox miss is not proof of absence (a delivered compaction leaves the inbox), so it is `unknown` too.
+       */
+      async compact(input: SessionCompactInput, opts?: CallOptions): Promise<Result<CompactOutcome>> {
+        if (!isPlainObject(input) || !nonEmpty(input.sessionID)) throw new Error('opencode_compact: sessionID is required');
+        if (input.id !== undefined && !/^msg_/.test(input.id)) throw new Error('opencode_compact: id must start with msg_');
+        if (input.delivery !== undefined && input.delivery !== 'steer' && input.delivery !== 'queue') throw new Error('opencode_compact: delivery must be steer or queue');
+        const { sessionID } = input;
+        const id = input.id ?? createMessageID();
+        const body: SessionCompactInput = { sessionID, id, ...(input.delivery !== undefined ? { delivery: input.delivery } : {}) };
+        const accepted = (reply: unknown): reply is SessionInboxCompaction =>
+          isPlainObject(reply) && reply.id === id && reply.type === 'compaction' && (reply.sessionID === undefined || reply.sessionID === sessionID);
+        tracked.add(sessionID);
+        return serialize(sessionID, async (): Promise<Result<CompactOutcome>> => {
+          if (opts?.signal?.aborted) return { data: { state: 'not_sent', id, reason: 'aborted' } };
+          let reply: unknown;
+          try { reply = await raw.session.compact(body, request(opts)); }
+          catch {
+            if (opts?.signal?.aborted) return { data: { state: 'unknown', id, reason: 'aborted' } };
+            try {
+              const inbox = await raw.session.inbox.list({ sessionID }, request(opts)) as unknown;
+              const hit = Array.isArray(inbox) ? inbox.find(accepted) : undefined;
+              if (hit) return { data: { state: 'enqueued', id, compaction: hit, confirmedBy: 'inbox' } };
+            } catch { /* the status check is best-effort; its failure keeps the outcome unknown */ }
+            return { data: { state: 'unknown', id, reason: opts?.signal?.aborted ? 'aborted' : 'error' } };
+          }
+          if (!accepted(reply)) return { data: { state: 'unknown', id, reason: 'malformed_reply' } };
+          return { data: { state: 'enqueued', id, compaction: reply, confirmedBy: 'reply' } };
+        });
       },
       async messages(input: { sessionID: string }, opts?: CallOptions): Promise<Result<NormalizedMessage[]>> {
         const raws = await paginateAll<SessionMessageInfo>((cursor, signal) =>

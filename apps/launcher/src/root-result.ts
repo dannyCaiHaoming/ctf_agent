@@ -51,3 +51,20 @@ export function trailingLengthTurns(messages: readonly RootMessage[]): number {
   for (let i = assistants.length - 1; i >= 0 && assistants[i]!.info.finish === 'length' && !assistants[i]!.info.error; i--) count++;
   return count;
 }
+/**
+ * V18 WP-P1: consecutive continuable root turns at the tail, used only with an explicit `maxRootContinuations`: a `length` turn or a completed
+ * `stop` turn without text, in any mix. An errored turn, a tool step or any other finish ends the run of turns.
+ */
+export function trailingContinuableTurns(messages: readonly RootMessage[]): number {
+  const assistants = messages.filter(m => m.info.role === 'assistant').sort((a, b) => (a.info.time?.created ?? 0) - (b.info.time?.created ?? 0));
+  let count = 0;
+  for (let i = assistants.length - 1; i >= 0; i--) {
+    const m = assistants[i]!;
+    if (m.info.error) break;
+    const text = (m.parts ?? []).filter(p => p.type === 'text').map(p => p.text ?? '').join('').trim();
+    const emptyStop = m.info.finish === 'stop' && timestamp(m.info.time?.completed) && !text;
+    if (m.info.finish !== 'length' && !emptyStop) break;
+    count++;
+  }
+  return count;
+}
