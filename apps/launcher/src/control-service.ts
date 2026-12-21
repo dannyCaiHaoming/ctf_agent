@@ -22,7 +22,7 @@ import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, 
 import { STOP_GATE_MAX_CONTINUATIONS, STOP_GATE_MIN_CRITIC_MS, effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings, type HardeningBudget } from '../../cli/src/composition/releaseProfile.js';
 import { detectOfflineKnowledgeCandidates, knowledgeReadSignalPath, knowledgeSkillSignalName, presentOfflineKnowledgeBlock, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
 import { buildWebKnowledgeBlock, detectWebHttpHeaderReasons, detectWebMaterialSignals, fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, webCandidateFiles, WEB_CONNECTION_RESET_THRESHOLD, type CriticWebKnowledgeBlock, type WebKnowledgeBlock, type WebReasonCode } from './web-knowledge-guidance.js';
-import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
+import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { computeKnowledgeFunnel } from './knowledge-funnel.js';
 import { checkReachable } from './run-prep.js';
@@ -47,7 +47,8 @@ import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactS
 import { VerificationResults,fixEvidence } from './verification-results.js';
 import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts, type PackageManifest } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
-import { ModelReliabilityTracker, effectiveModelReliability, isValidReportedUsage, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, validTokens as validUsageTokens, type SessionStatusLike } from './model-reliability.js';
+import { ModelReliabilityTracker, effectiveModelReliability, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, type SessionStatusLike } from './model-reliability.js';
+import { summarizeUsage, validTokens, type Message, type SessionUsage } from './session-usage.js';
 import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, validateWorkspaceArgsShape, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots, type WorkspaceViewResult } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
 import { CRITIC_HISTORY_MAX, PROGRESS_NOTE_CHALLENGE_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, isPostCriticPending, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, type CriticReview } from './progress-ledger.js';
@@ -304,39 +305,14 @@ export interface AuditRecord {
   challengeId?: string;
 }
 
-export interface SessionUsage {
-  assistantMessages: number;
-  availability: 'reported' | 'unavailable';
-  input: number;
-  output: number;
-  reasoning: number;
-  /** An assistant message was aborted or never completed, so its usage may have been replaced by zero. */
-  incomplete: boolean;
-}
+export { summarizeUsage };
+export type { Message, SessionUsage };
 
 /** V15: the slice of the v2 host client (`@ctf/opencode-bridge` `V2Client`) the control service uses. */
 export interface ControlClient {
   /** Adds a session to the inbox check of `session.status` (woken parents). */
   track?(sessionID: string): void;
   session: Pick<V2Client['session'], 'promptAsync' | 'messages' | 'children' | 'abort' | 'get'>;
-}
-
-export interface Message { info: { id?: string; sessionID?: string; role: string; tokens?: { input: number; output: number; reasoning: number }; error?: { name?: string }; time?: { completed?: number } } }
-
-const validTokens = (tokens: Message['info']['tokens']): tokens is NonNullable<Message['info']['tokens']> => validUsageTokens(tokens);
-
-export function summarizeUsage(messages: Message[]): SessionUsage {
-  const usage: SessionUsage = { assistantMessages: 0, availability: 'unavailable', input: 0, output: 0, reasoning: 0, incomplete: false };
-  for (const { info } of messages) {
-    if (info.role !== 'assistant') continue;
-    usage.assistantMessages++;
-    // V3 §2.1.3: one shared criterion; an unfinished/aborted {0,0,0} placeholder is never promoted to reported usage.
-    const valid = isValidReportedUsage(info);
-    if (valid && validTokens(info.tokens)) { usage.availability = 'reported'; usage.input += info.tokens.input; usage.output += info.tokens.output; usage.reasoning += info.tokens.reasoning; }
-    if (!valid || info.error?.name === 'MessageAbortedError' || info.time?.completed === undefined) usage.incomplete = true;
-  }
-  if (!usage.assistantMessages) usage.incomplete = true;
-  return usage;
 }
 
 /** V3 §2.1.2 #4: per-call bound for cleanup/export SDK calls, independent of the cancel signal. */
@@ -1279,7 +1255,7 @@ export class ControlService {
   }
 
   executionSnapshot() { return [...this.executions.values()].map(e => structuredClone(e)); }
-  hasOutstandingWork(status: Record<string, { type: string }>, now = Date.now()): boolean {
+  hasOutstandingWork(_status: Record<string, { type: string }>, now = Date.now()): boolean {
     // V6.1 §1.2: an isolated background execution keeps the run alive only while its wake notice is pending, freshly sent or freshly
     // queued; every other execution keeps the unchanged (unbounded) condition.
     const ack = this.isolationNoticeAckMs;
@@ -1925,7 +1901,7 @@ export class ControlService {
     return owned&&owned.parent===parent?`; this task was created as ${owned.role}`:'';
   }
   /** Host-computed workbook parts: models cannot write them (team-decision design §6.1). */
-  private workbookHost(binding:Binding,challenge:ReturnType<typeof findChallenge>,publications:Array<{ref:string;kind:string;size:number}>):WorkbookHost {
+  private workbookHost(challenge:ReturnType<typeof findChallenge>,publications:Array<{ref:string;kind:string;size:number}>):WorkbookHost {
     const run=this.options.runId??'run',judge=this.options.completionJudges?.[challenge.id],snap=this.completions.submissionSnapshot(run,challenge.id,judge);
     return {
       goal:{challenge:challenge.id,materials:challenge.materials.map(m=>m.name).slice(0,16),
@@ -2353,7 +2329,7 @@ export class ControlService {
     const run=this.options.runId??'run',placement=body.placement,executions=this.executionSnapshot(),now=Date.now();
     const clean=(text:string)=>redactProgressText(String(store.clean(text)),this.options.redactions);
     const challenges=(this.options.challenges??[]).map(c=>{
-      const rows=store.allRecords(run,c.id),mine=executions.filter(e=>e.challengeId===c.id),host=this.workbookHost(binding,c,this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===c.id).map(p=>({ref:p.ref,kind:p.source.kind,size:p.size})));
+      const rows=store.allRecords(run,c.id),mine=executions.filter(e=>e.challengeId===c.id),host=this.workbookHost(c,this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===c.id).map(p=>({ref:p.ref,kind:p.source.kind,size:p.size})));
       const byRole:Record<string,{total:number;running:number}>={};
       for(const e of mine){const r=byRole[e.role]??={total:0,running:0};r.total++;if(e.state==='running')r.running++;}
       const unreachable=this.reachability.fact(c.id);
@@ -2542,7 +2518,7 @@ export class ControlService {
     if(signal?.aborted)throw new ControlDenied('rpc abandoned');
     // Read after the last await, so the workbook and the publications are of one moment.
     const publications=this.visiblePublications(binding,run).map(p=>({ref:p.ref,kind:p.source.kind,sha256:p.sha256,size:p.size}));
-    const host=this.workbookHost(binding,challenge,publications);
+    const host=this.workbookHost(challenge,publications);
     const workbook=store&&settings.workbook?workbookView(store.workbookRecords(run,challenge.id).map(r=>({...r,note_json:cleanWorkbookNote(r.note_json,clean)})),
       'static-analyst',{...host,goal:{...host.goal,materials:host.goal.materials.map(clean)}}):null;
     // V18 (MF-15): when exactly one admitted call is left to this execution, the next one is the last; best effort (no new prepare, no reminder), never consumes a call.
@@ -2628,7 +2604,7 @@ export class ControlService {
     const webHash=webBlock?digest(webBlock):undefined;
     const skillRefsResult=isMethodRole&&placement!=='compacting'?await this.takeSkillReferences(binding):undefined;
     const skillRefs=skillRefsResult?.assembled;
-    const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(binding,challenge,state.publications)):null;
+    const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(challenge,state.publications)):null;
     // Retrieval signals change with every observation; they go to the audit, not into the model-visible text.
     const experience={status:signals.query?'searched':'no_signals',source_limits:{statement_chars:8000,material_names:16,decision_rows:8,tool_rows:4},lessons,reference_only:true};
     // full: the version covers the complete store index (via its fingerprint); summary: only the mechanical summary (Recon redesign §4).
