@@ -473,6 +473,49 @@ describe('G-V1 cross-round challenge binding', () => {
   });
 });
 
+it('cancels a registered solver operation when onAudit aborts the RPC before its listener is installed', async () => {
+  const abort = new AbortController();
+  const callID = 'abort-before-listener';
+  const h = createControlHarness(temp, {
+    runId: 'cancel-before-listener',
+    budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
+    challenges: [{ id: 'X', target: null }],
+    onAudit: record => {
+      if (record.sessionID === 'solver' && record.op === 'tool.registered' &&
+          (record.detail as { callID?: string } | undefined)?.callID === callID) abort.abort();
+    }
+  });
+  h.bindDirect('solver', 'domain-solver', 'X');
+  const error = await h.service.handle('solver', 'tool.execute', {
+    tool: 'workspace.list', callID, args: {}
+  }, abort.signal).catch((reason: unknown) => reason);
+  expect(error).toBeInstanceOf(ControlDenied);
+  if (!(error instanceof ControlDenied)) throw error;
+  expect(error.message).toBe('denied: cancelled');
+  expect(error.auditMessage).toBe('denied: cancelled');
+  expect(error.category).toBe('transport');
+
+  const resources = h.service.resourceSnapshot().filter(r => r.sessionID === 'solver' && r.callID === callID);
+  expect(resources).toHaveLength(1);
+  expect(resources[0]).toMatchObject({ state: 'settled', result: 'cancelled' });
+
+  const recordsFor = (op: string, allow?: boolean) => h.service.audit.filter(r => r.sessionID === 'solver' && r.op === op &&
+    (allow === undefined || r.allow === allow) && (r.detail as { callID?: string } | undefined)?.callID === callID);
+  const registered = recordsFor('tool.registered');
+  const abandoned = recordsFor('rpc.abandoned');
+  const settled = recordsFor('tool.settled');
+  const denied = recordsFor('tool.execute', false);
+  expect([registered.length, abandoned.length, settled.length, denied.length]).toEqual([1, 1, 1, 1]);
+  const registeredRecord = registered[0], abandonedRecord = abandoned[0], settledRecord = settled[0], deniedRecord = denied[0];
+  if (!registeredRecord || !abandonedRecord || !settledRecord || !deniedRecord) throw new Error('missing cancellation audit records');
+  expect(registeredRecord.seq).toBeLessThan(abandonedRecord.seq);
+  expect(abandonedRecord.seq).toBeLessThan(settledRecord.seq);
+  expect(settledRecord.seq).toBeLessThan(deniedRecord.seq);
+  expect(abandonedRecord.detail).toMatchObject({ callID, tool: 'workspace.list', delivery: 'not_finished' });
+  expect(settledRecord.detail).toMatchObject({ result: 'cancelled' });
+  expect(deniedRecord.reason).toBe('denied: cancelled');
+});
+
 describe('ControlService http.request body_path integration', () => {
   it('reads work/ and same-challenge published/<ref>.bin, denies cross-challenge ref, and summarizes bodyPath', async () => {
     const received: Buffer[] = [];

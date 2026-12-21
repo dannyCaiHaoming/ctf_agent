@@ -3747,6 +3747,16 @@ export class ControlService {
     return batchSize;
   }
 
+  private armSolverCancellation(binding: Binding, operation: Resource, rpcSignal?: AbortSignal): void {
+    const callID = operation.callID, tool = operation.tool;
+    const abandon = () => { this.record(binding.sessionID, 'rpc.abandoned', true, undefined, { callID, tool, job: operation.job, delivery: 'not_finished' }); operation.controller.abort('rpc abandoned'); };
+    rpcSignal?.addEventListener('abort', abandon, { once: true });
+    operation.detachRpc = () => rpcSignal?.removeEventListener('abort', abandon);
+    operation.timer = setTimeout(() => operation.controller.abort('deadline'), Math.max(0, operation.deadline - Date.now()));
+    // Recording the audit entry can synchronously trigger cancellation; recheck after installing the listener.
+    if (rpcSignal?.aborted) abandon();
+  }
+
   private prepareSolver(binding: Binding, name: string, args: Record<string, unknown>, call: unknown, rpcSignal?: AbortSignal): Outside {
     this.checkSolver(binding, name);
     if (name === 'http.batch' && this.options.budget.allowHttpBatch !== true) throw new ControlDenied('http batch disabled');
@@ -3783,11 +3793,7 @@ export class ControlService {
     const safeArgs = summarizeToolArgs(name, args, this.options.redactions);
     this.record(binding.sessionID, 'tool.registered', true, undefined, { callID: call, tool: name, challengeId: binding.challengeId, deadline: operation.deadline, safeArgs: safeArgs.summary, argFingerprint: safeArgs.fingerprint });
     if (name === 'http.request' || name === 'http.batch') this.httpLedger.registered(binding.challengeId!, this.httpTarget(binding));
-    const abandon = () => { this.record(binding.sessionID, 'rpc.abandoned', true, undefined, { callID: call, tool: name, job: operation.job, delivery: 'not_finished' }); operation.controller.abort('rpc abandoned'); };
-    rpcSignal?.addEventListener('abort', abandon, { once: true });
-    operation.detachRpc = () => rpcSignal?.removeEventListener('abort', abandon);
-    operation.timer = setTimeout(() => operation.controller.abort('deadline'), Math.max(0, operation.deadline - Date.now()));
-    if (rpcSignal?.aborted) abandon();
+    this.armSolverCancellation(binding, operation, rpcSignal);
     return { execute: () => {
       const work = (async () => {
         let keep = false;
