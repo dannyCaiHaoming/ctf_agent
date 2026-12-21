@@ -16,7 +16,7 @@ interface Item {s:any;index:number;actor?:string|null;family:string;sequence:num
 const isProtectedFamily=(f:string)=>f==='decision'||f==='handoff'||f.startsWith('execution');
 function classify(sources:any[],manifest:any[]|undefined):Item[] {
   const byRef=new Map(sources.map((x,i)=>[x.ref,{x,i}]));
-  const universe:Array<{s:any;d:any;available:boolean}>=(manifest?.length?manifest:sources).map((m:any)=>{
+  const universe:Array<{s:any;d:any;available:boolean}>=(manifest?.length?manifest:sources).map((m:any,i:number)=>{
     const known=byRef.get(m.ref);
     const d=known?describeSource(known.x,known.i):{actor:m.actor??null,family:m.family??'unclassified',sequence:m.sequence??null,cls:m.cls??'ok',incomplete:m.incomplete??false};
     return {s:known?.x??m,d,available:!!known};
@@ -200,7 +200,7 @@ export async function learnEpisodes(options:LearningOptions) {
   let active:{sessionID:string;admitted:boolean;reserve:number;maxOutput:number}|undefined;
   let spent=0,reserved=0;
   const perEpisode=new Map<string,{availability:'reported'|'unavailable';input:number;output:number;reasoning:number;reservedTokens:number}>();
-  const rpc=await startControlRpc(async(sessionID,operation)=>{
+  const rpc=await startControlRpc(async(sessionID,operation,input)=>{
     if(!active||sessionID!==active.sessionID||Date.now()>=deadline)throw new Error('denied: learning context');
     if(operation==='chat.message')return {bound:true};
     if(operation==='model.call'){

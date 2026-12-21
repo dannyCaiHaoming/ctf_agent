@@ -22,7 +22,7 @@ import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, 
 import { STOP_GATE_MAX_CONTINUATIONS, STOP_GATE_MIN_CRITIC_MS, effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings, type HardeningBudget } from '../../cli/src/composition/releaseProfile.js';
 import { detectOfflineKnowledgeCandidates, knowledgeReadSignalPath, knowledgeSkillSignalName, presentOfflineKnowledgeBlock, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
 import { buildWebKnowledgeBlock, detectWebHttpHeaderReasons, detectWebMaterialSignals, fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, webCandidateFiles, WEB_CONNECTION_RESET_THRESHOLD, type CriticWebKnowledgeBlock, type WebKnowledgeBlock, type WebReasonCode } from './web-knowledge-guidance.js';
-import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type AssembledSkillReferences } from './method-index.js';
+import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { computeKnowledgeFunnel } from './knowledge-funnel.js';
 import { checkReachable } from './run-prep.js';
@@ -747,19 +747,6 @@ function childTruncationFacts(f: ChildResult | null | undefined): { childLengthT
   return { ...(truncations > 0 ? { childLengthTruncations: truncations } : {}), ...(f.textChars === 0 ? { emptyChildResult: true } : {}) };
 }
 
-/**
- * 單次 run 的宿主控制平面（design v1 C）。它持有模型與插件無法自行宣稱的權威狀態：
- * 會話綁定、預算／准入計數、角色能力檢查、工具／資源紀錄、工作簿／artifact／package／驗證／提交流程與 audit log。
- *
- * 入口與流程：
- *  - `bindRoot()` 在第一則訊息前綁定 coordinator；`bindFromSdk()` 只在 SDK 事實與宿主記錄的待綁定派單相符時，
- *    才延遲綁定子會話。
- *  - `handle()` 接收所有插件 hook，以 `serial()` 序列化狀態轉移，並透過 `{ execute }` 計畫讓外部等待
- *    （SDK／檔案／網路／容器）在佇列外執行。
- *  - `admit()` 授權模型呼叫；`toolBefore()` + `executeManaged()`／`prepareSolver()` 授權並追蹤工具；
- *    `settleResource()` 記錄結果；`stopAll()`／`checkBudget()` 結束 run 並把所有 binding 標成 stopped。
- *  - 每次允許／拒絕都寫入 `audit`，由 launcher 落盤成 `evidence/control-audit.json`。
- */
 export class ControlService {
   readonly bindings = new Map<string, Binding>();
   readonly audit: AuditRecord[] = [];
@@ -1292,9 +1279,7 @@ export class ControlService {
   }
 
   executionSnapshot() { return [...this.executions.values()].map(e => structuredClone(e)); }
-  hasOutstandingWork(_status: Record<string, { type: string }>, now = Date.now()): boolean {
-    // `_status` 保留在簽名中以相容既有呼叫端；是否有未完成工作一律由宿主的執行／資源／待處理紀錄推導，
-    // 不採用模型或插件回報的 session 狀態。
+  hasOutstandingWork(status: Record<string, { type: string }>, now = Date.now()): boolean {
     // V6.1 §1.2: an isolated background execution keeps the run alive only while its wake notice is pending, freshly sent or freshly
     // queued; every other execution keeps the unchanged (unbounded) condition.
     const ack = this.isolationNoticeAckMs;
@@ -1366,8 +1351,6 @@ export class ControlService {
     return [...this.resources.values()].map(({ controller: _c, timer: _t, done: _d, detachRpc: _detach, outcomeOrder: _order, outcomeRecorded: _recorded, familyFingerprint: _family, hadCleanupUnknown: _unknown, background: _background, ...record }) => record);
   }
   private serial<T>(fn: () => T): Promise<T> {
-    // 每次 run 一條 FIFO 狀態轉移佇列：只放同步的狀態檢查與修改。SDK、檔案、網路與資源等待必須回傳
-    // `{ execute }` 計畫在佇列外執行，避免慢工具堵住所有 hook。
     const result = this.tail.then(fn); this.tail = result.catch(() => undefined); return result;
   }
 
@@ -1381,19 +1364,7 @@ export class ControlService {
     this.record(sessionID, 'bind', true, undefined, { role: 'coordinator', via: 'root' });
   }
 
-  /**
-   * 所有插件 hook 的唯一入口，也是唯一寫入 `audit` 的地方。
-   *
-   * 順序本身就是契約的一部分：
-   *  1. 解析並驗證 operation；純觀察事件（`model.event`、`process.event`）在進入佇列前直接返回，
-   *     不對未知 session 做綁定或拒絕。
-   *  2. `chat.message` 先消費／檢查背景完成通知（含同 messageID 的 replay cache），再進入准入。
-   *  3. 解析 binding（根會話已預先綁定；未知子會話由 `bindFromSdk` 依 SDK 事實延遲綁定），
-   *     拒絕停用角色，並執行必須快速失敗的前置檢查（read 路徑、模型用量刷新）。
-   *  4. 在 `serial()` 內執行同步狀態轉移；若需要外部 I/O 則回傳 `{ execute }`，在佇列外才等待
-   *     （`context.prepare` 同理）。
-   *  5. 記錄結果；任何失敗都會先折成精簡且已審計的 `ControlDenied` 再往外拋。
-   */
+  /** Only trusted state transitions use the queue. SDK, filesystem and resource waits happen outside it. */
   async handle(sessionID: string, operation: string, input: unknown, signal?: AbortSignal): Promise<unknown> {
     const body = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
     try {
@@ -1954,8 +1925,7 @@ export class ControlService {
     return owned&&owned.parent===parent?`; this task was created as ${owned.role}`:'';
   }
   /** Host-computed workbook parts: models cannot write them (team-decision design §6.1). */
-  private workbookHost(_binding:Binding,challenge:ReturnType<typeof findChallenge>,publications:Array<{ref:string;kind:string;size:number}>):WorkbookHost {
-    // 提交與候選事實由宿主計算，角色 binding 不會改變它們（保留參數是為了維持呼叫端上下文）。
+  private workbookHost(binding:Binding,challenge:ReturnType<typeof findChallenge>,publications:Array<{ref:string;kind:string;size:number}>):WorkbookHost {
     const run=this.options.runId??'run',judge=this.options.completionJudges?.[challenge.id],snap=this.completions.submissionSnapshot(run,challenge.id,judge);
     return {
       goal:{challenge:challenge.id,materials:challenge.materials.map(m=>m.name).slice(0,16),
@@ -2952,7 +2922,6 @@ export class ControlService {
 
   private record(sessionID: string, op: string, allow: boolean, reason?: string, detail?: unknown): number {
     const binding = this.bindings.get(sessionID);
-    // 標記並審計一次操作結果；每次允許或拒絕都經過這條唯一的 append-only 記錄點。
     const record: AuditRecord = { seq: ++this.seq, t: Date.now() - this.startedAt, at: Date.now(), sessionID, op, allow,
       ...(reason ? { reason } : {}), ...(detail === undefined ? {} : { detail }),
       ...(binding ? { role: binding.role } : {}), ...(binding?.challengeId ? { challengeId: binding.challengeId } : {}) };
@@ -3069,12 +3038,6 @@ export class ControlService {
     });
   }
 
-  /**
-   * 在 OpenCode 送出模型請求前授權一次呼叫：檢查 run／binding 是否存活、設定的模型白名單、全域模型呼叫次數與
-   * 可觀察 token 預算，以及各角色限制（verifier execution、recon 配額、solver closure／static-analyst 上限）。
-   * 回傳本次准入上限；插件會把請求收斂到 `maxOutputTokens`，實際用量之後才從 SDK messages 觀測
-   * （不可得時記 unavailable，不當成 0 或估算）。
-   */
   private admit(binding: Binding, body: Record<string, unknown>): { maxOutputTokens: number; admitNo: number; role: Role } {
     // Async dispatches survive parent admission; only trusted binding/terminal facts release them.
     // Stop, revocation or expiry may have occurred while the SDK usage query was pending.
@@ -4023,11 +3986,6 @@ export class ControlService {
     return turn ? Math.max(0, cap - (this.executionJobs.get(turn.ref) ?? 0)) : undefined;
   }
 
-  /**
-   * 在序列化區段內登記一次受管 solver 工具呼叫，並回傳 `{ execute }` 計畫把實際 I/O 放到佇列外：
-   * 重複呼叫／限額／版本檢查、resource 紀錄（含 deadline／abort）、可選的 async job 配額與 `tool.registered`
-   * 審計都在同步階段完成；workspace／http／callback／job／artifact／package 工作則在 execute 時執行。
-   */
   private prepareSolver(binding: Binding, name: string, args: Record<string, unknown>, call: unknown, rpcSignal?: AbortSignal): Outside {
     this.checkSolver(binding, name);
     if (name === 'http.batch' && this.options.budget.allowHttpBatch !== true) throw new ControlDenied('http batch disabled');

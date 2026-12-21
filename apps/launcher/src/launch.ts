@@ -6,21 +6,12 @@ import {learnEpisodes} from './episode-learning.js';
 // child sessions, forwards tool calls or writes follow-up prompts. The control service (control-service.ts) runs in
 // this process: the product plugin binds sessions, admits model calls and authorizes tools through a loopback RPC.
 //
-// Run 生命週期（完整導覽見 docs/development/run-lifecycle.md）：
-//   launch()             啟動前檢查、開啟 loopback RPC，再執行 runLaunch()
-//   runLaunch() phase 1  驗證 run 資料路徑不在 repo／product 內；建立 run 目錄
-//               phase 2  prepareRun()：固定材料、掃描 secret、探測授權目標
-//               phase 3  以白名單把 product 資產複製到 <runDir>/opencode/config/opencode
-//               phase 4  組出宿主掌握的 v2 config、啟動 OpenCode、建立 ControlService、綁定 root、送出 START_MESSAGE
-//               phase 5  監督迴圈：預算 -> 可靠性 -> root idle／continuation -> stop gate -> stopAll
-//               phase 6  匯出 evidence／messages／usage、關閉引擎、記錄 learning、寫入 state/run.json
-//
 // Usage: npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>]
 //          [--runs-root <dir>] [--run-id <id>] [--product <dir>] [--deadline-ms <n>]
 //          [--experience-db <isolated|path>]
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -39,7 +30,7 @@ import { classifyRootResult, canSettleRoot, trailingContinuableTurns, trailingLe
 import { ProgressLedger } from './progress-ledger.js';
 import { startControlRpc } from './control-rpc.js';
 import { loadLocalEnv } from '../../cli/src/composition/localEnv.js';
-import { loadReleaseProfile, effectiveContext, effectiveDeployment, dispatchReserveFits, type HardeningBudget, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
+import { loadReleaseProfile, effectiveContext, effectiveDeployment, dispatchReserveFits, STOP_GATE_MAX_CONTINUATIONS, STOP_GATE_MIN_CRITIC_MS, type HardeningBudget, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
 
 /** V15: exported v2 messages (`NormalizedMessage`) feed the root classifier unchanged; this fails to compile otherwise. */
 export const ROOT_RESULT_ACCEPTS_V2_MESSAGES: NormalizedMessage[] extends Parameters<typeof classifyRootResult>[0] ? true : never = true;
@@ -153,9 +144,6 @@ interface Copy { path: string; sha256: string; source: string }
 
 const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 const inside = (child: string, parent: string) => child === parent || child.startsWith(parent + sep);
-/** 在文字被記錄、計時或寫入 evidence 前，先把所有已知的本次 run 密鑰去敏。 */
-const redactSecrets = (text: string, secrets: readonly string[]): string =>
-  secrets.reduce((acc, secret) => (secret ? acc.split(secret).join('<redacted>') : acc), text);
 
 /** realpath of the deepest existing ancestor plus the not-yet-existing tail. */
 async function resolveReal(path: string): Promise<string> {
@@ -455,7 +443,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     prepared = await prepareRun({ challengesPath: profile.challenges, workspace: real.workspace, evidence: real.evidence, secrets });
   } catch (cause) {
     const reason = String(cause instanceof Error ? cause.message : cause);
-    const scrubbed = redactSecrets(reason, secrets);
+    const scrubbed = secrets.reduce((acc, s) => (s ? acc.split(s).join('<redacted>') : acc), reason);
     await writeFile(join(real.evidence, 'run-prep-rejection.json'), JSON.stringify({ reason: scrubbed, at: new Date().toISOString() }, null, 2), { flag: 'wx' });
     throw cause instanceof Blocked ? new Blocked(scrubbed.replace(/^blocked_configuration: /, '')) : cause;
   }
@@ -496,8 +484,6 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   };
 
   // 4. Merge runtime fields and start OpenCode through the managed launcher.
-  // 4a. 宿主掌握的 v2 config：provider／model 區段來自 profile，plugins、skills 與 skill policies 只在這裡注入；
-  //     因此 product 資產不能覆寫傳輸、身分或政策。
   const productAgents = new Set([...targets.keys()].filter(t => /^agents\/[^/]+\.md$/.test(t)).map(t => basename(t, '.md')));
   const productSkills = [...new Set([...targets.keys()].map(t => /^skills\/([^/]+)\//.exec(t)?.[1]).filter((n): n is string => !!n))].sort();
   // The loader merged `agent`/`agents` (synonym conflicts already refused); only model and request body may be overridden.
@@ -546,7 +532,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   const timeline: Array<{ t: number; event: string; detail?: unknown }> = [];
   const t0 = Date.now();
   const mark = (event: string, detail?: unknown) => timeline.push({ t: Date.now() - t0, event, ...(detail === undefined ? {} : { detail }) });
-  const scrub = (text: string) => redactSecrets(text, secrets);
+  const scrub = (text: string) => secrets.reduce((acc, s) => (s ? acc.split(s).join('<redacted>') : acc), text);
   const progress = new ProgressLedger({ directory: runDir, runId, redactions: secrets, startedAt: t0 });
   await progress.initialize();
   const experience = new ExperienceStore(experienceDbPath,secrets);
@@ -565,8 +551,6 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   // Startup only: an external cancel kills the starting engine. Detached once started, so a later cancel stops gracefully instead.
   const forwardStartupAbort = () => controller.abort();
   options.signal?.addEventListener('abort', forwardStartupAbort, { once: true });
-  // 4b. 透過公開 bridge 以子進程啟動 OpenCode 引擎。啟動期間的 abort 只接在這個 spawn 窗口；啟動完成後，
-  //     取消改走監督迴圈裡的 graceful stop 路徑。
   mark('start', { runId, deadlineMs });
   let engine: Awaited<ReturnType<typeof startManagedOpenCode>>;
   try {
@@ -596,8 +580,6 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   const deadlineAt = Date.now() + deadlineMs; // one deadline for the launcher loop and for every binding's expiry
   const context = effectiveContext(profile.context);
   const disabledRoles = extractDisabledRoles(baseConfig.agents);
-  // 4c. 本次 run 的宿主控制平面：持有 binding 表、預算准入、工具授權、artifact、驗證、提交與審計；
-  //     `attach(control)` 之後 loopback RPC 才開始轉送插件 hook。
   const control = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, effectiveAllowedModels, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
     reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
     httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowHttpBodyPacing: profile.budget.allowHttpBodyPacing, allowCallbackRespond: profile.budget.allowCallbackRespond,
@@ -696,8 +678,6 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     }
   };
   try {
-    // 4d. 監督迴圈（不是求解器迴圈）：輪詢預算／可靠性／root 狀態，讓 OpenCode 執行模型與工具；
-    //     只有 root 連續穩定 idle 且無未完成工作時才收尾。deadline／取消會中止被阻塞的 SDK 等待。
     const agents = (await client.app.agents({}, { throwOnError: true, signal })).data ?? [];
     const skills = (await client.app.skills({}, { throwOnError: true, signal })).data ?? [];
     // Configured intent (configuredAgentModels) and engine-listed agents[].model stay separate; agents are kept as returned.
@@ -804,9 +784,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   await save(join(real.evidence, 'task-executions.json'), control.executionSnapshot());
   try { await control.closeCallbacks(); } catch (cause) { fail('callback_cleanup_error', cause); }
   try { await control.releaseToolContainers(); } catch (cause) { fail('tool_container_cleanup_error', cause); }
-  // 5. 在 SDK 仍可用時執行共同的盡力收尾：匯出 messages／sessions／usage、關閉 engine／RPC、計算 learning 輸入與
-  //    episodes，最後寫入 progress 與所有 evidence 快照及 state/run.json。每次查詢／寫入彼此獨立，單一匯出失敗只會
-  //    記進 timeline，不會丟掉其他結果。
+  // 5. Common best-effort finalization while the SDK remains available. Each query/write is independent.
   for (const id of control.bindings.keys()) sessionIds.add(id);
   if (rootId) await descendants(rootId);
   let finalStatus: Record<string, { type: string }> = {};
