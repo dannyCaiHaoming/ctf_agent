@@ -3724,19 +3724,8 @@ export class ControlService {
     return turn ? Math.max(0, cap - (this.executionJobs.get(turn.ref) ?? 0)) : undefined;
   }
 
-  private prepareSolver(binding: Binding, name: string, args: Record<string, unknown>, call: unknown, rpcSignal?: AbortSignal): Outside {
-    this.checkSolver(binding, name);
-    if (name === 'http.batch' && this.options.budget.allowHttpBatch !== true) throw new ControlDenied('http batch disabled');
-    // V12-1: single calls only, judged before the batch is registered, so a refused batch sends none of its items.
-    if (name === 'http.batch' && Array.isArray(args.requests) && args.requests.some(item => (item as { body_pacing?: unknown } | null | undefined)?.body_pacing !== undefined))
-      throw new ControlDenied('http body pacing not allowed in batch');
-    if (name === 'artifact.read' && binding.role !== 'recovery-critic' && (args.challenge !== undefined || args.stream !== undefined)) throw new ControlDenied('artifact arguments');
-    const paced = name === 'http.request' && args.body_pacing !== undefined;
-    if (paced && !this.httpBodyPacingEnabled()) throw new ControlDenied('http body pacing disabled');
-    this.checkReconTool(binding, name);
-    if (typeof call !== 'string' || !/^[\w.-]{1,128}$/.test(call)) throw new ControlDenied('call id');
-    const key = `${binding.sessionID}/${call}`;
-    if (this.resources.has(key)) throw new ControlDenied('duplicate tool call');
+  private checkHttpAdmission(binding: Binding, name: string, args: Record<string, unknown>, paced: boolean): number {
+    // Check occupancy before registration in the serial section. Only denied calls are recorded here.
     const active = [...this.resources.values()].filter(r => r.state !== 'settled');
     if ((name === 'http.request' || name === 'http.batch') && this.httpHopsAdmitted >= this.httpLimits.maxHopsPerRun) {
       this.httpLedger.denied(binding.challengeId!, 'http run total', this.httpTarget(binding));
@@ -3755,6 +3744,23 @@ export class ControlService {
       if (activePaced.length >= MAX_ACTIVE_PACED_HTTP_PER_RUN || activePaced.filter(r => r.challengeId === binding.challengeId).length >= MAX_ACTIVE_PACED_HTTP_PER_CHALLENGE)
         throw new ControlDenied('http body pacing concurrency');
     }
+    return batchSize;
+  }
+
+  private prepareSolver(binding: Binding, name: string, args: Record<string, unknown>, call: unknown, rpcSignal?: AbortSignal): Outside {
+    this.checkSolver(binding, name);
+    if (name === 'http.batch' && this.options.budget.allowHttpBatch !== true) throw new ControlDenied('http batch disabled');
+    // V12-1: single calls only, judged before the batch is registered, so a refused batch sends none of its items.
+    if (name === 'http.batch' && Array.isArray(args.requests) && args.requests.some(item => (item as { body_pacing?: unknown } | null | undefined)?.body_pacing !== undefined))
+      throw new ControlDenied('http body pacing not allowed in batch');
+    if (name === 'artifact.read' && binding.role !== 'recovery-critic' && (args.challenge !== undefined || args.stream !== undefined)) throw new ControlDenied('artifact arguments');
+    const paced = name === 'http.request' && args.body_pacing !== undefined;
+    if (paced && !this.httpBodyPacingEnabled()) throw new ControlDenied('http body pacing disabled');
+    this.checkReconTool(binding, name);
+    if (typeof call !== 'string' || !/^[\w.-]{1,128}$/.test(call)) throw new ControlDenied('call id');
+    const key = `${binding.sessionID}/${call}`;
+    if (this.resources.has(key)) throw new ControlDenied('duplicate tool call');
+    const batchSize = this.checkHttpAdmission(binding, name, args, paced);
     if(binding.role==='verifier'&&['package.read','package.prepare','job.run','verification.report'].includes(name)) {
       const e=this.verifierExecution(binding);
       if(name==='package.read'&&args.version!==e.version)throw new ControlDenied('verification version');
