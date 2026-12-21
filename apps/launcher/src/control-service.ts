@@ -3439,6 +3439,15 @@ export class ControlService {
     }
     return remainingJobs;
   }
+  private admitToolJob(binding: Binding): void {
+    // handle's serial section owns this check+consume, before any async preparation/spawn.
+    // Prechecks never consume; failed starts/cancellation never refund an admitted call.
+    this.checkToolJobs(binding);
+    this.admittedJobs++;
+    // V18: counted per host execution ref (never per session); failed starts and cancellation never refund it.
+    const turn = binding.role === 'domain-solver' && this.options.budget.solverTurnMaxJobs !== undefined ? this.turnExecution(binding) : undefined;
+    if (turn) this.executionJobs.set(turn.ref, (this.executionJobs.get(turn.ref) ?? 0) + 1);
+  }
   /**
    * V18 WP-P1 (MF-08): read-only channel facts. The challenge layer needs a challenge (a run-scoped Coordinator/Critic names one; a challenge
    * binding defaults to its own); the binding layer needs a binding. Pure projection: nothing is reserved, consumed or audited.
@@ -3751,15 +3760,7 @@ export class ControlService {
       if(name==='package.read'&&args.version!==e.version)throw new ControlDenied('verification version');
     }
     this.waitLimit(binding, name, args);
-    if (name === 'job.run') {
-      // handle's serial section owns this check+consume, before any async preparation/spawn.
-      // Prechecks never consume; failed starts/cancellation never refund an admitted call.
-      this.checkToolJobs(binding);
-      this.admittedJobs++;
-      // V18: counted per host execution ref (never per session); failed starts and cancellation never refund it.
-      const turn = binding.role === 'domain-solver' && this.options.budget.solverTurnMaxJobs !== undefined ? this.turnExecution(binding) : undefined;
-      if (turn) this.executionJobs.set(turn.ref, (this.executionJobs.get(turn.ref) ?? 0) + 1);
-    }
+    if (name === 'job.run') this.admitToolJob(binding);
     const duration = name === 'http.request' || name === 'http.batch' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 15000, 60000) :
       name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) :
       name === 'callback.poll' ? Math.min(typeof args.wait_ms === 'number' ? args.wait_ms : 0, 10000) + 5000 : 15000;
