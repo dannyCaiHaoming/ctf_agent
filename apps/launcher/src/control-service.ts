@@ -3245,26 +3245,7 @@ export class ControlService {
     }
     if (name === 'progress.note') {
       this.checkProgress(binding, name);
-      let note: ReturnType<typeof validateProgressNote>;
-      try { note = validateProgressNote(body.args); } catch (error) { throw new ControlDenied(error instanceof Error ? error.message : 'progress note'); }
-      if (note.challenge !== undefined && this.options.challenges?.length && !this.options.challenges.some(c => c.id === note.challenge)) throw new ControlDenied('challenge outside run');
-      // V18 WP-P2/P4: role-bound fields, judged against the host binding (never the model's claim of its role).
-      if (note.stop_reason_code !== undefined && binding.role !== 'coordinator') throw new ControlDenied('progress stop_reason_code is only accepted from the Coordinator');
-      if (note.review_mode !== undefined && binding.role !== 'recovery-critic') throw new ControlDenied('progress review_mode is only accepted from the Recovery Critic');
-      if (note.unverified_risks) { const store = this.options.experienceStore; note = { ...note, unverified_risks: note.unverified_risks.map(r => redactProgressText(store ? String(store.clean(r)) : r, this.options.redactions)) }; }
-      // Required checks are cleaned before they reach the audit, the digest or progress.md.
-      if (note.required_checks) note = { ...note, required_checks: note.required_checks.map(c => redactProgressText(c, this.options.redactions)) };
-      if (note.skip_review_reason !== undefined) note = { ...note, skip_review_reason: redactProgressText(note.skip_review_reason, this.options.redactions) };
-      // Warnings are computed before the record so the audit keeps the same reminders the Coordinator receives.
-      const warnings = [...this.coordinatorNoteWarnings(binding, note),
-        // R2-MF-03: with a review mode only listed ids count, so a stop review that lists none clears nothing.
-        ...(note.review_mode === 'stop_review' && note.reviewed_ids === undefined ? [STOP_REVIEW_WITHOUT_IDS_WARNING] : [])].map(w => redactProgressText(w, this.options.redactions));
-      // V18 WP-P1: whether a skipped review happened while an observation channel was still open, fixed at the time of the note.
-      if (binding.role === 'coordinator' && note.route === 'stop_and_report' && note.skip_review_reason !== undefined &&
-        (note.challenge !== undefined ? [note.challenge] : (this.options.challenges ?? []).map(c => c.id)).some(id => this.channelCapabilities(undefined, id).challenge?.anyActiveObservationChannel))
-        this.skipReviewWithActiveChannels = true;
-      this.record(binding.sessionID, 'progress.note', true, undefined, warnings.length ? { ...note, warnings } : note);
-      return { source: binding.role, ...note, ...(warnings.length ? { warnings } : {}) };
+      return this.recordProgressNote(binding, body);
     }
     if (name === 'task.stop') {
       const child = this.checkTaskStop(binding, body.args);
@@ -3355,6 +3336,29 @@ export class ControlService {
       }
     );
     return { execute: async () => { try { return await readMaterial(challenges, args); } catch (error) { throw this.refusal(error); } } };
+  }
+
+  private recordProgressNote(binding: Binding, body: Record<string, unknown>): ReturnType<typeof validateProgressNote> & { source: Binding['role']; warnings?: string[]; } {
+    let note: ReturnType<typeof validateProgressNote>;
+    try { note = validateProgressNote(body.args); } catch (error) { throw new ControlDenied(error instanceof Error ? error.message : 'progress note'); }
+    if (note.challenge !== undefined && this.options.challenges?.length && !this.options.challenges.some(c => c.id === note.challenge)) throw new ControlDenied('challenge outside run');
+    // V18 WP-P2/P4: role-bound fields, judged against the host binding (never the model's claim of its role).
+    if (note.stop_reason_code !== undefined && binding.role !== 'coordinator') throw new ControlDenied('progress stop_reason_code is only accepted from the Coordinator');
+    if (note.review_mode !== undefined && binding.role !== 'recovery-critic') throw new ControlDenied('progress review_mode is only accepted from the Recovery Critic');
+    if (note.unverified_risks) { const store = this.options.experienceStore; note = { ...note, unverified_risks: note.unverified_risks.map(r => redactProgressText(store ? String(store.clean(r)) : r, this.options.redactions)) }; }
+    // Required checks are cleaned before they reach the audit, the digest or progress.md.
+    if (note.required_checks) note = { ...note, required_checks: note.required_checks.map(c => redactProgressText(c, this.options.redactions)) };
+    if (note.skip_review_reason !== undefined) note = { ...note, skip_review_reason: redactProgressText(note.skip_review_reason, this.options.redactions) };
+    // Warnings are computed before the record so the audit keeps the same reminders the Coordinator receives.
+    const warnings = [...this.coordinatorNoteWarnings(binding, note),
+      // R2-MF-03: with a review mode only listed ids count, so a stop review that lists none clears nothing.
+      ...(note.review_mode === 'stop_review' && note.reviewed_ids === undefined ? [STOP_REVIEW_WITHOUT_IDS_WARNING] : [])].map(w => redactProgressText(w, this.options.redactions));
+    // V18 WP-P1: whether a skipped review happened while an observation channel was still open, fixed at the time of the note.
+    if (binding.role === 'coordinator' && note.route === 'stop_and_report' && note.skip_review_reason !== undefined &&
+      (note.challenge !== undefined ? [note.challenge] : (this.options.challenges ?? []).map(c => c.id)).some(id => this.channelCapabilities(undefined, id).challenge?.anyActiveObservationChannel))
+      this.skipReviewWithActiveChannels = true;
+    this.record(binding.sessionID, 'progress.note', true, undefined, warnings.length ? { ...note, warnings } : note);
+    return { source: binding.role, ...note, ...(warnings.length ? { warnings } : {}) };
   }
 
   private async checkVerification(r:import('./verification-results.js').Stored){

@@ -207,6 +207,39 @@ describe('V18 progress.note stop_reason_code, unverified_risks and review_mode',
     expect(await f.critic({ review_mode: 'stop_review', reviewed_ids: [] })).not.toHaveProperty('warnings');
     expect(await f.critic({ review_mode: 'triage' })).not.toHaveProperty('warnings');
   });
+
+  it('records progress.note before the returned tool.execute, with matching warnings and no source in the audit detail', async () => {
+    const f = fixture();
+    const start = f.service.audit.length;
+    const reply = await f.critic({ review_mode: 'stop_review' });
+    const added = f.service.audit.slice(start);
+    const notes = added.filter(a => a.op === 'progress.note' && a.allow);
+    const executed = added.filter(a => a.op === 'tool.execute' && a.allow);
+    expect(notes).toHaveLength(1);
+    expect(executed).toHaveLength(1);
+    expect(notes[0]!.seq).toBeLessThan(executed[0]!.seq);
+    expect(added.filter(a => a.allow).map(a => a.op)).toEqual(['progress.note', 'tool.execute']);
+    expect(notes[0]!.sessionID).toBe('critic');
+    expect(executed[0]!.sessionID).toBe('critic');
+    expect(reply.source).toBe('recovery-critic');
+    expect(reply.warnings.length).toBeGreaterThan(0);
+    const detail = notes[0]!.detail as Record<string, unknown>;
+    expect(detail.warnings).toEqual(reply.warnings);
+    expect(detail).not.toHaveProperty('source');
+    expect(executed[0]!.detail).toMatchObject({ tool: 'progress.note', result: 'returned' });
+  });
+
+  it('refuses an empty progress summary without a progress.note audit record and classifies the denial as other', async () => {
+    const f = fixture();
+    const start = f.service.audit.length;
+    await expect(f.coordinator({ summary: '' })).rejects.toThrow('denied: progress summary');
+    const added = f.service.audit.slice(start);
+    expect(added.filter(a => a.op === 'progress.note')).toHaveLength(0);
+    const denied = added.filter(a => a.op === 'tool.execute' && !a.allow);
+    expect(denied).toHaveLength(1);
+    expect(denied[0]!.reason).toBe('denied: progress summary');
+    expect(denied[0]!.detail).toMatchObject({ tool: 'progress.note', denialCategory: 'other' });
+  });
 });
 
 // ---------------------------------------------------------------- R2-MF-03 coverage matrix
