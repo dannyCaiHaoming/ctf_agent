@@ -4056,27 +4056,31 @@ export class ControlService {
             ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'completed');
           return result;
         } catch (error) {
-          const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused || error instanceof CallbackRefused ? error.code :
-            error instanceof ControlDenied && error.auditMessage === 'denied: artifact source' && this.criticArtifactRead(binding, name) ? 'artifact source' :
-            operation.controller.signal.aborted ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'failed';
-          this.settleResource(operation, reason);
-          // V5 §2.1.2: only a managed single-request `connection reset` refusal counts; aborts, timeouts and cancellations never do.
-          if (name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && error.code === 'connection reset') this.noteWebConnectionReset(binding.challengeId!);
-          // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
-          const unreachable = reason === 'connection refused' ? this.reachability.fact(binding.challengeId!) : undefined;
-          // Callback quota refusals keep their counters (scope, kind, count, limit) in the audit detail.
-          // A managed connection reset that was not caused by a stop keeps its transport phase and counters there too.
-          const transport = name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && reason === 'connection reset' ? error.diagnostics : undefined;
-          const detail = error instanceof CallbackRefused && error.detail ? JSON.stringify(error.detail) : transport ? JSON.stringify(transport) : undefined;
-          throw error instanceof ControlDenied ? error : new ControlDenied(reason, detail, unreachable
-            ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.`
-            : transport ? transportHint(transport)
-            : reason === 'callback session active limit' ? callbackSessionActiveHint(this.callbacks.limits().active.session)
-            : error instanceof WorkspaceRefused && error.hint ? error.hint : undefined);
+          this.failSolverOperation(binding, name, operation, error);
         } finally { if (!keep) { operation.detachRpc?.(); terminalDone(); } }
       })();
       operation.done = work; return work;
     } };
+  }
+
+  private failSolverOperation(binding: Binding, name: string, operation: Resource, error: unknown): never {
+    const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused || error instanceof CallbackRefused ? error.code :
+      error instanceof ControlDenied && error.auditMessage === 'denied: artifact source' && this.criticArtifactRead(binding, name) ? 'artifact source' :
+      operation.controller.signal.aborted ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'failed';
+    this.settleResource(operation, reason);
+    // V5 §2.1.2: only a managed single-request `connection reset` refusal counts; aborts, timeouts and cancellations never do.
+    if (name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && error.code === 'connection reset') this.noteWebConnectionReset(binding.challengeId!);
+    // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
+    const unreachable = reason === 'connection refused' ? this.reachability.fact(binding.challengeId!) : undefined;
+    // Callback quota refusals keep their counters (scope, kind, count, limit) in the audit detail.
+    // A managed connection reset that was not caused by a stop keeps its transport phase and counters there too.
+    const transport = name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && reason === 'connection reset' ? error.diagnostics : undefined;
+    const detail = error instanceof CallbackRefused && error.detail ? JSON.stringify(error.detail) : transport ? JSON.stringify(transport) : undefined;
+    throw error instanceof ControlDenied ? error : new ControlDenied(reason, detail, unreachable
+      ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.`
+      : transport ? transportHint(transport)
+      : reason === 'callback session active limit' ? callbackSessionActiveHint(this.callbacks.limits().active.session)
+      : error instanceof WorkspaceRefused && error.hint ? error.hint : undefined);
   }
 
   /** Sanitized read-only view of any publication of this run's challenges. Binary content yields a fixed summary only, never bytes or a hex prefix. */
