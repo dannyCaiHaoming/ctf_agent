@@ -3209,39 +3209,7 @@ export class ControlService {
     this.checkReconTool(binding, name);
     if (name === 'progress.read') {
       this.checkProgress(binding, name);
-      const args = (body.args ?? {}) as Record<string, unknown>, now = Date.now();
-      // r32: per-challenge time-reserve facts keyed by validated challenge ids; booleans, a fixed enum and integer ms only.
-      const timeReserve = this.options.budget.solverClosureReserveMs === undefined ? undefined : Object.fromEntries((this.options.challenges ?? []).map(c => {
-        const tr = this.challengeTimeReserve(c.id, now)!;
-        return [c.id, { active: tr.active, mode: tr.mode, effectiveReserveMs: tr.effectiveReserveMs, fullReserveMs: tr.fullReserveMs,
-          ...(tr.noCandidateReserveMs !== undefined ? { noCandidateReserveMs: tr.noCandidateReserveMs } : {}), remainingMs: tr.remainingMs, remainingBeforeReserveMs: tr.remainingBeforeReserveMs }];
-      }));
-      const maxJobs = this.options.budget.maxToolJobs, prefetchedMounts = this.prefetchedMountTargets();
-      const jobBudget = maxJobs === undefined ? {} : { admittedJobs: this.admittedJobs, maxToolJobs: maxJobs, remainingJobs: Math.max(0, maxJobs - this.admittedJobs) };
-      const reply = {...progressDigest(this.audit, { runId: this.options.runId ?? 'run', redactions: this.options.redactions, limit: typeof args.limit === 'number' ? args.limit : undefined,
-        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.callbackUsage(),...(timeReserve?{timeReserve}:{}),channels:this.progressChannels(binding),phase:Object.fromEntries((this.options.challenges??[]).map(c=>[c.id,this.challengePhase(c.id)])),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
-      // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
-      // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
-      const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
-      // V5 §2.1.2: non-empty Web candidates per online challenge; the key is omitted when none.
-      const webEligible = this.webGuidanceOn() && (this.options.challenges ?? []).some(c => c.target !== null);
-      // V18 WP-P2: current candidate readiness of each challenge's newest package, recomputed outside the serialized section.
-      const packages = this.latestPackages();
-      if (!hints.length && !webEligible && !packages.length) return reply;
-      return { execute: async () => {
-        let out: Record<string, unknown> = reply;
-        if (packages.length) {
-          const readiness: Record<string, CandidateReadiness> = {};
-          for (const [id, version] of packages) readiness[id] = await this.candidateReadiness(id, version);
-          out = { ...out, readiness };
-        }
-        const undeliveredSkillRefs: Record<string, string[]> = {};
-        for (const [id, delivered] of hints) { const refs = (await this.undeliveredSkillRefs(delivered)).undelivered_skill_refs; if (refs?.length) undeliveredSkillRefs[id] = refs; }
-        if (Object.keys(undeliveredSkillRefs).length) out = { ...out, undeliveredSkillRefs };
-        const web = webEligible ? await this.webCandidateMap().catch(() => undefined) : undefined;
-        if (web) out = { ...out, webKnowledgeCandidates: Object.fromEntries(web) };
-        return out;
-      } };
+      return this.prepareProgressRead(binding, body);
     }
     if (name === 'progress.note') {
       this.checkProgress(binding, name);
@@ -3336,6 +3304,43 @@ export class ControlService {
       }
     );
     return { execute: async () => { try { return await readMaterial(challenges, args); } catch (error) { throw this.refusal(error); } } };
+  }
+
+  /** Capture reply, delivery state and package versions in the queue. Only the returned execute closure may await supplementary reads. */
+  private prepareProgressRead(binding: Binding, body: Record<string, unknown>): Record<string, unknown> | Outside {
+    const args = (body.args ?? {}) as Record<string, unknown>, now = Date.now();
+    // r32: per-challenge time-reserve facts keyed by validated challenge ids; booleans, a fixed enum and integer ms only.
+    const timeReserve = this.options.budget.solverClosureReserveMs === undefined ? undefined : Object.fromEntries((this.options.challenges ?? []).map(c => {
+      const tr = this.challengeTimeReserve(c.id, now)!;
+      return [c.id, { active: tr.active, mode: tr.mode, effectiveReserveMs: tr.effectiveReserveMs, fullReserveMs: tr.fullReserveMs,
+        ...(tr.noCandidateReserveMs !== undefined ? { noCandidateReserveMs: tr.noCandidateReserveMs } : {}), remainingMs: tr.remainingMs, remainingBeforeReserveMs: tr.remainingBeforeReserveMs }];
+    }));
+    const maxJobs = this.options.budget.maxToolJobs, prefetchedMounts = this.prefetchedMountTargets();
+    const jobBudget = maxJobs === undefined ? {} : { admittedJobs: this.admittedJobs, maxToolJobs: maxJobs, remainingJobs: Math.max(0, maxJobs - this.admittedJobs) };
+    const reply = {...progressDigest(this.audit, { runId: this.options.runId ?? 'run', redactions: this.options.redactions, limit: typeof args.limit === 'number' ? args.limit : undefined,
+      usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.callbackUsage(),...(timeReserve?{timeReserve}:{}),channels:this.progressChannels(binding),phase:Object.fromEntries((this.options.challenges??[]).map(c=>[c.id,this.challengePhase(c.id)])),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
+    // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
+    // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
+    const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
+    // V5 §2.1.2: non-empty Web candidates per online challenge; the key is omitted when none.
+    const webEligible = this.webGuidanceOn() && (this.options.challenges ?? []).some(c => c.target !== null);
+    // V18 WP-P2: current candidate readiness of each challenge's newest package, recomputed outside the serialized section.
+    const packages = this.latestPackages();
+    if (!hints.length && !webEligible && !packages.length) return reply;
+    return { execute: async () => {
+      let out: Record<string, unknown> = reply;
+      if (packages.length) {
+        const readiness: Record<string, CandidateReadiness> = {};
+        for (const [id, version] of packages) readiness[id] = await this.candidateReadiness(id, version);
+        out = { ...out, readiness };
+      }
+      const undeliveredSkillRefs: Record<string, string[]> = {};
+      for (const [id, delivered] of hints) { const refs = (await this.undeliveredSkillRefs(delivered)).undelivered_skill_refs; if (refs?.length) undeliveredSkillRefs[id] = refs; }
+      if (Object.keys(undeliveredSkillRefs).length) out = { ...out, undeliveredSkillRefs };
+      const web = webEligible ? await this.webCandidateMap().catch(() => undefined) : undefined;
+      if (web) out = { ...out, webKnowledgeCandidates: Object.fromEntries(web) };
+      return out;
+    } };
   }
 
   private recordProgressNote(binding: Binding, body: Record<string, unknown>): ReturnType<typeof validateProgressNote> & { source: Binding['role']; warnings?: string[]; } {
