@@ -248,7 +248,7 @@ npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>] (--tool-i
 | `packages/` | artifacts · contracts · local-oracle · opencode-bridge · platform · policy · runtime · state · supervisor |
 | `product/` | 產品運行資產：`AGENTS.md`、`opencode/`（`opencode.json` 與角色檔）、`skills/`（8 個 Skill） |
 | `docs/development/` | 開發層規範：[TypeScript 優化與開發準則](docs/development/typescript-guidelines.md)、[產品運行與控制流導覽](docs/development/run-lifecycle.md) |
-| `.claude/skills/` | 開發層 Skill：`typescript-optimization`、`ctf-agent-code-reading`（只供開發使用，不進 `product/`） |
+| `.claude/skills/` | 第三方開發 Skill：`typescript-clean-code`（bmad-labs/skills，MIT）與 `typescript-skill`（jamesmbeams/typescript-skill，MIT）；來源與固定 commit 見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)（只供開發使用，不進 `product/`） |
 | `config/` | release profile、OpenCode provider 配置與題目配置範例 |
 | `docker/tool-image/` | 解題工具映像（Ubuntu 24.04 ARM64）與工具清單 |
 | `tests/` | `bootstrap`、`contract`（確定性）、`integration`、`manual` |

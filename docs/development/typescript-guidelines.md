@@ -2,11 +2,13 @@
 
 本文件是**開發層**規範，只適用於 `apps/`、`packages/`、`scripts/`、`tests/` 等開發代碼與文件。`product/` 是產品運行資產（給解題模型的指令、角色與 Skill），不是本準則的對象，也不要把開發規範寫進 `product/`。
 
-搭配使用：
+本文件只補本倉庫的邊界、作業順序與驗收條件；通用 TypeScript 準則以下列已安裝的**第三方 Skill** 為主，兩者搭配使用：
 
-- 操作流程與檢查清單：[typescript-optimization Skill](../../.claude/skills/typescript-optimization/SKILL.md)
-- 產品運行與控制流導覽：[run 生命週期](run-lifecycle.md)
-- 倉庫硬邊界：[AGENTS.md](../../AGENTS.md)
+- 第三方 [typescript-clean-code](../../.claude/skills/typescript-clean-code/SKILL.md)（bmad-labs/skills，MIT）：潔淨碼、重構工作流、code review／PR review 與 smell 參考。
+- 第三方 [typescript-skill](../../.claude/skills/typescript-skill/SKILL.md)（jamesmbeams/typescript-skill，MIT）：整理自 Matt Pocock／Total TypeScript 的 TypeScript 最佳實踐。
+- 第三方來源、固定 commit 與授權：[UPSTREAM.md](../../.claude/skills/UPSTREAM.md)。
+- 本倉庫 run 生命週期導覽：[run 生命週期](run-lifecycle.md)。
+- 倉庫硬邊界：[AGENTS.md](../../AGENTS.md)。
 
 ## 1. 原則
 

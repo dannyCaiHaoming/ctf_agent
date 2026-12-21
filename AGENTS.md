@@ -26,9 +26,9 @@
 
 ## 開發規範與導覽
 
-- 修改開發代碼（`apps/`、`packages/`、`scripts/`、`tests/`）前，依 [TypeScript 優化與開發準則](docs/development/typescript-guidelines.md) 與開發層 Skill [typescript-optimization](.claude/skills/typescript-optimization/SKILL.md) 執行：先建 typecheck／測試基線，小步做行為等價優化，關鍵註釋寫「為什麼」與不變量，不調高任何 lint 基線。
-- 想理解一次 run、插件 RPC 與 ControlService 控制流，或要補教學性註釋：讀 [產品運行與控制流導覽](docs/development/run-lifecycle.md) 與 [ctf-agent-code-reading](.claude/skills/ctf-agent-code-reading/SKILL.md)。
-- 這些規範與 Skill 僅供開發使用，不寫入或複製進 `product/`。
+- 修改開發代碼（`apps/`、`packages/`、`scripts/`、`tests/`）前，依 [TypeScript 優化與開發準則](docs/development/typescript-guidelines.md) 與已安裝的第三方開發 Skill（[typescript-clean-code](.claude/skills/typescript-clean-code/SKILL.md)、[typescript-skill](.claude/skills/typescript-skill/SKILL.md)）執行：先建 typecheck／測試基線，小步做行為等價優化，關鍵註釋寫「為什麼」與不變量，不調高任何 lint 基線。
+- 想理解一次 run、插件 RPC 與 ControlService 控制流，或要補教學性註釋：讀 [產品運行與控制流導覽](docs/development/run-lifecycle.md)。
+- 第三方 Skill 的來源、commit 與授權見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)。這些規範與 Skill 僅供開發使用，不寫入或複製進 `product/`。
 
 <!-- handoff:learnings:begin -->
 ## Session Learnings (auto-updated by handoff)
