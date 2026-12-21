@@ -516,6 +516,58 @@ it('cancels a registered solver operation when onAudit aborts the RPC before its
   expect(deniedRecord.reason).toBe('denied: cancelled');
 });
 
+it.each([
+  { label: 'http.request without timeout_ms', tool: 'http.request', args: {}, expectedMs: 15000, bindingRemainingMs: null },
+  { label: 'http.request with timeout_ms 23000', tool: 'http.request', args: { timeout_ms: 23000 }, expectedMs: 23000, bindingRemainingMs: null },
+  { label: 'http.batch with timeout_ms 25000 and two requests', tool: 'http.batch', args: { timeout_ms: 25000, requests: [{ url: 'http://fixture.invalid/a' }, { url: 'http://fixture.invalid/b' }] }, expectedMs: 25000, bindingRemainingMs: null },
+  { label: 'job.run without timeout_ms', tool: 'job.run', args: {}, expectedMs: 60000, bindingRemainingMs: null },
+  { label: 'job.run with wait_ms 0 and timeout_ms 120000', tool: 'job.run', args: { wait_ms: 0, timeout_ms: 120000 }, expectedMs: 120000, bindingRemainingMs: null },
+  { label: "job.run with completion 'terminal' and timeout_ms 20000", tool: 'job.run', args: { completion: 'terminal', timeout_ms: 20000 }, expectedMs: 20000, bindingRemainingMs: null },
+  { label: 'callback.poll without wait_ms', tool: 'callback.poll', args: {}, expectedMs: 5000, bindingRemainingMs: null },
+  { label: 'callback.poll with wait_ms 3000', tool: 'callback.poll', args: { wait_ms: 3000 }, expectedMs: 8000, bindingRemainingMs: null },
+  { label: 'callback.close without arguments', tool: 'callback.close', args: {}, expectedMs: 15000, bindingRemainingMs: null },
+  { label: 'workspace.list without arguments', tool: 'workspace.list', args: {}, expectedMs: 15000, bindingRemainingMs: null },
+  { label: 'job.run with timeout_ms 120000 and binding remaining 7000', tool: 'job.run', args: { timeout_ms: 120000 }, expectedMs: 7000, bindingRemainingMs: 7000 }
+] as const)('registers the solver resource deadline independently of the RPC wait: $label', async ({ tool, args, expectedMs, bindingRemainingMs }) => {
+  const now = 1_800_000_000_000;
+  const callID = 'deadline-call';
+  const abort = new AbortController();
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+  let h: ReturnType<typeof createControlHarness> | undefined;
+  try {
+    h = createControlHarness(temp, {
+      runId: 'solver-deadline',
+      budget: { maxModelCalls: 10, maxObservableTokens: 1000, allowAsyncJobs: true, allowHttpBatch: true, maxToolJobs: 8 },
+      challenges: [{ id: 'X', target: null }],
+      onAudit: record => {
+        if (record.sessionID === 'solver' && record.op === 'tool.registered' &&
+            (record.detail as { callID?: string } | undefined)?.callID === callID) abort.abort();
+      }
+    });
+    h.bindDirect('solver', 'domain-solver', 'X');
+    if (bindingRemainingMs !== null) h.service.bindings.get('solver')!.expiresAt = now + bindingRemainingMs;
+    const error = await h.service.handle('solver', 'tool.execute', {
+      tool, callID, args
+    }, abort.signal).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(ControlDenied);
+    if (!(error instanceof ControlDenied)) throw error;
+    expect(error.message).toBe('denied: cancelled');
+
+    const registered = h.service.audit.filter(r => r.sessionID === 'solver' && r.op === 'tool.registered' &&
+      (r.detail as { callID?: string } | undefined)?.callID === callID);
+    expect(registered).toHaveLength(1);
+    expect((registered[0]!.detail as { deadline?: number }).deadline).toBe(now + expectedMs);
+
+    const resources = h.service.resourceSnapshot().filter(r => r.sessionID === 'solver' && r.callID === callID);
+    expect(resources).toHaveLength(1);
+    expect(resources[0]!.deadline).toBe(now + expectedMs);
+    expect(resources[0]).toMatchObject({ state: 'settled', result: 'cancelled' });
+  } finally {
+    nowSpy.mockRestore();
+    if (h) await h.service.stopAll('test cleanup');
+  }
+});
+
 describe('ControlService http.request body_path integration', () => {
   it('reads work/ and same-challenge published/<ref>.bin, denies cross-challenge ref, and summarizes bodyPath', async () => {
     const received: Buffer[] = [];

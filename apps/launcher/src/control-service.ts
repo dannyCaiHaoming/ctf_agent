@@ -3747,6 +3747,13 @@ export class ControlService {
     return batchSize;
   }
 
+  private static solverOperationDurationMs(name: string, args: Record<string, unknown>): number {
+    // Resource lifetime is independent of the RPC wait; a background job can outlive its caller.
+    return name === 'http.request' || name === 'http.batch' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 15000, 60000) :
+      name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) :
+      name === 'callback.poll' ? Math.min(typeof args.wait_ms === 'number' ? args.wait_ms : 0, 10000) + 5000 : 15000;
+  }
+
   private armSolverCancellation(binding: Binding, operation: Resource, rpcSignal?: AbortSignal): void {
     const callID = operation.callID, tool = operation.tool;
     const abandon = () => { this.record(binding.sessionID, 'rpc.abandoned', true, undefined, { callID, tool, job: operation.job, delivery: 'not_finished' }); operation.controller.abort('rpc abandoned'); };
@@ -3777,9 +3784,7 @@ export class ControlService {
     }
     this.waitLimit(binding, name, args);
     if (name === 'job.run') this.admitToolJob(binding);
-    const duration = name === 'http.request' || name === 'http.batch' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 15000, 60000) :
-      name === 'job.run' ? Math.min(typeof args.timeout_ms === 'number' ? args.timeout_ms : 60000, 600000) :
-      name === 'callback.poll' ? Math.min(typeof args.wait_ms === 'number' ? args.wait_ms : 0, 10000) + 5000 : 15000;
+    const duration = ControlService.solverOperationDurationMs(name, args);
     const operation: Resource = { run: this.options.runId ?? 'run', sessionID: binding.sessionID, challengeId: binding.challengeId, callID: call, tool: name,
       ...(name === 'http.request' || name === 'http.batch' ? { httpSlots: batchSize } : {}), ...(paced ? { paced: true } : {}), ...(isAsyncJob(name, args) ? { background: true } : {}),
       execution: [...this.executions.values()].find(e => e.childID === binding.sessionID && e.state === 'running')?.ref,
