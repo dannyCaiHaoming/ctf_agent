@@ -6,6 +6,13 @@ import { Plugin } from '@opencode/plugin';
  * V15 §3.3: the host foundation plugin for OpenCode v2.5.1. It decides nothing: it forwards to the authenticated
  * loopback control service and obeys. Any transport failure, malformed reply or silence is a denial.
  * Only `@opencode/plugin`, `effect` and Node built-ins are imported.
+ *
+ * 請求路徑：
+ *   OpenCode hooks（工具、prompt／context／retry／compaction、引擎事件）
+ *     -> 本 controller（只做本地 schema 與一次性呼叫檢查，不做政策決策）
+ *     -> `control()` POST 到 launcher 的 loopback RPC（`controlUrl`、bearer `controlToken`）
+ *     -> `ControlService.handle()` 驗證身分／預算／scope，回傳決策或工具結果。
+ * 被拒絕或無法連線的 RPC 會以錯誤回給 OpenCode；插件絕不會自己退回去執行工具。
  */
 
 export interface CTFPluginOptions {
@@ -27,8 +34,25 @@ export const managedToolId = (name: string) => `ctf_${name.replaceAll('.', '_')}
 type DecisionFacts = { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean; childLengthTruncations?: number; emptyChildResult?: boolean };
 type CompletionDisplay = { ref: string; role: string; completeness: string; reason: string; finish: string | null; textChars: number | null; source: string; decisionFacts?: DecisionFacts };
 const duration = (ms: number) => { const t = Math.floor(Math.max(0, ms) / 1000), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60; return h ? `${h}h${String(m).padStart(2, '0')}m${String(sec).padStart(2, '0')}s` : `${m}m${String(sec).padStart(2, '0')}s`; };
+/** 附在完成／同步結果後的固定順序數字事實；可選事實只在各自既定條件成立時出現。 */
+const decisionFactItems = (f: DecisionFacts): string[] => {
+  const items = [
+    `remaining=${duration(f.remainingMs)}`,
+    `turn=${duration(f.turnMs)}`,
+    `dispatches=${Object.entries(f.dispatches).map(([role, n]) => `${role}×${n}`).join(', ') || 'none'}`,
+    `packaged=${f.packaged ? 'yes' : 'no'}`
+  ];
+  if (typeof f.remainingJobs === 'number') items.push(`jobs_left=${f.remainingJobs}`);
+  if (f.criticNotesWritten === 0) items.push('critic_notes_written=0');
+  if (typeof f.closuresSinceReview === 'number' && f.closuresSinceReview > 0) items.push(`closures_since_review=${f.closuresSinceReview}`);
+  if (typeof f.unreviewedRefutations === 'number' && f.unreviewedRefutations > 0) items.push(`unreviewed_refutations=${f.unreviewedRefutations}`);
+  if (f.criticReviewRecommended === true) items.push('critic_review_recommended=true');
+  if (typeof f.childLengthTruncations === 'number' && f.childLengthTruncations > 0) items.push(`length_truncations=${f.childLengthTruncations}`);
+  if (f.emptyChildResult === true) items.push('empty_result=true');
+  return items;
+};
 /** Numbers only; the host supplies the facts and no suggested action is rendered. */
-const decisionLine = (f?: DecisionFacts) => f ? `\ndecision facts: remaining=${duration(f.remainingMs)}, turn=${duration(f.turnMs)}, dispatches=${Object.entries(f.dispatches).map(([role, n]) => `${role}×${n}`).join(', ') || 'none'}, packaged=${f.packaged ? 'yes' : 'no'}${typeof f.remainingJobs === 'number' ? `, jobs_left=${f.remainingJobs}` : ''}${f.criticNotesWritten === 0 ? ', critic_notes_written=0' : ''}${typeof f.closuresSinceReview === 'number' && f.closuresSinceReview > 0 ? `, closures_since_review=${f.closuresSinceReview}` : ''}${typeof f.unreviewedRefutations === 'number' && f.unreviewedRefutations > 0 ? `, unreviewed_refutations=${f.unreviewedRefutations}` : ''}${f.criticReviewRecommended === true ? ', critic_review_recommended=true' : ''}${typeof f.childLengthTruncations === 'number' && f.childLengthTruncations > 0 ? `, length_truncations=${f.childLengthTruncations}` : ''}${f.emptyChildResult === true ? ', empty_result=true' : ''}` : '';
+const decisionLine = (f?: DecisionFacts) => f ? `\ndecision facts: ${decisionFactItems(f).join(', ')}` : '';
 const withoutDecisionFacts = <T extends { decisionFacts?: unknown }>(d: T) => { const { decisionFacts: _omit, ...rest } = d; return rest; };
 const RESULT_CAVEAT = '\nExecution ended does not imply a complete report; complete does not imply correct or solved.';
 const completionText = (fact: CompletionDisplay) => '[CTF host result facts] ' + JSON.stringify(withoutDecisionFacts(fact)) + RESULT_CAVEAT + decisionLine(fact.decisionFacts);
@@ -312,6 +336,8 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
   const contextEnabled = options.tools.includes('recon.note');
   const byId = new Map(options.tools.map(name => [managedToolId(name), name]));
 
+  // 這裡只有本地狀態：這些 map 記住 hook 端的事實，讓每次工具呼叫只被消費一次、每個 session 的 RPC 流量保持有序。
+  // 權威身分、預算與狀態都在 ControlService；此處不做任何政策決策。
   // Append-only investigation context: last version visible in each session's history, and appends not yet reported as sent.
   const visibleContext = new Map<string, string>(), pendingContext = new Map<string, Delivery[]>();
   const pendingCalls = new Map<string, PendingCall>(), beforeInflight = new Set<string>();
@@ -396,7 +422,8 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
         (name === 'job.run' && options.toolInventory ? ` Installed tools, versions and x86 usage (QEMU with sysroots) are listed in ${options.toolInventory}; read it with job.run before concluding a tool is missing. Nothing can be installed during the run.` +
           (options.toolSummary ? `\n${options.toolSummary}` : '') : ''),
       async execute(input: unknown, context: ToolCallContext) {
-        // Synchronous single consumption before the first await: an error or disconnect never retries the same call.
+        // 與 `onToolBefore` 的一次性 trusted-call 握手：在第一個 await 之前同步刪掉 mark，讓重複／重放呼叫或
+        // 沒有先通過 `tool.before` 的呼叫一律 fail-closed，而且出錯時絕不重試同一次呼叫。
         const key = callKey(context.sessionID, context.messageID, context.id);
         const mark = pendingCalls.get(key);
         pendingCalls.delete(key);
@@ -536,7 +563,7 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
 
   const onContext = async (ev: ContextEvent): Promise<void> => {
     const sessionID = ev.sessionID;
-    // A. Canonical list of this request.
+    // A. 本次請求的 canonical 清單（身分與觸發 messageID 只取自 OpenCode 的 canonical 歷史）。
     const canonical = await readCanonical(sessionID);
     const triggerMessageID = [...canonical].reverse().find(m => m.type === 'user' || m.type === 'synthetic')?.id;
     const contextDigest = digestOf(canonical);
@@ -554,7 +581,8 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
       if (suffix) ev.messages[request.index] = withSuffix(request.m, suffix);
       requestMessageIDs.push(record.id);
     }
-    // C. Retry de-duplication: every identity field non-empty and from one source; otherwise a new model.call.
+    // C. Retry 去重：每個身分欄位都必須非空且出自同一來源；否則視為新的 model.call
+    // （retry 不能重新申請一次准入，也不能繞過已經給過的輸出上限）。
     const pr = pendingRetry.get(sessionID), active = activeAdmission.get(sessionID);
     const latestPendingAssistant = latestPendingAssistantOf(canonical);
     const retry = !!pr && !!active &&
@@ -740,6 +768,8 @@ export type CtfAgentController = ReturnType<typeof createCtfAgentController>;
 // -----------------------------------------------------------------------------------------------------------------
 
 async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
+  // 插件啟動：註冊受管工具、hooks 與事件流，並回傳會全部清理的 dispose。
+  // launcher 已經驗證過 loopback 選項；每個 hook 都透過 `control()` fail-closed。
   const controller = createCtfAgentController(ctx.options as unknown as CTFPluginOptions, {
     session: {
       context: input => ctx.session.context(input) as Promise<ReadonlyArray<unknown>>,

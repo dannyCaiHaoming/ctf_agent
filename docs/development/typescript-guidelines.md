@@ -1,0 +1,55 @@
+# TypeScript 優化與開發準則
+
+本文件是**開發層**規範，只適用於 `apps/`、`packages/`、`scripts/`、`tests/` 等開發代碼與文件。`product/` 是產品運行資產（給解題模型的指令、角色與 Skill），不是本準則的對象，也不要把開發規範寫進 `product/`。
+
+搭配使用：
+
+- 操作流程與檢查清單：[typescript-optimization Skill](../../.claude/skills/typescript-optimization/SKILL.md)
+- 產品運行與控制流導覽：[run 生命週期](run-lifecycle.md)
+- 倉庫硬邊界：[AGENTS.md](../../AGENTS.md)
+
+## 1. 原則
+
+1. **行為等價優先**。本倉庫是授權、預算、隔離與可信提交的宿主控制層； optimizer 不是在追求微觀效能，而是降低閱讀、維護與誤改成本。任何重構都不得改變既有的模型可見文字、錯誤碼、audit 形狀、工具 schema、排序、非同步時序或 fail-closed 行為。
+2. **不可削弱邊界**。不繞過 OpenCode 公開接口、不改用其他 provider 求解迴圈、不放寬角色權限、不降低測試或 lint 覆蓋、不調高任何基線。身份、scope、預算、hash、狀態與成功判定只能由 host 計算或綁定。
+3. **先量測再改**。先跑 `npm run typecheck` 與受影響測試建立基線；預期會失敗的既有檢查不要順手放寬，先釐清是否為本次造成。
+4. **小步、可回退**。一次只處理一類問題（例如死碼、重複邏輯、命名、註釋），避免把搬家、改介面、改行為混在同一個 diff。
+5. **註釋寫「為什麼」**。Security invariant、排序理由、host 與模型責任分界、失敗時 fail-closed 的原因要寫；不要逐行翻譯程式碼，也不要把長篇分析塞進原始碼。新增或改寫的說明性註釋以繁體中文為主；既有英文註釋除非同區塊一起整理，不必逐條翻譯。型別名、API、錯誤碼與指令保留原文。
+
+## 2. 常用診斷
+
+```bash
+npm run typecheck
+npm test
+npx tsc --noEmit --noUnusedLocals --noUnusedParameters   # 只讀診斷，不用直接當 CI gate
+```
+
+- `--noUnusedLocals/--noUnusedParameters` 目前可用來找未使用的 import、參數與欄位；其中可能還有 `packages/`、`tests/` 的既有項目，修前先確認是否在本次範圍。
+- 大型檔案（例如 `apps/launcher/src/control-service.ts`）優先找**高內聚、低耦合**的純函式或明確不變量，不要為了降低行數而把狀態搬離 `serial()` 佇列。
+- 搜尋候選：`grep -rnE "\bany\b|as unknown as|TODO|FIXME" apps --include='*.ts'`。不是每個 `any`/轉型都該改；先把能安全收斂的邊界列出，再挑有測試護住的項目。
+
+## 3. TypeScript 風格與型別
+
+- 跟上既有設定：`strict: true`、`noUncheckedIndexedAccess: true`、ESM `NodeNext`（相對 import 要保留 `.js` 後綴）。
+- 優先讓邊界收斂成 `unknown` + 明確 narrowing，再往內部使用具體型別；避免新增 `any`、`as any`、`as unknown as`。非用不可時，把不變量寫在鄰近註釋並限制在最小範圍。
+- 避免非必要的 non-null assertion（`!`）。若索引或可選值在邏輯上必然存在，先寫出原因或改成明確的 early return/guard。
+- 公開介面與跨模組資料結構保持向後相容；要改簽名時同步更新呼叫端、測試與型別註解，不要只靠 `as` 硬轉。
+- 小型純函式優先：把一個超長表達式中的重複條件、格式化與推導拆成有名字的 helper，但要維持原本的輸出順序、空值規則與邊界條件（例如 `0` 與 `undefined` 的差別）。
+- 錯誤處理維持 fail-closed；捕捉例外時不要吞掉而未記錄，也不要改變既有的錯誤訊息或 denial code。
+- 不新增 runtime 依賴；不引入第二套工具鏈（目前沒有 ESLint/Prettier/Biome，以 `tsc`、Vitest 契約測試與本準則為準）。
+
+## 4. 結構與可讀性
+
+- 大檔案先畫出「入口 → 驗證/准入 → 狀態轉移 → 外部等待 → 審計」流程，再決定是否抽 helper。`serial()` 內的狀態轉移與外面的 SDK/檔案/網路等待不可混在一起。
+- 狀態機與安全相關分支用註釋標出**不變量**與**為何拒絕**；例如為什麼 unknown session 要在第一次 hook 才綁定、為什麼工具呼叫只能被消費一次、為什麼模型自述不算 solved。
+- 命名反映責任：`bindRoot`、`bindFromSdk`、`admit`、`settleResource` 這類動詞＋對象比泛用 `handleData` 清楚。不要為了縮短命名而失去領域語義。
+- 重構時保留既有版本註記（`Vxx`、`§`、`rNN` 等）所指向的決策；若註記與新結構一起搬移，確認沒有失去原本的上下文。
+- 變更控制流時，同步更新 [`docs/development/run-lifecycle.md`](run-lifecycle.md) 與受影響的開發註釋。
+
+## 5. 完成條件
+
+- `npm run typecheck` 通過。
+- 至少跑過受影響的契約測試；涉及跨模組/共用流程時跑 `npm test`。
+- `docs-lint`、`repo-boundaries` 等基線類檢查維持通過，且沒有調高任何基線。
+- diff 只包含本次目的；不覆蓋工作區內既有的未提交變更。
+- 若加入或修改開發註釋，確認它解釋的是責任、不變量或流程，而不是重述程式碼。

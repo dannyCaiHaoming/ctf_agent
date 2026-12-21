@@ -24,6 +24,12 @@
 - 验证覆盖原始失败点：不削弱检查、不换失败样例、不拼接不同 run 的结果；脱敏重现保留不了原失败字段就写明缺口。fixture／stub 通过只证明工程链路，不证明真实模型行为。usage 不可得记 `unavailable`，不以 0 或估算代替。
 - 外部提交结果未知时不盲目重发。回复或运行中止后先核对已落盘结果与在途副作用，重试时对象、范围与表述不变。
 
+## 開發規範與導覽
+
+- 修改開發代碼（`apps/`、`packages/`、`scripts/`、`tests/`）前，依 [TypeScript 優化與開發準則](docs/development/typescript-guidelines.md) 與開發層 Skill [typescript-optimization](.claude/skills/typescript-optimization/SKILL.md) 執行：先建 typecheck／測試基線，小步做行為等價優化，關鍵註釋寫「為什麼」與不變量，不調高任何 lint 基線。
+- 想理解一次 run、插件 RPC 與 ControlService 控制流，或要補教學性註釋：讀 [產品運行與控制流導覽](docs/development/run-lifecycle.md) 與 [ctf-agent-code-reading](.claude/skills/ctf-agent-code-reading/SKILL.md)。
+- 這些規範與 Skill 僅供開發使用，不寫入或複製進 `product/`。
+
 <!-- handoff:learnings:begin -->
 ## Session Learnings (auto-updated by handoff)
 

@@ -13,6 +13,7 @@
 - 复用多模型做题（实验模式跑题与只读复盘）流程（实验与只读复盘角色固定为 OpenCode DeepSeek V4.1 Flash High）、边界授权／受审快照锁定、并发与 worktree 隔离及解决后成效校验 SOP：读 [多模型做题工作流手册](../multi-model-solving-workflow.md)（纯工程模式手册，永不注入产品运行上下文；离线核对脚本见 `tests/manual/post-fix-verify.py`）。
 - 复用多模型开发流程（OpenCode DeepSeek V4.1 Flash Max 流程控制 → Gemini 4 Neon 方案设计 → Codex GPT 6.3 Astra 审核 → Claude Opus 5.5 High 优先实作，Claude 安全拦截回退 OpenCode DeepSeek V4.1 Flash Max，含【强制工程边界声明】）：读 [多模型开发工作流手册](../multi-model-arch-dev-workflow.md)（纯工程模式手册，永不注入产品运行上下文）。
 - 需要核对失败、版本或原始证据：沿 design 指定的位置读取必要记录，不默认加载整个 gates 或 run。历史迁移文档不作为当前任务清单。
+- 修改开发代码或想理解产品运行与控制流：读 [TypeScript 优化与开发准则](../development/typescript-guidelines.md) 与 [产品运行与控制流导览](../development/run-lifecycle.md)；对应开发层 Skill 位于 `.claude/skills/`（仅开发使用，不进入 `product/`）。
 
 本索引只帮助选择文档，不会自动加载内容，也不向产品解题 Agent 注入这些开发资料。状态描述不授予真实模型运行、提交或部署权限；按用户当前目标推进，不由索引推导下一项任务。
 

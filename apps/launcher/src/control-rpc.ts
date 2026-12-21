@@ -2,6 +2,9 @@
 // Same safety properties as OpenCodeBridgeRpcServer: 127.0.0.1 only, per-run random bearer credential, constant-time
 // comparison, request size cap. It is written fresh because that class resolves one lease/scope binding per session
 // through the policy engine before any operation, which cannot express "unknown session, bind on first hook".
+//
+// 僅負責傳輸：此檔驗證並解析每個 hook 的一次 POST，再呼叫 `handler`；身份、角色、預算與工具決策
+// 都留在 `ControlService.handle()`。任何解析、認證或傳輸失敗都一律拒絕（fail-closed）。
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { ControlDenied } from './control-service.js';
@@ -36,11 +39,13 @@ export async function startControlRpc(handler: ControlHandler, options: { heartb
       else response.writeHead(ok ? 200 : 403, { 'content-type': 'application/json' }).end(JSON.stringify(payload));
     };
     void (async () => {
+      // 1) 檢查本次 run 的 bearer token（constant-time 比較），再要求精確的 POST /control 路由。
       const header = request.headers.authorization ?? '';
       const supplied = Buffer.from(header.startsWith('Bearer ') ? header.slice('Bearer '.length) : '');
       if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { response.writeHead(401).end('unauthorized'); return; }
       if (request.method !== 'POST' || request.url !== '/control') { response.writeHead(404).end('not found'); return; }
       try {
+        // 2) 限制請求 body 大小；過大或格式錯誤的 hook 會在碰觸 handler 狀態前就被拒絕。
         const chunks: Buffer[] = [];
         let size = 0;
         for await (const chunk of request) {
@@ -53,6 +58,7 @@ export async function startControlRpc(handler: ControlHandler, options: { heartb
         }
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
         if (typeof body.sessionID !== 'string' || !/^[\w.-]{1,128}$/.test(body.sessionID) || typeof body.operation !== 'string') throw new ControlDenied('malformed request');
+        // 3) 長 RPC 可先用 JSON 前導空白（`\n`）送出 200，避免代理因連線閒置而切斷；最終 body 仍是一個 JSON 物件。
         if (request.headers['x-ctf-heartbeat'] === '1' && !controller.signal.aborted) {
           timer = setInterval(() => {
             if (!writable()) { stopHeartbeat(); return; }
@@ -61,6 +67,7 @@ export async function startControlRpc(handler: ControlHandler, options: { heartb
           }, heartbeatIntervalMs);
           timers.add(timer);
         }
+        // 4) 交給 ControlService.handle()；只有固定拒絕訊息會回到模型，其餘錯誤一律折成通用拒絕。
         const result = await handler(body.sessionID, body.operation, body.input, controller.signal);
         reply(true, { result });
       } catch (error) {
