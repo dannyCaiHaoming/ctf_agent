@@ -516,6 +516,60 @@ it('cancels a registered solver operation when onAudit aborts the RPC before its
   expect(deniedRecord.reason).toBe('denied: cancelled');
 });
 
+it('exposes the active solver resource during tool.registered before cancellation', async () => {
+  const abort = new AbortController();
+  const callID = 'active-before-cancel';
+  const runId = 'active-resource-before-cancel';
+  let registeredCount = 0;
+  let activeSnapshot: ReturnType<ControlService['resourceSnapshot']> = [];
+  let registeredDeadline: number | undefined;
+  let h: ReturnType<typeof createControlHarness> | undefined;
+  h = createControlHarness(temp, {
+    runId,
+    budget: { maxModelCalls: 10, maxObservableTokens: 1000, allowHttpBatch: true },
+    challenges: [{ id: 'X', target: null }],
+    onAudit: record => {
+      const detail = record.detail as { callID?: string; deadline?: number } | undefined;
+      if (record.sessionID === 'solver' && record.op === 'tool.registered' && detail?.callID === callID) {
+        registeredCount += 1;
+        activeSnapshot = h!.service.resourceSnapshot().filter(r => r.sessionID === 'solver' && r.callID === callID);
+        registeredDeadline = detail.deadline;
+        abort.abort();
+      }
+    }
+  });
+  const execution = await h.dispatch('solver', { role: 'domain-solver', challenge: 'X', background: false });
+  const error = await h.service.handle('solver', 'tool.execute', {
+    tool: 'http.batch', callID,
+    args: { requests: [{ url: 'http://fixture.invalid/a' }, { url: 'http://fixture.invalid/b' }] }
+  }, abort.signal).catch((reason: unknown) => reason);
+
+  expect(registeredCount).toBe(1);
+  expect(activeSnapshot).toHaveLength(1);
+  const active = activeSnapshot[0];
+  if (!active) throw new Error('missing active solver resource during tool.registered');
+  expect(active.run).toBe(runId);
+  expect(active.sessionID).toBe('solver');
+  expect(active.challengeId).toBe('X');
+  expect(active.callID).toBe(callID);
+  expect(active.tool).toBe('http.batch');
+  expect(active.execution).toBe(execution);
+  expect(active.httpSlots).toBe(2);
+  expect(active.state).toBe('active');
+  expect(typeof registeredDeadline).toBe('number');
+  expect(active.deadline).toBe(registeredDeadline);
+  expect(active).not.toHaveProperty('result');
+  expect(active).not.toHaveProperty('paced');
+
+  expect(error).toBeInstanceOf(ControlDenied);
+  if (!(error instanceof ControlDenied)) throw error;
+  expect(error.message).toBe('denied: cancelled');
+
+  const resources = h.service.resourceSnapshot().filter(r => r.sessionID === 'solver' && r.callID === callID);
+  expect(resources).toHaveLength(1);
+  expect(resources[0]).toMatchObject({ state: 'settled', result: 'cancelled' });
+});
+
 it.each([
   { label: 'http.request without timeout_ms', tool: 'http.request', args: {}, expectedMs: 15000, bindingRemainingMs: null },
   { label: 'http.request with timeout_ms 23000', tool: 'http.request', args: { timeout_ms: 23000 }, expectedMs: 23000, bindingRemainingMs: null },
