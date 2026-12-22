@@ -1,5 +1,4 @@
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync, renameSync } from 'node:fs';
 import { mkdir, writeFile, rename } from 'node:fs/promises';

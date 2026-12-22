@@ -474,7 +474,7 @@ describe('V15 group 3: pagination safety contract', () => {
       'message.list': () => ({ data: [], cursor: {} })
     });
     let listPage = 0;
-    fake.raw.session.list = vi.fn(async (input: any) => {
+    fake.raw.session.list = vi.fn(async () => {
       listPage++;
       return listPage === 1 ? { data: [{ id: 'c1' }], cursor: { next: 'c2' } } : { data: [{ id: 'c2' }], cursor: {} };
     }) as never;

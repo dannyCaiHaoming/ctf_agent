@@ -1253,7 +1253,7 @@ export class ExperienceStore {
       const partBytes=jsonUtf8Bytes(partPlaceholder);
       return base+partCount*(partBytes+1)-1;
     };
-    const classifyExport=(selectedCount:number,bytes:Buffer,sha256:string,includedIds:number[]):{mode:'single'|'chunked'|'unavailable';originalBytes:number;chunkBytes?:number}=>{
+    const classifyExport=(bytes:Buffer,includedIds:number[]):{mode:'single'|'chunked'|'unavailable';originalBytes:number;chunkBytes?:number}=>{
       const originalBytes=bytes.length;
       if(bytes.length<=maxExportBytes)return {mode:'single',originalBytes};
       const chunkBytes=Math.min(RECON_EXPORT_CHUNK_BYTES,maxExportBytes);
@@ -1268,7 +1268,7 @@ export class ExperienceStore {
       try{built=buildExport(selected,fullRecords,fitted.inFlight,fitted.page.coverage,fitted.page.next_cursor,fitted.page.done,fitted.page.remaining_ids);}catch{built=null;}
       if(!built)return {pageWithoutExport:fitted.page,exportMode:'unavailable',exportBytes:Buffer.alloc(0),exportSha256:'',includedIds,exportOriginalBytes:null};
       if(selected.length>=2&&built.bytes.length>maxExportBytes)return null;
-      const classified=classifyExport(selected.length,built.bytes,built.sha256,includedIds);
+      const classified=classifyExport(built.bytes,includedIds);
       return {pageWithoutExport:fitted.page,exportMode:classified.mode,exportBytes:built.bytes,exportSha256:built.sha256,includedIds,exportOriginalBytes:classified.originalBytes,
         ...(classified.chunkBytes!==undefined?{exportChunkBytes:classified.chunkBytes}:{})};
     };

@@ -793,7 +793,7 @@ describe('V19 B3c T11: static-analyst reads only workbookRecords and never allRe
     expect(initial.res.text).not.toContain('materials/synthetic-tool-marker');
     expect(await f.prepare('analyst', { placement: 'chat.message', visibleVersion: initial.res.version })).toMatchObject({ res: { version: initial.res.version, unchanged: true } });
 
-    const unrelated = f.insert({ slot: 'facts', text: 'synthetic unrelated analyst fact' });
+    f.insert({ slot: 'facts', text: 'synthetic unrelated analyst fact' });
     const delta = await checkPrepare({ placement: 'tool.execute.after', callID: 'sa-d1', visibleVersion: initial.res.version });
     expect(delta.payload.mode).toBe('delta');
     expect(delta.payload).not.toHaveProperty('dispatch_references');
@@ -1097,7 +1097,7 @@ describe('V19 B3c T15: delta rebuild, dynamic updates, compaction and skill_refe
       let rebuilt = first.payload;
       expect(await f.prepare('solver-t15', { placement: 'chat.message', visibleVersion: visible })).toMatchObject({ res: { version: visible, unchanged: true } });
 
-      const unrelated = f.insert({ slot: 'facts', text: 'synthetic unrelated fact' });
+      f.insert({ slot: 'facts', text: 'synthetic unrelated fact' });
       const d1 = await f.prepare('solver-t15', { placement: 'chat.message', visibleVersion: visible });
       expect(d1.payload.mode).toBe('delta');
       expect(d1.payload).not.toHaveProperty('dispatch_references');

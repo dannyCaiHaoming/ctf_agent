@@ -8,7 +8,7 @@ import type { ContextSettings } from '../../apps/cli/src/composition/releaseProf
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
   createMethodIndexFixture, createSolverRefsFixture, EIGHT_REFERENCE_NAMES, eightReferences, lastPresentedDetail, nativeSkillLoad, notedReference,
-  presentContext, recordDispatchText, recordSkillLoad, sizedReference, writeSkill
+  recordDispatchText, recordSkillLoad, sizedReference, writeSkill
 } from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody } from './helpers/control-service-harness.js';
 
@@ -28,7 +28,6 @@ describe('Suite E: skill_references delivery after a successful skill load', () 
   const load = nativeSkillLoad;
   // Records the load without touching the experience store, so the projection version stays exactly the visible one.
   const loadQuiet = recordSkillLoad;
-  const present = (service: ControlService, session: string, res: any, messageID: string) => presentContext(service, session, res, messageID, 'recon');
   const presentedDetail = lastPresentedDetail;
 
   it('attaches the block to the next projection (whole files, alphabetical, bytes) on delta and on an otherwise unchanged version, without changing the version', async () => {

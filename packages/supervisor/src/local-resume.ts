@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { StateStore, nextActionDigest, RecoverableSnapshotSchema, type RecoverableSnapshot, type ResumeResult } from '@ctf/state';
+import { StateStore, nextActionDigest, RecoverableSnapshotSchema, type ResumeResult } from '@ctf/state';
 import { ArtifactStore } from '@ctf/artifacts';
 import { ImmutableArtifactRefSchema } from '@ctf/contracts';
 import { ToolRuntime } from '@ctf/runtime';

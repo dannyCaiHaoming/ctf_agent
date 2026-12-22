@@ -857,4 +857,39 @@ describe('V18 candidate readiness',()=>{
   const n=await f.exec('engineer','package.publish',f.args);expect(n.version).toEqual(expect.any(String));expect(n.readiness).toEqual({version:n.version,status:'unavailable'});
   const p=await f.exec('root','progress.read',{});expect(p.readiness).toEqual({X:{version:n.version,status:'unavailable'}});expect(p.phase.X).toBe('verify_ready');
  });
+ it('progress.read keeps its digest and package version while readiness waits outside the queue',async()=>{
+  const marker='coordinator note while readiness waits';
+  const f=await createCandidatePackageFixture(temp);
+  const v1=await f.exec('engineer','package.publish',f.args);
+  const originalReadiness=f.s.candidateReadiness.bind(f.s);
+  const entered=barrier(),resume=barrier();
+  const spy=vi.spyOn(f.s,'candidateReadiness').mockImplementationOnce(async (challenge:string,version:string)=>{
+   entered.release();await resume.promise;return originalReadiness(challenge,version);
+  });
+  try {
+   let firstSettled=false;
+   const firstRead=f.s.handle('root','tool.execute',{tool:'progress.read',args:{},callID:'read-first'}).then(result=>{firstSettled=true;return result;},error=>{firstSettled=true;throw error;});
+   await entered.promise;
+   expect(spy).toHaveBeenCalledTimes(1);expect(spy).toHaveBeenCalledWith('X',v1.version);
+   await f.exec('root','progress.note',{stage:'solve',route:'continue',summary:marker,challenge:'X'});
+   const v2=await f.exec('engineer','package.publish',f.args);
+   expect(v2.version).not.toBe(v1.version);
+   expect(firstSettled).toBe(false);
+   const readExecuted=(cid:string)=>f.s.audit.filter(a=>a.op==='tool.execute'&&a.allow&&(a.detail as Record<string,unknown>|undefined)?.tool==='progress.read'&&(a.detail as Record<string,unknown>|undefined)?.callID===cid);
+   expect(readExecuted('read-first')).toHaveLength(0);
+   resume.release();
+   const first=await firstRead as any;
+   expect(first.readiness).toEqual({X:{version:v1.version,status:'available',verified:false,submissionEligible:v1.readiness.submissionEligible,unknownPending:false}});
+   expect(first.latestDecision).toBeNull();
+   const second=await f.s.handle('root','tool.execute',{tool:'progress.read',args:{},callID:'read-second'}) as any;
+   expect(second.readiness.X.version).toBe(v2.version);
+   expect(second.latestDecision).toMatchObject({role:'coordinator',op:'progress.note',facts:{stage:'solve',route:'continue',summary:marker}});
+   const noteAudit=f.s.audit.find(a=>a.op==='progress.note'&&a.allow)!;
+   const noteExecuted=f.s.audit.find(a=>a.op==='tool.execute'&&a.allow&&(a.detail as Record<string,unknown>|undefined)?.tool==='progress.note')!;
+   const firstExecuted=readExecuted('read-first')[0]!;
+   expect(firstExecuted.detail).toMatchObject({tool:'progress.read',result:'returned'});
+   expect(noteAudit.seq).toBeLessThan(firstExecuted.seq);
+   expect(noteExecuted.seq).toBeLessThan(firstExecuted.seq);
+  } finally {resume.release();spy.mockRestore();}
+ });
 });

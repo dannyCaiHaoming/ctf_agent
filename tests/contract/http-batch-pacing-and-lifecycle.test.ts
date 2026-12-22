@@ -781,6 +781,17 @@ describe('V12-1 admission: opt-in, deployment, concurrency, batch', () => {
     expect(await batch('solver-X', 8)).toBe('allowed');
   });
 
+  it('checks HTTP slot capacity before timeout validation and registration', async () => {
+    const f = hostFixture();
+    const batch = (count: number) => f.call('solver-X', 'http.batch', { requests: Array.from({ length: count }, () => ({ url: 'http://127.0.0.1/' })), timeout_ms: 0 });
+    expect(await messageOf(batch(9))).toBe('denied: http limit');
+    expect(await messageOf(batch(8))).toBe('denied: tool timeout');
+    expect(f.service.resourceSnapshot()).toEqual([]);
+    expect(f.service.audit.filter(a => a.op === 'tool.registered')).toEqual([]);
+    expect(f.service.httpLedgerSnapshot().challenges.find(c => c.challengeId === 'X')?.calls)
+      .toEqual({ registered: 0, deniedBeforeRegistration: { 'http limit': 1 }, results: {}, unsettled: 0 });
+  });
+
   it('the ledger summary keeps safe integers only', () => {
     const pacing = (body_pacing: unknown) => summarizeToolArgs('http.request', { url: 'http://127.0.0.1/', body: 'x', body_pacing }, [SECRET]).summary.bodyPacing;
     expect(pacing({ chunk_bytes: 4, interval_ms: 100 })).toEqual({ chunkBytes: 4, intervalMs: 100 });

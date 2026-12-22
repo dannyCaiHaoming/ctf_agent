@@ -469,11 +469,6 @@ describe('V15 group 8: synthetic context acceptance, idempotent replay and compa
 // -----------------------------------------------------------------------------------------------------------------
 
 describe('V15 group 9: retry de-duplication and auxiliary constraints', () => {
-  const eventModel = (h: PluginHarness, control: ReturnType<typeof mockControl>) => {
-    const calls = control.calls.filter(c => c.operation === 'model.event').map(c => c.input);
-    return calls;
-  };
-
   it('reports retry parts for decision.retry false and refuses免扣 when identity is empty', async () => {
     const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
     const h = createPluginHarness();

@@ -7,8 +7,8 @@ import {
   ExperienceStore, RECON_CURSOR_RE, RECON_EXPORT_CHUNK_BYTES, RECON_EXPORT_MAX_BYTES, RECON_IN_FLIGHT_CAP,
   RECON_PROCESS_STORAGE_CALL_ID_MAX_JSON_BYTES, RECON_READ_MAX_BYTES, RECON_READ_MIN_BYTES,
   RECON_TRUNCATED_PREVIEW_MAX_JSON_BYTES, jsonUtf8Bytes, truncateStringToJsonUtf8Bytes,
-  type ChunkedReconReadExport, type PublicPublication, type ReconIndexRow, type ReconReadExport,
-  type ReconReadPageBody, type ReconReadToolResult, type UnavailableReconReadExport,
+  type ChunkedReconReadExport, type PublicPublication,
+  type ReconReadPageBody, type ReconReadToolResult,
 } from '../../apps/launcher/src/experience-store.js';
 import {INDEX_PAGE, RECENT_STEPS, investigationView} from '../../apps/launcher/src/investigation-context.js';
 import {MANAGED_TOOL_DESCRIPTIONS} from '../../apps/opencode-plugin/src/index.js';
@@ -62,8 +62,6 @@ const parseExport = (bytes: Buffer): Record<string, unknown> => {
   expect(end).toBeGreaterThan(start);
   return asRecord(JSON.parse(text.slice(start + '```json\n'.length, end)));
 };
-const isChunked = (value: ReconReadExport): value is ChunkedReconReadExport => (value as {chunked?: unknown}).chunked === true;
-const isUnavailable = (value: ReconReadExport): value is UnavailableReconReadExport => (value as {status?: unknown}).status === 'unavailable';
 
 interface PublisherAccess {
   publish(dir: string, source: ArtifactSource, bytes: Buffer, originalComplete: boolean | null, args: Record<string, unknown>, active: () => void): Promise<PublicPublication>;
@@ -138,8 +136,6 @@ function fixture(options: FixtureOptions = {}) {
   const publisherBytes = async (ref: string, runId = run, challenge = 'X') => (await internals.publications.bytes(runId, challenge, ref)).bytes;
   return {root, run, store, service, internals, bind, execution, bindRecon, read, artifactRead, publisherBytes};
 }
-
-type Fixture = ReturnType<typeof fixture>;
 
 const scopeOf = (call: string, options: {run?: string; challenge?: string; session?: string; role?: string; message?: string} = {}) => ({
   run: options.run ?? 'A', challenge: options.challenge ?? 'X', session: options.session ?? 'recon',

@@ -1092,8 +1092,35 @@ describe('V8-1B host and plugin surfaces', () => {
       throw new HttpRefused('connection reset', { phase: 'write', durationMs: 1, bytesReceived: 0 });
     } } });
     const error = await exec('http.request', { url: `${target}/a` }).then(() => undefined, e => e as ControlDenied);
+    expect(error).toBeInstanceOf(ControlDenied);
     expect(error?.message).not.toContain('phase=');
+    expect(error?.message).toBe('denied: connection reset');
+    expect(error?.auditMessage).toBe('denied: connection reset');
     expect(error?.detail).toBeUndefined();
+    expect(error?.category).toBe('transport');
+    const registered = service.audit.filter(a => a.sessionID === 'ds' && a.op === 'tool.registered' &&
+      (a.detail as { tool?: string } | undefined)?.tool === 'http.request');
+    expect(registered).toHaveLength(1);
+    const callID = (registered[0]!.detail as { callID: string }).callID;
+    const related = service.audit.filter(a => a.sessionID === 'ds' && (a.detail as { callID?: string } | undefined)?.callID === callID);
+    const forCall = {
+      registered: related.filter(a => a.op === 'tool.registered'),
+      settled: related.filter(a => a.op === 'tool.settled'),
+      denied: related.filter(a => a.op === 'tool.execute' && !a.allow)
+    };
+    expect(forCall.registered).toHaveLength(1);
+    expect(forCall.settled).toHaveLength(1);
+    expect(forCall.denied).toHaveLength(1);
+    expect(forCall.registered[0]!.seq).toBeLessThan(forCall.settled[0]!.seq);
+    expect(forCall.settled[0]!.seq).toBeLessThan(forCall.denied[0]!.seq);
+    expect(forCall.denied[0]!.reason).toBe('denied: connection reset');
+    expect((forCall.denied[0]!.detail as { error?: unknown }).error).toBeUndefined();
+    const resources = service.resourceSnapshot().filter(r => r.sessionID === 'ds' && r.callID === callID);
+    expect(resources).toHaveLength(1);
+    expect(resources[0]).toMatchObject({ state: 'settled', result: 'connection reset' });
+    // 公開投影須累計兩次 reset 才會顯示，直接檢查計數以捕捉單次誤增。
+    const signals = service['webHttpSignals'];
+    expect(signals.get('web')?.connectionResets ?? 0).toBe(0);
   });
 
   it('the plugin relays a host refusal of up to 400 characters whole, and replaces a longer or non-string one whole', async () => {

@@ -579,7 +579,7 @@ export function toV2ServerConfig(input: V2ServerConfigInput): { config: V2Config
     ...(input.defaultAgent !== undefined ? { default_agent: input.defaultAgent } : {})
   };
   if (config.agents) {
-    for (const [name, agent] of Object.entries(config.agents)) if (agent.model !== undefined) parseModelRef(agent.model);
+    for (const [, agent] of Object.entries(config.agents)) if (agent.model !== undefined) parseModelRef(agent.model);
   }
   assertV2ConfigStrict(config);
   return { config, effectiveAllowedModels };

@@ -22,7 +22,7 @@ import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, 
 import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings, type HardeningBudget } from '../../cli/src/composition/releaseProfile.js';
 import { detectOfflineKnowledgeCandidates, knowledgeReadSignalPath, knowledgeSkillSignalName, presentOfflineKnowledgeBlock, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
 import { buildWebKnowledgeBlock, detectWebHttpHeaderReasons, detectWebMaterialSignals, fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, webCandidateFiles, WEB_CONNECTION_RESET_THRESHOLD, type CriticWebKnowledgeBlock, type WebKnowledgeBlock, type WebReasonCode } from './web-knowledge-guidance.js';
-import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
+import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type AssembledSkillReferences } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { computeKnowledgeFunnel } from './knowledge-funnel.js';
 import { checkReachable } from './run-prep.js';
@@ -2072,7 +2072,7 @@ export class ControlService {
     return owned&&owned.parent===parent?`; this task was created as ${owned.role}`:'';
   }
   /** Host-computed workbook parts: models cannot write them (team-decision design §6.1). */
-  private workbookHost(binding:Binding,challenge:ReturnType<typeof findChallenge>,publications:Array<{ref:string;kind:string;size:number}>):WorkbookHost {
+  private workbookHost(challenge:ReturnType<typeof findChallenge>,publications:Array<{ref:string;kind:string;size:number}>):WorkbookHost {
     const run=this.options.runId??'run',judge=this.options.completionJudges?.[challenge.id],snap=this.completions.submissionSnapshot(run,challenge.id,judge);
     return {
       goal:{challenge:challenge.id,materials:challenge.materials.map(m=>m.name).slice(0,16),
@@ -2503,7 +2503,7 @@ export class ControlService {
     const run=this.options.runId??'run',placement=body.placement,executions=this.executionSnapshot(),now=Date.now();
     const clean=(text:string)=>redactProgressText(String(store.clean(text)),this.options.redactions);
     const challenges=(this.options.challenges??[]).map(c=>{
-      const rows=store.allRecords(run,c.id),mine=executions.filter(e=>e.challengeId===c.id),host=this.workbookHost(binding,c,this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===c.id).map(p=>({ref:p.ref,kind:p.source.kind,size:p.size})));
+      const rows=store.allRecords(run,c.id),mine=executions.filter(e=>e.challengeId===c.id),host=this.workbookHost(c,this.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===c.id).map(p=>({ref:p.ref,kind:p.source.kind,size:p.size})));
       const byRole:Record<string,{total:number;running:number}>={};
       for(const e of mine){const r=byRole[e.role]??={total:0,running:0};r.total++;if(e.state==='running')r.running++;}
       const unreachable=this.reachability.fact(c.id);
@@ -2694,7 +2694,7 @@ export class ControlService {
     if(signal?.aborted)throw new ControlDenied('rpc abandoned');
     // Read after the last await, so the workbook and the publications are of one moment.
     const publications=this.visiblePublications(binding,run).map(p=>({ref:p.ref,kind:p.source.kind,sha256:p.sha256,size:p.size}));
-    const host=this.workbookHost(binding,challenge,publications);
+    const host=this.workbookHost(challenge,publications);
     // V19 B3c: one workbookRecords query feeds both views; never allRecords or other sessions' tool payloads.
     const wbRows=store&&settings.workbook?store.workbookRecords(run,challenge.id):[];
     const workbook=store&&settings.workbook?workbookView(wbRows.map(r=>({...r,note_json:cleanWorkbookNote(r.note_json,clean)})),
@@ -2787,7 +2787,7 @@ export class ControlService {
     const webHash=webBlock?digest(webBlock):undefined;
     const skillRefsResult=isMethodRole&&placement!=='compacting'?await this.takeSkillReferences(binding):undefined;
     const skillRefs=skillRefsResult?.assembled;
-    const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(binding,challenge,state.publications)):null;
+    const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(challenge,state.publications)):null;
     // V19 B3c: read after the last await so workbook and dispatch references come from one moment; zero reads without focus ids.
     const dispatchRefs=this.resolveDispatchReferences(binding,store,binding.challengeId,clean);
     const dispatchRefsHash=dispatchRefs?digest(dispatchRefs.block):undefined;

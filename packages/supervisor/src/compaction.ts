@@ -3,7 +3,7 @@ import { readFile, realpath, open } from 'node:fs/promises';
 import { resolve, join, sep, isAbsolute } from 'node:path';
 import { constants } from 'node:fs';
 import { ImmutableArtifactRefSchema } from '@ctf/contracts';
-import { StateStore, RecoverableSnapshotSchema, snapshotArtifactRefs, RawObservationSchema, type RecoverableSnapshot, type RawObservation } from '@ctf/state';
+import { StateStore, RecoverableSnapshotSchema, snapshotArtifactRefs, RawObservationSchema, type RecoverableSnapshot } from '@ctf/state';
 import { ResponsibilityRegistry, freezeData } from './responsibilities.js';
 import { HypothesisManager, type HypothesisManagerOptions } from './hypotheses.js';
 

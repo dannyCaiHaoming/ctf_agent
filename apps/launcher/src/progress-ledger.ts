@@ -569,7 +569,6 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
 
 function projectAudit(audit: readonly AuditRecord[], runId: string, redactions: readonly string[] = []): ProgressEvent[] {
   const starts = new Map<string, number>();
-  const startedAt = audit.length ? audit[0]!.at - audit[0]!.t : Date.now();
   return audit.map(record => {
     const raw = object(record.detail);
     const facts = safeDetail(record.op, record.detail, redactions);
@@ -592,12 +591,11 @@ export class ProgressLedger {
   private readonly directory: string;
   private readonly runId: string;
   private readonly redactions: readonly string[];
-  private readonly startedAt: number;
   private tail: Promise<unknown> = Promise.resolve();
   private failure?: unknown;
 
   constructor(options: { directory: string; runId: string; redactions?: readonly string[]; startedAt?: number }) {
-    this.directory = options.directory; this.runId = options.runId; this.redactions = options.redactions ?? []; this.startedAt = options.startedAt ?? Date.now();
+    this.directory = options.directory; this.runId = options.runId; this.redactions = options.redactions ?? [];
   }
 
   async initialize(): Promise<void> {

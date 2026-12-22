@@ -37,7 +37,7 @@ it('unknown dispatch outcome cannot free pending and rematch a late child',async
 it('default job.run returns terminal without wait/completion modes',async()=>{const c=await fixture();await c.handle('a','chat.message',{agent:'recon'});const result=await c.handle('a','tool.execute',{tool:'job.run',callID:'job-default',args:{argv:[process.execPath,'-e',"setTimeout(()=>console.log('done'),5500)"],timeout_ms:7000}});expect(result).toMatchObject({state:'exited',exitCode:0});},10000);
 it('host execution tags distinguish generations; duplicate/late notifications never wake twice',async()=>{
  const c=await fixture();
- const approval=await c.handle('root','tool.before',{tool:'task',callID:'dispatch-2',args:{subagent_type:'recon',task_id:'a',background:true}}).catch(()=>null) as any;
+ await c.handle('root','tool.before',{tool:'task',callID:'dispatch-2',args:{subagent_type:'recon',task_id:'a',background:true}}).catch(()=>null);
  // Fresh dispatch's host tag is recorded independently of model text and exported for audit.
  const exec=(c as any).executionSnapshot?.()[0];expect(exec?.ref).toBeTypeOf('string');
  await c.handle('a','chat.message',{agent:'recon'});

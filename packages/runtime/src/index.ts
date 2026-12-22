@@ -76,11 +76,11 @@ export class Workspace {
     try {
       await assertDirectoryInside(root, destinationAbsolute);
       const sortedDirectories = members.filter(member => member.type === 'directory').sort((a, b) => a.path.length - b.path.length);
-      for (const member of sortedDirectories) await ensureDirectoryTree(root, destinationAbsolute, member.path);
+      for (const member of sortedDirectories) await ensureDirectoryTree(destinationAbsolute, member.path);
       for (const member of members) {
         if (member.type !== 'file' || !member.bytes) continue;
         const parent = member.path.includes('/') ? member.path.slice(0, member.path.lastIndexOf('/')) : '';
-        if (parent) await ensureDirectoryTree(root, destinationAbsolute, parent);
+        if (parent) await ensureDirectoryTree(destinationAbsolute, parent);
         const target = resolve(destinationAbsolute, member.path);
         if (!isWithin(destinationAbsolute, target)) throw new Error(`archive path denied: ${member.path}`);
         await writeFile(target, member.bytes, { flag: 'wx', mode: 0o600 });
@@ -131,7 +131,7 @@ async function assertDirectoryInside(root: string, target: string): Promise<void
   if (!isWithin(root, actual)) throw new Error('archive destination escaped workspace through a link');
 }
 
-async function ensureDirectoryTree(root: string, base: string, relativePath: string): Promise<void> {
+async function ensureDirectoryTree(base: string, relativePath: string): Promise<void> {
   let current = base;
   for (const segment of relativePath.split('/')) {
     current = join(current, segment);

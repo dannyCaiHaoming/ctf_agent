@@ -88,7 +88,7 @@ describe('V15 group 11: dispatch binding, correlation and completion replay', ()
         await h.toolBefore({ sessionID: 'root', tool, callID: `c-${tool}`, input: args });
         expect(args).toEqual({ agent: 'domain-solver', description: '[ctf:ref-1]', prompt: 'prompt stays' });
       }
-      const after = await h.toolAfter({ sessionID: 'root', tool: 'subagent', callID: 'c1', output: 'native', metadata: { sessionId: 'child', parentSessionId: 'root' } });
+      await h.toolAfter({ sessionID: 'root', tool: 'subagent', callID: 'c1', output: 'native', metadata: { sessionId: 'child', parentSessionId: 'root' } });
       expect(control.ops('tool.after').at(-1)!.input).toMatchObject({ tool: 'subagent', callID: 'c1', metadata: { sessionID: 'child', parentSessionId: 'root' }, output: 'native' });
       expect(control.ops('tool.after').at(-1)!.input.metadata).toEqual({ sessionID: 'child', parentSessionId: 'root' });
       await h.toolAfter({ sessionID: 'root', tool: 'subagent', callID: 'c2', output: 'native', metadata: { sessionID: 'child' }, resultOutput: { sessionId: 'child', extra: 1 } });

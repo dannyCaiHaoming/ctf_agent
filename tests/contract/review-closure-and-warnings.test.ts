@@ -10,7 +10,7 @@ import { makeControlFixture } from './helpers/dispatch-control-fixture.js';
 import { parseContext as body } from './helpers/control-service-harness.js';
 import { activeEntries } from '../../apps/launcher/src/workbook.js';
 import { workbookSection as section } from './helpers/workbook-fixtures.js';
-import { createWorkbookViewFixture, testedPremises as tested } from './helpers/workbook-view-fixture.js';
+import { createWorkbookViewFixture } from './helpers/workbook-view-fixture.js';
 import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
 import { withoutStopNotice } from './helpers/stop-notice.js';
 
@@ -1042,7 +1042,7 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
     }
     {
       const f = fixture();
-      const { service, store, note, criticNote } = f;
+      const { service, note, criticNote } = f;
       await criticNote({ route: 'continue', challenge: 'X', review_mode: 'triage', reviewed_ids: [] });
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation('route refuted after triage', [httpRef]));

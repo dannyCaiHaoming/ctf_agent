@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { access } from 'node:fs/promises';
-import { ArtifactHashSchema, CursorSchema, type ImmutableRange } from '@ctf/contracts';
+import { CursorSchema, type ImmutableRange } from '@ctf/contracts';
 
 export interface ArtifactReference {
   hash: string;

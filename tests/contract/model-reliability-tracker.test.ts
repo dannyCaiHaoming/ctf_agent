@@ -549,7 +549,7 @@ describe('V10-1A / V15 live tool-argument streaming counts as stream activity', 
   });
 
   it('re-enables host idle check after a retry or non-tool-call stream activity, and ignores duplicate retry polls', () => {
-    const { t, activity, retry, record } = v10Tracker();
+    const { t, retry, record } = v10Tracker();
     t.event('root', { kind: 'stream_activity', messageID: 'a1', partType: 'tool-call' }, 10_000);
     expect(t.check(undefined, 10_000 + IDLE + ENGINE_RETRY_GRACE_MS + 10_000)).toBeUndefined();
     // Allowed retry clears streamingToolCall and resets lastActivityAt once.

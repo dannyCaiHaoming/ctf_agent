@@ -417,7 +417,7 @@ describe('V6.1 §1 background isolation wake', () => {
       await c.handle(sid, 'model.call', { agent: 'domain-solver', messageID: `u-${sid}` });
     };
     const execution = (sid: string) => h.execution(sid);
-    const live = (sid: string) => (c as unknown as { executions: Map<string, { childID?: string; isolationNotice?: string }> }).executions;
+    const live = () => (c as unknown as { executions: Map<string, { childID?: string; isolationNotice?: string }> }).executions;
     const isolate = (sid: string, signal?: AbortSignal) => {
       const hit = c.checkModelReliabilityDetailed({}, Date.now() + 1500, { rootSessionId: 'root' });
       expect(hit).toMatchObject({ action: 'isolate_child', sessionID: sid, reason: 'model_request_timeout' });

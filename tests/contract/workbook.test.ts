@@ -1358,7 +1358,6 @@ describe('V18 workbook prediction and filter (WP-P4)', () => {
 
 describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projections', () => {
   const SLOT_REFUSAL = 'invalidates is only accepted on facts entries and hypotheses with status supported';
-  const EXEC_REFUSAL = 'invalidates requires at least one execution-backed evidence_ref (http or job capture), not file-only, episode/lesson, or unbacked claims';
   const EXEC = (service: ControlService, challenge = 'X', kind: 'http' | 'job' = 'http', suffix = '') => {
     const ref = `synthetic-${kind}-ref-${challenge}${suffix}`;
     (service as any).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: (service as any).seq, bytes: Buffer.from('synthetic'), complete: true });
@@ -1439,7 +1438,7 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     const { store, service, note } = fixture();
     const httpRef = EXEC(service), httpY = EXEC(service, 'Y', 'http', '-y');
     const fact = { slot: 'facts', text: 'fact', evidence_refs: [httpRef] };
-    const R = await note('solver-a', { slot: 'refuted', text: 'active refuted', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    await note('solver-a', { slot: 'refuted', text: 'active refuted', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
     const R2 = await note('solver-a', { slot: 'refuted', text: 'to be superseded', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
     const maxId = Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as { id: number }).id);
     await expect(note('solver-a', { ...fact, invalidates: [maxId + 1] })).rejects.toThrow(`invalidates target ${maxId + 1} is not a workbook entry of this challenge`);

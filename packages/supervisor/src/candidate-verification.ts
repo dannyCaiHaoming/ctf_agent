@@ -1,11 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { ArtifactReference, ArtifactStore } from '@ctf/artifacts';
 import type { DependencyVersion, ImmutableArtifactRef, LeaseId, ResponsibilityTask, TaskId } from '@ctf/contracts';
 import type { Coordinator, SubmissionResult } from '@ctf/platform';
 import type { ToolRuntime, RuntimeOwner } from '@ctf/runtime';
 import type { StateStore } from '@ctf/state';
 import { MultiFlagContinuation } from './multiflag.js';
-import { ResponsibilityRegistry, type ReasoningContext } from './responsibilities.js';
+import { ResponsibilityRegistry } from './responsibilities.js';
 import type { CandidateResolution, CandidateResolverInput } from './candidate-control.js';
 
 export interface CandidateForVerification {
