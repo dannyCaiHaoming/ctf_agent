@@ -66,6 +66,18 @@ export function importSpecifiers(source: string): string[] {
   return out;
 }
 
+/** control/ is a leaf layer under the control-service facade: any import or re-export of the facade (type-only, `export … from`, dynamic) is a cycle. */
+export function importsControlService(source: string): boolean {
+  return importSpecifiers(source).some((spec) => /(?:^|\/)control-service(?:\.[jt]s)?$/.test(spec));
+}
+
+/** Top-level statements of a types-only module that would emit runtime code; comments are ignored, `import type`/`export type`/interfaces are allowed. */
+export function runtimeDeclarations(source: string): string[] {
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  const runtime = /^(?:export\s+)?(?:declare\s+)?(?:const|let|var|function|class|enum|abstract|async)\b|^export\s+default\b|^export\s*[{*]|^import\s+(?!type\b)/;
+  return code.split('\n').filter((line) => runtime.test(line)).map((line) => line.trim());
+}
+
 export function depsOf(pkg: Record<string, unknown>): Record<string, string> {
   const merged: Record<string, string> = {};
   for (const key of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
@@ -294,6 +306,19 @@ describe('repo-boundaries: 真實倉庫', () => {
     expect(problems).toEqual([]);
   });
 
+  it('apps/launcher/src/control/** 不匯入 control-service（含 type-only 與轉匯出），types.ts 只含型別宣告', () => {
+    const files = ALL.filter((f) => /^apps\/launcher\/src\/control\/.+\.ts$/.test(f));
+    expect(files).toContain('apps/launcher/src/control/types.ts');
+    const problems: string[] = [];
+    for (const f of files) {
+      const text = readText(f);
+      if (text === undefined) continue;
+      if (importsControlService(text)) problems.push(`${f}: 匯入 control-service`);
+      if (f.endsWith('/types.ts')) for (const line of runtimeDeclarations(text)) problems.push(`${f}: runtime 宣告 ${line}`);
+    }
+    expect(problems).toEqual([]);
+  });
+
   it('product/** 不含旗標樣式字串與本機題目名稱', () => {
     const problems: string[] = [];
     for (const f of ALL.filter((x) => x.startsWith('product/'))) {
@@ -363,6 +388,20 @@ describe('repo-boundaries: 純函式自檢', () => {
     expect(subpathExported(exp, 'tool')).toBe(true);
     expect(subpathExported(exp, 'v2/client')).toBe(true);
     expect(subpathExported(exp, 'internal/secret')).toBe(false);
+  });
+
+  it('control/ 分層：control-service 匯入與 types.ts runtime 宣告', () => {
+    for (const sample of ["import { ControlService } from '../control-service.js';", "import type { Role } from '../control-service.js';", "export type { Role } from '../control-service';",
+      "export * from '../control-service.js';", "const m = await import('../control-service.js');"])
+      expect(importsControlService(sample), sample).toBe(true);
+    for (const sample of ["import type { Role } from './policy.js';", "import { x } from '../control-service-extra.js';", "import { y } from '../workbook.js';"])
+      expect(importsControlService(sample), sample).toBe(false);
+    for (const sample of ['export const X = 1;', 'const y = 2;', 'export function f() {}', 'export class C {}', 'export enum E { A }', 'export default 1;', 'export { a };', "export * from './a.js';",
+      "import { a } from './a.js';", 'export const enum K { A }', 'export async function g() {}', 'let z = 1;'])
+      expect(runtimeDeclarations(sample), sample).toHaveLength(1);
+    const typesOnly = ["import type { A } from './a.js';", "export type { A } from './a.js';", 'export type B = { x: number };', 'export interface C {', '  const inner: number;', '}',
+      '/** const doc */', '// const note', '/*', 'const block', '*/'].join('\n');
+    expect(runtimeDeclarations(typesOnly)).toEqual([]);
   });
 
   it('產品資產：旗標樣式與題目名稱', () => {

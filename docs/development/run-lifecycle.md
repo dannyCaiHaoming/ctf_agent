@@ -24,6 +24,7 @@ apps/
     launch.ts              run 生命週期入口（啟動、主迴圈、收尾）
     run-prep.ts            run 前題目與材料固定、可達性檢查
     control-service.ts     宿主控制平面（身份、預算、工具准入、審計）
+    control/               control-service 的下層：角色與拒絕契約、共用型別、純計算、投影；無狀態，不得反向匯入
     control-rpc.ts         插件 ↔ 宿主的 loopback RPC
     workspace-tools.ts     受管 workspace 沙盒工具
     http-tools.ts / http-ledger.ts / target-reachability.ts
@@ -241,7 +242,7 @@ Run 目錄大致長這樣：
 1. [`apps/launcher/src/launch.ts`](../../apps/launcher/src/launch.ts)：先看 `launch()` 與 `runLaunch()` 的六個階段。
 2. [`apps/launcher/src/control-rpc.ts`](../../apps/launcher/src/control-rpc.ts)：了解插件如何安全地呼叫宿主。
 3. [`apps/opencode-plugin/src/index.ts`](../../apps/opencode-plugin/src/index.ts)：看 `createCtfAgentController()` 的 hooks 與 `control()` 呼叫。
-4. [`apps/launcher/src/control-service.ts`](../../apps/launcher/src/control-service.ts)：先看 `handle()`、`bindRoot()`／`bindFromSdk()`、`admit()`、`toolBefore()`、`prepareSolver()`、`stopAll()`。
+4. [`apps/launcher/src/control-service.ts`](../../apps/launcher/src/control-service.ts)：先看 `handle()`、`bindRoot()`／`bindFromSdk()`、`admit()`、`toolBefore()`、`prepareSolver()`、`stopAll()`。能力表與拒絕碼在 [`control/policy.ts`](../../apps/launcher/src/control/policy.ts)，型別在 [`control/types.ts`](../../apps/launcher/src/control/types.ts)。
 5. 需要時再讀具體工具模組（workspace／job／http／callback／artifact／package／completion／verification）與 `packages/opencode-bridge`。
 
 ## 8. 常見名詞

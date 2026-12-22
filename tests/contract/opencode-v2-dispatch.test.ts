@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { ControlService, normalizeNativeToolArgs, parseCompletionNotice } from '../../apps/launcher/src/control-service.js';
+import { ControlDenied, ControlService, PRODUCT_DISABLED_ROLES, ROLES, normalizeNativeToolArgs, parseCompletionNotice } from '../../apps/launcher/src/control-service.js';
+import * as controlServiceEntry from '../../apps/launcher/src/control-service.js';
+import * as policy from '../../apps/launcher/src/control/policy.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import {
   backgroundResult, createPluginHarness, mockControl
@@ -295,5 +297,235 @@ describe('V15 Group 13: L2-uncovered v2.5.1 runtime regressions', () => {
     expect(wakeFirst.svc.audit.filter(a => a.op === 'task.completion.ignored')).toHaveLength(0);
     await expect(wakeFirst.svc.handle('root', 'chat.message', { agent: 'coordinator', messageID: 'msg_done_late',
       parts: [{ type: 'text', synthetic: true, text: backgroundResult({ sessionID: 'child-1', state: 'completed', description: `[ctf:${wakeFirst.ref}]`, body: 'done' }) }] })).rejects.toThrow('duplicate completion');
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// Control roles and native tool policy (control/policy.ts, re-exported through the control-service facade)
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('control roles and native tool policy', () => {
+  it('preserves public entry compatibility, reference identity and role/policy tables without private leaks', () => {
+    expect(ROLES).toBe(policy.ROLES);
+    expect(PRODUCT_DISABLED_ROLES).toBe(policy.PRODUCT_DISABLED_ROLES);
+    expect(controlServiceEntry.ROLES).toBe(policy.ROLES);
+    expect(controlServiceEntry.PRODUCT_DISABLED_ROLES).toBe(policy.PRODUCT_DISABLED_ROLES);
+    expect(normalizeNativeToolArgs).toBe(policy.normalizeNativeToolArgs);
+    expect(controlServiceEntry.normalizeNativeToolArgs).toBe(policy.normalizeNativeToolArgs);
+    expect(Object.keys(controlServiceEntry)).toHaveLength(35);
+    for (const name of ['isRole', 'DISPATCH', 'NATIVE_TOOL_ROLES', 'isDispatchTool', 'SUBAGENT_WORDING', 'subagentWording'])
+      expect(Object.keys(controlServiceEntry), name).not.toContain(name);
+    // The facade re-exports exactly these policy names; every other policy export stays private to the launcher.
+    const publicPolicy = ['CHALLENGE_PHASES', 'CRITIC_SETTLED_READ_GENERIC_HINT', 'ControlDenied', 'EXPERIENCE_TOOLS', 'MANAGED_TOOLS', 'PRODUCT_DISABLED_ROLES', 'PROGRESS_TOOLS',
+      'ROLES', 'SOLVER_TOOLS', 'STOP_BLOCKERS', 'normalizeNativeToolArgs'];
+    expect(Object.keys(policy).filter(name => Object.keys(controlServiceEntry).includes(name)).sort()).toEqual(publicPolicy);
+    for (const name of Object.keys(policy).filter(name => !publicPolicy.includes(name))) expect(Object.keys(controlServiceEntry), name).not.toContain(name);
+
+    expect(ROLES).toEqual(['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic', 'static-analyst']);
+    expect(PRODUCT_DISABLED_ROLES).toEqual(['intake', 'recon', 'reference', 'strategy', 'engineer']);
+    expect(policy.isRole('coordinator')).toBe(true);
+    expect(policy.isRole('static-analyst')).toBe(true);
+    for (const value of ['unknown', '', undefined, null, 1, ['coordinator']])
+      expect(policy.isRole(value), String(value)).toBe(false);
+    expect(policy.DISPATCH).toEqual({ coordinator: ROLES.filter(role => role !== 'coordinator') });
+    expect(Object.keys(policy.DISPATCH)).toEqual(['coordinator']);
+    expect(policy.NATIVE_TOOL_ROLES.skill).toBe(policy.ROLES);
+    expect(policy.NATIVE_TOOL_ROLES.read).toBe(policy.ROLES);
+    expect(policy.NATIVE_TOOL_ROLES.subagent).toEqual(['coordinator']);
+    expect(policy.NATIVE_TOOL_ROLES.task).toEqual(['coordinator']);
+    for (const tool of ['subagent', 'task']) expect(policy.isDispatchTool(tool), tool).toBe(true);
+    for (const tool of ['read', 'skill', 'Subagent', null, undefined])
+      expect(policy.isDispatchTool(tool), String(tool)).toBe(false);
+  });
+
+  it('keeps normalizeNativeToolArgs conflicts on the single ControlDenied identity and prioritizes role aliases', () => {
+    let conflict: unknown;
+    try { normalizeNativeToolArgs('read', { path: 'a', filePath: 'b' }); } catch (error) { conflict = error; }
+    expect(conflict).toBeInstanceOf(ControlDenied);
+    expect(conflict).toMatchObject({ auditMessage: 'denied: native arguments', category: 'validation', detail: 'path and filePath disagree' });
+
+    const canonical = { nested: { items: [1, { value: 'x' }] } };
+    const alias = { nested: { items: [1, { value: 'x' }] } };
+    expect(canonical).not.toBe(alias);
+    expect(canonical).toEqual(alias);
+    expect(normalizeNativeToolArgs('read', { filePath: canonical, path: alias })).toEqual({ filePath: canonical });
+
+    let compound: unknown;
+    try {
+      normalizeNativeToolArgs('subagent', { agent: 'domain-solver', subagent_type: 'verifier', sessionID: 'a', task_id: 'b', background: false });
+    } catch (error) { compound = error; }
+    expect(compound).toBeInstanceOf(ControlDenied);
+    expect(compound).toMatchObject({ auditMessage: 'denied: native arguments', category: 'validation', detail: 'agent and subagent_type disagree' });
+  });
+
+  it('preserves non-object inputs, falsy values, unknown fields, key order and caller input', () => {
+    for (const raw of [undefined, null, false, 0, 'text', [], ['x']])
+      expect(normalizeNativeToolArgs('unknown.tool', raw)).toEqual({});
+    const unknownInput = { keep: 1 };
+    const unknownOutput = normalizeNativeToolArgs('unknown.tool', unknownInput);
+    expect(unknownOutput).toEqual({ keep: 1 });
+    expect(unknownOutput).not.toBe(unknownInput);
+
+    const input = { agent: undefined, subagent_type: undefined, sessionID: null, task_id: null, description: '', prompt: false, extra: { keep: true } };
+    const snapshot = structuredClone(input);
+    const output = normalizeNativeToolArgs('task', input);
+    expect(output).toEqual({ description: '', prompt: false, extra: { keep: true }, task_id: null });
+    expect(Object.keys(output)).toEqual(['description', 'prompt', 'extra', 'task_id']);
+    expect(input).toEqual(snapshot);
+    expect(output).not.toBe(input);
+    expect(Object.hasOwn(output, 'background')).toBe(false);
+  });
+
+  it('keeps task background default, explicit booleans, non-booleans and subagent background-only semantics', async () => {
+    const defaulted = normalizeNativeToolArgs('task', { subagent_type: 'domain-solver' });
+    expect(defaulted).toEqual({ subagent_type: 'domain-solver' });
+    expect(Object.hasOwn(defaulted, 'background')).toBe(false);
+    expect(normalizeNativeToolArgs('task', { subagent_type: 'domain-solver', background: true })).toEqual({ subagent_type: 'domain-solver', background: true });
+    expect(normalizeNativeToolArgs('task', { subagent_type: 'domain-solver', background: false })).toEqual({ subagent_type: 'domain-solver', background: false });
+    for (const value of ['false', 0, null, {}])
+      expect(normalizeNativeToolArgs('task', { subagent_type: 'domain-solver', background: value })).toEqual({ subagent_type: 'domain-solver', background: value });
+    expect(() => normalizeNativeToolArgs('subagent', { agent: 'domain-solver', background: false })).toThrow(/subagent always runs in the background/);
+    expect(() => normalizeNativeToolArgs('subagent', { agent: 'domain-solver', background: null })).toThrow(/subagent always runs in the background/);
+    expect(normalizeNativeToolArgs('subagent', { agent: 'domain-solver' })).toMatchObject({ subagent_type: 'domain-solver', background: true });
+    expect(normalizeNativeToolArgs('subagent', { agent: 'domain-solver', background: undefined })).toMatchObject({ subagent_type: 'domain-solver', background: true });
+    expect(normalizeNativeToolArgs('subagent', { agent: 'domain-solver', background: true })).toMatchObject({ subagent_type: 'domain-solver', background: true });
+
+    for (const [background, expected] of [[undefined, false], [true, true], [false, false]] as const) {
+      const f = dispatchFixture();
+      await f.c.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'X' },
+        callID: `assign-bg-${String(background)}`, messageID: 'm-assign-bg' });
+      const args = { subagent_type: 'domain-solver', description: 'work', prompt: 'go', ...(background === undefined ? {} : { background }) };
+      const reply = await f.c.handle('root', 'tool.before', { tool: 'task', callID: `task-bg-${String(background)}`, args }) as Record<string, unknown>;
+      expect(reply).toMatchObject({ allowed: true, taskBackground: expected });
+    }
+    const f = dispatchFixture();
+    const invalid = await f.c.handle('root', 'tool.before', { tool: 'task', callID: 'task-bg-invalid',
+      args: { subagent_type: 'domain-solver', background: 'false' } }).catch((error: unknown) => error);
+    expect(invalid).toBeInstanceOf(ControlDenied);
+    expect(invalid).toMatchObject({ auditMessage: 'denied: dispatch', category: 'dispatch', detail: 'background must be boolean' });
+  });
+
+  it('subagentWording preserves error identity on non-matches and rebuilds changed dispatch text with its hint', () => {
+    const plain = new Error('subagent_type task_id');
+    expect(policy.subagentWording(plain)).toBe(plain);
+    const otherCode = new ControlDenied('tool not permitted', 'subagent_type');
+    expect(policy.subagentWording(otherCode)).toBe(otherCode);
+    const noPrefix = new ControlDenied('dispatch');
+    expect(policy.subagentWording(noPrefix)).toBe(noPrefix);
+    const unchanged = new ControlDenied('dispatch', 'role not dispatchable');
+    expect(policy.subagentWording(unchanged)).toBe(unchanged);
+
+    const changed = new ControlDenied('dispatch', 'role not dispatchable', 'task must include subagent_type; resume task_id or dispatch a new task');
+    const rewritten = policy.subagentWording(changed);
+    expect(rewritten).toBeInstanceOf(ControlDenied);
+    expect(rewritten).not.toBe(changed);
+    expect(rewritten).toMatchObject({
+      auditMessage: 'denied: dispatch', category: 'dispatch',
+      detail: 'role not dispatchable. subagent must include agent; resume sessionID or dispatch a new subagent',
+      message: 'denied: dispatch: role not dispatchable. subagent must include agent; resume sessionID or dispatch a new subagent'
+    });
+    const boundaries = new ControlDenied('dispatch', 'mytask_id not task_id; task must include subagent_type');
+    expect(policy.subagentWording(boundaries)).toMatchObject({ detail: 'mytask_id not sessionID; subagent must include agent' });
+  });
+
+  it('applies v2 wording to subagent denials while keeping v1 task names and audit/detail compatibility', async () => {
+    const missing = dispatchFixture();
+    const missingError = await missing.c.handle('root', 'tool.before', { tool: 'subagent', callID: 'missing-agent',
+      args: { description: 'work', prompt: 'go' } }).catch((error: unknown) => error);
+    expect(missingError).toBeInstanceOf(ControlDenied);
+    if (!(missingError instanceof ControlDenied)) throw new Error('expected ControlDenied');
+    expect(missingError).toMatchObject({
+      message: 'denied: dispatch: role not dispatchable. subagent must include agent (also when resuming with sessionID)',
+      auditMessage: 'denied: dispatch', category: 'dispatch',
+      detail: 'role not dispatchable. subagent must include agent (also when resuming with sessionID)'
+    });
+    expect(missing.c.audit.at(-1)).toMatchObject({ allow: false, reason: 'denied: dispatch',
+      detail: { tool: 'subagent', callID: 'missing-agent', error: missingError.detail, denialCategory: 'dispatch' } });
+
+    const unknown = dispatchFixture();
+    const unknownError = await unknown.c.handle('root', 'tool.before', { tool: 'subagent', callID: 'unknown-agent',
+      args: { agent: 'nobody', description: 'work', prompt: 'go' } }).catch((error: unknown) => error);
+    expect(unknownError).toBeInstanceOf(ControlDenied);
+    if (!(unknownError instanceof ControlDenied)) throw new Error('expected ControlDenied');
+    expect(unknownError.auditMessage).toBe('denied: dispatch');
+    expect(unknownError.category).toBe('dispatch');
+    expect(unknownError.message).toContain('denied: dispatch: role not dispatchable. agent must be one of:');
+    expect(unknownError.message).not.toContain('subagent_type');
+    expect(unknownError.detail).toBe(unknownError.message.slice('denied: dispatch: '.length));
+    expect(unknown.c.audit.at(-1)).toMatchObject({ allow: false, reason: 'denied: dispatch',
+      detail: { tool: 'subagent', callID: 'unknown-agent', error: unknownError.detail, denialCategory: 'dispatch' } });
+
+    const v1Missing = dispatchFixture();
+    const v1MissingError = await v1Missing.c.handle('root', 'tool.before', { tool: 'task', callID: 'v1-missing',
+      args: { description: 'work', prompt: 'go' } }).catch((error: unknown) => error);
+    expect(v1MissingError).toMatchObject({
+      message: 'denied: dispatch: role not dispatchable. task must include subagent_type (also when resuming with task_id)',
+      auditMessage: 'denied: dispatch', category: 'dispatch', detail: 'role not dispatchable'
+    });
+    expect(v1Missing.c.audit.at(-1)).toMatchObject({ allow: false, reason: 'denied: dispatch',
+      detail: { tool: 'task', callID: 'v1-missing', error: 'role not dispatchable', denialCategory: 'dispatch' } });
+
+    const v1Unknown = dispatchFixture();
+    const v1UnknownError = await v1Unknown.c.handle('root', 'tool.before', { tool: 'task', callID: 'v1-unknown',
+      args: { agent: 'nobody' } }).catch((error: unknown) => error);
+    expect(v1UnknownError).toMatchObject({ auditMessage: 'denied: dispatch', category: 'dispatch', detail: 'role not dispatchable' });
+    expect((v1UnknownError as Error).message).toContain('subagent_type must be one of:');
+    expect(v1Unknown.c.audit.at(-1)).toMatchObject({ allow: false, reason: 'denied: dispatch',
+      detail: { tool: 'task', callID: 'v1-unknown', error: 'role not dispatchable', denialCategory: 'dispatch' } });
+
+    const v2Resume = dispatchFixture();
+    const v2Dispatched = await assignAndDispatch(v2Resume, { callID: 'v2-seed-dispatch' });
+    v2Resume.identities.child = { parentID: 'root', agent: 'domain-solver', title: v2Dispatched.approval.taskDescription };
+    v2Resume.parentMessages.root = [{ info: { id: 'm', sessionID: 'root', role: 'user' }, parts: [{ type: 'tool', tool: 'subagent', callID: v2Dispatched.callID,
+      state: { status: 'running', input: { description: v2Dispatched.approval.taskDescription } } }] }];
+    await v2Resume.c.handle('child', 'chat.message', { agent: 'domain-solver', messageID: 'u-child' });
+    const v2ResumeError = await v2Resume.c.handle('root', 'tool.before', { tool: 'subagent', callID: 'v2-resume-mismatch',
+      args: { agent: 'verifier', sessionID: 'child', description: 'again', prompt: 'again' } }).catch((error: unknown) => error);
+    expect(v2ResumeError).toBeInstanceOf(ControlDenied);
+    if (!(v2ResumeError instanceof ControlDenied)) throw new Error('expected ControlDenied');
+    expect(v2ResumeError).toMatchObject({
+      message: 'denied: dispatch: sessionID was created as domain-solver; resume it with agent domain-solver or dispatch a new subagent',
+      auditMessage: 'denied: dispatch', category: 'dispatch',
+      detail: 'sessionID was created as domain-solver; resume it with agent domain-solver or dispatch a new subagent'
+    });
+    expect(v2Resume.c.audit.at(-1)).toMatchObject({ allow: false, reason: 'denied: dispatch',
+      detail: { tool: 'subagent', callID: 'v2-resume-mismatch', error: v2ResumeError.detail, denialCategory: 'dispatch' } });
+
+    const v1Resume = dispatchFixture();
+    const v1Dispatched = await assignAndDispatch(v1Resume, { callID: 'v1-seed-dispatch' });
+    v1Resume.identities.child = { parentID: 'root', agent: 'domain-solver', title: v1Dispatched.approval.taskDescription };
+    v1Resume.parentMessages.root = [{ info: { id: 'm', sessionID: 'root', role: 'user' }, parts: [{ type: 'tool', tool: 'subagent', callID: v1Dispatched.callID,
+      state: { status: 'running', input: { description: v1Dispatched.approval.taskDescription } } }] }];
+    await v1Resume.c.handle('child', 'chat.message', { agent: 'domain-solver', messageID: 'u-child-v1' });
+    const v1ResumeError = await v1Resume.c.handle('root', 'tool.before', { tool: 'task', callID: 'v1-resume-mismatch',
+      args: { subagent_type: 'verifier', task_id: 'child', background: true } }).catch((error: unknown) => error);
+    expect(v1ResumeError).toBeInstanceOf(ControlDenied);
+    if (!(v1ResumeError instanceof ControlDenied)) throw new Error('expected ControlDenied');
+    expect(v1ResumeError).toMatchObject({
+      message: 'denied: dispatch: task_id was created as domain-solver; resume it with subagent_type domain-solver or dispatch a new task',
+      auditMessage: 'denied: dispatch', category: 'dispatch',
+      detail: 'task_id was created as domain-solver; resume it with subagent_type domain-solver or dispatch a new task'
+    });
+    expect(v1Resume.c.audit.at(-1)).toMatchObject({ allow: false, reason: 'denied: dispatch',
+      detail: { tool: 'task', callID: 'v1-resume-mismatch', error: v1ResumeError.detail, denialCategory: 'dispatch' } });
+  });
+
+  it('refuses non-coordinator dispatch before argument normalization and uses own capability keys only', async () => {
+    const f = dispatchFixture();
+    const dispatched = await assignAndDispatch(f, { callID: 'noncoord-seed' });
+    f.identities.child = { parentID: 'root', agent: 'domain-solver', title: dispatched.approval.taskDescription };
+    f.parentMessages.root = [{ info: { id: 'm', sessionID: 'root', role: 'user' }, parts: [{ type: 'tool', tool: 'subagent', callID: dispatched.callID,
+      state: { status: 'running', input: { description: dispatched.approval.taskDescription } } }] }];
+    await f.c.handle('child', 'chat.message', { agent: 'domain-solver', messageID: 'u-child' });
+    for (const tool of ['subagent', 'task'] as const) {
+      const error = await f.c.handle('child', 'tool.before', { tool, callID: `noncoord-${tool}`,
+        args: { agent: 'domain-solver', subagent_type: 'verifier', sessionID: 'a', task_id: 'b', background: false } }).catch((thrown: unknown) => thrown);
+      expect(error).toBeInstanceOf(ControlDenied);
+      if (!(error instanceof ControlDenied)) throw new Error('expected ControlDenied');
+      expect(error).toMatchObject({ auditMessage: 'denied: tool not permitted', category: 'policy', detail: tool });
+    }
+    const inherited = await f.c.handle('root', 'tool.before', { tool: 'toString', callID: 'own-key-check', args: {} }).catch((thrown: unknown) => thrown);
+    expect(inherited).toBeInstanceOf(ControlDenied);
+    expect(inherited).toMatchObject({ auditMessage: 'denied: tool not permitted', category: 'policy', detail: 'toString' });
   });
 });

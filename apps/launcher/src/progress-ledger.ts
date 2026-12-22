@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { appendFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import type { AuditRecord } from './control-service.js';
+import type { AuditRecord } from './control/types.js';
 import { isWorkbookRefutation, parseStoredWorkbookInvalidates } from './experience-store.js';
 import { CRITIC_INVALIDATED_BY_MAX } from './workbook.js';
 import { ROUND_MODES, isRunEndReason } from './run-lifecycle.js';
