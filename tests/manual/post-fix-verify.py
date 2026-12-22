@@ -197,7 +197,7 @@ DENIAL_REASON_KEYS: dict[str, str] = {
 
 
 # Closed closure-trigger whitelist (progress-ledger.ts writes facts.trigger). Anything else is `other`.
-ALLOWED_CLOSURE_REASONS = frozenset({"turn_model_calls", "turn_wall_clock", "stagnation", "time_reserve"})
+ALLOWED_CLOSURE_REASONS = frozenset({"turn_model_calls", "turn_wall_clock", "stagnation", "time_reserve", "context_pressure"})
 # Closed dispatch-role set for registered dispatch totals (first dispatches and re-dispatches together).
 DISPATCH_ROLES = ("domain-solver", "recovery-critic", "engineer", "verifier")
 

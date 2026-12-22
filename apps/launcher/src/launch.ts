@@ -109,7 +109,7 @@ export function hardeningBudget(budget: ReleaseProfile['budget']): HardeningBudg
   return out;
 }
 const HARDENING_BUDGET_KEYS = ['verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'enforceStopGate', 'stopGateMinCriticMs', 'stopGateMaxContinuations',
-  'roleMaxOutputTokens', 'maxRootContinuations', 'contextPressureWarnRatio', 'contextPressureMinMaxTokens'] as const satisfies ReadonlyArray<keyof HardeningBudget>;
+  'roleMaxOutputTokens', 'maxRootContinuations', 'contextPressureWarnRatio', 'contextPressureMinMaxTokens', 'contextClosureMinOutputTokens'] as const satisfies ReadonlyArray<keyof HardeningBudget>;
 
 /**
  * V19 Batch 4a: declared model context limits keyed `${providerID}/${modelID}` from the effective config.
@@ -150,14 +150,29 @@ export const MODEL_OUTPUT_LIMIT_LOW = 8192;
 export function outputLimitWarnings(input: { config: unknown; defaultModel?: unknown; agentModels: Readonly<Record<string, string>>; roles: readonly string[];
   roleMaxOutputTokens?: Readonly<Partial<Record<string, number>>> }): string[] {
   for (const role of input.roles) {
-    const model = input.agentModels[role] ?? input.defaultModel;
-    let declared: ReturnType<typeof lookupDeclaredModel>;
-    try { declared = model === undefined ? undefined : lookupDeclaredModel(input.config, model); } catch { declared = undefined; }
-    const limit = isPlainObject(declared?.model.limit) ? (declared!.model.limit as Record<string, unknown>).output : undefined;
-    const caps = [typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 ? limit : undefined, input.roleMaxOutputTokens?.[role]].filter((v): v is number => v !== undefined);
+    const limit = declaredOutputLimit(input.config, input.agentModels[role] ?? input.defaultModel);
+    const caps = [limit, input.roleMaxOutputTokens?.[role]].filter((v): v is number => v !== undefined);
     if (caps.length && Math.min(...caps) <= MODEL_OUTPUT_LIMIT_LOW) return ['model_output_limit_low'];
   }
   return [];
+}
+/** Declared `limit.output` of a role's merged model; undefined when the model, the limit or its legality is unknown (never guessed). */
+function declaredOutputLimit(config: unknown, model: unknown): number | undefined {
+  let declared: ReturnType<typeof lookupDeclaredModel>;
+  try { declared = model === undefined ? undefined : lookupDeclaredModel(config, model); } catch { declared = undefined; }
+  const limit = isPlainObject(declared?.model.limit) ? (declared!.model.limit as Record<string, unknown>).output : undefined;
+  return typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 ? limit : undefined;
+}
+/**
+ * V20 §4.4: refuses the launch when an active role's declared model output limit is at or below `contextClosureMinOutputTokens`: every request
+ * of that role would already count as saturated, so the gate could never tell pressure from configuration. Unknown limits pass. Runs before any engine starts.
+ */
+export function assertOutputLimitAboveClosureFloor(input: { config: unknown; defaultModel?: unknown; agentModels: Readonly<Record<string, string>>; roles: readonly string[]; minOutputTokens?: number }): void {
+  if (input.minOutputTokens === undefined) return;
+  for (const role of input.roles) {
+    const limit = declaredOutputLimit(input.config, input.agentModels[role] ?? input.defaultModel);
+    if (limit !== undefined && limit <= input.minOutputTokens) throw new Blocked(`budget.contextClosureMinOutputTokens (${input.minOutputTokens}) must be below the declared output limit of ${role} (${limit})`);
+  }
 }
 
 /** V3 §2.1.2 #4: the single stopReason -> run status mapping. */
@@ -559,6 +574,8 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   assertV2ConfigStrict(config);
   const effectiveAllowedModels = built.effectiveAllowedModels;
   const runModel = loaded.v2.model;
+  assertOutputLimitAboveClosureFloor({ config, defaultModel: runModel, agentModels: merged.models, minOutputTokens: profile.budget.contextClosureMinOutputTokens,
+    roles: ROLES.filter(role => productAgents.has(role) && !extractDisabledRoles(baseConfig.agents).includes(role) && (role !== 'static-analyst' || profile.budget.allowParallelStaticAnalysis === true)) });
   const timeline: Array<{ t: number; event: string; detail?: unknown }> = [];
   const t0 = Date.now();
   const mark = (event: string, detail?: unknown) => timeline.push({ t: Date.now() - t0, event, ...(detail === undefined ? {} : { detail }) });
@@ -836,9 +853,10 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
       if (!info) throw new Error('session info unavailable');
     } catch (cause) { errors.push(String(cause)); fail('session_info_error', `${id}: ${String(cause)}`); }
     try {
-      messages = (await client.session.messages({ sessionID: id }, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) })).data as Message[] | undefined;
+      const exportedMessages = await client.session.messages({ sessionID: id }, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) });
+      messages = exportedMessages.data as Message[] | undefined;
       if (!messages) throw new Error('messages unavailable');
-      if (control.bindings.has(id)) { control.observeUsage(id, messages); control.observeModelMessages(id, messages as unknown as Array<{ info: Record<string, unknown> }>); }
+      if (control.bindings.has(id)) { control.observeUsage(id, messages, exportedMessages.compactions ?? []); control.observeModelMessages(id, messages as unknown as Array<{ info: Record<string, unknown> }>); }
       await save(join(real.evidence, `messages-${id}.json`), messages);
       if (id === rootId) {
         const exported = classifyRootResult(messages);

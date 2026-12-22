@@ -484,3 +484,24 @@ describe('MVP-2 #2 runtime agent model overrides', () => {
     });
   });
 });
+
+describe('V20 §4.1: product auto-compaction config', () => {
+  const expected = { auto: true, background: false, buffer: '25%', keep: { tokens: 15_000 } };
+
+  it('ships the engine compaction block and nothing in the launch path overrides it', async () => {
+    const product = readProductConfig() as unknown as { compaction?: unknown };
+    expect(product.compaction).toEqual(expected);
+    const { toV2ServerConfig, applyModelReliabilityToConfig, translateExternalConfig } = await import('../../packages/opencode-bridge/src/v2-config.js');
+    const translated = translateExternalConfig({ model: 'p/m', provider: { p: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:K}', baseURL: 'http://127.0.0.1:1' }, models: { m: { limit: { context: 1000, output: 100 } } } } } } as never);
+    const built = toV2ServerConfig({ external: translated.v2, base: { compaction: product.compaction, update: 'disable' } });
+    expect(built.config.compaction).toEqual(expected);
+    const reliable = applyModelReliabilityToConfig(built.config, { modelRequestTimeoutMs: 5000 });
+    expect(reliable.compaction).toEqual(expected);
+    expect(() => assertV2ConfigStrict(reliable)).not.toThrow();
+  });
+
+  it('keeps the episode-learning engine on manual compaction', () => {
+    const source = readFileSync(new URL('../../apps/launcher/src/episode-learning.ts', import.meta.url), 'utf8');
+    expect(source).toContain('compaction:{auto:false}');
+  });
+});

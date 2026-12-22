@@ -211,7 +211,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
     'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification',
     'minDispatchRemainingMs', 'allowAsyncJobs', 'allowParallelStaticAnalysis', 'staticAnalystMaxModelCalls', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary',
     'verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'enforceStopGate', 'stopGateMinCriticMs', 'stopGateMaxContinuations', 'roleMaxOutputTokens', 'maxRootContinuations',
-    'contextPressureWarnRatio', 'contextPressureMinMaxTokens']);
+    'contextPressureWarnRatio', 'contextPressureMinMaxTokens', 'contextClosureMinOutputTokens']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
   }
@@ -294,6 +294,11 @@ export interface HardeningBudget {
   contextPressureWarnRatio?: number;
   /** V19 Batch 4a: opt-in engine maxTokens floor (256..16384) paired with repeated length (>=2) in one execution; absent disables low-cap warnings. */
   contextPressureMinMaxTokens?: number;
+  /**
+   * V20 §4.4: opt-in engine `maxTokens` floor (1024..16384). A domain-solver primary request whose engine limit is at or below it enters closure
+   * (`context_pressure`), resuming such a session by task_id is refused, and a declared model output limit at or below it blocks the launch. Absent keeps all behaviour.
+   */
+  contextClosureMinOutputTokens?: number;
 }
 export const STOP_GATE_MIN_CRITIC_MS = { min: 30_000, max: 600_000, default: 120_000 } as const;
 export const STOP_GATE_MAX_CONTINUATIONS = { min: 0, max: 2, default: 1 } as const;
@@ -303,6 +308,8 @@ export const MAX_ROOT_CONTINUATIONS_LIMIT = 5;
 export const CONTEXT_PRESSURE_WARN_RATIO = { exclusiveMin: 0.5, max: 0.99 } as const;
 /** V19 Batch 4a: allowed range of `budget.contextPressureMinMaxTokens`; absent disables low-output-cap warnings. */
 export const CONTEXT_PRESSURE_MIN_MAX_TOKENS = { min: 256, max: 16_384 } as const;
+/** V20 §4.4: allowed range of `budget.contextClosureMinOutputTokens`; absent disables the admission-time context gate. */
+export const CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS = { min: 1_024, max: 16_384 } as const;
 /** V18 checks of the optional hardening budget, shared by the loader and the control service; returns the offending field. */
 export function hardeningBudgetError(budget: Record<string, unknown>): string | undefined {
   const int = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
@@ -320,6 +327,8 @@ export function hardeningBudgetError(budget: Record<string, unknown>): string | 
     && ratio > CONTEXT_PRESSURE_WARN_RATIO.exclusiveMin && ratio <= CONTEXT_PRESSURE_WARN_RATIO.max)) return 'budget.contextPressureWarnRatio';
   if (budget.contextPressureMinMaxTokens !== undefined
     && !int(budget.contextPressureMinMaxTokens, CONTEXT_PRESSURE_MIN_MAX_TOKENS.min, CONTEXT_PRESSURE_MIN_MAX_TOKENS.max)) return 'budget.contextPressureMinMaxTokens';
+  if (budget.contextClosureMinOutputTokens !== undefined
+    && !int(budget.contextClosureMinOutputTokens, CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS.min, CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS.max)) return 'budget.contextClosureMinOutputTokens';
   const caps = budget.roleMaxOutputTokens;
   if (caps !== undefined) {
     if (!caps || typeof caps !== 'object' || Array.isArray(caps)) return 'budget.roleMaxOutputTokens';

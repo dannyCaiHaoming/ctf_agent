@@ -11,7 +11,7 @@ mode: primary
 - `intake.parallel_static_analysis.enabled=true` 時，首輪宣告後同時分派 `static-analyst` 與 Solver，靜態結論只是線索由 Solver 查證；未啟用或被拒不重試。
 - `subagent` 一律背景，完成會通知不輪詢；停止用 `ctf_task_stop`，unknown 不改寫為成功。
 - 子會話 `child_model_*` 中止時先查已落盤 version，有則提交或送驗，否則同題最多重派一次。Critic 中止或 `critic_notes_written=0` 未完成複核，新建會話重派一次。
-- 局部修錯或 `emptyChildResult`／`childLengthTruncations` 時以原 sessionID 短續接；採納 redirect 後新建 Solver 會話。
+- 局部修錯或 `emptyChildResult`／`childLengthTruncations` 短續接，但 `context_pressure`、續接被拒、採納 redirect 時新建會話優先。
 - 每輪寫待答 questions id、允許操作、剩餘資源與交回條件。
 - Solver 因 closure、`stagnation`、`turn_model_calls`、`turn_wall_clock` 交回且無候選，未在 `time_reserve` 時先派 0-job Critic；`time_reserve` 時優先打包送驗或收束。
 - 依證據在 `subagent` 點名 `skill/ref.md`；`*_knowledge_candidates`、`recommended_skill_refs` 與 `undelivered_skill_refs` 是證據，未送達者優先。

@@ -924,3 +924,77 @@ describe('V19 Batch 4a extractModelContextLimits and constructor normalization',
     expect([...((make(Object.create({ inherited: 10 })) as any).modelContextLimits as Map<string, number>).entries()]).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// V20 §4.4: contextClosureMinOutputTokens (opt-in engine maxTokens floor): schema, loader, constructor, launch forwarding and the launch block.
+
+describe('V20 contextClosureMinOutputTokens: schema, loader and ControlService agree; launch forwards and blocks', () => {
+  const budgetSchema = () => readJson('config/release-profile.schema.json').properties.budget;
+  const base = readJson('config/release-profile.eval-smoke.example.json');
+  const v20Profile = (budget: Record<string, unknown>) =>
+    syntheticProfile({ profileId: 'synthetic-v20', base: { wallClockMs: 700_000, maxSteps: 5, maxToolJobs: 2, maxObservableTokens: 10_000 }, budget });
+
+  it('declares the optional integer 1024..16384 without pairing rules', () => {
+    const budget = budgetSchema();
+    expect(budget.properties.contextClosureMinOutputTokens).toMatchObject({ type: 'integer', minimum: 1024, maximum: 16384 });
+    expect(budget.required).not.toContain('contextClosureMinOutputTokens');
+    expect(budget.dependentRequired).not.toHaveProperty('contextClosureMinOutputTokens');
+  });
+
+  it('validates the boundaries identically in schema, loader and constructor', async () => {
+    for (const ok of [1024, 4096, 16_384]) {
+      const p = structuredClone(base); p.budget.contextClosureMinOutputTokens = ok;
+      expect(validate(schema, p), String(ok)).toEqual([]);
+      expect((await load({ contextClosureMinOutputTokens: ok })).budget.contextClosureMinOutputTokens).toBe(ok);
+      expect(() => construct({ contextClosureMinOutputTokens: ok })).not.toThrow();
+    }
+    for (const bad of [1023, 16_385, 0, -4096, 4096.5, '4096', true, null, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const p = structuredClone(base); p.budget.contextClosureMinOutputTokens = bad;
+      expect(validate(schema, p).length, String(bad)).toBeGreaterThan(0);
+      expect(hardeningBudgetError({ ...base.budget, contextClosureMinOutputTokens: bad }), String(bad)).toBe('budget.contextClosureMinOutputTokens');
+      expect(() => construct({ contextClosureMinOutputTokens: bad }), String(bad)).toThrow('invalid budget.contextClosureMinOutputTokens');
+      await expect(load({ contextClosureMinOutputTokens: bad }), String(bad)).rejects.toThrow('invalid budget.contextClosureMinOutputTokens');
+    }
+  });
+
+  it('launch forwards only a configured value', async () => {
+    const seen = answeringEngine();
+    const p = v20Profile({ contextClosureMinOutputTokens: 4096 });
+    mkdirSync(join(p.dir, 'runs'));
+    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    expect((seen() as any).options.budget.contextClosureMinOutputTokens).toBe(4096);
+    const seenNone = answeringEngine();
+    const none = v20Profile({});
+    mkdirSync(join(none.dir, 'runs'));
+    await launch({ profile: none.file, runsRoot: join(none.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    expect((seenNone() as any).options.budget.contextClosureMinOutputTokens).toBeUndefined();
+  });
+
+  it('launch refuses with Blocked before any engine starts when a declared output limit is at or below the floor', async () => {
+    const profileWithLimit = (output: number, floor: number | undefined) => {
+      const p = v20Profile(floor === undefined ? {} : { contextClosureMinOutputTokens: floor });
+      writeFileSync(join(p.dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible',
+        options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: { limit: { context: 200_000, output } } } } } }));
+      mkdirSync(join(p.dir, 'runs'));
+      return p;
+    };
+    const blocked = profileWithLimit(4096, 4096);
+    answeringEngine();
+    await expect(launch({ profile: blocked.file, runsRoot: join(blocked.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 }))
+      .rejects.toThrow(/contextClosureMinOutputTokens \(4096\) must be below the declared output limit of coordinator \(4096\)/);
+    expect(fakeBridge.start).not.toHaveBeenCalled();
+    // One above the floor, or no floor at all, launches as before.
+    const above = profileWithLimit(4097, 4096);
+    await launch({ profile: above.file, runsRoot: join(above.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    expect(fakeBridge.start).toHaveBeenCalledTimes(1);
+    const noFloor = profileWithLimit(512, undefined);
+    await launch({ profile: noFloor.file, runsRoot: join(noFloor.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    expect(fakeBridge.start).toHaveBeenCalledTimes(2);
+  });
+
+  it('no shipped profile and no frozen expectation carries the field', () => {
+    const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
+    for (const name of shipped) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, name).not.toHaveProperty('contextClosureMinOutputTokens');
+    expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty('contextClosureMinOutputTokens');
+  });
+});

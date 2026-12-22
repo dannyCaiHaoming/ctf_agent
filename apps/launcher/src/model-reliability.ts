@@ -168,6 +168,27 @@ function resolveRequestMaxTokens(input: RequestMaxTokensInput): RequestMaxTokens
 }
 
 /**
+ * V20 §4.4: the engine's own `maxTokens` of one request is at or below `minOutputTokens`. Only a complete, reported engine value counts
+ * (same truth table as `resolveRequestMaxTokens`); an absent, invalid or unobserved value is never read as saturated, and no token is estimated.
+ */
+export function requestSaturated(input: Pick<RequestMaxTokensInput, 'requestMaxTokensObserved' | 'engineMaxTokens' | 'engineMaxTokensInvalid'>, minOutputTokens: number): boolean {
+  const flag = input.engineMaxTokensInvalid;
+  if (input.requestMaxTokensObserved !== true || (flag !== undefined && typeof flag !== 'boolean') || flag === true) return false;
+  return safePositiveInt(input.engineMaxTokens) && input.engineMaxTokens <= minOutputTokens;
+}
+/**
+ * V20 §4.4: the session's last primary call was saturated and no compaction succeeded after it, so its history cannot shrink on its own.
+ * Records are one session's, in admission order. A compaction call counts as successful only once settled `completed`.
+ */
+export function continuationSaturated(records: readonly ModelCallRecord[], minOutputTokens: number): boolean {
+  let last: ModelCallRecord | undefined;
+  for (const r of records) if (r.requestKind === 'primary' && (!last || r.admitNo > last.admitNo)) last = r;
+  const limits = last?.requestMaxTokens;
+  if (!last || limits?.availability !== 'reported' || !safePositiveInt(limits.engineMaxTokens) || limits.engineMaxTokens > minOutputTokens) return false;
+  return !records.some(r => r.requestKind === 'compaction' && r.outcome === 'completed' && r.admitNo > last.admitNo);
+}
+
+/**
  * Monotonic merge of a later prompt-usage reading into a call record. A reading whose input differs from the bound observed input
  * is another stream state and is ignored; a reported value only ever gains a missing `cacheWrite`, and only from a reading with the
  * same input and cache.read, so counters of two different readings are never spliced together.
@@ -216,12 +237,14 @@ export interface ContextPressureEvaluation {
  * the low-output-cap branch needs a reported engine value <= minMaxTokens and >= 2 length finishes in the same
  * execution, and requires the length finish itself to be engine-constrained so host caps are never mistaken for
  * context pressure. All single-call values in the result come from one anchor admission; fields are never spliced
- * across calls. Compaction calls are excluded. Returns undefined when unconfigured or nothing triggers.
+ * across calls. Compaction calls are excluded, and so is everything up to the last succeeded compaction (V20). Returns undefined when unconfigured or nothing triggers.
  */
 export function evaluateContextPressure(records: readonly ModelCallRecord[], modelContextLimits: ReadonlyMap<string, number>, thresholds: ContextPressureThresholds): ContextPressureEvaluation | undefined {
   const { warnRatio, minMaxTokens } = thresholds;
   if (warnRatio === undefined && minMaxTokens === undefined) return undefined;
-  const turns = records.filter(r => r.requestKind !== 'compaction');
+  // V20 §4.3: a succeeded compaction shrank the history, so only the calls after the last one say anything about the current pressure.
+  const lastCompacted = records.findLastIndex(r => r.requestKind === 'compaction' && r.outcome === 'completed');
+  const turns = records.slice(lastCompacted + 1).filter(r => r.requestKind !== 'compaction');
   if (turns.length === 0) return undefined;
   const facts = turns.map(r => {
     const promptTokens = r.promptUsage?.availability === 'reported' && safeNonNegInt(r.promptUsage.promptTokens) ? r.promptUsage.promptTokens : null;
@@ -381,7 +404,10 @@ export type ModelEvent =
   | { kind: 'message'; messageID: string; parentID?: string; created?: number; completed?: number; finish?: string; errorName?: string; statusCode?: number;
       isRetryable?: boolean; hint?: string; timeoutHint?: boolean; tokens?: { input: number; output: number; reasoning: number; cache?: CacheTokens } }
   | { kind: 'retry_part'; messageID?: string; attempt?: number; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean }
-  | { kind: 'stream_activity'; messageID?: string; partType?: string };
+  | { kind: 'stream_activity'; messageID?: string; partType?: string }
+  /** V20 §4.3: terminal fact of the engine's compaction (no summary text, no message id); it only ever concerns the session's latest compaction call. */
+  | { kind: 'compaction'; status: 'ended' | 'failed'; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean;
+      tokens?: { input: number; output: number; reasoning: number; cache?: CacheTokens } };
 
 /** Sanitizes an untrusted plugin payload into a ModelEvent; anything unknown is dropped. */
 export function parseModelEvent(raw: unknown): ModelEvent | undefined {
@@ -415,6 +441,11 @@ export function parseModelEvent(raw: unknown): ModelEvent | undefined {
       ...(safeAttempt(b.attempt) !== null ? { attempt: safeAttempt(b.attempt)! } : {}), ...common };
     case 'stream_activity': return { kind: 'stream_activity', ...(safeId(b.messageID) ? { messageID: safeId(b.messageID)! } : {}),
       ...(typeof b.partType === 'string' && /^[a-z][a-z_-]{0,31}$/.test(b.partType) ? { partType: b.partType } : {}) };
+    case 'compaction': {
+      if (b.status !== 'ended' && b.status !== 'failed') return undefined;
+      const t = b.tokens && typeof b.tokens === 'object' ? b.tokens as UsageInfo['tokens'] : undefined;
+      return { kind: 'compaction', status: b.status, ...common, ...(validTokens(t) ? { tokens: messageTokens(t) } : {}) };
+    }
     default: return undefined;
   }
 }
@@ -526,7 +557,8 @@ export class ModelReliabilityTracker {
   /** The session asks for its next model call, so a still open earlier one has ended; also used when the host refuses that next call. */
   superseded(sessionID: string, now: number): void {
     const previous = this.active.get(sessionID);
-    if (previous) this.settle(previous, previous.completedSignal ? 'completed' : 'incomplete', 'none', now);
+    // V20: the engine only issues the next request after a compaction succeeded, so a compaction call still open here has completed (it has no assistant message to say so).
+    if (previous) this.settle(previous, previous.completedSignal || previous.requestKind === 'compaction' && !previous.failure && !previous.errorName ? 'completed' : 'incomplete', 'none', now);
   }
 
   /** A tool call started in this session: the model turn already produced output, so a slow tool never counts as a model timeout. */
@@ -553,6 +585,7 @@ export class ModelReliabilityTracker {
         return;
       }
       case 'message': return this.onMessage(sessionID, event, now);
+      case 'compaction': return this.onCompaction(sessionID, event, now);
       case 'status': {
         const record = this.active.get(sessionID);
         if (!record) return;
@@ -789,6 +822,27 @@ export class ModelReliabilityTracker {
       record.completedSignal = true;
       this.settle(record, 'completed', 'none', now);
     }
+  }
+
+  /**
+   * V20 §4.3: terminal compaction event. It is bound by kind, never by message id: only the session's latest `requestKind=compaction` record
+   * (settled or not) is touched, so a late `ended` after the next primary started still fills the compaction call's usage and can never
+   * settle or alter a primary record. A settled outcome stays; an open call becomes `completed` or follows the normal error path.
+   */
+  private onCompaction(sessionID: string, event: Extract<ModelEvent, { kind: 'compaction' }>, now: number): void {
+    const record = this.records.findLast(r => r.sessionID === sessionID && r.requestKind === 'compaction');
+    if (!record) return;
+    const failed = event.status === 'failed';
+    const usage = { tokens: event.tokens, time: { completed: now }, error: failed ? event.errorName ?? 'UnknownError' : undefined };
+    if (record.observedUsage.availability !== 'reported' && isValidReportedUsage(usage)) {
+      record.observedUsage = { availability: 'reported', input: event.tokens!.input, output: event.tokens!.output, reasoning: event.tokens!.reasoning };
+    }
+    record.promptUsage = mergePromptUsage(record.promptUsage, extractPromptUsage(usage),
+      record.observedUsage.availability === 'reported' ? record.observedUsage.input : null);
+    if (record.settled) return;
+    if (failed) { this.onError(record, event.errorName, event.statusCode, event.hint, now, event.timeoutHint); return; }
+    record.completedSignal = true;
+    this.settle(record, 'completed', 'none', now);
   }
 
   private onRetry(record: Internal, attempt: number | undefined, errorName: string | undefined, statusCode: number | undefined, hint: string | undefined, now: number, timeoutHint?: boolean): void {

@@ -180,6 +180,7 @@ Run 目錄大致長這樣：
   2. 背景完成通知必須與 canonical `synthetic` 記錄一對一相同，形狀像通知的一般使用者文字永遠不會被接受；
   3. retry 若身份與參數一致，沿用前一次 admission 的 `maxOutputTokens`，不重複申請預算；
   4. 否則呼叫宿主 `model.call` 取得 `{admitNo, maxOutputTokens}`，插件再把 `ev.options.maxTokens` 收斂到宿主上限。
+- `compaction` → 引擎在工具循環中自動壓縮時觸發：與 `context` 共用通知與錨定處理，附上 host 投影與保留準則，再以 `requestKind: compaction` 申請准入。壓縮後，`context` 會在 checkpoint 訊息後附上最近一次派單原文與完整投影，同一次壓縮逐字重用。設計見 [V20](../superpowers/specs/2026-12-22-design-v20-context-compaction.md)。
 - `tool.execute` 前後的 `tool.before` / `tool.after`、`task.event` 與 `process.event` 讓宿主知道工具生命週期、同步／背景派單與子會話狀態。
 
 ## 5. ControlService.handle：所有 hook 的單一入口
@@ -213,7 +214,8 @@ Run 目錄大致長這樣：
 - 檢查 provider/model 是否在本次 run 的有效白名單；
 - 檢查全域 `maxModelCalls` 與已觀察 `maxObservableTokens`（至少留 1 個輸出 token 的空間）；
 - 依角色套用額外限制：verifier 必須有對應 execution、recon 的模型呼叫配額／closure、domain-solver 的 closure 與 timed triggers、static-analyst 的呼叫上限等；
-- 通過後遞增 `admitted`，回傳 `{admitNo, maxOutputTokens, role}`；`roleMaxOutputTokens` 只會收緊、不會放寬上限。
+- 通過後遞增 `admitted`，回傳 `{admitNo, maxOutputTokens, role}`；`roleMaxOutputTokens` 只會收緊、不會放寬上限，且不套用於壓縮呼叫；
+- 設了 `contextClosureMinOutputTokens` 時，domain-solver 的 primary 請求若引擎輸出額度不大於此值，會進入 `context_pressure` 收束；這類會話在成功壓縮前不能以原 `task_id` 續接。
 - 插件把回傳的 `maxOutputTokens` 寫入 `ev.options.maxTokens`，宿主同時在 `model.calls` 記錄 admission facts；模型實際消耗以 SDK 回報的 messages 為準，不可得時記 unavailable，不以 0 或估算代替。
 
 ### 受管工具

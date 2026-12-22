@@ -37,6 +37,7 @@ ERROR_CODES = {
 }
 # Budget tiers mirror config/release-profile.eval-*.example.json (deadline in minutes).
 JS_MAX_SAFE_INTEGER = 9007199254740991
+CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS = 4096
 DEFAULT_CONTEXT_LIMIT = 128000
 CONTEXT_LIMIT_SOURCES = ('cli_override', 'template_exact', 'fallback_default')
 RESERVED_MODEL_NAMES = frozenset({'__proto__', 'constructor', 'prototype'})
@@ -1245,6 +1246,17 @@ def self_test():
                 prov, mod = full.split('/', 1)
                 cfg = json.loads((c11 / 'configs/opencode.synthetic.json').read_text())
                 assert cfg['provider'][prov]['models'][mod]['limit']['output'] == 8000
+            # V20 §4.4: floor present only when output limit > 4096 (launch Blocks limit <= floor).
+            assert json.loads((c11 / 'configs/synthetic.profile.json').read_text())['budget']['contextClosureMinOutputTokens'] == 4096
+            for small in (4096, 2048):
+                c11s = ext2 / f'c11-small-{small}'
+                generate(c11s, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
+                         listening_ports_fn=ports_fn, output_limit=small)
+                assert 'contextClosureMinOutputTokens' not in json.loads((c11s / 'configs/synthetic.profile.json').read_text())['budget'], small
+            c11b = ext2 / 'c11-4097'
+            generate(c11b, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
+                     listening_ports_fn=ports_fn, output_limit=4097)
+            assert json.loads((c11b / 'configs/synthetic.profile.json').read_text())['budget']['contextClosureMinOutputTokens'] == 4096
             for bad in (True, False, 0, -1, 8000.0, JS_MAX_SAFE_INTEGER + 1):
                 target = ext2 / f'c11-bad-{abs(hash(repr(bad)))}'
                 try:
@@ -1453,6 +1465,10 @@ def generate(
         profile['budget']['maxSteps'] = max_steps
         profile['budget']['maxToolJobs'] = max_tool_jobs
         profile['budget']['maxObservableTokens'] = max_tokens
+        # V20 §4.4: opt-in pre-admission floor; only when the declared output limit leaves room above it.
+        # Launch refuses limit <= floor, so a small limit omits the field instead of blocking the batch.
+        if output_limit > CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS:
+            profile['budget']['contextClosureMinOutputTokens'] = CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS
         profile['os'] = {'platform': platform_name}
         if pin:
             profile['deployment']['callback']['bindHost'] = pin['bindHost']

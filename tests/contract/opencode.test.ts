@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OpenCodeBridge, OpenCodeBridgeRpcServer } from '../../packages/opencode-bridge/src/index.js';
 import { PolicyEngine } from '../../packages/policy/src/index.js';
 import type { ChallengeId, LeaseId, SessionId, TaskId } from '../../packages/contracts/src/index.js';
-import { createCtfAgentController } from '../../apps/opencode-plugin/src/index.js';
+import { COMPACTION_RETENTION_RULES, createCtfAgentController } from '../../apps/opencode-plugin/src/index.js';
 import { backgroundResult, createPluginHarness, decodeArgs, denied, mockControl, schemaKeys, settle, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
 
 const sessionId = 'session-1' as SessionId;
@@ -385,7 +385,8 @@ describe('Recon append-only context wiring (design §4)', () => {
       const h = plugin();
       await message(h, 'A', 'u1'); await params(h, 'A', 'u1');
       const compacting = await h.compaction({ sessionID: 'A', agent: 'recon' });
-      expect(compacting.system).toHaveLength(1); expect(compacting.system[0]!.text).toContain('"mode":"full"');
+      // V20 §4.2: the host projection first, then the fixed retention rules (design change: one more system block than before).
+      expect(compacting.system).toHaveLength(2); expect(compacting.system[0]!.text).toContain('"mode":"full"'); expect(compacting.system[1]!.text).toBe(COMPACTION_RETENTION_RULES);
       const prepared = calls.filter(c => c.operation === 'context.prepare').at(-1)!;
       expect(prepared).toMatchObject({ operation: 'context.prepare', input: { placement: 'compacting' } }); expect(prepared.input.visibleVersion).toBeUndefined();
       await h.event('session.compaction.ended', { sessionID: 'A' });

@@ -88,7 +88,7 @@ const CHILD_ISOLATION_REASONS = new Set(['child_model_request_timeout', 'child_m
 // V6.1 §1.2 model.child_isolated.wake outcomes; dynamic error text is never echoed.
 const CHILD_ISOLATION_WAKE_OUTCOMES = new Set(['sent', 'already_delivered', 'unavailable', 'failed', 'skipped']);
 // V12-2 solver.closure.cap / solver.closure.cap.wake facts; anything else is dropped. The wake shares the outcome vocabulary above.
-const SOLVER_CLOSURE_REASONS = new Set(['stagnation', 'turn_model_calls', 'turn_wall_clock', 'time_reserve']);
+const SOLVER_CLOSURE_REASONS = new Set(['stagnation', 'turn_model_calls', 'turn_wall_clock', 'time_reserve', 'context_pressure']);
 const CLOSURE_CAP_REASON = 'solver_closure_grace_exhausted';
 // V14 static_analyst.cap / static_analyst.cap.wake facts, under the same rule.
 const STATIC_ANALYST_CAP_REASON = 'static_analyst_model_calls_exhausted';
@@ -393,7 +393,7 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       return facts;
     }
     case 'solver.closure': {
-      const facts = pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs', 'modelCalls', 'closureAfterModelCalls'], redactions);
+      const facts = pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs', 'modelCalls', 'closureAfterModelCalls', 'engineMaxTokens', 'contextClosureMinOutputTokens'], redactions);
       // V18: descriptive only (the closure decision stays with the control service): the stagnation mode and the bounded family hash.
       if (detail.stagnationMode === 'family_and_outcome') facts.stagnationMode = detail.stagnationMode;
       if (typeof detail.familyFingerprint === 'string' && /^[0-9a-f]{1,32}$/.test(detail.familyFingerprint)) facts.familyFingerprint = detail.familyFingerprint;

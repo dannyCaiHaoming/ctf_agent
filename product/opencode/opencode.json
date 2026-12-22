@@ -8,7 +8,10 @@
   "websearch": false,
   "instructions": [],
   "compaction": {
-    "auto": false
+    "auto": true,
+    "background": false,
+    "buffer": "25%",
+    "keep": { "tokens": 15000 }
   },
   "tool_output": {
     "max_lines": 2000,

@@ -231,8 +231,8 @@ export function createPluginHarness(options: HarnessOptions = {}) {
         error: ev.error ?? { type: 'provider', message: 'server error', status: 503 }, attempt: ev.attempt, decision: { retry: ev.retry } });
     },
     /** `session.hook('compaction')`; returns the event (`system`, `options.maxTokens`). */
-    async compaction(ev: { sessionID: string; agent?: string; model?: ModelRefView; maxTokens?: number }) {
-      const event = { sessionID: ev.sessionID, agent: ev.agent ?? 'coordinator', model: ev.model ?? DEFAULT_MODEL, messages: [], options: ev.maxTokens !== undefined ? { maxTokens: ev.maxTokens } : {}, system: [] as Array<{ type: 'text'; text: string }> };
+    async compaction(ev: { sessionID: string; agent?: string; model?: ModelRefView; maxTokens?: number; messages?: RequestMessageView[] }) {
+      const event = { sessionID: ev.sessionID, agent: ev.agent ?? 'coordinator', model: ev.model ?? DEFAULT_MODEL, messages: ev.messages ?? [], options: ev.maxTokens !== undefined ? { maxTokens: ev.maxTokens } : {}, system: [] as Array<{ type: 'text'; text: string }> };
       await controller.onCompaction(event);
       return event;
     },

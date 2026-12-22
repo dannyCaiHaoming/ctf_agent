@@ -11,7 +11,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { createMessageID, isModelAllowedByConfig, type EffectiveAllowedModels, type V2Client } from '@ctf/opencode-bridge';
+import { createMessageID, isModelAllowedByConfig, type CallOptions, type EffectiveAllowedModels, type NormalizedCompaction, type NormalizedMessage, type V2Client } from '@ctf/opencode-bridge';
 import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
 import { createHttpTools, CookieJar, HttpRefused, DEFAULT_TIMEOUT_MS, MAX_BODY_PACING_CHUNKS, MAX_BODY_PACING_DURATION_MS, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_TIMEOUT_MS,
   type AuthorizedHttpEntry, type HttpTransportDiagnostics } from './http-tools.js';
@@ -47,7 +47,7 @@ import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactS
 import { VerificationResults,fixEvidence } from './verification-results.js';
 import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts, type PackageManifest } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
-import { ModelReliabilityTracker, effectiveModelReliability, evaluateContextPressure, isValidReportedUsage, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, resolveRequestKind, validTokens as validUsageTokens, type ContextPressureDecisionFact, type SessionStatusLike } from './model-reliability.js';
+import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, evaluateContextPressure, isValidReportedUsage, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, requestSaturated, resolveRequestKind, validTokens as validUsageTokens, type ContextPressureDecisionFact, type SessionStatusLike } from './model-reliability.js';
 import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, validateWorkspaceArgsShape, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots, type WorkspaceViewResult } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
 import { CRITIC_HISTORY_MAX, PROGRESS_NOTE_CHALLENGE_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, foldWorkbookAuditState, isPostCriticPending, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, workbookAuditKey, type CriticReview } from './progress-ledger.js';
@@ -316,7 +316,10 @@ export interface SessionUsage {
 export interface ControlClient {
   /** Adds a session to the inbox check of `session.status` (woken parents). */
   track?(sessionID: string): void;
-  session: Pick<V2Client['session'], 'promptAsync' | 'messages' | 'children' | 'abort' | 'get'>;
+  /** V20: `compactions` is optional on purpose; a client that does not report them (older doubles) is read as having none. */
+  session: Pick<V2Client['session'], 'promptAsync' | 'children' | 'abort' | 'get'> & {
+    messages(input: { sessionID: string }, opts?: CallOptions): Promise<{ data: NormalizedMessage[]; compactions?: readonly NormalizedCompaction[] }>;
+  };
 }
 
 export interface Message { info: { id?: string; sessionID?: string; role: string; tokens?: { input: number; output: number; reasoning: number }; error?: { name?: string }; time?: { completed?: number } } }
@@ -842,6 +845,8 @@ export class ControlService {
   private readonly dispatched = new Map<string, { parent: string; role: Role; background: boolean }>();
   private readonly usageMessages = new Map<string, Map<string, Message>>();
   private readonly usageGaps = new Set<string>();
+  /** V20 §4.3: engine compaction usage per session, keyed by compaction id (deduplicated, monotonic max); never mixed into `usageMessages`. */
+  private readonly usageCompactions = new Map<string, Map<string, { status: NormalizedCompaction['status']; tokens?: { input: number; output: number; reasoning: number } }>>();
 
   private readonly resources = new Map<string, Resource>();
   /** V14, by resource key: resolves once a `job.run` has stored its terminal result and settled (or failed to start). Kept apart from Resource, which is snapshotted. */
@@ -3041,8 +3046,9 @@ export class ControlService {
   }
 
   /** SDK identities only; a later aborted/empty reading cannot erase previously reported consumption. */
-  observeUsage(sessionID: string, messages: Message[]): void {
+  observeUsage(sessionID: string, messages: Message[], compactions: readonly NormalizedCompaction[] = []): void {
     if (!this.bindings.has(sessionID)) throw new Error('usage session not bound');
+    this.observeCompactionUsage(sessionID, compactions);
     const known = this.usageMessages.get(sessionID) ?? new Map<string, Message>();
     this.usageMessages.set(sessionID, known);
     const seen = new Set<string>();
@@ -3063,6 +3069,26 @@ export class ControlService {
     if ([...known.keys()].some(id => !seen.has(id))) this.usageGaps.add(sessionID);
   }
 
+  /**
+   * V20 §4.3: completed and failed compactions both spent tokens, so both count toward the session's usage and the observable budget.
+   * Same id counts once and only ever grows; a terminal state never goes back to running. A terminal compaction without legal tokens is
+   * reported as incomplete by `usageSnapshot` (never as 0); a running one is simply not finished yet and flags nothing.
+   */
+  private observeCompactionUsage(sessionID: string, compactions: readonly NormalizedCompaction[]): void {
+    if (!compactions.length) return;
+    const known = this.usageCompactions.get(sessionID) ?? new Map();
+    this.usageCompactions.set(sessionID, known);
+    for (const c of compactions) {
+      if (!c.id) continue;
+      const previous = known.get(c.id);
+      const t = c.tokens;
+      const tokens = validUsageTokens(t) ? {
+        input: Math.max(previous?.tokens?.input ?? 0, t.input), output: Math.max(previous?.tokens?.output ?? 0, t.output),
+        reasoning: Math.max(previous?.tokens?.reasoning ?? 0, t.reasoning) } : previous?.tokens;
+      known.set(c.id, { status: previous && previous.status !== 'running' && c.status === 'running' ? previous.status : c.status, ...(tokens ? { tokens } : {}) });
+    }
+  }
+
   /** A failed SDK read leaves known usage intact and makes the snapshot a lower bound. */
   markUsageIncomplete(sessionID: string): void {
     if (!this.bindings.has(sessionID)) throw new Error('usage session not bound');
@@ -3074,6 +3100,11 @@ export class ControlService {
     const total: SessionUsage = { assistantMessages: 0, availability: 'unavailable', input: 0, output: 0, reasoning: 0, incomplete: false };
     for (const id of this.bindings.keys()) {
       const usage = summarizeUsage([...(this.usageMessages.get(id)?.values() ?? [])]);
+      // V20: compaction calls add to the token sums only; `assistantMessages` stays a count of assistant messages.
+      for (const c of this.usageCompactions.get(id)?.values() ?? []) {
+        if (c.tokens) { usage.availability = 'reported'; usage.input += c.tokens.input; usage.output += c.tokens.output; usage.reasoning += c.tokens.reasoning; }
+        else if (c.status !== 'running') usage.incomplete = true;
+      }
       usage.incomplete ||= this.usageGaps.has(id);
       sessions[id] = usage;
       total.assistantMessages += usage.assistantMessages;
@@ -3098,9 +3129,10 @@ export class ControlService {
   private async refreshObserved(signal?: AbortSignal): Promise<void> {
     for (const id of this.bindings.keys()) {
       try {
-        const messages = (await this.options.client.session.messages({ sessionID: id }, { throwOnError: true, ...(signal ? { signal } : {}) })).data;
+        const read = await this.options.client.session.messages({ sessionID: id }, { throwOnError: true, ...(signal ? { signal } : {}) });
+        const messages = read.data;
         if (!messages) this.markUsageIncomplete(id);
-        else this.observeUsage(id, messages as Message[]);
+        else this.observeUsage(id, messages as Message[], read.compactions ?? []);
       } catch (error) {
         this.markUsageIncomplete(id);
         this.record(id, 'usage.read', false, 'usage unavailable', String(error));
@@ -3249,12 +3281,20 @@ export class ControlService {
     } else if (turn && binding.role === 'domain-solver' && afterCalls !== undefined && turn.modelCalls! >= afterCalls)
       // Without solverClosureAfterTurnMs admit() only judges turn_model_calls; the time reserve is observed at tool.before / context.prepare.
       this.enterSolverClosure(binding.sessionID, turn, this.solverClosure(turn), 'turn_model_calls', { trigger: 'turn_model_calls', modelCalls: turn.modelCalls, closureAfterModelCalls: afterCalls });
+    // V20 §4.4: a primary request whose engine `maxTokens` is already at or below the floor can only produce truncated output. The call itself is
+    // admitted as before (an in-flight call is never interrupted); the domain-solver enters the existing one-way closure, so its next steps are
+    // the closure hand-back. Judged last, so an earlier trigger keeps its own reason. Compaction requests carry their own limit and never count.
+    const minOutput = this.options.budget.contextClosureMinOutputTokens;
+    if (minOutput !== undefined && turn && binding.role === 'domain-solver' && resolveRequestKind(body.requestKind) === 'primary' && requestSaturated(body, minOutput))
+      this.enterSolverClosure(binding.sessionID, turn, this.solverClosure(turn), 'context_pressure', { trigger: 'context_pressure', engineMaxTokens: body.engineMaxTokens, contextClosureMinOutputTokens: minOutput });
     this.admitted++;
     const requestMessageIDs = new Set(Array.isArray(body.requestMessageIDs) ? body.requestMessageIDs.filter((id): id is string => typeof id === 'string') : []);
     for (const e of this.executions.values()) if (e.parent === binding.sessionID && e.delivery === 'queued' && requestMessageIDs.has(e.noticeMessageID!)) { e.delivery = 'consumed'; this.record(binding.sessionID, 'task.delivered', true, undefined, {ref: e.ref, messageID: e.noticeMessageID, admitNo: this.admitted}); }
     // The plugin requires two positive integers: admitNo counts from 1 and the budget check above leaves >= 1 whole token.
     // V18 WP-P5: a configured role cap only tightens this admission cap, never raises it.
-    const tokenRoom = Math.floor(maxObservableTokens - this.observed), roleCap = this.options.budget.roleMaxOutputTokens?.[binding.role];
+    // V20: a compaction summary that hits a role cap fails the compaction and the whole execution, so only the remaining budget bounds it.
+    const tokenRoom = Math.floor(maxObservableTokens - this.observed);
+    const roleCap = resolveRequestKind(body.requestKind) === 'compaction' ? undefined : this.options.budget.roleMaxOutputTokens?.[binding.role];
     const maxOutputTokens = roleCap !== undefined ? Math.min(tokenRoom, roleCap) : tokenRoom;
     this.admissionCaps.set(this.admitted, maxOutputTokens);
     return { maxOutputTokens, admitNo: this.admitted, role: binding.role };
@@ -3388,8 +3428,9 @@ export class ControlService {
 
   /** Any M5 domain-solver closure trigger is configured. */
   private solverClosureConfigured(): boolean {
-    const { solverStagnationThreshold, solverClosureReserveMs, solverClosureAfterModelCalls, solverClosureAfterTurnMs } = this.options.budget;
-    return solverStagnationThreshold !== undefined || solverClosureReserveMs !== undefined || solverClosureAfterModelCalls !== undefined || solverClosureAfterTurnMs !== undefined;
+    const { solverStagnationThreshold, solverClosureReserveMs, solverClosureAfterModelCalls, solverClosureAfterTurnMs, contextClosureMinOutputTokens } = this.options.budget;
+    return solverStagnationThreshold !== undefined || solverClosureReserveMs !== undefined || solverClosureAfterModelCalls !== undefined || solverClosureAfterTurnMs !== undefined ||
+      contextClosureMinOutputTokens !== undefined;
   }
   /** The running domain-solver execution of this session, when any M5 trigger is configured. */
   private solverExecution(sessionID: string): Execution | undefined {
@@ -4899,6 +4940,11 @@ export class ControlService {
       if (role === 'static-analyst') this.checkStaticAnalystSlot(child.challengeId, child.sessionID);
       if (role === 'domain-solver' && child.challengeId && this.solverPredatesRedirect(child))
         throw new ControlDenied('dispatch', 'domain-solver session predates latest redirect', 'dispatch a fresh domain-solver without task_id');
+      // V20 §4.4: refused before any declaration is consumed, like the redirect check above. A saturated, never-compacted session cannot shrink,
+      // so resuming it (any role) would only buy another truncated turn; the hint names the way out.
+      const minOutput = this.options.budget.contextClosureMinOutputTokens;
+      if (minOutput !== undefined && continuationSaturated(this.modelReliability.snapshot().filter(r => r.sessionID === child.sessionID), minOutput))
+        throw new ControlDenied('dispatch', 'session context saturated: engine output limit at or below contextClosureMinOutputTokens and no compaction since', 'dispatch a fresh session without task_id');
       this.checkDispatchTime(role);
       const version = decl?.version, focusIds = decl?.focusIds ? [...decl.focusIds] : undefined;
       this.deleteDeclaration(binding.sessionID, role);

@@ -319,13 +319,13 @@ export type ToolAfterEvent = { tool: string; sessionID: string; messageID: strin
   ({ status: 'completed'; result: { output?: unknown; content?: string | ReadonlyArray<ToolContent>; metadata?: JsonObject } } | { status: 'error'; error?: { message?: string } });
 export type ToolContent = { type: 'text'; text: string } | { type: 'file'; uri: string; mime: string; name?: string };
 export interface PromptEvent { sessionID: string; messageID: string; prompt: { text: string } }
-export interface RequestMessageView { role: string; content: ReadonlyArray<unknown> | string }
+export interface RequestMessageView { role: string; content: ReadonlyArray<unknown> | string; /** Engine message id; a post-compaction checkpoint carries the compaction id. */ id?: string }
 export interface ContextEvent { sessionID: string; agent: string; model: ModelRefView; messages: RequestMessageView[]; options: { maxTokens?: number } }
 export interface CompactionEvent extends ContextEvent { system: Array<{ type: 'text'; text: string }> }
 export interface RetryEvent { sessionID: string; agent: string; model: ModelRefView; error: { type?: string; message?: string; status?: number }; attempt: number; decision: { retry: boolean } }
 export interface EngineEvent { type: string; created?: number; durable?: { seq?: number }; data?: JsonObject }
 export interface ToolCallContext { sessionID: string; messageID: string; id: string; signal?: AbortSignal }
-export interface CanonicalMessage { id: string; type: string; text?: string; time?: { created?: number; completed?: number }; retry?: { attempt?: number }; outcome?: string }
+export interface CanonicalMessage { id: string; type: string; text?: string; /** `compaction` records only: running | completed | failed. */ status?: string; time?: { created?: number; completed?: number }; retry?: { attempt?: number }; outcome?: string }
 export interface ControllerDeps {
   session?: {
     context(input: { sessionID: string }): Promise<ReadonlyArray<unknown>>;
@@ -346,6 +346,28 @@ type SyntheticState = { inflight?: Promise<void>; accepted: boolean; displays?: 
 
 const PENDING_CALL_TTL_MS = 15 * 60_000;
 const ACTIVITY_MS = 200;
+/** V20 §4.2: bytes of the latest dispatch text that are re-presented after a compaction. */
+const DISPATCH_ANCHOR_MAX_BYTES = 8192;
+/**
+ * V20 §4.2: fixed retention rules appended to the compaction system prompt. The engine's own template stays the only structure: the rules
+ * say so explicitly and never contain the legacy "Additional Context" heading the engine uses to recognise an old summary format.
+ */
+export const COMPACTION_RETENTION_RULES = [
+  'Retention rules from the host for this summary. Put everything into the sections of the template you were given; do not add headings or sections.',
+  'Keep, one item per line and only as facts: routes already tried that failed, each with its reason; exact values still needed (identifiers, offsets, hashes, parameters, commands); artifact refs; workbook entry ids; jobs not yet finished (job id and purpose).',
+  'State uncertainty plainly. Do not invent results.'
+].join('\n');
+/** UTF-8 safe cut: never splits a multi-byte character, so the kept text is always valid. */
+const truncateUtf8 = (text: string, maxBytes: number): { text: string; truncated: boolean; bytes: number } => {
+  const buffer = Buffer.from(text, 'utf8');
+  if (buffer.length <= maxBytes) return { text, truncated: false, bytes: buffer.length };
+  let end = maxBytes;
+  while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end--;
+  return { text: buffer.subarray(0, end).toString('utf8'), truncated: true, bytes: buffer.length };
+};
+type DispatchText = ReturnType<typeof truncateUtf8>;
+/** Per (session, compaction id): the fixed re-anchor text, computed once (single flight) and then reused byte for byte. */
+type AnchorState = { inflight?: Promise<void>; text?: string };
 
 export function createCtfAgentController(options: CTFPluginOptions, deps: ControllerDeps = {}) {
   const url = new URL(options.controlUrl);
@@ -364,6 +386,10 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
   const lastDurableSeq = new Map<string, number>();
   const toolTrack = new Map<string, { name?: string; input?: unknown }>();
   const syntheticStates = new Map<string, SyntheticState>();
+  // V20 §4.2: only the `prompt` hook feeds `lastDispatch` (never a background notice), `anchorStates` is keyed by session + compaction id, and the two
+  // counters decide whether a `session.compaction.ended` event is late (its compaction was already re-anchored by the context path).
+  const lastDispatch = new Map<string, DispatchText>(), anchorStates = new Map<string, AnchorState>();
+  const anchoredCompactions = new Map<string, number>(), endedCompactions = new Map<string, number>();
   const idleSent = new Set<string>();
   const chains = new Map<string, Promise<void>>();
   const activityAt = new Map<string, number>(), activityPending = new Map<string, JsonObject>(), activityTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -527,8 +553,10 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
   };
 
   const onPrompt = async (ev: PromptEvent): Promise<void> => {
+    const original = ev.prompt.text; // before any suffix: this is what a compaction would otherwise drop
     const agent = await agentOf(ev.sessionID);
     const reply = await control(ev.sessionID, 'chat.message', { agent, messageID: ev.messageID, parts: [{ type: 'text', text: ev.prompt.text }] }) as { completionDisplays?: CompletionDisplay[] } | null;
+    if (typeof original === 'string' && !isSubagentBackgroundResult(original)) lastDispatch.set(ev.sessionID, truncateUtf8(original, DISPATCH_ANCHOR_MAX_BYTES));
     const suffix: string[] = [];
     for (const fact of (isPlainObject(reply) && Array.isArray(reply.completionDisplays) ? reply.completionDisplays : [])) suffix.push(completionText(fact));
     const context = await appendContext(ev.sessionID, { placement: 'chat.message', messageID: ev.messageID });
@@ -577,6 +605,59 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
     return copy;
   };
 
+  /**
+   * Background completion notices of one request (shared by `context` and `compaction`): 1-to-1, in order and exact text against the canonical
+   * records; only canonical `synthetic` records are accepted, so user text that looks like a notice never is. Accepted notices get their
+   * completion facts and context appended in `messages`; returns their ids for the admission RPC. A mismatch refuses the request.
+   */
+  const admitBackgroundNotices = async (sessionID: string, agent: string, canonical: CanonicalMessage[], messages: RequestMessageView[]): Promise<string[]> => {
+    const marked = canonical.filter(m => (m.type === 'user' || m.type === 'synthetic') && isSubagentBackgroundResult(m.text));
+    const requested = messages.map((m, index) => ({ m, index })).filter(({ m }) => m.role === 'user' && isSubagentBackgroundResult(textOf(m.content)));
+    if (marked.length !== requested.length) throw new Error('denied: background result does not match the canonical context');
+    const requestMessageIDs: string[] = [];
+    for (let i = 0; i < marked.length; i++) {
+      const record = marked[i]!, request = requested[i]!;
+      if (textOf(request.m.content) !== record.text || !nonEmpty(record.id)) throw new Error('denied: background result does not match the canonical context');
+      if (record.type !== 'synthetic') continue; // user text that looks like a notice is never admitted
+      const state = await processSynthetic(sessionID, agent, record);
+      const suffix = [...(state.displays ?? []).map(completionText), ...(state.contextText ? [state.contextText] : [])].join('\n\n');
+      if (suffix) messages[request.index] = withSuffix(request.m, suffix);
+      requestMessageIDs.push(record.id);
+    }
+    return requestMessageIDs;
+  };
+
+  /**
+   * V20 §4.2: after a compaction the original dispatch and every earlier host projection are gone from the history; only the checkpoint remains.
+   * For the latest completed compaction the host therefore re-presents, once per compaction id, the latest dispatch text plus a full projection
+   * (visible version dropped first, so the projection cannot be answered as "unchanged"). The text is computed once and then appended verbatim to the
+   * checkpoint message of every later request, so the request prefix stays stable. Missing checkpoint: refuse the request (fail closed).
+   */
+  const anchorCheckpoint = async (sessionID: string, canonical: CanonicalMessage[], messages: RequestMessageView[]): Promise<void> => {
+    const latest = [...canonical].reverse().find(m => m.type === 'compaction' && m.status === 'completed' && nonEmpty(m.id));
+    if (!latest) return;
+    const key = `${sessionID}\0${latest.id}`;
+    let state = anchorStates.get(key);
+    if (!state) { state = {}; anchorStates.set(key, state); }
+    while (state.inflight) await state.inflight.catch(() => undefined);
+    const current = state;
+    if (current.text === undefined) {
+      current.inflight = (async () => {
+        visibleContext.delete(sessionID);
+        const projection = await appendContext(sessionID, { placement: 'chat.message', messageID: latest.id });
+        const dispatch = lastDispatch.get(sessionID);
+        current.text = ['[CTF host re-anchor after context compaction]',
+          dispatch ? `Latest dispatch text of this session, verbatim${dispatch.truncated ? ` (cut to ${DISPATCH_ANCHOR_MAX_BYTES} of ${dispatch.bytes} bytes)` : ''}:\n${dispatch.text}` : 'No dispatch text is recorded for this session.',
+          ...(projection ? [projection] : [])].join('\n\n');
+        anchoredCompactions.set(sessionID, (anchoredCompactions.get(sessionID) ?? 0) + 1);
+      })();
+      try { await current.inflight; } finally { current.inflight = undefined; }
+    }
+    const index = messages.findIndex(m => m.role === 'user' && m.id === latest.id);
+    if (index < 0) throw new Error('denied: compaction checkpoint is not in the request');
+    messages[index] = withSuffix(messages[index]!, current.text!);
+  };
+
   const onContext = async (ev: ContextEvent): Promise<void> => {
     const sessionID = ev.sessionID;
     // V19 A1: options and the engine maxTokens are read once, before the first await, so the observation and both clamps below use one
@@ -588,20 +669,9 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
     const canonical = await readCanonical(sessionID);
     const triggerMessageID = [...canonical].reverse().find(m => m.type === 'user' || m.type === 'synthetic')?.id;
     const contextDigest = digestOf(canonical);
-    // B. Background completion notices: 1-to-1, in order, exact text; only canonical `synthetic` records are accepted.
-    const marked = canonical.filter(m => (m.type === 'user' || m.type === 'synthetic') && isSubagentBackgroundResult(m.text));
-    const requested = ev.messages.map((m, index) => ({ m, index })).filter(({ m }) => m.role === 'user' && isSubagentBackgroundResult(textOf(m.content)));
-    if (marked.length !== requested.length) throw new Error('denied: background result does not match the canonical context');
-    const requestMessageIDs: string[] = [];
-    for (let i = 0; i < marked.length; i++) {
-      const record = marked[i]!, request = requested[i]!;
-      if (textOf(request.m.content) !== record.text || !nonEmpty(record.id)) throw new Error('denied: background result does not match the canonical context');
-      if (record.type !== 'synthetic') continue; // user text that looks like a notice is never admitted
-      const state = await processSynthetic(sessionID, ev.agent, record);
-      const suffix = [...(state.displays ?? []).map(completionText), ...(state.contextText ? [state.contextText] : [])].join('\n\n');
-      if (suffix) ev.messages[request.index] = withSuffix(request.m, suffix);
-      requestMessageIDs.push(record.id);
-    }
+    // B. Background completion notices (shared with the compaction hook), then the post-compaction re-anchor.
+    const requestMessageIDs = await admitBackgroundNotices(sessionID, ev.agent, canonical, ev.messages);
+    await anchorCheckpoint(sessionID, canonical, ev.messages);
     // C. Retry de-duplication: every identity field non-empty and from one source; otherwise a new model.call.
     const pr = pendingRetry.get(sessionID), active = activeAdmission.get(sessionID);
     const latestPendingAssistant = latestPendingAssistantOf(canonical);
@@ -656,11 +726,21 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
     const options: unknown = ev.options;
     if (!isOptionsObject(options)) throw new Error('denied: control reply');
     const rawMaxTokens = options.maxTokens;
+    // V20 §4.2: the same request preparation as `context`, so both requests share one prefix. Notices go first: their projection must be consumed
+    // by this admission, and the `compacting` projection below then resets what this compaction replaces.
+    const canonical = await readCanonical(ev.sessionID);
+    const requestMessageIDs = await admitBackgroundNotices(ev.sessionID, ev.agent, canonical, ev.messages);
+    await anchorCheckpoint(ev.sessionID, canonical, ev.messages);
     const projection = await control(ev.sessionID, 'context.prepare', { placement: 'compacting' }) as { text?: unknown } | null;
     if (isPlainObject(projection) && nonEmpty(projection.text)) ev.system.push({ type: 'text', text: projection.text });
-    const admitted = await control(ev.sessionID, 'model.call', { agent: ev.agent, provider: ev.model.providerID, model: ev.model.id, requestMessageIDs: [], contextDeliveries: [],
+    ev.system.push({ type: 'text', text: COMPACTION_RETENTION_RULES });
+    // Same delivery semantics as `context`: appended context stays pending until a request is admitted, then exactly those deliveries are cleared.
+    const contextDeliveries = [...pendingContext.get(ev.sessionID) ?? []];
+    const admitted = await control(ev.sessionID, 'model.call', { agent: ev.agent, provider: ev.model.providerID, model: ev.model.id, requestMessageIDs, contextDeliveries,
       requestKind: 'compaction', ...observeRequestMaxTokens(options, rawMaxTokens) }) as { maxOutputTokens?: unknown } | null;
     if (!isPlainObject(admitted) || !positiveInt(admitted.maxOutputTokens)) throw new Error('denied: control reply');
+    const remaining = (pendingContext.get(ev.sessionID) ?? []).filter(d => !contextDeliveries.includes(d));
+    if (remaining.length) pendingContext.set(ev.sessionID, remaining); else pendingContext.delete(ev.sessionID);
     clampRequestMaxTokens(options, rawMaxTokens, admitted.maxOutputTokens);
   };
 
@@ -679,6 +759,7 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
   };
   const clearSession = (sessionID: string) => {
     dropPrefixed(pendingCalls, sessionID); dropPrefixed(beforeInflight, sessionID); dropPrefixed(toolTrack, sessionID); dropPrefixed(syntheticStates, sessionID);
+    dropPrefixed(anchorStates, sessionID); lastDispatch.delete(sessionID); anchoredCompactions.delete(sessionID); endedCompactions.delete(sessionID);
     pendingRetry.delete(sessionID); activeAdmission.delete(sessionID); visibleContext.delete(sessionID); pendingContext.delete(sessionID);
     lastDurableSeq.delete(sessionID); idleSent.delete(sessionID); sessionAgents.delete(sessionID);
     const timer = activityTimers.get(sessionID); if (timer) clearTimeout(timer);
@@ -700,7 +781,18 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
         if (nonEmpty(data.agent)) sessionAgents.set(sid, data.agent);
         return Promise.resolve();
       case 'session.deleted': clearSession(sid); return Promise.resolve();
-      case 'session.compaction.ended': visibleContext.delete(sid); return Promise.resolve();
+      case 'session.compaction.started': return streamActivity(sid, undefined, 'compaction-started');
+      case 'session.compaction.delta': return streamActivity(sid, undefined, 'compaction-delta');
+      case 'session.compaction.ended': {
+        // V20 §4.2: `ended` may arrive after the next `context` hook already re-anchored this compaction (new visible version). Each anchored
+        // compaction cancels exactly one `ended`; only an `ended` that finds no anchor yet clears the visible version, as before.
+        const ended = (endedCompactions.get(sid) ?? 0) + 1;
+        endedCompactions.set(sid, ended);
+        if ((anchoredCompactions.get(sid) ?? 0) < ended) visibleContext.delete(sid);
+        // Facts only: the summary text never leaves the engine event.
+        return reportModel(sid, { kind: 'compaction', status: 'ended', ...extractStepTokens(data.tokens) });
+      }
+      case 'session.compaction.failed': return reportModel(sid, { kind: 'compaction', status: 'failed', ...errorFacts(data.error), ...extractStepTokens(data.tokens) });
       case 'session.execution.started': idleSent.delete(sid); return Promise.resolve();
       case 'session.step.started': {
         const active = activeAdmission.get(sid);
@@ -778,7 +870,7 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
   const dispose = () => {
     for (const timer of activityTimers.values()) clearTimeout(timer);
     for (const map of [activityTimers, activityPending, activityAt, visibleContext, pendingContext, pendingCalls, sessionEpoch, sessionAgents,
-      activeAdmission, pendingRetry, lastDurableSeq, toolTrack, syntheticStates, chains] as Array<Map<string, unknown>>) map.clear();
+      activeAdmission, pendingRetry, lastDurableSeq, toolTrack, syntheticStates, chains, lastDispatch, anchorStates, anchoredCompactions, endedCompactions] as Array<Map<string, unknown>>) map.clear();
     beforeInflight.clear(); idleSent.clear();
   };
 

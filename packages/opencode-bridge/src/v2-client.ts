@@ -52,6 +52,15 @@ export type NormalizedPart =
       metadata: { providerExecuted: boolean | 'unknown' };
       state: { status: 'pending' | 'running' | 'completed' | 'error'; input?: unknown; metadata: Record<string, unknown>; output?: string; error?: string } };
 export interface NormalizedMessage { info: NormalizedMessageInfo; parts: NormalizedPart[] }
+/**
+ * V20 §4.3: one engine `compaction` message. It is deliberately not a `NormalizedMessage`: a compaction is neither a trigger nor an
+ * assistant, so mixing it into the list would change result classification. `tokens` is kept only when the three counters are legal;
+ * a terminal compaction without them is the caller's "usage incomplete" signal (never a substituted 0).
+ */
+export interface NormalizedCompaction {
+  id: string; status: 'running' | 'completed' | 'failed'; created?: number;
+  tokens?: { input: number; output: number; reasoning: number; cache?: { read?: number; write?: number } };
+}
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
@@ -242,6 +251,28 @@ export function normalizeV2Messages(sessionID: string, rawMessages: readonly unk
   return out;
 }
 
+/** V20 §4.3: the `compaction` records of a complete raw message list, in engine order; ids are unique (a repeated id keeps its first record). */
+export function extractCompactions(rawMessages: readonly unknown[]): NormalizedCompaction[] {
+  const out: NormalizedCompaction[] = [];
+  const seen = new Set<string>();
+  const counter = (v: unknown): v is number => finite(v) && v >= 0;
+  for (const m of rawMessages) {
+    if (!isPlainObject(m) || m.type !== 'compaction' || !nonEmpty(m.id) || seen.has(m.id)) continue;
+    if (m.status !== 'running' && m.status !== 'completed' && m.status !== 'failed') continue;
+    seen.add(m.id);
+    const t = isPlainObject(m.tokens) ? m.tokens : undefined;
+    // Read each untrusted property once so a getter cannot pass validation and return a different value on copy.
+    const input = t?.input, output = t?.output, reasoning = t?.reasoning, cache = isPlainObject(t?.cache) ? t.cache : undefined;
+    const read = cache?.read, write = cache?.write;
+    const cacheOut = { ...(counter(read) ? { read } : {}), ...(counter(write) ? { write } : {}) };
+    const created = isPlainObject(m.time) && finite(m.time.created) ? m.time.created : undefined;
+    out.push({ id: m.id, status: m.status, ...(created !== undefined ? { created } : {}),
+      ...(counter(input) && counter(output) && counter(reasoning)
+        ? { tokens: { input, output, reasoning, ...(Object.keys(cacheOut).length ? { cache: cacheOut } : {}) } } : {}) });
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------------------------------------------
@@ -416,12 +447,12 @@ export function wrapV2Client(raw: RawOpenCodeClient, directory: string) {
           return { data: { state: 'enqueued', id, compaction: reply, confirmedBy: 'reply' } };
         });
       },
-      async messages(input: { sessionID: string }, opts?: CallOptions): Promise<Result<NormalizedMessage[]>> {
+      async messages(input: { sessionID: string }, opts?: CallOptions): Promise<Result<NormalizedMessage[]> & { compactions: NormalizedCompaction[] }> {
         const raws = await paginateAll<SessionMessageInfo>((cursor, signal) =>
           raw.message.list({ sessionID: input.sessionID, limit: 100, ...(cursor === undefined ? { order: 'asc' as const } : { cursor }) }, signal ? { signal } : undefined),
         { maxPages: 100, ...(opts?.signal ? { signal: opts.signal } : {}) });
         // V19-A3: normalize once over every page so segment numbers and pending triggers continue across page boundaries.
-        return { data: normalizeV2Messages(input.sessionID, raws) };
+        return { data: normalizeV2Messages(input.sessionID, raws), compactions: extractCompactions(raws) };
       }
     }
   };
