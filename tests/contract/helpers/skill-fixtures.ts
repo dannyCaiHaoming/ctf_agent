@@ -83,9 +83,9 @@ export const nativeSkillLoad = (service: ControlService, session: string, name: 
 
 /** Records a completed load without touching the experience store, so the projection version stays exactly the visible one. */
 export const recordSkillLoad = (service: ControlService, session: string, name: string) =>
-  (service as any).recordCompletedSkill(service.bindings.get(session), name);
+  (service as any).skills.recordCompletedSkill(service.bindings.get(session), name);
 
-export const recordDispatchText = (service: ControlService, session: string, text: string) => (service as any).recordDispatchText(session, text);
+export const recordDispatchText = (service: ControlService, session: string, text: string) => (service as any).skills.recordDispatchText(session, text);
 
 // ---- context.presented records ----
 

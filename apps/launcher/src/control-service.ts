@@ -17,10 +17,10 @@ import { createHttpTools, CookieJar, HttpRefused, DEFAULT_TIMEOUT_MS, MAX_BODY_P
 import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused } from './callback-tools.js';
-import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
-import { detectOfflineKnowledgeCandidates, knowledgeReadSignalPath, knowledgeSkillSignalName, presentOfflineKnowledgeBlock, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
-import { buildWebKnowledgeBlock, detectWebHttpHeaderReasons, detectWebMaterialSignals, fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, webCandidateFiles, WEB_CONNECTION_RESET_THRESHOLD, type CriticWebKnowledgeBlock, type WebKnowledgeBlock, type WebReasonCode } from './web-knowledge-guidance.js';
-import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type AssembledSkillReferences } from './method-index.js';
+import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
+import { knowledgeReadSignalPath, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
+import { fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, type CriticWebKnowledgeBlock, type WebKnowledgeBlock } from './web-knowledge-guidance.js';
+import { formatMethodIndex } from './method-index.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { computeKnowledgeFunnel } from './knowledge-funnel.js';
 import { checkReachable } from './run-prep.js';
@@ -52,30 +52,15 @@ import { PROGRESS_NOTE_CHECKS_MAX, criticReviewApplies, criticReviewOf, fingerpr
 import { DEFAULT_MIN_DISPATCH_REMAINING_MS, STOP_AND_REPORT_NOTICE, closingRoundMessage, decideRound, exploreRoundMessage, type ChallengeClosure, type DecisionEndReason, type RoundChallengeView, type RoundMode } from './run-lifecycle.js';
 import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, CHALLENGE_ROLES, PROCESS_RECORDING_ROLES, STATIC_ANALYST_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, isRole, DISPATCH, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, callbackSessionActiveHint, READ_PATH_HINT_WORKSPACE, READ_PATH_HINT_NO_WORKSPACE, CRITIC_UNPUBLISHED_RESOURCE_HINT, CRITIC_SETTLED_READ_GENERIC_HINT, transportHint, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_DENIED, SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL, ASYNC_JOBS_DENIAL, JOB_EXPLORATION_LIMIT, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES } from './control/policy.js';
 import { isOpenHypothesis, isOpenQuestion, isClosedQuestion, isProposedCandidate, summarizeUsage, FAMILY_FINGERPRINT_VERSION, familyFingerprint, TELEMETRY_STATUS_KEYS, TELEMETRY_EXIT_CODES, TELEMETRY_PUBLISHED_REFS, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, localStopFor, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX, channelsHeader, compactChannels, childTruncationFacts, type CompletionNotice } from './control/execution-facts.js';
-import { FULL_INDEX_GUIDANCE, SUMMARY_GUIDANCE, FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, STOP_REVIEW_WITHOUT_IDS_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING, cleanWorkbookNote, skillReferencesAudit, auditDetail, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, criticArtifactText, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES, STATIC_ANALYST_LAST_CALL } from './control/projections.js';
+import { FULL_INDEX_GUIDANCE, SUMMARY_GUIDANCE, FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, STOP_REVIEW_WITHOUT_IDS_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING, cleanWorkbookNote, skillReferencesAudit, auditDetail, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, criticArtifactText, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES, STATIC_ANALYST_LAST_CALL, deliveryKey, remember } from './control/projections.js';
 import { AuditView } from './control/audit-view.js';
 import { UsageLedger } from './control/usage-ledger.js';
-import type * as T from './control/types.js';
-import type { ChallengeTimeReserve, ConsumedDeclaration, DeclarationRecord, Execution, ExecutionTelemetry, Outside, ParentWakeOp, Preparation, ReconStop, ReconTurns, Resource, SettledOutcome, SolverClosure, StaticAnalystBase, SyncCall, TaskStopResult } from './control/types.js';
+import { KnowledgeCandidates } from './control/knowledge-candidates.js';
+import { SkillDelivery } from './control/skill-delivery.js';
+import type { ChallengeTimeReserve, ConsumedDeclaration, DeclarationRecord, Execution, ExecutionTelemetry, Outside, ParentWakeOp, Preparation, ReconStop, ReconTurns, Resource, SettledOutcome, SolverClosure, StaticAnalystBase, SyncCall, TaskStopResult, AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ControlOptions, ExecutionSalvageSummary, Message, Role, SessionUsage, StopBlocker, StopReadiness } from './control/types.js';
 
-export type Role = T.Role;
-export type DenialCategory = T.DenialCategory;
-export type RunBudget = T.RunBudget;
-export type Binding = T.Binding;
-export type AuditRecord = T.AuditRecord;
-export type SessionUsage = T.SessionUsage;
-export type ControlClient = T.ControlClient;
-export type Message = T.Message;
-export type ExecutionSalvageSummary = T.ExecutionSalvageSummary;
-export type ControlOptions = T.ControlOptions;
-export type VerificationTarget = T.VerificationTarget;
-export type CriticHistoryProjectionEntry = T.CriticHistoryProjectionEntry;
-export type ChallengeChannelSnapshot = T.ChallengeChannelSnapshot;
-export type BindingChannelSnapshot = T.BindingChannelSnapshot;
-export type StopBlocker = T.StopBlocker;
-export type StopReadiness = T.StopReadiness;
-export type ChallengePhase = T.ChallengePhase;
-export type CandidateReadiness = T.CandidateReadiness;
+export type { Role, DenialCategory, RunBudget, Binding, AuditRecord, SessionUsage, ControlClient, Message, ExecutionSalvageSummary, ControlOptions,
+  VerificationTarget, CriticHistoryProjectionEntry, ChallengeChannelSnapshot, BindingChannelSnapshot, StopBlocker, StopReadiness, ChallengePhase, CandidateReadiness } from './control/types.js';
 export {
   ROLES, PRODUCT_DISABLED_ROLES, normalizeNativeToolArgs, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied, summarizeUsage, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS,
   FAMILY_FINGERPRINT_VERSION, familyFingerprint, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory,
@@ -154,6 +139,8 @@ export class ControlService {
   private readonly dispatched = new Map<string, { parent: string; role: Role; background: boolean }>();
   private readonly usage = new UsageLedger(this.bindings);
   private readonly auditView: AuditView;
+  private readonly knowledge: KnowledgeCandidates;
+  private readonly skills: SkillDelivery;
 
   private readonly resources = new Map<string, Resource>();
   /** V14, by resource key: resolves once a `job.run` has stored its terminal result and settled (or failed to start). Kept apart from Resource, which is snapshotted. */
@@ -288,6 +275,8 @@ export class ControlService {
   private readonly disabledRoles: ReadonlySet<Role>;
   constructor(private readonly options: ControlOptions) {
     this.auditView = new AuditView(this.audit, options);
+    this.knowledge = new KnowledgeCandidates(options);
+    this.skills = new SkillDelivery(options, this.knowledge, this.auditView, (...entry) => this.record(...entry), () => this.seq);
     // V14: the opt-in is checked here too, so a directly constructed service has the same default as a launched run.
     this.disabledRoles = new Set([...(options.disabledRoles ?? []), ...(options.budget.allowParallelStaticAnalysis === true ? [] : ['static-analyst' as const])]);
     for (const [name, value] of [['isolationNoticeAckMs', options.isolationNoticeAckMs], ['isolationWakeTimeoutMs', options.isolationWakeTimeoutMs]] as const)
@@ -842,7 +831,7 @@ export class ControlService {
           case 'model.call': {
             // Fail closed: a failed projection is never replaced by a stale state on the outbound request.
             if(this.projectionFailures.has(sessionID))throw new ControlDenied('context projection unavailable');
-            const pendingCutoff=this.skillPendingSeq;
+            const pendingCutoff=this.skills.pendingCutoff();
             const {details:deliveries,keys:deliveryKeys}=this.contextDeliveries(sessionID,body.contextDeliveries);
             const admitted=this.admit(binding!,body);
             // V18 WP-P5: bytes of the host projections presented with this request only; never the provider request size.
@@ -854,7 +843,7 @@ export class ControlService {
             this.modelReliability.start({admitNo:admitted.admitNo,sessionID,role:binding!.role,provider:body.provider,model:body.model,userMessageID:body.messageID,
               hostCap:admitted.maxOutputTokens,requestMaxTokensObserved:body.requestMaxTokensObserved,engineMaxTokens:body.engineMaxTokens,
               engineMaxTokensInvalid:body.engineMaxTokensInvalid,requestKind:body.requestKind,executionRef},Date.now());
-            this.commitPendingSkillRefs(sessionID,deliveryKeys,pendingCutoff);
+            this.skills.commitPendingSkillRefs(sessionID,deliveryKeys,pendingCutoff);
             if(deliveries.length)this.presentedSessions.add(sessionID);
             for(const detail of deliveries)this.record(sessionID,'context.presented',true,undefined,{...detail,delivery:'model_request',admitNo:admitted.admitNo});
             return admitted;
@@ -875,7 +864,7 @@ export class ControlService {
       return result;
     } catch (error) {
       if (operation === 'context.prepare') this.projectionFailures.add(sessionID);
-      if (operation === 'model.call') this.clearAttemptedPendingSkillRefs(sessionID, body.contextDeliveries);
+      if (operation === 'model.call') this.skills.clearAttemptedPendingSkillRefs(sessionID, body.contextDeliveries);
       try { await this.recordProcess(this.bindings.get(sessionID), operation, body, 'error', {error:String(error)}); } catch { /* preserve original failure; no side effect has been newly admitted */ }
       const denied = error instanceof ControlDenied ? error : new ControlDenied(error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused ? error.code : 'control error', String(error),
         error instanceof WorkspaceRefused ? error.hint : undefined);
@@ -952,7 +941,7 @@ export class ControlService {
         let inputName: unknown; try { inputName = normalizeNativeToolArgs('skill', part.state?.input).name; } catch { inputName = undefined; }
         const rawName=typeof inputName==='string'&&inputName.trim()?inputName.trim():this.pendingSkillCalls.get(pendingKey);
         this.pendingSkillCalls.delete(pendingKey);
-        this.recordCompletedSkill(binding,rawName,part.callID);
+        this.skills.recordCompletedSkill(binding,rawName,part.callID);
       }
     }
     if(!PROCESS_RECORDING_ROLES.includes(binding.role)||!binding.challengeId)return;
@@ -1119,12 +1108,6 @@ export class ControlService {
     return null;
   }
   private latestRedirectSeq(challenge:string):number|null { return this.auditView.latestRedirectSeq(challenge); }
-  /** Installed reference files whose `skill/ref.md` key is not yet presented for the challenge; a failed installed-skill read folds into no hint. */
-  private async undeliveredSkillRefs(deliveredFiles:ReadonlySet<string>):Promise<{undelivered_skill_refs?:string[]}> {
-    const installed=await this.getInstalledSkills().catch(()=>[] as InstalledSkill[]);
-    const refs=installed.flatMap(s=>s.references.filter(r=>!deliveredFiles.has(`${s.name}/${r}.md`)).map(r=>s.referenceNotes[r]?`${r} — ${s.referenceNotes[r]}`:r));
-    return refs.length?{undelivered_skill_refs:refs}:{};
-  }
   /**
    * Role-review design §3.6 (M1/M3): non-blocking reminders on a Coordinator progress.note; the note itself is always accepted.
    * stop_and_report without skip_review_reason: unreviewed refutations, open hypotheses, open questions, post-Critic entries or (r28) working-role
@@ -1254,18 +1237,12 @@ export class ControlService {
   private readonly lessonCache=new Map<string,{key:string;lessons:any[]}>();
   /** Presentation-time cleaner: the experience store's secret scrub (when there is a store), then the run's registered redactions. */
   private cleaner(store: ExperienceStore | undefined): (text: string) => string { return text => redactProgressText(store ? String(store.clean(text)) : text, this.options.redactions); }
-  private static deliveryKey(d:{version?:unknown;placement?:unknown;messageID?:unknown;callID?:unknown}) {return JSON.stringify([d.version,d.placement,d.messageID??null,d.callID??null]);}
   /** Shared tail of every context projection: compaction consumes the hook context at once (audit); other placements are held for the next admitted request. */
   private deliverContext(binding:Binding,body:Record<string,unknown>,version:string,detail:Record<string,unknown>,skillRefsResult?:{updates:Array<{name:string;files:string[];seq:number}>}):void {
     if(body.placement==='compacting'){this.record(binding.sessionID,'context.presented',true,undefined,{...detail,delivery:'compaction_context'});return;}
-    const key=ControlService.deliveryKey({version,placement:body.placement,messageID:body.messageID,callID:body.callID});
-    ControlService.remember(this.contextPrepared,binding.sessionID,key,detail,64);
-    if(skillRefsResult)this.recordPendingSkillRefs(binding.sessionID,key,skillRefsResult.updates);
-  }
-  private static remember<V>(map:Map<string,Map<string,V>>,session:string,key:string,value:V,limit:number) {
-    const entries=map.get(session)??new Map<string,V>();entries.delete(key);entries.set(key,value);
-    while(entries.size>limit)entries.delete(entries.keys().next().value!);
-    map.set(session,entries);
+    const key=deliveryKey({version,placement:body.placement,messageID:body.messageID,callID:body.callID});
+    remember(this.contextPrepared,binding.sessionID,key,detail,64);
+    if(skillRefsResult)this.skills.recordPendingSkillRefs(binding.sessionID,key,skillRefsResult.updates);
   }
   /** Only texts this host prepared for this session can be reported as presented; unknown claims deny the request. */
   private contextDeliveries(sessionID:string,input:unknown):{details:Record<string,unknown>[];keys:string[]} {
@@ -1274,7 +1251,7 @@ export class ControlService {
     const details:Record<string,unknown>[]=[];
     const keys:string[]=[];
     for(const d of input) {
-      const key=d&&typeof d==='object'?ControlService.deliveryKey(d):undefined;
+      const key=d&&typeof d==='object'?deliveryKey(d):undefined;
       const detail=key!==undefined?this.contextPrepared.get(sessionID)?.get(key):undefined;
       if(!detail||key===undefined)throw new ControlDenied('context delivery');
       details.push(detail);
@@ -1404,346 +1381,10 @@ export class ControlService {
       }),
     };
   }
-  private installedSkillsPromise?: Promise<InstalledSkill[]>;
   private readonly pendingSkillCalls = new Map<string, string>();
-  /** Call keys (`sessionID/callID`) whose `skill` completion has already been recorded, so duplicate `tool.after` + `process.event` notifications never refresh `auditSeq` across a redirect. */
-  private readonly completedSkillCalls = new Set<string>();
-  /** Successful working-role `skill` loads per session; each Skill keeps its load order and the audit `seq` current when it was recorded. */
-  private readonly sessionSkillLoads = new Map<string, { sessionID: string; challengeId: string; role: Role; skills: Array<{ name: string; order: number; auditSeq: number }>; order: number }>();
-  private skillLoadOrder = 0;
   private readonly presentedSessions = new Set<string>();
-  /** Reference bodies of loaded Skills: read once per run from the fixed copy under skillRoot, never re-read. */
-  private readonly skillReferenceCache = new Map<string, Promise<SkillReferenceFile[]>>();
-  /** Per session and Skill: reference files confirmed delivered by an admitted model.call (cleared on compaction). */
-  private readonly skillReferencesDelivered = new Map<string, Map<string, { files: Set<string>; seq: number }>>();
-  /** Per session and deliveryKey: assembled reference files awaiting model.call admission (suppresses duplicate assembly until admitted or cleared). */
-  private readonly skillReferencesPending = new Map<string, Map<string, { order: number; updates: Array<{ name: string; files: string[]; seq: number }> }>>();
-  /** Per session and deliveryKey: prepared reference updates retained alongside contextPrepared so retried model.call admissions still promote them. */
-  private readonly contextPreparedSkillRefs = new Map<string, Map<string, Array<{ name: string; files: string[]; seq: number }>>>();
-  private skillPendingSeq = 0;
   /** Per session queue for context.prepare so concurrent tool.execute.after projections on one session never race and double-assemble skill_references. */
   private readonly sessionContextQueue = new Map<string, Promise<unknown>>();
-  /** Per child session: the dispatch texts (description and prompt of the creating task call and of every resume) that may name reference files. Bounded; never shared across sessions. */
-  private readonly dispatchTexts = new Map<string, Array<{ seq: number; text: string }>>();
-  private dispatchSeq = 0;
-  private static dispatchText(args: Record<string, unknown>): string {
-    return [args.description, args.prompt].filter((v): v is string => typeof v === 'string').join('\n').slice(0, 16_000);
-  }
-  private recordDispatchText(childID: string, text: string | undefined): void {
-    if (!text) return;
-    const texts = this.dispatchTexts.get(childID) ?? [];
-    texts.push({ seq: ++this.dispatchSeq, text });
-    if (texts.length > 64) texts.splice(0, texts.length - 64);
-    this.dispatchTexts.set(childID, texts);
-  }
-  private getInstalledSkills(): Promise<InstalledSkill[]> {
-    if (!this.installedSkillsPromise) {
-      this.installedSkillsPromise = loadInstalledSkills(this.options.skillRoot).catch(error => {
-        this.installedSkillsPromise = undefined;
-        throw error;
-      });
-    }
-    return this.installedSkillsPromise;
-  }
-  /** V3 §2.2: per-challenge offline candidates (materials are pinned read-only, so the detection is cached per run); a failed read yields none. */
-  private readonly offlineCandidateCache=new Map<string,Promise<OfflineKnowledgeBlock|undefined>>();
-  private offlineGuidanceOn():boolean{return this.contextSettings().methodIndex&&offlineKnowledgeGuidanceEnabled(this.options.context);}
-  private async offlineCandidates(challenge:PreparedChallenge,clean:(text:string)=>string):Promise<OfflineKnowledgeBlock|undefined> {
-    if(!this.offlineGuidanceOn())return undefined;
-    let pending=this.offlineCandidateCache.get(challenge.id);
-    if(!pending){
-      pending=this.getInstalledSkills().then(installed=>detectOfflineKnowledgeCandidates(challenge,installed));
-      this.offlineCandidateCache.set(challenge.id,pending);
-      pending.catch(()=>{if(this.offlineCandidateCache.get(challenge.id)===pending)this.offlineCandidateCache.delete(challenge.id);});
-    }
-    return presentOfflineKnowledgeBlock(await pending.catch(()=>undefined),clean);
-  }
-  /** Coordinator intake: non-empty candidates per challenge id. */
-  private async offlineCandidateMap(binding:Binding,clean:(text:string)=>string):Promise<Map<string,OfflineKnowledgeBlock>|undefined> {
-    if(binding.role!=='coordinator'||!this.offlineGuidanceOn())return undefined;
-    const out=new Map<string,OfflineKnowledgeBlock>();
-    for(const c of this.options.challenges??[]){const block=await this.offlineCandidates(c,clean);if(block)out.set(c.id,block);}
-    return out.size?out:undefined;
-  }
-  /**
-   * V5 §2.1: per-challenge closed material reasons (pinned read-only materials, cached per run; a failed probe is evicted and yields none) and
-   * dynamic closed reasons from managed HTTP final response headers and transport resets. Only reason codes are kept, never header text.
-   */
-  private readonly webMaterialSignalCache=new Map<string,Promise<WebReasonCode[]>>();
-  private readonly webHttpSignals=new Map<string,{reasons:Set<WebReasonCode>;connectionResets:number}>();
-  private webGuidanceOn():boolean{return this.contextSettings().methodIndex&&webKnowledgeGuidanceEnabled(this.options.context);}
-  private webHttpState(challengeId:string){let state=this.webHttpSignals.get(challengeId);if(!state){state={reasons:new Set(),connectionResets:0};this.webHttpSignals.set(challengeId,state);}return state;}
-  /** Observation only: never throws into the HTTP tool path. */
-  private observeWebHttpHeaders(challengeId:string,headers:unknown):void {
-    try {
-      if(!this.webGuidanceOn())return;
-      const reasons=detectWebHttpHeaderReasons(headers);
-      if(!reasons.length)return;
-      const state=this.webHttpState(challengeId);
-      for(const r of reasons)state.reasons.add(r);
-    } catch { /* observation only */ }
-  }
-  /** A managed HTTP `connection reset` refusal (never an abort, timeout, cancellation or cleanup error); two or more raise http_connection_reset. */
-  private noteWebConnectionReset(challengeId:string):void {
-    if(!this.webGuidanceOn())return;
-    const state=this.webHttpState(challengeId);
-    state.connectionResets++;
-    if(state.connectionResets>=WEB_CONNECTION_RESET_THRESHOLD)state.reasons.add('http_connection_reset');
-  }
-  private webMaterialSignals(challenge:PreparedChallenge):Promise<WebReasonCode[]> {
-    let pending=this.webMaterialSignalCache.get(challenge.id);
-    if(!pending){
-      pending=detectWebMaterialSignals(challenge);
-      this.webMaterialSignalCache.set(challenge.id,pending);
-      pending.catch(()=>{if(this.webMaterialSignalCache.get(challenge.id)===pending)this.webMaterialSignalCache.delete(challenge.id);});
-    }
-    return pending.catch(()=>[] as WebReasonCode[]);
-  }
-  /** Advisory Web candidates of one online challenge (`target !== null`), only when non-empty; a failed installed-skill read yields none. */
-  private async webCandidates(challenge:PreparedChallenge):Promise<WebKnowledgeBlock|undefined> {
-    if(!this.webGuidanceOn()||challenge.target===null)return undefined;
-    const installed=await this.getInstalledSkills().catch(()=>undefined);
-    if(!installed)return undefined;
-    const material=await this.webMaterialSignals(challenge);
-    const http=this.webHttpSignals.get(challenge.id)?.reasons??new Set<WebReasonCode>();
-    return buildWebKnowledgeBlock([...material,...http],installed);
-  }
-  /** Non-empty Web candidates per challenge id (run order), or undefined. */
-  private async webCandidateMap(ids?:ReadonlySet<string>):Promise<Map<string,WebKnowledgeBlock>|undefined> {
-    if(!this.webGuidanceOn())return undefined;
-    const out=new Map<string,WebKnowledgeBlock>();
-    for(const c of this.options.challenges??[]){if(ids&&!ids.has(c.id))continue;const block=await this.webCandidates(c);if(block)out.set(c.id,block);}
-    return out.size?out:undefined;
-  }
-  /** V5 §2.1.2: undelivered candidate reference files for a domain-solver assign (at most 8), only with skill references and Web guidance on. */
-  private async recommendedSkillRefs(challengeId:string,delivered:ReadonlySet<string>):Promise<{recommended_skill_refs?:string[]}> {
-    const challenge=this.options.challenges?.find(c=>c.id===challengeId);
-    if(!challenge||!this.contextSettings().skillReferences||!this.webGuidanceOn())return {};
-    const refs=webCandidateFiles(await this.webCandidates(challenge).catch(()=>undefined)).filter(f=>!delivered.has(f)).slice(0,8);
-    return refs.length?{recommended_skill_refs:refs}:{};
-  }
-  private recordCompletedSkill(binding: Binding | undefined, skillName: unknown, callID?: unknown): void {
-    if (!binding || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return;
-    if (typeof skillName !== 'string') return;
-    const name = skillName.trim();
-    if (!name) return;
-    if (typeof callID === 'string' && callID) {
-      const key = `${binding.sessionID}/${callID}`;
-      if (this.completedSkillCalls.has(key)) return;
-      this.completedSkillCalls.add(key);
-    }
-    const existing = this.sessionSkillLoads.get(binding.sessionID);
-    if (!existing) {
-      const order = ++this.skillLoadOrder;
-      this.sessionSkillLoads.set(binding.sessionID, { sessionID: binding.sessionID, challengeId: binding.challengeId, role: binding.role, skills: [{ name, order, auditSeq: this.seq }], order });
-    } else {
-      const known = existing.skills.find(s => s.name === name);
-      // A repeated load keeps its order but moves its audit position, so a reload after a redirect counts as a fresh peer load.
-      if (known) known.auditSeq = this.seq;
-      else {
-        existing.order = ++this.skillLoadOrder;
-        existing.skills.push({ name, order: existing.order, auditSeq: this.seq });
-      }
-    }
-    // V3 §2.2.3 usedSignals: a successful native skill call (name-shaped only); not proof the model used it in reasoning.
-    const signalName = knowledgeSkillSignalName(name);
-    if (signalName) this.record(binding.sessionID, 'knowledge.signal', true, undefined, { tool: 'skill', name: signalName });
-    if (this.contextSettings().skillReferences) void this.skillReferenceFiles(name);
-  }
-  /** Loads (once) the reference bodies of an installed Skill; unknown names yield nothing and are never cached or read from disk. */
-  private async skillReferenceFiles(name: string): Promise<SkillReferenceFile[]> {
-    const cached = this.skillReferenceCache.get(name);
-    if (cached) return cached;
-    const skill = (await this.getInstalledSkills().catch(() => [] as InstalledSkill[])).find(s => s.name === name);
-    if (!skill) return [];
-    const raced = this.skillReferenceCache.get(name);
-    if (raced) return raced;
-    const loading = loadSkillReferenceFiles(this.options.skillRoot, skill).catch(() => [] as SkillReferenceFile[]);
-    this.skillReferenceCache.set(name, loading);
-    return loading;
-  }
-  private static applySkillRefUpdates(target: Map<string, { files: Set<string>; seq: number }>, updates: ReadonlyArray<{ name: string; files: string[]; seq: number }>): void {
-    for (const u of updates) {
-      const existing = target.get(u.name);
-      if (!existing) target.set(u.name, { files: new Set(u.files), seq: u.seq });
-      else {
-        for (const f of u.files) existing.files.add(f);
-        existing.seq = Math.max(existing.seq, u.seq);
-      }
-    }
-  }
-  private effectiveSkillReferences(sessionID: string): Map<string, { files: Set<string>; seq: number }> {
-    const merged = new Map<string, { files: Set<string>; seq: number }>();
-    const committed = this.skillReferencesDelivered.get(sessionID);
-    if (committed) {
-      for (const [name, entry] of committed) merged.set(name, { files: new Set(entry.files), seq: entry.seq });
-    }
-    const pending = this.skillReferencesPending.get(sessionID);
-    if (pending) {
-      for (const entry of pending.values()) ControlService.applySkillRefUpdates(merged, entry.updates);
-    }
-    return merged;
-  }
-  private recordPendingSkillRefs(sessionID: string, key: string, updates: Array<{ name: string; files: string[]; seq: number }>): void {
-    ControlService.remember(this.contextPreparedSkillRefs, sessionID, key, updates, 64);
-    ControlService.remember(this.skillReferencesPending, sessionID, key, { order: ++this.skillPendingSeq, updates }, 64);
-  }
-  private commitPendingSkillRefs(sessionID: string, keys: readonly string[], cutoffOrder: number): void {
-    const prepared = this.contextPreparedSkillRefs.get(sessionID);
-    if (prepared && keys.length) {
-      let committed = this.skillReferencesDelivered.get(sessionID);
-      for (const key of keys) {
-        const updates = prepared.get(key);
-        if (!updates) continue;
-        if (!committed) { committed = new Map(); this.skillReferencesDelivered.set(sessionID, committed); }
-        ControlService.applySkillRefUpdates(committed, updates);
-      }
-    }
-    const pending = this.skillReferencesPending.get(sessionID);
-    if (!pending) return;
-    for (const key of keys) pending.delete(key);
-    for (const [key, entry] of pending) if (entry.order <= cutoffOrder) pending.delete(key);
-    if (pending.size === 0) this.skillReferencesPending.delete(sessionID);
-  }
-  private clearAttemptedPendingSkillRefs(sessionID: string, input: unknown): void {
-    if (!Array.isArray(input) || !input.length) return;
-    const pending = this.skillReferencesPending.get(sessionID);
-    if (!pending) return;
-    for (const d of input) {
-      if (d && typeof d === 'object') pending.delete(ControlService.deliveryKey(d));
-    }
-    if (pending.size === 0) this.skillReferencesPending.delete(sessionID);
-  }
-  /**
-   * One-shot `skill_references` block for the next projection of a session, with three triggers:
-   * (load) Skills this session has loaded — a reference file closed-set named by a dispatch text of this session is
-   * delivered whole (up to the cap) and the rest only listed; without any naming the first delivery is the
-   * alphabetical whole-file prefix; a later naming of an undelivered file (including one in `remaining`) supplements
-   * exactly that file once. (dispatch) installed Skills no working-role session of this challenge has loaded — only
-   * dispatch-named files are delivered (trigger `dispatch`, fixed preamble, the unnamed rest only listed, never the
-   * alphabetical fallback), so a coordinator naming a reference reaches the role even when the model never calls
-   * `skill`. (peer) a successful `skill` load by a same-challenge working-role session (recon/domain-solver/reference)
-   * carries the same delivery force for this session as its own load (trigger `peer`, same per-skill rules: naming
-   * targeted, otherwise the alphabetical prefix) — r12 showed the coordinator may route knowledge through a reference
-   * session whose distillation is the only lossy carrier between the load and the consuming solver. Dispatch and peer
-   * deliveries are never recorded in `sessionSkillLoads`/`prior_skills` (a self-load keeps precedence as `load`).
-   * Pure read against `committed ∪ pending`: never mutates delivery state directly; callers record pending state only
-   * after the prepared projection succeeds, and `model.call` admission promotes pending to committed.
-   * Deliberately outside every version digest (presence must not flip dedup).
-   * V14: a static-analyst gets the dispatch trigger only; it neither records loads nor receives or feeds peer relays.
-   */
-  private async takeSkillReferences(binding: Binding): Promise<{ assembled: AssembledSkillReferences; updates: Array<{ name: string; files: string[]; seq: number }> } | undefined> {
-    if (!this.contextSettings().skillReferences || !['recon', 'domain-solver', 'reference', 'static-analyst'].includes(binding.role)) return undefined;
-    const ownLoads = (this.sessionSkillLoads.get(binding.sessionID)?.skills ?? []).map(s => s.name);
-    // r36: a same-challenge Coordinator redirect cuts peer force: only peer loads recorded after it still relay to this session.
-    const lastRedirectSeq = binding.challengeId ? this.latestRedirectSeq(binding.challengeId) : null;
-    const peerLoads = binding.challengeId && binding.role !== 'static-analyst'
-      ? [...this.sessionSkillLoads.values()]
-          .filter(e => e.sessionID !== binding.sessionID && e.challengeId === binding.challengeId && ['recon', 'domain-solver', 'reference'].includes(e.role))
-          .flatMap(e => e.skills.filter(s => lastRedirectSeq === null || s.auditSeq > lastRedirectSeq).map(s => ({ name: s.name, order: e.order })))
-          .sort((a, b) => a.order - b.order)
-          .map(e => e.name)
-      : [];
-    const effective = new Map<string, 'load' | 'peer'>();
-    for (const name of peerLoads) if (!ownLoads.includes(name)) effective.set(name, 'peer');
-    for (const name of ownLoads) effective.set(name, 'load');
-    const loadedSkills = [...effective.keys()];
-    const texts = this.dispatchTexts.get(binding.sessionID) ?? [];
-    const lastSeq = texts.at(-1)?.seq ?? 0;
-    const state = this.effectiveSkillReferences(binding.sessionID);
-    // First delivery (or after compaction) reads every dispatch text of the session; a later one only texts newer than the last take,
-    // so a file that fell into `remaining` is sent again only when a new dispatch names it.
-    const namedBy = <F extends { file: string }>(files: F[], done: { seq: number } | undefined): F[] => {
-      const text = texts.filter(t => !done || t.seq > done.seq).map(t => t.text).join('\n');
-      return matchDispatchReferenceNames(text, files.map(f => f.file.replace(/\.md$/, ''))).map(b => files.find(f => f.file === `${b}.md`)!);
-    };
-    const groups: SkillReferenceGroup[] = [];
-    const touchedSkills = new Set<string>();
-    let presented: { peerRole: Set<string>; own: Set<string> } | undefined;
-    for (const name of loadedSkills) {
-      const files = await this.skillReferenceFiles(name);
-      const done = state.get(name);
-      const named = namedBy(files, done);
-      if (!done) {
-        if (named.length) {
-          touchedSkills.add(name);
-          groups.push({ name, files: named, listed: files.filter(f => !named.includes(f)), targeted: true, trigger: effective.get(name) });
-        } else if (files.reduce((sum, f) => sum + f.bytes, 0) > SKILL_REFERENCES_MAX_BYTES) {
-          // r36: an unnamed Skill over the cap is never blind-filled by alphabetical prefix; every file is listed and a later naming supplements it.
-          touchedSkills.add(name);
-          groups.push({ name, files: [], listed: files, targeted: false, trigger: effective.get(name) });
-        } else {
-          // r36: an unnamed peer relay is skipped when another same-role session of this challenge was already presented every file of it
-          // since the latest redirect; cross-role relays, namings and post-compaction re-sends are unaffected.
-          if (effective.get(name) === 'peer' && files.length) {
-            presented ??= this.auditView.presentedSkillFiles(binding, lastRedirectSeq);
-            const resend = files.some(f => presented!.own.has(`${name}/${f.file}`));
-            if (!resend && files.every(f => presented!.peerRole.has(`${name}/${f.file}`))) continue;
-          }
-          touchedSkills.add(name);
-          groups.push({ name, files, trigger: effective.get(name) });
-        }
-      } else {
-        const fresh = named.filter(f => !done.files.has(f.file));
-        if (fresh.length) {
-          touchedSkills.add(name);
-          groups.push({ name, files: fresh, targeted: true, trigger: effective.get(name) });
-        }
-      }
-    }
-    // Dispatch trigger: installed Skills no working-role session of this challenge has loaded; named files only, no fallback,
-    // so the model's discretionary `skill` call is no longer the gate between a coordinator naming and the reference body.
-    if (texts.length) {
-      const installed = await this.getInstalledSkills().catch(() => [] as InstalledSkill[]);
-      for (const skill of installed) {
-        if (loadedSkills.includes(skill.name)) continue;
-        const files = await this.skillReferenceFiles(skill.name);
-        if (!files.length) continue;
-        const done = state.get(skill.name);
-        const named = namedBy(files, done);
-        if (!done && !named.length) continue;
-        const fresh = named.filter(f => !(done?.files.has(f.file) ?? false));
-        if (fresh.length) {
-          touchedSkills.add(skill.name);
-          groups.push(done
-            ? { name: skill.name, files: fresh, targeted: true, trigger: 'dispatch' }
-            : { name: skill.name, files: fresh, listed: files.filter(f => !named.includes(f)), targeted: true, trigger: 'dispatch' });
-        }
-      }
-    }
-    if (!groups.length) return undefined;
-    const assembled = assembleSkillReferences(groups);
-    if (!assembled) return undefined;
-    const deliveredBySkill = new Map<string, string[]>();
-    for (const name of touchedSkills) deliveredBySkill.set(name, []);
-    for (const d of assembled.delivered) {
-      const list = deliveredBySkill.get(d.name) ?? [];
-      list.push(d.file);
-      deliveredBySkill.set(d.name, list);
-    }
-    const updates = [...deliveredBySkill.entries()].map(([name, files]) => ({ name, files, seq: lastSeq }));
-    return { assembled, updates };
-  }
-  /** Compaction replaced the visible history: forget committed and pending deliveries so the next projection carries the block again (dispatch namings are kept). */
-  private resetSkillReferences(sessionID: string): void {
-    this.skillReferencesDelivered.delete(sessionID);
-    this.skillReferencesPending.delete(sessionID);
-    this.contextPreparedSkillRefs.delete(sessionID);
-  }
-  private resolvePriorSkills(binding: Binding, installed: readonly InstalledSkill[]): PriorSkillsPayload | undefined {
-    if (!this.contextSettings().priorSkills || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return undefined;
-    const byName = new Map(installed.map(s => [s.name, s]));
-    const prior = [...this.sessionSkillLoads.values()]
-      .filter(e => e.sessionID !== binding.sessionID && e.challengeId === binding.challengeId && e.role === binding.role)
-      .sort((a, b) => b.order - a.order);
-    for (const entry of prior) {
-      const matched = entry.skills.map(s => byName.get(s.name)).filter((s): s is InstalledSkill => !!s);
-      if (matched.length > 0) {
-        return { note: PRIOR_SKILL_NOTE, records: matched.map(s => ({ name: s.name, version: `sha256:${s.sha256.slice(0, 12)}`, source: 'product' as const })) };
-      }
-    }
-    return undefined;
-  }
   private async prepareCoordinatorContext(binding:Binding,body:Record<string,unknown>,store:ExperienceStore) {
     const run=this.options.runId??'run',placement=body.placement,executions=this.executionSnapshot(),now=Date.now();
     const clean=this.cleaner(store);
@@ -1769,13 +1410,13 @@ export class ControlService {
     const workbook=coordinatorView(challenges,Math.floor(Math.max(0,this.options.expiresAt-now)/60000),clean,undefined,binding.role==='recovery-critic'?'recovery-critic':'coordinator');
     const settings=this.contextSettings();
     // The Recovery Critic gets the same method_index as the Coordinator, to check a skill/reference capabilityGap against what this run installed.
-    const installed=(binding.role==='coordinator'||binding.role==='recovery-critic')&&settings.methodIndex?await this.getInstalledSkills():[];
+    const installed=(binding.role==='coordinator'||binding.role==='recovery-critic')&&settings.methodIndex?await this.knowledge.getInstalledSkills():[];
     const methodIndex=formatMethodIndex(installed);
     // The intake digest is part of the version: a changed submission snapshot or challenge environment never leaves a stale `unchanged`.
-    const offline=await this.offlineCandidateMap(binding,clean);
+    const offline=await this.knowledge.offlineCandidateMap(binding,clean);
     // V5 §2.1.2: Coordinator Web candidates ride per challenge in the intake; the Recovery Critic gets one bounded block of its active challenges.
-    const web=binding.role==='coordinator'?await this.webCandidateMap():undefined;
-    const criticWebMap=binding.role==='recovery-critic'?await this.webCandidateMap(new Set(challenges.map(c=>c.id))):undefined;
+    const web=binding.role==='coordinator'?await this.knowledge.webCandidateMap():undefined;
+    const criticWebMap=binding.role==='recovery-critic'?await this.knowledge.webCandidateMap(new Set(challenges.map(c=>c.id))):undefined;
     const criticWeb:CriticWebKnowledgeBlock|undefined=criticWebMap?fitCriticWebKnowledgeBlock([...criticWebMap].map(([challenge,block])=>({challenge,candidates:block.candidates}))):undefined;
     const webHash=criticWeb?digest(criticWeb):undefined;
     // V8 §2.3.1: the Critic's own earlier notes, beside (not inside) the workbook; same version/delta rules as the Web block.
@@ -1786,7 +1427,7 @@ export class ControlService {
     const hostFacts=this.hostFacts(challenges.map(c=>c.id),Date.now()),hostFactsHash=hostFacts?digest(hostFacts):undefined;
     const current=coordinatorBase(workbook.view,digest),version=intakeHash||webHash||criticHistoryHash||hostFactsHash?digest({workbook:current.hash,...(intakeHash?{intake:intakeHash}:{}),...(webHash?{web:webHash}:{}),...(criticHistoryHash?{critic_history:criticHistoryHash}:{}),...(hostFactsHash?{host_facts:hostFactsHash}:{})}):current.hash,visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
-    ControlService.remember(this.coordinatorBases,binding.sessionID,version,{base:current,...(intakeHash?{intakeHash}:{}),...(webHash?{webHash}:{}),...(criticHistoryHash?{criticHistoryHash}:{}),...(hostFactsHash?{hostFactsHash}:{})},16);
+    remember(this.coordinatorBases,binding.sessionID,version,{base:current,...(intakeHash?{intakeHash}:{}),...(webHash?{webHash}:{}),...(criticHistoryHash?{criticHistoryHash}:{}),...(hostFactsHash?{hostFactsHash}:{})},16);
     this.projectionFailures.delete(binding.sessionID);
     if(placement!=='compacting'&&visible===version)return {version,unchanged:true};
     // Append-only: against a visible base only the changed entries/headers (and a changed intake) are sent; first, compaction and unknown bases get the full view.
@@ -1815,23 +1456,23 @@ export class ControlService {
     return {text,version};
   }
   private async prepareReferenceContext(binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
-    const installed=await this.getInstalledSkills();
+    const installed=await this.knowledge.getInstalledSkills();
     const methodIndex=this.contextSettings().methodIndex?formatMethodIndex(installed):[];
     const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     const placement=body.placement;
     const isInitialFull=!visible&&placement!=='compacting'&&!this.presentedSessions.has(binding.sessionID);
-    const priorSkills=isInitialFull&&binding.role==='reference'?this.resolvePriorSkills(binding,installed):undefined;
-    const skillRefsResult=placement==='compacting'?undefined:await this.takeSkillReferences(binding);
+    const priorSkills=isInitialFull&&binding.role==='reference'?this.skills.resolvePriorSkills(binding,installed):undefined;
+    const skillRefsResult=placement==='compacting'?undefined:await this.skills.takeSkillReferences(binding);
     const skillRefs=skillRefsResult?.assembled;
     // Workbook off: the Coordinator still receives the intake block (role-compression design §3.1), versioned by its digest.
     const store=this.options.experienceStore;
     const cleanText=this.cleaner(store);
-    const offline=await this.offlineCandidateMap(binding,cleanText);
-    const web=binding.role==='coordinator'?await this.webCandidateMap():undefined;
+    const offline=await this.knowledge.offlineCandidateMap(binding,cleanText);
+    const web=binding.role==='coordinator'?await this.knowledge.webCandidateMap():undefined;
     const intake=this.intakeProjection(binding,cleanText,offline,web);
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     if(signal?.aborted)throw new ControlDenied('rpc abandoned');
-    if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
+    if(placement==='compacting')this.skills.resetSkillReferences(binding.sessionID);
     if(methodIndex.length===0&&!priorSkills&&!skillRefs&&!intake){this.projectionFailures.delete(binding.sessionID);return {};}
     const version=digest({role:binding.role,method_index:methodIndex,...(intake?{intake:digest(intake)}:{})});
     this.projectionFailures.delete(binding.sessionID);
@@ -1925,9 +1566,9 @@ export class ControlService {
     const run=this.options.runId??'run',challenge=findChallenge(this.options.challenges??[],binding.challengeId),placement=body.placement,compacting=placement==='compacting';
     const store=this.options.experienceStore,settings=this.contextSettings();
     const clean=this.cleaner(store);
-    const methodIndex=settings.methodIndex?formatMethodIndex(await this.getInstalledSkills()):[];
-    const offline=await this.offlineCandidates(challenge,clean),web=await this.webCandidates(challenge);
-    const skillRefsResult=compacting?undefined:await this.takeSkillReferences(binding),skillRefs=skillRefsResult?.assembled;
+    const methodIndex=settings.methodIndex?formatMethodIndex(await this.knowledge.getInstalledSkills()):[];
+    const offline=await this.knowledge.offlineCandidates(challenge,clean),web=await this.knowledge.webCandidates(challenge);
+    const skillRefsResult=compacting?undefined:await this.skills.takeSkillReferences(binding),skillRefs=skillRefsResult?.assembled;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     if(signal?.aborted)throw new ControlDenied('rpc abandoned');
     // Read after the last await, so the workbook and the publications are of one moment.
@@ -1947,8 +1588,8 @@ export class ControlService {
     const webField=web?{web_knowledge_candidates:web}:{},webHash=web?digest(web):undefined,fixedHash=digest(fixed);
     const version=digest({role:binding.role,workbook:workbook?.view??null,publications,...fixed,...webField,...(closure?{closure}:{}),...(dispatchRefsHash?{dispatch_references:dispatchRefsHash}:{})});
     const base:StaticAnalystBase={fixed:fixedHash,workbook:workbook?workbookBase(workbook.view,digest):null,publications:new Map(publications.map(p=>[p.ref,digest(p)])),...(webHash?{webHash}:{}),...(closureHash?{closureHash}:{}),...(dispatchRefsHash?{dispatchRefsHash}:{})};
-    if(compacting)this.resetSkillReferences(binding.sessionID);
-    ControlService.remember(this.staticAnalystBases,binding.sessionID,version,base,16);
+    if(compacting)this.skills.resetSkillReferences(binding.sessionID);
+    remember(this.staticAnalystBases,binding.sessionID,version,base,16);
     this.projectionFailures.delete(binding.sessionID);
     const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     if(!compacting&&visible===version&&!skillRefs)return {version,unchanged:true};
@@ -2009,16 +1650,16 @@ export class ControlService {
     const settings=this.contextSettings(),summaryMode=settings.index==='summary';
     const clean=this.cleaner(store);
     const isMethodRole=binding.role==='recon'||binding.role==='domain-solver';
-    const installed=isMethodRole&&(settings.methodIndex||settings.priorSkills)?await this.getInstalledSkills():[];
+    const installed=isMethodRole&&(settings.methodIndex||settings.priorSkills)?await this.knowledge.getInstalledSkills():[];
     const methodIndex=isMethodRole&&settings.methodIndex?formatMethodIndex(installed):[];
     // V3 §2.2.2: advisory offline candidates, only when non-empty; versioned like method_index and sent only on full projections.
-    const offline=isMethodRole?await this.offlineCandidates(challenge,clean):undefined;
+    const offline=isMethodRole?await this.knowledge.offlineCandidates(challenge,clean):undefined;
     const offlineField=offline?{offline_knowledge_candidates:offline}:{};
     // V5 §2.1.2: advisory Web candidates of an online challenge (domain-solver only), versioned by their digest and sent on full projections,
     // compaction and any delta whose base saw a different block.
-    const webBlock=binding.role==='domain-solver'?await this.webCandidates(challenge):undefined;
+    const webBlock=binding.role==='domain-solver'?await this.knowledge.webCandidates(challenge):undefined;
     const webHash=webBlock?digest(webBlock):undefined;
-    const skillRefsResult=isMethodRole&&placement!=='compacting'?await this.takeSkillReferences(binding):undefined;
+    const skillRefsResult=isMethodRole&&placement!=='compacting'?await this.skills.takeSkillReferences(binding):undefined;
     const skillRefs=skillRefsResult?.assembled;
     const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,this.workbookHost(challenge,state.publications)):null;
     // V19 B3c: read after the last await so workbook and dispatch references come from one moment; zero reads without focus ids.
@@ -2036,8 +1677,8 @@ export class ControlService {
     const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;
     this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');
     if(signal?.aborted)throw new ControlDenied('rpc abandoned');
-    if(placement==='compacting')this.resetSkillReferences(binding.sessionID);
-    ControlService.remember(this.contextBases,binding.sessionID,version,{entries,state:stateHashes,publications:publicationHashes,experience:experienceHash,workbook:wbBase,summary:summaryHash,...(webHash?{webHash}:{}),...(dispatchRefsHash?{dispatchRefsHash}:{})},16);
+    if(placement==='compacting')this.skills.resetSkillReferences(binding.sessionID);
+    remember(this.contextBases,binding.sessionID,version,{entries,state:stateHashes,publications:publicationHashes,experience:experienceHash,workbook:wbBase,summary:summaryHash,...(webHash?{webHash}:{}),...(dispatchRefsHash?{dispatchRefsHash}:{})},16);
     this.projectionFailures.delete(binding.sessionID);
     // A pending one-shot skill_references block is never part of the version; it rides on the next projection even when the version is unchanged.
     if(placement!=='compacting'&&visible===version&&!skillRefs)return {version,unchanged:true};
@@ -2048,7 +1689,7 @@ export class ControlService {
     const webDelta=!!base&&base.webHash!==webHash&&!!webBlock;
     const dispatchRefsDelta=!!base&&base.dispatchRefsHash!==dispatchRefsHash&&!!dispatchRefs;
     const isInitialFull=!base&&!visible&&placement!=='compacting'&&!this.presentedSessions.has(binding.sessionID);
-    const priorSkills=isInitialFull&&isMethodRole?this.resolvePriorSkills(binding,installed):undefined;
+    const priorSkills=isInitialFull&&isMethodRole?this.skills.resolvePriorSkills(binding,installed):undefined;
     const changed=base?view.all.filter(e=>base.entries.get(e.id)!==entries.get(e.id)):[];
     const workbookPart=()=>{if(!workbook||!wbBase)return {};if(!base)return {workbook:workbook.view};const d=base.workbook?workbookDelta(workbook.view,wbBase,base.workbook):{mode:'full',...workbook.view};return d?{workbook:d}:{};};
     // Summary mode: same-fingerprint hints replace the index as the visible record of what was already tried.
@@ -2377,8 +2018,8 @@ export class ControlService {
     if (binding.challengeId) binding.workDir = this.roots(binding).workDir;
     this.bindings.set(sessionID, binding);
     this.dispatched.set(sessionID, { parent: info.parentID, role: info.agent, background: waiting.background === true });
-    this.dispatchTexts.delete(sessionID);
-    this.recordDispatchText(sessionID, waiting.dispatchText);
+    this.skills.dispatchTexts.delete(sessionID);
+    this.skills.recordDispatchText(sessionID, waiting.dispatchText);
     const execution = [...this.executions.values()].find(e => e.parent === info.parentID && e.callID === waiting.callID);
     if (execution && (execution.state === 'starting' || execution.state === 'running')) { execution.childID = sessionID; execution.state = 'running'; } // A settled execution is never revived by a late bind.
     this.record(sessionID, 'bind', true, undefined, { role: binding.role, via: 'dispatch', sdkParentID: info.parentID, sdkAgent: info.agent, callID: waiting.callID, challengeId: waiting.challengeId, sdkMs });
@@ -2927,7 +2568,7 @@ export class ControlService {
       // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
       const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
       // V5 §2.1.2: non-empty Web candidates per online challenge; the key is omitted when none.
-      const webEligible = this.webGuidanceOn() && (this.options.challenges ?? []).some(c => c.target !== null);
+      const webEligible = this.knowledge.webGuidanceOn() && (this.options.challenges ?? []).some(c => c.target !== null);
       // V18 WP-P2: current candidate readiness of each challenge's newest package, recomputed outside the serialized section.
       const packages = this.latestPackages();
       if (!hints.length && !webEligible && !packages.length) return reply;
@@ -2939,9 +2580,9 @@ export class ControlService {
           out = { ...out, readiness };
         }
         const undeliveredSkillRefs: Record<string, string[]> = {};
-        for (const [id, delivered] of hints) { const refs = (await this.undeliveredSkillRefs(delivered)).undelivered_skill_refs; if (refs?.length) undeliveredSkillRefs[id] = refs; }
+        for (const [id, delivered] of hints) { const refs = (await this.knowledge.undeliveredSkillRefs(delivered)).undelivered_skill_refs; if (refs?.length) undeliveredSkillRefs[id] = refs; }
         if (Object.keys(undeliveredSkillRefs).length) out = { ...out, undeliveredSkillRefs };
-        const web = webEligible ? await this.webCandidateMap().catch(() => undefined) : undefined;
+        const web = webEligible ? await this.knowledge.webCandidateMap().catch(() => undefined) : undefined;
         if (web) out = { ...out, webKnowledgeCandidates: Object.fromEntries(web) };
         return out;
       } };
@@ -3002,8 +2643,8 @@ export class ControlService {
         return {challenge:vChallenge,version:vVersion,...(vFocusIds?{focus_ids:[...vFocusIds]}:{}),...(warnings.length?{warnings}:{})};
       };
       // V5 §2.1.2: delivered files are read in the serial section; the candidate and installed-skill reads happen outside it.
-      const webRefs=role==='domain-solver'&&this.contextSettings().skillReferences&&this.webGuidanceOn()&&this.options.challenges?.find(c=>c.id===challenge)?.target;
-      const extras=async(hint:{deliveredFiles:Set<string>}|null,delivered:Set<string>|null)=>({...(hint?await this.undeliveredSkillRefs(hint.deliveredFiles):{}),...(delivered?await this.recommendedSkillRefs(challenge!,delivered):{})});
+      const webRefs=role==='domain-solver'&&this.contextSettings().skillReferences&&this.knowledge.webGuidanceOn()&&this.options.challenges?.find(c=>c.id===challenge)?.target;
+      const extras=async(hint:{deliveredFiles:Set<string>}|null,delivered:Set<string>|null)=>({...(hint?await this.knowledge.undeliveredSkillRefs(hint.deliveredFiles):{}),...(delivered?await this.knowledge.recommendedSkillRefs(challenge!,delivered):{})});
       if(version)return {execute:async()=>{await this.packages.candidateBytes(this.options.runId??'run',challenge!,version,()=>this.live(binding));
         const committed=await this.serial(commit);const hint=this.skillRefsHintState(role,challenge!),delivered=webRefs?this.auditView.deliveredFilesSinceRedirect(challenge!):null;
         return hint||delivered?{...committed,...await extras(hint,delivered)}:committed;}};
@@ -3313,7 +2954,7 @@ export class ControlService {
     if (this.knowledgeFunnelRecorded) return false;
     this.knowledgeFunnelRecorded = true;
     try {
-      const installed = await this.getInstalledSkills();
+      const installed = await this.knowledge.getInstalledSkills();
       this.record(this.rootId ?? '', 'knowledge.funnel', true, undefined, computeKnowledgeFunnel(this.audit, installed));
       return true;
     } catch { return false; }
@@ -3580,7 +3221,7 @@ export class ControlService {
               ...this.httpHopHooks(binding, target) });
             if(!captured) throw new ControlDenied('http capture');
             // V5 §2.1.2: closed reasons of the final response headers only (redirect hops are not observed).
-            this.observeWebHttpHeaders(challengeId,(response as {headers?:unknown}).headers);
+            this.knowledge.observeWebHttpHeaders(challengeId,(response as {headers?:unknown}).headers);
             operation.outcome={status:captured.http.status,bodySha256:createHash('sha256').update(captured.bytes).digest('hex'),bodyBytes:captured.bytes.length,complete:captured.complete};
             if(operation.execution) {this.outputSources.set(resource,{source:{...this.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:this.seq});operation.outputKeys=[resource];}
             result=operation.execution?{...response,resource}:response;
@@ -3599,7 +3240,7 @@ export class ControlService {
                   capture: (bytes, complete, http) => { captured = {bytes, complete, http}; },
                   ...this.httpHopHooks(binding, target) });
                 if (!captured) throw new ControlDenied('http capture');
-                this.observeWebHttpHeaders(challengeId, (response as { headers?: unknown }).headers);
+                this.knowledge.observeWebHttpHeaders(challengeId, (response as { headers?: unknown }).headers);
                 if (operation.execution) {
                   this.outputSources.set(itemResource, {source:{...this.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:this.seq});
                   (operation.outputKeys ??= []).push(itemResource);
@@ -3607,7 +3248,7 @@ export class ControlService {
                 return { ok: true, ...response, ...(operation.execution ? { resource: itemResource } : {}) };
               } catch (error) {
                 if (operation.controller.signal.aborted) return { ok: false, error: operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' };
-                if (error instanceof HttpRefused && error.code === 'connection reset') this.noteWebConnectionReset(challengeId);
+                if (error instanceof HttpRefused && error.code === 'connection reset') this.knowledge.noteWebConnectionReset(challengeId);
                 return { ok: false, error: error instanceof HttpRefused ? error.code : 'error',
                   ...(error instanceof HttpRefused && error.diagnostics ? { transport: error.diagnostics } : {}) };
               }
@@ -3798,7 +3439,7 @@ export class ControlService {
             operation.controller.signal.aborted ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'failed';
           this.settleResource(operation, reason);
           // V5 §2.1.2: only a managed single-request `connection reset` refusal counts; aborts, timeouts and cancellations never do.
-          if (name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && error.code === 'connection reset') this.noteWebConnectionReset(binding.challengeId!);
+          if (name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && error.code === 'connection reset') this.knowledge.noteWebConnectionReset(binding.challengeId!);
           // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
           const unreachable = reason === 'connection refused' ? this.reachability.fact(binding.challengeId!) : undefined;
           // Callback quota refusals keep their counters (scope, kind, count, limit) in the audit detail.
@@ -4143,7 +3784,7 @@ export class ControlService {
       this.checkDispatchTime(role);
       const version = decl?.version, focusIds = decl?.focusIds ? [...decl.focusIds] : undefined;
       this.deleteDeclaration(binding.sessionID, role);
-      this.recordDispatchText(child.sessionID, ControlService.dispatchText(args));
+      this.skills.recordDispatchText(child.sessionID, SkillDelivery.dispatchText(args));
       this.record(binding.sessionID, 'dispatch.resume', true, undefined, { role, taskId, challengeId: child.challengeId, declarationConsumed: decl !== undefined, ...(focusIds?.length ? { focus_ids: focusIds } : {}) });
       return { challengeId: child.challengeId, ...(version !== undefined ? { version } : {}), ...(focusIds?.length ? { focusIds } : {}) };
     }
@@ -4157,7 +3798,7 @@ export class ControlService {
     if(role==='static-analyst')this.checkStaticAnalystSlot(challengeId);
     this.checkDispatchTime(role);
     const version = decl?.version, focusIds = decl?.focusIds ? [...decl.focusIds] : undefined;
-    byRole.set(role, { callID, challengeId, background: args.background === true, ...(version !== undefined ? { version } : {}), ...(focusIds?.length ? { focusIds } : {}), dispatchText: ControlService.dispatchText(args) });
+    byRole.set(role, { callID, challengeId, background: args.background === true, ...(version !== undefined ? { version } : {}), ...(focusIds?.length ? { focusIds } : {}), dispatchText: SkillDelivery.dispatchText(args) });
     this.deleteDeclaration(binding.sessionID, role);
     this.record(binding.sessionID, 'dispatch.register', true, undefined, { role, callID, challengeId, ...(focusIds?.length ? { focus_ids: focusIds } : {}), argsFingerprint: fingerprintJson(args) });
     this.pending.set(binding.sessionID, byRole);
@@ -4355,7 +3996,7 @@ export class ControlService {
       const callID = typeof body.callID === 'string' ? body.callID : '';
       const name = callID ? this.pendingSkillCalls.get(`${sessionID}/${callID}`) : undefined;
       if (callID) this.pendingSkillCalls.delete(`${sessionID}/${callID}`);
-      if (name) this.recordCompletedSkill(this.bindings.get(sessionID), name, callID);
+      if (name) this.skills.recordCompletedSkill(this.bindings.get(sessionID), name, callID);
       return { ok: true };
     }
     if (isDispatchTool(body.tool)) {

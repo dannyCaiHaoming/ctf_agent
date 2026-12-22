@@ -278,7 +278,7 @@ describe('V14-2B only explicitly published artifacts of the challenge are visibl
     const f = fixture();
     await f.dispatch('a', { role: ROLE });
     await f.c.handle('a', 'process.event', { part: { type: 'tool', sessionID: 'a', messageID: 'm', callID: 'k', tool: 'skill', state: { status: 'completed', input: { name: 'synthetic-skill' } } } });
-    expect((f.c as any).sessionSkillLoads.get('a')?.size ?? 0).toBe(0);
+    expect((f.c as any).skills.sessionSkillLoads.get('a')?.size ?? 0).toBe(0);
   });
 });
 

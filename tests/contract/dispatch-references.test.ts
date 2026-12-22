@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
 import * as controlServiceModule from '../../apps/launcher/src/control-service.js';
+import type {
+  Role, DenialCategory, RunBudget, Binding, AuditRecord, SessionUsage, ControlClient, Message, ExecutionSalvageSummary, ControlOptions,
+  VerificationTarget, CriticHistoryProjectionEntry, ChallengeChannelSnapshot, BindingChannelSnapshot, StopBlocker, StopReadiness, ChallengePhase, CandidateReadiness
+} from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import {
   buildDispatchReferences, coordinatorView, isWorkbookSlotVisibleToRole, workbookView,
@@ -1293,14 +1296,16 @@ describe('V19 B3c T17: audit whitelist and progress-ledger focus_ids projection'
 // T18: public exports unchanged and existing view formats unaffected
 // ---------------------------------------------------------------------------------------------------------------
 
+// 公開型別匯出由 `npm run typecheck` 把關：少任何一個名稱，上方的 import type 即編譯失敗。
+type PublicControlTypes = [
+  Role, DenialCategory, RunBudget, Binding, AuditRecord, SessionUsage, ControlClient, Message, ExecutionSalvageSummary, ControlOptions,
+  VerificationTarget, CriticHistoryProjectionEntry, ChallengeChannelSnapshot, BindingChannelSnapshot, StopBlocker, StopReadiness, ChallengePhase, CandidateReadiness
+];
+const publicControlTypeCount: PublicControlTypes['length'] = 18;
+
 describe('V19 B3c T18: public exports unchanged and existing view formats regress cleanly', () => {
   it('keeps the exact control-service runtime export set and existing workbookView/coordinatorView shapes', () => {
     expect(Object.keys(controlServiceModule).sort()).toEqual(EXPECTED_CONTROL_RUNTIME_EXPORTS);
-    const source = readFileSync(new URL('../../apps/launcher/src/control-service.ts', import.meta.url), 'utf8');
-    const expectedTypes = ['Role', 'DenialCategory', 'RunBudget', 'Binding', 'AuditRecord', 'SessionUsage', 'ControlClient', 'Message', 'ExecutionSalvageSummary',
-      'ControlOptions', 'VerificationTarget', 'CriticHistoryProjectionEntry', 'ChallengeChannelSnapshot', 'BindingChannelSnapshot', 'StopBlocker', 'StopReadiness',
-      'ChallengePhase', 'CandidateReadiness'];
-    for (const name of expectedTypes) expect(source, name).toMatch(new RegExp(`export\\s+(?:type|interface)\\s+${name}\\b`));
     expect(Object.keys(controlServiceModule)).not.toContain('DeclarationRecord');
     expect(Object.keys(controlServiceModule)).not.toContain('ConsumedDeclaration');
 

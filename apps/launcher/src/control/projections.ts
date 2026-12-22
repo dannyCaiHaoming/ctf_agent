@@ -146,3 +146,11 @@ export function sanitizeCriticArtifactText(text: string, store: Pick<ExperienceS
 export const HOST_FACTS_MAX_BYTES = 1_024;
 /** V18: the Static Analyst's next admitted model call is its last (best effort: only a new context.prepare carries it). */
 export const STATIC_ANALYST_LAST_CALL = 'the next admitted model call is the last one allowed: return your findings in it';
+/** Audit/queue key of one prepared context delivery. */
+export function deliveryKey(d:{version?:unknown;placement?:unknown;messageID?:unknown;callID?:unknown}) {return JSON.stringify([d.version,d.placement,d.messageID??null,d.callID??null]);}
+/** Per-session bounded LRU insert: re-inserting moves the key to the newest position. */
+export function remember<V>(map:Map<string,Map<string,V>>,session:string,key:string,value:V,limit:number) {
+  const entries=map.get(session)??new Map<string,V>();entries.delete(key);entries.set(key,value);
+  while(entries.size>limit)entries.delete(entries.keys().next().value!);
+  map.set(session,entries);
+}

@@ -651,7 +651,7 @@ function webService(challenges: PreparedChallenge[], context?: Partial<ContextSe
   const idle = () => { for (const c of challenges) (service as any).executions.get(`ex-solver-${c.id}`).state = 'completed'; };
   bindRole('critic', 'recovery-critic');
   store.note({ run: 'A', challenge: challenges[0]!.id, session: `solver-${challenges[0]!.id}`, role: 'domain-solver', call: 'seed', message: 'm0' }, { slot: 'facts', text: 'seed fact' }, () => true);
-  const observe = (challenge: string, headers: unknown) => (service as any).observeWebHttpHeaders(challenge, headers);
+  const observe = (challenge: string, headers: unknown) => (service as any).knowledge.observeWebHttpHeaders(challenge, headers);
   return { service, store, skillRoot, observe, idle };
 }
 const tool = (service: ControlService, session: string, name: string, args: Record<string, unknown> = {}) => service.handle(session, 'tool.execute', { tool: name, args }) as Promise<any>;
@@ -743,7 +743,7 @@ describe('V5-1 control-service: Recovery Critic and Domain Solver projections', 
     only.observe('W', { via: '1.1 proxy' });
     const k = await prepare(only.service, 'critic', { messageID: 'k1', placement: 'chat.message' });
     expect(parseBody(k).web_knowledge_candidates).toBeDefined();
-    (only.service as any).webHttpSignals.clear();
+    (only.service as any).knowledge.webHttpSignals.clear();
     const gone = parseBody(await prepare(only.service, 'critic', { placement: 'tool.execute.after', callID: 'g', visibleVersion: k.version }));
     expect(gone.mode).toBe('full');
     expect(gone).not.toHaveProperty('web_knowledge_candidates');
@@ -782,8 +782,8 @@ describe('V5-1 control-service: Recovery Critic and Domain Solver projections', 
     expect(plain).not.toHaveProperty('web_knowledge_candidates');
 
     // Vanished block against a base that had one -> full without the field.
-    (service as any).webHttpSignals.clear();
-    (service as any).webMaterialSignalCache.set('W', Promise.resolve([]));
+    (service as any).knowledge.webHttpSignals.clear();
+    (service as any).knowledge.webMaterialSignalCache.set('W', Promise.resolve([]));
     const gone = parseBody(await prepare(service, 'solver-W', { placement: 'tool.execute.after', callID: 'g', visibleVersion: visible.version }));
     expect(gone.mode).toBe('full');
     expect(gone).not.toHaveProperty('web_knowledge_candidates');
@@ -850,7 +850,7 @@ describe('V5-1 control-service: challenge.assign, progress.read and switches', (
       expect(await tool(svc.service, 'root', 'progress.read')).not.toHaveProperty('webKnowledgeCandidates');
       svc.idle();
       expect(await tool(svc.service, 'root', 'challenge.assign', { role: 'domain-solver', challenge: 'W' })).not.toHaveProperty('recommended_skill_refs');
-      expect((svc.service as any).webHttpSignals.size).toBe(0);
+      expect((svc.service as any).knowledge.webHttpSignals.size).toBe(0);
     }
     const plain = { 'notes.txt': 'hello' };
     const on = webService([webChallenge('W', plain)]), off = webService([webChallenge('W', plain)], { webKnowledgeGuidance: false });
@@ -898,7 +898,7 @@ async function httpFixture(target: string) {
   let n = 0;
   const request = async (args: Record<string, unknown>) => { const callID = `r${++n}`; await c.handle('a', 'tool.before', { tool: 'ctf_http_request', callID, args }); return c.handle('a', 'tool.execute', { tool: 'http.request', args, callID }) as Promise<any>; };
   const batch = async (requests: object[]) => { const callID = `b${++n}`, args = { requests, timeout_ms: 5000 }; await c.handle('a', 'tool.before', { tool: 'ctf_http_batch', callID, args }); return c.handle('a', 'tool.execute', { tool: 'http.batch', args, callID }) as Promise<any>; };
-  const state = () => (c as any).webHttpSignals.get('W') as { reasons: Set<string>; connectionResets: number } | undefined;
+  const state = () => (c as any).knowledge.webHttpSignals.get('W') as { reasons: Set<string>; connectionResets: number } | undefined;
   return { c, request, batch, state };
 }
 

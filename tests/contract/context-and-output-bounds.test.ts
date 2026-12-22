@@ -329,7 +329,7 @@ describe('V18 knowledge.funnel aggregate', () => {
 
   it('an unreadable installed-skill list writes nothing and never throws (the replay reports unavailable)', async () => {
     const f = fixture();
-    vi.spyOn(f.service as any, 'getInstalledSkills').mockRejectedValue(new Error('synthetic unreadable'));
+    vi.spyOn((f.service as any).knowledge, 'getInstalledSkills').mockRejectedValue(new Error('synthetic unreadable'));
     await expect(f.service.recordKnowledgeFunnel()).resolves.toBe(false);
     expect(f.audit('knowledge.funnel')).toEqual([]);
   });

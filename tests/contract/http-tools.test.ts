@@ -1050,7 +1050,7 @@ describe('V8-1B host and plugin surfaces', () => {
       expect(JSON.parse((audits[i]!.detail as { error: string }).error)).toEqual({ phase: i ? 'response_body' : 'response_head', durationMs: expect.any(Number), bytesReceived: i ? 5 : 0, ...(i ? { statusCode: 206 } : {}) });
       for (const text of [error.message, error.detail!, JSON.stringify(audits[i])]) for (const leaked of [SECRET, target, '/head', '/body']) expect(text).not.toContain(leaked);
     }
-    expect((service as any).webHttpSignals.get('web')).toMatchObject({ connectionResets: 2 });
+    expect((service as any).knowledge.webHttpSignals.get('web')).toMatchObject({ connectionResets: 2 });
   });
 
   it('the longest possible hint stays within 115 characters', () => {
@@ -1119,7 +1119,7 @@ describe('V8-1B host and plugin surfaces', () => {
     expect(resources).toHaveLength(1);
     expect(resources[0]).toMatchObject({ state: 'settled', result: 'connection reset' });
     // 公開投影須累計兩次 reset 才會顯示，直接檢查計數以捕捉單次誤增。
-    const signals = service['webHttpSignals'];
+    const signals = service['knowledge']['webHttpSignals'];
     expect(signals.get('web')?.connectionResets ?? 0).toBe(0);
   });
 
