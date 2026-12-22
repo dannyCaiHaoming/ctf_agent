@@ -263,7 +263,7 @@ describe('V19 B3c T02: host focus_ids validation on both paths with zero side ef
     const rejectBoth = async (args: Record<string, unknown>, message: string) => {
       expect(await messageOf(f.before('root', 'ctf_challenge_assign', args))).toBe(`denied: dispatch: ${message}`);
       expect(await messageOf(f.exec('root', 'challenge.assign', args))).toBe(`denied: dispatch: ${message}`);
-      expect((f.c as any).declarations.size).toBe(0);
+      expect((f.c as any).declarationRecords.size).toBe(0);
       expect((f.c as any).pending.size).toBe(0);
       expect(f.c.audit.some(a => a.op === 'assign' && a.allow)).toBe(false);
     };
@@ -293,7 +293,7 @@ describe('V19 B3c T02: host focus_ids validation on both paths with zero side ef
       const expected = 'denied: dispatch: focus_ids requires an enabled challenge workbook';
       expect(await messageOf(f.before('root', 'ctf_challenge_assign', args))).toBe(expected);
       expect(await messageOf(f.exec('root', 'challenge.assign', args))).toBe(expected);
-      expect((f.c as any).declarations.size).toBe(0);
+      expect((f.c as any).declarationRecords.size).toBe(0);
       expect((f.c as any).pending.size).toBe(0);
     }
   });
@@ -318,9 +318,9 @@ describe('V19 B3c T03: role visibility boundaries in challenge.assign', () => {
       () => f.before('root', 'ctf_challenge_assign', { role: 'verifier', challenge: 'X', version: 'synthetic-version', focus_ids: [ids.facts] }),
       () => f.exec('root', 'challenge.assign', { role: 'verifier', challenge: 'X', version: 'synthetic-version', focus_ids: [ids.facts] })
     ]) expect(await messageOf(run())).toBe('denied: dispatch: focus_ids is not allowed for verifier');
-    expect((f.c as any).declarations.size).toBe(0);
+    expect((f.c as any).declarationRecords.size).toBe(0);
     expect(await messageOf(f.assign('recovery-critic', 'X', { focus_ids: [ids.facts] }))).toContain('role cannot accept challenge');
-    expect((f.c as any).declarations.size).toBe(0);
+    expect((f.c as any).declarationRecords.size).toBe(0);
   });
 
   it('recon accepts facts/hypotheses/refuted/questions and refuses candidate; engineer accepts only candidate', async () => {
@@ -669,7 +669,7 @@ describe('V19 B3c T09: declaration and execution cleanup', () => {
     await f.assign('domain-solver', 'X', { focus_ids: [fact] });
     expect(await f.unassign('domain-solver')).toEqual({ cleared: true });
     expect((f.c as any).getDeclaration('root', 'domain-solver')).toBeUndefined();
-    expect((f.c as any).declarations.size).toBe(0);
+    expect((f.c as any).declarationRecords.size).toBe(0);
     expect(await f.unassign('domain-solver')).toEqual({ cleared: false });
 
     // Start failure ends pending and Execution; a later dispatch without focus_ids has no residue.
@@ -709,7 +709,7 @@ describe('V19 B3c T09: declaration and execution cleanup', () => {
     expect((f.c as any).pending.size).toBeGreaterThan(0);
     f.c.bindings.get('root')!.expiresAt = 0;
     expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: true }))).toContain('binding lapsed');
-    expect((f.c as any).declarations.size).toBe(0);
+    expect((f.c as any).declarationRecords.size).toBe(0);
     expect((f.c as any).pending.size).toBe(0);
 
     const g = makeB3cFixture();
@@ -717,7 +717,7 @@ describe('V19 B3c T09: declaration and execution cleanup', () => {
     await g.assign('domain-solver', 'X', { focus_ids: [fact2] });
     await g.before('root', 'task', { subagent_type: 'domain-solver', background: true }, { callID: 'pending-stop' });
     await g.c.stopAll('test');
-    expect((g.c as any).declarations.size).toBe(0);
+    expect((g.c as any).declarationRecords.size).toBe(0);
     expect((g.c as any).pending.size).toBe(0);
   });
 });

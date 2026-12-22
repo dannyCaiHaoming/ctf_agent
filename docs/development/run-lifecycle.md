@@ -24,7 +24,7 @@ apps/
     launch.ts              run 生命週期入口（啟動、主迴圈、收尾）
     run-prep.ts            run 前題目與材料固定、可達性檢查
     control-service.ts     宿主控制平面（身份、預算、工具准入、審計）
-    control/               control-service 的下層：角色與拒絕契約、共用型別、純計算、投影；無狀態，不得反向匯入
+    control/               control-service 的下層：角色與拒絕契約、共用型別、純計算、投影、稽核唯讀查詢、用量帳；不得反向匯入
     control-rpc.ts         插件 ↔ 宿主的 loopback RPC
     workspace-tools.ts     受管 workspace 沙盒工具
     http-tools.ts / http-ledger.ts / target-reachability.ts

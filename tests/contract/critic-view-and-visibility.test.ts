@@ -691,7 +691,7 @@ function switchFixture({ budget = {} as Partial<RunBudget>, workbook = true, dis
   const warnings = async (role = SOLVER, extra: object = {}): Promise<string[] | undefined> => {
     const reply = await f.assign(role, extra);
     expect(reply.challenge).toBe('X');
-    expect((f.c as any).declarations.get('root').get(role)).toBe('X');
+    expect((f.c as any).declarationRecords.get('root').get(role)?.challenge).toBe('X');
     const audited = f.c.audit.filter(r => r.op === 'assign').at(-1)!.detail as { role: string; warnings?: string[] };
     expect(audited.role).toBe(role);
     expect(audited.warnings).toEqual(reply.warnings);

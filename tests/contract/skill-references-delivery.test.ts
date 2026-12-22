@@ -853,7 +853,7 @@ describe('r24 §4: commit and fault tolerance', () => {
     await note('X');
     vi.spyOn(service as any, 'getInstalledSkills').mockRejectedValue(new Error('synthetic unreadable skill root'));
     expect(await assign('X')).toEqual({challenge: 'X'});
-    expect((service as any).declarations.get('root')?.get('domain-solver')).toBe('X');
+    expect((service as any).declarationRecords.get('root')?.get('domain-solver')?.challenge).toBe('X');
     expect(service.audit.filter(a => a.op === 'assign' && a.allow).at(-1)?.detail).toMatchObject({role: 'domain-solver', challenge: 'X'});
   });
 

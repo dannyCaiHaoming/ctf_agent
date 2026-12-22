@@ -45,14 +45,16 @@ import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactS
 import { VerificationResults,fixEvidence } from './verification-results.js';
 import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts, type PackageManifest } from './candidate-package-tools.js';
 import { filePage } from './file-page.js';
-import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, evaluateContextPressure, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, requestSaturated, resolveRequestKind, validTokens as validUsageTokens, type ContextPressureDecisionFact, type SessionStatusLike } from './model-reliability.js';
+import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, evaluateContextPressure, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, requestSaturated, resolveRequestKind, type ContextPressureDecisionFact, type SessionStatusLike } from './model-reliability.js';
 import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, validateWorkspaceArgsShape, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots, type WorkspaceViewResult } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
-import { PROGRESS_NOTE_CHECKS_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, foldWorkbookAuditState, isPostCriticPending, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, workbookAuditKey, type CriticReview, type StopReasonCode } from './progress-ledger.js';
+import { PROGRESS_NOTE_CHECKS_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, foldWorkbookAuditState, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, workbookAuditKey, type CriticReview, type StopReasonCode } from './progress-ledger.js';
 import { DEFAULT_MIN_DISPATCH_REMAINING_MS, STOP_AND_REPORT_NOTICE, closingRoundMessage, decideRound, exploreRoundMessage, type ChallengeClosure, type DecisionEndReason, type RoundChallengeView, type RoundMode } from './run-lifecycle.js';
 import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, CHALLENGE_ROLES, PROCESS_RECORDING_ROLES, STATIC_ANALYST_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, isRole, DISPATCH, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, callbackSessionActiveHint, READ_PATH_HINT_WORKSPACE, READ_PATH_HINT_NO_WORKSPACE, CRITIC_UNPUBLISHED_RESOURCE_HINT, CRITIC_SETTLED_READ_GENERIC_HINT, transportHint, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_DENIED, SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL, ASYNC_JOBS_DENIAL, JOB_EXPLORATION_LIMIT, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES } from './control/policy.js';
-import { isOpenHypothesis, isOpenQuestion, isClosedQuestion, isProposedCandidate, validTokens, summarizeUsage, FAMILY_FINGERPRINT_VERSION, familyFingerprint, TELEMETRY_STATUS_KEYS, TELEMETRY_EXIT_CODES, TELEMETRY_PUBLISHED_REFS, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, localStopFor, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX, channelsHeader, compactChannels, childTruncationFacts, type CompletionNotice } from './control/execution-facts.js';
+import { isOpenHypothesis, isOpenQuestion, isClosedQuestion, isProposedCandidate, summarizeUsage, FAMILY_FINGERPRINT_VERSION, familyFingerprint, TELEMETRY_STATUS_KEYS, TELEMETRY_EXIT_CODES, TELEMETRY_PUBLISHED_REFS, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, localStopFor, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX, channelsHeader, compactChannels, childTruncationFacts, type CompletionNotice } from './control/execution-facts.js';
 import { FULL_INDEX_GUIDANCE, SUMMARY_GUIDANCE, FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, STOP_REVIEW_WITHOUT_IDS_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING, cleanWorkbookNote, skillReferencesAudit, auditDetail, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, criticArtifactText, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES, STATIC_ANALYST_LAST_CALL } from './control/projections.js';
+import { AuditView } from './control/audit-view.js';
+import { UsageLedger } from './control/usage-ledger.js';
 import type * as T from './control/types.js';
 import type { ChallengeTimeReserve, ConsumedDeclaration, DeclarationRecord, Execution, ExecutionTelemetry, Outside, ParentWakeOp, Preparation, ReconStop, ReconTurns, Resource, SettledOutcome, SolverClosure, StaticAnalystBase, SyncCall, TaskStopResult } from './control/types.js';
 
@@ -108,26 +110,6 @@ export class ControlService {
   private readonly pending = new Map<string, Map<Role, { callID: string; challengeId?: string; childID?: string; background?: boolean; version?: string; focusIds?: number[]; dispatchText?: string }>>();
   /** V19 B3c M1: single source of truth for declarations; the separate `versions` map is gone. */
   private readonly declarationRecords = new Map<string, Map<Role, DeclarationRecord>>();
-  /** Compatibility read-only facade over declarationRecords for existing white-box tests; never holds a second mutable copy. */
-  private get declarations(): {
-    readonly size: number;
-    get(parent: string): { readonly size: number; get(role: Role): string | undefined; has(role: Role): boolean; delete(role: Role): boolean } | undefined;
-  } {
-    const records = this.declarationRecords;
-    return {
-      get size() { return records.size; },
-      get: (parent: string) => {
-        const inner = records.get(parent);
-        if (!inner) return undefined;
-        return {
-          get size() { return inner.size; },
-          get: (role: Role) => inner.get(role)?.challenge,
-          has: (role: Role) => inner.has(role),
-          delete: (role: Role) => this.deleteDeclaration(parent, role),
-        };
-      },
-    };
-  }
   private getDeclaration(parent: string, role: Role): DeclarationRecord | undefined { return this.declarationRecords.get(parent)?.get(role); }
   private setDeclaration(parent: string, role: Role, record: DeclarationRecord): void {
     const inner = this.declarationRecords.get(parent) ?? new Map<Role, DeclarationRecord>();
@@ -170,10 +152,8 @@ export class ControlService {
   private readonly isolationNoticeAckMs: number;
   private readonly isolationWakeTimeoutMs: number;
   private readonly dispatched = new Map<string, { parent: string; role: Role; background: boolean }>();
-  private readonly usageMessages = new Map<string, Map<string, Message>>();
-  private readonly usageGaps = new Set<string>();
-  /** V20 §4.3: engine compaction usage per session, keyed by compaction id (deduplicated, monotonic max); never mixed into `usageMessages`. */
-  private readonly usageCompactions = new Map<string, Map<string, { status: NormalizedCompaction['status']; tokens?: { input: number; output: number; reasoning: number } }>>();
+  private readonly usage = new UsageLedger(this.bindings);
+  private readonly auditView: AuditView;
 
   private readonly resources = new Map<string, Resource>();
   /** V14, by resource key: resolves once a `job.run` has stored its terminal result and settled (or failed to start). Kept apart from Resource, which is snapshotted. */
@@ -247,7 +227,7 @@ export class ControlService {
     // V9-2: a Critic execution that ended without any admitted note reviewed nothing. It has no challenge binding, so the pending review signal is the
     // maximum over this run's challenges that still need one. A Critic that did write a note keeps the previous shape.
     // V14.1: notes are attributed to this execution, so an earlier note of a resumed session does not count for it.
-    if (e.role === 'recovery-critic' && !this.criticExecutionWroteNote(e, this.executionStartSeq(e.ref))) {
+    if (e.role === 'recovery-critic' && !this.auditView.criticExecutionWroteNote(e, this.auditView.executionStartSeq(e.ref))) {
       criticNotesWritten = 0;
       const pending = (this.options.challenges ?? []).filter(c => this.criticReviewRecommended(c.id, now, e.run)).map(c => this.closuresSinceReview(c.id));
       if (pending.length) { closuresSinceReview = Math.max(...pending); criticReviewRecommended = true; }
@@ -267,46 +247,7 @@ export class ControlService {
       // V19 Batch 4a: pure read of the cached evaluation; omitted unless this execution triggered context pressure.
       ...(() => { const contextPressure = this.executionContextPressure.get(e.ref) ?? undefined; return contextPressure ? { contextPressure } : {}; })() };
   }
-  /** V14.1: audit seq of the dispatch that created this execution; 0 when no such record exists, so every note of its session counts. */
-  private executionStartSeq(ref: string): number {
-    return this.audit.find(a => a.op === 'task.execution' && (a.detail as { ref?: unknown } | undefined)?.ref === ref)?.seq ?? 0;
-  }
-  /** V14.1: whether the Critic session of this execution wrote an admitted note after the execution was dispatched. */
-  private criticExecutionWroteNote(e: Execution, startSeq: number): boolean {
-    return e.childID !== undefined && this.audit.some(a => a.seq > startSeq && a.allow === true && a.op === 'progress.note' && a.role === 'recovery-critic' && a.sessionID === e.childID);
-  }
-  /**
-   * V14.1: whether the most recently dispatched recovery-critic execution of this run that has ended wrote no note. Dispatch order, not completion
-   * order, decides which one is the latest; a note of a Critic dispatched after it, even one still running, already answers the reminder.
-   */
-  private latestCriticZeroNote(run: string): boolean {
-    const critics: Array<{ e: Execution; seq: number }> = [];
-    for (const a of this.audit) {
-      if (a.op !== 'task.execution') continue;
-      const d = a.detail as { role?: unknown; ref?: unknown } | undefined;
-      const e = d?.role === 'recovery-critic' && typeof d.ref === 'string' ? this.executions.get(d.ref) : undefined;
-      if (e?.run === run) critics.push({ e, seq: a.seq });
-    }
-    const latest = critics.filter(c => c.e.state === 'completed' || c.e.state === 'failed' || c.e.state === 'cancelled').at(-1);
-    return latest !== undefined && !critics.some(c => c.seq >= latest.seq && this.criticExecutionWroteNote(c.e, c.seq));
-  }
-  /** r35: mirror progress-ledger.ts closuresSinceReview (non-time_reserve closures since latest applicable Critic note or proposed candidate). */
-  private closuresSinceReview(challenge: string): number {
-    let closures = 0;
-    for (const a of this.audit) {
-      if (!a.allow) continue;
-      const d = auditDetail(a);
-      if (a.op === 'progress.note' && a.role === 'recovery-critic') {
-        const noteCh = typeof d?.challenge === 'string' && d.challenge.trim() ? d.challenge.trim() : undefined;
-        if (noteCh === undefined || noteCh === challenge) closures = 0;
-      } else if (a.op === 'workbook.entry' && d?.challenge === challenge && d.slot === 'candidate' && (d.status === undefined || d.status === 'proposed')) {
-        closures = 0;
-      } else if (a.op === 'solver.closure' && d?.challengeId === challenge && d.trigger !== 'time_reserve') {
-        closures++;
-      }
-    }
-    return closures;
-  }
+  private closuresSinceReview(challenge: string): number { return this.auditView.closuresSinceReview(challenge); }
   /**
    * V5 §2.2.1: whether a Recovery Critic review is recommended before the same domain-solver route continues. Always false without an experience
    * store or with the workbook off (no candidate state and no Critic workbook view). Otherwise true only when, for this challenge, at least one
@@ -346,6 +287,7 @@ export class ControlService {
   private readonly toolContainers?: ToolContainers;
   private readonly disabledRoles: ReadonlySet<Role>;
   constructor(private readonly options: ControlOptions) {
+    this.auditView = new AuditView(this.audit, options);
     // V14: the opt-in is checked here too, so a directly constructed service has the same default as a launched run.
     this.disabledRoles = new Set([...(options.disabledRoles ?? []), ...(options.budget.allowParallelStaticAnalysis === true ? [] : ['static-analyst' as const])]);
     for (const [name, value] of [['isolationNoticeAckMs', options.isolationNoticeAckMs], ['isolationWakeTimeoutMs', options.isolationWakeTimeoutMs]] as const)
@@ -1176,51 +1118,13 @@ export class ControlService {
     if(lastReviewOrRedirectSeq!==null&&effectiveDeliverySeq<lastReviewOrRedirectSeq)return {deliveredFiles};
     return null;
   }
-  /** Audit `seq` of the latest admitted Coordinator `progress.note(route="redirect")` that applies to the challenge, or null. */
-  private latestRedirectSeq(challenge:string):number|null {
-    let last:number|null=null;
-    for(const a of this.audit) {
-      if(!a.allow||a.op!=='progress.note'||a.role!=='coordinator')continue;
-      const d=auditDetail(a);
-      if(d&&d.route==='redirect'&&this.coordinatorRedirectApplies(d,challenge)&&(last===null||a.seq>last))last=a.seq;
-    }
-    return last;
-  }
-  /**
-   * r36: `skill/ref.md` keys of admitted `context.presented` records. `peerRole`: other sessions of the same challenge and role after the
-   * latest applicable redirect (the dedup set for unnamed peer relays). `own`: this session at any time (a post-compaction re-send is never deduped).
-   */
-  private presentedSkillFiles(binding:Binding,lastRedirectSeq:number|null):{peerRole:Set<string>;own:Set<string>} {
-    const peerRole=new Set<string>(),own=new Set<string>();
-    for(const a of this.audit) {
-      if(!a.allow||a.op!=='context.presented')continue;
-      const d=auditDetail(a);
-      const sr=d?.skill_references as Record<string,unknown>|undefined;
-      if(!sr||!Array.isArray(sr.files))continue;
-      const keys=sr.files.filter((f):f is string=>typeof f==='string');
-      if(a.sessionID===binding.sessionID){for(const f of keys)own.add(f);continue;}
-      if(a.role!==binding.role||(d!.challenge??a.challengeId)!==binding.challengeId)continue;
-      if(lastRedirectSeq!==null&&a.seq<=lastRedirectSeq)continue;
-      for(const f of keys)peerRole.add(f);
-    }
-    return {peerRole,own};
-  }
+  private latestRedirectSeq(challenge:string):number|null { return this.auditView.latestRedirectSeq(challenge); }
   /** Installed reference files whose `skill/ref.md` key is not yet presented for the challenge; a failed installed-skill read folds into no hint. */
   private async undeliveredSkillRefs(deliveredFiles:ReadonlySet<string>):Promise<{undelivered_skill_refs?:string[]}> {
     const installed=await this.getInstalledSkills().catch(()=>[] as InstalledSkill[]);
     const refs=installed.flatMap(s=>s.references.filter(r=>!deliveredFiles.has(`${s.name}/${r}.md`)).map(r=>s.referenceNotes[r]?`${r} — ${s.referenceNotes[r]}`:r));
     return refs.length?{undelivered_skill_refs:refs}:{};
   }
-  /**
-   * Strict challenge attribution of a progress note (M2, r24, r32): a named note belongs to that challenge only; an unnamed note belongs to the
-   * only challenge of a single-challenge run and stays unattributed in a multi-challenge run; null never matches.
-   */
-  private challengeNoteAttributed(detail:Record<string,unknown>,challenge:string):boolean {
-    if(detail.challenge===undefined)return (this.options.challenges?.length??0)<=1;
-    return typeof detail.challenge==='string'&&detail.challenge===challenge;
-  }
-  /** One rule for whether a Coordinator `redirect` note applies to a challenge (M2 and r24). */
-  private coordinatorRedirectApplies(detail:Record<string,unknown>,challenge:string):boolean { return this.challengeNoteAttributed(detail,challenge); }
   /**
    * Role-review design §3.6 (M1/M3): non-blocking reminders on a Coordinator progress.note; the note itself is always accepted.
    * stop_and_report without skip_review_reason: unreviewed refutations, open hypotheses, open questions, post-Critic entries or (r28) working-role
@@ -1251,7 +1155,7 @@ export class ControlService {
           const lastCritic=provenance.lastCriticSeq;
           if(lastCritic!=null) {
             // V18 (MF-09): per-entry coverage, the same rule as stop readiness; a later note that does not cover an entry never hides it.
-            const postCritic=this.postCriticPendingEntries(run,ch,rows).filter(e=>(e.slot==='facts'||e.slot==='hypotheses')&&(e.role==='domain-solver'||e.role==='recon')).map(e=>e.id).sort((a,b)=>a-b);
+            const postCritic=this.auditView.postCriticPendingEntries(ch,rows).filter(e=>(e.slot==='facts'||e.slot==='hypotheses')&&(e.role==='domain-solver'||e.role==='recon')).map(e=>e.id).sort((a,b)=>a-b);
             // V12-3: while enough time is left, say so; a Critic review costs no job.
             const tr=postCritic.length?this.challengeTimeReserve(ch,now):undefined;
             const fits=tr&&tr.remainingBeforeReserveMin>=CRITIC_REREVIEW_MIN_MINUTES?` (remaining_before_reserve_min=${tr.remainingBeforeReserveMin} — enough time for a 0-job recovery-critic re-review)`:'';
@@ -1262,13 +1166,13 @@ export class ControlService {
             if(unreviewedWork.length)warnings.push(`${ch}: no applicable recovery-critic note yet for workbook entries [${unreviewedWork.join(',')}] — dispatch recovery-critic before stopping, or set skip_review_reason`);
           }
           // V18 (MF-09): questions answered or dropped after the latest applicable Critic note and not covered by a later one (reviewed_ids clears them).
-          const closures=this.postCriticPendingEntries(run,ch,rows).filter(isClosedQuestion).map(e=>e.id).sort((a,b)=>a-b);
+          const closures=this.auditView.postCriticPendingEntries(ch,rows).filter(isClosedQuestion).map(e=>e.id).sort((a,b)=>a-b);
           if(closures.length)warnings.push(`${ch}: post_critic_question_closures [${closures.slice(0,STOP_READINESS_CLOSED_QUESTIONS_MAX).join(',')}${closures.length>STOP_READINESS_CLOSED_QUESTIONS_MAX?',…':''}] — questions closed after the latest Critic review; dispatch recovery-critic to confirm them, or set skip_review_reason`);
           // r32: the latest Critic note attributed to this challenge recommended redirect with required_checks and no domain-solver dispatch was
           // registered for it afterwards. A Coordinator redirect note or a resumed session is not a new registration.
           const latestCritic=this.latestCriticNote(ch);
           const checks=latestCritic?.detail.route==='redirect'&&Array.isArray(latestCritic.detail.required_checks)?latestCritic.detail.required_checks:[];
-          if(latestCritic&&checks.length>0&&!this.domainDispatchedSince(ch,latestCritic.seq)) {
+          if(latestCritic&&checks.length>0&&!this.auditView.domainDispatchedSince(ch,latestCritic.seq)) {
             const tr=this.challengeTimeReserve(ch,now);
             const reserve=tr?` (time_reserve active=${tr.active}, effective_reserve_ms=${tr.effectiveReserveMs}, remaining_before_reserve_min=${tr.remainingBeforeReserveMin})`:'';
             warnings.push(`${ch}: latest recovery-critic note (seq ${latestCritic.seq}) recommended redirect (${checks.length} required_checks) with no later domain-solver dispatch registered for this challenge${reserve} — review redirect or set skip_review_reason`);
@@ -1461,16 +1365,6 @@ export class ControlService {
     return { defaultTimeoutMs: DEFAULT_TIMEOUT_MS, maxTimeoutMs: MAX_TIMEOUT_MS, maxBodyBytes: MAX_REQUEST_BODY, maxBodyPathBytes: MAX_BODY_PATH_BYTES, batchMax: HTTP_BATCH_MAX, bodyPacingEnabled,
       ...(bodyPacingEnabled ? { bodyPacingMaxDurationMs: MAX_BODY_PACING_DURATION_MS, bodyPacingMaxChunks: MAX_BODY_PACING_CHUNKS } : {}) };
   }
-  /** V12-3: successful `callback.create` calls per challenge, from the host-bound challenge of each audit record only. */
-  private callbackUsage(): { registeredByChallenge: Record<string, number>; totalRegistered: number } {
-    const counts = new Map<string, number>();
-    for (const a of this.audit) {
-      if (a.allow !== true || a.op !== 'tool.execute' || (a.detail as Record<string, unknown> | undefined)?.tool !== 'callback.create') continue;
-      if (typeof a.challengeId !== 'string' || a.challengeId.length === 0) continue;
-      counts.set(a.challengeId, (counts.get(a.challengeId) ?? 0) + 1);
-    }
-    return { registeredByChallenge: Object.fromEntries(counts), totalRegistered: [...counts.values()].reduce((sum, n) => sum + n, 0) };
-  }
   /**
    * Role-compression design §3.1: Coordinator-only, sanitized host facts of every prepared challenge, replacing the Intake subagent.
    * No statement body, host path, credential, URL query or userinfo. Lives outside the workbook (no 8K budget). Undefined for other roles.
@@ -1620,19 +1514,6 @@ export class ControlService {
     const out=new Map<string,WebKnowledgeBlock>();
     for(const c of this.options.challenges??[]){if(ids&&!ids.has(c.id))continue;const block=await this.webCandidates(c);if(block)out.set(c.id,block);}
     return out.size?out:undefined;
-  }
-  /** `skill/ref.md` keys presented for a challenge after its latest applicable Coordinator redirect. */
-  private deliveredFilesSinceRedirect(challenge:string):Set<string> {
-    const lastRedirectSeq=this.latestRedirectSeq(challenge),out=new Set<string>();
-    for(const a of this.audit) {
-      if(!a.allow||a.op!=='context.presented'||(lastRedirectSeq!==null&&a.seq<=lastRedirectSeq))continue;
-      const d=auditDetail(a);
-      const sr=d?.skill_references as Record<string,unknown>|undefined;
-      // V14: what a static-analyst was shown never counts as delivered to the solving roles.
-      if(!d||a.role==='static-analyst'||d.challenge!==challenge||!sr||!Array.isArray(sr.files))continue;
-      for(const f of sr.files)if(typeof f==='string')out.add(f);
-    }
-    return out;
   }
   /** V5 §2.1.2: undelivered candidate reference files for a domain-solver assign (at most 8), only with skill references and Web guidance on. */
   private async recommendedSkillRefs(challengeId:string,delivered:ReadonlySet<string>):Promise<{recommended_skill_refs?:string[]}> {
@@ -1795,7 +1676,7 @@ export class ControlService {
           // r36: an unnamed peer relay is skipped when another same-role session of this challenge was already presented every file of it
           // since the latest redirect; cross-role relays, namings and post-compaction re-sends are unaffected.
           if (effective.get(name) === 'peer' && files.length) {
-            presented ??= this.presentedSkillFiles(binding, lastRedirectSeq);
+            presented ??= this.auditView.presentedSkillFiles(binding, lastRedirectSeq);
             const resend = files.some(f => presented!.own.has(`${name}/${f.file}`));
             if (!resend && files.every(f => presented!.peerRole.has(`${name}/${f.file}`))) continue;
           }
@@ -2378,81 +2259,13 @@ export class ControlService {
     }
   }
 
-  get observed(): number {
-    const total = this.usageSnapshot().total;
-    return total.input + total.output + total.reasoning;
-  }
+  get observed(): number { return this.usage.observed; }
 
-  /** SDK identities only; a later aborted/empty reading cannot erase previously reported consumption. */
-  observeUsage(sessionID: string, messages: Message[], compactions: readonly NormalizedCompaction[] = []): void {
-    if (!this.bindings.has(sessionID)) throw new Error('usage session not bound');
-    this.observeCompactionUsage(sessionID, compactions);
-    const known = this.usageMessages.get(sessionID) ?? new Map<string, Message>();
-    this.usageMessages.set(sessionID, known);
-    const seen = new Set<string>();
-    for (const message of messages) {
-      const { info } = message;
-      if (info.role !== 'assistant') continue;
-      if (!info.id || info.sessionID !== sessionID) { this.usageGaps.add(sessionID); continue; }
-      seen.add(info.id);
-      const previous = known.get(info.id)?.info;
-      const tokens = validTokens(info.tokens) ? {
-        input: Math.max(previous?.tokens?.input ?? 0, info.tokens.input),
-        output: Math.max(previous?.tokens?.output ?? 0, info.tokens.output),
-        reasoning: Math.max(previous?.tokens?.reasoning ?? 0, info.tokens.reasoning)
-      } : undefined;
-      if ((!validTokens(info.tokens) && info.tokens !== undefined) || (!info.tokens && previous?.tokens) || info.error) this.usageGaps.add(sessionID);
-      known.set(info.id, { info: { ...info, tokens: tokens ?? previous?.tokens } });
-    }
-    if ([...known.keys()].some(id => !seen.has(id))) this.usageGaps.add(sessionID);
-  }
+  observeUsage(sessionID: string, messages: Message[], compactions: readonly NormalizedCompaction[] = []): void { this.usage.observeUsage(sessionID, messages, compactions); }
 
-  /**
-   * V20 §4.3: completed and failed compactions both spent tokens, so both count toward the session's usage and the observable budget.
-   * Same id counts once and only ever grows; a terminal state never goes back to running. A terminal compaction without legal tokens is
-   * reported as incomplete by `usageSnapshot` (never as 0); a running one is simply not finished yet and flags nothing.
-   */
-  private observeCompactionUsage(sessionID: string, compactions: readonly NormalizedCompaction[]): void {
-    if (!compactions.length) return;
-    const known = this.usageCompactions.get(sessionID) ?? new Map();
-    this.usageCompactions.set(sessionID, known);
-    for (const c of compactions) {
-      if (!c.id) continue;
-      const previous = known.get(c.id);
-      const t = c.tokens;
-      const tokens = validUsageTokens(t) ? {
-        input: Math.max(previous?.tokens?.input ?? 0, t.input), output: Math.max(previous?.tokens?.output ?? 0, t.output),
-        reasoning: Math.max(previous?.tokens?.reasoning ?? 0, t.reasoning) } : previous?.tokens;
-      known.set(c.id, { status: previous && previous.status !== 'running' && c.status === 'running' ? previous.status : c.status, ...(tokens ? { tokens } : {}) });
-    }
-  }
+  markUsageIncomplete(sessionID: string): void { this.usage.markUsageIncomplete(sessionID); }
 
-  /** A failed SDK read leaves known usage intact and makes the snapshot a lower bound. */
-  markUsageIncomplete(sessionID: string): void {
-    if (!this.bindings.has(sessionID)) throw new Error('usage session not bound');
-    this.usageGaps.add(sessionID);
-  }
-
-  usageSnapshot(): { sessions: Record<string, SessionUsage>; total: SessionUsage } {
-    const sessions: Record<string, SessionUsage> = {};
-    const total: SessionUsage = { assistantMessages: 0, availability: 'unavailable', input: 0, output: 0, reasoning: 0, incomplete: false };
-    for (const id of this.bindings.keys()) {
-      const usage = summarizeUsage([...(this.usageMessages.get(id)?.values() ?? [])]);
-      // V20: compaction calls add to the token sums only; `assistantMessages` stays a count of assistant messages.
-      for (const c of this.usageCompactions.get(id)?.values() ?? []) {
-        if (c.tokens) { usage.availability = 'reported'; usage.input += c.tokens.input; usage.output += c.tokens.output; usage.reasoning += c.tokens.reasoning; }
-        else if (c.status !== 'running') usage.incomplete = true;
-      }
-      usage.incomplete ||= this.usageGaps.has(id);
-      sessions[id] = usage;
-      total.assistantMessages += usage.assistantMessages;
-      total.input += usage.input; total.output += usage.output; total.reasoning += usage.reasoning;
-      total.incomplete ||= usage.incomplete;
-      if (usage.availability === 'reported') total.availability = 'reported';
-    }
-    if (!this.bindings.size) total.incomplete = true;
-    return { sessions, total };
-  }
+  usageSnapshot(): { sessions: Record<string, SessionUsage>; total: SessionUsage } { return this.usage.usageSnapshot(); }
 
   private record(sessionID: string, op: string, allow: boolean, reason?: string, detail?: unknown): number {
     const binding = this.bindings.get(sessionID);
@@ -3109,7 +2922,7 @@ export class ControlService {
         usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),
         // V19 Batch 4b (A4): protocol capabilities only when non-null; challenge.list intentionally keeps callback: availability().
         ...(callbackCapabilities?{callbackCapabilities}:{}),
-        httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.callbackUsage(),timeReserve:timeReserve??{configured:false,active:false},channels:this.progressChannels(binding),phase:Object.fromEntries((this.options.challenges??[]).map(c=>[c.id,this.challengePhase(c.id)])),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
+        httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.auditView.callbackUsage(),timeReserve:timeReserve??{configured:false,active:false},channels:this.progressChannels(binding),phase:Object.fromEntries((this.options.challenges??[]).map(c=>[c.id,this.challengePhase(c.id)])),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
       // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
       // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
       const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
@@ -3183,7 +2996,7 @@ export class ControlService {
         const warnings=vRole==='domain-solver'&&this.criticReviewRecommended(vChallenge,now)
           ?[redactProgressText(`${vChallenge}: closures_since_review=${this.closuresSinceReview(vChallenge)} with no candidate and no recovery-critic review since closure — dispatch recovery-critic (0 jobs, read-only) before continuing the same domain-solver route`,this.options.redactions)]:[];
         // V14.1: non-blocking too, and independent of the closure signal; silent once the time reserve is active.
-        if(vRole==='domain-solver'&&this.latestCriticZeroNote(this.options.runId??'run')&&!this.challengeTimeReserve(vChallenge,now)?.active)
+        if(vRole==='domain-solver'&&this.auditView.latestCriticZeroNote(this.options.runId??'run',this.executions)&&!this.challengeTimeReserve(vChallenge,now)?.active)
           warnings.push(redactProgressText(`${vChallenge}: latest recovery-critic execution ended with 0 progress.note (critic_notes_written=0) — dispatch a new recovery-critic session before continuing domain-solver`,this.options.redactions));
         this.record(binding.sessionID,'assign',true,undefined,{role:vRole,challenge:vChallenge,version:vVersion,...(vFocusIds?{focus_ids:[...vFocusIds]}:{}),...(warnings.length?{warnings}:{})});
         return {challenge:vChallenge,version:vVersion,...(vFocusIds?{focus_ids:[...vFocusIds]}:{}),...(warnings.length?{warnings}:{})};
@@ -3192,11 +3005,11 @@ export class ControlService {
       const webRefs=role==='domain-solver'&&this.contextSettings().skillReferences&&this.webGuidanceOn()&&this.options.challenges?.find(c=>c.id===challenge)?.target;
       const extras=async(hint:{deliveredFiles:Set<string>}|null,delivered:Set<string>|null)=>({...(hint?await this.undeliveredSkillRefs(hint.deliveredFiles):{}),...(delivered?await this.recommendedSkillRefs(challenge!,delivered):{})});
       if(version)return {execute:async()=>{await this.packages.candidateBytes(this.options.runId??'run',challenge!,version,()=>this.live(binding));
-        const committed=await this.serial(commit);const hint=this.skillRefsHintState(role,challenge!),delivered=webRefs?this.deliveredFilesSinceRedirect(challenge!):null;
+        const committed=await this.serial(commit);const hint=this.skillRefsHintState(role,challenge!),delivered=webRefs?this.auditView.deliveredFilesSinceRedirect(challenge!):null;
         return hint||delivered?{...committed,...await extras(hint,delivered)}:committed;}};
       const committed=commit();
       // r21: the committed declaration is unchanged; only the installed-skill read happens outside the queue.
-      const hint=this.skillRefsHintState(role,challenge!),delivered=webRefs?this.deliveredFilesSinceRedirect(challenge!):null;
+      const hint=this.skillRefsHintState(role,challenge!),delivered=webRefs?this.auditView.deliveredFilesSinceRedirect(challenge!):null;
       return hint||delivered?{execute:async()=>({...committed,...await extras(hint,delivered)})}:committed;
     }
     if(name==='verification.read') {
@@ -3365,29 +3178,6 @@ export class ControlService {
     }
     return { ...(challengeSnapshot ? { challenge: challengeSnapshot } : {}), ...(bindingSnapshot ? { binding: bindingSnapshot } : {}) };
   }
-  /** V18: applicable Critic reviews of a challenge, in audit order (admitted Recovery Critic progress.note records only). */
-  private criticReviewsFor(challenge: string): CriticReview[] {
-    const reviews: CriticReview[] = [];
-    for (const a of this.audit) {
-      if (!a.allow || a.op !== 'progress.note' || a.role !== 'recovery-critic') continue;
-      const review = criticReviewOf(a.seq, (auditDetail(a) ?? {}));
-      if (criticReviewApplies(review, challenge)) reviews.push(review);
-    }
-    return reviews;
-  }
-  /** V18: active terminal workbook entries written after an applicable Critic note and not covered by a later one (MF-09), with their audit seq. */
-  private postCriticPendingEntries(run: string, challenge: string, rows: any[]): Array<ReturnType<typeof activeEntries>[number] & { seq: number }> {
-    const reviews = this.criticReviewsFor(challenge), entrySeq = new Map<number, number>();
-    for (const a of this.audit) {
-      const d = auditDetail(a);
-      if (a.allow && a.op === 'workbook.entry' && a.role !== 'recovery-critic' && d && d.challenge === challenge && typeof d.id === 'number') entrySeq.set(d.id, a.seq);
-    }
-    void run;
-    return activeEntries(rows).flatMap(e => {
-      const seq = entrySeq.get(e.id);
-      return seq !== undefined && isPostCriticPending({ id: e.id, challenge, seq }, reviews) ? [{ ...e, seq }] : [];
-    });
-  }
   /**
    * V18 WP-P1: read-only stop readiness of one challenge. Exempt when solved by a trusted result, the target is confirmed unreachable or the time
    * reserve is active. Blocker sets are computed in full first; the visible ids are trimmed afterwards (16 in all, 8 closed questions).
@@ -3396,12 +3186,12 @@ export class ControlService {
     const run = this.options.runId ?? 'run', store = this.options.experienceStore, workbook = !!store && this.contextSettings().workbook;
     const ids: Record<StopBlocker, number[]> = Object.fromEntries(STOP_BLOCKERS.map(code => [code, []])) as unknown as Record<StopBlocker, number[]>;
     const counts: Record<StopBlocker, number> = Object.fromEntries(STOP_BLOCKERS.map(code => [code, 0])) as Record<StopBlocker, number>;
-    const reviews = this.criticReviewsFor(challengeId);
+    const reviews = this.auditView.criticReviewsFor(challengeId);
     if (workbook) {
       const rows = store!.allRecords(run, challengeId), active = activeEntries(rows), { allUnreviewedRefutations } = this.auditProvenance(run, challengeId, rows);
       const refutation = (e: { slot: string; status?: string }) => e.slot === 'refuted' || (e.slot === 'hypotheses' && e.status === 'refuted');
       ids.unreviewed_refutations = [...allUnreviewedRefutations];
-      const pending = this.postCriticPendingEntries(run, challengeId, rows).filter(e => e.role !== 'recovery-critic');
+      const pending = this.auditView.postCriticPendingEntries(challengeId, rows).filter(e => e.role !== 'recovery-critic');
       ids.post_critic_closed_questions = pending.filter(isClosedQuestion).map(e => e.id);
       ids.post_critic_entries = pending.filter(e => !refutation(e) && !isClosedQuestion(e)).map(e => e.id);
       ids.open_hypotheses = active.filter(isOpenHypothesis).map(e => e.id);
@@ -3411,8 +3201,8 @@ export class ControlService {
     for (const code of STOP_BLOCKERS) counts[code] = ids[code].length;
     if (!this.disabledRoles.has('recovery-critic') && reviews.length === 0) counts.no_critic_review = 1;
     const latestCritic = this.latestCriticNote(challengeId);
-    if (latestCritic?.detail.route === 'redirect' && !this.domainDispatchedSince(challengeId, latestCritic.seq)) counts.critic_redirect_unexecuted = 1;
-    if (this.latestCriticZeroNote(run)) counts.latest_critic_zero_note = 1;
+    if (latestCritic?.detail.route === 'redirect' && !this.auditView.domainDispatchedSince(challengeId, latestCritic.seq)) counts.critic_redirect_unexecuted = 1;
+    if (this.auditView.latestCriticZeroNote(run,this.executions)) counts.latest_critic_zero_note = 1;
     // Trim only after the full sets: closed questions first (at most 8), then the other codes in fixed order up to 16 ids in all.
     let room = STOP_READINESS_IDS_MAX, overflow = false;
     const visible: Partial<Record<StopBlocker, number[]>> = {};
@@ -3576,35 +3366,7 @@ export class ControlService {
       return proposed || (version !== undefined && !records.some(r => r.challenge === id && r.version === version));
     });
   }
-  /** Admitted Recovery Critic notes attributed to a challenge (strict attribution, not criticReviewApplies), in audit order, with their audit seq. */
-  private attributedCriticNotes(challenge: string): Array<{ seq: number; detail: Record<string, unknown> }> {
-    const notes: Array<{ seq: number; detail: Record<string, unknown> }> = [];
-    for (const a of this.audit) {
-      if (!a.allow || a.op !== 'progress.note' || a.role !== 'recovery-critic') continue;
-      const detail = (auditDetail(a) ?? {});
-      if (this.challengeNoteAttributed(detail, challenge)) notes.push({ seq: a.seq, detail });
-    }
-    return notes;
-  }
-  /** The latest Critic note attributed to a challenge (any route), with its audit seq; the stop warnings judge this one (their rule is unchanged). */
-  private latestCriticNote(challenge: string): { seq: number; detail: Record<string, unknown> } | undefined {
-    return this.attributedCriticNotes(challenge).at(-1);
-  }
-  /** Whether a domain-solver dispatch was registered for the challenge after audit `seq`; a Coordinator redirect note or a resumed session is not a registration. */
-  private domainDispatchedSince(challenge: string, seq: number): boolean {
-    return this.audit.some(a => a.seq > seq && a.allow && a.op === 'dispatch.register'
-      && (a.detail as Record<string, unknown> | undefined)?.role === 'domain-solver' && (a.detail as Record<string, unknown> | undefined)?.challengeId === challenge);
-  }
-  /** V21 (設計 §4): the latest attributed Critic `redirect` that carries required_checks; later non-redirect notes do not hide it, only a newer redirect replaces it. */
-  private latestCriticRedirectWithChecks(challenge: string): { seq: number; checks: string[] } | undefined {
-    let latest: { seq: number; checks: string[] } | undefined;
-    for (const { seq, detail } of this.attributedCriticNotes(challenge)) {
-      if (detail.route !== 'redirect' || !Array.isArray(detail.required_checks)) continue;
-      const checks = detail.required_checks.filter((c): c is string => typeof c === 'string' && c.length > 0);
-      if (checks.length) latest = { seq, checks };
-    }
-    return latest;
-  }
+  private latestCriticNote(challenge: string) { return this.auditView.latestCriticNote(challenge); }
   /** Channels with remaining capacity, as the same host facts `anyActiveObservationChannel` is built from. */
   private availableChannelNames(challenge: string): string[] {
     const c = this.channelCapabilities(undefined, challenge).challenge;
@@ -3615,13 +3377,13 @@ export class ControlService {
   }
   private roundChallengeView(challenge: string, store: ExperienceStore | undefined, clean: (text: string) => string): RoundChallengeView {
     const run = this.options.runId ?? 'run', view: RoundChallengeView = { id: challenge, channels: this.availableChannelNames(challenge), requiredChecks: [], closedQuestionIds: [], openQuestionIds: [], openHypothesisIds: [] };
-    const note = this.latestCriticRedirectWithChecks(challenge);
+    const note = this.auditView.latestCriticRedirectWithChecks(challenge);
     const requiredChecks = (note?.checks ?? []).slice(0, PROGRESS_NOTE_CHECKS_MAX).map(clean);
     const withChecks = note && requiredChecks.length ? { requiredChecks, experimentsSinceCheckNote: this.settledExperiments.filter(e => e.challengeId === challenge && e.seq > note.seq).length } : {};
     if (!store || !this.contextSettings().workbook) return { ...view, ...withChecks };
     const rows = store.allRecords(run, challenge), active = activeEntries(rows);
     return { ...view, ...withChecks,
-      closedQuestionIds: this.postCriticPendingEntries(run, challenge, rows).filter(isClosedQuestion).map(e => e.id).sort((a, b) => a - b),
+      closedQuestionIds: this.auditView.postCriticPendingEntries(challenge, rows).filter(isClosedQuestion).map(e => e.id).sort((a, b) => a - b),
       openQuestionIds: active.filter(isOpenQuestion).map(e => e.id),
       openHypothesisIds: active.filter(isOpenHypothesis).map(e => e.id) };
   }
@@ -4371,7 +4133,7 @@ export class ControlService {
       if (decl !== undefined && decl.challenge !== child.challengeId) throw new ControlDenied('dispatch', 'declared challenge differs from resumed session');
       if (role === 'domain-solver') this.checkSolverSlot(child.challengeId, child.sessionID);
       if (role === 'static-analyst') this.checkStaticAnalystSlot(child.challengeId, child.sessionID);
-      if (role === 'domain-solver' && child.challengeId && this.solverPredatesRedirect(child))
+      if (role === 'domain-solver' && child.challengeId && this.auditView.solverPredatesRedirect(child))
         throw new ControlDenied('dispatch', 'domain-solver session predates latest redirect', 'dispatch a fresh domain-solver without task_id');
       // V20 §4.4: refused before any declaration is consumed, like the redirect check above. A saturated, never-compacted session cannot shrink,
       // so resuming it (any role) would only buy another truncated turn; the hint names the way out.
@@ -4402,23 +4164,6 @@ export class ControlService {
     return { ...(challengeId !== undefined ? { challengeId } : {}), ...(version !== undefined ? { version } : {}), ...(focusIds?.length ? { focusIds } : {}) };
   }
 
-  /**
-   * Role-review design §3.6 (M2): a domain-solver session created before the latest Coordinator `redirect` for its challenge is not resumed.
-   * Pure audit sequence: legacy redirects without a challenge apply only in single-challenge runs; a child with no creation record is never blocked.
-   */
-  private solverPredatesRedirect(child: Binding): boolean {
-    let redirectSeq: number | null = null, registerSeq: number | null = null, bindSeq: number | null = null;
-    for (const a of this.audit) {
-      if (!a.allow) continue;
-      const d = (auditDetail(a) ?? {});
-      if (a.op === 'progress.note' && a.role === 'coordinator' && d.route === 'redirect'
-        && child.challengeId !== undefined && this.coordinatorRedirectApplies(d, child.challengeId)) redirectSeq = a.seq;
-      if (a.op === 'dispatch.register' && child.dispatchCallID !== undefined && d.callID === child.dispatchCallID && registerSeq === null) registerSeq = a.seq;
-      if (a.op === 'bind' && a.sessionID === child.sessionID && bindSeq === null) bindSeq = a.seq;
-    }
-    const createdSeq = registerSeq ?? bindSeq;
-    return redirectSeq !== null && createdSeq !== null && redirectSeq > createdSeq;
-  }
 
   /** The only place a synchronous call ends its execution; a terminal or cancelled execution is never revived or overwritten by a late event. */
   private settleSync(c: SyncCall, state: 'completed' | 'failed' | 'cancelled'): void {

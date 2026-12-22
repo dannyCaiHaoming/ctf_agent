@@ -25,7 +25,7 @@ function assignFixture({ budget = {} as Partial<RunBudget>, workbook = true, dis
   const warnings = async (role = SOLVER, extra: object = {}): Promise<string[] | undefined> => {
     const reply = await f.assign(role, extra);
     expect(reply.challenge).toBe('X');
-    expect((f.c as any).declarations.get('root').get(role)).toBe('X');
+    expect((f.c as any).declarationRecords.get('root').get(role)?.challenge).toBe('X');
     const audited = f.c.audit.filter(r => r.op === 'assign').at(-1)!.detail as { role: string; warnings?: string[] };
     expect(audited.role).toBe(role);
     expect(audited.warnings).toEqual(reply.warnings);
@@ -322,7 +322,7 @@ describe('V5-2 Closure-to-Critic signal', () => {
       expect(reply).toEqual({ challenge: 'X', warnings: [WARNING(1)] });
       expect(f.service.audit.filter(a => a.op === 'assign').at(-1)!.detail).toMatchObject({ role: 'domain-solver', challenge: 'X', warnings: [WARNING(1)] });
       // Never blocks: the declaration is committed.
-      expect((f.service as any).declarations.get('root').get('domain-solver')).toBe('X');
+      expect((f.service as any).declarationRecords.get('root').get('domain-solver')?.challenge).toBe('X');
       // Other roles never get warnings.
       expect(await f.assign('X', 'recon')).toEqual({ challenge: 'X' });
       f.recordClosure('X', 'stagnation');

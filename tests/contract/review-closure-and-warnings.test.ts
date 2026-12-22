@@ -358,7 +358,7 @@ describe('P0-A: engineer dispatch requires an active proposed candidate', () => 
 
     const cand = await note('solver-a', {slot: 'candidate', text: 'synthetic candidate'});
     await expect(assign(service, 'engineer')).resolves.toBeDefined();
-    (service as any).declarations.get('root')?.delete('engineer');
+    (service as any).deleteDeclaration('root','engineer');
 
     await note('solver-a', {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: cand.id});
     await expect(assign(service, 'engineer')).rejects.toThrow(REASON);

@@ -405,7 +405,7 @@ describe('G-V1 cross-round challenge binding', () => {
     if (action === 'expire') s.bindings.get('root')!.expiresAt = 0;
     await expect(dispatch(s)).rejects.toThrow('denied:');
     // Inspect absence only for terminal cleanup; positive behaviour is asserted through dispatch above.
-    expect((s as unknown as { declarations: Map<string, unknown> }).declarations.get('root')).toBeUndefined();
+    expect((s as unknown as { declarationRecords: Map<string, unknown> }).declarationRecords.get('root')).toBeUndefined();
   });
   it('T5 resume keeps topic; no/same declaration creates no pending, foreign/conflict preserves declaration', async () => {
     const s = fixture(); await assign(s); await dispatch(s); await bind(s);
@@ -469,7 +469,7 @@ describe('G-V1 cross-round challenge binding', () => {
     await s.stopAll('test'); release.resolve();
     await expect(binding).rejects.toThrow('denied:'); await expect(a).rejects.toThrow('denied:'); await expect(d).rejects.toThrow('denied:');
     expect(s.bindings.size).toBe(1);
-    expect((s as unknown as { declarations: Map<string, unknown> }).declarations.size).toBe(0);
+    expect((s as unknown as { declarationRecords: Map<string, unknown> }).declarationRecords.size).toBe(0);
   });
 });
 
