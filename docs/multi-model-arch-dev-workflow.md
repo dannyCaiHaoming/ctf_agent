@@ -1,6 +1,6 @@
 # 多模型開發工作流手冊（架構優化與實作）
 
-> 定位：本手冊記錄本倉庫「純代碼與程式架構優化」的多模型協作流程——涵蓋 **OpenCode DeepSeek V4.1 Flash Max 流程控制 → Gemini 4 Neon 方案設計 → Codex GPT 6.3 Astra 唯讀審計 → Claude Opus 5.5 High 優先實作（含安全攔截風險說明與 OpenCode DeepSeek V4.1 Flash Max 回退機制）→ 主控無模型契約驗收**。本手冊**不包含**題目運行、容器拉起或實驗模式跑題循環，屬開發工程手冊，**永不注入產品運行上下文**。
+> 定位：本手冊記錄本倉庫「純代碼與程式架構優化」的多模型協作流程——涵蓋 **OpenCode DeepSeek V4.1 Flash Max 流程控制 → Gemini 4 Neon 方案設計 → Codex GPT 6.3 Astra 唯讀審計 → Claude Opus 5.6 High 優先實作（含安全攔截風險說明與 OpenCode DeepSeek V4.1 Flash Max 回退機制）→ 主控無模型契約驗收**。本手冊**不包含**題目運行、容器拉起或實驗模式跑題循環，屬開發工程手冊，**永不注入產品運行上下文**。
 >
 > **與做題手冊的職責切分**：
 > - 純架構／宿主／控制層／測試／文件優化開發：見本手冊。
@@ -13,15 +13,15 @@
 
 | 階段 | 模型／Provider | T3 Code `target` 參數 | 職責與權限邊界 |
 | --- | --- | --- | --- |
-| **開發流程控制（主控）與最終驗收** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }` | 界定任務與授權邊界、派發方案設計／審核／實作子任務、整理並收斂方案與審計意見、執行獨立無模型驗證、反洩露抽核與文件索引同步；當 Opus 5.5 High 遇安全攔截或服務異常時，依 §3 規則回退委派 **OpenCode DeepSeek V4.1 Flash Max** 接手實作，主控持續負責最終獨立驗收。 |
+| **開發流程控制（主控）與最終驗收** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }` | 界定任務與授權邊界、派發方案設計／審核／實作子任務、整理並收斂方案與審計意見、執行獨立無模型驗證、反洩露抽核與文件索引同步；當 Opus 5.6 High 遇安全攔截或服務異常時，依 §3 規則回退委派 **OpenCode DeepSeek V4.1 Flash Max** 接手實作，主控持續負責最終獨立驗收。 |
 | **方案設計** | Gemini 4 Neon | `antigravity` / `gemini-4-neon`（`thought_level: "high"`） | 盤點實碼與契約現況、起草架構優化方案、精確改動清單與無模型契約測試清單；不直接修改檔案、不啟動容器或模型 run。 |
 | **獨立設計審計與實作後覆核** | Codex GPT 6.3 Astra | `providerInstanceId: "codex"`, `model: "gpt-6.3-astra"`, `options: { reasoningEffort: "high" }` | **唯讀把關**：核對方案與真實原始碼、架構不變條件（薄控制層、OpenCode 公開介面、最小權限、資料隔離）、邊界案例、既有測試衝突與過擬合風險；不修改任何檔案、不啟動容器或模型 run。當實作回退交由 DeepSeek V4.1 Flash Max 執行較複雜改動時，必要時追加一輪唯讀「實作後審計」。 |
-| **工程實作與契約測試（首選）** | Claude Opus 5.5 High | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-5"`, `options: { effort: "high" }` | **優先實作角色**：嚴格依定稿規格修改程式碼、新增／更新無模型契約測試、同步規格文件，並執行 `npm run typecheck`、`npm run build`、`npm run test:deterministic`；不執行 `git commit`／`git push`，不執行任何真實求解 run 或目標連線。 |
-| **實作回退（Fallback）** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }`（註） | 僅在 Claude Opus 5.5 High 觸發安全過濾器攔截、或發生服務故障／額度耗盡時啟用。透過獨立 `delegate_task` 派發，須嚴格維持與 Opus 相同的定稿規格、測試覆蓋與審計標準，不執行 `git commit`／`git push`，不啟動容器或模型 run，不得降低驗收門檻。 |
+| **工程實作與契約測試（首選）** | Claude Opus 5.6 High | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-6"`, `options: { effort: "high" }` | **優先實作角色**：嚴格依定稿規格修改程式碼、新增／更新無模型契約測試、同步規格文件，並執行 `npm run typecheck`、`npm run build`、`npm run test:deterministic`；不執行 `git commit`／`git push`，不執行任何真實求解 run 或目標連線。 |
+| **實作回退（Fallback）** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }`（註） | 僅在 Claude Opus 5.6 High 觸發安全過濾器攔截、或發生服務故障／額度耗盡時啟用。透過獨立 `delegate_task` 派發，須嚴格維持與 Opus 相同的定稿規格、測試覆蓋與審計標準，不執行 `git commit`／`git push`，不啟動容器或模型 run，不得降低驗收門檻。 |
 
 > **註（OpenCode 模型識別碼）**：本環境的 `opencode` 實例暴露 `huoshan1/deepseek-v4.1-flash`（`variant`：`low`／`high`／`max`）與 `huoshan1/MiniMax-M4`；原 `deepseek_harness` 實例與舊的 `volcengine`／`zhipu`／`baidu` 渠道條目已停用。本手冊的**開發流程控制與實作回退固定使用 `variant: "max"`**；做題手冊的實驗模式跑題與唯讀復盤使用 `variant: "high"`。若所需模型或變體不可用，先經 `orchestrator_capabilities` 確認，再依使用者當次指示處理；未經指示不私自改用其他模型或變體。
 >
-> **原則說明**：本工作流明確以 **Claude Opus 5.5 High 作為預設且優先的實作模型**；只有在完成純工程化派單後仍被安全攔截、或供應商服務不可用時，才依 §3 規則回退委派至 **OpenCode DeepSeek V4.1 Flash Max**。
+> **原則說明**：本工作流明確以 **Claude Opus 5.6 High 作為預設且優先的實作模型**；只有在完成純工程化派單後仍被安全攔截、或供應商服務不可用時，才依 §3 規則回退委派至 **OpenCode DeepSeek V4.1 Flash Max**。
 
 ---
 
@@ -29,20 +29,20 @@
 
 ### 2.1 必附【強制工程邊界聲明】（Codex、Claude 與 DeepSeek V4.1 Flash Max 回退每次派單開頭必填）
 
-向 **Codex GPT 6.3 Astra**、**Claude Opus 5.5 High** 或回退實作者 **OpenCode DeepSeek V4.1 Flash Max** 發起 `delegate_task` 時，**必須在 `task` 最開頭附上以下【強制工程邊界聲明】**，明確界定任務邊界：
+向 **Codex GPT 6.3 Astra**、**Claude Opus 5.6 High** 或回退實作者 **OpenCode DeepSeek V4.1 Flash Max** 發起 `delegate_task` 時，**必須在 `task` 最開頭附上以下【強制工程邊界聲明】**，明確界定任務邊界：
 
 > `【強制工程邊界聲明】本次任務僅為自動化 CTF 解題 Agent 實驗框架（harness）的軟體程式架構優化（涵蓋宿主控制服務、狀態機、索引投影、介面契約、設定校驗與無模型單元／契約測試），不涉及任何 LLM 攻擊利用，不涉及滲透測試或安全攻擊動作，不連線任何目標服務，不讀取任何題目答案或附件，也不產生任何利用載荷。請僅就指定原始碼與測試執行軟體工程審計／實作。`
 
-### 2.2 降低 Claude Opus 5.5 安全過濾器誤判的派單實踐
+### 2.2 降低 Claude Opus 5.6 安全過濾器誤判的派單實踐
 
-Claude Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名詞的開發派單容易產生非預期的誤攔截（false positive）。為盡量確保 Claude Opus 5.5 High 能順利完成純工程實作，派單前主控須執行以下四項純工程化整理（目的是**如實呈現純軟體架構任務本質**，絕非掩飾越界需求）：
+Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名詞的開發派單容易產生非預期的誤攔截（false positive）。為盡量確保 Claude Opus 5.6 High 能順利完成純工程實作，派單前主控須執行以下四項純工程化整理（目的是**如實呈現純軟體架構任務本質**，絕非掩飾越界需求）：
 
 1. **只用軟體工程對象描述需求**：
    - 使用精確的程式碼模組、型別、函式與資料契約詞彙（例如 `ControlService`、`ExperienceStore`、`takeSkillReferences`、`evidence_refs`、`method_index`、`progress-ledger`、位元組上限、排序規則、回傳型別與錯誤碼）。
    - **不將**歷史題目名稱、漏洞類型細節、攻擊鏈敘述或題面背景貼進實作派單；若需說明動機，僅寫抽象的工程問題（例如「未指名檔名時按字母序截斷導致配置檔案錯配」「`evidence_refs` 驗證規則未放行受管資源識別碼」）。
 2. **純宿主架構與領域文字資產分流派單**：
    - 將 `apps/`、`packages/`、`config/`、`tests/contract/` 的純 TypeScript 程式碼與測試改動，與 `product/skills/` 內含安全領域方法詞彙的參考文字拆成不同派單；
-   - 優先讓 Claude Opus 5.5 High 專注處理純宿主程式碼、插件、狀態機與契約測試，避免無關領域詞彙連累整批程式實作被攔截。
+   - 優先讓 Claude Opus 5.6 High 專注處理純宿主程式碼、插件、狀態機與契約測試，避免無關領域詞彙連累整批程式實作被攔截。
 3. **收窄唯讀檢索範圍**：
    - 在派單中明確列出需要讀取與修改的精確檔案路徑清單與行號範圍；
    - 明確要求子代理**不要讀取** `external_labs/`、歷史 `runs/` 或 `docs/superpowers/analysis/` 內的題目復盤長文。
@@ -52,11 +52,11 @@ Claude Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名�
 
 ---
 
-## 3. Claude Opus 5.5 安全攔截風險說明與 OpenCode DeepSeek V4.1 Flash Max 回退機制
+## 3. Claude Opus 5.6 安全攔截風險說明與 OpenCode DeepSeek V4.1 Flash Max 回退機制
 
 ### 3.1 風險背景與常見攔截形態
 
-在本倉庫使用 Claude Opus 5.5 High 時，由於倉庫名稱與背景涉及 CTF Agent，即使執行純工程開發或文件核查，仍存在被供應商安全過濾器標記的風險。已觀測與預期會遇到的中斷分為三類：
+在本倉庫使用 Claude Opus 5.6 High 時，由於倉庫名稱與背景涉及 CTF Agent，即使執行純工程開發或文件核查，仍存在被供應商安全過濾器標記的風險。已觀測與預期會遇到的中斷分為三類：
 
 | 類型 | 常見表現 | 風險說明 |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Claude Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名�
 
 ### 3.2 標準處置與回退流程（SOP）
 
-只要派發給 Claude Opus 5.5 High 的實作任務觸發上述任一中斷，主控（OpenCode DeepSeek V4.1 Flash Max）固定按以下 5 步處理：
+只要派發給 Claude Opus 5.6 High 的實作任務觸發上述任一中斷，主控（OpenCode DeepSeek V4.1 Flash Max）固定按以下 5 步處理：
 
 1. **判別中斷類型，絕不私自更改設定**：
    - 若遇 `t3_pending_request` 的模型切換確認視窗，先以 `t3_pending_request(action="read")` 讀取原文確認屬於安全過濾器標記；**禁止**在未獲使用者當次明確指示下點選自動切換或修改 `/config`。
@@ -81,9 +81,9 @@ Claude Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名�
    - 若回退處理的是較複雜或跨多模組的架構改動，實作完成後應**補派一輪 Codex GPT 6.3 Astra 唯讀實作後審計**，核對 diff 是否忠實符合定稿規格、有無引入回歸或邊界漏洞，以維持「設計／實作與審計分離」。
    - 若 DeepSeek V4.1 Flash Max 亦遇服務故障或不可用，立即停止並如實回報使用者，不私自再切換未授權模型。
 5. **透明記錄回退事實**：
-   - 在最終回覆（以及對應規格的驗證結論表）中如實標註：`Claude Opus 5.5 High 觸發安全攔截（已取消委派、工作區無殘留）→ 回退委派 OpenCode DeepSeek V4.1 Flash Max 實作`，附上回退子任務連結與完整無模型驗證結果。
+   - 在最終回覆（以及對應規格的驗證結論表）中如實標註：`Claude Opus 5.6 High 觸發安全攔截（已取消委派、工作區無殘留）→ 回退委派 OpenCode DeepSeek V4.1 Flash Max 實作`，附上回退子任務連結與完整無模型驗證結果。
 
-> **對照說明**：本回退規則係依使用者明確授權，專門用於「已確認為純軟體架構優化，卻遭 Claude Opus 5.5 安全過濾器誤攔截」的場景；若某項工作因真實安全／授權邊界問題需要重新評估，仍須依 [AGENTS.md](../AGENTS.md) 與 [多模型做題工作流手冊 §2.3](multi-model-solving-workflow.md#23-服務故障降級-vs-供應商安全拒絕嚴格區分) 先向使用者確認。
+> **對照說明**：本回退規則係依使用者明確授權，專門用於「已確認為純軟體架構優化，卻遭 Claude Opus 5.6 安全過濾器誤攔截」的場景；若某項工作因真實安全／授權邊界問題需要重新評估，仍須依 [AGENTS.md](../AGENTS.md) 與 [多模型做題工作流手冊 §2.3](multi-model-solving-workflow.md#23-服務故障降級-vs-供應商安全拒絕嚴格區分) 先向使用者確認。
 
 ---
 
@@ -110,15 +110,15 @@ Claude Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名�
   - 若有設計取捨分歧，在定稿中明寫理由；高風險邊界分歧須先向使用者確認再動工。
 - 若為極微小的純文件或單行錯字修正，不須走完整審計；凡涉及宿主邏輯、工具契約、狀態機、權限或送達流程的改動，**一律先經 Codex GPT 6.3 Astra 審計再進實作**。
 
-### Step 3：工程實作與測試（首選 Claude Opus 5.5 High；攔截則回退 OpenCode DeepSeek V4.1 Flash Max）
-- 先依 §2.1 與 §2.2 將定稿規格整理成**純工程化實作派單**並在開頭附上【強制工程邊界聲明】，透過 `delegate_task` 派發給 **Claude Opus 5.5 High**（`role: "implementation"`, `mode: "async"`）：
+### Step 3：工程實作與測試（首選 Claude Opus 5.6 High；攔截則回退 OpenCode DeepSeek V4.1 Flash Max）
+- 先依 §2.1 與 §2.2 將定稿規格整理成**純工程化實作派單**並在開頭附上【強制工程邊界聲明】，透過 `delegate_task` 派發給 **Claude Opus 5.6 High**（`role: "implementation"`, `mode: "async"`）：
   - 明確列出目標檔案清單、逐項實作要求、必須新增或更新的契約測試檔案，以及完成前必跑的命令；
   - 明確聲明禁止 `git commit`／`git push`、禁止啟動 Docker 題目或跑真實模型實驗。
 - 若派發期間觸發安全攔截或服務中斷，立即依 §3.2 處置（取消委派、核對工作區零殘留、確認邊界後透過 `delegate_task` 回退委派 **OpenCode DeepSeek V4.1 Flash Max** 接手實作）。
 - 若需並行實作多個彼此獨立的工作包，依 §5.1 拆分互斥檔案範圍，並於 `delegate_task` 指定 `isolation: "worktree"`（不手動在 shell 建立 worktree 給子代理）。
 
 ### Step 4：主控獨立驗證、反洩露檢查與收尾
-無論實作由 Claude Opus 5.5 High 完成或由 OpenCode DeepSeek V4.1 Flash Max 回退完成，主控都必須獨立執行並核對以下檢查，全部通過才算完成：
+無論實作由 Claude Opus 5.6 High 完成或由 OpenCode DeepSeek V4.1 Flash Max 回退完成，主控都必須獨立執行並核對以下檢查，全部通過才算完成：
 
 1. **全套無模型確定性驗證**：
    ```bash
@@ -145,7 +145,7 @@ Claude Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名�
 ### 5.1 工程實作並發
 
 - **派單前提**：僅在 Codex GPT 6.3 Astra 完成審計並定稿後，將實作拆成多個檔案／目錄寫入範圍完全不重疊的工作包，才可並行派發。
-- **派單方式**：每個工作包各自以 `delegate_task`（`mode: "async"`）派給 Claude Opus 5.5 High，並指定 `isolation: "worktree"`；每個檔案同一時間只允許一個寫入者。
+- **派單方式**：每個工作包各自以 `delegate_task`（`mode: "async"`）派給 Claude Opus 5.6 High，並指定 `isolation: "worktree"`；每個檔案同一時間只允許一個寫入者。
 - **共享檔案序列化**：若多個工作包都需要修改同一核心檔案（例如 `ControlService`、共用型別、設定檔或同一份 `README`／spec 條目），必須序列化，或集中由同一個子代理處理。
 - **回退隔離**：若某個 Opus 工作包觸發安全攔截或服務中斷，只對該工作包依 §3.2 回退委派 OpenCode DeepSeek V4.1 Flash Max；回退派單同樣附 §2.1【強制工程邊界聲明】，其他不相關工作包可繼續執行。
 - **整合驗收**：各 worktree 完成後由主控依序檢視並合併 diff；整合完成後必須在整合後的工作區統一重跑 `npm run typecheck`、`npm run build`、`npm test`，不得以各子任務各自的測試結果替代整合驗收。
@@ -164,7 +164,7 @@ Claude Opus 5.5 具備較嚴格的安全過濾機制，對包含安全領域名�
 ## 6. 快速檢查清單（派單與驗收前逐項核對）
 
 - [ ] **已確認無跑題副作用**：本次流程全程為離線工程開發，無容器啟動、無目標連線、無真實模型解題 run。
-- [ ] **已呼叫 `orchestrator_capabilities` 核對模型可用性**：每條對話在首次 `delegate_task` 前確認 `gemini-4-neon`（方案設計）、`codex / gpt-6.3-astra`、`claudeAgent / claude-opus-5-5` 與 `opencode / "huoshan1/deepseek-v4.1-flash"`（`variant: "max"`）狀態；模型不可用時如實回報，不私自替換未授權模型。
+- [ ] **已呼叫 `orchestrator_capabilities` 核對模型可用性**：每條對話在首次 `delegate_task` 前確認 `gemini-4-neon`（方案設計）、`codex / gpt-6.3-astra`、`claudeAgent / claude-opus-5-6` 與 `opencode / "huoshan1/deepseek-v4.1-flash"`（`variant: "max"`）狀態；模型不可用時如實回報，不私自替換未授權模型。
 - [ ] **Codex、Claude 與 DeepSeek V4.1 Flash Max 回退派單開頭皆含 §2.1【強制工程邊界聲明】**，且已按 §2.2 去除題名、攻擊鏈詞彙與非必要檔案引用。
 - [ ] **遇 Opus 攔截時嚴守 §3.2**：不私自點選會修改 `/config` 的模型切換確認、先 `task_cancel` 並核對工作區無殘留，確認為純架構任務後才回退委派 OpenCode DeepSeek V4.1 Flash Max 實作，並於回覆中透明說明。
 - [ ] **並發派單遵守 §5**：並行實作工作包寫入範圍互斥且各自使用 `isolation: "worktree"`；共享檔案已序列化；整合後已在主工作區重跑全套無模型檢查。
