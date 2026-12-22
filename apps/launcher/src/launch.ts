@@ -756,7 +756,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
         rootResult = observeRoot(messages);
         if (rootResult.hasError) {
           // A provider failure of the root request is attributed by the reliability tracker before the generic error path.
-          control.observeModelMessages(rootId, messages as unknown as Array<{ info: Record<string, unknown> }>);
+          control.observeModelMessages(rootId, messages);
           const reliability = await pollReliability(statuses!);
           if (reliability) { await stopFor(reliability); break; }
           throw new Error('root assistant error');
@@ -848,7 +848,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
       const exportedMessages = await client.session.messages({ sessionID: id }, { throwOnError: true, signal: AbortSignal.timeout(CLEANUP_SDK_TIMEOUT_MS) });
       messages = exportedMessages.data as Message[] | undefined;
       if (!messages) throw new Error('messages unavailable');
-      if (control.bindings.has(id)) { control.observeUsage(id, messages, exportedMessages.compactions ?? []); control.observeModelMessages(id, messages as unknown as Array<{ info: Record<string, unknown> }>); }
+      if (control.bindings.has(id)) { control.observeUsage(id, messages, exportedMessages.compactions ?? []); control.observeModelMessages(id, messages); }
       await save(join(real.evidence, `messages-${id}.json`), messages);
       if (id === rootId) {
         const exported = classifyRootResult(messages);

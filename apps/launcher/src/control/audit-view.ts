@@ -116,7 +116,7 @@ export class AuditView {
     return this.criticNotes().map(n => criticReviewOf(n.seq, n.detail)).filter(review => criticReviewApplies(review, challenge));
   }
   /** V18: active terminal workbook entries written after an applicable Critic note and not covered by a later one (MF-09), with their audit seq. */
-  postCriticPendingEntries(challenge: string, rows: any[]): Array<ReturnType<typeof activeEntries>[number] & { seq: number }> {
+  postCriticPendingEntries(challenge: string, rows: Parameters<typeof activeEntries>[0]): Array<ReturnType<typeof activeEntries>[number] & { seq: number }> {
     const reviews = this.criticReviewsFor(challenge), entrySeq = new Map<number, number>();
     for (const a of this.audit) {
       const d = auditDetail(a);

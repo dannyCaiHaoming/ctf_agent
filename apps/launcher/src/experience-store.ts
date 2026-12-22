@@ -555,8 +555,11 @@ const bodyNames=(body:unknown):string[]=> {
   try{const parsed=JSON.parse(body);if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))return Object.keys(parsed);}catch{/* not JSON: form body */}
   return [...new URLSearchParams(body).keys()];
 };
+/** A decision or step row as the folds read it: id, order and the stored note, plus the columns some views look at. */
+export type WorkbookRow={id:number;sequence:number;kind:string;role?:string|null;updated_at?:number;created_at?:number;tool?:string|null;result_json?:unknown;note_json?:{slot?:string;status?:string;text?:string;scope?:string;test?:string;prediction?:unknown;filter?:unknown;supersedes?:number;invalidates?:unknown;evidence_refs?:string[];related_ids?:number[];premises?:WorkbookPremise[];assessment?:unknown;next_action?:unknown;next_reason?:unknown;observation?:unknown}|null};
+export type EpisodeSource={ref:string;role?:string;gaps?:string[];actor?:string|null;family?:string;sequence?:number|null;cls?:string;incomplete?:boolean;originalComplete?:boolean|null;content?:string|string[]|{kind:string;id?:number;sequence?:number;role?:string;tool?:string|null;status?:string|null;args_json?:{url?:unknown;method?:unknown;body?:unknown;body_base64?:unknown;body_path?:unknown;argv?:unknown;path?:unknown}|string|null;result_json?:{status?:unknown}|string|null;note_json?:{related_ids?:number[]}|null;args_meta?:{complete?:unknown}|null;result_meta?:{complete?:unknown}|null}};
 /** Family key from saved, sanitized arguments only: tool plus target shape, never parameter values or task semantics. */
-export function familyKey(row:any):string {
+export function familyKey(row:{tool?:string|null;kind?:string;args_json?:Exclude<EpisodeSource['content'],string|string[]|undefined>['args_json']}|null|undefined):string {
   const tool=typeof row?.tool==='string'&&row.tool?row.tool:String(row?.kind??'other'),args=row?.args_json&&typeof row.args_json==='object'?row.args_json:{};
   if(tool==='http.request'&&typeof args.url==='string') {
     let path=args.url,query:string[]=[];
@@ -570,7 +573,7 @@ export function familyKey(row:any):string {
 }
 
 /** Mechanical source descriptor: family from saved sanitized arguments, outcome class from status/HTTP code, incompleteness from gaps and meta. */
-export function describeSource(s:any,index:number) {
+export function describeSource(s:EpisodeSource,index:number) {
   const c=s.content&&typeof s.content==='object'&&!Array.isArray(s.content)?s.content:null,recon=!!c&&['tool','decision','handoff'].includes(c.kind);
   const ref=String(s.ref),http=c?.result_json&&typeof c.result_json==='object'&&typeof c.result_json.status==='number'?c.result_json.status:'-';
   return {
@@ -590,7 +593,7 @@ export interface PreparedPayload { raw: string; meta: { sha256: string; size: nu
 export interface StartOptions { complete?: boolean; prepared?: PreparedPayload }
 export interface FinishOptions { priority?: number; complete?: boolean; prepared?: PreparedPayload }
 export interface Episode { episode_id: string; version: number; run_id: string; challenge_id: string; outcome: 'solved'|'unsolved'|'unknown'; outcome_ref: unknown; end_reason: string;
-  input: any; input_hash: string; model_input?: unknown; model_input_hash?: string; omitted_ranges?: any[]; content: EpisodeContent|null; episode_status: string; lesson_status: string; lesson_ids: string[]; model?: string; usage: any; error?: string; requests: any[]; created_at: number }
+  input: any; input_hash: string; model_input?: unknown; model_input_hash?: string; omitted_ranges?: Array<{family:string;reason:string;count:number;whole_family:boolean;start_sequence?:number;end_sequence?:number;refs?:string[];start_page?:number;end_page?:number}>; content: EpisodeContent|null; episode_status: string; lesson_status: string; lesson_ids: string[]; model?: string; usage: {availability:'reported'|'unavailable';input?:number;output?:number;reasoning?:number;reservedTokens?:number;lowerBound?:boolean}; error?: string; requests: any[]; created_at: number }
 export interface WorkbookRelationHistory {
   supersededBy: Map<number, number>;
   invalidatedBy: Map<number, number[]>;
@@ -602,15 +605,15 @@ export interface WorkbookRelationHistory {
  * or allRecords rows with object note_json). Superseded ids stay permanently dead, duplicate ids overwrite, and a refutation
  * whose last live source is superseded records the restoring row in restoredBy only when no replacement source remains.
  */
-export function workbookRelationHistory(rows:readonly any[]):WorkbookRelationHistory {
+export function workbookRelationHistory(rows:readonly unknown[]):WorkbookRelationHistory {
   type Slotted={id:number;sequence:number;note:Record<string,unknown>;invalidates:number[]};
   const slotted:Slotted[]=[];
   for(const r of rows) {
-    if(!r||typeof r!=='object'||r.kind!=='decision')continue;
+    if(!r||typeof r!=='object'||(r as {kind?:unknown}).kind!=='decision')continue;
     const raw=(r as {note_json?:unknown}).note_json;
-    let note:any=null;
+    let note:Record<string,unknown>|null=null;
     if(typeof raw==='string'){try{note=JSON.parse(raw);}catch{note=null;}}
-    else if(raw&&typeof raw==='object'&&!Array.isArray(raw))note=raw;
+    else if(raw&&typeof raw==='object'&&!Array.isArray(raw))note=raw as Record<string,unknown>;
     if(!note||typeof note.slot!=='string'||!(WORKBOOK_SLOTS as readonly string[]).includes(note.slot))continue;
     const id=Number((r as {id?:unknown}).id),sequence=Number((r as {sequence?:unknown}).sequence);
     if(!Number.isSafeInteger(id)||id<1||!Number.isFinite(sequence))continue;
@@ -735,11 +738,11 @@ export class ExperienceStore {
   }
   addRedactions(values:string[]) {this.secrets=[...this.secrets,...values.filter(Boolean)];}
   clean(value: unknown): any {return this.cleanTracked(value).value;}
-  private cleanTracked(value: unknown): {value:any;redactions:string[]} {
+  private cleanTracked(value: unknown): {value:unknown;redactions:string[]} {
     const redactions:string[]=[],seen=new Set<string>();
     const mark=(path:string)=>{if(!seen.has(path)){seen.add(path);redactions.push(path);}};
     const child=(path:string,key:string)=>path?`${path}.${key}`:key;
-    const walk=(v:any,path=''):any=> {
+    const walk=(v:unknown,path=''):unknown=> {
       if(/^(?:authorization|cookie|set-cookie|password|secret|api[-_]?key|.*token|candidate|rawReply|reasoning|thinking)$/i.test(path.split('.').at(-1)??'')) {mark(path);return '<redacted>';}
       if(typeof v==='string') {
         let s=v; for(const secret of this.secrets) if(secret)s=s.split(secret).join('<redacted>');
@@ -756,10 +759,10 @@ export class ExperienceStore {
       }));
       return v;
     };
-    const decoded=(v:any):any=> {
+    const decoded=(v:unknown):unknown=> {
       if(Array.isArray(v))return v.map(decoded);
       if(v&&typeof v==='object') {
-        const o:any={...v};
+        const o:Record<string,unknown>={...v};
         if(o.encoding==='base64') {for(const k of ['data','content'])if(typeof o[k]==='string')o[k]=Buffer.from(o[k],'base64').toString('utf8');o.encoding='utf8';}
         return Object.fromEntries(Object.entries(o).map(([k,x])=>[k,decoded(x)]));
       }return v;
@@ -872,13 +875,13 @@ export class ExperienceStore {
   }
   /** Whether this challenge has an open question the writer can rely on: one named in `related`, or any still-active open question of the challenge. */
   private hasOpenQuestion(s:ProcessScope,related:number[]) {
-    const noteOf=(id:number)=>this.parsedJson((this.db.prepare("SELECT note_json FROM recon_turns WHERE id=? AND run_id=? AND challenge_id=? AND kind='decision'").get(id,s.run,s.challenge) as {note_json:any}|undefined)?.note_json) as {slot?:string;status?:string;supersedes?:number}|undefined;
+    const noteOf=(id:number)=>this.parsedJson((this.db.prepare("SELECT note_json FROM recon_turns WHERE id=? AND run_id=? AND challenge_id=? AND kind='decision'").get(id,s.run,s.challenge) as {note_json:unknown}|undefined)?.note_json) as {slot?:string;status?:string;supersedes?:number}|undefined;
     // note_json is stored as JSON text: it must be parsed before its fields are read.
     const isOpen=(id:number)=>{const n=noteOf(id);return n?.slot==='questions'&&(n.status??'open')==='open';};
     // Design §4: a question closed (answered/dropped) or superseded does not count. Only the row itself is judged: a superseded row
     // fails even when its successor reopened the question; that successor is active and open, so the fallback scan still finds it.
     // Named ids and the fallback scan share one condition, so naming an old id never revives a question that has been closed.
-    const decisions=this.db.prepare("SELECT id,note_json FROM recon_turns WHERE run_id=? AND challenge_id=? AND kind='decision'").all(s.run,s.challenge) as {id:number;note_json:any}[];
+    const decisions=this.db.prepare("SELECT id,note_json FROM recon_turns WHERE run_id=? AND challenge_id=? AND kind='decision'").all(s.run,s.challenge) as {id:number;note_json:unknown}[];
     const superseded=new Set(decisions.map(r=>noteOf(Number(r.id))?.supersedes).filter((v):v is number=>typeof v==='number'));
     const activeOpen=(id:number)=>!superseded.has(id)&&isOpen(id);
     return related.some(activeOpen)||decisions.map(r=>Number(r.id)).some(activeOpen);
@@ -918,22 +921,22 @@ export class ExperienceStore {
   }
   records(run:string,challenge:string,args:unknown={}) {
     const a=RECON_SELECTOR_SCHEMA.parse(args);
-    const allRows=this.db.prepare('SELECT * FROM recon_turns WHERE run_id=? AND challenge_id=? ORDER BY sequence,id').all(run,challenge) as any[];
-    const relationMaps=this.workbookRelationMaps(allRows as ReconStoredRow[]);
+    const allRows=this.db.prepare('SELECT * FROM recon_turns WHERE run_id=? AND challenge_id=? ORDER BY sequence,id').all(run,challenge) as unknown as ReconStoredRow[];
+    const relationMaps=this.workbookRelationMaps(allRows);
     const {basis,all}=selectReconRows(allRows,a);
     const index=basis.map(r=>this.indexRow(r));
     const fingerprint=this.indexFingerprint(index);
-    const rows:any[]=[];let size=0;
+    const rows:ReconStoredRow[]=[];let size=0;
     for(const r of all) {
       const n=Buffer.byteLength(JSON.stringify(r));
       if(rows.length&&(size+n>24000||rows.length>=a.limit))break;
       rows.push(r);size+=n;
     }
-    const lastRow=rows.at(-1),lastPosition=lastRow?basis.indexOf(lastRow):-1,hasMore=lastPosition>=0&&lastPosition<basis.length-1;
+    const lastRow=rows.at(-1) as ReconStoredRow,lastPosition=lastRow?basis.indexOf(lastRow):-1,hasMore=lastPosition>=0&&lastPosition<basis.length-1;
     const next_cursor=hasMore?`${lastRow.sequence}:${lastRow.id}`:null;
     const consumed=lastPosition+1;
     // Read-time annotation only: the stored row and the index fingerprint stay unchanged.
-    const annotate=(r:any)=>{const row=this.row(r),n=r.kind==='decision'?this.parsedJson(r.note_json):null;if(!(n&&typeof n.slot==='string'))return row;const id=Number(r.id),inv=relationMaps.invalidatedBy.get(id);return {...row,superseded_by:relationMaps.supersededBy.get(id)??null,...(inv?.length?{invalidated_by:[...inv]}:{})};};
+    const annotate=(r:ReconStoredRow)=>{const row=this.row(r),n=r.kind==='decision'?this.parsedJson(r.note_json):null;if(!(n&&typeof n.slot==='string'))return row;const id=Number(r.id),inv=relationMaps.invalidatedBy.get(id);return {...row,superseded_by:relationMaps.supersededBy.get(id)??null,...(inv?.length?{invalidated_by:[...inv]}:{})};};
     return {
       records:rows.map(annotate),index,next_cursor,done:!hasMore,fingerprint,
       coverage:{total:basis.length,returned:rows.length,remaining:Math.max(0,basis.length-consumed),complete:!hasMore,next_cursor,included_ids:rows.map(r=>Number(r.id))},
@@ -1482,7 +1485,7 @@ export class ExperienceStore {
   }
   private parsedJson(value:unknown) {if(typeof value!=='string'||!value)return null;try{return JSON.parse(value);}catch{return null;}}
   private publicationRef(value:unknown) {const parsed=this.parsedJson(value);return parsed&&typeof parsed==='object'&&typeof (parsed as {ref?:unknown}).ref==='string'?(parsed as {ref:string}).ref:null;}
-  private indexRow(r:any) {
+  private indexRow(r:ReconStoredRow) {
     const argsMeta=this.parsedJson(r.args_meta_json),resultMeta=this.parsedJson(r.result_meta_json);
     const fingerprint=typeof argsMeta?.sha256==='string'?argsMeta.sha256:createHash('sha256').update(String(r.args_json??r.note_json??r.tool??'')).digest('hex');
     return {
@@ -1497,22 +1500,22 @@ export class ExperienceStore {
   private row(r:any) {return {...r,args_json:r.args_json?JSON.parse(String(r.args_json)):null,args_meta:r.args_meta_json?JSON.parse(String(r.args_meta_json)):null,args_shape:r.args_shape_json?JSON.parse(String(r.args_shape_json)):null,result_json:r.result_json?JSON.parse(String(r.result_json)):null,result_meta:r.result_meta_json?JSON.parse(String(r.result_meta_json)):null,note_json:r.note_json?JSON.parse(String(r.note_json)):null,original_complete:r.original_complete===1,association:r.message_id?'native_assistant':'unknown'};}
   allRecords(run:string,challenge:string):any[] {return this.db.prepare('SELECT * FROM recon_turns WHERE run_id=? AND challenge_id=? ORDER BY sequence,id').all(run,challenge).map(r=>this.row(r));}
   /** V14: workbook entries only. Never selects tool arguments, results or their metadata, so nothing of another session's calls is even loaded. */
-  workbookRecords(run:string,challenge:string):Array<{id:number;sequence:number;kind:string;role:string|null;note_json:any}> {
+  workbookRecords(run:string,challenge:string):Array<WorkbookRow&{role:string|null;note_json:NonNullable<WorkbookRow['note_json']>}> {
     return this.db.prepare("SELECT id,sequence,kind,role,note_json FROM recon_turns WHERE run_id=? AND challenge_id=? AND kind='decision' AND json_extract(note_json,'$.slot') IS NOT NULL ORDER BY sequence,id").all(run,challenge)
-      .map((r:any)=>({id:Number(r.id),sequence:Number(r.sequence),kind:r.kind,role:r.role,note_json:JSON.parse(String(r.note_json))}));
+      .map((r)=>({id:Number(r.id),sequence:Number(r.sequence),kind:r.kind as string,role:r.role as string|null,note_json:JSON.parse(String(r.note_json))}));
   }
   saveDraft(input:Omit<Episode,'episode_id'|'version'|'input_hash'|'content'|'episode_status'|'lesson_status'|'lesson_ids'|'usage'|'requests'|'created_at'>):Episode {
     const cleaned=this.clean(input.input);
-    if(input.input.sources)cleaned.sources=input.input.sources.map((s:any)=>({...this.clean(s),ref:s.ref}));
+    if(input.input.sources)cleaned.sources=input.input.sources.map((s:EpisodeSource)=>({...this.clean(s),ref:s.ref}));
     if(input.input.experience_refs)cleaned.experience_refs=[...input.input.experience_refs];
     // Host-owned range over the complete persisted trajectory; the model can neither write nor narrow it.
     const trajectory=this.trajectoryIndex(input.run_id,input.challenge_id),index=trajectory.index;
     cleaned.source_range={first_sequence:index[0]?.sequence??null,last_sequence:index.at(-1)?.sequence??null,total:index.length,fingerprint:trajectory.fingerprint,
-      artifact_refs:[...new Set(((cleaned.source_manifest??cleaned.sources??[]) as any[]).map(s=>String(s.ref)).filter(r=>r.startsWith('artifact:')))],
+      artifact_refs:[...new Set(((cleaned.source_manifest??cleaned.sources??[]) as EpisodeSource[]).map(s=>String(s.ref)).filter(r=>r.startsWith('artifact:')))],
       running:index.filter(r=>r.status==='running').length,unknown:index.filter(r=>r.status==null||r.status==='unknown').length};
     cleaned.result={outcome:input.outcome,end_reason:input.end_reason,completion:cleaned.completion??null,judge:input.outcome_ref,verifications:cleaned.verifications??[]};
-    cleaned.skeleton=(cleaned.source_manifest??cleaned.sources??[]).map((s:any)=>({ref:s.ref,role:s.role??s.content?.role??(s.ref?.startsWith('recon:')?'recon':null),kind:s.content?.kind??null,status:s.content?.status??null,
-      related_ids:s.content?.note_json?.related_ids??[],gaps:s.gaps??[],provided:!!cleaned.sources?.some((x:any)=>x.ref===s.ref)}));
+    cleaned.skeleton=(cleaned.source_manifest??cleaned.sources??[]).map((s:{ref?:string;role?:string;gaps?:string[];content?:Exclude<EpisodeSource['content'],string|string[]|undefined>})=>({ref:s.ref,role:s.role??s.content?.role??(s.ref?.startsWith('recon:')?'recon':null),kind:s.content?.kind??null,status:s.content?.status??null,
+      related_ids:s.content?.note_json?.related_ids??[],gaps:s.gaps??[],provided:!!cleaned.sources?.some((x:{ref?:string})=>x.ref===s.ref)}));
     const fixed={...input,input:cleaned},hash=createHash('sha256').update(JSON.stringify(fixed)).digest('hex');
     return this.transaction(()=>{
       const old=this.db.prepare('SELECT body FROM episodes WHERE run_id=? AND challenge_id=? AND input_hash=?').get(input.run_id,input.challenge_id,hash);if(old)return JSON.parse(String(old.body));
@@ -1547,7 +1550,7 @@ export class ExperienceStore {
     if(!row)throw new Error('experience version not found');
     const b=JSON.parse(String(row.body));
     const fields=['title','when','steps','checks','avoid','limits'] as const;
-    const summary:any={id,version,kind:'lesson',source_episode_refs:b.source_episode_refs,source_revisions:this.revisions(b.source_episode_refs),reference_only:true,truncated_fields:[]};
+    const summary:{id:string;version:number;kind:'lesson';source_episode_refs:unknown;source_revisions:unknown[];reference_only:true;truncated_fields:string[]}&Partial<Record<typeof fields[number],string>>={id,version,kind:'lesson',source_episode_refs:b.source_episode_refs,source_revisions:this.revisions(b.source_episode_refs),reference_only:true,truncated_fields:[]};
     for(const key of fields){const raw=typeof b[key]==='string'?b[key]:JSON.stringify(b[key]);summary[key]=raw.slice(0,600);if(raw.length>600)summary.truncated_fields.push(key);}
     return summary;
   }

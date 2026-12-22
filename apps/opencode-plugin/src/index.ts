@@ -904,17 +904,17 @@ async function setup(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
             sessionID: context.sessionID, messageID: context.messageID, id: context.id, signal: context.signal }) });
       }
     }));
-    registrations.push(await ctx.tool.hook('execute.before', ev => controller.onToolBefore(ev as unknown as ToolBeforeEvent)));
-    registrations.push(await ctx.tool.hook('execute.after', ev => controller.onToolAfter(ev as unknown as ToolAfterEvent)));
-    registrations.push(await ctx.session.hook('prompt', ev => controller.onPrompt(ev as unknown as PromptEvent)));
-    registrations.push(await ctx.session.hook('context', ev => controller.onContext(ev as unknown as ContextEvent)));
-    registrations.push(await ctx.session.hook('compaction', ev => controller.onCompaction(ev as unknown as CompactionEvent)));
-    registrations.push(await ctx.session.hook('retry', ev => controller.onRetry(ev as unknown as RetryEvent)));
+    registrations.push(await ctx.tool.hook('execute.before', ev => controller.onToolBefore(ev as ToolBeforeEvent)));
+    registrations.push(await ctx.tool.hook('execute.after', ev => controller.onToolAfter(ev as ToolAfterEvent)));
+    registrations.push(await ctx.session.hook('prompt', ev => controller.onPrompt(ev as PromptEvent)));
+    registrations.push(await ctx.session.hook('context', ev => controller.onContext(ev as ContextEvent)));
+    registrations.push(await ctx.session.hook('compaction', ev => controller.onCompaction(ev as CompactionEvent)));
+    registrations.push(await ctx.session.hook('retry', ev => controller.onRetry(ev as RetryEvent)));
     registrations.push(await ctx.session.hook('title', () => controller.onTitle()));
     registrations.push(await ctx.session.hook('generate', () => controller.onGenerate()));
     const events = ctx.event.subscribe({ signal: subscription.signal });
     loop = (async () => {
-      try { for await (const event of events) await controller.onEvent(event as unknown as EngineEvent).catch(() => undefined); }
+      try { for await (const event of events) await controller.onEvent(event as EngineEvent).catch(() => undefined); }
       catch { /* stream ended or aborted; observation never blocks the engine */ }
     })();
   } catch (error) {

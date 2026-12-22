@@ -376,15 +376,15 @@ export function summarizeWebKnowledgeLifecycle(audit: readonly WebKnowledgeLifec
   const skills = new Set<string>(), refs = new Set<string>(), reasons = new Set<string>(), delivered = new Set<string>();
   for (const record of audit) {
     if (!record.allow || record.op !== 'context.presented' || !record.detail || typeof record.detail !== 'object') continue;
-    const d = record.detail as Record<string, any>;
-    const web = d.web_knowledge_candidates;
+    const d = record.detail as Record<string, unknown>;
+    const web = d.web_knowledge_candidates as { skills?: unknown; refs?: unknown; reasons?: unknown } | undefined;
     if (web && typeof web === 'object') {
       presentations++;
       for (const s of Array.isArray(web.skills) ? web.skills : []) if (typeof s === 'string' && SKILL_SET.has(s) && installed.has(s)) skills.add(s);
       for (const r of Array.isArray(web.refs) ? web.refs : []) if (typeof r === 'string' && refKeys.has(r) && SKILL_SET.has(r.split('/')[0]!)) refs.add(r);
       for (const r of Array.isArray(web.reasons) ? web.reasons : []) if (isWebReasonCode(r)) reasons.add(r);
     }
-    const sr = d.skill_references;
+    const sr = d.skill_references as { files?: unknown } | undefined;
     if (sr && typeof sr === 'object') for (const f of Array.isArray(sr.files) ? sr.files : []) if (typeof f === 'string' && f.endsWith('.md')) delivered.add(f.slice(0, -3));
   }
   return {

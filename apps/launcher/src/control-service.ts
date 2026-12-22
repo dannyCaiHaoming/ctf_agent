@@ -1,6 +1,6 @@
 import {investigationView,retrievalSignals,digest,indexSummary,repeatsOf} from './investigation-context.js';
 import {workbookView,coordinatorView,activeEntries,liveWorkbookEntries,workbookBase,workbookDelta,coordinatorBase,coordinatorDelta,summarizeEvidenceKinds,countTestedNonExecPremises,provenanceTier,classifyEvidenceRef,buildDispatchReferences,isWorkbookSlotVisibleToRole,DISPATCH_FOCUS_IDS_MAX,COORDINATOR_LINE,type WorkbookBase,type WorkbookHost,type WorkbookRole,type DispatchReferenceRole,type DispatchReferencesResult} from './workbook.js';
-import { ExperienceStore, NoteRefused, checkWorkbookEntry, WORKBOOK_SLOTS, describeSource, workbookRelationHistory, RECON_READ_MAX_BYTES, RECON_EXPORT_MAX_BYTES, RECON_EXPORT_CHUNK_BYTES, jsonUtf8Bytes, type PreparedPayload, type ProcessScope, type ProcessStorageState, type PublicPublication, type ReconReadExport, type ReconReadToolResult, type UnavailableReconReadExport, type WorkbookSlot } from './experience-store.js';
+import { ExperienceStore, NoteRefused, checkWorkbookEntry, WORKBOOK_SLOTS, describeSource, workbookRelationHistory, RECON_READ_MAX_BYTES, RECON_EXPORT_MAX_BYTES, RECON_EXPORT_CHUNK_BYTES, jsonUtf8Bytes, type PreparedPayload, type EpisodeSource, type WorkbookRow, type ProcessScope, type ProcessStorageState, type PublicPublication, type ReconReadExport, type ReconReadToolResult, type UnavailableReconReadExport, type WorkbookSlot } from './experience-store.js';
 import { classifyChildResult, unknownChildResult, type ChildSource, type ChildResult } from './child-result.js';
 import { CompletionRequests } from './completion-tools.js';
 // Control service (design v1 C): lives in the launcher process, owns the session binding table, the run budget
@@ -316,13 +316,13 @@ export class ControlService {
       throw new Error('invalid solver closure no-candidate reserve');
     }
     if (options.budget.allowHttpBodyPacing !== undefined && typeof options.budget.allowHttpBodyPacing !== 'boolean') throw new Error('invalid budget.allowHttpBodyPacing');
-    const graceError = solverClosureGraceBudgetError(options.budget as unknown as Record<string, unknown>);
+    const graceError = solverClosureGraceBudgetError(options.budget);
     if (graceError) throw new Error(`invalid ${graceError}`);
-    const concurrencyError = concurrencyBudgetError(options.budget as unknown as Record<string, unknown>);
+    const concurrencyError = concurrencyBudgetError(options.budget);
     if (concurrencyError) throw new Error(`invalid ${concurrencyError}`);
-    const reliabilityError = modelReliabilityBudgetError(options.budget as unknown as Record<string, unknown>);
+    const reliabilityError = modelReliabilityBudgetError(options.budget);
     if (reliabilityError) throw new Error(`invalid ${reliabilityError}`);
-    const hardeningError = hardeningBudgetError(options.budget as unknown as Record<string, unknown>);
+    const hardeningError = hardeningBudgetError(options.budget);
     if (hardeningError) throw new Error(`invalid ${hardeningError}`);
     this.modelContextLimits = this.normalizeModelContextLimits(options.modelContextLimits);
     this.modelReliability = new ModelReliabilityTracker(effectiveModelReliability(options.budget), {
@@ -608,7 +608,7 @@ export class ControlService {
     } catch { if (e.isolationNotice === 'pending') e.isolationNotice = 'failed'; }
   }
   /** Final message export: binds ids and backfills usage; never changes a settled outcome. */
-  observeModelMessages(sessionID: string, messages: ReadonlyArray<{ info: Record<string, unknown> }>, now = Date.now()): void {
+  observeModelMessages(sessionID: string, messages: ReadonlyArray<{ info: object }>, now = Date.now()): void {
     if (this.bindings.has(sessionID)) this.modelReliability.observeMessages(sessionID, messages, now);
   }
   modelCallSnapshot() { return this.modelReliability.snapshot(); }
@@ -922,7 +922,7 @@ export class ControlService {
         store.start(scope,name,body.args??{},{prepared:payload});
       }
       else if(op==='tool.execute'||status==='error') {
-        const state=name==='job.run'&&result&&typeof result==='object'?(result as any).state:status;
+        const state=name==='job.run'&&result&&typeof result==='object'?(result as {state?:string}).state:status;
         // V14: tails are for the calling session's reply only and never enter the shared history.
         if(name==='job.run')result=stripExcerptsTail(result);
         const payload=await this.prepareProcessPayload(binding,store,scope,result,'result');
@@ -931,7 +931,7 @@ export class ControlService {
     }catch(error){if(!closure)await this.failProcess(binding,store,scope,name,error);this.recordProcessFailure(binding,store,scope,name,error);this.record(binding.sessionID,'process.storage',false,'storage failure',String(error));}
   }
   private async processEvent(sessionID:string,body:Record<string,unknown>) {
-    const binding=this.bindings.get(sessionID),part=body.part as any;
+    const binding=this.bindings.get(sessionID),part=body.part as {sessionID?:string;type?:string;callID?:string;messageID?:string;tool:string;state?:{status:string;input?:unknown;output?:unknown;error?:unknown}}|undefined;
     if(!binding||part?.sessionID!==sessionID||part.type!=='tool'||!part.callID)return;
     if(part.tool==='skill') {
       const pendingKey=`${sessionID}/${part.callID}`;
@@ -998,7 +998,7 @@ export class ControlService {
     return kinds;
   }
   /** Mechanical provenance & audit-sequence facts for Coordinator/Critic workbook views; never judges truth. */
-  private auditProvenance(run:string,challenge:string,rows:any[]) {
+  private auditProvenance(run:string,challenge:string,rows:readonly WorkbookRow[]) {
     // Only Critic notes that apply to this challenge (naming it, or legacy notes naming none) count: a review of challenge A never clears B.
     let lastCriticSeq:number|null=null;
     const reviews:CriticReview[]=[];
@@ -1234,7 +1234,7 @@ export class ControlService {
   private readonly contextBases=new Map<string,Map<string,{entries:Map<number,string>;state:Record<string,string>;publications:Map<string,string>;experience:string;workbook:WorkbookBase|null;summary:string;webHash?:string;dispatchRefsHash?:string}>>();
   private readonly contextPrepared=new Map<string,Map<string,Record<string,unknown>>>();
   private readonly projectionFailures=new Set<string>();
-  private readonly lessonCache=new Map<string,{key:string;lessons:any[]}>();
+  private readonly lessonCache=new Map<string,{key:string;lessons:Array<ReturnType<ExperienceStore['lessonSummary']>>}>();
   /** Presentation-time cleaner: the experience store's secret scrub (when there is a store), then the run's registered redactions. */
   private cleaner(store: ExperienceStore | undefined): (text: string) => string { return text => redactProgressText(store ? String(store.clean(text)) : text, this.options.redactions); }
   /** Shared tail of every context projection: compaction consumes the hook context at once (audit); other placements are held for the next admitted request. */
@@ -1278,7 +1278,7 @@ export class ControlService {
       // M5: only when a solver trigger is configured; otherwise the solver keeps the pre-existing closure shape.
       closure:binding.role==='domain-solver'&&this.solverClosureConfigured()?{state:solver?.state??'exploration',reason:solver?.reason??null,stop:null,run_stop:this.stopReason??null}:
         {state:binding.role==='recon'?quota?.state??'exploration':null,stop:(execution?localStopFor(execution)?.reason:undefined)??null,run_stop:this.stopReason??null},
-      handoff:{recorded_ids:handoffs,snapshots:this.audit.filter(a=>a.op==='recon.snapshot'&&a.allow&&handoffs.includes(Number((a.detail as any)?.handoff_id))).map(a=>({handoff_id:(a.detail as any).handoff_id,ref:(a.detail as any).ref}))},
+      handoff:{recorded_ids:handoffs,snapshots:this.audit.filter(a=>a.op==='recon.snapshot'&&a.allow&&handoffs.includes(Number((a.detail as {handoff_id?:unknown}|undefined)?.handoff_id))).map(a=>({handoff_id:(a.detail as {handoff_id?:unknown}).handoff_id,ref:(a.detail as {ref?:unknown}).ref}))},
       process_storage:this.processFailures.has(challenge)?{state:'paused',...this.processFailures.get(challenge)}:{state:'available'},
       gaps:[...view.gaps,...(this.processFailures.has(challenge)?['process storage paused; history may be incomplete']:[])],
       // CAP-1: run-static callback capability for method roles; per-field hashing sends it once, not on every delta.
@@ -1712,7 +1712,7 @@ export class ControlService {
     if(skillRefs)payload.skill_references=skillRefs.block;
     const text='[CTF investigation context]\n'+JSON.stringify(payload);
     const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId,version,
-      ...(base?{base_version:visible}:{}),mode:payload.mode,placement,record_ids:summaryMode?[]:payload.index.entries.map((e:any)=>e.id),recent_ids:base?[]:view.recent.map(s=>s.id),coverage:summaryMode?{total:view.all.length}:payload.index.coverage,
+      ...(base?{base_version:visible}:{}),mode:payload.mode,placement,record_ids:summaryMode?[]:payload.index.entries.map((e:{id:number})=>e.id),recent_ids:base?[]:view.recent.map(s=>s.id),coverage:summaryMode?{total:view.all.length}:payload.index.coverage,
       sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8'),experience_refs:lessons.map(l=>`lesson:${l.id}@${l.version}`),retrieval:{query:signals.query??null,signals:signals.signals},
       ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(offline&&!base?{offline_knowledge_candidates:summarizeOfflineCandidateAudit(offline)}:{}),...(webBlock&&(!base||webDelta)?{web_knowledge_candidates:summarizeWebCandidateAudit(webBlock)}:{}),...(dispatchRefsSent?{dispatch_references:dispatchRefs!.audit}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
       ...(skillRefs?{skill_references:skillReferencesAudit(skillRefs)}:{}),
@@ -1723,10 +1723,10 @@ export class ControlService {
     return {text,version,...(visible===version&&skillRefs?{supplement:true}:{})};
   }
   private readonly handoffExports=new Map<number,Promise<unknown>>();
-  private freezeHandoff(binding:Binding,note:any,scope:ProcessScope) {
+  private freezeHandoff(binding:Binding,note:{id:number},scope:ProcessScope) {
     const prior=this.handoffExports.get(Number(note.id));if(prior)return prior;
     const operation=(async()=>{
-      const parts:any[]=[];
+      const parts:Array<Awaited<ReturnType<ArtifactPublisher['publish']>>>=[];
       try {
         // Freeze row contents before asynchronous publication; later terminal updates cannot alter this snapshot.
         const rows=this.options.experienceStore!.allRecords(scope.run,scope.challenge);
@@ -1765,9 +1765,9 @@ export class ControlService {
       for(const publication of this.publicationSnapshot().filter(p=>p.source.challenge===challenge.id&&p.source.kind==='package')) {
         try {const candidate=await this.packages.candidateBytes(this.options.runId??'run',challenge.id,publication.ref,()=>{});store.addRedactions([candidate.toString('utf8'),candidate.toString('base64')]);}catch{/* missing candidate is already visible in source gaps */}
       }
-      const sources:any[]=[];
+      const sources:EpisodeSource[]=[];
       const rows=store.allRecords(this.options.runId??'run',challenge.id);
-      for(const row of rows)sources.push({ref:`recon:${(row as any).id}`,content:row});
+      for(const row of rows)sources.push({ref:`recon:${row.id}`,content:row});
       for(const e of executions) {
         if(!e.childID)continue;
         try {
@@ -1785,9 +1785,9 @@ export class ControlService {
       const recent=[...sources].reverse();
       const protectedRefs=new Set([
         ...['recon','domain-solver','engineer','verifier'].map(role=>recent.find(s=>s.role===role)?.ref),
-        ...['handoff','decision'].map(kind=>recent.find(s=>s.content?.kind===kind)?.ref)
+        ...['handoff','decision'].map(kind=>recent.find(s=>(s.content as {kind?:string}|undefined)?.kind===kind)?.ref)
       ].filter(Boolean));
-      const priority=(s:any)=>protectedRefs.has(s.ref)?3:s.role?2:['handoff','decision'].includes(s.content?.kind)?1:0;
+      const priority=(s:EpisodeSource)=>protectedRefs.has(s.ref)?3:s.role?2:['handoff','decision'].includes((s.content as {kind:string}|undefined)?.kind as string)?1:0;
       const selected=new Set<string>();
       for(const source of [...sources].sort((a,b)=>priority(b)-priority(a))){
         const bytes=Buffer.byteLength(JSON.stringify(store.clean(source)));
@@ -1798,7 +1798,7 @@ export class ControlService {
       const boundedSources=sources.filter(s=>selected.has(s.ref));
       const verifications=this.verificationResultSnapshot().filter(r=>r.challenge===challenge.id).map(r=>({result:r.result,judgment:r.effectiveJudgment,original:r.original}));
       const experienceRefs=this.audit.filter(r=>r.challengeId===challenge.id&&['experience.returned','context.presented'].includes(r.op)&&r.allow).flatMap(r=>{
-        const d=r.detail as any;return d.experience_refs??(d.results?d.results.map((v:any)=>`${v.kind}:${v.id}@${v.version}`):d.kind?[`${d.kind}:${d.id}@${d.version}`]:[]);
+        const d=r.detail as {experience_refs?:string[];results?:Array<{kind:string;id:string;version:number}>;kind?:string;id?:string;version?:number};return d.experience_refs??(d.results?d.results.map((v)=>`${v.kind}:${v.id}@${v.version}`):d.kind?[`${d.kind}:${d.id}@${d.version}`]:[]);
       });
       const episode=store.saveDraft({run_id:this.options.runId??'run',challenge_id:challenge.id,outcome,outcome_ref:completions.map(r=>({intent:r.intent,state:r.state,solved:r.solved,businessOutcome:r.businessOutcome})),end_reason:outcome==='solved'?'trusted_completed':this.stopReason??'unknown',
         input:{title:challenge.title,sources:boundedSources,source_manifest:sources.map((s,i)=>({ref:s.ref,role:s.role,...describeSource(s,i),content:s.content&&typeof s.content==='object'&&!Array.isArray(s.content)?{kind:s.content.kind,status:s.content.status,note_json:s.content.note_json?{related_ids:s.content.note_json.related_ids}:undefined}:undefined,gaps:s.gaps??[]})),verifications,experience_refs:[...new Set(experienceRefs)],completion:last?{intent:last.intent,state:last.state,solved:last.solved,businessOutcome:last.businessOutcome}:null,gaps:[...inputGaps,...(executions.some(e=>!e.resultFacts||e.resultFacts.completeness!=='complete')?['some task deliveries incomplete']:[])]}});this.fixedEpisodes.set(challenge.id,episode);inputs.push(episode);
@@ -2180,7 +2180,7 @@ export class ControlService {
    * Undefined (with zero workbook reads) whenever this session has no own running execution with focus ids.
    */
   private resolveDispatchReferences(binding: Binding, store: ExperienceStore, challengeId: string, clean: (text: string) => string,
-    wbRows?: ReadonlyArray<{ id: number; sequence: number; kind: string; role: string | null; note_json: any }>): DispatchReferencesResult | undefined {
+    wbRows?: ReadonlyArray<WorkbookRow>): DispatchReferencesResult | undefined {
     if (!this.contextSettings().workbook) return undefined;
     const turn = this.turnExecution(binding);
     if (!turn || turn.role !== binding.role || !turn.focusIds?.length) return undefined;
@@ -2519,9 +2519,9 @@ export class ControlService {
       const scope=this.processScope(binding,body);
       if(memoryName==='recon.note') {
         if(args&&typeof args==='object'&&Object.hasOwn(args,'challenge'))throw new ControlDenied('challenge is bound by the host; only the Coordinator names it');
-        if(binding.role==='domain-solver'&&!(args&&typeof args==='object'&&typeof (args as any).slot==='string'))throw new ControlDenied('solver notes must be workbook entries with slot');
+        if(binding.role==='domain-solver'&&!(args&&typeof args==='object'&&typeof (args as {slot?:unknown}).slot==='string'))throw new ControlDenied('solver notes must be workbook entries with slot');
         // Candidate material comes from solving: only the Solver proposes or withdraws candidate entries (team-decision §6.1).
-        if(binding.role!=='domain-solver'&&args&&typeof args==='object'&&(args as any).slot==='candidate')throw new ControlDenied('candidate entries are written by the Domain Solver only');
+        if(binding.role!=='domain-solver'&&args&&typeof args==='object'&&(args as {slot?:unknown}).slot==='candidate')throw new ControlDenied('candidate entries are written by the Domain Solver only');
         let refKinds:Map<string,string>|undefined;
         try{
           const note=store.note(scope,args,ref=>this.isValidEvidenceRef(scope.run,scope.challenge,store,ref),{
@@ -2534,10 +2534,10 @@ export class ControlService {
           const {replayed,...cleanNote}=note;
           if(replayed) {
             // A replayed handoff returns the already frozen snapshot result (or the note itself) without re-running the export.
-            if((args as any).kind==='handoff')return {execute:()=>this.handoffExports.get(Number(cleanNote.id))??cleanNote};
+            if((args as {kind?:unknown}).kind==='handoff')return {execute:()=>this.handoffExports.get(Number(cleanNote.id))??cleanNote};
             return cleanNote;
           }
-          if((args as any).kind==='handoff')return {execute:()=>this.freezeHandoff(binding,cleanNote as any,scope)};
+          if((args as {kind?:unknown}).kind==='handoff')return {execute:()=>this.freezeHandoff(binding,cleanNote,scope)};
           const written=this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,cleanNote as {id:number;sequence:number});
           return written?.warnings.length?{...cleanNote,warnings:written.warnings}:cleanNote;
         }
@@ -2825,7 +2825,7 @@ export class ControlService {
    */
   stopReadiness(challengeId: string, now = Date.now()): StopReadiness {
     const run = this.options.runId ?? 'run', store = this.options.experienceStore, workbook = !!store && this.contextSettings().workbook;
-    const ids: Record<StopBlocker, number[]> = Object.fromEntries(STOP_BLOCKERS.map(code => [code, []])) as unknown as Record<StopBlocker, number[]>;
+    const ids: Record<StopBlocker, number[]> = Object.fromEntries(STOP_BLOCKERS.map(code => [code, [] as number[]] as const)) as Record<StopBlocker, number[]>;
     const counts: Record<StopBlocker, number> = Object.fromEntries(STOP_BLOCKERS.map(code => [code, 0])) as Record<StopBlocker, number>;
     const reviews = this.auditView.criticReviewsFor(challengeId);
     if (workbook) {
@@ -3981,7 +3981,7 @@ export class ControlService {
         // exported message carries completed, writing an extra model.settled and turning a finalizeAll incomplete into completed.
         // Only configured runs take this path; the default-off path keeps its exact audit sequence and outcomes.
         if (!this.stopReason && !suppressed && this.contextPressureConfigured() && sdkReadOk && messages) {
-          this.observeModelMessages(read.childID, messages as unknown as ReadonlyArray<{ info: Record<string, unknown> }>);
+          this.observeModelMessages(read.childID, messages);
         }
         if (!this.stopReason && !suppressed) this.recordExecutionContextPressure(e);
       });
@@ -4067,7 +4067,7 @@ export class ControlService {
             // Accepted side effect: observeModelMessages may settle an active admission on completed, adding model.settled and
             // turning finalizeAll incomplete into completed; this branch is unreachable while context pressure is unconfigured.
             if (!this.stopReason && metadata.background !== true && execution) {
-              if (this.contextPressureConfigured() && sdkReadOk && ms && child) this.observeModelMessages(child, ms as unknown as ReadonlyArray<{ info: Record<string, unknown> }>);
+              if (this.contextPressureConfigured() && sdkReadOk && ms && child) this.observeModelMessages(child, ms);
               this.recordExecutionContextPressure(execution);
             }
             const display={callID:c.callID,role:c.role,completeness:facts.completeness,reason:facts.reason,finish:facts.finish,textChars:facts.completeness==='unknown'?null:facts.textChars,source:c.source.status,decisionFacts:this.decisionFacts(execution!)};

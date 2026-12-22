@@ -178,7 +178,7 @@ type ReplayRow = {
   note_json: {
     slot: Slot;
     status?: string;
-    text: unknown;
+    text: string;
     scope?: string;
     evidence_refs?: string[];
     related_ids?: number[];

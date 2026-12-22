@@ -303,7 +303,7 @@ export const CONTEXT_PRESSURE_MIN_MAX_TOKENS = { min: 256, max: 16_384 } as cons
 /** V20 §4.4: allowed range of `budget.contextClosureMinOutputTokens`; absent disables the admission-time context gate. */
 export const CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS = { min: 1_024, max: 16_384 } as const;
 /** V18 checks of the optional hardening budget, shared by the loader and the control service; returns the offending field. */
-export function hardeningBudgetError(budget: Record<string, unknown>): string | undefined {
+export function hardeningBudgetError(budget: Readonly<Partial<Record<'maxToolJobs'|'verificationJobReserve'|'solverTurnMaxJobs'|'stagnationMode'|'maxRootContinuations'|'contextPressureWarnRatio'|'contextPressureMinMaxTokens'|'contextClosureMinOutputTokens'|'roleMaxOutputTokens', unknown>>>): string | undefined {
   const int = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
   const maxJobs = budget.maxToolJobs;
   const jobsKnown = typeof maxJobs === 'number' && Number.isSafeInteger(maxJobs) && maxJobs >= 1;
@@ -329,7 +329,7 @@ export function hardeningBudgetError(budget: Record<string, unknown>): string | 
 }
 
 /** V14 checks of the optional concurrency budget, shared by the loader and the control service; returns the offending field. */
-export function concurrencyBudgetError(budget: Record<string, unknown>): string | undefined {
+export function concurrencyBudgetError(budget: Readonly<Partial<Record<'allowAsyncJobs'|'allowParallelStaticAnalysis'|'allowCriticSettledOutputRead'|'allowIsolationSalvageSummary'|'minDispatchRemainingMs'|'staticAnalystMaxModelCalls', unknown>>>): string | undefined {
   for (const key of ['allowAsyncJobs', 'allowParallelStaticAnalysis', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary'] as const) {
     if (budget[key] !== undefined && typeof budget[key] !== 'boolean') return `budget.${key}`;
   }
@@ -347,7 +347,7 @@ export function dispatchReserveFits(minDispatchRemainingMs: number, limitMs: unk
 }
 
 /** V12-2 checks of the optional post-closure admission limits; returns the offending field. */
-export function solverClosureGraceBudgetError(budget: Record<string, unknown>): string | undefined {
+export function solverClosureGraceBudgetError(budget: Readonly<Partial<Record<'solverClosureGraceCalls'|'solverClosureGraceMs', unknown>>>): string | undefined {
   for (const [key, min, max] of [['solverClosureGraceCalls', 1, 20], ['solverClosureGraceMs', 1_000, 600_000]] as const) {
     const v = budget[key];
     if (v !== undefined && !(typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max)) return `budget.${key}`;
@@ -358,9 +358,9 @@ export function solverClosureGraceBudgetError(budget: Record<string, unknown>): 
 /** Node.js setTimeout safe upper bound (32-bit); larger values degrade to 1 ms. */
 export const MODEL_TIMER_MAX_MS = 2_147_483_647;
 /** V3 §2.1.1 checks of the optional model reliability budget; returns the offending field. */
-export function modelReliabilityBudgetError(budget: Record<string, unknown>): string | undefined {
+export function modelReliabilityBudgetError(budget: Readonly<Partial<Record<'modelRequestTimeoutMs'|'modelHeaderTimeoutMs'|'modelStreamIdleTimeoutMs'|'maxProviderRetries'|'maxChildReliabilityStops', unknown>>>): string | undefined {
   const timer = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= MODEL_TIMER_MAX_MS;
-  for (const key of ['modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs']) if (budget[key] !== undefined && !timer(budget[key])) return `budget.${key}`;
+  for (const key of ['modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs'] as const) if (budget[key] !== undefined && !timer(budget[key])) return `budget.${key}`;
   const retries = budget.maxProviderRetries;
   if (retries !== undefined && (typeof retries !== 'number' || !Number.isSafeInteger(retries) || retries < 0 || retries > 10)) return 'budget.maxProviderRetries';
   const childStops = budget.maxChildReliabilityStops;

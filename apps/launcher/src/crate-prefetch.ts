@@ -29,7 +29,7 @@ export function parseCargoLock(text: string): { version: number | null; packages
     if (line.startsWith('[')) { close(); if (line === '[[package]]') current = {}; continue; }
     const m = /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line);
     if (!m) continue;
-    const [, key, value] = m as unknown as [string, string, string];
+    const [, key, value] = m as RegExpExecArray & [string, string, string];
     if (value.startsWith('[') && !value.endsWith(']')) { inArray = true; continue; }
     const str = /^"((?:[^"\\]|\\.)*)"$/.exec(value)?.[1];
     if (!current) { if (key === 'version' && /^\d+$/.test(value)) version = Number(value); continue; }

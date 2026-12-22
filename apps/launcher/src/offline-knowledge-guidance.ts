@@ -347,15 +347,15 @@ export function summarizeKnowledgeLifecycle(audit: readonly KnowledgeLifecycleAu
   const skillNames = new Set<string>(), readFiles = new Set<string>();
   for (const record of audit) {
     if (!record.allow || !record.detail || typeof record.detail !== 'object') continue;
-    const d = record.detail as Record<string, any>;
+    const d = record.detail as Record<string, unknown>;
     if (record.op === 'context.presented') {
       if (typeof d.method_index_count === 'number' && d.method_index_count > 0) methodIndexPresented = true;
-      const offline = d.offline_knowledge_candidates;
+      const offline = d.offline_knowledge_candidates as { skills?: unknown; refs?: unknown } | undefined;
       if (offline && typeof offline === 'object') {
         for (const s of Array.isArray(offline.skills) ? offline.skills : []) if (typeof s === 'string' && installed.has(s)) candidateSkills.add(s);
         for (const r of Array.isArray(offline.refs) ? offline.refs : []) if (typeof r === 'string' && refKeys.has(r)) candidateRefs.add(r);
       }
-      const sr = d.skill_references;
+      const sr = d.skill_references as { files?: unknown; bytes?: unknown; triggers?: unknown } | undefined;
       if (sr && typeof sr === 'object') {
         for (const f of Array.isArray(sr.files) ? sr.files : []) if (typeof f === 'string' && fileKeys.has(f)) delivered.add(f);
         if (typeof sr.bytes === 'number' && Number.isFinite(sr.bytes) && sr.bytes > 0) bytes += sr.bytes;

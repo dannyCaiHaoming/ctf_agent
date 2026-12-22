@@ -610,10 +610,10 @@ export class ModelReliabilityTracker {
   }
 
   /** Final export of the session's messages: binds ids and backfills usage/finish, never changes a settled outcome. */
-  observeMessages(sessionID: string, messages: ReadonlyArray<{ info: Record<string, unknown> }>, now: number): void {
+  observeMessages(sessionID: string, messages: ReadonlyArray<{ info: object }>, now: number): void {
     // A call settled before any message.updated reached the host is bound only on an unambiguous match: exactly one unbound call
     // with this user message and exactly one not-yet-bound assistant reply to it, created no earlier than the call (minus slack).
-    const assistants = messages.map(m => m.info).filter(info => info.role === 'assistant' && (info.sessionID === undefined || info.sessionID === sessionID));
+    const assistants = messages.map(m => m.info as Record<string, unknown>).filter(info => info.role === 'assistant' && (info.sessionID === undefined || info.sessionID === sessionID));
     for (const record of this.records) {
       if (record.sessionID !== sessionID || record.assistantMessageID !== null || record.userMessageID === null) continue;
       if (this.records.filter(r => r.sessionID === sessionID && r.userMessageID === record.userMessageID && r.assistantMessageID === null).length !== 1) continue;
@@ -621,7 +621,7 @@ export class ModelReliabilityTracker {
         && !(safeTime((info.time as Record<string, unknown> | undefined)?.created) !== null && (info.time as { created: number }).created < record.startedAt - 60_000));
       if (replies.length === 1) this.bind(record, replies[0]!.id as string);
     }
-    for (const { info } of messages) {
+    for (const { info } of messages as ReadonlyArray<{ info: Record<string, unknown> }>) {
       if (info.role !== 'assistant' || info.sessionID !== undefined && info.sessionID !== sessionID) continue;
       const id = safeId(info.id);
       if (!id) continue;

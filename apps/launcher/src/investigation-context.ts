@@ -1,12 +1,12 @@
 import {createHash} from 'node:crypto';
-import {RECON_CURSOR_RE,type ExperienceStore} from './experience-store.js';
+import {RECON_CURSOR_RE,type ExperienceStore,type ReconIndexRow,type WorkbookRow} from './experience-store.js';
 export const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const parse=(v:any)=>typeof v==='string'?JSON.parse(v):v;
+const parse=(v:unknown)=>typeof v==='string'?JSON.parse(v):v;
 /** Fixed mechanical rule: the latest terminal steps of any kind of the requesting session, never chosen by content. */
 export const RECENT_STEPS=6;
 export const INDEX_PAGE=200;
 /** Compact navigation entry derived from the store's own index (same ids, cursors and fingerprints as recon.read). */
-export const indexEntry=(e:any)=>({id:e.id,step_id:e.step_id,sequence:e.sequence,cursor:e.cursor,session_id:e.session_id,role:e.role,kind:e.kind,tool:e.tool??null,status:e.status??null,
+export const indexEntry=(e:ReconIndexRow)=>({id:e.id,step_id:e.step_id,sequence:e.sequence,cursor:e.cursor,session_id:e.session_id,role:e.role,kind:e.kind,tool:e.tool??null,status:e.status??null,
   fingerprint:e.fingerprint,args_ref:e.args_ref,result_ref:e.result_ref,result_size:e.result_size,result_complete:e.result_complete,original_complete:e.original_complete});
 /**
  * Navigable projection of the append-only investigation record, never a second editable source.
@@ -35,12 +35,12 @@ export function investigationView(store:ExperienceStore,run:string,challenge:str
     interpretation:'Observations and model judgments are distinct; conflicting judgments remain unresolved. A successful tool does not establish a successful method. Same fingerprint means a previously tried input; retrying needs a stated change of premise or evidence.'};
 }
 /** Only visible statement, material metadata and explicit observations/judgments produce keywords. */
-export function retrievalSignals(store:ExperienceStore,statement:string,materials:string[],rows:any[]) {
+export function retrievalSignals(store:ExperienceStore,statement:string,materials:string[],rows:ReadonlyArray<Pick<WorkbookRow,'id'|'kind'|'tool'|'note_json'|'result_json'>>) {
   const decisions=rows.filter(r=>r.kind==='decision'||r.kind==='handoff').slice(-8).reverse().map(r=>{
     const note=parse(r.note_json)??{};
     return {ref:`recon:${r.id}`,group:'decision',text:JSON.stringify([note.assessment,note.next_action,note.next_reason,note.observation])};
   });
-  const observations=rows.filter(r=>r.kind==='tool'&&['workspace.read','http.request'].includes(r.tool)).slice(-4).reverse().map(r=>({ref:`recon:${r.id}`,group:'observation',text:JSON.stringify(parse(r.result_json))}));
+  const observations=rows.filter(r=>r.kind==='tool'&&['workspace.read','http.request'].includes(r.tool as string)).slice(-4).reverse().map(r=>({ref:`recon:${r.id}`,group:'observation',text:JSON.stringify(parse(r.result_json))}));
   const inputs=[...decisions,...observations,{ref:'material:statement.md',group:'material',text:statement},...materials.slice(0,16).map(name=>({ref:`material:${name}`,group:'material',text:name}))];
   // Do not mine arbitrary job stdout, URLs, encoded bodies or title/answer guesses.
   const stop=new Set(['the','and','this','that','with','from','for','are','not','null','true','false','content','data','encoding','base64','utf8','json','redacted','flag','http','https','result','path','source','statement','observation','assessment','next_action','next_reason','evidence_refs','related_ids','kind']);

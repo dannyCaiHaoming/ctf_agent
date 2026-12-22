@@ -7,16 +7,16 @@ import {mkdir,writeFile} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import {formatModelRef,lookupDeclaredModel,parseModelRef,startManagedOpenCode,toV2ServerConfig,translateExternalConfig,type V2Agent,type V2PermissionRule} from '@ctf/opencode-bridge';
 import {startControlRpc} from './control-rpc.js';
-import {ExperienceStore,episodeContent,lessonContent,describeSource,type Episode} from './experience-store.js';
+import {ExperienceStore,episodeContent,lessonContent,describeSource,type Episode,type EpisodeSource} from './experience-store.js';
 import {z} from 'zod';
 
 const STEP_LIST_LIMIT=48*1024,INPUT_LIMIT=20000,SHOWN_RANGES=64,FLOOR_CAP=500;
 type Tier='core'|'change'|'note';
-interface Item {s:any;index:number;actor?:string|null;family:string;sequence:number|null;cls:string;incomplete:boolean;available:boolean;changePoint:boolean;tier:Tier}
+interface Item {s:EpisodeSource;index:number;actor?:string|null;family:string;sequence:number|null;cls:string;incomplete:boolean;available:boolean;changePoint:boolean;tier:Tier}
 const isProtectedFamily=(f:string)=>f==='decision'||f==='handoff'||f.startsWith('execution');
-function classify(sources:any[],manifest:any[]|undefined):Item[] {
+function classify(sources:EpisodeSource[],manifest:EpisodeSource[]|undefined):Item[] {
   const byRef=new Map(sources.map((x,i)=>[x.ref,{x,i}]));
-  const universe:Array<{s:any;d:any;available:boolean}>=(manifest?.length?manifest:sources).map((m:any)=>{
+  const universe:Array<{s:EpisodeSource;d:ReturnType<typeof describeSource>;available:boolean}>=(manifest?.length?manifest:sources).map((m)=>{
     const known=byRef.get(m.ref);
     const d=known?describeSource(known.x,known.i):{actor:m.actor??null,family:m.family??'unclassified',sequence:m.sequence??null,cls:m.cls??'ok',incomplete:m.incomplete??false};
     return {s:known?.x??m,d,available:!!known};
@@ -31,7 +31,7 @@ function classify(sources:any[],manifest:any[]|undefined):Item[] {
 }
 /** Contiguous omitted runs per family; the reason separates "not put into this input" from "source itself incomplete". */
 function omittedRanges(items:Item[],shown:Set<number>) {
-  const out:any[]=[],families=new Map<string,Item[]>();for(const it of items)families.set(it.family,[...(families.get(it.family)??[]),it]);
+  const out:NonNullable<Episode['omitted_ranges']>=[],families=new Map<string,Item[]>();for(const it of items)families.set(it.family,[...(families.get(it.family)??[]),it]);
   for(const [family,members] of families) {
     const whole=members.every(m=>!shown.has(m.index));let run:Item[]=[];
     const flush=()=>{
@@ -55,7 +55,7 @@ export function prepareEpisodeInput(e:Episode) {
     if(s.role&&Array.isArray(c)&&c.length>2)return [c[0],c.at(-1)]; // first and last native pages; the gap is named in omitted_ranges
     return c&&typeof c==='object'&&!Array.isArray(c)&&c.kind?Object.fromEntries(ROW_FIELDS.filter(k=>c[k]!==undefined).map(k=>[k,c[k]])):c;
   };
-  const excerpts=new Map<string,any>();
+  const excerpts=new Map<string,{value:{ref:string;role?:string;family:string;sequence:number|null;outcome_class:string;change_point:boolean;content:string;prompt_truncated:boolean;gaps:string[]};bytes:number}>();
   const entry=(it:Item,floor:boolean)=>{
     const key=it.index+(floor?'f':'d'),known=excerpts.get(key);if(known)return known;
     const cap=floor?FLOOR_CAP:it.s.role?2400:1200,raw=JSON.stringify(project(it)??''),content=raw.length>cap?raw.slice(0,Math.floor(cap/2))+' [middle omitted] '+raw.slice(-Math.floor(cap/2)):raw;
@@ -86,22 +86,22 @@ export function prepareEpisodeInput(e:Episode) {
   const shown=new Set(items.filter(it=>chosen.has(it.index)).map(it=>it.index));
   const sources=items.filter(it=>shown.has(it.index)).map(it=>entry(it,floor).value);
   const omittedItems=items.filter(it=>!shown.has(it.index));
-  const pages=items.filter(it=>shown.has(it.index)&&it.s.role&&Array.isArray(it.s.content)&&it.s.content.length>2).map(it=>({family:it.family,reason:'not_in_summary',count:it.s.content.length-2,whole_family:false,refs:[it.s.ref],start_page:1,end_page:it.s.content.length-2}));
+  const pages=items.filter(it=>shown.has(it.index)&&it.s.role&&Array.isArray(it.s.content)&&it.s.content.length>2).map(it=>({family:it.family,reason:'not_in_summary',count:(it.s.content as string[]).length-2,whole_family:false,refs:[it.s.ref],start_page:1,end_page:(it.s.content as string[]).length-2}));
   const ranges=[...omittedRanges(items,shown),...pages];
   const host=e.input.result??{outcome:e.outcome,judge:e.outcome_ref,end_reason:e.end_reason,completion:e.input.completion??null,verifications:e.input.verifications??[]};
-  const verifications=(host.verifications??[]).slice(-32).map((v:any)=>({result:v.result,judgment:v.judgment,mode:v.original?.mode}));
+  const verifications=(host.verifications??[]).slice(-32).map((v:{result?:unknown;judgment?:unknown;original?:{mode?:unknown}})=>({result:v.result,judgment:v.judgment,mode:v.original?.mode}));
   const omitted=omittedItems.map(it=>it.s.ref);
   // One fixed line per step (no parameter values, no bodies); independent of the excerpt limit, bounded by its own limit.
-  const lines:string[]=[],cut:Item[]=[];let listBytes=0;
-  for(const it of items.filter(it=>it.sequence!==null)) {
+  const lines:string[]=[],cut:Array<Item&{sequence:number}>=[];let listBytes=0;
+  for(const it of items.filter(it=>it.sequence!==null) as Array<Item&{sequence:number}>) {
     const line=`${it.sequence}|${it.s.ref}|${it.actor??'-'}|${it.family}|${it.cls}`,n=Buffer.byteLength(line)+1;
     if(!cut.length&&listBytes+n<=STEP_LIST_LIMIT){lines.push(line);listBytes+=n;}else cut.push(it);
   }
-  const unlisted:any[]=[];for(const it of cut){const last=unlisted.at(-1);if(last&&it.sequence===last.end_sequence+1){last.end_sequence=it.sequence;last.count++;}else unlisted.push({start_sequence:it.sequence,end_sequence:it.sequence,count:1});}
+  const unlisted:Array<{start_sequence:number;end_sequence:number;count:number}>=[];for(const it of cut){const last=unlisted.at(-1);if(last&&it.sequence===last.end_sequence+1){last.end_sequence=it.sequence;last.count++;}else unlisted.push({start_sequence:it.sequence,end_sequence:it.sequence,count:1});}
   return {step_list:{lines,bytes:listBytes,omitted_sequences:unlisted},sources,result:{...host,judge:Array.isArray(host.judge)?host.judge.slice(-32):host.judge,verifications},
     outcome:e.outcome,experience_refs:(e.input.experience_refs??[]).slice(-32),verifications,omitted_ranges:ranges,
     coverage:{available:items.length,provided:sources.length,omitted_refs:omitted.slice(0,128),omitted_count:omitted.length,families:new Set(items.map(it=>it.family)).size,change_points:items.filter(it=>it.changePoint).length,verifications_total:(host.verifications??[]).length,judge_total:Array.isArray(host.judge)?host.judge.length:null,experience_refs_total:(e.input.experience_refs??[]).length,gaps_total:(e.input.gaps??[]).length},
-    gaps:[...(e.input.gaps??[]).slice(0,32),...(!e.input.sources.some((s:any)=>s.content?.kind==='decision')?['recon decision not recorded']:[])]};
+    gaps:[...(e.input.gaps??[]).slice(0,32),...(!e.input.sources.some((s:EpisodeSource)=>(s.content as {kind?:string}|undefined)?.kind==='decision')?['recon decision not recorded']:[])]};
 }
 /** The model sees a bounded view of the host-owned omitted ranges; the full list stays on the episode. */
 export const modelView=(p:ReturnType<typeof prepareEpisodeInput>)=>({...p,omitted_ranges:p.omitted_ranges.slice(0,SHOWN_RANGES),omitted_ranges_total:p.omitted_ranges.length});
@@ -191,7 +191,7 @@ export interface LearningBudget {maxObservableTokens:number;wallClockMs:number}
 export interface LearningOptions {store:ExperienceStore;episodes:Episode[];directory:string;config:unknown;environment:Record<string,string>;binaryPath?:string;budget?:LearningBudget;explicitStop?:boolean}
 export async function learnEpisodes(options:LearningOptions) {
   const {store}=options;
-  const report:any={status:'pending',reason:options.explicitStop?'explicit stop':!options.budget?'learning budget not configured':null,requests:0,usage:{availability:'unavailable',input:0,output:0,reasoning:0,lowerBound:false},episodes:[]};
+  const report:{status:string;reason:string|null;requests:number;usage:{availability:'reported'|'unavailable';input:number;output:number;reasoning:number;lowerBound:boolean};episodes:any[];error?:unknown;reservedTokens?:number}={status:'pending',reason:options.explicitStop?'explicit stop':!options.budget?'learning budget not configured':null,requests:0,usage:{availability:'unavailable',input:0,output:0,reasoning:0,lowerBound:false},episodes:[]};
   const pending=options.episodes.filter(e=>e.episode_status==='pending'||e.episode_status==='completed'&&e.lesson_status==='pending');
   if(!pending.length)return {...report,status:'no_pending'};
   if(!options.budget||options.explicitStop)return {...report,episodes:pending.map(e=>({id:e.episode_id,version:e.version,status:'pending'}))};
@@ -228,7 +228,7 @@ export async function learnEpisodes(options:LearningOptions) {
       active={sessionID:created.id,admitted:false,reserve:inputAllowance+maxOutput,maxOutput};
       e.requests.push({phase,sessionID:created.id,state:'sent',at:Date.now()});e.model=learningModel;store.saveEpisode(e);
       await engine!.client.session.promptAsync({sessionID:created.id,agent:'reference',parts:[{type:'text',text:prompt}]},{throwOnError:true,signal:controller.signal});
-      let messages:any[]=[];
+      let messages:NonNullable<Awaited<ReturnType<NonNullable<typeof engine>['client']['session']['messages']>>['data']>=[];
       while(Date.now()<deadline) {
         messages=(await engine!.client.session.messages({sessionID:created.id},{throwOnError:true,signal:controller.signal})).data??[];
         const answer=messages.filter(m=>m.info.role==='assistant').at(-1);
@@ -242,7 +242,7 @@ export async function learnEpisodes(options:LearningOptions) {
             for(const k of ['input','output','reasoning'] as const){report.usage[k]+=tokens[k];own[k]+=tokens[k];}own.availability='reported';
           } else {e.requests.at(-1).usage={availability:'unavailable'};report.usage.lowerBound=true;} // Unknown usage retains its full reservation and remains unavailable.
           own.reservedTokens=reserved;e.usage={...own,lowerBound:report.usage.lowerBound};
-          const raw=answer.parts.filter((p:any)=>p.type==='text').map((p:any)=>p.text).join('\n');
+          const raw=answer.parts.filter((p)=>p.type==='text').map((p)=>(p as {text:string}).text).join('\n');
           const clean=String(store.clean(raw)),receipt=e.requests.at(-1);
           receipt.state='received';receipt.finish=answer.info.finish??null;
           receipt.response={text:clean,sha256:createHash('sha256').update(clean).digest('hex'),originalChars:raw.length,truncated:clean.endsWith(' [truncated]'),redacted:clean!==raw};
@@ -269,13 +269,13 @@ ${JSON.stringify(prepared)}`);
           if(result.steps.some(s=>s.source_refs.length===0||s.source_refs.some(r=>!sourceRefs.includes(r))))throw new Error('unbound episode step source');
           if([...result.failed_paths,...result.unresolved].some(t=>typeof t==='string'||t.source_refs.length===0||t.source_refs.some(r=>!sourceRefs.includes(r))))throw new Error('unbound episode failure/unresolved source');
           if(result.experience_refs.some(r=>!store.hasRef(r)||!prepared.experience_refs.includes(r)))throw new Error('unknown experience reference');
-          e.content={...store.clean(result),steps:result.steps.map(s=>({...store.clean(s),source_refs:s.source_refs})),failed_paths:result.failed_paths.map(t=>({...store.clean(t),source_refs:(t as any).source_refs})),unresolved:result.unresolved.map(t=>({...store.clean(t),source_refs:(t as any).source_refs})),experience_refs:result.experience_refs};e.episode_status='completed';store.saveEpisode(e);
+          e.content={...store.clean(result),steps:result.steps.map(s=>({...store.clean(s),source_refs:s.source_refs})),failed_paths:result.failed_paths.map(t=>({...store.clean(t),source_refs:(t as {source_refs:string[]}).source_refs})),unresolved:result.unresolved.map(t=>({...store.clean(t),source_refs:(t as {source_refs:string[]}).source_refs})),experience_refs:result.experience_refs};e.episode_status='completed';store.saveEpisode(e);
         }
         phase='lesson';e.lesson_status='running';store.saveEpisode(e);
         const lessonReply=await request(e,'lesson',`CTF_MEMORY_LESSON\nReturn JSON {lessons:[{title,tags:string[],when,steps:string[],checks:string[],avoid:string[],limits:string[]}]}. At most 3 lessons, at most 8 items per field, strings at most 600 characters. Extract transferable procedures only from this completed episode. Preserve applicability, failed approaches and unverified limits. No transferable content means empty lessons. Host binds sources; do not output IDs or success claims.\n${JSON.stringify({content:e.content,result:e.input.result,outcome:e.outcome})}`);
         const {value:contents,dropped:rawLessonDropped}=parseWithoutExtraKeys(z.object({lessons:z.array(lessonContent).max(3)}).strict(),lessonReply),lessonDropped=boundedDroppedKeys(store,rawLessonDropped);e.requests.at(-1).dropped_keys=lessonDropped;store.saveEpisode(e);
         if(contents.lessons.some(l=>Object.values(l).some(v=>Array.isArray(v)?v.length>8||v.some(s=>s.length>600):v.length>600)))throw new Error('learning output bounds');
-        const done=store.completeLessons(e,contents.lessons);report.episodes.push({id:e.episode_id,version:e.version,status:done.lesson_status,episode_status:done.episode_status,lesson_status:done.lesson_status,lesson_ids:done.lesson_ids,finish:{episode:e.requests.findLast((r:any)=>r.phase==='episode')?.finish??null,lesson:e.requests.at(-1)?.finish??null},dropped_keys:{episode:e.requests.findLast((r:any)=>r.phase==='episode')?.dropped_keys??[],lesson:lessonDropped}});
+        const done=store.completeLessons(e,contents.lessons);report.episodes.push({id:e.episode_id,version:e.version,status:done.lesson_status,episode_status:done.episode_status,lesson_status:done.lesson_status,lesson_ids:done.lesson_ids,finish:{episode:e.requests.findLast((r)=>r.phase==='episode')?.finish??null,lesson:e.requests.at(-1)?.finish??null},dropped_keys:{episode:e.requests.findLast((r)=>r.phase==='episode')?.dropped_keys??[],lesson:lessonDropped}});
       }catch(error){
         const request=e.requests.at(-1),unknown=request?.state==='sent';
         if(request&&unknown){request.state='unknown';request.usage={availability:'unavailable'};report.usage.lowerBound=true;}
@@ -286,7 +286,7 @@ ${JSON.stringify(prepared)}`);
         if(unknown||Date.now()>=deadline||spent+reserved>=budget.maxObservableTokens)break;
       }
     }
-    report.status=report.episodes.every((e:any)=>e.status==='completed')?'completed':'partial';
+    report.status=report.episodes.every((e)=>e.status==='completed')?'completed':'partial';
   }catch(error){report.status='failed';report.error=store.clean(String(error));}
   finally {clearTimeout(timer);active=undefined;await engine?.close();await rpc.close();}
   report.reservedTokens=reserved;

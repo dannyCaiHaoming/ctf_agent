@@ -14,12 +14,12 @@ export const STOP_REVIEW_WITHOUT_IDS_WARNING='review_mode stop_review without re
 /** V18 WP-P2: non-blocking; an open hypothesis with no discriminating test while the challenge already has facts to test it against. */
 export const OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING='open hypothesis without discriminating test: state test (the observation that separates it from its rivals) before acting on it';
 /** Cleans the free text of a workbook note again at presentation, so later-added secrets are covered; ids, refs and statuses stay as stored. */
-export function cleanWorkbookNote(note: any, clean: (text: string) => string): any {
+export function cleanWorkbookNote<T>(note: T, clean: (text: string) => string): T {
   if (!note || typeof note !== 'object') return note;
-  const out = { ...note };
+  const out = { ...note } as Record<string, unknown>;
   for (const key of ['text', 'scope', 'test', 'prediction', 'filter']) if (typeof out[key] === 'string') out[key] = clean(out[key]);
-  if (Array.isArray(out.premises)) out.premises = out.premises.map((p: any) => p && typeof p.statement === 'string' ? { ...p, statement: clean(p.statement) } : p);
-  return out;
+  if (Array.isArray(out.premises)) out.premises = out.premises.map((p: { statement?: unknown } | null) => p && typeof p.statement === 'string' ? { ...p, statement: clean(p.statement) } : p);
+  return out as T;
 }
 /** Audit projection of a one-shot skill_references block (counts and `skill/file` keys only, never file text). */
 export const skillReferencesAudit = (r: AssembledSkillReferences) => ({ count: r.count, bytes: r.bytes, targeted: r.targeted, files: r.delivered.map(d => `${d.name}/${d.file}`), triggers: r.delivered.map(d => d.trigger) });

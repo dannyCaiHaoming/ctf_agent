@@ -3,7 +3,7 @@
  * investigation record, never a second editable store. The host neither ranks nor selects entries by content:
  * caps choose which entries keep full text, pressure compresses before it drops, and every short row and omission is named.
  */
-import {WORKBOOK_SLOTS,WORKBOOK_PREDICTION_MAX,WORKBOOK_FILTER_MAX,WORKBOOK_SCOPE_MAX,isWorkbookRefutation,parseStoredWorkbookInvalidates,workbookRelationHistory,type WorkbookSlot,type WorkbookPremise} from './experience-store.js';
+import {WORKBOOK_SLOTS,WORKBOOK_PREDICTION_MAX,WORKBOOK_FILTER_MAX,WORKBOOK_SCOPE_MAX,isWorkbookRefutation,parseStoredWorkbookInvalidates,workbookRelationHistory,type WorkbookRow,type WorkbookSlot,type WorkbookPremise} from './experience-store.js';
 
 export type EvidenceRefSourceKind='http'|'job'|'file'|'package'|'recon'|'episode'|'lesson'|'unknown';
 const KNOWN_PUBLICATION_KINDS=new Set<EvidenceRefSourceKind>(['http','job','file','package','recon']);
@@ -75,8 +75,8 @@ export function workbookInvalidates(n:{slot?:unknown;status?:unknown;invalidates
  * A source invalidates only an earlier live refutation of the same challenge; `invalidates` holds its effective
  * targets and a live refutation's `invalidated_by` lists every live source (sorted ascending).
  */
-export function liveWorkbookEntries(rows:any[]):WorkbookEntry[] {
-  const notes=rows.filter(r=>r.kind==='decision'&&r.note_json&&typeof r.note_json.slot==='string'&&(WORKBOOK_SLOTS as readonly string[]).includes(r.note_json.slot));
+export function liveWorkbookEntries(rows:readonly WorkbookRow[]):WorkbookEntry[] {
+  const notes=rows.filter(r=>r.kind==='decision'&&r.note_json&&typeof r.note_json.slot==='string'&&(WORKBOOK_SLOTS as readonly string[]).includes(r.note_json.slot)) as Array<WorkbookRow&{note_json:NonNullable<WorkbookRow['note_json']>&{slot:WorkbookSlot}}>;
   const superseded=new Set(notes.map(r=>r.note_json.supersedes).filter((v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=1));
   const live=notes.filter(r=>!superseded.has(Number(r.id)));
   const entries:WorkbookEntry[]=live.map(r=>{const n=r.note_json,prediction=workbookPrediction(n),filter=workbookFilter(n);return {
@@ -85,7 +85,7 @@ export function liveWorkbookEntries(rows:any[]):WorkbookEntry[] {
     ...(prediction!==undefined?{prediction}:{}),...(filter!==undefined?{filter}:{}),evidence_refs:Array.isArray(n.evidence_refs)?n.evidence_refs:[],related_ids:Array.isArray(n.related_ids)?n.related_ids:[],
     ...(Array.isArray(n.premises)?{premises:n.premises as WorkbookPremise[]}:{}),...(typeof n.supersedes==='number'?{supersedes:n.supersedes}:{})};});
   const byId=new Map(entries.map(e=>[e.id,e])),rowById=new Map(live.map(r=>[Number(r.id),r]));
-  const earlier=(a:any,b:any)=>{const as=Number(a.sequence),ai=Number(a.id),bs=Number(b.sequence),bi=Number(b.id);return as<bs||(as===bs&&ai<bi);};
+  const earlier=(a:WorkbookRow,b:WorkbookRow)=>{const as=Number(a.sequence),ai=Number(a.id),bs=Number(b.sequence),bi=Number(b.id);return as<bs||(as===bs&&ai<bi);};
   const invalidatedBy=new Map<number,number[]>();
   for(const source of entries) {
     const sourceRow=rowById.get(source.id)!;
@@ -104,11 +104,11 @@ export function liveWorkbookEntries(rows:any[]):WorkbookEntry[] {
   return entries;
 }
 /** Active entries: live slotted decisions not superseded and not invalidated by a current live source. */
-export function activeEntries(rows:any[]):WorkbookEntry[] {
+export function activeEntries(rows:readonly WorkbookRow[]):WorkbookEntry[] {
   return liveWorkbookEntries(rows).filter(e=>!e.invalidated_by?.length);
 }
 /** Live refutations invalidated by at least one current live source (Recovery Critic block). */
-export function invalidatedRefutations(rows:any[]):Array<WorkbookEntry & {invalidated_by:number[]}> {
+export function invalidatedRefutations(rows:readonly WorkbookRow[]):Array<WorkbookEntry & {invalidated_by:number[]}> {
   return liveWorkbookEntries(rows).filter((e):e is WorkbookEntry & {invalidated_by:number[]}=>(e.invalidated_by?.length??0)>0);
 }
 
@@ -164,7 +164,7 @@ function relieve<T extends Pressured>(rows:()=>T[],size:()=>number,cap:number,co
 }
 
 /** Role view: per-slot caps choose how many newest entries keep full text; older ones and total-cap pressure become short rows. */
-export function workbookView(rows:any[],role:WorkbookRole,host:WorkbookHost) {
+export function workbookView(rows:readonly WorkbookRow[],role:WorkbookRole,host:WorkbookHost) {
   const view=VIEWS[role],active=activeEntries(rows).filter(e=>view.slots.includes(e.slot)&&!(e.status&&CLOSED_STATUS.has(e.status)));
   const omitted=new Map<number,Omission>(),lost:number[]=[];
   type Row=Pressured&{e:WorkbookEntry};
@@ -226,7 +226,7 @@ export type ChallengeTimeReserveHost = {
   active:boolean;mode:'full'|'no_candidate';effective_reserve_ms:number;full_reserve_ms:number;no_candidate_reserve_ms?:number;remaining_before_reserve_min:number;
 } | { configured:false;active:false };
 export interface CoordinatorChallenge {
-  id:string;rows:any[];
+  id:string;rows:readonly WorkbookRow[];
   host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string};unreviewed_refutations?:number[];time_reserve?:ChallengeTimeReserveHost;channels?:Record<string,unknown>};
   provenance?:ChallengeProvenance;
 }
@@ -440,10 +440,11 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
 }
 
 /** Per-entry and per-part hashes of a presented role view: the base for entry-level deltas. */
+type PresentedView=Readonly<Record<string,unknown>>&{slots?:Readonly<Record<string,ReadonlyArray<{id:number}>>>;challenges?:ReadonlyArray<{challenge:string;slots?:Readonly<Record<string,ReadonlyArray<{id:number}>>>;closed_questions?:ReadonlyArray<{text:string}>}>};
 export interface WorkbookBase {hash:string;entries:Map<number,string>;parts:Record<string,string>}
-export function workbookBase(view:Record<string,any>,hash:(v:unknown)=>string):WorkbookBase {
+export function workbookBase(view:PresentedView,hash:(v:unknown)=>string):WorkbookBase {
   const entries=new Map<number,string>();
-  for(const list of Object.values(view.slots??{}) as any[][])for(const e of list)entries.set(Number(e.id),hash(e));
+  for(const list of Object.values(view.slots??{}))for(const e of list)entries.set(Number(e.id),hash(e));
   const parts=Object.fromEntries(Object.keys(view).filter(k=>k!=='slots'&&k!=='guidance').map(k=>[k,hash(view[k])]));
   return {hash:hash(view),entries,parts};
 }
@@ -451,20 +452,20 @@ export function workbookBase(view:Record<string,any>,hash:(v:unknown)=>string):W
  * Entry-level delta against a visible base: changed or new entries (each carries its slot), ids no longer presented,
  * and only the host parts that changed. Applying it to the base view rebuilds the current view.
  */
-export function workbookDelta(view:Record<string,any>,current:WorkbookBase,base:WorkbookBase) {
+export function workbookDelta(view:PresentedView,current:WorkbookBase,base:WorkbookBase) {
   if(current.hash===base.hash)return null;
-  const upserted=(Object.values(view.slots??{}) as any[][]).flat().filter(e=>base.entries.get(Number(e.id))!==current.entries.get(Number(e.id)));
+  const upserted=Object.values(view.slots??{}).flat().filter(e=>base.entries.get(Number(e.id))!==current.entries.get(Number(e.id)));
   const removed=[...base.entries.keys()].filter(id=>!current.entries.has(id)).sort((a,b)=>a-b);
   const parts=Object.fromEntries(Object.keys(current.parts).filter(k=>base.parts[k]!==current.parts[k]).map(k=>[k,view[k]]));
   return {mode:'entries',upserted,removed,...parts};
 }
 
 /** Coordinator view base: entries keyed by id (with challenge and slot), each challenge header, and the top-level parts. */
-export function coordinatorBase(view:Record<string,any>,hash:(v:unknown)=>string):WorkbookBase {
+export function coordinatorBase(view:PresentedView,hash:(v:unknown)=>string):WorkbookBase {
   const entries=new Map<number,string>(),parts:Record<string,string>={};
   for(const c of view.challenges??[]) {
     const {slots,...header}=c;parts[`challenge:${c.challenge}`]=hash(header);
-    for(const [slot,list] of Object.entries(slots??{}) as [string,any[]][])for(const e of list)entries.set(Number(e.id),hash({challenge:c.challenge,slot,...e}));
+    for(const [slot,list] of Object.entries(slots??{}))for(const e of list)entries.set(Number(e.id),hash({challenge:c.challenge,slot,...e}));
   }
   for(const k of ['remaining_min','coverage'])parts[k]=hash(view[k]);
   return {hash:hash(view),entries,parts};
@@ -473,13 +474,13 @@ export function coordinatorBase(view:Record<string,any>,hash:(v:unknown)=>string
  * Coordinator delta: upserted entries (each names challenge and slot), removed ids, changed challenge headers
  * (host facts or collapsed state), removed challenges, and remaining_min/coverage when they changed.
  */
-export function coordinatorDelta(view:Record<string,any>,current:WorkbookBase,base:WorkbookBase) {
+export function coordinatorDelta(view:PresentedView,current:WorkbookBase,base:WorkbookBase) {
   if(current.hash===base.hash)return null;
-  const upserted:any[]=[];
-  for(const c of view.challenges??[])for(const [slot,list] of Object.entries(c.slots??{}) as [string,any[]][])
+  const upserted:Array<{id:number;challenge:string;slot:string}>=[];
+  for(const c of view.challenges??[])for(const [slot,list] of Object.entries(c.slots??{}))
     for(const e of list)if(base.entries.get(Number(e.id))!==current.entries.get(Number(e.id)))upserted.push({challenge:c.challenge,slot,...e});
   const removed=[...base.entries.keys()].filter(id=>!current.entries.has(id)).sort((a,b)=>a-b);
-  const headers=(view.challenges??[]).filter((c:any)=>base.parts[`challenge:${c.challenge}`]!==current.parts[`challenge:${c.challenge}`]).map(({slots:_s,...h}:any)=>h);
+  const headers=(view.challenges??[]).filter((c)=>base.parts[`challenge:${c.challenge}`]!==current.parts[`challenge:${c.challenge}`]).map(({slots:_s,...h})=>h);
   const removedChallenges=Object.keys(base.parts).filter(k=>k.startsWith('challenge:')&&!(k in current.parts)).map(k=>k.slice('challenge:'.length));
   const top=Object.fromEntries(['remaining_min','coverage'].filter(k=>base.parts[k]!==current.parts[k]).map(k=>[k,view[k]]));
   return {mode:'entries',upserted,removed,...(headers.length?{challenges:headers}:{}),...(removedChallenges.length?{removed_challenges:removedChallenges}:{}),...top};
@@ -500,7 +501,7 @@ export interface DispatchReferencesBlock {guidance:string;entries:DispatchRefere
 export interface DispatchReferencesAuditSummary {requested_ids:number[];resolved_ids:number[];stale_ids:number[];omitted_ids?:number[];bytes:number}
 export interface DispatchReferencesInput {
   role:DispatchReferenceRole;challenge:string;focusIds:readonly number[];
-  rows:ReadonlyArray<any>;refKinds?:ReadonlyMap<string,string>;clean:(text:string)=>string;
+  rows:ReadonlyArray<unknown>;refKinds?:ReadonlyMap<string,string>;clean:(text:string)=>string;
 }
 export interface DispatchReferencesResult {block:DispatchReferencesBlock;audit:DispatchReferencesAuditSummary}
 /**
