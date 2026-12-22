@@ -23,8 +23,6 @@ export const CALLBACKS_ROOT = 'callbacks';
 export function workspaceRootNames(roots: WorkspaceRoots): string[] {
   return typeof roots?.callbacksDir === 'string' ? [...WORKSPACE_ROOTS, CALLBACKS_ROOT] : [...WORKSPACE_ROOTS];
 }
-/** Public page size retained for adapter consumers; pagination is shared with Intake. */
-export const READ_PAGE_BYTES = 32768;
 export const WRITE_LIMIT_BYTES = 1024 * 1024;
 export const LIST_LIMIT = 500;
 export const SEARCH_FILE_LIMIT = 1024 * 1024;
@@ -148,12 +146,18 @@ export async function listWorkspace(root: WorkspaceRoots, args: Record<string, u
   return { path: segments.join('/'), entries, truncated: dirents.length > LIST_LIMIT };
 }
 
-export async function readWorkspace(root: WorkspaceRoots, args: Record<string, unknown>) {
-  const segments = splitWorkspacePath(args.path);
+/** walk → 普通檔案 → assertInside 的固定順序；回傳前已確認路徑未逃出 realRoot。 */
+async function openWorkspaceFile(root: WorkspaceRoots, segments: string[]) {
   const realRoot = await realRootOf(root, segments[0]!);
   const { abs, details } = await walk(realRoot, segments.slice(1), false);
   if (!details?.isFile()) refuse('workspace path');
   await assertInside(realRoot, abs);
+  return { abs, details };
+}
+
+export async function readWorkspace(root: WorkspaceRoots, args: Record<string, unknown>) {
+  const segments = splitWorkspacePath(args.path);
+  const { abs } = await openWorkspaceFile(root, segments);
 
   const bytes = await readFile(abs);
   const base = { path: segments.join('/'), size: bytes.length };
@@ -203,10 +207,7 @@ export async function readWorkspaceBytes(
     if (bytes.length > maxBytes) refuse(sizeCode);
     return bytes;
   }
-  const realRoot = await realRootOf(root, segments[0]!);
-  const { abs, details } = await walk(realRoot, segments.slice(1), false);
-  if (!details?.isFile()) refuse('workspace path');
-  await assertInside(realRoot, abs);
+  const { abs, details } = await openWorkspaceFile(root, segments);
   if (details.size > maxBytes) refuse(sizeCode);
   return readBoundedRegularFile(abs, maxBytes, sizeCode);
 }
@@ -223,10 +224,7 @@ export async function viewWorkspace(root: WorkspaceRoots, args: Record<string, u
     if (!fixed) refuse('workspace path');
     bytes = fixed.bytes;
   } else {
-    const realRoot = await realRootOf(root, segments[0]!);
-    const { abs, details } = await walk(realRoot, segments.slice(1), false);
-    if (!details?.isFile()) refuse('workspace path');
-    await assertInside(realRoot, abs);
+    const { abs, details } = await openWorkspaceFile(root, segments);
     if (details.size > SEARCH_FILE_LIMIT) refuse('image size');
     bytes = await readBoundedRegularFile(abs, SEARCH_FILE_LIMIT, 'image size');
   }
@@ -372,10 +370,7 @@ export async function diffWorkspace(root: WorkspaceRoots, args: Record<string, u
       if (!fixed) refuse('workspace path');
       bytes = fixed.bytes;
     } else {
-      const realRoot = await realRootOf(root, segments[0]!);
-      const { abs, details } = await walk(realRoot, segments.slice(1), false);
-      if (!details?.isFile()) refuse('workspace path');
-      await assertInside(realRoot, abs);
+      const { abs, details } = await openWorkspaceFile(root, segments);
       if (details.size > SEARCH_FILE_LIMIT) { skipped.push({ path, reason: 'oversized' }); return; }
       bytes = await readFile(abs);
     }

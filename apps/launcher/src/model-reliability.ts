@@ -9,9 +9,7 @@ import { MODEL_TIMER_MAX_MS, modelReliabilityBudgetError } from '../../cli/src/c
 export const MAX_TIMER_MS = MODEL_TIMER_MAX_MS;
 /** Shared validation of the four optional budget fields (release profile and RunBudget); returns the offending field. */
 export { modelReliabilityBudgetError };
-export const MAX_PROVIDER_RETRIES_LIMIT = 10;
-/** V4 §2.5: upper bound of budget.maxChildReliabilityStops and its default when any reliability limit is configured. */
-export const MAX_CHILD_RELIABILITY_STOPS_LIMIT = 10;
+/** V4 §2.5: default of budget.maxChildReliabilityStops when any reliability limit is configured. */
 export const DEFAULT_CHILD_RELIABILITY_STOPS = 2;
 /** Slack between the engine's own chunk timer and the host-observed last activity (plugin RPC latency, throttling). */
 export const STALL_TOLERANCE_MS = 250;

@@ -38,7 +38,7 @@ export interface PriorSkillsPayload {
   records: Array<{ name: string; version: string; source: 'product' }>;
 }
 
-function parseFrontmatter(text: string): Record<string, string> | undefined {
+export function parseFrontmatter(text: string): Record<string, string> | undefined {
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
   if (!match) return undefined;
   const fields: Record<string, string> = {};

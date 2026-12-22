@@ -549,12 +549,17 @@ async function defaultHttpsTransport(params: {
   return { statusCode: res.statusCode, headers: res.headers, chunks };
 }
 
-function validateAllowedHttpsUrl(rawUrl: string, allowlist: ReadonlySet<string>): URL {
+function parseHttpsUrl(rawUrl: string): URL {
   let parsed: URL;
   try { parsed = new URL(rawUrl); } catch { throw new DepPrefetchFailed('invalid_url'); }
   if (parsed.protocol !== 'https:') throw new DepPrefetchFailed('scheme_denied');
   if (parsed.username || parsed.password) throw new DepPrefetchFailed('credentials_denied');
   if (parsed.port && parsed.port !== '443') throw new DepPrefetchFailed('port_denied');
+  return parsed;
+}
+
+function validateAllowedHttpsUrl(rawUrl: string, allowlist: ReadonlySet<string>): URL {
+  const parsed = parseHttpsUrl(rawUrl);
   const host = parsed.hostname.toLowerCase();
   if (!host || !allowlist.has(host)) throw new DepPrefetchFailed('host_denied');
   return parsed;
@@ -566,15 +571,28 @@ function validateRedirectHttpsUrl(
   allowlist: ReadonlySet<string>,
   redirectHostPatterns?: Readonly<Record<string, ReadonlyArray<RegExp>>>
 ): URL {
-  let parsed: URL;
-  try { parsed = new URL(rawUrl); } catch { throw new DepPrefetchFailed('invalid_url'); }
-  if (parsed.protocol !== 'https:') throw new DepPrefetchFailed('scheme_denied');
-  if (parsed.username || parsed.password) throw new DepPrefetchFailed('credentials_denied');
-  if (parsed.port && parsed.port !== '443') throw new DepPrefetchFailed('port_denied');
+  const parsed = parseHttpsUrl(rawUrl);
   const host = parsed.hostname.toLowerCase();
   const allowedByPattern = redirectHostPatterns?.[prevHost]?.some(re => re.test(host)) ?? false;
   if (!host || (!allowlist.has(host) && !allowedByPattern)) throw new DepPrefetchFailed('host_denied');
   return parsed;
+}
+
+/** 每個 hop 都必須呼叫：proxy 模式拒絕 IP 字面量，否則 DNS 解析後檢查 SSRF 並回傳要 pin 的記錄。 */
+async function resolvePinnedHop(
+  host: string,
+  options: { proxyUrl?: string; allowFakeIpProxy?: boolean },
+  lookup: DnsLookupFn
+): Promise<DnsRecord | undefined> {
+  if (options.proxyUrl) {
+    if (isIP(host) !== 0) throw new DepPrefetchFailed('host_denied');
+    return undefined;
+  }
+  const records = await lookup(host);
+  if (!records.length || records.some(r => isForbiddenIp(r.address, { allowFakeIpProxy: options.allowFakeIpProxy }))) {
+    throw new DepPrefetchFailed('ssrf_blocked');
+  }
+  return records[0]!;
 }
 
 /**
@@ -590,16 +608,7 @@ export async function safeOfficialFetch(urlString: string, options: SafeFetchOpt
   let current = validateAllowedHttpsUrl(urlString, options.allowlist);
   for (let hop = 0; ; hop++) {
     const host = current.hostname.toLowerCase();
-    let pinned: DnsRecord | undefined;
-    if (options.proxyUrl) {
-      if (isIP(host) !== 0) throw new DepPrefetchFailed('host_denied');
-    } else {
-      const records = await lookup(host);
-      if (!records.length || records.some(r => isForbiddenIp(r.address, { allowFakeIpProxy: options.allowFakeIpProxy }))) {
-        throw new DepPrefetchFailed('ssrf_blocked');
-      }
-      pinned = records[0]!;
-    }
+    const pinned = await resolvePinnedHop(host, options, lookup);
     const res = await transport({
       url: current,
       pinned: pinned ?? { address: host, family: 4 },
@@ -783,6 +792,14 @@ export async function safeOfficialDownloadToFile(
     options.onProgress({ url: urlString, downloadedBytes, totalBytes, bytesPerSec, attempt, resumedBytes, event, ...(reason ? { reason } : {}) });
   };
 
+  // 收尾順序固定：先算 sha256，再清 meta，最後才發 done 事件。try 內必須 return await，失敗才會進入重試與清理。
+  const finishPart = async (resumedBytes: number, attempt: number) => {
+    const digest = await sha256File(destPartPath);
+    await rm(metaPath, { force: true });
+    emitProgress('done', digest.bytes, digest.bytes, attempt);
+    return { bytes: digest.bytes, sha256: digest.sha256, resumedBytes, attempts: attempt };
+  };
+
   for (let attempt = 1; ; attempt++) {
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) throw new DepPrefetchFailed('timeout');
@@ -790,10 +807,7 @@ export async function safeOfficialDownloadToFile(
     const { offset, meta } = await readPartState(destPartPath, metaPath, urlString, options.maxBytes);
     const beforeSize = offset;
     if (meta?.totalBytes !== undefined && offset === meta.totalBytes && offset > 0) {
-      const digest = await sha256File(destPartPath);
-      await rm(metaPath, { force: true });
-      emitProgress('done', digest.bytes, digest.bytes, attempt);
-      return { bytes: digest.bytes, sha256: digest.sha256, resumedBytes: initialOffset, attempts: attempt };
+      return finishPart(initialOffset, attempt);
     }
 
     let activeRes: SafeStreamResponse | undefined;
@@ -809,16 +823,7 @@ export async function safeOfficialDownloadToFile(
       let current = validateAllowedHttpsUrl(urlString, options.allowlist);
       for (let hop = 0; ; hop++) {
         const host = current.hostname.toLowerCase();
-        let pinned: DnsRecord | undefined;
-        if (options.proxyUrl) {
-          if (isIP(host) !== 0) throw new DepPrefetchFailed('host_denied');
-        } else {
-          const records = await lookup(host);
-          if (!records.length || records.some(r => isForbiddenIp(r.address, { allowFakeIpProxy: options.allowFakeIpProxy }))) {
-            throw new DepPrefetchFailed('ssrf_blocked');
-          }
-          pinned = records[0]!;
-        }
+        const pinned = await resolvePinnedHop(host, options, lookup);
         const hopBudget = Math.max(1, deadline - Date.now());
         activeRes = await transport({
           url: current,
@@ -852,10 +857,7 @@ export async function safeOfficialDownloadToFile(
         res.destroy?.();
         const parsedRange = parseContentRange(headerFirst(res.headers, 'content-range'));
         if (parsedRange && parsedRange.start === undefined && parsedRange.total === offset && offset > 0 && offset <= options.maxBytes) {
-          const digest = await sha256File(destPartPath);
-          await rm(metaPath, { force: true });
-          emitProgress('done', digest.bytes, digest.bytes, attempt);
-          return { bytes: digest.bytes, sha256: digest.sha256, resumedBytes: initialOffset, attempts: attempt };
+          return await finishPart(initialOffset, attempt);
         }
         await rm(destPartPath, { force: true });
         await rm(metaPath, { force: true });
@@ -910,10 +912,7 @@ export async function safeOfficialDownloadToFile(
       if (finalStat.size === 0) throw new DepPrefetchFailed('empty_runtime');
       if (finalStat.size > options.maxBytes) throw new DepPrefetchFailed('size_limit');
 
-      const digest = await sha256File(destPartPath);
-      await rm(metaPath, { force: true });
-      emitProgress('done', digest.bytes, digest.bytes, attempt);
-      return { bytes: digest.bytes, sha256: digest.sha256, resumedBytes, attempts: attempt };
+      return await finishPart(resumedBytes, attempt);
     } catch (err) {
       activeRes?.destroy?.();
       const reason = err instanceof DepPrefetchFailed ? err.reason : `network:${err instanceof Error ? err.message : String(err)}`;

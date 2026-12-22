@@ -601,6 +601,26 @@ describe('dep-prefetch security guards and parsers', () => {
     expect(existsSync(`${p5}.json`)).toBe(false);
   });
 
+  it('routes a failure while finishing a download through the retry classification (fresh and 416-complete paths)', async () => {
+    const dir = temp.tempDir('dep-dl-finish-');
+    const base = {
+      allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST), maxBytes: 1024, maxRetries: 0, dnsLookup: publicDns,
+      onProgress: (p: { event: string }) => { if (p.event === 'done') throw new Error('synthetic finish failure'); }
+    };
+    await expect(safeOfficialDownloadToFile('https://gds.oracle.com/fresh.tar.gz', join(dir, 'fresh.part'), {
+      ...base, streamTransport: async () => ({ statusCode: 200, headers: {}, stream: asyncBytes(Buffer.from('12345')) })
+    })).rejects.toMatchObject({ reason: 'network:synthetic finish failure' });
+
+    const complete = join(dir, 'complete.part'), url = 'https://gds.oracle.com/complete.tar.gz';
+    await writeFile(complete, '12345');
+    await writeFile(`${complete}.json`, JSON.stringify({ url }));
+    let range: string | undefined;
+    await expect(safeOfficialDownloadToFile(url, complete, {
+      ...base, streamTransport: async ({ headers }) => { range = headers.range; return { statusCode: 416, headers: { 'content-range': 'bytes */5' }, stream: asyncBytes() }; }
+    })).rejects.toMatchObject({ reason: 'network:synthetic finish failure' });
+    expect(range).toBe('bytes=5-');
+  });
+
   it('preserves leading and tail bytes in defaultHttpsStreamTransport without flowing-mode loss and enforces idle timeout', async () => {
     const dir = temp.tempDir('dep-real-stream-');
     const gzipPayload = Buffer.concat([Buffer.from([0x1f, 0x8b, 0x08, 0x00]), Buffer.alloc(128 * 1024 - 4, 0x41)]);

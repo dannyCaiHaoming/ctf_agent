@@ -10,7 +10,7 @@ import { isIP, type LookupFunction } from 'node:net';
 import { join } from 'node:path';
 import type { TLSSocket } from 'node:tls';
 import type { HttpResponseFacts } from './artifact-tools.js';
-import { previewTextOrHex } from './preview.js';
+import { capHeaders, previewTextOrHex } from './preview.js';
 
 export const HTTP_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
 export const MAX_REDIRECTS = 5;
@@ -396,7 +396,7 @@ export function createHttpTools(options: HttpToolOptions) {
     await mkdir(join(options.workDir, 'http'), { recursive: true });
     signal.throwIfAborted();
     await writeFile(join(options.workDir, 'http', name), response.body, { signal });
-    const { headers, truncated } = serializeHeaders(response.headers);
+    const { headers, truncated } = capHeaders(response.headers, MAX_HEADER_OUTPUT);
     return {
       status: response.statusCode,
       durationMs,
@@ -719,19 +719,6 @@ function send(input: SendInput): Promise<Sent> {
     void writePacedBody(req, input.body, input.bodyPacing, pacingAbort.signal).catch(fail)
       .finally(() => input.signal.removeEventListener('abort', stopPacing));
   });
-}
-
-function serializeHeaders(headers: IncomingHttpHeaders): { headers: Record<string, string | string[]>; truncated: boolean } {
-  const out: Record<string, string | string[]> = {};
-  let size = 0;
-  for (const [name, value] of Object.entries(headers)) {
-    if (value === undefined) continue;
-    const line = `${name}: ${Array.isArray(value) ? value.join(', ') : value}`;
-    size += Buffer.byteLength(line);
-    if (size > MAX_HEADER_OUTPUT) return { headers: out, truncated: true };
-    out[name] = value;
-  }
-  return { headers: out, truncated: false };
 }
 
 function preview(body: Buffer): string {

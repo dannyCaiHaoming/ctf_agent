@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { classifyAdvertiseScope, isBlockedPublicOastHost, isLoopbackHost, isWildcardBind, type CallbackAdvertiseScope, type CallbackDeploymentConfig } from '../../cli/src/composition/releaseProfile.js';
 
 export { classifyAdvertiseScope, isLoopbackHost, type CallbackAdvertiseScope };
-import { previewTextOrHex } from './preview.js';
+import { capHeaders, previewTextOrHex } from './preview.js';
 
 /** Active (open, or not yet confirmed closed by the backend) channels; a channel frees its slot only after the backend confirms close. */
 export const MAX_CALLBACKS_PER_SESSION = 4;
@@ -227,19 +227,6 @@ function previewBytes(body: Buffer): string {
   return previewTextOrHex(body);
 }
 
-function capHeaders(raw: Record<string, string | string[] | undefined>): { headers: Record<string, string | string[]>; truncated: boolean } {
-  const out: Record<string, string | string[]> = {};
-  let size = 0;
-  for (const [name, value] of Object.entries(raw)) {
-    if (value === undefined) continue;
-    const line = `${name}: ${Array.isArray(value) ? value.join(', ') : value}`;
-    size += Buffer.byteLength(line);
-    if (size > MAX_HEADERS_BYTES) return { headers: out, truncated: true };
-    out[name] = value;
-  }
-  return { headers: out, truncated: false };
-}
-
 function redactHeaders(headers: Record<string, string | string[]>, sortedSecrets: readonly string[]): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
   for (const [name, value] of Object.entries(headers)) {
@@ -443,7 +430,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     let saved = 0;
     let total = 0;
     let finished = false;
-    const { headers, truncated: headersTruncated } = capHeaders(req.headers);
+    const { headers, truncated: headersTruncated } = capHeaders(req.headers, MAX_HEADERS_BYTES);
     const remoteAddress = plainAddress(req.socket.remoteAddress);
     const method = req.method ?? 'GET';
     const path = capUtf8(rawUrl, MAX_PATH_BYTES);
@@ -634,13 +621,8 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
       });
       server.listen(this.configuredTcpPort, this.bindHost, () => {
         const accept = () => {
-          if (this.closedAll || settled) {
-            server.close();
-            settleReject(new CallbackRefused('callback backend'));
-            return;
-          }
           const addr = server.address() as AddressInfo | null;
-          if (!addr || typeof addr !== 'object') {
+          if (this.closedAll || settled || !addr || typeof addr !== 'object') {
             server.close();
             settleReject(new CallbackRefused('callback backend'));
             return;
@@ -873,7 +855,7 @@ export class RemoteHttpOastBackend implements CallbackBackend {
       const truncated = rawBody.length > MAX_EVENT_BYTES || ev.bodyTruncated === true;
       const body = rawBody.length > MAX_EVENT_BYTES ? rawBody.subarray(0, MAX_EVENT_BYTES) : rawBody;
       const headerRec = ev.headers && typeof ev.headers === 'object' && !Array.isArray(ev.headers)
-        ? capHeaders(ev.headers as Record<string, string | string[] | undefined>)
+        ? capHeaders(ev.headers as Record<string, string | string[] | undefined>, MAX_HEADERS_BYTES)
         : undefined;
       events.push({
         id: ev.id,

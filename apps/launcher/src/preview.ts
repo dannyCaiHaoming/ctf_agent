@@ -37,3 +37,17 @@ export function previewTextOrHex(body: Buffer, options: { maxBytes?: number; emp
   } catch { /* binary */ }
   return body.subarray(0, 8).toString('hex');
 }
+
+/** Copies headers in order until their `name: value` lines exceed `maxBytes`; the rest is dropped and `truncated` set. */
+export function capHeaders(raw: Record<string, string | string[] | undefined>, maxBytes: number): { headers: Record<string, string | string[]>; truncated: boolean } {
+  const out: Record<string, string | string[]> = {};
+  let size = 0;
+  for (const [name, value] of Object.entries(raw)) {
+    if (value === undefined) continue;
+    const line = `${name}: ${Array.isArray(value) ? value.join(', ') : value}`;
+    size += Buffer.byteLength(line);
+    if (size > maxBytes) return { headers: out, truncated: true };
+    out[name] = value;
+  }
+  return { headers: out, truncated: false };
+}

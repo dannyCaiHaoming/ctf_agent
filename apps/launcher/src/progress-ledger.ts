@@ -222,6 +222,16 @@ function statusFor(record: AuditRecord, result?: unknown): string {
   return 'observed';
 }
 
+const isCount = (v: number): boolean => Number.isSafeInteger(v) && v >= 0;
+
+/** 只複製通過 ok 的 number；其他型別一律丟棄，鍵序依 keys。 */
+function copyNumbers(detail: Record<string, unknown>, facts: Record<string, unknown>, keys: readonly string[], ok: (v: number) => boolean): void {
+  for (const key of keys) {
+    const v = detail[key];
+    if (typeof v === 'number' && ok(v)) facts[key] = v;
+  }
+}
+
 function pick(detail: Record<string, unknown>, keys: string[], redactions: readonly string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const key of keys) {
@@ -402,28 +412,19 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       if (detail.stagnationMode === 'family_and_outcome') facts.stagnationMode = detail.stagnationMode;
       if (typeof detail.familyFingerprint === 'string' && /^[0-9a-f]{1,32}$/.test(detail.familyFingerprint)) facts.familyFingerprint = detail.familyFingerprint;
       // V6 §2.1.3: turn wall-clock facts only as finite numbers; strings, booleans, arrays, null and NaN/Infinity never reach the projection.
-      for (const key of ['turnElapsedMs', 'closureAfterTurnMs'] as const) {
-        const v = detail[key];
-        if (typeof v === 'number' && Number.isFinite(v)) facts[key] = v;
-      }
+      copyNumbers(detail, facts, ['turnElapsedMs', 'closureAfterTurnMs'], Number.isFinite);
       return facts;
     }
     case 'solver.closure.cap': {
       const facts = pick(detail, ['challengeId', 'execution'], redactions);
       if (typeof detail.closureReason === 'string' && SOLVER_CLOSURE_REASONS.has(detail.closureReason)) facts.closureReason = detail.closureReason;
-      for (const key of ['closureCalls', 'closureElapsedMs', 'graceCalls', 'graceMs', 'refs'] as const) {
-        const v = detail[key];
-        if (typeof v === 'number' && Number.isFinite(v)) facts[key] = v;
-      }
+      copyNumbers(detail, facts, ['closureCalls', 'closureElapsedMs', 'graceCalls', 'graceMs', 'refs'], Number.isFinite);
       if (detail.mode === 'sync' || detail.mode === 'background') facts.mode = detail.mode;
       return facts;
     }
     case 'static_analyst.cap': {
       const facts = pick(detail, ['challengeId', 'execution'], redactions);
-      for (const key of ['modelCalls', 'maxModelCalls', 'refs'] as const) {
-        const v = detail[key];
-        if (typeof v === 'number' && Number.isFinite(v)) facts[key] = v;
-      }
+      copyNumbers(detail, facts, ['modelCalls', 'maxModelCalls', 'refs'], Number.isFinite);
       if (detail.mode === 'sync' || detail.mode === 'background') facts.mode = detail.mode;
       return facts;
     }
@@ -494,10 +495,7 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       // V21: host round facts, integers and a closed mode only.
       const facts: Record<string, unknown> = {};
       if (typeof detail.mode === 'string' && (ROUND_MODES as readonly string[]).includes(detail.mode)) facts.mode = detail.mode;
-      for (const key of ['round', 'remainingMs', 'previousExperiments', 'distinctOutcomes', 'noProgressRounds'] as const) {
-        const v = detail[key];
-        if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) facts[key] = v;
-      }
+      copyNumbers(detail, facts, ['round', 'remainingMs', 'previousExperiments', 'distinctOutcomes', 'noProgressRounds'], isCount);
       return facts;
     }
     case 'run.end': {
@@ -505,10 +503,7 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       const facts: Record<string, unknown> = {};
       if (isRunEndReason(detail.endReason)) facts.endReason = detail.endReason;
       if (typeof detail.lastStopReasonCode === 'string' && (STOP_REASON_CODES as readonly string[]).includes(detail.lastStopReasonCode)) facts.lastStopReasonCode = detail.lastStopReasonCode;
-      for (const key of ['rounds', 'remainingMs', 'noProgressRounds', 'experiments'] as const) {
-        const v = detail[key];
-        if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) facts[key] = v;
-      }
+      copyNumbers(detail, facts, ['rounds', 'remainingMs', 'noProgressRounds', 'experiments'], isCount);
       return facts;
     }
     case 'knowledge.funnel': {

@@ -112,11 +112,7 @@ export class CandidatePackages {
   return {version:p.ref,manifestSha256:p.sha256,manifestSize:p.size,snapshotFixed:true,candidateSize:bytes.length,candidateSha256:hash(bytes),...(warnings.length?{warnings}:{})};
  }
  async prepare(run:string,challenge:string,version:string,work:string,active:()=>void){
-  const all=async(component:string,path?:string)=>{
-   let cursor:string|undefined;const chunks:Buffer[]=[];
-   do{const p=await this.read(run,challenge,{version,component,...(path?{path}:{}),...(cursor?{cursor}:{})});chunks.push(Buffer.from(p.data,'base64'));cursor=p.nextCursor??undefined;active();}while(cursor);
-   return Buffer.concat(chunks);
-  };
+  const all=(component:string,path?:string)=>this.readAll(run,challenge,version,component,active,path);
   const manifest=await all('manifest');const m=JSON.parse(manifest.toString()) as Manifest;
   const id=randomUUID(),directory='verify-'+id+'/inputs',staging=join(work,'.prepare-'+id),final=join(work,'verify-'+id);
   const files:{path:string;sha256:string;size:number}[]=[];
@@ -136,13 +132,14 @@ export class CandidatePackages {
  }
  /** Whole manifest of one explicit version, read through the same identity/range rechecks as package.read. */
  async manifest(run:string,challenge:string,version:string,active:()=>void):Promise<PackageManifest>{
-  const chunks:Buffer[]=[];let cursor:string|undefined;
-  do{const p=await this.read(run,challenge,{version,component:'manifest',...(cursor?{cursor}:{})});chunks.push(Buffer.from(p.data,'base64'));cursor=p.nextCursor??undefined;active();}while(cursor);
-  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as PackageManifest;
+  return JSON.parse((await this.readAll(run,challenge,version,'manifest',active)).toString('utf8')) as PackageManifest;
  }
  async candidateBytes(run:string,challenge:string,version:string,active:()=>void){
+  return this.readAll(run,challenge,version,'candidate',active);
+ }
+ private async readAll(run:string,challenge:string,version:string,component:string,active:()=>void,path?:string){
   const chunks:Buffer[]=[];let cursor:string|undefined;
-  do{const p=await this.read(run,challenge,{version,component:'candidate',...(cursor?{cursor}:{})});chunks.push(Buffer.from(p.data,'base64'));cursor=p.nextCursor??undefined;active();}while(cursor);
+  do{const p=await this.read(run,challenge,{version,component,...(path?{path}:{}),...(cursor?{cursor}:{})});chunks.push(Buffer.from(p.data,'base64'));cursor=p.nextCursor??undefined;active();}while(cursor);
   return Buffer.concat(chunks);
  }
  async candidateBoundary(run:string,challenge:string,version:string,active:()=>void):Promise<CandidateBoundaryFacts>{

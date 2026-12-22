@@ -314,8 +314,6 @@ export function summarizeOfflineCandidateAudit(input: OfflineKnowledgeBlock | re
   };
 }
 
-/** Audit `knowledge.signal` detail of a native tool call; built by the host, never by a model. */
-export type KnowledgeSignalDetail = { tool: 'skill'; name: string } | { tool: 'read'; path: string };
 /** Path (relative to the skill root) of a native read that may count as a reference-read signal; anything else is not recorded. */
 export function knowledgeReadSignalPath(relative: string): string | undefined {
   const normalized = relative.split(/[\\/]+/).join('/');

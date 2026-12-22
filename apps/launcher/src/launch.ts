@@ -28,6 +28,7 @@ import { prefetchCrates } from './crate-prefetch.js';
 import { prefetchDeps } from './dep-prefetch.js';
 import { classifyRootResult, canSettleRoot, trailingContinuableTurns, trailingLengthTurns, type RootResult } from './root-result.js';
 import { ProgressLedger } from './progress-ledger.js';
+import { parseFrontmatter } from './method-index.js';
 import { startControlRpc } from './control-rpc.js';
 import { loadLocalEnv } from '../../cli/src/composition/localEnv.js';
 import { loadReleaseProfile, effectiveContext, effectiveDeployment, dispatchReserveFits, type HardeningBudget, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
@@ -201,17 +202,6 @@ async function resolveReal(path: string): Promise<string> {
 
 function git(cwd: string, ...args: string[]): string | undefined {
   try { return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return undefined; }
-}
-
-function parseFrontmatter(text: string): Record<string, string> | undefined {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
-  if (!match) return undefined;
-  const fields: Record<string, string> = {};
-  for (const line of match[1]!.split(/\r?\n/)) {
-    const m = /^([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
-    if (m) fields[m[1]!] = m[2]!.trim().replace(/^["']|["']$/g, '');
-  }
-  return fields;
 }
 
 async function listFiles(directory: string): Promise<string[]> {

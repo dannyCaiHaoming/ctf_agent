@@ -268,6 +268,20 @@ const RECON_SELECTOR_SCHEMA = z.object({
   .refine(a => a.after_id === undefined || a.cursor === undefined, 'ids and after_id are exclusive')
   .refine(a => a.start_sequence === undefined || a.end_sequence === undefined || a.end_sequence > a.start_sequence, 'end_sequence must follow start_sequence');
 
+/** Selector 篩選基底 `basis`（含 ids／step／kind／id 與 sequence 範圍）及其 cursor 之後的 `all`。 */
+function selectReconRows<R extends ReconStoredRow>(rows: readonly R[], sel: z.infer<typeof RECON_SELECTOR_SCHEMA>): { basis: R[]; all: R[] } {
+  const cursorParts = sel.cursor?.split(':').map(Number), cursorSequence = cursorParts?.[0], cursorId = cursorParts?.[1];
+  const selectedIds = sel.ids ? new Set(sel.ids) : undefined;
+  const basis = rows.filter(r => (!selectedIds || selectedIds.has(Number(r.id)))
+    && (!sel.step_id || r.step_id === sel.step_id)
+    && (!sel.kind || r.kind === sel.kind)
+    && (sel.after_id === undefined || Number(r.id) > sel.after_id)
+    && (sel.start_sequence === undefined || Number(r.sequence) >= sel.start_sequence)
+    && (sel.end_sequence === undefined || Number(r.sequence) < sel.end_sequence));
+  const all = cursorSequence === undefined ? basis : basis.filter(r => Number(r.sequence) > cursorSequence || (Number(r.sequence) === cursorSequence && Number(r.id) > cursorId!));
+  return { basis, all };
+}
+
 const RECON_EXPORT_HEADER = '# Recon 调查记录快照\n\n本次导出仅覆盖返回的记录页；工具完成不代表方法有效。\n\n```json\n';
 const RECON_EXPORT_FOOTER = '\n```\n';
 
@@ -904,18 +918,9 @@ export class ExperienceStore {
   }
   records(run:string,challenge:string,args:unknown={}) {
     const a=RECON_SELECTOR_SCHEMA.parse(args);
-    const cursorParts=a.cursor?.split(':').map(Number),cursorSequence=cursorParts?.[0],cursorId=cursorParts?.[1];
-    const selectedIds=a.ids?new Set(a.ids):undefined;
     const allRows=this.db.prepare('SELECT * FROM recon_turns WHERE run_id=? AND challenge_id=? ORDER BY sequence,id').all(run,challenge) as any[];
     const relationMaps=this.workbookRelationMaps(allRows as ReconStoredRow[]);
-    const basis=allRows
-      .filter(r=>(!selectedIds||selectedIds.has(Number(r.id)))
-        &&(!a.step_id||r.step_id===a.step_id)
-        &&(!a.kind||r.kind===a.kind)
-        &&(a.after_id===undefined||Number(r.id)>a.after_id)
-        &&(a.start_sequence===undefined||Number(r.sequence)>=a.start_sequence)
-        &&(a.end_sequence===undefined||Number(r.sequence)<a.end_sequence));
-    const all=cursorSequence===undefined?basis:basis.filter(r=>Number(r.sequence)>cursorSequence||(Number(r.sequence)===cursorSequence&&Number(r.id)>cursorId!));
+    const {basis,all}=selectReconRows(allRows,a);
     const index=basis.map(r=>this.indexRow(r));
     const fingerprint=this.indexFingerprint(index);
     const rows:any[]=[];let size=0;
@@ -1158,15 +1163,7 @@ export class ExperienceStore {
     const processStorage=this.freezeReconProcessStorage(options.processStorage);
     const rows=this.db.prepare('SELECT * FROM recon_turns WHERE run_id=? AND challenge_id=? ORDER BY sequence,id').all(run,challenge) as unknown as ReconStoredRow[];
     const relationMaps=this.workbookRelationMaps(rows);
-    const selectedIds=selector.ids?new Set(selector.ids):undefined;
-    const cursorParts=selector.cursor?.split(':').map(Number),cursorSequence=cursorParts?.[0],cursorId=cursorParts?.[1];
-    const basis=rows.filter(r=>(!selectedIds||selectedIds.has(Number(r.id)))
-      &&(!selector.step_id||r.step_id===selector.step_id)
-      &&(!selector.kind||r.kind===selector.kind)
-      &&(selector.after_id===undefined||Number(r.id)>selector.after_id)
-      &&(selector.start_sequence===undefined||Number(r.sequence)>=selector.start_sequence)
-      &&(selector.end_sequence===undefined||Number(r.sequence)<selector.end_sequence));
-    const all=cursorSequence===undefined?basis:basis.filter(r=>Number(r.sequence)>cursorSequence||(Number(r.sequence)===cursorSequence&&Number(r.id)>cursorId!));
+    const {basis,all}=selectReconRows(rows,selector);
     const fullRawIndex=basis.map(r=>this.indexRow(r)) as ReconIndexRow[];
     const fingerprint=this.indexFingerprint(fullRawIndex);
     const fullPresentIndex=fullRawIndex.map((row,i)=>this.presentReconIndexRow(row,basis[i]));

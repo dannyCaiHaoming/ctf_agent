@@ -5,7 +5,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const JOB_TOOLS = ['job.run', 'job.read', 'job.cancel'];
 /** Bytes per `job.read` page; well below the 262144-byte `tool_output.max_bytes` of product/opencode/opencode.json. */
 export const JOB_PAGE_BYTES = 32768;
 /** Stored bytes per output stream; anything past this is dropped and the stream is marked truncated. */
