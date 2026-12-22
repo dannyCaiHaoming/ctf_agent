@@ -18,6 +18,7 @@ import {
   allClosedReason, closingRoundMessage, decideRound, exploreRoundMessage, type ChallengeClosure, type RoundFacts
 } from '../../apps/launcher/src/run-lifecycle.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 
 const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); fakeBridge.start.mockReset(); } });
 const SECRET = 'synthetic-v21-secret-0123456789';
@@ -175,20 +176,18 @@ const ROLES: Array<[string, string, string | undefined]> = [['recon-x', 'recon',
 type Fixture = ReturnType<typeof fixture>;
 
 function fixture(opts: { budget?: Partial<RunBudget>; remainingMs?: number; challenges?: string[]; store?: boolean; judges?: Record<string, unknown>; redactions?: string[] } = {}) {
-  const root = temp.tempDir('v21-svc-'), materials = join(root, 'workspace/X/materials');
-  mkdirSync(materials, { recursive: true });
+  const root = temp.tempDir('v21-svc-'), materials = materialsIn(root);
   const store = opts.store === false ? undefined : new ExperienceStore(join(root, 'experience.sqlite'));
   if (store) temp.register(() => store.close());
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
   const ids = opts.challenges ?? ['X', 'Y'];
-  const service = new ControlService({ client: client as never, runId: 'A', ...(store ? { experienceStore: store } : {}), workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
+  const service = createStubService(root, { ...(store ? { experienceStore: store } : {}),
     expiresAt: Date.now() + (opts.remainingMs ?? 60 * 60_000), budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4, ...opts.budget } as RunBudget,
     ...(opts.judges ? { completionJudges: opts.judges as never } : {}), ...(opts.redactions ? { redactions: opts.redactions } : {}),
-    challenges: ids.map(id => ({ id, title: null, target: null, reachability: null, materials: [], materialsDir: materials })) });
+    challenges: sharedChallenges(materials, ids) });
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
   for (const [id, role, challenge] of ROLES) {
-    service.bindings.set(id, { sessionID: id, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 600_000, state: 'active', boundAt: Date.now(), ...(challenge ? { challengeId: challenge } : {}) } as never);
+    bindSession(service, id, role, challenge, Date.now() + 600_000);
     if (challenge) (service as any).executions.set(`ex-${id}`, { ref: `ex-${id}`, childID: id, role, state: 'completed', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: { status: 'associated' }, mode: 'sync', callID: `d-${id}` });
   }
   let n = 0;

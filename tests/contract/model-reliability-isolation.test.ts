@@ -14,6 +14,7 @@ import { createPluginHarness, hostPluginOptions } from './helpers/v2-plugin-test
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createControlHarness } from './helpers/control-service-harness.js';
 import { deferred } from './helpers/async-utils.js';
+import { bindSession } from './helpers/bound-service.js';
 
 // Model reliability isolation and launch wiring (V17-P5b): fixtures and stand-ins only; no OpenCode process,
 // no provider, no network beyond the loopback control RPC.
@@ -89,6 +90,30 @@ describe('ControlService wiring', () => {
   });
 });
 
+/** SDK stand-in for `launch()`: one root turn whose assistant fields and status each caller scripts. */
+const launchClient = (assistant: () => Record<string, unknown>, rootType: () => string, parts: unknown[] = [],
+  promptAsync: (input: any) => Promise<unknown> = async () => ({})) => ({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
+  create: async () => ({ data: { id: 'root' } }), promptAsync,
+  get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, title: sessionID } }),
+  children: async () => ({ data: [] }),
+  messages: async () => ({ data: [{ info: { id: 'u1', sessionID: 'root', role: 'user', time: { created: 1 } }, parts: [] },
+    { info: { id: 'a1', sessionID: 'root', role: 'assistant', parentID: 'u1', agent: 'coordinator', tokens: { input: 0, output: 0, reasoning: 0 }, ...assistant() }, parts }] }),
+  status: async () => ({ data: { root: { type: rootType() } } }),
+  abort: vi.fn(async () => ({ data: true }))
+} });
+/** The offline one-challenge launch inputs under this case's `dir`. */
+const writeLaunchFiles = async (providerOptions: Record<string, unknown>, budget: Record<string, unknown>) => {
+  await writeFile(join(dir, 'oc.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: providerOptions, models: { model: {} } } } }));
+  await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'fixture' }] }));
+  await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', opencode: { configPath: 'oc.json' }, challenges: 'challenges.json', reference: { enabled: false },
+    learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 }, budget, os: { platform: 'linux' } }));
+};
+/** Hands the ControlService that `launch()` builds to the case. */
+const captureService = (capture: (service: ControlService) => void) => {
+  const bindRoot = ControlService.prototype.bindRoot;
+  vi.spyOn(ControlService.prototype, 'bindRoot').mockImplementation(function (this: ControlService, id: string) { capture(this); return bindRoot.call(this, id); });
+};
+
 describe('launch(): cancellation, terminal mapping and evidence', () => {
   it('maps every stop reason to exactly one run status', () => {
     expect(Object.fromEntries(['completed', 'deadline', 'budget', 'user_cancelled', 'model_request_timeout', 'model_stream_stalled', 'provider_error', 'error'].map(r => [r, statusForStopReason(r)]))).toEqual({
@@ -99,22 +124,10 @@ describe('launch(): cancellation, terminal mapping and evidence', () => {
   let rootStatus: string;
   let lastStartSignal: AbortSignal | undefined;
   let startConfig: { plugins: unknown[]; providers: Record<string, { settings: Record<string, unknown> }> };
-  const client = () => ({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
-    create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}),
-    get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, title: sessionID } }),
-    children: async () => ({ data: [] }),
-    messages: async () => ({ data: [{ info: { id: 'u1', sessionID: 'root', role: 'user', time: { created: 1 } }, parts: [] },
-      { info: { id: 'a1', sessionID: 'root', role: 'assistant', parentID: 'u1', agent: 'coordinator', tokens: { input: 0, output: 0, reasoning: 0 }, time: { created: Date.now() } }, parts: [] }] }),
-    status: async () => ({ data: { root: { type: rootStatus } } }),
-    abort: vi.fn(async () => ({ data: true }))
-  } });
+  const client = () => launchClient(() => ({ time: { created: Date.now() } }), () => rootStatus);
   const setup = async (budget: Record<string, unknown> = {}, opencode: Record<string, unknown> = {}) => {
     process.env.MODEL_RELIABILITY_TEST_KEY = SECRET;
-    await writeFile(join(dir, 'oc.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible',
-      options: { apiKey: '{env:MODEL_RELIABILITY_TEST_KEY}', baseURL: 'http://127.0.0.1:1', ...opencode }, models: { model: {} } } } }));
-    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'fixture' }] }));
-    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', opencode: { configPath: 'oc.json' }, challenges: 'challenges.json', reference: { enabled: false },
-      learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 }, budget: { ...baseBudget, ...budget }, os: { platform: 'linux' } }));
+    await writeLaunchFiles({ apiKey: '{env:MODEL_RELIABILITY_TEST_KEY}', baseURL: 'http://127.0.0.1:1', ...opencode }, { ...baseBudget, ...budget });
     rootStatus = 'busy'; lastStartSignal = undefined;
     fake.start.mockImplementation(async (options: { config: typeof startConfig; signal: AbortSignal }) => {
       startConfig = options.config; lastStartSignal = options.signal; return { client: client(), close: vi.fn(async () => undefined), version: 'fake-sdk-1' };
@@ -330,30 +343,18 @@ describe('V4 §2.5 launch(): both reliability checkpoints', () => {
   let rootError = false;
   let rootState = 'busy';
   let captured: ControlService | undefined;
-  const client = () => ({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
-    create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}),
-    get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, title: sessionID } }),
-    children: async () => ({ data: [] }),
-    messages: async () => ({ data: [{ info: { id: 'u1', sessionID: 'root', role: 'user', time: { created: 1 } }, parts: [] },
-      { info: { id: 'a1', sessionID: 'root', role: 'assistant', parentID: 'u1', agent: 'coordinator', tokens: { input: 0, output: 0, reasoning: 0 }, time: { created: Date.now(), completed: Date.now() },
-        ...(rootError ? { error: { name: 'APIError', data: { statusCode: 503 } } } : {}) }, parts: [] }] }),
-    status: async () => ({ data: { root: { type: rootState } } }),
-    abort: vi.fn(async () => ({ data: true }))
-  } });
+  const client = () => launchClient(() => ({ time: { created: Date.now(), completed: Date.now() },
+    ...(rootError ? { error: { name: 'APIError', data: { statusCode: 503 } } } : {}) }), () => rootState);
   const setup = async (budget: Record<string, unknown>) => {
-    await writeFile(join(dir, 'oc.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } } }));
-    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'fixture' }] }));
-    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', opencode: { configPath: 'oc.json' }, challenges: 'challenges.json', reference: { enabled: false },
-      learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 }, budget: { ...baseBudget, ...budget }, os: { platform: 'linux' } }));
+    await writeLaunchFiles({ baseURL: 'http://127.0.0.1:1' }, { ...baseBudget, ...budget });
     fake.start.mockImplementation(async () => ({ client: client(), close: vi.fn(async () => undefined), version: 'fake-sdk-1' }));
-    const bindRoot = ControlService.prototype.bindRoot;
-    vi.spyOn(ControlService.prototype, 'bindRoot').mockImplementation(function (this: ControlService, id: string) { captured = this; return bindRoot.call(this, id); });
+    captureService(service => { captured = service; });
   };
   const json = async (name: string) => JSON.parse(await readFile(join(dir, 'runs/run', name), 'utf8'));
   const options = (extra: Record<string, unknown> = {}) => ({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', experienceDb: 'isolated', ...extra });
   // A bound child with one admitted model request that will cross the request limit (no dispatch flow needed for the tracker).
   const hangingChild = (control: ControlService) => {
-    control.bindings.set('child-1', { sessionID: 'child-1', role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60_000, state: 'active', boundAt: Date.now(), challengeId: 'offline' } as never);
+    bindSession(control, 'child-1', 'domain-solver', 'offline');
     control.modelReliability.start({ admitNo: 99, sessionID: 'child-1', role: 'domain-solver', userMessageID: 'u-child' }, Date.now());
   };
   beforeEach(() => { rootError = false; rootState = 'busy'; captured = undefined; });
@@ -622,9 +623,9 @@ describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root 
   let rootState = 'idle';
   let captured: ControlService | undefined;
   const wakeCalls: Array<{ sessionID: string; agent: string; parts: Array<{ type: string; synthetic?: boolean; text: string }> }> = [];
-  const client = () => ({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
-    create: async () => ({ data: { id: 'root' } }),
-    promptAsync: vi.fn(async (input: { sessionID: string; agent: string; parts: Array<{ type: string; synthetic?: boolean; text: string }> }) => {
+  const client = () => launchClient(() => ({ finish: 'stop', time: { created: 2, completed: 3 } }), () => rootState,
+    [{ type: 'text', text: 'waiting for the background child' }],
+    vi.fn(async (input: { sessionID: string; agent: string; parts: Array<{ type: string; synthetic?: boolean; text: string }> }) => {
       if (input.parts[0]?.synthetic !== true) return {};
       wakeCalls.push(input);
       // Stand-in for OpenCode: the wake prompt runs through chat.message, then the next root request (model.call) consumes it.
@@ -636,32 +637,20 @@ describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root 
         rootState = 'idle';
       })(), 50);
       return {};
-    }),
-    get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, title: sessionID } }),
-    children: async () => ({ data: [] }),
-    messages: async () => ({ data: [{ info: { id: 'u1', sessionID: 'root', role: 'user', time: { created: 1 } }, parts: [] },
-      { info: { id: 'a1', sessionID: 'root', role: 'assistant', parentID: 'u1', agent: 'coordinator', finish: 'stop', tokens: { input: 0, output: 0, reasoning: 0 }, time: { created: 2, completed: 3 } },
-        parts: [{ type: 'text', text: 'waiting for the background child' }] }] }),
-    status: async () => ({ data: { root: { type: rootState } } }),
-    abort: vi.fn(async () => ({ data: true }))
-  } });
+    }));
   beforeEach(() => { rootState = 'idle'; captured = undefined; wakeCalls.length = 0; });
 
   it('isolation of a running background child: synthetic wake to the root, delivered and consumed before root_idle; completed, not cut short', async () => {
-    await writeFile(join(dir, 'oc.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } } }));
-    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'fixture' }] }));
-    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', opencode: { configPath: 'oc.json' }, challenges: 'challenges.json', reference: { enabled: false },
-      learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 }, budget: { ...baseBudget }, os: { platform: 'linux' } }));
+    await writeLaunchFiles({ baseURL: 'http://127.0.0.1:1' }, { ...baseBudget });
     fake.start.mockImplementation(async () => ({ client: client(), close: vi.fn(async () => undefined), version: 'fake-sdk-1' }));
-    const bindRoot = ControlService.prototype.bindRoot;
-    vi.spyOn(ControlService.prototype, 'bindRoot').mockImplementation(function (this: ControlService, id: string) { captured = this; return bindRoot.call(this, id); });
+    captureService(service => { captured = service; });
     const ref = crypto.randomUUID();
     let hit: unknown;
     vi.spyOn(ControlService.prototype, 'checkModelReliabilityDetailed').mockImplementation(() => { const h = hit; hit = undefined; return h as never; });
     const isolate = vi.spyOn(ControlService.prototype, 'isolateChildReliabilityStop');
     const onStarted = async () => {
       const control = captured!;
-      control.bindings.set('child-bg', { sessionID: 'child-bg', role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60_000, state: 'active', boundAt: Date.now(), challengeId: 'offline' } as never);
+      bindSession(control, 'child-bg', 'domain-solver', 'offline');
       (control as unknown as { executions: Map<string, unknown> }).executions.set(ref, { mode: 'background', source: { status: 'unknown', userMessageID: null, observedAt: null, reason: 'pending' },
         resultFacts: null, ref, run: 'run', parent: 'root', callID: 'call-bg', role: 'domain-solver', challengeId: 'offline', childID: 'child-bg', state: 'running', delivered: false });
       // The root is idle while the background child runs; the child then fails its model request and is isolated.

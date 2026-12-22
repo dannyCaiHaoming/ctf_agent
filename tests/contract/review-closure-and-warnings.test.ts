@@ -13,6 +13,7 @@ import { workbookSection as section } from './helpers/workbook-fixtures.js';
 import { createWorkbookViewFixture } from './helpers/workbook-view-fixture.js';
 import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
 import { withoutStopNotice } from './helpers/stop-notice.js';
+import { bindSession, bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 
 // Review closure and Coordinator warnings (V17-P2): role-review batch 1 and §3.6 closure (C1-C3, M1-M4, P0-A), the r22 refutation
 // scope and open-question reminders, the required_checks bounds (V12-3) and the MVP-1 redirect card count with the disabled engineer.
@@ -26,21 +27,15 @@ const ROLES: Record<string, [string, string]> = {recon: ['recon', 'X'], 'solver-
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
 
 function fixture(extra: Record<string, unknown> = {}, xTarget: unknown = null) {
-  const root = temp.tempDir('role-review-'), materials = join(root, 'workspace/X/materials');
-  mkdirSync(materials, {recursive: true});
+  const root = temp.tempDir('role-review-'), materials = materialsIn(root);
   const store = new ExperienceStore(join(root, 'experience.sqlite'), [SECRET]);
-  const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
-  const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000 + 30000,
+  const service = createStubService(root, {experienceStore: store, expiresAt: Date.now() + 30 * 60000 + 30000,
     budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3}, redactions: [RUN_SECRET],
-    challenges: [{id: 'X', title: null, target: xTarget as never, reachability: null, materials: [], materialsDir: materials}, {id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: materials}], ...extra});
+    challenges: [{id: 'X', title: null, target: xTarget as never, reachability: null, materials: [], materialsDir: materials}, ...sharedChallenges(materials, ['Y'])], ...extra});
   service.bindRoot('root');
-  for (const [id, [role, challenge]] of Object.entries(ROLES)) {
-    service.bindings.set(id, {sessionID: id, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: challenge});
-    (service as any).executions.set(`ex-${id}`, {ref: `ex-${id}`, childID: id, role, state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: {status: 'conflict'}});
-  }
-  service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
+  for (const [id, [role, challenge]] of Object.entries(ROLES)) bindWorking(service, id, role, challenge);
+  bindWorking(service, 'critic', 'recovery-critic');
+  const {call} = createToolCaller(service);
   const note = (session: string, args: Record<string, unknown>) => call(session, 'recon.note', args);
   const criticNote = (args: Record<string, unknown>) => call('critic', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'synthetic review', ...args});
   const publishFile = async (session: string, name: string) => {
@@ -518,7 +513,7 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
       challenges: challengeIds.map(id => ({id, title: null, target: null, reachability: null, materials: [], materialsDir: join(root, `workspace/${id}/materials`)}))});
     for (const id of challengeIds) mkdirSync(join(root, `workspace/${id}/materials`), {recursive: true});
     service.bindRoot('root');
-    service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
+    bindSession(service, 'critic', 'recovery-critic');
     let n = 0;
     const exec = (sid: string, tool: string, args: object) => service.handle(sid, 'tool.execute', {tool, args, callID: `c${++n}`, messageID: `m${n}`}) as Promise<any>;
     const register = async (sid: string, challenge: string) => {
@@ -582,7 +577,7 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
     f.settle('late');
     await expect(f.resume('late')).rejects.toThrow(MESSAGE);
     // A bare injected binding with no dispatch.register or bind record is never blocked.
-    f.service.bindings.set('injected', {sessionID: 'injected', role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'X'});
+    bindSession(f.service, 'injected', 'domain-solver', 'X');
     (f.service as any).dispatched.set('injected', {parent: 'root', role: 'domain-solver', background: true});
     expect(await f.resume('injected')).toMatchObject({allowed: true});
     await f.cleanup();

@@ -26,7 +26,7 @@ import { readWorkspaceBytes, type WorkspaceRoots } from '../../apps/launcher/src
 import type { HttpResponseFacts } from '../../apps/launcher/src/artifact-tools.js';
 import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
-import { createControlFixture, listenHttp, listenOn, localCallbackBackend, realTempDir } from './helpers/http-and-callback-harness.js';
+import { createControlFixture, listenHttp, listenOn, localCallbackBackend, realTempDir, createMvp1Control } from './helpers/http-and-callback-harness.js';
 import { deferred } from './helpers/async-utils.js';
 
 // http.request adapter contracts (G-V4 and later), the MVP-1 §2.2.2 CookieJar / redirect hygiene and the V8-1B connection reset
@@ -696,18 +696,7 @@ describe('r27 request header name case and case-insensitive duplicates', () => {
 
 // ---------------------------------------------------------------- MVP-1 §2.2.2 CookieJar and redirect hygiene
 
-/** MVP-1 control fixture: challenge X with the target, Y without; foreground dispatches resolved from the root transcript. */
-async function mvp1Control(target: string) {
-  const { service, dispatchSync, exec } = await createControlFixture(temp, {
-    runId: 'run-mvp1', store: { redactions: [] }, dispatchTranscript: true, expiresInMs: 120_000,
-    budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 10, allowHttpBatch: true },
-    challenges: [{ id: 'X', target }, { id: 'Y' }]
-  });
-  let message = 0;
-  const callTool = (sessionID: string, tool: string, args: Record<string, unknown>, callID?: string) =>
-    exec(sessionID, tool, args, { ...(callID ? { callID } : {}), messageID: `m-${++message}` });
-  return { service, dispatch: dispatchSync, callTool };
-}
+const mvp1Control = async (target: string) => createMvp1Control(temp, target);
 
 describe('MVP-1 §2.2.2: CookieJar expiration, paths, redirect hygiene & use_cookies', () => {
   it('handles Max-Age TTL/deletion, Expires precedence, RFC 6265 default paths, and longest-path-first ordering', () => {

@@ -1,13 +1,15 @@
-import {describe,expect,it} from 'vitest';
+import {describe,expect,it,vi} from 'vitest';
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {ExperienceStore, NoteRefused, checkWorkbookEntry} from '../../apps/launcher/src/experience-store.js';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
+import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
 import {progressDigest} from '../../apps/launcher/src/progress-ledger.js';
 import {workbookView, workbookBase, workbookDelta, activeEntries, liveWorkbookEntries, invalidatedRefutations, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {createWorkbookFixture, openWorkbookStore, WORKBOOK_RUN_SECRET, WORKBOOK_SECRET, coordinatorView, workbookSection as section} from './helpers/workbook-fixtures.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
+import { bindSession, bindWorking, createStubService, materialsIn } from './helpers/bound-service.js';
 
 // Team-decision design §6.1: workbook entries, supersede rules, fold, caps and injection. Synthetic data only.
 // Critic closed_questions and the claim escalation / provenance / review closure suites live in workbook-provenance-and-evidence.
@@ -21,6 +23,17 @@ const RUN_SECRET = WORKBOOK_RUN_SECRET;
 const cleanup = useTempCleanup();
 const openStore = (path: string) => openWorkbookStore(cleanup, path);
 const fixture = () => createWorkbookFixture(cleanup);
+/** Applies an entry-level workbook delta to a single-challenge view; slot lists stay ordered by id where they are upserted. */
+const merge = (view: any, d: any) => {
+  const next = structuredClone(view);
+  for (const id of d.removed) for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((e: any) => e.id !== id);
+  for (const e of d.upserted) {
+    for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((x: any) => x.id !== e.id);
+    next.slots[e.slot] = [...next.slots[e.slot], e].sort((a: any, b: any) => a.id - b.id);
+  }
+  for (const k of Object.keys(d)) if (!['mode', 'upserted', 'removed'].includes(k)) next[k] = d[k];
+  return next;
+};
 function seed(store: ExperienceStore, count: number, session = 'recon') {
   for (let i = 0; i < count; i++) {
     const scope = {run: 'A', challenge: 'X', session, call: `${session}-c${i}`, message: `${session}-m${i}`};
@@ -29,6 +42,17 @@ function seed(store: ExperienceStore, count: number, session = 'recon') {
   }
 }
 const texts = (view: any, slot: string) => view.slots[slot].map((e: any) => e.text);
+
+/** Routes the product plugin's control calls into `service`; `plugin` builds it with the two workbook tools. */
+function bridgePlugin(service: ControlService) {
+  const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const b = JSON.parse(String(init?.body));
+    try { return new Response(JSON.stringify({result: await service.handle(b.sessionID, b.operation, b.input)}), {status: 200}); }
+    catch (error) { return new Response(JSON.stringify({error: String((error as Error).message)}), {status: 403}); }
+  });
+  const plugin = () => createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'recon.read']});
+  return {mocked, plugin};
+}
 
 describe('challenge workbook entries (team-decision §6.1)', () => {
   it('accepts every slot and rejects malformed entries', async () => {
@@ -463,16 +487,10 @@ describe('workbook injection', () => {
   });
 
   it('end to end through the product plugin: a Recon entry reaches the next Solver request', async () => {
-    const {vi} = await import('vitest');
-    const {createPluginHarness} = await import('./helpers/v2-plugin-test-harness.js');
     const {store, service} = fixture();
-    const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      const b = JSON.parse(String(init?.body));
-      try { return new Response(JSON.stringify({result: await service.handle(b.sessionID, b.operation, b.input)}), {status: 200}); }
-      catch (error) { return new Response(JSON.stringify({error: String((error as Error).message)}), {status: 403}); }
-    });
+    const {mocked, plugin} = bridgePlugin(service);
     try {
-      const h = createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'recon.read']});
+      const h = plugin();
       const entry = await service.handle('recon', 'tool.execute', {tool: 'recon.note', callID: 'e1', messageID: 'rm1', args: {slot: 'hypotheses', text: 'hypothesis handed to the solver', status: 'open'}}) as any;
       const prompt = await h.prompt({sessionID: 'solver-a', agent: 'domain-solver', messageID: 'su1', text: 'dispatch'});
       expect(prompt.startsWith('dispatch\n\n')).toBe(true);
@@ -717,16 +735,10 @@ describe('Coordinator workbook injection', () => {
   });
 
   it('end to end through the product plugin: a Solver question reaches the Coordinator, is answered, and leaves the next Solver view', async () => {
-    const {vi} = await import('vitest');
-    const {createPluginHarness} = await import('./helpers/v2-plugin-test-harness.js');
     const {store, service} = fixture();
-    const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      const b = JSON.parse(String(init?.body));
-      try { return new Response(JSON.stringify({result: await service.handle(b.sessionID, b.operation, b.input)}), {status: 200}); }
-      catch (error) { return new Response(JSON.stringify({error: String((error as Error).message)}), {status: 403}); }
-    });
+    const {mocked, plugin} = bridgePlugin(service);
     try {
-      const h = createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'recon.read']});
+      const h = plugin();
       const q = await service.handle('solver-a', 'tool.execute', {tool: 'recon.note', callID: 'sq', messageID: 'sm', args: {slot: 'questions', text: 'does the parser accept nested input?'}}) as any;
       const toolOutput = await h.toolAfter({sessionID: 'root', tool: 'task', callID: 'task1', output: 'native', metadata: {}});
       const coordinator = body(toolOutput.output.slice('native\n'.length));
@@ -741,16 +753,6 @@ describe('Coordinator workbook injection', () => {
 describe('workbook entry-level delta', () => {
   it('merging entry deltas onto the first full view rebuilds every later full view', async () => {
     const {store, service, note} = fixture();
-    const merge = (view: any, d: any) => {
-      const next = structuredClone(view);
-      for (const id of d.removed) for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((e: any) => e.id !== id);
-      for (const e of d.upserted) {
-        for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((x: any) => x.id !== e.id);
-        next.slots[e.slot] = [...next.slots[e.slot], e].sort((a: any, b: any) => a.id - b.id);
-      }
-      for (const k of Object.keys(d)) if (!['mode', 'upserted', 'removed'].includes(k)) next[k] = d[k];
-      return next;
-    };
     const sortSlots = (view: any) => ({...view, slots: Object.fromEntries(Object.entries(view.slots).map(([k, v]: any) => [k, [...v].sort((a: any, b: any) => a.id - b.id)]))});
     const first = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'chat.message'});
     let view = body(first.text).workbook, visible = first.version, step = 0;
@@ -837,13 +839,11 @@ describe('Coordinator entry-level delta', () => {
 describe('Recovery Critic read-only workbook view', () => {
   it('delivers cleaned read-only full and delta views with target_unreachable, preserves Coordinator delta base, and keeps tools read-only', async () => {
     const root = cleanup.tempDir('workbook-critic-');
-    const materials = join(root, 'workspace/X/materials');
-    mkdirSync(materials, {recursive: true});
+    const materials = materialsIn(root);
     const store = openStore(join(root, 'experience.sqlite'));
     let clock = 1_700_000_000_000;
-    const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
-    const service = new ControlService({
-      client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
+    const service = createStubService(root, {
+      experienceStore: store,
       expiresAt: Date.now() + 30 * 60000 + 30000,
       budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3, targetUnreachableRefusals: 2, targetUnreachableSpanMs: 1},
       redactions: [RUN_SECRET],
@@ -852,11 +852,8 @@ describe('Recovery Critic read-only workbook view', () => {
       challenges: [{id: 'X', title: null, target: {protocol: 'http', url: 'http://127.0.0.1:9', host: '127.0.0.1', port: 9}, reachability: null, materials: [], materialsDir: materials}]
     });
     service.bindRoot('root');
-    for (const [id, role] of Object.entries({recon: 'recon', 'solver-a': 'domain-solver'})) {
-      service.bindings.set(id, {sessionID: id, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'X'});
-      (service as any).executions.set(`ex-${id}`, {ref: `ex-${id}`, childID: id, role, state: 'running', run: 'A', parent: 'root', challengeId: 'X', delivered: true, source: {status: 'conflict'}});
-    }
-    service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
+    for (const [id, role] of Object.entries({recon: 'recon', 'solver-a': 'domain-solver'})) bindWorking(service, id, role, 'X');
+    bindWorking(service, 'critic', 'recovery-critic');
 
     let n = 0;
     await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: 'ww1', messageID: 'wm1', args: {path: 'work/probe.txt', content: 'synthetic probe observation'}});
@@ -916,13 +913,13 @@ describe('Recovery Critic read-only workbook view', () => {
 
     // context.workbook: false disables Critic workbook projection too.
     const noWbStore = openStore(join(root, 'no-wb.sqlite'));
-    const noWbService = new ControlService({
-      client: client as never, runId: 'B', experienceStore: noWbStore, workdir: join(root, 'opencode-nowb'), skillRoot: join(root, 'skills'),
+    const noWbService = createStubService(root, {
+      runId: 'B', experienceStore: noWbStore, workdir: join(root, 'opencode-nowb'),
       expiresAt: Date.now() + 60000, budget: {maxModelCalls: 10, maxObservableTokens: 1000}, context: {index: 'summary', workbook: false},
       challenges: [{id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: materials}]
     });
     noWbService.bindRoot('root');
-    noWbService.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
+    bindSession(noWbService, 'critic', 'recovery-critic');
     expect(await prepare(noWbService, 'critic', {messageID: 'cu-off', placement: 'chat.message'})).toEqual({});
 
     noWbStore.close();
@@ -1558,16 +1555,6 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     const httpRef = EXEC(service);
     const R = await note('solver-a', { slot: 'refuted', text: 'route refuted for delta', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
     const hash = (v: unknown) => JSON.stringify(v);
-    const merge = (view: any, d: any) => {
-      const next = structuredClone(view);
-      for (const id of d.removed) for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((e: any) => e.id !== id);
-      for (const e of d.upserted) {
-        for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((x: any) => x.id !== e.id);
-        next.slots[e.slot] = [...next.slots[e.slot], e].sort((a: any, b: any) => a.id - b.id);
-      }
-      for (const k of Object.keys(d)) if (!['mode', 'upserted', 'removed'].includes(k)) next[k] = d[k];
-      return next;
-    };
     const norm = (view: any) => ({ ...view, slots: Object.fromEntries(Object.entries(view.slots as Record<string, any[]>).map(([k, l]) => [k, [...l].sort((a, b) => a.id - b.id)])) });
     for (const role of ['domain-solver', 'recon', 'static-analyst'] as const) {
       const initial = workbookView(store.allRecords('A', 'X'), role, HOST).view;

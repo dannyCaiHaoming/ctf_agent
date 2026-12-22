@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
-import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
-import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { createPluginHarness, mockDecisionFacts } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createSwitchFixture } from './helpers/native-dispatch-fixture.js';
+import { bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
 
 // Recovery Critic signals and reminders (V17-P2, split from critic-review-and-reads to stay under 1,200 lines): the V14.1
 // challenge.assign zero-note reminder, the r35 hand-back Critic signals and the V5-2 Closure-to-Critic signal. Synthetic data only;
@@ -165,26 +163,17 @@ describe('V14.1 challenge.assign names a Critic that ended without a note', () =
 // as numbers-only facts (omitted when 0 or when workbook is disabled).
 function signalFixture({workbook = true, ids = ['X', 'Y'] as readonly string[]} = {}) {
   const root = temp.tempDir('r35-');
-  const materials = join(root, 'workspace/materials'); mkdirSync(materials, {recursive: true});
-  const store = new ExperienceStore(join(root, 'experience.sqlite')); temp.register(() => store.close());
-  const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
-  const service = new ControlService({
-    client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
-    context: {workbook} as never, expiresAt: Date.now() + 30 * 60000,
+  const materials = materialsIn(root, 'workspace/materials');
+  const service = createStubService(root, {
+    experienceStore: storeIn(temp, root), context: {workbook} as never, expiresAt: Date.now() + 30 * 60000,
     budget: {maxModelCalls: 50, maxObservableTokens: 10000},
-    challenges: ids.map(id => ({id, title: null, target: null, reachability: null, materials: [], materialsDir: materials}))
+    challenges: sharedChallenges(materials, ids)
   });
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
-  for (const id of ids) {
-    const solver = `solver-${id}`;
-    service.bindings.set(solver, {sessionID: solver, role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: id});
-    (service as any).executions.set(`ex-${solver}`, {ref: `ex-${solver}`, childID: solver, role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: id, delivered: true, source: {status: 'conflict'}});
-  }
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown>) =>
-    service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
+  bindWorking(service, 'critic', 'recovery-critic');
+  for (const id of ids) bindWorking(service, `solver-${id}`, 'domain-solver', id);
+  const {call} = createToolCaller(service);
   const recordClosure = (challenge: string, trigger: 'turn_model_calls' | 'stagnation' | 'time_reserve') =>
     (service as any).record(`solver-${challenge}`, 'solver.closure', true, undefined, {challengeId: challenge, execution: `ex-solver-${challenge}`, trigger});
   const facts = (challenge = 'X') => (service as any).decisionFacts((service as any).executions.get(`ex-solver-${challenge}`));
@@ -257,10 +246,7 @@ describe('r35: hand-back decisionFacts Critic signals', () => {
       [base, line],
     ] as const;
     for (const [decisionFacts, expected] of cases) {
-      const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-        const body = JSON.parse(String(init?.body));
-        return new Response(JSON.stringify({result: body.operation === 'chat.message' ? {completionDisplays: [{ref: 'ref', ...fact, decisionFacts}]} : {syncDisplay: {callID: 'call', ...fact, decisionFacts}}}), {status: 200});
-      });
+      const mocked = mockDecisionFacts(fact, decisionFacts);
       try {
         const h = createPluginHarness();
         // The prompt hook appends each fact block after a blank line; the last block is this fact.
@@ -276,26 +262,17 @@ describe('r35: hand-back decisionFacts Critic signals', () => {
 // ---- V5-2 Closure-to-Critic ----
 function closureFixture({ workbook = true, store = true, budget = {} as Record<string, unknown>, ids = ['X', 'Y'] as readonly string[] } = {}) {
   const root = temp.tempDir('v5-cc-');
-  const materials = join(root, 'workspace/materials'); mkdirSync(materials, { recursive: true });
-  const experienceStore = store ? new ExperienceStore(join(root, 'experience.sqlite')) : undefined;
-  if (experienceStore) temp.register(() => experienceStore.close());
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = new ControlService({
-    client: client as never, runId: 'A', ...(experienceStore ? { experienceStore } : {}), workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
-    context: { workbook } as never, expiresAt: Date.now() + 30 * 60000,
-    budget: { maxModelCalls: 50, maxObservableTokens: 10000, ...budget },
-    challenges: ids.map(id => ({ id, title: null, target: null, reachability: null, materials: [], materialsDir: materials }))
+  const materials = materialsIn(root, 'workspace/materials');
+  const experienceStore = store ? storeIn(temp, root) : undefined;
+  const service = createStubService(root, {
+    ...(experienceStore ? { experienceStore } : {}), context: { workbook } as never, expiresAt: Date.now() + 30 * 60000,
+    budget: { maxModelCalls: 50, maxObservableTokens: 10000, ...budget }, challenges: sharedChallenges(materials, ids)
   });
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  service.bindings.set('critic', { sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now() });
-  for (const id of ids) {
-    const solver = `solver-${id}`;
-    service.bindings.set(solver, { sessionID: solver, role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: id });
-    (service as any).executions.set(`ex-${solver}`, { ref: `ex-${solver}`, childID: solver, role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: id, delivered: true, source: { status: 'conflict' } });
-  }
-  let n = 0;
-  const call = (session: string, name: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', { tool: name, callID: `c${++n}`, messageID: `m${n}`, args }) as Promise<any>;
+  bindWorking(service, 'critic', 'recovery-critic');
+  for (const id of ids) bindWorking(service, `solver-${id}`, 'domain-solver', id);
+  const { call } = createToolCaller(service);
   const recordClosure = (challenge: string, trigger: 'turn_model_calls' | 'stagnation' | 'time_reserve') =>
     (service as any).record(`solver-${challenge}`, 'solver.closure', true, undefined, { challengeId: challenge, execution: `ex-solver-${challenge}`, trigger });
   const facts = (challenge = 'X') => (service as any).decisionFacts((service as any).executions.get(`ex-solver-${challenge}`));
@@ -373,10 +350,7 @@ describe('V5-2 Closure-to-Critic signal', () => {
       [base, line]
     ] as const;
     for (const [decisionFacts, expected] of cases) {
-      const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-        const body = JSON.parse(String(init?.body));
-        return new Response(JSON.stringify({ result: body.operation === 'chat.message' ? { completionDisplays: [{ ref: 'ref', ...fact, decisionFacts }] } : { syncDisplay: { callID: 'call', ...fact, decisionFacts } } }), { status: 200 });
-      });
+      const mocked = mockDecisionFacts(fact, decisionFacts);
       try {
         const h = createPluginHarness();
         // The prompt hook appends each fact block after a blank line; the last block is this fact.

@@ -1,7 +1,7 @@
-import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { ControlService } from '../../../apps/launcher/src/control-service.js';
+import type { ControlService } from '../../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
+import { bindSession, bindWorking, createStubService, materialsIn, sharedChallenges } from './bound-service.js';
 import type { TempCleanup } from './temp-cleanup.js';
 import { parseContext, prepareContext } from './control-service-harness.js';
 
@@ -26,20 +26,15 @@ export function openWorkbookStore(cleanup: TempCleanup, path: string): Experienc
  * running executions, and a Recon session bound to Y without one; `note` calls `recon.note` with numbered call ids.
  */
 export function createWorkbookFixture(cleanup: TempCleanup) {
-  const root = cleanup.tempDir('workbook-'), materials = join(root, 'workspace/X/materials');
-  mkdirSync(materials, { recursive: true });
+  const root = cleanup.tempDir('workbook-'), materials = materialsIn(root);
   const store = openWorkbookStore(cleanup, join(root, 'experience.sqlite'));
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
   // Half a minute off a whole minute: remaining_min (part of the Coordinator view version) cannot change during a test.
-  const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000 + 30000,
+  const service = createStubService(root, { experienceStore: store, expiresAt: Date.now() + 30 * 60000 + 30000,
     budget: { maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3 }, redactions: [WORKBOOK_RUN_SECRET],
-    challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: materials }, { id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: materials }] });
+    challenges: sharedChallenges(materials) });
   service.bindRoot('root');
-  for (const [id, role] of Object.entries(ROLES)) {
-    service.bindings.set(id, { sessionID: id, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'X' });
-    (service as any).executions.set(`ex-${id}`, { ref: `ex-${id}`, childID: id, role, state: 'running', run: 'A', parent: 'root', challengeId: 'X', delivered: true, source: { status: 'conflict' } });
-  }
-  service.bindings.set('recon-y', { sessionID: 'recon-y', role: 'recon', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'Y' });
+  for (const [id, role] of Object.entries(ROLES)) bindWorking(service, id, role, 'X');
+  bindSession(service, 'recon-y', 'recon', 'Y');
   let n = 0;
   const note = (session: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', { tool: 'recon.note', callID: `n${++n}`, messageID: `m${n}`, args }) as Promise<any>;
   return { root, store, service, note };

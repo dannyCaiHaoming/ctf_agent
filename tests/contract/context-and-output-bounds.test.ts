@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ControlService, HOST_FACTS_MAX_BYTES, compactChannels, type RunBudget } from '../../apps/launcher/src/control-service.js';
-import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
+import { HOST_FACTS_MAX_BYTES, compactChannels, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { KNOWLEDGE_FUNNEL_SCHEMA } from '../../apps/launcher/src/knowledge-funnel.js';
 import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
 import { RecordingCallbackBackend } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { bindWorking, createStubService, createToolCaller, storeIn } from './helpers/bound-service.js';
 
 // V18 WP-P2/P4/P5b context and output bounds: the Coordinator/Critic `host_facts` block (1,024 B, deterministic trimming, delta/full),
 // the host challenge phase, Coordinator stop facts on progress.note, the R2-MF-03 review coverage matrix and the knowledge.funnel aggregate.
@@ -19,35 +19,30 @@ const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v), 'utf8');
 
 function fixture(opts: { ids?: string[]; budget?: Partial<RunBudget>; skills?: boolean; deployment?: unknown; callbackBackend?: unknown } = {}) {
   const ids = opts.ids ?? ['X', 'Y'], root = temp.tempDir('v18-bounds-');
-  const store = new ExperienceStore(join(root, 'experience.sqlite')); temp.register(() => store.close());
+  const store = storeIn(temp, root);
   const skillRoot = join(root, 'skills');
   if (opts.skills) {
     mkdirSync(join(skillRoot, 'demo-skill', 'references'), { recursive: true });
     writeFileSync(join(skillRoot, 'demo-skill', 'SKILL.md'), '---\nname: demo-skill\ndescription: synthetic skill\n---\n\n# Demo\n');
     writeFileSync(join(skillRoot, 'demo-skill', 'references', 'alpha.md'), '# Alpha\n\nsynthetic reference\n');
   }
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot, redactions: [SECRET],
+  const service = createStubService(root, { experienceStore: store, skillRoot, redactions: [SECRET],
     context: { workbook: true }, expiresAt: Date.now() + 60 * 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, ...opts.budget } as RunBudget,
     ...(opts.deployment !== undefined ? { deployment: opts.deployment as never } : {}),
     ...(opts.callbackBackend ? { callbackBackend: opts.callbackBackend as never } : {}),
     challenges: ids.map(id => { const materialsDir = join(root, 'm', String(ids.indexOf(id)), 'materials'); mkdirSync(materialsDir, { recursive: true }); return { id, title: null, target: null, reachability: null, materials: [], materialsDir }; }) });
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  const bind = (sessionID: string, role: string, challengeId?: string) => {
-    service.bindings.set(sessionID, { sessionID, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 600_000, state: 'active', boundAt: Date.now(), ...(challengeId ? { challengeId } : {}) });
-    if (challengeId) (service as any).executions.set(`ex-${sessionID}`, { ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', run: 'A', parent: 'root', challengeId, delivered: true, source: { status: 'conflict' } });
-  };
+  const bind = (sessionID: string, role: string, challengeId?: string) => bindWorking(service, sessionID, role, challengeId, Date.now() + 600_000);
   bind('critic', 'recovery-critic');
   ids.forEach((id, i) => bind(`solver-${i}`, 'domain-solver', id));
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown> = {}) => service.handle(session, 'tool.execute', { tool, callID: `c${++n}`, messageID: `m${n}`, args }) as Promise<any>;
+  const { call, next } = createToolCaller(service);
   const note = (i: number, args: Record<string, unknown>) => call(`solver-${i}`, 'recon.note', args);
   const critic = (args: Record<string, unknown> = {}) => call('critic', 'progress.note', { stage: 'recovery', route: 'continue', summary: 'synthetic review', challenge: ids[0], ...args });
   const coordinator = (args: Record<string, unknown> = {}) => call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', ...args });
   const prepare = async (session: string, visible?: string, placement?: string) => {
     const res = await service.handle(session, 'context.prepare', placement === 'compacting' ? { placement }
-      : visible ? { placement: 'tool.execute.after', callID: `p${++n}`, visibleVersion: visible } : { placement: 'chat.message', messageID: `p${++n}` }) as any;
+      : visible ? { placement: 'tool.execute.after', callID: `p${next()}`, visibleVersion: visible } : { placement: 'chat.message', messageID: `p${next()}` }) as any;
     return { res, body: res.text === undefined ? undefined : JSON.parse((res.text as string).slice(HEADER.length)) };
   };
   const closure = (challengeId: string, trigger = 'stagnation') => (service as any).record('solver-0', 'solver.closure', true, undefined, { challengeId, execution: 'synthetic', trigger });

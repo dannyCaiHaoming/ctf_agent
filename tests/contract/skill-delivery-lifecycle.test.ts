@@ -13,15 +13,14 @@ import { prepareContext as prepare, parseResult as parseBody } from './helpers/c
 // Per-case cleanup registry (V17 §4); spies are restored after every case.
 const cleanup = useTempCleanup({ after: () => { vi.restoreAllMocks(); } });
 const makeFixture = (opts?: { context?: Partial<ContextSettings> }) => createMethodIndexFixture(cleanup, opts);
+const eight = eightReferences;
+const loadQuiet = recordSkillLoad;
+const dispatchText = recordDispatchText;
+const files = (res: any) => parseBody(res).skill_references?.files?.map((f: any) => `${f.name}/${f.file}`);
+const next = (service: ControlService, session: string, visible: string, n: string) =>
+  prepare(service, session, { placement: 'tool.execute.after', callID: n, visibleVersion: visible });
 
 describe('Suite G: dispatch-triggered delivery without a skill load (r10 discretionary-gate fix)', () => {
-  const eight = eightReferences;
-  const loadQuiet = recordSkillLoad;
-  const dispatchText = recordDispatchText;
-  const files = (res: any) => parseBody(res).skill_references?.files?.map((f: any) => `${f.name}/${f.file}`);
-  const next = (service: ControlService, session: string, visible: string, n: string) =>
-    prepare(service, session, { placement: 'tool.execute.after', callID: n, visibleVersion: visible });
-
   it('delivers nothing when no reference is named; a later load of a Skill over 24 KB lists every file (r36)', async () => {
     const { skillRoot, service } = makeFixture();
     writeSkill(skillRoot, 'synth-web', eight());
@@ -87,13 +86,6 @@ describe('Suite G: dispatch-triggered delivery without a skill load (r10 discret
 });
 
 describe('Suite H: peer-triggered delivery from a same-challenge working-role load (r12 relay fix)', () => {
-  const eight = eightReferences;
-  const loadQuiet = recordSkillLoad;
-  const dispatchText = recordDispatchText;
-  const files = (res: any) => parseBody(res).skill_references?.files?.map((f: any) => `${f.name}/${f.file}`);
-  const next = (service: ControlService, session: string, visible: string, n: string) =>
-    prepare(service, session, { placement: 'tool.execute.after', callID: n, visibleVersion: visible });
-
   it('a reference-role load of the same challenge reaches the solver as trigger peer; a Skill over 24 KB is only listed (r36)', async () => {
     const { skillRoot, service } = makeFixture();
     writeSkill(skillRoot, 'synth-web', eight());

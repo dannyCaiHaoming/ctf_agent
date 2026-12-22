@@ -15,7 +15,7 @@ const label=process.argv[2];assert(label&&/^[\w-]+$/.test(label),'fresh batch re
 const base=resolve('docs/gates/d-h7-rpc-stop-20261024',...(label.startsWith('integration-')?['integration',label]:[label]));await fs.mkdir(base);
 const scenarios=process.argv[3]?[process.argv[3]]:['control','R1','R2','R3'];
 const hash=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
-const files=['apps/launcher/src/artifact-tools.ts','apps/launcher/src/control-service.ts','apps/launcher/src/control-rpc.ts','apps/launcher/src/launch.ts','apps/opencode-plugin/src/index.ts','tests/manual/d-h7-rpc-stop.ts','package-lock.json',...['coordinator','recon','domain-solver','engineer','verifier'].map(role=>`product/opencode/agents/${role}.md`),'docs/superpowers/specs/2026-10-24-design-v1-d-candidate-verification-minimal.md'];
+const files=['apps/launcher/src/artifact-tools.ts','apps/launcher/src/control-service.ts',...['audit-view','execution-facts','knowledge-candidates','policy','projections','skill-delivery','types','usage-ledger'].map(name=>`apps/launcher/src/control/${name}.ts`),'apps/launcher/src/control-rpc.ts','apps/launcher/src/launch.ts','apps/opencode-plugin/src/index.ts','tests/manual/d-h7-rpc-stop.ts','package-lock.json',...['coordinator','recon','domain-solver','engineer','verifier'].map(role=>`product/opencode/agents/${role}.md`),'docs/superpowers/specs/2026-10-24-design-v1-d-candidate-verification-minimal.md'];
 await fs.writeFile(join(base,'source-hashes.json'),JSON.stringify(await Promise.all(files.map(async path=>({path,sha256:hash(await fs.readFile(path))}))),null,2));
 for(const scenario of scenarios){
  assert(['control','R1','R2','R3'].includes(scenario));const out=join(base,scenario);await fs.mkdir(out);

@@ -1,15 +1,15 @@
 import {describe,expect,it} from 'vitest';
 import {createHash} from 'node:crypto';
-import {mkdirSync, writeFileSync} from 'node:fs';
+import {writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
-import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {prepareEpisodeInput} from '../../apps/launcher/src/episode-learning.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import {investigationView} from '../../apps/launcher/src/investigation-context.js';
 import {loadReleaseProfile, effectiveContext} from '../../apps/cli/src/composition/releaseProfile.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
+import { bindSession, bindWorking, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 
 // Investigation context and trace (V17-P4): Recon investigation context (design §4), index summary and context run settings, the complete
 // Recon trace, step recording for every solving role (design §3) and event-first argument backfill (r17). Synthetic data only.
@@ -22,17 +22,12 @@ const openStore = (path: string) => { const store = new ExperienceStore(path); c
 
 // ---- Recon investigation context (moved from investigation-context in V17-P4) ----
 function investigationFixture() {
-  const root = cleanup.tempDir('recon-context-'), materials = join(root, 'workspace/X/materials');
-  mkdirSync(materials, {recursive: true});
+  const root = cleanup.tempDir('recon-context-'), materials = materialsIn(root);
   const store = openStore(join(root, 'experience.sqlite'));
-  const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
-  const service = new ControlService({context: {index: 'full', workbook: true}, client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 60000,
-    budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3}, challenges: [{id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: materials}]});
+  const service = createStubService(root, {context: {index: 'full', workbook: true}, experienceStore: store, expiresAt: Date.now() + 60000,
+    budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3}, challenges: sharedChallenges(materials, ['X'])});
   service.bindRoot('root');
-  for (const id of ['recon', 'recon-b']) {
-    service.bindings.set(id, {sessionID: id, role: 'recon', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'X'});
-    (service as any).executions.set(`ex-${id}`, {ref: `ex-${id}`, childID: id, role: 'recon', state: 'running', run: 'A', parent: 'root', challengeId: 'X', delivered: true, source: {status: 'conflict'}});
-  }
+  for (const id of ['recon', 'recon-b']) bindWorking(service, id, 'recon', 'X');
   return {root, store, service};
 }
 function seed(store: ExperienceStore, count: number, size = 16, session = 'recon') {
@@ -347,18 +342,13 @@ describe('Recon investigation context (design §4)', () => {
 // Recon redesign §4 "索引按需讀取": index summary, repeat hints and the context run settings. Synthetic data only.
 type IndexContext = {index: 'summary' | 'full'; workbook: boolean};
 function indexSummaryFixture(context?: IndexContext) {
-  const root = cleanup.tempDir('index-summary-'), materials = join(root, 'workspace/X/materials');
-  mkdirSync(materials, {recursive: true});
+  const root = cleanup.tempDir('index-summary-'), materials = materialsIn(root);
   const store = openStore(join(root, 'experience.sqlite'));
-  const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
-  const service = new ControlService({...(context ? {context} : {}), client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
+  const service = createStubService(root, {...(context ? {context} : {}), experienceStore: store,
     expiresAt: Date.now() + 30 * 60000 + 30000, budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3},
-    challenges: [{id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: materials}]});
+    challenges: sharedChallenges(materials, ['X'])});
   service.bindRoot('root');
-  for (const [id, role] of Object.entries({recon: 'recon', 'solver-a': 'domain-solver', 'solver-b': 'domain-solver'})) {
-    service.bindings.set(id, {sessionID: id, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'X'});
-    (service as any).executions.set(`ex-${id}`, {ref: `ex-${id}`, childID: id, role, state: 'running', run: 'A', parent: 'root', challengeId: 'X', delivered: true, source: {status: 'conflict'}});
-  }
+  for (const [id, role] of Object.entries({recon: 'recon', 'solver-a': 'domain-solver', 'solver-b': 'domain-solver'})) bindWorking(service, id, role, 'X');
   let n = 0;
   const step = (session: string, tool: string, args: unknown, role = session === 'recon' ? 'recon' : 'domain-solver') => {
     const scope = {run: 'A', challenge: 'X', session, role, call: `${session}-c${++n}`, message: `${session}-m${n}`};
@@ -685,14 +675,13 @@ describe('complete Recon trace', () => {
 // ---- Step recording for every solving role (moved from solve-roles-recording in V17-P4) ----
 const ROLES=['recon','domain-solver','engineer','verifier'] as const;
 function solveRolesFixture() {
-  const root=cleanup.tempDir('solve-roles-'),materials=join(root,'workspace/X/materials');mkdirSync(materials,{recursive:true});
+  const root=cleanup.tempDir('solve-roles-'),materials=materialsIn(root);
   const store=openStore(join(root,'experience.sqlite'));
-  const client={session:{get:async({sessionID}:any)=>({data:{id:sessionID,parentID:'root'}}),messages:async()=>({data:[]}),children:async()=>({data:[]}),abort:async()=>({data:true})}};
-  const service=new ControlService({context:{index:'full',workbook:true},client:client as never,runId:'A',experienceStore:store,workdir:join(root,'opencode'),skillRoot:join(root,'skills'),expiresAt:Date.now()+60000,
-    budget:{maxModelCalls:50,maxObservableTokens:10000,maxToolJobs:3},challenges:[{id:'X',title:null,target:null,reachability:null,materials:[],materialsDir:materials}]});
+  const service=createStubService(root,{context:{index:'full',workbook:true},experienceStore:store,expiresAt:Date.now()+60000,
+    budget:{maxModelCalls:50,maxObservableTokens:10000,maxToolJobs:3},challenges:sharedChallenges(materials,['X'])});
   service.bindRoot('root');
-  for(const role of [...ROLES,'coordinator'] as const)service.bindings.set(role,{sessionID:role,role,parentID:'root',via:'dispatch',scope:'run',expiresAt:Date.now()+60000,state:'active',boundAt:Date.now(),challengeId:'X'} as never);
-  for(const role of ROLES)(service as any).executions.set(`ex-${role}`,{ref:`ex-${role}`,childID:role,role,state:'running',run:'A',parent:'root',challengeId:'X',delivered:true,source:{status:'conflict'}});
+  for(const role of ROLES)bindWorking(service,role,role,'X');
+  bindSession(service,'coordinator','coordinator','X');
   return {root,store,service};
 }
 const event=(session:string,callID:string,state:Record<string,unknown>)=>({part:{type:'tool',sessionID:session,messageID:'m-'+callID,callID,tool:'bash',state}});
@@ -801,14 +790,12 @@ describe('step recording for every challenge-bound solving role (design §3)',()
 // ---- Event-first argument backfill (moved from event-first-args in V17-P4) ----
 // r17: in the real runtime message.part.updated arrives before tool.execute.before. Synthetic data only.
 function eventFirstFixture() {
-  const root=cleanup.tempDir('event-first-'),materials=join(root,'workspace/X/materials');mkdirSync(materials,{recursive:true});
+  const root=cleanup.tempDir('event-first-'),materials=materialsIn(root);
   const store=openStore(join(root,'experience.sqlite'));
-  const client={session:{get:async({sessionID}:any)=>({data:{id:sessionID,parentID:'root'}}),messages:async()=>({data:[]}),children:async()=>({data:[]}),abort:async()=>({data:true})}};
-  const service=new ControlService({client:client as never,runId:'A',experienceStore:store,workdir:join(root,'opencode'),skillRoot:join(root,'skills'),expiresAt:Date.now()+60000,
-    budget:{maxModelCalls:50,maxObservableTokens:10000,maxToolJobs:3},challenges:[{id:'X',title:null,target:null,reachability:null,materials:[],materialsDir:materials}]});
+  const service=createStubService(root,{experienceStore:store,expiresAt:Date.now()+60000,
+    budget:{maxModelCalls:50,maxObservableTokens:10000,maxToolJobs:3},challenges:sharedChallenges(materials,['X'])});
   service.bindRoot('root');
-  service.bindings.set('recon',{sessionID:'recon',role:'recon',parentID:'root',via:'dispatch',scope:'run',expiresAt:Date.now()+60000,state:'active',boundAt:Date.now(),challengeId:'X'} as never);
-  (service as any).executions.set('ex-recon',{ref:'ex-recon',childID:'recon',role:'recon',state:'running',run:'A',parent:'root',challengeId:'X',delivered:true,source:{status:'conflict'}});
+  bindWorking(service,'recon','recon','X');
   return {store,service};
 }
 const ev=(callID:string,state:Record<string,unknown>)=>({part:{type:'tool',sessionID:'recon',messageID:'m-'+callID,callID,tool:'ctf_workspace_write',state}});

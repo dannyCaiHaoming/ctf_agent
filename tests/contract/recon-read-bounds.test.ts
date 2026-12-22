@@ -2,7 +2,7 @@ import {describe, expect, it, vi} from 'vitest';
 import {createHash} from 'node:crypto';
 import {mkdirSync} from 'node:fs';
 import {join} from 'node:path';
-import {ControlService, type RunBudget} from '../../apps/launcher/src/control-service.js';
+import {type RunBudget} from '../../apps/launcher/src/control-service.js';
 import {
   ExperienceStore, RECON_CURSOR_RE, RECON_EXPORT_CHUNK_BYTES, RECON_EXPORT_MAX_BYTES, RECON_IN_FLIGHT_CAP,
   RECON_PROCESS_STORAGE_CALL_ID_MAX_JSON_BYTES, RECON_READ_MAX_BYTES, RECON_READ_MIN_BYTES,
@@ -15,6 +15,7 @@ import {MANAGED_TOOL_DESCRIPTIONS} from '../../apps/opencode-plugin/src/index.js
 import type {ArtifactSource} from '../../apps/launcher/src/artifact-tools.js';
 import {DESCRIBED_TOOLS, DESCRIPTION_BUDGET} from './helpers/contract-expectations.js';
 import {useTempCleanup} from './helpers/temp-cleanup.js';
+import { bindSession, createStubService } from './helpers/bound-service.js';
 
 // V19 Batch 2c (A2): recon.read byte ceiling, cursor progress, export consistency and presentation redaction.
 // Synthetic rows and a local temporary store only; no network, container or model calls.
@@ -95,16 +96,10 @@ function fixture(options: FixtureOptions = {}) {
   });
   const store = new ExperienceStore(join(root, 'experience.sqlite'), options.storeRedactions ?? []);
   cleanup.register(() => { if (store.db.isOpen) store.close(); });
-  const client = {session: {
-    get: async ({sessionID}: {sessionID: string}) => ({data: {id: sessionID, parentID: 'root'}}),
-    messages: async () => ({data: []}),
-    children: async () => ({data: []}),
-    abort: async () => ({data: true}),
-  }};
-  const service = new ControlService({
+  const service = createStubService(root, {
     context: options.context ?? {index: 'full', workbook: true},
-    client: client as never, runId: run, experienceStore: store,
-    workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 3_600_000,
+    runId: run, experienceStore: store,
+    expiresAt: Date.now() + 3_600_000,
     ...(options.redactions ? {redactions: options.redactions} : {}),
     budget: {maxModelCalls: 500, maxObservableTokens: 100_000, maxToolJobs: 20, ...(options.budget ?? {})},
     challenges,
@@ -112,9 +107,7 @@ function fixture(options: FixtureOptions = {}) {
   cleanup.register(() => service.stopAll('test end'));
   service.bindRoot('root');
   const internals = service as unknown as ServiceInternals;
-  const bind = (sessionID: string, role: string, challengeId?: string) => {
-    internals.bindings.set(sessionID, {sessionID, role, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 600_000, state: 'active', boundAt: Date.now(), ...(challengeId ? {challengeId} : {})});
-  };
+  const bind = (sessionID: string, role: string, challengeId?: string) => bindSession(service, sessionID, role, challengeId, Date.now() + 600_000);
   const execution = (sessionID: string, role: string, challengeId = 'X') => {
     internals.executions.set(`ex-${sessionID}`, {ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', run, parent: 'root', challengeId, delivered: true, source: {status: 'conflict'}});
   };

@@ -8,6 +8,7 @@ import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { ProgressLedger, progressDigest } from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { messageOf } from './helpers/control-service-harness.js';
+import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 
 // Closure cap and turn pacing (V17-P2): the V11-1 eval-primary turn wall clock at the host control layer (one frozen clock) and the
 // V12-2 post-closure admission cap. Synthetic data only; no model, no container, no target contact.
@@ -26,16 +27,14 @@ describe('V11-1: eval-primary turns enter soft closure after 11 minutes (V12-2) 
     const start = Date.now();
     vi.spyOn(Date, 'now').mockImplementation(() => start);
     const root = temp.tempDir('v11-turn-pacing-');
-    const materialsDir = join(root, 'X', 'materials');
-    mkdirSync(materialsDir, { recursive: true });
-    const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-    const service = new ControlService({ client: client as never, runId: 'A', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: start + budget.wallClockMs,
+    const materialsDir = materialsIn(root, join('X', 'materials'));
+    const service = createStubService(root, { expiresAt: start + budget.wallClockMs,
       budget: { maxModelCalls: budget.maxSteps, maxObservableTokens: budget.maxObservableTokens, maxToolJobs: budget.maxToolJobs, solverStagnationThreshold: budget.solverStagnationThreshold,
         solverClosureAfterTurnMs: budget.solverClosureAfterTurnMs, solverClosureReserveMs: budget.solverClosureReserveMs, solverClosureNoCandidateReserveMs: budget.solverClosureNoCandidateReserveMs },
-      challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir }] });
+      challenges: sharedChallenges(materialsDir, ['X']) });
     temp.register(() => service.stopAll('test'));
     service.bindRoot('root');
-    service.bindings.set('solver', { sessionID: 'solver', role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: start + 30 * MINUTE, state: 'active', boundAt: start, challengeId: 'X' });
+    bindSession(service, 'solver', 'domain-solver', 'X', start + 30 * MINUTE, start);
     (service as any).executions.set('ex-solver', { ref: 'ex-solver', childID: 'solver', role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: 'X', delivered: true, source: { status: 'conflict' }, dispatchedAt: start });
     const explore = (elapsedMs: number) => {
       vi.mocked(Date.now).mockReturnValue(start + elapsedMs);

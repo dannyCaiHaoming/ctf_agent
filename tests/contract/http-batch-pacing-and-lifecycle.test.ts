@@ -33,7 +33,7 @@ import { summarizeToolArgs } from '../../apps/launcher/src/progress-ledger.js';
 import { acceptsArgs, createPluginHarness, nestedShape } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createBoundHostFixture, type BoundHostOptions } from './helpers/native-dispatch-fixture.js';
-import { createControlFixture, listenHttp, listenOn } from './helpers/http-and-callback-harness.js';
+import { createControlFixture, listenHttp, listenOn, createMvp1Control } from './helpers/http-and-callback-harness.js';
 import { deferred, sleep } from './helpers/async-utils.js';
 import { messageOf } from './helpers/control-service-harness.js';
 
@@ -314,18 +314,7 @@ describe('r26 http.batch fan-out', () => {
 });
 // ---------------------------------------------------------------- MVP-1 §2.2.1 http.batch timeout and 8-slot accounting
 
-/** MVP-1 control fixture: challenge X with the target, Y without; foreground dispatches resolved from the root transcript. */
-function mvp1Control(target: string) {
-  const { service, dispatchSync, exec } = createControlFixture(temp, {
-    runId: 'run-mvp1', store: { redactions: [] }, dispatchTranscript: true, expiresInMs: 120_000,
-    budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 10, allowHttpBatch: true },
-    challenges: [{ id: 'X', target }, { id: 'Y' }]
-  });
-  let message = 0;
-  const callTool = (sessionID: string, tool: string, args: Record<string, unknown>, callID?: string) =>
-    exec(sessionID, tool, args, { ...(callID ? { callID } : {}), messageID: `m-${++message}` });
-  return { service, dispatch: dispatchSync, callTool };
-}
+const mvp1Control = (target: string) => createMvp1Control(temp, target);
 
 describe('MVP-1 §2.2.1: http.batch timeout pass-through & concurrency slots', () => {
   it('passes configured timeout_ms (>15s) to adapter.request and cancels timed-out items cleanly under shared batch budget', async () => {

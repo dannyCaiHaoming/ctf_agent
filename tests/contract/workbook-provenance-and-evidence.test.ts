@@ -8,6 +8,7 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {createWorkbookFixture, WORKBOOK_RUN_SECRET, WORKBOOK_SECRET, coordinatorView, workbookSection as section} from './helpers/workbook-fixtures.js';
 import {createSolverRefsFixture} from './helpers/skill-fixtures.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
+import { bindSession } from './helpers/bound-service.js';
 
 // Workbook provenance and evidence (V17-P4): Recovery Critic closed_questions, claim escalation / provenance / review closure
 // (2026-12-04 design) and r36 A2 settled http/job resource refs as evidence_refs. Synthetic data and offline services only.
@@ -112,7 +113,7 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
 // evidence ref provenance classification, pre-Critic ref chronology, and unreviewed refutations tracking.
 describe('claim escalation, provenance and review closure (2026-12-04 design)', () => {
   const withCritic = (service: ControlService) => {
-    service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
+    bindSession(service, 'critic', 'recovery-critic');
   };
   const criticView = async (service: ControlService, input: Record<string, unknown> = {messageID: 'kc1', placement: 'chat.message'}) => {
     const projection = await prepare(service, 'critic', input);

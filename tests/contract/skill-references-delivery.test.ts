@@ -2,15 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
-import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { assembleSkillReferences, matchDispatchReferenceNames, SKILL_REFERENCES_MAX_BYTES } from '../../apps/launcher/src/method-index.js';
 import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
-import {
-  createMethodIndexFixture, createSolverRefsFixture, EIGHT_REFERENCE_NAMES, eightReferences, lastPresentedDetail, nativeSkillLoad, notedReference,
-  recordDispatchText, recordSkillLoad, sizedReference, writeSkill
-} from './helpers/skill-fixtures.js';
+import {createMethodIndexFixture, createSolverRefsFixture, EIGHT_REFERENCE_NAMES, eightReferences, lastPresentedDetail, nativeSkillLoad, recordDispatchText, recordSkillLoad, sizedReference, writeSkill} from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody } from './helpers/control-service-harness.js';
+import { bindWorking, createStubService, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
+import { createAssignHintFixture, writeMethodSkillPair } from './helpers/skill-fixtures.js';
 
 // Skill reference delivery (V17-P4): load-triggered and dispatch-named skill_references (method-index Suites E-F), r36 A1 unnamed
 // load/peer delivery, and the undelivered-reference hints of challenge.assign (r21 §2, r24) and progress.read (r34 P2).
@@ -20,8 +18,6 @@ import { prepareContext as prepare, parseResult as parseBody } from './helpers/c
 const cleanup = useTempCleanup({ after: () => { vi.restoreAllMocks(); } });
 const makeFixture = (opts?: { context?: Partial<ContextSettings> }) => createMethodIndexFixture(cleanup, opts);
 
-const stubClient = () => ({session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}});
-const SYNTH_METHOD = {description: 'Synthetic method skill. Second sentence.'};
 
 describe('Suite E: skill_references delivery after a successful skill load', () => {
   const small = { 'b-second.md': '# Second\nbeta body\n', 'a-first.md': '# First\nalpha body\n' };
@@ -674,21 +670,15 @@ const ALL = ['a-only', 'shared — Note A.', 'shared — Note B.'];
 function undeliveredFixture(ids: readonly string[] = ['X', 'Y'], {context = {} as Record<string, unknown>, critic: bindCritic = true} = {}) {
   const root = cleanup.tempDir('r24-');
   const skillRoot = join(root, 'skills');
-  writeSkill(skillRoot, 'skill-a', {'a-only.md': notedReference('a-only', ''), 'shared.md': notedReference('shared', 'Note A.')}, SYNTH_METHOD);
-  writeSkill(skillRoot, 'skill-b', {'shared.md': notedReference('shared', 'Note B.')}, SYNTH_METHOD);
-  const materials = join(root, 'workspace/materials'); mkdirSync(materials, {recursive: true});
-  const store = new ExperienceStore(join(root, 'experience.sqlite')); cleanup.register(() => store.close());
-  const service = new ControlService({client: stubClient() as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot, context: context as never,
-    expiresAt: Date.now() + 30 * 60000, budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3},
-    challenges: ids.map(id => ({id, title: null, target: null, reachability: null, materials: [], materialsDir: materials}))});
+  writeMethodSkillPair(skillRoot);
+  const materials = materialsIn(root, 'workspace/materials');
+  const store = storeIn(cleanup, root);
+  const service = createStubService(root, {experienceStore: store, skillRoot, context: context as never,
+    expiresAt: Date.now() + 30 * 60000, budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3}, challenges: sharedChallenges(materials, ids)});
   cleanup.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  for (const id of ids) {
-    const recon = `recon-${id}`;
-    service.bindings.set(recon, {sessionID: recon, role: 'recon', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: id});
-    (service as any).executions.set(`ex-${recon}`, {ref: `ex-${recon}`, childID: recon, role: 'recon', state: 'running', run: 'A', parent: 'root', challengeId: id, delivered: true, source: {status: 'conflict'}});
-  }
-  if (bindCritic) service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
+  for (const id of ids) bindWorking(service, `recon-${id}`, 'recon', id);
+  if (bindCritic) bindWorking(service, 'critic', 'recovery-critic');
   let n = 0;
   const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
   const note = (challenge: string, text = `synthetic fact on ${challenge}`) => call(`recon-${challenge}`, 'recon.note', {slot: 'facts', text});
@@ -880,30 +870,7 @@ describe('r24 §4: commit and fault tolerance', () => {
 });
 
 // ---- r21 §2: challenge.assign undelivered_skill_refs ----
-function assignHintFixture(context: Record<string, unknown> = {}) {
-  const root = cleanup.tempDir('r21-');
-  const skillRoot = join(root, 'skills');
-  writeSkill(skillRoot, 'synth-method', {'a-noted.md': '---\ndescription: Synthetic usage note.\n---\n# A\n', 'b-plain.md': '# B\nplain body\n'}, SYNTH_METHOD);
-  const materials = join(root, 'workspace/X/materials'); mkdirSync(materials, {recursive: true});
-  const store = new ExperienceStore(join(root, 'experience.sqlite')); cleanup.register(() => store.close());
-  const service = new ControlService({client: stubClient() as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot, context: context as never,
-    expiresAt: Date.now() + 30 * 60000, budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3},
-    challenges: [{id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: materials}, {id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: materials}]});
-  cleanup.register(() => service.stopAll('test'));
-  service.bindRoot('root');
-  for (const [id, role, challenge] of [['recon-x', 'recon', 'X'], ['solver-x', 'domain-solver', 'X'], ['recon-y', 'recon', 'Y'], ['solver-y', 'domain-solver', 'Y']] as const) {
-    service.bindings.set(id, {sessionID: id, role, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: challenge});
-    // Solver sessions carry no running execution, so a new domain-solver assign is not refused by the one-solver slot.
-    if (role !== 'domain-solver') (service as any).executions.set(`ex-${id}`, {ref: `ex-${id}`, childID: id, role, state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: {status: 'conflict'}});
-  }
-  service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
-  const note = (session: string, args: Record<string, unknown>) => call(session, 'recon.note', args);
-  // Each assign starts from a cleared declaration, like a Coordinator re-declaring before another dispatch.
-  const assign = async (role: string, challenge: string) => { await call('root', 'challenge.unassign', {role}); return call('root', 'challenge.assign', {role, challenge}); };
-  return {service, store, call, note, assign};
-}
+const assignHintFixture = (context: Record<string, unknown> = {}) => createAssignHintFixture(cleanup, context);
 const REFS = ['a-noted — Synthetic usage note.', 'b-plain'];
 
 describe('r21 §2: challenge.assign undelivered_skill_refs', () => {

@@ -24,6 +24,7 @@ import type { PreparedChallenge } from '../../apps/launcher/src/run-prep.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { copyRealSkillsTo, lastPresentedDetail, loadRealInstalledSkills, presentContext, REPO_ROOT } from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody, jsonBytes } from './helpers/control-service-harness.js';
+import { bindWorking, createStubService, dispatchTranscript, storeIn } from './helpers/bound-service.js';
 
 // Knowledge guidance (V17-P4): V3-P2 offline knowledge candidates, V5-1 Web knowledge guidance and V9-4 generic Web routing.
 // Synthetic, inert sample bytes and offline services only; no model, no container, no target service.
@@ -230,18 +231,13 @@ function makeService(challenges: PreparedChallenge[], context?: Partial<ContextS
   const workdir = join(root, 'opencode');
   const skillRoot = join(workdir, 'config', 'opencode', 'skills');
   mkdirSync(workdir, { recursive: true });
-  const store = new ExperienceStore(join(root, 'experience.sqlite'));
-  cleanup.register(() => store.close());
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = new ControlService({
-    ...(context ? { context } : {}), client: client as never, runId: 'A', experienceStore: store, workdir, skillRoot,
+  const store = storeIn(cleanup, root);
+  const service = createStubService(root, {
+    ...(context ? { context } : {}), experienceStore: store, workdir, skillRoot,
     expiresAt: Date.now() + 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 3 }, challenges
   });
   service.bindRoot('root');
-  const bindRole = (sessionID: string, role: any, challengeId?: string) => {
-    service.bindings.set(sessionID, { sessionID, role, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60_000, state: 'active', boundAt: Date.now(), ...(challengeId ? { challengeId } : {}) });
-    if (challengeId) (service as any).executions.set(`ex-${sessionID}`, { ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', run: 'A', parent: 'root', challengeId, delivered: true, source: { status: 'conflict' } });
-  };
+  const bindRole = (sessionID: string, role: string, challengeId?: string) => bindWorking(service, sessionID, role, challengeId);
   for (const c of challenges) { bindRole(`solver-${c.id}`, 'domain-solver', c.id); bindRole(`recon-${c.id}`, 'recon', c.id); bindRole(`engineer-${c.id}`, 'engineer', c.id); }
   store.note({ run: 'A', challenge: challenges[0]!.id, session: `recon-${challenges[0]!.id}`, role: 'recon', call: 'seed', message: 'm0' }, { slot: 'facts', text: 'seed fact' }, () => true);
   return { service, store, skillRoot };
@@ -633,19 +629,14 @@ function webService(challenges: PreparedChallenge[], context?: Partial<ContextSe
   const workdir = join(root, 'opencode');
   const skillRoot = join(workdir, 'config', 'opencode', 'skills');
   mkdirSync(workdir, { recursive: true });
-  const store = new ExperienceStore(join(root, 'experience.sqlite'));
-  cleanup.register(() => store.close());
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = new ControlService({
-    ...(context ? { context } : {}), client: client as never, runId: 'A', experienceStore: store, workdir, skillRoot,
+  const store = storeIn(cleanup, root);
+  const service = createStubService(root, {
+    ...(context ? { context } : {}), experienceStore: store, workdir, skillRoot,
     expiresAt: Date.now() + 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 3 }, challenges
   });
   cleanup.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  const bindRole = (sessionID: string, role: any, challengeId?: string) => {
-    service.bindings.set(sessionID, { sessionID, role, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60_000, state: 'active', boundAt: Date.now(), ...(challengeId ? { challengeId } : {}) });
-    if (challengeId) (service as any).executions.set(`ex-${sessionID}`, { ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', run: 'A', parent: 'root', challengeId, delivered: true, source: { status: 'conflict' } });
-  };
+  const bindRole = (sessionID: string, role: string, challengeId?: string) => bindWorking(service, sessionID, role, challengeId);
   for (const c of challenges) bindRole(`solver-${c.id}`, 'domain-solver', c.id);
   // Assign tests: a completed solver execution keeps its challenge history without occupying the solver slot.
   const idle = () => { for (const c of challenges) (service as any).executions.get(`ex-solver-${c.id}`).state = 'completed'; };
@@ -878,17 +869,12 @@ async function httpFixture(target: string) {
   const client = {
     session: {
       get: async () => ({ data: { parentID: 'root', agent: 'domain-solver' } }),
-      messages: async ({ sessionID }: { sessionID: string }) => ({ data: sessionID === 'root'
-        ? [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: c.audit.filter(r => r.op === 'dispatch.register').map(r => {
-            const callID = (r.detail as { callID: string }).callID;
-            return { type: 'tool', tool: 'task', callID, state: { metadata: { sessionId: callID.slice(9) } } };
-          }) }]
-        : [] }),
+      messages: dispatchTranscript(() => c),
       children: async () => ({ data: [] }),
       abort: async () => ({ data: true })
     }
   };
-  const c = new ControlService({ client: client as never, runId: 'run-v5', budget: { maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 20, allowHttpBatch: true },
+  const c: ControlService = new ControlService({ client: client as never, runId: 'run-v5', budget: { maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 20, allowHttpBatch: true },
     expiresAt: Date.now() + 60000, workdir: join(dir, 'opencode'), skillRoot: dir, challenges } as never);
   c.bindRoot('root');
   cleanup.register(() => c.stopAll('cleanup'));

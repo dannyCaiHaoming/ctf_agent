@@ -21,11 +21,11 @@ import {
   CONTEXT_PRESSURE_MIN_MAX_TOKENS, CONTEXT_PRESSURE_WARN_RATIO, concurrencyBudgetError, dispatchReserveFits, effectiveContext, hardeningBudgetError, loadReleaseProfile, offlineKnowledgeGuidanceEnabled
 } from '../../apps/cli/src/composition/releaseProfile.js';
 import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
-import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { extractModelContextLimits, launch } from '../../apps/launcher/src/launch.js';
 import { effectiveModelReliability, MAX_TIMER_MS } from '../../apps/launcher/src/model-reliability.js';
 import { CLOSURE_CAP_EXPECTED, EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { createStubService, storeIn } from './helpers/bound-service.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const readJson = (rel: string) => JSON.parse(readFileSync(join(REPO, rel), 'utf8'));
@@ -491,10 +491,8 @@ describe('V12 budget fields: schema, profile loader, launcher and ControlService
     syntheticProfile({ profileId: 'synthetic-v12', challenge: 'web', base: { wallClockMs: 5000, maxSteps: 5, maxToolJobs: 1, maxObservableTokens: 10_000 }, budget, deployment });
   /** The ControlService the V12 host tests build (same options); the budget is judged by its constructor. */
   const hostFixture = ({ budget = {} }: { budget?: Partial<RunBudget> } = {}) => {
-    const root = temp.tempDir('v12-host-'), store = new ExperienceStore(join(root, 'experience.sqlite'));
-    temp.register(() => store.close());
-    const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-    const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), redactions: ['synthetic-v12-secret-0123456789'], context: { workbook: true },
+    const root = temp.tempDir('v12-host-');
+    const service = createStubService(root, { experienceStore: storeIn(temp, root), redactions: ['synthetic-v12-secret-0123456789'], context: { workbook: true },
       expiresAt: Date.now() + 30 * 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, allowHttpBatch: true, ...budget }, deployment: { mode: 'local-docker' },
       challenges: ['X', 'Y', 'Z'].map(id => {
         const materialsDir = join(root, id, 'materials'); mkdirSync(materialsDir, { recursive: true });

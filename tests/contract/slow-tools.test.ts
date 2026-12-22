@@ -8,6 +8,7 @@ import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
 import { listenHttp, type Handler } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { dispatchTranscript } from './helpers/bound-service.js';
 
 const fsGate = vi.hoisted(() => ({ suffix: '', entered: undefined as (() => void) | undefined, wait: undefined as Promise<void> | undefined }));
 vi.mock('node:fs/promises', async original => {
@@ -30,8 +31,8 @@ async function fixture(target?: string, expiresAt = Date.now() + 60000, maxToolJ
       target: target ? { protocol: 'http' as const, url: target, host: '127.0.0.1', port: Number(new URL(target).port) } : null };
   }));
   const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { parentID: 'root', agent: sessionID.startsWith('eng') ? 'engineer' : 'recon' } }),
-    messages: async ({ sessionID }: { sessionID: string }) => ({ data: sessionID === 'root' ? [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: c.audit.filter(r => r.op === 'dispatch.register').map(r => { const callID = (r.detail as { callID: string }).callID; return { type: 'tool', tool: 'task', callID, state: { metadata: { sessionId: callID.slice(9) } } }; }) }] : [] }), children: async () => ({ data: [] }), abort: vi.fn(async (_input: { sessionID: string }): Promise<{ data: boolean }> => ({ data: true })) } };
-  const c = new ControlService({ client: client as never, runId: 'run-fixture', budget: { maxModelCalls, maxObservableTokens: 10000, maxToolJobs, allowAsyncJobs: true, ...reconBudget }, expiresAt,
+    messages: dispatchTranscript(() => c), children: async () => ({ data: [] }), abort: vi.fn(async (_input: { sessionID: string }): Promise<{ data: boolean }> => ({ data: true })) } };
+  const c: ControlService = new ControlService({ client: client as never, runId: 'run-fixture', budget: { maxModelCalls, maxObservableTokens: 10000, maxToolJobs, allowAsyncJobs: true, ...reconBudget }, expiresAt,
     workdir: join(dir, 'opencode'), skillRoot: dir, challenges } as never); c.bindRoot('root'); temp.register(() => c.stopAll('cleanup'));
   async function bind(id: string, challenge = 'X', background = false) {
     const role = id.startsWith('eng') ? 'engineer' : 'recon';

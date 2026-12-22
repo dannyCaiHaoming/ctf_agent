@@ -1,20 +1,22 @@
 import {describe,expect,it,vi} from 'vitest';
-import {mkdirSync, writeFileSync} from 'node:fs';
+import {mkdirSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {LocalPassiveCallbackBackend} from '../../apps/launcher/src/callback-tools.js';
-import {ExperienceStore, WORKBOOK_SLOTS} from '../../apps/launcher/src/experience-store.js';
+import {WORKBOOK_SLOTS} from '../../apps/launcher/src/experience-store.js';
 import {ControlService, type RunBudget} from '../../apps/launcher/src/control-service.js';
 import {DEFAULT_TIMEOUT_MS, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_TIMEOUT_MS} from '../../apps/launcher/src/http-tools.js';
 import {MAX_WAIT_MS} from '../../apps/launcher/src/job-tools.js';
 import {coordinatorBase, coordinatorDelta, coordinatorView as coordinatorProjection, workbookView, CRITIC_MAX_CHARS, CRITIC_LINE, CRITIC_CLOSED_QUESTION_LINE, COORDINATOR_MAX_CHARS} from '../../apps/launcher/src/workbook.js';
-import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
+import {createPluginHarness, mockDecisionFacts} from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createSwitchFixture, createBoundHostFixture, type BoundHostOptions } from './helpers/native-dispatch-fixture.js';
 import { messageOf } from './helpers/control-service-harness.js';
 import { createWorkbookViewFixture, testedPremises as tested } from './helpers/workbook-view-fixture.js';
 import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
 import { withoutStopNotice } from './helpers/stop-notice.js';
+import { bindSession, bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
+import { writeMethodSkillPair } from './helpers/skill-fixtures.js';
 
 // Critic view and mechanical visibility (V17-P2): the r22 Recovery Critic view budget and entry-level delta rebuild, the r32 time
 // reserve fact and Critic redirect reminder, the V12-3 intake/progress.read visibility, the V14.1 switch projections
@@ -40,8 +42,7 @@ function fixture({challenges = ['X', 'Y'], budget = {}, remainingMs = 30 * MIN, 
   vi.spyOn(Date, 'now').mockImplementation(() => now);
   const root = temp.tempDir('r32-');
   for (const id of challenges) mkdirSync(join(root, `workspace/${id}/materials`), {recursive: true});
-  const store = new ExperienceStore(join(root, 'experience.sqlite'), [SECRET]);
-  temp.register(() => store.close());
+  const store = storeIn(temp, root, [SECRET]);
   const agents = new Map<string, string>();
   const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root', agent: agents.get(sessionID)}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
   const expiresAt = T0 + remainingMs;
@@ -51,10 +52,10 @@ function fixture({challenges = ['X', 'Y'], budget = {}, remainingMs = 30 * MIN, 
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
   for (const c of challenges) for (const [sid, role] of [[`recon-${c}`, 'recon'], [`solver-${c}`, 'domain-solver']] as const) {
-    service.bindings.set(sid, {sessionID: sid, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt, state: 'active', boundAt: T0, challengeId: c});
+    bindSession(service, sid, role, c, expiresAt, T0);
     if (running) (service as any).executions.set(`ex-${sid}`, {ref: `ex-${sid}`, childID: sid, role, state: 'running', run: 'A', parent: 'root', challengeId: c, delivered: true, source: {status: 'conflict'}});
   }
-  service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt, state: 'active', boundAt: T0});
+  bindSession(service, 'critic', 'recovery-critic', undefined, expiresAt, T0);
   let n = 0;
   const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
   const note = (session: string, args: Record<string, unknown>) => call(session, 'recon.note', args);
@@ -101,12 +102,12 @@ function fixture({challenges = ['X', 'Y'], budget = {}, remainingMs = 30 * MIN, 
     get now() { return now; }};
 }
 
-/** Rebuilds a Coordinator/Critic view from a visible base and an entry-level delta (same shape as the r22 rebuild), normalized for comparison. */
-function rebuild(base: any, delta: any) {
+/** The challenge list a visible base turns into once an entry-level delta is applied (headers, removals, upserts). */
+function applyViewDelta(base: any, delta: any): any[] {
   const removed = new Set<number>(delta.removed), headers = new Map<string, any>((delta.challenges ?? []).map((h: any) => [h.challenge, h]));
   const gone = new Set<string>(delta.removed_challenges ?? []);
   const names = [...base.challenges.map((c: any) => c.challenge), ...[...headers.keys()].filter(k => !base.challenges.some((c: any) => c.challenge === k))].filter(k => !gone.has(k));
-  const challenges = names.map(name => {
+  return names.map(name => {
     const old = base.challenges.find((c: any) => c.challenge === name) ?? {challenge: name};
     const {slots: oldSlots, ...oldHeader} = old;
     const header = headers.get(name) ?? oldHeader;
@@ -118,7 +119,11 @@ function rebuild(base: any, delta: any) {
     }));
     return {...header, slots};
   });
-  return normalize({guidance: base.guidance, remaining_min: 'remaining_min' in delta ? delta.remaining_min : base.remaining_min, challenges, coverage: delta.coverage ?? base.coverage});
+}
+
+/** Rebuilds a Coordinator/Critic view from a visible base and an entry-level delta (same shape as the r22 rebuild), normalized for comparison. */
+function rebuild(base: any, delta: any) {
+  return normalize({guidance: base.guidance, remaining_min: 'remaining_min' in delta ? delta.remaining_min : base.remaining_min, challenges: applyViewDelta(base, delta), coverage: delta.coverage ?? base.coverage});
 }
 const normalize = (v: any) => ({guidance: v.guidance, remaining_min: v.remaining_min, coverage: v.coverage,
   challenges: [...v.challenges].sort((a: any, b: any) => a.challenge.localeCompare(b.challenge))
@@ -442,22 +447,7 @@ const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).dige
 const cp = (s: string) => Array.from(s).length;
 /** Rebuilds a Coordinator/Critic view from a visible base and an entry-level delta, normalized for comparison (slot lists ordered by id). */
 function rebuildView(base: any, delta: any) {
-  const removed = new Set<number>(delta.removed), headers = new Map<string, any>((delta.challenges ?? []).map((h: any) => [h.challenge, h]));
-  const gone = new Set<string>(delta.removed_challenges ?? []);
-  const names = [...base.challenges.map((c: any) => c.challenge), ...[...headers.keys()].filter(k => !base.challenges.some((c: any) => c.challenge === k))].filter(k => !gone.has(k));
-  const challenges = names.map(name => {
-    const old = base.challenges.find((c: any) => c.challenge === name) ?? {challenge: name};
-    const {slots: oldSlots, ...oldHeader} = old;
-    const header = headers.get(name) ?? oldHeader;
-    if (header.collapsed) return header;
-    const slots = Object.fromEntries(WORKBOOK_SLOTS.map(slot => {
-      const kept = (oldSlots?.[slot] ?? []).filter((e: any) => !removed.has(e.id));
-      for (const {challenge, slot: s, ...e} of delta.upserted) if (challenge === name && s === slot) { const i = kept.findIndex((k: any) => k.id === e.id); if (i >= 0) kept[i] = e; else kept.push(e); }
-      return [slot, kept];
-    }));
-    return {...header, slots};
-  });
-  return normalizeView({remaining_min: 'remaining_min' in delta ? delta.remaining_min : base.remaining_min, challenges, coverage: delta.coverage ?? base.coverage});
+  return normalizeView({remaining_min: 'remaining_min' in delta ? delta.remaining_min : base.remaining_min, challenges: applyViewDelta(base, delta), coverage: delta.coverage ?? base.coverage});
 }
 const normalizeView = (v: any) => ({remaining_min: v.remaining_min, coverage: v.coverage,
   challenges: v.challenges.map((c: any) => c.slots ? {...c, slots: Object.fromEntries(Object.entries(c.slots).map(([k, l]: [string, any]) => [k, [...l].sort((a, b) => a.id - b.id)]))} : c)});
@@ -812,30 +802,20 @@ describe('V14.1 state.async_jobs', () => {
 function quotaFixture({maxToolJobs = 3 as number | null, context = {} as Record<string, unknown>, ids = ['X', 'Y'] as readonly string[]} = {}) {
   const root = temp.tempDir('r34-');
   const skillRoot = join(root, 'skills');
-  for (const [skill, refs] of [['skill-a', [['a-only', ''], ['shared', 'Note A.']]], ['skill-b', [['shared', 'Note B.']]]] as const) {
-    mkdirSync(join(skillRoot, skill, 'references'), {recursive: true});
-    writeFileSync(join(skillRoot, skill, 'SKILL.md'), `---\nname: ${skill}\ndescription: Synthetic method skill. Second sentence.\n---\nbody\n`);
-    for (const [ref, note] of refs) writeFileSync(join(skillRoot, skill, 'references', `${ref}.md`), note ? `---\ndescription: ${note}\n---\n# ${ref}\n` : `# ${ref}\nplain body\n`);
-  }
-  const materials = join(root, 'workspace/materials'); mkdirSync(materials, {recursive: true});
-  const store = new ExperienceStore(join(root, 'experience.sqlite')); temp.register(() => store.close());
-  const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
-  const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot, context: context as never,
+  writeMethodSkillPair(skillRoot);
+  const materials = materialsIn(root, 'workspace/materials');
+  const store = storeIn(temp, root);
+  const service = createStubService(root, {experienceStore: store, skillRoot, context: context as never,
     expiresAt: Date.now() + 30 * 60000, budget: {maxModelCalls: 50, maxObservableTokens: 10000, ...(maxToolJobs === null ? {} : {maxToolJobs})},
-    challenges: ids.map(id => ({id, title: null, target: null, reachability: null, materials: [], materialsDir: materials}))});
+    challenges: sharedChallenges(materials, ids)});
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  for (const id of ids) {
-    const recon = `recon-${id}`;
-    service.bindings.set(recon, {sessionID: recon, role: 'recon', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: id});
-    (service as any).executions.set(`ex-${recon}`, {ref: `ex-${recon}`, childID: recon, role: 'recon', state: 'running', run: 'A', parent: 'root', challengeId: id, delivered: true, source: {status: 'conflict'}});
-  }
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
+  for (const id of ids) bindWorking(service, `recon-${id}`, 'recon', id);
+  const {call, next} = createToolCaller(service);
   const note = (challenge: string) => call(`recon-${challenge}`, 'recon.note', {slot: 'facts', text: `synthetic fact on ${challenge}`});
   const job = (challenge = 'X') => call(`recon-${challenge}`, 'job.run', {argv: [process.execPath, '-e', ''], timeout_ms: 5000});
   const budget = async (challenge = 'X') => {
-    const text = (await service.handle(`recon-${challenge}`, 'context.prepare', {messageID: `p${++n}`, placement: 'chat.message'}) as any).text as string;
+    const text = (await service.handle(`recon-${challenge}`, 'context.prepare', {messageID: `p${next()}`, placement: 'chat.message'}) as any).text as string;
     expect(text.startsWith(HEADER)).toBe(true);
     return JSON.parse(text.slice(HEADER.length)).state.budget;
   };
@@ -900,10 +880,7 @@ describe('r34 P1: job.run quota visibility', () => {
     const base = {remainingMs: 760000, turnMs: 785000, dispatches: {'domain-solver': 4}, packaged: false};
     const line = 'decision facts: remaining=12m40s, turn=13m05s, dispatches=domain-solver×4, packaged=no';
     for (const [decisionFacts, expected] of [[{...base, remainingJobs: 7}, `${line}, jobs_left=7`], [{...base, remainingJobs: 0}, `${line}, jobs_left=0`], [base, line]] as const) {
-      const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-        const body = JSON.parse(String(init?.body));
-        return new Response(JSON.stringify({result: body.operation === 'chat.message' ? {completionDisplays: [{ref: 'ref', ...fact, decisionFacts}]} : {syncDisplay: {callID: 'call', ...fact, decisionFacts}}}), {status: 200});
-      });
+      const mocked = mockDecisionFacts(fact, decisionFacts);
       try {
         const h = createPluginHarness();
         // The prompt hook appends each fact block after a blank line; the last block is this fact.
@@ -1218,7 +1195,7 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
     expect(JSON.stringify(kx)).not.toContain(`SYNTH-CANDIDATE-${SECRET}`);
     expect(kx.slots.candidate.find((e: any) => e.id === C.id)).not.toHaveProperty('text');
     // A bare Verifier binding receives no workbook projection.
-    f.service.bindings.set('verifier', { sessionID: 'verifier', role: 'verifier', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'X' });
+    bindSession(f.service, 'verifier', 'verifier', 'X');
     const verifier = await f.service.handle('verifier', 'context.prepare', { placement: 'compacting' }) as any;
     expect(JSON.stringify(verifier ?? {})).not.toContain('workbook');
     expect(JSON.stringify(verifier ?? {})).not.toContain(String(R.id));

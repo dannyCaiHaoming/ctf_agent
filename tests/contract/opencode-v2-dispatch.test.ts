@@ -56,6 +56,17 @@ async function assignAndDispatch(f: ReturnType<typeof dispatchFixture>, options:
   return { approval, ref, callID, tool };
 }
 
+/** Binds the dispatched child from the running native task part and scripts its finished report turn. */
+async function startResumableChild(f: ReturnType<typeof dispatchFixture>, d: Awaited<ReturnType<typeof assignAndDispatch>>) {
+  f.identities.child = { parentID: 'root', agent: 'domain-solver', title: d.approval.taskDescription };
+  f.parentMessages.root = [{ info: { id: 'm', sessionID: 'root', role: 'user' }, parts: [{ type: 'tool', tool: 'subagent', callID: d.callID, state: { status: 'running', input: { description: d.approval.taskDescription } } }] }];
+  await f.c.handle('child', 'chat.message', { agent: 'domain-solver', messageID: 'u-child' });
+  f.parentMessages.child = [
+    { info: { id: 'u-child', sessionID: 'child', role: 'user' }, parts: [] },
+    { info: { id: 'a-child', sessionID: 'child', role: 'assistant', parentID: 'u-child', finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'report' }] }
+  ];
+}
+
 describe('V15 group 11: dispatch binding, correlation and completion replay', () => {
   it('normalizes v2/v1 native dispatch arguments and refuses synonym conflicts', () => {
     expect(normalizeNativeToolArgs('subagent', { agent: 'domain-solver', sessionID: 's', description: 'd', prompt: 'p' })).toEqual({
@@ -164,13 +175,7 @@ describe('V15 group 11: dispatch binding, correlation and completion replay', ()
     // Resumed running failure.
     const f = dispatchFixture();
     const d = await assignAndDispatch(f, { callID: 'disp1' });
-    f.identities.child = { parentID: 'root', agent: 'domain-solver', title: d.approval.taskDescription };
-    f.parentMessages.root = [{ info: { id: 'm', sessionID: 'root', role: 'user' }, parts: [{ type: 'tool', tool: 'subagent', callID: d.callID, state: { status: 'running', input: { description: d.approval.taskDescription } } }] }];
-    await f.c.handle('child', 'chat.message', { agent: 'domain-solver', messageID: 'u-child' });
-    f.parentMessages.child = [
-      { info: { id: 'u-child', sessionID: 'child', role: 'user' }, parts: [] },
-      { info: { id: 'a-child', sessionID: 'child', role: 'assistant', parentID: 'u-child', finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'report' }] }
-    ];
+    await startResumableChild(f, d);
     const notice = backgroundResult({ sessionID: 'child', state: 'completed', description: `[ctf:${d.ref}]`, body: 'report' });
     await f.c.handle('root', 'chat.message', { agent: 'coordinator', messageID: 'n1', parts: [{ type: 'text', synthetic: true, text: notice }] });
     const resumed = await f.c.handle('root', 'tool.before', { tool: 'subagent', callID: 'resume1', args: { agent: 'domain-solver', sessionID: 'child', description: 'again', prompt: 'again' } }) as any;
@@ -187,13 +192,7 @@ describe('V15 group 11: dispatch binding, correlation and completion replay', ()
     for (const format of ['v2', 'v1'] as const) {
       const f = dispatchFixture();
       const d = await assignAndDispatch(f);
-      f.identities.child = { parentID: 'root', agent: 'domain-solver', title: d.approval.taskDescription };
-      f.parentMessages.root = [{ info: { id: 'm', sessionID: 'root', role: 'user' }, parts: [{ type: 'tool', tool: 'subagent', callID: d.callID, state: { status: 'running', input: { description: d.approval.taskDescription } } }] }];
-      await f.c.handle('child', 'chat.message', { agent: 'domain-solver', messageID: 'u-child' });
-      f.parentMessages.child = [
-        { info: { id: 'u-child', sessionID: 'child', role: 'user' }, parts: [] },
-        { info: { id: 'a-child', sessionID: 'child', role: 'assistant', parentID: 'u-child', finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'report' }] }
-      ];
+      await startResumableChild(f, d);
       const text = format === 'v2' ? backgroundResult({ sessionID: 'child', state: 'completed', description: `[ctf:${d.ref}]`, body: 'report' }) : v1(d.ref);
       expect(parseCompletionNotice(text)?.ref).toBe(d.ref);
       const body = { agent: 'coordinator', messageID: 'n1', parts: [{ type: 'text', synthetic: true, text }] };

@@ -395,3 +395,16 @@ export function idleLaunchClient() {
 /** POSTs one control RPC call with the host bearer token and returns the raw response. */
 export const postControl = (opts: { controlUrl: string; controlToken: string }, body: Record<string, unknown>) =>
   fetch(opts.controlUrl, { method: 'POST', headers: { authorization: `Bearer ${opts.controlToken}` }, body: JSON.stringify(body) });
+
+/** MVP-1 control fixture: challenge X with the target, Y without; foreground dispatches resolved from the root transcript. */
+export function createMvp1Control(temp: TempCleanup, target: string) {
+  const { service, dispatchSync, exec } = createControlFixture(temp, {
+    runId: 'run-mvp1', store: { redactions: [] }, dispatchTranscript: true, expiresInMs: 120_000,
+    budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 10, allowHttpBatch: true },
+    challenges: [{ id: 'X', target }, { id: 'Y' }]
+  });
+  let message = 0;
+  const callTool = (sessionID: string, tool: string, args: Record<string, unknown>, callID?: string) =>
+    exec(sessionID, tool, args, { ...(callID ? { callID } : {}), messageID: `m-${++message}` });
+  return { service, dispatch: dispatchSync, callTool };
+}

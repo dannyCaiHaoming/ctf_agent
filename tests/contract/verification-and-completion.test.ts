@@ -17,6 +17,7 @@ import {loadReleaseProfile} from '../../apps/cli/src/composition/releaseProfile.
 import {createCandidatePackageFixture,createSolverDeliveryFixture,writeGateEvidence,DELIVERY_SECRET as SECRET} from './helpers/candidate-package-fixture.js';
 import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { bindSession } from './helpers/bound-service.js';
 
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
 
@@ -568,7 +569,7 @@ describe('V4 verifier auto-prepare and verification_target',()=>{
   expect(t.candidate).toMatchObject({encoding:'binary',preview:null,size:3});
  });
  it('returns no projection for a verifier without a version-bound running execution',async()=>{
-  const f=await createSolverDeliveryFixture(temp);f.s.bindings.set('bare',{sessionID:'bare',role:'verifier',parentID:'root',via:'dispatch',scope:'run',expiresAt:Date.now()+60000,state:'active',boundAt:Date.now(),challengeId:'X'});
+  const f=await createSolverDeliveryFixture(temp);bindSession(f.s,'bare','verifier','X');
   expect(await f.prepare('bare',{placement:'chat.message',messageID:'b1'})).toEqual({});
  });
 });

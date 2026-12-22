@@ -1,13 +1,10 @@
 import {describe,expect,it,vi} from 'vitest';
-import {mkdirSync, writeFileSync} from 'node:fs';
-import {mkdir} from 'node:fs/promises';
-import {join} from 'node:path';
-import type {CompletionJudge} from '../../apps/launcher/src/completion-tools.js';
-import {ControlService, type RunBudget} from '../../apps/launcher/src/control-service.js';
-import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
+import {type RunBudget} from '../../apps/launcher/src/control-service.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createBoundHostFixture, type BoundHostOptions } from './helpers/native-dispatch-fixture.js';
 import { withoutStopNotice } from './helpers/stop-notice.js';
+import { createAssignHintFixture } from './helpers/skill-fixtures.js';
+import { createJudgedFixture } from './helpers/judged-completion-fixture.js';
 
 // Coordinator stop_and_report reminders (V17-P2, split from review-closure-and-warnings to stay under 1,200 lines): the r21 §3 and
 // r28 reminders for open hypotheses, open questions and post-Critic progress, the V12-3 time left for a Critic re-review, and the
@@ -17,34 +14,7 @@ const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
 
 // ---------------------------------------------------------------- r21 §3 / r28 stop_and_report reminders
 
-function serviceFixture(context: Record<string, unknown> = {}) {
-  const root = temp.tempDir('r21-');
-  const skillRoot = join(root, 'skills');
-  mkdirSync(join(skillRoot, 'synth-method', 'references'), {recursive: true});
-  writeFileSync(join(skillRoot, 'synth-method', 'SKILL.md'), '---\nname: synth-method\ndescription: Synthetic method skill. Second sentence.\n---\nbody\n');
-  writeFileSync(join(skillRoot, 'synth-method', 'references', 'a-noted.md'), '---\ndescription: Synthetic usage note.\n---\n# A\n');
-  writeFileSync(join(skillRoot, 'synth-method', 'references', 'b-plain.md'), '# B\nplain body\n');
-  const materials = join(root, 'workspace/X/materials'); mkdirSync(materials, {recursive: true});
-  const store = new ExperienceStore(join(root, 'experience.sqlite')); temp.register(() => store.close());
-  const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
-  const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot, context: context as never,
-    expiresAt: Date.now() + 30 * 60000, budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3},
-    challenges: [{id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: materials}, {id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: materials}]});
-  temp.register(() => service.stopAll('test'));
-  service.bindRoot('root');
-  for (const [id, role, challenge] of [['recon-x', 'recon', 'X'], ['solver-x', 'domain-solver', 'X'], ['recon-y', 'recon', 'Y'], ['solver-y', 'domain-solver', 'Y']] as const) {
-    service.bindings.set(id, {sessionID: id, role, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: challenge});
-    // Solver sessions carry no running execution, so a new domain-solver assign is not refused by the one-solver slot.
-    if (role !== 'domain-solver') (service as any).executions.set(`ex-${id}`, {ref: `ex-${id}`, childID: id, role, state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: {status: 'conflict'}});
-  }
-  service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
-  const note = (session: string, args: Record<string, unknown>) => call(session, 'recon.note', args);
-  // Each assign starts from a cleared declaration, like a Coordinator re-declaring before another dispatch.
-  const assign = async (role: string, challenge: string) => { await call('root', 'challenge.unassign', {role}); return call('root', 'challenge.assign', {role, challenge}); };
-  return {service, store, call, note, assign};
-}
+const serviceFixture = (context: Record<string, unknown> = {}) => createAssignHintFixture(temp, context);
 const OPEN_QUESTION = {slot: 'questions', text: 'synthetic question that would settle the assumption'};
 
 describe('r21 §3: stop_and_report reminders for open hypotheses and post-Critic workbook progress', () => {
@@ -231,72 +201,7 @@ describe('V12-3 stop warning states the time left for a Critic re-review', () =>
 
 // ---------------------------------------------------------------- stage-1 solved-challenge silencing
 
-async function solvedFixture(oracleText: string, extraChallenge = false) {
-  const dir = temp.tempDir('stage1-opt-');
-  const mat1 = join(dir, 'c1/materials');
-  const mat2 = join(dir, 'c2/materials');
-  await mkdir(mat1, { recursive: true });
-  if (extraChallenge) await mkdir(mat2, { recursive: true });
-  const store = new ExperienceStore(join(dir, 'experience.sqlite'));
-  temp.register(async () => store.close());
-  const oracle = Buffer.from(oracleText, 'utf8');
-  const judge: CompletionJudge = {
-    id: 'synthetic-exact',
-    scope: 'synthetic/c1',
-    timeoutMs: 5000,
-    limits: { attempts: { kind: 'unlimited' } },
-    submit: async ({ intent, challenge, bytes }) => {
-      const ok = bytes.equals(oracle);
-      return { intent, challenge, status: ok ? 'accepted' : 'rejected', completed: ok, ...(ok ? {} : { rejection: 'wrong_answer' }) };
-    },
-  };
-  const identities: Record<string, { parentID: string; agent: string }> = {
-    solver: { parentID: 'root', agent: 'domain-solver' },
-    eng: { parentID: 'root', agent: 'engineer' },
-  };
-  const challenges = [
-    { id: 'c1', title: 'C1', target: null, materialsDir: mat1, materials: [], reachability: null },
-    ...(extraChallenge ? [{ id: 'c2', title: 'C2', target: null, materialsDir: mat2, materials: [], reachability: null }] : []),
-  ];
-  const service = new ControlService({
-    client: {
-      session: {
-        get: async ({ sessionID }: { sessionID: string }) => ({ data: identities[sessionID] }),
-        messages: async () => ({
-          data: [{
-            info: { id: 'u-root', role: 'user' },
-            parts: [
-              { type: 'tool', tool: 'task', callID: 'd-solver', state: { metadata: { sessionId: 'solver' } } },
-              { type: 'tool', tool: 'task', callID: 'd-eng', state: { metadata: { sessionId: 'eng' } } },
-              { type: 'tool', tool: 'task', callID: 'd-eng-wrap', state: { metadata: { sessionId: 'eng' } } },
-            ],
-          }],
-        }),
-        children: async () => ({ data: [] }),
-        abort: async () => ({ data: true }),
-      },
-    } as never,
-    runId: 'run-stage1',
-    budget: { maxModelCalls: 40, maxObservableTokens: 500000 },
-    expiresAt: Date.now() + 600000,
-    workdir: join(dir, 'opencode'),
-    skillRoot: dir,
-    experienceStore: store,
-    challenges,
-    completionJudges: { c1: judge },
-  });
-  service.bindRoot('root');
-  temp.register(() => service.stopAll('cleanup'));
-
-  await service.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'c1' } });
-  await service.handle('root', 'tool.before', { tool: 'task', callID: 'd-solver', args: { subagent_type: 'domain-solver', background: true } });
-  await service.handle('solver', 'chat.message', { agent: 'domain-solver', messageID: 'u-solver' });
-
-  const exec = (sid: string, tool: string, args: Record<string, unknown>, callID = `${tool}-${Math.random()}`) =>
-    service.handle(sid, 'tool.execute', { tool, callID, args }) as Promise<Record<string, unknown>>;
-
-  return { service, exec };
-}
+const solvedFixture = (oracleText: string, extraChallenge = false) => createJudgedFixture(temp, oracleText, extraChallenge);
 
 describe('stage-1 optimizations: solved stop_and_report silencing and wrong_answer boundary facts', () => {
   it('suppresses stop_and_report reminders for host-confirmed solved challenges while keeping unsolved challenges warned', async () => {

@@ -11,10 +11,11 @@ import {
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
 import { digest } from '../../apps/launcher/src/investigation-context.js';
-import { agentPermission, createPluginHarness, readProductConfig } from './helpers/v2-plugin-test-harness.js';
+import { agentPermission, createPluginHarness, readProductConfig, mockDecisionFacts } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
 import { messageOf, jsonBytes } from './helpers/control-service-harness.js';
+import { bindWorking, createStubService, createToolCaller, dispatchTranscript, storeIn } from './helpers/bound-service.js';
 
 // Recovery Critic review and reads (V17-P2): V8-2 critic_history, bytesForRun, Critic artifact.read and sanitize; V9-2 zero-note
 // Critic and V9-3 unpublished-resource hint; V14-2C opt-in settled-output reads. The zero-note reminder at challenge.assign, the r35
@@ -28,11 +29,9 @@ const loneSurrogate = (s: string) => /[\uD800-\uDFFF]/.test(s.replace(/[\uD800-\
 
 function historyFixture({ workbook = true, store = true, loaded = ['X', 'Y'], redactions = [] as string[] } = {}) {
   const root = temp.tempDir('v8-p2-');
-  const experienceStore = store ? new ExperienceStore(join(root, 'experience.sqlite')) : undefined;
-  if (experienceStore) temp.register(() => experienceStore.close());
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = new ControlService({
-    client: client as never, runId: 'A', ...(experienceStore ? { experienceStore } : {}), workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), redactions,
+  const experienceStore = store ? storeIn(temp, root) : undefined;
+  const service = createStubService(root, {
+    ...(experienceStore ? { experienceStore } : {}), redactions,
     context: { workbook }, expiresAt: Date.now() + 30 * 60_000 + 30_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000 },
     challenges: loaded.map(id => {
       const materialsDir = join(root, id, 'materials');
@@ -42,20 +41,15 @@ function historyFixture({ workbook = true, store = true, loaded = ['X', 'Y'], re
   });
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  const bind = (sessionID: string, role: any, challengeId?: string) => {
-    service.bindings.set(sessionID, { sessionID, role, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 20 * 60_000, state: 'active', boundAt: Date.now(), ...(challengeId ? { challengeId } : {}) });
-    if (challengeId) (service as any).executions.set(`ex-${sessionID}`, { ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', run: 'A', parent: 'root', challengeId, delivered: true, source: { status: 'conflict' } });
-  };
+  const bind = (sessionID: string, role: string, challengeId?: string) => bindWorking(service, sessionID, role, challengeId, Date.now() + 20 * 60_000);
   bind('critic', 'recovery-critic');
   for (const id of loaded) bind(`solver-${id}`, 'domain-solver', id);
-  let n = 0;
-  const call = (session: string, name: string, args: Record<string, unknown> = {}) =>
-    service.handle(session, 'tool.execute', { tool: name, callID: `c${++n}`, messageID: `m${n}`, args }) as Promise<any>;
+  const { call, next } = createToolCaller(service);
   const fact = (challenge = 'X', text = 'seed fact') => call(`solver-${challenge}`, 'recon.note', { slot: 'facts', text });
   const criticNote = (extra: Record<string, unknown> = {}) => call('critic', 'progress.note', { stage: 'recovery', route: 'redirect', summary: 'critic checked', ...extra });
   const prepare = async (session: string, visible?: string, placement?: string) => {
     const res = await service.handle(session, 'context.prepare', placement === 'compacting' ? { placement, ...(visible ? { visibleVersion: visible } : {}) }
-      : visible ? { placement: 'tool.execute.after', callID: `p${++n}`, visibleVersion: visible } : { placement: 'chat.message', messageID: `p${++n}` }) as any;
+      : visible ? { placement: 'tool.execute.after', callID: `p${next()}`, visibleVersion: visible } : { placement: 'chat.message', messageID: `p${next()}` }) as any;
     return { res, body: res.text === undefined ? undefined : JSON.parse((res.text as string).slice(HEADER.length)) };
   };
   const publishedDir = join(root, 'published-store');
@@ -419,15 +413,13 @@ describe('V8-2 sanitizeCriticArtifactText', () => {
 
 function criticFixture({ workbook = true, store = true, ids = ['X', 'Y'] as readonly string[], target = null as string | null, budget = {} as Record<string, unknown> } = {}) {
   const root = temp.tempDir('v9-');
-  const experienceStore = store ? new ExperienceStore(join(root, 'experience.sqlite')) : undefined;
-  if (experienceStore) temp.register(() => experienceStore.close());
+  const experienceStore = store ? storeIn(temp, root) : undefined;
   const agents = new Map<string, string>();
   let service!: ControlService;
   const client = { session: {
     get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: agents.get(sessionID) } }),
     // Native task parts of the root: each registered dispatch `dispatch-<sid>` names its child session.
-    messages: async ({ sessionID }: any) => ({ data: sessionID !== 'root' ? [] : [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: service.audit.filter(r => r.op === 'dispatch.register')
-      .map(r => { const callID = (r.detail as { callID: string }).callID; return { type: 'tool', tool: 'task', callID, state: { metadata: { sessionId: callID.slice('dispatch-'.length) } } }; }) }] }),
+    messages: dispatchTranscript(() => service),
     children: async () => ({ data: [] }),
     abort: async () => ({ data: true })
   } };
@@ -442,14 +434,8 @@ function criticFixture({ workbook = true, store = true, ids = ['X', 'Y'] as read
   } as never);
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  for (const id of ids) {
-    const sessionID = `solver-${id}`;
-    service.bindings.set(sessionID, { sessionID, role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 20 * 60_000, state: 'active', boundAt: Date.now(), challengeId: id });
-    (service as any).executions.set(`ex-${sessionID}`, { ref: `ex-${sessionID}`, childID: sessionID, role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: id, delivered: true, source: { status: 'conflict' } });
-  }
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown> = {}) =>
-    service.handle(session, 'tool.execute', { tool, callID: `c${++n}`, messageID: `m${n}`, args }) as Promise<any>;
+  for (const id of ids) bindWorking(service, `solver-${id}`, 'domain-solver', id, Date.now() + 20 * 60_000);
+  const { call } = createToolCaller(service);
   const closure = (challenge: string, trigger: 'turn_model_calls' | 'turn_wall_clock' | 'stagnation' | 'time_reserve' = 'turn_wall_clock') =>
     (service as any).record(`solver-${challenge}`, 'solver.closure', true, undefined, { challengeId: challenge, execution: `ex-solver-${challenge}`, trigger });
   /** Dispatches a Recovery Critic through the native admission path (no challenge binding). */
@@ -561,10 +547,7 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
       [{ ...base, criticNotesWritten: '0' }, line],
       [base, line]
     ] as const) {
-      const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-        const body = JSON.parse(String(init?.body));
-        return new Response(JSON.stringify({ result: body.operation === 'chat.message' ? { completionDisplays: [{ ref: 'ref', ...fact, decisionFacts }] } : { syncDisplay: { callID: 'call', ...fact, decisionFacts } } }), { status: 200 });
-      });
+      const mocked = mockDecisionFacts(fact, decisionFacts);
       try {
         const h = createPluginHarness();
         // The prompt hook appends each fact block after a blank line; the last block is this fact.

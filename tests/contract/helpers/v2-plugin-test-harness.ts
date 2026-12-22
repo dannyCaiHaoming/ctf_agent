@@ -292,3 +292,9 @@ export function hostPluginOptions(config: unknown): CTFPluginOptions {
   if (!entry) throw new Error('host plugin entry missing from config.plugins');
   return (entry as { options: CTFPluginOptions }).options;
 }
+
+/** Stubs the plugin's control endpoint so a hand-back fact carries `decisionFacts`, on the notice path and on the sync path. */
+export const mockDecisionFacts = (fact: Record<string, unknown>, decisionFacts: unknown) => vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+  const body = JSON.parse(String(init?.body));
+  return new Response(JSON.stringify({ result: body.operation === 'chat.message' ? { completionDisplays: [{ ref: 'ref', ...fact, decisionFacts }] } : { syncDisplay: { callID: 'call', ...fact, decisionFacts } } }), { status: 200 });
+});

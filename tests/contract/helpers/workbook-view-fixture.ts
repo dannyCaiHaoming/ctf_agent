@@ -1,8 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { ControlService } from '../../../apps/launcher/src/control-service.js';
-import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import { coordinatorView } from '../../../apps/launcher/src/workbook.js';
+import { bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './bound-service.js';
 import type { TempCleanup } from './temp-cleanup.js';
 
 /**
@@ -14,23 +11,15 @@ const VIEW_ROLES: Record<string, [string, string]> = {recon: ['recon', 'X'], 'so
 const HOST = {submission: null, packages: [], completions: [], executions: {}};
 
 export function createWorkbookViewFixture(temp: TempCleanup) {
-  const root = temp.tempDir('r22-'), materials = join(root, 'workspace/X/materials');
-  mkdirSync(materials, {recursive: true});
-  const store = new ExperienceStore(join(root, 'experience.sqlite'));
-  temp.register(() => store.close());
-  const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
-  const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000 + 30000,
-    budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3},
-    challenges: [{id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: materials}, {id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: materials}]});
+  const root = temp.tempDir('r22-'), materials = materialsIn(root);
+  const store = storeIn(temp, root);
+  const service = createStubService(root, {experienceStore: store, expiresAt: Date.now() + 30 * 60000 + 30000,
+    budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3}, challenges: sharedChallenges(materials)});
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  for (const [id, [role, challenge]] of Object.entries(VIEW_ROLES)) {
-    service.bindings.set(id, {sessionID: id, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: challenge});
-    (service as any).executions.set(`ex-${id}`, {ref: `ex-${id}`, childID: id, role, state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: {status: 'conflict'}});
-  }
-  service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now()});
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
+  for (const [id, [role, challenge]] of Object.entries(VIEW_ROLES)) bindWorking(service, id, role, challenge);
+  bindWorking(service, 'critic', 'recovery-critic');
+  const {call} = createToolCaller(service);
   const note = (session: string, args: Record<string, unknown>) => call(session, 'recon.note', args);
   const publishFile = async (session: string, name: string) => {
     await call(session, 'workspace.write', {path: `work/${name}.txt`, content: `synthetic observation ${name}`});

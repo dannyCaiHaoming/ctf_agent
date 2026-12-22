@@ -7,6 +7,7 @@ import { ControlService } from '../../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import { collectLayer } from '../../../apps/launcher/src/launch.js';
 import { loadInstalledSkills, type InstalledSkill } from '../../../apps/launcher/src/method-index.js';
+import { bindSession, bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn, stubClient } from './bound-service.js';
 import type { TempCleanup } from './temp-cleanup.js';
 
 /**
@@ -108,30 +109,6 @@ export function lastPresentedDetail(service: ControlService, session: string): a
 
 // ---- ControlService fixtures ----
 
-const stubClient = () => ({
-  session: {
-    get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }),
-    messages: async () => ({ data: [] }),
-    children: async () => ({ data: [] }),
-    abort: async () => ({ data: true })
-  }
-});
-
-/** Binds a dispatched session; a challenge-bound session also gets a running execution of run A. */
-function bindSession(service: ControlService, sessionID: string, role: string, challengeId?: string): void {
-  service.bindings.set(sessionID, {
-    sessionID, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run',
-    expiresAt: Date.now() + 60_000, state: 'active', boundAt: Date.now(),
-    ...(challengeId ? { challengeId } : {})
-  });
-  if (challengeId) {
-    (service as any).executions.set(`ex-${sessionID}`, {
-      ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', run: 'A',
-      parent: 'root', challengeId, delivered: true, source: { status: 'conflict' }
-    });
-  }
-}
-
 /**
  * Method-index fixture (two challenges, 60 s run, skills under `opencode/config/opencode/skills`, created lazily by the
  * test): Recon, Solver, Engineer, Verifier, Critic, Intake, Strategy and Reference sessions, plus one seed fact on X.
@@ -165,7 +142,7 @@ export function createMethodIndexFixture(cleanup: TempCleanup, opts?: { context?
   });
 
   service.bindRoot('root');
-  const bindRole = (sessionID: string, role: any, challengeId?: string) => bindSession(service, sessionID, role, challengeId);
+  const bindRole = (sessionID: string, role: any, challengeId?: string) => bindWorking(service, sessionID, role, challengeId);
   bindRole('recon-1', 'recon', 'X');
   bindRole('recon-2', 'recon', 'X');
   bindRole('recon-y', 'recon', 'Y');
@@ -196,16 +173,15 @@ export function createSolverRefsFixture(cleanup: TempCleanup) {
   const skillRoot = join(root, 'opencode', 'config', 'opencode', 'skills');
   mkdirSync(skillRoot, { recursive: true });
   const materials = (id: string) => { const d = join(root, 'workspace', id, 'materials'); mkdirSync(d, { recursive: true }); return d; };
-  const store = new ExperienceStore(join(root, 'experience.sqlite'));
-  cleanup.register(() => store.close());
-  const service = new ControlService({
-    client: stubClient() as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot,
+  const store = storeIn(cleanup, root);
+  const service = createStubService(root, {
+    experienceStore: store, skillRoot,
     expiresAt: Date.now() + 30 * 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 3 },
     challenges: ['X', 'Y'].map(id => ({ id, title: null, target: null, reachability: null, materials: [], materialsDir: materials(id) }))
   });
   cleanup.register(() => service.stopAll('test'));
   service.bindRoot('root');
-  const bind = (sessionID: string, role: string, challengeId?: string) => bindSession(service, sessionID, role, challengeId);
+  const bind = (sessionID: string, role: string, challengeId?: string) => bindWorking(service, sessionID, role, challengeId);
   bind('recon-1', 'recon', 'X');
   bind('solver-1', 'domain-solver', 'X');
   bind('solver-2', 'domain-solver', 'X');
@@ -214,8 +190,43 @@ export function createSolverRefsFixture(cleanup: TempCleanup) {
   bind('ref-x1', 'reference', 'X');
   bind('critic', 'recovery-critic');
   store.note({ run: 'A', challenge: 'X', session: 'recon-1', role: 'recon', call: 'seed', message: 'm0' }, { slot: 'facts', text: 'seed fact' }, () => true);
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown>) =>
-    service.handle(session, 'tool.execute', { tool, callID: `c${++n}`, messageID: `m${n}`, args }) as Promise<any>;
+  const { call } = createToolCaller(service);
   return { root, skillRoot, store, service, bind, call };
+}
+
+// ---- Fixtures shared by the reminder and reference-delivery files ----
+
+const SYNTH_METHOD: SyntheticSkillOptions = { description: 'Synthetic method skill. Second sentence.' };
+
+/** `skill-a` (an un-noted and a noted reference) and `skill-b` (the same base name with another note). */
+export function writeMethodSkillPair(skillRoot: string): void {
+  writeSkill(skillRoot, 'skill-a', { 'a-only.md': notedReference('a-only', ''), 'shared.md': notedReference('shared', 'Note A.') }, SYNTH_METHOD);
+  writeSkill(skillRoot, 'skill-b', { 'shared.md': notedReference('shared', 'Note B.') }, SYNTH_METHOD);
+}
+
+/**
+ * r21 fixture (challenges X and Y, 30 min run, one synthetic skill): Recon and Domain Solver sessions on each and a Critic;
+ * `context` is always forwarded. `assign` clears the role's declaration first.
+ */
+export function createAssignHintFixture(cleanup: TempCleanup, context: Record<string, unknown> = {}) {
+  const root = cleanup.tempDir('r21-');
+  const skillRoot = join(root, 'skills');
+  writeSkill(skillRoot, 'synth-method', { 'a-noted.md': '---\ndescription: Synthetic usage note.\n---\n# A\n', 'b-plain.md': '# B\nplain body\n' }, SYNTH_METHOD);
+  const materials = materialsIn(root);
+  const store = storeIn(cleanup, root);
+  const service = createStubService(root, { experienceStore: store, skillRoot, context: context as never,
+    expiresAt: Date.now() + 30 * 60000, budget: { maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3 }, challenges: sharedChallenges(materials) });
+  cleanup.register(() => service.stopAll('test'));
+  service.bindRoot('root');
+  for (const [id, role, challenge] of [['recon-x', 'recon', 'X'], ['solver-x', 'domain-solver', 'X'], ['recon-y', 'recon', 'Y'], ['solver-y', 'domain-solver', 'Y']] as const) {
+    // Solver sessions carry no running execution, so a new domain-solver assign is not refused by the one-solver slot.
+    if (role === 'domain-solver') bindSession(service, id, role, challenge);
+    else bindWorking(service, id, role, challenge);
+  }
+  bindWorking(service, 'critic', 'recovery-critic');
+  const { call } = createToolCaller(service);
+  const note = (session: string, args: Record<string, unknown>) => call(session, 'recon.note', args);
+  // Each assign starts from a cleared declaration, like a Coordinator re-declaring before another dispatch.
+  const assign = async (role: string, challenge: string) => { await call('root', 'challenge.unassign', { role }); return call('root', 'challenge.assign', { role, challenge }); };
+  return { service, store, call, note, assign };
 }

@@ -8,6 +8,7 @@ import {ControlService, type RunBudget} from '../../apps/launcher/src/control-se
 import {ProgressLedger, progressDigest} from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture, holdingTarget } from './helpers/native-dispatch-fixture.js';
+import { bindSession, createStubService, createToolCaller, dispatchTranscript } from './helpers/bound-service.js';
 
 // Solver closure and stagnation (V17-P2): role-review batch 2 (C4 outcome fingerprint, M5 optional closure, r27 no-candidate
 // reserve, V6-1 turn wall clock, V7-T1 parity) and the V14-1B registration-order stagnation contract.
@@ -28,21 +29,19 @@ function fixture(budget: Partial<RunBudget> = {}, target?: string) {
   const dirs = {X: join(root, 'workspace/X/materials'), Y: join(root, 'workspace/Y/materials')};
   for (const dir of Object.values(dirs)) mkdirSync(dir, {recursive: true});
   const store = new ExperienceStore(join(root, 'experience.sqlite'), []);
-  const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root'}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
   const targetFact = target ? {protocol: 'http' as const, url: target, host: '127.0.0.1', port: Number(new URL(target).port)} : null;
-  const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000,
+  const service = createStubService(root, {experienceStore: store, expiresAt: Date.now() + 30 * 60000,
     budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 40, ...budget}, redactions: [SECRET],
     challenges: [{id: 'X', title: null, target: targetFact, reachability: null, materials: [], materialsDir: dirs.X}, {id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: dirs.Y}]});
   service.bindRoot('root');
   temp.register(() => service.stopAll('cleanup'));
   const solver = (id: string, challenge: string, ref = `ex-${id}`) => {
-    service.bindings.set(id, {sessionID: id, role: 'domain-solver', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 30 * 60000, state: 'active', boundAt: Date.now(), challengeId: challenge});
+    bindSession(service, id, 'domain-solver', challenge, Date.now() + 30 * 60000);
     (service as any).executions.set(ref, {ref, childID: id, role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: {status: 'conflict'}});
   };
   solver('sx', 'X'); solver('sy', 'Y');
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool, callID: `c${++n}`, messageID: `m${n}`, args}) as Promise<any>;
-  const before = (session: string, tool: string) => service.handle(session, 'tool.before', {tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b${++n}`, args: {}}) as Promise<any>;
+  const {call, next} = createToolCaller(service);
+  const before = (session: string, tool: string) => service.handle(session, 'tool.before', {tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b${next()}`, args: {}}) as Promise<any>;
   const script = async (session: string, name: string, output: string) => call(session, 'workspace.write', {path: `work/${name}`, content: `process.stdout.write(${JSON.stringify(output)})`});
   const run = (session: string, name: string) => call(session, 'job.run', {argv: [process.execPath, name]});
   const state = async (session: string) => {
@@ -305,7 +304,7 @@ describe('M5: optional domain-solver closure', () => {
 
   it('tracks closuresSinceReview across exploration closures, ignores time_reserve, resets on scoped/legacy Critic notes and proposed candidates, and renders closure-only rows cleanly', async () => {
     const f = fixture({solverClosureAfterModelCalls: 1, solverClosureReserveMs: 60000});
-    f.service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 30 * 60000, state: 'active', boundAt: Date.now()});
+    bindSession(f.service, 'critic', 'recovery-critic', undefined, Date.now() + 30 * 60000);
     const model = (session: string) => f.service.handle(session, 'model.call', {agent: 'domain-solver'}) as Promise<any>;
 
     // Pure closure without any job.run/http.request outcome fingerprints on X and Y.
@@ -763,7 +762,7 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     for (const e of (f.service as any).executions.values()) if (e.state === 'running') e.state = 'failed';
     expect(await assign()).toEqual({challenge: 'X', warnings: [warning(2)]});
     // A scoped Critic note resets it.
-    f.service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: now + 30 * 60000, state: 'active', boundAt: now});
+    bindSession(f.service, 'critic', 'recovery-critic', undefined, now + 30 * 60000, now);
     await f.call('critic', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'synthetic scoped review', challenge: 'X', required_checks: ['synthetic check']});
     expect((f.service as any).closuresSinceReview('X')).toBe(0);
     expect(await assign()).toEqual({challenge: 'X'});
@@ -776,12 +775,7 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     let c!: ControlService;
     const client = {session: {
       get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root', agent: 'domain-solver'}}),
-      messages: async ({sessionID}: {sessionID: string}) => ({data: sessionID === 'root'
-        ? [{info: {id: 'dispatches', sessionID: 'root', role: 'user'}, parts: c.audit.filter(r => r.op === 'dispatch.register').map(r => {
-            const callID = (r.detail as {callID: string}).callID;
-            return {type: 'tool', tool: 'task', callID, state: {metadata: {sessionId: callID.slice(9)}}};
-          })}]
-        : []}),
+      messages: dispatchTranscript(() => c),
       children: async () => ({data: []}), abort: async () => ({data: true})}};
     c = new ControlService({client: client as never, runId: 'A', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: now + 60 * 60000,
       budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 20, solverClosureAfterTurnMs: TURN},
@@ -865,7 +859,7 @@ describe('V7-T1: shared timed-closure evaluation and closure-count parity', () =
 
   it('keeps ControlService and ledger closuresSinceReview equal across turn_model_calls, a Critic note reset, and time_reserve', async () => {
     const f = fixture({solverClosureAfterModelCalls: 1, solverClosureReserveMs: 60000});
-    f.service.bindings.set('critic', {sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 30 * 60000, state: 'active', boundAt: Date.now()});
+    bindSession(f.service, 'critic', 'recovery-critic', undefined, Date.now() + 30 * 60000);
     expectParity(f, 'X', 0);
     await model(f, 'sx');
     expect(triggers(f)).toEqual(['turn_model_calls']);

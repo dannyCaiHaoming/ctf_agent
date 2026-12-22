@@ -4,17 +4,17 @@
 // mocked (one file-level vi.mock shared by both learning suites) and every case owns its temporary roots through its
 // own cleanup registry.
 import {describe,it,expect,vi,beforeEach} from 'vitest';
-import {mkdirSync, readFileSync} from 'node:fs';
+import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 const calls=vi.hoisted(()=>({start:vi.fn()}));
 vi.mock('@ctf/opencode-bridge',async importOriginal=>({...await importOriginal<object>(),startManagedOpenCode:calls.start}));
 import {learnEpisodes,prepareEpisodeInput,modelOutputLimit,decodeLearningResponse} from '../../apps/launcher/src/episode-learning.js';
-import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import {prepareRelearn} from '../manual/relearn-episodes.js';
 import {createPluginHarness,hostPluginOptions} from './helpers/v2-plugin-test-harness.js';
 import {useTempCleanup} from './helpers/temp-cleanup.js';
+import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 
 const temp=useTempCleanup();
 beforeEach(()=>{calls.start.mockReset();});
@@ -85,7 +85,7 @@ it('rejects an existing but omitted source rather than treating all stored IDs a
  e.input.sources=Array.from({length:90},(_,i)=>({ref:`recon:${i}`,content:'x'.repeat(2000)}));
  const prepared=prepareEpisodeInput(e),omitted='recon:not-in-list';expect(prepared.coverage.omitted_refs.length).toBeGreaterThan(0);
  const response={summary:'bounded',tech_tags:[],steps:[{stage:'recon',action:'check',observation:'observed',reason:'compare',source_refs:[omitted]}],failed_paths:[],unresolved:[],experience_refs:[]};
- calls.start.mockImplementation(async(input:any)=>{const plugin=createPluginHarness(hostPluginOptions(input.config));return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u1',maxTokens:4096});},messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish:'stop',tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(response)}]}]})}}};});
+ scripted(response);
  await learnEpisodes({...options,budget:{maxObservableTokens:100000,wallClockMs:3000}});const saved=store.getEpisode(e.episode_id)!;expect(saved.error).toContain('unbound episode step source');expect(saved.content).toBeNull();expect(saved.lesson_status).toBe('pending');expect((saved.model_input as any).sources.some((s:any)=>s.ref===omitted)).toBe(false);store.close();
 });
 
@@ -454,13 +454,12 @@ it('episode pages remain fixed while lesson processing metadata changes',()=>{
 // ---------------------------------------------------------------- process and experience host tools (experience-tools)
 
 function toolsFixture() {
- const root=temp.tempDir('recon-recording-'),materials=join(root,'workspace/X/materials');mkdirSync(materials,{recursive:true});
+ const root=temp.tempDir('recon-recording-'),materials=materialsIn(root);
  const store=new ExperienceStore(join(root,'experience.sqlite'));
- const client={session:{get:async({sessionID}:any)=>({data:{id:sessionID,parentID:'root'}}),messages:async()=>({data:[]}),children:async()=>({data:[]}),abort:async()=>({data:true})}};
- const service=new ControlService({context:{index:'full',workbook:true},client:client as never,runId:'A',experienceStore:store,workdir:join(root,'opencode'),skillRoot:join(root,'skills'),expiresAt:Date.now()+60000,budget:{maxModelCalls:50,maxObservableTokens:10000,maxToolJobs:3,allowAsyncJobs:true},challenges:[{id:'X',title:null,target:null,reachability:null,materials:[],materialsDir:materials}]});
+ const service=createStubService(root,{context:{index:'full',workbook:true},experienceStore:store,expiresAt:Date.now()+60000,budget:{maxModelCalls:50,maxObservableTokens:10000,maxToolJobs:3,allowAsyncJobs:true},challenges:sharedChallenges(materials,['X'])});
  temp.register(()=>service.stopAll('test end'));service.bindRoot('root');
- service.bindings.set('recon',{sessionID:'recon',role:'recon',parentID:'root',via:'dispatch',scope:'run',expiresAt:Date.now()+60000,state:'active',boundAt:Date.now(),challengeId:'X'});
- service.bindings.set('reference',{sessionID:'reference',role:'reference',parentID:'root',via:'dispatch',scope:'run',expiresAt:Date.now()+60000,state:'active',boundAt:Date.now()});
+ bindSession(service,'recon','recon','X');
+ bindSession(service,'reference','reference');
  return {root,store,service};
 }
 describe('process and experience host tools',()=>{

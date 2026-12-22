@@ -15,6 +15,7 @@ import { agentPermission, createPluginHarness, readProductConfig } from './helpe
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
 import { createControlHarness, jsonBytes, messageOf, parseContext } from './helpers/control-service-harness.js';
+import { bindSession } from './helpers/bound-service.js';
 
 // Role compression, dispatch and team integration (V17-P5b): the role-compression design §2-§5, the Coordinator
 // stop contract and the G team integration flows. Synthetic data only; no model runtime, no container, no external network.
@@ -113,7 +114,7 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
     const historic = new ControlService({ client: { session: {} } as never, runId: 'R', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), experienceStore: store!,
       expiresAt: Date.now() + 60000, budget: { maxModelCalls: 5, maxObservableTokens: 1000 }, challenges: (service as any).options.challenges });
     temp.register(() => historic.stopAll('test'));
-    historic.bindings.set('hist-recon', { sessionID: 'hist-recon', role: 'recon', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'X' });
+    bindSession(historic, 'hist-recon', 'recon', 'X');
     await historic.handle('hist-recon', 'tool.execute', { tool: 'recon.note', callID: 'h1', args: { slot: 'facts', text: 'historical recon fact' } });
     await historic.stopAll('test');
 

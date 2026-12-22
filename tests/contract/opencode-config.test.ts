@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -11,7 +11,7 @@ vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOrigin
 
 import { loadOpenCodeConfig } from '../../packages/opencode-bridge/src/server.js';
 import { assertV2ConfigStrict } from '../../packages/opencode-bridge/src/v2-config.js';
-import { ControlService, normalizeNativeToolArgs } from '../../apps/launcher/src/control-service.js';
+import { normalizeNativeToolArgs } from '../../apps/launcher/src/control-service.js';
 import { learnEpisodes } from '../../apps/launcher/src/episode-learning.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { launch, mergeAgentOptions } from '../../apps/launcher/src/launch.js';
@@ -19,6 +19,7 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
   agentAllowedActions, agentDisabled, agentManagedTools, agentPermission, createPluginHarness, hostPluginOptions, readProductConfig, ruleEffect
 } from './helpers/v2-plugin-test-harness.js';
+import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 
 describe('OpenCode solve configuration admission', () => {
   it('rejects plaintext credentials and uninstalled provider adapters before server startup', async () => {
@@ -163,14 +164,12 @@ describe('V11-2: the Recovery Critic stays a read-only reviewer', () => {
 
   it('the host refuses every execution tool to a Critic session and still admits its reads', async () => {
     const root = temp.tempDir('v11-critic-');
-    const materialsDir = join(root, 'X', 'materials');
-    mkdirSync(materialsDir, { recursive: true });
-    const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-    const service = new ControlService({ client: client as never, runId: 'A', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * MINUTE,
-      budget: { maxModelCalls: 10, maxObservableTokens: 10_000, maxToolJobs: 4 }, challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir }] });
+    const materialsDir = materialsIn(root, join('X', 'materials'));
+    const service = createStubService(root, { expiresAt: Date.now() + 30 * MINUTE,
+      budget: { maxModelCalls: 10, maxObservableTokens: 10_000, maxToolJobs: 4 }, challenges: sharedChallenges(materialsDir, ['X']) });
     temp.register(() => service.stopAll('test'));
     service.bindRoot('root');
-    service.bindings.set('critic', { sessionID: 'critic', role: 'recovery-critic', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 20 * MINUTE, state: 'active', boundAt: Date.now() });
+    bindSession(service, 'critic', 'recovery-critic', undefined, Date.now() + 20 * MINUTE);
     const before = (tool: string) => service.handle('critic', 'tool.before', { tool, callID: `c-${tool}`, args: {} });
     for (const tool of ['ctf_progress_read', 'ctf_artifact_read']) await expect(before(tool), tool).resolves.toMatchObject({ allowed: true });
     for (const tool of [...EXECUTION_TOOLS, 'ctf_http_batch', 'ctf_artifact_publish', 'bash', 'subagent']) await expect(before(tool), tool).rejects.toThrow('tool not permitted');

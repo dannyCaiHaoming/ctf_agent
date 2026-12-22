@@ -6,7 +6,6 @@
 import {describe,expect,it,vi} from 'vitest';
 import * as fs from 'node:fs/promises';
 import {mkdir,readFile,readdir,writeFile,symlink} from 'node:fs/promises';
-import {mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
@@ -16,10 +15,10 @@ import {ArtifactPublisher,snapshotFile} from '../../apps/launcher/src/artifact-t
 import {CandidatePackages,isAsciiWhitespace,asciiTrimRange,trimAsciiWhitespace,candidateBoundaryFacts,candidateBoundaryWarnings} from '../../apps/launcher/src/candidate-package-tools.js';
 import {MAX_SAVED_BODY} from '../../apps/launcher/src/http-tools.js';
 import {JobManager} from '../../apps/launcher/src/job-tools.js';
-import type {CompletionJudge} from '../../apps/launcher/src/completion-tools.js';
-import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import {createCandidatePackageFixture,createSolverDeliveryFixture,type SolverDeliveryFixture} from './helpers/candidate-package-fixture.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
+import { createJudgedFixture } from './helpers/judged-completion-fixture.js';
 
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
 
@@ -581,15 +580,12 @@ describe('V4 package.publish by the Domain Solver',()=>{
 // §2.1.1 proposed-candidate reminder wording follows the disabled engineer role.
 describe('V4 coordinator proposed-candidate reminder',()=>{
  function setup(disabledRoles?:readonly ('engineer')[]){
-  const root=temp.tempDir('v4-warn-'),materials=join(root,'workspace/X/materials');mkdirSync(materials,{recursive:true});
-  const store=new ExperienceStore(join(root,'experience.sqlite'));temp.register(()=>store.close());
-  const client={session:{get:async({sessionID}:any)=>({data:{id:sessionID,parentID:'root'}}),messages:async()=>({data:[]}),children:async()=>({data:[]}),abort:async()=>({data:true})}};
-  const service=new ControlService({client:client as never,runId:'A',experienceStore:store,workdir:join(root,'opencode'),skillRoot:join(root,'skills'),expiresAt:Date.now()+30*60000,
-   budget:{maxModelCalls:50,maxObservableTokens:10000},...(disabledRoles?{disabledRoles}:{}),challenges:[{id:'X',title:null,target:null,reachability:null,materials:[],materialsDir:materials}]});
+  const root=temp.tempDir('v4-warn-'),materials=materialsIn(root);
+  const service=createStubService(root,{experienceStore:storeIn(temp,root),expiresAt:Date.now()+30*60000,
+   budget:{maxModelCalls:50,maxObservableTokens:10000},...(disabledRoles?{disabledRoles}:{}),challenges:sharedChallenges(materials,['X'])});
   temp.register(()=>service.stopAll('test'));service.bindRoot('root');
-  service.bindings.set('solver',{sessionID:'solver',role:'domain-solver',parentID:'root',via:'dispatch',scope:'run',expiresAt:Date.now()+60000,state:'active',boundAt:Date.now(),challengeId:'X'});
-  (service as any).executions.set('ex-solver',{ref:'ex-solver',childID:'solver',role:'domain-solver',state:'running',run:'A',parent:'root',challengeId:'X',delivered:true,source:{status:'conflict'}});
-  let n=0;const call=(s:string,tool:string,args:Record<string,unknown>)=>service.handle(s,'tool.execute',{tool,callID:`c${++n}`,messageID:`m${n}`,args}) as Promise<any>;
+  bindWorking(service,'solver','domain-solver','X');
+  const {call}=createToolCaller(service);
   return {call};
  }
  const stop=(call:any)=>call('root','progress.note',{stage:'finalize',route:'stop_and_report',summary:'synthetic stop',challenge:'X'});
@@ -605,72 +601,7 @@ describe('V4 coordinator proposed-candidate reminder',()=>{
 
 // ---------------------------------------------------------------- stage-1 wrong_answer boundary facts (stage1-phase-optimizations)
 
-async function wrongAnswerFixture(oracleText: string, extraChallenge = false) {
-  const dir = temp.tempDir('stage1-opt-');
-  const mat1 = join(dir, 'c1/materials');
-  const mat2 = join(dir, 'c2/materials');
-  await mkdir(mat1, { recursive: true });
-  if (extraChallenge) await mkdir(mat2, { recursive: true });
-  const store = new ExperienceStore(join(dir, 'experience.sqlite'));
-  temp.register(async () => store.close());
-  const oracle = Buffer.from(oracleText, 'utf8');
-  const judge: CompletionJudge = {
-    id: 'synthetic-exact',
-    scope: 'synthetic/c1',
-    timeoutMs: 5000,
-    limits: { attempts: { kind: 'unlimited' } },
-    submit: async ({ intent, challenge, bytes }) => {
-      const ok = bytes.equals(oracle);
-      return { intent, challenge, status: ok ? 'accepted' : 'rejected', completed: ok, ...(ok ? {} : { rejection: 'wrong_answer' }) };
-    },
-  };
-  const identities: Record<string, { parentID: string; agent: string }> = {
-    solver: { parentID: 'root', agent: 'domain-solver' },
-    eng: { parentID: 'root', agent: 'engineer' },
-  };
-  const challenges = [
-    { id: 'c1', title: 'C1', target: null, materialsDir: mat1, materials: [], reachability: null },
-    ...(extraChallenge ? [{ id: 'c2', title: 'C2', target: null, materialsDir: mat2, materials: [], reachability: null }] : []),
-  ];
-  const service = new ControlService({
-    client: {
-      session: {
-        get: async ({ sessionID }: { sessionID: string }) => ({ data: identities[sessionID] }),
-        messages: async () => ({
-          data: [{
-            info: { id: 'u-root', role: 'user' },
-            parts: [
-              { type: 'tool', tool: 'task', callID: 'd-solver', state: { metadata: { sessionId: 'solver' } } },
-              { type: 'tool', tool: 'task', callID: 'd-eng', state: { metadata: { sessionId: 'eng' } } },
-              { type: 'tool', tool: 'task', callID: 'd-eng-wrap', state: { metadata: { sessionId: 'eng' } } },
-            ],
-          }],
-        }),
-        children: async () => ({ data: [] }),
-        abort: async () => ({ data: true }),
-      },
-    } as never,
-    runId: 'run-stage1',
-    budget: { maxModelCalls: 40, maxObservableTokens: 500000 },
-    expiresAt: Date.now() + 600000,
-    workdir: join(dir, 'opencode'),
-    skillRoot: dir,
-    experienceStore: store,
-    challenges,
-    completionJudges: { c1: judge },
-  });
-  service.bindRoot('root');
-  temp.register(() => service.stopAll('cleanup'));
-
-  await service.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'c1' } });
-  await service.handle('root', 'tool.before', { tool: 'task', callID: 'd-solver', args: { subagent_type: 'domain-solver', background: true } });
-  await service.handle('solver', 'chat.message', { agent: 'domain-solver', messageID: 'u-solver' });
-
-  const exec = (sid: string, tool: string, args: Record<string, unknown>, callID = `${tool}-${Math.random()}`) =>
-    service.handle(sid, 'tool.execute', { tool, callID, args }) as Promise<Record<string, unknown>>;
-
-  return { service, exec };
-}
+const wrongAnswerFixture = (oracleText: string, extraChallenge = false) => createJudgedFixture(temp, oracleText, extraChallenge);
 
 describe('stage-1 optimizations: solved stop_and_report silencing and wrong_answer boundary facts', () => {
   it('flags JSON-wrapped and trailing-newline candidates on package.publish and completion.request wrong_answer without leaking bytes', async () => {

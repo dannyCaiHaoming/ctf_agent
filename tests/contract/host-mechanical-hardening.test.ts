@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hardeningBudgetError } from '../../apps/cli/src/composition/releaseProfile.js';
@@ -15,6 +14,7 @@ import { provenanceTier } from '../../apps/launcher/src/workbook.js';
 import { validateWorkspaceArgsShape } from '../../apps/launcher/src/workspace-tools.js';
 import { createControlHarness } from './helpers/control-service-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { bindSession, bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
 
 // V18 WP-P1 host mechanical layer and the WP-P5 model/role-output parts: job reserve and per-execution job limit, child/root empty-length
 // handling, call-family stagnation fingerprint, channel snapshot, stop readiness/gate, workspace path shape precheck, model.usage facts and
@@ -26,23 +26,20 @@ const ROLES: ReadonlyArray<readonly [string, string, string | undefined]> = [
   ['static-x', 'static-analyst', 'X'], ['critic', 'recovery-critic', undefined]];
 
 function hostFixture(opts: { budget?: Partial<RunBudget>; expiresInMs?: number; disabledRoles?: string[]; executions?: boolean } = {}) {
-  const root = temp.tempDir('v18-host-'), materials = join(root, 'workspace/X/materials');
-  mkdirSync(materials, { recursive: true });
-  const store = new ExperienceStore(join(root, 'experience.sqlite')); temp.register(() => store.close());
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
+  const root = temp.tempDir('v18-host-'), materials = materialsIn(root);
+  const store = storeIn(temp, root);
+  const service = createStubService(root, { experienceStore: store,
     expiresAt: Date.now() + (opts.expiresInMs ?? 60 * 60000), budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4, ...opts.budget } as RunBudget,
     ...(opts.disabledRoles ? { disabledRoles: opts.disabledRoles as never } : {}),
-    challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: materials }, { id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: materials }] });
+    challenges: sharedChallenges(materials) });
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
   for (const [id, role, challenge] of ROLES) {
-    service.bindings.set(id, { sessionID: id, role: role as never, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 600000, state: 'active', boundAt: Date.now(), ...(challenge ? { challengeId: challenge } : {}) });
-    if (opts.executions !== false && challenge) (service as any).executions.set(`ex-${id}`, { ref: `ex-${id}`, childID: id, role, state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: { status: 'conflict' } });
+    if (opts.executions !== false) bindWorking(service, id, role, challenge, Date.now() + 600000);
+    else bindSession(service, id, role, challenge, Date.now() + 600000);
   }
-  let n = 0;
-  const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', { tool, callID: `c${++n}`, messageID: `m${n}`, args }) as Promise<any>;
-  const before = (session: string, tool: string, args: Record<string, unknown> = {}) => service.handle(session, 'tool.before', { tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b${++n}`, args }) as Promise<any>;
+  const { call, next } = createToolCaller(service);
+  const before = (session: string, tool: string, args: Record<string, unknown> = {}) => service.handle(session, 'tool.before', { tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b${next()}`, args }) as Promise<any>;
   const note = (session: string, args: Record<string, unknown>) => call(session, 'recon.note', args);
   const critic = (args: Record<string, unknown> = {}) => call('critic', 'progress.note', { stage: 'recovery', route: 'continue', summary: 'synthetic review', challenge: 'X', ...args });
   const audit = (op: string) => service.audit.filter(a => a.op === op);
