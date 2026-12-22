@@ -264,17 +264,14 @@ describe('V18 review coverage matrix (legacy / triage / stop_review x reviewed_i
     expect(r.ids.open_questions).toEqual([reopened.id]);
   });
 
-  it('overflow: full counts, at most 16 visible ids (8 closed questions), and the gate still exits within its continuation limit', async () => {
-    const f = fixture({ budget: { enforceStopGate: true, stopGateMaxContinuations: 1, stopGateMinCriticMs: 30_000 } });
+  it('overflow: full counts and at most 16 visible ids (8 closed questions)', async () => {
+    const f = fixture();
     await f.critic({ reviewed_ids: [] });
     for (let i = 0; i < 20; i++) await f.note(0, { slot: 'facts', text: `fact ${i}` });
     const r = f.service.stopReadiness('X');
     expect(r.blockers.post_critic_entries).toBe(20);
     expect(Object.values(r.ids).flat().length).toBeLessThanOrEqual(16);
     expect(r.overflow).toBe(true);
-    const gate = (id: string) => f.service.stopGate({ assistantMessageID: id, rootComplete: true, outstandingWork: false });
-    expect(gate('a1').action).toBe('continue');
-    expect(gate('a2')).toEqual({ action: 'stop', reason: 'exhausted' });
   });
 });
 

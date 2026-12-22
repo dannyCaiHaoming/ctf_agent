@@ -11,6 +11,8 @@ import { parseContext as body } from './helpers/control-service-harness.js';
 import { activeEntries } from '../../apps/launcher/src/workbook.js';
 import { workbookSection as section } from './helpers/workbook-fixtures.js';
 import { createWorkbookViewFixture, testedPremises as tested } from './helpers/workbook-view-fixture.js';
+import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
+import { withoutStopNotice } from './helpers/stop-notice.js';
 
 // Review closure and Coordinator warnings (V17-P2): role-review batch 1 and §3.6 closure (C1-C3, M1-M4, P0-A), the r22 refutation
 // scope and open-question reminders, the required_checks bounds (V12-3) and the MVP-1 redirect card count with the disabled engineer.
@@ -375,7 +377,7 @@ describe('P0-A: engineer dispatch requires an active proposed candidate', () => 
 // Role-review design (2026-12-04) §3.6 closure: M1/M3 skip_review_reason + non-blocking warnings, M2 redirect resume guard.
 describe('M1/M3: progress.note skip_review_reason and non-blocking Coordinator warnings', () => {
   const stop = (call: ReturnType<typeof fixture>['call'], args: Record<string, unknown> = {}) =>
-    call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', ...args});
+    withoutStopNotice(call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', ...args}));
 
   it('validates skip_review_reason (trimmed, 1..300) and keeps it redacted in the audit and progress.md', async () => {
     const {root, service, call, store} = fixture();
@@ -766,7 +768,7 @@ describe('V19 B2a: refuted entries and hypotheses require their own non-blank sc
 
 describe('r22 §3.6: stop_and_report open-question reminder', () => {
   const stop = (call: ReturnType<typeof createWorkbookViewFixture>['call'], args: Record<string, unknown> = {}) =>
-    call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', ...args});
+    withoutStopNotice(call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', ...args}));
   const openQ = (ch: string, ids: number[]) => expect.stringContaining(`${ch}: open questions [${ids.join(',')}]`);
 
   it('lists open questions of every author until answered or dropped; a Critic review does not clear them; challenges stay separate', async () => {
@@ -803,10 +805,11 @@ describe('r22 §3.6: stop_and_report open-question reminder', () => {
     const warned = await stop(call, {challenge: 'X'});
     expect(warned.warnings).toEqual([openQ('X', [q.id])]);
     const notes = service.audit.filter(a => a.op === 'progress.note' && a.allow);
-    expect((notes.at(-1)!.detail as {warnings?: string[]}).warnings).toEqual(warned.warnings);
+    // The audit keeps the V21 fixed notice after the review warnings the reply showed (the helper only hides it from the reply).
+    expect((notes.at(-1)!.detail as {warnings?: string[]}).warnings).toEqual([...warned.warnings!, STOP_AND_REPORT_NOTICE]);
     const quiet = await stop(call, {challenge: 'X', skip_review_reason: 'deadline reached'});
     expect(quiet).not.toHaveProperty('warnings');
-    expect(service.audit.filter(a => a.op === 'progress.note' && a.allow).at(-1)!.detail).not.toHaveProperty('warnings');
+    expect((service.audit.filter(a => a.op === 'progress.note' && a.allow).at(-1)!.detail as {warnings?: string[]}).warnings).toEqual([STOP_AND_REPORT_NOTICE]);
   });
 
   it('an active target_unreachable fact suppresses it for that challenge while a proposed candidate is still reminded', async () => {

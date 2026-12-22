@@ -290,8 +290,8 @@ describe('root final report provenance', () => {
     rootSequence = [[first, user('root')], [first, user('root')], [second, user('root'), first], [second, user('root'), first], [first, second, user('root')], [first, second, user('root')],
       [user('root'), assistant('stop', '', { id: 'second', time: { created: 4, completed: 5 }, error: { name: 'MessageAbortedError' } })]];
     expect((await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run' })).status).toBe('completed');
-    // Three rounds each read usage then idle; only the seventh read is the post-stop export.
-    expect(reads).toBe(7);
+    // Three rounds each read usage then idle; V21 adds one usage read (checkBudget) right before the round decision; only the eighth read is the post-stop export.
+    expect(reads).toBe(8);
     expect((await json('evidence/messages-root.json'))).toMatchObject([
       { info: { id: 'user-root', role: 'user' } },
       { info: { id: 'second', error: { name: 'MessageAbortedError' } }, parts: [{ type: 'text', text: '' }] }

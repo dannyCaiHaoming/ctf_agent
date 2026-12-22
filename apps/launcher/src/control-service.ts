@@ -19,7 +19,7 @@ import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type ReachabilityProbe, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, CallbackRefused, MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION,
   MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackBackend, type CallbackHttpMode, type CallbackTcpMode } from './callback-tools.js';
-import { STOP_GATE_MAX_CONTINUATIONS, STOP_GATE_MIN_CRITIC_MS, effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings, type HardeningBudget } from '../../cli/src/composition/releaseProfile.js';
+import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, offlineKnowledgeGuidanceEnabled, webKnowledgeGuidanceEnabled, type ContextSettings, type DeploymentSettings, type HardeningBudget } from '../../cli/src/composition/releaseProfile.js';
 import { detectOfflineKnowledgeCandidates, knowledgeReadSignalPath, knowledgeSkillSignalName, presentOfflineKnowledgeBlock, summarizeOfflineCandidateAudit, type OfflineKnowledgeBlock } from './offline-knowledge-guidance.js';
 import { buildWebKnowledgeBlock, detectWebHttpHeaderReasons, detectWebMaterialSignals, fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, webCandidateFiles, WEB_CONNECTION_RESET_THRESHOLD, type CriticWebKnowledgeBlock, type WebKnowledgeBlock, type WebReasonCode } from './web-knowledge-guidance.js';
 import { assembleSkillReferences, formatMethodIndex, loadInstalledSkills, SKILL_REFERENCES_MAX_BYTES, loadSkillReferenceFiles, matchDispatchReferenceNames, PRIOR_SKILL_NOTE, type InstalledSkill, type PriorSkillsPayload, type SkillReferenceFile, type SkillReferenceGroup, type SkillReferencesBlock, type AssembledSkillReferences } from './method-index.js';
@@ -50,7 +50,8 @@ import { filePage } from './file-page.js';
 import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, evaluateContextPressure, isValidReportedUsage, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, requestSaturated, resolveRequestKind, validTokens as validUsageTokens, type ContextPressureDecisionFact, type SessionStatusLike } from './model-reliability.js';
 import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, validateWorkspaceArgsShape, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots, type WorkspaceViewResult } from './workspace-tools.js';
 import type { PreparedChallenge } from './run-prep.js';
-import { CRITIC_HISTORY_MAX, PROGRESS_NOTE_CHALLENGE_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, foldWorkbookAuditState, isPostCriticPending, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, workbookAuditKey, type CriticReview } from './progress-ledger.js';
+import { CRITIC_HISTORY_MAX, PROGRESS_NOTE_CHALLENGE_MAX, PROGRESS_NOTE_CHECKS_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, foldWorkbookAuditState, isPostCriticPending, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, workbookAuditKey, type CriticReview, type StopReasonCode } from './progress-ledger.js';
+import { DEFAULT_MIN_DISPATCH_REMAINING_MS, STOP_AND_REPORT_NOTICE, closingRoundMessage, decideRound, exploreRoundMessage, type ChallengeClosure, type DecisionEndReason, type RoundChallengeView, type RoundMode } from './run-lifecycle.js';
 
 export const ROLES = ['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic', 'static-analyst'] as const;
 export type Role = typeof ROLES[number];
@@ -194,7 +195,7 @@ export class ControlDenied extends Error {
 
 export type DenialCategory = 'policy' | 'closure' | 'budget' | 'dispatch' | 'validation' | 'artifact_source' | 'transport' | 'state' | 'other';
 
-/** V18 WP-P1/P5 opt-in fields (`HardeningBudget`): job reserve, per-execution job cap, stagnation mode, stop gate, role output caps, root continuations. */
+/** V18 WP-P1/P5 opt-in fields (`HardeningBudget`): job reserve, per-execution job cap, stagnation mode, role output caps, root continuations. */
 export interface RunBudget extends HardeningBudget {
   /** Upper bound on admitted model calls (release profile `maxSteps`, transitional mapping). */
   maxModelCalls: number;
@@ -737,10 +738,6 @@ export type CandidateReadiness = { version: string; status: 'available'; verifie
 export const HOST_FACTS_MAX_BYTES = 1_024;
 /** V18: the Static Analyst's next admitted model call is its last (best effort: only a new context.prepare carries it). */
 const STATIC_ANALYST_LAST_CALL = 'the next admitted model call is the last one allowed: return your findings in it';
-const STOP_GATE_REASONS = ['ready', 'disabled', 'exhausted', 'root_incomplete', 'run_stopping', 'deadline', 'budget', 'model_calls', 'critic_unavailable', 'min_critic_time',
-  'dispatch_reserve', 'outstanding_work', 'same_assistant', 'unchanged', 'all_exempt'] as const;
-export type StopGateReason = typeof STOP_GATE_REASONS[number];
-const STOP_GATE_PREFIX = '[CTF host stop gate]';
 
 /** V18 WP-P1: the bounded, mostly enum view of a channel snapshot used in model-visible headers and Solver state (counts only where already shown). */
 export function compactChannels(c: ChallengeChannelSnapshot, b?: BindingChannelSnapshot): Record<string, unknown> {
@@ -832,12 +829,13 @@ export class ControlService {
    */
   private readonly executionContextPressure = new Map<string, ContextPressureDecisionFact | null>();
   private readonly contextPressureAudited = new Set<string>();
-  /** V18 WP-P1: stop readiness/gate state. Gate continuations are run-wide and counted apart from root truncation continuations. */
+  /** V18 WP-P1: stop readiness state (analysis only since V21: it never decides whether the run ends). */
   private stopReadinessRecorded = false;
   private skipReviewWithActiveChannels = false;
-  private stopGateSent = 0;
-  private stopGateAssistant: string | null = null;
-  private stopGateSignature?: string;
+  /** V21: settled experiments (設計 §3), appended once each by settleResource(); the round counters below only read them. */
+  private readonly settledExperiments: Array<{ challengeId: string; seq: number; outcomeFingerprint: string }> = [];
+  private readonly lifecycle: { hostRounds: number; noProgressRounds: number; roundBaseline: number; closingRoundUsed: boolean; lastStopReasonCode?: StopReasonCode; endReason?: string } =
+    { hostRounds: 0, noProgressRounds: 0, roundBaseline: 0, closingRoundUsed: false };
   /** V18 WP-P1: admitNo values whose final `model.usage` fact was written (once each). */
   private readonly usageRecorded = new Set<number>();
   private readonly isolationNoticeAckMs: number;
@@ -1914,12 +1912,7 @@ export class ControlService {
           if(closures.length)warnings.push(`${ch}: post_critic_question_closures [${closures.slice(0,STOP_READINESS_CLOSED_QUESTIONS_MAX).join(',')}${closures.length>STOP_READINESS_CLOSED_QUESTIONS_MAX?',…':''}] — questions closed after the latest Critic review; dispatch recovery-critic to confirm them, or set skip_review_reason`);
           // r32: the latest Critic note attributed to this challenge recommended redirect with required_checks and no domain-solver dispatch was
           // registered for it afterwards. A Coordinator redirect note or a resumed session is not a new registration.
-          let latestCritic:{seq:number;detail:Record<string,unknown>}|undefined;
-          for(const a of this.audit) {
-            if(!a.allow||a.op!=='progress.note'||a.role!=='recovery-critic')continue;
-            const d=(a.detail&&typeof a.detail==='object'?a.detail:{}) as Record<string,unknown>;
-            if(this.challengeNoteAttributed(d,ch))latestCritic={seq:a.seq,detail:d};
-          }
+          const latestCritic=this.latestCriticNote(ch);
           const checks=latestCritic?.detail.route==='redirect'&&Array.isArray(latestCritic.detail.required_checks)?latestCritic.detail.required_checks:[];
           if(latestCritic&&checks.length>0&&!this.audit.some(a=>a.seq>latestCritic!.seq&&a.allow&&a.op==='dispatch.register'
             &&(a.detail as Record<string,unknown>|undefined)?.role==='domain-solver'&&(a.detail as Record<string,unknown>|undefined)?.challengeId===ch)) {
@@ -2521,7 +2514,9 @@ export class ControlService {
           ...(unreviewedRefutations.length?{unreviewed_refutations:unreviewedRefutations}:{}),
           ...(unreachable?{target_unreachable:{origin:unreachable.origin,first_seen_at:new Date(unreachable.firstSeenAt).toISOString(),count:unreachable.count,confirmed_at:new Date(unreachable.confirmedAt).toISOString()}}:{}),
           ...(tr?{time_reserve:{active:tr.active,mode:tr.mode,effective_reserve_ms:tr.effectiveReserveMs,full_reserve_ms:tr.fullReserveMs,
-            ...(tr.noCandidateReserveMs!==undefined?{no_candidate_reserve_ms:tr.noCandidateReserveMs}:{}),remaining_before_reserve_min:tr.remainingBeforeReserveMin}}:{}),
+            ...(tr.noCandidateReserveMs!==undefined?{no_candidate_reserve_ms:tr.noCandidateReserveMs}:{}),remaining_before_reserve_min:tr.remainingBeforeReserveMin}}
+            // V21 (設計 §5): an unconfigured reserve is stated, never omitted, so a role cannot invent one; it triggers nothing.
+            :{time_reserve:{configured:false as const,active:false as const}}),
           // V18 WP-P1: per-challenge channel facts for the run-scoped Coordinator/Critic header (compact; never paths, tokens or URLs).
           ...channelsHeader(this.channelCapabilities(undefined,c.id).challenge)},
         provenance};
@@ -3774,7 +3769,7 @@ export class ControlService {
         usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),
         // V19 Batch 4b (A4): protocol capabilities only when non-null; challenge.list intentionally keeps callback: availability().
         ...(callbackCapabilities?{callbackCapabilities}:{}),
-        httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.callbackUsage(),...(timeReserve?{timeReserve}:{}),channels:this.progressChannels(binding),phase:Object.fromEntries((this.options.challenges??[]).map(c=>[c.id,this.challengePhase(c.id)])),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
+        httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.callbackUsage(),timeReserve:timeReserve??{configured:false,active:false},channels:this.progressChannels(binding),phase:Object.fromEntries((this.options.challenges??[]).map(c=>[c.id,this.challengePhase(c.id)])),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
       // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
       // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
       const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
@@ -3811,14 +3806,17 @@ export class ControlService {
       if (note.required_checks) note = { ...note, required_checks: note.required_checks.map(c => redactProgressText(c, this.options.redactions)) };
       if (note.skip_review_reason !== undefined) note = { ...note, skip_review_reason: redactProgressText(note.skip_review_reason, this.options.redactions) };
       // Warnings are computed before the record so the audit keeps the same reminders the Coordinator receives.
+      // V21: the stop_and_report facts are independent of the workbook, of skip_review_reason and of the warnings above.
+      const stopFacts = this.stopAndReportFacts(binding, note, Date.now());
       const warnings = [...this.coordinatorNoteWarnings(binding, note),
         // R2-MF-03: with a review mode only listed ids count, so a stop review that lists none clears nothing.
-        ...(note.review_mode === 'stop_review' && note.reviewed_ids === undefined ? [STOP_REVIEW_WITHOUT_IDS_WARNING] : [])].map(w => redactProgressText(w, this.options.redactions));
+        ...(note.review_mode === 'stop_review' && note.reviewed_ids === undefined ? [STOP_REVIEW_WITHOUT_IDS_WARNING] : []), ...stopFacts.warnings].map(w => redactProgressText(w, this.options.redactions));
       // V18 WP-P1: whether a skipped review happened while an observation channel was still open, fixed at the time of the note.
       if (binding.role === 'coordinator' && note.route === 'stop_and_report' && note.skip_review_reason !== undefined &&
         (note.challenge !== undefined ? [note.challenge] : (this.options.challenges ?? []).map(c => c.id)).some(id => this.channelCapabilities(undefined, id).challenge?.anyActiveObservationChannel))
         this.skipReviewWithActiveChannels = true;
-      this.record(binding.sessionID, 'progress.note', true, undefined, warnings.length ? { ...note, warnings } : note);
+      if (binding.role === 'coordinator' && note.stop_reason_code !== undefined) this.lifecycle.lastStopReasonCode = note.stop_reason_code;
+      this.record(binding.sessionID, 'progress.note', true, undefined, { ...note, ...(warnings.length ? { warnings } : {}), ...(stopFacts.stopReasonSupported !== undefined ? { stopReasonSupported: stopFacts.stopReasonSupported } : {}) });
       return { source: binding.role, ...note, ...(warnings.length ? { warnings } : {}) };
     }
     if (name === 'task.stop') {
@@ -4197,53 +4195,178 @@ export class ControlService {
       return true;
     } catch { return false; }
   }
-  /** V18 WP-P1: one fixed-field `stop.readiness` audit at the normal stop, whatever the gate setting; a repeated call writes nothing. */
+  /** V18 WP-P1: one fixed-field `stop.readiness` audit at the normal stop, for analysis only; a repeated call writes nothing. */
   recordStopReadiness(now = Date.now()): void {
     if (this.stopReadinessRecorded) return;
     this.stopReadinessRecorded = true;
     const r = this.stopReadinessSummary(now);
     this.record(this.rootId ?? '', 'stop.readiness', true, undefined, { status: r.status, remainingMs: r.remainingMs, activeChannels: r.activeChannels,
       skipReviewUsedWithActiveChannels: r.skipReviewUsedWithActiveChannels, blockers: r.blockers, overflow: r.overflow,
-      exemptChallenges: r.challenges.filter(c => c.status === 'exempt').length, blockedChallenges: r.challenges.filter(c => c.status === 'blocked').length,
-      enforced: this.options.budget.enforceStopGate === true });
+      exemptChallenges: r.challenges.filter(c => c.status === 'exempt').length, blockedChallenges: r.challenges.filter(c => c.status === 'blocked').length });
   }
   /**
-   * V18 WP-P1 (R2-MF-01): the opt-in stop gate, asked only where the launcher was about to stop the run as completed after two stable idles.
-   * Returns the one aggregated continuation text, or the closed reason for letting the stop proceed. Every evaluation is audited as `stop.gate`.
-   * Never applies to cancel, deadline, budget, model failure or trusted completion; never treats "no work in flight" as an exemption.
+   * V21: counts one settled experiment (設計 §3「已結算實驗」). Called from settleResource() only for the settle that is counted in the telemetry
+   * (`!hadCleanupUnknown`), so a late cleanup confirmation or a repeated settle never counts twice. The role comes from the host execution record,
+   * never from the call: only domain-solver, recon and verifier executions run experiments. Admission refusals, connection failures,
+   * cancellations and `cleanup_unknown` are not experiments.
    */
-  stopGate(input: { assistantMessageID: string | null; rootComplete: boolean; outstandingWork: boolean; now?: number }): { action: 'continue'; text: string } | { action: 'stop'; reason: StopGateReason } {
-    const now = input.now ?? Date.now(), budget = this.options.budget, max = budget.stopGateMaxContinuations ?? STOP_GATE_MAX_CONTINUATIONS.default;
-    const minCritic = budget.stopGateMinCriticMs ?? STOP_GATE_MIN_CRITIC_MS.default, remainingMs = Math.max(0, this.options.expiresAt - now);
-    const stop = (reason: StopGateReason, extra: Record<string, unknown> = {}) => {
-      this.record(this.rootId ?? '', 'stop.gate', true, undefined, { action: 'stop', reason, sequence: this.stopGateSent, remainingMs, ...extra });
-      return { action: 'stop' as const, reason };
-    };
-    if (budget.enforceStopGate !== true) return { action: 'stop', reason: 'disabled' };
-    if (this.stopReason || this.stopping) return stop('run_stopping');
-    if (!input.rootComplete) return stop('root_incomplete');
-    // Exempt challenges first, so a fully exempt run never spends a continuation.
-    const readiness = (this.options.challenges ?? []).map(c => this.stopReadiness(c.id, now)), blocked = readiness.filter(r => r.status === 'blocked');
-    const counts = Object.fromEntries(STOP_BLOCKERS.map(code => [code, blocked.reduce((sum, r) => sum + r.blockers[code], 0)]));
-    if (readiness.length && readiness.every(r => r.status === 'exempt')) return stop('all_exempt');
-    if (!blocked.length) return stop('ready');
-    if (this.stopGateSent >= max) return stop('exhausted', { blockers: counts });
-    if (now >= this.options.expiresAt) return stop('deadline');
-    if (this.observed >= budget.maxObservableTokens) return stop('budget');
-    if (this.admitted >= budget.maxModelCalls) return stop('model_calls');
-    if (this.disabledRoles.has('recovery-critic')) return stop('critic_unavailable');
-    if (remainingMs < minCritic) return stop('min_critic_time');
-    if (budget.minDispatchRemainingMs !== undefined && remainingMs < budget.minDispatchRemainingMs) return stop('dispatch_reserve');
-    if (input.outstandingWork) return stop('outstanding_work');
-    if (input.assistantMessageID !== null && input.assistantMessageID === this.stopGateAssistant) return stop('same_assistant');
-    const signature = digest(blocked.map(r => [r.challenge, r.blockers, r.ids]));
-    if (signature === this.stopGateSignature) return stop('unchanged', { blockers: counts });
-    this.stopGateSent++;
-    this.stopGateAssistant = input.assistantMessageID;
-    this.stopGateSignature = signature;
-    this.record(this.rootId ?? '', 'stop.gate', true, undefined, { action: 'continue', reason: 'blocked', sequence: this.stopGateSent, remainingMs, challenges: blocked.length, blockers: counts });
-    const lines = blocked.map(r => `${r.challenge}: ${STOP_BLOCKERS.filter(code => r.blockers[code] > 0).map(code => `${code}=${r.blockers[code]}${r.ids[code]?.length ? ` [${r.ids[code]!.join(',')}]` : ''}`).join(', ')}${r.overflow ? ' (more not listed)' : ''}`);
-    return { action: 'continue', text: `${STOP_GATE_PREFIX} 停止前檢查未完成（宿主機械計數，非結論）：\n${lines.join('\n')}\n請派 recovery-critic 覆核（progress.note 以 reviewed_ids 列出已覆核項），或處理、關閉上列項目後再給最終報告；確實無法處理時，在 stop_and_report 的 skip_review_reason 寫明原因。` };
+  private noteSettledExperiment(resource: Resource, result: string, jobTerminalConfirmed: boolean, seq: number, outcomeFingerprint: string): void {
+    const role = resource.execution ? this.executions.get(resource.execution)?.role : undefined;
+    if (!resource.challengeId || (role !== 'domain-solver' && role !== 'recon' && role !== 'verifier')) return;
+    // http.batch: each item is an HTTP status (number) or an error code; only a status or a `timeout` item shows the request was really put to the target.
+    // A batch whose items are all refusals or connection failures is not an experiment; a batch aborted by the deadline carries `timeout` items.
+    const batchItems = resource.tool === 'http.batch' && Array.isArray(resource.outcome?.results) ? resource.outcome.results as unknown[] : [];
+    const experiment = resource.tool === 'http.request' ? result === 'completed' || result === 'timeout'
+      : resource.tool === 'http.batch' ? (result === 'completed' || result === 'timeout') && batchItems.some(item => typeof item === 'number' || item === 'timeout')
+      : resource.tool === 'job.run' ? jobTerminalConfirmed && result !== 'cancelled' && result !== 'failed_to_start' && result !== 'cleanup_unknown' : false;
+    if (experiment) this.settledExperiments.push({ challengeId: resource.challengeId, seq, outcomeFingerprint });
+  }
+  /** V21 (設計 §3 第二張表): why a challenge is closed, from host facts only; `null` while it is open. First match wins, in table order. */
+  private challengeClosure(challenge: string): ChallengeClosure | null {
+    const run = this.options.runId ?? 'run', records = this.completions.snapshot().filter(r => r.run === run && r.challenge === challenge);
+    if (records.some(r => r.solved)) return 'solved';
+    if (this.reachability.snapshot()[challenge]?.active === true) return 'target_unreachable';
+    // `in_flight` is deliberately not read: a call in flight keeps the root busy, so it never reaches a round decision.
+    const submission = this.completions.submissionSnapshot(run, challenge, this.options.completionJudges?.[challenge]);
+    if (submission.unknown_pending) return 'submission_unknown';
+    if (submission.judge_available && submission.remaining === 0) return 'submission_exhausted';
+    if (!submission.judge_available && records.some(r => r.state === 'candidate_only')) return 'candidate_only';
+    return null;
+  }
+  /** V21 (設計 §3 第 3 列、§4): open challenges holding an active proposed candidate, or a newest package version with no completion record in this run. */
+  private unprocessedCandidateChallenges(open: readonly string[]): string[] {
+    const run = this.options.runId ?? 'run', store = this.options.experienceStore, workbook = !!store && this.contextSettings().workbook;
+    const latest = new Map(this.latestPackages()), records = this.completions.snapshot().filter(r => r.run === run);
+    return open.filter(id => {
+      const proposed = workbook && activeEntries(store!.allRecords(run, id)).some(e => e.slot === 'candidate' && (e.status ?? 'proposed') === 'proposed');
+      const version = latest.get(id);
+      return proposed || (version !== undefined && !records.some(r => r.challenge === id && r.version === version));
+    });
+  }
+  /** The latest Critic note attributed to a challenge (any route), with its audit seq; the stop warnings judge this one (their rule is unchanged). */
+  private latestCriticNote(challenge: string): { seq: number; detail: Record<string, unknown> } | undefined {
+    let latest: { seq: number; detail: Record<string, unknown> } | undefined;
+    for (const a of this.audit) {
+      if (!a.allow || a.op !== 'progress.note' || a.role !== 'recovery-critic') continue;
+      const detail = (a.detail && typeof a.detail === 'object' ? a.detail : {}) as Record<string, unknown>;
+      if (this.challengeNoteAttributed(detail, challenge)) latest = { seq: a.seq, detail };
+    }
+    return latest;
+  }
+  /** V21 (設計 §4): the latest attributed Critic `redirect` that carries required_checks; later non-redirect notes do not hide it, only a newer redirect replaces it. */
+  private latestCriticRedirectWithChecks(challenge: string): { seq: number; checks: string[] } | undefined {
+    let latest: { seq: number; checks: string[] } | undefined;
+    for (const a of this.audit) {
+      if (!a.allow || a.op !== 'progress.note' || a.role !== 'recovery-critic') continue;
+      const detail = (a.detail && typeof a.detail === 'object' ? a.detail : {}) as Record<string, unknown>;
+      if (detail.route !== 'redirect' || !Array.isArray(detail.required_checks) || !this.challengeNoteAttributed(detail, challenge)) continue;
+      const checks = detail.required_checks.filter((c): c is string => typeof c === 'string' && c.length > 0);
+      if (checks.length) latest = { seq: a.seq, checks };
+    }
+    return latest;
+  }
+  /** Channels with remaining capacity, as the same host facts `anyActiveObservationChannel` is built from. */
+  private availableChannelNames(challenge: string): string[] {
+    const c = this.channelCapabilities(undefined, challenge).challenge;
+    if (!c) return [];
+    return [...(c.http.applicable && !c.http.targetUnreachable && c.http.remainingHops > 0 ? ['http'] : []),
+      ...(c.jobs.remaining === 'unavailable' || (c.jobs.explorationRemaining ?? c.jobs.remaining) > 0 ? ['jobs'] : []),
+      ...(compactChannels(c).callback === 'available' ? ['callback'] : [])];
+  }
+  private roundChallengeView(challenge: string, store: ExperienceStore | undefined, clean: (text: string) => string): RoundChallengeView {
+    const run = this.options.runId ?? 'run', view: RoundChallengeView = { id: challenge, channels: this.availableChannelNames(challenge), requiredChecks: [], closedQuestionIds: [], openQuestionIds: [], openHypothesisIds: [] };
+    const note = this.latestCriticRedirectWithChecks(challenge);
+    const requiredChecks = (note?.checks ?? []).slice(0, PROGRESS_NOTE_CHECKS_MAX).map(clean);
+    const withChecks = note && requiredChecks.length ? { requiredChecks, experimentsSinceCheckNote: this.settledExperiments.filter(e => e.challengeId === challenge && e.seq > note.seq).length } : {};
+    if (!store || !this.contextSettings().workbook) return { ...view, ...withChecks };
+    const rows = store.allRecords(run, challenge), active = activeEntries(rows);
+    return { ...view, ...withChecks,
+      closedQuestionIds: this.postCriticPendingEntries(run, challenge, rows).filter(e => e.slot === 'questions' && (e.status === 'answered' || e.status === 'dropped')).map(e => e.id).sort((a, b) => a - b),
+      openQuestionIds: active.filter(e => e.slot === 'questions' && (e.status ?? 'open') === 'open').map(e => e.id),
+      openHypothesisIds: active.filter(e => e.slot === 'hypotheses' && (e.status ?? 'open') === 'open').map(e => e.id) };
+  }
+  /**
+   * V21 (設計 §3、§4): the end-of-round entry, called by the launcher once per stable root idle, AFTER it rechecked budget, deadline and stop reason
+   * (a decision recorded here is followed at once by the prompt). One call updates the no-progress counter exactly once: a round with a newly settled
+   * experiment resets it, any other round (note-only included) adds one. Returns the next round's message, or the `endReason` for the launcher to record.
+   */
+  hostRoundEnd(now = Date.now()): { action: 'open_round'; mode: RoundMode; text: string } | { action: 'end'; endReason: DecisionEndReason } {
+    const lc = this.lifecycle, challenges = (this.options.challenges ?? []).map(c => c.id);
+    const roundExperiments = this.settledExperiments.slice(lc.roundBaseline);
+    lc.roundBaseline = this.settledExperiments.length;
+    lc.noProgressRounds = roundExperiments.length > 0 ? 0 : lc.noProgressRounds + 1;
+    const closures = challenges.map(id => this.challengeClosure(id)), open = challenges.filter((_, i) => closures[i] === null);
+    const candidateChallenges = this.unprocessedCandidateChallenges(open), remainingMs = Math.max(0, this.options.expiresAt - now);
+    const decision = decideRound({ closures, remainingMs, minDispatchRemainingMs: this.options.budget.minDispatchRemainingMs ?? DEFAULT_MIN_DISPATCH_REMAINING_MS,
+      openChallengeReserveActive: open.map(id => this.challengeTimeReserve(id, now)?.active === true), modelCallsExhausted: this.admitted >= this.options.budget.maxModelCalls,
+      noProgressRounds: lc.noProgressRounds, hasUnprocessedCandidate: candidateChallenges.length > 0, closingRoundUsed: lc.closingRoundUsed });
+    if (decision.action === 'end') return decision;
+    lc.hostRounds++;
+    if (decision.mode === 'closing') lc.closingRoundUsed = true;
+    this.record(this.rootId ?? '', 'run.round', true, undefined, { round: lc.hostRounds, mode: decision.mode, remainingMs, previousExperiments: roundExperiments.length,
+      distinctOutcomes: new Set(roundExperiments.map(e => e.outcomeFingerprint)).size, noProgressRounds: lc.noProgressRounds });
+    if (decision.mode === 'closing') return { ...decision, text: closingRoundMessage({ round: lc.hostRounds, remainingMs, candidateChallenges }) };
+    const store = this.options.experienceStore, clean = (text: string) => redactProgressText(store ? String(store.clean(text)) : text, this.options.redactions);
+    return { ...decision, text: exploreRoundMessage({ round: lc.hostRounds, remainingMs, previousExperiments: roundExperiments.length, noProgressRounds: lc.noProgressRounds,
+      challenges: open.map(id => this.roundChallengeView(id, store, clean)) }) };
+  }
+  /**
+   * V21 (設計 §6): exactly one `run.end` per run. The launcher calls it with the decision's reason at a round-based end, and once more on the common path
+   * after the main loop with the final stop reason; the first call wins, so the other paths (deadline, budget, cancel, model failure, error) need no
+   * bookkeeping of their own.
+   */
+  recordRunEnd(endReason: string, now = Date.now()): void {
+    const lc = this.lifecycle;
+    if (lc.endReason !== undefined) return;
+    lc.endReason = endReason;
+    this.record(this.rootId ?? '', 'run.end', true, undefined, { endReason, rounds: lc.hostRounds, remainingMs: Math.max(0, this.options.expiresAt - now), noProgressRounds: lc.noProgressRounds,
+      experiments: this.settledExperiments.length, ...(lc.lastStopReasonCode !== undefined ? { lastStopReasonCode: lc.lastStopReasonCode } : {}) });
+  }
+  /** V21: the lifecycle facts of `state/run.json`; `endReason` is null only before the run ended. */
+  lifecycleSnapshot(): { endReason: string | null; hostRounds: number } { return { endReason: this.lifecycle.endReason ?? null, hostRounds: this.lifecycle.hostRounds }; }
+  /**
+   * V21 (設計 §5): what the host knows about a Coordinator `stop_reason_code`. Only the five checkable codes are judged; `undefined` for the rest.
+   * `fact` is built from host numbers and fixed words only, never from model text.
+   */
+  private stopReasonSupport(code: StopReasonCode, scope: readonly string[], now: number): { supported: boolean; fact: string } | undefined {
+    const run = this.options.runId ?? 'run', solved = new Set(this.completions.snapshot().filter(r => r.run === run && r.solved).map(r => r.challenge));
+    const unsolved = scope.filter(id => !solved.has(id)), remainingMin = Math.floor(Math.max(0, this.options.expiresAt - now) / 60_000);
+    const every = (test: (id: string) => boolean) => unsolved.length > 0 && unsolved.every(test);
+    switch (code) {
+      case 'solved': return { supported: scope.length > 0 && unsolved.length === 0, fact: `未被可信回執確認解出的題目：${unsolved.join(',') || '無'}` };
+      case 'target_unreachable': {
+        const reachable = unsolved.filter(id => this.reachability.snapshot()[id]?.active !== true);
+        return { supported: every(id => !reachable.includes(id)), fact: `reachability 未確認不可達的題目：${reachable.join(',') || '無'}` };
+      }
+      case 'budget_exhausted': {
+        const b = this.options.budget, supported = this.admitted >= b.maxModelCalls || this.observed >= b.maxObservableTokens;
+        return { supported, fact: `模型呼叫 ${this.admitted}/${b.maxModelCalls}、可觀測 token ${this.observed}/${b.maxObservableTokens}，額度未用完` };
+      }
+      case 'time_reserve': {
+        if (this.options.budget.solverClosureReserveMs === undefined) return { supported: false, fact: `未配置 time_reserve（solverClosureReserveMs），剩餘 ${remainingMin} 分鐘` };
+        const inactive = unsolved.filter(id => this.challengeTimeReserve(id, now)?.active !== true);
+        return { supported: every(id => !inactive.includes(id)), fact: `time_reserve 未生效的題目：${inactive.join(',') || '無'}，剩餘 ${remainingMin} 分鐘` };
+      }
+      case 'channels_exhausted': {
+        const open = unsolved.filter(id => this.channelCapabilities(undefined, id).challenge?.anyActiveObservationChannel !== false);
+        return { supported: every(id => !open.includes(id)), fact: `仍有可用渠道的題目：${open.join(',') || '無'}` };
+      }
+      default: return undefined;
+    }
+  }
+  /**
+   * V21 (設計 §5): reply facts for a Coordinator `stop_and_report`. The note is always accepted and recorded; this only tells the Coordinator that the
+   * record does not end the run, and, for a checkable `stop_reason_code` the host cannot support, which facts disagree. Independent of
+   * `skip_review_reason` and of the workbook (so it never rides on coordinatorNoteWarnings' early return).
+   */
+  private stopAndReportFacts(binding: Binding, note: ReturnType<typeof validateProgressNote>, now: number): { warnings: string[]; stopReasonSupported?: boolean } {
+    if (binding.role !== 'coordinator' || note.route !== 'stop_and_report') return { warnings: [] };
+    const warnings = [STOP_AND_REPORT_NOTICE];
+    if (note.stop_reason_code === undefined) return { warnings };
+    const support = this.stopReasonSupport(note.stop_reason_code, note.challenge !== undefined ? [note.challenge] : (this.options.challenges ?? []).map(c => c.id), now);
+    if (!support) return { warnings };
+    if (!support.supported) warnings.push(`stop_reason_code=${note.stop_reason_code} 與宿主事實不符：${support.fact}`);
+    return { warnings, stopReasonSupported: support.supported };
   }
   /** V18 WP-P1: `progress.read.channels`: every challenge of the run by id, plus the caller's binding layer. */
   private progressChannels(binding: Binding): { challenges: Record<string, Omit<ChallengeChannelSnapshot, 'challenge'>>; binding: BindingChannelSnapshot } {
@@ -4712,7 +4835,9 @@ export class ControlService {
     if (resource.state === 'settled') return;
     resource.state = result === 'cleanup_unknown' ? 'unknown' : 'settled';
     resource.result = result;
-    if (!resource.hadCleanupUnknown) this.countSettled(resource, result, exitCode, jobTerminalConfirmed);
+    // The one settle that is counted: a late cleanup confirmation after `cleanup_unknown` has hadCleanupUnknown set and counts nowhere (V21 experiments included).
+    const counted = !resource.hadCleanupUnknown;
+    if (counted) this.countSettled(resource, result, exitCode, jobTerminalConfirmed);
     if (resource.state === 'unknown') resource.hadCleanupUnknown = true;
     if ((resource.tool === 'http.request' || resource.tool === 'http.batch') && resource.state === 'settled' && resource.challengeId) this.httpLedger.settled(resource.challengeId, result);
     clearTimeout(resource.timer);
@@ -4725,6 +4850,7 @@ export class ControlService {
       callID: resource.callID, tool: resource.tool, job: resource.job, result,
       ...(exitCode !== undefined ? { exitCode } : {}), ...(streams ? { streams } : {}), outcomeFingerprint
     });
+    if (counted && result !== 'cleanup_unknown') this.noteSettledExperiment(resource, result, jobTerminalConfirmed, settledSeq, outcomeFingerprint);
     // r36: captured outputs take the exact seq returned by `tool.settled` (immune to synchronous onAudit re-entry);
     // a job ref becomes citable only when `jobs.waitSettled` confirms a known terminal result (never on outer catch or cleanup_unknown).
     // V14: readable unpublished by a Recovery Critic (opt-in) only when the whole call ended by itself with a known cleanup.

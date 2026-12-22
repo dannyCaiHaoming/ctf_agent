@@ -30,7 +30,7 @@ import { classifyRootResult, canSettleRoot, trailingContinuableTurns, trailingLe
 import { ProgressLedger } from './progress-ledger.js';
 import { startControlRpc } from './control-rpc.js';
 import { loadLocalEnv } from '../../cli/src/composition/localEnv.js';
-import { loadReleaseProfile, effectiveContext, effectiveDeployment, dispatchReserveFits, STOP_GATE_MAX_CONTINUATIONS, STOP_GATE_MIN_CRITIC_MS, type HardeningBudget, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
+import { loadReleaseProfile, effectiveContext, effectiveDeployment, dispatchReserveFits, type HardeningBudget, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
 
 /** V15: exported v2 messages (`NormalizedMessage`) feed the root classifier unchanged; this fails to compile otherwise. */
 export const ROOT_RESULT_ACCEPTS_V2_MESSAGES: NormalizedMessage[] extends Parameters<typeof classifyRootResult>[0] ? true : never = true;
@@ -108,7 +108,7 @@ export function hardeningBudget(budget: ReleaseProfile['budget']): HardeningBudg
   for (const key of HARDENING_BUDGET_KEYS) if (budget[key] !== undefined) (out as Record<string, unknown>)[key] = budget[key];
   return out;
 }
-const HARDENING_BUDGET_KEYS = ['verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'enforceStopGate', 'stopGateMinCriticMs', 'stopGateMaxContinuations',
+const HARDENING_BUDGET_KEYS = ['verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode',
   'roleMaxOutputTokens', 'maxRootContinuations', 'contextPressureWarnRatio', 'contextPressureMinMaxTokens', 'contextClosureMinOutputTokens'] as const satisfies ReadonlyArray<keyof HardeningBudget>;
 
 /**
@@ -793,22 +793,21 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
         idleSource = source;
         rootResult.observedAt = Date.now();
         if (idleSeen >= 2) {
-          // V18 WP-P1: the opt-in stop gate, only here (two stable idles before a completed stop). Budget, deadline and stop reason are rechecked
-          // right before anything is sent; the gate's own decision rechecks the remaining conditions and bounds itself run-wide.
-          if (profile.budget.enforceStopGate === true) {
-            await control.checkBudget(signal);
-            if (runStopReason()) continue;
-            const gate = control.stopGate({ assistantMessageID: rootResult.assistantMessageID, rootComplete: rootResult.completeness === 'complete', outstandingWork: control.hasOutstandingWork(statuses!) });
-            if (gate.action === 'continue') {
-              idleSeen = 0; idleSource = '';
-              mark('stop_gate_continuation', { assistantMessageID: rootResult.assistantMessageID });
-              await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: gate.text }] }, { throwOnError: true, signal });
-              await delay(500, undefined, { signal });
-              continue;
-            }
+          // V21: two stable idles end the round, not the run. Budget, deadline and stop reason are rechecked right before the host evaluates the
+          // round, so no round is recorded for a prompt that a stop reason has already pre-empted.
+          await control.checkBudget(signal);
+          if (runStopReason()) continue;
+          const round = control.hostRoundEnd();
+          if (round.action === 'open_round') {
+            idleSeen = 0; idleSource = '';
+            mark('host_round', { mode: round.mode, assistantMessageID: rootResult.assistantMessageID });
+            await client.session.promptAsync({ sessionID: rootId, agent: COORDINATOR, parts: [{ type: 'text', text: round.text }] }, { throwOnError: true, signal });
+            await delay(500, undefined, { signal });
+            continue;
           }
           control.recordStopReadiness();
-          rootResult.observedAt = Date.now(); frozenRootResult = true; mark('root_idle', { rootResult }); await control.stopAll('completed'); break;
+          control.recordRunEnd(round.endReason);
+          rootResult.observedAt = Date.now(); frozenRootResult = true; mark('root_idle', { rootResult, endReason: round.endReason }); await control.stopAll('completed'); break;
         }
       } else idleSeen = 0;
       await delay(500, undefined, { signal });
@@ -830,6 +829,9 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     options.signal?.removeEventListener('abort', abortLoop);
     if (deadlineTimer) clearTimeout(deadlineTimer);
   }
+  // V21: every path leaves the loop here (stop reasons, error, or a round-based end that already recorded its own reason); the first record wins,
+  // so exactly one `run.end` exists and its reason equals the final stop reason on the non-round paths. Before progress.finalize reads the audit.
+  control.recordRunEnd(control.stopReason ?? 'error');
   await save(join(real.evidence, 'task-executions.json'), control.executionSnapshot());
   try { await control.closeCallbacks(); } catch (cause) { fail('callback_cleanup_error', cause); }
   try { await control.releaseToolContainers(); } catch (cause) { fail('tool_container_cleanup_error', cause); }
@@ -935,7 +937,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   await save(join(real.evidence, 'assets.json'), { productRevision, copies });
   await save(join(real.state, 'run.json'), { runId, status, rootResult, rootSessionId: rootId || null, sessions: [...sessionIds], rootContinuations,
     deadlineMs, agentOptions: merged.effective, configuredAgentModels: merged.models, opencodeVersion: engine.version, model: runModel, configSha256: configDigest(config), productRevision,
-    learning:learningSummary,context,experienceDbMode,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, usageTotal,
+    learning:learningSummary,context,experienceDbMode,deployment:control.deploymentSnapshot(),jobRunner:toolImage?'container':'host',budget: profile.budget, admittedModelCalls: control.admitted, stopReason: control.stopReason ?? null, ...control.lifecycleSnapshot(), usageTotal,
     modelReliability: control.modelReliabilitySummary(status, control.stopReason ?? null), targetUnreachable: control.targetUnreachableSnapshot(),
     warnings: [...callbackSnapshot.warnings, ...outputWarnings], paths: real, timeline });
   return { code: status === 'completed' ? 0 : 1, status, runDir };

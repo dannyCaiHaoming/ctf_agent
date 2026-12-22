@@ -210,7 +210,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowHttpBodyPacing', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs', 'solverClosureAfterTurnMs', 'solverClosureGraceCalls', 'solverClosureGraceMs',
     'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification',
     'minDispatchRemainingMs', 'allowAsyncJobs', 'allowParallelStaticAnalysis', 'staticAnalystMaxModelCalls', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary',
-    'verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'enforceStopGate', 'stopGateMinCriticMs', 'stopGateMaxContinuations', 'roleMaxOutputTokens', 'maxRootContinuations',
+    'verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'roleMaxOutputTokens', 'maxRootContinuations',
     'contextPressureWarnRatio', 'contextPressureMinMaxTokens', 'contextClosureMinOutputTokens']);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
@@ -280,12 +280,6 @@ export interface HardeningBudget {
   solverTurnMaxJobs?: number;
   /** Stagnation streak key: `outcome_only` (default) or `family_and_outcome` (host-bounded call-family fingerprint plus outcome). */
   stagnationMode?: 'outcome_only' | 'family_and_outcome';
-  /** Opt-in bounded host continuation at the normal root completion while stop-readiness blockers remain. Absent/false only records readiness. */
-  enforceStopGate?: boolean;
-  /** Least remaining time (30000..600000 ms, default 120000) for the stop gate to ask for one more review round. */
-  stopGateMinCriticMs?: number;
-  /** Run-wide stop-gate continuations (0..2, default 1), counted apart from root truncation continuations. */
-  stopGateMaxContinuations?: number;
   /** Per-role output-token caps (256..131072); they only tighten the admission cap, never raise it. */
   roleMaxOutputTokens?: Partial<Record<HardeningRole, number>>;
   /** Root continuations (0..5). Absent keeps length-only continuation up to 2; configured counts length and empty stop together, 0 turns both off. */
@@ -300,8 +294,6 @@ export interface HardeningBudget {
    */
   contextClosureMinOutputTokens?: number;
 }
-export const STOP_GATE_MIN_CRITIC_MS = { min: 30_000, max: 600_000, default: 120_000 } as const;
-export const STOP_GATE_MAX_CONTINUATIONS = { min: 0, max: 2, default: 1 } as const;
 export const ROLE_MAX_OUTPUT_TOKENS = { min: 256, max: 131_072 } as const;
 export const MAX_ROOT_CONTINUATIONS_LIMIT = 5;
 /** V19 Batch 4a: allowed range of `budget.contextPressureWarnRatio` (exclusiveMin, max]; absent disables ratio warnings. */
@@ -318,9 +310,6 @@ export function hardeningBudgetError(budget: Record<string, unknown>): string | 
   if (budget.verificationJobReserve !== undefined && !(jobsKnown && int(budget.verificationJobReserve, 0, (maxJobs as number) - 1))) return 'budget.verificationJobReserve';
   if (budget.solverTurnMaxJobs !== undefined && !(jobsKnown && int(budget.solverTurnMaxJobs, 1, maxJobs as number))) return 'budget.solverTurnMaxJobs';
   if (budget.stagnationMode !== undefined && budget.stagnationMode !== 'outcome_only' && budget.stagnationMode !== 'family_and_outcome') return 'budget.stagnationMode';
-  if (budget.enforceStopGate !== undefined && typeof budget.enforceStopGate !== 'boolean') return 'budget.enforceStopGate';
-  if (budget.stopGateMinCriticMs !== undefined && !int(budget.stopGateMinCriticMs, STOP_GATE_MIN_CRITIC_MS.min, STOP_GATE_MIN_CRITIC_MS.max)) return 'budget.stopGateMinCriticMs';
-  if (budget.stopGateMaxContinuations !== undefined && !int(budget.stopGateMaxContinuations, STOP_GATE_MAX_CONTINUATIONS.min, STOP_GATE_MAX_CONTINUATIONS.max)) return 'budget.stopGateMaxContinuations';
   if (budget.maxRootContinuations !== undefined && !int(budget.maxRootContinuations, 0, MAX_ROOT_CONTINUATIONS_LIMIT)) return 'budget.maxRootContinuations';
   const ratio = budget.contextPressureWarnRatio;
   if (ratio !== undefined && !(typeof ratio === 'number' && Number.isFinite(ratio)

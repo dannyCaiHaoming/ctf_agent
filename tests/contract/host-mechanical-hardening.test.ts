@@ -532,76 +532,8 @@ describe('V18 stop readiness', () => {
     await call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X', skip_review_reason: 'deadline reached' });
     service.recordStopReadiness(); service.recordStopReadiness();
     expect(audit('stop.readiness')).toHaveLength(1);
-    expect(audit('stop.readiness')[0]!.detail).toMatchObject({ status: 'blocked', activeChannels: true, skipReviewUsedWithActiveChannels: true, enforced: false,
+    expect(audit('stop.readiness')[0]!.detail).toMatchObject({ status: 'blocked', activeChannels: true, skipReviewUsedWithActiveChannels: true,
       blockers: { no_critic_review: 2 }, exemptChallenges: 0, blockedChallenges: 2 });
-  });
-});
-
-describe('V18 stop gate', () => {
-  const ask = (service: ControlService, extra: Partial<Parameters<ControlService['stopGate']>[0]> = {}) =>
-    service.stopGate({ assistantMessageID: 'a1', rootComplete: true, outstandingWork: false, ...extra });
-
-  it('disabled by default: no gate, no audit', () => {
-    const { service, audit } = hostFixture();
-    expect(ask(service)).toEqual({ action: 'stop', reason: 'disabled' });
-    expect(audit('stop.gate')).toEqual([]);
-  });
-
-  it('one aggregated continuation for a stop without a Critic note, then exhausted; every evaluation is audited', async () => {
-    const { service, note, audit } = hostFixture({ budget: { enforceStopGate: true } });
-    const q = await note('recon-x', QUESTION);
-    const first = ask(service);
-    expect(first.action).toBe('continue');
-    const text = (first as { text: string }).text;
-    expect(text).toMatch(/^\[CTF host stop gate\]/);
-    expect(text).toContain(`X: no_critic_review=1, open_questions=1 [${q.id}]`);
-    expect(text).toContain('Y: no_critic_review=1');
-    expect(ask(service, { assistantMessageID: 'a2' })).toEqual({ action: 'stop', reason: 'exhausted' });
-    expect(audit('stop.gate').map(a => (a.detail as any).action)).toEqual(['continue', 'stop']);
-  });
-
-  it('same assistant and unchanged blockers exit; a changed source may continue again within the hard limit', async () => {
-    const { service, note } = hostFixture({ budget: { enforceStopGate: true, stopGateMaxContinuations: 2 } });
-    await note('recon-x', QUESTION);
-    expect(ask(service).action).toBe('continue');
-    expect(ask(service)).toEqual({ action: 'stop', reason: 'same_assistant' });
-    expect(ask(service, { assistantMessageID: 'a2' })).toEqual({ action: 'stop', reason: 'unchanged' });
-    await note('recon-x', { slot: 'questions', text: 'another synthetic question' });
-    expect(ask(service, { assistantMessageID: 'a3' }).action).toBe('continue');
-    await note('recon-x', { slot: 'questions', text: 'third synthetic question' });
-    expect(ask(service, { assistantMessageID: 'a4' })).toEqual({ action: 'stop', reason: 'exhausted' });
-  });
-
-  it('never continues past a stopping run, an incomplete root, outstanding work, a disabled Critic or too little time', async () => {
-    expect(ask(hostFixture({ budget: { enforceStopGate: true } }).service, { rootComplete: false })).toEqual({ action: 'stop', reason: 'root_incomplete' });
-    expect(ask(hostFixture({ budget: { enforceStopGate: true } }).service, { outstandingWork: true })).toEqual({ action: 'stop', reason: 'outstanding_work' });
-    expect(ask(hostFixture({ budget: { enforceStopGate: true }, expiresInMs: 60_000 }).service)).toEqual({ action: 'stop', reason: 'min_critic_time' });
-    expect(ask(hostFixture({ budget: { enforceStopGate: true, minDispatchRemainingMs: 600_000 }, expiresInMs: 300_000 }).service)).toEqual({ action: 'stop', reason: 'dispatch_reserve' });
-    const disabled = hostFixture({ budget: { enforceStopGate: true }, disabledRoles: ['recovery-critic'] });
-    await disabled.note('recon-x', QUESTION);
-    expect(ask(disabled.service)).toEqual({ action: 'stop', reason: 'critic_unavailable' });
-    const stopping = hostFixture({ budget: { enforceStopGate: true } });
-    await stopping.service.stopAll('deadline');
-    expect(ask(stopping.service)).toEqual({ action: 'stop', reason: 'run_stopping' });
-    const calls = hostFixture({ budget: { enforceStopGate: true, maxModelCalls: 1 } });
-    (calls.service as any).admitted = 1;
-    expect(ask(calls.service)).toEqual({ action: 'stop', reason: 'model_calls' });
-  });
-
-  it('multi-challenge: exempt challenges are skipped; all exempt or ready lets the stop proceed', async () => {
-    const { service, note, critic } = hostFixture({ budget: { enforceStopGate: true } });
-    const reach = vi.spyOn((service as any).reachability, 'snapshot').mockReturnValue({ Y: { active: true } });
-    await note('recon-x', QUESTION);
-    const r = ask(service);
-    expect(r.action).toBe('continue');
-    expect((r as { text: string }).text).not.toContain('Y:');
-    reach.mockReturnValue({ X: { active: true }, Y: { active: true } });
-    expect(ask(service, { assistantMessageID: 'a2' })).toEqual({ action: 'stop', reason: 'all_exempt' });
-    const ready = hostFixture({ budget: { enforceStopGate: true } });
-    await ready.critic(); await ready.critic({ challenge: 'Y' });
-    expect(ready.service.stopReadiness('X').status).toBe('ready');
-    expect(ask(ready.service)).toEqual({ action: 'stop', reason: 'ready' });
-    void critic;
   });
 });
 
@@ -698,9 +630,6 @@ describe('V18 provenance and hardening budget validation', () => {
     expect(hardeningBudgetError({ maxToolJobs: 3, solverTurnMaxJobs: 0 })).toBe('budget.solverTurnMaxJobs');
     expect(hardeningBudgetError({ maxToolJobs: 3, solverTurnMaxJobs: 4 })).toBe('budget.solverTurnMaxJobs');
     expect(hardeningBudgetError({ stagnationMode: 'family' })).toBe('budget.stagnationMode');
-    expect(hardeningBudgetError({ enforceStopGate: 1 })).toBe('budget.enforceStopGate');
-    expect(hardeningBudgetError({ stopGateMinCriticMs: 29_999 })).toBe('budget.stopGateMinCriticMs');
-    expect(hardeningBudgetError({ stopGateMaxContinuations: 3 })).toBe('budget.stopGateMaxContinuations');
     expect(hardeningBudgetError({ maxRootContinuations: 6 })).toBe('budget.maxRootContinuations');
     expect(hardeningBudgetError({ roleMaxOutputTokens: { recon: 255 } })).toBe('budget.roleMaxOutputTokens.recon');
     expect(hardeningBudgetError({ roleMaxOutputTokens: { nobody: 1_000 } })).toBe('budget.roleMaxOutputTokens.unknown');

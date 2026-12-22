@@ -78,7 +78,7 @@ sequenceDiagram
     RPC->>C: handle(sessionID, operation, input, signal)
     C-->>P: allow / deny / result
     L->>OC: 主迴圈輪詢 session.status / messages
-    L->>C: checkBudget / reliability / stopGate
+    L->>C: checkBudget / reliability / hostRoundEnd
     L->>C: stopAll(reason)
     L->>FS: 匯出 evidence/* 與 state/run.json、progress.jsonl
     L->>OC: engine.close()
@@ -140,7 +140,7 @@ Run 目錄大致長這樣：
 2. 若已有 challenge 標記 solved 且 eager learning 尚未失敗，先抓 `learningInputs(true)`（失敗只記錄 `learning_input_error`，不中斷 run）。
 3. 讀 `client.session.status()`，再看 `control.checkModelReliabilityDetailed()`；子會話可靠性失敗可被隔離並喚醒父會話，根會話或超額失敗則停止 run。
 4. 根會話 idle 時拉 messages，交給 `classifyRootResult()` 判斷完成度；處理 `finish=length` 或空正文的 continuation（受 profile 開關與次數限制）。
-5. `idleSeen >= 2`（連續兩次相同 idle 且無 outstanding work）才視為可收尾；若有 stop gate，先檢查是否要求再繼續一次。
+5. `idleSeen >= 2`（連續兩次相同 idle 且無 outstanding work）只代表**本回合結束**。重查預算與停止原因後，由 `control.hostRoundEnd()` 依宿主事實決定開下一回合（送出 `[CTF host round N]`）或結束 run；決策表在 [run-lifecycle.ts](../../apps/launcher/src/run-lifecycle.ts)，設計見 [V21](../superpowers/specs/2026-12-22-design-v21-host-owned-run-lifecycle.md)。
 6. 外部取消或 deadline 會 abort 主迴圈中被阻塞的 SDK 呼叫，走 `stopFor()` 的 graceful stop；其他錯誤走 `stopAll('error')` 並記錄 `error` timeline。
 
 ### 階段 6：收尾與證據
@@ -230,6 +230,7 @@ Run 目錄大致長這樣：
 ## 6. 停止、完成與可信結果
 
 - `stopAll(reason)` 先標記 `stopReason`、把 running／starting 的 execution 標為 cancelled、清 pending／declarations、把 active binding 標成 stopped、記錄 `stop_marked`，再取消 resources 並逐一 abort 所有 session。之後任何 hook 都拒絕。
+- 模型不能結束 run：`stop_and_report`、`stop_reason_code` 與 stop readiness 只是紀錄。每個 run 恰好寫一筆 `run.end`，其 `endReason` 由宿主計算，也寫入 `state/run.json`。`status=completed` 不代表解出，解出只看可信回執。
 - `checkBudget()` 只讀 SDK messages 觀測用量；`model-reliability.ts` 另外追蹤請求／串流逾時、provider retry、子會話失敗容忍度與隔離。子會話可被停止而 run 繼續，根會話失敗或超額失敗才停止整個 run。
 - 工作簿（`workbook.ts`、`experience-store.ts`）保留模型提出的 facts／hypotheses／refuted／questions／candidate，由宿主投影、去敏並標記證據出處；`progress.note` 是流程檢查點，不是成功的依據。
 - `completion.request` 只接受 coordinator 對明確 challenge/version 的請求；宿主重新核對固定候選位元組、Verifier 結果與平台／oracle 回執。只有權威 `accepted` 才能把整題記為 `solved`；未知結果要暫停，不可盲目重送。

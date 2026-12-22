@@ -4,6 +4,7 @@ import { basename, join } from 'node:path';
 import type { AuditRecord } from './control-service.js';
 import { isWorkbookRefutation, parseStoredWorkbookInvalidates } from './experience-store.js';
 import { CRITIC_INVALIDATED_BY_MAX } from './workbook.js';
+import { ROUND_MODES, isRunEndReason } from './run-lifecycle.js';
 
 export interface ToolArgumentSummary {
   summary: Record<string, unknown>;
@@ -48,6 +49,8 @@ interface LedgerNote {
   unverified_risks?: string[];
   /** V18 WP-P2: Recovery Critic only; with a mode, review coverage follows the listed reviewed_ids alone (see criticReviewOf). */
   review_mode?: ReviewMode;
+  /** V21: the host's check of `stop_reason_code` against its own facts (the five checkable codes only); written by the control service, not by a role. */
+  stopReasonSupported?: boolean;
 }
 export const STOP_REASON_CODES = ['solved', 'target_unreachable', 'budget_exhausted', 'time_reserve', 'channels_exhausted', 'hypotheses_exhausted', 'capability_gap', 'other'] as const;
 export type StopReasonCode = typeof STOP_REASON_CODES[number];
@@ -246,7 +249,8 @@ function ledgerNote(detail: Record<string, unknown>, redactions: readonly string
     ...(typeof detail.skip_review_reason === 'string' && detail.skip_review_reason ? { skip_review_reason: shortText(detail.skip_review_reason, redactions, PROGRESS_NOTE_SKIP_REASON_CHARS) } : {}),
     ...(typeof detail.stop_reason_code === 'string' && (STOP_REASON_CODES as readonly string[]).includes(detail.stop_reason_code) ? { stop_reason_code: detail.stop_reason_code as StopReasonCode } : {}),
     ...(Array.isArray(detail.unverified_risks) ? { unverified_risks: detail.unverified_risks.filter((r): r is string => typeof r === 'string' && r.length > 0).slice(0, PROGRESS_NOTE_RISKS_MAX).map(r => shortText(r, redactions, PROGRESS_NOTE_RISK_CHARS)) } : {}),
-    ...(typeof detail.review_mode === 'string' && (REVIEW_MODES as readonly string[]).includes(detail.review_mode) ? { review_mode: detail.review_mode as ReviewMode } : {})
+    ...(typeof detail.review_mode === 'string' && (REVIEW_MODES as readonly string[]).includes(detail.review_mode) ? { review_mode: detail.review_mode as ReviewMode } : {}),
+    ...(typeof detail.stopReasonSupported === 'boolean' ? { stopReasonSupported: detail.stopReasonSupported } : {})
   };
 }
 
@@ -486,6 +490,27 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       return facts;
     }
     case 'root.continuation': return pick(detail, ['sequence', 'assistantMessageID', 'trigger'], redactions);
+    case 'run.round': {
+      // V21: host round facts, integers and a closed mode only.
+      const facts: Record<string, unknown> = {};
+      if (typeof detail.mode === 'string' && (ROUND_MODES as readonly string[]).includes(detail.mode)) facts.mode = detail.mode;
+      for (const key of ['round', 'remainingMs', 'previousExperiments', 'distinctOutcomes', 'noProgressRounds'] as const) {
+        const v = detail[key];
+        if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) facts[key] = v;
+      }
+      return facts;
+    }
+    case 'run.end': {
+      // V21: the one host end record; endReason and lastStopReasonCode come from fixed vocabularies, anything else is dropped.
+      const facts: Record<string, unknown> = {};
+      if (isRunEndReason(detail.endReason)) facts.endReason = detail.endReason;
+      if (typeof detail.lastStopReasonCode === 'string' && (STOP_REASON_CODES as readonly string[]).includes(detail.lastStopReasonCode)) facts.lastStopReasonCode = detail.lastStopReasonCode;
+      for (const key of ['rounds', 'remainingMs', 'noProgressRounds', 'experiments'] as const) {
+        const v = detail[key];
+        if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) facts[key] = v;
+      }
+      return facts;
+    }
     case 'knowledge.funnel': {
       // V18 WP-P3: the fixed aggregate only (knowledge-funnel/v1): counts, bounded rates and one boolean; anything else is dropped.
       const facts: Record<string, unknown> = {};
@@ -531,6 +556,8 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'completion.saved') return `completion ${String(facts.businessOutcome ?? facts.state ?? 'saved')}${facts.solved === true ? ' solved' : ''}`;
   if (record.op === 'stop.readiness') return `stop readiness: ${String(facts.status ?? 'unknown')}`;
   if (record.op === 'stop.gate') return `stop gate: ${String(facts.action ?? 'observed')}${typeof facts.reason === 'string' ? ` (${facts.reason})` : ''}`;
+  if (record.op === 'run.round') return `host round #${String(facts.round ?? '')} (${String(facts.mode ?? 'observed')}): previous experiments ${String(facts.previousExperiments ?? 'unknown')}`;
+  if (record.op === 'run.end') return `run end: ${String(facts.endReason ?? 'unknown')}`;
   if (record.op === 'root.continuation') return `root length continuation #${String(facts.sequence ?? '')}`;
   if (record.op === 'knowledge.funnel') return `knowledge funnel: delivered ${String(facts.delivered ?? 'unknown')}, read ${String(facts.read ?? 'unknown')} of ${String(facts.suggested ?? 'unknown')} suggested`;
   if (record.op === 'task.completion') return `child task ${String(facts.state ?? 'completed')}`;
@@ -971,6 +998,14 @@ function workbookExits(live: readonly ProgressEvent[]): string {
 }
 const OPEN_IDS_MAX = 32;
 
+/** V21: the host's own end record, rendered apart from any role claim; a run from before V21 has no `run.end` and says so. */
+function hostEnd(end: ProgressEvent | undefined, complete: boolean): string {
+  if (!complete) return 'unavailable';
+  if (!end) return 'none（V21 之前的 run，或未寫入 run.end）';
+  const facts = object(end.facts), n = (key: string) => typeof facts[key] === 'number' ? String(facts[key]) : 'unknown';
+  return `endReason=${typeof facts.endReason === 'string' ? facts.endReason : 'unknown'}（seq ${seqOf(end)}）; 宿主回合=${n('rounds')}; 連續無進展=${n('noProgressRounds')}; 已結算實驗=${n('experiments')}`;
+}
+
 /** Terminal evidence (design §3.6): fixed vocabulary, counts and seq only; never echoes note or candidate free text. */
 function terminalEvidence(events: readonly ProgressEvent[], summary: FinalSummary): string[] {
   const live = events.filter(event => event.status !== 'denied');
@@ -1012,6 +1047,7 @@ function terminalEvidence(events: readonly ProgressEvent[], summary: FinalSummar
   return ['## 終態證據', '', '> 宿主事實與角色判斷分欄記錄，不合併成單一結論；只列固定詞彙、計數與 seq，不輸出 note 或候選自由文字。`root_idle` 不在事件流中，以 state/run.json 為準。',
     '> 缺值三分：`0` 是來源完整而無事件；`unavailable` 是來源缺失；`unknown` 是有事件但無法判定。', '',
     `- Host 終態: reason=${complete ? `${vocab(object(stop.facts).reason, STOP_REASONS)}（seq ${seqOf(stop)}）` : 'unavailable'}; status=${vocab(summary.status, RUN_STATUSES)}`,
+    `- Host run 生命週期（宿主事實）: ${hostEnd(complete ? live.findLast(event => event.op === 'run.end') : undefined, complete)}`,
     `- Coordinator 路由（角色決策，非宿主事實）: decisions=${complete ? coordinator.length : 'unavailable'}; 最後一筆 ${route}`,
     `- 角色歸因（各角色自述的 capabilityGap，未經驗證）: ${attribution('Coordinator', coordinator)}; ${attribution('Critic', critic)}`,
     `- 已到達階段（宿主事實，取最高者）: **${stage}**; candidates=${counted(candidates, 'package.published')}; verifications=${counted(verifications, 'verification.registered')}; completions=${counted(completions, 'completion.saved')}`,
@@ -1032,7 +1068,7 @@ function noteSkipReview(note: LedgerNote): string {
 }
 /** V18: the closed stop reason code (a role claim, not a host fact) and the cleaned unverified risks. */
 function noteStopFacts(note: LedgerNote): string {
-  return `${note.stop_reason_code ? `；停止原因碼（角色自述）：${note.stop_reason_code}` : ''}${note.unverified_risks?.length ? `；未驗證風險：${note.unverified_risks.map((r, i) => `(${i + 1}) ${r}`).join(' ')}` : ''}`;
+  return `${note.stop_reason_code ? `；停止原因碼（角色自述）：${note.stop_reason_code}${note.stopReasonSupported === undefined ? '' : note.stopReasonSupported ? '（宿主核對：相符）' : '（宿主核對：不符）'}` : ''}${note.unverified_risks?.length ? `；未驗證風險：${note.unverified_risks.map((r, i) => `(${i + 1}) ${r}`).join(' ')}` : ''}`;
 }
 
 export function renderProgressMarkdown(events: readonly ProgressEvent[], summary: FinalSummary): string {

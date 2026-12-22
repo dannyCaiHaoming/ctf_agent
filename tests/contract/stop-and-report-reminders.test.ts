@@ -7,6 +7,7 @@ import {ControlService, type RunBudget} from '../../apps/launcher/src/control-se
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createBoundHostFixture, type BoundHostOptions } from './helpers/native-dispatch-fixture.js';
+import { withoutStopNotice } from './helpers/stop-notice.js';
 
 // Coordinator stop_and_report reminders (V17-P2, split from review-closure-and-warnings to stay under 1,200 lines): the r21 §3 and
 // r28 reminders for open hypotheses, open questions and post-Critic progress, the V12-3 time left for a Critic re-review, and the
@@ -48,7 +49,7 @@ const OPEN_QUESTION = {slot: 'questions', text: 'synthetic question that would s
 
 describe('r21 §3: stop_and_report reminders for open hypotheses and post-Critic workbook progress', () => {
   const stop = (call: ReturnType<typeof serviceFixture>['call'], args: Record<string, unknown> = {}) =>
-    call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X', ...args});
+    withoutStopNotice(call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X', ...args}));
   const critic = (call: ReturnType<typeof serviceFixture>['call'], args: Record<string, unknown> = {}) =>
     call('critic', 'progress.note', {stage: 'recovery', route: 'continue', summary: 'synthetic review', challenge: 'X', ...args});
 
@@ -120,7 +121,7 @@ describe('r21 §3: stop_and_report reminders for open hypotheses and post-Critic
   // r28: with no applicable Critic note for a challenge, working-role facts/hypotheses get a non-blocking reminder.
   const NO_CRITIC = 'no applicable recovery-critic note yet';
   const stopAll = (call: ReturnType<typeof serviceFixture>['call']) =>
-    call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop'});
+    withoutStopNotice(call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop'}));
 
   it('r28: an empty workbook or only Coordinator questions does not trigger the no-Critic reminder', async () => {
     const {call} = serviceFixture();
@@ -170,7 +171,7 @@ describe('V12-3 stop warning states the time left for a Critic re-review', () =>
     const f = hostFixture({ budget, ids: ['X'], expiresInMs: RESERVE + remainingMinutes * 60_000 + 30_000 });
     await f.call('critic', 'progress.note', { stage: 'recovery', route: 'continue', summary: 'synthetic review', challenge: 'X' });
     await f.call('solver-X', 'recon.note', { slot: 'facts', text: 'synthetic fact after the review' });
-    const reply = await f.call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X', ...extra });
+    const reply = await withoutStopNotice(f.call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X', ...extra }));
     return (reply.warnings ?? []) as string[];
   }
 
@@ -199,7 +200,7 @@ describe('V12-3 stop warning states the time left for a Critic re-review', () =>
         else await f.call('solver-X', 'recon.note', { slot: step, text: `synthetic ${step} entry`, ...(step === 'hypotheses' ? { status: 'open' } : {}) });
       }
       const time = (await f.call('root', 'progress.read')).timeReserve?.X;
-      const reply = await f.call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X', ...extra });
+      const reply = await withoutStopNotice(f.call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X', ...extra }));
       return { warnings: (reply.warnings ?? []) as string[], time };
     }
     // The shorter reserve is the one in force while the challenge has no candidate.
@@ -311,7 +312,7 @@ describe('stage-1 optimizations: solved stop_and_report silencing and wrong_answ
     await exec('solver', 'recon.note', { slot: 'candidate', status: 'proposed', text: 'proposed candidate', evidence_refs: [pub.ref] });
 
     // Before c1 is solved, stop_and_report warns for both c1 and c2.
-    const before = await exec('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'pre-solve check' });
+    const before = await withoutStopNotice(exec('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'pre-solve check' }));
     expect((before.warnings as string[]).some(w => w.startsWith('c1:'))).toBe(true);
     expect((before.warnings as string[]).some(w => w.startsWith('c2:'))).toBe(true);
 
@@ -332,10 +333,10 @@ describe('stage-1 optimizations: solved stop_and_report silencing and wrong_answ
     expect(completed.candidateFacts).toBeUndefined();
 
     // After c1 is confirmed solved, c1-scoped stop_and_report emits no warnings, while run-scoped still warns on unsolved c2.
-    const afterC1 = await exec('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', challenge: 'c1', summary: 'c1 solved' });
+    const afterC1 = await withoutStopNotice(exec('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', challenge: 'c1', summary: 'c1 solved' }));
     expect(afterC1.warnings).toBeUndefined();
 
-    const afterRun = await exec('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'run finalize' });
+    const afterRun = await withoutStopNotice(exec('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'run finalize' }));
     expect((afterRun.warnings as string[]).some(w => w.startsWith('c1:'))).toBe(false);
     expect((afterRun.warnings as string[]).some(w => w.startsWith('c2:'))).toBe(true);
   });

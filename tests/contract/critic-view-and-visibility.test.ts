@@ -13,6 +13,8 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createSwitchFixture, createBoundHostFixture, type BoundHostOptions } from './helpers/native-dispatch-fixture.js';
 import { messageOf } from './helpers/control-service-harness.js';
 import { createWorkbookViewFixture, testedPremises as tested } from './helpers/workbook-view-fixture.js';
+import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
+import { withoutStopNotice } from './helpers/stop-notice.js';
 
 // Critic view and mechanical visibility (V17-P2): the r22 Recovery Critic view budget and entry-level delta rebuild, the r32 time
 // reserve fact and Critic redirect reminder, the V12-3 intake/progress.read visibility, the V14.1 switch projections
@@ -59,7 +61,7 @@ function fixture({challenges = ['X', 'Y'], budget = {}, remainingMs = 30 * MIN, 
   const candidate = (c: string, text = `synthetic candidate ${SECRET} ${RUN_SECRET}`) => note(`solver-${c}`, {slot: 'candidate', text});
   const withdraw = (c: string, id: number) => note(`solver-${c}`, {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: id});
   const criticNote = (args: Record<string, unknown>) => call('critic', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'synthetic review', ...args});
-  const stop = (args: Record<string, unknown> = {}) => call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', ...args});
+  const stop = (args: Record<string, unknown> = {}) => withoutStopNotice(call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', ...args}));
   const read = () => call('root', 'progress.read', {});
   const remaining = (ms: number) => { now = expiresAt - ms; };
   const advance = (ms: number) => { now += ms; };
@@ -154,12 +156,12 @@ const readReserve = (active: boolean, mode: 'full' | 'no_candidate', remainingMs
 };
 
 describe('r32 §2.1: one time_reserve fact, instantaneous header vs one-way solver closure', () => {
-  it('without solverClosureReserveMs neither the header nor progress.read carries a time reserve', async () => {
+  it('without solverClosureReserveMs the header and progress.read state an unconfigured, inactive reserve (V21 §5)', async () => {
     const f = fixture();
     await f.note('recon-X', {slot: 'facts', text: 'synthetic fact'});
-    for (const session of ['root', 'critic']) expect(await f.header('X', session)).not.toHaveProperty('time_reserve');
+    for (const session of ['root', 'critic']) expect((await f.header('X', session)).time_reserve).toEqual({configured: false, active: false});
     const read = await f.read();
-    expect(read).not.toHaveProperty('timeReserve');
+    expect(read.timeReserve).toEqual({configured: false, active: false});
     expect(read).toHaveProperty('completion');
     expect(read).toHaveProperty('callback');
   });
@@ -350,7 +352,7 @@ describe('r32 §2.4: Critic redirect with required_checks and no later domain-so
     const warned = await f.stop({challenge: 'X'});
     expect(warned.warnings).toEqual([expected]);
     const audited = f.service.audit.filter(r => r.op === 'progress.note' && r.role === 'coordinator').at(-1)!;
-    expect((audited.detail as any).warnings).toEqual([expected]);
+    expect((audited.detail as any).warnings).toEqual([expected, STOP_AND_REPORT_NOTICE]);
     // Resuming the older session is not a new registration.
     expect(await f.resume('old-x')).toMatchObject({allowed: true});
     expect(f.service.audit.some(r => r.op === 'dispatch.resume' && r.seq > seq)).toBe(true);

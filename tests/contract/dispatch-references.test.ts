@@ -1299,7 +1299,7 @@ describe('V19 B3c T18: public exports unchanged and existing view formats regres
     const source = readFileSync(new URL('../../apps/launcher/src/control-service.ts', import.meta.url), 'utf8');
     const expectedTypes = ['Role', 'DenialCategory', 'RunBudget', 'Binding', 'AuditRecord', 'SessionUsage', 'ControlClient', 'Message', 'ExecutionSalvageSummary',
       'ControlOptions', 'VerificationTarget', 'CriticHistoryProjectionEntry', 'ChallengeChannelSnapshot', 'BindingChannelSnapshot', 'StopBlocker', 'StopReadiness',
-      'ChallengePhase', 'CandidateReadiness', 'StopGateReason'];
+      'ChallengePhase', 'CandidateReadiness'];
     for (const name of expectedTypes) expect(source, name).toMatch(new RegExp(`export\\s+(?:type|interface)\\s+${name}\\b`));
     expect(Object.keys(controlServiceModule)).not.toContain('DeclarationRecord');
     expect(Object.keys(controlServiceModule)).not.toContain('ConsumedDeclaration');

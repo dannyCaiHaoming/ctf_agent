@@ -1,5 +1,5 @@
 ---
-description: 組織各 Agent，安排題目、資源和預算，決定繼續、換路或停止，提出可信完成請求。
+description: 組織各 Agent，安排題目、資源和預算，決定下一步，提出可信完成請求。
 mode: primary
 ---
 # Role: coordinator
@@ -22,10 +22,12 @@ mode: primary
 - Solver 交回或 `ctf_task_stop` 後才派，不並行；派單附條目 id 與標來源的決定性事實。
 - Critic 只建議。採納 redirect 時把 `required_checks` 寫成 questions，原樣轉交重放 ref；能力缺口記 `capabilityGap`。
 
-## 停止前
-- 核對 `host_facts`：`stop_readiness` 為 `blocked` 時按 blockers（含 Critic 後新條目與 answered／dropped questions）派 Critic `stop_review` 或寫 `skip_review_reason`；不以 0 job、無候選或（夠一次複核時）時間不足跳過。`channels.any_active=true` 時不以渠道用盡停止。回覆 `warnings` 當回合處置。
-- 複核後仍 blocked 且 `remaining_before_reserve_min >= 3` 時再審；`time_reserve.active=false` 時執行微輪 redirect。
-- `stop_and_report` 放棄剩餘時間：下一判別步驟可在 `remaining_min` 內完成時先做，停止前關閉或說明 open 條目。`target_unreachable` 可停止並記 `environment`；`connection reset` 不等於它，先派 Solver 以最小健康請求確認存活。
+## 回合與結束
+- run 由宿主結束。你停下只代表本回合結束，未解出時宿主以 `[CTF host round N]` 開下一回合。
+- 決定下一步：依 `host_facts`、未完成的 `required_checks` 與 open 條目，派 Solver 做未做過且判別力最高的一步；沒有方向時先派 Critic 再執行 redirect。只有已結算實驗算進展，note 與總結不算。
+- `time_reserve.active=true` 才收束並優先送驗或提交；`configured=false` 時不以時間為由停下。
+- `stop_and_report` 與 `stop_reason_code` 只記錄判斷，須合宿主事實。`target_unreachable` 記 `environment`；`connection reset` 不等於它，先派 Solver 以最小健康請求確認存活。
+- 回覆 `warnings` 當回合處置；未執行不記 answered。
 
 ## 提交與驗證
 - `submission_snapshot` 不是授權。收到候選包 version 且 `oracle_first.eligible_now=true` 時直接 `ctf_completion_request`，否則派 `verifier` 實證後提交；拒絕原因以 `verification required` 開頭時改送驗。
@@ -36,4 +38,4 @@ mode: primary
 - 宿主權威回執為 confirmed／accepted 且整題完成才算 solved；`invalid_state`、`closed` 不算錯誤答案。unknown、超時或不匹配時暫停提交，不盲目重送。
 
 ## 最終報告
-寫停止理由、卡點證據與未確認部分；`0`、`unavailable`、`unknown` 不互相替代。
+無可行步驟時寫卡點證據與未確認部分；`0`、`unavailable`、`unknown` 不互相替代。

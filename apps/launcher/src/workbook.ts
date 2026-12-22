@@ -221,10 +221,10 @@ export interface ChallengeProvenance {
   /** V19 B2b: live refutations the host audit considers reviewed (missing provenance is fail-closed false). */
   reviewedRefutationIds?:ReadonlySet<number>;
 }
-/** r32: instantaneous host time-reserve fact of a challenge header; present only when solverClosureReserveMs is configured. */
-export interface ChallengeTimeReserveHost {
+/** r32: instantaneous host time-reserve fact of a challenge header; V21: `{configured:false,active:false}` when solverClosureReserveMs is not configured. */
+export type ChallengeTimeReserveHost = {
   active:boolean;mode:'full'|'no_candidate';effective_reserve_ms:number;full_reserve_ms:number;no_candidate_reserve_ms?:number;remaining_before_reserve_min:number;
-}
+} | { configured:false;active:false };
 export interface CoordinatorChallenge {
   id:string;rows:any[];
   host:{submission:unknown;packages:string[];completions:unknown[];executions:Record<string,{total:number;running:number}>;target_unreachable?:{origin:string;first_seen_at:string;count:number;confirmed_at:string};unreviewed_refutations?:number[];time_reserve?:ChallengeTimeReserveHost;channels?:Record<string,unknown>};
