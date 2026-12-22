@@ -13,6 +13,7 @@ vi.mock('@ctf/opencode-bridge', async importOriginal => ({
 
 import { loadReleaseProfile, isBlockedPublicOastHost } from '../../apps/cli/src/composition/releaseProfile.js';
 import { loadChallengeList } from '../../apps/launcher/src/challenges.js';
+import { digest } from '../../apps/launcher/src/investigation-context.js';
 import { prepareRun } from '../../apps/launcher/src/run-prep.js';
 import { CookieJar, createHttpTools } from '../../apps/launcher/src/http-tools.js';
 import { launch } from '../../apps/launcher/src/launch.js';
@@ -21,7 +22,9 @@ import {
   CallbackManager,
   MAX_CALLBACKS_PER_SESSION,
   MAX_EVENT_BYTES,
-  MAX_EVENTS_PER_CHANNEL
+  MAX_EVENTS_PER_CHANNEL,
+  MAX_STATIC_HTTP_ROUTES,
+  MAX_STATIC_HTTP_SERVES_PER_CHANNEL
 } from '../../apps/launcher/src/callback-tools.js';
 import { createPluginHarness, hostPluginOptions, schemaKeys } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
@@ -845,5 +848,276 @@ describe('CAP-1 ControlService read entries', () => {
     expect(delta.body.mode).toBe('delta');
     expect(delta.version).not.toBe(full.version);
     expect(delta.body.state ?? {}).not.toHaveProperty('callback');
+  });
+});
+
+// ---------------------------------------------------------------- V19 Batch 4b (A4)
+// Callback capability snapshot: the set of protocol modes ControlService admits, projected consistently through
+// availability-compatible snapshots and read entries. Fresh objects/arrays per call; no dynamic protocol behaviour.
+
+const REMOTE_CAPABILITIES = {
+  backend: 'remote-http-oast',
+  tcp: { availableModes: ['receive_only'], dynamicProtocol: false, responsesQueuedSemantics: 'not_applicable' },
+  http: { availableModes: ['remote_passive'], dynamicHandler: false, maxStaticServesPerChannel: 0, maxStaticRoutes: 0 }
+} as const;
+
+function localCapabilities(respond: boolean, httpStatic: boolean) {
+  return {
+    backend: 'local-listener',
+    tcp: {
+      availableModes: respond ? ['receive_only', 'static_prefilled_sequence'] : ['receive_only'],
+      dynamicProtocol: false,
+      ...(respond ? { framingModes: ['chunk', 'delimiter', 'byte_count'] } : {}),
+      responsesQueuedSemantics: 'local_socket_write_only'
+    },
+    http: {
+      availableModes: httpStatic ? ['default_empty_200', 'static_single_response', 'static_exact_routes'] : ['default_empty_200'],
+      dynamicHandler: false,
+      maxStaticServesPerChannel: httpStatic ? MAX_STATIC_HTTP_SERVES_PER_CHANNEL : 0,
+      maxStaticRoutes: httpStatic ? MAX_STATIC_HTTP_ROUTES : 0,
+      overflowOrMissStatus: 404
+    }
+  };
+}
+
+describe('V19 Batch 4b T4b-01/02 CallbackManager capability snapshot', () => {
+  it('returns null for disabled, prohibited and missing-backend configurations without capabilities in snapshot()', () => {
+    for (const policy of ['disabled', 'prohibited'] as const) {
+      for (const allowRespond of [false, true]) {
+        for (const allowHttpStatic of [false, true]) {
+          const manager = new CallbackManager({ config: { policy } as never, backend: reservedBackend(), deploymentMode: 'local-docker',
+            allowRespond, allowHttpStatic });
+          expect(manager.availability().status).toBe(policy === 'disabled' ? 'unconfigured' : 'prohibited');
+          expect(manager.capabilitySnapshot()).toBeNull();
+          expect(manager.snapshot()).not.toHaveProperty('capabilities');
+        }
+      }
+    }
+    // C03: policy allowed but backend missing -> availability says available with backend null, capabilities fail closed.
+    for (const allowRespond of [false, true]) {
+      for (const allowHttpStatic of [false, true]) {
+        const manager = new CallbackManager({ config: { policy: 'allowed', returnPath: 'unknown' } as never, backend: reservedBackend(),
+          deploymentMode: 'local-docker', allowRespond, allowHttpStatic });
+        expect(manager.availability()).toEqual({ status: 'available', returnPath: 'unknown', backend: null, allowRespond: false, httpStatic: false });
+        expect(manager.capabilitySnapshot()).toBeNull();
+        expect(manager.snapshot()).not.toHaveProperty('capabilities');
+      }
+    }
+    // Unknown backend values fail closed instead of falling through to the local-listener truth.
+    const unknown = new CallbackManager({ config: { policy: 'allowed', backend: 'unknown', returnPath: 'unknown' } as never,
+      backend: reservedBackend(), deploymentMode: 'local-docker', allowRespond: true, allowHttpStatic: true });
+    expect(unknown.availability().backend).toBe('unknown');
+    expect(unknown.capabilitySnapshot()).toBeNull();
+    expect(unknown.snapshot()).not.toHaveProperty('capabilities');
+  });
+
+  it('C04: remote-http-oast exposes receive_only/remote_passive semantics without local-only fields', () => {
+    for (const deploymentMode of ['local-docker', 'remote-competition', undefined] as const) {
+      for (const allowRespond of [false, true]) {
+        for (const allowHttpStatic of [false, true]) {
+          const manager = new CallbackManager({ config: remote as never, backend: reservedBackend(),
+            ...(deploymentMode ? { deploymentMode } : {}), allowRespond, allowHttpStatic });
+          expect(manager.availability().status).toBe('available');
+          const snapshot = manager.capabilitySnapshot();
+          expect(snapshot).toEqual(REMOTE_CAPABILITIES);
+          expect(snapshot!.tcp).not.toHaveProperty('framingModes');
+          expect(snapshot!.http).not.toHaveProperty('overflowOrMissStatus');
+          expect(manager.snapshot().capabilities).toEqual(REMOTE_CAPABILITIES);
+          expect(manager.snapshot().capabilities).not.toBe(snapshot);
+        }
+      }
+    }
+  });
+
+  it('C05-C10: local-listener follows respondEnabled()/httpStaticEnabled() truth and returns fresh objects and arrays', () => {
+    const cases = [
+      { label: 'C05', deploymentMode: 'local-docker', allowRespond: false, allowHttpStatic: false },
+      { label: 'C06', deploymentMode: 'local-docker', allowRespond: true, allowHttpStatic: false },
+      { label: 'C07', deploymentMode: 'local-docker', allowRespond: false, allowHttpStatic: true },
+      { label: 'C08', deploymentMode: 'local-docker', allowRespond: true, allowHttpStatic: true },
+      { label: 'C09', deploymentMode: 'remote-competition', allowRespond: true, allowHttpStatic: true, effectiveRespond: true, effectiveHttpStatic: false },
+      { label: 'C10', deploymentMode: undefined, allowRespond: true, allowHttpStatic: true, effectiveRespond: true, effectiveHttpStatic: false }
+    ] as const;
+    for (const c of cases) {
+      const manager = new CallbackManager({ config: local as never, backend: reservedBackend(),
+        ...(c.deploymentMode ? { deploymentMode: c.deploymentMode } : {}), allowRespond: c.allowRespond, allowHttpStatic: c.allowHttpStatic });
+      const respond = 'effectiveRespond' in c ? c.effectiveRespond : c.allowRespond;
+      const httpStatic = 'effectiveHttpStatic' in c ? c.effectiveHttpStatic : c.allowHttpStatic;
+      expect(manager.availability().status, c.label).toBe('available');
+      const snapshot = manager.capabilitySnapshot();
+      expect(snapshot, c.label).toEqual(localCapabilities(respond, httpStatic));
+      if (!respond) expect(snapshot!.tcp, c.label).not.toHaveProperty('framingModes');
+      expect(snapshot!.http.overflowOrMissStatus, c.label).toBe(404);
+      expect(manager.snapshot().capabilities, c.label).toEqual(localCapabilities(respond, httpStatic));
+      // Fresh objects and arrays every call: mutating one never leaks into the next snapshot.
+      const again = manager.capabilitySnapshot()!;
+      expect(again, c.label).not.toBe(snapshot);
+      expect(again.tcp, c.label).not.toBe(snapshot!.tcp);
+      expect(again.http, c.label).not.toBe(snapshot!.http);
+      expect(again.tcp.availableModes, c.label).not.toBe(snapshot!.tcp.availableModes);
+      expect(again.http.availableModes, c.label).not.toBe(snapshot!.http.availableModes);
+      expect(manager.snapshot().capabilities, c.label).not.toBe(manager.snapshot().capabilities);
+    }
+  });
+
+  it('T4b-02: availability exact key sets and values stay unchanged; snapshot capabilities match capabilitySnapshot()', () => {
+    for (const [policy, status] of [['disabled', 'unconfigured'], ['prohibited', 'prohibited']] as const) {
+      const manager = new CallbackManager({ config: { policy } as never, backend: reservedBackend(), deploymentMode: 'local-docker',
+        allowRespond: true, allowHttpStatic: true });
+      const availability = manager.availability();
+      expect(availability).toEqual({ status, returnPath: 'not_applicable', backend: null });
+      expect(Object.keys(availability).sort()).toEqual(COMPACT_KEYS);
+      expect(manager.snapshot()).not.toHaveProperty('capabilities');
+    }
+    for (const allowRespond of [false, true]) {
+      for (const allowHttpStatic of [false, true]) {
+        const manager = new CallbackManager({ config: local as never, backend: reservedBackend(), deploymentMode: 'local-docker',
+          allowRespond, allowHttpStatic });
+        const availability = manager.availability();
+        expect(availability).toEqual({ status: 'available', returnPath: 'unknown', backend: 'local-listener',
+          advertiseScope: 'loopback', allowRespond, httpStatic: allowHttpStatic });
+        expect(Object.keys(availability).sort()).toEqual(AVAILABLE_LOCAL_KEYS);
+        expect(manager.snapshot().capabilities).toEqual(manager.capabilitySnapshot());
+      }
+    }
+    const remoteManager = new CallbackManager({ config: remote as never, backend: reservedBackend(), deploymentMode: 'local-docker',
+      allowRespond: true, allowHttpStatic: true });
+    expect(remoteManager.availability()).toEqual({ status: 'available', returnPath: 'unknown', backend: 'remote-http-oast',
+      allowRespond: false, httpStatic: false });
+    expect(Object.keys(remoteManager.availability()).sort()).toEqual(['allowRespond', 'backend', 'httpStatic', 'returnPath', 'status']);
+    expect(remoteManager.snapshot().capabilities).toEqual(remoteManager.capabilitySnapshot());
+  });
+});
+
+describe('V19 Batch 4b T4b-03/04 ControlService capability projections', () => {
+  it('T4b-03: projects the same capability snapshot through intake, progress.read, state, challenge channels and admits matching modes', async () => {
+    const cases = [
+      { deployment: { mode: 'local-docker', callback: local }, budget: { allowCallbackRespond: true, allowCallbackHttpStatic: true }, expected: localCapabilities(true, true) },
+      { deployment: { mode: 'local-docker', callback: local }, budget: { allowCallbackRespond: true }, expected: localCapabilities(true, false) },
+      { deployment: { mode: 'local-docker', callback: local }, budget: { allowCallbackHttpStatic: true }, expected: localCapabilities(false, true) },
+      { deployment: { mode: 'local-docker', callback: local }, budget: {}, expected: localCapabilities(false, false) },
+      { deployment: { mode: 'remote-competition', route: 'public', callback: remote }, budget: { allowCallbackRespond: true, allowCallbackHttpStatic: true }, expected: REMOTE_CAPABILITIES }
+    ];
+    for (const [index, c] of cases.entries()) {
+      const label = `case ${index}`;
+      const { service, store, dispatch: bindChild, bindDirect, exec, prepare } = await capControl(c.deployment, c.budget);
+      const expected = c.expected;
+      expect(service.callbackSnapshot().capabilities, label).toEqual(expected);
+      const channel = service.channelCapabilities(undefined, 'web').challenge!;
+      expect(channel.callback, label).toMatchObject({ status: 'available',
+        tcpModes: expected.tcp.availableModes, httpModes: expected.http.availableModes });
+      const digest = await exec('root', 'progress.read', { limit: 5 }) as Record<string, any>;
+      expect(digest.callbackCapabilities, label).toEqual(expected);
+      expect(digest.channels.challenges.web.callback, label).toMatchObject({ status: 'available',
+        tcpModes: expected.tcp.availableModes, httpModes: expected.http.availableModes });
+
+      const intake = await prepare('root', { placement: 'chat.message', messageID: 'm-root' });
+      expect(intake.body.intake.callback_capabilities, label).toEqual(expected);
+      expect(intake.body.intake.challenges.every((ch: Record<string, unknown>) => !('callback_capabilities' in ch)), label).toBe(true);
+
+      await bindChild('ds', 'domain-solver', 'web');
+      const full = await prepare('ds', { placement: 'chat.message', messageID: 'm-ds' });
+      expect(full.body.mode, label).toBe('full');
+      expect(full.body.state.callback_capabilities, label).toEqual(expected);
+      store!.note({ run: 'run-cap-v1', challenge: 'web', session: 'ds', role: 'domain-solver', call: 'f1', message: 'm1' },
+        { slot: 'facts', text: 'synthetic fact' }, () => true);
+      const delta = await prepare('ds', { placement: 'tool.execute.after', callID: 'c-ds', visibleVersion: full.version });
+      expect(delta.body.mode, label).toBe('delta');
+      expect(delta.body.state ?? {}, label).not.toHaveProperty('callback_capabilities');
+
+      bindDirect('rc', 'recon', 'web');
+      const recon = await prepare('rc', { placement: 'chat.message', messageID: 'm-rc' });
+      expect(recon.body.state.callback_capabilities, label).toEqual(expected);
+      bindDirect('eng', 'engineer', 'web');
+      const engineer = await prepare('eng', { placement: 'chat.message', messageID: 'm-eng' });
+      expect(engineer.body.state, label).not.toHaveProperty('callback_capabilities');
+      expect(engineer.body.state, label).not.toHaveProperty('callback');
+
+      // ControlService admission matches the advertised mode sets: local static TCP/HTTP are admitted only when listed;
+      // remote admits and forwards plain TCP create and refuses local-only static HTTP at the ControlService gate.
+      const responses = [Buffer.from('synthetic').toString('base64')];
+      const httpResponse = { status: 200, content_type: 'text/plain', body_base64: responses[0] };
+      const tcpModes: readonly string[] = expected.tcp.availableModes;
+      const httpModes: readonly string[] = expected.http.availableModes;
+      if (expected.backend === 'local-listener') {
+        if (tcpModes.includes('static_prefilled_sequence')) {
+          await expect(exec('ds', 'callback.create', { protocol: 'tcp', responses }), label).resolves.toMatchObject({ protocol: 'tcp' });
+        } else {
+          await expect(exec('ds', 'callback.create', { protocol: 'tcp', responses }), label).rejects.toThrow('callback respond disabled');
+        }
+        if (httpModes.includes('static_single_response')) {
+          await expect(exec('ds', 'callback.create', { protocol: 'http', http_response: httpResponse }), label).resolves.toMatchObject({ protocol: 'http' });
+        } else {
+          await expect(exec('ds', 'callback.create', { protocol: 'http', http_response: httpResponse }), label).rejects.toThrow('callback http static disabled');
+        }
+      } else {
+        await expect(exec('ds', 'callback.create', { protocol: 'tcp' }), label).resolves.toMatchObject({ protocol: 'tcp' });
+        await expect(exec('ds', 'callback.create', { protocol: 'http', http_response: httpResponse }), label).rejects.toThrow('callback http static disabled');
+      }
+    }
+  });
+
+  it('T4b-04: disabled, prohibited and C03 (available, backend null) omit capability keys with unchanged baseline versions', async () => {
+    // Freeze the clock so cross-budget projections have identical time-derived fields and their version digests are comparable.
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    for (const callback of [{ policy: 'disabled' }, { policy: 'prohibited' }] as const) {
+      const status = callback.policy === 'disabled' ? 'unconfigured' : 'prohibited';
+      const intakeBodies: unknown[] = [];
+      const intakeHashes: string[] = [];
+      const intakeVersions: string[] = [];
+      const fullVersions: string[] = [];
+      const fullStates: unknown[] = [];
+      for (const budget of [{}, { allowCallbackRespond: true, allowCallbackHttpStatic: true }]) {
+        const { service, dispatch: bindChild, exec, prepare } = await capControl({ mode: 'local-docker', callback }, budget);
+        const intake = await prepare('root', { placement: 'chat.message', messageID: 'm-root' });
+        expect(intake.body.intake).not.toHaveProperty('callback_capabilities');
+        expect(intake.body.intake.callback).toEqual({ status, returnPath: 'not_applicable', backend: null });
+        intakeBodies.push(intake.body.intake);
+        intakeHashes.push(digest(intake.body.intake));
+        intakeVersions.push(intake.version);
+        const digestReply = await exec('root', 'progress.read', { limit: 5 }) as Record<string, any>;
+        expect(digestReply).not.toHaveProperty('callbackCapabilities');
+        expect(digestReply.channels.challenges.web.callback).not.toHaveProperty('tcpModes');
+        expect(digestReply.channels.challenges.web.callback).not.toHaveProperty('httpModes');
+        expect(service.callbackSnapshot()).not.toHaveProperty('capabilities');
+        expect(service.channelCapabilities(undefined, 'web').challenge!.callback).not.toHaveProperty('tcpModes');
+        expect(service.channelCapabilities(undefined, 'web').challenge!.callback).not.toHaveProperty('httpModes');
+        await bindChild('ds', 'domain-solver', 'web');
+        const full = await prepare('ds', { placement: 'chat.message', messageID: 'm-ds' });
+        expect(full.body.state).not.toHaveProperty('callback_capabilities');
+        expect(full.body.state.callback).toEqual(intake.body.intake.callback);
+        fullVersions.push(full.version);
+        fullStates.push(full.body.state);
+      }
+      expect(intakeHashes[0]).toBe(intakeHashes[1]);
+      expect(intakeBodies[0]).toEqual(intakeBodies[1]);
+      expect(intakeVersions[0]).toBe(intakeVersions[1]);
+      expect(fullStates[0]).toEqual(fullStates[1]);
+      expect(fullVersions[0]).toBe(fullVersions[1]);
+    }
+    const c03IntakeHashes: string[] = [];
+    const c03IntakeVersions: string[] = [];
+    for (const budget of [{}, { allowCallbackRespond: true, allowCallbackHttpStatic: true }]) {
+      const { service, dispatch: bindChild, exec, prepare } = await capControl({ mode: 'local-docker', callback: { policy: 'allowed' } }, budget);
+      expect(service.callbackSnapshot()).toMatchObject({ status: 'available', backend: null });
+      expect(service.callbackSnapshot()).not.toHaveProperty('capabilities');
+      const intake = await prepare('root', { placement: 'chat.message', messageID: 'm-root' });
+      expect(intake.body.intake).not.toHaveProperty('callback_capabilities');
+      expect(intake.body.intake.callback).toEqual({ status: 'available', returnPath: 'unknown', backend: null, allowRespond: false, httpStatic: false });
+      c03IntakeHashes.push(digest(intake.body.intake));
+      c03IntakeVersions.push(intake.version);
+      const digestReply = await exec('root', 'progress.read', { limit: 5 }) as Record<string, any>;
+      expect(digestReply).not.toHaveProperty('callbackCapabilities');
+      expect(digestReply.channels.challenges.web.callback).not.toHaveProperty('tcpModes');
+      expect(digestReply.channels.challenges.web.callback).not.toHaveProperty('httpModes');
+      expect(service.channelCapabilities(undefined, 'web').challenge!.callback).not.toHaveProperty('tcpModes');
+      expect(service.channelCapabilities(undefined, 'web').challenge!.callback).not.toHaveProperty('httpModes');
+      await bindChild('ds', 'domain-solver', 'web');
+      const full = await prepare('ds', { placement: 'chat.message', messageID: 'm-ds' });
+      expect(full.body.state).not.toHaveProperty('callback_capabilities');
+    }
+    expect(c03IntakeHashes[0]).toBe(c03IntakeHashes[1]);
+    expect(c03IntakeVersions[0]).toBe(c03IntakeVersions[1]);
+    nowSpy.mockRestore();
   });
 });

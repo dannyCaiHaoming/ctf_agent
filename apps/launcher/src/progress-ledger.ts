@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { appendFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { AuditRecord } from './control-service.js';
+import { isWorkbookRefutation, parseStoredWorkbookInvalidates } from './experience-store.js';
+import { CRITIC_INVALIDATED_BY_MAX } from './workbook.js';
 
 export interface ToolArgumentSummary {
   summary: Record<string, unknown>;
@@ -77,6 +79,9 @@ const STOP_BLOCKER_CODES = ['unreviewed_refutations', 'post_critic_entries', 'po
   'open_hypotheses', 'open_questions', 'proposed_candidates', 'latest_critic_zero_note'] as const;
 // V18 model.usage finish vocabulary (model-reliability.ts MODEL_USAGE_FINISHES).
 const MODEL_USAGE_FINISHES = new Set(['stop', 'length', 'tool-calls', 'content-filter', 'error', 'other', 'unknown']);
+// V19 A1 closed vocabularies (model-reliability.ts ModelRequestKind / RequestMaxTokensAvailability).
+const MODEL_REQUEST_KINDS = new Set(['primary', 'compaction', 'unknown']);
+const MAX_TOKENS_AVAILABILITIES = new Set(['reported', 'host_cap_only', 'invalid_engine_value', 'unobserved']);
 const MODEL_TIMEOUT_SOURCES = new Set(['none', 'overall_deadline', 'request_timeout', 'stream_idle_timeout', 'provider_retry_limit']);
 // V4 §2.5 model.child_isolated facts: local stop reasons and stop-result states; anything else is dropped.
 const CHILD_ISOLATION_REASONS = new Set(['child_model_request_timeout', 'child_model_stream_stalled', 'child_provider_error']);
@@ -176,7 +181,7 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
       evidenceCount: Array.isArray(args.evidence) ? args.evidence.length : 0, issueCount: Array.isArray(args.issues) ? args.issues.length : 0 }; break;
     case 'verification.read': summary = { challenge: safeString(args.challenge, redactions), version: safeString(args.version, redactions), result: safeString(args.result, redactions), cursorPresent: args.cursor !== undefined }; break;
     case 'completion.request': summary = { challenge: safeString(args.challenge, redactions), version: safeString(args.version, redactions), result: safeString(args.result, redactions) }; break;
-    case 'challenge.assign': summary = { role: safeString(args.role, redactions), challenge: safeString(args.challenge, redactions), version: safeString(args.version, redactions) ?? null }; break;
+    case 'challenge.assign': summary = { role: safeString(args.role, redactions), challenge: safeString(args.challenge, redactions), version: safeString(args.version, redactions) ?? null, ...(Array.isArray(args.focus_ids) ? { focusIdsCount: args.focus_ids.length } : {}) }; break;
     case 'challenge.unassign': summary = { role: safeString(args.role, redactions) }; break;
     case 'challenge.list': summary = {}; break;
     case 'challenge.read': summary = { id: safeString(args.id, redactions), path: safeString(args.path, redactions), cursorPresent: args.cursor !== undefined }; break;
@@ -195,7 +200,7 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
 
 function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'progress.note') return role === 'recovery-critic' ? 'critic' : 'decision';
-  if (op === 'model.call' || op === 'model.settled' || op === 'model.usage' || op === 'model.retry' || op === 'model.child_isolated' || op === 'model.child_isolated.wake') return 'model';
+  if (op === 'model.call' || op === 'model.settled' || op === 'model.usage' || op === 'model.retry' || op === 'model.child_isolated' || op === 'model.child_isolated.wake' || op === 'context.pressure') return 'model';
   if (op.startsWith('tool.') || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
   if (/^budget/.test(op) || op === 'solver.closure' || op === 'solver.closure.cap' || op === 'solver.closure.cap.wake' || op === 'static_analyst.cap' || op === 'static_analyst.cap.wake') return 'budget';
@@ -269,8 +274,15 @@ export function criticReviewOf(seq: number, detail: Record<string, unknown>): Cr
  * applies to its challenge (the note names that challenge or names none) and either lists the entry id or lists no ids at all (legacy note,
  * sequence rule). A note that lists ids never clears an entry it does not list. Mechanical identity and sequence only; never reads text.
  */
-export function isRefutationReviewed(entry: { id: number; challenge: string | null | undefined; seq: number }, reviews: readonly CriticReview[]): boolean {
-  return reviews.some(r => r.seq >= entry.seq && criticReviewApplies(r, entry.challenge) && (r.reviewed_ids === undefined || r.reviewed_ids.includes(entry.id)));
+export function isRefutationReviewed(entry: { id: number; challenge: string | null | undefined; seq: number; activeInvalidators?: ReadonlyArray<{ id: number; seq?: number }> }, reviews: readonly CriticReview[]): boolean {
+  const invs = entry.activeInvalidators;
+  if (!invs || invs.length === 0) {
+    return reviews.some(r => r.seq >= entry.seq && criticReviewApplies(r, entry.challenge) && (r.reviewed_ids === undefined || r.reviewed_ids.includes(entry.id)));
+  }
+  return invs.some(inv =>
+    typeof inv.seq === 'number' && Number.isFinite(inv.seq) &&
+    reviews.some(r => r.seq >= Math.max(entry.seq, inv.seq!) && criticReviewApplies(r, entry.challenge) && (r.reviewed_ids === undefined || r.reviewed_ids.includes(inv.id) || r.reviewed_ids.includes(entry.id)))
+  );
 }
 /**
  * V18 (MF-09): per-entry post-Critic coverage, shared by stop readiness, warnings and the offline replay. An entry keeps its own audit seq: it is
@@ -288,10 +300,23 @@ function criticReviews(live: readonly ProgressEvent[]): CriticReview[] {
   return live.filter(event => event.kind === 'critic' && event.op === 'progress.note').map(event => criticReviewOf(event.seq, object(event.facts)));
 }
 
+/** V19 B3c: whole-field focus_ids validation; 1..12 unique positive safe integers only, anything else drops the field. */
+function safeFocusIds(value: unknown): number[] | undefined {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 12) return undefined;
+  if (!value.every(v => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1)) return undefined;
+  if (new Set(value).size !== value.length) return undefined;
+  return [...value] as number[];
+}
+
 function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Record<string, unknown> {
   const detail = object(raw);
   switch (op) {
-    case 'model.call': return pick(detail, ['admitNo', 'maxOutputTokens', 'hostProjectionBytes', 'role', 'provider', 'model'], redactions);
+    case 'model.call': {
+      const facts = pick(detail, ['admitNo', 'maxOutputTokens', 'hostProjectionBytes', 'role', 'provider', 'model'], redactions);
+      // V19 A1: copied only when the audit carries a closed value; a pre-V19 record is replayed without the key.
+      if (typeof detail.requestKind === 'string' && MODEL_REQUEST_KINDS.has(detail.requestKind)) facts.requestKind = detail.requestKind;
+      return facts;
+    }
     case 'model.usage': {
       const facts = pick(detail, ['admitNo', 'maxOutputTokens'], redactions);
       if (typeof detail.finish === 'string' && MODEL_USAGE_FINISHES.has(detail.finish)) facts.finish = detail.finish;
@@ -299,6 +324,18 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       for (const key of ['input', 'output', 'reasoning'] as const) {
         const v = detail[key];
         if (v === null || typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) facts[key] = v;
+      }
+      // V19 A1: each appended field is copied only when the audit holds a legal value; a missing key stays missing (old 7-field shape).
+      if (detail.promptAvailability === 'reported' || detail.promptAvailability === 'unavailable') facts.promptAvailability = detail.promptAvailability;
+      for (const key of ['cacheRead', 'cacheWrite', 'promptTokens'] as const) {
+        const v = detail[key];
+        if (v === null || typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) facts[key] = v;
+      }
+      if (typeof detail.requestKind === 'string' && MODEL_REQUEST_KINDS.has(detail.requestKind)) facts.requestKind = detail.requestKind;
+      if (typeof detail.maxTokensAvailability === 'string' && MAX_TOKENS_AVAILABILITIES.has(detail.maxTokensAvailability)) facts.maxTokensAvailability = detail.maxTokensAvailability;
+      for (const key of ['engineMaxTokens', 'effectiveMaxTokens'] as const) {
+        const v = detail[key];
+        if (v === null || typeof v === 'number' && Number.isSafeInteger(v) && v >= 1) facts[key] = v;
       }
       return facts;
     }
@@ -318,6 +355,23 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       if (typeof detail.stopState === 'string' && CHILD_STOP_STATES.has(detail.stopState)) facts.stopState = detail.stopState;
       if (detail.sessionAbort === 'confirmed' || detail.sessionAbort === 'unknown' || detail.sessionAbort === 'not_required') facts.sessionAbort = detail.sessionAbort;
       if (detail.resources === 'settled' || detail.resources === 'unknown') facts.resources = detail.resources;
+      return facts;
+    }
+    case 'context.pressure': {
+      // V19 Batch 4a: strict whitelist of closed values only; any free text or illegal type/value is dropped.
+      const facts: Record<string, unknown> = {};
+      if (typeof detail.execution === 'string' && /^[\w.-]{1,128}$/.test(detail.execution)) facts.execution = shortText(detail.execution, redactions, 128);
+      if (typeof detail.admitNo === 'number' && Number.isSafeInteger(detail.admitNo) && detail.admitNo >= 1) facts.admitNo = detail.admitNo;
+      if (detail.trigger === 'ratio' || detail.trigger === 'low_max_tokens_repeated_length' || detail.trigger === 'both') facts.trigger = detail.trigger;
+      const nullableInt = (key: 'promptTokens' | 'contextLimit' | 'ratio' | 'effectiveMaxTokens', min: number, integer: boolean) => {
+        const v = detail[key];
+        if (v === null || (typeof v === 'number' && (integer ? Number.isSafeInteger(v) : Number.isFinite(v)) && v >= min)) facts[key] = v;
+      };
+      nullableInt('promptTokens', 0, true);
+      nullableInt('contextLimit', 1, true);
+      nullableInt('ratio', 0, false);
+      nullableInt('effectiveMaxTokens', 1, true);
+      if (typeof detail.lengthCalls === 'number' && Number.isSafeInteger(detail.lengthCalls) && detail.lengthCalls >= 0) facts.lengthCalls = detail.lengthCalls;
       return facts;
     }
     case 'model.child_isolated.wake': {
@@ -376,8 +430,19 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       return facts;
     }
     case 'tool.before': case 'tool.execute': case 'tool.after': return pick(detail, ['tool', 'callID', 'result'], redactions);
-    case 'assign': case 'assign.clear': return pick(detail, ['role', 'challenge', 'version', 'cleared'], redactions);
-    case 'dispatch.register': case 'dispatch.resume': return pick(detail, ['role', 'callID', 'taskId', 'challengeId', 'version', 'argsFingerprint', 'declarationConsumed'], redactions);
+    case 'assign': {
+      const facts = pick(detail, ['role', 'challenge', 'version', 'cleared'], redactions);
+      const focusIds = safeFocusIds(detail.focus_ids);
+      if (focusIds) facts.focus_ids = focusIds;
+      return facts;
+    }
+    case 'assign.clear': return pick(detail, ['role', 'challenge', 'version', 'cleared'], redactions);
+    case 'dispatch.register': case 'dispatch.resume': {
+      const facts = pick(detail, ['role', 'callID', 'taskId', 'challengeId', 'version', 'argsFingerprint', 'declarationConsumed'], redactions);
+      const focusIds = safeFocusIds(detail.focus_ids);
+      if (focusIds) facts.focus_ids = focusIds;
+      return facts;
+    }
     case 'bind': return pick(detail, ['role', 'via', 'callID', 'challengeId', 'sdkMs'], redactions);
     case 'task.correlate': return pick(detail, ['callID', 'childSessionID', 'childBoundToCaller'], redactions);
     case 'task.completion': return pick(detail, ['ref', 'childID', 'callID', 'state', 'wake'], redactions);
@@ -391,6 +456,12 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
     case 'workbook.entry': {
       const facts = pick(detail, ['slot', 'id', 'sequence', 'status', 'supersedes', 'premises_tested', 'premises_assumed', 'tested_non_exec', 'evidence_kinds', 'has_test', 'has_prediction', 'has_filter', 'text', 'scope_present', 'evidence_ref_count'], redactions);
       if (detail.provenance_tier === 'exec' || detail.provenance_tier === 'static_only' || detail.provenance_tier === 'none') facts.provenance_tier = detail.provenance_tier;
+      // V19 B2b: whole-field validation; an illegal or mixed array drops the entire field, historical events gain no key.
+      if (detail.invalidates !== undefined) {
+        const selfId = typeof detail.id === 'number' && Number.isSafeInteger(detail.id) && detail.id >= 1 ? detail.id : undefined;
+        const parsed = parseStoredWorkbookInvalidates({ slot: detail.slot, status: detail.status, invalidates: detail.invalidates, supersedes: detail.supersedes }, selfId);
+        if (parsed) facts.invalidates = parsed;
+      }
       return facts;
     }
     case 'artifact.published': return pick(detail, ['ref', 'path', 'sha256', 'size'], redactions);
@@ -448,6 +519,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'model.usage') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} usage ${String(facts.availability ?? 'unavailable')}${typeof facts.finish === 'string' ? ` (${facts.finish})` : ''}`;
   if (record.op === 'model.child_isolated') return `child session isolated${typeof facts.reason === 'string' ? ` (${facts.reason})` : ''}; run continues`;
   if (record.op === 'model.retry') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} provider retry${typeof facts.attempt === 'number' ? ` ${facts.attempt}` : ''}${typeof facts.providerErrorClass === 'string' ? ` (${facts.providerErrorClass})` : ''}`;
+  if (record.op === 'context.pressure') return `context pressure (${String(facts.trigger ?? 'observed')})${typeof facts.ratio === 'number' ? ` ratio=${facts.ratio}` : ''}${typeof facts.effectiveMaxTokens === 'number' ? ` max_tokens=${facts.effectiveMaxTokens}` : ''}`;
   if (record.op === 'tool.registered') return `${tool ?? 'tool'} started`;
   if (record.op === 'tool.settled') return `${tool ?? 'tool'} ${String(facts.result ?? 'settled')}`;
   if (record.op === 'progress.note') return `${record.role === 'recovery-critic' ? 'critic judgement' : 'coordinator decision'}: ${String(facts.route ?? 'observed')}`;
@@ -619,7 +691,107 @@ function stagnation(events: readonly ProgressEvent[]): StagnationSignal[] {
   return stagnationEntries(events).map(entry => entry.signal);
 }
 
-/** Fold workbook.entry events by supersedes to compute currently active entries; shared across digest and terminal summary. */
+/** Normalized admitted workbook.entry event for the shared audit fold (TS ControlService and ledger). */
+export interface WorkbookAuditEvent {
+  seq: number;
+  challenge: string | null | undefined;
+  id: number;
+  slot: string;
+  status?: string;
+  supersedes?: number;
+  invalidates?: unknown;
+}
+export interface WorkbookAuditFoldEntry {
+  seq: number;
+  challenge: string | null;
+  id: number;
+  slot: string;
+  status?: string;
+  supersedes?: number;
+  invalidates: number[];
+}
+export interface WorkbookAuditFold {
+  live: Map<string, WorkbookAuditFoldEntry>;
+  invalidators: Map<string, Array<{ id: number; seq: number }>>;
+  restoredSeq: Map<string, number>;
+  entrySeq: Map<string, number>;
+}
+export const workbookAuditKey = (challenge: string | null | undefined, id: number): string => `${challenge ?? ''}\0${id}`;
+/**
+ * V19 B2b: one folding state machine for workbook.entry audits (shared by the ControlService stop/review checks and the ledger).
+ * Events are scanned by ascending seq; `supersedes` and duplicate-id rewrites remove the old entry and its source relations first,
+ * new relations only target existing live same-challenge refutations with an earlier seq, and an affected live refutation whose
+ * invalidator set becomes empty records restoredSeq = the current event seq (an atomic handoff to a new source does not restore).
+ */
+export function foldWorkbookAuditState(events: readonly WorkbookAuditEvent[]): WorkbookAuditFold {
+  const live = new Map<string, WorkbookAuditFoldEntry>();
+  const invMaps = new Map<string, Map<number, { id: number; seq: number }>>();
+  const restoredSeq = new Map<string, number>();
+  const entrySeq = new Map<string, number>();
+  // A superseded key is permanently dead (matches the SQLite fold and the offline terminal semantics); a reused id never revives it.
+  const dead = new Set<string>();
+  const ordered = events
+    .filter(e => typeof e.seq === 'number' && Number.isFinite(e.seq) && typeof e.id === 'number' && Number.isSafeInteger(e.id) && e.id >= 1 && typeof e.slot === 'string')
+    .sort((a, b) => a.seq - b.seq);
+  const removeLive = (key: string, affected: Set<string>) => {
+    const old = live.get(key);
+    if (!old) return;
+    live.delete(key);
+    for (const t of old.invalidates) {
+      const targetKey = workbookAuditKey(old.challenge, t);
+      const m = invMaps.get(targetKey);
+      if (m && m.has(old.id)) { m.delete(old.id); affected.add(targetKey); }
+    }
+    invMaps.delete(key);
+    restoredSeq.delete(key);
+  };
+  for (const ev of ordered) {
+    const challenge = typeof ev.challenge === 'string' && ev.challenge ? ev.challenge : null;
+    const key = workbookAuditKey(challenge, ev.id);
+    const status = typeof ev.status === 'string' ? ev.status : undefined;
+    const supersedes = typeof ev.supersedes === 'number' && Number.isSafeInteger(ev.supersedes) && ev.supersedes >= 1 ? ev.supersedes : undefined;
+    const cleanInv = parseStoredWorkbookInvalidates({ slot: ev.slot, status, invalidates: ev.invalidates, supersedes }, ev.id) ?? [];
+    const affected = new Set<string>();
+    if (supersedes !== undefined) {
+      const oldKey = workbookAuditKey(challenge, supersedes);
+      dead.add(oldKey);
+      if (live.has(oldKey)) removeLive(oldKey, affected);
+    }
+    entrySeq.set(key, ev.seq);
+    if (dead.has(key)) {
+      // A dead key never revives, but the supersedes removal it triggered still settles affected live refutations atomically.
+      for (const tKey of affected) {
+        if (!live.has(tKey)) continue;
+        if ((invMaps.get(tKey)?.size ?? 0) === 0) restoredSeq.set(tKey, ev.seq);
+      }
+      continue;
+    }
+    if (live.has(key)) removeLive(key, affected);
+    const entry: WorkbookAuditFoldEntry = {
+      seq: ev.seq, challenge, id: ev.id, slot: ev.slot,
+      ...(status !== undefined ? { status } : {}), ...(supersedes !== undefined ? { supersedes } : {}), invalidates: cleanInv,
+    };
+    live.set(key, entry);
+    for (const t of cleanInv) {
+      const targetKey = workbookAuditKey(challenge, t);
+      const target = live.get(targetKey);
+      if (!target || !isWorkbookRefutation(target) || ev.seq <= target.seq) continue;
+      let m = invMaps.get(targetKey);
+      if (!m) { m = new Map(); invMaps.set(targetKey, m); }
+      m.set(ev.id, { id: ev.id, seq: ev.seq });
+    }
+    for (const tKey of affected) {
+      if (!live.has(tKey)) continue;
+      if ((invMaps.get(tKey)?.size ?? 0) === 0) restoredSeq.set(tKey, ev.seq);
+    }
+  }
+  const invalidators = new Map<string, Array<{ id: number; seq: number }>>();
+  for (const [key, m] of invMaps) invalidators.set(key, [...m.values()].sort((a, b) => a.id - b.id));
+  for (const [key, entry] of live) if (isWorkbookRefutation(entry) && !invalidators.has(key)) invalidators.set(key, []);
+  return { live, invalidators, restoredSeq, entrySeq };
+}
+
+/** Fold workbook.entry events by supersedes/invalidates to compute currently live entries; shared across digest and terminal summary. */
 interface ActiveWorkbookRecord {
   id: number;
   challenge: string | null;
@@ -631,41 +803,68 @@ interface ActiveWorkbookRecord {
   testedNonExec: number | null;
   text: unknown;
   hasTest: boolean;
+  effectiveSeq: number;
+  activeInvalidators: Array<{ id: number; seq: number }>;
+  invalidatedBy: number[];
 }
 function foldActiveWorkbookEntries(live: readonly ProgressEvent[]): ActiveWorkbookRecord[] {
-  const active = new Map<number, ActiveWorkbookRecord>();
+  const events: WorkbookAuditEvent[] = [];
+  const meta = new Map<string, Record<string, unknown>>();
   for (const event of live) {
-    if (event.op !== 'workbook.entry') continue;
+    if (event.op !== 'workbook.entry' || event.status === 'denied' || event.role === 'recovery-critic') continue;
     const facts = object(event.facts);
-    if (typeof facts.supersedes === 'number') active.delete(facts.supersedes);
-    if (typeof facts.id !== 'number') continue;
-    active.set(facts.id, {
-      id: facts.id,
-      challenge: event.challenge ?? null,
-      slot: String(facts.slot),
-      status: typeof facts.status === 'string' ? facts.status : '',
-      seq: event.seq,
+    if (typeof facts.id !== 'number' || !Number.isSafeInteger(facts.id) || facts.id < 1) continue;
+    const challenge = event.challenge ?? null, key = workbookAuditKey(challenge, facts.id);
+    events.push({
+      seq: event.seq, challenge, id: facts.id, slot: typeof facts.slot === 'string' ? facts.slot : '',
+      ...(typeof facts.status === 'string' ? { status: facts.status } : {}),
+      ...(typeof facts.supersedes === 'number' ? { supersedes: facts.supersedes } : {}),
+      invalidates: facts.invalidates,
+    });
+    meta.set(key, facts);
+  }
+  const fold = foldWorkbookAuditState(events), records: ActiveWorkbookRecord[] = [];
+  for (const [key, entry] of fold.live) {
+    const facts = meta.get(key);
+    if (!facts) continue;
+    const activeInvalidators = fold.invalidators.get(key) ?? [];
+    const entrySeq = fold.entrySeq.get(key) ?? entry.seq;
+    records.push({
+      id: entry.id,
+      challenge: entry.challenge,
+      slot: entry.slot,
+      status: entry.status ?? '',
+      seq: entry.seq,
       tested: countOf(facts.premises_tested) === 'unknown' ? 0 : facts.premises_tested as number,
       assumed: countOf(facts.premises_assumed) === 'unknown' ? 0 : facts.premises_assumed as number,
       testedNonExec: countOf(facts.tested_non_exec) === 'unknown' ? null : facts.tested_non_exec as number,
       text: facts.text ?? '',
-      hasTest: facts.has_test === true
+      hasTest: facts.has_test === true,
+      effectiveSeq: Math.max(entrySeq, fold.restoredSeq.get(key) ?? 0),
+      activeInvalidators,
+      invalidatedBy: activeInvalidators.map(inv => inv.id),
     });
   }
-  return [...active.values()];
+  return records;
 }
 
 const UNREVIEWED_REFUTATIONS_MAX = 8;
 const isRefutationRecord = (e: ActiveWorkbookRecord) => e.slot === 'refuted' || (e.slot === 'hypotheses' && e.status === 'refuted');
-/** Active refutations (refuted slot or hypotheses marked refuted) no later applicable Critic progress.note has reviewed (see isRefutationReviewed). */
-function unreviewedRefutations(events: readonly ProgressEvent[]): Array<{ id: number; challenge: string | null; slot: string; seq: number; premises_assumed: number; tested_non_exec: number; reason: unknown }> {
+/** Live refutations (refuted slot or hypotheses marked refuted) no applicable Critic progress.note has reviewed (see isRefutationReviewed). */
+function unreviewedRefutations(events: readonly ProgressEvent[]): Array<{ id: number; challenge: string | null; slot: string; seq: number; premises_assumed: number; tested_non_exec: number; reason: unknown; invalidated_by?: number[]; invalidated_by_count?: number; invalidated_by_omitted?: number }> {
   const live = events.filter(event => event.status !== 'denied');
   const reviews = criticReviews(live);
   return foldActiveWorkbookEntries(live)
-    .filter(e => isRefutationRecord(e) && !isRefutationReviewed(e, reviews))
-    .sort((a, b) => a.seq - b.seq)
+    .filter(e => isRefutationRecord(e) && !isRefutationReviewed({ id: e.id, challenge: e.challenge, seq: e.effectiveSeq, ...(e.activeInvalidators.length ? { activeInvalidators: e.activeInvalidators } : {}) }, reviews))
+    .sort((a, b) => a.effectiveSeq - b.effectiveSeq || a.id - b.id)
     .slice(-UNREVIEWED_REFUTATIONS_MAX)
-    .map(e => ({ id: e.id, challenge: e.challenge, slot: e.slot, seq: e.seq, premises_assumed: e.assumed, tested_non_exec: e.testedNonExec ?? 0, reason: e.text }));
+    .map(e => {
+      const base = { id: e.id, challenge: e.challenge, slot: e.slot, seq: e.seq, premises_assumed: e.assumed, tested_non_exec: e.testedNonExec ?? 0, reason: e.text };
+      if (!e.invalidatedBy.length) return base;
+      const shown = e.invalidatedBy.slice(0, CRITIC_INVALIDATED_BY_MAX);
+      return { ...base, invalidated_by: shown, invalidated_by_count: e.invalidatedBy.length,
+        ...(e.invalidatedBy.length > shown.length ? { invalidated_by_omitted: e.invalidatedBy.length - shown.length } : {}) };
+    });
 }
 
 /** Questions closed in this run (workbook.entry events with status dropped or answered), newest last, at most WORKBOOK_CLOSURES_MAX; the reason is the event's truncated text. */
@@ -745,7 +944,8 @@ function countOf(value: unknown): number | 'unknown' {
  * vocabulary and counts only. Statuses outside the vocabulary are counted as `unknown`, never echoed.
  */
 function workbookExits(live: readonly ProgressEvent[]): string {
-  const entries = foldActiveWorkbookEntries(live);
+  const all = foldActiveWorkbookEntries(live);
+  const entries = all.filter(e => !e.invalidatedBy.length);
   const count = (slot: string, status?: string) => entries.filter(e => e.slot === slot && (status === undefined || e.status === status)).length;
   const split = (slot: string, statuses: readonly string[]) => statuses.map(status => `${status}=${count(slot, status)}`).join('／');
   const known: Record<string, readonly string[]> = { hypotheses: ['open', 'supported', 'refuted'], questions: ['open', 'answered', 'dropped'], candidate: ['proposed', 'withdrawn'] };
@@ -754,7 +954,9 @@ function workbookExits(live: readonly ProgressEvent[]): string {
   const premises = (key: 'tested' | 'assumed') => refuted.reduce((sum, e) => sum + e[key], 0);
   const nonExec = refuted.reduce((sum, e) => sum + (e.testedNonExec ?? 0), 0);
   const reviews = criticReviews(live);
-  const unreviewed = refuted.filter(e => !isRefutationReviewed(e, reviews)).length;
+  const allRefuted = all.filter(isRefutationRecord);
+  const unreviewed = allRefuted.filter(e => !isRefutationReviewed({ id: e.id, challenge: e.challenge, seq: e.effectiveSeq, ...(e.activeInvalidators.length ? { activeInvalidators: e.activeInvalidators } : {}) }, reviews)).length;
+  const invalidated = all.filter(e => e.invalidatedBy.length > 0).length;
   // Open ids (questions/hypotheses open, candidates proposed) and hypothesis-test writes: the host states what was left, the report need not copy it.
   const openIds = (slot: string, status: string) => {
     const ids = entries.filter(e => e.slot === slot && e.status === status).map(e => e.id).sort((a, b) => a - b);
@@ -764,7 +966,8 @@ function workbookExits(live: readonly ProgressEvent[]): string {
   const testActive = entries.filter(e => e.slot === 'hypotheses' && e.hasTest).length;
   return `facts=${count('facts')}; hypotheses ${split('hypotheses', known.hypotheses!)}; refuted=${count('refuted')}（premises tested=${premises('tested')}／assumed=${premises('assumed')}，含 refuted hypotheses）; `
     + `questions ${split('questions', known.questions!)}; candidate ${split('candidate', known.candidate!)}${unknown ? `; unknown=${unknown}` : ''}${nonExec > 0 ? `; tested_non_exec=${nonExec}` : ''}; unreviewed_refutations=${unreviewed}; `
-    + `open_ids ${openIds('questions', 'open')}／${openIds('hypotheses', 'open')}／${openIds('candidate', 'proposed')}; hypotheses_test_writes=${testWrites}（現行 has_test=${testActive}）`;
+    + `open_ids ${openIds('questions', 'open')}／${openIds('hypotheses', 'open')}／${openIds('candidate', 'proposed')}; hypotheses_test_writes=${testWrites}（現行 has_test=${testActive}）`
+    + `${invalidated > 0 ? `; invalidated_refutations=${invalidated}` : ''}`;
 }
 const OPEN_IDS_MAX = 32;
 

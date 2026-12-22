@@ -24,11 +24,23 @@ export interface CTFPluginOptions {
 export const pluginId = 'ctf-agent-host-foundation';
 export const managedToolId = (name: string) => `ctf_${name.replaceAll('.', '_')}`;
 
-type DecisionFacts = { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean; childLengthTruncations?: number; emptyChildResult?: boolean };
+type DecisionFacts = { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean; childLengthTruncations?: number; emptyChildResult?: boolean;
+  contextPressure?: { promptTokens: number | null; contextLimit: number | null; ratio: number | null; effectiveMaxTokens: number | null; recommendFreshSession: true } };
 type CompletionDisplay = { ref: string; role: string; completeness: string; reason: string; finish: string | null; textChars: number | null; source: string; decisionFacts?: DecisionFacts };
 const duration = (ms: number) => { const t = Math.floor(Math.max(0, ms) / 1000), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60; return h ? `${h}h${String(m).padStart(2, '0')}m${String(sec).padStart(2, '0')}s` : `${m}m${String(sec).padStart(2, '0')}s`; };
+/** V19 Batch 4a: fixed key/value token from legal numbers only; never echoes free text; empty when absent or not advisory. */
+const contextPressureToken = (cp?: DecisionFacts['contextPressure']): string => {
+  if (!cp || cp.recommendFreshSession !== true) return '';
+  const parts: string[] = [];
+  if (typeof cp.promptTokens === 'number' && Number.isSafeInteger(cp.promptTokens) && cp.promptTokens >= 0) parts.push(`prompt=${cp.promptTokens}`);
+  if (typeof cp.contextLimit === 'number' && Number.isSafeInteger(cp.contextLimit) && cp.contextLimit >= 1) parts.push(`limit=${cp.contextLimit}`);
+  if (typeof cp.ratio === 'number' && Number.isFinite(cp.ratio) && cp.ratio >= 0) parts.push(`ratio=${cp.ratio.toFixed(2)}`);
+  if (typeof cp.effectiveMaxTokens === 'number' && Number.isSafeInteger(cp.effectiveMaxTokens) && cp.effectiveMaxTokens >= 1) parts.push(`max_tokens=${cp.effectiveMaxTokens}`);
+  parts.push('recommend_fresh_session=true');
+  return `, context_pressure=true(${parts.join(',')})`;
+};
 /** Numbers only; the host supplies the facts and no suggested action is rendered. */
-const decisionLine = (f?: DecisionFacts) => f ? `\ndecision facts: remaining=${duration(f.remainingMs)}, turn=${duration(f.turnMs)}, dispatches=${Object.entries(f.dispatches).map(([role, n]) => `${role}×${n}`).join(', ') || 'none'}, packaged=${f.packaged ? 'yes' : 'no'}${typeof f.remainingJobs === 'number' ? `, jobs_left=${f.remainingJobs}` : ''}${f.criticNotesWritten === 0 ? ', critic_notes_written=0' : ''}${typeof f.closuresSinceReview === 'number' && f.closuresSinceReview > 0 ? `, closures_since_review=${f.closuresSinceReview}` : ''}${typeof f.unreviewedRefutations === 'number' && f.unreviewedRefutations > 0 ? `, unreviewed_refutations=${f.unreviewedRefutations}` : ''}${f.criticReviewRecommended === true ? ', critic_review_recommended=true' : ''}${typeof f.childLengthTruncations === 'number' && f.childLengthTruncations > 0 ? `, length_truncations=${f.childLengthTruncations}` : ''}${f.emptyChildResult === true ? ', empty_result=true' : ''}` : '';
+const decisionLine = (f?: DecisionFacts) => f ? `\ndecision facts: remaining=${duration(f.remainingMs)}, turn=${duration(f.turnMs)}, dispatches=${Object.entries(f.dispatches).map(([role, n]) => `${role}×${n}`).join(', ') || 'none'}, packaged=${f.packaged ? 'yes' : 'no'}${typeof f.remainingJobs === 'number' ? `, jobs_left=${f.remainingJobs}` : ''}${f.criticNotesWritten === 0 ? ', critic_notes_written=0' : ''}${typeof f.closuresSinceReview === 'number' && f.closuresSinceReview > 0 ? `, closures_since_review=${f.closuresSinceReview}` : ''}${typeof f.unreviewedRefutations === 'number' && f.unreviewedRefutations > 0 ? `, unreviewed_refutations=${f.unreviewedRefutations}` : ''}${f.criticReviewRecommended === true ? ', critic_review_recommended=true' : ''}${typeof f.childLengthTruncations === 'number' && f.childLengthTruncations > 0 ? `, length_truncations=${f.childLengthTruncations}` : ''}${f.emptyChildResult === true ? ', empty_result=true' : ''}${contextPressureToken(f.contextPressure)}` : '';
 const withoutDecisionFacts = <T extends { decisionFacts?: unknown }>(d: T) => { const { decisionFacts: _omit, ...rest } = d; return rest; };
 const RESULT_CAVEAT = '\nExecution ended does not imply a complete report; complete does not imply correct or solved.';
 const completionText = (fact: CompletionDisplay) => '[CTF host result facts] ' + JSON.stringify(withoutDecisionFacts(fact)) + RESULT_CAVEAT + decisionLine(fact.decisionFacts);
@@ -52,6 +64,7 @@ const intMin = (min: number) => Schema.Int.check(Schema.isGreaterThanOrEqualTo(m
 const intRange = (min: number, max: number) => Schema.Int.check(Schema.isGreaterThanOrEqualTo(min), Schema.isLessThanOrEqualTo(max));
 const nonNegative = intMin(0);
 const positive = intMin(1);
+const safePositive = intRange(1, Number.MAX_SAFE_INTEGER);
 const literals = <const L extends readonly [string, ...string[]]>(values: L) => Schema.Literals(values);
 const list = <S extends AnySchema>(item: S, bounds: { min?: number; max?: number } = {}) => {
   const base = Schema.Array(item);
@@ -94,7 +107,7 @@ const schemas: Record<string, AnySchema> = {
     observation: opt(strMax(4000)), assessment: opt(strMax(4000)), next_action: opt(strMax(4000)), next_reason: opt(strMax(4000)),
     slot: opt(literals(['facts', 'hypotheses', 'refuted', 'questions', 'candidate'])), text: opt(strMax(300)), status: opt(strMax(40)), scope: opt(strMax(160)),
     test: opt(strMax(200)), prediction: opt(strMax(160)), filter: opt(strMax(120)), supersedes: opt(positive),
-    premises: opt(list(strictStruct({ statement: strMax(80), status: literals(['tested', 'assumed']), refs: list(str) }), { max: 4 })), challenge: opt(strMax(128)) }),
+    premises: opt(list(strictStruct({ statement: strMax(80), status: literals(['tested', 'assumed']), refs: list(str) }), { max: 4 })), invalidates: opt(list(safePositive, { min: 1, max: 4 })), challenge: opt(strMax(128)) }),
   'recon.read': Schema.Struct({ kind: opt(literals(['tool', 'decision', 'handoff'])), after_id: opt(nonNegative), ids: opt(list(positive, { max: 40 })), step_id: opt(strLen(1, 128)),
     cursor: opt(Schema.String.check(Schema.isPattern(/^[1-9]\d{0,9}:[1-9]\d{0,9}$/))), start_sequence: opt(nonNegative), end_sequence: opt(positive), limit: opt(intRange(1, 40)) }),
   'experience.search': Schema.Struct({ query: strLen(1, 500), tags: opt(list(str, { max: 32 })), kind: opt(literals(['lesson', 'episode'])), limit: opt(intRange(1, 8)) }),
@@ -140,7 +153,7 @@ const schemas: Record<string, AnySchema> = {
   'package.read': Schema.Struct({ version: str, component: literals(['manifest', 'candidate', 'file']), path: opt(str), cursor: opt(str) }),
   'artifact.publish': Schema.Struct({ source: literals(['file', 'job', 'http']), path: opt(str), job: opt(str), stream: opt(stream), resource: opt(str), start: opt(nonNegative), end: opt(nonNegative) }),
   'artifact.read': Schema.Struct({ ref: str, cursor: opt(str), challenge: opt(strLen(1, 128)), stream: opt(stream) }),
-  'challenge.assign': Schema.Struct({ role: roles, challenge: strMin(1), version: opt(str) }),
+  'challenge.assign': Schema.Struct({ role: roles, challenge: strMin(1), version: opt(str), focus_ids: opt(list(safePositive, { min: 1, max: 12 })) }),
   'challenge.unassign': Schema.Struct({ role: roles }),
   'workspace.list': Schema.Struct({ path: opt(str) }),
   'workspace.read': Schema.Struct({ path: str, cursor: opt(str) }),
@@ -177,7 +190,7 @@ export const MANAGED_TOOL_NAMES: readonly string[] = Object.freeze(Object.keys(s
 export const managedToolSchema = (name: string): AnySchema | undefined => Object.hasOwn(schemas, name) ? schemas[name] : undefined;
 
 const descriptions: Record<string, string> = {
-  'recon.note':'Workbook entry (Recon, Domain Solver). slot facts|hypotheses|refuted|questions|candidate; text at most 300 characters; optional scope, evidence_refs. status: hypotheses open|supported|refuted (required); questions open|answered|dropped; candidate proposed|withdrawn; else absent. Hypotheses: test (at most 200 characters), prediction (<=160). filter (<=120): facts/refutations. Update via supersedes = id of your role\'s active entry, same slot except hypotheses -> refuted; the Domain Solver may also supersede a Recon hypotheses entry. Refuted entries/hypotheses need premises [{statement,status:tested|assumed,refs}]: tested cites evidence_refs (cite its job/http capture ref, not a source="file" copy); assumed needs an open question (slot=questions or related_ids). Coordinator: slot=questions only, with challenge (others omit it). evidence_refs: artifact refs, http/job resource refs, or episode:id@version / lesson:id@version. No secrets.',
+  'recon.note':'Workbook slot facts|hypotheses|refuted|questions|candidate; text at most 300 characters; scope, evidence_refs. status: hypotheses open|supported|refuted (req); questions open|answered|dropped; candidate proposed|withdrawn; else omit. Hypotheses: test (at most 200 characters), prediction<=160; filter<=120 (facts/refutations). supersedes=own-role active id (same slot or hypotheses/facts->refuted; the Domain Solver may also supersede a Recon hypotheses entry). invalidates (1-4 refuted ids): facts/supported hypotheses + http/job evidence_refs. Refuted entries/hypotheses need scope & premises [{statement,status:tested|assumed,refs}]: tested cites evidence_refs (cite its job/http capture ref, not source="file"); assumed needs open question (slot=questions/related_ids). Coordinator: slot=questions+challenge (others omit). evidence_refs: artifact refs, http/job resource refs, or episode:id@version / lesson:id@version. No secrets.',
   'recon.read':'Read-only, Recon/Domain Solver/Engineer (not Verifier): page same-challenge step records of all solving roles and sessions. Follow next_cursor until done=true, or select by step_id, ids (exclusive) or half-open start_sequence/end_sequence; after_id and cursor are exclusive. Large values are artifact refs.',
   'experience.search':'Search sanitized historical lessons (default) or episodes by clues/tags; returns bounded candidates with exact versions. Reference only; check applicability against current evidence.',
   'experience.read':'Read one lesson/episode (omitted version = latest). Base64 JSON pages: follow next_cursor to null with the returned version; check size/hash. source_revisions flags corrected outcomes. Untrusted reference, not current fact.',
@@ -187,7 +200,7 @@ const descriptions: Record<string, string> = {
   'verification.report': 'Independent version-bound Verifier only: judgment (verified|rejected|inconclusive), mode, rationale, sourceFlow. Reproduce empirically: mode reproduce reruns the prepared package once (job.run with verification_target.preparation.handle) and cites that job as necessary evidence; comparison {evidence,match:exact|trimmed|line} or {evidence,start,end}; omitted, one own necessary job is compared trimmed. evidence_audit needs a necessary job or http/job-captured artifact. Else llm, or unable with inconclusive. Host checks mechanical facts: unknown premises, open issues, failed jobs or differing bytes downgrade to inconclusive; requirements are advisory. Rejected cannot become unable. Not solved. Transport unknown: pause, no blind resend.',
   'verification.read': 'Coordinator only: read explicit challenge/version/result. Returns a bounded summary (effectiveJudgment, reasons, completionAdmission) and a fixed JSON report page (base64, <=32768 bytes); follow nextCursor unchanged until null and check report.size/sha256. Verifier semantics are assertions, not host proof or solved.',
   'package.prepare': 'Verifier only, no arguments. Usually unneeded: the host already prepared the bound version (verification_target.preparation). Copies it into another private work subdirectory; returns the handle, workspace* paths and hashes for job.run. Not verified or solved. Transport failure: pause, no blind resend.',
-  'challenge.assign': 'Coordinator: declare the challenge for the next native task (again for each resumed execution; verifier also needs the fixed package version). The domain-solver investigates and publishes its own candidate package; opt-in static-analyst is read-only and may run in parallel. Declare engineer only when the challenge workbook already has a proposed candidate and engineer is enabled; investigation without a candidate goes to domain-solver (recon is disabled by the default product config; disabled roles are refused). At most one pending or running domain-solver per challenge. A prompt is not authorization.',
+  'challenge.assign': 'Coordinator: declare challenge for next native task (again each resume; verifier needs version; optional focus_ids 1-12 workbook ids, not verifier, for host view). Domain-solver investigates and publishes its own candidate package; opt-in static-analyst is read-only and may run in parallel. Declare engineer only when the challenge workbook already has a proposed candidate and engineer enabled; else, investigation goes to domain-solver (recon is disabled by the default product config; disabled roles are refused). At most one pending or running domain-solver per challenge. A prompt is not authorization.',
   'package.publish': 'Domain Solver/Engineer: fix one immutable package for the confirmed candidate. candidate {ref,start,end}: exact half-open byte range of a published ref; omit start and end to let the host trim ASCII whitespace. Never package a whole report. Optional files (<=32 refs or material names, unique path, purpose script|input|evidence), argv, premises; extraction required. Hand off the returned version. Not verified or solved. No blind resend.',
   'package.read': 'Read one explicit package version: manifest, candidate, or file by exact manifest path (Verifier: bound version, summarized in verification_target). Base64 pages (32768 bytes); follow nextCursor until null. Reads recheck identity, range and bytes. No latest alias.',
   'artifact.publish': 'Fix an immutable snapshot of your own finished source: exactly one of {source:"file",path:"work/..."}, {source:"job",job,stream} after job cleanup, {source:"http",resource}; optional half-open start/end; source <=1 MiB. Returns ref, sha256, size, snapshotFixed, rangeComplete, originalComplete (null = unknown). Hand off the ref, never a work path. Not candidate registration, verified or solved. A transport error may follow commit: no blind resend or source rerun.',
@@ -222,6 +235,36 @@ const isPlainObject = (v: unknown): v is JsonObject => {
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
 const positiveInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1;
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+// V19 A1 observation helpers. Separate from `positiveInt` on purpose: its admission-reply contract stays unchanged.
+const safeNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const safePositiveInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
+/** Request options may be an engine/SDK class instance, so only null, arrays and non-objects are refused (not `isPlainObject`). */
+const isOptionsObject = (v: unknown): v is { maxTokens?: unknown } => typeof v === 'object' && v !== null && !Array.isArray(v);
+type RequestMaxTokensObservation = { requestMaxTokensObserved: true; engineMaxTokens: number | null; engineMaxTokensInvalid?: true };
+/**
+ * Facts about the engine's own `maxTokens`, taken from the hook-entry snapshot: absent is `null`, a positive safe integer is kept,
+ * anything else (0, negative, fractional, NaN, Infinity, unsafe, null, string, boolean) is `null` plus the invalid flag. The raw
+ * value itself is never forwarded. Without an options object nothing is observed.
+ */
+const observeRequestMaxTokens = (options: unknown, rawMaxTokens: unknown): RequestMaxTokensObservation | Record<string, never> => {
+  if (!isOptionsObject(options)) return {};
+  if (rawMaxTokens === undefined) return { requestMaxTokensObserved: true, engineMaxTokens: null };
+  if (safePositiveInt(rawMaxTokens)) return { requestMaxTokensObserved: true, engineMaxTokens: rawMaxTokens };
+  return { requestMaxTokensObserved: true, engineMaxTokens: null, engineMaxTokensInvalid: true };
+};
+/** Writes the admitted limit: the snapshot value when it is a legal smaller limit, otherwise the host cap (never NaN or a negative). */
+const clampRequestMaxTokens = (options: { maxTokens?: unknown }, rawMaxTokens: unknown, hostCap: number): void => {
+  options.maxTokens = safePositiveInt(rawMaxTokens) ? Math.min(rawMaxTokens, hostCap) : hostCap;
+};
+/** Step tokens: the three observable counters as before, plus `cache.read`/`cache.write` each kept only when legal; nothing else. */
+const extractStepTokens = (raw: unknown): { tokens?: JsonObject } => {
+  if (!isPlainObject(raw) || !['input', 'output', 'reasoning'].every(k => finite(raw[k]))) return {};
+  const source = isPlainObject(raw.cache) ? raw.cache : {};
+  // Read each untrusted property once so a getter cannot pass validation and return a different value on copy.
+  const read = source.read, write = source.write;
+  const cache = { ...(safeNonNegInt(read) ? { read } : {}), ...(safeNonNegInt(write) ? { write } : {}) };
+  return { tokens: { input: raw.input, output: raw.output, reasoning: raw.reasoning, ...(Object.keys(cache).length ? { cache } : {}) } };
+};
 const canonicalJson = (value: unknown): string => {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().filter(k => (value as JsonObject)[k] !== undefined).map(k => `${JSON.stringify(k)}:${canonicalJson((value as JsonObject)[k])}`).join(',')}}`;
@@ -536,6 +579,11 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
 
   const onContext = async (ev: ContextEvent): Promise<void> => {
     const sessionID = ev.sessionID;
+    // V19 A1: options and the engine maxTokens are read once, before the first await, so the observation and both clamps below use one
+    // snapshot; a value changed while an RPC is pending never leaks in. Without an options object no limit can be applied: refuse before admission.
+    const options: unknown = ev.options;
+    if (!isOptionsObject(options)) throw new Error('denied: control reply');
+    const rawMaxTokens = options.maxTokens;
     // A. Canonical list of this request.
     const canonical = await readCanonical(sessionID);
     const triggerMessageID = [...canonical].reverse().find(m => m.type === 'user' || m.type === 'synthetic')?.id;
@@ -565,22 +613,24 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
       ev.agent === pr.agent && ev.model.providerID === pr.providerID && ev.model.id === pr.modelID &&
       triggerMessageID === pr.triggerMessageID && contextDigest === pr.contextDigest &&
       positiveInt(pr.maxOutputTokens);
-    if (retry) {
+    if (retry && pr) {
+      // Same admission: no second model.call and no new observation; only the clamp is reapplied from this request's snapshot.
       pendingRetry.delete(sessionID);
-      ev.options.maxTokens = Math.min(ev.options.maxTokens ?? pr!.maxOutputTokens, pr!.maxOutputTokens);
+      clampRequestMaxTokens(options, rawMaxTokens, pr.maxOutputTokens);
       return;
     }
     pendingRetry.delete(sessionID);
     // Appended context stays in history, so a denied/cancelled request keeps it pending until a request is admitted.
     const contextDeliveries = [...pendingContext.get(sessionID) ?? []];
-    const admitted = await control(sessionID, 'model.call', { agent: ev.agent, provider: ev.model.providerID, model: ev.model.id, messageID: triggerMessageID, requestMessageIDs, contextDeliveries }) as { maxOutputTokens?: unknown; admitNo?: unknown } | null;
+    const admitted = await control(sessionID, 'model.call', { agent: ev.agent, provider: ev.model.providerID, model: ev.model.id, messageID: triggerMessageID, requestMessageIDs, contextDeliveries,
+      requestKind: 'primary', ...observeRequestMaxTokens(options, rawMaxTokens) }) as { maxOutputTokens?: unknown; admitNo?: unknown } | null;
     if (!isPlainObject(admitted) || !positiveInt(admitted.maxOutputTokens) || !positiveInt(admitted.admitNo)) throw new Error('denied: control reply');
     const remaining = (pendingContext.get(sessionID) ?? []).filter(d => !contextDeliveries.includes(d));
     if (remaining.length) pendingContext.set(sessionID, remaining); else pendingContext.delete(sessionID);
     activeAdmission.set(sessionID, { admitNo: admitted.admitNo, maxOutputTokens: admitted.maxOutputTokens, agent: ev.agent, providerID: ev.model.providerID, modelID: ev.model.id,
       triggerMessageID, contextDigest, assistantMessageID: null, scheduledAssistantID: null, scheduledAttempt: null,
       minDurableSeq: lastDurableSeq.get(sessionID) ?? -1, hasStepStarted: false, stepTerminalObserved: false });
-    ev.options.maxTokens = Math.min(ev.options.maxTokens ?? admitted.maxOutputTokens, admitted.maxOutputTokens);
+    clampRequestMaxTokens(options, rawMaxTokens, admitted.maxOutputTokens);
   };
 
   const onRetry = async (ev: RetryEvent): Promise<void> => {
@@ -602,11 +652,16 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
   const onGenerate = async (): Promise<void> => { throw new Error('denied: auxiliary generate disabled'); };
   const onCompaction = async (ev: CompactionEvent): Promise<void> => {
     if (!contextEnabled) throw new Error('denied: compaction disabled');
+    // V19 A1: same entry snapshot as onContext. Compaction never enters activeAdmission/pendingRetry; a refused admission writes no limit.
+    const options: unknown = ev.options;
+    if (!isOptionsObject(options)) throw new Error('denied: control reply');
+    const rawMaxTokens = options.maxTokens;
     const projection = await control(ev.sessionID, 'context.prepare', { placement: 'compacting' }) as { text?: unknown } | null;
     if (isPlainObject(projection) && nonEmpty(projection.text)) ev.system.push({ type: 'text', text: projection.text });
-    const admitted = await control(ev.sessionID, 'model.call', { agent: ev.agent, provider: ev.model.providerID, model: ev.model.id, requestMessageIDs: [], contextDeliveries: [] }) as { maxOutputTokens?: unknown } | null;
+    const admitted = await control(ev.sessionID, 'model.call', { agent: ev.agent, provider: ev.model.providerID, model: ev.model.id, requestMessageIDs: [], contextDeliveries: [],
+      requestKind: 'compaction', ...observeRequestMaxTokens(options, rawMaxTokens) }) as { maxOutputTokens?: unknown } | null;
     if (!isPlainObject(admitted) || !positiveInt(admitted.maxOutputTokens)) throw new Error('denied: control reply');
-    ev.options.maxTokens = Math.min(ev.options.maxTokens ?? admitted.maxOutputTokens, admitted.maxOutputTokens);
+    clampRequestMaxTokens(options, rawMaxTokens, admitted.maxOutputTokens);
   };
 
   /** Late terminal isolation (R2-04): true when the event cannot belong to the in-flight admission. */
@@ -666,7 +721,7 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
       case 'session.tool.input.delta': case 'session.tool.input.ended': return streamActivity(sid, mid, 'tool-call-delta');
       case 'session.step.ended': case 'session.step.failed': {
         if (!late && activeAdmission.has(sid)) { activeAdmission.get(sid)!.stepTerminalObserved = true; activeAdmission.delete(sid); pendingRetry.delete(sid); }
-        const tokens = isPlainObject(data.tokens) && ['input', 'output', 'reasoning'].every(k => finite((data.tokens as JsonObject)[k])) ? { tokens: { input: (data.tokens as JsonObject).input, output: (data.tokens as JsonObject).output, reasoning: (data.tokens as JsonObject).reasoning } } : {};
+        const tokens = extractStepTokens(data.tokens);
         if (event.type === 'session.step.ended') return reportModel(sid, { kind: 'message', messageID: mid, ...(finite(event.created) ? { completed: event.created } : {}), ...(typeof data.finish === 'string' ? { finish: data.finish } : {}), ...tokens });
         void reportModel(sid, { kind: 'message', messageID: mid, ...(finite(event.created) ? { completed: event.created } : {}), ...errorFacts(data.error), ...tokens });
         return reportModel(sid, { kind: 'session_error', ...errorFacts(data.error) });

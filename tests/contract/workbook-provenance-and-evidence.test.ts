@@ -16,6 +16,7 @@ const ASSUMED = [{statement: 'synthetic assumption behind the refutation', statu
 const OPEN_QUESTION = {slot: 'questions', text: 'synthetic question that would settle the assumption'};
 const SECRET = WORKBOOK_SECRET;
 const RUN_SECRET = WORKBOOK_RUN_SECRET;
+const SCOPE = 'synthetic scope';
 // Per-case cleanup: each case gets its own registry and its own fixture (helpers/workbook-fixtures).
 const cleanup = useTempCleanup();
 const fixture = () => createWorkbookFixture(cleanup);
@@ -86,7 +87,7 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     const {service, note, store} = fixture();
     await note('recon', OPEN_QUESTION);
     const dense = Array.from({length: 4}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []}));
-    for (let i = 0; i < 24; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), premises: dense});
+    for (let i = 0; i < 24; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), scope: SCOPE, premises: dense});
     const ids = await closeQuestions(note, 12, i => `closure ${i} `.padEnd(200, 'c'));
     const p = critic(store);
     expect(p.chars).toBeLessThanOrEqual(12000);
@@ -273,12 +274,12 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
 
     // Non-blocking: tested premise backed only by file + lesson writes cleanly, but surfaces provenance & non-exec count.
     const nonExec = await note('solver-a', {
-      slot: 'refuted', text: 'excluded on static file plus lesson only',
+      slot: 'refuted', text: 'excluded on static file plus lesson only', scope: SCOPE,
       evidence_refs: [fileRef, lessonRef],
       premises: [{statement: 'secret tested premise wording must not reach Critic', status: 'tested', refs: [fileRef, lessonRef]}]
     });
     const execBacked = await note('solver-a', {
-      slot: 'hypotheses', text: 'refuted with genuine job execution evidence', status: 'refuted',
+      slot: 'hypotheses', text: 'refuted with genuine job execution evidence', status: 'refuted', scope: SCOPE,
       evidence_refs: [jobRef, fileRef],
       premises: [{statement: 'job probe failed consistently', status: 'tested', refs: [jobRef]}]
     });
@@ -319,7 +320,7 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     withCritic(service);
     const oldScanRef = await publishJob(service, 'old-scan');
     const firstRefuted = await note('solver-a', {
-      slot: 'refuted', text: 'pre-critic exclusion citing old scan',
+      slot: 'refuted', text: 'pre-critic exclusion citing old scan', scope: SCOPE,
       evidence_refs: [oldScanRef], premises: [{statement: 'old scan tested', status: 'tested', refs: [oldScanRef]}]
     });
 
@@ -342,12 +343,12 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     // Publish post-Critic disassembly evidence, then write new refutation citing BOTH pre-Critic scan and post-Critic read!
     const postCriticRef = await publishFile(service, 'post-critic-disasm');
     const mixedNew = await note('solver-a', {
-      slot: 'refuted', text: 'new exclusion still built on pre-critic scan',
+      slot: 'refuted', text: 'new exclusion still built on pre-critic scan', scope: SCOPE,
       evidence_refs: [oldScanRef, postCriticRef],
       premises: [{statement: 'combined prior scan and new read', status: 'tested', refs: [oldScanRef, postCriticRef]}]
     });
     const cleanNew = await note('solver-a', {
-      slot: 'hypotheses', text: 'clean post-critic refutation using new evidence only', status: 'refuted',
+      slot: 'hypotheses', text: 'clean post-critic refutation using new evidence only', status: 'refuted', scope: SCOPE,
       evidence_refs: [postCriticRef], premises: [{statement: 'only post-critic check', status: 'tested', refs: [postCriticRef]}]
     });
 
@@ -365,7 +366,7 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
 
     // Superseding a post-Critic refutation removes the superseded id and keeps the newest active id.
     const replaced = await note('solver-a', {
-      slot: 'refuted', text: 'replaced post-critic exclusion', supersedes: mixedNew.id,
+      slot: 'refuted', text: 'replaced post-critic exclusion', scope: SCOPE, supersedes: mixedNew.id,
       evidence_refs: [postCriticRef], premises: [{statement: 'updated', status: 'tested', refs: [postCriticRef]}]
     });
     const c4 = await coordinatorView(service, {placement: 'compacting'});
@@ -654,5 +655,71 @@ describe('V18 workbook.entry prediction/filter facts and the open-hypothesis war
     expect(await note('recon', {slot: 'hypotheses', status: 'open', text: 'with only a prediction', prediction: 'p'}).then(r => r.warnings)).toEqual([expect.stringContaining(OPEN_WITHOUT_TEST)]);
     // Y has no facts of its own.
     expect(accepted(await note('recon-y', {slot: 'hypotheses', status: 'open', text: 'other challenge'}))).not.toHaveProperty('warnings');
+  });
+});
+
+describe('V19 B2b T04: invalidates requires host-classified http/job execution evidence (fail-closed)', () => {
+  const EXEC_REQUIRED = 'invalidates requires at least one execution-backed evidence_ref (http or job capture), not file-only, episode/lesson, or unbacked claims';
+  it('rejects empty, file-only, episode/lesson, package/recon, forged mixed and missing-options calls; accepts settled http/job resources, http/job publications and mixed file+job', async () => {
+    const {store, service, note} = fixture();
+    const seedExec = (kind: 'http'|'job', ref: string) => {
+      (service as any).outputSources.set(ref, { source: { kind, run: 'A', challenge: 'X', sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: (service as any).seq, bytes: Buffer.from('synthetic'), complete: true });
+      return ref;
+    };
+    const httpRes = seedExec('http', 'synthetic-http-resource');
+    const jobRes = seedExec('job', 'synthetic-job-resource');
+    let n = 0;
+    const call = (tool: string, args: Record<string, unknown>) => service.handle('solver-a', 'tool.execute', { tool, callID: `t04-${++n}`, messageID: `t04-m-${n}`, args }) as Promise<any>;
+    await call('workspace.write', { path: 'work/t04-file.txt', content: 'synthetic static file' });
+    const fileRef = (await call('artifact.publish', { source: 'file', path: 'work/t04-file.txt' })).ref as string;
+    const ep = store.saveDraft({ run_id: 'prev', challenge_id: 'X', outcome: 'solved', outcome_ref: {}, end_reason: 'completed', input: { sources: [] } });
+    store.saveEpisode({ ...ep, episode_status: 'completed', content: { summary: 's', tech_tags: [], steps: [], failed_paths: [], unresolved: [], experience_refs: [] } });
+    const episodeRef = `episode:${ep.episode_id}@${ep.version}`;
+    const withLesson = store.completeLessons({ ...ep, episode_status: 'completed' }, [{ title: 't', tags: [], when: 'w', steps: [], checks: [], avoid: [], limits: [] }]);
+    const lessonRef = `lesson:${withLesson.lesson_ids[0]}@1`;
+    const originalSnapshot = service.publicationSnapshot.bind(service);
+    const pub = (ref: string, kind: string) => ({ ref, sha256: 'e'.repeat(64), size: 4, source: { kind, run: 'A', challenge: 'X', sessionID: 'solver-a', execution: 'ex-solver-a' } });
+    const packagePub = pub('synthetic-package-publication', 'package');
+    const reconPub = pub('synthetic-recon-publication', 'recon');
+    const httpPub = pub('synthetic-http-publication', 'http');
+    const jobPub = pub('synthetic-job-publication', 'job');
+    (service as any).publicationSnapshot = () => [...originalSnapshot(), packagePub, reconPub, httpPub, jobPub];
+
+    const R = await note('solver-a', {
+      slot: 'refuted', text: 'route refuted with execution evidence', scope: 'synthetic scope',
+      evidence_refs: [httpRes], premises: [{ statement: 'observed in http capture', status: 'tested', refs: [httpRes] }],
+    });
+    const reject = async (args: Record<string, unknown>, label: string) =>
+      await expect(note('solver-a', { slot: 'facts', text: `fact ${label}`, invalidates: [R.id], ...args }), label).rejects.toThrow(EXEC_REQUIRED);
+    await reject({}, 'no refs');
+    await reject({ evidence_refs: [] }, 'empty refs');
+    await reject({ evidence_refs: [fileRef] }, 'file only');
+    await reject({ evidence_refs: [episodeRef] }, 'episode only');
+    await reject({ evidence_refs: [lessonRef] }, 'lesson only');
+    await reject({ evidence_refs: [packagePub.ref] }, 'package publication');
+    await reject({ evidence_refs: [reconPub.ref] }, 'recon publication');
+    await expect(note('solver-a', { slot: 'facts', text: 'forged mixed', evidence_refs: ['b962d132', httpRes], invalidates: [R.id] }))
+      .rejects.toThrow('evidence_refs must be complete refs');
+
+    // Direct store call without options.isExecEvidence fails closed.
+    const before = Number((store.db.prepare('SELECT COUNT(*) AS n FROM recon_turns').get() as { n: number }).n);
+    expect(() => store.note({ run: 'A', challenge: 'X', session: 'solver-a', call: 't04-direct-no-options' },
+      { slot: 'facts', text: 'direct no options', evidence_refs: [httpRes], invalidates: [R.id] }, () => true)).toThrow(EXEC_REQUIRED);
+    expect(Number((store.db.prepare('SELECT COUNT(*) AS n FROM recon_turns').get() as { n: number }).n)).toBe(before);
+
+    const accepted: Array<[string, string[]]> = [
+      ['settled http resource', [httpRes]],
+      ['settled job resource', [jobRes]],
+      ['http publication', [httpPub.ref]],
+      ['job publication', [jobPub.ref]],
+      ['mixed file and job', [fileRef, jobRes]],
+    ];
+    for (const [label, refs] of accepted) {
+      const written = await note('solver-a', { slot: 'facts', text: `accepted ${label}`, evidence_refs: refs, invalidates: [R.id] });
+      expect(written, label).toHaveProperty('id');
+      const event = service.audit.find(a => a.op === 'workbook.entry' && (a.detail as { id?: number }).id === written.id);
+      expect(event?.detail, label).toMatchObject({ invalidates: [R.id] });
+    }
+    store.close();
   });
 });

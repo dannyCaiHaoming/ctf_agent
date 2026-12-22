@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Schema } from 'effect';
 import defaultPluginModule, {
-  pluginId, pluginModule, strictStruct
+  pluginId, pluginModule, strictStruct, type CompactionEvent, type ContextEvent
 } from '../../apps/opencode-plugin/src/index.js';
 import {
   acceptsArgs, backgroundResult, contentText, createPluginHarness, decodeArgs, denied, mockControl, nestedShape, settle,
@@ -635,7 +635,8 @@ describe('V15 group 9: retry de-duplication and auxiliary constraints', () => {
       expect(ev.options.maxTokens).toBe(100);
       const calls = control.calls.map(c => ({ op: c.operation, input: c.input }));
       expect(calls).toContainEqual({ op: 'context.prepare', input: { placement: 'compacting' } });
-      expect(calls).toContainEqual({ op: 'model.call', input: { agent: 'coordinator', provider: 'p', model: 'm', requestMessageIDs: [], contextDeliveries: [] } });
+      expect(calls).toContainEqual({ op: 'model.call', input: { agent: 'coordinator', provider: 'p', model: 'm', requestMessageIDs: [], contextDeliveries: [],
+        requestKind: 'compaction', requestMaxTokensObserved: true, engineMaxTokens: 500 } });
       control.spy.mockImplementation(async (_url, init) => {
         const call = JSON.parse(String(init?.body));
         return new Response(JSON.stringify({ result: call.operation === 'context.prepare' ? { version: 'v1', text: '' } : { maxOutputTokens: 0 } }), { status: 200 });
@@ -880,4 +881,306 @@ describe('V15 Group 13: L2-uncovered v2.5.1 runtime regressions', () => {
     expect((defaultPluginModule as { id?: string }).id).toBe(pluginId);
   });
 
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// V19 A1: request max-tokens observation, request kind and step cache tokens (plugin side). Synthetic data only.
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('V19 A1 plugin: request max-tokens observation and cache tokens', () => {
+  const SECRET = 'fictional-v19-a1-secret-0123456789';
+  /** Values the engine might put in options.maxTokens that are not a legal positive safe integer. */
+  const INVALID_MAX_TOKENS: unknown[] = [0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, null, '64', true, Number.MAX_SAFE_INTEGER + 1];
+  /** A context event built like the engine's, with `options.maxTokens` set to an arbitrary untrusted value. */
+  const contextEvent = (h: PluginHarness, sessionID: string, rawMaxTokens?: unknown, agent = 'coordinator'): ContextEvent => {
+    const event: ContextEvent = { sessionID, agent, model: MODEL, messages: h.requestMessages(sessionID), options: {} };
+    if (rawMaxTokens !== undefined) Object.assign(event.options, { maxTokens: rawMaxTokens });
+    return event;
+  };
+  const compactionEvent = (rawMaxTokens?: unknown): CompactionEvent => {
+    const event: CompactionEvent = { sessionID: 'root', agent: 'coordinator', model: MODEL, messages: [], options: {}, system: [] };
+    if (rawMaxTokens !== undefined) Object.assign(event.options, { maxTokens: rawMaxTokens });
+    return event;
+  };
+
+  it('M01 onContext: absent, lower, higher and invalid engine maxTokens give four observation states and a safe clamp', async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      const absent = await h.context({ sessionID: 'root', model: MODEL });
+      expect(absent.options.maxTokens).toBe(100);
+      expect(control.ops('model.call').at(-1)!.input).toEqual({ agent: 'coordinator', provider: 'p', model: 'm', messageID: 'u1', requestMessageIDs: [], contextDeliveries: [],
+        requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: null });
+      const lower = await h.context({ sessionID: 'root', model: MODEL, maxTokens: 50 });
+      expect(lower.options.maxTokens).toBe(50);
+      expect(control.ops('model.call').at(-1)!.input).toEqual({ agent: 'coordinator', provider: 'p', model: 'm', messageID: 'u1', requestMessageIDs: [], contextDeliveries: [],
+        requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 50 });
+      const higher = await h.context({ sessionID: 'root', model: MODEL, maxTokens: 500 });
+      expect(higher.options.maxTokens).toBe(100);
+      expect(control.ops('model.call').at(-1)!.input).toMatchObject({ requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 500 });
+      expect(control.ops('model.call').at(-1)!.input).not.toHaveProperty('engineMaxTokensInvalid');
+      for (const raw of INVALID_MAX_TOKENS) {
+        const event = contextEvent(h, 'root', raw);
+        await h.controller.onContext(event);
+        expect(event.options.maxTokens, String(raw)).toBe(100);
+        const input = control.ops('model.call').at(-1)!.input;
+        expect(input, String(raw)).toEqual({ agent: 'coordinator', provider: 'p', model: 'm', messageID: 'u1', requestMessageIDs: [], contextDeliveries: [],
+          requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: null, engineMaxTokensInvalid: true });
+      }
+      expect(control.ops('model.call')).toHaveLength(3 + INVALID_MAX_TOKENS.length);
+      expect(JSON.stringify(control.calls)).not.toContain('"64"');
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('M01 onContext: refuses a non-object options before any RPC, accepts an SDK class instance and observes the pre-await snapshot', async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      h.record('root', { id: 'u1', type: 'user', text: 'go' });
+      for (const options of [null, undefined, [], 'opts', 42]) {
+        const event = contextEvent(h, 'root');
+        Object.assign(event, { options });
+        await expect(h.controller.onContext(event), String(options)).rejects.toThrow('denied: control reply');
+      }
+      expect(control.calls).toHaveLength(0);
+      expect(h.controller.inspect.activeAdmission.size).toBe(0);
+      class EngineOptions { maxTokens = 70; temperature = 0 }
+      const instance = new EngineOptions();
+      const withInstance = contextEvent(h, 'root');
+      Object.assign(withInstance, { options: instance });
+      await h.controller.onContext(withInstance);
+      expect(instance.maxTokens).toBe(70);
+      expect(control.ops('model.call').at(-1)!.input).toMatchObject({ requestMaxTokensObserved: true, engineMaxTokens: 70 });
+      // The engine value changes after the hook started (before its first await finished): observation and clamp keep the entry snapshot.
+      const event = contextEvent(h, 'root', 500);
+      const pending = h.controller.onContext(event);
+      event.options.maxTokens = 1;
+      await pending;
+      expect(control.ops('model.call').at(-1)!.input).toMatchObject({ requestMaxTokensObserved: true, engineMaxTokens: 500 });
+      expect(event.options.maxTokens).toBe(100);
+      // A value changed while model.call is pending is ignored as well.
+      const late = mockControl(call => { if (call.operation === 'model.call') lateEvent.options.maxTokens = 2; return call.operation === 'model.call' ? ADMIT : {}; });
+      const lateEvent = contextEvent(h, 'root', 40);
+      try {
+        await h.controller.onContext(lateEvent);
+        expect(late.ops('model.call').at(-1)!.input).toMatchObject({ engineMaxTokens: 40 });
+        expect(lateEvent.options.maxTokens).toBe(40);
+      } finally { late.restore(); }
+      // Replacing the whole options object during the await never affects the snapshot observation or clamp.
+      const replaced = contextEvent(h, 'root', 500);
+      const snapshot = replaced.options;
+      const pendingReplaced = h.controller.onContext(replaced);
+      replaced.options = { maxTokens: 2 };
+      await pendingReplaced;
+      expect(control.ops('model.call').at(-1)!.input).toMatchObject({ requestMaxTokensObserved: true, engineMaxTokens: 500 });
+      expect(snapshot.maxTokens).toBe(100);
+      expect(replaced.options.maxTokens).toBe(2);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('M02 onCompaction: observes the snapshot with requestKind compaction, clamps only after admission and keeps context.prepare first', async () => {
+    const control = mockControl(call => {
+      if (call.operation === 'context.prepare') return { version: 'v1', text: '[CTX]' };
+      if (call.operation === 'model.call') return ADMIT;
+      return {};
+    });
+    const h = createPluginHarness({ tools: ['recon.note'] });
+    try {
+      const lower = await h.compaction({ sessionID: 'root', agent: 'coordinator', model: MODEL, maxTokens: 50 });
+      expect(lower.options.maxTokens).toBe(50);
+      expect(control.calls.map(c => c.operation)).toEqual(['context.prepare', 'model.call']);
+      expect(control.ops('model.call').at(-1)!.input).toEqual({ agent: 'coordinator', provider: 'p', model: 'm', requestMessageIDs: [], contextDeliveries: [],
+        requestKind: 'compaction', requestMaxTokensObserved: true, engineMaxTokens: 50 });
+      const absent = await h.compaction({ sessionID: 'root', agent: 'coordinator', model: MODEL });
+      expect(absent.options.maxTokens).toBe(100);
+      expect(control.ops('model.call').at(-1)!.input).toMatchObject({ requestKind: 'compaction', requestMaxTokensObserved: true, engineMaxTokens: null });
+      for (const raw of INVALID_MAX_TOKENS) {
+        const event = compactionEvent(raw);
+        await h.controller.onCompaction(event);
+        expect(event.options.maxTokens, String(raw)).toBe(100);
+        expect(control.ops('model.call').at(-1)!.input, String(raw)).toMatchObject({ requestKind: 'compaction', requestMaxTokensObserved: true, engineMaxTokens: null, engineMaxTokensInvalid: true });
+      }
+      // Compaction never opens a primary admission or a retry slot.
+      expect(h.controller.inspect.activeAdmission.size).toBe(0);
+      expect(h.controller.inspect.pendingRetry.size).toBe(0);
+      // Invalid options: refused before context.prepare and model.call.
+      const before = control.calls.length;
+      for (const options of [null, [], 'opts']) {
+        const event = compactionEvent();
+        Object.assign(event, { options });
+        await expect(h.controller.onCompaction(event)).rejects.toThrow('denied: control reply');
+      }
+      expect(control.calls).toHaveLength(before);
+      // Replacing the whole options object while compaction awaits keeps the snapshot observation and clamp target.
+      const replaced = compactionEvent(500);
+      const snapshot = replaced.options;
+      const pendingReplaced = h.controller.onCompaction(replaced);
+      replaced.options = { maxTokens: 2 };
+      await pendingReplaced;
+      expect(snapshot.maxTokens).toBe(100);
+      expect(replaced.options.maxTokens).toBe(2);
+      expect(control.ops('model.call').at(-1)!.input).toMatchObject({ requestKind: 'compaction', engineMaxTokens: 500 });
+    } finally { control.restore(); h.dispose(); }
+    // A refused admission leaves the engine value untouched (no clamp).
+    const refusing = mockControl(call => call.operation === 'context.prepare' ? { version: 'v1', text: '' } : call.operation === 'model.call' ? denied('denied: budget') : {});
+    const h2 = createPluginHarness({ tools: ['recon.note'] });
+    try {
+      const event = compactionEvent(500);
+      await expect(h2.controller.onCompaction(event)).rejects.toThrow('denied: budget');
+      expect(event.options.maxTokens).toBe(500);
+      expect(refusing.calls.map(c => c.operation)).toEqual(['context.prepare', 'model.call']);
+      expect(refusing.ops('model.call')[0]!.input).toMatchObject({ requestKind: 'compaction', engineMaxTokens: 500 });
+    } finally { refusing.restore(); h2.dispose(); }
+  });
+
+  /** One admitted call (engine maxTokens 500) with a full event-source retry identity pending. */
+  const withPendingRetry = async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    h.record('root', { id: 'u1', type: 'user', text: 'go' });
+    await h.context({ sessionID: 'root', model: MODEL, maxTokens: 500 });
+    await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1', started: 1 }, { seq: 1 });
+    await h.event('session.retry.scheduled', { sessionID: 'root', assistantMessageID: 'a1', attempt: 1, at: 5000, error: { type: 'provider', status: 503, message: 'server error' } }, { seq: 2 });
+    await h.retry({ sessionID: 'root', model: MODEL, attempt: 1, retry: true, error: { type: 'provider', status: 503, message: 'server error' } });
+    expect(h.controller.inspect.pendingRetry.get('root')).toMatchObject({ admitNo: 1, assistantMessageID: 'a1', attempt: 1 });
+    return { control, h };
+  };
+
+  it('M03 retry de-duplication: no second model.call, the first observation stays, the clamp uses this request snapshot safely', async () => {
+    const cases: Array<readonly [unknown, number]> = [[undefined, 100], [30, 30], [500, 100], ...INVALID_MAX_TOKENS.map((v): readonly [unknown, number] => [v, 100])];
+    for (const [raw, expected] of cases) {
+      const { control, h } = await withPendingRetry();
+      try {
+        const first = structuredClone(control.ops('model.call')[0]!.input);
+        const event = contextEvent(h, 'root', raw);
+        await h.controller.onContext(event);
+        expect(event.options.maxTokens, String(raw)).toBe(expected);
+        expect(control.ops('model.call'), String(raw)).toHaveLength(1);
+        expect(control.ops('model.call')[0]!.input).toEqual(first);
+        expect(first).toMatchObject({ requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 500 });
+        expect(h.controller.inspect.pendingRetry.size).toBe(0);
+      } finally { control.restore(); h.dispose(); }
+    }
+    // Replacing the whole options object while the retry hook awaits keeps the snapshot target and the single observation.
+    const retryReplaced = await withPendingRetry();
+    try {
+      const event = contextEvent(retryReplaced.h, 'root', 500);
+      const snapshot = event.options;
+      const pending = retryReplaced.h.controller.onContext(event);
+      event.options = { maxTokens: 2 };
+      await pending;
+      expect(retryReplaced.control.ops('model.call')).toHaveLength(1);
+      expect(snapshot.maxTokens).toBe(100);
+      expect(event.options.maxTokens).toBe(2);
+    } finally { retryReplaced.control.restore(); retryReplaced.h.dispose(); }
+    // A different identity (model) is a new admission with its own observation.
+    const { control, h } = await withPendingRetry();
+    try {
+      const event: ContextEvent = { sessionID: 'root', agent: 'coordinator', model: { providerID: 'p', id: 'm2' }, messages: h.requestMessages('root'), options: { maxTokens: 20 } };
+      await h.controller.onContext(event);
+      expect(control.ops('model.call')).toHaveLength(2);
+      expect(control.ops('model.call')[1]!.input).toMatchObject({ model: 'm2', requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 20 });
+      expect(control.ops('model.call')[0]!.input).toMatchObject({ engineMaxTokens: 500 });
+      expect(event.options.maxTokens).toBe(20);
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  it('M04 step.ended/step.failed forward legal cache read/write independently; illegal values, unknown keys and secrets never leave', async () => {
+    const control = mockControl(call => call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    const messageEvents = () => control.ops('model.event').map(c => c.input).filter(e => e.kind === 'message' && e.completed !== undefined);
+    try {
+      const steps: Array<[unknown, Record<string, unknown>]> = [
+        [{ read: 0, write: 0 }, { cache: { read: 0, write: 0 } }],
+        [{ read: 12, write: 3, extra: 7, note: SECRET }, { cache: { read: 12, write: 3 } }],
+        [{ read: -1, write: 2 }, { cache: { write: 2 } }],
+        [{ read: 4, write: 1.5 }, { cache: { read: 4 } }],
+        [{ read: Number.MAX_SAFE_INTEGER + 1, write: '9' }, {}],
+        [{ read: SECRET }, {}],
+        [[1, 2], {}],
+        [null, {}],
+        ['cache', {}]
+      ];
+      let n = 0;
+      for (const [cache, expected] of steps) {
+        n++;
+        await h.event('session.step.ended', { sessionID: 'root', assistantMessageID: `a${n}`, finish: 'stop', tokens: { input: 1, output: 2, reasoning: 3, cache, secret: SECRET } }, { created: 100 + n });
+        await settle();
+        expect(messageEvents().at(-1), JSON.stringify(cache)).toEqual({ kind: 'message', messageID: `a${n}`, completed: 100 + n, finish: 'stop', tokens: { input: 1, output: 2, reasoning: 3, ...expected } });
+      }
+      await h.event('session.step.failed', { sessionID: 'root', assistantMessageID: 'f1', error: { type: 'provider', status: 503, message: SECRET }, tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 7, extra: SECRET } } }, { created: 500 });
+      await settle();
+      expect(messageEvents().at(-1)).toEqual({ kind: 'message', messageID: 'f1', completed: 500, errorName: 'APIError', statusCode: 503, tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 7 } } });
+      // A cache getter is read once: a value that changes after validation never reaches the event.
+      let reads = 0;
+      const getterCache = { get read() { reads++; return reads === 1 ? 7 : SECRET; } };
+      await h.event('session.step.ended', { sessionID: 'root', assistantMessageID: 'getter', finish: 'stop', tokens: { input: 1, output: 2, reasoning: 3, cache: getterCache } }, { created: 700 });
+      await settle();
+      expect(messageEvents().at(-1)).toEqual({ kind: 'message', messageID: 'getter', completed: 700, finish: 'stop', tokens: { input: 1, output: 2, reasoning: 3, cache: { read: 7 } } });
+      expect(JSON.stringify(control.calls)).not.toContain(SECRET);
+      // Invalid observable counters still drop the whole tokens object, cache included.
+      await h.event('session.step.ended', { sessionID: 'root', assistantMessageID: 'bad', finish: 'stop', tokens: { input: 'x', output: 2, reasoning: 3, cache: { read: 1 } } }, { created: 600 });
+      await settle();
+      expect(messageEvents().at(-1)).toEqual({ kind: 'message', messageID: 'bad', completed: 600, finish: 'stop' });
+      expect(JSON.stringify(control.calls)).not.toContain(SECRET);
+    } finally { control.restore(); h.dispose(); }
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// V19 Batch 4a: decisionLine context_pressure rendering (background and synchronous paths).
+
+describe('V19 Batch 4a plugin decisionLine context pressure token', () => {
+  const fact = { role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated' };
+  const base = { remainingMs: 760_000, turnMs: 785_000, dispatches: { 'domain-solver': 1 }, packaged: false };
+  const line = 'decision facts: remaining=12m40s, turn=13m05s, dispatches=domain-solver×1, packaged=no';
+  async function render(decisionFacts: unknown) {
+    const control = mockControl(call => {
+      if (call.operation === 'chat.message') return { completionDisplays: [{ ref: 'ref', ...fact, decisionFacts }] };
+      if (call.operation === 'tool.after') return { syncDisplay: { callID: 'call', ...fact, decisionFacts } };
+      return {};
+    });
+    const h = createPluginHarness();
+    try {
+      const text = (await h.prompt({ sessionID: 'root', messageID: 'notice', text: '' })).split('\n\n').at(-1)!;
+      const after = await h.toolAfter({ tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {} });
+      return { text, after: after.output };
+    } finally { control.restore(); h.dispose(); }
+  }
+
+  it('T4a-11 renders the fixed key/value token on background and sync paths, omitting null subkeys', async () => {
+    const full = await render({ ...base, contextPressure: { promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: 1024, recommendFreshSession: true } });
+    const expectedFull = `${line}, context_pressure=true(prompt=96000,limit=128000,ratio=0.75,max_tokens=1024,recommend_fresh_session=true)`;
+    expect(full.text.endsWith('\n' + expectedFull)).toBe(true);
+    expect(full.after.endsWith('\n' + expectedFull)).toBe(true);
+
+    const lowCap = await render({ ...base, contextPressure: { promptTokens: null, contextLimit: null, ratio: null, effectiveMaxTokens: 1024, recommendFreshSession: true } });
+    const expectedLow = `${line}, context_pressure=true(max_tokens=1024,recommend_fresh_session=true)`;
+    expect(lowCap.text.endsWith('\n' + expectedLow)).toBe(true);
+    expect(lowCap.after.endsWith('\n' + expectedLow)).toBe(true);
+
+    const ratioOnly = await render({ ...base, contextPressure: { promptTokens: 96_000, contextLimit: 128_000, ratio: 0.74999, effectiveMaxTokens: null, recommendFreshSession: true } });
+    const expectedRatio = `${line}, context_pressure=true(prompt=96000,limit=128000,ratio=0.75,recommend_fresh_session=true)`;
+    expect(ratioOnly.text.endsWith('\n' + expectedRatio)).toBe(true);
+    expect(ratioOnly.after.endsWith('\n' + expectedRatio)).toBe(true);
+  });
+
+  it('T4a-11 is character-for-character unchanged without a trigger and never echoes illegal values or free text', async () => {
+    const absent = await render(base);
+    expect(absent.text.endsWith('\n' + line)).toBe(true);
+    expect(absent.after.endsWith('\n' + line)).toBe(true);
+
+    const notAdvisory = await render({ ...base, contextPressure: { promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: 1024, recommendFreshSession: false } });
+    expect(notAdvisory.text.endsWith('\n' + line)).toBe(true);
+    expect(notAdvisory.after.endsWith('\n' + line)).toBe(true);
+
+    const SECRET = 'fictional-plugin-context-secret-0123456789';
+    const illegal = await render({ ...base, contextPressure: { promptTokens: -1, contextLimit: 0, ratio: 'evil', effectiveMaxTokens: 1.5, recommendFreshSession: true, note: SECRET } });
+    const expectedIllegal = `${line}, context_pressure=true(recommend_fresh_session=true)`;
+    expect(illegal.text.endsWith('\n' + expectedIllegal)).toBe(true);
+    expect(illegal.after.endsWith('\n' + expectedIllegal)).toBe(true);
+    expect(illegal.text).not.toContain(SECRET);
+    expect(illegal.after).not.toContain(SECRET);
+  });
 });

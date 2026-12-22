@@ -400,51 +400,56 @@ describe('Coordinator-only intake projection (role-compression design §3.1)', (
   });
 });
 
-describe('non-blocking file laundering warning on recon.note (role-compression design §3.4)', () => {
+describe('file laundering warning and refutation scope on recon.note (role-compression design §3.4, V19 B2a)', () => {
   const LAUNDERING = 'tested premises cite only file-sourced artifacts; publish execution output directly via artifact.publish(source="job"|"http") rather than copying output into work/';
-  // Role-review design §3.6 (r22): a refutation without a non-blank scope gets a second, independent non-blocking warning after the laundering one.
-  const NO_SCOPE = 'refuted entry omits scope; state the exact tested scope, layer, or filter criteria so later reviews do not over-generalize';
-  it('warns when tested premises cite only file artifacts, not when they cite job/http publications; the write always succeeds', async () => {
+  const SCOPE_REQUIRED = 'refuted entries and refuted hypotheses require scope: state the exact tested scope, layer, or filter criteria';
+  it('refuses unscoped refutations, and warns when scoped tested premises cite only file artifacts rather than job/http publications', async () => {
     const { service, inject } = setup({ store: true });
     inject('solver-x', 'domain-solver', 'X');
     const pub = (kind: string) => ({ ref: randomUUID(), sha256: 'd'.repeat(64), size: 4, source: { kind, run: 'R', challenge: 'X', sessionID: 'solver-x', execution: 'ex-solver-x', resource: 'r' } });
     const file = pub('file'), job = pub('job'), http = pub('http');
-    (service as any).publicationSnapshot = () => [file, job, http];
+    Reflect.set(service, 'publicationSnapshot', () => [file, job, http]);
     let n = 0;
-    const note = (args: Record<string, unknown>) => service.handle('solver-x', 'tool.execute', { tool: 'recon.note', callID: `w${++n}`, args }) as Promise<any>;
+    type NoteResult = {id?: number; warnings?: string[]};
+    const note = (args: Record<string, unknown>) => service.handle('solver-x', 'tool.execute', { tool: 'recon.note', callID: `w${++n}`, args }).then(result => result as NoteResult);
     const tested = (ref: string) => [{ statement: 'observed in the experiment output', status: 'tested', refs: [ref] }];
-
-    // Original samples (no scope): the laundering warning comes first, the missing-scope warning second.
-    const laundered = await note({ slot: 'refuted', text: 'route A does not apply', evidence_refs: [file.ref], premises: tested(file.ref) });
-    expect(laundered).toHaveProperty('id');
-    expect(laundered.warnings).toEqual([LAUNDERING, NO_SCOPE]);
-    const hyp = await note({ slot: 'hypotheses', status: 'refuted', text: 'route B refuted', evidence_refs: [file.ref], premises: tested(file.ref) });
-    expect(hyp.warnings).toEqual([LAUNDERING, NO_SCOPE]);
-
-    for (const ref of [job.ref, http.ref]) {
-      const direct = await note({ slot: 'refuted', text: `route refuted by ${ref.slice(0, 4)}`, evidence_refs: [ref], premises: tested(ref) });
-      expect(direct.warnings).toEqual([NO_SCOPE]);
-    }
-    const mixed = await note({ slot: 'refuted', text: 'route C refuted', evidence_refs: [file.ref, job.ref], premises: [{ statement: 'both', status: 'tested', refs: [file.ref, job.ref] }] });
-    expect(mixed.warnings).toEqual([NO_SCOPE]);
-    const fact = await note({ slot: 'facts', text: 'a fact citing a file', evidence_refs: [file.ref] });
-    expect(fact).not.toHaveProperty('warnings');
-    // Bare job:/http: handles are still not content evidence.
-    await expect(note({ slot: 'refuted', text: 'bare handle', evidence_refs: ['job:abc'], premises: tested('job:abc') })).rejects.toThrow('evidence_refs must be complete refs');
-
-    // Scoped controls: the laundering warning stands on its own, and a direct execution ref gets no warnings key at all.
     const scope = 'tested layer and input form of the synthetic experiment';
+
+    // Five unscoped refutation shapes are refused before any write, including job/http and mixed evidence refs.
+    const unscoped: Record<string, unknown>[] = [
+      { slot: 'refuted', text: 'route A does not apply', evidence_refs: [file.ref], premises: tested(file.ref) },
+      { slot: 'hypotheses', status: 'refuted', text: 'route B refuted', evidence_refs: [file.ref], premises: tested(file.ref) },
+      { slot: 'refuted', text: 'route refuted by job', evidence_refs: [job.ref], premises: tested(job.ref) },
+      { slot: 'refuted', text: 'route refuted by http', evidence_refs: [http.ref], premises: tested(http.ref) },
+      { slot: 'refuted', text: 'route C refuted', evidence_refs: [file.ref, job.ref], premises: [{ statement: 'both', status: 'tested', refs: [file.ref, job.ref] }] },
+    ];
+    for (const args of unscoped) await expect(note(args)).rejects.toThrow(SCOPE_REQUIRED);
+
+    // Six legal scoped writes in order: the laundering warning stands on its own, execution refs get no warnings key,
+    // a mixed file+job premise is not laundering, and an unscoped fact is unchanged.
     const scopedFile = await note({ slot: 'refuted', text: 'route D does not apply', scope, evidence_refs: [file.ref], premises: tested(file.ref) });
+    expect(scopedFile).toHaveProperty('id');
     expect(scopedFile.warnings).toEqual([LAUNDERING]);
     const scopedHyp = await note({ slot: 'hypotheses', status: 'refuted', text: 'route E refuted', scope, evidence_refs: [file.ref], premises: tested(file.ref) });
     expect(scopedHyp.warnings).toEqual([LAUNDERING]);
-    for (const ref of [job.ref, http.ref]) {
-      const direct = await note({ slot: 'refuted', text: `scoped route refuted by ${ref.slice(0, 4)}`, scope, evidence_refs: [ref], premises: tested(ref) });
-      expect(direct).toHaveProperty('id');
-      expect(direct).not.toHaveProperty('warnings');
-    }
+    const directJob = await note({ slot: 'refuted', text: `scoped route refuted by ${job.ref.slice(0, 4)}`, scope, evidence_refs: [job.ref], premises: tested(job.ref) });
+    expect(directJob).toHaveProperty('id');
+    expect(directJob).not.toHaveProperty('warnings');
+    const directHttp = await note({ slot: 'refuted', text: `scoped route refuted by ${http.ref.slice(0, 4)}`, scope, evidence_refs: [http.ref], premises: tested(http.ref) });
+    expect(directHttp).toHaveProperty('id');
+    expect(directHttp).not.toHaveProperty('warnings');
+    const scopedMixed = await note({ slot: 'refuted', text: 'route C refuted', scope, evidence_refs: [file.ref, job.ref], premises: [{ statement: 'both', status: 'tested', refs: [file.ref, job.ref] }] });
+    expect(scopedMixed).toHaveProperty('id');
+    expect(scopedMixed).not.toHaveProperty('warnings');
+    const fact = await note({ slot: 'facts', text: 'a fact citing a file', evidence_refs: [file.ref] });
+    expect(fact).toHaveProperty('id');
+    expect(fact).not.toHaveProperty('warnings');
+    // Bare job:/http: handles are still not content evidence; a scope lets the call reach the evidence_refs refusal.
+    await expect(note({ slot: 'refuted', text: 'bare handle', scope, evidence_refs: ['job:abc'], premises: tested('job:abc') })).rejects.toThrow('evidence_refs must be complete refs');
+
     const entries = service.audit.filter(a => a.op === 'workbook.entry');
-    expect(entries.map(a => (a.detail as any).tested_non_exec)).toEqual([1, 1, 0, 0, 0, undefined, 1, 1, 0, 0]);
+    expect(entries).toHaveLength(6);
+    expect(entries.map(a => (a.detail as {tested_non_exec?: number}).tested_non_exec)).toEqual([1, 1, 0, 0, 0, undefined]);
     await service.stopAll('test');
   });
 });

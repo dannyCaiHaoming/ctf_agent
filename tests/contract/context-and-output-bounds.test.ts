@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ControlService, HOST_FACTS_MAX_BYTES, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { ControlService, HOST_FACTS_MAX_BYTES, compactChannels, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { KNOWLEDGE_FUNNEL_SCHEMA } from '../../apps/launcher/src/knowledge-funnel.js';
 import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
+import { RecordingCallbackBackend } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 // V18 WP-P2/P4/P5b context and output bounds: the Coordinator/Critic `host_facts` block (1,024 B, deterministic trimming, delta/full),
@@ -16,7 +17,7 @@ const SECRET = 'synthetic-secret-value';
 const loneSurrogate = (s: string) => /[\uD800-\uDFFF]/.test(s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''));
 const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v), 'utf8');
 
-function fixture(opts: { ids?: string[]; budget?: Partial<RunBudget>; skills?: boolean } = {}) {
+function fixture(opts: { ids?: string[]; budget?: Partial<RunBudget>; skills?: boolean; deployment?: unknown; callbackBackend?: unknown } = {}) {
   const ids = opts.ids ?? ['X', 'Y'], root = temp.tempDir('v18-bounds-');
   const store = new ExperienceStore(join(root, 'experience.sqlite')); temp.register(() => store.close());
   const skillRoot = join(root, 'skills');
@@ -28,6 +29,8 @@ function fixture(opts: { ids?: string[]; budget?: Partial<RunBudget>; skills?: b
   const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root' } }), messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
   const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot, redactions: [SECRET],
     context: { workbook: true }, expiresAt: Date.now() + 60 * 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, ...opts.budget } as RunBudget,
+    ...(opts.deployment !== undefined ? { deployment: opts.deployment as never } : {}),
+    ...(opts.callbackBackend ? { callbackBackend: opts.callbackBackend as never } : {}),
     challenges: ids.map(id => { const materialsDir = join(root, 'm', String(ids.indexOf(id)), 'materials'); mkdirSync(materialsDir, { recursive: true }); return { id, title: null, target: null, reachability: null, materials: [], materialsDir }; }) });
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
@@ -207,39 +210,6 @@ describe('V18 progress.note stop_reason_code, unverified_risks and review_mode',
     expect(await f.critic({ review_mode: 'stop_review', reviewed_ids: [] })).not.toHaveProperty('warnings');
     expect(await f.critic({ review_mode: 'triage' })).not.toHaveProperty('warnings');
   });
-
-  it('records progress.note before the returned tool.execute, with matching warnings and no source in the audit detail', async () => {
-    const f = fixture();
-    const start = f.service.audit.length;
-    const reply = await f.critic({ review_mode: 'stop_review' });
-    const added = f.service.audit.slice(start);
-    const notes = added.filter(a => a.op === 'progress.note' && a.allow);
-    const executed = added.filter(a => a.op === 'tool.execute' && a.allow);
-    expect(notes).toHaveLength(1);
-    expect(executed).toHaveLength(1);
-    expect(notes[0]!.seq).toBeLessThan(executed[0]!.seq);
-    expect(added.filter(a => a.allow).map(a => a.op)).toEqual(['progress.note', 'tool.execute']);
-    expect(notes[0]!.sessionID).toBe('critic');
-    expect(executed[0]!.sessionID).toBe('critic');
-    expect(reply.source).toBe('recovery-critic');
-    expect(reply.warnings.length).toBeGreaterThan(0);
-    const detail = notes[0]!.detail as Record<string, unknown>;
-    expect(detail.warnings).toEqual(reply.warnings);
-    expect(detail).not.toHaveProperty('source');
-    expect(executed[0]!.detail).toMatchObject({ tool: 'progress.note', result: 'returned' });
-  });
-
-  it('refuses an empty progress summary without a progress.note audit record and classifies the denial as other', async () => {
-    const f = fixture();
-    const start = f.service.audit.length;
-    await expect(f.coordinator({ summary: '' })).rejects.toThrow('denied: progress summary');
-    const added = f.service.audit.slice(start);
-    expect(added.filter(a => a.op === 'progress.note')).toHaveLength(0);
-    const denied = added.filter(a => a.op === 'tool.execute' && !a.allow);
-    expect(denied).toHaveLength(1);
-    expect(denied[0]!.reason).toBe('denied: progress summary');
-    expect(denied[0]!.detail).toMatchObject({ tool: 'progress.note', denialCategory: 'other' });
-  });
 });
 
 // ---------------------------------------------------------------- R2-MF-03 coverage matrix
@@ -332,5 +302,48 @@ describe('V18 knowledge.funnel aggregate', () => {
     vi.spyOn(f.service as any, 'getInstalledSkills').mockRejectedValue(new Error('synthetic unreadable'));
     await expect(f.service.recordKnowledgeFunnel()).resolves.toBe(false);
     expect(f.audit('knowledge.funnel')).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------- V19 Batch 4b (A4)
+
+describe('V19 Batch 4b T4b-05 callback capabilities keep host_facts bounded and compact channels concise', () => {
+  const deployment = { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' } };
+  const COMPACT_KEYS = ['any_active', 'callback', 'http', 'jobs'];
+
+  it.each([2, 4, 12])('keeps host_facts <= 1,024 B for %i multi-byte challenges with full local-listener opt-ins', async count => {
+    const ids = Array.from({ length: count }, (_, i) => `題目-${i}-${'測'.repeat(20)}😀`);
+    const f = fixture({ ids, budget: { allowCallbackRespond: true, allowCallbackHttpStatic: true }, deployment,
+      callbackBackend: new RecordingCallbackBackend() });
+    const { body } = await f.prepare('critic');
+    expect(bytes(body.host_facts)).toBeLessThanOrEqual(HOST_FACTS_MAX_BYTES);
+    expect(JSON.stringify(body.host_facts)).not.toMatch(/tcpModes|httpModes|callback_capabilities|framingModes|default_empty_200|remote_passive/);
+    for (const challenge of body.host_facts.challenges) {
+      if (!challenge.channels) continue;
+      expect(Object.keys(challenge.channels).sort()).toEqual(COMPACT_KEYS);
+      expect(['available', 'exhausted']).toContain(challenge.channels.callback);
+    }
+    // The full channel snapshot still carries mode arrays, while compactChannels and the workbook channels header stay concise.
+    const channel = f.service.channelCapabilities(undefined, ids[0]).challenge!;
+    expect(channel.callback).toMatchObject({ status: 'available',
+      tcpModes: ['receive_only', 'static_prefilled_sequence'],
+      httpModes: ['default_empty_200', 'static_single_response', 'static_exact_routes'] });
+    const compact = compactChannels(channel);
+    expect(Object.keys(compact).sort()).toEqual(COMPACT_KEYS);
+    expect(compact).not.toHaveProperty('tcpModes');
+    expect(compact).not.toHaveProperty('httpModes');
+    expect(compact.callback).toBe('available');
+    expect(f.service.callbackSnapshot().capabilities).toMatchObject({ backend: 'local-listener' });
+    const workbookChallenge = body.workbook?.challenges?.[0];
+    if (workbookChallenge?.channels) {
+      expect(Object.keys(workbookChallenge.channels).sort()).toEqual(COMPACT_KEYS);
+      expect(workbookChallenge.channels).not.toHaveProperty('tcpModes');
+      expect(workbookChallenge.channels).not.toHaveProperty('httpModes');
+      expect(workbookChallenge.channels.callback).toBe('available');
+    }
+    if (count === 2) {
+      // The coordinator/Critic header uses the same compactChannels shape as host_facts.
+      expect(body.workbook.challenges[0].channels).toEqual(body.host_facts.challenges[0].channels);
+    }
   });
 });

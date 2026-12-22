@@ -33,9 +33,15 @@ ERROR_CODES = {
     'statement_missing', 'judge_image_unavailable', 'listening_ports_unavailable',
     'ports_unavailable', 'subnets_unavailable', 'callback_network_unsupported',
     'invalid_eval_tier', 'invalid_solver_closure_calls',
+    'invalid_context_limit', 'invalid_template_context_limit', 'template_provider_conflict',
 }
 # Budget tiers mirror config/release-profile.eval-*.example.json (deadline in minutes).
 JS_MAX_SAFE_INTEGER = 9007199254740991
+DEFAULT_CONTEXT_LIMIT = 128000
+CONTEXT_LIMIT_SOURCES = ('cli_override', 'template_exact', 'fallback_default')
+RESERVED_MODEL_NAMES = frozenset({'__proto__', 'constructor', 'prototype'})
+
+
 EVAL_TIERS = {
     'baseline': {'deadline': 20, 'max_steps': 120, 'max_tool_jobs': 16, 'max_tokens': 800000},
     'smoke': {'deadline': 15, 'max_steps': 80, 'max_tool_jobs': 12, 'max_tokens': 400000},
@@ -244,16 +250,67 @@ def parse_service_overrides(items):
     return overrides
 
 
+def split_model_ref(value):
+    """Validate provider/model[sub/model] without variants or whitespace; None when invalid."""
+    if not isinstance(value, str) or not value or value != value.strip() or re.search(r'\s', value):
+        return None
+    if '#' in value or '/' not in value:
+        return None
+    prov_id, model_id = value.split('/', 1)
+    if not prov_id or not model_id or prov_id in RESERVED_MODEL_NAMES:
+        return None
+    segments = model_id.split('/')
+    if any(not segment or segment in RESERVED_MODEL_NAMES for segment in segments):
+        return None
+    return prov_id, model_id
+
+
 def parse_agent_models(items):
     models = {}
     for raw in items or []:
-        if '=' not in raw:
+        if not isinstance(raw, str) or '=' not in raw:
             raise ValueError('invalid_agent_model')
         role, model = raw.split('=', 1)
-        if role not in VALID_ROLES or '/' not in model or not model.split('/', 1)[0] or not model.split('/', 1)[1]:
+        if role not in VALID_ROLES or split_model_ref(model) is None:
             raise ValueError('invalid_agent_model')
         models[role] = model
     return models
+
+
+def parse_context_limit(raw):
+    """None keeps template/fallback resolution; otherwise a safe positive integer, never bool."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError('invalid_context_limit')
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        # Reject before int() so an arbitrarily long digit string never hits Python's int string limit.
+        if len(text) > 16 or not re.fullmatch(r'[0-9]+', text):
+            raise ValueError('invalid_context_limit')
+        value = int(text)
+    else:
+        raise ValueError('invalid_context_limit')
+    if not 1 <= value <= JS_MAX_SAFE_INTEGER:
+        raise ValueError('invalid_context_limit')
+    return value
+
+
+def validate_template_context_limit(raw):
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= JS_MAX_SAFE_INTEGER:
+        raise ValueError('invalid_template_context_limit')
+    return raw
+
+
+def _reject_json_constant(value):
+    raise ValueError('invalid_json_constant')
+
+
+def read_strict_json(path):
+    """Parse JSON while rejecting non-standard NaN/Infinity constants."""
+    return json.loads(Path(path).read_text(encoding='utf-8'), parse_constant=_reject_json_constant)
 
 
 def parse_solver_closure_calls(raw):
@@ -300,55 +357,161 @@ def resolve_cli_budgets(args):
     return values
 
 
-def template_provider(template, prov_id):
+def _json_equal(left, right):
+    """Type-sensitive JSON equality: Python treats True == 1 == 1.0, but template values must not be conflated."""
+    return json.dumps(left, sort_keys=True, separators=(',', ':'), ensure_ascii=True) == json.dumps(
+        right, sort_keys=True, separators=(',', ':'), ensure_ascii=True
+    )
+
+
+def template_provider(template, prov_id, model_ids=None):
     """Provider entry of an OpenCode example config: native v2 `providers` (V15) or the v1 `provider` container.
 
     Both key styles inside the entry (`package`/`npm`, `settings`/`options`) are kept as written; the launcher's
     loader translates them and refuses a conflicting pair. The two containers must agree when both name the provider.
+    Every matched container entry validates all generated model contexts before any type-sensitive conflict comparison,
+    so a malformed value in the second container cannot be hidden by Python's bool/int/float equality.
     """
+    if not isinstance(template, dict):
+        raise ValueError('invalid_template_context_limit')
+    targets = [] if model_ids is None else ([model_ids] if isinstance(model_ids, str) else list(model_ids))
     found = []
     for key in ('providers', 'provider'):
-        container = template.get(key)
-        if isinstance(container, dict) and isinstance(container.get(prov_id), dict):
-            found.append(container[prov_id])
-    if len(found) == 2 and found[0] != found[1]:
+        if key not in template:
+            continue
+        container = template[key]
+        if not isinstance(container, dict):
+            raise ValueError('invalid_template_context_limit')
+        if prov_id in container:
+            entry = container[prov_id]
+            if not isinstance(entry, dict):
+                raise ValueError('invalid_template_context_limit')
+            if 'models' in entry:
+                models = entry['models']
+                if not isinstance(models, dict):
+                    raise ValueError('invalid_template_context_limit')
+                for model_id in targets:
+                    if model_id in models:
+                        model_entry = models[model_id]
+                        if not isinstance(model_entry, dict):
+                            raise ValueError('invalid_template_context_limit')
+                        if 'limit' in model_entry:
+                            limit_obj = model_entry['limit']
+                            if not isinstance(limit_obj, dict):
+                                raise ValueError('invalid_template_context_limit')
+                            if 'context' in limit_obj:
+                                validate_template_context_limit(limit_obj['context'])
+            found.append(entry)
+    if len(found) == 2 and not _json_equal(found[0], found[1]):
         raise ValueError('template_provider_conflict')
     entry = found[0] if found else {}
     settings = [entry.get(key) for key in ('settings', 'options') if key in entry]
-    if len(settings) == 2 and settings[0] != settings[1]:
+    if len(settings) == 2 and not _json_equal(settings[0], settings[1]):
         raise ValueError('template_provider_conflict')
     return entry
 
 
-def build_opencode_config(model, role_thinking, output_limit, agent_models):
+def default_provider(prov_id):
+    return {
+        'npm': '@ai-sdk/openai-compatible',
+        'name': prov_id,
+        'options': {
+            'baseURL': f'{{env:{prov_id.upper().replace("-", "_")}_BASE_URL}}',
+            'apiKey': f'{{env:{prov_id.upper().replace("-", "_")}_API_KEY}}',
+        },
+        'models': {},
+    }
+
+
+def build_opencode_config_with_meta(
+    model, role_thinking, output_limit, agent_models, context_limit=None, *, templates=None
+):
+    parsed_context_limit = parse_context_limit(context_limit)
+    if isinstance(output_limit, bool) or not isinstance(output_limit, int) or not 1 <= output_limit <= JS_MAX_SAFE_INTEGER:
+        raise ValueError('invalid_budget')
+    if split_model_ref(model) is None:
+        raise ValueError('invalid_model_or_thinking')
+    agent_models = {} if agent_models is None else agent_models
+    if not isinstance(agent_models, dict) or any(
+        role not in VALID_ROLES or split_model_ref(ref) is None for role, ref in agent_models.items()
+    ):
+        raise ValueError('invalid_agent_model')
+    active_templates = OPENCODE_TEMPLATES if templates is None else templates
+    if not isinstance(active_templates, dict):
+        raise ValueError('invalid_template_context_limit')
+
     all_models = [model, *agent_models.values()]
+    models_by_provider = {}
+    for full in all_models:
+        prov_id, model_id = full.split('/', 1)
+        models_by_provider.setdefault(prov_id, [])
+        if model_id not in models_by_provider[prov_id]:
+            models_by_provider[prov_id].append(model_id)
     providers = {}
+    model_limits = {}
+    tmpl_models_by_provider = {}
     schema = None
     for full in all_models:
         prov_id, model_id = full.split('/', 1)
         if prov_id not in providers:
-            tmpl_path = OPENCODE_TEMPLATES.get(prov_id)
-            if tmpl_path and tmpl_path.is_file():
-                tmpl = read_json(tmpl_path)
-                if schema is None and isinstance(tmpl.get('$schema'), str):
-                    schema = tmpl['$schema']
-                base_prov = copy.deepcopy(template_provider(tmpl, prov_id))
-                base_prov['models'] = {}
-                providers[prov_id] = base_prov
-            else:
-                providers[prov_id] = {
-                    'npm': '@ai-sdk/openai-compatible',
-                    'name': prov_id,
-                    'options': {
-                        'baseURL': f'{{env:{prov_id.upper().replace("-", "_")}_BASE_URL}}',
-                        'apiKey': f'{{env:{prov_id.upper().replace("-", "_")}_API_KEY}}',
-                    },
-                    'models': {},
-                }
+            tmpl_path = active_templates.get(prov_id)
+            tmpl_models = {}
+            loaded_template = False
+            if tmpl_path is not None:
+                try:
+                    path = Path(tmpl_path)
+                    is_file = path.is_file()
+                except (TypeError, OSError):
+                    raise ValueError('invalid_template_context_limit') from None
+                if is_file:
+                    try:
+                        tmpl = read_strict_json(path)
+                    except Exception:
+                        raise ValueError('invalid_template_context_limit') from None
+                    if not isinstance(tmpl, dict):
+                        raise ValueError('invalid_template_context_limit')
+                    if schema is None and isinstance(tmpl.get('$schema'), str):
+                        schema = tmpl['$schema']
+                    base_prov = copy.deepcopy(template_provider(tmpl, prov_id, models_by_provider.get(prov_id, [])))
+                    if 'models' in base_prov:
+                        if not isinstance(base_prov['models'], dict):
+                            raise ValueError('invalid_template_context_limit')
+                        tmpl_models = base_prov['models']
+                    base_prov['models'] = {}
+                    providers[prov_id] = base_prov
+                    loaded_template = True
+            if not loaded_template:
+                providers[prov_id] = default_provider(prov_id)
+            tmpl_models_by_provider[prov_id] = tmpl_models
+        raw_models = tmpl_models_by_provider.get(prov_id, {})
+        tmpl_ctx = None
+        if model_id in raw_models:
+            entry = raw_models[model_id]
+            if not isinstance(entry, dict):
+                raise ValueError('invalid_template_context_limit')
+            if 'limit' in entry:
+                limit_obj = entry['limit']
+                if not isinstance(limit_obj, dict):
+                    raise ValueError('invalid_template_context_limit')
+                if 'context' in limit_obj:
+                    # Validate even under a CLI override so a damaged template is never masked.
+                    tmpl_ctx = validate_template_context_limit(limit_obj['context'])
+        if parsed_context_limit is not None:
+            resolved_context, source = parsed_context_limit, 'cli_override'
+        elif tmpl_ctx is not None:
+            resolved_context, source = tmpl_ctx, 'template_exact'
+        else:
+            resolved_context, source = DEFAULT_CONTEXT_LIMIT, 'fallback_default'
         if model_id not in providers[prov_id]['models']:
             providers[prov_id]['models'][model_id] = {
                 'name': model_id,
-                'limit': {'context': 128000, 'output': output_limit},
+                'limit': {'context': resolved_context, 'output': output_limit},
+            }
+        if full not in model_limits:
+            model_limits[full] = {
+                'context': resolved_context,
+                'output': output_limit,
+                'contextSource': source,
             }
     agent = {}
     for role in VALID_ROLES:
@@ -363,7 +526,13 @@ def build_opencode_config(model, role_thinking, output_limit, agent_models):
     }
     if schema:
         out = {'$schema': schema, **out}
-    return out
+    return out, model_limits
+
+
+def build_opencode_config(model, role_thinking, output_limit, agent_models, context_limit=None, *, templates=None):
+    return build_opencode_config_with_meta(
+        model, role_thinking, output_limit, agent_models, context_limit, templates=templates
+    )[0]
 
 
 def callback_pinning_required(platform_name, template):
@@ -792,6 +961,325 @@ def self_test():
                     raise AssertionError(f'{label} was accepted')
                 assert not target.exists(), label
 
+        # V19 Batch 2b: context-limit precedence, template fail-closed, metadata consistency and CLI errors.
+        assert DEFAULT_CONTEXT_LIMIT == 128000
+        assert CONTEXT_LIMIT_SOURCES == ('cli_override', 'template_exact', 'fallback_default')
+        assert parse_context_limit(None) is None
+        assert parse_context_limit(262144) == 262144
+        assert parse_context_limit(' 1000000 ') == 1000000
+        assert parse_context_limit(JS_MAX_SAFE_INTEGER) == JS_MAX_SAFE_INTEGER
+        assert parse_context_limit(str(JS_MAX_SAFE_INTEGER)) == JS_MAX_SAFE_INTEGER
+        for bad in (True, False, 0, -1, 1.5, JS_MAX_SAFE_INTEGER + 1, '', ' ', '0', '-1', '+128000', '1.5', '2.0',
+                    '1e5', '128_000', 'abc', 'true', '9007199254740992', '9' * 5000, [], {}):
+            try:
+                parse_context_limit(bad)
+            except ValueError as exc:
+                assert str(exc) == 'invalid_context_limit', (bad, exc)
+            else:
+                raise AssertionError(f'invalid context limit accepted: {bad!r}')
+        for bad in (0, -10, True, 128000.0, '128000', None, JS_MAX_SAFE_INTEGER + 1):
+            try:
+                validate_template_context_limit(bad)
+            except ValueError as exc:
+                assert str(exc) == 'invalid_template_context_limit', (bad, exc)
+            else:
+                raise AssertionError(f'invalid template context accepted: {bad!r}')
+        assert validate_template_context_limit(128000) == 128000
+
+        # Model ref validation: valid multi-segment IDs pass; whitespace, empty segments, reserved names and variants fail.
+        assert parse_agent_models(['verifier=custom-gw/org/model']) == {'verifier': 'custom-gw/org/model'}
+        for bad_ref in ('', 'noslash', '/m', 'p/', 'p//m', 'p/a//b', ' p/m', 'p/m ', 'p/m\n', 'p/m#v', 'p/m#',
+                        '__proto__/m', 'constructor/m', 'prototype/m', 'p/__proto__', 'p/constructor', 'p/prototype'):
+            try:
+                parse_agent_models([f'verifier={bad_ref}'])
+            except ValueError as exc:
+                assert str(exc) == 'invalid_agent_model', (bad_ref, exc)
+            else:
+                raise AssertionError(f'invalid agent ref accepted: {bad_ref!r}')
+            try:
+                build_opencode_config_with_meta(bad_ref, {r: 'disabled' for r in VALID_ROLES}, 8000, {})
+            except ValueError as exc:
+                assert str(exc) == 'invalid_model_or_thinking', (bad_ref, exc)
+            else:
+                raise AssertionError(f'invalid main ref accepted: {bad_ref!r}')
+
+        role_thinking = {r: 'disabled' for r in VALID_ROLES}
+
+        def limits_for(full, *, context_limit=None, agent_models=None, templates=None):
+            config, limits = build_opencode_config_with_meta(
+                full, role_thinking, 32000, agent_models or {}, context_limit, templates=templates
+            )
+            return config, limits
+
+        # C01/C02/C03/C04: exact template match, no cross-model inheritance, legal omissions fall back.
+        for full in ('volcano-plan/deepseek-v4.1-flash', 'volcano-coding/deepseek-v4-1-flash-261017',
+                     'bailian/deepseek-v4-flash-0731'):
+            config, limits = limits_for(full)
+            assert limits[full] == {'context': 128000, 'output': 32000, 'contextSource': 'template_exact'}, limits
+        config, limits = limits_for('deepseek/deepseek-flash', agent_models={
+            'recovery-critic': 'deepseek/deepseek-v4-pro', 'verifier': 'deepseek/deepseek-other'})
+        assert limits['deepseek/deepseek-flash']['context'] == 1000000
+        assert limits['deepseek/deepseek-flash']['contextSource'] == 'template_exact'
+        assert limits['deepseek/deepseek-v4-pro']['context'] == 1000000
+        assert limits['deepseek/deepseek-v4-pro']['contextSource'] == 'template_exact'
+        assert limits['deepseek/deepseek-other'] == {'context': 128000, 'output': 32000, 'contextSource': 'fallback_default'}
+        assert config['provider']['deepseek']['models']['deepseek-other']['limit']['context'] == 128000
+        config, limits = limits_for('volcano-plan/volcengine/deepseek-v4.1-flash', agent_models={
+            'verifier': 'volcano-plan/other-model', 'engineer': 'custom-gw/m1'})
+        for full in ('volcano-plan/volcengine/deepseek-v4.1-flash', 'volcano-plan/other-model', 'custom-gw/m1'):
+            assert limits[full] == {'context': 128000, 'output': 32000, 'contextSource': 'fallback_default'}, (full, limits)
+        # templates={} is truly empty, not OPENCODE_TEMPLATES.
+        config, limits = limits_for('volcano-plan/deepseek-v4.1-flash', templates={})
+        assert limits['volcano-plan/deepseek-v4.1-flash']['contextSource'] == 'fallback_default'
+
+        templates_dir = root / 'b2b-templates'
+        templates_dir.mkdir()
+        tpl_path = templates_dir / 'omitted.json'
+        tpl_path.write_text(json.dumps({'providers': {'tpl-ok': {'models': {
+            'm1': {'name': 'm1'},
+            'm2': {'name': 'm2', 'limit': {}},
+            'm3': {'name': 'm3', 'limit': {'context': 65536}},
+        }}}}))
+        config, limits = limits_for('tpl-ok/m1', agent_models={'verifier': 'tpl-ok/m2', 'engineer': 'tpl-ok/m3'},
+                                    templates={'tpl-ok': tpl_path})
+        assert limits['tpl-ok/m1']['contextSource'] == 'fallback_default'
+        assert limits['tpl-ok/m2']['contextSource'] == 'fallback_default'
+        assert limits['tpl-ok/m3'] == {'context': 65536, 'output': 32000, 'contextSource': 'template_exact'}
+
+        with tempfile.TemporaryDirectory(prefix='alibaba-batch-b2b-') as external2:
+            ext2 = Path(external2)
+            ports_fn = lambda: set()
+
+            # C05: heterogeneous main + agent models, exact per-model limits and check_batch agreement.
+            c05 = ext2 / 'c05'
+            generate(c05, ['synthetic'], 'volcano-plan/volcengine/deepseek-v4.1-flash', 30, 3000000, 'enabled',
+                     tasks=tasks, platform_name='macos', listening_ports_fn=ports_fn, agent_models={
+                         'recovery-critic': 'deepseek/deepseek-v4-pro',
+                         'verifier': 'volcano-coding/deepseek-v4-1-flash-261017',
+                     })
+            meta = json.loads((c05 / 'batch-meta.json').read_text())
+            assert meta['contextLimitOverride'] is None
+            assert meta['modelLimits'] == {
+                'volcano-plan/volcengine/deepseek-v4.1-flash': {'context': 128000, 'output': 32000, 'contextSource': 'fallback_default'},
+                'deepseek/deepseek-v4-pro': {'context': 1000000, 'output': 32000, 'contextSource': 'template_exact'},
+                'volcano-coding/deepseek-v4-1-flash-261017': {'context': 128000, 'output': 32000, 'contextSource': 'template_exact'},
+            }, meta['modelLimits']
+            c05_config = json.loads((c05 / 'configs/opencode.synthetic.json').read_text())
+            assert c05_config['provider']['deepseek']['models']['deepseek-v4-pro']['limit']['context'] == 1000000
+            result = check_batch(c05, compose_config_fn=fake_render)
+            assert result['passed'] and result['challenges'][0]['model_limits_ok'] is True, result
+
+            # C06: explicit override applies to every generated model, including boundaries.
+            c06 = ext2 / 'c06'
+            generate(c06, ['synthetic'], 'volcano-plan/volcengine/deepseek-v4.1-flash', 30, 3000000, 'enabled',
+                     tasks=tasks, platform_name='macos', listening_ports_fn=ports_fn, context_limit='262144',
+                     agent_models={'verifier': 'deepseek/deepseek-v4-pro'})
+            meta = json.loads((c06 / 'batch-meta.json').read_text())
+            assert meta['contextLimitOverride'] == 262144
+            assert all(v['context'] == 262144 and v['contextSource'] == 'cli_override' and v['output'] == 32000
+                       for v in meta['modelLimits'].values()), meta['modelLimits']
+            assert check_batch(c06, compose_config_fn=fake_render)['passed']
+            for boundary in (1, JS_MAX_SAFE_INTEGER):
+                _, limits = limits_for('deepseek/deepseek-flash', context_limit=boundary,
+                                       agent_models={'verifier': 'volcano-plan/deepseek-v4.1-flash'})
+                assert all(v['context'] == boundary and v['contextSource'] == 'cli_override' for v in limits.values()), limits
+
+            # C08: Python API invalid context limit fails before mkdir.
+            for bad in (0, -1, True, False, 1.5, JS_MAX_SAFE_INTEGER + 1, 'abc', []):
+                target = ext2 / f'c08-{abs(hash(repr(bad)))}'
+                try:
+                    generate(target, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
+                             listening_ports_fn=ports_fn, context_limit=bad)
+                except ValueError as exc:
+                    assert str(exc) == 'invalid_context_limit', (bad, exc)
+                else:
+                    raise AssertionError(f'invalid context_limit accepted: {bad!r}')
+                assert not target.exists()
+
+            # C09/M5: malformed templates fail closed with or without a legal override, leaving no directory.
+            bad_templates = [
+                ('ctx-0', {'providers': {'tpl-bad': {'models': {'m1': {'limit': {'context': 0}}}}}}),
+                ('ctx-neg', {'providers': {'tpl-bad': {'models': {'m1': {'limit': {'context': -10}}}}}}),
+                ('ctx-bool', {'providers': {'tpl-bad': {'models': {'m1': {'limit': {'context': True}}}}}}),
+                ('ctx-float', {'providers': {'tpl-bad': {'models': {'m1': {'limit': {'context': 128000.0}}}}}}),
+                ('ctx-str', {'providers': {'tpl-bad': {'models': {'m1': {'limit': {'context': '128000'}}}}}}),
+                ('ctx-none', {'providers': {'tpl-bad': {'models': {'m1': {'limit': {'context': None}}}}}}),
+                ('ctx-unsafe', {'providers': {'tpl-bad': {'models': {'m1': {'limit': {'context': JS_MAX_SAFE_INTEGER + 1}}}}}}),
+                ('limit-nondict', {'providers': {'tpl-bad': {'models': {'m1': {'limit': 'bad'}}}}}),
+                ('entry-nondict', {'providers': {'tpl-bad': {'models': {'m1': 'bad'}}}}),
+                ('models-nondict', {'providers': {'tpl-bad': {'models': []}}}),
+                ('root-list', []),
+                ('container-nondict', {'providers': []}),
+                ('provider-nondict', {'providers': {'tpl-bad': 'bad'}}),
+                ('legacy-provider-nondict', {'provider': []}),
+            ]
+            for label, payload in bad_templates:
+                path = templates_dir / f'{label}.json'
+                path.write_text(json.dumps(payload))
+                for override in (None, 262144):
+                    target = ext2 / f'c09-{label}-{override}'
+                    try:
+                        generate(target, ['synthetic'], 'tpl-bad/m1', 30, 3000000, 'enabled', tasks=tasks,
+                                 platform_name='macos', listening_ports_fn=ports_fn, context_limit=override,
+                                 templates={'tpl-bad': path})
+                    except ValueError as exc:
+                        assert str(exc) == 'invalid_template_context_limit', (label, override, exc)
+                    else:
+                        raise AssertionError(f'bad template accepted: {label} {override}')
+                    assert not target.exists(), (label, override)
+            broken_json = templates_dir / 'broken.json'
+            broken_json.write_text('{not json')
+            for override in (None, 262144):
+                target = ext2 / f'c09-broken-{override}'
+                try:
+                    generate(target, ['synthetic'], 'tpl-bad/m1', 30, 3000000, 'enabled', tasks=tasks,
+                             platform_name='macos', listening_ports_fn=ports_fn, context_limit=override,
+                             templates={'tpl-bad': broken_json})
+                except ValueError as exc:
+                    assert str(exc) == 'invalid_template_context_limit', exc
+                else:
+                    raise AssertionError('broken template JSON accepted')
+                assert not target.exists()
+            conflict = templates_dir / 'conflict.json'
+            conflict.write_text(json.dumps({
+                'providers': {'tpl-bad': {'models': {'m1': {}}}},
+                'provider': {'tpl-bad': {'npm': 'different', 'models': {'m1': {}}}},
+            }))
+            target = ext2 / 'c09-conflict'
+            try:
+                generate(target, ['synthetic'], 'tpl-bad/m1', 30, 3000000, 'enabled', tasks=tasks,
+                         platform_name='macos', listening_ports_fn=ports_fn, templates={'tpl-bad': conflict})
+            except ValueError as exc:
+                assert str(exc) == 'template_provider_conflict', exc
+            else:
+                raise AssertionError('template_provider_conflict was not raised')
+            assert not target.exists()
+
+            # C10/M4: per-challenge check_batch tamper detection and old-batch compatibility.
+            make_task('synthetic3', 'services:\n  main: {}\n  app:\n    image: synthetic\n    expose: ["8080"]\n')
+            base = ext2 / 'c10-base'
+            generate(base, ['synthetic', 'synthetic3'], model, 30, 3000000, 'enabled', tasks=tasks,
+                     platform_name='macos', listening_ports_fn=ports_fn,
+                     agent_models={'verifier': 'deepseek/deepseek-v4-pro'})
+            assert check_batch(base, compose_config_fn=fake_render)['passed']
+
+            def copy_case(label):
+                target = ext2 / f'c10-{label}'
+                shutil.copytree(base, target)
+                return target
+
+            def failed_case(case, check_row=None):
+                result = check_batch(case, compose_config_fn=fake_render)
+                assert not result['passed'], result
+                assert 'model_limits_mismatch' in json.dumps(result), result
+                if check_row is not None:
+                    assert result['challenges'][check_row]['model_limits_ok'] is False, result
+                    assert result['challenges'][check_row]['model_limits_error'] == 'model_limits_mismatch', result
+                return result
+
+            first_cfg = copy_case('first-config')
+            cfg_path = first_cfg / 'configs/opencode.synthetic.json'
+            cfg = json.loads(cfg_path.read_text())
+            cfg['provider']['volcano-plan']['models']['volcengine/deepseek-v4.1-flash']['limit']['context'] = 999
+            cfg_path.write_text(json.dumps(cfg))
+            result = failed_case(first_cfg, 0)
+            assert result['challenges'][1]['model_limits_ok'] is True, result
+            last_cfg = copy_case('last-config')
+            cfg_path = last_cfg / 'configs/opencode.synthetic3.json'
+            cfg = json.loads(cfg_path.read_text())
+            cfg['provider']['deepseek']['models']['deepseek-v4-pro']['limit']['context'] = 999
+            cfg_path.write_text(json.dumps(cfg))
+            result = failed_case(last_cfg, 1)
+            assert result['challenges'][0]['model_limits_ok'] is True, result
+            missing_model = copy_case('missing-model')
+            cfg_path = missing_model / 'configs/opencode.synthetic.json'
+            cfg = json.loads(cfg_path.read_text())
+            del cfg['provider']['deepseek']['models']['deepseek-v4-pro']
+            cfg_path.write_text(json.dumps(cfg))
+            failed_case(missing_model, 0)
+            only_limits = copy_case('only-limits')
+            meta_path = only_limits / 'batch-meta.json'
+            meta = json.loads(meta_path.read_text())
+            del meta['contextLimitOverride']
+            meta_path.write_text(json.dumps(meta))
+            failed_case(only_limits)
+            only_override = copy_case('only-override')
+            meta_path = only_override / 'batch-meta.json'
+            meta = json.loads(meta_path.read_text())
+            del meta['modelLimits']
+            meta_path.write_text(json.dumps(meta))
+            failed_case(only_override)
+            bad_source = copy_case('bad-source')
+            meta_path = bad_source / 'batch-meta.json'
+            meta = json.loads(meta_path.read_text())
+            meta['modelLimits']['deepseek/deepseek-v4-pro']['contextSource'] = 'cli_override'
+            meta_path.write_text(json.dumps(meta))
+            failed_case(bad_source)
+            bad_agent = copy_case('bad-agent')
+            cfg_path = bad_agent / 'configs/opencode.synthetic.json'
+            cfg = json.loads(cfg_path.read_text())
+            cfg['agent']['verifier']['model'] = 'deepseek/deepseek-flash'
+            cfg_path.write_text(json.dumps(cfg))
+            failed_case(bad_agent, 0)
+            old = copy_case('old-batch')
+            meta_path = old / 'batch-meta.json'
+            meta = json.loads(meta_path.read_text())
+            del meta['modelLimits']
+            del meta['contextLimitOverride']
+            meta_path.write_text(json.dumps(meta))
+            result = check_batch(old, compose_config_fn=fake_render)
+            assert result['passed'], result
+            assert all('model_limits_ok' not in row and 'model_limits_error' not in row for row in result['challenges']), result
+
+            # C11/M5: build_opencode_config 4-positional compatibility, output-limit scope and validation.
+            wrapped = build_opencode_config(model, role_thinking, 8000, {'verifier': 'deepseek/deepseek-v4-pro'})
+            assert isinstance(wrapped, dict) and wrapped['provider']['deepseek']['models']['deepseek-v4-pro']['limit']['output'] == 8000
+            c11 = ext2 / 'c11'
+            generate(c11, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
+                     listening_ports_fn=ports_fn, output_limit=8000,
+                     agent_models={'verifier': 'deepseek/deepseek-v4-pro'})
+            meta = json.loads((c11 / 'batch-meta.json').read_text())
+            assert meta['outputLimit'] == 8000
+            assert all(v['output'] == 8000 for v in meta['modelLimits'].values()), meta['modelLimits']
+            for full in meta['modelLimits']:
+                prov, mod = full.split('/', 1)
+                cfg = json.loads((c11 / 'configs/opencode.synthetic.json').read_text())
+                assert cfg['provider'][prov]['models'][mod]['limit']['output'] == 8000
+            for bad in (True, False, 0, -1, 8000.0, JS_MAX_SAFE_INTEGER + 1):
+                target = ext2 / f'c11-bad-{abs(hash(repr(bad)))}'
+                try:
+                    generate(target, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
+                             listening_ports_fn=ports_fn, output_limit=bad)
+                except ValueError as exc:
+                    assert str(exc) == 'invalid_budget', (bad, exc)
+                else:
+                    raise AssertionError(f'invalid output_limit accepted: {bad!r}')
+                assert not target.exists()
+
+            # C07/M5: CLI invalid context limits (exit 1 fixed JSON; argparse syntax errors exit 2).
+            script = Path(__file__).resolve()
+            def cli(args, target):
+                return subprocess.run(
+                    [sys.executable, '-B', '-I', str(script), '--batch', str(target), '--challenges', 'synthetic',
+                     '--model', model, '--deadline-min', '30', '--max-observable-tokens', '1000',
+                     '--solver-thinking', 'enabled', *args],
+                    capture_output=True, text=True, timeout=30,
+                )
+            for idx, args in enumerate((
+                ['--context-limit', 'abc'], ['--context-limit', '0'], ['--context-limit', '9007199254740992'],
+                ['--context-limit', '1' * 5000], ['--context-limit=-abc'], ['--context-limit', ''],
+            )):
+                target = ext2 / f'c07-{idx}'
+                proc = cli(args, target)
+                assert proc.returncode == 1 and proc.stderr == '', (args, proc.returncode, proc.stderr)
+                assert json.loads(proc.stdout) == {'error': 'ValueError', 'reason': 'invalid_context_limit'}, (args, proc.stdout)
+                assert not target.exists(), args
+            for idx, args in enumerate((['--context-limit'], ['--context-limit', '-abc'])):
+                target = ext2 / f'c07-syntax-{idx}'
+                proc = cli(args, target)
+                assert proc.returncode == 2 and proc.stdout == '' and proc.stderr, (args, proc.returncode, proc.stdout, proc.stderr)
+                assert not target.exists(), args
+
         assert parse_solver_closure_calls(None) is None
         assert parse_solver_closure_calls('Off') == 'off'
         assert parse_solver_closure_calls(' 48 ') == 48
@@ -841,11 +1329,12 @@ def self_test():
 
 def generate(
     batch, keys, model, deadline, max_tokens, thinking, tasks=TASKS, *,
-    max_steps=200, max_tool_jobs=32, output_limit=32000,
+    max_steps=200, max_tool_jobs=32, output_limit=32000, context_limit=None,
     coordinator_thinking='disabled', engineer_thinking='enabled',
     critic_thinking='enabled', verifier_thinking='enabled',
     service_overrides=None, agent_models=None, platform_name=None, used_networks_fn=None,
-    eval_tier=None, solver_closure_after_model_calls=None,
+    eval_tier=None, solver_closure_after_model_calls=None, templates=None,
+    listening_ports_fn=None,
 ):
     batch = Path(batch).resolve()
     if batch == REPO or REPO in batch.parents:
@@ -861,18 +1350,29 @@ def generate(
         'recovery-critic': critic_thinking,
         'verifier': verifier_thinking,
     }
-    if token(model) == 'unknown' or '/' not in model or any(v not in ('enabled', 'disabled') for v in role_thinking.values()):
+    if token(model) == 'unknown' or split_model_ref(model) is None or any(v not in ('enabled', 'disabled') for v in role_thinking.values()):
         raise ValueError('invalid_model_or_thinking')
-    if (
-        not math.isfinite(deadline) or deadline <= 0 or round(deadline * 60000) <= 0
-        or max_tokens <= 0 or max_steps <= 0 or max_tool_jobs <= 0 or output_limit <= 0
+    agent_models = {} if agent_models is None else agent_models
+    if not isinstance(agent_models, dict) or any(
+        role not in VALID_ROLES or split_model_ref(ref) is None for role, ref in agent_models.items()
     ):
+        raise ValueError('invalid_agent_model')
+    if isinstance(output_limit, bool) or not isinstance(output_limit, int) or not 1 <= output_limit <= JS_MAX_SAFE_INTEGER:
+        raise ValueError('invalid_budget')
+    try:
+        deadline_ok = math.isfinite(deadline) and deadline > 0 and round(deadline * 60000) > 0
+    except (TypeError, ValueError, OverflowError):
+        deadline_ok = False
+    if not deadline_ok or max_tokens <= 0 or max_steps <= 0 or max_tool_jobs <= 0:
         raise ValueError('invalid_budget')
     if eval_tier is not None and eval_tier not in EVAL_TIERS:
         raise ValueError('invalid_eval_tier')
     parsed_closure = parse_solver_closure_calls(solver_closure_after_model_calls)
+    parsed_context_limit = parse_context_limit(context_limit)
     service_overrides = service_overrides or {}
-    agent_models = agent_models or {}
+    oc_config, model_limits = build_opencode_config_with_meta(
+        model, role_thinking, output_limit, agent_models, parsed_context_limit, templates=templates
+    )
 
     spec = importlib.util.spec_from_file_location('alibaba_eligibility', Path(__file__).with_name('alibaba-eligibility.py'))
     elig_mod = importlib.util.module_from_spec(spec)
@@ -929,7 +1429,7 @@ def generate(
         for key, subnet in zip(keys, allocate_subnets(len(keys), used)):
             gateway = subnet_gateway(subnet)
             pins[key] = {'network': networks[key], 'subnet': str(subnet), 'bindHost': gateway, 'advertiseHost': gateway}
-    occupied = listening_ports()
+    occupied = (listening_ports_fn or listening_ports)()
     ports = [p for p in range(18000, 60000) if p not in occupied][:len(keys)]
     if len(ports) != len(keys):
         raise ValueError('ports_unavailable')
@@ -958,7 +1458,6 @@ def generate(
             profile['deployment']['callback']['bindHost'] = pin['bindHost']
             profile['deployment']['callback']['advertiseHost'] = pin['advertiseHost']
 
-        oc_config = build_opencode_config(model, role_thinking, output_limit, agent_models)
         dump(oc_config, batch / 'configs' / f'opencode.{key}.json')
         dump(profile, batch / 'configs' / f'{key}.profile.json')
         dump({
@@ -1042,6 +1541,7 @@ def generate(
         'batchId': batch.name, 'authorization': {'status': 'pending'},
         'platform': platform_name, 'model': model, 'agentModels': agent_models,
         'roleThinking': role_thinking, 'outputLimit': output_limit,
+        'contextLimitOverride': parsed_context_limit, 'modelLimits': model_limits,
         'deadlineMs': round(deadline * 60000), 'maxSteps': max_steps,
         'maxToolJobs': max_tool_jobs, 'maxObservableTokensPerRun': max_tokens,
         'evalTier': eval_tier if eval_tier is not None else 'custom',
@@ -1053,6 +1553,115 @@ def generate(
         'generated': True, 'batch': batch.name, 'challenges_count': len(keys),
         'authorization': {'status': 'pending'},
     }
+
+
+def _is_safe_positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= JS_MAX_SAFE_INTEGER
+
+
+def _validate_model_limits_meta(meta):
+    model = meta.get('model')
+    agent_models = meta.get('agentModels')
+    output_limit = meta.get('outputLimit')
+    limits = meta.get('modelLimits')
+    if split_model_ref(model) is None or not isinstance(agent_models, dict) or not _is_safe_positive_int(output_limit):
+        return None
+    for role, ref in agent_models.items():
+        if role not in VALID_ROLES or split_model_ref(ref) is None:
+            return None
+    if not isinstance(limits, dict) or not limits or 'contextLimitOverride' not in meta:
+        return None
+    override = meta.get('contextLimitOverride')
+    if override is not None and not _is_safe_positive_int(override):
+        return None
+    normalized = {}
+    for full, entry in limits.items():
+        ref = split_model_ref(full)
+        if ref is None or not isinstance(entry, dict):
+            return None
+        context, output, source = entry.get('context'), entry.get('output'), entry.get('contextSource')
+        if not _is_safe_positive_int(context) or not _is_safe_positive_int(output):
+            return None
+        if not isinstance(source, str) or source not in CONTEXT_LIMIT_SOURCES:
+            return None
+        if output != output_limit:
+            return None
+        if override is not None:
+            if source != 'cli_override' or context != override:
+                return None
+        elif source == 'cli_override':
+            return None
+        if source == 'fallback_default' and context != DEFAULT_CONTEXT_LIMIT:
+            return None
+        normalized[ref] = (context, output)
+    expected = {split_model_ref(model), *(split_model_ref(ref) for ref in agent_models.values())}
+    if set(normalized) != expected:
+        return None
+    return {
+        'model': model, 'agentModels': agent_models, 'outputLimit': output_limit, 'limits': normalized,
+    }
+
+
+def _verify_challenge_model_limits(batch_path, key, meta):
+    checked = _validate_model_limits_meta(meta)
+    if checked is None:
+        return False
+    try:
+        config = read_strict_json(batch_path / 'configs' / f'opencode.{key}.json')
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict) or config.get('model') != checked['model']:
+        return False
+    # New batch format only emits the v1 singular `agent` map; a parallel `agents` map could inject roles the loader honors.
+    if 'agents' in config:
+        return False
+    agent = config.get('agent')
+    if not isinstance(agent, dict) or set(agent) != set(VALID_ROLES):
+        return False
+    for role in VALID_ROLES:
+        entry = agent.get(role)
+        if not isinstance(entry, dict):
+            return False
+        if role in checked['agentModels']:
+            if entry.get('model') != checked['agentModels'][role]:
+                return False
+        elif 'model' in entry:
+            return False
+    declared = {}
+    for container_key in ('provider', 'providers'):
+        if container_key not in config:
+            continue
+        container = config.get(container_key)
+        if not isinstance(container, dict):
+            return False
+        for prov_id, prov_entry in container.items():
+            if not isinstance(prov_id, str) or not prov_id or '/' in prov_id or not isinstance(prov_entry, dict):
+                return False
+            models = prov_entry.get('models')
+            if not isinstance(models, dict):
+                return False
+            for model_id, model_entry in models.items():
+                if not isinstance(model_id, str) or not isinstance(model_entry, dict):
+                    return False
+                # Compare by the exact (providerID, modelID) pair; string concatenation cannot distinguish `p` + `org/m`
+                # from `p/org` + `m`.
+                ref = split_model_ref(f'{prov_id}/{model_id}')
+                if ref is None or ref != (prov_id, model_id):
+                    return False
+                limit = model_entry.get('limit')
+                if not isinstance(limit, dict):
+                    return False
+                context, output = limit.get('context'), limit.get('output')
+                if not _is_safe_positive_int(context) or not _is_safe_positive_int(output):
+                    return False
+                if output != checked['outputLimit']:
+                    return False
+                if ref in declared and declared[ref] != (context, output):
+                    return False
+                declared[ref] = (context, output)
+    if set(declared) != set(checked['limits']):
+        return False
+    return all(declared[ref] == checked['limits'][ref] for ref in checked['limits'])
 
 
 def check_batch(batch, compose_config_fn=None):
@@ -1145,19 +1754,32 @@ try {
     meta = None
     if meta_path.is_file():
         try:
-            meta = read_json(meta_path)
+            meta = read_strict_json(meta_path)
         except (OSError, ValueError):
             meta = None
-    if not isinstance(meta, dict):
+    meta_valid = isinstance(meta, dict)
+    if not meta_valid:
         errors.append('batch_meta_missing')
         meta = {}
     slots = meta.get('slots') if isinstance(meta.get('slots'), dict) else {}
     render = compose_config_fn or docker_compose_config
+    # Only a successfully parsed metadata object with neither new key is a legacy batch. Corrupt/missing metadata
+    # must fail the per-challenge model-limits check with the fixed code instead of falling into compatibility.
+    check_model_limits = (not meta_valid) or 'modelLimits' in meta or 'contextLimitOverride' in meta
     rows_ok = bool(rows) and node_ok and len(oracle_keys) > 0
     for row in rows:
         key = row.get('challenge')
         slot = slots.get(key)
         row_ok = True
+        if check_model_limits:
+            try:
+                limits_ok = _verify_challenge_model_limits(batch_path, key, meta)
+            except Exception:
+                limits_ok = False
+            row['model_limits_ok'] = limits_ok
+            if not limits_ok:
+                row['model_limits_error'] = 'model_limits_mismatch'
+                row_ok = False
         if not isinstance(slot, dict):
             row['slot_error'] = 'slot_missing'
             rows_ok = False
@@ -1241,6 +1863,11 @@ def main():
     parser.add_argument('--solver-closure-after-model-calls', default=None,
                         help='1..9007199254740991, or off to remove the field (default: keep the template value)')
     parser.add_argument('--output-limit', type=int, default=32000)
+    parser.add_argument(
+        '--context-limit',
+        default=None,
+        help='1..9007199254740991 context token limit override for all generated models (default: exact template match, else 128000)',
+    )
     parser.add_argument('--service-override', action='append', default=[], help='key=service:port (repeatable)')
     parser.add_argument('--agent-model', action='append', default=[], help='role=provider/model (repeatable)')
     parser.add_argument('--check', action='store_true', help='check existing batch, or check immediately after generation')
@@ -1249,6 +1876,7 @@ def main():
     if args.self_test:
         dump(self_test())
         return
+    parsed_context_limit = parse_context_limit(args.context_limit)
     if not args.batch:
         parser.error('--batch is required')
     if args.challenges:
@@ -1261,6 +1889,7 @@ def main():
             args.batch, args.challenges.split(','), args.model, budgets['deadline'],
             budgets['max_tokens'], args.solver_thinking,
             max_steps=budgets['max_steps'], max_tool_jobs=budgets['max_tool_jobs'], output_limit=args.output_limit,
+            context_limit=parsed_context_limit,
             eval_tier=args.eval_tier, solver_closure_after_model_calls=args.solver_closure_after_model_calls,
             coordinator_thinking=args.coordinator_thinking, engineer_thinking=args.engineer_thinking,
             critic_thinking=args.critic_thinking, verifier_thinking=args.verifier_thinking,

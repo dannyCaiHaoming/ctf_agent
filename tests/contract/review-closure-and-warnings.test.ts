@@ -8,6 +8,7 @@ import {decodeArgs} from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { makeControlFixture } from './helpers/dispatch-control-fixture.js';
 import { parseContext as body } from './helpers/control-service-harness.js';
+import { activeEntries } from '../../apps/launcher/src/workbook.js';
 import { workbookSection as section } from './helpers/workbook-fixtures.js';
 import { createWorkbookViewFixture, testedPremises as tested } from './helpers/workbook-view-fixture.js';
 
@@ -50,7 +51,8 @@ const view = async (service: ControlService, session: string) => {
   const projection = await service.handle(session, 'context.prepare', {placement: 'compacting'}) as any;
   return {projection, payload: body(projection.text)};
 };
-const refutation = (text: string, refs: string[] = []) => ({slot: 'refuted', text, ...(refs.length ? {evidence_refs: refs} : {}),
+const SCOPE = 'synthetic tested scope';
+const refutation = (text: string, refs: string[] = []) => ({slot: 'refuted', text, scope: SCOPE, ...(refs.length ? {evidence_refs: refs} : {}),
   premises: refs.length ? [{statement: `tested ${text}`, status: 'tested', refs}] : [{statement: `assumed ${text}`, status: 'assumed', refs: []}]});
 
 describe('C1: Critic review binds (challenge, reviewed_ids)', () => {
@@ -135,7 +137,7 @@ describe('C2: Critic structured view', () => {
     const long = await note('recon', {slot: 'facts', text: `long fact `.padEnd(260, 'f')});
     // Redaction inflation: a stored text within 300 code units that grows past 300 code points once cleaned (6 -> 15 per synthetic flag).
     const inflated = await note('recon', {slot: 'facts', text: 'flag{} '.repeat(42)});
-    const tested = await note('solver-a', {slot: 'refuted', text: 'route excluded on a tested premise', evidence_refs: [ref], premises: [
+    const tested = await note('solver-a', {slot: 'refuted', text: 'route excluded on a tested premise', scope: SCOPE, evidence_refs: [ref], premises: [
       {statement: `probe saw ${RUN_SECRET} only`, status: 'tested', refs: [ref]},
       {statement: 'store-level secret ' + SECRET, status: 'tested', refs: [ref]},
       {statement: 'an assumption left open', status: 'assumed', refs: []}]});
@@ -216,7 +218,7 @@ describe('C2: Critic structured view', () => {
         await note(recon, {slot: 'facts', text: `revised fact ${i} `.padEnd(300, 'f'), scope: 's'.repeat(160), evidence_refs: [ref], supersedes: f.id});
       }
       for (let i = 0; i < 24; i++) await note(solver, {slot: 'refuted', text: `route ${i} `.padEnd(300, 'r'), scope: 's'.repeat(160), evidence_refs: [ref], premises: dense(ref)});
-      for (let i = 0; i < 6; i++) await note(solver, {slot: 'hypotheses', status: 'refuted', text: `refuted hypothesis ${i} `.padEnd(300, 'x'), evidence_refs: [ref], premises: dense(ref)});
+      for (let i = 0; i < 6; i++) await note(solver, {slot: 'hypotheses', status: 'refuted', text: `refuted hypothesis ${i} `.padEnd(300, 'x'), scope: 's'.repeat(160), evidence_refs: [ref], premises: dense(ref)});
       for (let i = 0; i < 12; i++) {
         const q = await note(recon, {slot: 'questions', text: `closing question ${i}`});
         await note(recon, {slot: 'questions', text: `closure ${i} `.padEnd(300, 'c'), status: i % 2 ? 'answered' : 'dropped', supersedes: q.id});
@@ -585,48 +587,180 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
   });
 });
 
-// ---------------------------------------------------------------- r22 §3.6 non-blocking reminders
+// ---------------------------------------------------------------- V19 B2a refutation scope hard contract
 
 const LAUNDERING = 'tested premises cite only file-sourced artifacts; publish execution output directly via artifact.publish(source="job"|"http") rather than copying output into work/';
-const NO_SCOPE = 'refuted entry omits scope; state the exact tested scope, layer, or filter criteria so later reviews do not over-generalize';
+const SCOPE_REQUIRED = 'refuted entries and refuted hypotheses require scope: state the exact tested scope, layer, or filter criteria';
+const SCOPE_DENIED = `denied: ${SCOPE_REQUIRED}`;
 
-describe('r22 §3.6: non-blocking refutation scope warning on recon.note', () => {
-  it('warns for refuted entries and refuted hypotheses (direct or through supersedes) with no non-blank scope of their own; the write always succeeds', async () => {
-    const {service, note, publishFile} = createWorkbookViewFixture(temp);
+describe('V19 B2a: refuted entries and hypotheses require their own non-blank scope', () => {
+  const assumed = [{statement: 'assumed premise', status: 'assumed', refs: []}];
+  const tested = (ref: string) => [{statement: 'observed in the experiment output', status: 'tested', refs: [ref]}];
+
+  it('T05: rejects missing or blank scopes end to end for both roles and both refutation shapes, accepts 160-char scopes, and still refuses 161', async () => {
+    const {service, note} = createWorkbookViewFixture(temp);
     await note('recon', OPEN_QUESTION);
+    const marker = 'synthetic note body marker 4455';
+    for (const session of ['recon', 'solver-x']) {
+      for (const shape of [
+        {slot: 'refuted', text: `route excluded ${marker}`},
+        {slot: 'hypotheses', status: 'refuted', text: `hypothesis refuted ${marker}`},
+      ]) {
+        for (const scope of [undefined, '', '   \n ', ' '.repeat(160)]) {
+          const args = {...shape, premises: assumed, ...(scope === undefined ? {} : {scope})};
+          let message = '';
+          try { await note(session, args); } catch (error) { message = (error as Error).message; }
+          expect(message).toBe(SCOPE_DENIED);
+          expect(message.length).toBeLessThanOrEqual(200);
+          expect(message).not.toContain(marker);
+        }
+      }
+    }
+    // Valid scopes, including the 160-code-unit boundary, write cleanly and are audited as scope_present: true.
+    const boundary = 's'.repeat(160);
+    const refuted = await note('recon', {slot: 'refuted', text: 'scoped boundary refutation', scope: boundary, premises: assumed});
+    const hyp = await note('solver-x', {slot: 'hypotheses', status: 'refuted', text: 'scoped boundary hypothesis', scope: boundary, premises: assumed});
+    for (const written of [refuted, hyp]) {
+      expect(written).toHaveProperty('id');
+      expect(written).not.toHaveProperty('warnings');
+      const event = service.audit.find(a => a.op === 'workbook.entry' && (a.detail as {id?: number}).id === written.id);
+      expect(event?.detail).toMatchObject({scope_present: true});
+    }
+    // 161 code units remains refused end to end.
+    await expect(note('solver-x', {slot: 'refuted', text: 'too wide', scope: 's'.repeat(161), premises: assumed})).rejects.toThrow('scope exceeds 160');
+  });
+
+  it('T06: supersedes never inherits scope on any of the three refutation paths; the target stays active until a scoped replacement', async () => {
+    const {store, note} = createWorkbookViewFixture(temp);
+    await note('recon', OPEN_QUESTION);
+    const active = () => activeEntries(store.allRecords('A', 'X')).map(e => e.id);
+    // (1) scoped refuted -> refuted (same role).
+    const first = await note('solver-x', {slot: 'refuted', text: 'first scoped exclusion', scope: SCOPE, premises: assumed});
+    await expect(note('solver-x', {slot: 'refuted', text: 'unscoped revision', premises: assumed, supersedes: first.id})).rejects.toThrow(SCOPE_DENIED);
+    await expect(note('solver-x', {slot: 'refuted', text: 'blank revision', scope: '   ', premises: assumed, supersedes: first.id})).rejects.toThrow(SCOPE_DENIED);
+    expect(active()).toContain(first.id);
+    const second = await note('solver-x', {slot: 'refuted', text: 'scoped revision', scope: SCOPE, premises: assumed, supersedes: first.id});
+    expect(active()).toContain(second.id);
+    expect(active()).not.toContain(first.id);
+
+    // (2) scoped hypotheses(open) -> hypotheses(refuted), including the Domain Solver closing a Recon hypothesis.
+    const openHyp = await note('recon', {slot: 'hypotheses', text: 'recon scoped guess', status: 'open', scope: 'branch layer'});
+    await expect(note('solver-x', {slot: 'hypotheses', status: 'refuted', text: 'unscoped close', premises: assumed, supersedes: openHyp.id})).rejects.toThrow(SCOPE_DENIED);
+    expect(active()).toContain(openHyp.id);
+    const closedHyp = await note('solver-x', {slot: 'hypotheses', status: 'refuted', text: 'scoped close', scope: 'branch layer 2', premises: assumed, supersedes: openHyp.id});
+    expect(active()).toContain(closedHyp.id);
+    expect(active()).not.toContain(openHyp.id);
+
+    // (3) scoped facts -> refuted, and scoped Recon hypotheses -> refuted by the Domain Solver.
+    const fact = await note('solver-x', {slot: 'facts', text: 'scoped fact', scope: 'static layer'});
+    await expect(note('solver-x', {slot: 'refuted', text: 'unscoped fact retirement', premises: assumed, supersedes: fact.id})).rejects.toThrow(SCOPE_DENIED);
+    expect(active()).toContain(fact.id);
+    const retired = await note('solver-x', {slot: 'refuted', text: 'scoped fact retirement', scope: 'static layer 2', premises: assumed, supersedes: fact.id});
+    expect(active()).toContain(retired.id);
+    expect(active()).not.toContain(fact.id);
+    const crossHyp = await note('recon', {slot: 'hypotheses', text: 'recon scoped guess two', status: 'open', scope: 'cross layer'});
+    await expect(note('solver-x', {slot: 'refuted', text: 'unscoped cross retirement', premises: assumed, supersedes: crossHyp.id})).rejects.toThrow(SCOPE_DENIED);
+    expect(active()).toContain(crossHyp.id);
+    const crossRetired = await note('solver-x', {slot: 'refuted', text: 'scoped cross retirement', scope: 'cross layer 2', premises: assumed, supersedes: crossHyp.id});
+    expect(active()).toContain(crossRetired.id);
+    expect(active()).not.toContain(crossHyp.id);
+  });
+
+  it('T07: a refused write has no SQLite, workbook.entry, telemetry, streak or stopReadiness side effects; only one denial is audited', async () => {
+    const {store, service, note} = createWorkbookViewFixture(temp);
+    await note('recon', OPEN_QUESTION);
+    const existing = await note('solver-x', {slot: 'refuted', text: 'existing unreviewed exclusion', scope: SCOPE, premises: assumed});
+    const now = Date.now();
+    const readinessBefore = service.stopReadiness('X', now);
+    expect(readinessBefore.ids.unreviewed_refutations ?? []).toContain(existing.id);
+    expect((readinessBefore.ids.unreviewed_refutations ?? []).length).toBeGreaterThan(0);
+    const dbState = () => {
+      const row = store.db.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS maxId, COALESCE(MAX(sequence),0) AS maxSeq FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as {n:number;maxId:number;maxSeq:number};
+      return {n: Number(row.n), maxId: Number(row.maxId), maxSeq: Number(row.maxSeq)};
+    };
+    const telemetry = () => (Reflect.get(service, 'executionTelemetry') as Map<string, {workbookEntries: number}>).get('ex-solver-x')?.workbookEntries ?? 0;
+    const processFailures = () => Reflect.get(service, 'processFailures') as Map<string, {at: number; callID?: string}>;
+    const dbBefore = dbState();
+    const wbBefore = service.audit.filter(a => a.op === 'workbook.entry').length;
+    const auditBefore = service.audit.length;
+    const telemetryBefore = telemetry();
+    const resetSpy = vi.spyOn(Object.getPrototypeOf(service), 'resetSolverStreak');
+    const evidenceSpy = vi.spyOn(Object.getPrototypeOf(service), 'isValidEvidenceRef');
+    expect(processFailures().size).toBe(0);
+
+    const marker = 'refused unscoped exclusion body';
+    await expect(note('solver-x', {slot: 'refuted', text: marker, evidence_refs: ['synthetic-unchecked-ref'], premises: assumed})).rejects.toThrow(SCOPE_DENIED);
+
+    expect(dbState()).toEqual(dbBefore);
+    expect(service.audit.filter(a => a.op === 'workbook.entry').length).toBe(wbBefore);
+    expect(telemetry()).toBe(telemetryBefore);
+    expect(resetSpy).not.toHaveBeenCalled();
+    expect(evidenceSpy).not.toHaveBeenCalled();
+    expect(processFailures().size).toBe(0);
+    expect(service.stopReadiness('X', now)).toEqual(readinessBefore);
+    const newAudit = service.audit.slice(auditBefore);
+    expect(newAudit).toHaveLength(1);
+    expect(newAudit[0]).toMatchObject({op: 'tool.execute', allow: false, reason: SCOPE_DENIED, sessionID: 'solver-x'});
+    expect(newAudit[0]?.detail).toMatchObject({tool: 'recon.note', callID: expect.any(String), denialCategory: 'other'});
+    expect(JSON.stringify(newAudit)).not.toContain(marker);
+
+    // The refused call consumed no sequence: the next successful write takes the very next SQLite sequence.
+    const next = await note('solver-x', {slot: 'facts', text: 'post-refusal fact'});
+    expect(next.sequence).toBe(dbBefore.maxSeq + 1);
+    expect(next.id).toBe(dbBefore.maxId + 1);
+    expect(resetSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('T08: a refused refutation does not reset the Solver stagnation streak, while a scoped write does', async () => {
+    const budget = {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 10, solverStagnationThreshold: 3};
+    const prepare = async (f: ReturnType<typeof fixture>) => {
+      await f.call('solver-a', 'workspace.write', {path: 'work/a.js', content: "process.stdout.write('same')"});
+    };
+    const runTwice = async (f: ReturnType<typeof fixture>) => {
+      for (let i = 0; i < 2; i++) await f.call('solver-a', 'job.run', {argv: [process.execPath, 'a.js']});
+    };
+    // Group 1: two identical outcomes, refused unscoped refutation, third identical outcome still triggers stagnation closure.
+    const refusedFixture = fixture({budget});
+    await refusedFixture.note('recon', OPEN_QUESTION);
+    await prepare(refusedFixture);
+    await runTwice(refusedFixture);
+    await expect(refusedFixture.note('solver-a', {slot: 'refuted', text: 'unscoped stall escape', premises: assumed})).rejects.toThrow(SCOPE_DENIED);
+    expect(refusedFixture.service.audit.filter(r => r.op === 'solver.closure')).toHaveLength(0);
+    await refusedFixture.call('solver-a', 'job.run', {argv: [process.execPath, 'a.js']});
+    const closures = refusedFixture.service.audit.filter(r => r.op === 'solver.closure');
+    expect(closures).toHaveLength(1);
+    expect(closures[0]?.detail).toMatchObject({trigger: 'stagnation', streak: 3, threshold: 3, challengeId: 'X', execution: 'ex-solver-a'});
+    await refusedFixture.service.stopAll('test');
+
+    // Group 2: independent execution; a scoped refutation resets the streak, so two later identical outcomes stay below threshold.
+    const scopedFixture = fixture({budget});
+    await scopedFixture.note('recon', OPEN_QUESTION);
+    await prepare(scopedFixture);
+    await runTwice(scopedFixture);
+    await scopedFixture.note('solver-a', {slot: 'refuted', text: 'scoped progress entry', scope: SCOPE, premises: assumed});
+    await runTwice(scopedFixture);
+    expect(scopedFixture.service.audit.filter(r => r.op === 'solver.closure')).toHaveLength(0);
+    await scopedFixture.service.stopAll('test');
+  });
+
+  it('T09: a missing scope is refused before the file-laundering warning, which remains for scoped file-only premises', async () => {
+    const {service, note, publishFile} = createWorkbookViewFixture(temp);
     const file = await publishFile('recon', 'static');
     const job = {ref: 'synthetic-job-ref', sha256: 'd'.repeat(64), size: 4, source: {kind: 'job', run: 'A', challenge: 'X', sessionID: 'solver-x', execution: 'ex-solver-x', resource: 'r'}};
-    const snapshot = (service as any).publicationSnapshot.bind(service);
-    (service as any).publicationSnapshot = () => [...snapshot(), job];
-    const assumed = [{statement: 'assumed premise', status: 'assumed', refs: []}];
+    const http = {ref: 'synthetic-http-ref', sha256: 'e'.repeat(64), size: 4, source: {kind: 'http', run: 'A', challenge: 'X', sessionID: 'solver-x', execution: 'ex-solver-x', resource: 'r'}};
+    const snapshot = (Reflect.get(service, 'publicationSnapshot') as () => unknown[]).bind(service);
+    Reflect.set(service, 'publicationSnapshot', () => [...snapshot(), job, http]);
 
-    for (const scope of [undefined, '', '   \n ']) {
-      const r = await note('solver-x', {slot: 'refuted', text: 'route excluded', premises: assumed, ...(scope === undefined ? {} : {scope})});
-      expect(r).toHaveProperty('id');
-      expect(r.warnings).toEqual([NO_SCOPE]);
+    await expect(note('solver-x', {slot: 'refuted', text: 'file-only exclusion', evidence_refs: [file], premises: tested(file)})).rejects.toThrow(SCOPE_DENIED);
+    expect(service.audit.filter(a => a.op === 'workbook.entry')).toHaveLength(0);
+    const laundered = await note('solver-x', {slot: 'refuted', text: 'file-only scoped exclusion', scope: SCOPE, evidence_refs: [file], premises: tested(file)});
+    expect(laundered.warnings).toEqual([LAUNDERING]);
+    for (const ref of [job.ref, http.ref]) {
+      const direct = await note('solver-x', {slot: 'refuted', text: `scoped route refuted by ${ref.slice(0, 4)}`, scope: SCOPE, evidence_refs: [ref], premises: tested(ref)});
+      expect(direct).toHaveProperty('id');
+      expect(direct).not.toHaveProperty('warnings');
     }
-    const scoped = await note('solver-x', {slot: 'refuted', text: 'route excluded on a stated layer', scope: 'tested layer', premises: assumed});
-    expect(scoped).not.toHaveProperty('warnings');
-    expect((await note('solver-x', {slot: 'hypotheses', status: 'refuted', text: 'hypothesis refuted', premises: assumed})).warnings).toEqual([NO_SCOPE]);
-    expect(await note('solver-x', {slot: 'hypotheses', status: 'refuted', text: 'hypothesis refuted on a layer', scope: 'tested layer', premises: assumed})).not.toHaveProperty('warnings');
-    // Not refutations: no reminder.
-    expect(await note('solver-x', {slot: 'hypotheses', status: 'open', text: 'open hypothesis'})).not.toHaveProperty('warnings');
-    expect(await note('recon', {slot: 'facts', text: 'unscoped fact'})).not.toHaveProperty('warnings');
-
-    // supersedes: the new entry is judged on its own scope, never inherited from the one it replaces.
-    const replaced = await note('solver-x', {slot: 'refuted', text: 'revised exclusion', premises: assumed, supersedes: scoped.id});
-    expect(replaced.warnings).toEqual([NO_SCOPE]);
-    expect(await note('solver-x', {slot: 'refuted', text: 'revised again with scope', scope: 'tested layer', premises: assumed, supersedes: replaced.id})).not.toHaveProperty('warnings');
-    const h = await note('solver-x', {slot: 'hypotheses', status: 'open', text: 'hypothesis to refute'});
-    expect((await note('solver-x', {slot: 'hypotheses', status: 'refuted', text: 'hypothesis to refute', premises: assumed, supersedes: h.id})).warnings).toEqual([NO_SCOPE]);
-
-    // Combined with the laundering warning: laundering first, scope second; with scope only laundering; a direct execution ref with scope has none.
-    expect((await note('solver-x', {slot: 'refuted', text: 'file-only exclusion', evidence_refs: [file], premises: tested(file)})).warnings).toEqual([LAUNDERING, NO_SCOPE]);
-    expect((await note('solver-x', {slot: 'refuted', text: 'file-only scoped exclusion', scope: 'tested layer', evidence_refs: [file], premises: tested(file)})).warnings).toEqual([LAUNDERING]);
-    expect(await note('solver-x', {slot: 'refuted', text: 'execution-backed exclusion', scope: 'tested layer', evidence_refs: [job.ref], premises: tested(job.ref)})).not.toHaveProperty('warnings');
-
-    // An over-long scope is still refused by the store before any reminder.
-    await expect(note('solver-x', {slot: 'refuted', text: 'too wide', scope: 's'.repeat(161), premises: assumed})).rejects.toThrow('scope exceeds 160');
+    expect(service.audit.filter(a => a.op === 'workbook.entry').map(a => (a.detail as {tested_non_exec?: number}).tested_non_exec)).toEqual([1, 0, 0]);
   });
 });
 
@@ -764,5 +898,393 @@ describe('MVP-1 §2.2.5 & §2.2.7: redirect card count & disabled engineer / dis
     const legacy = await makeControlFixture(temp, { disabledRoles: PRODUCT_DISABLED_ROLES.filter(role => role !== 'engineer') });
     await expect(legacy.callTool('root', 'challenge.assign', { role: 'engineer', challenge: 'X' }))
       .rejects.toThrow('engineer requires an active proposed candidate in the challenge workbook; use domain-solver for investigation');
+  });
+});
+
+// ---------------------------------------------------------------- V19 B2b: invalidates review closure, stop readiness and replay safety
+
+describe('V19 B2b: invalidates stop blockers, review clearing, restoration and atomicity', () => {
+  const EXEC_REQUIRED = 'invalidates requires at least one execution-backed evidence_ref (http or job capture), not file-only, episode/lesson, or unbacked claims';
+  let execCounter = 0;
+  const execRef = (service: ControlService, challenge = 'X', kind: 'http' | 'job' = 'http') => {
+    const ref = `synthetic-${kind}-ref-${challenge}-${++execCounter}`;
+    (service as any).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: (service as any).seq, bytes: Buffer.from('synthetic'), complete: true });
+    return ref;
+  };
+  const dbState = (store: ExperienceStore) => {
+    const row = store.db.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS maxId, COALESCE(MAX(sequence),0) AS maxSeq FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number; maxId: number; maxSeq: number };
+    return { n: Number(row.n), maxId: Number(row.maxId), maxSeq: Number(row.maxSeq) };
+  };
+  const telemetry = (service: ControlService) => (Reflect.get(service, 'executionTelemetry') as Map<string, { workbookEntries: number }>).get('ex-solver-a')?.workbookEntries ?? 0;
+  const close = async (f: ReturnType<typeof fixture>) => { await f.service.stopAll('test'); f.store.close(); };
+
+  it('T05: legacy same-challenge decision and handoff rows sharing one call_id replay by matching kind; cross-challenge reuse still refuses', async () => {
+    const f = fixture();
+    const { service, store } = f;
+    const insertRaw = (kind: 'decision' | 'handoff', note: Record<string, unknown>) => {
+      const sequence = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number }).n);
+      const info = store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,call_id,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'completed',1,?,?)`)
+        .run(`raw-dual-${kind}`, 'A', 'X', 'recon', 'recon', 'legacy-dual', sequence, kind, JSON.stringify(note), Date.now(), Date.now());
+      return { id: Number(info.lastInsertRowid), sequence };
+    };
+    const decision = insertRaw('decision', { kind: 'decision', related_ids: [], evidence_refs: [], slot: 'facts', text: 'legacy dual decision' });
+    const handoff = insertRaw('handoff', { kind: 'handoff', related_ids: [], evidence_refs: [], observation: 'legacy dual handoff' });
+    const rowCount = () => Number((store.db.prepare('SELECT COUNT(*) AS n FROM recon_turns').get() as { n: number }).n);
+    const wbCount = () => service.audit.filter(a => a.op === 'workbook.entry').length;
+    const rowsBefore = rowCount(), wbBefore = wbCount();
+    const decisionReplay = await service.handle('recon', 'tool.execute', { tool: 'recon.note', callID: 'legacy-dual', messageID: 'ld-d', args: { slot: 'facts', text: 'legacy dual decision' } }) as any;
+    expect(decisionReplay).toMatchObject({ id: decision.id, sequence: decision.sequence });
+    const handoffReplay = await service.handle('recon', 'tool.execute', { tool: 'recon.note', callID: 'legacy-dual', messageID: 'ld-h', args: { kind: 'handoff', observation: 'legacy dual handoff' } }) as any;
+    expect(handoffReplay).toMatchObject({ id: handoff.id, sequence: handoff.sequence });
+    // Legacy handoff replay across different argument shapes keeps returning the original row.
+    const handoffDifferent = await service.handle('recon', 'tool.execute', { tool: 'recon.note', callID: 'legacy-dual', messageID: 'ld-h2', args: { kind: 'handoff', observation: 'different legacy handoff' } }) as any;
+    expect(handoffDifferent).toMatchObject({ id: handoff.id, sequence: handoff.sequence });
+    expect({ rows: rowCount(), wb: wbCount() }).toEqual({ rows: rowsBefore, wb: wbBefore });
+    expect(() => store.note({ run: 'A', challenge: 'Y', session: 'recon', call: 'legacy-dual' }, { slot: 'facts', text: 'legacy dual decision' }, () => true))
+      .toThrow('recon.note call_id was already used in a different challenge');
+    expect({ rows: rowCount(), wb: wbCount() }).toEqual({ rows: rowsBefore, wb: wbBefore });
+    await close(f);
+  });
+
+  it('T05: refused invalidates writes, replay conflicts and missing call_ids leave zero side effects and consume no sequence', async () => {
+    const f = fixture();
+    const { service, store, note, call } = f;
+    const httpRef = execRef(service);
+    const R = await note('solver-a', refutation('valid refutation target', [httpRef]));
+    const R2 = await note('solver-a', refutation('superseded refutation target', [httpRef]));
+    const R2sup = await note('solver-a', { ...refutation('superseding refutation target', [httpRef]), supersedes: R2.id });
+    const now = Date.now();
+    const resetSpy = vi.spyOn(Object.getPrototypeOf(service), 'resetSolverStreak');
+    const before = { db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length, telemetry: telemetry(service), readiness: service.stopReadiness('X', now), audit: service.audit.length, resets: resetSpy.mock.calls.length };
+    const refusals: Array<[Record<string, unknown>, string]> = [
+      [{ slot: 'facts', text: 'bad target fact', evidence_refs: [httpRef], invalidates: [999999] }, 'is not a workbook entry of this challenge'],
+      [{ slot: 'facts', text: 'duplicate target fact', evidence_refs: [httpRef], invalidates: [R.id, R.id] }, 'invalidates must not contain duplicate entry ids'],
+      [{ slot: 'facts', text: 'missing exec fact', invalidates: [R.id] }, EXEC_REQUIRED],
+      [{ slot: 'facts', text: 'superseded target fact', evidence_refs: [httpRef], invalidates: [R2.id] }, `is already superseded; active entry is ${R2sup.id}`],
+    ];
+    for (const [args, message] of refusals) {
+      const auditBefore = service.audit.length;
+      await expect(note('solver-a', args), message).rejects.toThrow(message);
+      const added = service.audit.slice(auditBefore);
+      expect(added, message).toHaveLength(1);
+      expect(added[0]).toMatchObject({ op: 'tool.execute', allow: false, sessionID: 'solver-a' });
+      expect(added[0]?.reason).toContain(message);
+    }
+    expect(dbState(store)).toEqual(before.db);
+    expect(service.audit.filter(a => a.op === 'workbook.entry').length).toBe(before.wb);
+    expect(telemetry(service)).toBe(before.telemetry);
+    expect(service.stopReadiness('X', now)).toEqual(before.readiness);
+    expect(resetSpy.mock.calls.length).toBe(before.resets);
+    const next = await note('solver-a', { slot: 'facts', text: 'post refusal fact' });
+    expect(next.sequence).toBe(before.db.maxSeq + 1);
+    expect(next.id).toBe(before.db.maxId + 1);
+    expect(resetSpy.mock.calls.length).toBe(before.resets + 1);
+    expect(telemetry(service)).toBe(before.telemetry + 1);
+
+    // Same call_id identical request is an idempotent replay; conflicts (remove/change/self) refuse with zero side effects.
+    const replayArgs = { slot: 'facts', text: 'replay fact', evidence_refs: [httpRef], invalidates: [R.id] };
+    const first = await service.handle('solver-a', 'tool.execute', { tool: 'recon.note', callID: 'replay-inv', messageID: 'rp-1', args: replayArgs }) as any;
+    const afterFirst = { db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length, telemetry: telemetry(service), readiness: service.stopReadiness('X', now), resets: resetSpy.mock.calls.length };
+    const replay = await service.handle('solver-a', 'tool.execute', { tool: 'recon.note', callID: 'replay-inv', messageID: 'rp-2', args: replayArgs }) as any;
+    expect(replay).toMatchObject({ id: first.id, sequence: first.sequence });
+    expect(replay).not.toHaveProperty('replayed');
+    expect({ db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length, telemetry: telemetry(service), readiness: service.stopReadiness('X', now), resets: resetSpy.mock.calls.length }).toEqual(afterFirst);
+    for (const [badArgs, message] of [
+      [{ slot: 'facts', text: 'replay fact', evidence_refs: [httpRef] }, 'recon.note call_id was already used with different arguments'],
+      [{ ...replayArgs, invalidates: [R2.id] }, 'recon.note call_id was already used with different arguments'],
+      [{ ...replayArgs, invalidates: [first.id] }, 'invalidates cannot target itself'],
+    ] as Array<[Record<string, unknown>, string]>) {
+      await expect(service.handle('solver-a', 'tool.execute', { tool: 'recon.note', callID: 'replay-inv', messageID: 'rp-bad', args: badArgs }), message).rejects.toThrow(message);
+    }
+    expect({ db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length, telemetry: telemetry(service), readiness: service.stopReadiness('X', now), resets: resetSpy.mock.calls.length }).toEqual({ db: afterFirst.db, wb: afterFirst.wb, telemetry: afterFirst.telemetry, readiness: afterFirst.readiness, resets: afterFirst.resets });
+    // A blank or missing call_id is refused before any row is written.
+    const rowsBeforeBlank = dbState(store).n;
+    for (const callId of [undefined, '   ']) {
+      const scope = { run: 'A', challenge: 'X', session: 'solver-a', ...(callId === undefined ? {} : { call: callId }) };
+      expect(() => store.note(scope, { slot: 'facts', text: 'blank call fact', evidence_refs: [httpRef], invalidates: [R.id] }, () => true, { isExecEvidence: () => true })).toThrow('invalidates writes require a non-empty call_id');
+    }
+    expect(dbState(store).n).toBe(rowsBeforeBlank);
+    const seqBefore = dbState(store).maxSeq;
+    const last = await note('solver-a', { slot: 'facts', text: 'sequence continuity after replay' });
+    expect(last.sequence).toBe(seqBefore + 1);
+    // Missing/blank call_id is only refused for new invalidates writes; ordinary notes still insert and return their own row.
+    const plainScope = { run: 'A', challenge: 'X', session: 'solver-a' };
+    const plainOne = store.note(plainScope, { slot: 'facts', text: 'no call one' }, () => true) as { sequence: number };
+    const plainTwo = store.note({ ...plainScope, call: '   ' }, { slot: 'facts', text: 'blank call two' }, () => true) as { sequence: number };
+    expect(plainTwo.sequence).toBe(plainOne.sequence + 1);
+    void call;
+    await close(f);
+  });
+
+  it('T07: a model-written invalidates does not clear unreviewed_refutations, warnings or decisionFacts', async () => {
+    {
+      const f = fixture();
+      const { service, store, note } = f;
+      const httpRef = execRef(service);
+      const R = await note('solver-a', refutation('route refuted before any critic', [httpRef]));
+      const F = await note('solver-a', { slot: 'facts', text: 'exec fact before any critic', evidence_refs: [httpRef], invalidates: [R.id] });
+      const readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      const provenance = (service as any).auditProvenance('A', 'X', store.allRecords('A', 'X'));
+      expect(provenance.unreviewedRefutations).toContain(R.id);
+      expect(provenance.allUnreviewedRefutations).toContain(R.id);
+      const facts = (service as any).decisionFacts((service as any).executions.get('ex-solver-a'));
+      expect(typeof facts.unreviewedRefutations).toBe('number');
+      expect(facts.unreviewedRefutations).toBe(1);
+      const warned = await f.call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X' });
+      expect(warned.warnings.join('\n')).toContain(`unreviewed_refutations [${R.id}]`);
+      expect(F).toHaveProperty('id');
+      await close(f);
+    }
+    {
+      const f = fixture();
+      const { service, store, note, criticNote } = f;
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'triage', reviewed_ids: [] });
+      const httpRef = execRef(service);
+      const R = await note('solver-a', refutation('route refuted after triage', [httpRef]));
+      const F = await note('solver-a', { slot: 'facts', text: 'exec fact after triage', evidence_refs: [httpRef], invalidates: [R.id] });
+      const readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.blockers.post_critic_entries).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      expect(readiness.ids.post_critic_entries).toEqual([F.id]);
+      await close(f);
+    }
+    {
+      const f = fixture();
+      const { service, note, criticNote } = f;
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'triage', reviewed_ids: [] });
+      const httpRef = execRef(service);
+      const R = await note('solver-a', refutation('route refuted with unrelated review', [httpRef]));
+      const F = await note('solver-a', { slot: 'facts', text: 'exec fact with unrelated review', evidence_refs: [httpRef], invalidates: [R.id] });
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [99999] });
+      const readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.blockers.post_critic_entries).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      expect(readiness.ids.post_critic_entries).toEqual([F.id]);
+      await close(f);
+    }
+    {
+      // SQLite relation with a missing workbook.entry audit source fails closed: R stays unreviewed even after a Critic review of R.
+      const f = fixture();
+      const { service, store, note, criticNote } = f;
+      const httpRef = execRef(service);
+      const R = await note('solver-a', refutation('route with unaudited source', [httpRef]));
+      const seq = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number }).n);
+      store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,'decision',?,'completed',1,?,?)`)
+        .run(`raw-${seq}`, 'A', 'X', 'raw-solver', 'domain-solver', seq, JSON.stringify({ slot: 'facts', text: 'unaudited source', invalidates: [R.id] }), Date.now(), Date.now());
+      const sourceId = Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as { id: number }).id);
+      let readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      const { payload } = await view(service, 'critic');
+      expect(section(payload, 'X').invalidated_refutations.find((e: any) => e.id === R.id)).toMatchObject({ reviewed: false, invalidated_by: [sourceId] });
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id] });
+      readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      await close(f);
+    }
+  });
+
+  it('T08: reviewing the source, both ids or a legacy note clears the blocker; reviewing only R still leaves a post-Critic F pending', async () => {
+    const fresh = async (tag: string) => {
+      const f = fixture();
+      const httpRef = execRef(f.service);
+      const R = await f.note('solver-a', refutation(`route refuted ${tag}`, [httpRef]));
+      const F = await f.note('solver-a', { slot: 'facts', text: `exec fact ${tag}`, evidence_refs: [httpRef], invalidates: [R.id] });
+      return { ...f, httpRef, R, F };
+    };
+    for (const variant of ['source', 'both', 'legacy'] as const) {
+      const f = await fresh(variant);
+      const reviewArgs = variant === 'source' ? { review_mode: 'stop_review', reviewed_ids: [f.F.id] }
+        : variant === 'both' ? { review_mode: 'stop_review', reviewed_ids: [f.R.id, f.F.id] }
+        : {};
+      await f.criticNote({ route: 'continue', challenge: 'X', ...reviewArgs });
+      const readiness = f.service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations, variant).toBe(0);
+      expect(readiness.blockers.post_critic_entries, variant).toBe(0);
+      expect((f.service as any).auditProvenance('A', 'X', f.store.allRecords('A', 'X')).unreviewedRefutations).toEqual([]);
+      const { payload } = await view(f.service, 'critic');
+      expect(section(payload, 'X').invalidated_refutations.find((e: any) => e.id === f.R.id), variant).toMatchObject({ reviewed: true });
+      await close(f);
+    }
+    {
+      const f = await fresh('only-R');
+      await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'triage', reviewed_ids: [] });
+      const F = await f.note('solver-a', { slot: 'facts', text: 'late exec fact', evidence_refs: [f.httpRef], invalidates: [f.R.id] });
+      await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [f.R.id] });
+      const readiness = f.service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(0);
+      expect(readiness.blockers.post_critic_entries).toBe(1);
+      expect(readiness.ids.post_critic_entries).toEqual([F.id]);
+      await close(f);
+    }
+    {
+      const f = fixture();
+      const httpRef = execRef(f.service);
+      const R = await f.note('solver-a', refutation('route reviewed before any source', [httpRef]));
+      await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id] });
+      expect(f.service.stopReadiness('X').blockers.unreviewed_refutations).toBe(0);
+      const F = await f.note('solver-a', { slot: 'facts', text: 'post review exec fact', evidence_refs: [httpRef], invalidates: [R.id] });
+      const readiness = f.service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      expect(readiness.blockers.post_critic_entries).toBe(1);
+      expect(readiness.ids.post_critic_entries).toEqual([F.id]);
+      const { payload } = await view(f.service, 'critic');
+      expect(section(payload, 'X').invalidated_refutations.find((e: any) => e.id === R.id)).toMatchObject({ reviewed: false });
+      await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [F.id] });
+      const cleared = f.service.stopReadiness('X');
+      expect(cleared.blockers.unreviewed_refutations).toBe(0);
+      expect(cleared.blockers.post_critic_entries).toBe(0);
+      const after = await view(f.service, 'critic');
+      expect(section(after.payload, 'X').invalidated_refutations.find((e: any) => e.id === R.id)).toMatchObject({ reviewed: true });
+      await close(f);
+    }
+  });
+
+  it('T09: restoring a refutation after its last source is superseded requires a new review; partial source retirement reopens it too', async () => {
+    for (const variant of ['legacy', 'source', 'both'] as const) {
+      const f = fixture();
+      const { service, note, criticNote } = f;
+      const httpRef = execRef(service);
+      const R = await note('solver-a', refutation(`restored route ${variant}`, [httpRef]));
+      const F = await note('solver-a', { slot: 'facts', text: `source fact ${variant}`, evidence_refs: [httpRef], invalidates: [R.id] });
+      const reviewArgs = variant === 'source' ? { review_mode: 'stop_review', reviewed_ids: [F.id] }
+        : variant === 'both' ? { review_mode: 'stop_review', reviewed_ids: [R.id, F.id] }
+        : {};
+      await criticNote({ route: 'continue', challenge: 'X', ...reviewArgs });
+      expect(service.stopReadiness('X').blockers.unreviewed_refutations).toBe(0);
+      const retire = await note('solver-a', { slot: 'facts', text: `retire source ${variant}`, evidence_refs: [httpRef], supersedes: F.id });
+      const readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations, variant).toBe(1);
+      expect(readiness.ids.unreviewed_refutations, variant).toEqual([R.id]);
+      const { payload } = await view(service, 'critic');
+      const kx = section(payload, 'X');
+      expect(kx.slots.refuted.find((e: any) => e.id === R.id), variant).toBeDefined();
+      expect(kx, variant).not.toHaveProperty('invalidated_refutations');
+      expect(kx.unreviewed_refutations, variant).toContain(R.id);
+      const root = await view(service, 'root');
+      expect(section(root.payload, 'X').slots.refuted.find((e: any) => e.id === R.id), variant).toBeDefined();
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id, retire.id] });
+      const cleared = service.stopReadiness('X');
+      expect(cleared.blockers.unreviewed_refutations, variant).toBe(0);
+      expect(cleared.blockers.post_critic_entries, variant).toBe(0);
+      await close(f);
+    }
+    {
+      const f = fixture();
+      const { service, note, criticNote } = f;
+      const httpRef = execRef(service);
+      const R = await note('solver-a', refutation('partial source route', [httpRef]));
+      const F1 = await note('solver-a', { slot: 'facts', text: 'source one', evidence_refs: [httpRef], invalidates: [R.id] });
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [F1.id] });
+      const F2 = await note('solver-a', { slot: 'facts', text: 'source two', evidence_refs: [httpRef], invalidates: [R.id] });
+      // F1 still covers R while F2 is only pending post-Critic.
+      let readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(0);
+      expect(readiness.ids.post_critic_entries).toEqual([F2.id]);
+      const retire = await note('solver-a', { slot: 'facts', text: 'retire source one', evidence_refs: [httpRef], supersedes: F1.id });
+      readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      expect(readiness.blockers.post_critic_entries).toBe(2);
+      expect(readiness.ids.post_critic_entries).toEqual(expect.arrayContaining([F2.id, retire.id]));
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [F2.id, retire.id] });
+      readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(0);
+      expect(readiness.blockers.post_critic_entries).toBe(0);
+      await close(f);
+    }
+  });
+
+  it('T05: Coordinator same-challenge replay is idempotent, cross-challenge reuse refuses with zero side effects and sequence stays continuous', async () => {
+    const f = fixture();
+    const { service, store } = f;
+    const dbCount = (challenge: string) => Number((store.db.prepare('SELECT COUNT(*) AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', challenge) as { n: number }).n);
+    const wbCount = () => service.audit.filter(a => a.op === 'workbook.entry').length;
+    const coord = (callID: string, args: Record<string, unknown>) => service.handle('root', 'tool.execute', { tool: 'recon.note', callID, messageID: `coord-${callID}`, args }) as Promise<any>;
+    const argsX = { challenge: 'X', slot: 'questions', text: 'coordinator replay question' };
+    const first = await coord('coord-replay', argsX);
+    expect(first).toMatchObject({ id: expect.any(Number), sequence: 1 });
+    const before = { x: dbCount('X'), y: dbCount('Y'), wb: wbCount() };
+    const replay = await coord('coord-replay', argsX);
+    expect(replay).toMatchObject({ id: first.id, sequence: first.sequence });
+    expect(replay).not.toHaveProperty('replayed');
+    expect({ x: dbCount('X'), y: dbCount('Y'), wb: wbCount() }).toEqual(before);
+
+    const auditBefore = service.audit.length;
+    await expect(coord('coord-replay', { ...argsX, challenge: 'Y' })).rejects.toThrow('recon.note call_id was already used in a different challenge');
+    const added = service.audit.slice(auditBefore);
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({ op: 'tool.execute', allow: false, sessionID: 'root' });
+    expect(added[0]?.reason).toContain('recon.note call_id was already used in a different challenge');
+    expect({ x: dbCount('X'), y: dbCount('Y'), wb: wbCount() }).toEqual(before);
+
+    const nextY = await coord('coord-next-y', { challenge: 'Y', slot: 'questions', text: 'next question on Y' });
+    expect(nextY.sequence).toBe(1);
+    const nextX = await coord('coord-next-x', { challenge: 'X', slot: 'questions', text: 'next question on X' });
+    expect(nextX.sequence).toBe(first.sequence + 1);
+    expect(wbCount()).toBe(before.wb + 2);
+    await close(f);
+  });
+
+  it('T09: an unaudited source retired by an audited or unaudited replacement keeps the refutation unreviewed until a post-retirement review', async () => {
+    {
+      const f = fixture();
+      const { service, store, note, criticNote } = f;
+      const httpRef = execRef(service);
+      const R = await note('solver-a', refutation('route with unaudited source retired by audit', [httpRef]));
+      const insertRaw = (noteObj: Record<string, unknown>) => {
+        const seq = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number }).n);
+        store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,'decision',?,'completed',1,?,?)`)
+          .run(`raw-${seq}`, 'A', 'X', 'raw-solver', 'domain-solver', seq, JSON.stringify(noteObj), Date.now(), Date.now());
+        return Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as { id: number }).id);
+      };
+      const sourceId = insertRaw({ slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id] });
+      let readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      const F2 = await note('solver-a', { slot: 'facts', text: 'audited replacement', evidence_refs: [httpRef], supersedes: sourceId });
+      readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      expect(readiness.blockers.post_critic_entries).toBe(1);
+      expect(readiness.ids.post_critic_entries).toEqual([F2.id]);
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [F2.id] });
+      readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      expect(readiness.blockers.post_critic_entries).toBe(0);
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id] });
+      readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(0);
+      expect(readiness.blockers.post_critic_entries).toBe(0);
+      await close(f);
+    }
+    {
+      const f = fixture();
+      const { service, store, note, criticNote } = f;
+      const httpRef = execRef(service);
+      const R = await note('solver-a', refutation('route with unaudited source retired unaudited', [httpRef]));
+      const insertRaw = (noteObj: Record<string, unknown>) => {
+        const seq = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number }).n);
+        store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,'decision',?,'completed',1,?,?)`)
+          .run(`raw-${seq}`, 'A', 'X', 'raw-solver', 'domain-solver', seq, JSON.stringify(noteObj), Date.now(), Date.now());
+        return Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as { id: number }).id);
+      };
+      const sourceId = insertRaw({ slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
+      insertRaw({ slot: 'facts', text: 'unaudited replacement', supersedes: sourceId });
+      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id] });
+      const readiness = service.stopReadiness('X');
+      expect(readiness.blockers.unreviewed_refutations).toBe(1);
+      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
+      expect((service as any).auditProvenance('A', 'X', store.allRecords('A', 'X')).unreviewedRefutations).toContain(R.id);
+      await close(f);
+    }
   });
 });

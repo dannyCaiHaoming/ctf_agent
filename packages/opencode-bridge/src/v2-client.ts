@@ -37,6 +37,13 @@ export interface NormalizedMessageInfo {
   completedFromIdle?: true;
   /** R2-02 (b): a terminal projection synthesized from a failed/interrupted idle record. */
   sourceKind?: 'idle';
+  /**
+   * V19-A3: 0-based execution segment computed by this bridge (incremented after every `idle` record). Never copied from
+   * a raw message field of the same name; it lets the classifier tell one execution from the next without guessing by time.
+   */
+  readonly executionSegment?: number;
+  /** V19-A3: raw trigger type of a user-role projection (`type: user` or `type: synthetic`); absent on assistants. */
+  readonly triggerKind?: 'user' | 'synthetic';
 }
 export type NormalizedPart =
   | { type: 'text'; text: string; synthetic?: true }
@@ -158,6 +165,11 @@ export function normalizeV2Content(content: unknown, messageID: string, sessionI
  * its own id/time but `parentID: undefined`, so result classification fails closed instead of falling back to an
  * older segment. A failed/interrupted `idle` completes the segment's errored assistant (R2-02 a) or, without one,
  * adds a terminal projection built from the idle record itself (R2-02 b).
+ *
+ * V19-A3: every emitted projection carries the bridge's own `executionSegment` (0-based, incremented once per `idle`
+ * after that idle's own handling, so an idle-synthesized terminal stays in the segment it closes), and user-role
+ * projections carry `triggerKind` from the raw `type`. Callers must normalize the complete, concatenated message list
+ * once: per-page normalization would restart the segment count and break parent binding across pages.
  */
 export function normalizeV2Messages(sessionID: string, rawMessages: readonly unknown[]): NormalizedMessage[] {
   const out: NormalizedMessage[] = [];
@@ -183,6 +195,7 @@ export function normalizeV2Messages(sessionID: string, rawMessages: readonly unk
   let pending: Array<Record<string, unknown>> = [];
   let parent: string | undefined;
   let segment: NormalizedMessage[] = [];
+  let segmentNo = 0;
   const time = (m: Record<string, unknown>): NormalizedMessageInfo['time'] => {
     const t = isPlainObject(m.time) ? m.time : {};
     return { ...(t.created !== undefined ? { created: t.created as number } : {}), ...(t.completed !== undefined ? { completed: t.completed as number } : {}) };
@@ -191,7 +204,7 @@ export function normalizeV2Messages(sessionID: string, rawMessages: readonly unk
     if (!isPlainObject(m)) continue;
     if (m.type === 'user' || m.type === 'synthetic') {
       pending.push(m);
-      out.push({ info: { id: m.id as string, sessionID, role: 'user', time: time(m) },
+      out.push({ info: { id: m.id as string, sessionID, role: 'user', time: time(m), executionSegment: segmentNo, triggerKind: m.type },
         parts: [m.type === 'synthetic' ? { type: 'text', synthetic: true, text: String(m.text ?? '') } : { type: 'text', text: String(m.text ?? '') }] });
       continue;
     }
@@ -201,7 +214,7 @@ export function normalizeV2Messages(sessionID: string, rawMessages: readonly unk
       const tokens = m.tokens as NormalizedMessageInfo['tokens'] | undefined;
       const message: NormalizedMessage = {
         info: { id: m.id as string, sessionID, role: 'assistant', parentID: parent, agent: m.agent as string | undefined,
-          finish: m.finish as string | undefined, error, ...(tokens ? { tokens } : {}), time: time(m) },
+          finish: m.finish as string | undefined, error, ...(tokens ? { tokens } : {}), time: time(m), executionSegment: segmentNo },
         parts: normalizeV2Content(m.content, m.id as string, sessionID)
       };
       out.push(message); segment.push(message);
@@ -220,10 +233,10 @@ export function normalizeV2Messages(sessionID: string, rawMessages: readonly unk
           const segmentParent = pending.length ? resolvePendingParent(pending) : parent;
           out.push({ info: { id: m.id as string, sessionID, role: 'assistant', parentID: segmentParent, finish: 'error', sourceKind: 'idle',
             error: normalizeV2Error(m.error ?? { type: m.outcome === 'interrupted' ? 'aborted' : 'unknown', message: m.outcome }),
-            time: { ...(idleCreated !== undefined ? { created: idleCreated as number, completed: idleCreated as number } : {}) } }, parts: [] });
+            time: { ...(idleCreated !== undefined ? { created: idleCreated as number, completed: idleCreated as number } : {}) }, executionSegment: segmentNo }, parts: [] });
         }
       }
-      pending = []; parent = undefined; segment = [];
+      pending = []; parent = undefined; segment = []; segmentNo++;
     }
   }
   return out;
@@ -407,6 +420,7 @@ export function wrapV2Client(raw: RawOpenCodeClient, directory: string) {
         const raws = await paginateAll<SessionMessageInfo>((cursor, signal) =>
           raw.message.list({ sessionID: input.sessionID, limit: 100, ...(cursor === undefined ? { order: 'asc' as const } : { cursor }) }, signal ? { signal } : undefined),
         { maxPages: 100, ...(opts?.signal ? { signal: opts.signal } : {}) });
+        // V19-A3: normalize once over every page so segment numbers and pending triggers continue across page boundaries.
         return { data: normalizeV2Messages(input.sessionID, raws) };
       }
     }

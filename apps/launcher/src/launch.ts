@@ -17,7 +17,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applyModelReliabilityToConfig, assertV2ConfigStrict, formatModelRef, isModelAllowedByConfig, loadOpenCodeConfig, lookupDeclaredModel, parseModelRef,
+import { applyModelReliabilityToConfig, assertV2ConfigStrict, formatModelRef, isModelAllowedByConfig, loadOpenCodeConfig, lookupDeclaredModel, ownEntry, parseModelRef,
   startManagedOpenCode, toV2ServerConfig, type EffectiveAllowedModels, type NormalizedMessage, type V2Agent, type V2Client, type V2Config, type V2Policy } from '@ctf/opencode-bridge';
 import { Blocked } from './blocked.js';
 import { prepareRun, type PreparedChallenge } from './run-prep.js';
@@ -109,7 +109,37 @@ export function hardeningBudget(budget: ReleaseProfile['budget']): HardeningBudg
   return out;
 }
 const HARDENING_BUDGET_KEYS = ['verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'enforceStopGate', 'stopGateMinCriticMs', 'stopGateMaxContinuations',
-  'roleMaxOutputTokens', 'maxRootContinuations'] as const satisfies ReadonlyArray<keyof HardeningBudget>;
+  'roleMaxOutputTokens', 'maxRootContinuations', 'contextPressureWarnRatio', 'contextPressureMinMaxTokens'] as const satisfies ReadonlyArray<keyof HardeningBudget>;
+
+/**
+ * V19 Batch 4a: declared model context limits keyed `${providerID}/${modelID}` from the effective config.
+ * v2 `providers` wins over legacy `provider`; own-entry lookups only (reserved prototype keys ignored) and only
+ * positive safe-integer `limit.context` values are accepted. Missing or illegal values are ignored (fail-closed).
+ */
+export function extractModelContextLimits(config: unknown): Map<string, number> {
+  const limits = new Map<string, number>();
+  for (const containerKey of ['providers', 'provider'] as const) {
+    const container = ownEntry<unknown>(config, containerKey);
+    if (!isPlainObject(container)) continue;
+    for (const providerID of Object.keys(container)) {
+      const provider = ownEntry<unknown>(container, providerID);
+      if (!providerID || !isPlainObject(provider)) continue;
+      const models = ownEntry<unknown>(provider, 'models');
+      if (!isPlainObject(models)) continue;
+      for (const modelID of Object.keys(models)) {
+        if (!modelID) continue;
+        const model = ownEntry<unknown>(models, modelID);
+        if (!isPlainObject(model)) continue;
+        const limit = ownEntry<unknown>(model, 'limit');
+        const context = ownEntry<unknown>(limit, 'context');
+        if (typeof context !== 'number' || !Number.isSafeInteger(context) || context < 1) continue;
+        const key = `${providerID}/${modelID}`;
+        if (!limits.has(key)) limits.set(key, context);
+      }
+    }
+  }
+  return limits;
+}
 
 /** V18 WP-P5: effective output limit at or below which a launch warns; the warning never changes the limit itself. */
 export const MODEL_OUTPUT_LIMIT_LOW = 8192;
@@ -580,6 +610,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   const deadlineAt = Date.now() + deadlineMs; // one deadline for the launcher loop and for every binding's expiry
   const context = effectiveContext(profile.context);
   const disabledRoles = extractDisabledRoles(baseConfig.agents);
+  const modelContextLimits = extractModelContextLimits(config);
   const control = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, effectiveAllowedModels, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
     reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
     httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowHttpBodyPacing: profile.budget.allowHttpBodyPacing, allowCallbackRespond: profile.budget.allowCallbackRespond,
@@ -600,6 +631,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
     // Raw profile deployment: ControlService keeps an omitted `mode` apart from its defaulted value.
     deployment: profile.deployment, ...(callbackToken ? { callbackToken } : {}),
+    ...(modelContextLimits.size ? { modelContextLimits } : {}),
     ...(toolImage ? {
       toolImage: toolImage.id,
       ...(toolMounts.length ? { toolMounts } : {}),

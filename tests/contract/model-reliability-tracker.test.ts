@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   ENGINE_RETRY_GRACE_MIN_IDLE_MS, ENGINE_RETRY_GRACE_MS, ModelReliabilityTracker, NON_STREAM_PART_TYPES, parseModelEvent, TOOL_CALL_DELTA,
-  classifyProviderError, effectiveModelReliability, isValidReportedUsage, PROVIDER_ERROR_CLASSES, type ModelReliabilityConfig
+  classifyProviderError, effectiveModelReliability, evaluateContextPressure, extractPromptUsage, isValidReportedUsage, PROVIDER_ERROR_CLASSES,
+  CONTEXT_PRESSURE_TRIGGERS, type ModelCallRecord, type ModelReliabilityConfig, type UsageInfo
 } from '../../apps/launcher/src/model-reliability.js';
 import { summarizeUsage } from '../../apps/launcher/src/control-service.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
@@ -313,7 +314,7 @@ describe('error classification whitelist and sanitization', () => {
       { kind: 'status', status: 'retry', messageID: 'a1', attempt: 1, next: 99, statusCode: 503, hint: 'server_error' },
       { kind: 'message', messageID: 'a1', created: 1 },
       { kind: 'status', status: 'busy' },
-      { kind: 'message', messageID: 'a1', completed: 2, errorName: 'APIError', statusCode: 500, tokens: { input: 3, output: 4, reasoning: 0 } },
+      { kind: 'message', messageID: 'a1', completed: 2, errorName: 'APIError', statusCode: 500, tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } } },
       { kind: 'session_error', errorName: 'APIError', statusCode: 500 },
       { kind: 'session_error', errorName: 'APIError', statusCode: 503 },
       { kind: 'status', status: 'idle' },
@@ -756,5 +757,367 @@ describe('V15 Group 13: L2-uncovered v2.5.1 runtime regressions', () => {
     shortLimit.event('s-short', { kind: 'stream_activity', messageID: 'a-short', partType: 'delta' }, 1100);
     shortLimit.event('s-short', { kind: 'session_error', errorName: 'APIError', statusCode: 200, hint: 'SSE read failed: ECONNRESET' }, 1101);
     expect(shortLimit.check(undefined, 1101)).toBe('provider_error');
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// V19 A1: prompt usage (input + cache.read), request max-tokens facts and request kind. Pure tracker logic, explicit clocks.
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('V19 A1 extractPromptUsage', () => {
+  const UNAVAILABLE = { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null };
+  const done = (tokens: UsageInfo['tokens'], extra: Partial<UsageInfo> = {}): UsageInfo => ({ tokens, time: { completed: 10 }, ...extra });
+
+  it('M05 reports input + cache.read with legal zeros and an independent cache.write; every missing requirement is unavailable', () => {
+    expect(extractPromptUsage(done({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }))).toEqual({ availability: 'reported', cacheRead: 0, cacheWrite: 0, promptTokens: 0 });
+    expect(extractPromptUsage(done({ input: 120, output: 8, reasoning: 2, cache: { read: 900, write: 30 } }))).toEqual({ availability: 'reported', cacheRead: 900, cacheWrite: 30, promptTokens: 1020 });
+    // Missing or illegal cache.read: no prompt usage at all.
+    for (const cache of [undefined, null, [], 'x', {}, { write: 3 }, { read: -1, write: 3 }, { read: 1.5 }, { read: '5' }, { read: Number.MAX_SAFE_INTEGER + 1 }]) {
+      expect(extractPromptUsage(done({ input: 5, output: 1, reasoning: 0, cache })), JSON.stringify(cache)).toEqual(UNAVAILABLE);
+    }
+    // An illegal cache.write never voids a legal read.
+    for (const write of [undefined, null, -1, 2.5, 'x', Number.MAX_SAFE_INTEGER + 1]) {
+      expect(extractPromptUsage(done({ input: 5, output: 1, reasoning: 0, cache: { read: 7, write } })), String(write)).toEqual({ availability: 'reported', cacheRead: 7, cacheWrite: null, promptTokens: 12 });
+    }
+    // A fractional input passes the observable criterion but is no prompt count.
+    expect(isValidReportedUsage(done({ input: 1.5, output: 1, reasoning: 0 }))).toBe(true);
+    expect(extractPromptUsage(done({ input: 1.5, output: 1, reasoning: 0, cache: { read: 1 } }))).toEqual(UNAVAILABLE);
+    // Safe-integer boundary and overflow of input + cache.read.
+    expect(extractPromptUsage(done({ input: Number.MAX_SAFE_INTEGER, output: 0, reasoning: 0, cache: { read: 0 } }))).toEqual({ availability: 'reported', cacheRead: 0, cacheWrite: null, promptTokens: Number.MAX_SAFE_INTEGER });
+    expect(extractPromptUsage(done({ input: Number.MAX_SAFE_INTEGER - 1, output: 0, reasoning: 0, cache: { read: 1 } }))).toMatchObject({ availability: 'reported', promptTokens: Number.MAX_SAFE_INTEGER });
+    expect(extractPromptUsage(done({ input: Number.MAX_SAFE_INTEGER, output: 0, reasoning: 0, cache: { read: 1 } }))).toEqual(UNAVAILABLE);
+    // The observable criterion gates it: unfinished or errored all-zero placeholders stay unavailable, even with a legal cache.
+    expect(extractPromptUsage({ tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: {} })).toEqual(UNAVAILABLE);
+    expect(extractPromptUsage(done({ input: 0, output: 0, reasoning: 0, cache: { read: 0 } }, { error: 'MessageAbortedError' }))).toEqual(UNAVAILABLE);
+    expect(extractPromptUsage({ tokens: null, time: { completed: 1 } })).toEqual(UNAVAILABLE);
+    expect(extractPromptUsage({ tokens: { input: 3, output: -1, reasoning: 0, cache: { read: 1 } }, time: { completed: 1 } })).toEqual(UNAVAILABLE);
+    // Unfinished with a positive observable sum and a legal cache.read is reported; promptTokens never counts output, reasoning or write.
+    expect(extractPromptUsage({ tokens: { input: 4, output: 9, reasoning: 5, cache: { read: 6, write: 100 } }, time: {} })).toEqual({ availability: 'reported', cacheRead: 6, cacheWrite: 100, promptTokens: 10 });
+  });
+});
+
+describe('V19 A1 parseModelEvent cache sanitization', () => {
+  it('M06 keeps only legal cache counters; non-object, array, illegal-only or unknown-key caches keep the old event shape', () => {
+    const msg = (tokens: unknown) => parseModelEvent({ kind: 'message', messageID: 'a1', completed: 5, tokens });
+    expect(msg({ input: 1, output: 2, reasoning: 3, cache: { read: 4, write: 5, extra: 6, note: SECRET } })).toEqual({ kind: 'message', messageID: 'a1', completed: 5,
+      tokens: { input: 1, output: 2, reasoning: 3, cache: { read: 4, write: 5 } } });
+    expect(msg({ input: 1, output: 2, reasoning: 3, cache: { read: 0, write: 0 } })).toEqual({ kind: 'message', messageID: 'a1', completed: 5, tokens: { input: 1, output: 2, reasoning: 3, cache: { read: 0, write: 0 } } });
+    expect(msg({ input: 1, output: 2, reasoning: 3, cache: { read: 4, write: -1 } })).toEqual({ kind: 'message', messageID: 'a1', completed: 5, tokens: { input: 1, output: 2, reasoning: 3, cache: { read: 4 } } });
+    expect(msg({ input: 1, output: 2, reasoning: 3, cache: { read: 'x', write: 2 } })).toEqual({ kind: 'message', messageID: 'a1', completed: 5, tokens: { input: 1, output: 2, reasoning: 3, cache: { write: 2 } } });
+    for (const cache of [undefined, null, 'cache', 7, [4, 5], {}, { other: 1 }, { read: -1, write: 1.5 }, { read: Number.MAX_SAFE_INTEGER + 1 }, { read: SECRET }]) {
+      expect(msg({ input: 1, output: 2, reasoning: 3, cache }), JSON.stringify(cache)).toEqual({ kind: 'message', messageID: 'a1', completed: 5, tokens: { input: 1, output: 2, reasoning: 3 } });
+    }
+    // Invalid observable counters drop tokens entirely, a legal cache included.
+    expect(msg({ input: -1, output: 2, reasoning: 3, cache: { read: 4 } })).toEqual({ kind: 'message', messageID: 'a1', completed: 5 });
+    expect(JSON.stringify(msg({ input: 1, output: 2, reasoning: 3, cache: { read: 4, note: SECRET } }))).not.toContain(SECRET);
+  });
+
+  it('M06 cache getters are read once: a value that changes after validation never reaches the event', () => {
+    let reads = 0;
+    const getterCache = { get read() { reads++; return reads === 1 ? 4 : SECRET; } };
+    expect(parseModelEvent({ kind: 'message', messageID: 'a1', completed: 5, tokens: { input: 1, output: 2, reasoning: 3, cache: getterCache } }))
+      .toEqual({ kind: 'message', messageID: 'a1', completed: 5, tokens: { input: 1, output: 2, reasoning: 3, cache: { read: 4 } } });
+  });
+});
+
+describe('V19 A1 tracker request facts and prompt-usage merge', () => {
+  const startWith = (t: ModelReliabilityTracker, facts: Record<string, unknown>, admitNo = 1, sessionID = 'root', userMessageID = 'u1', now = 0) =>
+    t.start({ admitNo, sessionID, role: 'coordinator', provider: 'mock', model: 'mock-model', userMessageID, ...facts }, now);
+  const OBSERVED = { hostCap: 100, requestMaxTokensObserved: true };
+
+  it('M07 start resolves the request max-tokens truth table and the closed request kind', () => {
+    const rows: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [{}, { availability: 'unobserved', hostCap: null, engineMaxTokens: null, effectiveMaxTokens: null }],
+      [{ hostCap: 100 }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
+      [{ ...OBSERVED, engineMaxTokens: null }, { availability: 'host_cap_only', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
+      [{ ...OBSERVED, engineMaxTokens: 50 }, { availability: 'reported', hostCap: 100, engineMaxTokens: 50, effectiveMaxTokens: 50 }],
+      [{ ...OBSERVED, engineMaxTokens: 500 }, { availability: 'reported', hostCap: 100, engineMaxTokens: 500, effectiveMaxTokens: 100 }],
+      [{ ...OBSERVED, engineMaxTokens: 50, engineMaxTokensInvalid: false }, { availability: 'reported', hostCap: 100, engineMaxTokens: 50, effectiveMaxTokens: 50 }],
+      [{ ...OBSERVED, engineMaxTokens: null, engineMaxTokensInvalid: true }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
+      // Contradictions: an explicit invalid flag wins; an illegal engine value is invalid even without the flag.
+      [{ ...OBSERVED, engineMaxTokens: 50, engineMaxTokensInvalid: true }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
+      [{ ...OBSERVED, engineMaxTokens: 0 }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
+      [{ ...OBSERVED, engineMaxTokens: '50', engineMaxTokensInvalid: false }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
+      [{ ...OBSERVED, engineMaxTokens: Number.MAX_SAFE_INTEGER + 1 }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
+      // Incomplete or malformed observations are unobserved, never guessed.
+      [{ ...OBSERVED }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
+      [{ ...OBSERVED, engineMaxTokens: 50, engineMaxTokensInvalid: 'yes' }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
+      [{ hostCap: 100, requestMaxTokensObserved: 'true', engineMaxTokens: 50 }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
+      [{ hostCap: 100, requestMaxTokensObserved: false, engineMaxTokens: 50 }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
+      [{ hostCap: 0, requestMaxTokensObserved: true, engineMaxTokens: 50 }, { availability: 'unobserved', hostCap: null, engineMaxTokens: null, effectiveMaxTokens: null }],
+      [{ hostCap: 1.5, requestMaxTokensObserved: true, engineMaxTokens: null, engineMaxTokensInvalid: true }, { availability: 'unobserved', hostCap: null, engineMaxTokens: null, effectiveMaxTokens: null }]
+    ];
+    rows.forEach(([facts, expected], i) => {
+      const { t } = tracker();
+      startWith(t, facts);
+      expect(call(t).requestMaxTokens, JSON.stringify(facts) || String(i)).toEqual(expected);
+      expect(call(t).promptUsage).toEqual({ availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null });
+    });
+    const kinds: Array<[unknown, string]> = [['primary', 'primary'], ['compaction', 'compaction'], ['unknown', 'unknown'], ['Primary', 'unknown'], [undefined, 'unknown'], [1, 'unknown'], [SECRET, 'unknown']];
+    for (const [raw, expected] of kinds) {
+      const { t } = tracker();
+      startWith(t, { requestKind: raw });
+      expect(call(t).requestKind, String(raw)).toBe(expected);
+    }
+  });
+
+  it('M07 snapshots and settled hooks get copies: mutating them never changes the tracker', () => {
+    const { t, settled } = tracker();
+    startWith(t, { ...OBSERVED, engineMaxTokens: 50, requestKind: 'primary' });
+    message(t, 10, { messageID: 'a1', parentID: 'u1', created: 1, completed: 10, finish: 'stop', tokens: { input: 5, output: 1, reasoning: 0, cache: { read: 7, write: 2 } } });
+    const expectedPrompt = { availability: 'reported', cacheRead: 7, cacheWrite: 2, promptTokens: 12 };
+    const expectedLimits = { availability: 'reported', hostCap: 100, engineMaxTokens: 50, effectiveMaxTokens: 50 };
+    const snap = t.snapshot()[0]!;
+    expect(snap).toMatchObject({ promptUsage: expectedPrompt, requestMaxTokens: expectedLimits, requestKind: 'primary' });
+    Object.assign(snap.promptUsage ?? {}, { cacheRead: 999, promptTokens: 999 });
+    Object.assign(snap.requestMaxTokens ?? {}, { engineMaxTokens: 1, availability: 'unobserved' });
+    Object.assign(snap, { requestKind: 'compaction' });
+    const hooked = settled[0];
+    expect(hooked).toMatchObject({ promptUsage: expectedPrompt });
+    if (hooked && typeof hooked === 'object') Object.assign(hooked, { promptUsage: { availability: 'unavailable' }, requestKind: 'unknown' });
+    expect(t.snapshot()[0]).toMatchObject({ promptUsage: expectedPrompt, requestMaxTokens: expectedLimits, requestKind: 'primary' });
+    expect(t.snapshot()[0]!.observedUsage).toEqual({ availability: 'reported', input: 5, output: 1, reasoning: 0 });
+  });
+
+  const assistant = (id: string, tokens: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    ({ info: { id, role: 'assistant', sessionID: 'root', parentID: 'u1', time: { created: 1, completed: 20 }, finish: 'stop', tokens, ...extra } });
+
+  it('M08 RPC then SDK: a later reading with the same input and cache.read only fills a missing write; conflicts never splice', () => {
+    const { t } = tracker();
+    startWith(t, {});
+    message(t, 10, { messageID: 'a1', parentID: 'u1', created: 1, completed: 10, finish: 'stop', tokens: { input: 100, output: 5, reasoning: 0, cache: { read: 100 } } });
+    expect(call(t).promptUsage).toEqual({ availability: 'reported', cacheRead: 100, cacheWrite: null, promptTokens: 200 });
+    const settledAt = { outcome: call(t).outcome, endedAt: call(t).endedAt, durationMs: call(t).durationMs };
+    // A different cache.read with a write: ignored, never combined with the old read.
+    t.observeMessages('root', [assistant('a1', { input: 100, output: 5, reasoning: 0, cache: { read: 200, write: 7 } })], 50);
+    expect(call(t).promptUsage).toEqual({ availability: 'reported', cacheRead: 100, cacheWrite: null, promptTokens: 200 });
+    // A different input: ignored.
+    t.observeMessages('root', [assistant('a1', { input: 90, output: 5, reasoning: 0, cache: { read: 100, write: 7 } })], 50);
+    expect(call(t).promptUsage).toMatchObject({ cacheWrite: null });
+    // A reading without cache or with an illegal one keeps the reported value.
+    t.observeMessages('root', [assistant('a1', { input: 100, output: 5, reasoning: 0 })], 50);
+    t.observeMessages('root', [assistant('a1', { input: 100, output: 5, reasoning: 0, cache: { read: -1, write: 7 } })], 50);
+    expect(call(t).promptUsage).toMatchObject({ cacheRead: 100, cacheWrite: null });
+    // Same input and read with a legal write: only the write is filled; later writes never overwrite it; repeats are idempotent.
+    t.observeMessages('root', [assistant('a1', { input: 100, output: 5, reasoning: 0, cache: { read: 100, write: 7 } })], 60);
+    expect(call(t).promptUsage).toEqual({ availability: 'reported', cacheRead: 100, cacheWrite: 7, promptTokens: 200 });
+    t.observeMessages('root', [assistant('a1', { input: 100, output: 5, reasoning: 0, cache: { read: 100, write: 9 } })], 70);
+    t.observeMessages('root', [assistant('a1', { input: 100, output: 5, reasoning: 0, cache: { read: 100, write: 7 } })], 80);
+    expect(call(t).promptUsage).toEqual({ availability: 'reported', cacheRead: 100, cacheWrite: 7, promptTokens: 200 });
+    // The SDK export never moves the settled outcome or its timing, and the observed usage stays first-reported.
+    expect(call(t)).toMatchObject({ ...settledAt, observedUsage: { availability: 'reported', input: 100, output: 5, reasoning: 0 } });
+  });
+
+  it('M08 SDK then RPC, and a settled call filled later: input must match the observed usage', () => {
+    const { t } = tracker();
+    startWith(t, {});
+    t.observeMessages('root', [assistant('a1', { input: 40, output: 2, reasoning: 0, cache: { read: 60, write: 3 } })], 30);
+    expect(call(t)).toMatchObject({ assistantMessageID: 'a1', promptUsage: { availability: 'reported', cacheRead: 60, cacheWrite: 3, promptTokens: 100 } });
+    message(t, 40, { messageID: 'a1', parentID: 'u1', created: 1, completed: 20, finish: 'stop', tokens: { input: 40, output: 2, reasoning: 0, cache: { read: 60 } } });
+    expect(call(t).promptUsage).toEqual({ availability: 'reported', cacheRead: 60, cacheWrite: 3, promptTokens: 100 });
+
+    // Settled without any cache: the prompt usage stays unavailable until a consistent reading arrives.
+    const second = tracker();
+    startWith(second.t, {});
+    message(second.t, 10, { messageID: 'a1', parentID: 'u1', created: 1, completed: 10, finish: 'stop', tokens: { input: 10, output: 1, reasoning: 0 } });
+    expect(call(second.t)).toMatchObject({ outcome: 'completed', promptUsage: { availability: 'unavailable' } });
+    const before = { outcome: call(second.t).outcome, endedAt: call(second.t).endedAt };
+    second.t.observeMessages('root', [assistant('a1', { input: 12, output: 1, reasoning: 0, cache: { read: 4, write: 1 } })], 50);
+    expect(call(second.t).promptUsage).toEqual({ availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null });
+    second.t.observeMessages('root', [assistant('a1', { input: 10, output: 1, reasoning: 0, cache: { read: 4 } })], 60);
+    expect(call(second.t).promptUsage).toEqual({ availability: 'reported', cacheRead: 4, cacheWrite: null, promptTokens: 14 });
+    second.t.observeMessages('root', [assistant('a1', { input: 10, output: 1, reasoning: 0, cache: { read: 4, write: 2 } })], 70);
+    expect(call(second.t).promptUsage).toEqual({ availability: 'reported', cacheRead: 4, cacheWrite: 2, promptTokens: 14 });
+    expect(call(second.t)).toMatchObject(before);
+  });
+
+  it('M08 a cancelled placeholder never upgrades: all-zero tokens with a legal cache stay unavailable', () => {
+    const { t } = tracker();
+    startWith(t, { ...OBSERVED, engineMaxTokens: 50 });
+    message(t, 5, { messageID: 'a1', parentID: 'u1', created: 1 });
+    t.finalizeAll('user_cancelled', 10);
+    expect(call(t)).toMatchObject({ outcome: 'cancelled', cancelled: true });
+    const before = { outcome: call(t).outcome, endedAt: call(t).endedAt, durationMs: call(t).durationMs };
+    // OpenCode may export the aborted request as completed, without error and with {0,0,0}: still a placeholder for the host.
+    t.observeMessages('root', [assistant('a1', { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })], 20);
+    t.observeMessages('root', [assistant('a1', { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, { time: { created: 1 } })], 30);
+    expect(call(t)).toMatchObject({ ...before, observedUsage: { availability: 'unavailable' },
+      promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null },
+      requestMaxTokens: { availability: 'reported', hostCap: 100, engineMaxTokens: 50, effectiveMaxTokens: 50 } });
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// V19 Batch 4a: executionRef binding, recordsForExecution isolation and context-pressure evaluation (P01-P14).
+
+describe('V19 Batch 4a executionRef binding and recordsForExecution', () => {
+  const startExec = (t: ModelReliabilityTracker, executionRef: unknown, admitNo: number, sessionID = 'child', userMessageID = 'u1') =>
+    t.start({ admitNo, sessionID, role: 'domain-solver', provider: 'p', model: 'm', userMessageID, ...(executionRef !== undefined ? { executionRef } : {}) }, admitNo);
+
+  it('records a validated executionRef, keeps it in copies and omits the key when unbound or invalid', () => {
+    const { t } = tracker();
+    startExec(t, 'e1', 1);
+    expect(t.snapshot()[0]).toMatchObject({ executionRef: 'e1' });
+    const snap = t.snapshot()[0]!;
+    snap.executionRef = 'mutated';
+    expect(t.snapshot()[0]!.executionRef).toBe('e1');
+    startExec(t, undefined, 2, 'child', 'u2');
+    expect(t.snapshot()[1]).not.toHaveProperty('executionRef');
+    expect(Object.keys(t.snapshot()[1]!)).not.toContain('executionRef');
+    for (const bad of ['', 'bad space', 'a/b', 'x'.repeat(129), 7, null, {}, ['e1']]) {
+      const other = tracker().t;
+      startExec(other, bad, 1);
+      expect(other.snapshot()[0], JSON.stringify(bad)).not.toHaveProperty('executionRef');
+    }
+  });
+
+  it('recordsForExecution returns copies strictly isolated by executionRef and optional sessionID', () => {
+    const { t } = tracker();
+    startExec(t, 'e1', 1, 'child', 'u1');
+    startExec(t, 'e2', 2, 'child', 'u2');
+    startExec(t, 'e1', 3, 'other', 'u3');
+    expect(t.recordsForExecution('e1', 'child').map(r => r.admitNo)).toEqual([1]);
+    expect(t.recordsForExecution('e2', 'child').map(r => r.admitNo)).toEqual([2]);
+    expect(t.recordsForExecution('e1', 'other').map(r => r.admitNo)).toEqual([3]);
+    expect(t.recordsForExecution('e1').map(r => r.admitNo)).toEqual([1, 3]);
+    expect(t.recordsForExecution('missing')).toEqual([]);
+    expect(t.recordsForExecution('bad ref')).toEqual([]);
+    const copied = t.recordsForExecution('e1', 'child')[0]!;
+    copied.executionRef = 'mutated';
+    copied.promptUsage = { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null };
+    expect(t.recordsForExecution('e1', 'child')[0]).toMatchObject({ executionRef: 'e1', promptUsage: { availability: 'unavailable' } });
+  });
+});
+
+describe('V19 Batch 4a evaluateContextPressure P01-P14', () => {
+  const LIMITS = new Map<string, number>([['p/m', 128_000]]);
+  const prompt = (promptTokens: number) => ({ availability: 'reported' as const, cacheRead: 0, cacheWrite: null, promptTokens });
+  const maxTokens = (over: Partial<NonNullable<ModelCallRecord['requestMaxTokens']>> = {}) =>
+    ({ availability: 'reported' as const, hostCap: 100_000, engineMaxTokens: 1024, effectiveMaxTokens: 1024, ...over });
+  const rec = (admitNo: number, over: Partial<ModelCallRecord> = {}): ModelCallRecord => ({
+    admitNo, sessionID: 'child', role: 'domain-solver', provider: 'p', model: 'm', userMessageID: `u${admitNo}`, assistantMessageID: null,
+    startedAt: 0, firstActivityAt: null, lastActivityAt: 0, endedAt: 1, durationMs: 1, outcome: 'completed', timeoutSource: 'none',
+    providerErrorClass: null, httpStatusCode: null, retryAttempts: 0, cancelled: false, finish: 'stop',
+    observedUsage: { availability: 'unavailable', input: null, output: null, reasoning: null },
+    promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null },
+    requestMaxTokens: { availability: 'unobserved', hostCap: null, engineMaxTokens: null, effectiveMaxTokens: null },
+    requestKind: 'primary', ...over
+  });
+  const evalP = (records: ModelCallRecord[], thresholds: { warnRatio?: number; minMaxTokens?: number }, limits = LIMITS) => evaluateContextPressure(records, limits, thresholds);
+
+  it('exports the closed trigger vocabulary', () => {
+    expect(CONTEXT_PRESSURE_TRIGGERS).toEqual(['ratio', 'low_max_tokens_repeated_length', 'both']);
+  });
+
+  it('P01 unconfigured thresholds never trigger even with every signal present', () => {
+    const records = [rec(1, { finish: 'length', promptUsage: prompt(120_000), requestMaxTokens: maxTokens() }),
+      rec(2, { finish: 'length', promptUsage: prompt(120_000), requestMaxTokens: maxTokens() })];
+    expect(evalP(records, {})).toBeUndefined();
+  });
+
+  it('P02 ratio trigger uses promptTokens/contextLimit and emits the decision fact', () => {
+    const result = evalP([rec(1, { promptUsage: prompt(96_000) })], { warnRatio: 0.75 });
+    expect(result).toEqual({ admitNo: 1, trigger: 'ratio', promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: null, lengthCalls: 0,
+      decision: { promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: null, recommendFreshSession: true } });
+  });
+
+  it('P03 compares the unrounded raw ratio: 95999/128000 (0.749992...) does not trigger at 0.75', () => {
+    expect(evalP([rec(1, { promptUsage: prompt(95_999) })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([rec(1, { promptUsage: prompt(96_000) })], { warnRatio: 0.75 })?.ratio).toBe(0.75);
+  });
+
+  it('P04 unavailable or missing prompt usage never triggers and is never estimated as zero', () => {
+    expect(evalP([rec(1, { promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null } })], { warnRatio: 0.75 })).toBeUndefined();
+    const missing = rec(1); delete missing.promptUsage;
+    expect(evalP([missing], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([rec(1, { promptUsage: prompt(Number.MAX_SAFE_INTEGER + 1) })], { warnRatio: 0.75 })).toBeUndefined();
+  });
+
+  it('P05 missing, null or illegal provider/model context limits never trigger', () => {
+    expect(evalP([rec(1, { promptUsage: prompt(96_000), provider: 'other' })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([rec(1, { promptUsage: prompt(96_000), model: 'other' })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([rec(1, { promptUsage: prompt(96_000), provider: null })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([rec(1, { promptUsage: prompt(96_000), model: null })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([rec(1, { promptUsage: prompt(96_000) })], { warnRatio: 0.75 }, new Map([['p/m', 0]]))).toBeUndefined();
+    expect(evalP([rec(1, { promptUsage: prompt(96_000) })], { warnRatio: 0.75 }, new Map([['p/m', 128_000.5]]))).toBeUndefined();
+  });
+
+  it('P06 repeated engine-constrained length calls trigger low_max_tokens_repeated_length', () => {
+    const records = [rec(1, { finish: 'length', requestMaxTokens: maxTokens() }), rec(2, { finish: 'length', requestMaxTokens: maxTokens() })];
+    expect(evalP(records, { minMaxTokens: 2048 })).toEqual({ admitNo: 2, trigger: 'low_max_tokens_repeated_length', promptTokens: null, contextLimit: 128_000,
+      ratio: null, effectiveMaxTokens: 1024, lengthCalls: 2, decision: { promptTokens: null, contextLimit: 128_000, ratio: null, effectiveMaxTokens: 1024, recommendFreshSession: true } });
+  });
+
+  it('P07 one length call is insufficient; two length calls need at least one engine-constrained low-cap length call', () => {
+    expect(evalP([rec(1, { finish: 'length', requestMaxTokens: maxTokens() })], { minMaxTokens: 2048 })).toBeUndefined();
+    const stopLow = rec(1, { finish: 'stop', requestMaxTokens: maxTokens() });
+    const lengthHigh = rec(2, { finish: 'length', requestMaxTokens: maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 8192 }) });
+    const lengthHigh2 = rec(3, { finish: 'length', requestMaxTokens: maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 8192 }) });
+    expect(evalP([stopLow, lengthHigh, lengthHigh2], { minMaxTokens: 2048 })).toBeUndefined();
+  });
+
+  it('P08 a single empty stop result alone never triggers', () => {
+    expect(evalP([rec(1, { finish: 'stop', promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null } })], { minMaxTokens: 2048 })).toBeUndefined();
+  });
+
+  it('P09 host_cap_only, invalid_engine_value and unobserved request facts never trigger the low-cap branch', () => {
+    for (const requestMaxTokens of [
+      { availability: 'host_cap_only' as const, hostCap: 1024, engineMaxTokens: null, effectiveMaxTokens: 1024 },
+      { availability: 'invalid_engine_value' as const, hostCap: 1024, engineMaxTokens: null, effectiveMaxTokens: 1024 },
+      { availability: 'unobserved' as const, hostCap: 1024, engineMaxTokens: null, effectiveMaxTokens: null }
+    ]) {
+      const records = [rec(1, { finish: 'length', requestMaxTokens }), rec(2, { finish: 'length', requestMaxTokens })];
+      expect(evalP(records, { minMaxTokens: 2048 }), requestMaxTokens.availability).toBeUndefined();
+    }
+  });
+
+  it('P10 a host cap below a high reported engine max is not context pressure', () => {
+    const capped = maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 1024, hostCap: 1024 });
+    const records = [rec(1, { finish: 'length', requestMaxTokens: capped }), rec(2, { finish: 'length', requestMaxTokens: capped })];
+    expect(evalP(records, { minMaxTokens: 2048 })).toBeUndefined();
+  });
+
+  it('P11 only length calls with their own low engine max count for the low-cap branch', () => {
+    const lowStop = rec(1, { finish: 'stop', requestMaxTokens: maxTokens({ engineMaxTokens: 1024, effectiveMaxTokens: 1024 }) });
+    const highLength = (n: number) => rec(n, { finish: 'length', requestMaxTokens: maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 8192 }) });
+    expect(evalP([lowStop, highLength(2), highLength(3)], { minMaxTokens: 2048 })).toBeUndefined();
+  });
+
+  it('P12 both triggers combine into both with the ratio anchor; anchor fields never splice across calls', () => {
+    const first = rec(1, { finish: 'length', promptUsage: prompt(100_000), requestMaxTokens: maxTokens() });
+    const second = rec(2, { finish: 'length', requestMaxTokens: maxTokens() });
+    const both = evalP([first, second], { warnRatio: 0.75, minMaxTokens: 2048 });
+    expect(both).toEqual({ admitNo: 1, trigger: 'both', promptTokens: 100_000, contextLimit: 128_000, ratio: 0.7813, effectiveMaxTokens: 1024, lengthCalls: 2,
+      decision: { promptTokens: 100_000, contextLimit: 128_000, ratio: 0.7813, effectiveMaxTokens: 1024, recommendFreshSession: true } });
+    // Ratio anchor has no observed effectiveMaxTokens; the low-cap values of later calls must not be spliced onto it.
+    const ratioAnchor = rec(1, { finish: 'stop', promptUsage: prompt(100_000), requestMaxTokens: { availability: 'unobserved', hostCap: 100_000, engineMaxTokens: null, effectiveMaxTokens: null } });
+    const lowLength = (n: number) => rec(n, { finish: 'length', requestMaxTokens: maxTokens() });
+    const spliced = evalP([ratioAnchor, lowLength(2), lowLength(3)], { warnRatio: 0.75, minMaxTokens: 2048 });
+    expect(spliced).toMatchObject({ admitNo: 1, trigger: 'both', promptTokens: 100_000, contextLimit: 128_000, ratio: 0.7813, effectiveMaxTokens: null, lengthCalls: 2,
+      decision: { promptTokens: 100_000, contextLimit: 128_000, ratio: 0.7813, effectiveMaxTokens: null, recommendFreshSession: true } });
+  });
+
+  it('P13 compaction calls are excluded; compaction-only, no turns and unconfigured inputs return undefined', () => {
+    const compaction = [
+      rec(1, { requestKind: 'compaction', finish: 'length', promptUsage: prompt(115_200), requestMaxTokens: maxTokens() }),
+      rec(2, { requestKind: 'compaction', finish: 'length', promptUsage: prompt(115_200), requestMaxTokens: maxTokens() })
+    ];
+    expect(evalP(compaction, { warnRatio: 0.75, minMaxTokens: 2048 })).toBeUndefined();
+    expect(evalP([], { warnRatio: 0.75, minMaxTokens: 2048 })).toBeUndefined();
+    expect(evalP([rec(1)], {})).toBeUndefined();
+    const mixed = [compaction[0]!, rec(2, { promptUsage: prompt(10_000), finish: 'stop' })];
+    expect(evalP(mixed, { warnRatio: 0.75, minMaxTokens: 2048 })).toBeUndefined();
+  });
+
+  it('P14 same child session resumed under a new executionRef evaluates each execution in isolation', () => {
+    const t = tracker().t;
+    const settleMessage = (id: string, parentID: string, tokens: { input: number; cacheRead: number }, finish: string) =>
+      parseModelEvent({ kind: 'message', messageID: id, parentID, created: 1, completed: 2, finish, tokens: { input: tokens.input, output: 1, reasoning: 0, cache: { read: tokens.cacheRead } } })!;
+    t.start({ admitNo: 1, sessionID: 'child', role: 'domain-solver', provider: 'p', model: 'm', userMessageID: 'u1', executionRef: 'e1' }, 0);
+    t.event('child', settleMessage('a1', 'u1', { input: 96_000, cacheRead: 0 }, 'stop'), 10);
+    t.start({ admitNo: 2, sessionID: 'child', role: 'domain-solver', provider: 'p', model: 'm', userMessageID: 'u2', executionRef: 'e2' }, 20);
+    t.event('child', settleMessage('a2', 'u2', { input: 10_000, cacheRead: 0 }, 'stop'), 30);
+    expect(evaluateContextPressure(t.recordsForExecution('e1', 'child'), LIMITS, { warnRatio: 0.75 })).toMatchObject({ admitNo: 1, trigger: 'ratio', ratio: 0.75 });
+    expect(evaluateContextPressure(t.recordsForExecution('e2', 'child'), LIMITS, { warnRatio: 0.75 })).toBeUndefined();
   });
 });

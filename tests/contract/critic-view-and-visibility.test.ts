@@ -7,7 +7,7 @@ import {ExperienceStore, WORKBOOK_SLOTS} from '../../apps/launcher/src/experienc
 import {ControlService, type RunBudget} from '../../apps/launcher/src/control-service.js';
 import {DEFAULT_TIMEOUT_MS, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_TIMEOUT_MS} from '../../apps/launcher/src/http-tools.js';
 import {MAX_WAIT_MS} from '../../apps/launcher/src/job-tools.js';
-import {coordinatorBase, coordinatorDelta, CRITIC_MAX_CHARS, CRITIC_LINE, CRITIC_CLOSED_QUESTION_LINE, COORDINATOR_MAX_CHARS} from '../../apps/launcher/src/workbook.js';
+import {coordinatorBase, coordinatorDelta, coordinatorView as coordinatorProjection, workbookView, CRITIC_MAX_CHARS, CRITIC_LINE, CRITIC_CLOSED_QUESTION_LINE, COORDINATOR_MAX_CHARS} from '../../apps/launcher/src/workbook.js';
 import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createSwitchFixture, createBoundHostFixture, type BoundHostOptions } from './helpers/native-dispatch-fixture.js';
@@ -913,5 +913,313 @@ describe('r34 P1: job.run quota visibility', () => {
         expect(after.output.endsWith('\n' + expected)).toBe(true);
       } finally { mocked.mockRestore(); }
     }
+  });
+});
+
+// ---------------------------------------------------------------- V19 B2b: Critic invalidated_refutations block, bounds and visibility
+
+describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression, delta and role visibility', () => {
+  const HOST = {submission: null, packages: [], completions: [], executions: {}};
+  const EXEC = (service: ControlService, challenge = 'X', kind: 'http' | 'job' = 'http') => {
+    const ref = `synthetic-${kind}-ref-${challenge}-${Math.random().toString(36).slice(2)}`;
+    (service as any).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: `solver-${challenge}`, execution: `ex-solver-${challenge}`, resource: ref }, settled: true, seq: (service as any).seq, bytes: Buffer.from('synthetic'), complete: true });
+    return ref;
+  };
+  const tested = (ref: string) => [{ statement: 'observed in execution output', status: 'tested', refs: [ref] }];
+  const lone = (s: string) => /[\uD800-\uDFFF]/.test(s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''));
+  const clean = (t: string) => t;
+
+  it('T10: bounds invalidated_refutations to the newest 8, caps text/scope/sources, redacts, and switches full rows to critic short counts', async () => {
+    const f = fixture();
+    const R: number[] = [], F: number[] = [];
+    for (let i = 0; i < 9; i++) {
+      const kind: 'http' | 'job' = i % 2 ? 'job' : 'http';
+      const ref = EXEC(f.service, 'X', kind);
+      const text = i === 8 ? `route eight ${RUN_SECRET} flag{synthetic}` : `route ${i}`;
+      const scope = i === 8 ? 'flag{} '.repeat(20) : `scope ${i}`;
+      R.push((await f.note('solver-X', { slot: 'refuted', text, scope, evidence_refs: [ref], premises: tested(ref) })).id);
+      F.push((await f.note('solver-X', { slot: 'facts', text: `source ${i}`, evidence_refs: [ref], invalidates: [R[i]!] })).id);
+    }
+    const longText = 'a'.repeat(198) + '😀' + 'b'.repeat(30);
+    const longRef = EXEC(f.service, 'X', 'http');
+    const R9 = (await f.note('solver-X', { slot: 'refuted', text: longText, scope: 's'.repeat(160), evidence_refs: [longRef], premises: tested(longRef) })).id;
+    R.push(R9);
+    for (let k = 0; k < 10; k++) {
+      const kind: 'http' | 'job' = k % 2 ? 'job' : 'http';
+      const ref = EXEC(f.service, 'X', kind);
+      await f.note('solver-X', { slot: 'facts', text: `source for nine ${k}`, evidence_refs: [ref], invalidates: [R9] });
+    }
+    await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R9] });
+    const wb = await f.view('critic');
+    const cx = wb.challenges.find((c: any) => c.challenge === 'X');
+    expect(cx.invalidated_refutations).toHaveLength(8);
+    expect(cx.invalidated_refutations_omitted).toBe(2);
+    expect(cx.invalidated_refutations.map((e: any) => e.id)).toEqual(R.slice(2));
+    const nine = cx.invalidated_refutations.find((e: any) => e.id === R9);
+    expect(nine).toMatchObject({ slot: 'refuted', invalidated_by_count: 10, invalidated_by_omitted: 2, reviewed: true, invalidated_by_ref_kinds: ['http', 'job'] });
+    expect(nine.invalidated_by).toHaveLength(8);
+    expect(Array.from(nine.text as string)).toHaveLength(200);
+    expect((nine.text as string).endsWith('…')).toBe(true);
+    expect(lone(nine.text as string)).toBe(false);
+    expect(nine).not.toHaveProperty('status');
+    const eight = cx.invalidated_refutations.find((e: any) => e.id === R[8]);
+    expect(eight).toMatchObject({ reviewed: false, invalidated_by_count: 1 });
+    expect(eight).not.toHaveProperty('invalidated_by_omitted');
+    expect(Array.from(eight.scope as string)).toHaveLength(160);
+    expect((eight.scope as string).endsWith('…')).toBe(true);
+    expect(eight.text).not.toContain(RUN_SECRET);
+    expect(eight.text).not.toContain('flag{');
+    expect(eight.scope).not.toContain('flag{');
+    expect(JSON.stringify(cx)).not.toContain(RUN_SECRET);
+    expect(JSON.stringify(cx)).not.toContain('flag{');
+
+    // Full -> short switch: F0 (the oldest fact source) carries invalidates_ids in full rows, then critic short has invalidates_count only.
+    const beforeCritic = await f.view('critic');
+    const beforeX = beforeCritic.challenges.find((c: any) => c.challenge === 'X');
+    expect(beforeX.slots.facts.find((e: any) => e.id === F[0])).toMatchObject({ invalidates_ids: [R[0]] });
+    const beforeCoord = await f.view('root');
+    const beforeCX = beforeCoord.challenges.find((c: any) => c.challenge === 'X');
+    expect(beforeCX.slots.facts.find((e: any) => e.id === F[0])).toMatchObject({ invalidates_ids: [R[0]] });
+    expect(beforeCX).not.toHaveProperty('invalidated_refutations');
+    expect(beforeCX.slots.facts.find((e: any) => e.id === F[0])).not.toHaveProperty('invalidated_by');
+    await f.note('solver-X', { slot: 'facts', text: 'extra fact one' });
+    await f.note('solver-X', { slot: 'facts', text: 'extra fact two' });
+    const afterCritic = await f.view('critic');
+    const afterX = afterCritic.challenges.find((c: any) => c.challenge === 'X');
+    const shortFact = afterX.slots.facts.find((e: any) => e.id === F[0]);
+    expect(shortFact).toMatchObject({ truncated: true, invalidates_count: 1 });
+    expect(shortFact).not.toHaveProperty('invalidates_ids');
+    const afterCoord = await f.view('root');
+    const afterCX = afterCoord.challenges.find((c: any) => c.challenge === 'X');
+    const coordShort = afterCX.slots.facts.find((e: any) => e.id === F[0]);
+    expect(coordShort).not.toHaveProperty('invalidates_ids');
+    expect(coordShort).not.toHaveProperty('invalidates_count');
+    expect(afterCX).not.toHaveProperty('invalidated_refutations');
+    await f.service.stopAll('test');
+  });
+
+  it('T10: critic delta rebuild covers a new invalidation, reviewed flip and restoration removal', async () => {
+    const f = fixture();
+    const ref = EXEC(f.service, 'X', 'http');
+    const R = await f.note('solver-X', { slot: 'refuted', text: 'route for delta', scope: 'synthetic scope', evidence_refs: [ref], premises: tested(ref) });
+    const F1 = await f.note('solver-X', { slot: 'facts', text: 'source one', evidence_refs: [ref], invalidates: [R.id] });
+    const t = tracker(f, 'critic', 12000);
+    const first = await t.sync();
+    expect(first.full.challenges.find((c: any) => c.challenge === 'X').invalidated_refutations.find((e: any) => e.id === R.id)).toMatchObject({ reviewed: false, invalidated_by: [F1.id] });
+    const F2 = await f.note('solver-X', { slot: 'facts', text: 'source two', evidence_refs: [ref], invalidates: [R.id] });
+    const second = await t.sync();
+    expect(second.mode).toBe('delta');
+    expect(second.full.challenges.find((c: any) => c.challenge === 'X').invalidated_refutations.find((e: any) => e.id === R.id)).toMatchObject({ reviewed: false, invalidated_by: [F1.id, F2.id], invalidated_by_count: 2 });
+    await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id] });
+    const third = await t.sync();
+    expect(third.mode).toBe('delta');
+    expect(third.full.challenges.find((c: any) => c.challenge === 'X').invalidated_refutations.find((e: any) => e.id === R.id)).toMatchObject({ reviewed: true });
+    await f.note('solver-X', { slot: 'facts', text: 'source one retired', evidence_refs: [ref], supersedes: F1.id });
+    const fourth = await t.sync();
+    expect(fourth.full.challenges.find((c: any) => c.challenge === 'X').invalidated_refutations.find((e: any) => e.id === R.id)).toMatchObject({ reviewed: true, invalidated_by: [F2.id] });
+    await f.note('solver-X', { slot: 'facts', text: 'source two retired', evidence_refs: [ref], supersedes: F2.id });
+    const fifth = await t.sync();
+    const x = fifth.full.challenges.find((c: any) => c.challenge === 'X');
+    expect(x).not.toHaveProperty('invalidated_refutations');
+    expect(x.slots.refuted.map((e: any) => e.id)).toContain(R.id);
+    await f.service.stopAll('test');
+  });
+
+  it('T10: collapsed challenges keep the exact 3-key contract, re-expand restores the block and coordinatorDelta rebuilds both', () => {
+    const mk = (id: number, sequence: number, slot: string, note: Record<string, unknown>, updatedAt: number) =>
+      ({ id, sequence, kind: 'decision', role: 'domain-solver', updated_at: updatedAt, created_at: updatedAt, note_json: { slot, ...note } });
+    const xRows = [
+      mk(1, 1, 'refuted', { text: 'x refuted' }, 1000),
+      mk(2, 2, 'facts', { text: 'x source', invalidates: [1] }, 1000),
+    ];
+    const yRows = [
+      mk(3, 1, 'refuted', { text: 'y refuted' }, 2000),
+      mk(4, 2, 'facts', { text: 'y source', invalidates: [3] }, 2000),
+    ];
+    const host = (c: string) => ({ ...HOST, goal: { challenge: c, materials: [], submission: null } });
+    const singleY = coordinatorProjection([{ id: 'Y', rows: yRows, host: host('Y') as never }], 30, clean, undefined, 'recovery-critic');
+    const smallCap = singleY.chars + 20;
+    const challenges1 = [{ id: 'X', rows: xRows, host: host('X') as never }, { id: 'Y', rows: yRows, host: host('Y') as never }];
+    const v1: any = coordinatorProjection(challenges1, 30, clean, smallCap, 'recovery-critic').view;
+    const x1 = v1.challenges.find((c: any) => c.challenge === 'X'), y1 = v1.challenges.find((c: any) => c.challenge === 'Y');
+    expect(x1).toMatchObject({ collapsed: true });
+    expect(Object.keys(x1).sort()).toEqual(['active', 'challenge', 'collapsed']);
+    expect(x1).not.toHaveProperty('invalidated_refutations');
+    expect(y1).not.toHaveProperty('collapsed');
+    if (y1.invalidated_refutations) expect(y1.invalidated_refutations.map((e: any) => e.id)).toEqual([3]);
+    else expect(y1.invalidated_refutations_omitted).toBeGreaterThan(0);
+    const yRows2 = [...yRows, mk(5, 3, 'facts', { text: 'y source two', invalidates: [3] }, 3000)];
+    const challenges2 = [{ id: 'X', rows: xRows, host: host('X') as never }, { id: 'Y', rows: yRows2, host: host('Y') as never }];
+    const v2: any = coordinatorProjection(challenges2, 30, clean, smallCap, 'recovery-critic').view;
+    const hash = (v: unknown) => JSON.stringify(v);
+    const delta: any = coordinatorDelta(v2, coordinatorBase(v2, hash), coordinatorBase(v1, hash));
+    expect(rebuild(normalize(v1), delta)).toEqual(normalize(v2));
+    const expanded: any = coordinatorProjection(challenges2, 30, clean, 12000, 'recovery-critic').view;
+    const xOpen = expanded.challenges.find((c: any) => c.challenge === 'X'), yOpen = expanded.challenges.find((c: any) => c.challenge === 'Y');
+    expect(xOpen).not.toHaveProperty('collapsed');
+    expect(xOpen.invalidated_refutations.map((e: any) => e.id)).toEqual([1]);
+    expect(yOpen.invalidated_refutations.find((e: any) => e.id === 3)).toMatchObject({ invalidated_by: [4, 5], invalidated_by_count: 2 });
+    const expandedDelta: any = coordinatorDelta(expanded, coordinatorBase(expanded, hash), coordinatorBase(v2, hash));
+    expect(rebuild(normalize(v2), expandedDelta)).toEqual(normalize(expanded));
+    const collapsedDelta: any = coordinatorDelta(v2, coordinatorBase(v2, hash), coordinatorBase(expanded, hash));
+    expect(rebuild(normalize(expanded), collapsedDelta)).toEqual(normalize(v2));
+  });
+
+  it('T10: pressure compresses invalidated_refutations before ordinary rows and never sacrifices protected entries in the controlled fixture', () => {
+    const rows: any[] = [];
+    let id = 1, sequence = 1;
+    const add = (slot: string, note: Record<string, unknown>, role = 'domain-solver') => {
+      rows.push({ id: id++, sequence: sequence++, kind: 'decision', role, updated_at: 1000, created_at: 1000, note_json: { slot, ...note } });
+      return id - 1;
+    };
+    const protectedIds = [
+      add('questions', { status: 'open', text: 'open question protected' }, 'recon'),
+      add('hypotheses', { status: 'open', text: 'open hypothesis protected', test: 'if true A; else B' }),
+      add('candidate', { status: 'proposed', text: 'proposed candidate protected' }),
+    ];
+    add('questions', { status: 'dropped', text: 'closed question reason protected' }, 'recon');
+    for (let j = 0; j < 4; j++) {
+      const target = add('refuted', { text: `refuted ${j} ` + 'r'.repeat(220), scope: 's'.repeat(160), premises: [] });
+      for (let k = 0; k < 3; k++) add('facts', { text: `source ${j}-${k} ` + 'f'.repeat(80), invalidates: [target] });
+    }
+    const challenges = [{ id: 'X', rows, host: { ...HOST, goal: { challenge: 'X', materials: [], submission: null } } as never }];
+    const full = coordinatorProjection(challenges, 30, clean, undefined, 'recovery-critic');
+    const fullBlock = (full.view as any).challenges.find((c: any) => c.challenge === 'X').invalidated_refutations;
+    expect(fullBlock).toHaveLength(4);
+    expect(full.view.coverage).not.toHaveProperty('capacity_shortfall');
+    const seen = { invalidatedBy: false, text: false, scope: false, removed: false };
+    for (const cap of [full.chars - 1, full.chars - 60, full.chars - 150, full.chars - 300, full.chars - 550, full.chars - 900, full.chars - 1300, full.chars - 1800, full.chars - 2600]) {
+      const result = coordinatorProjection(challenges, 30, clean, cap, 'recovery-critic');
+      expect(result.chars, `cap ${cap}`).toBeLessThanOrEqual(cap);
+      expect(result.view.coverage, `cap ${cap}`).not.toHaveProperty('capacity_shortfall');
+      for (const pid of protectedIds) expect(result.included_ids, `cap ${cap} protected ${pid}`).toContain(pid);
+      const cx = (result.view as any).challenges.find((c: any) => c.challenge === 'X');
+      if (cx.invalidated_refutations) {
+        for (const item of cx.invalidated_refutations) {
+          if (item.truncated_fields) {
+            const order = ['text', 'scope', 'invalidated_by'];
+            expect(item.truncated_fields).toEqual([...item.truncated_fields].sort((a: string, b: string) => order.indexOf(a) - order.indexOf(b)));
+            if (item.truncated_fields.includes('invalidated_by')) seen.invalidatedBy = true;
+            if (item.truncated_fields.includes('text')) { seen.text = true; expect(Array.from(item.text as string).length).toBeLessThanOrEqual(80); }
+            if (item.truncated_fields.includes('scope')) { seen.scope = true; expect(item).not.toHaveProperty('scope'); }
+          }
+          expect(lone(item.text as string)).toBe(false);
+          expect(item.invalidated_by_count).toBe(3);
+        }
+      } else {
+        expect(cx.invalidated_refutations_omitted, `cap ${cap}`).toBeGreaterThan(0);
+        seen.removed = true;
+      }
+    }
+    expect(seen).toEqual({ invalidatedBy: true, text: true, scope: true, removed: true });
+    const expanded: any = coordinatorProjection(challenges, 30, clean, full.chars + 100, 'recovery-critic').view;
+    const expandedX = expanded.challenges.find((c: any) => c.challenge === 'X');
+    expect(expandedX.invalidated_refutations).toEqual(fullBlock);
+    expect(expandedX).not.toHaveProperty('invalidated_refutations_omitted');
+  });
+
+  it('T10: single and two-challenge worst pressure with invalidates stays within 12,000/8,000 chars without shortfall', () => {
+    const mk = (id: number, sequence: number, slot: string, note: Record<string, unknown>, updatedAt: number) =>
+      ({ id, sequence, kind: 'decision', role: 'domain-solver', updated_at: updatedAt, created_at: updatedAt, note_json: { slot, ...note } });
+    const makeChallengeRows = (baseId: number, updatedAt: number) => {
+      const rows: any[] = [];
+      let id = baseId, sequence = 1;
+      rows.push(mk(id++, sequence++, 'questions', { status: 'open', text: 'open question '.padEnd(180, 'q') }, updatedAt));
+      rows.push(mk(id++, sequence++, 'hypotheses', { status: 'open', text: 'open hypothesis '.padEnd(180, 'h'), test: 't'.repeat(160) }, updatedAt));
+      rows.push(mk(id++, sequence++, 'candidate', { status: 'proposed', text: 'candidate protected' }, updatedAt));
+      for (let j = 0; j < 6; j++) {
+        const target = id++;
+        rows.push(mk(target, sequence++, 'refuted', { text: `refuted ${j} ` + 'r'.repeat(220), scope: 's'.repeat(160), premises: [{ statement: 'assumed', status: 'assumed', refs: [] }] }, updatedAt));
+        for (let k = 0; k < 3; k++) rows.push(mk(id++, sequence++, 'facts', { text: `source ${j}-${k} `.padEnd(160, 'f'), invalidates: [target] }, updatedAt));
+      }
+      return rows;
+    };
+    const challenges = [
+      { id: 'X', rows: makeChallengeRows(1, 1000), host: { ...HOST, goal: { challenge: 'X', materials: [], submission: null } } as never },
+      { id: 'Y', rows: makeChallengeRows(1000, 2000), host: { ...HOST, goal: { challenge: 'Y', materials: [], submission: null } } as never },
+    ];
+    const critic = coordinatorProjection(challenges, 30, clean, undefined, 'recovery-critic');
+    const coord = coordinatorProjection(challenges, 30, clean);
+    expect(critic.chars).toBeLessThanOrEqual(12000);
+    expect(coord.chars).toBeLessThanOrEqual(8000);
+    expect(critic.view.coverage).not.toHaveProperty('capacity_shortfall');
+    expect(coord.view.coverage).not.toHaveProperty('capacity_shortfall');
+    for (const c of (critic.view as any).challenges) {
+      if (c.collapsed) expect(Object.keys(c).sort()).toEqual(['active', 'challenge', 'collapsed']);
+      else for (const slot of ['questions', 'hypotheses', 'candidate']) expect(c.slots[slot].length).toBeGreaterThan(0);
+    }
+  });
+
+  it('T10: control-character and JSON-escaped stress compresses the new block explicitly without shortfall or protected loss', () => {
+    const rows: any[] = [];
+    let id = 1, sequence = 1;
+    const add = (slot: string, note: Record<string, unknown>, role = 'domain-solver') => {
+      rows.push({ id: id++, sequence: sequence++, kind: 'decision', role, updated_at: 1000, created_at: 1000, note_json: { slot, ...note } });
+      return id - 1;
+    };
+    const protectedIds = [
+      add('questions', { status: 'open', text: 'open question protected \u0001\u0002' }, 'recon'),
+      add('hypotheses', { status: 'open', text: 'open hypothesis protected', test: 'if true A; else B' }),
+      add('candidate', { status: 'proposed', text: 'proposed candidate protected' }),
+    ];
+    add('questions', { status: 'dropped', text: 'closed question reason protected \u0001' }, 'recon');
+    for (let j = 0; j < 4; j++) {
+      const target = add('refuted', { text: '\u0001\u0002'.repeat(110), scope: '\u0002\u0001'.repeat(80), premises: [] });
+      for (let k = 0; k < 2; k++) add('facts', { text: `source ${j}-${k} ` + '\u0001\u0002'.repeat(40), invalidates: [target] });
+    }
+    const challenges = [{ id: 'X', rows, host: { ...HOST, goal: { challenge: 'X', materials: [], submission: null } } as never }];
+    const full = coordinatorProjection(challenges, 30, clean, undefined, 'recovery-critic');
+    expect(full.chars).toBeLessThanOrEqual(12000);
+    expect(full.view.coverage).not.toHaveProperty('capacity_shortfall');
+    for (const pid of protectedIds) expect(full.included_ids).toContain(pid);
+    const cx = (full.view as any).challenges.find((c: any) => c.challenge === 'X');
+    const items = cx.invalidated_refutations ?? [];
+    expect(items.length + (cx.invalidated_refutations_omitted ?? 0)).toBe(4);
+    expect(items.some((item: any) => item.truncated_fields?.length) || (cx.invalidated_refutations_omitted ?? 0) > 0).toBe(true);
+    for (const item of items) expect(item.invalidated_by_count).toBe(2);
+    const coord = coordinatorProjection(challenges, 30, clean);
+    expect(coord.chars).toBeLessThanOrEqual(8000);
+    expect(coord.view.coverage).not.toHaveProperty('capacity_shortfall');
+  });
+
+  it('T11: role views remove invalidated refutations and strip invalidates/invalidated_by; Coordinator and Verifier stay isolated', async () => {
+    const f = fixture();
+    const ref = EXEC(f.service, 'X', 'http');
+    const R = await f.note('solver-X', { slot: 'refuted', text: 'invalidated route', scope: 'synthetic scope', evidence_refs: [ref], premises: tested(ref) });
+    const F = await f.note('solver-X', { slot: 'facts', text: 'live source fact', evidence_refs: [ref], invalidates: [R.id] });
+    const P = await f.note('solver-X', { slot: 'facts', text: 'plain live fact' });
+    const C = await f.note('solver-X', { slot: 'candidate', text: `SYNTH-CANDIDATE-${SECRET}` });
+    const rows = f.store.allRecords('A', 'X');
+    const host = { goal: { challenge: 'X', materials: [], submission: null }, candidate_host: { packages: [], completions: [] } };
+    for (const role of ['recon', 'domain-solver', 'engineer', 'static-analyst'] as const) {
+      const view = workbookView(rows, role, host).view as any;
+      const all = Object.values(view.slots).flat() as any[];
+      expect(all.some((e: any) => e.id === R.id), role).toBe(false);
+      for (const e of all) {
+        expect(e, role).not.toHaveProperty('invalidates');
+        expect(e, role).not.toHaveProperty('invalidated_by');
+      }
+      if (role !== 'engineer') {
+        expect(view.slots.facts.some((e: any) => e.id === F.id), role).toBe(true);
+        expect(JSON.stringify(view.slots)).not.toContain('invalidates');
+      }
+    }
+    const coordinator = await f.view('root');
+    const cx = coordinator.challenges.find((c: any) => c.challenge === 'X');
+    expect(cx).not.toHaveProperty('invalidated_refutations');
+    expect(cx.slots.facts.find((e: any) => e.id === F.id)).toMatchObject({ invalidates_ids: [R.id] });
+    expect(cx.slots.facts.find((e: any) => e.id === P.id)).not.toHaveProperty('invalidates_ids');
+    expect(JSON.stringify(cx)).not.toContain('invalidated_by');
+    const critic = await f.view('critic');
+    const kx = critic.challenges.find((c: any) => c.challenge === 'X');
+    expect(kx.invalidated_refutations.map((e: any) => e.id)).toEqual([R.id]);
+    expect(JSON.stringify(kx)).not.toContain(`SYNTH-CANDIDATE-${SECRET}`);
+    expect(kx.slots.candidate.find((e: any) => e.id === C.id)).not.toHaveProperty('text');
+    // A bare Verifier binding receives no workbook projection.
+    f.service.bindings.set('verifier', { sessionID: 'verifier', role: 'verifier', parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + 60000, state: 'active', boundAt: Date.now(), challengeId: 'X' });
+    const verifier = await f.service.handle('verifier', 'context.prepare', { placement: 'compacting' }) as any;
+    expect(JSON.stringify(verifier ?? {})).not.toContain('workbook');
+    expect(JSON.stringify(verifier ?? {})).not.toContain(String(R.id));
+    await f.service.stopAll('test');
   });
 });

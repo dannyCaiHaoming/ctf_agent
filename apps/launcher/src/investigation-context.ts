@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import type {ExperienceStore} from './experience-store.js';
+import {RECON_CURSOR_RE,type ExperienceStore} from './experience-store.js';
 export const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const parse=(v:any)=>typeof v==='string'?JSON.parse(v):v;
 /** Fixed mechanical rule: the latest terminal steps of any kind of the requesting session, never chosen by content. */
@@ -15,7 +15,9 @@ export const indexEntry=(e:any)=>({id:e.id,step_id:e.step_id,sequence:e.sequence
 export function investigationView(store:ExperienceStore,run:string,challenge:string,options:{cursor?:string;limit?:number;tail?:boolean;session?:string}={}) {
   const limit=options.limit??INDEX_PAGE;if(!Number.isInteger(limit)||limit<1||limit>INDEX_PAGE)throw new Error('invalid investigation limit');
   if(options.cursor!==undefined&&options.tail)throw new Error('cursor and tail are exclusive');
-  const complete=store.records(run,challenge,options.cursor?{cursor:options.cursor,limit:1}:{limit:1}),all=complete.index.map(indexEntry);
+  // Empty-string cursor keeps the historical truthy check: treated as omitted, not rejected.
+  if(options.cursor&&!RECON_CURSOR_RE.test(options.cursor))throw new Error('invalid investigation cursor');
+  const complete=store.trajectoryIndex(run,challenge),all=complete.index.map(indexEntry);
   let start=0;
   if(options.cursor){const [sequence,id]=options.cursor.split(':').map(Number);start=all.findIndex(e=>e.sequence>sequence!||(e.sequence===sequence&&e.id>id!));if(start<0)start=all.length;}
   else if(options.tail)start=Math.max(0,all.length-limit);
@@ -23,7 +25,7 @@ export function investigationView(store:ExperienceStore,run:string,challenge:str
   // The index spans every role; recent complete steps are only the requesting session's own, so parallel roles do not crowd each other out.
   const terminal=all.filter(e=>e.status!=='running'&&(options.session===undefined||e.session_id===options.session)).slice(-RECENT_STEPS);
   // One id per read: the store's page byte budget must not silently drop any selected complete step.
-  const recent=terminal.map(e=>store.records(run,challenge,{ids:[e.id]}).records[0]).filter(Boolean).map((r:any)=>({id:Number(r.id),step_id:r.step_id,sequence:Number(r.sequence),cursor:`${r.sequence}:${r.id}`,session_id:r.session_id,kind:r.kind,tool:r.tool??null,status:r.status,
+  const recent=terminal.map(e=>store.recordById(run,challenge,e.id)).filter((r):r is Record<string,unknown>=>r!==undefined).map(r=>({id:Number(r.id),step_id:r.step_id,sequence:Number(r.sequence),cursor:`${r.sequence}:${r.id}`,session_id:r.session_id,kind:r.kind,tool:r.tool??null,status:r.status,
     fingerprint:all.find(e=>e.id===Number(r.id))!.fingerprint,args:r.args_json,args_meta:r.args_meta,result:r.result_json,result_meta:r.result_meta,note:r.note_json,original_complete:r.original_complete}));
   return {fingerprint:complete.fingerprint,index:entries,all,
     coverage:{total:all.length,returned:entries.length,earlier:start,remaining,complete:start===0&&remaining===0,next_cursor:remaining?entries.at(-1)?.cursor??null:null,

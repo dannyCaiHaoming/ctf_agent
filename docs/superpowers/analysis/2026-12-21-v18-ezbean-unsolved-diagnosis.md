@@ -37,10 +37,12 @@
 
 ### 核心根因 1：跨 `parentID` 的子會話結果歸因缺口
 
-- **系統級最嚴重**：[child-result.ts](../../../apps/launcher/src/child-result.ts) 僅篩選 `parentID === source.userMessageID` 的直接子訊息；當子會話執行期間出現第二筆 `user` 訊息導致 `parentID` 切換時，後續所有正常完成的終態都掉出分類集合。
+- **系統級最嚴重**：[child-result.ts](../../../apps/launcher/src/child-result.ts) 僅篩選 `parentID === source.userMessageID` 的直接子訊息；當子會話執行期間出現第二個 trigger（v2 的 `user` 或 `synthetic`，bridge 兩者都投影成 `role: 'user'`）導致後續 assistant 的 `parentID` 切換時，所有正常完成的終態都掉出分類集合。
   - 目前程式碼位置：來源凍結於 [control-service.ts](../../../apps/launcher/src/control-service.ts) 的 `freezeChildSource`／`freezeSyncSource`（第一個 `chat.message` hook 的 `messageID` 成為 `source.userMessageID`；只有後續 hook 再帶不同 `messageID` 才會標成 `conflict / different_user`）。背景完成通知在 `receiveCompletion` 讀取子會話訊息後呼叫 `classifyChildResult`，同步路徑在 `toolAfter` 的 `ordinaryCompleted` 分支同樣呼叫它。
+  - v2 訊息正規化：`packages/opencode-bridge/src/v2-client.ts` 的 `normalizeV2Messages`／`resolvePendingParent` 把上一個 assistant 之後累積的 `user`／`synthetic` 都視為 trigger；只有一個 trigger 時綁它，多個 trigger 時容忍「最多一個 `user` 加若干嚴格遞增時間的 `synthetic`」並綁到**最後一個** trigger（測試明確鎖定 `user1 + synthetic2 → parentID = synthetic2`）。因此即使 raw 只有一個真正的 user 提示，只要中途多一筆 synthetic，後續 assistant 的 `parentID` 就會偏離宿主凍結的第一個 `userMessageID`；該 synthetic 若未走 `chat.message` 更新來源，更不會轉成 `source_conflict`，而是靜默漏看。
   - 分類器第一層過濾在 `classifyChildResult` 的 `relevant`（[child-result.ts](../../../apps/launcher/src/child-result.ts)）：只留 `id === source.userMessageID` 或 `role === 'assistant' && parentID === source.userMessageID`；第二層 `assistants` 再要求同一個 `parentID`。因此第二批 assistant 不是被判為衝突，而是整個從 `unique` 集合消失，後面的 V18 多終態挑選（只作用於同 `parentID` 的 `assistants`）也看不到它。
   - 分類結果的下游投影：背景路徑先寫入 `resultFacts`，父會話 `chat.message` 時由 `completionDisplays` 取 `completeness / reason / finish / textChars` 投影給 Coordinator（`unknown` 時 `textChars` 為 `null`）；同步路徑由 `syncDisplay` 取同一份事實。原生完成通知仍已交付，錯的是宿主事實投影。
+  - **與並發能力關係的邊界：** 這不是「同題多個子會話並行」互相污染（每個 child session 有獨立 sessionID/source）；直接成因是單一子會話內出現第二個 trigger 與 v2 bridge／v1 單一 `userMessageID` 分類契約不匹配。V14 的並行角色／背景派工與 V15 的背景 subagent、合成收件匣訊息會增加合成 trigger／喚醒的出現機會，背景完成通知與宿主喚醒也可能改變訊息排列，但並發本身不是充分或唯一原因；即使並發全關，只要同一子會話中途有第二個 trigger，缺陷仍會觸發。
 - 實測 11 次 Solver execution 中，**6 次 `failed`**（4 次 `multiple_assistants`、2 次 `length`），**3 次 `completed`（`#7`、`#13`、`#14`）實際末筆皆為非空 `stop`（139／146／72 字元，完成通知 247–321 字元皆已交付），卻被宿主歸類成 `incomplete / length / textChars=0`**；`static-analyst`（`3kps0TPX`）同樣末筆 `stop` 7,671 字元且完成通知 7,846 字元已於 `seq=371` 交付，卻被歸類成 `unknown / multiple_assistants / textChars=0`。這會直接誤導 Coordinator 決策、誤判空交付並干擾任何基於 `empty_result` 的閘門策略。
 
 ### 核心根因 2：高 context 壓力下的 1,024-token 低輸出截斷、`cache.read` 觀測盲區與 `recon.read` 輸出超界
@@ -74,7 +76,7 @@
 1. **A3（最高優先）修復子會話跨 `parentID` 結果歸因**
    - 修正 [child-result.ts](../../../apps/launcher/src/child-result.ts) 與會話事件關聯，使同一可信 execution 區間內因中途 `user`／合成訊息切換 `parentID` 而產生的合法終態（覆蓋 `static-analyst` 與 Solver `#7/#13/#14`）能正確歸因。
    - 嚴守可信 execution 邊界（絕不無條件取最後一筆 assistant），並將 `resultFacts` 分類與原生完成通知交付分開測試。
-   - 查明本 run 中子會話第 5 步附近第二筆 `user` 訊息的實際來源（已排除 `static-analyst` 末呼叫提醒，因當時上限 30、僅用至第 5 步）。
+   - 查明本 run 中子會話第 5 步附近第二個 trigger 的實際來源（raw `user` 還是 `synthetic`、由哪個宿主／引擎路徑寫入；已排除 `static-analyst` 末呼叫提醒，因當時上限 30、僅用至第 5 步）。
 
 2. **A1 分離三種 Token 口徑與修正 `limit.context` 配置**
    - 在 [alibaba-batch-config.py](../../../tests/manual/alibaba-batch-config.py) 與設定範本中改為可配置 `--context-limit`（對齊模型實際規格，不硬寫 `128000`）。

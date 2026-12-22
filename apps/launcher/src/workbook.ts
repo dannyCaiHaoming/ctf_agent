@@ -3,7 +3,7 @@
  * investigation record, never a second editable store. The host neither ranks nor selects entries by content:
  * caps choose which entries keep full text, pressure compresses before it drops, and every short row and omission is named.
  */
-import {WORKBOOK_SLOTS,WORKBOOK_PREDICTION_MAX,WORKBOOK_FILTER_MAX,type WorkbookSlot,type WorkbookPremise} from './experience-store.js';
+import {WORKBOOK_SLOTS,WORKBOOK_PREDICTION_MAX,WORKBOOK_FILTER_MAX,WORKBOOK_SCOPE_MAX,isWorkbookRefutation,parseStoredWorkbookInvalidates,workbookRelationHistory,type WorkbookSlot,type WorkbookPremise} from './experience-store.js';
 
 export type EvidenceRefSourceKind='http'|'job'|'file'|'package'|'recon'|'episode'|'lesson'|'unknown';
 const KNOWN_PUBLICATION_KINDS=new Set<EvidenceRefSourceKind>(['http','job','file','package','recon']);
@@ -52,7 +52,7 @@ export interface WorkbookHost {
   goal:{challenge:string;materials:string[];submission:unknown};
   candidate_host:{packages:string[];completions:unknown[]};
 }
-export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;test?:string;prediction?:string;filter?:string;evidence_refs:string[];related_ids:number[];premises?:WorkbookPremise[];supersedes?:number}
+export interface WorkbookEntry {id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text:string;scope?:string;test?:string;prediction?:string;filter?:string;evidence_refs:string[];related_ids:number[];premises?:WorkbookPremise[];supersedes?:number;invalidates?:number[];invalidated_by?:number[]}
 
 /**
  * V18 WP-P4: `prediction` (hypotheses) and `filter` (facts, refuted, refuted hypotheses) as stored, defended against history written before the
@@ -66,19 +66,54 @@ export function workbookFilter(n:{slot?:unknown;status?:unknown;filter?:unknown}
   const applies=n.slot==='facts'||n.slot==='refuted'||(n.slot==='hypotheses'&&n.status==='refuted');
   return applies&&typeof n.filter==='string'&&n.filter.trim()?clipChars(n.filter,WORKBOOK_FILTER_MAX):undefined;
 }
-/** Active entries: slotted decisions not superseded by any later slotted decision of the same challenge. */
-export function activeEntries(rows:any[]):WorkbookEntry[] {
+/** V19 B2b: whole-field defensive read of stored invalidates (delegates to the single store parser). */
+export function workbookInvalidates(n:{slot?:unknown;status?:unknown;invalidates?:unknown;supersedes?:unknown},selfId?:number):number[]|undefined {
+  return parseStoredWorkbookInvalidates(n,selfId);
+}
+/**
+ * V19 B2b: all live (non-superseded) workbook entries of one challenge with valid invalidation relations folded in.
+ * A source invalidates only an earlier live refutation of the same challenge; `invalidates` holds its effective
+ * targets and a live refutation's `invalidated_by` lists every live source (sorted ascending).
+ */
+export function liveWorkbookEntries(rows:any[]):WorkbookEntry[] {
   const notes=rows.filter(r=>r.kind==='decision'&&r.note_json&&typeof r.note_json.slot==='string'&&(WORKBOOK_SLOTS as readonly string[]).includes(r.note_json.slot));
-  const superseded=new Set(notes.map(r=>r.note_json.supersedes).filter((v:unknown)=>typeof v==='number'));
-  return notes.filter(r=>!superseded.has(Number(r.id))).map(r=>{const n=r.note_json,prediction=workbookPrediction(n),filter=workbookFilter(n);return {
+  const superseded=new Set(notes.map(r=>r.note_json.supersedes).filter((v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=1));
+  const live=notes.filter(r=>!superseded.has(Number(r.id)));
+  const entries:WorkbookEntry[]=live.map(r=>{const n=r.note_json,prediction=workbookPrediction(n),filter=workbookFilter(n);return {
     id:Number(r.id),sequence:Number(r.sequence),slot:n.slot,role:r.role??'recon',...(typeof n.status==='string'?{status:n.status}:{}),text:String(n.text??''),
     ...(typeof n.scope==='string'?{scope:n.scope}:{}),...(typeof n.test==='string'?{test:n.test}:{}),
     ...(prediction!==undefined?{prediction}:{}),...(filter!==undefined?{filter}:{}),evidence_refs:Array.isArray(n.evidence_refs)?n.evidence_refs:[],related_ids:Array.isArray(n.related_ids)?n.related_ids:[],
     ...(Array.isArray(n.premises)?{premises:n.premises as WorkbookPremise[]}:{}),...(typeof n.supersedes==='number'?{supersedes:n.supersedes}:{})};});
+  const byId=new Map(entries.map(e=>[e.id,e])),rowById=new Map(live.map(r=>[Number(r.id),r]));
+  const earlier=(a:any,b:any)=>{const as=Number(a.sequence),ai=Number(a.id),bs=Number(b.sequence),bi=Number(b.id);return as<bs||(as===bs&&ai<bi);};
+  const invalidatedBy=new Map<number,number[]>();
+  for(const source of entries) {
+    const sourceRow=rowById.get(source.id)!;
+    const targets=workbookInvalidates(sourceRow.note_json,source.id);
+    if(!targets)continue;
+    const effective:number[]=[];
+    for(const targetId of targets) {
+      const targetRow=rowById.get(targetId);
+      if(!targetRow||!byId.has(targetId)||!isWorkbookRefutation(targetRow.note_json)||!earlier(targetRow,sourceRow))continue;
+      effective.push(targetId);
+      const arr=invalidatedBy.get(targetId)??[];arr.push(source.id);invalidatedBy.set(targetId,arr);
+    }
+    if(effective.length)source.invalidates=effective.sort((a,b)=>a-b);
+  }
+  for(const [id,arr] of invalidatedBy)byId.get(id)!.invalidated_by=[...new Set(arr)].sort((a,b)=>a-b);
+  return entries;
+}
+/** Active entries: live slotted decisions not superseded and not invalidated by a current live source. */
+export function activeEntries(rows:any[]):WorkbookEntry[] {
+  return liveWorkbookEntries(rows).filter(e=>!e.invalidated_by?.length);
+}
+/** Live refutations invalidated by at least one current live source (Recovery Critic block). */
+export function invalidatedRefutations(rows:any[]):Array<WorkbookEntry & {invalidated_by:number[]}> {
+  return liveWorkbookEntries(rows).filter((e):e is WorkbookEntry & {invalidated_by:number[]}=>(e.invalidated_by?.length??0)>0);
 }
 
-// Role views (Recon/Solver/Engineer) keep their established shape: revision provenance is a Recovery Critic field only.
-const present=({sequence:_s,supersedes:_p,...e}:WorkbookEntry)=>e;
+// Role views (Recon/Solver/Engineer) keep their established shape: revision and invalidation provenance never leak through rest spread.
+const present=({sequence:_s,supersedes:_p,invalidates:_inv,invalidated_by:_invBy,...e}:WorkbookEntry)=>e;
 
 /**
  * Omission rule (team-decision design §6.1, 2026-11-19): compress to short rows before dropping anything, and never drop
@@ -170,6 +205,8 @@ export const COORDINATOR_MAX_CHARS=8000,COORDINATOR_LINE=120;
  * The Coordinator keeps COORDINATOR_MAX_CHARS and COORDINATOR_LINE.
  */
 export const CRITIC_MAX_CHARS=12000,CRITIC_LINE=300,CRITIC_CLOSED_QUESTION_LINE=200;
+/** V19 B2b: Recovery Critic invalidated_refutations block bounds (newest relations, 200-code-point text, 8 shown source ids). */
+export const INVALIDATED_REFUTATIONS_MAX=8,CRITIC_INVALIDATED_REFUTATION_LINE=200,CRITIC_INVALIDATED_BY_MAX=8;
 /** Recovery Critic full rows of refutations: at most this many tested premises, each a cleaned statement prefix plus its refs' mechanical kinds. */
 export const TESTED_PREMISES_MAX=4,TESTED_PREMISE_CHARS=80;
 /** Slots whose evidence refs the Coordinator sees next to the text: the support behind a fact, a refuted route or a hypothesis travels with it. */
@@ -181,6 +218,8 @@ export interface ChallengeProvenance {
   lastCriticSeq?:number|null;
   /** V18: Recovery Critic only; publication and read eligibility of a ref, from host records. */
   evidenceAccess?:(ref:string)=>{published:boolean;readable:boolean};
+  /** V19 B2b: live refutations the host audit considers reviewed (missing provenance is fail-closed false). */
+  reviewedRefutationIds?:ReadonlySet<number>;
 }
 /** r32: instantaneous host time-reserve fact of a challenge header; present only when solverClosureReserveMs is configured. */
 export interface ChallengeTimeReserveHost {
@@ -192,7 +231,11 @@ export interface CoordinatorChallenge {
   provenance?:ChallengeProvenance;
 }
 type TestedPremise={statement:string;ref_kinds:EvidenceRefSourceKind[]};
-type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;scope?:string;test?:string;prediction?:string;filter?:string;evidence_refs?:string[];ref_kinds?:EvidenceRefSourceKind[];evidence_meta?:EvidenceMeta[];premises?:WorkbookPremise[];tested_non_exec_count?:number;pre_critic_refs?:number;supersedes?:number;tested_premises?:TestedPremise[]};
+type InvalidatedTruncatedField='text'|'scope'|'invalidated_by';
+const INVALIDATED_TRUNCATED_ORDER:readonly InvalidatedTruncatedField[]=['text','scope','invalidated_by'];
+type CriticInvalidatedRefutation={id:number;slot:'refuted'|'hypotheses';status?:'refuted';text:string;scope?:string;invalidated_by:number[];invalidated_by_count:number;invalidated_by_omitted?:number;invalidated_by_ref_kinds:EvidenceRefSourceKind[];reviewed:boolean;truncated_fields?:InvalidatedTruncatedField[]};
+type InvalidatedSectionItem={item:CriticInvalidatedRefutation;sort:[number,number]};
+type CoordinatorEntry={id:number;sequence:number;slot:WorkbookSlot;role:string;status?:string;text?:string;scope?:string;test?:string;prediction?:string;filter?:string;evidence_refs?:string[];ref_kinds?:EvidenceRefSourceKind[];evidence_meta?:EvidenceMeta[];premises?:WorkbookPremise[];tested_non_exec_count?:number;pre_critic_refs?:number;supersedes?:number;tested_premises?:TestedPremise[];invalidates_ids?:number[]};
 const clip=(text:string,max:number)=>{const chars=Array.from(text);return chars.length>max?chars.slice(0,max-1).join('')+'…':text;};
 /** Premise count summary: tested vs assumed counts plus mechanical provenance/chronology flags when non-zero. */
 const premiseCount=(e:CoordinatorEntry)=>({
@@ -209,6 +252,7 @@ const coordinatorShort=(e:CoordinatorEntry)=>({id:e.id,role:e.role,...(e.status=
  * entry had a scope. A candidate never carries text, in full rows, short rows or deltas.
  */
 const criticShort=(e:CoordinatorEntry)=>({...coordinatorShort(e),
+  ...(e.invalidates_ids?.length?{invalidates_count:e.invalidates_ids.length}:{}),
   ...(e.slot!=='candidate'&&typeof e.text==='string'?{text:clip(e.text.replace(/[\r\n\u2028\u2029]/g,''),SHORT_TEXT_CHARS),truncated:true as const,
     ...(e.scope!==undefined?{scope_truncated:true as const}:{})}:{})});
 /** Recovery Critic only: the newest closed (dropped or answered) questions of a challenge, so a closing reason stays reviewable after the entry leaves the slot lists. */
@@ -222,16 +266,20 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
   type Row=Pressured&{e:CoordinatorEntry};
   const sections=challenges.map(c=>{
     const entries:CoordinatorEntry[]=[],closed:ClosedQuestion[]=[],prov=c.provenance;
-    for(const e of activeEntries(c.rows)) {
+    const live=liveWorkbookEntries(c.rows);
+    const active=live.filter(e=>!e.invalidated_by?.length);
+    const rowById=new Map(c.rows.map(r=>[Number(r.id),r]));
+    const liveById=new Map(live.map(e=>[e.id,e]));
+    for(const e of active) {
       if(e.status&&CLOSED_STATUS.has(e.status)) {
         // A closed question leaves the slot lists but stays visible to the Recovery Critic as a short cleaned line (its closing reason is the text).
         if(e.slot==='questions'&&(e.status==='dropped'||e.status==='answered'))closed.push({id:e.id,sequence:e.sequence,status:e.status,text:clean(e.text)});
         continue;
       }
       try {
-        const raw=c.rows.find(r=>Number(r.id)===e.id)?.note_json;
+        const raw=rowById.get(e.id)?.note_json;
         if(typeof raw?.text!=='string')throw new Error('entry text is not a string');
-        const base={id:e.id,sequence:e.sequence,slot:e.slot,role:e.role};
+        const base={id:e.id,sequence:e.sequence,slot:e.slot,role:e.role,...(e.invalidates?.length?{invalidates_ids:[...e.invalidates]}:{})};
         if(e.slot==='candidate'){entries.push({...base,status:e.status,evidence_refs:e.evidence_refs.map(clean)});continue;}
         let text=clean(raw.text);
         if((e.slot==='facts'||e.slot==='refuted')&&Array.from(text).length>line){text=clip(text,line);truncated.push(e.id);}
@@ -272,6 +320,36 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
           ...(tested_premises.length?{tested_premises}:{})});
       }catch{failed[e.id]='assembly_failed';}
     }
+    // Recovery Critic only: live refutations invalidated by current live sources, newest 8 by (max source seq, entry seq).
+    let invalidatedItems:InvalidatedSectionItem[]=[],invalidatedOmitted=0;
+    if(critic) {
+      const all:InvalidatedSectionItem[]=[];
+      for(const e of live) {
+        if(!e.invalidated_by?.length)continue;
+        try {
+          const raw=rowById.get(e.id)?.note_json;
+          if(typeof raw?.text!=='string')throw new Error('entry text is not a string');
+          const sources=e.invalidated_by;
+          const shown=sources.slice(0,CRITIC_INVALIDATED_BY_MAX);
+          const refs:string[]=[];
+          for(const sid of sources){const source=liveById.get(sid);if(source)refs.push(...source.evidence_refs);}
+          const maxSourceSeq=Math.max(0,...sources.map(sid=>liveById.get(sid)?.sequence??0));
+          const item:CriticInvalidatedRefutation={
+            id:e.id,slot:e.slot==='hypotheses'?'hypotheses':'refuted',...(e.slot==='hypotheses'?{status:'refuted' as const}:{}),
+            text:clip(clean(raw.text),CRITIC_INVALIDATED_REFUTATION_LINE),
+            ...(typeof raw.scope==='string'?{scope:clip(clean(raw.scope),WORKBOOK_SCOPE_MAX)}:{}),
+            invalidated_by:[...shown],invalidated_by_count:sources.length,
+            ...(sources.length>shown.length?{invalidated_by_omitted:sources.length-shown.length}:{}),
+            invalidated_by_ref_kinds:summarizeEvidenceKinds(refs,prov?.refKinds),
+            reviewed:prov?.reviewedRefutationIds?.has(e.id)??false,
+          };
+          all.push({item,sort:[maxSourceSeq,e.sequence]});
+        }catch{failed[e.id]='assembly_failed';}
+      }
+      all.sort((a,b)=>a.sort[0]-b.sort[0]||a.sort[1]-b.sort[1]||a.item.id-b.item.id);
+      invalidatedOmitted=Math.max(0,all.length-INVALIDATED_REFUTATIONS_MAX);
+      invalidatedItems=all.slice(Math.max(0,all.length-INVALIDATED_REFUTATIONS_MAX));
+    }
     const shown=new Map<WorkbookSlot,Row[]>();
     for(const slot of WORKBOOK_SLOTS) {
       const all=entries.filter(e=>e.slot===slot).sort((a,b)=>a.sequence-b.sequence),full=all.length-SLOT_CAPS[slot];
@@ -279,14 +357,18 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
     }
     const updated=Math.max(0,...c.rows.map(r=>Number(r.updated_at??r.created_at??0)));
     const closedQuestions=closed.sort((a,b)=>a.sequence-b.sequence).slice(-CLOSED_QUESTIONS_MAX).map(({sequence:_q,text,...q})=>({...q,text:clip(text,CRITIC_CLOSED_QUESTION_LINE)}));
-    return {id:c.id,updated,shown,host:c.host,collapsed:false,closedQuestions};
+    return {id:c.id,updated,shown,host:c.host,collapsed:false,closedQuestions,invalidatedItems,invalidatedOmitted};
   });
   const ids=(short:boolean)=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat()).filter(r=>r.short===short).map(r=>r.id).sort((a,b)=>a-b);
   const build=()=>({
     remaining_min:remainingMin,
     challenges:sections.map(s=>s.collapsed
       ?{challenge:s.id,collapsed:true,active:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.length]))}
-      :{challenge:s.id,...(critic&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return critic?criticShort(r.e):coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,prediction,filter,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,supersedes,tested_premises,...e}=r.e;const counts=premiseCount(r.e);
+      :{challenge:s.id,
+        ...(critic&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),
+        ...(critic&&s.invalidatedItems.length?{invalidated_refutations:s.invalidatedItems.map(x=>x.item)}:{}),
+        ...(critic&&s.invalidatedOmitted>0?{invalidated_refutations_omitted:s.invalidatedOmitted}:{}),
+        slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return critic?criticShort(r.e):coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,prediction,filter,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,supersedes,tested_premises,...e}=r.e;const counts=premiseCount(r.e);
         // Coordinator: counts only (plus has_test boolean). Recovery Critic: scope, ref_kinds, hypothesis test, counts, the text of assumed premises, the
         // entry it superseded (supersedes_id, so a revised fact stays visible as a revision) and a short tested-premise summary with ref kinds.
         if(!critic)return {...e,...(test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(r.e),...counts};
@@ -303,6 +385,50 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
   });
   let result=build();
   const size=()=>JSON.stringify(result).length;
+  if(critic&&size()>cap) {
+    // Pressure order: shrink invalidated source lists (1 then 0), text (80 code points), remove scope, drop oldest items;
+    // only after that may relieve() compress or drop ordinary slot rows or collapse older challenges.
+    const addTruncated=(item:CriticInvalidatedRefutation,field:InvalidatedTruncatedField)=>{
+      const set=new Set<InvalidatedTruncatedField>(item.truncated_fields??[]);set.add(field);
+      item.truncated_fields=INVALIDATED_TRUNCATED_ORDER.filter(f=>set.has(f));
+    };
+    const openItems=()=>sections.filter(s=>!s.collapsed).flatMap(s=>s.invalidatedItems).sort((a,b)=>a.sort[0]-b.sort[0]||a.sort[1]-b.sort[1]||a.item.id-b.item.id);
+    for(const item of openItems()) {
+      if(size()<=cap)break;
+      if(item.item.invalidated_by.length>1) {
+        item.item.invalidated_by=item.item.invalidated_by.slice(0,1);
+        item.item.invalidated_by_omitted=item.item.invalidated_by_count-item.item.invalidated_by.length;
+        addTruncated(item.item,'invalidated_by');result=build();
+        if(size()<=cap)break;
+      }
+      if(item.item.invalidated_by.length>0) {
+        item.item.invalidated_by=[];
+        item.item.invalidated_by_omitted=item.item.invalidated_by_count;
+        addTruncated(item.item,'invalidated_by');result=build();
+      }
+    }
+    for(const item of openItems()) {
+      if(size()<=cap)break;
+      const next=clip(item.item.text,SHORT_TEXT_CHARS);
+      if(next!==item.item.text){item.item.text=next;addTruncated(item.item,'text');result=build();}
+    }
+    for(const item of openItems()) {
+      if(size()<=cap)break;
+      if(item.item.scope!==undefined){delete item.item.scope;addTruncated(item.item,'scope');result=build();}
+    }
+    while(size()>cap) {
+      let oldest:{s:typeof sections[number];item:InvalidatedSectionItem}|undefined;
+      for(const s of sections) {
+        if(s.collapsed||!s.invalidatedItems.length)continue;
+        const candidate=s.invalidatedItems[0]!;
+        if(!oldest||candidate.sort[0]<oldest.item.sort[0]||(candidate.sort[0]===oldest.item.sort[0]&&(candidate.sort[1]<oldest.item.sort[1]||(candidate.sort[1]===oldest.item.sort[1]&&candidate.item.id<oldest.item.item.id))))oldest={s,item:candidate};
+      }
+      if(!oldest)break;
+      oldest.s.invalidatedItems.shift();
+      oldest.s.invalidatedOmitted++;
+      result=build();
+    }
+  }
   // Over the cap: compress every open challenge oldest first, then collapse the least recently updated challenges
   // (never the most recent one), then drop short rows of what remains open; never by content.
   relieve(()=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat()),size,cap,
@@ -357,4 +483,147 @@ export function coordinatorDelta(view:Record<string,any>,current:WorkbookBase,ba
   const removedChallenges=Object.keys(base.parts).filter(k=>k.startsWith('challenge:')&&!(k in current.parts)).map(k=>k.slice('challenge:'.length));
   const top=Object.fromEntries(['remaining_min','coverage'].filter(k=>base.parts[k]!==current.parts[k]).map(k=>[k,view[k]]));
   return {mode:'entries',upserted,removed,...(headers.length?{challenges:headers}:{}),...(removedChallenges.length?{removed_challenges:removedChallenges}:{}),...top};
+}
+
+/** V19 B3c: host-authoritative dispatch reference block bounds and fixed guidance (honest authorship vs. truth boundary). */
+export const DISPATCH_FOCUS_IDS_MAX=12;
+export const DISPATCH_REFERENCES_MAX_BYTES=3_072;
+export const DISPATCH_REFERENCES_GUIDANCE='Host-authoritative workbook records cited by dispatch (records show stored authorship, status and evidence provenance, not verified truth); if dispatch prompt wording conflicts with these records, follow these records and verify with tools.';
+export type DispatchReferenceRole=WorkbookRole|'coordinator'|'recovery-critic'|'verifier';
+export type DispatchReferenceTruncatedField='text'|'scope'|'evidence_refs'|'invalidated_by';
+const DISPATCH_TRUNCATED_ORDER:readonly DispatchReferenceTruncatedField[]=['text','scope','evidence_refs','invalidated_by'];
+export interface DispatchReferenceEntry {
+  id:number;challenge:string;slot:WorkbookSlot;role:string;status?:string;active:boolean;superseded_by:number|null;active_id:number|null;invalidated_by?:number[];
+  text?:string;scope?:string;evidence_refs:string[];ref_kinds:EvidenceRefSourceKind[];provenance_tier:ProvenanceTier;truncated?:true;truncated_fields?:DispatchReferenceTruncatedField[];
+}
+export interface DispatchReferencesBlock {guidance:string;entries:DispatchReferenceEntry[];truncated?:true;omitted_ids?:number[]}
+export interface DispatchReferencesAuditSummary {requested_ids:number[];resolved_ids:number[];stale_ids:number[];omitted_ids?:number[];bytes:number}
+export interface DispatchReferencesInput {
+  role:DispatchReferenceRole;challenge:string;focusIds:readonly number[];
+  rows:ReadonlyArray<any>;refKinds?:ReadonlyMap<string,string>;clean:(text:string)=>string;
+}
+export interface DispatchReferencesResult {block:DispatchReferencesBlock;audit:DispatchReferencesAuditSummary}
+/**
+ * V19 B3c M2: complete seven-role visibility table. `verifier` sees no slot; `coordinator`/`recovery-critic` see all five slots'
+ * metadata (candidate body isolation is applied in buildDispatchReferences); `recon` never sees candidate; `engineer` sees only candidate.
+ */
+export function isWorkbookSlotVisibleToRole(role:DispatchReferenceRole,slot:WorkbookSlot):boolean {
+  if(role==='verifier')return false;
+  if(role==='coordinator'||role==='recovery-critic')return (WORKBOOK_SLOTS as readonly WorkbookSlot[]).includes(slot);
+  return VIEWS[role]?.slots.includes(slot)??false;
+}
+const parseDispatchNote=(raw:unknown):Record<string,unknown>|undefined=>{
+  if(typeof raw==='string'){try{const parsed=JSON.parse(raw);return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed as Record<string,unknown>:undefined;}catch{return undefined;}}
+  return raw&&typeof raw==='object'&&!Array.isArray(raw)?raw as Record<string,unknown>:undefined;
+};
+/**
+ * V19 B3c: pure host-authoritative projection of explicitly cited workbook entries, bounded to 3,072 UTF-8 bytes after both
+ * cleaning passes. Defensive filtering drops unknown or role-invisible ids from entries and omitted_ids alike; candidate text
+ * and scope are never emitted to coordinator/recovery-critic. Truncation is deterministic: tail-to-head field cuts first,
+ * then tail entries move to sorted omitted_ids; every mutation stops as soon as the serialized block fits.
+ */
+export function buildDispatchReferences(input:DispatchReferencesInput):DispatchReferencesResult|undefined {
+  const {role,challenge,rows,refKinds,clean}=input;
+  // Verifier gets no workbook capability at all (double defense with checkDeclaration).
+  if(role==='verifier')return undefined;
+  const requestedIds=[...new Set(input.focusIds.filter(v=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=1))].sort((a,b)=>a-b).slice(0,DISPATCH_FOCUS_IDS_MAX);
+  if(!requestedIds.length)return undefined;
+  type IndexedRow={id:number;sequence:number;role:string|null;note:Record<string,unknown>;slot:WorkbookSlot};
+  const indexed:IndexedRow[]=[];
+  for(const raw of rows) {
+    if(!raw||typeof raw!=='object'||(raw as {kind?:unknown}).kind!=='decision')continue;
+    const note=parseDispatchNote((raw as {note_json?:unknown}).note_json);
+    if(!note||typeof note.slot!=='string'||!(WORKBOOK_SLOTS as readonly string[]).includes(note.slot))continue;
+    const id=Number((raw as {id?:unknown}).id),sequence=Number((raw as {sequence?:unknown}).sequence);
+    if(!Number.isSafeInteger(id)||id<1||!Number.isFinite(sequence))continue;
+    const rawRole=(raw as {role?:unknown}).role;
+    indexed.push({id,sequence,role:rawRole==null?null:String(rawRole),note,slot:note.slot as WorkbookSlot});
+  }
+  indexed.sort((a,b)=>a.sequence-b.sequence||a.id-b.id);
+  const rowById=new Map<number,IndexedRow>();
+  for(const row of indexed)rowById.set(row.id,row);
+  const history=workbookRelationHistory(rows);
+  const isCurrentActive=(id:number):boolean=>{
+    const row=rowById.get(id);
+    if(!row)return false;
+    if(history.supersededBy.has(id))return false;
+    if((history.invalidatedBy.get(id)?.length??0)>0)return false;
+    const status=row.note.status;
+    // V19 B3c D2: closed entries (questions answered/dropped, candidate withdrawn) are active:false / active_id:null here.
+    // This deliberately diverges from activeEntries(), which keeps closed entries active for Engineer/stopReadiness checks.
+    return !(typeof status==='string'&&CLOSED_STATUS.has(status));
+  };
+  const activeIdFor=(id:number):number|null=>{
+    if(isCurrentActive(id))return id;
+    if(!history.supersededBy.has(id))return null;
+    const visited=new Set<number>([id]);
+    let current=id;
+    while(history.supersededBy.has(current)) {
+      const next=history.supersededBy.get(current);
+      if(next===undefined||visited.has(next))return null;
+      visited.add(next);current=next;
+    }
+    const terminal=rowById.get(current);
+    if(!terminal||!isCurrentActive(current)||!isWorkbookSlotVisibleToRole(role,terminal.slot))return null;
+    return current;
+  };
+  const hidesCandidateBody=(slot:WorkbookSlot)=>slot==='candidate'&&(role==='coordinator'||role==='recovery-critic');
+  const entries:DispatchReferenceEntry[]=[];
+  for(const id of requestedIds) {
+    const row=rowById.get(id);
+    if(!row||!isWorkbookSlotVisibleToRole(role,row.slot))continue;
+    const hideBody=hidesCandidateBody(row.slot);
+    const rawRefs=Array.isArray(row.note.evidence_refs)?row.note.evidence_refs.filter((r):r is string=>typeof r==='string'):[];
+    const status=typeof row.note.status==='string'?clean(row.note.status):undefined;
+    const scope=!hideBody&&typeof row.note.scope==='string'?clean(row.note.scope):undefined;
+    const invalidated=history.invalidatedBy.get(id);
+    entries.push({
+      id,challenge:clean(challenge),slot:row.slot,role:clean(row.role??'recon'),
+      ...(status!==undefined?{status}:{}),active:isCurrentActive(id),superseded_by:history.supersededBy.get(id)??null,active_id:activeIdFor(id),
+      ...(invalidated?.length?{invalidated_by:[...invalidated].sort((a,b)=>a-b)}:{}),
+      ...(hideBody?{}:{text:clean(typeof row.note.text==='string'?row.note.text:'')}),
+      ...(scope!==undefined&&scope!==''?{scope}:{}),
+      evidence_refs:rawRefs.map(clean),ref_kinds:summarizeEvidenceKinds(rawRefs,refKinds),provenance_tier:provenanceTier(rawRefs,refKinds),
+    });
+  }
+  if(!entries.length)return undefined;
+  const block:DispatchReferencesBlock={guidance:DISPATCH_REFERENCES_GUIDANCE,entries};
+  const blockBytes=()=>Buffer.byteLength(JSON.stringify(block),'utf8');
+  const result=():DispatchReferencesResult=>({
+    block,
+    audit:{
+      requested_ids:[...requestedIds],
+      resolved_ids:block.entries.map(e=>e.id).sort((a,b)=>a-b),
+      stale_ids:block.entries.filter(e=>!e.active).map(e=>e.id).sort((a,b)=>a-b),
+      ...(block.omitted_ids?.length?{omitted_ids:[...block.omitted_ids]}:{}),
+      bytes:blockBytes(),
+    },
+  });
+  const fits=()=>blockBytes()<=DISPATCH_REFERENCES_MAX_BYTES;
+  const markField=(entry:DispatchReferenceEntry,field:DispatchReferenceTruncatedField)=>{
+    entry.truncated=true;
+    const set=new Set<DispatchReferenceTruncatedField>(entry.truncated_fields??[]);set.add(field);
+    entry.truncated_fields=DISPATCH_TRUNCATED_ORDER.filter(f=>set.has(f));
+    block.truncated=true;
+  };
+  if(!fits()) {
+    // Stage 1: evidence_refs >2 -> first 2, then [] (ref_kinds and provenance_tier always stay).
+    for(let i=entries.length-1;i>=0;i--){const e=entries[i]!;if(e.evidence_refs.length>2){e.evidence_refs=e.evidence_refs.slice(0,2);markField(e,'evidence_refs');if(fits())return result();}}
+    for(let i=entries.length-1;i>=0;i--){const e=entries[i]!;if(e.evidence_refs.length>0){e.evidence_refs=[];markField(e,'evidence_refs');if(fits())return result();}}
+    // Stage 2: invalidated_by >4 -> first 4, then first 1, then omitted key (truncated_fields stays; active stays false).
+    for(let i=entries.length-1;i>=0;i--){const e=entries[i]!;if((e.invalidated_by?.length??0)>4){e.invalidated_by=e.invalidated_by!.slice(0,4);markField(e,'invalidated_by');if(fits())return result();}}
+    for(let i=entries.length-1;i>=0;i--){const e=entries[i]!;if((e.invalidated_by?.length??0)>1){e.invalidated_by=e.invalidated_by!.slice(0,1);markField(e,'invalidated_by');if(fits())return result();}}
+    for(let i=entries.length-1;i>=0;i--){const e=entries[i]!;if((e.invalidated_by?.length??0)>0){delete e.invalidated_by;markField(e,'invalidated_by');if(fits())return result();}}
+    // Stage 3: remove scope.
+    for(let i=entries.length-1;i>=0;i--){const e=entries[i]!;if(e.scope!==undefined){delete e.scope;markField(e,'scope');if(fits())return result();}}
+    // Stage 4: flatten line separators then clip text to 80 code points.
+    for(let i=entries.length-1;i>=0;i--){const e=entries[i]!;if(typeof e.text==='string'&&Array.from(e.text).length>SHORT_TEXT_CHARS){e.text=clip(e.text.replace(/[\r\n\u2028\u2029]/g,''),SHORT_TEXT_CHARS);markField(e,'text');if(fits())return result();}}
+    // Stage 5: tail-to-head entry omission into sorted omitted_ids; omitted_ids itself counts toward the 3,072 B cap.
+    const omitted:number[]=[];
+    while(entries.length>0&&!fits()){
+      const removed=entries.pop()!;omitted.push(removed.id);omitted.sort((a,b)=>a-b);
+      block.truncated=true;block.omitted_ids=[...omitted];
+    }
+  }
+  return result();
 }

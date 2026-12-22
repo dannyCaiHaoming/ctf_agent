@@ -1019,3 +1019,96 @@ describe('V15 Group 13: L2-uncovered v2.5.1 runtime regressions', () => {
     expect(classifyRootResult(monotonic).completeness).toBe('complete');
   });
 });
+
+// -----------------------------------------------------------------------------------------------------------------
+// V19-A3: bridge-computed execution segment and trigger kind
+// -----------------------------------------------------------------------------------------------------------------
+
+describe('V19-A3 bridge execution segments and trigger kinds', () => {
+  const idle = (id: string, outcome: string, created: number, extra: Record<string, unknown> = {}) => ({ id, type: 'idle', outcome, time: { created }, ...extra });
+  const facts = (messages: ReturnType<typeof normalizeV2Messages>) => messages.map(m => [m.info.id, m.info.executionSegment, m.info.triggerKind, m.info.role === 'assistant' ? m.info.parentID : '-']);
+
+  it('T01 numbers segments from 0, tags user/synthetic triggers only, and keeps parents and message count', () => {
+    const raw = [user('u1', 'go', 1), synthetic('s1', 'notice', 2), assistant('a1', { time: { created: 3, completed: 4 } }),
+      idle('i1', 'succeeded', 5), user('u2', 'again', 6), assistant('a2', { time: { created: 7, completed: 8 } })];
+    const out = normalizeV2Messages('s', raw);
+    expect(out).toHaveLength(5);
+    expect(facts(out)).toEqual([['u1', 0, 'user', '-'], ['s1', 0, 'synthetic', '-'], ['a1', 0, undefined, 's1'], ['u2', 1, 'user', '-'], ['a2', 1, undefined, 'u2']]);
+    for (const m of out.filter(m => m.info.role === 'assistant')) expect(m.info).not.toHaveProperty('triggerKind');
+    expect(out[1]!.parts).toEqual([{ type: 'text', synthetic: true, text: 'notice' }]);
+  });
+
+  it('T02 failed/interrupted idle fills or synthesizes in the segment it closes; R2-02 facts are unchanged', () => {
+    const out = normalizeV2Messages('s', [
+      user('u1', 'go', 1), { id: 'a1', type: 'assistant', error: { type: 'provider', status: 503 }, time: { created: 10 }, content: [] }, idle('i1', 'failed', 20),
+      user('u2', 'go', 30), idle('i2', 'interrupted', 40),
+      synthetic('s3', 'n', 50), idle('i3', 'failed', 60, { error: { type: 'provider', status: 502, message: 'bad' } }),
+      user('u4', 'go', 70)
+    ]);
+    expect(facts(out)).toEqual([['u1', 0, 'user', '-'], ['a1', 0, undefined, 'u1'], ['u2', 1, 'user', '-'], ['i2', 1, undefined, 'u2'],
+      ['s3', 2, 'synthetic', '-'], ['i3', 2, undefined, 's3'], ['u4', 3, 'user', '-']]);
+    expect(out[1]!.info).toMatchObject({ time: { created: 10, completed: 20 }, completedFromIdle: true });
+    expect(out[3]!.info).toMatchObject({ sourceKind: 'idle', finish: 'error', error: { name: 'MessageAbortedError' }, time: { created: 40, completed: 40 } });
+    expect(out[5]!.info).toMatchObject({ sourceKind: 'idle', error: { name: 'APIError', data: { statusCode: 502 } } });
+    expect(out[5]!.info).not.toHaveProperty('triggerKind');
+  });
+
+  it('T03 consecutive idles never reuse a segment number and session.messages normalizes all pages once', async () => {
+    const pages = [
+      [user('u1', 'go', 1), assistant('a1', { time: { created: 2, completed: 3 } }), idle('i1', 'succeeded', 4), idle('i2', 'succeeded', 5), synthetic('s1', 'n', 6)],
+      [assistant('a2', { time: { created: 7, completed: 8 } }), idle('i3', 'succeeded', 9)],
+      [user('u3', 'go', 10)]
+    ];
+    const fake = rawClient();
+    let page = 0;
+    fake.raw.message.list = vi.fn(async () => {
+      const data = pages[page]!; page++;
+      return { data, cursor: page < pages.length ? { next: `p${page}` } : {} };
+    }) as never;
+    const listed = await wrapV2Client(fake.raw, '/dir').session.messages({ sessionID: 's' });
+    const expected = [['u1', 0, 'user', '-'], ['a1', 0, undefined, 'u1'], ['s1', 2, 'synthetic', '-'], ['a2', 2, undefined, 's1'], ['u3', 3, 'user', '-']];
+    expect(facts(listed.data)).toEqual(expected);
+    expect(listed.data).toEqual(normalizeV2Messages('s', pages.flat()));
+    // A per-page normalization would restart at 0 and lose the pending trigger across the page boundary.
+    expect(normalizeV2Messages('s', pages[1]!)[0]!.info).toMatchObject({ executionSegment: 0, parentID: undefined });
+  });
+
+  it('T04 without the two new fields the projection equals the pre-V19 sample exactly', () => {
+    const raw = [
+      user('u1', 'hello', 1), synthetic('s1', 'notice', 2),
+      assistant('a1', { time: { created: 3, completed: 4 }, tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+        content: [{ type: 'text', text: 'hi' }, { type: 'tool', id: 't1', name: 'read', executed: false, state: { status: 'completed', input: { p: 1 }, content: [{ type: 'text', text: 'out' }] } }] }),
+      idle('i1', 'succeeded', 5), user('u2', 'again', 6),
+      { id: 'a2', type: 'assistant', agent: 'coordinator', error: { type: 'provider', status: 503, message: 'x' }, time: { created: 7 }, content: [] },
+      idle('i2', 'failed', 9), synthetic('s3', 'late', 10), idle('i3', 'interrupted', 11)
+    ];
+    const legacy = normalizeV2Messages('s', raw).map(m => {
+      const { executionSegment: _segment, triggerKind: _kind, ...info } = m.info;
+      return { info, parts: m.parts };
+    });
+    expect(legacy).toStrictEqual([
+      { info: { id: 'u1', sessionID: 's', role: 'user', time: { created: 1 } }, parts: [{ type: 'text', text: 'hello' }] },
+      { info: { id: 's1', sessionID: 's', role: 'user', time: { created: 2 } }, parts: [{ type: 'text', synthetic: true, text: 'notice' }] },
+      { info: { id: 'a1', sessionID: 's', role: 'assistant', parentID: 's1', agent: 'coordinator', finish: 'stop', error: undefined,
+        tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 3, completed: 4 } },
+      parts: [{ type: 'text', text: 'hi' }, { type: 'tool', id: 't1', callID: 't1', sessionID: 's', messageID: 'a1', tool: 'read', metadata: { providerExecuted: false },
+        state: { status: 'completed', input: { p: 1 }, metadata: {}, output: 'out' } }] },
+      { info: { id: 'u2', sessionID: 's', role: 'user', time: { created: 6 } }, parts: [{ type: 'text', text: 'again' }] },
+      { info: { id: 'a2', sessionID: 's', role: 'assistant', parentID: 'u2', agent: 'coordinator', finish: undefined,
+        error: { name: 'APIError', data: { message: 'x', statusCode: 503, type: 'provider' } }, time: { created: 7, completed: 9 }, completedFromIdle: true }, parts: [] },
+      { info: { id: 's3', sessionID: 's', role: 'user', time: { created: 10 } }, parts: [{ type: 'text', synthetic: true, text: 'late' }] },
+      { info: { id: 'i3', sessionID: 's', role: 'assistant', parentID: 's3', finish: 'error', sourceKind: 'idle',
+        error: { name: 'MessageAbortedError', data: { message: 'interrupted', type: 'aborted' } }, time: { created: 11, completed: 11 } }, parts: [] }
+    ]);
+  });
+
+  it('never copies executionSegment or triggerKind from a raw message', () => {
+    const out = normalizeV2Messages('s', [
+      { ...user('u1', 'go', 1), executionSegment: 7, triggerKind: 'synthetic' },
+      { ...synthetic('s1', 'n', 2), executionSegment: -1, triggerKind: 'user' },
+      assistant('a1', { time: { created: 3, completed: 4 }, executionSegment: 9, triggerKind: 'user' })
+    ]);
+    expect(facts(out)).toEqual([['u1', 0, 'user', '-'], ['s1', 0, 'synthetic', '-'], ['a1', 0, undefined, 's1']]);
+    expect(out[2]!.info).not.toHaveProperty('triggerKind');
+  });
+});

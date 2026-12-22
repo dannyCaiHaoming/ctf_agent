@@ -189,14 +189,14 @@ describe('V14-2A plugin interface: async job and settled-output arguments', () =
 const PUBLIC: Record<string, { required: readonly string[]; optional: readonly string[] }> = {
   'challenge.list': { required: [], optional: [] },
   'challenge.read': { required: ['id', 'path'], optional: ['cursor'] },
-  'challenge.assign': { required: ['role', 'challenge'], optional: ['version'] },
+  'challenge.assign': { required: ['role', 'challenge'], optional: ['version', 'focus_ids'] },
   'challenge.unassign': { required: ['role'], optional: [] },
   'task.stop': { required: ['task_id'], optional: [] },
   'verification.read': { required: ['challenge', 'version', 'result'], optional: ['cursor'] },
   'completion.request': { required: ['challenge', 'version'], optional: ['result'] },
   'progress.read': { required: [], optional: ['limit'] },
   'progress.note': { required: ['stage', 'route', 'summary'], optional: ['blocker', 'repeatedRoute', 'nextAction', 'capabilityGap', 'challenge', 'reviewed_ids', 'required_checks', 'skip_review_reason', 'stop_reason_code', 'unverified_risks', 'review_mode'] },
-  'recon.note': { required: [], optional: ['kind', 'related_ids', 'evidence_refs', 'observation', 'assessment', 'next_action', 'next_reason', 'slot', 'text', 'status', 'scope', 'test', 'prediction', 'filter', 'supersedes', 'premises', 'challenge'] },
+  'recon.note': { required: [], optional: ['kind', 'related_ids', 'evidence_refs', 'observation', 'assessment', 'next_action', 'next_reason', 'slot', 'text', 'status', 'scope', 'test', 'prediction', 'filter', 'supersedes', 'premises', 'invalidates', 'challenge'] },
   'recon.read': { required: [], optional: ['kind', 'after_id', 'ids', 'step_id', 'cursor', 'start_sequence', 'end_sequence', 'limit'] },
   'experience.search': { required: ['query'], optional: ['tags', 'kind', 'limit'] },
   'experience.read': { required: ['kind', 'id'], optional: ['version', 'cursor'] },
@@ -380,6 +380,73 @@ describe('V14-1C tool contract matrix: what the host accepts', { timeout: 30_000
 // V16-2 (spec 2026-12-18 §4.1): UTF-8 byte ceilings of the shared rules and role files, frontmatter and newlines included. The single
 // owner of these ceilings since V17-P1 (the V11, V12 and V14.1 copies of the coordinator, domain-solver and recovery-critic ceilings
 // were the same values on the same files). verifier.md and static-analyst.md are unchanged by V16-2; their ceilings pin the current files.
+describe('V19 B2b: recon.note invalidates schema and description budget (T16)', () => {
+  it('accepts 1-4 positive safe integer ids and refuses empty, overlong, unsafe, fractional and string values', () => {
+    const ok = (invalidates: unknown) => acceptsArgs('recon.note', { slot: 'facts', text: 'synthetic fact', invalidates });
+    expect([ok([1]), ok([1, 2, 3, 4]), ok([Number.MAX_SAFE_INTEGER])]).toEqual([true, true, true]);
+    for (const bad of [[], [1, 2, 3, 4, 5], [0], [-1], [1.5], [Number.MAX_SAFE_INTEGER + 1], ['1'], [null], 1, null])
+      expect(ok(bad), JSON.stringify(bad)).toBe(false);
+  });
+
+  it('keeps the exact 935 B description and the 11,264 B / 6,800 B budgets with the invalidates phrase', () => {
+    const text = description('recon.note');
+    expect(Buffer.byteLength(text, 'utf8')).toBe(935);
+    expect(text.startsWith('Workbook slot facts|hypotheses|refuted|questions|candidate;')).toBe(true);
+    expect(text).toContain('invalidates (1-4 refuted ids): facts/supported hypotheses + http/job evidence_refs');
+    expect(text.endsWith('evidence_refs: artifact refs, http/job resource refs, or episode:id@version / lesson:id@version. No secrets.')).toBe(true);
+    for (const phrase of ['at most 300 characters', 'at most 200 characters', 'supersedes', 'premises', 'No secrets']) expect(text).toContain(phrase);
+    expect(text).not.toContain('Recon only:');
+    expect(sumBytes(DESCRIBED_TOOLS)).toBe(11_151);
+    expect(sumBytes(DESCRIBED_TOOLS)).toBeLessThanOrEqual(DESCRIPTION_BUDGET.describedTotalMaxBytes);
+    expect(sumBytes(domainSolverAllowed())).toBe(6_785);
+    expect(sumBytes(domainSolverAllowed())).toBeLessThanOrEqual(DESCRIPTION_BUDGET.domainSolverMaxBytes);
+    expect(bytes('challenge.assign')).toBe(DESCRIPTION_BUDGET.challengeAssignBytes);
+    expect(bytes('job.run')).toBe(DESCRIPTION_BUDGET.jobRunBytes);
+    expect(bytes('artifact.read')).toBe(DESCRIPTION_BUDGET.artifactReadBytes);
+    expect(bytes('http.request')).toBe(492);
+    expect(bytes('http.batch')).toBeLessThanOrEqual(DESCRIPTION_BUDGET.httpBatchMaxBytes);
+  });
+});
+
+describe('V19 B3c B1: challenge.assign focus_ids schema and 608 B description budget', () => {
+  const withFocus = (focus_ids: unknown, explicitUndefined = false) => ({
+    role: 'domain-solver', challenge: 'X',
+    ...(explicitUndefined ? { focus_ids: undefined } : focus_ids === undefined ? {} : { focus_ids })
+  });
+
+  it('accepts omitted and valid focus_ids, and refuses malformed, empty, overlong or explicit-undefined values', () => {
+    for (const value of [undefined, [1], [3, 1, 2], Array.from({ length: 12 }, (_, i) => i + 1), [Number.MAX_SAFE_INTEGER], [5, 2, 5]])
+      expect(acceptsArgs('challenge.assign', withFocus(value)), JSON.stringify(value)).toBe(true);
+    for (const [value, explicitUndefined] of [
+      [undefined, true], [[], false], [Array.from({ length: 13 }, (_, i) => i + 1), false],
+      [[1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], false], [[0], false], [[-1], false], [[1.5], false],
+      [[Number.MAX_SAFE_INTEGER + 1], false], [['1'], false], [[null], false], [[true], false], [null, false], [1, false], [{}, false]
+    ] as Array<[unknown, boolean]>) expect(acceptsArgs('challenge.assign', withFocus(value, explicitUndefined)), JSON.stringify(value)).toBe(false);
+    expect(schemaKeys('challenge.assign')).toEqual(['challenge', 'focus_ids', 'role', 'version']);
+    expect(requiredKeys('challenge.assign')).toEqual(['challenge', 'role']);
+  });
+
+  it('pins the exact 608 B description, required phrases and 11,151/11,264 B and 6,785/6,800 B budgets', () => {
+    const text = description('challenge.assign');
+    expect(Buffer.byteLength(text, 'utf8')).toBe(608);
+    expect(Buffer.byteLength(text, 'utf8')).toBe(DESCRIPTION_BUDGET.challengeAssignBytes);
+    for (const phrase of [
+      'again each resume', 'verifier needs version', 'optional focus_ids 1-12 workbook ids, not verifier, for host view',
+      'publishes its own candidate package', 'opt-in static-analyst is read-only and may run in parallel',
+      'Declare engineer only when the challenge workbook already has a proposed candidate and engineer enabled',
+      'goes to domain-solver (recon is disabled by the default product config', 'disabled roles are refused',
+      'At most one pending or running domain-solver per challenge', 'A prompt is not authorization'
+    ]) expect(text).toContain(phrase);
+    expect(text).not.toContain('Recon only:');
+    expect([...STRICT_TOOLS].sort()).toEqual([...STRICT_TOOLS_EXPECTED].sort());
+    expect(sumBytes(DESCRIBED_TOOLS)).toBe(11_151);
+    expect(sumBytes(DESCRIBED_TOOLS)).toBeLessThanOrEqual(DESCRIPTION_BUDGET.describedTotalMaxBytes);
+    expect(sumBytes(domainSolverAllowed())).toBe(6_785);
+    expect(sumBytes(domainSolverAllowed())).toBeLessThanOrEqual(DESCRIPTION_BUDGET.domainSolverMaxBytes);
+    expect(bytes('http.batch')).toBeLessThanOrEqual(DESCRIPTION_BUDGET.httpBatchMaxBytes);
+  });
+});
+
 describe('V14-1C role files', () => {
   const fileBytes = (path: string) => Buffer.byteLength(readFileSync(join(REPO, path), 'utf8'), 'utf8');
   const sum = (paths: readonly string[]) => paths.reduce((total, path) => total + fileBytes(path), 0);

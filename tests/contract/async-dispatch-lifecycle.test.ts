@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import type { ChildMessage } from '../../apps/launcher/src/child-result.js';
 import { createControlHarness } from './helpers/control-service-harness.js';
 
 // Async dispatch lifecycle and result facts (V17-P5b): synthetic data, loopback-only local jobs and scripted SDK stand-ins.
@@ -292,6 +293,100 @@ it('C resumed multi chain cannot complete the previous frozen user or overwrite 
  f.set([...old,...next]);await f.c.handle('root','chat.message',completion(f.c,1,'resumed'));
  expect(f.c.executionSnapshot()[0]).toEqual(first);
  expect(f.c.executionSnapshot()[1]).toMatchObject({resultFacts:{userMessageID:'source-2',assistantMessageID:'next-terminal',completeness:'complete'}});
+});
+});
+
+// V19-A3: bridge-shaped segment facts (executionSegment/triggerKind) on a child whose final answer follows a synthetic trigger.
+// Payload markers must never reach task.result / sync.result audits; only counts and IDs are host facts.
+const PAYLOAD={report:'final report body',reasoning:'REASONING-PAYLOAD',output:'TOOL-OUTPUT-PAYLOAD',error:'TOOL-ERROR-PAYLOAD',notice:'NOTICE-PAYLOAD',prompt:'PROMPT-PAYLOAD'};
+type SegmentPart = { type: string; text?: string; synthetic?: boolean; id?: string; tool?: string; callID?: string; metadata?: Record<string, unknown>;
+  state?: { status: string; metadata?: Record<string, unknown>; error?: unknown; output?: unknown } };
+type SegmentMessage = { info: ChildMessage['info']; parts?: SegmentPart[] };
+type CompletionReply = { completionDisplays: Array<{ completeness: string; reason: string; finish: string | null; textChars: number | null; source: string; decisionFacts: Record<string, unknown> }> };
+type SyncReply = { syncDisplay: { callID: string; completeness: string; reason: string; finish: string | null; textChars: number | null; decisionFacts: Record<string, unknown> } };
+const lateTrigger: SegmentMessage = {info:{id:'late-s',sessionID:'a',role:'user',time:{created:18},executionSegment:0,triggerKind:'synthetic'},parts:[{type:'text',synthetic:true,text:PAYLOAD.notice}]};
+function segmentChain(userID:string,extra:SegmentMessage[]=[]):SegmentMessage[]{return [
+ {info:{id:userID,sessionID:'a',role:'user',time:{created:10},executionSegment:0,triggerKind:'user'},parts:[{type:'text',text:PAYLOAD.prompt}]},
+ {info:{id:'len-1',sessionID:'a',role:'assistant',parentID:userID,finish:'length',time:{created:11,completed:12},executionSegment:0},parts:[{type:'reasoning',text:PAYLOAD.reasoning}]},
+ {info:{id:'tool-1',sessionID:'a',role:'assistant',parentID:userID,finish:'tool-calls',time:{created:13,completed:14},executionSegment:0},parts:[
+  {type:'tool',id:'t1',tool:'read',callID:'t1',metadata:{providerExecuted:false},state:{status:'error',metadata:{},error:PAYLOAD.error}},
+  {type:'tool',id:'t2',tool:'read',callID:'t2',metadata:{providerExecuted:false},state:{status:'completed',metadata:{},output:PAYLOAD.output}}]},
+ {info:{id:'notice-s',sessionID:'a',role:'user',time:{created:15},executionSegment:0,triggerKind:'synthetic'},parts:[{type:'text',synthetic:true,text:PAYLOAD.notice}]},
+ {info:{id:'final',sessionID:'a',role:'assistant',parentID:'notice-s',finish:'stop',time:{created:16,completed:17},executionSegment:0},parts:[{type:'text',text:PAYLOAD.report}]},
+ ...extra];}
+const expectNoPayload=(records:unknown[])=>{const text=JSON.stringify(records);for(const marker of Object.values(PAYLOAD))expect(text).not.toContain(marker);};
+
+describe('V19-A3 cross-parent child results through background and sync delivery', () => {
+it('T20 background legal: one classification, facts/display/decisionFacts separate from the delivered notice, replay never reclassifies',async()=>{
+ const f=await resultFixture();f.set(segmentChain('source-1'));
+ const notice=completion(f.c);const textChars=PAYLOAD.report.length;
+ const reply=await f.c.handle('root','chat.message',notice) as CompletionReply;
+ expect(reply).toMatchObject({completionDisplays:[{completeness:'complete',reason:'stop',finish:'stop',textChars,source:'associated',decisionFacts:{childLengthTruncations:1}}]});
+ const display = reply.completionDisplays[0];
+ if (!display) throw new Error('missing completion display');
+ expect(display.decisionFacts).not.toHaveProperty('emptyChildResult');
+ expect(f.c.executionSnapshot()[0]).toMatchObject({state:'completed',delivery:'queued',result:notice.parts[0]!.text,
+  resultFacts:{userMessageID:'source-1',assistantMessageID:'final',finish:'stop',completeness:'complete',reason:'stop',textChars,lengthSteps:1}});
+ const results=f.c.audit.filter(a=>a.op==='task.result');
+ expect(results).toHaveLength(1);
+ expect(results[0]!.detail).toMatchObject({source:{userMessageID:'source-1'},resultFacts:{assistantMessageID:'final',completeness:'complete',lengthSteps:1,textChars}});
+ expect(results[0]!.detail).not.toHaveProperty('facts');
+ expectNoPayload(results);
+ expect(await f.c.handle('root','chat.message',notice)).toEqual(reply);
+ expect(f.reads()).toBe(1);expect(f.c.audit.filter(a=>a.op==='task.result')).toHaveLength(1);
+});
+it('T20 background ambiguous: a large native notice is still delivered while the SDK result stays unknown',async()=>{
+ const f=await resultFixture();f.set(segmentChain('source-1',[lateTrigger]));
+ const notice=completion(f.c);notice.parts[0]!.text=notice.parts[0]!.text.replace('envelope','N'.repeat(60000));
+ const reply=await f.c.handle('root','chat.message',notice) as CompletionReply;
+ expect(reply).toMatchObject({completionDisplays:[{completeness:'unknown',reason:'multiple_assistants',finish:null,textChars:null}]});
+ const display = reply.completionDisplays[0];
+ if (!display) throw new Error('missing completion display');
+ expect(display.decisionFacts).not.toHaveProperty('emptyChildResult');
+ expect(display.decisionFacts).not.toHaveProperty('childLengthTruncations');
+ expect(f.c.executionSnapshot()[0]).toMatchObject({state:'completed',delivery:'queued',result:notice.parts[0]!.text,
+  resultFacts:{assistantMessageID:null,finish:null,completeness:'unknown',reason:'multiple_assistants',textChars:0}});
+ const results=f.c.audit.filter(a=>a.op==='task.result');
+ expect(results).toHaveLength(1);expectNoPayload(results);expect(JSON.stringify(results)).not.toContain('N'.repeat(100));
+});
+it('T20 background stop during the SDK wait still suppresses a legal cross-parent result',async()=>{
+ const f=await resultFixture();let release!:(value:{data:SegmentMessage[]})=>void;let entered!:()=>void;const started=new Promise<void>(r=>entered=r);
+ f.setRead(()=>{entered();return new Promise<{data:SegmentMessage[]}>(r=>release=r);});
+ const pending=expect(f.c.handle('root','chat.message',completion(f.c))).rejects.toThrow('run stopped');
+ await started;await f.c.stopAll('budget');release({data:segmentChain('source-1')});await pending;
+ expect(f.c.executionSnapshot()[0]).toMatchObject({delivery:'suppressed',resultFacts:{completeness:'unknown',reason:'stopped'}});
+});
+it('T20 sync legal: sync.result facts, display and execution state; replay neither rereads nor records again',async()=>{
+ const f=await syncFixture();f.set(segmentChain('sync-user'));const n=f.reads();const textChars=PAYLOAD.report.length;
+ const out=await f.after() as SyncReply;
+ expect(out).toMatchObject({syncDisplay:{callID:'sync-1',completeness:'complete',reason:'stop',finish:'stop',textChars,decisionFacts:{childLengthTruncations:1}}});
+ expect(out.syncDisplay.decisionFacts).not.toHaveProperty('emptyChildResult');
+ expect(f.reads()).toBe(n+1);
+ const results=f.c.audit.filter(a=>a.op==='sync.result');
+ expect(results).toHaveLength(1);
+ expect(results[0]!.detail).toMatchObject({callID:'sync-1',source:{userMessageID:'sync-user'},facts:{assistantMessageID:'final',completeness:'complete',lengthSteps:1,textChars}});
+ expect(results[0]!.detail).not.toHaveProperty('resultFacts');
+ expectNoPayload(results);
+ expect(f.c.executionSnapshot()[1]).toMatchObject({mode:'sync',state:'completed',resultFacts:{assistantMessageID:'final',lengthSteps:1}});
+ expect(f.c.executionSnapshot()[0]?.delivery).toBe('queued');
+ expect(await f.after()).toEqual({ok:true});expect(f.reads()).toBe(n+1);expect(f.c.audit.filter(a=>a.op==='sync.result')).toHaveLength(1);
+});
+it('T20 sync ambiguous: the execution completes while the report stays unknown with no text facts',async()=>{
+ const f=await syncFixture();f.set(segmentChain('sync-user',[lateTrigger]));
+ const out=await f.after() as SyncReply;
+ expect(out).toMatchObject({syncDisplay:{completeness:'unknown',reason:'multiple_assistants',finish:null,textChars:null}});
+ expect(out.syncDisplay.decisionFacts).not.toHaveProperty('emptyChildResult');
+ expect(out.syncDisplay.decisionFacts).not.toHaveProperty('childLengthTruncations');
+ const results=f.c.audit.filter(a=>a.op==='sync.result');
+ expect(results).toHaveLength(1);expect(results[0]!.detail).toMatchObject({facts:{assistantMessageID:null,completeness:'unknown',reason:'multiple_assistants'}});
+ expectNoPayload(results);
+ expect(f.c.executionSnapshot()[1]).toMatchObject({mode:'sync',state:'completed',resultFacts:{completeness:'unknown'}});
+});
+it('T20 sync source change during the SDK wait wins over a legal cross-parent result',async()=>{
+ const f=await syncFixture();let entered!:()=>void,release!:(value:{data:SegmentMessage[]})=>void;const started=new Promise<void>(r=>entered=r);
+ f.setRead(()=>{entered();return new Promise<{data:SegmentMessage[]}>(r=>release=r)});const pending=f.after();await started;
+ await f.c.handle('a','chat.message',{agent:'recon',messageID:'changed'});release({data:segmentChain('sync-user')});
+ expect(await pending).toMatchObject({syncDisplay:{completeness:'unknown',reason:'source_conflict',textChars:null}});
 });
 });
 

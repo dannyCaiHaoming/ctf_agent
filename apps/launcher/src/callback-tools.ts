@@ -75,6 +75,47 @@ export interface CallbackAvailability {
   httpStatic?: boolean;
 }
 
+export type CallbackTcpMode = 'receive_only' | 'static_prefilled_sequence';
+export type CallbackTcpFramingMode = 'chunk' | 'delimiter' | 'byte_count';
+export type CallbackHttpMode =
+  | 'default_empty_200'
+  | 'static_single_response'
+  | 'static_exact_routes'
+  | 'remote_passive';
+
+/**
+ * V19 Batch 4b (A4): protocol-separated callback capability snapshot for an available backend.
+ * Semantics: the set of modes ControlService will admit for channel creation (not the bare CallbackManager.create
+ * surface, which does not check respondEnabled/httpStaticEnabled itself), never a single pre-chosen channel mode
+ * and never dynamic protocol interaction. Remote-http-oast TCP is admitted and forwarded by the host; whether the
+ * remote endpoint supports it is decided remotely and remote failures only surface as `callback backend` (local-only
+ * static options are refused before leaving the host).
+ */
+export interface CallbackProtocolCapabilities {
+  backend: 'local-listener' | 'remote-http-oast';
+  tcp: {
+    availableModes: readonly CallbackTcpMode[];
+    dynamicProtocol: false;
+    /** Listed only when `static_prefilled_sequence` is available (local-listener with respondEnabled()). */
+    framingModes?: readonly CallbackTcpFramingMode[];
+    /**
+     * `local_socket_write_only` on local-listener: `responsesQueued` counts segments handed to local `socket.write()`,
+     * never proof the peer received or parsed them. `not_applicable` on remote-http-oast.
+     */
+    responsesQueuedSemantics: 'local_socket_write_only' | 'not_applicable';
+  };
+  http: {
+    availableModes: readonly CallbackHttpMode[];
+    dynamicHandler: false;
+    /** MAX_STATIC_HTTP_SERVES_PER_CHANNEL (50) when httpStaticEnabled(), else 0. */
+    maxStaticServesPerChannel: number;
+    /** MAX_STATIC_HTTP_ROUTES (8) when httpStaticEnabled(), else 0. */
+    maxStaticRoutes: number;
+    /** Local-listener only: closed channels, unmatched `http_routes` subpaths, or serves beyond cap return empty 404. */
+    overflowOrMissStatus?: 404;
+  };
+}
+
 /** Fixed warning code: a local-docker run advertises a loopback callback host that challenge containers cannot reach. */
 export const CALLBACK_ADVERTISE_LOOPBACK_WARNING = 'callback_advertise_loopback';
 
@@ -939,6 +980,8 @@ export interface CallbackSnapshot {
   httpStatic: boolean;
   /** Static TCP responses enabled for this run (profile opt-in, local listener). */
   allowRespond: boolean;
+  /** V19 Batch 4b (A4): protocol capability snapshot; present only when `capabilitySnapshot()` is non-null. */
+  capabilities?: CallbackProtocolCapabilities;
   cleanupUnknown: boolean;
   channels: Array<{
     channel: string;
@@ -1167,6 +1210,54 @@ export class CallbackManager {
         : {}),
       allowRespond: this.respondEnabled(),
       httpStatic: this.httpStaticEnabled()
+    };
+  }
+
+  /**
+   * V19 Batch 4b (A4): the set of protocol modes ControlService will admit for channel creation, or null when the
+   * callback policy is not available, no backend is configured, or the backend is not one of the known backends
+   * (fail-closed). Fresh objects and arrays on every call.
+   */
+  capabilitySnapshot(): CallbackProtocolCapabilities | null {
+    const avail = this.availability();
+    if (avail.status !== 'available' || (avail.backend !== 'local-listener' && avail.backend !== 'remote-http-oast')) {
+      return null;
+    }
+    if (avail.backend === 'remote-http-oast') {
+      return {
+        backend: 'remote-http-oast',
+        tcp: {
+          availableModes: ['receive_only'],
+          dynamicProtocol: false,
+          responsesQueuedSemantics: 'not_applicable'
+        },
+        http: {
+          availableModes: ['remote_passive'],
+          dynamicHandler: false,
+          maxStaticServesPerChannel: 0,
+          maxStaticRoutes: 0
+        }
+      };
+    }
+    const respond = this.respondEnabled();
+    const httpStatic = this.httpStaticEnabled();
+    return {
+      backend: 'local-listener',
+      tcp: {
+        availableModes: respond ? ['receive_only', 'static_prefilled_sequence'] : ['receive_only'],
+        dynamicProtocol: false,
+        ...(respond ? { framingModes: ['chunk', 'delimiter', 'byte_count'] as const } : {}),
+        responsesQueuedSemantics: 'local_socket_write_only'
+      },
+      http: {
+        availableModes: httpStatic
+          ? ['default_empty_200', 'static_single_response', 'static_exact_routes']
+          : ['default_empty_200'],
+        dynamicHandler: false,
+        maxStaticServesPerChannel: httpStatic ? MAX_STATIC_HTTP_SERVES_PER_CHANNEL : 0,
+        maxStaticRoutes: httpStatic ? MAX_STATIC_HTTP_ROUTES : 0,
+        overflowOrMissStatus: 404
+      }
     };
   }
 
@@ -1535,6 +1626,7 @@ export class CallbackManager {
 
   snapshot(): CallbackSnapshot {
     const avail = this.availability();
+    const capabilities = this.capabilitySnapshot();
     const bindHost = this.config.policy === 'allowed' && this.config.backend === 'local-listener' ? (this.config.bindHost ?? '127.0.0.1') : null;
     return {
       policy: this.config.policy,
@@ -1548,6 +1640,7 @@ export class CallbackManager {
       limits: this.limits(),
       httpStatic: this.httpStaticEnabled(),
       allowRespond: this.respondEnabled(),
+      ...(capabilities ? { capabilities } : {}),
       cleanupUnknown: this.cleanupUnknown,
       channels: [...this.channels.values()].map(c => ({
         channel: c.channelId,

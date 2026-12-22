@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hardeningBudgetError } from '../../apps/cli/src/composition/releaseProfile.js';
 import { classifyChildResult, type ChildMessage, type ChildSource } from '../../apps/launcher/src/child-result.js';
-import { ControlService, familyFingerprint, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { normalizeV2Messages } from '../../packages/opencode-bridge/src/v2-client.js';
+import { ControlService, familyFingerprint, type AuditRecord, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { MODEL_OUTPUT_LIMIT_LOW, outputLimitWarnings, rootContinuationTrigger } from '../../apps/launcher/src/launch.js';
 import { modelUsageFinish, truncationStats } from '../../apps/launcher/src/model-reliability.js';
@@ -12,6 +13,7 @@ import { isPostCriticPending, ProgressLedger } from '../../apps/launcher/src/pro
 import { classifyRootResult, trailingContinuableTurns } from '../../apps/launcher/src/root-result.js';
 import { provenanceTier } from '../../apps/launcher/src/workbook.js';
 import { validateWorkspaceArgsShape } from '../../apps/launcher/src/workspace-tools.js';
+import { createControlHarness } from './helpers/control-service-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 // V18 WP-P1 host mechanical layer and the WP-P5 model/role-output parts: job reserve and per-execution job limit, child/root empty-length
@@ -141,6 +143,247 @@ describe('V18 child result: empty length steps before a final answer', () => {
     expect(classifyChildResult([user, step('a1', 2, 3, 'length'), final, final], 'c', source, true)).toMatchObject({ assistantMessageID: 'a2', lengthSteps: 1 });
     expect(classifyChildResult([user, step('a1', 2, 3, 'length'), final, step('a2', 4, 5, 'stop', 'y')], 'c', source, true).reason).toBe('message_conflict');
     expect(classifyChildResult([user, final], 'c', source, false)).not.toHaveProperty('lengthSteps');
+  });
+});
+
+describe('V19-A3 child result: cross-parent attribution inside one trusted execution segment', () => {
+  type Info = ChildMessage['info'];
+  type Part = NonNullable<ChildMessage['parts']>[number];
+  const source: ChildSource = { status: 'associated', userMessageID: 'u1', observedAt: 1, reason: 'test' };
+  const classify = (messages: ChildMessage[], ordinary = true, src: ChildSource = source) => classifyChildResult(messages, 'c', src, ordinary);
+  const trigger = (id: string, created: number, kind: 'user' | 'synthetic' = 'synthetic', over: Partial<Info> = {}): ChildMessage =>
+    ({ info: { id, sessionID: 'c', role: 'user', time: { created }, executionSegment: 0, triggerKind: kind, ...over }, parts: [{ type: 'text', text: `${id} prompt` }] });
+  const reply = (id: string, parentID: string | undefined, created: number, completed: number | undefined, finish: string, text = '', over: Partial<Info> = {}, parts: Part[] = []): ChildMessage =>
+    ({ info: { id, sessionID: 'c', role: 'assistant', ...(parentID !== undefined ? { parentID } : {}), finish, time: { created, ...(completed !== undefined ? { completed } : {}) }, executionSegment: 0, ...over },
+      parts: [...(text ? [{ type: 'text', text }] : []), ...parts] });
+  const toolPart = (id: string, status = 'completed', extra: { providerExecuted?: unknown; interrupted?: unknown } = {}): Part =>
+    ({ type: 'tool', id, tool: 'read', callID: id, metadata: { providerExecuted: extra.providerExecuted ?? false }, state: { status, metadata: extra.interrupted === undefined ? {} : { interrupted: extra.interrupted } } });
+  const toolStep = (id: string, parentID: string, created: number, completed: number, finish = 'tool-calls', text = '', part: Part = toolPart(`t-${id}`)) =>
+    reply(id, parentID, created, completed, finish, text, {}, [part]);
+  const stripped = (r: ReturnType<typeof classify>) => ({ ...r, observedAt: 0 });
+  const withRawId = (message: ChildMessage, id: unknown): ChildMessage => {
+    const info = { ...message.info };
+    Reflect.set(info, 'id', id);
+    return { ...message, info };
+  };
+  // u1 → a1 (empty length) → s2 → a2 (stop): the shape that lost its terminal before V19.
+  const base = (): ChildMessage[] => [trigger('u1', 10, 'user'), reply('a1', 'u1', 11, 12, 'length'), trigger('s2', 13), reply('a2', 's2', 14, 15, 'stop', 'final')];
+
+  it('T05 u1 → s2 → stop without a direct assistant takes the synthetic terminal', () => {
+    const r = classify([trigger('u1', 10, 'user'), trigger('s2', 20), reply('a1', 's2', 21, 25, 'stop', 'final')]);
+    expect(r).toMatchObject({ userMessageID: 'u1', assistantMessageID: 'a1', finish: 'stop', completed: true, textChars: 5, completeness: 'complete', reason: 'stop' });
+    expect(r).not.toHaveProperty('lengthSteps');
+  });
+
+  it('T06 five settled tool steps (one tool error), a synthetic trigger, more tool steps and a 7,671-char final report, built by the bridge', () => {
+    const tool = (id: string, created: number, error = false) => ({ id, type: 'assistant', agent: 'verifier', finish: 'tool-calls', time: { created, completed: created + 1 },
+      content: [{ type: 'tool', id: `t-${id}`, name: 'read', executed: false, state: error ? { status: 'error', error: { message: 'experiment failed' } } : { status: 'completed', content: [{ type: 'text', text: 'r' }] } }] });
+    const raw = [{ id: 'u1', type: 'user', text: 'verify', time: { created: 10 } },
+      ...[0, 1, 2, 3, 4].map(i => tool(`a${i}`, 11 + i * 2, i === 2)),
+      { id: 's1', type: 'synthetic', text: 'background notice', time: { created: 21 } },
+      tool('b0', 22), tool('b1', 24),
+      { id: 'fin', type: 'assistant', agent: 'verifier', finish: 'stop', content: [{ type: 'text', text: 'x'.repeat(7671) }], time: { created: 26, completed: 27 } },
+      { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 28 } }];
+    const messages = normalizeV2Messages('c', raw);
+    expect(messages.filter(m => m.info.role === 'assistant').map(m => m.info.parentID)).toEqual(['u1', 'u1', 'u1', 'u1', 'u1', 's1', 's1', 's1']);
+    expect(classify(messages)).toMatchObject({ assistantMessageID: 'fin', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 7671, hasError: false });
+    // Without the bridge facts the direct path cannot cross parents: five direct tool steps and no terminal stay ambiguous.
+    const legacy = messages.map(m => { const { executionSegment: _s, triggerKind: _k, ...info } = m.info; return { ...m, info }; });
+    expect(classify(legacy)).toMatchObject({ completeness: 'unknown', reason: 'multiple_assistants', assistantMessageID: null });
+  });
+
+  it('T07 empty length steps spread over parents before a final stop, built by the bridge, count once each', () => {
+    const raw = [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } },
+      { id: 'a1', type: 'assistant', finish: 'length', content: [{ type: 'reasoning', text: 'r' }], time: { created: 11, completed: 12 } },
+      { id: 's2', type: 'synthetic', text: 'n', time: { created: 13 } },
+      { id: 'a2', type: 'assistant', finish: 'length', content: [], time: { created: 14, completed: 15 } },
+      { id: 's3', type: 'synthetic', text: 'n', time: { created: 16 } },
+      { id: 'a3', type: 'assistant', finish: 'stop', content: [{ type: 'text', text: 'done' }], time: { created: 17, completed: 18 } },
+      { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 19 } }];
+    expect(classify(normalizeV2Messages('c', raw))).toMatchObject({ assistantMessageID: 'a3', completeness: 'complete', reason: 'stop', textChars: 4, lengthSteps: 2 });
+  });
+
+  it('T08 all-empty length steps across parents stay incomplete and count the final one', () => {
+    expect(classify([trigger('u1', 10, 'user'), reply('a1', 'u1', 11, 12, 'length'), trigger('s2', 13), reply('a2', 's2', 14, 15, 'length')]))
+      .toMatchObject({ assistantMessageID: 'a2', completeness: 'incomplete', reason: 'length', finish: 'length', textChars: 0, lengthSteps: 2 });
+  });
+
+  it('T09 consecutive synthetic triggers where only the last one produced an assistant', () => {
+    expect(classify([trigger('u1', 10, 'user'), trigger('s1', 11), trigger('s2', 12), reply('a1', 's2', 13, 14, 'stop', 'ok')]))
+      .toMatchObject({ assistantMessageID: 'a1', completeness: 'complete' });
+  });
+
+  it('T10 two idle segments never pollute each other', () => {
+    const raw = [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } }, { id: 's2', type: 'synthetic', text: 'n', time: { created: 11 } },
+      { id: 'a1', type: 'assistant', finish: 'stop', content: [{ type: 'text', text: 'first' }], time: { created: 12, completed: 13 } },
+      { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 14 } },
+      { id: 'u2', type: 'user', text: 'again', time: { created: 20 } },
+      { id: 'a2', type: 'assistant', content: [{ type: 'text', text: 'partial' }], time: { created: 21 } }];
+    const messages = normalizeV2Messages('c', raw);
+    expect(classify(messages)).toMatchObject({ assistantMessageID: 'a1', completeness: 'complete', textChars: 5 });
+    expect(classify(messages, true, { ...source, userMessageID: 'u2' })).toMatchObject({ assistantMessageID: 'a2', completeness: 'unknown', reason: 'not_completed' });
+    // u1 → a1 (length) → idle → s2 → a2 (stop): the later synthetic belongs to another execution and is never taken.
+    const crossed = normalizeV2Messages('c', [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } },
+      { id: 'a1', type: 'assistant', finish: 'length', content: [], time: { created: 11, completed: 12 } },
+      { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 13 } },
+      { id: 's2', type: 'synthetic', text: 'n', time: { created: 14 } },
+      { id: 'a2', type: 'assistant', finish: 'stop', content: [{ type: 'text', text: 'later' }], time: { created: 15, completed: 16 } }]);
+    expect(classify(crossed)).toMatchObject({ assistantMessageID: 'a1', completeness: 'incomplete', reason: 'length' });
+  });
+
+  it.each([
+    ['no direct assistant', [trigger('u1', 10, 'user'), trigger('s2', 11), reply('a1', 's2', 12, 13, 'stop', 'other')], { completeness: 'unknown', reason: 'missing_assistant', assistantMessageID: null }],
+    ['one empty direct length', [trigger('u1', 10, 'user'), reply('a0', 'u1', 11, 12, 'length'), trigger('s2', 13), reply('a1', 's2', 14, 15, 'stop', 'other')], { completeness: 'incomplete', reason: 'length', assistantMessageID: 'a0' }],
+    ['one non-empty direct stop', [trigger('u1', 10, 'user'), reply('a0', 'u1', 11, 12, 'stop', 'direct'), trigger('s2', 13), reply('a1', 's2', 14, 15, 'stop', 'other')], { completeness: 'complete', reason: 'stop', assistantMessageID: 'a0', textChars: 6 }],
+    ['two direct assistants', [trigger('u1', 10, 'user'), reply('a0', 'u1', 11, 12, 'length'), reply('a0b', 'u1', 13, 14, 'stop', 'x'), trigger('s2', 15), reply('a1', 's2', 16, 17, 'stop', 'other')], { completeness: 'unknown', reason: 'multiple_assistants', assistantMessageID: null }],
+  ] as const)('T11 ordinaryCompleted=false keeps the direct table: %s', (_, messages, expected) => {
+    expect(classify([...messages], false)).toMatchObject(expected);
+  });
+
+  it('T12 without trusted segment and trigger facts the classifier never crosses parents', () => {
+    const legacy = base().map(m => { const { executionSegment: _s, triggerKind: _k, ...info } = m.info; return { ...m, info }; });
+    expect(classify(legacy)).toMatchObject({ assistantMessageID: 'a1', completeness: 'incomplete', reason: 'length' });
+    // parts.synthetic alone never proves the raw message type.
+    const synthPart = { type: 'text', text: 'notice', synthetic: true };
+    const partsOnly = base(); partsOnly[2] = { info: { id: 's2', sessionID: 'c', role: 'user', time: { created: 13 }, executionSegment: 0 }, parts: [synthPart] };
+    // Source without triggerKind; source without a segment; an assistant on a trusted trigger without a segment.
+    const sourceKindless = base(); sourceKindless[0] = trigger('u1', 10, 'user', { triggerKind: undefined });
+    const sourceLegacy = base(); sourceLegacy[0] = { info: { id: 'u1', sessionID: 'c', role: 'user', time: { created: 10 } } };
+    const mixedAssistant = base(); mixedAssistant[3] = reply('a2', 's2', 14, 15, 'stop', 'final', { executionSegment: undefined });
+    for (const messages of [partsOnly, sourceKindless, mixedAssistant]) expect(classify(messages)).toMatchObject({ completeness: 'unknown', assistantMessageID: null });
+    expect(classify(sourceLegacy)).toMatchObject({ assistantMessageID: 'a1', reason: 'length' });
+  });
+
+  it.each([
+    ['second ordinary user', () => { const m = base(); m[2] = trigger('s2', 13, 'user'); return m; }],
+    ['second ordinary user beside a synthetic', () => [...base(), trigger('u3', 16, 'user'), reply('a3', 'u3', 17, 18, 'stop', 'other')]],
+    ['orphan assistant', () => [trigger('u1', 10, 'user'), reply('a1', 'u1', 11, 12, 'stop', 'direct'), reply('aX', undefined, 13, 14, 'stop', 'stray')]],
+    ['unknown parent', () => [...base(), reply('aY', 'ghost', 16, 17, 'stop', 'stray')]],
+    ['unknown trigger kind', () => { const m = base(); m[2] = trigger('s2', 13, 'compaction' as never); return m; }],
+    ['synthetic before the source', () => [trigger('s0', 5), ...base()]],
+  ] as const)('T13 %s in the source segment stays unknown without falling back', (_, build) => {
+    expect(classify(build())).toMatchObject({ completeness: 'unknown', reason: 'multiple_assistants', assistantMessageID: null, textChars: 0 });
+  });
+
+  it('T14 missing, non-finite, tied, reversed or overlapping trigger and assistant times refuse the cross-parent path', () => {
+    expect(classify(base())).toMatchObject({ assistantMessageID: 'a2', completeness: 'complete', lengthSteps: 1 });
+    const variants: Array<(m: ChildMessage[]) => void> = [
+      m => { m[0] = trigger('u1', NaN, 'user'); },
+      m => { m[0] = { ...trigger('u1', 0, 'user'), info: { ...trigger('u1', 0, 'user').info, time: {} } }; },
+      m => { m[2] = trigger('s2', Infinity); },
+      m => { m[2] = trigger('s2', 10); },
+      m => { m.splice(2, 0, trigger('s1', 13)); },
+      m => { m[2] = trigger('s2', 9); },
+      m => { m[1] = reply('a1', 'u1', 11, 14, 'length'); },
+      m => { m[1] = reply('a1', 'u1', 11, 13, 'length'); },
+      m => { m[3] = reply('a2', 's2', 14, NaN, 'stop', 'final'); },
+      m => { m[3] = reply('a2', 's2', 14, undefined, 'stop', 'final'); },
+      m => { m[3] = reply('a2', 's2', 16, 15, 'stop', 'final'); },
+      m => { m[1] = reply('a1', 'u1', -Infinity, 12, 'length'); },
+      m => { m.splice(2, 0, toolStep('t1', 'u1', 11, 12), toolStep('t2', 'u1', 11, 12)); },
+      m => { m.splice(2, 0, toolStep('t1', 'u1', 11, 13), toolStep('t2', 'u1', 12, 13)); },
+    ];
+    for (const mutate of variants) {
+      const messages = base(); mutate(messages);
+      expect(classify(messages)).toMatchObject({ completeness: 'unknown', assistantMessageID: null });
+    }
+  });
+
+  it('T15 an old-parent step inside a new trigger interval, an assistant before its trigger, or a last trigger without assistant is refused', () => {
+    expect(classify([trigger('u1', 10, 'user'), trigger('s2', 30), reply('a1', 'u1', 31, 35, 'length'), reply('a2', 's2', 40, 45, 'stop', 'final')]).reason).toBe('multiple_assistants');
+    expect(classify([trigger('u1', 10, 'user'), reply('a1', 'u1', 11, 12, 'length'), trigger('s2', 13), reply('a2', 's2', 12.5, 15, 'stop', 'final')]).reason).toBe('multiple_assistants');
+    expect(classify([trigger('u1', 10, 'user'), reply('a1', 'u1', 11, 12, 'stop', 'report'), trigger('s2', 13)])).toMatchObject({ completeness: 'unknown', reason: 'multiple_assistants', assistantMessageID: null });
+    expect(classify([trigger('u1', 10, 'user'), trigger('s2', 11), reply('a1', 's2', 12, 13, 'stop', 'report'), trigger('s3', 14)]).reason).toBe('multiple_assistants');
+  });
+
+  it('T16 duplicate IDs: identical copies dedupe without recounting; any differing copy or identity is refused', () => {
+    const dup = base(); dup.push(structuredClone(dup[1]!));
+    expect(classify(dup)).toMatchObject({ assistantMessageID: 'a2', completeness: 'complete', lengthSteps: 1 });
+    const withStep = (): ChildMessage[] => [trigger('u1', 10, 'user'), toolStep('t1', 'u1', 11, 12), trigger('s2', 13), reply('a2', 's2', 14, 15, 'stop', 'final')];
+    expect(classify(withStep())).toMatchObject({ assistantMessageID: 'a2', completeness: 'complete' });
+    const cases: Array<[ChildMessage[], string]> = [
+      [[...base(), reply('a2', 's2', 14, 15, 'stop', 'FINAL')], 'message_conflict'],
+      [[...withStep(), toolStep('t1', 'u1', 11, 12, 'tool-calls', '', toolPart('t-t1', 'running'))], 'message_conflict'],
+      [[...base(), reply('a2', 's2', 14, 15, 'stop', 'final', { executionSegment: 1 })], 'message_conflict'],
+      [[...base(), reply('a2', 's2', 14, 15, 'stop', 'final', { sessionID: 'other' })], 'message_conflict'],
+      [[...base(), reply('a2', 's2', 14, 15, 'stop', 'final', { parentID: 'u1' })], 'message_conflict'],
+      [[...base(), trigger('s2', 13, 'user')], 'message_conflict'],
+      [[...base(), trigger('s2', 14)], 'message_conflict'],
+      [(() => { const m = base(); m[3] = reply('a2', 's2', 14, Infinity, 'stop', 'final'); return [...m, reply('a2', 's2', 14, undefined, 'stop', 'final')]; })(), 'message_conflict'],
+      [(() => { const m = base(); m[3] = reply('a2', 's2', 14, 15, 'stop', 'final', { sessionID: 'other' }); return m; })(), 'message_identity'],
+      [(() => { const m = base(); m[3] = reply('a2', 's2', 14, 15, 'stop', 'final', { sessionID: undefined }); return m; })(), 'message_identity'],
+      [(() => { const m = base(); m[3] = reply('', 's2', 14, 15, 'stop', 'final'); return m; })(), 'message_identity'],
+      [[...base(), structuredClone(base()[2]!)], 'multiple_assistants'],
+    ];
+    for (const [messages, reason] of cases) expect(classify(messages)).toMatchObject({ completeness: 'unknown', reason, assistantMessageID: null });
+    const sourceConflict = [...base(), { ...base()[0]!, info: { ...base()[0]!.info, time: { created: 10.5 } } }];
+    expect(classify(sourceConflict)).toMatchObject({ completeness: 'unknown', reason: 'message_conflict', assistantMessageID: null });
+    for (const badSegment of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const m = base(); m[0] = trigger('u1', 10, 'user', { executionSegment: badSegment });
+      expect(classify(m)).toMatchObject({ completeness: 'unknown', reason: 'message_identity', assistantMessageID: null });
+    }
+    const directOtherSegment = base(); directOtherSegment[1] = reply('a1', 'u1', 11, 12, 'length', '', { executionSegment: 1 });
+    expect(classify(directOtherSegment, false)).toMatchObject({ completeness: 'unknown', reason: 'message_identity', assistantMessageID: null });
+    // Direct and expanded paths both reject non-string assistant IDs instead of leaking them into ChildResult facts.
+    for (const rawId of [123, { text: 'marker' }]) {
+      const expanded = base(); expanded[3] = withRawId(reply('a2', 's2', 14, 15, 'stop', 'final'), rawId);
+      expect(classify(expanded)).toMatchObject({ completeness: 'unknown', reason: 'message_identity', assistantMessageID: null });
+      const direct = [trigger('u1', 10, 'user'), withRawId(reply('a1', 'u1', 11, 12, 'stop', 'ok'), rawId)];
+      expect(classify(direct, false)).toMatchObject({ completeness: 'unknown', reason: 'message_identity', assistantMessageID: null });
+    }
+    // Direct path: a NaN time and a missing time are different facts, not one `null` after JSON.stringify.
+    const legacyUser: ChildMessage = { info: { id: 'u1', sessionID: 'c', role: 'user' } };
+    const legacyReply = (time: Info['time']): ChildMessage => ({ info: { id: 'r', sessionID: 'c', role: 'assistant', parentID: 'u1', finish: 'stop', time }, parts: [{ type: 'text', text: 'ok' }] });
+    expect(classify([legacyUser, legacyReply({ created: NaN, completed: 5 }), legacyReply({ completed: 5 })]).reason).toBe('message_conflict');
+  });
+
+  it.each([
+    ['early no-tool stop', () => { const m = base(); m[1] = reply('a1', 'u1', 11, 12, 'stop', 'early'); return m; }],
+    ['early blank stop', () => { const m = base(); m[1] = reply('a1', 'u1', 11, 12, 'stop', '   '); return m; }],
+    ['early non-empty length', () => { const m = base(); m[1] = reply('a1', 'u1', 11, 12, 'length', 'partial'); return m; }],
+    ['unfinished final', () => { const m = base(); m[3] = reply('a2', 's2', 14, 15, 'other', 'final'); return m; }],
+    ['final with error', () => { const m = base(); m[3] = reply('a2', 's2', 14, 15, 'stop', 'final', { error: { name: 'APIError' } }); return m; }],
+    ['error tool step', () => { const m = base(); m[1] = reply('a1', 'u1', 11, 12, 'tool-calls', '', { error: { name: 'APIError' } }, [toolPart('t1')]); return m; }],
+    ['pending tool', () => { const m = base(); m[1] = toolStep('a1', 'u1', 11, 12, 'tool-calls', '', toolPart('t1', 'pending')); return m; }],
+    ['running tool', () => { const m = base(); m[1] = toolStep('a1', 'u1', 11, 12, 'tool-calls', '', toolPart('t1', 'running')); return m; }],
+    ['unknown step finish', () => { const m = base(); m[1] = toolStep('a1', 'u1', 11, 12, 'other'); return m; }],
+    ['provider-executed tool', () => { const m = base(); m[1] = toolStep('a1', 'u1', 11, 12, 'tool-calls', '', toolPart('t1', 'completed', { providerExecuted: true })); return m; }],
+    ['bridge-unknown provider execution', () => { const m = base(); m[1] = toolStep('a1', 'u1', 11, 12, 'tool-calls', '', toolPart('t1', 'completed', { providerExecuted: 'unknown' })); return m; }],
+    ['interrupted tool', () => { const m = base(); m[1] = toolStep('a1', 'u1', 11, 12, 'tool-calls', '', toolPart('t1', 'error', { interrupted: true })); return m; }],
+    ['tool step after the terminal', () => [...base(), toolStep('a3', 's2', 16, 17)]],
+    ['terminal followed by another assistant', () => [...base(), reply('a3', 's2', 16, 17, 'length')]],
+    ['failed idle terminal from the bridge', () => normalizeV2Messages('c', [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } },
+      { id: 'a1', type: 'assistant', finish: 'length', content: [], time: { created: 11, completed: 12 } }, { id: 's2', type: 'synthetic', text: 'n', time: { created: 13 } },
+      { id: 'i1', type: 'idle', outcome: 'failed', time: { created: 14 } }])],
+    ['interrupted idle terminal from the bridge', () => normalizeV2Messages('c', [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } },
+      { id: 's2', type: 'synthetic', text: 'n', time: { created: 13 } }, { id: 'i1', type: 'idle', outcome: 'interrupted', time: { created: 14 } }])],
+  ] as const)('T17 %s stays ambiguous', (_, build) => {
+    expect(classify(build())).toMatchObject({ completeness: 'unknown', reason: 'multiple_assistants', assistantMessageID: null });
+  });
+
+  it.each(['tool-calls', 'stop', 'length'])('T18 a settled tool step with body and finish=%s is never taken for a terminal', finish => {
+    const r = classify([trigger('u1', 10, 'user'), toolStep('t1', 'u1', 11, 12, finish, 'thinking aloud', toolPart('tp', 'error')), trigger('s2', 13), reply('a2', 's2', 14, 15, 'stop', 'final')]);
+    expect(r).toMatchObject({ assistantMessageID: 'a2', completeness: 'complete', reason: 'stop', textChars: 5 });
+    expect(r).not.toHaveProperty('lengthSteps');
+  });
+
+  it('T18b a settled tool step may finish exactly when its terminal starts; final blank stop and non-empty length keep their shapes', () => {
+    expect(classify([trigger('u1', 10, 'user'), trigger('s2', 11), toolStep('t1', 's2', 11, 13), reply('a2', 's2', 13, 14, 'stop', 'final')]))
+      .toMatchObject({ assistantMessageID: 'a2', completeness: 'complete', reason: 'stop', textChars: 5 });
+    expect(classify([trigger('u1', 10, 'user'), trigger('s2', 11), reply('a2', 's2', 12, 13, 'stop', '  ')]))
+      .toMatchObject({ completeness: 'incomplete', reason: 'missing_text', finish: 'stop', textChars: 2 });
+    expect(classify([trigger('u1', 10, 'user'), trigger('s2', 11), reply('a2', 's2', 12, 13, 'length', 'partial')]))
+      .toMatchObject({ completeness: 'incomplete', reason: 'length', finish: 'length', textChars: 7 });
+  });
+
+  it('T19 array order and observedAt never change the classification', () => {
+    const samples: ChildMessage[][] = [base(), [trigger('u1', 10, 'user'), reply('a1', 'u1', 11, 12, 'length'), toolStep('t1', 'u1', 12, 13), trigger('s2', 14), reply('a2', 's2', 15, 16, 'length'), trigger('s3', 17), reply('a3', 's3', 18, 19, 'stop', 'final')]];
+    for (const messages of samples) {
+      const expected = stripped(classify(messages));
+      expect(expected.completeness).toBe('complete');
+      for (const order of [[...messages].reverse(), [...messages.slice(2), ...messages.slice(0, 2)], [messages[3]!, messages[0]!, ...messages.slice(4), messages[2]!, messages[1]!]])
+        expect(stripped(classify(order, true, { ...source, observedAt: 999 }))).toEqual(expected);
+    }
   });
 });
 
@@ -492,5 +735,289 @@ describe('V18 progress ledger facts', () => {
     expect(factsOf('stop.readiness')).toMatchObject({ status: 'blocked', remainingMs: 1234, activeChannels: true, skipReviewUsedWithActiveChannels: false, blockers });
     expect(factsOf('stop.readiness')).not.toHaveProperty('ids');
     expect(factsOf('stop.gate')).toMatchObject({ action: 'continue', reason: 'blocked', sequence: 1, blockers });
+  });
+});
+
+// ---------------------------------------------------------------- V19 A1 token measures (host side)
+
+describe('V19 A1 ControlService token measures', () => {
+  const HUGE_CACHE_READ = 9_000_000_000;
+  function usageFixture() {
+    const root = temp.tempDir('v19-usage-');
+    const store = new ExperienceStore(join(root, 'experience.sqlite')); temp.register(() => store.close());
+    const sdk = new Map<string, unknown[]>();
+    const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: 'root' } }),
+      messages: async ({ sessionID }: { sessionID: string }) => ({ data: sdk.get(sessionID) ?? [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
+    const budget: RunBudget = { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4 };
+    const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
+      expiresAt: Date.now() + 60 * 60000, budget });
+    temp.register(() => service.stopAll('test'));
+    service.bindRoot('root');
+    return { service, sdk, audit: (op: string) => service.audit.filter(a => a.op === op) };
+  }
+  const assistant = (tokens: Record<string, unknown>) => ({ info: { id: 'a1', sessionID: 'root', role: 'assistant', parentID: 'u1', time: { created: Date.now(), completed: Date.now() + 1 },
+    finish: 'stop', tokens }, parts: [] });
+
+  it('M09 admission → model.event → SDK refresh → model.usage: three measures stay separate and cache never reaches the budget', async () => {
+    const { service, sdk, audit } = usageFixture();
+    const first = await service.handle('root', 'model.call', { agent: 'coordinator', provider: 'p', model: 'm', messageID: 'u1', requestMessageIDs: [], contextDeliveries: [],
+      requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 500 });
+    expect(first).toEqual({ maxOutputTokens: 100_000, admitNo: 1, role: 'coordinator' });
+    expect(audit('model.call').map(a => a.detail)).toEqual([{ maxOutputTokens: 100_000, admitNo: 1, role: 'coordinator', hostProjectionBytes: 0,
+      observedProvider: 'p', observedModel: 'm', requestKind: 'primary' }]);
+    await service.handle('root', 'model.event', { kind: 'message', messageID: 'a1', parentID: 'u1', created: Date.now(), completed: Date.now() + 1, finish: 'stop',
+      tokens: { input: 10, output: 5, reasoning: 0, cache: { read: HUGE_CACHE_READ } } });
+    // The SDK export carries the same reading plus the cache write.
+    const exported = [assistant({ input: 10, output: 5, reasoning: 0, cache: { read: HUGE_CACHE_READ, write: 3 } })];
+    sdk.set('root', exported);
+    await service.checkBudget();
+    service.observeModelMessages('root', exported);
+    expect(service.observed).toBe(15);
+    expect(service.usageSnapshot().total).toMatchObject({ availability: 'reported', input: 10, output: 5, reasoning: 0 });
+    // An old-shape RPC: the next admission cap is computed from the observable budget only, and its audit keeps the pre-V19 exact shape.
+    const second = await service.handle('root', 'model.call', { agent: 'coordinator' });
+    expect(second).toEqual({ maxOutputTokens: 100_000 - 15, admitNo: 2, role: 'coordinator' });
+    expect(audit('model.call')[1]!.detail).toEqual({ maxOutputTokens: 100_000 - 15, admitNo: 2, role: 'coordinator', hostProjectionBytes: 0, observedProvider: null, observedModel: null });
+    await service.handle('root', 'model.call', { agent: 'coordinator', provider: 'p', model: 'm', requestKind: 'compaction', requestMaxTokensObserved: true, engineMaxTokens: null, engineMaxTokensInvalid: true });
+    await service.handle('root', 'model.call', { agent: 'coordinator', provider: 'p', model: 'm', requestKind: 'side-channel', requestMaxTokensObserved: true, engineMaxTokens: null });
+    expect(audit('model.call').map(a => (a.detail as { requestKind?: unknown }).requestKind)).toEqual(['primary', undefined, 'compaction', undefined]);
+    expect(audit('model.call')[3]!.detail).not.toHaveProperty('requestKind');
+    expect(service.modelCallSnapshot()[0]).toMatchObject({ observedUsage: { availability: 'reported', input: 10, output: 5, reasoning: 0 },
+      promptUsage: { availability: 'reported', cacheRead: HUGE_CACHE_READ, cacheWrite: 3, promptTokens: HUGE_CACHE_READ + 10 },
+      requestMaxTokens: { availability: 'reported', hostCap: 100_000, engineMaxTokens: 500, effectiveMaxTokens: 500 }, requestKind: 'primary' });
+    expect(service.recordModelUsage()).toBe(4);
+    expect(service.recordModelUsage()).toBe(0);
+    const cap = 100_000 - 15;
+    const none = { availability: 'unavailable', input: null, output: null, reasoning: null, promptAvailability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null };
+    expect(audit('model.usage').map(a => a.detail)).toEqual([
+      { admitNo: 1, finish: 'stop', availability: 'reported', input: 10, output: 5, reasoning: 0, maxOutputTokens: 100_000, promptAvailability: 'reported',
+        cacheRead: HUGE_CACHE_READ, cacheWrite: 3, promptTokens: HUGE_CACHE_READ + 10, requestKind: 'primary', maxTokensAvailability: 'reported', engineMaxTokens: 500, effectiveMaxTokens: 500 },
+      { admitNo: 2, finish: 'unknown', ...none, maxOutputTokens: cap, requestKind: 'unknown', maxTokensAvailability: 'unobserved', engineMaxTokens: null, effectiveMaxTokens: null },
+      { admitNo: 3, finish: 'unknown', ...none, maxOutputTokens: cap, requestKind: 'compaction', maxTokensAvailability: 'invalid_engine_value', engineMaxTokens: null, effectiveMaxTokens: cap },
+      { admitNo: 4, finish: 'unknown', ...none, maxOutputTokens: cap, requestKind: 'unknown', maxTokensAvailability: 'host_cap_only', engineMaxTokens: null, effectiveMaxTokens: cap }]);
+    // The budget view is still the observable one after all of this.
+    expect(service.observed).toBe(15);
+  });
+
+  it('M09 a model.usage without any observation keeps maxOutputTokens as the host cap and reports unobserved/null/null', async () => {
+    const { service, audit } = usageFixture();
+    await service.handle('root', 'model.call', { agent: 'coordinator', provider: 'p', model: 'm', messageID: 'u1' });
+    expect(service.recordModelUsage()).toBe(1);
+    expect(audit('model.usage')[0]!.detail).toMatchObject({ maxOutputTokens: 100_000, maxTokensAvailability: 'unobserved', engineMaxTokens: null, effectiveMaxTokens: null,
+      requestKind: 'unknown', promptAvailability: 'unavailable' });
+    expect(service.recordModelUsage()).toBe(0);
+    expect(audit('model.usage')).toHaveLength(1);
+  });
+});
+
+describe('V19 A1 progress ledger token facts', () => {
+  it('M10 keeps legal new model.usage / model.call fields, never invents keys for old records and drops illegal or free-text values', async () => {
+    const dir = temp.tempDir('v19-ledger-'), startedAt = Date.now();
+    const ledger = new ProgressLedger({ directory: dir, runId: 'run-v19', startedAt });
+    await ledger.initialize();
+    const SECRET = 'fictional-v19-ledger-secret-0123456789';
+    const old = { admitNo: 1, finish: 'stop', availability: 'reported', input: 10, output: 2, reasoning: 0, maxOutputTokens: 900 };
+    const full = { ...old, admitNo: 2, promptAvailability: 'reported', cacheRead: 0, cacheWrite: null, promptTokens: 10, requestKind: 'compaction',
+      maxTokensAvailability: 'invalid_engine_value', engineMaxTokens: null, effectiveMaxTokens: 900 };
+    const illegal = { ...old, admitNo: 3, promptAvailability: 'maybe', cacheRead: -1, cacheWrite: 1.5, promptTokens: Number.MAX_SAFE_INTEGER + 1, requestKind: SECRET,
+      maxTokensAvailability: 'reported!', engineMaxTokens: 0, effectiveMaxTokens: '900', note: SECRET };
+    const mixed = { ...old, admitNo: 4, promptAvailability: 'unavailable', cacheRead: null, cacheWrite: 0, promptTokens: Number.MAX_SAFE_INTEGER, requestKind: 'unknown',
+      maxTokensAvailability: 'unobserved', engineMaxTokens: Number.MAX_SAFE_INTEGER, effectiveMaxTokens: Number.MAX_SAFE_INTEGER + 1 };
+    const call = { maxOutputTokens: 900, admitNo: 1, role: 'coordinator', hostProjectionBytes: 0, observedProvider: 'p', observedModel: 'm' };
+    const records = [
+      { op: 'model.usage', detail: old }, { op: 'model.usage', detail: full }, { op: 'model.usage', detail: illegal }, { op: 'model.usage', detail: mixed },
+      { op: 'model.call', detail: call }, { op: 'model.call', detail: { ...call, admitNo: 2, requestKind: 'primary' } },
+      { op: 'model.call', detail: { ...call, admitNo: 3, requestKind: 'unknown' } }, { op: 'model.call', detail: { ...call, admitNo: 4, requestKind: SECRET } }
+    ];
+    records.forEach((e, i) => { const record: AuditRecord = { seq: i + 1, t: i + 1, at: startedAt + i + 1, allow: true, sessionID: 'root', role: 'coordinator', ...e }; ledger.append(record); });
+    await ledger.finalize({ status: 'completed', model: 'fake/model', budget: { maxModelCalls: 10, maxObservableTokens: 1000 }, usage: { availability: 'reported', observableTokens: 12, lowerBound: false } });
+    const rows: Array<{ op: string; facts?: Record<string, unknown> }> = (await readFile(join(dir, 'progress.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(JSON.stringify(rows)).not.toContain(SECRET);
+    const facts = (op: string) => rows.filter(r => r.op === op).map(r => r.facts);
+    expect(facts('model.usage')).toEqual([
+      old,
+      full,
+      { ...old, admitNo: 3 },
+      { ...old, admitNo: 4, promptAvailability: 'unavailable', cacheRead: null, cacheWrite: 0, promptTokens: Number.MAX_SAFE_INTEGER, requestKind: 'unknown',
+        maxTokensAvailability: 'unobserved', engineMaxTokens: Number.MAX_SAFE_INTEGER }]);
+    expect(facts('model.call')).toEqual([
+      { admitNo: 1, maxOutputTokens: 900, hostProjectionBytes: 0, role: 'coordinator' },
+      { admitNo: 2, maxOutputTokens: 900, hostProjectionBytes: 0, role: 'coordinator', requestKind: 'primary' },
+      { admitNo: 3, maxOutputTokens: 900, hostProjectionBytes: 0, role: 'coordinator', requestKind: 'unknown' },
+      { admitNo: 4, maxOutputTokens: 900, hostProjectionBytes: 0, role: 'coordinator' }]);
+  });
+});
+
+// ---------------------------------------------------------------- V19 Batch 4a context pressure end-to-end
+
+describe('V19 Batch 4a ControlService context pressure end-to-end', () => {
+  const LIMITS = new Map<string, number>([['p/m', 128_000]]);
+  const sdkUser = (id: string, sessionID: string) => ({ info: { id, sessionID, role: 'user', time: { created: Date.now() - 100 } }, parts: [] });
+  const sdkAssistant = (sessionID: string, id: string, parentID: string, tokens: Record<string, unknown>, finish = 'stop') => ({
+    info: { id, sessionID, role: 'assistant', parentID, finish, time: { created: Date.now() - 50, completed: Date.now() }, tokens },
+    parts: [{ type: 'text', text: 'done' }]
+  });
+  const notice = (childID: string, ref: string, messageID: string, state: 'completed' | 'error' = 'completed') => ({
+    agent: 'coordinator', messageID,
+    parts: [{ type: 'text', synthetic: true, text: `<task id="${childID}" state="${state}">\n<summary>Background task ${state === 'completed' ? 'completed' : 'failed'}: [ctf:${ref}]</summary>\n<task_result>report</task_result>\n</task>` }]
+  });
+
+  function pressureFixture(options: { budget?: Record<string, unknown>; limits?: Map<string, number> } = {}) {
+    const sdk = new Map<string, any[]>();
+    const h = createControlHarness(temp, {
+      runId: 'v4a',
+      budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4, ...(options.budget ?? {}) } as never,
+      challenges: [{ id: 'X' }],
+      expiresInMs: 3_600_000,
+      ...(options.limits ? { modelContextLimits: options.limits } : {})
+    });
+    const defaultMessages = h.client.session.messages.bind(h.client.session);
+    (h.client.session as any).messages = async (input: { sessionID: string }) => input.sessionID === 'root'
+      ? defaultMessages(input) : { data: sdk.get(input.sessionID) ?? [] };
+    const audit = (op: string) => h.service.audit.filter(a => a.op === op);
+    const modelCall = (child: string, body: Record<string, unknown> = {}) =>
+      h.service.handle(child, 'model.call', { agent: 'domain-solver', provider: 'p', model: 'm', ...body }) as Promise<any>;
+    return { ...h, sdk, audit, modelCall };
+  }
+
+  const highPromptTokens = { input: 100, output: 1, reasoning: 0, cache: { read: 95_900 } };
+
+  it('T4a-06 background completion backfills cache.read via observeModelMessages, audits once and renders decisionFacts', async () => {
+    const f = pressureFixture({ budget: { contextPressureWarnRatio: 0.75 }, limits: LIMITS });
+    const child = 'solver-a';
+    const ref = await f.dispatch(child, { role: 'domain-solver', challenge: 'X', background: true, messageID: 'u1' });
+    const execution = f.execution(child);
+    expect(execution.ref).toBe(ref);
+    await f.modelCall(child, { messageID: 'u1', requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 4096 });
+    f.sdk.set(child, [sdkUser('u1', child), sdkAssistant(child, 'a1', 'u1', highPromptTokens, 'stop')]);
+    const reply = await f.service.handle('root', 'chat.message', notice(child, ref, 'notice-1')) as any;
+    expect(reply.completionDisplays).toHaveLength(1);
+    expect(reply.completionDisplays[0].decisionFacts.contextPressure).toEqual({
+      promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: 4096, recommendFreshSession: true
+    });
+    const pressure = f.audit('context.pressure');
+    expect(pressure).toHaveLength(1);
+    expect(pressure[0]).toMatchObject({ sessionID: child, role: 'domain-solver', challengeId: 'X', allow: true });
+    expect(pressure[0]!.detail).toEqual({ execution: ref, admitNo: 1, trigger: 'ratio', promptTokens: 96_000, contextLimit: 128_000,
+      ratio: 0.75, effectiveMaxTokens: 4096, lengthCalls: 0 });
+    expect(Object.keys(pressure[0]!.detail as object).sort()).toEqual(['admitNo', 'contextLimit', 'effectiveMaxTokens', 'execution', 'lengthCalls', 'promptTokens', 'ratio', 'trigger']);
+    // The accepted observeModelMessages side effect settled the still-active admission.
+    expect(f.audit('model.settled')).toHaveLength(1);
+    // decisionFacts is a pure read: repeated reads never add audit records.
+    const facts = (f.service as any).decisionFacts(execution);
+    expect(facts.contextPressure).toEqual(reply.completionDisplays[0].decisionFacts.contextPressure);
+    expect((f.service as any).decisionFacts(execution).contextPressure).toEqual(facts.contextPressure);
+    expect(f.audit('context.pressure')).toHaveLength(1);
+    // Same-messageID replay returns the cached reply and writes no second context.pressure audit.
+    const replay = await f.service.handle('root', 'chat.message', notice(child, ref, 'notice-1')) as any;
+    expect(replay).toEqual(reply);
+    expect(f.audit('context.pressure')).toHaveLength(1);
+    await expect(f.service.handle('root', 'chat.message', notice(child, ref, 'notice-2'))).rejects.toThrow('duplicate completion');
+    expect(f.audit('context.pressure')).toHaveLength(1);
+    // The internal receiveCompletion same-messageID replayed branch also never re-evaluates.
+    const replayed = await (f.service as any).receiveCompletion('root', notice(child, ref, 'notice-1'));
+    expect(replayed.replayed.has(ref)).toBe(true);
+    expect(f.audit('context.pressure')).toHaveLength(1);
+  });
+
+  it('T4a-07 synchronous completion evaluates once, duplicate tool.after is idempotent and promotion never evaluates early', async () => {
+    const f = pressureFixture({ budget: { contextPressureWarnRatio: 0.75 }, limits: LIMITS });
+    const child = 'solver-sync';
+    const ref = await f.dispatch(child, { role: 'domain-solver', challenge: 'X', background: false, messageID: 'u1' });
+    await f.modelCall(child, { messageID: 'u1', requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 4096 });
+    f.sdk.set(child, [sdkUser('u1', child), sdkAssistant(child, 'a1', 'u1', highPromptTokens, 'stop')]);
+    const output = `<task id="${child}" state="completed">\n<task_result>report</task_result>\n</task>`;
+    const after = await f.service.handle('root', 'tool.after', { tool: 'task', callID: 'dispatch-1', metadata: { parentSessionId: 'root', sessionId: child }, output }) as any;
+    expect(after.syncDisplay.decisionFacts.contextPressure).toEqual({
+      promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: 4096, recommendFreshSession: true
+    });
+    expect(f.audit('context.pressure')).toHaveLength(1);
+    expect(f.audit('context.pressure')[0]!.detail).toMatchObject({ execution: ref, admitNo: 1, trigger: 'ratio', ratio: 0.75 });
+    expect(await f.service.handle('root', 'tool.after', { tool: 'task', callID: 'dispatch-1', metadata: { parentSessionId: 'root', sessionId: child }, output })).toEqual({ ok: true });
+    expect(f.audit('context.pressure')).toHaveLength(1);
+    const execution = f.execution(child);
+    for (let i = 0; i < 3; i++) expect((f.service as any).decisionFacts(execution).contextPressure.ratio).toBe(0.75);
+    expect(f.audit('context.pressure')).toHaveLength(1);
+
+    // Promotion (background metadata) keeps the sync execution running, returns no pressure fact and writes no audit.
+    const p = pressureFixture({ budget: { contextPressureWarnRatio: 0.75 }, limits: LIMITS });
+    const promotedChild = 'solver-promoted';
+    const promotedRef = await p.dispatch(promotedChild, { role: 'domain-solver', challenge: 'X', background: false, messageID: 'u1' });
+    await p.modelCall(promotedChild, { messageID: 'u1', requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 4096 });
+    p.sdk.set(promotedChild, [sdkUser('u1', promotedChild), sdkAssistant(promotedChild, 'a1', 'u1', highPromptTokens, 'stop')]);
+    const promoted = await p.service.handle('root', 'tool.after', { tool: 'task', callID: 'dispatch-1',
+      metadata: { parentSessionId: 'root', sessionId: promotedChild, background: true }, output: 'running' }) as any;
+    expect(promoted.syncDisplay.decisionFacts).not.toHaveProperty('contextPressure');
+    expect(p.execution(promotedChild)).toMatchObject({ ref: promotedRef, state: 'running' });
+    expect((p.service as any).executionContextPressure.has(promotedRef)).toBe(false);
+    expect((p.service as any).decisionFacts(p.execution(promotedChild))).not.toHaveProperty('contextPressure');
+    expect(p.audit('context.pressure')).toHaveLength(0);
+  });
+
+  it('T4a-07 synchronous localStop evaluates once before building syncDisplay', async () => {
+    const f = pressureFixture({ budget: { contextPressureWarnRatio: 0.75, modelRequestTimeoutMs: 1_000 }, limits: LIMITS });
+    const child = 'solver-stop';
+    const ref = await f.dispatch(child, { role: 'domain-solver', challenge: 'X', background: false, messageID: 'u1' });
+    await f.modelCall(child, { messageID: 'u1', requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 4096 });
+    await f.service.handle(child, 'model.event', { kind: 'message', messageID: 'a1', parentID: 'u1', created: Date.now() - 10, finish: 'length', tokens: highPromptTokens });
+    const hit = f.service.checkModelReliabilityDetailed({}, Date.now() + 2_000, { rootSessionId: 'root' });
+    expect(hit).toMatchObject({ action: 'isolate_child', sessionID: child });
+    await f.service.isolateChildReliabilityStop(child, hit!.reason);
+    const after = await f.service.handle('root', 'tool.after', { tool: 'task', callID: 'dispatch-1',
+      metadata: { parentSessionId: 'root', sessionId: child }, output: '<task id="solver-stop" state="error">aborted</task>' }) as any;
+    expect(after.syncDisplay).toMatchObject({ localStop: { reason: 'child_model_request_timeout' },
+      decisionFacts: { contextPressure: { promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: 4096, recommendFreshSession: true } } });
+    expect(f.audit('context.pressure')).toHaveLength(1);
+    expect(f.audit('context.pressure')[0]!.detail).toMatchObject({ execution: ref, trigger: 'ratio', ratio: 0.75 });
+  });
+
+  it('T4a-08 default off writes zero pressure audits, zero contextPressure keys and does not call observeModelMessages', async () => {
+    const f = pressureFixture({ limits: LIMITS });
+    const child = 'solver-off';
+    const ref = await f.dispatch(child, { role: 'domain-solver', challenge: 'X', background: true, messageID: 'u1' });
+    await f.modelCall(child, { messageID: 'u1', requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 1024 });
+    f.sdk.set(child, [sdkUser('u1', child), sdkAssistant(child, 'a1', 'u1', highPromptTokens, 'length')]);
+    const reply = await f.service.handle('root', 'chat.message', notice(child, ref, 'notice-off')) as any;
+    expect((f.service as any).contextPressureConfigured()).toBe(false);
+    expect(reply.completionDisplays[0].decisionFacts).not.toHaveProperty('contextPressure');
+    expect(f.audit('context.pressure')).toHaveLength(0);
+    // Without the 4a opt-in observeModelMessages is not called at hand-back: the active admission stays unsettled.
+    expect(f.audit('model.settled')).toHaveLength(0);
+    expect(f.service.modelCallSnapshot()[0]).toMatchObject({ outcome: null, finish: null });
+  });
+
+  it('T4a-08 root Coordinator never binds an executionRef, caches pressure or writes a context.pressure audit', async () => {
+    const f = pressureFixture({ budget: { contextPressureWarnRatio: 0.75 }, limits: LIMITS });
+    await f.service.handle('root', 'model.call', { agent: 'coordinator', provider: 'p', model: 'm', messageID: 'u1', requestKind: 'primary',
+      requestMaxTokensObserved: true, engineMaxTokens: 4096 });
+    await f.service.handle('root', 'model.event', { kind: 'message', messageID: 'a1', parentID: 'u1', created: Date.now() - 10, completed: Date.now(), finish: 'stop', tokens: highPromptTokens });
+    expect(f.service.modelCallSnapshot()[0]).not.toHaveProperty('executionRef');
+    expect(f.service.executionSnapshot()).toHaveLength(0);
+    await f.service.handle('root', 'chat.message', { agent: 'coordinator', messageID: 'root-next' });
+    expect(f.audit('context.pressure')).toHaveLength(0);
+    expect((f.service as any).executionContextPressure.size).toBe(0);
+  });
+
+  it('T4a-09 resuming the same child session is not refused and execution #2 does not inherit execution #1 pressure', async () => {
+    const f = pressureFixture({ budget: { contextPressureWarnRatio: 0.75 }, limits: LIMITS });
+    const child = 'solver-resume';
+    const ref1 = await f.dispatch(child, { role: 'domain-solver', challenge: 'X', background: true, messageID: 'u1' });
+    await f.modelCall(child, { messageID: 'u1', requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 4096 });
+    f.sdk.set(child, [sdkUser('u1', child), sdkAssistant(child, 'a1', 'u1', highPromptTokens, 'stop')]);
+    const first = await f.service.handle('root', 'chat.message', notice(child, ref1, 'resume-notice-1')) as any;
+    expect(first.completionDisplays[0].decisionFacts.contextPressure).toMatchObject({ ratio: 0.75 });
+    expect(f.audit('context.pressure')).toHaveLength(1);
+    // Resume the same childID through task_id: allowed (no hard refusal under context pressure).
+    const ref2 = await f.dispatch(child, { role: 'domain-solver', challenge: 'X', background: true, resume: true, messageID: 'u2' });
+    expect(ref2).not.toBe(ref1);
+    expect(f.service.bindings.get(child)?.state).toBe('active');
+    expect(f.execution(child)).toMatchObject({ ref: ref2, state: 'running' });
+    await f.modelCall(child, { messageID: 'u2', requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 4096 });
+    f.sdk.set(child, [sdkUser('u2', child), sdkAssistant(child, 'a2', 'u2', { input: 100, output: 1, reasoning: 0, cache: { read: 9_000 } }, 'stop')]);
+    const second = await f.service.handle('root', 'chat.message', notice(child, ref2, 'resume-notice-2')) as any;
+    expect(second.completionDisplays[0].decisionFacts).not.toHaveProperty('contextPressure');
+    expect(f.audit('context.pressure')).toHaveLength(1);
+    expect(f.audit('context.pressure')[0]!.detail).toMatchObject({ execution: ref1 });
+    expect((f.service as any).executionContextPressure.get(ref2)).toBeNull();
   });
 });

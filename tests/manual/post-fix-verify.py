@@ -358,7 +358,16 @@ def parse_json(raw: bytes | None) -> Any:
         return None
 
 
-def analyze_run(run_dir: Path, diagnostics: bool = False, replay: bool = False) -> dict[str, Any]:
+def analyze_run(
+    run_dir: Path,
+    diagnostics: bool = False,
+    replay: bool = False,
+    replay_version: int = 1,
+) -> dict[str, Any]:
+    if type(replay_version) is not int or replay_version not in (1, 2):
+        raise ValueError("unsupported replay_version")
+    if not replay and replay_version != 1:
+        raise ValueError("replay_version requires replay=True")
     run_dir = run_dir.resolve()
     name = run_dir.name
     snap = RunSnapshot(run_dir, replay)
@@ -558,7 +567,7 @@ def analyze_run(run_dir: Path, diagnostics: bool = False, replay: bool = False) 
             "firstRpcErrorSeq": rpc_error_seqs[0] if rpc_error_seqs else None,
         },
         **({"diagnostics": diagnose_run(snap)} if diagnostics else {}),
-        **({"replayMetrics": replay_metrics(snap)} if replay else {}),
+        **({"replayMetrics": replay_metrics(snap, replay_version)} if replay else {}),
     }
 
 
@@ -1958,7 +1967,22 @@ def render_diagnostics(position: int, diag: dict[str, Any]) -> list[str]:
 #   `scope_present` and `provenance_tier`.
 
 REPLAY_SCHEMA = "replay-metrics/v1"
+REPLAY_SCHEMA_V2 = "replay-metrics/v2"
 REPLAY_SECTIONS = ("truncation", "jobBurn", "evidenceReadability", "scopeAndProvenance", "postCriticWrites", "stopReadiness", "knowledgeFunnel")
+REPLAY_SECTIONS_V2 = (*REPLAY_SECTIONS, "contextPressure")
+CONTEXT_PRESSURE_KEYS = (
+    "maxPromptTokens",
+    "totalCacheReadTokens",
+    "callsWithPromptUsage",
+    "promptUsageUnavailableCalls",
+    "minEffectiveMaxTokens",
+    "maxTokensUnavailableCalls",
+    "invalidEngineMaxTokensCalls",
+    "compactionCalls",
+    "contextPressureEvents",
+)
+PROMPT_USAGE_KEYS = ("availability", "promptTokens", "cacheRead", "cacheWrite")
+REQUEST_MAX_TOKENS_KEYS = ("availability", "hostCap", "engineMaxTokens", "effectiveMaxTokens")
 REPLAY_SOURCE_KEYS = ("state", "completion", "audit", "progress", "modelCalls", "toolResources")
 REPLAY_ROLES = (*RUN_ROLES, "other")
 REPLAY_CODES = frozenset({
@@ -2212,19 +2236,101 @@ def replay_evidence_readability(ctx: ReplayContext, q: ReplayQuality) -> dict[st
     return out
 
 
+def _parse_workbook_invalidates(detail: dict[str, Any], self_id: int) -> list[int]:
+    """V19 B2b whole-field parser for stored invalidates (mirrors parseStoredWorkbookInvalidates): any violation returns []."""
+    slot, status = detail.get("slot"), detail.get("status")
+    if not (slot == "facts" or (slot == "hypotheses" and status == "supported")):
+        return []
+    raw = detail.get("invalidates")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 4:
+        return []
+    ids: list[int] = []
+    for value in raw:
+        parsed = safe_int(value, 1)
+        if parsed is None:
+            return []
+        ids.append(parsed)
+    if len(set(ids)) != len(ids):
+        return []
+    if self_id in ids:
+        return []
+    supersedes = safe_int(detail.get("supersedes"), 1)
+    if supersedes is not None and supersedes in ids:
+        return []
+    return sorted(ids)
+
+
 def workbook_entries(ctx: ReplayContext) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """(all admitted non-Critic entries in seq order, the terminal ones: neither superseded nor rewritten later under the same id)."""
+    """(all admitted non-Critic entries in seq order, live terminal entries with folded invalidates state and effective_seq)."""
     entries = []
     for e in ctx.ops("workbook.entry"):
         d = e["detail"]
         if e["role"] == NOTE_ROLE or safe_int(d.get("id"), 1) is None or not text_key(d.get("challenge")):
             continue
         entries.append({"seq": e["seq"], "key": (d["challenge"], d["id"]), "challenge": d["challenge"], "id": d["id"], "d": d})
-    superseded = {(x["challenge"], sup) for x in entries for sup in [safe_int(x["d"].get("supersedes"), 1)] if sup is not None}
-    last: dict[tuple[str, int], dict[str, Any]] = {}
-    for x in entries:
-        last[x["key"]] = x
-    return entries, [x for x in last.values() if x["key"] not in superseded]
+    live: dict[tuple[str, int], dict[str, Any]] = {}
+    invalidators: dict[tuple[str, int], dict[int, int]] = {}
+    restored: dict[tuple[str, int], int] = {}
+    entry_seq: dict[tuple[str, int], int] = {}
+    dead: set[tuple[str, int]] = set()
+
+    def remove_live(key: tuple[str, int], affected: set[tuple[str, int]]) -> None:
+        old = live.pop(key, None)
+        if old is None:
+            return
+        for target_id in old["invalidates"]:
+            target_key = (old["challenge"], target_id)
+            sources = invalidators.get(target_key)
+            if sources is not None and old["id"] in sources:
+                del sources[old["id"]]
+                affected.add(target_key)
+        invalidators.pop(key, None)
+        restored.pop(key, None)
+
+    for x in sorted(entries, key=lambda row: row["seq"]):
+        d, challenge, entry_id = x["d"], x["challenge"], safe_int(x["id"], 1)
+        if entry_id is None:
+            continue
+        key = (challenge, entry_id)
+        slot = d.get("slot") if isinstance(d.get("slot"), str) else ""
+        status = d.get("status") if isinstance(d.get("status"), str) else None
+        supersedes = safe_int(d.get("supersedes"), 1)
+        clean_inv = _parse_workbook_invalidates(d, entry_id)
+        affected: set[tuple[str, int]] = set()
+        if supersedes is not None:
+            old_key = (challenge, supersedes)
+            dead.add(old_key)
+            if old_key in live:
+                remove_live(old_key, affected)
+        entry_seq[key] = x["seq"]
+        # A superseded key stays dead permanently, matching the SQLite fold and the historical terminal rule; its
+        # supersedes removal still settles affected live refutations atomically before it is skipped.
+        if key in dead:
+            for target_key in affected:
+                if target_key in live and len(invalidators.get(target_key, {})) == 0:
+                    restored[target_key] = x["seq"]
+            continue
+        if key in live:
+            remove_live(key, affected)
+        live[key] = {"seq": x["seq"], "key": key, "challenge": challenge, "id": entry_id, "slot": slot, "status": status,
+                     "supersedes": supersedes, "invalidates": clean_inv, "d": d}
+        for target_id in clean_inv:
+            target_key = (challenge, target_id)
+            target = live.get(target_key)
+            if target is not None and (target["slot"] == "refuted" or (target["slot"] == "hypotheses" and target["status"] == "refuted")) \
+                    and x["seq"] > target["seq"]:
+                invalidators.setdefault(target_key, {})[entry_id] = x["seq"]
+        for target_key in affected:
+            if target_key in live and len(invalidators.get(target_key, {})) == 0:
+                restored[target_key] = x["seq"]
+
+    terminal: list[dict[str, Any]] = []
+    for key, entry in live.items():
+        sources = sorted(invalidators.get(key, {}).items())
+        terminal.append({"seq": entry["seq"], "key": entry["key"], "challenge": entry["challenge"], "id": entry["id"], "d": entry["d"],
+                         "invalidated_by": [(source_id, source_seq) for source_id, source_seq in sources],
+                         "effective_seq": max(entry_seq.get(key, entry["seq"]), restored.get(key, 0))})
+    return entries, terminal
 
 
 def replay_scope_provenance(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any]:
@@ -2233,6 +2339,8 @@ def replay_scope_provenance(ctx: ReplayContext, q: ReplayQuality) -> dict[str, A
     if not ctx.use_audit(q):
         return out
     _, terminal = workbook_entries(ctx)
+    # V19 B2b: refutations invalidated by a current live source leave the active statistics; superseding the last source restores them.
+    active = [x for x in terminal if not x["invalidated_by"]]
 
     def flagged(rows: list[dict[str, Any]], field: str, hit: Any) -> int | None:
         """Count of rows whose host field satisfies `hit`; rows without the field (older runs) are never guessed."""
@@ -2242,12 +2350,12 @@ def replay_scope_provenance(ctx: ReplayContext, q: ReplayQuality) -> dict[str, A
         count = sum(1 for x in present if hit(x["d"][field]))
         return None if count == 0 and len(present) < len(rows) else ctx.known(count)
 
-    refutations = [x for x in terminal if x["d"].get("slot") == "refuted" or x["d"].get("slot") == "hypotheses" and x["d"].get("status") == "refuted"]
-    hypotheses = [x for x in terminal if x["d"].get("slot") == "hypotheses"]
+    refutations = [x for x in active if x["d"].get("slot") == "refuted" or x["d"].get("slot") == "hypotheses" and x["d"].get("status") == "refuted"]
+    hypotheses = [x for x in active if x["d"].get("slot") == "hypotheses"]
     supported = [x for x in hypotheses if x["d"].get("status") == "supported"]
     caps = [e for e in ctx.ops("static_analyst.cap") if safe_int(e["detail"].get("refs")) == 0]
     out.update(refutationsMissingScope=flagged(refutations, "scope_present", lambda v: v is False),
-               testedNonExecEntries=ctx.known(sum(1 for x in terminal if (safe_int(x["d"].get("tested_non_exec")) or 0) > 0)),
+               testedNonExecEntries=ctx.known(sum(1 for x in active if (safe_int(x["d"].get("tested_non_exec")) or 0) > 0)),
                supportedHypothesesFileOnly=flagged(supported, "provenance_tier", lambda v: v == "static_only"),
                openHypothesesWithoutTest=ctx.known(sum(1 for x in hypotheses if x["d"].get("status", "open") == "open" and x["d"].get("has_test") is not True)),
                staticAnalystZeroRefCaps=ctx.known(len(caps)))
@@ -2273,10 +2381,21 @@ def replay_post_critic(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any]:
     reviews = critic_reviews(ctx)
     _, terminal = workbook_entries(ctx)
     applies = lambda r, challenge: r["challenge"] is None or r["challenge"] == challenge
-    # Each entry keeps its own seq: it is pending when an applicable review came before it and none applicable and covering it came after.
-    pending = [x for x in terminal
-               if any(r["seq"] < x["seq"] and applies(r, x["challenge"]) for r in reviews)
-               and not any(r["seq"] > x["seq"] and applies(r, x["challenge"]) and (r["ids"] is None or x["id"] in r["ids"]) for r in reviews)]
+    # Each terminal entry keeps its effective baseline: an invalidated refutation needs a Critic note before it, and is cleared only by
+    # a review at/after max(effective_seq, source seq) covering the source id or the refutation id (legacy notes cover all).
+    pending = []
+    for x in terminal:
+        invs = x["invalidated_by"]
+        baseline = max(x["effective_seq"], min(inv_seq for _, inv_seq in invs)) if invs else x["effective_seq"]
+        if not any(r["seq"] < baseline and applies(r, x["challenge"]) for r in reviews):
+            continue
+        if not invs:
+            cleared = any(r["seq"] > baseline and applies(r, x["challenge"]) and (r["ids"] is None or x["id"] in r["ids"]) for r in reviews)
+        else:
+            cleared = any(r["seq"] >= max(x["effective_seq"], inv_seq) and applies(r, x["challenge"]) and
+                          (r["ids"] is None or inv_id in r["ids"] or x["id"] in r["ids"]) for inv_id, inv_seq in invs for r in reviews)
+        if not cleared:
+            pending.append(x)
     challenges = {x["challenge"] for x in terminal} | {r["challenge"] for r in reviews if r["challenge"] is not None}
     readiness = ctx.ops("stop.readiness")
     skip = [e["detail"].get("skipReviewUsedWithActiveChannels") for e in readiness]
@@ -2355,32 +2474,550 @@ def replay_knowledge_funnel(ctx: ReplayContext, q: ReplayQuality) -> dict[str, A
     return {**counts, "rates": rates, "postDeliveryEvents": post, "appliedProxyObserved": proxy}
 
 
+def pressure_budget_state(state: Any) -> tuple[bool, bool]:
+    """(enabled, invalid) of the Batch 4a context-pressure thresholds in state/run.json budget."""
+    if not isinstance(state, dict):
+        return False, False
+    if "budget" not in state:
+        return False, False
+    budget = state.get("budget")
+    if not isinstance(budget, dict):
+        return False, True
+    enabled = False
+    invalid = False
+    if "contextPressureWarnRatio" in budget:
+        ratio = budget["contextPressureWarnRatio"]
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+            invalid = True
+        elif isinstance(ratio, int):
+            if 0.5 < ratio <= 0.99:
+                enabled = True
+            else:
+                invalid = True
+        elif not math.isfinite(ratio) or not (0.5 < ratio <= 0.99):
+            invalid = True
+        else:
+            enabled = True
+    if "contextPressureMinMaxTokens" in budget:
+        minimum = budget["contextPressureMinMaxTokens"]
+        if isinstance(minimum, bool) or not isinstance(minimum, int) or not (256 <= minimum <= 16384):
+            invalid = True
+        else:
+            enabled = True
+    if invalid:
+        return False, True
+    return enabled, False
+
+
+def is_valid_pressure_budget(state: Any) -> bool:
+    enabled, invalid = pressure_budget_state(state)
+    return enabled and not invalid
+
+
+def audit_progress_admission_conflict(ctx: ReplayContext) -> bool:
+    """True when a paired audit/progress allow model.call event is missing or disagrees on admitNo."""
+    if not ctx.audit_ok or ctx.sources["progress"] != "ok" or not ctx.index.progress.available:
+        return False
+    progress_by_seq = {event["seq"]: event for event in ctx.index.progress.events}
+    for event in ctx.events:
+        if event["op"] != "model.call" or not event["allow"]:
+            continue
+        peer = progress_by_seq.get(event["seq"])
+        if peer is None or peer["op"] != "model.call":
+            continue
+        left = safe_int(event["detail"].get("admitNo"), 1)
+        right = safe_int(peer["detail"].get("admitNo"), 1)
+        if left is None or right is None or left != right:
+            return True
+    return False
+
+
+def duplicate_audit_admissions(ctx: ReplayContext) -> bool:
+    """True when two different audit model.call events reuse one admitNo."""
+    if not ctx.audit_ok:
+        return False
+    seen: set[int] = set()
+    for event in ctx.ops("model.call"):
+        number = safe_int(event["detail"].get("admitNo"), 1)
+        if number is None:
+            continue
+        if number in seen:
+            return True
+        seen.add(number)
+    return False
+
+
+def admission_record_conflict(ctx: ReplayContext, calls: dict[int, dict[str, Any]] | None) -> bool:
+    """True when a model-calls record and an audit/progress admission for the same admitNo disagree on session/role."""
+    if calls is None:
+        return False
+    audit_by_no: dict[int, list[tuple[Any, Any]]] = {}
+    if ctx.audit_ok:
+        for event in ctx.ops("model.call"):
+            number = safe_int(event["detail"].get("admitNo"), 1)
+            if number is not None:
+                audit_by_no.setdefault(number, []).append((event["session"], event["role"]))
+    progress_by_no: dict[int, list[tuple[Any, Any]]] = {}
+    if ctx.sources["progress"] == "ok" and ctx.index.progress.available:
+        for event in ctx.index.progress.events:
+            if event["op"] != "model.call" or event["status"] in ("denied", "unknown"):
+                continue
+            number = safe_int(event["detail"].get("admitNo"), 1)
+            if number is not None:
+                progress_by_no.setdefault(number, []).append((event["session"], event["role"]))
+    for number, record in calls.items():
+        if not isinstance(record, dict):
+            continue
+        rec_session = text_key(record.get("sessionID"))
+        rec_role = text_key(record.get("role"))
+        for session, role in (*audit_by_no.get(number, []), *progress_by_no.get(number, [])):
+            if rec_session is not None and session is not None and rec_session != session:
+                return True
+            if rec_role is not None and role is not None and rec_role != role:
+                return True
+    return False
+
+
+def raw_admission_conflict(ctx: ReplayContext) -> bool:
+    """Detect admission identity conflicts or same-seq variants that stream binding removed before later checks saw them."""
+    audit_raw = ctx.snap.audit if isinstance(ctx.snap.audit, list) else []
+    progress_raw = ctx.snap.progress if isinstance(ctx.snap.progress, list) else []
+    run_id = ctx.index.run_id
+
+    def audit_candidate(row: Any) -> bool:
+        return isinstance(row, dict) and row.get("op") == "model.call" and row.get("allow") is not False
+
+    def progress_candidate(row: Any) -> bool:
+        if not isinstance(row, dict) or row.get("op") != "model.call":
+            return False
+        return row.get("status") not in ("denied", "unknown")
+
+    def scan(rows: list[Any], progress: bool) -> tuple[dict[int, list[dict[str, Any]]], bool]:
+        by_seq: dict[int, list[tuple[str | None, bool, dict[str, Any] | None]]] = {}
+        conflict = False
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if progress:
+                if row.get("op") == "root.continuation":
+                    continue
+                run = row.get("runId")
+                if isinstance(run, str) and run and run_id is not None and run != run_id:
+                    continue
+            candidate = progress_candidate(row) if progress else audit_candidate(row)
+            seq = safe_int(row.get("seq"), 1)
+            if seq is None:
+                if candidate:
+                    conflict = True
+                continue
+            event = progress_event(row) if progress else audit_event(row)
+            if event is None and candidate:
+                conflict = True
+            # Keep every raw row of this seq (even malformed non-admission variants) for same-seq variant comparison.
+            by_seq.setdefault(seq, []).append((canonical_row(row), candidate, event))
+        parsed: dict[int, list[dict[str, Any]]] = {}
+        for seq, variants in by_seq.items():
+            events = [event for _, _, event in variants if event is not None]
+            if events:
+                parsed[seq] = events
+            if len(variants) > 1:
+                is_admission = any(
+                    candidate or (event is not None and (progress_candidate(event) if progress else audit_candidate(event)))
+                    for _, candidate, event in variants
+                )
+                first = variants[0][0]
+                if is_admission and (first is None or any(text != first for text, _, _ in variants)):
+                    conflict = True
+        return parsed, conflict
+
+    audit_by_seq, audit_conflict = scan(audit_raw, False)
+    progress_by_seq, progress_conflict = scan(progress_raw, True)
+    if audit_conflict or progress_conflict:
+        return True
+    if not audit_raw or not progress_raw:
+        return False
+    for seq in set(audit_by_seq) & set(progress_by_seq):
+        audit_ev = audit_by_seq[seq][0]
+        progress_ev = progress_by_seq[seq][0]
+        if not (audit_candidate(audit_ev) or progress_candidate(progress_ev)):
+            continue
+        if (audit_ev["op"] != progress_ev["op"] or audit_ev["session"] != progress_ev["session"]
+                or audit_ev["role"] != progress_ev["role"] or audit_ev["t"] != progress_ev["t"]
+                or audit_ev["allow"] != (progress_ev["status"] not in ("denied", "unknown"))):
+            return True
+    return False
+
+
+def admission_stream_conflict(ctx: ReplayContext) -> bool:
+    return (
+        audit_progress_admission_conflict(ctx)
+        or duplicate_audit_admissions(ctx)
+        or admission_record_conflict(ctx, ctx.model_calls)
+        or raw_admission_conflict(ctx)
+    )
+
+
+def admission_facts(ctx: ReplayContext) -> dict[str, Any]:
+    """Admission coverage over state, model-calls, audit and progress without allocating ranges from untrusted numbers."""
+    calls = ctx.model_calls
+    state = ctx.state if isinstance(ctx.state, dict) else None
+    state_admitted: int | None = None
+    admission_invalid = False
+    if state is not None and "admittedModelCalls" in state:
+        state_admitted = safe_int(state.get("admittedModelCalls"), 0)
+        if state_admitted is None:
+            admission_invalid = True
+    audit_call_events = ctx.ops("model.call") if ctx.audit_ok else []
+    audit_has_call = bool(audit_call_events)
+    audit_admits = [safe_int(event["detail"].get("admitNo"), 1) for event in audit_call_events]
+    audit_invalid_admit = any(number is None for number in audit_admits)
+    audit_numbers = {number for number in audit_admits if number is not None}
+    audit_call_seqs = {event["seq"] for event in audit_call_events}
+    audit_duplicate = duplicate_audit_admissions(ctx)
+    progress_available = ctx.sources["progress"] == "ok" and ctx.index.progress.available
+    progress_events = ctx.index.progress.events if progress_available else []
+    progress_call_events = [
+        event for event in progress_events if event["op"] == "model.call" and event["status"] == "observed"
+    ]
+    progress_bad_call_status = any(
+        event["op"] == "model.call" and event["status"] not in ("observed", "denied", "unknown")
+        for event in progress_events
+    )
+    progress_has_call = bool(progress_call_events)
+    progress_admits = [safe_int(event["detail"].get("admitNo"), 1) for event in progress_call_events]
+    progress_invalid_admit = any(number is None for number in progress_admits)
+    progress_numbers = {number for number in progress_admits if number is not None}
+    progress_admit_counts: dict[int, int] = {}
+    for number in progress_admits:
+        if number is not None:
+            progress_admit_counts[number] = progress_admit_counts.get(number, 0) + 1
+    progress_duplicate_admit = any(count > 1 for count in progress_admit_counts.values())
+    progress_call_seqs = {event["seq"] for event in progress_call_events}
+    call_numbers = set(calls) if calls is not None else set()
+    call_contiguous = not call_numbers or len(call_numbers) == max(call_numbers)
+    call_state_ok = True
+    if state_admitted is not None:
+        call_state_ok = len(call_numbers) == state_admitted and (max(call_numbers) if call_numbers else 0) == state_admitted
+    audit_contiguous = not audit_numbers or len(audit_numbers) == max(audit_numbers)
+    audit_over_state = state_admitted is not None and max(audit_numbers, default=0) > state_admitted
+    missing_admit = calls is not None and any(number is not None and number not in calls for number in audit_admits)
+    audit_call_gap = audit_has_call and calls is not None and audit_numbers != call_numbers
+    progress_call_gap = progress_has_call and calls is not None and progress_numbers != call_numbers
+    seq_mismatch = (
+        ctx.audit_ok and progress_available and (audit_has_call or progress_has_call)
+        and audit_call_seqs != progress_call_seqs
+    )
+    conflict = admission_stream_conflict(ctx)
+    coverage_lossy = (
+        conflict
+        or admission_invalid
+        or not call_contiguous
+        or not call_state_ok
+        or (ctx.audit_ok and (
+            audit_invalid_admit or audit_duplicate or missing_admit or audit_call_gap
+            or not audit_contiguous or audit_over_state or (audit_has_call and calls == {})
+        ))
+        or (progress_available and (
+            progress_invalid_admit or progress_duplicate_admit or progress_call_gap or seq_mismatch or progress_bad_call_status
+        ))
+    )
+    return {
+        "state_admitted": state_admitted, "admission_invalid": admission_invalid,
+        "audit_call_events": audit_call_events, "audit_has_call": audit_has_call,
+        "audit_admits": audit_admits, "audit_invalid_admit": audit_invalid_admit,
+        "audit_numbers": audit_numbers, "audit_duplicate": audit_duplicate,
+        "missing_admit": missing_admit, "conflict": conflict, "coverage_lossy": coverage_lossy,
+        "progress_has_call": progress_has_call, "progress_bad_call_status": progress_bad_call_status,
+    }
+
+
+def replay_streams_verifiable(ctx: ReplayContext) -> bool:
+    """Audit and progress are complete, bound to one run and cross-checkable without loss."""
+    if not ctx.audit_ok or ctx.index.audit.lossy or ctx.audit_codes:
+        return False
+    progress = ctx.index.progress
+    if ctx.sources["progress"] != "ok" or not progress.available or progress.lossy:
+        return False
+    if any(code == "run_id_missing" for code, _, _ in progress.problems):
+        return False
+    if ctx.index.identity or ctx.index.join_problems or ctx.index.run_id is None:
+        return False
+    if admission_stream_conflict(ctx):
+        return False
+    return True
+
+
+def replay_context_pressure(ctx: ReplayContext, q: ReplayQuality) -> dict[str, Any] | None:
+    """V19 context pressure observation over model-calls and context.pressure audit events only."""
+    out: dict[str, Any] = {key: None for key in CONTEXT_PRESSURE_KEYS}
+    calls = ctx.model_calls
+    audit_ok = ctx.audit_ok
+    pressure_events = ctx.ops("context.pressure") if audit_ok else []
+    budget_enabled, budget_invalid = pressure_budget_state(ctx.state)
+    admission = admission_facts(ctx)
+    admission_conflict = admission["conflict"]
+    coverage_lossy = admission["coverage_lossy"]
+    model_lossy_active = calls is not None and ctx.model_lossy
+    admission_ready = (
+        not admission_conflict and not coverage_lossy and not admission["admission_invalid"] and not model_lossy_active
+    )
+    verifiable = replay_streams_verifiable(ctx)
+
+    event_count: int | None
+    if budget_invalid:
+        event_count = None
+    elif audit_ok and pressure_events:
+        event_count = ctx.known(len(pressure_events))
+    elif audit_ok and not pressure_events and verifiable and admission_ready and ctx.state is not None and budget_enabled:
+        event_count = 0
+    else:
+        event_count = None
+
+    has_model_v19 = calls is not None and any(
+        "promptUsage" in c or "requestMaxTokens" in c or "requestKind" in c for c in calls.values()
+    )
+
+    def add_common_codes(include_admission: bool = True) -> None:
+        if not audit_ok:
+            q.code(replay_source_code("audit", ctx.sources["audit"]))
+        else:
+            for code in ctx.audit_codes:
+                q.code(code)
+            if not verifiable and not ctx.audit_codes and not admission_conflict:
+                q.code("audit_lossy")
+        if ctx.sources["progress"] != "ok":
+            q.code(replay_source_code("progress", ctx.sources["progress"]))
+        if ctx.state is None:
+            q.code(replay_source_code("state", ctx.sources["state"]))
+        if budget_invalid or (include_admission and (admission_conflict or coverage_lossy or admission["admission_invalid"])):
+            q.code("malformed_record")
+
+    # Step 1: availability of the whole section is decided after the event result is known.
+    if calls is None and event_count is None:
+        q.unavailable(replay_source_code("modelCalls", ctx.sources["modelCalls"]))
+        add_common_codes(False)
+        return out
+    if calls == {} and ctx.model_lossy and event_count is None:
+        for code in ctx.model_codes:
+            q.code(code)
+        add_common_codes(False)
+        q.available = False
+        return out
+    if calls is not None and not has_model_v19 and event_count is None:
+        admission_signal = (
+            admission["audit_has_call"] or admission["progress_has_call"] or admission["conflict"]
+            or admission["progress_bad_call_status"] or admission["state_admitted"] not in (None, 0)
+        )
+        if calls == {} and admission_signal and (budget_enabled or budget_invalid or bool(pressure_events)):
+            for code in ctx.model_codes:
+                q.code(code)
+            add_common_codes(True)
+            return out
+        for code in ctx.model_codes:
+            q.code(code)
+        add_common_codes(False)
+        q.unavailable("field_absent")
+        return out
+
+    out["contextPressureEvents"] = event_count
+
+    # Event-side quality: source defects are never allowed to look complete.
+    add_common_codes()
+    if audit_ok and not pressure_events and not budget_invalid and not budget_enabled and has_model_v19:
+        q.code("event_absent")
+
+    if calls is None:
+        q.code(replay_source_code("modelCalls", ctx.sources["modelCalls"]))
+        return out
+
+    for code in ctx.model_codes:
+        q.code(code)
+
+    state_admitted = admission["state_admitted"]
+    admission_invalid = admission["admission_invalid"]
+    audit_has_call = admission["audit_has_call"]
+    reliable_zero = (
+        calls == {} and isinstance(ctx.state, dict) and state_admitted == 0
+        and verifiable and not audit_has_call and not coverage_lossy and not admission_invalid and not model_lossy_active
+    )
+    unconfirmed_empty = calls == {} and not reliable_zero
+
+    reported_pts: list[int] = []
+    reported_crs: list[int] = []
+    effective_vals: list[int] = []
+    prompt_absent = prompt_unavail = prompt_invalid = 0
+    mt_absent = mt_unobserved = mt_invalid = invalid_engine_count = 0
+    kind_absent = kind_unknown = kind_invalid = compaction_count = 0
+
+    for c in calls.values():
+        if "promptUsage" not in c:
+            prompt_absent += 1
+        else:
+            pu = c.get("promptUsage")
+            if not isinstance(pu, dict) or any(key not in pu for key in PROMPT_USAGE_KEYS):
+                prompt_invalid += 1
+                q.code("malformed_record")
+            elif pu.get("availability") == "unavailable":
+                if pu.get("promptTokens") is None and pu.get("cacheRead") is None and pu.get("cacheWrite") is None:
+                    prompt_unavail += 1
+                else:
+                    prompt_invalid += 1
+                    q.code("malformed_record")
+            elif pu.get("availability") == "reported":
+                pt = safe_int(pu.get("promptTokens"), 0)
+                cr = safe_int(pu.get("cacheRead"), 0)
+                cache_write = pu.get("cacheWrite")
+                cache_write_ok = cache_write is None or safe_int(cache_write, 0) is not None
+                obs = c.get("observedUsage")
+                obs_input = safe_int(obs.get("input"), 0) if isinstance(obs, dict) else None
+                obs_ok = isinstance(obs, dict) and obs.get("availability") == "reported" and obs_input is not None
+                if (pt is not None and cr is not None and pt >= cr and cache_write_ok and obs_ok
+                        and pt - cr == obs_input):
+                    reported_pts.append(pt)
+                    reported_crs.append(cr)
+                else:
+                    prompt_invalid += 1
+                    q.code("malformed_record")
+            else:
+                prompt_invalid += 1
+                q.code("malformed_record")
+
+        if "requestMaxTokens" not in c:
+            mt_absent += 1
+        else:
+            rmt = c.get("requestMaxTokens")
+            if not isinstance(rmt, dict) or any(key not in rmt for key in REQUEST_MAX_TOKENS_KEYS):
+                mt_invalid += 1
+                q.code("malformed_record")
+            else:
+                availability = rmt.get("availability")
+                host = safe_int(rmt.get("hostCap"), 1)
+                engine = rmt.get("engineMaxTokens")
+                engine_pos = safe_int(engine, 1)
+                effective = safe_int(rmt.get("effectiveMaxTokens"), 1)
+                if availability == "reported":
+                    if host is not None and engine_pos is not None and effective is not None and effective == min(engine_pos, host):
+                        effective_vals.append(effective)
+                    else:
+                        mt_invalid += 1
+                        q.code("malformed_record")
+                elif availability in ("host_cap_only", "invalid_engine_value"):
+                    if host is not None and effective is not None and engine is None and effective == host:
+                        effective_vals.append(effective)
+                        if availability == "invalid_engine_value":
+                            invalid_engine_count += 1
+                    else:
+                        mt_invalid += 1
+                        q.code("malformed_record")
+                elif availability == "unobserved":
+                    host_ok = rmt.get("hostCap") is None or host is not None
+                    if engine is None and rmt.get("effectiveMaxTokens") is None and host_ok:
+                        mt_unobserved += 1
+                    else:
+                        mt_invalid += 1
+                        q.code("malformed_record")
+                else:
+                    mt_invalid += 1
+                    q.code("malformed_record")
+
+        if "requestKind" not in c:
+            kind_absent += 1
+        else:
+            kind = c.get("requestKind")
+            if kind == "compaction":
+                compaction_count += 1
+            elif kind == "primary":
+                pass
+            elif kind == "unknown":
+                kind_unknown += 1
+            else:
+                kind_invalid += 1
+                q.code("malformed_record")
+
+    prompt_incomplete = (
+        ctx.model_lossy or coverage_lossy or admission_invalid or prompt_absent > 0 or prompt_invalid > 0
+    )
+    mt_incomplete = (
+        ctx.model_lossy or coverage_lossy or admission_invalid or mt_absent > 0 or mt_invalid > 0
+    )
+    kind_incomplete = (
+        ctx.model_lossy or coverage_lossy or admission_invalid or kind_absent > 0 or kind_invalid > 0 or kind_unknown > 0
+    )
+    if unconfirmed_empty:
+        prompt_incomplete = mt_incomplete = kind_incomplete = True
+
+    if prompt_absent > 0 or mt_absent > 0 or kind_absent > 0 or kind_unknown > 0:
+        q.code("field_absent")
+    if prompt_unavail > 0 or mt_unobserved > 0:
+        q.code("usage_unavailable")
+    if prompt_invalid > 0 or mt_invalid > 0 or kind_invalid > 0:
+        q.code("malformed_record")
+    if coverage_lossy or admission_invalid or admission_conflict:
+        q.code("malformed_record")
+    if unconfirmed_empty and not coverage_lossy and not admission_invalid and verifiable:
+        q.code("field_absent")
+
+    cache_total = sum(reported_crs)
+    if reported_crs and cache_total > MAX_SAFE_INTEGER:
+        q.code("invalid_aggregate")
+
+    # Observed max/min survive partial data, but they may come from different admissions and must not be combined
+    # into a single-request pressure judgement; Batch 4a execution correlation owns that.
+    out["maxPromptTokens"] = max(reported_pts) if reported_pts else None
+    out["totalCacheReadTokens"] = (
+        None if prompt_incomplete or prompt_unavail > 0 or not reported_crs or cache_total > MAX_SAFE_INTEGER else cache_total
+    )
+    out["callsWithPromptUsage"] = known(len(reported_pts), prompt_incomplete)
+    out["promptUsageUnavailableCalls"] = known(prompt_unavail, prompt_incomplete)
+    out["minEffectiveMaxTokens"] = min(effective_vals) if effective_vals else None
+    out["maxTokensUnavailableCalls"] = known(mt_unobserved, mt_incomplete)
+    out["invalidEngineMaxTokensCalls"] = known(invalid_engine_count, mt_incomplete)
+    out["compactionCalls"] = known(compaction_count, kind_incomplete)
+    return out
+
+
 REPLAY_BUILDERS = {"truncation": replay_truncation, "jobBurn": replay_job_burn, "evidenceReadability": replay_evidence_readability,
                    "scopeAndProvenance": replay_scope_provenance, "postCriticWrites": replay_post_critic, "stopReadiness": replay_stop_readiness,
                    "knowledgeFunnel": replay_knowledge_funnel}
+REPLAY_BUILDERS_V2 = {**REPLAY_BUILDERS, "contextPressure": replay_context_pressure}
 
 
-def replay_metrics(snap: RunSnapshot) -> dict[str, Any]:
+def replay_metrics(snap: RunSnapshot, version: int = 1) -> dict[str, Any]:
     """The `replayMetrics` object of one run. It never changes another field of the report and never raises with run data in the message."""
-    qualities = {section: ReplayQuality() for section in REPLAY_SECTIONS}
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unsupported replay_version")
+    schema = REPLAY_SCHEMA if version == 1 else REPLAY_SCHEMA_V2
+    section_names = REPLAY_SECTIONS if version == 1 else REPLAY_SECTIONS_V2
+    qualities = {section: ReplayQuality() for section in section_names}
     sources = {key: "missing" for key in REPLAY_SOURCE_KEYS}
     try:
         ctx = ReplayContext(snap)
         sources = ctx.sources
         sections = {section: REPLAY_BUILDERS[section](ctx, qualities[section]) for section in REPLAY_SECTIONS}
+        if version == 2:
+            try:
+                sections["contextPressure"] = REPLAY_BUILDERS_V2["contextPressure"](
+                    ctx, qualities["contextPressure"]
+                )
+            except Exception:
+                q_cp = ReplayQuality()
+                q_cp.unavailable("replay_failed")
+                qualities["contextPressure"] = q_cp
+                sections["contextPressure"] = None
     except Exception:  # A shape nobody foresaw: its fixed code only, the exception text may quote run data.
-        qualities = {section: ReplayQuality() for section in REPLAY_SECTIONS}
+        qualities = {section: ReplayQuality() for section in section_names}
         for q in qualities.values():
             q.unavailable("replay_failed")
-        sections = {section: None for section in REPLAY_SECTIONS}
-    return {"schema": REPLAY_SCHEMA, "sources": sources, "quality": {s: qualities[s].shape() for s in REPLAY_SECTIONS}, **sections}
+        sections = {section: None for section in section_names}
+    return {"schema": schema, "sources": sources, "quality": {s: qualities[s].shape() for s in section_names}, **sections}
 
 
 def render_replay(position: int, metrics: dict[str, Any]) -> list[str]:
     """Markdown of one run's replay metrics, named by its position in the input; printed after the main table and any diagnostics."""
+    section_names = REPLAY_SECTIONS_V2 if metrics.get("schema") == REPLAY_SCHEMA_V2 else REPLAY_SECTIONS
     lines = [f"### Replay metrics: run #{position}", ""]
     lines += table(["Source", "Status"], [[key, metrics["sources"][key]] for key in REPLAY_SOURCE_KEYS])
-    lines += table(["Section", "Quality", "Codes"], [[s, metrics["quality"][s]["status"], ", ".join(metrics["quality"][s]["codes"]) or "-"] for s in REPLAY_SECTIONS])
+    lines += table(["Section", "Quality", "Codes"], [[s, metrics["quality"][s]["status"], ", ".join(metrics["quality"][s]["codes"]) or "-"] for s in section_names])
     rows: list[list[Any]] = []
 
     def flatten(prefix: str, value: Any) -> None:
@@ -2390,7 +3027,7 @@ def render_replay(position: int, metrics: dict[str, Any]) -> list[str]:
         else:
             rows.append([prefix, value])
 
-    for section in REPLAY_SECTIONS:
+    for section in section_names:
         if metrics[section] is not None:
             flatten(section, metrics[section])
     lines += table(["Metric", "Value"], rows)
@@ -3087,6 +3724,229 @@ def self_test_replay(root: Path) -> None:
     assert all(failed["quality"][s] == {"status": "unavailable", "codes": ["replay_failed"]} and failed[s] is None for s in REPLAY_SECTIONS), failed
     assert render_replay(1, failed)
 
+    # V19 replay-metrics/v2: thresholds, old/Batch 2a degradation, exact values and section failure isolation.
+    for ratio, expected in ((0.5, (False, True)), (0.5001, (True, False)), (0.99, (True, False)), (0.9901, (False, True)),
+                            (True, (False, True)), (None, (False, True)), ("0.75", (False, True)), (float("nan"), (False, True)),
+                            (float("inf"), (False, True)), (10**400, (False, True))):
+        assert pressure_budget_state({"budget": {"contextPressureWarnRatio": ratio}}) == expected, ratio
+    for value, expected in ((255, (False, True)), (256, (True, False)), (16384, (True, False)), (16385, (False, True)),
+                            (True, (False, True)), (None, (False, True)), ("2048", (False, True)), (256.0, (False, True)), (10**400, (False, True))):
+        assert pressure_budget_state({"budget": {"contextPressureMinMaxTokens": value}}) == expected, value
+    assert pressure_budget_state({"budget": {"contextPressureWarnRatio": 0.75, "contextPressureMinMaxTokens": 255}}) == (False, True)
+    assert pressure_budget_state({"budget": {}}) == (False, False)
+    assert is_valid_pressure_budget({"budget": {"contextPressureWarnRatio": 0.75}}) is True
+
+    def write_calls(run: SyntheticRun, records: list[Any]) -> Path:
+        out = run.write()
+        (out / "evidence" / "model-calls.json").write_text(json.dumps(records), encoding="utf-8")
+        (out / "evidence" / "tool-resources.json").write_text("[]", encoding="utf-8")
+        return out
+
+    def v2_run(label: str, *, thresholds: bool, events: int = 0, records: list[Any] | None = None, admitted: int | None = None) -> Path:
+        run = SyntheticRun(root, label)
+        run.calls(run.call(1, 1, 5), run.call(2, 6, 9))
+        if thresholds:
+            run.state["budget"].update(contextPressureWarnRatio=0.75, contextPressureMinMaxTokens=2048)
+        if admitted is not None:
+            run.state["admittedModelCalls"] = admitted
+        for i in range(events):
+            run.log(9.1 + i * 0.1, "context.pressure", "root", "coordinator", {"promptTokens": 130, "note": marker})
+        run.finish(10)
+        if records is None:
+            records = [
+                {"admitNo": 1, "sessionID": "root", "role": "coordinator", "finish": "stop",
+                 "observedUsage": {"availability": "reported", "input": 100, "output": 5, "reasoning": 0},
+                 "promptUsage": {"availability": "reported", "promptTokens": 130, "cacheRead": 30, "cacheWrite": None},
+                 "requestMaxTokens": {"availability": "reported", "hostCap": 1000, "engineMaxTokens": 500, "effectiveMaxTokens": 500},
+                 "requestKind": "primary"},
+                {"admitNo": 2, "sessionID": "root", "role": "coordinator", "finish": "stop",
+                 "observedUsage": {"availability": "reported", "input": 50, "output": 5, "reasoning": 0},
+                 "promptUsage": {"availability": "reported", "promptTokens": 70, "cacheRead": 20, "cacheWrite": 5},
+                 "requestMaxTokens": {"availability": "host_cap_only", "hostCap": 800, "engineMaxTokens": None, "effectiveMaxTokens": 800},
+                 "requestKind": "compaction"},
+            ]
+        return write_calls(run, records)
+
+    healthy_v2_dir = v2_run("replay-v2-healthy", thresholds=True, admitted=2)
+    v2 = analyze_run(healthy_v2_dir, False, True, 2)["replayMetrics"]
+    v1 = analyze_run(healthy_v2_dir, False, True, 1)["replayMetrics"]
+    assert list(v2) == ["schema", "sources", "quality", *REPLAY_SECTIONS_V2] and v2["schema"] == REPLAY_SCHEMA_V2, v2
+    assert list(v2["quality"]) == list(REPLAY_SECTIONS_V2) and v2["quality"]["contextPressure"] == {"status": "complete", "codes": []}, v2
+    assert v2["contextPressure"] == {
+        "maxPromptTokens": 130, "totalCacheReadTokens": 50, "callsWithPromptUsage": 2, "promptUsageUnavailableCalls": 0,
+        "minEffectiveMaxTokens": 500, "maxTokensUnavailableCalls": 0, "invalidEngineMaxTokensCalls": 0,
+        "compactionCalls": 1, "contextPressureEvents": 0,
+    }, v2["contextPressure"]
+    assert list(v2["contextPressure"]) == list(CONTEXT_PRESSURE_KEYS)
+    assert {s: v2[s] for s in REPLAY_SECTIONS} == {s: v1[s] for s in REPLAY_SECTIONS}
+    assert {s: v2["quality"][s] for s in REPLAY_SECTIONS} == {s: v1["quality"][s] for s in REPLAY_SECTIONS}
+    assert "| contextPressure | complete | - |" in "\n".join(render_replay(1, v2))
+    assert "| contextPressure.maxPromptTokens | 130 |" in "\n".join(render_replay(1, v2))
+    events_v2 = analyze_run(v2_run("replay-v2-events", thresholds=True, events=2, admitted=2), False, True, 2)["replayMetrics"]
+    assert events_v2["contextPressure"]["contextPressureEvents"] == 2 and events_v2["quality"]["contextPressure"]["status"] == "complete", events_v2
+
+    # Batch 2a run: V19 model fields exist, no threshold/event -> partial with event_absent and null event count.
+    batch2a = analyze_run(v2_run("replay-v2-batch2a", thresholds=False, admitted=2), False, True, 2)["replayMetrics"]
+    assert batch2a["contextPressure"]["contextPressureEvents"] is None
+    assert batch2a["quality"]["contextPressure"] == {"status": "partial", "codes": ["event_absent"]}, batch2a
+    assert batch2a["contextPressure"]["maxPromptTokens"] == 130 and batch2a["contextPressure"]["totalCacheReadTokens"] == 50
+
+    # M1: an invalid threshold (even beside a legal one and an event) is malformed and never yields an event count.
+    bad_budget_run = SyntheticRun(root, "replay-v2-bad-budget")
+    bad_budget_run.calls(bad_budget_run.call(1, 1, 5))
+    bad_budget_run.state["budget"].update(contextPressureWarnRatio=0.75, contextPressureMinMaxTokens=255)
+    bad_budget_run.state["admittedModelCalls"] = 1
+    bad_budget_run.log(6, "context.pressure", "root", "coordinator", {"promptTokens": 10})
+    bad_budget_run.finish(10)
+    bad_budget_dir = write_calls(bad_budget_run, [
+        {"admitNo": 1, "sessionID": "root", "role": "coordinator", "finish": "stop",
+         "observedUsage": {"availability": "reported", "input": 10, "output": 5, "reasoning": 0},
+         "promptUsage": {"availability": "reported", "promptTokens": 10, "cacheRead": 0, "cacheWrite": None},
+         "requestMaxTokens": {"availability": "reported", "hostCap": 1000, "engineMaxTokens": 500, "effectiveMaxTokens": 500},
+         "requestKind": "primary"},
+    ])
+    bad_budget = analyze_run(bad_budget_dir, False, True, 2)["replayMetrics"]
+    assert bad_budget["contextPressure"]["contextPressureEvents"] is None
+    assert bad_budget["quality"]["contextPressure"] == {"status": "partial", "codes": ["malformed_record"]}, bad_budget
+
+    # Historical run without V19 fields, and an empty model-calls.json: whole section unavailable(field_absent), never 0.
+    old_records = [{"admitNo": 1, "finish": "stop", "role": "coordinator",
+                    "observedUsage": {"availability": "reported", "input": 10, "output": 5, "reasoning": 0}}]
+    old_v2 = analyze_run(v2_run("replay-v2-old", thresholds=False, records=old_records), False, True, 2)["replayMetrics"]
+    empty_v2 = analyze_run(v2_run("replay-v2-empty", thresholds=False, records=[]), False, True, 2)["replayMetrics"]
+    for legacy in (old_v2, empty_v2):
+        assert legacy["quality"]["contextPressure"] == {"status": "unavailable", "codes": ["field_absent"]}, legacy
+        assert legacy["contextPressure"] == {key: None for key in CONTEXT_PRESSURE_KEYS}, legacy
+    assert {s: old_v2[s] for s in REPLAY_SECTIONS} == {s: analyze_run(v2_run("replay-v2-old", thresholds=False, records=old_records), False, True, 1)["replayMetrics"][s] for s in REPLAY_SECTIONS}
+
+    # Isolation: a throwing contextPressure builder never contaminates the first seven sections and never leaks its message.
+    snap_v2 = RunSnapshot(healthy_v2_dir.resolve(), True)
+    normal_v2 = replay_metrics(snap_v2, 2)
+    normal_v1 = replay_metrics(snap_v2, 1)
+    original_builder = REPLAY_BUILDERS_V2["contextPressure"]
+
+    def exploding_builder(_ctx: ReplayContext, _q: ReplayQuality) -> dict[str, Any]:
+        raise RuntimeError(marker)
+
+    try:
+        REPLAY_BUILDERS_V2["contextPressure"] = exploding_builder
+        isolated = replay_metrics(snap_v2, 2)
+    finally:
+        REPLAY_BUILDERS_V2["contextPressure"] = original_builder
+    assert isolated["contextPressure"] is None
+    assert isolated["quality"]["contextPressure"] == {"status": "unavailable", "codes": ["replay_failed"]}, isolated
+    assert {s: isolated[s] for s in REPLAY_SECTIONS} == {s: normal_v1[s] for s in REPLAY_SECTIONS}
+    assert {s: isolated["quality"][s] for s in REPLAY_SECTIONS} == {s: normal_v1["quality"][s] for s in REPLAY_SECTIONS}
+    assert marker not in json.dumps(isolated) and marker not in "\n".join(render_replay(1, isolated))
+    assert render_replay(1, isolated)
+    assert replay_metrics(snap_v2, 2) == normal_v2
+
+    for bad_version in (True, False, 0, 3, 1.5, "1", None):
+        try:
+            replay_metrics(snap_v2, bad_version)  # type: ignore[arg-type]
+        except ValueError as exc:
+            assert str(exc) == "unsupported replay_version", exc
+        else:
+            raise AssertionError(f"unsupported replay version accepted: {bad_version!r}")
+    for call_args in ((healthy_v2_dir, False, True, 3), (healthy_v2_dir, False, False, 2)):
+        try:
+            analyze_run(*call_args)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid analyze_run replay arguments accepted: {call_args!r}")
+
+
+def self_test_workbook_invalidates(root: Path) -> None:
+    """V19 B2b: TS/Python identical event sequence for invalidates folding, review closure, restoration and bounds."""
+    main = SyntheticRun(root, "inv-main")
+
+    def entry(run: SyntheticRun, t: Any, challenge: str, detail: dict[str, Any]) -> int:
+        return run.log(t, "workbook.entry", "solver-a", "domain-solver", {"challenge": challenge, "sequence": len(run.audit) + 1, **detail})
+
+    def critic(run: SyntheticRun, t: Any, detail: dict[str, Any]) -> int:
+        return run.log(t, "progress.note", "critic", "recovery-critic", {"stage": "recovery", "route": "continue", "summary": "synthetic review", **detail})
+
+    entry(main, 2, "X", {"slot": "refuted", "id": 10, "scope_present": False, "tested_non_exec": 1, "premises_tested": 0, "premises_assumed": 1})
+    entry(main, 3, "Y", {"slot": "refuted", "id": 10, "scope_present": False, "tested_non_exec": 0, "premises_tested": 0, "premises_assumed": 1})
+    entry(main, 4, "X", {"slot": "facts", "id": 20, "invalidates": [10], "evidence_kinds": ["http"], "provenance_tier": "exec"})
+    critic(main, 5, {"challenge": "X", "reviewed_ids": [10]})
+    entry(main, 6, "X", {"slot": "hypotheses", "status": "refuted", "id": 12, "scope_present": True})
+    entry(main, 7, "X", {"slot": "facts", "id": 21, "invalidates": [10, 12], "evidence_kinds": ["job"], "provenance_tier": "exec"})
+    entry(main, 8, "X", {"slot": "facts", "id": 22, "supersedes": 20, "invalidates": [10], "evidence_kinds": ["http"], "provenance_tier": "exec"})
+    entry(main, 9, "X", {"slot": "facts", "id": 23, "supersedes": 21, "evidence_kinds": ["job"], "provenance_tier": "exec"})
+    entry(main, 10, "X", {"slot": "facts", "id": 24, "supersedes": 22, "evidence_kinds": ["http"], "provenance_tier": "exec"})
+    critic(main, 11, {"challenge": "X", "reviewed_ids": [10]})
+    critic(main, 12, {"challenge": "X", "review_mode": "stop_review"})
+    critic(main, 13, {"challenge": "X"})
+    entry(main, 14, "X", {"slot": "refuted", "id": 13, "scope_present": False, "tested_non_exec": 1})
+    entry(main, 15, "X", {"slot": "facts", "id": 25, "invalidates": [13]})
+    entry(main, 16, "X", {"slot": "refuted", "id": 14, "scope_present": False})
+    entry(main, 17, "X", {"slot": "facts", "id": 26, "invalidates": [14, "evil"]})
+    entry(main, 18, "X", {"slot": "facts", "id": 27, "invalidates": [27]})
+    entry(main, 19, "X", {"slot": "facts", "id": 28, "invalidates": [10, 11, 12, 13, 14]})
+    entry(main, 20, "X", {"slot": "facts", "id": 29, "invalidates": [999]})
+    main.log(21, "stop.readiness", "root", "coordinator", {"status": "blocked", "remainingMs": 1000, "activeChannels": False,
+                                                           "skipReviewUsedWithActiveChannels": False, "blockers": {"unreviewed_refutations": 3}})
+    main.finish(30)
+    main_dir = main.write()
+    metrics = analyze_run(main_dir, False, True, 1)["replayMetrics"]
+    assert metrics["quality"]["scopeAndProvenance"]["status"] == "complete", metrics
+    assert metrics["scopeAndProvenance"]["refutationsMissingScope"] == 3, metrics
+    assert metrics["scopeAndProvenance"]["testedNonExecEntries"] == 1, metrics
+    assert metrics["scopeAndProvenance"]["openHypothesesWithoutTest"] == 0, metrics
+    assert metrics["postCriticWrites"]["lastCriticSeqCount"] == 1, metrics
+    assert metrics["postCriticWrites"]["postCriticEntryIds"] == 7, metrics
+    assert metrics["postCriticWrites"]["postCriticClosedQuestionIds"] == 0, metrics
+    assert metrics["postCriticWrites"]["skipReviewUsedWithActiveChannels"] is False, metrics
+    _, terminal = workbook_entries(ReplayContext(RunSnapshot(main_dir.resolve(), True)))
+    by_key = {(x["challenge"], x["id"]): x for x in terminal}
+    assert by_key[("X", 10)]["invalidated_by"] == [] and by_key[("X", 10)]["effective_seq"] == 10
+    assert by_key[("Y", 10)]["invalidated_by"] == [] and by_key[("Y", 10)]["effective_seq"] == 3
+    assert by_key[("X", 12)]["invalidated_by"] == [] and by_key[("X", 12)]["effective_seq"] == 9
+    assert by_key[("X", 13)]["invalidated_by"] == [(25, 15)] and by_key[("X", 13)]["effective_seq"] == 14
+    assert by_key[("X", 14)]["invalidated_by"] == [] and by_key[("X", 14)]["effective_seq"] == 16
+    assert all(("X", superseded) not in by_key for superseded in (20, 21, 22))
+
+    # More than 16 post-Critic refutations: every terminal entry stays pending (no silent truncation in the replay count).
+    many = SyntheticRun(root, "inv-many")
+    critic(many, 2, {"challenge": "X"})
+    for i in range(18):
+        entry(many, 3 + i, "X", {"slot": "refuted", "id": 100 + i, "scope_present": True})
+    many.finish(30)
+    many_dir = many.write()
+    many_metrics = analyze_run(many_dir, False, True, 1)["replayMetrics"]
+    assert many_metrics["postCriticWrites"]["postCriticEntryIds"] == 18, many_metrics
+    _, many_terminal = workbook_entries(ReplayContext(RunSnapshot(many_dir.resolve(), True)))
+    assert len(many_terminal) == 18
+
+    # More than 8 invalidating sources: internal invalidated_by keeps all of them sorted by source id.
+    sources = SyntheticRun(root, "inv-sources")
+    entry(sources, 2, "X", {"slot": "refuted", "id": 300, "scope_present": True})
+    for i in range(10):
+        entry(sources, 3 + i, "X", {"slot": "facts", "id": 301 + i, "invalidates": [300]})
+    sources.finish(30)
+    sources_dir = sources.write()
+    _, source_terminal = workbook_entries(ReplayContext(RunSnapshot(sources_dir.resolve(), True)))
+    target = next(x for x in source_terminal if x["id"] == 300)
+    assert [inv_id for inv_id, _ in target["invalidated_by"]] == list(range(301, 311)), target
+    assert target["effective_seq"] == 2, target
+
+    # Wrong-challenge reviews and a mode without reviewed_ids never clear a pending entry.
+    wrong = SyntheticRun(root, "inv-wrong")
+    wrong.log(2, "progress.note", "critic", "recovery-critic", {"stage": "recovery", "route": "continue", "summary": "prior Y review", "challenge": "Y"})
+    entry(wrong, 3, "Y", {"slot": "refuted", "id": 400, "scope_present": True})
+    wrong.log(4, "progress.note", "critic", "recovery-critic", {"stage": "recovery", "route": "continue", "summary": "wrong challenge X", "challenge": "X"})
+    wrong.log(5, "progress.note", "critic", "recovery-critic", {"stage": "recovery", "route": "continue", "summary": "mode without ids", "challenge": "Y", "review_mode": "stop_review"})
+    wrong.finish(30)
+    wrong_dir = wrong.write()
+    wrong_metrics = analyze_run(wrong_dir, False, True, 1)["replayMetrics"]
+    assert wrong_metrics["postCriticWrites"]["postCriticEntryIds"] == 1, wrong_metrics
+    wrong.log(6, "progress.note", "critic", "recovery-critic", {"stage": "recovery", "route": "continue", "summary": "legacy Y review", "challenge": "Y"})
+    cleared_dir = wrong.write()
+    cleared_metrics = analyze_run(cleared_dir, False, True, 1)["replayMetrics"]
+    assert cleared_metrics["postCriticWrites"]["postCriticEntryIds"] == 0, cleared_metrics
+
 
 def self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="post-fix-verify-self-") as tmp:
@@ -3437,7 +4297,7 @@ def self_test() -> None:
             assert f"| unknown | {shown} |" in s_md and "SYNTH-STATE-MARKER" not in json.dumps(s) + s_md, s_md
 
         # V13: `check --diagnostics` over fictional runs in the launcher's shape.
-        for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_concurrency, self_test_sources, self_test_replay):
+        for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_concurrency, self_test_sources, self_test_replay, self_test_workbook_invalidates):
             check(root)
 
     print("self-test ok")
@@ -3465,7 +4325,9 @@ def main() -> int:
     p_chk.add_argument("--repo", default=".", help="Repository path (used with --manifest).")
     p_chk.add_argument("--format", choices=("md", "json"), default="md")
     p_chk.add_argument("--diagnostics", action="store_true", help="Append timing, lifecycle, tool, termination and concurrency diagnostics per run.")
-    p_chk.add_argument("--replay-metrics", action="store_true", help="Append the replay-metrics/v1 failure indicators per run (six fixed sources).")
+    p_chk.add_argument("--replay-metrics", action="store_true", help="Append replay metrics per run (six fixed sources; default v1).")
+    p_chk.add_argument("--replay-metrics-version", choices=("1", "2"), default=None,
+                       help="Replay metrics schema version (1 or 2; requires --replay-metrics).")
 
     args = parser.parse_args()
     if args.cmd == "snapshot":
@@ -3485,7 +4347,10 @@ def main() -> int:
         return 0 if res["ok"] else 1
 
     if args.cmd == "check":
-        report: dict[str, Any] = {"runs": [analyze_run(Path(p), args.diagnostics, args.replay_metrics) for p in args.run_dirs]}
+        if args.replay_metrics_version is not None and not args.replay_metrics:
+            parser.error("--replay-metrics-version requires --replay-metrics")
+        replay_version = int(args.replay_metrics_version) if args.replay_metrics_version is not None else 1
+        report: dict[str, Any] = {"runs": [analyze_run(Path(p), args.diagnostics, args.replay_metrics, replay_version) for p in args.run_dirs]}
         exit_code = 0
         if args.manifest:
             mv = verify_manifest(Path(args.repo), Path(args.manifest))

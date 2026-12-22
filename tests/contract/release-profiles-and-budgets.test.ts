@@ -18,11 +18,11 @@ vi.mock('../../apps/launcher/src/control-rpc.js', async importOriginal => {
 });
 
 import {
-  concurrencyBudgetError, dispatchReserveFits, effectiveContext, loadReleaseProfile, offlineKnowledgeGuidanceEnabled
+  CONTEXT_PRESSURE_MIN_MAX_TOKENS, CONTEXT_PRESSURE_WARN_RATIO, concurrencyBudgetError, dispatchReserveFits, effectiveContext, hardeningBudgetError, loadReleaseProfile, offlineKnowledgeGuidanceEnabled
 } from '../../apps/cli/src/composition/releaseProfile.js';
 import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
-import { launch } from '../../apps/launcher/src/launch.js';
+import { extractModelContextLimits, launch } from '../../apps/launcher/src/launch.js';
 import { effectiveModelReliability, MAX_TIMER_MS } from '../../apps/launcher/src/model-reliability.js';
 import { CLOSURE_CAP_EXPECTED, EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
@@ -755,5 +755,172 @@ describe('V18 launch() forwarding and stop readiness', () => {
     const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
     for (const name of shipped) for (const key of V18_FIELDS) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, `${name} ${key}`).not.toHaveProperty(key);
     for (const key of V18_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// V19 Batch 4a: context pressure warning budget, model context limit extraction and constructor normalization.
+
+const V4A_FIELDS = ['contextPressureWarnRatio', 'contextPressureMinMaxTokens'] as const;
+const v4aProfile = (budget: Record<string, unknown>) =>
+  syntheticProfile({ profileId: 'synthetic-v4a', base: { wallClockMs: 700_000, maxSteps: 5, maxToolJobs: 2, maxObservableTokens: 10_000 }, budget });
+
+describe('V19 Batch 4a context pressure budget: schema, loader and ControlService agree', () => {
+  const budgetSchema = () => readJson('config/release-profile.schema.json').properties.budget;
+  const base = readJson('config/release-profile.eval-smoke.example.json');
+
+  it('exports the exact bounds and declares both optional schema fields without pairing rules', () => {
+    expect(CONTEXT_PRESSURE_WARN_RATIO).toEqual({ exclusiveMin: 0.5, max: 0.99 });
+    expect(CONTEXT_PRESSURE_MIN_MAX_TOKENS).toEqual({ min: 256, max: 16_384 });
+    const budget = budgetSchema();
+    expect(budget.properties.contextPressureWarnRatio).toMatchObject({ type: 'number', exclusiveMinimum: 0.5, maximum: 0.99 });
+    expect(budget.properties.contextPressureMinMaxTokens).toMatchObject({ type: 'integer', minimum: 256, maximum: 16384 });
+    expect(budget.required).not.toContain('contextPressureWarnRatio');
+    expect(budget.required).not.toContain('contextPressureMinMaxTokens');
+    expect(budget.dependentRequired).not.toHaveProperty('contextPressureWarnRatio');
+    expect(budget.dependentRequired).not.toHaveProperty('contextPressureMinMaxTokens');
+    expect(budget.if).not.toHaveProperty('properties.contextPressureWarnRatio');
+  });
+
+  it('validates contextPressureWarnRatio boundaries identically in schema, loader and constructor', async () => {
+    for (const ok of [0.5001, 0.75, 0.99]) {
+      const p = structuredClone(base); p.budget.contextPressureWarnRatio = ok;
+      expect(validate(schema, p), String(ok)).toEqual([]);
+      expect((await load({ contextPressureWarnRatio: ok })).budget.contextPressureWarnRatio).toBe(ok);
+      expect(() => construct({ contextPressureWarnRatio: ok })).not.toThrow();
+    }
+    for (const bad of [0.5, 0.9901, 1, 0, -0.8, '0.75', true, null, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const p = structuredClone(base); p.budget.contextPressureWarnRatio = bad;
+      expect(validate(schema, p).length, String(bad)).toBeGreaterThan(0);
+      expect(hardeningBudgetError({ ...base.budget, contextPressureWarnRatio: bad }), String(bad)).toBe('budget.contextPressureWarnRatio');
+      expect(() => construct({ contextPressureWarnRatio: bad }), String(bad)).toThrow('invalid budget.contextPressureWarnRatio');
+      await expect(load({ contextPressureWarnRatio: bad }), String(bad)).rejects.toThrow('invalid budget.contextPressureWarnRatio');
+    }
+  });
+
+  it('validates contextPressureMinMaxTokens boundaries identically in schema, loader and constructor', async () => {
+    for (const ok of [256, 2048, 16_384]) {
+      const p = structuredClone(base); p.budget.contextPressureMinMaxTokens = ok;
+      expect(validate(schema, p), String(ok)).toEqual([]);
+      expect((await load({ contextPressureMinMaxTokens: ok })).budget.contextPressureMinMaxTokens).toBe(ok);
+      expect(() => construct({ contextPressureMinMaxTokens: ok })).not.toThrow();
+    }
+    for (const bad of [255, 16_385, 2048.5, 0, -1, '2048', true, null, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const p = structuredClone(base); p.budget.contextPressureMinMaxTokens = bad;
+      expect(validate(schema, p).length, String(bad)).toBeGreaterThan(0);
+      expect(hardeningBudgetError({ ...base.budget, contextPressureMinMaxTokens: bad }), String(bad)).toBe('budget.contextPressureMinMaxTokens');
+      expect(() => construct({ contextPressureMinMaxTokens: bad }), String(bad)).toThrow('invalid budget.contextPressureMinMaxTokens');
+      await expect(load({ contextPressureMinMaxTokens: bad }), String(bad)).rejects.toThrow('invalid budget.contextPressureMinMaxTokens');
+    }
+  });
+
+  it('both fields are independently optional and absent by default', async () => {
+    const none = (await load({})).budget as unknown as Record<string, unknown>;
+    for (const key of V4A_FIELDS) expect(none[key], key).toBeUndefined();
+    const ratioOnly = (await load({ contextPressureWarnRatio: 0.75 })).budget;
+    expect(ratioOnly.contextPressureWarnRatio).toBe(0.75);
+    expect(ratioOnly.contextPressureMinMaxTokens).toBeUndefined();
+    const tokensOnly = (await load({ contextPressureMinMaxTokens: 2048 })).budget;
+    expect(tokensOnly.contextPressureWarnRatio).toBeUndefined();
+    expect(tokensOnly.contextPressureMinMaxTokens).toBe(2048);
+    const both = (await load({ contextPressureWarnRatio: 0.99, contextPressureMinMaxTokens: 256 })).budget;
+    expect(both).toMatchObject({ contextPressureWarnRatio: 0.99, contextPressureMinMaxTokens: 256 });
+    for (const patch of [{ contextPressureWarnRatio: 0.75 }, { contextPressureMinMaxTokens: 2048 }, { contextPressureWarnRatio: 0.99, contextPressureMinMaxTokens: 256 }]) {
+      const p = structuredClone(base); Object.assign(p.budget, patch);
+      expect(validate(schema, p)).toEqual([]);
+    }
+    expect(() => construct({ contextPressureWarnRatio: 0.5001 })).not.toThrow();
+    expect(() => construct({ contextPressureMinMaxTokens: 16_384 })).not.toThrow();
+  });
+});
+
+describe('V19 Batch 4a launch forwarding and shipped profiles', () => {
+  async function launchedService(budget: Record<string, unknown>) {
+    const seen = answeringEngine();
+    const p = v4aProfile(budget);
+    mkdirSync(join(p.dir, 'runs'));
+    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    return seen() as any;
+  }
+
+  it('forwards only the configured 4a budget fields and leaves absent ones undefined', async () => {
+    const both = await launchedService({ contextPressureWarnRatio: 0.75, contextPressureMinMaxTokens: 2048 });
+    expect(both.options.budget).toMatchObject({ contextPressureWarnRatio: 0.75, contextPressureMinMaxTokens: 2048 });
+    const ratio = await launchedService({ contextPressureWarnRatio: 0.75 });
+    expect(ratio.options.budget.contextPressureWarnRatio).toBe(0.75);
+    expect(ratio.options.budget.contextPressureMinMaxTokens).toBeUndefined();
+    const tokens = await launchedService({ contextPressureMinMaxTokens: 2048 });
+    expect(tokens.options.budget.contextPressureMinMaxTokens).toBe(2048);
+    expect(tokens.options.budget.contextPressureWarnRatio).toBeUndefined();
+    const none = await launchedService({});
+    for (const key of V4A_FIELDS) expect(none.options.budget[key], key).toBeUndefined();
+  });
+
+  it('no shipped profile and no frozen expectation carries a 4a field', () => {
+    const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
+    expect(shipped).toHaveLength(10);
+    for (const name of shipped) for (const key of V4A_FIELDS) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, `${name} ${key}`).not.toHaveProperty(key);
+    for (const key of V4A_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
+  });
+});
+
+describe('V19 Batch 4a extractModelContextLimits and constructor normalization', () => {
+  it('extracts only positive safe integer limit.context, with v2 providers taking precedence over v1 provider', () => {
+    const config = {
+      providers: {
+        p: { models: { m: { limit: { context: 128_000 } }, zero: { limit: { context: 0 } }, neg: { limit: { context: -1 } },
+          frac: { limit: { context: 1.5 } }, str: { limit: { context: '4096' } }, missing: {}, nullLimit: { limit: null } } }
+      },
+      provider: {
+        p: { models: { m: { limit: { context: 99 } }, v1: { limit: { context: 4096 } } } },
+        old: { models: { x: { limit: { context: 8192 } } } }
+      }
+    };
+    expect([...extractModelContextLimits(config).entries()].sort()).toEqual([['old/x', 8192], ['p/m', 128_000], ['p/v1', 4096]]);
+  });
+
+  it('ignores missing/illegal values, inherited keys and reserved prototype keys', () => {
+    const hostile = JSON.parse('{"providers":{"__proto__":{"models":{"m":{"limit":{"context":10}}}},"constructor":{"models":{"m":{"limit":{"context":20}}}},"prototype":{"models":{"m":{"limit":{"context":30}}}},"p":{"models":{"__proto__":{"limit":{"context":40}},"constructor":{"limit":{"context":50}},"prototype":{"limit":{"context":60}},"m":{"limit":{"context":70}},"zero":{"limit":{"context":0}},"str":{"limit":{"context":"70"}},"bad":{"limit":{"context":70.5}},"nullLimit":{"limit":null}}}}}');
+    expect([...extractModelContextLimits(hostile).entries()]).toEqual([['p/m', 70]]);
+    const inheritedContainer = Object.create({ providers: { p: { models: { m: { limit: { context: 99 } } } } } });
+    expect(extractModelContextLimits(inheritedContainer).size).toBe(0);
+    const inheritedLimit = Object.create({ context: 123 });
+    expect(extractModelContextLimits({ providers: { p: { models: { m: { limit: inheritedLimit } } } } }).size).toBe(0);
+    expect(extractModelContextLimits(null).size).toBe(0);
+    expect(extractModelContextLimits([]).size).toBe(0);
+  });
+
+  it('launch() passes a non-empty extracted Map to ControlService and omits it when empty', async () => {
+    const seen = answeringEngine();
+    const p = v4aProfile({ contextPressureWarnRatio: 0.75 });
+    writeFileSync(join(p.dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible',
+      options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: { limit: { context: 128_000 } }, other: { limit: { context: 0 } } } } } }));
+    mkdirSync(join(p.dir, 'runs'));
+    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    const service = seen() as any;
+    expect([...service.modelContextLimits.entries()]).toEqual([['fake/model', 128_000]]);
+    expect([...service.options.modelContextLimits.entries()]).toEqual([['fake/model', 128_000]]);
+
+    const seenEmpty = answeringEngine();
+    const empty = v4aProfile({});
+    mkdirSync(join(empty.dir, 'runs'));
+    await launch({ profile: empty.file, runsRoot: join(empty.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    const plain = seenEmpty() as any;
+    expect(plain.options).not.toHaveProperty('modelContextLimits');
+    expect(plain.modelContextLimits.size).toBe(0);
+  });
+
+  it('ControlService normalizes Map/Record limits, ignores illegal values and prototype keys, and defaults to an empty Map', () => {
+    const root = temp.tempDir('v4a-limits-');
+    const make = (modelContextLimits?: unknown) => new ControlService({
+      client: { session: {} } as never, runId: 'limits', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 60_000,
+      budget: { maxModelCalls: 5, maxObservableTokens: 1_000 }, ...(modelContextLimits !== undefined ? { modelContextLimits } : {})
+    } as never);
+    expect([...((make() as any).modelContextLimits as Map<string, number>).entries()]).toEqual([]);
+    const record = JSON.parse('{"p/m":2048,"p/zero":0,"p/neg":-1,"p/float":1.5,"p/str":"9","__proto__":5,"constructor":6,"prototype":7,"":8}');
+    expect([...((make(record) as any).modelContextLimits as Map<string, number>).entries()]).toEqual([['p/m', 2048]]);
+    const map = new Map<string, unknown>([['p/m', 4096], ['p/bad', 0], ['__proto__', 10], ['constructor', 11], ['', 12]]);
+    expect([...((make(map) as any).modelContextLimits as Map<string, number>).entries()]).toEqual([['p/m', 4096]]);
+    expect([...((make(Object.create({ inherited: 10 })) as any).modelContextLimits as Map<string, number>).entries()]).toEqual([]);
   });
 });

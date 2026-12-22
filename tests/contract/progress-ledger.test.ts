@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { ProgressLedger, progressDigest, type ProgressEvent, renderProgressMarkdown, summarizeToolArgs, validateProgressNote } from '../../apps/launcher/src/progress-ledger.js';
+import { ProgressLedger, progressDigest, foldWorkbookAuditState, isRefutationReviewed, workbookAuditKey, type ProgressEvent, renderProgressMarkdown, summarizeToolArgs, validateProgressNote } from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 const temp = useTempCleanup();
@@ -451,5 +451,276 @@ describe('V18 progress.note stop facts and the knowledge.funnel aggregate', () =
     expect(report).toContain('停止原因碼（角色自述）：hypotheses_exhausted');
     expect(report).toContain('未驗證風險：(1) multi-byte 風險 one (2) risk two');
     expect(report).not.toContain(SECRET);
+  });
+});
+
+// ---------------------------------------------------------------- V19 B2b: invalidates audit projection, fold, restore and compatibility
+
+describe('V19 B2b T14: progress ledger invalidates projection, fold, restore and historical compatibility', () => {
+  const baseEvent = { v: 1 as const, at: '2026-12-04T00:00:00.000Z', elapsedMs: 1, runId: 'run', sessionId: 'root' };
+  const summary = { status: 'completed', model: 'fake/model', budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
+    usage: { availability: 'reported', observableTokens: 1, lowerBound: false }, trustedResults: { publications: 0, verifications: 0, completions: 0 } };
+  const record = (seq: number, detail: Record<string, unknown>, allow = true, challenge = 'X') =>
+    ({ seq, t: seq, at: 1_700_000_000_000 + seq, sessionID: 'solver-a', role: 'domain-solver', challengeId: challenge, op: 'workbook.entry', allow, detail: { challenge, id: seq * 10, sequence: seq, ...detail } });
+  const criticRecord = (seq: number, detail: Record<string, unknown>, allow = true, challenge = 'X') =>
+    ({ seq, t: seq, at: 1_700_000_000_000 + seq, sessionID: 'critic', role: 'recovery-critic', challengeId: challenge, op: 'progress.note', allow, detail: { challenge, stage: 'recovery', route: 'continue', summary: 'synthetic review', ...detail } });
+
+  it('safeDetail whitelists valid invalidates, drops illegal whole fields and leaves historical events unchanged', () => {
+    const audit = [
+      record(1, { slot: 'facts', invalidates: [7, 3] }),
+      record(2, { slot: 'facts', invalidates: [1, 'evil'] }),
+      record(3, { slot: 'facts', invalidates: [1, 1] }),
+      record(4, { slot: 'facts', invalidates: [1, 2, 3, 4, 5] }),
+      record(5, { slot: 'facts', invalidates: [0] }),
+      record(6, { slot: 'facts', invalidates: [-1] }),
+      record(7, { slot: 'facts', invalidates: [1.5] }),
+      record(8, { slot: 'questions', invalidates: [1] }),
+      record(9, { slot: 'facts', invalidates: [90] }),
+      record(10, { slot: 'facts', supersedes: 100, invalidates: [100] }),
+      record(11, { slot: 'facts', text: 'historical fact' }),
+    ];
+    const recent = (progressDigest(audit as never, { runId: 'run' }).recent as Array<{ seq: number; facts: Record<string, unknown> }>);
+    const facts = (seq: number) => recent.find(r => r.seq === seq)!.facts;
+    expect(facts(1).invalidates).toEqual([3, 7]);
+    for (const seq of [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) expect(facts(seq), `seq ${seq}`).not.toHaveProperty('invalidates');
+    expect(JSON.stringify(recent)).not.toContain('evil');
+  });
+
+  it('progressDigest unreviewedRefutations bounds invalidated_by, keeps cross-challenge ids separate and reflects review and restore', () => {
+    const audit = [
+      record(1, { slot: 'refuted', premises_tested: 0, premises_assumed: 1, text: 'x route' }),
+      record(2, { id: 11, slot: 'refuted', premises_tested: 0, premises_assumed: 1, text: 'x route two' }),
+      record(3, { id: 20, slot: 'facts', text: 'x source one', invalidates: [10, 11] }),
+      record(4, { id: 10, slot: 'refuted', premises_tested: 0, premises_assumed: 1, text: 'y same id' }, true, 'Y'),
+      record(5, { id: 50, slot: 'facts', text: 'y source', invalidates: [10] }, true, 'Y'),
+      record(6, { id: 60, slot: 'facts', text: 'x source two', invalidates: [10] }, true, 'X'),
+      record(7, { id: 70, slot: 'facts', text: 'x source three', supersedes: 20 }, true, 'X'),
+    ];
+    const d = progressDigest(audit as never, { runId: 'run' }) as any;
+    const byKey = new Map<string, any>(d.unreviewedRefutations.map((u: any) => [`${u.challenge}:${u.id}`, u]));
+    // X id10 is still invalidated by the newer source 60; X id11 was restored by superseding source 20 at seq7.
+    expect(byKey.get('X:10')).toMatchObject({ invalidated_by: [60], invalidated_by_count: 1 });
+    expect(byKey.get('X:10')).not.toHaveProperty('invalidated_by_omitted');
+    expect(byKey.get('X:11')).not.toHaveProperty('invalidated_by');
+    expect(byKey.get('X:11')).not.toHaveProperty('invalidated_by_count');
+    // Y id10 (same numeric id) is invalidated only by its own challenge's source 50, never by X sources.
+    expect(byKey.get('Y:10')).toMatchObject({ invalidated_by: [50], invalidated_by_count: 1 });
+    // A review of the live source clears the invalidated refutation; superseding the last source restores and reopens it.
+    const reviewed = progressDigest([...audit, criticRecord(8, { review_mode: 'stop_review', reviewed_ids: [60] })] as never, { runId: 'run' }) as any;
+    expect(reviewed.unreviewedRefutations.some((u: any) => u.challenge === 'X' && u.id === 10)).toBe(false);
+    const restored = progressDigest([
+      record(1, { slot: 'refuted', premises_tested: 0, premises_assumed: 1 }),
+      record(2, { slot: 'facts', invalidates: [10] }),
+      criticRecord(3, { review_mode: 'stop_review', reviewed_ids: [20] }),
+      record(4, { slot: 'facts', supersedes: 20 }),
+    ] as never, { runId: 'run' }) as any;
+    expect(restored.unreviewedRefutations).toEqual([expect.objectContaining({ id: 10, challenge: 'X', seq: 1 })]);
+    expect(restored.unreviewedRefutations[0]).not.toHaveProperty('invalidated_by');
+
+    // More than 8 sources: shown list capped at 8 with count/omitted; more than 8 unreviewed refutations keeps the newest 8.
+    const manySources = [
+      record(1, { slot: 'refuted', premises_tested: 0, premises_assumed: 1 }),
+      ...Array.from({ length: 10 }, (_, i) => record(2 + i, { slot: 'facts', text: `source ${i}`, invalidates: [10] })),
+    ];
+    const capped = progressDigest(manySources as never, { runId: 'run' }) as any;
+    expect(capped.unreviewedRefutations).toHaveLength(1);
+    expect(capped.unreviewedRefutations[0]).toMatchObject({ invalidated_by_count: 10, invalidated_by_omitted: 2 });
+    expect(capped.unreviewedRefutations[0].invalidated_by).toEqual([20, 30, 40, 50, 60, 70, 80, 90]);
+    const manyRefutations = Array.from({ length: 10 }, (_, i) => record(10 + i, { slot: 'refuted', premises_tested: 0, premises_assumed: 1 }));
+    const newest = progressDigest(manyRefutations as never, { runId: 'run' }) as any;
+    expect(newest.unreviewedRefutations).toHaveLength(8);
+    expect(newest.unreviewedRefutations.map((u: any) => u.seq)).toEqual([12, 13, 14, 15, 16, 17, 18, 19]);
+    // Denied events are ignored.
+    const denied = progressDigest([...manySources, record(20, { slot: 'facts', supersedes: 20 }, false)] as never, { runId: 'run' }) as any;
+    expect(denied.unreviewedRefutations[0].invalidated_by_count).toBe(10);
+  });
+
+  it('workbookExits counts active slots, all live unreviewed refutations and appends invalidated_refutations only when non-zero', () => {
+    const entry = (seq: number, facts: Record<string, unknown>, extra: Partial<ProgressEvent> = {}): ProgressEvent =>
+      ({ ...baseEvent, seq, kind: 'tool', op: 'workbook.entry', status: 'observed', summary: 'wb', facts: { id: seq * 10, sequence: seq, ...facts }, ...extra });
+    const exits = (events: ProgressEvent[]) => {
+      const report = renderProgressMarkdown(events, summary as never);
+      return report.split('\n').find(line => line.startsWith('- 工作簿出口'))!;
+    };
+    const invalidated = exits([
+      entry(1, { slot: 'refuted', premises_tested: 1, premises_assumed: 0, text: 'route' }),
+      entry(2, { slot: 'facts', text: 'source', invalidates: [10] }),
+      { ...baseEvent, seq: 3, kind: 'session', op: 'stop_marked', status: 'observed', summary: 'stop', facts: { reason: 'completed' } },
+    ]);
+    expect(invalidated).toContain('refuted=0（premises tested=0／assumed=0');
+    expect(invalidated).toContain('unreviewed_refutations=1');
+    expect(invalidated.endsWith('; invalidated_refutations=1')).toBe(true);
+    const restored = exits([
+      entry(1, { slot: 'refuted', premises_tested: 1, premises_assumed: 0, text: 'route' }),
+      entry(2, { slot: 'facts', text: 'source', invalidates: [10] }),
+      entry(3, { slot: 'facts', text: 'source replaced', supersedes: 20 }),
+      { ...baseEvent, seq: 4, kind: 'session', op: 'stop_marked', status: 'observed', summary: 'stop', facts: { reason: 'completed' } },
+    ]);
+    expect(restored).toContain('refuted=1（premises tested=1／assumed=0');
+    expect(restored).toContain('unreviewed_refutations=1');
+    expect(restored).not.toContain('invalidated_refutations=');
+    const legacy = exits([
+      entry(1, { slot: 'refuted', premises_tested: 1, premises_assumed: 0 }),
+      { ...baseEvent, seq: 2, kind: 'session', op: 'stop_marked', status: 'observed', summary: 'stop', facts: { reason: 'completed' } },
+    ]);
+    expect(legacy).not.toContain('invalidated_refutations=');
+    expect(legacy).toContain('unreviewed_refutations=1');
+  });
+
+  it('foldWorkbookAuditState isolates challenges, handles supersede handoff/restore/duplicate overwrite and ignores illegal fields', () => {
+    const events = [
+      { seq: 1, challenge: 'X', id: 1, slot: 'refuted' },
+      { seq: 2, challenge: 'X', id: 2, slot: 'facts', invalidates: [1] },
+      { seq: 3, challenge: 'X', id: 3, slot: 'facts', supersedes: 2, invalidates: [1] },
+      { seq: 4, challenge: 'X', id: 4, slot: 'facts', supersedes: 3 },
+      { seq: 5, challenge: 'X', id: 1, slot: 'refuted' },
+      { seq: 6, challenge: 'X', id: 5, slot: 'facts', invalidates: [2, 'evil'] },
+      { seq: 7, challenge: 'Y', id: 1, slot: 'refuted' },
+      { seq: 8, challenge: 'Y', id: 6, slot: 'facts', invalidates: [1] },
+    ];
+    const fold = foldWorkbookAuditState(events);
+    expect(fold.live.has(workbookAuditKey('X', 1))).toBe(true);
+    expect(fold.live.has(workbookAuditKey('X', 2))).toBe(false);
+    expect(fold.live.has(workbookAuditKey('X', 3))).toBe(false);
+    expect(fold.restoredSeq.get(workbookAuditKey('X', 1))).toBeUndefined();
+    expect(fold.invalidators.get(workbookAuditKey('X', 1)) ?? []).toEqual([]);
+    expect(fold.invalidators.get(workbookAuditKey('Y', 1))).toEqual([{ id: 6, seq: 8 }]);
+    expect(fold.entrySeq.get(workbookAuditKey('X', 1))).toBe(5);
+    expect(fold.live.get(workbookAuditKey('X', 5))?.invalidates).toEqual([]);
+    const handoff = foldWorkbookAuditState([
+      { seq: 1, challenge: 'X', id: 1, slot: 'refuted' },
+      { seq: 2, challenge: 'X', id: 2, slot: 'facts', invalidates: [1] },
+      { seq: 3, challenge: 'X', id: 3, slot: 'facts', supersedes: 2, invalidates: [1] },
+    ]);
+    expect(handoff.invalidators.get(workbookAuditKey('X', 1))).toEqual([{ id: 3, seq: 3 }]);
+    expect(handoff.restoredSeq.get(workbookAuditKey('X', 1))).toBeUndefined();
+    const restored = foldWorkbookAuditState([
+      { seq: 1, challenge: 'X', id: 1, slot: 'refuted' },
+      { seq: 2, challenge: 'X', id: 2, slot: 'facts', invalidates: [1] },
+      { seq: 3, challenge: 'X', id: 3, slot: 'facts', supersedes: 2 },
+    ]);
+    expect(restored.restoredSeq.get(workbookAuditKey('X', 1))).toBe(3);
+    expect(restored.invalidators.get(workbookAuditKey('X', 1)) ?? []).toEqual([]);
+    // A superseded key stays permanently dead: a later duplicate id never revives it.
+    const deadReuse = foldWorkbookAuditState([
+      { seq: 1, challenge: 'X', id: 1, slot: 'refuted' },
+      { seq: 2, challenge: 'X', id: 2, slot: 'facts', supersedes: 1 },
+      { seq: 3, challenge: 'X', id: 1, slot: 'refuted' },
+    ]);
+    expect(deadReuse.live.has(workbookAuditKey('X', 1))).toBe(false);
+    expect(deadReuse.invalidators.get(workbookAuditKey('X', 1)) ?? []).toEqual([]);
+  });
+
+  it('isRefutationReviewed handles activeInvalidators with missing seq as fail-closed and covers source or entry ids at/after seq', () => {
+    const legacy = [{ seq: 5 }];
+    expect(isRefutationReviewed({ id: 1, challenge: 'X', seq: 4 }, legacy as never)).toBe(true);
+    expect(isRefutationReviewed({ id: 1, challenge: 'X', seq: 6 }, legacy as never)).toBe(false);
+    expect(isRefutationReviewed({ id: 1, challenge: 'X', seq: 4, activeInvalidators: [{ id: 2, seq: 5 }] }, [{ seq: 5 }] as never)).toBe(true);
+    expect(isRefutationReviewed({ id: 1, challenge: 'X', seq: 4, activeInvalidators: [{ id: 2 }] }, [{ seq: 9 }] as never)).toBe(false);
+    expect(isRefutationReviewed({ id: 1, challenge: 'X', seq: 4, activeInvalidators: [{ id: 2, seq: 6 }] }, [{ seq: 5, reviewed_ids: [2] }] as never)).toBe(false);
+    expect(isRefutationReviewed({ id: 1, challenge: 'X', seq: 4, activeInvalidators: [{ id: 2, seq: 6 }] }, [{ seq: 6, reviewed_ids: [2] }] as never)).toBe(true);
+    expect(isRefutationReviewed({ id: 1, challenge: 'X', seq: 4, activeInvalidators: [{ id: 2, seq: 6 }] }, [{ seq: 6, reviewed_ids: [1] }] as never)).toBe(true);
+    expect(isRefutationReviewed({ id: 1, challenge: 'X', seq: 4, activeInvalidators: [{ id: 2, seq: 6 }] }, [{ seq: 6, reviewed_ids: [3] }] as never)).toBe(false);
+  });
+
+  it('wrong-challenge reviews and review_mode without reviewed_ids never clear another challenge or an unlisted refutation', () => {
+    const audit = [
+      record(1, { slot: 'refuted', premises_tested: 0, premises_assumed: 1 }),
+      criticRecord(2, { review_mode: 'stop_review' }, true, 'X'),
+      criticRecord(3, { review_mode: 'stop_review', reviewed_ids: [10] }, true, 'Y'),
+    ];
+    let d = progressDigest(audit as never, { runId: 'run' }) as any;
+    expect(d.unreviewedRefutations.map((u: any) => u.id)).toEqual([10]);
+    d = progressDigest([...audit, criticRecord(4, {}, true, 'X')] as never, { runId: 'run' }) as any;
+    expect(d.unreviewedRefutations).toEqual([]);
+  });
+
+  it('dead key events still settle the affected restoration they trigger and keep the latest entrySeq', () => {
+    const events = [
+      { seq: 1, challenge: 'X', id: 1, slot: 'refuted' },
+      { seq: 2, challenge: 'X', id: 2, slot: 'facts', invalidates: [1] },
+      { seq: 3, challenge: 'X', id: 3, slot: 'facts' },
+      { seq: 4, challenge: 'X', id: 4, slot: 'facts', supersedes: 3 },
+      { seq: 6, challenge: 'X', id: 3, slot: 'facts', supersedes: 2 },
+    ];
+    const fold = foldWorkbookAuditState(events);
+    const keyR = workbookAuditKey('X', 1), keyId3 = workbookAuditKey('X', 3);
+    expect(fold.live.has(keyId3)).toBe(false);
+    expect(fold.restoredSeq.get(keyR)).toBe(6);
+    expect(fold.invalidators.get(keyR) ?? []).toEqual([]);
+    expect(fold.entrySeq.get(keyId3)).toBe(6);
+
+    const audit = [
+      { seq: 1, t: 1, at: 1_700_000_000_000, sessionID: 'solver-a', role: 'domain-solver', challengeId: 'X', op: 'workbook.entry', allow: true, detail: { challenge: 'X', id: 1, sequence: 1, slot: 'refuted', premises_tested: 0, premises_assumed: 1 } },
+      { seq: 2, t: 2, at: 1_700_000_000_000, sessionID: 'solver-a', role: 'domain-solver', challengeId: 'X', op: 'workbook.entry', allow: true, detail: { challenge: 'X', id: 2, sequence: 2, slot: 'facts', invalidates: [1] } },
+      { seq: 3, t: 3, at: 1_700_000_000_000, sessionID: 'solver-a', role: 'domain-solver', challengeId: 'X', op: 'workbook.entry', allow: true, detail: { challenge: 'X', id: 3, sequence: 3, slot: 'facts' } },
+      { seq: 4, t: 4, at: 1_700_000_000_000, sessionID: 'solver-a', role: 'domain-solver', challengeId: 'X', op: 'workbook.entry', allow: true, detail: { challenge: 'X', id: 4, sequence: 4, slot: 'facts', supersedes: 3 } },
+      criticRecord(5, {}),
+      { seq: 6, t: 6, at: 1_700_000_000_000, sessionID: 'solver-a', role: 'domain-solver', challengeId: 'X', op: 'workbook.entry', allow: true, detail: { challenge: 'X', id: 3, sequence: 3, slot: 'facts', supersedes: 2 } },
+    ];
+    const digest = progressDigest(audit as never, { runId: 'run' }) as any;
+    expect(digest.unreviewedRefutations.map((u: any) => u.id)).toEqual([1]);
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// V19 Batch 4a context.pressure ledger projection (T4a-10).
+
+describe('V19 Batch 4a context.pressure progress-ledger whitelist', () => {
+  it('T4a-10 keeps only the 8 whitelisted fields, maps to kind=model/status=observed, uses a fixed summary and drops free text', async () => {
+    const dir = temp.tempDir('progress-v4a-'), startedAt = Date.parse('2026-12-22T00:00:00.000Z');
+    const ledger = new ProgressLedger({ directory: dir, runId: 'run-v4a', redactions: [SECRET], startedAt });
+    await ledger.initialize();
+    const legal = {
+      execution: 'ex-child-1', admitNo: 2, trigger: 'ratio', promptTokens: 96_000, contextLimit: 128_000,
+      ratio: 0.75, effectiveMaxTokens: 1024, lengthCalls: 2,
+      note: SECRET, message: SECRET, text: SECRET, extra: { free: SECRET }
+    };
+    const lowCapNulls = {
+      execution: 'ex-child-2', admitNo: 3, trigger: 'low_max_tokens_repeated_length', promptTokens: null, contextLimit: null,
+      ratio: null, effectiveMaxTokens: 1024, lengthCalls: 2
+    };
+    const ratioOverOne = {
+      execution: 'ex-child-3', admitNo: 4, trigger: 'both', promptTokens: 140_000, contextLimit: 128_000,
+      ratio: 1.09375, effectiveMaxTokens: 2048, lengthCalls: 2
+    };
+    const illegal = {
+      execution: 'bad path/with spaces', admitNo: 0, trigger: 'evil', promptTokens: -1, contextLimit: 0,
+      ratio: Number.NaN, effectiveMaxTokens: 0, lengthCalls: -2, note: SECRET, message: SECRET, text: SECRET
+    };
+    const mixed = {
+      execution: 'ex-child-5', admitNo: 5, trigger: 'ratio', promptTokens: '96000', contextLimit: 128_000,
+      ratio: Number.POSITIVE_INFINITY, effectiveMaxTokens: 1.5, lengthCalls: 1.5, note: SECRET
+    };
+    const records = [legal, lowCapNulls, ratioOverOne, illegal, mixed].map((detail, i) => ({
+      seq: i + 1, t: i + 1, at: startedAt + i + 1, sessionID: 'child', role: 'domain-solver', challengeId: 'X', op: 'context.pressure', allow: true, detail
+    }));
+    for (const record of records) ledger.append(record as never);
+    await ledger.finalize({ status: 'completed', model: 'fake/model', budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
+      usage: { availability: 'reported', observableTokens: 1, lowerBound: false } });
+    const jsonl = await readFile(join(dir, 'progress.jsonl'), 'utf8');
+    expect(jsonl).not.toContain(SECRET);
+    const rows = jsonl.trim().split('\n').map(line => JSON.parse(line));
+    expect(rows).toHaveLength(5);
+    for (const row of rows) {
+      expect(row.kind).toBe('model');
+      expect(row.status).toBe('observed');
+      expect(row.op).toBe('context.pressure');
+    }
+    expect(rows[0].facts).toEqual({
+      execution: 'ex-child-1', admitNo: 2, trigger: 'ratio', promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: 1024, lengthCalls: 2
+    });
+    expect(rows[0].summary).toBe('context pressure (ratio) ratio=0.75 max_tokens=1024');
+    expect(Object.keys(rows[0].facts).sort()).toEqual(['admitNo', 'contextLimit', 'effectiveMaxTokens', 'execution', 'lengthCalls', 'promptTokens', 'ratio', 'trigger']);
+    expect(rows[1].facts).toEqual({
+      execution: 'ex-child-2', admitNo: 3, trigger: 'low_max_tokens_repeated_length', promptTokens: null, contextLimit: null, ratio: null, effectiveMaxTokens: 1024, lengthCalls: 2
+    });
+    expect(rows[1].summary).toBe('context pressure (low_max_tokens_repeated_length) max_tokens=1024');
+    expect(rows[2].facts).toMatchObject({ trigger: 'both', ratio: 1.09375, promptTokens: 140_000, contextLimit: 128_000 });
+    expect(rows[2].summary).toBe('context pressure (both) ratio=1.09375 max_tokens=2048');
+    expect(rows[3].facts).toBeUndefined();
+    expect(rows[3].summary).toBe('context pressure (observed)');
+    expect(rows[4].facts).toEqual({ execution: 'ex-child-5', admitNo: 5, trigger: 'ratio', contextLimit: 128_000 });
+    expect(rows[4].summary).toBe('context pressure (ratio)');
   });
 });

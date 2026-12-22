@@ -73,6 +73,7 @@ export interface ControlHarnessOptions {
   toolMounts?: ControlOptions['toolMounts'];
   toolEnv?: ControlOptions['toolEnv'];
   effectiveAllowedModels?: ControlOptions['effectiveAllowedModels'];
+  modelContextLimits?: ControlOptions['modelContextLimits'];
   /** Default true; false leaves root unbound for a negative case that needs it. */
   bindRoot?: boolean;
   client?: {
@@ -180,7 +181,8 @@ export function createControlHarness(temp: TempCleanup, options: ControlHarnessO
     ...(options.toolImage !== undefined ? { toolImage: options.toolImage } : {}),
     ...(options.toolMounts !== undefined ? { toolMounts: options.toolMounts } : {}),
     ...(options.toolEnv !== undefined ? { toolEnv: options.toolEnv } : {}),
-    ...(options.effectiveAllowedModels !== undefined ? { effectiveAllowedModels: options.effectiveAllowedModels } : {})
+    ...(options.effectiveAllowedModels !== undefined ? { effectiveAllowedModels: options.effectiveAllowedModels } : {}),
+    ...(options.modelContextLimits !== undefined ? { modelContextLimits: options.modelContextLimits } : {})
   } satisfies ControlOptions;
   const service = new ControlService(serviceOptions);
   temp.register(() => service.stopAll('test end'));

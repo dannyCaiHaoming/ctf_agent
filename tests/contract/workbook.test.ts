@@ -1,10 +1,10 @@
 import {describe,expect,it} from 'vitest';
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
+import {ExperienceStore, NoteRefused, checkWorkbookEntry} from '../../apps/launcher/src/experience-store.js';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {progressDigest} from '../../apps/launcher/src/progress-ledger.js';
-import {workbookView, workbookBase, workbookDelta, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
+import {workbookView, workbookBase, workbookDelta, activeEntries, liveWorkbookEntries, invalidatedRefutations, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {createWorkbookFixture, openWorkbookStore, WORKBOOK_RUN_SECRET, WORKBOOK_SECRET, coordinatorView, workbookSection as section} from './helpers/workbook-fixtures.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
@@ -14,6 +14,7 @@ import { parseContext as body, prepareContext as prepare } from './helpers/contr
 // Unverified-premise design §2: every refuted entry names its premises. ASSUMED needs an open question on the challenge.
 const ASSUMED = [{statement: 'synthetic assumption behind the refutation', status: 'assumed', refs: []}];
 const OPEN_QUESTION = {slot: 'questions', text: 'synthetic question that would settle the assumption'};
+const SCOPE = 'synthetic tested scope';
 const SECRET = WORKBOOK_SECRET;
 const RUN_SECRET = WORKBOOK_RUN_SECRET;
 // Per-case cleanup: each case gets its own registry and its own fixture (helpers/workbook-fixtures).
@@ -35,7 +36,7 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     await note('recon', {slot: 'facts', text: 'service answers on the documented entry', scope: 'staging only'});
     await note('recon', {slot: 'hypotheses', text: 'input reaches the parser unchanged', status: 'open'});
     await note('recon', {slot: 'questions', text: 'which component handles uploads?'});
-    await note('recon', {slot: 'refuted', text: 'default credentials do not apply', premises: ASSUMED});
+    await note('recon', {slot: 'refuted', text: 'default credentials do not apply', scope: SCOPE, premises: ASSUMED});
     await note('solver-a', {slot: 'candidate', text: 'candidate material in a published artifact'});
     const stored = store.allRecords('A', 'X').map(r => r.note_json);
     expect(stored.map(n => [n.slot, n.status ?? null])).toEqual([['facts', null], ['hypotheses', 'open'], ['questions', 'open'], ['refuted', null], ['candidate', 'proposed']]);
@@ -92,14 +93,14 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     const r1 = await note('recon', {slot: 'facts', text: 'recon fact'});
     await expect(note('solver-a', {slot: 'facts', text: 'solver rewrites recon', supersedes: r1.id})).rejects.toThrow(`related_ids [${r1.id}]`);
     await note('recon', OPEN_QUESTION);
-    await expect(note('solver-a', {slot: 'refuted', text: 'solver retires recon fact', supersedes: r1.id, premises: ASSUMED})).rejects.toThrow('its own role');
+    await expect(note('solver-a', {slot: 'refuted', text: 'solver retires recon fact', scope: SCOPE, supersedes: r1.id, premises: ASSUMED})).rejects.toThrow('its own role');
     await expect(note('recon', {slot: 'hypotheses', text: 'recon rewrites solver', status: 'open', supersedes: s2.id})).rejects.toThrow('its own role');
     // hypotheses -> refuted and facts -> refuted (same role, any session) are the only cross-slot supersedes.
-    const s3 = await note('solver-a', {slot: 'refuted', text: 'guess refuted by the second experiment', supersedes: s2.id, premises: ASSUMED});
+    const s3 = await note('solver-a', {slot: 'refuted', text: 'guess refuted by the second experiment', scope: SCOPE, supersedes: s2.id, premises: ASSUMED});
     const f1 = await note('solver-a', {slot: 'facts', text: 'solver fact'});
     await expect(note('solver-a', {slot: 'questions', text: 'fact turned into question', supersedes: f1.id})).rejects.toThrow('only hypotheses and facts may be superseded by a refuted entry');
     await expect(note('solver-b', {slot: 'refuted', text: 'fact retired', status: 'refuted', supersedes: f1.id})).rejects.toThrow('take no status; omit it');
-    const f2 = await note('solver-b', {slot: 'refuted', text: 'earlier solver fact did not hold', supersedes: f1.id, premises: ASSUMED});
+    const f2 = await note('solver-b', {slot: 'refuted', text: 'earlier solver fact did not hold', scope: SCOPE, supersedes: f1.id, premises: ASSUMED});
     const after = workbookView(store.allRecords('A', 'X'), 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
     expect(after.slots.facts.map((e: any) => e.id)).not.toContain(f1.id);
     expect(after.slots.refuted.map((e: any) => e.id)).toContain(f2.id);
@@ -119,7 +120,7 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     const h1 = await note('recon', {slot: 'hypotheses', text: 'recon guess one', status: 'open'});
     const h2 = await note('recon', {slot: 'hypotheses', text: 'recon guess two', status: 'open'});
     const supported = await note('solver-a', {slot: 'hypotheses', text: 'recon guess one supported', status: 'supported', supersedes: h1.id});
-    const refuted = await note('solver-b', {slot: 'refuted', text: 'recon guess two did not hold', supersedes: h2.id, premises: ASSUMED});
+    const refuted = await note('solver-b', {slot: 'refuted', text: 'recon guess two did not hold', scope: SCOPE, supersedes: h2.id, premises: ASSUMED});
     const rows = store.allRecords('A', 'X');
     expect(rows.find((r: any) => r.id === supported.id)?.role).toBe('domain-solver');
     expect(rows.find((r: any) => r.id === refuted.id)?.role).toBe('domain-solver');
@@ -131,16 +132,16 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     await expect(note('solver-a', {slot: 'questions', text: 'hypothesis as question', supersedes: h3.id})).rejects.toThrow('its own role');
     const fact = await note('recon', {slot: 'facts', text: 'recon fact'});
     await expect(note('solver-a', {slot: 'facts', text: 'solver rewrites recon fact', supersedes: fact.id})).rejects.toThrow('its own role');
-    await expect(note('solver-a', {slot: 'refuted', text: 'solver retires recon fact', supersedes: fact.id, premises: ASSUMED})).rejects.toThrow('its own role');
+    await expect(note('solver-a', {slot: 'refuted', text: 'solver retires recon fact', scope: SCOPE, supersedes: fact.id, premises: ASSUMED})).rejects.toThrow('its own role');
     await expect(note('solver-a', {slot: 'hypotheses', text: 'fact as hypothesis', status: 'open', supersedes: fact.id})).rejects.toThrow('its own role');
-    const reconRefuted = await note('recon', {slot: 'refuted', text: 'recon refutation', premises: ASSUMED});
-    await expect(note('solver-a', {slot: 'refuted', text: 'solver rewrites recon refutation', supersedes: reconRefuted.id, premises: ASSUMED})).rejects.toThrow('its own role');
+    const reconRefuted = await note('recon', {slot: 'refuted', text: 'recon refutation', scope: SCOPE, premises: ASSUMED});
+    await expect(note('solver-a', {slot: 'refuted', text: 'solver rewrites recon refutation', scope: SCOPE, supersedes: reconRefuted.id, premises: ASSUMED})).rejects.toThrow('its own role');
     const question = await note('recon', {slot: 'questions', text: 'recon question'});
     await expect(note('solver-a', {slot: 'questions', text: 'solver answers recon question', status: 'answered', supersedes: question.id})).rejects.toThrow('its own role');
     // The reverse direction stays closed: Recon cannot supersede a Solver hypothesis, including one that closed a Recon entry.
     const s1 = await note('solver-a', {slot: 'hypotheses', text: 'solver guess', status: 'open'});
-    await expect(note('recon', {slot: 'hypotheses', text: 'recon rewrites solver', status: 'refuted', supersedes: s1.id, premises: ASSUMED})).rejects.toThrow('its own role');
-    await expect(note('recon', {slot: 'refuted', text: 'recon retires solver guess', supersedes: s1.id, premises: ASSUMED})).rejects.toThrow('its own role');
+    await expect(note('recon', {slot: 'hypotheses', text: 'recon rewrites solver', status: 'refuted', scope: SCOPE, supersedes: s1.id, premises: ASSUMED})).rejects.toThrow('its own role');
+    await expect(note('recon', {slot: 'refuted', text: 'recon retires solver guess', scope: SCOPE, supersedes: s1.id, premises: ASSUMED})).rejects.toThrow('its own role');
     await expect(note('recon', {slot: 'hypotheses', text: 'recon reopens', status: 'open', supersedes: supported.id})).rejects.toThrow('its own role');
     store.close();
   });
@@ -152,6 +153,8 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     expect(description('recon.note')).toContain('the Domain Solver may also supersede a Recon hypotheses entry');
     expect(description('recon.note')).toContain('cite its job/http capture ref');
     expect(description('recon.note')).toContain('source="file"');
+    expect(description('recon.note')).toContain('Refuted entries/hypotheses need scope & premises');
+    expect(description('recon.note')).not.toContain('optional scope');
     expect(description('challenge.assign')).toContain('Declare engineer only when the challenge workbook already has a proposed candidate');
     expect(description('challenge.assign')).toContain('goes to domain-solver (recon is disabled by the default product config');
   });
@@ -163,6 +166,101 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     await expect(note('engineer', {slot: 'candidate', text: 'engineer entry'})).rejects.toThrow('tool not permitted');
     await expect(note('verifier', {slot: 'facts', text: 'verifier entry'})).rejects.toThrow('tool not permitted');
     await expect(note('recon', {observation: 'plain recon decision'})).resolves.toHaveProperty('id');
+    store.close();
+  });
+});
+
+// V19 B2a: refuted entries and refuted hypotheses require a non-blank scope on the entry itself; supersedes never inherits it.
+describe('V19 B2a: refutation scope hard contract', () => {
+  const REQUIRED = 'refuted entries and refuted hypotheses require scope: state the exact tested scope, layer, or filter criteria';
+  const REFUTED = {slot: 'refuted', text: 'route excluded', premises: ASSUMED} as const;
+  const HYP_REFUTED = {slot: 'hypotheses', text: 'hypothesis refuted', status: 'refuted', premises: ASSUMED} as const;
+
+  it('T01: checkWorkbookEntry rejects missing or blank scopes for both refutation shapes', () => {
+    expect(REQUIRED.length).toBe(109);
+    expect(('denied: ' + REQUIRED).length).toBe(117);
+    for (const base of [REFUTED, HYP_REFUTED]) {
+      for (const scope of [undefined, '', '   \t\r\n ', '\u00a0\u3000\u2028\ufeff', ' '.repeat(160)]) {
+        const args = {kind: 'decision', ...base, ...(scope === undefined ? {} : {scope})};
+        expect(() => checkWorkbookEntry(args), JSON.stringify(scope)).toThrow(NoteRefused);
+        expect(() => checkWorkbookEntry(args), JSON.stringify(scope)).toThrow(REQUIRED);
+      }
+    }
+  });
+
+  it('T02: scope length boundaries, defensive type checks and exact stored value without trimming', async () => {
+    const withScope = (scope: string) => ({kind: 'decision', ...REFUTED, scope});
+    expect(checkWorkbookEntry(withScope('s'.repeat(160)))).toMatchObject({slot: 'refuted'});
+    expect(checkWorkbookEntry(withScope('🧪'.repeat(80)))).toMatchObject({slot: 'refuted'});
+    expect(checkWorkbookEntry(withScope('  scoped  '))).toMatchObject({slot: 'refuted'});
+    for (const [scope, length] of [['s'.repeat(161), 161], [' '.repeat(161), 161], [' ' + 's'.repeat(160), 161], ['🧪'.repeat(81), 162]] as const) {
+      expect(() => checkWorkbookEntry(withScope(scope))).toThrow(`workbook scope exceeds 160 characters (scope: ${length} characters, limit 160)`);
+    }
+    // @ts-expect-error scope is typed string; direct callers can still pass a non-string at runtime.
+    expect(() => checkWorkbookEntry({kind: 'decision', slot: 'refuted', text: 'route excluded', scope: 123, premises: ASSUMED})).toThrow(NoteRefused);
+    // @ts-expect-error scope is typed string; direct callers can still pass null at runtime.
+    expect(() => checkWorkbookEntry({kind: 'decision', slot: 'refuted', text: 'route excluded', scope: null, premises: ASSUMED})).toThrow('scope must be a string');
+
+    const {store, note} = fixture();
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: 123, premises: ASSUMED})).rejects.toThrow('scope must be string, received number');
+    await note('recon', OPEN_QUESTION);
+    const spaced = '  scoped  ';
+    const written = await note('recon', {slot: 'refuted', text: 'route excluded with spaced scope', scope: spaced, premises: ASSUMED});
+    const stored = store.allRecords('A', 'X').find(r => Number(r.id) === written.id)!.note_json;
+    expect(stored.scope).toBe(spaced);
+    const hyp = await note('recon', {slot: 'hypotheses', text: 'refuted hypothesis with spaced scope', status: 'refuted', scope: spaced, premises: ASSUMED});
+    expect(store.allRecords('A', 'X').find(r => Number(r.id) === hyp.id)!.note_json.scope).toBe(spaced);
+    store.close();
+  });
+
+  it('T03: earlier field errors keep priority over a missing scope, and overlong scope wins over a bad premise', () => {
+    const check = (args: Parameters<typeof checkWorkbookEntry>[0]) => () => checkWorkbookEntry(args);
+    expect(check({kind: 'decision', slot: undefined, scope: SCOPE, text: 'x'})).toThrow('text, status, scope and supersedes require slot');
+    expect(check({kind: 'handoff', ...REFUTED})).toThrow('a workbook entry must be a decision, not a handoff');
+    expect(check({kind: 'decision', ...REFUTED, text: '   '})).toThrow('a workbook entry requires text');
+    expect(check({kind: 'decision', ...REFUTED, text: 'x'.repeat(301)})).toThrow('workbook text exceeds 300 characters');
+    expect(check({kind: 'decision', ...REFUTED, scope: 's'.repeat(161)})).toThrow('(scope: 161 characters, limit 160)');
+    expect(check({kind: 'decision', ...REFUTED, scope: 's'.repeat(161), premises: [{statement: 'p'.repeat(81), status: 'assumed', refs: []}]})).toThrow('(scope: 161 characters, limit 160)');
+    expect(check({kind: 'decision', ...REFUTED, test: 'synthetic test'})).toThrow('test is only accepted on hypotheses entries');
+    expect(check({kind: 'decision', ...REFUTED, prediction: 'synthetic prediction'})).toThrow('prediction is only accepted on hypotheses entries');
+    expect(check({kind: 'decision', ...REFUTED, status: 'refuted'})).toThrow('refuted entries take no status; omit it');
+    expect(check({kind: 'decision', slot: 'refuted', text: 'route excluded'})).toThrow('refuted entries and refuted hypotheses require premises');
+    expect(check({kind: 'decision', slot: 'hypotheses', text: 'hypothesis refuted', status: 'refuted'})).toThrow('refuted entries and refuted hypotheses require premises');
+    expect(check({kind: 'decision', ...REFUTED, premises: [{}]})).toThrow('each premise has exactly the fields statement, status and refs');
+    expect(check({kind: 'decision', ...REFUTED, premises: [{statement: 'p'.repeat(81), status: 'assumed', refs: []}]})).toThrow('(premises[0].statement: 81 characters, limit 80)');
+    expect(check({kind: 'decision', ...REFUTED, premises: [{statement: 's', status: 'tested', refs: ['artifact:not-on-entry']}]})).toThrow('a premise ref must be one of the entry\'s own evidence_refs');
+    expect(check({kind: 'decision', slot: 'hypotheses', text: 'h'})).toThrow('hypotheses entries require status (open|supported|refuted)');
+    expect(check({kind: 'decision', slot: 'hypotheses', text: 'h', status: 'maybe'})).toThrow('hypotheses status must be one of open|supported|refuted');
+    // filter checks (step 7) also precede the scope gate.
+    expect(check({kind: 'decision', ...REFUTED, filter: '   '})).toThrow('filter cannot be empty');
+    expect(check({kind: 'decision', ...REFUTED, filter: 'f'.repeat(121)})).toThrow('(filter: 121 characters, limit 120)');
+    expect(check({kind: 'decision', ...HYP_REFUTED, filter: ''})).toThrow('filter cannot be empty');
+    // Only after premises pass does the missing scope surface.
+    expect(check({kind: 'decision', ...REFUTED})).toThrow(REQUIRED);
+    expect(check({kind: 'decision', ...HYP_REFUTED})).toThrow(REQUIRED);
+  });
+
+  it('T04: non-refutation slots keep scope optional and still enforce its length', async () => {
+    const {store, note} = fixture();
+    const writes: Array<[string, Record<string, unknown>]> = [
+      ['recon', {slot: 'facts', text: 'synthetic fact'}],
+      ['recon', {slot: 'hypotheses', status: 'open', text: 'synthetic open hypothesis', test: 'synthetic test'}],
+      ['recon', {slot: 'hypotheses', status: 'supported', text: 'synthetic supported hypothesis'}],
+      ['recon', {slot: 'questions', status: 'open', text: 'synthetic open question'}],
+      ['recon', {slot: 'questions', status: 'answered', text: 'synthetic answered question'}],
+      ['recon', {slot: 'questions', status: 'dropped', text: 'synthetic dropped question'}],
+      ['solver-a', {slot: 'candidate', status: 'proposed', text: 'synthetic proposed candidate'}],
+      ['solver-a', {slot: 'candidate', status: 'withdrawn', text: 'synthetic withdrawn candidate'}],
+    ];
+    for (const [session, args] of writes) {
+      const result = await note(session, args);
+      expect(result).toHaveProperty('id');
+      expect(JSON.stringify(result.warnings ?? [])).not.toContain('scope');
+    }
+    await expect(note('recon', {observation: 'plain decision without slot'})).resolves.toHaveProperty('id');
+    await expect(note('recon', {kind: 'handoff', observation: 'handoff without slot'})).resolves.toBeDefined();
+    await expect(note('recon', {slot: 'facts', text: 'overlong scope fact', scope: 's'.repeat(161)})).rejects.toThrow('(scope: 161 characters, limit 160)');
+    expect(() => checkWorkbookEntry({kind: 'decision', slot: 'facts', text: 'fact', scope: 's'.repeat(161)})).toThrow('(scope: 161 characters, limit 160)');
     store.close();
   });
 });
@@ -407,6 +505,54 @@ function rawEntry(store: ExperienceStore, challenge: string, note: unknown, role
 const coordinatorNote = (service: ControlService, args: Record<string, unknown>, call = `c${Math.random()}`) =>
   service.handle('root', 'tool.execute', {tool: 'recon.note', callID: call, messageID: `m-${call}`, args}) as Promise<any>;
 
+describe('V19 B2a: legacy unscoped SQLite rows', () => {
+  const REQUIRED = 'refuted entries and refuted hypotheses require scope: state the exact tested scope, layer, or filter criteria';
+  it('T10: legacy unscoped refuted and refuted-hypothesis rows still project, stay out of unreviewed_refutations without audit, and are superseded only with a new scope', async () => {
+    const {store, service, note} = fixture();
+    const legacyRefuted = rawEntry(store, 'X', {kind: 'decision', slot: 'refuted', text: 'legacy unscoped refuted entry'});
+    const legacyHyp = rawEntry(store, 'X', {kind: 'decision', slot: 'hypotheses', text: 'legacy unscoped refuted hypothesis', status: 'refuted'});
+    const rows = store.allRecords('A', 'X');
+    const page = store.records('A', 'X', {kind: 'decision', limit: 40});
+    const byId = new Map(page.records.map(r => [Number(r.id), r]));
+    expect(byId.get(legacyRefuted)?.note_json).toMatchObject({slot: 'refuted', text: 'legacy unscoped refuted entry'});
+    expect(byId.get(legacyRefuted)?.note_json).not.toHaveProperty('scope');
+    expect(byId.get(legacyHyp)?.note_json).toMatchObject({slot: 'hypotheses', status: 'refuted'});
+    const host = {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}};
+    const solverView = workbookView(rows, 'domain-solver', host).view;
+    expect((solverView.slots.refuted ?? []).map(e => e.id)).toContain(legacyRefuted);
+    expect((solverView.slots.hypotheses ?? []).map(e => e.id)).toContain(legacyHyp);
+    const challenges = [{id: 'X', rows, host: {submission: null, packages: [], completions: [], executions: {}} as never}];
+    for (const role of ['coordinator', 'recovery-critic'] as const) {
+      const projected = coordinatorProjection(challenges, 30, (t: string) => t, undefined, role).view;
+      const challengeView = projected.challenges.find(c => c.challenge === 'X');
+      if (!challengeView || !('slots' in challengeView)) throw new Error('expected full challenge view');
+      expect((challengeView.slots.refuted ?? []).map(e => e.id)).toContain(legacyRefuted);
+      expect((challengeView.slots.hypotheses ?? []).map(e => e.id)).toContain(legacyHyp);
+    }
+    // Raw rows have no successful workbook.entry audit, so stopReadiness keeps them out of unreviewed_refutations.
+    const readiness = service.stopReadiness('X', 1_700_000_000_000);
+    expect(readiness.ids.unreviewed_refutations ?? []).toEqual([]);
+    const {payload} = await coordinatorView(service);
+    expect(section(payload, 'X')).not.toHaveProperty('unreviewed_refutations');
+
+    // A new unscoped refutation cannot supersede either legacy row; both stay active.
+    await expect(note('recon', {slot: 'refuted', text: 'replacement without scope', supersedes: legacyRefuted, premises: ASSUMED})).rejects.toThrow(REQUIRED);
+    await expect(note('recon', {slot: 'hypotheses', status: 'refuted', text: 'hypothesis replacement without scope', supersedes: legacyHyp, premises: ASSUMED})).rejects.toThrow(REQUIRED);
+    const activeAfterRefusals = activeEntries(store.allRecords('A', 'X')).map(e => e.id);
+    expect(activeAfterRefusals).toEqual(expect.arrayContaining([legacyRefuted, legacyHyp]));
+
+    // With its own scope and an open question, each legacy row is superseded cleanly.
+    await note('recon', OPEN_QUESTION);
+    const replacedRefuted = await note('recon', {slot: 'refuted', text: 'scoped replacement refutation', scope: SCOPE, supersedes: legacyRefuted, premises: ASSUMED});
+    const replacedHyp = await note('recon', {slot: 'hypotheses', status: 'refuted', text: 'scoped replacement hypothesis', scope: SCOPE, supersedes: legacyHyp, premises: ASSUMED});
+    const activeAfter = activeEntries(store.allRecords('A', 'X')).map(e => e.id);
+    expect(activeAfter).toEqual(expect.arrayContaining([replacedRefuted.id, replacedHyp.id]));
+    expect(activeAfter).not.toContain(legacyRefuted);
+    expect(activeAfter).not.toContain(legacyHyp);
+    store.close();
+  });
+});
+
 describe('Coordinator workbook writes', () => {
   it('writes questions for a named challenge of this run and nothing else', async () => {
     const {store, service, note} = fixture();
@@ -612,7 +758,7 @@ describe('workbook entry-level delta', () => {
     const q = await note('recon', {slot: 'questions', text: 'question'});
     for (const write of [
       () => note('solver-a', {slot: 'facts', text: 'fact one'}),
-      () => note('recon', {slot: 'refuted', text: 'guess refuted', supersedes: h.id, premises: ASSUMED}),
+      () => note('recon', {slot: 'refuted', text: 'guess refuted', scope: SCOPE, supersedes: h.id, premises: ASSUMED}),
       () => coordinatorNote(service, {challenge: 'X', slot: 'questions', text: 'answered', status: 'answered', supersedes: q.id}),
       () => note('solver-a', {slot: 'candidate', text: 'candidate in a ref'}),
     ]) {
@@ -670,7 +816,7 @@ describe('Coordinator entry-level delta', () => {
     const q = await note('solver-a', {slot: 'questions', text: 'question'});
     for (const write of [
       () => note('recon', {slot: 'facts', text: 'f'.repeat(200)}),
-      () => note('recon', {slot: 'refuted', text: 'guess refuted', supersedes: h.id, premises: ASSUMED}),
+      () => note('recon', {slot: 'refuted', text: 'guess refuted', scope: SCOPE, supersedes: h.id, premises: ASSUMED}),
       () => coordinatorNote(service, {challenge: 'X', slot: 'questions', text: 'answered', status: 'answered', supersedes: q.id}),
       () => note('solver-a', {slot: 'candidate', text: 'candidate in a ref'}),
       () => note('recon-y', {slot: 'facts', text: 'second challenge appears'}),
@@ -720,7 +866,7 @@ describe('Recovery Critic read-only workbook view', () => {
     const fact = await note('recon', {slot: 'facts', text: `endpoint probed ${RUN_SECRET}`, evidence_refs: [ref]});
     const hyp = await note('recon', {slot: 'hypotheses', text: 'hypothesis flag{synthetic} holds', status: 'open', evidence_refs: [ref]});
     const oldHyp = await note('solver-a', {slot: 'hypotheses', text: 'stale path', status: 'open'});
-    const refuted = await note('solver-a', {slot: 'refuted', text: 'stale path refuted by test', supersedes: oldHyp.id, evidence_refs: [ref], premises: [{statement: 'synthetic tested premise', status: 'tested', refs: [ref]}]});
+    const refuted = await note('solver-a', {slot: 'refuted', text: 'stale path refuted by test', scope: SCOPE, supersedes: oldHyp.id, evidence_refs: [ref], premises: [{statement: 'synthetic tested premise', status: 'tested', refs: [ref]}]});
     const q = await note('solver-a', {slot: 'questions', text: 'which check remains open?'});
     await note('solver-a', {slot: 'candidate', text: 'candidate secret text must stay hidden', evidence_refs: [ref]});
 
@@ -803,7 +949,7 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
   it('rejects malformed premises: shape, status, length, count', async () => {
     const {service, note} = fixture();
     await note('recon', OPEN_QUESTION);
-    const base = {slot: 'refuted', text: 'route excluded'} as const;
+    const base = {slot: 'refuted', text: 'route excluded', scope: 'synthetic scope'} as const;
     for (const premises of [
       [], 'not-an-array', [{}], [{statement: 's', status: 'assumed'}], [{statement: 's', status: 'assumed', refs: [], extra: 1}],
       [{statement: '   ', status: 'assumed', refs: []}], [{statement: 'x'.repeat(81), status: 'assumed', refs: []}],
@@ -819,32 +965,32 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
   it('requires an open question when a premise is assumed, and accepts one added, named or already present', async () => {
     const {service, note} = fixture();
     // No question anywhere: refused.
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: ASSUMED})).rejects.toThrow('requires an open question');
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: SCOPE, premises: ASSUMED})).rejects.toThrow('requires an open question');
     // Named in related_ids: accepted.
     const q = await note('recon', OPEN_QUESTION);
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: ASSUMED, related_ids: [q.id]})).resolves.toMatchObject({id: expect.any(Number)});
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: SCOPE, premises: ASSUMED, related_ids: [q.id]})).resolves.toMatchObject({id: expect.any(Number)});
     // A question that was open but is later closed no longer supports a new assumed-premise refutation.
     await note('recon', {slot: 'questions', text: 'settled', status: 'answered', supersedes: q.id});
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded again', premises: ASSUMED})).rejects.toThrow('requires an open question');
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded again', scope: SCOPE, premises: ASSUMED})).rejects.toThrow('requires an open question');
     await service.stopAll('test');
   });
 
   it('naming a question that was later answered or dropped in related_ids does not satisfy the open-question check', async () => {
     const {service, note} = fixture();
-    const HYP = {slot: 'hypotheses', text: 'synthetic hypothesis', status: 'refuted'} as const;
+    const HYP = {slot: 'hypotheses', text: 'synthetic hypothesis', status: 'refuted', scope: 'synthetic scope'} as const;
     // Q1 open, then answered by a superseding entry; no other open question exists.
     const q1 = await note('recon', OPEN_QUESTION);
     await note('recon', {slot: 'questions', text: 'settled', status: 'answered', supersedes: q1.id});
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: ASSUMED, related_ids: [q1.id]})).rejects.toThrow('requires an open question');
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: SCOPE, premises: ASSUMED, related_ids: [q1.id]})).rejects.toThrow('requires an open question');
     await expect(note('recon', {...HYP, premises: ASSUMED, related_ids: [q1.id]})).rejects.toThrow('requires an open question');
     // Q2 open, then dropped by a superseding entry: the old id is refused the same way.
     const q2 = await note('recon', OPEN_QUESTION);
     await note('recon', {slot: 'questions', text: 'no longer relevant', status: 'dropped', supersedes: q2.id});
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: ASSUMED, related_ids: [q2.id]})).rejects.toThrow('requires an open question');
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: SCOPE, premises: ASSUMED, related_ids: [q2.id]})).rejects.toThrow('requires an open question');
     await expect(note('recon', {...HYP, premises: ASSUMED, related_ids: [q2.id]})).rejects.toThrow('requires an open question');
     // Q3 still open and not superseded: naming it is accepted.
     const q3 = await note('recon', OPEN_QUESTION);
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: ASSUMED, related_ids: [q3.id]})).resolves.toMatchObject({id: expect.any(Number)});
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: SCOPE, premises: ASSUMED, related_ids: [q3.id]})).resolves.toMatchObject({id: expect.any(Number)});
     await expect(note('recon', {...HYP, premises: ASSUMED, related_ids: [q3.id]})).resolves.toMatchObject({id: expect.any(Number)});
     await service.stopAll('test');
   });
@@ -852,18 +998,18 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
   it('a tested premise must cite one of the entry\'s own evidence refs; the host checks presence, not truth', async () => {
     const {service, note} = fixture();
     await note('recon', OPEN_QUESTION);
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded', evidence_refs: ['artifact:synthetic-ref-1'], premises: TESTED('artifact:synthetic-ref-1')})).rejects.toThrow('evidence_refs must be complete refs');
-    // The ref validator rejects an unknown ref before premises are checked; a known ref is only available after a publish, so assert the ordering the other way:
-    // a tested premise naming a ref that is not on the entry is refused even when the entry has valid-looking refs of its own.
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: [{statement: 's', status: 'tested', refs: ['artifact:not-on-entry']}]})).rejects.toThrow();
-    await expect(note('recon', {slot: 'refuted', text: 'route excluded', premises: [{statement: 's', status: 'tested', refs: []}]})).rejects.toThrow('a tested premise cites at least one');
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: SCOPE, evidence_refs: ['artifact:synthetic-ref-1'], premises: TESTED('artifact:synthetic-ref-1')})).rejects.toThrow('evidence_refs must be complete refs');
+    // checkWorkbookEntry checks premise refs against the entry's own evidence_refs before store.note validates those evidence_refs;
+    // a tested premise naming a ref that is not on the entry is refused with the premise-ref message.
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: SCOPE, premises: [{statement: 's', status: 'tested', refs: ['artifact:not-on-entry']}]})).rejects.toThrow('a premise ref must be one of the entry\'s own evidence_refs');
+    await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: SCOPE, premises: [{statement: 's', status: 'tested', refs: []}]})).rejects.toThrow('a tested premise cites at least one');
     await service.stopAll('test');
   });
 
   it('presents premises per role: Solver and Critic read them, the Coordinator and short rows only learn counts', async () => {
     const {service, note, store} = fixture();
     await note('recon', OPEN_QUESTION);
-    const mixed = await note('solver-a', {slot: 'refuted', text: 'route excluded on one observed and one assumed premise', premises: [...ASSUMED, {statement: 'assumed too', status: 'assumed', refs: []}]});
+    const mixed = await note('solver-a', {slot: 'refuted', text: 'route excluded on one observed and one assumed premise', scope: SCOPE, premises: [...ASSUMED, {statement: 'assumed too', status: 'assumed', refs: []}]});
     const rows = store.allRecords('A', 'X');
     expect((rows.find(r => Number(r.id) === mixed.id) as any).note_json.premises).toHaveLength(2);
 
@@ -889,7 +1035,7 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
     await note('recon', OPEN_QUESTION);
     // Four premises per entry, three of them assumed, each at the statement cap: the densest legal refuted entry.
     const dense = [...Array.from({length: 3}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []})), {statement: 'observed '.padEnd(80, 'o'), status: 'assumed', refs: []}];
-    for (let i = 0; i < 24; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), premises: dense});
+    for (let i = 0; i < 24; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), scope: SCOPE, premises: dense});
     const rows = store.allRecords('A', 'X');
     const host = {submission: null, packages: [], completions: [], executions: []} as never;
     const critic = coordinatorProjection([{id: 'X', rows, host}], 30, (t: string) => t, undefined, 'recovery-critic');
@@ -909,7 +1055,7 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
     // and never reaches the Coordinator. A real published artifact supplies the evidence ref, as in any run.
     await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: 'ww-p', messageID: 'wm-p', args: {path: 'work/premise.txt', content: 'synthetic settling observation'}});
     const pub = await service.handle('recon', 'tool.execute', {tool: 'artifact.publish', callID: 'ap-p', messageID: 'am-p', args: {source: 'file', path: 'work/premise.txt'}}) as {ref: string};
-    const testedOnly = await note('solver-a', {slot: 'refuted', text: 'route excluded on an observed premise', evidence_refs: [pub.ref], premises: [{statement: 'observed premise text', status: 'tested', refs: [pub.ref]}]});
+    const testedOnly = await note('solver-a', {slot: 'refuted', text: 'route excluded on an observed premise', scope: SCOPE, evidence_refs: [pub.ref], premises: [{statement: 'observed premise text', status: 'tested', refs: [pub.ref]}]});
     const rows2 = store.allRecords('A', 'X');
     const critic2 = coordinatorProjection([{id: 'X', rows: rows2, host}], 30, (t: string) => t, undefined, 'recovery-critic').view as any;
     const tEntry = critic2.challenges[0].slots.refuted.find((e: any) => e.id === testedOnly.id);
@@ -924,7 +1070,7 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
 // Unverified-premise design §2/§6 (2026-11-29): a hypothesis marked `status: refuted` is a refutation like any `refuted` entry and
 // follows the same premise rule, so the status value is not an exit around the gate. Synthetic data only.
 describe('refuted hypotheses carry their premises like refuted entries (unverified-premise design §6)', () => {
-  const HYP = {slot: 'hypotheses', text: 'synthetic hypothesis', status: 'refuted'} as const;
+  const HYP = {slot: 'hypotheses', text: 'synthetic hypothesis', status: 'refuted', scope: 'synthetic scope'} as const;
   const HOST = {submission: null, packages: [], completions: [], executions: []} as never;
   async function publish(service: ControlService, tag: string) {
     await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: `ww-${tag}`, messageID: `wm-${tag}`, args: {path: `work/${tag}.txt`, content: `synthetic observation ${tag}`}});
@@ -936,6 +1082,8 @@ describe('refuted hypotheses carry their premises like refuted entries (unverifi
     await expect(note('recon', HYP)).rejects.toThrow('refuted hypotheses require premises');
     await expect(note('solver-a', HYP)).rejects.toThrow('refuted hypotheses require premises');
     await expect(note('recon', {...HYP, premises: []})).rejects.toThrow('refuted hypotheses require premises');
+    // Missing premises still win over a missing scope: the unscoped shape keeps the premise refusal.
+    await expect(note('recon', {slot: 'hypotheses', text: 'synthetic hypothesis', status: 'refuted'})).rejects.toThrow('refuted hypotheses require premises');
     await service.stopAll('test');
   });
 
@@ -1009,8 +1157,8 @@ describe('refuted hypotheses carry their premises like refuted entries (unverifi
     const {service, note, store} = fixture();
     await note('recon', OPEN_QUESTION);
     const dense = Array.from({length: 4}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []}));
-    for (let i = 0; i < 12; i++) await note('solver-a', {slot: 'hypotheses', text: `hypothesis ${i} `.padEnd(120, 'h'), status: 'refuted', premises: dense});
-    for (let i = 0; i < 20; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), premises: dense});
+    for (let i = 0; i < 12; i++) await note('solver-a', {slot: 'hypotheses', text: `hypothesis ${i} `.padEnd(120, 'h'), status: 'refuted', scope: SCOPE, premises: dense});
+    for (let i = 0; i < 20; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), scope: SCOPE, premises: dense});
     const rows = store.allRecords('A', 'X');
     const critic = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t, undefined, 'recovery-critic');
     expect(critic.chars).toBeLessThanOrEqual(12000);
@@ -1044,8 +1192,8 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
     const q = await note('recon', {slot: 'questions', text: 'open by default'});
     const closed = await note('recon', {slot: 'questions', text: 'closed again', status: 'dropped', supersedes: q.id});
     await note('recon', OPEN_QUESTION);
-    const refuted = await note('solver-a', {slot: 'refuted', text: 'route excluded', evidence_refs: [ref], premises: [{statement: 'seen', status: 'tested', refs: [ref]}, {statement: 'assumed', status: 'assumed', refs: []}]});
-    const hyp = await note('solver-a', {slot: 'hypotheses', text: 'hypothesis refuted', status: 'refuted', evidence_refs: [ref], premises: [{statement: 'seen', status: 'tested', refs: [ref]}]});
+    const refuted = await note('solver-a', {slot: 'refuted', text: 'route excluded', scope: SCOPE, evidence_refs: [ref], premises: [{statement: 'seen', status: 'tested', refs: [ref]}, {statement: 'assumed', status: 'assumed', refs: []}]});
+    const hyp = await note('solver-a', {slot: 'hypotheses', text: 'hypothesis refuted', status: 'refuted', scope: SCOPE, evidence_refs: [ref], premises: [{statement: 'seen', status: 'tested', refs: [ref]}]});
     const open = await note('solver-a', {slot: 'hypotheses', text: 'plain hypothesis', status: 'open'});
     const events = entries(service);
     expect(events).toHaveLength(7);
@@ -1054,9 +1202,9 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
       scope_present: false, evidence_ref_count: 0, provenance_tier: 'none'});
     expect(detail(q.id)).toMatchObject({slot: 'questions', status: 'open'});
     expect(detail(closed.id)).toMatchObject({slot: 'questions', status: 'dropped', supersedes: q.id, sequence: closed.sequence});
-    expect(detail(refuted.id)).toMatchObject({slot: 'refuted', premises_tested: 1, premises_assumed: 1});
+    expect(detail(refuted.id)).toMatchObject({slot: 'refuted', premises_tested: 1, premises_assumed: 1, scope_present: true});
     expect(detail(refuted.id)).not.toHaveProperty('status');
-    expect(detail(hyp.id)).toMatchObject({slot: 'hypotheses', status: 'refuted', premises_tested: 1, premises_assumed: 0});
+    expect(detail(hyp.id)).toMatchObject({slot: 'hypotheses', status: 'refuted', premises_tested: 1, premises_assumed: 0, scope_present: true});
     expect(detail(open.id)).not.toHaveProperty('premises_tested');
     // The author role and challenge come from the binding and scope, not from the event body.
     expect(events.find(r => r.detail.id === fact.id)).toMatchObject({sessionID: 'recon', role: 'recon', allow: true});
@@ -1140,8 +1288,8 @@ describe('V18 workbook prediction and filter (WP-P4)', () => {
     await note('recon', {slot: 'hypotheses', status: 'open', text: 'synthetic hypothesis', test: 'synthetic test', prediction: 'p'.repeat(160)});
     await note('recon', {slot: 'facts', text: 'synthetic fact', filter: 'f'.repeat(120)});
     await note('recon', OPEN_QUESTION);
-    await note('recon', {slot: 'refuted', text: 'synthetic refuted route', premises: ASSUMED, filter: 'synthetic scan predicate'});
-    await note('recon', {slot: 'hypotheses', status: 'refuted', text: 'synthetic refuted hypothesis', premises: ASSUMED, filter: 'synthetic scan predicate', prediction: 'synthetic prediction'});
+    await note('recon', {slot: 'refuted', text: 'synthetic refuted route', scope: SCOPE, premises: ASSUMED, filter: 'synthetic scan predicate'});
+    await note('recon', {slot: 'hypotheses', status: 'refuted', text: 'synthetic refuted hypothesis', scope: SCOPE, premises: ASSUMED, filter: 'synthetic scan predicate', prediction: 'synthetic prediction'});
     const stored = store.allRecords('A', 'X').map(r => r.note_json).filter(n => n.prediction !== undefined || n.filter !== undefined);
     expect(stored.map(n => [n.slot, n.status ?? null, n.prediction?.length ?? null, n.filter?.length ?? null])).toEqual([
       ['hypotheses', 'open', 160, null], ['facts', null, null, 120], ['refuted', null, null, 24], ['hypotheses', 'refuted', 20, 24]]);
@@ -1203,5 +1351,312 @@ describe('V18 workbook prediction and filter (WP-P4)', () => {
     expect(byId(r.facts, 1)).not.toHaveProperty('prediction');
     expect(JSON.stringify(coordinator)).not.toContain('stale');
     expect(JSON.stringify(critic)).not.toContain('stale');
+  });
+});
+
+// ---------------------------------------------------------------- V19 B2b: cross-slot invalidates, workbook fold and full-challenge reads
+
+describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projections', () => {
+  const SLOT_REFUSAL = 'invalidates is only accepted on facts entries and hypotheses with status supported';
+  const EXEC_REFUSAL = 'invalidates requires at least one execution-backed evidence_ref (http or job capture), not file-only, episode/lesson, or unbacked claims';
+  const EXEC = (service: ControlService, challenge = 'X', kind: 'http' | 'job' = 'http', suffix = '') => {
+    const ref = `synthetic-${kind}-ref-${challenge}${suffix}`;
+    (service as any).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: (service as any).seq, bytes: Buffer.from('synthetic'), complete: true });
+    return ref;
+  };
+  const directScope = (call?: string, run = 'A', challenge = 'X', session = 'recon') => ({ run, challenge, session, ...(call === undefined ? {} : { call }) });
+  const tested = (ref: string) => [{ statement: 'observed in execution output', status: 'tested', refs: [ref] }];
+  const HOST = { goal: { challenge: 'X', materials: [], submission: null }, candidate_host: { packages: [], completions: [] } };
+
+  it('T01: accepts invalidates only on facts and supported hypotheses across checkWorkbookEntry and store.note', async () => {
+    expect(checkWorkbookEntry({ kind: 'decision', slot: 'facts', text: 'fact', invalidates: [2, 1] })).toEqual({ slot: 'facts', invalidates: [1, 2] });
+    expect(checkWorkbookEntry({ kind: 'decision', slot: 'hypotheses', status: 'supported', text: 'hyp', invalidates: [3] })).toEqual({ slot: 'hypotheses', status: 'supported', invalidates: [3] });
+    for (const args of [
+      { kind: 'decision', invalidates: [1] },
+      { kind: 'decision', slot: 'refuted', text: 'route', scope: SCOPE, premises: ASSUMED, invalidates: [1] },
+      { kind: 'decision', slot: 'questions', text: 'q', invalidates: [1] },
+      { kind: 'decision', slot: 'candidate', text: 'c', invalidates: [1] },
+      { kind: 'decision', slot: 'hypotheses', status: 'open', text: 'h', invalidates: [1] },
+      { kind: 'decision', slot: 'hypotheses', status: 'refuted', text: 'h', scope: SCOPE, premises: ASSUMED, invalidates: [1] },
+    ]) expect(() => checkWorkbookEntry(args as Parameters<typeof checkWorkbookEntry>[0]), JSON.stringify(args)).toThrow(SLOT_REFUSAL);
+    expect(() => checkWorkbookEntry({ kind: 'decision', slot: 'hypotheses', text: 'h', invalidates: [1] })).toThrow('require status');
+    expect(() => checkWorkbookEntry({ kind: 'handoff', slot: 'facts', text: 'h', invalidates: [1] })).toThrow('must be a decision');
+
+    const { store, service, note } = fixture();
+    const httpRef = EXEC(service);
+    const R = await note('recon', { slot: 'refuted', text: 'refuted route', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const directMatrix: Array<[Record<string, unknown>, string]> = [
+      [{ invalidates: [R.id] }, SLOT_REFUSAL],
+      [{ kind: 'handoff', slot: 'facts', text: 'h', invalidates: [R.id] }, 'must be a decision'],
+      [{ slot: 'refuted', text: 'route', scope: SCOPE, premises: ASSUMED, invalidates: [R.id] }, SLOT_REFUSAL],
+      [{ slot: 'questions', text: 'q', invalidates: [R.id] }, SLOT_REFUSAL],
+      [{ slot: 'candidate', text: 'c', invalidates: [R.id] }, SLOT_REFUSAL],
+      [{ slot: 'hypotheses', status: 'open', text: 'h', invalidates: [R.id] }, SLOT_REFUSAL],
+      [{ slot: 'hypotheses', status: 'refuted', text: 'h', scope: SCOPE, premises: ASSUMED, invalidates: [R.id] }, SLOT_REFUSAL],
+      [{ slot: 'hypotheses', text: 'h', invalidates: [R.id] }, 'require status'],
+    ];
+    for (const [index, [args, message]] of directMatrix.entries())
+      expect(() => store.note(directScope(`direct-bad-${index}`), args, () => true, { isExecEvidence: () => true }), JSON.stringify(args)).toThrow(message);
+    const directFact = store.note(directScope('direct-fact'), { slot: 'facts', text: 'direct fact', evidence_refs: [httpRef], invalidates: [R.id] }, () => true, { isExecEvidence: r => r === httpRef }) as { id: number };
+    expect(directFact.id).toEqual(expect.any(Number));
+    const directHyp = store.note(directScope('direct-hyp'), { slot: 'hypotheses', status: 'supported', text: 'direct supported hypothesis', evidence_refs: [httpRef], invalidates: [R.id] }, () => true, { isExecEvidence: r => r === httpRef }) as { id: number };
+    expect(directHyp.id).toEqual(expect.any(Number));
+    expect(await note('solver-a', { slot: 'facts', text: 'service fact', evidence_refs: [httpRef], invalidates: [R.id] })).toHaveProperty('id');
+    expect(await note('solver-a', { slot: 'hypotheses', status: 'supported', text: 'supported hypothesis', evidence_refs: [httpRef], invalidates: [R.id] })).toHaveProperty('id');
+    await expect(note('recon', { slot: 'questions', text: 'q', invalidates: [R.id] })).rejects.toThrow(SLOT_REFUSAL);
+    store.close();
+  });
+
+  it('T02: validates raw array length before uniqueness, safe integers, same-write supersedes and stores sorted ids', async () => {
+    const base = { kind: 'decision', slot: 'facts', text: 'fact' } as const;
+    expect(() => checkWorkbookEntry({ ...base, invalidates: [] })).toThrow('invalidates cannot be empty; omit it or list 1 to 4 refuted entry ids');
+    expect(() => checkWorkbookEntry({ ...base, invalidates: [1, 2, 3, 4, 5] })).toThrow('invalidates accepts at most 4 entry ids (invalidates: 5 items, limit 4)');
+    expect(() => checkWorkbookEntry({ ...base, invalidates: [1, 1, 2, 3, 4] })).toThrow('invalidates accepts at most 4 entry ids (invalidates: 5 items, limit 4)');
+    expect(() => checkWorkbookEntry({ ...base, invalidates: [1, 1] })).toThrow('invalidates must not contain duplicate entry ids');
+    for (const bad of [[0], [-1], [1.5], [Number.MAX_SAFE_INTEGER + 1], ['1']])
+      expect(() => checkWorkbookEntry({ ...base, invalidates: bad }), JSON.stringify(bad)).toThrow('invalidates must contain positive safe integer entry ids');
+    expect(() => checkWorkbookEntry({ ...base, invalidates: '1' })).toThrow('invalidates must be an array of 1 to 4 positive workbook entry ids');
+    expect(() => checkWorkbookEntry({ ...base, supersedes: 5, invalidates: [5] })).toThrow('invalidates cannot target entry 5 which is already being superseded by this write');
+
+    const { store, service, note } = fixture();
+    const httpRef = EXEC(service);
+    const R1 = await note('recon', { slot: 'refuted', text: 'refuted one', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const R2 = await note('recon', { slot: 'refuted', text: 'refuted two', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const R3 = await note('recon', { slot: 'refuted', text: 'refuted three', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const fact = { slot: 'facts', text: 'fact', evidence_refs: [httpRef] };
+    for (const bad of [[], [1, 2, 3, 4, 5], [1, 1], [0], [-1], [1.5], [Number.MAX_SAFE_INTEGER + 1], ['1'], '1'])
+      await expect(note('solver-a', { ...fact, invalidates: bad }), JSON.stringify(bad)).rejects.toThrow();
+    await expect(note('solver-a', { ...fact, supersedes: R1.id, invalidates: [R1.id] })).rejects.toThrow(`invalidates cannot target entry ${R1.id} which is already being superseded by this write`);
+    const sorted = await note('solver-a', { ...fact, invalidates: [R3.id, R1.id, R2.id] });
+    expect(store.allRecords('A', 'X').find(r => Number(r.id) === sorted.id)!.note_json.invalidates).toEqual([R1.id, R2.id, R3.id].sort((a, b) => a - b));
+    const plain = await note('solver-a', { slot: 'facts', text: 'plain fact' });
+    expect(store.allRecords('A', 'X').find(r => Number(r.id) === plain.id)!.note_json).not.toHaveProperty('invalidates');
+    await expect(note('solver-a', { slot: 'facts', text: 'ok', colour: 'x' })).rejects.toThrow(/accepted fields: .*premises, invalidates$/);
+    store.close();
+  });
+
+  it('T03: validates target existence, challenge/run, kind, refutation shape, supersede state, self replay and cross-role sources', async () => {
+    const { store, service, note } = fixture();
+    const httpRef = EXEC(service), httpY = EXEC(service, 'Y', 'http', '-y');
+    const fact = { slot: 'facts', text: 'fact', evidence_refs: [httpRef] };
+    const R = await note('solver-a', { slot: 'refuted', text: 'active refuted', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const R2 = await note('solver-a', { slot: 'refuted', text: 'to be superseded', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const maxId = Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as { id: number }).id);
+    await expect(note('solver-a', { ...fact, invalidates: [maxId + 1] })).rejects.toThrow(`invalidates target ${maxId + 1} is not a workbook entry of this challenge`);
+
+    const Ry = await note('recon-y', { slot: 'refuted', text: 'other challenge refuted', scope: SCOPE, evidence_refs: [httpY], premises: tested(httpY) });
+    await expect(note('solver-a', { ...fact, invalidates: [Ry.id] })).rejects.toThrow(`invalidates target ${Ry.id} is not a workbook entry of this challenge`);
+    const runB = store.note({ run: 'B', challenge: 'X', session: 'recon', call: 'run-b-refuted' },
+      { slot: 'refuted', text: 'other run refuted', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) }, () => true, { isExecEvidence: () => true }) as { id: number };
+    await expect(note('solver-a', { ...fact, invalidates: [runB.id] })).rejects.toThrow(`invalidates target ${runB.id} is not a workbook entry of this challenge`);
+
+    const toolScope = { run: 'A', challenge: 'X', session: 'recon', call: 'tool-target', message: 'tool-message' };
+    store.start(toolScope, 'workspace.read', { path: 'work/x' });
+    store.finish(toolScope, 'completed', { data: 'x' });
+    const toolId = Number((store.db.prepare("SELECT id FROM recon_turns WHERE call_id='tool-target' AND kind='tool'").get() as { id: number }).id);
+    await expect(note('solver-a', { ...fact, invalidates: [toolId] })).rejects.toThrow(`invalidates target ${toolId} is not a workbook entry of this challenge`);
+    const handoff = await note('recon', { kind: 'handoff', observation: 'handoff' });
+    await expect(note('solver-a', { ...fact, invalidates: [handoff.id] })).rejects.toThrow(`invalidates target ${handoff.id} is not a workbook entry of this challenge`);
+    const plain = await note('recon', { observation: 'plain decision' });
+    await expect(note('solver-a', { ...fact, invalidates: [plain.id] })).rejects.toThrow(`invalidates target ${plain.id} is not a workbook entry of this challenge`);
+
+    const F = await note('solver-a', { slot: 'facts', text: 'non refutation fact', evidence_refs: [httpRef] });
+    const Q = await note('recon', { slot: 'questions', text: 'question' });
+    const C = await note('solver-a', { slot: 'candidate', text: 'candidate' });
+    const Hopen = await note('solver-a', { slot: 'hypotheses', status: 'open', text: 'open hypothesis' });
+    const Hsup = await note('solver-a', { slot: 'hypotheses', status: 'supported', text: 'supported hypothesis', evidence_refs: [httpRef] });
+    for (const target of [F.id, Q.id, C.id, Hopen.id, Hsup.id])
+      await expect(note('solver-a', { ...fact, invalidates: [target] })).rejects.toThrow(`invalidates target ${target} is not a refutation; only refuted entries and hypotheses with status refuted can be invalidated`);
+
+    const Rsup = await note('solver-a', { slot: 'refuted', text: 'superseding refuted', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef), supersedes: R2.id });
+    await expect(note('solver-a', { ...fact, invalidates: [R2.id] })).rejects.toThrow(`invalidates target ${R2.id} is already superseded; active entry is ${Rsup.id}`);
+
+    const self = await service.handle('solver-a', 'tool.execute', { tool: 'recon.note', callID: 'self-call', messageID: 'self-m1', args: { slot: 'facts', text: 'self fact', evidence_refs: [httpRef] } }) as { id: number };
+    await expect(service.handle('solver-a', 'tool.execute', { tool: 'recon.note', callID: 'self-call', messageID: 'self-m2', args: { slot: 'facts', text: 'self fact', evidence_refs: [httpRef], invalidates: [self.id] } })).rejects.toThrow('invalidates cannot target itself');
+
+    // Cross-role invalidation: a Solver fact invalidates Recon refuted entries and refuted hypotheses.
+    await note('recon', OPEN_QUESTION);
+    const reconRef = await note('recon', { slot: 'refuted', text: 'recon refuted', scope: SCOPE, premises: ASSUMED });
+    const reconHyp = await note('recon', { slot: 'hypotheses', status: 'refuted', text: 'recon hypothesis refuted', scope: SCOPE, premises: ASSUMED });
+    const cross = await note('solver-a', { ...fact, invalidates: [reconRef.id, reconHyp.id] });
+    expect(cross).toHaveProperty('id');
+    const live = liveWorkbookEntries(store.allRecords('A', 'X'));
+    expect(live.find(e => e.id === reconRef.id)?.invalidated_by).toEqual([cross.id]);
+    expect(live.find(e => e.id === reconHyp.id)?.invalidated_by).toEqual([cross.id]);
+    expect(activeEntries(store.allRecords('A', 'X')).map(e => e.id)).not.toContain(reconRef.id);
+    store.close();
+  });
+
+  it('T06: keeps multiple live invalidating sources, restores on last supersede and never inherits invalidates', async () => {
+    const { store, service, note } = fixture();
+    const httpRef = EXEC(service), jobRef = EXEC(service, 'X', 'job');
+    const R = await note('solver-a', { slot: 'refuted', text: 'route refuted', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const F1 = await note('solver-a', { slot: 'facts', text: 'fact one', evidence_refs: [httpRef], invalidates: [R.id] });
+    const F2 = await note('solver-a', { slot: 'hypotheses', status: 'supported', text: 'supported two', evidence_refs: [jobRef], invalidates: [R.id] });
+    const byId = (id: number) => liveWorkbookEntries(store.allRecords('A', 'X')).find(e => e.id === id);
+    expect(byId(R.id)?.invalidated_by).toEqual([F1.id, F2.id]);
+    expect(activeEntries(store.allRecords('A', 'X')).map(e => e.id)).not.toContain(R.id);
+
+    const F1retire = await note('solver-a', { slot: 'facts', text: 'fact one revised', evidence_refs: [httpRef], supersedes: F1.id });
+    expect(byId(R.id)?.invalidated_by).toEqual([F2.id]);
+    expect(activeEntries(store.allRecords('A', 'X')).map(e => e.id)).not.toContain(R.id);
+
+    const F3 = await note('solver-a', { slot: 'hypotheses', status: 'supported', text: 'supported three handoff', evidence_refs: [httpRef], supersedes: F2.id, invalidates: [R.id] });
+    expect(byId(R.id)?.invalidated_by).toEqual([F3.id]);
+    expect(activeEntries(store.allRecords('A', 'X')).map(e => e.id)).not.toContain(R.id);
+
+    const F3retire = await note('solver-a', { slot: 'hypotheses', status: 'supported', text: 'supported three revised', evidence_refs: [httpRef], supersedes: F3.id });
+    expect(byId(R.id)?.invalidated_by).toBeUndefined();
+    expect(activeEntries(store.allRecords('A', 'X')).map(e => e.id)).toContain(R.id);
+    const view = workbookView(store.allRecords('A', 'X'), 'domain-solver', HOST).view as any;
+    expect(view.slots.refuted.map((e: any) => e.id)).toContain(R.id);
+    expect(byId(F1retire.id)).toBeDefined();
+    expect(byId(F3retire.id)).toBeDefined();
+
+    // A superseding entry without invalidates releases the old relation immediately (never inherited).
+    const R2 = await note('solver-a', { slot: 'refuted', text: 'second route refuted', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const G1 = await note('solver-a', { slot: 'facts', text: 'source g1', evidence_refs: [httpRef], invalidates: [R2.id] });
+    expect(byId(R2.id)?.invalidated_by).toEqual([G1.id]);
+    await note('solver-a', { slot: 'facts', text: 'source g2', evidence_refs: [httpRef], supersedes: G1.id });
+    expect(byId(R2.id)?.invalidated_by).toBeUndefined();
+    expect(activeEntries(store.allRecords('A', 'X')).map(e => e.id)).toContain(R2.id);
+    store.close();
+  });
+
+  it('T11: hand-seeded invalidates on candidate/questions/refuted sources are ignored and candidate text never enters Critic blocks', () => {
+    const { store } = fixture();
+    const R = rawEntry(store, 'X', { kind: 'decision', slot: 'refuted', text: 'synthetic refuted route', scope: SCOPE, premises: ASSUMED }, 'domain-solver');
+    const Q = rawEntry(store, 'X', { kind: 'decision', slot: 'questions', status: 'open', text: 'question with bad field', invalidates: [R] }, 'recon');
+    const C = rawEntry(store, 'X', { kind: 'decision', slot: 'candidate', status: 'proposed', text: 'SYNTH-CANDIDATE-BODY', invalidates: [R] }, 'domain-solver');
+    const F = rawEntry(store, 'X', { kind: 'decision', slot: 'facts', text: 'fact source', invalidates: [C, Q, R] }, 'domain-solver');
+    const rows = store.allRecords('A', 'X');
+    const live = liveWorkbookEntries(rows);
+    expect(live.find(e => e.id === R)?.invalidated_by).toEqual([F]);
+    expect(live.find(e => e.id === F)?.invalidates).toEqual([R]);
+    expect(live.find(e => e.id === C)).not.toHaveProperty('invalidates');
+    expect(live.find(e => e.id === Q)).not.toHaveProperty('invalidates');
+    expect(invalidatedRefutations(rows).map(e => e.id)).toEqual([R]);
+    const solver = workbookView(rows, 'domain-solver', HOST).view as any;
+    expect(solver.slots.refuted.map((e: any) => e.id)).not.toContain(R);
+    for (const list of Object.values(solver.slots) as any[][]) for (const e of list) {
+      expect(e).not.toHaveProperty('invalidates');
+      expect(e).not.toHaveProperty('invalidated_by');
+    }
+    const challenges = [{ id: 'X', rows, host: { submission: null, packages: [], completions: [], executions: {} } as never }];
+    const critic = coordinatorProjection(challenges, 30, (t: string) => t, undefined, 'recovery-critic').view as any;
+    const block = critic.challenges.find((c: any) => c.challenge === 'X');
+    expect(block.invalidated_refutations.map((e: any) => e.id)).toEqual([R]);
+    expect(JSON.stringify(block)).not.toContain('SYNTH-CANDIDATE-BODY');
+    expect(block.slots.candidate.find((e: any) => e.id === C)).not.toHaveProperty('text');
+    const coordinator = coordinatorProjection(challenges, 30, (t: string) => t).view as any;
+    expect(coordinator.challenges.find((c: any) => c.challenge === 'X')).not.toHaveProperty('invalidated_refutations');
+    expect(JSON.stringify(coordinator)).not.toContain('SYNTH-CANDIDATE-BODY');
+    store.close();
+  });
+
+  it('T12: workbookDelta removes an invalidated refutation and restores it when its source is superseded for Solver, Recon and Static Analyst', async () => {
+    const { store, service, note } = fixture();
+    const httpRef = EXEC(service);
+    const R = await note('solver-a', { slot: 'refuted', text: 'route refuted for delta', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const hash = (v: unknown) => JSON.stringify(v);
+    const merge = (view: any, d: any) => {
+      const next = structuredClone(view);
+      for (const id of d.removed) for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((e: any) => e.id !== id);
+      for (const e of d.upserted) {
+        for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((x: any) => x.id !== e.id);
+        next.slots[e.slot] = [...next.slots[e.slot], e].sort((a: any, b: any) => a.id - b.id);
+      }
+      for (const k of Object.keys(d)) if (!['mode', 'upserted', 'removed'].includes(k)) next[k] = d[k];
+      return next;
+    };
+    const norm = (view: any) => ({ ...view, slots: Object.fromEntries(Object.entries(view.slots as Record<string, any[]>).map(([k, l]) => [k, [...l].sort((a, b) => a.id - b.id)])) });
+    for (const role of ['domain-solver', 'recon', 'static-analyst'] as const) {
+      const initial = workbookView(store.allRecords('A', 'X'), role, HOST).view;
+      const F = await note('solver-a', { slot: 'facts', text: `source for ${role}`, evidence_refs: [httpRef], invalidates: [R.id] });
+      const invalidated = workbookView(store.allRecords('A', 'X'), role, HOST).view;
+      const d1: any = workbookDelta(invalidated, workbookBase(invalidated, hash), workbookBase(initial, hash));
+      expect(d1.removed).toContain(R.id);
+      expect(d1.upserted.map((e: any) => e.id)).toContain(F.id);
+      expect(JSON.stringify(d1.upserted)).not.toContain('invalidates');
+      expect(norm(merge(initial, d1))).toEqual(norm(invalidated));
+      const F2 = await note('solver-a', { slot: 'facts', text: `replacement for ${role}`, evidence_refs: [httpRef], supersedes: F.id });
+      const restored = workbookView(store.allRecords('A', 'X'), role, HOST).view;
+      const d2: any = workbookDelta(restored, workbookBase(restored, hash), workbookBase(invalidated, hash));
+      expect(d2.removed).toContain(F.id);
+      expect(d2.upserted.map((e: any) => e.id)).toEqual(expect.arrayContaining([R.id, F2.id]));
+      expect(JSON.stringify(d2.upserted)).not.toContain('invalidated_by');
+      expect(norm(merge(invalidated, d2))).toEqual(norm(restored));
+      const restoredSlots = (restored as any).slots;
+      const refuted = (restoredSlots.refuted ?? restoredSlots.hypotheses) as any[];
+      expect(refuted.find((e: any) => e.id === R.id)).toBeDefined();
+      expect(refuted.find((e: any) => e.id === R.id)).not.toHaveProperty('invalidated_by');
+      // Supersede the replacement so later roles start from a clean live view.
+      await note('solver-a', { slot: 'facts', text: `cleanup for ${role}`, evidence_refs: [httpRef], supersedes: F2.id });
+    }
+    store.close();
+  });
+
+  it('T13: records() and planReconRead() fold relations from all same-challenge rows for restricted selectors', async () => {
+    const { store, service, note } = fixture();
+    const httpRef = EXEC(service);
+    const R1 = await note('solver-a', { slot: 'refuted', text: 'old refuted', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const R2 = await note('solver-a', { slot: 'refuted', text: 'new refuted', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef), supersedes: R1.id });
+    const F1 = await note('solver-a', { slot: 'facts', text: 'fact one', evidence_refs: [httpRef], invalidates: [R2.id] });
+    const F2 = await note('solver-a', { slot: 'facts', text: 'fact two', evidence_refs: [httpRef], supersedes: F1.id });
+    const F3 = await note('solver-a', { slot: 'facts', text: 'fact three', evidence_refs: [httpRef], invalidates: [R2.id] });
+    const rows = store.allRecords('A', 'X');
+    const r2row = rows.find(r => Number(r.id) === R2.id)!;
+    const selectors: Record<string, unknown>[] = [
+      { ids: [R1.id] }, { ids: [R2.id] }, { ids: [F1.id] }, { after_id: R1.id }, { end_sequence: r2row.sequence + 1 }, { step_id: r2row.step_id },
+    ];
+    const checkRecord = (rec: any) => {
+      const id = Number(rec.id);
+      if (id === R1.id) { expect(rec.superseded_by).toBe(R2.id); expect(rec).not.toHaveProperty('invalidated_by'); }
+      if (id === R2.id) { expect(rec.superseded_by).toBeNull(); expect(rec.invalidated_by).toEqual([F3.id]); }
+      if (id === F1.id) { expect(rec.superseded_by).toBe(F2.id); expect(rec).not.toHaveProperty('invalidated_by'); }
+      if (id === F3.id) { expect(rec.superseded_by).toBeNull(); expect(rec).not.toHaveProperty('invalidated_by'); }
+    };
+    const unfiltered = store.records('A', 'X', { limit: 40 });
+    for (const rec of unfiltered.records) checkRecord(rec);
+    for (const selector of selectors) {
+      const page = store.records('A', 'X', selector);
+      for (const rec of page.records) checkRecord(rec);
+      const planned = store.planReconRead('A', 'X', selector);
+      for (const rec of planned.pageWithoutExport.records) checkRecord(rec);
+    }
+    expect(rows.some(r => 'superseded_by' in r || 'invalidated_by' in r)).toBe(false);
+
+    // Historical rows without invalidates still get the same-challenge superseded_by fix in a restricted read.
+    const Rold = await note('solver-a', { slot: 'refuted', text: 'legacy old', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
+    const Rnew = await note('solver-a', { slot: 'refuted', text: 'legacy new', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef), supersedes: Rold.id });
+    expect(store.records('A', 'X', { ids: [Rold.id] }).records[0]).toMatchObject({ superseded_by: Rnew.id });
+    expect(store.records('A', 'X', { ids: [Rold.id] }).records[0]).not.toHaveProperty('invalidated_by');
+    store.close();
+  });
+
+  it('T16: recon.note description advertises invalidates with the unchanged 935 B text', async () => {
+    const { createPluginHarness } = await import('./helpers/v2-plugin-test-harness.js');
+    const hooks = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['recon.note'] });
+    const description = hooks.description('recon.note');
+    expect(description).toContain('invalidates (1-4 refuted ids): facts/supported hypotheses + http/job evidence_refs');
+    expect(Buffer.byteLength(description, 'utf8')).toBe(935);
+  });
+
+  it('T17: a legacy unscoped SQLite refutation is invalidated by a new exec fact without crashing while new refutations still require scope', async () => {
+    const { store, service, note } = fixture();
+    const legacy = rawEntry(store, 'X', { kind: 'decision', slot: 'refuted', text: 'legacy unscoped route' }, 'domain-solver');
+    const httpRef = EXEC(service);
+    const F = await note('solver-a', { slot: 'facts', text: 'execution disproves legacy route', evidence_refs: [httpRef], invalidates: [legacy] });
+    const rows = store.allRecords('A', 'X');
+    expect(activeEntries(rows).map(e => e.id)).not.toContain(legacy);
+    expect(activeEntries(rows).map(e => e.id)).toContain(F.id);
+    expect(store.records('A', 'X', { ids: [legacy] }).records[0].invalidated_by).toEqual([F.id]);
+    const planned = store.planReconRead('A', 'X', { ids: [legacy] });
+    expect((planned.pageWithoutExport.records[0] as any).invalidated_by).toEqual([F.id]);
+    expect(service.stopReadiness('X', Date.now()).ids.unreviewed_refutations ?? []).not.toContain(legacy);
+    const view = workbookView(rows, 'domain-solver', HOST).view as any;
+    expect(view.slots.refuted.map((e: any) => e.id)).not.toContain(legacy);
+    await expect(note('solver-a', { slot: 'refuted', text: 'new unscoped refutation', premises: ASSUMED })).rejects.toThrow('require scope');
+    store.close();
   });
 });
