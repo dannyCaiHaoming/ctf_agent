@@ -1,12 +1,14 @@
+import { vi } from 'vitest';
 import { join } from 'node:path';
 import type { ControlService } from '../../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import { bindSession, bindWorking, createStubService, materialsIn, sharedChallenges } from './bound-service.js';
 import type { TempCleanup } from './temp-cleanup.js';
 import { parseContext, prepareContext } from './control-service-harness.js';
+import { createPluginHarness } from './v2-plugin-test-harness.js';
 
 /**
- * Workbook ControlService fixture shared by workbook.test.ts and workbook-provenance-and-evidence.test.ts (V17-P4).
+ * Workbook ControlService fixture shared by the workbook*.test.ts files (V17-P4).
  * Built per call on the caller's per-case `TempCleanup`; nothing here asserts. Tests may close the store themselves,
  * so cleanup closes it only while it is still open.
  */
@@ -48,3 +50,38 @@ export const coordinatorView = async (service: ControlService, input: Record<str
 
 /** One challenge's section of a parsed workbook payload. */
 export const workbookSection = (payload: any, challenge: string) => payload.workbook.challenges.find((c: any) => c.challenge === challenge);
+
+// Unverified-premise design §2: every refuted entry names its premises. ASSUMED needs an open question on the challenge.
+export const ASSUMED = [{statement: 'synthetic assumption behind the refutation', status: 'assumed', refs: []}];
+export const OPEN_QUESTION = {slot: 'questions', text: 'synthetic question that would settle the assumption'};
+export const SCOPE = 'synthetic tested scope';
+/** Applies an entry-level workbook delta to a single-challenge view; slot lists stay ordered by id where they are upserted. */
+export const merge = (view: any, d: any) => {
+  const next = structuredClone(view);
+  for (const id of d.removed) for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((e: any) => e.id !== id);
+  for (const e of d.upserted) {
+    for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((x: any) => x.id !== e.id);
+    next.slots[e.slot] = [...next.slots[e.slot], e].sort((a: any, b: any) => a.id - b.id);
+  }
+  for (const k of Object.keys(d)) if (!['mode', 'upserted', 'removed'].includes(k)) next[k] = d[k];
+  return next;
+};
+/** Routes the product plugin's control calls into `service`; `plugin` builds it with the two workbook tools. */
+export function bridgePlugin(service: ControlService) {
+  const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const b = JSON.parse(String(init?.body));
+    try { return new Response(JSON.stringify({result: await service.handle(b.sessionID, b.operation, b.input)}), {status: 200}); }
+    catch (error) { return new Response(JSON.stringify({error: String((error as Error).message)}), {status: 403}); }
+  });
+  const plugin = () => createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'recon.read']});
+  return {mocked, plugin};
+}
+/** Inserts a raw slotted decision without write-time cleaning, to test presentation-time cleaning and per-entry failure. */
+export function rawEntry(store: ExperienceStore, challenge: string, note: unknown, role = 'recon', updatedAt = Date.now()) {
+  const sequence = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', challenge) as any).n);
+  store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,'decision',?,'completed',1,?,?)`)
+    .run(`raw-${challenge}-${sequence}`, 'A', challenge, `raw-${role}`, role, sequence, JSON.stringify(note), updatedAt, updatedAt);
+  return Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as any).id);
+}
+export const coordinatorNote = (service: ControlService, args: Record<string, unknown>, call = `c${Math.random()}`) =>
+  service.handle('root', 'tool.execute', {tool: 'recon.note', callID: call, messageID: `m-${call}`, args}) as Promise<any>;
