@@ -2,6 +2,7 @@ import {describe,expect,it} from 'vitest';
 import {join} from 'node:path';
 import {coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { applyViewDelta } from './helpers/view-delta.js';
 import { createWorkbookFixture, openWorkbookStore, WORKBOOK_RUN_SECRET, coordinatorView, workbookSection as section, ASSUMED, SCOPE, bridgePlugin, coordinatorNote, merge, rawEntry } from './helpers/workbook-fixtures.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
 import { bindSession, bindWorking, createStubService, materialsIn } from './helpers/bound-service.js';
@@ -236,25 +237,8 @@ describe('workbook entry-level delta', () => {
 describe('Coordinator entry-level delta', () => {
   it('merging Coordinator deltas onto the first full view rebuilds every later full view', async () => {
     const {store, service, note} = fixture();
-    const merge = (view: any, d: any) => {
-      const next = structuredClone(view);
-      const drop = (id: number) => { for (const c of next.challenges) if (c.slots) for (const k of Object.keys(c.slots)) c.slots[k] = c.slots[k].filter((e: any) => e.id !== id); };
-      for (const id of d.removed) drop(id);
-      next.challenges = next.challenges.filter((c: any) => !(d.removed_challenges ?? []).includes(c.challenge));
-      for (const h of d.challenges ?? []) {
-        const i = next.challenges.findIndex((c: any) => c.challenge === h.challenge);
-        const slots = h.collapsed ? undefined : (i >= 0 && next.challenges[i].slots) || {facts: [], hypotheses: [], refuted: [], questions: [], candidate: []};
-        const merged = slots ? {...h, slots} : h;
-        if (i >= 0) next.challenges[i] = merged; else next.challenges.push(merged);
-      }
-      for (const {challenge, slot, ...e} of d.upserted) {
-        drop(e.id);
-        const c = next.challenges.find((x: any) => x.challenge === challenge);
-        c.slots[slot] = [...c.slots[slot], e].sort((a: any, b: any) => a.id - b.id);
-      }
-      for (const k of ['remaining_min', 'coverage']) if (k in d) next[k] = d[k];
-      return next;
-    };
+    const merge = (view: any, d: any) => ({...view, challenges: applyViewDelta(view, d),
+      ...('remaining_min' in d ? {remaining_min: d.remaining_min} : {}), ...('coverage' in d ? {coverage: d.coverage} : {})});
     const norm = (view: any) => ({...view, challenges: [...view.challenges].sort((a: any, b: any) => a.challenge.localeCompare(b.challenge)).map((c: any) => c.slots ? {...c, slots: Object.fromEntries(Object.entries(c.slots).map(([k, v]: any) => [k, [...v].sort((a: any, b: any) => a.id - b.id)]))} : c)});
     const first = await prepare(service, 'root', {messageID: 'cu1', placement: 'chat.message'});
     let view = body(first.text).workbook, visible = first.version, step = 0;

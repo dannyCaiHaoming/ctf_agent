@@ -7,8 +7,9 @@ import { bindWorking, createStubService, createToolCaller, materialsIn, sharedCh
 import { internalsOf } from './helpers/control-service-internals.js';
 
 // Recovery Critic signals and reminders (V17-P2, split from critic-review-and-reads to stay under 1,200 lines): the V14.1
-// challenge.assign zero-note reminder, the r35 hand-back Critic signals and the V5-2 Closure-to-Critic signal. Synthetic data only;
-// no model, no container, no network. Each section keeps its own fixture on purpose (native dispatch versus direct bindings).
+// challenge.assign zero-note reminder, the r35 hand-back Critic signals, the V5-2 Closure-to-Critic signal and the plugin
+// decisionLine rendering of the Critic facts. Synthetic data only;
+// no model, no container, no network. V14.1 uses native dispatch; r35 and V5-2 share one direct-binding fixture.
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); }, after: () => { vi.useRealTimers(); } });
 
 // ---------------------------------------------------------------- V14.1 challenge.assign zero-note reminder
@@ -155,33 +156,42 @@ describe('V14.1 challenge.assign names a Critic that ended without a note', () =
   });
 });
 
-// ---------------------------------------------------------------- r35 hand-back Critic signals
+// ---------------------------------------------------------------- direct-binding fixture (r35 and V5-2)
 
-// r35 (B-level observability): hand-back decisionFacts surfaces positive closuresSinceReview and
-// unreviewedRefutations for the execution's challenge, and the plugin decisionLine renders them
-// as numbers-only facts (omitted when 0 or when workbook is disabled).
-function signalFixture({workbook = true, ids = ['X', 'Y'] as readonly string[]} = {}) {
-  const root = temp.tempDir('r35-');
+function closureFixture({ workbook = true, store = true, budget = {} as Record<string, unknown>, ids = ['X', 'Y'] as readonly string[] } = {}) {
+  const root = temp.tempDir('v5-cc-');
   const materials = materialsIn(root, 'workspace/materials');
+  const experienceStore = store ? storeIn(temp, root) : undefined;
   const service = createStubService(root, {
-    experienceStore: storeIn(temp, root), context: {workbook} as never, expiresAt: Date.now() + 30 * 60000,
-    budget: {maxModelCalls: 50, maxObservableTokens: 10000},
-    challenges: sharedChallenges(materials, ids)
+    ...(experienceStore ? { experienceStore } : {}), context: { workbook } as never, expiresAt: Date.now() + 30 * 60000,
+    budget: { maxModelCalls: 50, maxObservableTokens: 10000, ...budget }, challenges: sharedChallenges(materials, ids)
   });
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
   bindWorking(service, 'critic', 'recovery-critic');
   for (const id of ids) bindWorking(service, `solver-${id}`, 'domain-solver', id);
-  const {call} = createToolCaller(service);
+  const { call } = createToolCaller(service);
   const recordClosure = (challenge: string, trigger: 'turn_model_calls' | 'stagnation' | 'time_reserve') =>
-    internalsOf(service).record(`solver-${challenge}`, 'solver.closure', true, undefined, {challengeId: challenge, execution: `ex-solver-${challenge}`, trigger});
+    internalsOf(service).record(`solver-${challenge}`, 'solver.closure', true, undefined, { challengeId: challenge, execution: `ex-solver-${challenge}`, trigger });
   const facts = (challenge = 'X') => internalsOf(service).decisionFacts(internalsOf(service).executions.get(`ex-solver-${challenge}`) as never);
-  return {service, call, recordClosure, facts};
+  const recommended = (challenge = 'X') => internalsOf(service).criticReviewRecommended(challenge, Date.now()) as boolean;
+  const assign = async (challenge = 'X', role = 'domain-solver') => {
+    for (const e of internalsOf(service).executions.values()) e.state = 'completed';
+    await call('root', 'challenge.unassign', { role });
+    return call('root', 'challenge.assign', { role, challenge });
+  };
+  return { service, call, recordClosure, facts, recommended, assign };
 }
+const WARNING = (n: number, ch = 'X') => `${ch}: closures_since_review=${n} with no candidate and no recovery-critic review since closure — dispatch recovery-critic (0 jobs, read-only) before continuing the same domain-solver route`;
 
+// ---------------------------------------------------------------- r35 hand-back Critic signals
+
+// r35 (B-level observability): hand-back decisionFacts surfaces positive closuresSinceReview and
+// unreviewedRefutations for the execution's challenge (omitted when 0 or when workbook is disabled); the plugin
+// rendering of these numbers-only facts is in the decisionLine table at the end of this file.
 describe('r35: hand-back decisionFacts Critic signals', () => {
   it('counts non-time_reserve closures per challenge and resets after an applicable Critic note or proposed candidate', async () => {
-    const {call, recordClosure, facts} = signalFixture();
+    const {call, recordClosure, facts} = closureFixture();
     expect(facts('X')).not.toHaveProperty('closuresSinceReview');
     expect(facts('X')).not.toHaveProperty('unreviewedRefutations');
 
@@ -212,7 +222,7 @@ describe('r35: hand-back decisionFacts Critic signals', () => {
   });
 
   it('tracks unreviewedRefutations per challenge and omits when reviewed or when workbook is disabled', async () => {
-    const {call, facts} = signalFixture();
+    const {call, facts} = closureFixture();
     const q = await call('solver-X', 'recon.note', {slot: 'questions', text: 'open question for synthetic premise'});
     const premises = [{statement: 'synthetic premise', status: 'assumed', refs: []}];
     const r1 = await call('solver-X', 'recon.note', {slot: 'refuted', text: 'route A ruled out', scope: 'local check', premises, related_ids: [q.id]});
@@ -229,55 +239,13 @@ describe('r35: hand-back decisionFacts Critic signals', () => {
     expect(facts('X')).not.toHaveProperty('unreviewedRefutations');
 
     // Workbook disabled: unreviewedRefutations is never emitted.
-    const disabled = signalFixture({workbook: false});
+    const disabled = closureFixture({workbook: false});
     expect(disabled.facts('X')).not.toHaveProperty('unreviewedRefutations');
   });
 
-  it('plugin decisionLine renders closures_since_review and unreviewed_refutations only when positive', async () => {
-    const fact = {role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated'};
-    const base = {remainingMs: 760000, turnMs: 785000, dispatches: {'domain-solver': 2}, packaged: false};
-    const line = 'decision facts: remaining=12m40s, turn=13m05s, dispatches=domain-solver×2, packaged=no';
-    const cases = [
-      [{...base, remainingJobs: 20, closuresSinceReview: 2, unreviewedRefutations: 3}, `${line}, jobs_left=20, closures_since_review=2, unreviewed_refutations=3`],
-      [{...base, closuresSinceReview: 1}, `${line}, closures_since_review=1`],
-      [{...base, unreviewedRefutations: 1}, `${line}, unreviewed_refutations=1`],
-      [{...base, closuresSinceReview: 0, unreviewedRefutations: 0}, line],
-      [base, line],
-    ] as const;
-    for (const [decisionFacts, expected] of cases) {
-      const rendered = await renderHandBack(fact, decisionFacts);
-      expect(rendered.prompt.endsWith('\n' + expected)).toBe(true);
-      expect(rendered.after.endsWith('\n' + expected)).toBe(true);
-    }
-  });
 });
 
-// ---- V5-2 Closure-to-Critic ----
-function closureFixture({ workbook = true, store = true, budget = {} as Record<string, unknown>, ids = ['X', 'Y'] as readonly string[] } = {}) {
-  const root = temp.tempDir('v5-cc-');
-  const materials = materialsIn(root, 'workspace/materials');
-  const experienceStore = store ? storeIn(temp, root) : undefined;
-  const service = createStubService(root, {
-    ...(experienceStore ? { experienceStore } : {}), context: { workbook } as never, expiresAt: Date.now() + 30 * 60000,
-    budget: { maxModelCalls: 50, maxObservableTokens: 10000, ...budget }, challenges: sharedChallenges(materials, ids)
-  });
-  temp.register(() => service.stopAll('test'));
-  service.bindRoot('root');
-  bindWorking(service, 'critic', 'recovery-critic');
-  for (const id of ids) bindWorking(service, `solver-${id}`, 'domain-solver', id);
-  const { call } = createToolCaller(service);
-  const recordClosure = (challenge: string, trigger: 'turn_model_calls' | 'stagnation' | 'time_reserve') =>
-    internalsOf(service).record(`solver-${challenge}`, 'solver.closure', true, undefined, { challengeId: challenge, execution: `ex-solver-${challenge}`, trigger });
-  const facts = (challenge = 'X') => internalsOf(service).decisionFacts(internalsOf(service).executions.get(`ex-solver-${challenge}`) as never);
-  const recommended = (challenge = 'X') => internalsOf(service).criticReviewRecommended(challenge, Date.now()) as boolean;
-  const assign = async (challenge = 'X', role = 'domain-solver') => {
-    for (const e of internalsOf(service).executions.values()) e.state = 'completed';
-    await call('root', 'challenge.unassign', { role });
-    return call('root', 'challenge.assign', { role, challenge });
-  };
-  return { service, call, recordClosure, facts, recommended, assign };
-}
-const WARNING = (n: number, ch = 'X') => `${ch}: closures_since_review=${n} with no candidate and no recovery-critic review since closure — dispatch recovery-critic (0 jobs, read-only) before continuing the same domain-solver route`;
+// ---------------------------------------------------------------- V5-2 Closure-to-Critic
 
 describe('V5-2 Closure-to-Critic signal', () => {
   it('a first turn_model_calls or stagnation closure without a candidate recommends review: decisionFacts flag and non-blocking assign warnings (audited)', async () => {
@@ -332,20 +300,45 @@ describe('V5-2 Closure-to-Critic signal', () => {
     { const f = closureFixture(); f.recordClosure('X', 'time_reserve'); await check(f); }
   });
 
-  it('plugin decisionLine renders critic_review_recommended=true only when the host flag is true; other text unchanged', async () => {
-    const fact = { role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated' };
-    const base = { remainingMs: 760000, turnMs: 785000, dispatches: { 'domain-solver': 1 }, packaged: false };
-    const line = 'decision facts: remaining=12m40s, turn=13m05s, dispatches=domain-solver×1, packaged=no';
-    const cases = [
-      [{ ...base, closuresSinceReview: 1, criticReviewRecommended: true }, `${line}, closures_since_review=1, critic_review_recommended=true`],
-      [{ ...base, closuresSinceReview: 1, criticReviewRecommended: false }, `${line}, closures_since_review=1`],
-      [{ ...base, criticReviewRecommended: 'true' }, line],
-      [base, line]
-    ] as const;
-    for (const [decisionFacts, expected] of cases) {
-      const rendered = await renderHandBack(fact, decisionFacts);
-      expect(rendered.prompt.endsWith('\n' + expected)).toBe(true);
-      expect(rendered.after.endsWith('\n' + expected)).toBe(true);
+});
+
+// ---------------------------------------------------------------- plugin decisionLine (r35, V5-2, V9-2)
+
+const solverFact = { role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated' };
+const stalledCriticFact = { role: 'recovery-critic', completeness: 'unknown', reason: 'child_model_stream_stalled', finish: null, textChars: null, source: 'associated' };
+
+/** Each case is [extra decision facts, expected suffix of the fixed line]. */
+const RENDER_CASES: Array<{ name: string; fact: typeof solverFact | typeof stalledCriticFact; dispatches: number; cases: Array<[Record<string, unknown>, string]> }> = [
+  { name: 'r35: closures_since_review and unreviewed_refutations only when positive', fact: solverFact, dispatches: 2, cases: [
+    [{ remainingJobs: 20, closuresSinceReview: 2, unreviewedRefutations: 3 }, ', jobs_left=20, closures_since_review=2, unreviewed_refutations=3'],
+    [{ closuresSinceReview: 1 }, ', closures_since_review=1'],
+    [{ unreviewedRefutations: 1 }, ', unreviewed_refutations=1'],
+    [{ closuresSinceReview: 0, unreviewedRefutations: 0 }, ''],
+    [{}, '']
+  ] },
+  { name: 'V5-2: critic_review_recommended=true only when the host flag is true', fact: solverFact, dispatches: 1, cases: [
+    [{ closuresSinceReview: 1, criticReviewRecommended: true }, ', closures_since_review=1, critic_review_recommended=true'],
+    [{ closuresSinceReview: 1, criticReviewRecommended: false }, ', closures_since_review=1'],
+    [{ criticReviewRecommended: 'true' }, ''],
+    [{}, '']
+  ] },
+  { name: 'V9-2: critic_notes_written=0 before the review signals, and nothing for any other value', fact: stalledCriticFact, dispatches: 1, cases: [
+    [{ remainingJobs: 3, criticNotesWritten: 0, closuresSinceReview: 2, criticReviewRecommended: true }, ', jobs_left=3, critic_notes_written=0, closures_since_review=2, critic_review_recommended=true'],
+    [{ criticNotesWritten: 0 }, ', critic_notes_written=0'],
+    [{ criticNotesWritten: 1 }, ''],
+    [{ criticNotesWritten: '0' }, ''],
+    [{}, '']
+  ] }
+];
+
+describe('plugin decisionLine renders the Critic signals; other text unchanged', () => {
+  it.each(RENDER_CASES)('$name', async ({ fact, dispatches, cases }) => {
+    const base = { remainingMs: 760000, turnMs: 785000, dispatches: { [fact.role]: dispatches }, packaged: false };
+    const line = `decision facts: remaining=12m40s, turn=13m05s, dispatches=${fact.role}×${dispatches}, packaged=no`;
+    for (const [extra, suffix] of cases) {
+      const rendered = await renderHandBack(fact, { ...base, ...extra });
+      expect(rendered.prompt.endsWith('\n' + line + suffix), JSON.stringify(extra)).toBe(true);
+      expect(rendered.after.endsWith('\n' + line + suffix), JSON.stringify(extra)).toBe(true);
     }
   });
 });

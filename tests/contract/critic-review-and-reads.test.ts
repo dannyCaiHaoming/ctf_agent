@@ -9,7 +9,7 @@ import { buildCriticHistory, ControlDenied, type ControlOptions, type ControlSer
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
 import { digest } from '../../apps/launcher/src/investigation-context.js';
-import { agentPermission, createPluginHarness, readProductConfig, renderHandBack } from './helpers/v2-plugin-test-harness.js';
+import { agentPermission, createPluginHarness, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { loopbackTarget } from './helpers/loopback-target.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
@@ -19,10 +19,12 @@ import { internalsOf, spyOnInternal } from './helpers/control-service-internals.
 
 // Recovery Critic review and reads (V17-P2): V8-2 critic_history, bytesForRun, Critic artifact.read and sanitize; V9-2 zero-note
 // Critic and V9-3 unpublished-resource hint; V14-2C opt-in settled-output reads. The zero-note reminder at challenge.assign, the r35
-// hand-back signals and V5-2 Closure-to-Critic are in critic-signals-and-reminders.test.ts. Synthetic data, short local processes and
+// hand-back signals, V5-2 Closure-to-Critic and the decisionLine rendering (incl. critic_notes_written) are in critic-signals-and-reminders.test.ts. Synthetic data, short local processes and
 // loopback listeners only; no model, no container, no external network. Each section keeps its own fixture on purpose.
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
 const HEADER = '[CTF investigation context]\n';
+/** V9-3 refusal of an unpublished resource; also what V14-2C must keep while its opt-in is off. */
+const UNPUBLISHED_HINT = 'denied: artifact source. ref is an unpublished http/job resource, not a published artifact; recovery-critic artifact.read only reads published artifact refs (artifact.publish).';
 const loneSurrogate = (s: string) => /[\uD800-\uDFFF]/.test(s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''));
 
 // ---------------------------------------------------------------- V8-2
@@ -537,23 +539,6 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
     expect(internalsOf(f.service).decisionFacts(f.execution('solver-X'))).not.toHaveProperty('criticReviewRecommended');
   });
 
-  it('the plugin renders critic_notes_written=0 before the review signals, and nothing for any other value', async () => {
-    const fact = { role: 'recovery-critic', completeness: 'unknown', reason: 'child_model_stream_stalled', finish: null, textChars: null, source: 'associated' };
-    const base = { remainingMs: 760000, turnMs: 785000, dispatches: { 'recovery-critic': 1 }, packaged: false };
-    const line = 'decision facts: remaining=12m40s, turn=13m05s, dispatches=recovery-critic×1, packaged=no';
-    for (const [decisionFacts, expected] of [
-      [{ ...base, remainingJobs: 3, criticNotesWritten: 0, closuresSinceReview: 2, criticReviewRecommended: true }, `${line}, jobs_left=3, critic_notes_written=0, closures_since_review=2, critic_review_recommended=true`],
-      [{ ...base, criticNotesWritten: 0 }, `${line}, critic_notes_written=0`],
-      [{ ...base, criticNotesWritten: 1 }, line],
-      [{ ...base, criticNotesWritten: '0' }, line],
-      [base, line]
-    ] as const) {
-      const rendered = await renderHandBack(fact, decisionFacts);
-      expect(rendered.prompt.endsWith('\n' + expected)).toBe(true);
-      expect(rendered.after.endsWith('\n' + expected)).toBe(true);
-    }
-  });
-
   // V16-1: the fixed wording of the Coordinator's zero-note re-dispatch line is no longer locked here. What the host guarantees
   // stays tested above (the fact `critic_notes_written=0` reaches the Coordinator; a fresh Critic can be dispatched after an
   // isolation) and in critic-signals-and-reminders (`challenge.assign` names the zero-note Critic). The permission that the re-dispatch needs (the Coordinator
@@ -562,7 +547,6 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
 });
 
 describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => {
-  const HINT = 'denied: artifact source. ref is an unpublished http/job resource, not a published artifact; recovery-critic artifact.read only reads published artifact refs (artifact.publish).';
   const GENERIC = new ControlDenied('artifact source').message;
   const source = (kind: ArtifactSource['kind'], run: string, challenge: string): ArtifactSource => ({ kind, run, challenge, sessionID: `solver-${challenge}`, execution: 'ex' });
   const messageOf = (work: Promise<unknown>) => work.then(() => { throw new Error('expected a refusal'); }, (e: Error) => e.message);
@@ -572,7 +556,7 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
     expect(denied.message).toBe('denied: artifact source. fixed hint');
     expect(denied.auditMessage).toBe('denied: artifact source');
     expect(GENERIC).toContain('ref must be a value actually returned by a prior artifact.publish');
-    expect(HINT.length).toBeLessThanOrEqual(400);
+    expect(UNPUBLISHED_HINT.length).toBeLessThanOrEqual(400);
     expect(new ControlDenied('stale parent', undefined, 'ignored').message).not.toContain('ignored');
   });
 
@@ -587,7 +571,7 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
     await f.call('solver-X', 'job.run', { argv: [process.execPath, '-e', "console.log('job output')"], timeout_ms: 10_000 });
     const outputs = [...internalsOf(f.service).outputSources.entries()] as Array<[string, { source: ArtifactSource }]>;
     expect(outputs.map(([, o]) => o.source.kind).sort()).toEqual(['http', 'job']);
-    for (const [ref] of outputs) expect(await messageOf(f.call('critic', 'artifact.read', { ref }))).toBe(HINT);
+    for (const [ref] of outputs) expect(await messageOf(f.call('critic', 'artifact.read', { ref }))).toBe(UNPUBLISHED_HINT);
 
     // Audit and the settled resource keep the bare code; neither carries the hint.
     const denials = f.service.audit.filter(a => a.sessionID === 'critic' && !a.allow);
@@ -613,7 +597,7 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
     add('other-run', source('http', 'B', 'X'));
     add('other-challenge', source('http', 'A', 'Q'));
     add('other-kind', source('file', 'A', 'X'));
-    expect(await messageOf(f.call('critic', 'artifact.read', { ref: 'same-run' }))).toBe(HINT);
+    expect(await messageOf(f.call('critic', 'artifact.read', { ref: 'same-run' }))).toBe(UNPUBLISHED_HINT);
     for (const ref of ['other-run', 'other-challenge', 'other-kind', 'missing', '', 7, null, ['same-run'], { ref: 'same-run' }, undefined])
       expect(await messageOf(f.call('critic', 'artifact.read', { ref })), JSON.stringify(ref)).toBe(GENERIC);
 
@@ -660,14 +644,12 @@ function settledFixture({ budget = {} as Partial<RunBudget>, url = null as strin
 }
 
 describe('V14-2C Recovery Critic reads of settled output: off', { timeout: 20_000 }, () => {
-  const V9_HINT = 'denied: artifact source. ref is an unpublished http/job resource, not a published artifact; recovery-critic artifact.read only reads published artifact refs (artifact.publish).';
-
   it('by default every V9-3 refusal and its text stays, with or without the new arguments', async () => {
     for (const budget of [{}, { allowCriticSettledOutputRead: false }]) {
       const f = settledFixture({ url: await loopbackTarget(temp, SECRET), budget });
       await f.dispatch('s'); await f.dispatch('critic', { role: 'recovery-critic' });
       const ref = await f.http('s', 'plain');
-      expect(await messageOf(f.read({ ref }))).toBe(V9_HINT);
+      expect(await messageOf(f.read({ ref }))).toBe(UNPUBLISHED_HINT);
       expect(await messageOf(f.read({ ref: 'missing' }))).toBe(new ControlDenied('artifact source').message);
       expect(await messageOf(f.read({ ref, challenge: 'X' }))).toBe(new ControlDenied('artifact source').message);
       expect(await f.exec('critic', 'progress.read', {})).not.toHaveProperty('criticSettledOutputRead');

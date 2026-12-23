@@ -2,10 +2,10 @@ import {describe,expect,it,vi} from 'vitest';
 import {mkdirSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
-import {WORKBOOK_SLOTS} from '../../apps/launcher/src/experience-store.js';
 import { type ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import {coordinatorBase, coordinatorDelta, coordinatorView as coordinatorProjection, workbookView, CRITIC_MAX_CHARS, CRITIC_LINE, CRITIC_CLOSED_QUESTION_LINE, COORDINATOR_MAX_CHARS} from '../../apps/launcher/src/workbook.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { applyViewDelta } from './helpers/view-delta.js';
 import { createWorkbookViewFixture, testedPremises as tested } from './helpers/workbook-view-fixture.js';
 import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
 import { withoutStopNotice } from './helpers/stop-notice.js';
@@ -94,25 +94,6 @@ function fixture({challenges = ['X', 'Y'], budget = {}, remainingMs = 30 * MIN, 
   const resume = (sid: string) => service.handle('root', 'tool.before', {tool: 'task', callID: `r${++n}`, args: {subagent_type: 'domain-solver', task_id: sid, background: true}}) as Promise<any>;
   return {root, store, service, expiresAt, call, note, candidate, withdraw, criticNote, stop, read, remaining, advance, view, header, check, closures, fakePackages, rawEntry, register, dispatch, settle, resume,
     get now() { return now; }};
-}
-
-/** The challenge list a visible base turns into once an entry-level delta is applied (headers, removals, upserts). */
-function applyViewDelta(base: any, delta: any): any[] {
-  const removed = new Set<number>(delta.removed), headers = new Map<string, any>((delta.challenges ?? []).map((h: any) => [h.challenge, h]));
-  const gone = new Set<string>(delta.removed_challenges ?? []);
-  const names = [...base.challenges.map((c: any) => c.challenge), ...[...headers.keys()].filter(k => !base.challenges.some((c: any) => c.challenge === k))].filter(k => !gone.has(k));
-  return names.map(name => {
-    const old = base.challenges.find((c: any) => c.challenge === name) ?? {challenge: name};
-    const {slots: oldSlots, ...oldHeader} = old;
-    const header = headers.get(name) ?? oldHeader;
-    if (header.collapsed) return header;
-    const slots = Object.fromEntries(WORKBOOK_SLOTS.map(slot => {
-      const kept = (oldSlots?.[slot] ?? []).filter((e: any) => !removed.has(e.id));
-      for (const {challenge, slot: s, ...e} of delta.upserted) if (challenge === name && s === slot) { const i = kept.findIndex((k: any) => k.id === e.id); if (i >= 0) kept[i] = e; else kept.push(e); }
-      return [slot, kept];
-    }));
-    return {...header, slots};
-  });
 }
 
 /** Rebuilds a Coordinator/Critic view from a visible base and an entry-level delta (same shape as the r22 rebuild), normalized for comparison. */
@@ -599,6 +580,10 @@ describe('r22 §2.2: entry-level delta rebuild', () => {
 
 // ---------------------------------------------------------------- V19 B2b: Critic invalidated_refutations block, bounds and visibility
 
+/** One raw workbook row with an explicit id, order and update time. */
+const rawRow = (id: number, sequence: number, slot: string, note: Record<string, unknown>, updatedAt: number) =>
+  ({ id, sequence, kind: 'decision', role: 'domain-solver', updated_at: updatedAt, created_at: updatedAt, note_json: { slot, ...note } });
+
 /** Raw workbook rows with consecutive ids; `add` returns the new row's id. */
 function syntheticRows() {
   const rows: any[] = [];
@@ -607,7 +592,17 @@ function syntheticRows() {
     rows.push({ id: id++, sequence: sequence++, kind: 'decision', role, updated_at: 1000, created_at: 1000, note_json: { slot, ...note } });
     return id - 1;
   };
-  return { rows, add };
+  /** The entries pressure must never drop, plus one closed question; returns the three protected ids. */
+  const addProtected = (openSuffix = '', closedSuffix = '') => {
+    const ids = [
+      add('questions', { status: 'open', text: `open question protected${openSuffix}` }, 'recon'),
+      add('hypotheses', { status: 'open', text: 'open hypothesis protected', test: 'if true A; else B' }),
+      add('candidate', { status: 'proposed', text: 'proposed candidate protected' }),
+    ];
+    add('questions', { status: 'dropped', text: `closed question reason protected${closedSuffix}` }, 'recon');
+    return ids;
+  };
+  return { rows, add, addProtected };
 }
 
 describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression, delta and role visibility', () => {
@@ -718,15 +713,13 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
   });
 
   it('T10: collapsed challenges keep the exact 3-key contract, re-expand restores the block and coordinatorDelta rebuilds both', () => {
-    const mk = (id: number, sequence: number, slot: string, note: Record<string, unknown>, updatedAt: number) =>
-      ({ id, sequence, kind: 'decision', role: 'domain-solver', updated_at: updatedAt, created_at: updatedAt, note_json: { slot, ...note } });
     const xRows = [
-      mk(1, 1, 'refuted', { text: 'x refuted' }, 1000),
-      mk(2, 2, 'facts', { text: 'x source', invalidates: [1] }, 1000),
+      rawRow(1, 1, 'refuted', { text: 'x refuted' }, 1000),
+      rawRow(2, 2, 'facts', { text: 'x source', invalidates: [1] }, 1000),
     ];
     const yRows = [
-      mk(3, 1, 'refuted', { text: 'y refuted' }, 2000),
-      mk(4, 2, 'facts', { text: 'y source', invalidates: [3] }, 2000),
+      rawRow(3, 1, 'refuted', { text: 'y refuted' }, 2000),
+      rawRow(4, 2, 'facts', { text: 'y source', invalidates: [3] }, 2000),
     ];
     const host = (c: string) => ({ ...HOST, goal: { challenge: c, materials: [], submission: null } });
     const singleY = coordinatorProjection([{ id: 'Y', rows: yRows, host: host('Y') as never }], 30, clean, undefined, 'recovery-critic');
@@ -740,7 +733,7 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
     expect(y1).not.toHaveProperty('collapsed');
     if (y1.invalidated_refutations) expect(y1.invalidated_refutations.map((e: any) => e.id)).toEqual([3]);
     else expect(y1.invalidated_refutations_omitted).toBeGreaterThan(0);
-    const yRows2 = [...yRows, mk(5, 3, 'facts', { text: 'y source two', invalidates: [3] }, 3000)];
+    const yRows2 = [...yRows, rawRow(5, 3, 'facts', { text: 'y source two', invalidates: [3] }, 3000)];
     const challenges2 = [{ id: 'X', rows: xRows, host: host('X') as never }, { id: 'Y', rows: yRows2, host: host('Y') as never }];
     const v2: any = coordinatorProjection(challenges2, 30, clean, smallCap, 'recovery-critic').view;
     const hash = (v: unknown) => JSON.stringify(v);
@@ -758,13 +751,8 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
   });
 
   it('T10: pressure compresses invalidated_refutations before ordinary rows and never sacrifices protected entries in the controlled fixture', () => {
-    const { rows, add } = syntheticRows();
-    const protectedIds = [
-      add('questions', { status: 'open', text: 'open question protected' }, 'recon'),
-      add('hypotheses', { status: 'open', text: 'open hypothesis protected', test: 'if true A; else B' }),
-      add('candidate', { status: 'proposed', text: 'proposed candidate protected' }),
-    ];
-    add('questions', { status: 'dropped', text: 'closed question reason protected' }, 'recon');
+    const { rows, add, addProtected } = syntheticRows();
+    const protectedIds = addProtected();
     for (let j = 0; j < 4; j++) {
       const target = add('refuted', { text: `refuted ${j} ` + 'r'.repeat(220), scope: 's'.repeat(160), premises: [] });
       for (let k = 0; k < 3; k++) add('facts', { text: `source ${j}-${k} ` + 'f'.repeat(80), invalidates: [target] });
@@ -806,18 +794,16 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
   });
 
   it('T10: single and two-challenge worst pressure with invalidates stays within 12,000/8,000 chars without shortfall', () => {
-    const mk = (id: number, sequence: number, slot: string, note: Record<string, unknown>, updatedAt: number) =>
-      ({ id, sequence, kind: 'decision', role: 'domain-solver', updated_at: updatedAt, created_at: updatedAt, note_json: { slot, ...note } });
     const makeChallengeRows = (baseId: number, updatedAt: number) => {
       const rows: any[] = [];
       let id = baseId, sequence = 1;
-      rows.push(mk(id++, sequence++, 'questions', { status: 'open', text: 'open question '.padEnd(180, 'q') }, updatedAt));
-      rows.push(mk(id++, sequence++, 'hypotheses', { status: 'open', text: 'open hypothesis '.padEnd(180, 'h'), test: 't'.repeat(160) }, updatedAt));
-      rows.push(mk(id++, sequence++, 'candidate', { status: 'proposed', text: 'candidate protected' }, updatedAt));
+      rows.push(rawRow(id++, sequence++, 'questions', { status: 'open', text: 'open question '.padEnd(180, 'q') }, updatedAt));
+      rows.push(rawRow(id++, sequence++, 'hypotheses', { status: 'open', text: 'open hypothesis '.padEnd(180, 'h'), test: 't'.repeat(160) }, updatedAt));
+      rows.push(rawRow(id++, sequence++, 'candidate', { status: 'proposed', text: 'candidate protected' }, updatedAt));
       for (let j = 0; j < 6; j++) {
         const target = id++;
-        rows.push(mk(target, sequence++, 'refuted', { text: `refuted ${j} ` + 'r'.repeat(220), scope: 's'.repeat(160), premises: [{ statement: 'assumed', status: 'assumed', refs: [] }] }, updatedAt));
-        for (let k = 0; k < 3; k++) rows.push(mk(id++, sequence++, 'facts', { text: `source ${j}-${k} `.padEnd(160, 'f'), invalidates: [target] }, updatedAt));
+        rows.push(rawRow(target, sequence++, 'refuted', { text: `refuted ${j} ` + 'r'.repeat(220), scope: 's'.repeat(160), premises: [{ statement: 'assumed', status: 'assumed', refs: [] }] }, updatedAt));
+        for (let k = 0; k < 3; k++) rows.push(rawRow(id++, sequence++, 'facts', { text: `source ${j}-${k} `.padEnd(160, 'f'), invalidates: [target] }, updatedAt));
       }
       return rows;
     };
@@ -838,13 +824,8 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
   });
 
   it('T10: control-character and JSON-escaped stress compresses the new block explicitly without shortfall or protected loss', () => {
-    const { rows, add } = syntheticRows();
-    const protectedIds = [
-      add('questions', { status: 'open', text: 'open question protected \u0001\u0002' }, 'recon'),
-      add('hypotheses', { status: 'open', text: 'open hypothesis protected', test: 'if true A; else B' }),
-      add('candidate', { status: 'proposed', text: 'proposed candidate protected' }),
-    ];
-    add('questions', { status: 'dropped', text: 'closed question reason protected \u0001' }, 'recon');
+    const { rows, add, addProtected } = syntheticRows();
+    const protectedIds = addProtected(' \u0001\u0002', ' \u0001');
     for (let j = 0; j < 4; j++) {
       const target = add('refuted', { text: '\u0001\u0002'.repeat(110), scope: '\u0002\u0001'.repeat(80), premises: [] });
       for (let k = 0; k < 2; k++) add('facts', { text: `source ${j}-${k} ` + '\u0001\u0002'.repeat(40), invalidates: [target] });
