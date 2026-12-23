@@ -1,7 +1,7 @@
 /**
  * 被搬出 ControlService 的程式向 facade 取用的能力。只放型別：狀態由 facade 與其狀態機持有，
  * 子模組經由這些介面讀取，不反向匯入 control-service。
- * 消費檔只依賴自己用到的介面；`ControlHost` 是它們的組合，只給 facade 的 `host()` 橋接。
+ * 消費檔只依賴自己用到的介面；`ControlHost` 是它們的組合，只給 `host-bridge.ts` 組裝。
  */
 import type { ArtifactPublisher, ArtifactSource, Publication } from '../artifact-tools.js';
 import type { CallbackManager } from '../callback-tools.js';
@@ -117,7 +117,7 @@ export interface CriticReadHost extends RunConfig, PublicationStore {
   readonly outputSources: ReadonlyMap<string, OutputSource>;
   readonly jobs: JobManager;
 }
-/** 受管工具執行段：檢查、I/O 輔助與狀態登記（檢查與 I/O 輔助在 facade，資源狀態在 ResourceLedger）。 */
+/** 受管工具執行段：檢查、I/O 輔助與狀態登記（檢查在 facade、I/O 輔助在 session-roots／http-access，資源狀態在 ResourceLedger）。 */
 export interface ToolExecutionHost extends AuditSink, RunView, BindingGuard, CriticReadHost, KnowledgeAccess, PackageAccess, RootsAccess {
   readonly seq: number;
   readonly preparations: ReadonlyMap<string, Preparation>;
@@ -206,7 +206,7 @@ export interface CompletionHost extends AuditSink, RunView, BindingGuard, Comple
   checkVerification: Parameters<VerificationResults['read']>[2];
 }
 
-// ---- host() 橋接 ----
+// ---- 組裝 ----
 
-/** facade 的 `host()` 提供的全部能力；只有 facade 匯入。 */
+/** `createControlHost` 提供的全部能力；只有組裝端匯入。 */
 export interface ControlHost extends InvestigationContextHost, ContextDeliveryHost, ToolExecutionHost, ProgressHost, AssignmentHost, ExperienceHost, CompletionHost {}

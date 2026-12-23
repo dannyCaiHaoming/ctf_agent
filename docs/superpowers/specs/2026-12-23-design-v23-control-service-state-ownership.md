@@ -1,6 +1,6 @@
 # V23：ControlService 狀態所有權拆分（行為等價）
 
-**狀態（2026-12-23）：** §7 五項決定已由使用者確認；Batch 1–5 已完成並驗收，Batch 6 實作中。
+**狀態（2026-12-23）：** §7 五項決定已由使用者確認；Batch 1–6 已完成並驗收，Batch 7 實作中。
 
 範圍是純重構：不改模型可見文字、錯誤碼、audit 形狀與 seq、工具 schema、排序或 fail-closed 行為。基準為 `16ee52b`。數字由 TypeScript AST 統計，不是文字搜尋。
 
@@ -62,7 +62,7 @@ control-service.ts   公開方法、serial()、handle() 分派、准入順序、
 | `ControlSettings` | `deployment`、`explicitDeploymentMode`、`disabledRoles` |
 | 既有協作者，合成一個唯讀 `collaborators` | `auditView`、`knowledge`（含 `knowledgeFunnelRecorded`）、`skills`、`reachability`、`jobs`、`toolContainers`、`callbacks`、`publications`、`packages`、`completions`、`verificationResults` |
 | `child-flows.ts` | `isolationWakeTimeoutMs` |
-| 會話目錄 helper | `rootsReady` |
+| `session-roots.ts` | `rootsReady` |
 | facade | `options`、`tail`、`stopping`、`context`、`port`（改為窄介面）、`stopReason`、`rootId`、`admitted`、`modelReliability`、`httpLedger`，加上各模組的引用 |
 
 facade 預計剩約 16 個私有欄位。公開的 `bindings`、`audit`、`startedAt` 以同一個物件或值繼續提供，launcher 不需修改。
@@ -116,7 +116,7 @@ interface QueueAccess { serial<T>(fn: () => T): Promise<T> }
 | `CompletionHost` | `tools/completion` | 11 |
 | `CriticReadHost` | `tools/critic-reader` | 5 |
 
-`serial` 只提供給 `solver-tools` 與 `assignment`。各狀態機抽出後直接實作相應介面，`host()` 橋接逐批縮減，最後刪除。目前測試可在建構後替換成員，窄介面必須維持呼叫當下取值。
+`serial` 只提供給 `solver-tools` 與 `assignment`。各狀態機抽出後直接實作相應介面。facade 的 `host()` 在 Batch 7 刪除，改為 `control/host-bridge.ts` 的純組裝函式：消費檔若直接拿整個模組，看得到的成員會比窄介面多，所以保留窄介面，只把接線移出 facade。目前測試可在建構後替換成員，窄介面必須維持呼叫當下取值。
 
 ## 6. 批次
 
@@ -130,7 +130,7 @@ interface QueueAccess { serial<T>(fn: () => T): Promise<T> }
 | 4 | `SolverLifecycle` 與單元測試 | 約 2,430 | closure 原因的優先序、檢查點寬限、事件只寫一次 |
 | 5 | `ResourceLedger` 與單元測試 | 約 2,060 | 結算 seq、hop 退還、`cleanup_unknown` 後的遲到確認 |
 | 6 | `EvidenceFacts`、`ControlFacts`、`ProcessRecorder` | 約 1,300 | 投影欄位順序與省略規則 |
-| 7 | `child-flows`、刪除 `host()`、facade 整理、更新 `run-lifecycle.md` | 850–1,000 | 喚醒與原生通知的競態、停止等待順序 |
+| 7 | `child-flows`、`host-bridge`、`collaborators`、`session-roots`、`http-access`、`candidate-readiness`；facade 整理、更新 `run-lifecycle.md` | 850–1,000 | 喚醒與原生通知的競態、停止等待順序 |
 
 Batch 1 先完成，之後狀態搬移只需更新 helper 的對照，不必反覆改 43 個測試檔。大型測試檔去重不碰 `control-service.ts`，在 Batch 7 後獨立進行。
 

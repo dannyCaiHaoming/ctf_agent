@@ -1,49 +1,41 @@
 import { ExperienceStore } from './experience-store.js';
-import { classifyChildResult, unknownChildResult, type ChildSource, type ChildResult } from './child-result.js';
-import { CompletionRequests } from './completion-tools.js';
+import { classifyChildResult, unknownChildResult } from './child-result.js';
 // Control service (design v1 C): lives in the launcher process, owns the session binding table, the run budget
 // ledger, the role capability table and the stop sequence. The product plugin inside OpenCode only forwards hook
 // events here and obeys the reply. Every failure path is a denial; denial messages are fixed short codes and never
 // contain words OpenCode could classify as retryable.
-import { mkdir, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { createMessageID, isModelAllowedByConfig, type NormalizedCompaction } from '@ctf/opencode-bridge';
-import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
-import { createHttpTools, HttpRefused, type HttpOperation } from './http-tools.js';
+import { isModelAllowedByConfig, type NormalizedCompaction } from '@ctf/opencode-bridge';
+import { INTAKE_TOOLS, listChallenges, readMaterial } from './intake-tools.js';
+import { HttpRefused } from './http-tools.js';
 import { HttpLedger } from './http-ledger.js';
-import { TargetReachability, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
-import { CallbackManager } from './callback-tools.js';
+import type { TargetReachabilityChange, TargetUnreachableSnapshot } from './target-reachability.js';
 import { knowledgeReadSignalPath } from './offline-knowledge-guidance.js';
-import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { computeKnowledgeFunnel } from './knowledge-funnel.js';
-import { checkReachable } from './run-prep.js';
-
-/** V12-2: local stop reason of a domain-solver execution that used up its post-closure admissions. */
-const SOLVER_CLOSURE_GRACE_EXHAUSTED = 'solver_closure_grace_exhausted';
-import { JobManager, JobRefused, ToolContainers, type JobBinding } from './job-tools.js';
-import { ArtifactPublisher, type ArtifactSource } from './artifact-tools.js';
-import { VerificationResults } from './verification-results.js';
-import { CandidatePackages } from './candidate-package-tools.js';
-import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, modelUsageFinish, parseModelEvent, resolveRequestKind, type ModelCallRecord, type SessionStatusLike } from './model-reliability.js';
-import { readWorkspaceBytes, validateWorkspaceArgsShape, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
+import { JobRefused } from './job-tools.js';
+import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, parseModelEvent, resolveRequestKind, type ModelCallRecord, type SessionStatusLike } from './model-reliability.js';
+import { validateWorkspaceArgsShape, WorkspaceRefused } from './workspace-tools.js';
 import { fingerprintJson, redactProgressText, summarizeToolArgs } from './progress-ledger.js';
 import { closingRoundMessage, exploreRoundMessage, type DecisionEndReason, type RoundMode } from './run-lifecycle.js';
-import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, CHALLENGE_ROLES, STATIC_ANALYST_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, isRole, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, READ_PATH_HINT_WORKSPACE, READ_PATH_HINT_NO_WORKSPACE, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL, ASYNC_JOBS_DENIAL, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES } from './control/policy.js';
-import { summarizeUsage, FAMILY_FINGERPRINT_VERSION, familyFingerprint, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, localStopFor, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX,  compactChannels, type CompletionNotice } from './control/execution-facts.js';
+import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, SOLVER_CLOSURE_GRACE_EXHAUSTED, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES, checkIntake, intakeRefusal, checkProgress, checkSolver, waitLimit } from './control/policy.js';
+import { summarizeUsage, FAMILY_FINGERPRINT_VERSION, familyFingerprint, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, localStopFor, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX,  compactChannels } from './control/execution-facts.js';
 import { VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES } from './control/projections.js';
-import { AuditView } from './control/audit-view.js';
 import { UsageLedger } from './control/usage-ledger.js';
 import { AuditLog } from './control/audit-log.js';
 import { ControlSettings } from './control/control-settings.js';
-import { callbackMaxActivePerSession, checkBudgetRules, httpLimitsOf, isolationTimeouts, normalizeModelContextLimits, targetUnreachableThresholds } from './control/constructor-options.js';
+import { checkBudgetRules, httpLimitsOf, isolationTimeouts, normalizeModelContextLimits, targetUnreachableThresholds } from './control/constructor-options.js';
 import { DispatchState, resumeDenial } from './control/dispatch-state.js';
 import { SolverLifecycle } from './control/solver-lifecycle.js';
 import { EvidenceFacts } from './control/evidence-facts.js';
 import { ControlFacts } from './control/control-facts.js';
 import { ProcessRecorder } from './control/process-recorder.js';
 import { ResourceLedger } from './control/resource-ledger.js';
-import { KnowledgeCandidates } from './control/knowledge-candidates.js';
 import { SkillDelivery } from './control/skill-delivery.js';
+import { createCollaborators, type Collaborators } from './control/collaborators.js';
+import { ChildFlows } from './control/child-flows.js';
+import { SessionRoots } from './control/session-roots.js';
+import { HttpAccess } from './control/http-access.js';
+import { CandidateChecks } from './control/candidate-readiness.js';
+import { createControlHost } from './control/host-bridge.js';
 import { ContextProjector } from './control/context/projector.js';
 import type { ControlHost } from './control/host.js';
 import { runSolverTool } from './control/tools/solver-tools.js';
@@ -51,7 +43,7 @@ import { runExperienceTool } from './control/tools/experience.js';
 import { noteProgress, readProgress } from './control/tools/progress.js';
 import { declareChallenge } from './control/tools/assignment.js';
 import { readVerification, requestCompletion } from './control/tools/completion.js';
-import type { ConsumedDeclaration, Execution, Outside, ParentWakeOp, ReconStop, ReconTurns, Resource, TaskStopResult, AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ControlOptions, Message, Role, SessionUsage, StopReadiness } from './control/types.js';
+import type { ConsumedDeclaration, Execution, Outside, ReconTurns, Resource, TaskStopResult, AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ControlOptions, Message, Role, SessionUsage, StopReadiness } from './control/types.js';
 
 export type { Role, DenialCategory, RunBudget, Binding, AuditRecord, SessionUsage, ControlClient, Message, ExecutionSalvageSummary, ControlOptions,
   VerificationTarget, CriticHistoryProjectionEntry, ChallengeChannelSnapshot, BindingChannelSnapshot, StopBlocker, StopReadiness, ChallengePhase, CandidateReadiness } from './control/types.js';
@@ -71,7 +63,7 @@ export class ControlService {
     options: () => this.options,
     settings: () => this.settings,
     audit: { record: (...entry) => this.record(...entry) },
-    onExecutionEnded: execution => { this.executionEnded(execution); },
+    onExecutionEnded: execution => { this.childFlows.executionEnded(execution); },
     onExecutionCancelled: execution => { this.solver.discardOutcomes(execution); },
     telemetryOf: execution => this.ledger.telemetry(execution)
   });
@@ -91,7 +83,7 @@ export class ControlService {
     options: () => this.options,
     settings: () => this.settings,
     audit: () => this.audit,
-    auditView: () => this.auditView,
+    auditView: () => this.collaborators.auditView,
     dispatch: () => this.dispatch,
     ledger: () => this.ledger,
     publicationSnapshot: () => this.publicationSnapshot()
@@ -101,16 +93,16 @@ export class ControlService {
     options: () => this.options,
     settings: () => this.settings,
     audit: () => this.audit,
-    auditView: () => this.auditView,
+    auditView: () => this.collaborators.auditView,
     evidence: () => this.evidenceFacts,
     dispatch: () => this.dispatch,
     solver: () => this.solver,
     ledger: () => this.ledger,
-    callbacks: () => this.callbacks,
-    reachability: () => this.reachability,
+    callbacks: () => this.collaborators.callbacks,
+    reachability: () => this.collaborators.reachability,
     publicationSnapshot: () => this.publicationSnapshot(),
     completionSnapshot: () => this.completionSnapshot(),
-    submissionSnapshot: (run, challenge, judge) => this.completions.submissionSnapshot(run, challenge, judge),
+    submissionSnapshot: (run, challenge, judge) => this.collaborators.completions.submissionSnapshot(run, challenge, judge),
     admitted: () => this.admitted,
     observed: () => this.observed
   });
@@ -124,10 +116,10 @@ export class ControlService {
     ledger: () => this.ledger,
     solver: () => this.solver,
     evidence: () => this.evidenceFacts,
-    skills: () => this.skills,
-    publications: () => this.publications,
-    packages: () => this.packages,
-    roots: binding => this.roots(binding),
+    skills: () => this.collaborators.skills,
+    publications: () => this.collaborators.publications,
+    packages: () => this.collaborators.packages,
+    roots: binding => this.sessionRoots.roots(binding),
     checkReconInQueue: (binding, name) => this.serial(() => this.checkReconTool(binding, name)),
     stopReason: () => this.stopReason,
     executionSnapshot: () => this.executionSnapshot(),
@@ -147,27 +139,44 @@ export class ControlService {
   readonly startedAt = this.auditLog.startedAt;
   private tail: Promise<unknown> = Promise.resolve();
   private stopping?: Promise<void>;
-  private readonly isolationWakeTimeoutMs: number;
   private readonly usage = new UsageLedger(this.bindings);
-  private readonly auditView: AuditView;
-  private readonly knowledge: KnowledgeCandidates;
-  private readonly skills: SkillDelivery;
-
+  private readonly collaborators: Collaborators;
+  /** 子會話的非同步流程；隔離喚醒逾時在建構參數驗證時定下，所以在建構子內建立。 */
+  private readonly childFlows: ChildFlows;
+  /** 各會話的工作區根目錄與相關的可見性判斷（V23 §3）。 */
+  private readonly sessionRoots: SessionRoots = new SessionRoots({
+    options: () => this.options,
+    callbacks: () => this.collaborators.callbacks,
+    dispatch: () => this.dispatch,
+    evidence: () => this.evidenceFacts,
+    publications: () => this.collaborators.publications,
+    stopReason: () => this.stopReason
+  });
+  private readonly httpAccess: HttpAccess = new HttpAccess({
+    options: () => this.options,
+    settings: () => this.settings,
+    ledger: () => this.ledger,
+    httpLedger: () => this.httpLedger,
+    reachability: () => this.collaborators.reachability,
+    publications: () => this.collaborators.publications
+  });
+  private readonly candidates: CandidateChecks = new CandidateChecks({
+    options: () => this.options,
+    dispatch: () => this.dispatch,
+    ledger: () => this.ledger,
+    packages: () => this.collaborators.packages,
+    publications: () => this.collaborators.publications,
+    verificationResults: () => this.collaborators.verificationResults,
+    completions: () => this.collaborators.completions,
+    roots: binding => this.sessionRoots.roots(binding)
+  });
   /** 資源、job、HTTP 額度與產物來源的唯一擁有者（V23 §3）；HTTP 限額在建構參數驗證時定下，所以在建構子內建立。 */
   private readonly ledger: ResourceLedger;
   /** G §5.6: what http.request actually sent per challenge target. */
   readonly httpLedger: HttpLedger;
-  /** G §4.7: judgement of refused connections per challenge target; facts go to the audit, the Coordinator header and run metadata. */
-  private readonly reachability: TargetReachability;
-  private readonly jobs: JobManager;
   private readonly settings: ControlSettings;
-  private readonly callbacks: CallbackManager;
-  private readonly publications = new ArtifactPublisher();
-  private readonly packages = new CandidatePackages(this.publications);
-  private readonly completions:CompletionRequests;
-  completionSnapshot(){return this.completions.snapshot();}
-  private readonly verificationResults = new VerificationResults();
-  verificationResultSnapshot(){return this.verificationResults.snapshot();}
+  completionSnapshot(){return this.collaborators.completions.snapshot();}
+  verificationResultSnapshot(){return this.collaborators.verificationResults.snapshot();}
   private verifierExecution(binding:Binding) {
     const e=this.dispatch.runningExecutionOf(binding.sessionID);
     if(!e?.version) throw new ControlDenied('verification version');
@@ -178,186 +187,105 @@ export class ControlService {
     this.solver.drainRecordUpdates();
     return this.controlFacts.decisionFacts(e);
   }
-  publicationSnapshot() { return this.publications.snapshot(); }
-  private source(binding: Binding, kind: ArtifactSource['kind'], resource: string, execution?: string): ArtifactSource {
-    const e=execution ?? this.dispatch.runningExecutionOf(binding.sessionID)?.ref;
-    if(!e) throw new ControlDenied('artifact execution');
-    return {kind, run:this.options.runId ?? 'run', challenge:binding.challengeId!, sessionID:binding.sessionID, execution:e, resource};
-  }
-
-  private readonly rootsReady = new Map<string, Promise<void>>();
-  private readonly toolContainers?: ToolContainers;
+  publicationSnapshot() { return this.collaborators.publications.snapshot(); }
   private readonly context: ContextProjector;
   private readonly port: ControlHost;
   constructor(private readonly options: ControlOptions) {
-    this.auditView = new AuditView(this.audit, options);
-    this.knowledge = new KnowledgeCandidates(options);
-    this.skills = new SkillDelivery(options, this.knowledge, this.auditView, (...entry) => this.record(...entry), () => this.auditLog.seq);
-    this.settings = new ControlSettings(options);
-    const timeouts = isolationTimeouts(options);
-    this.dispatch.setIsolationNoticeAckMs(timeouts.noticeAckMs);
-    this.isolationWakeTimeoutMs = timeouts.wakeTimeoutMs;
-    this.completions=new CompletionRequests(join(options.workdir,'..','state','completion'),{requireVerification:options.budget.requireVerification===true});
-    this.toolContainers = options.toolImage
-      ? new ToolContainers({ image: options.toolImage, prefix: `ctf-${options.runId ?? 'run'}`, mounts: options.toolMounts, extraEnv: options.toolEnv })
-      : undefined;
-    this.jobs = new JobManager({ jobsRoot: join(options.workdir, '..', 'state', 'jobs'), containers: this.toolContainers });
-    const httpLimits = httpLimitsOf(options.budget);
-    const httpMonotonicNow = options.httpMonotonicNow ?? (() => performance.now());
-    this.httpLedger = new HttpLedger(Date.now, httpLimits, httpMonotonicNow);
-    this.ledger = new ResourceLedger({
-      options: () => this.options,
-      audit: { record: (...entry) => this.record(...entry) },
-      dispatch: () => this.dispatch,
-      solver: () => this.solver,
-      httpLedger: () => this.httpLedger,
-      publicationSnapshot: () => this.publicationSnapshot()
-    }, httpLimits, httpMonotonicNow);
-    const unreachableThresholds = targetUnreachableThresholds(options.budget);
-    checkBudgetRules(options.budget);
-    this.solver.setModelContextLimits(normalizeModelContextLimits(options.modelContextLimits));
-    this.modelReliability = new ModelReliabilityTracker(effectiveModelReliability(options.budget), {
-      onSettled: r => this.record(r.sessionID, 'model.settled', true, undefined, { admitNo: r.admitNo, outcome: r.outcome, timeoutSource: r.timeoutSource,
-        providerErrorClass: r.providerErrorClass, httpStatusCode: r.httpStatusCode, retryAttempts: r.retryAttempts, durationMs: r.durationMs, cancelled: r.cancelled,
-        firstActivity: r.firstActivityAt !== null, usage: r.observedUsage.availability }),
-      onRetry: f => this.record(f.sessionID, 'model.retry', true, undefined, { admitNo: f.admitNo, attempt: f.attempt, providerErrorClass: f.providerErrorClass, httpStatusCode: f.httpStatusCode }),
-      ...(options.budget.heavyReasoningStepMs !== undefined || options.budget.heavyReasoningStepTokens !== undefined ? {
-        onRecordUpdated: (r: ModelCallRecord) => { if (r.requestKind === 'primary' && r.executionRef !== undefined) this.solver.queueRecordUpdate(r); } } : {})
-    });
-    this.reachability = new TargetReachability({ ...unreachableThresholds, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
-      onChange: change => this.recordTargetUnreachable(change) });
-    const maxActivePerSession = callbackMaxActivePerSession(options.budget);
-    this.callbacks = new CallbackManager({
-      config: this.settings.deployment.callback,
-      redactions: [...(options.redactions ?? []), ...(options.callbackToken ? [options.callbackToken] : [])],
-      token: options.callbackToken,
-      backend: options.callbackBackend,
-      ...(this.settings.explicitDeploymentMode ? { deploymentMode: this.settings.explicitDeploymentMode } : {}),
-      effectiveDeploymentMode: this.settings.deployment.mode,
-      allowHttpStatic: Boolean(options.budget.allowCallbackHttpStatic),
-      allowRespond: options.budget.allowCallbackRespond === true,
-      ...(maxActivePerSession !== undefined ? { maxActivePerSession } : {}),
-      // V22 §4.6：只記宿主識別碼與計數；去重由 manager 負責（每題每個計數值至多一次）。
-      onStaticStallSignal: ({ challengeId, sessionID, channel, stalledChannels }) => {
-        this.record(sessionID, 'callback.static_stall_signal', true, undefined, { challengeId, sessionID, channel, stalledChannels });
+    const built = createCollaborators({
+      options,
+      audit: this.audit,
+      record: (...entry) => this.record(...entry),
+      currentSeq: () => this.auditLog.seq,
+      onTargetChange: change => this.recordTargetUnreachable(change)
+    }, {
+      settings: () => {
+        const settings = new ControlSettings(options);
+        const timeouts = isolationTimeouts(options);
+        this.dispatch.setIsolationNoticeAckMs(timeouts.noticeAckMs);
+        return { settings, wakeTimeoutMs: timeouts.wakeTimeoutMs };
+      },
+      budget: () => {
+        const httpLimits = httpLimitsOf(options.budget);
+        const httpMonotonicNow = options.httpMonotonicNow ?? (() => performance.now());
+        const httpLedger = new HttpLedger(Date.now, httpLimits, httpMonotonicNow);
+        const ledger = new ResourceLedger({
+          options: () => this.options,
+          audit: { record: (...entry) => this.record(...entry) },
+          dispatch: () => this.dispatch,
+          solver: () => this.solver,
+          httpLedger: () => this.httpLedger,
+          publicationSnapshot: () => this.publicationSnapshot()
+        }, httpLimits, httpMonotonicNow);
+        const unreachable = targetUnreachableThresholds(options.budget);
+        checkBudgetRules(options.budget);
+        this.solver.setModelContextLimits(normalizeModelContextLimits(options.modelContextLimits));
+        const modelReliability = new ModelReliabilityTracker(effectiveModelReliability(options.budget), {
+          onSettled: r => this.record(r.sessionID, 'model.settled', true, undefined, { admitNo: r.admitNo, outcome: r.outcome, timeoutSource: r.timeoutSource,
+            providerErrorClass: r.providerErrorClass, httpStatusCode: r.httpStatusCode, retryAttempts: r.retryAttempts, durationMs: r.durationMs, cancelled: r.cancelled,
+            firstActivity: r.firstActivityAt !== null, usage: r.observedUsage.availability }),
+          onRetry: f => this.record(f.sessionID, 'model.retry', true, undefined, { admitNo: f.admitNo, attempt: f.attempt, providerErrorClass: f.providerErrorClass, httpStatusCode: f.httpStatusCode }),
+          ...(options.budget.heavyReasoningStepMs !== undefined || options.budget.heavyReasoningStepTokens !== undefined ? {
+            onRecordUpdated: (r: ModelCallRecord) => { if (r.requestKind === 'primary' && r.executionRef !== undefined) this.solver.queueRecordUpdate(r); } } : {})
+        });
+        return { unreachable, httpLedger, ledger, modelReliability };
       }
     });
+    this.collaborators = built.collaborators;
+    this.settings = built.settings.settings;
+    this.httpLedger = built.budget.httpLedger;
+    this.ledger = built.budget.ledger;
+    this.modelReliability = built.budget.modelReliability;
+    this.childFlows = new ChildFlows({
+      options: () => this.options,
+      settings: () => this.settings,
+      dispatch: () => this.dispatch,
+      solver: () => this.solver,
+      ledger: () => this.ledger,
+      skills: () => this.collaborators.skills,
+      jobs: () => this.collaborators.jobs,
+      callbacks: () => this.collaborators.callbacks,
+      models: () => this.modelReliability,
+      record: (...entry) => this.record(...entry),
+      serial: fn => this.serial(fn),
+      stopReason: () => this.stopReason,
+      rootSessionId: () => this.rootId,
+      roots: binding => this.sessionRoots.roots(binding),
+      publicationSnapshot: () => this.publicationSnapshot(),
+      resourceSnapshot: () => this.resourceSnapshot(),
+      observeModelMessages: (sessionID, messages) => this.observeModelMessages(sessionID, messages)
+    }, built.settings.wakeTimeoutMs);
     // 必須放在最後：投影與工具模組經 host 取用上面建立的成員。
-    this.port = this.host();
+    this.port = createControlHost({
+      modules: { options: this.options, auditLog: this.auditLog, dispatch: this.dispatch, solver: this.solver, ledger: this.ledger, recorder: this.recorder,
+        evidenceFacts: this.evidenceFacts, controlFacts: this.controlFacts, settings: this.settings, collaborators: this.collaborators, sessionRoots: this.sessionRoots,
+        httpAccess: this.httpAccess, candidates: this.candidates },
+      facade: {
+        stopReason: () => this.stopReason,
+        admitted: () => this.admitted,
+        observed: () => this.observed,
+        record: (...entry) => this.record(...entry),
+        cleaner: store => this.cleaner(store),
+        serial: fn => this.serial(fn),
+        verifierExecution: binding => this.verifierExecution(binding),
+        checkReconTool: (binding, name) => this.checkReconTool(binding, name),
+        checkExperience: (binding, name) => this.checkExperience(binding, name),
+        executionSnapshot: () => this.executionSnapshot(),
+        resourceSnapshot: () => this.resourceSnapshot(),
+        publicationSnapshot: () => this.publicationSnapshot(),
+        verificationResultSnapshot: () => this.verificationResultSnapshot(),
+        usageSnapshot: () => this.usageSnapshot(),
+        candidateReadiness: (challenge, version) => this.candidateReadiness(challenge, version)
+      }
+    });
     this.context = new ContextProjector(this.port);
   }
 
-  /** 子模組取用 facade 成員的唯一出口。方法一律在呼叫當下走 this，測試在建構後替換成員仍然生效。 */
-  private host(): ControlHost {
-    const service = this;
-    return {
-      options: this.options,
-      get stopReason() { return service.stopReason; },
-      get admitted() { return service.admitted; },
-      get observed() { return service.observed; },
-      get admittedJobs() { return service.ledger.admittedJobs; },
-      get seq() { return service.auditLog.seq; },
-      audit: this.audit,
-      executions: this.dispatch.executionView,
-      get reconTurns() { return service.solver.reconTurnView; },
-      get processFailures() { return service.recorder.processFailureView; },
-      get preparations() { return service.ledger.preparationView; },
-      get outputSources() { return service.ledger.outputSourceView; },
-      get fileSources() { return service.ledger.fileSourceView; },
-      get verificationJobs() { return service.ledger.verificationJobView; },
-      handoffExportOf: noteId => this.recorder.handoffExportOf(noteId),
-      registerHandoffExport: (noteId, operation) => { this.recorder.registerHandoffExport(noteId, operation); },
-      jobs: this.jobs,
-      publications: this.publications,
-      verificationResults: this.verificationResults,
-      knowledge: this.knowledge,
-      skills: this.skills,
-      auditView: this.auditView,
-      callbacks: this.callbacks,
-      completions: this.completions,
-      reachability: this.reachability,
-      packages: this.packages,
-      deployment: this.settings.deployment,
-      disabledRoles: this.settings.disabledRoles,
-      explicitDeploymentMode: this.settings.explicitDeploymentMode,
-      httpBodyPacingEnabled: () => this.settings.httpBodyPacingEnabled(),
-      prefetchedMountTargets: () => this.settings.prefetchedMountTargets(),
-      live: binding => this.dispatch.live(binding),
-      record: (...entry) => this.record(...entry),
-      cleaner: store => this.cleaner(store),
-      contextSettings: () => this.settings.contextSettings(),
-      runningExecutionOf: sessionID => this.dispatch.runningExecutionOf(sessionID),
-      turnExecution: binding => this.dispatch.turnExecution(binding),
-      verifierExecution: binding => this.verifierExecution(binding),
-      contextSnapshot: binding => this.serial(() => this.solver.contextSnapshot(binding)),
-      solverClosureConfigured: () => this.settings.solverClosureConfigured(),
-      executionSnapshot: () => this.executionSnapshot(),
-      resourceSnapshot: () => this.resourceSnapshot(),
-      publicationSnapshot: () => this.publicationSnapshot(),
-      visiblePublications: (binding, run) => this.evidenceFacts.visiblePublications(binding, run),
-      auditProvenance: (run, challenge, rows) => this.evidenceFacts.auditProvenance(run, challenge, rows),
-      challengeTimeReserve: (challenge, now) => this.controlFacts.challengeTimeReserve(challenge, now),
-      channelCapabilities: (binding, challengeId) => this.controlFacts.channelCapabilities(binding, challengeId),
-      challengePhase: challengeId => this.controlFacts.challengePhase(challengeId),
-      hostFacts: (ids, now) => this.controlFacts.hostFacts(ids, now),
-      resolveDispatchReferences: (binding, store, challengeId, clean, wbRows) => this.evidenceFacts.resolveDispatchReferences(binding, store, challengeId, clean, wbRows),
-      roots: binding => this.roots(binding),
-      initializeRoots: binding => this.initializeRoots(binding),
-      createRoots: (binding, roots) => this.createRoots(binding, roots),
-      criticArtifactRead: (binding, name) => this.criticArtifactRead(binding, name),
-      checkReconTool: (binding, name) => this.checkReconTool(binding, name),
-      checkVisibleRef: (binding, run, ref) => this.evidenceFacts.checkVisibleRef(binding, run, ref),
-      source: (binding, kind, resource, execution) => this.source(binding, kind, resource, execution),
-      publishedBytes: (binding, run, path) => this.publishedBytes(binding, run, path),
-      httpAdapter: (binding, roots) => this.httpAdapter(binding, roots),
-      httpHopHooks: (binding, target) => this.httpHopHooks(binding, target),
-      jobBinding: (binding, roots) => this.jobBinding(binding, roots),
-      settleResource: (...entry) => this.ledger.settleResource(...entry),
-      setJob: (operation, job) => this.ledger.setJob(operation, job),
-      setOutcome: (operation, outcome) => this.ledger.setOutcome(operation, outcome),
-      addOutputKey: (operation, key) => this.ledger.addOutputKey(operation, key),
-      recordOutput: (ref, output) => this.ledger.recordOutput(ref, output),
-      recordFileSource: (key, file) => this.ledger.recordFileSource(key, file),
-      recordVerificationJob: (job, verification) => this.ledger.recordVerificationJob(job, verification),
-      recordPreparation: (handle, preparation) => this.ledger.recordPreparation(handle, preparation),
-      markExplicitPublished: ref => this.ledger.markExplicitPublished(ref),
-      pauseProcess: (binding, callID) => this.recorder.pauseProcess(binding, callID),
-      notePublished: (execution, ref) => this.ledger.notePublished(execution, ref),
-      resetSolverStreak: (sessionID, artifactSha256) => this.solver.resetSolverStreak(sessionID, artifactSha256),
-      candidateReadiness: (challenge, version) => this.candidateReadiness(challenge, version),
-      verificationResultSnapshot: () => this.verificationResultSnapshot(),
-      serial: fn => this.serial(fn),
-      checkExperience: (binding, name) => this.checkExperience(binding, name),
-      processScope: (binding, body) => this.recorder.processScope(binding, body),
-      coordinatorNote: (binding, body) => this.recorder.coordinatorNote(binding, body),
-      isValidEvidenceRef: (run, challenge, store, ref) => this.evidenceFacts.isValidEvidenceRef(run, challenge, store, ref),
-      challengeRefKinds: (run, challenge) => this.ledger.challengeRefKinds(run, challenge),
-      recordWorkbookEntry: (sessionID, store, challenge, args, note) => this.recorder.recordWorkbookEntry(sessionID, store, challenge, args, note),
-      checkProgress: (binding, name) => this.checkProgress(binding, name),
-      httpBounds: () => this.settings.httpBounds(),
-      usageSnapshot: () => this.usageSnapshot(),
-      progressChannels: binding => this.controlFacts.progressChannels(binding),
-      skillRefsHintState: (role, challenge) => this.evidenceFacts.skillRefsHintState(role, challenge),
-      latestPackages: () => this.evidenceFacts.latestPackages(),
-      stopAndReportFacts: (binding, note, now) => this.controlFacts.stopAndReportFacts(binding, note, now),
-      coordinatorNoteWarnings: (binding, note) => this.controlFacts.coordinatorNoteWarnings(binding, note),
-      markSkipReviewWithActiveChannels: () => { this.solver.markSkipReviewWithActiveChannels(); },
-      setLastStopReasonCode: code => { this.solver.setLastStopReasonCode(code); },
-      checkDeclaration: (binding, raw, assigning) => this.dispatch.checkDeclaration(binding, raw, assigning),
-      setDeclaration: (parent, role, record) => this.dispatch.setDeclaration(parent, role, record),
-      deleteDeclaration: (parent, role) => this.dispatch.deleteDeclaration(parent, role),
-      closuresSinceReview: challenge => this.auditView.closuresSinceReview(challenge),
-      criticReviewRecommended: (challenge, now, run) => this.controlFacts.criticReviewRecommended(challenge, now, run),
-      checkVerification: r => this.checkVerification(r)
-    };
-  }
-
-  callbackSnapshot() { return this.callbacks.snapshot(); }
+  callbackSnapshot() { return this.collaborators.callbacks.snapshot(); }
   deploymentSnapshot() { return this.settings.deploymentSnapshot(); }
-  async closeCallbacks(): Promise<void> { await this.callbacks.closeAll(); }
+  async closeCallbacks(): Promise<void> { await this.collaborators.callbacks.closeAll(); }
 
   /** Per challenge: the latest target.unreachable fact and whether it still holds; `{}` when none occurred. */
-  targetUnreachableSnapshot(): TargetUnreachableSnapshot { return this.reachability.snapshot(); }
+  targetUnreachableSnapshot(): TargetUnreachableSnapshot { return this.collaborators.reachability.snapshot(); }
   private recordTargetUnreachable(change: TargetReachabilityChange): void {
     const { fact } = change;
     this.record(change.source, 'target.unreachable', true, undefined, { state: change.state, challenge: change.challengeId, origin: fact.origin, count: fact.count,
@@ -381,141 +309,21 @@ export class ControlService {
    * packages and workbook stay untouched; the stop facts are handed back once through the existing native notice paths.
    */
   isolateChildReliabilityStop(sessionID: string, reason: string, signal?: AbortSignal): Promise<TaskStopResult | undefined> {
-    const existing = this.dispatch.isolation(sessionID);
-    if (existing) return existing;
-    const target = this.bindings.get(sessionID);
-    if (!target || target.via === 'root' || sessionID === this.rootId || target.state !== 'active') return Promise.resolve(undefined);
-    const localReason = 'child_' + reason;
-    const isolated = this.serial(() => {
-      const binding = this.bindings.get(sessionID);
-      if (!binding || binding.state !== 'active' || this.stopReason) return undefined;
-      const execution = this.dispatch.latestActiveExecutionOfChild(sessionID);
-      if (execution) {
-        this.dispatch.setLocalStop(execution, 'reliabilityStop', this.localStop(execution, binding, localReason));
-        this.dispatch.releaseParentWait(execution, localReason);
-      }
-      const stopped = this.stopChild(binding, !execution);
-      if (execution) this.dispatch.beginSalvage(execution, stopped);
-      return { execution, stopped };
-    }).then(async step => {
-      if (!step) return undefined;
-      const { execution } = step;
-      try {
-        const result = await step.stopped;
-        if (execution?.reliabilityStop) execution.reliabilityStop.result = result;
-        this.record(sessionID, 'model.child_isolated', true, undefined, { reason: localReason, role: target.role, challenge: target.challengeId ?? null,
-          ref: execution?.ref ?? null, mode: execution?.mode ?? null, refs: execution?.reliabilityStop?.refs.length ?? 0,
-          isolatedStops: this.modelReliability.isolatedChildStops, stopState: result.state, sessionAbort: result.sessionAbort, resources: result.resources,
-          ...(execution?.salvageSealed ? { salvage: execution.salvageSealed } : {}) });
-        return result;
-      } catch (error) {
-        if (execution?.salvageSealed) this.record(sessionID, 'model.child_isolated', false, 'stop failed', { reason: localReason, role: target.role, challenge: target.challengeId ?? null,
-          ref: execution.ref, mode: execution.mode, refs: execution.reliabilityStop?.refs.length ?? 0, isolatedStops: this.modelReliability.isolatedChildStops, salvage: execution.salvageSealed });
-        throw error;
-      } finally {
-        if (execution?.mode === 'background' && execution.isolationNotice !== undefined)
-          await this.wakeStoppedChildParent(execution, sessionID, localReason, { role: target.role, challenge: target.challengeId ?? null }, 'model.child_isolated.wake', signal);
-      }
-    });
-    this.dispatch.setIsolation(sessionID, isolated);
-    return isolated;
-  }
-  /** Stop facts of one execution: the reason and the refs this execution itself published for the bound challenge in this run (V14: not those of an earlier turn of the session, nor automatic history snapshots). */
-  private localStop(execution: Execution, binding: Binding, reason: string): ReconStop {
-    const published = this.ledger.publishedBy(execution.ref);
-    return { reason, refs: published ? this.publicationSnapshot().filter(p => published.has(p.ref) && p.source.sessionID === binding.sessionID &&
-      p.source.run === execution.run && p.source.challenge === binding.challengeId).map(p => p.ref) : [] };
-  }
-  /**
-   * V6.1 §1.1 step 4 (V12-2: shared with the post-closure cap): wakes the idle parent of a locally stopped background child through the
-   * public SDK `promptAsync`, reusing the native notice format so the plugin's existing hooks carry it. Writes exactly one `op` record
-   * per stop, never duplicates a native notice that already arrived, never downgrades `delivered`, and never throws or stops the run.
-   */
-  private async wakeStoppedChildParent(e: Execution, childSessionID: string, localReason: string, who: { role: Role; challenge: string | null }, op: ParentWakeOp, signal?: AbortSignal): Promise<void> {
-    const wake = (outcome: 'sent' | 'already_delivered' | 'unavailable' | 'failed' | 'skipped', allow = true, reason?: string) =>
-      this.record(childSessionID, op, allow, reason, { ref: e.ref, role: who.role, challenge: who.challenge, reason: localReason, outcome });
-    let plan: { parentID: string; parentRole: Role; childID: string; wakeMessageID: string } | undefined;
-    try {
-      plan = await this.serial(() => {
-        if (e.isolationNotice === 'delivered' || Boolean(e.noticeMessageID) || e.delivery !== 'stop_reply') { this.dispatch.markNoticeDelivered(e); wake('already_delivered'); return undefined; }
-        const parent = this.bindings.get(e.parent);
-        if (this.stopReason || signal?.aborted || !parent || parent.state !== 'active') { this.dispatch.markNoticeFailed(e); wake('skipped'); return undefined; }
-        if (typeof this.options.client.session?.promptAsync !== 'function') { this.dispatch.markNoticeFailed(e); wake('unavailable', false, 'wake unavailable'); return undefined; }
-        const wakeMessageID = createMessageID();
-        this.dispatch.setWakeMessage(e, wakeMessageID);
-        return { parentID: e.parent, parentRole: parent.role, childID: e.childID!, wakeMessageID };
-      });
-    } catch {
-      this.dispatch.failPendingNotice(e);
-      return;
-    }
-    if (!plan) return;
-    const what = op === 'solver.closure.cap.wake' ? `Host stopped background child session after its closure hand-back allowance was used up (${localReason}); not a model failure.`
-      : op === 'static_analyst.cap.wake' ? `Host stopped background child session after its model-call allowance was used up (${localReason}); not a model failure.`
-      : `Host isolated background child session (${localReason}).`;
-    const salvage = this.dispatch.salvageLine(e);
-    // V15: the native v2 background notice shape, delivered as a synthetic inbox message (never a user prompt).
-    const text = `<background-result kind="subagent" sessionID="${plan.childID}" state="error" description="[ctf:${e.ref}]">\n${what} Check workbook, publications and remaining budget before deciding next step.${salvage ? `\n${salvage}` : ''}\n</background-result>`;
-    let outcome: 'sent' | 'failed' | 'skipped';
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-    try {
-      const timeoutSignal = AbortSignal.timeout(this.isolationWakeTimeoutMs);
-      const wakeSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
-      // `session.status` must check the woken parent's inbox, so a queued wake is never settled as an idle parent.
-      this.options.client.track?.(plan.parentID);
-      const prompt = Promise.resolve().then(() => this.options.client.session.promptAsync({ sessionID: plan.parentID, agent: plan.parentRole,
-        messageID: plan.wakeMessageID, parts: [{ type: 'text', synthetic: true, text }] }, { throwOnError: true, signal: wakeSignal }));
-      prompt.catch(() => undefined);
-      const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('wake result unknown')), this.isolationWakeTimeoutMs); });
-      const aborted = new Promise<'aborted'>(resolve => {
-        if (!signal) return;
-        if (signal.aborted) { resolve('aborted'); return; }
-        onAbort = () => resolve('aborted');
-        signal.addEventListener('abort', onAbort, { once: true });
-      });
-      outcome = await Promise.race([prompt.then(() => 'sent' as const), timeout, aborted]) === 'sent' ? 'sent' : 'skipped';
-    } catch { outcome = signal?.aborted || this.stopReason ? 'skipped' : 'failed'; }
-    finally { clearTimeout(timer); if (onAbort) signal?.removeEventListener('abort', onAbort); }
-    try {
-      await this.serial(() => {
-        if (outcome === 'sent') { this.dispatch.sendPendingNotice(e); wake('sent'); }
-        else { this.dispatch.failPendingNotice(e); if (outcome === 'skipped') wake('skipped'); else wake('failed', false, 'wake failed'); }
-      });
-    } catch { this.dispatch.failPendingNotice(e); }
+    return this.childFlows.isolateChildReliabilityStop(sessionID, reason, signal);
   }
   /** Final message export: binds ids and backfills usage; never changes a settled outcome. */
   observeModelMessages(sessionID: string, messages: ReadonlyArray<{ info: object }>, now = Date.now()): void {
     if (this.bindings.has(sessionID)) this.modelReliability.observeMessages(sessionID, messages, now);
   }
   modelCallSnapshot() { return this.modelReliability.snapshot(); }
-  /**
-   * V18 WP-P1: one `model.usage` fact per admitNo from the final snapshot. Called after the final message observation and the RPC shutdown and
-   * before `progress.finalize()`; a repeated call writes nothing new. A reported 0 stays 0; a usage the tracker could not bind stays unavailable.
-   */
-  recordModelUsage(): number {
-    let written = 0;
-    for (const r of this.modelReliability.snapshot()) {
-      if (!this.usage.claimUsageRecord(r.admitNo)) continue;
-      const reported = r.observedUsage.availability === 'reported';
-      // V19 A1: the prompt-usage and request max-tokens fields are appended after the seven V18 fields; none feeds back into the budget.
-      const prompt = r.promptUsage, limits = r.requestMaxTokens;
-      this.record(r.sessionID, 'model.usage', true, undefined, { admitNo: r.admitNo, finish: modelUsageFinish(r.finish), availability: r.observedUsage.availability,
-        input: reported ? r.observedUsage.input : null, output: reported ? r.observedUsage.output : null, reasoning: reported ? r.observedUsage.reasoning : null,
-        maxOutputTokens: this.usage.admissionCapOf(r.admitNo) ?? null,
-        promptAvailability: prompt?.availability ?? 'unavailable', cacheRead: prompt?.cacheRead ?? null, cacheWrite: prompt?.cacheWrite ?? null,
-        promptTokens: prompt?.promptTokens ?? null, requestKind: r.requestKind ?? 'unknown', maxTokensAvailability: limits?.availability ?? 'unobserved',
-        engineMaxTokens: limits?.engineMaxTokens ?? null, effectiveMaxTokens: limits?.effectiveMaxTokens ?? null });
-      written++;
-    }
-    return written;
-  }
+  /** V18 WP-P1: the final `model.usage` facts, once per admitNo; see UsageLedger. */
+  recordModelUsage(): number { return this.usage.recordModelUsage(this.modelReliability.snapshot(), (...entry) => this.record(...entry)); }
   modelReliabilitySummary(finalStatus: string, stopReason: string | null | undefined) { return this.modelReliability.summary(finalStatus, stopReason); }
 
   /** Removes every per-session tool container; call after all jobs have been stopped at the end of the run. */
   async releaseToolContainers(): Promise<void> {
-    await this.jobs.cancelAll();
-    await this.toolContainers?.removeAll();
+    await this.collaborators.jobs.cancelAll();
+    await this.collaborators.toolContainers?.removeAll();
   }
 
   executionSnapshot() { return this.dispatch.executionSnapshot(); }
@@ -524,59 +332,6 @@ export class ControlService {
   }
 
   httpLedgerSnapshot() { return this.httpLedger.snapshot(); }
-  private httpTarget(binding: Binding): string | undefined { return this.settings.authorizedHttpEntries(binding.challengeId)[0]?.url; }
-  /** `published/<ref>.bin` workspace path to the bytes of a publication this session may see. Deliberately not async: the shape and visibility checks throw synchronously, before the single await of the caller. */
-  private publishedBytes(binding: Binding, run: string, path: string) {
-    const match = /^published\/([\w-]+)\.bin$/.exec(path);
-    if (!match) throw new ControlDenied('artifact source');
-    this.evidenceFacts.checkVisibleRef(binding, run, match[1]);
-    return this.publications.bytes(run, binding.challengeId!, match[1]);
-  }
-  /** Host hop accounting shared by http.request and http.batch: ledger and reachability facts are bound to the challenge, never taken from model args. */
-  private httpHopHooks(binding: Binding, target: string): Pick<HttpOperation, 'onHop' | 'admitHop'> {
-    const challengeId = binding.challengeId!;
-    return {
-      onHop: (event, detail, hopOrigin) => {
-        const origin = hopOrigin ?? new URL(target).origin;
-        if (event === 'started') this.httpLedger.hopStarted(challengeId);
-        else if (event === 'responded') { this.httpLedger.hopResponded(challengeId); this.reachability.responded(challengeId, binding.sessionID, hopOrigin); }
-        else if (detail) this.reachability.refused(challengeId, { origin, address: detail.address, port: detail.port, source: binding.sessionID,
-          probeTimeoutMs: this.options.challenges?.find(c => c.id === challengeId)?.reachability?.timeoutMs ?? DEFAULT_REACHABILITY_TIMEOUT_MS });
-      },
-      admitHop: origin => {
-        const admission = this.ledger.admitHttpHop(origin ?? target);
-        if (typeof admission === 'string') this.httpLedger.hopRejected(challengeId, admission);
-        return admission;
-      }
-    };
-  }
-  private httpAdapter(binding: Binding, roots: WorkspaceRoots): { adapter: ReturnType<typeof createHttpTools>; target: string } {
-    const entries = this.settings.authorizedHttpEntries(binding.challengeId);
-    const target = entries[0]?.url;
-    if (!target) throw new ControlDenied('http target');
-    let adapter = this.ledger.httpAdapterOf(binding.sessionID);
-    if (!adapter) {
-      const jar = this.ledger.cookieJar(binding.challengeId!);
-      const run = this.options.runId ?? 'run';
-      const challengeId = binding.challengeId!;
-      const remoteMode = this.settings.deployment.mode === 'remote-competition';
-      adapter = createHttpTools({
-        target,
-        authorizedTargets: entries,
-        defaultTlsStrict: remoteMode,
-        enforceHostHeaderScope: remoteMode,
-        jar,
-        workDir: roots.workDir,
-        redactions: this.options.redactions,
-        readBody: (path, maxBytes) => readWorkspaceBytes(roots, path, maxBytes, {
-          sizeCode: 'body',
-          readPublished: async ref => (await this.publications.bytes(run, challengeId, ref)).bytes
-        })
-      });
-      this.ledger.rememberHttpAdapter(binding.sessionID, adapter);
-    }
-    return { adapter, target };
-  }
   resourceSnapshot() { return this.ledger.resourceSnapshot(); }
   private serial<T>(fn: () => T): Promise<T> {
     const result = this.tail.then(() => { this.solver.drainRecordUpdates(); return fn(); }); this.tail = result.catch(() => undefined); return result;
@@ -612,19 +367,19 @@ export class ControlService {
         return structuredClone(cachedReply);
       }
       // Runtime-synthetic native completion is consumed once before admission; stopped runs retain it without waking.
-      const completion = operation === 'chat.message' ? await this.receiveCompletion(sessionID, body) : { refs: [], replayed: new Set<string>() };
+      const completion = operation === 'chat.message' ? await this.childFlows.receiveCompletion(sessionID, body) : { refs: [], replayed: new Set<string>() };
       const completionRefs = completion.refs;
       let binding: Binding | undefined;
       if (operation !== 'tool.after') {
         const hookAgent = typeof body.agent === 'string' ? body.agent : undefined;
-        binding = this.bindings.get(sessionID) ?? await this.bindFromSdk(sessionID, hookAgent);
+        binding = this.bindings.get(sessionID) ?? await this.childFlows.bindFromSdk(sessionID, hookAgent);
         this.dispatch.live(binding);
         if (this.settings.disabledRoles.has(binding.role)) throw new ControlDenied('dispatch', 'role disabled');
-        if (binding.challengeId) await this.initializeRoots(binding);
+        if (binding.challengeId) await this.sessionRoots.initializeRoots(binding);
         if ((operation === 'tool.before' && body.tool === 'ctf_task_stop' || operation === 'tool.execute' && body.tool === 'task.stop') && binding.role === 'coordinator') {
           const childID = (body.args as {task_id?: string} | undefined)?.task_id;
           const execution = this.dispatch.executionForChild(sessionID, childID);
-          if (childID && !this.bindings.has(childID) && execution) await this.bindFromSdk(childID, execution.role);
+          if (childID && !this.bindings.has(childID) && execution) await this.childFlows.bindFromSdk(childID, execution.role);
         }
         if (hookAgent !== undefined && hookAgent !== binding.role) throw new ControlDenied('agent mismatch');
         if (operation === 'model.call') {
@@ -633,7 +388,7 @@ export class ControlService {
         if (operation === 'tool.before' && body.tool === 'read') {
           // Reject closure before path I/O as well as again in the serialized tool precheck.
           await this.serial(() => { this.dispatch.live(binding!); this.checkReconTool(binding!, 'read'); });
-          const readPath = await this.checkReadPath(normalizeNativeToolArgs('read', body.args), binding!.role);
+          const readPath = await this.sessionRoots.checkReadPath(normalizeNativeToolArgs('read', body.args), binding!.role);
           // V3 §2.2.3 usedSignals: an admitted native read of a Skill file (relative to the skill root); other paths are not recorded.
           const signalPath = knowledgeReadSignalPath(readPath);
           if (signalPath) this.record(sessionID, 'knowledge.signal', true, undefined, { tool: 'read', path: signalPath });
@@ -669,7 +424,7 @@ export class ControlService {
           case 'model.call': {
             // Fail closed: a failed projection is never replaced by a stale state on the outbound request.
             if(this.context.state.projectionFailures.has(sessionID))throw new ControlDenied('context projection unavailable');
-            const pendingCutoff=this.skills.pendingCutoff();
+            const pendingCutoff=this.collaborators.skills.pendingCutoff();
             const {details:deliveries,keys:deliveryKeys}=this.context.contextDeliveries(sessionID,body.contextDeliveries);
             const admitted=this.admit(binding!,body);
             // V18 WP-P5: bytes of the host projections presented with this request only; never the provider request size.
@@ -683,7 +438,7 @@ export class ControlService {
               engineMaxTokensInvalid:body.engineMaxTokensInvalid,requestKind:body.requestKind,executionRef},Date.now());
             // After start(): this call is counted and the compaction it superseded is confirmed.
             this.solver.admitSolverCheckpoint(binding!,admitted.admitNo,body.requestKind,deliveries,Date.now());
-            this.skills.commitPendingSkillRefs(sessionID,deliveryKeys,pendingCutoff);
+            this.collaborators.skills.commitPendingSkillRefs(sessionID,deliveryKeys,pendingCutoff);
             if(deliveries.length)this.context.state.presentedSessions.add(sessionID);
             for(const detail of deliveries)this.record(sessionID,'context.presented',true,undefined,{...detail,delivery:'model_request',admitNo:admitted.admitNo});
             return admitted;
@@ -704,7 +459,7 @@ export class ControlService {
       return result;
     } catch (error) {
       if (operation === 'context.prepare') this.context.state.projectionFailures.add(sessionID);
-      if (operation === 'model.call') this.skills.clearAttemptedPendingSkillRefs(sessionID, body.contextDeliveries);
+      if (operation === 'model.call') this.collaborators.skills.clearAttemptedPendingSkillRefs(sessionID, body.contextDeliveries);
       try { await this.recorder.recordProcess(this.bindings.get(sessionID), operation, body, 'error', {error:String(error)}); } catch { /* preserve original failure; no side effect has been newly admitted */ }
       const denied = error instanceof ControlDenied ? error : new ControlDenied(error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused ? error.code : 'control error', String(error),
         error instanceof WorkspaceRefused ? error.hint : undefined);
@@ -732,7 +487,7 @@ export class ControlService {
     this.modelReliability.finalizeAll(reason, Date.now());
     this.dispatch.markAllStopped();
     this.record(this.rootId ?? '', 'stop_marked', true, undefined, { reason, sessions: [...this.bindings.keys()] });
-    const resources = this.cancelResources();
+    const resources = this.childFlows.cancelResources();
     this.stopping = (async () => {
       await resources;
       const all = new Set(this.bindings.keys());
@@ -753,7 +508,7 @@ export class ControlService {
       };
       if (this.rootId) await visit(this.rootId);
       this.record(this.rootId ?? '', 'stop_enumerated', true, undefined, { sessions: [...all] });
-      await Promise.all([...all].map(id => this.dispatch.childStop(id) ?? this.abortSession(id, CLEANUP_SDK_TIMEOUT_MS)));
+      await Promise.all([...all].map(id => this.dispatch.childStop(id) ?? this.childFlows.abortSession(id, CLEANUP_SDK_TIMEOUT_MS)));
     })();
     return this.stopping;
   }
@@ -762,36 +517,7 @@ export class ControlService {
   async revoke(sessionID: string): Promise<void> {
     const binding = this.bindings.get(sessionID);
     if (!binding || binding.via === 'root') throw new Error('only a bound child can be revoked');
-    await this.stopChild(binding, true);
-  }
-
-  private stopChild(child: Binding, forceRevoke = false): Promise<TaskStopResult> {
-    const existing = this.dispatch.childStop(child.sessionID); if (existing) return existing;
-    const execution = this.dispatch.latestExecutionOfChild(child.sessionID);
-    if (!forceRevoke && execution && (execution.state === 'completed' || execution.state === 'failed')) return Promise.resolve({ state: execution.state, resources: this.resourceSnapshot().some(r => r.sessionID === child.sessionID && r.state !== 'settled') ? 'unknown' : 'settled', sessionAbort: 'not_required', executionRef: execution.ref });
-    if (execution && this.dispatch.cancelForStop(execution)) { this.solver.discardOutcomes(execution); this.record(child.sessionID, 'task.cancel', true, undefined, { ref: execution.ref, callID: execution.callID }); }
-    this.dispatch.markRevoked(child);
-    this.dispatch.clearDispatchState(child.sessionID);
-    this.record(child.sessionID, 'revoke', true);
-    const stopped = (async (): Promise<TaskStopResult> => {
-      await this.cancelResources(child.sessionID);
-      const confirmed = await this.abortSession(child.sessionID, 4000);
-      const resources = this.resourceSnapshot().some(r => r.sessionID === child.sessionID && r.state !== 'settled') ? 'unknown' : 'settled';
-      const result: TaskStopResult = { executionRef: execution?.ref, state: resources === 'settled' && confirmed ? 'stopped' : 'unknown', resources, sessionAbort: confirmed ? 'confirmed' : 'unknown' };
-      this.record(child.sessionID, 'task.stop.result', result.state === 'stopped', undefined, result);
-      return result;
-    })();
-    this.dispatch.setChildStop(child.sessionID, stopped); return stopped;
-  }
-
-  private async abortSession(sessionID: string, timeoutMs?: number): Promise<boolean> {
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const abort = this.options.client.session.abort({ sessionID }, { throwOnError: true, ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) });
-      const result = timeoutMs ? await Promise.race([abort, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('abort result unknown')), timeoutMs); })]) : await abort;
-      if (result.data !== true) throw new Error('abort result unavailable or refused');
-      this.record(sessionID, 'aborted', true); return true;
-    } catch (error) { this.record(sessionID, 'aborted', false, 'abort failed', String(error)); return false; } finally { clearTimeout(timeout); }
+    await this.childFlows.stopChild(binding, true);
   }
 
   /** Refreshes the observed token count and stops the run once the limit is reached. */
@@ -827,83 +553,6 @@ export class ControlService {
         throw error;
       }
     }
-  }
-
-  /**
-   * R2-05: the child named by the parent's own dispatch part (`subagent`, or transitional `task`) of this exact call.
-   * Main path: the part's `metadata.sessionID ?? metadata.sessionId` (two different spellings refuse). Before `tool.after`
-   * the running `subagent` part may carry no child id yet; then the child is accepted only when that part is the one
-   * running match among all parent messages and four server-side facts agree: child.parentID is the dispatching parent,
-   * child.agent is the dispatched role, child.title carries `[ctf:<execution ref>]`, and the part's `input.description`
-   * equals child.title. Anything else leaves the child unproven (undefined).
-   */
-  private static nativeDispatchChild(messages: ReadonlyArray<{ parts: ReadonlyArray<unknown> }>, callID: string, childID: string,
-    child: { parentID?: string; agent?: string; title?: string }, execution: { ref: string; parent: string; role: Role } | undefined): string | undefined {
-    type ToolView = { type: 'tool'; tool: string; callID: string; state?: { status?: string; input?: unknown; metadata?: Record<string, unknown> } };
-    const parts = messages.flatMap(m => m.parts).filter((p): p is ToolView => !!p && typeof p === 'object' && (p as ToolView).type === 'tool' &&
-      isDispatchTool((p as ToolView).tool) && (p as ToolView).callID === callID);
-    const named = parts.map(p => {
-      const meta = p.state?.metadata && typeof p.state.metadata === 'object' ? p.state.metadata : {};
-      const a = meta.sessionID, b = meta.sessionId;
-      if (typeof a === 'string' && typeof b === 'string' && a !== b) throw new ControlDenied('unbound session', 'native dispatch metadata conflict');
-      return typeof a === 'string' ? a : typeof b === 'string' ? b : undefined;
-    }).filter((id): id is string => id !== undefined);
-    if (new Set(named).size > 1) throw new ControlDenied('unbound session', 'native dispatch metadata conflict');
-    if (named.length) return named[0];
-    // Pre-`tool.after` exact path: one running `subagent` part and four agreeing server-side facts.
-    if (parts.length !== 1 || !execution) return undefined;
-    const part = parts[0]!;
-    const input = part.state?.input && typeof part.state.input === 'object' ? part.state.input as Record<string, unknown> : {};
-    const title = child.title;
-    if (part.tool !== 'subagent' || part.state?.status !== 'running' || typeof title !== 'string' || !title) return undefined;
-    return child.parentID === execution.parent && child.agent === execution.role && title.includes(`[ctf:${execution.ref}]`) &&
-      input.description === title ? childID : undefined;
-  }
-
-  /** C design section 3.2: first hook of an unknown session; facts come only from the launcher's own SDK queries. */
-  private async bindFromSdk(sessionID: string, hookAgent: string | undefined): Promise<Binding> {
-    if (this.stopReason) throw new ControlDenied('run stopped');
-    const started = Date.now();
-    let info: { parentID?: string; agent?: string; title?: string } | undefined;
-    try { info = (await this.options.client.session.get({ sessionID }, { throwOnError: true })).data; } catch { throw new ControlDenied('unbound session', 'session lookup failed'); }
-    // The native running tool part binds a child ID to this exact creation call.
-    // Parent/role alone is insufficient once an earlier creation can arrive late.
-    const candidate = info?.parentID && isRole(info.agent) ? this.dispatch.pendingDispatch(info.parentID, info.agent) : undefined;
-    let nativeChild: string | undefined;
-    if (candidate && !candidate.childID && info?.parentID) {
-      let messages: Array<{ parts: ReadonlyArray<unknown> }>;
-      try { messages = (await this.options.client.session.messages({ sessionID: info.parentID }, { throwOnError: true })).data ?? []; }
-      catch { throw new ControlDenied('unbound session', 'native dispatch correlation unavailable'); }
-      const execution = this.dispatch.executionForCall(info.parentID, candidate.callID);
-      nativeChild = ControlService.nativeDispatchChild(messages, candidate.callID, sessionID, info, execution);
-    }
-    return this.serial(() => {
-    if (this.stopReason) throw new ControlDenied('run stopped');
-    const already = this.bindings.get(sessionID); if (already) { this.dispatch.live(already); return already; }
-    const sdkMs = Date.now() - started;
-    const fail = (detail: string) => new ControlDenied('unbound session', JSON.stringify({ detail, sdkParentID: info?.parentID ?? null, sdkAgent: info?.agent ?? null }));
-    if (!info?.parentID) throw fail('no parent');
-    const parent = this.bindings.get(info.parentID);
-    if (!parent) throw fail('parent not bound');
-    this.dispatch.live(parent);
-    if (!isRole(info.agent)) throw fail('agent is not a product role');
-    if (this.settings.disabledRoles.has(info.agent)) throw new ControlDenied('dispatch', 'role disabled');
-    if (hookAgent !== undefined && hookAgent !== info.agent) throw fail('hook agent differs from SDK agent');
-    const waiting = this.dispatch.pendingDispatch(info.parentID, info.agent);
-    if (!waiting) throw fail('no pending dispatch');
-    if (waiting.childID && waiting.childID !== sessionID) throw fail('dispatch child mismatch');
-    if (candidate?.callID !== waiting.callID || (waiting.childID ?? nativeChild) !== sessionID) throw fail('native call child mismatch');
-    this.dispatch.takePending(info.parentID, info.agent);
-    const binding: Binding & { parentID: string } = { sessionID, role: info.agent, parentID: info.parentID, via: 'dispatch', dispatchCallID: waiting.callID, challengeId: waiting.challengeId, scope: 'run',
-      expiresAt: this.options.expiresAt, state: 'active', boundAt: Date.now() };
-    if (binding.challengeId) binding.workDir = this.roots(binding).workDir;
-    this.dispatch.addChildBinding(binding, waiting.background === true);
-    this.skills.dispatchTexts.delete(sessionID);
-    this.skills.recordDispatchText(sessionID, waiting.dispatchText);
-    this.dispatch.attachBoundExecution(info.parentID, waiting.callID, sessionID);
-    this.record(sessionID, 'bind', true, undefined, { role: binding.role, via: 'dispatch', sdkParentID: info.parentID, sdkAgent: info.agent, callID: waiting.callID, challengeId: waiting.challengeId, sdkMs });
-    return binding;
-    });
   }
 
   private admit(binding: Binding, body: Record<string, unknown>): { maxOutputTokens: number; admitNo: number; role: Role } {
@@ -960,7 +609,7 @@ export class ControlService {
     const exceeded = this.solver.countClosureCall(turn.ref);
     if (!exceeded) return;
     const { now, closureElapsedMs, graceCalls, graceMs } = exceeded;
-    const localReason = SOLVER_CLOSURE_GRACE_EXHAUSTED, stop = this.localStop(turn, binding, localReason);
+    const localReason = SOLVER_CLOSURE_GRACE_EXHAUSTED, stop = this.childFlows.localStop(turn, binding, localReason);
     this.dispatch.setLocalStop(turn, 'closureCapStop', stop);
     this.dispatch.releaseParentWait(turn, localReason);
     // The refused request is this session's next one, so its previous call has ended: settle it as start() would, or the session error
@@ -968,7 +617,7 @@ export class ControlService {
     this.modelReliability.superseded(binding.sessionID, now);
     this.record(binding.sessionID, 'solver.closure.cap', true, undefined, { challengeId: turn.challengeId, execution: turn.ref, closureReason: exceeded.reason,
       closureCalls: exceeded.closureCalls, closureElapsedMs, ...(graceCalls !== undefined ? { graceCalls } : {}), ...(graceMs !== undefined ? { graceMs } : {}), mode: turn.mode, refs: stop.refs.length });
-    void this.stopCappedChild(binding, turn, stop, localReason, 'solver.closure.cap');
+    void this.childFlows.stopCappedChild(binding, turn, stop, localReason, 'solver.closure.cap');
     throw new ControlDenied(SOLVER_CLOSURE_GRACE_DENIAL);
   }
   /**
@@ -979,35 +628,14 @@ export class ControlService {
     if (!turn) throw new ControlDenied('static-analyst execution');
     const maxModelCalls = this.options.budget.staticAnalystMaxModelCalls ?? STATIC_ANALYST_DEFAULT_MAX_CALLS, modelCalls = turn.modelCalls ?? 0;
     if (modelCalls < maxModelCalls) return;
-    const stop = this.localStop(turn, binding, STATIC_ANALYST_CAP_EXHAUSTED);
+    const stop = this.childFlows.localStop(turn, binding, STATIC_ANALYST_CAP_EXHAUSTED);
     this.dispatch.setLocalStop(turn, 'staticAnalystCapStop', stop);
     this.dispatch.releaseParentWait(turn, STATIC_ANALYST_CAP_EXHAUSTED);
     this.modelReliability.superseded(binding.sessionID, Date.now());
     this.record(binding.sessionID, 'static_analyst.cap', true, undefined, { challengeId: turn.challengeId, execution: turn.ref, modelCalls, maxModelCalls, mode: turn.mode, refs: stop.refs.length });
-    void this.stopCappedChild(binding, turn, stop, STATIC_ANALYST_CAP_EXHAUSTED, 'static_analyst.cap');
+    void this.childFlows.stopCappedChild(binding, turn, stop, STATIC_ANALYST_CAP_EXHAUSTED, 'static_analyst.cap');
     throw new ControlDenied(STATIC_ANALYST_CAP_DENIAL);
   }
-  /** Outside the state queue: stops a child whose call limit was reached, seals its inventory and wakes a background parent once. Never throws. */
-  private async stopCappedChild(binding: Binding, turn: Execution, stop: ReconStop, localReason: string, op: 'solver.closure.cap' | 'static_analyst.cap'): Promise<void> {
-    try {
-      const stopped = this.stopChild(binding);
-      this.dispatch.beginSalvage(turn, stopped);
-      stop.result = await stopped;
-    } catch (error) {
-      this.dispatch.beginSalvage(turn); // Only effective when stopChild threw before it returned a promise.
-      // Fail closed: the child stays refused and its execution terminal, so the wake below still hands the stop facts back.
-      this.dispatch.markRevoked(binding);
-      this.dispatch.cancelForStop(turn);
-      this.record(binding.sessionID, 'task.stop.result', false, 'stop failed', String(error));
-    } finally {
-      const salvage = turn.salvageSealed;
-      if (salvage) this.record(binding.sessionID, `${op}.settled`, salvage.stopFailed !== true, salvage.stopFailed ? 'stop failed' : undefined,
-        { challengeId: turn.challengeId, execution: turn.ref, ...(stop.result ? { stopState: stop.result.state } : {}), salvage });
-      if (turn.mode === 'background' && turn.isolationNotice !== undefined)
-        await this.wakeStoppedChildParent(turn, binding.sessionID, localReason, { role: binding.role, challenge: binding.challengeId ?? null }, `${op}.wake`);
-    }
-  }
-
   private checkReconExhausted(binding: Binding, quota: ReconTurns): void {
     if (quota.state !== 'exhausted') return;
     const reason = RECON_EXHAUSTED_DENIAL;
@@ -1017,7 +645,7 @@ export class ControlService {
     // Mark/revoke synchronously via the existing local path; SDK/resource waits never hold the state queue.
     // The Bth admitted call may finish its text handoff. Stop at the next host entry, never mid-model-call.
     // Tools/publication are not guaranteed at B: this check runs before the closure tool allowance.
-    void this.stopChild(binding).then(result => { execution.reconStop!.result = result; });
+    void this.childFlows.stopChild(binding).then(result => { execution.reconStop!.result = result; });
     throw new ControlDenied(reason);
   }
 
@@ -1047,17 +675,17 @@ export class ControlService {
     const experience = EXPERIENCE_TOOLS.find(name => `ctf_${name.replaceAll('.', '_')}` === tool);
     if(experience) { this.checkExperience(binding,experience); return {allowed:true}; }
     const progress = PROGRESS_TOOLS.find(name => `ctf_${name.replaceAll('.', '_')}` === tool);
-    if (progress) { this.checkProgress(binding, progress); return { allowed: true }; }
+    if (progress) { checkProgress(binding, progress); return { allowed: true }; }
     const managed = SOLVER_TOOLS.find(name => `ctf_${name.replaceAll('.', '_')}` === tool);
     if (managed) {
-      this.checkSolver(binding, managed);
+      checkSolver(this.options.challenges, binding, managed);
       // V18 WP-P1: the same pure path-shape rules execution applies first; never a filesystem judgement here.
       if (managed.startsWith('workspace.')) validateWorkspaceArgsShape(managed, (body.args && typeof body.args === 'object' ? body.args : {}) as Record<string, unknown>);
       const jobs = managed === 'job.run' ? { remainingJobs: this.ledger.checkToolJobs(binding) } : {};
-      return { allowed: true, ...jobs, rpcTimeoutMs: this.waitLimit(binding, managed, (body.args ?? {}) as Record<string, unknown>) + 5000 };
+      return { allowed: true, ...jobs, rpcTimeoutMs: waitLimit(this.options.budget, binding, managed, (body.args ?? {}) as Record<string, unknown>) + 5000 };
     }
     const intake = INTAKE_BY_ID.get(tool);
-    if (intake) { this.checkIntake(binding, intake, body.args); return { allowed: true }; }
+    if (intake) { checkIntake(this.options.challenges, binding, intake, body.args); return { allowed: true }; }
     const allowed = Object.hasOwn(NATIVE_TOOL_ROLES, tool) && NATIVE_TOOL_ROLES[tool]!.includes(binding.role);
     if (!allowed) throw new ControlDenied('tool not permitted', tool);
     const args = normalizeNativeToolArgs(tool, body.args);
@@ -1111,7 +739,7 @@ export class ControlService {
     // r33: a fresh domain-solver dispatch releases the open callbacks of ended, superseded solver sessions of the same challenge.
     const superseded = taskID === undefined && execution.role === 'domain-solver' && execution.challengeId !== undefined ? this.dispatch.supersededSolverSessions(execution.challengeId) : [];
     const withReclaim = (response: Record<string, unknown>): Record<string, unknown> | Outside =>
-      superseded.length ? { execute: async () => { await this.reclaimSupersededSolverCallbacks(superseded); return response; } } : response;
+      superseded.length ? { execute: async () => { await this.childFlows.reclaimSupersededSolverCallbacks(superseded); return response; } } : response;
     if (!background) {
       this.dispatch.openSyncWait(execution, fingerprint);
       return withReclaim({ allowed: true, taskBackground: background });
@@ -1124,26 +752,14 @@ export class ControlService {
     const dispatchText = SkillDelivery.dispatchText(args);
     return this.dispatch.registerDispatch(binding, callID, args, {
       dispatchText,
-      predatesRedirect: child => this.auditView.solverPredatesRedirect(child),
+      predatesRedirect: child => this.collaborators.auditView.solverPredatesRedirect(child),
       contextSaturated: child => {
         const minOutput = this.options.budget.contextClosureMinOutputTokens;
         return minOutput !== undefined && continuationSaturated(this.modelReliability.snapshot().filter(r => r.sessionID === child.sessionID), minOutput);
       },
-      recordDispatchText: childID => this.skills.recordDispatchText(childID, dispatchText)
+      recordDispatchText: childID => this.collaborators.skills.recordDispatchText(childID, dispatchText)
     });
   }
-
-  /** Both layers (tool.before and tool.execute) run this: role must be intake, the challenge must belong to this run. */
-  private checkIntake(binding: Binding, name: string, rawArgs: unknown): Record<string, unknown> {
-    if (binding.role !== 'intake') throw new ControlDenied('tool not permitted', name);
-    const args = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
-    if (name === 'challenge.read') {
-      try { findChallenge(this.options.challenges ?? [], args.id); checkMaterialPath(args.path); } catch (error) { throw this.refusal(error); }
-    }
-    return args;
-  }
-
-  private refusal(error: unknown): ControlDenied { return new ControlDenied(error instanceof IntakeRefused ? error.code : 'control error'); }
 
   private executeManaged(binding: Binding, body: Record<string, unknown>, signal?: AbortSignal): unknown {
     const memoryName = typeof body.tool==='string' ? body.tool : '';
@@ -1155,7 +771,7 @@ export class ControlService {
     if (name === 'task.stop') {
       const child = this.dispatch.checkTaskStop(binding, body.args);
       const alreadyStopped = this.dispatch.childStop(child.sessionID) !== undefined;
-      const stopped = this.stopChild(child);
+      const stopped = this.childFlows.stopChild(child);
       return { execute: async () => ({ ...await stopped, alreadyStopped }) };
     }
     if (name === 'challenge.assign' || name === 'challenge.unassign') return declareChallenge(this.port, binding, body, name);
@@ -1163,76 +779,20 @@ export class ControlService {
     if(name==='completion.request') return requestCompletion(this.port, binding, body, signal);
     if (SOLVER_TOOLS.includes(name)) return this.prepareSolver(binding, name, body.args, body.callID, signal);
     if (!INTAKE_TOOLS.includes(name)) throw new ControlDenied('no managed tools');
-    const args = this.checkIntake(binding, name, body.args);
+    const args = checkIntake(this.options.challenges, binding, name, body.args);
     const challenges = this.options.challenges ?? [];
     if (name === 'challenge.list') return listChallenges(
       challenges,
-      c => this.completions.status(this.options.runId ?? 'run', c.id, this.options.completionJudges?.[c.id]),
+      c => this.collaborators.completions.status(this.options.runId ?? 'run', c.id, this.options.completionJudges?.[c.id]),
       {
         deployment: { mode: this.settings.deployment.mode, ...(this.settings.deployment.route ? { route: this.settings.deployment.route } : {}) },
         // V19 Batch 4b (A4): challenge.list intentionally keeps callback: availability(); capabilities live in intake, progress.read, state and snapshots.
-        callback: this.callbacks.availability()
+        callback: this.collaborators.callbacks.availability()
       }
     );
-    return { execute: async () => { try { return await readMaterial(challenges, args); } catch (error) { throw this.refusal(error); } } };
+    return { execute: async () => { try { return await readMaterial(challenges, args); } catch (error) { throw intakeRefusal(error); } } };
   }
 
-  private async checkVerification(r:import('./verification-results.js').Stored){
-    const reasons:string[]=[],hardBlocking:string[]=[],warnings:{evidenceIndex:number;reason:string}[]=[];
-    try{await this.packages.candidateBytes(r.run,r.challenge,r.version,()=>{});}catch{hardBlocking.push('fixed candidate or original reference unavailable');}
-    const execution=this.dispatch.executionView.get(r.execution);if(!execution||execution.run!==r.run||execution.role!=='verifier'||execution.challengeId!==r.challenge||execution.version!==r.version||execution.childID!==r.sessionID)hardBlocking.push('verification execution mismatch');
-    try{await this.packages.read(r.run,r.challenge,{version:r.version,component:'manifest'});}catch{reasons.push('fixed package or dependency unavailable');}
-    for(const [evidenceIndex,e] of r.evidence.entries()){
-      const changed=(reason:string)=>{if(e.necessary)reasons.push(reason);else warnings.push({evidenceIndex,reason});};
-      if(e.kind==='artifact'){try{const src=e.source as {ref:string};await this.publications.bytes(r.run,r.challenge,src.ref);}catch{changed('fixed evidence unavailable');}}
-      if(e.preparation){const p=this.ledger.preparationView.get(e.preparation),b=this.bindings.get(r.sessionID);try{if(!p||!b)throw new Error();await this.packages.checkPrepared(this.roots(b).workDir,p);}catch{changed('relevant prepared dependency changed_or_unreadable');}}
-    }return {blocking:reasons,warnings,hardBlocking};
-  }
-  private checkProgress(binding: Binding, name: string): void {
-    if (!['coordinator', 'recovery-critic'].includes(binding.role)) throw new ControlDenied('tool not permitted', name);
-  }
-  /** V8 §2.3.2: the one solver tool of the run-scoped Recovery Critic; it needs no challenge binding and no workspace. */
-  private criticArtifactRead(binding: Binding, name: string): boolean { return name === 'artifact.read' && binding.role === 'recovery-critic'; }
-  private checkSolver(binding: Binding, name: string): void {
-    if (this.criticArtifactRead(binding, name)) return;
-    if (!binding.challengeId || !CHALLENGE_ROLES.includes(binding.role) ||
-      ((name === 'http.request' || name === 'http.batch' || ['callback.create', 'callback.poll', 'callback.close'].includes(name)) && !['recon', 'domain-solver'].includes(binding.role)) ||
-      (name === 'artifact.publish' && binding.role === 'verifier') ||
-      (name === 'package.publish' && !['domain-solver','engineer'].includes(binding.role)) ||
-      (name === 'package.read' && !['domain-solver','engineer','verifier'].includes(binding.role)) ||
-      (['package.prepare','verification.report'].includes(name) && binding.role !== 'verifier')) throw new ControlDenied('tool not permitted');
-    if (binding.role === 'static-analyst' && !STATIC_ANALYST_TOOLS.includes(name)) throw new ControlDenied('tool not permitted');
-    if (!this.options.challenges?.some(c => c.id === binding.challengeId)) throw new ControlDenied('challenge outside run');
-  }
-
-  private waitLimit(binding: Binding, name: string, args: Record<string, unknown>): number {
-    const bounded = (value: unknown, fallback: number, max: number, min = 1) => {
-      if (value === undefined) return fallback;
-      if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) throw new ControlDenied('tool timeout');
-      return value;
-    };
-    if (name === 'job.run') {
-      // Both limits are judged here whichever of them sets the wait, so a bad value never costs a job admission.
-      bounded(args.timeout_ms, 60000, 600000);
-      bounded(args.wait_ms, 5000, 30000, 0);
-      if (args.completion !== undefined && args.completion !== 'terminal') throw new ControlDenied('job completion');
-      // A prepared package belongs to a Verifier's execution; from any other role it was silently ignored.
-      if (args.preparation !== undefined && binding.role !== 'verifier') throw new ControlDenied('job arguments');
-      if (isAsyncJob(name, args)) {
-        if (this.options.budget.allowAsyncJobs !== true) throw new ControlDenied(ASYNC_JOBS_DENIAL);
-        if (binding.role === 'verifier') throw new ControlDenied('job arguments');
-      }
-    }
-    const wait = name === 'http.request' || name === 'http.batch' ? bounded(args.timeout_ms, 15000, 60000) :
-      name === 'job.run' ? (args.completion === 'terminal' || args.wait_ms === undefined
-        ? bounded(args.timeout_ms, 60000, 600000) + 4000
-        : bounded(args.wait_ms, 5000, 30000, 0)) :
-      name === 'job.cancel' ? 4000 :
-      name === 'callback.poll' ? bounded(args.wait_ms, 0, 10000, 0) + 5000 :
-      name === 'callback.create' ? 10000 :
-      name === 'callback.close' ? 5000 : 15000;
-    return Math.max(0, Math.min(wait, binding.expiresAt - Date.now()));
-  }
   /** V18 WP-P1 (MF-08): read-only channel facts; see ControlFacts. */
   channelCapabilities(binding?: Binding, challengeId?: string): { challenge?: ChallengeChannelSnapshot; binding?: BindingChannelSnapshot } { return this.controlFacts.channelCapabilities(binding, challengeId); }
   /** V18 WP-P1: read-only stop readiness of one challenge; see ControlFacts. */
@@ -1242,37 +802,17 @@ export class ControlService {
   /** V18 WP-P2: host phase of one challenge; see ControlFacts. */
   challengePhase(challengeId: string): ChallengePhase { return this.controlFacts.challengePhase(challengeId); }
   /**
-   * V18 WP-P2 (MF-16): candidate readiness of one package version. Reuses the completion admission (verification re-read through checkVerification,
-   * submissionSnapshot rules) and changes no admission. Async I/O: call it outside the serialized section; every failure folds into `unavailable`.
+   * V18 WP-P2 (MF-16): candidate readiness of one package version; see CandidateChecks. Async I/O: call it outside the serialized section.
    */
-  async candidateReadiness(challenge: string, version: string): Promise<CandidateReadiness> {
-    const run = this.options.runId ?? 'run';
-    try {
-      const judge = this.options.completionJudges?.[challenge];
-      let verified = false, admitted = false;
-      const results = this.verificationResults.snapshot().filter(r => r.run === run && r.challenge === challenge && r.version === version && r.effectiveJudgment === 'verified').reverse();
-      for (const r of results) {
-        const page = await this.verificationResults.read(run, { challenge, version, result: r.result }, x => this.checkVerification(x), () => {});
-        if (page.effectiveJudgment !== 'verified') continue;
-        verified = true;
-        if (page.completionAdmission.allowed) { admitted = true; break; }
-      }
-      // Read after the last await, so the submission facts are of one moment.
-      const snap = this.completions.submissionSnapshot(run, challenge, judge);
-      const submissionEligible = !snap.in_flight && (verified ? admitted && snap.allowed : snap.oracle_first.eligible_now);
-      return { version, status: 'available', verified, submissionEligible, unknownPending: snap.unknown_pending };
-    } catch { return { version, status: 'unavailable' }; }
-  }
+  candidateReadiness(challenge: string, version: string): Promise<CandidateReadiness> { return this.candidates.candidateReadiness(challenge, version); }
   /**
    * V18 WP-P3 (SF-04): writes the run's fixed knowledge funnel aggregate (knowledge-funnel/v1) once, as the `knowledge.funnel` audit event, before the
    * ledger is finalized. Never throws and never blocks the stop: an unreadable installed-skill list writes nothing (the replay reports unavailable).
    */
-  private knowledgeFunnelRecorded = false;
   async recordKnowledgeFunnel(): Promise<boolean> {
-    if (this.knowledgeFunnelRecorded) return false;
-    this.knowledgeFunnelRecorded = true;
+    if (!this.collaborators.knowledge.claimKnowledgeFunnel()) return false;
     try {
-      const installed = await this.knowledge.getInstalledSkills();
+      const installed = await this.collaborators.knowledge.getInstalledSkills();
       this.record(this.rootId ?? '', 'knowledge.funnel', true, undefined, computeKnowledgeFunnel(this.audit, installed));
       return true;
     } catch { return false; }
@@ -1313,7 +853,7 @@ export class ControlService {
   private prepareSolver(binding: Binding, name: string, rawArgs: unknown, call: unknown, rpcSignal?: AbortSignal): Outside {
     // `args` 供准入檢查安全取值；callback.create 另用 rawArgs，讓明確的 null 到得了解析器，而不是在這裡變成合法的 `{}`。
     const args = (rawArgs ?? {}) as Record<string, unknown>;
-    this.checkSolver(binding, name);
+    checkSolver(this.options.challenges, binding, name);
     if (name === 'http.batch' && this.options.budget.allowHttpBatch !== true) throw new ControlDenied('http batch disabled');
     // V12-1: single calls only, judged before the batch is registered, so a refused batch sends none of its items.
     if (name === 'http.batch' && Array.isArray(args.requests) && args.requests.some(item => (item as { body_pacing?: unknown } | null | undefined)?.body_pacing !== undefined))
@@ -1326,12 +866,12 @@ export class ControlService {
     const key = `${binding.sessionID}/${call}`;
     if (this.ledger.isRegistered(key)) throw new ControlDenied('duplicate tool call');
     if ((name === 'http.request' || name === 'http.batch') && this.ledger.httpRunTotalExhausted()) {
-      this.httpLedger.denied(binding.challengeId!, 'http run total', this.httpTarget(binding));
+      this.httpLedger.denied(binding.challengeId!, 'http run total', this.httpAccess.httpTarget(binding));
       throw new ControlDenied('http run total');
     }
     const batchSize = name === 'http.batch' && Array.isArray(args.requests) ? (args.requests as unknown[]).length : 1;
     if ((name === 'http.request' || name === 'http.batch') && this.ledger.httpSlotsExceeded(binding.challengeId, batchSize)) {
-      this.httpLedger.denied(binding.challengeId!, 'http limit', this.httpTarget(binding));
+      this.httpLedger.denied(binding.challengeId!, 'http limit', this.httpAccess.httpTarget(binding));
       throw new ControlDenied('http limit');
     }
     if (paced && this.ledger.pacedHttpSaturated(binding.challengeId)) throw new ControlDenied('http body pacing concurrency');
@@ -1339,7 +879,7 @@ export class ControlService {
       const e=this.verifierExecution(binding);
       if(name==='package.read'&&args.version!==e.version)throw new ControlDenied('verification version');
     }
-    this.waitLimit(binding, name, args);
+    waitLimit(this.options.budget, binding, name, args);
     if (name === 'job.run') {
       // handle's serial section owns this check+consume, before any async preparation/spawn.
       // Prechecks never consume; failed starts/cancellation never refund an admitted call.
@@ -1359,7 +899,7 @@ export class ControlService {
     if (name === 'job.run') this.ledger.trackTerminalDone(key, new Promise<void>(resolve => { terminalDone = resolve; }));
     const safeArgs = summarizeToolArgs(name, name === 'callback.create' && rawArgs !== undefined ? rawArgs : args, this.options.redactions);
     this.record(binding.sessionID, 'tool.registered', true, undefined, { callID: call, tool: name, challengeId: binding.challengeId, deadline: operation.deadline, safeArgs: safeArgs.summary, argFingerprint: safeArgs.fingerprint });
-    if (name === 'http.request' || name === 'http.batch') this.httpLedger.registered(binding.challengeId!, this.httpTarget(binding));
+    if (name === 'http.request' || name === 'http.batch') this.httpLedger.registered(binding.challengeId!, this.httpAccess.httpTarget(binding));
     const abandon = () => { this.record(binding.sessionID, 'rpc.abandoned', true, undefined, { callID: call, tool: name, job: operation.job, delivery: 'not_finished' }); operation.controller.abort('rpc abandoned'); };
     this.ledger.watch(operation, rpcSignal, abandon);
     return { execute: () => {
@@ -1368,230 +908,12 @@ export class ControlService {
     } };
   }
 
-  private initializeRoots(binding: Binding): Promise<void> {
-    let ready = this.rootsReady.get(binding.sessionID);
-    if (!ready) {
-      const roots = this.roots(binding);
-      ready = this.createRoots(binding, roots).then(() => {
-        if (this.stopReason) throw new ControlDenied('run stopped'); this.dispatch.live(binding);
-      });
-      this.rootsReady.set(binding.sessionID, ready);
-    }
-    return ready;
-  }
-
-  /** V14: a static-analyst creates only its private work directory; the shared `published/` may therefore be missing for it. */
-  private async createRoots(binding: Binding, roots: WorkspaceRoots): Promise<void> {
-    await Promise.all([roots.workDir, ...(binding.role === 'static-analyst' ? [] : [roots.publishedDir, ...(roots.callbacksDir ? [roots.callbacksDir] : [])])]
-      .map(dir => mkdir(dir, { recursive: true })));
-  }
-  private roots(binding: Binding): WorkspaceRoots {
-    const challenge = this.options.challenges!.find(c => c.id === binding.challengeId)!;
-    const base = dirname(challenge.materialsDir);
-    // Callback bodies live in a host-owned sibling of work/, never under the container-writable work/ mount (read-only in containers).
-    const callbacksDir = binding.role !== 'static-analyst' && this.callbacks.availability().status === 'available' ? { callbacksDir: join(base, 'callbacks', binding.sessionID) } : {};
-    return { materialsDir: challenge.materialsDir, publishedDir: join(base, 'published'), workDir: join(base, 'work', binding.sessionID), ...callbacksDir };
-  }
-  private jobBinding(binding: Binding, roots: WorkspaceRoots): JobBinding { return { sessionId: binding.sessionID, challengeId: binding.challengeId!, ...roots }; }
-  /**
-   * V14: a child execution ended by itself (completed or failed). Runs inside the state queue: its stagnation buffer is dropped, and background
-   * jobs it left running are cancelled outside the queue while the session is listed as cleaning, so a resume never shares the session with them.
-   * A call whose RPC is still open is not touched: that RPC owns it and its own execution checks refuse it after a rebind.
-   */
-  private executionEnded(execution: Execution): void {
-    this.solver.discardOutcomes(execution);
-    const sessionID = execution.childID, left = this.ledger.backgroundLeftBy(execution.ref);
-    if (!sessionID || !left.length) return;
-    const cleanup = Promise.resolve().then(async () => {
-      for (const resource of left) resource.controller.abort('execution ended');
-      await Promise.allSettled(left.map(r => this.ledger.resourceDone(r)));
-    }).finally(() => this.dispatch.finishCleanup(sessionID, cleanup));
-    this.dispatch.beginCleanup(sessionID, cleanup);
-  }
-  private async cancelResources(sessionID?: string): Promise<void> {
-    const resources = this.ledger.unsettled(sessionID);
-    for (const resource of resources) resource.controller.abort('stopped');
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const completed = await Promise.race([
-        Promise.allSettled([
-          this.jobs.cancelAll(sessionID),
-          sessionID ? this.callbacks.closeSession(sessionID) : this.callbacks.closeAll(),
-          ...resources.map(r => this.ledger.resourceDone(r))
-        ]).then(() => true),
-        new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 4000); })
-      ]);
-      if (!completed) for (const resource of resources) if (resource.state === 'active') this.ledger.settleResource(resource, 'cleanup_unknown');
-    } finally { clearTimeout(timer); }
-  }
-
-  /** r33: closes leftover callbacks of superseded solver sessions with a bounded wait; never throws, so a new dispatch is never blocked. */
-  private async reclaimSupersededSolverCallbacks(sessionIDs: readonly string[]): Promise<void> {
-    if (sessionIDs.length === 0) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        Promise.allSettled(sessionIDs.map(sid => this.callbacks.closeSession(sid))),
-        new Promise<void>(resolve => { timer = setTimeout(resolve, 4000); })
-      ]);
-    } catch { /* reclaim is best effort; the dispatch proceeds */ } finally { clearTimeout(timer); }
-  }
-
-  /** C design section 3.2 item 1: diagnostic-only classification of a denied `read` path; never widens access.
-   * Matched lexically against `workdir` (the sandbox cwd `read` resolves relative paths against), not against
-   * the host-side workspace roots used by `workspace.*` — those are different directories (see design §3.2). */
-  private readPathRootTag(target: string): 'materials' | 'work' | 'published' | 'skill' | 'outside' {
-    const rel = relative(this.options.workdir, target);
-    if (rel.startsWith('..') || isAbsolute(rel)) return 'outside';
-    const segments = rel.split(sep);
-    if (segments[0] === 'materials') return 'materials';
-    if (segments[0] === 'work') return 'work';
-    if (segments[0] === 'published') return 'published';
-    if (segments[0] === 'config' && segments.includes('skills')) return 'skill';
-    return 'outside';
-  }
-
-  /** Returns the admitted path relative to the skill root (empty for the root itself). */
-  private async checkReadPath(args: Record<string, unknown>, role: Role): Promise<string> {
-    const hint = CHALLENGE_ROLES.includes(role) ? READ_PATH_HINT_WORKSPACE : READ_PATH_HINT_NO_WORKSPACE;
-    const raw = typeof args.filePath === 'string' ? args.filePath : typeof args.path === 'string' ? args.path : '';
-    if (!raw) throw new ControlDenied('read path', 'rootTag=outside path=<missing>', hint);
-    const target = isAbsolute(raw) ? raw : resolve(this.options.workdir, raw);
-    let real: string;
-    let root: string;
-    try {
-      real = await realpath(target);
-      root = await realpath(this.options.skillRoot);
-    } catch { throw new ControlDenied('read path', `rootTag=${this.readPathRootTag(target)} path=${raw}`, hint); }
-    if (real !== root && !real.startsWith(root + sep)) throw new ControlDenied('read path', `rootTag=${this.readPathRootTag(real)} path=${raw}`, hint);
-    return real === root ? '' : real.slice(root.length + 1);
-  }
-
-  /**
-   * V15: background notices of one `chat.message`, in the native v2 shape `<background-result kind="subagent" ...>` or the
-   * transitional v1 `<task id=... state=...>`. Only synthetic text counts: a part flagged `synthetic: true`, or an unflagged
-   * part (the v2 plugin forwards the canonical text without the flag) that the launcher's own SDK export shows as a
-   * synthetic message with exactly this id and text. Unproven text is ordinary text; an unavailable export refuses.
-   */
-  private async completionNotices(parent: string, body: Record<string, unknown>): Promise<CompletionNotice[]> {
-    if (!Array.isArray(body.parts)) return [];
-    const found: Array<CompletionNotice & { flagged: boolean }> = [];
-    for (const part of body.parts as Array<{type?: string; synthetic?: boolean; text?: string}>) {
-      if (!part || part.type !== 'text' || typeof part.text !== 'string') continue;
-      const notice = parseCompletionNotice(part.text);
-      if (notice) found.push({ ...notice, flagged: part.synthetic === true });
-    }
-    if (found.every(n => n.flagged)) return found;
-    const messageID = typeof body.messageID === 'string' && body.messageID ? body.messageID : undefined;
-    let synthetic = new Set<string>();
-    if (messageID !== undefined) {
-      let messages: Array<{ info: { id?: string }; parts: ReadonlyArray<unknown> }>;
-      try { messages = (await this.options.client.session.messages({ sessionID: parent }, { throwOnError: true })).data ?? []; }
-      catch { throw new ControlDenied('completion correlation', 'synthetic notice lookup failed'); }
-      const records = messages.filter(m => m.info.id === messageID);
-      if (records.length === 1) synthetic = new Set(records[0]!.parts.filter((p): p is { type: 'text'; text: string; synthetic: true } =>
-        !!p && typeof p === 'object' && (p as { type?: unknown }).type === 'text' && (p as { synthetic?: unknown }).synthetic === true && typeof (p as { text?: unknown }).text === 'string').map(p => p.text));
-    }
-    return found.filter(n => n.flagged || synthetic.has(n.text));
-  }
-
-  private async receiveCompletion(parent: string, body: Record<string, unknown>): Promise<{ refs: string[]; replayed: Set<string> }> {
-    const accepted: string[] = [];
-    const replayed = new Set<string>();
-    let suppressed = false;
-    const messageID = typeof body.messageID === 'string' && body.messageID ? body.messageID : undefined;
-    const notices = await this.completionNotices(parent, body);
-    const reads = await this.serial(() => {
-      const pending: Array<{ref:string;childID:string;source:ChildSource;ordinaryCompleted:boolean}> = [];
-      for (const notice of notices) {
-        const part = { text: notice.text };
-        const e = this.dispatch.executionView.get(notice.ref);
-        if (!e || e.parent !== parent || e.childID !== notice.childID) throw new ControlDenied('completion correlation');
-        // R2-03: the same canonical message again is a replay of an accepted notice, never a second delivery or transition.
-        if (messageID !== undefined && e.noticeMessageID === messageID) {
-          if (!replayed.has(e.ref)) { accepted.push(e.ref); replayed.add(e.ref); }
-          this.record(parent, 'task.completion.replayed', true, undefined, { ref: e.ref, messageID });
-          continue;
-        }
-        if (messageID !== undefined && e.isolationCompanionMessageID === messageID) continue;
-        const localStop = localStopFor(e);
-        if (localStop && e.delivery === 'stop_reply' && !e.noticeMessageID) {
-          // A native local-abort notice can deliver stop facts, never a completed child report.
-          if (notice.state === 'completed') {
-            this.dispatch.noteLateResult(e, part.text);
-            this.record(parent, 'task.completion.ignored', true, undefined, { ref: e.ref, reason: 'completed after local stop', messageID: body.messageID });
-            throw new ControlDenied('duplicate completion');
-          }
-          this.dispatch.acceptStopNotice(e, body.messageID, Boolean(this.stopReason));
-          accepted.push(e.ref);
-          // V14: delivered as it stands, and only when the host's own wake text does not already carry it. Never waits for the child stop.
-          const salvage = this.dispatch.salvageLine(e);
-          if (salvage && !part.text.includes(salvage)) this.dispatch.noteSalvageDelivered(e.ref, salvage);
-          this.record(parent, 'task.result', true, undefined, { ref: e.ref, resultFacts: e.resultFacts, localStop, ...(salvage ? { salvage } : {}) });
-          if (!this.stopReason) this.solver.recordExecutionContextPressure(e);
-          continue;
-        }
-        // V15: OpenCode v2.5.1 natively delivers a synthetic `<background-result ... state="interrupted">` to the parent
-        // inbox when a background subagent is interrupted, alongside the host's own wake notice (`isolationWakeMessageID`).
-        // Pair at most one non-completed companion notice with the host wake without re-delivering or rejecting; any third
-        // notice or a `completed` notice still throws `duplicate completion`.
-        if (localStop && e.isolationNotice !== undefined && e.isolationWakeMessageID && !e.isolationCompanionMessageID
-          && notice.state !== 'completed' && messageID !== undefined
-          && (messageID === e.isolationWakeMessageID || e.noticeMessageID === e.isolationWakeMessageID)) {
-          this.dispatch.noteCompanionNotice(e, messageID);
-          continue;
-        }
-        if (e.delivered) { this.dispatch.noteLateResult(e, part.text);this.record(parent,'task.completion.ignored',true,undefined,{ref:e.ref,reason:'duplicate or late',messageID:body.messageID});throw new ControlDenied('duplicate completion'); }
-        accepted.push(e.ref);
-        this.dispatch.completeByNotice(e, notice.state==='completed'?'completed':'failed', part.text);this.executionEnded(e);
-        this.dispatch.queueNotice(e, body.messageID, Boolean(this.stopReason));
-        this.record(parent,'task.completion',true,undefined,{ref:e.ref,childID:e.childID,callID:e.callID,state:e.state,messageID:e.noticeMessageID,wake:!this.stopReason});
-        if(!this.stopReason && e.source.status==='associated') pending.push({ref:e.ref,childID:e.childID!,source:{...e.source},ordinaryCompleted:e.state==='completed'});
-        else {
-          this.record(parent,'task.result',true,undefined,{ref:e.ref,source:{...e.source},resultFacts:{...e.resultFacts!}});
-          if (!this.stopReason) this.solver.recordExecutionContextPressure(e);
-        }
-      }
-      return pending;
-    });
-    // Public SDK I/O must not occupy the trusted state queue: stop and duplicate notices stay responsive.
-    for (const read of reads) {
-      let facts: ChildResult;
-      let messages: Parameters<typeof classifyChildResult>[0] | undefined;
-      let sdkReadOk = false;
-      try {
-        const data=(await this.options.client.session.messages({sessionID:read.childID},{throwOnError:true})).data;
-        if (Array.isArray(data)) { messages=data; sdkReadOk=true; }
-        facts=data?classifyChildResult(data,read.childID,read.source,read.ordinaryCompleted):unknownChildResult(read.source,'sdk_missing');
-      } catch { facts=unknownChildResult(read.source,'sdk_error'); }
-      await this.serial(() => {
-        const e=this.dispatch.executionView.get(read.ref);
-        if(!e || e.parent!==parent || e.childID!==read.childID) return;
-        const child=this.bindings.get(read.childID);
-        if(this.stopReason || child?.state!=='active' || Date.now()>=child.expiresAt) { suppressed=true;this.dispatch.suppressDelivery(e);facts=unknownChildResult(e.source,'stopped'); }
-        else if(e.source.status!=='associated' || e.source.userMessageID!==read.source.userMessageID) facts=unknownChildResult(e.source,'source_conflict');
-        this.dispatch.setResultFacts(e, facts);
-        this.record(parent,'task.result',true,undefined,{ref:e.ref,source:{...e.source},resultFacts:{...facts}});
-        // V19 Batch 4a (M1/D2): backfill only when configured and the SDK read succeeded (an empty array is a successful read;
-        // a caught read failure is not). Accepted side effect: observeModelMessages may settle an active admission when the
-        // exported message carries completed, writing an extra model.settled and turning a finalizeAll incomplete into completed.
-        // Only configured runs take this path; the default-off path keeps its exact audit sequence and outcomes.
-        if (!this.stopReason && !suppressed && this.settings.contextPressureConfigured() && sdkReadOk && messages) {
-          this.observeModelMessages(read.childID, messages);
-        }
-        if (!this.stopReason && !suppressed) this.solver.recordExecutionContextPressure(e);
-      });
-    }
-    if(this.stopReason || suppressed) throw new ControlDenied('run stopped');
-    return { refs: accepted, replayed };
-  }
-
   /** Audit correlation only: ties the task call to the child session reported by OpenCode, and releases an unconsumed pending slot. */
   private toolAfter(sessionID: string, body: Record<string, unknown>): { ok: true } | Outside {
     if (body.tool === 'skill') {
       const callID = typeof body.callID === 'string' ? body.callID : '';
       const name = callID ? this.recorder.takeSkillCall(sessionID, callID) : undefined;
-      if (name) this.skills.recordCompletedSkill(this.bindings.get(sessionID), name, callID);
+      if (name) this.collaborators.skills.recordCompletedSkill(this.bindings.get(sessionID), name, callID);
       return { ok: true };
     }
     if (isDispatchTool(body.tool)) {

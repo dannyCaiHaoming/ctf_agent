@@ -1,6 +1,7 @@
 // Role and tool capability tables, fixed hints and the denial contract (ControlDenied). Bottom layer: imports no other control/ file.
 import { isDeepStrictEqual } from 'node:util';
-import { INTAKE_TOOLS } from '../intake-tools.js';
+import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge } from '../intake-tools.js';
+import type { PreparedChallenge } from '../run-prep.js';
 import type { HttpTransportDiagnostics } from '../http-tools.js';
 import { MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION, MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackArgCode } from '../callback-tools.js';
 export const ROLES = ['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic', 'static-analyst'] as const;
@@ -15,6 +16,8 @@ export const PROCESS_RECORDING_ROLES: readonly Role[] = ['recon', 'domain-solver
 export const STATIC_ANALYST_TOOLS: readonly string[] = ['workspace.list', 'workspace.read', 'workspace.search', 'workspace.view', 'workspace.diff', 'artifact.read'];
 export const STATIC_ANALYST_DEFAULT_MAX_CALLS = 12;
 export const STATIC_ANALYST_CAP_EXHAUSTED = 'static_analyst_model_calls_exhausted';
+/** V12-2: local stop reason of a domain-solver execution that used up its post-closure admissions. */
+export const SOLVER_CLOSURE_GRACE_EXHAUSTED = 'solver_closure_grace_exhausted';
 export const isRole = (value: unknown): value is Role => typeof value === 'string' && (ROLES as readonly string[]).includes(value);
 
 /** C design section 5: only the coordinator dispatches, and it may dispatch every other role. */
@@ -191,3 +194,65 @@ export type StopBlocker = typeof STOP_BLOCKERS[number];
 /** V18 WP-P2: host phase of a challenge, from mechanical facts only (see ControlService.challengePhase). */
 export const CHALLENGE_PHASES = ['explore', 'integrate', 'verify_ready'] as const;
 export type ChallengePhase = typeof CHALLENGE_PHASES[number];
+
+// ---- 只依賴 run 設定與呼叫者身分的准入判斷 ----
+
+/** 判斷所需的呼叫者事實；policy 是最底層，只取結構上需要的欄位。 */
+type Caller = { readonly role: Role; readonly challengeId?: string };
+
+/** Both layers (tool.before and tool.execute) run this: role must be intake, the challenge must belong to this run. */
+export function checkIntake(challenges: PreparedChallenge[] | undefined, binding: Caller, name: string, rawArgs: unknown): Record<string, unknown> {
+  if (binding.role !== 'intake') throw new ControlDenied('tool not permitted', name);
+  const args = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
+  if (name === 'challenge.read') {
+    try { findChallenge(challenges ?? [], args.id); checkMaterialPath(args.path); } catch (error) { throw intakeRefusal(error); }
+  }
+  return args;
+}
+export function intakeRefusal(error: unknown): ControlDenied { return new ControlDenied(error instanceof IntakeRefused ? error.code : 'control error'); }
+
+export function checkProgress(binding: Caller, name: string): void {
+  if (!['coordinator', 'recovery-critic'].includes(binding.role)) throw new ControlDenied('tool not permitted', name);
+}
+/** V8 §2.3.2: the one solver tool of the run-scoped Recovery Critic; it needs no challenge binding and no workspace. */
+export function isCriticArtifactRead(binding: Caller, name: string): boolean { return name === 'artifact.read' && binding.role === 'recovery-critic'; }
+export function checkSolver(challenges: readonly PreparedChallenge[] | undefined, binding: Caller, name: string): void {
+  if (isCriticArtifactRead(binding, name)) return;
+  if (!binding.challengeId || !CHALLENGE_ROLES.includes(binding.role) ||
+    ((name === 'http.request' || name === 'http.batch' || ['callback.create', 'callback.poll', 'callback.close'].includes(name)) && !['recon', 'domain-solver'].includes(binding.role)) ||
+    (name === 'artifact.publish' && binding.role === 'verifier') ||
+    (name === 'package.publish' && !['domain-solver','engineer'].includes(binding.role)) ||
+    (name === 'package.read' && !['domain-solver','engineer','verifier'].includes(binding.role)) ||
+    (['package.prepare','verification.report'].includes(name) && binding.role !== 'verifier')) throw new ControlDenied('tool not permitted');
+  if (binding.role === 'static-analyst' && !STATIC_ANALYST_TOOLS.includes(name)) throw new ControlDenied('tool not permitted');
+  if (!challenges?.some(c => c.id === binding.challengeId)) throw new ControlDenied('challenge outside run');
+}
+/** 這次受管工具呼叫最多等多久；順帶拒絕不合法的 timeout／job 參數。 */
+export function waitLimit(budget: { readonly allowAsyncJobs?: boolean }, binding: Caller & { readonly expiresAt: number }, name: string, args: Record<string, unknown>): number {
+  const bounded = (value: unknown, fallback: number, max: number, min = 1) => {
+    if (value === undefined) return fallback;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) throw new ControlDenied('tool timeout');
+    return value;
+  };
+  if (name === 'job.run') {
+    // Both limits are judged here whichever of them sets the wait, so a bad value never costs a job admission.
+    bounded(args.timeout_ms, 60000, 600000);
+    bounded(args.wait_ms, 5000, 30000, 0);
+    if (args.completion !== undefined && args.completion !== 'terminal') throw new ControlDenied('job completion');
+    // A prepared package belongs to a Verifier's execution; from any other role it was silently ignored.
+    if (args.preparation !== undefined && binding.role !== 'verifier') throw new ControlDenied('job arguments');
+    if (isAsyncJob(name, args)) {
+      if (budget.allowAsyncJobs !== true) throw new ControlDenied(ASYNC_JOBS_DENIAL);
+      if (binding.role === 'verifier') throw new ControlDenied('job arguments');
+    }
+  }
+  const wait = name === 'http.request' || name === 'http.batch' ? bounded(args.timeout_ms, 15000, 60000) :
+    name === 'job.run' ? (args.completion === 'terminal' || args.wait_ms === undefined
+      ? bounded(args.timeout_ms, 60000, 600000) + 4000
+      : bounded(args.wait_ms, 5000, 30000, 0)) :
+    name === 'job.cancel' ? 4000 :
+    name === 'callback.poll' ? bounded(args.wait_ms, 0, 10000, 0) + 5000 :
+    name === 'callback.create' ? 10000 :
+    name === 'callback.close' ? 5000 : 15000;
+  return Math.max(0, Math.min(wait, binding.expiresAt - Date.now()));
+}

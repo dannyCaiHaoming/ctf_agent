@@ -93,7 +93,13 @@ const CONTROL_LAYERS: Readonly<Record<string, readonly string[]>> = {
   'evidence-facts': [...CONTROL_BASE, ...CONTROL_STATES],
   'control-facts': [...CONTROL_BASE, ...CONTROL_STATES, 'evidence-facts'],
   'process-recorder': [...CONTROL_BASE, ...CONTROL_STATES, 'evidence-facts'],
-  'child-flows': [...CONTROL_BASE, ...CONTROL_STATES, 'evidence-facts', 'control-facts']
+  'child-flows': [...CONTROL_BASE, ...CONTROL_STATES, 'evidence-facts', 'control-facts'],
+  'session-roots': [...CONTROL_BASE, ...CONTROL_STATES, 'evidence-facts'],
+  'http-access': [...CONTROL_BASE, ...CONTROL_STATES],
+  'candidate-readiness': [...CONTROL_BASE, ...CONTROL_STATES],
+  collaborators: CONTROL_BASE,
+  // 組裝層：可引用所有模組型別，但沒有任何分層模組可以反過來匯入它。
+  'host-bridge': [...CONTROL_BASE, ...CONTROL_STATES, 'evidence-facts', 'control-facts', 'process-recorder', 'session-roots', 'http-access', 'candidate-readiness', 'collaborators']
 };
 
 /** 唯讀判斷模組：與狀態機一樣全部同步，且類別不得有可變欄位。 */
@@ -113,6 +119,31 @@ export function layerViolations(module: string, source: string): string[] {
 export function asyncConstructs(source: string): string[] {
   const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
   return code.match(/\bawait\b|\basync\b|\.serial\(/g) ?? [];
+}
+
+/**
+ * V23 §4：控制層只有 facade 的一條序列佇列。回傳以空的 `Promise.resolve()` 起頭、存成欄位或變數的串接點名稱。
+ * （context 投影原有的逐 session 佇列寫在 `??` 之後，不屬於這個形狀。）
+ */
+export function queueSeeds(source: string): string[] {
+  const found: string[] = [];
+  const file = ts.createSourceFile('sample.ts', source, ts.ScriptTarget.Latest, true);
+  const visit = (node: ts.Node): void => {
+    if ((ts.isPropertyDeclaration(node) || ts.isVariableDeclaration(node)) && node.initializer && /^Promise\.resolve\((undefined)?\)$/.test(node.initializer.getText(file)))
+      found.push(node.name.getText(file));
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
+}
+
+/** 指定類別的私有欄位數，含 `private` 建構參數屬性。 */
+export function privateFieldCount(source: string, className: string): number {
+  const file = ts.createSourceFile('sample.ts', source, ts.ScriptTarget.Latest, true);
+  const isPrivate = (node: ts.Declaration) => (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Private) !== 0;
+  const found = file.statements.find((s): s is ts.ClassDeclaration => ts.isClassDeclaration(s) && s.name?.text === className);
+  return (found?.members ?? []).reduce((count, member) => count +
+    (ts.isPropertyDeclaration(member) && isPrivate(member) ? 1 : ts.isConstructorDeclaration(member) ? member.parameters.filter(isPrivate).length : 0), 0);
 }
 
 /** 類別上的欄位宣告與可改寫的建構參數屬性；唯讀判斷類別只能有 `private readonly` 依賴。 */
@@ -543,6 +574,24 @@ describe('repo-boundaries: 純函式自檢', () => {
   it('control/ 分層：ProcessRecorder 沒有自己的佇列', () => {
     const source = readFileSync(join(REPO, 'apps/launcher/src/control/process-recorder.ts'), 'utf8');
     expect(source).not.toContain('serial(');
+  });
+
+  it('control/ 分層：只有 control-service 建立序列佇列', () => {
+    for (const f of ALL.filter((x) => x.startsWith('apps/launcher/src/control/') && x.endsWith('.ts'))) {
+      const text = readText(f);
+      if (text !== undefined) expect(queueSeeds(text), f).toEqual([]);
+    }
+    expect(queueSeeds(readFileSync(join(REPO, 'apps/launcher/src/control-service.ts'), 'utf8'))).toEqual(['tail']);
+    expect(queueSeeds('class A { private q: Promise<unknown> = Promise.resolve(); }')).toEqual(['q']);
+  });
+
+  it('control-service 維持精簡：行數與私有欄位上限', () => {
+    const source = readFileSync(join(REPO, 'apps/launcher/src/control-service.ts'), 'utf8');
+    expect(source.split('\n').length - 1).toBeLessThanOrEqual(1000);
+    const fields = privateFieldCount(source, 'ControlService');
+    expect(fields).toBeGreaterThan(0);
+    expect(fields).toBeLessThan(20);
+    expect(privateFieldCount('class A { private a = 1; b = 2; constructor(private readonly c: C, d: D) {} }', 'A')).toBe(2);
   });
 
   it('產品資產：旗標樣式與題目名稱', () => {

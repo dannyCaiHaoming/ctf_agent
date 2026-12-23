@@ -1,7 +1,8 @@
 /** 控制層的用量帳：擁有各 session 的 assistant／compaction 用量與缺口標記，以及每次模型准入的帳；bindings 只讀。全部同步。 */
 import type { NormalizedCompaction } from '@ctf/opencode-bridge';
-import { validTokens as validUsageTokens } from '../model-reliability.js';
+import { modelUsageFinish, validTokens as validUsageTokens, type ModelCallRecord } from '../model-reliability.js';
 import { summarizeUsage, validTokens } from './execution-facts.js';
+import type { AuditLog } from './audit-log.js';
 import type { Binding, Message, SessionUsage } from './types.js';
 
 export class UsageLedger {
@@ -25,6 +26,28 @@ export class UsageLedger {
     if (this.usageRecorded.has(admitNo)) return false;
     this.usageRecorded.add(admitNo);
     return true;
+  }
+
+  /**
+   * V18 WP-P1: one `model.usage` fact per admitNo from the final snapshot. Called after the final message observation and the RPC shutdown and
+   * before `progress.finalize()`; a repeated call writes nothing new. A reported 0 stays 0; a usage the tracker could not bind stays unavailable.
+   */
+  recordModelUsage(records: readonly ModelCallRecord[], record: AuditLog['record']): number {
+    let written = 0;
+    for (const r of records) {
+      if (!this.claimUsageRecord(r.admitNo)) continue;
+      const reported = r.observedUsage.availability === 'reported';
+      // V19 A1: the prompt-usage and request max-tokens fields are appended after the seven V18 fields; none feeds back into the budget.
+      const prompt = r.promptUsage, limits = r.requestMaxTokens;
+      record(r.sessionID, 'model.usage', true, undefined, { admitNo: r.admitNo, finish: modelUsageFinish(r.finish), availability: r.observedUsage.availability,
+        input: reported ? r.observedUsage.input : null, output: reported ? r.observedUsage.output : null, reasoning: reported ? r.observedUsage.reasoning : null,
+        maxOutputTokens: this.admissionCapOf(r.admitNo) ?? null,
+        promptAvailability: prompt?.availability ?? 'unavailable', cacheRead: prompt?.cacheRead ?? null, cacheWrite: prompt?.cacheWrite ?? null,
+        promptTokens: prompt?.promptTokens ?? null, requestKind: r.requestKind ?? 'unknown', maxTokensAvailability: limits?.availability ?? 'unobserved',
+        engineMaxTokens: limits?.engineMaxTokens ?? null, effectiveMaxTokens: limits?.effectiveMaxTokens ?? null });
+      written++;
+    }
+    return written;
   }
 
   get observed(): number {

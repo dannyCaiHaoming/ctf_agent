@@ -2,12 +2,17 @@ import { vi, type MockInstance } from 'vitest';
 import { ControlService } from '../../../apps/launcher/src/control-service.js';
 import { AuditLog } from '../../../apps/launcher/src/control/audit-log.js';
 import { AuditView } from '../../../apps/launcher/src/control/audit-view.js';
+import { CandidateChecks } from '../../../apps/launcher/src/control/candidate-readiness.js';
+import { ChildFlows } from '../../../apps/launcher/src/control/child-flows.js';
+import type { Collaborators } from '../../../apps/launcher/src/control/collaborators.js';
 import { ControlFacts } from '../../../apps/launcher/src/control/control-facts.js';
 import { ControlSettings } from '../../../apps/launcher/src/control/control-settings.js';
 import { DispatchState } from '../../../apps/launcher/src/control/dispatch-state.js';
 import { EvidenceFacts } from '../../../apps/launcher/src/control/evidence-facts.js';
+import { HttpAccess } from '../../../apps/launcher/src/control/http-access.js';
 import { ProcessRecorder } from '../../../apps/launcher/src/control/process-recorder.js';
 import { ResourceLedger } from '../../../apps/launcher/src/control/resource-ledger.js';
+import { SessionRoots } from '../../../apps/launcher/src/control/session-roots.js';
 import { SolverLifecycle } from '../../../apps/launcher/src/control/solver-lifecycle.js';
 import { UsageLedger } from '../../../apps/launcher/src/control/usage-ledger.js';
 
@@ -23,14 +28,14 @@ export interface ControlServiceInternals {
   admissionCaps: UsageLedger['admissionCaps'];
   admittedJobs: ResourceLedger['admittedJobs'];
   auditProvenance: EvidenceFacts['auditProvenance'];
-  callbacks: ControlService['callbacks'];
+  callbacks: Collaborators['callbacks'];
   channelCapabilities: ControlService['channelCapabilities'];
   challengeRefKinds: ResourceLedger['challengeRefKinds'];
   challengeTimeReserve: ControlFacts['challengeTimeReserve'];
-  checkVerification: ControlService['checkVerification'];
+  checkVerification: CandidateChecks['checkVerification'];
   cleaningSessions: DispatchState['cleaningSessions'];
   closuresSinceReview: AuditView['closuresSinceReview'];
-  completions: ControlService['completions'];
+  completions: Collaborators['completions'];
   context: ControlService['context'];
   contextPressureConfigured: ControlSettings['contextPressureConfigured'];
   criticReviewRecommended: ControlFacts['criticReviewRecommended'];
@@ -46,42 +51,42 @@ export interface ControlServiceInternals {
   getDeclaration: DispatchState['getDeclaration'];
   hostFacts: ControlFacts['hostFacts'];
   http: ResourceLedger['http'];
-  httpAdapter: ControlService['httpAdapter'];
+  httpAdapter: HttpAccess['httpAdapter'];
   httpBodyPacingEnabled: ControlSettings['httpBodyPacingEnabled'];
   isValidEvidenceRef: EvidenceFacts['isValidEvidenceRef'];
-  jobs: ControlService['jobs'];
-  knowledge: ControlService['knowledge'];
+  jobs: Collaborators['jobs'];
+  knowledge: Collaborators['knowledge'];
   latestCriticNote: AuditView['latestCriticNote'];
   latestPackages: EvidenceFacts['latestPackages'];
   latestRedirectSeq: AuditView['latestRedirectSeq'];
   modelContextLimits: SolverLifecycle['modelContextLimits'];
   options: ControlService['options'];
   outputSources: ResourceLedger['outputSources'];
-  packages: ControlService['packages'];
+  packages: Collaborators['packages'];
   pending: DispatchState['pending'];
   port: ControlService['port'];
   processFailures: ProcessRecorder['processFailures'];
-  publications: ControlService['publications'];
-  reachability: ControlService['reachability'];
+  publications: Collaborators['publications'];
+  reachability: Collaborators['reachability'];
   reasoningSteps: SolverLifecycle['reasoningSteps'];
-  receiveCompletion: ControlService['receiveCompletion'];
+  receiveCompletion: ChildFlows['receiveCompletion'];
   record: ControlService['record'];
   recordUpdates: SolverLifecycle['recordUpdates'];
   registerOutcomeOrder: SolverLifecycle['registerOutcomeOrder'];
   resetSolverStreak: SolverLifecycle['resetSolverStreak'];
   resourceTerminalDone: ResourceLedger['resourceTerminalDone'];
   resources: ResourceLedger['resources'];
-  roots: ControlService['roots'];
+  roots: SessionRoots['roots'];
   salvageReady: DispatchState['salvageReady'];
   seq: AuditLog['seq'];
   settleResource: ResourceLedger['settleResource'];
   settledExperiments: SolverLifecycle['settledExperiments'];
   skillRefsHintState: EvidenceFacts['skillRefsHintState'];
-  skills: ControlService['skills'];
+  skills: Collaborators['skills'];
   solverCheckpoints: SolverLifecycle['solverCheckpoints'];
   solverClosures: SolverLifecycle['solverClosures'];
-  source: ControlService['source'];
-  stopChild: ControlService['stopChild'];
+  source: SessionRoots['source'];
+  stopChild: ChildFlows['stopChild'];
   syncCalls: DispatchState['syncCalls'];
   unprocessedCandidateChallenges: ControlFacts['unprocessedCandidateChallenges'];
 }
@@ -91,17 +96,23 @@ type Procedure = (...args: any[]) => any;
 type InternalMethod = { [K in keyof ControlServiceInternals]: ControlServiceInternals[K] extends Procedure ? K : never }[keyof ControlServiceInternals];
 type Spy<K extends InternalMethod> = MockInstance<Extract<ControlServiceInternals[K], Procedure>>;
 
-/** 已搬出 facade 的成員 → 持有它的 facade 欄位與擁有者類別（類別供 prototype spy 使用）。未列出的成員仍在 service 上。 */
-const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; type: { prototype: object } }>> = {
+/**
+ * 已搬出 facade 的成員 → 持有它的 facade 欄位（`.` 分隔的路徑）與擁有者類別（類別供 prototype spy 使用；
+ * 協作者容器不是類別，其成員本身是物件，不做 prototype spy）。未列出的成員仍在 service 上。
+ */
+const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; type?: { prototype: object } }>> = {
   activeRoleCount: { field: 'dispatch', type: DispatchState },
   admissionCaps: { field: 'usage', type: UsageLedger },
   admittedJobs: { field: 'ledger', type: ResourceLedger },
   auditProvenance: { field: 'evidenceFacts', type: EvidenceFacts },
+  callbacks: { field: 'collaborators' },
   challengeRefKinds: { field: 'ledger', type: ResourceLedger },
   challengeTimeReserve: { field: 'controlFacts', type: ControlFacts },
   channelCapabilities: { field: 'controlFacts', type: ControlFacts },
+  checkVerification: { field: 'candidates', type: CandidateChecks },
   cleaningSessions: { field: 'dispatch', type: DispatchState },
-  closuresSinceReview: { field: 'auditView', type: AuditView },
+  closuresSinceReview: { field: 'collaborators.auditView', type: AuditView },
+  completions: { field: 'collaborators' },
   contextPressureConfigured: { field: 'settings', type: ControlSettings },
   criticReviewRecommended: { field: 'controlFacts', type: ControlFacts },
   declarationRecords: { field: 'dispatch', type: DispatchState },
@@ -110,33 +121,44 @@ const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; typ
   dispatched: { field: 'dispatch', type: DispatchState },
   executionContextPressure: { field: 'solver', type: SolverLifecycle },
   executionJobs: { field: 'ledger', type: ResourceLedger },
-  executionTelemetry: { field: 'ledger', type: ResourceLedger },
   executions: { field: 'dispatch', type: DispatchState },
+  executionTelemetry: { field: 'ledger', type: ResourceLedger },
   getDeclaration: { field: 'dispatch', type: DispatchState },
   hostFacts: { field: 'controlFacts', type: ControlFacts },
   http: { field: 'ledger', type: ResourceLedger },
+  httpAdapter: { field: 'httpAccess', type: HttpAccess },
   httpBodyPacingEnabled: { field: 'settings', type: ControlSettings },
   isValidEvidenceRef: { field: 'evidenceFacts', type: EvidenceFacts },
-  latestCriticNote: { field: 'auditView', type: AuditView },
+  jobs: { field: 'collaborators' },
+  knowledge: { field: 'collaborators' },
+  latestCriticNote: { field: 'collaborators.auditView', type: AuditView },
   latestPackages: { field: 'evidenceFacts', type: EvidenceFacts },
-  latestRedirectSeq: { field: 'auditView', type: AuditView },
+  latestRedirectSeq: { field: 'collaborators.auditView', type: AuditView },
   modelContextLimits: { field: 'solver', type: SolverLifecycle },
   outputSources: { field: 'ledger', type: ResourceLedger },
+  packages: { field: 'collaborators' },
   pending: { field: 'dispatch', type: DispatchState },
   processFailures: { field: 'recorder', type: ProcessRecorder },
+  publications: { field: 'collaborators' },
+  reachability: { field: 'collaborators' },
   reasoningSteps: { field: 'solver', type: SolverLifecycle },
+  receiveCompletion: { field: 'childFlows', type: ChildFlows },
   recordUpdates: { field: 'solver', type: SolverLifecycle },
   registerOutcomeOrder: { field: 'solver', type: SolverLifecycle },
   resetSolverStreak: { field: 'solver', type: SolverLifecycle },
-  resourceTerminalDone: { field: 'ledger', type: ResourceLedger },
   resources: { field: 'ledger', type: ResourceLedger },
+  resourceTerminalDone: { field: 'ledger', type: ResourceLedger },
+  roots: { field: 'sessionRoots', type: SessionRoots },
   salvageReady: { field: 'dispatch', type: DispatchState },
   seq: { field: 'auditLog', type: AuditLog },
-  skillRefsHintState: { field: 'evidenceFacts', type: EvidenceFacts },
-  settleResource: { field: 'ledger', type: ResourceLedger },
   settledExperiments: { field: 'solver', type: SolverLifecycle },
+  settleResource: { field: 'ledger', type: ResourceLedger },
+  skillRefsHintState: { field: 'evidenceFacts', type: EvidenceFacts },
+  skills: { field: 'collaborators' },
   solverCheckpoints: { field: 'solver', type: SolverLifecycle },
   solverClosures: { field: 'solver', type: SolverLifecycle },
+  source: { field: 'sessionRoots', type: SessionRoots },
+  stopChild: { field: 'childFlows', type: ChildFlows },
   syncCalls: { field: 'dispatch', type: DispatchState },
   unprocessedCandidateChallenges: { field: 'controlFacts', type: ControlFacts }
 };
@@ -145,7 +167,7 @@ type Target = Record<PropertyKey, unknown>;
 const ownerEntry = (name: PropertyKey) => typeof name === 'string' && Object.hasOwn(OWNERS, name) ? OWNERS[name as keyof ControlServiceInternals] : undefined;
 const holderOf = (service: object, name: PropertyKey): Target => {
   const owner = ownerEntry(name);
-  return (owner ? (service as Target)[owner.field] : service) as Target;
+  return (owner ? owner.field.split('.').reduce<unknown>((holder, field) => (holder as Target)[field], service) : service) as Target;
 };
 
 export const internalsOf = (service: ControlService): ControlServiceInternals => new Proxy(service as unknown as Target, {

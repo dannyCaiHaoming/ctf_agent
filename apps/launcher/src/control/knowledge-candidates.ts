@@ -8,6 +8,13 @@ import type { Binding, ControlOptions } from './types.js';
 
 export class KnowledgeCandidates {
   constructor(private readonly options: ControlOptions) {}
+  private knowledgeFunnelRecorded = false;
+  /** V18 WP-P3：固定知識漏斗每個 run 只寫一次；第一次呼叫取得寫入權。 */
+  claimKnowledgeFunnel(): boolean {
+    if (this.knowledgeFunnelRecorded) return false;
+    this.knowledgeFunnelRecorded = true;
+    return true;
+  }
   private installedSkillsPromise?: Promise<InstalledSkill[]>;
   getInstalledSkills(): Promise<InstalledSkill[]> {
     if (!this.installedSkillsPromise) {
