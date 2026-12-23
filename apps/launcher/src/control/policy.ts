@@ -143,6 +143,8 @@ export const STATIC_ANALYST_CAP_DENIAL = 'static-analyst: model-call budget exha
 export const RECON_EXHAUSTED_DENIAL = 'recon closure: model-call budget exhausted';
 export const RECON_CLOSURE_DENIAL = 'recon closure: exploration disabled — publish needed materials and hand off';
 export const ASYNC_JOBS_DENIAL = 'async jobs disabled';
+/** G §4.6: most items of one `http.batch`. */
+export const HTTP_BATCH_MAX = 8;
 /** V18 WP-P1: refusal of a job.run beyond the exploration share (Verifier reserve) or the per-execution job limit. */
 export const JOB_EXPLORATION_LIMIT = 'job exploration limit';
 export const isAsyncJob = (name: string, args: Record<string, unknown>): boolean => name === 'job.run' && args.wait_ms !== undefined && args.completion !== 'terminal';

@@ -27,6 +27,7 @@ apps/
     control/               control-service 的下層：角色與拒絕契約、共用型別、純計算、投影、稽核唯讀查詢、用量帳、知識候選、Skill 送達；不得反向匯入
       host.ts              子模組向 control-service 取用成員的介面（只含型別）
       context/             各角色的 context 組裝與投影專屬狀態；入口是 projector.ts
+      tools/               Solver 工具的執行段與 recovery-critic 唯讀檢視（序列區外的 I/O）
     control-rpc.ts         插件 ↔ 宿主的 loopback RPC
     workspace-tools.ts     受管 workspace 沙盒工具
     http-tools.ts / http-ledger.ts / target-reachability.ts
@@ -226,7 +227,7 @@ Run 目錄大致長這樣：
 `tool.before` 先做 cheap precheck：角色能否用這個工具、參數形狀、目前 job／HTTP 限額等，但不消耗資源。`tool.execute` 才在 `serial()` 裡真正登記：
 
 - `executeManaged()` 處理 experience/recon、progress、task.stop、challenge.assign/unassign、verification.read、completion.request 與 intake 工具；
-- `prepareSolver()` 處理 workspace、http、callback、job、artifact、package、verification.report 等工具：先在佇列內登記不可重複的 call（`resources`）、計算 deadline／限額／audit，再回傳 `{ execute }` 讓真正的 I/O 在佇列外跑；
+- `prepareSolver()` 處理 workspace、http、callback、job、artifact、package、verification.report 等工具：先在佇列內登記不可重複的 call（`resources`）、計算 deadline／限額／audit，再回傳 `{ execute }` 讓真正的 I/O 在佇列外跑（執行段是 [`control/tools/solver-tools.ts`](../../apps/launcher/src/control/tools/solver-tools.ts) 的 `runSolverTool()`）；
 - 工具結束由 `settleResource()` 記錄 `tool.settled`、捕獲輸出、必要時對 solver 停滯 streak 計數；
 - 背景 job／被動 callback 是唯一可能跨 hook 存活的資源，收尾與 `stopAll()` 會另行取消或清理。
 

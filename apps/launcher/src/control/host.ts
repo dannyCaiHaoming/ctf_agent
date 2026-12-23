@@ -2,18 +2,21 @@
  * 被搬出 ControlService 的程式向 facade 取用的成員。只放型別：狀態所有權與狀態轉移仍在 facade，
  * 子模組經由這個介面讀取，不反向匯入 control-service。
  */
-import type { ArtifactPublisher, Publication } from '../artifact-tools.js';
+import type { ArtifactPublisher, ArtifactSource, Publication } from '../artifact-tools.js';
 import type { CallbackManager } from '../callback-tools.js';
 import type { CandidatePackages } from '../candidate-package-tools.js';
 import type { CompletionRequests } from '../completion-tools.js';
 import type { ExperienceStore, WorkbookRow } from '../experience-store.js';
+import type { createHttpTools, HttpOperation } from '../http-tools.js';
+import type { JobBinding, JobManager } from '../job-tools.js';
 import type { TargetReachability } from '../target-reachability.js';
+import type { VerificationResults } from '../verification-results.js';
 import type { CoordinatorChallenge, DispatchReferencesResult } from '../workbook.js';
 import type { WorkspaceRoots } from '../workspace-tools.js';
 import type { ContextSettings, DeploymentSettings } from '../../../cli/src/composition/releaseProfile.js';
 import type { KnowledgeCandidates } from './knowledge-candidates.js';
 import type { SkillDelivery } from './skill-delivery.js';
-import type { AuditRecord, Binding, BindingChannelSnapshot, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ControlOptions, Execution, Preparation, ReconTurns, Resource, Role, SolverClosure } from './types.js';
+import type { AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ControlOptions, Execution, Preparation, ReconTurns, Resource, Role, SolverClosure } from './types.js';
 
 export interface ControlHost {
   // run 設定與純量狀態；純量經 getter 提供，讀到的是當下值。
@@ -22,6 +25,7 @@ export interface ControlHost {
   readonly admitted: number;
   readonly observed: number;
   readonly admittedJobs: number;
+  readonly seq: number;
 
   // facade 擁有的集合。
   readonly audit: AuditRecord[];
@@ -29,6 +33,10 @@ export interface ControlHost {
   readonly reconTurns: ReadonlyMap<string, ReconTurns>;
   readonly processFailures: ReadonlyMap<string, { at: number; callID?: string }>;
   readonly preparations: Map<string, Preparation>;
+  readonly outputSources: Map<string, { source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; cleanlySettled: boolean; seq: number; terminalResult?: string }>;
+  readonly fileSources: Map<string, { sha256: string; source: ArtifactSource }>;
+  readonly verificationJobs: Map<string, { sessionID: string; execution: string; version: string; association: Record<string, unknown>; terminal: { state: string; exitCode: number | null } }>;
+  readonly explicitPublishedRefs: Set<string>;
 
   // 協作者。
   readonly knowledge: KnowledgeCandidates;
@@ -37,10 +45,15 @@ export interface ControlHost {
   readonly completions: CompletionRequests;
   readonly reachability: TargetReachability;
   readonly packages: CandidatePackages;
+  readonly jobs: JobManager;
+  readonly publications: ArtifactPublisher;
+  readonly verificationResults: VerificationResults;
 
   // 部署與角色開關。
   readonly deployment: DeploymentSettings;
   readonly disabledRoles: ReadonlySet<Role>;
+  /** 未套預設值的部署模式：靜態 HTTP 回應要求明確指定 local-docker。 */
+  readonly explicitDeploymentMode: DeploymentSettings['mode'] | undefined;
   httpBodyPacingEnabled(): boolean;
   prefetchedMountTargets(): string[];
 
@@ -72,4 +85,21 @@ export interface ControlHost {
   // 工作目錄。
   roots(binding: Binding): WorkspaceRoots;
   initializeRoots(binding: Binding): Promise<void>;
+  createRoots(binding: Binding, roots: WorkspaceRoots): Promise<void>;
+
+  // 工具執行段：檢查、I/O 輔助與狀態登記（實作與狀態轉移在 facade）。
+  criticArtifactRead(binding: Binding, name: string): boolean;
+  checkReconTool(binding: Binding, name: string): void;
+  checkVisibleRef(binding: Binding, run: string, ref: unknown): void;
+  source(binding: Binding, kind: ArtifactSource['kind'], resource: string, execution?: string): ArtifactSource;
+  publishedBytes(binding: Binding, run: string, path: string): ReturnType<ArtifactPublisher['bytes']>;
+  httpAdapter(binding: Binding, roots: WorkspaceRoots): { adapter: ReturnType<typeof createHttpTools>; target: string };
+  httpHopHooks(binding: Binding, target: string): Pick<HttpOperation, 'onHop' | 'admitHop'>;
+  jobBinding(binding: Binding, roots: WorkspaceRoots): JobBinding;
+  settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>, jobTerminalConfirmed?: boolean): void;
+  pauseProcess(binding: Binding, callID?: string): void;
+  notePublished(execution: string, ref: string): void;
+  resetSolverStreak(sessionID: string, artifactSha256?: string): void;
+  candidateReadiness(challenge: string, version: string): Promise<CandidateReadiness>;
+  verificationResultSnapshot(): ReturnType<VerificationResults['snapshot']>;
 }

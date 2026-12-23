@@ -13,10 +13,10 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createMessageID, isModelAllowedByConfig, type NormalizedCompaction } from '@ctf/opencode-bridge';
 import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
 import { createHttpTools, CookieJar, HttpRefused, DEFAULT_TIMEOUT_MS, MAX_BODY_PACING_CHUNKS, MAX_BODY_PACING_DURATION_MS, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_TIMEOUT_MS,
-  type AuthorizedHttpEntry, type HttpOperation, type HttpTransportDiagnostics } from './http-tools.js';
+  type AuthorizedHttpEntry, type HttpOperation } from './http-tools.js';
 import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
-import { CallbackManager, CallbackRefused } from './callback-tools.js';
+import { CallbackManager } from './callback-tools.js';
 import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
 import { knowledgeReadSignalPath } from './offline-knowledge-guidance.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
@@ -25,8 +25,6 @@ import { checkReachable } from './run-prep.js';
 
 /** G §4.6 initial values, configurable per run: sustained hops/s and burst per target origin, and sent hops per run. */
 export const DEFAULT_HTTP_LIMITS: HttpLimits = { perSecond: 20, burst: 50, maxHopsPerRun: 5000 };
-/** G §4.6: most items of one `http.batch`. */
-const HTTP_BATCH_MAX = 8;
 /** V12-1: paced `http.request` calls not yet settled, per challenge and per run. A `cleanup_unknown` call keeps its slot (fail closed). */
 export const MAX_ACTIVE_PACED_HTTP_PER_CHALLENGE = 1;
 export const MAX_ACTIVE_PACED_HTTP_PER_RUN = 2;
@@ -39,23 +37,23 @@ const SOLVER_CLOSURE_GRACE_EXHAUSTED = 'solver_closure_grace_exhausted';
 /** G §4.7 initial values: refused connections per challenge before the TCP recheck (0 disables), and the minimum span between the first and the latest. */
 export const DEFAULT_TARGET_UNREACHABLE = { refusals: 10, spanMs: 300000 };
 import { JobManager, JobRefused, stripExcerptsTail, ToolContainers, type JobBinding } from './job-tools.js';
-import { ArtifactPublisher, snapshotWork, type HttpResponseFacts, type ArtifactSource, type Publication } from './artifact-tools.js';
-import { VerificationResults,fixEvidence } from './verification-results.js';
+import { ArtifactPublisher, type ArtifactSource, type Publication } from './artifact-tools.js';
+import { VerificationResults } from './verification-results.js';
 import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts } from './candidate-package-tools.js';
-import { filePage } from './file-page.js';
 import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, evaluateContextPressure, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, requestSaturated, resolveRequestKind, type ContextPressureDecisionFact, type SessionStatusLike } from './model-reliability.js';
-import { diffWorkspace, listWorkspace, readWorkspace, readWorkspaceBytes, searchWorkspace, splitWorkspacePath, validateWorkspaceArgsShape, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceRoots, type WorkspaceViewResult } from './workspace-tools.js';
+import { readWorkspaceBytes, validateWorkspaceArgsShape, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
 import { PROGRESS_NOTE_CHECKS_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, foldWorkbookAuditState, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, workbookAuditKey, type CriticReview, type StopReasonCode } from './progress-ledger.js';
 import { DEFAULT_MIN_DISPATCH_REMAINING_MS, STOP_AND_REPORT_NOTICE, closingRoundMessage, decideRound, exploreRoundMessage, type ChallengeClosure, type DecisionEndReason, type RoundChallengeView, type RoundMode } from './run-lifecycle.js';
-import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, CHALLENGE_ROLES, PROCESS_RECORDING_ROLES, STATIC_ANALYST_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, isRole, DISPATCH, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, callbackSessionActiveHint, READ_PATH_HINT_WORKSPACE, READ_PATH_HINT_NO_WORKSPACE, CRITIC_UNPUBLISHED_RESOURCE_HINT, CRITIC_SETTLED_READ_GENERIC_HINT, transportHint, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_DENIED, SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL, ASYNC_JOBS_DENIAL, JOB_EXPLORATION_LIMIT, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES } from './control/policy.js';
+import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, CHALLENGE_ROLES, PROCESS_RECORDING_ROLES, STATIC_ANALYST_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, isRole, DISPATCH, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, READ_PATH_HINT_WORKSPACE, READ_PATH_HINT_NO_WORKSPACE, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_DENIED, SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL, ASYNC_JOBS_DENIAL, JOB_EXPLORATION_LIMIT, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES, HTTP_BATCH_MAX } from './control/policy.js';
 import { isOpenHypothesis, isOpenQuestion, isClosedQuestion, isProposedCandidate, summarizeUsage, FAMILY_FINGERPRINT_VERSION, familyFingerprint, TELEMETRY_STATUS_KEYS, TELEMETRY_EXIT_CODES, TELEMETRY_PUBLISHED_REFS, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, localStopFor, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX,  compactChannels, childTruncationFacts, type CompletionNotice } from './control/execution-facts.js';
-import { FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, STOP_REVIEW_WITHOUT_IDS_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING, auditDetail, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, criticArtifactText, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES } from './control/projections.js';
+import { FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, STOP_REVIEW_WITHOUT_IDS_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING, auditDetail, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES } from './control/projections.js';
 import { AuditView } from './control/audit-view.js';
 import { UsageLedger } from './control/usage-ledger.js';
 import { KnowledgeCandidates } from './control/knowledge-candidates.js';
 import { SkillDelivery } from './control/skill-delivery.js';
 import { ContextProjector } from './control/context/projector.js';
 import type { ControlHost } from './control/host.js';
+import { runSolverTool } from './control/tools/solver-tools.js';
 import type { ChallengeTimeReserve, ConsumedDeclaration, DeclarationRecord, Execution, ExecutionTelemetry, Outside, ParentWakeOp, Preparation, ReconStop, ReconTurns, Resource, SettledOutcome, SolverClosure,  SyncCall, TaskStopResult, AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ControlOptions, ExecutionSalvageSummary, Message, Role, SessionUsage, StopBlocker, StopReadiness } from './control/types.js';
 
 export type { Role, DenialCategory, RunBudget, Binding, AuditRecord, SessionUsage, ControlClient, Message, ExecutionSalvageSummary, ControlOptions,
@@ -66,8 +64,6 @@ export {
   fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, sanitizeCriticArtifactText, STOP_BLOCKERS, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX, CHALLENGE_PHASES, HOST_FACTS_MAX_BYTES, compactChannels,
 };
 const PROCESS_ARTIFACT_THRESHOLD=16*1024;
-const CRITIC_BINARY_SUMMARY = 'binary artifact omitted for recovery-critic (read-only sanitized view)';
-function refuseArtifactSource(): never { throw new WorkspaceRefused('artifact source'); }
 /** V3 §2.1.2 #4: per-call bound for cleanup/export SDK calls, independent of the cancel signal. */
 export const CLEANUP_SDK_TIMEOUT_MS = 4000;
 
@@ -271,6 +267,7 @@ export class ControlService {
   private readonly toolContainers?: ToolContainers;
   private readonly disabledRoles: ReadonlySet<Role>;
   private readonly context: ContextProjector;
+  private readonly port: ControlHost;
   constructor(private readonly options: ControlOptions) {
     this.auditView = new AuditView(this.audit, options);
     this.knowledge = new KnowledgeCandidates(options);
@@ -347,8 +344,9 @@ export class ControlService {
       allowRespond: options.budget.allowCallbackRespond === true,
       ...(maxActivePerSession !== undefined ? { maxActivePerSession } : {})
     });
-    // 必須放在最後：投影模組經 host 取用上面建立的成員。
-    this.context = new ContextProjector(this.host());
+    // 必須放在最後：投影與工具模組經 host 取用上面建立的成員。
+    this.port = this.host();
+    this.context = new ContextProjector(this.port);
   }
 
   /** 子模組取用 facade 成員的唯一出口。方法一律在呼叫當下走 this，測試在建構後替換成員仍然生效。 */
@@ -360,11 +358,19 @@ export class ControlService {
       get admitted() { return service.admitted; },
       get observed() { return service.observed; },
       get admittedJobs() { return service.admittedJobs; },
+      get seq() { return service.seq; },
       audit: this.audit,
       executions: this.executions,
       reconTurns: this.reconTurns,
       processFailures: this.processFailures,
       preparations: this.preparations,
+      outputSources: this.outputSources,
+      fileSources: this.fileSources,
+      verificationJobs: this.verificationJobs,
+      explicitPublishedRefs: this.explicitPublishedRefs,
+      jobs: this.jobs,
+      publications: this.publications,
+      verificationResults: this.verificationResults,
       knowledge: this.knowledge,
       skills: this.skills,
       callbacks: this.callbacks,
@@ -373,6 +379,7 @@ export class ControlService {
       packages: this.packages,
       deployment: this.deployment,
       disabledRoles: this.disabledRoles,
+      explicitDeploymentMode: this.explicitDeploymentMode,
       httpBodyPacingEnabled: () => this.httpBodyPacingEnabled(),
       prefetchedMountTargets: () => this.prefetchedMountTargets(),
       live: binding => this.live(binding),
@@ -395,7 +402,22 @@ export class ControlService {
       hostFacts: (ids, now) => this.hostFacts(ids, now),
       resolveDispatchReferences: (binding, store, challengeId, clean, wbRows) => this.resolveDispatchReferences(binding, store, challengeId, clean, wbRows),
       roots: binding => this.roots(binding),
-      initializeRoots: binding => this.initializeRoots(binding)
+      initializeRoots: binding => this.initializeRoots(binding),
+      createRoots: (binding, roots) => this.createRoots(binding, roots),
+      criticArtifactRead: (binding, name) => this.criticArtifactRead(binding, name),
+      checkReconTool: (binding, name) => this.checkReconTool(binding, name),
+      checkVisibleRef: (binding, run, ref) => this.checkVisibleRef(binding, run, ref),
+      source: (binding, kind, resource, execution) => this.source(binding, kind, resource, execution),
+      publishedBytes: (binding, run, path) => this.publishedBytes(binding, run, path),
+      httpAdapter: (binding, roots) => this.httpAdapter(binding, roots),
+      httpHopHooks: (binding, target) => this.httpHopHooks(binding, target),
+      jobBinding: (binding, roots) => this.jobBinding(binding, roots),
+      settleResource: (...entry) => this.settleResource(...entry),
+      pauseProcess: (binding, callID) => this.pauseProcess(binding, callID),
+      notePublished: (execution, ref) => this.notePublished(execution, ref),
+      resetSolverStreak: (sessionID, artifactSha256) => this.resetSolverStreak(sessionID, artifactSha256),
+      candidateReadiness: (challenge, version) => this.candidateReadiness(challenge, version),
+      verificationResultSnapshot: () => this.verificationResultSnapshot()
     };
   }
 
@@ -2782,323 +2804,9 @@ export class ControlService {
     operation.timer = setTimeout(() => operation.controller.abort('deadline'), Math.max(0, operation.deadline - Date.now()));
     if (rpcSignal?.aborted) abandon();
     return { execute: () => {
-      const work = (async () => {
-        let keep = false;
-        try {
-          if (this.criticArtifactRead(binding, name)) {
-            operation.controller.signal.throwIfAborted(); this.live(binding);
-            const page = await this.readCriticArtifact(operation.run, args);
-            operation.controller.signal.throwIfAborted(); this.live(binding);
-            this.settleResource(operation, 'completed');
-            return page;
-          }
-          const roots = this.roots(binding);
-          await this.createRoots(binding, roots);
-          operation.controller.signal.throwIfAborted(); this.live(binding);
-          // Preparation can await while another model admission crosses the boundary. No exploration has started yet.
-          this.checkReconTool(binding, name);
-          let result: unknown;
-          if (name === 'http.request') {
-            const { adapter, target } = this.httpAdapter(binding, roots);
-            const resource=randomUUID(); let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
-            const challengeId=binding.challengeId!;
-            const response=await adapter.request(args, { ...operation, signal: operation.controller.signal, capture:(bytes,complete,http)=>{captured={bytes,complete,http};},
-              ...this.httpHopHooks(binding, target) });
-            if(!captured) throw new ControlDenied('http capture');
-            // V5 §2.1.2: closed reasons of the final response headers only (redirect hops are not observed).
-            this.knowledge.observeWebHttpHeaders(challengeId,(response as {headers?:unknown}).headers);
-            operation.outcome={status:captured.http.status,bodySha256:createHash('sha256').update(captured.bytes).digest('hex'),bodyBytes:captured.bytes.length,complete:captured.complete};
-            if(operation.execution) {this.outputSources.set(resource,{source:{...this.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:this.seq});operation.outputKeys=[resource];}
-            result=operation.execution?{...response,resource}:response;
-          } else if (name === 'http.batch') {
-            const items = args.requests as Array<Record<string, unknown>>;
-            if (!Array.isArray(items) || items.length < 2 || items.length > HTTP_BATCH_MAX) throw new ControlDenied('http batch');
-            const { adapter, target } = this.httpAdapter(binding, roots);
-            const challengeId = binding.challengeId!;
-            const startedAt = Date.now();
-            type BatchResult = { ok: true; status: number; [key: string]: unknown } | { ok: false; error: string; transport?: HttpTransportDiagnostics };
-            const results: BatchResult[] = await Promise.all(items.map(async (item, index): Promise<BatchResult> => {
-              const itemResource = randomUUID();
-              let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
-              try {
-                const response = await adapter.request({ ...item, timeout_ms: duration }, { ...operation, callID: `${call}:${index + 1}`, signal: operation.controller.signal,
-                  capture: (bytes, complete, http) => { captured = {bytes, complete, http}; },
-                  ...this.httpHopHooks(binding, target) });
-                if (!captured) throw new ControlDenied('http capture');
-                this.knowledge.observeWebHttpHeaders(challengeId, (response as { headers?: unknown }).headers);
-                if (operation.execution) {
-                  this.outputSources.set(itemResource, {source:{...this.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:this.seq});
-                  (operation.outputKeys ??= []).push(itemResource);
-                }
-                return { ok: true, ...response, ...(operation.execution ? { resource: itemResource } : {}) };
-              } catch (error) {
-                if (operation.controller.signal.aborted) return { ok: false, error: operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' };
-                if (error instanceof HttpRefused && error.code === 'connection reset') this.knowledge.noteWebConnectionReset(challengeId);
-                return { ok: false, error: error instanceof HttpRefused ? error.code : 'error',
-                  ...(error instanceof HttpRefused && error.diagnostics ? { transport: error.diagnostics } : {}) };
-              }
-            }));
-            operation.outcome = { status: 'batch', results: results.map(r => r.ok ? r.status : r.error) };
-            result = { durationMs: Date.now() - startedAt, results };
-          } else if (name === 'job.run') {
-            const jobBinding = this.jobBinding(binding, roots);
-            let association:Record<string,unknown>|undefined;
-            let preparation:Preparation|undefined;
-            if(binding.role==='verifier') {
-              const e=this.verifierExecution(binding);
-              if(Object.keys(args).some(k=>!['argv','timeout_ms','wait_ms','completion','preparation'].includes(k)))throw new ControlDenied('job arguments');
-              preparation=typeof args.preparation==='string'?this.preparations.get(args.preparation):undefined;
-              if(!preparation||preparation.sessionID!==binding.sessionID||preparation.execution!==e.ref||preparation.version!==e.version)throw new ControlDenied('preparation');
-              await this.packages.checkPrepared(roots.workDir,preparation);
-              operation.controller.signal.throwIfAborted();this.live(binding);
-              if(this.verifierExecution(binding).ref!==operation.execution)throw new ControlDenied('verification execution');
-              jobBinding.workDir=join(roots.workDir,preparation.directory);
-              association={version:e.version,preparation:args.preparation,execution:e.ref,argv:args.argv,files:preparation.files,metadata:preparation.metadata,before:'matched',after:'pending',continuousIntegrity:'unknown',undeclaredDependencies:'unknown'};
-              this.record(binding.sessionID,'verification.job.input',true,undefined,structuredClone(association));
-            }
-            result = await this.jobs.run(jobBinding, args, { signal: operation.controller.signal, deadline: operation.deadline, onRegistered: job => { operation.job = job; if(operation.execution) this.outputSources.set(job,{source:{...this.source(binding,'job',job,operation.execution),callID:call},settled:false,cleanlySettled:false,seq:this.seq}); } });
-            const done = this.jobs.waitSettled(jobBinding, operation.job!).then(async terminal=>{
-              // Keep the existing verification record/evidence shape; excerpts are reply-only diagnostics.
-              const {excerpts,...snapshot}=terminal;
-              if(association&&preparation){try{await this.packages.checkPrepared(roots.workDir,preparation);association.after='matched';}catch{association.after='changed_or_unreadable';}
-                this.verificationJobs.set(operation.job!,{sessionID:binding.sessionID,execution:operation.execution!,version:String(association.version),association:structuredClone(association),terminal:{state:snapshot.state,exitCode:snapshot.exitCode}});
-                this.record(binding.sessionID,'verification.job.terminal',true,undefined,{...association,job:operation.job,terminal:snapshot});
-                return {...snapshot,excerpts,inputAssociation:association};}
-              return {...snapshot,excerpts};
-            });
-            keep = true;
-            void done.then(snapshot => {
-              try {if(this.options.experienceStore && PROCESS_RECORDING_ROLES.includes(binding.role))this.options.experienceStore.finish(pinnedScope!,snapshot.reapIncomplete?'unknown':snapshot.state,stripExcerptsTail(snapshot));}
-              catch(error){this.pauseProcess(binding,call);throw error;}
-              finally {
-                this.settleResource(operation, snapshot.reapIncomplete ? 'cleanup_unknown' : snapshot.state, snapshot.exitCode,
-                  this.jobs.terminalStreams(jobBinding, snapshot.job), { state: snapshot.state, signal: snapshot.signal, digests: this.jobs.streamDigests(jobBinding, snapshot.job) }, !snapshot.reapIncomplete);
-              }
-            }, error => {
-              // The terminal result itself could not be read: the job's cleanup stays unknown instead of leaving the call active forever.
-              this.settleResource(operation, 'cleanup_unknown');
-              throw error;
-            }).catch(error=>this.record(binding.sessionID,'process.terminal',false,'storage failure',String(error))).catch(()=>undefined).finally(terminalDone);
-            // Decision prototype: retain the same RPC/call until terminal cleanup, without a model polling loop.
-            if (args.completion === 'terminal' || args.wait_ms === undefined) result = await done;
-          } else if (name === 'artifact.publish') {
-            if(!operation.execution) throw new ControlDenied('artifact execution');
-            const allowed=['source','path','job','stream','resource','start','end'];
-            if(Object.keys(args).some(k=>!allowed.includes(k))) throw new ControlDenied('artifact arguments');
-            let bytes:Buffer,complete:boolean|null,source:ArtifactSource;
-            if(args.source==='file') {
-              if(Object.keys(args).some(k=>!['source','path','start','end'].includes(k))) throw new ControlDenied('artifact arguments');
-              bytes=await snapshotWork(roots,args.path); complete=null;
-              const selected=this.source(binding,'file',call,operation.execution);
-              const known=this.fileSources.get(`${binding.sessionID}/${String(args.path)}`);
-              const matches=known?.sha256===createHash('sha256').update(bytes).digest('hex');
-              source=matches?{...known!.source,selectedExecution:selected.execution!}:{...selected,execution:null,selectedExecution:selected.execution!,path:String(args.path)};
-            } else {
-              const keys=args.source==='job'?['source','job','stream','start','end']:['source','resource','start','end'];
-              if(Object.keys(args).some(k=>!keys.includes(k))) throw new ControlDenied('artifact arguments');
-              const key=args.source==='job'?args.job:args.source==='http'?args.resource:undefined;
-              const original=typeof key==='string'?this.outputSources.get(key):undefined;
-              if(!original || original.source.kind!==args.source || original.source.run!==operation.run || original.source.challenge!==binding.challengeId || original.source.sessionID!==binding.sessionID) throw new ControlDenied('artifact source');
-              source=original.source;
-              if(args.source==='job') { const output=this.jobs.outputSnapshot(this.jobBinding(binding,roots),args.job,args.stream); bytes=output.bytes; complete=output.complete; source={...source,stream:String(args.stream)}; }
-              else { bytes=original.bytes!; complete=original.complete!; }
-            }
-            const publication=await this.publications.publish(roots.publishedDir,source,bytes,complete,args,()=>{ operation.controller.signal.throwIfAborted(); this.live(binding); });
-            result=publication;
-            this.record(binding.sessionID,'artifact.published',true,undefined,this.publicationSnapshot().find(p=>p.ref===publication.ref));
-            this.explicitPublishedRefs.add(publication.ref);
-            this.notePublished(operation.execution,publication.ref);
-            this.resetSolverStreak(binding.sessionID,publication.sha256);
-          } else if(name==='package.publish') {
-            if(!operation.execution) throw new ControlDenied('package execution');
-            result=await this.packages.publish({source:this.source(binding,'package',call,operation.execution),dir:roots.publishedDir,challenge:this.options.challenges!.find(c=>c.id===binding.challengeId)!},args,()=>{operation.controller.signal.throwIfAborted();this.live(binding);});
-            this.notePublished(operation.execution,(result as {version:string}).version);
-            this.record(binding.sessionID,'package.published',true,undefined,this.publicationSnapshot().find(p=>p.ref===(result as {version:string}).version));
-            // V18 WP-P2 (MF-16): non-blocking readiness of the version just fixed; the existing output fields stay as they are and a failed lookup is `unavailable`.
-            result={...(result as Record<string,unknown>),readiness:await this.candidateReadiness(binding.challengeId!,(result as {version:string}).version)};
-          } else if(name==='package.read') result=await this.packages.read(operation.run,binding.challengeId!,args);
-          else if(name==='verification.report') {
-            const e=this.verifierExecution(binding);
-            if(e.ref!==operation.execution)throw new ControlDenied('verification execution');
-            const active=()=>{operation.controller.signal.throwIfAborted();this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');if(this.verifierExecution(binding).ref!==e.ref)throw new ControlDenied('verification execution');};
-            result=await this.verificationResults.register({run:operation.run,challenge:binding.challengeId!,version:e.version,sessionID:binding.sessionID,execution:e.ref},args,async selection=>{
-              if(selection.kind==='artifact'){
-                const p=await this.publications.bytes(operation.run,binding.challengeId!,selection.ref);
-                if(p.source.kind==='package')throw new ControlDenied('verification evidence');
-                return fixEvidence(selection,p.bytes,{kind:'artifact',source:{...p.source,ref:selection.ref},originalComplete:p.record.originalComplete});
-              }
-              const j=this.verificationJobs.get(selection.job);
-              if(!j||j.sessionID!==binding.sessionID||j.execution!==e.ref||j.version!==e.version)throw new ControlDenied('verification job');
-              const output=this.jobs.outputSnapshot(this.jobBinding(binding,roots),selection.job,selection.stream);
-              return fixEvidence(selection,output.bytes,{kind:'job',source:{...this.outputSources.get(selection.job)!.source,stream:selection.stream},originalComplete:output.complete,association:structuredClone(j.association),terminal:j.terminal,preparation:String(j.association.preparation)});
-            },async()=>{
-              return this.packages.candidateBytes(operation.run,binding.challengeId!,e.version,active);
-            },active);
-            this.record(binding.sessionID,'verification.registered',true,undefined,this.verificationResultSnapshot().find(r=>r.result===(result as {result:string}).result));
-          }
-          else if(name==='package.prepare') {
-            if(Object.keys(args).length)throw new ControlDenied('prepare arguments');
-            const e=this.verifierExecution(binding);
-            const p=await this.packages.prepare(operation.run,binding.challengeId!,e.version,roots.workDir,()=>{operation.controller.signal.throwIfAborted();this.live(binding);if(this.verifierExecution(binding).ref!==e.ref)throw new ControlDenied('verification execution');});
-            this.preparations.set(p.preparation,{...p,sessionID:binding.sessionID,execution:e.ref,version:e.version});
-            this.record(binding.sessionID,'package.prepared',true,undefined,{...p,execution:e.ref,version:e.version});
-            result={...p,execution:e.ref,version:e.version};
-          }
-          else if(name==='artifact.read') { this.checkVisibleRef(binding,operation.run,args.ref); result=await this.publications.read(operation.run,binding.challengeId!,args); }
-          else if (name === 'job.read') result = this.jobs.read(this.jobBinding(binding, roots), args);
-          else if (name === 'job.cancel') result = await this.jobs.cancel(this.jobBinding(binding, roots), args.job);
-          else if (name === 'workspace.list') {
-            if(args.path==='published') {
-              const records=this.visiblePublications(binding,operation.run);
-              for(const r of records) await this.publications.bytes(operation.run,binding.challengeId!,r.ref);
-              result={path:'published',entries:records.map(r=>({name:`${r.ref}.bin`,type:'file',size:r.size})).sort((a,b)=>a.name.localeCompare(b.name)),truncated:false};
-            } else if(typeof args.path==='string'&&args.path.startsWith('published/')) throw new ControlDenied('workspace path');
-            // The root listing checks that every root exists; a static-analyst does not create `published/`, so it gets the same fixed names.
-            else if(binding.role==='static-analyst'&&(args.path===undefined||args.path===null)) result={path:'',entries:workspaceRootNames(roots).sort().map(name=>({name,type:'dir'})),truncated:false};
-            else result=await listWorkspace(roots,args);
-          }
-          else if (name === 'workspace.read') {
-            if(typeof args.path==='string' && args.path.startsWith('published/')) {
-              const fixed=await this.publishedBytes(binding,operation.run,args.path);
-              result={path:args.path,size:fixed.bytes.length,sha256:fixed.record.sha256,...filePage(fixed.bytes,args.cursor,()=>{throw new ControlDenied('cursor');})};
-            } else result=await readWorkspace(roots,args);
-          }
-          else if (name === 'workspace.view') {
-            const segments = splitWorkspacePath(args.path);
-            const published = [];
-            if (segments[0] === 'published') {
-              const fixed = await this.publishedBytes(binding, operation.run, args.path as string);
-              published.push({ path: args.path as string, bytes: fixed.bytes });
-            }
-            const image = await viewWorkspace(roots, args, published);
-            operation.controller.signal.throwIfAborted(); this.live(binding);
-            if (this.stopReason) throw new ControlDenied('run stopped');
-            // <=4*ceil(1 MiB/3) base64 characters plus bounded metadata; never put image bytes in output.
-            result = {
-              output: JSON.stringify({ path: redactProgressText(segments.join('/'), this.options.redactions).slice(0, 500), mime: image.mime, sha256: image.sha256, size: image.size }),
-              attachments: [{ mime: image.mime, url: `data:${image.mime};base64,${image.bytes.toString('base64')}` }]
-            } satisfies WorkspaceViewResult;
-          }
-          else if (name === 'workspace.diff') {
-            const published = [];
-            for (const path of new Set([args.a, args.b])) {
-              const segments = splitWorkspacePath(path);
-              if (segments[0] !== 'published') continue;
-              const fixed = await this.publishedBytes(binding, operation.run, path as string);
-              published.push({ path: path as string, bytes: fixed.bytes });
-            }
-            result = await diffWorkspace(roots, args, published);
-          }
-          else if (name === 'workspace.search') {
-            const published=[];
-            if(args.path===undefined || args.path===null || typeof args.path==='string'&&args.path.startsWith('published')) {
-              for(const r of this.visiblePublications(binding,operation.run)) {
-                const fixed=await this.publications.bytes(operation.run,binding.challengeId!,r.ref);published.push({path:r.path,bytes:fixed.bytes});
-              }
-            }
-            result=await searchWorkspace(roots,args,published);
-          }
-          else if (name === 'callback.create') {
-            if ((args.responses !== undefined || args.tcp_framing !== undefined) && this.options.budget.allowCallbackRespond !== true) throw new ControlDenied('callback respond disabled');
-            if ((args.http_response !== undefined || args.http_routes !== undefined) && !(this.options.budget.allowCallbackHttpStatic === true && this.explicitDeploymentMode === 'local-docker' &&
-              this.deployment.callback?.policy === 'allowed' && this.deployment.callback.backend === 'local-listener')) throw new ControlDenied('callback http static disabled');
-            result = await this.callbacks.create({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID, callbacksDir: roots.callbacksDir ?? '' }, args, operation.controller.signal);
-          }
-          else if (name === 'callback.poll') {
-            result = await this.callbacks.poll({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID }, args, operation.controller.signal);
-          }
-          else if (name === 'callback.close') {
-            result = await this.callbacks.close({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID }, args);
-          }
-          else {
-            const written=await writeWorkspace(roots,args);result=written;
-            if(operation.execution) this.fileSources.set(`${binding.sessionID}/${written.path}`,{sha256:written.sha256,source:{...this.source(binding,'file',call,operation.execution),path:written.path,callID:call}});
-          }
-          // V14: an aborted batch still returns its per-item results, but the call as a whole did not complete.
-          if (!keep) this.settleResource(operation, name === 'http.batch' && operation.controller.signal.aborted
-            ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'completed');
-          return result;
-        } catch (error) {
-          const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused || error instanceof CallbackRefused ? error.code :
-            error instanceof ControlDenied && error.auditMessage === 'denied: artifact source' && this.criticArtifactRead(binding, name) ? 'artifact source' :
-            operation.controller.signal.aborted ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'failed';
-          this.settleResource(operation, reason);
-          // V5 §2.1.2: only a managed single-request `connection reset` refusal counts; aborts, timeouts and cancellations never do.
-          if (name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && error.code === 'connection reset') this.knowledge.noteWebConnectionReset(binding.challengeId!);
-          // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
-          const unreachable = reason === 'connection refused' ? this.reachability.fact(binding.challengeId!) : undefined;
-          // Callback quota refusals keep their counters (scope, kind, count, limit) in the audit detail.
-          // A managed connection reset that was not caused by a stop keeps its transport phase and counters there too.
-          const transport = name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && reason === 'connection reset' ? error.diagnostics : undefined;
-          const detail = error instanceof CallbackRefused && error.detail ? JSON.stringify(error.detail) : transport ? JSON.stringify(transport) : undefined;
-          throw error instanceof ControlDenied ? error : new ControlDenied(reason, detail, unreachable
-            ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.`
-            : transport ? transportHint(transport)
-            : reason === 'callback session active limit' ? callbackSessionActiveHint(this.callbacks.limits().active.session)
-            : error instanceof WorkspaceRefused && error.hint ? error.hint : undefined);
-        } finally { if (!keep) { operation.detachRpc?.(); terminalDone(); } }
-      })();
+      const work = runSolverTool(this.port, { binding, name, args, call, operation, duration, pinnedScope, terminalDone });
       operation.done = work; return work;
     } };
-  }
-
-  /** Sanitized read-only view of any publication of this run's challenges. Binary content yields a fixed summary only, never bytes or a hex prefix. */
-  private async readCriticArtifact(run: string, args: Record<string, unknown>) {
-    if (this.options.budget.allowCriticSettledOutputRead === true) {
-      // One refusal for every failure: the reply never tells an unknown ref from a foreign, unsettled or damaged one.
-      try { return await this.readCriticOutput(run, args); }
-      catch { throw new ControlDenied('artifact source', undefined, CRITIC_SETTLED_READ_GENERIC_HINT); }
-    }
-    if (Object.keys(args).some(k => k !== 'ref' && k !== 'cursor')) refuseArtifactSource();
-    const cursor = args.cursor === undefined ? '0' : args.cursor;
-    if (typeof cursor !== 'string' || !/^\d{1,15}$/.test(cursor)) return refuseArtifactSource();
-    const allowedChallenges = new Set((this.options.challenges ?? []).map(c => c.id));
-    const { bytes, record, challenge } = await this.publications.bytesForRun(run, args.ref, allowedChallenges).catch((error: unknown) => {
-      // V9-3: only an http/job resource of this run and its loaded challenges gets the specific hint; every other ref keeps the generic refusal.
-      const out = error instanceof WorkspaceRefused && error.code === 'artifact source' && typeof args.ref === 'string' ? this.outputSources.get(args.ref) : undefined;
-      if (out && (out.source.kind === 'http' || out.source.kind === 'job') && out.source.run === run && allowedChallenges.has(out.source.challenge))
-        throw new ControlDenied('artifact source', undefined, CRITIC_UNPUBLISHED_RESOURCE_HINT);
-      throw error;
-    });
-    return { ...record, challenge, ...this.criticPage(bytes, cursor) };
-  }
-  /** V14 (opt-in): a published ref as before, or the output of a cleanly settled http/job call named together with its challenge. Any error means refused. */
-  private async readCriticOutput(run: string, args: Record<string, unknown>) {
-    const { ref, cursor = '0', challenge, stream, ...unknown } = args;
-    if (Object.keys(unknown).length || typeof ref !== 'string' || typeof cursor !== 'string' || !/^\d{1,15}$/.test(cursor)) return refuseArtifactSource();
-    const allowedChallenges = new Set((this.options.challenges ?? []).map(c => c.id));
-    if (this.publicationSnapshot().some(p => p.ref === ref)) {
-      // A published ref is judged as a publication only: one that fails its integrity check never falls back to the live output.
-      const published = await this.publications.bytesForRun(run, ref, allowedChallenges);
-      if (stream !== undefined || (challenge !== undefined && challenge !== published.challenge)) refuseArtifactSource();
-      return { ...published.record, challenge: published.challenge, ...this.criticPage(published.bytes, cursor) };
-    }
-    const out = this.outputSources.get(ref);
-    if (typeof challenge !== 'string' || !allowedChallenges.has(challenge) || !out || out.source.run !== run || out.source.challenge !== challenge || !out.cleanlySettled) return refuseArtifactSource();
-    let bytes: Buffer, originalComplete: boolean;
-    if (out.source.kind === 'http') {
-      if (stream !== undefined || out.bytes === undefined) return refuseArtifactSource();
-      bytes = out.bytes; originalComplete = out.complete === true;
-    } else if (out.source.kind === 'job') {
-      if (stream !== 'stdout' && stream !== 'stderr') return refuseArtifactSource();
-      const output = this.jobs.settledOutputSnapshot(out.source.sessionID, challenge, ref, stream);
-      bytes = output.bytes; originalComplete = output.complete;
-    } else return refuseArtifactSource();
-    return { ref, challenge, published: false, sourceKind: out.source.kind, ...(stream !== undefined ? { stream } : {}), snapshotFixed: false, originalComplete, ...this.criticPage(bytes, cursor) };
-  }
-  private criticPage(bytes: Buffer, cursor: string) {
-    const text = criticArtifactText(bytes);
-    if (text === undefined) {
-      if (cursor !== '0') refuseArtifactSource();
-      return { encoding: 'summary', sanitized: true, binary: true, summary: CRITIC_BINARY_SUMMARY, offset: 0, nextCursor: null, done: true };
-    }
-    const cleaned = Buffer.from(sanitizeCriticArtifactText(text, this.options.experienceStore, this.options.redactions), 'utf8'), offset = Number(cursor);
-    const continuation = (at: number) => at < cleaned.length && (cleaned[at]! & 0xc0) === 0x80;
-    if (offset > cleaned.length || continuation(offset)) refuseArtifactSource();
-    let end = Math.min(offset + CRITIC_ARTIFACT_PAGE_BYTES, cleaned.length);
-    while (end > offset && continuation(end)) end--;
-    return { encoding: 'utf8', sanitized: true, binary: false, data: cleaned.subarray(offset, end).toString('utf8'), cleanedBytes: cleaned.length,
-      offset, nextCursor: end < cleaned.length ? String(end) : null, done: end === cleaned.length };
   }
 
   private initializeRoots(binding: Binding): Promise<void> {
