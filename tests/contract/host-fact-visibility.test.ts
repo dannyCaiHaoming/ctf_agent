@@ -111,7 +111,7 @@ describe('V14.1 intake.parallel_static_analysis', () => {
     const off = await f.project('root');
     expect(Object.keys(off.body.intake)).toEqual(['deployment', 'callback', 'challenges']);
     expect(off.text).not.toContain('parallel_static_analysis');
-    const intakeHash = (g: ReturnType<typeof switchFixture>, version: string) => (g.c as any).coordinatorBases.get('root').get(version).intakeHash as string;
+    const intakeHash = (g: ReturnType<typeof switchFixture>, version: string) => (g.c as any).context.state.coordinatorBases.get('root').get(version).intakeHash as string;
     const hash = intakeHash(f, off.res.version);
     expect(hash).toMatch(/^[0-9a-f]{64}$/);
     f.options.budget.allowParallelStaticAnalysis = false;
@@ -164,7 +164,7 @@ describe('V14.1 state.async_jobs', () => {
     const off = await f.project('s');
     expect(off.body.mode).toBe('full');
     expect(off.body.state).not.toHaveProperty('async_jobs');
-    const hashes = (version: string) => (f.c as any).contextBases.get('s').get(version).state as Record<string, string>;
+    const hashes = (version: string) => (f.c as any).context.state.contextBases.get('s').get(version).state as Record<string, string>;
     f.options.budget.allowAsyncJobs = false;
     expect((await f.project('s', 'tool.execute.after', off.res.version)).res).toEqual({ version: off.res.version, unchanged: true });
     f.options.budget.allowAsyncJobs = true;

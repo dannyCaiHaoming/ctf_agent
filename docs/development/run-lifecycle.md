@@ -25,6 +25,8 @@ apps/
     run-prep.ts            run 前題目與材料固定、可達性檢查
     control-service.ts     宿主控制平面（身份、預算、工具准入、審計）
     control/               control-service 的下層：角色與拒絕契約、共用型別、純計算、投影、稽核唯讀查詢、用量帳、知識候選、Skill 送達；不得反向匯入
+      host.ts              子模組向 control-service 取用成員的介面（只含型別）
+      context/             各角色的 context 組裝與投影專屬狀態；入口是 projector.ts
     control-rpc.ts         插件 ↔ 宿主的 loopback RPC
     workspace-tools.ts     受管 workspace 沙盒工具
     http-tools.ts / http-ledger.ts / target-reachability.ts

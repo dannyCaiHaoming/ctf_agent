@@ -198,7 +198,7 @@ describe('Recon investigation context (design §4)', () => {
     store.note({run: 'A', challenge: 'X', session: 'recon', call: 'n2'}, {kind: 'decision', assessment: 'trying charlie cookie'}, () => true);
     next = await prepare(service, 'recon', {messageID: 'u1', placement: 'tool.execute.after', callID: 'c2', visibleVersion: next.version});
     expect(body(next.text).experience.lessons.map((l: any) => l.id)).toEqual(['L1', 'L2']);
-    const detail = (service as any).contextPrepared.get('recon');
+    const detail = (service as any).context.state.contextPrepared.get('recon');
     const last = [...detail.values()].at(-1);
     expect(last.experience_refs).toEqual(['lesson:L1@1', 'lesson:L2@1']);
     expect(last.retrieval).toMatchObject({query: expect.any(String), signals: expect.any(Array)});

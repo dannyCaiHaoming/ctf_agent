@@ -69,7 +69,7 @@ describe('V8-2 critic_history projection', () => {
     expect(before.body.mode).toBe('full');
     expect(before.body).not.toHaveProperty('critic_history');
     // Without history the version covers the workbook and (V18) the host_facts block only: no history hash is part of it.
-    const bases = (f.service as any).coordinatorBases.get('critic').get(before.res.version);
+    const bases = (f.service as any).context.state.coordinatorBases.get('critic').get(before.res.version);
     expect(Object.keys(bases).sort()).toEqual(['base', 'hostFactsHash']);
     expect(before.res.version).toBe(digest({ workbook: bases.base.hash, host_facts: bases.hostFactsHash }));
     expect(bases).not.toHaveProperty('criticHistoryHash');
@@ -120,7 +120,7 @@ describe('V8-2 critic_history projection', () => {
     await expect(f.prepare('critic', first.res.version)).resolves.toMatchObject({ res: { version: first.res.version, unchanged: true } });
 
     // A Critic note also moves the workbook's own review provenance; pin that provenance to isolate a history-only change.
-    const workbookHash = () => [...(f.service as any).coordinatorBases.get('critic').values()].at(-1).base.hash;
+    const workbookHash = () => [...(f.service as any).context.state.coordinatorBases.get('critic').values()].at(-1).base.hash;
     const hash = workbookHash();
     const provenance = vi.spyOn(f.service as any, 'auditProvenance').mockReturnValue((f.service as any).auditProvenance('A', 'X', f.store!.allRecords('A', 'X')));
     await f.criticNote({ challenge: 'X', summary: 'second' });
@@ -165,7 +165,7 @@ describe('V8-2 critic_history projection', () => {
     expect(presented(f.service).at(-1)).toMatchObject({ mode: 'full', critic_history_count: 1 });
     await f.fact('X', 'workbook only');
     const version = (await f.prepare('critic', base.res.version)).res.version;
-    const prepared = [...(f.service as any).contextPrepared.get('critic').values()].at(-1) as any;
+    const prepared = [...(f.service as any).context.state.contextPrepared.get('critic').values()].at(-1) as any;
     expect(prepared).toMatchObject({ version, mode: 'delta' });
     expect(prepared).not.toHaveProperty('critic_history_count');
     expect(JSON.stringify(presented(f.service))).not.toContain('AUDIT-MARKER-SUMMARY');

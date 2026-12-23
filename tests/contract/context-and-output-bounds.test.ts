@@ -68,7 +68,7 @@ describe('V18 host_facts in the Coordinator and Recovery Critic context', () => 
       expect(body.workbook.challenges[0].channels).toEqual(body.host_facts.challenges[0].channels);
     }
     // context.presented is written on delivery; the prepared detail already carries the bounded count and size.
-    const prepared = [...(f.service as any).contextPrepared.get('critic').values()].at(-1);
+    const prepared = [...(f.service as any).context.state.contextPrepared.get('critic').values()].at(-1);
     expect(prepared.host_facts).toEqual({ challenges: 2, bytes: expect.any(Number) });
   });
 
