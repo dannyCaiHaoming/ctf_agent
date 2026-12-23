@@ -353,5 +353,9 @@ export interface StopReadiness {
  * admit a request now) and `unknownPending` (an earlier external result is still unknown). A failed lookup is `unavailable`, never an error.
  */
 export type CandidateReadiness = { version: string; status: 'available'; verified: boolean; submissionEligible: boolean; unknownPending: boolean } | { version: string; status: 'unavailable' };
-/** 宿主擷取到的一份輸出；欄位語意見 facade 的 `outputSources`。 */
+/** workspace.write 寫入當下的內容 hash 與來源。 */
+export interface FileSource { sha256: string; source: ArtifactSource }
+/** Verifier job 的固定輸入關聯與終局，供 verification.report 引用。 */
+export interface VerificationJob { sessionID: string; execution: string; version: string; association: Record<string, unknown>; terminal: { state: string; exitCode: number | null } }
+/** 宿主擷取到的一份輸出；欄位語意見 `ResourceLedger` 的 `outputSources`。 */
 export interface OutputSource { source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; cleanlySettled: boolean; seq: number; terminalResult?: string }

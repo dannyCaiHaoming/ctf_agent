@@ -1,5 +1,5 @@
 /**
- * 被搬出 ControlService 的程式向 facade 取用的能力。只放型別：狀態所有權與狀態轉移仍在 facade，
+ * 被搬出 ControlService 的程式向 facade 取用的能力。只放型別：狀態由 facade 與其狀態機持有，
  * 子模組經由這些介面讀取，不反向匯入 control-service。
  * 消費檔只依賴自己用到的介面；`ControlHost` 是它們的組合，只給 facade 的 `host()` 橋接。
  */
@@ -19,7 +19,7 @@ import type { ContextSettings, DeploymentSettings } from '../../../cli/src/compo
 import type { AuditView } from './audit-view.js';
 import type { KnowledgeCandidates } from './knowledge-candidates.js';
 import type { SkillDelivery } from './skill-delivery.js';
-import type { AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ContextSnapshot, ControlOptions, DeclarationRecord, Execution, OutputSource, Preparation, ReconTurns, Resource, Role, SessionUsage } from './types.js';
+import type { AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ContextSnapshot, ControlOptions, DeclarationRecord, Execution, FileSource, OutputSource, Preparation, ReconTurns, Resource, Role, SessionUsage, VerificationJob } from './types.js';
 
 // ---- 共用能力 ----
 
@@ -98,7 +98,7 @@ export interface StaticAnalystContextHost extends ContextHost, CompletionView, K
 }
 export interface VerifierContextHost extends ContextHost, AuditSink, RootsAccess, PackageAccess {
   readonly executions: ReadonlyMap<string, Execution>;
-  readonly preparations: Map<string, Preparation>;
+  recordPreparation(handle: string, preparation: Preparation): void;
   initializeRoots(binding: Binding): Promise<void>;
   verifierExecution(binding: Binding): Execution & { version: string };
 }
@@ -117,14 +117,12 @@ export interface CriticReadHost extends RunConfig, PublicationStore {
   readonly outputSources: ReadonlyMap<string, OutputSource>;
   readonly jobs: JobManager;
 }
-/** 受管工具執行段：檢查、I/O 輔助與狀態登記（實作與狀態轉移在 facade）。 */
+/** 受管工具執行段：檢查、I/O 輔助與狀態登記（檢查與 I/O 輔助在 facade，資源狀態在 ResourceLedger）。 */
 export interface ToolExecutionHost extends AuditSink, RunView, BindingGuard, CriticReadHost, KnowledgeAccess, PackageAccess, RootsAccess {
   readonly seq: number;
-  readonly preparations: Map<string, Preparation>;
-  readonly outputSources: Map<string, OutputSource>;
-  readonly fileSources: Map<string, { sha256: string; source: ArtifactSource }>;
-  readonly verificationJobs: Map<string, { sessionID: string; execution: string; version: string; association: Record<string, unknown>; terminal: { state: string; exitCode: number | null } }>;
-  readonly explicitPublishedRefs: Set<string>;
+  readonly preparations: ReadonlyMap<string, Preparation>;
+  readonly fileSources: ReadonlyMap<string, FileSource>;
+  readonly verificationJobs: ReadonlyMap<string, VerificationJob>;
   readonly callbacks: CallbackManager;
   readonly verificationResults: VerificationResults;
   readonly reachability: TargetReachability;
@@ -147,6 +145,14 @@ export interface ToolExecutionHost extends AuditSink, RunView, BindingGuard, Cri
   settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>, jobTerminalConfirmed?: boolean): void;
   pauseProcess(binding: Binding, callID?: string): void;
   notePublished(execution: string, ref: string): void;
+  setJob(operation: Resource, job: string): void;
+  setOutcome(operation: Resource, outcome: Record<string, unknown>): void;
+  addOutputKey(operation: Resource, key: string): void;
+  recordOutput(ref: string, output: OutputSource): void;
+  recordFileSource(key: string, file: FileSource): void;
+  recordVerificationJob(job: string, verification: VerificationJob): void;
+  recordPreparation(handle: string, preparation: Preparation): void;
+  markExplicitPublished(ref: string): void;
   resetSolverStreak(sessionID: string, artifactSha256?: string): void;
 }
 export interface ProgressHost extends AuditSink, RunView, SettingsView, KnowledgeAccess, CompletionView, ChannelView, TimeReserveView {
@@ -201,7 +207,5 @@ export interface CompletionHost extends AuditSink, RunView, BindingGuard, Comple
 
 // ---- host() 橋接 ----
 
-/** facade 的 `host()` 提供的全部能力；只有 facade 匯入。同名成員在不同介面有唯讀／可寫之分時，這裡取可寫的一邊。 */
-export interface ControlHost extends InvestigationContextHost, ContextDeliveryHost, ToolExecutionHost, ProgressHost, AssignmentHost, ExperienceHost, CompletionHost {
-  readonly outputSources: Map<string, OutputSource>;
-}
+/** facade 的 `host()` 提供的全部能力；只有 facade 匯入。 */
+export interface ControlHost extends InvestigationContextHost, ContextDeliveryHost, ToolExecutionHost, ProgressHost, AssignmentHost, ExperienceHost, CompletionHost {}

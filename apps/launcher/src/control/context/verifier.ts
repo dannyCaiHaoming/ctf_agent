@@ -26,7 +26,7 @@ async function verifierPreparation(control:VerifierContextHost,projection:Contex
     await control.initializeRoots(binding);active();
     const p=await control.packages.prepare(control.options.runId??'run',binding.challengeId!,e.version,roots.workDir,active);
     active();
-    control.preparations.set(p.preparation,{...p,sessionID:binding.sessionID,execution:e.ref,version:e.version});
+    control.recordPreparation(p.preparation,{...p,sessionID:binding.sessionID,execution:e.ref,version:e.version});
     control.record(binding.sessionID,'package.prepared',true,undefined,{...p,execution:e.ref,version:e.version,auto:true});
     return p;
   })();

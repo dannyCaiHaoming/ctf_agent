@@ -1,6 +1,6 @@
 /**
  * Solver 工具的執行段：facade 的 prepareSolver 在序列區內完成准入與登記後，真正的 I/O 在佇列外由這裡跑。
- * 放在這裡是因為它只做派發與收尾；額度、登記與狀態轉移仍在 facade，經 ToolExecutionHost 呼叫。
+ * 放在這裡是因為它只做派發與收尾；准入與流程仍在 facade，資源登記與結算在 ResourceLedger，一律經 ToolExecutionHost 呼叫。
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -61,8 +61,8 @@ export async function runSolverTool(control: ToolExecutionHost & QueueAccess, so
       if(!captured) throw new ControlDenied('http capture');
       // V5 §2.1.2: closed reasons of the final response headers only (redirect hops are not observed).
       control.knowledge.observeWebHttpHeaders(challengeId,(response as {headers?:unknown}).headers);
-      operation.outcome={status:captured.http.status,bodySha256:createHash('sha256').update(captured.bytes).digest('hex'),bodyBytes:captured.bytes.length,complete:captured.complete};
-      if(operation.execution) {control.outputSources.set(resource,{source:{...control.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:control.seq});operation.outputKeys=[resource];}
+      control.setOutcome(operation,{status:captured.http.status,bodySha256:createHash('sha256').update(captured.bytes).digest('hex'),bodyBytes:captured.bytes.length,complete:captured.complete});
+      if(operation.execution) {control.recordOutput(resource,{source:{...control.source(binding,'http',resource,operation.execution),callID:call,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:control.seq});control.addOutputKey(operation,resource);}
       result=operation.execution?{...response,resource}:response;
     } else if (name === 'http.batch') {
       const items = args.requests as Array<Record<string, unknown>>;
@@ -81,8 +81,8 @@ export async function runSolverTool(control: ToolExecutionHost & QueueAccess, so
           if (!captured) throw new ControlDenied('http capture');
           control.knowledge.observeWebHttpHeaders(challengeId, (response as { headers?: unknown }).headers);
           if (operation.execution) {
-            control.outputSources.set(itemResource, {source:{...control.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:control.seq});
-            (operation.outputKeys ??= []).push(itemResource);
+            control.recordOutput(itemResource, {source:{...control.source(binding,'http',itemResource,operation.execution),callID:`${call}:${index + 1}`,http:captured.http},bytes:captured.bytes,complete:captured.complete,settled:true,cleanlySettled:false,seq:control.seq});
+            control.addOutputKey(operation, itemResource);
           }
           return { ok: true, ...response, ...(operation.execution ? { resource: itemResource } : {}) };
         } catch (error) {
@@ -94,7 +94,7 @@ export async function runSolverTool(control: ToolExecutionHost & QueueAccess, so
       }));
       // 每個 item 與整批 operation.timer 共用同一截止時刻、由兩個計時器各自觸發；item 先到時整批尚未中止，不能結算為 completed。
       if (!operation.controller.signal.aborted && Date.now() >= operation.deadline && results.some(r => !r.ok && r.error === 'timeout')) operation.controller.abort('deadline');
-      operation.outcome = { status: 'batch', results: results.map(r => r.ok ? r.status : r.error) };
+      control.setOutcome(operation, { status: 'batch', results: results.map(r => r.ok ? r.status : r.error) });
       result = { durationMs: Date.now() - startedAt, results };
     } else if (name === 'job.run') {
       const jobBinding = control.jobBinding(binding, roots);
@@ -112,12 +112,12 @@ export async function runSolverTool(control: ToolExecutionHost & QueueAccess, so
         association={version:e.version,preparation:args.preparation,execution:e.ref,argv:args.argv,files:preparation.files,metadata:preparation.metadata,before:'matched',after:'pending',continuousIntegrity:'unknown',undeclaredDependencies:'unknown'};
         control.record(binding.sessionID,'verification.job.input',true,undefined,structuredClone(association));
       }
-      result = await control.jobs.run(jobBinding, args, { signal: operation.controller.signal, deadline: operation.deadline, onRegistered: job => { operation.job = job; if(operation.execution) control.outputSources.set(job,{source:{...control.source(binding,'job',job,operation.execution),callID:call},settled:false,cleanlySettled:false,seq:control.seq}); } });
+      result = await control.jobs.run(jobBinding, args, { signal: operation.controller.signal, deadline: operation.deadline, onRegistered: job => { control.setJob(operation, job); if(operation.execution) control.recordOutput(job,{source:{...control.source(binding,'job',job,operation.execution),callID:call},settled:false,cleanlySettled:false,seq:control.seq}); } });
       const done = control.jobs.waitSettled(jobBinding, operation.job!).then(async terminal=>{
         // Keep the existing verification record/evidence shape; excerpts are reply-only diagnostics.
         const {excerpts,...snapshot}=terminal;
         if(association&&preparation){try{await control.packages.checkPrepared(roots.workDir,preparation);association.after='matched';}catch{association.after='changed_or_unreadable';}
-          control.verificationJobs.set(operation.job!,{sessionID:binding.sessionID,execution:operation.execution!,version:String(association.version),association:structuredClone(association),terminal:{state:snapshot.state,exitCode:snapshot.exitCode}});
+          control.recordVerificationJob(operation.job!,{sessionID:binding.sessionID,execution:operation.execution!,version:String(association.version),association:structuredClone(association),terminal:{state:snapshot.state,exitCode:snapshot.exitCode}});
           control.record(binding.sessionID,'verification.job.terminal',true,undefined,{...association,job:operation.job,terminal:snapshot});
           return {...snapshot,excerpts,inputAssociation:association};}
         return {...snapshot,excerpts};
@@ -162,7 +162,7 @@ export async function runSolverTool(control: ToolExecutionHost & QueueAccess, so
       const publication=await control.publications.publish(roots.publishedDir,source,bytes,complete,args,()=>{ operation.controller.signal.throwIfAborted(); control.live(binding); });
       result=publication;
       control.record(binding.sessionID,'artifact.published',true,undefined,control.publicationSnapshot().find(p=>p.ref===publication.ref));
-      control.explicitPublishedRefs.add(publication.ref);
+      control.markExplicitPublished(publication.ref);
       control.notePublished(operation.execution,publication.ref);
       control.resetSolverStreak(binding.sessionID,publication.sha256);
     } else if(name==='package.publish') {
@@ -196,7 +196,7 @@ export async function runSolverTool(control: ToolExecutionHost & QueueAccess, so
       if(Object.keys(args).length)throw new ControlDenied('prepare arguments');
       const e=control.verifierExecution(binding);
       const p=await control.packages.prepare(operation.run,binding.challengeId!,e.version,roots.workDir,()=>{operation.controller.signal.throwIfAborted();control.live(binding);if(control.verifierExecution(binding).ref!==e.ref)throw new ControlDenied('verification execution');});
-      control.preparations.set(p.preparation,{...p,sessionID:binding.sessionID,execution:e.ref,version:e.version});
+      control.recordPreparation(p.preparation,{...p,sessionID:binding.sessionID,execution:e.ref,version:e.version});
       control.record(binding.sessionID,'package.prepared',true,undefined,{...p,execution:e.ref,version:e.version});
       result={...p,execution:e.ref,version:e.version};
     }
@@ -268,7 +268,7 @@ export async function runSolverTool(control: ToolExecutionHost & QueueAccess, so
     }
     else {
       const written=await writeWorkspace(roots,args);result=written;
-      if(operation.execution) control.fileSources.set(`${binding.sessionID}/${written.path}`,{sha256:written.sha256,source:{...control.source(binding,'file',call,operation.execution),path:written.path,callID:call}});
+      if(operation.execution) control.recordFileSource(`${binding.sessionID}/${written.path}`,{sha256:written.sha256,source:{...control.source(binding,'file',call,operation.execution),path:written.path,callID:call}});
     }
     // V14: an aborted batch still returns its per-item results, but the call as a whole did not complete.
     if (!keep) control.settleResource(operation, name === 'http.batch' && operation.controller.signal.aborted

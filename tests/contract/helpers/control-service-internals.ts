@@ -3,6 +3,7 @@ import { ControlService } from '../../../apps/launcher/src/control-service.js';
 import { AuditLog } from '../../../apps/launcher/src/control/audit-log.js';
 import { ControlSettings } from '../../../apps/launcher/src/control/control-settings.js';
 import { DispatchState } from '../../../apps/launcher/src/control/dispatch-state.js';
+import { ResourceLedger } from '../../../apps/launcher/src/control/resource-ledger.js';
 import { SolverLifecycle } from '../../../apps/launcher/src/control/solver-lifecycle.js';
 import { UsageLedger } from '../../../apps/launcher/src/control/usage-ledger.js';
 
@@ -16,10 +17,10 @@ import { UsageLedger } from '../../../apps/launcher/src/control/usage-ledger.js'
 export interface ControlServiceInternals {
   activeRoleCount: DispatchState['activeRoleCount'];
   admissionCaps: UsageLedger['admissionCaps'];
-  admittedJobs: ControlService['admittedJobs'];
+  admittedJobs: ResourceLedger['admittedJobs'];
   auditProvenance: ControlService['auditProvenance'];
   callbacks: ControlService['callbacks'];
-  challengeRefKinds: ControlService['challengeRefKinds'];
+  challengeRefKinds: ResourceLedger['challengeRefKinds'];
   challengeTimeReserve: ControlService['challengeTimeReserve'];
   checkVerification: ControlService['checkVerification'];
   cleaningSessions: DispatchState['cleaningSessions'];
@@ -34,12 +35,12 @@ export interface ControlServiceInternals {
   disabledRoles: ControlSettings['disabledRoles'];
   dispatched: DispatchState['dispatched'];
   executionContextPressure: SolverLifecycle['executionContextPressure'];
-  executionJobs: ControlService['executionJobs'];
-  executionTelemetry: ControlService['executionTelemetry'];
+  executionJobs: ResourceLedger['executionJobs'];
+  executionTelemetry: ResourceLedger['executionTelemetry'];
   executions: DispatchState['executions'];
   getDeclaration: DispatchState['getDeclaration'];
   hostFacts: ControlService['hostFacts'];
-  http: ControlService['http'];
+  http: ResourceLedger['http'];
   httpAdapter: ControlService['httpAdapter'];
   httpBodyPacingEnabled: ControlSettings['httpBodyPacingEnabled'];
   isValidEvidenceRef: ControlService['isValidEvidenceRef'];
@@ -50,7 +51,7 @@ export interface ControlServiceInternals {
   latestRedirectSeq: ControlService['latestRedirectSeq'];
   modelContextLimits: SolverLifecycle['modelContextLimits'];
   options: ControlService['options'];
-  outputSources: ControlService['outputSources'];
+  outputSources: ResourceLedger['outputSources'];
   packages: ControlService['packages'];
   pending: DispatchState['pending'];
   port: ControlService['port'];
@@ -63,12 +64,12 @@ export interface ControlServiceInternals {
   recordUpdates: SolverLifecycle['recordUpdates'];
   registerOutcomeOrder: SolverLifecycle['registerOutcomeOrder'];
   resetSolverStreak: SolverLifecycle['resetSolverStreak'];
-  resourceTerminalDone: ControlService['resourceTerminalDone'];
-  resources: ControlService['resources'];
+  resourceTerminalDone: ResourceLedger['resourceTerminalDone'];
+  resources: ResourceLedger['resources'];
   roots: ControlService['roots'];
   salvageReady: DispatchState['salvageReady'];
   seq: AuditLog['seq'];
-  settleResource: ControlService['settleResource'];
+  settleResource: ResourceLedger['settleResource'];
   settledExperiments: SolverLifecycle['settledExperiments'];
   skillRefsHintState: ControlService['skillRefsHintState'];
   skills: ControlService['skills'];
@@ -89,6 +90,8 @@ type Spy<K extends InternalMethod> = MockInstance<Extract<ControlServiceInternal
 const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; type: { prototype: object } }>> = {
   activeRoleCount: { field: 'dispatch', type: DispatchState },
   admissionCaps: { field: 'usage', type: UsageLedger },
+  admittedJobs: { field: 'ledger', type: ResourceLedger },
+  challengeRefKinds: { field: 'ledger', type: ResourceLedger },
   cleaningSessions: { field: 'dispatch', type: DispatchState },
   contextPressureConfigured: { field: 'settings', type: ControlSettings },
   declarationRecords: { field: 'dispatch', type: DispatchState },
@@ -96,17 +99,24 @@ const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; typ
   disabledRoles: { field: 'settings', type: ControlSettings },
   dispatched: { field: 'dispatch', type: DispatchState },
   executionContextPressure: { field: 'solver', type: SolverLifecycle },
+  executionJobs: { field: 'ledger', type: ResourceLedger },
+  executionTelemetry: { field: 'ledger', type: ResourceLedger },
   executions: { field: 'dispatch', type: DispatchState },
   getDeclaration: { field: 'dispatch', type: DispatchState },
+  http: { field: 'ledger', type: ResourceLedger },
   httpBodyPacingEnabled: { field: 'settings', type: ControlSettings },
   modelContextLimits: { field: 'solver', type: SolverLifecycle },
+  outputSources: { field: 'ledger', type: ResourceLedger },
   pending: { field: 'dispatch', type: DispatchState },
   reasoningSteps: { field: 'solver', type: SolverLifecycle },
   recordUpdates: { field: 'solver', type: SolverLifecycle },
   registerOutcomeOrder: { field: 'solver', type: SolverLifecycle },
   resetSolverStreak: { field: 'solver', type: SolverLifecycle },
+  resourceTerminalDone: { field: 'ledger', type: ResourceLedger },
+  resources: { field: 'ledger', type: ResourceLedger },
   salvageReady: { field: 'dispatch', type: DispatchState },
   seq: { field: 'auditLog', type: AuditLog },
+  settleResource: { field: 'ledger', type: ResourceLedger },
   settledExperiments: { field: 'solver', type: SolverLifecycle },
   solverCheckpoints: { field: 'solver', type: SolverLifecycle },
   solverClosures: { field: 'solver', type: SolverLifecycle },
