@@ -19,7 +19,7 @@ import type { ContextSettings, DeploymentSettings } from '../../../cli/src/compo
 import type { AuditView } from './audit-view.js';
 import type { KnowledgeCandidates } from './knowledge-candidates.js';
 import type { SkillDelivery } from './skill-delivery.js';
-import type { AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ContextSnapshot, ControlOptions, DeclarationRecord, Execution, FileSource, OutputSource, Preparation, ReconTurns, Resource, Role, SessionUsage, VerificationJob } from './types.js';
+import type { AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ContextSnapshot, ControlOptions, DeclarationRecord, Execution, FileSource, OutputSource, Preparation, Resource, Role, SessionUsage, VerificationJob } from './types.js';
 
 // ---- 共用能力 ----
 
@@ -71,7 +71,6 @@ export interface IntakeHost extends CompletionView {
 }
 /** 單題角色的 state 區塊。 */
 export interface InvestigationStateHost extends ContextHost, PublicationView, ChannelView {
-  readonly reconTurns: ReadonlyMap<string, ReconTurns>;
   readonly processFailures: ReadonlyMap<string, { at: number; callID?: string }>;
   readonly admittedJobs: number;
   readonly audit: readonly AuditRecord[];

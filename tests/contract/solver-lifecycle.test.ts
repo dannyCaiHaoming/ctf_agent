@@ -196,19 +196,7 @@ describe('SolverLifecycle：推理步驟與檢查點', () => {
   });
 });
 
-describe('SolverLifecycle：recon 額度、context pressure 與回合', () => {
-  it('recon 額度以題目為鍵，換會話不重置', () => {
-    const f = setup({ reconMaxModelCalls: 3, reconClosureReserve: 1 });
-    const first = f.child('r1', 'recon').binding, second = f.child('r2', 'recon').binding;
-    const quota = f.solver.reconQuota(first)!;
-    f.solver.countReconTurn(quota);
-    expect(f.solver.reconQuota(second)).toBe(quota);
-    f.solver.countReconTurn(quota);
-    expect(quota.state).toBe('closure');
-    f.solver.countReconTurn(quota);
-    expect(f.solver.reconTurnView.get('X')).toEqual({ admittedTurns: 3, state: 'exhausted' });
-  });
-
+describe('SolverLifecycle：context pressure 與回合', () => {
   it('context pressure 每個 execution 只判定一次；running 與停止後不寫，也不快取', () => {
     const f = setup({ contextPressureWarnRatio: 0.5 });
     f.solver.setModelContextLimits(new Map([['p/m', 100]]));

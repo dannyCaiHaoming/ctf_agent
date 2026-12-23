@@ -110,7 +110,6 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
     const disabledRoles = extractDisabledRoles(baseConfig.agents);
     const modelContextLimits = extractModelContextLimits(config);
     const control = started = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, effectiveAllowedModels, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
-      reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
       httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowHttpBodyPacing: profile.budget.allowHttpBodyPacing, allowCallbackRespond: profile.budget.allowCallbackRespond,
       allowCallbackHttpStatic: profile.budget.allowCallbackHttpStatic, callbackMaxActivePerSession: profile.budget.callbackMaxActivePerSession,
       targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs,

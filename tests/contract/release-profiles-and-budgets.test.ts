@@ -492,6 +492,7 @@ describe('V14 budget fields: schema, loader and ControlService agree', () => {
   it('an unknown neighbour of the new fields is still refused', async () => {
     expect(schema().additionalProperties).toBe(false);
     await expect(load({ allowAsyncJob: true })).rejects.toThrow();
+    await expect(load({ reconMaxModelCalls: 5, reconClosureReserve: 2 })).rejects.toThrow('unknown budget field reconMaxModelCalls');
   });
 });
 

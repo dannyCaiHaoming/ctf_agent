@@ -53,7 +53,6 @@ export function createControlHost({ modules, facade }: { modules: HostModules; f
     get seq() { return auditLog.seq; },
     audit: auditLog.entries,
     executions: dispatch.executionView,
-    get reconTurns() { return solver.reconTurnView; },
     get processFailures() { return recorder.processFailureView; },
     get preparations() { return ledger.preparationView; },
     get outputSources() { return ledger.outputSourceView; },

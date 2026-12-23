@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { cp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
@@ -47,8 +47,7 @@ function makeClient() {
     promptAsync: async () => ({}),
     get: async ({ sessionID }: { sessionID: string }) => {
       if (sessionID === 'child' && ++childGets > 1 && mode === 'export') throw error('child export failed');
-      const childRole = mode === 'recon-cap' ? 'recon' : 'domain-solver';
-      return { data: { id: sessionID, parentID: sessionID === 'root' ? undefined : 'root', agent: childRole, title: sessionID } };
+      return { data: { id: sessionID, parentID: sessionID === 'root' ? undefined : 'root', agent: 'domain-solver', title: sessionID } };
     },
     children: async ({ sessionID }: { sessionID: string }) => {
       if (mode === 'children') throw error('children failed');
@@ -81,9 +80,9 @@ async function launchSetup() {
   client = makeClient(); close = vi.fn(async () => { if (mode === 'close') throw error('close failed'); });
   fake.start.mockImplementation(async (options: { config: typeof config }) => { config = options.config; return { client, close, version: 'fake-sdk-1' }; });
 }
-async function run(failInStart = false, deadlineMs?: number, product?: string) {
-  const childRole = mode === 'recon-cap' ? 'recon' : 'domain-solver';
-  return launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs, ...(product ? { product } : {}), onStarted: async ({ rootId }) => {
+async function run(failInStart = false, deadlineMs?: number) {
+  const childRole = 'domain-solver';
+  return launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs, onStarted: async ({ rootId }) => {
     const opts = hostPluginOptions(config);
     const h = createPluginHarness({ ...opts, tools: [] });
     await h.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
@@ -92,17 +91,7 @@ async function run(failInStart = false, deadlineMs?: number, product?: string) {
     await h.toolBefore({ sessionID: rootId, tool: 'task', callID: 'dispatch', input: { subagent_type: childRole } });
     if (mode !== 'pending') {
       await h.prompt({ sessionID: 'child', agent: childRole, messageID: 'user-child' });
-      if (mode === 'recon-cap') {
-        const turn = () => h.context({ sessionID: 'child', agent: 'recon', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
-        await turn(); await turn();
-        await expect(h.toolBefore({ sessionID: 'child', tool: 'ctf_job_run', callID: 'pre-cap', input: { argv: ['true'] } })).resolves.toEqual({ argv: ['true'] });
-        await turn();
-        await expect(h.toolBefore({ sessionID: 'child', tool: 'ctf_job_run', callID: 'closure', input: { argv: ['true'] } })).rejects.toThrow('recon closure: exploration disabled');
-        await turn(); await turn();
-        await expect(turn()).rejects.toThrow(/recon closure.*exhausted/);
-      }
-      const after = await h.toolAfter({ sessionID: rootId, tool: 'task', callID: 'dispatch', output: 'native terminal', metadata: { parentSessionId: rootId, sessionId: 'child' } });
-      if (mode === 'recon-cap') expect(after.output).toContain('recon closure: model-call budget exhausted');
+      await h.toolAfter({ sessionID: rootId, tool: 'task', callID: 'dispatch', output: 'native terminal', metadata: { parentSessionId: rootId, sessionId: 'child' } });
     }
     if (failInStart) throw error('original run failed');
   } });
@@ -125,25 +114,6 @@ async function checkEvidence() {
 
 describe('launch failure evidence with SDK stand-in only', () => {
   beforeEach(launchSetup);
-  it('wires optional profile recon budgets through launch into real host admission and plugin denial messages', async () => {
-    mode = 'recon-cap';
-    const path = join(dir, 'profile.json'), profile = JSON.parse(await readFile(path, 'utf8'));
-    profile.budget.reconMaxModelCalls = 5; profile.budget.reconClosureReserve = 2;
-    await writeFile(path, JSON.stringify(profile));
-    // Historical recon-cap wiring test: use a temporary product copy with recon enabled so production product/ keeps recon disabled.
-    const reconProduct = join(dir, 'product-recon-enabled');
-    await cp(join(process.cwd(), 'product'), reconProduct, { recursive: true });
-    const cfgPath = join(reconProduct, 'opencode', 'opencode.json');
-    const cfg = JSON.parse(await readFile(cfgPath, 'utf8'));
-    delete cfg.agents.recon.disabled;
-    await writeFile(cfgPath, JSON.stringify(cfg, null, 2));
-    expect(await run(false, undefined, reconProduct)).toMatchObject({ code: 0, status: 'completed' });
-    const executions = await json('evidence/task-executions.json');
-    expect(executions[0]).toMatchObject({ role: 'recon', state: 'cancelled', recon: { admittedTurns: 5, state: 'exhausted' }, resultFacts: { completeness: 'unknown' } });
-    const audit = await json('evidence/control-audit.json');
-    expect(audit.filter((r: { op: string }) => r.op === 'recon.admitted')).toHaveLength(5);
-    expect(audit.some((r: { op: string }) => r.op === 'tool.registered')).toBe(false);
-  });
   it('wires optional profile HTTP limits through launch into the written ledger', async () => {
     const path = join(dir, 'profile.json'), profile = JSON.parse(await readFile(path, 'utf8'));
     profile.budget.httpRatePerSecond = 0.5; profile.budget.httpBurst = 3; profile.budget.maxHttpHops = 7;

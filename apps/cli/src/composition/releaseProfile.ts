@@ -105,10 +105,6 @@ export interface ReleaseProfile {
   /** Projection content (Recon redesign §4): step index as a summary (default) or in full, and the challenge workbook on (default) or off. */
   context?: Partial<ContextSettings>;
   budget: { wallClockMs: number; maxSteps: number; maxToolJobs: number; maxObservableTokens: number;
-    /** Explicit pathological recon ceiling B per run/challenge, selected by the run owner before launch; not a natural handoff target. Absent pair means OFF/unavailable, with global budgets unchanged. */
-    reconMaxModelCalls?: number;
-    /** Reserve R within B (0<R<B): closure starts at B-R, exhaustion at B. Configure both safe integers together; no implicit defaults. */
-    reconClosureReserve?: number;
     /** G §4.6 HTTP limits per run: sustained hops/s and burst per target origin, total sent hops. Absent takes the launcher defaults (20, 50, 5000). */
     httpRatePerSecond?: number; httpBurst?: number; maxHttpHops?: number;
     /** G §4.6 opt-in: allow the `http.batch` (2-8 concurrent requests) tool. Absent/false keeps the single-request product surface. */
@@ -209,7 +205,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (!budget || typeof budget !== 'object' || Array.isArray(budget)) throw new Error('invalid budget');
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
-  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowHttpBodyPacing', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs', 'solverClosureAfterTurnMs', 'solverClosureGraceCalls', 'solverClosureGraceMs',
+  const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowHttpBodyPacing', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs', 'solverClosureAfterTurnMs', 'solverClosureGraceCalls', 'solverClosureGraceMs',
     'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'modelReasoningTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification',
     'minDispatchRemainingMs', 'allowAsyncJobs', 'allowParallelStaticAnalysis', 'staticAnalystMaxModelCalls', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary',
     'verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'roleMaxOutputTokens', 'maxRootContinuations',
@@ -233,12 +229,6 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   const refusals = budget.targetUnreachableRefusals, span = budget.targetUnreachableSpanMs;
   if (refusals !== undefined && (typeof refusals !== 'number' || !Number.isSafeInteger(refusals) || refusals < 0)) throw new Error('invalid budget.targetUnreachableRefusals');
   if (span !== undefined && (typeof span !== 'number' || !Number.isSafeInteger(span) || span <= 0)) throw new Error('invalid budget.targetUnreachableSpanMs');
-  const b = budget.reconMaxModelCalls, r = budget.reconClosureReserve;
-  if (b !== undefined || r !== undefined) {
-    if (typeof b !== 'number' || !Number.isSafeInteger(b) || typeof r !== 'number' || !Number.isSafeInteger(r) || r <= 0 || r >= b) {
-      throw new Error('invalid recon budget: reconMaxModelCalls and reconClosureReserve require integers with 0<R<B');
-    }
-  }
   const solverStagnation = budget.solverStagnationThreshold, solverReserve = budget.solverClosureReserveMs;
   if (solverStagnation !== undefined && (typeof solverStagnation !== 'number' || !Number.isSafeInteger(solverStagnation) || solverStagnation < 2)) {
     throw new Error('invalid budget.solverStagnationThreshold');

@@ -12,12 +12,12 @@ import type { AuditLog } from './audit-log.js';
 import type { ControlSettings } from './control-settings.js';
 import { formatSalvageLine, isProposedCandidate } from './execution-facts.js';
 import { CHALLENGE_ROLES, ControlDenied, DISPATCH, isRole } from './policy.js';
-import type { Binding, ConsumedDeclaration, ControlOptions, DeclarationRecord, Execution, ExecutionSalvageSummary, ExecutionTelemetry, ReconStop, ReconTurns, Role, SyncCall, TaskStopResult } from './types.js';
+import type { Binding, ConsumedDeclaration, ControlOptions, DeclarationRecord, Execution, ExecutionSalvageSummary, ExecutionTelemetry, ReconStop, Role, SyncCall, TaskStopResult } from './types.js';
 
 export interface PendingDispatch { callID: string; challengeId?: string; childID?: string; background?: boolean; version?: string; focusIds?: number[]; dispatchText?: string }
 export interface OwnedTask { parent: string; role: Role; background: boolean }
 export interface CompletionReply { bound: boolean; completionDisplays: Array<{ ref: string }> }
-export type LocalStopKind = 'reconStop' | 'reliabilityStop' | 'closureCapStop' | 'staticAnalystCapStop';
+export type LocalStopKind = 'reliabilityStop' | 'closureCapStop' | 'staticAnalystCapStop';
 
 export interface DispatchDeps {
   /** 一律當下取值；建構 DispatchState 時 facade 的其他成員可能尚未建立。 */
@@ -84,7 +84,7 @@ export class DispatchState {
   /** 插入順序即派單順序；呼叫端以此決定同條件下選哪一個 execution。 */
   get executionView(): ReadonlyMap<string, Execution> { return this.executions; }
   executionSnapshot(): Execution[] { return [...this.executions.values()].map(e => structuredClone(e)); }
-  /** First running execution bound to this child session (host-recorded; the model never names it). Stricter variants: turnExecution, reconExecution. */
+  /** First running execution bound to this child session (host-recorded; the model never names it). Stricter variant: turnExecution. */
   runningExecutionOf(sessionID: string): Execution | undefined { return [...this.executions.values()].find(e => e.childID === sessionID && e.state === 'running'); }
   /** The one running execution of this child in its own run/challenge/parent; undefined when absent or ambiguous (never guessed). */
   turnExecution(binding: Binding): Execution | undefined {
@@ -95,11 +95,6 @@ export class DispatchState {
   boundRunningExecutions(binding: Binding): Execution[] {
     return [...this.executions.values()].filter(e => e.childID === binding.sessionID && e.state === 'running' &&
       e.run === (this.options.runId ?? 'run') && e.challengeId === binding.challengeId && e.parent === binding.parentID);
-  }
-  reconExecution(binding: Binding): Execution {
-    const active = this.boundRunningExecutions(binding).filter(e => e.role === 'recon');
-    if (active.length !== 1) throw new ControlDenied('recon execution');
-    return active[0]!;
   }
   executionForCall(parent: string, callID: unknown): Execution | undefined {
     return [...this.executions.values()].find(e => e.parent === parent && e.callID === callID);
@@ -203,11 +198,6 @@ export class DispatchState {
   setChildStop(sessionID: string, stopped: Promise<TaskStopResult>): void { this.childStops.set(sessionID, stopped); }
   setIsolation(sessionID: string, isolated: Promise<TaskStopResult | undefined>): void { this.isolatedChildStops.set(sessionID, isolated); }
   setLocalStop(execution: Execution, kind: LocalStopKind, stop: ReconStop): void { execution[kind] = stop; }
-  /** recon 額度用盡：停止原因與未知結果在子會話停止前先落在 execution 上。 */
-  markReconExhausted(execution: Execution, stop: ReconStop): void {
-    execution.reconStop = stop;
-    execution.resultFacts = unknownChildResult(execution.source, stop.reason);
-  }
   /** Synchronously ends the parent's wait for a locally stopped execution; a background one is marked for exactly one wake. */
   releaseParentWait(execution: Execution, reason: string): void {
     execution.resultFacts = unknownChildResult(execution.source, reason);
@@ -407,9 +397,6 @@ export class DispatchState {
     this.record(c.parent, 'sync.source', true, undefined, {callID:c.callID, childID:c.childID, source:{...c.source}});
   }
   countModelCall(turn: Execution): void { turn.modelCalls = (turn.modelCalls ?? 0) + 1; }
-  noteReconAdmitted(execution: Execution, state: ReconTurns['state']): void {
-    execution.recon = { admittedTurns: (execution.recon?.admittedTurns ?? 0) + 1, state };
-  }
   /** 本次模型請求帶到的完成通知視為已送達父會話。 */
   consumeNotices(parent: string, requestMessageIDs: ReadonlySet<string>, admitNo: number): void {
     for (const e of this.executions.values()) if (e.parent === parent && e.delivery === 'queued' && requestMessageIDs.has(e.noticeMessageID!)) { e.delivery = 'consumed'; this.record(parent, 'task.delivered', true, undefined, {ref: e.ref, messageID: e.noticeMessageID, admitNo}); }

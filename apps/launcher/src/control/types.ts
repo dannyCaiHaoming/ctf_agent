@@ -24,10 +24,6 @@ export interface RunBudget extends HardeningBudget {
   maxObservableTokens: number;
   /** Cumulative job.run admissions across all roles/challenges; absent means unavailable, not zero. */
   maxToolJobs?: number;
-  /** Explicit pathological recon ceiling B per service/run + challenge; chosen before the run, not a handoff target. Absent pair means OFF/unavailable. */
-  reconMaxModelCalls?: number;
-  /** Closure reserve R within B (0<R<B), not extra calls; natural handoff may occur before either boundary. */
-  reconClosureReserve?: number;
   /** G §4.6 HTTP limits; absent fields take DEFAULT_HTTP_LIMITS. Enforced per hop before its request is created. */
   httpRatePerSecond?: number;
   httpBurst?: number;
@@ -160,7 +156,6 @@ export interface Resource { run: string; sessionID: string; /** Undefined only f
   /** V14: an opt-in async `job.run`, whose RPC returns while the job may still run. */
   background?: boolean }
 export interface TaskStopResult { state: 'stopped' | 'unknown' | 'completed' | 'failed'; resources: 'settled' | 'unknown'; sessionAbort: 'confirmed' | 'unknown' | 'not_required'; executionRef?: string }
-export interface ReconTurns { admittedTurns: number; state: 'exploration' | 'closure' | 'exhausted' }
 export interface ReconStop { reason: string; refs: string[]; result?: TaskStopResult }
 /** Role-review design §3.2 (M5): mechanical phase of one domain-solver execution; a new execution (new ref) starts in exploration. */
 export interface SolverClosure { state: 'exploration' | 'closure'; reason?: string;
@@ -206,7 +201,7 @@ export interface ChallengeTimeReserve {
   active: boolean; mode: 'full' | 'no_candidate'; effectiveReserveMs: number; fullReserveMs: number; noCandidateReserveMs?: number;
   remainingMs: number; remainingBeforeReserveMs: number; remainingBeforeReserveMin: number;
 }
-export interface Execution { mode: 'sync' | 'background'; source: ChildSource; resultFacts: ChildResult | null; recon?: ReconTurns; reconStop?: ReconStop;
+export interface Execution { mode: 'sync' | 'background'; source: ChildSource; resultFacts: ChildResult | null;
   /** V4 §2.5: local stop of this child after an isolated model reliability failure; handed back like a recon stop. */
   reliabilityStop?: ReconStop;
   /** V12-2: local stop after the post-closure admissions were used up; never a model reliability failure. */

@@ -87,7 +87,7 @@ export function parseCompletionNotice(text: string): CompletionNotice | undefine
   return { childID, state, ref: [...refs][0]!, text };
 }
 /** The local stop of an execution, whichever host rule caused it; handed back through the one native notice path. */
-export const localStopFor = (e: Execution): ReconStop | undefined => e.reconStop ?? e.reliabilityStop ?? e.closureCapStop ?? e.staticAnalystCapStop;
+export const localStopFor = (e: Execution): ReconStop | undefined => e.reliabilityStop ?? e.closureCapStop ?? e.staticAnalystCapStop;
 /** Visible ids at most (overflow beyond it is counted, never hidden from the counts); closed questions at most 8 of them. */
 export const STOP_READINESS_IDS_MAX = 16, STOP_READINESS_CLOSED_QUESTIONS_MAX = 8;
 export const channelsHeader = (c: ChallengeChannelSnapshot | undefined): { channels?: Record<string, unknown> } => c ? { channels: compactChannels(c) } : {};

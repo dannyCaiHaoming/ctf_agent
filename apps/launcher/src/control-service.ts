@@ -16,7 +16,7 @@ import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliabili
 import { validateWorkspaceArgsShape, WorkspaceRefused } from './workspace-tools.js';
 import { fingerprintJson, redactProgressText, summarizeToolArgs } from './progress-ledger.js';
 import { closingRoundMessage, exploreRoundMessage, type DecisionEndReason, type RoundMode } from './run-lifecycle.js';
-import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, SOLVER_CLOSURE_GRACE_EXHAUSTED, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES, checkIntake, intakeRefusal, checkProgress, checkSolver, waitLimit } from './control/policy.js';
+import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, SOLVER_CLOSURE_GRACE_EXHAUSTED, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES, checkIntake, intakeRefusal, checkProgress, checkSolver, waitLimit } from './control/policy.js';
 import { summarizeUsage, FAMILY_FINGERPRINT_VERSION, familyFingerprint, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, localStopFor, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX,  compactChannels } from './control/execution-facts.js';
 import { VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES } from './control/projections.js';
 import { UsageLedger } from './control/usage-ledger.js';
@@ -43,7 +43,7 @@ import { runExperienceTool } from './control/tools/experience.js';
 import { noteProgress, readProgress } from './control/tools/progress.js';
 import { declareChallenge } from './control/tools/assignment.js';
 import { readVerification, requestCompletion } from './control/tools/completion.js';
-import type { ConsumedDeclaration, Execution, Outside, ReconTurns, Resource, TaskStopResult, AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ControlOptions, Message, Role, SessionUsage, StopReadiness } from './control/types.js';
+import type { ConsumedDeclaration, Execution, Outside, Resource, TaskStopResult, AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ControlOptions, Message, Role, SessionUsage, StopReadiness } from './control/types.js';
 
 export type { Role, DenialCategory, RunBudget, Binding, AuditRecord, SessionUsage, ControlClient, Message, ExecutionSalvageSummary, ControlOptions,
   VerificationTarget, CriticHistoryProjectionEntry, ChallengeChannelSnapshot, BindingChannelSnapshot, StopBlocker, StopReadiness, ChallengePhase, CandidateReadiness } from './control/types.js';
@@ -573,14 +573,6 @@ export class ControlService {
       throw new ControlDenied('budget', JSON.stringify({ admitted: this.admitted, observedTokens: this.observed }));
     }
     if(binding.role==='verifier')this.verifierExecution(binding);
-    const recon = this.solver.reconQuota(binding);
-    if (recon) {
-      this.checkReconExhausted(binding, recon);
-      const execution = this.dispatch.reconExecution(binding);
-      this.solver.countReconTurn(recon);
-      this.dispatch.noteReconAdmitted(execution, recon.state);
-      this.record(binding.sessionID, 'recon.admitted', true, undefined, { execution: execution.ref, ...recon });
-    }
     const turn = this.dispatch.turnExecution(binding);
     if (turn && binding.role === 'domain-solver') this.admitClosureCall(binding, turn);
     if (binding.role === 'static-analyst') this.admitStaticAnalystCall(binding, turn);
@@ -636,30 +628,11 @@ export class ControlService {
     void this.childFlows.stopCappedChild(binding, turn, stop, STATIC_ANALYST_CAP_EXHAUSTED, 'static_analyst.cap');
     throw new ControlDenied(STATIC_ANALYST_CAP_DENIAL);
   }
-  private checkReconExhausted(binding: Binding, quota: ReconTurns): void {
-    if (quota.state !== 'exhausted') return;
-    const reason = RECON_EXHAUSTED_DENIAL;
-    const execution = this.dispatch.reconExecution(binding);
-    this.dispatch.markReconExhausted(execution, { reason, refs: this.publicationSnapshot().filter(p => p.source.sessionID === binding.sessionID &&
-      p.source.run === execution.run && p.source.challenge === binding.challengeId).map(p => p.ref) });
-    // Mark/revoke synchronously via the existing local path; SDK/resource waits never hold the state queue.
-    // The Bth admitted call may finish its text handoff. Stop at the next host entry, never mid-model-call.
-    // Tools/publication are not guaranteed at B: this check runs before the closure tool allowance.
-    void this.childFlows.stopChild(binding).then(result => { execution.reconStop!.result = result; });
-    throw new ControlDenied(reason);
-  }
-
   private checkReconTool(binding: Binding, name: string): void {
     // The failed attempt's scope survives session replacement; reads, cancellation and fixed handoff remain usable.
     if(binding.challengeId&&this.recorder.isPaused(binding.challengeId)&&!PROCESS_CLOSURE_TOOLS.includes(name))
       throw new ControlDenied('history persistence failed; exploration paused for challenge');
     this.solver.checkSolverClosure(binding, name);
-    const quota = this.solver.reconQuota(binding);
-    if (!quota) return;
-    this.checkReconExhausted(binding, quota);
-    if (quota.state === 'closure' && !['workspace.list', 'workspace.read', 'workspace.write', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'recon.read', 'recon.note', 'callback.poll', 'callback.close'].includes(name)) {
-      throw new ControlDenied(RECON_CLOSURE_DENIAL);
-    }
   }
 
   private toolBefore(binding: Binding, body: Record<string, unknown>): unknown {

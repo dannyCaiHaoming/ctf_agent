@@ -658,12 +658,11 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
     void ch3;
   });
 
-  it('denies callback tools to non-solver roles, gates callback.create during Recon closure, and exposes zero Tier-2 plugin args', async () => {
+  it('denies callback tools to non-solver roles, allows them to Recon, and exposes zero Tier-2 plugin args', async () => {
     const srv = await listenHttp(temp, (_q, r) => r.end('ok'));
     const { service, dispatch: bindChild, exec } = await dualControl({
       challenges: [{ id: 'web', target: { protocol: 'http', url: srv.origin } }],
-      deployment: { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener' } },
-      budget: { reconMaxModelCalls: 3, reconClosureReserve: 1 }
+      deployment: { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener' } }
     });
     // Engineer dispatch requires an active proposed candidate in the challenge workbook.
     await bindChild('ds', 'domain-solver', 'web');
@@ -698,12 +697,9 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
     await expect(service.handle('root', 'tool.execute', { tool: 'callback.create', callID: 'e-root', args: {} }))
       .rejects.toThrow('denied: tool not permitted');
 
-    // Recon closure allows poll & close, denies create.
+    // Recon keeps create, poll and close.
     await bindChild('rec', 'recon', 'web');
     const created = await exec('rec', 'callback.create', { protocol: 'http' }) as { channel: string };
-    await service.handle('rec', 'model.call', { agent: 'recon' });
-    await service.handle('rec', 'model.call', { agent: 'recon' }); // 2 of 3 = closure starts (3 - 1 = 2)!
-    await expect(exec('rec', 'callback.create', { protocol: 'http' })).rejects.toThrow(/recon closure/);
     await expect(exec('rec', 'callback.poll', { channel: created.channel })).resolves.toMatchObject({ status: 'open' });
     await expect(exec('rec', 'callback.close', { channel: created.channel })).resolves.toMatchObject({ closed: true });
 

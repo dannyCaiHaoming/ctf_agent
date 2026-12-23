@@ -1,5 +1,5 @@
 /**
- * 解題生命週期狀態機（V23 §2、§3）：closure、檢查點、停滯、回合計數、recon 額度、context pressure 與停止時只寫一次的旗標，皆以此為唯一擁有者。
+ * 解題生命週期狀態機（V23 §2、§3）：closure、檢查點、停滯、回合計數、context pressure 與停止時只寫一次的旗標，皆以此為唯一擁有者。
  * 全部同步、沒有佇列：每個方法在呼叫端目前所在的位置（佇列內或外）執行；停止子會話、SDK／資源等待與准入順序留在呼叫端。
  * 只往下認識派單狀態機；時間保留、模型呼叫紀錄等上層事實經建構時注入的同步函式，一律當下取值。
  */
@@ -12,7 +12,7 @@ import type { ControlSettings } from './control-settings.js';
 import type { DispatchState } from './dispatch-state.js';
 import { familyFingerprint, localStopFor } from './execution-facts.js';
 import { ControlDenied, SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_DENIED } from './policy.js';
-import type { Binding, ChallengeTimeReserve, ContextSnapshot, ControlOptions, Execution, ReasoningStepFact, ReconTurns, Resource, SettledOutcome, SolverCheckpoint,
+import type { Binding, ChallengeTimeReserve, ContextSnapshot, ControlOptions, Execution, ReasoningStepFact, Resource, SettledOutcome, SolverCheckpoint,
   SolverCheckpointReason, SolverCheckpointView, SolverClosure } from './types.js';
 
 /** 停滯順序登記與判斷只需要的呼叫欄位；`outcomeOrder`、`outcomeRecorded`、`familyFingerprint` 寫回呼叫端的物件（既有快照形狀）。 */
@@ -41,8 +41,6 @@ export interface SolverLifecycleDeps {
 export class SolverLifecycle {
   constructor(private readonly deps: SolverLifecycleDeps) {}
 
-  /** This ControlService owns one run. Challenge keys survive all recon executions/sessions in that run. */
-  private readonly reconTurns = new Map<string, ReconTurns>();
   /** Keyed by execution ref (not session), so every new domain-solver dispatch starts in exploration. */
   private readonly solverClosures = new Map<string, SolverClosure>();
   /** V22 §3.2: keyed by execution ref like the closures, so a resumed session starts over; only used while a checkpoint trigger is configured. */
@@ -70,26 +68,6 @@ export class SolverLifecycle {
 
   /** 建構參數驗證完成後由 facade 設定一次。 */
   setModelContextLimits(limits: Map<string, number>): void { this.modelContextLimits = limits; }
-  /** 唯讀；鍵是題目。 */
-  get reconTurnView(): ReadonlyMap<string, ReconTurns> { return this.reconTurns; }
-
-  reconQuota(binding: Binding): ReconTurns | undefined {
-    // No implicit B/R. This service/run owns cumulative challenge counts; sessions and redispatches do not reset them.
-    if (binding.role !== 'recon' || this.deps.options().budget.reconMaxModelCalls === undefined || this.deps.options().budget.reconClosureReserve === undefined) return;
-    if (!binding.challengeId) throw new ControlDenied('recon challenge');
-    let quota = this.reconTurns.get(binding.challengeId);
-    if (!quota) { quota = { admittedTurns: 0, state: 'exploration' }; this.reconTurns.set(binding.challengeId, quota); }
-    return quota;
-  }
-  /** 本次呼叫已被准入：推進額度，回傳新的階段。 */
-  countReconTurn(recon: ReconTurns): void {
-    recon.admittedTurns++;
-    // Admission count only, never semantic coverage: B-R enters closure, B marks exhausted.
-    // R is inside B; global admission limits above still take priority.
-    recon.state = recon.admittedTurns >= this.deps.options().budget.reconMaxModelCalls! ? 'exhausted' :
-      recon.admittedTurns >= this.deps.options().budget.reconMaxModelCalls! - this.deps.options().budget.reconClosureReserve! ? 'closure' : 'exploration';
-  }
-
   // ---- closure ----
 
   /** The running domain-solver execution of this session, when it can enter closure at all. */

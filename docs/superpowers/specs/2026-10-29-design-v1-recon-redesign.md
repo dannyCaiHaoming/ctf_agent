@@ -276,7 +276,7 @@ Closure 禁止新的 `job.run`、HTTP、workspace view／search／diff 與 Skill
 r16 A 是反例：Recon 准入 31 次、88 次工具，仍沒有 decision 或 handoff，最後由全局預算停止。完整軌跡若已存在，至少應讓下一回合看見已試步驟與剩餘預算；但它不能代替模型作出交回判斷。
 
 **實施狀態（無模型）：**
-- **已實施：** 按題 Recon cap（`reconMaxModelCalls` 為 `B`、`reconClosureReserve` 為 `R`）；累計准入達 `B−R` 進入 closure、達 `B` 為 exhausted，未配置時關閉。closure 期間只放行本節列出的收尾工具。R4 起，預算、closure 與 handoff 狀態隨追加式上下文對模型可見。
+- **已實施：** 按題 Recon cap（`reconMaxModelCalls` 為 `B`、`reconClosureReserve` 為 `R`）；累計准入達 `B−R` 進入 closure、達 `B` 為 exhausted，未配置時關閉。closure 期間只放行本節列出的收尾工具。R4 起，預算、closure 與 handoff 狀態隨追加式上下文對模型可見。**2026-12-23 已移除此上限：** 歷史 run 從未設定，recon 角色也已停用，見 [V24](2026-12-23-design-v24-test-pruning.md)。
 - **尚未實施：** input token 的估算與預留；目前的准入只按模型調用次數計，在途回應仍可能越過 token 門檻。
 - **真實 run：** r18、r19 兩題都在 closure 前主動交回（r19 A 第 35 次准入、B 第 15 次，交回時仍在 exploration；r17 A 是被 60 次上限強制停止）。decision 只在交回前寫一兩條，沒有在重要結果或換路時寫。
 

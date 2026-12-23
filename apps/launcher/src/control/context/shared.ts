@@ -17,7 +17,7 @@ import type { Binding, ContextSnapshot } from '../types.js';
 
 /** 只讀組裝：closure 與檢查點的轉移已在 `snapshot` 完成，這裡不刷新狀態、不寫審計。 */
 export function contextState(control:InvestigationStateHost,binding:Binding,view:ReturnType<typeof investigationView>,snapshot:ContextSnapshot) {
-  const run=control.options.runId??'run',challenge=binding.challengeId!,quota=control.reconTurns.get(challenge);
+  const run=control.options.runId??'run',challenge=binding.challengeId!;
   const handoffs=view.all.filter(e=>e.kind==='handoff').map(e=>e.id);
   const {now,turn,closure:solver}=snapshot;
   return {
@@ -28,12 +28,12 @@ export function contextState(control:InvestigationStateHost,binding:Binding,view
       remaining_min:Math.floor(Math.max(0,control.options.expiresAt-now)/60000),
       turn_elapsed_min:turn?.dispatchedAt===undefined?null:Math.floor(Math.max(0,now-turn.dispatchedAt)/60000),
       turn_model_calls:turn?turn.modelCalls:null,
-      recon:binding.role==='recon'&&control.options.budget.reconMaxModelCalls!==undefined?{admitted_turns:quota?.admittedTurns??0,max_turns:control.options.budget.reconMaxModelCalls,closure_reserve:control.options.budget.reconClosureReserve??null}:null,
+      recon:null,
       // r34: run-wide job.run quota, only when a job limit is configured; omitted otherwise so the unlimited shape is unchanged.
       ...(control.options.budget.maxToolJobs!==undefined?{admitted_jobs:control.admittedJobs,max_tool_jobs:control.options.budget.maxToolJobs,remaining_jobs:Math.max(0,control.options.budget.maxToolJobs-control.admittedJobs)}:{})},
     // M5: only when a solver trigger is configured; otherwise the solver keeps the pre-existing closure shape.
     closure:binding.role==='domain-solver'&&control.solverClosureConfigured()?{state:solver?.state??'exploration',reason:solver?.reason??null,stop:null,run_stop:control.stopReason??null}:
-      {state:binding.role==='recon'?quota?.state??'exploration':null,stop:snapshot.localStop,run_stop:control.stopReason??null},
+      {state:binding.role==='recon'?'exploration':null,stop:snapshot.localStop,run_stop:control.stopReason??null},
     handoff:{recorded_ids:handoffs,snapshots:control.audit.filter(a=>a.op==='recon.snapshot'&&a.allow&&handoffs.includes(Number((a.detail as {handoff_id?:unknown}|undefined)?.handoff_id))).map(a=>({handoff_id:(a.detail as {handoff_id?:unknown}).handoff_id,ref:(a.detail as {ref?:unknown}).ref}))},
     process_storage:control.processFailures.has(challenge)?{state:'paused',...control.processFailures.get(challenge)}:{state:'available'},
     gaps:[...view.gaps,...(control.processFailures.has(challenge)?['process storage paused; history may be incomplete']:[])],

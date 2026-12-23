@@ -50,13 +50,11 @@
         "maxSteps": { "type": "integer", "minimum": 1 },
         "maxToolJobs": { "type": "integer", "minimum": 1 },
         "maxObservableTokens": { "type": "integer", "minimum": 1 },
-        "reconMaxModelCalls": { "type": "integer", "minimum": 2, "description": "Explicit pathological ceiling B for recon model-call admissions per run/challenge, chosen by the run owner before launch; natural handoff may occur earlier. Includes the closure reserve. Both fields absent means OFF/unavailable with no implicit defaults; global budgets still apply. loadReleaseProfile requires safe integers with 0<R<B." },
         "httpRatePerSecond": { "type": "number", "exclusiveMinimum": 0, "maximum": 1.7976931348623157e308, "description": "G design §4.6: sustained sent HTTP hops per second per target origin. Absent takes the launcher default 20." },
         "httpBurst": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "G design §4.6: burst of sent HTTP hops per target origin. Absent takes the launcher default 50." },
         "maxHttpHops": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "G design §4.6: total sent HTTP hops per run across all targets. Absent takes the launcher default 5000." },
         "targetUnreachableRefusals": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "G design §4.7: refused connections to a challenge target before the host rechecks it with one TCP connect; 0 turns the judgement off. Absent takes the launcher default 10." },
         "targetUnreachableSpanMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "G design §4.7: minimum milliseconds between the first and the latest counted refusal before the recheck. Absent takes the launcher default 300000." },
-        "reconClosureReserve": { "type": "integer", "minimum": 1, "description": "Explicit closure reserve R within B, not extra calls: closure starts at B-R and exhaustion at B. Configure both safe integers together with 0<R<B, validated by loadReleaseProfile. Both fields absent means OFF/unavailable." },
         "allowHttpBatch": { "type": "boolean", "description": "G design §4.6: opt-in for the concurrent http.batch tool. Absent or false keeps the single-request surface." },
         "allowHttpBodyPacing": { "type": "boolean", "description": "V12: opt-in for bounded chunked body pacing on single http.request calls. Requires explicit deployment.mode local-docker; absent or false disables body_pacing." },
         "allowCallbackRespond": { "type": "boolean", "description": "G design §5.5: opt-in for host-managed static TCP replies on callback channels. Absent or false keeps receive-only." },
@@ -99,7 +97,7 @@
         "solverCheckpointHeavyReasoningStreak": { "type": "integer", "minimum": 1, "maximum": 20, "description": "V22: latest consecutive heavy reasoning steps of one execution that raise the checkpoint (heavy_reasoning_streak). Requires heavyReasoningStepMs or heavyReasoningStepTokens. Absent means off." },
         "solverCheckpointHeavyReasoningTotalMs": { "type": "integer", "minimum": 30000, "maximum": 3600000, "description": "V22: summed call duration in ms of one execution's heavy reasoning steps that raises the checkpoint (heavy_reasoning_total_ms). Requires heavyReasoningStepMs or heavyReasoningStepTokens. Absent means off." }
       },
-      "dependentRequired": { "reconMaxModelCalls": ["reconClosureReserve"], "reconClosureReserve": ["reconMaxModelCalls"], "solverClosureNoCandidateReserveMs": ["solverClosureReserveMs"], "verificationJobReserve": ["maxToolJobs"], "solverTurnMaxJobs": ["maxToolJobs"] },
+      "dependentRequired": { "solverClosureNoCandidateReserveMs": ["solverClosureReserveMs"], "verificationJobReserve": ["maxToolJobs"], "solverTurnMaxJobs": ["maxToolJobs"] },
       "if": { "required": ["staticAnalystMaxModelCalls"] },
       "then": { "required": ["allowParallelStaticAnalysis"], "properties": { "allowParallelStaticAnalysis": { "const": true } } },
       "allOf": [

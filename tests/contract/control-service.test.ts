@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { ControlDenied, type ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { MAX_BODY_BYTES, startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { createPluginHarness, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
@@ -127,6 +127,22 @@ describe('model admission after an in-flight usage query', () => {
   });
 });
 
+it('a failed context.prepare denies model calls until a later projection succeeds', async () => {
+  const f = createNativeFixture(temp, { runId: 'projection' });
+  await f.dispatch('s');
+  const model = () => f.c.handle('s', 'model.call', { agent: 'domain-solver' });
+  await expect(f.c.handle('s', 'context.prepare', { placement: 'synthetic-unknown' })).rejects.toThrow('context placement');
+  await expect(model()).rejects.toThrow('context projection unavailable');
+  await f.prepare('s', 'compacting');
+  await expect(model()).resolves.toMatchObject({ role: 'domain-solver' });
+});
+
+it('fails closed when the usage query before an admission fails', async () => {
+  const service = fakeService({}, { messages: async () => { throw new Error('synthetic usage failure'); } });
+  await expect(service.handle('root', 'model.call', { agent: 'coordinator' })).rejects.toThrow('denied: usage unavailable');
+  expect(service.admitted).toBe(0);
+});
+
 describe('control service permission layer', () => {
   it('refuses task from a non-coordinator even when visibility would allow it', async () => {
     const service = fakeService({ child: { parentID: 'root', agent: 'recon' } });
@@ -222,6 +238,25 @@ describe('plugin denies when the control service cannot answer', () => {
       const right = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token });
       const out = await context(right);
       expect(out.options.maxTokens).toBe(500);
+    } finally { await rpc.close(); }
+  });
+
+  it('refuses bad credentials, routes and session ids before the handler runs', async () => {
+    const handler = vi.fn(async () => 'handled');
+    const rpc = await startControlRpc(handler);
+    const send = async (o: { authorization?: string; method?: string; path?: string; sessionID?: string } = {}) => (await fetch(new URL(o.path ?? '/control', rpc.url), {
+      method: o.method ?? 'POST', headers: o.authorization === '' ? {} : { authorization: o.authorization ?? `Bearer ${rpc.token}` },
+      body: JSON.stringify({ sessionID: o.sessionID ?? 'root', operation: 'op' }) })).status;
+    try {
+      // `Digest ` is as long as `Bearer `, so only the scheme check can refuse it.
+      for (const authorization of ['', `Bearer ${'0'.repeat(rpc.token.length)}`, 'Bearer short', `Digest ${rpc.token}`]) expect(await send({ authorization }), authorization).toBe(401);
+      expect(await send({ path: '/other' })).toBe(404);
+      expect(await send({ method: 'PUT' })).toBe(404);
+      for (const sessionID of ['', 'a/b', 'x'.repeat(129)]) expect(await send({ sessionID }), sessionID).toBe(403);
+      const oversized = await fetch(rpc.url, { method: 'POST', headers: { authorization: `Bearer ${rpc.token}` }, body: 'x'.repeat(MAX_BODY_BYTES + 1) });
+      expect(oversized.status).toBe(413);
+      expect(handler).not.toHaveBeenCalled();
+      expect(await send()).toBe(200);
     } finally { await rpc.close(); }
   });
 
@@ -730,7 +765,9 @@ describe('C design section 3.2 item 1: read path denial carries rootTag diagnost
   it('classifies materials/work/published-looking sandbox paths and skill-adjacent paths, never allowing them', async () => {
     const { workdir, before, service } = await cDenialFixture();
     for (const [sub, tag] of [['materials/statement.md', 'materials'], ['work/ses_x/note.txt', 'work'],
-      ['published/abc.bin', 'published'], ['config/opencode/skills/x/SKILL.md', 'skill']] as const) {
+      ['published/abc.bin', 'published'], ['config/opencode/skills/x/SKILL.md', 'skill'],
+      // `skill` needs both a leading config/ and a skills segment; either one alone stays outside.
+      ['config/opencode/other/SKILL.md', 'outside'], ['other/skills/x/SKILL.md', 'outside']] as const) {
       const err = await before('solver', 'read', { filePath: join(workdir, sub) }).catch((e: Error) => e);
       expect(err).toBeInstanceOf(Error);
       expect((err as Error).message).toBe('denied: read path. read is limited to the Skill directory; '
@@ -748,6 +785,14 @@ describe('C design section 3.2 item 1: read path denial carries rootTag diagnost
     const { skillRoot, before } = await cDenialFixture();
     await writeFile(join(skillRoot, 'note.md'), 'hi');
     await expect(before('solver', 'read', { filePath: join(skillRoot, 'note.md') })).resolves.toMatchObject({ allowed: true });
+  });
+  it('resolves a relative path against the workdir: inside the Skill root is allowed, `../` out of it is refused', async () => {
+    const { workdir, skillRoot, before } = await cDenialFixture();
+    await writeFile(join(skillRoot, 'note.md'), 'hi');
+    await writeFile(join(skillRoot, '../outside.md'), 'no');
+    const inside = relative(workdir, join(skillRoot, 'note.md'));
+    await expect(before('solver', 'read', { filePath: inside })).resolves.toMatchObject({ allowed: true });
+    await expect(before('solver', 'read', { filePath: join(relative(workdir, skillRoot), '..') + '/outside.md' })).rejects.toThrow('denied: read path');
   });
   it('a role with no workspace.* grant (e.g. reference, recovery-critic) gets a different hint, never told to use workspace.read', async () => {
     const { workdir, before, bindPlain } = await cDenialFixture();
@@ -1139,7 +1184,6 @@ describe('V14-1B denial categories', () => {
     ['budget', 'budget denied', 'budget'],
     ['http run total', 'denied: http run total', 'budget'],
     ['solver closure: grace budget exhausted', 'denied: solver closure: grace budget exhausted', 'closure'],
-    ['recon closure: model-call budget exhausted', 'denied: recon closure: model-call budget exhausted', 'closure'],
     ['dispatch', 'denied: dispatch', 'dispatch'],
     ['tool not permitted', 'denied: tool not permitted', 'policy'],
     ['async jobs disabled', 'denied: async jobs disabled', 'policy'],

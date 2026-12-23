@@ -165,8 +165,6 @@ export const SOLVER_CLOSURE_DENIED = ['http.request', 'http.batch', 'job.run', '
 export const SOLVER_CLOSURE_DENIAL = 'solver closure: exploration disabled — publish needed materials, update workbook, and hand back to Coordinator';
 export const SOLVER_CLOSURE_GRACE_DENIAL = 'solver closure: grace budget exhausted';
 export const STATIC_ANALYST_CAP_DENIAL = 'static-analyst: model-call budget exhausted';
-export const RECON_EXHAUSTED_DENIAL = 'recon closure: model-call budget exhausted';
-export const RECON_CLOSURE_DENIAL = 'recon closure: exploration disabled — publish needed materials and hand off';
 export const ASYNC_JOBS_DENIAL = 'async jobs disabled';
 /** G §4.6: most items of one `http.batch`. */
 export const HTTP_BATCH_MAX = 8;
@@ -177,7 +175,7 @@ export const isAsyncJob = (name: string, args: Record<string, unknown>): boolean
 const DENIAL_CATEGORY_BY_CODE: ReadonlyMap<string, DenialCategory> = new Map(Object.entries({
   budget: ['budget', 'job limit; remainingJobs=0', JOB_EXPLORATION_LIMIT, 'http run total', 'http rate', 'http limit', 'http body pacing concurrency', STATIC_ANALYST_CAP_DENIAL,
     'callback session active limit', 'callback challenge active limit', 'callback run active limit', 'callback session total limit', 'callback challenge total limit', 'callback run total limit'],
-  closure: [SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL],
+  closure: [SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL],
   dispatch: ['dispatch'],
   artifact_source: ['artifact source'],
   policy: ['tool not permitted', 'model not allowed', 'read path', 'workspace path', 'http batch disabled', 'http body pacing disabled', 'http body pacing not allowed in batch', ASYNC_JOBS_DENIAL,

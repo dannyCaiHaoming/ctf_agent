@@ -37,7 +37,7 @@ export interface ProcessRecorderDeps {
   publications(): Pick<ArtifactPublisher, 'publish' | 'bytes'>;
   packages(): Pick<CandidatePackages, 'candidateBytes'>;
   roots(binding: Binding): WorkspaceRoots;
-  /** recon 准入檢查必須在 facade 的序列區內做（它會停止子會話）。 */
+  /** 工具准入檢查必須在 facade 的序列區內做（它會推進 solver closure 狀態）。 */
   checkReconInQueue(binding: Binding, name: string): Promise<void>;
   stopReason(): string | undefined;
   executionSnapshot(): Execution[];
