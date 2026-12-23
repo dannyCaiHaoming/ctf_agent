@@ -272,7 +272,7 @@ Engineer、Verifier 與裁判的權限不合併，「Solver 宣稱候選」不�
 | 候選狀態 | 3 條 |
 | 視圖總量 | Recon／Solver 12K 字元；Coordinator 8K；Engineer 4K |
 
-依據：[a3–a8 代理量](../../gates/workbook-size-20261111/a3-a8-proxies.json)，由 `tests/manual/workbook-size-estimate.py` 從 16 個 run 離線算出，只取計數與字數。
+依據：[a3–a8 代理量](../../gates/workbook-size-20261111/a3-a8-proxies.json)，由 `tests/manual/workbook-size-estimate.py`（已移除，原檔見 commit `6a6c214`） 從 16 個 run 離線算出，只取計數與字數。
 - **現在的「目前狀態」有多大。** 42 次 Solver 派單中，Coordinator 手抄的線索清單 9–21 行、帶 2–9 個 ref；派單全文平均每行清單約 190 字元。上限給清單最大值約 3 倍空間，正常情況不觸發。
 - **每次交回會新增多少。** Solver 交回 3–26 行清單，Recon 交回 8–36 行；Recon 現有 note 把 1.3K–3.7K 字元塞進一條，改按欄位後會拆成多條。單條 300 字元按現有清單行長度定。
 - **對照現有注入。** 新 Solver session 收到的完整調查投影為 8.4K–86.9K 字元（中位數 15.1K），主要是步驟索引，之後每次增量約 450 字元。12K 上限只有在各欄同時接近滿額時才會觸發。

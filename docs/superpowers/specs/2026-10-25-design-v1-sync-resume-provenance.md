@@ -45,7 +45,7 @@
 
 | 验证（2026-10-28，无模型） | 结果 |
 | --- | --- |
-| r6 失败链（新增原生 scripted 链 `tests/manual/g-sync-delivery.ts`） | 改前复现 0 个 execution 与发布被拒；改后同步 Recon 发布、Engineer 固定 package、同 child 再续接发布，3 个 execution 均为 sync／completed |
+| r6 失败链（新增原生 scripted 链 `tests/manual/g-sync-delivery.ts`，已移除，原件见 commit `6a6c214`） | 改前复现 0 个 execution 与发布被拒；改后同步 Recon 发布、Engineer 固定 package、同 child 再续接发布，3 个 execution 均为 sync／completed |
 | r3 补参 | 漏参续接仍为后台；显式 false 实际同步且能交付；之后再漏参仍继承创建默认 |
 | 负例 | 原生错误、child 不符与停止都会结算，之后不能发布；迟到的 `tool.after` 不覆盖错误；同步 Verifier 仍被拒 |
 | 全套回归 | 合并后 `npm test` 597 项通过 |
@@ -53,5 +53,5 @@
 ## 3. 已知限制
 
 - **promotion（Q5）未实现。** 同步调用若被转为后台（完成信封带 `metadata.background===true`），execution 会一直保持 running，同 child 无法续接，run 只能撑到 deadline。按可达性判定不实现：r6 中持续约 24 分钟的同步 Recon 没有任何 promotion 记录，无头产品路径也没有触发转后台的操作。这是安全的失败方式，不会误标 completed。**观察点：** 真实 run 一旦出现该信号，再设计可信的终态关联；不恢复旧的 SyncCall → Execution 补丁、provider 旁路或 OpenCode fork。
-- `tests/manual/g-team-integration.ts` 在本改动前已失效（断言与同步 execution 语义冲突），未修。
+- `tests/manual/g-team-integration.ts`（已移除，原件见 commit `6a6c214`） 在本改动前已失效（断言与同步 execution 语义冲突），未修。
 - 真实模型下是否消除 r6，未单独验证。r6 本身在发布缺口暴露前已经 `deadline_exceeded`，Recon 效率问题归 [B 通用解题方法](2026-10-26-design-v1-b-method-generalization-and-efficiency.md)。

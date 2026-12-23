@@ -76,7 +76,7 @@
 | 角色壓縮設計與核心設計 v1 寫「5 個活躍角色（含 `engineer`）」 | V4 起產品停用 `engineer`，僅 3 個可派子角色 | F-DOC-11：標記被替代範圍 |
 | G 設計：正常 idle 收束須「結果已交付」 | V6.1 對背景隔離採有界保活；喚醒失敗時可在未交付下 `root_idle` 結束 | F-LIFE-3：澄清為已知取捨 |
 | `recon`／`engineer`／`intake` 相關程式路徑（recon closure 預算、`checkReconTool()`、intake 工具） | 產品設定下不可達，但非產品設定與大量契約測試仍使用 | Legacy，Defer（移除屬大範圍重構） |
-| `tests/manual/g-joint-lifecycle.ts` 等手動腳本 | 使用停用角色與舊平台固定路徑，非 `npm test` 範圍 | F-TEST-7：視為歷史證據產生器 |
+| `tests/manual/g-joint-lifecycle.ts` 等手動腳本 | 使用停用角色與舊平台固定路徑，非 `npm test` 範圍 | F-TEST-7：已移除 |
 
 ## 3. MVP 2：職責、狀態與複雜度審計
 
@@ -164,7 +164,7 @@
 - **F-LIFE-3**：背景隔離喚醒失敗（`isolationNotice='failed'`）時，`hasOutstandingWork()` 不再保活，run 可經 `root_idle` 以 `completed` 結束，而 Coordinator 未收到隔離事實；唯一痕跡是 `allow:false` 的 `model.child_isolated.wake`。這是 V6.1 有界保活的取捨：不結束只會空等到 deadline，所以保留現行行為，只在本文件明文化。
 - **F-DUP-5**：`ControlService.closuresSinceReview()` 註明為 ledger `stagnationEntries()` 的鏡像，逐條比對規則等價（`allow`／`status` 過濾、Critic 筆記範圍重置、候選重置、排除 `time_reserve`），但沒有測試釘住兩者一致。合併需改寫一方的輸入型別，收益不明確，故 Defer；T1 驗收順帶加一致性斷言。
 - **F-SUSP-12**：`refreshSolverClosure()` 以 `solverExecution()`（同 childID 第一筆 running）解析，`admit()` 以 `turnExecution()`（唯一且 run／challenge／parent 相符）解析。只有同一 child 同時存在兩筆 running Execution 時兩者才會分歧，現行 resume 規則下未找到可構造路徑，故 Suspected、Defer。
-- **F-TEST-7**：`tests/manual/g-joint-lifecycle.ts`、`d-h7-rpc-stop.ts` 等使用停用角色與舊平台固定 binary 路徑，非 `npm test` 範圍。同類路徑已由 `g-coordinator-stop`、`d-h7-rpc-stop` 契約測試覆蓋；這些腳本保留為歷史證據產生器，不作為現行驗收。
+- **F-TEST-7**：`tests/manual/g-joint-lifecycle.ts`、`d-h7-rpc-stop.ts` 等使用停用角色與舊平台固定 binary 路徑，非 `npm test` 範圍。同類路徑已由 `g-coordinator-stop`、`d-h7-rpc-stop` 契約測試覆蓋；這些腳本原保留為歷史證據產生器，現已移除，原檔見 commit `6a6c214`；`docs/gates/` 的既有證據不變。
 - **F-TEST-13**：`launch-evidence` 的 `does not settle uncertain historical provenance` 以 `deadlineMs: 20` 期待 `deadline_exceeded`。T1 驗收期間於全套並行執行中出現一次 `failed`；該檔單獨重跑兩次、主 session 全套重跑一次均通過。該測試只有 root 會話、未設任何 closure 欄位，不經 T1 改動路徑，判定為既有時序敏感測試；本階段不改，留待測試品質工作處理。
 - **F-LIFE-2（Not a bug）**：重現 Coordinator 停止背景 `domain-solver` 後再送原生「Background task failed」通知，得到 `stopped`／`stop_reply` → `denied: duplicate completion`、一筆 `task.completion.ignored`、無在途工作。工具回覆已是交付，後到通知屬重複，符合 G 設計。V6.1 L2 亦實證 SDK abort 後零 `task.completion.ignored`，觸發前提在 OpenCode `1.19.3` 未出現。
 - **F-STATUS-4（Not a bug）**：任何 `aborted`／`stop_enumerated` 失敗都使 run `status='failed'`（含 run 中途子會話 abort 逾時），程式註明「abort 失敗是清理失敗的證據」。這是失敗時的安全預設，不放寬；`status` 是生命週期狀態，題目是否解出以 completion 紀錄的 `solved` 為準。

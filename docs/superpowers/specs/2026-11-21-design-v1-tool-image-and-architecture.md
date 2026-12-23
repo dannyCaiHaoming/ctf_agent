@@ -89,7 +89,7 @@
 
 ## 6. 驗證結果
 
-全部只用自寫的無害樣本與既有的合成 fixture，不用題目材料；檢查經 launcher 同一條容器路徑（`ToolContainers`＋`JobManager.run`）在會話容器內執行。[映像檢查腳本](../../../tests/manual/tool-image-check.mts) 37 項全數通過；[依賴與執行環境預取檢查腳本](../../../tests/manual/dep-prefetch-check.mts) 21 項與 [Rust crate 檢查腳本](../../../tests/manual/crate-prefetch-check.mts) 8 項全數通過；確定性測試 59 檔 914 項通過，覆蓋 `--tool-image`／`--dep-cache`／`--dep-proxy`／`--dep-timeout-ms`／`--allow-fake-ip-proxy` 參數、獨立預熱入口 [prefetch-cli.ts](../../../apps/launcher/src/prefetch-cli.ts)、`toolSummary`／`formatToolSummary`、`CTF_DEPS` 僅容器白名單與方案 B 解析／真實串流續傳／安全邊界。
+全部只用自寫的無害樣本與既有的合成 fixture，不用題目材料；檢查經 launcher 同一條容器路徑（`ToolContainers`＋`JobManager.run`）在會話容器內執行。[映像檢查腳本](../../../tests/manual/tool-image-check.mts) 37 項全數通過；[依賴與執行環境預取檢查腳本](../../../tests/manual/prefetch-check.mts) 21 項與 [Rust crate 檢查腳本](../../../tests/manual/prefetch-check.mts) 8 項全數通過；確定性測試 59 檔 914 項通過，覆蓋 `--tool-image`／`--dep-cache`／`--dep-proxy`／`--dep-timeout-ms`／`--allow-fake-ip-proxy` 參數、獨立預熱入口 [prefetch-cli.ts](../../../apps/launcher/src/prefetch-cli.ts)、`toolSummary`／`formatToolSummary`、`CTF_DEPS` 僅容器白名單與方案 B 解析／真實串流續傳／安全邊界。
 
 | 問題 | 結果 |
 | --- | --- |
@@ -99,7 +99,7 @@
 | 代價 | 最新映像內容大小約 1.26 GB、磁碟約 4.89 GB；冷建容器約 0.11–0.14 秒；每筆 job 中位數約 0.21 秒（宿主約 3 毫秒）；QEMU 慢約 2 倍 |
 | 清單與環境短表能否送達角色 | `job.run` 讀到的清單雜湊與 launcher 寫入 evidence 的雜湊一致；工具說明在啟用時同時附帶清單路徑與緊湊環境摘要、未啟用時不變 |
 | 方案 B 預取與新映像單題實測（r4） | `EspressoCoffee` 預熱閘門 564 s 完成 317 MB 官方 Espresso JDK 真實下載（含 `Range` `206` 續傳 99.3 MB）並通過無網路容器實測；真實 run 開場 565 ms 命中解包快取並掛載 `/opt/ctf-deps`，40/63 次 `job.run` 直接引用該路徑、0 次 `failed_to_start`，成功編譯測試合法序列化樣本；該題因模型推理限制仍未解出，外部運行時供給缺口已確認關閉（見[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)） |
-| 整題 run | 以腳本化 provider（0 次真實模型呼叫）跑 [G 團隊接線 fixture](../../../tests/manual/g-team-integration.ts) 接新映像 `sha256:7f412f9f9a7b...`（13 個階段全部完成、`gWiring: passed`）：工具映像模式為 3 個用到 job 的會話各建容器、以映像 id 啟動、run 結束後殘留容器為 0；模型收到的所有 `ctf_job_run` 說明均含 `inventoryPath` 與 `inventory.summary`。fixture 不走 `verification.report` 與完成判定 |
+| 整題 run | 以腳本化 provider（0 次真實模型呼叫）跑 G 團隊接線 fixture（`tests/manual/g-team-integration.ts`，已移除，原檔見 commit `6a6c214`） 接新映像 `sha256:7f412f9f9a7b...`（13 個階段全部完成、`gWiring: passed`）：工具映像模式為 3 個用到 job 的會話各建容器、以映像 id 啟動、run 結束後殘留容器為 0；模型收到的所有 `ctf_job_run` 說明均含 `inventoryPath` 與 `inventory.summary`。fixture 不走 `verification.report` 與完成判定 |
 | Linux arm64 Docker Engine | 見第 3 節 |
 | 真實模型是否先讀清單、工具缺口停止是否改變（Q5） | 新映像（Rust 1.100、預取題目 lockfile 的 crate）同題 2 個 run，對照舊映像（Rust 1.75、無預取）與宿主基線各 2 個 run。預取兩次都完成並掛載，量測見第 7 節。清單：1 個 run 由 recon 在第 1 次 job 讀了 `/opt/ctf-tools/inventory.json`；另 1 個 run 已記錄的 job 參數、控制層記錄與 Solver 推理都沒有清單路徑。建置：1 個 run 有 6 個 job 呼叫 `cargo build`，對象是 7 個模型自寫、沒有直接依賴的專案；這 6 個 job 的外層退出碼都是 0，其中 2 個的輸出含編譯錯誤，命令把輸出接進管道，外層 shell 的退出碼不代表 cargo 的結果。7 個 `target/` 中 4 個有 ELF，3 個沒有。沒有辨識到在題目自帶專案目錄執行的 cargo，該處也沒有 `target/`；另 1 個 run 沒有執行 cargo。停止歸因：新映像 environment 1、tool 1，最後的缺口描述都沒提到 Rust、crate、編譯或網路；舊映像 skill 1、tool 1；宿主基線 tool 2。新映像 2 個 run 都沒有提交。只作觀察，不改角色提示；token 與時間見 [gate](../../gates/tool-image-rust-run-20261121/summary.json) |
 | Linux x86_64 宿主（2026-12-12 補記） | 映像改為 x86_64 建置後，同一腳本 40 項全數通過（只跑 1 次）：inventory 為 x86_64、49 項已安裝／4 項待自建；amd64 靜態／動態與 i386 動態執行正確，amd64 與 i386 的 gdb 斷點、讀值、正常結束都成立；amd64 服務原生執行，未經模擬。代價高於 arm64 環境：冷建容器約 0.63–0.69 秒、每筆 job 中位數約 0.72 秒（宿主約 3 毫秒），QEMU 執行 amd64 版迴圈為原生的 1.8 倍。arm64 服務檢查因宿主架構略過 |
@@ -127,7 +127,7 @@
 
 **範圍邊界。** 可用的第三方 crate 只有本次預取成功並掛載的套件與版本。來源目錄對 job 內所有專案可見，模型自寫的程式也只能用到這些版本，其他 crate 不可得；預取失敗或跳過時只有標準庫。工具清單照此寫明：第三方 crate 只有 `/opt/ctf-crates` 裡的那些，目錄只在預取核對成功時存在，不存在時只有標準庫。git 依賴不處理。宿主模式不變。已否決：映像預置常用 crate（難以對上題目 lockfile 的確切版本，映像變大）；job 經代理連套件來源（等於 run 內安裝，要先定 G §5.5 的網路契約）。
 
-**驗證結果（無模型、不用題目專案，[檢查腳本](../../../tests/manual/crate-prefetch-check.mts)，8 項通過）：** 自建樣本專案依賴 serde_json，lockfile v4 共 11 個 crates.io 套件，含 proc-macro 與 `build.rs`。直接放置時預取全數下載並核對（約 0.96 MB、4 秒）；同一專案放在 zip 內也找得到，全部命中快取（0.5 秒）；竄改一個 checksum 時預取失敗、不掛載；沒有 lockfile 時跳過。掛載後，無網路容器內一般的 `cargo build`（不帶 `--offline`）建置並執行成功，不掛載則失敗。原有 28 項映像檢查與 G 團隊 fixture 在新映像上仍通過（清單的 crate 說明改字後重建映像，28 項與上述 8 項再跑一次都通過），fixture 的 run 寫出「跳過」的預取記錄。契約測試另覆蓋 lockfile 解析、選取與去重、checksum 衝突、設定內容與參數。整題 run 也走過掛載路徑：G 團隊 fixture 的 crate 變體把同一樣本專案以 zip 放進材料，launcher 在計時前從歸檔找到 lockfile、11 個套件全部命中快取並掛載，Engineer 在無網路容器內建置並執行成功，run 照常走完。**真實題目的量測（2 個 run，只作觀察）：** RustAction 的 `Cargo.lock`（v4，在附件 zip 內）選出 194 個 crates.io 套件、23.3 MB；冷快取時預取全程 78.5 秒（逐一下載），第二次全部命中快取 4.4 秒；兩次都寫出 2 個掛載點。這 2 個 run 只建置了模型自寫、沒有直接依賴的專案，沒有用到掛載的 crate；真實 run 裡題目專案能否靠預取建置，仍未觀察到。
+**驗證結果（無模型、不用題目專案，[檢查腳本](../../../tests/manual/prefetch-check.mts)，8 項通過）：** 自建樣本專案依賴 serde_json，lockfile v4 共 11 個 crates.io 套件，含 proc-macro 與 `build.rs`。直接放置時預取全數下載並核對（約 0.96 MB、4 秒）；同一專案放在 zip 內也找得到，全部命中快取（0.5 秒）；竄改一個 checksum 時預取失敗、不掛載；沒有 lockfile 時跳過。掛載後，無網路容器內一般的 `cargo build`（不帶 `--offline`）建置並執行成功，不掛載則失敗。原有 28 項映像檢查與 G 團隊 fixture 在新映像上仍通過（清單的 crate 說明改字後重建映像，28 項與上述 8 項再跑一次都通過），fixture 的 run 寫出「跳過」的預取記錄。契約測試另覆蓋 lockfile 解析、選取與去重、checksum 衝突、設定內容與參數。整題 run 也走過掛載路徑：G 團隊 fixture 的 crate 變體把同一樣本專案以 zip 放進材料，launcher 在計時前從歸檔找到 lockfile、11 個套件全部命中快取並掛載，Engineer 在無網路容器內建置並執行成功，run 照常走完。**真實題目的量測（2 個 run，只作觀察）：** RustAction 的 `Cargo.lock`（v4，在附件 zip 內）選出 194 個 crates.io 套件、23.3 MB；冷快取時預取全程 78.5 秒（逐一下載），第二次全部命中快取 4.4 秒；兩次都寫出 2 個掛載點。這 2 個 run 只建置了模型自寫、沒有直接依賴的專案，沒有用到掛載的 crate；真實 run 裡題目專案能否靠預取建置，仍未觀察到。
 
 ### 7.2 通用依賴與白名單官方執行環境預取
 
@@ -145,7 +145,7 @@
 - 產物唯讀掛載至 `/opt/ctf-deps/runtime/<slug>`，透過容器白名單環境變數 `CTF_DEPS=/opt/ctf-deps`（宿主模式不轉發）與 `job.run` 摘要告知角色可用路徑；來源 URL、快取命中與掛載點連同 `crates` 摘要寫入 `evidence/dep-prefetch.json`（並保留原有 `evidence/crate-prefetch.json`）；另提供獨立 0-token 預熱與容器測通入口 [prefetch-cli.ts](../../../apps/launcher/src/prefetch-cli.ts)（`--verify-runtime`）。
 - 維持[核心設計 §1.5](2026-10-22-ctf-agent-design-v1.md#15-工具知識資料與隔離) 其餘原則不變：題面連結絕不擴大求解階段的 HTTP／網路 scope，也不升級為產品指令。
 
-**驗證結果：** [單元契約測試](../../../tests/contract/dep-prefetch.test.ts)（8 項）與 [容器檢查腳本](../../../tests/manual/dep-prefetch-check.mts)（21 項）全數通過，涵蓋直接／zip 內 `pom.xml` 預取與二次快取命中、`.sha256`／`.sha1` 核對與竄改拒絕、容器內 `CTF_DEPS` 與 `javac`/`mvn -o` 讀取掛載倉庫／`settings.xml`、`--allow-fake-ip-proxy` 預設封鎖與顯式放行 `198.18.0.0/15`、分層重定向放行與二跳／非授權域拒絕、真實本機 socket 的 `defaultHttpsStreamTransport` 暫停串流不丟位元組與閒置逾時回歸、有進度續傳／指數退避／`503 Retry-After`、archive magic 核對、已解包快取樹 `unpacked/` 重用、單趟串流 tar 解包以及絕對／越界／剝除逃逸符號連結歸檔拒絕與容器完全回收。`EspressoCoffee` r4 真實驗證進一步證實真實網路 `Range` `206` 續傳 317 MB 歸檔、無網路容器執行與真實 run 565 ms 命中快取且被解題模型正常使用；真實 Maven 多模組預取與跨題解出收益仍待後續觀察。
+**驗證結果：** [單元契約測試](../../../tests/contract/dep-prefetch.test.ts)（8 項）與 [容器檢查腳本](../../../tests/manual/prefetch-check.mts)（21 項）全數通過，涵蓋直接／zip 內 `pom.xml` 預取與二次快取命中、`.sha256`／`.sha1` 核對與竄改拒絕、容器內 `CTF_DEPS` 與 `javac`/`mvn -o` 讀取掛載倉庫／`settings.xml`、`--allow-fake-ip-proxy` 預設封鎖與顯式放行 `198.18.0.0/15`、分層重定向放行與二跳／非授權域拒絕、真實本機 socket 的 `defaultHttpsStreamTransport` 暫停串流不丟位元組與閒置逾時回歸、有進度續傳／指數退避／`503 Retry-After`、archive magic 核對、已解包快取樹 `unpacked/` 重用、單趟串流 tar 解包以及絕對／越界／剝除逃逸符號連結歸檔拒絕與容器完全回收。`EspressoCoffee` r4 真實驗證進一步證實真實網路 `Range` `206` 續傳 317 MB 歸檔、無網路容器執行與真實 run 565 ms 命中快取且被解題模型正常使用；真實 Maven 多模組預取與跨題解出收益仍待後續觀察。
 
 ## 8. 不做的事
 

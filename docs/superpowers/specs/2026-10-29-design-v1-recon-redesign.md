@@ -286,7 +286,7 @@ r16 A 是反例：Recon 准入 31 次、88 次工具，仍沒有 decision 或 ha
 
 這裡評估能否把本節的 closure 用到 Recon 以外的角色；長執行內部停滯本身的取捨見[路線複核](2026-10-25-design-v1-negative-evidence-and-route-review.md) §4。放在這裡的原因是：closure 不需要喚醒 Coordinator，它在 child 自己的下一次工具調用上以拒絕消息出現，child 依收尾工具交回，再由 Coordinator 照既有停滯規則決定。所以推廣只需新增觸發條件，不需要通知路徑、monitor 或 scheduler。
 
-離線重算用 19 個 run（11 個已解出、8 個未解出），只讀 `progress.jsonl` 的結構化欄位與 `state/run.json`。腳本為 `tests/manual/closure-trigger-replay.py`，結果見 [closure-replay-20261107.json](../../gates/run-cost-20261104/closure-replay-20261107.json)。
+離線重算用 19 個 run（11 個已解出、8 個未解出），只讀 `progress.jsonl` 的結構化欄位與 `state/run.json`。腳本為 `tests/manual/closure-trigger-replay.py`（已移除，原檔見 commit `6a6c214`），結果見 [closure-replay-20261107.json](../../gates/run-cost-20261104/closure-replay-20261107.json)。
 
 | 候選 | 結論 | 原因 |
 | --- | --- | --- |
