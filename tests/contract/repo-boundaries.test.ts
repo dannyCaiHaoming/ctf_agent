@@ -83,7 +83,7 @@ export function importsFacade(source: string, facade: string): boolean {
  * V23 §2 `control/` 的分層：每個分層模組只能匯入這裡列出的分層模組（型別匯入與轉匯出也算），不在表中的模組不受限。
  * 檔案不存在的名稱也先列入，建立後即受檢。
  */
-const CONTROL_BASE = ['audit-log', 'control-settings', 'constructor-options', 'usage-ledger'];
+const CONTROL_BASE = ['audit-log', 'control-settings', 'constructor-options', 'usage-ledger', 'time-reserve'];
 const CONTROL_STATES = ['dispatch-state', 'solver-lifecycle', 'resource-ledger'];
 const CONTROL_LAYERS: Readonly<Record<string, readonly string[]>> = {
   ...Object.fromEntries(CONTROL_BASE.map(name => [name, CONTROL_BASE])),
@@ -484,7 +484,7 @@ describe('repo-boundaries: 純函式自檢', () => {
   });
 
   it('control/ 分層：匯入方向', () => {
-    for (const [module, sample] of [['audit-log', "import type { A } from './dispatch-state.js';"], ['control-settings', "export * from './control-facts';"],
+    for (const [module, sample] of [['audit-log', "import type { A } from './dispatch-state.js';"], ['time-reserve', "import type { A } from './solver-lifecycle.js';"], ['control-settings', "export * from './control-facts';"],
       ['dispatch-state', "import { a } from './solver-lifecycle.js';"], ['solver-lifecycle', "const m = await import('./resource-ledger.js');"],
       ['resource-ledger', "type A = import('./control-facts.js').A;"], ['control-facts', "import { a } from './child-flows.js';"],
       ['process-recorder', "import type { A } from './control-facts.js';"], ['child-flows', "export type { A } from './process-recorder.js';"]] as const)

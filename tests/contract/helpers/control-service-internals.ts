@@ -3,6 +3,7 @@ import { ControlService } from '../../../apps/launcher/src/control-service.js';
 import { AuditLog } from '../../../apps/launcher/src/control/audit-log.js';
 import { ControlSettings } from '../../../apps/launcher/src/control/control-settings.js';
 import { DispatchState } from '../../../apps/launcher/src/control/dispatch-state.js';
+import { SolverLifecycle } from '../../../apps/launcher/src/control/solver-lifecycle.js';
 import { UsageLedger } from '../../../apps/launcher/src/control/usage-ledger.js';
 
 /**
@@ -32,7 +33,7 @@ export interface ControlServiceInternals {
   deleteDeclaration: DispatchState['deleteDeclaration'];
   disabledRoles: ControlSettings['disabledRoles'];
   dispatched: DispatchState['dispatched'];
-  executionContextPressure: ControlService['executionContextPressure'];
+  executionContextPressure: SolverLifecycle['executionContextPressure'];
   executionJobs: ControlService['executionJobs'];
   executionTelemetry: ControlService['executionTelemetry'];
   executions: DispatchState['executions'];
@@ -47,7 +48,7 @@ export interface ControlServiceInternals {
   latestCriticNote: ControlService['latestCriticNote'];
   latestPackages: ControlService['latestPackages'];
   latestRedirectSeq: ControlService['latestRedirectSeq'];
-  modelContextLimits: ControlService['modelContextLimits'];
+  modelContextLimits: SolverLifecycle['modelContextLimits'];
   options: ControlService['options'];
   outputSources: ControlService['outputSources'];
   packages: ControlService['packages'];
@@ -56,23 +57,23 @@ export interface ControlServiceInternals {
   processFailures: ControlService['processFailures'];
   publications: ControlService['publications'];
   reachability: ControlService['reachability'];
-  reasoningSteps: ControlService['reasoningSteps'];
+  reasoningSteps: SolverLifecycle['reasoningSteps'];
   receiveCompletion: ControlService['receiveCompletion'];
   record: ControlService['record'];
-  recordUpdates: ControlService['recordUpdates'];
-  registerOutcomeOrder: ControlService['registerOutcomeOrder'];
-  resetSolverStreak: ControlService['resetSolverStreak'];
+  recordUpdates: SolverLifecycle['recordUpdates'];
+  registerOutcomeOrder: SolverLifecycle['registerOutcomeOrder'];
+  resetSolverStreak: SolverLifecycle['resetSolverStreak'];
   resourceTerminalDone: ControlService['resourceTerminalDone'];
   resources: ControlService['resources'];
   roots: ControlService['roots'];
   salvageReady: DispatchState['salvageReady'];
   seq: AuditLog['seq'];
   settleResource: ControlService['settleResource'];
-  settledExperiments: ControlService['settledExperiments'];
+  settledExperiments: SolverLifecycle['settledExperiments'];
   skillRefsHintState: ControlService['skillRefsHintState'];
   skills: ControlService['skills'];
-  solverCheckpoints: ControlService['solverCheckpoints'];
-  solverClosures: ControlService['solverClosures'];
+  solverCheckpoints: SolverLifecycle['solverCheckpoints'];
+  solverClosures: SolverLifecycle['solverClosures'];
   source: ControlService['source'];
   stopChild: ControlService['stopChild'];
   syncCalls: DispatchState['syncCalls'];
@@ -94,12 +95,21 @@ const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; typ
   deleteDeclaration: { field: 'dispatch', type: DispatchState },
   disabledRoles: { field: 'settings', type: ControlSettings },
   dispatched: { field: 'dispatch', type: DispatchState },
+  executionContextPressure: { field: 'solver', type: SolverLifecycle },
   executions: { field: 'dispatch', type: DispatchState },
   getDeclaration: { field: 'dispatch', type: DispatchState },
   httpBodyPacingEnabled: { field: 'settings', type: ControlSettings },
+  modelContextLimits: { field: 'solver', type: SolverLifecycle },
   pending: { field: 'dispatch', type: DispatchState },
+  reasoningSteps: { field: 'solver', type: SolverLifecycle },
+  recordUpdates: { field: 'solver', type: SolverLifecycle },
+  registerOutcomeOrder: { field: 'solver', type: SolverLifecycle },
+  resetSolverStreak: { field: 'solver', type: SolverLifecycle },
   salvageReady: { field: 'dispatch', type: DispatchState },
   seq: { field: 'auditLog', type: AuditLog },
+  settledExperiments: { field: 'solver', type: SolverLifecycle },
+  solverCheckpoints: { field: 'solver', type: SolverLifecycle },
+  solverClosures: { field: 'solver', type: SolverLifecycle },
   syncCalls: { field: 'dispatch', type: DispatchState }
 };
 
