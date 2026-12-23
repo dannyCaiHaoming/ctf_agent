@@ -29,8 +29,23 @@
      - **Gap 4 掃描廣度遮蔽過濾謂詞與時序**：全量掃描「零命中」是否依賴未經核實的腳本篩選條件，或沿用了實作讀碼／Critic 復核之前的舊掃描？
      - **Gap 5 舊主張已審但以未審新主張終止**：Critic 復核舊條目並觸發新方向後，Solver 寫出全新否定條目即耗盡路線並由 Coordinator 提前收尾，而該新否定從未進過 Critic 視野。
 5. **步驟 5 — 獨立第二視角審計與修復分層**
+   - 決定修復落點前，先依 §1.1 判斷阻塞是否來自 harness 自身的舊設計；若是，先完成根源審查，再套用下面的分層順序。
    - 重要歸因交由只讀獨立審查核對四項：時間線 `seq` 保真度、宣稱證據邊界、通用機制缺口與單題過擬合的劃界、以及是否存在題後答案外洩。
    - 決定修復落點時依優先順序分層：**宿主機械呈現與時序／出處訊號 → 工作簿結構與角色契約 → 通用方法資產（嚴禁單題指紋）**；若位置已有同義規則且多次失效，不再原地疊加提示詞（依 `AGENTS.md` 與既有設計結論）。
+
+### 1.1 根源審查訊號：何時不該繼續修補
+
+上述五步找出「哪裡卡住」，本節判斷「卡住的機制本身是否還該存在」。出現下列任一訊號時，依 [開發手冊 §4 Step 0](multi-model-arch-dev-workflow.md#step-0根源審查先決定該不該修這個機制再決定怎麼修) 做完整根源審查，再決定保留、改寫、取代或移除：
+
+| 可觀察訊號 | 可能代表什麼 | 先查什麼 |
+| --- | --- | --- |
+| 同一終態或失敗訊號跨多個 `HEAD` 重複出現，期間已修過 | 補丁沒有改變造成問題的預設行為 | 列出每次補丁改變的是預設行為，還是只增加檢查與紀錄 |
+| 閘門或要求被滿足，但其後沒有新的 `http`／`job` 執行 | 閘門檢查的是紀錄，不是實際工作 | 用 `seq` 核對閘門前後的已結算實驗 |
+| 為解決此問題新增的機制在 run 中觸發 0 次 | 機制放錯層級，或觸發條件不涵蓋這種執行形態；也可能只是未曝露 | 確認壓力條件是否出現過，再查觸發點位於根會話還是子 execution |
+| 宿主判定為 `unknown`／失敗，但原始事件顯示正常交付 | 判定規則依賴的引擎行為已改變 | 用脫敏事件序列對照規則引入時的前提 |
+| 長跑 profile 必須關閉某項保護才能運作 | 保護的代價或粒度不適合現在的執行長度 | 查該保護引入時的時限、會話長度與上下文條件 |
+
+每個訊號都有其他解釋，只用來啟動審查，不能單獨當作結論。單題解不出、路線被否定或題目較難，不構成 harness 設計有誤的證據。
 
 ---
 
@@ -49,6 +64,7 @@
 | **P9** | 回寫缺口與 `answered` 出口過寬 | `assumed` 前提被同 run 實測推翻卻未 `supersedes` 舊否定；`answered` 理由把局部結果寫成全域排除 | `ac5a1bc0` `r3`（#234 與 #360 並存）、`ezoj` `r3`（#1022） | [未測即否定設計 §6](superpowers/specs/2026-11-29-design-v1-unverified-premise-refutation.md#6-待決定)（已記錄為殘餘缺口，續作候選） | 已記錄於設計待決項；未實作 |
 | **P10** | Critic 多子項流失與跨輪失憶 | Critic 1 `redirect` 含多項要求，下游做一漏一；Critic 2 新會話僅見單筆 `latestCritic` 未追查前任未完成必查項 | `EspressoCoffee` `r17`（seq 1480 要求讀實作遭漏做，Critic 2 seq 1788 未追查） | [角色復核閉環與協調流程優化](superpowers/specs/2026-12-04-design-v1-role-review-and-coordination-closure.md)（C1/C3 `reviewed_ids`、`required_checks`、按題 `criticHistory`；M1 拆寫工作簿 `questions`） | 已落地並通過無模型契約驗收（`164ad372`）；行為待真實 run |
 | **P11** | `facts→facts` 暗改口與條件式預准停止繞過再審 | `facts` 以 `supersedes` 收窄後直接當反向全量否定（折疊後 Critic 看不見改口來源）；且沿用前次 Critic 條件式語句在 `unreviewed_refutations>0` 下提前停止 | `EspressoCoffee` `r17`（#185→#190→#192；Critic 2 seq 1788 條件式語句後 #203 帶舊 ref 仍於 seq 1867 停） | [角色復核閉環與協調流程優化](superpowers/specs/2026-12-04-design-v1-role-review-and-coordination-closure.md)（C2 `supersedes_id`／`tested_premises`、C3 禁條件式預准停止、M2 前提翻轉新建會話、M3 禁繞過 `unreviewed_refutations`） | 已落地並通過無模型契約驗收（`164ad372`）；行為待真實 run |
+| **P12** | 前提過期或預設錯位的機制被逐版修補 | 同一失敗訊號跨版本再現；閘門通過後無新實驗；新機制觸發 0 次；宿主判定與原始事件不符 | `ezbean` V18／V19（停止理由與 stop gate 只檢查紀錄）、V19／V21（續寫與工具步驟被判 `multiple_assistants`；V21 `hostRounds: 0`） | §1.1 與 [開發手冊 Step 0](multi-model-arch-dev-workflow.md#step-0根源審查先決定該不該修這個機制再決定怎麼修)；實例見 [V21 宿主管理 run 生命週期](superpowers/specs/2026-12-22-design-v21-host-owned-run-lifecycle.md)、[V22 §1 設計歷史與替代方案](superpowers/specs/2026-12-23-design-v22-child-attribution-checkpoints-and-callback-observability.md#1-設計歷史前提變遷與替代方案評估) | V21／V22 已落地並通過無模型驗收；解題收益待真實 run |
 
 ---
 
@@ -66,12 +82,13 @@
 
 ## 4. 後續新增經驗追加模板
 
-遇到新的未解題或新一類失敗形態時，先在[逐題題解分析](superpowers/analysis/2026-11-26-ctf-challenge-analyses.md)記錄該題事實，再按下列五欄格式向本手冊第 2 節追加一行或於文末補記條目：
+遇到新的未解題或新一類失敗形態時，先在[逐題題解分析](superpowers/analysis/2026-11-26-ctf-challenge-analyses.md)記錄該題事實，再按下列六欄格式向本手冊第 2 節追加一行或於文末補記條目：
 
 ```markdown
 - **模式 ID／名稱**：P<序號>（<簡短失敗形態>）
 - **結構化觸發訊號**：<progress.md / progress.jsonl / workbook 可機械觀測到的 seq／計數／狀態組合>
 - **誤判與混淆排除**：<核對過的時間順序、對照條件與不構成因果的部分>
+- **根源類別與引入來源**：<開發手冊 Step 0 的類別；引入 commit／spec、當時前提與現況；查不到寫 unknown；非 harness 問題寫不適用>
 - **歸屬分層與設計連結**：<宿主機械層 / 工作簿與角色契約 / 通用知識資產，連至對應 specs/ 檔>
 - **驗收判據與邊界**：<無模型契約測試覆蓋點 + 需真實 run 才能驗證的行為指標>
 ```

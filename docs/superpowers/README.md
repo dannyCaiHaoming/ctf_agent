@@ -12,6 +12,7 @@
 - 复盘未解题、排查失败时序或积累跨题通用经验：读 [未解题诊断与能力缺口复盘手册](../unsolved-challenge-diagnosis-playbook.md)（纯工程模式手册，永不注入产品运行上下文）。
 - 复用多模型做题（实验模式跑题与只读复盘）流程（实验与只读复盘角色固定为 OpenCode DeepSeek V4.1 Flash High）、边界授权／受审快照锁定、并发与 worktree 隔离及解决后成效校验 SOP：读 [多模型做题工作流手册](../multi-model-solving-workflow.md)（纯工程模式手册，永不注入产品运行上下文；离线核对脚本见 `tests/manual/post-fix-verify.py`）。
 - 复用多模型开发流程（OpenCode DeepSeek V4.1 Flash Max 流程控制 → Gemini 4 Neon 方案设计 → Codex GPT 6.3 Astra 审核 → Claude Opus 5.6 High 优先实作，Claude 安全拦截回退 OpenCode DeepSeek V4.1 Flash Max，含【强制工程边界声明】）：读 [多模型开发工作流手册](../multi-model-arch-dev-workflow.md)（纯工程模式手册，永不注入产品运行上下文）。
+- 准备修补既有机制，或同一失败在修复后再次出现：先做 [开发手册 §4 Step 0 根源审查](../multi-model-arch-dev-workflow.md#step-0根源審查先決定該不該修這個機制再決定怎麼修)，确认引入来源、当时前提与替代方案，再决定保留、改写、取代或移除。
 - 需要核对失败、版本或原始证据：沿 design 指定的位置读取必要记录，不默认加载整个 gates 或 run。历史迁移文档不作为当前任务清单。
 - 修改开发代码或想理解产品运行与控制流：读 [TypeScript 优化与开发准则](../development/typescript-guidelines.md) 与 [产品运行与控制流导览](../development/run-lifecycle.md)；第三方开发 Skill（`typescript-clean-code`、`typescript-skill`，来源与固定 commit 见 [UPSTREAM.md](../../.claude/skills/UPSTREAM.md)）仅开发使用，不进入 `product/`。
 

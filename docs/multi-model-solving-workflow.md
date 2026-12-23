@@ -2,7 +2,7 @@
 
 > 定位：本手冊記錄本倉庫「架構調整／流程迭代 → 契約驗收 → 實驗模式跑題驗證 → 解決後成效校驗」的授權與獨立驗收邊界、版本快照鎖定、並發與開發隔離及離線核對 SOP。本文件屬開發工程手冊，**永不注入產品運行上下文**。
 >
-> **與開發手冊的職責切分**：本手冊管「**實驗模式跑題、唯讀復盤與何時核對、誰能放行、怎麼隔離**」；純代碼／程式架構優化與工程角色分工（OpenCode DeepSeek V4.1 Flash Max 流程控制、Gemini 4 Neon 方案設計、Codex GPT 6.3 Astra 審核、Claude Opus 5.6 實作，Claude 被攔截則回退 OpenCode DeepSeek V4.1 Flash Max）見 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md)；具體失敗模式目錄（`P1–P11`）、結構化訊號定義與誤判案例見 [未解題診斷與能力缺口復盤手冊](unsolved-challenge-diagnosis-playbook.md)，三份手冊互指而不重複維護。
+> **與開發手冊的職責切分**：本手冊管「**實驗模式跑題、唯讀復盤與何時核對、誰能放行、怎麼隔離**」；純代碼／程式架構優化與工程角色分工（OpenCode DeepSeek V4.1 Flash Max 流程控制、Gemini 4 Neon 方案設計、Codex GPT 6.3 Astra 審核、Claude Opus 5.6 實作，Claude 被攔截則回退 OpenCode DeepSeek V4.1 Flash Max）見 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md)；具體失敗模式目錄（`P1–P12`）、結構化訊號定義與誤判案例見 [未解題診斷與能力缺口復盤手冊](unsolved-challenge-diagnosis-playbook.md)，三份手冊互指而不重複維護。
 
 ## 1. 角色與模型分工（T3 Code `delegate_task`）
 
@@ -53,14 +53,16 @@
 - 按 [未解題診斷手冊 §1](unsolved-challenge-diagnosis-playbook.md#1-五步診斷流程先結構後機制防止事後歸因偏差) 先讀 `run-report.md`、`post-run-diagnosis.md`、`progress.jsonl` 與 `control-audit.json` 結構化欄位（`seq`、`elapsedMs`、`role`、`kind`、`op`、`facts`），不把整段 raw transcript 或 payload 讀入工程會話。
 - 若需查證特定執行期行為，派一個唯讀 `opencode`（**OpenCode DeepSeek V4.1 Flash High**）研究子任務抽取去敏流程事實。
 - 涉及機制取捨前，先查 `docs/superpowers/analysis/` 既有開源調研，標明來源等級。
+- **定位到 harness 側阻塞後、撰寫修復設計前**，依 [開發手冊 §4 Step 0](multi-model-arch-dev-workflow.md#step-0根源審查先決定該不該修這個機制再決定怎麼修) 做根源審查：這個機制是何時、為何引入，前提現在是否仍成立，有沒有比繼續修補更好的方案。先用[診斷手冊 §1.1](unsolved-challenge-diagnosis-playbook.md#11-根源審查訊號何時不該繼續修補) 的訊號判斷是否需要完整審查。404、登入失敗或單條路線被否定屬正常解題回饋，不進入這項審查。
 
 ### Step 2：驗收預期與修正設計定稿
 - 主控將分析結論與設計初稿寫入 `/tmp/ctf-goal/<tag>-workflow-design-draft.md`，並**為每項修復事先留下一行可被推翻的驗收預期**（Step 5 須用同一行回填）：
 
-  | 修復 ID（對應模式） | 原失敗訊號 | 有效觀察條件（分母） | 預期改變 | 不應回歸項 |
-  | --- | --- | --- | --- | --- |
-  | 例：`r24-ref-diff`（`P2`） | `refsDeliv == 0` 或換路後漏送新 ref | 存在活躍工作簿且發生換路／redirect 的 run | 對應 run 均觸發送達且 `refsDeliv >= 1` | 既有 `method_index` 體積上限與首輪正常路徑 |
+  | 修復 ID（對應模式） | 根源類別與引入來源 | 原失敗訊號 | 有效觀察條件（分母） | 預期改變 | 不應回歸項 |
+  | --- | --- | --- | --- | --- | --- |
+  | 例：`r24-ref-diff`（`P2`） | `<Step 0 類別>`；`<引入 commit／spec>` | `refsDeliv == 0` 或換路後漏送新 ref | 存在活躍工作簿且發生換路／redirect 的 run | 對應 run 均觸發送達且 `refsDeliv >= 1` | 既有 `method_index` 體積上限與首輪正常路徑 |
 
+- 「不應回歸項」須包含原機制當初要防止的問題。根源類別為「證據不足」時，本輪只補觀測或探針，不寫修復。
 - 若本輪涉及產品或宿主程式碼修改，方案設計、審核與實作一律依 [多模型開發工作流手冊](multi-model-arch-dev-workflow.md) 執行（Gemini 4 Neon 方案設計 → Codex GPT 6.3 Astra 審核 → Claude Opus 5.6 實作；Claude 被攔截或服務中斷則依開發手冊 §3 回退 OpenCode DeepSeek V4.1 Flash Max）。屬 A 級變更時，Codex 審核前須依開發手冊 §2.1 附上**《強制工程邊界聲明》**並同步確認使用者授權。
 - 吸收審查或核對意見、砍掉過擬合與低依據改動，寫入定稿規格 `/tmp/ctf-goal/<tag>-workflow-design-final.md`。
 
@@ -103,6 +105,7 @@
   - **按條目去重與例外抽核**：對非阻擋警語（如 `P6` `tested_non_exec`）須按條目去重，區分「首次提醒／已更正／直到終態仍被引用」；對允許的例外出口（如 `closures > 0` 且 `critic == 0` 附 `skip_review_reason`）須人工抽核當時有無應審條目與紀錄依據。
   - **橫向無回歸**：除原失敗題外，至少確認一條原本正常的路徑未出現回歸。
 - **升級與回退判準**：
+  - **原失敗訊號再現**：在有效分母內再次出現時，先回到 Step 0 重新審查原機制的前提與補丁史，不直接在同一位置加下一個補丁；分母為 0 記「未曝露」，不能據此判定修復有效或無效。
   - **必成立契約**（如版本一致、Critic 視圖不截斷）：出現 **1 筆可重現反例**即判定未成立。
   - **非阻擋警語**（如 `tested_non_exec`）：反覆再現先觸發成效復核；**僅當同時滿足「宿主可信欄位可精準判定＋正當例外可辨識＋合成測試同時覆蓋原失敗與合法反例」**時，才提議升格為硬約束；涉及語義判斷保留人工抽核。
   - **確認既有契約回歸或超出授權版本**：立即停用該版本作為驗收基準，保留原始紀錄並退回上一個已審版本。
