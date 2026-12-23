@@ -134,6 +134,8 @@ export interface ReleaseProfile {
     /** V3 §2.1.1: per-request model limits in ms (safe integers 1..2147483647, never false). Header and stream-idle limits must not exceed the request limit.
      * Configured values override every declared provider's OpenCode `timeout`/`headerTimeout`/`chunkTimeout`. Absent keeps the engine defaults. */
     modelRequestTimeoutMs?: number; modelHeaderTimeoutMs?: number; modelStreamIdleTimeoutMs?: number;
+    /** V22 §3.1: ms (safe integer 10000..2147483647, at most modelRequestTimeoutMs when both are set) one request may keep streaming reasoning without any text or tool output. Absent means off. */
+    modelReasoningTimeoutMs?: number;
     /** V3 §2.1.1: provider retries tolerated per request (safe integer 0..10). Absent: 0 when any model timeout is set, otherwise no interception. */
     maxProviderRetries?: number;
     /** V4 §2.5: reliability stops of non-root child sessions isolated before the run stops (safe integer 0..10, 0 disables isolation). Absent: 2 when any model timeout or maxProviderRetries is set, otherwise unused. */
@@ -208,10 +210,10 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   const requiredBudgetKeys = ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens'];
   const httpBudgetKeys = ['httpRatePerSecond', 'httpBurst', 'maxHttpHops'];
   const allowedBudgetKeys = new Set([...requiredBudgetKeys, ...httpBudgetKeys, 'allowHttpBatch', 'allowHttpBodyPacing', 'allowCallbackRespond', 'allowCallbackHttpStatic', 'callbackMaxActivePerSession', 'targetUnreachableRefusals', 'targetUnreachableSpanMs', 'reconMaxModelCalls', 'reconClosureReserve', 'solverStagnationThreshold', 'solverClosureReserveMs', 'solverClosureAfterModelCalls', 'solverClosureNoCandidateReserveMs', 'solverClosureAfterTurnMs', 'solverClosureGraceCalls', 'solverClosureGraceMs',
-    'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification',
+    'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'modelReasoningTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops', 'requireVerification',
     'minDispatchRemainingMs', 'allowAsyncJobs', 'allowParallelStaticAnalysis', 'staticAnalystMaxModelCalls', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary',
     'verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode', 'roleMaxOutputTokens', 'maxRootContinuations',
-    'contextPressureWarnRatio', 'contextPressureMinMaxTokens', 'contextClosureMinOutputTokens']);
+    'contextPressureWarnRatio', 'contextPressureMinMaxTokens', 'contextClosureMinOutputTokens', ...CHECKPOINT_AND_REASONING_BUDGET_KEYS]);
   for (const key of Object.keys(budget)) {
     if (!allowedBudgetKeys.has(key)) throw new Error(`unknown budget field ${key}`);
   }
@@ -266,6 +268,8 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (modelReliability) throw new Error(`invalid ${modelReliability}`);
   const hardening = hardeningBudgetError(budget);
   if (hardening) throw new Error(`invalid ${hardening}`);
+  const checkpoint = checkpointAndReasoningBudgetError(budget);
+  if (checkpoint) throw new Error(`invalid ${checkpoint}`);
   if (profile.deployment !== undefined) assertDeploymentSettings(profile.deployment);
 }
 
@@ -293,6 +297,25 @@ export interface HardeningBudget {
    * (`context_pressure`), resuming such a session by task_id is refused, and a declared model output limit at or below it blocks the launch. Absent keeps all behaviour.
    */
   contextClosureMinOutputTokens?: number;
+  /** V22 §3.1: primary model calls (2..200) of one domain-solver execution after which its hand-off checkpoint is due. */
+  solverCheckpointAfterModelCalls?: number;
+  /** V22 §3.1: wall-clock ms (10000..3600000) since the execution was dispatched after which its checkpoint is due. */
+  solverCheckpointAfterTurnMs?: number;
+  /** V22 §3.1: true makes a confirmed compaction raise the checkpoint while the execution has no workbook write covering its experiments; needs `context.workbook`. */
+  solverCheckpointOnCompactionWithoutWorkbook?: boolean;
+  /**
+   * V22 §3.1: primary calls (1..20) still admitted after the checkpoint was presented; the next one enters closure (`checkpoint_grace_exhausted`).
+   * Requires a call, wall-clock or compaction (=== true) trigger. Absent keeps the checkpoint a reminder only.
+   */
+  solverCheckpointGraceCalls?: number;
+  /** V22 §3.1: reasoning ms (10000..600000) at which one primary call counts as a heavy reasoning step. */
+  heavyReasoningStepMs?: number;
+  /** V22 §3.1: reported reasoning tokens (1000..131072) at which one primary call counts as a heavy reasoning step. */
+  heavyReasoningStepTokens?: number;
+  /** V22 §3.1: consecutive heavy reasoning steps (1..20) that raise the checkpoint; requires a heavy step threshold. */
+  solverCheckpointHeavyReasoningStreak?: number;
+  /** V22 §3.1: summed duration in ms (30000..3600000) of an execution's heavy reasoning steps that raises the checkpoint; requires a heavy step threshold. */
+  solverCheckpointHeavyReasoningTotalMs?: number;
 }
 export const ROLE_MAX_OUTPUT_TOKENS = { min: 256, max: 131_072 } as const;
 export const MAX_ROOT_CONTINUATIONS_LIMIT = 5;
@@ -328,6 +351,35 @@ export function hardeningBudgetError(budget: Readonly<Partial<Record<'maxToolJob
   return undefined;
 }
 
+/** V22 §3.1: allowed safe-integer ranges of the checkpoint and heavy reasoning budget; every absent key keeps the existing behaviour. */
+export const CHECKPOINT_AND_REASONING_LIMITS = {
+  solverCheckpointAfterModelCalls: { min: 2, max: 200 },
+  solverCheckpointAfterTurnMs: { min: 10_000, max: 3_600_000 },
+  solverCheckpointGraceCalls: { min: 1, max: 20 },
+  heavyReasoningStepMs: { min: 10_000, max: 600_000 },
+  heavyReasoningStepTokens: { min: 1_000, max: 131_072 },
+  solverCheckpointHeavyReasoningStreak: { min: 1, max: 20 },
+  solverCheckpointHeavyReasoningTotalMs: { min: 30_000, max: 3_600_000 }
+} as const satisfies Partial<Record<keyof HardeningBudget, { min: number; max: number }>>;
+const CHECKPOINT_AND_REASONING_BUDGET_KEYS = [...Object.keys(CHECKPOINT_AND_REASONING_LIMITS) as Array<keyof typeof CHECKPOINT_AND_REASONING_LIMITS>,
+  'solverCheckpointOnCompactionWithoutWorkbook'] as const;
+/** V22 §3.1 checks shared by the loader and the control service; returns the offending field. */
+export function checkpointAndReasoningBudgetError(budget: Readonly<Partial<Record<typeof CHECKPOINT_AND_REASONING_BUDGET_KEYS[number], unknown>>>): string | undefined {
+  for (const [key, { min, max }] of Object.entries(CHECKPOINT_AND_REASONING_LIMITS) as Array<[keyof typeof CHECKPOINT_AND_REASONING_LIMITS, { min: number; max: number }]>) {
+    const v = budget[key];
+    if (v !== undefined && !(typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max)) return `budget.${key}`;
+  }
+  const onCompaction = budget.solverCheckpointOnCompactionWithoutWorkbook;
+  if (onCompaction !== undefined && typeof onCompaction !== 'boolean') return 'budget.solverCheckpointOnCompactionWithoutWorkbook';
+  // A grace without a trigger that can fire would be a limit that never applies; an explicit `false` is no trigger.
+  if (budget.solverCheckpointGraceCalls !== undefined && budget.solverCheckpointAfterModelCalls === undefined
+    && budget.solverCheckpointAfterTurnMs === undefined && onCompaction !== true) return 'budget.solverCheckpointGraceCalls';
+  if (budget.heavyReasoningStepMs === undefined && budget.heavyReasoningStepTokens === undefined) {
+    for (const key of ['solverCheckpointHeavyReasoningStreak', 'solverCheckpointHeavyReasoningTotalMs'] as const) if (budget[key] !== undefined) return `budget.${key}`;
+  }
+  return undefined;
+}
+
 /** V14 checks of the optional concurrency budget, shared by the loader and the control service; returns the offending field. */
 export function concurrencyBudgetError(budget: Readonly<Partial<Record<'allowAsyncJobs'|'allowParallelStaticAnalysis'|'allowCriticSettledOutputRead'|'allowIsolationSalvageSummary'|'minDispatchRemainingMs'|'staticAnalystMaxModelCalls', unknown>>>): string | undefined {
   for (const key of ['allowAsyncJobs', 'allowParallelStaticAnalysis', 'allowCriticSettledOutputRead', 'allowIsolationSalvageSummary'] as const) {
@@ -357,10 +409,14 @@ export function solverClosureGraceBudgetError(budget: Readonly<Partial<Record<'s
 
 /** Node.js setTimeout safe upper bound (32-bit); larger values degrade to 1 ms. */
 export const MODEL_TIMER_MAX_MS = 2_147_483_647;
+/** V22 §3.1: least `budget.modelReasoningTimeoutMs`; a shorter limit would stop ordinary reasoning. */
+export const MODEL_REASONING_TIMEOUT_MIN_MS = 10_000;
 /** V3 §2.1.1 checks of the optional model reliability budget; returns the offending field. */
-export function modelReliabilityBudgetError(budget: Readonly<Partial<Record<'modelRequestTimeoutMs'|'modelHeaderTimeoutMs'|'modelStreamIdleTimeoutMs'|'maxProviderRetries'|'maxChildReliabilityStops', unknown>>>): string | undefined {
+export function modelReliabilityBudgetError(budget: Readonly<Partial<Record<'modelRequestTimeoutMs'|'modelHeaderTimeoutMs'|'modelStreamIdleTimeoutMs'|'modelReasoningTimeoutMs'|'maxProviderRetries'|'maxChildReliabilityStops', unknown>>>): string | undefined {
   const timer = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= MODEL_TIMER_MAX_MS;
   for (const key of ['modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs'] as const) if (budget[key] !== undefined && !timer(budget[key])) return `budget.${key}`;
+  const reasoning = budget.modelReasoningTimeoutMs;
+  if (reasoning !== undefined && !(timer(reasoning) && (reasoning as number) >= MODEL_REASONING_TIMEOUT_MIN_MS)) return 'budget.modelReasoningTimeoutMs';
   const retries = budget.maxProviderRetries;
   if (retries !== undefined && (typeof retries !== 'number' || !Number.isSafeInteger(retries) || retries < 0 || retries > 10)) return 'budget.maxProviderRetries';
   const childStops = budget.maxChildReliabilityStops;
@@ -368,6 +424,7 @@ export function modelReliabilityBudgetError(budget: Readonly<Partial<Record<'mod
   const request = budget.modelRequestTimeoutMs as number | undefined;
   if (request !== undefined && budget.modelHeaderTimeoutMs !== undefined && (budget.modelHeaderTimeoutMs as number) > request) return 'budget.modelHeaderTimeoutMs';
   if (request !== undefined && budget.modelStreamIdleTimeoutMs !== undefined && (budget.modelStreamIdleTimeoutMs as number) > request) return 'budget.modelStreamIdleTimeoutMs';
+  if (request !== undefined && reasoning !== undefined && (reasoning as number) > request) return 'budget.modelReasoningTimeoutMs';
   return undefined;
 }
 

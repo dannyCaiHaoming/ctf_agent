@@ -7,16 +7,20 @@ import { sanitizeCacheTokens, validTokens, type CacheTokens, type UsageInfo } fr
 export const safeId = (value: unknown): string | null => typeof value === 'string' && /^[\w.-]{1,128}$/.test(value) ? value : null;
 export const safeTime = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 export const safeAttempt = (value: unknown): number | null => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000 ? value : null;
+const safeAdmitNo = (value: unknown): number | null => typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : null;
 export const safeFinish = (value: unknown): string | null => typeof value === 'string' && /^[a-z][a-z_-]{0,31}$/.test(value) ? value : null;
 export const safeErrorName = (value: unknown): string | null => typeof value === 'string' && /^[A-Za-z][A-Za-z]{0,63}$/.test(value) ? value : null;
 
 export type ModelEvent =
-  | { kind: 'status'; status: 'idle' | 'busy' | 'retry'; attempt?: number; next?: number; hint?: string; timeoutHint?: boolean; statusCode?: number }
+  | { kind: 'status'; status: 'idle' | 'busy' | 'retry'; messageID?: string; attempt?: number; next?: number; hint?: string; timeoutHint?: boolean; statusCode?: number }
   | { kind: 'session_error'; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean }
   | { kind: 'message'; messageID: string; parentID?: string; created?: number; completed?: number; finish?: string; errorName?: string; statusCode?: number;
       isRetryable?: boolean; hint?: string; timeoutHint?: boolean; tokens?: { input: number; output: number; reasoning: number; cache?: CacheTokens } }
   | { kind: 'retry_part'; messageID?: string; attempt?: number; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean }
-  | { kind: 'stream_activity'; messageID?: string; partType?: string }
+  /** `admitNo` and `attempt` come together, and only when the plugin tied the raw event to that admission and attempt (V22 §3.3). */
+  | { kind: 'stream_activity'; messageID?: string; partType?: string; admitNo?: number; attempt?: number }
+  /** V22 §3.3: first reasoning or first output of one admission attempt; carries no text and is never throttled. */
+  | { kind: 'stream_phase'; phase: 'reasoning' | 'output'; messageID?: string; admitNo: number; attempt: number }
   /** V20 §4.3: terminal fact of the engine's compaction (no summary text, no message id); it only ever concerns the session's latest compaction call. */
   | { kind: 'compaction'; status: 'ended' | 'failed'; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean;
       tokens?: { input: number; output: number; reasoning: number; cache?: CacheTokens } };
@@ -34,7 +38,7 @@ export function parseModelEvent(raw: unknown): ModelEvent | undefined {
   switch (b.kind) {
     case 'status': {
       if (b.status !== 'idle' && b.status !== 'busy' && b.status !== 'retry') return undefined;
-      return { kind: 'status', status: b.status, ...(safeAttempt(b.attempt) !== null ? { attempt: safeAttempt(b.attempt)! } : {}),
+      return { kind: 'status', status: b.status, ...(b.status === 'retry' && safeId(b.messageID) ? { messageID: safeId(b.messageID)! } : {}), ...(safeAttempt(b.attempt) !== null ? { attempt: safeAttempt(b.attempt)! } : {}),
         ...(safeTime(b.next) !== null ? { next: safeTime(b.next)! } : {}), ...(common.hint ? { hint: common.hint } : {}),
         ...(common.timeoutHint ? { timeoutHint: true } : {}),
         ...(common.statusCode !== undefined ? { statusCode: common.statusCode } : {}) };
@@ -51,8 +55,17 @@ export function parseModelEvent(raw: unknown): ModelEvent | undefined {
     }
     case 'retry_part': return { kind: 'retry_part', ...(safeId(b.messageID) ? { messageID: safeId(b.messageID)! } : {}),
       ...(safeAttempt(b.attempt) !== null ? { attempt: safeAttempt(b.attempt)! } : {}), ...common };
-    case 'stream_activity': return { kind: 'stream_activity', ...(safeId(b.messageID) ? { messageID: safeId(b.messageID)! } : {}),
-      ...(typeof b.partType === 'string' && /^[a-z][a-z_-]{0,31}$/.test(b.partType) ? { partType: b.partType } : {}) };
+    case 'stream_activity': {
+      const admitNo = safeAdmitNo(b.admitNo), attempt = safeAttempt(b.attempt);
+      return { kind: 'stream_activity', ...(safeId(b.messageID) ? { messageID: safeId(b.messageID)! } : {}),
+        ...(typeof b.partType === 'string' && /^[a-z][a-z_-]{0,31}$/.test(b.partType) ? { partType: b.partType } : {}),
+        ...(admitNo !== null && attempt !== null ? { admitNo, attempt } : {}) };
+    }
+    case 'stream_phase': {
+      const admitNo = safeAdmitNo(b.admitNo), attempt = safeAttempt(b.attempt);
+      if (b.phase !== 'reasoning' && b.phase !== 'output' || admitNo === null || attempt === null) return undefined;
+      return { kind: 'stream_phase', phase: b.phase, ...(safeId(b.messageID) ? { messageID: safeId(b.messageID)! } : {}), admitNo, attempt };
+    }
     case 'compaction': {
       if (b.status !== 'ended' && b.status !== 'failed') return undefined;
       const t = b.tokens && typeof b.tokens === 'object' ? b.tokens as UsageInfo['tokens'] : undefined;

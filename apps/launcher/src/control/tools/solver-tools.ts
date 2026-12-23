@@ -15,7 +15,7 @@ import { redactProgressText } from '../../progress-ledger.js';
 import { fixEvidence } from '../../verification-results.js';
 import { diffWorkspace, listWorkspace, readWorkspace, searchWorkspace, splitWorkspacePath, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceViewResult } from '../../workspace-tools.js';
 import type { ControlHost } from '../host.js';
-import { PROCESS_RECORDING_ROLES, HTTP_BATCH_MAX, callbackSessionActiveHint, transportHint, ControlDenied } from '../policy.js';
+import { PROCESS_RECORDING_ROLES, HTTP_BATCH_MAX, callbackArgHint, callbackSessionActiveHint, transportHint, ControlDenied } from '../policy.js';
 import type { Binding, Preparation, Resource } from '../types.js';
 import { readCriticArtifact } from './critic-reader.js';
 
@@ -24,6 +24,8 @@ export interface SolverToolCall {
   binding: Binding;
   name: string;
   args: Record<string, unknown>;
+  /** 未經預設值處理的 args；只給 callback.create 的解析器，才能分辨省略與明確的 null／陣列。 */
+  rawArgs: unknown;
   call: string;
   operation: Resource;
   duration: number;
@@ -32,7 +34,7 @@ export interface SolverToolCall {
 }
 
 export async function runSolverTool(control: ControlHost, solverCall: SolverToolCall): Promise<unknown> {
-  const { binding, name, args, call, operation, duration, pinnedScope, terminalDone } = solverCall;
+  const { binding, name, args, rawArgs, call, operation, duration, pinnedScope, terminalDone } = solverCall;
   let keep = false;
   try {
     if (control.criticArtifactRead(binding, name)) {
@@ -46,7 +48,9 @@ export async function runSolverTool(control: ControlHost, solverCall: SolverTool
     await control.createRoots(binding, roots);
     operation.controller.signal.throwIfAborted(); control.live(binding);
     // Preparation can await while another model admission crosses the boundary. No exploration has started yet.
-    control.checkReconTool(binding, name);
+    // The check may enter closure or raise a checkpoint, so it runs inside the state queue; nothing starts if the call was stopped meanwhile.
+    await control.serial(() => { operation.controller.signal.throwIfAborted(); control.live(binding); control.checkReconTool(binding, name); });
+    operation.controller.signal.throwIfAborted(); control.live(binding);
     let result: unknown;
     if (name === 'http.request') {
       const { adapter, target } = control.httpAdapter(binding, roots);
@@ -254,7 +258,7 @@ export async function runSolverTool(control: ControlHost, solverCall: SolverTool
       if ((args.responses !== undefined || args.tcp_framing !== undefined) && control.options.budget.allowCallbackRespond !== true) throw new ControlDenied('callback respond disabled');
       if ((args.http_response !== undefined || args.http_routes !== undefined) && !(control.options.budget.allowCallbackHttpStatic === true && control.explicitDeploymentMode === 'local-docker' &&
         control.deployment.callback?.policy === 'allowed' && control.deployment.callback.backend === 'local-listener')) throw new ControlDenied('callback http static disabled');
-      result = await control.callbacks.create({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID, callbacksDir: roots.callbacksDir ?? '' }, args, operation.controller.signal);
+      result = await control.callbacks.create({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID, callbacksDir: roots.callbacksDir ?? '' }, rawArgs, operation.controller.signal);
     }
     else if (name === 'callback.poll') {
       result = await control.callbacks.poll({ run: operation.run, challengeId: binding.challengeId!, sessionID: binding.sessionID }, args, operation.controller.signal);
@@ -279,13 +283,16 @@ export async function runSolverTool(control: ControlHost, solverCall: SolverTool
     if (name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && error.code === 'connection reset') control.knowledge.noteWebConnectionReset(binding.challengeId!);
     // G §4.7: once the target is established as unreachable, a refused connection carries the fixed hand-back hint.
     const unreachable = reason === 'connection refused' ? control.reachability.fact(binding.challengeId!) : undefined;
+    // V22 §4.5：callback.create 的參數拒絕只帶封閉短碼，不帶任何原始參數值。
+    const argCode = error instanceof CallbackRefused ? error.argCode : undefined;
     // Callback quota refusals keep their counters (scope, kind, count, limit) in the audit detail.
     // A managed connection reset that was not caused by a stop keeps its transport phase and counters there too.
     const transport = name === 'http.request' && !operation.controller.signal.aborted && error instanceof HttpRefused && reason === 'connection reset' ? error.diagnostics : undefined;
-    const detail = error instanceof CallbackRefused && error.detail ? JSON.stringify(error.detail) : transport ? JSON.stringify(transport) : undefined;
+    const detail = argCode ? `callback_arg=${argCode}` : error instanceof CallbackRefused && error.detail ? JSON.stringify(error.detail) : transport ? JSON.stringify(transport) : undefined;
     throw error instanceof ControlDenied ? error : new ControlDenied(reason, detail, unreachable
       ? `the target port has refused connections since ${new Date(unreachable.firstSeenAt).toISOString()}; hand back to the Coordinator.`
       : transport ? transportHint(transport)
+      : argCode ? callbackArgHint(argCode)
       : reason === 'callback session active limit' ? callbackSessionActiveHint(control.callbacks.limits().active.session)
       : error instanceof WorkspaceRefused && error.hint ? error.hint : undefined);
   } finally { if (!keep) { operation.detachRpc?.(); terminalDone(); } }

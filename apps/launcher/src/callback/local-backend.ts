@@ -9,8 +9,9 @@ import { capHeaders } from '../preview.js';
 import { capUtf8 } from './redact.js';
 import {
   CallbackRefused, CLOSE_GRACE_MS, CONNECTION_TIMEOUT_MS, MAX_CHANNEL_TOTAL_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_EVENT_BYTES, MAX_EVENTS_PER_CHANNEL,
-  MAX_HEADERS_BYTES, MAX_PATH_BYTES, MAX_STATIC_HTTP_SERVES_PER_CHANNEL, type CallbackBackend, type CallbackChannelStat, type CallbackCloseReason,
-  type HttpStaticResponse, type HttpStaticRoute, type RawCallbackEvent, type TcpFraming
+  MAX_HEADERS_BYTES, MAX_PATH_BYTES, MAX_STATIC_HTTP_SERVES_PER_CHANNEL, MAX_TCP_EXCHANGES, type CallbackBackend, type CallbackChannelObservation,
+  type CallbackChannelStat, type CallbackCloseReason, type CallbackEventServeOutcome, type CallbackPollResult, type CallbackServeOutcome,
+  type CallbackServeOutcomeCounts, type HttpStaticResponse, type HttpStaticRoute, type RawCallbackEvent, type TcpExchangeRecord, type TcpFraming
 } from './types.js';
 
 const EMPTY: Buffer = Buffer.alloc(0);
@@ -24,6 +25,18 @@ function formatHostForUrl(host: string): string {
   const bare = host.replace(/^\[|\]$/g, '');
   return isIP(bare) === 6 ? `[${bare}]` : bare;
 }
+
+/** 一個已匹配到開啟通道、尚未結算的 HTTP request。 */
+interface HttpInFlight {
+  socket: Socket;
+  /** 每個 request 只計一次結果：通道先關閉時記 `channel_closed`，之後的 finalize 不得重複計數。 */
+  outcomeCounted: boolean;
+  /** Socket 閒置逾時的結算；必須在 destroy 之前呼叫，否則會被記成 aborted。 */
+  settleTimeout: () => void;
+}
+
+/** 選定的 HTTP 回覆；`reply` 只在實際使用靜態設定時存在，並據此計入 staticServes。 */
+interface HttpSelection { status: 200 | 404; outcome: CallbackEventServeOutcome; reply?: HttpStaticResponse }
 
 interface LocalChannelState {
   token: string;
@@ -47,6 +60,15 @@ interface LocalChannelState {
   waiters: Set<() => void>;
   tcpServer?: NetServer;
   tcpSockets?: Set<Socket>;
+  /** 尚未結算的觀測單元。用集合而非計數器，重複釋放同一單元自然是 no-op。 */
+  activeTcp: Set<Socket>;
+  httpInFlight: Set<HttpInFlight>;
+  hadConnection: boolean;
+  httpServeOutcomes: CallbackServeOutcomeCounts;
+  /** 只有帶靜態 `responses` 的 TCP 通道才有（V22 §4.6）。 */
+  staticTcpStallObserved?: boolean;
+  /** `channelObservations()` 任一欄位變更時遞增。 */
+  revision: number;
 }
 
 interface PendingStart<S> { server: S; abort: () => void }
@@ -63,7 +85,7 @@ export type CallbackListenGate = (info: { kind: 'http' | 'tcp'; server: HttpServ
  * closed channels); a channel with an opted-in static `httpResponse` (or `httpRoutes`, matched by exact sub-path; a miss
  * answers an empty 404) returns it instead, at most MAX_STATIC_HTTP_SERVES_PER_CHANNEL times in total. TCP accepts
  * connections up to the cap, reads up to MAX_EVENT_BYTES, writes back only the channel's opted-in static `responses` (one
- * per received chunk, or per `tcpFraming` unit), and records `responsesQueued` plus the local `closeReason` on each event. After `closeAll()` the backend refuses new channels, and listeners still starting are closed.
+ * per received chunk, or per `tcpFraming` unit), and records `responsesQueued`, bounded `exchanges` timing metadata and the local `closeReason` on each event. After `closeAll()` the backend refuses new channels, and listeners still starting are closed.
  */
 export class LocalPassiveCallbackBackend implements CallbackBackend {
   private readonly bindHost: string;
@@ -97,6 +119,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
   private pushEvent(channel: LocalChannelState, event: Omit<RawCallbackEvent, 'id'>): void {
     if (channel.closed) return;
     channel.totalEventsSeen++;
+    channel.revision++;
     if (channel.events.length >= MAX_EVENTS_PER_CHANNEL || channel.totalBodyBytes + event.body.length > MAX_CHANNEL_TOTAL_BYTES) {
       channel.droppedEvents++;
       this.wake(channel);
@@ -104,21 +127,59 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     }
     const id = ++channel.nextEventId;
     channel.totalBodyBytes += event.body.length;
-    channel.events.push({ id, ...event });
+    channel.events.push(Object.freeze({ id, ...event }));
     this.wake(channel);
   }
 
   private static stat(channel: LocalChannelState): CallbackChannelStat {
-    return { totalEvents: channel.totalEventsSeen, droppedEvents: channel.droppedEvents, staticServes: channel.staticServes };
+    return {
+      totalEvents: channel.totalEventsSeen,
+      droppedEvents: channel.droppedEvents,
+      staticServes: channel.staticServes,
+      hadConnection: channel.hadConnection,
+      ...(channel.protocol === 'http' ? { httpServeOutcomes: { ...channel.httpServeOutcomes } } : {}),
+      ...(channel.staticTcpStallObserved !== undefined ? { staticTcpStallObserved: channel.staticTcpStallObserved } : {})
+    };
   }
 
-  /** Closes a channel locally and releases its reply buffers; returns the TCP server still to be closed, if any. */
+  channelObservations(): Record<string, CallbackChannelObservation> {
+    return Object.fromEntries([...this.allChannels.values()].map(channel => {
+      const { droppedEvents: _dropped, staticServes: _serves, ...facts } = LocalPassiveCallbackBackend.stat(channel);
+      return [channel.token, { ...facts, hadConnection: channel.hadConnection, revision: channel.revision }];
+    }));
+  }
+
+  private static noteConnection(channel: LocalChannelState): void {
+    channel.hadConnection = true;
+    channel.revision++;
+  }
+
+  private static countHttpOutcome(channel: LocalChannelState, request: HttpInFlight, outcome: CallbackServeOutcome): void {
+    if (request.outcomeCounted) return;
+    request.outcomeCounted = true;
+    channel.httpServeOutcomes[outcome] = (channel.httpServeOutcomes[outcome] ?? 0) + 1;
+    channel.revision++;
+  }
+
+  private static setStall(channel: LocalChannelState, stalled: boolean): void {
+    if (channel.staticTcpStallObserved === stalled) return;
+    channel.staticTcpStallObserved = stalled;
+    channel.revision++;
+  }
+
+  /**
+   * Closes a channel locally and releases its reply buffers; returns the TCP server still to be closed, if any.
+   * 在途單元在此一次結算：HTTP request 記 `channel_closed`，之後仍可讀完 body 並得到空 404，但不再影響統計或事件。
+   */
   private markClosed(channel: LocalChannelState): NetServer | undefined {
     channel.closed = true;
     channel.httpResponse = undefined;
     channel.httpRoutes = undefined;
     channel.responses = undefined;
     this.httpChannels.delete(channel.token);
+    for (const request of channel.httpInFlight) LocalPassiveCallbackBackend.countHttpOutcome(channel, request, 'channel_closed');
+    channel.httpInFlight.clear();
+    channel.activeTcp.clear();
     this.wake(channel);
     if (channel.tcpSockets) {
       for (const sock of channel.tcpSockets) sock.destroy();
@@ -165,7 +226,12 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
       server.on('connection', socket => {
         if (this.closedAll || this.httpSockets.size >= MAX_CONCURRENT_CONNECTIONS) { socket.destroy(); return; }
         this.httpSockets.add(socket);
-        socket.setTimeout(CONNECTION_TIMEOUT_MS, () => socket.destroy());
+        socket.setTimeout(CONNECTION_TIMEOUT_MS);
+        // Prepended: Node's own HTTP timeout listener destroys the socket, and the request must be settled as `timeout` first.
+        socket.prependOnceListener('timeout', () => {
+          this.settleHttpTimeout(socket);
+          socket.destroy();
+        });
         socket.once('close', () => this.httpSockets.delete(socket));
       });
       server.once('close', () => settleReject(new CallbackRefused('callback backend')));
@@ -201,6 +267,25 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     return promise;
   }
 
+  /** Settles every request still being read on an idle socket (pipelining allows more than one). */
+  private settleHttpTimeout(socket: Socket): void {
+    for (const channel of this.httpChannels.values()) {
+      for (const request of [...channel.httpInFlight]) if (request.socket === socket) request.settleTimeout();
+    }
+  }
+
+  /** Picks the answer of an open channel; `staticServes` is spent only once the head is written. */
+  private static selectReply(channel: LocalChannelState, pathname: string): HttpSelection {
+    if (!channel.httpResponse && !channel.httpRoutes) return { status: 200, outcome: 'default_empty_200' };
+    // Exact match on the raw path below the token: the query is ignored and nothing is URL-decoded.
+    const reply = channel.httpRoutes
+      ? channel.httpRoutes.get(pathname.slice(1 + channel.token.length) || '/')
+      : channel.httpResponse;
+    if (!reply) return { status: 404, outcome: 'static_route_miss' };
+    if (channel.staticServes >= MAX_STATIC_HTTP_SERVES_PER_CHANNEL) return { status: 404, outcome: 'static_serves_exhausted' };
+    return { status: reply.status, outcome: channel.httpRoutes ? 'static_route_hit' : 'static_response', reply };
+  }
+
   private handleHttpRequest(req: IncomingMessage, res: ServerResponse): void {
     const rawUrl = req.url ?? '/';
     const qIdx = rawUrl.indexOf('?');
@@ -223,10 +308,42 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     const method = req.method ?? 'GET';
     const path = capUtf8(rawUrl, MAX_PATH_BYTES);
 
-    const finalize = (forceTruncated: boolean, peerGone = false) => {
+    /** Returns whether the head was committed; that alone never proves the peer received it. */
+    const writeReply = (status: 200 | 404, reply: HttpStaticResponse | undefined, destroyAfter: boolean): boolean => {
+      try {
+        res.writeHead(status, {
+          'content-length': String(reply?.body.length ?? 0),
+          connection: 'close',
+          ...(reply ? { 'content-type': reply.contentType, 'x-content-type-options': 'nosniff' } : {})
+        });
+      } catch {
+        // The socket went away while the body was arriving; nothing left to answer.
+        return false;
+      }
+      try {
+        res.end(reply?.body, () => { if (destroyAfter) req.socket?.destroy(); });
+      } catch {
+        // The head is already committed, so the serve still counts.
+      }
+      return true;
+    };
+
+    const finalize = (closeReason: CallbackCloseReason, peerGone = false) => {
       if (finished) return;
       finished = true;
-      const bodyTruncated = forceTruncated || total > MAX_EVENT_BYTES;
+      channel.httpInFlight.delete(request);
+      const bodyComplete = closeReason === 'peer_end';
+      const bodyTruncated = total > MAX_EVENT_BYTES || !bodyComplete;
+      // Re-checked synchronously right before writing: a channel closed while the body was arriving answers 404.
+      const live = !channel.closed && this.httpChannels.has(channel.token);
+      const selected = live ? LocalPassiveCallbackBackend.selectReply(channel, pathname) : undefined;
+      const status = selected?.status ?? 404;
+      // A peer that aborted gets no answer, so no static response is counted for it.
+      const committed = !(peerGone || res.writableEnded || res.destroyed) && writeReply(status, selected?.reply, bodyTruncated);
+      if (!selected) return;
+      if (committed && selected.reply) channel.staticServes++;
+      const serveOutcome = committed ? selected.outcome : 'peer_aborted';
+      LocalPassiveCallbackBackend.countHttpOutcome(channel, request, serveOutcome);
       this.pushEvent(channel, {
         receivedAt: new Date().toISOString(),
         protocol: 'http',
@@ -236,42 +353,16 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
         headers,
         headersTruncated,
         body: Buffer.concat(chunks),
-        bodyTruncated
+        bodyTruncated,
+        totalBytesReceived: total,
+        closeReason,
+        ...(committed ? { responseStatus: status } : {}),
+        serveOutcome
       });
-      // A peer that aborted gets no answer, so no static response is counted for it.
-      if (peerGone || res.writableEnded || res.destroyed) return;
-      // Re-checked synchronously right before writing: a channel closed while the body was arriving answers 404.
-      const live = !channel.closed && this.httpChannels.has(channel.token);
-      let status = live ? 200 : 404;
-      let body: Buffer | undefined;
-      let contentType: string | undefined;
-      if (live && (channel.httpResponse || channel.httpRoutes)) {
-        // Exact match on the raw path below the token: the query is ignored and nothing is URL-decoded.
-        const reply = channel.httpRoutes
-          ? channel.httpRoutes.get(pathname.slice(1 + channel.token.length) || '/')
-          : channel.httpResponse;
-        if (reply && channel.staticServes < MAX_STATIC_HTTP_SERVES_PER_CHANNEL) {
-          channel.staticServes++;
-          status = reply.status;
-          body = reply.body;
-          contentType = reply.contentType;
-        } else {
-          status = 404;
-        }
-      }
-      try {
-        res.writeHead(status, {
-          'content-length': String(body?.length ?? 0),
-          connection: 'close',
-          ...(contentType ? { 'content-type': contentType, 'x-content-type-options': 'nosniff' } : {})
-        });
-        res.end(body, () => {
-          if (bodyTruncated) req.socket?.destroy();
-        });
-      } catch {
-        // The socket went away while the body was arriving; nothing left to answer.
-      }
     };
+    const request: HttpInFlight = { socket: req.socket, outcomeCounted: false, settleTimeout: () => finalize('timeout', true) };
+    channel.httpInFlight.add(request);
+    LocalPassiveCallbackBackend.noteConnection(channel);
 
     req.on('data', (chunk: Buffer) => {
       if (finished) return;
@@ -282,11 +373,13 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
         chunks.push(slice);
         saved += slice.length;
       }
-      if (total > MAX_EVENT_BYTES) finalize(true);
+      if (total > MAX_EVENT_BYTES) finalize('size_limit');
     });
-    req.once('end', () => finalize(false));
-    req.once('aborted', () => finalize(true, true));
-    req.once('error', () => finalize(true, true));
+    req.once('end', () => finalize('peer_end'));
+    req.once('aborted', () => finalize('aborted', true));
+    req.once('error', () => finalize('error', true));
+    // Last resort: the connection closed without any of the above, so the unit is still released exactly once.
+    res.once('close', () => finalize('unknown', true));
   }
 
   private startTcpChannel(channel: LocalChannelState): Promise<number> {
@@ -301,6 +394,17 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     const server = createNetServer(socket => {
       if (channel.closed || sockets.size >= MAX_CONCURRENT_CONNECTIONS) { socket.destroy(); return; }
       sockets.add(socket);
+      channel.activeTcp.add(socket);
+      LocalPassiveCallbackBackend.noteConnection(channel);
+      const acceptedAt = performance.now();
+      const expectedResponseCount = channel.responses?.length ?? 0;
+      const exchanges: TcpExchangeRecord[] = [];
+      let exchangesTruncated = false;
+      const noteExchange = (entry: TcpExchangeRecord) => {
+        if (exchanges.length < MAX_TCP_EXCHANGES) exchanges.push(entry);
+        else exchangesTruncated = true;
+      };
+      const elapsed = () => Math.round(performance.now() - acceptedAt);
       const chunks: Buffer[] = [];
       let saved = 0;
       let total = 0;
@@ -314,8 +418,19 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
       let unframed = 0;
       /** Writes the next static segment, if any; every loop over it is bounded by the reply table (<= 8). */
       const queueReply = (): boolean => {
-        if (!channel.responses || replyIndex >= channel.responses.length || socket.destroyed) return false;
-        socket.write(channel.responses[replyIndex++]!);
+        const segment = channel.responses?.[replyIndex];
+        if (!channel.responses || !segment) return false;
+        const entry: TcpExchangeRecord = { dir: 'out', offsetMs: elapsed(), segmentIndex: replyIndex, bytes: segment.length, writeState: 'queued' };
+        noteExchange(entry);
+        if (socket.destroyed) { entry.writeState = 'failed'; return false; }
+        try {
+          // 只改連線內的暫存紀錄；結算時已逐筆複製，晚到的 callback 影響不到已保存的事件。
+          socket.write(segment, error => { entry.writeState = error ? 'failed' : 'flushed'; });
+        } catch {
+          entry.writeState = 'failed';
+          return false;
+        }
+        replyIndex++;
         // Half-close only: what the peer still sends is captured until it ends or goes idle.
         if (replyIndex >= channel.responses.length && framing?.closeAfterLast) socket.end();
         return true;
@@ -342,6 +457,12 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
         if (done) return;
         done = true;
         pending = EMPTY;
+        // Released before the event is visible, so the poll that returns the event no longer counts this connection.
+        channel.activeTcp.delete(socket);
+        if (!channel.closed && expectedResponseCount > 0) {
+          if (closeReason === 'timeout' && replyIndex === expectedResponseCount && total > 0) LocalPassiveCallbackBackend.setStall(channel, true);
+          else if (closeReason === 'peer_end' && replyIndex > 0) LocalPassiveCallbackBackend.setStall(channel, false);
+        }
         this.pushEvent(channel, {
           receivedAt: new Date().toISOString(),
           protocol: 'tcp',
@@ -349,13 +470,17 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
           body: Buffer.concat(chunks),
           bodyTruncated: truncated || total > MAX_EVENT_BYTES,
           responsesQueued: replyIndex,
-          closeReason
+          closeReason,
+          totalBytesReceived: total,
+          exchanges: Object.freeze(exchanges.map(entry => Object.freeze({ ...entry }))),
+          ...(exchangesTruncated ? { exchangesTruncated: true as const } : {})
         });
         socket.destroy();
       };
-      socket.setTimeout(CONNECTION_TIMEOUT_MS, () => recordAndClose(true, 'timeout'));
+      socket.setTimeout(CONNECTION_TIMEOUT_MS, () => recordAndClose(false, 'timeout'));
       socket.on('data', (chunk: Buffer) => {
         if (done) return;
+        noteExchange({ dir: 'in', offsetMs: elapsed(), bytes: chunk.length, receivedOffset: total });
         total += chunk.length;
         const remaining = MAX_EVENT_BYTES - saved;
         if (remaining > 0) {
@@ -443,7 +568,13 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
       droppedEvents: 0,
       totalBodyBytes: 0,
       events: [],
-      waiters: new Set()
+      waiters: new Set(),
+      activeTcp: new Set(),
+      httpInFlight: new Set(),
+      hadConnection: false,
+      httpServeOutcomes: {},
+      ...(input.responses ? { staticTcpStallObserved: false } : {}),
+      revision: 0
     };
     if (input.protocol === 'http') {
       const { host, port } = await this.ensureHttpServer();
@@ -465,7 +596,7 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     return { token, host: this.advertiseHost, port };
   }
 
-  async pollChannel(input: { token: string; cursor: number; limit: number; waitMs: number; signal: AbortSignal }): Promise<{ events: RawCallbackEvent[]; nextCursor: number; totalEvents: number; droppedEvents: number; staticServes: number; closed: boolean }> {
+  async pollChannel(input: { token: string; cursor: number; limit: number; waitMs: number; signal: AbortSignal }): Promise<CallbackPollResult> {
     const channel = this.allChannels.get(input.token);
     if (!channel) throw new CallbackRefused('callback handle');
     if (input.signal.aborted) throw new CallbackRefused(input.signal.reason === 'deadline' ? 'timeout' : 'cancelled');
@@ -495,9 +626,9 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
     return {
       events: slice,
       nextCursor,
-      totalEvents: channel.totalEventsSeen,
-      droppedEvents: channel.droppedEvents,
-      staticServes: channel.staticServes,
+      ...LocalPassiveCallbackBackend.stat(channel),
+      activeConnections: channel.activeTcp.size + channel.httpInFlight.size,
+      unreadEvents: channel.events.filter(e => e.id > nextCursor).length,
       closed: channel.closed
     };
   }
@@ -512,8 +643,6 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
 
   async closeAll(): Promise<{ cleanupUnknown: boolean; channelStats: Record<string, CallbackChannelStat> }> {
     this.closedAll = true;
-    const channelStats: Record<string, CallbackChannelStat> = {};
-    for (const channel of this.allChannels.values()) channelStats[channel.token] = LocalPassiveCallbackBackend.stat(channel);
     const pendingStart = this.httpStartPromise?.catch(() => undefined);
     // Listeners still starting are closed now and their start-up promises rejected; a late listen() callback closes again.
     this.pendingHttpStart?.abort();
@@ -523,6 +652,9 @@ export class LocalPassiveCallbackBackend implements CallbackBackend {
       const srv = this.markClosed(channel);
       if (srv) serverCloses.push(new Promise<void>(resolve => srv.close(() => resolve())));
     }
+    // Taken after every channel is marked closed, so requests cut off here are already counted as `channel_closed`.
+    const channelStats: Record<string, CallbackChannelStat> = {};
+    for (const channel of this.allChannels.values()) channelStats[channel.token] = LocalPassiveCallbackBackend.stat(channel);
     this.httpChannels.clear();
     for (const sock of this.httpSockets) sock.destroy();
     if (this.httpServer) {

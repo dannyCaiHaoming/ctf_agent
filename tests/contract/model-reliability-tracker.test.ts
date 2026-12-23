@@ -1121,3 +1121,190 @@ describe('V19 Batch 4a evaluateContextPressure P01-P14', () => {
     expect(evaluateContextPressure(t.recordsForExecution('e2', 'child'), LIMITS, { warnRatio: 0.75 })).toBeUndefined();
   });
 });
+
+describe('V22 §3.3: reasoning phases, late terminals and the reasoning timeout', () => {
+  const REASONING = { modelRequestTimeoutMs: null, modelStreamIdleTimeoutMs: null, modelReasoningTimeoutMs: 1000, maxProviderRetries: 3 } as const;
+  const make = (over: Partial<ModelReliabilityConfig> = {}) => {
+    const settled: ModelCallRecord[] = [], updated: ModelCallRecord[] = [];
+    return { t: new ModelReliabilityTracker(cfg(over), { onSettled: r => settled.push(r), onRecordUpdated: r => updated.push(r) }), settled, updated };
+  };
+  const phase = (t: ModelReliabilityTracker, now: number, name: 'reasoning' | 'output', over: Record<string, unknown> = {}, sessionID = 'root') =>
+    t.event(sessionID, parseModelEvent({ kind: 'stream_phase', phase: name, messageID: 'a1', admitNo: 1, attempt: 0, ...over })!, now);
+  const retry = (t: ModelReliabilityTracker, now: number, attempt: number, over: Record<string, unknown> = {}) => t.event('root', parseModelEvent({ kind: 'status', status: 'retry', attempt, ...over })!, now);
+  const usage = (input: number, reasoning = 0) => ({ tokens: { input, output: 1, reasoning } });
+
+  it('parses stream_phase as a closed event and the identity of stream_activity only as a pair', () => {
+    const ok = { kind: 'stream_phase', phase: 'reasoning', messageID: 'a1', admitNo: 3, attempt: 0 };
+    expect(parseModelEvent({ ...ok, text: SECRET })).toEqual(ok);
+    expect(parseModelEvent({ kind: 'stream_phase', phase: 'output', admitNo: 1, attempt: 2 })).toEqual({ kind: 'stream_phase', phase: 'output', admitNo: 1, attempt: 2 });
+    for (const bad of [{ phase: SECRET }, { phase: undefined }, { admitNo: 0 }, { admitNo: 1.5 }, { admitNo: '1' }, { attempt: -1 }, { attempt: undefined }]) expect(parseModelEvent({ ...ok, ...bad }), JSON.stringify(bad)).toBeUndefined();
+    expect(parseModelEvent({ kind: 'stream_activity', messageID: 'a1', partType: 'delta', admitNo: 2, attempt: 1 })).toEqual({ kind: 'stream_activity', messageID: 'a1', partType: 'delta', admitNo: 2, attempt: 1 });
+    for (const half of [{ admitNo: 2 }, { attempt: 1 }, { admitNo: 0, attempt: 1 }]) expect(parseModelEvent({ kind: 'stream_activity', partType: 'delta', ...half })).toEqual({ kind: 'stream_activity', partType: 'delta' });
+    expect(parseModelEvent({ kind: 'status', status: 'retry', attempt: 1, messageID: 'a1' })).toMatchObject({ status: 'retry', messageID: 'a1' });
+  });
+
+  it('records first reasoning and first output once, computes the duration, and leaves the activity clock alone', () => {
+    const { t } = make();
+    start(t, 0);
+    phase(t, 100, 'reasoning'); phase(t, 200, 'reasoning'); phase(t, 700, 'output'); phase(t, 900, 'output');
+    expect(call(t)).toMatchObject({ reasoningFirstAt: 100, nonReasoningFirstAt: 700, firstActivityAt: null, lastActivityAt: 0 });
+    expect(call(t)).not.toHaveProperty('reasoningDurationMs');
+    message(t, 1000, { messageID: 'a1', parentID: 'u1', completed: 1000 });
+    expect(call(t).reasoningDurationMs).toBe(600);
+    // Reasoning without any output runs to the end of the call; a call that never reasoned has none of the fields.
+    start(t, 2000, 'root', 2, 'u2'); phase(t, 2100, 'reasoning', { messageID: 'a2', admitNo: 2 }); t.toolStarted('root', 2500);
+    expect(call(t, 2).reasoningDurationMs).toBe(400);
+    start(t, 3000, 'root', 3, 'u3'); activity(t, 3100); t.toolStarted('root', 3200);
+    for (const key of ['reasoningFirstAt', 'nonReasoningFirstAt', 'reasoningDurationMs']) expect(call(t, 3)).not.toHaveProperty(key);
+  });
+
+  it('ignores a phase or identified activity of another admission, attempt or message', () => {
+    const { t } = make(REASONING);
+    start(t, 0); message(t, 5, { messageID: 'a1', parentID: 'u1', created: 5 });
+    for (const over of [{ admitNo: 2 }, { attempt: 1 }, { messageID: 'other' }]) { phase(t, 10, 'reasoning', over); phase(t, 10, 'output', over); }
+    t.event('root', { kind: 'stream_activity', messageID: 'a1', partType: 'delta', admitNo: 9, attempt: 0 }, 20);
+    t.event('root', { kind: 'stream_activity', messageID: 'a1', partType: 'delta', admitNo: 1, attempt: 4 }, 20);
+    expect(call(t)).toMatchObject({ firstActivityAt: null, lastActivityAt: 0 });
+    expect(call(t)).not.toHaveProperty('reasoningFirstAt');
+    expect(call(t)).not.toHaveProperty('nonReasoningFirstAt');
+  });
+
+  it('identified output activity is a second witness only when the limit is configured; anonymous activity never is', () => {
+    const seen = (over: Partial<ModelReliabilityConfig>, event: Record<string, unknown>) => {
+      const { t } = make(over);
+      start(t, 0); phase(t, 10, 'reasoning');
+      t.event('root', parseModelEvent({ kind: 'stream_activity', messageID: 'a1', ...event })!, 50);
+      return call(t).nonReasoningFirstAt;
+    };
+    const id = { admitNo: 1, attempt: 0 };
+    expect(seen(REASONING, { partType: 'delta', ...id })).toBe(50);
+    expect(seen(REASONING, { partType: TOOL_CALL_DELTA, ...id })).toBe(50);
+    expect(seen(REASONING, { partType: 'reasoning', ...id })).toBeUndefined();
+    expect(seen(REASONING, { partType: 'delta' })).toBeUndefined();
+    expect(seen({}, { partType: 'delta', ...id })).toBeUndefined();
+  });
+
+  it('only a legal new attempt resets the reasoning clock, and events of the old attempt stay out of the new one', () => {
+    const { t } = make(REASONING);
+    start(t, 0); message(t, 1, { messageID: 'a1', parentID: 'u1', created: 1 });
+    phase(t, 100, 'reasoning');
+    retry(t, 200, 1, { messageID: 'foreign' });
+    expect(call(t)).toMatchObject({ retryAttempts: 0, reasoningFirstAt: 100 });
+    retry(t, 300, 1, { messageID: 'a1' });
+    expect(call(t).retryAttempts).toBe(1);
+    expect(call(t)).not.toHaveProperty('reasoningFirstAt');
+    // Same assistant id across the retry: an output still queued from attempt 0 must not count for attempt 1.
+    phase(t, 310, 'output'); t.event('root', { kind: 'stream_activity', messageID: 'a1', partType: 'delta', admitNo: 1, attempt: 0 }, 310);
+    phase(t, 400, 'reasoning', { attempt: 1 });
+    retry(t, 500, 1); retry(t, 500, 0); // Repeated polls of the same attempt.
+    expect(call(t)).toMatchObject({ reasoningFirstAt: 400 });
+    expect(call(t)).not.toHaveProperty('nonReasoningFirstAt');
+    expect(t.check({}, 1399)).toBeUndefined();
+    expect(t.check({}, 1400)).toBe('model_stream_stalled');
+    expect(call(t)).toMatchObject({ outcome: 'stream_stalled', timeoutSource: 'reasoning_timeout', reasoningDurationMs: 1000 });
+  });
+
+  it('the reasoning limit works alone, never fires after output, and leaves an unconfigured run untouched', () => {
+    const config = effectiveModelReliability({ modelReasoningTimeoutMs: 10_000 });
+    const alone = new ModelReliabilityTracker(config);
+    expect(alone.enabled).toBe(true);
+    start(alone, 0); phase(alone, 100, 'reasoning');
+    expect(alone.check({}, 10_099)).toBeUndefined();
+    expect(alone.checkDetailed({}, 10_100)).toMatchObject({ action: 'stop_run', reason: 'model_stream_stalled' });
+    const answered = new ModelReliabilityTracker(config);
+    start(answered, 0); phase(answered, 100, 'reasoning'); phase(answered, 9_000, 'output');
+    expect(answered.check({}, 10_000_000)).toBeUndefined();
+    const off = new ModelReliabilityTracker(effectiveModelReliability({}));
+    start(off, 0); phase(off, 100, 'reasoning');
+    expect(off.check({}, 10_000_000)).toBeUndefined();
+    expect(Object.keys(off.summary('completed', 'completed').config)).not.toContain('modelReasoningTimeoutMs');
+  });
+
+  it('within a call the earliest crossing wins and equal times follow the fixed source order; across sessions the reason order decides', () => {
+    const at = (over: Partial<ModelReliabilityConfig>, reasoningAt: number, activityAt: number, now: number) => {
+      const { t } = make({ ...REASONING, maxProviderRetries: 0, ...over });
+      start(t, 0); phase(t, reasoningAt, 'reasoning');
+      if (activityAt) activity(t, activityAt, 'a1');
+      t.check({}, now);
+      return call(t).timeoutSource;
+    };
+    expect(at({ modelRequestTimeoutMs: 1500, modelStreamIdleTimeoutMs: 1000 }, 500, 500, 5000)).toBe('request_timeout'); // all three at 1500
+    expect(at({ modelStreamIdleTimeoutMs: 1000 }, 500, 500, 5000)).toBe('stream_idle_timeout');
+    expect(at({ modelStreamIdleTimeoutMs: 1000 }, 500, 600, 5000)).toBe('reasoning_timeout');
+    expect(at({ modelRequestTimeoutMs: 1400, modelStreamIdleTimeoutMs: null }, 500, 0, 5000)).toBe('request_timeout');
+    const { t } = make({ ...REASONING, modelRequestTimeoutMs: 3000 });
+    start(t, 0); start(t, 1500, 'child', 2, 'u2');
+    phase(t, 1600, 'reasoning', { admitNo: 2, messageID: 'c1' }, 'child');
+    expect(t.checkDetailed({}, 3000, { rootSessionId: 'root' })).toMatchObject({ reason: 'model_request_timeout', sessionID: 'root' });
+  });
+
+  it('an abort or provider timeout at the limit is a reasoning timeout, one long before it is not', () => {
+    const abortAt = (now: number, output = false) => {
+      const { t } = make(REASONING);
+      start(t, 0); phase(t, 100, 'reasoning');
+      if (output) phase(t, 200, 'output');
+      t.event('root', parseModelEvent({ kind: 'session_error', errorName: 'MessageAbortedError' })!, now);
+      return { reason: t.check({}, now), record: call(t) };
+    };
+    expect(abortAt(1100)).toMatchObject({ reason: 'model_stream_stalled', record: { timeoutSource: 'reasoning_timeout' } });
+    expect(abortAt(300)).toMatchObject({ reason: undefined, record: { outcome: 'cancelled', timeoutSource: 'none' } });
+    expect(abortAt(1100, true)).toMatchObject({ reason: undefined, record: { outcome: 'cancelled' } });
+  });
+
+  it('a child reasoning timeout is isolated within the allowance and stops the run beyond it', () => {
+    const { t } = make({ ...REASONING, maxChildReliabilityStops: 1 }), root = { rootSessionId: 'root' };
+    start(t, 0);
+    const child = (admitNo: number, now: number) => {
+      start(t, now, 'child', admitNo, `u${admitNo}`);
+      phase(t, now, 'reasoning', { admitNo, messageID: `c${admitNo}` }, 'child');
+      return t.checkDetailed({}, now + 1000, root);
+    };
+    expect(child(2, 100)).toMatchObject({ action: 'isolate_child', reason: 'model_stream_stalled', admitNo: 2 });
+    expect(call(t, 2).timeoutSource).toBe('reasoning_timeout');
+    expect(child(3, 2000)).toMatchObject({ action: 'stop_run', admitNo: 3 });
+  });
+
+  it('a late terminal of an earlier unbound call never moves to the active call', () => {
+    const { t } = make();
+    start(t, 1000, 'root', 1, 'u1'); t.toolStarted('root', 2000); // Settled before any message id reached the host.
+    start(t, 3000, 'root', 2, 'u1');
+    message(t, 3100, { messageID: 'a1', completed: 3100, finish: 'stop', ...usage(77) });
+    message(t, 3100, { messageID: 'a1', parentID: 'u1', completed: 3100, ...usage(77) }); // The parent is shared, so it proves nothing.
+    message(t, 3100, { messageID: 'a1', created: 1100, completed: 3100, ...usage(77) });
+    for (const n of [1, 2]) expect(call(t, n), String(n)).toMatchObject({ assistantMessageID: null, observedUsage: { availability: 'unavailable' } });
+    expect(call(t, 2).outcome).toBeNull();
+    // Proof binds: created after the earlier call ended.
+    message(t, 3200, { messageID: 'a2', created: 3050 });
+    message(t, 3300, { messageID: 'a2', completed: 3300, ...usage(5) });
+    expect(call(t, 2)).toMatchObject({ assistantMessageID: 'a2', outcome: 'completed', observedUsage: { input: 5 } });
+  });
+
+  it('a user message only the active call answers is proof as well, and without an ambiguous call a bare terminal still binds', () => {
+    const { t } = make();
+    start(t, 0); t.toolStarted('root', 10);
+    start(t, 20, 'root', 2, 'u2');
+    message(t, 30, { messageID: 'a2', parentID: 'u2', completed: 30, ...usage(5) });
+    expect(call(t, 2)).toMatchObject({ assistantMessageID: 'a2', outcome: 'completed' });
+    const fresh = make().t;
+    start(fresh, 0);
+    message(fresh, 10, { messageID: 'a1', completed: 10, ...usage(3) });
+    expect(call(fresh)).toMatchObject({ outcome: 'completed', observedUsage: { input: 3 } });
+  });
+
+  it('onRecordUpdated fires on settlement and once when usage first becomes reported, always with a copy', () => {
+    const { t, settled, updated } = make();
+    start(t, 0); message(t, 1, { messageID: 'a1', parentID: 'u1', created: 1 });
+    t.toolStarted('root', 100);
+    expect(updated.map(r => r.observedUsage.availability)).toEqual(['unavailable']);
+    message(t, 200, { messageID: 'a1', completed: 200, ...usage(9, 4000) });
+    message(t, 300, { messageID: 'a1', completed: 200, ...usage(9, 4000) });
+    t.observeMessages('root', [{ info: { id: 'a1', role: 'assistant', parentID: 'u1', time: { created: 1, completed: 200 }, ...usage(9, 4000) } }], 400);
+    expect(updated.map(r => r.observedUsage.reasoning)).toEqual([null, 4000]);
+    expect(settled).toHaveLength(1);
+    updated[1]!.observedUsage.reasoning = 1; updated[1]!.outcome = 'provider_error';
+    expect(call(t)).toMatchObject({ outcome: 'completed', observedUsage: { reasoning: 4000 } });
+    // Settlement and usage in one event are one update.
+    start(t, 500, 'root', 2, 'u2'); message(t, 600, { messageID: 'a2', parentID: 'u2', completed: 600, ...usage(1) });
+    expect(updated).toHaveLength(3);
+  });
+});

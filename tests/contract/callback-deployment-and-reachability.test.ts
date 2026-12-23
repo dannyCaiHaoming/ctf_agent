@@ -302,7 +302,8 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
     expect(oastAuthSeen.every(h => h === `Bearer ${OAST_SECRET}`)).toBe(true);
     expect(deletedTokens).toEqual(['chan-tok-1']);
     expect(polledAfterClose).toBe(true);
-    expect(pollResult).toMatchObject({ observationState: 'event_observed', untrusted: true, notice: CALLBACK_UNTRUSTED_NOTICE });
+    for (const key of ['activeConnections', 'unreadEvents', 'httpServeOutcomes']) expect(pollResult).not.toHaveProperty(key);
+    expect(pollResult).toMatchObject({ observationState: 'event_observed', observedReturnPath: 'observed', untrusted: true, notice: CALLBACK_UNTRUSTED_NOTICE });
     expect(JSON.stringify(pollResult)).not.toContain(OAST_SECRET);
     expect(JSON.stringify(pollResult)).toContain('flag{synthetic}-<redacted>');
 
@@ -531,10 +532,11 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
 
     // HTTP channel
     const httpCb = await exec('ds1', 'callback.create', { protocol: 'http', label: 'blind-rce' }) as {
-      channel: string; url: string; host: string; port: number; returnPath: string; untrusted: boolean; notice: string;
+      channel: string; url: string; host: string; port: number; returnPath: string; observedReturnPath: string; untrusted: boolean; notice: string;
     };
     expect(httpCb.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+$/);
     expect(httpCb.returnPath).toBe('unknown');
+    expect(httpCb.observedReturnPath).toBe('unobserved');
     expect(httpCb.untrusted).toBe(true);
     expect(httpCb.notice).toBe(CALLBACK_UNTRUSTED_NOTICE);
 
@@ -544,8 +546,9 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
     expect(await notFound.text()).toBe('');
 
     // Initial poll -> return_path_unknown, 0 events.
-    const beforePoll = await exec('ds1', 'callback.poll', { channel: httpCb.channel }) as { observationState: string; events: unknown[]; nextCursor: string };
+    const beforePoll = await exec('ds1', 'callback.poll', { channel: httpCb.channel }) as { observationState: string; observedReturnPath: string; events: unknown[]; nextCursor: string };
     expect(beforePoll.observationState).toBe('return_path_unknown');
+    expect(beforePoll.observedReturnPath).toBe('unobserved');
     expect(beforePoll.events).toEqual([]);
     expect(beforePoll.nextCursor).toBe('0');
 
@@ -563,11 +566,15 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
 
     const woken = await pendingPoll as {
       observationState: string;
+      returnPath: string;
+      observedReturnPath: string;
       events: Array<{ id: number; method: string; path: string; headers: Record<string, string>; bodyPath: string; bodyBytes: number; bodyTruncated: boolean; preview: string }>;
       nextCursor: string;
     };
     expect(Date.now() - waitStarted).toBeLessThan(3000);
     expect(woken.observationState).toBe('event_observed');
+    // 靜態 returnPath 是部署設定，不隨觀測改變。
+    expect(woken).toMatchObject({ returnPath: 'unknown', observedReturnPath: 'observed' });
     expect(woken.events).toHaveLength(1);
     const ev = woken.events[0]!;
     expect(ev.method).toBe('POST');

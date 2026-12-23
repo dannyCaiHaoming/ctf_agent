@@ -44,8 +44,17 @@ function cleanUrl(value: unknown, redactions: readonly string[]): string | undef
   }
 }
 
+/** V22 §4.5：摘要在語義校驗前寫入，所以只放行封閉值；省略為預設的 http，非物件的 args 讀不出 protocol，記 unknown。 */
+function callbackProtocol(rawArgs: unknown): 'http' | 'tcp' | 'unknown' {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs === undefined ? 'http' : 'unknown';
+  const { protocol } = rawArgs as Record<string, unknown>;
+  if (protocol === undefined) return 'http';
+  return protocol === 'http' || protocol === 'tcp' ? protocol : 'unknown';
+}
+
 /** A deliberately small, model-visible projection: bodies and values never leave the raw evidence store. */
-export function summarizeToolArgs(tool: string, args: Record<string, unknown>, redactions: readonly string[] = []): ToolArgumentSummary {
+export function summarizeToolArgs(tool: string, rawArgs: unknown, redactions: readonly string[] = []): ToolArgumentSummary {
+  const args = (rawArgs ?? {}) as Record<string, unknown>;
   let summary: Record<string, unknown>;
   const safeInt = (value: unknown) => Number.isSafeInteger(value) ? value as number : null;
   switch (tool) {
@@ -70,7 +79,7 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
     }
     case 'job.read': summary = { job: safeString(args.job, redactions), stream: safeString(args.stream, redactions), cursorPresent: args.cursor !== undefined }; break;
     case 'job.cancel': summary = { job: safeString(args.job, redactions) }; break;
-    case 'callback.create': summary = { protocol: safeString(args.protocol, redactions) ?? 'http', labelPresent: typeof args.label === 'string' && args.label.trim().length > 0 }; break;
+    case 'callback.create': summary = { protocol: callbackProtocol(rawArgs), labelPresent: typeof args.label === 'string' && args.label.trim().length > 0 }; break;
     case 'callback.poll': summary = { channel: safeString(args.channel, redactions), cursorPresent: args.cursor !== undefined, limit: typeof args.limit === 'number' ? args.limit : null, waitMs: typeof args.wait_ms === 'number' ? args.wait_ms : 0 }; break;
     case 'callback.close': summary = { channel: safeString(args.channel, redactions) }; break;
     case 'artifact.publish': summary = { source: safeString(args.source, redactions), path: safeString(args.path, redactions) ?? null,
@@ -102,5 +111,5 @@ export function summarizeToolArgs(tool: string, args: Record<string, unknown>, r
       ...(typeof args.skip_review_reason === 'string' ? { skipReviewReason: true } : {}) }; break;
     default: summary = { argumentNames: Object.keys(args).sort().map(name => shortText(name, redactions, 100)) };
   }
-  return { summary, fingerprint: fingerprintJson({ tool, args }) };
+  return { summary, fingerprint: fingerprintJson({ tool, args: rawArgs }) };
 }

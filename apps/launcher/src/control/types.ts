@@ -7,13 +7,15 @@ import type { ChildResult, ChildSource } from '../child-result.js';
 import type { CompletionJudge } from '../completion-tools.js';
 import type { PreparedChallenge } from '../run-prep.js';
 import type { ReachabilityProbe } from '../target-reachability.js';
-import type { CallbackBackend, CallbackHttpMode, CallbackTcpMode } from '../callback-tools.js';
+import type { CallbackBackend, CallbackHttpMode, CallbackObservedReturnPath, CallbackTcpMode } from '../callback-tools.js';
 import type { Role, StopBlocker } from './policy.js';
 export type { ChallengePhase, DenialCategory, Role, StopBlocker } from './policy.js';
 /** `fixed` covers the parts that only a full projection repeats (method index and offline candidates). */
 export interface StaticAnalystBase { fixed: string; workbook: WorkbookBase | null; publications: Map<string, string>; webHash?: string; closureHash?: string; dispatchRefsHash?: string }
 /** V18 WP-P1/P5 opt-in fields (`HardeningBudget`): job reserve, per-execution job cap, stagnation mode, role output caps, root continuations. */
 export interface RunBudget extends HardeningBudget {
+  /** V22 §3.1: ms one request may keep streaming reasoning without text or tool output; absent means off. */
+  modelReasoningTimeoutMs?: number;
   /** Upper bound on admitted model calls (release profile `maxSteps`, transitional mapping). */
   maxModelCalls: number;
   /** Upper bound on observed input+output+reasoning tokens (release profile `maxObservableTokens`). */
@@ -164,6 +166,37 @@ export interface SolverClosure { state: 'exploration' | 'closure'; reason?: stri
   enteredAt?: number; closureCalls: number; lastOutcomeKey?: string; streak: number; seenArtifactHashes: Set<string>;
   /** V14: outcomes are judged in registration order, so concurrent calls give the same streak whatever order they settle in. Orders up to `evaluatedUpTo` are done; orders up to `resetFloor` no longer count. */
   nextOutcomeOrder: number; evaluatedUpTo: number; resetFloor: number; settledOutcomes: Map<number, SettledOutcome> }
+/** V22 §3.2: closed trigger reasons of the soft hand-off checkpoint, in priority order. */
+export type SolverCheckpointReason = 'turn_wall_clock' | 'turn_model_calls' | 'post_compaction' | 'heavy_reasoning_streak' | 'heavy_reasoning_total_ms';
+/**
+ * V22 §3.2: checkpoint state of one domain-solver execution, keyed by its ref. `due` keeps the first reason; `presented` means the host attached the
+ * projection to an admitted primary request (not that the model read it), and only from then on are grace calls counted.
+ */
+export interface SolverCheckpoint {
+  due?: { reason: SolverCheckpointReason; triggeredAt: number }; presented?: { admitNo: number; at: number; reason: SolverCheckpointReason };
+  graceCallsUsed: number; hasWorkbookWrite: boolean; experimentsSinceWorkbook: number;
+  /** Confirmed compactions already judged for `post_compaction`; each one is judged once. */
+  lastEvaluatedCompactions: number;
+}
+/** V22 §3.3: what is known about the reasoning of one primary call; `heavy` stays undefined while a configured threshold lacks evidence. */
+export interface ReasoningStepFact {
+  settled: boolean; durationMs?: number; reasoningDurationMs?: number; reasoningTokens?: number; heavy: boolean | undefined;
+  /** The step was confirmed heavy while its execution was running; later evidence about an ended execution never counts. */
+  eventRecorded: boolean;
+}
+/** `state.checkpoint` of the investigation projection. */
+export interface SolverCheckpointView {
+  due: true; reason: SolverCheckpointReason; primary_calls: number; calls_since_compaction: number; compactions: number; experiments_since_workbook: number;
+  grace_calls_remaining?: number; heavy_reasoning_steps: number; heavy_reasoning_total_ms: number;
+}
+/** V22 §3.2: facts of one session taken inside the state queue, so building a projection neither changes state nor writes an audit record. */
+export interface ContextSnapshot {
+  readonly now: number;
+  readonly localStop: string | null;
+  readonly turn: { readonly dispatchedAt?: number; readonly modelCalls: number } | null;
+  readonly closure: { readonly state: SolverClosure['state']; readonly reason: string | null } | null;
+  readonly checkpoint?: { readonly executionRef: string; readonly view: Readonly<SolverCheckpointView> };
+}
 /** `break`: the call's outcome is unknown, so it neither extends a streak nor blocks the ones behind it. */
 export type SettledOutcome = { kind: 'fingerprint'; tool: string; fingerprint: string; family?: string } | { kind: 'break' };
 /** r32: instantaneous per-challenge time-reserve fact (see challengeTimeReserve). */
@@ -283,7 +316,11 @@ export interface ChallengeChannelSnapshot {
     /** V19 Batch 4b (A4): admitted TCP modes; present only when available with a non-null capability snapshot. */
     tcpModes?: readonly CallbackTcpMode[];
     /** V19 Batch 4b (A4): admitted HTTP modes; present only when available with a non-null capability snapshot. */
-    httpModes?: readonly CallbackHttpMode[] };
+    httpModes?: readonly CallbackHttpMode[];
+    /** V22 §4.4：本題是否曾有任一通道收到連線或事件；只在 available 時存在，與部署設定的靜態 returnPath 無關。 */
+    observedReturnPath?: CallbackObservedReturnPath;
+    /** V22 §4.6：停滯的不同靜態 TCP 通道數；只在達到提示門檻（>=2）時存在，僅供提示。 */
+    staticTcpStallCount?: number };
   workspace: { roots: string[] };
   roles: Role[];
   /** Hint only, never the sole reason to stop: some observation channel (http, job or callback) still has capacity. */

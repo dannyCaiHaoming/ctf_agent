@@ -30,7 +30,7 @@ export {
 
 /** Node.js setTimeout upper bound; larger values degrade to 1 ms. */
 export const MAX_TIMER_MS = MODEL_TIMER_MAX_MS;
-/** Shared validation of the four optional budget fields (release profile and RunBudget); returns the offending field. */
+/** Shared validation of the optional budget fields (release profile and RunBudget); returns the offending field. */
 export { modelReliabilityBudgetError };
 /** V4 §2.5: default of budget.maxChildReliabilityStops when any reliability limit is configured. */
 export const DEFAULT_CHILD_RELIABILITY_STOPS = 2;
@@ -52,6 +52,7 @@ export interface ModelReliabilityBudget {
   modelRequestTimeoutMs?: number;
   modelHeaderTimeoutMs?: number;
   modelStreamIdleTimeoutMs?: number;
+  modelReasoningTimeoutMs?: number;
   maxProviderRetries?: number;
   maxChildReliabilityStops?: number;
 }
@@ -59,7 +60,9 @@ export interface ModelReliabilityConfig {
   modelRequestTimeoutMs: number | null;
   modelHeaderTimeoutMs: number | null;
   modelStreamIdleTimeoutMs: number | null;
-  /** null: no retry interception (all four budget fields absent). */
+  /** V22 §3.3: present only when configured, so an unconfigured effective config keeps its shape. */
+  modelReasoningTimeoutMs?: number;
+  /** null: no retry interception (no timeout and no retry limit configured). */
   maxProviderRetries: number | null;
   /** V4 §2.5: child-session reliability stops isolated before the run stops; 0 disables isolation, null when no reliability limit is configured. */
   maxChildReliabilityStops: number | null;
@@ -72,12 +75,14 @@ export interface ModelReliabilityConfig {
  */
 export function effectiveModelReliability(budget: ModelReliabilityBudget | undefined): ModelReliabilityConfig {
   const b = budget ?? {};
-  const anyTimeout = b.modelRequestTimeoutMs !== undefined || b.modelHeaderTimeoutMs !== undefined || b.modelStreamIdleTimeoutMs !== undefined;
+  const anyTimeout = b.modelRequestTimeoutMs !== undefined || b.modelHeaderTimeoutMs !== undefined || b.modelStreamIdleTimeoutMs !== undefined
+    || b.modelReasoningTimeoutMs !== undefined;
   const enabled = anyTimeout || b.maxProviderRetries !== undefined;
   return {
     modelRequestTimeoutMs: b.modelRequestTimeoutMs ?? null,
     modelHeaderTimeoutMs: b.modelHeaderTimeoutMs ?? null,
     modelStreamIdleTimeoutMs: b.modelStreamIdleTimeoutMs ?? null,
+    ...(b.modelReasoningTimeoutMs !== undefined ? { modelReasoningTimeoutMs: b.modelReasoningTimeoutMs } : {}),
     maxProviderRetries: b.maxProviderRetries ?? (anyTimeout ? 0 : null),
     maxChildReliabilityStops: b.maxChildReliabilityStops ?? (enabled ? DEFAULT_CHILD_RELIABILITY_STOPS : null)
   };
@@ -106,6 +111,11 @@ interface Internal extends Omit<ModelCallRecord, 'executionRef'> {
    * `lastActivityAt` like any delta and never sets this flag, so the host idle check stays active during argument streaming.
    */
   streamingToolCall: boolean;
+  /**
+   * V22 §3.2: compaction calls only. True with explicit evidence of success: the same session's next primary admission, or the `ended` of its
+   * only compaction. A `completed` outcome inferred from idle or a tool start is no such evidence.
+   */
+  compactionConfirmed: boolean;
 }
 
 export interface SessionStatusLike { type?: string; attempt?: unknown; message?: unknown; next?: unknown }
@@ -121,9 +131,16 @@ export interface ReliabilityHit {
 export interface ModelReliabilityHooks {
   onSettled?: (record: ModelCallRecord) => void;
   onRetry?: (fact: { admitNo: number; sessionID: string; attempt: number; providerErrorClass: ProviderErrorClass; httpStatusCode: number | null }) => void;
+  /**
+   * V22 §3.3: called with a copy when a record settles, and when a settled record's usage first becomes reported. The tracker calls it from
+   * wherever the event arrived, so the consumer must queue the copy instead of acting on it here.
+   */
+  onRecordUpdated?: (record: ModelCallRecord) => void;
 }
 
 const STOP_ORDER: readonly ReliabilityStopReason[] = RELIABILITY_STOP_REASONS;
+/** V22 §3.3: order of the sources that crossed at the same instant within one call. */
+const SOURCE_ORDER: readonly TimeoutSource[] = ['request_timeout', 'stream_idle_timeout', 'reasoning_timeout', 'provider_retry_limit', 'none'];
 const EMPTY_USAGE: ObservedUsage = { availability: 'unavailable', input: null, output: null, reasoning: null };
 
 export function finalFailureCategoryFor(stopReason: string | null | undefined): FinalFailureCategory {
@@ -190,7 +207,8 @@ export class ModelReliabilityTracker {
 
   /** V19 A1: the optional request facts come straight from the model.call RPC and are resolved here, never trusted as given. */
   start(input: { admitNo: number; sessionID: string; role: string; provider?: unknown; model?: unknown; userMessageID?: unknown; requestKind?: unknown; executionRef?: unknown } & RequestMaxTokensInput, now: number): void {
-    this.superseded(input.sessionID, now);
+    const requestKind = resolveRequestKind(input.requestKind);
+    this.superseded(input.sessionID, now, requestKind);
     const userMessageID = safeId(input.userMessageID);
     const record: Internal = {
       admitNo: input.admitNo, sessionID: input.sessionID, role: input.role,
@@ -199,16 +217,21 @@ export class ModelReliabilityTracker {
       userMessageID, assistantMessageID: null, startedAt: now, firstActivityAt: null, lastActivityAt: now, endedAt: null, durationMs: null,
       outcome: null, timeoutSource: 'none', providerErrorClass: null, httpStatusCode: null, retryAttempts: 0, cancelled: false, finish: null,
       observedUsage: { ...EMPTY_USAGE }, promptUsage: { ...UNAVAILABLE_PROMPT }, requestMaxTokens: resolveRequestMaxTokens(input),
-      requestKind: resolveRequestKind(input.requestKind), executionRef: safeId(input.executionRef), settled: false, completedSignal: false, errorName: null, hintClass: null, timeoutHint: false, streamingToolCall: false
+      requestKind, executionRef: safeId(input.executionRef), settled: false, completedSignal: false, errorName: null, hintClass: null, timeoutHint: false, streamingToolCall: false,
+      compactionConfirmed: false
     };
     this.records.push(record);
     if (this.finalized) { this.settle(record, 'incomplete', 'none', now); return; }
     this.active.set(input.sessionID, record);
   }
 
-  /** The session asks for its next model call, so a still open earlier one has ended; also used when the host refuses that next call. */
-  superseded(sessionID: string, now: number): void {
+  /**
+   * The session asks for its next model call, so a still open earlier one has ended; also used when the host refuses that next call.
+   * `by` is the kind of the admitted next call; only an admitted primary confirms an open compaction for governance.
+   */
+  superseded(sessionID: string, now: number, by?: ModelRequestKind): void {
     const previous = this.active.get(sessionID);
+    if (previous && by === 'primary' && previous.requestKind === 'compaction' && !previous.failure && !previous.errorName) previous.compactionConfirmed = true;
     // V20: the engine only issues the next request after a compaction succeeded, so a compaction call still open here has completed (it has no assistant message to say so).
     if (previous) this.settle(previous, previous.completedSignal || previous.requestKind === 'compaction' && !previous.failure && !previous.errorName ? 'completed' : 'incomplete', 'none', now);
   }
@@ -225,15 +248,28 @@ export class ModelReliabilityTracker {
         if (event.partType && NON_STREAM_PART_TYPES.has(event.partType)) return;
         const record = this.active.get(sessionID);
         if (!record) return;
+        // An event tied to another admission or an earlier attempt is not this attempt's progress.
+        const identified = event.admitNo !== undefined && event.attempt !== undefined;
+        if (identified && !this.matchesAttempt(record, event.admitNo, event.attempt)) return;
         const seen = this.seen.get(sessionID);
         const ok = record.assistantMessageID !== null ? record.assistantMessageID === event.messageID
           : (!event.messageID || !seen?.has(event.messageID));
         if (!ok) return;
+        // The reasoning limit must never stop a call that already produced output, so throttled output activity counts as a second witness.
+        if (identified && this.config.modelReasoningTimeoutMs !== undefined && (event.partType === 'delta' || event.partType === TOOL_CALL_DELTA)) record.nonReasoningFirstAt ??= now;
         record.lastActivityAt = Math.max(record.lastActivityAt, now);
         record.firstActivityAt ??= now;
         record.timeoutHint = false;
         // `tool-call-delta` (v2 live argument streaming) is ordinary activity; only the legacy silent `tool-call` defers the idle check.
         record.streamingToolCall = event.partType === LEGACY_SILENT_TOOL_CALL;
+        return;
+      }
+      case 'stream_phase': {
+        const record = this.active.get(sessionID);
+        if (!record || !this.matchesAttempt(record, event.admitNo, event.attempt) || !this.mayConcern(record, event.messageID)) return;
+        // Only the reasoning clock: the idle watchdog keeps its own activity facts, so an unconfigured run behaves as before.
+        if (event.phase === 'reasoning') record.reasoningFirstAt ??= now;
+        else record.nonReasoningFirstAt ??= now;
         return;
       }
       case 'message': return this.onMessage(sessionID, event, now);
@@ -245,7 +281,7 @@ export class ModelReliabilityTracker {
           if (!record.failure && !record.errorName) this.settle(record, 'completed', 'none', now);
           return;
         }
-        if (event.status === 'retry') this.onRetry(record, event.attempt, undefined, event.statusCode, event.hint, now, event.timeoutHint);
+        if (event.status === 'retry' && this.mayConcern(record, event.messageID)) this.onRetry(record, event.attempt, undefined, event.statusCode, event.hint, now, event.timeoutHint);
         return;
       }
       case 'retry_part': {
@@ -318,7 +354,7 @@ export class ModelReliabilityTracker {
     const consider = (reason: ReliabilityStopReason, record: Internal, source: TimeoutSource) => {
       if (!best || STOP_ORDER.indexOf(reason) < STOP_ORDER.indexOf(best.reason) || STOP_ORDER.indexOf(reason) === STOP_ORDER.indexOf(best.reason) && record.admitNo < best.record.admitNo) best = { reason, record, source };
     };
-    const { modelRequestTimeoutMs: request, modelStreamIdleTimeoutMs: idle } = this.config;
+    const { modelRequestTimeoutMs: request, modelStreamIdleTimeoutMs: idle, modelReasoningTimeoutMs: reasoning } = this.config;
     for (const record of this.active.values()) {
       // Within one call the earliest crossing wins; across calls the fixed priority order decides.
       const crossings: Array<{ reason: ReliabilityStopReason; source: TimeoutSource; at: number }> = [];
@@ -326,11 +362,14 @@ export class ModelReliabilityTracker {
       const retryGrace = idle !== null && idle >= ENGINE_RETRY_GRACE_MIN_IDLE_MS && this.config.maxProviderRetries !== null
         && record.retryAttempts < this.config.maxProviderRetries ? ENGINE_RETRY_GRACE_MS : 0;
       if (idle !== null && !record.streamingToolCall && now - record.lastActivityAt >= idle + retryGrace) crossings.push({ reason: 'model_stream_stalled', source: 'stream_idle_timeout', at: record.lastActivityAt + idle + retryGrace });
+      if (reasoning !== undefined && record.reasoningFirstAt !== undefined && record.nonReasoningFirstAt === undefined && now - record.reasoningFirstAt >= reasoning) {
+        crossings.push({ reason: 'model_stream_stalled', source: 'reasoning_timeout', at: record.reasoningFirstAt + reasoning });
+      }
       if (record.failure) {
         const timed = this.timingReason(record, record.failure.at);
         crossings.push(timed ? { ...timed, at: record.failure.at } : { reason: 'provider_error', source: record.failure.kind === 'retry_limit' ? 'provider_retry_limit' : 'none', at: record.failure.at });
       }
-      crossings.sort((a, b) => a.at - b.at || STOP_ORDER.indexOf(a.reason) - STOP_ORDER.indexOf(b.reason));
+      crossings.sort((a, b) => a.at - b.at || STOP_ORDER.indexOf(a.reason) - STOP_ORDER.indexOf(b.reason) || SOURCE_ORDER.indexOf(a.source) - SOURCE_ORDER.indexOf(b.source));
       if (crossings[0]) consider(crossings[0].reason, record, crossings[0].source);
     }
     if (!best) return undefined;
@@ -377,6 +416,11 @@ export class ModelReliabilityTracker {
       .map(r => this.copy(r));
   }
 
+  /** V22 §3.2: admission numbers of the execution's compactions whose success is confirmed (see `compactionConfirmed`), ascending. */
+  confirmedCompactions(executionRef: string): number[] {
+    return this.records.filter(r => r.executionRef === executionRef && r.compactionConfirmed && r.outcome === 'completed').map(r => r.admitNo);
+  }
+
   private copy(r: Internal): ModelCallRecord {
     return {
       admitNo: r.admitNo, sessionID: r.sessionID, role: r.role, provider: r.provider, model: r.model, userMessageID: r.userMessageID,
@@ -386,7 +430,10 @@ export class ModelReliabilityTracker {
       // 新三欄也必須複製：snapshot 與 onSettled 的消費端改動不可回寫 tracker 內部狀態。
       promptUsage: { ...r.promptUsage }, requestMaxTokens: { ...r.requestMaxTokens }, requestKind: r.requestKind,
       // V19 Batch 4a: omitted when unbound so existing root/no-execution record shapes stay byte-for-byte unchanged.
-      ...(r.executionRef !== null ? { executionRef: r.executionRef } : {})
+      ...(r.executionRef !== null ? { executionRef: r.executionRef } : {}),
+      ...(r.reasoningFirstAt !== undefined ? { reasoningFirstAt: r.reasoningFirstAt } : {}),
+      ...(r.nonReasoningFirstAt !== undefined ? { nonReasoningFirstAt: r.nonReasoningFirstAt } : {}),
+      ...(r.reasoningDurationMs !== undefined ? { reasoningDurationMs: r.reasoningDurationMs } : {})
     };
   }
 
@@ -415,6 +462,27 @@ export class ModelReliabilityTracker {
       childIsolatedStops: this.childIsolatedStops,
       truncationStats: truncationStats(records)
     };
+  }
+
+  private matchesAttempt(record: Internal, admitNo: number | undefined, attempt: number | undefined): boolean {
+    return record.admitNo === admitNo && record.retryAttempts === attempt;
+  }
+  /** False when the event names an assistant message that is not this call's: another bound id, or one already seen on an earlier call. */
+  private mayConcern(record: Internal, messageID: string | undefined): boolean {
+    if (messageID === undefined) return true;
+    return record.assistantMessageID !== null ? record.assistantMessageID === messageID : !this.seen.get(record.sessionID)?.has(messageID);
+  }
+
+  /**
+   * V22 §3.3: an unbound terminal or usage event may belong to an earlier call that settled before any message id reached the host. With such
+   * a call in the session the active one is bound only on proof: the message was created after those calls ended, or answers a user message
+   * only the active call has. Without proof the event is dropped and the usage stays unavailable rather than moving to the wrong call.
+   */
+  private provablyActive(active: Internal, event: Extract<ModelEvent, { kind: 'message' }>): boolean {
+    const earlier = this.records.filter(r => r !== active && r.sessionID === active.sessionID && r.settled && r.assistantMessageID === null && r.requestKind !== 'compaction');
+    if (!earlier.length) return true;
+    if (event.created !== undefined && earlier.every(r => event.created! >= (r.endedAt ?? active.startedAt))) return true;
+    return event.parentID !== undefined && event.parentID === active.userMessageID && earlier.every(r => r.userMessageID !== null && r.userMessageID !== event.parentID);
   }
 
   private findForMessage(sessionID: string, messageID: string | undefined): Internal | undefined {
@@ -448,6 +516,7 @@ export class ModelReliabilityTracker {
       if (!active || active.assistantMessageID !== null || this.seenFor(sessionID).has(event.messageID)) return;
       if (active.userMessageID !== null && event.parentID !== undefined && active.userMessageID !== event.parentID) return;
       if (event.created !== undefined && event.created < active.startedAt - 60_000) return; // an old message, never this call's
+      if (!this.provablyActive(active, event)) return;
       record = active;
       this.bind(record, event.messageID);
     }
@@ -456,7 +525,8 @@ export class ModelReliabilityTracker {
     // retry as completed, without error and with {0,0,0}; that placeholder must never become reported usage.
     const hostUnfinished = record.settled && record.outcome !== 'completed';
     const usage = { tokens: event.tokens, time: { completed: event.completed }, error: errored ? event.errorName : hostUnfinished ? record.outcome : undefined };
-    if (record.observedUsage.availability !== 'reported' && isValidReportedUsage(usage)) {
+    const newlyReported = record.observedUsage.availability !== 'reported' && isValidReportedUsage(usage);
+    if (newlyReported) {
       record.observedUsage = { availability: 'reported', input: event.tokens!.input, output: event.tokens!.output, reasoning: event.tokens!.reasoning };
     }
     // V19 A1: prompt usage follows the same usage criterion and is merged before the settled early return, so a late SDK export can
@@ -466,6 +536,8 @@ export class ModelReliabilityTracker {
     if (record.settled) {
       // A settled outcome never moves back; only a missing finish is filled.
       if (record.finish === null && event.finish) record.finish = event.finish;
+      // An unsettled call with reported usage settles below, and that settlement carries the usage.
+      if (newlyReported) this.hooks.onRecordUpdated?.(this.copy(record));
       return;
     }
     if (event.finish) record.finish = event.finish;
@@ -480,20 +552,29 @@ export class ModelReliabilityTracker {
    * V20 §4.3: terminal compaction event. It is bound by kind, never by message id: only the session's latest `requestKind=compaction` record
    * (settled or not) is touched, so a late `ended` after the next primary started still fills the compaction call's usage and can never
    * settle or alter a primary record. A settled outcome stays; an open call becomes `completed` or follows the normal error path.
+   * V22 §3.2: the event names no compaction, so once the session has a second one it could belong to any of them and is ignored entirely.
    */
   private onCompaction(sessionID: string, event: Extract<ModelEvent, { kind: 'compaction' }>, now: number): void {
-    const record = this.records.findLast(r => r.sessionID === sessionID && r.requestKind === 'compaction');
-    if (!record) return;
+    const compactions = this.records.filter(r => r.sessionID === sessionID && r.requestKind === 'compaction');
+    const record = compactions[0];
+    if (!record || compactions.length > 1) return;
     const failed = event.status === 'failed';
     const usage = { tokens: event.tokens, time: { completed: now }, error: failed ? event.errorName ?? 'UnknownError' : undefined };
-    if (record.observedUsage.availability !== 'reported' && isValidReportedUsage(usage)) {
+    const newlyReported = record.observedUsage.availability !== 'reported' && isValidReportedUsage(usage);
+    if (newlyReported) {
       record.observedUsage = { availability: 'reported', input: event.tokens!.input, output: event.tokens!.output, reasoning: event.tokens!.reasoning };
     }
     record.promptUsage = mergePromptUsage(record.promptUsage, extractPromptUsage(usage),
       record.observedUsage.availability === 'reported' ? record.observedUsage.input : null);
-    if (record.settled) return;
+    if (record.settled || !failed && record.failure) {
+      // A recorded failure waiting for `check()` is not turned into a success by a late `ended`.
+      if (!failed && record.settled && record.outcome === 'completed') record.compactionConfirmed = true;
+      if (newlyReported) this.hooks.onRecordUpdated?.(this.copy(record));
+      return;
+    }
     if (failed) { this.onError(record, event.errorName, event.statusCode, event.hint, now, event.timeoutHint); return; }
     record.completedSignal = true;
+    record.compactionConfirmed = true;
     this.settle(record, 'completed', 'none', now);
   }
 
@@ -515,6 +596,8 @@ export class ModelReliabilityTracker {
       record.lastActivityAt = Math.max(record.lastActivityAt, now);
       record.streamingToolCall = false;
       record.timeoutHint = false;
+      delete record.reasoningFirstAt;
+      delete record.nonReasoningFirstAt;
     }
   }
 
@@ -548,12 +631,14 @@ export class ModelReliabilityTracker {
     const cls = this.errorClass(record);
     // Only no-status errors or 200 OK mid-stream errors can be reclassified by timing; 1xx/3xx/4xx/5xx HTTP statuses are never timing stalls.
     if ((record.httpStatusCode !== null && record.httpStatusCode !== 200) || !['network_or_timeout', 'aborted', 'unknown'].includes(cls)) return undefined;
-    const { modelRequestTimeoutMs: request, modelStreamIdleTimeoutMs: idle, modelHeaderTimeoutMs: header } = this.config;
+    const { modelRequestTimeoutMs: request, modelStreamIdleTimeoutMs: idle, modelHeaderTimeoutMs: header, modelReasoningTimeoutMs: reasoning } = this.config;
     if (request !== null && at - record.startedAt >= request - timingTolerance(request)) return { reason: 'model_request_timeout', source: 'request_timeout' };
     if (idle !== null && at - record.lastActivityAt >= idle - timingTolerance(idle)) return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
     if (idle !== null && record.timeoutHint && cls === 'network_or_timeout' && record.firstActivityAt !== null) {
       return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
     }
+    if (reasoning !== undefined && record.reasoningFirstAt !== undefined && record.nonReasoningFirstAt === undefined
+      && at - record.reasoningFirstAt >= reasoning - timingTolerance(reasoning)) return { reason: 'model_stream_stalled', source: 'reasoning_timeout' };
     if (header !== null && record.firstActivityAt === null && at - record.startedAt >= header - timingTolerance(header)) return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
     return undefined;
   }
@@ -570,9 +655,11 @@ export class ModelReliabilityTracker {
     record.timeoutSource = source;
     record.endedAt = now;
     record.durationMs = Math.max(0, now - record.startedAt);
+    if (record.reasoningFirstAt !== undefined) record.reasoningDurationMs = Math.max(0, (record.nonReasoningFirstAt ?? now) - record.reasoningFirstAt);
     if (this.active.get(record.sessionID) === record) this.active.delete(record.sessionID);
     if (record.userMessageID) this.seenFor(record.sessionID).add(record.userMessageID);
     if (record.assistantMessageID) this.seenFor(record.sessionID).add(record.assistantMessageID);
     this.hooks.onSettled?.(this.copy(record));
+    this.hooks.onRecordUpdated?.(this.copy(record));
   }
 }

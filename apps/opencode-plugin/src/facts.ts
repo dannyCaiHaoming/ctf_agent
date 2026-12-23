@@ -1,5 +1,7 @@
 // 無狀態的判讀與淨化函式放在這裡：只看傳入值，不碰控制器狀態與引擎。
 import { createHash } from 'node:crypto';
+import { Schema } from 'effect';
+import { schemas } from './schemas.js';
 
 export type JsonObject = Record<string, unknown>;
 export const isPlainObject = (v: unknown): v is JsonObject => {
@@ -94,4 +96,36 @@ export const truncateUtf8 = (text: string, maxBytes: number): { text: string; tr
   let end = maxBytes;
   while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end--;
   return { text: buffer.subarray(0, end).toString('utf8'), truncated: true, bytes: buffer.length };
+};
+
+/**
+ * V22 §4.5：schema 就能判定的 `callback.create` 參數錯誤與固定句；文字須與宿主 policy.ts 的 CALLBACK_ARG_HINTS 相同（契約測試核對）。
+ * 其餘短碼（跨欄位、framing 模式、路徑與 base64 語義）只由宿主判定。
+ */
+export const CALLBACK_ARG_HINTS = Object.freeze({
+  unknown_key: 'only protocol, label, responses, tcp_framing, http_response and http_routes are accepted.',
+  invalid_shape: 'arguments must be one plain object; omit them for a default http channel.',
+  invalid_protocol: 'protocol must be http or tcp.',
+  invalid_label: 'label must be a string of at most 120 characters without NUL.',
+  responses_bounds: 'responses must be 1-8 base64 strings, each at most 8 KiB decoded, at most 32 KiB decoded in total.',
+  tcp_framing_mode_fields: 'tcp_framing takes mode chunk, delimiter or byte_count, boolean send_first_on_connect and close_after_last, delimiter_base64 (1-16 bytes) only with delimiter, frame_bytes (1-8192) only with byte_count.',
+  http_response_fields: 'http_response takes only status (200 or 404), a valid content_type and the required canonical body_base64 (at most 64 KiB decoded).',
+  http_routes_fields: 'http_routes takes 1-8 items with a unique plain path starting with /, status (200 or 404), a valid content_type and the required canonical body_base64 (at most 64 KiB decoded in total).'
+});
+export type CallbackCreateArgCode = keyof typeof CALLBACK_ARG_HINTS;
+/** 每個頂層欄位對應一個短碼；順序與宿主的檢查順序一致，多重錯誤時兩邊盡量先報同一個。 */
+const CALLBACK_FIELD_CODES: ReadonlyArray<readonly [field: string, code: CallbackCreateArgCode]> = [
+  ['protocol', 'invalid_protocol'], ['http_response', 'http_response_fields'], ['http_routes', 'http_routes_fields'],
+  ['responses', 'responses_bounds'], ['tcp_framing', 'tcp_framing_mode_fields'], ['label', 'invalid_label']
+];
+const acceptsCallbackCreate = (input: unknown): boolean => Schema.is(schemas['callback.create']!)(input);
+/**
+ * 說明 schema 為何拒絕這份 `callback.create` 輸入；schema 接受時回傳 undefined，語義錯誤留給宿主。省略（undefined）等同 `{}`。
+ * schema 沒有跨欄位規則，所以逐欄單獨送回同一個 schema 就能找出錯誤欄位，不必在這裡重抄一份上限。
+ */
+export const classifyCallbackCreateArgError = (input: unknown): CallbackCreateArgCode | undefined => {
+  if (input === undefined || acceptsCallbackCreate(input)) return undefined;
+  if (!isPlainObject(input)) return 'invalid_shape';
+  if (Object.keys(input).some(key => !CALLBACK_FIELD_CODES.some(([field]) => field === key))) return 'unknown_key';
+  return CALLBACK_FIELD_CODES.find(([field]) => Object.hasOwn(input, field) && !acceptsCallbackCreate({ [field]: input[field] }))?.[1] ?? 'invalid_shape';
 };

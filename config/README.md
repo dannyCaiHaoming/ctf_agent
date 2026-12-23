@@ -21,6 +21,11 @@
 
 `eval-primary` 不屬於上述只差四個數值的分檔，`alibaba-batch-config.py --eval-tier` 也不提供此檔：它另設單輪牆鐘軟關閉 `solverClosureAfterTurnMs`（11 分）與收束期准入上限 `solverClosureGraceCalls: 4`／`solverClosureGraceMs`（3 分），並省略 `solverClosureAfterModelCalls`，時間保留改為 5 分／無候選 2 分，且設定模型請求總時限 6 分、等待回應標頭與串流閒置各 1.5 分、`maxProviderRetries: 3` 與 `maxChildReliabilityStops: 6`；`allowHttpBodyPacing` 明列為 `false`，需要時由該批授權的 profile 自行開啟。其餘欄位與 `eval-baseline` 一致。設計依據見 [V8 規格](../docs/superpowers/specs/2026-12-15-design-v8-web-capability-and-legacy-closure.md) §2.4（單輪軟關閉、模型超時、重試與子會話隔離數值其後已調整，以本範例檔為準）。
 
+`eval-long-checkpoint`（`release-profile.eval-long-checkpoint.example.json`，`profileId` 為 `eval-long-checkpoint-local-docker`）與 `eval-long` 的牆鐘、步數、工具作業、token 預算與部署設定相同，用於 V22 軟檢查點對照；`alibaba-batch-config.py --eval-tier` 不提供此檔。兩者差異：
+
+- `eval-long` 保留為歷史對照：24 次模型呼叫即單向 closure（`solverClosureAfterModelCalls: 24`），不設請求逾時。
+- `eval-long-checkpoint` 不設 `solverClosureAfterModelCalls`；改以 24 次 primary 呼叫、10 分牆鐘、壓縮後未寫工作簿或重推理（連續 2 步或合計 5 分）觸發軟檢查點，送達後再容許 6 次 primary 呼叫才升級 closure。時間保留為 4 分／無候選 1.5 分，另設收束期上限（4 次／3 分）、`contextClosureMinOutputTokens: 4096` 與模型請求逾時保底（總時限 8 分、標頭 1.5 分、串流閒置 2 分、純推理 4 分、重試 3 次、子會話隔離 6 次）。
+
 範例數值只是預算模板，不構成題目、模型、provider 或 token 預算的執行授權；每批仍須按該批授權調整。
 
 ## 自訂火山 plan（AI Gateway）
@@ -68,6 +73,7 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 `release-profile.schema.json` 的 `budget` 另支援以下 V3／V4 可選欄位（詳見 [V3 規格](../docs/superpowers/specs/2026-12-13-design-v3-capability-activation-and-reliability.md) §2.1 與 [V4 規格](../docs/superpowers/specs/2026-12-14-design-v4-delivery-and-empirical-verification.md) §2.4–2.5）：
 
 - `modelRequestTimeoutMs`／`modelHeaderTimeoutMs`／`modelStreamIdleTimeoutMs`：單次模型請求總超時、首活動等待上限與串流靜默上限（毫秒）。
+- `modelReasoningTimeoutMs`（`10000..2147483647`）：單次請求自首次推理活動起，只收到推理而沒有正文或工具輸出的上限；達到時記為 `model_stream_stalled`（`timeoutSource: reasoning_timeout`）。與 `modelRequestTimeoutMs` 同時設定時不得大於它。可單獨設定。
 - `maxProviderRetries`（`0..10`）：單次請求容許的 provider 重試次數（設定任一模型超時而省略時預設 `0`）。
 - `maxChildReliabilityStops`（`0..10`）：非 root 子會話遇模型超時／斷流／`provider_error` 時容許隔離中止並保留已落盤工件的次數上限（啟用任一模型可靠性欄位而省略時預設 `2`；設 `0` 停用隔離直接停全 run）。
 - `requireVerification`（布林，預設 `false`）：設為 `true` 時一律拒絕 `oracle-first`，強制每題必經獨立 Verifier 實證檢驗後方可提交。
@@ -79,6 +85,25 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 ### 收束期准入上限（`budget.solverClosureGraceCalls`／`budget.solverClosureGraceMs`）
 
 兩個可選整數，範圍分別為 `1..20` 次與 `1000..600000` 毫秒，各自省略即停用該項；沒有任何收束觸發條件時不起作用。domain-solver 進入 closure 後，host 在每次 `model.call` 准入時檢查，先達到任一上限者生效：該次准入被拒、子會話停止、父會話的等待釋放（背景派發另喚醒父會話一次）。首次觸發 closure 的那次呼叫照常准入且不計次；只在准入時判斷，不中斷在途模型請求。已發布的工件與工作簿保留，審計為 `solver.closure.cap` 與 `solver.closure.cap.wake`，不計入 `maxChildReliabilityStops`。
+
+### 軟檢查點交接（`budget.solverCheckpoint*`）
+
+八個可選欄位，全部省略即停用；詳見 [V22 規格](../docs/superpowers/specs/2026-12-23-design-v22-child-attribution-checkpoints-and-callback-observability.md) §3。以單次 domain-solver 執行（派發或 `task_id` 續接）為單位，任一觸發條件成立時，host 在狀態投影加入 `state.checkpoint`，提示角色寫工作簿後交回；不拒絕任何工具。多個條件同時成立時依下表順序固定第一個原因。
+
+| 欄位 | 範圍 | 觸發原因／用途 |
+| --- | --- | --- |
+| `solverCheckpointAfterTurnMs` | `10000..3600000` | `turn_wall_clock`：自派發起的牆鐘毫秒 |
+| `solverCheckpointAfterModelCalls` | `2..200` | `turn_model_calls`：primary 模型呼叫數，不含壓縮 |
+| `solverCheckpointOnCompactionWithoutWorkbook` | 布林 | `post_compaction`：壓縮確認成功後，尚未寫工作簿或寫入後又有新實驗；`context.workbook: false` 時不生效 |
+| `solverCheckpointHeavyReasoningStreak` | `1..20` | `heavy_reasoning_streak`：最近連續重推理步數 |
+| `solverCheckpointHeavyReasoningTotalMs` | `30000..3600000` | `heavy_reasoning_total_ms`：重推理步的呼叫時長合計 |
+| `heavyReasoningStepMs` | `10000..600000` | 單步推理時長門檻，達到即算重推理步 |
+| `heavyReasoningStepTokens` | `1000..131072` | 單步推理 token 門檻，只採 provider 實際回報的用量 |
+| `solverCheckpointGraceCalls` | `1..20` | 檢查點附於獲准入的 primary 請求後仍容許的 primary 呼叫數，超過即進入 closure（`checkpoint_grace_exhausted`） |
+
+`solverCheckpointGraceCalls` 需要呼叫數、牆鐘或壓縮觸發之一（壓縮觸發須為 `true`）；省略時只提醒、不升級。兩個重推理觸發都需要 `heavyReasoningStepMs` 或 `heavyReasoningStepTokens`。審計事件為 `solver.checkpoint`、`solver.checkpoint.presented` 與 `model.heavy_reasoning`；`presented` 只表示投影已附於獲准入的請求，不代表模型已讀取。
+
+`heavyReasoningStepTokens` 必須低於運行設定宣告的單次輸出上限才可能達到：`opencode.volcano-plan.example.json` 宣告 context 128000、output 8000，門檻 6000 可達；批次以 `--context-limit 262144 --output-limit 32000` 覆寫時可沿用同一份 profile。
 
 ### 請求 body 分段寫入（`budget.allowHttpBodyPacing`）
 

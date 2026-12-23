@@ -7,7 +7,7 @@ export interface ChildResult {
   userMessageID: string | null; assistantMessageID: string | null;
   finish: string | null; completed: boolean; textChars: number; hasError: boolean;
   completeness: 'complete' | 'incomplete' | 'unknown'; reason: string; observedAt: number;
-  /** V18: `finish=length` steps of this result (ignored empty intermediate steps plus the chosen one); present only when intermediate steps were ignored. */
+  /** 本結果的無工具 `finish=length` 步數：所有中間步（空白或非空）加上同為 `length` 的終態；只在有中間步時出現，帶工具的 `finish=length` 不計。 */
   lengthSteps?: number;
 }
 export type ChildMessage = {
@@ -46,6 +46,18 @@ function projectChildMessage(m: ChildMessage) {
 type ProjectedMessage = ReturnType<typeof projectChildMessage>;
 
 /**
+ * 已結算、宿主可見的工具步驟。三種錯誤語義分開判斷：assistant 本身有 error 拒絕；工具 `status='error'` 是已結算的
+ * 正常結果；被中斷或 provider-executed 的工具沒有可信的宿主結算點，拒絕。
+ */
+const isSettledToolStep = (m: ProjectedMessage): boolean =>
+  !m.hasError && m.tools.length > 0 && ['tool-calls', 'stop', 'length'].includes(m.finish ?? '') &&
+  m.tools.every(t => ['completed', 'error'].includes(t.status ?? '') && t.providerExecuted === false && t.interrupted === false);
+/** 無工具、無錯誤且已完成的 `stop`／`length`：唯一可作為報告終態的形狀。 */
+const isTerminal = (m: ProjectedMessage): boolean =>
+  !m.tools.length && !m.hasError && finiteTime(m.completed) && (m.finish === 'stop' || m.finish === 'length');
+const hasText = (m: ProjectedMessage): boolean => m.text.trim() !== '';
+
+/**
  * 比較用的序列化：原生 JSON.stringify 會把 NaN/Infinity 變成 null，使非法時間與缺值看似相同；
  * 這裡為每個純量加上型別標記，數字、字串與 bigint 不會互相撞形。
  */
@@ -67,9 +79,9 @@ export function classifyChildResult(messages: readonly ChildMessage[], childID: 
   if (selection.kind === 'unknown') return { ...result, reason: selection.reason };
   if (selection.kind === 'direct') return classifyDirect(messages, childID, source.userMessageID, ordinaryCompleted, result);
   // V19-A3：跨 parent 時終態只能屬於最後一個 trigger；最後 trigger 沒有合法終態時不回頭採用較早 parent 的 stop/length。
-  const chosen = selectV18Terminal(selection.assistants);
+  const chosen = selectTerminal(selection.assistants, true);
   if (!chosen || chosen.assistant.parentID !== selection.lastTriggerID) return { ...result, reason: 'multiple_assistants' };
-  return finalize(result, chosen.assistant, chosen.intermediate.size);
+  return finalize(result, chosen.assistant, chosen.intermediate);
 }
 
 /**
@@ -141,14 +153,29 @@ function expandSegment(projected: readonly ProjectedMessage[], members: readonly
     const start = index === undefined ? undefined : created[index];
     const next = index === undefined ? undefined : created[index + 1];
     if (start === undefined || !finiteTime(a.created) || !finiteTime(a.completed) || a.created < start || a.created > a.completed) return refuse('multiple_assistants');
-    // 舊 parent 的 assistant 必須在下一個 trigger 之前完成，否則它其實落在新 trigger 的區間內。
-    if (next !== undefined && !(a.completed < next)) return refuse('multiple_assistants');
+    if (next === undefined) continue;
+    if (isSettledToolStep(a)) {
+      // 工具執行期間可以插入 synthetic trigger，工具步驟因此可能稍晚於它才結算；仍須在它之前開始，且至多跨過這一個 trigger。
+      const nextNext = index === undefined ? undefined : created[index + 2];
+      if (!(a.created < next) || (nextNext !== undefined && !(a.completed < nextNext))) return refuse('multiple_assistants');
+    } else if (!(a.completed < next)) {
+      // 其他舊 parent 的 assistant 必須在下一個 trigger 之前完成，否則它其實落在新 trigger 的區間內。
+      return refuse('multiple_assistants');
+    }
   }
   // 跨 parent 的 assistant 必須能由時間唯一排序：拒絕並列與重疊；陣列順序不決定終態。
   const ordered = [...assistants].sort((a, b) => (a.created ?? 0) - (b.created ?? 0));
   for (let i = 1; i < ordered.length; i++) {
     const prev = ordered[i - 1], cur = ordered[i];
     if (!prev || !cur || !((prev.created ?? NaN) < (cur.created ?? NaN)) || !((prev.completed ?? NaN) <= (cur.created ?? NaN))) return refuse('multiple_assistants');
+  }
+  // 非空 `length` 只能由緊鄰的下一個 trigger 續寫；下一個 trigger 沒有 assistant 時，無法證明更後面的回覆是它的續寫。
+  // 最後一個 trigger 沒有「下一個」，其終態規則由 selectTerminal 判定。
+  const answered = new Set(assistants.map(a => a.parentID));
+  for (const a of assistants) {
+    if (!isTerminal(a) || a.finish !== 'length' || !hasText(a)) continue;
+    const follower = chain[(triggerIndex.get(a.parentID) ?? NaN) + 1];
+    if (follower && !answered.has(follower.id)) return refuse('multiple_assistants');
   }
   const last = chain.at(-1);
   if (!last?.id) return refuse('message_identity');
@@ -186,42 +213,51 @@ function classifyDirect(messages: readonly ChildMessage[], childID: string, sour
   const assistants=[...unique.values()].filter(m=>m.role==='assistant'&&m.parentID===sourceID);
   const [only] = assistants;
   if(!only) return {...result,reason:'missing_assistant'};
-  if(assistants.length===1) return finalize(result, only, 0);
+  if(assistants.length===1) return finalize(result, only, []);
   if(!ordinaryCompleted) return {...result,reason:'multiple_assistants'};
-  const chosen=selectV18Terminal(assistants);
-  return chosen ? finalize(result, chosen.assistant, chosen.intermediate.size) : {...result,reason:'multiple_assistants'};
+  const chosen=selectTerminal(assistants, false);
+  return chosen ? finalize(result, chosen.assistant, chosen.intermediate) : {...result,reason:'multiple_assistants'};
 }
 
 /**
- * V18 terminal rule shared by the direct and the V19 cross-parent paths: the last strictly ordered no-tool terminal
- * decides; earlier terminals must be empty `length` steps; every other message must be a settled, host-visible tool step
- * (with or without body text) that completed no later than the chosen terminal started.
+ * 直接路徑與跨 parent 路徑共用的終態規則：嚴格排序後的最後一個無工具終態決定結果；較早終態只能是 `length`；
+ * 其餘訊息都必須是已結算的工具步驟，且不晚於終態開始才完成。
+ *
+ * `allowNonEmptyIntermediate=false`（直接路徑）維持 V18：較早 `length` 必須是空白。
+ * `true`（跨 parent 路徑）另允許非空 `length`，但它必須屬於較早的 trigger，且是該 trigger 的最後一個 assistant。
+ * 「同一 trigger 沒有其他非空終態」由此一併成立：兩個並存時，較早的那個後面必有更晚的 assistant。
+ * 緊鄰 trigger 是否有回覆需要 trigger 鏈，由 expandSegment 先行校驗。
  */
-function selectV18Terminal(assistants: readonly ProjectedMessage[]): { assistant: ProjectedMessage; intermediate: ReadonlySet<ProjectedMessage> } | undefined {
-  const terminals=assistants.filter(m=>!m.tools.length && !m.hasError && finiteTime(m.completed) && (m.finish==='stop'||m.finish==='length'));
-  // V18: earlier empty `length` steps are intermediate only when every terminal is strictly ordered (no tie, no overlap); the last one decides.
-  const ordered=[...terminals].sort((a,b)=>(a.created??0)-(b.created??0));
+function selectTerminal(assistants: readonly ProjectedMessage[], allowNonEmptyIntermediate: boolean): { assistant: ProjectedMessage; intermediate: readonly ProjectedMessage[] } | undefined {
+  const ordered=assistants.filter(isTerminal).sort((a,b)=>(a.created??0)-(b.created??0));
   if(ordered.some(m=>!finiteTime(m.created) || !finiteTime(m.completed) || m.created>m.completed)) return undefined;
   for(let i=1;i<ordered.length;i++) if(!((ordered[i-1]?.completed??NaN) < (ordered[i]?.created??NaN))) return undefined;
-  if(ordered.slice(0,-1).some(m=>m.finish!=='length' || m.text.trim()!=='')) return undefined;
   const assistant=ordered.at(-1);
   if(!assistant || !finiteTime(assistant.created)) return undefined;
   const terminalStart=assistant.created;
-  const intermediate=new Set(ordered.slice(0,-1));
+  const intermediate=ordered.slice(0,-1);
+  for(const m of intermediate) {
+    if(m.finish!=='length') return undefined;
+    if(!hasText(m)) continue;
+    if(!allowNonEmptyIntermediate || m.parentID===assistant.parentID) return undefined;
+    if(assistants.some(a=>a!==m && a.parentID===m.parentID && !((a.created??NaN)<(m.created??NaN)))) return undefined;
+  }
+  const terminals=new Set(ordered);
   for(const step of assistants) {
-    if(step===assistant || intermediate.has(step)) continue;
-    if(step.hasError || !step.tools.length || !['tool-calls','stop','length'].includes(step.finish??'') ||
-      !finiteTime(step.created) || !finiteTime(step.completed) || step.created>step.completed || step.completed>terminalStart ||
-      step.tools.some(t=>!['completed','error'].includes(t.status??'') || t.providerExecuted!==false || t.interrupted!==false)) return undefined;
+    if(terminals.has(step)) continue;
+    if(!isSettledToolStep(step) || !finiteTime(step.created) || !finiteTime(step.completed) ||
+      step.created>step.completed || step.completed>terminalStart) return undefined;
   }
   return { assistant, intermediate };
 }
 
-function finalize(result: ChildResult, assistant: ProjectedMessage, intermediateCount: number): ChildResult {
+function finalize(result: ChildResult, assistant: ProjectedMessage, intermediate: readonly ProjectedMessage[]): ChildResult {
   result.assistantMessageID=assistant.id;result.finish=assistant.finish;
   result.completed=finiteTime(assistant.completed);
-  result.textChars=assistant.text.length;result.hasError=assistant.hasError;
-  if(intermediateCount>0)result.lengthSteps=intermediateCount+(assistant.finish==='length'?1:0);
+  // 純空白的中間步不算報告正文，否則「全空」的結果不再被標為 emptyChildResult。
+  result.textChars=intermediate.filter(hasText).reduce((sum,m)=>sum+m.text.length,assistant.text.length);
+  result.hasError=assistant.hasError;
+  if(intermediate.length>0)result.lengthSteps=intermediate.length+(assistant.finish==='length'?1:0);
   if(result.hasError){result.completeness='incomplete';result.reason='error';}
   else if(!result.completed)result.reason='not_completed';
   // Even a single stop-with-tools message is still a tool step, not a report.

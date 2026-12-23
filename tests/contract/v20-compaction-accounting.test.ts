@@ -144,6 +144,46 @@ describe('V20 D2: compaction terminal events only ever touch the latest compacti
     for (const at of [1500, 3000, 4500]) { t.event('s', { kind: 'stream_activity', partType: 'compaction-delta' }, at); expect(t.check({}, at + 100)).toBeUndefined(); }
     expect(t.check({}, 4500 + 2000 + 300)).toBe('model_stream_stalled');
   });
+
+  it('V22: with several compactions in a session a terminal event names none of them and is ignored', () => {
+    const { t, settled } = make({ maxProviderRetries: null as never });
+    compaction(t, 1, 0); primary(t, 2, 100);
+    compaction(t, 3, 200);
+    t.event('s', ended({ input: 11, output: 1, reasoning: 0 }), 300); // The first compaction's late end must not settle the second.
+    t.event('s', parseModelEvent({ kind: 'compaction', status: 'failed', errorName: 'APIError', statusCode: 500, tokens: { input: 12, output: 0, reasoning: 0 } })!, 310);
+    expect(of(t, 3)).toMatchObject({ outcome: null, providerErrorClass: null, httpStatusCode: null });
+    for (const n of [1, 3]) expect(of(t, n).observedUsage.availability, String(n)).toBe('unavailable');
+    expect(settled.map(r => r.admitNo)).toEqual([1, 2]);
+    primary(t, 4, 400); // Only the next primary shows that the open one succeeded.
+    expect(of(t, 3)).toMatchObject({ outcome: 'completed', endedAt: 400 });
+  });
+
+  it('V22: an ended after a failure changes nothing, whether the failure settled the call or still waits for the check', () => {
+    const failed = parseModelEvent({ kind: 'compaction', status: 'failed', errorName: 'APIError', statusCode: 500 })!;
+    const free = make({ modelRequestTimeoutMs: null, modelStreamIdleTimeoutMs: null, maxProviderRetries: null }).t;
+    compaction(free, 1, 0); free.event('s', failed, 50); free.event('s', ended(), 60);
+    expect(of(free, 1)).toMatchObject({ outcome: 'provider_error', endedAt: 50 });
+    const held = make().t;
+    compaction(held, 1, 0); held.event('s', failed, 50); held.event('s', ended(), 60);
+    expect(of(held, 1).outcome).toBeNull();
+    expect(held.check({}, 70)).toBe('provider_error');
+  });
+
+  it('V22: only a following primary or the ended of a single compaction confirms success for the checkpoint count', () => {
+    const bound = { executionRef: 'ex-1' };
+    const start = (t: ModelReliabilityTracker, admitNo: number, now: number) => t.start({ admitNo, sessionID: 's', role: 'domain-solver', provider: 'p', model: 'm', requestKind: 'compaction', ...bound }, now);
+    const outcome = (act: (t: ModelReliabilityTracker) => void) => { const { t } = make({ maxProviderRetries: null as never }); start(t, 1, 0); act(t); return t.confirmedCompactions('ex-1'); };
+    expect(outcome(() => undefined)).toEqual([]);
+    expect(outcome(t => primary(t, 2, 100, bound))).toEqual([1]);
+    expect(outcome(t => { t.event('s', ended(), 50); t.event('s', ended(), 60); primary(t, 2, 100, bound); })).toEqual([1]);
+    expect(outcome(t => { t.event('s', { kind: 'status', status: 'idle' }, 50); primary(t, 2, 100, bound); })).toEqual([]);
+    expect(outcome(t => { t.toolStarted('s', 50); primary(t, 2, 100, bound); })).toEqual([]);
+    expect(outcome(t => start(t, 2, 100))).toEqual([]);
+    expect(outcome(t => { t.event('s', parseModelEvent({ kind: 'compaction', status: 'failed', errorName: 'APIError', statusCode: 500 })!, 50); primary(t, 2, 100, bound); })).toEqual([]);
+    // The confirming primary may belong to a resumed execution; the count stays with the compaction's own.
+    const { t } = make(); start(t, 1, 0); primary(t, 2, 100, { executionRef: 'ex-2' });
+    expect([t.confirmedCompactions('ex-1'), t.confirmedCompactions('ex-2')]).toEqual([[1], []]);
+  });
 });
 
 // -----------------------------------------------------------------------------------------------------------------

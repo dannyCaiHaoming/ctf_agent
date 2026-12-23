@@ -1,4 +1,5 @@
 // 把宿主 audit 記錄投影成去敏的 ProgressEvent；只放行固定欄位與封閉詞彙。
+import { isRole } from '../control/policy.js';
 import type { AuditRecord } from '../control/types.js';
 import { parseStoredWorkbookInvalidates } from '../experience/workbook-entries.js';
 import { ROUND_MODES, isRunEndReason } from '../run-lifecycle.js';
@@ -19,25 +20,36 @@ const MODEL_USAGE_FINISHES = new Set(['stop', 'length', 'tool-calls', 'content-f
 // V19 A1 closed vocabularies (model-reliability.ts ModelRequestKind / RequestMaxTokensAvailability).
 const MODEL_REQUEST_KINDS = new Set(['primary', 'compaction', 'unknown']);
 const MAX_TOKENS_AVAILABILITIES = new Set(['reported', 'host_cap_only', 'invalid_engine_value', 'unobserved']);
-const MODEL_TIMEOUT_SOURCES = new Set(['none', 'overall_deadline', 'request_timeout', 'stream_idle_timeout', 'provider_retry_limit']);
+const MODEL_TIMEOUT_SOURCES = new Set(['none', 'overall_deadline', 'request_timeout', 'stream_idle_timeout', 'reasoning_timeout', 'provider_retry_limit']);
 // V4 §2.5 model.child_isolated facts: local stop reasons and stop-result states; anything else is dropped.
 const CHILD_ISOLATION_REASONS = new Set(['child_model_request_timeout', 'child_model_stream_stalled', 'child_provider_error']);
 // V6.1 §1.2 model.child_isolated.wake outcomes; dynamic error text is never echoed.
 const CHILD_ISOLATION_WAKE_OUTCOMES = new Set(['sent', 'already_delivered', 'unavailable', 'failed', 'skipped']);
+// solver.closure triggers (V22 §3.5): an unknown value is projected as `other`, never echoed.
+const SOLVER_CLOSURE_TRIGGERS = new Set(['stagnation', 'turn_model_calls', 'turn_wall_clock', 'time_reserve', 'context_pressure', 'checkpoint_grace_exhausted']);
 // V12-2 solver.closure.cap / solver.closure.cap.wake facts; anything else is dropped. The wake shares the outcome vocabulary above.
-const SOLVER_CLOSURE_REASONS = new Set(['stagnation', 'turn_model_calls', 'turn_wall_clock', 'time_reserve', 'context_pressure']);
+const CLOSURE_CAP_ENTERED_BY = new Set(['stagnation', 'turn_model_calls', 'turn_wall_clock', 'time_reserve', 'context_pressure', 'checkpoint_grace_exhausted']);
+// V22 §3.2/§3.3 solver.checkpoint, solver.checkpoint.presented and model.heavy_reasoning facts; anything else is dropped.
+const CHECKPOINT_REASONS = new Set(['turn_wall_clock', 'turn_model_calls', 'post_compaction', 'heavy_reasoning_streak', 'heavy_reasoning_total_ms']);
+const HEAVY_REASONING_TRIGGERS = new Set(['tokens', 'duration', 'both']);
 const CLOSURE_CAP_REASON = 'solver_closure_grace_exhausted';
 // V14 static_analyst.cap / static_analyst.cap.wake facts, under the same rule.
 const STATIC_ANALYST_CAP_REASON = 'static_analyst_model_calls_exhausted';
 const CHILD_STOP_STATES = new Set(['stopped', 'unknown', 'completed', 'failed']);
 const MODEL_ERROR_CLASSES = new Set(['auth', 'rate_limit', 'server_error', 'client_error', 'context_overflow', 'content_filter', 'output_length', 'network_or_timeout', 'aborted', 'unknown']);
 
+// V22 §4.6 callback.static_stall_signal：只放行宿主識別碼與計數，其他值整欄省略。
+const STATIC_STALL_OP = 'callback.static_stall_signal';
+const HOST_ID = /^[\w.-]{1,128}$/;
+/** 這些事件的題號只取白名單後的值，非法字串不得改由頂層欄位帶出。 */
+const STRICT_CHALLENGE_OPS = new Set([STATIC_STALL_OP, 'solver.checkpoint', 'solver.checkpoint.presented', 'model.heavy_reasoning']);
+
 function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'progress.note') return role === 'recovery-critic' ? 'critic' : 'decision';
-  if (op === 'model.call' || op === 'model.settled' || op === 'model.usage' || op === 'model.retry' || op === 'model.child_isolated' || op === 'model.child_isolated.wake' || op === 'context.pressure') return 'model';
-  if (op.startsWith('tool.') || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
+  if (op === 'model.call' || op === 'model.settled' || op === 'model.usage' || op === 'model.retry' || op === 'model.heavy_reasoning' || op === 'model.child_isolated' || op === 'model.child_isolated.wake' || op === 'context.pressure') return 'model';
+  if (op.startsWith('tool.') || op === STATIC_STALL_OP || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
-  if (/^budget/.test(op) || op === 'solver.closure' || op === 'solver.closure.cap' || op === 'solver.closure.cap.wake' || op === 'static_analyst.cap' || op === 'static_analyst.cap.wake') return 'budget';
+  if (/^budget/.test(op) || op === 'solver.checkpoint' || op === 'solver.checkpoint.presented' || op === 'solver.closure' || op === 'solver.closure.cap' || op === 'solver.closure.cap.wake' || op === 'static_analyst.cap' || op === 'static_analyst.cap.wake') return 'budget';
   if (/^(bind|aborted|revoke|stop_|usage\.)/.test(op)) return 'session';
   if (op === 'error') return 'error';
   return 'run';
@@ -61,6 +73,19 @@ function copyNumbers(detail: Record<string, unknown>, facts: Record<string, unkn
     const v = detail[key];
     if (typeof v === 'number' && ok(v)) facts[key] = v;
   }
+}
+
+/** 只複製形狀正確的宿主識別碼；其他值整欄省略。 */
+function copyHostIds(detail: Record<string, unknown>, facts: Record<string, unknown>, keys: readonly string[], redactions: readonly string[]): void {
+  for (const key of keys) {
+    const id = detail[key];
+    if (typeof id === 'string' && HOST_ID.test(id)) facts[key] = shortText(id, redactions, 128);
+  }
+}
+/** 只複製封閉詞彙內的字串。 */
+function copyClosed(detail: Record<string, unknown>, facts: Record<string, unknown>, key: string, vocabulary: ReadonlySet<string>): void {
+  const value = detail[key];
+  if (typeof value === 'string' && vocabulary.has(value)) facts[key] = value;
 }
 
 function pick(detail: Record<string, unknown>, keys: string[], redactions: readonly string[]): Record<string, unknown> {
@@ -189,6 +214,9 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
     }
     case 'solver.closure': {
       const facts = pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs', 'modelCalls', 'closureAfterModelCalls', 'engineMaxTokens', 'contextClosureMinOutputTokens'], redactions);
+      if (facts.trigger !== undefined && !(typeof detail.trigger === 'string' && SOLVER_CLOSURE_TRIGGERS.has(detail.trigger))) facts.trigger = 'other';
+      copyClosed(detail, facts, 'checkpointReason', CHECKPOINT_REASONS);
+      copyNumbers(detail, facts, ['primaryCalls', 'graceCalls'], isCount);
       // V18: descriptive only (the closure decision stays with the control service): the stagnation mode and the bounded family hash.
       if (detail.stagnationMode === 'family_and_outcome') facts.stagnationMode = detail.stagnationMode;
       if (typeof detail.familyFingerprint === 'string' && /^[0-9a-f]{1,32}$/.test(detail.familyFingerprint)) facts.familyFingerprint = detail.familyFingerprint;
@@ -198,9 +226,32 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
     }
     case 'solver.closure.cap': {
       const facts = pick(detail, ['challengeId', 'execution'], redactions);
-      if (typeof detail.closureReason === 'string' && SOLVER_CLOSURE_REASONS.has(detail.closureReason)) facts.closureReason = detail.closureReason;
+      if (typeof detail.closureReason === 'string' && CLOSURE_CAP_ENTERED_BY.has(detail.closureReason)) facts.closureReason = detail.closureReason;
       copyNumbers(detail, facts, ['closureCalls', 'closureElapsedMs', 'graceCalls', 'graceMs', 'refs'], Number.isFinite);
       if (detail.mode === 'sync' || detail.mode === 'background') facts.mode = detail.mode;
+      return facts;
+    }
+    case 'solver.checkpoint': {
+      const facts: Record<string, unknown> = {};
+      copyHostIds(detail, facts, ['challengeId', 'execution'], redactions);
+      copyClosed(detail, facts, 'reason', CHECKPOINT_REASONS);
+      copyNumbers(detail, facts, ['primaryCalls', 'primaryCallsSinceCompaction', 'compactions', 'turnElapsedMs', 'experimentsSinceWorkbook', 'heavyReasoningSteps', 'heavyReasoningTotalMs'], isCount);
+      return facts;
+    }
+    case 'solver.checkpoint.presented': {
+      const facts: Record<string, unknown> = {};
+      copyHostIds(detail, facts, ['challengeId', 'execution'], redactions);
+      copyClosed(detail, facts, 'reason', CHECKPOINT_REASONS);
+      copyNumbers(detail, facts, ['admitNo'], v => Number.isSafeInteger(v) && v >= 1);
+      return facts;
+    }
+    case 'model.heavy_reasoning': {
+      const facts: Record<string, unknown> = {};
+      copyHostIds(detail, facts, ['challengeId', 'execution'], redactions);
+      if (isRole(detail.role)) facts.role = detail.role;
+      copyClosed(detail, facts, 'trigger', HEAVY_REASONING_TRIGGERS);
+      copyNumbers(detail, facts, ['admitNo'], v => Number.isSafeInteger(v) && v >= 1);
+      copyNumbers(detail, facts, ['durationMs', 'reasoningDurationMs', 'reasoningTokens', 'outputTokens', 'thresholdMs', 'thresholdTokens'], isCount);
       return facts;
     }
     case 'static_analyst.cap': {
@@ -300,6 +351,12 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       if (typeof detail.appliedProxyObserved === 'boolean') facts.appliedProxyObserved = detail.appliedProxyObserved;
       return facts;
     }
+    case STATIC_STALL_OP: {
+      const facts: Record<string, unknown> = {};
+      copyHostIds(detail, facts, ['challengeId', 'channel'], redactions);
+      copyNumbers(detail, facts, ['stalledChannels'], v => Number.isSafeInteger(v) && v >= 2);
+      return facts;
+    }
     case 'budget_reached': return pick(detail, ['observedTokens'], redactions);
     case 'stop_marked': return pick(detail, ['reason'], redactions);
     case 'target.unreachable': return pick(detail, ['state', 'challenge', 'origin', 'count', 'firstSeenAt', 'confirmedAt', 'clearedAt'], redactions);
@@ -313,6 +370,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'model.child_isolated.wake') return `child isolation wake: ${String(facts.outcome ?? 'observed')}`;
   if (record.op === 'solver.closure.cap.wake') return `closure cap wake: ${String(facts.outcome ?? 'observed')}`;
   if (record.op === 'static_analyst.cap.wake') return `static-analyst cap wake: ${String(facts.outcome ?? 'observed')}`;
+  if (record.op === STATIC_STALL_OP) return 'static tcp callback channels stalled';
   if (!record.allow) return shortText(`${record.op} denied: ${record.reason ?? 'unknown'}`, redactions, 300);
   const tool = typeof facts.tool === 'string' ? facts.tool : undefined;
   if (record.op === 'model.call') return `model call admitted${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''}`;
@@ -337,6 +395,9 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'root.continuation') return `root length continuation #${String(facts.sequence ?? '')}`;
   if (record.op === 'knowledge.funnel') return `knowledge funnel: delivered ${String(facts.delivered ?? 'unknown')}, read ${String(facts.read ?? 'unknown')} of ${String(facts.suggested ?? 'unknown')} suggested`;
   if (record.op === 'task.completion') return `child task ${String(facts.state ?? 'completed')}`;
+  if (record.op === 'solver.checkpoint') return `solver checkpoint due: ${String(facts.reason ?? 'observed')}`;
+  if (record.op === 'solver.checkpoint.presented') return `solver checkpoint attached to model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''}`;
+  if (record.op === 'model.heavy_reasoning') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} heavy reasoning (${String(facts.trigger ?? 'observed')})`;
   if (record.op === 'solver.closure') return `solver closure: ${String(facts.trigger ?? 'entered')}${typeof facts.streak === 'number' ? ` (${facts.streak} identical ${String(facts.tool ?? 'tool')} outcomes)` : ''}`;
   if (record.op === 'solver.closure.cap') return `solver closure cap: child stopped after ${typeof facts.closureCalls === 'number' ? facts.closureCalls : 'unknown'} post-closure model calls; run continues`;
   if (record.op === 'static_analyst.cap') return `static-analyst cap: child stopped after ${typeof facts.modelCalls === 'number' ? facts.modelCalls : 'unknown'} model calls; run continues`;
@@ -354,7 +415,8 @@ export function projectAudit(audit: readonly AuditRecord[], runId: string, redac
       facts.durationMs = Math.max(0, record.at - starts.get(key)!);
       starts.delete(key);
     }
-    const challenge = record.challengeId ?? safeString(raw.challengeId, redactions) ?? safeString(raw.challenge, redactions);
+    const source = STRICT_CHALLENGE_OPS.has(record.op) ? facts : raw;
+    const challenge = record.challengeId ?? safeString(source.challengeId, redactions) ?? safeString(source.challenge, redactions);
     return { v: 1 as const, seq: record.seq, at: new Date(record.at).toISOString(), elapsedMs: record.t, runId,
       sessionId: record.sessionID, ...(record.role ? { role: record.role } : {}), ...(challenge ? { challenge } : {}),
       kind: eventKind(record.op, record.role), op: record.op, status: statusFor(record, facts.result),

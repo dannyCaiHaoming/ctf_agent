@@ -325,3 +325,109 @@ describe('V20 B5: compaction events become model events without summary text', (
     } finally { control.restore(); h.dispose(); }
   });
 });
+
+describe('V22 §3.3: stream phases and the identity of raw stream events', () => {
+  type H = ReturnType<typeof createPluginHarness>;
+  const session = 'child';
+  const scenario = async (run: (h: H, events: (kind?: string) => any[], admit: (seq?: number, id?: string) => Promise<void>) => Promise<void>) => {
+    let admitNo = 0;
+    const control = mockControl(call => call.operation === 'model.call' ? { maxOutputTokens: 1000, admitNo: ++admitNo } : {});
+    const h = createPluginHarness({ tools: [] });
+    const events = (kind?: string) => control.ops('model.event').map(c => c.input).filter(e => kind === undefined || e.kind === kind);
+    const admit = async (seq?: number, id?: string) => {
+      await h.context({ sessionID: session, model: MODEL, messageID: 'u1' });
+      if (id) await h.event('session.step.started', { sessionID: session, assistantMessageID: id }, { seq });
+    };
+    try { await run(h, events, admit); } finally { control.restore(); h.dispose(); }
+  };
+  const delta = (h: H, type: 'reasoning' | 'text' | 'tool.input', id: string) => h.event(`session.${type}.delta`, { sessionID: session, assistantMessageID: id, delta: 'STREAM SECRET' });
+  const flush = async () => { await settle(); await new Promise(resolve => setTimeout(resolve, 260)); await settle(); };
+
+  it('reports first reasoning and first output at once although both fall in one throttle window', () => scenario(async (h, events, admit) => {
+    await admit(1, 'a1');
+    for (const type of ['reasoning', 'reasoning', 'text', 'tool.input', 'text'] as const) await delta(h, type, 'a1');
+    await settle();
+    expect(events('stream_phase')).toEqual(['reasoning', 'output'].map(phase => ({ kind: 'stream_phase', phase, messageID: 'a1', admitNo: 1, attempt: 0 })));
+    expect(events('stream_activity')).toHaveLength(1);
+    await flush();
+    expect(events('stream_activity')).toEqual([expect.objectContaining({ partType: 'reasoning', admitNo: 1, attempt: 0 }), expect.objectContaining({ partType: 'delta', admitNo: 1, attempt: 0 })]);
+    expect(JSON.stringify(events())).not.toContain('STREAM SECRET');
+  }));
+
+  it('gives no identity without an admission, before the step is bound, or to another message', () => scenario(async (h, events, admit) => {
+    await delta(h, 'reasoning', 'a0');
+    await admit();
+    await delta(h, 'text', 'a0');
+    await h.event('session.step.started', { sessionID: session, assistantMessageID: 'a1' }, { seq: 1 });
+    await delta(h, 'text', 'a0');
+    await flush();
+    expect(events('stream_phase')).toEqual([]);
+    expect(events('stream_activity').length).toBeGreaterThan(0);
+    for (const e of events('stream_activity')) { expect(e).not.toHaveProperty('admitNo'); expect(e).not.toHaveProperty('attempt'); }
+  }));
+
+  it('a new admission drops the pending activity of the old one, and late events of the old call stay anonymous', () => scenario(async (h, events, admit) => {
+    await admit(1, 'a1');
+    await delta(h, 'reasoning', 'a1'); await delta(h, 'text', 'a1'); // The second activity waits for the throttle.
+    await admit(5, 'a2');
+    await delta(h, 'reasoning', 'a1');
+    await flush();
+    expect(events('stream_phase').map(e => [e.admitNo, e.phase])).toEqual([[1, 'reasoning'], [1, 'output']]);
+    expect(events('stream_activity').filter(e => e.partType === 'delta')).toEqual([]);
+    expect(events('stream_activity').at(-1)).toEqual({ kind: 'stream_activity', messageID: 'a1', partType: 'reasoning' });
+    await delta(h, 'reasoning', 'a2'); await settle();
+    expect(events('stream_phase').at(-1)).toMatchObject({ admitNo: 2, messageID: 'a2', attempt: 0 });
+  }));
+
+  it('a new attempt reports its phases again under the same assistant id; the retry hook and its event count once', () => scenario(async (h, events, admit) => {
+    await admit(1, 'a1');
+    await delta(h, 'reasoning', 'a1'); await delta(h, 'text', 'a1');
+    await h.retry({ sessionID: session, agent: 'coordinator', model: MODEL, attempt: 1, retry: true });
+    await h.event('session.retry.scheduled', { sessionID: session, assistantMessageID: 'a1', attempt: 1, error: { type: 'provider', message: 'x' } }, { seq: 2 });
+    await delta(h, 'reasoning', 'a1');
+    await h.event('session.retry.scheduled', { sessionID: session, assistantMessageID: 'a1', attempt: 1 }, { seq: 3 }); // Repeated: no new attempt.
+    await delta(h, 'reasoning', 'a1');
+    await flush();
+    expect(events('stream_phase').map(e => [e.phase, e.attempt])).toEqual([['reasoning', 0], ['output', 0], ['reasoning', 1]]);
+    expect(events('status').filter(e => e.status === 'retry')).toEqual([expect.objectContaining({ messageID: 'a1', attempt: 1 }), expect.objectContaining({ messageID: 'a1', attempt: 1 })]);
+  }));
+
+  it.each(['hook', 'event'])('output waiting in the throttle when a retry comes (%s) is dropped, not sent into the new attempt', via => scenario(async (h, events, admit) => {
+    await admit(1, 'a1');
+    await delta(h, 'reasoning', 'a1'); await delta(h, 'text', 'a1');
+    if (via === 'hook') await h.retry({ sessionID: session, agent: 'coordinator', model: MODEL, attempt: 1, retry: true });
+    else await h.event('session.retry.scheduled', { sessionID: session, assistantMessageID: 'a1', attempt: 1 }, { seq: 2 });
+    await flush();
+    expect(events('stream_activity').map(e => e.partType)).toEqual(['reasoning']);
+  }));
+
+  it('a late retry or failure of the previous call sends nothing that would hit the new admission', () => scenario(async (h, events, admit) => {
+    await admit(1, 'a1');
+    await h.event('session.tool.called', { sessionID: session, assistantMessageID: 'a1', id: 'c' }, { seq: 6 });
+    await admit(7, 'a2');
+    const before = events().length;
+    await h.event('session.retry.scheduled', { sessionID: session, assistantMessageID: 'a1', attempt: 2 }, { seq: 3 });
+    await settle();
+    expect(events()).toHaveLength(before);
+    await h.event('session.step.failed', { sessionID: session, assistantMessageID: 'a1', error: { type: 'provider', message: 'x', status: 500 } }, { seq: 4 });
+    await settle();
+    expect(events().slice(before)).toEqual([expect.objectContaining({ kind: 'message', messageID: 'a1' })]); // Its own fact only, no session_error.
+    await delta(h, 'reasoning', 'a2'); await settle();
+    expect(events('stream_phase').at(-1)).toMatchObject({ admitNo: 2, attempt: 0 });
+    await h.event('session.step.failed', { sessionID: session, assistantMessageID: 'a2', error: { type: 'provider', message: 'x', status: 500 } }, { seq: 9 });
+    await settle();
+    expect(events('session_error')).toHaveLength(1);
+  }));
+
+  it.each(['session.execution.succeeded', 'session.deleted'])('%s clears the identity and the pending timer', type => scenario(async (h, events, admit) => {
+    await admit(1, 'a1');
+    await delta(h, 'reasoning', 'a1'); await delta(h, 'text', 'a1');
+    await h.event(type, { sessionID: session }, { seq: 5 });
+    const sent = events('stream_activity').length;
+    await flush();
+    expect(events('stream_activity')).toHaveLength(sent);
+    await delta(h, 'reasoning', 'a1'); await flush();
+    expect(events('stream_phase')).toHaveLength(2);
+    expect(events('stream_activity').at(-1)).not.toHaveProperty('admitNo');
+  }));
+});

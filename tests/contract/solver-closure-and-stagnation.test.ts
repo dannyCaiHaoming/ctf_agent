@@ -989,6 +989,20 @@ describe('V14-1B stagnation is judged in registration order', () => {
     expect(closure()).toMatchObject({ streak: 2, nextOutcomeOrder: 2 });
   });
 
+  it('V22: a pending soft checkpoint neither hides nor renames a stagnation closure, and a denied tool costs no grace', async () => {
+    const { f, get, closures } = await solving({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 5 });
+    const model = () => f.c.handle('s', 'model.call', { agent: 'domain-solver', provider: 'p', model: 'm', requestKind: 'primary' });
+    await model(); await model();
+    expect(f.ops('solver.checkpoint')).toHaveLength(1);
+    await get('same'); await get('same'); await get('same');
+    expect(closures()).toMatchObject([{ detail: { trigger: 'stagnation' } }]);
+    await expect(get('same')).rejects.toThrow('solver closure');
+    await model();
+    expect(closures()).toHaveLength(1);
+    expect(f.ops('solver.checkpoint')).toHaveLength(1);
+    expect(f.ops('solver.checkpoint.presented')).toHaveLength(0);
+  });
+
   it('the bookkeeping never appears in the resource snapshot', async () => {
     const { f, get } = await solving();
     await get('same');

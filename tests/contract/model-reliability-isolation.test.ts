@@ -88,6 +88,30 @@ describe('ControlService wiring', () => {
     expect(s.checkModelReliability({}, Date.now())).toBeUndefined();
     expect(s.checkModelReliability({}, Date.now() + 1000)).toBe('model_request_timeout');
   });
+
+  it('V22: a call that only reasons past modelReasoningTimeoutMs stalls with its own source in the call record and the ledger', async () => {
+    const run = async (budget: Record<string, unknown>, output: boolean) => {
+      const s = service(budget);
+      const { admitNo } = await s.handle('root', 'model.call', { agent: 'coordinator', messageID: 'u1' }) as { admitNo: number };
+      const phase = (name: string) => s.handle('root', 'model.event', { kind: 'stream_phase', phase: name, messageID: 'a1', admitNo, attempt: 0, text: SECRET });
+      await phase('reasoning');
+      if (output) await phase('output');
+      return { s, reason: s.checkModelReliability({}, Date.now() + 10_000) };
+    };
+    const stalled = await run({ modelReasoningTimeoutMs: 10_000 }, false);
+    expect(stalled.reason).toBe('model_stream_stalled');
+    expect(stalled.s.modelCallSnapshot()[0]).toMatchObject({ outcome: 'stream_stalled', timeoutSource: 'reasoning_timeout' });
+    expect(stalled.s.modelReliabilitySummary('failed', 'model_stream_stalled')).toMatchObject({ config: { modelReasoningTimeoutMs: 10_000 }, timeoutSourceCounts: { reasoning_timeout: 1 } });
+    const ledger = new ProgressLedger({ directory: dir, runId: 'run', redactions: [SECRET] });
+    await ledger.initialize();
+    for (const record of stalled.s.audit) ledger.append(record);
+    await ledger.flush();
+    const lines = await readFile(join(dir, 'progress.jsonl'), 'utf8');
+    expect(lines).toContain('"timeoutSource":"reasoning_timeout"');
+    expect(lines).not.toContain(SECRET);
+    expect((await run({ modelReasoningTimeoutMs: 10_000 }, true)).reason).toBeUndefined();
+    expect((await run({}, false)).reason).toBeUndefined();
+  });
 });
 
 /** SDK stand-in for `launch()`: one root turn whose assistant fields and status each caller scripts. */

@@ -37,13 +37,15 @@ export async function prepareContext(control:ControlHost,projection:ContextState
   const rows=store.allRecords(run,binding.challengeId);
   let statement='';
   if(challenge.materials.some(m=>m.name==='statement.md'))statement=(await readFile(join(challenge.materialsDir,'statement.md'),'utf8')).slice(0,8000);
+  // Awaited before the view is read, so the view and the state built from the snapshot still come from one moment.
+  const snapshot=await control.contextSnapshot(binding);
   const view=investigationView(store,run,binding.challengeId,{tail:true,session:binding.sessionID}),signals=retrievalSignals(store,statement,challenge.materials.map(m=>m.name),rows);
   const revision=store.db.prepare('SELECT lesson_id,version FROM lessons ORDER BY lesson_id,version').all();
   const sourceRevisions=store.db.prepare('SELECT episode_id,version FROM episodes ORDER BY episode_id,version').all();
   const key=digest({signals,revision,sourceRevisions});
   let lessons=projection.lessonCache.get(binding.sessionID)?.key===key?projection.lessonCache.get(binding.sessionID)!.lessons:undefined;
   if(!lessons){lessons=signals.query?store.search({query:signals.query,limit:3}).results.map(r=>store.lessonSummary(r.id!,r.version)):[];projection.lessonCache.set(binding.sessionID,{key,lessons});}
-  const state=contextState(control,binding,view);
+  const state=contextState(control,binding,view,snapshot);
   const settings=control.contextSettings(),summaryMode=settings.index==='summary';
   const clean=control.cleaner(store);
   const isMethodRole=binding.role==='recon'||binding.role==='domain-solver';
@@ -81,8 +83,9 @@ export async function prepareContext(control:ControlHost,projection:ContextState
   if(placement!=='compacting'&&visible===version&&!skillRefs)return {version,unchanged:true};
   // Append-only: a visible base yields only what changed since it; otherwise (first, compaction, restart) the full projection.
   const visibleBase=placement==='compacting'||!visible?undefined:projection.contextBases.get(binding.sessionID)?.get(visible);
-  // A Web block or dispatch_references block that disappeared against a base that had one cannot be expressed as a delta: full projection.
-  const base=visibleBase&&!(visibleBase.webHash!==webHash&&!webBlock)&&!(visibleBase.dispatchRefsHash!==undefined&&!dispatchRefs)?visibleBase:undefined;
+  // A Web block, dispatch_references block or checkpoint that disappeared against a base that had one cannot be expressed as a delta: full projection.
+  const base=visibleBase&&!(visibleBase.webHash!==webHash&&!webBlock)&&!(visibleBase.dispatchRefsHash!==undefined&&!dispatchRefs)
+    &&!(visibleBase.state.checkpoint!==undefined&&!snapshot.checkpoint)?visibleBase:undefined;
   const webDelta=!!base&&base.webHash!==webHash&&!!webBlock;
   const dispatchRefsDelta=!!base&&base.dispatchRefsHash!==dispatchRefsHash&&!!dispatchRefs;
   const isInitialFull=!base&&!visible&&placement!=='compacting'&&!projection.presentedSessions.has(binding.sessionID);
@@ -108,11 +111,13 @@ export async function prepareContext(control:ControlHost,projection:ContextState
   if(dispatchRefsSent)payload.dispatch_references=dispatchRefs!.block;
   if(skillRefs)payload.skill_references=skillRefs.block;
   const text='[CTF investigation context]\n'+JSON.stringify(payload);
+  // V22 §3.2: only a text that really carries the checkpoint may later count as its presentation.
+  const checkpointSent=snapshot.checkpoint&&payload.state?.checkpoint?{due:true,reason:snapshot.checkpoint.view.reason,executionRef:snapshot.checkpoint.executionRef}:undefined;
   const detail={session:binding.sessionID,messageID:typeof body.messageID==='string'?body.messageID:null,callID:typeof body.callID==='string'?body.callID:null,challenge:binding.challengeId,version,
     ...(base?{base_version:visible}:{}),mode:payload.mode,placement,record_ids:summaryMode?[]:payload.index.entries.map((e:{id:number})=>e.id),recent_ids:base?[]:view.recent.map(s=>s.id),coverage:summaryMode?{total:view.all.length}:payload.index.coverage,
     sha256:createHash('sha256').update(text).digest('hex'),bytes:Buffer.byteLength(text,'utf8'),experience_refs:lessons.map(l=>`lesson:${l.id}@${l.version}`),retrieval:{query:signals.query??null,signals:signals.signals},
     ...(methodIndex.length&&!base?{method_index_count:methodIndex.length}:{}),...(offline&&!base?{offline_knowledge_candidates:summarizeOfflineCandidateAudit(offline)}:{}),...(webBlock&&(!base||webDelta)?{web_knowledge_candidates:summarizeWebCandidateAudit(webBlock)}:{}),...(dispatchRefsSent?{dispatch_references:dispatchRefs!.audit}:{}),...(priorSkills?{prior_skills_names:priorSkills.records.map(r=>r.name)}:{}),
-    ...(skillRefs?{skill_references:skillReferencesAudit(skillRefs)}:{}),
+    ...(skillRefs?{skill_references:skillReferencesAudit(skillRefs)}:{}),...(checkpointSent?{checkpoint:checkpointSent}:{}),
     ...(workbook?{workbook:{hash:workbookHash,sent:!base?'full':base.workbook?.hash!==workbookHash?'entries':false,included_ids:workbook.included_ids,omitted_ids:workbook.omitted_ids,short_ids:workbook.short_ids,...(workbook.capacity_shortfall?{capacity_shortfall:true}:{}),chars:workbook.chars}}:{}),
     index_mode:settings.index,repeat_ids:summaryMode?[...repeats.map(r=>r.id),...recentRepeats.keys()]:[]};
   // Native compaction consumes the hook context immediately; other placements are presented with the next admitted request.

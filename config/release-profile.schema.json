@@ -72,6 +72,7 @@
         "modelRequestTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: wait limit in ms for one model request; overrides every declared provider's OpenCode options.timeout (also false or larger values). Safe integer up to the Node.js timer limit; false is not accepted. Absent keeps the engine default." },
         "modelHeaderTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: response-header wait limit in ms, passed to OpenCode options.headerTimeout. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
         "modelStreamIdleTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: stream no-progress limit in ms for the host watchdog, passed to OpenCode options.chunkTimeout. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
+        "modelReasoningTimeoutMs": { "type": "integer", "minimum": 10000, "maximum": 2147483647, "description": "V22: longest time in ms one request may stream only reasoning, counted from its first reasoning activity, before it stops as model_stream_stalled (reasoning_timeout). Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile and the control service). Absent means off." },
         "maxProviderRetries": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V3 design §2.1.1: OpenCode retry attempts tolerated per request before the run stops with provider_error. Absent: 0 when any model timeout is set, otherwise no interception." },
         "maxChildReliabilityStops": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V4 design §2.5: model request timeouts, stream stalls or provider errors of non-root child sessions isolated (child stopped, run continues) before such a failure stops the whole run; 0 disables isolation. A root-session failure always stops the run. Absent: 2 when any model timeout or maxProviderRetries is set, otherwise unused." },
         "requireVerification": { "type": "boolean", "description": "V4 design §2.4: true refuses oracle-first completion and requires an independent Verifier result for every trusted submission. Absent or false lets the host admit oracle-first when its deterministic rules hold." },
@@ -88,11 +89,35 @@
         "maxRootContinuations": { "type": "integer", "minimum": 0, "maximum": 5, "description": "V18: consecutive root continuations. Absent keeps length-only continuation up to 2; configured counts length and empty stop turns together, 0 turns both off." },
         "contextPressureWarnRatio": { "type": "number", "exclusiveMinimum": 0.5, "maximum": 0.99, "description": "V19 Batch 4a: opt-in promptTokens/contextLimit warning ratio in (0.5, 0.99]. Absent disables ratio-based context pressure warnings." },
         "contextPressureMinMaxTokens": { "type": "integer", "minimum": 256, "maximum": 16384, "description": "V19 Batch 4a: opt-in engine maxTokens floor (256..16384) paired with repeated length finishes (>=2) within one execution for a context pressure warning. Absent disables low-output-cap pressure warnings." },
-        "contextClosureMinOutputTokens": { "type": "integer", "minimum": 1024, "maximum": 16384, "description": "V20: opt-in engine maxTokens floor (1024..16384). A domain-solver primary request whose engine limit is at or below it enters closure (context_pressure), resuming such a session by task_id is refused, and a declared model output limit at or below it blocks the launch. Absent keeps all behaviour." }
+        "contextClosureMinOutputTokens": { "type": "integer", "minimum": 1024, "maximum": 16384, "description": "V20: opt-in engine maxTokens floor (1024..16384). A domain-solver primary request whose engine limit is at or below it enters closure (context_pressure), resuming such a session by task_id is refused, and a declared model output limit at or below it blocks the launch. Absent keeps all behaviour." },
+        "solverCheckpointAfterModelCalls": { "type": "integer", "minimum": 2, "maximum": 200, "description": "V22: primary model calls of one domain-solver execution (compaction excluded) after which the soft hand-off checkpoint is due (turn_model_calls). Absent means off." },
+        "solverCheckpointAfterTurnMs": { "type": "integer", "minimum": 10000, "maximum": 3600000, "description": "V22: wall-clock ms since one domain-solver execution was dispatched or resumed after which the soft hand-off checkpoint is due (turn_wall_clock). Absent means off." },
+        "solverCheckpointOnCompactionWithoutWorkbook": { "type": "boolean", "description": "V22: true makes a confirmed compaction raise the checkpoint (post_compaction) when the execution has not written the workbook, or has settled an experiment since its last write. Has no effect with context.workbook false. Absent or false means off." },
+        "solverCheckpointGraceCalls": { "type": "integer", "minimum": 1, "maximum": 20, "description": "V22: primary calls still admitted after the checkpoint was presented; the next one enters closure (checkpoint_grace_exhausted). Requires solverCheckpointAfterModelCalls, solverCheckpointAfterTurnMs or solverCheckpointOnCompactionWithoutWorkbook true. Absent keeps the checkpoint a reminder only." },
+        "heavyReasoningStepMs": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "V22: observed reasoning time in ms at which one primary call counts as a heavy reasoning step. Absent means the time is not used." },
+        "heavyReasoningStepTokens": { "type": "integer", "minimum": 1000, "maximum": 131072, "description": "V22: provider-reported reasoning tokens at which one primary call counts as a heavy reasoning step; unavailable usage stays unknown. Absent means tokens are not used." },
+        "solverCheckpointHeavyReasoningStreak": { "type": "integer", "minimum": 1, "maximum": 20, "description": "V22: latest consecutive heavy reasoning steps of one execution that raise the checkpoint (heavy_reasoning_streak). Requires heavyReasoningStepMs or heavyReasoningStepTokens. Absent means off." },
+        "solverCheckpointHeavyReasoningTotalMs": { "type": "integer", "minimum": 30000, "maximum": 3600000, "description": "V22: summed call duration in ms of one execution's heavy reasoning steps that raises the checkpoint (heavy_reasoning_total_ms). Requires heavyReasoningStepMs or heavyReasoningStepTokens. Absent means off." }
       },
       "dependentRequired": { "reconMaxModelCalls": ["reconClosureReserve"], "reconClosureReserve": ["reconMaxModelCalls"], "solverClosureNoCandidateReserveMs": ["solverClosureReserveMs"], "verificationJobReserve": ["maxToolJobs"], "solverTurnMaxJobs": ["maxToolJobs"] },
       "if": { "required": ["staticAnalystMaxModelCalls"] },
       "then": { "required": ["allowParallelStaticAnalysis"], "properties": { "allowParallelStaticAnalysis": { "const": true } } },
+      "allOf": [
+        {
+          "if": { "required": ["solverCheckpointGraceCalls"] },
+          "then": {
+            "anyOf": [
+              { "required": ["solverCheckpointAfterModelCalls"] },
+              { "required": ["solverCheckpointAfterTurnMs"] },
+              { "required": ["solverCheckpointOnCompactionWithoutWorkbook"], "properties": { "solverCheckpointOnCompactionWithoutWorkbook": { "const": true } } }
+            ]
+          }
+        },
+        {
+          "if": { "anyOf": [{ "required": ["solverCheckpointHeavyReasoningStreak"] }, { "required": ["solverCheckpointHeavyReasoningTotalMs"] }] },
+          "then": { "anyOf": [{ "required": ["heavyReasoningStepMs"] }, { "required": ["heavyReasoningStepTokens"] }] }
+        }
+      ],
       "additionalProperties": false
     },
     "os": { "type": "object", "required": ["platform"], "properties": { "platform": { "enum": ["macos", "linux"] } }, "additionalProperties": false },

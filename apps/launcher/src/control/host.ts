@@ -18,7 +18,7 @@ import type { ContextSettings, DeploymentSettings } from '../../../cli/src/compo
 import type { AuditView } from './audit-view.js';
 import type { KnowledgeCandidates } from './knowledge-candidates.js';
 import type { SkillDelivery } from './skill-delivery.js';
-import type { AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ControlOptions, DeclarationRecord, Execution, Preparation, ReconTurns, Resource, Role, SessionUsage, SolverClosure } from './types.js';
+import type { AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ContextSnapshot, ControlOptions, DeclarationRecord, Execution, Preparation, ReconTurns, Resource, Role, SessionUsage } from './types.js';
 
 export interface ControlHost {
   // run 設定與純量狀態；純量經 getter 提供，讀到的是當下值。
@@ -73,7 +73,8 @@ export interface ControlHost {
   runningExecutionOf(sessionID: string): Execution | undefined;
   turnExecution(binding: Binding): Execution | undefined;
   verifierExecution(binding: Binding): Execution & { version: string };
-  refreshSolverClosure(binding: Binding, now?: number): SolverClosure | undefined;
+  /** 在序列區刷新 closure、提交檢查點後回傳不可變事實；投影組裝只讀這份快照。 */
+  contextSnapshot(binding: Binding): Promise<ContextSnapshot>;
   solverClosureConfigured(): boolean;
   executionSnapshot(): Execution[];
   resourceSnapshot(): ReadonlyArray<Pick<Resource, 'run' | 'challengeId' | 'sessionID' | 'callID' | 'tool' | 'state' | 'job' | 'deadline'>>;

@@ -18,12 +18,12 @@ vi.mock('../../apps/launcher/src/control-rpc.js', async importOriginal => {
 });
 
 import {
-  CONTEXT_PRESSURE_MIN_MAX_TOKENS, CONTEXT_PRESSURE_WARN_RATIO, concurrencyBudgetError, dispatchReserveFits, effectiveContext, hardeningBudgetError, loadReleaseProfile, offlineKnowledgeGuidanceEnabled
+  CONTEXT_PRESSURE_MIN_MAX_TOKENS, CONTEXT_PRESSURE_WARN_RATIO, checkpointAndReasoningBudgetError, concurrencyBudgetError, dispatchReserveFits, effectiveContext, hardeningBudgetError, loadReleaseProfile, offlineKnowledgeGuidanceEnabled
 } from '../../apps/cli/src/composition/releaseProfile.js';
 import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { extractModelContextLimits, launch } from '../../apps/launcher/src/launch.js';
 import { effectiveModelReliability, MAX_TIMER_MS } from '../../apps/launcher/src/model-reliability.js';
-import { CLOSURE_CAP_EXPECTED, EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
+import { CLOSURE_CAP_EXPECTED, EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET, EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createStubService, storeIn } from './helpers/bound-service.js';
 
@@ -847,7 +847,7 @@ describe('V19 Batch 4a launch forwarding and shipped profiles', () => {
 
   it('no shipped profile and no frozen expectation carries a 4a field', () => {
     const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
-    expect(shipped).toHaveLength(10);
+    expect(shipped).toHaveLength(11);
     for (const name of shipped) for (const key of V4A_FIELDS) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, `${name} ${key}`).not.toHaveProperty(key);
     for (const key of V4A_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
   });
@@ -981,9 +981,122 @@ describe('V20 contextClosureMinOutputTokens: schema, loader and ControlService a
     expect(fakeBridge.start).toHaveBeenCalledTimes(2);
   });
 
-  it('no shipped profile and no frozen expectation carries the field', () => {
+  it('only eval-long-checkpoint sets the field; the ten earlier profiles and the frozen expectation do not', () => {
     const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
-    for (const name of shipped) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, name).not.toHaveProperty('contextClosureMinOutputTokens');
+    const earlier = shipped.filter(name => name !== CHECKPOINT_PROFILE);
+    expect(earlier).toHaveLength(10);
+    for (const name of earlier) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, name).not.toHaveProperty('contextClosureMinOutputTokens');
+    expect(readJson(`config/${CHECKPOINT_PROFILE}`).budget.contextClosureMinOutputTokens).toBe(4096);
     expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty('contextClosureMinOutputTokens');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// V22 §3.1: soft checkpoint, heavy reasoning and reasoning timeout fields. Schema, loader and ControlService agree; launch() forwards them.
+
+const CHECKPOINT_PROFILE = 'release-profile.eval-long-checkpoint.example.json';
+/** Hand-written ranges and the smallest companion each field needs to be legal on its own. */
+const V22_RANGES = {
+  solverCheckpointAfterModelCalls: { min: 2, max: 200, needs: {} },
+  solverCheckpointAfterTurnMs: { min: 10_000, max: 3_600_000, needs: {} },
+  solverCheckpointGraceCalls: { min: 1, max: 20, needs: { solverCheckpointAfterModelCalls: 24 } },
+  heavyReasoningStepMs: { min: 10_000, max: 600_000, needs: {} },
+  heavyReasoningStepTokens: { min: 1_000, max: 131_072, needs: {} },
+  solverCheckpointHeavyReasoningStreak: { min: 1, max: 20, needs: { heavyReasoningStepTokens: 6_000 } },
+  solverCheckpointHeavyReasoningTotalMs: { min: 30_000, max: 3_600_000, needs: { heavyReasoningStepMs: 120_000 } },
+  modelReasoningTimeoutMs: { min: 10_000, max: 2_147_483_647, needs: {} }
+} as const;
+const V22_FIELDS = [...Object.keys(V22_RANGES), 'solverCheckpointOnCompactionWithoutWorkbook'];
+
+describe('V22 checkpoint and reasoning budget: schema, loader and ControlService agree; launch forwards', () => {
+  const smoke = readJson('config/release-profile.eval-smoke.example.json');
+  const schemaErrors = (budget: Record<string, unknown>) => { const p = structuredClone(smoke); Object.assign(p.budget, budget); return validate(schema, p); };
+  const accepts = async (budget: Record<string, unknown>) => {
+    const name = JSON.stringify(budget);
+    expect(schemaErrors(budget), name).toEqual([]);
+    expect((await load(budget)).budget, name).toMatchObject(budget);
+    expect(() => construct(budget), name).not.toThrow();
+  };
+  /** `inSchema: false` marks the size comparison JSON Schema cannot express. */
+  const refuses = async (budget: Record<string, unknown>, key: string, inSchema = true) => {
+    const name = `${key} ${String(budget[key])} ${JSON.stringify(budget)}`;
+    expect(schemaErrors(budget).length > 0, name).toBe(inSchema);
+    expect(await messageOf(load(budget)), name).toContain(`invalid budget.${key}`);
+    expect(() => construct(budget), name).toThrow(`invalid budget.${key}`);
+  };
+
+  it('declares every field as optional with the specified range', () => {
+    const budget = readJson('config/release-profile.schema.json').properties.budget;
+    for (const [key, { min, max }] of Object.entries(V22_RANGES)) expect(budget.properties[key], key).toMatchObject({ type: 'integer', minimum: min, maximum: max });
+    expect(budget.properties.solverCheckpointOnCompactionWithoutWorkbook).toMatchObject({ type: 'boolean' });
+    for (const key of V22_FIELDS) expect(budget.required, key).not.toContain(key);
+  });
+
+  it.each(Object.entries(V22_RANGES))('%s: both ends are accepted and every other shape is refused by name', async (key, { min, max, needs }) => {
+    for (const ok of [min, max]) await accepts({ ...needs, [key]: ok });
+    for (const bad of [min - 1, max + 1, 0, -min, min + 0.5, String(min), true, null, Number.NaN, Number.POSITIVE_INFINITY]) await refuses({ ...needs, [key]: bad }, key);
+  });
+
+  it('the compaction trigger is a strict boolean', async () => {
+    for (const ok of [true, false]) await accepts({ solverCheckpointOnCompactionWithoutWorkbook: ok });
+    for (const bad of [1, 0, 'true', null]) await refuses({ solverCheckpointOnCompactionWithoutWorkbook: bad }, 'solverCheckpointOnCompactionWithoutWorkbook');
+  });
+
+  it('grace needs a trigger that can fire; heavy triggers need a step threshold', async () => {
+    const grace = { solverCheckpointGraceCalls: 6 };
+    for (const trigger of [{ solverCheckpointAfterModelCalls: 24 }, { solverCheckpointAfterTurnMs: 600_000 }, { solverCheckpointOnCompactionWithoutWorkbook: true },
+      { solverCheckpointOnCompactionWithoutWorkbook: false, solverCheckpointAfterTurnMs: 600_000 }]) await accepts({ ...grace, ...trigger });
+    for (const none of [{}, { solverCheckpointOnCompactionWithoutWorkbook: false }, { heavyReasoningStepTokens: 6_000, solverCheckpointHeavyReasoningStreak: 2 }])
+      await refuses({ ...grace, ...none }, 'solverCheckpointGraceCalls');
+    for (const heavy of [{ solverCheckpointHeavyReasoningStreak: 2 }, { solverCheckpointHeavyReasoningTotalMs: 300_000 }]) {
+      const key = Object.keys(heavy)[0]!;
+      await refuses(heavy, key);
+      for (const threshold of [{ heavyReasoningStepMs: 120_000 }, { heavyReasoningStepTokens: 6_000 }]) await accepts({ ...heavy, ...threshold });
+    }
+    // The new allOf sits beside the existing static-analyst if/then, which must still apply.
+    expect(readJson('config/release-profile.schema.json').properties.budget).toMatchObject({ if: expect.anything(), then: expect.anything(), allOf: expect.any(Array) });
+  });
+
+  it('the reasoning timeout must fit in the request timeout, and is a timeout for the retry default', async () => {
+    await accepts({ modelRequestTimeoutMs: 240_000, modelReasoningTimeoutMs: 240_000 });
+    await refuses({ modelRequestTimeoutMs: 240_000, modelReasoningTimeoutMs: 240_001 }, 'modelReasoningTimeoutMs', false);
+    expect(Object.keys(effectiveModelReliability({}))).not.toContain('modelReasoningTimeoutMs');
+    expect(effectiveModelReliability({ modelReasoningTimeoutMs: 30_000 })).toEqual({ modelRequestTimeoutMs: null, modelHeaderTimeoutMs: null, modelStreamIdleTimeoutMs: null,
+      maxProviderRetries: 0, maxChildReliabilityStops: 2, modelReasoningTimeoutMs: 30_000 }); // The defaults any single timeout already implied.
+  });
+
+  it('launch forwards all nine fields when configured and none otherwise', async () => {
+    const launched = async (budget: Record<string, unknown>) => {
+      const seen = answeringEngine();
+      const p = syntheticProfile({ profileId: 'synthetic-v22', base: { wallClockMs: 700_000, maxSteps: 5, maxToolJobs: 2, maxObservableTokens: 10_000 }, budget });
+      mkdirSync(join(p.dir, 'runs'));
+      await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+      return (seen() as any).options.budget as Record<string, unknown>;
+    };
+    const nine = Object.fromEntries(V22_FIELDS.map(key => [key, (EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET as Record<string, unknown>)[key]]));
+    expect(Object.values(nine)).not.toContain(undefined);
+    expect(await launched(nine)).toMatchObject(nine);
+    const plain = await launched({});
+    for (const key of V22_FIELDS) expect(plain, key).not.toHaveProperty(key);
+  });
+
+  it('eval-long-checkpoint is exactly the frozen expectation, and differs from eval-long only in id and budget', async () => {
+    const profile = readJson(`config/${CHECKPOINT_PROFILE}`), long = readJson('config/release-profile.eval-long.example.json');
+    expect(profile.budget).toEqual(EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET);
+    expect(validate(schema, profile)).toEqual([]);
+    await expect(loadReleaseProfile(join(REPO, 'config', CHECKPOINT_PROFILE))).resolves.toMatchObject({ profileId: 'eval-long-checkpoint-local-docker' });
+    expect(checkpointAndReasoningBudgetError(profile.budget)).toBeUndefined();
+    expect({ ...profile, profileId: long.profileId, budget: long.budget }).toEqual(long);
+    for (const key of ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens']) expect(profile.budget[key], key).toBe(long.budget[key]);
+    expect(profile.budget).not.toHaveProperty('solverClosureAfterModelCalls');
+  });
+
+  it('the ten earlier profiles and the frozen eval-primary expectation carry no V22 field', () => {
+    const earlier = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name) && name !== CHECKPOINT_PROFILE);
+    expect(earlier).toHaveLength(10);
+    for (const key of V22_FIELDS) {
+      for (const name of earlier) expect(readJson(`config/${name}`).budget, `${name} ${key}`).not.toHaveProperty(key);
+      expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
+    }
   });
 });

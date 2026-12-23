@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { hardeningBudgetError } from '../../apps/cli/src/composition/releaseProfile.js';
 import { classifyChildResult, type ChildMessage, type ChildSource } from '../../apps/launcher/src/child-result.js';
 import { normalizeV2Messages } from '../../packages/opencode-bridge/src/v2-client.js';
+import { childTruncationFacts } from '../../apps/launcher/src/control/execution-facts.js';
 import { ControlService, familyFingerprint, type AuditRecord, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { MODEL_OUTPUT_LIMIT_LOW, outputLimitWarnings, rootContinuationTrigger } from '../../apps/launcher/src/launch.js';
@@ -337,7 +338,7 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
   it.each([
     ['early no-tool stop', () => { const m = base(); m[1] = reply('a1', 'u1', 11, 12, 'stop', 'early'); return m; }],
     ['early blank stop', () => { const m = base(); m[1] = reply('a1', 'u1', 11, 12, 'stop', '   '); return m; }],
-    ['early non-empty length', () => { const m = base(); m[1] = reply('a1', 'u1', 11, 12, 'length', 'partial'); return m; }],
+    ['non-empty length and a later terminal under one trigger', () => { const m = base(); m.splice(2, 0, reply('a1b', 'u1', 12.2, 12.5, 'length')); m[1] = reply('a1', 'u1', 11, 12, 'length', 'partial'); return m; }],
     ['unfinished final', () => { const m = base(); m[3] = reply('a2', 's2', 14, 15, 'other', 'final'); return m; }],
     ['final with error', () => { const m = base(); m[3] = reply('a2', 's2', 14, 15, 'stop', 'final', { error: { name: 'APIError' } }); return m; }],
     ['error tool step', () => { const m = base(); m[1] = reply('a1', 'u1', 11, 12, 'tool-calls', '', { error: { name: 'APIError' } }, [toolPart('t1')]); return m; }],
@@ -358,6 +359,11 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
     expect(classify(build())).toMatchObject({ completeness: 'unknown', reason: 'multiple_assistants', assistantMessageID: null });
   });
 
+  it('T17 an early non-empty length continued by the next synthetic trigger is the accepted counterpart', () => {
+    const m = base(); m[1] = reply('a1', 'u1', 11, 12, 'length', 'partial');
+    expect(classify(m)).toMatchObject({ assistantMessageID: 'a2', completeness: 'complete', reason: 'stop', textChars: 12, lengthSteps: 1 });
+  });
+
   it.each(['tool-calls', 'stop', 'length'])('T18 a settled tool step with body and finish=%s is never taken for a terminal', finish => {
     const r = classify([trigger('u1', 10, 'user'), toolStep('t1', 'u1', 11, 12, finish, 'thinking aloud', toolPart('tp', 'error')), trigger('s2', 13), reply('a2', 's2', 14, 15, 'stop', 'final')]);
     expect(r).toMatchObject({ assistantMessageID: 'a2', completeness: 'complete', reason: 'stop', textChars: 5 });
@@ -374,13 +380,172 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
   });
 
   it('T19 array order and observedAt never change the classification', () => {
-    const samples: ChildMessage[][] = [base(), [trigger('u1', 10, 'user'), reply('a1', 'u1', 11, 12, 'length'), toolStep('t1', 'u1', 12, 13), trigger('s2', 14), reply('a2', 's2', 15, 16, 'length'), trigger('s3', 17), reply('a3', 's3', 18, 19, 'stop', 'final')]];
+    const samples: ChildMessage[][] = [base(), [trigger('u1', 10, 'user'), reply('a1', 'u1', 11, 12, 'length'), toolStep('t1', 'u1', 12, 13), trigger('s2', 14), reply('a2', 's2', 15, 16, 'length'), trigger('s3', 17), reply('a3', 's3', 18, 19, 'stop', 'final')],
+      [trigger('u1', 10, 'user'), toolStep('t1', 'u1', 11, 12), reply('a1', 'u1', 12, 13, 'length', 'one'), trigger('s2', 14), toolStep('t2', 's2', 15, 17), trigger('s3', 16), reply('a3', 's3', 18, 19, 'stop', 'final')]];
     for (const messages of samples) {
       const expected = stripped(classify(messages));
       expect(expected.completeness).toBe('complete');
       for (const order of [[...messages].reverse(), [...messages.slice(2), ...messages.slice(0, 2)], [messages[3]!, messages[0]!, ...messages.slice(4), messages[2]!, messages[1]!]])
         expect(stripped(classify(order, true, { ...source, observedAt: 999 }))).toEqual(expected);
     }
+  });
+
+  // ---- V22 WP-1：非空 `length` 跨 trigger 續寫，以及工具步驟與 synthetic trigger 的時間競態。
+  const AMBIGUOUS = { completeness: 'unknown', reason: 'multiple_assistants', assistantMessageID: null, textChars: 0 };
+  const rawTrigger = (id: string, created: number, type: 'user' | 'synthetic' = 'synthetic') => ({ id, type, text: `${id} prompt`, time: { created } });
+  const rawReply = (id: string, created: number, completed: number, finish: string, text = '') =>
+    ({ id, type: 'assistant', finish, content: text ? [{ type: 'text', text }] : [], time: { created, completed } });
+  const rawTool = (id: string, created: number, completed: number, over: { finish?: string; status?: string; executed?: boolean; text?: string } = {}) =>
+    ({ id, type: 'assistant', finish: over.finish ?? 'tool-calls', time: { created, completed }, content: [
+      ...(over.text ? [{ type: 'text', text: over.text }] : []),
+      { type: 'tool', id: `t-${id}`, name: 'read', executed: over.executed ?? false, state: { status: over.status ?? 'completed', content: [{ type: 'text', text: 'r' }] } }] });
+  /** 經 bridge 正規化的單一 succeeded 段；parentID、executionSegment 與 triggerKind 都由 bridge 填。 */
+  const viaBridge = (...raw: Array<Record<string, unknown>>) =>
+    normalizeV2Messages('c', [...raw, { id: 'idle', type: 'idle', outcome: 'succeeded', time: { created: 99_999 } }]);
+
+  it('V22 non-empty length → synthetic → stop is one continued report; textChars covers both parts', () => {
+    const r = classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'partial'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')));
+    expect(r).toMatchObject({ assistantMessageID: 'a2', finish: 'stop', completeness: 'complete', reason: 'stop', textChars: 12, lengthSteps: 1 });
+    expect(childTruncationFacts(r)).toEqual({ childLengthTruncations: 1 });
+  });
+
+  it('V22 several continued parts add up; a final length stays incomplete', () => {
+    const head = [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'a'.repeat(3)), rawTrigger('s2', 13)];
+    const three = classify(viaBridge(...head, rawReply('a2', 14, 15, 'length', 'b'.repeat(5)), rawTrigger('s3', 16), rawReply('a3', 17, 18, 'stop', 'c'.repeat(7))));
+    expect(three).toMatchObject({ assistantMessageID: 'a3', completeness: 'complete', reason: 'stop', textChars: 15, lengthSteps: 2 });
+    const cut = classify(viaBridge(...head, rawReply('a2', 14, 15, 'length', 'b'.repeat(5))));
+    expect(cut).toMatchObject({ assistantMessageID: 'a2', completeness: 'incomplete', reason: 'length', textChars: 8, lengthSteps: 2 });
+    expect(childTruncationFacts(cut)).toEqual({ childLengthTruncations: 2 });
+  });
+
+  it('V22 a blank step may precede the non-empty length of the same trigger; a blank final stop never completes the report', () => {
+    expect(classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a0', 11, 12, 'length', ' '), rawReply('a1', 13, 14, 'length', 'partial'), rawTrigger('s2', 15), rawReply('a2', 16, 17, 'stop', 'final'))))
+      .toMatchObject({ assistantMessageID: 'a2', completeness: 'complete', textChars: 12, lengthSteps: 2 });
+    const blank = classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'partial'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', '  ')));
+    expect(blank).toMatchObject({ assistantMessageID: 'a2', completeness: 'incomplete', reason: 'missing_text', textChars: 9, lengthSteps: 1 });
+    expect(childTruncationFacts(blank)).toEqual({ childLengthTruncations: 1 });
+  });
+
+  it('V22 blank intermediate length keeps the V18 counts on both the direct and the cross-parent path', () => {
+    const direct = (...replies: Array<Record<string, unknown>>) => classify(viaBridge(rawTrigger('u1', 10, 'user'), ...replies));
+    const crossed = (first: Record<string, unknown>, second: Record<string, unknown>) => classify(viaBridge(rawTrigger('u1', 10, 'user'), first, rawTrigger('s2', 13), second));
+    for (const build of [direct, crossed]) {
+      const empty = build(rawReply('a1', 11, 12, 'length', '  '), rawReply('a2', 14, 15, 'length'));
+      expect(empty).toMatchObject({ completeness: 'incomplete', reason: 'length', textChars: 0, lengthSteps: 2 });
+      expect(childTruncationFacts(empty)).toEqual({ childLengthTruncations: 2, emptyChildResult: true });
+      const ok = build(rawReply('a1', 11, 12, 'length', '  '), rawReply('a2', 14, 15, 'stop', 'OK'));
+      expect(ok).toMatchObject({ completeness: 'complete', reason: 'stop', textChars: 2, lengthSteps: 1 });
+      expect(childTruncationFacts(ok)).toEqual({ childLengthTruncations: 1 });
+    }
+  });
+
+  it('V22 a tool step with finish=length is neither report text nor a report truncation', () => {
+    const tool = rawTool('t1', 11, 12, { finish: 'length', text: 'thinking aloud' });
+    const plain = classify(viaBridge(rawTrigger('u1', 10, 'user'), tool, rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')));
+    expect(plain).toMatchObject({ completeness: 'complete', textChars: 5 });
+    expect(plain).not.toHaveProperty('lengthSteps');
+    expect(childTruncationFacts(plain)).toEqual({});
+    expect(classify(viaBridge(rawTrigger('u1', 10, 'user'), tool, rawReply('a1', 12, 13, 'length', 'partial'), rawTrigger('s2', 14), rawReply('a2', 15, 16, 'stop', 'final'))))
+      .toMatchObject({ completeness: 'complete', textChars: 12, lengthSteps: 1 });
+  });
+
+  it.each([
+    ['two non-empty lengths under the source', [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawReply('a2', 13, 14, 'length', 'two'), rawTrigger('s2', 15), rawReply('a3', 16, 17, 'stop', 'final')]],
+    ['two non-empty lengths under the last trigger', [rawTrigger('u1', 10, 'user'), rawTrigger('s2', 11), rawReply('a1', 12, 13, 'length', 'one'), rawReply('a2', 14, 15, 'length', 'two')]],
+    ['non-empty length then stop under the last trigger', [rawTrigger('u1', 10, 'user'), rawTrigger('s2', 11), rawReply('a1', 12, 13, 'length', 'one'), rawReply('a2', 14, 15, 'stop', 'final')]],
+    ['two non-empty lengths on the direct path', [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawReply('a2', 13, 14, 'length', 'two')]],
+    ['non-empty length then stop on the direct path', [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawReply('a2', 13, 14, 'stop', 'final')]],
+    ['non-empty length followed by a blank length of its own trigger', [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawReply('a2', 13, 14, 'length'), rawTrigger('s2', 15), rawReply('a3', 16, 17, 'stop', 'final')]],
+    ['non-empty length followed by a tool step of its own trigger', [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawTool('t1', 13, 14), rawTrigger('s2', 15), rawReply('a3', 16, 17, 'stop', 'final')]],
+    ['earlier non-empty stop', [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'stop', 'early'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')]],
+    ['last trigger without an assistant', [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawTrigger('s2', 13)]],
+  ] as const)('V22 %s stays ambiguous', (_, raw) => {
+    expect(classify(viaBridge(...raw))).toMatchObject(AMBIGUOUS);
+  });
+
+  it('V22 a non-empty length never skips a synthetic trigger without an assistant; a blank one still may', () => {
+    const chain = (text: string) => viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', text), rawTrigger('s2', 13), rawTrigger('s3', 14), rawReply('a3', 15, 16, 'stop', 'final'));
+    expect(chain('one').filter(m => m.info.role === 'assistant').map(m => m.info.parentID)).toEqual(['u1', 's3']);
+    expect(classify(chain('one'))).toMatchObject(AMBIGUOUS);
+    expect(classify(chain(' '))).toMatchObject({ assistantMessageID: 'a3', completeness: 'complete', textChars: 5, lengthSteps: 1 });
+    // 空 trigger 在續寫鏈後段時同樣拒絕，不只檢查來源之後的第一個。
+    expect(classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'length', 'two'),
+      rawTrigger('s3', 16), rawTrigger('s4', 17), rawReply('a4', 18, 19, 'stop', 'final')))).toMatchObject(AMBIGUOUS);
+    // 空 trigger 在非空 length 之前，不影響其後相鄰的續寫。
+    expect(classify(viaBridge(rawTrigger('u1', 10, 'user'), rawTrigger('s2', 11), rawTrigger('s3', 12), rawReply('a3', 13, 14, 'length', 'one'), rawTrigger('s4', 15), rawReply('a4', 16, 17, 'stop', 'final'))))
+      .toMatchObject({ assistantMessageID: 'a4', completeness: 'complete', textChars: 8, lengthSteps: 1 });
+  });
+
+  it('V22 without a trusted ordinary completion a non-empty length is never continued', () => {
+    const r = classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'partial'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')), false);
+    expect(r).toMatchObject({ assistantMessageID: 'a1', completeness: 'incomplete', reason: 'length', textChars: 7 });
+    expect(r).not.toHaveProperty('lengthSteps');
+  });
+
+  // u1@10000 → 工具步驟 → s2@13000 → a2@14000。
+  const race = (created: number, completed: number, over: Parameters<typeof rawTool>[3] = {}) =>
+    viaBridge(rawTrigger('u1', 10_000, 'user'), rawTool('t1', created, completed, over), rawTrigger('s2', 13_000), rawReply('a2', 14_000, 15_000, 'stop', 'final'));
+
+  it.each([
+    ['finishes 8 ms after the trigger', 11_000, 13_008, true],
+    ['finishes exactly at the trigger', 11_000, 13_000, true],
+    ['starts 1 ms before the trigger', 12_999, 13_008, true],
+    ['finishes exactly when the next assistant starts', 11_000, 14_000, true],
+    ['finishes 1 ms after the next assistant starts', 11_000, 14_001, false],
+    ['starts exactly at the trigger', 13_000, 13_008, false],
+    ['starts after the trigger', 13_001, 13_008, false],
+  ] as const)('V22 tool race: a settled old-trigger step that %s', (_, created, completed, accepted) => {
+    const messages = race(created, completed);
+    expect(messages.find(m => m.info.id === 't1')?.info.parentID).toBe('u1');
+    expect(classify(messages)).toMatchObject(accepted ? { assistantMessageID: 'a2', completeness: 'complete', reason: 'stop', textChars: 5 } : AMBIGUOUS);
+  });
+
+  it('V22 tool race: a step crosses at most the one adjacent trigger', () => {
+    const crossing = (completed: number) => viaBridge(rawTrigger('u1', 10_000, 'user'), rawTool('t1', 11_000, completed), rawTrigger('s2', 13_000), rawTrigger('s3', 13_500), rawReply('a3', 14_000, 15_000, 'stop', 'final'));
+    expect(classify(crossing(13_499))).toMatchObject({ assistantMessageID: 'a3', completeness: 'complete' });
+    for (const completed of [13_500, 13_501]) expect(classify(crossing(completed))).toMatchObject(AMBIGUOUS);
+  });
+
+  it('V22 tool race: only settled host-visible tool steps get the relaxed bound', () => {
+    for (const finish of ['tool-calls', 'stop', 'length']) expect(classify(race(11_000, 13_008, { finish }))).toMatchObject({ completeness: 'complete' });
+    for (const over of [{ status: 'running' }, { executed: true }, { finish: 'other' }]) expect(classify(race(11_000, 13_008, over))).toMatchObject(AMBIGUOUS);
+    const withStep = (step: ChildMessage) => classify([trigger('u1', 10_000, 'user'), step, trigger('s2', 13_000), reply('a2', 's2', 14_000, 15_000, 'stop', 'final')]);
+    const crossing = (...parts: Part[]) => reply('t1', 'u1', 11_000, 13_008, 'tool-calls', '', {}, parts);
+    expect(withStep(crossing(toolPart('p1'), toolPart('p2', 'error')))).toMatchObject({ assistantMessageID: 'a2', completeness: 'complete' });
+    for (const bad of [toolPart('p2', 'pending'), toolPart('p2', 'running'), toolPart('p2', 'completed', { providerExecuted: true }),
+      toolPart('p2', 'completed', { providerExecuted: 'unknown' }), toolPart('p2', 'error', { interrupted: true })])
+      expect(withStep(crossing(toolPart('p1'), bad))).toMatchObject(AMBIGUOUS);
+    expect(withStep(reply('t1', 'u1', 11_000, 13_008, 'tool-calls', '', { error: { name: 'APIError' } }, [toolPart('p1')]))).toMatchObject(AMBIGUOUS);
+    // 非工具步驟沒有放寬：完成時間必須早於下一個 trigger。
+    for (const text of ['', 'partial']) {
+      expect(withStep(reply('a1', 'u1', 11_000, 12_999, 'length', text))).toMatchObject({ completeness: 'complete', lengthSteps: 1 });
+      for (const completed of [13_000, 13_008]) expect(withStep(reply('a1', 'u1', 11_000, completed, 'length', text))).toMatchObject(AMBIGUOUS);
+    }
+  });
+
+  it.each([
+    ['continued non-empty length', 'partial', 'stop', 'final', { completeness: 'complete', reason: 'stop', textChars: 12 }, { childLengthTruncations: 1 }],
+    ['all-blank length', '  ', 'length', '', { completeness: 'incomplete', reason: 'length', textChars: 0 }, { childLengthTruncations: 2, emptyChildResult: true }],
+  ] as const)('V22 background and sync delivery report the same decisionFacts: %s', async (_, first, finish, last, display, truncation) => {
+    const deliver = async (background: boolean) => {
+      const h = createControlHarness(temp, { runId: 'v22', budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4 }, challenges: [{ id: 'X' }] });
+      const child = 'solver', rootMessages = h.client.session.messages;
+      const sdk = normalizeV2Messages(child, [rawTrigger('u1', 10_000, 'user'), rawTool('t1', 11_000, 11_500), rawReply('a1', 11_600, 12_000, 'length', first),
+        rawTrigger('s2', 13_000), rawReply('a2', 14_000, 15_000, finish, last), { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 16_000 } }]);
+      h.client.session.messages = async input => input.sessionID === child ? { data: sdk as never } : rootMessages(input);
+      const ref = await h.dispatch(child, { challenge: 'X', background, callID: 'dispatch', messageID: 'u1' });
+      const result = '<task_result>report</task_result>\n</task>';
+      const out = background
+        ? (await h.service.handle('root', 'chat.message', { agent: 'coordinator', messageID: 'n1', parts: [{ type: 'text', synthetic: true,
+            text: `<task id="${child}" state="completed">\n<summary>Background task completed: [ctf:${ref}]</summary>\n${result}` }] }) as any).completionDisplays[0]
+        : (await h.service.handle('root', 'tool.after', { tool: 'task', callID: 'dispatch', metadata: { parentSessionId: 'root', sessionId: child },
+            output: `<task id="${child}" state="completed">\n${result}` }) as any).syncDisplay;
+      expect(out).toMatchObject(display);
+      const { childLengthTruncations, emptyChildResult } = out.decisionFacts;
+      return { ...(childLengthTruncations === undefined ? {} : { childLengthTruncations }), ...(emptyChildResult === undefined ? {} : { emptyChildResult }) };
+    };
+    expect(await deliver(true)).toEqual(truncation);
+    expect(await deliver(false)).toEqual(truncation);
   });
 });
 

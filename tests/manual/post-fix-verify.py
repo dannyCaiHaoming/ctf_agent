@@ -197,9 +197,20 @@ DENIAL_REASON_KEYS: dict[str, str] = {
 
 
 # Closed closure-trigger whitelist (progress-ledger.ts writes facts.trigger). Anything else is `other`.
-ALLOWED_CLOSURE_REASONS = frozenset({"turn_model_calls", "turn_wall_clock", "stagnation", "time_reserve", "context_pressure"})
+ALLOWED_CLOSURE_REASONS = frozenset({"turn_model_calls", "turn_wall_clock", "stagnation", "time_reserve", "context_pressure", "checkpoint_grace_exhausted"})
+# V22 closed vocabularies of the checkpoint and heavy-reasoning events; anything else is `other`.
+ALLOWED_CHECKPOINT_REASONS = frozenset({"turn_wall_clock", "turn_model_calls", "post_compaction", "heavy_reasoning_streak", "heavy_reasoning_total_ms"})
+ALLOWED_HEAVY_TRIGGERS = frozenset({"tokens", "duration", "both"})
+ALLOWED_TIMEOUT_SOURCES = frozenset({"none", "overall_deadline", "request_timeout", "stream_idle_timeout", "reasoning_timeout", "provider_retry_limit"})
 # Closed dispatch-role set for registered dispatch totals (first dispatches and re-dispatches together).
 DISPATCH_ROLES = ("domain-solver", "recovery-critic", "engineer", "verifier")
+
+
+def vocabulary_key(raw: Any, allowed: frozenset[str]) -> str:
+    """Map a fact onto a closed vocabulary; the raw value never leaves this function."""
+    if raw is None or raw == "":
+        return "unknown"
+    return raw if isinstance(raw, str) and raw in allowed else "other"
 
 
 def closure_reason_key(facts: dict[str, Any]) -> str:
@@ -478,6 +489,10 @@ def analyze_run(
 
     critic_notes = 0
     closures: dict[str, int] = collections.Counter()
+    checkpoints_due: dict[str, int] = collections.Counter()
+    checkpoints_presented = 0
+    heavy_reasoning: dict[str, int] = collections.Counter()
+    timeout_sources: dict[str, int] = collections.Counter()
     tested_premise_entry_ids: set[int] = set()
     tested_non_exec_events = 0
     tested_non_exec_entry_ids: set[int] = set()
@@ -496,6 +511,14 @@ def analyze_run(
             critic_notes += 1
         elif op == "solver.closure":
             closures[closure_reason_key(facts)] += 1
+        elif op == "solver.checkpoint":
+            checkpoints_due[vocabulary_key(facts.get("reason"), ALLOWED_CHECKPOINT_REASONS)] += 1
+        elif op == "solver.checkpoint.presented":
+            checkpoints_presented += 1
+        elif op == "model.heavy_reasoning":
+            heavy_reasoning[vocabulary_key(facts.get("trigger"), ALLOWED_HEAVY_TRIGGERS)] += 1
+        elif op == "model.settled":
+            timeout_sources[vocabulary_key(facts.get("timeoutSource"), ALLOWED_TIMEOUT_SOURCES)] += 1
         elif op == "workbook.entry":
             eid = facts.get("id")
             sup = facts.get("supersedes") or facts.get("supersedes_id")
@@ -515,6 +538,8 @@ def analyze_run(
     total_closures = sum(closures.values())
     unreviewed_closure_anomaly = (solved is not True) and total_closures > 0 and critic_notes == 0
     tne_terminal_ids = sorted(tested_non_exec_entry_ids - superseded_ids)
+    # Only a run that produced a V22 event gets this block, so every other report keeps its shape.
+    reasoning_governed = bool(checkpoints_due or checkpoints_presented or heavy_reasoning or timeout_sources["reasoning_timeout"])
 
     return {
         "run": name,
@@ -541,6 +566,12 @@ def analyze_run(
             "byReason": dict(closures),
             "anomalyZeroCritic": unreviewed_closure_anomaly,
         },
+        **({"checkpoints": {
+            "due": dict(checkpoints_due),
+            "presented": checkpoints_presented,
+            "heavyReasoning": dict(heavy_reasoning),
+            "timeoutSources": {key: count for key, count in timeout_sources.items() if key != "none" and count},
+        }} if reasoning_governed else {}),
         "dispatches": dispatches,
         "skillDelivery": {
             "refsDeliveredEvents": skill_refs_delivered,
@@ -4202,6 +4233,40 @@ def self_test() -> None:
         assert "| 4 (other=1, turn_wall_clock=3) **CHECK** | 1 |" in wd_md, wd_md
         for text in (json.dumps(wd), wd_md):
             assert "SYNTH-WALL-MARKER" not in text and "/synthetic/wall" not in text, text
+        assert "checkpoints" not in wd and "checkpoints" not in dd and "checkpoints" not in r, wd
+
+        # V22 §3.5: checkpoint, heavy-reasoning and reasoning-timeout facts map onto closed keys; the block exists only for such a run.
+        checkpoint_dir = root / "runs" / "synthetic-checkpoint"
+        (checkpoint_dir / "evidence").mkdir(parents=True)
+        (checkpoint_dir / "evidence" / "control-audit.json").write_text(json.dumps([]), encoding="utf-8")
+        checkpoint_marker = "SYNTH-CHECKPOINT-MARKER-5d3a path=/synthetic/checkpoint"
+        (checkpoint_dir / "progress.jsonl").write_text(
+            "\n".join(
+                json.dumps(line)
+                for line in [
+                    {"seq": 50, "op": "solver.checkpoint", "facts": {"reason": "turn_model_calls", "primaryCalls": 24}},
+                    {"seq": 51, "op": "solver.checkpoint", "facts": {"reason": checkpoint_marker}},
+                    {"seq": 52, "op": "solver.checkpoint.presented", "facts": {"reason": "turn_model_calls", "admitNo": 25}},
+                    {"seq": 53, "op": "model.heavy_reasoning", "facts": {"trigger": "both", "admitNo": 20}},
+                    {"seq": 54, "op": "model.heavy_reasoning", "facts": {"trigger": checkpoint_marker}},
+                    {"seq": 55, "op": "model.settled", "facts": {"outcome": "stream_stalled", "timeoutSource": "reasoning_timeout"}},
+                    {"seq": 56, "op": "model.settled", "facts": {"outcome": "completed", "timeoutSource": "none"}},
+                    {"seq": 57, "op": "model.settled", "facts": {"timeoutSource": checkpoint_marker}},
+                    {"seq": 58, "op": "solver.closure", "facts": {"trigger": "checkpoint_grace_exhausted", "checkpointReason": "turn_model_calls"}},
+                    {"seq": 59, "op": "solver.closure", "facts": {"trigger": "checkpoint_grace_exhausted_extra"}},
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cd = analyze_run(checkpoint_dir)
+        assert cd["closures"]["byReason"] == {"checkpoint_grace_exhausted": 1, "other": 1}, cd
+        assert cd["checkpoints"] == {
+            "due": {"turn_model_calls": 1, "other": 1}, "presented": 1, "heavyReasoning": {"both": 1, "other": 1},
+            "timeoutSources": {"reasoning_timeout": 1, "other": 1},
+        }, cd
+        for text in (json.dumps(cd), render_markdown({"runs": [cd]})):
+            assert "SYNTH-CHECKPOINT-MARKER" not in text and "/synthetic/checkpoint" not in text, text
 
         # V8 §2.4: status, stopReason, usage and revision come from state/run.json through closed vocabularies.
         commit, config_sha = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567", "ab" * 32

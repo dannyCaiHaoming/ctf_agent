@@ -10,16 +10,16 @@ import type { OfflineKnowledgeBlock } from '../../offline-knowledge-guidance.js'
 import type { PreparedChallenge } from '../../run-prep.js';
 import type { WebKnowledgeBlock } from '../../web-knowledge-guidance.js';
 import type { WorkbookHost } from '../../workbook.js';
-import { compactChannels, localStopFor } from '../execution-facts.js';
+import { compactChannels } from '../execution-facts.js';
 import type { ControlHost } from '../host.js';
 import { STATIC_ANALYST_DEFAULT_MAX_CALLS } from '../policy.js';
-import type { Binding } from '../types.js';
+import type { Binding, ContextSnapshot } from '../types.js';
 
-export function contextState(control:ControlHost,binding:Binding,view:ReturnType<typeof investigationView>) {
+/** 只讀組裝：closure 與檢查點的轉移已在 `snapshot` 完成，這裡不刷新狀態、不寫審計。 */
+export function contextState(control:ControlHost,binding:Binding,view:ReturnType<typeof investigationView>,snapshot:ContextSnapshot) {
   const run=control.options.runId??'run',challenge=binding.challengeId!,quota=control.reconTurns.get(challenge);
-  const execution=control.runningExecutionOf(binding.sessionID);
   const handoffs=view.all.filter(e=>e.kind==='handoff').map(e=>e.id);
-  const now=Date.now(),turn=control.turnExecution(binding),solver=control.refreshSolverClosure(binding,now);
+  const {now,turn,closure:solver}=snapshot;
   return {
     in_flight:{record_ids:view.in_flight_ids,resources:control.resourceSnapshot().filter(r=>r.run===run&&r.challengeId===challenge&&r.state!=='settled').map(r=>({session:r.sessionID,callID:r.callID,tool:r.tool,state:r.state,job:r.job??null,deadline:r.deadline}))},
     publications:control.publicationSnapshot().filter(p=>p.source.run===run&&p.source.challenge===challenge).map(p=>({ref:p.ref,kind:p.source.kind,session:p.source.sessionID??null,sha256:p.sha256,size:p.size})),
@@ -27,13 +27,13 @@ export function contextState(control:ControlHost,binding:Binding,view:ReturnType
       // Display-only host facts for the child's own hand-back judgment; whole minutes keep the context version stable within a minute. Never a stop gate.
       remaining_min:Math.floor(Math.max(0,control.options.expiresAt-now)/60000),
       turn_elapsed_min:turn?.dispatchedAt===undefined?null:Math.floor(Math.max(0,now-turn.dispatchedAt)/60000),
-      turn_model_calls:turn?(turn.modelCalls??0):null,
+      turn_model_calls:turn?turn.modelCalls:null,
       recon:binding.role==='recon'&&control.options.budget.reconMaxModelCalls!==undefined?{admitted_turns:quota?.admittedTurns??0,max_turns:control.options.budget.reconMaxModelCalls,closure_reserve:control.options.budget.reconClosureReserve??null}:null,
       // r34: run-wide job.run quota, only when a job limit is configured; omitted otherwise so the unlimited shape is unchanged.
       ...(control.options.budget.maxToolJobs!==undefined?{admitted_jobs:control.admittedJobs,max_tool_jobs:control.options.budget.maxToolJobs,remaining_jobs:Math.max(0,control.options.budget.maxToolJobs-control.admittedJobs)}:{})},
     // M5: only when a solver trigger is configured; otherwise the solver keeps the pre-existing closure shape.
     closure:binding.role==='domain-solver'&&control.solverClosureConfigured()?{state:solver?.state??'exploration',reason:solver?.reason??null,stop:null,run_stop:control.stopReason??null}:
-      {state:binding.role==='recon'?quota?.state??'exploration':null,stop:(execution?localStopFor(execution)?.reason:undefined)??null,run_stop:control.stopReason??null},
+      {state:binding.role==='recon'?quota?.state??'exploration':null,stop:snapshot.localStop,run_stop:control.stopReason??null},
     handoff:{recorded_ids:handoffs,snapshots:control.audit.filter(a=>a.op==='recon.snapshot'&&a.allow&&handoffs.includes(Number((a.detail as {handoff_id?:unknown}|undefined)?.handoff_id))).map(a=>({handoff_id:(a.detail as {handoff_id?:unknown}).handoff_id,ref:(a.detail as {ref?:unknown}).ref}))},
     process_storage:control.processFailures.has(challenge)?{state:'paused',...control.processFailures.get(challenge)}:{state:'available'},
     gaps:[...view.gaps,...(control.processFailures.has(challenge)?['process storage paused; history may be incomplete']:[])],
@@ -47,6 +47,8 @@ export function contextState(control:ControlHost,binding:Binding,view:ReturnType
     ...(binding.role==='domain-solver'&&control.options.budget.allowAsyncJobs===true?{async_jobs:{enabled:true,max_wait_ms:MAX_WAIT_MS}}:{}),
     // V18 WP-P2: host phase of the bound challenge (Domain Solver only); a closed enum, sent again only when it changes.
     ...(binding.role==='domain-solver'?{phase:control.challengePhase(challenge)}:{}),
+    // V22 §3.2: present only while a checkpoint is due and the execution is not in closure, so every other state keeps its shape and version.
+    ...(snapshot.checkpoint?{checkpoint:snapshot.checkpoint.view}:{}),
   };
 }
 /** Delta state: only changed fields; publications as upserted items (by ref) plus removed refs, so merging rebuilds the full list. */

@@ -757,7 +757,7 @@ describe('V8-1A tcp_framing: framing behaviour', () => {
     const c = await client(port, true);
     c.socket.write('a'); await c.seen('1');
     const got = await event();
-    expect(got).toMatchObject({ closeReason: 'timeout', responsesQueued: 1 });
+    expect(got).toMatchObject({ closeReason: 'timeout', responsesQueued: 1, bodyTruncated: false, totalBytesReceived: 1 });
     expect(got.body.toString()).toBe('a');
   }, 12_000);
 });

@@ -31,7 +31,9 @@ export function hardeningBudget(budget: ReleaseProfile['budget']): HardeningBudg
   return out;
 }
 const HARDENING_BUDGET_KEYS = ['verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode',
-  'roleMaxOutputTokens', 'maxRootContinuations', 'contextPressureWarnRatio', 'contextPressureMinMaxTokens', 'contextClosureMinOutputTokens'] as const satisfies ReadonlyArray<keyof HardeningBudget>;
+  'roleMaxOutputTokens', 'maxRootContinuations', 'contextPressureWarnRatio', 'contextPressureMinMaxTokens', 'contextClosureMinOutputTokens',
+  'solverCheckpointAfterModelCalls', 'solverCheckpointAfterTurnMs', 'solverCheckpointOnCompactionWithoutWorkbook', 'solverCheckpointGraceCalls',
+  'heavyReasoningStepMs', 'heavyReasoningStepTokens', 'solverCheckpointHeavyReasoningStreak', 'solverCheckpointHeavyReasoningTotalMs'] as const satisfies ReadonlyArray<keyof HardeningBudget>;
 
 /**
  * V19 Batch 4a: declared model context limits keyed `${providerID}/${modelID}` from the effective config.

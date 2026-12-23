@@ -110,7 +110,7 @@ describe('managed tool registry and description budgets', () => {
       'workspace.view': ['UNTRUSTED', 'not verified or solved'],
       'http.request': ['use_cookies', 'body_path', 'mutually exclusive', 'authorized'],
       'callback.create': ['http_response', 'no redirects', 'unconfigured/prohibited'],
-      'callback.poll': ['UNTRUSTED', 'proof of solved'],
+      'callback.poll': ['UNTRUSTED', 'proof of solved', 'connection_in_progress', 'events_dropped', 'activeConnections', 'observedReturnPath', 'staticProtocolStallSignal'],
       'progress.note': ['cannot mark solved', 'harness_contract', 'reviewed_ids', 'required_checks'],
       'progress.read': ['sanitized', 'not a dead-loop verdict', 'never busy-poll'],
       'recon.note': ['at most 300 characters', 'at most 200 characters', 'supersedes', 'premises', 'No secrets'],

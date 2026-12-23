@@ -2,7 +2,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { INTAKE_TOOLS } from '../intake-tools.js';
 import type { HttpTransportDiagnostics } from '../http-tools.js';
-import { MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION, MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION } from '../callback-tools.js';
+import { MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION, MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackArgCode } from '../callback-tools.js';
 export const ROLES = ['coordinator', 'intake', 'recon', 'reference', 'strategy', 'domain-solver', 'engineer', 'verifier', 'recovery-critic', 'static-analyst'] as const;
 export type Role = typeof ROLES[number];
 /** Role-compression design §2: product roles disabled by product config; still parseable for history, never authorizable. */
@@ -108,6 +108,28 @@ export const CRITIC_UNPUBLISHED_RESOURCE_HINT = 'ref is an unpublished http/job 
 /** V14: the one refusal of a Recovery Critic `artifact.read` while settled-output reads are on. Every failure gets this same text, so it tells nothing about which refs exist. */
 export const CRITIC_SETTLED_READ_GENERIC_HINT = 'the request does not name output that recovery-critic can read in this run. Pass a published ref, or a cleanly settled http/job resource with its challenge (and stream stdout or stderr for a job); pass nextCursor unchanged.';
 
+/**
+ * V22 §4.5：`callback.create` 參數錯誤的封閉固定句，絕不含原始輸入。外掛層對形狀錯誤使用同一批句子
+ * （apps/opencode-plugin/src/facts.ts），兩邊由契約測試核對一致。
+ */
+export const CALLBACK_ARG_HINTS: Readonly<Record<CallbackArgCode, string>> = Object.freeze({
+  unknown_key: 'only protocol, label, responses, tcp_framing, http_response and http_routes are accepted.',
+  invalid_shape: 'arguments must be one plain object; omit them for a default http channel.',
+  invalid_protocol: 'protocol must be http or tcp.',
+  invalid_label: 'label must be a string of at most 120 characters without NUL.',
+  responses_require_tcp: 'responses needs protocol tcp.',
+  responses_bounds: 'responses must be 1-8 base64 strings, each at most 8 KiB decoded, at most 32 KiB decoded in total.',
+  responses_base64: 'every responses item must be base64 that decodes to at least one byte.',
+  tcp_framing_requires_responses: 'tcp_framing needs responses on a tcp channel.',
+  tcp_framing_mode_fields: 'tcp_framing takes mode chunk, delimiter or byte_count, boolean send_first_on_connect and close_after_last, delimiter_base64 (1-16 bytes) only with delimiter, frame_bytes (1-8192) only with byte_count.',
+  http_static_requires_http: 'http_response and http_routes need protocol http.',
+  http_static_mutually_exclusive: 'give http_response or http_routes, not both.',
+  http_response_fields: 'http_response takes only status (200 or 404), a valid content_type and the required canonical body_base64 (at most 64 KiB decoded).',
+  http_routes_fields: 'http_routes takes 1-8 items with a unique plain path starting with /, status (200 or 404), a valid content_type and the required canonical body_base64 (at most 64 KiB decoded in total).'
+});
+/** 模型可見的固定提示，接在 `denied: argument. ` 之後。 */
+export const callbackArgHint = (code: CallbackArgCode): string => `callback_arg=${code}: ${CALLBACK_ARG_HINTS[code]}`;
+
 /** V8 §2.2: closed enum and integers of one failed hop; never request or response content. */
 export const transportHint = (d: HttpTransportDiagnostics) =>
   `phase=${d.phase} durationMs=${d.durationMs} bytesReceived=${d.bytesReceived}${d.statusCode !== undefined ? ` status=${d.statusCode}` : ''}`;
@@ -122,7 +144,7 @@ export class ControlDenied extends Error {
     const bare = code === 'budget' ? 'budget denied' : `denied: ${code}`;
     const fixedHint = FIXED_HINTS[code];
     super(code === 'dispatch' && detail ? `${bare}: ${detail}${hint ? `. ${hint}` : ''}`
-      : (code === 'read path' || code === 'connection refused' || code === 'connection reset' || code === 'callback session active limit' || code === 'artifact source' || code === 'workspace path') && hint ? `${bare}. ${hint}`
+      : (code === 'read path' || code === 'connection refused' || code === 'connection reset' || code === 'callback session active limit' || code === 'artifact source' || code === 'workspace path' || code === 'argument') && hint ? `${bare}. ${hint}`
       : fixedHint ? `${bare}. ${fixedHint}` : bare);
     this.auditMessage = bare;
     this.category = DENIAL_CATEGORY_BY_CODE.get(code) ?? 'other';
@@ -158,7 +180,7 @@ const DENIAL_CATEGORY_BY_CODE: ReadonlyMap<string, DenialCategory> = new Map(Obj
   policy: ['tool not permitted', 'model not allowed', 'read path', 'workspace path', 'http batch disabled', 'http body pacing disabled', 'http body pacing not allowed in batch', ASYNC_JOBS_DENIAL,
     'callback respond disabled', 'callback http static disabled', 'callback unconfigured', 'callback prohibited'],
   transport: ['connection reset', 'connection refused', 'tls verification failed', 'rpc abandoned', 'timeout', 'cancelled'],
-  validation: ['native arguments', 'call id', 'tool timeout', 'job completion', 'job arguments', 'artifact arguments', 'prepare arguments', 'cursor', 'argv', 'malformed request', 'context placement'],
+  validation: ['argument', 'native arguments', 'call id', 'tool timeout', 'job completion', 'job arguments', 'artifact arguments', 'prepare arguments', 'cursor', 'argv', 'malformed request', 'context placement'],
   state: ['run stopped', 'stale parent', 'duplicate tool call', 'verification execution', 'verification version', 'verification role', 'verification job', 'verification evidence',
     'preparation', 'artifact execution', 'package execution', 'static-analyst execution', 'job execution', 'fixed candidate changed', 'job not settled', 'callback tcp port in use', 'deadline']
 } satisfies Partial<Record<DenialCategory, string[]>>).flatMap(([category, codes]) => codes.map(code => [code, category as DenialCategory] as const)));

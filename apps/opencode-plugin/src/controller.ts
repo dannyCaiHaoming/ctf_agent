@@ -2,7 +2,7 @@
 import { Schema } from 'effect';
 import { descriptions } from './descriptions.js';
 import { completionText, syncText, type CompletionDisplay, type DecisionFacts } from './display.js';
-import { canonicalJson, clampRequestMaxTokens, errorFacts, errorName, extractStepTokens, finite, isOptionsObject, isPlainObject, isSubagentBackgroundResult, nonEmpty, observeRequestMaxTokens, positiveInt, retryHint, sha256, statusOf, textOf, truncateUtf8, type JsonObject } from './facts.js';
+import { CALLBACK_ARG_HINTS, canonicalJson, clampRequestMaxTokens, classifyCallbackCreateArgError, errorFacts, errorName, extractStepTokens, finite, isOptionsObject, isPlainObject, isSubagentBackgroundResult, nonEmpty, observeRequestMaxTokens, positiveInt, retryHint, sha256, statusOf, textOf, truncateUtf8, type JsonObject } from './facts.js';
 import { schemas } from './schemas.js';
 import type { CanonicalMessage, CompactionEvent, ContextEvent, ControllerDeps, CTFPluginOptions, EngineEvent, ManagedTool, PromptEvent, RequestMessageView, RetryEvent, ToolAfterEvent, ToolBeforeEvent, ToolCallContext, ToolContent } from './types.js';
 
@@ -18,7 +18,10 @@ type Admission = {
   admitNo: number; maxOutputTokens: number; agent: string; providerID: string; modelID: string; triggerMessageID: string | undefined; contextDigest: string;
   assistantMessageID: string | null; scheduledAssistantID: string | null; scheduledAttempt: number | null;
   minDurableSeq: number; hasStepStarted: boolean; stepTerminalObserved: boolean;
+  /** V22 §3.3: highest retry number seen for this admission (0 before any retry), counted like the host tracker, and the phases reported for it. */
+  attempt: number; phasesSent: Set<StreamPhase>;
 };
+type StreamPhase = 'reasoning' | 'output';
 type PendingRetry = { admitNo: number; assistantMessageID: string; agent: string; providerID: string; modelID: string; attempt: number; maxOutputTokens: number; triggerMessageID: string | undefined; contextDigest: string };
 type SyntheticState = { inflight?: Promise<void>; accepted: boolean; displays?: CompletionDisplay[]; contextDone: boolean; contextText?: string };
 
@@ -107,9 +110,10 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
     return next;
   };
   const reportModel = (sessionID: string, payload: JsonObject) => enqueue(sessionID, 'model.event', payload);
-  const streamActivity = (sessionID: unknown, messageID: unknown, partType: string): Promise<void> => {
+  /** `owner` is captured with the event, so a payload waiting for the throttle keeps the attempt it was observed in. */
+  const streamActivity = (sessionID: unknown, messageID: unknown, partType: string, owner?: Admission): Promise<void> => {
     if (!nonEmpty(sessionID)) return Promise.resolve();
-    const payload = { kind: 'stream_activity', ...(typeof messageID === 'string' ? { messageID } : {}), partType };
+    const payload = { kind: 'stream_activity', ...(typeof messageID === 'string' ? { messageID } : {}), partType, ...(owner ? { admitNo: owner.admitNo, attempt: owner.attempt } : {}) };
     const now = Date.now(), last = activityAt.get(sessionID) ?? 0;
     if (now - last >= ACTIVITY_MS && !activityTimers.has(sessionID)) { activityAt.set(sessionID, now); return reportModel(sessionID, payload); }
     activityPending.set(sessionID, payload);
@@ -122,6 +126,39 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
     (timer as { unref?: () => void }).unref?.();
     activityTimers.set(sessionID, timer);
     return Promise.resolve();
+  };
+
+  const dropPendingActivity = (sessionID: string) => {
+    const timer = activityTimers.get(sessionID); if (timer) clearTimeout(timer);
+    activityTimers.delete(sessionID); activityPending.delete(sessionID);
+  };
+  /**
+   * V22 §3.3: the admission a raw stream event provably belongs to. Deltas carry no durable seq, so the bound assistant id is the evidence;
+   * without a bound id only a seq newer than this step's start counts. Everything else stays an anonymous heartbeat.
+   */
+  const ownerOf = (sessionID: string, messageID: unknown, seq: number | undefined): Admission | undefined => {
+    const active = activeAdmission.get(sessionID);
+    if (!active || !nonEmpty(messageID) || seq !== undefined && seq <= active.minDurableSeq) return undefined;
+    if (active.assistantMessageID !== null) return active.assistantMessageID === messageID ? active : undefined;
+    return active.hasStepStarted && seq !== undefined ? active : undefined;
+  };
+  /** First reasoning and first output of one attempt are reported at once; the activity throttle would merge them when they are close together. */
+  const streamOutput = (sessionID: string, messageID: unknown, partType: string, phase: StreamPhase, seq: number | undefined): Promise<void> => {
+    const owner = ownerOf(sessionID, messageID, seq);
+    if (owner && !owner.phasesSent.has(phase)) {
+      owner.phasesSent.add(phase);
+      void reportModel(sessionID, { kind: 'stream_phase', phase, messageID, admitNo: owner.admitNo, attempt: owner.attempt });
+    }
+    return streamActivity(sessionID, messageID, partType, owner);
+  };
+  /** Same rule as the host tracker: only a higher number starts a new attempt, so the retry hook and its event count once. */
+  const noteRetryAttempt = (sessionID: string, attempt: unknown) => {
+    const active = activeAdmission.get(sessionID);
+    if (!active) return;
+    const next = typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : active.attempt + 1;
+    if (next <= active.attempt) return;
+    active.attempt = next; active.phasesSent.clear();
+    dropPendingActivity(sessionID);
   };
 
   const decodeArgs = (name: string, input: unknown): unknown => Schema.decodeUnknownSync(schemas[name] as Schema.Codec<unknown, unknown>)(input);
@@ -161,7 +198,11 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
   /** `execute.before`: argument check (no RPC, no reservation), host approval, then one trusted-call mark per composite key. */
   const onToolBefore = async (ev: ToolBeforeEvent): Promise<void> => {
     const name = byId.get(ev.tool);
-    if (name !== undefined && !Schema.is(schemas[name]!)(ev.input ?? {})) throw new Error('denied: argument');
+    if (name === 'callback.create') {
+      // 明確的 null 不當成省略；訊息只含固定短碼與固定句，不回顯輸入。
+      const argCode = classifyCallbackCreateArgError(ev.input);
+      if (argCode) throw new Error(`denied: argument. callback_arg=${argCode}: ${CALLBACK_ARG_HINTS[argCode]}`);
+    } else if (name !== undefined && !Schema.is(schemas[name]!)(ev.input ?? {})) throw new Error('denied: argument');
     const key = name !== undefined ? callKey(ev.sessionID, ev.messageID, ev.id) : undefined;
     if (key !== undefined) {
       pruneExpired(Date.now());
@@ -368,15 +409,18 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
     if (!isPlainObject(admitted) || !positiveInt(admitted.maxOutputTokens) || !positiveInt(admitted.admitNo)) throw new Error('denied: control reply');
     const remaining = (pendingContext.get(sessionID) ?? []).filter(d => !contextDeliveries.includes(d));
     if (remaining.length) pendingContext.set(sessionID, remaining); else pendingContext.delete(sessionID);
+    dropPendingActivity(sessionID);
     activeAdmission.set(sessionID, { admitNo: admitted.admitNo, maxOutputTokens: admitted.maxOutputTokens, agent: ev.agent, providerID: ev.model.providerID, modelID: ev.model.id,
       triggerMessageID, contextDigest, assistantMessageID: null, scheduledAssistantID: null, scheduledAttempt: null,
-      minDurableSeq: lastDurableSeq.get(sessionID) ?? -1, hasStepStarted: false, stepTerminalObserved: false });
+      minDurableSeq: lastDurableSeq.get(sessionID) ?? -1, hasStepStarted: false, stepTerminalObserved: false,
+      attempt: 0, phasesSent: new Set() });
     clampRequestMaxTokens(options, rawMaxTokens, admitted.maxOutputTokens);
   };
 
   const onRetry = async (ev: RetryEvent): Promise<void> => {
     const status = statusOf(ev.error);
     void reportModel(ev.sessionID, { kind: 'retry_part', attempt: ev.attempt, ...(status !== undefined ? { statusCode: status } : {}), errorName: errorName(ev.error), hint: retryHint(ev.error?.message) });
+    noteRetryAttempt(ev.sessionID, ev.attempt);
     const active = activeAdmission.get(ev.sessionID);
     if (ev.decision?.retry !== true || !active || active.agent !== ev.agent || active.providerID !== ev.model.providerID || active.modelID !== ev.model.id ||
       !positiveInt(active.admitNo) || !Number.isInteger(ev.attempt)) { pendingRetry.delete(ev.sessionID); return; }
@@ -433,8 +477,7 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
     dropPrefixed(anchorStates, sessionID); lastDispatch.delete(sessionID); anchoredCompactions.delete(sessionID); endedCompactions.delete(sessionID);
     pendingRetry.delete(sessionID); activeAdmission.delete(sessionID); visibleContext.delete(sessionID); pendingContext.delete(sessionID);
     lastDurableSeq.delete(sessionID); idleSent.delete(sessionID); sessionAgents.delete(sessionID);
-    const timer = activityTimers.get(sessionID); if (timer) clearTimeout(timer);
-    activityTimers.delete(sessionID); activityPending.delete(sessionID); activityAt.delete(sessionID);
+    dropPendingActivity(sessionID); activityAt.delete(sessionID);
     bumpEpoch(sessionID);
   };
 
@@ -446,6 +489,8 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
     const late = lateForActive(sid, seq, data.assistantMessageID);
     if (seq !== undefined) lastDurableSeq.set(sid, Math.max(lastDurableSeq.get(sid) ?? -1, seq));
     const mid = data.assistantMessageID;
+    // V22 §3.3: an event naming the bound assistant is the current call's even without a seq; only other late events must not touch the new admission.
+    const foreign = late && !(seq === undefined && nonEmpty(mid) && activeAdmission.get(sid)?.assistantMessageID === mid);
     const trackKey = `${sid}\0${String(mid)}\0${String(data.id)}`;
     switch (event.type) {
       case 'session.created': case 'session.agent.selected':
@@ -467,7 +512,9 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
       case 'session.execution.started': idleSent.delete(sid); return Promise.resolve();
       case 'session.step.started': {
         const active = activeAdmission.get(sid);
-        if (active) {
+        // A step that started before this admission must not bind its assistant id to it.
+        if (active && (seq === undefined || seq > active.minDurableSeq)) {
+          active.phasesSent.clear(); dropPendingActivity(sid);
           active.assistantMessageID = nonEmpty(mid) ? mid : null; active.hasStepStarted = true; active.stepTerminalObserved = false;
           active.minDurableSeq = Math.max(active.minDurableSeq, seq ?? active.minDurableSeq);
         }
@@ -475,21 +522,25 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
         void reportModel(sid, { kind: 'message', messageID: mid, ...(finite(data.started) ? { created: data.started } : {}) });
         return reportModel(sid, { kind: 'status', status: 'busy' });
       }
-      case 'session.step.first-token': return streamActivity(sid, mid, 'first-token');
-      case 'session.text.delta': return streamActivity(sid, mid, 'delta');
-      case 'session.reasoning.delta': return streamActivity(sid, mid, 'reasoning');
+      case 'session.step.first-token': return streamActivity(sid, mid, 'first-token', ownerOf(sid, mid, seq));
+      case 'session.text.delta': return streamOutput(sid, mid, 'delta', 'output', seq);
+      case 'session.reasoning.delta': return streamOutput(sid, mid, 'reasoning', 'reasoning', seq);
       case 'session.tool.input.started':
         toolTrack.set(trackKey, { ...(toolTrack.get(trackKey) ?? {}), ...(nonEmpty(data.name) ? { name: data.name } : {}) });
-        return streamActivity(sid, mid, 'tool-call-delta');
-      case 'session.tool.input.delta': case 'session.tool.input.ended': return streamActivity(sid, mid, 'tool-call-delta');
+        return streamOutput(sid, mid, 'tool-call-delta', 'output', seq);
+      case 'session.tool.input.delta': case 'session.tool.input.ended': return streamOutput(sid, mid, 'tool-call-delta', 'output', seq);
       case 'session.step.ended': case 'session.step.failed': {
         if (!late && activeAdmission.has(sid)) { activeAdmission.get(sid)!.stepTerminalObserved = true; activeAdmission.delete(sid); pendingRetry.delete(sid); }
         const tokens = extractStepTokens(data.tokens);
         if (event.type === 'session.step.ended') return reportModel(sid, { kind: 'message', messageID: mid, ...(finite(event.created) ? { completed: event.created } : {}), ...(typeof data.finish === 'string' ? { finish: data.finish } : {}), ...tokens });
-        void reportModel(sid, { kind: 'message', messageID: mid, ...(finite(event.created) ? { completed: event.created } : {}), ...errorFacts(data.error), ...tokens });
+        const reported = reportModel(sid, { kind: 'message', messageID: mid, ...(finite(event.created) ? { completed: event.created } : {}), ...errorFacts(data.error), ...tokens });
+        // The message fact names its own call; `session_error` names none and would fail whichever call is active now.
+        if (foreign) return reported;
         return reportModel(sid, { kind: 'session_error', ...errorFacts(data.error) });
       }
       case 'session.retry.scheduled': {
+        if (foreign) return Promise.resolve();
+        noteRetryAttempt(sid, data.attempt);
         const active = activeAdmission.get(sid);
         if (active && !late && nonEmpty(mid) && (active.assistantMessageID === null || active.assistantMessageID === mid)) {
           active.scheduledAssistantID = mid; active.scheduledAttempt = typeof data.attempt === 'number' ? data.attempt : null;
@@ -502,7 +553,7 @@ export function createCtfAgentController(options: CTFPluginOptions, deps: Contro
       }
       case 'session.execution.succeeded': case 'session.execution.failed': case 'session.execution.interrupted': {
         if (late) return Promise.resolve();
-        activeAdmission.delete(sid); pendingRetry.delete(sid);
+        activeAdmission.delete(sid); pendingRetry.delete(sid); dropPendingActivity(sid);
         if (event.type !== 'session.execution.succeeded') { dropPrefixed(pendingCalls, sid); bumpEpoch(sid); }
         if (event.type === 'session.execution.failed') void reportModel(sid, { kind: 'session_error', ...errorFacts(data.error) });
         if (event.type === 'session.execution.interrupted') void reportModel(sid, { kind: 'session_error', errorName: 'MessageAbortedError', ...(typeof data.reason === 'string' ? { reason: data.reason } : {}) });

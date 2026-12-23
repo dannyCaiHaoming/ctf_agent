@@ -89,6 +89,7 @@ describe('r27 callback respond: static TCP replies and close facts', () => {
     socket.write(Buffer.alloc(MAX_EVENT_BYTES + 1024, 0x41));
     const [event] = await waitEvents(backend, channel.token, 1);
     expect(event).toMatchObject({ closeReason: 'size_limit', responsesQueued: 0, bodyTruncated: true });
+    expect(event!.totalBytesReceived).toBeGreaterThan(MAX_EVENT_BYTES);
     expect(event!.body.length).toBe(MAX_EVENT_BYTES);
   });
 
@@ -99,10 +100,10 @@ describe('r27 callback respond: static TCP replies and close facts', () => {
     socket.write('ping');
     expect((await readOnce(socket)).toString()).toBe('R1');
     const [event] = await waitEvents(backend, channel.token, 1);
-    expect(event).toMatchObject({ closeReason: 'timeout', responsesQueued: 1, bodyTruncated: true });
+    expect(event).toMatchObject({ closeReason: 'timeout', responsesQueued: 1, bodyTruncated: false, totalBytesReceived: 4 });
   }, CONNECTION_TIMEOUT_MS + 6000);
 
-  it('exposes responsesQueued and closeReason in the poll view for TCP only', async () => {
+  it('exposes closeReason for both protocols and responsesQueued for TCP only in the poll view', async () => {
     const dir = realTempDir(temp, 'r30-cb-');
     const backend = localBackend();
     const manager = trackedCallbackManager(temp, { config: localAllowed, backend });
@@ -121,6 +122,9 @@ describe('r27 callback respond: static TCP replies and close facts', () => {
     const httpPoll = await manager.poll(binding, { channel: http.channel, wait_ms: 3000 }, new AbortController().signal);
     expect(httpPoll.events[0]!.protocol).toBe('http');
     expect(httpPoll.events[0]).not.toHaveProperty('responsesQueued');
-    expect(httpPoll.events[0]).not.toHaveProperty('closeReason');
+    expect(httpPoll.events[0]).not.toHaveProperty('exchanges');
+    expect(httpPoll.events[0]).toMatchObject({ closeReason: 'peer_end', bodyTruncated: false, totalBytesReceived: 1, responseStatus: 200, serveOutcome: 'default_empty_200' });
+    expect(tcpPoll.events[0]).not.toHaveProperty('responseStatus');
+    expect(tcpPoll.events[0]).not.toHaveProperty('serveOutcome');
   });
 });

@@ -1,0 +1,554 @@
+import { describe, expect, it, vi } from 'vitest';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { completionText, syncText, type DecisionFacts } from '../../apps/opencode-plugin/src/display.js';
+import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
+import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
+import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
+import { projectAudit } from '../../apps/launcher/src/progress/audit-projection.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { backgroundResult, createPluginHarness, mockControl } from './helpers/v2-plugin-test-harness.js';
+
+/**
+ * V22 §3.2 / §3.3 host side: the soft hand-off checkpoint of a domain-solver execution (due, presented, grace, closure) and the heavy reasoning
+ * facts behind it. Synthetic sessions and a movable clock only; no model, no container, no network.
+ */
+
+const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); } });
+const MARKER = 'SYNTH-REASONING-MARKER-0123456789';
+
+type Projection = { version: string; unchanged?: boolean; payload: any; delivery: Record<string, unknown> };
+function fixture(budget: Partial<RunBudget> = {}, options: { context?: Partial<ContextSettings>; leftMs?: number } = {}) {
+  const realNow = Date.now.bind(Date);
+  let offset = 0;
+  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
+  const root = temp.tempDir('checkpoint-');
+  mkdirSync(join(root, 'workspace/X/materials'), { recursive: true });
+  const store = new ExperienceStore(join(root, 'experience.sqlite'), []);
+  const agents = new Map<string, string>();
+  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: agents.get(sessionID) } }),
+    messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
+  const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
+    expiresAt: Date.now() + (options.leftMs ?? 120 * 60_000), budget: { maxModelCalls: 200, maxObservableTokens: 1_000_000, maxToolJobs: 20, ...budget },
+    ...(options.context ? { context: options.context } : {}),
+    challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: join(root, 'workspace/X/materials') }] } as never);
+  service.bindRoot('root');
+  temp.register(async () => { await service.stopAll('cleanup'); store.close(); });
+  let n = 0;
+  const exec = (sid: string, tool: string, args: object) => service.handle(sid, 'tool.execute', { tool, args, callID: `c${++n}`, messageID: `m${n}` }) as Promise<any>;
+  const executions = () => (service as any).executions as Map<string, any>;
+  const dispatch = async (sid: string, role = 'domain-solver', taskId?: string) => {
+    agents.set(sid, role);
+    await exec('root', 'challenge.assign', { role, challenge: 'X' });
+    const callID = `t${++n}`;
+    await service.handle('root', 'tool.before', { tool: 'task', callID, args: { subagent_type: role, background: true, ...(taskId ? { task_id: taskId } : {}) } });
+    await service.handle('root', 'tool.after', { tool: 'task', callID, metadata: { sessionId: sid }, output: 'running' });
+    await service.handle(sid, 'chat.message', { agent: role });
+    return [...executions().values()].findLast(e => e.childID === sid && e.state === 'running').ref as string;
+  };
+  const call = (sid: string, body: Record<string, unknown> = {}) =>
+    service.handle(sid, 'model.call', { agent: agents.get(sid), provider: 'p', model: 'm', requestKind: 'primary', ...body }) as Promise<{ admitNo: number }>;
+  const event = (sid: string, body: Record<string, unknown>) => service.handle(sid, 'model.event', body);
+  const project = async (sid: string, visibleVersion?: string, placement = 'tool.execute.after'): Promise<Projection> => {
+    const callID = `p${++n}`;
+    const reply = await service.handle(sid, 'context.prepare', { placement, callID, ...(visibleVersion ? { visibleVersion } : {}) }) as any;
+    return { version: reply.version, unchanged: reply.unchanged, payload: reply.text ? JSON.parse(reply.text.slice(reply.text.indexOf('{'))) : undefined, delivery: { version: reply.version, placement, callID } };
+  };
+  const audit = (op: string) => service.audit.filter(r => r.op === op).map(r => r.detail as any);
+  const job = async (sid: string, output: string) => {
+    await exec(sid, 'workspace.write', { path: `work/${output}.js`, content: `process.stdout.write(${JSON.stringify(output)})` });
+    await exec(sid, 'job.run', { argv: [process.execPath, `${output}.js`] });
+  };
+  const note = (sid: string, text: string) => exec(sid, 'recon.note', { slot: 'facts', text });
+  const before = (sid: string, tool: string) => service.handle(sid, 'tool.before', { tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b${++n}`, args: {} }) as Promise<any>;
+  /** One finished primary call: `reasonMs` of observed reasoning, then the terminal message with (or without) usage. */
+  const step = async (sid: string, facts: { reasonMs?: number; tokens?: { input: number; output: number; reasoning: number }; body?: Record<string, unknown> } = {}) => {
+    const { admitNo } = await call(sid, facts.body), messageID = `a${admitNo}`;
+    await event(sid, { kind: 'message', messageID, created: Date.now() });
+    if (facts.reasonMs !== undefined) {
+      await event(sid, { kind: 'stream_phase', phase: 'reasoning', messageID, admitNo, attempt: 0 });
+      offset += facts.reasonMs;
+      await event(sid, { kind: 'stream_phase', phase: 'output', messageID, admitNo, attempt: 0 });
+    }
+    await event(sid, { kind: 'message', messageID, completed: Date.now(), finish: 'stop', ...(facts.tokens ? { tokens: facts.tokens } : {}) });
+    return admitNo;
+  };
+  return { service, exec, executions, dispatch, call, event, project, audit, job, note, before, step, advance: (ms: number) => { offset += ms; },
+    decisionFacts: (ref: string) => (service as any).decisionFacts(executions().get(ref)) as DecisionFacts,
+    end: (ref: string) => { executions().get(ref).state = 'completed'; } };
+}
+const compaction = { requestKind: 'compaction' };
+const usage = (reasoning: number, output = 5) => ({ input: 10, output, reasoning });
+
+describe('V22 §3.2: due and the state projection', () => {
+  it('unconfigured: no checkpoint field, no new audit op, no decision fact, and the earlier closure shape', async () => {
+    const f = fixture();
+    const ref = await f.dispatch('sx');
+    for (let i = 0; i < 3; i++) await f.step('sx', { reasonMs: 400_000, tokens: usage(50_000) });
+    await f.call('sx', compaction); await f.call('sx');
+    const { payload } = await f.project('sx');
+    expect(payload.state).not.toHaveProperty('checkpoint');
+    expect(payload.state.closure).toEqual({ state: null, stop: null, run_stop: null });
+    for (const op of ['solver.checkpoint', 'solver.checkpoint.presented', 'model.heavy_reasoning', 'solver.closure']) expect(f.audit(op), op).toEqual([]);
+    expect((f.service as any).recordUpdates).toEqual([]);
+    expect((f.service as any).solverCheckpoints.size + (f.service as any).reasoningSteps.size).toBe(0);
+    const facts = f.decisionFacts(ref);
+    expect(facts).not.toHaveProperty('checkpointReason');
+    expect(facts).not.toHaveProperty('heavyReasoningSteps');
+    expect(f.audit('context.presented').every(d => !('checkpoint' in d))).toBe(true);
+  });
+
+  it('an explicit false compaction trigger or thresholds without a trigger never raise a checkpoint', async () => {
+    const f = fixture({ solverCheckpointOnCompactionWithoutWorkbook: false, heavyReasoningStepTokens: 1000 });
+    await f.dispatch('sx');
+    await f.step('sx', { tokens: usage(2000) });
+    await f.call('sx', compaction); await f.call('sx');
+    expect((await f.project('sx')).payload.state).not.toHaveProperty('checkpoint');
+    expect(f.audit('model.heavy_reasoning')).toHaveLength(1); // Observation alone still records the fact.
+  });
+
+  it('turn_model_calls counts only bound primary calls, reports once, and without grace stays a reminder with the earlier closure shape', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 3 });
+    const ref = await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx', compaction); await f.call('sx', { requestKind: 'mystery' }); await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    await f.call('sx'); // Judged after the call was counted, so the third primary itself reaches the limit.
+    expect(f.audit('solver.checkpoint')).toEqual([{ challengeId: 'X', execution: ref, reason: 'turn_model_calls', primaryCalls: 3, compactions: 0, primaryCallsSinceCompaction: 3,
+      experimentsSinceWorkbook: 0, heavyReasoningSteps: 0, heavyReasoningTotalMs: 0, turnElapsedMs: expect.any(Number) }]);
+    const { payload, delivery } = await f.project('sx');
+    expect(payload.state.checkpoint).toEqual({ due: true, reason: 'turn_model_calls', primary_calls: 3, calls_since_compaction: 3, compactions: 0, experiments_since_workbook: 0,
+      heavy_reasoning_steps: 0, heavy_reasoning_total_ms: 0 });
+    expect(payload.state.closure).toEqual({ state: null, stop: null, run_stop: null });
+    await f.call('sx', { contextDeliveries: [delivery] });
+    for (let i = 0; i < 6; i++) await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toHaveLength(1);
+    expect(f.audit('solver.checkpoint.presented')).toEqual([{ challengeId: 'X', execution: ref, admitNo: 6, reason: 'turn_model_calls' }]);
+    expect(f.audit('solver.closure')).toEqual([]);
+    expect(await f.before('sx', 'job.run')).toMatchObject({ allowed: true });
+  });
+
+  it('turn_wall_clock is committed by the projection itself, once, and concurrent projections agree', async () => {
+    const f = fixture({ solverCheckpointAfterTurnMs: 60_000 });
+    await f.dispatch('sx'); await f.call('sx');
+    expect((await f.project('sx')).payload.state).not.toHaveProperty('checkpoint');
+    f.advance(60_000);
+    const [a, b] = await Promise.all([f.project('sx'), f.project('sx')]);
+    for (const p of [a, b]) expect(p.payload.state.checkpoint).toMatchObject({ due: true, reason: 'turn_wall_clock' });
+    expect(f.audit('solver.checkpoint')).toHaveLength(1);
+  });
+
+  it('several reasons at once take the fixed priority, and the first reason never changes', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointAfterTurnMs: 60_000, heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 1 });
+    await f.dispatch('sx');
+    f.advance(60_000);
+    await f.step('sx', { tokens: usage(2000) }); // Wall clock and, once settled, the streak both hold.
+    await f.call('sx');
+    expect(f.audit('solver.checkpoint').map(d => d.reason)).toEqual(['turn_wall_clock']);
+    const g = fixture({ solverCheckpointAfterModelCalls: 2, heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 1 });
+    await g.dispatch('sx');
+    await g.step('sx', { tokens: usage(2000) });
+    await g.call('sx'); // The second primary reaches both the call count and the streak in one evaluation.
+    expect(g.audit('solver.checkpoint').map(d => d.reason)).toEqual(['turn_model_calls']);
+    await g.step('sx', { tokens: usage(2000) });
+    expect((await g.project('sx')).payload.state.checkpoint.reason).toBe('turn_model_calls');
+  });
+
+  it('assembling the state from a snapshot changes nothing, and a wall-clock closure still comes from context.prepare', async () => {
+    const f = fixture({ solverCheckpointAfterTurnMs: 60_000, solverClosureAfterTurnMs: 120_000 });
+    await f.dispatch('sx'); await f.call('sx');
+    f.advance(60_000);
+    const { contextState } = await import('../../apps/launcher/src/control/context/shared.js');
+    const binding = f.service.bindings.get('sx')!, port = (f.service as any).port;
+    const audits = f.service.audit.length;
+    const view = { all: [], in_flight_ids: [], gaps: [] } as never;
+    const state = contextState(port, binding, view, { now: Date.now(), localStop: null, turn: null, closure: null });
+    expect(state).not.toHaveProperty('checkpoint');
+    expect(f.service.audit).toHaveLength(audits);
+    expect((f.service as any).solverCheckpoints.get([...f.executions().keys()][0])?.due).toBeUndefined();
+    expect((await f.project('sx')).payload.state.checkpoint.reason).toBe('turn_wall_clock');
+    f.advance(60_000);
+    const closed = (await f.project('sx')).payload.state;
+    expect(closed.closure).toMatchObject({ state: 'closure', reason: 'turn_wall_clock' });
+    expect(closed).not.toHaveProperty('checkpoint');
+  });
+});
+
+describe('V22 §3.2: post_compaction', () => {
+  const budget = { solverCheckpointOnCompactionWithoutWorkbook: true };
+  it('fires at the primary that confirms the compaction when nothing was written, and judges each compaction once', async () => {
+    const f = fixture(budget);
+    await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx', compaction);
+    await f.project('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([]); // An open compaction is no success yet.
+    await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([expect.objectContaining({ reason: 'post_compaction', primaryCalls: 2, compactions: 1, primaryCallsSinceCompaction: 1 })]);
+  });
+
+  it('a fresh workbook entry holds it back; only an experiment of the same execution after that entry brings it back', async () => {
+    const f = fixture(budget);
+    await f.dispatch('sx'); await f.dispatch('sr', 'recon');
+    await f.job('sx', 'one');
+    await f.note('sx', 'synthetic observation');
+    await f.job('sr', 'other'); // Another role's experiment never counts for the solver.
+    await f.call('sx', compaction); await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    await f.job('sx', 'two'); // The compaction was already judged; the experiment alone raises nothing.
+    await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    await f.call('sx', compaction); await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([expect.objectContaining({ reason: 'post_compaction', compactions: 2, experimentsSinceWorkbook: 1 })]);
+  });
+
+  it('a refused workbook write and another role writing are no workbook write of this execution', async () => {
+    const f = fixture(budget);
+    await f.dispatch('sx'); await f.dispatch('sr', 'recon');
+    await expect(f.exec('sx', 'recon.note', { slot: 'facts' })).rejects.toThrow();
+    await f.note('sr', 'recon observation');
+    await f.call('sx', compaction); await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toHaveLength(1);
+  });
+
+  it('never fires without the workbook, nor for a failed, unconfirmed or idle-settled compaction', async () => {
+    const off = fixture(budget, { context: { workbook: false } });
+    await off.dispatch('sx'); await off.call('sx', compaction); await off.call('sx');
+    expect(off.audit('solver.checkpoint')).toEqual([]);
+    const f = fixture(budget);
+    await f.dispatch('sx');
+    await f.call('sx', compaction); await f.event('sx', { kind: 'compaction', status: 'failed', errorName: 'APIError', statusCode: 500 }); await f.call('sx');
+    await f.call('sx', compaction); await f.event('sx', { kind: 'status', status: 'idle' }); await f.call('sx');
+    await f.call('sx', compaction); await f.project('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+  });
+});
+
+describe('V22 §3.2: presented, grace and the closure upgrade', () => {
+  it('checkpoint-only configuration: presented costs nothing, grace 1 allows exactly one more call, the next enters closure', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1, solverClosureGraceCalls: 2 });
+    const ref = await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    const due = await f.project('sx');
+    expect(due.payload.state.checkpoint).toMatchObject({ grace_calls_remaining: 1 });
+    expect(due.payload.state.closure).toEqual({ state: 'exploration', reason: null, stop: null, run_stop: null });
+    await f.call('sx', { contextDeliveries: [due.delivery] });
+    expect(f.audit('context.presented').at(-1)).toMatchObject({ checkpoint: { due: true, reason: 'turn_model_calls', executionRef: ref } });
+    const presented = await f.project('sx', due.version);
+    expect(presented.payload).toMatchObject({ mode: 'delta', state: { checkpoint: { primary_calls: 3, grace_calls_remaining: 1 } } });
+    await f.call('sx', { contextDeliveries: [presented.delivery] });
+    const used = await f.project('sx', presented.version);
+    expect(used.payload.state.checkpoint.grace_calls_remaining).toBe(0);
+    expect(f.audit('solver.closure')).toEqual([]);
+    expect(await f.before('sx', 'job.run')).toMatchObject({ allowed: true });
+    await f.call('sx', { contextDeliveries: [used.delivery] }); // The upgrading call itself stays admitted.
+    expect(f.audit('solver.checkpoint.presented')).toHaveLength(1);
+    expect(f.audit('solver.closure')).toEqual([{ challengeId: 'X', execution: ref, trigger: 'checkpoint_grace_exhausted', checkpointReason: 'turn_model_calls', primaryCalls: 5, graceCalls: 1 }]);
+    await expect(f.before('sx', 'job.run')).rejects.toThrow('solver closure');
+    // The checkpoint left the state, which a delta cannot say: the projection is full although a base is visible.
+    const closed = await f.project('sx', used.version);
+    expect(closed.payload.mode).toBe('full');
+    expect(closed.payload.state).not.toHaveProperty('checkpoint');
+    expect(closed.payload.state.closure).toMatchObject({ state: 'closure', reason: 'checkpoint_grace_exhausted' });
+    // Counted once as an exploration closure, and its own grace starts after the upgrading call.
+    expect((f.service as any).closuresSinceReview('X')).toBe(1);
+    expect((progressDigest(f.service.audit as never, { runId: 'A' }) as any).stagnation.find((s: any) => s.challenge === 'X').closuresSinceReview).toBe(1);
+    await f.call('sx'); await f.call('sx');
+    await expect(f.call('sx')).rejects.toThrow('grace budget exhausted');
+    expect(f.audit('solver.closure.cap')).toEqual([expect.objectContaining({ closureReason: 'checkpoint_grace_exhausted', closureCalls: 2 })]);
+  });
+
+  it('no grace is used while the checkpoint was not prepared, or prepared but not delivered', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1 });
+    await f.dispatch('sx');
+    for (let i = 0; i < 5; i++) await f.call('sx');
+    await f.project('sx');
+    for (let i = 0; i < 5; i++) await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toHaveLength(1);
+    expect(f.audit('solver.checkpoint.presented')).toEqual([]);
+    expect(f.audit('solver.closure')).toEqual([]);
+    expect((await f.project('sx')).payload.state.checkpoint.grace_calls_remaining).toBe(1);
+  });
+
+  it('a compaction that takes the delivery presents nothing; the full projection after it does', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1 });
+    await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    const taken = await f.project('sx');
+    await f.project('sx', undefined, 'compacting');
+    await f.call('sx', { ...compaction, contextDeliveries: [taken.delivery] });
+    expect(f.audit('solver.checkpoint.presented')).toEqual([]);
+    const anchored = await f.project('sx');
+    expect(anchored.payload).toMatchObject({ mode: 'full', state: { checkpoint: { reason: 'turn_model_calls', grace_calls_remaining: 1 } } });
+    const { admitNo } = await f.call('sx', { contextDeliveries: [anchored.delivery] });
+    expect(f.audit('solver.checkpoint.presented')).toEqual([expect.objectContaining({ admitNo })]);
+    await f.call('sx', compaction); // A compaction uses no grace either.
+    await f.call('sx');
+    expect(f.audit('solver.closure')).toEqual([]);
+    await f.call('sx');
+    expect(f.audit('solver.closure')).toHaveLength(1);
+  });
+
+  it('a delta without the checkpoint field is no presentation', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1 });
+    await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    const first = await f.project('sx');
+    await f.note('sx', 'synthetic observation');
+    const second = await f.project('sx', first.version);
+    expect(second.payload.mode).toBe('delta');
+    expect(second.payload.state?.checkpoint).toBeUndefined();
+    await f.call('sx', { contextDeliveries: [second.delivery] });
+    expect(f.audit('solver.checkpoint.presented')).toEqual([]);
+  });
+
+  it('a refused request keeps the checkpoint unpresented until an admitted one carries it', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1 });
+    await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    const { delivery } = await f.project('sx');
+    await expect(f.call('sx', { ...compaction, contextDeliveries: [delivery, { ...delivery, version: 'unknown' }] })).rejects.toThrow();
+    await expect(f.call('sx', { agent: 'verifier', contextDeliveries: [delivery] })).rejects.toThrow();
+    expect(f.audit('solver.checkpoint.presented')).toEqual([]);
+    await f.call('sx', { contextDeliveries: [delivery] });
+    expect(f.audit('solver.checkpoint.presented')).toHaveLength(1);
+  });
+
+  it('a resumed session starts over: no stale checkpoint, and a replayed delivery of the old execution never matches', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1 });
+    const first = await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    const old = await f.project('sx');
+    f.end(first);
+    const second = await f.dispatch('sx', 'domain-solver', 'sx');
+    expect(second).not.toBe(first);
+    const fresh = await f.project('sx', old.version);
+    expect(fresh.payload.mode).toBe('full');
+    expect(fresh.payload.state).not.toHaveProperty('checkpoint');
+    await f.call('sx'); await f.call('sx');
+    expect(f.audit('solver.checkpoint').map(d => [d.execution, d.primaryCalls])).toEqual([[first, 2], [second, 2]]);
+    await f.call('sx', { contextDeliveries: [old.delivery] });
+    expect(f.audit('solver.checkpoint.presented')).toEqual([]);
+    expect(f.decisionFacts(first).checkpointReason).toBe('turn_model_calls');
+  });
+
+  it('existing triggers keep their own reason: a closure that already holds, and a time reserve that holds when the grace runs out', async () => {
+    const early = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1, solverClosureAfterModelCalls: 2 });
+    await early.dispatch('sx');
+    await early.call('sx'); await early.call('sx');
+    expect(early.audit('solver.closure').map(d => d.trigger)).toEqual(['turn_model_calls']);
+    expect(early.audit('solver.checkpoint')).toEqual([]);
+    const pressure = fixture({ solverCheckpointAfterModelCalls: 2, contextClosureMinOutputTokens: 4096 });
+    await pressure.dispatch('sx');
+    await pressure.call('sx'); await pressure.call('sx', { requestMaxTokensObserved: true, engineMaxTokens: 1024 });
+    expect(pressure.audit('solver.closure').map(d => d.trigger)).toEqual(['context_pressure']);
+    expect(pressure.audit('solver.checkpoint')).toEqual([]);
+
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1, solverClosureReserveMs: 60_000 }, { leftMs: 10 * 60_000 });
+    await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    const { delivery } = await f.project('sx');
+    await f.call('sx', { contextDeliveries: [delivery] }); await f.call('sx');
+    f.advance(9 * 60_000 + 1_000);
+    await f.call('sx');
+    expect(f.audit('solver.closure').map(d => d.trigger)).toEqual(['time_reserve']);
+    expect((f.service as any).closuresSinceReview('X')).toBe(0);
+  });
+
+  it('hard limits still refuse the call before any checkpoint bookkeeping', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1, maxModelCalls: 3 });
+    await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    const { delivery } = await f.project('sx');
+    await f.call('sx', { contextDeliveries: [delivery] });
+    await expect(f.call('sx')).rejects.toThrow('budget');
+    expect(f.audit('solver.closure')).toEqual([]);
+  });
+
+  it('other roles never get a checkpoint', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1 });
+    const ref = await f.dispatch('sr', 'recon');
+    for (let i = 0; i < 5; i++) await f.call('sr');
+    expect((await f.project('sr')).payload.state).not.toHaveProperty('checkpoint');
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    expect(f.decisionFacts(ref)).not.toHaveProperty('checkpointReason');
+  });
+});
+
+describe('V22 §3.3: heavy reasoning steps', () => {
+  it('duration and tokens that arrive one after the other give one event', async () => {
+    const f = fixture({ heavyReasoningStepMs: 10_000, heavyReasoningStepTokens: 1000 });
+    const ref = await f.dispatch('sx');
+    const { admitNo } = await f.call('sx');
+    await f.event('sx', { kind: 'message', messageID: 'a1', created: Date.now() });
+    await f.event('sx', { kind: 'stream_phase', phase: 'reasoning', messageID: 'a1', admitNo, attempt: 0 });
+    f.advance(20_000);
+    // step.started -> tool.before -> step.ended: the tool settles the call, its usage arrives later.
+    await f.before('sx', 'job.run');
+    expect(f.audit('model.heavy_reasoning')).toEqual([{ challengeId: 'X', execution: ref, role: 'domain-solver', admitNo, trigger: 'duration', durationMs: expect.any(Number),
+      reasoningDurationMs: expect.any(Number), thresholdMs: 10_000, thresholdTokens: 1000 }]);
+    await f.event('sx', { kind: 'message', messageID: 'a1', completed: Date.now(), finish: 'tool-calls', tokens: usage(5000), text: MARKER });
+    await f.project('sx');
+    expect(f.audit('model.heavy_reasoning')).toHaveLength(1);
+    expect((f.service as any).reasoningSteps.get(ref).get(admitNo)).toMatchObject({ settled: true, heavy: true, reasoningTokens: 5000, eventRecorded: true });
+    expect(JSON.stringify(f.service.audit)).not.toContain(MARKER);
+  });
+
+  it('usage that arrives with the settlement gives the combined trigger, and the audit waits for the state queue', async () => {
+    const f = fixture({ heavyReasoningStepMs: 10_000, heavyReasoningStepTokens: 1000 });
+    await f.dispatch('sx');
+    const admitNo = await f.step('sx', { reasonMs: 15_000, tokens: usage(1000, 7) });
+    // The tracker hook only queued copies; nothing was judged or written outside the queue.
+    expect(f.audit('model.heavy_reasoning')).toEqual([]);
+    const queued = (f.service as any).recordUpdates;
+    expect(queued.length).toBeGreaterThan(0);
+    queued.at(-1).durationMs = -1; // A copy: the tracker's own record is unaffected.
+    expect(f.service.modelCallSnapshot().at(-1)!.durationMs).toBeGreaterThanOrEqual(15_000);
+    queued.at(-1).durationMs = 15_000;
+    await f.project('sx');
+    expect(queued).toEqual([]);
+    expect(f.audit('model.heavy_reasoning')).toEqual([expect.objectContaining({ admitNo, trigger: 'both', reasoningTokens: 1000, outputTokens: 7 })]);
+  });
+
+  it('missing evidence stays unknown: unavailable usage, zero tokens and a call without reasoning', async () => {
+    const f = fixture({ heavyReasoningStepTokens: 1000 });
+    const ref = await f.dispatch('sx');
+    const unknown = await f.step('sx'), zero = await f.step('sx', { tokens: usage(0) });
+    await f.project('sx');
+    const steps = (f.service as any).reasoningSteps.get(ref);
+    expect(steps.get(unknown).heavy).toBeUndefined();
+    expect(steps.get(zero)).toMatchObject({ heavy: false, reasoningTokens: 0 });
+    const timed = fixture({ heavyReasoningStepMs: 10_000 });
+    const timedRef = await timed.dispatch('sx');
+    const none = await timed.step('sx'), unseen = await timed.step('sx', { tokens: usage(4000) });
+    await timed.project('sx');
+    const timedSteps = (timed.service as any).reasoningSteps.get(timedRef);
+    expect(timedSteps.get(none)).toMatchObject({ heavy: false, reasoningDurationMs: 0 });
+    // Reported reasoning that the host never saw streaming has an unknown duration, never 0.
+    expect(timedSteps.get(unseen).heavy).toBeUndefined();
+    expect(timedSteps.get(unseen)).not.toHaveProperty('reasoningDurationMs');
+    expect(timed.audit('model.heavy_reasoning')).toEqual([]);
+  });
+
+  it('the streak needs provably consecutive heavy steps; an unknown or light step breaks it', async () => {
+    const f = fixture({ heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 2 });
+    await f.dispatch('sx');
+    for (const reasoning of [2000, undefined, 2000, 10, 2000]) await f.step('sx', reasoning === undefined ? {} : { tokens: usage(reasoning) });
+    await f.project('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    await f.step('sx', { tokens: usage(2000) });
+    await f.project('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([expect.objectContaining({ reason: 'heavy_reasoning_streak', heavyReasoningSteps: 4, primaryCalls: 6 })]);
+  });
+
+  it('usage that arrives after the tools is judged at the next admission, and never moves to the call admitted meanwhile', async () => {
+    const f = fixture({ heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 2 });
+    const ref = await f.dispatch('sx');
+    const late = async (messageID: string, reasoning: number) => f.event('sx', { kind: 'message', messageID, completed: Date.now(), finish: 'stop', tokens: usage(reasoning) });
+    const open = async (messageID: string) => { await f.call('sx'); await f.event('sx', { kind: 'message', messageID, created: Date.now() }); await f.before('sx', 'job.run'); };
+    await open('a1'); await open('a2');
+    await late('a1', 2000); // The usage of the first call arrives after the second settled.
+    await f.before('sx', 'job.run');
+    const steps = (f.service as any).reasoningSteps.get(ref);
+    expect([steps.get(1).heavy, steps.get(2).heavy]).toEqual([true, undefined]);
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    await late('a2', 2000);
+    await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([expect.objectContaining({ reason: 'heavy_reasoning_streak', primaryCalls: 3 })]);
+  });
+
+  it('heavy_reasoning_total_ms sums whole calls of heavy steps only', async () => {
+    const f = fixture({ heavyReasoningStepMs: 10_000, solverCheckpointHeavyReasoningTotalMs: 30_000 });
+    await f.dispatch('sx');
+    await f.step('sx', { reasonMs: 16_000 }); await f.step('sx', { reasonMs: 9_000 });
+    await f.project('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    await f.step('sx', { reasonMs: 16_000 });
+    const { payload } = await f.project('sx');
+    expect(payload.state.checkpoint).toMatchObject({ reason: 'heavy_reasoning_total_ms', heavy_reasoning_steps: 2 });
+    expect(payload.state.checkpoint.heavy_reasoning_total_ms).toBeGreaterThanOrEqual(32_000);
+    expect(payload.state.checkpoint.heavy_reasoning_total_ms).toBeLessThan(41_000);
+  });
+
+  it('late usage of an ended execution completes its facts but raises nothing and leaves the hand-back facts alone', async () => {
+    const f = fixture({ heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 1 });
+    const ref = await f.dispatch('sx');
+    await f.call('sx'); await f.event('sx', { kind: 'message', messageID: 'a1', created: Date.now() }); await f.before('sx', 'job.run');
+    f.end(ref);
+    const facts = f.decisionFacts(ref);
+    f.service.observeModelMessages('sx', [{ info: { id: 'a1', sessionID: 'sx', role: 'assistant', time: { created: Date.now(), completed: Date.now() }, finish: 'stop', tokens: usage(9000) } }]);
+    const resumed = await f.dispatch('sx', 'domain-solver', 'sx');
+    await f.call('sx'); await f.project('sx');
+    expect((f.service as any).reasoningSteps.get(ref).get(1)).toMatchObject({ heavy: true, eventRecorded: false });
+    expect(f.audit('model.heavy_reasoning')).toEqual([]);
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    for (const e of [ref, resumed]) { expect(f.decisionFacts(e)).not.toHaveProperty('heavyReasoningSteps'); expect(f.decisionFacts(e)).not.toHaveProperty('checkpointReason'); }
+    expect(facts).not.toHaveProperty('heavyReasoningSteps');
+  });
+});
+
+describe('V22 §3.2 / §3.5: hand-over facts and the progress projection', () => {
+  it('decision facts carry the reason and the step count, and every display path renders the same closed text', async () => {
+    const f = fixture({ heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 1 });
+    const ref = await f.dispatch('sx');
+    await f.step('sx', { tokens: usage(2000) });
+    await f.call('sx');
+    const facts = f.decisionFacts(ref);
+    expect(facts).toMatchObject({ checkpointReason: 'heavy_reasoning_streak', heavyReasoningSteps: 1 });
+    const completion = { ref, role: 'domain-solver', completeness: 'complete', reason: 'ok', finish: 'stop', textChars: 1, source: 'associated' };
+    // completionText serves both the background result and the synthetic notice; syncText the synchronous one.
+    for (const text of [completionText({ ...completion, decisionFacts: facts }), syncText({ decisionFacts: facts })])
+      expect(text).toContain(', checkpoint=heavy_reasoning_streak, heavy_reasoning_steps=1');
+    for (const bad of [{ checkpointReason: MARKER }, { heavyReasoningSteps: 1.5 }, { heavyReasoningSteps: 0 }, { heavyReasoningSteps: MARKER as never }]) {
+      const text = syncText({ decisionFacts: { remainingMs: 1, turnMs: 1, dispatches: {}, packaged: false, ...bad } });
+      expect(text, JSON.stringify(bad)).not.toMatch(/checkpoint=|heavy_reasoning_steps=/);
+      expect(text).not.toContain(MARKER);
+    }
+  });
+
+  it('the plugin shows the checkpoint facts on the background, synchronous and synthetic notice paths', async () => {
+    const decisionFacts = { remainingMs: 60_000, turnMs: 60_000, dispatches: {}, packaged: false, checkpointReason: 'post_compaction', heavyReasoningSteps: 2 };
+    const fact = { ref: 'ref', role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated', decisionFacts };
+    const control = mockControl(call => call.operation === 'chat.message' ? { completionDisplays: [fact] } : call.operation === 'tool.after' ? { syncDisplay: { callID: 'call', ...fact } }
+      : call.operation === 'model.call' ? { maxOutputTokens: 1000, admitNo: 1 } : {});
+    const h = createPluginHarness();
+    try {
+      const background = await h.prompt({ sessionID: 'root', messageID: 'notice', text: '' });
+      const sync = (await h.toolAfter({ tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {} })).output;
+      const request = await h.synthetic({ sessionID: 'root', messageID: 'synthetic', text: backgroundResult({ sessionID: 'child', description: '[ctf:ref]' }) });
+      for (const text of [background, sync, JSON.stringify(request.messages)]) expect(text).toContain(', checkpoint=post_compaction, heavy_reasoning_steps=2');
+    } finally { control.restore(); h.dispose(); }
+  });
+
+  const event = (op: string, detail: Record<string, unknown>) =>
+    projectAudit([{ seq: 1, at: 1, t: 1, sessionID: 's', op, allow: true, detail } as never], 'A')[0]! as any;
+
+  it('projects the new events through strict whitelists', () => {
+    const due = { challengeId: 'X', execution: 'ex-1', reason: 'post_compaction', primaryCalls: 3, primaryCallsSinceCompaction: 1, compactions: 1, turnElapsedMs: 5, experimentsSinceWorkbook: 0,
+      heavyReasoningSteps: 0, heavyReasoningTotalMs: 0 };
+    expect(event('solver.checkpoint', { ...due, text: MARKER })).toMatchObject({ kind: 'budget', challenge: 'X', facts: due, summary: 'solver checkpoint due: post_compaction' });
+    expect(event('solver.checkpoint', { ...due, text: MARKER }).facts).toEqual(due);
+    const presented = { challengeId: 'X', execution: 'ex-1', reason: 'turn_model_calls', admitNo: 9 };
+    expect(event('solver.checkpoint.presented', presented)).toMatchObject({ kind: 'budget', facts: presented, summary: 'solver checkpoint attached to model call #9' });
+    const heavy = { challengeId: 'X', execution: 'ex-1', role: 'domain-solver', admitNo: 4, trigger: 'both', durationMs: 9, reasoningDurationMs: 8, reasoningTokens: 7, outputTokens: 6, thresholdMs: 5, thresholdTokens: 4 };
+    expect(event('model.heavy_reasoning', heavy)).toMatchObject({ kind: 'model', facts: heavy, summary: 'model call #4 heavy reasoning (both)' });
+    const closure = { challengeId: 'X', execution: 'ex-1', trigger: 'checkpoint_grace_exhausted', checkpointReason: 'turn_model_calls', primaryCalls: 9, graceCalls: 6 };
+    expect(event('solver.closure', closure)).toMatchObject({ kind: 'budget', facts: closure, summary: 'solver closure: checkpoint_grace_exhausted' });
+    expect(event('solver.closure.cap', { closureReason: 'checkpoint_grace_exhausted', closureCalls: 4 }).facts).toEqual({ closureReason: 'checkpoint_grace_exhausted', closureCalls: 4 });
+    expect(event('model.settled', { admitNo: 1, outcome: 'stream_stalled', timeoutSource: 'reasoning_timeout' }).facts.timeoutSource).toBe('reasoning_timeout');
+  });
+
+  it('drops or closes every illegal value and never echoes it', () => {
+    const bad = { challengeId: `${MARKER} /x`, execution: { a: MARKER }, reason: MARKER, trigger: MARKER, role: MARKER, admitNo: 0, primaryCalls: -1, compactions: '3', turnElapsedMs: Number.NaN,
+      durationMs: 1.5, reasoningTokens: MARKER, checkpointReason: MARKER, graceCalls: MARKER, closureReason: MARKER, timeoutSource: MARKER };
+    for (const op of ['solver.checkpoint', 'solver.checkpoint.presented', 'model.heavy_reasoning']) {
+      const e = event(op, bad);
+      expect(JSON.stringify(e), op).not.toContain(MARKER);
+      expect(e, op).not.toHaveProperty('challenge');
+      expect(e, op).not.toHaveProperty('facts');
+    }
+    expect(event('solver.closure', { trigger: MARKER, checkpointReason: MARKER, graceCalls: MARKER }).facts).toEqual({ trigger: 'other' });
+    expect(event('solver.closure', { execution: 'ex-1' }).facts).toEqual({ execution: 'ex-1' });
+    expect(event('solver.closure.cap', bad).facts ?? {}).not.toHaveProperty('closureReason');
+    expect(event('model.settled', bad).facts).not.toHaveProperty('timeoutSource');
+  });
+});

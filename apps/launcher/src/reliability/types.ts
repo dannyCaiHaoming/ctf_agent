@@ -5,7 +5,7 @@ import type { ProviderErrorClass } from './errors.js';
 
 export type ModelCallOutcome = 'completed' | 'request_timeout' | 'stream_stalled' | 'provider_error' | 'cancelled' | 'deadline_exceeded' |
   'budget_exceeded' | 'local_error' | 'incomplete';
-export type TimeoutSource = 'none' | 'overall_deadline' | 'request_timeout' | 'stream_idle_timeout' | 'provider_retry_limit';
+export type TimeoutSource = 'none' | 'overall_deadline' | 'request_timeout' | 'stream_idle_timeout' | 'reasoning_timeout' | 'provider_retry_limit';
 /**
  * Prompt-side usage of one call. `reported` needs the observable-usage criterion plus legal `input` and `cache.read`, so
  * `promptTokens = input + cacheRead` is always a safe integer; `cacheWrite` is independent and may stay null.
@@ -53,4 +53,12 @@ export interface ModelCallRecord {
   requestKind?: ModelRequestKind;
   /** V19 Batch 4a: host Execution.ref bound at model.call admission for child executions; omitted for root or unbound calls. */
   executionRef?: string;
+  /**
+   * V22 §3.3: first reasoning and first text/tool output of the current attempt, from events the plugin tied to this admission and attempt.
+   * Omitted while unobserved; a missing value never means "no reasoning happened" before the call settled.
+   */
+  reasoningFirstAt?: number;
+  nonReasoningFirstAt?: number;
+  /** V22 §3.3: set when the call settles after observed reasoning: first reasoning until the first output, or until the end without any. */
+  reasoningDurationMs?: number;
 }
