@@ -11,8 +11,8 @@
 | 產品運行資產 | `product/` | `AGENTS.md`、`opencode.json`、角色定義、Skills／References | 每次 run 開始時由 launcher **複製成隔離副本**，交給 OpenCode 與模型 |
 | 宿主應用程式 | `apps/launcher/` | run 準備、`ControlService`、受管工具、工作簿、進度帳本、依賴預取 | 啟動 run、整個解題期間、收尾 |
 | OpenCode 插件 | `apps/opencode-plugin/` | 註冊 `ctf_*` 工具、掛 hooks、把請求轉給宿主 | OpenCode 啟動並載入插件後，整個 run 期間 |
-| 共用模組 | `packages/` | contracts、state、artifacts、policy、runtime、opencode-bridge、supervisor 等 | launcher、插件、測試共用 |
-| 輔助 CLI | `apps/cli/` | `resume` 指令與 release profile／本地環境載入 | 手動續跑或配置解析；不是主要解題入口 |
+| 共用模組 | `packages/` | opencode-bridge（OpenCode 設定、伺服器與 client）、policy（子行程環境變數過濾） | launcher、測試共用 |
+| 設定載入 | `apps/cli/` | release profile／本地環境載入 | launcher 啟動時解析設定；沒有獨立指令 |
 
 關鍵分界：**模型呼叫、主／子會話、工具循環、原生 subagent／skill 都由 OpenCode 執行**。`apps/launcher` 只做宿主控制：身份、路徑、hash、預算、scope、工具准入、產物固定、獨立驗證、可信提交與證據保存。`ControlService` 不自己跑模型，也不接受模型自述當作成功。
 
@@ -36,7 +36,7 @@ apps/
     control-service.ts     宿主控制平面的門面：公開方法、唯一的 serial() 佇列、handle() 分派、准入順序與組裝
     control/               control-service 的下層；不得反向匯入，分層由 repo-boundaries 檢查（見第 5 節「狀態歸屬」）
       dispatch-state.ts    狀態機：會話綁定、宣告、派單與 execution
-      solver-lifecycle.ts  狀態機：closure、檢查點、停滯、recon 額度與回合計數
+      solver-lifecycle.ts  狀態機：closure、檢查點、停滯與回合計數
       resource-ledger.ts   狀態機：工具資源、job 與 HTTP 額度、產物來源
       evidence-facts.ts / control-facts.ts   唯讀判斷：證據出處與可見性／停止、提醒與題目階段
       process-recorder.ts  過程記錄、工作簿寫入登記、學習輸入
@@ -71,7 +71,6 @@ apps/
     src/types.ts           插件選項與引擎事件／工具的結構型別
     src/entry.ts           插件預設 export（指向 index.ts）
   cli/
-    src/main.ts            `resume` CLI
     src/composition/       release profile 與 local env
 product/
   AGENTS.md                產品執行期共用規則
@@ -82,7 +81,7 @@ product/
 
 ## 3. 一次 run 的啟動順序
 
-入口是 `apps/launcher/src/launch.ts` 的 `launch()`（開發時通常以 `npx tsx apps/launcher/src/launch.ts ...` 啟動）。`apps/cli/src/main.ts` 目前只提供 `resume`，不是主要 run 入口。
+入口是 `apps/launcher/src/launch.ts` 的 `launch()`（開發時通常以 `npx tsx apps/launcher/src/launch.ts ...` 啟動）。run 中止後沒有續跑指令。
 
 ```mermaid
 sequenceDiagram

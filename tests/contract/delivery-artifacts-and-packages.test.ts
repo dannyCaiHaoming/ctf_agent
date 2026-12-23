@@ -1,4 +1,4 @@
-// Delivery contracts (V17-P7): the immutable artifact store, D artifact handoff (trusted snapshots, races, registry-backed
+// Delivery contracts (V17-P7): D artifact handoff (trusted snapshots, races, registry-backed
 // G reads), the D candidate package, and the V4 Domain Solver package.publish chain (strict ASCII whitespace, boundary
 // warnings, proposed-candidate reminder wording) plus the stage-1 wrong_answer boundary facts. Real files, jobs and
 // publications; SDK identity is a deterministic stub and the local HTTP servers are test doubles. Every case owns its
@@ -9,7 +9,6 @@ import {mkdir,readFile,readdir,writeFile,symlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
-import {ArtifactStore} from '../../packages/artifacts/src/index.js';
 
 import {ArtifactPublisher,snapshotFile} from '../../apps/launcher/src/artifact-tools.js';
 import {CandidatePackages,isAsciiWhitespace,asciiTrimRange,trimAsciiWhitespace,candidateBoundaryFacts,candidateBoundaryWarnings} from '../../apps/launcher/src/candidate-package-tools.js';
@@ -23,30 +22,6 @@ import { internalsOf } from './helpers/control-service-internals.js';
 import { buildControlService } from './helpers/control-service-harness.js';
 
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
-
-// ---------------------------------------------------------------- immutable artifact store (artifacts)
-
-describe('artifacts', () => {
-  it('publishes content-addressed bytes and keeps immutable ranges stable', async () => {
-    const store = new ArtifactStore(temp.tempDir('artifacts-'));
-    const first = await store.publish(Buffer.from('hello'));
-    const range = await store.publishRange('run', 'challenge', Buffer.from('hello'), 10, 15);
-    const second = await store.publish(Buffer.from('more'));
-    expect(range.hash).toBe(first.hash);
-    expect(range.startCursor).toBe(10);
-    expect(range.endCursor).toBe(15);
-    await expect(store.verify(second)).resolves.toBe(true);
-    await expect(store.verify({ ...second, size: 99 })).rejects.toThrow(/size/);
-  });
-
-  it('fails closed on corrupted artifacts', async () => {
-    const store = new ArtifactStore(temp.tempDir('artifacts-'));
-    const ref = await store.publish(Buffer.from('secure evidence'));
-    const { writeFile } = await import('node:fs/promises');
-    await writeFile(ref.path, Buffer.from('tampered-tamper'));
-    await expect(store.verify(ref)).rejects.toThrow(/hash/);
-  });
-});
 
 // ---------------------------------------------------------------- D artifact handoff (d-artifact-handoff)
 

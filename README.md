@@ -244,14 +244,14 @@ npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>] (--tool-i
 |---|---|
 | `apps/launcher/` | 產品入口：run 準備、ControlService、控制 RPC、受管工具、工作簿、進度帳本、依賴預取 |
 | `apps/opencode-plugin/` | OpenCode 插件：註冊受管 `ctf_*` 工具，經控制 RPC 交宿主核對身份、准入並執行 |
-| `apps/cli/` | 輔助 CLI（目前為 `resume`） |
-| `packages/` | artifacts · contracts · local-oracle · opencode-bridge · platform · policy · runtime · state · supervisor |
+| `apps/cli/` | release profile 與本地環境載入（供 launcher 使用） |
+| `packages/` | `opencode-bridge`（OpenCode 設定、伺服器與 client）· `policy`（子行程環境變數過濾） |
 | `product/` | 產品運行資產：`AGENTS.md`、`opencode/`（`opencode.json` 與角色檔）、`skills/`（8 個 Skill） |
 | `docs/development/` | 開發層規範：[TypeScript 優化與開發準則](docs/development/typescript-guidelines.md)、[產品運行與控制流導覽](docs/development/run-lifecycle.md) |
 | `.claude/skills/` | 第三方開發 Skill：`typescript-clean-code`（bmad-labs/skills，MIT）與 `typescript-skill`（jamesmbeams/typescript-skill，MIT）；來源與固定 commit 見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)（只供開發使用，不進 `product/`） |
 | `config/` | release profile、OpenCode provider 配置與題目配置範例 |
 | `docker/tool-image/` | 解題工具映像（Ubuntu 24.04 ARM64）與工具清單 |
-| `tests/` | `bootstrap`、`contract`（確定性）、`integration`、`manual` |
-| `fixtures/` | 確定性 fixture 與本地合成靶場（只證明接線，不證明解題能力） |
+| `tests/` | `bootstrap`、`contract`（確定性，CI 執行）、`eval`（評估腳本的測試）、`manual` |
+| `fixtures/` | 本地合成靶場（只證明接線，不證明解題能力） |
 | `docs/gates/` | 最小原始證據（含[代理文字消融記錄](docs/gates/agent-text-ablation-20261206/README.md)） |
 | `docs/local-challenges.md` | 本地題目清單（`tests/manual/alibaba-eligibility.py` 會讀取） |
