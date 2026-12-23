@@ -88,6 +88,8 @@ export async function runSolverTool(control: ControlHost, solverCall: SolverTool
             ...(error instanceof HttpRefused && error.diagnostics ? { transport: error.diagnostics } : {}) };
         }
       }));
+      // 每個 item 與整批 operation.timer 共用同一截止時刻、由兩個計時器各自觸發；item 先到時整批尚未中止，不能結算為 completed。
+      if (!operation.controller.signal.aborted && Date.now() >= operation.deadline && results.some(r => !r.ok && r.error === 'timeout')) operation.controller.abort('deadline');
       operation.outcome = { status: 'batch', results: results.map(r => r.ok ? r.status : r.error) };
       result = { durationMs: Date.now() - startedAt, results };
     } else if (name === 'job.run') {

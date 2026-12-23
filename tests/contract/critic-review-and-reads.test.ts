@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { ArtifactPublisher, type ArtifactSource } from '../../apps/launcher/src/artifact-tools.js';
+import { HttpRefused } from '../../apps/launcher/src/http-tools.js';
 import {
   buildCriticHistory, ControlDenied, ControlService, CRITIC_ARTIFACT_PAGE_BYTES, CRITIC_HISTORY_MAX_BYTES, CRITIC_SETTLED_READ_GENERIC_HINT, fitCriticHistory,
   sanitizeCriticArtifactText, SOLVER_TOOLS, type CriticHistoryProjectionEntry, type RunBudget
@@ -753,6 +754,33 @@ describe('V14-2C Recovery Critic reads of settled output: on', { timeout: 20_000
     expect(partial.results.map((r: any) => r.ok)).toEqual([true, false]);
     expect(f.c.resourceSnapshot().filter(r => r.tool === 'http.batch').map(r => r.result)).toEqual(['completed', 'timeout']);
     expect(await messageOf(f.read({ ref: partial.results[0].resource, challenge: 'X' }))).toBe(GENERIC);
+  });
+
+  // item 與整批共用同一截止時刻：item 計時器先觸發時，整批計時器可能還沒機會中止。
+  it.each([
+    { late: true, batchResult: 'timeout' },
+    { late: false, batchResult: 'completed' },
+  ])('a batch with a timed-out item settles as $batchResult (deadline passed: $late)', async ({ late, batchResult }) => {
+    const f = await critic({ allowHttpBatch: true });
+    const url = (f.c as any).options.challenges[0].target.url as string;
+    const real = (f.c as any).httpAdapter.bind(f.c);
+    let answered: Promise<unknown> | undefined;
+    (f.c as any).httpAdapter = (...args: unknown[]) => {
+      const made = real(...args);
+      return { ...made, adapter: { request: async (input: { url: string }, operation: { deadline: number }) => {
+        if (!input.url.endsWith('/hold')) return (answered = made.adapter.request(input, operation));
+        await answered;
+        // 同步忙等：回到事件迴圈之前整批計時器無法觸發。
+        while (late && Date.now() < operation.deadline) { /* spin */ }
+        throw new HttpRefused('timeout');
+      } } };
+    };
+    const reply = await f.exec('s', 'http.batch', { requests: ['one', 'hold'].map(path => ({ url: `${url}/${path}` })), timeout_ms: 1500 });
+    expect(reply.results[1]).toEqual({ ok: false, error: 'timeout' });
+    expect(f.c.resourceSnapshot().filter(r => r.tool === 'http.batch').map(r => r.result)).toEqual([batchResult]);
+    const read = f.read({ ref: reply.results[0].resource, challenge: 'X' });
+    if (late) expect(await messageOf(read)).toBe(GENERIC);
+    else expect(await read).toMatchObject({ data: expect.stringContaining('body one') });
   });
 
   it('every failure gets one text, so a refusal never tells which refs exist', async () => {
