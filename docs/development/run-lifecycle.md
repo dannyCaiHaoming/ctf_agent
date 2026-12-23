@@ -33,9 +33,17 @@ apps/
       run-loop.ts          啟動訊息、主迴圈、停止路徑與 run.end 記錄
       finalize.ts          清理、匯出、學習與 evidence 寫入
     run-prep.ts            run 前題目與材料固定、可達性檢查
-    control-service.ts     宿主控制平面（身份、預算、工具准入、審計）
-    control/               control-service 的下層：角色與拒絕契約、共用型別、純計算、投影、稽核唯讀查詢、用量帳、知識候選、Skill 送達；不得反向匯入
-      host.ts              子模組向 control-service 取用成員的介面（只含型別）
+    control-service.ts     宿主控制平面的門面：公開方法、唯一的 serial() 佇列、handle() 分派、准入順序與組裝
+    control/               control-service 的下層；不得反向匯入，分層由 repo-boundaries 檢查（見第 5 節「狀態歸屬」）
+      dispatch-state.ts    狀態機：會話綁定、宣告、派單與 execution
+      solver-lifecycle.ts  狀態機：closure、檢查點、停滯、recon 額度與回合計數
+      resource-ledger.ts   狀態機：工具資源、job 與 HTTP 額度、產物來源
+      evidence-facts.ts / control-facts.ts   唯讀判斷：證據出處與可見性／停止、提醒與題目階段
+      process-recorder.ts  過程記錄、工作簿寫入登記、學習輸入
+      child-flows.ts       子會話的非同步流程：綁定、停止、隔離、喚醒、收取結果
+      session-roots.ts / http-access.ts / candidate-readiness.ts   會話目錄、HTTP adapter、候選版本就緒檢查
+      collaborators.ts / host-bridge.ts      協作者的建立／把各模組接到窄介面
+      host.ts              各消費檔的窄介面（只含型別）
       context/             各角色的 context 組裝與投影專屬狀態；入口是 projector.ts
       tools/               Solver 工具的執行段與 recovery-critic 唯讀檢視（序列區外的 I/O）；受管工具的 handler（經驗庫／recon、progress、指派、驗證與完成請求）
     dep-prefetch/          dep-prefetch.ts 的下層：網路、下載、壓縮檔、POM／Maven 與 runtime 預取
@@ -212,7 +220,25 @@ Run 目錄大致長這樣：
 
 ## 5. ControlService.handle：所有 hook 的單一入口
 
-`ControlService` 建在 launcher 進程內，是整個 run 的權威狀態機。`handle()` 的順序大致是：
+`ControlService` 建在 launcher 進程內，是整個 run 的權威控制面。
+
+### 狀態歸屬
+
+每個可變欄位只有一個擁有者，其他模組只拿唯讀檢視或具名方法：
+
+| 想查的狀態 | 擁有者 |
+| --- | --- |
+| 綁定、待綁定派單、execution、子會話停止與結果交付 | `DispatchState` |
+| closure、檢查點、停滯、context 壓力、回合計數 | `SolverLifecycle` |
+| 工具資源、job 次數、HTTP 額度、輸出與產物來源 | `ResourceLedger` |
+| 過程記錄失敗、handoff 匯出、學習輸入快取 | `ProcessRecorder` |
+| 佇列、`stopReason`、`admitted`、根會話 id | `ControlService` |
+
+三個狀態機全部同步，沒有自己的佇列；是否在 `serial()` 內由呼叫點決定。`settleResource()`、`stopAll()` 的標記與模型事件刻意在佇列外的單一同步區段執行，改排進佇列會改變 audit 次序。設計見 [V23](../superpowers/specs/2026-12-23-design-v23-control-service-state-ownership.md)。
+
+### 處理順序
+
+`handle()` 的順序大致是：
 
 1. 驗 `sessionID` 與 operation 白名單：`chat.message`、`model.call`、`model.event`、`tool.before`、`tool.execute`、`tool.after`、`task.event`、`process.event`、`context.prepare`。
 2. **觀察類事件先處理**：`model.event` 只做記錄並立刻返回（不綁定、不拒絕 unknown session）；`process.event` 同理在佇列外處理；`task.event` 走 `serial()`。
@@ -227,7 +253,7 @@ Run 目錄大致長這樣：
 ### 會話綁定：根會話與子會話
 
 - 根會話：launcher 呼叫 `bindRoot(rootId)`，直接建立 `role: coordinator, via: root` 的 binding。
-- 子會話：`bindFromSdk()` 先向 SDK 查 `session.get()` 取得 `parentID`、`agent`、`title`，再和宿主記錄的 dispatch 配對：
+- 子會話：`ChildFlows.bindFromSdk()` 先向 SDK 查 `session.get()` 取得 `parentID`、`agent`、`title`，再和宿主記錄的 dispatch 配對：
   - coordinator 的 `tool.before` 看到 `subagent`（或過渡 `task`）時，`nativeDispatch()` 先建立一筆 `Execution`（帶 host 產生的 execution ref），並在 `pending` 留下待綁定的角色與 callID；
   - 子會話第一次 hook 進來時，`bindFromSdk()` 要求 parent 已綁定、role 是有效且未停用的角色、hook agent 與 SDK agent 一致，且 `pending` 中的 callID／childID 對得上；
   - 若要回傳子會話 ID，還要求 SDK 的 parent／agent／title（含 `[ctf:<ref>]`）與該次工具呼叫吻合，避免只憑 parent+role 綁到錯誤的晚到會話。
@@ -250,8 +276,8 @@ Run 目錄大致長這樣：
 `tool.before` 先做 cheap precheck：角色能否用這個工具、參數形狀、目前 job／HTTP 限額等，但不消耗資源。`tool.execute` 才在 `serial()` 裡真正登記：
 
 - `executeManaged()` 路由 experience/recon、progress、task.stop、challenge.assign/unassign、verification.read、completion.request 與 intake 工具；task.stop 與 intake 留在 facade，其餘 handler 在 [`control/tools/`](../../apps/launcher/src/control/tools/) 的 `experience.ts`（含 `recon-export.ts`）、`progress.ts`、`assignment.ts`、`completion.ts`；
-- `prepareSolver()` 處理 workspace、http、callback、job、artifact、package、verification.report 等工具：先在佇列內登記不可重複的 call（`resources`）、計算 deadline／限額／audit，再回傳 `{ execute }` 讓真正的 I/O 在佇列外跑（執行段是 [`control/tools/solver-tools.ts`](../../apps/launcher/src/control/tools/solver-tools.ts) 的 `runSolverTool()`）；
-- 工具結束由 `settleResource()` 記錄 `tool.settled`、捕獲輸出、必要時對 solver 停滯 streak 計數；
+- `prepareSolver()` 處理 workspace、http、callback、job、artifact、package、verification.report 等工具：先在佇列內向 `ResourceLedger` 登記不可重複的 call、計算 deadline／限額／audit，再回傳 `{ execute }` 讓真正的 I/O 在佇列外跑（執行段是 [`control/tools/solver-tools.ts`](../../apps/launcher/src/control/tools/solver-tools.ts) 的 `runSolverTool()`）；
+- 工具結束由 `ResourceLedger.settleResource()` 記錄 `tool.settled`、捕獲輸出、必要時對 solver 停滯 streak 計數；
 - 背景 job／被動 callback 是唯一可能跨 hook 存活的資源，收尾與 `stopAll()` 會另行取消或清理。
 
 ## 6. 停止、完成與可信結果
@@ -268,7 +294,7 @@ Run 目錄大致長這樣：
 1. [`apps/launcher/src/launch.ts`](../../apps/launcher/src/launch.ts)：先看 `launch()` 與 `runLaunch()` 的串接，再依六個階段讀 [`launch/`](../../apps/launcher/src/launch/) 的 `prepare.ts`、`run-loop.ts`、`finalize.ts`。
 2. [`apps/launcher/src/control-rpc.ts`](../../apps/launcher/src/control-rpc.ts)：了解插件如何安全地呼叫宿主。
 3. [`apps/opencode-plugin/src/controller.ts`](../../apps/opencode-plugin/src/controller.ts)：看 `createCtfAgentController()` 的 hooks 與 `control()` 呼叫。
-4. [`apps/launcher/src/control-service.ts`](../../apps/launcher/src/control-service.ts)：先看 `handle()`、`bindRoot()`／`bindFromSdk()`、`admit()`、`toolBefore()`、`prepareSolver()`、`stopAll()`。能力表與拒絕碼在 [`control/policy.ts`](../../apps/launcher/src/control/policy.ts)，型別在 [`control/types.ts`](../../apps/launcher/src/control/types.ts)。
+4. [`apps/launcher/src/control-service.ts`](../../apps/launcher/src/control-service.ts)：先看 `handle()`、`bindRoot()`、`admit()`、`toolBefore()`、`prepareSolver()`、`stopAll()`，再依「狀態歸屬」進各狀態機；子會話流程在 [`control/child-flows.ts`](../../apps/launcher/src/control/child-flows.ts)。能力表與拒絕碼在 [`control/policy.ts`](../../apps/launcher/src/control/policy.ts)，型別在 [`control/types.ts`](../../apps/launcher/src/control/types.ts)。
 5. 需要時再讀具體工具模組（workspace／job／http／callback／artifact／package／completion／verification）與 `packages/opencode-bridge`。
 
 ## 8. 常見名詞

@@ -1,6 +1,6 @@
 # V23：ControlService 狀態所有權拆分（行為等價）
 
-**狀態（2026-12-23）：** §7 五項決定已由使用者確認；Batch 1–6 已完成並驗收，Batch 7 實作中。
+**狀態（2026-12-23）：** §7 五項決定已由使用者確認；全部批次與測試、手動腳本整理已完成並驗收，結果見 §9。
 
 範圍是純重構：不改模型可見文字、錯誤碼、audit 形狀與 seq、工具 schema、排序或 fail-closed 行為。基準為 `16ee52b`。數字由 TypeScript AST 統計，不是文字搜尋。
 
@@ -185,3 +185,22 @@ Batch 1 新增兩份行為基準（`control-behavior-baseline*.json`，20 個情
 | `candidate-baseline.py`、`workbook-run-check.py`、`run-cost-breakdown.py` | 1,030 | 十一月實驗的一次性統計；無程式或測試引用，只有歷史文件以文字提及 | 刪除，以 git 歷史保存 |
 
 不建議本輪移入 `scripts/`：路徑出現在工作流命令、契約測試與歷史證據中，搬移不減少程式量。
+
+## 9. 實際結果與偏差
+
+| 項目 | 基準 `16ee52b` | 完成後 |
+| --- | --- | --- |
+| `control-service.ts` 行數 | 3,342 | 999 |
+| 私有欄位（含建構參數屬性） | 72 | 19 |
+| `tests/contract` 中直接建構 `ControlService` | 35 處 | 1 處（薄 factory） |
+| `tests/manual` 行數 | 15,768 | 14,475 |
+
+- `repo-boundaries` 新增上限檢查：facade ≤1,000 行、私有欄位 <20。目前只剩 1 行餘量；要加功能時應放進對應模組，不是調高上限。
+- `host()` 沒有消失，而是移到 `host-bridge.ts`；理由見 §5。
+- 大型測試檔的夾具重複遠少於設計時的估計：5 行以上的重複區塊合計 340 行，不是 1,000–1,500 行。檔案大是因為情境多。只收斂了真正相同的部分（340 → 214），剩餘多為各自寫死的期望值，不應合併。
+
+### 發現但未在本輪修復的缺陷
+
+- **到期的 run 偶爾會記成 `failed`。** `launch/run-loop.ts` 以 `setTimeout` 觸發到期中斷，catch 再用 `Date.now() >= deadlineAt` 判斷原因。計時器依單調時鐘，可能比牆鐘早約 1 ms 觸發（本機 4,000 次量得 120 次），此時原因判為無，走一般錯誤路徑。在 `16ee52b` 上把計時器提早 20 ms 即可穩定重現：`status=failed`、`stopReason=error`、`AbortError`。建議由到期計時器自己記下原因，不再二次比對時鐘。
+- `parallel-static-analyst.test.ts` 有一條恆真斷言（`sessionSkillLoads.get('a')?.size ?? 0`），沒有實際檢查 Skill 載入。
+- `hasOutstandingWork()` 的 `status` 參數沒有被使用。
