@@ -1,14 +1,13 @@
-import {digest} from './investigation-context.js';
-import {activeEntries,liveWorkbookEntries,summarizeEvidenceKinds,countTestedNonExecPremises,provenanceTier,classifyEvidenceRef,buildDispatchReferences,isWorkbookSlotVisibleToRole,DISPATCH_FOCUS_IDS_MAX,COORDINATOR_LINE,type DispatchReferenceRole,type DispatchReferencesResult} from './workbook.js';
-import { ExperienceStore, NoteRefused, checkWorkbookEntry, WORKBOOK_SLOTS, describeSource, workbookRelationHistory, RECON_READ_MAX_BYTES, RECON_EXPORT_MAX_BYTES, RECON_EXPORT_CHUNK_BYTES, jsonUtf8Bytes, type PreparedPayload, type EpisodeSource, type WorkbookRow, type ProcessScope, type ProcessStorageState, type PublicPublication, type ReconReadExport, type ReconReadToolResult, type UnavailableReconReadExport, type WorkbookSlot } from './experience-store.js';
+import {activeEntries,liveWorkbookEntries,summarizeEvidenceKinds,countTestedNonExecPremises,provenanceTier,buildDispatchReferences,isWorkbookSlotVisibleToRole,DISPATCH_FOCUS_IDS_MAX,COORDINATOR_LINE,type DispatchReferenceRole,type DispatchReferencesResult} from './workbook.js';
+import { ExperienceStore, NoteRefused, checkWorkbookEntry, WORKBOOK_SLOTS, describeSource, workbookRelationHistory, type PreparedPayload, type EpisodeSource, type WorkbookRow, type ProcessScope, type WorkbookSlot } from './experience-store.js';
 import { classifyChildResult, unknownChildResult, type ChildSource, type ChildResult } from './child-result.js';
 import { CompletionRequests } from './completion-tools.js';
 // Control service (design v1 C): lives in the launcher process, owns the session binding table, the run budget
 // ledger, the role capability table and the stop sequence. The product plugin inside OpenCode only forwards hook
 // events here and obeys the reply. Every failure path is a denial; denial messages are fixed short codes and never
 // contain words OpenCode could classify as retryable.
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createMessageID, isModelAllowedByConfig, type NormalizedCompaction } from '@ctf/opencode-bridge';
 import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
@@ -39,14 +38,14 @@ export const DEFAULT_TARGET_UNREACHABLE = { refusals: 10, spanMs: 300000 };
 import { JobManager, JobRefused, stripExcerptsTail, ToolContainers, type JobBinding } from './job-tools.js';
 import { ArtifactPublisher, type ArtifactSource, type Publication } from './artifact-tools.js';
 import { VerificationResults } from './verification-results.js';
-import { CandidatePackages, candidateBoundaryWarnings, type CandidateBoundaryFacts } from './candidate-package-tools.js';
+import { CandidatePackages } from './candidate-package-tools.js';
 import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, evaluateContextPressure, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, requestSaturated, resolveRequestKind, type ContextPressureDecisionFact, type SessionStatusLike } from './model-reliability.js';
 import { readWorkspaceBytes, validateWorkspaceArgsShape, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
-import { PROGRESS_NOTE_CHECKS_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, foldWorkbookAuditState, isRefutationReviewed, progressDigest, redactProgressText, summarizeToolArgs, validateProgressNote, workbookAuditKey, type CriticReview, type StopReasonCode } from './progress-ledger.js';
+import { PROGRESS_NOTE_CHECKS_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, foldWorkbookAuditState, isRefutationReviewed, redactProgressText, summarizeToolArgs, validateProgressNote, workbookAuditKey, type CriticReview, type StopReasonCode } from './progress-ledger.js';
 import { DEFAULT_MIN_DISPATCH_REMAINING_MS, STOP_AND_REPORT_NOTICE, closingRoundMessage, decideRound, exploreRoundMessage, type ChallengeClosure, type DecisionEndReason, type RoundChallengeView, type RoundMode } from './run-lifecycle.js';
 import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, CHALLENGE_ROLES, PROCESS_RECORDING_ROLES, STATIC_ANALYST_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, isRole, DISPATCH, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, READ_PATH_HINT_WORKSPACE, READ_PATH_HINT_NO_WORKSPACE, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_DENIED, SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, RECON_EXHAUSTED_DENIAL, RECON_CLOSURE_DENIAL, ASYNC_JOBS_DENIAL, JOB_EXPLORATION_LIMIT, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES, HTTP_BATCH_MAX } from './control/policy.js';
 import { isOpenHypothesis, isOpenQuestion, isClosedQuestion, isProposedCandidate, summarizeUsage, FAMILY_FINGERPRINT_VERSION, familyFingerprint, TELEMETRY_STATUS_KEYS, TELEMETRY_EXIT_CODES, TELEMETRY_PUBLISHED_REFS, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, localStopFor, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX,  compactChannels, childTruncationFacts, type CompletionNotice } from './control/execution-facts.js';
-import { FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, STOP_REVIEW_WITHOUT_IDS_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING, auditDetail, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES } from './control/projections.js';
+import { FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING, auditDetail, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES } from './control/projections.js';
 import { AuditView } from './control/audit-view.js';
 import { UsageLedger } from './control/usage-ledger.js';
 import { KnowledgeCandidates } from './control/knowledge-candidates.js';
@@ -54,6 +53,10 @@ import { SkillDelivery } from './control/skill-delivery.js';
 import { ContextProjector } from './control/context/projector.js';
 import type { ControlHost } from './control/host.js';
 import { runSolverTool } from './control/tools/solver-tools.js';
+import { runExperienceTool } from './control/tools/experience.js';
+import { noteProgress, readProgress } from './control/tools/progress.js';
+import { declareChallenge } from './control/tools/assignment.js';
+import { readVerification, requestCompletion } from './control/tools/completion.js';
 import type { ChallengeTimeReserve, ConsumedDeclaration, DeclarationRecord, Execution, ExecutionTelemetry, Outside, ParentWakeOp, Preparation, ReconStop, ReconTurns, Resource, SettledOutcome, SolverClosure,  SyncCall, TaskStopResult, AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ControlOptions, ExecutionSalvageSummary, Message, Role, SessionUsage, StopBlocker, StopReadiness } from './control/types.js';
 
 export type { Role, DenialCategory, RunBudget, Binding, AuditRecord, SessionUsage, ControlClient, Message, ExecutionSalvageSummary, ControlOptions,
@@ -367,12 +370,14 @@ export class ControlService {
       outputSources: this.outputSources,
       fileSources: this.fileSources,
       verificationJobs: this.verificationJobs,
+      handoffExports: this.handoffExports,
       explicitPublishedRefs: this.explicitPublishedRefs,
       jobs: this.jobs,
       publications: this.publications,
       verificationResults: this.verificationResults,
       knowledge: this.knowledge,
       skills: this.skills,
+      auditView: this.auditView,
       callbacks: this.callbacks,
       completions: this.completions,
       reachability: this.reachability,
@@ -417,7 +422,30 @@ export class ControlService {
       notePublished: (execution, ref) => this.notePublished(execution, ref),
       resetSolverStreak: (sessionID, artifactSha256) => this.resetSolverStreak(sessionID, artifactSha256),
       candidateReadiness: (challenge, version) => this.candidateReadiness(challenge, version),
-      verificationResultSnapshot: () => this.verificationResultSnapshot()
+      verificationResultSnapshot: () => this.verificationResultSnapshot(),
+      serial: fn => this.serial(fn),
+      checkExperience: (binding, name) => this.checkExperience(binding, name),
+      processScope: (binding, body) => this.processScope(binding, body),
+      coordinatorNote: (binding, body) => this.coordinatorNote(binding, body),
+      isValidEvidenceRef: (run, challenge, store, ref) => this.isValidEvidenceRef(run, challenge, store, ref),
+      challengeRefKinds: (run, challenge) => this.challengeRefKinds(run, challenge),
+      recordWorkbookEntry: (sessionID, store, challenge, args, note) => this.recordWorkbookEntry(sessionID, store, challenge, args, note),
+      checkProgress: (binding, name) => this.checkProgress(binding, name),
+      httpBounds: () => this.httpBounds(),
+      usageSnapshot: () => this.usageSnapshot(),
+      progressChannels: binding => this.progressChannels(binding),
+      skillRefsHintState: (role, challenge) => this.skillRefsHintState(role, challenge),
+      latestPackages: () => this.latestPackages(),
+      stopAndReportFacts: (binding, note, now) => this.stopAndReportFacts(binding, note, now),
+      coordinatorNoteWarnings: (binding, note) => this.coordinatorNoteWarnings(binding, note),
+      markSkipReviewWithActiveChannels: () => { this.skipReviewWithActiveChannels = true; },
+      setLastStopReasonCode: code => { this.lifecycle.lastStopReasonCode = code; },
+      checkDeclaration: (binding, raw, assigning) => this.checkDeclaration(binding, raw, assigning),
+      setDeclaration: (parent, role, record) => this.setDeclaration(parent, role, record),
+      deleteDeclaration: (parent, role) => this.deleteDeclaration(parent, role),
+      closuresSinceReview: challenge => this.closuresSinceReview(challenge),
+      criticReviewRecommended: (challenge, now, run) => this.criticReviewRecommended(challenge, now, run),
+      checkVerification: r => this.checkVerification(r)
     };
   }
 
@@ -1330,32 +1358,6 @@ export class ControlService {
   private readonly pendingSkillCalls = new Map<string, string>();
   private contextSettings(){return effectiveContext(this.options.context);}
   private readonly handoffExports=new Map<number,Promise<unknown>>();
-  private freezeHandoff(binding:Binding,note:{id:number},scope:ProcessScope) {
-    const prior=this.handoffExports.get(Number(note.id));if(prior)return prior;
-    const operation=(async()=>{
-      const parts:Array<Awaited<ReturnType<ArtifactPublisher['publish']>>>=[];
-      try {
-        // Freeze row contents before asynchronous publication; later terminal updates cannot alter this snapshot.
-        const rows=this.options.experienceStore!.allRecords(scope.run,scope.challenge);
-        const fixed={schema:'recon-handoff-v1',run:scope.run,challenge:scope.challenge,handoff_id:Number(note.id),records:rows,
-          coverage:{total:rows.length,last_id:rows.at(-1)?.id??null,version:digest(rows),frozen_at:Date.now(),in_flight_ids:rows.filter(r=>r.status==='running').map(r=>r.id)},
-          gaps:[...(!rows.some(r=>r.kind==='decision')?['decision not recorded']:[]),...(this.processFailures.has(scope.challenge)?['process storage paused; history may be incomplete']:[])]};
-        const dir=this.roots(binding).publishedDir,path=join(dir,`.recon-handoff-${note.id}.json`);
-        await mkdir(dir,{recursive:true});
-        // This durable intent prevents ambiguous publication from being silently retried.
-        try{await writeFile(path,JSON.stringify({state:'publishing',fixed}),{flag:'wx',mode:0o600});}
-        catch(e){if((e as NodeJS.ErrnoException).code==='EEXIST')return {...note,snapshot:{status:'unknown',reason:'existing export intent; reconcile before retry'}};throw e;}
-        const bytes=Buffer.from(JSON.stringify(fixed)),chunk=256*1024;
-        for(let start=0;start<bytes.length;start+=chunk){const data=bytes.subarray(start,start+chunk);parts.push(await this.publications.publish(dir,this.source(binding,'file','recon-handoff-part',scope.execution),data,true,{},()=>this.live(binding)));}
-        const manifest={schema:'recon-handoff-index-v1',handoff_id:Number(note.id),coverage:fixed.coverage,gaps:fixed.gaps,encoding:'utf8-json',size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),parts};
-        const manifestBytes=Buffer.from(JSON.stringify(manifest));if(manifestBytes.length>1048576)throw new Error('snapshot index exceeds artifact limit');
-        const index=await this.publications.publish(dir,this.source(binding,'file','recon-handoff-index',scope.execution),manifestBytes,true,{},()=>this.live(binding));
-        const result={...note,snapshot:{status:'complete',export:index,coverage:fixed.coverage,gaps:fixed.gaps}};
-        await writeFile(path,JSON.stringify({state:'complete',fixed,result}),{mode:0o600});
-        this.record(binding.sessionID,'recon.snapshot',true,undefined,{handoff_id:note.id,ref:index.ref,coverage:fixed.coverage});return result;
-      }catch(error){this.record(binding.sessionID,'recon.snapshot',false,'export incomplete',{handoff_id:note.id,error:this.options.experienceStore!.clean(String(error)),parts:parts.map(p=>p.ref)});return {...note,snapshot:{status:'partial',reason:'note saved; snapshot export incomplete; do not repeat exploration or blindly republish',parts:parts.map(p=>p.ref)}};}
-    })();this.handoffExports.set(Number(note.id),operation);return operation;
-  }
   private readonly fixedEpisodes = new Map<string,import('./experience-store.js').Episode>();
   async learningInputs(onlySettledSolved=false) {
     const store=this.options.experienceStore;if(!store)return [];
@@ -2076,226 +2078,22 @@ export class ControlService {
 
   private refusal(error: unknown): ControlDenied { return new ControlDenied(error instanceof IntakeRefused ? error.code : 'control error'); }
 
-  /** V19 A2: one frozen snapshot, bounded page, single immutable export publication (single, chunked or unavailable). */
-  private async executeReconRead(binding: Binding, store: ExperienceStore, scope: ProcessScope, args: unknown): Promise<ReconReadToolResult> {
-    const failure = this.processFailures.get(scope.challenge);
-    const processStorage: ProcessStorageState = failure
-      ? { state: 'paused', at: failure.at, ...(typeof failure.callID === 'string' ? { callID: redactProgressText(String(store.clean(failure.callID)), this.options.redactions) } : {}) }
-      : { state: 'available' };
-    const planned = store.planReconRead(scope.run, scope.challenge, args, { maxBytes: RECON_READ_MAX_BYTES, maxExportBytes: RECON_EXPORT_MAX_BYTES, processStorage });
-    const dir = this.roots(binding).publishedDir;
-    let exportPub: ReconReadExport;
-    if (planned.exportMode === 'unavailable') {
-      this.live(binding);
-      this.source(binding, 'file', 'recon-export', scope.execution);
-      const unavailable: UnavailableReconReadExport = {
-        status: 'unavailable', reason: 'export_exceeds_artifact_limit',
-        originalBytes: planned.exportOriginalBytes === undefined ? planned.exportBytes.length : planned.exportOriginalBytes,
-        limitBytes: RECON_EXPORT_MAX_BYTES, snapshotFixed: false,
-      };
-      exportPub = unavailable;
-    } else if (planned.exportMode === 'single') {
-      exportPub = await this.publications.publish(dir, this.source(binding, 'file', 'recon-export', scope.execution), planned.exportBytes, true, {}, () => this.live(binding));
-    } else {
-      const chunkBytes = planned.exportChunkBytes ?? Math.min(RECON_EXPORT_CHUNK_BYTES, RECON_EXPORT_MAX_BYTES);
-      const parts: PublicPublication[] = [];
-      for (let start = 0; start < planned.exportBytes.length; start += chunkBytes) {
-        const data = planned.exportBytes.subarray(start, start + chunkBytes);
-        parts.push(await this.publications.publish(dir, this.source(binding, 'file', 'recon-export-part', scope.execution), data, true, {}, () => this.live(binding)));
-      }
-      const manifest = { schema: 'recon-export-index-v1', encoding: 'utf8-markdown-json', included_ids: [...planned.includedIds], size: planned.exportBytes.length, sha256: planned.exportSha256, parts };
-      const manifestBytes = Buffer.from(JSON.stringify(manifest), 'utf8');
-      if (manifestBytes.length > RECON_EXPORT_MAX_BYTES) throw new ControlDenied('control error', 'recon.read export index exceeded byte bound');
-      const indexPub = await this.publications.publish(dir, this.source(binding, 'file', 'recon-export-index', scope.execution), manifestBytes, true, {}, () => this.live(binding));
-      exportPub = { ...indexPub, chunked: true, part_count: parts.length, total_bytes: planned.exportBytes.length, total_sha256: planned.exportSha256 };
-    }
-    const finalResult: ReconReadToolResult = { ...planned.pageWithoutExport, export: exportPub };
-    if (jsonUtf8Bytes(finalResult) > RECON_READ_MAX_BYTES) throw new ControlDenied('control error', 'recon.read exceeded byte bound');
-    return finalResult;
-  }
-
   private executeManaged(binding: Binding, body: Record<string, unknown>, signal?: AbortSignal): unknown {
     const memoryName = typeof body.tool==='string' ? body.tool : '';
-    if((EXPERIENCE_TOOLS as readonly string[]).includes(memoryName)) {
-      this.checkExperience(binding,memoryName);
-      const store=this.options.experienceStore!,args=body.args??{};
-      if(memoryName==='experience.search') {const result=store.search(args);this.record(binding.sessionID,'experience.returned',true,undefined,result);return result;}
-      if(memoryName==='experience.read') {const result=store.read(args);this.record(binding.sessionID,'experience.returned',true,undefined,{kind:result.kind,id:result.id,version:result.version});return result;}
-      if(memoryName==='recon.note'&&!this.contextSettings().workbook&&args&&typeof args==='object'&&Object.hasOwn(args,'slot'))throw new ControlDenied('workbook disabled for this run');
-      if(memoryName==='recon.note'&&binding.role==='coordinator')return this.coordinatorNote(binding,body);
-      const scope=this.processScope(binding,body);
-      if(memoryName==='recon.note') {
-        if(args&&typeof args==='object'&&Object.hasOwn(args,'challenge'))throw new ControlDenied('challenge is bound by the host; only the Coordinator names it');
-        if(binding.role==='domain-solver'&&!(args&&typeof args==='object'&&typeof (args as {slot?:unknown}).slot==='string'))throw new ControlDenied('solver notes must be workbook entries with slot');
-        // Candidate material comes from solving: only the Solver proposes or withdraws candidate entries (team-decision §6.1).
-        if(binding.role!=='domain-solver'&&args&&typeof args==='object'&&(args as {slot?:unknown}).slot==='candidate')throw new ControlDenied('candidate entries are written by the Domain Solver only');
-        let refKinds:Map<string,string>|undefined;
-        try{
-          const note=store.note(scope,args,ref=>this.isValidEvidenceRef(scope.run,scope.challenge,store,ref),{
-            isExecEvidence:ref=>{
-              refKinds??=this.challengeRefKinds(scope.run,scope.challenge);
-              const kind=classifyEvidenceRef(ref,refKinds);
-              return kind==='http'||kind==='job';
-            }
-          }) as {id:number;sequence:number;replayed?:boolean;[key:string]:unknown};
-          const {replayed,...cleanNote}=note;
-          if(replayed) {
-            // A replayed handoff returns the already frozen snapshot result (or the note itself) without re-running the export.
-            if((args as {kind?:unknown}).kind==='handoff')return {execute:()=>this.handoffExports.get(Number(cleanNote.id))??cleanNote};
-            return cleanNote;
-          }
-          if((args as {kind?:unknown}).kind==='handoff')return {execute:()=>this.freezeHandoff(binding,cleanNote,scope)};
-          const written=this.recordWorkbookEntry(binding.sessionID,store,scope.challenge,args,cleanNote as {id:number;sequence:number});
-          return written?.warnings.length?{...cleanNote,warnings:written.warnings}:cleanNote;
-        }
-        catch(error){if(error instanceof NoteRefused)throw new ControlDenied(error.message);if((error as {code?:string}).code?.startsWith('ERR_SQLITE'))this.pauseProcess(binding,scope.call);throw error;}
-      }
-      return {execute:()=>this.executeReconRead(binding,store,scope,args)};
-    }
+    if((EXPERIENCE_TOOLS as readonly string[]).includes(memoryName)) return runExperienceTool(this.port,binding,body,memoryName);
     const name = typeof body.tool === 'string' ? body.tool : '';
     this.checkReconTool(binding, name);
-    if (name === 'progress.read') {
-      this.checkProgress(binding, name);
-      const args = (body.args ?? {}) as Record<string, unknown>, now = Date.now();
-      // r32: per-challenge time-reserve facts keyed by validated challenge ids; booleans, a fixed enum and integer ms only.
-      const timeReserve = this.options.budget.solverClosureReserveMs === undefined ? undefined : Object.fromEntries((this.options.challenges ?? []).map(c => {
-        const tr = this.challengeTimeReserve(c.id, now)!;
-        return [c.id, { active: tr.active, mode: tr.mode, effectiveReserveMs: tr.effectiveReserveMs, fullReserveMs: tr.fullReserveMs,
-          ...(tr.noCandidateReserveMs !== undefined ? { noCandidateReserveMs: tr.noCandidateReserveMs } : {}), remainingMs: tr.remainingMs, remainingBeforeReserveMs: tr.remainingBeforeReserveMs }];
-      }));
-      const maxJobs = this.options.budget.maxToolJobs, prefetchedMounts = this.prefetchedMountTargets();
-      const jobBudget = maxJobs === undefined ? {} : { admittedJobs: this.admittedJobs, maxToolJobs: maxJobs, remainingJobs: Math.max(0, maxJobs - this.admittedJobs) };
-      const callbackCapabilities = this.callbacks.capabilitySnapshot();
-      const reply = {...progressDigest(this.audit, { runId: this.options.runId ?? 'run', redactions: this.options.redactions, limit: typeof args.limit === 'number' ? args.limit : undefined,
-        usage: { ...this.usageSnapshot().total } }),completion:{challenges:(this.options.challenges??[]).map(c=>this.completions.status(this.options.runId??'run',c.id,this.options.completionJudges?.[c.id])),budget:{admittedModelCalls:this.admitted,maxModelCalls:this.options.budget.maxModelCalls,observedTokens:this.observed,maxObservableTokens:this.options.budget.maxObservableTokens,deadline:this.options.expiresAt,stopped:this.stopReason??null,...jobBudget}},callback:this.callbacks.availability(),
-        // V19 Batch 4b (A4): protocol capabilities only when non-null; challenge.list intentionally keeps callback: availability().
-        ...(callbackCapabilities?{callbackCapabilities}:{}),
-        httpBounds:this.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:this.auditView.callbackUsage(),timeReserve:timeReserve??{configured:false,active:false},channels:this.progressChannels(binding),phase:Object.fromEntries((this.options.challenges??[]).map(c=>[c.id,this.challengePhase(c.id)])),...(this.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
-      // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
-      // Hint states are read in the serial section; only the installed-skill read happens outside it, as in challenge.assign.
-      const hints = this.contextSettings().skillReferences ? (this.options.challenges ?? []).flatMap(c => { const hint = this.skillRefsHintState('domain-solver', c.id); return hint ? [[c.id, hint.deliveredFiles] as const] : []; }) : [];
-      // V5 §2.1.2: non-empty Web candidates per online challenge; the key is omitted when none.
-      const webEligible = this.knowledge.webGuidanceOn() && (this.options.challenges ?? []).some(c => c.target !== null);
-      // V18 WP-P2: current candidate readiness of each challenge's newest package, recomputed outside the serialized section.
-      const packages = this.latestPackages();
-      if (!hints.length && !webEligible && !packages.length) return reply;
-      return { execute: async () => {
-        let out: Record<string, unknown> = reply;
-        if (packages.length) {
-          const readiness: Record<string, CandidateReadiness> = {};
-          for (const [id, version] of packages) readiness[id] = await this.candidateReadiness(id, version);
-          out = { ...out, readiness };
-        }
-        const undeliveredSkillRefs: Record<string, string[]> = {};
-        for (const [id, delivered] of hints) { const refs = (await this.knowledge.undeliveredSkillRefs(delivered)).undelivered_skill_refs; if (refs?.length) undeliveredSkillRefs[id] = refs; }
-        if (Object.keys(undeliveredSkillRefs).length) out = { ...out, undeliveredSkillRefs };
-        const web = webEligible ? await this.knowledge.webCandidateMap().catch(() => undefined) : undefined;
-        if (web) out = { ...out, webKnowledgeCandidates: Object.fromEntries(web) };
-        return out;
-      } };
-    }
-    if (name === 'progress.note') {
-      this.checkProgress(binding, name);
-      let note: ReturnType<typeof validateProgressNote>;
-      try { note = validateProgressNote(body.args); } catch (error) { throw new ControlDenied(error instanceof Error ? error.message : 'progress note'); }
-      if (note.challenge !== undefined && this.options.challenges?.length && !this.options.challenges.some(c => c.id === note.challenge)) throw new ControlDenied('challenge outside run');
-      // V18 WP-P2/P4: role-bound fields, judged against the host binding (never the model's claim of its role).
-      if (note.stop_reason_code !== undefined && binding.role !== 'coordinator') throw new ControlDenied('progress stop_reason_code is only accepted from the Coordinator');
-      if (note.review_mode !== undefined && binding.role !== 'recovery-critic') throw new ControlDenied('progress review_mode is only accepted from the Recovery Critic');
-      if (note.unverified_risks) { const store = this.options.experienceStore; note = { ...note, unverified_risks: note.unverified_risks.map(r => redactProgressText(store ? String(store.clean(r)) : r, this.options.redactions)) }; }
-      // Required checks are cleaned before they reach the audit, the digest or progress.md.
-      if (note.required_checks) note = { ...note, required_checks: note.required_checks.map(c => redactProgressText(c, this.options.redactions)) };
-      if (note.skip_review_reason !== undefined) note = { ...note, skip_review_reason: redactProgressText(note.skip_review_reason, this.options.redactions) };
-      // Warnings are computed before the record so the audit keeps the same reminders the Coordinator receives.
-      // V21: the stop_and_report facts are independent of the workbook, of skip_review_reason and of the warnings above.
-      const stopFacts = this.stopAndReportFacts(binding, note, Date.now());
-      const warnings = [...this.coordinatorNoteWarnings(binding, note),
-        // R2-MF-03: with a review mode only listed ids count, so a stop review that lists none clears nothing.
-        ...(note.review_mode === 'stop_review' && note.reviewed_ids === undefined ? [STOP_REVIEW_WITHOUT_IDS_WARNING] : []), ...stopFacts.warnings].map(w => redactProgressText(w, this.options.redactions));
-      // V18 WP-P1: whether a skipped review happened while an observation channel was still open, fixed at the time of the note.
-      if (binding.role === 'coordinator' && note.route === 'stop_and_report' && note.skip_review_reason !== undefined &&
-        (note.challenge !== undefined ? [note.challenge] : (this.options.challenges ?? []).map(c => c.id)).some(id => this.channelCapabilities(undefined, id).challenge?.anyActiveObservationChannel))
-        this.skipReviewWithActiveChannels = true;
-      if (binding.role === 'coordinator' && note.stop_reason_code !== undefined) this.lifecycle.lastStopReasonCode = note.stop_reason_code;
-      this.record(binding.sessionID, 'progress.note', true, undefined, { ...note, ...(warnings.length ? { warnings } : {}), ...(stopFacts.stopReasonSupported !== undefined ? { stopReasonSupported: stopFacts.stopReasonSupported } : {}) });
-      return { source: binding.role, ...note, ...(warnings.length ? { warnings } : {}) };
-    }
+    if (name === 'progress.read') return readProgress(this.port, binding, body, name);
+    if (name === 'progress.note') return noteProgress(this.port, binding, body, name);
     if (name === 'task.stop') {
       const child = this.checkTaskStop(binding, body.args);
       const alreadyStopped = this.childStops.has(child.sessionID);
       const stopped = this.stopChild(child);
       return { execute: async () => ({ ...await stopped, alreadyStopped }) };
     }
-    if (name === 'challenge.assign' || name === 'challenge.unassign') {
-      const { role, challenge, version } = this.checkDeclaration(binding, body.args, name === 'challenge.assign');
-      this.live(binding);
-      if (name === 'challenge.unassign') {
-        const cleared = this.deleteDeclaration(binding.sessionID, role);
-        this.record(binding.sessionID, 'assign.clear', true, undefined, { role, cleared });
-        return { cleared };
-      }
-      const commit=()=>{
-        // V19 B3c N3: the commit uses its own second verification's normalized ids.
-        const verified=this.checkDeclaration(binding,body.args,true);this.live(binding);
-        const vRole=verified.role,vChallenge=verified.challenge!,vVersion=verified.version,vFocusIds=verified.focusIds;
-        this.setDeclaration(binding.sessionID,vRole,{challenge:vChallenge,...(vVersion!==undefined?{version:vVersion}:{}),...(vFocusIds?{focusIds:[...vFocusIds]}:{})});
-        // V5 §2.2.1: non-blocking Closure-to-Critic reminder; omitted (and absent from the audit) unless the review condition holds.
-        const now=Date.now();
-        const warnings=vRole==='domain-solver'&&this.criticReviewRecommended(vChallenge,now)
-          ?[redactProgressText(`${vChallenge}: closures_since_review=${this.closuresSinceReview(vChallenge)} with no candidate and no recovery-critic review since closure — dispatch recovery-critic (0 jobs, read-only) before continuing the same domain-solver route`,this.options.redactions)]:[];
-        // V14.1: non-blocking too, and independent of the closure signal; silent once the time reserve is active.
-        if(vRole==='domain-solver'&&this.auditView.latestCriticZeroNote(this.options.runId??'run',this.executions)&&!this.challengeTimeReserve(vChallenge,now)?.active)
-          warnings.push(redactProgressText(`${vChallenge}: latest recovery-critic execution ended with 0 progress.note (critic_notes_written=0) — dispatch a new recovery-critic session before continuing domain-solver`,this.options.redactions));
-        this.record(binding.sessionID,'assign',true,undefined,{role:vRole,challenge:vChallenge,version:vVersion,...(vFocusIds?{focus_ids:[...vFocusIds]}:{}),...(warnings.length?{warnings}:{})});
-        return {challenge:vChallenge,version:vVersion,...(vFocusIds?{focus_ids:[...vFocusIds]}:{}),...(warnings.length?{warnings}:{})};
-      };
-      // V5 §2.1.2: delivered files are read in the serial section; the candidate and installed-skill reads happen outside it.
-      const webRefs=role==='domain-solver'&&this.contextSettings().skillReferences&&this.knowledge.webGuidanceOn()&&this.options.challenges?.find(c=>c.id===challenge)?.target;
-      const extras=async(hint:{deliveredFiles:Set<string>}|null,delivered:Set<string>|null)=>({...(hint?await this.knowledge.undeliveredSkillRefs(hint.deliveredFiles):{}),...(delivered?await this.knowledge.recommendedSkillRefs(challenge!,delivered):{})});
-      if(version)return {execute:async()=>{await this.packages.candidateBytes(this.options.runId??'run',challenge!,version,()=>this.live(binding));
-        const committed=await this.serial(commit);const hint=this.skillRefsHintState(role,challenge!),delivered=webRefs?this.auditView.deliveredFilesSinceRedirect(challenge!):null;
-        return hint||delivered?{...committed,...await extras(hint,delivered)}:committed;}};
-      const committed=commit();
-      // r21: the committed declaration is unchanged; only the installed-skill read happens outside the queue.
-      const hint=this.skillRefsHintState(role,challenge!),delivered=webRefs?this.auditView.deliveredFilesSinceRedirect(challenge!):null;
-      return hint||delivered?{execute:async()=>({...committed,...await extras(hint,delivered)})}:committed;
-    }
-    if(name==='verification.read') {
-      if(binding.role!=='coordinator')throw new ControlDenied('tool not permitted');
-      return {execute:()=>this.verificationResults.read(this.options.runId??'run',(body.args??{}) as Record<string,unknown>,r=>this.checkVerification(r),()=>{if(signal?.aborted)throw new ControlDenied('rpc abandoned');this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');})};
-    }
-    if(name==='completion.request') {
-      if(binding.role!=='coordinator')throw new ControlDenied('tool not permitted');
-      const args=(body.args??{}) as Record<string,unknown>,run=this.options.runId??'run';
-      const active=()=>{if(signal?.aborted)throw new ControlDenied('rpc abandoned');this.live(binding);if(this.stopReason)throw new ControlDenied('run stopped');if(Date.now()>=this.options.expiresAt)throw new ControlDenied('deadline');if(this.admitted>=this.options.budget.maxModelCalls||this.observed>=this.options.budget.maxObservableTokens)throw new ControlDenied('budget');};
-      return {execute:async()=>{
-        let boundaryFacts:CandidateBoundaryFacts|undefined;
-        const result=await this.completions.request(run,args,this.options.completionJudges?.[String(args.challenge)],async()=>{
-          const oracleFirst=args.result===undefined;
-          if(!oracleFirst){const page=await this.verificationResults.read(run,args,r=>this.checkVerification(r),active);
-          if(!page.completionAdmission.allowed)throw new ControlDenied(page.completionAdmission.reasons.join('; '));}
-          const bytes=await this.packages.candidateBytes(run,String(args.challenge),String(args.version),active);
-          // Recheck after bytes are loaded; do not mix results/versions across awaited reads.
-          if(!oracleFirst){const check=await this.verificationResults.read(run,args,r=>this.checkVerification(r),active);if(!check.completionAdmission.allowed)throw new ControlDenied(check.completionAdmission.reasons.join('; '));}
-          const finalBytes=await this.packages.candidateBytes(run,String(args.challenge),String(args.version),active);if(!bytes.equals(finalBytes))throw new ControlDenied('fixed candidate changed');
-          boundaryFacts=await this.packages.candidateBoundary(run,String(args.challenge),String(args.version),active);
-          return finalBytes;
-        },active,signal,candidate=>{
-          // Only this run/challenge's host HTTP captures count; job output and workspace files are model-controlled. Memory-only: empty after restart (fail-closed).
-          const challenge=String(args.challenge);
-          return [...this.outputSources.entries()].filter(([,o])=>o.source.kind==='http'&&o.source.run===run&&o.source.challenge===challenge&&o.bytes!==undefined&&o.bytes.includes(candidate)).map(([resource])=>resource);
-        });
-        this.record(binding.sessionID,'completion.saved',true,undefined,result);
-        if(result.state==='confirmed'&&result.rejection==='wrong_answer'&&boundaryFacts) {
-          const warnings=candidateBoundaryWarnings(boundaryFacts);
-          if(boundaryFacts.fullSourceRange&&boundaryFacts.sourceKind==='http'&&!warnings.length) {
-            warnings.push(`rejected candidate used full ${boundaryFacts.sourceSize}B HTTP capture (range [0,${boundaryFacts.sourceSize})) — verify whether an inner field/slice should be extracted instead`);
-          }
-          return {...result,candidateFacts:boundaryFacts,...(warnings.length?{warnings}:{})};
-        }
-        return result;
-      }};
-    }
+    if (name === 'challenge.assign' || name === 'challenge.unassign') return declareChallenge(this.port, binding, body, name);
+    if(name==='verification.read') return readVerification(this.port, binding, body, signal);
+    if(name==='completion.request') return requestCompletion(this.port, binding, body, signal);
     if (SOLVER_TOOLS.includes(name)) return this.prepareSolver(binding, name, (body.args ?? {}) as Record<string, unknown>, body.callID, signal);
     if (!INTAKE_TOOLS.includes(name)) throw new ControlDenied('no managed tools');
     const args = this.checkIntake(binding, name, body.args);
