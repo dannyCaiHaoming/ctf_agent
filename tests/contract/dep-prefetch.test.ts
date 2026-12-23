@@ -604,7 +604,7 @@ describe('dep-prefetch security guards and parsers', () => {
   it('routes a failure while finishing a download through the retry classification (fresh and 416-complete paths)', async () => {
     const dir = temp.tempDir('dep-dl-finish-');
     const base = {
-      allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST), maxBytes: 1024, maxRetries: 0, dnsLookup: publicDns,
+      allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST), maxBytes: 1024, maxRetries: 0, dnsLookup: publicDns, sleep: async () => undefined,
       onProgress: (p: { event: string }) => { if (p.event === 'done') throw new Error('synthetic finish failure'); }
     };
     await expect(safeOfficialDownloadToFile('https://gds.oracle.com/fresh.tar.gz', join(dir, 'fresh.part'), {

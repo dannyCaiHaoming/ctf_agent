@@ -66,9 +66,19 @@ export function importSpecifiers(source: string): string[] {
   return out;
 }
 
-/** control/ is a leaf layer under the control-service facade: any import or re-export of the facade (type-only, `export … from`, dynamic) is a cycle. */
+/** `[子模組目錄, facade]`：目錄是 facade 之下的層。 */
+const LAYERED_DIRS: ReadonlyArray<readonly [string, string]> = [
+  ['control', 'control-service'], ['dep-prefetch', 'dep-prefetch'], ['callback', 'callback-tools'], ['reliability', 'model-reliability']
+];
+
+/** A submodule directory is a layer under its facade: any import or re-export of the facade (type-only, `export … from`, dynamic) is a cycle. */
+export function importsFacade(source: string, facade: string): boolean {
+  const target = new RegExp(`(?:^|/)${facade}(?:\\.[jt]s)?$`);
+  return importSpecifiers(source).some((spec) => target.test(spec));
+}
+
 export function importsControlService(source: string): boolean {
-  return importSpecifiers(source).some((spec) => /(?:^|\/)control-service(?:\.[jt]s)?$/.test(spec));
+  return importsFacade(source, 'control-service');
 }
 
 /** Top-level statements of a types-only module that would emit runtime code; comments are ignored, `import type`/`export type`/interfaces are allowed. */
@@ -307,14 +317,17 @@ describe('repo-boundaries: 真實倉庫', () => {
   });
 
   it('apps/launcher/src/control/** 不匯入 control-service（含 type-only 與轉匯出），types.ts 只含型別宣告', () => {
-    const files = ALL.filter((f) => /^apps\/launcher\/src\/control\/.+\.ts$/.test(f));
-    expect(files).toContain('apps/launcher/src/control/types.ts');
+    expect(ALL).toContain('apps/launcher/src/control/types.ts');
     const problems: string[] = [];
-    for (const f of files) {
-      const text = readText(f);
-      if (text === undefined) continue;
-      if (importsControlService(text)) problems.push(`${f}: 匯入 control-service`);
-      if (f.endsWith('/types.ts')) for (const line of runtimeDeclarations(text)) problems.push(`${f}: runtime 宣告 ${line}`);
+    for (const [dir, facade] of LAYERED_DIRS) {
+      const files = ALL.filter((f) => f.startsWith(`apps/launcher/src/${dir}/`) && f.endsWith('.ts'));
+      expect(files.length, dir).toBeGreaterThan(0);
+      for (const f of files) {
+        const text = readText(f);
+        if (text === undefined) continue;
+        if (importsFacade(text, facade)) problems.push(`${f}: 匯入 ${facade}`);
+        if (dir === 'control' && f.endsWith('/types.ts')) for (const line of runtimeDeclarations(text)) problems.push(`${f}: runtime 宣告 ${line}`);
+      }
     }
     expect(problems).toEqual([]);
   });
@@ -396,6 +409,13 @@ describe('repo-boundaries: 純函式自檢', () => {
       expect(importsControlService(sample), sample).toBe(true);
     for (const sample of ["import type { Role } from './policy.js';", "import { x } from '../control-service-extra.js';", "import { y } from '../workbook.js';"])
       expect(importsControlService(sample), sample).toBe(false);
+    for (const [, facade] of LAYERED_DIRS) {
+      for (const sample of [`import { a } from '../${facade}.js';`, `import type { A } from '../${facade}.js';`, `export * from '../${facade}';`, `await import('../${facade}.js');`])
+        expect(importsFacade(sample, facade), sample).toBe(true);
+    }
+    for (const [sample, facade] of [["import { a } from '../dep-prefetch/types.js';", 'dep-prefetch'], ["import { a } from './requests.js';", 'callback-tools'],
+      ["import { a } from '../model-reliability-extra.js';", 'model-reliability']] as const)
+      expect(importsFacade(sample, facade), sample).toBe(false);
     for (const sample of ['export const X = 1;', 'const y = 2;', 'export function f() {}', 'export class C {}', 'export enum E { A }', 'export default 1;', 'export { a };', "export * from './a.js';",
       "import { a } from './a.js';", 'export const enum K { A }', 'export async function g() {}', 'let z = 1;'])
       expect(runtimeDeclarations(sample), sample).toHaveLength(1);

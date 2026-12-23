@@ -4,6 +4,29 @@
 // reasoning text, deltas, raw error messages or credentials ever enter a record.
 
 import { MODEL_TIMER_MAX_MS, modelReliabilityBudgetError } from '../../cli/src/composition/releaseProfile.js';
+import { classifyProviderError, isExplicitTimeoutHint, safeStatusCode, type ProviderErrorClass } from './reliability/errors.js';
+import { messageTokens, safeAttempt, safeErrorName, safeFinish, safeId, safeTime, type ModelEvent } from './reliability/events.js';
+import type {
+  ModelCallOutcome, ModelCallRecord, ModelRequestKind, ObservedUsage, PromptUsage, RequestMaxTokensFacts, TimeoutSource
+} from './reliability/types.js';
+import {
+  extractPromptUsage, isValidReportedUsage, mergePromptUsage, resolveRequestKind, resolveRequestMaxTokens, UNAVAILABLE_PROMPT, validTokens,
+  type RequestMaxTokensInput, type UsageInfo
+} from './reliability/usage.js';
+
+export {
+  CONTEXT_PRESSURE_TRIGGERS, evaluateContextPressure, type ContextPressureDecisionFact, type ContextPressureEvaluation, type ContextPressureThresholds,
+  type ContextPressureTrigger
+} from './reliability/context-pressure.js';
+export { classifyProviderError, PROVIDER_ERROR_CLASSES, safeStatusCode, type ProviderErrorClass } from './reliability/errors.js';
+export { parseModelEvent, type ModelEvent } from './reliability/events.js';
+export type {
+  ModelCallOutcome, ModelCallRecord, ModelRequestKind, ObservedUsage, PromptUsage, RequestMaxTokensAvailability, RequestMaxTokensFacts, TimeoutSource
+} from './reliability/types.js';
+export {
+  continuationSaturated, extractPromptUsage, isValidReportedUsage, requestSaturated, resolveRequestKind, validTokens, type CacheTokens,
+  type RequestMaxTokensInput, type UsageInfo
+} from './reliability/usage.js';
 
 /** Node.js setTimeout upper bound; larger values degrade to 1 ms. */
 export const MAX_TIMER_MS = MODEL_TIMER_MAX_MS;
@@ -20,14 +43,8 @@ export const STALL_TOLERANCE_MS = 250;
 export const ENGINE_RETRY_GRACE_MS = 5_000;
 export const ENGINE_RETRY_GRACE_MIN_IDLE_MS = 10_000;
 
-export const PROVIDER_ERROR_CLASSES = ['auth', 'rate_limit', 'server_error', 'client_error', 'context_overflow', 'content_filter',
-  'output_length', 'network_or_timeout', 'aborted', 'unknown'] as const;
-export type ProviderErrorClass = typeof PROVIDER_ERROR_CLASSES[number];
 export const RELIABILITY_STOP_REASONS = ['model_request_timeout', 'model_stream_stalled', 'provider_error'] as const;
 export type ReliabilityStopReason = typeof RELIABILITY_STOP_REASONS[number];
-export type ModelCallOutcome = 'completed' | 'request_timeout' | 'stream_stalled' | 'provider_error' | 'cancelled' | 'deadline_exceeded' |
-  'budget_exceeded' | 'local_error' | 'incomplete';
-export type TimeoutSource = 'none' | 'overall_deadline' | 'request_timeout' | 'stream_idle_timeout' | 'provider_retry_limit';
 export type FinalFailureCategory = 'none' | 'overall_deadline' | 'budget_exceeded' | 'user_cancelled' | 'request_timeout' | 'stream_stalled' |
   'provider_error' | 'local_error' | 'unknown';
 
@@ -65,313 +82,8 @@ export function effectiveModelReliability(budget: ModelReliabilityBudget | undef
     maxChildReliabilityStops: b.maxChildReliabilityStops ?? (enabled ? DEFAULT_CHILD_RELIABILITY_STOPS : null)
   };
 }
-
-export interface UsageInfo {
-  /** `cache` is untrusted engine data (V19 A1); only `extractPromptUsage` reads it, never the observable budget. */
-  tokens?: { input?: unknown; output?: unknown; reasoning?: unknown; cache?: unknown } | null;
-  time?: { completed?: unknown } | null;
-  error?: unknown;
-}
-const validCount = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
-export function validTokens(tokens: UsageInfo['tokens']): tokens is { input: number; output: number; reasoning: number } {
-  return !!tokens && validCount(tokens.input) && validCount(tokens.output) && validCount(tokens.reasoning);
-}
-/**
- * The single usage criterion (design v3 §2.1.3): finite non-negative tokens, and for an unfinished or errored/aborted message
- * a positive sum, so the engine's `{0,0,0}` placeholder never counts as reported usage. A cleanly completed message may report zero.
- */
-export function isValidReportedUsage(info: UsageInfo): boolean {
-  if (!validTokens(info.tokens)) return false;
-  if (info.time?.completed === undefined || info.time?.completed === null || Boolean(info.error)) {
-    return info.tokens.input + info.tokens.output + info.tokens.reasoning > 0;
-  }
-  return true;
-}
-
-// -----------------------------------------------------------------------------------------------------------------
-// V19 A1：三種 Token 口徑觀測（純觀測，不參與任何准入或預算判斷）。
-// 口徑 1 observable budget（input+output+reasoning）維持 `validTokens`/`isValidReportedUsage`/`observedUsage` 原樣；
-// 口徑 2 prompt usage = input + cache.read（provider 實際讀入的提示詞量，cache.write 另列，不計入）；
-// 口徑 3 request max tokens = 引擎請求的 maxTokens 與 host 准入 cap 的觀測事實。
-// 巨大的 cache.read 只會出現在口徑 2，絕不回流到 observed、usageSnapshot 或下一次 admission cap。
-// -----------------------------------------------------------------------------------------------------------------
-
-/** Sanitized cache counters; an absent key means the engine did not report a legal value for it (never a substituted 0). */
-export interface CacheTokens { read?: number; write?: number }
-/**
- * Prompt-side usage of one call. `reported` needs the observable-usage criterion plus legal `input` and `cache.read`, so
- * `promptTokens = input + cacheRead` is always a safe integer; `cacheWrite` is independent and may stay null.
- */
-export type PromptUsage =
-  | { availability: 'reported'; cacheRead: number; cacheWrite: number | null; promptTokens: number }
-  | { availability: 'unavailable'; cacheRead: null; cacheWrite: null; promptTokens: null };
-const REQUEST_MAX_TOKENS_AVAILABILITIES = ['reported', 'host_cap_only', 'invalid_engine_value', 'unobserved'] as const;
-export type RequestMaxTokensAvailability = typeof REQUEST_MAX_TOKENS_AVAILABILITIES[number];
-/**
- * V19 A1 request facts. `effectiveMaxTokens` is only the first-hook computed clamp (min(engine, hostCap), or hostCap when the
- * engine value is absent/invalid); it makes no claim about the provider wire body or the effective limit of a later retry.
- */
-export interface RequestMaxTokensFacts { availability: RequestMaxTokensAvailability; hostCap: number | null; engineMaxTokens: number | null; effectiveMaxTokens: number | null }
-const MODEL_REQUEST_KINDS = ['primary', 'compaction', 'unknown'] as const;
-export type ModelRequestKind = typeof MODEL_REQUEST_KINDS[number];
-
-const safeNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-const safePositiveInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
-const isObjectRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const UNAVAILABLE_PROMPT: PromptUsage = { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null };
-
-/** Keeps only legal cache counters, each validated on its own; nothing legal gives undefined so the event keeps its old shape. */
-function sanitizeCacheTokens(raw: unknown): CacheTokens | undefined {
-  if (!isObjectRecord(raw)) return undefined;
-  // Read each untrusted property once so a getter cannot pass validation and return a different value on copy.
-  const read = raw.read, write = raw.write;
-  const cache: CacheTokens = { ...(safeNonNegInt(read) ? { read } : {}), ...(safeNonNegInt(write) ? { write } : {}) };
-  return cache.read !== undefined || cache.write !== undefined ? cache : undefined;
-}
-
-/**
- * Pure prompt-usage extraction. The usage criterion is the observable one (`isValidReportedUsage`), so an unfinished or errored
- * `{0,0,0}` placeholder never becomes reported here either; legal zeros stay zeros. Any missing requirement gives `unavailable`.
- */
-export function extractPromptUsage(info: UsageInfo): PromptUsage {
-  const tokens = info.tokens;
-  if (!tokens || !isValidReportedUsage(info)) return { ...UNAVAILABLE_PROMPT };
-  const cache = isObjectRecord(tokens.cache) ? tokens.cache : undefined;
-  const input = tokens.input, read = cache?.read, write = cache?.write;
-  if (!safeNonNegInt(input) || !safeNonNegInt(read) || !Number.isSafeInteger(input + read)) return { ...UNAVAILABLE_PROMPT };
-  return { availability: 'reported', cacheRead: read, cacheWrite: safeNonNegInt(write) ? write : null, promptTokens: input + read };
-}
-
-/** Closed request kind of an RPC value; anything else (absent, old plugin, free text) is `unknown`. */
-export function resolveRequestKind(raw: unknown): ModelRequestKind {
-  return raw === 'primary' || raw === 'compaction' ? raw : 'unknown';
-}
-
-export interface RequestMaxTokensInput { hostCap?: unknown; requestMaxTokensObserved?: unknown; engineMaxTokens?: unknown; engineMaxTokensInvalid?: unknown }
-/**
- * Truth table of the request max-tokens facts. Only a complete observation (`requestMaxTokensObserved === true`, an explicit
- * `engineMaxTokens` value or null, a boolean-or-absent invalid flag, a legal host cap) is trusted; an incomplete or malformed
- * observation is `unobserved`, never guessed. Within a complete observation an explicit invalid flag wins over any engine value
- * (and an illegal engine value is invalid on its own); `effectiveMaxTokens` mirrors the plugin clamp.
- */
-function resolveRequestMaxTokens(input: RequestMaxTokensInput): RequestMaxTokensFacts {
-  const hostCap = safePositiveInt(input.hostCap) ? input.hostCap : null;
-  const unobserved: RequestMaxTokensFacts = { availability: 'unobserved', hostCap, engineMaxTokens: null, effectiveMaxTokens: null };
-  const flag = input.engineMaxTokensInvalid, engine = input.engineMaxTokens;
-  if (input.requestMaxTokensObserved !== true || hostCap === null || engine === undefined || (flag !== undefined && typeof flag !== 'boolean')) return unobserved;
-  if (flag === true) return { availability: 'invalid_engine_value', hostCap, engineMaxTokens: null, effectiveMaxTokens: hostCap };
-  if (engine === null) return { availability: 'host_cap_only', hostCap, engineMaxTokens: null, effectiveMaxTokens: hostCap };
-  if (safePositiveInt(engine)) return { availability: 'reported', hostCap, engineMaxTokens: engine, effectiveMaxTokens: Math.min(engine, hostCap) };
-  return { availability: 'invalid_engine_value', hostCap, engineMaxTokens: null, effectiveMaxTokens: hostCap };
-}
-
-/**
- * V20 §4.4: the engine's own `maxTokens` of one request is at or below `minOutputTokens`. Only a complete, reported engine value counts
- * (same truth table as `resolveRequestMaxTokens`); an absent, invalid or unobserved value is never read as saturated, and no token is estimated.
- */
-export function requestSaturated(input: Pick<RequestMaxTokensInput, 'requestMaxTokensObserved' | 'engineMaxTokens' | 'engineMaxTokensInvalid'>, minOutputTokens: number): boolean {
-  const flag = input.engineMaxTokensInvalid;
-  if (input.requestMaxTokensObserved !== true || (flag !== undefined && typeof flag !== 'boolean') || flag === true) return false;
-  return safePositiveInt(input.engineMaxTokens) && input.engineMaxTokens <= minOutputTokens;
-}
-/**
- * V20 §4.4: the session's last primary call was saturated and no compaction succeeded after it, so its history cannot shrink on its own.
- * Records are one session's, in admission order. A compaction call counts as successful only once settled `completed`.
- */
-export function continuationSaturated(records: readonly ModelCallRecord[], minOutputTokens: number): boolean {
-  let last: ModelCallRecord | undefined;
-  for (const r of records) if (r.requestKind === 'primary' && (!last || r.admitNo > last.admitNo)) last = r;
-  const limits = last?.requestMaxTokens;
-  if (!last || limits?.availability !== 'reported' || !safePositiveInt(limits.engineMaxTokens) || limits.engineMaxTokens > minOutputTokens) return false;
-  return !records.some(r => r.requestKind === 'compaction' && r.outcome === 'completed' && r.admitNo > last.admitNo);
-}
-
-/**
- * Monotonic merge of a later prompt-usage reading into a call record. A reading whose input differs from the bound observed input
- * is another stream state and is ignored; a reported value only ever gains a missing `cacheWrite`, and only from a reading with the
- * same input and cache.read, so counters of two different readings are never spliced together.
- */
-function mergePromptUsage(current: PromptUsage, next: PromptUsage, observedInput: number | null): PromptUsage {
-  if (next.availability !== 'reported') return current;
-  if (observedInput === null || next.promptTokens - next.cacheRead !== observedInput) return current;
-  if (current.availability !== 'reported') return next;
-  if (current.cacheWrite !== null || next.cacheWrite === null) return current;
-  if (current.promptTokens !== next.promptTokens || current.cacheRead !== next.cacheRead) return current;
-  return { ...current, cacheWrite: next.cacheWrite };
-}
-
-// -----------------------------------------------------------------------------------------------------------------
-// V19 Batch 4a: opt-in context-pressure warning evaluation over one execution's admitted calls (pure logic, no I/O).
-// The result is advisory only: it never refuses an admission or a resumed execution and never changes any budget.
-// -----------------------------------------------------------------------------------------------------------------
-
-export const CONTEXT_PRESSURE_TRIGGERS = ['ratio', 'low_max_tokens_repeated_length', 'both'] as const;
-export type ContextPressureTrigger = typeof CONTEXT_PRESSURE_TRIGGERS[number];
-export interface ContextPressureThresholds {
-  warnRatio?: number;
-  minMaxTokens?: number;
-}
-export interface ContextPressureDecisionFact {
-  promptTokens: number | null;
-  contextLimit: number | null;
-  ratio: number | null;
-  effectiveMaxTokens: number | null;
-  recommendFreshSession: true;
-}
-export interface ContextPressureEvaluation {
-  admitNo: number;
-  trigger: ContextPressureTrigger;
-  promptTokens: number | null;
-  contextLimit: number | null;
-  ratio: number | null;
-  effectiveMaxTokens: number | null;
-  lengthCalls: number;
-  decision: ContextPressureDecisionFact;
-}
-
-/**
- * Evaluates context pressure for one execution's records (already filtered to that execution by the caller).
- * Ratio uses the unrounded promptTokens/contextLimit against warnRatio (output ratio is rounded to 4 decimals);
- * the low-output-cap branch needs a reported engine value <= minMaxTokens and >= 2 length finishes in the same
- * execution, and requires the length finish itself to be engine-constrained so host caps are never mistaken for
- * context pressure. All single-call values in the result come from one anchor admission; fields are never spliced
- * across calls. Compaction calls are excluded, and so is everything up to the last succeeded compaction (V20). Returns undefined when unconfigured or nothing triggers.
- */
-export function evaluateContextPressure(records: readonly ModelCallRecord[], modelContextLimits: ReadonlyMap<string, number>, thresholds: ContextPressureThresholds): ContextPressureEvaluation | undefined {
-  const { warnRatio, minMaxTokens } = thresholds;
-  if (warnRatio === undefined && minMaxTokens === undefined) return undefined;
-  // V20 §4.3: a succeeded compaction shrank the history, so only the calls after the last one say anything about the current pressure.
-  const lastCompacted = records.findLastIndex(r => r.requestKind === 'compaction' && r.outcome === 'completed');
-  const turns = records.slice(lastCompacted + 1).filter(r => r.requestKind !== 'compaction');
-  if (turns.length === 0) return undefined;
-  const facts = turns.map(r => {
-    const promptTokens = r.promptUsage?.availability === 'reported' && safeNonNegInt(r.promptUsage.promptTokens) ? r.promptUsage.promptTokens : null;
-    let contextLimit: number | null = null;
-    if (typeof r.provider === 'string' && r.provider && typeof r.model === 'string' && r.model) {
-      const rawLimit = modelContextLimits.get(`${r.provider}/${r.model}`);
-      if (safePositiveInt(rawLimit)) contextLimit = rawLimit;
-    }
-    const rawRatio = promptTokens !== null && contextLimit !== null ? promptTokens / contextLimit : null;
-    const finiteRatio = rawRatio !== null && Number.isFinite(rawRatio) ? rawRatio : null;
-    const ratio = finiteRatio !== null ? Math.round(finiteRatio * 10_000) / 10_000 : null;
-    const limits = r.requestMaxTokens;
-    const effectiveMaxTokens = limits && safePositiveInt(limits.effectiveMaxTokens) ? limits.effectiveMaxTokens : null;
-    const engineConstrainedLowCap = minMaxTokens !== undefined
-      && limits?.availability === 'reported'
-      && safePositiveInt(limits.engineMaxTokens)
-      && limits.engineMaxTokens <= minMaxTokens
-      && effectiveMaxTokens !== null
-      && effectiveMaxTokens <= minMaxTokens;
-    return { r, promptTokens, contextLimit, rawRatio: finiteRatio, ratio, effectiveMaxTokens, engineConstrainedLowCap };
-  });
-  let bestRatio: (typeof facts)[number] | undefined;
-  if (warnRatio !== undefined) {
-    for (const f of facts) {
-      if (f.rawRatio === null || f.rawRatio < warnRatio) continue;
-      if (!bestRatio || f.rawRatio > bestRatio.rawRatio! || (f.rawRatio === bestRatio.rawRatio && f.r.admitNo > bestRatio.r.admitNo)) bestRatio = f;
-    }
-  }
-  const lengthCalls = turns.filter(r => r.finish === 'length').length;
-  let bestLowCap: (typeof facts)[number] | undefined;
-  if (minMaxTokens !== undefined && lengthCalls >= 2) {
-    for (const f of facts) {
-      if (f.r.finish !== 'length' || !f.engineConstrainedLowCap || f.effectiveMaxTokens === null) continue;
-      if (!bestLowCap || f.effectiveMaxTokens < bestLowCap.effectiveMaxTokens! || (f.effectiveMaxTokens === bestLowCap.effectiveMaxTokens && f.r.admitNo > bestLowCap.r.admitNo)) bestLowCap = f;
-    }
-  }
-  const anchor = bestRatio ?? bestLowCap;
-  if (!anchor) return undefined;
-  const trigger: ContextPressureTrigger = bestRatio && bestLowCap ? 'both' : bestRatio ? 'ratio' : 'low_max_tokens_repeated_length';
-  return {
-    admitNo: anchor.r.admitNo, trigger, promptTokens: anchor.promptTokens, contextLimit: anchor.contextLimit,
-    ratio: anchor.ratio, effectiveMaxTokens: anchor.effectiveMaxTokens, lengthCalls,
-    decision: { promptTokens: anchor.promptTokens, contextLimit: anchor.contextLimit, ratio: anchor.ratio, effectiveMaxTokens: anchor.effectiveMaxTokens, recommendFreshSession: true }
-  };
-}
-
-const HINT_PATTERNS: Array<[RegExp, ProviderErrorClass]> = [
-  [/context[ _-]?(?:overflow|length|window)|maximum context|too many tokens|prompt is too long/i, 'context_overflow'],
-  [/content[ _-]?filter|safety system|moderation/i, 'content_filter'],
-  [/rate[ _-]?limit|too many requests|quota/i, 'rate_limit'],
-  [/^auth$|unauthori[sz]ed|forbidden|invalid api key|authentication/i, 'auth'],
-  [/time[ _-]?d? ?out|timeout|etimedout|econnreset|econnrefused|socket|network|fetch failed|terminated|sse read/i, 'network_or_timeout'],
-  [/server[ _-]?error|overloaded|unavailable|bad gateway|internal/i, 'server_error'],
-  [/client[ _-]?error/i, 'client_error'],
-  [/output[ _-]?length/i, 'output_length'],
-  [/abort/i, 'aborted']
-];
-
-/** Explicit timeout evidence (distinct from non-timeout network resets like ECONNRESET or `SSE read failed: ECONNRESET`); never matches the enum string `network_or_timeout`. */
-const EXPLICIT_TIMEOUT_HINT = /time[ _-]?d?\s*out|etimedout|\btimeout\b/i;
-const isExplicitTimeoutHint = (v: unknown): boolean => typeof v === 'string' && v !== 'network_or_timeout' && EXPLICIT_TIMEOUT_HINT.test(v.slice(0, 2000));
 /** Caps the clock-skew tolerance on short limits so e.g. a 250 ms idle limit never treats a 1 ms reset as a stall. */
 const timingTolerance = (limit: number): number => Math.min(STALL_TOLERANCE_MS, Math.floor(limit / 4));
-
-/** Whitelisted classification; the hint is only matched, never stored or echoed. */
-export function classifyProviderError(errorName: unknown, statusCode: unknown, messageHint?: unknown): ProviderErrorClass {
-  switch (errorName) {
-    case 'ProviderAuthError': return 'auth';
-    case 'ContextOverflowError': return 'context_overflow';
-    case 'ContentFilterError': return 'content_filter';
-    case 'MessageOutputLengthError': return 'output_length';
-    case 'MessageAbortedError': return 'aborted';
-  }
-  const code = safeStatusCode(statusCode);
-  if (code !== null) {
-    if (code === 401 || code === 403) return 'auth';
-    if (code === 429) return 'rate_limit';
-    if (code === 408 || code === 504) return 'network_or_timeout';
-    if (code === 413) return 'context_overflow';
-    if (code >= 500) return 'server_error';
-    if (code >= 400) return 'client_error';
-  }
-  if (typeof messageHint === 'string' && messageHint) {
-    const hint = messageHint.slice(0, 2000);
-    for (const [pattern, cls] of HINT_PATTERNS) if (pattern.test(hint)) return cls;
-  }
-  return 'unknown';
-}
-
-export function safeStatusCode(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 100 && value <= 599 ? value : null;
-}
-const safeId = (value: unknown): string | null => typeof value === 'string' && /^[\w.-]{1,128}$/.test(value) ? value : null;
-const safeTime = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
-const safeAttempt = (value: unknown): number | null => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000 ? value : null;
-const safeFinish = (value: unknown): string | null => typeof value === 'string' && /^[a-z][a-z_-]{0,31}$/.test(value) ? value : null;
-const safeErrorName = (value: unknown): string | null => typeof value === 'string' && /^[A-Za-z][A-Za-z]{0,63}$/.test(value) ? value : null;
-
-export interface ObservedUsage { availability: 'reported' | 'unavailable'; input: number | null; output: number | null; reasoning: number | null }
-
-export interface ModelCallRecord {
-  admitNo: number;
-  sessionID: string;
-  role: string;
-  provider: string | null;
-  model: string | null;
-  userMessageID: string | null;
-  assistantMessageID: string | null;
-  startedAt: number;
-  /** First OpenCode stream part/delta event seen by the host; not the HTTP response-header time. */
-  firstActivityAt: number | null;
-  lastActivityAt: number;
-  endedAt: number | null;
-  durationMs: number | null;
-  outcome: ModelCallOutcome | null;
-  timeoutSource: TimeoutSource;
-  providerErrorClass: ProviderErrorClass | null;
-  httpStatusCode: number | null;
-  retryAttempts: number;
-  cancelled: boolean;
-  finish: string | null;
-  observedUsage: ObservedUsage;
-  /** V19 A1 observation only; optional so records built before V19 (and their consumers) keep their shape. */
-  promptUsage?: PromptUsage;
-  requestMaxTokens?: RequestMaxTokensFacts;
-  requestKind?: ModelRequestKind;
-  /** V19 Batch 4a: host Execution.ref bound at model.call admission for child executions; omitted for root or unbound calls. */
-  executionRef?: string;
-}
 
 interface Internal extends Omit<ModelCallRecord, 'executionRef'> {
   promptUsage: PromptUsage;
@@ -394,64 +106,6 @@ interface Internal extends Omit<ModelCallRecord, 'executionRef'> {
    * `lastActivityAt` like any delta and never sets this flag, so the host idle check stays active during argument streaming.
    */
   streamingToolCall: boolean;
-}
-
-export type ModelEvent =
-  | { kind: 'status'; status: 'idle' | 'busy' | 'retry'; attempt?: number; next?: number; hint?: string; timeoutHint?: boolean; statusCode?: number }
-  | { kind: 'session_error'; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean }
-  | { kind: 'message'; messageID: string; parentID?: string; created?: number; completed?: number; finish?: string; errorName?: string; statusCode?: number;
-      isRetryable?: boolean; hint?: string; timeoutHint?: boolean; tokens?: { input: number; output: number; reasoning: number; cache?: CacheTokens } }
-  | { kind: 'retry_part'; messageID?: string; attempt?: number; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean }
-  | { kind: 'stream_activity'; messageID?: string; partType?: string }
-  /** V20 §4.3: terminal fact of the engine's compaction (no summary text, no message id); it only ever concerns the session's latest compaction call. */
-  | { kind: 'compaction'; status: 'ended' | 'failed'; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean;
-      tokens?: { input: number; output: number; reasoning: number; cache?: CacheTokens } };
-
-/** Sanitizes an untrusted plugin payload into a ModelEvent; anything unknown is dropped. */
-export function parseModelEvent(raw: unknown): ModelEvent | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const b = raw as Record<string, unknown>;
-  const hint = typeof b.hint === 'string' ? classifyProviderError(undefined, undefined, b.hint) : undefined;
-  const timeoutHint = b.timeoutHint === true || isExplicitTimeoutHint(b.hint);
-  const common = { ...(safeErrorName(b.errorName) ? { errorName: safeErrorName(b.errorName)! } : {}),
-    ...(safeStatusCode(b.statusCode) !== null ? { statusCode: safeStatusCode(b.statusCode)! } : {}),
-    ...(typeof b.isRetryable === 'boolean' ? { isRetryable: b.isRetryable } : {}), ...(hint && hint !== 'unknown' ? { hint } : {}),
-    ...(timeoutHint ? { timeoutHint: true } : {}) };
-  switch (b.kind) {
-    case 'status': {
-      if (b.status !== 'idle' && b.status !== 'busy' && b.status !== 'retry') return undefined;
-      return { kind: 'status', status: b.status, ...(safeAttempt(b.attempt) !== null ? { attempt: safeAttempt(b.attempt)! } : {}),
-        ...(safeTime(b.next) !== null ? { next: safeTime(b.next)! } : {}), ...(common.hint ? { hint: common.hint } : {}),
-        ...(common.timeoutHint ? { timeoutHint: true } : {}),
-        ...(common.statusCode !== undefined ? { statusCode: common.statusCode } : {}) };
-    }
-    case 'session_error': return { kind: 'session_error', ...common };
-    case 'message': {
-      const messageID = safeId(b.messageID);
-      if (!messageID) return undefined;
-      const t = b.tokens && typeof b.tokens === 'object' ? b.tokens as UsageInfo['tokens'] : undefined;
-      return { kind: 'message', messageID, ...(safeId(b.parentID) ? { parentID: safeId(b.parentID)! } : {}),
-        ...(safeTime(b.created) !== null ? { created: safeTime(b.created)! } : {}), ...(safeTime(b.completed) !== null ? { completed: safeTime(b.completed)! } : {}),
-        ...(safeFinish(b.finish) ? { finish: safeFinish(b.finish)! } : {}), ...common,
-        ...(validTokens(t) ? { tokens: messageTokens(t) } : {}) };
-    }
-    case 'retry_part': return { kind: 'retry_part', ...(safeId(b.messageID) ? { messageID: safeId(b.messageID)! } : {}),
-      ...(safeAttempt(b.attempt) !== null ? { attempt: safeAttempt(b.attempt)! } : {}), ...common };
-    case 'stream_activity': return { kind: 'stream_activity', ...(safeId(b.messageID) ? { messageID: safeId(b.messageID)! } : {}),
-      ...(typeof b.partType === 'string' && /^[a-z][a-z_-]{0,31}$/.test(b.partType) ? { partType: b.partType } : {}) };
-    case 'compaction': {
-      if (b.status !== 'ended' && b.status !== 'failed') return undefined;
-      const t = b.tokens && typeof b.tokens === 'object' ? b.tokens as UsageInfo['tokens'] : undefined;
-      return { kind: 'compaction', status: b.status, ...common, ...(validTokens(t) ? { tokens: messageTokens(t) } : {}) };
-    }
-    default: return undefined;
-  }
-}
-
-/** Whitelisted message tokens: the three observable counters plus sanitized cache counters (omitted when none is legal). */
-function messageTokens(t: { input: number; output: number; reasoning: number; cache?: unknown }): NonNullable<Extract<ModelEvent, { kind: 'message' }>['tokens']> {
-  const cache = sanitizeCacheTokens(t.cache);
-  return { input: t.input, output: t.output, reasoning: t.reasoning, ...(cache ? { cache } : {}) };
 }
 
 export interface SessionStatusLike { type?: string; attempt?: unknown; message?: unknown; next?: unknown }
