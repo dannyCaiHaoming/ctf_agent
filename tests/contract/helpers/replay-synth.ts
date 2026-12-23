@@ -16,6 +16,17 @@ export const CHALLENGE = `chal-${MARK}`;
 
 export type Row = Record<string, any>;
 interface LogOptions { allow?: boolean; reason?: string }
+interface LoggableRun { state: Row; log(t: number, op: string, session: string, role: string, detail: Row): number }
+
+/** The host stop events and terminal state of a completed synthetic run. */
+export function finishRun(r: LoggableRun): void {
+  r.log(30, 'stop_marked', 'root', 'coordinator', { reason: 'completed' });
+  r.log(31, 'stop_enumerated', 'root', 'coordinator', { sessions: ['root'] });
+  r.state.status = 'completed'; r.state.stopReason = 'completed';
+  r.state.timeline = [{ t: 0, event: 'start' }, { t: 67, event: 'root_idle' }, { t: 74, event: 'opencode_closed' }];
+}
+export const criticLog = (r: LoggableRun, t: number, detail: Row = {}) =>
+  r.log(t, 'progress.note', 'critic-1', 'recovery-critic', { challenge: CHALLENGE, stage: 'recovery', route: 'continue', summary: 'synthetic review', ...detail });
 
 export function check(dirs: string[], flags: string[], format: 'json' | 'md' = 'json') {
   const r = spawnSync('python3', ['-B', '-I', SCRIPT, 'check', ...dirs, '--format', format, ...flags], { encoding: 'utf8' });

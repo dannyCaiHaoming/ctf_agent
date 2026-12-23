@@ -458,7 +458,7 @@ host 綁定可信 outcome、Verifier judgment 與 end reason；模型只解釋�
 **r18 結果與修正（無模型，2026-11-04）：** 放寬後的真實批次（r18）仍沒有產出 lesson，原因不在字數上限，證據與修正見 [R8 記錄](../../gates/recon-context-interface-20261031/r8-learning-parse-output-cap.json)。
 - **多餘欄位：** A 的 lesson 回應結構完整，每條只多一個值為 `null` 的欄位，被 `.strict()` 整組拒收。現在解析模型回應時丟棄 schema 以外的欄位（含巢狀），被丟棄的鍵路徑（不含值）寫入該次請求的 receipt（`dropped_keys`）與學習報告。存儲與讀取的 schema 仍是 `.strict()`；缺必填欄位、類型錯誤、數量與長度越界、來源綁定仍然拒收。
 - **輸出上限：** B 的 episode 以 `finish=length` 截斷，輸出 1,889 加 reasoning 2,207 剛好是寫死的 4,096。現在上限取當前模型在 OpenCode 設定中的 `limit.output`，沒有時用 8,000（r18 所用模型的設定值）；仍受剩餘學習預算約束，預算不足時按原規則報 `learning budget exhausted`。模型上限低於 6,000 時，發請求前就以可讀原因失敗，不白花一次請求：合法 episode 最長約 27k 字元（約 7k token），reasoning 與輸出共用同一上限，6,000 是在不放寬任何字數上限的前提下可接受的下限。`finish=length` 仍 fail-closed，不重試。
-- **重學習：** 已存的失敗 episode 可用手動腳本 `tests/manual/relearn-episodes.ts` 在經驗庫副本上重設並重跑；沒有顯式傳入預算參數時只輸出請求數與預留估算，不調用模型。
+- **重學習：** 已存的失敗 episode 可用手動腳本 `tests/manual/relearn-episodes.ts` 在經驗庫副本上重設並重跑；沒有顯式傳入預算參數時只輸出請求數與預留估算，不調用模型。（該腳本已於 2026-12-23 移除，見 git 歷史。）
 
 **r19 結果與修正（2026-11-04）：** 證據見 [r17–r19 真實批次](../../gates/recon-context-interface-20261031/real-r17-r19.json)。
 - **A：** episode 與 lesson 都以 `finish=stop` 完成，3 條 lesson 入庫，沒有多餘欄位。

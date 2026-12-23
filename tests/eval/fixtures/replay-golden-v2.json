@@ -1,0 +1,192 @@
+{
+  "runs": [
+    {
+      "run": "golden-run",
+      "hasAudit": true,
+      "hasProgress": true,
+      "solved": false,
+      "submissions": 0,
+      "status": "completed",
+      "stopReason": "completed",
+      "usage": {
+        "availability": "reported",
+        "observableTokens": 16,
+        "lowerBound": false
+      },
+      "revision": {
+        "commit": null,
+        "productDirty": null,
+        "configSha256": null
+      },
+      "critic": {
+        "notes": 0,
+        "views": 0,
+        "viewsGt8k": 0,
+        "maxChars": 0,
+        "truncatedViews": 0,
+        "firstTruncatedSeq": null,
+        "shortRowViews": 0,
+        "skipReviewFlagged": 0
+      },
+      "closures": {
+        "total": 0,
+        "byReason": {},
+        "anomalyZeroCritic": false
+      },
+      "dispatches": {
+        "domain-solver": 0,
+        "recovery-critic": 0,
+        "engineer": 0,
+        "verifier": 0
+      },
+      "skillDelivery": {
+        "refsDeliveredEvents": 0,
+        "undeliveredHints": 0
+      },
+      "testedNonExec": {
+        "events": 0,
+        "testedPremiseEntries": 0,
+        "distinctEntryIds": 0,
+        "terminalUnsupersededIds": 0,
+        "firstSeq": null
+      },
+      "tools": {
+        "reconNoteDenied": 0,
+        "httpBatchOk": 0,
+        "httpBatchDenied": 0,
+        "callbackCreateOk": 0,
+        "callbackCreateDenied": 0
+      },
+      "denialsByReason": {},
+      "transport": {
+        "heartbeatEvents": 0,
+        "rpcErrorCount": 0,
+        "firstRpcErrorSeq": null
+      },
+      "replayMetrics": {
+        "schema": "replay-metrics/v2",
+        "sources": {
+          "state": "ok",
+          "completion": "ok",
+          "audit": "ok",
+          "progress": "ok",
+          "modelCalls": "ok",
+          "toolResources": "ok"
+        },
+        "quality": {
+          "truncation": {
+            "status": "complete",
+            "codes": []
+          },
+          "jobBurn": {
+            "status": "complete",
+            "codes": []
+          },
+          "evidenceReadability": {
+            "status": "complete",
+            "codes": []
+          },
+          "scopeAndProvenance": {
+            "status": "complete",
+            "codes": []
+          },
+          "postCriticWrites": {
+            "status": "complete",
+            "codes": []
+          },
+          "stopReadiness": {
+            "status": "complete",
+            "codes": []
+          },
+          "knowledgeFunnel": {
+            "status": "complete",
+            "codes": []
+          },
+          "contextPressure": {
+            "status": "unavailable",
+            "codes": [
+              "field_absent"
+            ]
+          }
+        },
+        "truncation": {
+          "totalCalls": 1,
+          "lengthCalls": 0,
+          "emptyOutputLengthCalls": 0,
+          "byRole": {
+            "coordinator": {
+              "total": 1,
+              "length": 0
+            }
+          },
+          "emptyChildCompletions": 0
+        },
+        "jobBurn": {
+          "admitted": 1,
+          "maxToolJobs": 2,
+          "exhaustedAtElapsedMs": null,
+          "maxSingleExecutionShare": 1.0,
+          "postExhaustionHttpCalls": 0
+        },
+        "evidenceReadability": {
+          "criticArtifactSourceDenials": 0,
+          "criticLaterRecoveredReads": 0,
+          "workspacePathDenials": 0,
+          "beforeExecuteMismatches": 0
+        },
+        "scopeAndProvenance": {
+          "refutationsMissingScope": 0,
+          "testedNonExecEntries": 0,
+          "supportedHypothesesFileOnly": 0,
+          "openHypothesesWithoutTest": 0,
+          "staticAnalystZeroRefCaps": 0
+        },
+        "postCriticWrites": {
+          "lastCriticSeqCount": 0,
+          "postCriticEntryIds": 0,
+          "postCriticClosedQuestionIds": 0,
+          "skipReviewUsedWithActiveChannels": false
+        },
+        "stopReadiness": {
+          "status": "ready",
+          "stopReason": "completed",
+          "remainingMsAtStop": 60000,
+          "observableTokensUsed": 16,
+          "maxObservableTokens": 1000,
+          "zeroCandidateEarlyStop": true,
+          "activeChannelsAtStop": false,
+          "blockers": {}
+        },
+        "knowledgeFunnel": {
+          "installedRefs": 2,
+          "suggested": 1,
+          "delivered": 1,
+          "read": 1,
+          "suggestedDelivered": 1,
+          "suggestedRead": 1,
+          "rates": {
+            "delivery": 0.5,
+            "read": 1
+          },
+          "postDeliveryEvents": {
+            "newToolFamilies": 0,
+            "workbookEntries": 1,
+            "hypothesesWithTest": 0
+          },
+          "appliedProxyObserved": false
+        },
+        "contextPressure": {
+          "maxPromptTokens": null,
+          "totalCacheReadTokens": null,
+          "callsWithPromptUsage": null,
+          "promptUsageUnavailableCalls": null,
+          "minEffectiveMaxTokens": null,
+          "maxTokensUnavailableCalls": null,
+          "invalidEngineMaxTokensCalls": null,
+          "compactionCalls": null,
+          "contextPressureEvents": null
+        }
+      }
+    }
+  ]
+}

@@ -6,11 +6,8 @@ import type {
 } from '../../apps/launcher/src/control-service.js';
 import { coordinatorView, isWorkbookSlotVisibleToRole, workbookView, DISPATCH_REFERENCES_GUIDANCE, DISPATCH_REFERENCES_MAX_BYTES, type DispatchReferenceRole } from '../../apps/launcher/src/workbook.js';
 import {
-  MANAGED_TOOL_DESCRIPTIONS, MANAGED_TOOL_NAMES, STRICT_TOOLS, managedToolId
+  MANAGED_TOOL_NAMES, managedToolId
 } from '../../apps/opencode-plugin/src/index.js';
-import {
-  DESCRIBED_TOOLS, DESCRIPTION_BUDGET, STRICT_TOOLS_EXPECTED
-} from './helpers/contract-expectations.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { messageOf } from './helpers/control-service-harness.js';
 import {
@@ -19,7 +16,7 @@ import {
 import { presentedRecords } from './helpers/skill-fixtures.js';
 import { RUN, buildPure, createB3cFixture, entryById, pureRow } from './helpers/dispatch-reference-fixture.js';
 import { internalsOf } from './helpers/control-service-internals.js';
-import { descriptionViews, domainSolverAllowed, withFocus } from './helpers/tool-description-views.js';
+import { withFocus } from './helpers/tool-description-views.js';
 
 // V19 Batch 3c (B1): structured challenge.assign focus_ids and host-authoritative dispatch_references.
 // Synthetic data only; no model, no container, no network.
@@ -41,13 +38,11 @@ const EXPECTED_CONTROL_RUNTIME_EXPORTS = [
 ].sort();
 
 // ---------------------------------------------------------------------------------------------------------------
-// T01: plugin schema and 608 B description budget
+// T01: plugin schema and zero-RPC refusal
 // ---------------------------------------------------------------------------------------------------------------
 
-describe('V19 B3c T01: plugin schema, zero-RPC refusal and 608 B description budget', () => {
+describe('V19 B3c T01: plugin schema and zero-RPC refusal', () => {
   const plugin = createPluginHarness({ ...CONTROL, tools: [...MANAGED_TOOL_NAMES] });
-  const { description, sumBytes } = descriptionViews(plugin);
-
   it('accepts omitted and valid 1..12 positive safe integer arrays', () => {
     const good = [undefined, [1], [3, 1, 2], Array.from({ length: 12 }, (_, i) => i + 1), [Number.MAX_SAFE_INTEGER], [5, 2, 5]];
     for (const value of good) expect(acceptsArgs('challenge.assign', withFocus(value)), JSON.stringify(value)).toBe(true);
@@ -77,26 +72,6 @@ describe('V19 B3c T01: plugin schema, zero-RPC refusal and 608 B description bud
       }
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally { fetchSpy.mockRestore(); }
-  });
-
-  it('keeps the exact 608 B description, all contract phrases and the 11,151/11,264 B and 6,785/6,800 B budgets', () => {
-    const text = description('challenge.assign');
-    expect(Buffer.byteLength(text, 'utf8')).toBe(608);
-    expect(Buffer.byteLength(text, 'utf8')).toBe(DESCRIPTION_BUDGET.challengeAssignBytes);
-    for (const phrase of [
-      'again each resume', 'verifier needs version', 'optional focus_ids 1-12 workbook ids, not verifier, for host view',
-      'publishes its own candidate package', 'opt-in static-analyst is read-only and may run in parallel',
-      'Declare engineer only when the challenge workbook already has a proposed candidate and engineer enabled',
-      'goes to domain-solver (recon is disabled by the default product config', 'disabled roles are refused',
-      'At most one pending or running domain-solver per challenge', 'A prompt is not authorization'
-    ]) expect(text).toContain(phrase);
-    expect(text).not.toContain('Recon only:');
-    expect([...STRICT_TOOLS].sort()).toEqual([...STRICT_TOOLS_EXPECTED].sort());
-    expect(sumBytes(DESCRIBED_TOOLS)).toBe(11_151);
-    expect(sumBytes(DESCRIBED_TOOLS)).toBeLessThanOrEqual(DESCRIPTION_BUDGET.describedTotalMaxBytes);
-    expect(sumBytes(domainSolverAllowed())).toBe(6_785);
-    expect(sumBytes(domainSolverAllowed())).toBeLessThanOrEqual(DESCRIPTION_BUDGET.domainSolverMaxBytes);
-    expect(Object.keys(MANAGED_TOOL_DESCRIPTIONS).sort()).toEqual([...DESCRIBED_TOOLS].sort());
   });
 });
 

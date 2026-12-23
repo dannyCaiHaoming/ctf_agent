@@ -60,6 +60,7 @@ export interface ControlHarnessOptions {
   deployment?: ControlOptions['deployment'];
   callbackBackend?: ControlOptions['callbackBackend'];
   callbackToken?: string;
+  createHttpTools?: ControlOptions['createHttpTools'];
   context?: ControlOptions['context'];
   completionJudges?: ControlOptions['completionJudges'];
   isolationNoticeAckMs?: number;
@@ -175,6 +176,7 @@ export function createControlHarness(temp: TempCleanup, options: ControlHarnessO
     ...(options.deployment !== undefined ? { deployment: options.deployment } : {}),
     ...(options.callbackBackend !== undefined ? { callbackBackend: options.callbackBackend } : {}),
     ...(options.callbackToken !== undefined ? { callbackToken: options.callbackToken } : {}),
+    ...(options.createHttpTools !== undefined ? { createHttpTools: options.createHttpTools } : {}),
     ...(options.context !== undefined ? { context: options.context } : {}),
     ...(options.completionJudges !== undefined ? { completionJudges: options.completionJudges } : {}),
     ...(options.isolationNoticeAckMs !== undefined ? { isolationNoticeAckMs: options.isolationNoticeAckMs } : {}),

@@ -19,7 +19,7 @@ vi.mock('node:http', async importOriginal => {
     : (real.request as (...a: unknown[]) => unknown)(...args) };
 });
 
-import { ControlDenied } from '../../apps/launcher/src/control-service.js';
+import { ControlDenied, type ControlOptions } from '../../apps/launcher/src/control-service.js';
 import { CookieJar, createHttpTools, HttpRefused, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_SAVED_BODY, MAX_HEADER_VALUE, MAX_REDIRECTS } from '../../apps/launcher/src/http-tools.js';
 import { readWorkspaceBytes, type WorkspaceRoots } from '../../apps/launcher/src/workspace-tools.js';
 
@@ -28,7 +28,7 @@ import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createControlFixture, listenHttp, listenOn, localCallbackBackend, realTempDir, createMvp1Control } from './helpers/http-and-callback-harness.js';
 import { deferred } from './helpers/async-utils.js';
-import { internalsOf, replaceInternal } from './helpers/control-service-internals.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // http.request adapter contracts (G-V4 and later), the MVP-1 §2.2.2 CookieJar / redirect hygiene and the V8-1B connection reset
 // diagnostics (V17-P3). Synthetic data and loopback listeners only; no model, no container, no external network. The file-level
@@ -893,9 +893,9 @@ const httpRefusal = (promise: Promise<unknown>) => promise.then(() => { throw ne
 const resetError = (code = 'ECONNRESET') => Object.assign(new Error('synthetic'), { code });
 
 /** V8 control fixture: one domain-solver `ds` on challenge `web` with the given target, local callbacks and http.batch on. */
-async function v8Control(target: string) {
+async function v8Control(target: string, createTools?: ControlOptions['createHttpTools']) {
   const { service, dispatch, exec: run } = await createControlFixture(temp, {
-    runId: 'run-v8', store: false,
+    runId: 'run-v8', store: false, createHttpTools: createTools,
     budget: { maxModelCalls: 100, maxObservableTokens: 1_000_000, allowHttpBatch: true } as never,
     challenges: [{ id: 'web', target }],
     deployment: { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', advertiseHost: '127.0.0.1' } },
@@ -1064,9 +1064,7 @@ describe('V8-1B host and plugin surfaces', () => {
 
   it('a connection reset without diagnostics keeps the former shapes', async () => {
     const target = 'http://127.0.0.1:9';
-    const { service, exec } = await v8Control(target);
-    const real = internalsOf(service).httpAdapter.bind(service);
-    replaceInternal(service, 'httpAdapter', (...args: Parameters<typeof real>) => ({ ...real(...args), adapter: { request: async () => { throw new HttpRefused('connection reset'); } } }));
+    const { exec } = await v8Control(target, () => ({ request: async () => { throw new HttpRefused('connection reset'); } }) as never);
     const { results } = await exec('http.batch', { requests: [{ url: `${target}/a` }, { url: `${target}/b` }] });
     expect(results).toEqual([{ ok: false, error: 'connection reset' }, { ok: false, error: 'connection reset' }]);
     const error = await exec('http.request', { url: `${target}/a` }).then(() => undefined, e => e as ControlDenied);
@@ -1075,12 +1073,10 @@ describe('V8-1B host and plugin surfaces', () => {
 
   it('a reset raised after the operation was stopped gets neither hint nor audit diagnostics', async () => {
     const target = 'http://127.0.0.1:9';
-    const { service, exec } = await v8Control(target);
-    const real = internalsOf(service).httpAdapter.bind(service);
-    replaceInternal(service, 'httpAdapter', ((...args: Parameters<typeof real>) => ({ ...real(...args), adapter: { request: async (_a: unknown, op: { controller: AbortController }) => {
+    const { service, exec } = await v8Control(target, () => ({ request: async (_a: unknown, op: { controller: AbortController }) => {
       op.controller.abort('cancelled');
       throw new HttpRefused('connection reset', { phase: 'write', durationMs: 1, bytesReceived: 0 });
-    } } })) as never);
+    } }) as never);
     const error = await exec('http.request', { url: `${target}/a` }).then(() => undefined, e => e as ControlDenied);
     expect(error).toBeInstanceOf(ControlDenied);
     expect(error?.message).not.toContain('phase=');

@@ -210,6 +210,7 @@ export interface ControlFixtureOptions {
   targetClock?: () => number;
   targetProbe?: ControlOptions['targetProbe'];
   httpMonotonicNow?: () => number;
+  createHttpTools?: ControlOptions['createHttpTools'];
   context?: ControlOptions['context'];
   toolMounts?: ControlOptions['toolMounts'];
   /** Only passed to ControlService when set, so its own default stays observable. */
@@ -275,6 +276,7 @@ export function createControlFixture(temp: TempCleanup, options: ControlFixtureO
     ...(options.targetClock ? { targetClock: options.targetClock } : {}),
     ...(options.targetProbe ? { targetProbe: options.targetProbe } : {}),
     ...(options.httpMonotonicNow ? { httpMonotonicNow: options.httpMonotonicNow } : {}),
+    ...(options.createHttpTools ? { createHttpTools: options.createHttpTools } : {}),
     ...(options.context ? { context: options.context } : {}),
     ...(options.toolMounts ? { toolMounts: options.toolMounts } : {}),
     ...(options.maxConcurrentSolversPerChallenge !== undefined ? { maxConcurrentSolversPerChallenge: options.maxConcurrentSolversPerChallenge } : {})

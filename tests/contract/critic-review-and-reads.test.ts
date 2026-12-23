@@ -4,8 +4,8 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { ArtifactPublisher, type ArtifactSource } from '../../apps/launcher/src/artifact-tools.js';
-import { HttpRefused } from '../../apps/launcher/src/http-tools.js';
-import { buildCriticHistory, ControlDenied, type ControlService, CRITIC_ARTIFACT_PAGE_BYTES, CRITIC_HISTORY_MAX_BYTES, CRITIC_SETTLED_READ_GENERIC_HINT, fitCriticHistory, sanitizeCriticArtifactText, SOLVER_TOOLS, type CriticHistoryProjectionEntry, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { createHttpTools, HttpRefused } from '../../apps/launcher/src/http-tools.js';
+import { buildCriticHistory, ControlDenied, type ControlOptions, type ControlService, CRITIC_ARTIFACT_PAGE_BYTES, CRITIC_HISTORY_MAX_BYTES, CRITIC_SETTLED_READ_GENERIC_HINT, fitCriticHistory, sanitizeCriticArtifactText, SOLVER_TOOLS, type CriticHistoryProjectionEntry, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
 import { digest } from '../../apps/launcher/src/investigation-context.js';
@@ -15,7 +15,7 @@ import { loopbackTarget } from './helpers/loopback-target.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
 import { messageOf, jsonBytes, buildControlService } from './helpers/control-service-harness.js';
 import { bindWorking, createStubService, createToolCaller, dispatchTranscript, storeIn } from './helpers/bound-service.js';
-import { internalsOf, replaceInternal, spyOnInternal } from './helpers/control-service-internals.js';
+import { internalsOf, spyOnInternal } from './helpers/control-service-internals.js';
 
 // Recovery Critic review and reads (V17-P2): V8-2 critic_history, bytesForRun, Critic artifact.read and sanitize; V9-2 zero-note
 // Critic and V9-3 unpublished-resource hint; V14-2C opt-in settled-output reads. The zero-note reminder at challenge.assign, the r35
@@ -654,8 +654,8 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
 const SETTLED_RUN = 'critic-run', SECRET = 'synthetic-v14-secret-0123456789';
 
 /** Native dispatch path: `dispatch` registers the task call that names the child session, then the child's first message binds it. */
-function settledFixture({ budget = {} as Partial<RunBudget>, url = null as string | null, promptAsync = async (_input: any): Promise<unknown> => ({ data: undefined }) } = {}) {
-  const f = createNativeFixture(temp, { runId: SETTLED_RUN, budget, url, ids: ['X', 'Y'], redactions: [SECRET], isolationNoticeAckMs: 1000, promptAsync });
+function settledFixture({ budget = {} as Partial<RunBudget>, url = null as string | null, promptAsync = async (_input: any): Promise<unknown> => ({ data: undefined }), createHttpTools = undefined as ControlOptions['createHttpTools'] } = {}) {
+  const f = createNativeFixture(temp, { runId: SETTLED_RUN, budget, url, ids: ['X', 'Y'], redactions: [SECRET], isolationNoticeAckMs: 1000, promptAsync, harness: { createHttpTools } });
   return { ...f, notice: f.failedNotice };
 }
 
@@ -677,8 +677,8 @@ describe('V14-2C Recovery Critic reads of settled output: off', { timeout: 20_00
 
 describe('V14-2C Recovery Critic reads of settled output: on', { timeout: 20_000 }, () => {
   const budget = { allowCriticSettledOutputRead: true }, GENERIC = `denied: artifact source. ${CRITIC_SETTLED_READ_GENERIC_HINT}`;
-  async function critic(extra: Partial<RunBudget> = {}) {
-    const f = settledFixture({ url: await loopbackTarget(temp, SECRET), budget: { ...budget, ...extra } });
+  async function critic(extra: Partial<RunBudget> = {}, createTools?: ControlOptions['createHttpTools']) {
+    const f = settledFixture({ url: await loopbackTarget(temp, SECRET), budget: { ...budget, ...extra }, createHttpTools: createTools });
     await f.dispatch('s'); await f.dispatch('critic', { role: 'recovery-critic' });
     return f;
   }
@@ -742,20 +742,18 @@ describe('V14-2C Recovery Critic reads of settled output: on', { timeout: 20_000
     { late: true, batchResult: 'timeout' },
     { late: false, batchResult: 'completed' },
   ])('a batch with a timed-out item settles as $batchResult (deadline passed: $late)', async ({ late, batchResult }) => {
-    const f = await critic({ allowHttpBatch: true });
-    const url = internalsOf(f.c).options.challenges![0]!.target!.url as string;
-    const real = internalsOf(f.c).httpAdapter.bind(f.c);
     let answered: Promise<unknown> | undefined;
-    replaceInternal(f.c, 'httpAdapter', ((...args: Parameters<typeof real>) => {
-      const made = real(...args);
-      return { ...made, adapter: { request: async (input: { url: string }, operation: { deadline: number }) => {
-        if (!input.url.endsWith('/hold')) return (answered = made.adapter.request(input, operation as never));
+    const f = await critic({ allowHttpBatch: true }, options => {
+      const made = createHttpTools(options);
+      return { ...made, request: async (input: Parameters<typeof made.request>[0], operation) => {
+        if (!String(input.url).endsWith('/hold')) return (answered = made.request(input, operation)) as ReturnType<typeof made.request>;
         await answered;
         // 同步忙等：回到事件迴圈之前整批計時器無法觸發。
-        while (late && Date.now() < operation.deadline) { /* spin */ }
+        while (late && Date.now() < operation!.deadline!) { /* spin */ }
         throw new HttpRefused('timeout');
-      } } };
-    }) as never);
+      } };
+    });
+    const url = internalsOf(f.c).options.challenges![0]!.target!.url as string;
     const reply = await f.exec('s', 'http.batch', { requests: ['one', 'hold'].map(path => ({ url: `${url}/${path}` })), timeout_ms: 1500 });
     expect(reply.results[1]).toEqual({ ok: false, error: 'timeout' });
     expect(f.c.resourceSnapshot().filter(r => r.tool === 'http.batch').map(r => r.result)).toEqual([batchResult]);

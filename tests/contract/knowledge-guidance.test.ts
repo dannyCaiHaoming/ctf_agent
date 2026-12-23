@@ -5,7 +5,7 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createServer, type RequestListener } from 'node:http';
 import { join } from 'node:path';
-import { type ControlService } from '../../apps/launcher/src/control-service.js';
+import { type ControlOptions, type ControlService } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { HttpRefused } from '../../apps/launcher/src/http-tools.js';
 import { formatMethodIndex, loadInstalledSkills, METHOD_INDEX_MAX_BYTES } from '../../apps/launcher/src/method-index.js';
@@ -25,7 +25,7 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { copyRealSkillsTo, lastPresentedDetail, loadRealInstalledSkills, presentContext, REPO_ROOT } from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody, jsonBytes, buildControlService } from './helpers/control-service-harness.js';
 import { bindWorking, createStubService, dispatchTranscript, storeIn } from './helpers/bound-service.js';
-import { internalsOf, replaceInternal } from './helpers/control-service-internals.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Knowledge guidance (V17-P4): V3-P2 offline knowledge candidates, V5-1 Web knowledge guidance and V9-4 generic Web routing.
 // Synthetic, inert sample bytes and offline services only; no model, no container, no target service.
@@ -134,6 +134,8 @@ describe('V3-P2 detector: seven synthetic material classes', () => {
       'statement.md': 'Read notes.txt and count how many lines mention apples. Reply with the number only.',
       'notes.txt': 'I like apples.\nBananas are yellow.\nApples and pears.\nThe weather is nice today.\n'
     })).toBeUndefined();
+    // 含非 ASCII 字元的文字不判為編碼，即使其餘字元都是十六進位。
+    expect(await detect({ 'notes.txt': `é${'4f6666c96e655f68'.repeat(3)}\n` })).toBeUndefined();
   });
 });
 
@@ -851,7 +853,7 @@ async function server(handler: RequestListener) {
   cleanup.register(() => new Promise<void>(r => { s.close(() => r()); s.closeAllConnections(); }));
   return `http://127.0.0.1:${(s.address() as { port: number }).port}`;
 }
-async function httpFixture(target: string) {
+async function httpFixture(target: string, createHttpTools?: ControlOptions['createHttpTools']) {
   const dir = makeTempDir('v5-http-');
   const materialsDir = join(dir, 'W', 'materials');
   mkdirSync(materialsDir, { recursive: true });
@@ -865,7 +867,7 @@ async function httpFixture(target: string) {
     }
   };
   const c: ControlService = buildControlService({ client: client as never, runId: 'run-v5', budget: { maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 20, allowHttpBatch: true },
-    expiresAt: Date.now() + 60000, workdir: join(dir, 'opencode'), skillRoot: dir, challenges } as never);
+    expiresAt: Date.now() + 60000, workdir: join(dir, 'opencode'), skillRoot: dir, challenges, createHttpTools } as never);
   c.bindRoot('root');
   cleanup.register(() => c.stopAll('cleanup'));
   await c.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'W' } });
@@ -913,12 +915,9 @@ describe('V5-1 managed HTTP observation', () => {
 
   it('a connection reset raised after the operation was aborted (timeout / cancel / cleanup) is never counted', async () => {
     const target = await server((_q, res) => { res.writeHead(200); res.end('ok'); });
-    const { c, request, batch, state } = await httpFixture(target);
-    const real = internalsOf(c).httpAdapter.bind(c);
-    replaceInternal(c, 'httpAdapter', ((...args: Parameters<typeof real>) => {
-      const out = real(...args);
-      return { ...out, adapter: { request: async (_a: unknown, op: { controller: AbortController }) => { op.controller.abort('cancelled'); throw new HttpRefused('connection reset'); } } };
-    }) as never);
+    const { request, batch, state } = await httpFixture(target, () => ({ request: async (_a: unknown, op: { controller: AbortController }) => {
+      op.controller.abort('cancelled'); throw new HttpRefused('connection reset');
+    } }) as never);
     await expect(request({ url: `${target}/x` })).rejects.toThrow();
     const result = await batch([{ url: `${target}/a` }, { url: `${target}/b` }]);
     expect(result.results.every((r: any) => r.ok === false && r.error !== 'connection reset')).toBe(true);

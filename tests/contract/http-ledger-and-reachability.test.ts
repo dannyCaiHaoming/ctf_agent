@@ -6,7 +6,6 @@
 // set. Stubs are set only inside "HTTP accounting without sockets" (its beforeEach and cases) and cleared by that block's
 // afterEach, so the ledger socket cases and every reachability case run against the real modules, as they did in their own files.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createServer, validateHeaderName, validateHeaderValue, type IncomingHttpHeaders, type RequestOptions, type ServerResponse } from 'node:http';
@@ -735,46 +734,5 @@ describe('G §4.7 release profile fields', () => {
       targetUnreachableRefusals: { type: 'integer', minimum: 0 },
       targetUnreachableSpanMs: { type: 'integer', minimum: 1 }
     });
-  });
-});
-
-describe('G §4.7 stop attribution', () => {
-  const python = spawnSync('python3', ['--version']).status === 0;
-  const ROOT = 'root';
-  const base = [
-    { seq: 1, at: 1000, sessionID: ROOT, role: 'coordinator', op: 'dispatch.register', allow: true, detail: { role: 'domain-solver' } },
-    { seq: 2, at: 2000, sessionID: 'solver', role: 'domain-solver', challengeId: 'X', op: 'tool.settled', allow: true, detail: { result: 'connection refused' } }
-  ];
-  const fact = (seq: number, state: string, challenge = 'X') => ({ seq, at: seq * 1000, sessionID: 'solver', role: 'domain-solver', challengeId: challenge, op: 'target.unreachable', allow: true,
-    detail: { state, challenge, origin: 'http://t', count: 10, firstSeenAt: 1, confirmedAt: 2 } });
-  const stop = (seq: number) => ({ seq, at: seq * 1000, sessionID: ROOT, role: 'coordinator', op: 'progress.note', allow: true, detail: { route: 'stop_and_report' } });
-  const attribution = (audit: unknown[]) => {
-    const code = `import importlib.util, json, sys
-spec = importlib.util.spec_from_file_location('common', 'tests/manual/_candidate_common.py')
-m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-print(json.dumps(m.stop_attribution(json.load(sys.stdin), 'root', None)))`;
-    const run = spawnSync('python3', ['-I', '-c', code], { input: JSON.stringify(audit), encoding: 'utf8' });
-    expect(run.status, run.stderr).toBe(0);
-    return JSON.parse(run.stdout);
-  };
-
-  it.skipIf(!python)('marks target_unreachable only when the fact still held at the final stop note', () => {
-    expect(attribution([...base, fact(3, 'established'), stop(4)]).target_unreachable)
-      .toEqual({ seq: 3, at: 3000, role: 'host', challenges: ['X'] });
-    expect(attribution([...base, fact(3, 'established'), fact(4, 'cleared'), stop(5)]).target_unreachable).toBeNull();
-    expect(attribution([...base, stop(3)]).target_unreachable).toBeNull();
-    // a fact established after the note does not count, and no stop note means no attribution
-    expect(attribution([...base, stop(3), fact(4, 'established')]).target_unreachable).toBeNull();
-    expect(attribution([...base, fact(3, 'established')]).target_unreachable).toBeNull();
-  });
-
-  it.skipIf(!python)('keeps the host stop reasons unchanged and judges each challenge by its own last event', () => {
-    const audit = [...base, fact(3, 'established', 'X'), fact(4, 'established', 'Y'), fact(5, 'cleared', 'X'), stop(6),
-      { seq: 7, at: 7000, sessionID: ROOT, op: 'stop_marked', allow: true, detail: { reason: 'completed' } }];
-    const result = attribution(audit);
-    expect(result.target_unreachable).toEqual({ seq: 4, at: 4000, role: 'host', challenges: ['Y'] });
-    expect(result.stop_marked).toEqual({ seq: 7, at: 7000, role: 'host', reason: 'completed' });
-    expect(attribution([...base, stop(3), { seq: 4, at: 4000, sessionID: ROOT, op: 'stop_marked', allow: true, detail: { reason: 'target_unreachable' } }]).stop_marked)
-      .toEqual({ seq: 4, at: 4000, role: 'host', reason: null });
   });
 });

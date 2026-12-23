@@ -15,7 +15,7 @@ import type { Binding, ControlOptions } from './types.js';
 
 export interface HttpAccessDeps {
   /** 一律當下取值；建構時 facade 的其他成員可能尚未建立。 */
-  options(): Pick<ControlOptions, 'runId' | 'challenges' | 'redactions'>;
+  options(): Pick<ControlOptions, 'runId' | 'challenges' | 'redactions' | 'createHttpTools'>;
   settings(): Pick<ControlSettings, 'authorizedHttpEntries' | 'deployment'>;
   ledger(): Pick<ResourceLedger, 'admitHttpHop' | 'httpAdapterOf' | 'cookieJar' | 'rememberHttpAdapter'>;
   httpLedger(): Pick<HttpLedger, 'hopStarted' | 'hopResponded' | 'hopRejected'>;
@@ -62,7 +62,7 @@ export class HttpAccess {
       const run = this.options.runId ?? 'run';
       const challengeId = binding.challengeId!;
       const remoteMode = this.settings.deployment.mode === 'remote-competition';
-      adapter = createHttpTools({
+      adapter = (this.options.createHttpTools ?? createHttpTools)({
         target,
         authorizedTargets: entries,
         defaultTlsStrict: remoteMode,

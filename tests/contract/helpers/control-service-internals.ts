@@ -9,7 +9,6 @@ import { ControlFacts } from '../../../apps/launcher/src/control/control-facts.j
 import { ControlSettings } from '../../../apps/launcher/src/control/control-settings.js';
 import { DispatchState } from '../../../apps/launcher/src/control/dispatch-state.js';
 import { EvidenceFacts } from '../../../apps/launcher/src/control/evidence-facts.js';
-import { HttpAccess } from '../../../apps/launcher/src/control/http-access.js';
 import { ProcessRecorder } from '../../../apps/launcher/src/control/process-recorder.js';
 import { ResourceLedger } from '../../../apps/launcher/src/control/resource-ledger.js';
 import { SessionRoots } from '../../../apps/launcher/src/control/session-roots.js';
@@ -51,7 +50,6 @@ export interface ControlServiceInternals {
   getDeclaration: DispatchState['getDeclaration'];
   hostFacts: ControlFacts['hostFacts'];
   http: ResourceLedger['http'];
-  httpAdapter: HttpAccess['httpAdapter'];
   httpBodyPacingEnabled: ControlSettings['httpBodyPacingEnabled'];
   isValidEvidenceRef: EvidenceFacts['isValidEvidenceRef'];
   jobs: Collaborators['jobs'];
@@ -126,7 +124,6 @@ const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; typ
   getDeclaration: { field: 'dispatch', type: DispatchState },
   hostFacts: { field: 'controlFacts', type: ControlFacts },
   http: { field: 'ledger', type: ResourceLedger },
-  httpAdapter: { field: 'httpAccess', type: HttpAccess },
   httpBodyPacingEnabled: { field: 'settings', type: ControlSettings },
   isValidEvidenceRef: { field: 'evidenceFacts', type: EvidenceFacts },
   jobs: { field: 'collaborators' },

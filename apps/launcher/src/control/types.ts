@@ -8,6 +8,7 @@ import type { ChildResult, ChildSource } from '../child-result.js';
 import type { CompletionJudge } from '../completion-tools.js';
 import type { PreparedChallenge } from '../run-prep.js';
 import type { ReachabilityProbe } from '../target-reachability.js';
+import type { createHttpTools } from '../http-tools.js';
 import type { CallbackBackend, CallbackHttpMode, CallbackObservedReturnPath, CallbackTcpMode } from '../callback-tools.js';
 import type { Role, StopBlocker } from './policy.js';
 export type { ChallengePhase, DenialCategory, Role, StopBlocker } from './policy.js';
@@ -284,6 +285,8 @@ export interface ControlOptions {
   callbackToken?: string;
   /** Test seam for injecting a deterministic callback backend. */
   callbackBackend?: CallbackBackend;
+  /** 僅供測試注入；launch 與 release profile 都不設定，缺省即產品實作。授權目標與額度仍由宿主綁定。 */
+  createHttpTools?: typeof createHttpTools;
   /** Role-compression design §2: roles the product config disables; refused at declaration, dispatch (new and resume), binding and tool execution. Absent means none. */
   disabledRoles?: readonly Role[];
   /** Role-compression design §3.2: active domain-solver executions per challenge (pending, starting, running). Default 1; 0 or non-finite turns the limit off. */

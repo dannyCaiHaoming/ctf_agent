@@ -8,7 +8,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test:deterministic": "vitest run tests/bootstrap tests/contract",
+    "test:deterministic": "vitest run tests/bootstrap tests/contract tests/integration",
+    "test:eval": "vitest run tests/eval",
     "check": "npm run typecheck && npm run test:deterministic",
     "test": "vitest run",
     "cli": "tsx apps/cli/src/main.ts",

@@ -1,6 +1,5 @@
 """Small offline helpers for structured evidence."""
 import json
-from math import isfinite
 from pathlib import Path
 import re
 import subprocess
@@ -33,110 +32,6 @@ def dump(value, path=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         path.chmod(0o644)
-
-
-def is_number(value):
-    return type(value) in (int, float) and isfinite(value)
-
-
-PROGRESS_ROUTES = ('continue', 'redirect', 'stop_and_report')
-HOST_STOP_REASONS = ('deadline', 'budget', 'completed', 'error')
-
-
-def audit_seq(event):
-    seq = event.get('seq')
-    return seq if type(seq) is int and seq > 0 else None
-
-
-def audit_event_ref(event, role, **category):
-    at = event.get('at')
-    return {'seq': audit_seq(event), 'at': at if is_number(at) else None, 'role': role, **category}
-
-
-def first_critic_note(events, dispatch):
-    call_id = dispatch['detail'].get('callID')
-    if not isinstance(call_id, str) or not call_id:
-        return None
-    parent = dispatch['sessionID']
-    later = [event for event in events if event['seq'] > dispatch['seq']]
-    # The host binds the native child to the parent's exact dispatch call.
-    binds = [event for event in later if event.get('op') == 'bind'
-             and event.get('role') == 'recovery-critic'
-             and (event.get('detail') or {}).get('via') == 'dispatch'
-             and event['detail'].get('sdkParentID') == parent
-             and event['detail'].get('callID') == call_id]
-    if len(binds) != 1:
-        return None
-    bind = binds[0]
-    child = bind.get('sessionID')
-    if not isinstance(child, str) or not child or child == parent:
-        return None
-    for event in later:
-        if event['seq'] <= bind['seq']:
-            continue
-        detail = event.get('detail') or {}
-        if (event.get('op') == 'dispatch.resume' and event.get('sessionID') == parent
-                and detail.get('taskId') == child):
-            break
-        if (event.get('op') == 'progress.note' and event.get('sessionID') == child
-                and event.get('role') == 'recovery-critic'):
-            route = detail.get('route')
-            return audit_event_ref(event, 'recovery-critic', route=route if route in PROGRESS_ROUTES else None)
-    return None
-
-
-def stop_attribution(audit, root_session_id, root_expires_at):
-    accepted = [a for a in (audit or []) if a.get('allow') is True]
-    stops = [a for a in accepted if a.get('op') == 'stop_marked']
-    stop_marked = None
-    if len(stops) == 1:
-        reason = (stops[0].get('detail') or {}).get('reason')
-        stop_marked = audit_event_ref(stops[0], 'host', reason=reason if reason in HOST_STOP_REASONS else None)
-    stop_seq = stop_marked['seq'] if stop_marked else None
-    events = sorted((a for a in accepted if audit_seq(a) is not None
-                     and (stop_seq is None or a['seq'] < stop_seq)), key=lambda a: a['seq'])
-
-    critic_dispatch = critic_note = final_note = None
-    if isinstance(root_session_id, str) and root_session_id:
-        root_events = [a for a in events if a.get('sessionID') == root_session_id
-                       and a.get('role') == 'coordinator']
-        dispatch = next((a for a in root_events if a.get('op') == 'dispatch.register'
-                         and (a.get('detail') or {}).get('role') == 'recovery-critic'), None)
-        if dispatch is not None:
-            critic_dispatch = audit_event_ref(dispatch, 'recovery-critic')
-            critic_note = first_critic_note(events, dispatch)
-
-        # A later Coordinator note can supersede a stop even when the wall clock went backwards.
-        last_note = next((a for a in reversed(root_events) if a.get('op') == 'progress.note'), None)
-        if last_note is not None and (last_note.get('detail') or {}).get('route') == 'stop_and_report':
-            final_note = audit_event_ref(last_note, 'coordinator', route='stop_and_report')
-
-    # G §4.7: host-computed, never the model's own account. The final stop note names no challenge, so every challenge whose
-    # last target.unreachable event before the note is `established` counts (exact when the run has one challenge).
-    unreachable = None
-    if final_note is not None:
-        latest = {}
-        for a in events:
-            detail = a.get('detail') or {}
-            if a.get('op') == 'target.unreachable' and a['seq'] < final_note['seq'] and detail.get('state') in ('established', 'cleared'):
-                latest[detail.get('challenge') or a.get('challengeId')] = a
-        standing = {k: v for k, v in latest.items() if (v.get('detail') or {}).get('state') == 'established'}
-        if standing:
-            newest = max(standing.values(), key=lambda a: a['seq'])
-            unreachable = audit_event_ref(newest, 'host', challenges=sorted(str(k) for k in standing))
-
-    final_at = final_note['at'] if final_note else None
-    # Dispatch and recommendation are separate evidence. Neither proves Coordinator adoption.
-    return {
-        'critic_first_dispatch': critic_dispatch,
-        'critic_first_note': critic_note,
-        'critic_first_route': critic_note['route'] if critic_note else None,
-        'final_coordinator_stop_note': final_note,
-        'remaining_at_final_stop_note_min': round((root_expires_at - final_at) / 60000, 2)
-        if is_number(root_expires_at) and final_at is not None else None,
-        'stop_marked': stop_marked,
-        'target_unreachable': unreachable,
-    }
 
 
 def compose_structure(path):

@@ -1,17 +1,15 @@
 // Learning and experience contracts (V17-P7): episode learning lifecycle, mechanical source selection and relaxed
-// output bounds, R8 unknown-key tolerance / model-derived output cap / manual re-learning on a copy, the persistent
+// output bounds, R8 unknown-key tolerance / model-derived output cap, the persistent
 // experience store and the process / experience host tools. Synthetic trajectories only; the managed OpenCode start is
 // mocked (one file-level vi.mock shared by both learning suites) and every case owns its temporary roots through its
 // own cleanup registry.
 import {describe,it,expect,vi,beforeEach} from 'vitest';
-import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 const calls=vi.hoisted(()=>({start:vi.fn()}));
 vi.mock('@ctf/opencode-bridge',async importOriginal=>({...await importOriginal<object>(),startManagedOpenCode:calls.start}));
 import {learnEpisodes,prepareEpisodeInput,modelOutputLimit,decodeLearningResponse} from '../../apps/launcher/src/episode-learning.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
-import {prepareRelearn} from '../manual/relearn-episodes.js';
 import {createPluginHarness,hostPluginOptions} from './helpers/v2-plugin-test-harness.js';
 import {useTempCleanup} from './helpers/temp-cleanup.js';
 import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
@@ -369,37 +367,14 @@ describe('B: output cap comes from the model config',()=>{
   const f=learningFixture('local/script',providers(8000));const seen=script([ep(f.first)],'length');const r=await learnEpisodes(f.options);
   expect(r.requests).toBe(1);expect(seen.created).toBe(1);expect(f.store.getEpisode(f.e.episode_id)).toMatchObject({episode_status:'failed',content:null});f.store.close();
  });
-});
-
-describe('C: manual re-learning works on a copy',()=>{
- const hash=(p:string)=>createHash('sha256').update(readFileSync(p)).digest('hex');
- async function failedStore(kind:'episode'|'lesson') {
-  const f=learningFixture('local/script');script([kind==='episode'?{summary:'x'}:ep(f.first),{lessons:[{tags:[]}]}]);await learnEpisodes(f.options);
-  const e=f.store.getEpisode(f.e.episode_id)!;expect(kind==='episode'?e.episode_status:e.lesson_status).toBe('failed');f.store.close();
-  return {f,id:e.episode_id,db:join(f.root,'memory.sqlite')};
- }
- it.each(['episode','lesson'] as const)('resets a failed %s on the copy, runs to completion, leaves the original untouched',async(kind)=>{
-  const {f,id,db}=await failedStore(kind),before=hash(db),out=join(f.root,'copy-'+kind);
-  const prepared=await prepareRelearn(db,out,[id,'missing-id'],8000);
-  expect(prepared.skipped).toEqual([{id:'missing-id',reason:'not found'}]);expect(prepared.requests).toBe(kind==='episode'?2:1);expect(prepared.estimated_reserved_tokens).toBeGreaterThan(0);
-  expect(calls.start).toHaveBeenCalledTimes(1); // only the failing first pass; preparing sent nothing
-  const lesson={lessons:[lessonBody({title_note:null})]},seen=script(kind==='episode'?[ep(f.first),lesson]:[lesson]);
-  const report=await learnEpisodes({store:prepared.store,episodes:prepared.episodes,directory:join(out,'learning'),config:{model:'local/script'} as any,environment:{},budget:{maxObservableTokens:100000,wallClockMs:3000}});
-  expect(report.status).toBe('completed');expect(seen.limits).toHaveLength(kind==='episode'?2:1);
-  expect(prepared.store.getEpisode(id)).toMatchObject({episode_status:'completed',lesson_status:'completed'});expect(prepared.store.db.prepare('SELECT 1 FROM lessons').all()).toHaveLength(1);
-  prepared.store.close();expect(hash(db)).toBe(before);
-  const original=new ExperienceStore(db);expect(kind==='episode'?original.getEpisode(id)!.episode_status:original.getEpisode(id)!.lesson_status).toBe('failed');original.close();
- });
- it('the copy store redacts a supplied secret like the launch path',async()=>{
-  const {f,id,db}=await failedStore('lesson'),secret='sk-synthetic-secret-0002';
-  const p=await prepareRelearn(db,join(f.root,'secret-copy'),[id],8000,[secret]);
-  expect(String(p.store.clean('error '+secret))).not.toContain(secret);p.store.close();
-  const q=await prepareRelearn(db,join(f.root,'plain-copy'),[id],8000);expect(String(q.store.clean('error '+secret))).toContain(secret);q.store.close();
- });
- it('skips episodes that are not in a failed state and refuses to overwrite an existing copy',async()=>{
-  const f=learningFixture();const db=join(f.root,'memory.sqlite');f.store.close();
-  const p=await prepareRelearn(db,join(f.root,'c1'),[f.e.episode_id],8000);expect(p.skipped[0]!.reason).toMatch(/not a failed state/);expect(p.requests).toBe(0);p.store.close();
-  await expect(prepareRelearn(db,join(f.root,'c1'),[f.e.episode_id],8000)).rejects.toThrow('already exists');
+ it('a completed episode with a pending lesson sends only the lesson request and keeps its content',async()=>{
+  const f=learningFixture('local/script');script([ep(f.first),{lessons:[{tags:[]}]}]);await learnEpisodes(f.options);
+  const failed=f.store.getEpisode(f.e.episode_id)!;expect(failed).toMatchObject({episode_status:'completed',lesson_status:'failed'});
+  expect(f.store.getEpisode('missing-id')).toBeUndefined();
+  failed.lesson_status='pending';delete failed.error;f.store.saveEpisode(failed);
+  const seen=script([{lessons:[lessonBody({title_note:null})]}]);const r=await learnEpisodes({...f.options,episodes:[failed]});
+  expect(r).toMatchObject({status:'completed',requests:1});expect(seen.limits).toHaveLength(1);
+  expect(f.store.getEpisode(f.e.episode_id)).toMatchObject({episode_status:'completed',lesson_status:'completed',content:failed.content});f.store.close();
  });
 });
 

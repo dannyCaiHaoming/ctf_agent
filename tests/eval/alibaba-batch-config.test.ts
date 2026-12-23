@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { translateExternalConfig } from '../../packages/opencode-bridge/src/v2-config.js';
-import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { useTempCleanup } from '../contract/helpers/temp-cleanup.js';
 
 // V19 Batch 2b: offline contract coverage for `tests/manual/alibaba-batch-config.py`.
 // Zero Docker, zero network, zero model calls; synthetic tasks/flags, injected ports and compose renderer.

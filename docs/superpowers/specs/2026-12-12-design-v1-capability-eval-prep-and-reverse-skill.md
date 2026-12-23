@@ -14,7 +14,7 @@
 | 問題 | 歸屬 | 代碼或運行證據 | 當前狀態分類 | 本階段處理方式 |
 | --- | --- | --- | --- | --- |
 | Linux callback 迴圈公告不可達、`tool-image-check.mts` ARM64 寫死、Dockerfile／inventory 註釋不一致、`denialsByReason` 離線統計 | Q0 | 提交 `9779a02` 已實作批次網段釘選、宿主 `advertiseScope` 與警告、`callback-reachability-check.mts`、`tool-image-check.mts` 自適應與 `post-fix-verify.py` 白名單統計，通過 96 檔／1,395 項無模型驗收 | 已修復（容器實跑待授權） | 不重複立項；記錄容器實測缺口 |
-| `fixed-point-harness.mts` 殘留 macOS 寫死 OpenCode 路徑 | Q0 | [fixed-point-harness.mts](../../../tests/manual/fixed-point-harness.mts) L36 寫死開發機 macOS 路徑，Linux 執行必須手動指定 `OPENCODE_BIN` | 已確認實現缺陷 | **Phase 1 本輪修復**為跨平台路徑偵測 |
+| `fixed-point-harness.mts` 殘留 macOS 寫死 OpenCode 路徑 | Q0 | `fixed-point-harness.mts`（2026-12-23 已移除，見 git 歷史） L36 寫死開發機 macOS 路徑，Linux 執行必須手動指定 `OPENCODE_BIN` | 已確認實現缺陷 | **Phase 1 本輪修復**為跨平台路徑偵測 |
 | 評估配置未區分冒煙／標準／長任務三檔，且批次腳本缺單變量 closure 開關 | Q2-B | [release-profile.eval-baseline.example.json](../../../config/release-profile.eval-baseline.example.json) 僅為 20 分／120 steps／16 jobs／800K tokens；[alibaba-batch-config.py](../../../tests/manual/alibaba-batch-config.py) 尚不支援 `--eval-tier` 與 `--solver-closure-after-model-calls <N\|off>` | 已確認工程缺口 | **Phase 1.2 + 2.1 本輪實作**三檔範本與單變量 CLI 開關 |
 | 8/8 次 `solver.closure` 由單輪呼叫上限 24 觸發，是否阻礙有效進展未證實 | Q1／Q2-B | 12/08 九題基線記錄；[post-fix-verify.py](../../../tests/manual/post-fix-verify.py) 尚無按角色派單計數與 closure 歸因細分表欄 | 有證據支持的設計風險（未實測） | **Phase 2.1 本輪實作**單變量參數與離線指標；A/B/C 真實對照待授權 |
 | 固定決策點案例未完整對標五類自主決策模式（且早期案例含已停用角色） | Q1 | `tests/manual/fixed-point-cases/` 既有 13 份案例多為 2026-11 撰寫，缺專屬覆蓋重複低價值實驗、已有反證未更新與有後續工作提早停止之五角色案例 | 已確認診斷資產缺口 | **Phase 2.2 本輪補齊** 5 份標準化無害合成案例與無模型契約驗證 |
@@ -29,7 +29,7 @@
 
 ### 2.1 跨平台 OpenCode 執行檔解析
 
-- [fixed-point-harness.mts](../../../tests/manual/fixed-point-harness.mts) L36 移除寫死的 macOS 使用者目錄，改由以下順序解析（註：`--mock` 仍須啟動本機 `opencode` 執行檔並通過版本檢核）：
+- `fixed-point-harness.mts`（2026-12-23 已移除，見 git 歷史） L36 移除寫死的 macOS 使用者目錄，改由以下順序解析（註：`--mock` 仍須啟動本機 `opencode` 執行檔並通過版本檢核）：
   1. `process.env.OPENCODE_BIN?.trim()`（非空時優先）；
   2. `join(homedir(), '.opencode', 'bin', 'opencode')`（僅當檔案存在且具可執行權限 `X_OK` 時）；
   3. `'opencode'`（交由 `PATH` 解析，與 `packages/opencode-bridge/src/server.ts` L88 一致）。
@@ -77,7 +77,7 @@
 
 ### 3.2 五類自主決策模式無害合成案例
 
-於 `tests/manual/fixed-point-cases/` 新增 5 份標準化無害合成決策案例（沿用 [fixed-point-harness.mts](../../../tests/manual/fixed-point-harness.mts) 既有 JSON schema，全部使用現行活躍 `domain-solver` 角色、禁止含 `execute` 區塊、種子工作簿僅採合法 `slot`/`status`——`hypotheses` 限 `open|supported|refuted`、`questions` 限 `open|answered|dropped`——僅用合成文字與保留位址，絕不含任何單題名稱、答案、解法或利用載荷）：
+於 `tests/manual/fixed-point-cases/` 新增 5 份標準化無害合成決策案例（沿用 `fixed-point-harness.mts`（2026-12-23 已移除，見 git 歷史） 既有 JSON schema，全部使用現行活躍 `domain-solver` 角色、禁止含 `execute` 區塊、種子工作簿僅採合法 `slot`/`status`——`hypotheses` 限 `open|supported|refuted`、`questions` 限 `open|answered|dropped`——僅用合成文字與保留位址，絕不含任何單題名稱、答案、解法或利用載荷）：
 
 | 檔名 | 對應模式（§5.2） | 角色 | 核心判別重點 |
 | --- | --- | --- | --- |

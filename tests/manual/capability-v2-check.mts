@@ -13,13 +13,13 @@
 // Strict judgement: a negative case passes only with the exact expected rejection code. Container start failures,
 // missing tools, timeouts, missing samples, unparsable output and unexpected exceptions are hard failures, never a
 // negative pass. Any failed case (or misc-09 subcase) sets a non-zero exit code.
-import { createCipheriv, createDecipheriv, createHmac, createPublicKey, constants as cryptoConstants, randomBytes, verify as cryptoVerify } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, constants as cryptoConstants, randomBytes, verify as cryptoVerify } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
-import { CONTAINER_PYTHON, DEFAULT_IMAGE, egcd, runDocker, sha256Hex } from './capability-shared.mjs';
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Constants and catalogue
@@ -28,7 +28,38 @@ import { CONTAINER_PYTHON, DEFAULT_IMAGE, egcd, runDocker, sha256Hex } from './c
 export type Suite = 'reverse' | 'misc' | 'crypto' | 'cross-domain';
 export type CaseKind = 'positive' | 'negative';
 export const SUITES: readonly Suite[] = ['reverse', 'misc', 'crypto', 'cross-domain'];
-export { CONTAINER_PYTHON, DEFAULT_IMAGE, egcd, sha256Hex };
+export const DEFAULT_IMAGE = 'ctf-tool-image:dev';
+export const CONTAINER_PYTHON = '/opt/ctf-venv/bin/python3';
+
+export const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+
+export function egcd(a: bigint, b: bigint): { g: bigint; x: bigint; y: bigint } {
+  let [x0, y0, x1, y1] = [1n, 0n, 0n, 1n];
+  while (b !== 0n) {
+    const q = a / b;
+    [a, b] = [b, a - q * b];
+    [x0, x1] = [x1, x0 - q * x1];
+    [y0, y1] = [y1, y0 - q * y1];
+  }
+  return { g: a, x: x0, y: y0 };
+}
+
+interface DockerResult { code: number | null; stdout: string; stderr: string; error?: string; timedOut: boolean }
+
+/** Runs `docker <args>`; on timeout removes the container `name` and kills the client. Never rejects; the caller judges the result. */
+function runDocker(args: readonly string[], name: string, timeoutMs: number): Promise<DockerResult> {
+  return new Promise(done => {
+    let stdout = '', stderr = '', timedOut = false, settled = false;
+    const finish = (r: { code: number | null; error?: string }) => { if (!settled) { settled = true; clearTimeout(timer); done({ ...r, stdout, stderr, timedOut }); } };
+    const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const timer = setTimeout(() => { timedOut = true; spawnSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); child.kill('SIGKILL'); }, timeoutMs);
+    child.stdout.on('data', (b: Buffer) => { stdout += b.toString('utf8'); });
+    child.stderr.on('data', (b: Buffer) => { stderr += b.toString('utf8'); });
+    child.on('error', err => finish({ code: null, error: err.message }));
+    child.on('close', code => finish({ code }));
+  });
+}
+
 export const RESULT_MARKER = '@@CAPV2-RESULT@@';
 
 export const MAX_ARCHIVE_MEMBERS = 64;
