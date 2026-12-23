@@ -1,12 +1,12 @@
 /**
  * challenge.assign／unassign 的序列區內處理與其佇列外的 Skill 參照讀取。
- * 放在這裡是因為它只編排宣告的驗證與回覆；宣告紀錄與序列佇列仍在 facade，經 ControlHost 呼叫。
+ * 放在這裡是因為它只編排宣告的驗證與回覆；宣告紀錄與序列佇列仍在 facade，經 AssignmentHost 呼叫。
  */
 import { redactProgressText } from '../../progress-ledger.js';
-import type { ControlHost } from '../host.js';
+import type { AssignmentHost } from '../host.js';
 import type { Binding } from '../types.js';
 
-export function declareChallenge(control: ControlHost, binding: Binding, body: Record<string, unknown>, name: 'challenge.assign' | 'challenge.unassign'): unknown {
+export function declareChallenge(control: AssignmentHost, binding: Binding, body: Record<string, unknown>, name: 'challenge.assign' | 'challenge.unassign'): unknown {
   const { role, challenge, version } = control.checkDeclaration(binding, body.args, name === 'challenge.assign');
   control.live(binding);
   if (name === 'challenge.unassign') {

@@ -11,35 +11,27 @@ import { mkdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createMessageID, isModelAllowedByConfig, type NormalizedCompaction } from '@ctf/opencode-bridge';
 import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge, listChallenges, readMaterial } from './intake-tools.js';
-import { createHttpTools, CookieJar, HttpRefused, DEFAULT_TIMEOUT_MS, MAX_BODY_PACING_CHUNKS, MAX_BODY_PACING_DURATION_MS, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_TIMEOUT_MS,
-  type AuthorizedHttpEntry, type HttpOperation } from './http-tools.js';
+import { createHttpTools, CookieJar, HttpRefused, type HttpOperation } from './http-tools.js';
 import { HttpLedger, type HttpLimits } from './http-ledger.js';
 import { TargetReachability, type TargetReachabilityChange, type TargetUnreachableSnapshot } from './target-reachability.js';
 import { CallbackManager, STATIC_TCP_STALL_SIGNAL_THRESHOLD } from './callback-tools.js';
-import { effectiveContext, effectiveDeployment, isCallbackMaxActivePerSession, solverClosureGraceBudgetError, concurrencyBudgetError, hardeningBudgetError, checkpointAndReasoningBudgetError, type DeploymentSettings } from '../../cli/src/composition/releaseProfile.js';
 import { knowledgeReadSignalPath } from './offline-knowledge-guidance.js';
 import { DEFAULT_REACHABILITY_TIMEOUT_MS } from './challenges.js';
 import { computeKnowledgeFunnel } from './knowledge-funnel.js';
 import { checkReachable } from './run-prep.js';
 
-/** G §4.6 initial values, configurable per run: sustained hops/s and burst per target origin, and sent hops per run. */
-export const DEFAULT_HTTP_LIMITS: HttpLimits = { perSecond: 20, burst: 50, maxHopsPerRun: 5000 };
 /** V12-1: paced `http.request` calls not yet settled, per challenge and per run. A `cleanup_unknown` call keeps its slot (fail closed). */
 export const MAX_ACTIVE_PACED_HTTP_PER_CHALLENGE = 1;
 export const MAX_ACTIVE_PACED_HTTP_PER_RUN = 2;
-/** V12-3: bounds of the prefetched-mount list shown to the Coordinator and the Recovery Critic. */
-const PREFETCHED_MOUNTS_MAX = 16, PREFETCHED_MOUNT_CHARS = 160;
 /** V12-3: from this many whole minutes before the time reserve, a stop warning states that a Critic re-review still fits. */
 const CRITIC_REREVIEW_MIN_MINUTES = 3;
 /** V12-2: local stop reason of a domain-solver execution that used up its post-closure admissions. */
 const SOLVER_CLOSURE_GRACE_EXHAUSTED = 'solver_closure_grace_exhausted';
-/** G §4.7 initial values: refused connections per challenge before the TCP recheck (0 disables), and the minimum span between the first and the latest. */
-export const DEFAULT_TARGET_UNREACHABLE = { refusals: 10, spanMs: 300000 };
 import { JobManager, JobRefused, stripExcerptsTail, ToolContainers, type JobBinding } from './job-tools.js';
 import { ArtifactPublisher, type ArtifactSource, type Publication } from './artifact-tools.js';
 import { VerificationResults } from './verification-results.js';
 import { CandidatePackages } from './candidate-package-tools.js';
-import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, evaluateContextPressure, modelReliabilityBudgetError, modelUsageFinish, parseModelEvent, requestSaturated, resolveRequestKind, type ContextPressureDecisionFact, type ModelCallRecord, type SessionStatusLike } from './model-reliability.js';
+import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliability, evaluateContextPressure, modelUsageFinish, parseModelEvent, requestSaturated, resolveRequestKind, type ContextPressureDecisionFact, type ModelCallRecord, type SessionStatusLike } from './model-reliability.js';
 import { readWorkspaceBytes, validateWorkspaceArgsShape, WorkspaceRefused, type WorkspaceRoots } from './workspace-tools.js';
 import { PROGRESS_NOTE_CHECKS_MAX, criticReviewApplies, criticReviewOf, fingerprintJson, foldWorkbookAuditState, isRefutationReviewed, redactProgressText, summarizeToolArgs, validateProgressNote, workbookAuditKey, type CriticReview, type StopReasonCode } from './progress-ledger.js';
 import { DEFAULT_MIN_DISPATCH_REMAINING_MS, STOP_AND_REPORT_NOTICE, closingRoundMessage, decideRound, exploreRoundMessage, type ChallengeClosure, type DecisionEndReason, type RoundChallengeView, type RoundMode } from './run-lifecycle.js';
@@ -48,6 +40,9 @@ import { isOpenHypothesis, isOpenQuestion, isClosedQuestion, isProposedCandidate
 import { FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING, auditDetail, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES } from './control/projections.js';
 import { AuditView } from './control/audit-view.js';
 import { UsageLedger } from './control/usage-ledger.js';
+import { AuditLog } from './control/audit-log.js';
+import { ControlSettings } from './control/control-settings.js';
+import { callbackMaxActivePerSession, checkBudgetRules, httpLimitsOf, isolationTimeouts, normalizeModelContextLimits, targetUnreachableThresholds } from './control/constructor-options.js';
 import { KnowledgeCandidates } from './control/knowledge-candidates.js';
 import { SkillDelivery } from './control/skill-delivery.js';
 import { ContextProjector } from './control/context/projector.js';
@@ -57,7 +52,7 @@ import { runExperienceTool } from './control/tools/experience.js';
 import { noteProgress, readProgress } from './control/tools/progress.js';
 import { declareChallenge } from './control/tools/assignment.js';
 import { readVerification, requestCompletion } from './control/tools/completion.js';
-import type { ChallengeTimeReserve, ConsumedDeclaration, ContextSnapshot, DeclarationRecord, Execution, ExecutionTelemetry, Outside, ParentWakeOp, Preparation, ReconStop, ReconTurns, Resource, ReasoningStepFact, SettledOutcome, SolverCheckpoint, SolverCheckpointReason, SolverCheckpointView, SolverClosure, SyncCall, TaskStopResult, AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ControlOptions, ExecutionSalvageSummary, Message, Role, SessionUsage, StopBlocker, StopReadiness } from './control/types.js';
+import type { ChallengeTimeReserve, ConsumedDeclaration, ContextSnapshot, DeclarationRecord, Execution, ExecutionTelemetry, OutputSource, Outside, ParentWakeOp, Preparation, ReconStop, ReconTurns, Resource, ReasoningStepFact, SettledOutcome, SolverCheckpoint, SolverCheckpointReason, SolverCheckpointView, SolverClosure, SyncCall, TaskStopResult, AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ControlOptions, ExecutionSalvageSummary, Message, Role, SessionUsage, StopBlocker, StopReadiness } from './control/types.js';
 
 export type { Role, DenialCategory, RunBudget, Binding, AuditRecord, SessionUsage, ControlClient, Message, ExecutionSalvageSummary, ControlOptions,
   VerificationTarget, CriticHistoryProjectionEntry, ChallengeChannelSnapshot, BindingChannelSnapshot, StopBlocker, StopReadiness, ChallengePhase, CandidateReadiness } from './control/types.js';
@@ -66,13 +61,15 @@ export {
   FAMILY_FINGERPRINT_VERSION, familyFingerprint, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory,
   fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, sanitizeCriticArtifactText, STOP_BLOCKERS, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX, CHALLENGE_PHASES, HOST_FACTS_MAX_BYTES, compactChannels,
 };
+export { DEFAULT_HTTP_LIMITS, DEFAULT_TARGET_UNREACHABLE } from './control/constructor-options.js';
 const PROCESS_ARTIFACT_THRESHOLD=16*1024;
 /** V3 §2.1.2 #4: per-call bound for cleanup/export SDK calls, independent of the cancel signal. */
 export const CLEANUP_SDK_TIMEOUT_MS = 4000;
 
 export class ControlService {
   readonly bindings = new Map<string, Binding>();
-  readonly audit: AuditRecord[] = [];
+  private readonly auditLog = new AuditLog(this.bindings, record => { this.options.onAudit?.(record); });
+  readonly audit: AuditRecord[] = this.auditLog.entries;
   stopReason?: string;
   rootId?: string;
   admitted = 0;
@@ -91,9 +88,8 @@ export class ControlService {
   private readonly reasoningSteps = new Map<string, Map<number, ReasoningStepFact>>();
   /** V22 §3.3: record copies pushed by the tracker hook, which may run outside the state queue; drained only inside it. */
   private readonly recordUpdates: ModelCallRecord[] = [];
-  private seq = 0;
   /** Epoch ms of construction; audit `t` is relative to it. */
-  readonly startedAt = Date.now();
+  readonly startedAt = this.auditLog.startedAt;
   private tail: Promise<unknown> = Promise.resolve();
   private stopping?: Promise<void>;
   private readonly pending = new Map<string, Map<Role, { callID: string; challengeId?: string; childID?: string; background?: boolean; version?: string; focusIds?: number[]; dispatchText?: string }>>();
@@ -117,9 +113,6 @@ export class ControlService {
   private readonly childStops = new Map<string, Promise<TaskStopResult>>();
   /** V4 §2.5: one isolation per child session; repeated requests return the same promise and never count or audit twice. */
   private readonly isolatedChildStops = new Map<string, Promise<TaskStopResult | undefined>>();
-  /** V18 WP-P5: admission output cap and host projection bytes per admitNo, for `model.call` and the final `model.usage` facts. */
-  private readonly admissionCaps = new Map<number, number>();
-  private readonly admissionProjectionBytes = new Map<number, number>();
   /** V19 Batch 4a: declared model context limits keyed `${provider}/${model}`; empty when unconfigured. */
   private readonly modelContextLimits: Map<string, number>;
   /**
@@ -136,8 +129,6 @@ export class ControlService {
   private readonly settledExperiments: Array<{ challengeId: string; seq: number; outcomeFingerprint: string }> = [];
   private readonly lifecycle: { hostRounds: number; noProgressRounds: number; roundBaseline: number; closingRoundUsed: boolean; lastStopReasonCode?: StopReasonCode; endReason?: string } =
     { hostRounds: 0, noProgressRounds: 0, roundBaseline: 0, closingRoundUsed: false };
-  /** V18 WP-P1: admitNo values whose final `model.usage` fact was written (once each). */
-  private readonly usageRecorded = new Set<number>();
   private readonly isolationNoticeAckMs: number;
   private readonly isolationWakeTimeoutMs: number;
   private readonly dispatched = new Map<string, { parent: string; role: Role; background: boolean }>();
@@ -174,8 +165,7 @@ export class ControlService {
   private readonly reachability: TargetReachability;
   private readonly jars = new Map<string, CookieJar>();
   private readonly jobs: JobManager;
-  private readonly deployment: DeploymentSettings;
-  private readonly explicitDeploymentMode?: DeploymentSettings['mode'];
+  private readonly settings: ControlSettings;
   private readonly callbacks: CallbackManager;
   private readonly publications = new ArtifactPublisher();
   private readonly packages = new CandidatePackages(this.publications);
@@ -196,7 +186,7 @@ export class ControlService {
    * a job only at a known terminal result, never `cleanup_unknown`); `seq` is the audit seq of its `tool.settled` record once settled.
    * V14: `cleanlySettled` is stricter: the whole call ended by itself, was never aborted and never had an unknown cleanup.
    */
-  private readonly outputSources = new Map<string, {source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; cleanlySettled: boolean; seq: number; terminalResult?: string}>();
+  private readonly outputSources = new Map<string, OutputSource>();
   /** Display-only numbers at a hand-back boundary, all from existing host records; carries no advice. */
   private decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean;
     childLengthTruncations?: number; emptyChildResult?: boolean; contextPressure?: ContextPressureDecisionFact; checkpointReason?: SolverCheckpointReason; heavyReasoningSteps?: number } {
@@ -211,7 +201,7 @@ export class ControlService {
     if (e.challengeId !== undefined) {
       closuresSinceReview = this.closuresSinceReview(e.challengeId);
       criticReviewRecommended = this.criticReviewRecommended(e.challengeId, now, e.run);
-      if (this.options.experienceStore && this.contextSettings().workbook) {
+      if (this.options.experienceStore && this.settings.contextSettings().workbook) {
         unreviewedRefutations = this.auditProvenance(e.run, e.challengeId, this.options.experienceStore.allRecords(e.run, e.challengeId)).unreviewedRefutations.length;
       }
     }
@@ -249,7 +239,7 @@ export class ControlService {
    */
   private criticReviewRecommended(challenge: string, now: number, run: string = this.options.runId ?? 'run'): boolean {
     const store = this.options.experienceStore;
-    if (!store || !this.contextSettings().workbook) return false;
+    if (!store || !this.settings.contextSettings().workbook) return false;
     if (this.closuresSinceReview(challenge) < 1) return false;
     if (this.publicationSnapshot().some(p => p.source.run === run && p.source.challenge === challenge && p.source.kind === 'package')) return false;
     if (activeEntries(store.allRecords(run, challenge)).some(x => x.slot === 'candidate' && (x.status ?? 'proposed') === 'proposed')) return false;
@@ -278,63 +268,25 @@ export class ControlService {
 
   private readonly rootsReady = new Map<string, Promise<void>>();
   private readonly toolContainers?: ToolContainers;
-  private readonly disabledRoles: ReadonlySet<Role>;
   private readonly context: ContextProjector;
   private readonly port: ControlHost;
   constructor(private readonly options: ControlOptions) {
     this.auditView = new AuditView(this.audit, options);
     this.knowledge = new KnowledgeCandidates(options);
-    this.skills = new SkillDelivery(options, this.knowledge, this.auditView, (...entry) => this.record(...entry), () => this.seq);
-    // V14: the opt-in is checked here too, so a directly constructed service has the same default as a launched run.
-    this.disabledRoles = new Set([...(options.disabledRoles ?? []), ...(options.budget.allowParallelStaticAnalysis === true ? [] : ['static-analyst' as const])]);
-    for (const [name, value] of [['isolationNoticeAckMs', options.isolationNoticeAckMs], ['isolationWakeTimeoutMs', options.isolationWakeTimeoutMs]] as const)
-      if (value !== undefined && !(Number.isSafeInteger(value) && value >= 1)) throw new Error(`invalid ${name}`);
-    this.isolationNoticeAckMs = options.isolationNoticeAckMs ?? 5_000;
-    this.isolationWakeTimeoutMs = options.isolationWakeTimeoutMs ?? 4_000;
+    this.skills = new SkillDelivery(options, this.knowledge, this.auditView, (...entry) => this.record(...entry), () => this.auditLog.seq);
+    this.settings = new ControlSettings(options);
+    ({ noticeAckMs: this.isolationNoticeAckMs, wakeTimeoutMs: this.isolationWakeTimeoutMs } = isolationTimeouts(options));
     this.completions=new CompletionRequests(join(options.workdir,'..','state','completion'),{requireVerification:options.budget.requireVerification===true});
     this.toolContainers = options.toolImage
       ? new ToolContainers({ image: options.toolImage, prefix: `ctf-${options.runId ?? 'run'}`, mounts: options.toolMounts, extraEnv: options.toolEnv })
       : undefined;
     this.jobs = new JobManager({ jobsRoot: join(options.workdir, '..', 'state', 'jobs'), containers: this.toolContainers });
-    const {
-      httpRatePerSecond: perSecond = DEFAULT_HTTP_LIMITS.perSecond,
-      httpBurst: burst = DEFAULT_HTTP_LIMITS.burst,
-      maxHttpHops: maxHopsPerRun = DEFAULT_HTTP_LIMITS.maxHopsPerRun
-    } = options.budget;
-    if (!Number.isFinite(perSecond) || perSecond <= 0) throw new Error('invalid http limit perSecond');
-    if (!Number.isSafeInteger(burst) || burst <= 0) throw new Error('invalid http limit burst');
-    if (!Number.isSafeInteger(maxHopsPerRun) || maxHopsPerRun <= 0) throw new Error('invalid http limit maxHopsPerRun');
-    this.httpLimits = { perSecond, burst, maxHopsPerRun };
+    this.httpLimits = httpLimitsOf(options.budget);
     this.httpMonotonicNow = options.httpMonotonicNow ?? (() => performance.now());
     this.httpLedger = new HttpLedger(Date.now, this.httpLimits, this.httpMonotonicNow);
-    const {
-      targetUnreachableRefusals: refusals = DEFAULT_TARGET_UNREACHABLE.refusals,
-      targetUnreachableSpanMs: spanMs = DEFAULT_TARGET_UNREACHABLE.spanMs
-    } = options.budget;
-    if (!Number.isSafeInteger(refusals) || refusals < 0) throw new Error('invalid target unreachable refusals');
-    if (!Number.isSafeInteger(spanMs) || spanMs <= 0) throw new Error('invalid target unreachable span');
-    const { solverStagnationThreshold: stagnation, solverClosureReserveMs: reserve, solverClosureAfterModelCalls: afterCalls } = options.budget;
-    if (stagnation !== undefined && (!Number.isSafeInteger(stagnation) || stagnation < 2)) throw new Error('invalid solver stagnation threshold');
-    if (reserve !== undefined && (!Number.isSafeInteger(reserve) || reserve <= 0)) throw new Error('invalid solver closure reserve');
-    if (afterCalls !== undefined && (!Number.isSafeInteger(afterCalls) || afterCalls < 1)) throw new Error('invalid solver closure model calls');
-    const afterTurnMs = options.budget.solverClosureAfterTurnMs;
-    if (afterTurnMs !== undefined && (!Number.isSafeInteger(afterTurnMs) || afterTurnMs < 1)) throw new Error('invalid solver closure after turn ms');
-    const noCandidateReserve = options.budget.solverClosureNoCandidateReserveMs;
-    if (noCandidateReserve !== undefined && (!Number.isSafeInteger(noCandidateReserve) || noCandidateReserve <= 0 || reserve === undefined || noCandidateReserve > reserve)) {
-      throw new Error('invalid solver closure no-candidate reserve');
-    }
-    if (options.budget.allowHttpBodyPacing !== undefined && typeof options.budget.allowHttpBodyPacing !== 'boolean') throw new Error('invalid budget.allowHttpBodyPacing');
-    const graceError = solverClosureGraceBudgetError(options.budget);
-    if (graceError) throw new Error(`invalid ${graceError}`);
-    const concurrencyError = concurrencyBudgetError(options.budget);
-    if (concurrencyError) throw new Error(`invalid ${concurrencyError}`);
-    const reliabilityError = modelReliabilityBudgetError(options.budget);
-    if (reliabilityError) throw new Error(`invalid ${reliabilityError}`);
-    const hardeningError = hardeningBudgetError(options.budget);
-    if (hardeningError) throw new Error(`invalid ${hardeningError}`);
-    const checkpointError = checkpointAndReasoningBudgetError(options.budget);
-    if (checkpointError) throw new Error(`invalid ${checkpointError}`);
-    this.modelContextLimits = this.normalizeModelContextLimits(options.modelContextLimits);
+    const unreachableThresholds = targetUnreachableThresholds(options.budget);
+    checkBudgetRules(options.budget);
+    this.modelContextLimits = normalizeModelContextLimits(options.modelContextLimits);
     this.modelReliability = new ModelReliabilityTracker(effectiveModelReliability(options.budget), {
       onSettled: r => this.record(r.sessionID, 'model.settled', true, undefined, { admitNo: r.admitNo, outcome: r.outcome, timeoutSource: r.timeoutSource,
         providerErrorClass: r.providerErrorClass, httpStatusCode: r.httpStatusCode, retryAttempts: r.retryAttempts, durationMs: r.durationMs, cancelled: r.cancelled,
@@ -343,20 +295,16 @@ export class ControlService {
       ...(options.budget.heavyReasoningStepMs !== undefined || options.budget.heavyReasoningStepTokens !== undefined ? {
         onRecordUpdated: (r: ModelCallRecord) => { if (r.requestKind === 'primary' && r.executionRef !== undefined) this.recordUpdates.push(r); } } : {})
     });
-    this.reachability = new TargetReachability({ refusals, spanMs, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
+    this.reachability = new TargetReachability({ ...unreachableThresholds, now: options.targetClock ?? Date.now, probe: options.targetProbe ?? checkReachable,
       onChange: change => this.recordTargetUnreachable(change) });
-    // The raw mode is kept apart from the defaulted one: static HTTP responses need an explicit local-docker mode.
-    this.explicitDeploymentMode = options.deployment?.mode;
-    this.deployment = effectiveDeployment(options.deployment);
-    const maxActivePerSession = options.budget.callbackMaxActivePerSession;
-    if (maxActivePerSession !== undefined && !isCallbackMaxActivePerSession(maxActivePerSession)) throw new Error('invalid callback max active per session');
+    const maxActivePerSession = callbackMaxActivePerSession(options.budget);
     this.callbacks = new CallbackManager({
-      config: this.deployment.callback,
+      config: this.settings.deployment.callback,
       redactions: [...(options.redactions ?? []), ...(options.callbackToken ? [options.callbackToken] : [])],
       token: options.callbackToken,
       backend: options.callbackBackend,
-      ...(this.explicitDeploymentMode ? { deploymentMode: this.explicitDeploymentMode } : {}),
-      effectiveDeploymentMode: this.deployment.mode,
+      ...(this.settings.explicitDeploymentMode ? { deploymentMode: this.settings.explicitDeploymentMode } : {}),
+      effectiveDeploymentMode: this.settings.deployment.mode,
       allowHttpStatic: Boolean(options.budget.allowCallbackHttpStatic),
       allowRespond: options.budget.allowCallbackRespond === true,
       ...(maxActivePerSession !== undefined ? { maxActivePerSession } : {}),
@@ -379,7 +327,7 @@ export class ControlService {
       get admitted() { return service.admitted; },
       get observed() { return service.observed; },
       get admittedJobs() { return service.admittedJobs; },
-      get seq() { return service.seq; },
+      get seq() { return service.auditLog.seq; },
       audit: this.audit,
       executions: this.executions,
       reconTurns: this.reconTurns,
@@ -400,20 +348,20 @@ export class ControlService {
       completions: this.completions,
       reachability: this.reachability,
       packages: this.packages,
-      deployment: this.deployment,
-      disabledRoles: this.disabledRoles,
-      explicitDeploymentMode: this.explicitDeploymentMode,
-      httpBodyPacingEnabled: () => this.httpBodyPacingEnabled(),
-      prefetchedMountTargets: () => this.prefetchedMountTargets(),
+      deployment: this.settings.deployment,
+      disabledRoles: this.settings.disabledRoles,
+      explicitDeploymentMode: this.settings.explicitDeploymentMode,
+      httpBodyPacingEnabled: () => this.settings.httpBodyPacingEnabled(),
+      prefetchedMountTargets: () => this.settings.prefetchedMountTargets(),
       live: binding => this.live(binding),
       record: (...entry) => this.record(...entry),
       cleaner: store => this.cleaner(store),
-      contextSettings: () => this.contextSettings(),
+      contextSettings: () => this.settings.contextSettings(),
       runningExecutionOf: sessionID => this.runningExecutionOf(sessionID),
       turnExecution: binding => this.turnExecution(binding),
       verifierExecution: binding => this.verifierExecution(binding),
       contextSnapshot: binding => this.contextSnapshot(binding),
-      solverClosureConfigured: () => this.solverClosureConfigured(),
+      solverClosureConfigured: () => this.settings.solverClosureConfigured(),
       executionSnapshot: () => this.executionSnapshot(),
       resourceSnapshot: () => this.resourceSnapshot(),
       publicationSnapshot: () => this.publicationSnapshot(),
@@ -449,7 +397,7 @@ export class ControlService {
       challengeRefKinds: (run, challenge) => this.challengeRefKinds(run, challenge),
       recordWorkbookEntry: (sessionID, store, challenge, args, note) => this.recordWorkbookEntry(sessionID, store, challenge, args, note),
       checkProgress: (binding, name) => this.checkProgress(binding, name),
-      httpBounds: () => this.httpBounds(),
+      httpBounds: () => this.settings.httpBounds(),
       usageSnapshot: () => this.usageSnapshot(),
       progressChannels: binding => this.progressChannels(binding),
       skillRefsHintState: (role, challenge) => this.skillRefsHintState(role, challenge),
@@ -467,27 +415,6 @@ export class ControlService {
     };
   }
 
-  /** V19 Batch 4a: accepts a Map or plain Record; keeps only non-empty non-prototype keys with positive safe-integer limits. */
-  private normalizeModelContextLimits(raw: ControlOptions['modelContextLimits']): Map<string, number> {
-    const out = new Map<string, number>();
-    const reserved = new Set(['__proto__', 'constructor', 'prototype']);
-    const add = (key: unknown, value: unknown) => {
-      if (typeof key !== 'string' || !key || reserved.has(key)) return;
-      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) return;
-      out.set(key, value);
-    };
-    if (raw instanceof Map) {
-      for (const [key, value] of raw as ReadonlyMap<string, number>) add(key, value);
-    } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      const record = raw as Readonly<Record<string, unknown>>;
-      for (const key of Object.keys(record)) if (Object.hasOwn(record, key)) add(key, record[key]);
-    }
-    return out;
-  }
-  /** V19 Batch 4a: either warning threshold configured (default off keeps all existing behaviour unchanged). */
-  private contextPressureConfigured(): boolean {
-    return this.options.budget.contextPressureWarnRatio !== undefined || this.options.budget.contextPressureMinMaxTokens !== undefined;
-  }
   /**
    * V19 Batch 4a: the one evaluation/audit entry for a terminal execution, idempotent per execution ref.
    * Cached null means evaluated without a trigger; a running execution (e.g. sync promotion) is not evaluated or cached.
@@ -495,7 +422,7 @@ export class ControlService {
    * cached prefix may trigger once at hand-back (at most one audit per execution, advisory only).
    */
   private recordExecutionContextPressure(e: Execution): ContextPressureDecisionFact | undefined {
-    if (!this.contextPressureConfigured()) return undefined;
+    if (!this.settings.contextPressureConfigured()) return undefined;
     if (this.executionContextPressure.has(e.ref)) return this.executionContextPressure.get(e.ref) ?? undefined;
     if ((e.state !== 'completed' && e.state !== 'failed' && e.state !== 'cancelled') || this.stopReason) return undefined;
     const result = evaluateContextPressure(this.modelReliability.recordsForExecution(e.ref, e.childID), this.modelContextLimits,
@@ -510,20 +437,7 @@ export class ControlService {
   }
 
   callbackSnapshot() { return this.callbacks.snapshot(); }
-  deploymentSnapshot() {
-    const { callback: cb, ...rest } = this.deployment;
-    return {
-      ...rest,
-      callback: cb ? {
-        policy: cb.policy,
-        ...(cb.backend ? { backend: cb.backend } : {}),
-        ...(cb.returnPath ? { returnPath: cb.returnPath } : {}),
-        ...(cb.bindHost ? { bindHost: cb.bindHost } : {}),
-        ...(cb.advertiseHost ? { advertiseHost: cb.advertiseHost } : {}),
-        ...(cb.endpointUrl ? { endpointUrl: cb.endpointUrl } : {})
-      } : { policy: 'disabled' as const }
-    };
-  }
+  deploymentSnapshot() { return this.settings.deploymentSnapshot(); }
   async closeCallbacks(): Promise<void> { await this.callbacks.closeAll(); }
 
   /** Per challenge: the latest target.unreachable fact and whether it still holds; `{}` when none occurred. */
@@ -735,14 +649,13 @@ export class ControlService {
   recordModelUsage(): number {
     let written = 0;
     for (const r of this.modelReliability.snapshot()) {
-      if (this.usageRecorded.has(r.admitNo)) continue;
-      this.usageRecorded.add(r.admitNo);
+      if (!this.usage.claimUsageRecord(r.admitNo)) continue;
       const reported = r.observedUsage.availability === 'reported';
       // V19 A1: the prompt-usage and request max-tokens fields are appended after the seven V18 fields; none feeds back into the budget.
       const prompt = r.promptUsage, limits = r.requestMaxTokens;
       this.record(r.sessionID, 'model.usage', true, undefined, { admitNo: r.admitNo, finish: modelUsageFinish(r.finish), availability: r.observedUsage.availability,
         input: reported ? r.observedUsage.input : null, output: reported ? r.observedUsage.output : null, reasoning: reported ? r.observedUsage.reasoning : null,
-        maxOutputTokens: this.admissionCaps.get(r.admitNo) ?? null,
+        maxOutputTokens: this.usage.admissionCapOf(r.admitNo) ?? null,
         promptAvailability: prompt?.availability ?? 'unavailable', cacheRead: prompt?.cacheRead ?? null, cacheWrite: prompt?.cacheWrite ?? null,
         promptTokens: prompt?.promptTokens ?? null, requestKind: r.requestKind ?? 'unknown', maxTokensAvailability: limits?.availability ?? 'unobserved',
         engineMaxTokens: limits?.engineMaxTokens ?? null, effectiveMaxTokens: limits?.effectiveMaxTokens ?? null });
@@ -788,18 +701,7 @@ export class ControlService {
       this.httpHopsAdmitted--;
     };
   }
-  private httpEntries(binding: Binding): AuthorizedHttpEntry[] {
-    const challenge = this.options.challenges?.find(c => c.id === binding.challengeId);
-    if (!challenge) return [];
-    const targets = [challenge.target, ...(challenge.extraTargets ?? [])]
-      .filter((t): t is NonNullable<typeof t> => !!t && t.protocol !== 'tcp' && typeof t.url === 'string');
-    const defaultInsecure = this.deployment.mode !== 'remote-competition';
-    return targets.map(t => ({
-      url: t.url!,
-      allowInsecureTls: t.tls ? t.tls === 'insecure' : defaultInsecure
-    }));
-  }
-  private httpTarget(binding: Binding): string | undefined { return this.httpEntries(binding)[0]?.url; }
+  private httpTarget(binding: Binding): string | undefined { return this.settings.authorizedHttpEntries(binding.challengeId)[0]?.url; }
   /** `published/<ref>.bin` workspace path to the bytes of a publication this session may see. Deliberately not async: the shape and visibility checks throw synchronously, before the single await of the caller. */
   private publishedBytes(binding: Binding, run: string, path: string) {
     const match = /^published\/([\w-]+)\.bin$/.exec(path);
@@ -826,7 +728,7 @@ export class ControlService {
     };
   }
   private httpAdapter(binding: Binding, roots: WorkspaceRoots): { adapter: ReturnType<typeof createHttpTools>; target: string } {
-    const entries = this.httpEntries(binding);
+    const entries = this.settings.authorizedHttpEntries(binding.challengeId);
     const target = entries[0]?.url;
     if (!target) throw new ControlDenied('http target');
     let adapter = this.http.get(binding.sessionID);
@@ -834,7 +736,7 @@ export class ControlService {
       const jar = this.jars.get(binding.challengeId!) ?? new CookieJar(); this.jars.set(binding.challengeId!, jar);
       const run = this.options.runId ?? 'run';
       const challengeId = binding.challengeId!;
-      const remoteMode = this.deployment.mode === 'remote-competition';
+      const remoteMode = this.settings.deployment.mode === 'remote-competition';
       adapter = createHttpTools({
         target,
         authorizedTargets: entries,
@@ -897,7 +799,7 @@ export class ControlService {
         const hookAgent = typeof body.agent === 'string' ? body.agent : undefined;
         binding = this.bindings.get(sessionID) ?? await this.bindFromSdk(sessionID, hookAgent);
         this.live(binding);
-        if (this.disabledRoles.has(binding.role)) throw new ControlDenied('dispatch', 'role disabled');
+        if (this.settings.disabledRoles.has(binding.role)) throw new ControlDenied('dispatch', 'role disabled');
         if (binding.challengeId) await this.initializeRoots(binding);
         if ((operation === 'tool.before' && body.tool === 'ctf_task_stop' || operation === 'tool.execute' && body.tool === 'task.stop') && binding.role === 'coordinator') {
           const childID = (body.args as {task_id?: string} | undefined)?.task_id;
@@ -951,7 +853,7 @@ export class ControlService {
             const {details:deliveries,keys:deliveryKeys}=this.context.contextDeliveries(sessionID,body.contextDeliveries);
             const admitted=this.admit(binding!,body);
             // V18 WP-P5: bytes of the host projections presented with this request only; never the provider request size.
-            this.admissionProjectionBytes.set(admitted.admitNo,deliveries.reduce((sum,d)=>sum+(typeof d.bytes==='number'?d.bytes:0),0));
+            this.usage.setAdmissionProjectionBytes(admitted.admitNo,deliveries.reduce((sum,d)=>sum+(typeof d.bytes==='number'?d.bytes:0),0));
             // V19 A1: request facts are observation only; the tracker resolves them against the host cap and never feeds them back into admission.
             // V19 Batch 4a: bind the running execution of this exact child+role; root or ambiguous turns stay unbound.
             const turn = this.turnExecution(binding!);
@@ -974,7 +876,7 @@ export class ControlService {
       await this.recordProcess(binding, operation, body, 'completed', result);
       // Admission-time observation only (what chat.params reported), not upstream completion or billing; the plugin still gets `result` unchanged.
       this.record(sessionID, operation, true, undefined, operation === 'model.call' ? { ...(result as Record<string, unknown>),
-        hostProjectionBytes: this.admissionProjectionBytes.get((result as { admitNo: number }).admitNo) ?? 0,
+        hostProjectionBytes: this.usage.admissionProjectionBytesOf((result as { admitNo: number }).admitNo) ?? 0,
         observedProvider: typeof body.provider === 'string' && body.provider ? body.provider : null,
         observedModel: typeof body.model === 'string' && body.model ? body.model : null,
         // V19 A1: only a legal kind sent by the plugin is recorded; an old RPC keeps its exact pre-V19 audit shape (no `unknown` invented here).
@@ -1194,7 +1096,7 @@ export class ControlService {
    * `context.presented` records after `lastRedirectSeq`. Pure audit sequence; returns the delivered file keys (`skill/ref.md`) or null when no hint applies.
    */
   private skillRefsHintState(role:Role,challenge:string):{deliveredFiles:Set<string>}|null {
-    const settings=this.contextSettings(),store=this.options.experienceStore;
+    const settings=this.settings.contextSettings(),store=this.options.experienceStore;
     if(role!=='domain-solver'||!settings.methodIndex||!settings.skillReferences||!store||!settings.workbook)return null;
     if(!activeEntries(store.allRecords(this.options.runId??'run',challenge)).length)return null;
     const ordered=[...this.audit].sort((x,y)=>x.seq-y.seq);
@@ -1235,7 +1137,7 @@ export class ControlService {
    */
   private coordinatorNoteWarnings(binding:Binding,note:ReturnType<typeof validateProgressNote>):string[] {
     const store=this.options.experienceStore;
-    if(binding.role!=='coordinator'||!store||!this.contextSettings().workbook)return [];
+    if(binding.role!=='coordinator'||!store||!this.settings.contextSettings().workbook)return [];
     const run=this.options.runId??'run',warnings:string[]=[];
     if(note.route==='stop_and_report'&&note.skip_review_reason===undefined) {
       const reachability=this.reachability.snapshot(),now=Date.now();
@@ -1281,7 +1183,7 @@ export class ControlService {
         }
         const proposed=activeEntries(rows).filter(isProposedCandidate).map(e=>e.id);
         // V4 §2.1: with engineer disabled the Domain Solver packages its own candidate.
-        if(proposed.length)warnings.push(this.disabledRoles.has('engineer')
+        if(proposed.length)warnings.push(this.settings.disabledRoles.has('engineer')
           ?`${ch}: proposed candidates [${proposed.join(',')}] — have domain-solver publish a candidate package or withdraw them, or set skip_review_reason`
           :`${ch}: proposed candidates [${proposed.join(',')}] — dispatch engineer, have domain-solver withdraw them, or set skip_review_reason`);
       }
@@ -1364,21 +1266,7 @@ export class ControlService {
     const owned=typeof taskId==='string'?dispatched.get(taskId):undefined;
     return owned&&owned.parent===parent?`; this task was created as ${owned.role}`:'';
   }
-  /** V12-1: the opt-in and its explicit (not defaulted) local-docker deployment. */
-  private httpBodyPacingEnabled(): boolean { return this.options.budget.allowHttpBodyPacing === true && this.explicitDeploymentMode === 'local-docker'; }
-  /** V12-3: container paths of the read-only prefetched mounts, sanitized and bounded; host source paths are never read here. */
-  private prefetchedMountTargets(): string[] {
-    const targets = (this.options.toolMounts ?? []).map(m => redactProgressText(m.target, this.options.redactions).slice(0, PREFETCHED_MOUNT_CHARS)).filter(Boolean);
-    return [...new Set(targets)].slice(0, PREFETCHED_MOUNTS_MAX);
-  }
-  /** V12-3: the HTTP tool limits in force, from the same constants that enforce them. */
-  private httpBounds() {
-    const bodyPacingEnabled = this.httpBodyPacingEnabled();
-    return { defaultTimeoutMs: DEFAULT_TIMEOUT_MS, maxTimeoutMs: MAX_TIMEOUT_MS, maxBodyBytes: MAX_REQUEST_BODY, maxBodyPathBytes: MAX_BODY_PATH_BYTES, batchMax: HTTP_BATCH_MAX, bodyPacingEnabled,
-      ...(bodyPacingEnabled ? { bodyPacingMaxDurationMs: MAX_BODY_PACING_DURATION_MS, bodyPacingMaxChunks: MAX_BODY_PACING_CHUNKS } : {}) };
-  }
   private readonly pendingSkillCalls = new Map<string, string>();
-  private contextSettings(){return effectiveContext(this.options.context);}
   private readonly handoffExports=new Map<number,Promise<unknown>>();
   private readonly fixedEpisodes = new Map<string,import('./experience-store.js').Episode>();
   async learningInputs(onlySettledSolved=false) {
@@ -1539,15 +1427,7 @@ export class ControlService {
 
   usageSnapshot(): { sessions: Record<string, SessionUsage>; total: SessionUsage } { return this.usage.usageSnapshot(); }
 
-  private record(sessionID: string, op: string, allow: boolean, reason?: string, detail?: unknown): number {
-    const binding = this.bindings.get(sessionID);
-    const record: AuditRecord = { seq: ++this.seq, t: Date.now() - this.startedAt, at: Date.now(), sessionID, op, allow,
-      ...(reason ? { reason } : {}), ...(detail === undefined ? {} : { detail }),
-      ...(binding ? { role: binding.role } : {}), ...(binding?.challengeId ? { challengeId: binding.challengeId } : {}) };
-    this.audit.push(record);
-    this.options.onAudit?.(record);
-    return record.seq;
-  }
+  private record(sessionID: string, op: string, allow: boolean, reason?: string, detail?: unknown): number { return this.auditLog.record(sessionID, op, allow, reason, detail); }
 
   private async refreshObserved(signal?: AbortSignal): Promise<void> {
     for (const id of this.bindings.keys()) {
@@ -1637,7 +1517,7 @@ export class ControlService {
     if (!parent) throw fail('parent not bound');
     this.live(parent);
     if (!isRole(info.agent)) throw fail('agent is not a product role');
-    if (this.disabledRoles.has(info.agent)) throw new ControlDenied('dispatch', 'role disabled');
+    if (this.settings.disabledRoles.has(info.agent)) throw new ControlDenied('dispatch', 'role disabled');
     if (hookAgent !== undefined && hookAgent !== info.agent) throw fail('hook agent differs from SDK agent');
     const waiting = this.pending.get(info.parentID)?.get(info.agent);
     if (!waiting) throw fail('no pending dispatch');
@@ -1719,7 +1599,7 @@ export class ControlService {
     const tokenRoom = Math.floor(maxObservableTokens - this.observed);
     const roleCap = resolveRequestKind(body.requestKind) === 'compaction' ? undefined : this.options.budget.roleMaxOutputTokens?.[binding.role];
     const maxOutputTokens = roleCap !== undefined ? Math.min(tokenRoom, roleCap) : tokenRoom;
-    this.admissionCaps.set(this.admitted, maxOutputTokens);
+    this.usage.setAdmissionCap(this.admitted, maxOutputTokens);
     return { maxOutputTokens, admitNo: this.admitted, role: binding.role };
   }
 
@@ -1812,7 +1692,7 @@ export class ControlService {
    */
   private resolveDispatchReferences(binding: Binding, store: ExperienceStore, challengeId: string, clean: (text: string) => string,
     wbRows?: ReadonlyArray<WorkbookRow>): DispatchReferencesResult | undefined {
-    if (!this.contextSettings().workbook) return undefined;
+    if (!this.settings.contextSettings().workbook) return undefined;
     const turn = this.turnExecution(binding);
     if (!turn || turn.role !== binding.role || !turn.focusIds?.length) return undefined;
     const run = this.options.runId ?? 'run';
@@ -1854,17 +1734,9 @@ export class ControlService {
     }
   }
 
-  /** Any path into the domain-solver closure is configured: an M5 trigger, or a checkpoint grace that ends in closure (V22 §3.2). */
-  private solverClosureTrackingConfigured(): boolean {
-    const { solverStagnationThreshold, solverClosureReserveMs, solverClosureAfterModelCalls, solverClosureAfterTurnMs, contextClosureMinOutputTokens, solverCheckpointGraceCalls } = this.options.budget;
-    return solverStagnationThreshold !== undefined || solverClosureReserveMs !== undefined || solverClosureAfterModelCalls !== undefined || solverClosureAfterTurnMs !== undefined ||
-      contextClosureMinOutputTokens !== undefined || solverCheckpointGraceCalls !== undefined;
-  }
-  /** The solver closure is shown in the state exactly when it can be entered; a checkpoint that only reminds keeps the earlier closure shape. */
-  private solverClosureConfigured(): boolean { return this.solverClosureTrackingConfigured(); }
   /** The running domain-solver execution of this session, when it can enter closure at all. */
   private solverExecution(sessionID: string): Execution | undefined {
-    if (!this.solverClosureTrackingConfigured()) return;
+    if (!this.settings.solverClosureConfigured()) return;
     return [...this.executions.values()].find(e => e.childID === sessionID && e.role === 'domain-solver' && e.state === 'running');
   }
   private solverClosure(execution: Execution): SolverClosure {
@@ -1903,14 +1775,9 @@ export class ControlService {
     return closure;
   }
   /** Any V22 checkpoint trigger is configured; `false` for the compaction trigger is the same as absent. */
-  private solverCheckpointConfigured(): boolean {
-    const b = this.options.budget;
-    return b.solverCheckpointAfterModelCalls !== undefined || b.solverCheckpointAfterTurnMs !== undefined || b.solverCheckpointOnCompactionWithoutWorkbook === true
-      || b.solverCheckpointHeavyReasoningStreak !== undefined || b.solverCheckpointHeavyReasoningTotalMs !== undefined;
-  }
   /** Checkpoint state of a domain-solver execution, created on first use; undefined for other roles or without a configured trigger. */
   private checkpointFor(ref: string): SolverCheckpoint | undefined {
-    if (!this.solverCheckpointConfigured() || this.executions.get(ref)?.role !== 'domain-solver') return undefined;
+    if (!this.settings.solverCheckpointConfigured() || this.executions.get(ref)?.role !== 'domain-solver') return undefined;
     let checkpoint = this.solverCheckpoints.get(ref);
     if (!checkpoint) { checkpoint = { graceCallsUsed: 0, hasWorkbookWrite: false, experimentsSinceWorkbook: 0, lastEvaluatedCompactions: 0 }; this.solverCheckpoints.set(ref, checkpoint); }
     return checkpoint;
@@ -1965,7 +1832,7 @@ export class ControlService {
    * `admitting` is the call being admitted right now: it cannot have reasoning evidence yet, so the streak is judged on the calls before it.
    */
   private evaluateSolverCheckpoint(binding: Binding, now: number, admitting?: number): { execution: Execution; checkpoint: SolverCheckpoint } | undefined {
-    if (binding.role !== 'domain-solver' || !this.solverCheckpointConfigured()) return undefined;
+    if (binding.role !== 'domain-solver' || !this.settings.solverCheckpointConfigured()) return undefined;
     const execution = this.turnExecution(binding), checkpoint = execution ? this.checkpointFor(execution.ref) : undefined;
     if (!execution || !checkpoint || this.solverClosures.get(execution.ref)?.state === 'closure') return undefined;
     this.drainRecordUpdates();
@@ -1979,7 +1846,7 @@ export class ControlService {
     const firstOther = ended.findIndex(n => steps?.get(n)?.heavy !== true), streak = firstOther < 0 ? ended.length : firstOther;
     const reason: SolverCheckpointReason | undefined = reached(turnElapsedMs, budget.solverCheckpointAfterTurnMs) ? 'turn_wall_clock'
       : reached(facts.primary.length, budget.solverCheckpointAfterModelCalls) ? 'turn_model_calls'
-      : budget.solverCheckpointOnCompactionWithoutWorkbook === true && newCompaction && this.contextSettings().workbook
+      : budget.solverCheckpointOnCompactionWithoutWorkbook === true && newCompaction && this.settings.contextSettings().workbook
         && (!checkpoint.hasWorkbookWrite || checkpoint.experimentsSinceWorkbook >= 1) ? 'post_compaction'
       : reached(streak, budget.solverCheckpointHeavyReasoningStreak) ? 'heavy_reasoning_streak'
       : reached(facts.heavyReasoningTotalMs, budget.solverCheckpointHeavyReasoningTotalMs) ? 'heavy_reasoning_total_ms' : undefined;
@@ -2044,7 +1911,7 @@ export class ControlService {
     if (challenge === undefined) return true;
     if (this.publicationSnapshot().some(p => p.source.run === run && p.source.challenge === challenge && p.source.kind === 'package')) return true;
     const store = this.options.experienceStore;
-    if (!store || !this.contextSettings().workbook) return true;
+    if (!store || !this.settings.contextSettings().workbook) return true;
     return activeEntries(store.allRecords(run, challenge)).some(isProposedCandidate);
   }
   /**
@@ -2261,7 +2128,7 @@ export class ControlService {
       challenges,
       c => this.completions.status(this.options.runId ?? 'run', c.id, this.options.completionJudges?.[c.id]),
       {
-        deployment: { mode: this.deployment.mode, ...(this.deployment.route ? { route: this.deployment.route } : {}) },
+        deployment: { mode: this.settings.deployment.mode, ...(this.settings.deployment.route ? { route: this.settings.deployment.route } : {}) },
         // V19 Batch 4b (A4): challenge.list intentionally keeps callback: availability(); capabilities live in intake, progress.read, state and snapshots.
         callback: this.callbacks.availability()
       }
@@ -2365,7 +2232,7 @@ export class ControlService {
       if (callbackStatus === 'available') this.callbacks.refreshObservations();
       const stalledChannels = this.callbacks.staticTcpStallCount(challenge.id);
       challengeSnapshot = { challenge: challenge.id,
-        http: { applicable, remainingHops, targetUnreachable, batch: this.options.budget.allowHttpBatch === true, bodyPacing: this.httpBodyPacingEnabled() },
+        http: { applicable, remainingHops, targetUnreachable, batch: this.options.budget.allowHttpBatch === true, bodyPacing: this.settings.httpBodyPacingEnabled() },
         jobs: { remaining: jobsRemaining, ...(exploration !== undefined ? { explorationRemaining: exploration, reserve: this.options.budget.verificationJobReserve! } : {}) },
         callback: { status: callbackStatus, ...(callbackStatus === 'available' ? { challengeActiveRemaining: quota.challenge!.activeRemaining, challengeTotalRemaining: quota.challenge!.totalRemaining,
           runActiveRemaining: quota.run!.activeRemaining, runTotalRemaining: quota.run!.totalRemaining,
@@ -2373,7 +2240,7 @@ export class ControlService {
           observedReturnPath: this.callbacks.observedReturnPath(challenge.id),
           ...(stalledChannels >= STATIC_TCP_STALL_SIGNAL_THRESHOLD ? { staticTcpStallCount: stalledChannels } : {}) } : {}) },
         workspace: { roots: ['materials', 'work', 'published', ...(callbackStatus === 'available' ? ['callbacks'] : [])] },
-        roles: CHALLENGE_ROLES.filter(role => !this.disabledRoles.has(role)),
+        roles: CHALLENGE_ROLES.filter(role => !this.settings.disabledRoles.has(role)),
         anyActiveObservationChannel: (applicable && !targetUnreachable && remainingHops > 0) || (jobsRemaining === 'unavailable' || (exploration ?? jobsRemaining) > 0) || callbackRoom };
     }
     let bindingSnapshot: BindingChannelSnapshot | undefined;
@@ -2393,7 +2260,7 @@ export class ControlService {
    * reserve is active. Blocker sets are computed in full first; the visible ids are trimmed afterwards (16 in all, 8 closed questions).
    */
   stopReadiness(challengeId: string, now = Date.now()): StopReadiness {
-    const run = this.options.runId ?? 'run', store = this.options.experienceStore, workbook = !!store && this.contextSettings().workbook;
+    const run = this.options.runId ?? 'run', store = this.options.experienceStore, workbook = !!store && this.settings.contextSettings().workbook;
     const ids: Record<StopBlocker, number[]> = Object.fromEntries(STOP_BLOCKERS.map(code => [code, [] as number[]] as const)) as Record<StopBlocker, number[]>;
     const counts: Record<StopBlocker, number> = Object.fromEntries(STOP_BLOCKERS.map(code => [code, 0])) as Record<StopBlocker, number>;
     const reviews = this.auditView.criticReviewsFor(challengeId);
@@ -2409,7 +2276,7 @@ export class ControlService {
       ids.proposed_candidates = active.filter(isProposedCandidate).map(e => e.id);
     }
     for (const code of STOP_BLOCKERS) counts[code] = ids[code].length;
-    if (!this.disabledRoles.has('recovery-critic') && reviews.length === 0) counts.no_critic_review = 1;
+    if (!this.settings.disabledRoles.has('recovery-critic') && reviews.length === 0) counts.no_critic_review = 1;
     const latestCritic = this.latestCriticNote(challengeId);
     if (latestCritic?.detail.route === 'redirect' && !this.auditView.domainDispatchedSince(challengeId, latestCritic.seq)) counts.critic_redirect_unexecuted = 1;
     if (this.auditView.latestCriticZeroNote(run,this.executions)) counts.latest_critic_zero_note = 1;
@@ -2447,7 +2314,7 @@ export class ControlService {
    */
   challengePhase(challengeId: string): ChallengePhase {
     const run = this.options.runId ?? 'run', store = this.options.experienceStore;
-    const active = store && this.contextSettings().workbook ? activeEntries(store.workbookRecords(run, challengeId)) : [];
+    const active = store && this.settings.contextSettings().workbook ? activeEntries(store.workbookRecords(run, challengeId)) : [];
     if (this.publicationSnapshot().some(p => p.source.run === run && p.source.challenge === challengeId && p.source.kind === 'package')
       || active.some(isProposedCandidate)) return 'verify_ready';
     const facts = active.filter(e => e.slot === 'facts').length, supported = active.some(e => e.slot === 'hypotheses' && e.status === 'supported');
@@ -2571,7 +2438,7 @@ export class ControlService {
   }
   /** V21 (設計 §3 第 3 列、§4): open challenges holding an active proposed candidate, or a newest package version with no completion record in this run. */
   private unprocessedCandidateChallenges(open: readonly string[]): string[] {
-    const run = this.options.runId ?? 'run', store = this.options.experienceStore, workbook = !!store && this.contextSettings().workbook;
+    const run = this.options.runId ?? 'run', store = this.options.experienceStore, workbook = !!store && this.settings.contextSettings().workbook;
     const latest = new Map(this.latestPackages()), records = this.completions.snapshot().filter(r => r.run === run);
     return open.filter(id => {
       const proposed = workbook && activeEntries(store!.allRecords(run, id)).some(isProposedCandidate);
@@ -2593,7 +2460,7 @@ export class ControlService {
     const note = this.auditView.latestCriticRedirectWithChecks(challenge);
     const requiredChecks = (note?.checks ?? []).slice(0, PROGRESS_NOTE_CHECKS_MAX).map(clean);
     const withChecks = note && requiredChecks.length ? { requiredChecks, experimentsSinceCheckNote: this.settledExperiments.filter(e => e.challengeId === challenge && e.seq > note.seq).length } : {};
-    if (!store || !this.contextSettings().workbook) return { ...view, ...withChecks };
+    if (!store || !this.settings.contextSettings().workbook) return { ...view, ...withChecks };
     const rows = store.allRecords(run, challenge), active = activeEntries(rows);
     return { ...view, ...withChecks,
       closedQuestionIds: this.auditView.postCriticPendingEntries(challenge, rows).filter(isClosedQuestion).map(e => e.id).sort((a, b) => a - b),
@@ -2712,7 +2579,7 @@ export class ControlService {
       throw new ControlDenied('http body pacing not allowed in batch');
     if (name === 'artifact.read' && binding.role !== 'recovery-critic' && (args.challenge !== undefined || args.stream !== undefined)) throw new ControlDenied('artifact arguments');
     const paced = name === 'http.request' && args.body_pacing !== undefined;
-    if (paced && !this.httpBodyPacingEnabled()) throw new ControlDenied('http body pacing disabled');
+    if (paced && !this.settings.httpBodyPacingEnabled()) throw new ControlDenied('http body pacing disabled');
     this.checkReconTool(binding, name);
     if (typeof call !== 'string' || !/^[\w.-]{1,128}$/.test(call)) throw new ControlDenied('call id');
     const key = `${binding.sessionID}/${call}`;
@@ -2888,10 +2755,8 @@ export class ControlService {
     } catch { /* reclaim is best effort; the dispatch proceeds */ } finally { clearTimeout(timer); }
   }
 
-  /** Dispatchable roles of a parent that the product has not disabled; named in role-disabled denials. */
-  private activeDispatchRoles(parentRole: Role): Role[] { return (DISPATCH[parentRole] ?? []).filter(role => !this.disabledRoles.has(role)); }
   private checkRoleEnabled(parent: Binding, role: Role): void {
-    if (this.disabledRoles.has(role)) throw new ControlDenied('dispatch', 'role disabled', 'active subagents: ' + this.activeDispatchRoles(parent.role).join(', '));
+    if (this.settings.disabledRoles.has(role)) throw new ControlDenied('dispatch', 'role disabled', 'active subagents: ' + this.settings.activeDispatchRoles(parent.role).join(', '));
   }
   /**
    * Role-compression design §3.2: work of one role on one challenge that has not settled — executions starting or running and
@@ -2940,8 +2805,8 @@ export class ControlService {
     if(role==='static-analyst')this.checkStaticAnalystSlot(challenge);
     // Host guard: Engineer builds against a proposed candidate; without one the work belongs to the active investigation role.
     const store=this.options.experienceStore;
-    const investigator=this.disabledRoles.has('recon')?'domain-solver':'recon or domain-solver';
-    if(role==='engineer'&&store&&this.contextSettings().workbook
+    const investigator=this.settings.disabledRoles.has('recon')?'domain-solver':'recon or domain-solver';
+    if(role==='engineer'&&store&&this.settings.contextSettings().workbook
       &&!activeEntries(store.allRecords(this.options.runId??'run',challenge)).some(isProposedCandidate))
       throw new ControlDenied('dispatch',`engineer requires an active proposed candidate in the challenge workbook; use ${investigator} for investigation`);
     let focusIds: number[] | undefined;
@@ -2956,7 +2821,7 @@ export class ControlService {
         throw new ControlDenied('dispatch', 'focus_ids must contain positive safe integer workbook entry ids');
       // V19 B3c D1: raw length is checked before de-duplication; normalized ids are unique ascending safe integers.
       focusIds = [...new Set(rawFocus as number[])].sort((a, b) => a - b);
-      if (!store || !this.contextSettings().workbook) throw new ControlDenied('dispatch', 'focus_ids requires an enabled challenge workbook');
+      if (!store || !this.settings.contextSettings().workbook) throw new ControlDenied('dispatch', 'focus_ids requires an enabled challenge workbook');
       const byId = new Map<number, WorkbookSlot>();
       for (const row of store.workbookRecords(this.options.runId ?? 'run', challenge)) {
         const slot = row.note_json && typeof row.note_json.slot === 'string' ? row.note_json.slot : undefined;
@@ -3014,7 +2879,7 @@ export class ControlService {
   private registerDispatch(binding: Binding, callID: string, args: Record<string, unknown>): ConsumedDeclaration {
     const role = args.subagent_type;
     if (!isRole(role) || !DISPATCH[binding.role]?.includes(role)) throw new ControlDenied('dispatch', 'role not dispatchable', typeof role === 'string' && role !== ''
-      ? `subagent_type must be one of: ${this.activeDispatchRoles(binding.role).join(', ')}`
+      ? `subagent_type must be one of: ${this.settings.activeDispatchRoles(binding.role).join(', ')}`
       : 'task must include subagent_type (also when resuming with task_id)' + ControlService.resumedRole(this.dispatched, binding.sessionID, args.task_id));
     this.checkRoleEnabled(binding, role);
     if (!callID) throw new ControlDenied('dispatch', 'missing call id');
@@ -3240,7 +3105,7 @@ export class ControlService {
         // a caught read failure is not). Accepted side effect: observeModelMessages may settle an active admission when the
         // exported message carries completed, writing an extra model.settled and turning a finalizeAll incomplete into completed.
         // Only configured runs take this path; the default-off path keeps its exact audit sequence and outcomes.
-        if (!this.stopReason && !suppressed && this.contextPressureConfigured() && sdkReadOk && messages) {
+        if (!this.stopReason && !suppressed && this.settings.contextPressureConfigured() && sdkReadOk && messages) {
           this.observeModelMessages(read.childID, messages);
         }
         if (!this.stopReason && !suppressed) this.recordExecutionContextPressure(e);
@@ -3327,7 +3192,7 @@ export class ControlService {
             // Accepted side effect: observeModelMessages may settle an active admission on completed, adding model.settled and
             // turning finalizeAll incomplete into completed; this branch is unreachable while context pressure is unconfigured.
             if (!this.stopReason && metadata.background !== true && execution) {
-              if (this.contextPressureConfigured() && sdkReadOk && ms && child) this.observeModelMessages(child, ms);
+              if (this.settings.contextPressureConfigured() && sdkReadOk && ms && child) this.observeModelMessages(child, ms);
               this.recordExecutionContextPressure(execution);
             }
             const display={callID:c.callID,role:c.role,completeness:facts.completeness,reason:facts.reason,finish:facts.finish,textChars:facts.completeness==='unknown'?null:facts.textChars,source:c.source.status,decisionFacts:this.decisionFacts(execution!)};

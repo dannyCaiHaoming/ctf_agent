@@ -8,7 +8,7 @@ import { formatMethodIndex } from '../../method-index.js';
 import { summarizeOfflineCandidateAudit } from '../../offline-knowledge-guidance.js';
 import { summarizeWebCandidateAudit } from '../../web-knowledge-guidance.js';
 import { workbookBase, workbookDelta, workbookView } from '../../workbook.js';
-import type { ControlHost } from '../host.js';
+import type { StaticAnalystContextHost } from '../host.js';
 import { ControlDenied, STATIC_ANALYST_DEFAULT_MAX_CALLS } from '../policy.js';
 import { cleanWorkbookNote, remember, skillReferencesAudit, STATIC_ANALYST_LAST_CALL } from '../projections.js';
 import type { Binding, StaticAnalystBase } from '../types.js';
@@ -19,7 +19,7 @@ import type { ContextState } from './state.js';
  * V14: the read-only projection of a static-analyst. Holds workbook entries, explicitly published refs, the method index, advisory candidates
  * and dispatch-named Skill references; never the step index, raw arguments or results, other sessions' work or internal publications.
  */
-export async function prepareStaticAnalystContext(control:ControlHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
+export async function prepareStaticAnalystContext(control:StaticAnalystContextHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
   const run=control.options.runId??'run',challenge=findChallenge(control.options.challenges??[],binding.challengeId),placement=body.placement,compacting=placement==='compacting';
   const store=control.options.experienceStore,settings=control.contextSettings();
   const clean=control.cleaner(store);

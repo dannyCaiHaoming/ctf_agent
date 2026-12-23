@@ -1,18 +1,16 @@
 /**
- * recovery-critic 的唯讀消毒檢視。放在這裡是因為它只讀已發布物與已結算輸出、不改任何狀態，只需 ControlHost 的一小部分。
+ * recovery-critic 的唯讀消毒檢視。放在這裡是因為它只讀已發布物與已結算輸出、不改任何狀態，只需 CriticReadHost 這一小部分能力。
  */
 import { WorkspaceRefused } from '../../workspace-tools.js';
-import type { ControlHost } from '../host.js';
+import type { CriticReadHost, RunConfig } from '../host.js';
 import { CRITIC_UNPUBLISHED_RESOURCE_HINT, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied } from '../policy.js';
 import { CRITIC_ARTIFACT_PAGE_BYTES, criticArtifactText, sanitizeCriticArtifactText } from '../projections.js';
-
-type CriticHost = Pick<ControlHost, 'options' | 'publications' | 'outputSources' | 'publicationSnapshot' | 'jobs'>;
 
 const CRITIC_BINARY_SUMMARY = 'binary artifact omitted for recovery-critic (read-only sanitized view)';
 function refuseArtifactSource(): never { throw new WorkspaceRefused('artifact source'); }
 
 /** Sanitized read-only view of any publication of this run's challenges. Binary content yields a fixed summary only, never bytes or a hex prefix. */
-export async function readCriticArtifact(control: CriticHost, run: string, args: Record<string, unknown>) {
+export async function readCriticArtifact(control: CriticReadHost, run: string, args: Record<string, unknown>) {
   if (control.options.budget.allowCriticSettledOutputRead === true) {
     // One refusal for every failure: the reply never tells an unknown ref from a foreign, unsettled or damaged one.
     try { return await readCriticOutput(control, run, args); }
@@ -32,7 +30,7 @@ export async function readCriticArtifact(control: CriticHost, run: string, args:
   return { ...record, challenge, ...criticPage(control, bytes, cursor) };
 }
 /** V14 (opt-in): a published ref as before, or the output of a cleanly settled http/job call named together with its challenge. Any error means refused. */
-async function readCriticOutput(control: CriticHost, run: string, args: Record<string, unknown>) {
+async function readCriticOutput(control: CriticReadHost, run: string, args: Record<string, unknown>) {
   const { ref, cursor = '0', challenge, stream, ...unknown } = args;
   if (Object.keys(unknown).length || typeof ref !== 'string' || typeof cursor !== 'string' || !/^\d{1,15}$/.test(cursor)) return refuseArtifactSource();
   const allowedChallenges = new Set((control.options.challenges ?? []).map(c => c.id));
@@ -55,7 +53,7 @@ async function readCriticOutput(control: CriticHost, run: string, args: Record<s
   } else return refuseArtifactSource();
   return { ref, challenge, published: false, sourceKind: out.source.kind, ...(stream !== undefined ? { stream } : {}), snapshotFixed: false, originalComplete, ...criticPage(control, bytes, cursor) };
 }
-function criticPage(control: Pick<ControlHost, 'options'>, bytes: Buffer, cursor: string) {
+function criticPage(control: RunConfig, bytes: Buffer, cursor: string) {
   const text = criticArtifactText(bytes);
   if (text === undefined) {
     if (cursor !== '0') refuseArtifactSource();

@@ -1,14 +1,14 @@
 /**
  * progress.read 與 progress.note 的序列區內處理。
- * 放在這裡是因為它們只彙整既有宿主事實並記稽核；事實來源、警告判定與可變欄位仍在 facade，經 ControlHost 呼叫。
+ * 放在這裡是因為它們只彙整既有宿主事實並記稽核；事實來源、警告判定與可變欄位仍在 facade，經 ProgressHost 呼叫。
  */
 import { progressDigest, redactProgressText, validateProgressNote } from '../../progress-ledger.js';
-import type { ControlHost } from '../host.js';
+import type { ProgressHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import { STOP_REVIEW_WITHOUT_IDS_WARNING } from '../projections.js';
 import type { Binding, CandidateReadiness } from '../types.js';
 
-export function readProgress(control: ControlHost, binding: Binding, body: Record<string, unknown>, name: string): unknown {
+export function readProgress(control: ProgressHost, binding: Binding, body: Record<string, unknown>, name: string): unknown {
   control.checkProgress(binding, name);
   const args = (body.args ?? {}) as Record<string, unknown>, now = Date.now();
   // r32: per-challenge time-reserve facts keyed by validated challenge ids; booleans, a fixed enum and integer ms only.
@@ -49,7 +49,7 @@ export function readProgress(control: ControlHost, binding: Binding, body: Recor
   } };
 }
 
-export function noteProgress(control: ControlHost, binding: Binding, body: Record<string, unknown>, name: string): unknown {
+export function noteProgress(control: ProgressHost, binding: Binding, body: Record<string, unknown>, name: string): unknown {
   control.checkProgress(binding, name);
   let note: ReturnType<typeof validateProgressNote>;
   try { note = validateProgressNote(body.args); } catch (error) { throw new ControlDenied(error instanceof Error ? error.message : 'progress note'); }

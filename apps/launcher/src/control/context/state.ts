@@ -5,13 +5,13 @@
 import type { CandidatePackages } from '../../candidate-package-tools.js';
 import type { ExperienceStore } from '../../experience-store.js';
 import type { WorkbookBase } from '../../workbook.js';
-import type { ControlHost } from '../host.js';
+import type { ContextDeliveryHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import { deliveryKey, remember } from '../projections.js';
 import type { Binding, StaticAnalystBase } from '../types.js';
 
 export class ContextState {
-  constructor(private readonly host: Pick<ControlHost, 'record' | 'skills'>) {}
+  constructor(private readonly host: ContextDeliveryHost) {}
   /** Per session: projection versions it may still have visible (delta bases) and prepared texts it may report as delivered. */
   readonly contextBases=new Map<string,Map<string,{entries:Map<number,string>;state:Record<string,string>;publications:Map<string,string>;experience:string;workbook:WorkbookBase|null;summary:string;webHash?:string;dispatchRefsHash?:string}>>();
   readonly contextPrepared=new Map<string,Map<string,Record<string,unknown>>>();

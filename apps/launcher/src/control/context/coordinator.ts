@@ -10,14 +10,14 @@ import { summarizeOfflineCandidateAudit } from '../../offline-knowledge-guidance
 import { fitCriticWebKnowledgeBlock, summarizeWebCandidateAudit, type CriticWebKnowledgeBlock } from '../../web-knowledge-guidance.js';
 import { activeEntries, coordinatorBase, coordinatorDelta, coordinatorView } from '../../workbook.js';
 import { channelsHeader } from '../execution-facts.js';
-import type { ControlHost } from '../host.js';
+import type { CoordinatorContextHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import { buildCriticHistory, remember } from '../projections.js';
 import type { Binding } from '../types.js';
 import { intakeProjection, workbookHost } from './shared.js';
 import type { ContextState } from './state.js';
 
-export async function prepareCoordinatorContext(control:ControlHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,store:ExperienceStore) {
+export async function prepareCoordinatorContext(control:CoordinatorContextHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,store:ExperienceStore) {
   const run=control.options.runId??'run',placement=body.placement,executions=control.executionSnapshot(),now=Date.now();
   const clean=control.cleaner(store);
   const challenges=(control.options.challenges??[]).map(c=>{

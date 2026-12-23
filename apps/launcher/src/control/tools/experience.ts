@@ -1,15 +1,15 @@
 /**
  * 經驗庫與 recon 紀錄工具（experience.search／read、recon.note／read）的序列區內處理。
- * 放在這裡是因為它只依工具名分派；准入檢查、寫入登記與暫停判定仍在 facade，經 ControlHost 呼叫。
+ * 放在這裡是因為它只依工具名分派；准入檢查、寫入登記與暫停判定仍在 facade，經 ExperienceHost 呼叫。
  */
 import { NoteRefused } from '../../experience-store.js';
 import { classifyEvidenceRef } from '../../workbook.js';
-import type { ControlHost } from '../host.js';
+import type { ExperienceHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import type { Binding } from '../types.js';
 import { executeReconRead, freezeHandoff } from './recon-export.js';
 
-export function runExperienceTool(control: ControlHost, binding: Binding, body: Record<string, unknown>, memoryName: string): unknown {
+export function runExperienceTool(control: ExperienceHost, binding: Binding, body: Record<string, unknown>, memoryName: string): unknown {
   control.checkExperience(binding,memoryName);
   const store=control.options.experienceStore!,args=body.args??{};
   if(memoryName==='experience.search') {const result=store.search(args);control.record(binding.sessionID,'experience.returned',true,undefined,result);return result;}

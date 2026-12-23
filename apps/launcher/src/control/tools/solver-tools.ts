@@ -1,6 +1,6 @@
 /**
  * Solver 工具的執行段：facade 的 prepareSolver 在序列區內完成准入與登記後，真正的 I/O 在佇列外由這裡跑。
- * 放在這裡是因為它只做派發與收尾；額度、登記與狀態轉移仍在 facade，經 ControlHost 呼叫。
+ * 放在這裡是因為它只做派發與收尾；額度、登記與狀態轉移仍在 facade，經 ToolExecutionHost 呼叫。
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -14,7 +14,7 @@ import { JobRefused, stripExcerptsTail } from '../../job-tools.js';
 import { redactProgressText } from '../../progress-ledger.js';
 import { fixEvidence } from '../../verification-results.js';
 import { diffWorkspace, listWorkspace, readWorkspace, searchWorkspace, splitWorkspacePath, viewWorkspace, workspaceRootNames, writeWorkspace, WorkspaceRefused, type WorkspaceViewResult } from '../../workspace-tools.js';
-import type { ControlHost } from '../host.js';
+import type { QueueAccess, ToolExecutionHost } from '../host.js';
 import { PROCESS_RECORDING_ROLES, HTTP_BATCH_MAX, callbackArgHint, callbackSessionActiveHint, transportHint, ControlDenied } from '../policy.js';
 import type { Binding, Preparation, Resource } from '../types.js';
 import { readCriticArtifact } from './critic-reader.js';
@@ -33,7 +33,7 @@ export interface SolverToolCall {
   terminalDone: () => void;
 }
 
-export async function runSolverTool(control: ControlHost, solverCall: SolverToolCall): Promise<unknown> {
+export async function runSolverTool(control: ToolExecutionHost & QueueAccess, solverCall: SolverToolCall): Promise<unknown> {
   const { binding, name, args, rawArgs, call, operation, duration, pinnedScope, terminalDone } = solverCall;
   let keep = false;
   try {

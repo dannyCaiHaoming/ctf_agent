@@ -1,5 +1,6 @@
 // Shared control-service types only (no runtime code, enforced by repo-boundaries). Depends on policy.ts for type-only imports.
 import type { CallOptions, EffectiveAllowedModels, NormalizedCompaction, NormalizedMessage, V2Client } from '@ctf/opencode-bridge';
+import type { ArtifactSource } from '../artifact-tools.js';
 import type { ContextSettings, DeploymentSettings, HardeningBudget } from '../../../cli/src/composition/releaseProfile.js';
 import type { WorkbookBase } from '../workbook.js';
 import type { ExperienceStore } from '../experience-store.js';
@@ -352,3 +353,5 @@ export interface StopReadiness {
  * admit a request now) and `unknownPending` (an earlier external result is still unknown). A failed lookup is `unavailable`, never an error.
  */
 export type CandidateReadiness = { version: string; status: 'available'; verified: boolean; submissionEligible: boolean; unknownPending: boolean } | { version: string; status: 'unavailable' };
+/** 宿主擷取到的一份輸出；欄位語意見 facade 的 `outputSources`。 */
+export interface OutputSource { source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; cleanlySettled: boolean; seq: number; terminalResult?: string }

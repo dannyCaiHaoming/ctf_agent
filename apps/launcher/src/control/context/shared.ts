@@ -11,12 +11,12 @@ import type { PreparedChallenge } from '../../run-prep.js';
 import type { WebKnowledgeBlock } from '../../web-knowledge-guidance.js';
 import type { WorkbookHost } from '../../workbook.js';
 import { compactChannels } from '../execution-facts.js';
-import type { ControlHost } from '../host.js';
+import type { CompletionView, IntakeHost, InvestigationStateHost } from '../host.js';
 import { STATIC_ANALYST_DEFAULT_MAX_CALLS } from '../policy.js';
 import type { Binding, ContextSnapshot } from '../types.js';
 
 /** 只讀組裝：closure 與檢查點的轉移已在 `snapshot` 完成，這裡不刷新狀態、不寫審計。 */
-export function contextState(control:ControlHost,binding:Binding,view:ReturnType<typeof investigationView>,snapshot:ContextSnapshot) {
+export function contextState(control:InvestigationStateHost,binding:Binding,view:ReturnType<typeof investigationView>,snapshot:ContextSnapshot) {
   const run=control.options.runId??'run',challenge=binding.challengeId!,quota=control.reconTurns.get(challenge);
   const handoffs=view.all.filter(e=>e.kind==='handoff').map(e=>e.id);
   const {now,turn,closure:solver}=snapshot;
@@ -61,7 +61,7 @@ export function stateDelta(state:ReturnType<typeof contextState>,hashes:Record<s
   return Object.keys(changed).length?{state:changed}:{};
 }
 /** Host-computed workbook parts: models cannot write them (team-decision design §6.1). */
-export function workbookHost(control:ControlHost,challenge:ReturnType<typeof findChallenge>,publications:Array<{ref:string;kind:string;size:number}>):WorkbookHost {
+export function workbookHost(control:CompletionView,challenge:ReturnType<typeof findChallenge>,publications:Array<{ref:string;kind:string;size:number}>):WorkbookHost {
   const run=control.options.runId??'run',judge=control.options.completionJudges?.[challenge.id],snap=control.completions.submissionSnapshot(run,challenge.id,judge);
   return {
     goal:{challenge:challenge.id,materials:challenge.materials.map(m=>m.name).slice(0,16),
@@ -74,7 +74,7 @@ export function workbookHost(control:ControlHost,challenge:ReturnType<typeof fin
  * Role-compression design §3.1: Coordinator-only, sanitized host facts of every prepared challenge, replacing the Intake subagent.
  * No statement body, host path, credential, URL query or userinfo. Lives outside the workbook (no 8K budget). Undefined for other roles.
  */
-export function intakeProjection(control:ControlHost,binding:Binding,clean:(text:string)=>string,offline?:ReadonlyMap<string,OfflineKnowledgeBlock>,web?:ReadonlyMap<string,WebKnowledgeBlock>) {
+export function intakeProjection(control:IntakeHost,binding:Binding,clean:(text:string)=>string,offline?:ReadonlyMap<string,OfflineKnowledgeBlock>,web?:ReadonlyMap<string,WebKnowledgeBlock>) {
   const challenges=control.options.challenges??[];
   if(binding.role!=='coordinator'||challenges.length===0)return undefined;
   const run=control.options.runId??'run';

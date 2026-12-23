@@ -2,7 +2,7 @@
  * context 組裝的入口：持有投影狀態，讓同一 session 的 context.prepare 依序執行。
  * ControlService 只經由本類別使用投影。
  */
-import type { ControlHost } from '../host.js';
+import type { InvestigationContextHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import type { Binding } from '../types.js';
 import { prepareContext } from './investigation.js';
@@ -10,7 +10,7 @@ import { ContextState } from './state.js';
 
 export class ContextProjector {
   readonly state: ContextState;
-  constructor(private readonly host: ControlHost) { this.state = new ContextState(host); }
+  constructor(private readonly host: InvestigationContextHost) { this.state = new ContextState(host); }
   contextDeliveries(sessionID:string,input:unknown):{details:Record<string,unknown>[];keys:string[]} { return this.state.contextDeliveries(sessionID,input); }
   prepareContextSerialized(binding:Binding,body:Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
     if(signal?.aborted)return Promise.reject(new ControlDenied('rpc abandoned'));

@@ -1,6 +1,7 @@
 /**
- * 被搬出 ControlService 的程式向 facade 取用的成員。只放型別：狀態所有權與狀態轉移仍在 facade，
- * 子模組經由這個介面讀取，不反向匯入 control-service。
+ * 被搬出 ControlService 的程式向 facade 取用的能力。只放型別：狀態所有權與狀態轉移仍在 facade，
+ * 子模組經由這些介面讀取，不反向匯入 control-service。
+ * 消費檔只依賴自己用到的介面；`ControlHost` 是它們的組合，只給 facade 的 `host()` 橋接。
  */
 import type { ArtifactPublisher, ArtifactSource, Publication } from '../artifact-tools.js';
 import type { CallbackManager } from '../callback-tools.js';
@@ -18,85 +19,126 @@ import type { ContextSettings, DeploymentSettings } from '../../../cli/src/compo
 import type { AuditView } from './audit-view.js';
 import type { KnowledgeCandidates } from './knowledge-candidates.js';
 import type { SkillDelivery } from './skill-delivery.js';
-import type { AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ContextSnapshot, ControlOptions, DeclarationRecord, Execution, Preparation, ReconTurns, Resource, Role, SessionUsage } from './types.js';
+import type { AuditRecord, Binding, BindingChannelSnapshot, CandidateReadiness, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ContextSnapshot, ControlOptions, DeclarationRecord, Execution, OutputSource, Preparation, ReconTurns, Resource, Role, SessionUsage } from './types.js';
 
-export interface ControlHost {
-  // run 設定與純量狀態；純量經 getter 提供，讀到的是當下值。
-  readonly options: ControlOptions;
+// ---- 共用能力 ----
+
+export interface AuditSink {
+  record(sessionID: string, op: string, allow: boolean, reason?: string, detail?: unknown): number;
+}
+export interface RunConfig { readonly options: ControlOptions }
+/** run 設定與純量狀態；純量經 getter 提供，讀到的是當下值。 */
+export interface RunView extends RunConfig {
   readonly stopReason: string | undefined;
   readonly admitted: number;
   readonly observed: number;
-  readonly admittedJobs: number;
-  readonly seq: number;
+}
+export interface BindingGuard { live(binding: Binding): void }
+export interface SettingsView { contextSettings(): ContextSettings }
+export interface Presentation extends SettingsView {
+  /** 呈現時的清理器：經驗庫去密後再套用 run 登記的 redactions。 */
+  cleaner(store: ExperienceStore | undefined): (text: string) => string;
+}
+/** facade 的同一條序列佇列；佇列外的執行段要回到序列區時用。 */
+export interface QueueAccess { serial<T>(fn: () => T): Promise<T> }
 
-  // facade 擁有的集合。
-  readonly audit: AuditRecord[];
-  readonly executions: ReadonlyMap<string, Execution>;
+export interface KnowledgeAccess { readonly knowledge: KnowledgeCandidates }
+export interface SkillAccess { readonly skills: SkillDelivery }
+export interface PublicationView { publicationSnapshot(): ReturnType<ArtifactPublisher['snapshot']> }
+export interface PublicationStore extends PublicationView { readonly publications: ArtifactPublisher }
+export interface PackageAccess { readonly packages: CandidatePackages }
+export interface RootsAccess { roots(binding: Binding): WorkspaceRoots }
+export interface TimeReserveView { challengeTimeReserve(challenge: string, now: number): ChallengeTimeReserve | undefined }
+export interface ChannelView { channelCapabilities(binding?: Binding, challengeId?: string): { challenge?: ChallengeChannelSnapshot; binding?: BindingChannelSnapshot } }
+export interface CriticReviewFacts {
+  closuresSinceReview(challenge: string): number;
+  criticReviewRecommended(challenge: string, now: number, run?: string): boolean;
+}
+export interface CompletionView extends RunConfig { readonly completions: CompletionRequests }
+
+// ---- context 投影 ----
+
+/** 各角色投影共用；角色專屬成員由下面各介面補上。 */
+export interface ContextHost extends RunView, BindingGuard, Presentation {}
+
+/** intake 區塊需要的部署事實。 */
+export interface IntakeHost extends CompletionView {
+  readonly callbacks: CallbackManager;
+  readonly deployment: DeploymentSettings;
+  readonly disabledRoles: ReadonlySet<Role>;
+  httpBodyPacingEnabled(): boolean;
+  prefetchedMountTargets(): string[];
+}
+/** 單題角色的 state 區塊。 */
+export interface InvestigationStateHost extends ContextHost, PublicationView, ChannelView {
   readonly reconTurns: ReadonlyMap<string, ReconTurns>;
   readonly processFailures: ReadonlyMap<string, { at: number; callID?: string }>;
+  readonly admittedJobs: number;
+  readonly audit: readonly AuditRecord[];
+  readonly callbacks: CallbackManager;
+  resourceSnapshot(): ReadonlyArray<Pick<Resource, 'run' | 'challengeId' | 'sessionID' | 'callID' | 'tool' | 'state' | 'job' | 'deadline'>>;
+  solverClosureConfigured(): boolean;
+  challengePhase(challengeId: string): ChallengePhase;
+}
+export interface DispatchReferenceView {
+  resolveDispatchReferences(binding: Binding, store: ExperienceStore, challengeId: string, clean: (text: string) => string,
+    wbRows?: ReadonlyArray<WorkbookRow>): DispatchReferencesResult | undefined;
+}
+export interface CoordinatorContextHost extends ContextHost, IntakeHost, KnowledgeAccess, PublicationView, ChannelView, TimeReserveView {
+  readonly audit: readonly AuditRecord[];
+  readonly reachability: TargetReachability;
+  executionSnapshot(): Execution[];
+  auditProvenance(run: string, challenge: string, rows: readonly WorkbookRow[]): { provenance: NonNullable<CoordinatorChallenge['provenance']>; unreviewedRefutations: number[] };
+  hostFacts(ids: readonly string[], now: number): Record<string, unknown> | undefined;
+}
+export interface ReferenceContextHost extends ContextHost, IntakeHost, KnowledgeAccess, SkillAccess {}
+export interface StaticAnalystContextHost extends ContextHost, CompletionView, KnowledgeAccess, SkillAccess, DispatchReferenceView {
+  visiblePublications(binding: Binding, run: string): Publication[];
+  turnExecution(binding: Binding): Execution | undefined;
+}
+export interface VerifierContextHost extends ContextHost, AuditSink, RootsAccess, PackageAccess {
+  readonly executions: ReadonlyMap<string, Execution>;
   readonly preparations: Map<string, Preparation>;
-  readonly outputSources: Map<string, { source: ArtifactSource; bytes?: Buffer; complete?: boolean; settled: boolean; cleanlySettled: boolean; seq: number; terminalResult?: string }>;
+  initializeRoots(binding: Binding): Promise<void>;
+  verifierExecution(binding: Binding): Execution & { version: string };
+}
+/** context.prepare 的分派與 recon／domain-solver／engineer 主路徑；分派到哪個角色就需要哪個角色的能力。 */
+export interface InvestigationContextHost extends CoordinatorContextHost, ReferenceContextHost, StaticAnalystContextHost, VerifierContextHost, InvestigationStateHost, DispatchReferenceView {
+  runningExecutionOf(sessionID: string): Execution | undefined;
+  /** 在序列區刷新 closure、提交檢查點後回傳不可變事實；投影組裝只讀這份快照。 */
+  contextSnapshot(binding: Binding): Promise<ContextSnapshot>;
+}
+/** 投影狀態與送達登記。 */
+export interface ContextDeliveryHost extends AuditSink, SkillAccess {}
+
+// ---- 受管工具 ----
+
+export interface CriticReadHost extends RunConfig, PublicationStore {
+  readonly outputSources: ReadonlyMap<string, OutputSource>;
+  readonly jobs: JobManager;
+}
+/** 受管工具執行段：檢查、I/O 輔助與狀態登記（實作與狀態轉移在 facade）。 */
+export interface ToolExecutionHost extends AuditSink, RunView, BindingGuard, CriticReadHost, KnowledgeAccess, PackageAccess, RootsAccess {
+  readonly seq: number;
+  readonly preparations: Map<string, Preparation>;
+  readonly outputSources: Map<string, OutputSource>;
   readonly fileSources: Map<string, { sha256: string; source: ArtifactSource }>;
   readonly verificationJobs: Map<string, { sessionID: string; execution: string; version: string; association: Record<string, unknown>; terminal: { state: string; exitCode: number | null } }>;
   readonly explicitPublishedRefs: Set<string>;
-  /** handoff note 快照匯出，按 note id 保留同一個 Promise，重播不重跑匯出。 */
-  readonly handoffExports: Map<number, Promise<unknown>>;
-
-  // 協作者。
-  readonly knowledge: KnowledgeCandidates;
-  readonly skills: SkillDelivery;
-  readonly auditView: AuditView;
   readonly callbacks: CallbackManager;
-  readonly completions: CompletionRequests;
-  readonly reachability: TargetReachability;
-  readonly packages: CandidatePackages;
-  readonly jobs: JobManager;
-  readonly publications: ArtifactPublisher;
   readonly verificationResults: VerificationResults;
-
-  // 部署與角色開關。
+  readonly reachability: TargetReachability;
   readonly deployment: DeploymentSettings;
-  readonly disabledRoles: ReadonlySet<Role>;
   /** 未套預設值的部署模式：靜態 HTTP 回應要求明確指定 local-docker。 */
   readonly explicitDeploymentMode: DeploymentSettings['mode'] | undefined;
-  httpBodyPacingEnabled(): boolean;
-  prefetchedMountTargets(): string[];
-
-  // 准入、稽核與呈現。
-  live(binding: Binding): void;
-  record(sessionID: string, op: string, allow: boolean, reason?: string, detail?: unknown): number;
-  /** 呈現時的清理器：經驗庫去密後再套用 run 登記的 redactions。 */
-  cleaner(store: ExperienceStore | undefined): (text: string) => string;
-  contextSettings(): ContextSettings;
-
-  // 執行事實與快照。
-  runningExecutionOf(sessionID: string): Execution | undefined;
-  turnExecution(binding: Binding): Execution | undefined;
   verifierExecution(binding: Binding): Execution & { version: string };
-  /** 在序列區刷新 closure、提交檢查點後回傳不可變事實；投影組裝只讀這份快照。 */
-  contextSnapshot(binding: Binding): Promise<ContextSnapshot>;
-  solverClosureConfigured(): boolean;
-  executionSnapshot(): Execution[];
-  resourceSnapshot(): ReadonlyArray<Pick<Resource, 'run' | 'challengeId' | 'sessionID' | 'callID' | 'tool' | 'state' | 'job' | 'deadline'>>;
-  publicationSnapshot(): ReturnType<ArtifactPublisher['snapshot']>;
+  verificationResultSnapshot(): ReturnType<VerificationResults['snapshot']>;
+  candidateReadiness(challenge: string, version: string): Promise<CandidateReadiness>;
   visiblePublications(binding: Binding, run: string): Publication[];
-  auditProvenance(run: string, challenge: string, rows: readonly WorkbookRow[]): { provenance: NonNullable<CoordinatorChallenge['provenance']>; unreviewedRefutations: number[] };
-  challengeTimeReserve(challenge: string, now: number): ChallengeTimeReserve | undefined;
-  channelCapabilities(binding?: Binding, challengeId?: string): { challenge?: ChallengeChannelSnapshot; binding?: BindingChannelSnapshot };
-  challengePhase(challengeId: string): ChallengePhase;
-  hostFacts(ids: readonly string[], now: number): Record<string, unknown> | undefined;
-  resolveDispatchReferences(binding: Binding, store: ExperienceStore, challengeId: string, clean: (text: string) => string,
-    wbRows?: ReadonlyArray<WorkbookRow>): DispatchReferencesResult | undefined;
-
-  // 工作目錄。
-  roots(binding: Binding): WorkspaceRoots;
-  initializeRoots(binding: Binding): Promise<void>;
-  createRoots(binding: Binding, roots: WorkspaceRoots): Promise<void>;
-
-  // 工具執行段：檢查、I/O 輔助與狀態登記（實作與狀態轉移在 facade）。
   criticArtifactRead(binding: Binding, name: string): boolean;
   checkReconTool(binding: Binding, name: string): void;
   checkVisibleRef(binding: Binding, run: string, ref: unknown): void;
+  createRoots(binding: Binding, roots: WorkspaceRoots): Promise<void>;
   source(binding: Binding, kind: ArtifactSource['kind'], resource: string, execution?: string): ArtifactSource;
   publishedBytes(binding: Binding, run: string, path: string): ReturnType<ArtifactPublisher['bytes']>;
   httpAdapter(binding: Binding, roots: WorkspaceRoots): { adapter: ReturnType<typeof createHttpTools>; target: string };
@@ -106,18 +148,15 @@ export interface ControlHost {
   pauseProcess(binding: Binding, callID?: string): void;
   notePublished(execution: string, ref: string): void;
   resetSolverStreak(sessionID: string, artifactSha256?: string): void;
+}
+export interface ProgressHost extends AuditSink, RunView, SettingsView, KnowledgeAccess, CompletionView, ChannelView, TimeReserveView {
+  readonly admittedJobs: number;
+  readonly audit: readonly AuditRecord[];
+  readonly auditView: AuditView;
+  readonly callbacks: CallbackManager;
+  prefetchedMountTargets(): string[];
+  challengePhase(challengeId: string): ChallengePhase;
   candidateReadiness(challenge: string, version: string): Promise<CandidateReadiness>;
-  verificationResultSnapshot(): ReturnType<VerificationResults['snapshot']>;
-
-  // 受管工具的序列區：佇列、准入、登記與可變欄位的寫入（實作與狀態轉移在 facade）。
-  /** facade 的同一條序列佇列；佇列外的執行段要回到序列區時用。 */
-  serial<T>(fn: () => T): Promise<T>;
-  checkExperience(binding: Binding, name: string): void;
-  processScope(binding: Binding, body: Record<string, unknown>): ProcessScope;
-  coordinatorNote(binding: Binding, body: Record<string, unknown>): Record<string, unknown>;
-  isValidEvidenceRef(run: string, challenge: string, store: ExperienceStore, ref: string): boolean;
-  challengeRefKinds(run: string, challenge: string): Map<string, string>;
-  recordWorkbookEntry(sessionID: string, store: ExperienceStore, challenge: string, args: unknown, note: { id: number; sequence: number }): { warnings: string[] } | undefined;
   checkProgress(binding: Binding, name: string): void;
   httpBounds(): Record<string, unknown>;
   usageSnapshot(): { sessions: Record<string, SessionUsage>; total: SessionUsage };
@@ -128,10 +167,41 @@ export interface ControlHost {
   coordinatorNoteWarnings(binding: Binding, note: ReturnType<typeof validateProgressNote>): string[];
   markSkipReviewWithActiveChannels(): void;
   setLastStopReasonCode(code: StopReasonCode): void;
+}
+export interface AssignmentHost extends AuditSink, RunConfig, BindingGuard, SettingsView, QueueAccess, KnowledgeAccess, PackageAccess, TimeReserveView, CriticReviewFacts {
+  readonly auditView: AuditView;
+  readonly executions: ReadonlyMap<string, Execution>;
+  skillRefsHintState(role: Role, challenge: string): { deliveredFiles: Set<string> } | null;
   checkDeclaration(binding: Binding, raw: unknown, assigning: boolean): { role: Role; challenge?: string; version?: string; focusIds?: number[] };
   setDeclaration(parent: string, role: Role, record: DeclarationRecord): void;
   deleteDeclaration(parent: string, role: Role): boolean;
-  closuresSinceReview(challenge: string): number;
-  criticReviewRecommended(challenge: string, now: number, run?: string): boolean;
+}
+/** recon.read 匯出與 handoff 快照。 */
+export interface HandoffHost extends AuditSink, RunConfig, BindingGuard, RootsAccess {
+  /** handoff note 快照匯出，按 note id 保留同一個 Promise，重播不重跑匯出。 */
+  readonly handoffExports: Map<number, Promise<unknown>>;
+  readonly processFailures: ReadonlyMap<string, { at: number; callID?: string }>;
+  readonly publications: ArtifactPublisher;
+  source(binding: Binding, kind: ArtifactSource['kind'], resource: string, execution?: string): ArtifactSource;
+}
+export interface ExperienceHost extends HandoffHost, SettingsView {
+  checkExperience(binding: Binding, name: string): void;
+  processScope(binding: Binding, body: Record<string, unknown>): ProcessScope;
+  coordinatorNote(binding: Binding, body: Record<string, unknown>): Record<string, unknown>;
+  isValidEvidenceRef(run: string, challenge: string, store: ExperienceStore, ref: string): boolean;
+  challengeRefKinds(run: string, challenge: string): Map<string, string>;
+  recordWorkbookEntry(sessionID: string, store: ExperienceStore, challenge: string, args: unknown, note: { id: number; sequence: number }): { warnings: string[] } | undefined;
+  pauseProcess(binding: Binding, callID?: string): void;
+}
+export interface CompletionHost extends AuditSink, RunView, BindingGuard, CompletionView, PackageAccess {
+  readonly verificationResults: VerificationResults;
+  readonly outputSources: ReadonlyMap<string, OutputSource>;
   checkVerification: Parameters<VerificationResults['read']>[2];
+}
+
+// ---- host() 橋接 ----
+
+/** facade 的 `host()` 提供的全部能力；只有 facade 匯入。同名成員在不同介面有唯讀／可寫之分時，這裡取可寫的一邊。 */
+export interface ControlHost extends InvestigationContextHost, ContextDeliveryHost, ToolExecutionHost, ProgressHost, AssignmentHost, ExperienceHost, CompletionHost {
+  readonly outputSources: Map<string, OutputSource>;
 }

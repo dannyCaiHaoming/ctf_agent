@@ -79,6 +79,32 @@ export function importsFacade(source: string, facade: string): boolean {
   return importSpecifiers(source).some((spec) => target.test(spec));
 }
 
+/**
+ * V23 §2 `control/` 的分層：每個分層模組只能匯入這裡列出的分層模組（型別匯入與轉匯出也算），不在表中的模組不受限。
+ * 檔案不存在的名稱也先列入，建立後即受檢。
+ */
+const CONTROL_BASE = ['audit-log', 'control-settings', 'constructor-options', 'usage-ledger'];
+const CONTROL_STATES = ['dispatch-state', 'solver-lifecycle', 'resource-ledger'];
+const CONTROL_LAYERS: Readonly<Record<string, readonly string[]>> = {
+  ...Object.fromEntries(CONTROL_BASE.map(name => [name, CONTROL_BASE])),
+  'dispatch-state': CONTROL_BASE,
+  'solver-lifecycle': [...CONTROL_BASE, 'dispatch-state'],
+  'resource-ledger': [...CONTROL_BASE, 'dispatch-state', 'solver-lifecycle'],
+  'control-facts': [...CONTROL_BASE, ...CONTROL_STATES],
+  'process-recorder': [...CONTROL_BASE, ...CONTROL_STATES],
+  'child-flows': [...CONTROL_BASE, ...CONTROL_STATES, 'control-facts']
+};
+
+/** The relative imports of `module` that point against the layer order. */
+export function layerViolations(module: string, source: string): string[] {
+  const allowed = CONTROL_LAYERS[module];
+  if (!allowed) return [];
+  return importSpecifiers(source).filter((spec) => {
+    const target = spec.startsWith('.') ? spec.slice(spec.lastIndexOf('/') + 1).replace(/\.[jt]s$/, '') : '';
+    return target !== module && Object.hasOwn(CONTROL_LAYERS, target) && !allowed.includes(target);
+  });
+}
+
 export function importsControlService(source: string): boolean {
   return importsFacade(source, 'control-service');
 }
@@ -334,6 +360,20 @@ describe('repo-boundaries: 真實倉庫', () => {
     expect(problems).toEqual([]);
   });
 
+  it('apps/launcher/src/control/** 的分層模組不往上匯入', () => {
+    const problems: string[] = [];
+    let checked = 0;
+    for (const f of ALL.filter((x) => x.startsWith('apps/launcher/src/control/') && x.endsWith('.ts'))) {
+      const module = f.slice(f.lastIndexOf('/') + 1, -'.ts'.length);
+      const text = CONTROL_LAYERS[module] ? readText(f) : undefined;
+      if (text === undefined) continue;
+      checked++;
+      for (const spec of layerViolations(module, text)) problems.push(`${f}: 匯入 ${spec}`);
+    }
+    expect(problems).toEqual([]);
+    expect(checked).toBeGreaterThanOrEqual(CONTROL_BASE.length);
+  });
+
   it('apps/opencode-plugin/src/ 除 entry.ts 外不匯入插件入口 index（含 type-only 與轉匯出）', () => {
     const files = sourceFiles.filter((f) => f.startsWith('apps/opencode-plugin/src/') && !f.endsWith('/entry.ts'));
     expect(files.length).toBeGreaterThan(0);
@@ -435,6 +475,19 @@ describe('repo-boundaries: 純函式自檢', () => {
     const typesOnly = ["import type { A } from './a.js';", "export type { A } from './a.js';", 'export type B = { x: number };', 'export interface C {', '  const inner: number;', '}',
       '/** const doc */', '// const note', '/*', 'const block', '*/'].join('\n');
     expect(runtimeDeclarations(typesOnly)).toEqual([]);
+  });
+
+  it('control/ 分層：匯入方向', () => {
+    for (const [module, sample] of [['audit-log', "import type { A } from './dispatch-state.js';"], ['control-settings', "export * from './control-facts';"],
+      ['dispatch-state', "import { a } from './solver-lifecycle.js';"], ['solver-lifecycle', "const m = await import('./resource-ledger.js');"],
+      ['resource-ledger', "type A = import('./control-facts.js').A;"], ['control-facts', "import { a } from './child-flows.js';"],
+      ['process-recorder', "import type { A } from './control-facts.js';"], ['child-flows', "export type { A } from './process-recorder.js';"]] as const)
+      expect(layerViolations(module, sample), `${module}: ${sample}`).toHaveLength(1);
+    for (const [module, sample] of [['dispatch-state', "import { AuditLog } from './audit-log.js';"], ['solver-lifecycle', "import type { A } from './dispatch-state.js';"],
+      ['resource-ledger', "import { a } from './solver-lifecycle.js';"], ['control-facts', "import { a } from './resource-ledger.js';"],
+      ['child-flows', "import { a } from './control-facts.js';"], ['audit-log', "import type { Binding } from './types.js';"],
+      ['audit-log', "import { a } from 'dispatch-state';"], ['solver-tools', "import { a } from '../child-flows.js';"]] as const)
+      expect(layerViolations(module, sample), `${module}: ${sample}`).toEqual([]);
   });
 
   it('產品資產：旗標樣式與題目名稱', () => {

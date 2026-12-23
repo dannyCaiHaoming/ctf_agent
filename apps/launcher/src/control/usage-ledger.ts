@@ -1,4 +1,4 @@
-/** 控制層的用量帳：擁有各 session 的 assistant／compaction 用量與缺口標記；bindings 只讀。全部同步。 */
+/** 控制層的用量帳：擁有各 session 的 assistant／compaction 用量與缺口標記，以及每次模型准入的帳；bindings 只讀。全部同步。 */
 import type { NormalizedCompaction } from '@ctf/opencode-bridge';
 import { validTokens as validUsageTokens } from '../model-reliability.js';
 import { summarizeUsage, validTokens } from './execution-facts.js';
@@ -9,7 +9,23 @@ export class UsageLedger {
   private readonly usageGaps = new Set<string>();
   /** V20 §4.3: engine compaction usage per session, keyed by compaction id (deduplicated, monotonic max); never mixed into `usageMessages`. */
   private readonly usageCompactions = new Map<string, Map<string, { status: NormalizedCompaction['status']; tokens?: { input: number; output: number; reasoning: number } }>>();
+  /** V18 WP-P5: admission output cap and host projection bytes per admitNo, for `model.call` and the final `model.usage` facts. */
+  private readonly admissionCaps = new Map<number, number>();
+  private readonly admissionProjectionBytes = new Map<number, number>();
+  /** V18 WP-P1: admitNo values whose final `model.usage` fact was written (once each). */
+  private readonly usageRecorded = new Set<number>();
   constructor(private readonly bindings: ReadonlyMap<string, Binding>) {}
+
+  setAdmissionCap(admitNo: number, maxOutputTokens: number): void { this.admissionCaps.set(admitNo, maxOutputTokens); }
+  admissionCapOf(admitNo: number): number | undefined { return this.admissionCaps.get(admitNo); }
+  setAdmissionProjectionBytes(admitNo: number, bytes: number): void { this.admissionProjectionBytes.set(admitNo, bytes); }
+  admissionProjectionBytesOf(admitNo: number): number | undefined { return this.admissionProjectionBytes.get(admitNo); }
+  /** 認領這個 admitNo 的最終用量事實；只有第一次回傳 true。 */
+  claimUsageRecord(admitNo: number): boolean {
+    if (this.usageRecorded.has(admitNo)) return false;
+    this.usageRecorded.add(admitNo);
+    return true;
+  }
 
   get observed(): number {
     const total = this.usageSnapshot().total;

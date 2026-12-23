@@ -11,7 +11,7 @@ import { formatMethodIndex } from '../../method-index.js';
 import { summarizeOfflineCandidateAudit } from '../../offline-knowledge-guidance.js';
 import { summarizeWebCandidateAudit } from '../../web-knowledge-guidance.js';
 import { workbookBase, workbookDelta, workbookView, type WorkbookRole } from '../../workbook.js';
-import type { ControlHost } from '../host.js';
+import type { InvestigationContextHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import { FULL_INDEX_GUIDANCE, remember, skillReferencesAudit, SUMMARY_GUIDANCE } from '../projections.js';
 import type { Binding } from '../types.js';
@@ -22,7 +22,7 @@ import type { ContextState } from './state.js';
 import { prepareStaticAnalystContext } from './static-analyst.js';
 import { prepareVerifierContext } from './verifier.js';
 
-export async function prepareContext(control:ControlHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
+export async function prepareContext(control:InvestigationContextHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
   if(signal?.aborted)throw new ControlDenied('rpc abandoned');
   const placement=body.placement;
   if(placement!=='chat.message'&&placement!=='tool.execute.after'&&placement!=='compacting')throw new ControlDenied('context placement');

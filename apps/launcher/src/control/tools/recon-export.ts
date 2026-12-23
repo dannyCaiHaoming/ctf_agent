@@ -1,6 +1,6 @@
 /**
  * Recon 紀錄匯出的兩段佇列外 I/O：recon.read 的分頁匯出與 handoff note 的快照凍結。
- * 放在這裡是因為它們只讀紀錄並發佈成品；匯出 Map、額度與狀態仍在 facade，經 ControlHost 取用。
+ * 放在這裡是因為它們只讀紀錄並發佈成品；匯出 Map、額度與狀態仍在 facade，經 HandoffHost 取用。
  */
 import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -9,11 +9,11 @@ import type { ArtifactPublisher } from '../../artifact-tools.js';
 import { RECON_READ_MAX_BYTES, RECON_EXPORT_MAX_BYTES, RECON_EXPORT_CHUNK_BYTES, jsonUtf8Bytes, type ExperienceStore, type ProcessScope, type ProcessStorageState, type PublicPublication, type ReconReadExport, type ReconReadToolResult, type UnavailableReconReadExport } from '../../experience-store.js';
 import { digest } from '../../investigation-context.js';
 import { redactProgressText } from '../../progress-ledger.js';
-import type { ControlHost } from '../host.js';
+import type { HandoffHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import type { Binding } from '../types.js';
 
-export function freezeHandoff(control: ControlHost, binding:Binding,note:{id:number},scope:ProcessScope) {
+export function freezeHandoff(control: HandoffHost, binding:Binding,note:{id:number},scope:ProcessScope) {
   const prior=control.handoffExports.get(Number(note.id));if(prior)return prior;
   const operation=(async()=>{
     const parts:Array<Awaited<ReturnType<ArtifactPublisher['publish']>>>=[];
@@ -41,7 +41,7 @@ export function freezeHandoff(control: ControlHost, binding:Binding,note:{id:num
 }
 
 /** V19 A2: one frozen snapshot, bounded page, single immutable export publication (single, chunked or unavailable). */
-export async function executeReconRead(control: ControlHost, binding: Binding, store: ExperienceStore, scope: ProcessScope, args: unknown): Promise<ReconReadToolResult> {
+export async function executeReconRead(control: HandoffHost, binding: Binding, store: ExperienceStore, scope: ProcessScope, args: unknown): Promise<ReconReadToolResult> {
   const failure = control.processFailures.get(scope.challenge);
   const processStorage: ProcessStorageState = failure
     ? { state: 'paused', at: failure.at, ...(typeof failure.callID === 'string' ? { callID: redactProgressText(String(store.clean(failure.callID)), control.options.redactions) } : {}) }

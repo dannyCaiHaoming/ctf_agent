@@ -6,14 +6,14 @@ import { digest } from '../../investigation-context.js';
 import { formatMethodIndex } from '../../method-index.js';
 import { summarizeOfflineCandidateAudit } from '../../offline-knowledge-guidance.js';
 import { summarizeWebCandidateAudit } from '../../web-knowledge-guidance.js';
-import type { ControlHost } from '../host.js';
+import type { ReferenceContextHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import { skillReferencesAudit } from '../projections.js';
 import type { Binding } from '../types.js';
 import { intakeProjection } from './shared.js';
 import type { ContextState } from './state.js';
 
-export async function prepareReferenceContext(control:ControlHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
+export async function prepareReferenceContext(control:ReferenceContextHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
   const installed=await control.knowledge.getInstalledSkills();
   const methodIndex=control.contextSettings().methodIndex?formatMethodIndex(installed):[];
   const visible=typeof body.visibleVersion==='string'?body.visibleVersion:undefined;

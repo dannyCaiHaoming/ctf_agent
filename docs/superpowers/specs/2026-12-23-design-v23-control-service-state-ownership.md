@@ -1,6 +1,6 @@
 # V23：ControlService 狀態所有權拆分（行為等價）
 
-**狀態（2026-12-23）：** §7 五項決定已由使用者確認；Batch 1 實作中，尚未改動產品程式碼。
+**狀態（2026-12-23）：** §7 五項決定已由使用者確認；Batch 1 已完成並驗收，Batch 2 實作中。
 
 範圍是純重構：不改模型可見文字、錯誤碼、audit 形狀與 seq、工具 schema、排序或 fail-closed 行為。基準為 `16ee52b`。數字由 TypeScript AST 統計，不是文字搜尋。
 
@@ -137,8 +137,9 @@ Batch 1 先完成，之後狀態搬移只需更新 helper 的對照，不必反�
 
 ```bash
 npm run typecheck
-npx vitest run --shard=1/2 --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks=4
-npx vitest run --shard=2/2 --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks=4
+npx vitest run --shard=1/3 --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks=3
+npx vitest run --shard=2/3 --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks=3
+npx vitest run --shard=3/3 --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks=3
 python3 -B -I tests/manual/post-fix-verify.py --self-test
 npm run build
 ```
@@ -159,7 +160,9 @@ Batch 3、7 另跑 `tests/manual/host-round-probe.ts`（真實引擎、腳本化
 
 目前 `tests/contract` 含 helper 共 95 個檔、50,155 行，11 個檔達 1,000 行。這些大檔除 `run-replay-context-pressure` 外，首個測試都在第 25–151 行，主體是案例與斷言。保留全部斷言時，抽共用 fixture 預計只減約 1,000–1,500 行，不能保證 11 個檔都低於 1,000 行。
 
-基線：`npm run check` 首次 1 項失敗、2,755 項通過；`eval-diagnostics` 單獨重跑 3 次通過；拆片重跑 2,756 項全部通過。
+基線：`npm run check`（只含 bootstrap 與 contract）首次 1 項失敗、2,755 項通過；`eval-diagnostics` 單獨重跑 3 次通過；拆片重跑 2,756 項全部通過。全倉為 2,798 項。
+
+Batch 1 新增兩份行為基準（`control-behavior-baseline*.json`，20 個情境、74 種 audit op），由 `16ee52b` 的產品程式錄得，沒有更新開關。全倉現為 2,819 項。
 
 失敗原因是測試與工具不一致。負載下 audit 時戳與模型計時可相差超過 1 ms，`post-fix-verify.py` 會把 `duration_mismatch` 同時記入 `timing`、`lifecycle`、`termination`，而測試只容許它出現在 `timing`。修正方式是讓後兩節略過這個只影響計時的代碼，與既有 `concurrency` 一節相同；測試斷言不變。`lifecycle` 會加總 `durationMs`，修正時須確認該值來自模型計時且不受時戳差影響。
 

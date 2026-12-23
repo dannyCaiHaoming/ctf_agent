@@ -4,14 +4,14 @@
 import { createHash } from 'node:crypto';
 import type { PackageManifest } from '../../candidate-package-tools.js';
 import { digest } from '../../investigation-context.js';
-import type { ControlHost } from '../host.js';
+import type { VerifierContextHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import { candidatePreview, fitVerificationTarget } from '../projections.js';
 import type { Binding, Execution } from '../types.js';
 import type { ContextState } from './state.js';
 
 /** V4 §2.2: one host prepare per verifier execution; compaction reuses it only after checkPrepared, else prepares again. */
-async function verifierPreparation(control:ControlHost,projection:ContextState,binding:Binding,e:Execution&{version:string},compacting:boolean,active:()=>void) {
+async function verifierPreparation(control:VerifierContextHost,projection:ContextState,binding:Binding,e:Execution&{version:string},compacting:boolean,active:()=>void) {
   const roots=control.roots(binding);
   const cached=projection.executionPreparations.get(e.ref);
   if(cached){
@@ -35,7 +35,7 @@ async function verifierPreparation(control:ControlHost,projection:ContextState,b
   return work;
 }
 /** V4 §2.2: the Verifier's first full projection (and compaction) carries a bounded, redacted verification_target of its bound version. */
-export async function prepareVerifierContext(control:ControlHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
+export async function prepareVerifierContext(control:VerifierContextHost,projection:ContextState,binding:Binding,body:Record<string,unknown>,signal?:AbortSignal) {
   const placement=body.placement,compacting=placement==='compacting';
   if(signal?.aborted)throw new ControlDenied('rpc abandoned');
   control.live(binding);if(control.stopReason)throw new ControlDenied('run stopped');

@@ -3,16 +3,16 @@
  * 放在這裡是因為它們只串接驗證紀錄、固定候選與可信回執；驗證重查與完成狀態仍在 facade 及其協作者。
  */
 import { candidateBoundaryWarnings, type CandidateBoundaryFacts } from '../../candidate-package-tools.js';
-import type { ControlHost } from '../host.js';
+import type { CompletionHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
 import type { Binding } from '../types.js';
 
-export function readVerification(control: ControlHost, binding: Binding, body: Record<string, unknown>, signal?: AbortSignal): unknown {
+export function readVerification(control: CompletionHost, binding: Binding, body: Record<string, unknown>, signal?: AbortSignal): unknown {
   if(binding.role!=='coordinator')throw new ControlDenied('tool not permitted');
   return {execute:()=>control.verificationResults.read(control.options.runId??'run',(body.args??{}) as Record<string,unknown>,r=>control.checkVerification(r),()=>{if(signal?.aborted)throw new ControlDenied('rpc abandoned');control.live(binding);if(control.stopReason)throw new ControlDenied('run stopped');})};
 }
 
-export function requestCompletion(control: ControlHost, binding: Binding, body: Record<string, unknown>, signal?: AbortSignal): unknown {
+export function requestCompletion(control: CompletionHost, binding: Binding, body: Record<string, unknown>, signal?: AbortSignal): unknown {
   if(binding.role!=='coordinator')throw new ControlDenied('tool not permitted');
   const args=(body.args??{}) as Record<string,unknown>,run=control.options.runId??'run';
   const active=()=>{if(signal?.aborted)throw new ControlDenied('rpc abandoned');control.live(binding);if(control.stopReason)throw new ControlDenied('run stopped');if(Date.now()>=control.options.expiresAt)throw new ControlDenied('deadline');if(control.admitted>=control.options.budget.maxModelCalls||control.observed>=control.options.budget.maxObservableTokens)throw new ControlDenied('budget');};
