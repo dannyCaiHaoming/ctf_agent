@@ -18,6 +18,7 @@ import {
 } from './helpers/v2-plugin-test-harness.js';
 import { presentedRecords } from './helpers/skill-fixtures.js';
 import { RUN, buildPure, createB3cFixture, entryById, pureRow } from './helpers/dispatch-reference-fixture.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // V19 Batch 3c (B1): structured challenge.assign focus_ids and host-authoritative dispatch_references.
 // Synthetic data only; no model, no container, no network.
@@ -117,14 +118,14 @@ describe('V19 B3c T02: host focus_ids validation on both paths with zero side ef
     const f = makeB3cFixture();
     const ids = Array.from({ length: 12 }, (_, i) => f.insert({ slot: 'facts', text: `synthetic fact ${i}` }));
     await expect(f.before('root', 'ctf_challenge_assign', { role: 'domain-solver', challenge: 'X', focus_ids: [ids[0]] })).resolves.toEqual({ allowed: true });
-    expect((f.c as any).getDeclaration('root', 'domain-solver')).toBeUndefined();
+    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toBeUndefined();
     const chosen = [ids[4], ids[1], ids[4]];
     const result = await f.assign('domain-solver', 'X', { focus_ids: chosen });
     expect(result).toMatchObject({ challenge: 'X', focus_ids: [ids[1], ids[4]] });
     expect(result.focus_ids).toEqual([ids[1], ids[4]]);
     const assignAudit = f.c.audit.filter(a => a.op === 'assign' && a.allow).at(-1)!;
     expect((assignAudit.detail as any).focus_ids).toEqual([ids[1], ids[4]]);
-    expect((f.c as any).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [ids[1], ids[4]] });
+    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [ids[1], ids[4]] });
     await f.unassign('domain-solver');
     const all = [...ids].reverse();
     const twelve = await f.assign('domain-solver', 'X', { focus_ids: all });
@@ -143,8 +144,8 @@ describe('V19 B3c T02: host focus_ids validation on both paths with zero side ef
     const rejectBoth = async (args: Record<string, unknown>, message: string) => {
       expect(await messageOf(f.before('root', 'ctf_challenge_assign', args))).toBe(`denied: dispatch: ${message}`);
       expect(await messageOf(f.exec('root', 'challenge.assign', args))).toBe(`denied: dispatch: ${message}`);
-      expect((f.c as any).declarationRecords.size).toBe(0);
-      expect((f.c as any).pending.size).toBe(0);
+      expect(internalsOf(f.c).declarationRecords.size).toBe(0);
+      expect(internalsOf(f.c).pending.size).toBe(0);
       expect(f.c.audit.some(a => a.op === 'assign' && a.allow)).toBe(false);
     };
     const base = { role: 'domain-solver', challenge: 'X' };
@@ -173,8 +174,8 @@ describe('V19 B3c T02: host focus_ids validation on both paths with zero side ef
       const expected = 'denied: dispatch: focus_ids requires an enabled challenge workbook';
       expect(await messageOf(f.before('root', 'ctf_challenge_assign', args))).toBe(expected);
       expect(await messageOf(f.exec('root', 'challenge.assign', args))).toBe(expected);
-      expect((f.c as any).declarationRecords.size).toBe(0);
-      expect((f.c as any).pending.size).toBe(0);
+      expect(internalsOf(f.c).declarationRecords.size).toBe(0);
+      expect(internalsOf(f.c).pending.size).toBe(0);
     }
   });
 });
@@ -198,9 +199,9 @@ describe('V19 B3c T03: role visibility boundaries in challenge.assign', () => {
       () => f.before('root', 'ctf_challenge_assign', { role: 'verifier', challenge: 'X', version: 'synthetic-version', focus_ids: [ids.facts] }),
       () => f.exec('root', 'challenge.assign', { role: 'verifier', challenge: 'X', version: 'synthetic-version', focus_ids: [ids.facts] })
     ]) expect(await messageOf(run())).toBe('denied: dispatch: focus_ids is not allowed for verifier');
-    expect((f.c as any).declarationRecords.size).toBe(0);
+    expect(internalsOf(f.c).declarationRecords.size).toBe(0);
     expect(await messageOf(f.assign('recovery-critic', 'X', { focus_ids: [ids.facts] }))).toContain('role cannot accept challenge');
-    expect((f.c as any).declarationRecords.size).toBe(0);
+    expect(internalsOf(f.c).declarationRecords.size).toBe(0);
   });
 
   it('recon accepts facts/hypotheses/refuted/questions and refuses candidate; engineer accepts only candidate', async () => {
@@ -242,7 +243,7 @@ describe('V19 B3c T04: first dispatch projection is host-authoritative and audit
     });
     expect(f.c.audit.find(a => a.op === 'dispatch.register' && a.allow && (a.detail as any).callID === callID)!.detail)
       .toMatchObject({ role: 'domain-solver', challengeId: 'X', focus_ids: [factId, refutedId] });
-    expect((f.c as any).getDeclaration('root', 'domain-solver')).toBeUndefined();
+    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toBeUndefined();
     expect(f.execution('solver-a')).toMatchObject({ focusIds: [factId, refutedId], state: 'running', challengeId: 'X' });
     const p = await f.prepare('solver-a', { placement: 'chat.message', messageID: 'u1', callID: 'c1' });
     expect(p.payload.mode).toBe('full');
@@ -393,7 +394,7 @@ describe('V19 B3c T07: sync/background binding, replay and duplicate-call refusa
     f.setIdentity(syncChild, 'domain-solver'); f.recordTask(syncCall, syncChild);
     await f.assign('domain-solver', 'X', { focus_ids: [factId] });
     await f.before('root', 'task', { subagent_type: 'domain-solver', background: false }, { callID: syncCall });
-    expect((f.c as any).pending.get('root')?.get('domain-solver')).toMatchObject({ callID: syncCall, challengeId: 'X', focusIds: [factId] });
+    expect(internalsOf(f.c).pending.get('root')?.get('domain-solver')).toMatchObject({ callID: syncCall, challengeId: 'X', focusIds: [factId] });
     expect(f.c.executionSnapshot().at(-1)).toMatchObject({ mode: 'sync', state: 'starting', focusIds: [factId], challengeId: 'X' });
     expect(await f.before('root', 'task', { subagent_type: 'domain-solver', background: false }, { callID: syncCall }))
       .toEqual({ allowed: true, taskBackground: false });
@@ -401,7 +402,7 @@ describe('V19 B3c T07: sync/background binding, replay and duplicate-call refusa
     expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: false, prompt: 'different' }, { callID: syncCall })))
       .toBe('denied: sync call conflict');
     expect(f.c.executionSnapshot()).toHaveLength(1);
-    expect((f.c as any).pending.get('root')?.get('domain-solver')?.focusIds).toEqual([factId]);
+    expect(internalsOf(f.c).pending.get('root')?.get('domain-solver')?.focusIds).toEqual([factId]);
     await f.c.handle(syncChild, 'chat.message', { agent: 'domain-solver', messageID: 'u-sync' });
     expect(f.execution(syncChild)).toMatchObject({ mode: 'sync', state: 'running', focusIds: [factId], challengeId: 'X' });
     const syncProjection = await f.prepare(syncChild, { placement: 'chat.message' });
@@ -412,7 +413,7 @@ describe('V19 B3c T07: sync/background binding, replay and duplicate-call refusa
     await f.assign('domain-solver', 'X', { focus_ids: [factId] });
     expect(await f.before('root', 'task', { subagent_type: 'domain-solver', background: true }, { callID: bgCall }))
       .toMatchObject({ allowed: true, taskBackground: true, taskDescription: expect.stringContaining('[ctf:') });
-    expect((f.c as any).pending.get('root')?.get('domain-solver')).toMatchObject({ callID: bgCall, challengeId: 'X', focusIds: [factId] });
+    expect(internalsOf(f.c).pending.get('root')?.get('domain-solver')).toMatchObject({ callID: bgCall, challengeId: 'X', focusIds: [factId] });
     expect(f.c.executionSnapshot().at(-1)).toMatchObject({ mode: 'background', state: 'starting', focusIds: [factId], challengeId: 'X' });
     expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: true }, { callID: bgCall })))
       .toBe('denied: duplicate dispatch call');
@@ -486,14 +487,14 @@ describe('V19 B3c T08: task_id resume lifecycle', () => {
     await f.assign('domain-solver', 'X', { focus_ids: [fact1] });
     const countBefore = f.c.executionSnapshot().length;
     expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: true, task_id: 'foreign-child' }))).toContain('task id not owned');
-    expect((f.c as any).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [fact1] });
+    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [fact1] });
     expect(f.c.executionSnapshot()).toHaveLength(countBefore);
     await f.unassign('domain-solver');
 
     await f.assign('domain-solver', 'Y', { focus_ids: [yFact] });
     expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: true, task_id: 'resume-child' })))
       .toBe('denied: dispatch: declared challenge differs from resumed session');
-    expect((f.c as any).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'Y', focusIds: [yFact] });
+    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'Y', focusIds: [yFact] });
     expect(f.c.executionSnapshot()).toHaveLength(countBefore);
     await f.unassign('domain-solver');
 
@@ -502,7 +503,7 @@ describe('V19 B3c T08: task_id resume lifecycle', () => {
     await f.assign('domain-solver', 'X', { focus_ids: [fact2] });
     expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: true, task_id: 'resume-child' })))
       .toBe('denied: dispatch: domain-solver session predates latest redirect. dispatch a fresh domain-solver without task_id');
-    expect((f.c as any).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [fact2] });
+    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [fact2] });
     expect(f.c.executionSnapshot()).toHaveLength(countBefore);
     await f.unassign('domain-solver');
   });
@@ -518,7 +519,7 @@ describe('V19 B3c T08: task_id resume lifecycle', () => {
       expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: true, task_id: 'budget-child' })))
         .toBe('denied: dispatch: insufficient remaining time for new dispatch');
     } finally { spy.mockRestore(); }
-    expect((f.c as any).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [fact] });
+    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [fact] });
     expect(f.c.audit.filter(a => a.op === 'dispatch.resume' && a.allow)).toHaveLength(0);
     await f.unassign('domain-solver');
   });
@@ -548,17 +549,17 @@ describe('V19 B3c T09: declaration and execution cleanup', () => {
     const fact = f.insert({ slot: 'facts', text: 'synthetic cleanup fact' });
     await f.assign('domain-solver', 'X', { focus_ids: [fact] });
     expect(await f.unassign('domain-solver')).toEqual({ cleared: true });
-    expect((f.c as any).getDeclaration('root', 'domain-solver')).toBeUndefined();
-    expect((f.c as any).declarationRecords.size).toBe(0);
+    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toBeUndefined();
+    expect(internalsOf(f.c).declarationRecords.size).toBe(0);
     expect(await f.unassign('domain-solver')).toEqual({ cleared: false });
 
     // Start failure ends pending and Execution; a later dispatch without focus_ids has no residue.
     await f.assign('domain-solver', 'X', { focus_ids: [fact] });
     await f.before('root', 'task', { subagent_type: 'domain-solver', background: true }, { callID: 'fail-call' });
-    expect((f.c as any).pending.get('root')?.get('domain-solver')?.focusIds).toEqual([fact]);
+    expect(internalsOf(f.c).pending.get('root')?.get('domain-solver')?.focusIds).toEqual([fact]);
     await f.c.handle('root', 'task.event', { callID: 'fail-call', state: 'error' });
     expect(f.c.executionSnapshot().at(-1)).toMatchObject({ state: 'failed', focusIds: [fact] });
-    expect((f.c as any).pending.get('root')?.get('domain-solver')).toBeUndefined();
+    expect(internalsOf(f.c).pending.get('root')?.get('domain-solver')).toBeUndefined();
     await f.dispatch('after-fail', { role: 'domain-solver', challenge: 'X' });
     expect(Object.hasOwn(f.execution('after-fail'), 'focusIds')).toBe(false);
     const p = await f.prepare('after-fail', { placement: 'chat.message' });
@@ -586,19 +587,19 @@ describe('V19 B3c T09: declaration and execution cleanup', () => {
     const fact = f.insert({ slot: 'facts', text: 'synthetic parent expiry fact' });
     await f.assign('domain-solver', 'X', { focus_ids: [fact] });
     await f.before('root', 'task', { subagent_type: 'domain-solver', background: true }, { callID: 'pending-expire' });
-    expect((f.c as any).pending.size).toBeGreaterThan(0);
+    expect(internalsOf(f.c).pending.size).toBeGreaterThan(0);
     f.c.bindings.get('root')!.expiresAt = 0;
     expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: true }))).toContain('binding lapsed');
-    expect((f.c as any).declarationRecords.size).toBe(0);
-    expect((f.c as any).pending.size).toBe(0);
+    expect(internalsOf(f.c).declarationRecords.size).toBe(0);
+    expect(internalsOf(f.c).pending.size).toBe(0);
 
     const g = makeB3cFixture();
     const fact2 = g.insert({ slot: 'facts', text: 'synthetic stop all fact' });
     await g.assign('domain-solver', 'X', { focus_ids: [fact2] });
     await g.before('root', 'task', { subagent_type: 'domain-solver', background: true }, { callID: 'pending-stop' });
     await g.c.stopAll('test');
-    expect((g.c as any).declarationRecords.size).toBe(0);
-    expect((g.c as any).pending.size).toBe(0);
+    expect(internalsOf(g.c).declarationRecords.size).toBe(0);
+    expect(internalsOf(g.c).pending.size).toBe(0);
   });
 });
 
@@ -637,9 +638,9 @@ describe('V19 B3c T10: isolation across challenges, roles and sessions', () => {
 
     // M4 counterexample: a residual running execution with the same childID but a mismatched role must not supply focusIds.
     const { execution } = await f.dispatch('role-mismatch', { role: 'domain-solver', challenge: 'X', focus_ids: [xFact1] });
-    const stored = (f.c as any).executions.get(execution.ref);
-    expect(stored.focusIds).toEqual([xFact1]);
-    stored.role = 'recon';
+    const stored = internalsOf(f.c).executions.get(execution.ref);
+    expect(stored!.focusIds).toEqual([xFact1]);
+    stored!.role = 'recon';
     const mismatch = await f.prepare('role-mismatch', { placement: 'chat.message' });
     expect(mismatch.payload).not.toHaveProperty('dispatch_references');
   });
@@ -774,7 +775,7 @@ describe('V19 B3c T12: role visibility matrix and candidate body isolation', () 
     const version = await f.publishPackage();
     await f.dispatch('verifier-child', { role: 'verifier', challenge: 'X', version });
     const verifierExec = f.execution('verifier-child');
-    (f.c as any).executions.get(verifierExec.ref).focusIds = [candidateId];
+    internalsOf(f.c).executions.get(verifierExec.ref)!.focusIds = [candidateId];
     const verifier = await f.prepare('verifier-child', { placement: 'chat.message' });
     expect(verifier.payload).not.toHaveProperty('dispatch_references');
     expect(verifier.res.text).not.toContain(marker);

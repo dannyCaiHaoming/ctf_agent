@@ -4,6 +4,7 @@ import { createPluginHarness, mockDecisionFacts } from './helpers/v2-plugin-test
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createSwitchFixture } from './helpers/native-dispatch-fixture.js';
 import { bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Recovery Critic signals and reminders (V17-P2, split from critic-review-and-reads to stay under 1,200 lines): the V14.1
 // challenge.assign zero-note reminder, the r35 hand-back Critic signals and the V5-2 Closure-to-Critic signal. Synthetic data only;
@@ -23,7 +24,7 @@ function assignFixture({ budget = {} as Partial<RunBudget>, workbook = true, dis
   const warnings = async (role = SOLVER, extra: object = {}): Promise<string[] | undefined> => {
     const reply = await f.assign(role, extra);
     expect(reply.challenge).toBe('X');
-    expect((f.c as any).declarationRecords.get('root').get(role)?.challenge).toBe('X');
+    expect(internalsOf(f.c).declarationRecords.get('root')!.get(role as never)?.challenge).toBe('X');
     const audited = f.c.audit.filter(r => r.op === 'assign').at(-1)!.detail as { role: string; warnings?: string[] };
     expect(audited.role).toBe(role);
     expect(audited.warnings).toEqual(reply.warnings);
@@ -175,8 +176,8 @@ function signalFixture({workbook = true, ids = ['X', 'Y'] as readonly string[]} 
   for (const id of ids) bindWorking(service, `solver-${id}`, 'domain-solver', id);
   const {call} = createToolCaller(service);
   const recordClosure = (challenge: string, trigger: 'turn_model_calls' | 'stagnation' | 'time_reserve') =>
-    (service as any).record(`solver-${challenge}`, 'solver.closure', true, undefined, {challengeId: challenge, execution: `ex-solver-${challenge}`, trigger});
-  const facts = (challenge = 'X') => (service as any).decisionFacts((service as any).executions.get(`ex-solver-${challenge}`));
+    internalsOf(service).record(`solver-${challenge}`, 'solver.closure', true, undefined, {challengeId: challenge, execution: `ex-solver-${challenge}`, trigger});
+  const facts = (challenge = 'X') => internalsOf(service).decisionFacts(internalsOf(service).executions.get(`ex-solver-${challenge}`) as never);
   return {service, call, recordClosure, facts};
 }
 
@@ -274,11 +275,11 @@ function closureFixture({ workbook = true, store = true, budget = {} as Record<s
   for (const id of ids) bindWorking(service, `solver-${id}`, 'domain-solver', id);
   const { call } = createToolCaller(service);
   const recordClosure = (challenge: string, trigger: 'turn_model_calls' | 'stagnation' | 'time_reserve') =>
-    (service as any).record(`solver-${challenge}`, 'solver.closure', true, undefined, { challengeId: challenge, execution: `ex-solver-${challenge}`, trigger });
-  const facts = (challenge = 'X') => (service as any).decisionFacts((service as any).executions.get(`ex-solver-${challenge}`));
-  const recommended = (challenge = 'X') => (service as any).criticReviewRecommended(challenge, Date.now()) as boolean;
+    internalsOf(service).record(`solver-${challenge}`, 'solver.closure', true, undefined, { challengeId: challenge, execution: `ex-solver-${challenge}`, trigger });
+  const facts = (challenge = 'X') => internalsOf(service).decisionFacts(internalsOf(service).executions.get(`ex-solver-${challenge}`) as never);
+  const recommended = (challenge = 'X') => internalsOf(service).criticReviewRecommended(challenge, Date.now()) as boolean;
   const assign = async (challenge = 'X', role = 'domain-solver') => {
-    for (const e of (service as any).executions.values()) e.state = 'completed';
+    for (const e of internalsOf(service).executions.values()) e.state = 'completed';
     await call('root', 'challenge.unassign', { role });
     return call('root', 'challenge.assign', { role, challenge });
   };
@@ -299,7 +300,7 @@ describe('V5-2 Closure-to-Critic signal', () => {
       expect(reply).toEqual({ challenge: 'X', warnings: [WARNING(1)] });
       expect(f.service.audit.filter(a => a.op === 'assign').at(-1)!.detail).toMatchObject({ role: 'domain-solver', challenge: 'X', warnings: [WARNING(1)] });
       // Never blocks: the declaration is committed.
-      expect((f.service as any).declarationRecords.get('root').get('domain-solver')?.challenge).toBe('X');
+      expect(internalsOf(f.service).declarationRecords.get('root')!.get('domain-solver')?.challenge).toBe('X');
       // Other roles never get warnings.
       expect(await f.assign('X', 'recon')).toEqual({ challenge: 'X' });
       f.recordClosure('X', 'stagnation');
@@ -329,7 +330,7 @@ describe('V5-2 Closure-to-Critic signal', () => {
     { const f = closureFixture({ budget: { solverClosureReserveMs: 60 * 60000 } }); f.recordClosure('X', 'turn_model_calls'); await check(f); }
     // 6. target marked unreachable
     { const f = closureFixture(); f.recordClosure('X', 'turn_model_calls');
-      vi.spyOn((f.service as any).reachability, 'fact').mockReturnValue({ origin: 'tcp://x', firstSeenAt: 1, count: 10, confirmedAt: 2 });
+      vi.spyOn(internalsOf(f.service).reachability, 'fact').mockReturnValue({ origin: 'tcp://x', firstSeenAt: 1, count: 10, confirmedAt: 2 } as never);
       await check(f); vi.restoreAllMocks(); }
     // 7. a newer applicable Critic note
     { const f = closureFixture(); f.recordClosure('X', 'turn_model_calls'); expect(f.recommended('X')).toBe(true);

@@ -12,6 +12,7 @@ import {
 } from '../../apps/launcher/src/callback-tools.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createControlFixture, listenHttp, localCallbackBackend, realTempDir } from './helpers/http-and-callback-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Callback hardening and reclaim (V17-P3). Engineering hardening of the passive callback manager (synthetic data only, loopback
 // servers only): host-owned body storage, redirect refusal on the self-hosted endpoint client, bind observability and split
@@ -384,7 +385,7 @@ describe('r33 reclaim of superseded domain-solver callbacks', () => {
     const { service, dispatchNew, complete, create, channelsOf } = await fixture({ callbackBackend: hanging });
     await dispatchNew('s1', 'x');
     await create('s1'); await create('s1');
-    const tokens = (service as unknown as { callbacks: { channels: Map<string, { token: string }> } }).callbacks.channels;
+    const tokens = internalsOf(service).callbacks['channels'];
     for (const record of tokens.values()) hanging.hang.add(record.token);
     await complete('s1');
 

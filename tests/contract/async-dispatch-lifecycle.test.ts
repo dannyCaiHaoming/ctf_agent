@@ -2,10 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdir, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { ControlService } from '../../apps/launcher/src/control-service.js';
+import { type ControlService } from '../../apps/launcher/src/control-service.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import type { ChildMessage } from '../../apps/launcher/src/child-result.js';
-import { createControlHarness } from './helpers/control-service-harness.js';
+import { createControlHarness, buildControlService } from './helpers/control-service-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Async dispatch lifecycle and result facts (V17-P5b): synthetic data, loopback-only local jobs and scripted SDK stand-ins.
 const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); vi.useRealTimers(); } });
@@ -65,7 +66,7 @@ it('global stop reuses confirmed/unknown child stop instead of issuing another S
 });
 it('completion wake is queued then re-admitted; budget rejection keeps result and usage incomplete',async()=>{
  const c=await fixture();await c.handle('a','chat.message',{agent:'recon'});const e=c.executionSnapshot()[0]!;const notice={messageID:'completion-budget',parts:[{type:'text',synthetic:true,text:`<task id="a" state="completed">\n<summary>Background task completed: [ctf:${e.ref}]</summary>\n<task_result>retained</task_result>\n</task>`}]};
- await c.handle('root','chat.message',notice);(c as any).options.budget.maxModelCalls=0;await expect(c.handle('root','model.call',{messageID:'completion-budget'})).rejects.toThrow('budget');expect(c.admitted).toBe(0);expect(c.executionSnapshot()[0]).toMatchObject({state:'completed',delivery:'suppressed',result:expect.stringContaining('retained')});expect(c.usageSnapshot().total.incomplete).toBe(true);
+ await c.handle('root','chat.message',notice);internalsOf(c).options.budget.maxModelCalls=0;await expect(c.handle('root','model.call',{messageID:'completion-budget'})).rejects.toThrow('budget');expect(c.admitted).toBe(0);expect(c.executionSnapshot()[0]).toMatchObject({state:'completed',delivery:'suppressed',result:expect.stringContaining('retained')});expect(c.usageSnapshot().total.incomplete).toBe(true);
 });
 
 it('stop after natural completion reports original terminal without revoking or rewriting first reply',async()=>{const c=await fixture();await c.handle('a','chat.message',{agent:'recon'});const e=c.executionSnapshot()[0]!;await c.handle('root','chat.message',{messageID:'done',parts:[{type:'text',synthetic:true,text:`<task id="a" state="completed">\n<summary>Background task completed: [ctf:${e.ref}]</summary>\n<task_result>done</task_result>\n</task>`}]});await expect(c.handle('root','tool.execute',{tool:'task.stop',args:{task_id:'a'}})).resolves.toMatchObject({state:'completed',sessionAbort:'not_required'});expect(c.bindings.get('a')?.state).toBe('active');});
@@ -75,7 +76,7 @@ it('host revoke still revokes a naturally completed child session',async()=>{con
 
 // The production change under test is freezing each background user and reading only its reply.
 const childMessage=(finish='stop',text='done',extra:any={})=>({info:{id:'reply-1',sessionID:'a',role:'assistant',parentID:'source-1',finish,time:{completed:1},...extra},parts:[{type:'text',text}]});
-async function resultFixture(){const c=await fixture();await c.handle('a','chat.message',{agent:'recon',messageID:'source-1'});let messages:any[]=[{info:{id:'source-1',sessionID:'a',role:'user'}},childMessage()];let reads=0;let read:()=>Promise<any>=async()=>({data:messages});(c as any).options.client.session.messages=async({sessionID}:any)=>{if(sessionID==='a'){reads++;return read();}return {data:[]};};return {c,set:(m:any[])=>{messages=m;},setRead:(r:()=>Promise<any>)=>{read=r;},reads:()=>reads};}
+async function resultFixture(){const c=await fixture();await c.handle('a','chat.message',{agent:'recon',messageID:'source-1'});let messages:any[]=[{info:{id:'source-1',sessionID:'a',role:'user'}},childMessage()];let reads=0;let read:()=>Promise<any>=async()=>({data:messages});internalsOf(c).options.client.session.messages=async({sessionID}:any)=>{if(sessionID==='a'){reads++;return read();}return {data:[]};};return {c,set:(m:any[])=>{messages=m;},setRead:(r:()=>Promise<any>)=>{read=r;},reads:()=>reads};}
 function completion(c:ControlService,index=0,messageID='notice'){const e=c.executionSnapshot()[index]!;return {messageID,parts:[{type:'text',synthetic:true,text:`<task id="${e.childID}" state="completed">\n<summary>Background task completed: [ctf:${e.ref}]</summary>\n<task_result>envelope</task_result>\n</task>`}]};}
 
 // Non-secret structures mapped from C design §1.1: Critic has one tool step then
@@ -123,8 +124,8 @@ it('identical repeated messages and hooks are idempotent; snapshot metadata cann
 it('missing hook ID is unknown and sync resume never reclaims the old execution',async()=>{const c=await fixture();await c.handle('a','chat.message',{agent:'recon'});await c.handle('root','chat.message',completion(c));expect(c.executionSnapshot()[0]).toMatchObject({resultFacts:{completeness:'unknown',reason:'missing_source'}});await c.handle('root','tool.before',{tool:'task',callID:'sync',args:{subagent_type:'recon',task_id:'a',background:false}});await c.handle('a','chat.message',{agent:'recon',messageID:'sync-user'});expect(c.executionSnapshot()).toHaveLength(2);expect((c.executionSnapshot()[0] as any).source.userMessageID).toBeNull();expect(c.executionSnapshot()[0]).toMatchObject({mode:'background',state:'completed'});expect(c.executionSnapshot()[1]).toMatchObject({mode:'sync',state:'running',childID:'a',source:{status:'associated',userMessageID:'sync-user'}});});
 it('SDK wait holds no state lock and stop suppresses its pending wake',async()=>{const f=await resultFixture();let release!:(x:any)=>void;let entered!:()=>void;const started=new Promise<void>(r=>entered=r);f.setRead(()=>{entered();return new Promise(r=>release=r);});const notice=f.c.handle('root','chat.message',completion(f.c));const denied=expect(notice).rejects.toThrow('run stopped');await started;await f.c.stopAll('budget');expect(f.c.executionSnapshot()[0]?.delivery).toBe('suppressed');release({data:[{info:{id:'source-1',role:'user',sessionID:'a'}},childMessage()]});await denied;expect(f.c.admitted).toBe(0);expect(f.c.executionSnapshot()[0]).toMatchObject({delivery:'suppressed',resultFacts:{completeness:'unknown',reason:'stopped'}});});
 it.each([{parentID:'other'},{role:'user'},{sessionID:'other'}])('same reply ID cannot conceal contradictory identity outside selected parent: %j',async(extra)=>{const f=await resultFixture();f.set([{info:{id:'source-1',role:'user',sessionID:'a'}},childMessage(),childMessage('stop','done',extra)]);await f.c.handle('root','chat.message',completion(f.c));expect(f.c.executionSnapshot()[0]).toMatchObject({resultFacts:{completeness:'unknown',reason:'message_conflict'}});});
-it('multiple active candidates and mismatched binding identity remain persistently conflicted',async()=>{for(const kind of ['multiple','parent','role']){const f=await resultFixture();const e=f.c.executionSnapshot()[0]!;if(kind==='multiple')(f.c as any).executions.set('extra',{...structuredClone(e),ref:'extra'});else (f.c.bindings.get('a') as any)[kind==='parent'?'parentID':'role']='different';await f.c.handle('a','chat.message',{messageID:'source-1'});if(kind==='multiple')(f.c as any).executions.delete('extra');else (f.c.bindings.get('a') as any)[kind==='parent'?'parentID':'role']=kind==='parent'?'root':'recon';await f.c.handle('a','chat.message',{messageID:'source-1'});await f.c.handle('root','chat.message',completion(f.c));expect(f.c.executionSnapshot()[0]).toMatchObject({source:{status:'conflict'},resultFacts:{completeness:'unknown',reason:'source_conflict'}});}});
-it('same prompt on different children never shares source or reply facts',async()=>{const f=await resultFixture();await f.c.handle('root','tool.before',{tool:'task',callID:'other-role',args:{subagent_type:'intake',background:true,prompt:'same'}});await f.c.handle('root','tool.after',{tool:'task',callID:'other-role',metadata:{sessionId:'b'}});(f.c as any).options.client.session.get=async()=>({data:{parentID:'root',agent:'intake'}});await f.c.handle('b','chat.message',{agent:'intake',messageID:'source-b'});const original=(f.c as any).options.client.session.messages;(f.c as any).options.client.session.messages=async(args:any)=>args.sessionID==='b'?{data:[{info:{id:'source-b',sessionID:'b',role:'user'}},childMessage('stop','B',{id:'reply-b',sessionID:'b',parentID:'source-b'})]}:original(args);await f.c.handle('root','chat.message',completion(f.c,1,'notice-b'));await f.c.handle('root','chat.message',completion(f.c));expect(f.c.executionSnapshot()).toMatchObject([{source:{userMessageID:'source-1'},resultFacts:{assistantMessageID:'reply-1',textChars:4}},{source:{userMessageID:'source-b'},resultFacts:{assistantMessageID:'reply-b',textChars:1}}]);});
+it('multiple active candidates and mismatched binding identity remain persistently conflicted',async()=>{for(const kind of ['multiple','parent','role']){const f=await resultFixture();const e=f.c.executionSnapshot()[0]!;if(kind==='multiple')internalsOf(f.c).executions.set('extra',{...structuredClone(e),ref:'extra'});else (f.c.bindings.get('a') as any)[kind==='parent'?'parentID':'role']='different';await f.c.handle('a','chat.message',{messageID:'source-1'});if(kind==='multiple')internalsOf(f.c).executions.delete('extra');else (f.c.bindings.get('a') as any)[kind==='parent'?'parentID':'role']=kind==='parent'?'root':'recon';await f.c.handle('a','chat.message',{messageID:'source-1'});await f.c.handle('root','chat.message',completion(f.c));expect(f.c.executionSnapshot()[0]).toMatchObject({source:{status:'conflict'},resultFacts:{completeness:'unknown',reason:'source_conflict'}});}});
+it('same prompt on different children never shares source or reply facts',async()=>{const f=await resultFixture();await f.c.handle('root','tool.before',{tool:'task',callID:'other-role',args:{subagent_type:'intake',background:true,prompt:'same'}});await f.c.handle('root','tool.after',{tool:'task',callID:'other-role',metadata:{sessionId:'b'}});internalsOf(f.c).options.client.session.get=async()=>(({data:{parentID:'root',agent:'intake'}})) as never;await f.c.handle('b','chat.message',{agent:'intake',messageID:'source-b'});const original=internalsOf(f.c).options.client.session.messages;internalsOf(f.c).options.client.session.messages=(async(args:any)=>args.sessionID==='b'?{data:[{info:{id:'source-b',sessionID:'b',role:'user'}},childMessage('stop','B',{id:'reply-b',sessionID:'b',parentID:'source-b'})]}:original(args)) as never;await f.c.handle('root','chat.message',completion(f.c,1,'notice-b'));await f.c.handle('root','chat.message',completion(f.c));expect(f.c.executionSnapshot()).toMatchObject([{source:{userMessageID:'source-1'},resultFacts:{assistantMessageID:'reply-1',textChars:4}},{source:{userMessageID:'source-b'},resultFacts:{assistantMessageID:'reply-b',textChars:1}}]);});
 it('host revoke during result SDK wait rejects the pending parent hook without changing natural terminal state',async()=>{const f=await resultFixture();let release!:(x:any)=>void;let entered!:()=>void;const started=new Promise<void>(r=>entered=r);f.setRead(()=>{entered();return new Promise(r=>release=r);});const notice=f.c.handle('root','chat.message',completion(f.c)).then(value=>({value}),error=>({error}));await started;await f.c.revoke('a');release({data:[{info:{id:'source-1',role:'user',sessionID:'a'}},childMessage()]});expect(await notice).toMatchObject({error:expect.any(Error)});expect(f.c.executionSnapshot()[0]).toMatchObject({state:'completed',delivery:'suppressed',resultFacts:{completeness:'unknown',reason:'stopped'}});});
 it('duplicate notice during pending SDK read cannot read or deliver twice',async()=>{const f=await resultFixture();let release!:(x:any)=>void;let entered!:()=>void;const started=new Promise<void>(r=>entered=r);f.setRead(()=>{entered();return new Promise(r=>release=r);});const first=f.c.handle('root','chat.message',completion(f.c));await started;await expect(f.c.handle('root','chat.message',completion(f.c,0,'duplicate'))).rejects.toThrow('duplicate completion');expect(f.reads()).toBe(1);release({data:[{info:{id:'source-1',role:'user',sessionID:'a'}},childMessage()]});await first;expect(f.c.audit.filter(a=>a.op==='task.result')).toHaveLength(1);});
 it('untrusted notice parent or child cannot start a result SDK read',async()=>{const f=await resultFixture();await expect(f.c.handle('other','chat.message',completion(f.c))).rejects.toThrow('completion correlation');const notice=completion(f.c);notice.parts[0]!.text=notice.parts[0]!.text.replace('id="a"','id="other"');await expect(f.c.handle('root','chat.message',notice)).rejects.toThrow('completion correlation');expect(f.reads()).toBe(0);expect(f.c.executionSnapshot()[0]?.state).toBe('running');});
@@ -400,7 +401,7 @@ async function deliveryFixture(){
   get:async({sessionID}:{sessionID:string})=>({data:{id:sessionID,parentID:'root',agent:sessionID.replace(/-\d+$/,'')}}),children:async()=>({data:[]}),abort:async()=>({data:true}),
   messages:async({sessionID}:{sessionID:string})=>({data:sessionID==='root'?[{info:{id:'root-user',sessionID:'root',role:'user'},parts:[...native].map(([callID,sessionId])=>({type:'tool',tool:'task',callID,state:{metadata:{sessionId}}}))}]
    :[{info:{id:user.get(sessionID),sessionID,role:'user'}},{info:{id:'reply-'+user.get(sessionID),sessionID,role:'assistant',parentID:user.get(sessionID),finish:'stop',time:{completed:1}},parts:[{type:'text',text:'done'}]}]})}};
- const c=new ControlService({runId:'sync-id',client:client as never,budget:{maxModelCalls:50,maxObservableTokens:100000},expiresAt:Date.now()+60000,workdir:join(dir,'opencode'),skillRoot:dir,challenges:[{id:'X',title:null,target:null,materialsDir:materials,materials:[],reachability:null}]});
+ const c=buildControlService({runId:'sync-id',client:client as never,budget:{maxModelCalls:50,maxObservableTokens:100000},expiresAt:Date.now()+60000,workdir:join(dir,'opencode'),skillRoot:dir,challenges:[{id:'X',title:null,target:null,materialsDir:materials,materials:[],reachability:null}]});
  c.bindRoot('root');temp.register(()=>c.stopAll('cleanup'));
  let n=0;
  const exec=(sid:string,tool:string,args:object={})=>c.handle(sid,'tool.execute',{tool,args,callID:'p'+(++n)}) as Promise<any>;
@@ -523,38 +524,38 @@ it('sync promotion (running envelope with background metadata) is not a terminal
 });
 
 // Handoff decision facts: display-only numbers from existing host records; synthetic data only.
-function seedDispatches(c:any,spec:Array<[string,string|undefined]>){spec.forEach(([role,challengeId],i)=>{const e=[...c.executions.values()][0];c.executions.set('seed-'+i,{...structuredClone(e),ref:'seed-'+i,role,challengeId});});}
-function pinClock(c:any,ref:string,remaining=30000,turn=5000){const t=Date.now();c.options.expiresAt=t+turn+remaining;c.executions.get(ref).dispatchedAt=t;return vi.spyOn(Date,'now').mockReturnValue(t+turn);}
+function seedDispatches(service:ControlService,spec:Array<[string,string|undefined]>){const c=internalsOf(service);spec.forEach(([role,challengeId],i)=>{const e=[...c.executions.values()][0]!;c.executions.set('seed-'+i,{...structuredClone(e),ref:'seed-'+i,role:role as never,challengeId});});}
+function pinClock(service:ControlService,ref:string,remaining=30000,turn=5000){const t=Date.now();internalsOf(service).options.expiresAt=t+turn+remaining;internalsOf(service).executions.get(ref)!.dispatchedAt=t;return vi.spyOn(Date,'now').mockReturnValue(t+turn);}
 describe('handoff decision facts', () => {
 it('decision facts: background display carries four values from host records; other challenges are not counted',async()=>{
- const f=await resultFixture();const c=f.c as any;const e=f.c.executionSnapshot()[0]!;
- seedDispatches(c,[['recon','X'],['intake','X'],['recon','Y']]);
- const spy=pinClock(c,e.ref);try{
+ const f=await resultFixture();const e=f.c.executionSnapshot()[0]!;
+ seedDispatches(f.c,[['recon','X'],['intake','X'],['recon','Y']]);
+ const spy=pinClock(f.c,e.ref);try{
   const r=await f.c.handle('root','chat.message',completion(f.c)) as any;
   expect(r.completionDisplays[0]).toMatchObject({completeness:'complete',textChars:4,decisionFacts:{remainingMs:30000,turnMs:5000,dispatches:{recon:2,intake:1},packaged:false}});
  }finally{spy.mockRestore();}
 });
 it('decision facts: synchronous display carries the same values and keeps the display/dedup contract',async()=>{
- const f=await syncFixture();const c=f.c as any;const sync=c.executions.get(c.syncCalls.get('root/sync-1').execution);
- seedDispatches(c,[['intake','X']]);
- const spy=pinClock(c,sync.ref,12000,3000);try{
+ const f=await syncFixture();const sync=internalsOf(f.c).executions.get(internalsOf(f.c).syncCalls.get('root/sync-1')!.execution)!;
+ seedDispatches(f.c,[['intake','X']]);
+ const spy=pinClock(f.c,sync.ref,12000,3000);try{
   const r=await f.after() as any;
   expect(r.syncDisplay).toMatchObject({callID:'sync-1',completeness:'complete',textChars:4,decisionFacts:{remainingMs:12000,turnMs:3000,dispatches:{recon:2,intake:1},packaged:false}});
   expect(await f.after()).toEqual({ok:true});
  }finally{spy.mockRestore();}
 });
 it('decision facts: packaged turns yes once the same challenge has a package publication; other challenges do not',async()=>{
- const f=await resultFixture();const c=f.c as any;const real=c.publicationSnapshot.bind(c);
+ const f=await resultFixture();const real=f.c.publicationSnapshot.bind(f.c);
  const pub=(challenge:string)=>({ref:'p',source:{kind:'package',run:'run',challenge}});
- c.publicationSnapshot=()=>[pub('Y')];
+ (f.c as any).publicationSnapshot=()=>[pub('Y')];
  expect(((await f.c.handle('root','chat.message',completion(f.c))) as any).completionDisplays[0].decisionFacts.packaged).toBe(false);
- const g=await resultFixture();const d=g.c as any;d.publicationSnapshot=()=>[pub('X')];
+ const g=await resultFixture();(g.c as any).publicationSnapshot=()=>[pub('X')];
  expect(((await g.c.handle('root','chat.message',completion(g.c))) as any).completionDisplays[0].decisionFacts.packaged).toBe(true);
  expect(real()).toEqual([]);
 });
 it('decision facts: unknown result keeps textChars null; past deadline remainingMs is 0',async()=>{
- const f=await resultFixture();f.set([]);const c=f.c as any;const e=f.c.executionSnapshot()[0]!;
- const spy=pinClock(c,e.ref,0,1000);c.options.expiresAt-=500;try{
+ const f=await resultFixture();f.set([]);const e=f.c.executionSnapshot()[0]!;
+ const spy=pinClock(f.c,e.ref,0,1000);internalsOf(f.c).options.expiresAt-=500;try{
   const r=await f.c.handle('root','chat.message',completion(f.c)) as any;
   expect(r.completionDisplays[0]).toMatchObject({completeness:'unknown',textChars:null,decisionFacts:{remainingMs:0,turnMs:1000}});
  }finally{spy.mockRestore();}

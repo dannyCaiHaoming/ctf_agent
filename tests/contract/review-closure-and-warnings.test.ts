@@ -2,7 +2,7 @@ import {describe,expect,it,vi} from 'vitest';
 import {mkdirSync, mkdtempSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
-import {ControlService, PRODUCT_DISABLED_ROLES} from '../../apps/launcher/src/control-service.js';
+import { type ControlService, PRODUCT_DISABLED_ROLES } from '../../apps/launcher/src/control-service.js';
 import {ProgressLedger, progressDigest, validateProgressNote} from '../../apps/launcher/src/progress-ledger.js';
 import {decodeArgs} from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
@@ -14,6 +14,8 @@ import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js
 import { withoutStopNotice } from './helpers/stop-notice.js';
 import { bindSession } from './helpers/bound-service.js';
 import { RUN_SECRET, SCOPE, SECRET, createReviewFixture, refutation, view } from './helpers/review-fixture.js';
+import { internalsOf, spyOnInternalPrototype } from './helpers/control-service-internals.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 // Review closure and Coordinator warnings (V17-P2): role-review batch 1 and §3.6 closure (C1-C3, M1-M4, P0-A), the r22 refutation
 // scope and open-question reminders, the required_checks bounds (V12-3) and the MVP-1 redirect card count with the disabled engineer.
@@ -317,7 +319,7 @@ describe('P0-A: engineer dispatch requires an active proposed candidate', () => 
     await expect(assign(service, 'engineer')).rejects.toThrow(REASON);
     await expect(assign(service, 'recon')).resolves.toBeDefined();
     // Single-active-solver guard blocks a second domain-solver on X while ex-solver-a is still running; settle it first to test engineer guard independence.
-    (service as any).executions.get('ex-solver-a').state = 'completed';
+    internalsOf(service).executions.get('ex-solver-a')!.state = 'completed';
     await expect(assign(service, 'domain-solver')).resolves.toBeDefined();
     // A candidate on another challenge never unlocks X.
     await note('solver-y', {slot: 'candidate', text: 'candidate on Y'});
@@ -325,7 +327,7 @@ describe('P0-A: engineer dispatch requires an active proposed candidate', () => 
 
     const cand = await note('solver-a', {slot: 'candidate', text: 'synthetic candidate'});
     await expect(assign(service, 'engineer')).resolves.toBeDefined();
-    (service as any).deleteDeclaration('root','engineer');
+    internalsOf(service).deleteDeclaration('root','engineer');
 
     await note('solver-a', {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: cand.id});
     await expect(assign(service, 'engineer')).rejects.toThrow(REASON);
@@ -433,7 +435,7 @@ describe('M1/M3: progress.note skip_review_reason and non-blocking Coordinator w
     const cand = await note('solver-a', {slot: 'candidate', text: 'synthetic candidate'});
     expect((await stop(call, {challenge: 'X'})).warnings).toHaveLength(3);
     const refused = {origin: 'http://127.0.0.1:9', address: '127.0.0.1', port: 9, probeTimeoutMs: 100, source: 'solver-a'};
-    (service as any).reachability.refused('X', refused); clock += 10; (service as any).reachability.refused('X', refused);
+    internalsOf(service).reachability.refused('X', refused); clock += 10; internalsOf(service).reachability.refused('X', refused);
     await new Promise(resolve => setTimeout(resolve, 10));
     expect(service.targetUnreachableSnapshot().X?.active).toBe(true);
     const warned = await stop(call, {challenge: 'X'});
@@ -480,7 +482,7 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
     const store = new ExperienceStore(join(root, 'experience.sqlite'), []);
     const agents = new Map<string, string>();
     const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root', agent: agents.get(sessionID)}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
-    const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000,
+    const service = buildControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000,
       budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3},
       challenges: challengeIds.map(id => ({id, title: null, target: null, reachability: null, materials: [], materialsDir: join(root, `workspace/${id}/materials`)}))});
     for (const id of challengeIds) mkdirSync(join(root, `workspace/${id}/materials`), {recursive: true});
@@ -499,7 +501,7 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
       };
     };
     const dispatch = async (sid: string, challenge: string) => { await (await register(sid, challenge))(); settle(sid); };
-    const settle = (sid: string) => { for (const e of (service as any).executions.values()) if (e.childID === sid) e.state = 'completed'; };
+    const settle = (sid: string) => { for (const e of internalsOf(service).executions.values()) if (e.childID === sid) e.state = 'completed'; };
     const resume = (sid: string) => service.handle('root', 'tool.before', {tool: 'task', callID: `r${++n}`, args: {subagent_type: 'domain-solver', task_id: sid, background: true}}) as Promise<any>;
     const decide = (route: string, challenge?: string) => exec('root', 'progress.note', {stage: 'recovery', route, summary: 'synthetic decision', ...(challenge ? {challenge} : {})});
     const cleanup = async () => { await service.stopAll('test'); store.close(); };
@@ -550,7 +552,7 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
     await expect(f.resume('late')).rejects.toThrow(MESSAGE);
     // A bare injected binding with no dispatch.register or bind record is never blocked.
     bindSession(f.service, 'injected', 'domain-solver', 'X');
-    (f.service as any).dispatched.set('injected', {parent: 'root', role: 'domain-solver', background: true});
+    internalsOf(f.service).dispatched.set('injected', {parent: 'root', role: 'domain-solver', background: true});
     expect(await f.resume('injected')).toMatchObject({allowed: true});
     await f.cleanup();
   });
@@ -647,14 +649,14 @@ describe('V19 B2a: refuted entries and hypotheses require their own non-blank sc
       const row = store.db.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS maxId, COALESCE(MAX(sequence),0) AS maxSeq FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as {n:number;maxId:number;maxSeq:number};
       return {n: Number(row.n), maxId: Number(row.maxId), maxSeq: Number(row.maxSeq)};
     };
-    const telemetry = () => (Reflect.get(service, 'executionTelemetry') as Map<string, {workbookEntries: number}>).get('ex-solver-x')?.workbookEntries ?? 0;
-    const processFailures = () => Reflect.get(service, 'processFailures') as Map<string, {at: number; callID?: string}>;
+    const telemetry = () => internalsOf(service).executionTelemetry.get('ex-solver-x')?.workbookEntries ?? 0;
+    const processFailures = () => internalsOf(service).processFailures;
     const dbBefore = dbState();
     const wbBefore = service.audit.filter(a => a.op === 'workbook.entry').length;
     const auditBefore = service.audit.length;
     const telemetryBefore = telemetry();
-    const resetSpy = vi.spyOn(Object.getPrototypeOf(service), 'resetSolverStreak');
-    const evidenceSpy = vi.spyOn(Object.getPrototypeOf(service), 'isValidEvidenceRef');
+    const resetSpy = spyOnInternalPrototype('resetSolverStreak');
+    const evidenceSpy = spyOnInternalPrototype('isValidEvidenceRef');
     expect(processFailures().size).toBe(0);
 
     const marker = 'refused unscoped exclusion body';
@@ -785,7 +787,7 @@ describe('r22 §3.6: stop_and_report open-question reminder', () => {
     const cand = await note('solver-x', {slot: 'candidate', text: 'synthetic candidate'});
     const qy = await note('recon-y', OPEN_QUESTION);
     expect((await stop(call)).warnings).toEqual([openQ('X', [q.id]), expect.stringContaining(`X: proposed candidates [${cand.id}]`), openQ('Y', [qy.id])]);
-    vi.spyOn((service as any).reachability, 'snapshot').mockReturnValue({X: {active: true}});
+    vi.spyOn(internalsOf(service).reachability, 'snapshot').mockReturnValue({X: {active: true} as never});
     expect((await stop(call)).warnings).toEqual([expect.stringContaining(`X: proposed candidates [${cand.id}]`), openQ('Y', [qy.id])]);
   });
 });

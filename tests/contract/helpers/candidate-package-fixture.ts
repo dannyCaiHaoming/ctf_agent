@@ -1,9 +1,10 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { ControlService } from '../../../apps/launcher/src/control-service.js';
+
 import type { CompletionJudge } from '../../../apps/launcher/src/completion-tools.js';
 import type { TempCleanup } from './temp-cleanup.js';
+import { buildControlService } from './control-service-harness.js';
 
 /**
  * Per-case candidate-package fixtures shared by the V17 delivery and verification contract tests (§3.7, §4). Real
@@ -27,7 +28,7 @@ export async function createCandidatePackageFixture(temp: TempCleanup, judge?: a
   const root = temp.tempDir('d-package-');
   const materialsDir = join(root, 'X/materials'); await mkdir(materialsDir, { recursive: true }); await writeFile(join(materialsDir, 'input.bin'), INPUT_BYTES);
   const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: sessionID === 'other' ? 'engineer' : sessionID } }), children: async () => ({ data: [] }), messages: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const s = new ControlService({
+  const s = buildControlService({
     ...(judge ? { completionJudges: { X: { limits: { attempts: { kind: 'unlimited' } }, ...judge } } as Record<string, CompletionJudge> } : {}),
     runId: 'D-package', client: client as never, budget: { maxModelCalls: 100, maxObservableTokens: 100000 }, expiresAt: Date.now() + 60000,
     workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
@@ -73,7 +74,7 @@ export const DELIVERY_SECRET = 'SECRET-TOKEN-V4';
 export async function createSolverDeliveryFixture(temp: TempCleanup, opts: { judge?: CompletionJudge; requireVerification?: boolean } = {}) {
   const root = temp.tempDir('v4-delivery-'); const materialsDir = join(root, 'X/materials'); await mkdir(materialsDir, { recursive: true }); await writeFile(join(materialsDir, 'input.bin'), INPUT_BYTES);
   const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: sessionID.replace(/-\d+$/, '') } }), children: async () => ({ data: [] }), messages: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const s = new ControlService({
+  const s = buildControlService({
     runId: 'V4', client: client as never, redactions: [DELIVERY_SECRET], ...(opts.judge ? { completionJudges: { X: opts.judge } } : {}),
     budget: { maxModelCalls: 100, maxObservableTokens: 100000, ...(opts.requireVerification !== undefined ? { requireVerification: opts.requireVerification } : {}) }, expiresAt: Date.now() + 60000,
     workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),

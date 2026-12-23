@@ -32,6 +32,7 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
   CountingCallbackBackend, RecordingCallbackBackend, b64, callbackBinder, channelToken, createControlFixture, fetchBytes, localCallbackBackend, openTcp, trackedCallbackManager
 } from './helpers/http-and-callback-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // V22 §4（WP-3A）：回呼觀測模型與路線 A 停滯提示。只用 loopback listener 與合成資料；不啟動模型或容器。
 // 除一個真實逾時案例外，閒置逾時都由宿主端 socket 發出 `timeout` 事件觸發，走的是同一個 listener，不必每案等 5 秒。
@@ -785,7 +786,7 @@ describe('WP-3B 觀測投影', () => {
 
     const stall = async () => {
       const ch = await f.direct({ args: staticTcp() }) as { channel: string; port: number };
-      const token = channelToken((f.service as unknown as { callbacks: CallbackManager }).callbacks, ch.channel);
+      const token = channelToken(internalsOf(f.service).callbacks, ch.channel);
       await openTcp(temp, ch.port);
       const host = await vi.waitFor(() => { const [socket] = internals(backend).allChannels.get(token)!.tcpSockets!; if (!socket) throw new Error('not accepted'); return socket; }, { timeout: 3000, interval: 5 });
       host.emit('data', Buffer.from('x'));

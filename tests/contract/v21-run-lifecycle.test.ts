@@ -19,6 +19,7 @@ import {
 } from '../../apps/launcher/src/run-lifecycle.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
+import { internalsOf, spyOnInternal, spyOnInternalPrototype } from './helpers/control-service-internals.js';
 
 const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); fakeBridge.start.mockReset(); } });
 const SECRET = 'synthetic-v21-secret-0123456789';
@@ -188,7 +189,7 @@ function fixture(opts: { budget?: Partial<RunBudget>; remainingMs?: number; chal
   service.bindRoot('root');
   for (const [id, role, challenge] of ROLES) {
     bindSession(service, id, role, challenge, Date.now() + 600_000);
-    if (challenge) (service as any).executions.set(`ex-${id}`, { ref: `ex-${id}`, childID: id, role, state: 'completed', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: { status: 'associated' }, mode: 'sync', callID: `d-${id}` });
+    if (challenge) internalsOf(service).executions.set(`ex-${id}`, { ref: `ex-${id}`, childID: id, role, state: 'completed', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: { status: 'associated' }, mode: 'sync', callID: `d-${id}` } as never);
   }
   let n = 0;
   const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', { tool, callID: `c${++n}`, messageID: `m${n}`, args }) as Promise<any>;
@@ -199,14 +200,14 @@ function fixture(opts: { budget?: Partial<RunBudget>; remainingMs?: number; chal
       ...(extra.execution === null || !challenge ? {} : { execution: extra.execution ?? `ex-${session}` }) };
     // A managed call keeps its outcome facts on the resource itself (http.batch results), as the operation does.
     if (extra.outcome) (resource as any).outcome = extra.outcome;
-    (service as any).settleResource(resource, result, extra.exitCode, undefined, undefined, extra.confirmed ?? false);
+    internalsOf(service).settleResource(resource as never, result, extra.exitCode, undefined, undefined, extra.confirmed ?? false);
     return resource;
   };
-  const experiments = () => (service as any).settledExperiments.length as number;
+  const experiments = () => internalsOf(service).settledExperiments.length as number;
   const round = (now?: number) => service.hostRoundEnd(now);
   return { service, store, call, audit, settle, experiments, round };
 }
-const record = (f: Fixture, patch: Record<string, unknown>) => (f.service as any).completions.records.push({ intent: '00000000-0000-4000-8000-000000000001', run: 'A', challenge: 'X', version: 'v1', judge: null,
+const record = (f: Fixture, patch: Record<string, unknown>) => (internalsOf(f.service).completions as unknown as { records: unknown[] }).records.push({ intent: '00000000-0000-4000-8000-000000000001', run: 'A', challenge: 'X', version: 'v1', judge: null,
   candidateSha256: 'a'.repeat(64), candidateSize: 1, state: 'confirmed', sent: true, solved: false, createdAt: 1, updatedAt: 1, ...patch });
 const judge = (max?: number) => ({ id: 'judge', timeoutMs: 1_000, limits: { attempts: max === undefined ? { kind: 'unlimited' } : { kind: 'limited', max } }, submit: async () => ({}) });
 const noteOf = (f: Fixture, session = 'solver-x', slot = 'facts', text = 'synthetic fact') => f.call(session, 'recon.note', { slot, text });
@@ -219,7 +220,7 @@ describe('V21 settled experiments (§3 已結算實驗)', () => {
     f.settle('verifier-x', 'job.run', 'exited', { exitCode: 0, confirmed: true });
     f.settle('solver-x', 'job.run', 'timed_out', { confirmed: true });
     expect(f.experiments()).toBe(4);
-    const rows = (f.service as any).settledExperiments as Array<{ challengeId: string; seq: number; outcomeFingerprint: string }>;
+    const rows = internalsOf(f.service).settledExperiments as Array<{ challengeId: string; seq: number; outcomeFingerprint: string }>;
     expect(rows.every(r => r.challengeId === 'X' && Number.isSafeInteger(r.seq) && /^[0-9a-f]{16}$/.test(r.outcomeFingerprint))).toBe(true);
     const settledSeqs = f.audit('tool.settled').map(a => a.seq);
     expect(rows.map(r => r.seq)).toEqual(settledSeqs);
@@ -237,7 +238,7 @@ describe('V21 settled experiments (§3 已結算實驗)', () => {
     // No execution (a coordinator or critic call) or an execution of another role is not an experiment.
     f.settle('critic', 'http.request', 'completed');
     f.settle('solver-x', 'http.request', 'completed', { execution: null });
-    (f.service as any).executions.get('ex-solver-x').role = 'engineer';
+    internalsOf(f.service).executions.get('ex-solver-x')!.role = 'engineer';
     f.settle('solver-x', 'http.request', 'completed');
     expect(f.experiments()).toBe(0);
   });
@@ -268,10 +269,10 @@ describe('V21 settled experiments (§3 已結算實驗)', () => {
   it('never counts twice: a repeated settle and a late cleanup confirmation of a cleanup_unknown call add nothing', () => {
     const f = fixture();
     const resource = f.settle('solver-x', 'http.request', 'completed');
-    (f.service as any).settleResource(resource, 'completed');
+    internalsOf(f.service).settleResource(resource as never, 'completed');
     expect(f.experiments()).toBe(1);
     const unknown = f.settle('solver-x', 'job.run', 'cleanup_unknown');
-    (f.service as any).settleResource(unknown, 'exited', 0, undefined, undefined, true);
+    internalsOf(f.service).settleResource(unknown as never, 'exited', 0, undefined, undefined, true);
     expect(f.experiments()).toBe(1);
   });
 });
@@ -350,7 +351,7 @@ describe('V21 round counters and the end-of-round entry', () => {
     expect(solved.round()).toEqual({ action: 'end', endReason: 'solved' });
 
     const unreachable = fixture({ challenges: ['X'] });
-    vi.spyOn((unreachable.service as any).reachability, 'snapshot').mockReturnValue({ X: { active: true } });
+    vi.spyOn(internalsOf(unreachable.service).reachability, 'snapshot').mockReturnValue({ X: { active: true } } as never);
     expect(unreachable.round()).toEqual({ action: 'end', endReason: 'target_unreachable' });
 
     const unknown = fixture({ challenges: ['X'], judges: { X: judge(3) } }); record(unknown, { judge: 'judge', state: 'unknown', sent: true });
@@ -370,7 +371,7 @@ describe('V21 round counters and the end-of-round entry', () => {
 
     const mixed = fixture();
     record(mixed, { solved: true, judge: 'judge', businessOutcome: 'accepted' });
-    vi.spyOn((mixed.service as any).reachability, 'snapshot').mockReturnValue({ Y: { active: true } });
+    vi.spyOn(internalsOf(mixed.service).reachability, 'snapshot').mockReturnValue({ Y: { active: true } } as never);
     expect(mixed.round()).toEqual({ action: 'end', endReason: 'mixed' });
 
     expect(fixture({ challenges: [] }).round()).toEqual({ action: 'end', endReason: 'no_challenges' });
@@ -404,10 +405,10 @@ describe('V21 round counters and the end-of-round entry', () => {
     expect(withdrawn.round()).toEqual({ action: 'end', endReason: 'time_exhausted' });
     // A package version with and without a completion record.
     const pkg = fixture({ challenges: ['X'], remainingMs: 45_000 });
-    vi.spyOn(pkg.service as any, 'latestPackages').mockReturnValue([['X', 'v1']]);
+    spyOnInternal(pkg.service, 'latestPackages').mockReturnValue([['X', 'v1']]);
     expect(pkg.round()).toMatchObject({ action: 'open_round', mode: 'closing' });
     const done = fixture({ challenges: ['X'], remainingMs: 45_000, judges: { X: judge() } });
-    vi.spyOn(done.service as any, 'latestPackages').mockReturnValue([['X', 'v1']]);
+    spyOnInternal(done.service, 'latestPackages').mockReturnValue([['X', 'v1']]);
     record(done, { judge: 'judge', version: 'v1', state: 'confirmed', rejection: 'wrong_answer' });
     expect(done.round()).toEqual({ action: 'end', endReason: 'time_exhausted' });
     // A candidate on a closed challenge is not looked at.
@@ -445,7 +446,7 @@ describe('V21 round counters and the end-of-round entry', () => {
     const first = (f.round() as { text: string }).text;
     expect(first).toContain('「old check」');
     expect(first).toContain('此 note 之後已結算實驗 2 次');
-    expect((f.service as any).settledExperiments.every((e: { seq: number }) => e.seq > redirectSeq)).toBe(true);
+    expect(internalsOf(f.service).settledExperiments.every((e: { seq: number }) => e.seq > redirectSeq)).toBe(true);
     await f.call('critic', 'progress.note', { stage: 'recovery', route: 'redirect', summary: 'synthetic review', challenge: 'X', required_checks: ['new check'] });
     f.settle('solver-x', 'http.request', 'completed');
     const second = (f.round() as { text: string }).text;
@@ -455,7 +456,7 @@ describe('V21 round counters and the end-of-round entry', () => {
     // The stop warning keeps its own rule (the latest note decides): a later continue note clears that reminder but not the quoted checks.
     await f.call('critic', 'progress.note', { stage: 'recovery', route: 'continue', summary: 'synthetic review', challenge: 'X' });
     f.settle('solver-x', 'http.request', 'completed');
-    expect((f.service as any).latestCriticNote('X').detail.route).toBe('continue');
+    expect(internalsOf(f.service).latestCriticNote('X')!.detail.route).toBe('continue');
     expect((f.round() as { text: string }).text).toContain('「new check」');
   });
 });
@@ -510,7 +511,7 @@ describe('V21 lifecycle records', () => {
   it.each<[string, Partial<RunBudget>, (f: Fixture) => void, boolean, string?]>([
     ['solved', {}, f => record(f, { solved: true, judge: 'judge', businessOutcome: 'accepted' }), true],
     ['solved', {}, () => undefined, false, '未被可信回執確認解出的題目：X'],
-    ['target_unreachable', {}, f => vi.spyOn((f.service as any).reachability, 'snapshot').mockReturnValue({ X: { active: true } }), true],
+    ['target_unreachable', {}, f => vi.spyOn(internalsOf(f.service).reachability, 'snapshot').mockReturnValue({ X: { active: true } } as never), true],
     ['target_unreachable', {}, () => undefined, false, 'reachability 未確認不可達的題目：X'],
     ['budget_exhausted', {}, f => { f.service.admitted = 50; }, true],
     ['budget_exhausted', {}, () => undefined, false, '額度未用完'],
@@ -536,11 +537,11 @@ describe('V21 lifecycle records', () => {
 
   it('time_reserve projection: unconfigured is a fixed {configured:false, active:false} and challengeTimeReserve stays undefined; configured keeps its shape', async () => {
     const off = fixture({ challenges: ['X'] });
-    expect((off.service as any).challengeTimeReserve('X', Date.now())).toBeUndefined();
+    expect(internalsOf(off.service).challengeTimeReserve('X', Date.now())).toBeUndefined();
     await noteOf(off);
     expect((await off.call('root', 'progress.read', {})).timeReserve).toEqual({ configured: false, active: false });
     const on = fixture({ challenges: ['X'], budget: { solverClosureReserveMs: 120_000 } });
-    expect((on.service as any).challengeTimeReserve('X', Date.now())).toMatchObject({ active: false, effectiveReserveMs: 120_000 });
+    expect(internalsOf(on.service).challengeTimeReserve('X', Date.now())).toMatchObject({ active: false, effectiveReserveMs: 120_000 });
     const read = (await on.call('root', 'progress.read', {})).timeReserve;
     expect(Object.keys(read)).toEqual(['X']);
     expect(Object.keys(read.X).sort()).toEqual(['active', 'effectiveReserveMs', 'fullReserveMs', 'mode', 'remainingBeforeReserveMs', 'remainingMs']);
@@ -583,9 +584,9 @@ function scriptedEngine(script: { onPrompt?: (index: number, text: string, servi
 }
 /** An http experiment of the solver execution, as a settled managed call would leave it. */
 function experiment(service: ControlService, result = 'completed') {
-  const executions = (service as any).executions as Map<string, unknown>;
+  const executions = internalsOf(service).executions as Map<string, unknown>;
   if (!executions.has('ex-launch')) executions.set('ex-launch', { ref: 'ex-launch', childID: 'child', role: 'domain-solver', state: 'completed', run: 'run', parent: 'root', challengeId: 'X', delivered: true, source: { status: 'associated' }, mode: 'sync', callID: 'd1' });
-  (service as any).settleResource({ run: 'run', sessionID: 'child', challengeId: 'X', callID: `k${Math.random()}`, tool: 'http.request', state: 'active', controller: new AbortController(), deadline: Date.now() + 60_000, execution: 'ex-launch' }, result);
+  internalsOf(service).settleResource({ run: 'run', sessionID: 'child', challengeId: 'X', callID: `k${Math.random()}`, tool: 'http.request', state: 'active', controller: new AbortController(), deadline: Date.now() + 60_000, execution: 'ex-launch' }, result);
 }
 async function run(p: { file: string; dir: string }, options: { deadlineMs?: number; signal?: AbortSignal } = {}) {
   const result = await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'run', allowHostJobs: true, toolImage: undefined, deadlineMs: options.deadlineMs ?? 120_000, ...(options.signal ? { signal: options.signal } : {}) });
@@ -696,7 +697,7 @@ describe('V21 launcher loop', () => {
   }, 30_000);
 
   it('the closing round is sent once and only with an unprocessed candidate; the run then ends with time_exhausted', async () => {
-    vi.spyOn(ControlService.prototype as any, 'unprocessedCandidateChallenges').mockReturnValue(['X']);
+    spyOnInternalPrototype('unprocessedCandidateChallenges').mockReturnValue(['X']);
     const engine = scriptedEngine({ onPrompt: (_i, _t, service) => experiment(service) });
     const out = await run(syntheticProfile(), { deadlineMs: 50_000 });
     expect(out.result.status).toBe('completed');

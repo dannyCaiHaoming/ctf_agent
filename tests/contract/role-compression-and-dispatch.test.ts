@@ -5,7 +5,7 @@ import { realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ControlService, PRODUCT_DISABLED_ROLES, ROLES, formatSalvageLine, SALVAGE_LINE_MAX_BYTES, type ExecutionSalvageSummary, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { type ControlService, PRODUCT_DISABLED_ROLES, ROLES, formatSalvageLine, SALVAGE_LINE_MAX_BYTES, type ExecutionSalvageSummary, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { CompletionRequests, type CompletionJudge, type SubmissionLimits } from '../../apps/launcher/src/completion-tools.js';
 import { extractDisabledRoles, START_MESSAGE } from '../../apps/launcher/src/launch.js';
 import { prepareRun } from '../../apps/launcher/src/run-prep.js';
@@ -14,8 +14,9 @@ import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { agentPermission, createPluginHarness, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
-import { createControlHarness, jsonBytes, messageOf, parseContext } from './helpers/control-service-harness.js';
+import { createControlHarness, jsonBytes, messageOf, parseContext, buildControlService } from './helpers/control-service-harness.js';
 import { bindSession } from './helpers/bound-service.js';
+import { internalsOf, spyOnInternal } from './helpers/control-service-internals.js';
 
 // Role compression, dispatch and team integration (V17-P5b): the role-compression design §2-§5, the Coordinator
 // stop contract and the G team integration flows. Synthetic data only; no model runtime, no container, no external network.
@@ -48,7 +49,7 @@ function setup(o: SetupOptions = {}) {
   const service = h.service, store = h.store;
   const inject = (id: string, role: string, challengeId?: string, state = 'running') => {
     h.bindDirect(id, role, challengeId);
-    (service as any).executions.set(`ex-${id}`, { ref: `ex-${id}`, childID: id, role, state, run: 'R', parent: 'root', callID: `call-${id}`, challengeId, delivered: true, source: { status: 'conflict' } });
+    internalsOf(service).executions.set(`ex-${id}`, { ref: `ex-${id}`, childID: id, role: role as never, state: state as never, run: 'R', parent: 'root', callID: `call-${id}`, challengeId, delivered: true, source: { status: 'conflict' } as never } as never);
   };
   const assign = (role: string, challenge?: string, session = 'root') =>
     h.execute(session, 'challenge.assign', { role, ...(challenge ? { challenge } : {}) }, { callID: `assign-${randomUUID()}` });
@@ -111,8 +112,8 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
   it('keeps the active roles dispatchable and historical recon workbook entries readable', async () => {
     const { service, store, dispatch, assign, task, inject, prepare, root } = setup({ store: true });
     // History written by a run whose product still enabled Recon (same store and run id).
-    const historic = new ControlService({ client: { session: {} } as never, runId: 'R', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), experienceStore: store!,
-      expiresAt: Date.now() + 60000, budget: { maxModelCalls: 5, maxObservableTokens: 1000 }, challenges: (service as any).options.challenges });
+    const historic = buildControlService({ client: { session: {} } as never, runId: 'R', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), experienceStore: store!,
+      expiresAt: Date.now() + 60000, budget: { maxModelCalls: 5, maxObservableTokens: 1000 }, challenges: internalsOf(service).options.challenges });
     temp.register(() => historic.stopAll('test'));
     bindSession(historic, 'hist-recon', 'recon', 'X');
     await historic.handle('hist-recon', 'tool.execute', { tool: 'recon.note', callID: 'h1', args: { slot: 'facts', text: 'historical recon fact' } });
@@ -179,10 +180,10 @@ describe('single active domain-solver per challenge (role-compression design §3
     const { service, inject, dispatch, assign, task } = setup();
     inject('other', 'domain-solver', 'X', 'starting');
     await expect(assign('domain-solver', 'X')).rejects.toThrow(DENIAL);
-    (service as any).executions.get('ex-other').state = 'running';
+    internalsOf(service).executions.get('ex-other')!.state = 'running';
     await expect(assign('domain-solver', 'X')).rejects.toThrow(DENIAL);
     await expect(dispatch('cy', 'solver-y', 'domain-solver', 'Y')).resolves.toBeUndefined(); // concurrent on another challenge
-    (service as any).executions.get('ex-other').state = 'completed';
+    internalsOf(service).executions.get('ex-other')!.state = 'completed';
     await dispatch('cx', 'solver-x', 'domain-solver', 'X');
     await expect(assign('domain-solver', 'X')).rejects.toThrow(DENIAL);
     const stopped = await service.handle('root', 'tool.execute', { tool: 'task.stop', callID: 'stop-1', args: { task_id: 'solver-x' } }) as { state: string };
@@ -195,11 +196,11 @@ describe('single active domain-solver per challenge (role-compression design §3
   it('refuses a cross-session resume of a solver while a different solver on the same challenge is active', async () => {
     const { service, inject, dispatch, task } = setup();
     await dispatch('c1', 'solver-1', 'domain-solver', 'X', true);
-    const first = [...(service as any).executions.values()].find((e: any) => e.childID === 'solver-1');
-    first.state = 'completed';
+    const first = [...internalsOf(service).executions.values()].find((e: any) => e.childID === 'solver-1');
+    first!.state = 'completed';
     inject('other', 'domain-solver', 'X', 'running');
     await expect(task('resume-1', { subagent_type: 'domain-solver', task_id: 'solver-1' })).rejects.toThrow(DENIAL);
-    (service as any).executions.get('ex-other').state = 'completed';
+    internalsOf(service).executions.get('ex-other')!.state = 'completed';
     await expect(task('resume-2', { subagent_type: 'domain-solver', task_id: 'solver-1' })).resolves.toMatchObject({ allowed: true });
     // The resumed session itself is now running: the existing same-session rule still refuses a duplicate resume.
     await expect(task('resume-3', { subagent_type: 'domain-solver', task_id: 'solver-1' })).rejects.toThrow('denied: dispatch');
@@ -742,7 +743,7 @@ describe('V14-2C inventory of a locally stopped child', { timeout: 20_000 }, () 
     const ref = await f.publish('s', 'work/a.txt');
     await f.exec('s', 'recon.note', { slot: 'facts', text: 'synthetic observation' });
     await f.http('s', 'status/200'); await f.http('s', 'status/404');
-    await f.exec('s', 'http.request', { url: `${(f.c as any).options.challenges[0].target.url}/hold`, timeout_ms: 200 }).catch(() => undefined);
+    await f.exec('s', 'http.request', { url: `${internalsOf(f.c).options.challenges![0]!.target!.url}/hold`, timeout_ms: 200 }).catch(() => undefined);
     await f.job('s', `process.stdout.write('${SECRET}')`); await f.job('s', 'process.exitCode = 3');
     return { ...f, ref, line: (extra = '') => `salvage(exec=${f.execution('s').ref}): pub=1 wb=1 http=2/1 job=2/0/0 unk=0${extra} refs=[${ref}]` };
   }
@@ -809,7 +810,7 @@ describe('V14-2C inventory of a locally stopped child', { timeout: 20_000 }, () 
   it('a failed child stop is stated, and counts stay those of the moment', async () => {
     const f = await worked(CAP);
     for (let i = 0; i < 2; i++) await f.c.handle('s', 'model.call', { agent: 'domain-solver', messageID: 'u' });
-    vi.spyOn(f.c as any, 'stopChild').mockRejectedValue(new Error('synthetic stop failure'));
+    spyOnInternal(f.c, 'stopChild').mockRejectedValue(new Error('synthetic stop failure'));
     await messageOf(f.c.handle('s', 'model.call', { agent: 'domain-solver', messageID: 'u' }));
     await vi.waitFor(() => expect(f.prompt).toHaveBeenCalledTimes(1));
     expect(f.prompt.mock.calls[0]![0].parts[0].text).toContain(f.line(' stop_failed=true'));
@@ -820,10 +821,10 @@ describe('V14-2C inventory of a locally stopped child', { timeout: 20_000 }, () 
   it('a call whose cleanup stays unknown is counted as such, and a late confirmation does not move it', async () => {
     const f = await worked({ allowAsyncJobs: true });
     const { job } = await f.job('s', 'setInterval(() => {}, 1000)', { wait_ms: 0 });
-    const resource = [...(f.c as any).resources.values()].find((r: any) => r.job === job);
-    (f.c as any).settleResource(resource, 'cleanup_unknown');
+    const resource = [...internalsOf(f.c).resources.values()].find((r: any) => r.job === job);
+    internalsOf(f.c).settleResource(resource as never, 'cleanup_unknown');
     await f.isolate('s');
-    expect(resource.state).toBe('settled');
+    expect(resource!.state).toBe('settled');
     expect(f.ops('model.child_isolated')).toMatchObject([{ detail: { salvage: { ...summary, cleanupUnknown: 1 } } }]);
   });
 
@@ -834,7 +835,7 @@ describe('V14-2C inventory of a locally stopped child', { timeout: 20_000 }, () 
       'Host isolated background child session (child_model_request_timeout). Check workbook, publications and remaining budget before deciding next step.\n</background-result>');
     expect(JSON.stringify(f.c.audit)).not.toContain('salvage');
     expect(f.ops('solver.closure.cap.settled')).toEqual([]);
-    expect((f.c as any).salvageReady.size).toBe(0);
+    expect(internalsOf(f.c).salvageReady.size).toBe(0);
   });
 
   it('the line never exceeds its byte cap: refs go first, counts are clamped, and the fixed part stays whole', () => {

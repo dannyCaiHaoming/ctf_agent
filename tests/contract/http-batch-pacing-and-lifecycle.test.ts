@@ -36,6 +36,7 @@ import { createBoundHostFixture, type BoundHostOptions } from './helpers/native-
 import { createControlFixture, listenHttp, listenOn, createMvp1Control } from './helpers/http-and-callback-harness.js';
 import { deferred, sleep } from './helpers/async-utils.js';
 import { messageOf } from './helpers/control-service-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // HTTP batch, body pacing and the trusted request lifecycle (V17-P3): the G-V4 lifecycle boundary (cancellation, deadlines, DNS
 // pinning, stop isolation and the 8-slot host substitute), r26 http.batch fan-out, the MVP-1 §2.2.1 batch timeout and 8-slot
@@ -332,7 +333,7 @@ describe('MVP-1 §2.2.1: http.batch timeout pass-through & concurrency slots', (
 
     // Warm up the lazy session HTTP adapter so we can inspect exact timeout pass-through without a 16s real wait.
     await callTool('solver-1', 'http.request', { url: `${server.origin}/fast` });
-    const adapter = (service as any).http.get('solver-1') as ReturnType<typeof createHttpTools>;
+    const adapter = internalsOf(service).http.get('solver-1') as ReturnType<typeof createHttpTools>;
     const spy = vi.spyOn(adapter, 'request');
 
     const before = Date.now();
@@ -715,13 +716,13 @@ describe('V12-1 admission: opt-in, deployment, concurrency, batch', () => {
     const target = await httpTarget();
     const f = hostFixture({ budget: allow, target: target.url });
     const request = vi.fn(async () => { throw new HttpRefused('cleanup_unknown'); });
-    (f.service as any).http.set('solver-X', { request });
+    internalsOf(f.service).http.set('solver-X', { request });
     expect(await messageOf(f.call('solver-X', 'http.request', { url: target.url, ...PACED }))).toBe('denied: cleanup_unknown');
     expect(f.resources()).toMatchObject([{ paced: true, state: 'unknown', result: 'cleanup_unknown' }]);
     expect(await messageOf(f.call('solver-X', 'http.request', { url: target.url, ...PACED }))).toBe('denied: http body pacing concurrency');
     expect(request).toHaveBeenCalledTimes(1);
     // It also counts against the run limit: one more challenge fits, a third does not.
-    (f.service as any).http.set('solver-Y', { request });
+    internalsOf(f.service).http.set('solver-Y', { request });
     expect(await messageOf(f.call('solver-Y', 'http.request', { url: target.url, ...PACED }))).toBe('denied: cleanup_unknown');
     expect(await messageOf(f.call('solver-Z', 'http.request', { url: target.url, ...PACED }))).toBe('denied: http body pacing concurrency');
   });

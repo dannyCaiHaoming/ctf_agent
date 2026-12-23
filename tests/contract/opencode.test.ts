@@ -4,6 +4,7 @@ import { PolicyEngine } from '../../packages/policy/src/index.js';
 import type { ChallengeId, LeaseId, SessionId, TaskId } from '../../packages/contracts/src/index.js';
 import { COMPACTION_RETENTION_RULES, createCtfAgentController } from '../../apps/opencode-plugin/src/index.js';
 import { backgroundResult, createPluginHarness, decodeArgs, denied, mockControl, schemaKeys, settle, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 const sessionId = 'session-1' as SessionId;
 const lease = 'lease-1' as LeaseId;
@@ -279,7 +280,7 @@ it.each(['completed', 'promotion', 'running', 'missing'] as const)('native %s ta
   const { mkdtemp, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os'); const { join } = await import('node:path');
   const { ControlService } = await import('../../apps/launcher/src/control-service.js');
   const dir = await mkdtemp(join(tmpdir(), 'c-native-contract-'));
-  const c = new ControlService({ client: { session: { get: async () => ({ data: { parentID: 'root', agent: 'intake' } }), messages: async ({ sessionID }: any) => ({ data: sessionID === 'root' ? [{ info: { id: 'parent', role: 'assistant' }, parts: [{ type: 'tool', tool: 'task', callID: 'call', state: { metadata: { sessionId: 'child' } } }] }] : [
+  const c = buildControlService({ client: { session: { get: async () => ({ data: { parentID: 'root', agent: 'intake' } }), messages: async ({ sessionID }: any) => ({ data: sessionID === 'root' ? [{ info: { id: 'parent', role: 'assistant' }, parts: [{ type: 'tool', tool: 'task', callID: 'call', state: { metadata: { sessionId: 'child' } } }] }] : [
     { info: { id: 'source', sessionID: 'child', role: 'user' } },
     { info: { id: 'step', sessionID: 'child', role: 'assistant', parentID: 'source', finish: 'tool-calls', time: { created: 1, completed: 9 } }, parts: [{ type: 'tool', tool: 'read', callID: 'read', state: { status: 'completed', input: {}, output: 'public', time: { start: 2, end: 8 } } }] },
     { info: { id: 'terminal', sessionID: 'child', role: 'assistant', parentID: 'source', finish: 'stop', time: { created: 10, completed: 11 } }, parts: [{ type: 'text', text: 'report' }] },

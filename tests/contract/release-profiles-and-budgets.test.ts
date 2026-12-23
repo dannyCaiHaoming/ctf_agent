@@ -26,6 +26,8 @@ import { effectiveModelReliability, MAX_TIMER_MS } from '../../apps/launcher/src
 import { CLOSURE_CAP_EXPECTED, EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET, EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createStubService, storeIn } from './helpers/bound-service.js';
+import { internalsOf } from './helpers/control-service-internals.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const readJson = (rel: string) => JSON.parse(readFileSync(join(REPO, rel), 'utf8'));
@@ -446,7 +448,7 @@ describe('release profile and schema: model reliability budget', () => {
 
   it('refuses the same invalid values when a ControlService is built directly', () => {
     const client = { session: { messages: async () => ({ data: [] }) } };
-    const make = (budget: Record<string, unknown>) => new ControlService({ client: client as never, budget: { maxModelCalls: 1, maxObservableTokens: 1, ...budget },
+    const make = (budget: Record<string, unknown>) => buildControlService({ client: client as never, budget: { maxModelCalls: 1, maxObservableTokens: 1, ...budget },
       expiresAt: Date.now() + 1000, workdir: '/nonexistent', skillRoot: '/nonexistent' });
     expect(() => make({ modelRequestTimeoutMs: 0 })).toThrow('invalid budget.modelRequestTimeoutMs');
     expect(() => make({ modelRequestTimeoutMs: 100, modelStreamIdleTimeoutMs: 200 })).toThrow('invalid budget.modelStreamIdleTimeoutMs');
@@ -466,7 +468,7 @@ describe('V4 §2.5 budget.maxChildReliabilityStops', () => {
   it.each([-1, 11, 1.5, '2', false, null])('rejects budget.maxChildReliabilityStops = %j in the profile and in a directly built ControlService', async value => {
     await expect(profileWith({ modelRequestTimeoutMs: 1000, maxChildReliabilityStops: value })).rejects.toThrow('invalid budget.maxChildReliabilityStops');
     const client = { session: { messages: async () => ({ data: [] }) } };
-    expect(() => new ControlService({ client: client as never, budget: { maxModelCalls: 1, maxObservableTokens: 1, modelRequestTimeoutMs: 1000, maxChildReliabilityStops: value as never },
+    expect(() => buildControlService({ client: client as never, budget: { maxModelCalls: 1, maxObservableTokens: 1, modelRequestTimeoutMs: 1000, maxChildReliabilityStops: value as never },
       expiresAt: Date.now() + 1000, workdir: '/nonexistent', skillRoot: '/nonexistent' })).toThrow('invalid budget.maxChildReliabilityStops');
   });
 
@@ -534,15 +536,15 @@ describe('V12 budget fields: schema, profile loader, launcher and ControlService
   it('launch() forwards the three fields and the explicit mode to ControlService', async () => {
     const seen = answeringEngine();
     await start(profile({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 }, { mode: 'local-docker' }));
-    expect((seen() as any).options.budget).toMatchObject({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 });
-    expect((seen() as any).httpBodyPacingEnabled()).toBe(true);
+    expect(internalsOf(seen()).options.budget).toMatchObject({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 });
+    expect(internalsOf(seen()).httpBodyPacingEnabled()).toBe(true);
   });
 
   it.each([['shorter than wallClockMs', { deadlineMs: 4_000 }, 4_000], ['longer than wallClockMs', { deadlineMs: 45_000 }, 45_000], ['omitted, so wallClockMs applies', {}, 20_000]] as const)(
     'launch() deadlineMs %s decides the run deadline', async (_name, deadline, expected) => {
       const seen = answeringEngine(), p = profile({ wallClockMs: 20_000 }), before = Date.now();
       await start(p, deadline);
-      const after = Date.now(), expiresAt = (seen() as any).options.expiresAt as number;
+      const after = Date.now(), expiresAt = internalsOf(seen()).options.expiresAt as number;
       expect(expiresAt).toBeGreaterThanOrEqual(before + expected);
       expect(expiresAt).toBeLessThanOrEqual(after + expected);
       expect(JSON.parse(readFileSync(join(p.dir, 'runs', 'r1', 'state', 'run.json'), 'utf8')).deadlineMs).toBe(expected);
@@ -560,7 +562,7 @@ const load = (budget: Record<string, unknown>) => loadReleaseProfile(v14Profile(
 /** The host constructor check, without a launcher in between. */
 function construct(budget: Record<string, unknown>) {
   const root = temp.tempDir('v14-config-');
-  return new ControlService({ client: { session: {} } as never, runId: 'config', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 60_000,
+  return buildControlService({ client: { session: {} } as never, runId: 'config', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 60_000,
     budget: { maxModelCalls: 5, maxObservableTokens: 1_000, ...budget } as never });
 }
 
@@ -652,7 +654,7 @@ describe('V14 launch() and the shipped profiles', () => {
     mkdirSync(join(p.dir, 'runs'));
     await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
     expect(readdirSync(join(p.dir, 'runs'))).toContain('r1');
-    return (seen() as any).options.budget as Record<string, unknown>;
+    return internalsOf(seen()).options.budget as unknown as Record<string, unknown>;
   }
 
   it('forwards all six fields, and leaves them undefined when the profile has none', async () => {
@@ -718,20 +720,20 @@ describe('V18 launch() forwarding and stop readiness', () => {
     const p = v18Profile(budget);
     mkdirSync(join(p.dir, 'runs'));
     await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    return seen() as any;
+    return seen() as ControlService;
   }
 
   it('forwards present fields only and records one stop.readiness audit at the normal stop', async () => {
     const service = await launchedService({ verificationJobReserve: 1, maxRootContinuations: 1 });
-    expect(service.options.budget).toMatchObject({ verificationJobReserve: 1, maxRootContinuations: 1 });
-    for (const key of V18_FIELDS.filter(k => k !== 'verificationJobReserve' && k !== 'maxRootContinuations')) expect(service.options.budget[key], key).toBeUndefined();
+    expect(internalsOf(service).options.budget).toMatchObject({ verificationJobReserve: 1, maxRootContinuations: 1 });
+    for (const key of V18_FIELDS.filter(k => k !== 'verificationJobReserve' && k !== 'maxRootContinuations')) expect(internalsOf(service).options.budget[key], key).toBeUndefined();
     const readiness = service.audit.filter((a: any) => a.op === 'stop.readiness');
     expect(readiness).toHaveLength(1);
-    expect(Object.keys(readiness[0].detail.blockers).sort()).toEqual(['critic_redirect_unexecuted', 'latest_critic_zero_note', 'no_critic_review', 'open_hypotheses', 'open_questions',
+    expect(Object.keys((readiness[0]!.detail as { blockers: object }).blockers).sort()).toEqual(['critic_redirect_unexecuted', 'latest_critic_zero_note', 'no_critic_review', 'open_hypotheses', 'open_questions',
       'post_critic_closed_questions', 'post_critic_entries', 'proposed_candidates', 'unreviewed_refutations']);
-    expect(readiness[0].detail).toMatchObject({ skipReviewUsedWithActiveChannels: false });
-    expect(readiness[0].detail).not.toHaveProperty('enforced');
-    expect(['ready', 'blocked', 'exempt']).toContain(readiness[0].detail.status);
+    expect(readiness[0]!.detail).toMatchObject({ skipReviewUsedWithActiveChannels: false });
+    expect(readiness[0]!.detail).not.toHaveProperty('enforced');
+    expect(['ready', 'blocked', 'exempt']).toContain((readiness[0]!.detail as { status: string }).status);
   });
 
   // V21 (設計 §6): the stop gate keys are gone; a profile carrying one is refused by name, never silently ignored.
@@ -829,20 +831,20 @@ describe('V19 Batch 4a launch forwarding and shipped profiles', () => {
     const p = v4aProfile(budget);
     mkdirSync(join(p.dir, 'runs'));
     await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    return seen() as any;
+    return seen() as ControlService;
   }
 
   it('forwards only the configured 4a budget fields and leaves absent ones undefined', async () => {
     const both = await launchedService({ contextPressureWarnRatio: 0.75, contextPressureMinMaxTokens: 2048 });
-    expect(both.options.budget).toMatchObject({ contextPressureWarnRatio: 0.75, contextPressureMinMaxTokens: 2048 });
+    expect(internalsOf(both).options.budget).toMatchObject({ contextPressureWarnRatio: 0.75, contextPressureMinMaxTokens: 2048 });
     const ratio = await launchedService({ contextPressureWarnRatio: 0.75 });
-    expect(ratio.options.budget.contextPressureWarnRatio).toBe(0.75);
-    expect(ratio.options.budget.contextPressureMinMaxTokens).toBeUndefined();
+    expect(internalsOf(ratio).options.budget.contextPressureWarnRatio).toBe(0.75);
+    expect(internalsOf(ratio).options.budget.contextPressureMinMaxTokens).toBeUndefined();
     const tokens = await launchedService({ contextPressureMinMaxTokens: 2048 });
-    expect(tokens.options.budget.contextPressureMinMaxTokens).toBe(2048);
-    expect(tokens.options.budget.contextPressureWarnRatio).toBeUndefined();
+    expect(internalsOf(tokens).options.budget.contextPressureMinMaxTokens).toBe(2048);
+    expect(internalsOf(tokens).options.budget.contextPressureWarnRatio).toBeUndefined();
     const none = await launchedService({});
-    for (const key of V4A_FIELDS) expect(none.options.budget[key], key).toBeUndefined();
+    for (const key of V4A_FIELDS) expect(internalsOf(none).options.budget[key], key).toBeUndefined();
   });
 
   it('no shipped profile and no frozen expectation carries a 4a field', () => {
@@ -886,31 +888,31 @@ describe('V19 Batch 4a extractModelContextLimits and constructor normalization',
       options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: { limit: { context: 128_000 } }, other: { limit: { context: 0 } } } } } }));
     mkdirSync(join(p.dir, 'runs'));
     await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    const service = seen() as any;
-    expect([...service.modelContextLimits.entries()]).toEqual([['fake/model', 128_000]]);
-    expect([...service.options.modelContextLimits.entries()]).toEqual([['fake/model', 128_000]]);
+    const service = seen() as ControlService;
+    expect([...internalsOf(service).modelContextLimits.entries()]).toEqual([['fake/model', 128_000]]);
+    expect([...(internalsOf(service).options.modelContextLimits as ReadonlyMap<string, number>).entries()]).toEqual([['fake/model', 128_000]]);
 
     const seenEmpty = answeringEngine();
     const empty = v4aProfile({});
     mkdirSync(join(empty.dir, 'runs'));
     await launch({ profile: empty.file, runsRoot: join(empty.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    const plain = seenEmpty() as any;
-    expect(plain.options).not.toHaveProperty('modelContextLimits');
-    expect(plain.modelContextLimits.size).toBe(0);
+    const plain = seenEmpty() as ControlService;
+    expect(internalsOf(plain).options).not.toHaveProperty('modelContextLimits');
+    expect(internalsOf(plain).modelContextLimits.size).toBe(0);
   });
 
   it('ControlService normalizes Map/Record limits, ignores illegal values and prototype keys, and defaults to an empty Map', () => {
     const root = temp.tempDir('v4a-limits-');
-    const make = (modelContextLimits?: unknown) => new ControlService({
+    const make = (modelContextLimits?: unknown) => buildControlService({
       client: { session: {} } as never, runId: 'limits', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 60_000,
       budget: { maxModelCalls: 5, maxObservableTokens: 1_000 }, ...(modelContextLimits !== undefined ? { modelContextLimits } : {})
     } as never);
-    expect([...((make() as any).modelContextLimits as Map<string, number>).entries()]).toEqual([]);
+    expect([...(internalsOf(make()).modelContextLimits as Map<string, number>).entries()]).toEqual([]);
     const record = JSON.parse('{"p/m":2048,"p/zero":0,"p/neg":-1,"p/float":1.5,"p/str":"9","__proto__":5,"constructor":6,"prototype":7,"":8}');
-    expect([...((make(record) as any).modelContextLimits as Map<string, number>).entries()]).toEqual([['p/m', 2048]]);
+    expect([...(internalsOf(make(record)).modelContextLimits as Map<string, number>).entries()]).toEqual([['p/m', 2048]]);
     const map = new Map<string, unknown>([['p/m', 4096], ['p/bad', 0], ['__proto__', 10], ['constructor', 11], ['', 12]]);
-    expect([...((make(map) as any).modelContextLimits as Map<string, number>).entries()]).toEqual([['p/m', 4096]]);
-    expect([...((make(Object.create({ inherited: 10 })) as any).modelContextLimits as Map<string, number>).entries()]).toEqual([]);
+    expect([...(internalsOf(make(map)).modelContextLimits as Map<string, number>).entries()]).toEqual([['p/m', 4096]]);
+    expect([...(internalsOf(make(Object.create({ inherited: 10 }))).modelContextLimits as Map<string, number>).entries()]).toEqual([]);
   });
 });
 
@@ -951,12 +953,12 @@ describe('V20 contextClosureMinOutputTokens: schema, loader and ControlService a
     const p = v20Profile({ contextClosureMinOutputTokens: 4096 });
     mkdirSync(join(p.dir, 'runs'));
     await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    expect((seen() as any).options.budget.contextClosureMinOutputTokens).toBe(4096);
+    expect(internalsOf(seen()).options.budget.contextClosureMinOutputTokens).toBe(4096);
     const seenNone = answeringEngine();
     const none = v20Profile({});
     mkdirSync(join(none.dir, 'runs'));
     await launch({ profile: none.file, runsRoot: join(none.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    expect((seenNone() as any).options.budget.contextClosureMinOutputTokens).toBeUndefined();
+    expect(internalsOf(seenNone()).options.budget.contextClosureMinOutputTokens).toBeUndefined();
   });
 
   it('launch refuses with Blocked before any engine starts when a declared output limit is at or below the floor', async () => {
@@ -1071,7 +1073,7 @@ describe('V22 checkpoint and reasoning budget: schema, loader and ControlService
       const p = syntheticProfile({ profileId: 'synthetic-v22', base: { wallClockMs: 700_000, maxSteps: 5, maxToolJobs: 2, maxObservableTokens: 10_000 }, budget });
       mkdirSync(join(p.dir, 'runs'));
       await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-      return (seen() as any).options.budget as Record<string, unknown>;
+      return internalsOf(seen()).options.budget as unknown as Record<string, unknown>;
     };
     const nine = Object.fromEntries(V22_FIELDS.map(key => [key, (EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET as Record<string, unknown>)[key]]));
     expect(Object.values(nine)).not.toContain(undefined);

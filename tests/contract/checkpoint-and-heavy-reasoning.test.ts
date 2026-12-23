@@ -3,12 +3,14 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { completionText, syncText, type DecisionFacts } from '../../apps/opencode-plugin/src/display.js';
 import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
-import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
 import { projectAudit } from '../../apps/launcher/src/progress/audit-projection.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { backgroundResult, createPluginHarness, mockControl } from './helpers/v2-plugin-test-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 /**
  * V22 §3.2 / §3.3 host side: the soft hand-off checkpoint of a domain-solver execution (due, presented, grace, closure) and the heavy reasoning
@@ -29,7 +31,7 @@ function fixture(budget: Partial<RunBudget> = {}, options: { context?: Partial<C
   const agents = new Map<string, string>();
   const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: agents.get(sessionID) } }),
     messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
+  const service = buildControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
     expiresAt: Date.now() + (options.leftMs ?? 120 * 60_000), budget: { maxModelCalls: 200, maxObservableTokens: 1_000_000, maxToolJobs: 20, ...budget },
     ...(options.context ? { context: options.context } : {}),
     challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: join(root, 'workspace/X/materials') }] } as never);
@@ -37,7 +39,7 @@ function fixture(budget: Partial<RunBudget> = {}, options: { context?: Partial<C
   temp.register(async () => { await service.stopAll('cleanup'); store.close(); });
   let n = 0;
   const exec = (sid: string, tool: string, args: object) => service.handle(sid, 'tool.execute', { tool, args, callID: `c${++n}`, messageID: `m${n}` }) as Promise<any>;
-  const executions = () => (service as any).executions as Map<string, any>;
+  const executions = () => internalsOf(service).executions as Map<string, any>;
   const dispatch = async (sid: string, role = 'domain-solver', taskId?: string) => {
     agents.set(sid, role);
     await exec('root', 'challenge.assign', { role, challenge: 'X' });
@@ -75,7 +77,7 @@ function fixture(budget: Partial<RunBudget> = {}, options: { context?: Partial<C
     return admitNo;
   };
   return { service, exec, executions, dispatch, call, event, project, audit, job, note, before, step, advance: (ms: number) => { offset += ms; },
-    decisionFacts: (ref: string) => (service as any).decisionFacts(executions().get(ref)) as DecisionFacts,
+    decisionFacts: (ref: string) => internalsOf(service).decisionFacts(executions().get(ref)) as DecisionFacts,
     end: (ref: string) => { executions().get(ref).state = 'completed'; } };
 }
 const compaction = { requestKind: 'compaction' };
@@ -91,8 +93,8 @@ describe('V22 §3.2: due and the state projection', () => {
     expect(payload.state).not.toHaveProperty('checkpoint');
     expect(payload.state.closure).toEqual({ state: null, stop: null, run_stop: null });
     for (const op of ['solver.checkpoint', 'solver.checkpoint.presented', 'model.heavy_reasoning', 'solver.closure']) expect(f.audit(op), op).toEqual([]);
-    expect((f.service as any).recordUpdates).toEqual([]);
-    expect((f.service as any).solverCheckpoints.size + (f.service as any).reasoningSteps.size).toBe(0);
+    expect(internalsOf(f.service).recordUpdates).toEqual([]);
+    expect(internalsOf(f.service).solverCheckpoints.size + internalsOf(f.service).reasoningSteps.size).toBe(0);
     const facts = f.decisionFacts(ref);
     expect(facts).not.toHaveProperty('checkpointReason');
     expect(facts).not.toHaveProperty('heavyReasoningSteps');
@@ -159,13 +161,13 @@ describe('V22 §3.2: due and the state projection', () => {
     await f.dispatch('sx'); await f.call('sx');
     f.advance(60_000);
     const { contextState } = await import('../../apps/launcher/src/control/context/shared.js');
-    const binding = f.service.bindings.get('sx')!, port = (f.service as any).port;
+    const binding = f.service.bindings.get('sx')!, port = internalsOf(f.service).port;
     const audits = f.service.audit.length;
     const view = { all: [], in_flight_ids: [], gaps: [] } as never;
     const state = contextState(port, binding, view, { now: Date.now(), localStop: null, turn: null, closure: null });
     expect(state).not.toHaveProperty('checkpoint');
     expect(f.service.audit).toHaveLength(audits);
-    expect((f.service as any).solverCheckpoints.get([...f.executions().keys()][0])?.due).toBeUndefined();
+    expect(internalsOf(f.service).solverCheckpoints.get([...f.executions().keys()][0] as never)?.due).toBeUndefined();
     expect((await f.project('sx')).payload.state.checkpoint.reason).toBe('turn_wall_clock');
     f.advance(60_000);
     const closed = (await f.project('sx')).payload.state;
@@ -250,7 +252,7 @@ describe('V22 §3.2: presented, grace and the closure upgrade', () => {
     expect(closed.payload.state).not.toHaveProperty('checkpoint');
     expect(closed.payload.state.closure).toMatchObject({ state: 'closure', reason: 'checkpoint_grace_exhausted' });
     // Counted once as an exploration closure, and its own grace starts after the upgrading call.
-    expect((f.service as any).closuresSinceReview('X')).toBe(1);
+    expect(internalsOf(f.service).closuresSinceReview('X')).toBe(1);
     expect((progressDigest(f.service.audit as never, { runId: 'A' }) as any).stagnation.find((s: any) => s.challenge === 'X').closuresSinceReview).toBe(1);
     await f.call('sx'); await f.call('sx');
     await expect(f.call('sx')).rejects.toThrow('grace budget exhausted');
@@ -351,7 +353,7 @@ describe('V22 §3.2: presented, grace and the closure upgrade', () => {
     f.advance(9 * 60_000 + 1_000);
     await f.call('sx');
     expect(f.audit('solver.closure').map(d => d.trigger)).toEqual(['time_reserve']);
-    expect((f.service as any).closuresSinceReview('X')).toBe(0);
+    expect(internalsOf(f.service).closuresSinceReview('X')).toBe(0);
   });
 
   it('hard limits still refuse the call before any checkpoint bookkeeping', async () => {
@@ -389,7 +391,7 @@ describe('V22 §3.3: heavy reasoning steps', () => {
     await f.event('sx', { kind: 'message', messageID: 'a1', completed: Date.now(), finish: 'tool-calls', tokens: usage(5000), text: MARKER });
     await f.project('sx');
     expect(f.audit('model.heavy_reasoning')).toHaveLength(1);
-    expect((f.service as any).reasoningSteps.get(ref).get(admitNo)).toMatchObject({ settled: true, heavy: true, reasoningTokens: 5000, eventRecorded: true });
+    expect(internalsOf(f.service).reasoningSteps.get(ref)!.get(admitNo)).toMatchObject({ settled: true, heavy: true, reasoningTokens: 5000, eventRecorded: true });
     expect(JSON.stringify(f.service.audit)).not.toContain(MARKER);
   });
 
@@ -399,11 +401,11 @@ describe('V22 §3.3: heavy reasoning steps', () => {
     const admitNo = await f.step('sx', { reasonMs: 15_000, tokens: usage(1000, 7) });
     // The tracker hook only queued copies; nothing was judged or written outside the queue.
     expect(f.audit('model.heavy_reasoning')).toEqual([]);
-    const queued = (f.service as any).recordUpdates;
+    const queued = internalsOf(f.service).recordUpdates;
     expect(queued.length).toBeGreaterThan(0);
-    queued.at(-1).durationMs = -1; // A copy: the tracker's own record is unaffected.
+    queued.at(-1)!.durationMs = -1; // A copy: the tracker's own record is unaffected.
     expect(f.service.modelCallSnapshot().at(-1)!.durationMs).toBeGreaterThanOrEqual(15_000);
-    queued.at(-1).durationMs = 15_000;
+    queued.at(-1)!.durationMs = 15_000;
     await f.project('sx');
     expect(queued).toEqual([]);
     expect(f.audit('model.heavy_reasoning')).toEqual([expect.objectContaining({ admitNo, trigger: 'both', reasoningTokens: 1000, outputTokens: 7 })]);
@@ -414,18 +416,18 @@ describe('V22 §3.3: heavy reasoning steps', () => {
     const ref = await f.dispatch('sx');
     const unknown = await f.step('sx'), zero = await f.step('sx', { tokens: usage(0) });
     await f.project('sx');
-    const steps = (f.service as any).reasoningSteps.get(ref);
-    expect(steps.get(unknown).heavy).toBeUndefined();
-    expect(steps.get(zero)).toMatchObject({ heavy: false, reasoningTokens: 0 });
+    const steps = internalsOf(f.service).reasoningSteps.get(ref);
+    expect(steps!.get(unknown)!.heavy).toBeUndefined();
+    expect(steps!.get(zero)).toMatchObject({ heavy: false, reasoningTokens: 0 });
     const timed = fixture({ heavyReasoningStepMs: 10_000 });
     const timedRef = await timed.dispatch('sx');
     const none = await timed.step('sx'), unseen = await timed.step('sx', { tokens: usage(4000) });
     await timed.project('sx');
-    const timedSteps = (timed.service as any).reasoningSteps.get(timedRef);
-    expect(timedSteps.get(none)).toMatchObject({ heavy: false, reasoningDurationMs: 0 });
+    const timedSteps = internalsOf(timed.service).reasoningSteps.get(timedRef);
+    expect(timedSteps!.get(none)).toMatchObject({ heavy: false, reasoningDurationMs: 0 });
     // Reported reasoning that the host never saw streaming has an unknown duration, never 0.
-    expect(timedSteps.get(unseen).heavy).toBeUndefined();
-    expect(timedSteps.get(unseen)).not.toHaveProperty('reasoningDurationMs');
+    expect(timedSteps!.get(unseen)!.heavy).toBeUndefined();
+    expect(timedSteps!.get(unseen)).not.toHaveProperty('reasoningDurationMs');
     expect(timed.audit('model.heavy_reasoning')).toEqual([]);
   });
 
@@ -448,8 +450,8 @@ describe('V22 §3.3: heavy reasoning steps', () => {
     await open('a1'); await open('a2');
     await late('a1', 2000); // The usage of the first call arrives after the second settled.
     await f.before('sx', 'job.run');
-    const steps = (f.service as any).reasoningSteps.get(ref);
-    expect([steps.get(1).heavy, steps.get(2).heavy]).toEqual([true, undefined]);
+    const steps = internalsOf(f.service).reasoningSteps.get(ref);
+    expect([steps!.get(1)!.heavy, steps!.get(2)!.heavy]).toEqual([true, undefined]);
     expect(f.audit('solver.checkpoint')).toEqual([]);
     await late('a2', 2000);
     await f.call('sx');
@@ -478,7 +480,7 @@ describe('V22 §3.3: heavy reasoning steps', () => {
     f.service.observeModelMessages('sx', [{ info: { id: 'a1', sessionID: 'sx', role: 'assistant', time: { created: Date.now(), completed: Date.now() }, finish: 'stop', tokens: usage(9000) } }]);
     const resumed = await f.dispatch('sx', 'domain-solver', 'sx');
     await f.call('sx'); await f.project('sx');
-    expect((f.service as any).reasoningSteps.get(ref).get(1)).toMatchObject({ heavy: true, eventRecorded: false });
+    expect(internalsOf(f.service).reasoningSteps.get(ref)!.get(1)).toMatchObject({ heavy: true, eventRecorded: false });
     expect(f.audit('model.heavy_reasoning')).toEqual([]);
     expect(f.audit('solver.checkpoint')).toEqual([]);
     for (const e of [ref, resumed]) { expect(f.decisionFacts(e)).not.toHaveProperty('heavyReasoningSteps'); expect(f.decisionFacts(e)).not.toHaveProperty('checkpointReason'); }

@@ -12,9 +12,10 @@ import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
 import { launch, statusForStopReason } from '../../apps/launcher/src/launch.js';
 import { createPluginHarness, hostPluginOptions } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
-import { createControlHarness } from './helpers/control-service-harness.js';
+import { createControlHarness, buildControlService } from './helpers/control-service-harness.js';
 import { deferred } from './helpers/async-utils.js';
 import { bindSession } from './helpers/bound-service.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Model reliability isolation and launch wiring (V17-P5b): fixtures and stand-ins only; no OpenCode process,
 // no provider, no network beyond the loopback control RPC.
@@ -58,7 +59,7 @@ describe('ControlService wiring', () => {
   const service = (budget: Record<string, unknown> = {}) => {
     const client = { session: { messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }),
       get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID } }) } };
-    const s = new ControlService({ client: client as never, budget: { maxModelCalls: 10, maxObservableTokens: 1000, ...budget }, expiresAt: Date.now() + 60_000,
+    const s = buildControlService({ client: client as never, budget: { maxModelCalls: 10, maxObservableTokens: 1000, ...budget }, expiresAt: Date.now() + 60_000,
       workdir: '/nonexistent', skillRoot: '/nonexistent' });
     s.bindRoot('root');
     return s;
@@ -310,7 +311,7 @@ describe('V4 §2.5 ControlService.isolateChildReliabilityStop', () => {
     await f.bind('sy', false);
     const publications = structuredClone(f.c.publicationSnapshot());
     await f.isolate('sy');
-    const sync = (f.c as unknown as { syncCalls: Map<string, { state: string; displayed: boolean; facts: { reason: string } }> }).syncCalls.get('root/dispatch-sy')!;
+    const sync = internalsOf(f.c).syncCalls.get('root/dispatch-sy')!;
     expect(sync).toMatchObject({ state: 'done', displayed: false, facts: { reason: 'child_model_request_timeout' } });
     expect(f.execution('sy')).toMatchObject({ mode: 'sync', state: 'cancelled', reliabilityStop: { reason: 'child_model_request_timeout' } });
     expect(f.c.hasOutstandingWork({})).toBe(false);
@@ -321,7 +322,7 @@ describe('V4 §2.5 ControlService.isolateChildReliabilityStop', () => {
       localStop: { reason: 'child_model_request_timeout', result: { state: 'stopped' } } } });
     expect(await after()).toEqual({ ok: true });
     await f.c.handle('root', 'task.event', { callID: 'dispatch-sy', state: 'error' });
-    expect(sync.facts.reason).toBe('child_model_request_timeout');
+    expect(sync.facts!.reason).toBe('child_model_request_timeout');
     expect(f.c.audit.some(r => r.op === 'sync.failed')).toBe(false);
     expect(f.c.publicationSnapshot()).toEqual(publications);
     expect(f.c.hasOutstandingWork({})).toBe(false);
@@ -336,7 +337,7 @@ describe('V4 §2.5 ControlService.isolateChildReliabilityStop', () => {
     await f.isolate('se');
     expect(f.c.hasOutstandingWork({})).toBe(false);
     await f.c.handle('root', 'task.event', { callID: 'dispatch-se', state: 'error' });
-    const sync = (f.c as unknown as { syncCalls: Map<string, { state: string; facts: { reason: string } }> }).syncCalls.get('root/dispatch-se')!;
+    const sync = internalsOf(f.c).syncCalls.get('root/dispatch-se')!;
     expect(sync).toMatchObject({ state: 'done', facts: { reason: 'child_model_request_timeout' } });
     expect(f.execution('se').resultFacts).toMatchObject({ reason: 'child_model_request_timeout' });
     expect(f.c.audit.some(r => r.op === 'sync.failed')).toBe(false);
@@ -442,7 +443,7 @@ describe('V6.1 §1 background isolation wake', () => {
       await c.handle(sid, 'model.call', { agent: 'domain-solver', messageID: `u-${sid}` });
     };
     const execution = (sid: string) => h.execution(sid);
-    const live = () => (c as unknown as { executions: Map<string, { childID?: string; isolationNotice?: string }> }).executions;
+    const live = () => internalsOf(c).executions;
     const isolate = (sid: string, signal?: AbortSignal) => {
       const hit = c.checkModelReliabilityDetailed({}, Date.now() + 1500, { rootSessionId: 'root' });
       expect(hit).toMatchObject({ action: 'isolate_child', sessionID: sid, reason: 'model_request_timeout' });
@@ -458,10 +459,10 @@ describe('V6.1 §1 background isolation wake', () => {
   it('validates the two optional timing options as safe positive integers', () => {
     const base = { client: { session: {} } as never, budget: { maxModelCalls: 1, maxObservableTokens: 1 }, expiresAt: Date.now() + 1000, workdir: '/nonexistent', skillRoot: '/nonexistent' };
     for (const bad of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1, '5' as never]) {
-      expect(() => new ControlService({ ...base, isolationNoticeAckMs: bad })).toThrow('invalid isolationNoticeAckMs');
-      expect(() => new ControlService({ ...base, isolationWakeTimeoutMs: bad })).toThrow('invalid isolationWakeTimeoutMs');
+      expect(() => buildControlService({ ...base, isolationNoticeAckMs: bad })).toThrow('invalid isolationNoticeAckMs');
+      expect(() => buildControlService({ ...base, isolationWakeTimeoutMs: bad })).toThrow('invalid isolationWakeTimeoutMs');
     }
-    expect(() => new ControlService({ ...base, isolationNoticeAckMs: 1, isolationWakeTimeoutMs: 1 })).not.toThrow();
+    expect(() => buildControlService({ ...base, isolationNoticeAckMs: 1, isolationWakeTimeoutMs: 1 })).not.toThrow();
   });
 
   it('pending -> sent -> delivered -> consumed: bounded keep-alive in every stage, the unconsumed queued notice is released after the ack window', async () => {
@@ -675,7 +676,7 @@ describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root 
     const onStarted = async () => {
       const control = captured!;
       bindSession(control, 'child-bg', 'domain-solver', 'offline');
-      (control as unknown as { executions: Map<string, unknown> }).executions.set(ref, { mode: 'background', source: { status: 'unknown', userMessageID: null, observedAt: null, reason: 'pending' },
+      internalsOf(control).executions.set(ref, { mode: 'background', source: { status: 'unknown', userMessageID: null, observedAt: null, reason: 'pending' },
         resultFacts: null, ref, run: 'run', parent: 'root', callID: 'call-bg', role: 'domain-solver', challengeId: 'offline', childID: 'child-bg', state: 'running', delivered: false });
       // The root is idle while the background child runs; the child then fails its model request and is isolated.
       setTimeout(() => { hit = { action: 'isolate_child', reason: 'model_stream_stalled', sessionID: 'child-bg', admitNo: 7 }; }, 700);

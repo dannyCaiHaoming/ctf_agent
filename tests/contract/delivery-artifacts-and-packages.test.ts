@@ -10,7 +10,7 @@ import {join} from 'node:path';
 import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
 import {ArtifactStore} from '../../packages/artifacts/src/index.js';
-import {ControlService} from '../../apps/launcher/src/control-service.js';
+
 import {ArtifactPublisher,snapshotFile} from '../../apps/launcher/src/artifact-tools.js';
 import {CandidatePackages,isAsciiWhitespace,asciiTrimRange,trimAsciiWhitespace,candidateBoundaryFacts,candidateBoundaryWarnings} from '../../apps/launcher/src/candidate-package-tools.js';
 import {MAX_SAVED_BODY} from '../../apps/launcher/src/http-tools.js';
@@ -19,6 +19,8 @@ import {createCandidatePackageFixture,createSolverDeliveryFixture,type SolverDel
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
 import { createJudgedFixture } from './helpers/judged-completion-fixture.js';
+import { internalsOf } from './helpers/control-service-internals.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
 
@@ -53,7 +55,7 @@ async function handoffFixture() {
   const materialsDir = join(root, 'X/materials'); await mkdir(materialsDir, { recursive: true });
   const client = { session: { get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root', agent: sessionID === 'other' ? 'engineer' : sessionID}}),
     children: async () => ({data: []}), messages: async ({sessionID}: {sessionID:string}) => ({data: sessionID === 'root' ? [{info:{id:'intake-dispatch',sessionID:'root',role:'user'},parts:['intake','it'].map(callID=>({type:'tool',tool:'task',callID,state:{metadata:{sessionId:'intake'}}}))}] : []}), abort: async () => ({data: true}) } };
-  const service = new ControlService({runId: 'D-test', client: client as never, budget: {maxModelCalls: 100, maxObservableTokens: 100000},
+  const service = buildControlService({runId: 'D-test', client: client as never, budget: {maxModelCalls: 100, maxObservableTokens: 100000},
     expiresAt: Date.now()+60000, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
     challenges: [{id:'X', title:null, target:null, reachability:null, materials:[], materialsDir}, {id:'Y', title:null, target:null, reachability:null, materials:[], materialsDir:join(root,'Y/materials')}]});
   temp.register(() => service.stopAll('test end')); service.bindRoot('root'); let n=0;
@@ -84,7 +86,7 @@ describe('D artifact handoff: trusted snapshots, not candidate verification', ()
         : [{ info: { id: `input-${sessionID}`, sessionID, role: 'user' }, parts: [{ type: 'text', text: inputs.get(sessionID) }] },
           { info: { id: `reply-${sessionID}`, sessionID, role: 'assistant', parentID: `input-${sessionID}`, finish: 'stop', time: { completed: 1 } }, parts: [{ type: 'text', text: reports.get(sessionID) ?? 'done' }] }] })
     } };
-    const c = new ControlService({ runId: 'sync-handoff', client: client as never,
+    const c = buildControlService({ runId: 'sync-handoff', client: client as never,
       budget: { maxModelCalls: 100, maxObservableTokens: 100000 }, expiresAt: Date.now() + 60000,
       workdir: join(root, 'opencode'), skillRoot: root,
       challenges: ['X', 'Y'].map(id => ({ id, title: null, target: null, reachability: null, materials: [], materialsDir: join(root, id, 'materials') })) });
@@ -221,7 +223,7 @@ describe('D artifact handoff: trusted snapshots, not candidate verification', ()
     await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
     try {
       const origin=`http://127.0.0.1:${(server.address() as any).port}`;
-      (f.service as any).options.challenges[0].target={protocol:'http',url:origin};
+      internalsOf(f.service).options.challenges![0]!.target={protocol:'http',url:origin} as never;
       const h=await f.exec('domain-solver','http.request',{url:origin+'/PATH_SECRET?QUERY_SECRET#FRAGMENT_SECRET'});
       // Publish first only AFTER the other response: a shared "last response" would bind the wrong facts.
       const second=await f.exec('domain-solver','http.request',{url:origin+'/other',method:'POST',body:'BODY_SECRET',headers:{Authorization:'AUTH_SECRET'},http:{method:'DELETE',status:999}});
@@ -346,7 +348,7 @@ describe('D deterministic phase-controlled races and failures (not runtime)',()=
     const server=createServer((q,r)=>{if(q.url==='/failed')r.destroy();else r.end('x'.repeat(MAX_SAVED_BODY + 1));});
     await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
     try {
-      const url=`http://127.0.0.1:${(server.address() as any).port}`;(f.service as any).options.challenges[0].target={protocol:'http',url};
+      const url=`http://127.0.0.1:${(server.address() as any).port}`;internalsOf(f.service).options.challenges![0]!.target={protocol:'http',url} as never;
       const h=await f.exec('domain-solver','http.request',{url});expect(h.bodyTruncated).toBe(true);
       const p=await f.exec('domain-solver','artifact.publish',{source:'http',resource:h.resource,start:0,end:2});
       expect(p.snapshotFixed).toBe(true);expect(p.rangeComplete).toBe(true);expect(p.originalComplete).toBe(false);expect(p.size).toBe(2);
@@ -407,7 +409,7 @@ it('H3 preserves managed file producer execution across resume and labels untrac
 
 it('H3 concurrent publication audit attaches each own ref rather than last registry entry',async()=>{
  const f=await handoffFixture();await f.exec('domain-solver','workspace.write',{path:'work/a',content:'A'});await f.exec('engineer','workspace.write',{path:'work/b',content:'B'});
- const publisher=(f.service as any).publications as ArtifactPublisher;
+ const publisher=internalsOf(f.service).publications as ArtifactPublisher;
  const real=publisher.publish.bind(publisher);let arrived=0,release!:()=>void;const both=new Promise<void>(r=>release=r);const order:string[]=[];
  publisher.publish=async(...args:Parameters<ArtifactPublisher['publish']>)=>{
    const p=await real(...args);order.push('committed:'+p.ref);if(++arrived===2)release();await both;order.push('reply:'+p.ref);return p;

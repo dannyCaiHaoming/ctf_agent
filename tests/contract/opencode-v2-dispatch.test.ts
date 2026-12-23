@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { ControlDenied, ControlService, PRODUCT_DISABLED_ROLES, ROLES, normalizeNativeToolArgs, parseCompletionNotice } from '../../apps/launcher/src/control-service.js';
+import { ControlDenied, type ControlService, PRODUCT_DISABLED_ROLES, ROLES, normalizeNativeToolArgs, parseCompletionNotice } from '../../apps/launcher/src/control-service.js';
 import * as controlServiceEntry from '../../apps/launcher/src/control-service.js';
 import * as policy from '../../apps/launcher/src/control/policy.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
@@ -9,6 +9,7 @@ import {
   backgroundResult, createPluginHarness, mockControl
 } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 // OpenCode v2 dispatch (V17-P5a): V15 group 11 and the dispatch case of group 13. Synthetic data only.
 const tempDir = (prefix: string) => temp.tempDir(prefix);
@@ -35,7 +36,7 @@ function dispatchFixture() {
       promptAsync: async () => ({ data: undefined })
     }
   };
-  const c = new ControlService({
+  const c = buildControlService({
     client: client as never, runId: 'run', experienceStore: store,
     budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 10 },
     expiresAt: Date.now() + 600_000, workdir: join(dir, 'opencode'), skillRoot: join(dir, 'skills'),
@@ -239,7 +240,7 @@ describe('V15 Group 13: L2-uncovered v2.5.1 runtime regressions', () => {
           get: vi.fn(async () => ({ data: { id: 'child-1', parentID: 'root', agent: 'domain-solver', title: parentTitle } }))
         }
       };
-      const svc = new ControlService({
+      const svc = buildControlService({
         runId: 'run-l2-wake', client: client as never, experienceStore: store,
         budget: { maxModelCalls: 20, maxToolJobs: 4, maxObservableTokens: 200_000,
           modelRequestTimeoutMs: 10_000, modelStreamIdleTimeoutMs: 1_500, maxProviderRetries: 0, maxChildReliabilityStops: 2 },

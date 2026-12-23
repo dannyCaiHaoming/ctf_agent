@@ -1,8 +1,10 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { ControlService, type ControlOptions } from '../../../apps/launcher/src/control-service.js';
+import { type ControlService, type ControlOptions } from '../../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import type { TempCleanup } from './temp-cleanup.js';
+import { internalsOf } from './control-service-internals.js';
+import { buildControlService } from './control-service-harness.js';
 
 /**
  * Building blocks for contract fixtures that inject bindings directly (no dispatch call). Every call builds fresh objects
@@ -40,7 +42,7 @@ export function storeIn(temp: TempCleanup, root: string, redactions?: string[]):
 
 /** A ControlService on `stubClient`: run `A`, workdir `<root>/opencode`, skills `<root>/skills` unless overridden. */
 export const createStubService = (root: string, options: Omit<ControlOptions, 'client' | 'workdir' | 'skillRoot'> & { workdir?: string; skillRoot?: string }) =>
-  new ControlService({ client: stubClient() as never, runId: 'A', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), ...options });
+  buildControlService({ client: stubClient() as never, runId: 'A', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), ...options });
 
 /** Injects a dispatched binding under `root`; `challengeId` is omitted entirely when not given. */
 export function bindSession(service: ControlService, sessionID: string, role: string, challengeId?: string,
@@ -55,10 +57,10 @@ export function bindSession(service: ControlService, sessionID: string, role: st
 export function bindWorking(service: ControlService, sessionID: string, role: string, challengeId?: string, expiresAt?: number): void {
   bindSession(service, sessionID, role, challengeId, expiresAt);
   if (!challengeId) return;
-  (service as any).executions.set(`ex-${sessionID}`, {
-    ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', run: 'A', parent: 'root', challengeId,
-    delivered: true, source: { status: 'conflict' }
-  });
+  internalsOf(service).executions.set(`ex-${sessionID}`, {
+    ref: `ex-${sessionID}`, childID: sessionID, role: role as never, state: 'running', run: 'A', parent: 'root', challengeId,
+    delivered: true, source: { status: 'conflict' } as never
+  } as never);
 }
 
 /** `tool.execute` with numbered call / message ids; `next` advances the same counter for a caller's other ids. */

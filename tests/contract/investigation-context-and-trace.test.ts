@@ -10,6 +10,7 @@ import {loadReleaseProfile, effectiveContext} from '../../apps/cli/src/compositi
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
 import { bindSession, bindWorking, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Investigation context and trace (V17-P4): Recon investigation context (design §4), index summary and context run settings, the complete
 // Recon trace, step recording for every solving role (design §3) and event-first argument backfill (r17). Synthetic data only.
@@ -198,10 +199,10 @@ describe('Recon investigation context (design §4)', () => {
     store.note({run: 'A', challenge: 'X', session: 'recon', call: 'n2'}, {kind: 'decision', assessment: 'trying charlie cookie'}, () => true);
     next = await prepare(service, 'recon', {messageID: 'u1', placement: 'tool.execute.after', callID: 'c2', visibleVersion: next.version});
     expect(body(next.text).experience.lessons.map((l: any) => l.id)).toEqual(['L1', 'L2']);
-    const detail = (service as any).context.state.contextPrepared.get('recon');
-    const last = [...detail.values()].at(-1);
-    expect(last.experience_refs).toEqual(['lesson:L1@1', 'lesson:L2@1']);
-    expect(last.retrieval).toMatchObject({query: expect.any(String), signals: expect.any(Array)});
+    const detail = internalsOf(service).context.state.contextPrepared.get('recon');
+    const last = [...detail!.values()].at(-1);
+    expect(last!.experience_refs).toEqual(['lesson:L1@1', 'lesson:L2@1']);
+    expect(last!.retrieval).toMatchObject({query: expect.any(String), signals: expect.any(Array)});
     store.close();
   });
 
@@ -289,9 +290,9 @@ describe('Recon investigation context (design §4)', () => {
   it('budget carries whole-minute time facts and per-turn model calls of the running execution only', async () => {
     for (const mode of ['background', 'sync'] as const) {
       const {store, service} = investigationFixture();
-      const s = service as any, t = Date.now();
+      const s = internalsOf(service), t = Date.now();
       s.options.expiresAt = t + 21.5 * 60000;
-      for (const id of ['recon', 'recon-b']) Object.assign(s.executions.get(`ex-${id}`), {mode, dispatchedAt: t - 3.5 * 60000});
+      for (const id of ['recon', 'recon-b']) Object.assign(s.executions.get(`ex-${id}`)!, {mode, dispatchedAt: t - 3.5 * 60000});
       const budget = async (session: string) => body((await prepare(service, session, {messageID: 'u1', placement: 'chat.message'})).text).state.budget;
       expect(await budget('recon')).toMatchObject({remaining_min: 21, turn_elapsed_min: 3, turn_model_calls: 0, expires_at: s.options.expiresAt});
       await service.handle('recon', 'model.call', {agent: 'recon'});
@@ -301,16 +302,16 @@ describe('Recon investigation context (design §4)', () => {
       expect(await budget('recon')).toMatchObject({turn_model_calls: 2, admitted_model_calls: 3});
       expect(await budget('recon-b')).toMatchObject({turn_model_calls: 1});
       // Continuation of the same child is a new execution: the turn restarts and the old count is not carried.
-      s.executions.get('ex-recon').state = 'completed';
-      s.executions.set('ex-recon-2', {...s.executions.get('ex-recon'), ref: 'ex-recon-2', state: 'running', dispatchedAt: Date.now(), modelCalls: undefined});
+      s.executions.get('ex-recon')!.state = 'completed';
+      s.executions.set('ex-recon-2', {...s.executions.get('ex-recon'), ref: 'ex-recon-2', state: 'running', dispatchedAt: Date.now(), modelCalls: undefined} as never);
       expect(await budget('recon')).toMatchObject({turn_elapsed_min: 0, turn_model_calls: 0});
       await service.handle('recon', 'model.call', {agent: 'recon'});
       expect(await budget('recon')).toMatchObject({turn_model_calls: 1});
-      expect(s.executions.get('ex-recon').modelCalls).toBe(2);
+      expect(s.executions.get('ex-recon')!.modelCalls).toBe(2);
       // No running execution, or an ambiguous one: unknown, never 0.
-      s.executions.get('ex-recon-2').state = 'completed';
+      s.executions.get('ex-recon-2')!.state = 'completed';
       expect(await budget('recon')).toMatchObject({remaining_min: 21, turn_elapsed_min: null, turn_model_calls: null});
-      s.executions.set('ex-recon-3', {...s.executions.get('ex-recon-b'), ref: 'ex-recon-3'});
+      s.executions.set('ex-recon-3', {...s.executions.get('ex-recon-b'), ref: 'ex-recon-3'} as never);
       expect(await budget('recon-b')).toMatchObject({turn_elapsed_min: null, turn_model_calls: null});
       store.close();
     }
@@ -318,10 +319,10 @@ describe('Recon investigation context (design §4)', () => {
 
   it('time facts do not change the context version within the same minute', async () => {
     const {store, service} = investigationFixture();
-    const s = service as any;
+    const s = internalsOf(service);
     // Mid-minute values on both clocks, so the 20 ms below cannot cross a minute boundary.
     s.options.expiresAt = Date.now() + 10.5 * 60000;
-    s.executions.get('ex-recon').dispatchedAt = Date.now() - 30000;
+    s.executions.get('ex-recon')!.dispatchedAt = Date.now() - 30000;
     const first = await prepare(service, 'recon', {messageID: 'u1', placement: 'chat.message'});
     await new Promise(r => setTimeout(r, 20));
     expect(await prepare(service, 'recon', {messageID: 'u1', placement: 'tool.execute.after', callID: 'c1', visibleVersion: first.version})).toEqual({version: first.version, unchanged: true});
@@ -844,7 +845,7 @@ describe('event-first ordering keeps real arguments (r17)',()=>{
     expect(row.args_meta).toMatchObject({storage:'artifact',complete:true});expect(row.original_complete).toBe(true);
     expect(row.args_json).toMatchObject({ref:expect.any(String),sha256:expect.stringMatching(/^[0-9a-f]{64}$/)});
     const pages:Buffer[]=[];let cursor:string|undefined;
-    do {const page=await (service as any).publications.read('A','X',{ref:row.args_json.ref,...(cursor?{cursor}:{})});pages.push(Buffer.from(page.data,'base64'));cursor=page.nextCursor??undefined;} while(cursor);
+    do {const page=await internalsOf(service).publications.read('A','X',{ref:row.args_json.ref,...(cursor?{cursor}:{})});pages.push(Buffer.from(page.data,'base64'));cursor=page.nextCursor??undefined;} while(cursor);
     const bytes=Buffer.concat(pages);
     expect(createHash('sha256').update(bytes).digest('hex')).toBe(row.args_json.sha256);expect(row.args_meta.sha256).toBe(row.args_json.sha256);
     store.close();

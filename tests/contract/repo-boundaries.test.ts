@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 // 倉庫邊界 lint：不自建 provider 求解循環、OpenCode 只用公開接口、產品資產不含單題答案、測試資料只用合成值。
 // 所有檢查在目錄或檔案不存在時直接略過。
@@ -460,5 +461,75 @@ describe('repo-boundaries: 純函式自檢', () => {
     expect(findBadFlags('flag{synthetic-1} flag{} flag{{x}} flag{$' + '{y}')).toEqual([]);
     expect(findBadFlags(['flag', '{a1b2c3}'].join(''))).toEqual([['flag', '{a1b2c3'].join('')]);
     expect(findBadFlags('CTF{' + 'real_looking}')).toHaveLength(1);
+  });
+});
+
+// V23：測試只能經 helpers/control-service-internals.ts 取得 ControlService 私有成員，狀態搬移時才只需改那一檔。
+// 判斷靠型別檢查器，只抓「由 ControlService 型別出發」的逃逸寫法，以免同名的一般屬性誤報；
+// 已經宣告成 any 的值（例如回傳 any 的 fixture）追蹤不到，這是刻意接受的漏報。
+function findPrivateAccessBypasses(): { problems: string[]; privateNames: number; scanned: number } {
+  const servicePath = join(REPO, 'apps/launcher/src/control-service.ts');
+  const helperPath = join(REPO, 'tests/contract/helpers/control-service-internals.ts');
+  const config = ts.getParsedCommandLineOfConfigFile(join(REPO, 'tsconfig.json'), { noEmit: true },
+    { ...ts.sys, onUnRecoverableConfigFileDiagnostic: d => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, ' ')); } })!;
+  const files = config.fileNames.filter(f => f.startsWith(join(REPO, 'tests/contract/')) && f !== helperPath);
+  const program = ts.createProgram(files, config.options);
+  const checker = program.getTypeChecker();
+  const serviceClass = program.getSourceFile(servicePath)!.statements
+    .find((s): s is ts.ClassDeclaration => ts.isClassDeclaration(s) && s.name?.text === 'ControlService')!;
+  const privateNames = new Set([...checker.getTypeAtLocation(serviceClass.name!).getProperties()]
+    .filter(p => p.declarations?.some(d => ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Private)).map(p => p.name));
+  const isService = (e: ts.Expression) => checker.getTypeAtLocation(e).symbol?.declarations?.includes(serviceClass) === true;
+  const literal = (e: ts.Expression | undefined) => e && ts.isStringLiteralLike(e) ? e.text : undefined;
+  const unwrap = (e: ts.Expression): ts.Expression =>
+    ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) ? unwrap(e.expression) : e;
+  /** 轉型後立刻取公開成員不算逃逸。 */
+  const readsPublicMember = (cast: ts.Node): boolean => {
+    let node = cast;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    const parent = node.parent;
+    if (ts.isCallExpression(parent) && parent.expression.getText() === 'vi.spyOn' && parent.arguments[0] === node) {
+      const name = literal(parent.arguments[1]);
+      return name !== undefined && !privateNames.has(name);
+    }
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === node) return !privateNames.has(parent.name.text);
+    const key = ts.isElementAccessExpression(parent) && parent.expression === node ? literal(parent.argumentExpression) : undefined;
+    return key !== undefined && !privateNames.has(key);
+  };
+  const problems: string[] = [];
+  for (const file of files) {
+    const source = program.getSourceFile(file)!;
+    const report = (node: ts.Node) => problems.push(
+      `${file.slice(REPO.length + 1)}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}: ${node.getText().slice(0, 80)}`);
+    const visit = (node: ts.Node): void => {
+      if (ts.isAsExpression(node) && isService(unwrap(node)) && !(ts.isAsExpression(node.parent))) {
+        const type = checker.getTypeAtLocation(node);
+        const erased = (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 && !readsPublicMember(node);
+        const reshaped = !isService(node) && type.getProperties().some(p => privateNames.has(p.name));
+        if (erased || reshaped) report(node);
+      }
+      if (ts.isElementAccessExpression(node) && isService(node.expression) && privateNames.has(literal(node.argumentExpression) ?? '')) report(node);
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText();
+        const [target, key] = node.arguments;
+        if (target && isService(target)) {
+          if (callee === 'Object.getPrototypeOf') report(node);
+          if ((callee === 'Reflect.get' || callee === 'Reflect.set') && privateNames.has(literal(key) ?? '')) report(node);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  return { problems, privateNames: privateNames.size, scanned: files.length };
+}
+
+describe('repo-boundaries: ControlService 私有成員存取', () => {
+  // 建立型別檢查器需數秒，負載下會超過預設 timeout。
+  it('tests/contract 只有 internals helper 能取得私有成員', { timeout: 60_000 }, () => {
+    const { problems, privateNames, scanned } = findPrivateAccessBypasses();
+    expect(privateNames).toBeGreaterThan(0);
+    expect(scanned).toBeGreaterThan(0);
+    expect(problems).toEqual([]);
   });
 });

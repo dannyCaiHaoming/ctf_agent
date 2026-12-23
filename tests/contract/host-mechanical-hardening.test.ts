@@ -5,7 +5,7 @@ import { hardeningBudgetError } from '../../apps/cli/src/composition/releaseProf
 import { classifyChildResult, type ChildMessage, type ChildSource } from '../../apps/launcher/src/child-result.js';
 import { normalizeV2Messages } from '../../packages/opencode-bridge/src/v2-client.js';
 import { childTruncationFacts } from '../../apps/launcher/src/control/execution-facts.js';
-import { ControlService, familyFingerprint, type AuditRecord, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { type ControlService, familyFingerprint, type AuditRecord, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { MODEL_OUTPUT_LIMIT_LOW, outputLimitWarnings, rootContinuationTrigger } from '../../apps/launcher/src/launch.js';
 import { modelUsageFinish, truncationStats } from '../../apps/launcher/src/model-reliability.js';
@@ -13,9 +13,10 @@ import { isPostCriticPending, ProgressLedger } from '../../apps/launcher/src/pro
 import { classifyRootResult, trailingContinuableTurns } from '../../apps/launcher/src/root-result.js';
 import { provenanceTier } from '../../apps/launcher/src/workbook.js';
 import { validateWorkspaceArgsShape } from '../../apps/launcher/src/workspace-tools.js';
-import { createControlHarness } from './helpers/control-service-harness.js';
+import { createControlHarness, buildControlService } from './helpers/control-service-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { bindSession, bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
+import { internalsOf, replaceInternal } from './helpers/control-service-internals.js';
 
 // V18 WP-P1 host mechanical layer and the WP-P5 model/role-output parts: job reserve and per-execution job limit, child/root empty-length
 // handling, call-family stagnation fingerprint, channel snapshot, stop readiness/gate, workspace path shape precheck, model.usage facts and
@@ -53,58 +54,58 @@ const QUESTION = { slot: 'questions', text: 'synthetic question' };
 describe('V18 job reserve and solverTurnMaxJobs', () => {
   it('non-verifier job.run stops at maxToolJobs - reserve; the Verifier keeps the reserve; precheck never consumes', async () => {
     const { service, before } = hostFixture({ budget: { maxToolJobs: 3, verificationJobReserve: 1 } });
-    const s = service as any;
+    const s = internalsOf(service);
     for (let i = 0; i < 3; i++) expect(await before('solver-x', 'job.run', { argv: ['true'] })).toMatchObject({ allowed: true, remainingJobs: 3 });
-    s.admittedJobs = 1;
+    replaceInternal(service, 'admittedJobs', 1);
     expect(await before('recon-x', 'job.run', { argv: ['true'] })).toMatchObject({ allowed: true, remainingJobs: 2 });
-    s.admittedJobs = 2; // the last exploration slot is gone: only the reserve remains
+    replaceInternal(service, 'admittedJobs', 2); // the last exploration slot is gone: only the reserve remains
     await expect(before('solver-x', 'job.run', { argv: ['true'] })).rejects.toThrow('job exploration limit');
     await expect(before('recon-x', 'job.run', { argv: ['true'] })).rejects.toThrow('job exploration limit');
     expect(await before('verifier-x', 'job.run', { argv: ['true'] })).toMatchObject({ allowed: true, remainingJobs: 1 });
-    s.admittedJobs = 3; // a Verifier admission consumed the reserve; nothing is refunded
+    replaceInternal(service, 'admittedJobs', 3); // a Verifier admission consumed the reserve; nothing is refunded
     await expect(before('verifier-x', 'job.run', { argv: ['true'] })).rejects.toThrow('job limit; remainingJobs=0');
     expect(s.admittedJobs).toBe(3);
   });
 
   it('a Verifier that runs first consumes from the shared count; exploration is judged on the same level (no double reservation)', async () => {
     const { service, before } = hostFixture({ budget: { maxToolJobs: 3, verificationJobReserve: 1 } });
-    (service as any).admittedJobs = 1; // one Verifier admission already counted
+    replaceInternal(service, 'admittedJobs', 1); // one Verifier admission already counted
     expect(await before('solver-x', 'job.run', { argv: ['true'] })).toMatchObject({ allowed: true });
-    (service as any).admittedJobs = 2;
+    replaceInternal(service, 'admittedJobs', 2);
     await expect(before('solver-x', 'job.run', { argv: ['true'] })).rejects.toThrow('job exploration limit');
   });
 
   it('absent reserve keeps the plain maxToolJobs rule', async () => {
     const { service, before } = hostFixture({ budget: { maxToolJobs: 2 } });
-    (service as any).admittedJobs = 1;
+    replaceInternal(service, 'admittedJobs', 1);
     expect(await before('solver-x', 'job.run', { argv: ['true'] })).toMatchObject({ allowed: true, remainingJobs: 1 });
   });
 
   it('solverTurnMaxJobs counts per execution ref, not per session; other tools stay available; a missing execution is refused', async () => {
     const { service, before } = hostFixture({ budget: { maxToolJobs: 4, solverTurnMaxJobs: 2 } });
-    const jobs = (service as any).executionJobs as Map<string, number>;
+    const jobs = internalsOf(service).executionJobs as Map<string, number>;
     jobs.set('ex-solver-x', 2);
     await expect(before('solver-x', 'job.run', { argv: ['true'] })).rejects.toThrow('job exploration limit');
     expect(await before('solver-x', 'workspace.list', { path: 'work' })).toMatchObject({ allowed: true });
     // A new execution of the same session starts again from zero.
-    const old = (service as any).executions.get('ex-solver-x'); old.state = 'completed';
-    (service as any).executions.set('ex-solver-x-2', { ...old, ref: 'ex-solver-x-2', state: 'running' });
+    const old = internalsOf(service).executions.get('ex-solver-x'); old!.state = 'completed';
+    internalsOf(service).executions.set('ex-solver-x-2', { ...old, ref: 'ex-solver-x-2', state: 'running' } as never);
     expect(await before('solver-x', 'job.run', { argv: ['true'] })).toMatchObject({ allowed: true });
     // The other challenge's solver has its own count; recon is not limited by the solver cap.
     jobs.set('ex-solver-y', 1);
     expect(await before('solver-y', 'job.run', { argv: ['true'] })).toMatchObject({ allowed: true });
     expect(await before('recon-x', 'job.run', { argv: ['true'] })).toMatchObject({ allowed: true });
-    (service as any).executions.get('ex-solver-x-2').state = 'completed';
+    internalsOf(service).executions.get('ex-solver-x-2')!.state = 'completed';
     await expect(before('solver-x', 'job.run', { argv: ['true'] })).rejects.toThrow('job execution');
   });
 
   it('execute admits and counts before any start; a failed start is not refunded', async () => {
     const { service, call } = hostFixture({ budget: { maxToolJobs: 4, verificationJobReserve: 1, solverTurnMaxJobs: 1 } });
     await call('solver-x', 'job.run', { argv: ['true'] }).catch(() => undefined);
-    expect((service as any).admittedJobs).toBe(1);
-    expect((service as any).executionJobs.get('ex-solver-x')).toBe(1);
+    expect(internalsOf(service).admittedJobs).toBe(1);
+    expect(internalsOf(service).executionJobs.get('ex-solver-x')).toBe(1);
     await expect(call('solver-x', 'job.run', { argv: ['true'] })).rejects.toThrow('job exploration limit');
-    expect((service as any).admittedJobs).toBe(1);
+    expect(internalsOf(service).admittedJobs).toBe(1);
   });
 });
 
@@ -598,7 +599,7 @@ describe('V18 call-family fingerprint', () => {
     for (const mode of ['outcome_only', 'family_and_outcome'] as const) {
       const { service } = hostFixture({ budget: { stagnationMode: mode, solverStagnationThreshold: 3 } });
       const resource: any = { tool: 'http.request', execution: 'ex-solver-x' };
-      (service as any).registerOutcomeOrder(resource, { url: 'http://h.test/a/1' });
+      internalsOf(service).registerOutcomeOrder(resource, { url: 'http://h.test/a/1' });
       expect(resource.outcomeOrder).toBe(1);
       if (mode === 'family_and_outcome') expect(resource.familyFingerprint).toBe(familyFingerprint('http.request', { url: 'http://h.test/a/1' }));
       else expect(resource.familyFingerprint).toBeUndefined();
@@ -617,7 +618,7 @@ describe('V18 channel snapshot', () => {
       workspace: { roots: ['materials', 'work', 'published'] }, anyActiveObservationChannel: true });
     expect(challenge!.callback.status).not.toBe('available');
     expect(challenge!.callback).not.toHaveProperty('challengeActiveRemaining');
-    (service as any).admittedJobs = 3;
+    replaceInternal(service, 'admittedJobs', 3);
     expect(service.channelCapabilities(undefined, 'X').challenge).toMatchObject({ jobs: { remaining: 1, explorationRemaining: 0 }, anyActiveObservationChannel: false });
     expect(service.audit.length).toBe(auditBefore);
   });
@@ -670,7 +671,7 @@ describe('V18 stop readiness', () => {
       ids: { open_hypotheses: [h.id], post_critic_closed_questions: [a.id], post_critic_entries: [f.id] } });
     await critic({ reviewed_ids: [a.id, f.id] });
     expect(service.stopReadiness('X').blockers).toMatchObject({ post_critic_closed_questions: 0, post_critic_entries: 0, open_hypotheses: 1 });
-    vi.spyOn((service as any).reachability, 'snapshot').mockReturnValue({ X: { active: true } });
+    vi.spyOn(internalsOf(service).reachability, 'snapshot').mockReturnValue({ X: { active: true } as never });
     expect(service.stopReadiness('X')).toMatchObject({ status: 'exempt', exempt: 'target_unreachable' });
   });
 
@@ -840,7 +841,7 @@ describe('V19 A1 ControlService token measures', () => {
     const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: 'root' } }),
       messages: async ({ sessionID }: { sessionID: string }) => ({ data: sdk.get(sessionID) ?? [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
     const budget: RunBudget = { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4 };
-    const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
+    const service = buildControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
       expiresAt: Date.now() + 60 * 60000, budget });
     temp.register(() => service.stopAll('test'));
     service.bindRoot('root');
@@ -995,9 +996,9 @@ describe('V19 Batch 4a ControlService context pressure end-to-end', () => {
     // The accepted observeModelMessages side effect settled the still-active admission.
     expect(f.audit('model.settled')).toHaveLength(1);
     // decisionFacts is a pure read: repeated reads never add audit records.
-    const facts = (f.service as any).decisionFacts(execution);
+    const facts = internalsOf(f.service).decisionFacts(execution);
     expect(facts.contextPressure).toEqual(reply.completionDisplays[0].decisionFacts.contextPressure);
-    expect((f.service as any).decisionFacts(execution).contextPressure).toEqual(facts.contextPressure);
+    expect(internalsOf(f.service).decisionFacts(execution).contextPressure).toEqual(facts.contextPressure);
     expect(f.audit('context.pressure')).toHaveLength(1);
     // Same-messageID replay returns the cached reply and writes no second context.pressure audit.
     const replay = await f.service.handle('root', 'chat.message', notice(child, ref, 'notice-1')) as any;
@@ -1006,7 +1007,7 @@ describe('V19 Batch 4a ControlService context pressure end-to-end', () => {
     await expect(f.service.handle('root', 'chat.message', notice(child, ref, 'notice-2'))).rejects.toThrow('duplicate completion');
     expect(f.audit('context.pressure')).toHaveLength(1);
     // The internal receiveCompletion same-messageID replayed branch also never re-evaluates.
-    const replayed = await (f.service as any).receiveCompletion('root', notice(child, ref, 'notice-1'));
+    const replayed = await internalsOf(f.service).receiveCompletion('root', notice(child, ref, 'notice-1'));
     expect(replayed.replayed.has(ref)).toBe(true);
     expect(f.audit('context.pressure')).toHaveLength(1);
   });
@@ -1027,7 +1028,7 @@ describe('V19 Batch 4a ControlService context pressure end-to-end', () => {
     expect(await f.service.handle('root', 'tool.after', { tool: 'task', callID: 'dispatch-1', metadata: { parentSessionId: 'root', sessionId: child }, output })).toEqual({ ok: true });
     expect(f.audit('context.pressure')).toHaveLength(1);
     const execution = f.execution(child);
-    for (let i = 0; i < 3; i++) expect((f.service as any).decisionFacts(execution).contextPressure.ratio).toBe(0.75);
+    for (let i = 0; i < 3; i++) expect(internalsOf(f.service).decisionFacts(execution).contextPressure!.ratio).toBe(0.75);
     expect(f.audit('context.pressure')).toHaveLength(1);
 
     // Promotion (background metadata) keeps the sync execution running, returns no pressure fact and writes no audit.
@@ -1040,8 +1041,8 @@ describe('V19 Batch 4a ControlService context pressure end-to-end', () => {
       metadata: { parentSessionId: 'root', sessionId: promotedChild, background: true }, output: 'running' }) as any;
     expect(promoted.syncDisplay.decisionFacts).not.toHaveProperty('contextPressure');
     expect(p.execution(promotedChild)).toMatchObject({ ref: promotedRef, state: 'running' });
-    expect((p.service as any).executionContextPressure.has(promotedRef)).toBe(false);
-    expect((p.service as any).decisionFacts(p.execution(promotedChild))).not.toHaveProperty('contextPressure');
+    expect(internalsOf(p.service).executionContextPressure.has(promotedRef)).toBe(false);
+    expect(internalsOf(p.service).decisionFacts(p.execution(promotedChild))).not.toHaveProperty('contextPressure');
     expect(p.audit('context.pressure')).toHaveLength(0);
   });
 
@@ -1069,7 +1070,7 @@ describe('V19 Batch 4a ControlService context pressure end-to-end', () => {
     await f.modelCall(child, { messageID: 'u1', requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 1024 });
     f.sdk.set(child, [sdkUser('u1', child), sdkAssistant(child, 'a1', 'u1', highPromptTokens, 'length')]);
     const reply = await f.service.handle('root', 'chat.message', notice(child, ref, 'notice-off')) as any;
-    expect((f.service as any).contextPressureConfigured()).toBe(false);
+    expect(internalsOf(f.service).contextPressureConfigured()).toBe(false);
     expect(reply.completionDisplays[0].decisionFacts).not.toHaveProperty('contextPressure');
     expect(f.audit('context.pressure')).toHaveLength(0);
     // Without the 4a opt-in observeModelMessages is not called at hand-back: the active admission stays unsettled.
@@ -1086,7 +1087,7 @@ describe('V19 Batch 4a ControlService context pressure end-to-end', () => {
     expect(f.service.executionSnapshot()).toHaveLength(0);
     await f.service.handle('root', 'chat.message', { agent: 'coordinator', messageID: 'root-next' });
     expect(f.audit('context.pressure')).toHaveLength(0);
-    expect((f.service as any).executionContextPressure.size).toBe(0);
+    expect(internalsOf(f.service).executionContextPressure.size).toBe(0);
   });
 
   it('T4a-09 resuming the same child session is not refused and execution #2 does not inherit execution #1 pressure', async () => {
@@ -1109,6 +1110,6 @@ describe('V19 Batch 4a ControlService context pressure end-to-end', () => {
     expect(second.completionDisplays[0].decisionFacts).not.toHaveProperty('contextPressure');
     expect(f.audit('context.pressure')).toHaveLength(1);
     expect(f.audit('context.pressure')[0]!.detail).toMatchObject({ execution: ref1 });
-    expect((f.service as any).executionContextPressure.get(ref2)).toBeNull();
+    expect(internalsOf(f.service).executionContextPressure.get(ref2)).toBeNull();
   });
 });

@@ -9,7 +9,7 @@ import {mkdir,readFile,readdir,writeFile,symlink,rename,rm} from 'node:fs/promis
 import {join} from 'node:path';
 import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
-import {ControlService,fitVerificationTarget,candidatePreview,VERIFIER_TARGET_MAX_BYTES,type VerificationTarget} from '../../apps/launcher/src/control-service.js';
+import { type ControlService, fitVerificationTarget, candidatePreview, VERIFIER_TARGET_MAX_BYTES, type VerificationTarget } from '../../apps/launcher/src/control-service.js';
 import {startControlRpc} from '../../apps/launcher/src/control-rpc.js';
 import {candidateMatches,reportSchema} from '../../apps/launcher/src/verification-results.js';
 import {CompletionRequests,strictUtf8,type CompletionJudge,type SubmissionLimits} from '../../apps/launcher/src/completion-tools.js';
@@ -18,6 +18,8 @@ import {createCandidatePackageFixture,createSolverDeliveryFixture,writeGateEvide
 import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { bindSession } from './helpers/bound-service.js';
+import { internalsOf, replaceInternal } from './helpers/control-service-internals.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
 
@@ -83,7 +85,7 @@ describe('D third interface',()=>{
   await f.exec('root','challenge.assign',{role:'verifier',challenge:'X',version:p.version});
   await f.s.handle('root','tool.before',{tool:'task',callID:'native-v',args:{subagent_type:'verifier',background:true}});
   await f.s.handle('root','tool.after',{tool:'task',callID:'native-v',metadata:{sessionId:'verifier'},output:'running'});
-  const client=(f.s as any).options.client;const original=client.session.get;client.session.get=async({sessionID}:any)=>({data:{id:sessionID,parentID:'root',agent:'verifier'}});
+  const client=internalsOf(f.s).options.client;const original=client.session.get;client.session.get=(async({sessionID}:any)=>({data:{id:sessionID,parentID:'root',agent:'verifier'}})) as never;
   await expect(f.s.handle('late','model.call',{agent:'verifier'})).rejects.toThrow('denied');
   client.session.get=original;
   await f.s.handle('verifier','model.call',{agent:'verifier'});
@@ -129,7 +131,7 @@ describe('D third interface',()=>{
  });
  it('V4 budget denial revokes prepared input and refuses new operations',async()=>{
   const f=await createCandidatePackageFixture(temp);const p=await f.exec('engineer','package.publish',f.args);await f.bind('verifier','verifier','X',p.version);const r=await f.exec('verifier','package.prepare');
-  (f.s as any).options.budget.maxModelCalls=0;await expect(f.s.handle('verifier','model.call',{agent:'verifier'})).rejects.toThrow('budget');
+  internalsOf(f.s).options.budget.maxModelCalls=0;await expect(f.s.handle('verifier','model.call',{agent:'verifier'})).rejects.toThrow('budget');
   await expect(f.exec('verifier','job.run',{preparation:r.preparation,argv:[process.execPath,'solve.cjs']})).rejects.toThrow('denied');
  });
 
@@ -146,7 +148,7 @@ describe('D third interface',()=>{
  it('V1/V3 prevents a pending old-execution job from spawning after explicit rebind',async()=>{
   const f=await createCandidatePackageFixture(temp);const p=await f.exec('engineer','package.publish',f.args);await f.bind('verifier','verifier','X',p.version);const r=await f.exec('verifier','package.prepare');
   let entered!:()=>void,release!:()=>void;const ready=new Promise<void>(r=>entered=r),hold=new Promise<void>(r=>release=r);
-  const packages=(f.s as any).packages,original=packages.checkPrepared.bind(packages);packages.checkPrepared=async(...args:any[])=>{await original(...args);entered();await hold;};
+  const packages=internalsOf(f.s).packages,original=packages.checkPrepared.bind(packages);packages.checkPrepared=async(...args:any[])=>{await original(...args as Parameters<typeof original>);entered();await hold;};
   const pending=f.exec('verifier','job.run',{preparation:r.preparation,argv:[process.execPath,'solve.cjs']});const caught=pending.catch(e=>String(e));await ready;
   const e=f.s.executionSnapshot().find(e=>e.role==='verifier')!;await f.s.handle('root','chat.message',{agent:'coordinator',messageID:'done',parts:[{type:'text',synthetic:true,text:`<task id="verifier" state="completed">\n<summary>Background task completed: [ctf:${e.ref}]</summary>`}]});
   const q=await f.exec('engineer','package.publish',f.args);await f.exec('root','challenge.assign',{role:'verifier',challenge:'X',version:q.version});await f.s.handle('root','tool.before',{tool:'task',callID:'new-during-hash',args:{subagent_type:'verifier',task_id:'verifier',background:true}});
@@ -194,11 +196,11 @@ describe('D fourth interface',()=>{
  it('Q4 exact duplicates retain ref; conflicts refuse without overwrite; stop/budget refuse new registration',async()=>{
   const f=await ready();const a=report(f.j.job);const r=await f.exec('verifier','verification.report',a);expect((await f.exec('verifier','verification.report',a)).result).toBe(r.result);await expect(f.exec('verifier','verification.report',{...a,rationale:'conflict'})).rejects.toThrow();expect((await f.readResult(r)).original.rationale).toBe(a.rationale);
   const g=await ready();await g.exec('root','task.stop',{task_id:'verifier'});await expect(g.exec('verifier','verification.report',report(g.j.job))).rejects.toThrow();
-  const h=await ready();(h.s as any).options.budget.maxModelCalls=0;await expect(h.s.handle('verifier','model.call',{agent:'verifier'})).rejects.toThrow();await expect(h.exec('verifier','verification.report',report(h.j.job))).rejects.toThrow();
+  const h=await ready();internalsOf(h.s).options.budget.maxModelCalls=0;await expect(h.s.handle('verifier','model.call',{agent:'verifier'})).rejects.toThrow();await expect(h.exec('verifier','verification.report',report(h.j.job))).rejects.toThrow();
  });
  it('Q1/Q3 old-execution job and pending report cannot cross explicit version rebind',async()=>{
-  const f=await ready();let reached!:()=>void,release!:()=>void;const barrier=new Promise<void>(r=>reached=r),hold=new Promise<void>(r=>release=r);const packages=(f.s as any).packages,read=packages.read.bind(packages);let once=true;
-  packages.read=async(...args:any[])=>{const r=await read(...args);if(once){once=false;reached();await hold;}return r;};
+  const f=await ready();let reached!:()=>void,release!:()=>void;const barrier=new Promise<void>(r=>reached=r),hold=new Promise<void>(r=>release=r);const packages=internalsOf(f.s).packages,read=packages.read.bind(packages);let once=true;
+  packages.read=async(...args:any[])=>{const r=await read(...args as Parameters<typeof read>);if(once){once=false;reached();await hold;}return r;};
   const pending=f.exec('verifier','verification.report',report(f.j.job));const caught=pending.catch(e=>String(e));await barrier;
   const e=f.s.executionSnapshot().find(e=>e.role==='verifier')!;await f.s.handle('root','chat.message',{agent:'coordinator',messageID:'done',parts:[{type:'text',synthetic:true,text:`<task id="verifier" state="completed">\n<summary>Background task completed: [ctf:${e.ref}]</summary>`}]});
   const q=await f.exec('engineer','package.publish',f.args);await f.exec('root','challenge.assign',{role:'verifier',challenge:'X',version:q.version});await f.s.handle('root','tool.before',{tool:'task',callID:'rebind-report',args:{subagent_type:'verifier',task_id:'verifier',background:true}});release();expect(await caught).toContain('verification execution');expect(f.s.verificationResultSnapshot()).toHaveLength(0);await expect(f.exec('verifier','verification.report',report(f.j.job))).rejects.toThrow('verification job');await resultEvidence('report-rebind-race',{'audit.json':f.s.audit,'executions.json':f.s.executionSnapshot(),'records.json':f.s.verificationResultSnapshot()});
@@ -326,7 +328,7 @@ describe('D5 admission, outcome and failure boundaries',()=>{
 });
 
 it('proof change after intent becomes explicitly unable while fixed candidate can be sent',async()=>{
- const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const c=(f.s as any).completions,save=c.save.bind(c);let once=true;
+ const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const c=internalsOf(f.s).completions as unknown as {save(row:any):Promise<void>},save=c.save.bind(c);let once=true;
  c.save=async(row:any)=>{await save(row);if(once&&row.state==='intent'){once=false;await writeFile(join(f.root,'X/work/verifier',f.prep.directory,'data/input.bin'),'changed during intent save');}};
  const v=await f.exec('root','completion.request',aRequest(f,r));expect(v.state).toBe('confirmed');expect(v.solved).toBe(true);expect(seen).toHaveLength(1);const page=await f.exec('root','verification.read',aRequest(f,r));expect(page.effectiveJudgment).toBe('inconclusive');expect(page.completionAdmission.layer).toBe('unable');
 });
@@ -359,7 +361,7 @@ describe('D three-level controlled attempts',()=>{
   expect(seen).toHaveLength(kind==='script'?1:0);
  });
  it.each(['candidate-source','manifest'])('rechecks %s after awaited intent save and never sends changed candidate',async(kind)=>{
-  const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const c=(f.s as any).completions,save=c.save.bind(c);let once=true;
+  const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const c=internalsOf(f.s).completions as unknown as {save(row:any):Promise<void>},save=c.save.bind(c);let once=true;
   c.save=async(row:any)=>{await save(row);if(once&&row.state==='intent'){once=false;await writeFile(join(f.root,'X/published',(kind==='manifest'?f.p.version:f.source.ref)+'.bin'),'changed during await');}};
   const v=await f.exec('root','completion.request',aRequest(f,r));expect(v.state).toBe('not_sent');expect(v.sent).toBe(false);expect(seen).toHaveLength(0);
  });
@@ -398,19 +400,19 @@ describe('D three-level controlled attempts',()=>{
   const progress=await f.exec('root','progress.read');expect(progress.completion.challenges.find((c:any)=>c.challenge==='X').allowed).toBe(false);
  });
  it('checks exhausted model budget even without another model.call',async()=>{
-  const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));(f.s as any).options.budget.maxModelCalls=0;await expect(f.exec('root','completion.request',aRequest(f,r))).rejects.toThrow();expect(seen).toHaveLength(0);
+  const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));internalsOf(f.s).options.budget.maxModelCalls=0;await expect(f.exec('root','completion.request',aRequest(f,r))).rejects.toThrow();expect(seen).toHaveLength(0);
  });
 });
 
 describe('D final admission and restoration edges',()=>{
  it('rechecks candidate source after the final awaited evidence diagnostic',async()=>{
-  const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const service=f.s as any,check=service.checkVerification.bind(service);let checks=0;
-  service.checkVerification=async(...args:any[])=>{const result=await check(...args);if(++checks===4)await writeFile(join(f.root,'X/published',f.source.ref+'.bin'),'changed after last evidence check');return result;};
+  const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const service=f.s,check=internalsOf(service).checkVerification.bind(service);let checks=0;
+  replaceInternal(service,'checkVerification',async(...args:any[])=>{const result=await check(...args as Parameters<typeof check>);if(++checks===4)await writeFile(join(f.root,'X/published',f.source.ref+'.bin'),'changed after last evidence check');return result;});
   const c=await f.exec('root','completion.request',aRequest(f,r));expect(c.state).toBe('not_sent');expect(seen).toHaveLength(0);
  });
  it.each(['budget','tokens','deadline','rules','stop'])('rechecks %s after persisted intent and releases a provably unsent reservation',async(kind)=>{
-  const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const service=f.s as any,c=service.completions,save=c.save.bind(c);let once=true;
-  c.save=async(row:any)=>{await save(row);if(once&&row.state==='intent'){once=false;if(kind==='budget')service.options.budget.maxModelCalls=0;if(kind==='tokens')service.options.budget.maxObservableTokens=0;if(kind==='deadline')service.options.expiresAt=0;if(kind==='rules')service.options.completionJudges.X.limits={attempts:{kind:'unknown'}};if(kind==='stop')await f.s.stopAll('stop during intent');}};
+  const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const service=internalsOf(f.s),c=service.completions as unknown as {save(row:any):Promise<void>},save=c.save.bind(c);let once=true;
+  c.save=async(row:any)=>{await save(row);if(once&&row.state==='intent'){once=false;if(kind==='budget')service.options.budget.maxModelCalls=0;if(kind==='tokens')service.options.budget.maxObservableTokens=0;if(kind==='deadline')service.options.expiresAt=0;if(kind==='rules')service.options.completionJudges!.X!.limits={attempts:{kind:'unknown'}};if(kind==='stop')await f.s.stopAll('stop during intent');}};
   const v=await f.exec('root','completion.request',aRequest(f,r));expect(v.state).toBe('not_sent');expect(v.attemptReserved).toBe(false);expect(seen).toHaveLength(0);
  });
  it('accepted partial bytes deduplicate after reconstruction across version/result',async()=>{
@@ -436,7 +438,7 @@ describe('D final admission and restoration edges',()=>{
 });
 
 it('an invalidated execution cannot retain usable verified status or submit',async()=>{
- const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const execution=f.s.verificationResultSnapshot()[0]!.execution;(f.s as any).executions.get(execution).version='forged';
+ const seen:Buffer[]=[];const f=await ready(undefined,false,judgeFor(seen));const r=await f.exec('verifier','verification.report',report(f.j.job));const execution=f.s.verificationResultSnapshot()[0]!.execution;internalsOf(f.s).executions.get(execution)!.version='forged';
  const page=await f.exec('root','verification.read',aRequest(f,r));expect(page.currentAvailability.usable).toBe(false);expect(page.effectiveJudgment).toBe('inconclusive');expect(page.completionAdmission.allowed).toBe(false);await expect(f.exec('root','completion.request',aRequest(f,r))).rejects.toThrow('execution mismatch');expect(seen).toHaveLength(0);
 });
 
@@ -481,8 +483,8 @@ describe('D independent review fixes',()=>{
  it.each(['invalid_state','closed','non_answer'])('re-admits the same report after %s when trusted conditions recover',async(kind)=>{
   let calls=0;const seen:Buffer[]=[];const f=await ready(undefined,false,{...judgeFor(seen),limits:{attempts:{kind:'limited',max:2}},submit:async(i:any)=>{seen.push(Buffer.from(i.bytes));return {intent:i.intent,challenge:i.challenge,status:calls++?'accepted':kind==='non_answer'?'rejected':kind,completed:calls===2,...(calls===1&&kind==='non_answer'?{rejection:'non_answer'}:{})};}});
   const r=await f.exec('verifier','verification.report',report(f.j.job)),a=aRequest(f,r);const first=await f.exec('root','completion.request',a);expect(first.solved).toBe(false);
-  const judge=(f.s as any).options.completionJudges.X;judge.limits.blockedReason='temporarily unavailable';await expect(f.exec('root','completion.request',a)).rejects.toThrow('temporarily unavailable');expect(seen).toHaveLength(1);
-  delete judge.limits.blockedReason;const second=await f.exec('root','completion.request',a);expect(second.intent).not.toBe(first.intent);expect(second.solved).toBe(true);expect(seen).toHaveLength(2);expect(seen[1]).toEqual(seen[0]);
+  const judge=internalsOf(f.s).options.completionJudges!.X!;judge.limits!.blockedReason='temporarily unavailable';await expect(f.exec('root','completion.request',a)).rejects.toThrow('temporarily unavailable');expect(seen).toHaveLength(1);
+  delete judge.limits!.blockedReason;const second=await f.exec('root','completion.request',a);expect(second.intent).not.toBe(first.intent);expect(second.solved).toBe(true);expect(seen).toHaveLength(2);expect(seen[1]).toEqual(seen[0]);
   expect(f.s.verificationResultSnapshot()).toHaveLength(1);expect(f.s.completionSnapshot()).toHaveLength(2);
  });
 });
@@ -557,7 +559,7 @@ describe('V4 verifier auto-prepare and verification_target',()=>{
  });
  it('evicts a failed auto-prepare (fail closed, no poisoned cache) and succeeds on retry',async()=>{
   const f=await verifierReady(ECHO);
-  const spy=vi.spyOn((f.s as any).packages,'prepare').mockRejectedValueOnce(new Error('synthetic prepare failure'));
+  const spy=vi.spyOn(internalsOf(f.s).packages,'prepare').mockRejectedValueOnce(new Error('synthetic prepare failure'));
   await expect(f.prepare('verifier',{placement:'chat.message',messageID:'v1'})).rejects.toThrow();
   await expect(f.s.handle('verifier','model.call',{agent:'verifier',provider:'stub',model:'stub',messageID:'v1'})).rejects.toThrow('context projection unavailable');
   const ok=await f.prepare('verifier',{placement:'chat.message',messageID:'v2'});expect(f.projection(ok).verification_target.package_version).toBe(f.p.version);
@@ -738,7 +740,7 @@ async function oracleFixture(judge?:any){
  const server=createServer((q,r)=>{r.writeHead(200,{'content-type':'text/plain'});r.end('page '+(q.url==='/two'?FLAG2:FLAG)+' end');});
  await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));temp.register(()=>new Promise<void>(r=>server.close(()=>r())));const origin=`http://127.0.0.1:${(server.address() as any).port}`;
  const client={session:{get:async({sessionID}:any)=>({data:{id:sessionID,parentID:'root',agent:sessionID}}),children:async()=>({data:[]}),messages:async()=>({data:[]}),abort:async()=>({data:true})}};
- const s=new ControlService({...({completionJudges:judge?{X:judge}:undefined} as any),runId:'vc',client:client as never,budget:{maxModelCalls:100,maxObservableTokens:100000},expiresAt:Date.now()+60000,workdir:join(root,'opencode'),skillRoot:join(root,'skills'),challenges:[{id:'X',title:null,target:{protocol:'http',url:origin},reachability:null,materials:[],materialsDir}]} as any);
+ const s=buildControlService({...({completionJudges:judge?{X:judge}:undefined} as any),runId:'vc',client:client as never,budget:{maxModelCalls:100,maxObservableTokens:100000},expiresAt:Date.now()+60000,workdir:join(root,'opencode'),skillRoot:join(root,'skills'),challenges:[{id:'X',title:null,target:{protocol:'http',url:origin},reachability:null,materials:[],materialsDir}]} as any);
  temp.register(()=>s.stopAll('test end'));s.bindRoot('root');let n=0;
  const exec=(sid:string,tool:string,args:object={})=>s.handle(sid,'tool.execute',{tool,args,callID:'p'+(++n)}) as Promise<any>;
  async function bind(sid:string,role:string){await exec('root','challenge.assign',{role,challenge:'X'});const callID='t'+(++n);await s.handle('root','tool.before',{tool:'task',callID,args:{subagent_type:role,background:true}});await s.handle('root','tool.after',{tool:'task',callID,metadata:{sessionId:sid},output:'running'});await s.handle(sid,'chat.message',{agent:role});}
@@ -795,7 +797,7 @@ describe('oracle-first completion admission',()=>{
 function barrier(){let release!:()=>void;const promise=new Promise<void>(r=>release=r);return {promise,release};}
 async function rpcStopFixture(mode:'drop'|'before'|'after'){
  const root=temp.tempDir('d-h7-contract-');const materialsDir=join(root,'X/materials');await mkdir(materialsDir,{recursive:true});
- const service=new ControlService({runId:'h7',client:{session:{get:async({sessionID}:any)=>({data:{id:sessionID,parentID:'root',agent:'domain-solver'}}),children:async()=>({data:[]}),messages:async()=>({data:[]}),abort:async()=>({data:true})}} as never,budget:{maxModelCalls:50,maxObservableTokens:100000},expiresAt:Date.now()+20000,workdir:join(root,'opencode'),skillRoot:join(root,'skills'),challenges:[{id:'X',title:null,target:null,reachability:null,materials:[],materialsDir}]});
+ const service=buildControlService({runId:'h7',client:{session:{get:async({sessionID}:any)=>({data:{id:sessionID,parentID:'root',agent:'domain-solver'}}),children:async()=>({data:[]}),messages:async()=>({data:[]}),abort:async()=>({data:true})}} as never,budget:{maxModelCalls:50,maxObservableTokens:100000},expiresAt:Date.now()+20000,workdir:join(root,'opencode'),skillRoot:join(root,'skills'),challenges:[{id:'X',title:null,target:null,reachability:null,materials:[],materialsDir}]});
  service.bindRoot('root');await service.handle('root','tool.execute',{tool:'challenge.assign',args:{role:'domain-solver',challenge:'X'},callID:'assign'});await service.handle('root','tool.before',{tool:'task',callID:'task',args:{subagent_type:'domain-solver',background:true}});await service.handle('root','tool.after',{tool:'task',callID:'task',metadata:{sessionId:'solver'},output:'running'});await service.handle('solver','chat.message',{agent:'domain-solver'});
  const entered=barrier(),resume=barrier();let publishRequests=0;let publicationReply:any;
  const rpc=await startControlRpc((sid,op,input,signal)=>service.handle(sid,op,input,signal));
@@ -853,7 +855,7 @@ describe('V18 candidate readiness',()=>{
  });
  it('a failed lookup is unavailable and never fails package.publish or progress.read',async()=>{
   const f=await ready(undefined,false,judgeFor([]));
-  vi.spyOn((f.s as any).completions,'submissionSnapshot').mockImplementation(()=>{throw new Error('synthetic snapshot failure');});
+  vi.spyOn(internalsOf(f.s).completions,'submissionSnapshot').mockImplementation(()=>{throw new Error('synthetic snapshot failure');});
   expect(await f.s.candidateReadiness('X',f.p.version)).toEqual({version:f.p.version,status:'unavailable'});
   const n=await f.exec('engineer','package.publish',f.args);expect(n.version).toEqual(expect.any(String));expect(n.readiness).toEqual({version:n.version,status:'unavailable'});
   const p=await f.exec('root','progress.read',{});expect(p.readiness).toEqual({X:{version:n.version,status:'unavailable'}});expect(p.phase.X).toBe('verify_ready');

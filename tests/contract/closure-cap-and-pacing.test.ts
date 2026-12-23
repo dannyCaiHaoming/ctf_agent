@@ -3,12 +3,13 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
-import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { type ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { ProgressLedger, progressDigest } from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
-import { messageOf } from './helpers/control-service-harness.js';
+import { messageOf, buildControlService } from './helpers/control-service-harness.js';
 import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
+import { internalsOf, spyOnInternal } from './helpers/control-service-internals.js';
 
 // Closure cap and turn pacing (V17-P2): the V11-1 eval-primary turn wall clock at the host control layer (one frozen clock) and the
 // V12-2 post-closure admission cap. Synthetic data only; no model, no container, no target contact.
@@ -35,7 +36,7 @@ describe('V11-1: eval-primary turns enter soft closure after 11 minutes (V12-2) 
     temp.register(() => service.stopAll('test'));
     service.bindRoot('root');
     bindSession(service, 'solver', 'domain-solver', 'X', start + 30 * MINUTE, start);
-    (service as any).executions.set('ex-solver', { ref: 'ex-solver', childID: 'solver', role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: 'X', delivered: true, source: { status: 'conflict' }, dispatchedAt: start });
+    internalsOf(service).executions.set('ex-solver', { ref: 'ex-solver', childID: 'solver', role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: 'X', delivered: true, source: { status: 'conflict' } as never, dispatchedAt: start } as never);
     const explore = (elapsedMs: number) => {
       vi.mocked(Date.now).mockReturnValue(start + elapsedMs);
       return service.handle('solver', 'tool.before', { tool: 'ctf_job_run', callID: `c-${elapsedMs}`, args: {} }).then(() => 'admitted', (error: Error) => error.message);
@@ -66,7 +67,7 @@ describe('V12-2 post-closure admission cap', () => {
         .map(r => { const callID = (r.detail as { callID: string }).callID; return { type: 'tool', tool: 'task', callID, state: { metadata: { sessionId: callID.slice('dispatch-'.length) } } }; }) }] }),
       children: async () => ({ data: [] }), abort: vi.fn(async () => ({ data: true })), promptAsync: prompt
     } };
-    c = new ControlService({ client: client as never, runId: 'cap', experienceStore: store, budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4, modelRequestTimeoutMs: 1000, maxChildReliabilityStops: 1, ...budget },
+    c = buildControlService({ client: client as never, runId: 'cap', experienceStore: store, budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4, modelRequestTimeoutMs: 1000, maxChildReliabilityStops: 1, ...budget },
       expiresAt: Date.now() + 3_600_000, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), isolationNoticeAckMs: 1000, challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir }] } as never);
     temp.register(() => c.stopAll('test'));
     c.bindRoot('root');
@@ -165,7 +166,7 @@ describe('V12-2 post-closure admission cap', () => {
     const f = await fixture(CALLS);
     await f.bind('bg', true);
     for (let i = 0; i < 3; i++) await f.model('bg');
-    const stop = vi.spyOn(f.c as any, 'stopChild').mockRejectedValue(new Error('synthetic stop failure'));
+    const stop = spyOnInternal(f.c, 'stopChild').mockRejectedValue(new Error('synthetic stop failure'));
     expect(await f.model('bg')).toBe(REFUSED);
     await vi.waitFor(() => expect(f.ops('solver.closure.cap.wake')).toMatchObject([{ allow: true, detail: { outcome: 'sent' } }]));
     expect(f.execution('bg')).toMatchObject({ state: 'cancelled', delivery: 'stop_reply' });
@@ -182,15 +183,15 @@ describe('V12-2 post-closure admission cap', () => {
     now += 90_000;
     // Crosses the turn wall clock itself: admitted, however late, and not counted.
     expect(await f.model('sy')).toBe('allowed');
-    const closure = () => (f.c as any).solverClosures.get(f.execution('sy').ref);
+    const closure = () => internalsOf(f.c).solverClosures.get(f.execution('sy').ref);
     expect(closure()).toMatchObject({ state: 'closure', reason: 'turn_wall_clock', enteredAt: now, closureCalls: 0 });
     now += 4_999;
     expect(await f.model('sy')).toBe('allowed');
-    expect(closure().closureCalls).toBe(1);
+    expect(closure()!.closureCalls).toBe(1);
     now += 1;
     expect(await f.model('sy')).toBe(REFUSED);
     expect(f.ops('solver.closure.cap')).toMatchObject([{ detail: { closureReason: 'turn_wall_clock', closureCalls: 1, closureElapsedMs: 5_000, graceMs: 5_000, mode: 'sync', refs: 0 } }]);
-    expect((f.c as any).syncCalls.get('root/dispatch-sy')).toMatchObject({ state: 'done', displayed: false, facts: { reason: REASON } });
+    expect(internalsOf(f.c).syncCalls.get('root/dispatch-sy')).toMatchObject({ state: 'done', displayed: false, facts: { reason: REASON } });
     expect(f.execution('sy')).toMatchObject({ state: 'cancelled', closureCapStop: { reason: REASON } });
     expect(f.execution('sy').isolationNotice).toBeUndefined();
     await f.settled('sy');

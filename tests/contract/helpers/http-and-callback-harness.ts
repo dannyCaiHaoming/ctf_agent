@@ -11,9 +11,10 @@ import {
   type CallbackListenGate,
   type HttpStaticResponse
 } from '../../../apps/launcher/src/callback-tools.js';
-import { ControlService, type ControlOptions, type RunBudget } from '../../../apps/launcher/src/control-service.js';
+import { type ControlService, type ControlOptions, type RunBudget } from '../../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import type { TempCleanup } from './temp-cleanup.js';
+import { buildControlService } from './control-service-harness.js';
 
 /**
  * Shared plumbing for the Callback / HTTP / Reachability contract tests (V17 §4). Every resource is created per test
@@ -258,7 +259,7 @@ export function createControlFixture(temp: TempCleanup, options: ControlFixtureO
       abort: async () => ({ data: true })
     }
   };
-  service = new ControlService({
+  service = buildControlService({
     runId: options.runId,
     client: client as never,
     budget: options.budget,

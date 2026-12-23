@@ -1,8 +1,9 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ControlService, PRODUCT_DISABLED_ROLES } from '../../../apps/launcher/src/control-service.js';
+import { type ControlService, PRODUCT_DISABLED_ROLES } from '../../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import type { TempCleanup } from './temp-cleanup.js';
+import { buildControlService } from './control-service-harness.js';
 
 /**
  * MVP-1 dispatch fixture: challenges X (optional primary and extra targets) and Y, synthetic skills, a root transcript
@@ -66,7 +67,7 @@ export async function makeControlFixture(temp: TempCleanup, options: {
   const extras = (options.extraTargets ?? []).map(u => ({
     protocol: 'http' as const, url: u, host: '127.0.0.1', port: Number(new URL(u).port)
   }));
-  service = new ControlService({
+  service = buildControlService({
     client: client as never,
     runId: 'run-mvp1',
     experienceStore: store,

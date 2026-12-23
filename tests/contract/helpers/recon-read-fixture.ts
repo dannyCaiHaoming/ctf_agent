@@ -6,6 +6,7 @@ import { ExperienceStore, type PublicPublication, type ReconReadToolResult } fro
 import type {ArtifactSource} from '../../../apps/launcher/src/artifact-tools.js';
 import type { TempCleanup } from './temp-cleanup.js';
 import { bindSession, createStubService } from './bound-service.js';
+import { internalsOf } from './control-service-internals.js';
 
 /** Stub ControlService, seeded recon rows and typed readers shared by the recon.read bound test files. */
 export const asRecord = (value: unknown): Record<string, unknown> => {
@@ -38,13 +39,6 @@ export interface PublisherAccess {
   bytes(run: string, challenge: string, ref: unknown): Promise<{bytes: Buffer; record: PublicPublication}>;
   read(run: string, challenge: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
-interface ServiceInternals {
-  bindings: Map<string, Record<string, unknown>>;
-  executions: Map<string, Record<string, unknown>>;
-  processFailures: Map<string, {at: number; callID?: string}>;
-  publications: PublisherAccess;
-  disabledRoles: ReadonlySet<string>;
-}
 
 interface FixtureOptions {
   runId?: string;
@@ -75,10 +69,10 @@ export function createReconReadFixture(cleanup: TempCleanup, options: FixtureOpt
   });
   cleanup.register(() => service.stopAll('test end'));
   service.bindRoot('root');
-  const internals = service as unknown as ServiceInternals;
+  const internals = internalsOf(service);
   const bind = (sessionID: string, role: string, challengeId?: string) => bindSession(service, sessionID, role, challengeId, Date.now() + 600_000);
   const execution = (sessionID: string, role: string, challengeId = 'X') => {
-    internals.executions.set(`ex-${sessionID}`, {ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', run, parent: 'root', challengeId, delivered: true, source: {status: 'conflict'}});
+    internals.executions.set(`ex-${sessionID}`, {ref: `ex-${sessionID}`, childID: sessionID, role: role as never, state: 'running', run, parent: 'root', challengeId, delivered: true, source: {status: 'conflict'} as never} as never);
   };
   const bindRecon = (sessionID = 'recon', challengeId = 'X') => { bind(sessionID, 'recon', challengeId); execution(sessionID, 'recon', challengeId); };
   let seq = 0;

@@ -3,12 +3,13 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ControlDenied, ControlService, type AuditRecord, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { ControlDenied, type AuditRecord, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { applyStaticAnalystOptIn } from '../../apps/launcher/src/launch.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
-import { messageOf, parseContext } from './helpers/control-service-harness.js';
+import { messageOf, parseContext, buildControlService } from './helpers/control-service-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // V14-2B contract tests: the opt-in read-only static-analyst beside an active domain-solver.
 // Synthetic data only; no model, no container, no network.
@@ -71,7 +72,7 @@ describe('V14-2B static-analyst is off in four layers', () => {
 
   it('a launch that still lists the role as disabled wins over the budget switch', async () => {
     const root = temp.tempDir('v14-analyst-');
-    const c = new ControlService({ client: { session: {} }, budget: { maxModelCalls: 1, maxObservableTokens: 1, ...ON }, disabledRoles: [ROLE], expiresAt: Date.now() + 60_000, workdir: root, skillRoot: root,
+    const c = buildControlService({ client: { session: {} }, budget: { maxModelCalls: 1, maxObservableTokens: 1, ...ON }, disabledRoles: [ROLE], expiresAt: Date.now() + 60_000, workdir: root, skillRoot: root,
       challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: root }] } as never);
     temp.register(() => c.stopAll('test end'));
     c.bindRoot('root');
@@ -103,7 +104,7 @@ describe('V14-2B one static-analyst runs beside the solver of its challenge', ()
     await f.assign(ROLE);
     await f.task('d1', { subagent_type: ROLE, background: true });
     expect(f.c.executionSnapshot().map(e => e.state)).toEqual(['starting']);
-    expect((f.c as any).activeRoleCount(ROLE, 'X')).toBe(1);
+    expect(internalsOf(f.c).activeRoleCount(ROLE, 'X')).toBe(1);
     expect(await messageOf(f.assign(ROLE))).toBe('denied: dispatch: pending dispatch exists for role');
     await f.dispatch('s');
   });
@@ -125,7 +126,7 @@ describe('V14-2B static-analyst is read-only', () => {
     for (const tool of ['task', 'bash', 'edit', 'write', 'webfetch', 'glob', 'grep']) expect(await messageOf(f.check('a', tool, { subagent_type: 'domain-solver' })), tool).toMatch(/^denied: /);
     expect(await messageOf(f.check('a', 'read', { filePath: join(f.root, 'X', 'materials', 'note.txt') }))).toMatch(/^denied: /);
     expect(f.c.resourceSnapshot().filter(r => r.sessionID === 'a')).toEqual([]);
-    expect((f.c as any).admittedJobs).toBe(0);
+    expect(internalsOf(f.c).admittedJobs).toBe(0);
     expect(f.store.allRecords(RUN, 'X')).toHaveLength(rows);
   });
 
@@ -193,7 +194,7 @@ describe('V14-2B only explicitly published artifacts of the challenge are visibl
     const shown = await f.publish('s', 'work/shown.txt');
     await f.write('s', 'work/private.txt', `${MARK} ${'p'.repeat(40_000)}`);
     const internal = async (resource: string, bytes: Buffer) => {
-      const c = f.c as any, binding = c.bindings.get('s');
+      const c = internalsOf(f.c), binding = f.c.bindings.get('s')!;
       return (await c.publications.publish(c.roots(binding).publishedDir, c.source(binding, 'file', resource), bytes, true, {}, () => undefined)).ref as string;
     };
     const hidden = { export: await internal('recon-export', Buffer.from(`${MARK} export`)), part: await internal('recon-handoff-part', Buffer.from(`${MARK} part`)), index: await internal('recon-handoff-index', Buffer.from(`${MARK} index`)),
@@ -278,7 +279,7 @@ describe('V14-2B only explicitly published artifacts of the challenge are visibl
     const f = fixture();
     await f.dispatch('a', { role: ROLE });
     await f.c.handle('a', 'process.event', { part: { type: 'tool', sessionID: 'a', messageID: 'm', callID: 'k', tool: 'skill', state: { status: 'completed', input: { name: 'synthetic-skill' } } } });
-    expect((f.c as any).skills.sessionSkillLoads.get('a')?.size ?? 0).toBe(0);
+    expect((internalsOf(f.c).skills['sessionSkillLoads'].get('a') as { size?: number } | undefined)?.size ?? 0).toBe(0);
   });
 });
 
@@ -356,13 +357,13 @@ describe('V14-2B model-call limit', () => {
   it('without exactly one running execution the call is refused and nothing is counted or stopped', async () => {
     const f = cap(5);
     await f.dispatch('a', { role: ROLE });
-    const live = [...(f.c as any).executions.values()].find((e: any) => e.childID === 'a');
-    live.state = 'starting';
+    const live = [...internalsOf(f.c).executions.values()].find((e: any) => e.childID === 'a');
+    live!.state = 'starting';
     expect(await f.model('a')).toBe('denied: static-analyst execution');
-    live.state = 'running';
-    (f.c as any).executions.set('twin', { ...live, ref: 'twin' });
+    live!.state = 'running';
+    internalsOf(f.c).executions.set('twin', { ...live, ref: 'twin' } as never);
     expect(await f.model('a')).toBe('denied: static-analyst execution');
-    (f.c as any).executions.delete('twin');
+    internalsOf(f.c).executions.delete('twin');
     expect([f.c.admitted, f.ops('static_analyst.cap').length, f.c.bindings.get('a')!.state]).toEqual([0, 0, 'active']);
     expect(await f.model('a')).toBe('allowed');
   });
@@ -445,7 +446,7 @@ describe('V18 static-analyst last allowed call reminder (MF-15)', () => {
     expect(await f.model('a')).toBe('allowed');
     const shown = await f.project('a', 'chat.message');
     expect(parseContext(shown.text).state.closure).toMatchObject({ state: 'last_allowed_call' });
-    [...(f.c as any).executions.values()].find((e: any) => e.childID === 'a').modelCalls = 0; // a resumed execution starts its own count
+    [...internalsOf(f.c).executions.values()].find((e: any) => e.childID === 'a')!.modelCalls = 0; // a resumed execution starts its own count
     const next = parseContext((await f.project('a', 'tool.execute.after', shown.version)).text);
     expect(next.mode).toBe('full');
     expect(next.state).not.toHaveProperty('closure');

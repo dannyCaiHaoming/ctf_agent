@@ -1349,7 +1349,9 @@ def closure_phase(index: RunIndex, e: dict[str, Any], closure: dict[str, Any] | 
 
 
 def diagnose_lifecycle(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
-    q.absorb(index.identity + index.state_problems + index.audit.problems + index.call_problems)
+    q.absorb(index.identity + index.state_problems + index.audit.problems)
+    # 本節的模型毫秒加總取自 model.settled 的 durationMs，不受 audit 時戳差影響，故不因 duration_mismatch 降級。
+    q.absorb([p for p in index.call_problems if p[0] != "duration_mismatch"])
     if not index.audit.available:
         return {"byRole": None, "isolationCount": None, "executions": None}
     executions, lossy = collect_executions(index, q)
@@ -1824,7 +1826,8 @@ def terminal_role(index: RunIndex, reason: str | None, isolated_calls: set[int],
 
 
 def diagnose_termination(index: RunIndex, lifecycle: dict[str, Any], q: SectionQuality) -> dict[str, Any]:
-    q.absorb(index.identity + index.state_problems + index.audit.problems + index.call_problems)
+    q.absorb(index.identity + index.state_problems + index.audit.problems)
+    q.absorb([p for p in index.call_problems if p[0] != "duration_mismatch"])
     state, audit = index.state or {}, index.audit
     result = authoritative_result(index.snap)
     if result == "unavailable":
@@ -3243,6 +3246,14 @@ def self_test_timing(root: Path) -> None:
         broken(f"duration-{label}", patch("model.settled", 0, {"durationMs": bad}), "invalid_number", sumDurationMs=None, completedP50Ms=None, allMaxMs=None, unionMs=100)
     broken("duration-differs", patch("model.settled", 0, {"durationMs": 60}), "duration_mismatch", unionMs=100, sumDurationMs=120)
     broken("outcome", patch("model.settled", 0, {"outcome": "SYNTH"}), "unknown_outcome", completedCount=None, allMaxMs=80)
+    # 時戳與模型計時的差只讓 timing 降級；其他呼叫問題仍讓 lifecycle、termination 降級。
+    for code, detail, degraded in (("duration_mismatch", {"durationMs": 60}, False), ("unknown_outcome", {"outcome": "SYNTH"}, True)):
+        r = run(f"sections-{code}", *base)
+        patch("model.settled", 0, detail)(r)
+        quality = r.diagnose()["quality"]
+        assert code in quality["timing"]["problems"] and quality["timing"]["status"] == "partial", (code, quality)
+        for section in ("lifecycle", "termination"):
+            assert (code in quality[section]["problems"]) is degraded and quality[section]["status"] == ("partial" if degraded else "complete"), (code, quality)
     for label, bad in (("bool", True), ("float", 1.5), ("zero", 0)):
         broken(f"admit-{label}", patch("model.call", 0, {"admitNo": bad}), "invalid_number", admitted=1)
     # Raw order, duplicates, gaps and conflicts are detected before sorting.

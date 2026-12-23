@@ -4,11 +4,13 @@ import {createServer, type RequestListener} from 'node:http';
 import {join} from 'node:path';
 import {loadReleaseProfile} from '../../apps/cli/src/composition/releaseProfile.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
-import {ControlService, type RunBudget} from '../../apps/launcher/src/control-service.js';
+import { type ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import {ProgressLedger, progressDigest} from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture, holdingTarget } from './helpers/native-dispatch-fixture.js';
 import { bindSession, createStubService, createToolCaller, dispatchTranscript } from './helpers/bound-service.js';
+import { internalsOf } from './helpers/control-service-internals.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 // Solver closure and stagnation (V17-P2): role-review batch 2 (C4 outcome fingerprint, M5 optional closure, r27 no-candidate
 // reserve, V6-1 turn wall clock, V7-T1 parity) and the V14-1B registration-order stagnation contract.
@@ -37,7 +39,7 @@ function fixture(budget: Partial<RunBudget> = {}, target?: string) {
   temp.register(() => service.stopAll('cleanup'));
   const solver = (id: string, challenge: string, ref = `ex-${id}`) => {
     bindSession(service, id, 'domain-solver', challenge, Date.now() + 30 * 60000);
-    (service as any).executions.set(ref, {ref, childID: id, role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: {status: 'conflict'}});
+    internalsOf(service).executions.set(ref, {ref, childID: id, role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: {status: 'conflict'} as never} as never);
   };
   solver('sx', 'X'); solver('sy', 'Y');
   const {call, next} = createToolCaller(service);
@@ -166,7 +168,7 @@ describe('M5: optional domain-solver closure', () => {
     expect(await f.run('sy', 'a.js')).toMatchObject({state: 'exited'});
 
     // A new dispatch (new execution ref) starts in exploration.
-    (f.service as any).executions.get('ex-sx').state = 'completed';
+    internalsOf(f.service).executions.get('ex-sx')!.state = 'completed';
     f.solver('sx', 'X', 'ex-sx-2');
     expect((await f.state('sx')).closure).toEqual({state: 'exploration', reason: null, stop: null, run_stop: null});
     expect(await f.run('sx', 'a.js')).toMatchObject({state: 'exited'});
@@ -238,7 +240,7 @@ describe('M5: optional domain-solver closure', () => {
     expect(digestEvent).toMatchObject({kind: 'budget', summary: 'solver closure: turn_model_calls', facts: {trigger: 'turn_model_calls', modelCalls: 1, closureAfterModelCalls: 1}});
 
     // A new dispatch/resume (new execution ref) starts in exploration with its own model-call count.
-    (f.service as any).executions.get('ex-sx').state = 'completed';
+    internalsOf(f.service).executions.get('ex-sx')!.state = 'completed';
     f.solver('sx', 'X', 'ex-sx-2');
     expect((await f.state('sx')).closure).toEqual({state: 'exploration', reason: null, stop: null, run_stop: null});
     expect(await f.run('sx', 'a.js')).toMatchObject({state: 'exited'});
@@ -324,14 +326,14 @@ describe('M5: optional domain-solver closure', () => {
     expect(md1).not.toContain('- `X`: 最近連續相同結果 0 次');
 
     // Second exploration closure on X increments only X.
-    (f.service as any).executions.get('ex-sx').state = 'completed';
+    internalsOf(f.service).executions.get('ex-sx')!.state = 'completed';
     f.solver('sx', 'X', 'ex-sx-2');
     await model('sx');
     expect(f.signal('X')).toMatchObject({closuresSinceReview: 2});
     expect(f.signal('Y')).toMatchObject({closuresSinceReview: 1});
 
     // time_reserve closure does not increment closuresSinceReview.
-    (f.service as any).executions.get('ex-sy').state = 'completed';
+    internalsOf(f.service).executions.get('ex-sy')!.state = 'completed';
     f.solver('sy', 'Y', 'ex-sy-2');
     f.service.bindings.get('sy')!.expiresAt = Date.now() + 30000;
     await expect(f.before('sy', 'job.run')).rejects.toThrow('solver closure');
@@ -347,7 +349,7 @@ describe('M5: optional domain-solver closure', () => {
     expect(f.signal('Y')).toBeUndefined();
 
     // Candidate registration (proposed or omitted status) resets closuresSinceReview; withdrawn does not.
-    (f.service as any).executions.get('ex-sx-2').state = 'completed';
+    internalsOf(f.service).executions.get('ex-sx-2')!.state = 'completed';
     f.solver('sx', 'X', 'ex-sx-3');
     await f.script('sx', 'a.js', 'synthetic');
     await f.run('sx', 'a.js');
@@ -369,7 +371,7 @@ describe('M5: optional domain-solver closure', () => {
     expect(f.signal('X')).toMatchObject({closuresSinceReview: 0});
 
     // Closure after candidate followed by withdrawal does NOT reset closuresSinceReview.
-    (f.service as any).executions.get('ex-sx-3').state = 'completed';
+    internalsOf(f.service).executions.get('ex-sx-3')!.state = 'completed';
     f.solver('sx', 'X', 'ex-sx-4');
     await model('sx');
     expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
@@ -433,7 +435,7 @@ describe('r27: solverClosureNoCandidateReserveMs', () => {
     expect(await f.check('sx')).toMatch('solver closure');
     expect((await f.state('sx')).closure).toEqual({state: 'closure', reason: 'time_reserve', stop: null, run_stop: null});
     expect(f.closures()).toHaveLength(1);
-    (f.service as any).executions.get('ex-sx').state = 'completed';
+    internalsOf(f.service).executions.get('ex-sx')!.state = 'completed';
     f.solver('sx', 'X', 'ex-sx-2');
     f.remaining('sx', 300000);
     expect(await f.check('sx')).toBe('allowed');
@@ -467,12 +469,12 @@ describe('r27: solverClosureNoCandidateReserveMs', () => {
 
   it('an unavailable workbook (disabled or no store) keeps the full reserve', async () => {
     const off = setup();
-    (off.service as any).options.context = {workbook: false};
+    internalsOf(off.service).options.context = {workbook: false};
     off.remaining('sx', 300000);
     expect(await off.check('sx')).toMatch('solver closure');
     expect(off.closures()[0]!.detail).toMatchObject({reserveMs: FULL});
     const none = setup();
-    (none.service as any).options.experienceStore = undefined;
+    internalsOf(none.service).options.experienceStore = undefined;
     none.remaining('sx', 300000);
     expect(await none.check('sx')).toMatch('solver closure');
     expect(none.closures()[0]!.detail).toMatchObject({reserveMs: FULL});
@@ -536,7 +538,7 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
   const setup = (budget: Partial<RunBudget> = {solverClosureAfterTurnMs: TURN}) => {
     freeze();
     const f = fixture(budget);
-    const dispatched = (ref: string, at: number) => { (f.service as any).executions.get(ref).dispatchedAt = at; };
+    const dispatched = (ref: string, at: number) => { internalsOf(f.service).executions.get(ref)!.dispatchedAt = at; };
     const model = (session: string) => f.service.handle(session, 'model.call', {agent: 'domain-solver'}) as Promise<any>;
     const check = (session: string, tool = 'job.run') => outcomeOf(f.before(session, tool));
     return {...f, dispatched, model, check};
@@ -731,7 +733,7 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     const f = setup();
     const start = now;
     f.dispatched('ex-sx', start);
-    const facts = () => (f.service as any).decisionFacts((f.service as any).executions.get('ex-sx'));
+    const facts = () => internalsOf(f.service).decisionFacts(internalsOf(f.service).executions.get('ex-sx') as never);
     const assign = async () => {
       await f.call('root', 'challenge.unassign', {role: 'domain-solver'});
       return f.call('root', 'challenge.assign', {role: 'domain-solver', challenge: 'X'});
@@ -741,13 +743,13 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     now = start + TURN;
     expect(await f.check('sx')).toMatch('solver closure');
     // Before hand-back: execution still running.
-    expect((f.service as any).executions.get('ex-sx').state).toBe('running');
-    expect((f.service as any).closuresSinceReview('X')).toBe(1);
+    expect(internalsOf(f.service).executions.get('ex-sx')!.state).toBe('running');
+    expect(internalsOf(f.service).closuresSinceReview('X')).toBe(1);
     expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
     expect(facts()).toMatchObject({closuresSinceReview: 1, criticReviewRecommended: true});
-    expect((f.service as any).criticReviewRecommended('Y', now)).toBe(false);
+    expect(internalsOf(f.service).criticReviewRecommended('Y', now)).toBe(false);
     // After hand-back.
-    for (const e of (f.service as any).executions.values()) e.state = 'completed';
+    for (const e of internalsOf(f.service).executions.values()) e.state = 'completed';
     expect(facts()).toMatchObject({closuresSinceReview: 1, criticReviewRecommended: true});
     expect(await assign()).toEqual({challenge: 'X', warnings: [warning(1)]});
     // After a reliability isolation of a later X solver: the count survives.
@@ -757,14 +759,14 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     expect(await f.check('sx')).toMatch('solver closure');
     await f.service.isolateChildReliabilityStop('sx', 'model_request_timeout');
     expect(f.service.audit.some(a => a.op === 'model.child_isolated')).toBe(true);
-    expect((f.service as any).closuresSinceReview('X')).toBe(2);
+    expect(internalsOf(f.service).closuresSinceReview('X')).toBe(2);
     expect(f.signal('X')).toMatchObject({closuresSinceReview: 2});
-    for (const e of (f.service as any).executions.values()) if (e.state === 'running') e.state = 'failed';
+    for (const e of internalsOf(f.service).executions.values()) if (e.state === 'running') e.state = 'failed';
     expect(await assign()).toEqual({challenge: 'X', warnings: [warning(2)]});
     // A scoped Critic note resets it.
     bindSession(f.service, 'critic', 'recovery-critic', undefined, now + 30 * 60000, now);
     await f.call('critic', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'synthetic scoped review', challenge: 'X', required_checks: ['synthetic check']});
-    expect((f.service as any).closuresSinceReview('X')).toBe(0);
+    expect(internalsOf(f.service).closuresSinceReview('X')).toBe(0);
     expect(await assign()).toEqual({challenge: 'X'});
   });
 
@@ -777,7 +779,7 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
       get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root', agent: 'domain-solver'}}),
       messages: dispatchTranscript(() => c),
       children: async () => ({data: []}), abort: async () => ({data: true})}};
-    c = new ControlService({client: client as never, runId: 'A', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: now + 60 * 60000,
+    c = buildControlService({client: client as never, runId: 'A', workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: now + 60 * 60000,
       budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 20, solverClosureAfterTurnMs: TURN},
       challenges: [{id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir}]});
     c.bindRoot('root');
@@ -787,33 +789,33 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     await c.handle('root', 'tool.execute', {tool: 'challenge.assign', args: {role: 'domain-solver', challenge: 'X'}});
     const dispatchAt = now;
     await c.handle('root', 'tool.before', {tool: 'task', callID: 'dispatch-a', args: {subagent_type: 'domain-solver', background: false}});
-    const first = [...(c as any).executions.values()].find((e: any) => e.callID === 'dispatch-a');
+    const first = [...internalsOf(c).executions.values()].find((e: any) => e.callID === 'dispatch-a');
     expect(first).toMatchObject({state: 'starting', dispatchedAt: dispatchAt});
     // Startup delay past the threshold while still starting: nothing to observe, no closure.
     now = dispatchAt + TURN + 5000;
     expect(closures()).toHaveLength(0);
     await c.handle('a', 'chat.message', {agent: 'domain-solver'});
-    expect(first.state).toBe('running');
+    expect(first!.state).toBe('running');
     expect(await check()).toMatch('solver closure');
     expect(closures()).toHaveLength(1);
     // The clock starts at dispatch, so the startup delay counts.
-    expect(closures()[0]!.detail).toMatchObject({trigger: 'turn_wall_clock', execution: first.ref, turnElapsedMs: TURN + 5000, closureAfterTurnMs: TURN});
+    expect(closures()[0]!.detail).toMatchObject({trigger: 'turn_wall_clock', execution: first!.ref, turnElapsedMs: TURN + 5000, closureAfterTurnMs: TURN});
 
     // Hand back, then resume the same child by task_id: a new running execution with a fresh dispatchedAt and its own closure state.
-    first.state = 'completed';
-    for (const s of (c as any).syncCalls.values()) s.state = 'done';
+    first!.state = 'completed';
+    for (const s of internalsOf(c).syncCalls.values()) s.state = 'done';
     now += 1000;
     const resumeAt = now;
     await c.handle('root', 'tool.before', {tool: 'task', callID: 'resume-1', args: {subagent_type: 'domain-solver', task_id: 'a'}});
-    const second = [...(c as any).executions.values()].find((e: any) => e.callID === 'resume-1');
+    const second = [...internalsOf(c).executions.values()].find((e: any) => e.callID === 'resume-1');
     expect(second).toMatchObject({state: 'running', childID: 'a', dispatchedAt: resumeAt});
-    expect(second.ref).not.toBe(first.ref);
+    expect(second!.ref).not.toBe(first!.ref);
     now = resumeAt + TURN - 1;
     expect(await check()).toBe('allowed');
     now = resumeAt + TURN;
     expect(await check()).toMatch('solver closure');
     expect(closures()).toHaveLength(2);
-    expect(closures()[1]!.detail).toMatchObject({trigger: 'turn_wall_clock', execution: second.ref, turnElapsedMs: TURN});
+    expect(closures()[1]!.detail).toMatchObject({trigger: 'turn_wall_clock', execution: second!.ref, turnElapsedMs: TURN});
   });
 
   it('progress-ledger keeps only finite numeric turnElapsedMs / closureAfterTurnMs and drops synthetic strings, arrays and non-finite values', async () => {
@@ -853,7 +855,7 @@ describe('V7-T1: shared timed-closure evaluation and closure-count parity', () =
   const triggers = (f: ReturnType<typeof fixture>) => f.closures().map(r => (r.detail as any).trigger);
   // F-DUP-5: the ControlService counter and the ledger digest must report the same closuresSinceReview (missing signal = 0).
   const expectParity = (f: ReturnType<typeof fixture>, challenge: string, expected: number) => {
-    expect((f.service as any).closuresSinceReview(challenge)).toBe(expected);
+    expect(internalsOf(f.service).closuresSinceReview(challenge)).toBe(expected);
     expect(f.signal(challenge)?.closuresSinceReview ?? 0).toBe(expected);
   };
 
@@ -908,7 +910,7 @@ describe('V14-1B stagnation is judged in registration order', () => {
       await t.arrived(name);
       return (body: string) => { t.release(name, body); return work; };
     };
-    const closure = () => (f.c as any).solverClosures.get(f.execution('s').ref);
+    const closure = () => internalsOf(f.c).solverClosures.get(f.execution('s').ref);
     return { f, get, hold, closure, closures: () => f.ops('solver.closure') };
   }
 
@@ -920,7 +922,7 @@ describe('V14-1B stagnation is judged in registration order', () => {
     expect(closure()).toMatchObject({ streak: 0, evaluatedUpTo: 0 });
     await first('same');
     expect(closures()).toMatchObject([{ detail: { trigger: 'stagnation', streak: 3, threshold: 3, tool: 'http.request' } }]);
-    expect(closure().settledOutcomes.size).toBe(0);
+    expect(closure()!.settledOutcomes.size).toBe(0);
   });
 
   it('a different result registered in between breaks the streak, whatever the settling order', async () => {
@@ -941,10 +943,10 @@ describe('V14-1B stagnation is judged in registration order', () => {
     const { f, get, hold, closure, closures } = await solving();
     const early = await hold('a');
     await get('same'); await get('same');
-    expect(closure().settledOutcomes.size).toBe(2);
+    expect(closure()!.settledOutcomes.size).toBe(2);
     await f.exec('s', 'recon.note', { slot: 'facts', text: 'synthetic observation' });
     expect(closure()).toMatchObject({ streak: 0, resetFloor: 3, evaluatedUpTo: 3 });
-    expect(closure().settledOutcomes.size).toBe(0);
+    expect(closure()!.settledOutcomes.size).toBe(0);
     await early('same');
     expect(closure()).toMatchObject({ streak: 0, evaluatedUpTo: 3 });
     await get('same'); await get('same');
@@ -957,15 +959,15 @@ describe('V14-1B stagnation is judged in registration order', () => {
     const { f, get, hold, closure, closures } = await solving();
     await get('same'); await get('same');
     const lost = await hold('l');
-    const resource = [...(f.c as any).resources.values()].at(-1);
-    (f.c as any).settleResource(resource, 'cleanup_unknown');
+    const resource = [...internalsOf(f.c).resources.values()].at(-1);
+    internalsOf(f.c).settleResource(resource as never, 'cleanup_unknown');
     expect(closure()).toMatchObject({ streak: 0, evaluatedUpTo: 3 });
     await get('same');
     await lost('same');
     // The late confirmation still settles the resource itself.
     expect(resource).toMatchObject({ state: 'settled', outcomeRecorded: true });
     expect(closure()).toMatchObject({ streak: 1, evaluatedUpTo: 4 });
-    (f.c as any).settleResource(resource, 'completed');
+    internalsOf(f.c).settleResource(resource as never, 'completed');
     expect(closure()).toMatchObject({ streak: 1, evaluatedUpTo: 4 });
     await get('same');
     expect(closures()).toHaveLength(0);
@@ -978,9 +980,9 @@ describe('V14-1B stagnation is judged in registration order', () => {
     const open = await hold('a');
     await get('same'); await get('same');
     const ended = closure();
-    expect(ended.settledOutcomes.size).toBe(2);
+    expect(ended!.settledOutcomes.size).toBe(2);
     await f.complete('s');
-    expect(ended.settledOutcomes.size).toBe(0);
+    expect(ended!.settledOutcomes.size).toBe(0);
     await open('same').catch(() => undefined);
     expect(ended).toMatchObject({ streak: 0, evaluatedUpTo: 0 });
     await f.dispatch('s', { resume: true });

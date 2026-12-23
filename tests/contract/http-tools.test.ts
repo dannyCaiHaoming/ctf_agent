@@ -28,6 +28,7 @@ import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createControlFixture, listenHttp, listenOn, localCallbackBackend, realTempDir, createMvp1Control } from './helpers/http-and-callback-harness.js';
 import { deferred } from './helpers/async-utils.js';
+import { internalsOf, replaceInternal } from './helpers/control-service-internals.js';
 
 // http.request adapter contracts (G-V4 and later), the MVP-1 §2.2.2 CookieJar / redirect hygiene and the V8-1B connection reset
 // diagnostics (V17-P3). Synthetic data and loopback listeners only; no model, no container, no external network. The file-level
@@ -1039,7 +1040,7 @@ describe('V8-1B host and plugin surfaces', () => {
       expect(JSON.parse((audits[i]!.detail as { error: string }).error)).toEqual({ phase: i ? 'response_body' : 'response_head', durationMs: expect.any(Number), bytesReceived: i ? 5 : 0, ...(i ? { statusCode: 206 } : {}) });
       for (const text of [error.message, error.detail!, JSON.stringify(audits[i])]) for (const leaked of [SECRET, target, '/head', '/body']) expect(text).not.toContain(leaked);
     }
-    expect((service as any).knowledge.webHttpSignals.get('web')).toMatchObject({ connectionResets: 2 });
+    expect(internalsOf(service).knowledge['webHttpSignals'].get('web')).toMatchObject({ connectionResets: 2 });
   });
 
   it('the longest possible hint stays within 115 characters', () => {
@@ -1064,8 +1065,8 @@ describe('V8-1B host and plugin surfaces', () => {
   it('a connection reset without diagnostics keeps the former shapes', async () => {
     const target = 'http://127.0.0.1:9';
     const { service, exec } = await v8Control(target);
-    const real = (service as any).httpAdapter.bind(service);
-    (service as any).httpAdapter = (...args: unknown[]) => ({ ...real(...args), adapter: { request: async () => { throw new HttpRefused('connection reset'); } } });
+    const real = internalsOf(service).httpAdapter.bind(service);
+    replaceInternal(service, 'httpAdapter', (...args: Parameters<typeof real>) => ({ ...real(...args), adapter: { request: async () => { throw new HttpRefused('connection reset'); } } }));
     const { results } = await exec('http.batch', { requests: [{ url: `${target}/a` }, { url: `${target}/b` }] });
     expect(results).toEqual([{ ok: false, error: 'connection reset' }, { ok: false, error: 'connection reset' }]);
     const error = await exec('http.request', { url: `${target}/a` }).then(() => undefined, e => e as ControlDenied);
@@ -1075,11 +1076,11 @@ describe('V8-1B host and plugin surfaces', () => {
   it('a reset raised after the operation was stopped gets neither hint nor audit diagnostics', async () => {
     const target = 'http://127.0.0.1:9';
     const { service, exec } = await v8Control(target);
-    const real = (service as any).httpAdapter.bind(service);
-    (service as any).httpAdapter = (...args: unknown[]) => ({ ...real(...args), adapter: { request: async (_a: unknown, op: { controller: AbortController }) => {
+    const real = internalsOf(service).httpAdapter.bind(service);
+    replaceInternal(service, 'httpAdapter', ((...args: Parameters<typeof real>) => ({ ...real(...args), adapter: { request: async (_a: unknown, op: { controller: AbortController }) => {
       op.controller.abort('cancelled');
       throw new HttpRefused('connection reset', { phase: 'write', durationMs: 1, bytesReceived: 0 });
-    } } });
+    } } })) as never);
     const error = await exec('http.request', { url: `${target}/a` }).then(() => undefined, e => e as ControlDenied);
     expect(error).toBeInstanceOf(ControlDenied);
     expect(error?.message).not.toContain('phase=');
@@ -1108,7 +1109,7 @@ describe('V8-1B host and plugin surfaces', () => {
     expect(resources).toHaveLength(1);
     expect(resources[0]).toMatchObject({ state: 'settled', result: 'connection reset' });
     // 公開投影須累計兩次 reset 才會顯示，直接檢查計數以捕捉單次誤增。
-    const signals = service['knowledge']['webHttpSignals'];
+    const signals = internalsOf(service).knowledge['webHttpSignals'];
     expect(signals.get('web')?.connectionResets ?? 0).toBe(0);
   });
 

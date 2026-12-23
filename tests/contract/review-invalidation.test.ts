@@ -4,6 +4,7 @@ import {ControlService} from '../../apps/launcher/src/control-service.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { workbookSection as section } from './helpers/workbook-fixtures.js';
 import { createReviewFixture, refutation, view } from './helpers/review-fixture.js';
+import { internalsOf, spyOnInternalPrototype } from './helpers/control-service-internals.js';
 
 // V19 B2b invalidates: stop blockers, review clearing, restoration, atomicity and replay safety. Synthetic data only; no model,
 // no container, no network.
@@ -17,14 +18,14 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
   let execCounter = 0;
   const execRef = (service: ControlService, challenge = 'X', kind: 'http' | 'job' = 'http') => {
     const ref = `synthetic-${kind}-ref-${challenge}-${++execCounter}`;
-    (service as any).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: (service as any).seq, bytes: Buffer.from('synthetic'), complete: true });
+    internalsOf(service).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: internalsOf(service).seq, bytes: Buffer.from('synthetic'), complete: true } as never);
     return ref;
   };
   const dbState = (store: ExperienceStore) => {
     const row = store.db.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS maxId, COALESCE(MAX(sequence),0) AS maxSeq FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number; maxId: number; maxSeq: number };
     return { n: Number(row.n), maxId: Number(row.maxId), maxSeq: Number(row.maxSeq) };
   };
-  const telemetry = (service: ControlService) => (Reflect.get(service, 'executionTelemetry') as Map<string, { workbookEntries: number }>).get('ex-solver-a')?.workbookEntries ?? 0;
+  const telemetry = (service: ControlService) => internalsOf(service).executionTelemetry.get('ex-solver-a')?.workbookEntries ?? 0;
   const close = async (f: ReturnType<typeof fixture>) => { await f.service.stopAll('test'); f.store.close(); };
 
   it('T05: legacy same-challenge decision and handoff rows sharing one call_id replay by matching kind; cross-challenge reuse still refuses', async () => {
@@ -63,7 +64,7 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
     const R2 = await note('solver-a', refutation('superseded refutation target', [httpRef]));
     const R2sup = await note('solver-a', { ...refutation('superseding refutation target', [httpRef]), supersedes: R2.id });
     const now = Date.now();
-    const resetSpy = vi.spyOn(Object.getPrototypeOf(service), 'resetSolverStreak');
+    const resetSpy = spyOnInternalPrototype('resetSolverStreak');
     const before = { db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length, telemetry: telemetry(service), readiness: service.stopReadiness('X', now), audit: service.audit.length, resets: resetSpy.mock.calls.length };
     const refusals: Array<[Record<string, unknown>, string]> = [
       [{ slot: 'facts', text: 'bad target fact', evidence_refs: [httpRef], invalidates: [999999] }, 'is not a workbook entry of this challenge'],
@@ -135,10 +136,10 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       const readiness = service.stopReadiness('X');
       expect(readiness.blockers.unreviewed_refutations).toBe(1);
       expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
-      const provenance = (service as any).auditProvenance('A', 'X', store.allRecords('A', 'X'));
+      const provenance = internalsOf(service).auditProvenance('A', 'X', store.allRecords('A', 'X'));
       expect(provenance.unreviewedRefutations).toContain(R.id);
       expect(provenance.allUnreviewedRefutations).toContain(R.id);
-      const facts = (service as any).decisionFacts((service as any).executions.get('ex-solver-a'));
+      const facts = internalsOf(service).decisionFacts(internalsOf(service).executions.get('ex-solver-a') as never);
       expect(typeof facts.unreviewedRefutations).toBe('number');
       expect(facts.unreviewedRefutations).toBe(1);
       const warned = await f.call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X' });
@@ -215,7 +216,7 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       const readiness = f.service.stopReadiness('X');
       expect(readiness.blockers.unreviewed_refutations, variant).toBe(0);
       expect(readiness.blockers.post_critic_entries, variant).toBe(0);
-      expect((f.service as any).auditProvenance('A', 'X', f.store.allRecords('A', 'X')).unreviewedRefutations).toEqual([]);
+      expect(internalsOf(f.service).auditProvenance('A', 'X', f.store.allRecords('A', 'X')).unreviewedRefutations).toEqual([]);
       const { payload } = await view(f.service, 'critic');
       expect(section(payload, 'X').invalidated_refutations.find((e: any) => e.id === f.R.id), variant).toMatchObject({ reviewed: true });
       await close(f);
@@ -392,7 +393,7 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       const readiness = service.stopReadiness('X');
       expect(readiness.blockers.unreviewed_refutations).toBe(1);
       expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
-      expect((service as any).auditProvenance('A', 'X', store.allRecords('A', 'X')).unreviewedRefutations).toContain(R.id);
+      expect(internalsOf(service).auditProvenance('A', 'X', store.allRecords('A', 'X')).unreviewedRefutations).toContain(R.id);
       await close(f);
     }
   });

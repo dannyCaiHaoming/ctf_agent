@@ -5,6 +5,7 @@ import { createBoundHostFixture, type BoundHostOptions } from './helpers/native-
 import { withoutStopNotice } from './helpers/stop-notice.js';
 import { createAssignHintFixture } from './helpers/skill-fixtures.js';
 import { createJudgedFixture } from './helpers/judged-completion-fixture.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Coordinator stop_and_report reminders (V17-P2, split from review-closure-and-warnings to stay under 1,200 lines): the r21 §3 and
 // r28 reminders for open hypotheses, open questions and post-Critic progress, the V12-3 time left for a Critic re-review, and the
@@ -84,7 +85,7 @@ describe('r21 §3: stop_and_report reminders for open hypotheses and post-Critic
     await critic(call);
     await note('solver-x', {slot: 'hypotheses', status: 'open', text: 'synthetic open hypothesis'});
     expect((await stop(call)).warnings).toEqual([expect.stringContaining('open hypotheses'), expect.stringContaining('open questions'), expect.stringContaining('after the latest Critic review')]);
-    vi.spyOn((service as any).reachability, 'snapshot').mockReturnValue({X: {active: true}});
+    vi.spyOn(internalsOf(service).reachability, 'snapshot').mockReturnValue({X: {active: true}} as never);
     expect(await stop(call)).not.toHaveProperty('warnings');
   });
 
@@ -106,7 +107,7 @@ describe('r21 §3: stop_and_report reminders for open hypotheses and post-Critic
     const {service, call, note} = serviceFixture();
     const f = await note('recon-x', {slot: 'facts', text: 'synthetic fact without review'});
     expect((await stop(call)).warnings).toEqual([expect.stringContaining(`X: ${NO_CRITIC} for workbook entries [${f.id}]`)]);
-    vi.spyOn((service as any).reachability, 'snapshot').mockReturnValue({X: {active: true}});
+    vi.spyOn(internalsOf(service).reachability, 'snapshot').mockReturnValue({X: {active: true}} as never);
     expect(await stop(call)).not.toHaveProperty('warnings');
   });
 

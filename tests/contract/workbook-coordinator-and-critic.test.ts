@@ -5,6 +5,7 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createWorkbookFixture, openWorkbookStore, WORKBOOK_RUN_SECRET, coordinatorView, workbookSection as section, ASSUMED, SCOPE, bridgePlugin, coordinatorNote, merge, rawEntry } from './helpers/workbook-fixtures.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
 import { bindSession, bindWorking, createStubService, materialsIn } from './helpers/bound-service.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Coordinator workbook writes, view, injection and entry-level deltas, the workbook entry-level delta and the Recovery Critic
 // read-only view (team-decision design §6.1). The entry, fold and injection rules are in workbook.test.ts. Synthetic data only.
@@ -311,9 +312,9 @@ describe('Recovery Critic read-only workbook view', () => {
     await note('solver-a', {slot: 'candidate', text: 'candidate secret text must stay hidden', evidence_refs: [ref]});
 
     // Establish target_unreachable through ControlService's reachability probe.
-    (service as any).reachability.refused('X', {origin: 'http://127.0.0.1:9', address: '127.0.0.1', port: 9, probeTimeoutMs: 100, source: 'solver-a'});
+    internalsOf(service).reachability.refused('X', {origin: 'http://127.0.0.1:9', address: '127.0.0.1', port: 9, probeTimeoutMs: 100, source: 'solver-a'});
     clock += 10;
-    (service as any).reachability.refused('X', {origin: 'http://127.0.0.1:9', address: '127.0.0.1', port: 9, probeTimeoutMs: 100, source: 'solver-a'});
+    internalsOf(service).reachability.refused('X', {origin: 'http://127.0.0.1:9', address: '127.0.0.1', port: 9, probeTimeoutMs: 100, source: 'solver-a'});
     await new Promise(resolve => setTimeout(resolve, 10));
 
     // Coordinator receives full view first; Critic must still receive its own full view and delta independently.

@@ -4,13 +4,14 @@ import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { ControlDenied, ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { ControlDenied, type ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { MAX_BODY_BYTES, startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { createPluginHarness, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture, holdingTarget } from './helpers/native-dispatch-fixture.js';
-import { createControlHarness, messageOf } from './helpers/control-service-harness.js';
+import { createControlHarness, messageOf, buildControlService } from './helpers/control-service-harness.js';
 import { deferred } from './helpers/async-utils.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); vi.useRealTimers(); } });
 function materials(id: string) { const dir = join(temp.tempDir('control-contract-'), id, 'materials'); mkdirSync(dir, { recursive: true }); return dir; }
@@ -32,7 +33,7 @@ function fakeService(sessions: Record<string, { parentID?: string; agent?: strin
       }) }] };
     }, abort: async () => ({ data: true })
   } };
-  const service = new ControlService({ client: client as never, budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
+  const service = buildControlService({ client: client as never, budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
     expiresAt: options.expiresAt ?? Date.now() + 60000, workdir: '/nonexistent', skillRoot: '/nonexistent', challenges: [{ id: 'C-fixture', title: null, target: null, reachability: null, materials: [], materialsDir: materials('C-fixture') }] });
   service.bindRoot('root');
   // C tests exercise identity/budget independently; provide required G declarations before fresh dispatch.
@@ -189,7 +190,7 @@ describe('control service permission layer', () => {
 
   it('budget refusal stops the run and clears pending without granting another dispatch', async () => {
     const service = fakeService({});
-    (service as unknown as { options: { budget: { maxModelCalls: number } } }).options.budget.maxModelCalls = 0;
+    internalsOf(service).options.budget.maxModelCalls = 0;
     await service.handle('root', 'tool.before', task('recon'));
     await expect(service.handle('root', 'model.call', {})).rejects.toThrow('budget denied');
     expect(service.stopReason).toBe('budget');
@@ -278,11 +279,11 @@ describe('retained usage evidence', () => {
     const service = fakeService({ child: { parentID: 'root', agent: 'recon' } });
     await service.handle('root', 'tool.before', task('recon'));
     await service.handle('child', 'chat.message', {});
-    const options = (service as unknown as { options: { client: { session: { messages: Function } } } }).options;
-    options.client.session.messages = async ({ sessionID }: { sessionID: string }) => {
+    const options = internalsOf(service).options;
+    options.client.session.messages = (async ({ sessionID }: { sessionID: string }) => {
       if (sessionID === 'child') throw new Error('usage read failed');
       return { data: [message('m1', 1000, 0, 0)] };
-    };
+    }) as never;
     await expect(service.checkBudget()).rejects.toThrow('usage read failed');
     expect(service.observed).toBe(1000);
     expect(service.usageSnapshot().total.incomplete).toBe(true);
@@ -297,7 +298,7 @@ describe('abort evidence', () => {
     const service = fakeService({ child: { parentID: 'root', agent: 'recon' } });
     await service.handle('root', 'tool.before', task('recon'));
     await service.handle('child', 'chat.message', {});
-    const session = (service as unknown as { options: { client: { session: { abort: Function; children: Function } } } }).options.client.session;
+    const session = internalsOf(service).options.client.session;
     const attempted: string[] = [];
     session.abort = async ({ sessionID }: { sessionID: string }) => { attempted.push(sessionID); if (sessionID === 'child') throw new Error('abort refused'); return { data: true }; };
     session.children = async () => { throw new Error('enumeration failed'); };
@@ -337,7 +338,7 @@ describe('G-V1 cross-round challenge binding', () => {
       get: async ({ sessionID }: { sessionID: string }) => ({ data: get ? await get(sessionID) : sessions[sessionID] }),
       messages: async ({ sessionID }: { sessionID: string }) => ({ data: sessionID === 'root' ? [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: service.audit.filter(r => r.op === 'dispatch.register').map(r => ({ type: 'tool', tool: 'task', callID: (r.detail as { callID: string }).callID, state: { metadata: { sessionId: 'child' } } })) }] : [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true })
     } };
-    const service = new ControlService({ client: client as never, budget: { maxModelCalls: 100, maxObservableTokens: 1000 },
+    const service = buildControlService({ client: client as never, budget: { maxModelCalls: 100, maxObservableTokens: 1000 },
       expiresAt: Date.now() + 60000, workdir: '/nonexistent', skillRoot: '/nonexistent',
       challenges: ['X', 'Y'].map(id => ({ id, title: null, target: null, reachability: null, materials: [], materialsDir: materials(id) })) });
     service.bindRoot('root');
@@ -405,7 +406,7 @@ describe('G-V1 cross-round challenge binding', () => {
     if (action === 'expire') s.bindings.get('root')!.expiresAt = 0;
     await expect(dispatch(s)).rejects.toThrow('denied:');
     // Inspect absence only for terminal cleanup; positive behaviour is asserted through dispatch above.
-    expect((s as unknown as { declarationRecords: Map<string, unknown> }).declarationRecords.get('root')).toBeUndefined();
+    expect(internalsOf(s).declarationRecords.get('root')).toBeUndefined();
   });
   it('T5 resume keeps topic; no/same declaration creates no pending, foreign/conflict preserves declaration', async () => {
     const s = fixture(); await assign(s); await dispatch(s); await bind(s);
@@ -458,7 +459,7 @@ describe('G-V1 cross-round challenge binding', () => {
     if (action === 'revoke') s.bindings.get('root')!.state = 'revoked';
     if (action === 'expire') s.bindings.get('root')!.expiresAt = 0;
     release.resolve(); await expect(binding).rejects.toThrow('denied:'); expect(s.bindings.has('child')).toBe(false);
-    expect((s as unknown as { pending: Map<string, unknown> }).pending.get('root')).toBeUndefined();
+    expect(internalsOf(s).pending.get('root')).toBeUndefined();
   });
   it('T9 stop while assign/task are queued behind an SDK wait rejects both without new state', async () => {
     const started = deferred(); const release = deferred();
@@ -469,7 +470,7 @@ describe('G-V1 cross-round challenge binding', () => {
     await s.stopAll('test'); release.resolve();
     await expect(binding).rejects.toThrow('denied:'); await expect(a).rejects.toThrow('denied:'); await expect(d).rejects.toThrow('denied:');
     expect(s.bindings.size).toBe(1);
-    expect((s as unknown as { declarationRecords: Map<string, unknown> }).declarationRecords.size).toBe(0);
+    expect(internalsOf(s).declarationRecords.size).toBe(0);
   });
 });
 
@@ -650,7 +651,7 @@ describe('ControlService http.request body_path integration', () => {
       }),
       abort: async () => ({ data: true })
     } };
-    const service = new ControlService({
+    const service = buildControlService({
       client: client as never, runId: 'bp-run', budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
       expiresAt: Date.now() + 60000, workdir: '/nonexistent', skillRoot: '/nonexistent',
       challenges: [

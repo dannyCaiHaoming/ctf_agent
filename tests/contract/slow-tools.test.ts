@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ControlService } from '../../apps/launcher/src/control-service.js';
+import { type ControlService } from '../../apps/launcher/src/control-service.js';
 import { JOB_OUTPUT_LIMIT } from '../../apps/launcher/src/job-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
@@ -9,6 +9,7 @@ import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfil
 import { listenHttp, type Handler } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { dispatchTranscript } from './helpers/bound-service.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 const fsGate = vi.hoisted(() => ({ suffix: '', entered: undefined as (() => void) | undefined, wait: undefined as Promise<void> | undefined }));
 vi.mock('node:fs/promises', async original => {
@@ -32,7 +33,7 @@ async function fixture(target?: string, expiresAt = Date.now() + 60000, maxToolJ
   }));
   const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { parentID: 'root', agent: sessionID.startsWith('eng') ? 'engineer' : 'recon' } }),
     messages: dispatchTranscript(() => c), children: async () => ({ data: [] }), abort: vi.fn(async (_input: { sessionID: string }): Promise<{ data: boolean }> => ({ data: true })) } };
-  const c: ControlService = new ControlService({ client: client as never, runId: 'run-fixture', budget: { maxModelCalls, maxObservableTokens: 10000, maxToolJobs, allowAsyncJobs: true, ...reconBudget }, expiresAt,
+  const c: ControlService = buildControlService({ client: client as never, runId: 'run-fixture', budget: { maxModelCalls, maxObservableTokens: 10000, maxToolJobs, allowAsyncJobs: true, ...reconBudget }, expiresAt,
     workdir: join(dir, 'opencode'), skillRoot: dir, challenges } as never); c.bindRoot('root'); temp.register(() => c.stopAll('cleanup'));
   async function bind(id: string, challenge = 'X', background = false) {
     const role = id.startsWith('eng') ? 'engineer' : 'recon';

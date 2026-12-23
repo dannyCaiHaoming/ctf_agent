@@ -4,6 +4,7 @@ import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {workbookView, workbookBase, workbookDelta, activeEntries, liveWorkbookEntries, invalidatedRefutations, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createWorkbookFixture, ASSUMED, OPEN_QUESTION, SCOPE, merge, rawEntry } from './helpers/workbook-fixtures.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // V19 B2b cross-slot invalidates: workbook writes, fold and full-challenge projections. Synthetic data only.
 // Per-case cleanup: each case gets its own registry and its own fixture (helpers/workbook-fixtures).
@@ -16,7 +17,7 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
   const SLOT_REFUSAL = 'invalidates is only accepted on facts entries and hypotheses with status supported';
   const EXEC = (service: ControlService, challenge = 'X', kind: 'http' | 'job' = 'http', suffix = '') => {
     const ref = `synthetic-${kind}-ref-${challenge}${suffix}`;
-    (service as any).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: (service as any).seq, bytes: Buffer.from('synthetic'), complete: true });
+    internalsOf(service).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: internalsOf(service).seq, bytes: Buffer.from('synthetic'), complete: true } as never);
     return ref;
   };
   const directScope = (call?: string, run = 'A', challenge = 'X', session = 'recon') => ({ run, challenge, session, ...(call === undefined ? {} : { call }) });

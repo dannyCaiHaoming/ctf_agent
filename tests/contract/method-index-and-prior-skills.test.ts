@@ -13,6 +13,7 @@ import {
   copyRealSkillsTo, createMethodIndexFixture, createSolverRefsFixture, lastPresentedDetail, nativeSkillLoad, presentContext, PRODUCT_DIR, recordDispatchText, REPO_ROOT, writeSkill
 } from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody } from './helpers/control-service-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 
 const BLOCKED_OAST_HOSTS = [
@@ -576,7 +577,7 @@ describe('Suite D2: non-Web domain Skills (reverse, misc, crypto) index expansio
       const { skillRoot, service } = makeFixture();
       await copyRealSkillsTo(skillRoot);
       const [named, ...rest] = refs;
-      (service as any).skills.recordDispatchText('solver-1', `Check the inputs first; see ${named}.md before choosing tools.`);
+      internalsOf(service).skills.recordDispatchText('solver-1', `Check the inputs first; see ${named}.md before choosing tools.`);
       const res = await prepare(service, 'solver-1', { messageID: 'sm1', placement: 'chat.message' });
       const block = parseBody(res).skill_references;
       expect(block.files.map((f: any) => `${f.name}/${f.file}`)).toEqual([`${name}/${named}.md`]);
@@ -588,7 +589,7 @@ describe('Suite D2: non-Web domain Skills (reverse, misc, crypto) index expansio
       expect(presentedDetail(service, 'solver-1').skill_references).toMatchObject({
         count: 1, targeted: true, files: [`${name}/${named}.md`], triggers: ['dispatch']
       });
-      expect((service as any).skills.sessionSkillLoads.size).toBe(0);
+      expect(internalsOf(service).skills['sessionSkillLoads'].size).toBe(0);
       expect(parseBody(await prepare(service, 'solver-2', { messageID: 's2m1', placement: 'chat.message' })).prior_skills).toBeUndefined();
     });
   }
@@ -662,7 +663,7 @@ describe('Suite D2: non-Web domain Skills (reverse, misc, crypto) index expansio
       count: 3, targeted: false, triggers: ['peer', 'peer', 'peer']
     });
     // The peer load never enters the receiving session's own load history.
-    expect((service as any).skills.sessionSkillLoads.get('solver-1')).toBeUndefined();
+    expect(internalsOf(service).skills['sessionSkillLoads'].get('solver-1')).toBeUndefined();
   });
 });
 

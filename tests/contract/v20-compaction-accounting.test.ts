@@ -5,13 +5,15 @@ import { extractCompactions, normalizeV2Messages, wrapV2Client } from '../../pac
 import {
   ModelReliabilityTracker, continuationSaturated, evaluateContextPressure, parseModelEvent, requestSaturated, type ModelCallRecord, type ModelReliabilityConfig
 } from '../../apps/launcher/src/model-reliability.js';
-import { ControlService, summarizeUsage, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { type ControlService, summarizeUsage, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
 import { assertOutputLimitAboveClosureFloor, hardeningBudget } from '../../apps/launcher/src/launch.js';
 import { CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS, hardeningBudgetError } from '../../apps/cli/src/composition/releaseProfile.js';
 import { Blocked } from '../../apps/launcher/src/blocked.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { internalsOf } from './helpers/control-service-internals.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 /** V20 §4.3 / §4.4 host side: compaction usage, tracker events, context pressure after a compaction, the admission gate and the resume refusal. */
 
@@ -266,7 +268,7 @@ function fixture(budget: Partial<RunBudget> = {}) {
   const state = { messages: [] as any[], compactions: undefined as CompactionRead[] | undefined };
   const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: agents.get(sessionID) } }),
     messages: async ({ sessionID }: any) => ({ data: state.messages, ...(state.compactions && sessionID === 'sx' ? { compactions: state.compactions } : {}) }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = new ControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000,
+  const service = buildControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000,
     budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 3, ...budget },
     challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: join(root, 'workspace/X/materials') }] });
   service.bindRoot('root');
@@ -282,7 +284,7 @@ function fixture(budget: Partial<RunBudget> = {}) {
     await service.handle('root', 'tool.after', { tool: 'task', callID, metadata: { sessionId: sid }, output: 'running' });
     await service.handle(sid, 'chat.message', { agent: role });
   };
-  const settle = (sid: string) => { for (const e of (service as any).executions.values()) if (e.childID === sid) e.state = 'completed'; };
+  const settle = (sid: string) => { for (const e of internalsOf(service).executions.values()) if (e.childID === sid) e.state = 'completed'; };
   const modelCall = (sid: string, body: Record<string, unknown> = {}) => service.handle(sid, 'model.call', { agent: 'domain-solver', provider: 'p', model: 'm', requestKind: 'primary', ...body }) as Promise<any>;
   const observed = (engineMaxTokens: unknown) => ({ requestMaxTokensObserved: true, engineMaxTokens });
   const resume = (sid: string, role = 'domain-solver') => service.handle('root', 'tool.before', { tool: 'task', callID: `r${++n}`, args: { subagent_type: role, task_id: sid, background: true } }) as Promise<any>;
@@ -433,7 +435,7 @@ describe('V20 D5: a saturated, never-compacted session is not resumed by task_id
     expect(DENIAL.length).toBeLessThanOrEqual(400);
     // The declaration is still there: a fresh dispatch is admitted with it, and no dispatch.resume was recorded.
     expect(f.service.audit.filter(r => r.op === 'dispatch.resume')).toEqual([]);
-    expect((f.service as any).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X' });
+    expect(internalsOf(f.service).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X' });
     // Other roles resuming a saturated session of theirs are refused as well.
     await f.dispatch('cr', 'recovery-critic');
     await f.modelCall('cr', { ...f.observed(1024), agent: 'recovery-critic' });
@@ -522,7 +524,7 @@ describe('V20: the role output cap clamps primary calls and never compaction cal
     expect(await f.modelCall('sx', { requestKind: undefined })).toMatchObject({ maxOutputTokens: 4096 });
     const compaction = await f.modelCall('sx', { requestKind: 'compaction' });
     expect(compaction.maxOutputTokens).toBe(100_000);
-    expect((f.service as any).admissionCaps.get(compaction.admitNo)).toBe(100_000);
+    expect(internalsOf(f.service).admissionCaps.get(compaction.admitNo)).toBe(100_000);
   });
 
   it('keeps compaction bounded by the remaining observable budget', async () => {

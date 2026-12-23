@@ -3,8 +3,9 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { vi } from 'vitest';
 import type { ControlOptions, RunBudget } from '../../../apps/launcher/src/control-service.js';
-import { createControlHarness, type HarnessChallengeSpec } from './control-service-harness.js';
+import { createControlHarness, type ControlHarnessOptions, type HarnessChallengeSpec } from './control-service-harness.js';
 import type { TempCleanup } from './temp-cleanup.js';
+import { internalsOf } from './control-service-internals.js';
 
 /**
  * Per-case fixtures for the V14 native dispatch path (task call registers the execution, the child's first message
@@ -30,6 +31,8 @@ export interface NativeFixtureOptions {
   onAudit?: ControlOptions['onAudit'];
   /** Default: a scripted `promptAsync` that resolves `{ data: undefined }`; false leaves the client without one. */
   promptAsync?: false | ((input: any) => Promise<unknown>);
+  /** Further harness options (injected clock, probe, limits, backend) forwarded as given; applied over the fields above. */
+  harness?: Partial<ControlHarnessOptions>;
 }
 
 const NATIVE_BUDGET = { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 10 };
@@ -47,7 +50,8 @@ export function createNativeFixture(temp: TempCleanup, o: NativeFixtureOptions) 
     ...(o.context !== undefined ? { context: o.context } : {}),
     ...(o.disabledRoles !== undefined ? { disabledRoles: o.disabledRoles as never } : {}),
     ...(o.onAudit !== undefined ? { onAudit: o.onAudit } : {}),
-    ...(promptAsync ? { client: { promptAsync } } : {})
+    ...(promptAsync ? { client: { promptAsync } } : {}),
+    ...o.harness
   });
   const c = h.service;
   let n = 0;
@@ -132,18 +136,18 @@ export function createSwitchFixture(temp: TempCleanup, o: { runId: string; budge
   });
   const { c } = f;
   /** The stored execution record of the latest dispatch of a child session (planted records included). */
-  const live = (child: string): any => [...(c as any).executions.values()].filter((e: any) => e.childID === child).at(-1);
+  const live = (child: string): any => [...internalsOf(c).executions.values()].filter((e: any) => e.childID === child).at(-1);
   const start = async (child: string, role = 'recovery-critic', resume = false) => {
     await f.dispatch(child, { role, resume });
     return live(child);
   };
   const note = (sid: string) => f.exec(sid, 'progress.note', { stage: 'recovery', route: 'redirect', summary: 'critic checked' });
-  const facts = (e: any) => (c as any).decisionFacts(e) as Record<string, unknown>;
-  const closure = () => (c as any).record('root', 'solver.closure', true, undefined, { challengeId: 'X', execution: 'synthetic', trigger: 'turn_wall_clock' });
+  const facts = (e: any) => internalsOf(c).decisionFacts(e) as Record<string, unknown>;
+  const closure = () => internalsOf(c).record('root', 'solver.closure', true, undefined, { challengeId: 'X', execution: 'synthetic', trigger: 'turn_wall_clock' });
   /** A session of a role that is not dispatched natively here, with its running execution. */
   const plant = (sid: string, role: string, challengeId: string | undefined = 'X', version?: string) => {
     c.bindings.set(sid, { sessionID: sid, role, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: f.options.expiresAt, state: 'active', boundAt: Date.now(), ...(challengeId ? { challengeId } : {}) } as never);
-    (c as any).executions.set(`ex-${sid}`, { ref: `ex-${sid}`, childID: sid, role, state: 'running', run: o.runId, parent: 'root', ...(challengeId ? { challengeId } : {}), ...(version ? { version } : {}), delivered: true, source: { status: 'conflict' } });
+    internalsOf(c).executions.set(`ex-${sid}`, { ref: `ex-${sid}`, childID: sid, role: role as never, state: 'running', run: o.runId, parent: 'root', ...(challengeId ? { challengeId } : {}), ...(version ? { version } : {}), delivered: true, source: { status: 'conflict' } as never } as never);
   };
   const project = async (sid: string, placement = 'chat.message', visibleVersion?: string) => {
     const res = await f.prepare(sid, placement, visibleVersion);
@@ -182,7 +186,7 @@ export function createBoundHostFixture(temp: TempCleanup, secret: string, {
   const { service, store } = h;
   const bind = (sessionID: string, role: 'domain-solver' | 'recovery-critic', challengeId?: string) => {
     service.bindings.set(sessionID, { sessionID, role, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: Date.now() + expiresInMs, state: 'active', boundAt: Date.now(), ...(challengeId ? { challengeId } : {}) });
-    (service as any).executions.set(`ex-${sessionID}`, { ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', mode: 'sync', run: 'A', parent: 'root', ...(challengeId ? { challengeId } : {}), delivered: true, source: { status: 'conflict' } });
+    internalsOf(service).executions.set(`ex-${sessionID}`, { ref: `ex-${sessionID}`, childID: sessionID, role, state: 'running', mode: 'sync', run: 'A', parent: 'root', ...(challengeId ? { challengeId } : {}), delivered: true, source: { status: 'conflict' } as never } as never);
   };
   for (const id of ids) bind(`solver-${id}`, 'domain-solver', id);
   bind('critic', 'recovery-critic');
@@ -192,6 +196,6 @@ export function createBoundHostFixture(temp: TempCleanup, secret: string, {
     const { text } = await service.handle(session, 'context.prepare', { placement: 'compacting' }) as { text: string };
     return { text, value: JSON.parse(text.slice(text.indexOf('\n') + 1)) as Record<string, any> };
   };
-  const resources = () => [...(service as any).resources.values()] as Array<{ tool: string; state: string; paced?: boolean; result?: string }>;
+  const resources = () => [...internalsOf(service).resources.values()] as Array<{ tool: string; state: string; paced?: boolean; result?: string }>;
   return { service, store: store!, call, context, resources };
 }

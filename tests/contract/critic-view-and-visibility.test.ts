@@ -3,14 +3,15 @@ import {mkdirSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {WORKBOOK_SLOTS} from '../../apps/launcher/src/experience-store.js';
-import {ControlService, type RunBudget} from '../../apps/launcher/src/control-service.js';
+import { type ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import {coordinatorBase, coordinatorDelta, coordinatorView as coordinatorProjection, workbookView, CRITIC_MAX_CHARS, CRITIC_LINE, CRITIC_CLOSED_QUESTION_LINE, COORDINATOR_MAX_CHARS} from '../../apps/launcher/src/workbook.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createWorkbookViewFixture, testedPremises as tested } from './helpers/workbook-view-fixture.js';
 import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
 import { withoutStopNotice } from './helpers/stop-notice.js';
 import { bindSession, storeIn } from './helpers/bound-service.js';
-import { CONTEXT_HEADER as HEADER } from './helpers/control-service-harness.js';
+import { CONTEXT_HEADER as HEADER, buildControlService } from './helpers/control-service-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Critic view (V17-P2): the r22 Recovery Critic view budget and entry-level delta rebuild, the r32 time reserve fact and Critic
 // redirect reminder, and the V19 B2b invalidated_refutations block. The other host-fact projections are in
@@ -39,14 +40,14 @@ function fixture({challenges = ['X', 'Y'], budget = {}, remainingMs = 30 * MIN, 
   const agents = new Map<string, string>();
   const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root', agent: agents.get(sessionID)}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
   const expiresAt = T0 + remainingMs;
-  const service = new ControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt,
+  const service = buildControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt,
     budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3, ...budget}, redactions: [RUN_SECRET],
     challenges: challenges.map(id => ({id, title: null, target: (id === 'X' ? xTarget : null) as never, reachability: null, materials: [], materialsDir: join(root, `workspace/${id}/materials`)})), ...extra});
   temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
   for (const c of challenges) for (const [sid, role] of [[`recon-${c}`, 'recon'], [`solver-${c}`, 'domain-solver']] as const) {
     bindSession(service, sid, role, c, expiresAt, T0);
-    if (running) (service as any).executions.set(`ex-${sid}`, {ref: `ex-${sid}`, childID: sid, role, state: 'running', run: 'A', parent: 'root', challengeId: c, delivered: true, source: {status: 'conflict'}});
+    if (running) internalsOf(service).executions.set(`ex-${sid}`, {ref: `ex-${sid}`, childID: sid, role, state: 'running', run: 'A', parent: 'root', challengeId: c, delivered: true, source: {status: 'conflict'} as never} as never);
   }
   bindSession(service, 'critic', 'recovery-critic', undefined, expiresAt, T0);
   let n = 0;
@@ -88,7 +89,7 @@ function fixture({challenges = ['X', 'Y'], budget = {}, remainingMs = 30 * MIN, 
       await service.handle(sid, 'chat.message', {agent: 'domain-solver'});
     };
   };
-  const settle = (sid: string) => { for (const e of (service as any).executions.values()) if (e.childID === sid) e.state = 'completed'; };
+  const settle = (sid: string) => { for (const e of internalsOf(service).executions.values()) if (e.childID === sid) e.state = 'completed'; };
   const dispatch = async (sid: string, challenge: string) => { await (await register(sid, challenge))(); settle(sid); };
   const resume = (sid: string) => service.handle('root', 'tool.before', {tool: 'task', callID: `r${++n}`, args: {subagent_type: 'domain-solver', task_id: sid, background: true}}) as Promise<any>;
   return {root, store, service, expiresAt, call, note, candidate, withdraw, criticNote, stop, read, remaining, advance, view, header, check, closures, fakePackages, rawEntry, register, dispatch, settle, resume,
@@ -189,7 +190,7 @@ describe('r32 §2.1: one time_reserve fact, instantaneous header vs one-way solv
     expect((await f.read()).timeReserve.X).toEqual(readReserve(false, 'no_candidate', 5 * MIN));
     // The running execution keeps its closure; nothing new is recorded.
     expect(await f.check('solver-X')).toMatch('solver closure');
-    expect((f.service as any).solverClosures.get('ex-solver-X').state).toBe('closure');
+    expect(internalsOf(f.service).solverClosures.get('ex-solver-X')!.state).toBe('closure');
     expect(f.closures()).toHaveLength(1);
   });
 
@@ -328,7 +329,7 @@ describe('r32 §2.3: progress.read timeReserve', () => {
     const single = fixture({budget: {solverClosureReserveMs: FULL}, remainingMs: 10 * MIN});
     expect((await single.read()).timeReserve.Y).toEqual({active: false, mode: 'full', effectiveReserveMs: FULL, fullReserveMs: FULL, remainingMs: 10 * MIN, remainingBeforeReserveMs: 2 * MIN});
     const off = fixture({budget: RESERVE, remainingMs: 5 * MIN});
-    (off.service as any).options.context = {workbook: false};
+    internalsOf(off.service).options.context = {workbook: false};
     expect((await off.read()).timeReserve).toEqual({X: readReserve(true, 'full', 5 * MIN), Y: readReserve(true, 'full', 5 * MIN)});
     // The closed workbook sends no workbook projection; progress.read is where the reserve stays visible.
     const projection = await off.service.handle('root', 'context.prepare', {placement: 'compacting'}) as any;
@@ -425,7 +426,7 @@ describe('r32 §2.4: Critic redirect with required_checks and no later domain-so
     const seq = lastCriticSeq(f);
     expect((await f.stop({challenge: 'X'})).warnings).toEqual([message('X', seq, 1), expect.stringContaining(`X: proposed candidates [${cand.id}]`)]);
     const refused = {origin: 'http://127.0.0.1:9', address: '127.0.0.1', port: 9, probeTimeoutMs: 100, source: 'solver-X'};
-    (f.service as any).reachability.refused('X', refused); clock += 10; (f.service as any).reachability.refused('X', refused);
+    internalsOf(f.service).reachability.refused('X', refused); clock += 10; internalsOf(f.service).reachability.refused('X', refused);
     await new Promise(resolve => setTimeout(resolve, 10));
     expect(f.service.targetUnreachableSnapshot().X?.active).toBe(true);
     expect((await f.stop({challenge: 'X'})).warnings).toEqual([expect.stringContaining(`X: proposed candidates [${cand.id}]`)]);
@@ -602,7 +603,7 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
   const HOST = {submission: null, packages: [], completions: [], executions: {}};
   const EXEC = (service: ControlService, challenge = 'X', kind: 'http' | 'job' = 'http') => {
     const ref = `synthetic-${kind}-ref-${challenge}-${Math.random().toString(36).slice(2)}`;
-    (service as any).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: `solver-${challenge}`, execution: `ex-solver-${challenge}`, resource: ref }, settled: true, seq: (service as any).seq, bytes: Buffer.from('synthetic'), complete: true });
+    internalsOf(service).outputSources.set(ref, { source: { kind, run: 'A', challenge, sessionID: `solver-${challenge}`, execution: `ex-solver-${challenge}`, resource: ref }, settled: true, seq: internalsOf(service).seq, bytes: Buffer.from('synthetic'), complete: true } as never);
     return ref;
   };
   const tested = (ref: string) => [{ statement: 'observed in execution output', status: 'tested', refs: [ref] }];

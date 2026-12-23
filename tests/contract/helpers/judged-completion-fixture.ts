@@ -1,9 +1,10 @@
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CompletionJudge } from '../../../apps/launcher/src/completion-tools.js';
-import { ControlService } from '../../../apps/launcher/src/control-service.js';
+
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import type { TempCleanup } from './temp-cleanup.js';
+import { buildControlService } from './control-service-harness.js';
 
 /**
  * Stage-1 fixture: challenge c1 (and optionally c2) with an exact-bytes completion judge for c1, a root transcript naming
@@ -36,7 +37,7 @@ export async function createJudgedFixture(temp: TempCleanup, oracleText: string,
     { id: 'c1', title: 'C1', target: null, materialsDir: mat1, materials: [], reachability: null },
     ...(extraChallenge ? [{ id: 'c2', title: 'C2', target: null, materialsDir: mat2, materials: [], reachability: null }] : []),
   ];
-  const service = new ControlService({
+  const service = buildControlService({
     client: {
       session: {
         get: async ({ sessionID }: { sessionID: string }) => ({ data: identities[sessionID] }),

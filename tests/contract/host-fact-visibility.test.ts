@@ -10,6 +10,7 @@ import { createSwitchFixture, createBoundHostFixture, type BoundHostOptions } fr
 import { messageOf, CONTEXT_HEADER as HEADER } from './helpers/control-service-harness.js';
 import { bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
 import { writeMethodSkillPair } from './helpers/skill-fixtures.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Host-fact visibility: the V12-3 intake/progress.read projections, the V14.1 switch projections (parallel_static_analysis,
 // async_jobs) and the r34 job.run quota. Synthetic data only; no model, no container, no network. Each section keeps its own
@@ -76,7 +77,7 @@ describe('V12-3 mechanical visibility', () => {
     // Refused creations, other callback tools, and records without a host-bound challenge never count.
     expect(await messageOf(f.call('solver-Y', 'callback.create', { protocol: 'tcp', responses: ['eA=='] }))).toBe('denied: callback respond disabled');
     await f.call('solver-X', 'callback.poll', { channel: x.channel });
-    const record = (sessionID: string, op: string, detail: unknown) => (f.service as any).record(sessionID, op, true, undefined, detail);
+    const record = (sessionID: string, op: string, detail: unknown) => internalsOf(f.service).record(sessionID, op, true, undefined, detail);
     record('critic', 'tool.execute', { tool: 'callback.create', challengeId: 'X' });
     record('solver-Y', 'tool.before', { tool: 'callback.create' });
     expect((await f.call('critic', 'progress.read')).callbackUsage).toEqual({ registeredByChallenge: { X: 2, Y: 1 }, totalRegistered: 3 });
@@ -94,7 +95,7 @@ function switchFixture({ budget = {} as Partial<RunBudget>, workbook = true, dis
   const warnings = async (role = SOLVER, extra: object = {}): Promise<string[] | undefined> => {
     const reply = await f.assign(role, extra);
     expect(reply.challenge).toBe('X');
-    expect((f.c as any).declarationRecords.get('root').get(role)?.challenge).toBe('X');
+    expect(internalsOf(f.c).declarationRecords.get('root')!.get(role as never)?.challenge).toBe('X');
     const audited = f.c.audit.filter(r => r.op === 'assign').at(-1)!.detail as { role: string; warnings?: string[] };
     expect(audited.role).toBe(role);
     expect(audited.warnings).toEqual(reply.warnings);
@@ -111,7 +112,7 @@ describe('V14.1 intake.parallel_static_analysis', () => {
     const off = await f.project('root');
     expect(Object.keys(off.body.intake)).toEqual(['deployment', 'callback', 'challenges']);
     expect(off.text).not.toContain('parallel_static_analysis');
-    const intakeHash = (g: ReturnType<typeof switchFixture>, version: string) => (g.c as any).context.state.coordinatorBases.get('root').get(version).intakeHash as string;
+    const intakeHash = (g: ReturnType<typeof switchFixture>, version: string) => internalsOf(g.c).context.state.coordinatorBases.get('root')!.get(version)!.intakeHash as string;
     const hash = intakeHash(f, off.res.version);
     expect(hash).toMatch(/^[0-9a-f]{64}$/);
     f.options.budget.allowParallelStaticAnalysis = false;
@@ -164,7 +165,7 @@ describe('V14.1 state.async_jobs', () => {
     const off = await f.project('s');
     expect(off.body.mode).toBe('full');
     expect(off.body.state).not.toHaveProperty('async_jobs');
-    const hashes = (version: string) => (f.c as any).context.state.contextBases.get('s').get(version).state as Record<string, string>;
+    const hashes = (version: string) => internalsOf(f.c).context.state.contextBases.get('s')!.get(version)!.state as Record<string, string>;
     f.options.budget.allowAsyncJobs = false;
     expect((await f.project('s', 'tool.execute.after', off.res.version)).res).toEqual({ version: off.res.version, unchanged: true });
     f.options.budget.allowAsyncJobs = true;
@@ -233,9 +234,9 @@ function quotaFixture({maxToolJobs = 3 as number | null, context = {} as Record<
     return JSON.parse(text.slice(HEADER.length)).state.budget;
   };
   const progress = () => call('root', 'progress.read', {});
-  const presentFiles = (challenge: string, ...files: string[]) => (service as any).record(`recon-${challenge}`, 'context.presented', true, undefined,
+  const presentFiles = (challenge: string, ...files: string[]) => internalsOf(service).record(`recon-${challenge}`, 'context.presented', true, undefined,
     {challenge, delivery: 'model_request', skill_references: {count: files.length, files}});
-  const facts = (challenge = 'X') => (service as any).decisionFacts((service as any).executions.get(`ex-recon-${challenge}`));
+  const facts = (challenge = 'X') => internalsOf(service).decisionFacts(internalsOf(service).executions.get(`ex-recon-${challenge}`) as never);
   return {service, call, note, job, budget, progress, presentFiles, facts};
 }
 

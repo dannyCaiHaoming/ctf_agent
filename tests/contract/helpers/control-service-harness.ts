@@ -86,6 +86,12 @@ export interface ControlHarnessOptions {
   };
 }
 
+/**
+ * `tests/contract` 唯一直接呼叫建構子的地方。刻意不補任何預設值：建構拒絕、缺省選項與自訂 client 的案例靠「沒給就是沒給」成立，
+ * 補了預設值會讓負向測試誤過。
+ */
+export const buildControlService = (options: ControlOptions): ControlService => new ControlService(options);
+
 const normalizeTarget = (target: HarnessTarget | null | undefined) => {
   if (target === undefined || target === null) return null;
   if (typeof target !== 'string') return target;
@@ -184,7 +190,7 @@ export function createControlHarness(temp: TempCleanup, options: ControlHarnessO
     ...(options.effectiveAllowedModels !== undefined ? { effectiveAllowedModels: options.effectiveAllowedModels } : {}),
     ...(options.modelContextLimits !== undefined ? { modelContextLimits: options.modelContextLimits } : {})
   } satisfies ControlOptions;
-  const service = new ControlService(serviceOptions);
+  const service = buildControlService(serviceOptions);
   temp.register(() => service.stopAll('test end'));
   if (options.bindRoot !== false) service.bindRoot('root');
 

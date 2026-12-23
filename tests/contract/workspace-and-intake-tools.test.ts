@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ControlService, ROLES, type Role } from '../../apps/launcher/src/control-service.js';
+import { type ControlService, ROLES, type Role } from '../../apps/launcher/src/control-service.js';
 import type { ArtifactPublisher } from '../../apps/launcher/src/artifact-tools.js';
 import { LocalPassiveCallbackBackend } from '../../apps/launcher/src/callback-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
@@ -18,6 +18,8 @@ import type { ToolContent } from '../../apps/opencode-plugin/src/index.js';
 import { agentPermission, createPluginHarness, readProductConfig, requiredKeys, ruleEffect, schemaKeys } from './helpers/v2-plugin-test-harness.js';
 import { listenHttp, realTempDir, trackedCallbackManager } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { internalsOf } from './helpers/control-service-internals.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 // Workspace / intake tool contracts (V17-P6): workspace.read/write/list/search/diff (G-V3), workspace.view plumbing,
 // intake challenge.list/read, CAP-2 directory trailing slashes and the MVP-1 preview() prefix-only UTF-8 rule.
@@ -508,7 +510,7 @@ async function viewFixture() {
     get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: 'root', agent: roles.get(sessionID) } }),
     children: async () => ({ data: [] }), messages: async () => ({ data: [] }), abort: async () => ({ data: true })
   } };
-  const service = new ControlService({ client: client as never, runId: 'view-test', challenges,
+  const service = buildControlService({ client: client as never, runId: 'view-test', challenges,
     budget: { maxModelCalls: 100, maxObservableTokens: 100000, allowParallelStaticAnalysis: true }, expiresAt: Date.now() + 60000,
     workdir: join(dir, 'opencode'), skillRoot: join(dir, 'skills'), redactions: ['PRIVATE_SENTINEL'] });
   temp.register(() => service.stopAll('test cleanup'));
@@ -661,7 +663,7 @@ describe('workspace.view plumbing only (no model visibility or reading claim)', 
 
   it('does not deliver an attachment if the caller cancels during published snapshot resolution', async () => {
     const f = await viewFixture(); const p = await f.publish(); const abort = new AbortController();
-    const publisher = (f.service as unknown as { publications: ArtifactPublisher }).publications;
+    const publisher = internalsOf(f.service).publications;
     const original = publisher.bytes.bind(publisher);
     publisher.bytes = async (...args: Parameters<ArtifactPublisher['bytes']>) => {
       const fixed = await original(...args);
@@ -716,7 +718,7 @@ function service(roles: Record<string, string> = { kid: 'intake' }) {
   const sessions = Object.fromEntries(Object.entries(roles).map(([id, agent]) => [id, { parentID: 'root', agent }]));
   const client = { session: { get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, ...sessions[sessionID] } }),
     children: async () => ({ data: [] }), messages: async ({ sessionID }: { sessionID: string }) => ({ data: sessionID === 'root' ? [{ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: s.audit.filter(r => r.op === 'dispatch.register').map(r => { const callID = (r.detail as { callID: string }).callID; return { type: 'tool', tool: 'task', callID, state: { metadata: { sessionId: callID.slice(2) } } }; }) }] : [] }), abort: async () => ({ data: true }) } };
-  const s = new ControlService({ client: client as never, budget: { maxModelCalls: 10, maxObservableTokens: 1000 }, expiresAt: Date.now() + 60000,
+  const s = buildControlService({ client: client as never, budget: { maxModelCalls: 10, maxObservableTokens: 1000 }, expiresAt: Date.now() + 60000,
     workdir: '/nonexistent', skillRoot: '/nonexistent', challenges });
   s.bindRoot('root');
   return s;

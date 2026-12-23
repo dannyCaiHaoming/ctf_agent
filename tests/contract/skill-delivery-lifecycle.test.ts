@@ -5,6 +5,7 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { makeControlFixture } from './helpers/dispatch-control-fixture.js';
 import { createMethodIndexFixture, eightReferences, recordDispatchText, recordSkillLoad, writeSkill } from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody } from './helpers/control-service-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Skill delivery lifecycle (V17-P4): dispatch-triggered delivery without a load (method-index Suite G), peer-triggered delivery from a
 // same-challenge working-role load (Suite H), and MVP-1 §2.2.4 three-stage skill_references delivery with the post-redirect hint reset.
@@ -69,7 +70,7 @@ describe('Suite G: dispatch-triggered delivery without a skill load (r10 discret
     const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
     dispatchText(service, 'recon-1', 'use xxe-and-xml-parsers');
     expect(files(await next(service, 'recon-1', full.version, 'c1'))).toEqual(['synth-web/xxe-and-xml-parsers.md']);
-    expect((service as any).skills.sessionSkillLoads.size).toBe(0);
+    expect(internalsOf(service).skills['sessionSkillLoads'].size).toBe(0);
     // A later same-challenge same-role session still gets no prior_skills: nothing was ever loaded.
     const first2 = await prepare(service, 'recon-2', { messageID: 'm1', placement: 'chat.message' });
     expect(parseBody(first2).prior_skills).toBeUndefined();
@@ -103,7 +104,7 @@ describe('Suite H: peer-triggered delivery from a same-challenge working-role lo
       .toEqual({ count: 0, bytes: 0, targeted: false, files: [], triggers: [] });
     // One-shot for the receiving session; the peer load never enters its own load history.
     // (The model.call above moves the version, so the next projection is a delta; assert no block, not unchanged.)
-    expect((service as any).skills.sessionSkillLoads.get('solver-1')).toBeUndefined();
+    expect(internalsOf(service).skills['sessionSkillLoads'].get('solver-1')).toBeUndefined();
     expect(parseBody(await next(service, 'solver-1', solverFull.version, 'c2')).skill_references).toBeUndefined();
   });
 
@@ -165,7 +166,7 @@ describe('MVP-1 §2.2.4: skill_references 3-stage delivery & post-redirect hint 
     const prep1 = await service.handle('solver-1', 'context.prepare', { placement: 'chat.message', messageID: 'm1' }) as any;
     expect(JSON.parse(prep1.text.slice('[CTF investigation context]\n'.length)).skill_references.files.map((f: any) => f.file))
       .toEqual(['guide-one.md']);
-    expect((service as any).skills.skillReferencesDelivered.get('solver-1')).toBeUndefined();
+    expect(internalsOf(service).skills['skillReferencesDelivered'].get('solver-1')).toBeUndefined();
 
     // Failed model.call clears pending so next context.prepare re-delivers.
     await expect(service.handle('solver-1', 'model.call', {
@@ -186,7 +187,7 @@ describe('MVP-1 §2.2.4: skill_references 3-stage delivery & post-redirect hint 
       agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID: 'm2',
       contextDeliveries: [{ version: prep2.version, placement: 'chat.message', messageID: 'm2' }]
     });
-    expect([...(service as any).skills.skillReferencesDelivered.get('solver-1').get('skill-alpha').files]).toEqual(['guide-one.md']);
+    expect([...internalsOf(service).skills['skillReferencesDelivered'].get('solver-1')!.get('skill-alpha')!.files]).toEqual(['guide-one.md']);
 
     // Subsequent prepare (budget count delta, then same version) does not resend committed file.
     const delta1 = await service.handle('solver-1', 'context.prepare', {
@@ -205,8 +206,8 @@ describe('MVP-1 §2.2.4: skill_references 3-stage delivery & post-redirect hint 
     aborted.abort();
     await expect(service.handle('solver-2', 'context.prepare', { placement: 'chat.message', messageID: 'm3' }, aborted.signal))
       .rejects.toThrow('denied: rpc abandoned');
-    expect((service as any).skills.skillReferencesPending.get('solver-2')).toBeUndefined();
-    expect((service as any).skills.skillReferencesDelivered.get('solver-2')).toBeUndefined();
+    expect(internalsOf(service).skills['skillReferencesPending'].get('solver-2')).toBeUndefined();
+    expect(internalsOf(service).skills['skillReferencesDelivered'].get('solver-2')).toBeUndefined();
 
     // Parallel tool.execute.after projections before model.call suppress duplicate assembly.
     const full2 = await service.handle('solver-2', 'context.prepare', { placement: 'chat.message', messageID: 'm3' }) as any;
@@ -228,8 +229,8 @@ describe('MVP-1 §2.2.4: skill_references 3-stage delivery & post-redirect hint 
     // compacting clears both committed and pending and never marks delivery: 'compaction_context' as having delivered refs.
     const compact = await service.handle('solver-2', 'context.prepare', { placement: 'compacting' }) as any;
     expect(JSON.parse(compact.text.slice('[CTF investigation context]\n'.length)).skill_references).toBeUndefined();
-    expect((service as any).skills.skillReferencesDelivered.get('solver-2')).toBeUndefined();
-    expect((service as any).skills.skillReferencesPending.get('solver-2')).toBeUndefined();
+    expect(internalsOf(service).skills['skillReferencesDelivered'].get('solver-2')).toBeUndefined();
+    expect(internalsOf(service).skills['skillReferencesPending'].get('solver-2')).toBeUndefined();
 
     const afterCompact = await service.handle('solver-2', 'context.prepare', { placement: 'chat.message', messageID: 'm4' }) as any;
     expect(JSON.parse(afterCompact.text.slice('[CTF investigation context]\n'.length)).skill_references.files.map((f: any) => f.file))

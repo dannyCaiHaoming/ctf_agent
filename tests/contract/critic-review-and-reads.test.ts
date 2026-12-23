@@ -5,18 +5,16 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { ArtifactPublisher, type ArtifactSource } from '../../apps/launcher/src/artifact-tools.js';
 import { HttpRefused } from '../../apps/launcher/src/http-tools.js';
-import {
-  buildCriticHistory, ControlDenied, ControlService, CRITIC_ARTIFACT_PAGE_BYTES, CRITIC_HISTORY_MAX_BYTES, CRITIC_SETTLED_READ_GENERIC_HINT, fitCriticHistory,
-  sanitizeCriticArtifactText, SOLVER_TOOLS, type CriticHistoryProjectionEntry, type RunBudget
-} from '../../apps/launcher/src/control-service.js';
+import { buildCriticHistory, ControlDenied, type ControlService, CRITIC_ARTIFACT_PAGE_BYTES, CRITIC_HISTORY_MAX_BYTES, CRITIC_SETTLED_READ_GENERIC_HINT, fitCriticHistory, sanitizeCriticArtifactText, SOLVER_TOOLS, type CriticHistoryProjectionEntry, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
 import { digest } from '../../apps/launcher/src/investigation-context.js';
 import { agentPermission, createPluginHarness, readProductConfig, mockDecisionFacts } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
-import { messageOf, jsonBytes } from './helpers/control-service-harness.js';
+import { messageOf, jsonBytes, buildControlService } from './helpers/control-service-harness.js';
 import { bindWorking, createStubService, createToolCaller, dispatchTranscript, storeIn } from './helpers/bound-service.js';
+import { internalsOf, replaceInternal, spyOnInternal } from './helpers/control-service-internals.js';
 
 // Recovery Critic review and reads (V17-P2): V8-2 critic_history, bytesForRun, Critic artifact.read and sanitize; V9-2 zero-note
 // Critic and V9-3 unpublished-resource hint; V14-2C opt-in settled-output reads. The zero-note reminder at challenge.assign, the r35
@@ -54,7 +52,7 @@ function historyFixture({ workbook = true, store = true, loaded = ['X', 'Y'], re
     return { res, body: res.text === undefined ? undefined : JSON.parse((res.text as string).slice(HEADER.length)) };
   };
   const publishedDir = join(root, 'published-store');
-  const publications = (service as any).publications as ArtifactPublisher;
+  const publications = internalsOf(service).publications as ArtifactPublisher;
   const publish = (bytes: Buffer | string, challenge = 'X', run = 'A') => publications.publish(publishedDir, source(run, challenge), Buffer.from(bytes), true, {}, () => {});
   const read = (args: Record<string, unknown>) => call('critic', 'artifact.read', args);
   return { root, service, store: experienceStore, call, fact, criticNote, prepare, publish, read, publishedDir };
@@ -70,9 +68,9 @@ describe('V8-2 critic_history projection', () => {
     expect(before.body.mode).toBe('full');
     expect(before.body).not.toHaveProperty('critic_history');
     // Without history the version covers the workbook and (V18) the host_facts block only: no history hash is part of it.
-    const bases = (f.service as any).context.state.coordinatorBases.get('critic').get(before.res.version);
-    expect(Object.keys(bases).sort()).toEqual(['base', 'hostFactsHash']);
-    expect(before.res.version).toBe(digest({ workbook: bases.base.hash, host_facts: bases.hostFactsHash }));
+    const bases = internalsOf(f.service).context.state.coordinatorBases.get('critic')!.get(before.res.version);
+    expect(Object.keys(bases as object).sort()).toEqual(['base', 'hostFactsHash']);
+    expect(before.res.version).toBe(digest({ workbook: bases!.base.hash, host_facts: bases!.hostFactsHash }));
     expect(bases).not.toHaveProperty('criticHistoryHash');
 
     await f.criticNote({ challenge: 'X' });
@@ -95,7 +93,7 @@ describe('V8-2 critic_history projection', () => {
 
   it('keeps the newest four notes per active challenge plus one bucket of notes naming none, in seq order with the fixed entry shape', async () => {
     const f = historyFixture({ loaded: ['X', 'Y', 'Z'] });
-    (f.service as any).executions.delete('ex-solver-Z'); // no execution and no workbook entry: not in the projection
+    internalsOf(f.service).executions.delete('ex-solver-Z'); // no execution and no workbook entry: not in the projection
     await f.fact('X'); await f.fact('Y');
     for (let i = 0; i < 6; i++) {
       await f.criticNote({ challenge: 'X', summary: `x${i}`, ...(i === 5 ? { reviewed_ids: [9, 3], required_checks: ['check one'], blocker: 'b', nextAction: 'n' } : {}) });
@@ -121,9 +119,9 @@ describe('V8-2 critic_history projection', () => {
     await expect(f.prepare('critic', first.res.version)).resolves.toMatchObject({ res: { version: first.res.version, unchanged: true } });
 
     // A Critic note also moves the workbook's own review provenance; pin that provenance to isolate a history-only change.
-    const workbookHash = () => [...(f.service as any).context.state.coordinatorBases.get('critic').values()].at(-1).base.hash;
+    const workbookHash = () => [...internalsOf(f.service).context.state.coordinatorBases.get('critic')!.values()].at(-1)!.base.hash;
     const hash = workbookHash();
-    const provenance = vi.spyOn(f.service as any, 'auditProvenance').mockReturnValue((f.service as any).auditProvenance('A', 'X', f.store!.allRecords('A', 'X')));
+    const provenance = spyOnInternal(f.service, 'auditProvenance').mockReturnValue(internalsOf(f.service).auditProvenance('A', 'X', f.store!.allRecords('A', 'X')));
     await f.criticNote({ challenge: 'X', summary: 'second' });
     const delta = await f.prepare('critic', first.res.version);
     expect(workbookHash()).toBe(hash);
@@ -166,7 +164,7 @@ describe('V8-2 critic_history projection', () => {
     expect(presented(f.service).at(-1)).toMatchObject({ mode: 'full', critic_history_count: 1 });
     await f.fact('X', 'workbook only');
     const version = (await f.prepare('critic', base.res.version)).res.version;
-    const prepared = [...(f.service as any).context.state.contextPrepared.get('critic').values()].at(-1) as any;
+    const prepared = [...internalsOf(f.service).context.state.contextPrepared.get('critic')!.values()].at(-1) as any;
     expect(prepared).toMatchObject({ version, mode: 'delta' });
     expect(prepared).not.toHaveProperty('critic_history_count');
     expect(JSON.stringify(presented(f.service))).not.toContain('AUDIT-MARKER-SUMMARY');
@@ -424,7 +422,7 @@ function criticFixture({ workbook = true, store = true, ids = ['X', 'Y'] as read
     children: async () => ({ data: [] }),
     abort: async () => ({ data: true })
   } };
-  service = new ControlService({
+  service = buildControlService({
     client: client as never, runId: 'A', ...(experienceStore ? { experienceStore } : {}), workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
     context: { workbook }, expiresAt: Date.now() + 30 * 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, modelRequestTimeoutMs: 1000, ...budget },
     challenges: ids.map(id => {
@@ -438,15 +436,15 @@ function criticFixture({ workbook = true, store = true, ids = ['X', 'Y'] as read
   for (const id of ids) bindWorking(service, `solver-${id}`, 'domain-solver', id, Date.now() + 20 * 60_000);
   const { call } = createToolCaller(service);
   const closure = (challenge: string, trigger: 'turn_model_calls' | 'turn_wall_clock' | 'stagnation' | 'time_reserve' = 'turn_wall_clock') =>
-    (service as any).record(`solver-${challenge}`, 'solver.closure', true, undefined, { challengeId: challenge, execution: `ex-solver-${challenge}`, trigger });
+    internalsOf(service).record(`solver-${challenge}`, 'solver.closure', true, undefined, { challengeId: challenge, execution: `ex-solver-${challenge}`, trigger });
   /** Dispatches a Recovery Critic through the native admission path (no challenge binding). */
   const critic = async (sid = 'critic', background = false) => {
     agents.set(sid, 'recovery-critic');
     await service.handle('root', 'tool.before', { tool: 'task', callID: `dispatch-${sid}`, args: { subagent_type: 'recovery-critic', background } });
     await service.handle(sid, 'chat.message', { agent: 'recovery-critic', messageID: `u-${sid}` });
   };
-  const execution = (sid: string) => [...(service as any).executions.values()].find((e: any) => e.childID === sid) as any;
-  const facts = (sid = 'critic') => (service as any).decisionFacts(execution(sid)) as Record<string, unknown>;
+  const execution = (sid: string) => [...internalsOf(service).executions.values()].find((e: any) => e.childID === sid) as any;
+  const facts = (sid = 'critic') => internalsOf(service).decisionFacts(execution(sid)) as Record<string, unknown>;
   const note = (sid: string, extra: Record<string, unknown> = {}) => call(sid, 'progress.note', { stage: 'recovery', route: 'redirect', summary: 'critic checked', ...extra });
   return { root, service, call, closure, critic, execution, facts, note, store: experienceStore };
 }
@@ -464,7 +462,7 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
     await g.call('solver-Y', 'recon.note', { slot: 'candidate', text: 'synthetic candidate', status: 'proposed' });
     g.closure('X'); g.closure('Y'); g.closure('Y');
     await g.critic();
-    expect((g.service as any).closuresSinceReview('Y')).toBe(2);
+    expect(internalsOf(g.service).closuresSinceReview('Y')).toBe(2);
     expect(g.facts()).toMatchObject({ criticNotesWritten: 0, closuresSinceReview: 1, criticReviewRecommended: true });
   });
 
@@ -507,11 +505,11 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
   it('a Critic execution that never got a child session also wrote nothing; other roles never carry the field', async () => {
     const f = criticFixture();
     f.closure('X');
-    const solver = (f.service as any).decisionFacts(f.execution('solver-X'));
+    const solver = internalsOf(f.service).decisionFacts(f.execution('solver-X'));
     expect(solver).toMatchObject({ closuresSinceReview: 1, criticReviewRecommended: true });
     expect(solver).not.toHaveProperty('criticNotesWritten');
     const unstarted = { ...f.execution('solver-X'), role: 'recovery-critic', childID: undefined, challengeId: undefined };
-    expect((f.service as any).decisionFacts(unstarted)).toMatchObject({ criticNotesWritten: 0, closuresSinceReview: 1 });
+    expect(internalsOf(f.service).decisionFacts(unstarted)).toMatchObject({ criticNotesWritten: 0, closuresSinceReview: 1 });
   });
 
   it.each([false, true])('a reliability isolation hands the facts back to the Coordinator (background=%s), and a fresh Critic can be dispatched', async background => {
@@ -534,7 +532,7 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
     await f.critic('critic-2');
     await f.note('critic-2', { challenge: 'X' });
     expect(f.facts('critic-2')).not.toHaveProperty('criticNotesWritten');
-    expect((f.service as any).decisionFacts(f.execution('solver-X'))).not.toHaveProperty('criticReviewRecommended');
+    expect(internalsOf(f.service).decisionFacts(f.execution('solver-X'))).not.toHaveProperty('criticReviewRecommended');
   });
 
   it('the plugin renders critic_notes_written=0 before the review signals, and nothing for any other value', async () => {
@@ -591,7 +589,7 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
     await f.critic();
     await f.call('solver-X', 'http.request', { url: `${target}/` });
     await f.call('solver-X', 'job.run', { argv: [process.execPath, '-e', "console.log('job output')"], timeout_ms: 10_000 });
-    const outputs = [...(f.service as any).outputSources.entries()] as Array<[string, { source: ArtifactSource }]>;
+    const outputs = [...internalsOf(f.service).outputSources.entries()] as Array<[string, { source: ArtifactSource }]>;
     expect(outputs.map(([, o]) => o.source.kind).sort()).toEqual(['http', 'job']);
     for (const [ref] of outputs) expect(await messageOf(f.call('critic', 'artifact.read', { ref }))).toBe(HINT);
 
@@ -613,7 +611,7 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
   it('another run, a challenge outside this run, an unknown ref and any other failure keep the same generic refusal', async () => {
     const f = criticFixture({ ids: ['X'] });
     await f.critic();
-    const outputs = (f.service as any).outputSources as Map<string, unknown>;
+    const outputs = internalsOf(f.service).outputSources as Map<string, unknown>;
     const add = (ref: string, s: ArtifactSource) => outputs.set(ref, { source: s, settled: true, seq: 1 });
     add('same-run', source('job', 'A', 'X'));
     add('other-run', source('http', 'B', 'X'));
@@ -624,7 +622,7 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
       expect(await messageOf(f.call('critic', 'artifact.read', { ref })), JSON.stringify(ref)).toBe(GENERIC);
 
     // A published artifact whose stored bytes changed is refused generically, not described as unpublished.
-    const dir = join(f.root, 'published-store'), publications = (f.service as any).publications as ArtifactPublisher;
+    const dir = join(f.root, 'published-store'), publications = internalsOf(f.service).publications as ArtifactPublisher;
     const { ref } = await publications.publish(dir, source('job', 'A', 'X'), Buffer.from('body'), true, {}, () => {});
     writeFileSync(join(dir, `${ref}.bin`), 'BODY');
     expect(await messageOf(f.call('critic', 'artifact.read', { ref }))).toBe(GENERIC);
@@ -634,7 +632,7 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
 
     const none = criticFixture({ ids: [] });
     await none.critic();
-    (none.service as any).outputSources.set('same-run', { source: source('job', 'A', 'X'), settled: true, seq: 1 });
+    internalsOf(none.service).outputSources.set('same-run', { source: source('job', 'A', 'X'), settled: true, seq: 1 } as never);
     expect(await messageOf(none.call('critic', 'artifact.read', { ref: 'same-run' }))).toBe(GENERIC);
   });
 
@@ -647,7 +645,7 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
     expect(agentPermission(config, 'recovery-critic', 'ctf_artifact_read')).toBe('allow');
     for (const tool of ['ctf_artifact_publish', 'ctf_package_publish', 'ctf_job_run', 'ctf_http_request']) expect(agentPermission(config, 'recovery-critic', tool), tool).not.toBe('allow');
     const f = criticFixture({ ids: ['X'] });
-    expect((f.service as any).options.budget).not.toHaveProperty('allowCriticSettledOutputRead');
+    expect(internalsOf(f.service).options.budget).not.toHaveProperty('allowCriticSettledOutputRead');
     await f.critic();
     await expect(f.service.handle('critic', 'tool.before', { tool: 'ctf_artifact_read', callID: 'b-read', args: {} })).resolves.toMatchObject({ allowed: true });
     for (const tool of ['ctf_artifact_publish', 'ctf_job_run'])
@@ -746,7 +744,7 @@ describe('V14-2C Recovery Critic reads of settled output: on', { timeout: 20_000
 
   it('items of a batch that ran to its end are readable; those of an aborted batch are not, although one had answered', async () => {
     const f = await critic({ allowHttpBatch: true });
-    const url = (f.c as any).options.challenges[0].target.url as string;
+    const url = internalsOf(f.c).options.challenges![0]!.target!.url as string;
     const batch = (paths: string[], timeout_ms: number) => f.exec('s', 'http.batch', { requests: paths.map(path => ({ url: `${url}/${path}` })), timeout_ms });
     const whole = await batch(['one', 'two'], 10_000);
     expect(await f.read({ ref: whole.results[1].resource, challenge: 'X' })).toMatchObject({ sourceKind: 'http', data: expect.stringContaining('body two') });
@@ -762,19 +760,19 @@ describe('V14-2C Recovery Critic reads of settled output: on', { timeout: 20_000
     { late: false, batchResult: 'completed' },
   ])('a batch with a timed-out item settles as $batchResult (deadline passed: $late)', async ({ late, batchResult }) => {
     const f = await critic({ allowHttpBatch: true });
-    const url = (f.c as any).options.challenges[0].target.url as string;
-    const real = (f.c as any).httpAdapter.bind(f.c);
+    const url = internalsOf(f.c).options.challenges![0]!.target!.url as string;
+    const real = internalsOf(f.c).httpAdapter.bind(f.c);
     let answered: Promise<unknown> | undefined;
-    (f.c as any).httpAdapter = (...args: unknown[]) => {
+    replaceInternal(f.c, 'httpAdapter', ((...args: Parameters<typeof real>) => {
       const made = real(...args);
       return { ...made, adapter: { request: async (input: { url: string }, operation: { deadline: number }) => {
-        if (!input.url.endsWith('/hold')) return (answered = made.adapter.request(input, operation));
+        if (!input.url.endsWith('/hold')) return (answered = made.adapter.request(input, operation as never));
         await answered;
         // 同步忙等：回到事件迴圈之前整批計時器無法觸發。
         while (late && Date.now() < operation.deadline) { /* spin */ }
         throw new HttpRefused('timeout');
       } } };
-    };
+    }) as never);
     const reply = await f.exec('s', 'http.batch', { requests: ['one', 'hold'].map(path => ({ url: `${url}/${path}` })), timeout_ms: 1500 });
     expect(reply.results[1]).toEqual({ ok: false, error: 'timeout' });
     expect(f.c.resourceSnapshot().filter(r => r.tool === 'http.batch').map(r => r.result)).toEqual([batchResult]);
@@ -788,7 +786,7 @@ describe('V14-2C Recovery Critic reads of settled output: on', { timeout: 20_000
     const http = await f.http('s', 'plain');
     const { job } = await f.job('s', "process.stdout.write('x')");
     const { job: running } = await f.job('s', 'setInterval(() => {}, 1000)', { wait_ms: 0 });
-    const outputs = (f.c as any).outputSources as Map<string, any>;
+    const outputs = internalsOf(f.c).outputSources as Map<string, any>;
     outputs.set('other-run', { ...outputs.get(http), source: { ...outputs.get(http).source, run: 'another' } });
     outputs.set('other-kind', { ...outputs.get(http), source: { ...outputs.get(http).source, kind: 'file' } });
     outputs.set('outside', { ...outputs.get(http), source: { ...outputs.get(http).source, challenge: 'Q' } });
@@ -816,11 +814,11 @@ describe('V14-2C Recovery Critic reads of settled output: on', { timeout: 20_000
   it('a cleanup that was ever unknown, or a cancelled call, leaves the output unreadable even after a late confirmation', async () => {
     const f = await critic({ allowAsyncJobs: true });
     const { job } = await f.job('s', 'setInterval(() => {}, 1000)', { wait_ms: 0 });
-    const resource = [...(f.c as any).resources.values()].find((r: any) => r.job === job);
-    (f.c as any).settleResource(resource, 'cleanup_unknown');
+    const resource = [...internalsOf(f.c).resources.values()].find((r: any) => r.job === job);
+    internalsOf(f.c).settleResource(resource as never, 'cleanup_unknown');
     expect(await messageOf(f.read({ ref: job, challenge: 'X', stream: 'stdout' }))).toBe(GENERIC);
     await f.exec('s', 'job.cancel', { job });
-    await vi.waitFor(() => expect(resource.state).toBe('settled'));
+    await vi.waitFor(() => expect(resource!.state).toBe('settled'));
     expect(await messageOf(f.read({ ref: job, challenge: 'X', stream: 'stdout' }))).toBe(GENERIC);
   });
 

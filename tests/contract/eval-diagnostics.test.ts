@@ -16,6 +16,7 @@ import { ControlService, type AuditRecord } from '../../apps/launcher/src/contro
 import { launch } from '../../apps/launcher/src/launch.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { buildControlService } from './helpers/control-service-harness.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'tests', 'manual', 'post-fix-verify.py');
@@ -382,7 +383,7 @@ describe('V14-1A concurrency reads what the host writes', () => {
     mkdirSync(materialsDir, { recursive: true });
     const ledger = new ProgressLedger({ directory: root, runId: 'real', redactions: [], startedAt });
     await ledger.initialize();
-    const c = new ControlService({ client: { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: 'domain-solver' } }),
+    const c = buildControlService({ client: { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: 'domain-solver' } }),
       messages: async ({ sessionID }: any) => ({ data: sessionID !== 'root' ? [] : [{ info: { id: 'm', sessionID: 'root', role: 'user' }, parts: [{ type: 'tool', tool: 'task', callID: 'd', state: { metadata: { sessionId: 's' } } }] }] }),
       children: async () => ({ data: [] }), abort: async () => ({ data: true }) } } as never, runId: 'real', budget: { maxModelCalls: 5, maxObservableTokens: 1_000 }, expiresAt: Date.now() + 60_000,
       workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), onAudit: (record: AuditRecord) => ledger.append(record),

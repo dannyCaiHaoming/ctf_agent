@@ -9,6 +9,7 @@ import {createWorkbookFixture, WORKBOOK_RUN_SECRET, WORKBOOK_SECRET, coordinator
 import {createSolverRefsFixture} from './helpers/skill-fixtures.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
 import { bindSession } from './helpers/bound-service.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Workbook provenance and evidence (V17-P4): Recovery Critic closed_questions, claim escalation / provenance / review closure
 // (2026-12-04 design) and r36 A2 settled http/job resource refs as evidence_refs. Synthetic data and offline services only.
@@ -461,24 +462,24 @@ describe('r36 A2: settled http/job resource refs as workbook evidence_refs', () 
   type Out = { source: Record<string, unknown>; settled: boolean; seq: number; terminalResult?: string; bytes?: Buffer; complete?: boolean };
   function a2() {
     const f = createSolverRefsFixture(cleanup);
-    const outputs = (f.service as any).outputSources as Map<string, Out>;
+    const outputs = internalsOf(f.service).outputSources as unknown as Map<string, Out>;
     let k = 0;
     const resource = (tool: string, extra: Record<string, unknown> = {}) => ({ run: 'A', sessionID: 'solver-1', challengeId: 'X', callID: `rc${++k}`, tool,
       state: 'active', controller: new AbortController(), deadline: Date.now() + 60_000, execution: 'ex-solver-1', ...extra });
     const src = (kind: string, ref: string, over: Record<string, unknown> = {}) => ({ kind, run: 'A', challenge: 'X', sessionID: 'solver-1', execution: 'ex-solver-1', resource: ref, ...over });
     /** Mirrors the http.request path: captured at call time (settled, seq now), then the call settles and the seq moves to its tool.settled record. */
     const http = (ref: string, over: Record<string, unknown> = {}) => {
-      outputs.set(ref, { source: src('http', ref, over), bytes: Buffer.from('synthetic'), complete: true, settled: true, seq: (f.service as any).seq });
+      outputs.set(ref, { source: src('http', ref, over), bytes: Buffer.from('synthetic'), complete: true, settled: true, seq: internalsOf(f.service).seq });
       const r = resource('http.request', { outputKeys: [ref] });
-      (f.service as any).settleResource(r, 'completed');
+      internalsOf(f.service).settleResource(r as never, 'completed');
       return r;
     };
     /** Mirrors job.run onRegistered: registered, not settled. */
     const job = (ref: string, over: Record<string, unknown> = {}) => {
-      outputs.set(ref, { source: src('job', ref, over), settled: false, seq: (f.service as any).seq });
+      outputs.set(ref, { source: src('job', ref, over), settled: false, seq: internalsOf(f.service).seq });
       return resource('job.run', { job: ref });
     };
-    const settle = (r: unknown, result: string, jobTerminalConfirmed = true) => (f.service as any).settleResource(r, result, 0, undefined, undefined, jobTerminalConfirmed);
+    const settle = (r: unknown, result: string, jobTerminalConfirmed = true) => internalsOf(f.service).settleResource(r as never, result, 0, undefined, undefined, jobTerminalConfirmed);
     const lastSettledSeq = () => f.service.audit.filter(a => a.op === 'tool.settled').at(-1)!.seq;
     const note = (args: Record<string, unknown>, session = 'solver-1') => f.call(session, 'recon.note', args);
     return { ...f, outputs, http, job, settle, lastSettledSeq, note };
@@ -548,7 +549,7 @@ describe('r36 A2: settled http/job resource refs as workbook evidence_refs', () 
     http('http-kind-y', { challenge: 'Y' });
     const pub = { ref: 'pub-file-1', sha256: 'e'.repeat(64), size: 4, source: { kind: 'file', run: 'A', challenge: 'X', sessionID: 'solver-1', execution: 'ex-solver-1' } };
     (service as any).publicationSnapshot = () => [pub];
-    const kinds = (service as any).challengeRefKinds('A', 'X') as Map<string, string>;
+    const kinds = internalsOf(service).challengeRefKinds('A', 'X') as Map<string, string>;
     expect(Object.fromEntries(kinds)).toEqual({ 'http-kind-1': 'http', 'job-kind-1': 'job', 'pub-file-1': 'file' });
     const scope = 'synthetic tested layer';
     const tested = (ref: string) => [{ statement: 'observed in the execution output', status: 'tested', refs: [ref] }];
@@ -571,15 +572,15 @@ describe('r36 A2: settled http/job resource refs as workbook evidence_refs', () 
     settle(r, 'completed');
     const jobSeq = lastSettledSeq();
     job('job-seq-running');
-    (service as any).record('solver-1', 'recon.snapshot', true, undefined, { ref: 'http-seq-2', source: { challenge: 'X' } });
+    internalsOf(service).record('solver-1', 'recon.snapshot', true, undefined, { ref: 'http-seq-2', source: { challenge: 'X' } });
     const snapSeq = service.audit.at(-1)!.seq;
     http('http-seq-2');
-    const refSeq = (service as any).auditProvenance('A', 'X', []).provenance.refSeq as Map<string, number>;
+    const refSeq = internalsOf(service).auditProvenance('A', 'X', []).provenance.refSeq as Map<string, number>;
     expect(refSeq.get('http-seq-1')).toBe(httpSeq);
     expect(refSeq.get('job-seq-1')).toBe(jobSeq);
     expect(refSeq.has('job-seq-running')).toBe(false);
     expect(refSeq.get('http-seq-2')).toBe(snapSeq);
-    expect(((service as any).auditProvenance('A', 'Y', []).provenance.refSeq as Map<string, number>).has('http-seq-1')).toBe(false);
+    expect((internalsOf(service).auditProvenance('A', 'Y', []).provenance.refSeq as Map<string, number>).has('http-seq-1')).toBe(false);
   });
 
   it('a job settled via outer error catch (without confirmed waitSettled terminal) stays uncitable, including real job.run rejection', async () => {
@@ -591,13 +592,13 @@ describe('r36 A2: settled http/job resource refs as workbook evidence_refs', () 
     await expect(note({ slot: 'facts', text: 'unconfirmed error settle', evidence_refs: ['job-unconfirmed-err'] })).rejects.toThrow(EVIDENCE_REFUSAL);
 
     // 2. Real job.run path where onRegistered registers the job, then waitSettled rejects into the outer catch block.
-    const jobs = (service as any).jobs;
+    const jobs = internalsOf(service).jobs;
     const origRun = jobs.run.bind(jobs);
     const origWait = jobs.waitSettled.bind(jobs);
-    jobs.run = async (_b: unknown, _a: unknown, opts: { onRegistered: (id: string) => void }) => {
-      opts.onRegistered('job-real-reject');
+    jobs.run = (async (_b: unknown, _a: unknown, opts?: { onRegistered: (id: string) => void }) => {
+      opts!.onRegistered('job-real-reject');
       return { job: 'job-real-reject', state: 'running' };
-    };
+    }) as never;
     jobs.waitSettled = async () => { throw new Error('wait failed'); };
     try {
       await expect(call('solver-1', 'job.run', { argv: ['true'] })).rejects.toThrow('failed');
@@ -612,10 +613,10 @@ describe('r36 A2: settled http/job resource refs as workbook evidence_refs', () 
   it('tool.settled seq written to outputSources is immune to synchronous onAudit re-entry', async () => {
     const { outputs, settle, service } = a2();
     let reentered = false;
-    (service as any).options.onAudit = (rec: { op: string; seq: number }) => {
+    internalsOf(service).options.onAudit = (rec: { op: string; seq: number }) => {
       if (rec.op === 'tool.settled' && !reentered) {
         reentered = true;
-        (service as any).record('solver-1', 'synthetic.reentrant', true);
+        internalsOf(service).record('solver-1', 'synthetic.reentrant', true);
       }
     };
     outputs.set('http-reenter', { source: { kind: 'http', run: 'A', challenge: 'X', sessionID: 'solver-1', execution: 'ex-solver-1' }, settled: true, seq: 0 });
@@ -664,7 +665,7 @@ describe('V19 B2b T04: invalidates requires host-classified http/job execution e
   it('rejects empty, file-only, episode/lesson, package/recon, forged mixed and missing-options calls; accepts settled http/job resources, http/job publications and mixed file+job', async () => {
     const {store, service, note} = fixture();
     const seedExec = (kind: 'http'|'job', ref: string) => {
-      (service as any).outputSources.set(ref, { source: { kind, run: 'A', challenge: 'X', sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: (service as any).seq, bytes: Buffer.from('synthetic'), complete: true });
+      internalsOf(service).outputSources.set(ref, { source: { kind, run: 'A', challenge: 'X', sessionID: 'solver-a', execution: 'ex-solver-a', resource: ref }, settled: true, seq: internalsOf(service).seq, bytes: Buffer.from('synthetic'), complete: true } as never);
       return ref;
     };
     const httpRes = seedExec('http', 'synthetic-http-resource');

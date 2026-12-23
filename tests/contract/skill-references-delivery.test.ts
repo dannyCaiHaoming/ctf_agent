@@ -9,6 +9,7 @@ import {createMethodIndexFixture, createSolverRefsFixture, EIGHT_REFERENCE_NAMES
 import { prepareContext as prepare, parseResult as parseBody } from './helpers/control-service-harness.js';
 import { bindWorking, createStubService, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
 import { createAssignHintFixture, writeMethodSkillPair } from './helpers/skill-fixtures.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Skill reference delivery (V17-P4): load-triggered and dispatch-named skill_references (method-index Suites E-F), r36 A1 unnamed
 // load/peer delivery, and the undelivered-reference hints of challenge.assign (r21 §2, r24) and progress.read (r34 P2).
@@ -103,7 +104,7 @@ describe('Suite E: skill_references delivery after a successful skill load', () 
     writeSkill(skillRoot, 'synth-small', small);
     for (const id of ['root', 'engineer-1', 'critic-1']) await load(service, id, 'synth-small');
     for (const id of ['root', 'engineer-1', 'critic-1'])
-      (service as any).skills.sessionSkillLoads.set(id, { sessionID: id, challengeId: 'X', role: 'recon', skills: ['synth-small'], order: 99 });
+      internalsOf(service).skills['sessionSkillLoads'].set(id, { sessionID: id, challengeId: 'X', role: 'recon', skills: ['synth-small' as never], order: 99 });
     for (const id of ['root', 'engineer-1', 'critic-1']) {
       const full = await prepare(service, id, { messageID: `m-${id}`, placement: 'chat.message' });
       expect(parseBody(full).skill_references).toBeUndefined();
@@ -137,7 +138,7 @@ describe('Suite E: skill_references delivery after a successful skill load', () 
     writeSkill(skillRoot, 'synth-big', { 'c-third.md': big('c', 10_000), 'a-first.md': big('a', 10_000), 'b-second.md': big('b', 10_000), 'd-fourth.md': big('d', 100) });
     const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
     // r36: a Skill over 24 KB is never blind-filled without a naming (every file is only listed); a multi-file naming keeps the cap rules.
-    (service as any).skills.recordDispatchText('recon-1', 'read a-first, b-second, c-third and d-fourth');
+    internalsOf(service).skills.recordDispatchText('recon-1', 'read a-first, b-second, c-third and d-fourth');
     await load(service, 'recon-1', 'synth-big');
     const body = parseBody(await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version }));
     const sent = body.skill_references.files;
@@ -154,7 +155,7 @@ describe('Suite E: skill_references delivery after a successful skill load', () 
     writeSkill(skillRoot, 'synth-cjk', { 'a.md': cjk(5000), 'b.md': cjk(3200), 'c.md': 'tail' });
     const full = await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' });
     // 24,604 UTF-8 bytes (8,204 characters) is over the cap: named explicitly so the whole-file cap rule (not the r36 listing) applies.
-    (service as any).skills.recordDispatchText('recon-1', 'read a.md, b.md and c.md');
+    internalsOf(service).skills.recordDispatchText('recon-1', 'read a.md, b.md and c.md');
     await load(service, 'recon-1', 'synth-cjk');
     const body = parseBody(await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version }));
     expect(body.skill_references.files.map((f: any) => [f.file, f.bytes])).toEqual([['a.md', 15000]]);
@@ -229,7 +230,7 @@ describe('Suite E: skill_references delivery after a successful skill load', () 
     const { skillRoot, service } = makeFixture();
     writeSkill(skillRoot, 'synth-small', small);
     await load(service, 'recon-1', 'synth-small');
-    await (service as any).skills.skillReferenceFiles('synth-small');
+    await internalsOf(service).skills['skillReferenceFiles']('synth-small');
     writeFileSync(join(skillRoot, 'synth-small', 'references', 'a-first.md'), 'changed after load\n');
     const body = parseBody(await prepare(service, 'recon-1', { messageID: 'm1', placement: 'chat.message' }));
     expect(body.skill_references.files[0].content).toBe(small['a-first.md']);
@@ -411,7 +412,7 @@ describe('Suite F: dispatch-named skill_references (closed-set file names, per-f
     expect(parseBody(other).skill_references.remaining).toBe('remaining: ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
     for (const id of ['root', 'engineer-1', 'critic-1']) {
       dispatchText(service, id, 'use xxe-and-xml-parsers');
-      (service as any).skills.sessionSkillLoads.set(id, { sessionID: id, challengeId: 'X', role: 'recon', skills: ['synth-web'], order: 99 });
+      internalsOf(service).skills['sessionSkillLoads'].set(id, { sessionID: id, challengeId: 'X', role: 'recon', skills: ['synth-web' as never], order: 99 });
       const f = await prepare(service, id, { messageID: `m-${id}`, placement: 'chat.message' });
       expect(parseBody(f).skill_references).toBeUndefined();
     }
@@ -421,16 +422,16 @@ describe('Suite F: dispatch-named skill_references (closed-set file names, per-f
     const { skillRoot, service } = makeFixture();
     writeSkill(skillRoot, 'synth-web', eight());
     const sessions: Record<string, { parentID: string; agent: string }> = { 'recon-new': { parentID: 'root', agent: 'recon' } };
-    const client = (service as any).options.client;
-    client.session.get = async ({ sessionID }: any) => ({ data: { id: sessionID, ...sessions[sessionID] } });
-    client.session.messages = async ({ sessionID }: any) => ({ data: sessionID === 'root'
+    const client = internalsOf(service).options.client;
+    client.session.get = (async ({ sessionID }: any) => ({ data: { id: sessionID, ...sessions[sessionID] } })) as never;
+    client.session.messages = (async ({ sessionID }: any) => ({ data: sessionID === 'root'
       ? [{ info: { id: 'd', sessionID: 'root', role: 'user' }, parts: service.audit.filter(r => r.op === 'dispatch.register').map(r => ({ type: 'tool', tool: 'task', callID: (r.detail as any).callID, state: { metadata: { sessionId: 'recon-new' } } })) }]
-      : [] });
+      : [] })) as never;
     await service.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { challenge: 'X', role: 'recon' } });
     await service.handle('root', 'tool.before', { tool: 'task', callID: 'create-1', args: { subagent_type: 'recon', description: 'dispatch', prompt: 'Start with references/template-and-expression.md' } });
     await service.handle('root', 'tool.after', { tool: 'task', callID: 'create-1', metadata: { sessionId: 'recon-new' } });
     await service.handle('recon-new', 'chat.message', { agent: 'recon' });
-    expect((service as any).skills.dispatchTexts.get('recon-new').map((t: any) => t.text).join('\n')).toContain('template-and-expression.md');
+    expect(internalsOf(service).skills.dispatchTexts.get('recon-new')!.map((t: any) => t.text).join('\n')).toContain('template-and-expression.md');
 
     const first = await prepare(service, 'recon-new', { messageID: 'm1', placement: 'chat.message' });
     // The creating task already named the file: the first projection delivers it without any skill load (trigger dispatch).
@@ -442,7 +443,7 @@ describe('Suite F: dispatch-named skill_references (closed-set file names, per-f
     expect(parseBody(await next(service, 'recon-new', first.version, 'c1')).skill_references).toBeUndefined();
 
     await service.handle('root', 'tool.after', { tool: 'task', callID: 'create-1', metadata: { parentSessionId: 'root', sessionId: 'recon-new' } });
-    for (const e of (service as any).executions.values()) if (e.childID === 'recon-new') e.state = 'completed';
+    for (const e of internalsOf(service).executions.values()) if (e.childID === 'recon-new') e.state = 'completed';
     await service.handle('root', 'tool.before', { tool: 'task', callID: 'resume-1', args: { subagent_type: 'recon', task_id: 'recon-new', prompt: 'Next, xxe-and-xml-parsers' } });
     const b = await next(service, 'recon-new', first.version, 'c2');
     expect(files(b)).toEqual(['synth-web/xxe-and-xml-parsers.md']);
@@ -514,12 +515,12 @@ describe('r36 A1: unnamed load/peer reference delivery', () => {
     const res = await prepare(service, 'solver-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: full.version });
     await admit(service, 'solver-1', { version: res.version, placement: 'tool.execute.after', callID: 'c1' }, 'm2');
     expect(files(res)).toEqual([]);
-    expect((service as any).skillRefsHintState('domain-solver', 'X')).not.toBeNull();
+    expect(internalsOf(service).skillRefsHintState('domain-solver', 'X')).not.toBeNull();
     loadQuiet(service, 'solver-1', 'synth-small');
     const small = await prepare(service, 'solver-1', { placement: 'tool.execute.after', callID: 'c2', visibleVersion: full.version });
     expect(files(small)).toEqual(['synth-small/a-first.md', 'synth-small/b-second.md']);
     await admit(service, 'solver-1', { version: small.version, placement: 'tool.execute.after', callID: 'c2' }, 'm3');
-    expect((service as any).skillRefsHintState('domain-solver', 'X')).toBeNull();
+    expect(internalsOf(service).skillRefsHintState('domain-solver', 'X')).toBeNull();
   });
 
   it('sessionSkillLoads stores each Skill with its exact audit seq (same source as audit records)', async () => {
@@ -527,25 +528,25 @@ describe('r36 A1: unnamed load/peer reference delivery', () => {
     writeSkill(skillRoot, 'synth-small', SMALL);
     writeSkill(skillRoot, 'synth-other', { 'z.md': 'zeta\n' });
     await call('recon-1', 'recon.note', { slot: 'facts', text: 'moves the audit seq' });
-    const before = (service as any).seq as number;
+    const before = internalsOf(service).seq as number;
     expect(service.audit.at(-1)!.seq).toBe(before);
     loadQuiet(service, 'ref-x1', 'synth-small');
     await call('recon-1', 'recon.note', { slot: 'facts', text: 'moves it again' });
-    const later = (service as any).seq as number;
+    const later = internalsOf(service).seq as number;
     loadQuiet(service, 'ref-x1', 'synth-other');
-    const entry = (service as any).skills.sessionSkillLoads.get('ref-x1');
-    expect(entry.skills).toEqual([
+    const entry = internalsOf(service).skills['sessionSkillLoads'].get('ref-x1');
+    expect(entry!.skills).toEqual([
       { name: 'synth-small', order: expect.any(Number), auditSeq: before },
       { name: 'synth-other', order: expect.any(Number), auditSeq: later }
     ]);
-    expect(entry.skills[1].order).toBeGreaterThan(entry.skills[0].order);
+    expect(entry!.skills[1]!.order).toBeGreaterThan(entry!.skills[0]!.order);
     expect(later).toBeGreaterThan(before);
     // Real event path: the seq is whatever was current when the load was recorded.
     await service.handle('recon-1', 'process.event', { part: { type: 'tool', sessionID: 'recon-1', messageID: 'mk', callID: 'sk', tool: 'skill', state: { status: 'completed', input: { name: 'synth-small' }, output: 'loaded' } } });
-    const recon = (service as any).skills.sessionSkillLoads.get('recon-1').skills[0];
-    expect(recon.name).toBe('synth-small');
-    expect(recon.auditSeq).toBeLessThanOrEqual((service as any).seq);
-    expect(recon.auditSeq).toBeGreaterThanOrEqual(later);
+    const recon = internalsOf(service).skills['sessionSkillLoads'].get('recon-1')!.skills[0];
+    expect(recon!.name).toBe('synth-small');
+    expect(recon!.auditSeq).toBeLessThanOrEqual(internalsOf(service).seq);
+    expect(recon!.auditSeq).toBeGreaterThanOrEqual(later);
   });
 
   it('a same-challenge Coordinator redirect cuts peer loads at or before its seq; a reload after it relays again; other challenges are untouched', async () => {
@@ -555,23 +556,23 @@ describe('r36 A1: unnamed load/peer reference delivery', () => {
     loadQuiet(service, 'solver-y', 'synth-small');
     await redirect(call, 'Y');
     // A redirect for Y never cuts X.
-    const take = (session: string) => (service as any).skills.takeSkillReferences(service.bindings.get(session));
+    const take = (session: string) => internalsOf(service).skills.takeSkillReferences(service.bindings.get(session) as never);
     expect((await take('solver-1'))?.assembled.delivered.map((d: any) => d.trigger)).toEqual(['peer', 'peer']);
     await redirect(call, 'X');
-    const redirectSeq = (service as any).latestRedirectSeq('X') as number;
+    const redirectSeq = internalsOf(service).latestRedirectSeq('X') as number;
     expect(redirectSeq).toBe(service.audit.filter(a => a.op === 'progress.note' && a.allow).at(-1)!.seq);
     expect(await take('solver-1')).toBeUndefined();
     // Boundary: auditSeq == redirect seq is cut; redirect seq + 1 relays.
-    const skill = (service as any).skills.sessionSkillLoads.get('ref-x1').skills[0];
-    skill.auditSeq = redirectSeq;
+    const skill = internalsOf(service).skills['sessionSkillLoads'].get('ref-x1')!.skills[0];
+    skill!.auditSeq = redirectSeq;
     expect(await take('solver-1')).toBeUndefined();
-    skill.auditSeq = redirectSeq + 1;
+    skill!.auditSeq = redirectSeq + 1;
     expect((await take('solver-1'))?.assembled.delivered).toHaveLength(2);
     // Real reload after the redirect.
-    skill.auditSeq = redirectSeq - 1;
+    skill!.auditSeq = redirectSeq - 1;
     expect(await take('solver-1')).toBeUndefined();
     loadQuiet(service, 'ref-x1', 'synth-small');
-    expect(skill.auditSeq).toBeGreaterThan(redirectSeq);
+    expect(skill!.auditSeq).toBeGreaterThan(redirectSeq);
     const full = await firstFull(service, 'solver-1');
     expect(files(full)).toEqual(['synth-small/a-first.md', 'synth-small/b-second.md']);
     // The session's own load is never cut by a redirect.
@@ -588,7 +589,7 @@ describe('r36 A1: unnamed load/peer reference delivery', () => {
     const s1 = await firstFull(service, 'solver-1');
     expect(files(s1)).toEqual(['synth-small/a-first.md', 'synth-small/b-second.md']);
     // Prepared but not admitted: not a presentation, no dedup yet.
-    const take = (session: string) => (service as any).skills.takeSkillReferences(service.bindings.get(session));
+    const take = (session: string) => internalsOf(service).skills.takeSkillReferences(service.bindings.get(session) as never);
     expect((await take('solver-2'))?.assembled.delivered).toHaveLength(2);
     await admit(service, 'solver-1', s1, 'm-solver-1');
     expect(lastPresented(service, 'solver-1').skill_references.triggers).toEqual(['peer', 'peer']);
@@ -628,35 +629,35 @@ describe('r36 A1: unnamed load/peer reference delivery', () => {
     // ...until a redirect: earlier presentations and loads no longer count; a reload after it relays to the new session again.
     await redirect(call, 'X');
     loadQuiet(service, 'ref-x1', 'synth-small');
-    const take = (session: string) => (service as any).skills.takeSkillReferences(service.bindings.get(session));
+    const take = (session: string) => internalsOf(service).skills.takeSkillReferences(service.bindings.get(session) as never);
     expect((await take('solver-3'))?.assembled.delivered.map((d: any) => `${d.name}/${d.file}:${d.trigger}`))
       .toEqual(['synth-small/a-first.md:peer', 'synth-small/b-second.md:peer']);
   });
   it('duplicate tool.after + process.event notifications for the same callID never refresh auditSeq across a redirect', async () => {
     const { skillRoot, service, call } = makeFixture();
     writeSkill(skillRoot, 'synth-small', SMALL);
-    const take = (session: string) => (service as any).skills.takeSkillReferences(service.bindings.get(session));
+    const take = (session: string) => internalsOf(service).skills.takeSkillReferences(service.bindings.get(session) as never);
     // 1. tool.before + tool.after records the skill load for callID sk-dup-1.
     await service.handle('ref-x1', 'tool.before', { tool: 'skill', callID: 'sk-dup-1', args: { name: 'synth-small' } });
     await service.handle('ref-x1', 'tool.after', { tool: 'skill', callID: 'sk-dup-1', metadata: {}, output: 'loaded' });
-    const initialSeq = (service as any).skills.sessionSkillLoads.get('ref-x1').skills[0].auditSeq as number;
+    const initialSeq = internalsOf(service).skills['sessionSkillLoads'].get('ref-x1')!.skills[0]!.auditSeq as number;
     expect((await take('solver-1'))?.assembled.delivered).toHaveLength(2);
     // 2. Coordinator issues a redirect on X, cutting earlier peer loads.
     await redirect(call, 'X');
     expect(await take('solver-1')).toBeUndefined();
     // 3. Delayed duplicate process.event(completed) for the SAME callID must NOT refresh auditSeq or resurrect the peer load,
     // even after >2048 other skill completions across sessions (completedSkillCalls is retained for the full run).
-    for (let i = 0; i < 2100; i++) (service as any).skills.recordCompletedSkill(service.bindings.get('solver-y'), 'synth-small', `other-call-${i}`);
+    for (let i = 0; i < 2100; i++) internalsOf(service).skills.recordCompletedSkill(service.bindings.get('solver-y'), 'synth-small', `other-call-${i}`);
     await service.handle('ref-x1', 'process.event', {
       part: { type: 'tool', sessionID: 'ref-x1', messageID: 'm-dup', callID: 'sk-dup-1', tool: 'skill', state: { status: 'completed', input: { name: 'synth-small' }, output: 'loaded' } }
     });
-    expect((service as any).skills.sessionSkillLoads.get('ref-x1').skills[0].auditSeq).toBe(initialSeq);
+    expect(internalsOf(service).skills['sessionSkillLoads'].get('ref-x1')!.skills[0]!.auditSeq).toBe(initialSeq);
     expect(await take('solver-1')).toBeUndefined();
     // 4. A genuinely NEW skill call (different callID) after the redirect refreshes auditSeq and relays again.
     await service.handle('ref-x1', 'process.event', {
       part: { type: 'tool', sessionID: 'ref-x1', messageID: 'm-new', callID: 'sk-fresh-2', tool: 'skill', state: { status: 'completed', input: { name: 'synth-small' }, output: 'loaded' } }
     });
-    expect((service as any).skills.sessionSkillLoads.get('ref-x1').skills[0].auditSeq).toBeGreaterThan(initialSeq);
+    expect(internalsOf(service).skills['sessionSkillLoads'].get('ref-x1')!.skills[0]!.auditSeq).toBeGreaterThan(initialSeq);
     expect((await take('solver-1'))?.assembled.delivered).toHaveLength(2);
   });
 });
@@ -685,7 +686,7 @@ function undeliveredFixture(ids: readonly string[] = ['X', 'Y'], {context = {} a
   const directNote = (challenge: string) => store.note({run: 'A', challenge, session: `recon-${challenge}`, role: 'recon', call: `d${++n}`, message: `m${n}`}, {slot: 'facts', text: 'direct synthetic fact'}, () => true);
   const assign = async (challenge: string, role = 'domain-solver') => { await call('root', 'challenge.unassign', {role}); return call('root', 'challenge.assign', {role, challenge}); };
   const refs = async (challenge: string) => (await assign(challenge)).undelivered_skill_refs as string[] | undefined;
-  const record = (session: string, op: string, detail: Record<string, unknown>) => (service as any).record(session, op, true, undefined, detail);
+  const record = (session: string, op: string, detail: Record<string, unknown>) => internalsOf(service).record(session, op, true, undefined, detail);
   /** A synthetic presented projection audit record carrying a skill_references summary. */
   const present = (challenge: string, skillReferences: Record<string, unknown>) => record(`recon-${challenge}`, 'context.presented', {challenge, delivery: 'model_request', skill_references: skillReferences});
   const presentFiles = (challenge: string, ...files: string[]) => present(challenge, {count: files.length, files});
@@ -741,7 +742,7 @@ describe('r24 §1: file identity and capacity edges', () => {
   it('a real presented projection records skill/ref.md keys and drives the difference; prepared but not presented does not', async () => {
     const {service, note, refs, critic} = undeliveredFixture();
     await note('X');
-    (service as any).skills.recordCompletedSkill(service.bindings.get('recon-X'), 'skill-a');
+    internalsOf(service).skills.recordCompletedSkill(service.bindings.get('recon-X'), 'skill-a');
     const prepared = await service.handle('recon-X', 'context.prepare', {messageID: 'p1', placement: 'chat.message'}) as any;
     expect(prepared.text).toContain('skill_references');
     expect(await refs('X')).toEqual(ALL);
@@ -841,9 +842,9 @@ describe('r24 §4: commit and fault tolerance', () => {
   it('a failed installed-skill read still commits the assign and folds into no hint', async () => {
     const {service, note, assign} = undeliveredFixture();
     await note('X');
-    vi.spyOn((service as any).knowledge, 'getInstalledSkills').mockRejectedValue(new Error('synthetic unreadable skill root'));
+    vi.spyOn(internalsOf(service).knowledge, 'getInstalledSkills').mockRejectedValue(new Error('synthetic unreadable skill root'));
     expect(await assign('X')).toEqual({challenge: 'X'});
-    expect((service as any).declarationRecords.get('root')?.get('domain-solver')?.challenge).toBe('X');
+    expect(internalsOf(service).declarationRecords.get('root')?.get('domain-solver')?.challenge).toBe('X');
     expect(service.audit.filter(a => a.op === 'assign' && a.allow).at(-1)?.detail).toMatchObject({role: 'domain-solver', challenge: 'X'});
   });
 
@@ -892,7 +893,7 @@ describe('r21 §2: challenge.assign undelivered_skill_refs', () => {
     // Delivered without a presented skill_references block: still undelivered.
     await service.handle('recon-x', 'model.call', {agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'p1', contextDeliveries: [{version: full.version, placement: 'chat.message', messageID: 'p1'}]});
     expect((await assign('domain-solver', 'X')).undelivered_skill_refs).toEqual(REFS);
-    (service as any).skills.recordCompletedSkill(service.bindings.get('recon-x'), 'synth-method');
+    internalsOf(service).skills.recordCompletedSkill(service.bindings.get('recon-x'), 'synth-method');
     const withRefs = await service.handle('recon-x', 'context.prepare', {placement: 'tool.execute.after', callID: 'k1', visibleVersion: full.version}) as any;
     expect(withRefs.text).toContain('skill_references');
     // Prepared but not yet presented: still undelivered.

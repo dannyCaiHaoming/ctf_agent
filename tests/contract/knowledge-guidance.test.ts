@@ -5,7 +5,7 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createServer, type RequestListener } from 'node:http';
 import { join } from 'node:path';
-import { ControlService } from '../../apps/launcher/src/control-service.js';
+import { type ControlService } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { HttpRefused } from '../../apps/launcher/src/http-tools.js';
 import { formatMethodIndex, loadInstalledSkills, METHOD_INDEX_MAX_BYTES } from '../../apps/launcher/src/method-index.js';
@@ -23,8 +23,9 @@ import { effectiveContext, loadReleaseProfile, webKnowledgeGuidanceEnabled, type
 import type { PreparedChallenge } from '../../apps/launcher/src/run-prep.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { copyRealSkillsTo, lastPresentedDetail, loadRealInstalledSkills, presentContext, REPO_ROOT } from './helpers/skill-fixtures.js';
-import { prepareContext as prepare, parseResult as parseBody, jsonBytes } from './helpers/control-service-harness.js';
+import { prepareContext as prepare, parseResult as parseBody, jsonBytes, buildControlService } from './helpers/control-service-harness.js';
 import { bindWorking, createStubService, dispatchTranscript, storeIn } from './helpers/bound-service.js';
+import { internalsOf, replaceInternal } from './helpers/control-service-internals.js';
 
 // Knowledge guidance (V17-P4): V3-P2 offline knowledge candidates, V5-1 Web knowledge guidance and V9-4 generic Web routing.
 // Synthetic, inert sample bytes and offline services only; no model, no container, no target service.
@@ -639,10 +640,10 @@ function webService(challenges: PreparedChallenge[], context?: Partial<ContextSe
   const bindRole = (sessionID: string, role: string, challengeId?: string) => bindWorking(service, sessionID, role, challengeId);
   for (const c of challenges) bindRole(`solver-${c.id}`, 'domain-solver', c.id);
   // Assign tests: a completed solver execution keeps its challenge history without occupying the solver slot.
-  const idle = () => { for (const c of challenges) (service as any).executions.get(`ex-solver-${c.id}`).state = 'completed'; };
+  const idle = () => { for (const c of challenges) internalsOf(service).executions.get(`ex-solver-${c.id}`)!.state = 'completed'; };
   bindRole('critic', 'recovery-critic');
   store.note({ run: 'A', challenge: challenges[0]!.id, session: `solver-${challenges[0]!.id}`, role: 'domain-solver', call: 'seed', message: 'm0' }, { slot: 'facts', text: 'seed fact' }, () => true);
-  const observe = (challenge: string, headers: unknown) => (service as any).knowledge.observeWebHttpHeaders(challenge, headers);
+  const observe = (challenge: string, headers: unknown) => internalsOf(service).knowledge.observeWebHttpHeaders(challenge, headers);
   return { service, store, skillRoot, observe, idle };
 }
 const tool = (service: ControlService, session: string, name: string, args: Record<string, unknown> = {}) => service.handle(session, 'tool.execute', { tool: name, args }) as Promise<any>;
@@ -734,7 +735,7 @@ describe('V5-1 control-service: Recovery Critic and Domain Solver projections', 
     only.observe('W', { via: '1.1 proxy' });
     const k = await prepare(only.service, 'critic', { messageID: 'k1', placement: 'chat.message' });
     expect(parseBody(k).web_knowledge_candidates).toBeDefined();
-    (only.service as any).knowledge.webHttpSignals.clear();
+    internalsOf(only.service).knowledge['webHttpSignals'].clear();
     const gone = parseBody(await prepare(only.service, 'critic', { placement: 'tool.execute.after', callID: 'g', visibleVersion: k.version }));
     expect(gone.mode).toBe('full');
     expect(gone).not.toHaveProperty('web_knowledge_candidates');
@@ -766,15 +767,15 @@ describe('V5-1 control-service: Recovery Critic and Domain Solver projections', 
     expect(presented(service, 'solver-W')).toMatchObject({ delivery: 'compaction_context', web_knowledge_candidates: summarizeWebCandidateAudit(expected!) });
     // A delta whose base already saw the block never resends it.
     const visible = await prepare(service, 'solver-W', { messageID: 's2', placement: 'chat.message' });
-    const store = (service as any).options.experienceStore as ExperienceStore;
+    const store = internalsOf(service).options.experienceStore as ExperienceStore;
     store.note({ run: 'A', challenge: 'W', session: 'solver-W', role: 'domain-solver', call: 'f2', message: 'mf2' }, { slot: 'facts', text: 'another fact' }, () => true);
     const plain = parseBody(await prepare(service, 'solver-W', { placement: 'tool.execute.after', callID: 'd2', visibleVersion: visible.version }));
     expect(plain.mode).toBe('delta');
     expect(plain).not.toHaveProperty('web_knowledge_candidates');
 
     // Vanished block against a base that had one -> full without the field.
-    (service as any).knowledge.webHttpSignals.clear();
-    (service as any).knowledge.webMaterialSignalCache.set('W', Promise.resolve([]));
+    internalsOf(service).knowledge['webHttpSignals'].clear();
+    internalsOf(service).knowledge['webMaterialSignalCache'].set('W', Promise.resolve([]));
     const gone = parseBody(await prepare(service, 'solver-W', { placement: 'tool.execute.after', callID: 'g', visibleVersion: visible.version }));
     expect(gone.mode).toBe('full');
     expect(gone).not.toHaveProperty('web_knowledge_candidates');
@@ -793,7 +794,7 @@ describe('V5-1 control-service: challenge.assign, progress.read and switches', (
     for (const f of first.recommended_skill_refs) expect(f).toMatch(/^(web-cve-playbook|web-exploitation|python-runtime-diagnosis|web-session-diagnosis)\/[a-z0-9-]+\.md$/);
     expect(first.recommended_skill_refs[0]).toBe('web-cve-playbook/cve-http-proxy-auth.md');
     // A delivered file is excluded.
-    (service as any).record('solver-W', 'context.presented', true, undefined, { challenge: 'W', skill_references: { files: ['web-cve-playbook/cve-http-proxy-auth.md'] } });
+    internalsOf(service).record('solver-W', 'context.presented', true, undefined, { challenge: 'W', skill_references: { files: ['web-cve-playbook/cve-http-proxy-auth.md'] } });
     const second = await assignTo(service, 'domain-solver', 'W');
     expect(second.recommended_skill_refs).not.toContain('web-cve-playbook/cve-http-proxy-auth.md');
     // A later applicable Coordinator redirect resets the delivered set.
@@ -808,7 +809,7 @@ describe('V5-1 control-service: challenge.assign, progress.read and switches', (
     // Everything delivered -> omitted.
     const all = webService([webChallenge('W', { 'composer.json': '{}' })]);
     await copyRealSkillsTo(all.skillRoot); all.idle();
-    (all.service as any).record('solver-W', 'context.presented', true, undefined, { challenge: 'W', skill_references: { files: ['web-cve-playbook/cve-python-php.md', 'web-exploitation/file-upload-and-path.md'] } });
+    internalsOf(all.service).record('solver-W', 'context.presented', true, undefined, { challenge: 'W', skill_references: { files: ['web-cve-playbook/cve-python-php.md', 'web-exploitation/file-upload-and-path.md'] } });
     expect(await tool(all.service, 'root', 'challenge.assign', { role: 'domain-solver', challenge: 'W' })).toEqual({ challenge: 'W' });
   });
 
@@ -841,7 +842,7 @@ describe('V5-1 control-service: challenge.assign, progress.read and switches', (
       expect(await tool(svc.service, 'root', 'progress.read')).not.toHaveProperty('webKnowledgeCandidates');
       svc.idle();
       expect(await tool(svc.service, 'root', 'challenge.assign', { role: 'domain-solver', challenge: 'W' })).not.toHaveProperty('recommended_skill_refs');
-      expect((svc.service as any).knowledge.webHttpSignals.size).toBe(0);
+      expect(internalsOf(svc.service).knowledge['webHttpSignals'].size).toBe(0);
     }
     const plain = { 'notes.txt': 'hello' };
     const on = webService([webChallenge('W', plain)]), off = webService([webChallenge('W', plain)], { webKnowledgeGuidance: false });
@@ -874,7 +875,7 @@ async function httpFixture(target: string) {
       abort: async () => ({ data: true })
     }
   };
-  const c: ControlService = new ControlService({ client: client as never, runId: 'run-v5', budget: { maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 20, allowHttpBatch: true },
+  const c: ControlService = buildControlService({ client: client as never, runId: 'run-v5', budget: { maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 20, allowHttpBatch: true },
     expiresAt: Date.now() + 60000, workdir: join(dir, 'opencode'), skillRoot: dir, challenges } as never);
   c.bindRoot('root');
   cleanup.register(() => c.stopAll('cleanup'));
@@ -884,7 +885,7 @@ async function httpFixture(target: string) {
   let n = 0;
   const request = async (args: Record<string, unknown>) => { const callID = `r${++n}`; await c.handle('a', 'tool.before', { tool: 'ctf_http_request', callID, args }); return c.handle('a', 'tool.execute', { tool: 'http.request', args, callID }) as Promise<any>; };
   const batch = async (requests: object[]) => { const callID = `b${++n}`, args = { requests, timeout_ms: 5000 }; await c.handle('a', 'tool.before', { tool: 'ctf_http_batch', callID, args }); return c.handle('a', 'tool.execute', { tool: 'http.batch', args, callID }) as Promise<any>; };
-  const state = () => (c as any).knowledge.webHttpSignals.get('W') as { reasons: Set<string>; connectionResets: number } | undefined;
+  const state = () => internalsOf(c).knowledge['webHttpSignals'].get('W') as { reasons: Set<string>; connectionResets: number } | undefined;
   return { c, request, batch, state };
 }
 
@@ -924,11 +925,11 @@ describe('V5-1 managed HTTP observation', () => {
   it('a connection reset raised after the operation was aborted (timeout / cancel / cleanup) is never counted', async () => {
     const target = await server((_q, res) => { res.writeHead(200); res.end('ok'); });
     const { c, request, batch, state } = await httpFixture(target);
-    const real = (c as any).httpAdapter.bind(c);
-    (c as any).httpAdapter = (...args: unknown[]) => {
+    const real = internalsOf(c).httpAdapter.bind(c);
+    replaceInternal(c, 'httpAdapter', ((...args: Parameters<typeof real>) => {
       const out = real(...args);
       return { ...out, adapter: { request: async (_a: unknown, op: { controller: AbortController }) => { op.controller.abort('cancelled'); throw new HttpRefused('connection reset'); } } };
-    };
+    }) as never);
     await expect(request({ url: `${target}/x` })).rejects.toThrow();
     const result = await batch([{ url: `${target}/a` }, { url: `${target}/b` }]);
     expect(result.results.every((r: any) => r.ok === false && r.error !== 'connection reset')).toBe(true);

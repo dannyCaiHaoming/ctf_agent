@@ -7,6 +7,7 @@ import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
 import { RecordingCallbackBackend } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { bindWorking, createStubService, createToolCaller, storeIn } from './helpers/bound-service.js';
+import { internalsOf, replaceInternal, spyOnInternal } from './helpers/control-service-internals.js';
 
 // V18 WP-P2/P4/P5b context and output bounds: the Coordinator/Critic `host_facts` block (1,024 B, deterministic trimming, delta/full),
 // the host challenge phase, Coordinator stop facts on progress.note, the R2-MF-03 review coverage matrix and the knowledge.funnel aggregate.
@@ -45,7 +46,7 @@ function fixture(opts: { ids?: string[]; budget?: Partial<RunBudget>; skills?: b
       : visible ? { placement: 'tool.execute.after', callID: `p${next()}`, visibleVersion: visible } : { placement: 'chat.message', messageID: `p${next()}` }) as any;
     return { res, body: res.text === undefined ? undefined : JSON.parse((res.text as string).slice(HEADER.length)) };
   };
-  const closure = (challengeId: string, trigger = 'stagnation') => (service as any).record('solver-0', 'solver.closure', true, undefined, { challengeId, execution: 'synthetic', trigger });
+  const closure = (challengeId: string, trigger = 'stagnation') => internalsOf(service).record('solver-0', 'solver.closure', true, undefined, { challengeId, execution: 'synthetic', trigger });
   return { service, store, ids, call, note, critic, coordinator, prepare, closure, audit: (op: string) => service.audit.filter(a => a.op === op) };
 }
 const ASSUMED = [{ statement: 'synthetic assumption', status: 'assumed', refs: [] }];
@@ -68,8 +69,8 @@ describe('V18 host_facts in the Coordinator and Recovery Critic context', () => 
       expect(body.workbook.challenges[0].channels).toEqual(body.host_facts.challenges[0].channels);
     }
     // context.presented is written on delivery; the prepared detail already carries the bounded count and size.
-    const prepared = [...(f.service as any).context.state.contextPrepared.get('critic').values()].at(-1);
-    expect(prepared.host_facts).toEqual({ challenges: 2, bytes: expect.any(Number) });
+    const prepared = [...internalsOf(f.service).context.state.contextPrepared.get('critic')!.values()].at(-1);
+    expect(prepared!.host_facts).toEqual({ challenges: 2, bytes: expect.any(Number) });
   });
 
   it('a host-facts-only change is a delta with host_facts alone; unchanged afterwards; a vanished block falls back to full', async () => {
@@ -84,7 +85,7 @@ describe('V18 host_facts in the Coordinator and Recovery Critic context', () => 
     // A time-reserve closure is not progress: it never moves the phase.
     f.closure('Y', 'time_reserve');
     expect((await f.prepare('critic', delta.res.version)).res).toEqual({ version: delta.res.version, unchanged: true });
-    vi.spyOn(f.service as any, 'hostFacts').mockReturnValue(undefined);
+    spyOnInternal(f.service, 'hostFacts').mockReturnValue(undefined);
     const gone = await f.prepare('critic', delta.res.version);
     expect(gone.body.mode).toBe('full');
     expect(gone.body.workbook).toBeDefined();
@@ -123,9 +124,9 @@ describe('V18 host_facts in the Coordinator and Recovery Critic context', () => 
 
   it('only the projected (active) challenges appear, and no block at all without one', async () => {
     const f = fixture({ ids: ['X', 'Y', 'Z'] });
-    (f.service as any).executions.delete('ex-solver-2'); // Z: no execution, no workbook entry
+    internalsOf(f.service).executions.delete('ex-solver-2'); // Z: no execution, no workbook entry
     expect((await f.prepare('critic')).body.host_facts.challenges.map((c: any) => c.challenge)).toEqual(['X', 'Y']);
-    for (const key of ['ex-solver-0', 'ex-solver-1']) (f.service as any).executions.delete(key);
+    for (const key of ['ex-solver-0', 'ex-solver-1']) internalsOf(f.service).executions.delete(key);
     const empty = await f.prepare('critic');
     expect(empty.body).not.toHaveProperty('host_facts');
   });
@@ -158,9 +159,9 @@ describe('V18 challenge phase', () => {
     await f.note(1, { slot: 'hypotheses', status: 'supported', text: 'synthetic supported hypothesis' });
     expect(f.service.challengePhase('Y')).toBe('integrate');
     expect(f.service.challengePhase('X')).toBe('explore');
-    (f.service as any).admittedJobs = 1;
+    replaceInternal(f.service, 'admittedJobs', 1);
     expect(f.service.challengePhase('X')).toBe('explore');
-    (f.service as any).admittedJobs = 2; // 2 of the 4 exploration jobs
+    replaceInternal(f.service, 'admittedJobs', 2); // 2 of the 4 exploration jobs
     expect(f.service.challengePhase('X')).toBe('integrate');
   });
 });
@@ -308,8 +309,8 @@ describe('V18 review coverage matrix (legacy / triage / stop_review x reviewed_i
 describe('V18 knowledge.funnel aggregate', () => {
   it('is written once as the fixed knowledge-funnel/v1 aggregate and projects into the ledger as counts only', async () => {
     const f = fixture({ skills: true });
-    (f.service as any).record('solver-0', 'context.presented', true, undefined, { challenge: 'X', skill_references: { files: ['demo-skill/alpha.md', 'other/unknown.md'] } });
-    (f.service as any).record('solver-0', 'knowledge.signal', true, undefined, { tool: 'read', path: 'demo-skill/references/alpha.md' });
+    internalsOf(f.service).record('solver-0', 'context.presented', true, undefined, { challenge: 'X', skill_references: { files: ['demo-skill/alpha.md', 'other/unknown.md'] } });
+    internalsOf(f.service).record('solver-0', 'knowledge.signal', true, undefined, { tool: 'read', path: 'demo-skill/references/alpha.md' });
     expect(await f.service.recordKnowledgeFunnel()).toBe(true);
     expect(await f.service.recordKnowledgeFunnel()).toBe(false);
     const events = f.audit('knowledge.funnel');
@@ -324,7 +325,7 @@ describe('V18 knowledge.funnel aggregate', () => {
 
   it('an unreadable installed-skill list writes nothing and never throws (the replay reports unavailable)', async () => {
     const f = fixture();
-    vi.spyOn((f.service as any).knowledge, 'getInstalledSkills').mockRejectedValue(new Error('synthetic unreadable'));
+    vi.spyOn(internalsOf(f.service).knowledge, 'getInstalledSkills').mockRejectedValue(new Error('synthetic unreadable'));
     await expect(f.service.recordKnowledgeFunnel()).resolves.toBe(false);
     expect(f.audit('knowledge.funnel')).toEqual([]);
   });

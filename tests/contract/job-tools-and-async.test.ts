@@ -8,6 +8,7 @@ import {
 import { messageOf } from './helpers/control-service-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Managed job contracts (V17-P6): JobManager terminal excerpts, the materials/published contract and the G-V5 process
 // rules (job-tools), then the V14-2A opt-in running handle, cleanup when its execution ends and the tail preview of
@@ -418,7 +419,7 @@ describe('V14-2A the running handle is opt-in', () => {
   it('is refused by default before a job admission, at the check and at the call', async () => {
     const f = fixture();
     await f.dispatch('s');
-    const admitted = () => (f.c as any).admittedJobs as number;
+    const admitted = () => internalsOf(f.c).admittedJobs as number;
     const refused = (args: object) => messageOf(f.exec('s', 'job.run', { argv: ['true'], ...args }));
     expect(await refused({ wait_ms: 0 })).toBe('denied: async jobs disabled');
     expect(await messageOf(f.c.handle('s', 'tool.before', { tool: 'ctf_job_run', callID: 'b1', args: { argv: ['true'], wait_ms: 0 } }))).toBe('denied: async jobs disabled');
@@ -442,7 +443,7 @@ describe('V14-2A the running handle is opt-in', () => {
     const bad = [{ wait_ms: 0, timeout_ms: 600_001 }, { wait_ms: 0, timeout_ms: 0 }, { wait_ms: -1 }, { wait_ms: 30_001 }, { wait_ms: 1.5 }, { wait_ms: '0' }, { timeout_ms: 5_000, wait_ms: 30_001, completion: 'terminal' }];
     for (const args of bad) expect(await messageOf(f.exec('s', 'job.run', { argv: ['true'], ...args })), JSON.stringify(args)).toBe('denied: tool timeout');
     expect(await messageOf(f.exec('s', 'job.run', { argv: ['true'], wait_ms: 0, completion: 'later' }))).toBe('denied: job completion');
-    expect((f.c as any).admittedJobs).toBe(0);
+    expect(internalsOf(f.c).admittedJobs).toBe(0);
   });
 
   it('the plugin gets a transport limit for the wait it asked for, not for the job', async () => {
@@ -484,7 +485,7 @@ describe('V14-2A the running handle is opt-in', () => {
     await f.dispatch('v', { role: 'verifier', version });
     const run = (args: object) => messageOf(f.exec('v', 'job.run', { argv: ['true'], preparation: 'none', ...args }));
     expect(await run({ wait_ms: 0 })).toBe('denied: job arguments');
-    expect((f.c as any).admittedJobs).toBe(0);
+    expect(internalsOf(f.c).admittedJobs).toBe(0);
     expect(await run({ wait_ms: 0, completion: 'terminal' })).toBe('denied: preparation');
   });
 });
@@ -499,7 +500,7 @@ describe('V14-2A background jobs end with their execution', { timeout: 20_000 },
     await f.complete('s');
     const resume = (callID: string) => messageOf(f.before(callID, { subagent_type: 'domain-solver', background: true, task_id: 's' }));
     expect(await resume('early')).toBe('denied: dispatch: previous execution cleanup still in progress');
-    await vi.waitFor(() => expect((f.c as any).cleaningSessions.size).toBe(0), { timeout: 10_000 });
+    await vi.waitFor(() => expect(internalsOf(f.c).cleaningSessions.size).toBe(0), { timeout: 10_000 });
     expect(f.resource('run')).toMatchObject({ state: 'settled', result: 'cancelled', execution: first });
     const second = await f.dispatch('s', { resume: true });
     expect(second).not.toBe(first);
@@ -512,9 +513,9 @@ describe('V14-2A background jobs end with their execution', { timeout: 20_000 },
     await f.job('s', HANG, { wait_ms: 0 }, 'run');
     const finish = vi.spyOn(f.store, 'finish');
     // The binding now names another message and execution, as it would after a resume.
-    (f.c as any).executions.get(first).state = 'completed';
+    internalsOf(f.c).executions.get(first)!.state = 'completed';
     await f.dispatch('s', { resume: true });
-    (f.c as any).resources.get('s/run').controller.abort('execution ended');
+    internalsOf(f.c).resources.get('s/run')!.controller.abort('execution ended');
     await vi.waitFor(() => expect(f.resource('run')!.state).toBe('settled'));
     expect(finish.mock.calls.filter(([, status]) => status === 'cancelled').map(([scope]) => scope)).toMatchObject([{ execution: first, call: 'run', session: 's' }]);
   });
@@ -525,7 +526,7 @@ describe('V14-2A background jobs end with their execution', { timeout: 20_000 },
     const work = f.job('s', HANG, { timeout_ms: 1_500 }, 'run').catch((e: Error) => e);
     await vi.waitFor(() => expect(f.resource('run')?.job).toBeTypeOf('string'));
     await f.complete('s');
-    expect((f.c as any).cleaningSessions.size).toBe(0);
+    expect(internalsOf(f.c).cleaningSessions.size).toBe(0);
     expect(f.resource('run')!.state).toBe('active');
     await work;
     expect(f.resource('run')).toMatchObject({ state: 'settled', result: 'timed_out' });
@@ -543,10 +544,10 @@ describe('V14-2A background jobs end with their execution', { timeout: 20_000 },
   it('a job that never started and a terminal result that cannot be read both leave nothing pending', async () => {
     const f = fixture(ASYNC);
     await f.dispatch('s');
-    const pending = (callID: string) => Promise.race([(f.c as any).resourceTerminalDone.get(`s/${callID}`).then(() => 'resolved'), new Promise(r => setTimeout(r, 5_000, 'pending'))]);
+    const pending = (callID: string) => Promise.race([internalsOf(f.c).resourceTerminalDone.get(`s/${callID}`)!.then(() => 'resolved'), new Promise(r => setTimeout(r, 5_000, 'pending'))]);
     await expect(f.c.handle('s', 'tool.execute', { tool: 'job.run', callID: 'bad', args: { argv: [], wait_ms: 0 } })).rejects.toThrow('denied');
     expect(await pending('bad')).toBe('resolved');
-    vi.spyOn((f.c as any).jobs, 'waitSettled').mockRejectedValueOnce(new Error('synthetic read failure'));
+    vi.spyOn(internalsOf(f.c).jobs, 'waitSettled').mockRejectedValueOnce(new Error('synthetic read failure'));
     await f.job('s', HANG, { wait_ms: 0 }, 'run');
     expect(await pending('run')).toBe('resolved');
     expect(f.resource('run')).toMatchObject({ state: 'unknown', result: 'cleanup_unknown' });

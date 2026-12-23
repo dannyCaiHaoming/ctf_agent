@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ControlService, MANAGED_TOOLS, type RunBudget } from '../../apps/launcher/src/control-service.js';
+import { MANAGED_TOOLS, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { MANAGED_TOOL_DESCRIPTIONS, MANAGED_TOOL_NAMES, STRICT_TOOLS, managedToolId } from '../../apps/opencode-plugin/src/index.js';
 import * as EXPECTED from './helpers/contract-expectations.js';
@@ -16,7 +16,8 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
   acceptsArgs, agentPermission, createPluginHarness, nestedShape, readProductConfig, requiredKeys, schemaKeys
 } from './helpers/v2-plugin-test-harness.js';
-import { messageOf } from './helpers/control-service-harness.js';
+import { messageOf, buildControlService } from './helpers/control-service-harness.js';
+import { internalsOf } from './helpers/control-service-internals.js';
 
 // Tool contracts, plugin description budgets and role file ceilings (V17-P1). Merged from MVP-2 #1 (plugin descriptions), V4 (delivery
 // descriptions and strictArgs), V14-1C (tool contract matrix and role files), V14-2A (plugin interface) and V15 group 7 (registry).
@@ -284,7 +285,7 @@ describe('V14-1C tool contract matrix: what the host accepts', { timeout: 30_000
         parts: tasks.map(t => ({ type: 'tool', tool: 'task', callID: t.callID, state: { metadata: { sessionId: t.child } } })) }] }),
       children: async () => ({ data: [] }), abort: async () => ({ data: true }), promptAsync: async () => ({ data: undefined })
     } };
-    const c = new ControlService({ client, runId: 'matrix', experienceStore: store, expiresAt: Date.now() + 3_600_000, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), deployment: { mode: 'local-docker' },
+    const c = buildControlService({ client, runId: 'matrix', experienceStore: store, expiresAt: Date.now() + 3_600_000, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), deployment: { mode: 'local-docker' },
       budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 20, allowParallelStaticAnalysis: true, ...budget },
       challenges: [{ id: 'X', title: null, target: { protocol: 'http', url, host: '127.0.0.1', port: Number(new URL(url).port) }, reachability: null, materials: [], materialsDir }] } as never);
     temp.register(() => c.stopAll('test'));
@@ -305,7 +306,7 @@ describe('V14-1C tool contract matrix: what the host accepts', { timeout: 30_000
       version = (await exec('domain-solver', 'package.publish', { candidate: { ref, start: 0, end: 9 }, files: [], extraction: 'all', premises: [] })).version;
       return ref as string;
     };
-    return { c, url, exec, dispatch, packaged, jobs: () => (c as any).admittedJobs as number };
+    return { c, url, exec, dispatch, packaged, jobs: () => internalsOf(c).admittedJobs as number };
   }
 
   it('the internal key works in a direct call and still takes one value only', async () => {

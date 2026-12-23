@@ -3,12 +3,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ContextSettings } from '../../../apps/cli/src/composition/releaseProfile.js';
-import { ControlService } from '../../../apps/launcher/src/control-service.js';
+import { type ControlService } from '../../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import { collectLayer } from '../../../apps/launcher/src/launch.js';
 import { loadInstalledSkills, type InstalledSkill } from '../../../apps/launcher/src/method-index.js';
 import { bindSession, bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn, stubClient } from './bound-service.js';
 import type { TempCleanup } from './temp-cleanup.js';
+import { internalsOf } from './control-service-internals.js';
+import { buildControlService } from './control-service-harness.js';
 
 /**
  * Skill and context-delivery fixtures shared by the V17 Context / Method-Index / Skills / Knowledge contract files (§4).
@@ -84,9 +86,9 @@ export const nativeSkillLoad = (service: ControlService, session: string, name: 
 
 /** Records a completed load without touching the experience store, so the projection version stays exactly the visible one. */
 export const recordSkillLoad = (service: ControlService, session: string, name: string) =>
-  (service as any).skills.recordCompletedSkill(service.bindings.get(session), name);
+  internalsOf(service).skills.recordCompletedSkill(service.bindings.get(session), name);
 
-export const recordDispatchText = (service: ControlService, session: string, text: string) => (service as any).skills.recordDispatchText(session, text);
+export const recordDispatchText = (service: ControlService, session: string, text: string) => internalsOf(service).skills.recordDispatchText(session, text);
 
 // ---- context.presented records ----
 
@@ -126,7 +128,7 @@ export function createMethodIndexFixture(cleanup: TempCleanup, opts?: { context?
   const store = new ExperienceStore(join(root, 'experience.sqlite'));
   cleanup.register(() => store.close());
 
-  const service = new ControlService({
+  const service = buildControlService({
     ...(opts?.context ? { context: opts.context } : {}),
     client: stubClient() as never,
     runId: 'A',
