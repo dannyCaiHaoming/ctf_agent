@@ -298,3 +298,15 @@ export const mockDecisionFacts = (fact: Record<string, unknown>, decisionFacts: 
   const body = JSON.parse(String(init?.body));
   return new Response(JSON.stringify({ result: body.operation === 'chat.message' ? { completionDisplays: [{ ref: 'ref', ...fact, decisionFacts }] } : { syncDisplay: { callID: 'call', ...fact, decisionFacts } } }), { status: 200 });
 });
+
+/** Renders one hand-back fact on both paths: the last prompt block and the `task` tool output. */
+export async function renderHandBack(fact: Record<string, unknown>, decisionFacts: unknown) {
+  const mocked = mockDecisionFacts(fact, decisionFacts);
+  try {
+    const h = createPluginHarness();
+    // The prompt hook appends each fact block after a blank line; the last block is this fact.
+    const prompt = (await h.prompt({ sessionID: 'root', messageID: 'notice', text: '' })).split('\n\n').at(-1)!;
+    const after = await h.toolAfter({ tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {} });
+    return { prompt, after: after.output };
+  } finally { mocked.mockRestore(); }
+}

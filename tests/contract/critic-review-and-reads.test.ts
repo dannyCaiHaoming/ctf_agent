@@ -9,8 +9,9 @@ import { buildCriticHistory, ControlDenied, type ControlService, CRITIC_ARTIFACT
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
 import { digest } from '../../apps/launcher/src/investigation-context.js';
-import { agentPermission, createPluginHarness, readProductConfig, mockDecisionFacts } from './helpers/v2-plugin-test-harness.js';
+import { agentPermission, createPluginHarness, readProductConfig, renderHandBack } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { loopbackTarget } from './helpers/loopback-target.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
 import { messageOf, jsonBytes, buildControlService } from './helpers/control-service-harness.js';
 import { bindWorking, createStubService, createToolCaller, dispatchTranscript, storeIn } from './helpers/bound-service.js';
@@ -547,15 +548,9 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
       [{ ...base, criticNotesWritten: '0' }, line],
       [base, line]
     ] as const) {
-      const mocked = mockDecisionFacts(fact, decisionFacts);
-      try {
-        const h = createPluginHarness();
-        // The prompt hook appends each fact block after a blank line; the last block is this fact.
-        const text = (await h.prompt({ sessionID: 'root', messageID: 'notice', text: '' })).split('\n\n').at(-1)!;
-        expect(text.endsWith('\n' + expected)).toBe(true);
-        const after = await h.toolAfter({ tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {} });
-        expect(after.output.endsWith('\n' + expected)).toBe(true);
-      } finally { mocked.mockRestore(); }
+      const rendered = await renderHandBack(fact, decisionFacts);
+      expect(rendered.prompt.endsWith('\n' + expected)).toBe(true);
+      expect(rendered.after.endsWith('\n' + expected)).toBe(true);
     }
   });
 
@@ -658,19 +653,6 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
 
 const SETTLED_RUN = 'critic-run', SECRET = 'synthetic-v14-secret-0123456789';
 
-/** Loopback target: /hold never answers, /binary is not text, /status/<n> sets the status, /long is several pages, the rest echoes a marker. */
-async function settledTarget() {
-  const server = createServer((req, res) => {
-    const [, first, value] = req.url!.split('/');
-    if (first === 'hold') return;
-    if (first === 'status') res.statusCode = Number(value);
-    res.end(first === 'binary' ? Buffer.from([0, 255, 254, 1]) : first === 'long' ? '旗'.repeat(30_000) : `body ${first} ${SECRET}`);
-  });
-  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
-  temp.register(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-}
-
 /** Native dispatch path: `dispatch` registers the task call that names the child session, then the child's first message binds it. */
 function settledFixture({ budget = {} as Partial<RunBudget>, url = null as string | null, promptAsync = async (_input: any): Promise<unknown> => ({ data: undefined }) } = {}) {
   const f = createNativeFixture(temp, { runId: SETTLED_RUN, budget, url, ids: ['X', 'Y'], redactions: [SECRET], isolationNoticeAckMs: 1000, promptAsync });
@@ -682,7 +664,7 @@ describe('V14-2C Recovery Critic reads of settled output: off', { timeout: 20_00
 
   it('by default every V9-3 refusal and its text stays, with or without the new arguments', async () => {
     for (const budget of [{}, { allowCriticSettledOutputRead: false }]) {
-      const f = settledFixture({ url: await settledTarget(), budget });
+      const f = settledFixture({ url: await loopbackTarget(temp, SECRET), budget });
       await f.dispatch('s'); await f.dispatch('critic', { role: 'recovery-critic' });
       const ref = await f.http('s', 'plain');
       expect(await messageOf(f.read({ ref }))).toBe(V9_HINT);
@@ -696,7 +678,7 @@ describe('V14-2C Recovery Critic reads of settled output: off', { timeout: 20_00
 describe('V14-2C Recovery Critic reads of settled output: on', { timeout: 20_000 }, () => {
   const budget = { allowCriticSettledOutputRead: true }, GENERIC = `denied: artifact source. ${CRITIC_SETTLED_READ_GENERIC_HINT}`;
   async function critic(extra: Partial<RunBudget> = {}) {
-    const f = settledFixture({ url: await settledTarget(), budget: { ...budget, ...extra } });
+    const f = settledFixture({ url: await loopbackTarget(temp, SECRET), budget: { ...budget, ...extra } });
     await f.dispatch('s'); await f.dispatch('critic', { role: 'recovery-critic' });
     return f;
   }

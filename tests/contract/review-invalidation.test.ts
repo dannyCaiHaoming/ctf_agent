@@ -13,6 +13,14 @@ const fixture = (extra?: Record<string, unknown>, xTarget?: unknown) => createRe
 
 // ---------------------------------------------------------------- V19 B2b: invalidates review closure, stop readiness and replay safety
 
+/** Writes a workbook row straight into SQLite, without the `workbook.entry` audit that would normally source it. */
+function insertRawFact(store: ReturnType<typeof fixture>['store'], noteObj: Record<string, unknown>): number {
+  const seq = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number }).n);
+  store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,'decision',?,'completed',1,?,?)`)
+    .run(`raw-${seq}`, 'A', 'X', 'raw-solver', 'domain-solver', seq, JSON.stringify(noteObj), Date.now(), Date.now());
+  return Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as { id: number }).id);
+}
+
 describe('V19 B2b: invalidates stop blockers, review clearing, restoration and atomicity', () => {
   const EXEC_REQUIRED = 'invalidates requires at least one execution-backed evidence_ref (http or job capture), not file-only, episode/lesson, or unbacked claims';
   let execCounter = 0;
@@ -182,10 +190,7 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       const { service, store, note, criticNote } = f;
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation('route with unaudited source', [httpRef]));
-      const seq = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number }).n);
-      store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,'decision',?,'completed',1,?,?)`)
-        .run(`raw-${seq}`, 'A', 'X', 'raw-solver', 'domain-solver', seq, JSON.stringify({ slot: 'facts', text: 'unaudited source', invalidates: [R.id] }), Date.now(), Date.now());
-      const sourceId = Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as { id: number }).id);
+      const sourceId = insertRawFact(store, { slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
       let readiness = service.stopReadiness('X');
       expect(readiness.blockers.unreviewed_refutations).toBe(1);
       expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
@@ -348,13 +353,7 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       const { service, store, note, criticNote } = f;
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation('route with unaudited source retired by audit', [httpRef]));
-      const insertRaw = (noteObj: Record<string, unknown>) => {
-        const seq = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number }).n);
-        store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,'decision',?,'completed',1,?,?)`)
-          .run(`raw-${seq}`, 'A', 'X', 'raw-solver', 'domain-solver', seq, JSON.stringify(noteObj), Date.now(), Date.now());
-        return Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as { id: number }).id);
-      };
-      const sourceId = insertRaw({ slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
+      const sourceId = insertRawFact(store, { slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
       await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id] });
       let readiness = service.stopReadiness('X');
       expect(readiness.blockers.unreviewed_refutations).toBe(1);
@@ -381,14 +380,8 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       const { service, store, note, criticNote } = f;
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation('route with unaudited source retired unaudited', [httpRef]));
-      const insertRaw = (noteObj: Record<string, unknown>) => {
-        const seq = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number }).n);
-        store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,'decision',?,'completed',1,?,?)`)
-          .run(`raw-${seq}`, 'A', 'X', 'raw-solver', 'domain-solver', seq, JSON.stringify(noteObj), Date.now(), Date.now());
-        return Number((store.db.prepare('SELECT MAX(id) AS id FROM recon_turns').get() as { id: number }).id);
-      };
-      const sourceId = insertRaw({ slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
-      insertRaw({ slot: 'facts', text: 'unaudited replacement', supersedes: sourceId });
+      const sourceId = insertRawFact(store, { slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
+      insertRawFact(store, { slot: 'facts', text: 'unaudited replacement', supersedes: sourceId });
       await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id] });
       const readiness = service.stopReadiness('X');
       expect(readiness.blockers.unreviewed_refutations).toBe(1);

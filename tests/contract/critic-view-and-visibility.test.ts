@@ -599,6 +599,17 @@ describe('r22 §2.2: entry-level delta rebuild', () => {
 
 // ---------------------------------------------------------------- V19 B2b: Critic invalidated_refutations block, bounds and visibility
 
+/** Raw workbook rows with consecutive ids; `add` returns the new row's id. */
+function syntheticRows() {
+  const rows: any[] = [];
+  let id = 1, sequence = 1;
+  const add = (slot: string, note: Record<string, unknown>, role = 'domain-solver') => {
+    rows.push({ id: id++, sequence: sequence++, kind: 'decision', role, updated_at: 1000, created_at: 1000, note_json: { slot, ...note } });
+    return id - 1;
+  };
+  return { rows, add };
+}
+
 describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression, delta and role visibility', () => {
   const HOST = {submission: null, packages: [], completions: [], executions: {}};
   const EXEC = (service: ControlService, challenge = 'X', kind: 'http' | 'job' = 'http') => {
@@ -747,12 +758,7 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
   });
 
   it('T10: pressure compresses invalidated_refutations before ordinary rows and never sacrifices protected entries in the controlled fixture', () => {
-    const rows: any[] = [];
-    let id = 1, sequence = 1;
-    const add = (slot: string, note: Record<string, unknown>, role = 'domain-solver') => {
-      rows.push({ id: id++, sequence: sequence++, kind: 'decision', role, updated_at: 1000, created_at: 1000, note_json: { slot, ...note } });
-      return id - 1;
-    };
+    const { rows, add } = syntheticRows();
     const protectedIds = [
       add('questions', { status: 'open', text: 'open question protected' }, 'recon'),
       add('hypotheses', { status: 'open', text: 'open hypothesis protected', test: 'if true A; else B' }),
@@ -832,12 +838,7 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
   });
 
   it('T10: control-character and JSON-escaped stress compresses the new block explicitly without shortfall or protected loss', () => {
-    const rows: any[] = [];
-    let id = 1, sequence = 1;
-    const add = (slot: string, note: Record<string, unknown>, role = 'domain-solver') => {
-      rows.push({ id: id++, sequence: sequence++, kind: 'decision', role, updated_at: 1000, created_at: 1000, note_json: { slot, ...note } });
-      return id - 1;
-    };
+    const { rows, add } = syntheticRows();
     const protectedIds = [
       add('questions', { status: 'open', text: 'open question protected \u0001\u0002' }, 'recon'),
       add('hypotheses', { status: 'open', text: 'open hypothesis protected', test: 'if true A; else B' }),

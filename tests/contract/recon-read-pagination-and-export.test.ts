@@ -715,6 +715,17 @@ describe('T13 role visibility, fail-closed execution and tool budget', () => {
 
 // ---------------------------------------------------------------- V19 B2b T13: Phase 4 invalidated_by budget
 
+/** A Phase 4 fitter that accepts only a first record lacking every key in `absent`, and hands that record to `capture`. */
+const fitFirstWithout = (absent: readonly string[], capture: (record: Record<string, unknown>) => void) =>
+  (selected: any[], pageRecords: any[], indexShown: any[], truncatedIds?: number[]) => {
+    const rec = pageRecords[0] as Record<string, unknown> | undefined;
+    if (!rec || absent.some(key => key in rec)) return null;
+    capture(rec);
+    return { inFlight: [], page: { records: pageRecords, index: indexShown, next_cursor: null, done: false, fingerprint: 'f'.repeat(64),
+      coverage: { total: selected.length, returned: pageRecords.length, remaining: 0, complete: true, next_cursor: null, included_ids: selected.map(r => Number(r.id)), ...(truncatedIds ? { truncated_record_ids: truncatedIds } : {}) },
+      in_flight_ids: [], process_storage: { state: 'available' } } };
+  };
+
 describe('V19 B2b T13: planReconRead Phase 4 bounds invalidated_by and keeps the 24 KB / 4,096 B contracts', () => {
   const huge = 'h'.repeat(30_000);
   const invalidatedTarget = (id: number, sequence: number, text = huge) => ({
@@ -773,16 +784,7 @@ describe('V19 B2b T13: planReconRead Phase 4 bounds invalidated_by and keeps the
     const presentFor = (r: any) => (deep.store as any).presentReconRecord(r, maps.supersededBy, maps.invalidatedBy);
     const row = allRows.find((r: any) => Number(r.id) === 1)!;
     let captured4C: Record<string, unknown> | undefined;
-    const fitInFlight = (selected: any[], pageRecords: any[], indexShown: any[], truncatedIds?: number[]) => {
-      const rec = pageRecords[0] as Record<string, unknown> | undefined;
-      if (rec && !('args_meta' in rec) && !('result_meta' in rec)) {
-        captured4C = rec;
-        return { inFlight: [], page: { records: pageRecords, index: indexShown, next_cursor: null, done: false, fingerprint: 'f'.repeat(64),
-          coverage: { total: selected.length, returned: pageRecords.length, remaining: 0, complete: true, next_cursor: null, included_ids: selected.map(r => Number(r.id)), ...(truncatedIds ? { truncated_record_ids: truncatedIds } : {}) },
-          in_flight_ids: [], process_storage: { state: 'available' } } };
-      }
-      return null;
-    };
+    const fitInFlight = fitFirstWithout(['args_meta', 'result_meta'], rec => { captured4C = rec; });
     const finishEvaluation = (selected: any[], _fullRecords: any[], fitted: any) => ({
       pageWithoutExport: fitted.page, exportMode: 'single' as const, exportBytes: Buffer.alloc(0), exportSha256: '', includedIds: selected.map(r => Number(r.id)), exportOriginalBytes: 0,
     });
@@ -796,16 +798,7 @@ describe('V19 B2b T13: planReconRead Phase 4 bounds invalidated_by and keeps the
 
     // Independent Tier 4D: reject the 4C summary (scalar/meta present) and accept only the 4D summary (core fields only).
     let captured4D: Record<string, unknown> | undefined;
-    const fit4DOnly = (selected: any[], pageRecords: any[], indexShown: any[], truncatedIds?: number[]) => {
-      const rec = pageRecords[0] as Record<string, unknown> | undefined;
-      if (rec && !('args_meta' in rec) && !('result_meta' in rec) && !('session_id' in rec) && !('step_id' in rec)) {
-        captured4D = rec;
-        return { inFlight: [], page: { records: pageRecords, index: indexShown, next_cursor: null, done: false, fingerprint: 'f'.repeat(64),
-          coverage: { total: selected.length, returned: pageRecords.length, remaining: 0, complete: true, next_cursor: null, included_ids: selected.map(r => Number(r.id)), ...(truncatedIds ? { truncated_record_ids: truncatedIds } : {}) },
-          in_flight_ids: [], process_storage: { state: 'available' } } };
-      }
-      return null;
-    };
+    const fit4DOnly = fitFirstWithout(['args_meta', 'result_meta', 'session_id', 'step_id'], rec => { captured4D = rec; });
     const tier4D = (deep.store as any).evaluateReconPhase4(row, presentFor, fit4DOnly, finishEvaluation, RECON_READ_MIN_BYTES);
     expect(tier4D).not.toBeNull();
     expect(captured4D).toBeDefined();
@@ -825,16 +818,7 @@ describe('V19 B2b T13: planReconRead Phase 4 bounds invalidated_by and keeps the
     expect(noInvalidated.changes).toBe(1);
     const row2 = deep.store.db.prepare('SELECT * FROM recon_turns WHERE id=1').get() as any;
     let capturedNoInv: Record<string, unknown> | undefined;
-    const fitNoInv = (selected: any[], pageRecords: any[], indexShown: any[], truncatedIds?: number[]) => {
-      const rec = pageRecords[0] as Record<string, unknown> | undefined;
-      if (rec && !('args_meta' in rec)) {
-        capturedNoInv = rec;
-        return { inFlight: [], page: { records: pageRecords, index: indexShown, next_cursor: null, done: false, fingerprint: 'f'.repeat(64),
-          coverage: { total: selected.length, returned: pageRecords.length, remaining: 0, complete: true, next_cursor: null, included_ids: selected.map(r => Number(r.id)), ...(truncatedIds ? { truncated_record_ids: truncatedIds } : {}) },
-          in_flight_ids: [], process_storage: { state: 'available' } } };
-      }
-      return null;
-    };
+    const fitNoInv = fitFirstWithout(['args_meta'], rec => { capturedNoInv = rec; });
     const presentPlain = (r: any) => (deep.store as any).presentReconRecord(r, new Map(), new Map());
     const tier4CPlain = (deep.store as any).evaluateReconPhase4(row2, presentPlain, fitNoInv, finishEvaluation, RECON_READ_MIN_BYTES);
     expect(tier4CPlain).not.toBeNull();

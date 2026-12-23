@@ -14,10 +14,11 @@ import {
 } from './helpers/contract-expectations.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
-  acceptsArgs, agentPermission, createPluginHarness, nestedShape, readProductConfig, requiredKeys, schemaKeys
+  acceptsArgs, createPluginHarness, nestedShape, requiredKeys, schemaKeys
 } from './helpers/v2-plugin-test-harness.js';
 import { messageOf, buildControlService } from './helpers/control-service-harness.js';
 import { internalsOf } from './helpers/control-service-internals.js';
+import { descriptionViews, domainSolverAllowed, withFocus } from './helpers/tool-description-views.js';
 
 // Tool contracts, plugin description budgets and role file ceilings (V17-P1). Merged from MVP-2 #1 (plugin descriptions), V4 (delivery
 // descriptions and strictArgs), V14-1C (tool contract matrix and role files), V14-2A (plugin interface) and V15 group 7 (registry).
@@ -28,13 +29,7 @@ const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CONTROL = { controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123' };
 /** One plugin with every managed tool; a description depends on no option but the tool inventory, which stays unset here. */
 const plugin = createPluginHarness({ ...CONTROL, tools: [...MANAGED_TOOL_NAMES_EXPECTED] });
-const description = (name: string) => plugin.description(name);
-const bytes = (name: string) => Buffer.byteLength(description(name), 'utf8');
-const sumBytes = (names: readonly string[]) => names.reduce((total, name) => total + bytes(name), 0);
-const domainSolverAllowed = () => {
-  const config = readProductConfig();
-  return DESCRIBED_TOOLS.filter(name => agentPermission(config, 'domain-solver', managedToolId(name)) === 'allow');
-};
+const { description, bytes, sumBytes } = descriptionViews(plugin);
 
 describe('contract-expectations: hand-written, frozen and independent', () => {
   it('the source loads no module, reads no file and parses nothing', () => {
@@ -410,10 +405,6 @@ describe('V19 B2b: recon.note invalidates schema and description budget (T16)', 
 });
 
 describe('V19 B3c B1: challenge.assign focus_ids schema and 608 B description budget', () => {
-  const withFocus = (focus_ids: unknown, explicitUndefined = false) => ({
-    role: 'domain-solver', challenge: 'X',
-    ...(explicitUndefined ? { focus_ids: undefined } : focus_ids === undefined ? {} : { focus_ids })
-  });
 
   it('accepts omitted and valid focus_ids, and refuses malformed, empty, overlong or explicit-undefined values', () => {
     for (const value of [undefined, [1], [3, 1, 2], Array.from({ length: 12 }, (_, i) => i + 1), [Number.MAX_SAFE_INTEGER], [5, 2, 5]])

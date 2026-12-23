@@ -14,6 +14,7 @@ import { Blocked } from '../../apps/launcher/src/blocked.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 import { buildControlService } from './helpers/control-service-harness.js';
+import { modelCallRecord, reportedPromptUsage } from './helpers/model-call-records.js';
 
 /** V20 §4.3 / §4.4 host side: compaction usage, tracker events, context pressure after a compaction, the admission gate and the resume refusal. */
 
@@ -192,38 +193,28 @@ describe('V20 D2: compaction terminal events only ever touch the latest compacti
 // Pure helpers
 // -----------------------------------------------------------------------------------------------------------------
 
-const rec = (admitNo: number, over: Partial<ModelCallRecord> = {}): ModelCallRecord => ({
-  admitNo, sessionID: 'child', role: 'domain-solver', provider: 'p', model: 'm', userMessageID: `u${admitNo}`, assistantMessageID: null,
-  startedAt: 0, firstActivityAt: null, lastActivityAt: 0, endedAt: 1, durationMs: 1, outcome: 'completed', timeoutSource: 'none',
-  providerErrorClass: null, httpStatusCode: null, retryAttempts: 0, cancelled: false, finish: 'stop',
-  observedUsage: { availability: 'unavailable', input: null, output: null, reasoning: null },
-  promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null },
-  requestMaxTokens: { availability: 'unobserved', hostCap: null, engineMaxTokens: null, effectiveMaxTokens: null },
-  requestKind: 'primary', ...over
-});
-const prompt = (promptTokens: number) => ({ availability: 'reported' as const, cacheRead: 0, cacheWrite: null, promptTokens });
 const limitsOf = (engineMaxTokens: number) => ({ availability: 'reported' as const, hostCap: 100_000, engineMaxTokens, effectiveMaxTokens: engineMaxTokens });
 
 describe('V20 D3: context pressure only judges the calls after the last successful compaction', () => {
   const LIMITS = new Map<string, number>([['p/m', 128_000]]);
-  const heavy = { promptUsage: prompt(120_000) };
+  const heavy = { promptUsage: reportedPromptUsage(120_000) };
 
   it('a succeeded compaction discards earlier pressure; a failed or incomplete one does not', () => {
-    const before = [rec(1, heavy), rec(2, heavy)]; // equal ratios: the later call anchors
+    const before = [modelCallRecord(1, heavy), modelCallRecord(2, heavy)]; // equal ratios: the later call anchors
     expect(evaluateContextPressure(before, LIMITS, { warnRatio: 0.75 })).toMatchObject({ admitNo: 2 });
-    expect(evaluateContextPressure([...before, rec(3, { requestKind: 'compaction' })], LIMITS, { warnRatio: 0.75 })).toBeUndefined();
-    expect(evaluateContextPressure([...before, rec(3, { requestKind: 'compaction', outcome: 'provider_error' })], LIMITS, { warnRatio: 0.75 })).toMatchObject({ admitNo: 2 });
-    expect(evaluateContextPressure([...before, rec(3, { requestKind: 'compaction', outcome: 'incomplete' })], LIMITS, { warnRatio: 0.75 })).toMatchObject({ admitNo: 2 });
+    expect(evaluateContextPressure([...before, modelCallRecord(3, { requestKind: 'compaction' })], LIMITS, { warnRatio: 0.75 })).toBeUndefined();
+    expect(evaluateContextPressure([...before, modelCallRecord(3, { requestKind: 'compaction', outcome: 'provider_error' })], LIMITS, { warnRatio: 0.75 })).toMatchObject({ admitNo: 2 });
+    expect(evaluateContextPressure([...before, modelCallRecord(3, { requestKind: 'compaction', outcome: 'incomplete' })], LIMITS, { warnRatio: 0.75 })).toMatchObject({ admitNo: 2 });
     // Calls after the compaction are judged on their own, and only after the LAST successful compaction.
-    expect(evaluateContextPressure([...before, rec(3, { requestKind: 'compaction' }), rec(4, { promptUsage: prompt(10_000) })], LIMITS, { warnRatio: 0.75 })).toBeUndefined();
-    expect(evaluateContextPressure([...before, rec(3, { requestKind: 'compaction' }), rec(4, heavy)], LIMITS, { warnRatio: 0.75 })).toMatchObject({ admitNo: 4 });
-    expect(evaluateContextPressure([rec(1, heavy), rec(2, { requestKind: 'compaction' }), rec(3, heavy), rec(4, { requestKind: 'compaction' })], LIMITS, { warnRatio: 0.75 })).toBeUndefined();
+    expect(evaluateContextPressure([...before, modelCallRecord(3, { requestKind: 'compaction' }), modelCallRecord(4, { promptUsage: reportedPromptUsage(10_000) })], LIMITS, { warnRatio: 0.75 })).toBeUndefined();
+    expect(evaluateContextPressure([...before, modelCallRecord(3, { requestKind: 'compaction' }), modelCallRecord(4, heavy)], LIMITS, { warnRatio: 0.75 })).toMatchObject({ admitNo: 4 });
+    expect(evaluateContextPressure([modelCallRecord(1, heavy), modelCallRecord(2, { requestKind: 'compaction' }), modelCallRecord(3, heavy), modelCallRecord(4, { requestKind: 'compaction' })], LIMITS, { warnRatio: 0.75 })).toBeUndefined();
   });
 
   it('repeated length finishes before a compaction no longer count toward the low-cap trigger', () => {
-    const length = (n: number) => rec(n, { finish: 'length', requestMaxTokens: limitsOf(1024) });
+    const length = (n: number) => modelCallRecord(n, { finish: 'length', requestMaxTokens: limitsOf(1024) });
     expect(evaluateContextPressure([length(1), length(2)], LIMITS, { minMaxTokens: 2048 })).toMatchObject({ trigger: 'low_max_tokens_repeated_length', lengthCalls: 2 });
-    expect(evaluateContextPressure([length(1), length(2), rec(3, { requestKind: 'compaction' }), length(4)], LIMITS, { minMaxTokens: 2048 })).toBeUndefined();
+    expect(evaluateContextPressure([length(1), length(2), modelCallRecord(3, { requestKind: 'compaction' }), length(4)], LIMITS, { minMaxTokens: 2048 })).toBeUndefined();
   });
 });
 
@@ -241,17 +232,17 @@ describe('V20 D4: saturation facts come from the engine value only', () => {
   });
 
   it('continuationSaturated: the last primary is saturated and no compaction completed after it', () => {
-    const sat = (n: number) => rec(n, { requestMaxTokens: limitsOf(1024) });
-    const ok = (n: number) => rec(n, { requestMaxTokens: limitsOf(32_000) });
+    const sat = (n: number) => modelCallRecord(n, { requestMaxTokens: limitsOf(1024) });
+    const ok = (n: number) => modelCallRecord(n, { requestMaxTokens: limitsOf(32_000) });
     expect(continuationSaturated([ok(1), sat(2)], 4096)).toBe(true);
     expect(continuationSaturated([sat(1), ok(2)], 4096)).toBe(false);
     expect(continuationSaturated([], 4096)).toBe(false);
-    expect(continuationSaturated([rec(1)], 4096)).toBe(false); // unobserved limit
-    expect(continuationSaturated([sat(1), rec(2, { requestKind: 'compaction' })], 4096)).toBe(false);
-    expect(continuationSaturated([sat(1), rec(2, { requestKind: 'compaction', outcome: 'provider_error' })], 4096)).toBe(true);
-    expect(continuationSaturated([sat(1), rec(2, { requestKind: 'compaction', outcome: 'incomplete' })], 4096)).toBe(true);
+    expect(continuationSaturated([modelCallRecord(1)], 4096)).toBe(false); // unobserved limit
+    expect(continuationSaturated([sat(1), modelCallRecord(2, { requestKind: 'compaction' })], 4096)).toBe(false);
+    expect(continuationSaturated([sat(1), modelCallRecord(2, { requestKind: 'compaction', outcome: 'provider_error' })], 4096)).toBe(true);
+    expect(continuationSaturated([sat(1), modelCallRecord(2, { requestKind: 'compaction', outcome: 'incomplete' })], 4096)).toBe(true);
     // A compaction that came before the saturated primary does not help it.
-    expect(continuationSaturated([rec(1, { requestKind: 'compaction' }), sat(2)], 4096)).toBe(true);
+    expect(continuationSaturated([modelCallRecord(1, { requestKind: 'compaction' }), sat(2)], 4096)).toBe(true);
   });
 });
 

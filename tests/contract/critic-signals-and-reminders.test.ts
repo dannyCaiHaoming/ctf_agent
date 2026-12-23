@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { type RunBudget } from '../../apps/launcher/src/control-service.js';
-import { createPluginHarness, mockDecisionFacts } from './helpers/v2-plugin-test-harness.js';
+import { renderHandBack } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createSwitchFixture } from './helpers/native-dispatch-fixture.js';
 import { bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
@@ -22,14 +22,12 @@ function assignFixture({ budget = {} as Partial<RunBudget>, workbook = true, dis
   const f = createSwitchFixture(temp, { runId: RUN, budget, workbook, ...(disabledRoles ? { disabledRoles } : {}) });
   /** Declares once and clears again, so one test can ask repeatedly. */
   const warnings = async (role = SOLVER, extra: object = {}): Promise<string[] | undefined> => {
-    const reply = await f.assign(role, extra);
+    const { reply, declared, audited } = await f.assignOnce(role, extra);
     expect(reply.challenge).toBe('X');
-    expect(internalsOf(f.c).declarationRecords.get('root')!.get(role as never)?.challenge).toBe('X');
-    const audited = f.c.audit.filter(r => r.op === 'assign').at(-1)!.detail as { role: string; warnings?: string[] };
+    expect(declared).toBe('X');
     expect(audited.role).toBe(role);
     expect(audited.warnings).toEqual(reply.warnings);
     expect('warnings' in reply).toBe('warnings' in audited);
-    await f.exec('root', 'challenge.unassign', { role });
     return reply.warnings;
   };
   return { ...f, warnings };
@@ -247,15 +245,9 @@ describe('r35: hand-back decisionFacts Critic signals', () => {
       [base, line],
     ] as const;
     for (const [decisionFacts, expected] of cases) {
-      const mocked = mockDecisionFacts(fact, decisionFacts);
-      try {
-        const h = createPluginHarness();
-        // The prompt hook appends each fact block after a blank line; the last block is this fact.
-        const output = {parts: [{text: (await h.prompt({sessionID: 'root', messageID: 'notice', text: ''})).split('\n\n').at(-1)!}]};
-        expect(output.parts[0]!.text.endsWith('\n' + expected)).toBe(true);
-        const after = await h.toolAfter({tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {}});
-        expect(after.output.endsWith('\n' + expected)).toBe(true);
-      } finally { mocked.mockRestore(); }
+      const rendered = await renderHandBack(fact, decisionFacts);
+      expect(rendered.prompt.endsWith('\n' + expected)).toBe(true);
+      expect(rendered.after.endsWith('\n' + expected)).toBe(true);
     }
   });
 });
@@ -351,15 +343,9 @@ describe('V5-2 Closure-to-Critic signal', () => {
       [base, line]
     ] as const;
     for (const [decisionFacts, expected] of cases) {
-      const mocked = mockDecisionFacts(fact, decisionFacts);
-      try {
-        const h = createPluginHarness();
-        // The prompt hook appends each fact block after a blank line; the last block is this fact.
-        const text = (await h.prompt({ sessionID: 'root', messageID: 'notice', text: '' })).split('\n\n').at(-1)!;
-        expect(text.endsWith('\n' + expected)).toBe(true);
-        const after = await h.toolAfter({ tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {} });
-        expect(after.output.endsWith('\n' + expected)).toBe(true);
-      } finally { mocked.mockRestore(); }
+      const rendered = await renderHandBack(fact, decisionFacts);
+      expect(rendered.prompt.endsWith('\n' + expected)).toBe(true);
+      expect(rendered.after.endsWith('\n' + expected)).toBe(true);
     }
   });
 });

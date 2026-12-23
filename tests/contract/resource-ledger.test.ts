@@ -1,10 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AuditLog } from '../../apps/launcher/src/control/audit-log.js';
 import { ControlSettings } from '../../apps/launcher/src/control/control-settings.js';
-import { DispatchState } from '../../apps/launcher/src/control/dispatch-state.js';
 import { ResourceLedger } from '../../apps/launcher/src/control/resource-ledger.js';
-import { SolverLifecycle } from '../../apps/launcher/src/control/solver-lifecycle.js';
-import type { AuditRecord, Binding, ControlOptions, Execution, OutputSource, Resource, Role } from '../../apps/launcher/src/control/types.js';
+import type { AuditRecord, ControlOptions, OutputSource, Resource, Role } from '../../apps/launcher/src/control/types.js';
+import { addRootSession, createDispatch, createIdleSolver, openChildSession } from './helpers/state-machine-fixture.js';
 
 // V23：ResourceLedger 只搭真的 DispatchState 與 SolverLifecycle，不需要 ControlService 或 SDK client。
 const T0 = 1_000_000;
@@ -18,32 +16,19 @@ function setup(budget: Partial<ControlOptions['budget']> = {}) {
   const settings = new ControlSettings(options);
   const world = { monotonic: 0, onAudit: (_record: AuditRecord): void => undefined };
   const httpSettled: Array<[string, string]> = [];
-  const dispatch: DispatchState = new DispatchState({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) },
+  const { dispatch, log } = createDispatch({ options, settings }, {
     onExecutionEnded: () => undefined, onExecutionCancelled: () => undefined,
     telemetryOf: execution => ledger.telemetry(execution)
-  });
-  const log = new AuditLog(dispatch.bindings, record => { world.onAudit(record); });
-  const solver = new SolverLifecycle({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) },
-    dispatch: () => dispatch,
-    models: () => ({ recordsForExecution: () => [], confirmedCompactions: () => [] }),
-    stopped: () => false, rootSessionId: () => 'root', timeReserve: () => undefined
-  });
+  }, record => { world.onAudit(record); });
+  const solver = createIdleSolver({ options, settings, dispatch, log });
   const ledger: ResourceLedger = new ResourceLedger({
     options: () => options, audit: { record: (...entry) => log.record(...entry) },
     dispatch: () => dispatch, solver: () => solver,
     httpLedger: () => ({ settled: (challenge, result) => { httpSettled.push([challenge, result]); } }),
     publicationSnapshot: () => []
   }, limits, () => world.monotonic);
-  const root: Binding = { sessionID: 'root', role: 'coordinator', parentID: null, via: 'root', scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
-  dispatch.addBinding(root);
-  const child = (sessionID = 's1', role: Role = 'domain-solver'): { binding: Binding; execution: Execution } => {
-    const execution = dispatch.openExecution(root, { callID: `c-${sessionID}`, role, taskID: sessionID, background: true }, { challengeId: 'X' });
-    const binding: Binding = { sessionID, role, parentID: 'root', via: 'dispatch', challengeId: 'X', scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
-    dispatch.addBinding(binding);
-    return { binding, execution };
-  };
+  const root = addRootSession(dispatch, options.expiresAt, T0);
+  const child = (sessionID = 's1', role: Role = 'domain-solver') => openChildSession(dispatch, root, sessionID, role, 'X', options.expiresAt, T0);
   const resource = (callID: string, tool: string, over: Partial<Resource> = {}): Resource => {
     const operation: Resource = { run: 'A', sessionID: 's1', challengeId: 'X', callID, tool, state: 'active', controller: new AbortController(), deadline: T0 + 60_000, ...over };
     ledger.register(`${operation.sessionID}/${callID}`, operation, {});

@@ -12,6 +12,14 @@ const { SynthRun, healthyRun, goldenRun } = createReplaySynth(temp);
 type SynthRun = InstanceType<typeof SynthRun>;
 const quality = (m: Row) => Object.fromEntries(SECTIONS.map(s => [s, m.quality[s].status]));
 
+/** The audited non-Critic workbook writes of a synthetic run, in the shape `foldWorkbookAuditState` reads. */
+const workbookAuditEvents = (r: SynthRun) => r.audit.filter(a => a.op === 'workbook.entry' && a.allow && a.role !== 'recovery-critic').map(a => ({
+  seq: a.seq, challenge: typeof a.detail.challenge === 'string' ? a.detail.challenge : null, id: a.detail.id, slot: a.detail.slot,
+  ...(typeof a.detail.status === 'string' ? { status: a.detail.status } : {}),
+  ...(typeof a.detail.supersedes === 'number' ? { supersedes: a.detail.supersedes } : {}),
+  invalidates: a.detail.invalidates,
+}));
+
 describe('V18 replay-metrics: schema, sources and a healthy run', () => {
   it('reports every section complete with exact values from the six fixed sources', () => {
     const m = replay(healthyRun().write());
@@ -365,12 +373,7 @@ describe('V19 B2b replay-metrics: invalidates folding, review, restoration and c
     criticLog(r, 6, {});
     r.entry(7, 'solver-a', 'domain-solver', { slot: 'facts', id: 3, supersedes: 2 });
     finishRun(r);
-    const events = r.audit.filter(a => a.op === 'workbook.entry' && a.allow && a.role !== 'recovery-critic').map(a => ({
-      seq: a.seq, challenge: typeof a.detail.challenge === 'string' ? a.detail.challenge : null, id: a.detail.id, slot: a.detail.slot,
-      ...(typeof a.detail.status === 'string' ? { status: a.detail.status } : {}),
-      ...(typeof a.detail.supersedes === 'number' ? { supersedes: a.detail.supersedes } : {}),
-      invalidates: a.detail.invalidates,
-    }));
+    const events = workbookAuditEvents(r);
     const fold = foldWorkbookAuditState(events);
     const keyR = workbookAuditKey(CHALLENGE, 1), keyId3 = workbookAuditKey(CHALLENGE, 3);
     expect(fold.live.has(keyId3)).toBe(false);
@@ -418,12 +421,7 @@ describe('V19 B2b replay-metrics: invalidates folding, review, restoration and c
     const v2 = replayV2(dir);
     for (const section of SECTIONS) expect(v2[section]).toEqual(v1[section]);
 
-    const events = r.audit.filter(a => a.op === 'workbook.entry' && a.allow && a.role !== 'recovery-critic').map(a => ({
-      seq: a.seq, challenge: typeof a.detail.challenge === 'string' ? a.detail.challenge : null, id: a.detail.id, slot: a.detail.slot,
-      ...(typeof a.detail.status === 'string' ? { status: a.detail.status } : {}),
-      ...(typeof a.detail.supersedes === 'number' ? { supersedes: a.detail.supersedes } : {}),
-      invalidates: a.detail.invalidates,
-    }));
+    const events = workbookAuditEvents(r);
     const fold = foldWorkbookAuditState(events);
     const key = (challenge: string, id: number) => workbookAuditKey(challenge, id);
     expect(fold.live.has(key(CHALLENGE, 10))).toBe(true);

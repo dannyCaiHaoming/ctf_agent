@@ -310,14 +310,15 @@ describe('V15 group 7: 33 tool schemas, descriptions and strict fail-closed vali
 describe('V15 group 8: synthetic context acceptance, idempotent replay and compaction', () => {
   const display = { ref: 'r1', role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated' };
   const notice = backgroundResult({ sessionID: 'child', state: 'completed', description: '[ctf:ref-1]' });
+  /** Replies shared by the control mocks here: the notice's display, admission, and nothing else. */
+  const admitNotice = (call: { operation: string }) =>
+    call.operation === 'chat.message' ? { completionDisplays: [display] } : call.operation === 'model.call' ? ADMIT : {};
 
   it('accepts only canonical type=synthetic records, identifies same-text different ids and ignores ordinary user imitation', async () => {
     let calls = 0;
     const control = mockControl(call => {
       if (call.operation === 'context.prepare') { calls++; return { version: `v${calls}`, text: '[CTX]' }; }
-      if (call.operation === 'chat.message') return { completionDisplays: [display] };
-      if (call.operation === 'model.call') return ADMIT;
-      return {};
+      return admitNotice(call);
     });
     const h = createPluginHarness({ tools: ['recon.note'] });
     try {
@@ -355,9 +356,7 @@ describe('V15 group 8: synthetic context acceptance, idempotent replay and compa
         if (failOnce) { failOnce = false; return denied('denied: context projection unavailable'); }
         return { version: `v${prepareCalls}`, text: '[CTX]' };
       }
-      if (call.operation === 'chat.message') return { completionDisplays: [display] };
-      if (call.operation === 'model.call') return ADMIT;
-      return {};
+      return admitNotice(call);
     });
     const h = createPluginHarness({ tools: ['recon.note'] });
     try {
@@ -443,9 +442,7 @@ describe('V15 group 8: synthetic context acceptance, idempotent replay and compa
         version++;
         return { version: `v${version}`, text: `[CTX v${version}]` };
       }
-      if (call.operation === 'chat.message') return { completionDisplays: [display] };
-      if (call.operation === 'model.call') return ADMIT;
-      return {};
+      return admitNotice(call);
     });
     const h = createPluginHarness({ tools: ['recon.note'] });
     try {

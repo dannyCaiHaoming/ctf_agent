@@ -161,7 +161,15 @@ export function createSwitchFixture(temp: TempCleanup, o: { runId: string; budge
     await f.finish('s');
     return version as string;
   };
-  return { ...f, assign: (role = 'domain-solver', extra: object = {}) => f.assign(role, 'X', extra), live, start, note, facts, closure, plant, project, packageVersion };
+  /** Declares for `X` and clears again; returns the reply with what the host recorded before clearing. */
+  const assignOnce = async (role: string, extra: object = {}) => {
+    const reply = await f.assign(role, 'X', extra);
+    const declared = internalsOf(f.c).declarationRecords.get('root')!.get(role as never)?.challenge;
+    const audited = f.c.audit.filter(r => r.op === 'assign').at(-1)!.detail as { role: string; warnings?: string[] };
+    await f.exec('root', 'challenge.unassign', { role });
+    return { reply, declared, audited };
+  };
+  return { ...f, assignOnce, assign: (role = 'domain-solver', extra: object = {}) => f.assign(role, 'X', extra), live, start, note, facts, closure, plant, project, packageVersion };
 }
 
 export interface BoundHostOptions {

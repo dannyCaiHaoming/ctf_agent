@@ -13,6 +13,7 @@ import { readMaterial } from '../../apps/launcher/src/intake-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { agentPermission, createPluginHarness, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { loopbackTarget } from './helpers/loopback-target.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
 import { createControlHarness, jsonBytes, messageOf, parseContext, buildControlService } from './helpers/control-service-harness.js';
 import { bindSession } from './helpers/bound-service.js';
@@ -456,6 +457,14 @@ describe('file laundering warning and refutation scope on recon.note (role-compr
   });
 });
 
+/** The engineer writes, publishes and packages one candidate byte; returns the package version a verifier is dispatched on. */
+async function publishEngineerPackage(h: ReturnType<typeof createControlHarness>, engineer: string): Promise<string> {
+  await h.execute(engineer, 'workspace.write', { path: 'work/d-input', content: 'x' }, { callID: 'd-input-write' });
+  const a = await h.execute(engineer, 'artifact.publish', { source: 'file', path: 'work/d-input' }, { callID: 'd-input-publish' }) as { ref: string };
+  const p = await h.execute(engineer, 'package.publish', { candidate: { ref: a.ref, start: 0, end: 1 }, files: [], extraction: 'all', premises: [] }, { callID: 'd-package-publish' }) as { version: string };
+  return p.version;
+}
+
 // Coordinator stop contract (g-coordinator-stop): synthetic data and loopback targets only.
 async function coordinatorFixture(target?: string) {
   const h = createControlHarness(temp, {
@@ -470,10 +479,7 @@ async function coordinatorFixture(target?: string) {
     if (role === 'verifier') {
       if (![...c.bindings.values()].some(b => b.role === 'engineer')) await bind('d-engineer', 'engineer');
       const engineer = [...c.bindings.values()].find(b => b.role === 'engineer')!.sessionID;
-      await h.execute(engineer, 'workspace.write', { path: 'work/d-input', content: 'x' }, { callID: 'd-input-write' });
-      const a = await h.execute(engineer, 'artifact.publish', { source: 'file', path: 'work/d-input' }, { callID: 'd-input-publish' }) as { ref: string };
-      const p = await h.execute(engineer, 'package.publish', { candidate: { ref: a.ref, start: 0, end: 1 }, files: [], extraction: 'all', premises: [] }, { callID: 'd-package-publish' }) as { version: string };
-      version = p.version;
+      version = await publishEngineerPackage(h, engineer);
     }
     const challenge = ['recon', 'engineer', 'domain-solver', 'verifier'].includes(role) ? 'X' : undefined;
     await h.dispatch(id, {
@@ -574,10 +580,7 @@ async function teamFixture() {
     let version: string | undefined;
     if (role === 'verifier') {
       const engineer = [...c.bindings.values()].find(b => b.role === 'engineer')!.sessionID;
-      await h.execute(engineer, 'workspace.write', { path: 'work/d-input', content: 'x' }, { callID: 'd-input-write' });
-      const a = await h.execute(engineer, 'artifact.publish', { source: 'file', path: 'work/d-input' }, { callID: 'd-input-publish' }) as { ref: string };
-      const p = await h.execute(engineer, 'package.publish', { candidate: { ref: a.ref, start: 0, end: 1 }, files: [], extraction: 'all', premises: [] }, { callID: 'd-package-publish' }) as { version: string };
-      version = p.version;
+      version = await publishEngineerPackage(h, engineer);
     }
     const challenge = ['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst'].includes(role) ? 'X' : undefined;
     await h.dispatch(id, {
@@ -713,19 +716,6 @@ it('gates workspace.diff like workspace.read at hooks and execution and keeps ea
 
 // V14-2C contract tests: the inventory handed back with a locally stopped child.
 const RUN = 'critic-run';
-/** Loopback target: /hold never answers, /binary is not text, /status/<n> sets the status, /long is several pages, the rest echoes a marker. */
-async function criticTarget() {
-  const server = createServer((req, res) => {
-    const [, first, value] = req.url!.split('/');
-    if (first === 'hold') return;
-    if (first === 'status') res.statusCode = Number(value);
-    res.end(first === 'binary' ? Buffer.from([0, 255, 254, 1]) : first === 'long' ? '旗'.repeat(30_000) : `body ${first} ${SECRET}`);
-  });
-  await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
-  temp.register(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
-  return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-}
-
 function criticFixture({ budget = {} as Partial<RunBudget>, url = null as string | null, promptAsync = async (_input: any): Promise<unknown> => ({ data: undefined }) } = {}) {
   const f = createNativeFixture(temp, { runId: RUN, budget, url, ids: ['X', 'Y'], store: {}, redactions: [SECRET], isolationNoticeAckMs: 1000, promptAsync });
   return { ...f, notice: f.failedNotice };
@@ -737,7 +727,7 @@ describe('V14-2C inventory of a locally stopped child', { timeout: 20_000 }, () 
   const LINE = /^salvage\(exec=[0-9a-f-]{36}\): pub=\d+ wb=\d+ http=\d+\/\d+ job=\d+\/\d+\/\d+ unk=\d+/;
   /** A child with one publication, one workbook entry, two http answers, one failed request and two ended jobs. */
   async function worked(budget: Partial<RunBudget>, background = true, options: { promptAsync?: (input: any) => Promise<unknown> } = {}) {
-    const f = criticFixture({ url: await criticTarget(), budget: { ...on, ...budget }, ...options });
+    const f = criticFixture({ url: await loopbackTarget(temp, SECRET), budget: { ...on, ...budget }, ...options });
     await f.dispatch('s', { background });
     await f.write('s', 'work/a.txt', `content ${SECRET}`);
     const ref = await f.publish('s', 'work/a.txt');
@@ -852,7 +842,7 @@ describe('V14-2C inventory of a locally stopped child', { timeout: 20_000 }, () 
   });
 
   it('the status table keeps at most eight keys, folding the rarest code into other', async () => {
-    const f = criticFixture({ url: await criticTarget(), budget: on });
+    const f = criticFixture({ url: await loopbackTarget(temp, SECRET), budget: on });
     await f.dispatch('s');
     for (const status of [200, 200, 201, 202, 203, 206, 400, 401, 403, 404]) await f.http('s', `status/${status}`);
     await f.isolate('s');

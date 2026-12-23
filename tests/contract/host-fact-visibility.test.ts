@@ -4,7 +4,7 @@ import {LocalPassiveCallbackBackend} from '../../apps/launcher/src/callback-tool
 import {type RunBudget} from '../../apps/launcher/src/control-service.js';
 import {DEFAULT_TIMEOUT_MS, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_TIMEOUT_MS} from '../../apps/launcher/src/http-tools.js';
 import {MAX_WAIT_MS} from '../../apps/launcher/src/job-tools.js';
-import {createPluginHarness, mockDecisionFacts} from './helpers/v2-plugin-test-harness.js';
+import {renderHandBack} from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createSwitchFixture, createBoundHostFixture, type BoundHostOptions } from './helpers/native-dispatch-fixture.js';
 import { messageOf, CONTEXT_HEADER as HEADER } from './helpers/control-service-harness.js';
@@ -93,14 +93,12 @@ function switchFixture({ budget = {} as Partial<RunBudget>, workbook = true, dis
   const f = createSwitchFixture(temp, { runId: RUN, budget, workbook, ...(disabledRoles ? { disabledRoles } : {}) });
   /** Declares once and clears again, so one test can ask repeatedly. */
   const warnings = async (role = SOLVER, extra: object = {}): Promise<string[] | undefined> => {
-    const reply = await f.assign(role, extra);
+    const { reply, declared, audited } = await f.assignOnce(role, extra);
     expect(reply.challenge).toBe('X');
-    expect(internalsOf(f.c).declarationRecords.get('root')!.get(role as never)?.challenge).toBe('X');
-    const audited = f.c.audit.filter(r => r.op === 'assign').at(-1)!.detail as { role: string; warnings?: string[] };
+    expect(declared).toBe('X');
     expect(audited.role).toBe(role);
     expect(audited.warnings).toEqual(reply.warnings);
     expect('warnings' in reply).toBe('warnings' in audited);
-    await f.exec('root', 'challenge.unassign', { role });
     return reply.warnings;
   };
   return { ...f, warnings };
@@ -294,17 +292,10 @@ describe('r34 P1: job.run quota visibility', () => {
     const base = {remainingMs: 760000, turnMs: 785000, dispatches: {'domain-solver': 4}, packaged: false};
     const line = 'decision facts: remaining=12m40s, turn=13m05s, dispatches=domain-solver×4, packaged=no';
     for (const [decisionFacts, expected] of [[{...base, remainingJobs: 7}, `${line}, jobs_left=7`], [{...base, remainingJobs: 0}, `${line}, jobs_left=0`], [base, line]] as const) {
-      const mocked = mockDecisionFacts(fact, decisionFacts);
-      try {
-        const h = createPluginHarness();
-        // The prompt hook appends each fact block after a blank line; the last block is this fact.
-        const output = {parts: [{text: (await h.prompt({sessionID: 'root', messageID: 'notice', text: ''})).split('\n\n').at(-1)!}]};
-        const text: string = output.parts[0]!.text;
-        expect(text.endsWith('\n' + expected)).toBe(true);
-        expect(text).not.toContain('remainingJobs');
-        const after = await h.toolAfter({sessionID: 'root', tool: 'task', callID: 'call', output: 'native', metadata: {}});
-        expect(after.output.endsWith('\n' + expected)).toBe(true);
-      } finally { mocked.mockRestore(); }
+      const rendered = await renderHandBack(fact, decisionFacts);
+      expect(rendered.prompt.endsWith('\n' + expected)).toBe(true);
+      expect(rendered.prompt).not.toContain('remainingJobs');
+      expect(rendered.after.endsWith('\n' + expected)).toBe(true);
     }
   });
 });

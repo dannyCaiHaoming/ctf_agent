@@ -1,11 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AuditLog } from '../../apps/launcher/src/control/audit-log.js';
 import { ChildFlows } from '../../apps/launcher/src/control/child-flows.js';
 import { ControlSettings } from '../../apps/launcher/src/control/control-settings.js';
-import { DispatchState } from '../../apps/launcher/src/control/dispatch-state.js';
 import { ResourceLedger } from '../../apps/launcher/src/control/resource-ledger.js';
-import { SolverLifecycle } from '../../apps/launcher/src/control/solver-lifecycle.js';
-import type { Binding, ControlOptions, Resource } from '../../apps/launcher/src/control/types.js';
+import type { ControlOptions, Resource } from '../../apps/launcher/src/control/types.js';
+import { addRootSession, childBinding, createDispatch, createIdleSolver, createQuietLedger } from './helpers/state-machine-fixture.js';
 
 // V23：ChildFlows 搭真的狀態機與 audit；SDK、job、callback 用窄假件，佇列由測試提供（本類不自建佇列）。
 const T0 = 1_000_000;
@@ -29,19 +27,11 @@ function setup() {
   const options = { budget: { maxModelCalls: 100, maxObservableTokens: 1000, allowIsolationSalvageSummary: true }, expiresAt: T0 + 600_000, runId: 'A',
     challenges: [{ id: 'X' }], client } as unknown as ControlOptions;
   const settings = new ControlSettings(options);
-  const dispatch: DispatchState = new DispatchState({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) },
+  const { dispatch, log } = createDispatch({ options, settings }, {
     onExecutionEnded: execution => flows.executionEnded(execution), onExecutionCancelled: () => undefined, telemetryOf: execution => ledger.telemetry(execution)
   });
-  const log: AuditLog = new AuditLog(dispatch.bindings, () => undefined);
-  const solver = new SolverLifecycle({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) }, dispatch: () => dispatch,
-    models: () => ({ recordsForExecution: () => [], confirmedCompactions: () => [] }), stopped: () => Boolean(world.stopReason), rootSessionId: () => 'root', timeReserve: () => undefined
-  });
-  const ledger: ResourceLedger = new ResourceLedger({
-    options: () => options, audit: { record: (...entry) => log.record(...entry) }, dispatch: () => dispatch, solver: () => solver,
-    httpLedger: () => ({ settled: () => undefined }), publicationSnapshot: () => []
-  }, { perSecond: 1, burst: 2, maxHopsPerRun: 3 }, () => 0);
+  const solver = createIdleSolver({ options, settings, dispatch, log }, () => Boolean(world.stopReason));
+  const ledger: ResourceLedger = createQuietLedger({ options, settings, dispatch, log }, solver);
   let tail: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => T): Promise<T> => { const result = tail.then(fn); tail = result.catch(() => undefined); return result; };
   const jobs = { cancelAll: vi.fn(async () => undefined) };
@@ -54,11 +44,9 @@ function setup() {
     resourceSnapshot: () => { if (world.snapshotFails) throw new Error('snapshot unavailable'); return ledger.resourceSnapshot(); },
     observeModelMessages: () => undefined
   }, 1_000);
-  const root: Binding = { sessionID: 'root', role: 'coordinator', parentID: null, via: 'root', scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
-  dispatch.addBinding(root);
+  const root = addRootSession(dispatch, options.expiresAt, T0);
   const execution = dispatch.openExecution(root, { callID: 'c1', role: 'domain-solver', taskID: 's1', background: true }, { challengeId: 'X' });
-  const binding: Binding & { parentID: string } = { sessionID: 's1', role: 'domain-solver', parentID: 'root', via: 'dispatch', challengeId: 'X', scope: 'run',
-    expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
+  const binding = childBinding('s1', 'domain-solver', 'X', options.expiresAt, T0);
   dispatch.addChildBinding(binding, true);
   const start = log.entries.length;
   /** 建置之後新增的 audit；`op` 加上喚醒結果等可辨識欄位。 */

@@ -66,6 +66,12 @@ function fakeService(sessions: Record<string, { parentID?: string; agent?: strin
 const task = (role: string, extra: object = {}) => ({ tool: 'task', callID: `call-${Math.random()}`, args: { subagent_type: role,...(role==='verifier'?{background:true}:{}), ...extra } });
 
 
+/** Aborts while the solver's call is being registered, before anything listens for the signal. */
+const abortOnRegistered = (callID: string, abort: AbortController) => (record: { sessionID: string; op: string; detail?: unknown }) => {
+  if (record.sessionID === 'solver' && record.op === 'tool.registered' &&
+      (record.detail as { callID?: string } | undefined)?.callID === callID) abort.abort();
+};
+
 describe('model admission after an in-flight usage query', () => {
   it.each([
     { action: 'stop', reason: 'denied: run stopped' },
@@ -481,10 +487,7 @@ it('cancels a registered solver operation when onAudit aborts the RPC before its
     runId: 'cancel-before-listener',
     budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
     challenges: [{ id: 'X', target: null }],
-    onAudit: record => {
-      if (record.sessionID === 'solver' && record.op === 'tool.registered' &&
-          (record.detail as { callID?: string } | undefined)?.callID === callID) abort.abort();
-    }
+    onAudit: abortOnRegistered(callID, abort)
   });
   h.bindDirect('solver', 'domain-solver', 'X');
   const error = await h.service.handle('solver', 'tool.execute', {
@@ -594,10 +597,7 @@ it.each([
       runId: 'solver-deadline',
       budget: { maxModelCalls: 10, maxObservableTokens: 1000, allowAsyncJobs: true, allowHttpBatch: true, maxToolJobs: 8 },
       challenges: [{ id: 'X', target: null }],
-      onAudit: record => {
-        if (record.sessionID === 'solver' && record.op === 'tool.registered' &&
-            (record.detail as { callID?: string } | undefined)?.callID === callID) abort.abort();
-      }
+      onAudit: abortOnRegistered(callID, abort)
     });
     h.bindDirect('solver', 'domain-solver', 'X');
     if (bindingRemainingMs !== null) h.service.bindings.get('solver')!.expiresAt = now + bindingRemainingMs;

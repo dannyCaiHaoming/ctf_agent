@@ -5,15 +5,13 @@ import { join } from 'node:path';
 import { ArtifactPublisher } from '../../apps/launcher/src/artifact-tools.js';
 import { CandidatePackages } from '../../apps/launcher/src/candidate-package-tools.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
-import { AuditLog } from '../../apps/launcher/src/control/audit-log.js';
 import { AuditView } from '../../apps/launcher/src/control/audit-view.js';
 import { ControlSettings } from '../../apps/launcher/src/control/control-settings.js';
-import { DispatchState } from '../../apps/launcher/src/control/dispatch-state.js';
 import { EvidenceFacts } from '../../apps/launcher/src/control/evidence-facts.js';
 import { ProcessRecorder } from '../../apps/launcher/src/control/process-recorder.js';
 import { ResourceLedger } from '../../apps/launcher/src/control/resource-ledger.js';
-import { SolverLifecycle } from '../../apps/launcher/src/control/solver-lifecycle.js';
-import type { Binding, ControlOptions, Role } from '../../apps/launcher/src/control/types.js';
+import type { ControlOptions, Role } from '../../apps/launcher/src/control/types.js';
+import { addRootSession, createDispatch, createIdleSolver, createQuietLedger, openChildSession } from './helpers/state-machine-fixture.js';
 
 // V23：ProcessRecorder 搭真的狀態機與 ExperienceStore；session 訊息與 facade 的序列區檢查用窄假件。
 const T0 = 1_000_000;
@@ -32,19 +30,11 @@ function setup() {
     experienceStore: store, redactions: [],
     client: { session: { messages: async ({ sessionID }: { sessionID: string }) => ({ data: [{ info: { role: 'assistant' }, parts: [{ type: 'text', text: texts.get(sessionID) ?? '' }] }] }) } } } as unknown as ControlOptions;
   const settings = new ControlSettings(options);
-  const dispatch: DispatchState = new DispatchState({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) },
+  const { dispatch, log } = createDispatch({ options, settings }, {
     onExecutionEnded: () => undefined, onExecutionCancelled: () => undefined, telemetryOf: execution => ledger.telemetry(execution)
   });
-  const log: AuditLog = new AuditLog(dispatch.bindings, () => undefined);
-  const solver = new SolverLifecycle({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) }, dispatch: () => dispatch,
-    models: () => ({ recordsForExecution: () => [], confirmedCompactions: () => [] }), stopped: () => false, rootSessionId: () => 'root', timeReserve: () => undefined
-  });
-  const ledger: ResourceLedger = new ResourceLedger({
-    options: () => options, audit: { record: (...entry) => log.record(...entry) }, dispatch: () => dispatch, solver: () => solver,
-    httpLedger: () => ({ settled: () => undefined }), publicationSnapshot: () => []
-  }, { perSecond: 1, burst: 2, maxHopsPerRun: 3 }, () => 0);
+  const solver = createIdleSolver({ options, settings, dispatch, log });
+  const ledger: ResourceLedger = createQuietLedger({ options, settings, dispatch, log }, solver);
   const evidence = new EvidenceFacts({
     options: () => options, settings: () => settings, audit: () => log.entries, auditView: () => new AuditView(log.entries, options),
     dispatch: () => dispatch, ledger: () => ledger, publicationSnapshot: () => []
@@ -60,14 +50,8 @@ function setup() {
     stopReason: () => world.stopReason, executionSnapshot: () => dispatch.executionSnapshot(), completionSnapshot: () => world.completions,
     publicationSnapshot: () => [], verificationResultSnapshot: () => []
   });
-  const root: Binding = { sessionID: 'root', role: 'coordinator', parentID: null, via: 'root', scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
-  dispatch.addBinding(root);
-  const child = (sessionID = 's1', role: Role = 'domain-solver') => {
-    const execution = dispatch.openExecution(root, { callID: `c-${sessionID}`, role, taskID: sessionID, background: true }, { challengeId: 'X' });
-    const binding: Binding = { sessionID, role, parentID: 'root', via: 'dispatch', challengeId: 'X', scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
-    dispatch.addBinding(binding);
-    return { binding, execution };
-  };
+  const root = addRootSession(dispatch, options.expiresAt, T0);
+  const child = (sessionID = 's1', role: Role = 'domain-solver') => openChildSession(dispatch, root, sessionID, role, 'X', options.expiresAt, T0);
   const ops = (op: string) => log.entries.filter(e => e.op === op);
   return { store, texts, world, log, dispatch, ledger, solver, recorder, root, child, ops };
 }

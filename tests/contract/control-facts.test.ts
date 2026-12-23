@@ -7,15 +7,13 @@ import { CallbackManager } from '../../apps/launcher/src/callback-tools.js';
 import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
 import type { CompletionRequests } from '../../apps/launcher/src/completion-tools.js';
 import type { Publication } from '../../apps/launcher/src/artifact-tools.js';
-import { AuditLog } from '../../apps/launcher/src/control/audit-log.js';
 import { AuditView } from '../../apps/launcher/src/control/audit-view.js';
 import { ControlFacts } from '../../apps/launcher/src/control/control-facts.js';
 import { ControlSettings } from '../../apps/launcher/src/control/control-settings.js';
-import { DispatchState } from '../../apps/launcher/src/control/dispatch-state.js';
 import { EvidenceFacts } from '../../apps/launcher/src/control/evidence-facts.js';
 import { ResourceLedger } from '../../apps/launcher/src/control/resource-ledger.js';
-import { SolverLifecycle } from '../../apps/launcher/src/control/solver-lifecycle.js';
-import type { AuditRecord, Binding, ControlOptions, Role } from '../../apps/launcher/src/control/types.js';
+import type { ControlOptions, Role } from '../../apps/launcher/src/control/types.js';
+import { addRootSession, createDispatch, createIdleSolver, createQuietLedger, openChildSession } from './helpers/state-machine-fixture.js';
 
 // V23：兩個唯讀判斷類別只搭真的狀態機、AuditLog 與 ExperienceStore，不建 ControlService。
 const T0 = 1_000_000;
@@ -31,19 +29,11 @@ function setup(budget: Partial<ControlOptions['budget']> = {}, ids: readonly str
     challenges: ids.map(id => ({ id, target: null })), experienceStore: store } as unknown as ControlOptions;
   const settings = new ControlSettings(options);
   const world = { publications: [] as Publication[], completions: [] as ReturnType<CompletionRequests['snapshot']>, unreachable: new Set<string>(), admitted: 0, observed: 0 };
-  const dispatch: DispatchState = new DispatchState({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) },
+  const { dispatch, log } = createDispatch({ options, settings }, {
     onExecutionEnded: () => undefined, onExecutionCancelled: () => undefined, telemetryOf: execution => ledger.telemetry(execution)
   });
-  const log: AuditLog = new AuditLog(dispatch.bindings, (_record: AuditRecord) => undefined);
-  const solver = new SolverLifecycle({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) }, dispatch: () => dispatch,
-    models: () => ({ recordsForExecution: () => [], confirmedCompactions: () => [] }), stopped: () => false, rootSessionId: () => 'root', timeReserve: () => undefined
-  });
-  const ledger: ResourceLedger = new ResourceLedger({
-    options: () => options, audit: { record: (...entry) => log.record(...entry) }, dispatch: () => dispatch, solver: () => solver,
-    httpLedger: () => ({ settled: () => undefined }), publicationSnapshot: () => world.publications
-  }, { perSecond: 1, burst: 2, maxHopsPerRun: 3 }, () => 0);
+  const solver = createIdleSolver({ options, settings, dispatch, log });
+  const ledger: ResourceLedger = createQuietLedger({ options, settings, dispatch, log }, solver, () => world.publications);
   const auditView = new AuditView(log.entries, options);
   const evidence: EvidenceFacts = new EvidenceFacts({
     options: () => options, settings: () => settings, audit: () => log.entries, auditView: () => auditView, dispatch: () => dispatch,
@@ -60,14 +50,9 @@ function setup(budget: Partial<ControlOptions['budget']> = {}, ids: readonly str
     publicationSnapshot: () => world.publications, completionSnapshot: () => world.completions,
     submissionSnapshot: () => submission as never, admitted: () => world.admitted, observed: () => world.observed
   });
-  const root: Binding = { sessionID: 'root', role: 'coordinator', parentID: null, via: 'root', scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
-  dispatch.addBinding(root);
-  const child = (sessionID: string, role: Role = 'domain-solver', challengeId: string | undefined = 'X') => {
-    const execution = dispatch.openExecution(root, { callID: `c-${sessionID}`, role, taskID: sessionID, background: true }, challengeId ? { challengeId } : {});
-    const binding: Binding = { sessionID, role, parentID: 'root', via: 'dispatch', ...(challengeId ? { challengeId } : {}), scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
-    dispatch.addBinding(binding);
-    return { binding, execution };
-  };
+  const root = addRootSession(dispatch, options.expiresAt, T0);
+  const child = (sessionID: string, role: Role = 'domain-solver', challengeId: string | undefined = 'X') =>
+    openChildSession(dispatch, root, sessionID, role, challengeId, options.expiresAt, T0);
   let call = 0;
   /** 寫入一筆 workbook 紀錄並照 facade 的形狀記稽核。 */
   const write = (session: string, role: Role, args: Record<string, unknown>, audited: Record<string, unknown> = args, challenge = 'X') => {

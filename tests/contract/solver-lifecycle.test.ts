@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AuditLog } from '../../apps/launcher/src/control/audit-log.js';
 import { ControlSettings } from '../../apps/launcher/src/control/control-settings.js';
-import { DispatchState } from '../../apps/launcher/src/control/dispatch-state.js';
 import { SolverLifecycle, type StagnationCall } from '../../apps/launcher/src/control/solver-lifecycle.js';
 import { computeTimeReserve } from '../../apps/launcher/src/control/time-reserve.js';
 import type { Binding, ChallengeTimeReserve, ControlOptions, Execution, Role } from '../../apps/launcher/src/control/types.js';
 import type { ModelCallRecord } from '../../apps/launcher/src/model-reliability.js';
+import { addRootSession, createDispatch, openChildSession } from './helpers/state-machine-fixture.js';
 
 // V23：SolverLifecycle 只搭真的 DispatchState，不需要 ControlService 或 SDK client。
 const T0 = 1_000_000;
@@ -18,12 +17,10 @@ function setup(budget: Partial<ControlOptions['budget']> = {}) {
   const options = { budget: { maxModelCalls: 100, maxObservableTokens: 1000, ...budget }, expiresAt: T0 + 600_000, runId: 'A', challenges: [{ id: 'X' }] } as unknown as ControlOptions;
   const settings = new ControlSettings(options);
   const world = { reserveActive: false, stopped: false, primary: [] as ModelCallRecord[], compactions: [] as number[] };
-  const dispatch: DispatchState = new DispatchState({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) },
+  const { dispatch, log } = createDispatch({ options, settings }, {
     onExecutionEnded: () => undefined, onExecutionCancelled: () => undefined,
     telemetryOf: () => { throw new Error('unused'); }
   });
-  const log = new AuditLog(dispatch.bindings, () => undefined);
   const solver = new SolverLifecycle({
     options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) },
     dispatch: () => dispatch,
@@ -31,15 +28,9 @@ function setup(budget: Partial<ControlOptions['budget']> = {}) {
     stopped: () => world.stopped, rootSessionId: () => 'root',
     timeReserve: () => reserve(world.reserveActive)
   });
-  const root: Binding = { sessionID: 'root', role: 'coordinator', parentID: null, via: 'root', scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
-  dispatch.addBinding(root);
+  const root = addRootSession(dispatch, options.expiresAt, T0);
   /** 直接開一個 running 的子 execution（含子會話綁定）。 */
-  const child = (sessionID = 's1', role: Role = 'domain-solver'): { binding: Binding; execution: Execution } => {
-    const execution = dispatch.openExecution(root, { callID: `c-${sessionID}`, role, taskID: sessionID, background: true }, { challengeId: 'X' });
-    const binding: Binding = { sessionID, role, parentID: 'root', via: 'dispatch', challengeId: 'X', scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: T0 };
-    dispatch.addBinding(binding);
-    return { binding, execution };
-  };
+  const child = (sessionID = 's1', role: Role = 'domain-solver') => openChildSession(dispatch, root, sessionID, role, 'X', options.expiresAt, T0);
   const events = (op: string) => log.entries.filter(e => e.op === op).map(e => e.detail as Record<string, unknown>);
   const closureOf = (binding: Binding) => solver.contextSnapshot(binding).closure;
   return { solver, dispatch, options, world, log, child, events, closureOf };

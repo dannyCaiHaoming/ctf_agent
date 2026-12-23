@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AuditLog } from '../../apps/launcher/src/control/audit-log.js';
 import { ControlSettings } from '../../apps/launcher/src/control/control-settings.js';
-import { DispatchState, type DispatchFacts } from '../../apps/launcher/src/control/dispatch-state.js';
-import type { Binding, ControlOptions, Execution, ExecutionTelemetry } from '../../apps/launcher/src/control/types.js';
+import type { DispatchFacts } from '../../apps/launcher/src/control/dispatch-state.js';
+import type { ControlOptions, Execution, ExecutionTelemetry } from '../../apps/launcher/src/control/types.js';
+import { addRootSession, createDispatch } from './helpers/state-machine-fixture.js';
 
 // V23：DispatchState 單獨建構，不需要 ControlService 或 SDK client。
 const telemetry = (): ExecutionTelemetry => ({ published: 0, publishedRefs: [], workbookEntries: 0, http: { ok: 0, failed: 0, statusCodes: {} }, job: { exited: 0, timedOut: 0, other: 0, exitCodes: [] }, cleanupUnknown: 0 });
@@ -15,15 +15,12 @@ function setup(over: { budget?: Partial<ControlOptions['budget']>; maxSolvers?: 
   const settings = new ControlSettings(options);
   const ended: string[] = [], cancelled: string[] = [];
   const counts = telemetry();
-  const state: DispatchState = new DispatchState({
-    options: () => options, settings: () => settings, audit: { record: (...entry) => log.record(...entry) },
+  const { dispatch: state, log } = createDispatch({ options, settings }, {
     onExecutionEnded: e => { ended.push(`${e.ref}:${e.state}`); },
     onExecutionCancelled: e => { cancelled.push(e.ref); },
     telemetryOf: () => counts
   });
-  const log = new AuditLog(state.bindings, () => undefined);
-  const root: Binding = { sessionID: 'root', role: 'coordinator', parentID: null, via: 'root', scope: 'run', expiresAt: options.expiresAt, state: 'active', boundAt: Date.now() };
-  state.addBinding(root);
+  const root = addRootSession(state, options.expiresAt, Date.now());
   const ops = () => log.entries.map(e => e.op);
   return { state, options, root, ended, cancelled, counts, log, ops };
 }

@@ -14,11 +14,12 @@ import {
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { messageOf } from './helpers/control-service-harness.js';
 import {
-  acceptsArgs, agentPermission, createPluginHarness, readProductConfig, schemaKeys, requiredKeys
+  acceptsArgs, createPluginHarness, schemaKeys, requiredKeys
 } from './helpers/v2-plugin-test-harness.js';
 import { presentedRecords } from './helpers/skill-fixtures.js';
 import { RUN, buildPure, createB3cFixture, entryById, pureRow } from './helpers/dispatch-reference-fixture.js';
 import { internalsOf } from './helpers/control-service-internals.js';
+import { descriptionViews, domainSolverAllowed, withFocus } from './helpers/tool-description-views.js';
 
 // V19 Batch 3c (B1): structured challenge.assign focus_ids and host-authoritative dispatch_references.
 // Synthetic data only; no model, no container, no network.
@@ -45,17 +46,7 @@ const EXPECTED_CONTROL_RUNTIME_EXPORTS = [
 
 describe('V19 B3c T01: plugin schema, zero-RPC refusal and 608 B description budget', () => {
   const plugin = createPluginHarness({ ...CONTROL, tools: [...MANAGED_TOOL_NAMES] });
-  const description = (name: string) => plugin.description(name);
-  const bytes = (name: string) => Buffer.byteLength(description(name), 'utf8');
-  const sumBytes = (names: readonly string[]) => names.reduce((total, name) => total + bytes(name), 0);
-  const domainSolverAllowed = () => {
-    const config = readProductConfig();
-    return DESCRIBED_TOOLS.filter(name => agentPermission(config, 'domain-solver', managedToolId(name)) === 'allow');
-  };
-  const withFocus = (focus_ids: unknown, explicitUndefined = false) => ({
-    role: 'domain-solver', challenge: 'X',
-    ...(explicitUndefined ? { focus_ids: undefined } : focus_ids === undefined ? {} : { focus_ids })
-  });
+  const { description, sumBytes } = descriptionViews(plugin);
 
   it('accepts omitted and valid 1..12 positive safe integer arrays', () => {
     const good = [undefined, [1], [3, 1, 2], Array.from({ length: 12 }, (_, i) => i + 1), [Number.MAX_SAFE_INTEGER], [5, 2, 5]];

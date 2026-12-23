@@ -10,6 +10,7 @@ import { summarizeUsage } from '../../apps/launcher/src/control-service.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
 import { createPluginHarness, settle, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { modelCallRecord, reportedPromptUsage } from './helpers/model-call-records.js';
 
 // Model reliability tracker and plugin events (V17-P5b): synthetic events and explicit clocks only; no model, no container, no network.
 const SECRET = 'fictional-reliability-secret-0123456789';
@@ -991,18 +992,8 @@ describe('V19 Batch 4a executionRef binding and recordsForExecution', () => {
 
 describe('V19 Batch 4a evaluateContextPressure P01-P14', () => {
   const LIMITS = new Map<string, number>([['p/m', 128_000]]);
-  const prompt = (promptTokens: number) => ({ availability: 'reported' as const, cacheRead: 0, cacheWrite: null, promptTokens });
   const maxTokens = (over: Partial<NonNullable<ModelCallRecord['requestMaxTokens']>> = {}) =>
     ({ availability: 'reported' as const, hostCap: 100_000, engineMaxTokens: 1024, effectiveMaxTokens: 1024, ...over });
-  const rec = (admitNo: number, over: Partial<ModelCallRecord> = {}): ModelCallRecord => ({
-    admitNo, sessionID: 'child', role: 'domain-solver', provider: 'p', model: 'm', userMessageID: `u${admitNo}`, assistantMessageID: null,
-    startedAt: 0, firstActivityAt: null, lastActivityAt: 0, endedAt: 1, durationMs: 1, outcome: 'completed', timeoutSource: 'none',
-    providerErrorClass: null, httpStatusCode: null, retryAttempts: 0, cancelled: false, finish: 'stop',
-    observedUsage: { availability: 'unavailable', input: null, output: null, reasoning: null },
-    promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null },
-    requestMaxTokens: { availability: 'unobserved', hostCap: null, engineMaxTokens: null, effectiveMaxTokens: null },
-    requestKind: 'primary', ...over
-  });
   const evalP = (records: ModelCallRecord[], thresholds: { warnRatio?: number; minMaxTokens?: number }, limits = LIMITS) => evaluateContextPressure(records, limits, thresholds);
 
   it('exports the closed trigger vocabulary', () => {
@@ -1010,54 +1001,54 @@ describe('V19 Batch 4a evaluateContextPressure P01-P14', () => {
   });
 
   it('P01 unconfigured thresholds never trigger even with every signal present', () => {
-    const records = [rec(1, { finish: 'length', promptUsage: prompt(120_000), requestMaxTokens: maxTokens() }),
-      rec(2, { finish: 'length', promptUsage: prompt(120_000), requestMaxTokens: maxTokens() })];
+    const records = [modelCallRecord(1, { finish: 'length', promptUsage: reportedPromptUsage(120_000), requestMaxTokens: maxTokens() }),
+      modelCallRecord(2, { finish: 'length', promptUsage: reportedPromptUsage(120_000), requestMaxTokens: maxTokens() })];
     expect(evalP(records, {})).toBeUndefined();
   });
 
   it('P02 ratio trigger uses promptTokens/contextLimit and emits the decision fact', () => {
-    const result = evalP([rec(1, { promptUsage: prompt(96_000) })], { warnRatio: 0.75 });
+    const result = evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(96_000) })], { warnRatio: 0.75 });
     expect(result).toEqual({ admitNo: 1, trigger: 'ratio', promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: null, lengthCalls: 0,
       decision: { promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: null, recommendFreshSession: true } });
   });
 
   it('P03 compares the unrounded raw ratio: 95999/128000 (0.749992...) does not trigger at 0.75', () => {
-    expect(evalP([rec(1, { promptUsage: prompt(95_999) })], { warnRatio: 0.75 })).toBeUndefined();
-    expect(evalP([rec(1, { promptUsage: prompt(96_000) })], { warnRatio: 0.75 })?.ratio).toBe(0.75);
+    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(95_999) })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(96_000) })], { warnRatio: 0.75 })?.ratio).toBe(0.75);
   });
 
   it('P04 unavailable or missing prompt usage never triggers and is never estimated as zero', () => {
-    expect(evalP([rec(1, { promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null } })], { warnRatio: 0.75 })).toBeUndefined();
-    const missing = rec(1); delete missing.promptUsage;
+    expect(evalP([modelCallRecord(1, { promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null } })], { warnRatio: 0.75 })).toBeUndefined();
+    const missing = modelCallRecord(1); delete missing.promptUsage;
     expect(evalP([missing], { warnRatio: 0.75 })).toBeUndefined();
-    expect(evalP([rec(1, { promptUsage: prompt(Number.MAX_SAFE_INTEGER + 1) })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(Number.MAX_SAFE_INTEGER + 1) })], { warnRatio: 0.75 })).toBeUndefined();
   });
 
   it('P05 missing, null or illegal provider/model context limits never trigger', () => {
-    expect(evalP([rec(1, { promptUsage: prompt(96_000), provider: 'other' })], { warnRatio: 0.75 })).toBeUndefined();
-    expect(evalP([rec(1, { promptUsage: prompt(96_000), model: 'other' })], { warnRatio: 0.75 })).toBeUndefined();
-    expect(evalP([rec(1, { promptUsage: prompt(96_000), provider: null })], { warnRatio: 0.75 })).toBeUndefined();
-    expect(evalP([rec(1, { promptUsage: prompt(96_000), model: null })], { warnRatio: 0.75 })).toBeUndefined();
-    expect(evalP([rec(1, { promptUsage: prompt(96_000) })], { warnRatio: 0.75 }, new Map([['p/m', 0]]))).toBeUndefined();
-    expect(evalP([rec(1, { promptUsage: prompt(96_000) })], { warnRatio: 0.75 }, new Map([['p/m', 128_000.5]]))).toBeUndefined();
+    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(96_000), provider: 'other' })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(96_000), model: 'other' })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(96_000), provider: null })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(96_000), model: null })], { warnRatio: 0.75 })).toBeUndefined();
+    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(96_000) })], { warnRatio: 0.75 }, new Map([['p/m', 0]]))).toBeUndefined();
+    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(96_000) })], { warnRatio: 0.75 }, new Map([['p/m', 128_000.5]]))).toBeUndefined();
   });
 
   it('P06 repeated engine-constrained length calls trigger low_max_tokens_repeated_length', () => {
-    const records = [rec(1, { finish: 'length', requestMaxTokens: maxTokens() }), rec(2, { finish: 'length', requestMaxTokens: maxTokens() })];
+    const records = [modelCallRecord(1, { finish: 'length', requestMaxTokens: maxTokens() }), modelCallRecord(2, { finish: 'length', requestMaxTokens: maxTokens() })];
     expect(evalP(records, { minMaxTokens: 2048 })).toEqual({ admitNo: 2, trigger: 'low_max_tokens_repeated_length', promptTokens: null, contextLimit: 128_000,
       ratio: null, effectiveMaxTokens: 1024, lengthCalls: 2, decision: { promptTokens: null, contextLimit: 128_000, ratio: null, effectiveMaxTokens: 1024, recommendFreshSession: true } });
   });
 
   it('P07 one length call is insufficient; two length calls need at least one engine-constrained low-cap length call', () => {
-    expect(evalP([rec(1, { finish: 'length', requestMaxTokens: maxTokens() })], { minMaxTokens: 2048 })).toBeUndefined();
-    const stopLow = rec(1, { finish: 'stop', requestMaxTokens: maxTokens() });
-    const lengthHigh = rec(2, { finish: 'length', requestMaxTokens: maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 8192 }) });
-    const lengthHigh2 = rec(3, { finish: 'length', requestMaxTokens: maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 8192 }) });
+    expect(evalP([modelCallRecord(1, { finish: 'length', requestMaxTokens: maxTokens() })], { minMaxTokens: 2048 })).toBeUndefined();
+    const stopLow = modelCallRecord(1, { finish: 'stop', requestMaxTokens: maxTokens() });
+    const lengthHigh = modelCallRecord(2, { finish: 'length', requestMaxTokens: maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 8192 }) });
+    const lengthHigh2 = modelCallRecord(3, { finish: 'length', requestMaxTokens: maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 8192 }) });
     expect(evalP([stopLow, lengthHigh, lengthHigh2], { minMaxTokens: 2048 })).toBeUndefined();
   });
 
   it('P08 a single empty stop result alone never triggers', () => {
-    expect(evalP([rec(1, { finish: 'stop', promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null } })], { minMaxTokens: 2048 })).toBeUndefined();
+    expect(evalP([modelCallRecord(1, { finish: 'stop', promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null } })], { minMaxTokens: 2048 })).toBeUndefined();
   });
 
   it('P09 host_cap_only, invalid_engine_value and unobserved request facts never trigger the low-cap branch', () => {
@@ -1066,32 +1057,32 @@ describe('V19 Batch 4a evaluateContextPressure P01-P14', () => {
       { availability: 'invalid_engine_value' as const, hostCap: 1024, engineMaxTokens: null, effectiveMaxTokens: 1024 },
       { availability: 'unobserved' as const, hostCap: 1024, engineMaxTokens: null, effectiveMaxTokens: null }
     ]) {
-      const records = [rec(1, { finish: 'length', requestMaxTokens }), rec(2, { finish: 'length', requestMaxTokens })];
+      const records = [modelCallRecord(1, { finish: 'length', requestMaxTokens }), modelCallRecord(2, { finish: 'length', requestMaxTokens })];
       expect(evalP(records, { minMaxTokens: 2048 }), requestMaxTokens.availability).toBeUndefined();
     }
   });
 
   it('P10 a host cap below a high reported engine max is not context pressure', () => {
     const capped = maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 1024, hostCap: 1024 });
-    const records = [rec(1, { finish: 'length', requestMaxTokens: capped }), rec(2, { finish: 'length', requestMaxTokens: capped })];
+    const records = [modelCallRecord(1, { finish: 'length', requestMaxTokens: capped }), modelCallRecord(2, { finish: 'length', requestMaxTokens: capped })];
     expect(evalP(records, { minMaxTokens: 2048 })).toBeUndefined();
   });
 
   it('P11 only length calls with their own low engine max count for the low-cap branch', () => {
-    const lowStop = rec(1, { finish: 'stop', requestMaxTokens: maxTokens({ engineMaxTokens: 1024, effectiveMaxTokens: 1024 }) });
-    const highLength = (n: number) => rec(n, { finish: 'length', requestMaxTokens: maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 8192 }) });
+    const lowStop = modelCallRecord(1, { finish: 'stop', requestMaxTokens: maxTokens({ engineMaxTokens: 1024, effectiveMaxTokens: 1024 }) });
+    const highLength = (n: number) => modelCallRecord(n, { finish: 'length', requestMaxTokens: maxTokens({ engineMaxTokens: 8192, effectiveMaxTokens: 8192 }) });
     expect(evalP([lowStop, highLength(2), highLength(3)], { minMaxTokens: 2048 })).toBeUndefined();
   });
 
   it('P12 both triggers combine into both with the ratio anchor; anchor fields never splice across calls', () => {
-    const first = rec(1, { finish: 'length', promptUsage: prompt(100_000), requestMaxTokens: maxTokens() });
-    const second = rec(2, { finish: 'length', requestMaxTokens: maxTokens() });
+    const first = modelCallRecord(1, { finish: 'length', promptUsage: reportedPromptUsage(100_000), requestMaxTokens: maxTokens() });
+    const second = modelCallRecord(2, { finish: 'length', requestMaxTokens: maxTokens() });
     const both = evalP([first, second], { warnRatio: 0.75, minMaxTokens: 2048 });
     expect(both).toEqual({ admitNo: 1, trigger: 'both', promptTokens: 100_000, contextLimit: 128_000, ratio: 0.7813, effectiveMaxTokens: 1024, lengthCalls: 2,
       decision: { promptTokens: 100_000, contextLimit: 128_000, ratio: 0.7813, effectiveMaxTokens: 1024, recommendFreshSession: true } });
     // Ratio anchor has no observed effectiveMaxTokens; the low-cap values of later calls must not be spliced onto it.
-    const ratioAnchor = rec(1, { finish: 'stop', promptUsage: prompt(100_000), requestMaxTokens: { availability: 'unobserved', hostCap: 100_000, engineMaxTokens: null, effectiveMaxTokens: null } });
-    const lowLength = (n: number) => rec(n, { finish: 'length', requestMaxTokens: maxTokens() });
+    const ratioAnchor = modelCallRecord(1, { finish: 'stop', promptUsage: reportedPromptUsage(100_000), requestMaxTokens: { availability: 'unobserved', hostCap: 100_000, engineMaxTokens: null, effectiveMaxTokens: null } });
+    const lowLength = (n: number) => modelCallRecord(n, { finish: 'length', requestMaxTokens: maxTokens() });
     const spliced = evalP([ratioAnchor, lowLength(2), lowLength(3)], { warnRatio: 0.75, minMaxTokens: 2048 });
     expect(spliced).toMatchObject({ admitNo: 1, trigger: 'both', promptTokens: 100_000, contextLimit: 128_000, ratio: 0.7813, effectiveMaxTokens: null, lengthCalls: 2,
       decision: { promptTokens: 100_000, contextLimit: 128_000, ratio: 0.7813, effectiveMaxTokens: null, recommendFreshSession: true } });
@@ -1099,13 +1090,13 @@ describe('V19 Batch 4a evaluateContextPressure P01-P14', () => {
 
   it('P13 compaction calls are excluded; compaction-only, no turns and unconfigured inputs return undefined', () => {
     const compaction = [
-      rec(1, { requestKind: 'compaction', finish: 'length', promptUsage: prompt(115_200), requestMaxTokens: maxTokens() }),
-      rec(2, { requestKind: 'compaction', finish: 'length', promptUsage: prompt(115_200), requestMaxTokens: maxTokens() })
+      modelCallRecord(1, { requestKind: 'compaction', finish: 'length', promptUsage: reportedPromptUsage(115_200), requestMaxTokens: maxTokens() }),
+      modelCallRecord(2, { requestKind: 'compaction', finish: 'length', promptUsage: reportedPromptUsage(115_200), requestMaxTokens: maxTokens() })
     ];
     expect(evalP(compaction, { warnRatio: 0.75, minMaxTokens: 2048 })).toBeUndefined();
     expect(evalP([], { warnRatio: 0.75, minMaxTokens: 2048 })).toBeUndefined();
-    expect(evalP([rec(1)], {})).toBeUndefined();
-    const mixed = [compaction[0]!, rec(2, { promptUsage: prompt(10_000), finish: 'stop' })];
+    expect(evalP([modelCallRecord(1)], {})).toBeUndefined();
+    const mixed = [compaction[0]!, modelCallRecord(2, { promptUsage: reportedPromptUsage(10_000), finish: 'stop' })];
     expect(evalP(mixed, { warnRatio: 0.75, minMaxTokens: 2048 })).toBeUndefined();
   });
 

@@ -66,8 +66,8 @@ function randomBytes(seed: string, n: number): Buffer {
   return Buffer.concat(out).subarray(0, n);
 }
 
-function makeChallenge(id: string, files: Files, target: PreparedChallenge['target'] = null): PreparedChallenge {
-  const dir = join(makeTempDir(`okg-${id}-`), 'materials');
+function materialChallenge(prefix: string, id: string, files: Files, target: PreparedChallenge['target']): PreparedChallenge {
+  const dir = join(makeTempDir(`${prefix}-${id}-`), 'materials');
   mkdirSync(dir, { recursive: true });
   const materials = Object.entries(files).map(([name, content]) => {
     const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
@@ -76,6 +76,7 @@ function makeChallenge(id: string, files: Files, target: PreparedChallenge['targ
   });
   return { id, title: null, target, reachability: null, materials, materialsDir: dir };
 }
+const makeChallenge = (id: string, files: Files, target: PreparedChallenge['target'] = null) => materialChallenge('okg', id, files, target);
 const detect = async (files: Files, target: PreparedChallenge['target'] = null) => detectOfflineKnowledgeCandidates(makeChallenge('t', files, target), await installedSkills());
 const bySkill = (block: OfflineKnowledgeBlock | undefined, skill: string) => block?.candidates.find(c => c.skill === skill);
 const WEB_TARGET = { protocol: 'http', url: 'http://127.0.0.1:8080/' } as unknown as PreparedChallenge['target'];
@@ -227,8 +228,9 @@ describe('V3-P2 detector: boundaries', () => {
 });
 
 // ---- Control-service wiring ----
-function makeService(challenges: PreparedChallenge[], context?: Partial<ContextSettings>) {
-  const root = makeTempDir('okg-svc-');
+/** Stub service over a fresh store and product skill root; the caller binds the sessions. */
+function unboundService(prefix: string, challenges: PreparedChallenge[], context?: Partial<ContextSettings>) {
+  const root = makeTempDir(prefix);
   const workdir = join(root, 'opencode');
   const skillRoot = join(workdir, 'config', 'opencode', 'skills');
   mkdirSync(workdir, { recursive: true });
@@ -237,6 +239,10 @@ function makeService(challenges: PreparedChallenge[], context?: Partial<ContextS
     ...(context ? { context } : {}), experienceStore: store, workdir, skillRoot,
     expiresAt: Date.now() + 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 3 }, challenges
   });
+  return { service, store, skillRoot };
+}
+function makeService(challenges: PreparedChallenge[], context?: Partial<ContextSettings>) {
+  const { service, store, skillRoot } = unboundService('okg-svc-', challenges, context);
   service.bindRoot('root');
   const bindRole = (sessionID: string, role: string, challengeId?: string) => bindWorking(service, sessionID, role, challengeId);
   for (const c of challenges) { bindRole(`solver-${c.id}`, 'domain-solver', c.id); bindRole(`recon-${c.id}`, 'recon', c.id); bindRole(`engineer-${c.id}`, 'engineer', c.id); }
@@ -415,16 +421,7 @@ const webZip = (entries: string[]) => Buffer.concat([...entries.map(local), ...e
 const zipTailOnly = (markers: string[]) => Buffer.concat([local('readme.txt'), Buffer.alloc(20_000), central('readme.txt'), ...markers.map(n => central(n)), eocd()]);
 
 const WEB_HTTP_TARGET = { protocol: 'http', url: 'http://127.0.0.1:8080/', host: '127.0.0.1', port: 8080 } as unknown as PreparedChallenge['target'];
-function webChallenge(id: string, files: Files, target: PreparedChallenge['target'] = WEB_HTTP_TARGET): PreparedChallenge {
-  const dir = join(makeTempDir(`v5-${id}-`), 'materials');
-  mkdirSync(dir, { recursive: true });
-  const materials = Object.entries(files).map(([name, content]) => {
-    const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
-    writeFileSync(join(dir, name), bytes);
-    return { name, sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length };
-  });
-  return { id, title: null, target, reachability: null, materials, materialsDir: dir } as PreparedChallenge;
-}
+const webChallenge = (id: string, files: Files, target: PreparedChallenge['target'] = WEB_HTTP_TARGET) => materialChallenge('v5', id, files, target);
 const signals = (files: Files, target: PreparedChallenge['target'] = WEB_HTTP_TARGET) => detectWebMaterialSignals(webChallenge('t', files, target));
 
 describe('V5-1 web-knowledge-guidance: static materials', () => {
@@ -626,15 +623,7 @@ describe('V5-1 release profile: context.webKnowledgeGuidance', () => {
 
 // ---- Control-service wiring ----
 function webService(challenges: PreparedChallenge[], context?: Partial<ContextSettings>) {
-  const root = makeTempDir('v5-svc-');
-  const workdir = join(root, 'opencode');
-  const skillRoot = join(workdir, 'config', 'opencode', 'skills');
-  mkdirSync(workdir, { recursive: true });
-  const store = storeIn(cleanup, root);
-  const service = createStubService(root, {
-    ...(context ? { context } : {}), experienceStore: store, workdir, skillRoot,
-    expiresAt: Date.now() + 60_000, budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 3 }, challenges
-  });
+  const { service, store, skillRoot } = unboundService('v5-svc-', challenges, context);
   cleanup.register(() => service.stopAll('test'));
   service.bindRoot('root');
   const bindRole = (sessionID: string, role: string, challengeId?: string) => bindWorking(service, sessionID, role, challengeId);
