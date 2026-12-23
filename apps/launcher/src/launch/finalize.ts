@@ -14,9 +14,9 @@ import type { PreparedLaunch } from './prepare.js';
 import type { RunState } from './run-state.js';
 
 export async function finalizeRun(input: { state: RunState; launched: PreparedLaunch; profile: ReleaseProfile; deadlineMs: number; control: ControlService;
-  engine: Awaited<ReturnType<typeof startManagedOpenCode>>; client: V2Client; rpc: { close: () => Promise<void> }; experience: ExperienceStore;
+  engine: Awaited<ReturnType<typeof startManagedOpenCode>>; closeEngine: () => Promise<void>; closeExperience: () => Promise<void>; client: V2Client; rpc: { close: () => Promise<void> }; experience: ExperienceStore;
   progress: ProgressLedger; context: ReturnType<typeof effectiveContext>; outputWarnings: string[] }): Promise<{ code: number; status: string; runDir?: string }> {
-  const { state, launched, profile, deadlineMs, control, engine, client, rpc, experience, progress, context, outputWarnings } = input;
+  const { state, launched, profile, deadlineMs, control, engine, closeEngine, closeExperience, client, rpc, experience, progress, context, outputWarnings } = input;
   const { loaded, runDir, runId, real, experienceDbMode, copies, productRevision, merged, toolImage, config, runModel } = launched;
   const { timeline, sessionIds, mark, fail, save, learningSummary, learningInputErrors, learningFailure, saveLearning } = state;
   const enumerated = new Set<string>();
@@ -93,7 +93,7 @@ export async function finalizeRun(input: { state: RunState; launched: PreparedLa
   // V18 WP-P3: the fixed knowledge funnel aggregate, once, after the final message observation and before OpenCode closes (so it stays inside the
   // service window) and before the ledger is finalized; a failed lookup writes nothing and never blocks the stop.
   await control.recordKnowledgeFunnel().catch(() => false);
-  try { await engine.close(); mark('opencode_closed'); } catch (cause) { fail('opencode_close_error', cause); }
+  try { await closeEngine(); mark('opencode_closed'); } catch (cause) { fail('opencode_close_error', cause); }
   try { await rpc.close(); } catch (cause) { fail('rpc_close_error', cause); }
   try {
     const learning=await learnEpisodes({store:experience,episodes,directory:join(runDir,'learning'),config:loaded.config,environment:loaded.environment,binaryPath:profile.opencode.binaryPath,
@@ -101,7 +101,7 @@ export async function finalizeRun(input: { state: RunState; launched: PreparedLa
     learningSummary.status=learningInputErrors.length?(learning.status==='completed'?'partial':'pending'):learning.status;
     await saveLearning(join(real.evidence,'learning.json'),{...learning,status:learningSummary.status,input_capture:{status:learningInputErrors.length?'pending':'completed',errors:learningInputErrors}});
   }catch(cause){learningFailure('learning',cause);learningSummary.status='pending';}
-  finally{experience.close();}
+  finally{await closeExperience();}
   const total = control.usageSnapshot().total;
   for (const usage of unboundUsage) {
     total.input += usage.input; total.output += usage.output; total.reasoning += usage.reasoning;

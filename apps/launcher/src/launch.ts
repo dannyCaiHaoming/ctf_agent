@@ -26,6 +26,7 @@ import { prepareLaunch } from './launch/prepare.js';
 import { RunState } from './launch/run-state.js';
 import { runLoop } from './launch/run-loop.js';
 import { finalizeRun } from './launch/finalize.js';
+import { closeOnce, releaseAfterFailure } from './launch/release.js';
 
 export { ROOT_RESULT_ACCEPTS_V2_MESSAGES, ROOT_CONTINUATION_MESSAGE, ROOT_EMPTY_CONTINUATION_MESSAGE, START_MESSAGE, rootContinuationTrigger, statusForStopReason } from './launch/root-turn.js';
 export { extractDisabledRoles, applyStaticAnalystOptIn, hardeningBudget, extractModelContextLimits, MODEL_OUTPUT_LIMIT_LOW, outputLimitWarnings,
@@ -70,9 +71,10 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   const progress = new ProgressLedger({ directory: runDir, runId, redactions: secrets, startedAt: state.t0 });
   await progress.initialize();
   const experience = new ExperienceStore(experienceDbPath,secrets);
+  const closeExperience = closeOnce(() => experience.close());
   // Cancelled after preparation but before (or during) engine startup: a minimal cancelled record, no OpenCode left running.
   const cancelledBeforeStart = async (phase: 'before_start' | 'startup') => {
-    experience.close();
+    await closeExperience();
     mark('user_cancelled', { phase });
     const reliability = new ModelReliabilityTracker(effectiveModelReliability(profile.budget));
     await writeFile(join(real.evidence, 'model-calls.json'), '[]', { flag: 'wx' }).catch(() => undefined);
@@ -93,49 +95,54 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   } catch (error) {
     options.signal?.removeEventListener('abort', forwardStartupAbort);
     if (options.signal?.aborted) return cancelledBeforeStart('startup');
-    experience.close(); throw error;
+    await closeExperience(); throw error;
   }
   options.signal?.removeEventListener('abort', forwardStartupAbort);
   if (controller.signal.aborted) { try { await engine.close(); } catch { /* already stopped by the startup abort */ } return cancelledBeforeStart('startup'); }
-  mark('opencode_started', { version: engine.version });
-  const client = engine.client;
-  const deadlineAt = Date.now() + deadlineMs; // one deadline for the launcher loop and for every binding's expiry
-  const context = effectiveContext(profile.context);
-  const disabledRoles = extractDisabledRoles(baseConfig.agents);
-  const modelContextLimits = extractModelContextLimits(config);
-  const control = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, effectiveAllowedModels, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
-    reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
-    httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowHttpBodyPacing: profile.budget.allowHttpBodyPacing, allowCallbackRespond: profile.budget.allowCallbackRespond,
-    allowCallbackHttpStatic: profile.budget.allowCallbackHttpStatic, callbackMaxActivePerSession: profile.budget.callbackMaxActivePerSession,
-    targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs,
-    solverStagnationThreshold: profile.budget.solverStagnationThreshold, solverClosureReserveMs: profile.budget.solverClosureReserveMs,
-    solverClosureAfterModelCalls: profile.budget.solverClosureAfterModelCalls, solverClosureNoCandidateReserveMs: profile.budget.solverClosureNoCandidateReserveMs,
-    solverClosureAfterTurnMs: profile.budget.solverClosureAfterTurnMs,
-    solverClosureGraceCalls: profile.budget.solverClosureGraceCalls, solverClosureGraceMs: profile.budget.solverClosureGraceMs,
-    modelRequestTimeoutMs: profile.budget.modelRequestTimeoutMs, modelHeaderTimeoutMs: profile.budget.modelHeaderTimeoutMs,
-    modelStreamIdleTimeoutMs: profile.budget.modelStreamIdleTimeoutMs, maxProviderRetries: profile.budget.maxProviderRetries,
-    ...(profile.budget.maxChildReliabilityStops !== undefined ? { maxChildReliabilityStops: profile.budget.maxChildReliabilityStops } : {}),
-    ...(profile.budget.requireVerification !== undefined ? { requireVerification: profile.budget.requireVerification } : {}),
-    minDispatchRemainingMs: profile.budget.minDispatchRemainingMs, allowAsyncJobs: profile.budget.allowAsyncJobs,
-    allowParallelStaticAnalysis: profile.budget.allowParallelStaticAnalysis, staticAnalystMaxModelCalls: profile.budget.staticAnalystMaxModelCalls,
-    allowCriticSettledOutputRead: profile.budget.allowCriticSettledOutputRead, allowIsolationSalvageSummary: profile.budget.allowIsolationSalvageSummary,
-    ...hardeningBudget(profile.budget) },
-    expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
-    // Raw profile deployment: ControlService keeps an omitted `mode` apart from its defaulted value.
-    deployment: profile.deployment, ...(callbackToken ? { callbackToken } : {}),
-    ...(modelContextLimits.size ? { modelContextLimits } : {}),
-    ...(toolImage ? {
-      toolImage: toolImage.id,
-      ...(toolMounts.length ? { toolMounts } : {}),
-      ...(hasDepsMount ? { toolEnv: { CTF_DEPS: DEPS_MOUNT } } : {})
-    } : {}) });
-  attach(control);
-  const outputWarnings = outputLimitWarnings({ config, defaultModel: runModel, agentModels: merged.models, roleMaxOutputTokens: profile.budget.roleMaxOutputTokens,
-    roles: ROLES.filter(role => productAgents.has(role) && !disabledRoles.includes(role) && (role !== 'static-analyst' || profile.budget.allowParallelStaticAnalysis === true)) });
-  const startupWarnings = [...control.callbackSnapshot().warnings, ...outputWarnings];
-  if (startupWarnings.length) mark('startup_warning', { warnings: startupWarnings });
-  await runLoop({ state, options, profile, control, client, progress, real, merged, deadlineAt });
-  return await finalizeRun({ state, launched, profile, deadlineMs, control, engine, client, rpc, experience, progress, context, outputWarnings });
+  // 引擎已啟動：之後任何例外都要釋放引擎、經驗庫與 control 持有的資源（RPC 由 launch() 關閉）。
+  const closeEngine = closeOnce(() => engine.close());
+  let started: ControlService | undefined;
+  try {
+    mark('opencode_started', { version: engine.version });
+    const client = engine.client;
+    const deadlineAt = Date.now() + deadlineMs; // one deadline for the launcher loop and for every binding's expiry
+    const context = effectiveContext(profile.context);
+    const disabledRoles = extractDisabledRoles(baseConfig.agents);
+    const modelContextLimits = extractModelContextLimits(config);
+    const control = started = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, effectiveAllowedModels, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
+      reconMaxModelCalls: profile.budget.reconMaxModelCalls, reconClosureReserve: profile.budget.reconClosureReserve,
+      httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowHttpBodyPacing: profile.budget.allowHttpBodyPacing, allowCallbackRespond: profile.budget.allowCallbackRespond,
+      allowCallbackHttpStatic: profile.budget.allowCallbackHttpStatic, callbackMaxActivePerSession: profile.budget.callbackMaxActivePerSession,
+      targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs,
+      solverStagnationThreshold: profile.budget.solverStagnationThreshold, solverClosureReserveMs: profile.budget.solverClosureReserveMs,
+      solverClosureAfterModelCalls: profile.budget.solverClosureAfterModelCalls, solverClosureNoCandidateReserveMs: profile.budget.solverClosureNoCandidateReserveMs,
+      solverClosureAfterTurnMs: profile.budget.solverClosureAfterTurnMs,
+      solverClosureGraceCalls: profile.budget.solverClosureGraceCalls, solverClosureGraceMs: profile.budget.solverClosureGraceMs,
+      modelRequestTimeoutMs: profile.budget.modelRequestTimeoutMs, modelHeaderTimeoutMs: profile.budget.modelHeaderTimeoutMs,
+      modelStreamIdleTimeoutMs: profile.budget.modelStreamIdleTimeoutMs, maxProviderRetries: profile.budget.maxProviderRetries,
+      ...(profile.budget.maxChildReliabilityStops !== undefined ? { maxChildReliabilityStops: profile.budget.maxChildReliabilityStops } : {}),
+      ...(profile.budget.requireVerification !== undefined ? { requireVerification: profile.budget.requireVerification } : {}),
+      minDispatchRemainingMs: profile.budget.minDispatchRemainingMs, allowAsyncJobs: profile.budget.allowAsyncJobs,
+      allowParallelStaticAnalysis: profile.budget.allowParallelStaticAnalysis, staticAnalystMaxModelCalls: profile.budget.staticAnalystMaxModelCalls,
+      allowCriticSettledOutputRead: profile.budget.allowCriticSettledOutputRead, allowIsolationSalvageSummary: profile.budget.allowIsolationSalvageSummary,
+      ...hardeningBudget(profile.budget) },
+      expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
+      // Raw profile deployment: ControlService keeps an omitted `mode` apart from its defaulted value.
+      deployment: profile.deployment, ...(callbackToken ? { callbackToken } : {}),
+      ...(modelContextLimits.size ? { modelContextLimits } : {}),
+      ...(toolImage ? {
+        toolImage: toolImage.id,
+        ...(toolMounts.length ? { toolMounts } : {}),
+        ...(hasDepsMount ? { toolEnv: { CTF_DEPS: DEPS_MOUNT } } : {})
+      } : {}) });
+    attach(control);
+    const outputWarnings = outputLimitWarnings({ config, defaultModel: runModel, agentModels: merged.models, roleMaxOutputTokens: profile.budget.roleMaxOutputTokens,
+      roles: ROLES.filter(role => productAgents.has(role) && !disabledRoles.includes(role) && (role !== 'static-analyst' || profile.budget.allowParallelStaticAnalysis === true)) });
+    const startupWarnings = [...control.callbackSnapshot().warnings, ...outputWarnings];
+    if (startupWarnings.length) mark('startup_warning', { warnings: startupWarnings });
+    await runLoop({ state, options, profile, control, client, progress, real, merged, deadlineAt });
+    return await finalizeRun({ state, launched, profile, deadlineMs, control, engine, closeEngine, closeExperience, client, rpc, experience, progress, context, outputWarnings });
+  } catch (error) { return await releaseAfterFailure(error, started, closeEngine, closeExperience); }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

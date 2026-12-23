@@ -21,6 +21,7 @@ vi.mock('node:fs/promises', async importOriginal => {
 import { launch, parseLaunchArgs, ROOT_CONTINUATION_MESSAGE } from '../../apps/launcher/src/launch.js';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
+import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -254,6 +255,43 @@ describe('launch failure evidence with SDK stand-in only', () => {
     const record = await json('state/run.json');
     expect(record.status).toBe('failed');
     expect(JSON.stringify(record.timeline)).toContain('injected write failure');
+  });
+});
+
+describe('resources are released when launch throws after the engine started', () => {
+  beforeEach(launchSetup);
+  const failStartup = () => vi.spyOn(ControlService.prototype, 'callbackSnapshot').mockImplementation(() => { throw error('startup sync failed'); });
+
+  it('closes the engine and the experience store once and rejects with the original error', async () => {
+    const experienceClose = vi.spyOn(ExperienceStore.prototype, 'close');
+    failStartup();
+    await expect(run()).rejects.toThrow(/^startup sync failed/);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(experienceClose).toHaveBeenCalledTimes(1);
+  });
+  it('still releases when the run loop and stopAll both fail', async () => {
+    const experienceClose = vi.spyOn(ExperienceStore.prototype, 'close');
+    const released = vi.spyOn(ControlService.prototype, 'releaseToolContainers');
+    client.session.promptAsync = async () => { throw error('prompt failed'); };
+    vi.spyOn(ControlService.prototype, 'stopAll').mockRejectedValue(error('stop failed'));
+    await expect(run()).rejects.toThrow(/^stop failed/);
+    expect(released).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(experienceClose).toHaveBeenCalledTimes(1);
+  });
+  it('keeps both errors when closing the engine fails too', async () => {
+    const experienceClose = vi.spyOn(ExperienceStore.prototype, 'close');
+    failStartup(); mode = 'close';
+    const thrown = await run().then(() => undefined, (cause: unknown) => cause);
+    expect(thrown).toBeInstanceOf(AggregateError);
+    expect((thrown as AggregateError).errors.map(String)).toEqual([expect.stringContaining('startup sync failed'), expect.stringContaining('close failed')]);
+    expect(experienceClose).toHaveBeenCalledTimes(1);
+  });
+  it('closes each exactly once on a normal run', async () => {
+    const experienceClose = vi.spyOn(ExperienceStore.prototype, 'close');
+    expect(await run()).toMatchObject({ code: 0, status: 'completed' });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(experienceClose).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -170,6 +170,8 @@ Run 目錄大致長這樣：
 
 ### 階段 6：收尾與證據
 
+引擎啟動後的例外也會釋放引擎、經驗庫、callback 與工具容器。
+
 無論停止原因為何，收尾（`launch/finalize.ts` 的 `finalizeRun()`）都盡量在 SDK 關閉前完成：
 
 - `runLoop()` 末尾記錄 `run.end` 並匯出 `task-executions.json`；接著關閉 callbacks、釋放 tool containers。
