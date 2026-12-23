@@ -129,4 +129,4 @@
 - **領域範圍暫限 Web 與 Recon**：Misc、Crypto、Pwn、Reverse 不在本批範圍，待 Web 批實測後再決定是否按同一單入口＋按需短檔結構擴展。
 - **CVE 時效維護**：4 份高頻 Web CVE 短檔屬靜態離線快照，隨新年度高頻 CVE 出現會逐漸過時，需於開發側定期離線增修，不引入運行時聯網更新。
 - **參考檔讀取在拆檔後仍為 0（切片已實作，待行為驗證）**：`5449a20e`（拆檔＋`read` 指引）之後，EspressoCoffee r8 仍是 1 次 skill 載入、0 次成功原生 `read`。承接鏈第三步（讀參考檔）的 host 側機制已實作並通過無模型驗收——「Skill 參考檔隨載入送達」：載入後隨下次投影送達有界（≤24 KB）參考正文、compaction 後重送、`context.presented` 機械量測，見[子文件](2026-11-29-design-v1-skill-reference-delivery.md)；行為效果（方法消費是否提升）待授權 run。
-- **工作簿配對腳本相容性**：若後續重啟工作簿開／關配對批次，須確認 `paired-control-product.py` 複製新增的 `web-exploitation` 與 `clue-map.md` 並在兩臂保持逐字節一致。
+- **工作簿配對腳本相容性**：若後續重啟工作簿開／關配對批次，須先從 commit `8714610` 取回配對腳本，並確認 `paired-control-product.py` 複製新增的 `web-exploitation` 與 `clue-map.md` 並在兩臂保持逐字節一致。

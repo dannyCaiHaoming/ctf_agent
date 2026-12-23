@@ -66,7 +66,7 @@
   - 延遲結構（[延遲設計 §2](../specs/2026-11-04-design-v1-run-latency-and-context-cost.md)）：r18/r19 並行度 1.00；單次延遲與生成 token 相關 0.98–0.99、與上下文大小僅 0.08–0.21；r19 A 生成量 74% 是 reasoning。
   - 剩餘時間未轉化（[B §7](../specs/2026-10-26-design-v1-b-method-generalization-and-efficiency.md#7-方向与优先序)）：兩批 15 個未解 run 有 10 個停止時仍剩約 9–24 分鐘（其一按牆鐘補算）；8 個 Critic 後 Solver 僅工作 0–1.7 分即停，成因是 redirect 本身就是一次短的有界實驗；1 例 proposed 候選 11.7 分寫入後未交回、未派 Engineer，而成功 run 從候選條目到派 Engineer 僅隔 0.2–0.8 分。
   - 已採用並驗證的節流（[延遲設計 §3](../specs/2026-11-04-design-v1-run-latency-and-context-cost.md)）：追加上下文去重（r19 A 追加量 693KB→267KB、未緩存輸入降 31–36%）、Verifier oracle-first（10 次 Verifier 判定 0 rejected、r21 三次直接提交每次省 2–3.5 分）。思考設定在 r20 驗過「Solver 關閉省 25–30% 牆鐘」後，近期基線又以開思考作為對照變量，對難題的影響仍未驗證。
-- **解決辦法。** 優先用 1/2 區分度的題加次數而非鋪新題；換模型單變量對照按 B §7 第 4 項另批授權（先加對照模型配置，不與思考對照混批）；配對工具（`paired-run.mts`、`paired-control-product.py`）與題集資格檢查已備好直接復用；成本報告並列牆鐘、停止時間與 token。收尾時間利用率與「剩餘時間重開」依 2026-11-19 歸因維持延後，僅持續觀察 `first_candidate_entry_min` 與 `candidate_to_engineer_min`。
+- **解決辦法。** 優先用 1/2 區分度的題加次數而非鋪新題；換模型單變量對照按 B §7 第 4 項另批授權（先加對照模型配置，不與思考對照混批）；配對工具（`paired-run.mts`、`paired-control-product.py`，2026-12-23 已移除，原檔見 commit `8714610`）與題集資格檢查已備好直接復用；成本報告並列牆鐘、停止時間與 token。收尾時間利用率與「剩餘時間重開」依 2026-11-19 歸因維持延後，僅持續觀察 `first_candidate_entry_min` 與 `candidate_to_engineer_min`。
 
 ## 3. 核心優化做題解出能力的方向
 

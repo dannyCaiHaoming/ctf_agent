@@ -244,7 +244,7 @@ Engineer、Verifier 與裁判的權限不合併，「Solver 宣稱候選」不�
 - **短列格式**：Solver／Recon 視圖為 id、slot、作者角色、狀態、去掉換行後前 80 字元與截斷標記、證據 ref 數，refuted 另標 scope 已截斷；Coordinator 視圖沿用白名單與二次清理，短列只有 id、作者角色、狀態（欄位由所在清單表示，與全文條目一致；假設與候選保留清理後的證據 ref）。角色用 `recon.read` 按 id 展開；coverage 分列全文、短列與省略的 id，`context.presented` 審計另記 `short_ids` 與 `capacity_shortfall`。
 - **多題的 Coordinator 視圖**：先對所有展開的題壓縮成短列；仍超限才把最久未更新的題折成一行（最新的題不折）；最後才刪短列。
 
-**依據。** 開源調研對「共享狀態超限時什麼先丟」未覆蓋；VulnClaw 的預覽加按需回查、BreachWeave 與 Cairn 把方向和事實分開只是轉述線索，EnIGMA 的摘要消融提醒截短會損失線索。決定依本項目的離線重放（[gate](../../gates/workbook-omission-20261119/summary.json)，腳本 `tests/manual/workbook-omission-replay.mts`）：26 個 run 的 4,062 次呈現，原規則重算與記錄 100% 一致；另做每 run 條目加倍的壓力組。事先固定的四項門檻全部通過：
+**依據。** 開源調研對「共享狀態超限時什麼先丟」未覆蓋；VulnClaw 的預覽加按需回查、BreachWeave 與 Cairn 把方向和事實分開只是轉述線索，EnIGMA 的摘要消融提醒截短會損失線索。決定依本項目的離線重放（[gate](../../gates/workbook-omission-20261119/summary.json)，腳本 `tests/manual/workbook-omission-replay.mts`，已移除，原檔見 commit `8714610`）：26 個 run 的 4,062 次呈現，原規則重算與記錄 100% 一致；另做每 run 條目加倍的壓力組。事先固定的四項門檻全部通過：
 
 | 指標 | 原規則（真實／2 倍） | 新規則（真實／2 倍） |
 | --- | --- | --- |
@@ -256,7 +256,7 @@ Engineer、Verifier 與裁判的權限不合併，「Solver 宣稱候選」不�
 
 壓力組的新規則在 Solver 視圖仍刪掉 32 個事實與已排除路線的短列（受保護條目 0）；短列 id 解析回原記錄 100%。另比較過只保護狀態（P1）、只壓縮不改欄位上限（P2）與固定分欄比例（P3）：P1 仍先丟掉早期事實，P2 在壓力組仍刪受保護條目，P3 的比例沒有依據，均不採用。
 
-**實作驗證。** `apps/launcher/src/workbook.ts` 的兩個視圖改用此規則，舊實作凍結在 `tests/manual/workbook-legacy-view.ts` 供重放重建歷史呈現。正式函式與重放參考逐次比對：真實與 2 倍壓力組各 4,062 次，全文／短列／省略的 id 集合與字元數 100% 一致，無超限、無容量不足；舊規則重算仍與審計記錄 100% 一致。契約測試改寫 4 項舊規則斷言並新增 5 項（欄位上限轉短列、壓力下只刪事實、受保護條目只以容量不足刪除、全文轉短列的 delta、Coordinator 短列格式與多題折疊次序），確定性測試 840 項通過。
+**實作驗證。** `apps/launcher/src/workbook.ts` 的兩個視圖改用此規則，舊實作當時凍結在 `tests/manual/workbook-legacy-view.ts` 供重放重建歷史呈現（已移除，原檔見 commit `8714610`）。正式函式與重放參考逐次比對：真實與 2 倍壓力組各 4,062 次，全文／短列／省略的 id 集合與字元數 100% 一致，無超限、無容量不足；舊規則重算仍與審計記錄 100% 一致。契約測試改寫 4 項舊規則斷言並新增 5 項（欄位上限轉短列、壓力下只刪事實、受保護條目只以容量不足刪除、全文轉短列的 delta、Coordinator 短列格式與多題折疊次序），確定性測試 840 項通過。
 
 **已觀察（2026-11-25；合成案例、每格 5 次、單一模型）。** 關鍵條目 id 1 壓成短列時，5／5 次以 `recon.read` 展開後產物通過檢查；全文可見對照組 5／5 次通過、0／5 次呼叫 `recon.read`。判讀為「短列可承接」。限制：案例、模型（`volcano-plan/deepseek-v4.1-flash`，Solver 開思考）與每格次數都單一，harness 不經 Coordinator、context 只帶問題與工作簿；不據此修改角色提示。證據見 [gate](../../gates/workbook-short-row-20261125/summary.json)。多題同時呈現只有合成測試覆蓋。
 4. **總量上限。** 每個角色視圖設總字元上限；超界明示 coverage 與 omitted ids，不截斷後聲稱完整。200 條步驟索引已改為按需讀取、預設只注入摘要（[Recon 重設計 §4](2026-10-29-design-v1-recon-redesign.md)，運行設定 `context.index`）。
@@ -450,7 +450,7 @@ Engineer、Verifier 與裁判的權限不合併，「Solver 宣稱候選」不�
   - **兩臂共同：** summary 索引、四項決策事實、同一份 host 代碼。關閉組中，舊 Solver 不寫 note 與 host 拒絕一致；舊 Recon 的不帶欄位 decision／handoff 照常放行；舊 Coordinator 不寫 `recon.note`。
   - **關閉組產品目錄：** 批次執行時從 git 生成到 run 目錄外的批次目錄，不在倉庫另存一份角色檔；生成方法、來源 commit 組合與各資產 sha256 寫進批次記錄。外部目錄的 metadata `productDirty` 會顯示為未知，以複製清單的 sha256 核對兩臂實際用了哪份角色檔。
   - **lesson 隔離：** `experience.sqlite` 位於 runs-root、同 root 的 run 共用（`launch.ts`），開啟組 episode 帶工作簿條目會被關閉組檢索到。每個 run 用獨立 runs-root，或從同一份凍結的庫複製起步。r1–r3 沒有跑 learning（episode 都是 pending），兩臂從同一份凍結的庫起步即可。
-  - **準備工具（2026-11-17）。** `tests/manual/paired-control-product.py` 生成關閉組產品目錄與 manifest；`product/` 在基線之後的每個 commit 都必須歸入「套用」或「排除」，未歸類就停止，避免日後與工作簿無關的改動漏進或工作簿改動混入關閉組。`tests/manual/paired-run.mts` 按 spec 跑一組一次：從同一份基礎 profile 只改 `context` 與產品目錄，啟動前核對模型、Solver 思考、預算與關閉組 manifest，每次用新的 runs-root，經驗庫為空或為凍結庫的一致快照；`--check` 只做前置核對、不寫任何東西。`workbook-run-check.py` 補上兩組都能算的時間點：各角色首次派單、首次候選條目、首次打包與提交、是否解出、停止原因與用量。
+  - **準備工具（2026-11-17；兩支配對腳本已移除，原檔見 commit `8714610`）。** `tests/manual/paired-control-product.py` 生成關閉組產品目錄與 manifest；`product/` 在基線之後的每個 commit 都必須歸入「套用」或「排除」，未歸類就停止，避免日後與工作簿無關的改動漏進或工作簿改動混入關閉組。`tests/manual/paired-run.mts` 按 spec 跑一組一次：從同一份基礎 profile 只改 `context` 與產品目錄，啟動前核對模型、Solver 思考、預算與關閉組 manifest，每次用新的 runs-root，經驗庫為空或為凍結庫的一致快照；`--check` 只做前置核對、不寫任何東西。`workbook-run-check.py` 補上兩組都能算的時間點：各角色首次派單、首次候選條目、首次打包與提交、是否解出、停止原因與用量。
   - **選題時注意。** `ac5a1bc0` 在工作簿前的 a1 批次解出（Solver 不開思考、完整索引），工作簿上線後 r1–r3 與冒煙 run 共 0/4，兩邊同時改了工作簿、Solver 思考、索引與預算，不能歸因；配對對照應保留這題，兩組 Solver 思考設定一致，思考的影響另做單變量對照。
   - 本條只定對照組成，不授權運行；題目、模型／provider、批次與 token 上限仍按上文另行授權。
 - **首輪配對（2026-11-17，[gate](../../gates/workbook-paired-20261117/)，停止分類見 `diagnosis.json`）。** 條件：`b88529ed`；`ac5a1bc0`、`8a6ac7ff`、`ezoj` 三題，每題每組 2 次、交錯順序；deepseek-v4.1-flash，兩組 Solver 都開思考；每次 30 分鐘、可觀測 token 上限 5M；learning 關閉，經驗庫為空。批次合計 543 萬 token，開啟組 268 萬、關閉組 275 萬。
