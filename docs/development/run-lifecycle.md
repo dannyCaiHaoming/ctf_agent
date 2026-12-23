@@ -21,13 +21,28 @@
 ```text
 apps/
   launcher/
-    launch.ts              run 生命週期入口（啟動、主迴圈、收尾）
+    launch.ts              run 生命週期入口（launch()／runLaunch() 串接各階段、CLI 直接執行、對外 re-export）
+    launch/                launch.ts 的下層，不得反向匯入
+      cli.ts               LaunchOptions、預設 profile 與命令列解析
+      config.ts            啟動用的純設定判斷與產品／runtime 設定合併
+      files.ts             雜湊、路徑包含判斷、git 查詢與產品資產列舉
+      tool-image.ts        工具映像查驗與工具環境摘要
+      root-turn.ts         根會話固定訊息、續跑判定與停止原因對照
+      prepare.ts           引擎啟動前的準備（執行資料位置、護欄、材料、資產、prefetch、有效設定）
+      run-state.ts         主迴圈與收尾共用的可變狀態與記錄函式
+      run-loop.ts          啟動訊息、主迴圈、停止路徑與 run.end 記錄
+      finalize.ts          清理、匯出、學習與 evidence 寫入
     run-prep.ts            run 前題目與材料固定、可達性檢查
     control-service.ts     宿主控制平面（身份、預算、工具准入、審計）
     control/               control-service 的下層：角色與拒絕契約、共用型別、純計算、投影、稽核唯讀查詢、用量帳、知識候選、Skill 送達；不得反向匯入
       host.ts              子模組向 control-service 取用成員的介面（只含型別）
       context/             各角色的 context 組裝與投影專屬狀態；入口是 projector.ts
       tools/               Solver 工具的執行段與 recovery-critic 唯讀檢視（序列區外的 I/O）；受管工具的 handler（經驗庫／recon、progress、指派、驗證與完成請求）
+    dep-prefetch/          dep-prefetch.ts 的下層：網路、下載、壓縮檔、POM／Maven 與 runtime 預取
+    callback/              callback-tools.ts 的下層：本機與遠端回連後端、請求處理、遮蔽與型別
+    reliability/           model-reliability.ts 的下層：呼叫紀錄型別、usage、事件解析、錯誤分類與 context 壓力
+    experience/            experience-store.ts 的下層：recon 讀取、列轉換、工作簿條目與 episode schema
+    progress/              progress-ledger.ts 的下層：audit 投影、markdown 渲染、去敏、復核與停滯訊號
     control-rpc.ts         插件 ↔ 宿主的 loopback RPC
     workspace-tools.ts     受管 workspace 沙盒工具
     http-tools.ts / http-ledger.ts / target-reachability.ts
@@ -90,7 +105,7 @@ sequenceDiagram
 
 ### 階段 1：建立 run 目錄與路徑守衛
 
-`runLaunch()` 先解析 repo、product 與 git 根目錄，並要求 run data root（預設 `~/.ctf-agent/runs`）不能位於 repo／product／git work tree 內；OpenCode 工作目錄必須不存在或為空。`state/`、`evidence/`、`workspace/`、`opencode/` 建立後才繼續。
+`runLaunch()` 呼叫 `prepareLaunch()`（`launch/prepare.ts`，涵蓋階段 1–3 與階段 4 的設定組裝）：先解析 repo、product 與 git 根目錄，並要求 run data root（預設 `~/.ctf-agent/runs`）不能位於 repo／product／git work tree 內；OpenCode 工作目錄必須不存在或為空。`state/`、`evidence/`、`workspace/`、`opencode/` 建立後才繼續。
 
 Run 目錄大致長這樣：
 
@@ -132,13 +147,13 @@ Run 目錄大致長這樣：
 - `mergeAgentOptions()` 只允許 runtime profile 覆寫產品已定義角色的 `model` 與 `request.body`，其他欄位拒絕。
 - 若指定 tool image，先檢查影像與工具清單；再預取 crates／依賴（失敗只略過掛載，不影響 run 啟動）。
 - 宿主組出 v2 server config：插件是 `apps/opencode-plugin`，options 帶本次 RPC 的 `controlUrl`、`controlToken`、`MANAGED_TOOLS` 清單與（容器模式下的）工具摘要；skills 根目錄是複製出的 `config/opencode/skills`，所有 Skill 預設 deny、只允許 product 列出的 CTF Skill。
-- `startManagedOpenCode()` 啟動子進程。啟動窗口內的 abort 會直接停止引擎；啟動完成後取消改走主迴圈的 graceful stop。
+- `runLaunch()` 呼叫 `startManagedOpenCode()` 啟動子進程。啟動窗口內的 abort 會直接停止引擎；啟動完成後取消改走主迴圈的 graceful stop。
 - `ControlService` 在此建立，注入 profile 的預算、deadline、challenges、secrets、context 設定與 audit callback；`attach(control)` 之後 RPC handler 才開始接單。
-- 主流程建立或找出 coordinator 根會話，`client.track(rootId)`（讓 `session.status` 也檢查 inbox），呼叫 `control.bindRoot(rootId)` 綁定身分，最後送出固定 `START_MESSAGE`。**根會話在送出第一則訊息前就已綁定**，避免第一個 model.call 沒有身分。
+- 主迴圈函式 `runLoop()`（`launch/run-loop.ts`）建立或找出 coordinator 根會話，`client.track(rootId)`（讓 `session.status` 也檢查 inbox），呼叫 `control.bindRoot(rootId)` 綁定身分，最後送出固定 `START_MESSAGE`。**根會話在送出第一則訊息前就已綁定**，避免第一個 model.call 沒有身分。
 
 ### 階段 5：主迴圈
 
-主迴圈不是解題器，只是宿主監督器，預設每 500ms 巡一次：
+主迴圈（`launch/run-loop.ts`）不是解題器，只是宿主監督器，預設每 500ms 巡一次：
 
 1. `control.checkBudget(signal)`：透過 SDK 讀取各 bound session 的訊息，累計 observable tokens；超過上限就 `stopAll('budget')`。
 2. 若已有 challenge 標記 solved 且 eager learning 尚未失敗，先抓 `learningInputs(true)`（失敗只記錄 `learning_input_error`，不中斷 run）。
@@ -149,9 +164,9 @@ Run 目錄大致長這樣：
 
 ### 階段 6：收尾與證據
 
-無論停止原因為何，收尾都盡量在 SDK 關閉前完成：
+無論停止原因為何，收尾（`launch/finalize.ts` 的 `finalizeRun()`）都盡量在 SDK 關閉前完成：
 
-- 匯出 `task-executions.json`；關閉 callbacks、釋放 tool containers。
+- `runLoop()` 末尾記錄 `run.end` 並匯出 `task-executions.json`；接著關閉 callbacks、釋放 tool containers。
 - 遞迴枚舉 session（`descendants`，最多 `CLEANUP_SDK_TIMEOUT_MS` 逾時），逐一讀取 session info 與 messages，計算 usage 並寫 `messages-<id>.json`。
 - 取得 `learningInputs()`（固定去敏輸入），記錄 knowledge funnel，關閉 engine 與 RPC。
 - 呼叫 `learnEpisodes()` 做經驗整理，寫 `learning.json`。
@@ -242,7 +257,7 @@ Run 目錄大致長這樣：
 
 ## 7. 建議閱讀順序
 
-1. [`apps/launcher/src/launch.ts`](../../apps/launcher/src/launch.ts)：先看 `launch()` 與 `runLaunch()` 的六個階段。
+1. [`apps/launcher/src/launch.ts`](../../apps/launcher/src/launch.ts)：先看 `launch()` 與 `runLaunch()` 的串接，再依六個階段讀 [`launch/`](../../apps/launcher/src/launch/) 的 `prepare.ts`、`run-loop.ts`、`finalize.ts`。
 2. [`apps/launcher/src/control-rpc.ts`](../../apps/launcher/src/control-rpc.ts)：了解插件如何安全地呼叫宿主。
 3. [`apps/opencode-plugin/src/index.ts`](../../apps/opencode-plugin/src/index.ts)：看 `createCtfAgentController()` 的 hooks 與 `control()` 呼叫。
 4. [`apps/launcher/src/control-service.ts`](../../apps/launcher/src/control-service.ts)：先看 `handle()`、`bindRoot()`／`bindFromSdk()`、`admit()`、`toolBefore()`、`prepareSolver()`、`stopAll()`。能力表與拒絕碼在 [`control/policy.ts`](../../apps/launcher/src/control/policy.ts)，型別在 [`control/types.ts`](../../apps/launcher/src/control/types.ts)。

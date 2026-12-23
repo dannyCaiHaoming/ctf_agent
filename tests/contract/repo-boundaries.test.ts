@@ -69,7 +69,7 @@ export function importSpecifiers(source: string): string[] {
 /** `[子模組目錄, facade]`：目錄是 facade 之下的層。 */
 const LAYERED_DIRS: ReadonlyArray<readonly [string, string]> = [
   ['control', 'control-service'], ['dep-prefetch', 'dep-prefetch'], ['callback', 'callback-tools'], ['reliability', 'model-reliability'],
-  ['experience', 'experience-store'], ['progress', 'progress-ledger']
+  ['experience', 'experience-store'], ['progress', 'progress-ledger'], ['launch', 'launch']
 ];
 
 /** A submodule directory is a layer under its facade: any import or re-export of the facade (type-only, `export … from`, dynamic) is a cycle. */
