@@ -18,7 +18,7 @@
 //
 // Usage: npx tsx tests/manual/model-reliability-check.mts [--json] [--case <name>[,<name>...]] [--keep]
 // OpenCode binary: OPENCODE_BIN, else ~/.local/bin/opencode, else `opencode` on PATH (version must be 2.5.1).
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { accessSync, constants, readdirSync, readlinkSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { launch } from '../../apps/launcher/src/launch.js';
 import { OPENCODE_RUNTIME_VERSION, parseOpenCodeVersion } from '../../packages/opencode-bridge/src/server.js';
+import { endScriptedCompletion } from './scripted-sse.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -92,6 +93,18 @@ const v2OpenCodeConfig = (port: number, extra: Record<string, unknown> = {}) => 
   ...extra
 });
 
+/** Listens on an ephemeral loopback port, tracking connections so `close` can destroy the ones deliberately left open. */
+async function listenTracked(server: Server, sockets: Set<Socket>, label: string) {
+  server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error(`${label} did not bind`);
+  return {
+    port: address.port,
+    async close() { for (const s of sockets) s.destroy(); await new Promise<void>(done => server.close(() => done())); }
+  };
+}
+
 /** Loopback OpenAI-compatible provider with one fixed behavior; counts chat completion requests and tracks sockets. */
 async function startMock(behavior: Behavior, onRequest: () => void) {
   const sockets = new Set<Socket>();
@@ -132,16 +145,13 @@ async function startMock(behavior: Behavior, onRequest: () => void) {
       }
     });
   });
-  server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('mock provider did not bind');
+  const listener = await listenTracked(server, sockets, 'mock provider');
   return {
-    port: address.port,
+    port: listener.port,
     get requests() { return requests; },
     get otherRequests() { return otherRequests; },
     get openSockets() { return sockets.size; },
-    async close() { for (const t of timers) clearInterval(t); for (const s of sockets) s.destroy(); await new Promise<void>(done => server.close(() => done())); }
+    async close() { for (const t of timers) clearInterval(t); await listener.close(); }
   };
 }
 
@@ -254,11 +264,10 @@ async function startScriptedMock(requests: ProviderRequest[]) {
       const called = (name: string) => messages.some(m => m.role === 'assistant' && m.tool_calls?.some(c => c.function?.name === name));
       const id = `chatcmpl-bg-${++seq}`;
       const base = { id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: MODEL };
-      const send = (v: object) => res.write(`data: ${JSON.stringify({ ...base, ...v })}\n\n`);
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
       if (who === 'child') {
         requests.push({ at: Date.now(), who, step: 'stall', body: raw });
-        send({ choices: [{ index: 0, delta: { role: 'assistant', content: 'working ' }, finish_reason: null }] });
+        res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: 'working ' }, finish_reason: null }] })}\n\n`);
         return; // then silence, socket kept open until the engine aborts it
       }
       let step: string, delta: Record<string, unknown>;
@@ -274,21 +283,15 @@ async function startScriptedMock(requests: ProviderRequest[]) {
           arguments: JSON.stringify({ role: 'domain-solver', challenge: 'offline' }) } }] };
       }
       requests.push({ at: Date.now(), who, step, body: raw });
-      send({ choices: [{ index: 0, delta, finish_reason: null }] });
-      send({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' in delta ? 'tool_calls' : 'stop' }] });
-      send({ choices: [], usage: USAGE });
-      res.end('data: [DONE]\n\n');
+      endScriptedCompletion(res, base, delta, 'tool_calls' in delta ? 'tool_calls' : 'stop', USAGE);
     });
   });
-  server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('scripted mock provider did not bind');
+  const listener = await listenTracked(server, sockets, 'scripted mock provider');
   return {
-    port: address.port,
+    port: listener.port,
     get otherRequests() { return otherRequests; },
     get openSockets() { return sockets.size; },
-    async close() { for (const s of sockets) s.destroy(); await new Promise<void>(done => server.close(() => done())); }
+    close: listener.close
   };
 }
 
@@ -384,27 +387,20 @@ async function startProbeMock(handler: (request: ProbeRequest, seq: number) => P
       catch (error) { res.writeHead(500).end(error instanceof Error ? error.message : String(error)); return; }
       const id = `chatcmpl-probe-${current}`;
       const base = { id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: MODEL };
-      const send = (value: object) => res.write(`data: ${JSON.stringify({ ...base, ...value })}\n\n`);
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
       const delta = reply.toolCall
         ? { role: 'assistant', tool_calls: [{ index: 0, id: `call_${current}_0`, type: 'function', function: { name: reply.toolCall.name, arguments: JSON.stringify(reply.toolCall.arguments) } }] }
         : { role: 'assistant', content: reply.text ?? '' };
-      send({ choices: [{ index: 0, delta, finish_reason: null }] });
-      send({ choices: [{ index: 0, delta: {}, finish_reason: reply.toolCall ? 'tool_calls' : 'stop' }] });
-      send({ choices: [], usage: USAGE });
-      res.end('data: [DONE]\n\n');
+      endScriptedCompletion(res, base, delta, reply.toolCall ? 'tool_calls' : 'stop', USAGE);
     });
   });
-  server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('probe mock provider did not bind');
+  const listener = await listenTracked(server, sockets, 'probe mock provider');
   return {
-    port: address.port,
+    port: listener.port,
     requests,
     get otherRequests() { return otherRequests; },
     get openSockets() { return sockets.size; },
-    async close() { for (const s of sockets) s.destroy(); await new Promise<void>(done => server.close(() => done())); }
+    close: listener.close
   };
 }
 

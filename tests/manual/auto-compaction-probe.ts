@@ -21,6 +21,7 @@ import { normalizeV2Messages } from '../../packages/opencode-bridge/src/v2-clien
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
+import { endScriptedCompletion } from './scripted-sse.js';
 
 const HOST = process.argv.includes('--host');
 const productPluginDir = join(process.cwd(), 'apps/opencode-plugin');
@@ -83,9 +84,7 @@ let sequence = 0, running: Scenario = 'ok';
 function send(response: ServerResponse, delta: object, finish: string, usage: { prompt_tokens: number; completion_tokens: number }): void {
   const base = { id: `chatcmpl-${++sequence}`, object: 'chat.completion.chunk', created: 1, model: 'scripted' };
   response.writeHead(200, { 'content-type': 'text/event-stream' });
-  for (const chunk of [{ ...base, choices: [{ index: 0, delta, finish_reason: null }] }, { ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }] },
-    { ...base, choices: [], usage: { ...usage, total_tokens: usage.prompt_tokens + usage.completion_tokens } }]) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
-  response.end('data: [DONE]\n\n');
+  endScriptedCompletion(response, base, delta, finish, { ...usage, total_tokens: usage.prompt_tokens + usage.completion_tokens });
 }
 
 const stub = createServer((request, response) => { void (async () => {

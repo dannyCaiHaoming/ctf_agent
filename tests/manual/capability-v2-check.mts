@@ -13,13 +13,13 @@
 // Strict judgement: a negative case passes only with the exact expected rejection code. Container start failures,
 // missing tools, timeouts, missing samples, unparsable output and unexpected exceptions are hard failures, never a
 // negative pass. Any failed case (or misc-09 subcase) sets a non-zero exit code.
-import { spawn, spawnSync } from 'node:child_process';
-import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, constants as cryptoConstants, randomBytes, verify as cryptoVerify } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, createPublicKey, constants as cryptoConstants, randomBytes, verify as cryptoVerify } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync } from 'node:zlib';
+import { CONTAINER_PYTHON, DEFAULT_IMAGE, egcd, runDocker, sha256Hex } from './capability-shared.mjs';
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Constants and catalogue
@@ -28,8 +28,7 @@ import { crc32, deflateSync } from 'node:zlib';
 export type Suite = 'reverse' | 'misc' | 'crypto' | 'cross-domain';
 export type CaseKind = 'positive' | 'negative';
 export const SUITES: readonly Suite[] = ['reverse', 'misc', 'crypto', 'cross-domain'];
-export const DEFAULT_IMAGE = 'ctf-tool-image:dev';
-export const CONTAINER_PYTHON = '/opt/ctf-venv/bin/python3';
+export { CONTAINER_PYTHON, DEFAULT_IMAGE, egcd, sha256Hex };
 export const RESULT_MARKER = '@@CAPV2-RESULT@@';
 
 export const MAX_ARCHIVE_MEMBERS = 64;
@@ -277,8 +276,6 @@ export function codeOf(fn: () => unknown): string | null {
     return err instanceof CodedError ? err.code : 'ERR_HOST_EXCEPTION';
   }
 }
-
-export const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
 const MAGICS: Array<[Buffer, string]> = [
   [Buffer.from('89504e470d0a1a0a', 'hex'), 'png'],
@@ -637,17 +634,6 @@ export function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
     e >>= 1n;
   }
   return r;
-}
-
-export function egcd(a: bigint, b: bigint): { g: bigint; x: bigint; y: bigint } {
-  let [x0, y0, x1, y1] = [1n, 0n, 0n, 1n];
-  while (b !== 0n) {
-    const q = a / b;
-    [a, b] = [b, a - q * b];
-    [x0, x1] = [x1, x0 - q * x1];
-    [y0, y1] = [y1, y0 - q * y1];
-  }
-  return { g: a, x: x0, y: y0 };
 }
 
 export function modInv(a: bigint, m: bigint): bigint {
@@ -2535,20 +2521,8 @@ function runContainer(image: string, workDir: string, scriptsDir: string, timeou
     '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--memory', '2g', '--pids-limit', '512',
     '-e', 'HOME=/tmp', '-v', `${workDir}:/work`, '-v', `${scriptsDir}:/capv2:ro`, '-w', '/work',
     image, CONTAINER_PYTHON, '/capv2/case.py'];
-  return new Promise(resolvePromise => {
-    let stdout = '', stderr = '', timedOut = false, settled = false;
-    const finish = (obs: ContainerObservation) => { if (!settled) { settled = true; clearTimeout(timer); resolvePromise(obs); } };
-    const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      spawnSync('docker', ['rm', '-f', name], { stdio: 'ignore' });
-      child.kill('SIGKILL');
-    }, timeoutMs);
-    child.stdout.on('data', (b: Buffer) => { stdout += b.toString('utf8'); });
-    child.stderr.on('data', (b: Buffer) => { stderr += b.toString('utf8'); });
-    child.on('error', err => finish(classifyContainerExit({ spawnError: err.message, code: null, stdout, stderr })));
-    child.on('close', code => finish(classifyContainerExit({ timedOut, code, stdout, stderr })));
-  });
+  return runDocker(args, name, timeoutMs).then(({ error, timedOut, code, stdout, stderr }) => classifyContainerExit(
+    error !== undefined ? { spawnError: error, code: null, stdout, stderr } : { timedOut, code, stdout, stderr }));
 }
 
 function emptyReport(spec: CaseSpec, note: string): AnalysisReport {

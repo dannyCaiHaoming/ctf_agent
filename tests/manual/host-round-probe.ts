@@ -17,6 +17,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { launch } from '../../apps/launcher/src/launch.js';
+import { endScriptedCompletion } from './scripted-sse.js';
 
 const OPENCODE_BIN = process.env.OPENCODE_BIN || 'opencode';
 const root = await mkdtemp(join(tmpdir(), 'v21-round-probe-'));
@@ -55,9 +56,7 @@ const stub = createServer((q, r) => {
     const base = { id: `chatcmpl-${seen.length}`, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: 'scripted' };
     const delta = calls.length ? { role: 'assistant', tool_calls: calls.map((c, i) => ({ index: i, id: `call_${seen.length}_${i}`, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.args) } })) } : { role: 'assistant', content };
     r.writeHead(200, { 'content-type': 'text/event-stream' });
-    for (const v of [{ ...base, choices: [{ index: 0, delta, finish_reason: null }] }, { ...base, choices: [{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }] },
-      { ...base, choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } }]) r.write(`data: ${JSON.stringify(v)}\n\n`);
-    r.end('data: [DONE]\n\n');
+    endScriptedCompletion(r, base, delta, calls.length ? 'tool_calls' : 'stop', { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });
   })().catch(e => { failure = String(e); r.writeHead(500).end('{}'); });
 });
 await new Promise<void>(r => stub.listen(0, '127.0.0.1', r));

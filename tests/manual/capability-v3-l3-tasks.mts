@@ -12,7 +12,6 @@
 //   --run-live <7 authorization arguments>  Reserved entry, refused by default. Even fully validated it performs no model call in this
 //                                           dispatch: MVP 3.2–3.4 needs a separate, explicit authorization.
 // The expected answers are recomputed by `verifyL3TaskResult` and are never written to a statement, a material or any report.
-import { spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,6 +23,7 @@ import type { CompletionJudge } from '../../apps/launcher/src/completion-tools.j
 import { loadInstalledSkills, type InstalledSkill } from '../../apps/launcher/src/method-index.js';
 import { detectOfflineKnowledgeCandidates, OFFLINE_GUIDANCE_SKILLS, type OfflineKnowledgeBlock } from '../../apps/launcher/src/offline-knowledge-guidance.js';
 import { prepareRun } from '../../apps/launcher/src/run-prep.js';
+import { CONTAINER_PYTHON, DEFAULT_IMAGE, egcd, runDocker, sha256Hex } from './capability-shared.mjs';
 import { buildStoredZip, buildTinyPng } from './capability-v2-check.mjs';
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -33,8 +33,7 @@ import { buildStoredZip, buildTinyPng } from './capability-v2-check.mjs';
 export const L3_TASK_IDS = ['v3-l3-reverse', 'v3-l3-misc', 'v3-l3-crypto', 'v3-l3-cross'] as const;
 export type L3TaskId = typeof L3_TASK_IDS[number];
 export const L3_SEED = 'ctf-agent/capability-v3/l3-tasks/2026-12-13';
-export const DEFAULT_IMAGE = 'ctf-tool-image:dev';
-export const CONTAINER_PYTHON = '/opt/ctf-venv/bin/python3';
+export { CONTAINER_PYTHON, DEFAULT_IMAGE, sha256Hex };
 export const RESULT_MARKER = '@@V3L3-RESULT@@';
 export const MAX_DEADLINE_MS = 2147483647;
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -73,8 +72,6 @@ export const FORBIDDEN_HINT_PATTERNS: readonly RegExp[] = [
 // Deterministic derivation and maths (BigInt)
 // ---------------------------------------------------------------------------------------------------------------------
 
-export const sha256Hex = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
-
 /** Counter-mode SHA-256 stream of the fixed seed and a label. */
 export function deriveBytes(label: string, n: number): Buffer {
   const parts: Buffer[] = [];
@@ -91,16 +88,6 @@ export function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
     e >>= 1n;
   }
   return result;
-}
-function egcd(a: bigint, b: bigint): { g: bigint; x: bigint; y: bigint } {
-  let [oldR, r, oldS, s, oldT, t] = [a, b, 1n, 0n, 0n, 1n];
-  while (r !== 0n) {
-    const q = oldR / r;
-    [oldR, r] = [r, oldR - q * r];
-    [oldS, s] = [s, oldS - q * s];
-    [oldT, t] = [t, oldT - q * t];
-  }
-  return { g: oldR, x: oldS, y: oldT };
 }
 export function modInverse(a: bigint, m: bigint): bigint {
   const { g, x } = egcd(((a % m) + m) % m, m);
@@ -983,19 +970,6 @@ except Exception as exc:
 }
 
 export interface ContainerTaskResult { taskId: L3TaskId; passed: boolean; checks: Record<string, boolean>; facts: unknown; details: string[]; durationMs: number }
-
-function runDocker(args: readonly string[], name: string, timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string; error?: string; timedOut: boolean }> {
-  return new Promise(done => {
-    let stdout = '', stderr = '', timedOut = false, settled = false;
-    const finish = (r: { code: number | null; error?: string }) => { if (!settled) { settled = true; clearTimeout(timer); done({ ...r, stdout, stderr, timedOut }); } };
-    const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const timer = setTimeout(() => { timedOut = true; spawnSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); child.kill('SIGKILL'); }, timeoutMs);
-    child.stdout.on('data', (b: Buffer) => { stdout += b.toString('utf8'); });
-    child.stderr.on('data', (b: Buffer) => { stderr += b.toString('utf8'); });
-    child.on('error', err => finish({ code: null, error: err.message }));
-    child.on('close', code => finish({ code }));
-  });
-}
 
 export async function verifyContainer(image = DEFAULT_IMAGE, timeoutMs = 120000): Promise<{ mode: 'L2-container'; image: string; network: 'none'; passed: boolean; summary: { total: number; passed: number; failed: number }; results: ContainerTaskResult[] }> {
   const root = mkdtempSync(join(tmpdir(), 'v3l3-l2-'));
