@@ -190,6 +190,8 @@ export async function safeOfficialDownloadToFile(
     let activeRes: SafeStreamResponse | undefined;
     let lastRetryAfterMs: number | undefined;
     let currentTotalBytes: number | undefined = meta?.totalBytes;
+    // 傳輸完成後 finishPart 已清掉 meta，下次會整份重抓，檔案大小不代表進度。
+    let finishing = false;
     try {
       const reqHeaders: Record<string, string> = { 'user-agent': 'ctf-agent-launcher' };
       if (offset > 0) {
@@ -234,6 +236,7 @@ export async function safeOfficialDownloadToFile(
         res.destroy?.();
         const parsedRange = parseContentRange(headerFirst(res.headers, 'content-range'));
         if (parsedRange && parsedRange.start === undefined && parsedRange.total === offset && offset > 0 && offset <= options.maxBytes) {
+          finishing = true;
           return await finishPart(initialOffset, attempt);
         }
         await rm(destPartPath, { force: true });
@@ -289,6 +292,7 @@ export async function safeOfficialDownloadToFile(
       if (finalStat.size === 0) throw new DepPrefetchFailed('empty_runtime');
       if (finalStat.size > options.maxBytes) throw new DepPrefetchFailed('size_limit');
 
+      finishing = true;
       return await finishPart(resumedBytes, attempt);
     } catch (err) {
       activeRes?.destroy?.();
@@ -301,7 +305,7 @@ export async function safeOfficialDownloadToFile(
         throw err instanceof DepPrefetchFailed ? err : new DepPrefetchFailed(reason);
       }
       const afterSize = await stat(destPartPath).then(s => s.size, () => 0);
-      if (afterSize > beforeSize) stalledFailures = 0;
+      if (!finishing && afterSize > beforeSize) stalledFailures = 0;
       else stalledFailures++;
 
       const timeLeft = deadline - Date.now();

@@ -621,6 +621,16 @@ describe('dep-prefetch security guards and parsers', () => {
     expect(range).toBe('bytes=5-');
   });
 
+  it.each([0, 2])('counts finish failures against maxRetries=%i even without a content-length', async maxRetries => {
+    let requests = 0;
+    await expect(safeOfficialDownloadToFile('https://gds.oracle.com/fresh.tar.gz', join(temp.tempDir('dep-dl-finish-limit-'), 'fresh.part'), {
+      allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST), maxBytes: 1024, maxRetries, dnsLookup: publicDns, sleep: async () => undefined,
+      onProgress: p => { if (p.event === 'done') throw new Error('synthetic finish failure'); },
+      streamTransport: async () => { requests++; return { statusCode: 200, headers: {}, stream: asyncBytes(Buffer.from('12345')) }; }
+    })).rejects.toMatchObject({ reason: 'network:synthetic finish failure' });
+    expect(requests).toBe(maxRetries + 1);
+  });
+
   it('preserves leading and tail bytes in defaultHttpsStreamTransport without flowing-mode loss and enforces idle timeout', async () => {
     const dir = temp.tempDir('dep-real-stream-');
     const gzipPayload = Buffer.concat([Buffer.from([0x1f, 0x8b, 0x08, 0x00]), Buffer.alloc(128 * 1024 - 4, 0x41)]);
