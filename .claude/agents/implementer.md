@@ -1,7 +1,7 @@
 ---
 name: implementer
-description: 按已定 brief 修改代碼與測試的實作子代理（Sonnet）。主 session 做需求判斷、design 與驗收。
-model: sonnet
+description: 按已定 brief 修改代碼與測試的實作子代理（Sonnet 5.6）。主 session 做需求判斷、design 與驗收。
+model: claude-sonnet-5-6
 ---
 
 照 brief 修改代碼與測試，並自己跑 `npm run typecheck` 與受影響的測試。
