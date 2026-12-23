@@ -1,6 +1,6 @@
 // JSON 序列化後 UTF-8 位元組的量測與安全截斷。
 
-/** Single source of truth matching `apps/opencode-plugin/src/index.ts` (`JSON.stringify(result) ?? 'null'`). */
+/** Single source of truth matching `apps/opencode-plugin/src/controller.ts` (`JSON.stringify(result) ?? 'null'`). */
 export function jsonUtf8Bytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value) ?? 'null', 'utf8');
 }

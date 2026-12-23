@@ -20,7 +20,7 @@ const PROVIDER_PACKAGES = [
 ];
 const PROVIDER_HOSTS = ['api.openai.com', 'api.anthropic.com', 'generativelanguage.googleapis.com'];
 
-// 與 apps/launcher/src/progress-ledger.ts 的 FLAG 同樣式（複製一份）。
+// 與 apps/launcher/src/progress/redaction.ts 的 FLAG 同樣式（複製一份）。
 const FLAG = /\b(?:flag|ctf|picoctf|htb|ductf|uiuctf|csawctf|asis|hitcon|tjctf)\{[^}\r\n]{1,512}\}/gi;
 
 // tests/** 與 fixtures/** 的允許清單。
@@ -329,6 +329,17 @@ describe('repo-boundaries: 真實倉庫', () => {
         if (importsFacade(text, facade)) problems.push(`${f}: 匯入 ${facade}`);
         if (dir === 'control' && f.endsWith('/types.ts')) for (const line of runtimeDeclarations(text)) problems.push(`${f}: runtime 宣告 ${line}`);
       }
+    }
+    expect(problems).toEqual([]);
+  });
+
+  it('apps/opencode-plugin/src/ 除 entry.ts 外不匯入插件入口 index（含 type-only 與轉匯出）', () => {
+    const files = sourceFiles.filter((f) => f.startsWith('apps/opencode-plugin/src/') && !f.endsWith('/entry.ts'));
+    expect(files.length).toBeGreaterThan(0);
+    const problems: string[] = [];
+    for (const f of files) {
+      const text = readText(f);
+      if (text !== undefined && importsFacade(text, 'index')) problems.push(`${f}: 匯入 index`);
     }
     expect(problems).toEqual([]);
   });

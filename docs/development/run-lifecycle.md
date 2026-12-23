@@ -54,7 +54,13 @@ apps/
     method-index.ts / offline-knowledge-guidance.ts / web-knowledge-guidance.ts
     ...
   opencode-plugin/
-    src/index.ts           插件的 tool schema、hooks 與 controller
+    src/index.ts           插件模組入口（setup、註冊工具與 hooks）與對外 re-export
+    src/controller.ts      controller 閉包：trusted call、context 投影、admission 與事件處理
+    src/schemas.ts         受管工具的 Effect Schema 與工具清單
+    src/descriptions.ts    受管工具的模型可見描述
+    src/display.ts         宿主結果事實行的排版
+    src/facts.ts           無狀態的型別守衛、數值與錯誤判讀、雜湊
+    src/types.ts           插件選項與引擎事件／工具的結構型別
     src/entry.ts           插件預設 export（指向 index.ts）
   cli/
     src/main.ts            `resume` CLI
@@ -175,7 +181,7 @@ Run 目錄大致長這樣：
 
 ## 4. 插件與宿主的請求路徑
 
-`apps/opencode-plugin/src/index.ts` 的 `setup(ctx)` 做三件事：
+`apps/opencode-plugin/src/index.ts` 的 `setup(ctx)` 建立 `controller.ts` 的 controller 並做三件事：
 
 1. 用 Effect Schema 註冊受管工具（`ctf_*`），每個工具的 input schema 都在插件與宿主兩層檢查；`strictStruct` 保留未知鍵後明確拒絕。
 2. 掛上工具與會話 hooks：`execute.before`、`execute.after`、`prompt`、`context`、`compaction`、`retry`、`title`、`generate`。
@@ -259,7 +265,7 @@ Run 目錄大致長這樣：
 
 1. [`apps/launcher/src/launch.ts`](../../apps/launcher/src/launch.ts)：先看 `launch()` 與 `runLaunch()` 的串接，再依六個階段讀 [`launch/`](../../apps/launcher/src/launch/) 的 `prepare.ts`、`run-loop.ts`、`finalize.ts`。
 2. [`apps/launcher/src/control-rpc.ts`](../../apps/launcher/src/control-rpc.ts)：了解插件如何安全地呼叫宿主。
-3. [`apps/opencode-plugin/src/index.ts`](../../apps/opencode-plugin/src/index.ts)：看 `createCtfAgentController()` 的 hooks 與 `control()` 呼叫。
+3. [`apps/opencode-plugin/src/controller.ts`](../../apps/opencode-plugin/src/controller.ts)：看 `createCtfAgentController()` 的 hooks 與 `control()` 呼叫。
 4. [`apps/launcher/src/control-service.ts`](../../apps/launcher/src/control-service.ts)：先看 `handle()`、`bindRoot()`／`bindFromSdk()`、`admit()`、`toolBefore()`、`prepareSolver()`、`stopAll()`。能力表與拒絕碼在 [`control/policy.ts`](../../apps/launcher/src/control/policy.ts)，型別在 [`control/types.ts`](../../apps/launcher/src/control/types.ts)。
 5. 需要時再讀具體工具模組（workspace／job／http／callback／artifact／package／completion／verification）與 `packages/opencode-bridge`。
 
