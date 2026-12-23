@@ -185,7 +185,8 @@ export interface AssignmentHost extends AuditSink, RunConfig, BindingGuard, Sett
 /** recon.read 匯出與 handoff 快照。 */
 export interface HandoffHost extends AuditSink, RunConfig, BindingGuard, RootsAccess {
   /** handoff note 快照匯出，按 note id 保留同一個 Promise，重播不重跑匯出。 */
-  readonly handoffExports: Map<number, Promise<unknown>>;
+  handoffExportOf(noteId: number): Promise<unknown> | undefined;
+  registerHandoffExport(noteId: number, operation: Promise<unknown>): void;
   readonly processFailures: ReadonlyMap<string, { at: number; callID?: string }>;
   readonly publications: ArtifactPublisher;
   source(binding: Binding, kind: ArtifactSource['kind'], resource: string, execution?: string): ArtifactSource;

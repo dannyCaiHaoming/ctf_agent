@@ -519,7 +519,7 @@ describe('V21 lifecycle records', () => {
     ['time_reserve', { solverClosureReserveMs: 60_000 }, () => undefined, false, 'time_reserve 未生效的題目：X'],
     ['time_reserve', {}, () => undefined, false, '未配置 time_reserve'],
     ['channels_exhausted', {}, () => undefined, false, '仍有可用渠道的題目：X'],
-    ['channels_exhausted', {}, f => { vi.spyOn(f.service as any, 'channelCapabilities').mockReturnValue({ challenge: { anyActiveObservationChannel: false } }); }, true]
+    ['channels_exhausted', {}, f => { spyOnInternal(f.service, 'channelCapabilities').mockReturnValue({ challenge: { anyActiveObservationChannel: false } } as never); }, true]
   ])('stopReasonSupported for %s against host facts (supported=%s)', async (code, budget, arrange, supported, fact) => {
     const f = fixture({ challenges: ['X'], budget });
     arrange(f);

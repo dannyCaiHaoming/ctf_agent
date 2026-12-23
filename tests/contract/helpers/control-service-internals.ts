@@ -1,8 +1,12 @@
 import { vi, type MockInstance } from 'vitest';
 import { ControlService } from '../../../apps/launcher/src/control-service.js';
 import { AuditLog } from '../../../apps/launcher/src/control/audit-log.js';
+import { AuditView } from '../../../apps/launcher/src/control/audit-view.js';
+import { ControlFacts } from '../../../apps/launcher/src/control/control-facts.js';
 import { ControlSettings } from '../../../apps/launcher/src/control/control-settings.js';
 import { DispatchState } from '../../../apps/launcher/src/control/dispatch-state.js';
+import { EvidenceFacts } from '../../../apps/launcher/src/control/evidence-facts.js';
+import { ProcessRecorder } from '../../../apps/launcher/src/control/process-recorder.js';
 import { ResourceLedger } from '../../../apps/launcher/src/control/resource-ledger.js';
 import { SolverLifecycle } from '../../../apps/launcher/src/control/solver-lifecycle.js';
 import { UsageLedger } from '../../../apps/launcher/src/control/usage-ledger.js';
@@ -18,17 +22,18 @@ export interface ControlServiceInternals {
   activeRoleCount: DispatchState['activeRoleCount'];
   admissionCaps: UsageLedger['admissionCaps'];
   admittedJobs: ResourceLedger['admittedJobs'];
-  auditProvenance: ControlService['auditProvenance'];
+  auditProvenance: EvidenceFacts['auditProvenance'];
   callbacks: ControlService['callbacks'];
+  channelCapabilities: ControlService['channelCapabilities'];
   challengeRefKinds: ResourceLedger['challengeRefKinds'];
-  challengeTimeReserve: ControlService['challengeTimeReserve'];
+  challengeTimeReserve: ControlFacts['challengeTimeReserve'];
   checkVerification: ControlService['checkVerification'];
   cleaningSessions: DispatchState['cleaningSessions'];
-  closuresSinceReview: ControlService['closuresSinceReview'];
+  closuresSinceReview: AuditView['closuresSinceReview'];
   completions: ControlService['completions'];
   context: ControlService['context'];
   contextPressureConfigured: ControlSettings['contextPressureConfigured'];
-  criticReviewRecommended: ControlService['criticReviewRecommended'];
+  criticReviewRecommended: ControlFacts['criticReviewRecommended'];
   decisionFacts: ControlService['decisionFacts'];
   declarationRecords: DispatchState['declarationRecords'];
   deleteDeclaration: DispatchState['deleteDeclaration'];
@@ -39,23 +44,23 @@ export interface ControlServiceInternals {
   executionTelemetry: ResourceLedger['executionTelemetry'];
   executions: DispatchState['executions'];
   getDeclaration: DispatchState['getDeclaration'];
-  hostFacts: ControlService['hostFacts'];
+  hostFacts: ControlFacts['hostFacts'];
   http: ResourceLedger['http'];
   httpAdapter: ControlService['httpAdapter'];
   httpBodyPacingEnabled: ControlSettings['httpBodyPacingEnabled'];
-  isValidEvidenceRef: ControlService['isValidEvidenceRef'];
+  isValidEvidenceRef: EvidenceFacts['isValidEvidenceRef'];
   jobs: ControlService['jobs'];
   knowledge: ControlService['knowledge'];
-  latestCriticNote: ControlService['latestCriticNote'];
-  latestPackages: ControlService['latestPackages'];
-  latestRedirectSeq: ControlService['latestRedirectSeq'];
+  latestCriticNote: AuditView['latestCriticNote'];
+  latestPackages: EvidenceFacts['latestPackages'];
+  latestRedirectSeq: AuditView['latestRedirectSeq'];
   modelContextLimits: SolverLifecycle['modelContextLimits'];
   options: ControlService['options'];
   outputSources: ResourceLedger['outputSources'];
   packages: ControlService['packages'];
   pending: DispatchState['pending'];
   port: ControlService['port'];
-  processFailures: ControlService['processFailures'];
+  processFailures: ProcessRecorder['processFailures'];
   publications: ControlService['publications'];
   reachability: ControlService['reachability'];
   reasoningSteps: SolverLifecycle['reasoningSteps'];
@@ -71,14 +76,14 @@ export interface ControlServiceInternals {
   seq: AuditLog['seq'];
   settleResource: ResourceLedger['settleResource'];
   settledExperiments: SolverLifecycle['settledExperiments'];
-  skillRefsHintState: ControlService['skillRefsHintState'];
+  skillRefsHintState: EvidenceFacts['skillRefsHintState'];
   skills: ControlService['skills'];
   solverCheckpoints: SolverLifecycle['solverCheckpoints'];
   solverClosures: SolverLifecycle['solverClosures'];
   source: ControlService['source'];
   stopChild: ControlService['stopChild'];
   syncCalls: DispatchState['syncCalls'];
-  unprocessedCandidateChallenges: ControlService['unprocessedCandidateChallenges'];
+  unprocessedCandidateChallenges: ControlFacts['unprocessedCandidateChallenges'];
 }
 
 type Procedure = (...args: any[]) => any;
@@ -91,9 +96,14 @@ const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; typ
   activeRoleCount: { field: 'dispatch', type: DispatchState },
   admissionCaps: { field: 'usage', type: UsageLedger },
   admittedJobs: { field: 'ledger', type: ResourceLedger },
+  auditProvenance: { field: 'evidenceFacts', type: EvidenceFacts },
   challengeRefKinds: { field: 'ledger', type: ResourceLedger },
+  challengeTimeReserve: { field: 'controlFacts', type: ControlFacts },
+  channelCapabilities: { field: 'controlFacts', type: ControlFacts },
   cleaningSessions: { field: 'dispatch', type: DispatchState },
+  closuresSinceReview: { field: 'auditView', type: AuditView },
   contextPressureConfigured: { field: 'settings', type: ControlSettings },
+  criticReviewRecommended: { field: 'controlFacts', type: ControlFacts },
   declarationRecords: { field: 'dispatch', type: DispatchState },
   deleteDeclaration: { field: 'dispatch', type: DispatchState },
   disabledRoles: { field: 'settings', type: ControlSettings },
@@ -103,11 +113,17 @@ const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; typ
   executionTelemetry: { field: 'ledger', type: ResourceLedger },
   executions: { field: 'dispatch', type: DispatchState },
   getDeclaration: { field: 'dispatch', type: DispatchState },
+  hostFacts: { field: 'controlFacts', type: ControlFacts },
   http: { field: 'ledger', type: ResourceLedger },
   httpBodyPacingEnabled: { field: 'settings', type: ControlSettings },
+  isValidEvidenceRef: { field: 'evidenceFacts', type: EvidenceFacts },
+  latestCriticNote: { field: 'auditView', type: AuditView },
+  latestPackages: { field: 'evidenceFacts', type: EvidenceFacts },
+  latestRedirectSeq: { field: 'auditView', type: AuditView },
   modelContextLimits: { field: 'solver', type: SolverLifecycle },
   outputSources: { field: 'ledger', type: ResourceLedger },
   pending: { field: 'dispatch', type: DispatchState },
+  processFailures: { field: 'recorder', type: ProcessRecorder },
   reasoningSteps: { field: 'solver', type: SolverLifecycle },
   recordUpdates: { field: 'solver', type: SolverLifecycle },
   registerOutcomeOrder: { field: 'solver', type: SolverLifecycle },
@@ -116,11 +132,13 @@ const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; typ
   resources: { field: 'ledger', type: ResourceLedger },
   salvageReady: { field: 'dispatch', type: DispatchState },
   seq: { field: 'auditLog', type: AuditLog },
+  skillRefsHintState: { field: 'evidenceFacts', type: EvidenceFacts },
   settleResource: { field: 'ledger', type: ResourceLedger },
   settledExperiments: { field: 'solver', type: SolverLifecycle },
   solverCheckpoints: { field: 'solver', type: SolverLifecycle },
   solverClosures: { field: 'solver', type: SolverLifecycle },
-  syncCalls: { field: 'dispatch', type: DispatchState }
+  syncCalls: { field: 'dispatch', type: DispatchState },
+  unprocessedCandidateChallenges: { field: 'controlFacts', type: ControlFacts }
 };
 
 type Target = Record<PropertyKey, unknown>;

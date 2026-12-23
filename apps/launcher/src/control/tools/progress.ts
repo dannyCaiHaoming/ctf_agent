@@ -1,6 +1,6 @@
 /**
  * progress.read 與 progress.note 的序列區內處理。
- * 放在這裡是因為它們只彙整既有宿主事實並記稽核；事實來源、警告判定與可變欄位仍在 facade，經 ProgressHost 呼叫。
+ * 放在這裡是因為它們只彙整既有宿主事實並記稽核；事實來源與警告判定在 EvidenceFacts／ControlFacts，寫入仍在 facade，經 ProgressHost 呼叫。
  */
 import { progressDigest, redactProgressText, validateProgressNote } from '../../progress-ledger.js';
 import type { ProgressHost } from '../host.js';

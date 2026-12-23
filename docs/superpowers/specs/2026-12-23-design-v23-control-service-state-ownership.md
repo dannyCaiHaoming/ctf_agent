@@ -1,6 +1,6 @@
 # V23：ControlService 狀態所有權拆分（行為等價）
 
-**狀態（2026-12-23）：** §7 五項決定已由使用者確認；Batch 1–4 已完成並驗收，Batch 5 實作中。
+**狀態（2026-12-23）：** §7 五項決定已由使用者確認；Batch 1–5 已完成並驗收，Batch 6 實作中。
 
 範圍是純重構：不改模型可見文字、錯誤碼、audit 形狀與 seq、工具 schema、排序或 fail-closed 行為。基準為 `16ee52b`。數字由 TypeScript AST 統計，不是文字搜尋。
 
@@ -23,6 +23,7 @@ control-service.ts   公開方法、serial()、handle() 分派、准入順序、
    ├─ child-flows.ts        非同步流程：綁定、停止、隔離、喚醒、收取結果（SDK 等待在佇列外）
    ├─ process-recorder.ts   過程記錄、工作簿寫入登記、學習輸入
    ├─ control-facts.ts      唯讀判斷，不持有可變狀態
+   ├─ evidence-facts.ts     證據出處、可見性與引用規則（唯讀，control-facts 的下層）
    │
    ├─ resource-ledger.ts    狀態機 2：資源、HTTP、job、產物來源
    │       ↓
@@ -33,7 +34,7 @@ control-service.ts   公開方法、serial()、handle() 分派、准入順序、
    └─ base                  AuditLog、ControlSettings、時間保留計算
 ```
 
-- 只允許由上往下匯入。同層的 facts、recorder、flows 只能依賴狀態機與 base；`child-flows` 可讀 facts。
+- 只允許由上往下匯入。同層的 facts、recorder、flows 只能依賴狀態機與 base；`child-flows` 可讀 facts。`evidence-facts` 由 Batch 6 從 `control-facts` 分出：兩者合計約 700 行，且「證據從哪來、誰看得到」與「能不能停、這回合該提醒什麼」是兩個變更原因。
 - 三個狀態機的方法全部同步，不得回傳 Promise，也不得持有 SDK client。它們可以保存 Promise 作為登記值（例如 `childStops`），由流程層建立。
 - Batch 2 在 `repo-boundaries` 新增匯入方向檢查；這是收緊，不調整基線。
 
@@ -128,7 +129,7 @@ interface QueueAccess { serial<T>(fn: () => T): Promise<T> }
 | 3 | `DispatchState` 與單元測試 | 約 2,790 | 宣告只消費一次、拒絕先後順序、`stopAll` 先標記 |
 | 4 | `SolverLifecycle` 與單元測試 | 約 2,430 | closure 原因的優先序、檢查點寬限、事件只寫一次 |
 | 5 | `ResourceLedger` 與單元測試 | 約 2,060 | 結算 seq、hop 退還、`cleanup_unknown` 後的遲到確認 |
-| 6 | `ControlFacts`、`ProcessRecorder` | 約 1,300 | 投影欄位順序與省略規則 |
+| 6 | `EvidenceFacts`、`ControlFacts`、`ProcessRecorder` | 約 1,300 | 投影欄位順序與省略規則 |
 | 7 | `child-flows`、刪除 `host()`、facade 整理、更新 `run-lifecycle.md` | 850–1,000 | 喚醒與原生通知的競態、停止等待順序 |
 
 Batch 1 先完成，之後狀態搬移只需更新 helper 的對照，不必反覆改 43 個測試檔。大型測試檔去重不碰 `control-service.ts`，在 Batch 7 後獨立進行。

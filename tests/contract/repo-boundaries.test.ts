@@ -90,10 +90,14 @@ const CONTROL_LAYERS: Readonly<Record<string, readonly string[]>> = {
   'dispatch-state': CONTROL_BASE,
   'solver-lifecycle': [...CONTROL_BASE, 'dispatch-state'],
   'resource-ledger': [...CONTROL_BASE, 'dispatch-state', 'solver-lifecycle'],
-  'control-facts': [...CONTROL_BASE, ...CONTROL_STATES],
-  'process-recorder': [...CONTROL_BASE, ...CONTROL_STATES],
-  'child-flows': [...CONTROL_BASE, ...CONTROL_STATES, 'control-facts']
+  'evidence-facts': [...CONTROL_BASE, ...CONTROL_STATES],
+  'control-facts': [...CONTROL_BASE, ...CONTROL_STATES, 'evidence-facts'],
+  'process-recorder': [...CONTROL_BASE, ...CONTROL_STATES, 'evidence-facts'],
+  'child-flows': [...CONTROL_BASE, ...CONTROL_STATES, 'evidence-facts', 'control-facts']
 };
+
+/** 唯讀判斷模組：與狀態機一樣全部同步，且類別不得有可變欄位。 */
+const CONTROL_FACTS = ['evidence-facts', 'control-facts'];
 
 /** The relative imports of `module` that point against the layer order. */
 export function layerViolations(module: string, source: string): string[] {
@@ -109,6 +113,24 @@ export function layerViolations(module: string, source: string): string[] {
 export function asyncConstructs(source: string): string[] {
   const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
   return code.match(/\bawait\b|\basync\b|\.serial\(/g) ?? [];
+}
+
+/** 類別上的欄位宣告與可改寫的建構參數屬性；唯讀判斷類別只能有 `private readonly` 依賴。 */
+export function mutableClassState(source: string): string[] {
+  const found: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isClassLike(node)) for (const member of node.members) {
+      if (ts.isPropertyDeclaration(member)) found.push(member.name.getText(file));
+      if (ts.isConstructorDeclaration(member)) for (const p of member.parameters) {
+        const flags = ts.getCombinedModifierFlags(p);
+        if (flags & ts.ModifierFlags.ParameterPropertyModifier && !(flags & ts.ModifierFlags.Readonly)) found.push(p.name.getText(file));
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  const file = ts.createSourceFile('sample.ts', source, ts.ScriptTarget.Latest, true);
+  visit(file);
+  return found;
 }
 
 export function importsControlService(source: string): boolean {
@@ -487,11 +509,13 @@ describe('repo-boundaries: 純函式自檢', () => {
     for (const [module, sample] of [['audit-log', "import type { A } from './dispatch-state.js';"], ['time-reserve', "import type { A } from './solver-lifecycle.js';"], ['control-settings', "export * from './control-facts';"],
       ['dispatch-state', "import { a } from './solver-lifecycle.js';"], ['solver-lifecycle', "const m = await import('./resource-ledger.js');"],
       ['resource-ledger', "type A = import('./control-facts.js').A;"], ['control-facts', "import { a } from './child-flows.js';"],
-      ['process-recorder', "import type { A } from './control-facts.js';"], ['child-flows', "export type { A } from './process-recorder.js';"]] as const)
+      ['process-recorder', "import type { A } from './control-facts.js';"], ['child-flows', "export type { A } from './process-recorder.js';"],
+      ['evidence-facts', "import type { A } from './control-facts.js';"], ['resource-ledger', "import { a } from './evidence-facts.js';"]] as const)
       expect(layerViolations(module, sample), `${module}: ${sample}`).toHaveLength(1);
     for (const [module, sample] of [['dispatch-state', "import { AuditLog } from './audit-log.js';"], ['solver-lifecycle', "import type { A } from './dispatch-state.js';"],
       ['resource-ledger', "import { a } from './solver-lifecycle.js';"], ['control-facts', "import { a } from './resource-ledger.js';"],
       ['child-flows', "import { a } from './control-facts.js';"], ['audit-log', "import type { Binding } from './types.js';"],
+      ['control-facts', "import type { A } from './evidence-facts.js';"], ['process-recorder', "import type { A } from './evidence-facts.js';"],
       ['audit-log', "import { a } from 'dispatch-state';"], ['solver-tools', "import { a } from '../child-flows.js';"]] as const)
       expect(layerViolations(module, sample), `${module}: ${sample}`).toEqual([]);
   });
@@ -503,6 +527,22 @@ describe('repo-boundaries: 純函式自檢', () => {
     }
     for (const sample of ['await x();', 'const f = async () => 1;', 'this.host.serial(() => 1);']) expect(asyncConstructs(sample), sample).toHaveLength(1);
     expect(asyncConstructs('// await\n/* async .serial( */\nconst serialNo = 1; // await')).toEqual([]);
+  });
+
+  it('control/ 分層：唯讀判斷類別全部同步、沒有可變欄位', () => {
+    for (const name of CONTROL_FACTS) {
+      const source = readFileSync(join(REPO, `apps/launcher/src/control/${name}.ts`), 'utf8');
+      expect(asyncConstructs(source), name).toEqual([]);
+      expect(mutableClassState(source), name).toEqual([]);
+    }
+    for (const sample of ['class A { private x = 1; }', 'class A { private readonly m = new Map(); }', 'class A { constructor(private deps: D) {} }'])
+      expect(mutableClassState(sample), sample).toHaveLength(1);
+    expect(mutableClassState('class A { constructor(private readonly deps: D) {} private get options() { return this.deps.options(); } }')).toEqual([]);
+  });
+
+  it('control/ 分層：ProcessRecorder 沒有自己的佇列', () => {
+    const source = readFileSync(join(REPO, 'apps/launcher/src/control/process-recorder.ts'), 'utf8');
+    expect(source).not.toContain('serial(');
   });
 
   it('產品資產：旗標樣式與題目名稱', () => {

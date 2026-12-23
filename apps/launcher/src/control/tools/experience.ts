@@ -1,6 +1,6 @@
 /**
  * 經驗庫與 recon 紀錄工具（experience.search／read、recon.note／read）的序列區內處理。
- * 放在這裡是因為它只依工具名分派；准入檢查、寫入登記與暫停判定仍在 facade，經 ExperienceHost 呼叫。
+ * 放在這裡是因為它只依工具名分派；准入檢查仍在 facade，寫入登記與暫停判定在 ProcessRecorder，經 ExperienceHost 呼叫。
  */
 import { NoteRefused } from '../../experience-store.js';
 import { classifyEvidenceRef } from '../../workbook.js';
@@ -34,7 +34,7 @@ export function runExperienceTool(control: ExperienceHost, binding: Binding, bod
       const {replayed,...cleanNote}=note;
       if(replayed) {
         // A replayed handoff returns the already frozen snapshot result (or the note itself) without re-running the export.
-        if((args as {kind?:unknown}).kind==='handoff')return {execute:()=>control.handoffExports.get(Number(cleanNote.id))??cleanNote};
+        if((args as {kind?:unknown}).kind==='handoff')return {execute:()=>control.handoffExportOf(Number(cleanNote.id))??cleanNote};
         return cleanNote;
       }
       if((args as {kind?:unknown}).kind==='handoff')return {execute:()=>freezeHandoff(control,binding,cleanNote,scope)};

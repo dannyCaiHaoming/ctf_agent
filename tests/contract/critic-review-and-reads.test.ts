@@ -121,7 +121,8 @@ describe('V8-2 critic_history projection', () => {
     // A Critic note also moves the workbook's own review provenance; pin that provenance to isolate a history-only change.
     const workbookHash = () => [...internalsOf(f.service).context.state.coordinatorBases.get('critic')!.values()].at(-1)!.base.hash;
     const hash = workbookHash();
-    const provenance = spyOnInternal(f.service, 'auditProvenance').mockReturnValue(internalsOf(f.service).auditProvenance('A', 'X', f.store!.allRecords('A', 'X')));
+    const pinned = internalsOf(f.service).auditProvenance('A', 'X', f.store!.allRecords('A', 'X'));
+    const provenance = spyOnInternal(f.service, 'auditProvenance').mockReturnValue(pinned);
     await f.criticNote({ challenge: 'X', summary: 'second' });
     const delta = await f.prepare('critic', first.res.version);
     expect(workbookHash()).toBe(hash);

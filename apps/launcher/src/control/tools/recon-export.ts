@@ -1,6 +1,6 @@
 /**
  * Recon 紀錄匯出的兩段佇列外 I/O：recon.read 的分頁匯出與 handoff note 的快照凍結。
- * 放在這裡是因為它們只讀紀錄並發佈成品；匯出 Map、額度與狀態仍在 facade，經 HandoffHost 取用。
+ * 放在這裡是因為它們只讀紀錄並發佈成品；匯出登記在 ProcessRecorder，額度與狀態在 facade 與其狀態機，經 HandoffHost 取用。
  */
 import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -14,7 +14,7 @@ import { ControlDenied } from '../policy.js';
 import type { Binding } from '../types.js';
 
 export function freezeHandoff(control: HandoffHost, binding:Binding,note:{id:number},scope:ProcessScope) {
-  const prior=control.handoffExports.get(Number(note.id));if(prior)return prior;
+  const prior=control.handoffExportOf(Number(note.id));if(prior)return prior;
   const operation=(async()=>{
     const parts:Array<Awaited<ReturnType<ArtifactPublisher['publish']>>>=[];
     try {
@@ -37,7 +37,7 @@ export function freezeHandoff(control: HandoffHost, binding:Binding,note:{id:num
       await writeFile(path,JSON.stringify({state:'complete',fixed,result}),{mode:0o600});
       control.record(binding.sessionID,'recon.snapshot',true,undefined,{handoff_id:note.id,ref:index.ref,coverage:fixed.coverage});return result;
     }catch(error){control.record(binding.sessionID,'recon.snapshot',false,'export incomplete',{handoff_id:note.id,error:control.options.experienceStore!.clean(String(error)),parts:parts.map(p=>p.ref)});return {...note,snapshot:{status:'partial',reason:'note saved; snapshot export incomplete; do not repeat exploration or blindly republish',parts:parts.map(p=>p.ref)}};}
-  })();control.handoffExports.set(Number(note.id),operation);return operation;
+  })();control.registerHandoffExport(Number(note.id),operation);return operation;
 }
 
 /** V19 A2: one frozen snapshot, bounded page, single immutable export publication (single, chunked or unavailable). */
