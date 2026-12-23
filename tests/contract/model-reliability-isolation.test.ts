@@ -64,6 +64,12 @@ describe('ControlService wiring', () => {
     s.bindRoot('root');
     return s;
   };
+  it('audits each new provider retry with the four host facts', async () => {
+    const s = service();
+    await s.handle('root', 'model.call', { agent: 'coordinator', provider: 'mock', model: 'mock-model', messageID: 'u1' });
+    await s.handle('root', 'model.event', { kind: 'retry_part', messageID: 'a1', attempt: 2, errorName: 'APIError', statusCode: 503, isRetryable: true });
+    expect(s.audit.filter(r => r.op === 'model.retry').map(r => r.detail)).toEqual([{ admitNo: 1, attempt: 2, providerErrorClass: 'server_error', httpStatusCode: 503 }]);
+  });
   it('records admissions, ignores unbound sessions, settles on tool start and finalizes on stop', async () => {
     const s = service({ modelRequestTimeoutMs: 1000, modelStreamIdleTimeoutMs: 500 });
     await s.handle('root', 'model.call', { agent: 'coordinator', provider: 'mock', model: 'mock-model', messageID: 'u1' });

@@ -163,7 +163,7 @@ Batch 3、7 另跑 `tests/manual/host-round-probe.ts`（真實引擎、腳本化
 
 基線：`npm run check`（只含 bootstrap 與 contract）首次 1 項失敗、2,755 項通過；`eval-diagnostics` 單獨重跑 3 次通過；拆片重跑 2,756 項全部通過。全倉為 2,798 項。
 
-Batch 1 新增兩份行為基準（`control-behavior-baseline*.json`，20 個情境、74 種 audit op），由 `16ee52b` 的產品程式錄得，沒有更新開關。全倉現為 2,819 項。
+Batch 1 新增兩份行為基準（`control-behavior-baseline*.json`，20 個情境、74 種 audit op），由 `16ee52b` 的產品程式錄得，沒有更新開關；重構完成後已退役，見 [V24](2026-12-23-design-v24-test-pruning.md)。當時全倉為 2,819 項。
 
 失敗原因是測試與工具不一致。負載下 audit 時戳與模型計時可相差超過 1 ms，`post-fix-verify.py` 會把 `duration_mismatch` 同時記入 `timing`、`lifecycle`、`termination`，而測試只容許它出現在 `timing`。修正方式是讓後兩節略過這個只影響計時的代碼，與既有 `concurrency` 一節相同；測試斷言不變。`lifecycle` 會加總 `durationMs`，修正時須確認該值來自模型計時且不受時戳差影響。
 

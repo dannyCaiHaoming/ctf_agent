@@ -184,6 +184,27 @@ describe('ControlFacts', () => {
     expect(f.facts.stopAndReportFacts(root, note, T0)).toEqual({ stopReasonSupported: true, warnings: [STOP_AND_REPORT_NOTICE] });
   });
 
+  it('停止就緒：已結束而未寫 note 的 Recovery Critic 記 latest_critic_zero_note，寫了就歸零', () => {
+    const f = setup({}, ['X']);
+    const zeroNote = () => f.facts.stopReadiness('X', T0).blockers.latest_critic_zero_note;
+    expect(zeroNote()).toBe(0);
+    const { execution } = f.child('critic', 'recovery-critic', undefined);
+    execution.state = 'completed';
+    expect(zeroNote()).toBe(1);
+    f.criticNote();
+    expect(zeroNote()).toBe(0);
+  });
+
+  it('回合題目視圖：沒有 ExperienceStore 時清單皆空，仍帶最新 Critic redirect 的必查項', () => {
+    const f = setup({}, ['X']);
+    f.write('s1', 'domain-solver', { slot: 'questions', text: 'synthetic question' });
+    const view = () => f.facts.roundChallengeView('X', undefined, text => `clean:${text}`);
+    const empty = { id: 'X', channels: expect.any(Array), requiredChecks: [], closedQuestionIds: [], openQuestionIds: [], openHypothesisIds: [] };
+    expect(view()).toEqual(empty);
+    f.criticNote({ challenge: 'X', route: 'redirect', required_checks: ['synthetic check'] });
+    expect(view()).toEqual({ ...empty, requiredChecks: ['clean:synthetic check'], experimentsSinceCheckNote: 0 });
+  });
+
   it('回合判斷：有未解題目就開回合，全部解出即結束，且不寫 audit', () => {
     const f = setup({}, ['X']);
     const before = f.log.entries.length;

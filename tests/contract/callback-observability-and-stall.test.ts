@@ -332,6 +332,19 @@ describe('observationState 與 observedReturnPath', () => {
     expect(await s.poll(ch.channel, { cursor: '3' })).toMatchObject({ observationState: 'events_dropped' });
   });
 
+  it('後端沒有 channelObservations 時，close 回報的事件數讓該通道的協定轉為 observed', async () => {
+    const backend = new RecordingCallbackBackend();
+    const s = setup({ backend });
+    const quiet = await s.create({ protocol: 'tcp' }), http = await s.create({ protocol: 'http' }), tcp = await s.create({ protocol: 'tcp' });
+    await s.close(quiet.channel);
+    expect(s.manager.snapshot().observedReturnByChallenge).toEqual({});
+    for (const ch of [http, tcp]) {
+      backend.stats[s.token(ch.channel)] = { totalEvents: 1, droppedEvents: 0 };
+      await s.close(ch.channel);
+    }
+    expect(s.manager.snapshot().observedReturnByChallenge).toEqual({ c: { status: 'observed', protocols: ['http', 'tcp'] } });
+  });
+
   it('靜態 returnPath verified 時，未觀測也只回報 no_events_yet', async () => {
     const s = setup({ config: { ...localAllowed, returnPath: 'verified' } });
     const ch = await s.create({ protocol: 'http' });

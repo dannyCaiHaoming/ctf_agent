@@ -197,6 +197,16 @@ describe('B: split active/cumulative callback quotas with reservations', () => {
     await expect(manager.create(bind('s'), {})).resolves.toMatchObject({ protocol: 'http' });
   });
 
+  it('counts the session scope of a quota snapshot for that session only', async () => {
+    const { manager, bind } = await setup();
+    for (const sessionID of ['s', 's', 't']) await manager.create(bind(sessionID), {});
+    const used = (sessionID: string) => {
+      const { session, challenge } = manager.quotaSnapshot({ challengeId: 'c', sessionID });
+      return [session?.active, session?.total, challenge?.active];
+    };
+    expect([used('s'), used('t')]).toEqual([[2, 2, 3], [1, 1, 3]]);
+  });
+
   it('caps cumulative creations independently of close', async () => {
     const { manager, bind } = await setup();
     for (let i = 0; i < MAX_CALLBACKS_CREATED_PER_SESSION; i++) {

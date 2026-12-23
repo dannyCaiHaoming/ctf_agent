@@ -10,6 +10,7 @@ const calls=vi.hoisted(()=>({start:vi.fn()}));
 vi.mock('@ctf/opencode-bridge',async importOriginal=>({...await importOriginal<object>(),startManagedOpenCode:calls.start}));
 import {learnEpisodes,prepareEpisodeInput,modelOutputLimit,decodeLearningResponse} from '../../apps/launcher/src/episode-learning.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
+import {familyKey} from '../../apps/launcher/src/experience/episode-source.js';
 import {createPluginHarness,hostPluginOptions} from './helpers/v2-plugin-test-harness.js';
 import {useTempCleanup} from './helpers/temp-cleanup.js';
 import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
@@ -113,6 +114,11 @@ function syntheticAttempt() {
 }
 const seqs=(refs:any[])=>refs.map(s=>Number(String(s.ref).split(':')[1]));
 function draft(sources:any[]) {const {store,e}=configuredFixture();e.input.sources=sources;return {store,e};}
+
+it('keys a job.run family by the program basename of argv[0]',()=>{
+ const key=(program:string)=>familyKey({tool:'job.run',args_json:{argv:[program,'-x']}});
+ expect([key('/usr/bin/probe'),key('./work/probe'),key('probe'),key('/usr/bin/other')]).toEqual(['job.run:probe','job.run:probe','job.run:probe','job.run:other']);
+});
 
 it('keeps family first/last and change points, deleting only middle steps when over the input limit',async()=>{
  const {prepareEpisodeInput}=await import('../../apps/launcher/src/episode-learning.js');

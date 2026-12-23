@@ -114,6 +114,13 @@ describe('ChildFlows：停止', () => {
     expect(f.trail()).toEqual(['task.cancel', 'revoke', 'aborted', 'task.stop.result']);
   });
 
+  it('abort 回覆不是 true 時視為失敗，不記成已停止', async () => {
+    const f = setup();
+    f.client.session.abort.mockResolvedValue({ data: false });
+    await expect(f.flows.stopChild(f.binding)).resolves.toMatchObject({ state: 'unknown', sessionAbort: 'unknown' });
+    expect(f.trail()).toEqual(['task.cancel', 'revoke', 'aborted!', 'task.stop.result!']);
+  });
+
   it('隔離重複呼叫回傳同一個 Promise', async () => {
     const f = setup();
     const first = f.flows.isolateChildReliabilityStop('s1', 'model_timeout');

@@ -333,6 +333,22 @@ describe('V18 knowledge.funnel aggregate', () => {
 
 // ---------------------------------------------------------------- V19 Batch 4b (A4)
 
+it('compact channels report callback as its own status, or available/exhausted from all four remaining counts', () => {
+  const room = { challengeActiveRemaining: 1, challengeTotalRemaining: 1, runActiveRemaining: 1, runTotalRemaining: 1 };
+  const callbackOf = (callback: Record<string, unknown>) => compactChannels({ http: { applicable: false }, jobs: {}, callback } as never).callback;
+  expect(callbackOf({ status: 'unconfigured', ...room })).toBe('unconfigured');
+  expect(callbackOf({ status: 'available', ...room })).toBe('available');
+  for (const key of Object.keys(room)) {
+    expect(callbackOf({ status: 'available', ...room, [key]: 0 }), key).toBe('exhausted');
+    expect(callbackOf({ status: 'available', ...room, [key]: undefined }), key).toBe('exhausted');
+  }
+});
+
+it('compact channels report an applicable HTTP target without remaining hops as exhausted', () => {
+  const httpOf = (remainingHops: number) => compactChannels({ http: { applicable: true, targetUnreachable: false, remainingHops }, jobs: {}, callback: {} } as never).http;
+  expect([httpOf(1), httpOf(0)]).toEqual(['available', 'exhausted']);
+});
+
 describe('V19 Batch 4b T4b-05 callback capabilities keep host_facts bounded and compact channels concise', () => {
   const deployment = { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' } };
   const COMPACT_KEYS = ['any_active', 'callback', 'http', 'jobs'];

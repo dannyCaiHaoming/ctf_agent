@@ -1,4 +1,4 @@
-import {describe,expect,it} from 'vitest';
+import {describe,expect,it,vi} from 'vitest';
 import {createHash} from 'node:crypto';
 import {writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
@@ -11,6 +11,7 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
 import { bindSession, bindWorking, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 import { internalsOf } from './helpers/control-service-internals.js';
+import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
 
 // Investigation context and trace (V17-P4): Recon investigation context (design §4), index summary and context run settings, the complete
 // Recon trace, step recording for every solving role (design §3) and event-first argument backfill (r17). Synthetic data only.
@@ -359,6 +360,42 @@ function indexSummaryFixture(context?: IndexContext) {
   const note = (session: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', {tool: 'recon.note', callID: `n${++n}`, messageID: `nm${n}`, args}) as Promise<any>;
   return {root, store, service, step, note};
 }
+
+describe('projected context state', () => {
+  it('carries budget and job quota, unsettled work, gaps and only this challenge\'s handoff snapshots', async () => {
+    const f = createNativeFixture(cleanup, {runId: 'state', ids: ['X', 'Y'], budget: {allowAsyncJobs: true, maxToolJobs: 3}, expiresInMs: 3_630_000});
+    const state = async (sid: string) => body((await f.prepare(sid, 'compacting')).text).state;
+    const handoff = async (sid: string) => (await f.exec(sid, 'recon.note', {kind: 'handoff', assessment: 'synthetic', next_reason: 'synthetic'})).id as number;
+    await f.dispatch('ry', {role: 'recon', challenge: 'Y'});
+    await handoff('ry');
+    await f.finish('ry');
+    await f.dispatch('r', {role: 'recon'});
+    expect((await state('r')).gaps).toEqual(['decision not recorded', 'handoff not recorded']);
+    await f.exec('r', 'recon.note', {kind: 'decision', assessment: 'synthetic', next_reason: 'synthetic'});
+    const id = await handoff('r');
+    const recon = await state('r');
+    expect(recon.gaps).toEqual([]);
+    expect(recon.budget.recon).toBeNull();
+    expect(recon.closure).toEqual({state: 'exploration', stop: null, run_stop: null});
+    expect(f.ops('recon.snapshot')).toHaveLength(2);
+    expect(recon.handoff).toEqual({recorded_ids: [id], snapshots: [{handoff_id: id, ref: expect.any(String)}]});
+    await f.finish('r');
+
+    await f.dispatch('s');
+    await f.c.handle('s', 'model.call', {agent: 'domain-solver'});
+    await f.job('s', '');
+    const held = await f.job('s', 'setInterval(() => {}, 1000)', {wait_ms: 0}) as {job: string};
+    f.store!.start({run: 'state', challenge: 'X', session: 's', call: 'open-step', message: 'open-step'}, 'workspace.read', {path: 'work/a'});
+    vi.useFakeTimers({toFake: ['Date'], now: Date.now() + 120_000});
+    try {
+      const solver = await state('s');
+      expect(solver.budget).toMatchObject({admitted_model_calls: 1, max_model_calls: 50, remaining_min: 58, turn_elapsed_min: 2, turn_model_calls: 1,
+        recon: null, admitted_jobs: 2, max_tool_jobs: 3, remaining_jobs: 1});
+      expect(solver.in_flight.record_ids).toHaveLength(2); // 背景 job 的步驟與手動開啟的步驟
+      expect(solver.in_flight.resources).toEqual([{session: 's', callID: expect.any(String), tool: 'job.run', state: 'active', job: held.job, deadline: expect.any(Number)}]);
+    } finally { vi.useRealTimers(); }
+  });
+});
 
 describe('context run settings', () => {
   const profile = (context?: unknown) => {
