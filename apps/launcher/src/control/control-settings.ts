@@ -63,6 +63,7 @@ export class ControlSettings {
       contextClosureMinOutputTokens !== undefined || solverCheckpointGraceCalls !== undefined;
   }
 
+  /** Any V22 checkpoint trigger is configured; `false` for the compaction trigger is the same as absent. */
   solverCheckpointConfigured(): boolean {
     const b = this.options.budget;
     return b.solverCheckpointAfterModelCalls !== undefined || b.solverCheckpointAfterTurnMs !== undefined || b.solverCheckpointOnCompactionWithoutWorkbook === true

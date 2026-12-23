@@ -105,6 +105,12 @@ export function layerViolations(module: string, source: string): string[] {
   });
 }
 
+/** V23 §4：狀態機沒有自己的佇列，全部同步；回傳這份原始碼裡違反的寫法（註解不算）。 */
+export function asyncConstructs(source: string): string[] {
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+  return code.match(/\bawait\b|\basync\b|\.serial\(/g) ?? [];
+}
+
 export function importsControlService(source: string): boolean {
   return importsFacade(source, 'control-service');
 }
@@ -488,6 +494,15 @@ describe('repo-boundaries: 純函式自檢', () => {
       ['child-flows', "import { a } from './control-facts.js';"], ['audit-log', "import type { Binding } from './types.js';"],
       ['audit-log', "import { a } from 'dispatch-state';"], ['solver-tools', "import { a } from '../child-flows.js';"]] as const)
       expect(layerViolations(module, sample), `${module}: ${sample}`).toEqual([]);
+  });
+
+  it('control/ 分層：狀態機全部同步', () => {
+    for (const name of CONTROL_STATES) {
+      const path = join(REPO, `apps/launcher/src/control/${name}.ts`);
+      if (existsSync(path)) expect(asyncConstructs(readFileSync(path, 'utf8')), name).toEqual([]);
+    }
+    for (const sample of ['await x();', 'const f = async () => 1;', 'this.host.serial(() => 1);']) expect(asyncConstructs(sample), sample).toHaveLength(1);
+    expect(asyncConstructs('// await\n/* async .serial( */\nconst serialNo = 1; // await')).toEqual([]);
   });
 
   it('產品資產：旗標樣式與題目名稱', () => {

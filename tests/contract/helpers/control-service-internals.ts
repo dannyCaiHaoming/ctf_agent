@@ -2,6 +2,7 @@ import { vi, type MockInstance } from 'vitest';
 import { ControlService } from '../../../apps/launcher/src/control-service.js';
 import { AuditLog } from '../../../apps/launcher/src/control/audit-log.js';
 import { ControlSettings } from '../../../apps/launcher/src/control/control-settings.js';
+import { DispatchState } from '../../../apps/launcher/src/control/dispatch-state.js';
 import { UsageLedger } from '../../../apps/launcher/src/control/usage-ledger.js';
 
 /**
@@ -12,7 +13,7 @@ import { UsageLedger } from '../../../apps/launcher/src/control/usage-ledger.js'
  * - 型別由 `ControlService['名稱']` 索引推導，不手抄形狀；只列測試實際用到的成員。
  */
 export interface ControlServiceInternals {
-  activeRoleCount: ControlService['activeRoleCount'];
+  activeRoleCount: DispatchState['activeRoleCount'];
   admissionCaps: UsageLedger['admissionCaps'];
   admittedJobs: ControlService['admittedJobs'];
   auditProvenance: ControlService['auditProvenance'];
@@ -20,22 +21,22 @@ export interface ControlServiceInternals {
   challengeRefKinds: ControlService['challengeRefKinds'];
   challengeTimeReserve: ControlService['challengeTimeReserve'];
   checkVerification: ControlService['checkVerification'];
-  cleaningSessions: ControlService['cleaningSessions'];
+  cleaningSessions: DispatchState['cleaningSessions'];
   closuresSinceReview: ControlService['closuresSinceReview'];
   completions: ControlService['completions'];
   context: ControlService['context'];
   contextPressureConfigured: ControlSettings['contextPressureConfigured'];
   criticReviewRecommended: ControlService['criticReviewRecommended'];
   decisionFacts: ControlService['decisionFacts'];
-  declarationRecords: ControlService['declarationRecords'];
-  deleteDeclaration: ControlService['deleteDeclaration'];
+  declarationRecords: DispatchState['declarationRecords'];
+  deleteDeclaration: DispatchState['deleteDeclaration'];
   disabledRoles: ControlSettings['disabledRoles'];
-  dispatched: ControlService['dispatched'];
+  dispatched: DispatchState['dispatched'];
   executionContextPressure: ControlService['executionContextPressure'];
   executionJobs: ControlService['executionJobs'];
   executionTelemetry: ControlService['executionTelemetry'];
-  executions: ControlService['executions'];
-  getDeclaration: ControlService['getDeclaration'];
+  executions: DispatchState['executions'];
+  getDeclaration: DispatchState['getDeclaration'];
   hostFacts: ControlService['hostFacts'];
   http: ControlService['http'];
   httpAdapter: ControlService['httpAdapter'];
@@ -50,7 +51,7 @@ export interface ControlServiceInternals {
   options: ControlService['options'];
   outputSources: ControlService['outputSources'];
   packages: ControlService['packages'];
-  pending: ControlService['pending'];
+  pending: DispatchState['pending'];
   port: ControlService['port'];
   processFailures: ControlService['processFailures'];
   publications: ControlService['publications'];
@@ -64,7 +65,7 @@ export interface ControlServiceInternals {
   resourceTerminalDone: ControlService['resourceTerminalDone'];
   resources: ControlService['resources'];
   roots: ControlService['roots'];
-  salvageReady: ControlService['salvageReady'];
+  salvageReady: DispatchState['salvageReady'];
   seq: AuditLog['seq'];
   settleResource: ControlService['settleResource'];
   settledExperiments: ControlService['settledExperiments'];
@@ -74,7 +75,7 @@ export interface ControlServiceInternals {
   solverClosures: ControlService['solverClosures'];
   source: ControlService['source'];
   stopChild: ControlService['stopChild'];
-  syncCalls: ControlService['syncCalls'];
+  syncCalls: DispatchState['syncCalls'];
   unprocessedCandidateChallenges: ControlService['unprocessedCandidateChallenges'];
 }
 
@@ -85,11 +86,21 @@ type Spy<K extends InternalMethod> = MockInstance<Extract<ControlServiceInternal
 
 /** 已搬出 facade 的成員 → 持有它的 facade 欄位與擁有者類別（類別供 prototype spy 使用）。未列出的成員仍在 service 上。 */
 const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; type: { prototype: object } }>> = {
+  activeRoleCount: { field: 'dispatch', type: DispatchState },
   admissionCaps: { field: 'usage', type: UsageLedger },
+  cleaningSessions: { field: 'dispatch', type: DispatchState },
   contextPressureConfigured: { field: 'settings', type: ControlSettings },
+  declarationRecords: { field: 'dispatch', type: DispatchState },
+  deleteDeclaration: { field: 'dispatch', type: DispatchState },
   disabledRoles: { field: 'settings', type: ControlSettings },
+  dispatched: { field: 'dispatch', type: DispatchState },
+  executions: { field: 'dispatch', type: DispatchState },
+  getDeclaration: { field: 'dispatch', type: DispatchState },
   httpBodyPacingEnabled: { field: 'settings', type: ControlSettings },
-  seq: { field: 'auditLog', type: AuditLog }
+  pending: { field: 'dispatch', type: DispatchState },
+  salvageReady: { field: 'dispatch', type: DispatchState },
+  seq: { field: 'auditLog', type: AuditLog },
+  syncCalls: { field: 'dispatch', type: DispatchState }
 };
 
 type Target = Record<PropertyKey, unknown>;
