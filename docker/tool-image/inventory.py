@@ -4,6 +4,11 @@
 Run at image build time. Status is `installed` when the entry answers its version probe, `missing`
 when it does not, and `needs_build` for the maintained NEEDS_BUILD list (the image currently targets x86_64). `tested` is never set
 here: only a job-level check (tests/manual/tool-image-check.mts) can show that a capability works.
+
+Optional non-x86 QEMU user-mode emulators are reported apart from `tools`, in `qemu_user_emulators`, as three
+separate facts: `available` means only that the entry passed the strict `--version` probe; `bundled_sysroot` is
+null because only the x86_64 and i386 cross sysroots are preinstalled; `runtime_verified` is false because no
+foreign program was run or debugged. An image built before this field existed does not have it.
 """
 import json
 import os
@@ -68,17 +73,30 @@ TOOLS = [
     ('mobile', 'apktool', ['apktool', '--version']),
 ]
 NEEDS_BUILD = [('pwn-reverse', 'ghidra'), ('mobile', 'dex2jar'), ('mobile', 'smali'), ('crypto', 'sagemath')]
+# Optional (arch, entry, version probe argv), ordered by entry; an absent one is not a `missing` tool.
+OPTIONAL_QEMU_USER_EMULATORS = (
+    ('aarch64', 'qemu-aarch64', ('qemu-aarch64', '--version')),
+    ('arm', 'qemu-arm', ('qemu-arm', '--version')),
+    ('mips', 'qemu-mips', ('qemu-mips', '--version')),
+    ('mipsel', 'qemu-mipsel', ('qemu-mipsel', '--version')),
+    ('riscv64', 'qemu-riscv64', ('qemu-riscv64', '--version')),
+)
 SYSROOTS = {'x86_64': '/usr/x86_64-linux-gnu', 'i386': '/usr/i686-linux-gnu'}
 USAGE = {
     'java_versions': 'Default java/javac is listed in java; use <java_homes[ver]>/bin/javac|java or `--release 8|17` to match target bytecode.',
     'java_decompile': 'Decompile .class/.jar with `cfr <jar> --outputdir work/<dir>` or `jadx -d work/<dir> <jar>` inside work/.',
     'maven_offline': 'When /opt/ctf-deps/maven and global Maven settings.xml are mounted, run `mvn -o`; otherwise pass classpath jars with `javac -cp`.',
+    'qemu_user': ('qemu_user_emulators lists optional non-x86 user-mode emulators. available: the entry passed a strict '
+                  '--version probe, nothing more. bundled_sysroot: null, because only the x86_64 and i386 cross sysroots '
+                  'are preinstalled. runtime_verified: false, because running or debugging a foreign program was not checked.'),
 }
+# The optional summary line is added only while the whole summary stays under this many UTF-16 code units (JS `.length`).
+SUMMARY_LIMIT = 1500
 
 
-def probe(argv):
+def probe(argv, run_fn=None):
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        done = (run_fn or subprocess.run)(argv, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None
     # A Python import must succeed; other tools may exit non-zero on a help or version flag but must not be missing.
@@ -88,23 +106,49 @@ def probe(argv):
     return text.splitlines()[0][:160] if text else ''
 
 
-def probe_java_homes():
+def probe_strict(argv, run_fn=None):
+    """Version line of argv[0], or None unless it exits 0 and its first non-empty stdout line is its own version line."""
+    try:
+        done = (run_fn or subprocess.run)(list(argv), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return None
+    if type(done.returncode) is not int or done.returncode != 0:
+        return None
+    line = next((text for text in (done.stdout or '').splitlines() if text.strip()), '')
+    # Match the whole line before truncating: a cut at 160 could otherwise turn a malformed version into a valid one.
+    pattern = rf'(?:{re.escape(argv[0])}|QEMU emulator)\s+version\s+\d+(?:\.\d+)*(?:-[0-9A-Za-z.]+)?(?=[\s(]|$)'
+    return line[:160] if re.match(pattern, line) else None
+
+
+def probe_optional_qemu_emulators(emulators=OPTIONAL_QEMU_USER_EMULATORS, strict_probe_fn=None):
+    unique = {}
+    for arch, entry, argv in sorted(emulators, key=lambda item: item[1]):
+        unique.setdefault(entry, (arch, argv))
+    found = []
+    for entry, (arch, argv) in unique.items():
+        line = (strict_probe_fn or probe_strict)(argv)
+        available = isinstance(line, str) and bool(line.strip())
+        found.append({'arch': arch, 'entry': entry, 'available': available, 'version': line if available else None,
+                      'bundled_sysroot': None, 'runtime_verified': False})
+    return found
+
+
+def probe_java_homes(root='/usr/lib/jvm', probe_fn=None):
     homes = {}
-    root = '/usr/lib/jvm'
     if not os.path.isdir(root):
         return homes
     found = []
     for name in os.listdir(root):
         m = re.fullmatch(r'java-(\d+)-openjdk-.*', name)
         path = os.path.join(root, name)
-        if m and os.path.isdir(path) and not os.path.islink(path) and probe([os.path.join(path, 'bin', 'java'), '-version']) is not None:
+        if m and os.path.isdir(path) and not os.path.islink(path) and (probe_fn or probe)([os.path.join(path, 'bin', 'java'), '-version']) is not None:
             found.append((int(m.group(1)), path))
     for ver, path in sorted(found):
         homes[str(ver)] = path
     return homes
 
 
-def compact_summary(tools, java_homes):
+def compact_summary(tools, java_homes, qemu_user_emulators=()):
     installed = {t['entry']: (t.get('version') or '') for t in tools if t['status'] == 'installed'}
     missing = [t['entry'] for t in tools if t['status'] != 'installed']
     short_ver = lambda k: (installed[k].split()[0] if k in installed and installed[k] else k) if k in installed else None
@@ -126,25 +170,36 @@ def compact_summary(tools, java_homes):
     comp_items = [k for k in ('gcc', 'g++', 'go', 'rustc', 'cargo') if k in installed]
     other_items = [k for k in ('r2', 'gdb-multiarch', 'qemu-x86_64', 'qemu-i386', 'python3: pwntools',
                                'binwalk', 'exiftool', 'foremost', 'steghide', 'apktool') if k in installed]
-    return '\n'.join([
+    summary = '\n'.join([
         f"Java: default={java_str}; homes=[{homes_str}]; tools=[{java_tools}]",
         f"Web runtimes: php={php_str}; node={node_str} ({npm_str}); python=[{'; '.join(py_items) or 'none'}]",
         f"CLI/files: {', '.join(cli_items) or 'none'}",
         f"Compiled/other: {', '.join(comp_items) or 'none'} | {', '.join(other_items) or 'none'}",
         f"Not installed: {', '.join(missing) or 'none'}",
     ])
+    optional = sorted(item['entry'] for item in qemu_user_emulators if item['available'])
+    if not optional:
+        return summary
+    candidate = f"{summary}\nOptional qemu-user (no bundled sysroot, unverified): {', '.join(optional)}"
+    # Drop the whole line rather than cut it: the details stay in qemu_user_emulators.
+    return candidate if len(candidate.encode('utf-16-le')) // 2 < SUMMARY_LIMIT else summary
 
 
-def main():
+def collect_inventory(*, run_fn=None, probe_fn=None, strict_probe_fn=None, java_homes_fn=None,
+                      platform_machine=None, jvm_root='/usr/lib/jvm'):
+    """The whole inventory. The arguments replace the external calls in tests; java_homes_fn takes (root, probe_fn)."""
+    probe_fn = probe_fn or (lambda argv: probe(argv, run_fn))
+    strict_probe_fn = strict_probe_fn or (lambda argv: probe_strict(argv, run_fn))
     tools = []
     for capability, entry, argv in TOOLS:
-        line = probe(argv)
+        line = probe_fn(argv)
         tools.append({'capability': capability, 'entry': entry, 'version': line,
                       'status': 'missing' if line is None else 'installed'})
     tools += [{'capability': c, 'entry': e, 'version': None, 'status': 'needs_build'} for c, e in NEEDS_BUILD]
-    java_homes = probe_java_homes()
-    print(json.dumps({
-        'arch': platform.machine(),
+    java_homes = (java_homes_fn or probe_java_homes)(jvm_root, probe_fn)
+    qemu_user_emulators = probe_optional_qemu_emulators(strict_probe_fn=strict_probe_fn)
+    return {
+        'arch': platform.machine() if platform_machine is None else platform_machine,
         'offline': 'Tools run without network access; no package can be installed while solving.',
         'java_homes': java_homes,
         'usage': USAGE,
@@ -154,9 +209,14 @@ def main():
                         'available. Other crates, other versions and git dependencies are unavailable.'),
         'x86': {'run': 'qemu-x86_64 -L <sysroot> <program> (qemu-i386 for 32-bit)',
                 'debug': 'qemu-x86_64 -g <port> ... with gdb-multiarch', 'sysroots': SYSROOTS},
-        'summary': compact_summary(tools, java_homes),
+        'qemu_user_emulators': qemu_user_emulators,
+        'summary': compact_summary(tools, java_homes, qemu_user_emulators),
         'tools': tools,
-    }, indent=1, ensure_ascii=False))
+    }
+
+
+def main():
+    print(json.dumps(collect_inventory(), indent=1, ensure_ascii=False))
 
 
 if __name__ == '__main__':

@@ -86,6 +86,7 @@
 
 - **為何改採直接呈現：** 先前僅在 `job.run` 說明指向 `/opt/ctf-tools/inventory.json` 路徑時，第 6 節記錄的 4 個真實 run 中有 3 個從未讀取清單，`manual-spotcheck-20261126/ms26-ac5a1bc0-01` 亦直接呼叫 `jadx` 而報 `failed_to_start`。改以機械生成 5 行緊湊短表直接隨 `job.run` 說明送達後，角色無須額外呼叫讀取或記憶按需 Skill（避免 [Skill 發現與使用 §10](2026-10-24-design-v1-skill-discovery-and-use.md#10-常駐原則與跨-session-的方法承接) 漏讀或與 `Dockerfile` 漂移）。
 - **無模型驗證與單題實測：** 腳本化 G 團隊整合檢查與契約測試均已驗證 `ctf_job_run` 說明同時含 `/opt/ctf-tools/inventory.json`、`inventory.summary` 與掛載路徑摘要且內容與 `evidence/tool-image.json` 一致；`EspressoCoffee` r4 真實 run 已正面觀察到模型直接發現並使用 `/opt/ctf-deps`（40/63 次 job）與 `javac`／`javap`／`cfr`，且全程 0 次 `failed_to_start`（見[逐題題解分析](../analysis/2026-11-26-ctf-challenge-analyses.md)）。跨題目類型與長期減少錯估的效果仍待累積批次觀察。
+- **可選非 x86 `qemu-user`（[V26.5](2026-12-24-design-v26-5-tool-inventory-qemu-probes.md)）：** 盤點另列 `qemu_user_emulators`，分開三層：`available` 只代表該入口的 `--version` 嚴格探測成功；`bundled_sysroot: null` 表示未預裝對應 sysroot（只有 x86_64／i386 預裝）；`runtime_verified: false` 表示未驗證實際執行或除錯。有可用項且整段摘要仍少於 1500 個 UTF-16 code unit 時，短表才附加第六行，否則仍為 5 行。這些項目不計入 `tools` 的缺失統計；舊映像未重建，不含此欄位。
 
 ## 6. 驗證結果
 
