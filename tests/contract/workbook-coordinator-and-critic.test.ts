@@ -2,8 +2,7 @@ import {describe,expect,it} from 'vitest';
 import {join} from 'node:path';
 import {coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
-import { applyViewDelta } from './helpers/view-delta.js';
-import { createWorkbookFixture, openWorkbookStore, WORKBOOK_RUN_SECRET, coordinatorView, workbookSection as section, ASSUMED, SCOPE, bridgePlugin, coordinatorNote, merge, rawEntry } from './helpers/workbook-fixtures.js';
+import { createWorkbookFixture, openWorkbookStore, WORKBOOK_RUN_SECRET, coordinatorView, workbookSection as section, SCOPE, coordinatorNote, rawEntry } from './helpers/workbook-fixtures.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
 import { bindSession, bindWorking, createStubService, materialsIn } from './helpers/bound-service.js';
 import { internalsOf } from './helpers/control-service-internals.js';
@@ -105,29 +104,6 @@ describe('Coordinator workbook view', () => {
     store.close();
   });
 
-  it('lists only challenges with executions or entries; shortens first and collapses the least recently updated challenge only when short rows do not fit', async () => {
-    const {store, service} = fixture();
-    let {payload} = await coordinatorView(service);
-    expect(payload.workbook.challenges.map((c: any) => c.challenge)).toEqual(['X']);
-    const t = Date.now();
-    for (let i = 0; i < 20; i++) rawEntry(store, 'X', {kind: 'decision', slot: 'questions', text: `${i}:` + 'x'.repeat(280)}, 'recon', t - 10000);
-    for (let i = 0; i < 20; i++) rawEntry(store, 'Y', {kind: 'decision', slot: 'questions', text: `${i}:` + 'y'.repeat(280)}, 'recon', t);
-    for (const [c, at] of [['X', t - 10000], ['Y', t]] as const) for (let i = 0; i < 8; i++) rawEntry(store, c, {kind: 'decision', slot: 'hypotheses', text: `${i}:` + 'h'.repeat(280), status: 'open'}, 'recon', at);
-    ({payload} = await coordinatorView(service, {messageID: 'cu2', placement: 'chat.message'}));
-    // Short rows fit: both challenges stay open and nothing is omitted.
-    expect(payload.workbook.coverage.collapsed).toEqual([]);
-    expect(payload.workbook.coverage.omitted_ids).toEqual([]);
-    expect(payload.workbook.coverage.short_ids.length).toBeGreaterThan(0);
-    expect(JSON.stringify(payload.workbook).length).toBeLessThanOrEqual(8000);
-    for (let i = 0; i < 120; i++) rawEntry(store, 'X', {kind: 'decision', slot: 'facts', text: `${i}:` + 'x'.repeat(200)}, 'recon', t - 10000);
-    for (let i = 0; i < 120; i++) rawEntry(store, 'Y', {kind: 'decision', slot: 'facts', text: `${i}:` + 'y'.repeat(200)}, 'recon', t);
-    ({payload} = await coordinatorView(service, {messageID: 'cu3', placement: 'chat.message'}));
-    expect(section(payload, 'X')).toMatchObject({collapsed: true, active: expect.objectContaining({questions: 20, hypotheses: 8})});
-    expect(payload.workbook.coverage.collapsed).toEqual(['X']);
-    expect(JSON.stringify(payload.workbook).length).toBeLessThanOrEqual(8000);
-    store.close();
-  });
-
   it('a single challenge over the cap is never collapsed: short rows first, then only the oldest facts are omitted', async () => {
     const {store, service} = fixture();
     const questions: number[] = [], hyps: number[] = [], facts: number[] = [];
@@ -178,49 +154,9 @@ describe('Coordinator workbook injection', () => {
     store.db.exec('ALTER TABLE recon_turns_hidden RENAME TO recon_turns');
     store.close();
   });
-
-  it('end to end through the product plugin: a Solver question reaches the Coordinator, is answered, and leaves the next Solver view', async () => {
-    const {store, service} = fixture();
-    const {mocked, plugin} = bridgePlugin(service);
-    try {
-      const h = plugin();
-      const q = await service.handle('solver-a', 'tool.execute', {tool: 'recon.note', callID: 'sq', messageID: 'sm', args: {slot: 'questions', text: 'does the parser accept nested input?'}}) as any;
-      const toolOutput = await h.toolAfter({sessionID: 'root', tool: 'task', callID: 'task1', output: 'native', metadata: {}});
-      const coordinator = body(toolOutput.output.slice('native\n'.length));
-      expect(section(coordinator, 'X').slots.questions).toEqual([expect.objectContaining({id: q.id, role: 'domain-solver', text: 'does the parser accept nested input?'})]);
-      await coordinatorNote(service, {challenge: 'X', slot: 'questions', text: 'answered by the last solver round', status: 'answered', supersedes: q.id});
-      const prompt = await h.prompt({sessionID: 'solver-b', agent: 'domain-solver', messageID: 'su9', text: 'dispatch'});
-      expect(body(prompt.slice('dispatch\n\n'.length)).workbook.slots.questions).toEqual([]);
-    } finally { mocked.mockRestore(); store.close(); }
-  });
 });
 
 describe('workbook entry-level delta', () => {
-  it('merging entry deltas onto the first full view rebuilds every later full view', async () => {
-    const {store, service, note} = fixture();
-    const sortSlots = (view: any) => ({...view, slots: Object.fromEntries(Object.entries(view.slots).map(([k, v]: any) => [k, [...v].sort((a: any, b: any) => a.id - b.id)]))});
-    const first = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'chat.message'});
-    let view = body(first.text).workbook, visible = first.version, step = 0;
-    const h = await note('recon', {slot: 'hypotheses', text: 'guess', status: 'open'});
-    const q = await note('recon', {slot: 'questions', text: 'question'});
-    for (const write of [
-      () => note('solver-a', {slot: 'facts', text: 'fact one'}),
-      () => note('recon', {slot: 'refuted', text: 'guess refuted', scope: SCOPE, supersedes: h.id, premises: ASSUMED}),
-      () => coordinatorNote(service, {challenge: 'X', slot: 'questions', text: 'answered', status: 'answered', supersedes: q.id}),
-      () => note('solver-a', {slot: 'candidate', text: 'candidate in a ref'}),
-    ]) {
-      await write();
-      const next = await prepare(service, 'solver-a', {placement: 'tool.execute.after', callID: `d${++step}`, visibleVersion: visible});
-      const d = body(next.text);
-      expect(d.mode).toBe('delta');
-      view = merge(view, d.workbook);
-      const full = body((await prepare(service, 'solver-a', {placement: 'compacting'})).text).workbook;
-      expect(sortSlots(view)).toEqual(sortSlots(full));
-      visible = next.version;
-    }
-    store.close();
-  });
-
   it('sends far less than the whole workbook per change once the workbook is large', async () => {
     const {store, service, note} = fixture();
     for (let i = 0; i < 15; i++) await note('recon', {slot: 'facts', text: `${i}:` + 'f'.repeat(250)});
@@ -230,36 +166,6 @@ describe('workbook entry-level delta', () => {
     const d = body((await prepare(service, 'solver-a', {placement: 'tool.execute.after', callID: 'x', visibleVersion: first.version})).text).workbook;
     expect(d.upserted).toHaveLength(1);
     expect(JSON.stringify(d).length).toBeLessThan(fullChars / 5);
-    store.close();
-  });
-});
-
-describe('Coordinator entry-level delta', () => {
-  it('merging Coordinator deltas onto the first full view rebuilds every later full view', async () => {
-    const {store, service, note} = fixture();
-    const merge = (view: any, d: any) => ({...view, challenges: applyViewDelta(view, d),
-      ...('remaining_min' in d ? {remaining_min: d.remaining_min} : {}), ...('coverage' in d ? {coverage: d.coverage} : {})});
-    const norm = (view: any) => ({...view, challenges: [...view.challenges].sort((a: any, b: any) => a.challenge.localeCompare(b.challenge)).map((c: any) => c.slots ? {...c, slots: Object.fromEntries(Object.entries(c.slots).map(([k, v]: any) => [k, [...v].sort((a: any, b: any) => a.id - b.id)]))} : c)});
-    const first = await prepare(service, 'root', {messageID: 'cu1', placement: 'chat.message'});
-    let view = body(first.text).workbook, visible = first.version, step = 0;
-    const h = await note('recon', {slot: 'hypotheses', text: 'guess', status: 'open'});
-    const q = await note('solver-a', {slot: 'questions', text: 'question'});
-    for (const write of [
-      () => note('recon', {slot: 'facts', text: 'f'.repeat(200)}),
-      () => note('recon', {slot: 'refuted', text: 'guess refuted', scope: SCOPE, supersedes: h.id, premises: ASSUMED}),
-      () => coordinatorNote(service, {challenge: 'X', slot: 'questions', text: 'answered', status: 'answered', supersedes: q.id}),
-      () => note('solver-a', {slot: 'candidate', text: 'candidate in a ref'}),
-      () => note('recon-y', {slot: 'facts', text: 'second challenge appears'}),
-    ]) {
-      await write();
-      const next = await prepare(service, 'root', {placement: 'tool.execute.after', callID: `cd${++step}`, visibleVersion: visible});
-      const d = body(next.text);
-      expect(d.mode).toBe('delta');
-      view = merge(view, d.workbook);
-      const full = body((await prepare(service, 'root', {placement: 'compacting'})).text).workbook;
-      expect(norm(view)).toEqual(norm(full));
-      visible = next.version;
-    }
     store.close();
   });
 });

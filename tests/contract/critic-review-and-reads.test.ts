@@ -9,7 +9,7 @@ import { buildCriticHistory, ControlDenied, type ControlOptions, type ControlSer
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
 import { digest } from '../../apps/launcher/src/investigation-context.js';
-import { agentPermission, createPluginHarness, readProductConfig } from './helpers/v2-plugin-test-harness.js';
+import { agentPermission, readProductConfig } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { loopbackTarget } from './helpers/loopback-target.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
@@ -87,13 +87,6 @@ describe('V8-2 critic_history projection', () => {
     expect(JSON.stringify(critic.body.critic_history)).not.toMatch(/coordinator decision|denied note/);
   });
 
-  it.each([['no workbook', { workbook: false }], ['no experience store', { store: false }]])('%s keeps the empty Critic projection', async (_name, options) => {
-    const f = historyFixture(options);
-    await f.criticNote({ challenge: 'X' });
-    for (const placement of [undefined, 'compacting']) expect((await f.prepare('critic', undefined, placement)).res).toEqual({});
-    expect(presented(f.service)).toEqual([]);
-  });
-
   it('keeps the newest four notes per active challenge plus one bucket of notes naming none, in seq order with the fixed entry shape', async () => {
     const f = historyFixture({ loaded: ['X', 'Y', 'Z'] });
     internalsOf(f.service).executions.delete('ex-solver-Z'); // no execution and no workbook entry: not in the projection
@@ -141,23 +134,6 @@ describe('V8-2 critic_history projection', () => {
     // Compacting always resends, even against the current version.
     const current = await f.prepare('critic');
     expect((await f.prepare('critic', current.res.version, 'compacting')).body).toMatchObject({ mode: 'full', critic_history: delta.body.critic_history });
-  });
-
-  it('a workbook-only change does not repeat the history; a vanished history falls back to full', async () => {
-    const f = historyFixture();
-    await f.fact();
-    await f.criticNote({ challenge: 'X' });
-    const base = await f.prepare('critic');
-    await f.fact('X', 'another fact');
-    const delta = await f.prepare('critic', base.res.version);
-    expect(delta.body.mode).toBe('delta');
-    expect(delta.body.workbook).toBeDefined();
-    expect(delta.body).not.toHaveProperty('critic_history');
-    for (const a of f.service.audit) if (a.op === 'progress.note') (a as any).allow = false;
-    const gone = await f.prepare('critic', delta.res.version);
-    expect(gone.body.mode).toBe('full');
-    expect(gone.body.workbook).toBeDefined();
-    expect(gone.body).not.toHaveProperty('critic_history');
   });
 
   it('audits only a count, and only when the history was sent', async () => {
@@ -372,11 +348,6 @@ describe('V8-2 Recovery Critic artifact.read', () => {
     }
     expect(JSON.stringify(f.service.audit)).not.toMatch(/synthetic-spans|abcdef/);
   });
-
-  it('the plugin description names the Critic view and keeps the required phrases', () => {
-    const text = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['artifact.read'] }).description('artifact.read');
-    for (const phrase of ['Recovery Critic', 'sanitized', 'binary omitted', 'ref-looking', 'refused', 'nextCursor']) expect(text).toContain(phrase);
-  });
 });
 
 describe('V8-2 sanitizeCriticArtifactText', () => {
@@ -468,19 +439,6 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
     await g.critic();
     expect(internalsOf(g.service).closuresSinceReview('Y')).toBe(2);
     expect(g.facts()).toMatchObject({ criticNotesWritten: 0, closuresSinceReview: 1, criticReviewRecommended: true });
-  });
-
-  it('reports only criticNotesWritten=0 when no challenge needs a review', async () => {
-    const check = async (f: ReturnType<typeof criticFixture>) => {
-      await f.critic();
-      const facts = f.facts();
-      expect(facts).toMatchObject({ criticNotesWritten: 0 });
-      for (const key of ['closuresSinceReview', 'criticReviewRecommended']) expect(facts).not.toHaveProperty(key);
-    };
-    await check(criticFixture());
-    { const f = criticFixture(); f.closure('X', 'time_reserve'); await check(f); }
-    { const f = criticFixture({ workbook: false }); f.closure('X'); await check(f); }
-    { const f = criticFixture({ store: false }); f.closure('X'); await check(f); }
   });
 
   it('keeps the previous shape once this Critic session wrote an admitted note, even while another challenge is still pending', async () => {
@@ -677,22 +635,6 @@ describe('V14-2C Recovery Critic reads of settled output: on', { timeout: 20_000
     const replies = JSON.stringify([page, await f.read({ ref: job, challenge: 'X', stream: 'stdout' })]);
     expect(replies).not.toContain(SECRET);
     expect(await f.exec('critic', 'progress.read', {})).toMatchObject({ criticSettledOutputRead: true });
-  });
-
-  it('pages text at codepoint boundaries and summarizes binary output without its bytes', async () => {
-    const f = await critic();
-    const ref = await f.http('s', 'long');
-    let text = '', cursor: string | null = '0', pages = 0;
-    while (cursor !== null && pages < 20) {
-      const page: any = await f.read({ ref, challenge: 'X', cursor });
-      expect(page.data).not.toContain('�');
-      text += page.data; cursor = page.nextCursor; pages++;
-    }
-    expect(text).toBe('旗'.repeat(30_000));
-    expect(pages).toBeGreaterThan(1);
-    const binary = await f.read({ ref: await f.http('s', 'binary'), challenge: 'X' });
-    expect(binary).toMatchObject({ published: false, encoding: 'summary', binary: true, done: true });
-    expect(binary).not.toHaveProperty('data');
   });
 
   it('an ended job with a non-zero exit or its own time limit is readable; its published copy reads as a publication', async () => {

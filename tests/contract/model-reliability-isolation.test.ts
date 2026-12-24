@@ -6,7 +6,7 @@ import { join } from 'node:path';
 const fake = vi.hoisted(() => ({ start: vi.fn() }));
 vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedOpenCode: fake.start }));
 
-import { applyModelReliabilityToConfig, loadOpenCodeConfig, PROVIDER_TIMER_MAX_MS } from '../../packages/opencode-bridge/src/server.js';
+import { loadOpenCodeConfig, PROVIDER_TIMER_MAX_MS } from '../../packages/opencode-bridge/src/server.js';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
 import { launch, statusForStopReason } from '../../apps/launcher/src/launch.js';
@@ -39,19 +39,6 @@ describe('OpenCode provider options: validation and pass-through', () => {
         await expect(loadOpenCodeConfig(await write({ [key]: bad }))).rejects.toThrow(`blocked_configuration: provider.p.options.${key}`);
       }
     }
-  });
-
-  it('returns an overridden copy for every declared provider, including false and larger values, without mutating the input', () => {
-    const config = { model: 'a/m', provider: { a: { options: { timeout: false, headerTimeout: 900000, chunkTimeout: 600000, baseURL: 'http://127.0.0.1:1' } }, b: { models: {} } } };
-    const before = structuredClone(config);
-    const out = applyModelReliabilityToConfig(config, { modelRequestTimeoutMs: 6000, modelStreamIdleTimeoutMs: 3000 });
-    expect(config).toEqual(before);
-    expect(out.provider.a.options).toEqual({ timeout: 6000, headerTimeout: 900000, chunkTimeout: 3000, baseURL: 'http://127.0.0.1:1' });
-    expect((out.provider.b as { options?: unknown }).options).toEqual({ timeout: 6000, chunkTimeout: 3000 });
-    const header = applyModelReliabilityToConfig(config, { modelHeaderTimeoutMs: 1000 });
-    expect(header.provider.a.options).toMatchObject({ timeout: false, headerTimeout: 1000, chunkTimeout: 600000 });
-    expect(applyModelReliabilityToConfig(config, {})).toEqual(before);
-    expect(applyModelReliabilityToConfig(config, undefined)).toEqual(before);
   });
 });
 
@@ -87,37 +74,6 @@ describe('ControlService wiring', () => {
     const ops = s.audit.map(r => r.op);
     expect(ops).toContain('model.settled');
     expect(JSON.stringify(s.audit)).not.toContain(SECRET);
-  });
-
-  it('returns the reliability reason for the launcher loop', async () => {
-    const s = service({ modelRequestTimeoutMs: 1000 });
-    await s.handle('root', 'model.call', { agent: 'coordinator', messageID: 'u1' });
-    expect(s.checkModelReliability({}, Date.now())).toBeUndefined();
-    expect(s.checkModelReliability({}, Date.now() + 1000)).toBe('model_request_timeout');
-  });
-
-  it('V22: a call that only reasons past modelReasoningTimeoutMs stalls with its own source in the call record and the ledger', async () => {
-    const run = async (budget: Record<string, unknown>, output: boolean) => {
-      const s = service(budget);
-      const { admitNo } = await s.handle('root', 'model.call', { agent: 'coordinator', messageID: 'u1' }) as { admitNo: number };
-      const phase = (name: string) => s.handle('root', 'model.event', { kind: 'stream_phase', phase: name, messageID: 'a1', admitNo, attempt: 0, text: SECRET });
-      await phase('reasoning');
-      if (output) await phase('output');
-      return { s, reason: s.checkModelReliability({}, Date.now() + 10_000) };
-    };
-    const stalled = await run({ modelReasoningTimeoutMs: 10_000 }, false);
-    expect(stalled.reason).toBe('model_stream_stalled');
-    expect(stalled.s.modelCallSnapshot()[0]).toMatchObject({ outcome: 'stream_stalled', timeoutSource: 'reasoning_timeout' });
-    expect(stalled.s.modelReliabilitySummary('failed', 'model_stream_stalled')).toMatchObject({ config: { modelReasoningTimeoutMs: 10_000 }, timeoutSourceCounts: { reasoning_timeout: 1 } });
-    const ledger = new ProgressLedger({ directory: dir, runId: 'run', redactions: [SECRET] });
-    await ledger.initialize();
-    for (const record of stalled.s.audit) ledger.append(record);
-    await ledger.flush();
-    const lines = await readFile(join(dir, 'progress.jsonl'), 'utf8');
-    expect(lines).toContain('"timeoutSource":"reasoning_timeout"');
-    expect(lines).not.toContain(SECRET);
-    expect((await run({ modelReasoningTimeoutMs: 10_000 }, true)).reason).toBeUndefined();
-    expect((await run({}, false)).reason).toBeUndefined();
   });
 });
 

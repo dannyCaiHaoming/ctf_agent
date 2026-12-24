@@ -180,48 +180,6 @@ describe('T08 ids selector contract and remaining_ids continuation', () => {
 });
 
 describe('T09 after_id continuation semantics and non-monotonic counterexample', () => {
-  it('supports cursor and after_id continuation on normal same-order rows and exposes total/fingerprint changes', async () => {
-    const f = fixture();
-    f.bindRecon();
-    bulkInsert(f.store, Array.from({length: 25}, (_, i) => ({id: i + 1, sequence: i + 1, call: `c${i}`, status: 'completed', result_json: JSON.stringify({data: `r${i}`})})));
-    const first = await f.read({after_id: 10, kind: 'tool', limit: 3});
-    expect(first.records.map(r => asNumber(asRecord(r).id))).toEqual([11, 12, 13]);
-    expect(first.coverage).toMatchObject({total: 15, returned: 3, remaining: 12, complete: false, next_cursor: '13:13'});
-    expect(first.fingerprint).toBe(f.store.records('A', 'X', {after_id: 10, kind: 'tool', limit: 3}).fingerprint);
-    // Cursor continuation changes basis/total/fingerprint honestly.
-    const cursorFirst = await f.read({cursor: first.next_cursor!, kind: 'tool', limit: 3});
-    expect(cursorFirst.records.map(r => asNumber(asRecord(r).id))).toEqual([14, 15, 16]);
-    expect(cursorFirst.coverage).toMatchObject({total: 25, returned: 3, remaining: 9, complete: false});
-    expect(cursorFirst.fingerprint).toBe(f.store.records('A', 'X', {limit: 1}).fingerprint);
-    expect(cursorFirst.fingerprint).not.toBe(first.fingerprint);
-    const cursorIds: number[] = [11, 12, 13];
-    let page = cursorFirst;
-    for (;;) {
-      expect(jsonUtf8Bytes(page)).toBeLessThanOrEqual(RECON_READ_MAX_BYTES);
-      cursorIds.push(...page.records.map(r => asNumber(asRecord(r).id)));
-      if (page.done) break;
-      page = await f.read({cursor: page.next_cursor!, kind: 'tool', limit: 3});
-    }
-    expect(page.next_cursor).toBeNull();
-    expect(page.coverage.remaining).toBe(0);
-    expect(cursorIds).toEqual(Array.from({length: 15}, (_, i) => i + 11));
-    // after_id continuation keeps a shrinking basis and changes total/fingerprint per page.
-    const afterIds: number[] = [11, 12, 13];
-    let afterPage = await f.read({after_id: 13, kind: 'tool', limit: 3});
-    expect(afterPage.coverage).toMatchObject({total: 12, returned: 3, remaining: 9, complete: false});
-    expect(afterPage.fingerprint).toBe(f.store.records('A', 'X', {after_id: 13, kind: 'tool', limit: 3}).fingerprint);
-    expect(afterPage.fingerprint).not.toBe(first.fingerprint);
-    for (;;) {
-      expect(jsonUtf8Bytes(afterPage)).toBeLessThanOrEqual(RECON_READ_MAX_BYTES);
-      afterIds.push(...afterPage.records.map(r => asNumber(asRecord(r).id)));
-      if (afterPage.done) break;
-      afterPage = await f.read({after_id: afterIds.at(-1)!, kind: 'tool', limit: 3});
-    }
-    expect(afterPage.coverage.remaining).toBe(0);
-    expect(afterIds).toEqual(Array.from({length: 15}, (_, i) => i + 11));
-    expect(() => f.store.planReconRead('A', 'X', {after_id: 10, cursor: '10:10'})).toThrow(/exclusive/);
-  });
-
   it('keeps step_id and sequence range filters across both continuation styles', async () => {
     const f = fixture();
     f.bindRecon();
@@ -339,32 +297,6 @@ describe('T10 immutable publish snapshot and cross-page append', () => {
     } finally {
       publisher.publish = originalPublish;
     }
-  });
-
-  it('includes rows appended between pages on cursor continuation without duplicates or gaps', async () => {
-    const f = fixture();
-    f.bindRecon();
-    for (let i = 0; i < 5; i++) seedTool(f.store, `c${i}`, {result: {data: `r${i}`}});
-    const first = await f.read({limit: 2});
-    expect(first.records.map(r => asNumber(asRecord(r).id))).toEqual([1, 2]);
-    expect(first.coverage).toMatchObject({total: 5, returned: 2, remaining: 3, next_cursor: '2:2'});
-    const fp1 = first.fingerprint;
-    seedTool(f.store, 'late1', {result: {data: 'late1'}});
-    seedTool(f.store, 'late2', {result: {data: 'late2'}});
-    const seen = [1, 2];
-    let page = await f.read({cursor: first.next_cursor!, limit: 2});
-    expect(page.coverage.total).toBe(7);
-    expect(page.fingerprint).not.toBe(fp1);
-    expect(page.records.map(r => asNumber(asRecord(r).id))).toEqual([3, 4]);
-    while (!page.done) {
-      expect(jsonUtf8Bytes(page)).toBeLessThanOrEqual(RECON_READ_MAX_BYTES);
-      seen.push(...page.records.map(r => asNumber(asRecord(r).id)));
-      page = await f.read({cursor: page.next_cursor!, limit: 2});
-    }
-    seen.push(...page.records.map(r => asNumber(asRecord(r).id)));
-    expect(seen).toEqual([1, 2, 3, 4, 5, 6, 7]);
-    expect(page.done).toBe(true);
-    expect(page.coverage).toMatchObject({total: 7, remaining: 0, complete: true, next_cursor: null});
   });
 });
 

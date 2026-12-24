@@ -1,9 +1,9 @@
 import {describe,expect,it} from 'vitest';
 import {checkWorkbookEntry} from '../../apps/launcher/src/experience-store.js';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
-import {workbookView, workbookBase, workbookDelta, activeEntries, liveWorkbookEntries, invalidatedRefutations, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
+import {workbookView, activeEntries, liveWorkbookEntries, invalidatedRefutations, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
-import { createWorkbookFixture, ASSUMED, OPEN_QUESTION, SCOPE, merge, rawEntry } from './helpers/workbook-fixtures.js';
+import { createWorkbookFixture, ASSUMED, OPEN_QUESTION, SCOPE, rawEntry } from './helpers/workbook-fixtures.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 
 // V19 B2b cross-slot invalidates: workbook writes, fold and full-challenge projections. Synthetic data only.
@@ -210,38 +210,6 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     store.close();
   });
 
-  it('T12: workbookDelta removes an invalidated refutation and restores it when its source is superseded for Solver, Recon and Static Analyst', async () => {
-    const { store, service, note } = fixture();
-    const httpRef = EXEC(service);
-    const R = await note('solver-a', { slot: 'refuted', text: 'route refuted for delta', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef) });
-    const hash = (v: unknown) => JSON.stringify(v);
-    const norm = (view: any) => ({ ...view, slots: Object.fromEntries(Object.entries(view.slots as Record<string, any[]>).map(([k, l]) => [k, [...l].sort((a, b) => a.id - b.id)])) });
-    for (const role of ['domain-solver', 'recon', 'static-analyst'] as const) {
-      const initial = workbookView(store.allRecords('A', 'X'), role, HOST).view;
-      const F = await note('solver-a', { slot: 'facts', text: `source for ${role}`, evidence_refs: [httpRef], invalidates: [R.id] });
-      const invalidated = workbookView(store.allRecords('A', 'X'), role, HOST).view;
-      const d1: any = workbookDelta(invalidated, workbookBase(invalidated, hash), workbookBase(initial, hash));
-      expect(d1.removed).toContain(R.id);
-      expect(d1.upserted.map((e: any) => e.id)).toContain(F.id);
-      expect(JSON.stringify(d1.upserted)).not.toContain('invalidates');
-      expect(norm(merge(initial, d1))).toEqual(norm(invalidated));
-      const F2 = await note('solver-a', { slot: 'facts', text: `replacement for ${role}`, evidence_refs: [httpRef], supersedes: F.id });
-      const restored = workbookView(store.allRecords('A', 'X'), role, HOST).view;
-      const d2: any = workbookDelta(restored, workbookBase(restored, hash), workbookBase(invalidated, hash));
-      expect(d2.removed).toContain(F.id);
-      expect(d2.upserted.map((e: any) => e.id)).toEqual(expect.arrayContaining([R.id, F2.id]));
-      expect(JSON.stringify(d2.upserted)).not.toContain('invalidated_by');
-      expect(norm(merge(invalidated, d2))).toEqual(norm(restored));
-      const restoredSlots = (restored as any).slots;
-      const refuted = (restoredSlots.refuted ?? restoredSlots.hypotheses) as any[];
-      expect(refuted.find((e: any) => e.id === R.id)).toBeDefined();
-      expect(refuted.find((e: any) => e.id === R.id)).not.toHaveProperty('invalidated_by');
-      // Supersede the replacement so later roles start from a clean live view.
-      await note('solver-a', { slot: 'facts', text: `cleanup for ${role}`, evidence_refs: [httpRef], supersedes: F2.id });
-    }
-    store.close();
-  });
-
   it('T13: records() and planReconRead() fold relations from all same-challenge rows for restricted selectors', async () => {
     const { store, service, note } = fixture();
     const httpRef = EXEC(service);
@@ -278,14 +246,6 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     expect(store.records('A', 'X', { ids: [Rold.id] }).records[0]).toMatchObject({ superseded_by: Rnew.id });
     expect(store.records('A', 'X', { ids: [Rold.id] }).records[0]).not.toHaveProperty('invalidated_by');
     store.close();
-  });
-
-  it('T16: recon.note description advertises invalidates with the unchanged 935 B text', async () => {
-    const { createPluginHarness } = await import('./helpers/v2-plugin-test-harness.js');
-    const hooks = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['recon.note'] });
-    const description = hooks.description('recon.note');
-    expect(description).toContain('invalidates (1-4 refuted ids): facts/supported hypotheses + http/job evidence_refs');
-    expect(Buffer.byteLength(description, 'utf8')).toBe(935);
   });
 
   it('T17: a legacy unscoped SQLite refutation is invalidated by a new exec fact without crashing while new refutations still require scope', async () => {

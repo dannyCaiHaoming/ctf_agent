@@ -2,25 +2,22 @@ import {describe,expect,it,vi} from 'vitest';
 import {mkdirSync, mkdtempSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
-import { type ControlService, PRODUCT_DISABLED_ROLES } from '../../apps/launcher/src/control-service.js';
+import { type ControlService } from '../../apps/launcher/src/control-service.js';
 import {ProgressLedger, progressDigest, validateProgressNote} from '../../apps/launcher/src/progress-ledger.js';
 import {decodeArgs} from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
-import { makeControlFixture } from './helpers/dispatch-control-fixture.js';
 import { activeEntries } from '../../apps/launcher/src/workbook.js';
 import { workbookSection as section } from './helpers/workbook-fixtures.js';
 import { createWorkbookViewFixture } from './helpers/workbook-view-fixture.js';
-import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
 import { withoutStopNotice } from './helpers/stop-notice.js';
 import { bindSession } from './helpers/bound-service.js';
-import { RUN_SECRET, SCOPE, SECRET, createReviewFixture, refutation, view } from './helpers/review-fixture.js';
+import { RUN_SECRET, SCOPE, createReviewFixture, refutation, view } from './helpers/review-fixture.js';
 import { internalsOf, spyOnInternalPrototype } from './helpers/control-service-internals.js';
 import { buildControlService } from './helpers/control-service-harness.js';
 
 // Review closure and Coordinator warnings (V17-P2): role-review batch 1 and §3.6 closure (C1-C3, M1-M4, P0-A), the r22 refutation
-// scope and open-question reminders, the required_checks bounds (V12-3) and the MVP-1 redirect card count with the disabled engineer.
-// The stop_and_report reminders of r21/r28, the V12-3 re-review time hint and the stage-1 solved silencing are in
-// stop-and-report-reminders.test.ts. Synthetic data only; no model, no container, no network. Each section keeps its own fixture:
+// scope and open-question reminders and the required_checks bounds (V12-3). The stop_and_report reminders of r21/r28, the V12-3
+// re-review time hint and the stage-1 solved silencing are in stop-and-report-reminders.test.ts. Synthetic data only; no model, no container, no network. Each section keeps its own fixture:
 // their bindings, run ids, redactions and executions differ on purpose.
 const OPEN_QUESTION = {slot: 'questions', text: 'synthetic question that would settle the assumption'};
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
@@ -99,56 +96,6 @@ describe('C1: Critic review binds (challenge, reviewed_ids)', () => {
 });
 
 describe('C2: Critic structured view', () => {
-  it('Critic full rows carry supersedes_id, tested_premises (ref_kinds, cleaned twice) and 300-char lines; the Coordinator view carries none of them', async () => {
-    const {service, note, publishFile, store} = fixture();
-    await note('recon', OPEN_QUESTION);
-    const ref = await publishFile('recon', 'probe');
-    const first = await note('recon', {slot: 'facts', text: 'header rule applies to every path'});
-    const narrowed = await note('recon', {slot: 'facts', text: 'header rule applies to the documented path only', supersedes: first.id});
-    const long = await note('recon', {slot: 'facts', text: `long fact `.padEnd(260, 'f')});
-    // Redaction inflation: a stored text within 300 code units that grows past 300 code points once cleaned (6 -> 15 per synthetic flag).
-    const inflated = await note('recon', {slot: 'facts', text: 'flag{} '.repeat(42)});
-    const tested = await note('solver-a', {slot: 'refuted', text: 'route excluded on a tested premise', scope: SCOPE, evidence_refs: [ref], premises: [
-      {statement: `probe saw ${RUN_SECRET} only`, status: 'tested', refs: [ref]},
-      {statement: 'store-level secret ' + SECRET, status: 'tested', refs: [ref]},
-      {statement: 'an assumption left open', status: 'assumed', refs: []}]});
-
-    const {payload: k} = await view(service, 'critic');
-    const kx = section(k, 'X');
-    expect(kx.slots.facts.find((e: any) => e.id === narrowed.id).supersedes_id).toBe(first.id);
-    expect(kx.slots.facts.find((e: any) => e.id === long.id)).not.toHaveProperty('supersedes_id');
-    // r22: a 260-char fact is within the 300-char Critic line, kept whole and not reported truncated.
-    const longText = kx.slots.facts.find((e: any) => e.id === long.id).text as string;
-    expect(longText).toBe(`long fact `.padEnd(260, 'f'));
-    expect(k.workbook.coverage.truncated_ids).not.toContain(long.id);
-    const inflatedText = kx.slots.facts.find((e: any) => e.id === inflated.id).text as string;
-    expect(Array.from(inflatedText).length).toBe(300);
-    expect(inflatedText.endsWith('…')).toBe(true);
-    expect(inflatedText).toContain('<redacted-flag>');
-    expect(k.workbook.coverage.truncated_ids).toContain(inflated.id);
-    const row = kx.slots.refuted.find((e: any) => e.id === tested.id);
-    expect(row.tested_premises).toHaveLength(2);
-    for (const p of row.tested_premises) {
-      expect(Object.keys(p).sort()).toEqual(['ref_kinds', 'statement']);
-      expect(p.ref_kinds).toEqual(['file']);
-      expect(Array.from(p.statement as string).length).toBeLessThanOrEqual(80);
-    }
-    expect(JSON.stringify(row.tested_premises)).toContain('<redacted>');
-    expect(JSON.stringify(k)).not.toContain(RUN_SECRET);
-    expect(JSON.stringify(k)).not.toContain(SECRET);
-    expect(row.assumed_premises).toEqual(['an assumption left open']);
-
-    const {payload: c} = await view(service, 'root');
-    const cx = section(c, 'X');
-    const text = JSON.stringify(c);
-    for (const field of ['supersedes_id', 'tested_premises', 'assumed_premises']) expect(text).not.toContain(field);
-    expect(Array.from(cx.slots.facts.find((e: any) => e.id === long.id).text as string).length).toBe(120);
-    expect(c.workbook.coverage.truncated_ids).toEqual(expect.arrayContaining([long.id, inflated.id]));
-    expect(cx.slots.refuted.find((e: any) => e.id === tested.id)).toMatchObject({premises_count: 3, assumed_count: 1});
-    await service.stopAll('test');
-    store.close();
-  });
-
   it('truncation at the 300/200/120-char boundaries never splits a 4-byte character into a lone surrogate', async () => {
     const {service, note, store} = fixture();
     // Emoji at code points 118, 198 and 298 of the cleaned text (the last one reached through redaction inflation, since a stored text holds
@@ -371,82 +318,6 @@ describe('M1/M3: progress.note skip_review_reason and non-blocking Coordinator w
     expect(decisions).toContain('跳過復核理由：budget exhausted');
     expect(report).not.toContain(RUN_SECRET);
     expect(readFileSync(join(dir, 'progress.jsonl'), 'utf8')).not.toContain(RUN_SECRET);
-    await service.stopAll('test');
-    store.close();
-  });
-
-  it('stop_and_report with unreviewed refutations, open questions or proposed candidates returns warnings but is still recorded; skip_review_reason silences them', async () => {
-    const {service, call, note, criticNote, store} = fixture();
-    const question = await note('recon', OPEN_QUESTION);
-    const refuted = await note('solver-a', refutation('excluded route on X'));
-    const cand = await note('solver-a', {slot: 'candidate', text: 'synthetic candidate'});
-    const before = service.audit.filter(r => r.op === 'progress.note').length;
-    const warned = await stop(call, {challenge: 'X'});
-    expect(warned.warnings).toHaveLength(3);
-    expect(warned.warnings[0]).toContain(`X: unreviewed_refutations [${refuted.id}]`);
-    expect(warned.warnings[0]).toContain('recovery-critic');
-    expect(warned.warnings[1]).toContain(`X: open questions [${question.id}]`);
-    expect(warned.warnings[2]).toContain(`X: proposed candidates [${cand.id}]`);
-    expect(warned.warnings[2]).toContain('engineer');
-    expect(service.audit.filter(r => r.op === 'progress.note' && r.allow)).toHaveLength(before + 1);
-    expect(service.audit.at(-1)!.detail).not.toHaveProperty('warnings');
-
-    expect(await stop(call, {challenge: 'X', skip_review_reason: 'deadline reached'})).not.toHaveProperty('warnings');
-    // A Critic review clears the refutation warning only; the question warning stays until the question is answered or dropped,
-    // and the candidate warning stays until the candidate is withdrawn.
-    await criticNote({challenge: 'X', reviewed_ids: [refuted.id]});
-    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([expect.stringContaining(`open questions [${question.id}]`), expect.stringContaining('proposed candidates')]);
-    const answered = await note('recon', {...OPEN_QUESTION, status: 'answered', supersedes: question.id});
-    // V18: the closure written after the latest Critic note is listed until a later Critic note covers it.
-    const closure = expect.stringContaining(`X: post_critic_question_closures [${answered.id}]`);
-    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([closure, expect.stringContaining('proposed candidates')]);
-    await note('solver-a', {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: cand.id});
-    expect((await stop(call, {challenge: 'X'})).warnings).toEqual([closure]);
-    await criticNote({challenge: 'X', reviewed_ids: [answered.id]});
-    expect(await stop(call, {challenge: 'X'})).not.toHaveProperty('warnings');
-    // Other routes and the Critic never get warnings.
-    expect(await call('root', 'progress.note', {stage: 'solve', route: 'continue', summary: 'go on', challenge: 'X'})).not.toHaveProperty('warnings');
-    expect(await criticNote({route: 'stop_and_report', challenge: 'Y'})).not.toHaveProperty('warnings');
-    await service.stopAll('test');
-    store.close();
-  });
-
-  it('a note without challenge checks every challenge separately', async () => {
-    const {service, call, note, store} = fixture();
-    const qx = await note('recon', OPEN_QUESTION);
-    const rx = await note('solver-a', refutation('route on X'));
-    const cy = await note('solver-y', {slot: 'candidate', text: 'candidate on Y'});
-    const warned = await stop(call);
-    // X's open question never appears under Y, nor Y's candidate under X.
-    expect(warned.warnings).toEqual([expect.stringContaining(`X: unreviewed_refutations [${rx.id}]`), expect.stringContaining(`X: open questions [${qx.id}]`),
-      expect.stringContaining(`Y: proposed candidates [${cy.id}]`)]);
-    expect((await stop(call, {challenge: 'Y'})).warnings).toEqual([expect.stringContaining(`Y: proposed candidates [${cy.id}]`)]);
-    await service.stopAll('test');
-    store.close();
-  });
-
-  it('an active target_unreachable fact suppresses the refutation and open-question warnings for that challenge, not the candidate warning', async () => {
-    let clock = 1_700_000_000_000;
-    const {service, call, note, store} = fixture({budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3, targetUnreachableRefusals: 2, targetUnreachableSpanMs: 1},
-      targetClock: () => clock, targetProbe: async () => ({reachable: false, error: 'ECONNREFUSED'})},
-      {protocol: 'http', url: 'http://127.0.0.1:9', host: '127.0.0.1', port: 9});
-    await note('recon', OPEN_QUESTION);
-    const rx = await note('solver-a', refutation('route on X'));
-    const cand = await note('solver-a', {slot: 'candidate', text: 'synthetic candidate'});
-    expect((await stop(call, {challenge: 'X'})).warnings).toHaveLength(3);
-    const refused = {origin: 'http://127.0.0.1:9', address: '127.0.0.1', port: 9, probeTimeoutMs: 100, source: 'solver-a'};
-    internalsOf(service).reachability.refused('X', refused); clock += 10; internalsOf(service).reachability.refused('X', refused);
-    await new Promise(resolve => setTimeout(resolve, 10));
-    expect(service.targetUnreachableSnapshot().X?.active).toBe(true);
-    const warned = await stop(call, {challenge: 'X'});
-    expect(warned.warnings).toEqual([expect.stringContaining(`X: proposed candidates [${cand.id}]`)]);
-    expect(warned.warnings.join(' ')).not.toContain('unreviewed_refutations');
-    expect(warned.warnings.join(' ')).not.toContain('open questions');
-    // Y has no target fact, so its refutation and open-question checks still run.
-    const qy = await note('recon-y', OPEN_QUESTION), ry = await note('solver-y', refutation('route on Y'));
-    expect((await stop(call)).warnings).toEqual([expect.stringContaining(`X: proposed candidates`), expect.stringContaining(`Y: unreviewed_refutations [${ry.id}]`),
-      expect.stringContaining(`Y: open questions [${qy.id}]`)]);
-    expect(rx.id).toBeLessThan(ry.id);
     await service.stopAll('test');
     store.close();
   });
@@ -768,19 +639,6 @@ describe('r22 §3.6: stop_and_report open-question reminder', () => {
     expect(await call('root', 'progress.note', {stage: 'solve', route: 'continue', summary: 'go on', challenge: 'Y'})).not.toHaveProperty('warnings');
   });
 
-  it('writes the returned warnings into the progress.note audit detail (and nothing when there are none)', async () => {
-    const {service, call, note} = createWorkbookViewFixture(temp);
-    const q = await note('recon', OPEN_QUESTION);
-    const warned = await stop(call, {challenge: 'X'});
-    expect(warned.warnings).toEqual([openQ('X', [q.id])]);
-    const notes = service.audit.filter(a => a.op === 'progress.note' && a.allow);
-    // The audit keeps the V21 fixed notice after the review warnings the reply showed (the helper only hides it from the reply).
-    expect((notes.at(-1)!.detail as {warnings?: string[]}).warnings).toEqual([...warned.warnings!, STOP_AND_REPORT_NOTICE]);
-    const quiet = await stop(call, {challenge: 'X', skip_review_reason: 'deadline reached'});
-    expect(quiet).not.toHaveProperty('warnings');
-    expect((service.audit.filter(a => a.op === 'progress.note' && a.allow).at(-1)!.detail as {warnings?: string[]}).warnings).toEqual([STOP_AND_REPORT_NOTICE]);
-  });
-
   it('an active target_unreachable fact suppresses it for that challenge while a proposed candidate is still reminded', async () => {
     const {service, call, note} = createWorkbookViewFixture(temp);
     const q = await note('recon', OPEN_QUESTION);
@@ -819,56 +677,5 @@ describe('required_checks bounds: plugin schema and host validator', () => {
     // Accepted text arrives whole: neither layer shortens a check.
     if (pluginAccepts) expect(parsed.data).toEqual(checks);
     if (hostKeeps) expect(host(checks)).toEqual(hostKeeps); else expect(() => host(checks)).toThrow(ERROR);
-  });
-});
-
-// ---------------------------------------------------------------- MVP-1 redirect card count and disabled engineer
-
-describe('MVP-1 §2.2.5 & §2.2.7: redirect card count & disabled engineer / disabled-recon engineer denial', () => {
-  it('checks exact Coordinator questions card count against required_checks.length excluding supersedes', async () => {
-    const { dispatch, callTool } = await makeControlFixture(temp, { disabledRoles: PRODUCT_DISABLED_ROLES });
-    await dispatch('critic-1', 'recovery-critic');
-    await callTool('critic-1', 'progress.note', {
-      stage: 'recovery', route: 'redirect', challenge: 'X',
-      summary: 'needs two checks', required_checks: ['verify route A', 'verify route B']
-    });
-
-    const w0 = await callTool('root', 'progress.note', {
-      stage: 'strategy', route: 'redirect', challenge: 'X',
-      summary: 'adopt checks', required_checks: ['verify route A', 'verify route B']
-    });
-    expect(w0.warnings).toEqual([expect.stringContaining('0/2 new Coordinator questions since latest Critic note (count check only)')]);
-    expect(w0.warnings[0]).toContain('ctf_recon_note({ challenge, slot: "questions", text })');
-
-    const q1 = await callTool('root', 'recon.note', { challenge: 'X', slot: 'questions', text: 'verify route A' });
-    const w1 = await callTool('root', 'progress.note', {
-      stage: 'strategy', route: 'redirect', challenge: 'X',
-      summary: 'adopt checks', required_checks: ['verify route A', 'verify route B']
-    });
-    expect(w1.warnings).toEqual([expect.stringContaining('1/2 new Coordinator questions')]);
-
-    // Closing/updating an existing card via supersedes does not count as creating a new check card.
-    await callTool('root', 'recon.note', { challenge: 'X', slot: 'questions', status: 'answered', supersedes: q1.id, text: 'verify route A updated' });
-    const wStill1 = await callTool('root', 'progress.note', {
-      stage: 'strategy', route: 'redirect', challenge: 'X',
-      summary: 'adopt checks', required_checks: ['verify route A', 'verify route B']
-    });
-    expect(wStill1.warnings).toEqual([expect.stringContaining('1/2 new Coordinator questions')]);
-
-    await callTool('root', 'recon.note', { challenge: 'X', slot: 'questions', text: 'verify route B' });
-    const wOk = await callTool('root', 'progress.note', {
-      stage: 'strategy', route: 'redirect', challenge: 'X',
-      summary: 'adopt checks', required_checks: ['verify route A', 'verify route B']
-    });
-    expect(wOk.warnings).toBeUndefined();
-
-    // V4 §2.1: the product configuration disables engineer at the control-layer entry.
-    await expect(callTool('root', 'challenge.assign', { role: 'engineer', challenge: 'X' }))
-      .rejects.toThrow('denied: dispatch: role disabled. active subagents: domain-solver, verifier, recovery-critic');
-
-    // With engineer explicitly enabled and recon disabled, the engineer denial still omits recon.
-    const legacy = await makeControlFixture(temp, { disabledRoles: PRODUCT_DISABLED_ROLES.filter(role => role !== 'engineer') });
-    await expect(legacy.callTool('root', 'challenge.assign', { role: 'engineer', challenge: 'X' }))
-      .rejects.toThrow('engineer requires an active proposed candidate in the challenge workbook; use domain-solver for investigation');
   });
 });

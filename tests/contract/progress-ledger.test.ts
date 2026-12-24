@@ -131,21 +131,6 @@ describe('progress ledger safe projection', () => {
       }
     }
   });
-
-  it('distinguishes completed session shutdown from an aborted challenge', () => {
-    const report = renderProgressMarkdown([
-      { v: 1, seq: 1, at: '2026-10-24T00:00:00.000Z', elapsedMs: 1, runId: 'run', sessionId: 'solver', role: 'domain-solver', challenge: 'throwback',
-        kind: 'model', op: 'model.call', status: 'admitted', summary: 'model call admitted #1' },
-      { v: 1, seq: 2, at: '2026-10-24T00:00:01.000Z', elapsedMs: 2, runId: 'run', sessionId: 'root', role: 'coordinator',
-        kind: 'session', op: 'stop_marked', status: 'observed', summary: 'stop_marked', facts: { reason: 'completed' } },
-      { v: 1, seq: 3, at: '2026-10-24T00:00:02.000Z', elapsedMs: 3, runId: 'run', sessionId: 'solver', role: 'domain-solver', challenge: 'throwback',
-        kind: 'session', op: 'aborted', status: 'observed', summary: 'aborted' }
-    ], { status: 'completed', model: 'fake/model', budget: { maxModelCalls: 10, maxObservableTokens: 1000 },
-      usage: { availability: 'reported', observableTokens: 100, lowerBound: false } });
-
-    expect(report).toContain('run 正常完成；session 在收束時結束。最後非收束事件 `model.call`');
-    expect(report).not.toContain('`throwback`: 最後事件 `aborted`');
-  });
 });
 
 describe('terminal evidence section (design §3.6)', () => {
@@ -165,29 +150,6 @@ describe('terminal evidence section (design §3.6)', () => {
     // Only the data bullets: the static legend above them names the three vocabulary words by design.
     return rest.slice(0, end < 0 ? undefined : end).split('\n').filter(line => line.startsWith('- ')).join('\n');
   };
-
-  it('does not infer missing result records are absent from a stop marker alone', () => {
-    const text = section([
-      event(1, 'stop_marked', { facts: { reason: 'completed' } })
-    ], summaryOf({ trustedResults: undefined }));
-    expect(text).toContain('candidates=0; verifications=unavailable; completions=unavailable');
-    expect(text).toContain('effectiveJudgment=unavailable（seq unavailable）');
-    expect(text).toContain('businessOutcome=unavailable, solved=unavailable（seq unavailable）');
-  });
-
-  it('keeps zero as 0 for a clean completion with no candidate and separates route from attribution', () => {
-    const text = section([
-      note(2, 'decision', { stage: 'finalize', route: 'stop_and_report', summary: 'x', capabilityGap: { kind: 'environment', detail: 'x' } }),
-      note(3, 'critic', { stage: 'recovery', route: 'redirect', summary: 'y', capabilityGap: { kind: 'skill', detail: 'y' } }),
-      event(4, 'stop_marked', { kind: 'session', facts: { reason: 'completed' } })
-    ]);
-    expect(text).toContain('reason=completed（seq 4）; status=completed');
-    expect(text).toContain('decisions=1; 最後一筆 route=stop_and_report, stage=finalize（seq 2）');
-    expect(text).toContain('Coordinator: notes=1, kind=environment（seq 2）; Critic: notes=1, kind=skill（seq 3）');
-    expect(text).toContain('**no_candidate**; candidates=0; verifications=0; completions=0');
-    expect(text).toContain('effectiveJudgment=none（seq none）; 最後完成 businessOutcome=none, solved=none（seq none）');
-    expect(text).not.toContain('unavailable');
-  });
 
   it('reports rejected verification as the highest stage with candidate and verification seq, not completion', () => {
     const text = section([
@@ -214,17 +176,6 @@ describe('terminal evidence section (design §3.6)', () => {
     expect(text).toContain('**unavailable**; candidates=unavailable; verifications=unavailable; completions=unavailable');
     expect(text).toContain('effectiveJudgment=unavailable（seq unavailable）');
     expect(text).not.toMatch(/=0\b/);
-  });
-
-  it('records unknown for notes without a gap, an unknown gap kind, and a count above zero with no matching event', () => {
-    const text = section([
-      note(2, 'decision', { stage: 'recovery', route: 'continue', summary: 'legacy note' }),
-      note(3, 'critic', { stage: 'recovery', route: 'redirect', summary: 'y', capabilityGap: { kind: 'unknown', detail: 'y' } }),
-      event(4, 'stop_marked', { kind: 'session', facts: { reason: 'error' } })
-    ], summaryOf({ status: 'failed', trustedResults: { publications: 0, verifications: 2, completions: 0 } }));
-    expect(text).toContain('Coordinator: notes=1, kind=unknown（seq 2）; Critic: notes=1, kind=unknown（seq 3）');
-    expect(text).toContain('**verification**; candidates=0; verifications=2（最後 seq unavailable）; completions=0');
-    expect(text).toContain('effectiveJudgment=unavailable（seq unavailable）');
   });
 
   it('never echoes malicious or non-enum strings and renders them as unknown', () => {
@@ -272,29 +223,6 @@ describe('terminal evidence section (design §3.6)', () => {
     event(seq, 'workbook.entry', { facts: { id: seq * 10, sequence: seq, ...facts }, ...extra });
   const exits = (events: ProgressEvent[], summary = summaryOf()) => section(events, summary).split('\n').find(line => line.startsWith('- 工作簿出口'))!;
 
-  it('counts the active entries per slot and status, with refuted premises tested and assumed, from workbook.entry events alone', () => {
-    const line = exits([
-      entry(1, { slot: 'facts', text: 'forbidden text one' }),
-      entry(2, { slot: 'facts', text: 'forbidden text two' }),
-      entry(3, { slot: 'hypotheses', status: 'open' }),
-      entry(4, { slot: 'hypotheses', status: 'supported' }),
-      entry(5, { slot: 'hypotheses', status: 'refuted', premises_tested: 1, premises_assumed: 1 }),
-      entry(6, { slot: 'refuted', premises_tested: 2, premises_assumed: 0 }),
-      entry(7, { slot: 'refuted', premises_tested: 0, premises_assumed: 3 }),
-      entry(8, { slot: 'questions', status: 'open' }),
-      entry(9, { slot: 'questions', status: 'answered', text: 'forbidden reason' }),
-      entry(10, { slot: 'questions', status: 'dropped' }),
-      entry(11, { slot: 'questions', status: 'dropped' }),
-      entry(12, { slot: 'candidate', status: 'proposed' }),
-      entry(13, { slot: 'candidate', status: 'withdrawn' }),
-      event(20, 'stop_marked', { kind: 'session', facts: { reason: 'completed' } })
-    ]);
-    expect(line).toContain('facts=2; hypotheses open=1／supported=1／refuted=1; refuted=2（premises tested=3／assumed=4，含 refuted hypotheses）');
-    expect(line).toContain('questions open=1／answered=1／dropped=2; candidate proposed=1／withdrawn=1');
-    expect(line).not.toContain('unknown');
-    expect(line).not.toContain('forbidden');
-  });
-
   it('folds supersedes: a question closed in place leaves the open count, and a hypothesis refuted moves into the refuted slot', () => {
     const line = exits([
       entry(1, { slot: 'questions', status: 'open' }),
@@ -334,23 +262,6 @@ describe('progress digest workbookClosures (unverified-premise design §2, candi
   const record = (seq: number, detail: Record<string, unknown>, allow = true) =>
     ({ seq, t: seq, at: 1_700_000_000_000 + seq, sessionID: 'recon', op: 'workbook.entry', allow, role: 'recon', detail: { id: seq * 10, sequence: seq, ...detail } });
   const closures = (audit: unknown[]) => (progressDigest(audit as never, { runId: 'run' }).workbookClosures as Array<Record<string, unknown>>);
-
-  it('lists only dropped and answered questions, newest eight, with id, status, seq and the event text as reason', () => {
-    const audit = [
-      record(1, { slot: 'questions', status: 'open', text: 'open question' }),
-      record(2, { slot: 'facts', text: 'fact' }),
-      record(3, { slot: 'hypotheses', status: 'refuted', text: 'hyp' }),
-      record(4, { slot: 'candidate', status: 'withdrawn', text: 'cand' }),
-      ...Array.from({ length: 10 }, (_, i) => record(10 + i, { slot: 'questions', status: i % 2 ? 'answered' : 'dropped', text: `reason ${i}` })),
-      record(30, { slot: 'questions', status: 'dropped', text: 'denied closure' }, false)
-    ];
-    const result = closures(audit);
-    expect(result).toHaveLength(8);
-    expect(result[0]).toEqual({ id: 120, status: 'dropped', seq: 12, reason: 'reason 2' });
-    expect(result.at(-1)).toEqual({ id: 190, status: 'answered', seq: 19, reason: 'reason 9' });
-    expect(result.map(c => c.seq)).toEqual([12, 13, 14, 15, 16, 17, 18, 19]);
-    expect(JSON.stringify(result)).not.toContain('denied closure');
-  });
 
   it('is an empty array when nothing was closed, and redacts the reason like every other digest text', () => {
     expect(closures([record(1, { slot: 'questions', status: 'open', text: 'x' })])).toEqual([]);

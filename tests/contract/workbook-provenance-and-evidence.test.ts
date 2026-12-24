@@ -38,30 +38,6 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     return ids;
   }
 
-  it('lists the newest 8 closed questions with id, status and cleaned truncated text; closed entries stay out of the slots', async () => {
-    const {store, note} = fixture();
-    const open = await note('recon', {slot: 'questions', text: 'still open'});
-    const ids = await closeQuestions(note, 10, i => `closed ${i} SYNTH-TOKEN ${'t'.repeat(200)}`);
-    const p = critic(store, t => t.split('SYNTH-TOKEN').join('<redacted>'));
-    const closed = challenge(p).closed_questions;
-    expect(closed).toHaveLength(8);
-    expect(closed.map((q: any) => q.id)).toEqual(ids.slice(-8));
-    expect(closed.map((q: any) => q.status)).toEqual(ids.slice(-8).map((_, k) => (k + 2) % 2 ? 'answered' : 'dropped'));
-    for (const q of closed) {
-      expect(Object.keys(q).sort()).toEqual(['id', 'status', 'text']);
-      // r22: closed-question lines are capped at 200 code points (CRITIC_CLOSED_QUESTION_LINE).
-      expect(Array.from(q.text as string).length).toBe(200);
-      expect(q.text).toContain('<redacted>');
-      expect(q.text).not.toContain('SYNTH-TOKEN');
-      expect((q.text as string).endsWith('…')).toBe(true);
-    }
-    // Closed questions are never slot entries; the open one is.
-    expect(challenge(p).slots.questions.map((e: any) => e.id)).toEqual([open.id]);
-    expect(p.included_ids).toEqual([open.id]);
-    expect(p.chars).toBeLessThanOrEqual(12000);
-    store.close();
-  });
-
   it('keeps a short closed question whole and omits the field when nothing is closed', async () => {
     const {store, note} = fixture();
     await note('recon', {slot: 'questions', text: 'only open'});
@@ -82,30 +58,6 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     expect(challenge(critic(store))).toHaveProperty('closed_questions');
     expect(challenge(coordinator(store))).not.toHaveProperty('closed_questions');
     expect(JSON.stringify(coordinator(store).view)).not.toContain('closed_questions');
-    store.close();
-  });
-
-  it('stays within 12000 characters under 12 closures plus 24 dense refuted entries, with slots and premise counts unchanged in kind', async () => {
-    const {service, note, store} = fixture();
-    await note('recon', OPEN_QUESTION);
-    const dense = Array.from({length: 4}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []}));
-    for (let i = 0; i < 24; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), scope: SCOPE, premises: dense});
-    const ids = await closeQuestions(note, 12, i => `closure ${i} `.padEnd(200, 'c'));
-    const p = critic(store);
-    expect(p.chars).toBeLessThanOrEqual(12000);
-    expect(p.view.coverage.max_chars).toBe(12000);
-    expect(challenge(p).closed_questions.map((q: any) => q.id)).toEqual(ids.slice(-8));
-    expect(p.view.coverage).not.toHaveProperty('capacity_shortfall');
-    const slots = challenge(p).slots;
-    expect(slots.questions).toHaveLength(1);
-    for (const id of ids) expect(p.included_ids).not.toContain(id);
-    expect(slots.refuted.length).toBeGreaterThan(0);
-    for (const e of slots.refuted) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
-    // The Coordinator's own view is unaffected by the closures.
-    const c = coordinator(store);
-    expect(c.chars).toBeLessThanOrEqual(8000);
-    expect(JSON.stringify(c.view)).not.toContain('closure 11');
-    await service.stopAll('test');
     store.close();
   });
 });
@@ -312,142 +264,6 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(kx.slots.hypotheses.find((e: any) => e.id === execBacked.id).evidence_meta).toEqual([
       {ref: jobRef, kind: 'job', published: true, readable: true}, {ref: fileRef, kind: 'file', published: true, readable: true}]);
     expect(coord.projection.text).not.toContain('evidence_meta');
-
-    await service.stopAll('test');
-    store.close();
-  });
-
-  it('Gap 4 & Gap 5: marks pre_critic_refs chronology, surfaces unreviewed_refutations across deltas, and clears them on Critic progress.note', async () => {
-    const {store, service, note} = fixture();
-    withCritic(service);
-    const oldScanRef = await publishJob(service, 'old-scan');
-    const firstRefuted = await note('solver-a', {
-      slot: 'refuted', text: 'pre-critic exclusion citing old scan', scope: SCOPE,
-      evidence_refs: [oldScanRef], premises: [{statement: 'old scan tested', status: 'tested', refs: [oldScanRef]}]
-    });
-
-    // Before any Critic progress.note, firstRefuted appears in unreviewed_refutations, without pre_critic_refs.
-    const c1 = await coordinatorView(service, {messageID: 'cu-1', placement: 'chat.message'});
-    expect(section(c1.payload, 'X').unreviewed_refutations).toEqual([firstRefuted.id]);
-    expect(section(c1.payload, 'X').slots.refuted.find((e: any) => e.id === firstRefuted.id)).not.toHaveProperty('pre_critic_refs');
-    const k1 = await criticView(service, {messageID: 'ku-1', placement: 'chat.message'});
-    expect(section(k1.payload, 'X').unreviewed_refutations).toEqual([firstRefuted.id]);
-
-    // Critic writes progress.note -> firstRefuted is now reviewed; unreviewed_refutations disappears via delta.
-    await service.handle('critic', 'tool.execute', {
-      tool: 'progress.note', callID: 'cpn-1', messageID: 'cpm-1',
-      args: {stage: 'recovery', route: 'redirect', summary: 're-verify predicate before relying on scan'}
-    });
-    const c2 = await coordinatorView(service, {placement: 'tool.execute.after', callID: 'cd-2', visibleVersion: c1.projection.version});
-    expect(c2.payload.mode).toBe('delta');
-    expect(c2.payload.workbook.challenges.find((c: any) => c.challenge === 'X')).not.toHaveProperty('unreviewed_refutations');
-
-    // Publish post-Critic disassembly evidence, then write new refutation citing BOTH pre-Critic scan and post-Critic read!
-    const postCriticRef = await publishFile(service, 'post-critic-disasm');
-    const mixedNew = await note('solver-a', {
-      slot: 'refuted', text: 'new exclusion still built on pre-critic scan', scope: SCOPE,
-      evidence_refs: [oldScanRef, postCriticRef],
-      premises: [{statement: 'combined prior scan and new read', status: 'tested', refs: [oldScanRef, postCriticRef]}]
-    });
-    const cleanNew = await note('solver-a', {
-      slot: 'hypotheses', text: 'clean post-critic refutation using new evidence only', status: 'refuted', scope: SCOPE,
-      evidence_refs: [postCriticRef], premises: [{statement: 'only post-critic check', status: 'tested', refs: [postCriticRef]}]
-    });
-
-    const c3 = await coordinatorView(service, {placement: 'tool.execute.after', callID: 'cd-3', visibleVersion: c2.projection.version});
-    expect(c3.payload.mode).toBe('delta');
-    expect(c3.payload.workbook.challenges.find((c: any) => c.challenge === 'X').unreviewed_refutations).toEqual([mixedNew.id, cleanNew.id]);
-    const upsertedMixed = c3.payload.workbook.upserted.find((e: any) => e.id === mixedNew.id);
-    const upsertedClean = c3.payload.workbook.upserted.find((e: any) => e.id === cleanNew.id);
-    expect(upsertedMixed.pre_critic_refs).toBe(1);
-    expect(upsertedClean).not.toHaveProperty('pre_critic_refs');
-
-    const kFull = await criticView(service, {placement: 'compacting'});
-    expect(section(kFull.payload, 'X').unreviewed_refutations).toEqual([mixedNew.id, cleanNew.id]);
-    expect(section(kFull.payload, 'X').slots.refuted.find((e: any) => e.id === mixedNew.id).pre_critic_refs).toBe(1);
-
-    // Superseding a post-Critic refutation removes the superseded id and keeps the newest active id.
-    const replaced = await note('solver-a', {
-      slot: 'refuted', text: 'replaced post-critic exclusion', scope: SCOPE, supersedes: mixedNew.id,
-      evidence_refs: [postCriticRef], premises: [{statement: 'updated', status: 'tested', refs: [postCriticRef]}]
-    });
-    const c4 = await coordinatorView(service, {placement: 'compacting'});
-    expect(section(c4.payload, 'X').unreviewed_refutations).toEqual([cleanNew.id, replaced.id]);
-
-    // A second Critic progress.note clears both remaining unreviewed refutations.
-    await service.handle('critic', 'tool.execute', {
-      tool: 'progress.note', callID: 'cpn-2', messageID: 'cpm-2',
-      args: {stage: 'recovery', route: 'continue', summary: 'reviewed updated refutations'}
-    });
-    const c5 = await coordinatorView(service, {placement: 'compacting'});
-    expect(section(c5.payload, 'X')).not.toHaveProperty('unreviewed_refutations');
-
-    await service.stopAll('test');
-    store.close();
-  });
-
-  it('worst-case pressure with scope, test, provenance, pre_critic_refs, and 12 closures keeps the Coordinator view <= 8000 and the Critic view <= 12000 chars', async () => {
-    const {store, service, note} = fixture();
-    withCritic(service);
-    await note('recon', OPEN_QUESTION);
-    const staticRef = await publishFile(service, 'pre-critic-static');
-    await service.handle('critic', 'tool.execute', {
-      tool: 'progress.note', callID: 'cpn-stress', messageID: 'cpm-stress',
-      args: {stage: 'recovery', route: 'redirect', summary: 'baseline critic review'}
-    });
-    await note('solver-a', {slot: 'hypotheses', text: 'open hypothesis with test'.padEnd(180, 'h'), status: 'open', test: 'if true see response A; if false see baseline response B'.padEnd(200, 't'), scope: 'branch B only'});
-    const densePremises = [
-      ...Array.from({length: 3}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: [] as string[]})),
-      {statement: 'static non-exec tested premise'.padEnd(80, 't'), status: 'tested', refs: [staticRef]}
-    ];
-    for (let i = 0; i < 24; i++) {
-      await note('solver-a', {
-        slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), scope: `filtered subset ${i} `.padEnd(160, 's'),
-        evidence_refs: [staticRef], premises: densePremises
-      });
-    }
-    for (let i = 0; i < 12; i++) {
-      const q = await note('recon', {slot: 'questions', text: `question ${i}`});
-      await note('recon', {slot: 'questions', text: `closure ${i} `.padEnd(200, 'c'), status: i % 2 ? 'answered' : 'dropped', supersedes: q.id});
-    }
-
-    const critic = await criticView(service, {placement: 'compacting'});
-    const coord = await coordinatorView(service, {placement: 'compacting'});
-    expect(critic.projection.text.length).toBeLessThanOrEqual(12200); // payload + envelope header
-    expect(critic.payload.workbook.coverage.max_chars).toBe(12000);
-    expect(coord.payload.workbook.coverage.max_chars).toBe(8000);
-    const criticChars = JSON.stringify(critic.payload.workbook).length, coordChars = JSON.stringify(coord.payload.workbook).length;
-    const state = (w: any) => `collapsed=[${w.coverage.collapsed}] short=${w.coverage.short_ids.length} omitted=${w.coverage.omitted_ids.length} truncated=${w.coverage.truncated_ids.length}`;
-    console.log(`[single-challenge worst case] critic workbook chars=${criticChars} (${state(critic.payload.workbook)}), coordinator workbook chars=${coordChars} (${state(coord.payload.workbook)})`);
-    expect(criticChars).toBeLessThanOrEqual(12000);
-    expect(coordChars).toBeLessThanOrEqual(8000);
-    expect(critic.payload.workbook.coverage).not.toHaveProperty('capacity_shortfall');
-    expect(coord.payload.workbook.coverage).not.toHaveProperty('capacity_shortfall');
-
-    const kx = section(critic.payload, 'X');
-    expect(kx.unreviewed_refutations).toHaveLength(16);
-    expect(kx.slots.hypotheses[0]).toMatchObject({test: expect.any(String)});
-    for (const e of kx.slots.refuted) expect(e).toMatchObject({premises_count: 4, assumed_count: 3, tested_non_exec_count: 1, pre_critic_refs: 1});
-    // r22: Critic short rows (named by coverage.short_ids) keep an 80-code-point one-line prefix marked truncated and flag a dropped scope;
-    // a candidate short row never carries text, and a hypothesis short row keeps has_test.
-    const criticShort = new Set<number>(critic.payload.workbook.coverage.short_ids);
-    expect(criticShort.size).toBeGreaterThan(0);
-    for (const [slot, list] of Object.entries(kx.slots) as [string, any[]][]) for (const e of list) {
-      if (!criticShort.has(e.id)) continue;
-      expect(e).not.toHaveProperty('scope');
-      if (slot === 'candidate') { expect(e).not.toHaveProperty('text'); continue; }
-      expect(e.truncated).toBe(true);
-      expect(Array.from(e.text as string).length).toBeLessThanOrEqual(80);
-      if (slot === 'refuted') expect(e.scope_truncated).toBe(true);
-    }
-    const cx = section(coord.payload, 'X');
-    expect(cx.slots.hypotheses[0]).toMatchObject({has_test: true});
-    expect(cx.slots.hypotheses[0]).not.toHaveProperty('test');
-    for (const e of cx.slots.refuted) {
-      expect(e).toMatchObject({premises_count: 4, assumed_count: 3, tested_non_exec_count: 1, pre_critic_refs: 1});
-      expect(e).not.toHaveProperty('scope');
-      expect(e).not.toHaveProperty('ref_kinds');
-    }
 
     await service.stopAll('test');
     store.close();

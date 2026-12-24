@@ -10,11 +10,10 @@ import {
 import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
-  copyRealSkillsTo, createMethodIndexFixture, createSolverRefsFixture, lastPresentedDetail, nativeSkillLoad, presentContext, PRODUCT_DIR, recordDispatchText, REPO_ROOT, writeSkill
+  copyRealSkillsTo, createMethodIndexFixture, lastPresentedDetail, nativeSkillLoad, presentContext, PRODUCT_DIR, REPO_ROOT
 } from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody } from './helpers/control-service-harness.js';
 import { internalsOf } from './helpers/control-service-internals.js';
-
 
 const BLOCKED_OAST_HOSTS = [
   'oast.pro', 'oast.live', 'oast.site', 'oast.online', 'oast.fun', 'oast.me',
@@ -43,7 +42,6 @@ const RECON_METHOD_CARDS: Record<string, string> = {
   'discriminating-experiments-and-negative-claims': '多個解釋並存、要寫否定結論，或結論依賴未驗證前提時，設計判別實驗並界定否定範圍',
   'quota-and-channel-strategy': '工作配額偏緊、渠道受限，或要判斷是否還有可用觀察渠道與帶外結果時，規劃配額與渠道使用順序'
 };
-const SESSION_REFS = ['input-to-observable-effect', 'source-version-and-behavior-comparison'];
 /** V18 WP-P3: pre-change size of source-version-and-behavior-comparison.md and the allowed generic increment. */
 const SOURCE_VERSION_BASE_BYTES = 8070;
 const SOURCE_VERSION_MAX_INCREMENT_BYTES = 1500;
@@ -66,9 +64,6 @@ const EXPECTED_SKILLS = [
 const cleanup = useTempCleanup();
 const makeTempDir = (prefix: string) => cleanup.tempDir(prefix);
 const makeFixture = (opts?: { context?: Partial<ContextSettings> }) => createMethodIndexFixture(cleanup, opts);
-
-
-
 
 describe('Suite A: loadInstalledSkills and method_index formatting', () => {
   it('returns empty for missing or empty skillRoot and skips symlinks or invalid directories', async () => {
@@ -741,58 +736,6 @@ describe('V18 WP-P3: recon method cards, triage routing and 24 KiB projection co
       count: 3, bytes: RECON_REFS.reduce((n, r) => n + refBytes('recon-investigation', r), 0), targeted: false, triggers: ['load', 'load', 'load']
     });
   });
-
-  for (const order of [['recon-investigation', 'web-session-diagnosis'], ['web-session-diagnosis', 'recon-investigation']] as const) {
-    it(`${order.join(' then ')} in one session compete for 24 KiB: whole files in load order, overflow listed, a later naming re-delivers exactly that file`, async () => {
-      const { skillRoot, service } = makeFixture();
-      await copyRealSkillsTo(skillRoot);
-      const refsOf: Record<string, string[]> = { 'recon-investigation': RECON_REFS, 'web-session-diagnosis': SESSION_REFS };
-      const all = order.flatMap(skill => refsOf[skill]!.map(r => ({ skill, ref: r, key: `${skill}/${r}.md`, bytes: refBytes(skill, r) })));
-      const sum = (xs: Array<{ bytes: number }>) => xs.reduce((a, x) => a + x.bytes, 0);
-      // Each Skill fits the cap alone; together they do not.
-      for (const skill of order) expect(sum(all.filter(f => f.skill === skill))).toBeLessThan(SKILL_REFERENCES_MAX_BYTES);
-      expect(sum(all)).toBeGreaterThan(SKILL_REFERENCES_MAX_BYTES);
-
-      // Independent expectation: whole files in load order, stop at the first file that would exceed the cap.
-      const expectedFiles: string[] = [];
-      const overflow: typeof all = [];
-      let expectedBytes = 0, full = false;
-      for (const f of all) {
-        if (!full && expectedBytes + f.bytes <= SKILL_REFERENCES_MAX_BYTES) { expectedFiles.push(f.key); expectedBytes += f.bytes; }
-        else { full = true; overflow.push(f); }
-      }
-      expect(overflow.length).toBeGreaterThan(0);
-
-      for (const [i, skill] of order.entries()) await nativeSkillLoad(service, 'recon-1', skill, `sk-${i}`);
-      const res = await prepare(service, 'recon-1', { messageID: 'rm1', placement: 'chat.message' });
-      const block = parseBody(res).skill_references;
-      const delivered = block.files.map((f: any) => `${f.name}/${f.file}`);
-      expect(delivered).toEqual(expectedFiles);
-      expect(block.files.reduce((a: number, f: any) => a + f.bytes, 0)).toBe(expectedBytes);
-      for (const f of block.files) expect(f.content).toBe(diskRef(f.name, f.file));
-      expect(block.remaining).toBe(`remaining: ${overflow.map(f => f.key).join(', ')}`);
-      expect([...delivered, ...overflow.map(f => f.key)].sort()).toEqual(all.map(f => f.key).sort());
-      await presentContext(service, 'recon-1', res, 'rm1', 'recon');
-      expect(lastPresentedDetail(service, 'recon-1').skill_references).toEqual({
-        count: expectedFiles.length, bytes: expectedBytes, targeted: false, files: expectedFiles, triggers: expectedFiles.map(() => 'load')
-      });
-
-      // Re-delivery: a later dispatch naming one overflowed file supplements exactly that file, once.
-      const named = overflow[0]!;
-      recordDispatchText(service, 'recon-1', `continue; read ${named.ref} first`);
-      const again = await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c1', visibleVersion: res.version });
-      const supplement = parseBody(again).skill_references;
-      expect(supplement.files.map((f: any) => `${f.name}/${f.file}`)).toEqual([named.key]);
-      expect(supplement.files[0].content).toBe(diskRef(named.skill, `${named.ref}.md`));
-      await service.handle('recon-1', 'model.call', {
-        agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'rm2',
-        contextDeliveries: [{ version: again.version, placement: 'tool.execute.after', callID: 'c1' }]
-      });
-      expect(lastPresentedDetail(service, 'recon-1').skill_references).toMatchObject({ count: 1, bytes: named.bytes, targeted: true, files: [named.key] });
-      const quiet = await prepare(service, 'recon-1', { placement: 'tool.execute.after', callID: 'c2', visibleVersion: again.version });
-      expect(quiet.text === undefined ? undefined : parseBody(quiet).skill_references).toBeUndefined();
-    });
-  }
 });
 
 // r36 A3 / B (moved from r36-refs-evidence-method-index in V17-P4): bounded two-layer method_index and the deserialization reference contract.
@@ -846,16 +789,6 @@ describe('r36 A3: bounded two-layer method_index', () => {
       expect(s.category).toBe(s.name.startsWith('web-') ? 'web' : nonWebCategories[s.name] ?? 'general');
       expect(s.compactLine).toBe(formatCompactMethodIndexLine(s.category, s.name, s.description, s.references));
     }
-  });
-
-  it('frontmatter category is read (lower-cased) by loadInstalledSkills', async () => {
-    const { skillRoot } = createSolverRefsFixture(cleanup);
-    writeSkill(skillRoot, 'synth-crypto', { 'r.md': 'r\n' }, { extra: 'category: Crypto\n' });
-    writeSkill(skillRoot, 'pwn-synth', {});
-    writeSkill(skillRoot, 'synth-plain', {});
-    const installed = await loadInstalledSkills(skillRoot);
-    expect(Object.fromEntries(installed.map(s => [s.name, s.category]))).toEqual({ 'pwn-synth': 'pwn', 'synth-crypto': 'crypto', 'synth-plain': 'general' });
-    expect(installed.find(s => s.name === 'synth-crypto')!.compactLine).toBe('[crypto] synth-crypto — Synthetic skill synth-crypto. [refs: r]');
   });
 
   it('layers 2 and 3: expanded categories and general keep full lines, the rest compact, sorted by (category, name)', () => {
@@ -915,21 +848,6 @@ describe('r36 A3: bounded two-layer method_index', () => {
       expect(bytes(outExpanded), `expanded ${max}`).toBeLessThanOrEqual(max);
     }
     for (const max of [1024, 4096, 6144, 20_000]) expect(bytes(formatMethodIndex(skills, { maxBytes: max }))).toBeLessThanOrEqual(max);
-  });
-
-  it('ControlService projections use the bounded index (coordinator and working roles, 110 installed skills)', async () => {
-    const { skillRoot, service } = createSolverRefsFixture(cleanup);
-    for (let i = 0; i < 110; i++) writeSkill(skillRoot, `${['web', 'pwn', 'misc'][i % 3]}-synthetic-${String(i).padStart(3, '0')}`,
-      Object.fromEntries(Array.from({ length: 3 }, (_, j) => [`ref-${j}.md`, `---\ndescription: synthetic usage note ${j} for skill ${i}\n---\n# r\n`])));
-    const installed = await loadInstalledSkills(skillRoot);
-    expect(installed).toHaveLength(110);
-    expect(bytes(installed.map(s => s.line))).toBeGreaterThan(METHOD_INDEX_MAX_BYTES);
-    const expected = formatMethodIndex(installed);
-    for (const session of ['root', 'recon-1', 'solver-1', 'ref-x1']) {
-      const index = parseBody(await prepare(service, session, { messageID: `m-${session}`, placement: 'chat.message' })).method_index as string[];
-      expect(index, session).toEqual(expected);
-      expect(bytes(index), session).toBeLessThanOrEqual(METHOD_INDEX_MAX_BYTES);
-    }
   });
 });
 

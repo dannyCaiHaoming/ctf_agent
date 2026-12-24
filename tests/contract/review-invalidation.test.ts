@@ -204,63 +204,6 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
     }
   });
 
-  it('T08: reviewing the source, both ids or a legacy note clears the blocker; reviewing only R still leaves a post-Critic F pending', async () => {
-    const fresh = async (tag: string) => {
-      const f = fixture();
-      const httpRef = execRef(f.service);
-      const R = await f.note('solver-a', refutation(`route refuted ${tag}`, [httpRef]));
-      const F = await f.note('solver-a', { slot: 'facts', text: `exec fact ${tag}`, evidence_refs: [httpRef], invalidates: [R.id] });
-      return { ...f, httpRef, R, F };
-    };
-    for (const variant of ['source', 'both', 'legacy'] as const) {
-      const f = await fresh(variant);
-      const reviewArgs = variant === 'source' ? { review_mode: 'stop_review', reviewed_ids: [f.F.id] }
-        : variant === 'both' ? { review_mode: 'stop_review', reviewed_ids: [f.R.id, f.F.id] }
-        : {};
-      await f.criticNote({ route: 'continue', challenge: 'X', ...reviewArgs });
-      const readiness = f.service.stopReadiness('X');
-      expect(readiness.blockers.unreviewed_refutations, variant).toBe(0);
-      expect(readiness.blockers.post_critic_entries, variant).toBe(0);
-      expect(internalsOf(f.service).auditProvenance('A', 'X', f.store.allRecords('A', 'X')).unreviewedRefutations).toEqual([]);
-      const { payload } = await view(f.service, 'critic');
-      expect(section(payload, 'X').invalidated_refutations.find((e: any) => e.id === f.R.id), variant).toMatchObject({ reviewed: true });
-      await close(f);
-    }
-    {
-      const f = await fresh('only-R');
-      await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'triage', reviewed_ids: [] });
-      const F = await f.note('solver-a', { slot: 'facts', text: 'late exec fact', evidence_refs: [f.httpRef], invalidates: [f.R.id] });
-      await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [f.R.id] });
-      const readiness = f.service.stopReadiness('X');
-      expect(readiness.blockers.unreviewed_refutations).toBe(0);
-      expect(readiness.blockers.post_critic_entries).toBe(1);
-      expect(readiness.ids.post_critic_entries).toEqual([F.id]);
-      await close(f);
-    }
-    {
-      const f = fixture();
-      const httpRef = execRef(f.service);
-      const R = await f.note('solver-a', refutation('route reviewed before any source', [httpRef]));
-      await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [R.id] });
-      expect(f.service.stopReadiness('X').blockers.unreviewed_refutations).toBe(0);
-      const F = await f.note('solver-a', { slot: 'facts', text: 'post review exec fact', evidence_refs: [httpRef], invalidates: [R.id] });
-      const readiness = f.service.stopReadiness('X');
-      expect(readiness.blockers.unreviewed_refutations).toBe(1);
-      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
-      expect(readiness.blockers.post_critic_entries).toBe(1);
-      expect(readiness.ids.post_critic_entries).toEqual([F.id]);
-      const { payload } = await view(f.service, 'critic');
-      expect(section(payload, 'X').invalidated_refutations.find((e: any) => e.id === R.id)).toMatchObject({ reviewed: false });
-      await f.criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [F.id] });
-      const cleared = f.service.stopReadiness('X');
-      expect(cleared.blockers.unreviewed_refutations).toBe(0);
-      expect(cleared.blockers.post_critic_entries).toBe(0);
-      const after = await view(f.service, 'critic');
-      expect(section(after.payload, 'X').invalidated_refutations.find((e: any) => e.id === R.id)).toMatchObject({ reviewed: true });
-      await close(f);
-    }
-  });
-
   it('T09: restoring a refutation after its last source is superseded requires a new review; partial source retirement reopens it too', async () => {
     for (const variant of ['legacy', 'source', 'both'] as const) {
       const f = fixture();

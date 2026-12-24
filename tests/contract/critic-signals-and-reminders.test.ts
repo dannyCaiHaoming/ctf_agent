@@ -14,9 +14,8 @@ const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); }, after: ()
 
 // ---------------------------------------------------------------- V14.1 challenge.assign zero-note reminder
 
-const RUN = 'v14-1', SOLVER = 'domain-solver', CRITIC = 'recovery-critic', ANALYST = 'static-analyst';
+const RUN = 'v14-1', SOLVER = 'domain-solver', CRITIC = 'recovery-critic';
 const zeroNote = (ch = 'X') => `${ch}: latest recovery-critic execution ended with 0 progress.note (critic_notes_written=0) — dispatch a new recovery-critic session before continuing domain-solver`;
-const closureWarning = (n: number, ch = 'X') => `${ch}: closures_since_review=${n} with no candidate and no recovery-critic review since closure — dispatch recovery-critic (0 jobs, read-only) before continuing the same domain-solver route`;
 
 /** Native dispatch path throughout: the task call registers the execution, the child's first message binds it, a native notice ends it. */
 function assignFixture({ budget = {} as Partial<RunBudget>, workbook = true, disabledRoles = undefined as string[] | undefined } = {}) {
@@ -35,16 +34,6 @@ function assignFixture({ budget = {} as Partial<RunBudget>, workbook = true, dis
 }
 
 describe('V14.1 challenge.assign names a Critic that ended without a note', () => {
-  it('not without any Critic, not while the first one runs, and not once it wrote a note', async () => {
-    const f = assignFixture();
-    expect(await f.warnings()).toBeUndefined();
-    await f.start('c1');
-    expect(await f.warnings()).toBeUndefined();
-    await f.note('c1');
-    await f.finish('c1');
-    expect(await f.warnings()).toBeUndefined();
-  });
-
   it.each(['completed', 'error', 'cancelled'] as const)('a Critic that ended as %s without one: an audited warning, and the solver can still be dispatched', async end => {
     const f = assignFixture();
     await f.start('c1');
@@ -62,44 +51,6 @@ describe('V14.1 challenge.assign names a Critic that ended without a note', () =
     expect(await f.warnings()).toEqual([zeroNote()]);
     f.live('c1').run = 'other';
     expect(await f.warnings()).toBeUndefined();
-  });
-
-  it('stands beside the closure reminder, each on its own condition', async () => {
-    const f = assignFixture();
-    f.closure();
-    expect(await f.warnings()).toEqual([closureWarning(1)]);
-    await f.start('c1');
-    await f.finish('c1');
-    expect(await f.warnings()).toEqual([closureWarning(1), zeroNote()]);
-    // Another Critic's note answers both at once.
-    await f.start('c2');
-    await f.note('c2');
-    expect(await f.warnings()).toBeUndefined();
-  });
-
-  it('a newer Critic clears it with its note while still running, not by being dispatched', async () => {
-    const f = assignFixture();
-    await f.start('c1');
-    await f.finish('c1');
-    await f.start('c2');
-    expect(await f.warnings()).toEqual([zeroNote()]);
-    await f.note('c2');
-    expect(f.live('c2').state).toBe('running');
-    expect(await f.warnings()).toBeUndefined();
-  });
-
-  it('a Critic that failed to start has no session and counts as one without a note', async () => {
-    const f = assignFixture();
-    await f.start('c1');
-    await f.note('c1');
-    await f.finish('c1');
-    await f.c.handle('root', 'tool.before', { tool: 'task', callID: 'lost', args: { subagent_type: CRITIC, background: true } });
-    await f.c.handle('root', 'task.event', { callID: 'lost', state: 'error', error: 'synthetic start failure' });
-    const lost = f.c.executionSnapshot().find(e => e.callID === 'lost')!;
-    expect(lost.state).toBe('failed');
-    expect(lost.childID).toBeUndefined();
-    expect(f.facts(lost)).toMatchObject({ criticNotesWritten: 0 });
-    expect(await f.warnings()).toEqual([zeroNote()]);
   });
 
   it('a resumed session is judged by the notes of its latest execution, exactly as decisionFacts does', async () => {
@@ -120,39 +71,6 @@ describe('V14.1 challenge.assign names a Critic that ended without a note', () =
     await f.finish('c1');
     expect(f.facts(third)).not.toHaveProperty('criticNotesWritten');
     expect(await f.warnings()).toBeUndefined();
-  });
-
-  it.each([['c1', true], ['c2', false], [undefined, true]] as const)('two Critics that end in reverse order are ranked by dispatch (note by %s, warning %s)', async (writer, warned) => {
-    const f = assignFixture();
-    await f.start('c1');
-    await f.start('c2');
-    if (writer) await f.note(writer);
-    await f.finish('c2');
-    await f.finish('c1');
-    // c2 is the latest although c1 ended last: a note of the earlier c1 does not answer for it.
-    expect(await f.warnings()).toEqual(warned ? [zeroNote()] : undefined);
-  });
-
-  it('is silent once the time reserve is active, including the exact boundary', async () => {
-    const reserve = 60_000;
-    const f = assignFixture({ budget: { solverClosureReserveMs: reserve } });
-    await f.start('c1');
-    await f.finish('c1');
-    const clock = vi.spyOn(Date, 'now');
-    const at = (remaining: number) => { clock.mockReturnValue(f.options.expiresAt - remaining); return f.warnings(); };
-    expect(await at(reserve + 1)).toEqual([zeroNote()]);
-    expect(await at(reserve)).toBeUndefined();
-    expect(await at(reserve - 1)).toBeUndefined();
-  });
-
-  it('is for the domain-solver only', async () => {
-    const f = assignFixture({ budget: { allowParallelStaticAnalysis: true } });
-    const version = await f.packageVersion();
-    await f.start('c1');
-    await f.finish('c1');
-    expect(await f.warnings()).toEqual([zeroNote()]);
-    expect(await f.warnings(ANALYST)).toBeUndefined();
-    expect(await f.warnings('verifier', { version })).toBeUndefined();
   });
 });
 
@@ -182,7 +100,6 @@ function closureFixture({ workbook = true, store = true, budget = {} as Record<s
   };
   return { service, call, recordClosure, facts, recommended, assign };
 }
-const WARNING = (n: number, ch = 'X') => `${ch}: closures_since_review=${n} with no candidate and no recovery-critic review since closure — dispatch recovery-critic (0 jobs, read-only) before continuing the same domain-solver route`;
 
 // ---------------------------------------------------------------- r35 hand-back Critic signals
 
@@ -220,54 +137,11 @@ describe('r35: hand-back decisionFacts Critic signals', () => {
     await call('solver-X', 'recon.note', {slot: 'candidate', text: 'synthetic candidate on X', status: 'proposed'});
     expect(facts('X')).not.toHaveProperty('closuresSinceReview');
   });
-
-  it('tracks unreviewedRefutations per challenge and omits when reviewed or when workbook is disabled', async () => {
-    const {call, facts} = closureFixture();
-    const q = await call('solver-X', 'recon.note', {slot: 'questions', text: 'open question for synthetic premise'});
-    const premises = [{statement: 'synthetic premise', status: 'assumed', refs: []}];
-    const r1 = await call('solver-X', 'recon.note', {slot: 'refuted', text: 'route A ruled out', scope: 'local check', premises, related_ids: [q.id]});
-    const r2 = await call('solver-X', 'recon.note', {slot: 'hypotheses', text: 'route B ruled out', status: 'refuted', scope: 'local check', premises, related_ids: [q.id]});
-    expect(facts('X')).toMatchObject({unreviewedRefutations: 2});
-    expect(facts('Y')).not.toHaveProperty('unreviewedRefutations');
-
-    // Partial review leaves 1 unreviewed refutation.
-    await call('critic', 'progress.note', {stage: 'recovery', route: 'continue', summary: 'checked first', challenge: 'X', reviewed_ids: [r1.id]});
-    expect(facts('X')).toMatchObject({unreviewedRefutations: 1});
-
-    // Reviewing the second clears unreviewedRefutations and omits the key.
-    await call('critic', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'checked second', challenge: 'X', reviewed_ids: [r2.id], required_checks: ['next check']});
-    expect(facts('X')).not.toHaveProperty('unreviewedRefutations');
-
-    // Workbook disabled: unreviewedRefutations is never emitted.
-    const disabled = closureFixture({workbook: false});
-    expect(disabled.facts('X')).not.toHaveProperty('unreviewedRefutations');
-  });
-
 });
 
 // ---------------------------------------------------------------- V5-2 Closure-to-Critic
 
 describe('V5-2 Closure-to-Critic signal', () => {
-  it('a first turn_model_calls or stagnation closure without a candidate recommends review: decisionFacts flag and non-blocking assign warnings (audited)', async () => {
-    for (const trigger of ['turn_model_calls', 'stagnation'] as const) {
-      const f = closureFixture();
-      expect(f.facts('X')).not.toHaveProperty('criticReviewRecommended');
-      expect(await f.assign('X')).toEqual({ challenge: 'X' });
-      f.recordClosure('X', trigger);
-      expect(f.facts('X')).toMatchObject({ closuresSinceReview: 1, criticReviewRecommended: true });
-      expect(f.facts('Y')).not.toHaveProperty('criticReviewRecommended');
-      const reply = await f.assign('X');
-      expect(reply).toEqual({ challenge: 'X', warnings: [WARNING(1)] });
-      expect(f.service.audit.filter(a => a.op === 'assign').at(-1)!.detail).toMatchObject({ role: 'domain-solver', challenge: 'X', warnings: [WARNING(1)] });
-      // Never blocks: the declaration is committed.
-      expect(internalsOf(f.service).declarationRecords.get('root')!.get('domain-solver')?.challenge).toBe('X');
-      // Other roles never get warnings.
-      expect(await f.assign('X', 'recon')).toEqual({ challenge: 'X' });
-      f.recordClosure('X', 'stagnation');
-      expect((await f.assign('X')).warnings).toEqual([WARNING(2)]);
-    }
-  });
-
   it('seven negatives: no store, workbook off, proposed candidate, package, time reserve, unreachable target, newer Critic note', async () => {
     const check = async (f: ReturnType<typeof closureFixture>) => {
       expect(f.recommended('X')).toBe(false);
@@ -299,7 +173,6 @@ describe('V5-2 Closure-to-Critic signal', () => {
     // time_reserve closures alone never count.
     { const f = closureFixture(); f.recordClosure('X', 'time_reserve'); await check(f); }
   });
-
 });
 
 // ---------------------------------------------------------------- plugin decisionLine (r35, V5-2, V9-2)

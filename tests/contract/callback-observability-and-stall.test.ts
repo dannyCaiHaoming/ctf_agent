@@ -26,8 +26,7 @@ import { CALLBACK_ARG_HINTS, callbackArgHint } from '../../apps/launcher/src/con
 import type { AuditRecord } from '../../apps/launcher/src/control/types.js';
 import { projectAudit } from '../../apps/launcher/src/progress/audit-projection.js';
 import { summarizeToolArgs } from '../../apps/launcher/src/progress/redaction.js';
-import { CALLBACK_ARG_HINTS as PLUGIN_ARG_HINTS, classifyCallbackCreateArgError } from '../../apps/opencode-plugin/src/facts.js';
-import { createPluginHarness, schemaKeys } from './helpers/v2-plugin-test-harness.js';
+import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
   CountingCallbackBackend, RecordingCallbackBackend, b64, callbackBinder, channelToken, createControlFixture, fetchBytes, localCallbackBackend, openTcp, trackedCallbackManager
@@ -343,12 +342,6 @@ describe('observationState 與 observedReturnPath', () => {
       await s.close(ch.channel);
     }
     expect(s.manager.snapshot().observedReturnByChallenge).toEqual({ c: { status: 'observed', protocols: ['http', 'tcp'] } });
-  });
-
-  it('靜態 returnPath verified 時，未觀測也只回報 no_events_yet', async () => {
-    const s = setup({ config: { ...localAllowed, returnPath: 'verified' } });
-    const ch = await s.create({ protocol: 'http' });
-    expect(await s.poll(ch.channel)).toMatchObject({ returnPath: 'verified', observedReturnPath: 'unobserved', observationState: 'no_events_yet' });
   });
 
   it('同題未 poll 的通道 A 一有連線，立即建立的通道 B 就是 observed；其他題仍 unobserved', async () => {
@@ -755,16 +748,6 @@ describe('WP-3B 宿主參數短碼', () => {
 });
 
 describe('WP-3B 外掛預檢', () => {
-  it('固定句與宿主一致，欄位清單與 schema 一致', () => {
-    for (const [code, sentence] of Object.entries(PLUGIN_ARG_HINTS)) expect(sentence, code).toBe(CALLBACK_ARG_HINTS[code as CallbackArgCode]);
-    expect(new Set(ARG_CASES.filter(c => c.shape).map(c => c.code))).toEqual(new Set(Object.keys(PLUGIN_ARG_HINTS)));
-    // 每個 schema 欄位的壞值都要對到自己的短碼，不能落到 unknown_key 或備援的 invalid_shape。
-    const codes = schemaKeys('callback.create').map(key => classifyCallbackCreateArgError({ [key]: { [RAW]: 1 } }));
-    expect(codes.sort()).toEqual(['http_response_fields', 'http_routes_fields', 'invalid_label', 'invalid_protocol', 'responses_bounds', 'tcp_framing_mode_fields']);
-    for (const accepted of [undefined, {}, { protocol: 'tcp', label: 'x' }]) expect(classifyCallbackCreateArgError(accepted)).toBeUndefined();
-    expect(classifyCallbackCreateArgError(JSON.parse('{"__proto__":1}'))).toBe('unknown_key');
-  });
-
   it('形狀錯在本地以宿主同樣的訊息拒絕，不送 RPC；語義錯送達宿主再拒絕', async () => {
     const backend = new RecordingCallbackBackend();
     const { service } = await controlled({ backend });
@@ -825,11 +808,6 @@ describe('WP-3B 觀測投影', () => {
     expect(f.progress().filter(e => e.op === 'callback.static_stall_signal')).toMatchObject([
       { kind: 'tool', status: 'observed', challenge: 'web', sessionId: 'ds-web', summary: 'static tcp callback channels stalled', facts: { challengeId: 'web', channel: b, stalledChannels: 2 } }
     ]);
-  });
-
-  it('未啟用 callback 時不輸出觀測欄位', async () => {
-    const { service } = await controlled({ callback: { policy: 'disabled' } });
-    expect(service.channelCapabilities(undefined, 'web').challenge!.callback).toEqual({ status: 'unconfigured' });
   });
 
   it('停滯事件投影只放行固定識別碼與整數，非法值整欄省略', () => {

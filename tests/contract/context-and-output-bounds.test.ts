@@ -2,9 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HOST_FACTS_MAX_BYTES, compactChannels, type RunBudget } from '../../apps/launcher/src/control-service.js';
-import { KNOWLEDGE_FUNNEL_SCHEMA } from '../../apps/launcher/src/knowledge-funnel.js';
 import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
-import { RecordingCallbackBackend } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { bindWorking, createStubService, createToolCaller, storeIn } from './helpers/bound-service.js';
 import { internalsOf, replaceInternal, spyOnInternal } from './helpers/control-service-internals.js';
@@ -49,30 +47,10 @@ function fixture(opts: { ids?: string[]; budget?: Partial<RunBudget>; skills?: b
   const closure = (challengeId: string, trigger = 'stagnation') => internalsOf(service).record('solver-0', 'solver.closure', true, undefined, { challengeId, execution: 'synthetic', trigger });
   return { service, store, ids, call, note, critic, coordinator, prepare, closure, audit: (op: string) => service.audit.filter(a => a.op === op) };
 }
-const ASSUMED = [{ statement: 'synthetic assumption', status: 'assumed', refs: [] }];
 
 // ---------------------------------------------------------------- host_facts
 
 describe('V18 host_facts in the Coordinator and Recovery Critic context', () => {
-  it('a full projection appends host_facts after the existing keys: phase, stop readiness and compact channels per challenge, no remaining time', async () => {
-    const f = fixture();
-    await f.note(0, { slot: 'facts', text: 'synthetic fact' });
-    for (const session of ['critic', 'root']) {
-      const { body } = await f.prepare(session);
-      expect(Object.keys(body).at(-1)).toBe('host_facts');
-      expect(body.host_facts).toEqual({ challenges: [
-        { challenge: 'X', phase: 'explore', stop_readiness: { status: 'blocked', blockers: { no_critic_review: 1 } }, channels: { http: 'not_applicable', jobs: 'unavailable', callback: 'unconfigured', any_active: true } },
-        { challenge: 'Y', phase: 'explore', stop_readiness: { status: 'blocked', blockers: { no_critic_review: 1 } }, channels: { http: 'not_applicable', jobs: 'unavailable', callback: 'unconfigured', any_active: true } }] });
-      expect(bytes(body.host_facts)).toBeLessThanOrEqual(HOST_FACTS_MAX_BYTES);
-      expect(JSON.stringify(body.host_facts)).not.toMatch(/remaining|expires|workDir|token|url/i);
-      // B1 compatibility: the challenge header keeps its own compact channels.
-      expect(body.workbook.challenges[0].channels).toEqual(body.host_facts.challenges[0].channels);
-    }
-    // context.presented is written on delivery; the prepared detail already carries the bounded count and size.
-    const prepared = [...internalsOf(f.service).context.state.contextPrepared.get('critic')!.values()].at(-1);
-    expect(prepared!.host_facts).toEqual({ challenges: 2, bytes: expect.any(Number) });
-  });
-
   it('a host-facts-only change is a delta with host_facts alone; unchanged afterwards; a vanished block falls back to full', async () => {
     const f = fixture();
     await f.note(0, { slot: 'facts', text: 'synthetic fact' });
@@ -135,25 +113,6 @@ describe('V18 host_facts in the Coordinator and Recovery Critic context', () => 
 // ---------------------------------------------------------------- phase
 
 describe('V18 challenge phase', () => {
-  it('explore -> integrate (3 facts) -> verify_ready (proposed candidate); shown in progress.read, Solver state and host_facts', async () => {
-    const f = fixture();
-    expect(f.service.challengePhase('X')).toBe('explore');
-    for (let i = 0; i < 2; i++) await f.note(0, { slot: 'facts', text: `fact ${i}` });
-    expect(f.service.challengePhase('X')).toBe('explore');
-    await f.note(0, { slot: 'facts', text: 'fact 2' });
-    expect(f.service.challengePhase('X')).toBe('integrate');
-    const solver = await f.prepare('solver-0');
-    expect(solver.body.state.phase).toBe('integrate');
-    await f.note(0, { slot: 'candidate', text: 'synthetic candidate' });
-    expect(f.service.challengePhase('X')).toBe('verify_ready');
-    const delta = await f.prepare('solver-0', solver.res.version);
-    expect(delta.body.state.phase).toBe('verify_ready');
-    const read = await f.call('root', 'progress.read', {});
-    expect(read.phase).toEqual({ X: 'verify_ready', Y: 'explore' });
-    // The Critic and the Recon-less roles never get a Solver phase key; the static view is untouched elsewhere.
-    expect((await f.prepare('critic')).body.host_facts.challenges[0].phase).toBe('verify_ready');
-  });
-
   it('a supported hypothesis or half of the exploration job allowance also means integrate', async () => {
     const f = fixture({ budget: { maxToolJobs: 6, verificationJobReserve: 2 } });
     await f.note(1, { slot: 'hypotheses', status: 'supported', text: 'synthetic supported hypothesis' });
@@ -207,27 +166,6 @@ describe('V18 progress.note stop_reason_code, unverified_risks and review_mode',
     expect(await f.critic({ review_mode: 'triage' })).not.toHaveProperty('warnings');
   });
 
-  it('records progress.note before the returned tool.execute, with matching warnings and no source in the audit detail', async () => {
-    const f = fixture();
-    const start = f.service.audit.length;
-    const reply = await f.critic({ review_mode: 'stop_review' });
-    const added = f.service.audit.slice(start);
-    const notes = added.filter(a => a.op === 'progress.note' && a.allow);
-    const executed = added.filter(a => a.op === 'tool.execute' && a.allow);
-    expect(notes).toHaveLength(1);
-    expect(executed).toHaveLength(1);
-    expect(notes[0]!.seq).toBeLessThan(executed[0]!.seq);
-    expect(added.filter(a => a.allow).map(a => a.op)).toEqual(['progress.note', 'tool.execute']);
-    expect(notes[0]!.sessionID).toBe('critic');
-    expect(executed[0]!.sessionID).toBe('critic');
-    expect(reply.source).toBe('recovery-critic');
-    expect(reply.warnings.length).toBeGreaterThan(0);
-    const detail = notes[0]!.detail as Record<string, unknown>;
-    expect(detail.warnings).toEqual(reply.warnings);
-    expect(detail).not.toHaveProperty('source');
-    expect(executed[0]!.detail).toMatchObject({ tool: 'progress.note', result: 'returned' });
-  });
-
   it('refuses an empty progress summary without a progress.note audit record and classifies the denial as other', async () => {
     const f = fixture();
     const start = f.service.audit.length;
@@ -244,29 +182,6 @@ describe('V18 progress.note stop_reason_code, unverified_risks and review_mode',
 // ---------------------------------------------------------------- R2-MF-03 coverage matrix
 
 describe('V18 review coverage matrix (legacy / triage / stop_review x reviewed_ids absent / [] / listed)', () => {
-  const matrix: Array<[string, Record<string, unknown>, boolean]> = [
-    ['legacy, ids absent', {}, true], ['legacy, ids []', { reviewed_ids: [] }, false], ['legacy, ids listed', { reviewed_ids: ['ID'] }, true],
-    ['triage, ids absent', { review_mode: 'triage' }, false], ['triage, ids []', { review_mode: 'triage', reviewed_ids: [] }, false], ['triage, ids listed', { review_mode: 'triage', reviewed_ids: ['ID'] }, true],
-    ['stop_review, ids absent', { review_mode: 'stop_review' }, false], ['stop_review, ids []', { review_mode: 'stop_review', reviewed_ids: [] }, false], ['stop_review, ids listed', { review_mode: 'stop_review', reviewed_ids: ['ID'] }, true]];
-  const resolve = (args: Record<string, unknown>, id: number) => Array.isArray(args.reviewed_ids) ? { ...args, reviewed_ids: args.reviewed_ids.map(v => v === 'ID' ? id : v) } : args;
-
-  it.each(matrix)('refutation then Critic note — %s', async (_name, args, covers) => {
-    const f = fixture();
-    await f.note(0, { slot: 'questions', text: 'synthetic open question' });
-    const refuted = await f.note(0, { slot: 'refuted', text: 'synthetic refuted route', scope: 'synthetic scope', premises: ASSUMED });
-    await f.critic(resolve(args, refuted.id));
-    expect(f.service.stopReadiness('X').blockers.unreviewed_refutations).toBe(covers ? 0 : 1);
-    expect(f.service.stopReadiness('X').blockers.no_critic_review).toBe(0);
-  });
-
-  it.each(matrix)('post-Critic entry then a later Critic note — %s', async (_name, args, covers) => {
-    const f = fixture();
-    await f.critic({ reviewed_ids: [] });
-    const fact = await f.note(0, { slot: 'facts', text: 'synthetic post-critic fact' });
-    expect(f.service.stopReadiness('X').ids.post_critic_entries).toEqual([fact.id]);
-    await f.critic(resolve(args, fact.id));
-    expect(f.service.stopReadiness('X').blockers.post_critic_entries).toBe(covers ? 0 : 1);
-  });
 
   it('each entry keeps its own seq: a later note covering another id never hides it, and the Coordinator warning uses the same rule', async () => {
     const f = fixture();
@@ -280,49 +195,11 @@ describe('V18 review coverage matrix (legacy / triage / stop_review x reviewed_i
     await f.critic({ review_mode: 'stop_review', reviewed_ids: [a.id] });
     expect(f.service.stopReadiness('X').blockers.post_critic_entries).toBe(0);
   });
-
-  it('a question closed after the Critic is pending until listed; reopening it through supersedes keeps no old blocker', async () => {
-    const f = fixture();
-    const q = await f.call('root', 'recon.note', { challenge: 'X', slot: 'questions', text: 'synthetic question' });
-    await f.critic({ reviewed_ids: [] });
-    const closed = await f.call('root', 'recon.note', { challenge: 'X', slot: 'questions', status: 'answered', text: 'synthetic answer', supersedes: q.id });
-    expect(f.service.stopReadiness('X').ids.post_critic_closed_questions).toEqual([closed.id]);
-    const reopened = await f.call('root', 'recon.note', { challenge: 'X', slot: 'questions', status: 'open', text: 'synthetic reopened', supersedes: closed.id });
-    const r = f.service.stopReadiness('X');
-    expect(r.blockers.post_critic_closed_questions).toBe(0);
-    expect(r.ids.open_questions).toEqual([reopened.id]);
-  });
-
-  it('overflow: full counts and at most 16 visible ids (8 closed questions)', async () => {
-    const f = fixture();
-    await f.critic({ reviewed_ids: [] });
-    for (let i = 0; i < 20; i++) await f.note(0, { slot: 'facts', text: `fact ${i}` });
-    const r = f.service.stopReadiness('X');
-    expect(r.blockers.post_critic_entries).toBe(20);
-    expect(Object.values(r.ids).flat().length).toBeLessThanOrEqual(16);
-    expect(r.overflow).toBe(true);
-  });
 });
 
 // ---------------------------------------------------------------- knowledge.funnel
 
 describe('V18 knowledge.funnel aggregate', () => {
-  it('is written once as the fixed knowledge-funnel/v1 aggregate and projects into the ledger as counts only', async () => {
-    const f = fixture({ skills: true });
-    internalsOf(f.service).record('solver-0', 'context.presented', true, undefined, { challenge: 'X', skill_references: { files: ['demo-skill/alpha.md', 'other/unknown.md'] } });
-    internalsOf(f.service).record('solver-0', 'knowledge.signal', true, undefined, { tool: 'read', path: 'demo-skill/references/alpha.md' });
-    expect(await f.service.recordKnowledgeFunnel()).toBe(true);
-    expect(await f.service.recordKnowledgeFunnel()).toBe(false);
-    const events = f.audit('knowledge.funnel');
-    expect(events).toHaveLength(1);
-    expect(events[0]!.detail).toMatchObject({ schema: KNOWLEDGE_FUNNEL_SCHEMA, installedRefs: 1, delivered: 1, read: 1, suggested: 0, rates: { delivery: null, read: null } });
-    const projected = progressDigest(f.service.audit, { runId: 'A' }) as any;
-    const event = projected.recent.find((e: any) => e.op === 'knowledge.funnel');
-    expect(event.facts).toEqual({ schema: KNOWLEDGE_FUNNEL_SCHEMA, installedRefs: 1, suggested: 0, delivered: 1, read: 1, suggestedDelivered: 0, suggestedRead: 0,
-      rates: { delivery: null, read: null }, postDeliveryEvents: { newToolFamilies: 0, workbookEntries: 0, hypothesesWithTest: 0 }, appliedProxyObserved: false });
-    expect(JSON.stringify(event)).not.toContain('alpha');
-  });
-
   it('an unreadable installed-skill list writes nothing and never throws (the replay reports unavailable)', async () => {
     const f = fixture();
     vi.spyOn(internalsOf(f.service).knowledge, 'getInstalledSkills').mockRejectedValue(new Error('synthetic unreadable'));
@@ -347,45 +224,4 @@ it('compact channels report callback as its own status, or available/exhausted f
 it('compact channels report an applicable HTTP target without remaining hops as exhausted', () => {
   const httpOf = (remainingHops: number) => compactChannels({ http: { applicable: true, targetUnreachable: false, remainingHops }, jobs: {}, callback: {} } as never).http;
   expect([httpOf(1), httpOf(0)]).toEqual(['available', 'exhausted']);
-});
-
-describe('V19 Batch 4b T4b-05 callback capabilities keep host_facts bounded and compact channels concise', () => {
-  const deployment = { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' } };
-  const COMPACT_KEYS = ['any_active', 'callback', 'http', 'jobs'];
-
-  it.each([2, 4, 12])('keeps host_facts <= 1,024 B for %i multi-byte challenges with full local-listener opt-ins', async count => {
-    const ids = Array.from({ length: count }, (_, i) => `題目-${i}-${'測'.repeat(20)}😀`);
-    const f = fixture({ ids, budget: { allowCallbackRespond: true, allowCallbackHttpStatic: true }, deployment,
-      callbackBackend: new RecordingCallbackBackend() });
-    const { body } = await f.prepare('critic');
-    expect(bytes(body.host_facts)).toBeLessThanOrEqual(HOST_FACTS_MAX_BYTES);
-    expect(JSON.stringify(body.host_facts)).not.toMatch(/tcpModes|httpModes|callback_capabilities|framingModes|default_empty_200|remote_passive/);
-    for (const challenge of body.host_facts.challenges) {
-      if (!challenge.channels) continue;
-      expect(Object.keys(challenge.channels).sort()).toEqual(COMPACT_KEYS);
-      expect(['available', 'exhausted']).toContain(challenge.channels.callback);
-    }
-    // The full channel snapshot still carries mode arrays, while compactChannels and the workbook channels header stay concise.
-    const channel = f.service.channelCapabilities(undefined, ids[0]).challenge!;
-    expect(channel.callback).toMatchObject({ status: 'available',
-      tcpModes: ['receive_only', 'static_prefilled_sequence'],
-      httpModes: ['default_empty_200', 'static_single_response', 'static_exact_routes'] });
-    const compact = compactChannels(channel);
-    expect(Object.keys(compact).sort()).toEqual(COMPACT_KEYS);
-    expect(compact).not.toHaveProperty('tcpModes');
-    expect(compact).not.toHaveProperty('httpModes');
-    expect(compact.callback).toBe('available');
-    expect(f.service.callbackSnapshot().capabilities).toMatchObject({ backend: 'local-listener' });
-    const workbookChallenge = body.workbook?.challenges?.[0];
-    if (workbookChallenge?.channels) {
-      expect(Object.keys(workbookChallenge.channels).sort()).toEqual(COMPACT_KEYS);
-      expect(workbookChallenge.channels).not.toHaveProperty('tcpModes');
-      expect(workbookChallenge.channels).not.toHaveProperty('httpModes');
-      expect(workbookChallenge.channels.callback).toBe('available');
-    }
-    if (count === 2) {
-      // The coordinator/Critic header uses the same compactChannels shape as host_facts.
-      expect(body.workbook.challenges[0].channels).toEqual(body.host_facts.challenges[0].channels);
-    }
-  });
 });

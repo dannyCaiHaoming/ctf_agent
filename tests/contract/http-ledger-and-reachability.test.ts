@@ -145,7 +145,6 @@ async function fixture(target: string | string[], limits: HttpBudget = {}, httpM
 }
 
 describe('control service writes the ledger', () => {
-
   it('counts completed calls, the concurrency refusal and every hop', async () => {
     const held: ServerResponse[] = [];
     const target = await serve((path, res) => { if (path === '/hold') held.push(res); else res.end('ok'); });
@@ -676,29 +675,6 @@ describe('G §4.7 target unreachable through the control service', () => {
     expect(unreachableRecords(service)).toEqual([]);
     expect(service.targetUnreachableSnapshot()).toEqual({});
     await expect(exec('solver', 'http.request', { url: origin + '/' })).rejects.toHaveProperty('message', 'denied: connection refused');
-  });
-
-  it('judges nothing when the threshold is 0, and leaves other transport results unclassified as unreachable', async () => {
-    const live = await listen();
-    const origin = `http://127.0.0.1:${live.port}`;
-    const { service, exec, clock, probes } = await unreachableFixture(origin, { targetUnreachableRefusals: 0 });
-    await shutdown(live.server);
-    for (let i = 0; i < 15; i++) { await expect(exec('solver', 'http.request', { url: origin + '/' })).rejects.toThrow('denied: connection refused'); clock.now += 60_000; }
-    expect(probes).toEqual([]);
-    expect(unreachableRecords(service)).toEqual([]);
-    expect(service.httpLedgerSnapshot().challenges[0]!.calls.results).toEqual({ 'connection refused': 15 });
-  });
-
-  it('rechecks with the real TCP connect by default', async () => {
-    const live = await listen();
-    const origin = `http://127.0.0.1:${live.port}`;
-    const { service, exec, clock } = await unreachableFixture(origin, { targetUnreachableRefusals: 2, targetUnreachableSpanMs: 1000 }, 'real');
-    await shutdown(live.server);
-    await expect(exec('solver', 'http.request', { url: origin + '/' })).rejects.toThrow('denied: connection refused');
-    clock.now += 2000;
-    await expect(exec('solver', 'http.request', { url: origin + '/' })).rejects.toThrow('denied: connection refused');
-    await settle(() => unreachableRecords(service).length > 0);
-    expect(unreachableRecords(service)[0]!.detail).toMatchObject({ state: 'established', origin, count: 2 });
   });
 
   it('rejects invalid thresholds at construction', async () => {

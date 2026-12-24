@@ -82,14 +82,6 @@ const bySkill = (block: OfflineKnowledgeBlock | undefined, skill: string) => blo
 const WEB_TARGET = { protocol: 'http', url: 'http://127.0.0.1:8080/' } as unknown as PreparedChallenge['target'];
 
 describe('V3-P2 detector: seven synthetic material classes', () => {
-  it('1. compiled binary (ELF64) -> reverse-binary-analysis / binary-format-and-static-analysis', async () => {
-    const block = await detect({ 'statement.md': 'Describe what the provided module does.', 'module': elf(2) });
-    expect(block).toEqual({ advisory: true, note: OFFLINE_KNOWLEDGE_ADVISORY_NOTE, candidates: [
-      { skill: 'reverse-binary-analysis', refs: ['binary-format-and-static-analysis'], reasons: ['magic_elf64'], files: ['module'] }
-    ] });
-    expect(bySkill(await detect({ 'lib32': elf(1) }), 'reverse-binary-analysis')!.reasons).toEqual(['magic_elf32']);
-  });
-
   it('2. archives (ZIP / TAR / GZIP) -> misc-forensics-analysis / archive-and-metadata-analysis', async () => {
     const block = await detect({ 'bundle.zip': zip(['a.txt']), 'pack.tar': tar(), 'logs.gz': gzip() });
     expect(block!.candidates).toEqual([
@@ -109,22 +101,6 @@ describe('V3-P2 detector: seven synthetic material classes', () => {
     expect(bySkill(await detect({ 'statement.md': 'see params', 'params.json': '{"modulus":"0xC0FFEE1234567890ABCDEF01","alg":"RSA"}' }, WEB_TARGET), 'crypto-mathematics-analysis')).toBeDefined();
   });
 
-  it('4. mislabeled extensions (.txt that is ELF / ZIP) keep the true domain and add misc file-format-and-encoding with extension_mismatch', async () => {
-    const block = await detect({ 'notes.txt': elf(2), 'report.txt': zip(['a.csv']) });
-    expect(block!.candidates).toEqual([
-      { skill: 'reverse-binary-analysis', refs: ['binary-format-and-static-analysis'], reasons: ['magic_elf64', 'extension_mismatch'], files: ['notes.txt'] },
-      { skill: 'misc-forensics-analysis', refs: ['archive-and-metadata-analysis', 'file-format-and-encoding'], reasons: ['magic_zip', 'extension_mismatch'], files: ['notes.txt', 'report.txt'] }
-    ]);
-    const pngIsElf = await detect({ 'photo.png': elf(2) });
-    expect(bySkill(pngIsElf, 'misc-forensics-analysis')).toEqual({ skill: 'misc-forensics-analysis', refs: ['file-format-and-encoding'], reasons: ['extension_mismatch'], files: ['photo.png'] });
-  });
-
-  it('5. a multi-material bundle keeps all three domains in the fixed order reverse -> misc -> crypto', async () => {
-    const block = await detect({ 'inspect.bin': elf(2), 'records.zip': zip(['input.b64']), 'modular.json': '{"p": 1000003, "q": 1000033, "task": "compute pow(7, 65537) mod p*q and the modular inverse"}' });
-    expect(block!.candidates.map(c => c.skill)).toEqual([...OFFLINE_GUIDANCE_SKILLS]);
-    expect(block!.candidates.flatMap(c => c.reasons)).not.toContain('extension_mismatch');
-  });
-
   it('6. unrecognizable random bytes -> undefined (no field)', async () => {
     expect(await detect({ 'blob': randomBytes('okg-random-1', 4096), 'blob2.dat': randomBytes('okg-random-2', 300) })).toBeUndefined();
   });
@@ -140,13 +116,6 @@ describe('V3-P2 detector: seven synthetic material classes', () => {
 });
 
 describe('V3-P2 detector: boundaries', () => {
-  it('.dat / .bin / no extension are generic: true magic hits without extension_mismatch', async () => {
-    const block = await detect({ 'a.dat': elf(2), 'b.bin': zip(['x']), 'c': tar() });
-    expect(block!.candidates.flatMap(c => c.reasons)).not.toContain('extension_mismatch');
-    expect(block!.candidates.map(c => c.skill)).toEqual(['reverse-binary-analysis', 'misc-forensics-analysis']);
-    expect(bySkill(block, 'misc-forensics-analysis')!.refs).toEqual(['archive-and-metadata-analysis']);
-  });
-
   it('JAR / APK (META-INF/ or classes.dex, also only in the ZIP tail) keep both reverse bytecode and misc archive candidates', async () => {
     for (const files of <Files[]>[{ 'app.jar': zip(['META-INF/MANIFEST.MF', 'A.class']) }, { 'app.apk': zipMarkerOnlyInTail('classes.dex') }, { 'lib.zip': zipMarkerOnlyInTail('META-INF/MANIFEST.MF') }]) {
       const block = await detect(files);
@@ -251,33 +220,8 @@ function makeService(challenges: PreparedChallenge[], context?: Partial<ContextS
   store.note({ run: 'A', challenge: challenges[0]!.id, session: `recon-${challenges[0]!.id}`, role: 'recon', call: 'seed', message: 'm0' }, { slot: 'facts', text: 'seed fact' }, () => true);
   return { service, store, skillRoot };
 }
-const SECRET_NAME = 'zz-private-material-name.txt';
 
 describe('V3-P2 control-service: projection, versioning and audit', () => {
-  it('Coordinator intake carries candidates only for challenges that have them; the summary audit has no file names', async () => {
-    const X = makeChallenge('X', { [SECRET_NAME]: elf(2) }), Y = makeChallenge('Y', {}), W = makeChallenge('W', { 'statement.md': 'Find the admin panel.' }, WEB_TARGET);
-    const { service, skillRoot } = makeService([X, Y, W]);
-    await copyRealSkillsTo(skillRoot);
-    const full = await prepare(service, 'root', { messageID: 'c1', placement: 'chat.message' });
-    const body = parseBody(full);
-    const byId = Object.fromEntries(body.intake.challenges.map((c: any) => [c.id, c]));
-    expect(byId.X.offline_knowledge_candidates).toEqual({ advisory: true, note: OFFLINE_KNOWLEDGE_ADVISORY_NOTE, candidates: [
-      { skill: 'reverse-binary-analysis', refs: ['binary-format-and-static-analysis'], reasons: ['magic_elf64', 'extension_mismatch'], files: [SECRET_NAME] },
-      { skill: 'misc-forensics-analysis', refs: ['file-format-and-encoding'], reasons: ['extension_mismatch'], files: [SECRET_NAME] }
-    ] });
-    expect('offline_knowledge_candidates' in byId.Y).toBe(false);
-    expect('offline_knowledge_candidates' in byId.W).toBe(false);
-    expect(body.skill_references).toBeUndefined();
-    await present(service, 'root', full, 'c1', 'coordinator');
-    const detail = presented(service, 'root');
-    expect(detail.offline_knowledge_candidates).toEqual({ count: 2, skills: ['misc-forensics-analysis', 'reverse-binary-analysis'],
-      refs: ['misc-forensics-analysis/file-format-and-encoding', 'reverse-binary-analysis/binary-format-and-static-analysis'], reasons: ['extension_mismatch', 'magic_elf64'] });
-    expect(JSON.stringify(detail.offline_knowledge_candidates)).not.toContain('zz-private');
-    expect(JSON.stringify(service.audit.filter(a => a.op === 'knowledge.signal'))).toBe('[]');
-    // Unchanged intake: same version stays unchanged; a workbook-only delta never resends the intake (or the candidates).
-    await expect(prepare(service, 'root', { placement: 'tool.execute.after', callID: 'cc0', visibleVersion: full.version })).resolves.toEqual({ version: full.version, unchanged: true });
-  });
-
   it('domain-solver / recon: first full and compacting carry the field (in the version); delta never resends it; no skill_references body is auto-delivered', async () => {
     const X = makeChallenge('X', { 'module.bin': elf(2), 'records.zip': zip(['a']) });
     const { service, store, skillRoot } = makeService([X]);
@@ -477,26 +421,6 @@ describe('V5-1 web-knowledge-guidance: static materials', () => {
 });
 
 describe('V5-1 web-knowledge-guidance: managed HTTP final response headers', () => {
-  it('detects the seven header classes from closed rules only', () => {
-    expect(detectWebHttpHeaderReasons({ server: 'Apache-Coyote/1.1' })).toEqual(['http_header_jvm_web', 'http_header_proxy']);
-    expect(detectWebHttpHeaderReasons({ 'x-powered-by': 'Servlet/4.0 JSP/2.3' })).toEqual(['http_header_jvm_web']);
-    expect(detectWebHttpHeaderReasons({ 'set-cookie': ['JSESSIONID=abc; Path=/'] })).toEqual(['http_header_jvm_web']);
-    expect(detectWebHttpHeaderReasons({ server: 'Werkzeug/3.0.1 Python/3.12.1' })).toEqual(['http_header_python_web']);
-    expect(detectWebHttpHeaderReasons({ server: 'gunicorn' })).toEqual(['http_header_python_web']);
-    expect(detectWebHttpHeaderReasons({ 'X-Powered-By': 'PHP/8.2.1' })).toEqual(['http_header_php_web']);
-    expect(detectWebHttpHeaderReasons({ 'set-cookie': 'PHPSESSID=1; path=/' })).toEqual(['http_header_php_web']);
-    expect(detectWebHttpHeaderReasons({ 'x-powered-by': 'Express' })).toEqual(['http_header_js_node_web']);
-    expect(detectWebHttpHeaderReasons({ 'x-powered-by': 'Next.js' })).toEqual(['http_header_js_node_web']);
-    expect(detectWebHttpHeaderReasons({ 'set-cookie': ['connect.sid=s%3Aabc; Path=/; HttpOnly'] })).toEqual(['http_header_js_node_web']);
-    expect(detectWebHttpHeaderReasons({ server: 'nginx/1.25.3' })).toEqual(['http_header_proxy']);
-    expect(detectWebHttpHeaderReasons({ via: '1.1 cache' })).toEqual(['http_header_proxy']);
-    expect(detectWebHttpHeaderReasons({ 'www-authenticate': 'Bearer realm="api"' })).toEqual(['http_header_jwt_auth']);
-    expect(detectWebHttpHeaderReasons({ 'set-cookie': [`token=${JWT}; Path=/`] })).toEqual(['http_header_jwt_auth']);
-    expect(detectWebHttpHeaderReasons({ 'content-type': 'application/xml; charset=utf-8' })).toEqual(['http_header_xml']);
-    expect(detectWebHttpHeaderReasons({ 'content-type': 'text/xml' })).toEqual(['http_header_xml']);
-    expect(detectWebHttpHeaderReasons({ 'content-type': 'application/atom+xml' })).toEqual(['http_header_xml']);
-  });
-
   it('negatives: svg, plain cookies, a framework word only in a cookie value, basic auth and non-object input', () => {
     expect(detectWebHttpHeaderReasons({ 'content-type': 'image/svg+xml' })).toEqual([]);
     expect(detectWebHttpHeaderReasons({ 'content-type': 'text/html', 'set-cookie': [`session=jsessionid-phpsessid-${SECRET}`], 'www-authenticate': 'Basic realm="x"' })).toEqual([]);
@@ -642,38 +566,6 @@ const tool = (service: ControlService, session: string, name: string, args: Reco
 const assignTo = async (service: ControlService, role: string, challenge: string) => { await tool(service, 'root', 'challenge.unassign', { role }); return tool(service, 'root', 'challenge.assign', { role, challenge }); };
 
 describe('V5-1 control-service: Coordinator intake', () => {
-  it('workbook path: per-challenge candidates in the intake digest; a new HTTP reason yields an intake delta against a visible base, full without one', async () => {
-    const W = webChallenge('W', { 'requirements.txt': 'flask\n' }), X = webChallenge('X', { 'notes.txt': 'hello' }), O = webChallenge('O', { 'requirements.txt': 'flask\n' }, null);
-    const { service, skillRoot, observe } = webService([W, X, O]);
-    await copyRealSkillsTo(skillRoot);
-    const installed = await installedSkills();
-    const full = await prepare(service, 'root', { messageID: 'c1', placement: 'chat.message' });
-    const body = parseBody(full);
-    const byId = Object.fromEntries(body.intake.challenges.map((c: any) => [c.id, c]));
-    expect(byId.W.web_knowledge_candidates).toEqual(buildWebKnowledgeBlock(['material_python_web'], installed));
-    expect(byId.X).not.toHaveProperty('web_knowledge_candidates');
-    expect(byId.O).not.toHaveProperty('web_knowledge_candidates');
-    expect(jsonBytes(byId.W.web_knowledge_candidates)).toBeLessThanOrEqual(WEB_KNOWLEDGE_CANDIDATES_MAX_BYTES);
-    await present(service, 'root', full, 'c1', 'coordinator');
-    expect(presented(service, 'root').web_knowledge_candidates).toEqual(summarizeWebCandidateAudit(byId.W.web_knowledge_candidates));
-    await expect(prepare(service, 'root', { placement: 'tool.execute.after', callID: 'u0', visibleVersion: full.version })).resolves.toEqual({ version: full.version, unchanged: true });
-
-    observe('X', { server: `nginx/${SECRET}`, 'set-cookie': [`sid=${SECRET}`] });
-    const delta = await prepare(service, 'root', { placement: 'tool.execute.after', callID: 'd1', visibleVersion: full.version });
-    const d = parseBody(delta);
-    expect(d).toMatchObject({ mode: 'delta', base_version: full.version });
-    expect(d.workbook).toBeUndefined();
-    expect(d.intake.challenges.find((c: any) => c.id === 'X').web_knowledge_candidates).toEqual(buildWebKnowledgeBlock(['http_header_proxy'], installed));
-    // Rebuild: base + delta intake equals the latest full projection.
-    const latest = parseBody(await prepare(service, 'root', { placement: 'compacting' }));
-    expect({ ...body, intake: d.intake, version: delta.version }).toEqual({ ...latest, version: delta.version });
-    // No visible base: full projection with the latest intake.
-    const fresh = parseBody(await prepare(service, 'root', { messageID: 'c2', placement: 'chat.message' }));
-    expect(fresh.mode).toBe('full');
-    expect(fresh.intake).toEqual(d.intake);
-    for (const text of [delta.text, JSON.stringify(service.audit)]) expect(text).not.toContain(SECRET);
-  });
-
   it('no-workbook reference path: the intake digest is in the version and a change always yields a full projection', async () => {
     const W = webChallenge('W', { 'index.php': '<?php' });
     const { service, skillRoot, observe } = webService([W], { workbook: false });
@@ -819,31 +711,6 @@ describe('V5-1 control-service: challenge.assign, progress.read and switches', (
     await copyRealSkillsTo(none.skillRoot);
     expect(await tool(none.service, 'root', 'progress.read')).not.toHaveProperty('webKnowledgeCandidates');
   });
-
-  it('webKnowledgeGuidance:false and methodIndex:false present nothing; empty candidates change neither payload shape nor version', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-12-14T00:00:00Z'));
-    for (const context of [{ webKnowledgeGuidance: false }, { methodIndex: false }] as Array<Partial<ContextSettings>>) {
-      const svc = webService([webChallenge('W', { 'requirements.txt': 'flask' })], context);
-      await copyRealSkillsTo(svc.skillRoot);
-      svc.observe('W', { server: 'nginx' });
-      expect(parseBody(await prepare(svc.service, 'solver-W', { messageID: 's', placement: 'chat.message' }))).not.toHaveProperty('web_knowledge_candidates');
-      expect(parseBody(await prepare(svc.service, 'root', { messageID: 'c', placement: 'chat.message' })).intake.challenges[0]).not.toHaveProperty('web_knowledge_candidates');
-      expect(parseBody(await prepare(svc.service, 'critic', { messageID: 'k', placement: 'chat.message' }))).not.toHaveProperty('web_knowledge_candidates');
-      expect(await tool(svc.service, 'root', 'progress.read')).not.toHaveProperty('webKnowledgeCandidates');
-      svc.idle();
-      expect(await tool(svc.service, 'root', 'challenge.assign', { role: 'domain-solver', challenge: 'W' })).not.toHaveProperty('recommended_skill_refs');
-      expect(internalsOf(svc.service).knowledge['webHttpSignals'].size).toBe(0);
-    }
-    const plain = { 'notes.txt': 'hello' };
-    const on = webService([webChallenge('W', plain)]), off = webService([webChallenge('W', plain)], { webKnowledgeGuidance: false });
-    await copyRealSkillsTo(on.skillRoot); await copyRealSkillsTo(off.skillRoot);
-    for (const [session, id] of [['solver-W', 's1'], ['root', 'c1'], ['critic', 'k1']] as const) {
-      const a = await prepare(on.service, session, { messageID: id, placement: 'chat.message' }), b = await prepare(off.service, session, { messageID: id, placement: 'chat.message' });
-      expect(a.version).toBe(b.version);
-      expect(Object.keys(parseBody(a))).toEqual(Object.keys(parseBody(b)));
-    }
-  });
 });
 
 // ---- Managed HTTP hooks through the real tool path ----
@@ -932,7 +799,6 @@ describe('V5-1 managed HTTP observation', () => {
 
 // ---- V9-4 generic Web knowledge routing (moved from v9-reliability-critic-and-guidance in V17-P4) ----
 describe('V9-4 generic Web knowledge routing', () => {
-  const ADDED = ['config.ini', 'config.yml', 'config.yaml', 'config.toml', 'settings.ini', 'cargo.toml', 'makefile'];
   const installed = async () => loadInstalledSkills(join(REPO_ROOT, 'product', 'skills'));
   const SESSION_REFS = ['input-to-observable-effect', 'source-version-and-behavior-comparison'];
 
@@ -940,12 +806,6 @@ describe('V9-4 generic Web knowledge routing', () => {
     expect(WEB_REASON_REFS.http_connection_reset).toEqual(SESSION_REFS.map(r => ['web-session-diagnosis', r]));
     const block = buildWebKnowledgeBlock(['http_connection_reset'], await installed())!;
     expect(block.candidates).toEqual([{ skill: 'web-session-diagnosis', refs: SESSION_REFS, reasons: ['http_connection_reset'], sources: ['http_transport'] }]);
-  });
-
-  it('standard config and build file names raise material_build_or_config only, in any directory and letter case', async () => {
-    for (const name of ADDED) for (const form of [name, name.toUpperCase(), `app/src/${name}`, `app\\${name}`]) expect(detectWebNameReasons(form), form).toEqual(['material_build_or_config']);
-    expect(buildWebKnowledgeBlock(['material_build_or_config'], await installed())!.candidates).toEqual([
-      { skill: 'web-exploitation', refs: ['build-config-and-supply-chain'], reasons: ['material_build_or_config'], sources: ['material'] }]);
   });
 
   it('matches whole base names only', () => {

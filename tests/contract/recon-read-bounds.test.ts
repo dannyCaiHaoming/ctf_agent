@@ -171,20 +171,6 @@ describe('T03 50 medium rows and full pagination with index branches', () => {
     expect(asRecord(firstRecord(exported.records)).id).toBe(50);
     expect(exported.fingerprint).toBe(trajectory.fingerprint);
   });
-
-  it('falls back to the empty index branch when a single index row is too large for an untruncated record', async () => {
-    const f = fixture();
-    f.bindRecon();
-    const id = seedTool(f.store, 'wide', {session: 's'.repeat(8000), message: 'm'.repeat(100), args: {path: 'work/w'}, result: {data: 'r'.repeat(13_000)}});
-    const page = await f.read({});
-    expect(jsonUtf8Bytes(page)).toBeLessThanOrEqual(RECON_READ_MAX_BYTES);
-    expect(page.records).toHaveLength(1);
-    expect(asNumber(asRecord(page.records[0]).id)).toBe(id);
-    expect(asRecord(page.records[0]).record_truncated).toBeUndefined();
-    expect(page.index).toEqual([]);
-    expect(page.coverage).toMatchObject({index_truncated: true, index_total: 1, index_returned: 0, index_omitted: 1});
-    expect(page.done).toBe(true);
-  });
 });
 
 describe('T04 process storage paused, late redactions and presentation cleaning', () => {

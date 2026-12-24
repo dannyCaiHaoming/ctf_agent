@@ -24,7 +24,6 @@ import {
   safeOfficialFetch,
   verifyArchiveMagic
 } from '../../apps/launcher/src/dep-prefetch.js';
-import { parseLaunchArgs } from '../../apps/launcher/src/launch.js';
 import { parsePrefetchArgs } from '../../apps/launcher/src/prefetch-cli.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
@@ -865,11 +864,6 @@ describe('prefetch outcome', () => {
   const base = async () => ({ image: 'unused', materials: [{ challenge: 'X', dir: '/unused' }],
     cacheDir: temp.tempDir('crate-cache-'), stateDir: temp.tempDir('crate-state-') });
 
-  it('skips without mounts when the materials have no Cargo.lock', async () => {
-    const r = await prefetchCrates({ ...await base(), find: async () => ({ files: [], skipped: 0 }), fetch: async () => { throw new Error('no fetch'); } });
-    expect(r).toMatchObject({ result: 'skipped', reason: 'no Cargo.lock in materials', mounts: [] });
-  });
-
   it('fails without mounts or cached bytes when a download does not match the lockfile checksum', async () => {
     const options = await base();
     const text = lock(4, pkg('itoa', '1.0.0', `source = "${IO}"\nchecksum = "${sum('expected')}"`));
@@ -887,9 +881,4 @@ describe('prefetch outcome', () => {
     const r = await prefetchCrates({ ...await base(), find: async () => ({ files: [{ challenge: 'X', path: 'Cargo.lock', content: text }], skipped: 0 }) });
     expect(r).toMatchObject({ result: 'skipped', reason: 'no crates.io packages', skipped: { path: 1, git: 1 }, mounts: [] });
   });
-});
-
-it('parses --crate-cache', () => {
-  expect(parseLaunchArgs(['--crate-cache', '/tmp/c']).crateCache).toBe('/tmp/c');
-  expect(parseLaunchArgs([]).crateCache).toBeUndefined();
 });

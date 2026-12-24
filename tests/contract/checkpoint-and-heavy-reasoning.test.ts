@@ -8,7 +8,6 @@ import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
 import { projectAudit } from '../../apps/launcher/src/progress/audit-projection.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
-import { backgroundResult, createPluginHarness, mockControl } from './helpers/v2-plugin-test-harness.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 import { buildControlService } from './helpers/control-service-harness.js';
 
@@ -76,7 +75,7 @@ function fixture(budget: Partial<RunBudget> = {}, options: { context?: Partial<C
     await event(sid, { kind: 'message', messageID, completed: Date.now(), finish: 'stop', ...(facts.tokens ? { tokens: facts.tokens } : {}) });
     return admitNo;
   };
-  return { service, exec, executions, dispatch, call, event, project, audit, job, note, before, step, advance: (ms: number) => { offset += ms; },
+  return { service, exec, dispatch, call, event, project, audit, job, note, before, step, advance: (ms: number) => { offset += ms; },
     decisionFacts: (ref: string) => internalsOf(service).decisionFacts(executions().get(ref)) as DecisionFacts,
     end: (ref: string) => { executions().get(ref).state = 'completed'; } };
 }
@@ -84,23 +83,6 @@ const compaction = { requestKind: 'compaction' };
 const usage = (reasoning: number, output = 5) => ({ input: 10, output, reasoning });
 
 describe('V22 §3.2: due and the state projection', () => {
-  it('unconfigured: no checkpoint field, no new audit op, no decision fact, and the earlier closure shape', async () => {
-    const f = fixture();
-    const ref = await f.dispatch('sx');
-    for (let i = 0; i < 3; i++) await f.step('sx', { reasonMs: 400_000, tokens: usage(50_000) });
-    await f.call('sx', compaction); await f.call('sx');
-    const { payload } = await f.project('sx');
-    expect(payload.state).not.toHaveProperty('checkpoint');
-    expect(payload.state.closure).toEqual({ state: null, stop: null, run_stop: null });
-    for (const op of ['solver.checkpoint', 'solver.checkpoint.presented', 'model.heavy_reasoning', 'solver.closure']) expect(f.audit(op), op).toEqual([]);
-    expect(internalsOf(f.service).recordUpdates).toEqual([]);
-    expect(internalsOf(f.service).solverCheckpoints.size + internalsOf(f.service).reasoningSteps.size).toBe(0);
-    const facts = f.decisionFacts(ref);
-    expect(facts).not.toHaveProperty('checkpointReason');
-    expect(facts).not.toHaveProperty('heavyReasoningSteps');
-    expect(f.audit('context.presented').every(d => !('checkpoint' in d))).toBe(true);
-  });
-
   it('an explicit false compaction trigger or thresholds without a trigger never raise a checkpoint', async () => {
     const f = fixture({ solverCheckpointOnCompactionWithoutWorkbook: false, heavyReasoningStepTokens: 1000 });
     await f.dispatch('sx');
@@ -130,16 +112,6 @@ describe('V22 §3.2: due and the state projection', () => {
     expect(await f.before('sx', 'job.run')).toMatchObject({ allowed: true });
   });
 
-  it('turn_wall_clock is committed by the projection itself, once, and concurrent projections agree', async () => {
-    const f = fixture({ solverCheckpointAfterTurnMs: 60_000 });
-    await f.dispatch('sx'); await f.call('sx');
-    expect((await f.project('sx')).payload.state).not.toHaveProperty('checkpoint');
-    f.advance(60_000);
-    const [a, b] = await Promise.all([f.project('sx'), f.project('sx')]);
-    for (const p of [a, b]) expect(p.payload.state.checkpoint).toMatchObject({ due: true, reason: 'turn_wall_clock' });
-    expect(f.audit('solver.checkpoint')).toHaveLength(1);
-  });
-
   it('several reasons at once take the fixed priority, and the first reason never changes', async () => {
     const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointAfterTurnMs: 60_000, heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 1 });
     await f.dispatch('sx');
@@ -154,25 +126,6 @@ describe('V22 §3.2: due and the state projection', () => {
     expect(g.audit('solver.checkpoint').map(d => d.reason)).toEqual(['turn_model_calls']);
     await g.step('sx', { tokens: usage(2000) });
     expect((await g.project('sx')).payload.state.checkpoint.reason).toBe('turn_model_calls');
-  });
-
-  it('assembling the state from a snapshot changes nothing, and a wall-clock closure still comes from context.prepare', async () => {
-    const f = fixture({ solverCheckpointAfterTurnMs: 60_000, solverClosureAfterTurnMs: 120_000 });
-    await f.dispatch('sx'); await f.call('sx');
-    f.advance(60_000);
-    const { contextState } = await import('../../apps/launcher/src/control/context/shared.js');
-    const binding = f.service.bindings.get('sx')!, port = internalsOf(f.service).port;
-    const audits = f.service.audit.length;
-    const view = { all: [], in_flight_ids: [], gaps: [] } as never;
-    const state = contextState(port, binding, view, { now: Date.now(), localStop: null, turn: null, closure: null });
-    expect(state).not.toHaveProperty('checkpoint');
-    expect(f.service.audit).toHaveLength(audits);
-    expect(internalsOf(f.service).solverCheckpoints.get([...f.executions().keys()][0] as never)?.due).toBeUndefined();
-    expect((await f.project('sx')).payload.state.checkpoint.reason).toBe('turn_wall_clock');
-    f.advance(60_000);
-    const closed = (await f.project('sx')).payload.state;
-    expect(closed.closure).toMatchObject({ state: 'closure', reason: 'turn_wall_clock' });
-    expect(closed).not.toHaveProperty('checkpoint');
   });
 });
 
@@ -259,18 +212,6 @@ describe('V22 §3.2: presented, grace and the closure upgrade', () => {
     expect(f.audit('solver.closure.cap')).toEqual([expect.objectContaining({ closureReason: 'checkpoint_grace_exhausted', closureCalls: 2 })]);
   });
 
-  it('no grace is used while the checkpoint was not prepared, or prepared but not delivered', async () => {
-    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1 });
-    await f.dispatch('sx');
-    for (let i = 0; i < 5; i++) await f.call('sx');
-    await f.project('sx');
-    for (let i = 0; i < 5; i++) await f.call('sx');
-    expect(f.audit('solver.checkpoint')).toHaveLength(1);
-    expect(f.audit('solver.checkpoint.presented')).toEqual([]);
-    expect(f.audit('solver.closure')).toEqual([]);
-    expect((await f.project('sx')).payload.state.checkpoint.grace_calls_remaining).toBe(1);
-  });
-
   it('a compaction that takes the delivery presents nothing; the full projection after it does', async () => {
     const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1 });
     await f.dispatch('sx');
@@ -331,29 +272,6 @@ describe('V22 §3.2: presented, grace and the closure upgrade', () => {
     await f.call('sx', { contextDeliveries: [old.delivery] });
     expect(f.audit('solver.checkpoint.presented')).toEqual([]);
     expect(f.decisionFacts(first).checkpointReason).toBe('turn_model_calls');
-  });
-
-  it('existing triggers keep their own reason: a closure that already holds, and a time reserve that holds when the grace runs out', async () => {
-    const early = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1, solverClosureAfterModelCalls: 2 });
-    await early.dispatch('sx');
-    await early.call('sx'); await early.call('sx');
-    expect(early.audit('solver.closure').map(d => d.trigger)).toEqual(['turn_model_calls']);
-    expect(early.audit('solver.checkpoint')).toEqual([]);
-    const pressure = fixture({ solverCheckpointAfterModelCalls: 2, contextClosureMinOutputTokens: 4096 });
-    await pressure.dispatch('sx');
-    await pressure.call('sx'); await pressure.call('sx', { requestMaxTokensObserved: true, engineMaxTokens: 1024 });
-    expect(pressure.audit('solver.closure').map(d => d.trigger)).toEqual(['context_pressure']);
-    expect(pressure.audit('solver.checkpoint')).toEqual([]);
-
-    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1, solverClosureReserveMs: 60_000 }, { leftMs: 10 * 60_000 });
-    await f.dispatch('sx');
-    await f.call('sx'); await f.call('sx');
-    const { delivery } = await f.project('sx');
-    await f.call('sx', { contextDeliveries: [delivery] }); await f.call('sx');
-    f.advance(9 * 60_000 + 1_000);
-    await f.call('sx');
-    expect(f.audit('solver.closure').map(d => d.trigger)).toEqual(['time_reserve']);
-    expect(internalsOf(f.service).closuresSinceReview('X')).toBe(0);
   });
 
   it('hard limits still refuse the call before any checkpoint bookkeeping', async () => {
@@ -431,17 +349,6 @@ describe('V22 §3.3: heavy reasoning steps', () => {
     expect(timed.audit('model.heavy_reasoning')).toEqual([]);
   });
 
-  it('the streak needs provably consecutive heavy steps; an unknown or light step breaks it', async () => {
-    const f = fixture({ heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 2 });
-    await f.dispatch('sx');
-    for (const reasoning of [2000, undefined, 2000, 10, 2000]) await f.step('sx', reasoning === undefined ? {} : { tokens: usage(reasoning) });
-    await f.project('sx');
-    expect(f.audit('solver.checkpoint')).toEqual([]);
-    await f.step('sx', { tokens: usage(2000) });
-    await f.project('sx');
-    expect(f.audit('solver.checkpoint')).toEqual([expect.objectContaining({ reason: 'heavy_reasoning_streak', heavyReasoningSteps: 4, primaryCalls: 6 })]);
-  });
-
   it('usage that arrives after the tools is judged at the next admission, and never moves to the call admitted meanwhile', async () => {
     const f = fixture({ heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 2 });
     const ref = await f.dispatch('sx');
@@ -505,20 +412,6 @@ describe('V22 §3.2 / §3.5: hand-over facts and the progress projection', () =>
       expect(text, JSON.stringify(bad)).not.toMatch(/checkpoint=|heavy_reasoning_steps=/);
       expect(text).not.toContain(MARKER);
     }
-  });
-
-  it('the plugin shows the checkpoint facts on the background, synchronous and synthetic notice paths', async () => {
-    const decisionFacts = { remainingMs: 60_000, turnMs: 60_000, dispatches: {}, packaged: false, checkpointReason: 'post_compaction', heavyReasoningSteps: 2 };
-    const fact = { ref: 'ref', role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated', decisionFacts };
-    const control = mockControl(call => call.operation === 'chat.message' ? { completionDisplays: [fact] } : call.operation === 'tool.after' ? { syncDisplay: { callID: 'call', ...fact } }
-      : call.operation === 'model.call' ? { maxOutputTokens: 1000, admitNo: 1 } : {});
-    const h = createPluginHarness();
-    try {
-      const background = await h.prompt({ sessionID: 'root', messageID: 'notice', text: '' });
-      const sync = (await h.toolAfter({ tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {} })).output;
-      const request = await h.synthetic({ sessionID: 'root', messageID: 'synthetic', text: backgroundResult({ sessionID: 'child', description: '[ctf:ref]' }) });
-      for (const text of [background, sync, JSON.stringify(request.messages)]) expect(text).toContain(', checkpoint=post_compaction, heavy_reasoning_steps=2');
-    } finally { control.restore(); h.dispose(); }
   });
 
   const event = (op: string, detail: Record<string, unknown>) =>

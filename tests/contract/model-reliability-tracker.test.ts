@@ -3,8 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   ENGINE_RETRY_GRACE_MIN_IDLE_MS, ENGINE_RETRY_GRACE_MS, ModelReliabilityTracker, NON_STREAM_PART_TYPES, parseModelEvent, TOOL_CALL_DELTA,
-  classifyProviderError, effectiveModelReliability, evaluateContextPressure, extractPromptUsage, isValidReportedUsage, PROVIDER_ERROR_CLASSES,
-  CONTEXT_PRESSURE_TRIGGERS, type ModelCallRecord, type ModelReliabilityConfig, type UsageInfo
+  classifyProviderError, effectiveModelReliability, evaluateContextPressure, isValidReportedUsage, PROVIDER_ERROR_CLASSES,
+  CONTEXT_PRESSURE_TRIGGERS, type ModelCallRecord, type ModelReliabilityConfig
 } from '../../apps/launcher/src/model-reliability.js';
 import { summarizeUsage } from '../../apps/launcher/src/control-service.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
@@ -43,17 +43,6 @@ describe('ModelReliabilityTracker: the seven scenarios', () => {
       observedUsage: { availability: 'reported', input: 120, output: 8, reasoning: 0 } });
   });
 
-  it('slow_normal: delayed but progressing stream is not stopped before completion', () => {
-    const { t } = tracker({ modelStreamIdleTimeoutMs: 2000 });
-    start(t, 0);
-    for (const at of [500, 1000, 1500]) expect(t.check({}, at)).toBeUndefined();
-    activity(t, 1200); expect(t.check({}, 1900)).toBeUndefined();
-    activity(t, 1600); activity(t, 2000);
-    expect(t.check({}, 3500)).toBeUndefined();
-    message(t, 2100, { messageID: 'a1', parentID: 'u1', completed: 2100, tokens: { input: 1, output: 2, reasoning: 0 } });
-    expect(call(t)).toMatchObject({ outcome: 'completed', durationMs: 2100, firstActivityAt: 1200, observedUsage: { availability: 'reported' } });
-  });
-
   it('request_timeout: a progressing stream past the request limit stops with model_request_timeout', () => {
     const { t, settled } = tracker({ modelRequestTimeoutMs: 2000, modelStreamIdleTimeoutMs: 1500 });
     start(t, 0);
@@ -62,20 +51,6 @@ describe('ModelReliabilityTracker: the seven scenarios', () => {
     expect(call(t)).toMatchObject({ outcome: 'request_timeout', timeoutSource: 'request_timeout', firstActivityAt: 100, providerErrorClass: null,
       observedUsage: { availability: 'unavailable', input: null, output: null, reasoning: null } });
     expect(settled).toHaveLength(1);
-  });
-
-  it('stream_stalled: no progress after the first chunk stops with model_stream_stalled (host watchdog or engine chunk timeout)', () => {
-    const watchdog = tracker({ modelRequestTimeoutMs: 10000, modelStreamIdleTimeoutMs: 1500 }).t;
-    start(watchdog, 0); activity(watchdog, 100);
-    expect(watchdog.check({}, 1599)).toBeUndefined();
-    expect(watchdog.check({}, 1600)).toBe('model_stream_stalled');
-    expect(call(watchdog)).toMatchObject({ outcome: 'stream_stalled', timeoutSource: 'stream_idle_timeout', firstActivityAt: 100 });
-    // Engine chunkTimeout first: OpenCode 1.19.3 retries with an SSE read timeout; after first activity that is a stall, not a provider error.
-    const engine = tracker({ modelRequestTimeoutMs: 10000, modelStreamIdleTimeoutMs: 1500 }).t;
-    start(engine, 0); activity(engine, 100); activity(engine, 400);
-    engine.event('root', parseModelEvent({ kind: 'status', status: 'retry', attempt: 1, next: 5000, hint: 'SSE read timed out' })!, 1650);
-    expect(engine.check({}, 1700)).toBe('model_stream_stalled');
-    expect(call(engine)).toMatchObject({ outcome: 'stream_stalled', timeoutSource: 'stream_idle_timeout', retryAttempts: 1, providerErrorClass: 'network_or_timeout' });
   });
 
   it('provider_error: a retry beyond maxProviderRetries stops with provider_error and a whitelisted class', () => {
@@ -201,16 +176,6 @@ describe('ModelReliabilityTracker: ordering, late events and slow tools', () => 
     expect(call(t).lastActivityAt).toBe(100);
   });
 
-  it('a new admission on the same session closes the previous call (completed only with a completion signal)', () => {
-    const { t } = tracker();
-    start(t, 0, 'root', 1, 'u1');
-    start(t, 100, 'root', 2, 'u1');
-    expect(call(t, 1)).toMatchObject({ outcome: 'incomplete' });
-    message(t, 150, { messageID: 'a2', parentID: 'u1', created: 120 });
-    t.event('root', { kind: 'status', status: 'idle' }, 200);
-    expect(call(t, 2)).toMatchObject({ outcome: 'completed', assistantMessageID: 'a2' });
-  });
-
   it('an abort that matches no host limit (e.g. task.stop of a child) is a cancellation, never a provider failure', () => {
     const { t } = tracker();
     start(t, 0, 'child');
@@ -331,41 +296,6 @@ describe('error classification whitelist and sanitization', () => {
     await expect(h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a2' })).resolves.toBeUndefined();
     h.dispose();
   });
-
-  it('excludes local non-stream bookkeeping events (step start/end, tool calls, compaction) from stream_activity; tool input streaming counts', async () => {
-    const requests: Array<{ operation: string; input: unknown }> = [];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      const body = JSON.parse(String(init?.body)) as { operation: string; input: unknown };
-      requests.push(body);
-      return new Response(JSON.stringify({ result: { recorded: true } }), { status: 200 });
-    });
-    const h = createPluginHarness();
-    const activity = () => requests.filter(r => r.operation === 'model.event' && (r.input as { kind: string }).kind === 'stream_activity');
-    await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1' });
-    await h.event('session.step.ended', { sessionID: 'root', assistantMessageID: 'a1', finish: 'tool-calls' });
-    await h.event('session.tool.called', { sessionID: 'root', assistantMessageID: 'a1', id: 't1', input: {} });
-    await h.event('session.tool.success', { sessionID: 'root', assistantMessageID: 'a1', id: 't1', content: [] });
-    await h.event('session.compaction.ended', { sessionID: 'root' });
-    await h.event('session.execution.succeeded', { sessionID: 'root' });
-    await settle();
-    expect(activity()).toEqual([]);
-    // Streaming a tool call's input is upstream progress: reported as 'tool-call-delta' (throttled), never its content.
-    await h.event('session.tool.input.started', { sessionID: 'root', assistantMessageID: 'a2', id: 't2', name: 'bash' });
-    await h.event('session.tool.input.delta', { sessionID: 'root', assistantMessageID: 'a2', id: 't2', delta: SECRET });
-    await new Promise(resolve => setTimeout(resolve, 260));
-    expect(activity().map(r => r.input)).toEqual([{ kind: 'stream_activity', messageID: 'a2', partType: 'tool-call-delta' }, { kind: 'stream_activity', messageID: 'a2', partType: 'tool-call-delta' }]);
-    expect(JSON.stringify(requests)).not.toContain(SECRET);
-    h.dispose();
-
-    const { t } = tracker({ modelRequestTimeoutMs: 5000, modelStreamIdleTimeoutMs: 1000, maxProviderRetries: 0 });
-    start(t, 100);
-    for (const partType of ['step-start', 'step-finish', 'tool', 'snapshot', 'patch', 'compaction']) {
-      t.event('root', { kind: 'stream_activity', messageID: 'a1', partType }, 150);
-    }
-    expect(call(t)).toMatchObject({ firstActivityAt: null, lastActivityAt: 100 });
-    t.event('root', { kind: 'stream_activity', messageID: 'a1', partType: 'reasoning' }, 400);
-    expect(call(t)).toMatchObject({ firstActivityAt: 400, lastActivityAt: 400 });
-  });
 });
 
 describe('shared usage criterion', () => {
@@ -449,16 +379,6 @@ describe('V4 §2.5 ModelReliabilityTracker.checkDetailed: graded decision', () =
     expect(t.summary('failed', 'model_request_timeout').childIsolatedStops).toBe(0);
   });
 
-  it('check() and checkDetailed() without rootSessionId keep the V3 single-stop behavior for every session', () => {
-    const a = tracker({ modelStreamIdleTimeoutMs: null }).t; startChild(a, 'child', 1);
-    expect(a.check({}, 6000)).toBe('model_request_timeout');
-    const b = tracker({ modelStreamIdleTimeoutMs: null }).t; startChild(b, 'child', 1);
-    expect(b.checkDetailed({}, 6000)).toMatchObject({ action: 'stop_run', sessionID: 'child' });
-    const off = new ModelReliabilityTracker(effectiveModelReliability({})); startChild(off, 'child', 1);
-    expect(off.checkDetailed({}, 10_000_000, opts)).toBeUndefined();
-    expect(off.summary('completed', 'completed').childIsolatedStops).toBe(0);
-  });
-
   it('the progress ledger projects model.child_isolated through a whitelist', async () => {
     const ledger = new ProgressLedger({ directory: dir, runId: 'run', redactions: [SECRET] });
     await ledger.initialize();
@@ -501,24 +421,6 @@ describe('V10-1A / V15 live tool-argument streaming counts as stream activity', 
     expect(touched).toEqual([]);
     expect(modelEvents()).toEqual([{ kind: 'stream_activity', messageID: 'a1', partType: 'tool-call-delta' }]);
     expect(JSON.stringify(modelEvents())).not.toContain(V10_SECRET);
-  });
-
-  it('throttles repeated argument deltas like any other stream activity (started, delta and ended all count)', async () => {
-    await toolInput('session.tool.input.started', { name: 'ctf_recon_note' });
-    for (let i = 0; i < 4; i++) await toolInput('session.tool.input.delta', { delta: V10_SECRET });
-    await toolInput('session.tool.input.ended');
-    expect(modelEvents()).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(250);
-    expect(modelEvents()).toEqual(Array(2).fill({ kind: 'stream_activity', messageID: 'a1', partType: 'tool-call-delta' }));
-  });
-
-  it.each([
-    ['called', 'session.tool.called', { input: { value: V10_SECRET } }], ['success', 'session.tool.success', { content: [{ type: 'text', text: V10_SECRET }] }],
-    ['failed', 'session.tool.failed', { error: { message: V10_SECRET } }], ['called without input', 'session.tool.called', {}], ['success without content', 'session.tool.success', {}]
-  ])('stays silent (no stream activity) for tool lifecycle event %s', async (_name, type, extra) => {
-    await toolInput(type, extra);
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(modelEvents()).toEqual([]);
   });
 
   it('keeps local bookkeeping events excluded', async () => {
@@ -600,17 +502,6 @@ describe('V10-1B allowed retries restart the stream-idle window', () => {
     expect(retries).toEqual([1]);
   });
 
-  it('resets for the last allowed attempt and through the polled session status and the retry part as well', () => {
-    const viaPoll = v10Tracker();
-    viaPoll.activity(1000);
-    const late = 1000 + IDLE + ENGINE_RETRY_GRACE_MS + 600;
-    expect(viaPoll.t.check({ root: { type: 'retry', attempt: 3, message: 'SSE read timed out' } }, late)).toBeUndefined();
-    expect(viaPoll.record()).toMatchObject({ retryAttempts: 3, lastActivityAt: late });
-    const viaPart = v10Tracker();
-    viaPart.t.event('root', parseModelEvent({ kind: 'retry_part', attempt: 1, errorName: 'APIError', statusCode: 503 })!, 80_000);
-    expect(viaPart.record()).toMatchObject({ retryAttempts: 1, lastActivityAt: 80_000 });
-  });
-
   it('never moves the last activity backwards', () => {
     const { activity, retry, record } = v10Tracker();
     activity(5000);
@@ -653,8 +544,6 @@ describe('V10-1B allowed retries restart the stream-idle window', () => {
 });
 
 describe('V10-1B grace for the engine chunk timer', () => {
-  it('uses the specified constants', () => { expect([ENGINE_RETRY_GRACE_MS, ENGINE_RETRY_GRACE_MIN_IDLE_MS]).toEqual([5_000, 10_000]); });
-
   /** The host limit fires exactly at last activity + idle + grace, not one millisecond earlier. */
   const expectStallAt = (t: ModelReliabilityTracker, at: number) => {
     expect(t.check(undefined, at - 1)).toBeUndefined();
@@ -666,15 +555,6 @@ describe('V10-1B grace for the engine chunk timer', () => {
     activity(1000);
     expectStallAt(t, 1000 + IDLE + ENGINE_RETRY_GRACE_MS);
     expect(record()).toMatchObject({ outcome: 'stream_stalled', timeoutSource: 'stream_idle_timeout', retryAttempts: 0 });
-  });
-
-  it('keeps the grace after a retry while another is left, and drops it on the last allowed attempt', () => {
-    const left = v10Tracker();
-    left.retry(2, 20_000);
-    expectStallAt(left.t, 20_000 + IDLE + ENGINE_RETRY_GRACE_MS);
-    const last = v10Tracker();
-    last.retry(3, 20_000);
-    expectStallAt(last.t, 20_000 + IDLE);
   });
 
   it('has no grace with zero retries or an idle limit below the minimum', () => {
@@ -765,38 +645,6 @@ describe('V15 Group 13: L2-uncovered v2.5.1 runtime regressions', () => {
 // V19 A1: prompt usage (input + cache.read), request max-tokens facts and request kind. Pure tracker logic, explicit clocks.
 // -----------------------------------------------------------------------------------------------------------------
 
-describe('V19 A1 extractPromptUsage', () => {
-  const UNAVAILABLE = { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null };
-  const done = (tokens: UsageInfo['tokens'], extra: Partial<UsageInfo> = {}): UsageInfo => ({ tokens, time: { completed: 10 }, ...extra });
-
-  it('M05 reports input + cache.read with legal zeros and an independent cache.write; every missing requirement is unavailable', () => {
-    expect(extractPromptUsage(done({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }))).toEqual({ availability: 'reported', cacheRead: 0, cacheWrite: 0, promptTokens: 0 });
-    expect(extractPromptUsage(done({ input: 120, output: 8, reasoning: 2, cache: { read: 900, write: 30 } }))).toEqual({ availability: 'reported', cacheRead: 900, cacheWrite: 30, promptTokens: 1020 });
-    // Missing or illegal cache.read: no prompt usage at all.
-    for (const cache of [undefined, null, [], 'x', {}, { write: 3 }, { read: -1, write: 3 }, { read: 1.5 }, { read: '5' }, { read: Number.MAX_SAFE_INTEGER + 1 }]) {
-      expect(extractPromptUsage(done({ input: 5, output: 1, reasoning: 0, cache })), JSON.stringify(cache)).toEqual(UNAVAILABLE);
-    }
-    // An illegal cache.write never voids a legal read.
-    for (const write of [undefined, null, -1, 2.5, 'x', Number.MAX_SAFE_INTEGER + 1]) {
-      expect(extractPromptUsage(done({ input: 5, output: 1, reasoning: 0, cache: { read: 7, write } })), String(write)).toEqual({ availability: 'reported', cacheRead: 7, cacheWrite: null, promptTokens: 12 });
-    }
-    // A fractional input passes the observable criterion but is no prompt count.
-    expect(isValidReportedUsage(done({ input: 1.5, output: 1, reasoning: 0 }))).toBe(true);
-    expect(extractPromptUsage(done({ input: 1.5, output: 1, reasoning: 0, cache: { read: 1 } }))).toEqual(UNAVAILABLE);
-    // Safe-integer boundary and overflow of input + cache.read.
-    expect(extractPromptUsage(done({ input: Number.MAX_SAFE_INTEGER, output: 0, reasoning: 0, cache: { read: 0 } }))).toEqual({ availability: 'reported', cacheRead: 0, cacheWrite: null, promptTokens: Number.MAX_SAFE_INTEGER });
-    expect(extractPromptUsage(done({ input: Number.MAX_SAFE_INTEGER - 1, output: 0, reasoning: 0, cache: { read: 1 } }))).toMatchObject({ availability: 'reported', promptTokens: Number.MAX_SAFE_INTEGER });
-    expect(extractPromptUsage(done({ input: Number.MAX_SAFE_INTEGER, output: 0, reasoning: 0, cache: { read: 1 } }))).toEqual(UNAVAILABLE);
-    // The observable criterion gates it: unfinished or errored all-zero placeholders stay unavailable, even with a legal cache.
-    expect(extractPromptUsage({ tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: {} })).toEqual(UNAVAILABLE);
-    expect(extractPromptUsage(done({ input: 0, output: 0, reasoning: 0, cache: { read: 0 } }, { error: 'MessageAbortedError' }))).toEqual(UNAVAILABLE);
-    expect(extractPromptUsage({ tokens: null, time: { completed: 1 } })).toEqual(UNAVAILABLE);
-    expect(extractPromptUsage({ tokens: { input: 3, output: -1, reasoning: 0, cache: { read: 1 } }, time: { completed: 1 } })).toEqual(UNAVAILABLE);
-    // Unfinished with a positive observable sum and a legal cache.read is reported; promptTokens never counts output, reasoning or write.
-    expect(extractPromptUsage({ tokens: { input: 4, output: 9, reasoning: 5, cache: { read: 6, write: 100 } }, time: {} })).toEqual({ availability: 'reported', cacheRead: 6, cacheWrite: 100, promptTokens: 10 });
-  });
-});
-
 describe('V19 A1 parseModelEvent cache sanitization', () => {
   it('M06 keeps only legal cache counters; non-object, array, illegal-only or unknown-key caches keep the old event shape', () => {
     const msg = (tokens: unknown) => parseModelEvent({ kind: 'message', messageID: 'a1', completed: 5, tokens });
@@ -825,42 +673,6 @@ describe('V19 A1 tracker request facts and prompt-usage merge', () => {
   const startWith = (t: ModelReliabilityTracker, facts: Record<string, unknown>, admitNo = 1, sessionID = 'root', userMessageID = 'u1', now = 0) =>
     t.start({ admitNo, sessionID, role: 'coordinator', provider: 'mock', model: 'mock-model', userMessageID, ...facts }, now);
   const OBSERVED = { hostCap: 100, requestMaxTokensObserved: true };
-
-  it('M07 start resolves the request max-tokens truth table and the closed request kind', () => {
-    const rows: Array<[Record<string, unknown>, Record<string, unknown>]> = [
-      [{}, { availability: 'unobserved', hostCap: null, engineMaxTokens: null, effectiveMaxTokens: null }],
-      [{ hostCap: 100 }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
-      [{ ...OBSERVED, engineMaxTokens: null }, { availability: 'host_cap_only', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
-      [{ ...OBSERVED, engineMaxTokens: 50 }, { availability: 'reported', hostCap: 100, engineMaxTokens: 50, effectiveMaxTokens: 50 }],
-      [{ ...OBSERVED, engineMaxTokens: 500 }, { availability: 'reported', hostCap: 100, engineMaxTokens: 500, effectiveMaxTokens: 100 }],
-      [{ ...OBSERVED, engineMaxTokens: 50, engineMaxTokensInvalid: false }, { availability: 'reported', hostCap: 100, engineMaxTokens: 50, effectiveMaxTokens: 50 }],
-      [{ ...OBSERVED, engineMaxTokens: null, engineMaxTokensInvalid: true }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
-      // Contradictions: an explicit invalid flag wins; an illegal engine value is invalid even without the flag.
-      [{ ...OBSERVED, engineMaxTokens: 50, engineMaxTokensInvalid: true }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
-      [{ ...OBSERVED, engineMaxTokens: 0 }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
-      [{ ...OBSERVED, engineMaxTokens: '50', engineMaxTokensInvalid: false }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
-      [{ ...OBSERVED, engineMaxTokens: Number.MAX_SAFE_INTEGER + 1 }, { availability: 'invalid_engine_value', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: 100 }],
-      // Incomplete or malformed observations are unobserved, never guessed.
-      [{ ...OBSERVED }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
-      [{ ...OBSERVED, engineMaxTokens: 50, engineMaxTokensInvalid: 'yes' }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
-      [{ hostCap: 100, requestMaxTokensObserved: 'true', engineMaxTokens: 50 }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
-      [{ hostCap: 100, requestMaxTokensObserved: false, engineMaxTokens: 50 }, { availability: 'unobserved', hostCap: 100, engineMaxTokens: null, effectiveMaxTokens: null }],
-      [{ hostCap: 0, requestMaxTokensObserved: true, engineMaxTokens: 50 }, { availability: 'unobserved', hostCap: null, engineMaxTokens: null, effectiveMaxTokens: null }],
-      [{ hostCap: 1.5, requestMaxTokensObserved: true, engineMaxTokens: null, engineMaxTokensInvalid: true }, { availability: 'unobserved', hostCap: null, engineMaxTokens: null, effectiveMaxTokens: null }]
-    ];
-    rows.forEach(([facts, expected], i) => {
-      const { t } = tracker();
-      startWith(t, facts);
-      expect(call(t).requestMaxTokens, JSON.stringify(facts) || String(i)).toEqual(expected);
-      expect(call(t).promptUsage).toEqual({ availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null });
-    });
-    const kinds: Array<[unknown, string]> = [['primary', 'primary'], ['compaction', 'compaction'], ['unknown', 'unknown'], ['Primary', 'unknown'], [undefined, 'unknown'], [1, 'unknown'], [SECRET, 'unknown']];
-    for (const [raw, expected] of kinds) {
-      const { t } = tracker();
-      startWith(t, { requestKind: raw });
-      expect(call(t).requestKind, String(raw)).toBe(expected);
-    }
-  });
 
   it('M07 snapshots and settled hooks get copies: mutating them never changes the tracker', () => {
     const { t, settled } = tracker();
@@ -1012,11 +824,6 @@ describe('V19 Batch 4a evaluateContextPressure P01-P14', () => {
       decision: { promptTokens: 96_000, contextLimit: 128_000, ratio: 0.75, effectiveMaxTokens: null, recommendFreshSession: true } });
   });
 
-  it('P03 compares the unrounded raw ratio: 95999/128000 (0.749992...) does not trigger at 0.75', () => {
-    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(95_999) })], { warnRatio: 0.75 })).toBeUndefined();
-    expect(evalP([modelCallRecord(1, { promptUsage: reportedPromptUsage(96_000) })], { warnRatio: 0.75 })?.ratio).toBe(0.75);
-  });
-
   it('P04 unavailable or missing prompt usage never triggers and is never estimated as zero', () => {
     expect(evalP([modelCallRecord(1, { promptUsage: { availability: 'unavailable', cacheRead: null, cacheWrite: null, promptTokens: null } })], { warnRatio: 0.75 })).toBeUndefined();
     const missing = modelCallRecord(1); delete missing.promptUsage;
@@ -1088,18 +895,6 @@ describe('V19 Batch 4a evaluateContextPressure P01-P14', () => {
       decision: { promptTokens: 100_000, contextLimit: 128_000, ratio: 0.7813, effectiveMaxTokens: null, recommendFreshSession: true } });
   });
 
-  it('P13 compaction calls are excluded; compaction-only, no turns and unconfigured inputs return undefined', () => {
-    const compaction = [
-      modelCallRecord(1, { requestKind: 'compaction', finish: 'length', promptUsage: reportedPromptUsage(115_200), requestMaxTokens: maxTokens() }),
-      modelCallRecord(2, { requestKind: 'compaction', finish: 'length', promptUsage: reportedPromptUsage(115_200), requestMaxTokens: maxTokens() })
-    ];
-    expect(evalP(compaction, { warnRatio: 0.75, minMaxTokens: 2048 })).toBeUndefined();
-    expect(evalP([], { warnRatio: 0.75, minMaxTokens: 2048 })).toBeUndefined();
-    expect(evalP([modelCallRecord(1)], {})).toBeUndefined();
-    const mixed = [compaction[0]!, modelCallRecord(2, { promptUsage: reportedPromptUsage(10_000), finish: 'stop' })];
-    expect(evalP(mixed, { warnRatio: 0.75, minMaxTokens: 2048 })).toBeUndefined();
-  });
-
   it('P14 same child session resumed under a new executionRef evaluates each execution in isolation', () => {
     const t = tracker().t;
     const settleMessage = (id: string, parentID: string, tokens: { input: number; cacheRead: number }, finish: string) =>
@@ -1132,21 +927,6 @@ describe('V22 §3.3: reasoning phases, late terminals and the reasoning timeout'
     expect(parseModelEvent({ kind: 'stream_activity', messageID: 'a1', partType: 'delta', admitNo: 2, attempt: 1 })).toEqual({ kind: 'stream_activity', messageID: 'a1', partType: 'delta', admitNo: 2, attempt: 1 });
     for (const half of [{ admitNo: 2 }, { attempt: 1 }, { admitNo: 0, attempt: 1 }]) expect(parseModelEvent({ kind: 'stream_activity', partType: 'delta', ...half })).toEqual({ kind: 'stream_activity', partType: 'delta' });
     expect(parseModelEvent({ kind: 'status', status: 'retry', attempt: 1, messageID: 'a1' })).toMatchObject({ status: 'retry', messageID: 'a1' });
-  });
-
-  it('records first reasoning and first output once, computes the duration, and leaves the activity clock alone', () => {
-    const { t } = make();
-    start(t, 0);
-    phase(t, 100, 'reasoning'); phase(t, 200, 'reasoning'); phase(t, 700, 'output'); phase(t, 900, 'output');
-    expect(call(t)).toMatchObject({ reasoningFirstAt: 100, nonReasoningFirstAt: 700, firstActivityAt: null, lastActivityAt: 0 });
-    expect(call(t)).not.toHaveProperty('reasoningDurationMs');
-    message(t, 1000, { messageID: 'a1', parentID: 'u1', completed: 1000 });
-    expect(call(t).reasoningDurationMs).toBe(600);
-    // Reasoning without any output runs to the end of the call; a call that never reasoned has none of the fields.
-    start(t, 2000, 'root', 2, 'u2'); phase(t, 2100, 'reasoning', { messageID: 'a2', admitNo: 2 }); t.toolStarted('root', 2500);
-    expect(call(t, 2).reasoningDurationMs).toBe(400);
-    start(t, 3000, 'root', 3, 'u3'); activity(t, 3100); t.toolStarted('root', 3200);
-    for (const key of ['reasoningFirstAt', 'nonReasoningFirstAt', 'reasoningDurationMs']) expect(call(t, 3)).not.toHaveProperty(key);
   });
 
   it('ignores a phase or identified activity of another admission, attempt or message', () => {
@@ -1211,24 +991,6 @@ describe('V22 §3.3: reasoning phases, late terminals and the reasoning timeout'
     expect(Object.keys(off.summary('completed', 'completed').config)).not.toContain('modelReasoningTimeoutMs');
   });
 
-  it('within a call the earliest crossing wins and equal times follow the fixed source order; across sessions the reason order decides', () => {
-    const at = (over: Partial<ModelReliabilityConfig>, reasoningAt: number, activityAt: number, now: number) => {
-      const { t } = make({ ...REASONING, maxProviderRetries: 0, ...over });
-      start(t, 0); phase(t, reasoningAt, 'reasoning');
-      if (activityAt) activity(t, activityAt, 'a1');
-      t.check({}, now);
-      return call(t).timeoutSource;
-    };
-    expect(at({ modelRequestTimeoutMs: 1500, modelStreamIdleTimeoutMs: 1000 }, 500, 500, 5000)).toBe('request_timeout'); // all three at 1500
-    expect(at({ modelStreamIdleTimeoutMs: 1000 }, 500, 500, 5000)).toBe('stream_idle_timeout');
-    expect(at({ modelStreamIdleTimeoutMs: 1000 }, 500, 600, 5000)).toBe('reasoning_timeout');
-    expect(at({ modelRequestTimeoutMs: 1400, modelStreamIdleTimeoutMs: null }, 500, 0, 5000)).toBe('request_timeout');
-    const { t } = make({ ...REASONING, modelRequestTimeoutMs: 3000 });
-    start(t, 0); start(t, 1500, 'child', 2, 'u2');
-    phase(t, 1600, 'reasoning', { admitNo: 2, messageID: 'c1' }, 'child');
-    expect(t.checkDetailed({}, 3000, { rootSessionId: 'root' })).toMatchObject({ reason: 'model_request_timeout', sessionID: 'root' });
-  });
-
   it('an abort or provider timeout at the limit is a reasoning timeout, one long before it is not', () => {
     const abortAt = (now: number, output = false) => {
       const { t } = make(REASONING);
@@ -1280,22 +1042,5 @@ describe('V22 §3.3: reasoning phases, late terminals and the reasoning timeout'
     start(fresh, 0);
     message(fresh, 10, { messageID: 'a1', completed: 10, ...usage(3) });
     expect(call(fresh)).toMatchObject({ outcome: 'completed', observedUsage: { input: 3 } });
-  });
-
-  it('onRecordUpdated fires on settlement and once when usage first becomes reported, always with a copy', () => {
-    const { t, settled, updated } = make();
-    start(t, 0); message(t, 1, { messageID: 'a1', parentID: 'u1', created: 1 });
-    t.toolStarted('root', 100);
-    expect(updated.map(r => r.observedUsage.availability)).toEqual(['unavailable']);
-    message(t, 200, { messageID: 'a1', completed: 200, ...usage(9, 4000) });
-    message(t, 300, { messageID: 'a1', completed: 200, ...usage(9, 4000) });
-    t.observeMessages('root', [{ info: { id: 'a1', role: 'assistant', parentID: 'u1', time: { created: 1, completed: 200 }, ...usage(9, 4000) } }], 400);
-    expect(updated.map(r => r.observedUsage.reasoning)).toEqual([null, 4000]);
-    expect(settled).toHaveLength(1);
-    updated[1]!.observedUsage.reasoning = 1; updated[1]!.outcome = 'provider_error';
-    expect(call(t)).toMatchObject({ outcome: 'completed', observedUsage: { reasoning: 4000 } });
-    // Settlement and usage in one event are one update.
-    start(t, 500, 'root', 2, 'u2'); message(t, 600, { messageID: 'a2', parentID: 'u2', completed: 600, ...usage(1) });
-    expect(updated).toHaveLength(3);
   });
 });

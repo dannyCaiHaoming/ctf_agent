@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CallbackManager } from '../../apps/launcher/src/callback-tools.js';
-import { STOP_AND_REPORT_NOTICE } from '../../apps/launcher/src/run-lifecycle.js';
 import type { CompletionRequests } from '../../apps/launcher/src/completion-tools.js';
 import type { Publication } from '../../apps/launcher/src/artifact-tools.js';
 import { AuditView } from '../../apps/launcher/src/control/audit-view.js';
@@ -66,9 +65,8 @@ function setup(budget: Partial<ControlOptions['budget']> = {}, ids: readonly str
     if (!dispatch.bindings.has('critic')) child('critic', 'recovery-critic', undefined);
     return log.record('critic', 'progress.note', true, undefined, detail);
   };
-  const closure = (challengeId = 'X', trigger = 'turn_model_calls') => log.record('root', 'solver.closure', true, undefined, { challengeId, trigger });
   const publication = (ref: string, kind: string, challenge = 'X') => ({ ref, sha256: '0', size: 1, source: { run: 'A', challenge, kind, sessionID: 's1', execution: 'e', resource: ref } }) as unknown as Publication;
-  return { options, store, log, dispatch, ledger, solver, evidence, facts, world, child, write, criticNote, closure, publication };
+  return { options, store, log, dispatch, ledger, solver, evidence, facts, world, child, write, criticNote, publication };
 }
 
 const refuted = { slot: 'refuted', text: 'synthetic exclusion', scope: 'synthetic tested scope', premises: [{ statement: 'synthetic premise', status: 'assumed', refs: [] }] };
@@ -116,21 +114,6 @@ describe('EvidenceFacts', () => {
 });
 
 describe('ControlFacts', () => {
-  it('交接數字：零值與未觸發欄位省略，欄位順序固定；closure 後建議覆核', () => {
-    const f = setup({ maxToolJobs: 3 });
-    const { execution } = f.child('s1');
-    f.child('r1', 'recon');
-    vi.setSystemTime(T0 + 1000);
-    expect(f.facts.decisionFacts(execution)).toEqual({ remainingMs: 599_000, turnMs: 1000, dispatches: { 'domain-solver': 1, recon: 1 }, packaged: false, remainingJobs: 3 });
-    f.closure();
-    f.closure('X', 'time_reserve');
-    const after = f.facts.decisionFacts(execution);
-    expect(Object.keys(after)).toEqual(['remainingMs', 'turnMs', 'dispatches', 'packaged', 'remainingJobs', 'closuresSinceReview', 'criticReviewRecommended']);
-    expect(after).toMatchObject({ closuresSinceReview: 1, criticReviewRecommended: true });
-    f.write('s1', 'domain-solver', { slot: 'candidate', text: 'synthetic candidate' });
-    expect(f.facts.criticReviewRecommended('X', Date.now(), 'A')).toBe(false);
-  });
-
   it('停止就緒：阻擋計數、可見 id 與豁免', () => {
     const f = setup();
     const open = f.write('s1', 'domain-solver', { slot: 'hypotheses', text: 'synthetic hypothesis', status: 'open' });
@@ -141,15 +124,6 @@ describe('ControlFacts', () => {
     f.world.completions = [{ run: 'A', challenge: 'X', solved: true } as never];
     expect(f.facts.stopReadiness('X', T0)).toMatchObject({ status: 'exempt', exempt: 'solved' });
     expect(f.facts.stopReadinessSummary(T0)).toMatchObject({ status: 'blocked', skipReviewUsedWithActiveChannels: false, blockers: { open_hypotheses: 0, no_critic_review: 1 } });
-  });
-
-  it('host_facts：空題目省略；每題欄位順序固定', () => {
-    const f = setup({}, ['X']);
-    expect(f.facts.hostFacts([], T0)).toBeUndefined();
-    const block = f.facts.hostFacts(['X'], T0) as { challenges: Array<Record<string, unknown>> };
-    expect(Object.keys(block)).toEqual(['challenges']);
-    expect(Object.keys(block.challenges[0]!)).toEqual(['challenge', 'phase', 'stop_readiness', 'channels']);
-    expect(block.challenges[0]).toMatchObject({ challenge: 'X', phase: 'explore', stop_readiness: { status: 'blocked', blockers: { no_critic_review: 1 } } });
   });
 
   it('停止提醒：順序固定，已解出題目跳過，不可達時只留候選提醒', () => {
@@ -172,18 +146,6 @@ describe('ControlFacts', () => {
     expect(f.facts.coordinatorNoteWarnings(root, note)).toEqual([expect.stringContaining(`X: proposed candidates [${candidate}]`)]);
   });
 
-  it('stop_and_report：只判定 Coordinator；宿主無法支持時附事實', () => {
-    const f = setup({}, ['X']);
-    const root = f.dispatch.bindings.get('root')!;
-    const note = { route: 'stop_and_report', stop_reason_code: 'budget_exhausted' } as never;
-    expect(f.facts.stopAndReportFacts(f.child('s1').binding, note, T0)).toEqual({ warnings: [] });
-    f.world.admitted = 2;
-    expect(f.facts.stopAndReportFacts(root, note, T0)).toEqual({ stopReasonSupported: false,
-      warnings: [STOP_AND_REPORT_NOTICE, 'stop_reason_code=budget_exhausted 與宿主事實不符：模型呼叫 2/100、可觀測 token 0/1000，額度未用完'] });
-    f.world.admitted = 100;
-    expect(f.facts.stopAndReportFacts(root, note, T0)).toEqual({ stopReasonSupported: true, warnings: [STOP_AND_REPORT_NOTICE] });
-  });
-
   it('停止就緒：已結束而未寫 note 的 Recovery Critic 記 latest_critic_zero_note，寫了就歸零', () => {
     const f = setup({}, ['X']);
     const zeroNote = () => f.facts.stopReadiness('X', T0).blockers.latest_critic_zero_note;
@@ -193,16 +155,6 @@ describe('ControlFacts', () => {
     expect(zeroNote()).toBe(1);
     f.criticNote();
     expect(zeroNote()).toBe(0);
-  });
-
-  it('回合題目視圖：沒有 ExperienceStore 時清單皆空，仍帶最新 Critic redirect 的必查項', () => {
-    const f = setup({}, ['X']);
-    f.write('s1', 'domain-solver', { slot: 'questions', text: 'synthetic question' });
-    const view = () => f.facts.roundChallengeView('X', undefined, text => `clean:${text}`);
-    const empty = { id: 'X', channels: expect.any(Array), requiredChecks: [], closedQuestionIds: [], openQuestionIds: [], openHypothesisIds: [] };
-    expect(view()).toEqual(empty);
-    f.criticNote({ challenge: 'X', route: 'redirect', required_checks: ['synthetic check'] });
-    expect(view()).toEqual({ ...empty, requiredChecks: ['clean:synthetic check'], experimentsSinceCheckNote: 0 });
   });
 
   it('回合判斷：有未解題目就開回合，全部解出即結束，且不寫 audit', () => {

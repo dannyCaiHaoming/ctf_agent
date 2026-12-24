@@ -1,29 +1,19 @@
 import {describe,expect,it} from 'vitest';
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {ExperienceStore, NoteRefused, checkWorkbookEntry} from '../../apps/launcher/src/experience-store.js';
+import {NoteRefused, checkWorkbookEntry} from '../../apps/launcher/src/experience-store.js';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
-import {progressDigest} from '../../apps/launcher/src/progress-ledger.js';
-import {workbookView, workbookBase, workbookDelta, activeEntries, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
+import {workbookView, coordinatorView as coordinatorProjection} from '../../apps/launcher/src/workbook.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
-import { createWorkbookFixture, WORKBOOK_RUN_SECRET, WORKBOOK_SECRET, coordinatorView, workbookSection as section, ASSUMED, OPEN_QUESTION, SCOPE, bridgePlugin, coordinatorNote, rawEntry } from './helpers/workbook-fixtures.js';
+import { createWorkbookFixture, WORKBOOK_SECRET, ASSUMED, OPEN_QUESTION, SCOPE, coordinatorNote } from './helpers/workbook-fixtures.js';
 import { parseContext as body, prepareContext as prepare } from './helpers/control-service-harness.js';
 
 // Team-decision design §6.1: workbook entries, supersede rules, fold, caps and injection. Synthetic data only.
 // Critic closed_questions and the claim escalation / provenance / review closure suites live in workbook-provenance-and-evidence.
 const SECRET = WORKBOOK_SECRET;
-const RUN_SECRET = WORKBOOK_RUN_SECRET;
 // Per-case cleanup: each case gets its own registry and its own fixture (helpers/workbook-fixtures).
 const cleanup = useTempCleanup();
 const fixture = () => createWorkbookFixture(cleanup);
-function seed(store: ExperienceStore, count: number, session = 'recon') {
-  for (let i = 0; i < count; i++) {
-    const scope = {run: 'A', challenge: 'X', session, call: `${session}-c${i}`, message: `${session}-m${i}`};
-    store.start(scope, 'workspace.read', {path: `materials/f${i}`});
-    store.finish(scope, 'completed', {data: `r${i}`});
-  }
-}
-const texts = (view: any, slot: string) => view.slots[slot].map((e: any) => e.text);
 
 describe('challenge workbook entries (team-decision §6.1)', () => {
   it('accepts every slot and rejects malformed entries', async () => {
@@ -141,19 +131,6 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     store.close();
   });
 
-  it('tool descriptions state the Solver-over-Recon hypothesis supersede, direct experiment refs and the engineer assignment boundary', async () => {
-    const {createPluginHarness} = await import('./helpers/v2-plugin-test-harness.js');
-    const hooks = createPluginHarness({controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['recon.note', 'challenge.assign']});
-    const description = (name: string) => hooks.description(name);
-    expect(description('recon.note')).toContain('the Domain Solver may also supersede a Recon hypotheses entry');
-    expect(description('recon.note')).toContain('cite its job/http capture ref');
-    expect(description('recon.note')).toContain('source="file"');
-    expect(description('recon.note')).toContain('Refuted entries/hypotheses need scope & premises');
-    expect(description('recon.note')).not.toContain('optional scope');
-    expect(description('challenge.assign')).toContain('Declare engineer only when the challenge workbook already has a proposed candidate');
-    expect(description('challenge.assign')).toContain('goes to domain-solver (recon is disabled by the default product config');
-  });
-
   it('admits the Solver for workbook entries only; Engineer and Verifier cannot write; Recon decisions and handoffs unchanged', async () => {
     const {store, note} = fixture();
     await expect(note('solver-a', {observation: 'plain decision'})).rejects.toThrow('solver notes must be workbook entries');
@@ -261,30 +238,6 @@ describe('V19 B2a: refutation scope hard contract', () => {
 });
 
 describe('workbook fold and caps', () => {
-  it('gives full text to the newest entries per slot, shortens older ones instead of omitting them, and hides closed entries', async () => {
-    const {store, note} = fixture();
-    const facts = [];
-    for (let i = 0; i < 21; i++) facts.push(await note('recon', {slot: 'facts', text: `fact ${i}`}));
-    const q = await note('recon', {slot: 'questions', text: 'open question'});
-    await note('recon', {slot: 'questions', text: 'answered question', status: 'answered', supersedes: q.id});
-    const c = await note('solver-a', {slot: 'candidate', text: 'candidate'});
-    await note('solver-a', {slot: 'candidate', text: 'withdrawn candidate', status: 'withdrawn', supersedes: c.id});
-    const host = {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}};
-    const {view, omitted_ids, short_ids} = workbookView(store.allRecords('A', 'X'), 'domain-solver', host);
-    expect(texts(view, 'facts')).toHaveLength(21);
-    expect((view as any).slots.facts[0]).toMatchObject({id: facts[0].id, slot: 'facts', role: 'recon', text: 'fact 0…', truncated: true, evidence_refs_count: 0});
-    expect(texts(view, 'facts')[1]).toBe('fact 1');
-    expect(omitted_ids).toEqual([]);
-    expect(short_ids).toEqual([facts[0].id]);
-    expect(view.coverage.full_ids).toHaveLength(20);
-    expect(view.slots.questions).toEqual([]);
-    expect(view.slots.candidate).toEqual([]);
-    expect(view.coverage.complete).toBe(true);
-    // A short row expands by id.
-    expect(store.records('A', 'X', {ids: [facts[0].id]}).records[0].note_json.text).toBe('fact 0');
-    store.close();
-  });
-
   it('under total-cap pressure shortens the oldest facts and refuted routes first and omits nothing while short rows fit', async () => {
     const {store, note} = fixture();
     const ids = [];
@@ -304,26 +257,6 @@ describe('workbook fold and caps', () => {
     store.close();
   });
 
-  it('drops short facts before any open hypothesis or question, and keeps a ninth open hypothesis as a short row', async () => {
-    const {store, note} = fixture();
-    const facts: number[] = [], hyps: number[] = [], questions: number[] = [];
-    for (let i = 0; i < 150; i++) facts.push((await note('recon', {slot: 'facts', text: `${i}:` + 'f'.repeat(280)})).id);
-    for (let i = 0; i < 9; i++) hyps.push((await note('recon', {slot: 'hypotheses', text: `${i}:` + 'h'.repeat(280), status: 'open'})).id);
-    for (let i = 0; i < 3; i++) await note('recon', {slot: 'hypotheses', text: `s${i}:` + 'h'.repeat(280), status: 'supported'});
-    for (let i = 0; i < 8; i++) questions.push((await note('recon', {slot: 'questions', text: `${i}:` + 'q'.repeat(280)})).id);
-    const host = {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}};
-    const result = workbookView(store.allRecords('A', 'X'), 'recon', host);
-    expect(result.chars).toBeLessThanOrEqual(12000);
-    expect(result.omitted_ids.length).toBeGreaterThan(0);
-    expect(result.omitted_ids.every(id => facts.includes(id))).toBe(true);
-    // Oldest facts go first.
-    expect(result.omitted_ids).toEqual(facts.slice(0, result.omitted_ids.length));
-    for (const id of [...hyps, ...questions]) expect(result.included_ids).toContain(id);
-    expect(result.capacity_shortfall).toBeUndefined();
-    expect((result.view as any).coverage.capacity_shortfall).toBeUndefined();
-    store.close();
-  });
-
   it('drops a protected entry only as a named capacity shortfall when even short rows cannot fit', async () => {
     const {store, note} = fixture();
     const hyps = [];
@@ -337,34 +270,6 @@ describe('workbook fold and caps', () => {
     expect(coverage.protected_omitted_ids).toEqual(result.omitted_ids);
     expect(result.omitted_ids).toEqual(hyps.slice(0, result.omitted_ids.length));
     expect(coverage.full_ids).toEqual([]);
-    store.close();
-  });
-
-  it('keeps a fourth proposed candidate for the Solver as a short row', async () => {
-    const {store, note} = fixture();
-    const cands = [];
-    for (let i = 0; i < 4; i++) cands.push((await note('solver-a', {slot: 'candidate', text: `candidate ${i} in a ref`})).id);
-    const host = {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}};
-    const result = workbookView(store.allRecords('A', 'X'), 'domain-solver', host);
-    expect(result.included_ids).toEqual(cands);
-    expect(result.short_ids).toEqual([cands[0]]);
-    expect(result.omitted_ids).toEqual([]);
-    store.close();
-  });
-
-  it('carries a full-to-short change of an older entry in the entry delta', async () => {
-    const {store, note} = fixture();
-    const host = {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}};
-    const facts: number[] = [];
-    for (let i = 0; i < 20; i++) facts.push((await note('recon', {slot: 'facts', text: `fact ${i}`})).id);
-    const hash = (v: unknown) => JSON.stringify(v);
-    const before = workbookView(store.allRecords('A', 'X'), 'domain-solver', host).view;
-    const added = (await note('recon', {slot: 'facts', text: 'fact 20'})).id;
-    const after = workbookView(store.allRecords('A', 'X'), 'domain-solver', host).view;
-    const d: any = workbookDelta(after, workbookBase(after, hash), workbookBase(before, hash));
-    expect(d.upserted.map((e: any) => e.id).sort((a: number, b: number) => a - b)).toEqual([facts[0], added]);
-    expect(d.upserted.find((e: any) => e.id === facts[0])).toMatchObject({truncated: true});
-    expect(d.removed).toEqual([]);
     store.close();
   });
 
@@ -386,23 +291,6 @@ describe('workbook fold and caps', () => {
 });
 
 describe('workbook injection', () => {
-  it('a new Solver session sees upstream entries beyond recent steps and a 200-entry index', async () => {
-    const {store, service, note} = fixture();
-    await note('recon', {slot: 'facts', text: 'upstream fact from recon'});
-    await note('solver-a', {slot: 'questions', text: 'question left by the previous solver'});
-    seed(store, 205, 'recon');
-    const payload = body((await prepare(service, 'solver-b', {messageID: 'u1', placement: 'chat.message'})).text);
-    expect(payload.mode).toBe('full');
-    expect(payload.recent).toEqual([]);
-    // Default index mode is summary: the 200-entry index is not inlined, the summary counts every step.
-    expect(payload).not.toHaveProperty('index');
-    expect(payload.index_summary.total).toBe(207);
-    expect(texts(payload.workbook, 'facts')).toEqual(['upstream fact from recon']);
-    expect(texts(payload.workbook, 'questions')).toEqual(['question left by the previous solver']);
-    expect(payload.workbook.goal.challenge).toBe('X');
-    store.close();
-  });
-
   it('lists a published artifact once, in state.publications, not again in the workbook', async () => {
     const {root, store, service, note} = fixture();
     await note('recon', {slot: 'facts', text: 'fact'});
@@ -413,29 +301,6 @@ describe('workbook injection', () => {
     expect(payload.state.publications.map((x: any) => x.ref)).toEqual([p.ref]);
     expect(payload.workbook).not.toHaveProperty('materials');
     expect(JSON.stringify(payload.workbook)).not.toContain(p.ref);
-    store.close();
-  });
-
-  it('delta carries the workbook only when it changed; compaction and unknown versions return the full workbook', async () => {
-    const {store, service, note} = fixture();
-    await note('recon', {slot: 'facts', text: 'first fact'});
-    const first = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'chat.message'});
-    seed(store, 2, 'solver-a');
-    const toolOnly = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'tool.execute.after', callID: 'c1', visibleVersion: first.version});
-    expect(body(toolOnly.text)).not.toHaveProperty('workbook');
-    const added = await note('solver-a', {slot: 'facts', text: 'second fact'});
-    const changed = body((await prepare(service, 'solver-a', {messageID: 'u1', placement: 'tool.execute.after', callID: 'c2', visibleVersion: toolOnly.version})).text);
-    expect(changed.mode).toBe('delta');
-    // Entry-level delta: only the new entry and the changed coverage, not the whole workbook again.
-    expect(changed.workbook).toMatchObject({mode: 'entries', removed: []});
-    expect(changed.workbook.upserted.map((e: any) => [e.slot, e.text])).toEqual([['facts', 'second fact']]);
-    expect(changed.workbook).not.toHaveProperty('slots');
-    expect(changed.workbook).not.toHaveProperty('goal');
-    await note('solver-a', {slot: 'facts', text: 'second fact, narrowed', supersedes: added.id});
-    const compacted = body((await prepare(service, 'solver-a', {placement: 'compacting'})).text);
-    expect(compacted.mode).toBe('full');
-    expect(texts(compacted.workbook, 'facts')).toEqual(['first fact', 'second fact, narrowed']);
-    expect(body((await prepare(service, 'solver-a', {messageID: 'u2', placement: 'chat.message', visibleVersion: 'unknown'})).text).workbook).toBeDefined();
     store.close();
   });
 
@@ -457,22 +322,6 @@ describe('workbook injection', () => {
     store.close();
   });
 
-  it('end to end through the product plugin: a Recon entry reaches the next Solver request', async () => {
-    const {store, service} = fixture();
-    const {mocked, plugin} = bridgePlugin(service);
-    try {
-      const h = plugin();
-      const entry = await service.handle('recon', 'tool.execute', {tool: 'recon.note', callID: 'e1', messageID: 'rm1', args: {slot: 'hypotheses', text: 'hypothesis handed to the solver', status: 'open'}}) as any;
-      const prompt = await h.prompt({sessionID: 'solver-a', agent: 'domain-solver', messageID: 'su1', text: 'dispatch'});
-      expect(prompt.startsWith('dispatch\n\n')).toBe(true);
-      const appended = body(prompt.slice('dispatch\n\n'.length));
-      expect(appended.workbook.slots.hypotheses).toEqual([expect.objectContaining({id: entry.id, role: 'recon', status: 'open', text: 'hypothesis handed to the solver'})]);
-      await h.context({sessionID: 'solver-a', agent: 'domain-solver', messageID: 'su1', model: {providerID: 'stub', id: 'scripted'}});
-      const presented = service.audit.filter(a => a.op === 'context.presented' && a.sessionID === 'solver-a').map(a => a.detail as any);
-      expect(presented.at(-1).workbook.included_ids).toEqual([entry.id]);
-    } finally { mocked.mockRestore(); store.close(); }
-  });
-
   it('episode sources keep the Solver as author of its entries', async () => {
     const {store, service, note} = fixture();
     const entry = await note('solver-a', {slot: 'facts', text: 'solver authored fact'});
@@ -480,55 +329,6 @@ describe('workbook injection', () => {
     const sources = inputs.flatMap((e: any) => e.input?.sources ?? []);
     const source = sources.find((s: any) => s.ref === `recon:${entry.id}`);
     expect(source?.content?.role).toBe('domain-solver');
-    store.close();
-  });
-});
-
-
-describe('V19 B2a: legacy unscoped SQLite rows', () => {
-  const REQUIRED = 'refuted entries and refuted hypotheses require scope: state the exact tested scope, layer, or filter criteria';
-  it('T10: legacy unscoped refuted and refuted-hypothesis rows still project, stay out of unreviewed_refutations without audit, and are superseded only with a new scope', async () => {
-    const {store, service, note} = fixture();
-    const legacyRefuted = rawEntry(store, 'X', {kind: 'decision', slot: 'refuted', text: 'legacy unscoped refuted entry'});
-    const legacyHyp = rawEntry(store, 'X', {kind: 'decision', slot: 'hypotheses', text: 'legacy unscoped refuted hypothesis', status: 'refuted'});
-    const rows = store.allRecords('A', 'X');
-    const page = store.records('A', 'X', {kind: 'decision', limit: 40});
-    const byId = new Map(page.records.map(r => [Number(r.id), r]));
-    expect(byId.get(legacyRefuted)?.note_json).toMatchObject({slot: 'refuted', text: 'legacy unscoped refuted entry'});
-    expect(byId.get(legacyRefuted)?.note_json).not.toHaveProperty('scope');
-    expect(byId.get(legacyHyp)?.note_json).toMatchObject({slot: 'hypotheses', status: 'refuted'});
-    const host = {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}};
-    const solverView = workbookView(rows, 'domain-solver', host).view;
-    expect((solverView.slots.refuted ?? []).map(e => e.id)).toContain(legacyRefuted);
-    expect((solverView.slots.hypotheses ?? []).map(e => e.id)).toContain(legacyHyp);
-    const challenges = [{id: 'X', rows, host: {submission: null, packages: [], completions: [], executions: {}} as never}];
-    for (const role of ['coordinator', 'recovery-critic'] as const) {
-      const projected = coordinatorProjection(challenges, 30, (t: string) => t, undefined, role).view;
-      const challengeView = projected.challenges.find(c => c.challenge === 'X');
-      if (!challengeView || !('slots' in challengeView)) throw new Error('expected full challenge view');
-      expect((challengeView.slots.refuted ?? []).map(e => e.id)).toContain(legacyRefuted);
-      expect((challengeView.slots.hypotheses ?? []).map(e => e.id)).toContain(legacyHyp);
-    }
-    // Raw rows have no successful workbook.entry audit, so stopReadiness keeps them out of unreviewed_refutations.
-    const readiness = service.stopReadiness('X', 1_700_000_000_000);
-    expect(readiness.ids.unreviewed_refutations ?? []).toEqual([]);
-    const {payload} = await coordinatorView(service);
-    expect(section(payload, 'X')).not.toHaveProperty('unreviewed_refutations');
-
-    // A new unscoped refutation cannot supersede either legacy row; both stay active.
-    await expect(note('recon', {slot: 'refuted', text: 'replacement without scope', supersedes: legacyRefuted, premises: ASSUMED})).rejects.toThrow(REQUIRED);
-    await expect(note('recon', {slot: 'hypotheses', status: 'refuted', text: 'hypothesis replacement without scope', supersedes: legacyHyp, premises: ASSUMED})).rejects.toThrow(REQUIRED);
-    const activeAfterRefusals = activeEntries(store.allRecords('A', 'X')).map(e => e.id);
-    expect(activeAfterRefusals).toEqual(expect.arrayContaining([legacyRefuted, legacyHyp]));
-
-    // With its own scope and an open question, each legacy row is superseded cleanly.
-    await note('recon', OPEN_QUESTION);
-    const replacedRefuted = await note('recon', {slot: 'refuted', text: 'scoped replacement refutation', scope: SCOPE, supersedes: legacyRefuted, premises: ASSUMED});
-    const replacedHyp = await note('recon', {slot: 'hypotheses', status: 'refuted', text: 'scoped replacement hypothesis', scope: SCOPE, supersedes: legacyHyp, premises: ASSUMED});
-    const activeAfter = activeEntries(store.allRecords('A', 'X')).map(e => e.id);
-    expect(activeAfter).toEqual(expect.arrayContaining([replacedRefuted.id, replacedHyp.id]));
-    expect(activeAfter).not.toContain(legacyRefuted);
-    expect(activeAfter).not.toContain(legacyHyp);
     store.close();
   });
 });
@@ -608,73 +408,12 @@ describe('refuted entries carry their premises (unverified-premise design §2)',
     await expect(note('recon', {slot: 'refuted', text: 'route excluded', scope: SCOPE, premises: [{statement: 's', status: 'tested', refs: []}]})).rejects.toThrow('a tested premise cites at least one');
     await service.stopAll('test');
   });
-
-  it('presents premises per role: Solver and Critic read them, the Coordinator and short rows only learn counts', async () => {
-    const {service, note, store} = fixture();
-    await note('recon', OPEN_QUESTION);
-    const mixed = await note('solver-a', {slot: 'refuted', text: 'route excluded on one observed and one assumed premise', scope: SCOPE, premises: [...ASSUMED, {statement: 'assumed too', status: 'assumed', refs: []}]});
-    const rows = store.allRecords('A', 'X');
-    expect((rows.find(r => Number(r.id) === mixed.id) as any).note_json.premises).toHaveLength(2);
-
-    const solver = workbookView(rows, 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
-    expect(solver.slots.refuted).toEqual([expect.objectContaining({id: mixed.id, premises: expect.arrayContaining([expect.objectContaining({status: 'assumed'})])})]);
-    expect(solver.slots.refuted[0]).not.toHaveProperty('assumed_count');
-
-    const coordinator = coordinatorProjection([{id: 'X', rows, host: {submission: null, packages: [], completions: [], executions: {}}}], 30, (t: string) => t).view as any;
-    const cEntry = coordinator.challenges[0].slots.refuted.find((e: any) => e.id === mixed.id);
-    expect(cEntry).toMatchObject({premises_count: 2, assumed_count: 2});
-    expect(cEntry).not.toHaveProperty('premises');
-
-    const critic = coordinatorProjection([{id: 'X', rows, host: {submission: null, packages: [], completions: [], executions: {}}}], 30, (t: string) => t, undefined, 'recovery-critic').view as any;
-    const kEntry = critic.challenges[0].slots.refuted.find((e: any) => e.id === mixed.id);
-    // The Critic reads the text of assumed premises (what it must review) plus counts; it does not receive the premises array itself.
-    expect(kEntry).toMatchObject({premises_count: 2, assumed_count: 2, assumed_premises: ['synthetic assumption behind the refutation', 'assumed too']});
-    expect(kEntry).not.toHaveProperty('premises');
-    await service.stopAll('test');
-  });
-
-  it('under view pressure the assumed count survives on short rows; a tested premise reaches the Critic only as a short tested_premises summary', async () => {
-    const {service, note, store} = fixture();
-    await note('recon', OPEN_QUESTION);
-    // Four premises per entry, three of them assumed, each at the statement cap: the densest legal refuted entry.
-    const dense = [...Array.from({length: 3}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []})), {statement: 'observed '.padEnd(80, 'o'), status: 'assumed', refs: []}];
-    for (let i = 0; i < 24; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), scope: SCOPE, premises: dense});
-    const rows = store.allRecords('A', 'X');
-    const host = {submission: null, packages: [], completions: [], executions: []} as never;
-    const critic = coordinatorProjection([{id: 'X', rows, host}], 30, (t: string) => t, undefined, 'recovery-critic');
-    const refuted = (critic.view as any).challenges[0].slots.refuted;
-    // r22: the Critic view has its own 12000-char budget; the Coordinator keeps 8000.
-    expect(critic.chars).toBeLessThanOrEqual(12000);
-    expect((critic.view as any).coverage.max_chars).toBe(12000);
-    // Every presented refuted row, full or short, still says how many assumptions stand behind it.
-    expect(refuted.length).toBeGreaterThan(0);
-    for (const e of refuted) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
-    expect(refuted.some((e: any) => Array.isArray(e.assumed_premises))).toBe(true);
-    const coordinator = coordinatorProjection([{id: 'X', rows, host}], 30, (t: string) => t);
-    expect(coordinator.chars).toBeLessThanOrEqual(8000);
-    expect(JSON.stringify(coordinator.view)).not.toContain('assumed_premises');
-
-    // Role-review design §2.2 (C2): a tested premise reaches the Critic full row as {statement, ref_kinds} only, never as assumed_premises,
-    // and never reaches the Coordinator. A real published artifact supplies the evidence ref, as in any run.
-    await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: 'ww-p', messageID: 'wm-p', args: {path: 'work/premise.txt', content: 'synthetic settling observation'}});
-    const pub = await service.handle('recon', 'tool.execute', {tool: 'artifact.publish', callID: 'ap-p', messageID: 'am-p', args: {source: 'file', path: 'work/premise.txt'}}) as {ref: string};
-    const testedOnly = await note('solver-a', {slot: 'refuted', text: 'route excluded on an observed premise', scope: SCOPE, evidence_refs: [pub.ref], premises: [{statement: 'observed premise text', status: 'tested', refs: [pub.ref]}]});
-    const rows2 = store.allRecords('A', 'X');
-    const critic2 = coordinatorProjection([{id: 'X', rows: rows2, host}], 30, (t: string) => t, undefined, 'recovery-critic').view as any;
-    const tEntry = critic2.challenges[0].slots.refuted.find((e: any) => e.id === testedOnly.id);
-    expect(tEntry).toMatchObject({premises_count: 1, assumed_count: 0});
-    expect(tEntry).not.toHaveProperty('assumed_premises');
-    expect(tEntry.tested_premises).toEqual([{statement: 'observed premise text', ref_kinds: ['unknown']}]);
-    expect(JSON.stringify(coordinatorProjection([{id: 'X', rows: rows2, host}], 30, (t: string) => t).view)).not.toContain('observed premise text');
-    await service.stopAll('test');
-  });
 });
 
 // Unverified-premise design §2/§6 (2026-11-29): a hypothesis marked `status: refuted` is a refutation like any `refuted` entry and
 // follows the same premise rule, so the status value is not an exit around the gate. Synthetic data only.
 describe('refuted hypotheses carry their premises like refuted entries (unverified-premise design §6)', () => {
   const HYP = {slot: 'hypotheses', text: 'synthetic hypothesis', status: 'refuted', scope: 'synthetic scope'} as const;
-  const HOST = {submission: null, packages: [], completions: [], executions: []} as never;
   async function publish(service: ControlService, tag: string) {
     await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: `ww-${tag}`, messageID: `wm-${tag}`, args: {path: `work/${tag}.txt`, content: `synthetic observation ${tag}`}});
     return (await service.handle('recon', 'tool.execute', {tool: 'artifact.publish', callID: `ap-${tag}`, messageID: `am-${tag}`, args: {source: 'file', path: `work/${tag}.txt`}}) as {ref: string}).ref;
@@ -732,88 +471,11 @@ describe('refuted hypotheses carry their premises like refuted entries (unverifi
     await expect(note('recon', {slot: 'hypotheses', text: 'h2', status: 'supported'})).resolves.toHaveProperty('id');
     await service.stopAll('test');
   });
-
-  it('(e) views: Solver reads the premises, the Coordinator only counts, the Critic counts plus assumed text', async () => {
-    const {service, note, store} = fixture();
-    await note('recon', OPEN_QUESTION);
-    const h = await note('solver-a', {...HYP, premises: [...ASSUMED, {statement: 'assumed too', status: 'assumed', refs: []}]});
-    const rows = store.allRecords('A', 'X');
-    const solver = workbookView(rows, 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
-    expect(solver.slots.hypotheses).toEqual([expect.objectContaining({id: h.id, status: 'refuted', premises: expect.arrayContaining([expect.objectContaining({status: 'assumed'})])})]);
-    const recon = workbookView(rows, 'recon', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}}).view as any;
-    expect(recon.slots.hypotheses[0].premises).toHaveLength(2);
-
-    const coordinator = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t).view as any;
-    const cEntry = coordinator.challenges[0].slots.hypotheses.find((e: any) => e.id === h.id);
-    expect(cEntry).toMatchObject({premises_count: 2, assumed_count: 2});
-    expect(cEntry).not.toHaveProperty('premises');
-    expect(cEntry).not.toHaveProperty('assumed_premises');
-
-    const critic = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t, undefined, 'recovery-critic').view as any;
-    const kEntry = critic.challenges[0].slots.hypotheses.find((e: any) => e.id === h.id);
-    expect(kEntry).toMatchObject({premises_count: 2, assumed_count: 2, assumed_premises: ['synthetic assumption behind the refutation', 'assumed too']});
-    expect(kEntry).not.toHaveProperty('premises');
-    await service.stopAll('test');
-  });
-
-  it('(f) under dense short-row pressure the counts stay; the Critic view stays within 12000 and the Coordinator view within 8000 characters', async () => {
-    const {service, note, store} = fixture();
-    await note('recon', OPEN_QUESTION);
-    const dense = Array.from({length: 4}, (_, i) => ({statement: `assumed ${i} `.padEnd(80, 'a'), status: 'assumed', refs: []}));
-    for (let i = 0; i < 12; i++) await note('solver-a', {slot: 'hypotheses', text: `hypothesis ${i} `.padEnd(120, 'h'), status: 'refuted', scope: SCOPE, premises: dense});
-    for (let i = 0; i < 20; i++) await note('solver-a', {slot: 'refuted', text: `route ${i} `.padEnd(120, 'r'), scope: SCOPE, premises: dense});
-    const rows = store.allRecords('A', 'X');
-    const critic = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t, undefined, 'recovery-critic');
-    expect(critic.chars).toBeLessThanOrEqual(12000);
-    expect((critic.view as any).coverage.max_chars).toBe(12000);
-    const hyps = (critic.view as any).challenges[0].slots.hypotheses;
-    expect(hyps.length).toBeGreaterThan(0);
-    for (const e of hyps) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
-    const coordinator = coordinatorProjection([{id: 'X', rows, host: HOST}], 30, (t: string) => t);
-    expect(coordinator.chars).toBeLessThanOrEqual(8000);
-    for (const e of (coordinator.view as any).challenges[0].slots.hypotheses) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
-    // The Solver short rows carry the counts too.
-    const solver = workbookView(rows, 'domain-solver', {goal: {challenge: 'X', materials: [], submission: null}, candidate_host: {packages: [], completions: []}});
-    expect(solver.short_ids.length).toBeGreaterThan(0);
-    for (const e of (solver.view as any).slots.hypotheses.filter((x: any) => x.truncated)) expect(e).toMatchObject({premises_count: 4, assumed_count: 4});
-    await service.stopAll('test');
-  });
 });
 
 // Unverified-premise design §2 candidate B: closed questions stay visible to stop decisions and the Recovery Critic. Synthetic data only.
 describe('workbook.entry audit events (unverified-premise design §2, candidate B)', () => {
   const entries = (service: ControlService) => ((service as any).audit as any[]).filter(r => r.op === 'workbook.entry');
-  const publish = async (service: ControlService) => {
-    await service.handle('recon', 'tool.execute', {tool: 'workspace.write', callID: 'ww1', messageID: 'wm1', args: {path: 'work/probe.txt', content: 'synthetic probe observation'}});
-    return ((await service.handle('recon', 'tool.execute', {tool: 'artifact.publish', callID: 'ap1', messageID: 'am1', args: {source: 'file', path: 'work/probe.txt'}})) as {ref: string}).ref;
-  };
-
-  it('records slot, id, sequence, effective status, supersedes and premise counts after a successful slotted write', async () => {
-    const {store, service, note} = fixture();
-    const ref = await publish(service);
-    const fact = await note('recon', {slot: 'facts', text: 'plain fact'});
-    const q = await note('recon', {slot: 'questions', text: 'open by default'});
-    const closed = await note('recon', {slot: 'questions', text: 'closed again', status: 'dropped', supersedes: q.id});
-    await note('recon', OPEN_QUESTION);
-    const refuted = await note('solver-a', {slot: 'refuted', text: 'route excluded', scope: SCOPE, evidence_refs: [ref], premises: [{statement: 'seen', status: 'tested', refs: [ref]}, {statement: 'assumed', status: 'assumed', refs: []}]});
-    const hyp = await note('solver-a', {slot: 'hypotheses', text: 'hypothesis refuted', status: 'refuted', scope: SCOPE, evidence_refs: [ref], premises: [{statement: 'seen', status: 'tested', refs: [ref]}]});
-    const open = await note('solver-a', {slot: 'hypotheses', text: 'plain hypothesis', status: 'open'});
-    const events = entries(service);
-    expect(events).toHaveLength(7);
-    const detail = (id: number) => events.find(r => r.detail.id === id).detail;
-    expect(detail(fact.id)).toEqual({challenge: 'X', slot: 'facts', id: fact.id, sequence: fact.sequence, text: 'plain fact', execution: 'ex-recon',
-      scope_present: false, evidence_ref_count: 0, provenance_tier: 'none'});
-    expect(detail(q.id)).toMatchObject({slot: 'questions', status: 'open'});
-    expect(detail(closed.id)).toMatchObject({slot: 'questions', status: 'dropped', supersedes: q.id, sequence: closed.sequence});
-    expect(detail(refuted.id)).toMatchObject({slot: 'refuted', premises_tested: 1, premises_assumed: 1, scope_present: true});
-    expect(detail(refuted.id)).not.toHaveProperty('status');
-    expect(detail(hyp.id)).toMatchObject({slot: 'hypotheses', status: 'refuted', premises_tested: 1, premises_assumed: 0, scope_present: true});
-    expect(detail(open.id)).not.toHaveProperty('premises_tested');
-    // The author role and challenge come from the binding and scope, not from the event body.
-    expect(events.find(r => r.detail.id === fact.id)).toMatchObject({sessionID: 'recon', role: 'recon', allow: true});
-    await service.stopAll('test');
-    store.close();
-  });
 
   it('records no event for handoffs, decisions without slot, or refused writes', async () => {
     const {store, service, note} = fixture();
@@ -841,46 +503,6 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
     expect(events[0]).toMatchObject({role: 'coordinator', sessionID: 'root'});
     await expect(coordinatorNote(service, {challenge: 'Y', slot: 'facts', text: 'refused'})).rejects.toThrow();
     expect(entries(service)).toHaveLength(2);
-    store.close();
-  });
-
-  it('cleans the reason and truncates it to one Coordinator line', async () => {
-    const {store, service, note} = fixture();
-    const long = `closed because ${RUN_SECRET} flag{synthetic} ` + 'x'.repeat(200);
-    await note('recon', {slot: 'questions', text: long, status: 'dropped'});
-    const text = entries(service)[0].detail.text as string;
-    expect(Array.from(text).length).toBeLessThanOrEqual(120);
-    expect(text.endsWith('…')).toBe(true);
-    expect(text).not.toContain(RUN_SECRET);
-    expect(text).not.toContain('flag{synthetic}');
-    expect(text).toContain('closed because');
-    store.close();
-  });
-
-  it('feeds progress.read workbookClosures: only closed questions, the latest 8, reason truncated, empty without closures', async () => {
-    const {store, service, note} = fixture();
-    const digest = () => progressDigest((service as any).audit, {runId: 'A', redactions: [RUN_SECRET]}) as any;
-    expect(digest().workbookClosures).toEqual([]);
-    await note('recon', {slot: 'facts', text: 'a fact'});
-    const open = await note('recon', {slot: 'questions', text: 'stays open'});
-    expect(digest().workbookClosures).toEqual([]);
-    const ids: number[] = [];
-    for (let i = 0; i < 10; i++) {
-      const q = await note('recon', {slot: 'questions', text: `q${i}`});
-      const c = await note('recon', {slot: 'questions', text: `${i} ${'r'.repeat(200)}`, status: i % 2 ? 'answered' : 'dropped', supersedes: q.id});
-      ids.push(c.id);
-    }
-    await note('solver-a', {slot: 'hypotheses', text: 'a hypothesis is not a question closure', status: 'open'});
-    const closures = digest().workbookClosures;
-    expect(closures).toHaveLength(8);
-    expect(closures.map((c: any) => c.id)).toEqual(ids.slice(-8));
-    expect(closures.map((c: any) => c.status)).toEqual(ids.slice(-8).map((_, k) => (k + 2) % 2 ? 'answered' : 'dropped'));
-    for (const c of closures) {
-      expect(Object.keys(c).sort()).toEqual(['id', 'reason', 'seq', 'status']);
-      expect(Array.from(c.reason).length).toBeLessThanOrEqual(120);
-      expect(c.id).not.toBe(open.id);
-    }
-    expect(closures.map((c: any) => c.seq)).toEqual([...closures.map((c: any) => c.seq)].sort((a, b) => a - b));
     store.close();
   });
 });

@@ -1,11 +1,9 @@
-import { vi } from 'vitest';
 import { join } from 'node:path';
 import type { ControlService } from '../../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import { bindSession, bindWorking, createStubService, materialsIn, sharedChallenges } from './bound-service.js';
 import type { TempCleanup } from './temp-cleanup.js';
 import { parseContext, prepareContext } from './control-service-harness.js';
-import { createPluginHarness } from './v2-plugin-test-harness.js';
 
 /**
  * Workbook ControlService fixture shared by the workbook*.test.ts files (V17-P4).
@@ -55,27 +53,6 @@ export const workbookSection = (payload: any, challenge: string) => payload.work
 export const ASSUMED = [{statement: 'synthetic assumption behind the refutation', status: 'assumed', refs: []}];
 export const OPEN_QUESTION = {slot: 'questions', text: 'synthetic question that would settle the assumption'};
 export const SCOPE = 'synthetic tested scope';
-/** Applies an entry-level workbook delta to a single-challenge view; slot lists stay ordered by id where they are upserted. */
-export const merge = (view: any, d: any) => {
-  const next = structuredClone(view);
-  for (const id of d.removed) for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((e: any) => e.id !== id);
-  for (const e of d.upserted) {
-    for (const slot of Object.keys(next.slots)) next.slots[slot] = next.slots[slot].filter((x: any) => x.id !== e.id);
-    next.slots[e.slot] = [...next.slots[e.slot], e].sort((a: any, b: any) => a.id - b.id);
-  }
-  for (const k of Object.keys(d)) if (!['mode', 'upserted', 'removed'].includes(k)) next[k] = d[k];
-  return next;
-};
-/** Routes the product plugin's control calls into `service`; `plugin` builds it with the two workbook tools. */
-export function bridgePlugin(service: ControlService) {
-  const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-    const b = JSON.parse(String(init?.body));
-    try { return new Response(JSON.stringify({result: await service.handle(b.sessionID, b.operation, b.input)}), {status: 200}); }
-    catch (error) { return new Response(JSON.stringify({error: String((error as Error).message)}), {status: 403}); }
-  });
-  const plugin = () => createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'recon.read']});
-  return {mocked, plugin};
-}
 /** Inserts a raw slotted decision without write-time cleaning, to test presentation-time cleaning and per-entry failure. */
 export function rawEntry(store: ExperienceStore, challenge: string, note: unknown, role = 'recon', updatedAt = Date.now()) {
   const sequence = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', challenge) as any).n);

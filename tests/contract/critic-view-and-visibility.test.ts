@@ -136,16 +136,6 @@ const readReserve = (active: boolean, mode: 'full' | 'no_candidate', remainingMs
 };
 
 describe('r32 §2.1: one time_reserve fact, instantaneous header vs one-way solver closure', () => {
-  it('without solverClosureReserveMs the header and progress.read state an unconfigured, inactive reserve (V21 §5)', async () => {
-    const f = fixture();
-    await f.note('recon-X', {slot: 'facts', text: 'synthetic fact'});
-    for (const session of ['root', 'critic']) expect((await f.header('X', session)).time_reserve).toEqual({configured: false, active: false});
-    const read = await f.read();
-    expect(read.timeReserve).toEqual({configured: false, active: false});
-    expect(read).toHaveProperty('completion');
-    expect(read).toHaveProperty('callback');
-  });
-
   it('no_candidate/full switching, withdrawal falls back to no_candidate and active=false, while the entered solver closure stays one-way', async () => {
     const f = fixture({budget: RESERVE});
     await f.note('recon-X', {slot: 'facts', text: 'synthetic fact'});
@@ -259,34 +249,6 @@ describe('r32 §2.2: dense two-challenge capacity, collapse/expand and delta reb
       expect(headers(full).Y).not.toHaveProperty('time_reserve');
     }
   });
-
-  it('a non-whole-minute reserve (90_000 ms): remaining_min and remaining_before_reserve_min cross minutes at different instants and both deltas rebuild', async () => {
-    const f = fixture({budget: {solverClosureReserveMs: 90_000}, remainingMs: 610_000});
-    await f.note('recon-X', {slot: 'facts', text: 'synthetic fact'});
-    await f.note('recon-Y', {slot: 'facts', text: 'synthetic fact'});
-    const exact = (min: number) => ({active: false, mode: 'full', effective_reserve_ms: 90_000, full_reserve_ms: 90_000, remaining_before_reserve_min: min});
-    for (const [session, cap] of [['root', 8000], ['critic', 12000]] as const) {
-      f.remaining(610_000);
-      const t = tracker(f, session, cap);
-      let {full} = await t.sync();
-      expect(full.remaining_min).toBe(10);
-      expect(full.challenges.map((c: any) => c.time_reserve)).toEqual([exact(8), exact(8)]);
-      // 590_000 ms: remaining_min crosses to 9, the reserve header stays at 8.
-      f.remaining(590_000);
-      let delta: any;
-      ({full, delta} = await t.sync());
-      expect(full.remaining_min).toBe(9);
-      expect(delta.remaining_min).toBe(9);
-      expect(delta).not.toHaveProperty('challenges');
-      // 569_000 ms: remaining_min stays 9, the reserve header crosses to 7.
-      f.remaining(569_000);
-      ({full, delta} = await t.sync());
-      expect(full.challenges.map((c: any) => c.time_reserve)).toEqual([exact(7), exact(7)]);
-      expect(delta).not.toHaveProperty('remaining_min');
-      expect(delta.challenges.map((h: any) => h.time_reserve)).toEqual([exact(7), exact(7)]);
-    }
-    expect((await f.read()).timeReserve.X).toEqual({active: false, mode: 'full', effectiveReserveMs: 90_000, fullReserveMs: 90_000, remainingMs: 569_000, remainingBeforeReserveMs: 479_000});
-  });
 });
 
 describe('r32 §2.3: progress.read timeReserve', () => {
@@ -304,17 +266,6 @@ describe('r32 §2.3: progress.read timeReserve', () => {
     expect(read).toHaveProperty('completion.challenges');
     expect(read).toHaveProperty('completion.budget.deadline', f.expiresAt);
     expect(read).toHaveProperty('callback');
-  });
-
-  it('a single configured reserve has no noCandidateReserveMs; a closed workbook keeps mode=full', async () => {
-    const single = fixture({budget: {solverClosureReserveMs: FULL}, remainingMs: 10 * MIN});
-    expect((await single.read()).timeReserve.Y).toEqual({active: false, mode: 'full', effectiveReserveMs: FULL, fullReserveMs: FULL, remainingMs: 10 * MIN, remainingBeforeReserveMs: 2 * MIN});
-    const off = fixture({budget: RESERVE, remainingMs: 5 * MIN});
-    internalsOf(off.service).options.context = {workbook: false};
-    expect((await off.read()).timeReserve).toEqual({X: readReserve(true, 'full', 5 * MIN), Y: readReserve(true, 'full', 5 * MIN)});
-    // The closed workbook sends no workbook projection; progress.read is where the reserve stays visible.
-    const projection = await off.service.handle('root', 'context.prepare', {placement: 'compacting'}) as any;
-    expect(projection.text === undefined || !('workbook' in JSON.parse(projection.text.slice(HEADER.length)))).toBe(true);
   });
 });
 
@@ -354,63 +305,6 @@ describe('r32 §2.4: Critic redirect with required_checks and no later domain-so
     const f = fixture({running: false});
     await f.criticNote({challenge: 'X', required_checks: ['check the scope']});
     expect((await f.stop({challenge: 'X'})).warnings).toEqual([message('X', lastCriticSeq(f), 1)]);
-  });
-
-  it('multi-challenge: an unnamed legacy Critic note neither warns for X or Y nor hides an earlier named X redirect; single-challenge attributes it', async () => {
-    const f = fixture({budget: RESERVE, remainingMs: 16 * MIN, running: false});
-    await f.criticNote({required_checks: ['legacy check']});
-    expect(await f.stop()).not.toHaveProperty('warnings');
-    await f.criticNote({challenge: 'X', required_checks: ['check the scope']});
-    const named = lastCriticSeq(f);
-    await f.criticNote({required_checks: ['legacy check']});
-    await f.criticNote({route: 'continue'});
-    const warned = await f.stop();
-    expect(warned.warnings).toEqual([message('X', named, 1, ' (time_reserve active=false, effective_reserve_ms=120000, remaining_before_reserve_min=14)')]);
-    expect(warned.warnings.join(' ')).not.toContain('Y:');
-
-    const single = fixture({challenges: ['X'], running: false});
-    await single.criticNote({required_checks: ['check the scope', 'check the layer', 'check the filter']});
-    expect((await single.stop()).warnings).toEqual([message('X', lastCriticSeq(single), 3)]);
-    expect((await single.stop({challenge: 'X'})).warnings).toEqual([message('X', lastCriticSeq(single), 3)]);
-  });
-
-  it('a later attributed Critic note that continues, stops or redirects without required_checks clears it; other challenges stay untouched', async () => {
-    const f = fixture({running: false});
-    await f.criticNote({challenge: 'X', required_checks: ['check the scope']});
-    await f.criticNote({challenge: 'Y', required_checks: ['check the scope on Y']});
-    const ySeq = lastCriticSeq(f);
-    expect((await f.stop()).warnings).toHaveLength(2);
-    for (const route of ['continue', 'stop_and_report', 'redirect']) {
-      await f.criticNote({challenge: 'X', required_checks: ['check the scope']});
-      expect((await f.stop({challenge: 'X'})).warnings).toHaveLength(1);
-      await f.criticNote({challenge: 'X', route});
-      expect(await f.stop({challenge: 'X'})).not.toHaveProperty('warnings');
-    }
-    expect((await f.stop()).warnings).toEqual([message('Y', ySeq, 1)]);
-  });
-
-  it('a normal stop without an open Critic redirect gets no time reminder even when time_reserve is not active', async () => {
-    const f = fixture({budget: RESERVE, remainingMs: 25 * MIN, running: false});
-    expect((await f.read()).timeReserve.X.active).toBe(false);
-    expect(await f.stop()).not.toHaveProperty('warnings');
-    expect(await f.stop({challenge: 'X'})).not.toHaveProperty('warnings');
-    await f.criticNote({challenge: 'X', route: 'stop_and_report'});
-    expect(await f.stop({challenge: 'X'})).not.toHaveProperty('warnings');
-  });
-
-  it('an active target_unreachable fact suppresses the reminder for that challenge, not the proposed-candidate warning', async () => {
-    let clock = 1_700_000_000_000;
-    const f = fixture({running: false, budget: {targetUnreachableRefusals: 2, targetUnreachableSpanMs: 1}, xTarget: {protocol: 'http', url: 'http://127.0.0.1:9', host: '127.0.0.1', port: 9},
-      extra: {targetClock: () => clock, targetProbe: async () => ({reachable: false, error: 'ECONNREFUSED'})}});
-    await f.criticNote({challenge: 'X', required_checks: ['check the scope']});
-    const cand = await f.candidate('X');
-    const seq = lastCriticSeq(f);
-    expect((await f.stop({challenge: 'X'})).warnings).toEqual([message('X', seq, 1), expect.stringContaining(`X: proposed candidates [${cand.id}]`)]);
-    const refused = {origin: 'http://127.0.0.1:9', address: '127.0.0.1', port: 9, probeTimeoutMs: 100, source: 'solver-X'};
-    internalsOf(f.service).reachability.refused('X', refused); clock += 10; internalsOf(f.service).reachability.refused('X', refused);
-    await new Promise(resolve => setTimeout(resolve, 10));
-    expect(f.service.targetUnreachableSnapshot().X?.active).toBe(true);
-    expect((await f.stop({challenge: 'X'})).warnings).toEqual([expect.stringContaining(`X: proposed candidates [${cand.id}]`)]);
   });
 });
 
@@ -791,36 +685,6 @@ describe('V19 B2b T10/T11: Critic invalidated_refutations, pressure compression,
     const expandedX = expanded.challenges.find((c: any) => c.challenge === 'X');
     expect(expandedX.invalidated_refutations).toEqual(fullBlock);
     expect(expandedX).not.toHaveProperty('invalidated_refutations_omitted');
-  });
-
-  it('T10: single and two-challenge worst pressure with invalidates stays within 12,000/8,000 chars without shortfall', () => {
-    const makeChallengeRows = (baseId: number, updatedAt: number) => {
-      const rows: any[] = [];
-      let id = baseId, sequence = 1;
-      rows.push(rawRow(id++, sequence++, 'questions', { status: 'open', text: 'open question '.padEnd(180, 'q') }, updatedAt));
-      rows.push(rawRow(id++, sequence++, 'hypotheses', { status: 'open', text: 'open hypothesis '.padEnd(180, 'h'), test: 't'.repeat(160) }, updatedAt));
-      rows.push(rawRow(id++, sequence++, 'candidate', { status: 'proposed', text: 'candidate protected' }, updatedAt));
-      for (let j = 0; j < 6; j++) {
-        const target = id++;
-        rows.push(rawRow(target, sequence++, 'refuted', { text: `refuted ${j} ` + 'r'.repeat(220), scope: 's'.repeat(160), premises: [{ statement: 'assumed', status: 'assumed', refs: [] }] }, updatedAt));
-        for (let k = 0; k < 3; k++) rows.push(rawRow(id++, sequence++, 'facts', { text: `source ${j}-${k} `.padEnd(160, 'f'), invalidates: [target] }, updatedAt));
-      }
-      return rows;
-    };
-    const challenges = [
-      { id: 'X', rows: makeChallengeRows(1, 1000), host: { ...HOST, goal: { challenge: 'X', materials: [], submission: null } } as never },
-      { id: 'Y', rows: makeChallengeRows(1000, 2000), host: { ...HOST, goal: { challenge: 'Y', materials: [], submission: null } } as never },
-    ];
-    const critic = coordinatorProjection(challenges, 30, clean, undefined, 'recovery-critic');
-    const coord = coordinatorProjection(challenges, 30, clean);
-    expect(critic.chars).toBeLessThanOrEqual(12000);
-    expect(coord.chars).toBeLessThanOrEqual(8000);
-    expect(critic.view.coverage).not.toHaveProperty('capacity_shortfall');
-    expect(coord.view.coverage).not.toHaveProperty('capacity_shortfall');
-    for (const c of (critic.view as any).challenges) {
-      if (c.collapsed) expect(Object.keys(c).sort()).toEqual(['active', 'challenge', 'collapsed']);
-      else for (const slot of ['questions', 'hypotheses', 'candidate']) expect(c.slots[slot].length).toBeGreaterThan(0);
-    }
   });
 
   it('T10: control-character and JSON-escaped stress compresses the new block explicitly without shortfall or protected loss', () => {

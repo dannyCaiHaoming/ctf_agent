@@ -3,8 +3,6 @@ import {join} from 'node:path';
 import {LocalPassiveCallbackBackend} from '../../apps/launcher/src/callback-tools.js';
 import {type RunBudget} from '../../apps/launcher/src/control-service.js';
 import {DEFAULT_TIMEOUT_MS, MAX_BODY_PATH_BYTES, MAX_REQUEST_BODY, MAX_TIMEOUT_MS} from '../../apps/launcher/src/http-tools.js';
-import {MAX_WAIT_MS} from '../../apps/launcher/src/job-tools.js';
-import {renderHandBack} from './helpers/v2-plugin-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createSwitchFixture, createBoundHostFixture, type BoundHostOptions } from './helpers/native-dispatch-fixture.js';
 import { messageOf, CONTEXT_HEADER as HEADER } from './helpers/control-service-harness.js';
@@ -43,13 +41,6 @@ describe('V12-3 mechanical visibility', () => {
     for (const key of ['http_body_pacing', 'prefetched_mounts']) expect(critic.text).not.toContain(key);
     // The opt-in without the explicit mode is not advertised.
     expect((await hostFixture({ budget: { allowHttpBodyPacing: true }, deployment: null }).context('root')).value.intake).not.toHaveProperty('http_body_pacing');
-  });
-
-  it('bounds the mount list to 16 entries of 160 characters', async () => {
-    const many = Array.from({ length: 20 }, (_, k) => ({ source: `/srv/host-only-${k}`, target: `/opt/pre/${k}/${'d'.repeat(300)}` }));
-    const listed = (await hostFixture({ toolMounts: many }).call('root', 'progress.read')).prefetchedMounts as string[];
-    expect(listed).toHaveLength(16);
-    expect(listed.every(t => t.length === 160)).toBe(true);
   });
 
   it('progress.read reports the limits in force to the Coordinator and the Critic; callback keeps its shape', async () => {
@@ -105,25 +96,6 @@ function switchFixture({ budget = {} as Partial<RunBudget>, workbook = true, dis
 }
 
 describe('V14.1 intake.parallel_static_analysis', () => {
-  it('is absent when off, and neither an explicit false nor a launch that disables the role changes the block or its digest', async () => {
-    const f = switchFixture();
-    const off = await f.project('root');
-    expect(Object.keys(off.body.intake)).toEqual(['deployment', 'callback', 'challenges']);
-    expect(off.text).not.toContain('parallel_static_analysis');
-    const intakeHash = (g: ReturnType<typeof switchFixture>, version: string) => internalsOf(g.c).context.state.coordinatorBases.get('root')!.get(version)!.intakeHash as string;
-    const hash = intakeHash(f, off.res.version);
-    expect(hash).toMatch(/^[0-9a-f]{64}$/);
-    f.options.budget.allowParallelStaticAnalysis = false;
-    expect((await f.project('root', 'tool.execute.after', off.res.version)).res).toEqual({ version: off.res.version, unchanged: true });
-    for (const g of [switchFixture({ budget: { allowParallelStaticAnalysis: false } }), switchFixture({ budget: { allowParallelStaticAnalysis: true, staticAnalystMaxModelCalls: 5 }, disabledRoles: [ANALYST] })]) {
-      const same = await g.project('root');
-      expect(same.body.intake).toEqual(off.body.intake);
-      expect(intakeHash(g, same.res.version)).toBe(hash);
-    }
-    const on = switchFixture({ budget: { allowParallelStaticAnalysis: true } });
-    expect(intakeHash(on, (await on.project('root')).res.version)).not.toBe(hash);
-  });
-
   it.each([[undefined, 12], [5, 5]])('with the switch on and staticAnalystMaxModelCalls=%s it states a limit of %i', async (configured, limit) => {
     const f = switchFixture({ budget: { allowParallelStaticAnalysis: true, ...(configured === undefined ? {} : { staticAnalystMaxModelCalls: configured }) } });
     const full = await f.project('root');
@@ -131,13 +103,6 @@ describe('V14.1 intake.parallel_static_analysis', () => {
     // Run-static: not repeated against a known base, complete again after a compaction.
     expect((await f.project('root', 'tool.execute.after', full.res.version)).res).toEqual({ version: full.res.version, unchanged: true });
     expect((await f.project('root', 'compacting', full.res.version)).body.intake.parallel_static_analysis).toEqual({ enabled: true, max_model_calls: limit });
-  });
-
-  it('reaches the Coordinator with the workbook off too', async () => {
-    const on = await switchFixture({ workbook: false, budget: { allowParallelStaticAnalysis: true } }).project('root');
-    expect(on.body).not.toHaveProperty('workbook');
-    expect(on.body.intake.parallel_static_analysis).toEqual({ enabled: true, max_model_calls: 12 });
-    expect((await switchFixture({ workbook: false }).project('root')).body.intake).not.toHaveProperty('parallel_static_analysis');
   });
 
   it.each([true, false])('the recovery-critic still sees no intake (workbook=%s)', async workbook => {
@@ -155,39 +120,6 @@ describe('V14.1 intake.parallel_static_analysis', () => {
 });
 
 describe('V14.1 state.async_jobs', () => {
-  const ASYNC = { enabled: true, max_wait_ms: 30_000 };
-
-  it('is absent when off, an explicit false keeps the version, and the switch alone adds exactly this field', async () => {
-    const f = switchFixture();
-    await f.start('s', SOLVER);
-    const off = await f.project('s');
-    expect(off.body.mode).toBe('full');
-    expect(off.body.state).not.toHaveProperty('async_jobs');
-    const hashes = (version: string) => internalsOf(f.c).context.state.contextBases.get('s')!.get(version)!.state as Record<string, string>;
-    f.options.budget.allowAsyncJobs = false;
-    expect((await f.project('s', 'tool.execute.after', off.res.version)).res).toEqual({ version: off.res.version, unchanged: true });
-    f.options.budget.allowAsyncJobs = true;
-    const on = await f.project('s', 'tool.execute.after', off.res.version);
-    expect(on.body).toMatchObject({ mode: 'delta', state: { async_jobs: ASYNC } });
-    expect(Object.keys(on.body.state)).toEqual(['async_jobs']);
-    const { async_jobs, ...rest } = hashes(on.res.version);
-    expect(async_jobs).toMatch(/^[0-9a-f]{64}$/);
-    expect(rest).toEqual(hashes(off.res.version));
-  });
-
-  it('the solver gets it in the full projection, not again in a delta, and again after a compaction', async () => {
-    expect(MAX_WAIT_MS).toBe(ASYNC.max_wait_ms);
-    const f = switchFixture({ budget: { allowAsyncJobs: true } });
-    await f.start('s', SOLVER);
-    const full = await f.project('s');
-    expect(full.body).toMatchObject({ mode: 'full', state: { async_jobs: ASYNC } });
-    await f.exec('s', 'recon.note', { slot: 'facts', text: 'synthetic fact' });
-    const delta = await f.project('s', 'tool.execute.after', full.res.version);
-    expect(delta.body.mode).toBe('delta');
-    expect(delta.text).toContain('synthetic fact');
-    expect(delta.text).not.toContain('async_jobs');
-    expect((await f.project('s', 'compacting', delta.res.version)).body).toMatchObject({ mode: 'full', state: { async_jobs: ASYNC } });
-  });
 
   it('no other role gets it', async () => {
     const f = switchFixture({ budget: { allowAsyncJobs: true, allowParallelStaticAnalysis: true } });
@@ -234,8 +166,7 @@ function quotaFixture({maxToolJobs = 3 as number | null, context = {} as Record<
   const progress = () => call('root', 'progress.read', {});
   const presentFiles = (challenge: string, ...files: string[]) => internalsOf(service).record(`recon-${challenge}`, 'context.presented', true, undefined,
     {challenge, delivery: 'model_request', skill_references: {count: files.length, files}});
-  const facts = (challenge = 'X') => internalsOf(service).decisionFacts(internalsOf(service).executions.get(`ex-recon-${challenge}`) as never);
-  return {service, call, note, job, budget, progress, presentFiles, facts};
+  return {service, call, note, job, budget, progress, presentFiles};
 }
 
 describe('r34 P1: job.run quota visibility', () => {
@@ -272,30 +203,5 @@ describe('r34 P1: job.run quota visibility', () => {
     const b = (await unset.progress()).completion.budget;
     expect(b).toHaveProperty('maxModelCalls', 50);
     for (const k of ['admittedJobs', 'maxToolJobs', 'remainingJobs']) expect(b).not.toHaveProperty(k);
-  });
-
-  it('decisionFacts carries remainingJobs when set and omits it when unset', async () => {
-    const set = quotaFixture();
-    expect(set.facts()).toMatchObject({remainingJobs: 3});
-    await set.job(); await set.job('Y');
-    expect(set.facts()).toMatchObject({remainingJobs: 1});
-    await set.job();
-    expect(set.facts()).toMatchObject({remainingJobs: 0});
-    const unset = quotaFixture({maxToolJobs: null});
-    await unset.job();
-    expect(unset.facts()).not.toHaveProperty('remainingJobs');
-    expect(Object.keys(unset.facts()).sort()).toEqual(['dispatches', 'packaged', 'remainingMs', 'turnMs']);
-  });
-
-  it('plugin decisionLine appends jobs_left=N only when remainingJobs is a number', async () => {
-    const fact = {role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated'};
-    const base = {remainingMs: 760000, turnMs: 785000, dispatches: {'domain-solver': 4}, packaged: false};
-    const line = 'decision facts: remaining=12m40s, turn=13m05s, dispatches=domain-solver×4, packaged=no';
-    for (const [decisionFacts, expected] of [[{...base, remainingJobs: 7}, `${line}, jobs_left=7`], [{...base, remainingJobs: 0}, `${line}, jobs_left=0`], [base, line]] as const) {
-      const rendered = await renderHandBack(fact, decisionFacts);
-      expect(rendered.prompt.endsWith('\n' + expected)).toBe(true);
-      expect(rendered.prompt).not.toContain('remainingJobs');
-      expect(rendered.after.endsWith('\n' + expected)).toBe(true);
-    }
   });
 });

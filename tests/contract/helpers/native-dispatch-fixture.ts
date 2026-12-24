@@ -143,7 +143,6 @@ export function createSwitchFixture(temp: TempCleanup, o: { runId: string; budge
   };
   const note = (sid: string) => f.exec(sid, 'progress.note', { stage: 'recovery', route: 'redirect', summary: 'critic checked' });
   const facts = (e: any) => internalsOf(c).decisionFacts(e) as Record<string, unknown>;
-  const closure = () => internalsOf(c).record('root', 'solver.closure', true, undefined, { challengeId: 'X', execution: 'synthetic', trigger: 'turn_wall_clock' });
   /** A session of a role that is not dispatched natively here, with its running execution. */
   const plant = (sid: string, role: string, challengeId: string | undefined = 'X', version?: string) => {
     c.bindings.set(sid, { sessionID: sid, role, parentID: 'root', via: 'dispatch', scope: 'run', expiresAt: f.options.expiresAt, state: 'active', boundAt: Date.now(), ...(challengeId ? { challengeId } : {}) } as never);
@@ -169,7 +168,7 @@ export function createSwitchFixture(temp: TempCleanup, o: { runId: string; budge
     await f.exec('root', 'challenge.unassign', { role });
     return { reply, declared, audited };
   };
-  return { ...f, assignOnce, assign: (role = 'domain-solver', extra: object = {}) => f.assign(role, 'X', extra), live, start, note, facts, closure, plant, project, packageVersion };
+  return { ...f, assignOnce, assign: (role = 'domain-solver', extra: object = {}) => f.assign(role, 'X', extra), live, start, note, facts, plant, project, packageVersion };
 }
 
 export interface BoundHostOptions {

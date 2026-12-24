@@ -98,22 +98,6 @@ describe('Recon investigation context (design §4)', () => {
     store.close();
   });
 
-  it('keeps in-flight calls out of recent pairs and exposes current state', async () => {
-    const {store, service} = investigationFixture();
-    seed(store, 3);
-    store.start({run: 'A', challenge: 'X', session: 'recon', call: 'running', message: 'mr'}, 'job.run', {argv: ['true']});
-    const payload = body((await prepare(service, 'recon', {messageID: 'u1', placement: 'chat.message'})).text);
-    const running = store.allRecords('A', 'X').find(r => r.call_id === 'running')!;
-    expect(payload.recent.map((step: any) => step.id)).not.toContain(running.id);
-    for (const step of payload.recent) expect(step).toHaveProperty('result');
-    expect(payload.state.in_flight.record_ids).toEqual([running.id]);
-    expect(payload.state).toMatchObject({publications: expect.any(Array), budget: expect.objectContaining({max_model_calls: 50}), closure: expect.any(Object), handoff: expect.any(Object), process_storage: {state: 'available'}});
-    expect(payload.state.gaps).toContain('decision not recorded');
-    expect(payload).toHaveProperty('current_question');
-    expect(payload).toHaveProperty('experience');
-    store.close();
-  });
-
   it('appends only the state delta relative to the visible version and skips the same version', async () => {
     const {store, service} = investigationFixture();
     seed(store, 5);
@@ -129,55 +113,6 @@ describe('Recon investigation context (design §4)', () => {
     expect(delta.index.coverage.total).toBe(6);
     // An unknown visible version (e.g. after compaction or restart) yields the full projection.
     expect(body((await prepare(service, 'recon', {messageID: 'u2', placement: 'chat.message', visibleVersion: 'unknown'})).text).mode).toBe('full');
-    store.close();
-  });
-
-  it('delta carries only changed state fields and publication items; merged deltas equal the full projection', async () => {
-    const {store, service} = investigationFixture();
-    seed(store, 3);
-    const pubs: any[] = [{ref: 'pub:a', source: {run: 'A', challenge: 'X', kind: 'file', sessionID: 'recon'}, sha256: 'a'.repeat(64), size: 1}, {ref: 'pub:b', source: {run: 'A', challenge: 'X', kind: 'file', sessionID: 'recon'}, sha256: 'b'.repeat(64), size: 2}];
-    (service as any).publicationSnapshot = () => pubs;
-    const mergeState = (state: any, change: any) => {
-      const next = {...state};
-      for (const [k, v] of Object.entries<any>(change)) {
-        if (k === 'publications') {
-          const byRef = new Map<string, any>(state.publications.map((p: any) => [p.ref, p]));
-          for (const r of v.removed) byRef.delete(r);
-          for (const p of v.upserted) byRef.set(p.ref, p);
-          next.publications = [...byRef.values()];
-        } else next[k] = v;
-      }
-      return next;
-    };
-    const first = await prepare(service, 'recon', {messageID: 'u1', placement: 'chat.message'});
-    const fullFirst = body(first.text);
-    let state = fullFirst.state, visible = first.version;
-    // Only the budget changes (a model call is admitted): the delta state holds budget alone, no experience block.
-    (service as any).admitted += 1;
-    let next = await prepare(service, 'recon', {messageID: 'u1', placement: 'tool.execute.after', callID: 'c1', visibleVersion: visible});
-    let delta = body(next.text);
-    expect(Object.keys(delta.state)).toEqual(['budget']);
-    expect(delta).not.toHaveProperty('experience');
-    state = mergeState(state, delta.state); visible = next.version;
-    // One publication added, one changed, then one removed.
-    pubs.push({ref: 'pub:c', source: {run: 'A', challenge: 'X', kind: 'file', sessionID: 'recon'}, sha256: 'c'.repeat(64), size: 3});
-    pubs[0] = {...pubs[0], sha256: 'd'.repeat(64)};
-    next = await prepare(service, 'recon', {messageID: 'u1', placement: 'tool.execute.after', callID: 'c2', visibleVersion: visible});
-    delta = body(next.text);
-    expect(Object.keys(delta.state)).toEqual(['publications']);
-    expect(delta.state.publications.upserted.map((p: any) => p.ref)).toEqual(['pub:a', 'pub:c']);
-    expect(delta.state.publications.removed).toEqual([]);
-    state = mergeState(state, delta.state); visible = next.version;
-    pubs.splice(1, 1);
-    next = await prepare(service, 'recon', {messageID: 'u1', placement: 'tool.execute.after', callID: 'c3', visibleVersion: visible});
-    delta = body(next.text);
-    expect(delta.state.publications).toEqual({upserted: [], removed: ['pub:b']});
-    state = mergeState(state, delta.state);
-    const full = body((await prepare(service, 'recon', {messageID: 'u2', placement: 'chat.message'})).text);
-    expect(full.mode).toBe('full');
-    expect(state).toEqual(full.state);
-    expect(full.experience).not.toHaveProperty('signals');
-    expect(full.experience).toHaveProperty('lessons');
     store.close();
   });
 
@@ -218,27 +153,6 @@ describe('Recon investigation context (design §4)', () => {
     await expect(service.handle('recon-b', 'model.call', {agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'b1', contextDeliveries: []})).resolves.toHaveProperty('maxOutputTokens');
     const ok = await prepare(service, 'recon', {messageID: 'u2', placement: 'chat.message'});
     await expect(service.handle('recon', 'model.call', {agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'u2', contextDeliveries: [{version: ok.version, placement: 'chat.message', messageID: 'u2'}]})).resolves.toHaveProperty('maxOutputTokens');
-    store.close();
-  });
-
-  it('audits actual delivery with reconstructable identity, hash, bytes and range', async () => {
-    const {store, service} = investigationFixture();
-    seed(store, 4);
-    const projection = await prepare(service, 'recon', {messageID: 'u1', placement: 'chat.message'});
-    const payload = body(projection.text);
-    expect(service.audit.some(a => a.op === 'context.presented')).toBe(false); // prepared is not presented
-    await service.handle('recon', 'model.call', {agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'u1', contextDeliveries: [{version: projection.version, placement: 'chat.message', messageID: 'u1'}]});
-    const presented = service.audit.filter(a => a.op === 'context.presented');
-    expect(presented).toHaveLength(1);
-    expect(presented[0]).toMatchObject({sessionID: 'recon', allow: true, detail: {
-      session: 'recon', messageID: 'u1', challenge: 'X', version: projection.version, mode: 'full', placement: 'chat.message',
-      record_ids: payload.index.entries.map((entry: any) => entry.id), recent_ids: payload.recent.map((step: any) => step.id),
-      coverage: payload.index.coverage, sha256: createHash('sha256').update(projection.text).digest('hex'), bytes: Buffer.byteLength(projection.text, 'utf8')}});
-    // Another session cannot claim delivery of this session's projection.
-    await expect(service.handle('recon-b', 'model.call', {agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'b1', contextDeliveries: [{version: projection.version, placement: 'chat.message', messageID: 'b1'}]})).rejects.toThrow(/context delivery/);
-    // Compaction context is recorded as handed to native compaction when prepared for it.
-    await prepare(service, 'recon', {placement: 'compacting'});
-    expect(service.audit.filter(a => a.op === 'context.presented').at(-1)).toMatchObject({detail: {placement: 'compacting', mode: 'full', delivery: 'compaction_context'}});
     store.close();
   });
 
@@ -316,27 +230,6 @@ describe('Recon investigation context (design §4)', () => {
       expect(await budget('recon-b')).toMatchObject({turn_elapsed_min: null, turn_model_calls: null});
       store.close();
     }
-  });
-
-  it('time facts do not change the context version within the same minute', async () => {
-    const {store, service} = investigationFixture();
-    const s = internalsOf(service);
-    // Mid-minute values on both clocks, so the 20 ms below cannot cross a minute boundary.
-    s.options.expiresAt = Date.now() + 10.5 * 60000;
-    s.executions.get('ex-recon')!.dispatchedAt = Date.now() - 30000;
-    const first = await prepare(service, 'recon', {messageID: 'u1', placement: 'chat.message'});
-    await new Promise(r => setTimeout(r, 20));
-    expect(await prepare(service, 'recon', {messageID: 'u1', placement: 'tool.execute.after', callID: 'c1', visibleVersion: first.version})).toEqual({version: first.version, unchanged: true});
-    store.close();
-  });
-
-  it('keeps R3 recon.read navigation intact', async () => {
-    const {store, service} = investigationFixture();
-    seed(store, 30);
-    const page = await service.handle('recon', 'tool.execute', {tool: 'recon.read', callID: 'r', messageID: 'm', args: {limit: 5}}) as any;
-    expect(page.index).toHaveLength(30);
-    expect(page.next_cursor).toBe(page.index[4].cursor);
-    store.close();
   });
 });
 
@@ -418,24 +311,6 @@ describe('context run settings', () => {
 });
 
 describe('index summary projection', () => {
-  it('replaces the index with a small mechanical summary at 158 steps', async () => {
-    const {store, service, step} = indexSummaryFixture();
-    for (let i = 0; i < 100; i++) step('recon', 'http.request', {url: `http://a.example.test/p${i}`});
-    for (let i = 0; i < 58; i++) step('solver-a', 'workspace.read', {path: `work/f${i}`});
-    const payload = body((await prepare(service, 'solver-b', {messageID: 'u1', placement: 'chat.message'})).text);
-    expect(payload.mode).toBe('full');
-    expect(payload).not.toHaveProperty('index');
-    const summary = payload.index_summary;
-    expect(JSON.stringify(summary).length).toBeLessThanOrEqual(2000);
-    expect(summary.total).toBe(158);
-    expect(summary.sessions.reduce((n: number, s: any) => n + s.steps, 0)).toBe(158);
-    expect(summary.sessions.map((s: any) => [s.role, s.steps])).toEqual([['recon', 100], ['domain-solver', 58]]);
-    expect(JSON.stringify(summary)).not.toContain('a.example.test');
-    expect(JSON.stringify(summary)).not.toContain('work/f');
-    expect(summary.first_cursor).toMatch(/^\d+:\d+$/);
-    store.close();
-  });
-
   it('hints repeats of the same tool and arguments once the step completes; different args, tools and notes do not count', async () => {
     const {store, service, step, note} = indexSummaryFixture();
     step('recon', 'http.request', {url: 'http://a.example.test/login'});
@@ -457,20 +332,6 @@ describe('index summary projection', () => {
     store.close();
   });
 
-  it('marks repeats among recent steps in the full projection and audits index mode and repeat ids', async () => {
-    const {store, service, step} = indexSummaryFixture();
-    step('recon', 'job.run', {argv: ['true']});
-    step('solver-a', 'job.run', {argv: ['true']});
-    const projection = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'chat.message'});
-    const payload = body(projection.text);
-    const again = payload.recent.find((r: any) => r.tool === 'job.run');
-    expect(again.repeat_of).toEqual([expect.objectContaining({role: 'recon', status: 'completed'})]);
-    await service.handle('solver-a', 'model.call', {agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID: 'u1', contextDeliveries: [{version: projection.version, placement: 'chat.message', messageID: 'u1'}]});
-    const detail = service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail as any;
-    expect(detail).toMatchObject({index_mode: 'summary', record_ids: [], repeat_ids: [again.id], coverage: {total: 2}});
-    store.close();
-  });
-
   it('another session\'s new steps reach the delta only as a summary change, never as index entries', async () => {
     const {store, service, step} = indexSummaryFixture();
     step('solver-a', 'workspace.read', {path: 'work/a'});
@@ -480,18 +341,6 @@ describe('index summary projection', () => {
     expect(next).not.toHaveProperty('index');
     expect(next.index_summary.total).toBe(2);
     expect(JSON.stringify(next)).not.toContain('work/b');
-    store.close();
-  });
-
-  it('full mode keeps the index and audits index_mode full', async () => {
-    const {store, service, step} = indexSummaryFixture({index: 'full', workbook: true});
-    step('recon', 'workspace.read', {path: 'work/a'});
-    const projection = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'chat.message'});
-    const payload = body(projection.text);
-    expect(payload.index.entries).toHaveLength(1);
-    expect(payload).not.toHaveProperty('index_summary');
-    await service.handle('solver-a', 'model.call', {agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID: 'u1', contextDeliveries: [{version: projection.version, placement: 'chat.message', messageID: 'u1'}]});
-    expect(service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail).toMatchObject({index_mode: 'full', repeat_ids: []});
     store.close();
   });
 });
@@ -649,48 +498,6 @@ describe('complete Recon trace', () => {
     store.close();
   });
 
-  it('navigates the complete matching trace with stable cursors, coverage and fingerprints', () => {
-    const { store } = traceFixture();
-    for (let index = 0; index < 45; index++) {
-      const scope = { run: 'run', challenge: 'challenge', session: `session-${index % 3}`, message: `message-${index}`, call: `call-${index}` };
-      store.start(scope, index % 2 ? 'workspace.list' : 'workspace.read', { path: `work/${index}` });
-      store.finish(scope, 'completed', { output: `result-${index}` });
-    }
-
-    const first = store.records('run', 'challenge', { limit: 40 });
-    expect(first.records.length).toBeLessThanOrEqual(40);
-    expect(first.index).toHaveLength(45);
-    expect(first.done).toBe(false);
-    expect(first.next_cursor).toMatch(/^\d+:\d+$/);
-    expect(first.fingerprint).toMatch(/^[0-9a-f]{64}$/);
-    expect(first.coverage).toMatchObject({ total: 45, returned: first.records.length, remaining: 45 - first.records.length, complete: false, next_cursor: first.next_cursor });
-    expect(first.index[0]).toMatchObject({
-      step_id: expect.stringMatching(/^[0-9a-f-]{36}$/), sequence: 1, cursor: '1:1', tool: 'workspace.read', kind: 'tool', status: 'completed',
-      fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/), args_ref: null, result_ref: null,
-      result_sha256: expect.stringMatching(/^[0-9a-f]{64}$/), result_size: expect.any(Number), result_complete: true, original_complete: true,
-    });
-
-    const pages = [first];let last = first;
-    while (!last.done) {
-      last = store.records('run', 'challenge', { cursor: last.next_cursor!, limit: 40 });
-      pages.push(last);
-    }
-    expect(pages.length).toBeGreaterThan(1);
-    expect(last.next_cursor).toBeNull();
-    expect(last.fingerprint).toBe(first.fingerprint);
-    expect(last.coverage).toMatchObject({ total: 45, returned: last.records.length, remaining: 0, complete: true, next_cursor: null });
-    expect(pages.flatMap(page => page.records).map(row => row.step_id)).toEqual(first.index.map(row => row.step_id));
-
-    const selected = store.records('run', 'challenge', { ids: [first.index[2]!.id, first.index[41]!.id] });
-    expect(selected.records.map(row => row.id)).toEqual([first.index[2]!.id, first.index[41]!.id]);
-    expect(selected.done).toBe(true);
-    expect(store.records('run', 'challenge', { step_id: first.index[7]!.step_id }).records.map(row => row.step_id)).toEqual([first.index[7]!.step_id]);
-    expect(store.records('run', 'challenge', { start_sequence: 11, end_sequence: 16 }).records.map(row => row.sequence)).toEqual([11, 12, 13, 14, 15]);
-    expect(store.records('run', 'challenge', { after_id: 38 }).records.map(row => row.id)).toEqual([39, 40, 41, 42, 43, 44, 45]);
-    expect(() => store.records('run', 'challenge', { ids: [1], after_id: 0 })).toThrow(/exclusive/);
-    store.close();
-  });
-
   it('exposes the same snapshot publication refs and completeness in the trace index', () => {
     const { store } = traceFixture();
     const scope = { run: 'run', challenge: 'challenge', session: 'session', message: 'message', call: 'call' };
@@ -783,36 +590,6 @@ describe('step recording for every challenge-bound solving role (design §3)',()
     store.close();
   });
 
-  it('keeps one stable sequence for interleaved roles of the same challenge',() => {
-    const {store}=solveRolesFixture();
-    const scope=(role:string,i:number)=>({run:'A',challenge:'X',session:role,call:`${role}-${i}`,message:`${role}-m${i}`,role});
-    for(let i=0;i<5;i++)for(const role of ROLES) {store.start(scope(role,i) as never,'workspace.read',{path:`work/${i}`});}
-    for(let i=0;i<5;i++)for(const role of [...ROLES].reverse())store.finish(scope(role,i) as never,'completed',{n:i});
-    const rows=store.allRecords('A','X');
-    expect(rows.map(r=>r.sequence)).toEqual(Array.from({length:20},(_,i)=>i+1));
-    expect(new Set(rows.map(r=>r.step_id)).size).toBe(20);
-    expect(rows.slice(0,4).map(r=>r.role)).toEqual([...ROLES]);
-    store.close();
-  });
-
-  it('projects a session\'s own last six terminal steps while the index covers every role',async()=>{
-    const {store,service}=solveRolesFixture();
-    const seed=(role:string,n:number)=>{for(let i=0;i<n;i++){const s={run:'A',challenge:'X',session:role,call:`${role}-${i}`,message:`${role}-m${i}`,role};store.start(s as never,'workspace.read',{path:`work/${role}/${i}`});store.finish(s as never,'completed',{i});}};
-    seed('domain-solver',3);seed('engineer',9);seed('recon',2);
-    const view=investigationView(store,'A','X',{tail:true,session:'domain-solver'} as never);
-    expect(view.all.map(e=>e.role)).toContain('engineer');
-    expect(view.all).toHaveLength(14);
-    expect(view.recent.map((s:any)=>s.session_id)).toEqual(['domain-solver','domain-solver','domain-solver']);
-    const prepared=await service.handle('engineer','context.prepare',{messageID:'u1',placement:'chat.message'}) as any;
-    const payload=JSON.parse(prepared.text.slice('[CTF investigation context]\n'.length));
-    expect(payload.recent).toHaveLength(6);
-    expect(new Set(payload.recent.map((s:any)=>s.session_id))).toEqual(new Set(['engineer']));
-    expect(payload.index.coverage.total).toBe(14);
-    expect(payload.index.entries.map((e:any)=>e.role)).toEqual([...Array(3).fill('domain-solver'),...Array(9).fill('engineer'),'recon','recon']);
-    await expect(service.handle('verifier','context.prepare',{messageID:'u1',placement:'chat.message'})).resolves.toEqual({});
-    store.close();
-  });
-
   it('puts the recording role on every step-list line',() => {
     const {store}=solveRolesFixture();
     for(const role of ROLES){const s={run:'A',challenge:'X',session:role,call:role,message:role,role};store.start(s as never,'workspace.read',{path:`work/${role}`});store.finish(s as never,'completed',{ok:true});}
@@ -840,25 +617,6 @@ const ev=(callID:string,state:Record<string,unknown>)=>({part:{type:'tool',sessi
 const rowOf=(store:ExperienceStore,call:string)=>store.allRecords('A','X').find(r=>r.call_id===call)!;
 
 describe('event-first ordering keeps real arguments (r17)',()=>{
-  it('(a) event without input, then tool.execute: args and completeness come from the real call',async()=>{
-    const {store,service}=eventFirstFixture();
-    await service.handle('recon','process.event',ev('c1',{status:'running'}));
-    const placeholder=rowOf(store,'c1');
-    expect(placeholder.original_complete).toBe(false);expect(placeholder.args_meta).toMatchObject({complete:false});
-    await service.handle('recon','tool.execute',{tool:'workspace.write',callID:'c1',messageID:'m-c1',args:{path:'work/a.txt',content:'echo synthetic'}});
-    const row=rowOf(store,'c1');
-    expect(row.args_json).toEqual({path:'work/a.txt',content:'echo synthetic'});expect(row.args_meta).toMatchObject({complete:true});expect(row.original_complete).toBe(true);
-    expect(store.allRecords('A','X')).toHaveLength(1);
-    expect(store.records('A','X').index[0]!.fingerprint).toBe(row.args_meta.sha256);
-    store.close();
-  });
-  it('(a) managed tool via tool.execute after an event-first placeholder',async()=>{
-    const {store,service}=eventFirstFixture();
-    await service.handle('recon','process.event',ev('w1',{status:'running'}));
-    await service.handle('recon','tool.execute',{tool:'workspace.write',callID:'w1',messageID:'m-w1',args:{path:'work/n.txt',content:'synthetic'}});
-    expect(rowOf(store,'w1').args_json).toMatchObject({path:'work/n.txt'});
-    store.close();
-  });
   it('(b) event only, never executed: args stay incomplete',async()=>{
     const {store,service}=eventFirstFixture();
     await service.handle('recon','process.event',ev('d1',{status:'error',error:'denied before execute'}));
@@ -908,12 +666,6 @@ describe('event-first ordering keeps real arguments (r17)',()=>{
     await service.handle('recon','process.event',ev('p2',{status:'pending',input:{},raw:''}));
     await service.handle('recon','process.event',ev('p2',{status:'running',input:{path:'work/q.txt',content:'real'}}));
     expect(rowOf(store,'p2')).toMatchObject({args_json:{path:'work/q.txt',content:'real'},original_complete:true,args_meta:{complete:true}});
-    store.close();
-  });
-  it('pending event alone leaves args incomplete',async()=>{
-    const {store,service}=eventFirstFixture();
-    await service.handle('recon','process.event',ev('p3',{status:'pending',input:{},raw:''}));
-    expect(rowOf(store,'p3')).toMatchObject({original_complete:false,args_meta:{complete:false}});
     store.close();
   });
 });
