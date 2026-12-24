@@ -33,6 +33,7 @@
 - 僅明選 `long-soft` 時把四鍵 `update` 入 template budget；`--solver-closure-after-model-calls` 覆寫／`off` 仍獨立生效；其他 tier／custom 與原有單變數 closure 比較不變。
 - `batch-meta.json`：僅明選帶額外鍵的 tier（目前 `long-soft`）條件寫入 `tierBudgetOverrides`（4 鍵原值），既有組省略該鍵保持相容；`check_batch()` 沿用既有 loader 驗證（可發現非法時限），不新增錯誤碼。`self_test()` 新增獨立 long-soft 成功／拒絕案例（不混入只允許 closure 變動的舊比較）。`--eval-tier` help 補明選說明與有效時限須大於 180000 ms。
 - 沿用 V20 `contextClosureMinOutputTokens` 條件（`output_limit > 4096` 才寫入）：產出 profile 與範例 16 鍵完全相等，僅在 output limit ≤ 4096 且資源四項與 closure 未被 CLI 覆寫時成立；對照測 4096／4097／預設。
+- 版本註記（V28）：時限檢查改為依合成後預算實際有的鍵判斷，輸出下限改為範本自帶值優先；`long-soft` 的結果不變。見 [V28 規格](2026-12-25-design-v28-deterministic-eval-and-snapshot-fixes.md) §2.2。
 
 ### 2.3 `minDispatchRemainingMs` 三層語義（審計 B3）
 

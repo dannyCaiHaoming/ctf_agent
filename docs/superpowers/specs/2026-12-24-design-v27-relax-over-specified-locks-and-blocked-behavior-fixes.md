@@ -125,6 +125,7 @@
 
 - 選值理由：沿用 `eval-primary` 的 30 分／300 步／64 job／3M token；啟用 V14 六項能力、V18 `family_and_outcome`／`verificationJobReserve`／`solverTurnMaxJobs`／`maxRootContinuations`、V19-4a 警告、V20 飽和收束、V22 軟檢查點與推理逾時。`roleMaxOutputTokens` 刻意省略，避免未實測前壓縮思考模型輸出。`solverClosureAfterModelCalls`／`solverClosureAfterTurnMs` 省略，改用軟檢查點；`contextClosureMinOutputTokens=4096` 小於宣告輸出上限 8,000，相容 `model_output_limit_low` 既有警告。
 - `config/README.md` 新增 `eval-current` 說明，明記它是當前建議範本而非執行授權；歷史基線保持凍結。
+- 版本註記（V28）：批次產生器已可明選 `--eval-tier current` 使用這份範例，四個限制由範例推導。見 [V28 規格](2026-12-25-design-v28-deterministic-eval-and-snapshot-fixes.md) §2.2。
 - 測試修改（`release-profiles-and-budgets.test.ts`、`eval-profile-expectations.ts`）：
   - 保留四個歷史 tier 比較、歷史 tier 無回合牆鐘設定、`eval-primary` 與 `eval-long-checkpoint` 手寫凍結期望、退役範例拒絕測試。
   - 刪除五處「所有出廠 profile／前 N 份與凍結期望不得含 V14／V18／V4A／V20／V22 欄位」與固定 10／11 檔數斷言；改為對凍結歷史群組（`eval-baseline`、`eval-smoke`、`eval-standard`、`eval-long`、`eval-primary`）斷言舊欄位不存在。

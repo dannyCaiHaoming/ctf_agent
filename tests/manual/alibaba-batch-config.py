@@ -2,6 +2,7 @@
 """Generate a pending, external Alibaba batch; check profiles, compose overrides, and judges offline only."""
 import argparse
 import copy
+import hashlib
 import importlib.util
 import ipaddress
 import json
@@ -61,6 +62,10 @@ EVAL_TIER_EXTRA_BUDGETS = {
         'minDispatchRemainingMs': 180000,
     },
 }
+# V28 A2：未列出的分檔與自訂批次用 PROFILE_TEMPLATE；列在這裡的分檔，四個限制也由範本推導，不另抄數值，
+# 所以日後調整建議值只需改範例檔。五個舊分檔是凍結的歷史對照，維持上面的手抄數值。
+EVAL_TIER_TEMPLATES = {'current': REPO / 'config/release-profile.eval-current.example.json'}
+EVAL_TIER_NAMES = (*EVAL_TIERS, *EVAL_TIER_TEMPLATES)
 # Linux callback pinning: each pinned slot gets one /24 from this pool; its first host is the callback gateway.
 CALLBACK_SUBNET_POOL = ipaddress.IPv4Network('172.20.0.0/14')
 CALLBACK_SUBNET_PREFIX = 24
@@ -349,6 +354,64 @@ def parse_solver_closure_calls(raw):
     return value
 
 
+def _is_safe_positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= JS_MAX_SAFE_INTEGER
+
+
+def _load_profile_template(eval_tier):
+    """讀取分檔的 profile 範本，回傳 (範本, 位元組摘要)。
+
+    只讀一次：摘要與解析結果必須來自同一份位元組，否則 batch-meta.json 記下的來源可能不是實際用的內容。
+    分檔自帶的範本先檢查數值型別；共用範本沿用既有行為，不加嚴。
+    """
+    raw = EVAL_TIER_TEMPLATES.get(eval_tier, PROFILE_TEMPLATE).read_bytes()
+    template = json.loads(raw)
+    if eval_tier in EVAL_TIER_TEMPLATES:
+        budget = template.get('budget') if isinstance(template, dict) else None
+        if not isinstance(budget, dict):
+            raise ValueError('invalid_budget')
+        checked = [budget.get(key) for key in ('wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens')]
+        if 'contextClosureMinOutputTokens' in budget:
+            checked.append(budget['contextClosureMinOutputTokens'])
+        # 分檔時限以分鐘表示；不能整除時，整數除法會悄悄改變時限。
+        if not all(map(_is_safe_positive_int, checked)) or budget['wallClockMs'] % 60000:
+            raise ValueError('invalid_budget')
+    return template, hashlib.sha256(raw).hexdigest()
+
+
+def tier_limits(tier):
+    """分檔的四個預設限制（時限以分鐘計）。generate() 不解析限制，直接呼叫它的程式要先取這裡的值。"""
+    if tier in EVAL_TIERS:
+        return dict(EVAL_TIERS[tier])
+    if tier not in EVAL_TIER_TEMPLATES:
+        raise ValueError('invalid_eval_tier')
+    budget = _load_profile_template(tier)[0]['budget']
+    return {'deadline': budget['wallClockMs'] // 60000, 'max_steps': budget['maxSteps'],
+            'max_tool_jobs': budget['maxToolJobs'], 'max_tokens': budget['maxObservableTokens']}
+
+
+def _check_composed_budget(budget, deadline, max_tool_jobs):
+    """在讀題與建立目錄之前，先擋下 profile loader 必定拒絕的組合。
+
+    只檢查合成後 budget 實際有的鍵：沒有這些鍵的舊分檔與自訂批次，接受範圍因此不變。
+    規則對應 releaseProfile.ts 的 dispatchReserveFits() 與 hardeningBudgetError()。
+    """
+    if 'minDispatchRemainingMs' in budget:
+        reserve_ms, deadline_ms = budget['minDispatchRemainingMs'], round(deadline * 60000)
+        if not _is_safe_positive_int(reserve_ms) or not _is_safe_positive_int(deadline_ms) or deadline_ms <= reserve_ms:
+            raise ValueError('invalid_budget')
+    if 'verificationJobReserve' in budget:
+        reserve = budget['verificationJobReserve']
+        # 保留 0 個作業是合法值；type() 排除同樣等於 0 的 False 與 0.0。
+        reserve_ok = _is_safe_positive_int(reserve) or (type(reserve) is int and reserve == 0)
+        if not reserve_ok or not _is_safe_positive_int(max_tool_jobs) or reserve > max_tool_jobs - 1:
+            raise ValueError('invalid_budget')
+    if 'solverTurnMaxJobs' in budget:
+        turn_jobs = budget['solverTurnMaxJobs']
+        if not _is_safe_positive_int(turn_jobs) or not _is_safe_positive_int(max_tool_jobs) or turn_jobs > max_tool_jobs:
+            raise ValueError('invalid_budget')
+
+
 def resolve_cli_budgets(args):
     # With --eval-tier, every budget not given on the command line comes from that tier; explicit values win.
     # Without it the legacy rules hold: deadline and tokens are required, steps default 200 and jobs 32.
@@ -358,9 +421,8 @@ def resolve_cli_budgets(args):
     }
     tier = getattr(args, 'eval_tier', None)
     if tier is not None:
-        if tier not in EVAL_TIERS:
-            raise ValueError('invalid_eval_tier')
-        return {k: (EVAL_TIERS[tier][k] if v is None else v) for k, v in values.items()}
+        limits = tier_limits(tier)
+        return {k: (limits[k] if v is None else v) for k, v in values.items()}
     if values['deadline'] is None or values['max_tokens'] is None:
         raise ValueError('invalid_budget')
     if values['max_steps'] is None:
@@ -1022,6 +1084,42 @@ def self_test():
                     raise AssertionError(f'long-soft deadline {label} was accepted')
                 assert not target.exists(), label
 
+            # V28 A2：current 用自己的範本。限制取自 tier_limits()，產出的 budget 就是範例本身。
+            example_path = REPO / 'config/release-profile.eval-current.example.json'
+            example_budget = read_json(example_path)['budget']
+            limits = tier_limits('current')
+            assert all(type(value) is int for value in limits.values()), limits
+
+            def generate_current(label, **kwargs):
+                target = Path(external) / f'tier-current-{label}'
+                given = {**limits, **kwargs}
+                generate(target, ['synthetic'], model, given.pop('deadline'), given.pop('max_tokens'), 'enabled',
+                         **{'tasks': tasks, **given}, platform_name='macos', listening_ports_fn=lambda: set(), eval_tier='current')
+                return target
+
+            current = generate_current('full')
+            assert read_json(current / 'configs/synthetic.profile.json')['budget'] == example_budget
+            meta = read_json(current / 'batch-meta.json')
+            assert meta['evalTier'] == 'current' and meta['solverClosureAfterModelCalls'] is None, meta
+            assert 'tierBudgetOverrides' not in meta and meta['profileTemplate'] == {
+                'file': example_path.name, 'sha256': hashlib.sha256(example_path.read_bytes()).hexdigest()}, meta
+            result = check_batch(current, compose_config_fn=fake_render)
+            assert result['passed'], f'current check_batch failed: {result}'
+            small = read_json(generate_current('small', output_limit=example_budget['contextClosureMinOutputTokens'])
+                              / 'configs/synthetic.profile.json')['budget']
+            assert small == {k: v for k, v in example_budget.items() if k != 'contextClosureMinOutputTokens'}, small
+            floor_ms, turn_jobs = example_budget['minDispatchRemainingMs'], example_budget['solverTurnMaxJobs']
+            generate_current('edge', deadline=(floor_ms + 1) / 60000, max_tool_jobs=turn_jobs)
+            for label, bad in (('deadline', {'deadline': floor_ms / 60000}), ('jobs', {'max_tool_jobs': turn_jobs - 1}),
+                               ('float', {'max_tool_jobs': turn_jobs + 0.5}), ('unsafe', {'max_tool_jobs': JS_MAX_SAFE_INTEGER + 1})):
+                try:
+                    generate_current(f'refused-{label}', tasks=Path(external) / 'absent-tasks', **bad)
+                except ValueError as exc:
+                    assert str(exc) == 'invalid_budget', (label, exc)
+                else:
+                    raise AssertionError(f'current {label} was accepted')
+                assert not (Path(external) / f'tier-current-refused-{label}').exists(), label
+
         # V19 Batch 2b: context-limit precedence, template fail-closed, metadata consistency and CLI errors.
         assert DEFAULT_CONTEXT_LIMIT == 128000
         assert CONTEXT_LIMIT_SOURCES == ('cli_override', 'template_exact', 'fallback_default')
@@ -1366,6 +1464,8 @@ def self_test():
 
         for tier, values in EVAL_TIERS.items():
             assert resolve_cli_budgets(cli(eval_tier=tier)) == values, tier
+        assert resolve_cli_budgets(cli(eval_tier='current')) == tier_limits('current')
+        assert resolve_cli_budgets(cli(eval_tier='current', max_tool_jobs=20)) == {**tier_limits('current'), 'max_tool_jobs': 20}
         assert resolve_cli_budgets(cli(eval_tier='standard', max_steps=250)) == {
             'deadline': 30, 'max_steps': 250, 'max_tool_jobs': 32, 'max_tokens': 2000000}
         assert resolve_cli_budgets(cli(eval_tier='long', deadline_min=50.5, max_observable_tokens=100)) == {
@@ -1437,14 +1537,13 @@ def generate(
         deadline_ok = False
     if not deadline_ok or max_tokens <= 0 or max_steps <= 0 or max_tool_jobs <= 0:
         raise ValueError('invalid_budget')
-    if eval_tier is not None and eval_tier not in EVAL_TIERS:
+    if eval_tier is not None and eval_tier not in EVAL_TIER_NAMES:
         raise ValueError('invalid_eval_tier')
+    # eval_tier 在這裡只決定範本與疊加鍵；四個限制一律用呼叫端傳入的值。
+    template, template_sha256 = _load_profile_template(eval_tier)
     tier_overrides = EVAL_TIER_EXTRA_BUDGETS.get(eval_tier, {})
-    if tier_overrides:
-        # Only tiers with extra keys get the stricter deadline rule; every other tier and custom keep the check above as it is.
-        deadline_ms = round(deadline * 60000)
-        if not _is_safe_positive_int(deadline_ms) or deadline_ms <= tier_overrides['minDispatchRemainingMs']:
-            raise ValueError('invalid_budget')
+    template['budget'].update(tier_overrides)
+    _check_composed_budget(template['budget'], deadline, max_tool_jobs)
     parsed_closure = parse_solver_closure_calls(solver_closure_after_model_calls)
     parsed_context_limit = parse_context_limit(context_limit)
     service_overrides = service_overrides or {}
@@ -1493,8 +1592,6 @@ def generate(
             raise ValueError('judge_image_unavailable')
         resolved.append((key, task, compose, svc_name, container_port, structure, primary['image']))
 
-    template = read_json(PROFILE_TEMPLATE)
-    template['budget'].update(tier_overrides)
     # Single-variable closure arm: only budget.solverClosureAfterModelCalls changes; every other field stays.
     if parsed_closure == 'off':
         template['budget'].pop('solverClosureAfterModelCalls', None)
@@ -1537,8 +1634,12 @@ def generate(
         profile['budget']['maxObservableTokens'] = max_tokens
         # V20 §4.4: opt-in pre-admission floor; only when the declared output limit leaves room above it.
         # Launch refuses limit <= floor, so a small limit omits the field instead of blocking the batch.
-        if output_limit > CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS:
-            profile['budget']['contextClosureMinOutputTokens'] = CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS
+        # 範本自帶下限時以它為準，日後調整範本，產物隨之改變。
+        output_floor = template['budget'].get('contextClosureMinOutputTokens', CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS)
+        if output_limit > output_floor:
+            profile['budget']['contextClosureMinOutputTokens'] = output_floor
+        else:
+            profile['budget'].pop('contextClosureMinOutputTokens', None)
         profile['os'] = {'platform': platform_name}
         if pin:
             profile['deployment']['callback']['bindHost'] = pin['bindHost']
@@ -1633,6 +1734,9 @@ def generate(
         'evalTier': eval_tier if eval_tier is not None else 'custom',
         'solverClosureAfterModelCalls': profile_closure_effective,
         **({'tierBudgetOverrides': dict(tier_overrides)} if tier_overrides else {}),
+        # 只供追溯；check_batch() 不比對，日後調整範例才不會使舊批次失效。
+        **({'profileTemplate': {'file': EVAL_TIER_TEMPLATES[eval_tier].name, 'sha256': template_sha256}}
+           if eval_tier in EVAL_TIER_TEMPLATES else {}),
         'slots': slots,
         'judge': {'module': 'judges/alibaba.mts', 'export': 'createAlibabaExactJudge'},
     }, batch / 'batch-meta.json')
@@ -1640,10 +1744,6 @@ def generate(
         'generated': True, 'batch': batch.name, 'challenges_count': len(keys),
         'authorization': {'status': 'pending'},
     }
-
-
-def _is_safe_positive_int(value):
-    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= JS_MAX_SAFE_INTEGER
 
 
 def _validate_model_limits_meta(meta):
@@ -1945,10 +2045,11 @@ def main():
     parser.add_argument('--verifier-thinking', choices=['enabled', 'disabled'], default='enabled')
     parser.add_argument('--max-steps', type=int, default=None, help='default 200, or the --eval-tier value')
     parser.add_argument('--max-tool-jobs', type=int, default=None, help='default 32, or the --eval-tier value')
-    parser.add_argument('--eval-tier', choices=list(EVAL_TIERS), default=None,
+    parser.add_argument('--eval-tier', choices=EVAL_TIER_NAMES, default=None,
                         help='fill budgets not given explicitly from config/release-profile.eval-<tier>.example.json values; '
                              'long-soft (explicit choice only) also writes the soft checkpoint reminders and minDispatchRemainingMs 180000, '
-                             'so its effective deadline must be above 180000 ms')
+                             'so its effective deadline must be above 180000 ms; '
+                             'current uses its own template, config/release-profile.eval-current.example.json, for every budget key')
     parser.add_argument('--solver-closure-after-model-calls', default=None,
                         help='1..9007199254740991, or off to remove the field (default: keep the template value)')
     parser.add_argument('--output-limit', type=int, default=32000)
