@@ -1,6 +1,6 @@
 # V28：批次產生器解析依賴、eval-current 分檔與受審快照範圍修正
 
-**狀態（2026-12-25）：已定稿（Codex 初審與 Gemini 4 Neon 複核通過），尚未實作；真實模型行為未驗證，本輪不安排真實 run。**
+**狀態（2026-12-25）：已實作並通過無模型驗收（typecheck、build、npm test 86 檔／2,887 項、三支 Python self-test）；真實模型行為未驗證，本輪不安排真實 run。**
 
 ## 0. 範圍、依據與 Non-Goals
 
@@ -389,7 +389,7 @@ git diff --check
 
 ### 8.2 修訂稿覆核（Gemini 4 Neon High）
 
-全部採納，沒有不同意見。覆核後的版本尚未複審。
+全部採納，沒有不同意見。修訂稿經 Gemini 4 Neon High 聚焦複核確認原阻塞全部解決。
 
 | 項目 | 處置 | 章節 |
 | --- | --- | --- |
@@ -405,4 +405,7 @@ git diff --check
 
 ## 9. 實作與驗收結果
 
-尚未實作。
+- 提交：A1 `47b50e34`、A5 `6a248652`、A2 `21b27178`（皆在本工作分支）。
+- 主控獨立驗收（2026-12-25）：`npm run typecheck`、`npm run build`、`npm test`（86 檔／2,887 項）、`python3 -B -I tests/manual/alibaba-batch-config.py --self-test`、`alibaba-eligibility.py --self-test`、`post-fix-verify.py --self-test` 全部通過；`git diff --check` 無誤；`yaml` lockfile diff 僅根 devDependencies 與 `node_modules/yaml` 條目。
+- 無模型邊界：所有契約與 self-test 使用合成資料，未啟動容器、未連線、未呼叫模型、無真實 run。`eval-current` 在真實模型上的 token、收束與解題率影響仍為未驗證。
+- 觀察到的既有偶發失敗：A5 期間 `tests/contract/eval-diagnostics.test.ts` 曾於整套負載下因 1 ms 時序差異偶發失敗，單檔重跑與整套重跑通過；與本規格無關，未修改該測試。
