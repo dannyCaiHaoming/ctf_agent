@@ -141,7 +141,7 @@ export interface ToolExecutionHost extends AuditSink, RunView, BindingGuard, Cri
   httpAdapter(binding: Binding, roots: WorkspaceRoots): { adapter: ReturnType<typeof createHttpTools>; target: string };
   httpHopHooks(binding: Binding, target: string): Pick<HttpOperation, 'onHop' | 'admitHop'>;
   jobBinding(binding: Binding, roots: WorkspaceRoots): JobBinding;
-  settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>, jobTerminalConfirmed?: boolean): void;
+  settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>, jobTerminalConfirmed?: boolean, batchHopStarted?: readonly boolean[]): void;
   pauseProcess(binding: Binding, callID?: string): void;
   notePublished(execution: string, ref: string): void;
   setJob(operation: Resource, job: string): void;

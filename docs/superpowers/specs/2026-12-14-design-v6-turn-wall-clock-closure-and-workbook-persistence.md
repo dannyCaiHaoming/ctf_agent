@@ -57,6 +57,7 @@
      2. **次判 `turn_wall_clock`**：若仍為 `'exploration'` 且 `typeof turn.dispatchedAt === 'number'` 且 `Math.max(0, now - turn.dispatchedAt) >= afterTurnMs`，進入 `turn_wall_clock`；
      3. **最後判 `turn_model_calls`**：若仍為 `'exploration'` 且 `afterCalls !== undefined && turn.modelCalls! >= afterCalls`，進入 `turn_model_calls`。
    - **當 `solverClosureAfterTurnMs === undefined`**：`admit()` 100% 維持既有實作（僅判定 `turn_model_calls`，不動既有僅測 `time_reserve` 與 `turn_model_calls` 之時序）。
+   - **版本註記（V27）**：上述「未設定時只判 `turn_model_calls`」的相容分支已移除。只要配置任一觸發鍵，`admit()` 一律依 `time_reserve` → `turn_wall_clock` → `turn_model_calls` → `context_pressure` 判定，首次觸發的呼叫照常准入且不扣寬限；見 [V27 規格](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.3。
 4. **執行生命週期、計數時機與 Critic 連動語義**：
    - **生命週期**：新派於 `task.execution`（`state: 'starting'`）即寫入 `dispatchedAt: Date.now()`，待子會話綁定轉為 `state: 'running'` 後，`solverExecution()`／`turnExecution()` 才可選中並觸發 `turn_wall_clock`；`task_id` 續接新建 `Execution` 直接以 `state: 'running'` 與新 `dispatchedAt` 開始，`solverClosures` 按新 `execution.ref` 延遲建立，自然重置單輪計時；若 `Execution` 缺失 `dispatchedAt`（如手工／舊 fixture），`turn_wall_clock` 永不誤觸發。
    - **即時寫入與計數時機**：`enterSolverClosure()`（L2294–2297）於進入 `turn_wall_clock` 當下立即寫入 `solver.closure` 審計，因此 `closuresSinceReview`（`control-service.ts:439–453` 與 `progress-ledger.ts:440`）**在進入 closure 當下（交回前）即已計入**，交回後持續有效，且即便後續子會話遭超時隔離亦維持計數，直至該題出現較新的適用 Critic note 或 `proposed` 候選才歸零。

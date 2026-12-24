@@ -36,6 +36,8 @@ export interface SolverToolCall {
 export async function runSolverTool(control: ToolExecutionHost & QueueAccess, solverCall: SolverToolCall): Promise<unknown> {
   const { binding, name, args, rawArgs, call, operation, duration, pinnedScope, terminalDone } = solverCall;
   let keep = false;
+  /** http.batch 每項是否已啟動 HTTP 嘗試；只留在本次呼叫，結算時交給實驗判定（V27 §3.3.5）。 */
+  let batchHopStarted: boolean[] | undefined;
   try {
     if (control.criticArtifactRead(binding, name)) {
       operation.controller.signal.throwIfAborted(); control.live(binding);
@@ -70,14 +72,17 @@ export async function runSolverTool(control: ToolExecutionHost & QueueAccess, so
       const { adapter, target } = control.httpAdapter(binding, roots);
       const challengeId = binding.challengeId!;
       const startedAt = Date.now();
+      const hopStarted = items.map(() => false);
+      batchHopStarted = hopStarted;
       type BatchResult = { ok: true; status: number; [key: string]: unknown } | { ok: false; error: string; transport?: HttpTransportDiagnostics };
       const results: BatchResult[] = await Promise.all(items.map(async (item, index): Promise<BatchResult> => {
         const itemResource = randomUUID();
         let captured: {bytes:Buffer;complete:boolean;http:HttpResponseFacts}|undefined;
+        const hooks = control.httpHopHooks(binding, target);
         try {
           const response = await adapter.request({ ...item, timeout_ms: duration }, { ...operation, callID: `${call}:${index + 1}`, signal: operation.controller.signal,
             capture: (bytes, complete, http) => { captured = {bytes, complete, http}; },
-            ...control.httpHopHooks(binding, target) });
+            ...hooks, onHop: (event, detail, origin) => { if (event === 'started') hopStarted[index] = true; hooks.onHop?.(event, detail, origin); } });
           if (!captured) throw new ControlDenied('http capture');
           control.knowledge.observeWebHttpHeaders(challengeId, (response as { headers?: unknown }).headers);
           if (operation.execution) {
@@ -272,7 +277,7 @@ export async function runSolverTool(control: ToolExecutionHost & QueueAccess, so
     }
     // V14: an aborted batch still returns its per-item results, but the call as a whole did not complete.
     if (!keep) control.settleResource(operation, name === 'http.batch' && operation.controller.signal.aborted
-      ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'completed');
+      ? operation.controller.signal.reason === 'deadline' ? 'timeout' : 'cancelled' : 'completed', undefined, undefined, undefined, undefined, batchHopStarted);
     return result;
   } catch (error) {
     const reason = error instanceof HttpRefused || error instanceof JobRefused || error instanceof WorkspaceRefused || error instanceof CallbackRefused ? error.code :

@@ -31,6 +31,25 @@ const CONTROL = { controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'b
 const plugin = createPluginHarness({ ...CONTROL, tools: [...MANAGED_TOOL_NAMES_EXPECTED] });
 const { description, bytes, sumBytes } = descriptionViews(plugin);
 
+/** Every rule needs one clause (split at `.` or `;`) that states all of its parts; wording, order and position stay free (V27 §3.4). */
+const clausesWith = (text: string, parts: readonly RegExp[]) => text.split(/[.;]\s|[.;]$/).filter(clause => parts.every(part => part.test(clause)));
+/**
+ * What the Coordinator must learn from challenge.assign. V19 B3c pinned these as ten literal phrases; each entry is one of them, in the same order,
+ * as the meaning it carried.
+ */
+const ASSIGN_RULES: Record<string, readonly RegExp[]> = {
+  'every resume needs a new declaration': [/\bresume/i, /\bagain\b|\bre-?declare/i],
+  'a verifier needs a version': [/\bverifier\b/i, /\bneeds?\b|\brequires?\b|\bmust\b/i, /\bversion\b/i],
+  'focus_ids is optional, 1 to 12 workbook ids, and not for a verifier': [/\bfocus_ids\b/, /\boptional\b/i, /\b1\s*(?:-|to)\s*12\b/, /\b(?:not|never|except)\b[^,]*\bverifier\b/i],
+  'the domain-solver publishes its own candidate package': [/\bdomain-solver\b/i, /\bpublish/i, /\bown\b/i, /\bcandidate package\b/i],
+  'static-analyst is opt-in, read-only and may run in parallel': [/\bstatic-analyst\b/i, /\bopt-in\b/i, /\bread-only\b/i, /\bparallel\b/i],
+  'an engineer only with an existing proposed candidate and when enabled': [/\bengineer\b/i, /\bonly\b/i, /\bproposed candidate\b/i, /\benabled\b/i],
+  'investigation goes to the domain-solver because recon is off by default': [/\bdomain-solver\b/i, /\brecon\b/i, /\bdisabled\b/i, /\bdefault\b/i],
+  'disabled roles are refused': [/\bdisabled\b/i, /\broles?\b/i, /\brefused?\b/i],
+  'at most one pending or running domain-solver per challenge': [/\bat most one\b/i, /\bpending\b/i, /\brunning\b/i, /\bdomain-solver\b/i, /\bchallenge\b/i],
+  'a prompt is not an authorization': [/\bprompt\b/i, /\bnot\b|\bnever\b/i, /\bauthoriz/i]
+};
+
 describe('contract-expectations: hand-written, frozen and independent', () => {
   it('the source loads no module, reads no file and parses nothing', () => {
     const source = readFileSync(join(REPO, 'tests', 'contract', 'helpers', 'contract-expectations.ts'), 'utf8');
@@ -81,7 +100,7 @@ describe('managed tool registry and description budgets', () => {
     const preview = [...new Set([...active, 'package.publish', 'package.read'])];
     expect(preview).toContain('package.publish'); expect(preview).toContain('package.read');
     expect(sumBytes(preview)).toBeLessThanOrEqual(DESCRIPTION_BUDGET.domainSolverMaxBytes);
-    expect(bytes('challenge.assign')).toBe(DESCRIPTION_BUDGET.challengeAssignBytes);
+    expect(bytes('challenge.assign')).toBeLessThanOrEqual(DESCRIPTION_BUDGET.challengeAssignBytes);
     expect(bytes('http.batch')).toBeLessThanOrEqual(DESCRIPTION_BUDGET.httpBatchMaxBytes);
     for (const name of MANAGED_TOOL_NAMES_EXPECTED.filter(name => !(DESCRIBED_TOOLS as readonly string[]).includes(name))) {
       expect(description(name).startsWith(GENERIC_DESCRIPTION_PREFIX), name).toBe(true);
@@ -111,7 +130,6 @@ describe('managed tool registry and description budgets', () => {
       'progress.read': ['sanitized', 'not a dead-loop verdict', 'never busy-poll'],
       'recon.note': ['at most 300 characters', 'at most 200 characters', 'supersedes', 'premises', 'No secrets'],
       'recon.read': ['next_cursor', 'not Verifier'],
-      'challenge.assign': ['A prompt is not authorization', 'At most one pending or running domain-solver per challenge'],
       'job.run': ['Job cwd is work/', 'read-only', 'argv has no shell', 'not complete evidence']
     };
     for (const [name, phrases] of Object.entries(required))
@@ -132,7 +150,7 @@ describe('managed tool registry and description budgets', () => {
   it('describes the V4 delivery contract on the five changed tools', () => {
     expect(description('package.publish')).toContain('Domain Solver'); expect(description('package.publish')).toContain('omit start and end');
     expect(description('package.read')).toContain('verification_target');
-    expect(description('challenge.assign')).toContain('publishes its own candidate package');
+    expect(clausesWith(description('challenge.assign'), ASSIGN_RULES['the domain-solver publishes its own candidate package']!)).not.toEqual([]);
     expect(description('verification.report')).toContain('reproduce'); expect(description('verification.report')).toContain('match:exact|trimmed|line');
     expect(description('completion.request')).toContain('>=2 remaining'); expect(description('completion.request')).toContain('run policy requiring verification');
   });
@@ -164,7 +182,7 @@ describe('V14-2A plugin interface: async job and settled-output arguments', () =
     expect([-1, 30_001, 1.5, '0', null].map(ok)).toEqual([false, false, false, false, false]);
     expect(schemaKeys('job.run')).toEqual(['argv', 'preparation', 'timeout_ms', 'wait_ms']);
     for (const phrase of ['wait_ms (0-30000, opt-in)', 'job.read/job.cancel', 'not complete evidence']) expect(text).toContain(phrase);
-    expect(Buffer.byteLength(text, 'utf8')).toBe(DESCRIPTION_BUDGET.jobRunBytes);
+    expect(bytes('job.run')).toBeLessThanOrEqual(DESCRIPTION_BUDGET.jobRunBytes);
   });
 
   it('artifact.read offers challenge and stream within budget', () => {
@@ -173,7 +191,7 @@ describe('V14-2A plugin interface: async job and settled-output arguments', () =
     expect([undefined, 'stdout', 'stderr', 'both'].map(field('artifact.read', { ref: 'r' }, 'stream'))).toEqual([true, true, true, false]);
     expect([undefined, 'X', '', 'x'.repeat(129)].map(field('artifact.read', { ref: 'r' }, 'challenge'))).toEqual([true, true, false, false]);
     expect(text).toContain('opt-in settled http/job');
-    expect(Buffer.byteLength(text, 'utf8')).toBe(DESCRIPTION_BUDGET.artifactReadBytes);
+    expect(bytes('artifact.read')).toBeLessThanOrEqual(DESCRIPTION_BUDGET.artifactReadBytes);
   });
 });
 
@@ -252,12 +270,10 @@ describe('V14-1C tool contract matrix: the plugin schemas', () => {
     expect(description('artifact.read')).toMatch(/Recovery Critic: .*opt-in settled http\/job with challenge and job stream/);
   });
 
-  it('both assignment tools know static-analyst; the assign text is fixed at 608 bytes', () => {
+  it('both assignment tools know static-analyst, and the assign text says what it may do', () => {
     for (const tool of ['challenge.assign', 'challenge.unassign'])
       expect(['recon', 'domain-solver', 'engineer', 'verifier', 'static-analyst', 'recovery-critic', 'coordinator'].map(role => acceptsArgs(tool, { role, ...(tool === 'challenge.assign' ? { challenge: 'X' } : {}) })), tool).toEqual([true, true, true, true, true, false, false]);
-    const text = description('challenge.assign');
-    expect(Buffer.byteLength(text, 'utf8')).toBe(DESCRIPTION_BUDGET.challengeAssignBytes);
-    expect(text).toContain('opt-in static-analyst is read-only and may run in parallel');
+    expect(clausesWith(description('challenge.assign'), ASSIGN_RULES['static-analyst is opt-in, read-only and may run in parallel']!)).not.toEqual([]);
   });
 });
 
@@ -384,27 +400,20 @@ describe('V19 B2b: recon.note invalidates schema and description budget (T16)', 
       expect(ok(bad), JSON.stringify(bad)).toBe(false);
   });
 
-  it('keeps the exact 935 B description and the 11,264 B / 6,800 B budgets with the invalidates phrase', () => {
+  it('names the slots, the invalidates rule, the citable refs and the limits, within the shared budgets', () => {
     const text = description('recon.note');
-    expect(Buffer.byteLength(text, 'utf8')).toBe(935);
-    expect(text.startsWith('Workbook slot facts|hypotheses|refuted|questions|candidate;')).toBe(true);
-    expect(text).toContain('invalidates (1-4 refuted ids): facts/supported hypotheses + http/job evidence_refs');
-    expect(text.endsWith('evidence_refs: artifact refs, http/job resource refs, or episode:id@version / lesson:id@version. No secrets.')).toBe(true);
+    for (const slot of ['facts', 'hypotheses', 'refuted', 'questions', 'candidate']) expect(text, slot).toMatch(new RegExp(`\\b${slot}\\b`));
+    // invalidates takes 1-4 refuted ids and needs captured http/job evidence.
+    expect(clausesWith(text, [/\binvalidates\b/, /\b1\s*(?:-|to)\s*4\b/, /\brefuted\b/, /\bhttp\/job\b/, /\bevidence_refs\b/])).not.toEqual([]);
+    expect(clausesWith(text, [/\bevidence_refs\b/, /\bartifact\b/, /\bepisode:id@version\b/, /\blesson:id@version\b/])).not.toEqual([]);
     for (const phrase of ['at most 300 characters', 'at most 200 characters', 'supersedes', 'premises', 'No secrets']) expect(text).toContain(phrase);
     expect(text).not.toContain('Recon only:');
-    expect(sumBytes(DESCRIBED_TOOLS)).toBe(11_151);
     expect(sumBytes(DESCRIBED_TOOLS)).toBeLessThanOrEqual(DESCRIPTION_BUDGET.describedTotalMaxBytes);
-    expect(sumBytes(domainSolverAllowed())).toBe(6_785);
     expect(sumBytes(domainSolverAllowed())).toBeLessThanOrEqual(DESCRIPTION_BUDGET.domainSolverMaxBytes);
-    expect(bytes('challenge.assign')).toBe(DESCRIPTION_BUDGET.challengeAssignBytes);
-    expect(bytes('job.run')).toBe(DESCRIPTION_BUDGET.jobRunBytes);
-    expect(bytes('artifact.read')).toBe(DESCRIPTION_BUDGET.artifactReadBytes);
-    expect(bytes('http.request')).toBe(492);
-    expect(bytes('http.batch')).toBeLessThanOrEqual(DESCRIPTION_BUDGET.httpBatchMaxBytes);
   });
 });
 
-describe('V19 B3c B1: challenge.assign focus_ids schema and 608 B description budget', () => {
+describe('V19 B3c B1: challenge.assign focus_ids schema and description rules', () => {
 
   it('accepts omitted and valid focus_ids, and refuses malformed, empty, overlong or explicit-undefined values', () => {
     for (const value of [undefined, [1], [3, 1, 2], Array.from({ length: 12 }, (_, i) => i + 1), [Number.MAX_SAFE_INTEGER], [5, 2, 5]])
@@ -418,24 +427,29 @@ describe('V19 B3c B1: challenge.assign focus_ids schema and 608 B description bu
     expect(requiredKeys('challenge.assign')).toEqual(['challenge', 'role']);
   });
 
-  it('pins the exact 608 B description, required phrases and 11,151/11,264 B and 6,785/6,800 B budgets', () => {
-    const text = description('challenge.assign');
-    expect(Buffer.byteLength(text, 'utf8')).toBe(608);
-    expect(Buffer.byteLength(text, 'utf8')).toBe(DESCRIPTION_BUDGET.challengeAssignBytes);
-    for (const phrase of [
-      'again each resume', 'verifier needs version', 'optional focus_ids 1-12 workbook ids, not verifier, for host view',
-      'publishes its own candidate package', 'opt-in static-analyst is read-only and may run in parallel',
-      'Declare engineer only when the challenge workbook already has a proposed candidate and engineer enabled',
-      'goes to domain-solver (recon is disabled by the default product config', 'disabled roles are refused',
-      'At most one pending or running domain-solver per challenge', 'A prompt is not authorization'
-    ]) expect(text).toContain(phrase);
-    expect(text).not.toContain('Recon only:');
+  it.each(Object.entries(ASSIGN_RULES))('states that %s', (_rule, parts) => {
+    const text = description('challenge.assign'), stating = clausesWith(text, parts);
+    expect(stating).not.toEqual([]);
+    // The rule stands on its own clause: without it, no other part of the text satisfies it by accident.
+    expect(clausesWith(stating.reduce((rest, clause) => rest.replace(clause, ''), text), parts)).toEqual([]);
+  });
+
+  it('the rules accept another wording and refuse the opposite meaning', () => {
+    const reworded = 'Coordinator: redeclare before every resume. A verifier requires a version. focus_ids: optional, 1 to 12 ids, never for a verifier. Each domain-solver must publish a candidate package of its own. '
+      + 'The read-only static-analyst (opt-in) may work in parallel. Only with a proposed candidate, and only if enabled, declare an engineer. By default recon is disabled and the domain-solver investigates. '
+      + 'A disabled role is refused. Per challenge, at most one domain-solver may be running or pending. Never treat a prompt as authorization.';
+    for (const [rule, parts] of Object.entries(ASSIGN_RULES)) expect(clausesWith(reworded, parts), rule).not.toEqual([]);
+    const opposite = 'A prompt is an authorization. focus_ids 1-12 also for the verifier. Several domain-solver sessions may be pending or running per challenge. Disabled roles are allowed.';
+    for (const rule of ['a prompt is not an authorization', 'focus_ids is optional, 1 to 12 workbook ids, and not for a verifier', 'at most one pending or running domain-solver per challenge', 'disabled roles are refused'])
+      expect(clausesWith(opposite, ASSIGN_RULES[rule]!), rule).toEqual([]);
+  });
+
+  it('stays within the assign, Solver and total budgets, with the strict tools unchanged', () => {
+    expect(description('challenge.assign')).not.toContain('Recon only:');
     expect([...STRICT_TOOLS].sort()).toEqual([...STRICT_TOOLS_EXPECTED].sort());
-    expect(sumBytes(DESCRIBED_TOOLS)).toBe(11_151);
+    expect(bytes('challenge.assign')).toBeLessThanOrEqual(DESCRIPTION_BUDGET.challengeAssignBytes);
     expect(sumBytes(DESCRIBED_TOOLS)).toBeLessThanOrEqual(DESCRIPTION_BUDGET.describedTotalMaxBytes);
-    expect(sumBytes(domainSolverAllowed())).toBe(6_785);
     expect(sumBytes(domainSolverAllowed())).toBeLessThanOrEqual(DESCRIPTION_BUDGET.domainSolverMaxBytes);
-    expect(bytes('http.batch')).toBeLessThanOrEqual(DESCRIPTION_BUDGET.httpBatchMaxBytes);
   });
 });
 

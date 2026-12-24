@@ -327,7 +327,7 @@ export class ControlService {
   }
 
   executionSnapshot() { return this.dispatch.executionSnapshot(); }
-  hasOutstandingWork(status: Record<string, { type: string }>, now = Date.now()): boolean {
+  hasOutstandingWork(now = Date.now()): boolean {
     return this.dispatch.hasOutstandingWork(now) || this.ledger.hasUnsettled();
   }
 
@@ -574,9 +574,11 @@ export class ControlService {
     }
     if(binding.role==='verifier')this.verifierExecution(binding);
     const turn = this.dispatch.turnExecution(binding);
-    if (turn && binding.role === 'domain-solver') this.admitClosureCall(binding, turn);
-    if (binding.role === 'static-analyst') this.admitStaticAnalystCall(binding, turn);
-    if (turn) this.dispatch.countModelCall(turn);
+    // V27 §3.3.2：壓縮是引擎自己的維護呼叫，不佔回合／角色次數與收束寬限次數；全域預算、唯一 execution 與時間限制照常。`unknown` 仍算一般呼叫。
+    const isCompaction = resolveRequestKind(body.requestKind) === 'compaction';
+    if (turn && binding.role === 'domain-solver') this.admitClosureCall(binding, turn, isCompaction);
+    if (binding.role === 'static-analyst') this.admitStaticAnalystCall(binding, turn, isCompaction);
+    if (turn && !isCompaction) this.dispatch.countModelCall(turn);
     if (turn && binding.role === 'domain-solver') this.solver.evaluateAdmissionTriggers(binding, turn, body);
     this.admitted++;
     const requestMessageIDs = new Set(Array.isArray(body.requestMessageIDs) ? body.requestMessageIDs.filter((id): id is string => typeof id === 'string') : []);
@@ -585,7 +587,7 @@ export class ControlService {
     // V18 WP-P5: a configured role cap only tightens this admission cap, never raises it.
     // V20: a compaction summary that hits a role cap fails the compaction and the whole execution, so only the remaining budget bounds it.
     const tokenRoom = Math.floor(maxObservableTokens - this.observed);
-    const roleCap = resolveRequestKind(body.requestKind) === 'compaction' ? undefined : this.options.budget.roleMaxOutputTokens?.[binding.role];
+    const roleCap = isCompaction ? undefined : this.options.budget.roleMaxOutputTokens?.[binding.role];
     const maxOutputTokens = roleCap !== undefined ? Math.min(tokenRoom, roleCap) : tokenRoom;
     this.usage.setAdmissionCap(this.admitted, maxOutputTokens);
     return { maxOutputTokens, admitNo: this.admitted, role: binding.role };
@@ -597,8 +599,8 @@ export class ControlService {
    * locally (published results and workbook stay), its parent is released and a background parent is woken once. Separate from the model
    * reliability accounting. Runs inside the state queue; only SDK and resource waits happen outside it.
    */
-  private admitClosureCall(binding: Binding, turn: Execution): void {
-    const exceeded = this.solver.countClosureCall(turn.ref);
+  private admitClosureCall(binding: Binding, turn: Execution, isCompaction: boolean): void {
+    const exceeded = this.solver.countClosureCall(turn.ref, isCompaction);
     if (!exceeded) return;
     const { now, closureElapsedMs, graceCalls, graceMs } = exceeded;
     const localReason = SOLVER_CLOSURE_GRACE_EXHAUSTED, stop = this.childFlows.localStop(turn, binding, localReason);
@@ -614,10 +616,12 @@ export class ControlService {
   }
   /**
    * V14: the per-execution model-call limit of a static-analyst, judged before anything is counted. Without exactly one running execution the
-   * limit cannot be attributed, so the call is refused. Beyond the limit the child is stopped like a post-closure cap.
+   * limit cannot be attributed, so the call is refused, a compaction included. Beyond the limit the child is stopped like a post-closure cap;
+   * a compaction neither uses nor hits the limit (V27 §3.3.2).
    */
-  private admitStaticAnalystCall(binding: Binding, turn: Execution | undefined): void {
+  private admitStaticAnalystCall(binding: Binding, turn: Execution | undefined, isCompaction: boolean): void {
     if (!turn) throw new ControlDenied('static-analyst execution');
+    if (isCompaction) return;
     const maxModelCalls = this.options.budget.staticAnalystMaxModelCalls ?? STATIC_ANALYST_DEFAULT_MAX_CALLS, modelCalls = turn.modelCalls ?? 0;
     if (modelCalls < maxModelCalls) return;
     const stop = this.childFlows.localStop(turn, binding, STATIC_ANALYST_CAP_EXHAUSTED);

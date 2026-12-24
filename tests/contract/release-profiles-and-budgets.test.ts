@@ -529,7 +529,7 @@ describe('V14 minDispatchRemainingMs stays strictly inside the time limit', () =
   });
 });
 
-describe('V14 launch() and the shipped profiles', () => {
+describe('V14 launch() forwarding', () => {
   /** Launches against an engine whose root answers at once; returns the budget that launch() hands to the ControlService. */
   async function launched(budget: Record<string, unknown>) {
     const seen = answeringEngine();
@@ -545,13 +545,6 @@ describe('V14 launch() and the shipped profiles', () => {
     expect(await launched(six)).toMatchObject(six);
     const plain = await launched({});
     for (const key of V14_FIELDS) expect(plain[key], key).toBeUndefined();
-  });
-
-  it('no shipped profile and no frozen expectation carries a V14 field', () => {
-    const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
-    expect(shipped.length).toBeGreaterThan(0);
-    for (const name of shipped) for (const key of V14_FIELDS) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, `${name} ${key}`).not.toHaveProperty(key);
-    for (const key of V14_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
   });
 });
 
@@ -623,12 +616,6 @@ describe('V18 launch() forwarding and stop readiness', () => {
   it.each(['enforceStopGate', 'stopGateMinCriticMs', 'stopGateMaxContinuations'])('refuses the removed stop gate key %s by name', async key => {
     await expect(loadReleaseProfile(v18Profile({ [key]: key === 'enforceStopGate' ? true : 30_000 }).file)).rejects.toThrow(`unknown budget field ${key}`);
     expect(readJson('config/release-profile.schema.json').properties.budget.properties).not.toHaveProperty(key);
-  });
-
-  it('no shipped profile and no frozen expectation carries a V18 field', () => {
-    const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
-    for (const name of shipped) for (const key of V18_FIELDS) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, `${name} ${key}`).not.toHaveProperty(key);
-    for (const key of V18_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
   });
 });
 
@@ -708,7 +695,7 @@ describe('V19 Batch 4a context pressure budget: schema, loader and ControlServic
   });
 });
 
-describe('V19 Batch 4a launch forwarding and shipped profiles', () => {
+describe('V19 Batch 4a launch forwarding', () => {
   async function launchedService(budget: Record<string, unknown>) {
     const seen = answeringEngine();
     const p = v4aProfile(budget);
@@ -728,13 +715,6 @@ describe('V19 Batch 4a launch forwarding and shipped profiles', () => {
     expect(internalsOf(tokens).options.budget.contextPressureWarnRatio).toBeUndefined();
     const none = await launchedService({});
     for (const key of V4A_FIELDS) expect(internalsOf(none).options.budget[key], key).toBeUndefined();
-  });
-
-  it('no shipped profile and no frozen expectation carries a 4a field', () => {
-    const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
-    expect(shipped).toHaveLength(11);
-    for (const name of shipped) for (const key of V4A_FIELDS) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, `${name} ${key}`).not.toHaveProperty(key);
-    for (const key of V4A_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
   });
 });
 
@@ -865,15 +845,6 @@ describe('V20 contextClosureMinOutputTokens: schema, loader and ControlService a
     await launch({ profile: noFloor.file, runsRoot: join(noFloor.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
     expect(fakeBridge.start).toHaveBeenCalledTimes(2);
   });
-
-  it('only eval-long-checkpoint sets the field; the ten earlier profiles and the frozen expectation do not', () => {
-    const shipped = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name));
-    const earlier = shipped.filter(name => name !== CHECKPOINT_PROFILE);
-    expect(earlier).toHaveLength(10);
-    for (const name of earlier) expect(JSON.parse(readFileSync(join(REPO, 'config', name), 'utf8')).budget, name).not.toHaveProperty('contextClosureMinOutputTokens');
-    expect(readJson(`config/${CHECKPOINT_PROFILE}`).budget.contextClosureMinOutputTokens).toBe(4096);
-    expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty('contextClosureMinOutputTokens');
-  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -975,13 +946,96 @@ describe('V22 checkpoint and reasoning budget: schema, loader and ControlService
     for (const key of ['wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens']) expect(profile.budget[key], key).toBe(long.budget[key]);
     expect(profile.budget).not.toHaveProperty('solverClosureAfterModelCalls');
   });
+});
 
-  it('the ten earlier profiles and the frozen eval-primary expectation carry no V22 field', () => {
-    const earlier = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\..*\.example\.json$/.test(name) && name !== CHECKPOINT_PROFILE);
-    expect(earlier).toHaveLength(10);
-    for (const key of V22_FIELDS) {
-      for (const name of earlier) expect(readJson(`config/${name}`).budget, `${name} ${key}`).not.toHaveProperty(key);
-      expect(EVAL_PRIMARY_EXPECTED_BUDGET).not.toHaveProperty(key);
-    }
+// ---------------------------------------------------------------------------------------------------------------------------------
+// V27 §3.2: the historical profiles stay frozen; implemented capabilities may ship in any other example, and eval-current is the suggested one.
+
+const HISTORICAL_PROFILES = ['eval-baseline', 'eval-smoke', 'eval-standard', 'eval-long', 'eval-primary'] as const;
+/** Pre-OpenCode samples kept only as refusal cases (tests/bootstrap/test-harness.test.ts). */
+const RETIRED_PROFILES = ['release-profile.example.json', 'release-profile.m1-bailian-deepseek-v4-flash.example.json'];
+const examplePath = (name: string) => `config/release-profile.${name}.example.json`;
+
+describe('V27: frozen historical profiles and usable shipped examples', () => {
+  const LATER_FIELDS = [...V14_FIELDS, ...V18_FIELDS, ...V4A_FIELDS, ...V22_FIELDS, 'contextClosureMinOutputTokens'];
+  const named = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\.(?:.*\.)?example\.json$/.test(name) && !RETIRED_PROFILES.includes(name));
+
+  it.each(HISTORICAL_PROFILES)('%s carries no field that was added after its freeze', name => {
+    const { budget } = readJson(examplePath(name));
+    for (const key of LATER_FIELDS) expect(budget, key).not.toHaveProperty(key);
+  });
+
+  it('the frozen eval-primary expectation carries none of them either', () => {
+    for (const key of LATER_FIELDS) expect(EVAL_PRIMARY_EXPECTED_BUDGET, key).not.toHaveProperty(key);
+  });
+
+  it('the usable examples include the two frozen comparisons and eval-current', () => {
+    expect(named.map(name => `config/${name}`)).toEqual(expect.arrayContaining(['eval-primary', 'eval-long-checkpoint', 'eval-current'].map(examplePath)));
+    for (const name of RETIRED_PROFILES) expect(existsSync(join(REPO, 'config', name)), name).toBe(true);
+  });
+
+  it.each(named)('%s passes the JSON schema and loadReleaseProfile', async name => {
+    const raw = readJson(`config/${name}`);
+    expect(validate(schema, raw)).toEqual([]);
+    await expect(loadReleaseProfile(join(REPO, 'config', name))).resolves.toMatchObject({ profileId: raw.profileId, budget: raw.budget });
+  });
+});
+
+describe('V27: eval-current enables the implemented capabilities', () => {
+  const read = () => readJson(examplePath('eval-current'));
+  /** The budget of eval-current in a synthetic profile; the model declares the output limit of config/opencode.volcano-plan.example.json. */
+  function currentProfile(output: number) {
+    const p = syntheticProfile({ profileId: 'synthetic-eval-current', base: read().budget, deployment: read().deployment });
+    writeFileSync(join(p.dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' },
+      models: { model: { limit: { context: 128_000, output } } } } } }));
+    mkdirSync(join(p.dir, 'runs'));
+    // No deadlineMs override: it would have to stay above minDispatchRemainingMs, and the scripted root ends the run by itself.
+    return { ...p, start: () => launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined }) };
+  }
+
+  it('shares the four main limits and every non-budget field with eval-primary, and turns each capability group on', async () => {
+    const current = read(), primary = readJson(examplePath('eval-primary'));
+    for (const key of BUDGET_KEYS) expect(current.budget[key], key).toBe(primary.budget[key]);
+    expect({ ...current, profileId: primary.profileId, budget: primary.budget }).toEqual(primary);
+    expect(current.profileId).toBe('eval-current-local-docker');
+    const { budget } = await loadReleaseProfile(join(REPO, examplePath('eval-current')));
+    for (const key of [...V14_FIELDS, ...V4A_FIELDS, ...V22_FIELDS, ...V18_FIELDS.filter(k => k !== 'roleMaxOutputTokens'), 'contextClosureMinOutputTokens']) expect(budget, key).toHaveProperty(key);
+    // Left out on purpose: the soft checkpoint replaces the hard turn closures, and no role output cap was measured yet.
+    for (const key of ['roleMaxOutputTokens', 'solverClosureAfterModelCalls', 'solverClosureAfterTurnMs']) expect(budget, key).not.toHaveProperty(key);
+  });
+
+  it('its related values fit together', () => {
+    const { budget } = read();
+    expect([hardeningBudgetError(budget), checkpointAndReasoningBudgetError(budget), concurrencyBudgetError(budget)]).toEqual([undefined, undefined, undefined]);
+    expect(dispatchReserveFits(budget.minDispatchRemainingMs, budget.wallClockMs)).toBe(true);
+    expect(budget.solverClosureNoCandidateReserveMs).toBeLessThanOrEqual(budget.solverClosureReserveMs);
+    for (const key of ['modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'modelReasoningTimeoutMs']) expect(budget[key], key).toBeLessThan(budget.modelRequestTimeoutMs);
+    expect(budget.verificationJobReserve + budget.solverTurnMaxJobs).toBeLessThan(budget.maxToolJobs);
+    // The checkpoint of a turn comes before the time reserve of the run.
+    expect(budget.solverCheckpointAfterTurnMs + budget.solverClosureReserveMs).toBeLessThan(budget.wallClockMs);
+    const { output } = readJson('config/opencode.volcano-plan.example.json').providers['volcano-plan'].models['deepseek-v4.1-flash'].limit;
+    expect(budget.contextClosureMinOutputTokens).toBeLessThan(output);
+    expect(budget.heavyReasoningStepTokens).toBeLessThan(output);
+  });
+
+  it('launch() hands every budget field to the ControlService and keeps the low output limit warning', async () => {
+    const seen = answeringEngine(), p = currentProfile(8_000);
+    expect(await p.start()).toMatchObject({ code: 0, status: 'completed' });
+    const { wallClockMs, maxSteps, ...forwarded } = read().budget;
+    expect(internalsOf(seen()).options.budget).toMatchObject({ ...forwarded, maxModelCalls: maxSteps });
+    expect(wallClockMs).toBe(1_800_000);
+    const run = JSON.parse(readFileSync(join(p.dir, 'runs/r1/state/run.json'), 'utf8'));
+    expect(run.warnings).toContain('model_output_limit_low');
+  }, 30_000);
+
+  it('launch() refuses it before any engine start when the declared output limit is at the closure floor', async () => {
+    answeringEngine();
+    await expect(currentProfile(4_096).start()).rejects.toThrow(/contextClosureMinOutputTokens \(4096\) must be below the declared output limit/);
+    expect(fakeBridge.start).not.toHaveBeenCalled();
+  });
+
+  it('config/README.md calls it a suggested template, not an authorization, and keeps the historical profiles frozen', () => {
+    const section = readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n').find(line => line.startsWith('`eval-current`'))!;
+    for (const text of ['release-profile.eval-current.example.json', '當前建議範本', '不是執行授權', '歷史凍結基線']) expect(section, text).toContain(text);
   });
 });

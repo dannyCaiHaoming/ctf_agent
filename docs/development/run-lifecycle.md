@@ -173,7 +173,7 @@ Run 目錄大致長這樣：
 3. 讀 `client.session.status()`，再看 `control.checkModelReliabilityDetailed()`；子會話可靠性失敗可被隔離並喚醒父會話，根會話或超額失敗則停止 run。
 4. 根會話 idle 時拉 messages，交給 `classifyRootResult()` 判斷完成度；處理 `finish=length` 或空正文的 continuation（受 profile 開關與次數限制）。
 5. `idleSeen >= 2`（連續兩次相同 idle 且無 outstanding work）只代表**本回合結束**。重查預算與停止原因後，由 `control.hostRoundEnd()` 依宿主事實決定開下一回合（送出 `[CTF host round N]`）或結束 run；決策表在 [run-lifecycle.ts](../../apps/launcher/src/run-lifecycle.ts)，設計見 [V21](../superpowers/specs/2026-12-22-design-v21-host-owned-run-lifecycle.md)。
-6. 外部取消或 deadline 會 abort 主迴圈中被阻塞的 SDK 呼叫，走 `stopFor()` 的 graceful stop；其他錯誤走 `stopAll('error')` 並記錄 `error` timeline。
+6. 外部取消或 deadline 會 abort 主迴圈中被阻塞的 SDK 呼叫，走 `stopFor()` 的 graceful stop（到期由計時器自己記下，不只靠牆鐘比對）；其他錯誤走 `stopAll('error')` 並記錄 `error` timeline。
 
 ### 階段 6：收尾與證據
 
@@ -265,7 +265,8 @@ Run 目錄大致長這樣：
 - 先確認 run 未停止、binding 仍 active 且未過期；
 - 檢查 provider/model 是否在本次 run 的有效白名單；
 - 檢查全域 `maxModelCalls` 與已觀察 `maxObservableTokens`（至少留 1 個輸出 token 的空間）；
-- 依角色套用額外限制：verifier 必須有對應 execution、recon 的模型呼叫配額／closure、domain-solver 的 closure 與 timed triggers、static-analyst 的呼叫上限等；
+- 依角色套用額外限制：verifier 必須有對應 execution、recon 的模型呼叫配額／closure、domain-solver 的 closure 與 timed triggers、static-analyst 的呼叫上限等。壓縮請求（`requestKind: compaction`）仍受全域預算、唯一 execution 與時間限制約束，但不計入回合呼叫數、static-analyst 次數與收束寬限次數；
+- domain-solver 只要配置任一收束觸發鍵，准入時就依 `time_reserve` → `turn_wall_clock` → `turn_model_calls` → `context_pressure` 判定，首次觸發的呼叫照常准入（[V27](../superpowers/specs/2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.3）；
 - 通過後遞增 `admitted`，回傳 `{admitNo, maxOutputTokens, role}`；`roleMaxOutputTokens` 只會收緊、不會放寬上限，且不套用於壓縮呼叫；
 - 設了 `contextClosureMinOutputTokens` 時，domain-solver 的 primary 請求若引擎輸出額度不大於此值，會進入 `context_pressure` 收束；這類會話在成功壓縮前不能以原 `task_id` 續接。
 - 插件把回傳的 `maxOutputTokens` 寫入 `ev.options.maxTokens`，宿主同時在 `model.calls` 記錄 admission facts；模型實際消耗以 SDK 回報的 messages 為準，不可得時記 unavailable，不以 0 或估算代替。

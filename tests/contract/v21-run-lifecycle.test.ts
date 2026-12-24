@@ -194,13 +194,13 @@ function fixture(opts: { budget?: Partial<RunBudget>; remainingMs?: number; chal
   let n = 0;
   const call = (session: string, tool: string, args: Record<string, unknown>) => service.handle(session, 'tool.execute', { tool, callID: `c${++n}`, messageID: `m${n}`, args }) as Promise<any>;
   const audit = (op: string) => service.audit.filter(a => a.op === op);
-  const settle = (session: string, tool: string, result: string, extra: { exitCode?: number | null; confirmed?: boolean; outcome?: Record<string, unknown>; execution?: string | null } = {}) => {
+  const settle = (session: string, tool: string, result: string, extra: { exitCode?: number | null; confirmed?: boolean; outcome?: Record<string, unknown>; execution?: string | null; started?: boolean[] } = {}) => {
     const challenge = ROLES.find(r => r[0] === session)?.[2];
     const resource = { run: 'A', sessionID: session, ...(challenge ? { challengeId: challenge } : {}), callID: `r${++n}`, tool, state: 'active', controller: new AbortController(), deadline: Date.now() + 60_000,
       ...(extra.execution === null || !challenge ? {} : { execution: extra.execution ?? `ex-${session}` }) };
     // A managed call keeps its outcome facts on the resource itself (http.batch results), as the operation does.
     if (extra.outcome) (resource as any).outcome = extra.outcome;
-    internalsOf(service).settleResource(resource as never, result, extra.exitCode, undefined, undefined, extra.confirmed ?? false);
+    internalsOf(service).settleResource(resource as never, result, extra.exitCode, undefined, undefined, extra.confirmed ?? false, extra.started);
     return resource;
   };
   const experiments = () => internalsOf(service).settledExperiments.length as number;
@@ -216,7 +216,7 @@ describe('V21 settled experiments (§3 已結算實驗)', () => {
   it('counts a completed or timed-out http call and a confirmed non-cancelled job of an experiment role, once, with challenge, seq and fingerprint', () => {
     const f = fixture();
     f.settle('solver-x', 'http.request', 'completed', { outcome: { status: 200 } });
-    f.settle('recon-x', 'http.batch', 'timeout', { outcome: { status: 'batch', results: ['timeout'] } });
+    f.settle('recon-x', 'http.batch', 'timeout', { outcome: { status: 'batch', results: ['timeout'] }, started: [true] });
     f.settle('verifier-x', 'job.run', 'exited', { exitCode: 0, confirmed: true });
     f.settle('solver-x', 'job.run', 'timed_out', { confirmed: true });
     expect(f.experiments()).toBe(4);
@@ -243,18 +243,24 @@ describe('V21 settled experiments (§3 已結算實驗)', () => {
     expect(f.experiments()).toBe(0);
   });
 
-  it('http.batch counts only when an item has an HTTP status or timed out; all-refused and all-failed batches, and an aborted batch that never reached the target, do not', () => {
-    const batch = (results: unknown[], result = 'completed') => { const before = f.experiments(); f.settle('solver-x', 'http.batch', result, { outcome: { status: 'batch', results } }); return f.experiments() - before; };
+  it('http.batch counts only when an item has an HTTP status or timed out after its HTTP attempt started; all-refused and all-failed batches, and an aborted batch that never reached the target, do not', () => {
+    const batch = (results: unknown[], result = 'completed', started?: boolean[]) => { const before = f.experiments(); f.settle('solver-x', 'http.batch', result, { outcome: { status: 'batch', results }, started }); return f.experiments() - before; };
     const f = fixture();
     expect(batch([200, 'connection refused'])).toBe(1);
     expect(batch(['http hop limit', 404])).toBe(1);
-    expect(batch(['connection refused', 'timeout'])).toBe(1);
+    expect(batch(['connection refused', 'timeout'], 'completed', [true, true])).toBe(1);
+    // V27: a timeout without the host's started fact never reached the target; a started item that was refused does not lend it one.
+    expect(batch(['connection refused', 'timeout'], 'timeout', [true, false])).toBe(0);
+    expect(batch(['timeout', 'timeout'], 'timeout', [false, false])).toBe(0);
+    expect(batch(['timeout', 'timeout'], 'timeout')).toBe(0);
+    expect(batch(['timeout', 'timeout'], 'timeout', [false, true])).toBe(1);
+    expect(batch(['timeout', 'timeout'], 'cleanup_unknown', [true, true])).toBe(0);
     expect(batch(['connection refused', 'connection reset', 'error', 'http hop limit'])).toBe(0);
-    expect(batch(['cancelled', 'cancelled'], 'cancelled')).toBe(0);
+    expect(batch(['cancelled', 'cancelled'], 'cancelled', [true, true])).toBe(0);
     expect(batch([])).toBe(0);
-    // Aborted by the deadline: the whole call is `timeout`; only items that carry a status or `timeout` count.
+    // Aborted by the deadline: the whole call is `timeout`; only items that carry a status or a started `timeout` count.
     expect(batch(['connection refused', 'http hop limit'], 'timeout')).toBe(0);
-    expect(batch([200, 'timeout'], 'timeout')).toBe(1);
+    expect(batch([200, 'timeout'], 'timeout', [true, false])).toBe(1);
   });
 
   it('job.run: timed_out counts, failed_to_start and cancelled do not', () => {
@@ -570,7 +576,7 @@ const USER = { info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: []
  * A scripted root: every promptAsync is recorded with its text; `onPrompt(index, text, service)` runs inside it so a test can settle experiments "during" a round.
  * The root reads as idle with the same finished assistant message unless `messages()` is overridden.
  */
-function scriptedEngine(script: { onPrompt?: (index: number, text: string, service: ControlService) => void; messages?: (service: ControlService) => unknown[]; status?: () => Record<string, { type: string }>; statusFails?: boolean } = {}) {
+function scriptedEngine(script: { onPrompt?: (index: number, text: string, service: ControlService) => void; messages?: (service: ControlService) => unknown[]; status?: (signal?: AbortSignal) => Record<string, { type: string }> | Promise<Record<string, { type: string }>>; statusFails?: boolean } = {}) {
   const prompts: string[] = [];
   let service: ControlService | undefined;
   const original = ControlService.prototype.bindRoot;
@@ -579,7 +585,7 @@ function scriptedEngine(script: { onPrompt?: (index: number, text: string, servi
     session: { create: async () => ({ data: { id: 'root' } }), get: async () => ({ data: { id: 'root' } }), children: async () => ({ data: [] }), abort: async () => ({ data: true }),
       promptAsync: async (input: { parts: Array<{ text: string }> }) => { const text = input.parts[0]!.text; prompts.push(text); script.onPrompt?.(prompts.length - 1, text, service!); return {}; },
       messages: async () => ({ data: script.messages ? script.messages(service!) : [USER, assistant('a1')] }),
-      status: async () => { if (script.statusFails) throw new Error('status unavailable'); return { data: script.status ? script.status() : { root: { type: 'idle' } } }; } } } });
+      status: async (_input: unknown, options?: { signal?: AbortSignal }) => { if (script.statusFails) throw new Error('status unavailable'); return { data: script.status ? await script.status(options?.signal) : { root: { type: 'idle' } } }; } } } });
   return { prompts, service: () => service! };
 }
 /** An http experiment of the solver execution, as a settled managed call would leave it. */
@@ -661,6 +667,54 @@ describe('V21 launcher loop', () => {
     expect(out.ops('run.end')).toHaveLength(1);
     expect(out.state).toMatchObject({ stopReason: 'user_cancelled', endReason: 'user_cancelled' });
   }, 30_000);
+
+  // V27 §3.3.3: the timer runs on the monotonic clock, so it can fire while the wall clock still reads before the deadline.
+  describe('a deadline timer that fires before the wall clock reaches the deadline', () => {
+    const LAG_MS = 5_000;
+    /**
+     * The first SDK status call waits for its own signal; the wall clock steps back before it, so only the timer can know the deadline passed.
+     * Later calls (the bounded cleanup) go to `cleanup`.
+     */
+    const waitingStatus = ({ whenAborted = () => {}, whenWaiting = () => {}, cleanup = () => ({ root: { type: 'idle' } }) }: { whenAborted?: () => void; whenWaiting?: () => void; cleanup?: () => Record<string, { type: string }> } = {}) => (signal?: AbortSignal) => {
+      if (vi.isMockFunction(Date.now)) return cleanup();
+      const real = Date.now;
+      vi.spyOn(Date, 'now').mockImplementation(() => real() - LAG_MS);
+      whenWaiting();
+      return new Promise<never>((_, reject) => signal!.addEventListener('abort', () => { whenAborted(); reject(signal!.reason); }, { once: true }));
+    };
+
+    it('ends the interrupted SDK wait as the deadline, exit code 1, with one run.end', async () => {
+      scriptedEngine({ status: waitingStatus() });
+      const out = await run(syntheticProfile(), { deadlineMs: 700 });
+      expect(out.result).toMatchObject({ code: 1, status: 'deadline_exceeded' });
+      expect(out.ops('run.end').map(a => a.detail.endReason)).toEqual(['deadline']);
+      expect(out.state).toMatchObject({ stopReason: 'deadline', endReason: 'deadline' });
+      expect(out.events('error')).toEqual([]);
+    }, 30_000);
+
+    it('a failing cleanup may still end the run as failed, but the recorded reason stays the deadline', async () => {
+      scriptedEngine({ status: waitingStatus({ cleanup: () => { throw new Error('synthetic cleanup failure'); } }) });
+      const out = await run(syntheticProfile(), { deadlineMs: 700 });
+      expect(out.result).toMatchObject({ code: 1, status: 'failed' });
+      expect(out.ops('run.end').map(a => a.detail.endReason)).toEqual(['deadline']);
+    }, 30_000);
+
+    it('an external cancel seen at the same moment wins', async () => {
+      const controller = new AbortController();
+      scriptedEngine({ status: waitingStatus({ whenAborted: () => controller.abort() }) });
+      const out = await run(syntheticProfile(), { deadlineMs: 700, signal: controller.signal });
+      expect(out.result.status).toBe('cancelled');
+      expect(out.ops('run.end').map(a => a.detail.endReason)).toEqual(['user_cancelled']);
+    }, 30_000);
+
+    it('an already locked budget stop keeps its reason', async () => {
+      const engine = scriptedEngine({ status: waitingStatus({ whenWaiting: () => { void engine.service().stopAll('budget'); } }) });
+      const out = await run(syntheticProfile(), { deadlineMs: 700 });
+      expect(out.result.status).toBe('budget_exceeded');
+      expect(out.ops('run.end').map(a => a.detail.endReason)).toEqual(['budget']);
+      expect(out.state).toMatchObject({ stopReason: 'budget', endReason: 'budget' });
+    }, 30_000);
+  });
 
   it('a local error ends with exactly one run.end equal to error', async () => {
     scriptedEngine({ statusFails: true });

@@ -62,12 +62,12 @@ export const DESCRIPTION_BUDGET = Object.freeze({
   describedTotalMaxBytes: 11_264,
   /** Sum of the own descriptions of the tools the Domain Solver may call. */
   domainSolverMaxBytes: 6_800,
-  /** challenge.assign, exactly. */
+  /** challenge.assign, at most. */
   challengeAssignBytes: 608,
   /** http.batch, at most. */
   httpBatchMaxBytes: 294,
-  /** job.run base description (no tool inventory), exactly. */
+  /** job.run base description (no tool inventory), at most. */
   jobRunBytes: 452,
-  /** artifact.read, exactly. */
+  /** artifact.read, at most. */
   artifactReadBytes: 414
 } as const);

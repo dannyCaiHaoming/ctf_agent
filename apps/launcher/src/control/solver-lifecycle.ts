@@ -88,7 +88,7 @@ export class SolverLifecycle {
     closure.state = 'closure'; closure.reason = reason; closure.enteredAt = now; closure.closureCalls = 0;
     this.deps.audit.record(sessionID, 'solver.closure', true, undefined, { challengeId: execution.challengeId, execution: execution.ref, ...detail });
   }
-  /** Time-reserve then turn wall-clock triggers against one `now`; shared by admit() and refreshSolverClosure() (V7 §4.2). */
+  /** Time-reserve then turn wall-clock triggers against one `now`; shared by admit() and refreshSolverClosure() (V7 §4.2, V27 §3.3.1). */
   private evaluateTimedClosure(sessionID: string, execution: Execution, closure: SolverClosure, expiresAt: number, now: number): void {
     if (closure.state === 'exploration') {
       const tr = this.deps.timeReserve(execution.challengeId, now, expiresAt, execution.run);
@@ -122,31 +122,30 @@ export class SolverLifecycle {
   /**
    * V12-2: the post-closure admission of one model call, judged on the phase that already held before it. Within the limits the call is counted
    * and undefined is returned; beyond them nothing changes and the caller stops the child.
+   * V27 §3.3.2：壓縮呼叫不是交還步驟，不消耗也不觸發次數上限；`solverClosureGraceMs` 仍適用，否則收束期可被壓縮無限延長。
    */
-  countClosureCall(ref: string): ClosureCapExceeded | undefined {
+  countClosureCall(ref: string, compaction = false): ClosureCapExceeded | undefined {
     const closure = this.solverClosures.get(ref);
     if (closure?.state !== 'closure') return;
     const { solverClosureGraceCalls: graceCalls, solverClosureGraceMs: graceMs } = this.deps.options().budget;
     const now = Date.now(), closureElapsedMs = closure.enteredAt === undefined ? undefined : Math.max(0, now - closure.enteredAt);
-    const callsExceeded = graceCalls !== undefined && closure.closureCalls >= graceCalls;
+    const callsExceeded = !compaction && graceCalls !== undefined && closure.closureCalls >= graceCalls;
     const msExceeded = graceMs !== undefined && closureElapsedMs !== undefined && closureElapsedMs >= graceMs;
-    if (!callsExceeded && !msExceeded) { closure.closureCalls += 1; return; }
+    if (!callsExceeded && !msExceeded) { if (!compaction) closure.closureCalls += 1; return; }
     return { now, reason: closure.reason, closureCalls: closure.closureCalls, closureElapsedMs, graceCalls, graceMs };
   }
-  /** model.call 准入中由模型呼叫本身觸發的 closure；呼叫端已確認是 domain-solver 的本回合並計入本次呼叫。 */
+  /** model.call 准入中由模型呼叫本身觸發的 closure；呼叫端已確認是 domain-solver 的本回合並計入本次呼叫（壓縮除外）。 */
   evaluateAdmissionTriggers(binding: Binding, turn: Execution, body: Record<string, unknown>): void {
-    // M5 model-call trigger: this call is admitted; later new exploration in the same execution is refused.
-    const afterCalls = this.deps.options().budget.solverClosureAfterModelCalls, afterTurnMs = this.deps.options().budget.solverClosureAfterTurnMs;
-    if (afterTurnMs !== undefined) {
-      // V6 §2.1.2 compatibility gate: only with solverClosureAfterTurnMs set does admit() evaluate the timed triggers (shared with refreshSolverClosure, V7 §4.2);
-      // one `now`, strict order: time_reserve, turn_wall_clock, turn_model_calls. None refuses this already-admitted call.
+    const { solverClosureReserveMs, solverClosureAfterTurnMs, solverClosureAfterModelCalls: afterCalls } = this.deps.options().budget;
+    // V27 §3.3.1：任一觸發鍵存在才建立 closure 狀態。以同一 `now` 依序判定 time_reserve、turn_wall_clock、turn_model_calls，再判定 context_pressure；
+    // 先成立者保留自己的原因。都不拒絕這次已准入的呼叫，也不扣寬限；時間判定與 refreshSolverClosure 共用。
+    if (solverClosureReserveMs !== undefined || solverClosureAfterTurnMs !== undefined || afterCalls !== undefined) {
       const now = Date.now(), closure = this.solverClosure(turn);
       this.evaluateTimedClosure(binding.sessionID, turn, closure, binding.expiresAt, now);
-      if (closure.state === 'exploration' && afterCalls !== undefined && turn.modelCalls! >= afterCalls)
+      // V27 §3.3.2：壓縮呼叫沒有計入本回合次數，也就不能觸發次數 closure；時間觸發照常判定。
+      if (closure.state === 'exploration' && afterCalls !== undefined && resolveRequestKind(body.requestKind) !== 'compaction' && (turn.modelCalls ?? 0) >= afterCalls)
         this.enterSolverClosure(binding.sessionID, turn, closure, 'turn_model_calls', { trigger: 'turn_model_calls', modelCalls: turn.modelCalls, closureAfterModelCalls: afterCalls }, now);
-    } else if (afterCalls !== undefined && turn.modelCalls! >= afterCalls)
-      // Without solverClosureAfterTurnMs admit() only judges turn_model_calls; the time reserve is observed at tool.before / context.prepare.
-      this.enterSolverClosure(binding.sessionID, turn, this.solverClosure(turn), 'turn_model_calls', { trigger: 'turn_model_calls', modelCalls: turn.modelCalls, closureAfterModelCalls: afterCalls });
+    }
     // V20 §4.4: a primary request whose engine `maxTokens` is already at or below the floor can only produce truncated output. The call itself is
     // admitted as before (an in-flight call is never interrupted); the domain-solver enters the existing one-way closure, so its next steps are
     // the closure hand-back. Judged last, so an earlier trigger keeps its own reason. Compaction requests carry their own limit and never count.
@@ -410,16 +409,16 @@ export class SolverLifecycle {
    * V21: counts one settled experiment (設計 §3「已結算實驗」). Called from settleResource() only for the settle that is counted in the telemetry
    * (`!hadCleanupUnknown`), so a late cleanup confirmation or a repeated settle never counts twice. The role comes from the host execution record,
    * never from the call: only domain-solver, recon and verifier executions run experiments. Admission refusals, connection failures,
-   * cancellations and `cleanup_unknown` are not experiments.
+   * cancellations and `cleanup_unknown` are not experiments. `batchHopStarted` holds, per http.batch item, whether an HTTP attempt was started.
    */
-  noteSettledExperiment(resource: ExperimentCall, result: string, jobTerminalConfirmed: boolean, seq: number, outcomeFingerprint: string): void {
+  noteSettledExperiment(resource: ExperimentCall, result: string, jobTerminalConfirmed: boolean, seq: number, outcomeFingerprint: string, batchHopStarted?: readonly boolean[]): void {
     const role = resource.execution ? this.deps.dispatch().executionView.get(resource.execution)?.role : undefined;
     if (!resource.challengeId || (role !== 'domain-solver' && role !== 'recon' && role !== 'verifier')) return;
-    // http.batch: each item is an HTTP status (number) or an error code; only a status or a `timeout` item shows the request was really put to the target.
-    // A batch whose items are all refusals or connection failures is not an experiment; a batch aborted by the deadline carries `timeout` items.
+    // http.batch: each item is an HTTP status (number) or an error code. A status always shows an attempt; `timeout` alone does not, because the shared
+    // deadline also ends items that never left DNS (V27 §3.3.5), so it counts only with the host's own started fact. Refusals and connection failures do not.
     const batchItems = resource.tool === 'http.batch' && Array.isArray(resource.outcome?.results) ? resource.outcome.results as unknown[] : [];
     const experiment = resource.tool === 'http.request' ? result === 'completed' || result === 'timeout'
-      : resource.tool === 'http.batch' ? (result === 'completed' || result === 'timeout') && batchItems.some(item => typeof item === 'number' || item === 'timeout')
+      : resource.tool === 'http.batch' ? (result === 'completed' || result === 'timeout') && batchItems.some((item, i) => typeof item === 'number' || (item === 'timeout' && batchHopStarted?.[i] === true))
       : resource.tool === 'job.run' ? jobTerminalConfirmed && result !== 'cancelled' && result !== 'failed_to_start' && result !== 'cleanup_unknown' : false;
     if (!experiment) return;
     this.settledExperiments.push({ challengeId: resource.challengeId, seq, outcomeFingerprint });

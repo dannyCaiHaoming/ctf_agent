@@ -156,6 +156,7 @@
 - 確定性重現（無模型、合成 Execution）：`solverClosureAfterModelCalls=1`、`solverClosureReserveMs=60000`、綁定剩 30 秒、單次 `model.call`。未設 `solverClosureAfterTurnMs` 時記錄 `["turn_model_calls"]`，ledger `closuresSinceReview=1`；設為 600000 時記錄 `["time_reserve"]`、`closuresSinceReview=0`。
 - 影響：`eval-*` 範例設定（`solverClosureAfterModelCalls=24`、`solverClosureReserveMs=180000`、未設單輪牆鐘）與 V6 實測（另加 `solverClosureAfterTurnMs`）兩種組合都在使用。誤記會把時間保留期的收束算成探索收束，影響 decisionFacts 的 `closures_since_review` 與撤回候選後的 Critic 建議；時間保留生效期間 `criticReviewRecommended()` 本身回 false，所以實際影響窄。
 - 根因與判定：行為差異是 V6 有記載的相容取捨，V7 保留，不改既有斷言；真正的設計債是 V6 在 `admit()` 內聯複製 `refreshSolverClosure()` 的時間保留＋單輪牆鐘判定，兩份程式日後可各自漂移。若未來要讓所有設定採同一順序，須另行決定是否放棄與歷史基線的可比性，不在本階段。
+- 版本註記（V27）：已作出該決定。[V27 規格](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.3 移除兩種設定的分支並統一判定順序，上面的重現在兩種設定下都記錄 `time_reserve`；相容測試已改寫為新順序的測試。
 
 **F-DOC-11：兩份文件把被替代的角色數量描述為現行。** [核心設計 v1](2026-10-22-ctf-agent-design-v1.md) 的角色壓縮段落與[角色壓縮子設計](2026-12-04-design-v1-role-compression-and-deterministic-flows.md)決定段仍寫「5 個活躍角色（含 `engineer`）」，[文件索引](../README.md)角色壓縮列同樣如此；V4 起 `engineer` 已停用（`PRODUCT_DISABLED_ROLES` 與 `opencode.json`）。
 
@@ -268,6 +269,6 @@ T1 程式改動：`control-service.ts` 淨減 3 行（3,493 → 3,490），時�
 
 - 本審計覆蓋 §2.1 九條流程的主要判斷，不宣稱已證明不存在其他隱藏缺陷；未逐行審查 `control-service.ts` 全部 3,490 行，也未審查 `product/` 提示詞內容。
 - F-STATE-1、F-LIFE-3、F-SUSP-12 仍存在：交付狀態仍靠多欄位組合表達；喚醒失敗時 Coordinator 不知隔離事實；兩種 Execution 解析在極端並存情況下可能分歧。
-- F-RULE-9 的行為差異依 V6 相容決策保留；若未來要統一順序，須另行決定是否放棄 `eval-*` 設定與歷史基線的可比性。
+- F-RULE-9 的行為差異依 V6 相容決策保留；若未來要統一順序，須另行決定是否放棄 `eval-*` 設定與歷史基線的可比性。（V27 已統一順序，見 [V27 規格](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.3；在此之前的 run 若未設 `solverClosureAfterTurnMs`，closure 原因與 `closuresSinceReview` 不能與之後直接比較。F-SUSP-12 仍未處理。）
 - F-TEST-13 的偶發失敗未定位根因；手動 lifecycle 腳本（F-TEST-7）不代表現行角色體系。
 - 本階段所有驗證均為無模型或 mock provider；未做真實模型或真實題目驗證，也不以解題率作為本次治理的驗收指標。

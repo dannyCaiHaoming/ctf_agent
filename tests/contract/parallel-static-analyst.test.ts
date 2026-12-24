@@ -32,7 +32,7 @@ function fixture({ budget = ON as Partial<RunBudget>, ids = ['X'] as readonly st
     challenge: id => ({ files: { 'note.txt': `material of ${id}\n` }, materials: [{ name: 'note.txt', size: 14, sha256: 'a'.repeat(64) }] })
   });
   let n = 0;
-  const model = (sid: string, role = ROLE) => messageOf(f.c.handle(sid, 'model.call', { agent: role, messageID: `q${++n}` }));
+  const model = (sid: string, role = ROLE, body: object = {}) => messageOf(f.c.handle(sid, 'model.call', { agent: role, messageID: `q${++n}`, ...body }));
   return { ...f, store: f.store!, task: f.before, notice: f.finish, project: f.prepare, model };
 }
 
@@ -275,11 +275,27 @@ describe('V14-2B only explicitly published artifacts of the challenge are visibl
     expect(parseContext((await bare.project('a', 'chat.message')).text)).toMatchObject({ mode: 'full', state: { publications: [] } });
   });
 
-  it('its own Skill load is recorded for no peer', async () => {
+  it('its own Skill load is recorded for no peer, while a domain-solver load on the same path is', async () => {
     const f = fixture();
+    for (const name of ['solver-skill', 'analyst-skill']) {
+      mkdirSync(join(f.h.skillRoot, name));
+      writeFileSync(join(f.h.skillRoot, name, 'SKILL.md'), `---\nname: ${name}\ndescription: synthetic\n---\nbody\n`);
+    }
+    const load = (sid: string, name: string) => f.c.handle(sid, 'process.event', { part: { type: 'tool', sessionID: sid, messageID: 'm', callID: `k-${sid}`, tool: 'skill', state: { status: 'completed', input: { name } } } });
+    const loads = internalsOf(f.c).skills['sessionSkillLoads'];
+    await f.dispatch('s');
+    await load('s', 'solver-skill');
+    expect(loads.get('s')).toMatchObject({ sessionID: 's', challengeId: 'X', role: 'domain-solver', skills: [{ name: 'solver-skill' }] });
+    const peers = structuredClone([...loads]);
+    // The analyst's load comes later, so it would win as the most recent peer load if it were recorded.
     await f.dispatch('a', { role: ROLE });
-    await f.c.handle('a', 'process.event', { part: { type: 'tool', sessionID: 'a', messageID: 'm', callID: 'k', tool: 'skill', state: { status: 'completed', input: { name: 'synthetic-skill' } } } });
-    expect((internalsOf(f.c).skills['sessionSkillLoads'].get('a') as { size?: number } | undefined)?.size ?? 0).toBe(0);
+    await load('a', 'analyst-skill');
+    expect(loads.has('a')).toBe(false);
+    expect([...loads]).toEqual(peers);
+    await f.notice('s', 'completed');
+    await f.dispatch('s2');
+    expect(parseContext((await f.project('s2', 'chat.message')).text).prior_skills.records.map((r: { name: string }) => r.name)).toEqual(['solver-skill']);
+    expect(parseContext((await f.project('a', 'chat.message')).text)).not.toHaveProperty('prior_skills');
   });
 });
 
@@ -327,6 +343,19 @@ describe('V14-2B model-call limit', () => {
     expect(await f.model('s', 'domain-solver')).toBe('allowed');
     await f.dispatch('a2', { role: ROLE });
     expect(await f.model('a2')).toBe('allowed');
+  });
+
+  it('V27: a compaction neither uses nor hits the limit, but still needs the one running execution', async () => {
+    const f = cap(2), compact = () => f.model('a', ROLE, { requestKind: 'compaction' });
+    await f.dispatch('a', { role: ROLE });
+    expect([await compact(), await f.model('a'), await compact(), await f.model('a', ROLE, { requestKind: 'mystery' }), await compact()]).toEqual(Array(5).fill('allowed'));
+    expect([f.execution('a').modelCalls, f.c.admitted, f.ops('static_analyst.cap').length]).toEqual([2, 5, 0]);
+    const live = [...internalsOf(f.c).executions.values()].find((e: any) => e.childID === 'a')!;
+    live.state = 'starting';
+    expect(await compact()).toBe('denied: static-analyst execution');
+    live.state = 'running';
+    expect(await f.model('a')).toBe(REFUSED);
+    expect([f.c.admitted, f.ops('static_analyst.cap').length]).toEqual([5, 1]);
   });
 
   it('a resumed session starts a new count, because the limit is per execution', async () => {

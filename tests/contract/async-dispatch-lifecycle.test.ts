@@ -49,7 +49,7 @@ it('host execution tags distinguish generations; duplicate/late notifications ne
  await expect(c.handle('root','chat.message',{...event,messageID:'notice-late'})).rejects.toThrow('duplicate completion');
  expect((c as any).executionSnapshot().filter((e:any)=>e.state==='running')).toHaveLength(1);
 });
-it('outstanding unbound dispatch prevents idle completion; stopped notifications cannot restart the run',async()=>{const c=await fixture();expect(c.hasOutstandingWork({root:{type:'idle'}})).toBe(true);await c.stopAll('budget');const admitted=c.admitted;await expect(c.handle('root','chat.message',{agent:'coordinator',parts:[]})).rejects.toThrow('run stopped');expect(c.admitted).toBe(admitted);});
+it('outstanding unbound dispatch prevents idle completion; stopped notifications cannot restart the run',async()=>{const c=await fixture();expect(c.hasOutstandingWork()).toBe(true);await c.stopAll('budget');const admitted=c.admitted;await expect(c.handle('root','chat.message',{agent:'coordinator',parts:[]})).rejects.toThrow('run stopped');expect(c.admitted).toBe(admitted);});
 it('trusted startup error releases only its call; late child cannot consume a later same-role dispatch',async()=>{
  const c=await fixture();await c.handle('root','task.event',{callID:'dispatch-1',state:'error',error:'fixture creation failed'});
  await c.handle('root','tool.execute',{tool:'challenge.assign',args:{role:'recon',challenge:'X'}});await c.handle('root','tool.before',{tool:'task',callID:'dispatch-2',args:{subagent_type:'recon',background:true}});
@@ -137,7 +137,7 @@ it('R2 prepared input consumes exact same-parent registered notices; active work
  await c.handle('a','model.call',{requestMessageIDs:['notice-one']});expect(c.executionSnapshot()[0]?.delivery).toBe('queued');
  await c.handle('root','model.call',{requestMessageIDs:['missing','wrong-parent']});expect(c.executionSnapshot()[0]?.delivery).toBe('queued');
  await c.handle('root','tool.before',{tool:'task',callID:'active',args:{subagent_type:'intake',background:true}});
- await c.handle('root','model.call',{requestMessageIDs:['notice-one','notice-one','missing']});expect(c.executionSnapshot()[0]?.delivery).toBe('consumed');expect(c.hasOutstandingWork({root:{type:'idle'}})).toBe(true);
+ await c.handle('root','model.call',{requestMessageIDs:['notice-one','notice-one','missing']});expect(c.executionSnapshot()[0]?.delivery).toBe('consumed');expect(c.hasOutstandingWork()).toBe(true);
  const n=c.audit.filter(r=>r.op==='task.delivered').length;await c.handle('root','model.call',{requestMessageIDs:['notice-one']});expect(c.audit.filter(r=>r.op==='task.delivered')).toHaveLength(n);
  await c.stopAll('budget');await expect(c.handle('root','model.call',{requestMessageIDs:['notice-one']})).rejects.toThrow('run stopped');
 });
@@ -188,8 +188,8 @@ it('sync same-ID contradictory assistant remains unknown',async()=>{
 it('active synchronous resume remains outstanding after every queued notice is consumed',async()=>{
  const f=await syncFixture();await f.c.handle('root','model.call',{requestMessageIDs:['notice']});
  expect(f.c.executionSnapshot()[0]?.delivery).toBe('consumed');
- expect(f.c.hasOutstandingWork({root:{type:'idle'},a:{type:'idle'}})).toBe(true);
- await f.after();expect(f.c.hasOutstandingWork({root:{type:'idle'},a:{type:'idle'}})).toBe(false);
+ expect(f.c.hasOutstandingWork()).toBe(true);
+ await f.after();expect(f.c.hasOutstandingWork()).toBe(false);
 });
 it('admission message ID alone cannot consume a notice without a prepared context snapshot',async()=>{
  const f=await resultFixture();await f.c.handle('root','chat.message',completion(f.c));
@@ -429,10 +429,10 @@ it('sync Recon and Engineer: first-tool identity, exact publish, package, settle
  expect(record.source).toMatchObject({kind:'file',run:'sync-id',challenge:'X',sessionID:'recon-1',execution:recon.ref,selectedExecution:recon.ref});
  const known=f.c.audit.filter(a=>a.op==='artifact.published');expect(known).toHaveLength(1);
  expect(await readFile(join(f.dir,'X/published',`${art.ref}.bin`))).toEqual(OBSERVED);
- expect(f.c.hasOutstandingWork({})).toBe(true);
+ expect(f.c.hasOutstandingWork()).toBe(true);
  expect(await f.finish('recon-1','sync-recon')).toMatchObject({syncDisplay:{callID:'sync-recon',completeness:'complete'}});
  expect(f.byCall('sync-recon')).toMatchObject({state:'completed',delivered:true,resultFacts:{completeness:'complete'}});
- expect(f.c.hasOutstandingWork({})).toBe(false);
+ expect(f.c.hasOutstandingWork()).toBe(false);
  await expect(f.exec('recon-1','artifact.publish',{source:'file',path:'work/observed.bin'})).rejects.toThrow('denied: artifact execution');
 
  await f.assign('engineer');await f.call('engineer','engineer-1','sync-eng',{background:false});

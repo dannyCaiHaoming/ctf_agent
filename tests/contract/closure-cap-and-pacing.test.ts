@@ -73,7 +73,7 @@ describe('V12-2 post-closure admission cap', () => {
     c.bindRoot('root');
     let n = 0;
     const exec = (sid: string, tool: string, args: object) => c.handle(sid, 'tool.execute', { tool, args, callID: `x${++n}`, messageID: `m${n}` }) as Promise<any>;
-    const model = (sid: string) => messageOf(c.handle(sid, 'model.call', { agent: 'domain-solver', messageID: `u-${sid}` }));
+    const model = (sid: string, body: object = {}) => messageOf(c.handle(sid, 'model.call', { agent: 'domain-solver', messageID: `u-${sid}`, ...body }));
     const bind = async (sid: string, background: boolean) => {
       agents.set(sid, 'domain-solver');
       await exec('root', 'challenge.assign', { role: 'domain-solver', challenge: 'X' });
@@ -122,7 +122,7 @@ describe('V12-2 post-closure admission cap', () => {
     await expect(f.notice('bg', 'native-late')).rejects.toThrow('duplicate completion');
     await f.c.handle('root', 'model.call', { agent: 'coordinator', messageID: 'wake-1', requestMessageIDs: ['wake-1'] });
     expect(f.execution('bg').delivery).toBe('consumed');
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
     expect(f.c.publicationSnapshot()).toEqual(publications);
     expect(stopAll).not.toHaveBeenCalled();
     expect(f.c.stopReason).toBeUndefined();
@@ -140,12 +140,12 @@ describe('V12-2 post-closure admission cap', () => {
     await f.bind('bg', true);
     for (let i = 0; i < 4; i++) await f.model('bg');
     expect(f.execution('bg').isolationNotice).toBe('pending');
-    expect(f.c.hasOutstandingWork({}, Date.now() + 3_600_000)).toBe(true);
+    expect(f.c.hasOutstandingWork(Date.now() + 3_600_000)).toBe(true);
     await vi.waitFor(() => expect(f.prompt).toHaveBeenCalledTimes(1));
     release();
     await vi.waitFor(() => expect(f.execution('bg').isolationNotice).toBe('sent'));
     const at = f.execution('bg').isolationNoticeSentAt!;
-    expect([f.c.hasOutstandingWork({}, at + 999), f.c.hasOutstandingWork({}, at + 1000)]).toEqual([true, false]);
+    expect([f.c.hasOutstandingWork(at + 999), f.c.hasOutstandingWork(at + 1000)]).toEqual([true, false]);
   });
 
   it('a native notice that arrives during the stop wins: one already_delivered record and no second wake', async () => {
@@ -195,12 +195,38 @@ describe('V12-2 post-closure admission cap', () => {
     expect(f.execution('sy')).toMatchObject({ state: 'cancelled', closureCapStop: { reason: REASON } });
     expect(f.execution('sy').isolationNotice).toBeUndefined();
     await f.settled('sy');
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
     expect(f.ops('solver.closure.cap.wake')).toHaveLength(0);
     expect(f.prompt).not.toHaveBeenCalled();
     const after = () => f.c.handle('root', 'tool.after', { tool: 'task', callID: 'dispatch-sy', metadata: { sessionId: 'sy', parentSessionId: 'root' }, output: '<task id="sy" state="error">aborted</task>' });
     expect(await after()).toMatchObject({ ok: true, syncDisplay: { callID: 'dispatch-sy', completeness: 'unknown', reason: REASON, localStop: { reason: REASON, result: { state: 'stopped' } } } });
     expect(await after()).toEqual({ ok: true });
+  });
+
+  it('V27: a compaction neither uses nor hits the call limit; the next ordinary call beyond it is refused as before', async () => {
+    const f = await fixture(CALLS), compact = () => f.model('bg', { requestKind: 'compaction' });
+    await f.bind('bg', true);
+    const closureCalls = () => internalsOf(f.c).solverClosures.get(f.execution('bg').ref)!.closureCalls;
+    await f.model('bg'); // Enters closure.
+    expect([await compact(), await compact(), await compact(), closureCalls()]).toEqual(['allowed', 'allowed', 'allowed', 0]);
+    expect([await f.model('bg'), await f.model('bg', { requestKind: 'mystery' }), closureCalls()]).toEqual(['allowed', 'allowed', 2]);
+    expect([await compact(), closureCalls(), f.execution('bg').modelCalls]).toEqual(['allowed', 2, 3]);
+    expect(f.ops('solver.closure.cap')).toHaveLength(0);
+    expect(await f.model('bg')).toBe(REFUSED);
+    expect(f.ops('solver.closure.cap')).toMatchObject([{ detail: { closureCalls: 2, graceCalls: 2 } }]);
+  });
+
+  it('V27: the time limit still refuses a compaction', async () => {
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const f = await fixture({ solverClosureAfterModelCalls: 1, solverClosureGraceMs: 5_000 });
+    await f.bind('bg', true);
+    await f.model('bg');
+    now += 4_999;
+    expect(await f.model('bg', { requestKind: 'compaction' })).toBe('allowed');
+    now += 1;
+    expect(await f.model('bg', { requestKind: 'compaction' })).toBe(REFUSED);
+    expect(f.ops('solver.closure.cap')).toMatchObject([{ detail: { closureCalls: 0, closureElapsedMs: 5_000, graceMs: 5_000 } }]);
   });
 
   it('never counts as a model reliability failure, even when the refusal surfaces as a session error', async () => {

@@ -28,10 +28,13 @@ export async function runLoop(input: { state: RunState; options: LaunchOptions; 
   options.signal?.addEventListener('abort', abortLoop, { once: true });
   if (options.signal?.aborted) abortLoop();
   const deadlineDelay = deadlineAt - Date.now();
-  const deadlineTimer = deadlineDelay <= MAX_TIMER_MS ? setTimeout(abortLoop, Math.max(0, deadlineDelay)) : undefined;
+  // The timer follows the monotonic clock and may fire about 1 ms before the wall clock reaches deadlineAt. The flag, set before the abort,
+  // keeps such an interrupted call on the deadline path instead of being read as a local error.
+  let deadlineFired = false;
+  const deadlineTimer = deadlineDelay <= MAX_TIMER_MS ? setTimeout(() => { deadlineFired = true; abortLoop(); }, Math.max(0, deadlineDelay)) : undefined;
   deadlineTimer?.unref?.();
   // Locked reason first, then user_cancelled -> deadline; budget and model reliability are checked in the loop in that order.
-  const runStopReason = (): string | undefined => control.stopReason ?? (options.signal?.aborted ? 'user_cancelled' : Date.now() >= deadlineAt ? 'deadline' : undefined);
+  const runStopReason = (): string | undefined => control.stopReason ?? (options.signal?.aborted ? 'user_cancelled' : deadlineFired || Date.now() >= deadlineAt ? 'deadline' : undefined);
   const stopFor = async (reason: string) => {
     state.status = statusForStopReason(reason);
     mark(reason === 'deadline' ? 'deadline' : reason === 'budget' ? 'budget_stop' : reason);
@@ -107,7 +110,7 @@ export async function runLoop(input: { state: RunState; options: LaunchOptions; 
           throw new Error('root assistant error');
         }
         const continuation = rootContinuationTrigger(state.rootResult, messages, profile.budget.maxRootContinuations);
-        if (continuation && state.rootResult.assistantMessageID && !control.hasOutstandingWork(statuses!)) {
+        if (continuation && state.rootResult.assistantMessageID && !control.hasOutstandingWork()) {
           // Truncated by the per-turn output cap: continue instead of settling, unless budget or deadline already ended the run.
           idleSeen = 0; idleSource = '';
           if (state.rootResult.assistantMessageID !== state.lastContinuedAssistant) {
@@ -124,7 +127,7 @@ export async function runLoop(input: { state: RunState; options: LaunchOptions; 
           continue;
         }
         const source = JSON.stringify(state.rootResult);
-        idleSeen = canSettleRoot(state.rootResult) && !control.hasOutstandingWork(statuses!) ? (source === idleSource ? idleSeen + 1 : 1) : 0;
+        idleSeen = canSettleRoot(state.rootResult) && !control.hasOutstandingWork() ? (source === idleSource ? idleSeen + 1 : 1) : 0;
         idleSource = source;
         state.rootResult.observedAt = Date.now();
         if (idleSeen >= 2) {

@@ -201,6 +201,8 @@ Batch 1 新增兩份行為基準（`control-behavior-baseline*.json`，20 個情
 
 ### 發現但未在本輪修復的缺陷
 
+以下三項已由 [V27 規格](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.3 修正；facade 的行數與欄位上限維持不變，另案檢討。
+
 - **到期的 run 偶爾會記成 `failed`。** `launch/run-loop.ts` 以 `setTimeout` 觸發到期中斷，catch 再用 `Date.now() >= deadlineAt` 判斷原因。計時器依單調時鐘，可能比牆鐘早約 1 ms 觸發（本機 4,000 次量得 120 次），此時原因判為無，走一般錯誤路徑。在 `16ee52b` 上把計時器提早 20 ms 即可穩定重現：`status=failed`、`stopReason=error`、`AbortError`。建議由到期計時器自己記下原因，不再二次比對時鐘。
 - `parallel-static-analyst.test.ts` 有一條恆真斷言（`sessionSkillLoads.get('a')?.size ?? 0`），沒有實際檢查 Skill 載入。
 - `hasOutstandingWork()` 的 `status` 參數沒有被使用。

@@ -166,7 +166,9 @@ export class ResourceLedger {
   setJob(operation: Resource, job: string): void { operation.job = job; }
   setOutcome(operation: Resource, outcome: Record<string, unknown>): void { operation.outcome = outcome; }
   addOutputKey(operation: Resource, key: string): void { (operation.outputKeys ??= []).push(key); }
-  settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>, jobTerminalConfirmed = false): void {
+  /** `batchHopStarted`（V27 §3.3.5）只轉交實驗判定；不寫入 Resource，因此不進 outcome、指紋、審計或資源快照。 */
+  settleResource(resource: Resource, result: string, exitCode?: number | null, streams?: ReturnType<JobManager['terminalStreams']>, outcome?: Record<string, unknown>, jobTerminalConfirmed = false,
+    batchHopStarted?: readonly boolean[]): void {
     if (resource.state === 'settled') return;
     resource.state = result === 'cleanup_unknown' ? 'unknown' : 'settled';
     resource.result = result;
@@ -185,7 +187,7 @@ export class ResourceLedger {
       callID: resource.callID, tool: resource.tool, job: resource.job, result,
       ...(exitCode !== undefined ? { exitCode } : {}), ...(streams ? { streams } : {}), outcomeFingerprint
     });
-    if (counted && result !== 'cleanup_unknown') this.deps.solver().noteSettledExperiment(resource, result, jobTerminalConfirmed, settledSeq, outcomeFingerprint);
+    if (counted && result !== 'cleanup_unknown') this.deps.solver().noteSettledExperiment(resource, result, jobTerminalConfirmed, settledSeq, outcomeFingerprint, batchHopStarted);
     // r36: captured outputs take the exact seq returned by `tool.settled` (immune to synchronous onAudit re-entry);
     // a job ref becomes citable only when `jobs.waitSettled` confirms a known terminal result (never on outer catch or cleanup_unknown).
     // V14: readable unpublished by a Recovery Critic (opt-in) only when the whole call ended by itself with a known cleanup.

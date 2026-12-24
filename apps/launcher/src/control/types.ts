@@ -55,16 +55,16 @@ export interface RunBudget extends HardeningBudget {
    * and no package published in this run. Requires solverClosureReserveMs and must not exceed it; absent keeps the single reserve.
    */
   solverClosureNoCandidateReserveMs?: number;
-  /** Role-review design §3.2 (M5): admitted model calls within one domain-solver execution after which it switches to closure. Safe integer >= 1; absent means OFF. */
+  /** Role-review design §3.2 (M5): admitted model calls within one domain-solver execution (compaction excluded, V27) after which it switches to closure. Safe integer >= 1; absent means OFF. */
   solverClosureAfterModelCalls?: number;
   /**
    * V6 §2.1 (turn_wall_clock): wall-clock ms since one domain-solver execution's dispatchedAt (new dispatch or task_id resume) after which it
    * switches to soft closure. Safe integer >= 1; absent means OFF. Never interrupts an in-flight model request or tool.
    */
   solverClosureAfterTurnMs?: number;
-  /** V12-2: model calls still admitted to one domain-solver execution after it entered closure (1..20); the next one is refused and the child stopped. Absent means no limit. */
+  /** V12-2: model calls still admitted to one domain-solver execution after it entered closure (1..20); the next one is refused and the child stopped. Compaction neither uses nor hits it (V27). Absent means no limit. */
   solverClosureGraceCalls?: number;
-  /** V12-2: wall-clock ms since closure was entered (1000..600000) from which the next model call is refused and the child stopped. Absent means no limit. */
+  /** V12-2: wall-clock ms since closure was entered (1000..600000) from which the next model call, compaction included, is refused and the child stopped. Absent means no limit. */
   solverClosureGraceMs?: number;
   /** V3 §2.1.1: single model request wait limit (ms, 1..2147483647); absent means no host request watchdog. */
   modelRequestTimeoutMs?: number;
@@ -84,7 +84,7 @@ export interface RunBudget extends HardeningBudget {
   allowAsyncJobs?: boolean;
   /** V14 opt-in: the read-only static-analyst role, at most one per challenge, beside an active domain-solver. Absent/false disables the role. */
   allowParallelStaticAnalysis?: boolean;
-  /** V14: model calls per static-analyst execution (1..30, default 12); requires allowParallelStaticAnalysis true. */
+  /** V14: model calls per static-analyst execution, compaction excluded (1..30, default 12); requires allowParallelStaticAnalysis true. */
   staticAnalystMaxModelCalls?: number;
   /** V14 opt-in: Recovery Critic reads of cleanly settled, unpublished http/job output. Absent/false keeps published refs only. */
   allowCriticSettledOutputRead?: boolean;

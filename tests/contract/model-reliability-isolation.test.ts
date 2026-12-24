@@ -240,7 +240,7 @@ describe('V4 §2.5 ControlService.isolateChildReliabilityStop', () => {
     expect(e).toMatchObject({ state: 'cancelled', delivered: true, delivery: 'stop_reply', resultFacts: { completeness: 'unknown', reason: 'child_model_request_timeout' },
       reliabilityStop: { reason: 'child_model_request_timeout', result: { state: 'stopped' } } });
     expect(e.reliabilityStop!.refs).toContain(artifact.ref);
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
     expect(f.c.publicationSnapshot()).toEqual(publications);
     expect(f.store.allRecords('iso', 'X')).toEqual(workbook);
     expect(f.c.modelCallSnapshot().filter(r => r.sessionID === 'bg').map(r => r.outcome)).toEqual(['completed', 'request_timeout']);
@@ -276,7 +276,7 @@ describe('V4 §2.5 ControlService.isolateChildReliabilityStop', () => {
     const sync = internalsOf(f.c).syncCalls.get('root/dispatch-sy')!;
     expect(sync).toMatchObject({ state: 'done', displayed: false, facts: { reason: 'child_model_request_timeout' } });
     expect(f.execution('sy')).toMatchObject({ mode: 'sync', state: 'cancelled', reliabilityStop: { reason: 'child_model_request_timeout' } });
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
     const after = () => f.c.handle('root', 'tool.after', { tool: 'task', callID: 'dispatch-sy', metadata: { sessionId: 'sy', parentSessionId: 'root' },
       output: '<task id="sy" state="error">aborted</task>' }) as Promise<any>;
     const first = await after();
@@ -287,7 +287,7 @@ describe('V4 §2.5 ControlService.isolateChildReliabilityStop', () => {
     expect(sync.facts!.reason).toBe('child_model_request_timeout');
     expect(f.c.audit.some(r => r.op === 'sync.failed')).toBe(false);
     expect(f.c.publicationSnapshot()).toEqual(publications);
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
     expect(f.c.stopReason).toBeUndefined();
   });
 
@@ -297,13 +297,13 @@ describe('V4 §2.5 ControlService.isolateChildReliabilityStop', () => {
     const publications = structuredClone(f.c.publicationSnapshot());
     const workbook = structuredClone(f.store.allRecords('iso', 'X'));
     await f.isolate('se');
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
     await f.c.handle('root', 'task.event', { callID: 'dispatch-se', state: 'error' });
     const sync = internalsOf(f.c).syncCalls.get('root/dispatch-se')!;
     expect(sync).toMatchObject({ state: 'done', facts: { reason: 'child_model_request_timeout' } });
     expect(f.execution('se').resultFacts).toMatchObject({ reason: 'child_model_request_timeout' });
     expect(f.c.audit.some(r => r.op === 'sync.failed')).toBe(false);
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
     expect(f.c.publicationSnapshot()).toEqual(publications);
     expect(f.store.allRecords('iso', 'X')).toEqual(workbook);
   });
@@ -436,7 +436,7 @@ describe('V6.1 §1 background isolation wake', () => {
     const e = f.execution('bg');
     expect(e).toMatchObject({ mode: 'background', state: 'cancelled', delivered: true, delivery: 'stop_reply', isolationNotice: 'pending' });
     // pending has no time bound of its own (the two SDK races bound it).
-    expect(f.c.hasOutstandingWork({}, Date.now() + 3_600_000)).toBe(true);
+    expect(f.c.hasOutstandingWork(Date.now() + 3_600_000)).toBe(true);
     const [input, opts] = f.promptAsync!.mock.calls[0]!;
     expect(input).toEqual({ sessionID: 'root', agent: 'coordinator', messageID: expect.stringMatching(/^msg_/), parts: [{ type: 'text', synthetic: true, text: expectedText('bg', e.ref) }] });
     expect(opts).toMatchObject({ throwOnError: true }); expect(opts.signal).toBeInstanceOf(AbortSignal);
@@ -445,22 +445,22 @@ describe('V6.1 §1 background isolation wake', () => {
     const sent = f.execution('bg');
     expect(sent.isolationNotice).toBe('sent');
     expect(sent.isolationNoticeSentAt).toBeTypeOf('number');
-    expect(f.c.hasOutstandingWork({}, sent.isolationNoticeSentAt! + 999)).toBe(true);
-    expect(f.c.hasOutstandingWork({}, sent.isolationNoticeSentAt! + 1000)).toBe(false);
+    expect(f.c.hasOutstandingWork(sent.isolationNoticeSentAt! + 999)).toBe(true);
+    expect(f.c.hasOutstandingWork(sent.isolationNoticeSentAt! + 1000)).toBe(false);
     expect(f.wakes()).toMatchObject([{ sessionID: 'bg', allow: true, detail: { ref: e.ref, role: 'domain-solver', challenge: 'X', reason: 'child_model_request_timeout', outcome: 'sent' } }]);
     expect(f.wakes()[0]!.reason).toBeUndefined();
     // OpenCode runs the synthetic wake through chat.message: the stop facts are delivered once and queued.
     expect(await f.notice('bg', e.ref, 'wake-1')).toMatchObject({ completionDisplays: [{ ref: e.ref, reason: 'child_model_request_timeout' }] });
     const queued = f.execution('bg');
     expect(queued).toMatchObject({ isolationNotice: 'delivered', delivery: 'queued', noticeMessageID: 'wake-1' });
-    expect(f.c.hasOutstandingWork({}, queued.isolationNoticeQueuedAt! + 999)).toBe(true);
+    expect(f.c.hasOutstandingWork(queued.isolationNoticeQueuedAt! + 999)).toBe(true);
     // Negative: a queued isolation notice that is never consumed stops keeping the run alive after the ack window.
-    expect(f.c.hasOutstandingWork({}, queued.isolationNoticeQueuedAt! + 1000)).toBe(false);
-    expect(f.c.hasOutstandingWork({}, Date.now() + 3_600_000)).toBe(false);
+    expect(f.c.hasOutstandingWork(queued.isolationNoticeQueuedAt! + 1000)).toBe(false);
+    expect(f.c.hasOutstandingWork(Date.now() + 3_600_000)).toBe(false);
     await f.c.handle('root', 'model.call', { agent: 'coordinator', messageID: 'wake-1', requestMessageIDs: ['wake-1'] });
     expect(f.execution('bg').delivery).toBe('consumed');
     expect(f.c.audit.filter(r => r.op === 'task.delivered')).toMatchObject([{ detail: { ref: e.ref, messageID: 'wake-1' } }]);
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
     await expect(f.notice('bg', e.ref, 'wake-2')).rejects.toThrow('duplicate completion');
     expect(f.wakes()).toHaveLength(1);
     expect(f.c.stopReason).toBeUndefined();
@@ -474,7 +474,7 @@ describe('V6.1 §1 background isolation wake', () => {
       text: `<task id="plain" state="completed">\n<summary>Background task completed: [ctf:${ref}]</summary>` }] });
     expect(f.execution('plain')).toMatchObject({ delivery: 'queued' });
     expect(f.execution('plain').isolationNotice).toBeUndefined();
-    expect(f.c.hasOutstandingWork({}, Date.now() + 3_600_000)).toBe(true);
+    expect(f.c.hasOutstandingWork(Date.now() + 3_600_000)).toBe(true);
   });
 
   it('a native notice that arrives during the child abort wins: one already_delivered record, zero promptAsync calls', async () => {
@@ -520,11 +520,11 @@ describe('V6.1 §1 background isolation wake', () => {
     expect(e.isolationNotice).toBe('failed');
     expect(f.wakes()).toMatchObject([{ allow: false, reason: 'wake failed', detail: { ref: e.ref, outcome: 'failed', reason: 'child_model_request_timeout' } }]);
     expect(Object.keys(f.wakes()[0]!.detail as object).sort()).toEqual(['challenge', 'outcome', 'reason', 'ref', 'role']);
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
     expect(f.c.stopReason).toBeUndefined();
     expect(await f.notice('bg', e.ref, 'late-1')).toMatchObject({ completionDisplays: [{ ref: e.ref }] });
     expect(f.execution('bg')).toMatchObject({ isolationNotice: 'delivered', delivery: 'queued', noticeMessageID: 'late-1' });
-    expect(f.c.hasOutstandingWork({})).toBe(true);
+    expect(f.c.hasOutstandingWork()).toBe(true);
     await expect(f.notice('bg', e.ref, 'late-2')).rejects.toThrow('duplicate completion');
     expect(f.c.audit.filter(r => r.op === 'task.result' && (r.detail as { ref: string }).ref === e.ref)).toHaveLength(1);
     expect(f.wakes()).toHaveLength(1);
@@ -554,7 +554,7 @@ describe('V6.1 §1 background isolation wake', () => {
     expect(f.promptAsync!.mock.calls[0]![1].signal.aborted).toBe(true);
     expect(f.execution('bg').isolationNotice).toBe('failed');
     expect(f.wakes()).toMatchObject([{ allow: true, detail: { outcome: 'skipped' } }]);
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
 
     const g = await fixture();
     await g.bind('bg2', true);
@@ -570,7 +570,7 @@ describe('V6.1 §1 background isolation wake', () => {
     await f.isolate('bg');
     expect(f.execution('bg').isolationNotice).toBe('failed');
     expect(f.wakes()).toMatchObject([{ allow: false, reason: 'wake unavailable', detail: { outcome: 'unavailable', reason: 'child_model_request_timeout' } }]);
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
   });
 
   it('sync mode never sets a notice state nor sends a wake', async () => {
@@ -581,7 +581,7 @@ describe('V6.1 §1 background isolation wake', () => {
     expect(f.execution('sy').isolationNotice).toBeUndefined();
     expect(f.promptAsync).not.toHaveBeenCalled();
     expect(f.wakes()).toHaveLength(0);
-    expect(f.c.hasOutstandingWork({})).toBe(false);
+    expect(f.c.hasOutstandingWork()).toBe(false);
   });
 
   it('the progress ledger projects model.child_isolated.wake through a fixed vocabulary, also for allow:false, and never echoes error text', async () => {

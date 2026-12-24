@@ -26,6 +26,14 @@
 - `eval-long` 保留為歷史對照：24 次模型呼叫即單向 closure（`solverClosureAfterModelCalls: 24`），不設請求逾時。
 - `eval-long-checkpoint` 不設 `solverClosureAfterModelCalls`；改以 24 次 primary 呼叫、10 分牆鐘、壓縮後未寫工作簿或重推理（連續 2 步或合計 5 分）觸發軟檢查點，送達後再容許 6 次 primary 呼叫才升級 closure。時間保留為 4 分／無候選 1.5 分，另設收束期上限（4 次／3 分）、`contextClosureMinOutputTokens: 4096` 與模型請求逾時保底（總時限 8 分、標頭 1.5 分、串流閒置 2 分、純推理 4 分、重試 3 次、子會話隔離 6 次）。
 
+`eval-current`（`release-profile.eval-current.example.json`，`profileId` 為 `eval-current-local-docker`）是當前建議範本，不是執行授權；`alibaba-batch-config.py --eval-tier` 不提供此檔。它沿用 `eval-primary` 的 30 分／300 步／64 個工具作業／3,000,000 token，並以既有欄位啟用已實作的能力。與歷史凍結基線的差異：
+
+- `eval-baseline`、`eval-smoke`、`eval-standard`、`eval-long`、`eval-primary` 維持原值供跨批對照，不加入後來的欄位；`eval-long-checkpoint` 維持 V22 對照值。日後調整建議值只改 `eval-current`。
+- 啟用：派發最小剩餘時間、非同步 job、並行 static-analyst（12 次）、Critic 讀取已結算輸出、隔離搶救摘要、`stagnationMode: family_and_outcome`、Verifier 作業保留、單次執行作業上限、root 續接上限、context 壓力警告、`contextClosureMinOutputTokens: 4096` 與 V22 軟檢查點、推理逾時。
+- 不設 `solverClosureAfterModelCalls`／`solverClosureAfterTurnMs`，改由軟檢查點提醒交接；也不設 `roleMaxOutputTokens`。`opencode.volcano-plan.example.json` 宣告的輸出上限 8000 高於 4096 可啟動，但仍會出現既有的 `model_output_limit_low` 警告。
+
+這組能力組合只有無模型測試，真實模型上的 token、收束與解題率影響未驗證。
+
 範例數值只是預算模板，不構成題目、模型、provider 或 token 預算的執行授權；每批仍須按該批授權調整。
 
 ## 自訂火山 plan（AI Gateway）
@@ -80,11 +88,11 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 
 ### 單輪牆鐘軟關閉（`budget.solverClosureAfterTurnMs`）
 
-可選安全正整數毫秒（`1..9007199254740991`），省略即停用；詳見 [V6 規格](../docs/superpowers/specs/2026-12-14-design-v6-turn-wall-clock-closure-and-workbook-persistence.md) §2.1。domain-solver 單次執行自派發（或 `task_id` 續接）起算的牆鐘時間達門檻時進入 closure（觸發原因 `turn_wall_clock`），停止接納 `http.request`、`http.batch`、`job.run`、`callback.create` 等新探索工具，工作簿、發布與讀取類工具保持可用。判定順序為 `time_reserve` → `turn_wall_clock` → `turn_model_calls`，以首次實際觀測進入者為準；屬軟關閉，不中斷在途模型請求或工具，也不保證硬牆鐘封頂。進入當下即寫入 `solver.closure` 審計並計入 `closuresSinceReview`；`progress.jsonl` 只輸出有限數值的 `turnElapsedMs`／`closureAfterTurnMs`。`eval-*` 範例檔中只有 `eval-primary` 設定此欄位。
+可選安全正整數毫秒（`1..9007199254740991`），省略即停用；詳見 [V6 規格](../docs/superpowers/specs/2026-12-14-design-v6-turn-wall-clock-closure-and-workbook-persistence.md) §2.1。domain-solver 單次執行自派發（或 `task_id` 續接）起算的牆鐘時間達門檻時進入 closure（觸發原因 `turn_wall_clock`），停止接納 `http.request`、`http.batch`、`job.run`、`callback.create` 等新探索工具，工作簿、發布與讀取類工具保持可用。判定順序為 `time_reserve` → `turn_wall_clock` → `turn_model_calls`，以首次實際觀測進入者為準，不論是否設定本欄位，准入與工具檢查都用同一順序（[V27 規格](../docs/superpowers/specs/2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.3）；屬軟關閉，不中斷在途模型請求或工具，也不保證硬牆鐘封頂。進入當下即寫入 `solver.closure` 審計並計入 `closuresSinceReview`；`progress.jsonl` 只輸出有限數值的 `turnElapsedMs`／`closureAfterTurnMs`。`eval-*` 範例檔中只有 `eval-primary` 設定此欄位。
 
 ### 收束期准入上限（`budget.solverClosureGraceCalls`／`budget.solverClosureGraceMs`）
 
-兩個可選整數，範圍分別為 `1..20` 次與 `1000..600000` 毫秒，各自省略即停用該項；沒有任何收束觸發條件時不起作用。domain-solver 進入 closure 後，host 在每次 `model.call` 准入時檢查，先達到任一上限者生效：該次准入被拒、子會話停止、父會話的等待釋放（背景派發另喚醒父會話一次）。首次觸發 closure 的那次呼叫照常准入且不計次；只在准入時判斷，不中斷在途模型請求。已發布的工件與工作簿保留，審計為 `solver.closure.cap` 與 `solver.closure.cap.wake`，不計入 `maxChildReliabilityStops`。
+兩個可選整數，範圍分別為 `1..20` 次與 `1000..600000` 毫秒，各自省略即停用該項；沒有任何收束觸發條件時不起作用。domain-solver 進入 closure 後，host 在每次 `model.call` 准入時檢查，先達到任一上限者生效：該次准入被拒、子會話停止、父會話的等待釋放（背景派發另喚醒父會話一次）。首次觸發 closure 的那次呼叫照常准入且不計次；壓縮請求不消耗也不觸發次數上限，但仍受毫秒上限約束；只在准入時判斷，不中斷在途模型請求。已發布的工件與工作簿保留，審計為 `solver.closure.cap` 與 `solver.closure.cap.wake`，不計入 `maxChildReliabilityStops`。
 
 ### 軟檢查點交接（`budget.solverCheckpoint*`）
 

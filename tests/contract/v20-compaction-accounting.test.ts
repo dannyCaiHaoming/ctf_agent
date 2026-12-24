@@ -413,6 +413,40 @@ describe('V20 D4: the admission gate puts a saturated domain-solver into closure
   });
 });
 
+describe('V27 §3.3.2: a compaction is no turn call but stays inside the global and time limits', () => {
+  const compaction = { requestKind: 'compaction' };
+  const turnCalls = (f: ReturnType<typeof fixture>) => f.service.executionSnapshot().find(e => e.childID === 'sx')!.modelCalls;
+  const triggers = (f: ReturnType<typeof fixture>) => f.closures().map(r => (r.detail as any).trigger);
+
+  it('uses an admission number and a call record, not a turn call; an unknown kind still counts', async () => {
+    const f = fixture({ solverClosureAfterModelCalls: 2 });
+    await f.dispatch('sx');
+    await f.modelCall('sx');
+    expect(await f.modelCall('sx', compaction)).toMatchObject({ admitNo: 2 });
+    expect(await f.modelCall('sx', compaction)).toMatchObject({ admitNo: 3 });
+    expect([turnCalls(f), f.service.admitted, f.service.modelCallSnapshot().length]).toEqual([1, 3, 3]);
+    expect(triggers(f)).toEqual([]);
+    await f.modelCall('sx', { requestKind: 'mystery' });
+    expect(turnCalls(f)).toBe(2);
+    expect(triggers(f)).toEqual(['turn_model_calls']);
+  });
+
+  it('is refused by the exhausted run-wide call budget like any other call', async () => {
+    const f = fixture({ maxModelCalls: 2 });
+    await f.dispatch('sx');
+    await f.modelCall('sx'); await f.modelCall('sx', compaction);
+    await expect(f.modelCall('sx', compaction)).rejects.toThrow('budget');
+    expect(f.service.admitted).toBe(2);
+  });
+
+  it('still observes the timed triggers, and never context_pressure', async () => {
+    const f = fixture({ solverClosureReserveMs: 60 * 60_000, solverClosureAfterModelCalls: 1, contextClosureMinOutputTokens: 4096 });
+    await f.dispatch('sx');
+    await f.modelCall('sx', { ...compaction, ...f.observed(512) });
+    expect(triggers(f)).toEqual(['time_reserve']);
+  });
+});
+
 describe('V20 D5: a saturated, never-compacted session is not resumed by task_id', () => {
   const DENIAL = 'denied: dispatch: session context saturated: engine output limit at or below contextClosureMinOutputTokens and no compaction since. dispatch a fresh session without task_id';
 

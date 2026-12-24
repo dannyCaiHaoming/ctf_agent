@@ -313,6 +313,65 @@ describe('r26 http.batch fan-out', () => {
     expect(names).not.toContain('x-custom-mixed');
   });
 });
+// ---------------------------------------------------------------- V27 §3.3.5 http.batch settled experiments
+
+describe('V27 §3.3.5: an http.batch timeout counts as an experiment only after an HTTP attempt started', () => {
+  const HANG = () => new Promise<string[]>(() => {}), OK = async () => ['127.0.0.1'];
+  /** Nothing listens on this loopback address, so a started connection is refused. */
+  const REFUSED = async () => ['127.0.0.2'];
+  /** `lookups` answers the DNS queries in order (item order, then redirect hops); the last one repeats. */
+  async function setup(lookups: Array<() => Promise<string[]>>, handler: RequestListener, budget: object = {}) {
+    const { port } = await listenHttp(temp, handler);
+    const target = `http://fixture.test:${port}`;
+    let n = 0;
+    const { service: c, dispatchSync } = createControlFixture(temp, { runId: 'run-batch-exp', store: false, dispatchTranscript: true, expiresInMs: 60_000,
+      budget: { maxModelCalls: 50, maxObservableTokens: 10_000, maxToolJobs: 20, allowHttpBatch: true, ...budget }, challenges: [{ id: 'X', target }],
+      createHttpTools: options => createHttpTools({ ...options, resolve: () => lookups[Math.min(n++, lookups.length - 1)]!() }) });
+    await dispatchSync('a', 'domain-solver', 'X');
+    const send = async (paths: string[], timeoutMs = 150) => (await batch(c, 'a', paths.map(path => ({ url: `${target}${path}`, follow_redirects: true })), 'b1', timeoutMs)).results.map(r => r.status ?? r.error);
+    const facts = () => ({ experiments: internalsOf(c).settledExperiments.length, hops: c.httpLedgerSnapshot().challenges[0]!.hops });
+    return { c, target, send, facts };
+  }
+  const answer: RequestListener = (req, res) => {
+    if (req.url === '/hang') return;
+    if (req.url === '/redirect') { res.writeHead(302, { location: '/next' }); res.end(); return; }
+    res.writeHead(200); res.end('ok');
+  };
+
+  it.each<[string, Array<() => Promise<string[]>>, string[], Array<number | string>, number, number]>([
+    ['every item still in DNS: none', [HANG], ['/a', '/b'], ['timeout', 'timeout'], 0, 0],
+    ['one started item without a response: one', [OK, HANG], ['/hang', '/b'], ['timeout', 'timeout'], 1, 1],
+    ['one answer beside an unsent item: one', [OK, HANG], ['/a', '/b'], [200, 'timeout'], 1, 1],
+    ['a refused connection beside an unsent item: none', [REFUSED, HANG], ['/a', '/b'], ['connection refused', 'timeout'], 1, 0],
+    ['a redirect whose second hop is still in DNS keeps the started fact: one', [OK, HANG], ['/redirect', '/b'], ['timeout', 'timeout'], 1, 1]
+  ])('%s', async (_label, lookups, paths, results, started, experiments) => {
+    const f = await setup(lookups, answer);
+    expect(await f.send(paths)).toEqual(results);
+    // The original onHop side effect (the hop ledger) sees every started hop as before.
+    expect(f.facts()).toMatchObject({ experiments, hops: { started } });
+    expect(JSON.stringify([f.c.resourceSnapshot(), f.c.audit])).not.toContain('opStarted');
+  });
+
+  it('every hop refused at admission: none, and the refusals are still recorded', async () => {
+    const f = await setup([OK], answer, { httpBurst: 1, httpRatePerSecond: 0.001 });
+    await f.c.handle('a', 'tool.execute', { tool: 'http.request', args: { url: `${f.target}/a` }, callID: 'one' });
+    expect(f.facts().experiments).toBe(1);
+    expect(await f.send(['/a', '/b'])).toEqual(['http rate', 'http rate']);
+    expect(f.facts()).toMatchObject({ experiments: 1, hops: { started: 1 } });
+  });
+
+  it('a started batch that is cancelled: none', async () => {
+    const arrived = deferred();
+    const f = await setup([OK], () => arrived.resolve());
+    const rpc = new AbortController();
+    const pending = f.c.handle('a', 'tool.execute', { tool: 'http.batch', args: { requests: [{ url: `${f.target}/a` }, { url: `${f.target}/b` }], timeout_ms: 5000 }, callID: 'b1' }, rpc.signal);
+    await arrived.promise;
+    rpc.abort();
+    await pending.catch(() => undefined);
+    await vi.waitFor(() => expect(f.c.audit.filter(a => a.op === 'tool.settled').map(a => (a.detail as { result: string }).result)).toEqual(['cancelled']));
+    expect(f.facts().experiments).toBe(0);
+  });
+});
 // ---------------------------------------------------------------- MVP-1 §2.2.1 http.batch timeout and 8-slot accounting
 
 const mvp1Control = (target: string) => createMvp1Control(temp, target);

@@ -125,6 +125,32 @@ describe('ResourceLedger：結算', () => {
     expect(f.ledger.settledOutput('j-ok', 'B', 'X')).toBeUndefined();
   });
 
+  it('http.batch 的 started 事實只交給實驗判定：指紋、審計、快照與 Resource 都不受影響，重複結算最多一次', () => {
+    const settle = (started?: boolean[]) => {
+      const f = setup();
+      const { execution } = f.child();
+      const call = f.resource('k1', 'http.batch', { execution: execution.ref });
+      f.ledger.setOutcome(call, { status: 'batch', results: ['timeout', 'timeout'] });
+      for (let i = 0; i < 2; i++) f.ledger.settleResource(call, 'timeout', undefined, undefined, undefined, undefined, started);
+      return { count: f.solver.experimentsSince('X', -1), detail: f.settledRecords().map(e => e.detail), snapshot: f.ledger.resourceSnapshot().map(r => ({ ...r, execution: 'e' })), keys: Object.keys(call).sort() };
+    };
+    const none = settle(), unsent = settle([false, false]), sent = settle([false, true]);
+    expect([none.count, unsent.count, sent.count]).toEqual([0, 0, 1]);
+    for (const other of [unsent, sent]) expect({ ...other, count: 0 }).toEqual(none);
+    expect(Object.keys(sent.snapshot[0]!).sort()).toEqual(['callID', 'challengeId', 'deadline', 'execution', 'outcome', 'result', 'run', 'sessionID', 'state', 'tool']);
+    expect(JSON.stringify([sent.snapshot, sent.detail])).not.toMatch(/started/i);
+  });
+
+  it('cleanup_unknown 後的遲到確認不因 started 補計實驗', () => {
+    const f = setup();
+    const { execution } = f.child();
+    const call = f.resource('k1', 'http.batch', { execution: execution.ref });
+    f.ledger.setOutcome(call, { status: 'batch', results: ['timeout'] });
+    f.ledger.settleResource(call, 'cleanup_unknown', undefined, undefined, undefined, undefined, [true]);
+    f.ledger.settleResource(call, 'timeout', undefined, undefined, undefined, undefined, [true]);
+    expect(f.solver.experimentsSince('X', -1)).toBe(0);
+  });
+
   it('resourceSnapshot 省略內部欄位並回傳淺複本，保留欄位順序', () => {
     const f = setup();
     const call = f.resource('k1', 'http.request', { familyFingerprint: 'fam', hadCleanupUnknown: true, background: true });

@@ -539,7 +539,7 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     freeze();
     const f = fixture(budget);
     const dispatched = (ref: string, at: number) => { internalsOf(f.service).executions.get(ref)!.dispatchedAt = at; };
-    const model = (session: string) => f.service.handle(session, 'model.call', {agent: 'domain-solver'}) as Promise<any>;
+    const model = (session: string, body: object = {}) => f.service.handle(session, 'model.call', {agent: 'domain-solver', ...body}) as Promise<any>;
     const check = (session: string, tool = 'job.run') => outcomeOf(f.before(session, tool));
     return {...f, dispatched, model, check};
   };
@@ -714,19 +714,59 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     expect(c.closures().map(r => (r.detail as any).trigger)).toEqual(['turn_wall_clock']);
   });
 
-  it('without solverClosureAfterTurnMs admit() keeps the previous model-call-only behaviour', async () => {
+  it('V27: admit() uses the same order without solverClosureAfterTurnMs — an active time reserve wins over reached model calls', async () => {
     const f = setup({solverClosureAfterModelCalls: 1, solverClosureReserveMs: 60000});
     f.dispatched('ex-sx', now - 24 * 3600000);
     f.service.bindings.get('sx')!.expiresAt = now + 30000;
-    await f.model('sx');
-    // admit() only checks turn_model_calls; the time reserve is observed at tool.before / context.prepare as before.
-    expect(f.closures().map(r => (r.detail as any).trigger)).toEqual(['turn_model_calls']);
-    const g = setup({solverClosureAfterModelCalls: 5});
+    expect(await f.model('sx')).toMatchObject({role: 'domain-solver'});
+    expect(f.closures().map(r => (r.detail as any).trigger)).toEqual(['time_reserve']);
+    expect(f.closures()[0]!.detail).toMatchObject({remainingMs: 30000, reserveMs: 60000});
+    // Outside the reserve the model-call trigger keeps its own reason, however old the turn is.
+    const g = setup({solverClosureAfterModelCalls: 2, solverClosureReserveMs: 60000});
     g.dispatched('ex-sx', now - 24 * 3600000);
     await g.model('sx');
     expect(await g.check('sx')).toBe('allowed');
     expect((await g.state('sx')).closure).toEqual({state: 'exploration', reason: null, stop: null, run_stop: null});
     expect(g.closures()).toHaveLength(0);
+    await g.model('sx');
+    expect(g.closures().map(r => (r.detail as any).trigger)).toEqual(['turn_model_calls']);
+  });
+
+  it('V27: the reserve alone is judged at admit(); the call that first triggers it is admitted and costs no grace', async () => {
+    const f = setup({solverClosureReserveMs: 60000, solverClosureGraceCalls: 2});
+    const binding = f.service.bindings.get('sx')!, closure = () => internalsOf(f.service).solverClosures.get('ex-sx');
+    binding.expiresAt = now + 60001;
+    await f.model('sx');
+    expect([f.closures().length, closure()!.state]).toEqual([0, 'exploration']);
+    binding.expiresAt = now + 60000;
+    expect(await f.model('sx')).toMatchObject({role: 'domain-solver'});
+    expect(f.closures().map(r => (r.detail as any).trigger)).toEqual(['time_reserve']);
+    expect(closure()).toMatchObject({state: 'closure', reason: 'time_reserve', closureCalls: 0});
+    await f.model('sx');
+    expect(closure()!.closureCalls).toBe(1);
+    expect(f.closures()).toHaveLength(1);
+  });
+
+  it('V27: context pressure is judged last; a missing dispatchedAt only skips the wall clock', async () => {
+    const saturated = {requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 1024};
+    const f = setup({solverClosureReserveMs: 60000, contextClosureMinOutputTokens: 4096});
+    f.service.bindings.get('sx')!.expiresAt = now + 30000;
+    await f.model('sx', saturated);
+    await f.model('sy', saturated);
+    expect(f.closures().map(r => [(r.detail as any).challengeId, (r.detail as any).trigger])).toEqual([['X', 'time_reserve'], ['Y', 'context_pressure']]);
+    // ex-sx has no dispatchedAt here.
+    const g = setup({solverClosureAfterTurnMs: 1, solverClosureAfterModelCalls: 1});
+    await g.model('sx');
+    expect(g.closures().map(r => (r.detail as any).trigger)).toEqual(['turn_model_calls']);
+  });
+
+  it('V27: an established closure keeps its reason when another trigger is reached at a later admit()', async () => {
+    const f = setup({solverClosureAfterModelCalls: 1, solverClosureReserveMs: 60000});
+    await f.model('sx');
+    f.service.bindings.get('sx')!.expiresAt = now + 30000;
+    await f.model('sx');
+    expect(f.closures().map(r => (r.detail as any).trigger)).toEqual(['turn_model_calls']);
+    expect((await f.state('sx')).closure).toMatchObject({state: 'closure', reason: 'turn_model_calls'});
   });
 
   it('records closuresSinceReview at entry (before hand-back), keeps it after hand-back and after isolation, and drives the V5-2 recommendation and assign warning', async () => {

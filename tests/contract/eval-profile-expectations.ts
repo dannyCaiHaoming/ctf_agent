@@ -1,4 +1,5 @@
-// Independent expectations for config/release-profile.eval-primary.example.json, shared by the V8–V13 contract tests.
+// Independent expectations for the frozen historical profiles config/release-profile.eval-primary.example.json and
+// config/release-profile.eval-long-checkpoint.example.json. Later capabilities go to eval-current, never into these values (V27 §3.2).
 // Written by hand and frozen: never derive a value here from the profile under test, or a wrong profile would confirm itself.
 
 /** The complete `budget` object, key for key. */
@@ -54,7 +55,7 @@ export const CLOSURE_CAP_EXPECTED = Object.freeze({
   allowHttpBodyPacing: false
 } as const);
 
-/** V22 §3.1: the complete `budget` of config/release-profile.eval-long-checkpoint.example.json, the only shipped profile with V20/V22 fields. */
+/** V22 §3.1: the complete `budget` of config/release-profile.eval-long-checkpoint.example.json, kept as the V22 checkpoint comparison. */
 export const EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET = Object.freeze({
   wallClockMs: 2_700_000,
   maxSteps: 300,

@@ -113,6 +113,6 @@ launcher 只送一次啟動訊息，並把「根會話連續兩次閒置」當�
 | 真實引擎 | [host-round-probe.ts](../../../tests/manual/host-round-probe.ts)：腳本化本地 provider 走完「有實驗 → 兩個空回合 → `no_progress`」，每則回合訊息恰好送達一次 |
 | 回歸 | typecheck、全部測試、build、兩個 Python self-test、引擎探針通過；lint 基線不調高 |
 
-已知限制：`http.batch` 整批逾時時，未送出的項目也記為逾時，因此會算作實驗。
+已知限制（V27 已修）：原本 `http.batch` 整批逾時時，未送出的項目也記為逾時，因此會算作實驗。現在只有已啟動 HTTP 嘗試的逾時項才算（[V27 規格](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.3）；`http.request` 在 DNS 階段逾時仍算一次，是保留的已知邊界。
 
 未驗證：真實模型收到回合訊息後是否派出有判別力的實驗、額外 token 成本與解題率。需要使用者另行授權，並與 `35a511b` 對照。

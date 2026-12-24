@@ -90,7 +90,7 @@
 - 摘要由模型產生，可能遺漏；可信事實仍以工作簿與 artifact 為準。
 - 壓縮次數、摘要品質、快取成本與解題率需要另行授權的真實 run 才能判斷。
 - 摘要格式錯時引擎自行重試一次；仍失敗則按 provider 錯誤處理：child 在隔離額度內可重派，root 會停止整個 run。
-- 壓縮呼叫計入模型呼叫總數、角色呼叫上限與收束寬限次數。
+- 壓縮呼叫計入全域模型呼叫總數、觀察 token 與用量記帳。自 V27 起不再計入回合呼叫數、`staticAnalystMaxModelCalls` 與 `solverClosureGraceCalls`，也不觸發 `turn_model_calls`；`solverClosureGraceMs`、時間觸發與唯一 execution 檢查仍適用（[V27 規格](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.3）。
 - `context_pressure` 收束與其他非 `time_reserve` 收束一樣，計入 Critic 複核建議。
 - 探針的 host 模式以 Coordinator 會話執行；`domain-solver` 閘門與續接拒絕只有契約測試覆蓋。
 - 大型工具輸出改存 artifact、reasoning 強度調整不在本輪。
