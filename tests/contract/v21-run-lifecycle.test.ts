@@ -780,3 +780,67 @@ describe('V21 legacy compatibility', () => {
     expect(events.find((e: any) => e.op === 'stop.gate').facts).toMatchObject({ action: 'continue', reason: 'blocked', sequence: 1 });
   });
 });
+
+describe('V26.4: round decisions with a 180 s dispatch reserve', () => {
+  const EXHAUSTED = { action: 'end', endReason: 'time_exhausted' }, EXPLORE = { action: 'open_round', mode: 'explore' }, CLOSING = { action: 'open_round', mode: 'closing' };
+  /** The closure reserves of eval-long-soft; the round floor is the dispatch reserve. */
+  const SOFT = { minDispatchRemainingMs: 180_000, solverClosureReserveMs: 180_000, solverClosureNoCandidateReserveMs: 60_000 };
+  /** Spec §2.3, by remaining ms: without a candidate or package, with an unprocessed candidate, and the latter once the closing round is used. */
+  const TABLE = [
+    [29_999, EXHAUSTED, EXHAUSTED, EXHAUSTED],
+    [30_000, EXHAUSTED, CLOSING, EXHAUSTED],
+    [114_000, EXHAUSTED, CLOSING, EXHAUSTED],
+    [179_999, EXHAUSTED, CLOSING, EXHAUSTED],
+    [180_000, EXPLORE, CLOSING, EXHAUSTED],
+    [180_001, EXPLORE, EXPLORE, EXPLORE]
+  ] as const;
+  const soft = (budget: Partial<RunBudget> = SOFT) => fixture({ challenges: ['X'], budget });
+  /** Ends the round with exactly `ms` left. */
+  const roundAt = (f: Fixture, ms: number) => f.round(internalsOf(f.service).options.expiresAt - ms);
+  const withCandidate = async () => { const f = soft(); await noteOf(f, 'solver-x', 'candidate', 'synthetic candidate'); return f; };
+
+  it('the floor alone: strictly below 180000 the time is short, exactly 180000 is enough while no reserve is active', () => {
+    const at = (remainingMs: number, patch: Partial<RoundFacts> = {}) => decide({ remainingMs, minDispatchRemainingMs: 180_000, ...patch });
+    for (const ms of [114_000, 179_999]) {
+      expect(at(ms)).toEqual(EXHAUSTED);
+      expect(at(ms, { hasUnprocessedCandidate: true })).toEqual(CLOSING);
+      expect(at(ms, { hasUnprocessedCandidate: true, closingRoundUsed: true })).toEqual(EXHAUSTED);
+    }
+    for (const ms of [180_000, 180_001]) for (const hasUnprocessedCandidate of [false, true]) expect(at(ms, { hasUnprocessedCandidate })).toEqual(EXPLORE);
+  });
+
+  it.each(TABLE)('host facts with %i ms left follow the full reserve table', async (ms, none, candidate, closingUsed) => {
+    expect(roundAt(soft(), ms)).toMatchObject(none);
+    expect(roundAt(await withCandidate(), ms)).toMatchObject(candidate);
+    const used = await withCandidate();
+    expect(roundAt(used, 100_000)).toMatchObject(CLOSING);
+    used.settle('solver-x', 'http.request', 'completed'); // Keeps no_progress out of the second decision.
+    expect(roundAt(used, ms)).toMatchObject(closingUsed);
+  });
+
+  it('a published package that was already processed applies the full reserve but opens no closing round', async () => {
+    const published = async (processed: boolean) => {
+      const f = fixture({ challenges: ['X'], budget: SOFT, judges: { X: judge() } });
+      const execution = internalsOf(f.service).executions.get('ex-solver-x')!;
+      execution.state = 'running'; // Publishing needs a running execution; the fixture's are finished.
+      await f.call('solver-x', 'workspace.write', { path: 'work/candidate.txt', content: 'candidate' });
+      const { ref } = await f.call('solver-x', 'artifact.publish', { source: 'file', path: 'work/candidate.txt' });
+      const { version } = await f.call('solver-x', 'package.publish', { candidate: { ref, start: 0, end: 9 }, files: [], extraction: 'all', premises: [] });
+      execution.state = 'completed';
+      if (processed) record(f, { judge: 'judge', version, state: 'confirmed', rejection: 'wrong_answer' });
+      return f;
+    };
+    expect(roundAt(await published(false), 180_000)).toMatchObject(CLOSING);
+    for (const ms of [30_000, 114_000, 179_999, 180_000]) expect(roundAt(await published(true), ms), String(ms)).toEqual(EXHAUSTED);
+    expect(roundAt(await published(true), 180_001)).toMatchObject(EXPLORE);
+  });
+
+  it('without the key the host still passes the 60 s fallback, and only the explicit 180000 moves the floor', () => {
+    expect(roundAt(soft({}), 59_999)).toEqual(EXHAUSTED);
+    for (const ms of [60_000, 114_000, 179_999]) {
+      expect(roundAt(soft({}), ms), String(ms)).toMatchObject(EXPLORE);
+      expect(roundAt(soft({ minDispatchRemainingMs: 180_000 }), ms), String(ms)).toEqual(EXHAUSTED);
+    }
+    expect(roundAt(soft({ minDispatchRemainingMs: 180_000 }), 180_000)).toMatchObject(EXPLORE);
+  });
+});

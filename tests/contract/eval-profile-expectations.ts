@@ -86,3 +86,31 @@ export const EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET = Object.freeze({
   maxProviderRetries: 3,
   maxChildReliabilityStops: 6
 } as const);
+
+/** V26.4 §2.1: the four keys that set eval-long-soft apart from eval-long; `--eval-tier long-soft` writes the same four. */
+export const EVAL_LONG_SOFT_ADDED_BUDGET = Object.freeze({
+  solverCheckpointAfterModelCalls: 12,
+  solverCheckpointAfterTurnMs: 600_000,
+  solverCheckpointOnCompactionWithoutWorkbook: true,
+  minDispatchRemainingMs: 180_000
+} as const);
+
+/** V26.4 §2.1: the complete `budget` of config/release-profile.eval-long-soft.example.json, 16 keys. */
+export const EVAL_LONG_SOFT_EXPECTED_BUDGET = Object.freeze({
+  wallClockMs: 2_700_000,
+  maxSteps: 300,
+  maxToolJobs: 48,
+  maxObservableTokens: 3_500_000,
+  allowHttpBatch: true,
+  allowCallbackRespond: true,
+  allowCallbackHttpStatic: true,
+  callbackMaxActivePerSession: 6,
+  solverStagnationThreshold: 4,
+  solverClosureReserveMs: 180_000,
+  solverClosureNoCandidateReserveMs: 60_000,
+  solverClosureAfterModelCalls: 24,
+  solverCheckpointAfterModelCalls: 12,
+  solverCheckpointAfterTurnMs: 600_000,
+  solverCheckpointOnCompactionWithoutWorkbook: true,
+  minDispatchRemainingMs: 180_000
+} as const);

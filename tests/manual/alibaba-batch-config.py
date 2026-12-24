@@ -48,6 +48,17 @@ EVAL_TIERS = {
     'smoke': {'deadline': 15, 'max_steps': 80, 'max_tool_jobs': 12, 'max_tokens': 400000},
     'standard': {'deadline': 30, 'max_steps': 200, 'max_tool_jobs': 32, 'max_tokens': 2000000},
     'long': {'deadline': 45, 'max_steps': 300, 'max_tool_jobs': 48, 'max_tokens': 3500000},
+    'long-soft': {'deadline': 45, 'max_steps': 300, 'max_tool_jobs': 48, 'max_tokens': 3500000},
+}
+# V26.4: budget keys a tier writes on top of the shared template, only when that tier is chosen explicitly. The profile loader
+# requires minDispatchRemainingMs strictly below the run deadline, so generate() refuses such a tier up front when it is not.
+EVAL_TIER_EXTRA_BUDGETS = {
+    'long-soft': {
+        'solverCheckpointAfterModelCalls': 12,
+        'solverCheckpointAfterTurnMs': 600000,
+        'solverCheckpointOnCompactionWithoutWorkbook': True,
+        'minDispatchRemainingMs': 180000,
+    },
 }
 # Linux callback pinning: each pinned slot gets one /24 from this pool; its first host is the callback gateway.
 CALLBACK_SUBNET_POOL = ipaddress.IPv4Network('172.20.0.0/14')
@@ -962,6 +973,54 @@ def self_test():
                     raise AssertionError(f'{label} was accepted')
                 assert not target.exists(), label
 
+            # V26.4: long-soft is its own arm, so it stays out of the single-variable closure comparison above. With the resolver's four
+            # limits and no room for the output floor, the generated budget is exactly the shipped example.
+            soft_extra = {'solverCheckpointAfterModelCalls': 12, 'solverCheckpointAfterTurnMs': 600000,
+                          'solverCheckpointOnCompactionWithoutWorkbook': True, 'minDispatchRemainingMs': 180000}
+            soft_values = resolve_cli_budgets(argparse.Namespace(
+                deadline_min=None, max_steps=None, max_tool_jobs=None, max_observable_tokens=None, eval_tier='long-soft'))
+            assert soft_values == {'deadline': 45, 'max_steps': 300, 'max_tool_jobs': 48, 'max_tokens': 3500000}, soft_values
+
+            def generate_tier(label, tier, deadline, **kwargs):
+                target = Path(external) / f'tier-{label}'
+                generate(target, ['synthetic'], model, deadline, soft_values['max_tokens'], 'enabled', tasks=tasks,
+                         platform_name='macos', listening_ports_fn=lambda: set(), eval_tier=tier,
+                         max_steps=soft_values['max_steps'], max_tool_jobs=soft_values['max_tool_jobs'], **kwargs)
+                return (target, json.loads((target / 'configs/synthetic.profile.json').read_text())['budget'],
+                        json.loads((target / 'batch-meta.json').read_text()))
+
+            soft, soft_budget, soft_meta = generate_tier('soft', 'long-soft', soft_values['deadline'], output_limit=4096)
+            assert soft_budget == read_json(REPO / 'config/release-profile.eval-long-soft.example.json')['budget'], soft_budget
+            assert soft_meta['evalTier'] == 'long-soft' and soft_meta['tierBudgetOverrides'] == soft_extra, soft_meta
+            result = check_batch(soft, compose_config_fn=fake_render)
+            assert result['passed'], f'long-soft check_batch failed: {result}'
+            for label, raw, effective in (('b48', '48', 48), ('off', 'off', None)):
+                _, budget, meta = generate_tier(f'soft-{label}', 'long-soft', 45, output_limit=4096, solver_closure_after_model_calls=raw)
+                expected_budget = {**soft_budget, 'solverClosureAfterModelCalls': effective}
+                if effective is None:
+                    del expected_budget['solverClosureAfterModelCalls']
+                assert budget == expected_budget, budget
+                assert meta['tierBudgetOverrides'] == soft_extra and meta['solverClosureAfterModelCalls'] == effective, meta
+            _, budget, _ = generate_tier('soft-edge', 'long-soft', 180001 / 60000)
+            assert budget['wallClockMs'] == 180001 and budget['contextClosureMinOutputTokens'] == 4096, budget
+            # The same short deadline stays accepted by every other tier and by custom, which carry none of the extra keys.
+            for tier in (None, 'baseline', 'smoke', 'standard', 'long'):
+                _, budget, meta = generate_tier(f'short-{tier}', tier, 1.9)
+                assert budget['wallClockMs'] == 114000 and not set(soft_extra) & set(budget), (tier, budget)
+                assert 'tierBudgetOverrides' not in meta, (tier, meta)
+            for label, bad in (('114000', 1.9), ('179999', 179999 / 60000), ('180000', 3), ('zero', 0), ('negative', -45), ('bool', True),
+                               ('text', '45'), ('nan', math.nan), ('inf', math.inf), ('unsafe', (JS_MAX_SAFE_INTEGER + 1) / 60000)):
+                target = Path(external) / f'tier-refused-{label}'
+                try:
+                    # A tasks path that does not exist shows that the refusal comes before any task is read.
+                    generate(target, ['synthetic'], model, bad, 3500000, 'enabled', tasks=Path(external) / 'absent-tasks',
+                             platform_name='macos', listening_ports_fn=lambda: set(), eval_tier='long-soft')
+                except ValueError as exc:
+                    assert str(exc) == 'invalid_budget', (label, exc)
+                else:
+                    raise AssertionError(f'long-soft deadline {label} was accepted')
+                assert not target.exists(), label
+
         # V19 Batch 2b: context-limit precedence, template fail-closed, metadata consistency and CLI errors.
         assert DEFAULT_CONTEXT_LIMIT == 128000
         assert CONTEXT_LIMIT_SOURCES == ('cli_override', 'template_exact', 'fallback_default')
@@ -1379,6 +1438,12 @@ def generate(
         raise ValueError('invalid_budget')
     if eval_tier is not None and eval_tier not in EVAL_TIERS:
         raise ValueError('invalid_eval_tier')
+    tier_overrides = EVAL_TIER_EXTRA_BUDGETS.get(eval_tier, {})
+    if tier_overrides:
+        # Only tiers with extra keys get the stricter deadline rule; every other tier and custom keep the check above as it is.
+        deadline_ms = round(deadline * 60000)
+        if not _is_safe_positive_int(deadline_ms) or deadline_ms <= tier_overrides['minDispatchRemainingMs']:
+            raise ValueError('invalid_budget')
     parsed_closure = parse_solver_closure_calls(solver_closure_after_model_calls)
     parsed_context_limit = parse_context_limit(context_limit)
     service_overrides = service_overrides or {}
@@ -1425,6 +1490,7 @@ def generate(
         resolved.append((key, task, compose, svc_name, container_port, structure, primary['image']))
 
     template = read_json(PROFILE_TEMPLATE)
+    template['budget'].update(tier_overrides)
     # Single-variable closure arm: only budget.solverClosureAfterModelCalls changes; every other field stays.
     if parsed_closure == 'off':
         template['budget'].pop('solverClosureAfterModelCalls', None)
@@ -1562,6 +1628,7 @@ def generate(
         'maxToolJobs': max_tool_jobs, 'maxObservableTokensPerRun': max_tokens,
         'evalTier': eval_tier if eval_tier is not None else 'custom',
         'solverClosureAfterModelCalls': profile_closure_effective,
+        **({'tierBudgetOverrides': dict(tier_overrides)} if tier_overrides else {}),
         'slots': slots,
         'judge': {'module': 'judges/alibaba.mts', 'export': 'createAlibabaExactJudge'},
     }, batch / 'batch-meta.json')
@@ -1875,7 +1942,9 @@ def main():
     parser.add_argument('--max-steps', type=int, default=None, help='default 200, or the --eval-tier value')
     parser.add_argument('--max-tool-jobs', type=int, default=None, help='default 32, or the --eval-tier value')
     parser.add_argument('--eval-tier', choices=list(EVAL_TIERS), default=None,
-                        help='fill budgets not given explicitly from config/release-profile.eval-<tier>.example.json values')
+                        help='fill budgets not given explicitly from config/release-profile.eval-<tier>.example.json values; '
+                             'long-soft (explicit choice only) also writes the soft checkpoint reminders and minDispatchRemainingMs 180000, '
+                             'so its effective deadline must be above 180000 ms')
     parser.add_argument('--solver-closure-after-model-calls', default=None,
                         help='1..9007199254740991, or off to remove the field (default: keep the template value)')
     parser.add_argument('--output-limit', type=int, default=32000)

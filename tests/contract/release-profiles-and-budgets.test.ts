@@ -22,7 +22,7 @@ import {
 import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { extractModelContextLimits, launch } from '../../apps/launcher/src/launch.js';
 import { effectiveModelReliability, MAX_TIMER_MS } from '../../apps/launcher/src/model-reliability.js';
-import { CLOSURE_CAP_EXPECTED, EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET, EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
+import { CLOSURE_CAP_EXPECTED, EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET, EVAL_LONG_SOFT_ADDED_BUDGET, EVAL_LONG_SOFT_EXPECTED_BUDGET, EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createStubService, storeIn } from './helpers/bound-service.js';
 import { internalsOf } from './helpers/control-service-internals.js';
@@ -970,7 +970,7 @@ describe('V27: frozen historical profiles and usable shipped examples', () => {
   });
 
   it('the usable examples include the two frozen comparisons and eval-current', () => {
-    expect(named.map(name => `config/${name}`)).toEqual(expect.arrayContaining(['eval-primary', 'eval-long-checkpoint', 'eval-current'].map(examplePath)));
+    expect(named.map(name => `config/${name}`)).toEqual(expect.arrayContaining(['eval-primary', 'eval-long-checkpoint', 'eval-long-soft', 'eval-current'].map(examplePath)));
     for (const name of RETIRED_PROFILES) expect(existsSync(join(REPO, 'config', name)), name).toBe(true);
   });
 
@@ -1037,5 +1037,73 @@ describe('V27: eval-current enables the implemented capabilities', () => {
   it('config/README.md calls it a suggested template, not an authorization, and keeps the historical profiles frozen', () => {
     const section = readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n').find(line => line.startsWith('`eval-current`'))!;
     for (const text of ['release-profile.eval-current.example.json', '當前建議範本', '不是執行授權', '歷史凍結基線']) expect(section, text).toContain(text);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// V26.4: eval-long-soft is eval-long plus three soft checkpoint reminders and a 180 s dispatch reserve.
+
+describe('V26.4: eval-long-soft', () => {
+  const read = () => readJson(examplePath('eval-long-soft'));
+  /** The example budget in a synthetic profile; `start` counts on a scripted engine whose root answers at once. */
+  function softProfile(budget: Record<string, unknown> = {}) {
+    const p = syntheticProfile({ profileId: 'synthetic-eval-long-soft', base: read().budget, budget, deployment: read().deployment }), runsRoot = join(p.dir, 'runs');
+    return { ...p, runsRoot, start: (deadlineMs?: number) => launch({ profile: p.file, runsRoot, runId: 'r1', allowHostJobs: true, toolImage: undefined, ...(deadlineMs === undefined ? {} : { deadlineMs }) }) };
+  }
+
+  it('is exactly the frozen 16-key budget and differs from eval-long only in its id and the four added keys', async () => {
+    const soft = read(), long = readJson(examplePath('eval-long'));
+    expect(soft.budget).toEqual(EVAL_LONG_SOFT_EXPECTED_BUDGET);
+    expect(Object.keys(soft.budget)).toHaveLength(16);
+    expect(soft.budget).toEqual({ ...long.budget, ...EVAL_LONG_SOFT_ADDED_BUDGET });
+    for (const key of Object.keys(EVAL_LONG_SOFT_ADDED_BUDGET)) expect(long.budget, key).not.toHaveProperty(key);
+    expect({ ...soft, profileId: long.profileId, budget: long.budget }).toEqual(long);
+    expect(validate(schema, soft)).toEqual([]);
+    await expect(loadReleaseProfile(join(REPO, examplePath('eval-long-soft')))).resolves.toMatchObject({ profileId: 'eval-long-soft-local-docker', budget: EVAL_LONG_SOFT_EXPECTED_BUDGET });
+  });
+
+  it('leaves out every key that would escalate a reminder, observe heavy reasoning, time out a model or raise the output floor', () => {
+    const { budget } = read();
+    for (const key of ['solverCheckpointGraceCalls', 'heavyReasoningStepMs', 'heavyReasoningStepTokens', 'solverCheckpointHeavyReasoningStreak', 'solverCheckpointHeavyReasoningTotalMs',
+      'modelRequestTimeoutMs', 'modelHeaderTimeoutMs', 'modelStreamIdleTimeoutMs', 'modelReasoningTimeoutMs', 'maxProviderRetries', 'maxChildReliabilityStops',
+      'solverClosureGraceCalls', 'solverClosureGraceMs', 'contextClosureMinOutputTokens']) expect(budget, key).not.toHaveProperty(key);
+  });
+
+  it('its related values fit together: the reminder comes before the closure and the reserve inside the time limit', () => {
+    const { budget } = read();
+    expect([hardeningBudgetError(budget), checkpointAndReasoningBudgetError(budget), concurrencyBudgetError(budget)]).toEqual([undefined, undefined, undefined]);
+    expect(budget.solverCheckpointAfterModelCalls).toBeLessThan(budget.solverClosureAfterModelCalls);
+    expect(dispatchReserveFits(180_000, 2_700_000)).toBe(true);
+    expect(dispatchReserveFits(budget.minDispatchRemainingMs, budget.wallClockMs)).toBe(true);
+  });
+
+  it('the loader accepts a time limit only above 180000 ms', async () => {
+    for (const wallClockMs of [114_000, 179_999, 180_000]) await expect(loadReleaseProfile(softProfile({ wallClockMs }).file), String(wallClockMs)).rejects.toThrow('invalid budget.minDispatchRemainingMs');
+    expect((await loadReleaseProfile(softProfile({ wallClockMs: 180_001 }).file)).budget).toMatchObject({ wallClockMs: 180_001, ...EVAL_LONG_SOFT_ADDED_BUDGET });
+  });
+
+  it.each([114_000, 179_999, 180_000])('launch() refuses a deadlineMs override of %i before any RPC, directory or engine', async deadlineMs => {
+    const p = softProfile();
+    expect(await messageOf(p.start(deadlineMs))).toBe('blocked_configuration: budget.minDispatchRemainingMs must be below the run deadline');
+    expect([rpcStart.calls, fakeBridge.start.mock.calls.length, existsSync(p.runsRoot)]).toEqual([0, 0, false]);
+  });
+
+  it.each([['the profile limit', undefined], ['180001 ms', 180_001]])('launch() under %s hands the four keys and closure 24 to the ControlService', async (_name, deadlineMs) => {
+    const seen = answeringEngine(), p = softProfile();
+    mkdirSync(p.runsRoot);
+    expect(await p.start(deadlineMs)).toMatchObject({ code: 0, status: 'completed' });
+    const { budget } = internalsOf(seen()).options;
+    expect(budget).toMatchObject({ ...EVAL_LONG_SOFT_ADDED_BUDGET, solverClosureAfterModelCalls: 24, solverClosureReserveMs: 180_000, solverClosureNoCandidateReserveMs: 60_000 });
+    expect(budget.solverCheckpointGraceCalls).toBeUndefined();
+  }, 30_000);
+
+  it('config/README.md documents it as an explicit choice with its time limit, next to the --eval-tier list', () => {
+    const lines = readFileSync(join(REPO, 'config', 'README.md'), 'utf8').split('\n'), at = (name: string) => lines.findIndex(line => line.startsWith(`\`${name}\``));
+    expect(at('eval-long-checkpoint')).toBeLessThan(at('eval-long-soft'));
+    expect(at('eval-long-soft')).toBeLessThan(at('eval-current'));
+    const section = lines.slice(at('eval-long-soft'), at('eval-current')).join('\n');
+    for (const text of ['release-profile.eval-long-soft.example.json', 'eval-long-soft-local-docker', '--eval-tier long-soft', '不是執行授權', '180000 ms', 'invalid_budget',
+      ...Object.keys(EVAL_LONG_SOFT_ADDED_BUDGET)]) expect(section, text).toContain(text);
+    expect(lines.find(line => line.includes('--eval-tier {baseline,smoke,standard,long}'))).toContain('`long-soft`');
   });
 });

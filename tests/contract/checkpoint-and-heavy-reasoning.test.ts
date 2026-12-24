@@ -10,6 +10,7 @@ import { projectAudit } from '../../apps/launcher/src/progress/audit-projection.
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 import { buildControlService } from './helpers/control-service-harness.js';
+import { EVAL_LONG_SOFT_EXPECTED_BUDGET } from './eval-profile-expectations.js';
 
 /**
  * V22 §3.2 / §3.3 host side: the soft hand-off checkpoint of a domain-solver execution (due, presented, grace, closure) and the heavy reasoning
@@ -654,5 +655,92 @@ describe('V22 §3.2 / §3.5: hand-over facts and the progress projection', () =>
     expect(event('solver.closure', { execution: 'ex-1' }).facts).toEqual({ execution: 'ex-1' });
     expect(event('solver.closure.cap', bad).facts ?? {}).not.toHaveProperty('closureReason');
     expect(event('model.settled', bad).facts).not.toHaveProperty('timeoutSource');
+  });
+});
+
+describe('V26.4: the eval-long-soft reminder ahead of the closure at 24 calls', () => {
+  const { wallClockMs: _limit, maxSteps: _steps, ...SOFT } = EVAL_LONG_SOFT_EXPECTED_BUDGET;
+  const { solverClosureAfterModelCalls: _closure, ...REMINDER_ONLY } = SOFT;
+  type F = ReturnType<typeof fixture>;
+  const calls = async (f: F, count: number) => { for (let i = 0; i < count; i++) await f.call('sx'); };
+  const reasons = (f: F) => f.audit('solver.checkpoint').map(d => d.reason);
+
+  it('call 12 is due, only a call that carries the projection presents it, nothing escalates, and call 24 still enters the original closure', async () => {
+    const f = fixture(SOFT);
+    const ref = await f.dispatch('sx');
+    await calls(f, 11);
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    await calls(f, 1);
+    expect(f.audit('solver.checkpoint')).toEqual([expect.objectContaining({ execution: ref, reason: 'turn_model_calls', primaryCalls: 12 })]);
+    const due = await f.project('sx');
+    expect(due.payload.state.checkpoint).toMatchObject({ due: true, reason: 'turn_model_calls', primary_calls: 12 });
+    expect(due.payload.state.checkpoint).not.toHaveProperty('grace_calls_remaining');
+    await calls(f, 1);
+    expect(f.audit('solver.checkpoint.presented')).toEqual([]);
+    await f.call('sx', { contextDeliveries: [due.delivery] });
+    expect(f.audit('solver.checkpoint.presented')).toEqual([{ challengeId: 'X', execution: ref, admitNo: 14, reason: 'turn_model_calls' }]);
+    await calls(f, 9);
+    expect(f.audit('solver.closure')).toEqual([]);
+    expect(await f.before('sx', 'job.run')).toMatchObject({ allowed: true });
+    expect((await f.project('sx')).payload.state).toMatchObject({ checkpoint: { due: true, primary_calls: 23 }, closure: { state: 'exploration' } });
+    await calls(f, 1);
+    expect(f.audit('solver.closure')).toEqual([expect.objectContaining({ execution: ref, trigger: 'turn_model_calls', modelCalls: 24 })]);
+    const { state } = (await f.project('sx')).payload;
+    expect(state.closure).toMatchObject({ state: 'closure', reason: 'turn_model_calls' });
+    expect(state).not.toHaveProperty('checkpoint');
+    await expect(f.before('sx', 'job.run')).rejects.toThrow('solver closure');
+    expect([f.audit('solver.checkpoint').length, f.audit('solver.checkpoint.presented').length]).toEqual([1, 1]);
+  });
+
+  it('counterexamples: a reminder at the same 24 calls, or an earlier time_reserve closure, is never raised', async () => {
+    const same = fixture({ ...SOFT, solverCheckpointAfterModelCalls: 24 });
+    await same.dispatch('sx');
+    await calls(same, 25);
+    expect(same.audit('solver.closure').map(d => d.trigger)).toEqual(['turn_model_calls']);
+    expect(same.audit('solver.checkpoint')).toEqual([]);
+    const late = fixture(SOFT, { leftMs: 240_000 });
+    await late.dispatch('sx');
+    await calls(late, 11);
+    late.advance(185_000); // Inside the 60 s reserve that applies without a candidate.
+    await calls(late, 2);
+    expect(late.audit('solver.closure').map(d => d.trigger)).toEqual(['time_reserve']);
+    expect(late.audit('solver.checkpoint')).toEqual([]);
+  });
+
+  it('600 s of one turn raises the reminder without any closure', async () => {
+    const f = fixture(SOFT);
+    await f.dispatch('sx');
+    f.advance(590_000); await calls(f, 1);
+    expect(reasons(f)).toEqual([]);
+    f.advance(10_000); await calls(f, 1);
+    expect(reasons(f)).toEqual(['turn_wall_clock']);
+    expect(f.audit('solver.closure')).toEqual([]);
+  });
+
+  it('a confirmed compaction without a workbook write raises it; with the workbook off it does not', async () => {
+    const f = fixture(SOFT), off = fixture(SOFT, { context: { workbook: false } });
+    for (const g of [f, off]) { await g.dispatch('sx'); await calls(g, 1); await g.call('sx', compaction); await calls(g, 1); }
+    expect(reasons(f)).toEqual(['post_compaction']);
+    expect(reasons(off)).toEqual([]);
+  });
+
+  it('with the call closure removed (`off`) it stays a single reminder however many calls follow', async () => {
+    const f = fixture(REMINDER_ONLY);
+    await f.dispatch('sx');
+    await calls(f, 12);
+    await f.call('sx', { contextDeliveries: [(await f.project('sx')).delivery] });
+    await calls(f, 27);
+    expect([reasons(f), f.audit('solver.checkpoint.presented').length, f.audit('solver.closure')]).toEqual([['turn_model_calls'], 1, []]);
+    expect((await f.project('sx')).payload.state.checkpoint).toMatchObject({ due: true, primary_calls: 40 });
+    expect(await f.before('sx', 'job.run')).toMatchObject({ allowed: true });
+  });
+
+  it('long and large reasoning steps record no heavy step and raise nothing, because no threshold is configured', async () => {
+    const f = fixture(SOFT);
+    await f.dispatch('sx');
+    for (let i = 0; i < 3; i++) await f.step('sx', { reasonMs: 150_000, tokens: usage(50_000) });
+    await f.project('sx');
+    expect(f.audit('model.heavy_reasoning')).toEqual([]);
+    expect(f.audit('solver.checkpoint')).toEqual([]);
   });
 });

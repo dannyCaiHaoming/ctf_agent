@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { translateExternalConfig } from '../../packages/opencode-bridge/src/v2-config.js';
 import { useTempCleanup } from '../contract/helpers/temp-cleanup.js';
+import { EVAL_LONG_SOFT_ADDED_BUDGET, EVAL_LONG_SOFT_EXPECTED_BUDGET } from '../contract/eval-profile-expectations.js';
 
 // V19 Batch 2b: offline contract coverage for `tests/manual/alibaba-batch-config.py`.
 // Zero Docker, zero network, zero model calls; synthetic tasks/flags, injected ports and compose renderer.
@@ -13,7 +14,7 @@ const SCRIPT = join(REPO, 'tests', 'manual', 'alibaba-batch-config.py');
 const temp = useTempCleanup();
 const JS_MAX_SAFE_INTEGER = 9007199254740991;
 
-const PY_HARNESS = `import importlib.util, json, os, re, sys
+const PY_HARNESS = `import argparse, contextlib, importlib.util, io, json, os, re, sys
 from pathlib import Path
 script_path = sys.argv[1]
 spec = importlib.util.spec_from_file_location("alibaba_batch_config", script_path)
@@ -76,10 +77,34 @@ def generate_once(common, case):
             platform_name=data.get("platform_name", "macos"), used_networks_fn=lambda: [],
             listening_ports_fn=lambda: set(),
             service_overrides={k: tuple(v) for k, v in (data.get("service_overrides") or {}).items()},
-            agent_models=data.get("agent_models") or {}, templates=templates_value(data))
+            agent_models=data.get("agent_models") or {}, templates=templates_value(data),
+            **{key: data[key] for key in ("eval_tier", "solver_closure_after_model_calls") if key in data})
         return {"ok": True, "result": result, "exists": batch.exists()}
     except Exception as exc:
         return {"ok": False, "error": type(exc).__name__, "reason": str(exc), "exists": batch.exists()}
+
+def resolve_once(case):
+    fields = {"deadline_min": None, "max_steps": None, "max_tool_jobs": None, "max_observable_tokens": None, "eval_tier": None}
+    try:
+        return {"ok": True, "budgets": mod.resolve_cli_budgets(argparse.Namespace(**{**fields, **case}))}
+    except Exception as exc:
+        return {"ok": False, "error": type(exc).__name__, "reason": str(exc)}
+
+def main_once(data):
+    """Real argument parsing and main(), with synthetic tasks, platform, ports, networks and compose renderer."""
+    real_generate, real_check, out, code = mod.generate, mod.check_batch, io.StringIO(), 0
+    mod.generate = lambda *args, **kwargs: real_generate(*args, **{
+        **kwargs, "tasks": Path(data["tasks"]), "platform_name": "linux", "used_networks_fn": lambda: [], "listening_ports_fn": lambda: set()})
+    mod.check_batch = lambda batch: real_check(batch, compose_config_fn=fake_render)
+    sys.argv = [script_path, *data["argv"]]
+    try:
+        with contextlib.redirect_stdout(out):
+            mod.main()
+    except SystemExit as exc:
+        code = exc.code
+    finally:
+        mod.generate, mod.check_batch = real_generate, real_check
+    return {"code": code, "stdout": out.getvalue()}
 
 def parse_value(kind, raw):
     try:
@@ -113,6 +138,10 @@ elif op == "parse_many":
 elif op == "generate_many":
     common = request.get("common", {})
     output = [generate_once(common, case) for case in request.get("cases", [])]
+elif op == "resolve_many":
+    output = [resolve_once(case) for case in request.get("cases", [])]
+elif op == "main":
+    output = main_once(request)
 elif op == "check_batch_many":
     output = [mod.check_batch(Path(batch), compose_config_fn=fake_render) for batch in request.get("batches", [])]
 else:
@@ -700,5 +729,126 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
     expect(configLimit(config, 'volcano-plan', 'deepseek-v4.1-flash')).toMatchObject({ output: 8000 });
     expect(configLimit(config, 'deepseek', 'deepseek-v4-pro')).toMatchObject({ output: 8000 });
     expect(() => translateExternalConfig(config)).not.toThrow();
+  });
+});
+
+describe('V26.4 alibaba-batch-config: the explicit long-soft tier', () => {
+  const MODEL = 'volcano-plan/deepseek-v4.1-flash';
+  const SOFT_KEYS = Object.keys(EVAL_LONG_SOFT_ADDED_BUDGET);
+  const resolveMany = (cases: Array<Record<string, unknown>>) => asArray(pyHarness({ op: 'resolve_many', cases })).map(asRecord);
+  /** The resolver's four limits in the argument names of generate(). */
+  const limitsOf = (tier: string, over: Record<string, unknown> = {}): Record<string, unknown> => asRecord(resolveMany([{ eval_tier: tier, ...over }])[0]?.budgets);
+  const budgetOf = (batch: string) => asRecord(jsonFile(join(batch, 'configs/alpha.profile.json')).budget);
+  const metaOf = (batch: string) => jsonFile(join(batch, 'batch-meta.json'));
+  function setup(prefix: string) {
+    const root = temp.tempDir(prefix);
+    return { root, common: { tasks: makeTasks(root, ['alpha']), keys: ['alpha'], model: MODEL, platform_name: 'macos' } };
+  }
+  const allOk = (results: Array<Record<string, unknown>>) => { for (const result of results) expect(result.ok, JSON.stringify(result)).toBe(true); };
+
+  it('resolves to the four eval-long limits, and an explicit CLI value wins', () => {
+    const long = { deadline: 45, max_steps: 300, max_tool_jobs: 48, max_tokens: 3_500_000 };
+    expect(limitsOf('long-soft')).toEqual(long);
+    expect(limitsOf('long')).toEqual(long);
+    expect(limitsOf('long-soft', { deadline_min: 50.5, max_observable_tokens: 100 })).toEqual({ ...long, deadline: 50.5, max_tokens: 100 });
+    expect(limitsOf('long-soft', { max_steps: 7, max_tool_jobs: 3 })).toEqual({ ...long, max_steps: 7, max_tool_jobs: 3 });
+  });
+
+  it('writes the four keys and records them; the output limit decides only about contextClosureMinOutputTokens', () => {
+    const { root, common } = setup('alibaba-batch-soft-');
+    const outputs = { small: { output_limit: 4096 }, above: { output_limit: 4097 }, preset: {} };
+    const at = (name: string) => join(root, name);
+    allOk(generateMany({ ...common, ...limitsOf('long-soft'), eval_tier: 'long-soft' }, Object.entries(outputs).map(([name, extra]) => ({ batch: at(name), ...extra }))));
+    expect(budgetOf(at('small'))).toEqual(EVAL_LONG_SOFT_EXPECTED_BUDGET);
+    for (const name of ['above', 'preset']) expect(budgetOf(at(name)), name).toEqual({ ...EVAL_LONG_SOFT_EXPECTED_BUDGET, contextClosureMinOutputTokens: 4096 });
+    for (const name of Object.keys(outputs)) expect(metaOf(at(name)), name).toMatchObject({ evalTier: 'long-soft', tierBudgetOverrides: EVAL_LONG_SOFT_ADDED_BUDGET,
+      deadlineMs: 2_700_000, maxSteps: 300, maxToolJobs: 48, maxObservableTokensPerRun: 3_500_000, solverClosureAfterModelCalls: 24 });
+    for (const report of checkBatches(Object.keys(outputs).map(at))) expect(report.passed, JSON.stringify(report)).toBe(true);
+  });
+
+  it('a closure override or `off` leaves the four keys alone', () => {
+    const { root, common } = setup('alibaba-batch-soft-closure-');
+    const b48 = join(root, 'b48'), off = join(root, 'off');
+    allOk(generateMany({ ...common, ...limitsOf('long-soft'), eval_tier: 'long-soft', output_limit: 4096 },
+      [{ batch: b48, solver_closure_after_model_calls: '48' }, { batch: off, solver_closure_after_model_calls: 'off' }]));
+    const { solverClosureAfterModelCalls: _closure, ...withoutClosure } = EVAL_LONG_SOFT_EXPECTED_BUDGET;
+    expect(budgetOf(b48)).toEqual({ ...withoutClosure, solverClosureAfterModelCalls: 48 });
+    expect(budgetOf(off)).toEqual(withoutClosure);
+    expect([metaOf(b48), metaOf(off)].map(meta => [meta.solverClosureAfterModelCalls, meta.tierBudgetOverrides])).toEqual([[48, EVAL_LONG_SOFT_ADDED_BUDGET], [null, EVAL_LONG_SOFT_ADDED_BUDGET]]);
+    for (const report of checkBatches([b48, off])) expect(report.passed, JSON.stringify(report)).toBe(true);
+  });
+
+  it('every other tier and custom keep their budget, metadata keys and deadline rules', () => {
+    const { root, common } = setup('alibaba-batch-soft-others-');
+    const { solverClosureAfterModelCalls: _closure, wallClockMs: _limit, maxSteps: _steps, maxToolJobs: _jobs, maxObservableTokens: _tokens, ...rest } = EVAL_LONG_SOFT_EXPECTED_BUDGET;
+    const shared = Object.fromEntries(Object.entries(rest).filter(([key]) => !SOFT_KEYS.includes(key)));
+    const tiers = ['baseline', 'smoke', 'standard', 'long', undefined];
+    // 114000 ms is far below the long-soft floor; `true` and an unsafe integer passed the older deadline check too.
+    const deadlines = [['short', 1.9, 114_000], ['bool', true, 60_000], ['unsafe', 1e12, 6e16]] as const;
+    const cases = tiers.flatMap(tier => deadlines.map(([name, deadline, ms]) => ({ ms, tier, request: { batch: join(root, `${tier}-${name}`), deadline, ...(tier ? { eval_tier: tier } : {}) } })));
+    allOk(generateMany({ ...common, max_steps: 5, max_tool_jobs: 2, max_tokens: 1000 }, cases.map(item => item.request)));
+    for (const { ms, tier, request: { batch } } of cases) {
+      expect(budgetOf(batch), batch).toEqual({ ...shared, wallClockMs: ms, maxSteps: 5, maxToolJobs: 2, maxObservableTokens: 1000, solverClosureAfterModelCalls: 24, contextClosureMinOutputTokens: 4096 });
+      expect(Object.keys(metaOf(batch)), batch).toEqual(['batchId', 'authorization', 'platform', 'model', 'agentModels', 'roleThinking', 'outputLimit', 'contextLimitOverride', 'modelLimits', 'deadlineMs',
+        'maxSteps', 'maxToolJobs', 'maxObservableTokensPerRun', 'evalTier', 'solverClosureAfterModelCalls', 'slots', 'judge']);
+      expect(metaOf(batch).evalTier, batch).toBe(tier ?? 'custom');
+    }
+  });
+
+  it('refuses an effective time limit of 180000 ms or less, or an unsafe one, before any task is read; 180001 and 2700000 pass', () => {
+    const { root, common } = setup('alibaba-batch-soft-limit-');
+    const soft = { ...common, ...limitsOf('long-soft'), eval_tier: 'long-soft' };
+    const refused = [1.9, 179_999 / 60_000, 3, 180_000.4 / 60_000, true, 1e12].map((deadline, index) => ({ batch: join(root, `refused-${index}`), deadline }));
+    // An absent tasks directory would give another error if it were looked at first.
+    for (const result of generateMany({ ...soft, tasks: join(root, 'absent') }, refused)) {
+      expectFailure(result, 'invalid_budget');
+      expect(result.exists).toBe(false);
+    }
+    // The older checks keep their precedence, and an invalid closure value keeps its own code.
+    const [closure] = generateMany(soft, [{ batch: join(root, 'closure'), solver_closure_after_model_calls: 0 }]);
+    expectFailure(closure, 'invalid_solver_closure_calls');
+    const edge = join(root, 'edge'), full = join(root, 'full');
+    allOk(generateMany(soft, [{ batch: edge, deadline: 180_001 / 60_000 }, { batch: full }]));
+    expect([edge, full].map(batch => budgetOf(batch).wallClockMs)).toEqual([180_001, 2_700_000]);
+    const tampered = join(root, 'tampered');
+    cpSync(edge, tampered, { recursive: true });
+    editJson(join(tampered, 'configs/alpha.profile.json'), profile => { asRecord(profile.budget).wallClockMs = 180_000; });
+    const [ok, bad] = checkBatches([edge, tampered]);
+    expect(ok?.passed, JSON.stringify(ok)).toBe(true);
+    expect(bad?.passed).toBe(false);
+    expect(asRecord(asArray(bad?.challenges)[0])).toMatchObject({ profile_loaded: false, gap: 'release_profile_load_failed' });
+  });
+
+  it('main() generates and checks a long-soft batch from synthetic tasks, platform, ports, networks and renderer', () => {
+    const { root, common } = setup('alibaba-batch-soft-main-');
+    const batch = join(root, 'batch');
+    const out = asRecord(pyHarness({ op: 'main', tasks: common.tasks, argv: ['--batch', batch, '--challenges', 'alpha', '--model', MODEL, '--solver-thinking', 'enabled',
+      '--eval-tier', 'long-soft', '--output-limit', '4096', '--check'] }));
+    expect(out.code, String(out.stdout)).toBe(0);
+    expect(String(out.stdout)).toContain('"generated": true');
+    expect(String(out.stdout)).toContain('"passed": true');
+    expect(budgetOf(batch)).toEqual(EVAL_LONG_SOFT_EXPECTED_BUDGET);
+    expect(asRecord(asRecord(metaOf(batch).slots).alpha)).toMatchObject({ source: join(common.tasks, 'alibabactf-2026-web-alpha'), hostPort: 18_000, callback: { subnet: '172.20.0.0/24' } });
+  });
+
+  it('the CLI process refuses a short limit with exit 1, fixed JSON and empty stderr, and names the explicit choice in its help', () => {
+    const { root } = setup('alibaba-batch-soft-cli-');
+    // The generator finds its tasks and templates from its own path, so a copy keeps even a wrongly accepted run away from the real directories.
+    const copy = join(root, 'repo');
+    for (const name of ['alibaba-batch-config.py', 'alibaba-eligibility.py', '_candidate_common.py']) cpSync(join(REPO, 'tests/manual', name), join(copy, 'tests/manual', name));
+    cpSync(join(REPO, 'config'), join(copy, 'config'), { recursive: true });
+    mkdirSync(join(copy, 'external_labs/alibaba-ctf'), { recursive: true });
+    const run = (args: string[]) => spawnSync('python3', ['-B', '-I', join(copy, 'tests/manual/alibaba-batch-config.py'), ...args], { encoding: 'utf8' });
+    for (const minutes of [1.9, 179_999 / 60_000, 3]) {
+      const target = join(root, `cli-${minutes}`);
+      const result = run(['--batch', target, '--challenges', 'alpha', '--model', MODEL, '--solver-thinking', 'enabled', '--eval-tier', 'long-soft', '--deadline-min', String(minutes)]);
+      expect([result.status, result.stderr], String(minutes)).toEqual([1, '']);
+      expect(JSON.parse(result.stdout) as unknown).toEqual({ error: 'ValueError', reason: 'invalid_budget' });
+      expect(existsSync(target)).toBe(false);
+    }
+    const help = run(['--help']);
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain('long-soft');
+    expect(help.stdout.replace(/\s+/g, ' ')).toContain('must be above 180000 ms');
   });
 });

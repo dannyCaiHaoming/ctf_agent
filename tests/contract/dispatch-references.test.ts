@@ -490,6 +490,30 @@ describe('V19 B3c T08: task_id resume lifecycle', () => {
     await f.unassign('domain-solver');
   });
 
+  it('V26.4: with a 180 s reserve a refused dispatch keeps declaration and focus ids, and the same declaration is then consumed at 180000', async () => {
+    for (const resume of [false, true]) {
+      const f = makeB3cFixture({ budget: { minDispatchRemainingMs: 180_000 } });
+      const fact = f.insert({ slot: 'facts', text: 'synthetic reserve fact' }), other = f.insert({ slot: 'facts', text: 'synthetic second fact' });
+      if (resume) { await f.dispatch('soft-child', { role: 'domain-solver', challenge: 'X' }); await f.finish('soft-child'); }
+      await f.assign('domain-solver', 'X', { focus_ids: [other, fact] });
+      const task = (callID: string) => f.before('root', 'task', { subagent_type: 'domain-solver', background: true, ...(resume ? { task_id: 'soft-child' } : {}) }, { callID });
+      const count = f.c.executionSnapshot().length, spy = vi.spyOn(Date, 'now');
+      try {
+        for (const ms of [114_000, 179_999]) {
+          spy.mockReturnValue(f.options.expiresAt! - ms);
+          expect(await messageOf(task(`refused-${ms}`)), `${resume} ${ms}`).toBe('denied: dispatch: insufficient remaining time for new dispatch');
+          expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [fact, other] });
+          expect(f.c.executionSnapshot()).toHaveLength(count);
+        }
+        spy.mockReturnValue(f.options.expiresAt! - 180_000);
+        await expect(task('allowed')).resolves.toMatchObject({ allowed: true });
+      } finally { spy.mockRestore(); }
+      expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toBeUndefined();
+      expect(f.c.executionSnapshot()).toHaveLength(count + 1);
+      expect(f.c.executionSnapshot().at(-1)).toMatchObject({ role: 'domain-solver', challengeId: 'X', focusIds: [fact, other] });
+    }
+  });
+
   it('resume with a verifier declaration keeps Execution.version and task.execution version', async () => {
     const f = makeB3cFixture();
     const version = await f.publishPackage();

@@ -9,7 +9,7 @@
 - `release-profile.m1-opencode.example.json`：引用 `opencode.m1.example.json`。
 - `release-profile.deepseek.example.json`：DeepSeek 官方 API，引用 `opencode.deepseek.example.json`。
 
-三份分檔評估範例（smoke／standard／long）與 `eval-baseline` 共用其餘全部欄位（`opencode`、`challenges`、`reference`、`learning`、`deployment`、`os`、M5／callback／batch 參數與 `solverClosureAfterModelCalls: 24`），只差 `profileId` 與四個預算數值；設計依據見[能力評估準備](../docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md) §2.2。`tests/manual/alibaba-batch-config.py --eval-tier {baseline,smoke,standard,long}` 使用相同數值：
+三份分檔評估範例（smoke／standard／long）與 `eval-baseline` 共用其餘全部欄位（`opencode`、`challenges`、`reference`、`learning`、`deployment`、`os`、M5／callback／batch 參數與 `solverClosureAfterModelCalls: 24`），只差 `profileId` 與四個預算數值；設計依據見[能力評估準備](../docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md) §2.2。`tests/manual/alibaba-batch-config.py --eval-tier {baseline,smoke,standard,long}` 使用相同數值，另可明選 `long-soft`（見下文 `eval-long-soft`）：
 
 | 範例 | `profileId` | 牆鐘 | `maxSteps` | `maxToolJobs` | `maxObservableTokens` | 用途 |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -25,6 +25,12 @@
 
 - `eval-long` 保留為歷史對照：24 次模型呼叫即單向 closure（`solverClosureAfterModelCalls: 24`），不設請求逾時。
 - `eval-long-checkpoint` 不設 `solverClosureAfterModelCalls`；改以 24 次 primary 呼叫、10 分牆鐘、壓縮後未寫工作簿或重推理（連續 2 步或合計 5 分）觸發軟檢查點，送達後再容許 6 次 primary 呼叫才升級 closure。時間保留為 4 分／無候選 1.5 分，另設收束期上限（4 次／3 分）、`contextClosureMinOutputTokens: 4096` 與模型請求逾時保底（總時限 8 分、標頭 1.5 分、串流閒置 2 分、純推理 4 分、重試 3 次、子會話隔離 6 次）。
+
+`eval-long-soft`（`release-profile.eval-long-soft.example.json`，`profileId` 為 `eval-long-soft-local-docker`）是明選的長跑對照組，不是執行授權；只有明示 `alibaba-batch-config.py --eval-tier long-soft` 才會寫入下列鍵，其他分檔與自訂批次不變。它與 `eval-long` 只差 `profileId` 與四個預算鍵：
+
+- 軟檢查點提醒：12 次 primary 呼叫（`solverCheckpointAfterModelCalls: 12`）、10 分牆鐘（`solverCheckpointAfterTurnMs: 600000`）或壓縮後未寫工作簿（`solverCheckpointOnCompactionWithoutWorkbook: true`）。不設 `solverCheckpointGraceCalls`，所以提醒不會升級為 closure；原有 `solverClosureAfterModelCalls: 24` 與時間保留照舊，先進入 closure 時不再提醒。
+- `minDispatchRemainingMs: 180000`：剩餘時間不足 3 分時拒絕新派與續接 `domain-solver`、`recovery-critic`、`static-analyst`（`verifier` 不受限），宿主回合也以 3 分為下限。有效時限（`--deadline-min` 換算後）必須大於 180000 ms，否則以 `invalid_budget` 拒絕且不建立批次目錄。
+- 批次輸出上限大於 4096 時，產生器照例另寫 `contextClosureMinOutputTokens: 4096`；`--solver-closure-after-model-calls` 仍可獨立覆寫。設計依據見 [V26.4 規格](../docs/superpowers/specs/2026-12-24-design-v26-4-long-soft-eval-tier.md)。
 
 `eval-current`（`release-profile.eval-current.example.json`，`profileId` 為 `eval-current-local-docker`）是當前建議範本，不是執行授權；`alibaba-batch-config.py --eval-tier` 不提供此檔。它沿用 `eval-primary` 的 30 分／300 步／64 個工具作業／3,000,000 token，並以既有欄位啟用已實作的能力。與歷史凍結基線的差異：
 

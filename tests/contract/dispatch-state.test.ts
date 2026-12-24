@@ -1,7 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ControlSettings } from '../../apps/launcher/src/control/control-settings.js';
 import type { DispatchFacts } from '../../apps/launcher/src/control/dispatch-state.js';
-import type { ControlOptions, Execution, ExecutionTelemetry } from '../../apps/launcher/src/control/types.js';
+import type { ControlOptions, Execution, ExecutionTelemetry, Role } from '../../apps/launcher/src/control/types.js';
 import { addRootSession, createDispatch } from './helpers/state-machine-fixture.js';
 
 // V23：DispatchState 單獨建構，不需要 ControlService 或 SDK client。
@@ -265,5 +265,78 @@ describe('DispatchState：salvage', () => {
     f.state.beginSalvage(e);
     expect(e.salvageSealed?.published).toBe(2);
     expect(e.salvageSealed?.stopFailed).toBeUndefined();
+  });
+});
+
+describe('DispatchState：V26.4 派發時間下限 180 秒', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const REFUSED = 'insufficient remaining time for new dispatch', RESERVE = { minDispatchRemainingMs: 180_000 };
+  const LIMITED = ['domain-solver', 'recovery-critic', 'static-analyst'] as const;
+  /** 凍結時間，讓 run 剛好剩 `ms`。 */
+  const left = (f: Fixture, ms: number) => { vi.spyOn(Date, 'now').mockReturnValue(f.options.expiresAt - ms); };
+  const start = (budget: Partial<ControlOptions['budget']> = {}) => { const f = setup({ budget: { allowParallelStaticAnalysis: true, ...budget } }); left(f, 600_000); return f; };
+  /** recovery-critic 直接派發，不經宣告；verifier 的宣告須帶版本。 */
+  const declarationOf = (role: Role) => role === 'recovery-critic' ? undefined : { challenge: 'X', ...(role === 'verifier' ? { version: 'v1' } : { focusIds: [3, 5] }) };
+  const declare = (f: Fixture, role: Role) => { const record = declarationOf(role); if (record) f.state.setDeclaration('root', role, record); return record; };
+  const register = (f: Fixture, role: Role, callID: string, taskID?: string) =>
+    f.state.registerDispatch(f.root, callID, { subagent_type: role, background: true, ...(taskID ? { task_id: taskID } : {}) }, facts());
+  /** 已結束、可續接的子會話。 */
+  function settled(f: Fixture, role: Role) {
+    declare(f, role);
+    const consumed = register(f, role, 'c1'), execution = f.state.openExecution(f.root, { callID: 'c1', role, taskID: undefined, background: true }, consumed);
+    f.state.takePending('root', role);
+    f.state.addChildBinding({ sessionID: 's1', role, parentID: 'root', via: 'dispatch', dispatchCallID: 'c1', ...(consumed.challengeId ? { challengeId: consumed.challengeId } : {}), scope: 'run',
+      expiresAt: f.options.expiresAt, state: 'active', boundAt: Date.now() }, true);
+    f.state.attachBoundExecution('root', 'c1', 's1');
+    execution.state = 'completed';
+  }
+
+  it.each(LIMITED.flatMap(role => [[role, 'new'], [role, 'resume']] as const))('%s %s：114000／179999 拒絕並保留宣告與 focus，同一宣告在 180000 可用', (role, kind) => {
+    const f = start(RESERVE), taskID = kind === 'resume' ? 's1' : undefined;
+    if (taskID) settled(f, role);
+    const declared = declare(f, role), before = f.ops();
+    for (const ms of [114_000, 179_999]) {
+      left(f, ms);
+      expect(() => register(f, role, 'r1', taskID), String(ms)).toThrow(REFUSED);
+      expect(f.state.getDeclaration('root', role), String(ms)).toEqual(declared);
+      expect(f.state.pendingDispatch('root', role), String(ms)).toBeUndefined();
+      expect(f.ops(), String(ms)).toEqual(before);
+    }
+    left(f, 180_000);
+    expect(register(f, role, 'r1', taskID)).toEqual(declared ? { challengeId: 'X', focusIds: [3, 5] } : taskID ? { challengeId: undefined } : {});
+    expect(f.state.getDeclaration('root', role)).toBeUndefined();
+    expect(f.ops().at(-1)).toBe(taskID ? 'dispatch.resume' : 'dispatch.register');
+  });
+
+  it.each(LIMITED)('%s：180001 允許新派', role => {
+    const f = start(RESERVE);
+    declare(f, role);
+    left(f, 180_001);
+    expect(() => register(f, role, 'c1')).not.toThrow();
+  });
+
+  it('verifier 不受時間下限限制，新派與續接都放行', () => {
+    const fresh = start(RESERVE);
+    declare(fresh, 'verifier');
+    left(fresh, 114_000);
+    expect(register(fresh, 'verifier', 'c1')).toEqual({ challengeId: 'X', version: 'v1' });
+    const resumed = start(RESERVE);
+    settled(resumed, 'verifier');
+    declare(resumed, 'verifier');
+    left(resumed, 10);
+    expect(register(resumed, 'verifier', 'r1', 's1')).toEqual({ challengeId: 'X', version: 'v1' });
+  });
+
+  it.each([114_000, 59_999, 10])('缺鍵時剩 %i ms 仍直接放行新派與續接：60 秒只屬於回合判斷', ms => {
+    for (const role of LIMITED) {
+      const fresh = start();
+      declare(fresh, role);
+      left(fresh, ms);
+      expect(() => register(fresh, role, 'c1'), role).not.toThrow();
+      const resumed = start();
+      settled(resumed, role);
+      left(resumed, ms);
+      expect(() => register(resumed, role, 'r1', 's1'), role).not.toThrow();
+    }
   });
 });
