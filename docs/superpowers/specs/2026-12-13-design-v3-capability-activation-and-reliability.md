@@ -148,6 +148,7 @@
    - **歸檔與圖片中繼資料**（`misc-forensics-analysis` → `archive-and-metadata-analysis`）：
      - ZIP（`50 4B 03 04`／`50 4B 05 06`）、GZIP（`1F 8B`）、TAR（偏移 257 為 `ustar`）、7z（`37 7A BC AF 27 1C`）、PNG（`89 50 4E 47 0D 0A 1A 0A`）、JPEG（`FF D8 FF`）、GIF（`47 49 46 38`）。
      - 若 ZIP 同時含 `META-INF/` 或 `classes.dex`，同時保留 `reverse-binary-analysis` 與 `misc-forensics-analysis` 候選（保留多領域，不硬選單一領域）。
+     - 線上目標下只有普通 ZIP 命中的檔案不產生候選，見 [V26.3：線上目標下單一 ZIP 弱命中抑制](2026-12-24-design-v26-3-online-zip-guidance.md)。
    - **離線封包與時間線日誌**（`misc-forensics-analysis` → `offline-log-and-pcap-analysis`）：
      - libpcap（`D4 C3 B2 A1`、`A1 B2 C3 D4`、`4D 3C B2 A1`、`A1 B2 3C 4D`）或 pcapng（`0A 0D 0D 0A`）；或非 `statement.md` 文字檔內含 ≥ 3 行結構化時間戳（ISO-8601 或 syslog 格式）。
    - **顯式編碼文本**（`misc-forensics-analysis` → `file-format-and-encoding`）：

@@ -271,6 +271,14 @@ async function readBounded(path: string, size: number, zipTail: boolean): Promis
 }
 
 /**
+ * V26.3：該檔命中是否只有普通 ZIP 的一般封存建議。線上題常附源碼 ZIP，單一 ZIP 魔術字節不是取證證據；帶 `zip_jar_or_apk` 或
+ * `extension_mismatch` 的檔案另有獨立事實，不算弱命中。空命中回 false。
+ */
+function isWeakOnlineZipOnly(fileHits: readonly Hit[]): boolean {
+  return fileHits.length > 0 && fileHits.every(h => h.skill === MISC && h.ref === 'archive-and-metadata-analysis' && h.reason === 'magic_zip');
+}
+
+/**
  * Advisory candidates for one prepared challenge: at most the first 16 pinned materials, 8,192 prefix bytes each (plus at most 8,192 ZIP tail
  * bytes), regular files only. Unreadable materials are skipped. Undefined when nothing offline-analysable is found (no field is presented).
  */
@@ -290,7 +298,10 @@ export async function detectOfflineKnowledgeCandidates(
       const stat = await lstat(path);
       if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) continue;
       const { head, tail } = await readBounded(path, stat.size, name !== 'statement.md');
-      hits.push(...detectMaterialHits(name, head, { ...(tail ? { tail } : {}), offlineStatement: challenge.target === null }));
+      const fileHits = detectMaterialHits(name, head, { ...(tail ? { tail } : {}), offlineStatement: challenge.target === null });
+      // 逐檔判斷，多個普通 ZIP 不互相佐證；只有嚴格 `null` 算離線題，與 statement 規則及 Web 分類一致。
+      if (challenge.target !== null && isWeakOnlineZipOnly(fileHits)) continue;
+      hits.push(...fileHits);
     } catch {
       continue;
     }

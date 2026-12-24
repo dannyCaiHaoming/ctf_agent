@@ -1,16 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createServer, type RequestListener } from 'node:http';
 import { join } from 'node:path';
+import { crc32 } from 'node:zlib';
 import { type ControlOptions, type ControlService } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { HttpRefused } from '../../apps/launcher/src/http-tools.js';
 import { formatMethodIndex, loadInstalledSkills, METHOD_INDEX_MAX_BYTES } from '../../apps/launcher/src/method-index.js';
 import {
-  detectOfflineKnowledgeCandidates, fitOfflineKnowledgeBlock, OFFLINE_GUIDANCE_SKILLS, OFFLINE_KNOWLEDGE_ADVISORY_NOTE,
+  detectMagicFacts, detectOfflineKnowledgeCandidates, fitOfflineKnowledgeBlock, OFFLINE_GUIDANCE_SKILLS, OFFLINE_KNOWLEDGE_ADVISORY_NOTE,
   OFFLINE_KNOWLEDGE_CANDIDATES_MAX_BYTES, OFFLINE_REASON_CODES, summarizeKnowledgeLifecycle, summarizeOfflineCandidateAudit,
   type OfflineKnowledgeBlock
 } from '../../apps/launcher/src/offline-knowledge-guidance.js';
@@ -20,7 +21,8 @@ import {
   WEB_KNOWLEDGE_CANDIDATES_MAX_BYTES, WEB_REASON_CODES, WEB_REASON_REFS, zipEntryNames, type WebKnowledgeBlock, type WebKnowledgeCandidate
 } from '../../apps/launcher/src/web-knowledge-guidance.js';
 import { effectiveContext, loadReleaseProfile, webKnowledgeGuidanceEnabled, type ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
-import type { PreparedChallenge } from '../../apps/launcher/src/run-prep.js';
+import { computeKnowledgeFunnel } from '../../apps/launcher/src/knowledge-funnel.js';
+import { prepareRun, type PreparedChallenge } from '../../apps/launcher/src/run-prep.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { copyRealSkillsTo, lastPresentedDetail, loadRealInstalledSkills, presentContext, REPO_ROOT } from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody, jsonBytes, buildControlService } from './helpers/control-service-harness.js';
@@ -835,5 +837,314 @@ describe('V9-4 generic Web knowledge routing', () => {
     const both = buildWebKnowledgeBlock(['material_build_or_config', 'http_connection_reset'], skills)!;
     expect(both.candidates.map(c => [c.skill, c.refs])).toEqual([['web-exploitation', ['build-config-and-supply-chain']], ['web-session-diagnosis', SESSION_REFS]]);
     expect(jsonBytes(fitCriticWebKnowledgeBlock(['X', 'Y', 'Z'].map(challenge => ({ challenge, candidates: all.candidates })))!)).toBeLessThanOrEqual(1536);
+  });
+});
+
+// ---- V26.3 online targets: a plain ZIP alone is not an archive-forensics signal ----
+const ARCHIVE_CANDIDATE = (files: string[]) => ({ skill: 'misc-forensics-analysis', refs: ['archive-and-metadata-analysis'], reasons: ['magic_zip'], files });
+const JAR_CANDIDATE = (files: string[]) => ({ skill: 'reverse-binary-analysis', refs: ['bytecode-and-firmware-unpacking'], reasons: ['zip_jar_or_apk'], files });
+const ONLINE_TARGETS = {
+  http: { protocol: 'http', url: 'http://127.0.0.1:8080/', host: '127.0.0.1', port: 8080 },
+  https: { protocol: 'https', url: 'https://127.0.0.1:8443/', host: '127.0.0.1', port: 8443 },
+  tcp: { protocol: 'tcp', host: '127.0.0.1', port: 9000 }
+} satisfies Record<string, NonNullable<PreparedChallenge['target']>>;
+/** A caller that skips `prepareRun` can still pass `undefined`; the type excludes it, and `detect()` would turn it into `null`. */
+const NO_TARGET_FIELD = undefined as unknown as PreparedChallenge['target'];
+const RSA_STATEMENT = 'An RSA modulus n = 0xC0FFEE1234567890ABCDEF01 and ciphertext c = 123456789012345 are given in the text.';
+
+/** A well-formed stored (uncompressed) ZIP: real CRC, sizes, name lengths, local offsets and EOCD counts. */
+function storedZip(entries: Record<string, string>): Buffer {
+  const locals: Buffer[] = [], centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(entries)) {
+    const body = Buffer.from(content), nameBytes = Buffer.from(name), crc = crc32(body);
+    const l = Buffer.alloc(30);
+    l.writeUInt32LE(0x04034b50, 0); l.writeUInt16LE(20, 4); l.writeUInt32LE(crc, 14); l.writeUInt32LE(body.length, 18); l.writeUInt32LE(body.length, 22); l.writeUInt16LE(nameBytes.length, 26);
+    const c = Buffer.alloc(46);
+    c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt32LE(crc, 16); c.writeUInt32LE(body.length, 20); c.writeUInt32LE(body.length, 24);
+    c.writeUInt16LE(nameBytes.length, 28); c.writeUInt32LE(offset, 42);
+    locals.push(l, nameBytes, body); centrals.push(c, nameBytes);
+    offset += l.length + nameBytes.length + body.length;
+  }
+  const directory = Buffer.concat(centrals), end = eocd(), count = Object.keys(entries).length;
+  end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10); end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+const plainZip = () => storedZip({ 'src/readme.txt': 'synthetic text\n', 'src/data.txt': 'more text\n' });
+
+const detectAt = async (files: Files, target: PreparedChallenge['target'], skills?: Awaited<ReturnType<typeof installedSkills>>) =>
+  detectOfflineKnowledgeCandidates(materialChallenge('v263', 't', files, target), skills ?? await installedSkills());
+
+describe('V26.3 detector: plain ZIP attachments of an online challenge', () => {
+  const PLAIN: Record<string, Files> = {
+    'legacy fixture without name lengths': { 'bundle.zip': zip(['a.txt']) },
+    'well-formed headers': { 'bundle.zip': plainZip() },
+    'generic .bin extension': { 'bundle.bin': plainZip() },
+    'no extension': { 'bundle': plainZip() },
+    'empty ZIP (EOCD only)': { 'empty.zip': eocd() },
+    'neutral names in both bounded windows': { 'large.zip': zipMarkerOnlyInTail('docs/readme.txt') }
+  };
+
+  it.each(Object.entries(PLAIN))('%s: suppressed for HTTP / HTTPS / TCP and a directly passed undefined target, kept for target null', async (_label, files) => {
+    const skills = await installedSkills();
+    for (const [protocol, target] of Object.entries(ONLINE_TARGETS)) expect(await detectAt(files, target, skills), protocol).toBeUndefined();
+    expect(await detectAt(files, NO_TARGET_FIELD, skills)).toBeUndefined();
+    expect((await detectAt(files, null, skills))?.candidates).toEqual([ARCHIVE_CANDIDATE(Object.keys(files))]);
+    // The pure magic-byte facts know no target and stay as they were.
+    for (const [name, bytes] of Object.entries(files)) expect(detectMagicFacts(name, bytes as Buffer))
+      .toEqual([{ reason: 'magic_zip', cls: 'archive', skill: 'misc-forensics-analysis', ref: 'archive-and-metadata-analysis' }]);
+  });
+
+  it('a challenge list entry without target is normalised to null by prepareRun and keeps its candidate', async () => {
+    const dir = makeTempDir('v263-prep-'), workspace = join(dir, 'workspace'), evidence = join(dir, 'evidence');
+    mkdirSync(workspace); mkdirSync(evidence);
+    writeFileSync(join(dir, 'bundle.zip'), plainZip());
+    writeFileSync(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'X', materials: ['bundle.zip'] }] }));
+    const [prepared] = await prepareRun({ challengesPath: join(dir, 'challenges.json'), workspace, evidence, secrets: [] });
+    expect(prepared!.target).toBeNull();
+    expect((await detectOfflineKnowledgeCandidates(prepared!, await installedSkills()))?.candidates).toEqual([ARCHIVE_CANDIDATE(['bundle.zip'])]);
+  });
+
+  it('plain ZIP plus a crypto statement: both kept for target null; neither for a target object or a directly passed undefined', async () => {
+    const files: Files = { 'statement.md': RSA_STATEMENT, 'bundle.zip': plainZip() };
+    expect((await detectAt(files, null))?.candidates).toEqual([
+      ARCHIVE_CANDIDATE(['bundle.zip']),
+      { skill: 'crypto-mathematics-analysis', refs: ['cryptographic-primitives'], reasons: ['crypto_primitive_params'], files: ['statement.md'] }
+    ]);
+    expect(await detectAt(files, ONLINE_TARGETS.http)).toBeUndefined();
+    expect(await detectAt(files, NO_TARGET_FIELD)).toBeUndefined();
+  });
+
+  it('several plain ZIPs never corroborate each other', async () => {
+    const files: Files = { 'a.zip': plainZip(), 'b.zip': zip(['b.txt']), 'c.bin': plainZip(), 'd.zip': eocd() };
+    expect(await detectAt(files, ONLINE_TARGETS.http)).toBeUndefined();
+    expect((await detectAt(files, null))?.candidates).toEqual([ARCHIVE_CANDIDATE(Object.keys(files))]);
+  });
+
+  it('a plain ZIP beside other evidence drops out alone and is never attached to the surviving candidates', async () => {
+    const params = '{"modulus":"0xC0FFEE1234567890ABCDEF01","alg":"RSA"}';
+    expect((await detectAt({ 'first.zip': plainZip(), 'pack.tar': tar(), 'tool.bin': elf(2), 'params.json': params, 'last.zip': plainZip() }, ONLINE_TARGETS.http))?.candidates).toEqual([
+      { skill: 'reverse-binary-analysis', refs: ['binary-format-and-static-analysis'], reasons: ['magic_elf64'], files: ['tool.bin'] },
+      { skill: 'misc-forensics-analysis', refs: ['archive-and-metadata-analysis'], reasons: ['magic_tar'], files: ['pack.tar'] },
+      { skill: 'crypto-mathematics-analysis', refs: ['cryptographic-primitives'], reasons: ['crypto_primitive_params'], files: ['params.json'] }
+    ]);
+    for (const [name, bytes] of [['app.jar', zip(['META-INF/MANIFEST.MF'])], ['app.apk', zipMarkerOnlyInTail('classes.dex')]] as const)
+      expect((await detectAt({ 'src.zip': plainZip(), [name]: bytes }, ONLINE_TARGETS.http))?.candidates).toEqual([JAR_CANDIDATE([name]), ARCHIVE_CANDIDATE([name])]);
+    expect((await detectAt({ 'src.zip': plainZip(), 'notes.txt': plainZip() }, ONLINE_TARGETS.http))?.candidates).toEqual([
+      { skill: 'misc-forensics-analysis', refs: ['archive-and-metadata-analysis', 'file-format-and-encoding'], reasons: ['magic_zip', 'extension_mismatch'], files: ['notes.txt'] }
+    ]);
+  });
+});
+
+describe('V26.3 detector: ZIP files with an independent fact keep every hit online', () => {
+  it.each(['notes.txt', 'picture.png', 'Main.class'])('a ZIP named %s keeps its extension mismatch', async name => {
+    const online = await detectAt({ [name]: plainZip() }, ONLINE_TARGETS.http);
+    expect(online?.candidates).toEqual([
+      { skill: 'misc-forensics-analysis', refs: ['archive-and-metadata-analysis', 'file-format-and-encoding'], reasons: ['magic_zip', 'extension_mismatch'], files: [name] }
+    ]);
+    expect(online).toEqual(await detectAt({ [name]: plainZip() }, null));
+  });
+
+  it('JAR / APK markers in the first or the tail window keep both candidates, and a marker ZIP named .txt keeps all hits', async () => {
+    for (const marker of ['META-INF/MANIFEST.MF', 'classes.dex']) for (const bytes of [zip([marker]), storedZip({ [marker]: 'x' }), zipMarkerOnlyInTail(marker)]) {
+      expect((await detectAt({ 'pkg.zip': bytes }, ONLINE_TARGETS.http))?.candidates).toEqual([JAR_CANDIDATE(['pkg.zip']), ARCHIVE_CANDIDATE(['pkg.zip'])]);
+      expect((await detectAt({ 'pkg.txt': bytes }, ONLINE_TARGETS.http))?.candidates).toEqual([
+        { skill: 'reverse-binary-analysis', refs: ['bytecode-and-firmware-unpacking'], reasons: ['zip_jar_or_apk', 'extension_mismatch'], files: ['pkg.txt'] },
+        { skill: 'misc-forensics-analysis', refs: ['archive-and-metadata-analysis', 'file-format-and-encoding'], reasons: ['magic_zip', 'extension_mismatch'], files: ['pkg.txt'] }
+      ]);
+    }
+  });
+
+  it('with only misc-forensics-analysis installed, a marker ZIP keeps that candidate while a plain ZIP stays suppressed', async () => {
+    const onlyMisc = (await installedSkills()).filter(s => s.name === 'misc-forensics-analysis');
+    expect(onlyMisc).toHaveLength(1);
+    expect((await detectAt({ 'app.jar': zip(['META-INF/MANIFEST.MF']) }, ONLINE_TARGETS.http, onlyMisc))?.candidates).toEqual([ARCHIVE_CANDIDATE(['app.jar'])]);
+    expect(await detectAt({ 'src.zip': plainZip() }, ONLINE_TARGETS.http, onlyMisc)).toBeUndefined();
+  });
+
+  it('a suppressed ZIP never falls through to the text heuristics: NUL-free prefix followed by three timestamp lines', async () => {
+    const lines = '\n2026-01-02T03:04:05Z start\n2026-01-02T03:04:06Z step\n2026-01-02T03:04:07Z stop\n';
+    const disguised = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from(lines)]);
+    expect(disguised.includes(0)).toBe(false);
+    // The same lines without the ZIP prefix are a log hit online, so only the magic branch keeps the heuristic away.
+    expect((await detectAt({ 'events.bin': lines }, ONLINE_TARGETS.http))?.candidates[0]?.reasons).toEqual(['timestamped_log']);
+    for (const name of ['events.bin', 'events.zip']) {
+      expect(await detectAt({ [name]: disguised }, ONLINE_TARGETS.http)).toBeUndefined();
+      expect((await detectAt({ [name]: disguised }, null))?.candidates).toEqual([ARCHIVE_CANDIDATE([name])]);
+    }
+  });
+});
+
+describe('V26.3 parser controls: entry-name parser and raw marker scan are unchanged', () => {
+  it('well-formed headers: names are readable; online suppressed, offline kept', async () => {
+    expect(zipEntryNames([plainZip()])).toEqual(['src/readme.txt', 'src/data.txt', 'src/readme.txt', 'src/data.txt']);
+    expect(await detectAt({ 'src.zip': plainZip() }, ONLINE_TARGETS.http)).toBeUndefined();
+    expect((await detectAt({ 'src.zip': plainZip() }, null))?.candidates).toEqual([ARCHIVE_CANDIDATE(['src.zip'])]);
+  });
+
+  it('truncated headers (shorter than a local header, or a name length past the end) parse to [] and stay a plain ZIP', async () => {
+    const overrun = local('a.txt');
+    overrun.writeUInt16LE(0xffff, 26);
+    for (const bytes of [plainZip().subarray(0, 20), overrun]) {
+      expect(zipEntryNames([bytes])).toEqual([]);
+      expect(detectMagicFacts('cut.zip', bytes).map(f => f.reason)).toEqual(['magic_zip']);
+      expect(await detectAt({ 'cut.zip': bytes }, ONLINE_TARGETS.http)).toBeUndefined();
+      expect((await detectAt({ 'cut.zip': bytes }, null))?.candidates).toEqual([ARCHIVE_CANDIDATE(['cut.zip'])]);
+    }
+  });
+
+  it('a marker only inside a member body: the parser reads neutral names, the raw scan still reports a JAR / APK', async () => {
+    const bytes = storedZip({ 'readme.txt': 'mentions META-INF/ and classes.dex\n' });
+    expect(zipEntryNames([bytes])).toEqual(['readme.txt', 'readme.txt']);
+    expect(detectMagicFacts('src.zip', bytes).map(f => f.reason)).toEqual(['zip_jar_or_apk', 'magic_zip']);
+    expect((await detectAt({ 'src.zip': bytes }, ONLINE_TARGETS.http))?.candidates).toEqual([JAR_CANDIDATE(['src.zip']), ARCHIVE_CANDIDATE(['src.zip'])]);
+  });
+});
+
+/** Coordinator plus Domain Solver, Recon and an enabled Static Analyst per challenge; a fixed clock makes versions comparable between arms. */
+async function zipService(challenges: PreparedChallenge[], context?: Partial<ContextSettings>) {
+  const root = makeTempDir('v263-svc-'), workdir = join(root, 'opencode'), skillRoot = join(workdir, 'config', 'opencode', 'skills');
+  mkdirSync(workdir, { recursive: true });
+  await copyRealSkillsTo(skillRoot);
+  const store = storeIn(cleanup, root);
+  const service = createStubService(root, { ...(context ? { context } : {}), experienceStore: store, workdir, skillRoot, expiresAt: Date.now() + 60_000,
+    budget: { maxModelCalls: 100, maxObservableTokens: 100_000, maxToolJobs: 3, allowParallelStaticAnalysis: true }, challenges });
+  cleanup.register(() => service.stopAll('test'));
+  service.bindRoot('root');
+  for (const c of challenges) for (const [prefix, role] of [['solver', 'domain-solver'], ['recon', 'recon'], ['analyst', 'static-analyst']] as const) bindWorking(service, `${prefix}-${c.id}`, role, c.id);
+  // Written by a session that is never projected: a role's own steps carry random step ids, which would differ between arms.
+  store.note({ run: 'A', challenge: challenges[0]!.id, session: 'seed', role: 'recon', call: 'seed', message: 'm0' }, { slot: 'facts', text: 'seed fact' }, () => true);
+  const installed = await loadInstalledSkills(skillRoot);
+  /** Presents one full projection per placement; the funnel and lifecycle cover this session's audit only. */
+  const project = async (session: string, agent: string) => {
+    const full = await prepare(service, session, { messageID: `${session}-1`, placement: 'chat.message' });
+    await present(service, session, full, `${session}-1`, agent);
+    const fullDetail = presented(service, session);
+    const compact = await prepare(service, session, { placement: 'compacting' });
+    const audit = service.audit.filter(a => a.sessionID === session);
+    return {
+      views: [{ version: full.version, body: parseBody(full), detail: fullDetail }, { version: compact.version, body: parseBody(compact), detail: presented(service, session) }],
+      funnel: computeKnowledgeFunnel(audit, installed), discovered: summarizeKnowledgeLifecycle(audit, installed).discovered
+    };
+  };
+  return { service, store, project };
+}
+const fixClock = () => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-12-24T00:00:00Z')); };
+/** The same materials and role with only `offlineKnowledgeGuidance` switched. */
+async function guidanceArms(files: Files, target: PreparedChallenge['target'], session: string, agent: string, context: Partial<ContextSettings> = {}) {
+  const arm = async (extra: Partial<ContextSettings>) => (await zipService([materialChallenge('v263', 'X', files, target)], { ...context, ...extra })).project(session, agent);
+  return { on: await arm({}), off: await arm({ offlineKnowledgeGuidance: false }) };
+}
+
+describe('V26.3 control-service: arms that differ only in offlineKnowledgeGuidance', () => {
+  // `web`: whether the role's projection carries Web candidates at all (Recon never does).
+  const ROLES: Array<{ label: string; session: string; agent: string; context?: Partial<ContextSettings>; web: boolean }> = [
+    { label: 'Coordinator (workbook on)', session: 'root', agent: 'coordinator', web: true },
+    { label: 'Coordinator (workbook off)', session: 'root', agent: 'coordinator', context: { workbook: false }, web: true },
+    { label: 'Domain Solver', session: 'solver-X', agent: 'domain-solver', web: true },
+    { label: 'Recon', session: 'recon-X', agent: 'recon', web: false },
+    { label: 'Static Analyst', session: 'analyst-X', agent: 'static-analyst', web: true }
+  ];
+  /** The object that carries the candidate fields: the challenge entry of the Coordinator intake, or the projection itself. */
+  const carrier = (body: any, session: string) => session === 'root' ? body.intake.challenges[0] : body;
+
+  it.each(ROLES)('$label: a plain ZIP without Web signals gives equal versions and fields, no candidate and suggested 0', async ({ session, agent, context }) => {
+    fixClock();
+    const { on, off } = await guidanceArms({ 'source.zip': plainZip() }, ONLINE_TARGETS.http, session, agent, context);
+    for (const [i, view] of on.views.entries()) {
+      expect(view.version).toBe(off.views[i]!.version);
+      expect(view.body).toEqual(off.views[i]!.body);
+      expect(view.body.mode).toBe('full');
+      expect(carrier(view.body, session)).not.toHaveProperty('offline_knowledge_candidates');
+      expect(carrier(view.body, session)).not.toHaveProperty('web_knowledge_candidates');
+      expect(view.detail).not.toHaveProperty('offline_knowledge_candidates');
+      expect(view.detail).not.toHaveProperty('web_knowledge_candidates');
+    }
+    for (const arm of [on, off]) {
+      expect(arm.funnel.suggested).toBe(0);
+      expect(arm.discovered).toEqual({ methodIndexPresented: true, candidateSkills: [], candidateRefs: [] });
+    }
+    // Control: the comparison does see a difference once the same ZIP belongs to an offline challenge.
+    const offline = await guidanceArms({ 'source.zip': plainZip() }, null, session, agent, context);
+    expect(offline.on.views[0]!.version).not.toBe(offline.off.views[0]!.version);
+    expect(carrier(offline.on.views[0]!.body, session).offline_knowledge_candidates.candidates).toEqual([ARCHIVE_CANDIDATE(['source.zip'])]);
+    expect([offline.on.funnel.suggested, offline.off.funnel.suggested]).toEqual([1, 0]);
+  });
+
+  it.each(ROLES)('$label: a source ZIP with Web signals has no offline summary while the Web summary and suggested count stay', async ({ session, agent, context, web }) => {
+    fixClock();
+    const { on, off } = await guidanceArms({ 'source.zip': storedZip({ 'app/requirements.txt': 'flask\n', 'app/Dockerfile': 'FROM scratch\n' }) }, ONLINE_TARGETS.http, session, agent, context);
+    const expected = buildWebKnowledgeBlock(['material_python_web', 'material_build_or_config'], await installedSkills());
+    for (const [i, view] of on.views.entries()) {
+      const other = off.views[i]!;
+      expect(view.version).toBe(other.version);
+      for (const { body, detail } of [view, other]) {
+        expect(carrier(body, session)).not.toHaveProperty('offline_knowledge_candidates');
+        expect(detail).not.toHaveProperty('offline_knowledge_candidates');
+        expect(carrier(body, session).web_knowledge_candidates).toEqual(web ? expected : undefined);
+        expect(detail.web_knowledge_candidates).toEqual(web ? summarizeWebCandidateAudit(expected!) : undefined);
+        expect(JSON.stringify(detail.web_knowledge_candidates ?? null)).not.toContain('source.zip');
+      }
+    }
+    for (const arm of [on, off]) expect(arm.discovered).toMatchObject({ candidateSkills: [], candidateRefs: [] });
+    expect(on.funnel.suggested).toBe(off.funnel.suggested);
+    if (web) expect(on.funnel.suggested).toBeGreaterThan(0);
+    else expect(on.funnel.suggested).toBe(0);
+  });
+});
+
+describe('V26.3 control-service: several challenges, cache and redaction', () => {
+  it.each([true, false])('only the online plain-ZIP challenge drops out of the Coordinator intake and summary (workbook=%s)', async workbook => {
+    fixClock();
+    const challenges = () => [
+      materialChallenge('v263', 'P', { 'source.zip': plainZip() }, ONLINE_TARGETS.http),
+      materialChallenge('v263', 'J', { 'app.jar': zip(['META-INF/MANIFEST.MF']) }, ONLINE_TARGETS.tcp),
+      materialChallenge('v263', 'O', { 'archive.zip': plainZip() }, null)
+    ];
+    const on = await zipService(challenges(), { workbook }), off = await zipService(challenges(), { workbook, offlineKnowledgeGuidance: false });
+    const a = await on.project('root', 'coordinator'), b = await off.project('root', 'coordinator');
+    for (const [i, view] of a.views.entries()) {
+      const [p, j, o] = view.body.intake.challenges;
+      expect(p).toEqual(b.views[i]!.body.intake.challenges[0]);
+      expect(p).not.toHaveProperty('offline_knowledge_candidates');
+      expect(p.materials).toEqual({ count: 1, names: ['source.zip'] });
+      expect(j.offline_knowledge_candidates.candidates).toEqual([JAR_CANDIDATE(['app.jar']), ARCHIVE_CANDIDATE(['app.jar'])]);
+      expect(o.offline_knowledge_candidates.candidates).toEqual([ARCHIVE_CANDIDATE(['archive.zip'])]);
+      // Two JAR candidates and one offline archive candidate; the online plain ZIP adds none.
+      expect(view.detail.offline_knowledge_candidates).toEqual({ count: 3, skills: ['misc-forensics-analysis', 'reverse-binary-analysis'],
+        refs: ['misc-forensics-analysis/archive-and-metadata-analysis', 'reverse-binary-analysis/bytecode-and-firmware-unpacking'], reasons: ['magic_zip', 'zip_jar_or_apk'] });
+      expect(b.views[i]!.detail).not.toHaveProperty('offline_knowledge_candidates');
+    }
+    for (const [session, agent] of [['solver-P', 'domain-solver'], ['recon-P', 'recon'], ['analyst-P', 'static-analyst']] as const)
+      for (const view of (await on.project(session, agent)).views) expect(view.body).not.toHaveProperty('offline_knowledge_candidates');
+    expect((await on.project('solver-J', 'domain-solver')).views[0]!.body.offline_knowledge_candidates.candidates).toHaveLength(2);
+  });
+
+  it('a name registered for redaction after the cache is warm is masked on the next full projection, and no summary names a file', async () => {
+    fixClock();
+    const token = 'synthetic-private-token';
+    const files: Files = { [`${token}-notes.txt`]: plainZip(), [`pack-${token}.txt`]: plainZip(), [`${token}-source.zip`]: plainZip() };
+    const X = materialChallenge('v263', 'X', files, ONLINE_TARGETS.http);
+    const { service, store } = await zipService([X]);
+    const candidateFiles = (body: any, session: string) => (session === 'root' ? body.intake.challenges[0] : body).offline_knowledge_candidates.candidates.map((c: any) => c.files);
+    const roles = [['root', 'coordinator'], ['solver-X', 'domain-solver'], ['recon-X', 'recon'], ['analyst-X', 'static-analyst']] as const;
+    const warm = new Map<string, string>();
+    for (const [session] of roles) {
+      const res = await prepare(service, session, { messageID: `${session}-w`, placement: 'chat.message' });
+      expect(candidateFiles(parseBody(res), session)).toEqual([[`${token}-notes.txt`, `pack-${token}.txt`]]);
+      warm.set(session, res.version);
+    }
+    // The bytes are gone, so what follows can only come from the warm cache.
+    for (const name of Object.keys(files)) rmSync(join(X.materialsDir, name));
+    store.addRedactions([token]);
+    for (const [session, agent] of roles) {
+      const res = await prepare(service, session, { messageID: `${session}-r`, placement: 'chat.message' });
+      expect(res.version).not.toBe(warm.get(session));
+      expect(candidateFiles(parseBody(res), session)).toEqual([['<redacted>-notes.txt', 'pack-<redacted>.txt']]);
+      await present(service, session, res, `${session}-r`, agent);
+      const summary = presented(service, session).offline_knowledge_candidates;
+      expect(summary).toEqual({ count: 1, skills: ['misc-forensics-analysis'], refs: ['misc-forensics-analysis/archive-and-metadata-analysis', 'misc-forensics-analysis/file-format-and-encoding'], reasons: ['extension_mismatch', 'magic_zip'] });
+      for (const leaked of [token, '<redacted>', 'notes', 'pack-', 'source']) expect(JSON.stringify(summary)).not.toContain(leaked);
+    }
   });
 });
