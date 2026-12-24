@@ -109,7 +109,18 @@
 
 ## 3. WP-2：Opt-in 檢查點交接與重推理治理
 
-所有新設定鍵預設省略（關閉）；未配置時既有 profile、state／version hash、審計與摘要形狀不變。
+所有新設定鍵預設省略（關閉）。相容承諾分兩層（由 [V27 規格](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.1 改寫，取代原先「未配置時 state／version hash 與摘要形狀不變」的說法）：
+
+- **行為與審計事件不變：** 未配置本節設定鍵時，不觸發 checkpoint `due`、不建立 `state.checkpoint`、不產生 `solver.checkpoint`／`solver.checkpoint.presented`／`model.heavy_reasoning` 審計，也不影響 closure、工具准入或執行規則。
+- **純觀察欄位可新增：** `state`、`host_facts`、`decisionFacts` 與摘要可新增沒有停損語義的觀察欄位；`version` 摘要與位元組數隨內容更新，不視為破壞相容。封閉審計事件與既有事件欄位要擴充時，依 V27 §3.1 的協調演進規則同步修改投影、白名單、Python 驗證器與正反測試。
+
+> 版本註記（V25）：自 V25 起，唯一正確 running `domain-solver` execution 的 snapshot、`state`、version 及衍生 bytes／hash 會新增 always-on `cadence` 欄位（`experiments_since_workbook`、`compactions`、`calls_since_compaction`）；checkpoint 設定鍵、`state.checkpoint` 與審計事件契約不變。其餘角色與非 running 狀態的形狀不變。
+>
+> 版本註記（V26）：上述 `cadence` 再新增 `experiments_since_hypothesis` 與 `hypothesis_written`，共 5 欄。另有兩處在未配置本節設定鍵時也會改變形狀：`domain-solver` 交回的 `decisionFacts`（及其顯示行）新增 `experimentsSinceHypothesis` 與 `hypothesisWritten`；工作簿啟用時，Coordinator 與 Recovery Critic 的 `host_facts` 每題新增 `direction`，放不下時計入 `omitted.direction`。由此衍生的 version、bytes／hash 與 `context.presented` 摘要隨之改變。checkpoint 設定鍵、`state.checkpoint` 與審計事件契約不變。詳見 [V26 規格](2026-12-24-design-v26-direction-cadence-and-live-direction-counts.md)。
+>
+> 版本註記（V26.2）：在未配置本節設定鍵時，另有一個選填的正向布林會改變形狀：僅當可確認本題首次 `domain-solver` 派發的剩餘牆鐘已過半、且無候選與 package 時，`cadence` 新增 `first_turn_half_elapsed_no_candidate: true`，交回的 `decisionFacts` 新增 `firstTurnHalfElapsedNoCandidate: true`，顯示行新增對應 token；其餘情形完全省略。由此衍生的 version、bytes／hash 隨之改變。checkpoint 設定鍵、`state.checkpoint` 與審計事件契約不變。詳見 [V26.2 規格](2026-12-24-design-v26-2-first-turn-half-elapsed-fact.md)。
+
+> 版本註記（V26.4）：`eval-long-soft` 範例與 `--eval-tier long-soft` 屬明選評估組，不改本節設定鍵未配置時的語義。詳見 [V26.4 規格](2026-12-24-design-v26-4-long-soft-eval-tier.md)。
 
 ### 3.1 新預算設定鍵與校驗
 
