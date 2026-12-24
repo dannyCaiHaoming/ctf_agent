@@ -4,6 +4,11 @@
 Zero model calls, zero Docker calls, zero repository writes. Outputs ONLY digests,
 counts, booleans, and seq numbers (never message text, tool payloads, flags, or secrets).
 
+`snapshot` / `verify` lock the actual bytes, file set and executable bits of SNAPSHOT_PATHS and `dist/`, plus HEAD
+(V28 §2.3). NOT_COVERED lists what a passing snapshot does not prove. Entries whose executed content cannot be proven
+(symlinks, special or unreadable files) fail the whole snapshot. This catches accidental drift after review; it does not
+resist someone who can rewrite the manifest or this script.
+
 Usage:
   python3 -B -I tests/manual/post-fix-verify.py snapshot --repo . [--out <manifest.json>]
   python3 -B -I tests/manual/post-fix-verify.py verify   --repo . --manifest <manifest.json>
@@ -18,86 +23,168 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 
-REQUIRED_MANIFEST_CHECKS = (
-    "authorization",
-    "independentAudit",
-    "deterministicTestsPassed",
-    "antiLeakClean",
+MANIFEST_SCHEMA_VERSION = 2
+# 執行入口會載入或據以產生批次的路徑。改這份清單時，下一份也要跟著改：自測要求每個受版本控制的路徑恰好落在其中一份。
+SNAPSHOT_PATHS = (
+    "apps/", "packages/", "product/", "config/", "docker/", "tests/manual/",
+    "package.json", "package-lock.json", "tsconfig.json",
 )
+SNAPSHOT_NOT_EXECUTED = (
+    ".claude/", ".github/", "docs/", "fixtures/", "scripts/", "tests/bootstrap/", "tests/contract/", "tests/eval/",
+    ".env.example", ".gitignore", ".nvmrc", "AGENTS.md", "CLAUDE.md", "README.md", "tsconfig.build.json", "vitest.config.ts",
+)
+# 原樣寫入 manifest，讓讀者看到快照沒有證明什麼。
+NOT_COVERED = ("node_modules", "environment_variables", "env_files", "tool_image", "opencode_binary", "node_version", "batch_directory")
+SKIPPED_DIRS = frozenset({"__pycache__", "node_modules"})
+GIT_EVIDENCE_KINDS = ("staged", "unstaged", "untracked")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+HEAD_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+class SnapshotError(Exception):
+    """快照無法證明內容；訊息是固定碼，必要時附倉庫相對路徑。呼叫端不得輸出部分結果。"""
+
+    def __init__(self, code: str, rel: str | None = None) -> None:
+        # 檔名可含換行等控制字元，跳脫後才不會在 markdown 報告裡偽造出另一行。
+        shown = "" if rel is None else ":" + re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group()):02x}", rel)
+        super().__init__(code + shown)
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def run_git(repo: Path, *args: str) -> bytes:
-    return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
+    # 繼承的 GIT_DIR、GIT_WORK_TREE、GIT_INDEX_FILE 等會讓 git 看向別的倉庫或 index。
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE, env=env)
+    except (OSError, subprocess.CalledProcessError):
+        raise SnapshotError("snapshot_git_failed") from None
 
 
-def hash_tree(root: Path, rel_base: Path) -> dict[str, Any]:
-    """Deterministic SHA-256 over relative paths + file digests under root."""
-    if not root.exists():
-        return {"exists": False, "fileCount": 0, "sha256": None}
-    entries: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        filenames.sort()
-        for fname in filenames:
-            p = Path(dirpath) / fname
-            if p.is_symlink():
-                target = os.readlink(p)
-                digest = sha256_bytes(f"symlink:{target}".encode("utf-8"))
-            else:
-                digest = sha256_file(p)
-            rel = p.relative_to(rel_base).as_posix()
-            entries.append(f"{rel}\0{digest}\n")
-    joined = "".join(entries).encode("utf-8")
-    return {
-        "exists": True,
-        "fileCount": len(entries),
-        "sha256": sha256_bytes(joined),
-    }
+def file_identity(st: os.stat_result) -> tuple[int, ...]:
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+
+
+def hash_regular_file(path: Path, rel: str, before: os.stat_result) -> list[Any]:
+    """[相對路徑, 可執行與否, 大小, 內容摘要]。讀取期間檔案被改寫或替換時失敗，因為讀到的可能不是任何一個完整版本。"""
+    digest, size = hashlib.sha256(), 0
+    try:
+        # O_NONBLOCK：lstat 之後若被換成 FIFO，開啟不會卡住，隨後由身份比對擋下。
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            opened = os.fstat(fd)
+            while file_identity(opened) == file_identity(before) and (chunk := os.read(fd, 1 << 20)):
+                digest.update(chunk)
+                size += len(chunk)
+            after = (os.fstat(fd), os.lstat(path))
+        finally:
+            os.close(fd)
+    except OSError:
+        raise SnapshotError("snapshot_unreadable", rel) from None
+    if any(file_identity(st) != file_identity(before) for st in (opened, *after)) or size != before.st_size:
+        raise SnapshotError("snapshot_unstable", rel)
+    return [rel, bool(before.st_mode & stat.S_IXUSR), size, digest.hexdigest()]
+
+
+def walk_entry(path: Path, rel: str, records: list[list[Any]]) -> None:
+    """把一個項目及其子項目加入 records；不能證明內容的項目一律拋出，不略過也不記為不存在。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise SnapshotError("snapshot_unreadable", rel) from None
+    name = path.name
+    if stat.S_ISLNK(st.st_mode):
+        raise SnapshotError("snapshot_unsupported_entry:symlink", rel)
+    if stat.S_ISREG(st.st_mode):
+        if name == ".DS_Store":
+            return
+        if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
+            raise SnapshotError("snapshot_unsupported_entry:credential_file", rel)
+        records.append(hash_regular_file(path, rel, st))
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        raise SnapshotError("snapshot_unsupported_entry:special", rel)
+    if name in SKIPPED_DIRS:
+        return
+    try:
+        names = os.listdir(path)
+    except OSError:
+        raise SnapshotError("snapshot_unreadable", rel) from None
+    for child in sorted(names, key=os.fsencode):
+        try:
+            # Python 以替代字元表示無效 UTF-8 的檔名而不報錯，所以主動檢查；錯誤只附上層目錄。
+            child.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            raise SnapshotError("snapshot_unsupported_entry:name_encoding", rel) from None
+        walk_entry(path / child, f"{rel}/{child}", records)
+
+
+def hash_path(repo: Path, listed: str) -> dict[str, Any]:
+    """清單中一個路徑的存在與否、檔案數與內容摘要。直接讀檔案系統，不靠 Git 列舉。"""
+    parts = listed.rstrip("/").split("/")
+    for depth in range(1, len(parts) + 1):
+        rel = "/".join(parts[:depth])
+        try:
+            # 不可用 Path.exists()：它跟隨連結，失效連結會被誤記為「不存在」。
+            st = os.lstat(repo / rel)
+        except FileNotFoundError:
+            return {"exists": False, "fileCount": 0, "sha256": None}
+        except OSError:
+            raise SnapshotError("snapshot_unreadable", rel) from None
+        if stat.S_ISLNK(st.st_mode):
+            raise SnapshotError("snapshot_unsupported_entry:symlink", rel)
+    records: list[list[Any]] = []
+    walk_entry(repo / rel, rel, records)
+    records.sort(key=lambda record: record[0].encode("utf-8"))
+    # 每筆以 JSON 編碼，檔名含空格、換行或引號也不會產生歧義。
+    lines = "".join(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n" for record in records)
+    return {"exists": True, "fileCount": len(records), "sha256": sha256_bytes(lines.encode("utf-8"))}
+
+
+def git_evidence(repo: Path) -> dict[str, Any]:
+    """受審當時的暫存狀態，只作說明；內容是否一致只由位元組摘要決定。"""
+    raw = run_git(repo, "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "-z",
+                  "--untracked-files=all", "--no-renames", "--", *SNAPSHOT_PATHS)
+    paths: dict[str, list[bytes]] = {kind: [] for kind in GIT_EVIDENCE_KINDS}
+    for entry in raw.split(b"\0"):
+        kind = entry[:2]
+        if kind == b"? ":
+            paths["untracked"].append(entry[2:])
+        elif kind in (b"1 ", b"u "):
+            # `1 XY …` 在路徑前有 8 個欄位，未合併的 `u XY …` 有 10 個；路徑本身可含空格。
+            path = entry.split(b" ", 8 if kind == b"1 " else 10)[-1]
+            if entry[2:3] != b".":
+                paths["staged"].append(path)
+            if entry[3:4] != b".":
+                paths["unstaged"].append(path)
+        elif entry:
+            raise SnapshotError("snapshot_git_failed")
+    return {kind: {"count": len(found), "sha256": sha256_bytes(b"".join(p + b"\0" for p in sorted(found)))} for kind, found in paths.items()}
 
 
 def compute_snapshot(repo: Path) -> dict[str, Any]:
     repo = repo.resolve()
-    head = run_git(repo, "rev-parse", "HEAD").decode("utf-8").strip()
-    # `git diff HEAD` captures BOTH staged and unstaged modifications to tracked files.
-    diff_apps_product = run_git(repo, "diff", "HEAD", "--", "apps/", "product/")
-    untracked_raw = run_git(
-        repo, "ls-files", "--others", "--exclude-standard", "--", "apps/", "product/"
-    ).decode("utf-8")
-    untracked_files: dict[str, str] = {}
-    for rel in sorted(line for line in untracked_raw.splitlines() if line.strip()):
-        p = repo / rel
-        if p.is_file():
-            untracked_files[rel] = sha256_file(p)
-    dist_info = hash_tree(repo / "dist", repo)
     return {
-        "head": head,
-        "diffHeadAppsProductSha256": sha256_bytes(diff_apps_product),
-        "untrackedAppsProduct": untracked_files,
-        "dist": dist_info,
+        "head": run_git(repo, "rev-parse", "HEAD").decode("utf-8").strip(),
+        "content": {listed: hash_path(repo, listed) for listed in SNAPSHOT_PATHS},
+        "dist": hash_path(repo, "dist"),
+        "gitEvidence": git_evidence(repo),
+        "notCovered": list(NOT_COVERED),
     }
 
 
 def build_manifest_template(repo: Path) -> dict[str, Any]:
     return {
-        "schemaVersion": 1,
+        "schemaVersion": MANIFEST_SCHEMA_VERSION,
         "snapshot": compute_snapshot(repo),
         "authorization": None,
         "independentAudit": None,
@@ -108,43 +195,136 @@ def build_manifest_template(repo: Path) -> dict[str, Any]:
     }
 
 
-def verify_manifest(repo: Path, manifest_path: Path) -> dict[str, Any]:
+MANIFEST_FIELDS = frozenset({"schemaVersion", "snapshot", "authorization", "independentAudit", "deterministicTestsPassed", "antiLeakClean", "boundaryChange", "notes"})
+SNAPSHOT_FIELDS = frozenset({"head", "content", "dist", "gitEvidence", "notCovered"})
+
+
+def is_count(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def is_digest(value: Any) -> bool:
+    return isinstance(value, str) and SHA256_RE.fullmatch(value) is not None
+
+
+def is_tree_record(value: Any) -> bool:
+    if not isinstance(value, dict) or set(value) != {"exists", "fileCount", "sha256"}:
+        return False
+    if value["exists"] is True:
+        return is_count(value["fileCount"]) and is_digest(value["sha256"])
+    return value["exists"] is False and is_count(value["fileCount"]) and value["fileCount"] == 0 and value["sha256"] is None
+
+
+def is_blank(value: Any) -> bool:
+    return not isinstance(value, str) or not value.strip()
+
+
+def snapshot_structure_errors(snapshot: Any) -> list[str]:
+    if not isinstance(snapshot, dict):
+        return ["snapshot_missing"]
     errors: list[str] = []
+    head, content, evidence = snapshot.get("head"), snapshot.get("content"), snapshot.get("gitEvidence")
+    if not isinstance(head, str) or not HEAD_RE.fullmatch(head):
+        errors.append("manifest_invalid:snapshot.head")
+    if not isinstance(content, dict):
+        errors.append("manifest_invalid:snapshot.content")
+    else:
+        for listed in SNAPSHOT_PATHS:
+            if listed not in content:
+                errors.append(f"manifest_invalid:snapshot.content.missing:{listed}")
+            elif not is_tree_record(content[listed]):
+                errors.append(f"manifest_invalid:snapshot.content.type:{listed}")
+        if not set(content) <= set(SNAPSHOT_PATHS):
+            errors.append("manifest_invalid:snapshot.content.unknown")
+    if not is_tree_record(snapshot.get("dist")):
+        errors.append("manifest_invalid:snapshot.dist")
+    if not isinstance(evidence, dict) or set(evidence) != set(GIT_EVIDENCE_KINDS) or any(
+        not isinstance(item, dict) or set(item) != {"count", "sha256"} or not is_count(item["count"]) or not is_digest(item["sha256"])
+        for item in evidence.values()
+    ):
+        errors.append("manifest_invalid:snapshot.gitEvidence")
+    if snapshot.get("notCovered") != list(NOT_COVERED):
+        errors.append("manifest_invalid:snapshot.notCovered")
+    return errors
+
+
+def audit_errors(audit: Any) -> tuple[list[str], list[str]]:
+    """(結構錯誤, 審查錯誤)。字串一律是結構錯誤：它說不出作者與審計者，等於繞過自審檢查。"""
+    if audit is None or audit == {}:
+        return [], ["field_missing:independentAudit"]
+    if not isinstance(audit, dict):
+        return ["manifest_invalid:independentAudit"], []
+    author, reviewer = audit.get("author"), audit.get("reviewer")
+    named = not is_blank(author) and not is_blank(reviewer)
+    valid = (named and set(audit) <= {"author", "reviewer", "selfAudit", "reference"}
+             and isinstance(audit.get("selfAudit", False), bool) and isinstance(audit.get("reference", ""), str))
+    same = named and author.strip().casefold() == reviewer.strip().casefold()
+    return ([] if valid else ["manifest_invalid:independentAudit"],
+            ["invalid_independent_audit:self_audit_disallowed"] if same or audit.get("selfAudit") is True else [])
+
+
+def manifest_errors(manifest: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """(結構錯誤, 審查錯誤)。有結構錯誤時 manifest 的內容不可信，呼叫端不得再拿它比對。"""
+    snapshot, authorization = manifest.get("snapshot"), manifest.get("authorization")
+    structure = snapshot_structure_errors(snapshot)
+    review: list[str] = []
+    if authorization is None or authorization == {} or (isinstance(authorization, str) and not authorization.strip()):
+        review.append("field_missing:authorization")
+    elif not isinstance(authorization, (str, dict)):
+        structure.append("manifest_invalid:authorization")
+    audit_structure, audit_review = audit_errors(manifest.get("independentAudit"))
+    structure += audit_structure
+    review += audit_review
+    review += [f"check_not_true:{field}" for field in ("deterministicTestsPassed", "antiLeakClean") if manifest.get(field) is not True]
+    if not isinstance(manifest.get("boundaryChange"), bool):
+        structure.append("manifest_invalid:boundaryChange")
+    if not isinstance(manifest.get("notes"), str):
+        structure.append("manifest_invalid:notes")
+    if not set(manifest) <= MANIFEST_FIELDS or (isinstance(snapshot, dict) and not set(snapshot) <= SNAPSHOT_FIELDS):
+        structure.append("manifest_invalid:unknown_field")
+    return structure, review
+
+
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def verify_manifest(repo: Path, manifest_path: Path) -> dict[str, Any]:
     if not manifest_path.is_file():
         return {"ok": False, "errors": [f"manifest_missing:{manifest_path}"]}
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     except Exception as exc:
         return {"ok": False, "errors": [f"manifest_invalid_json:{type(exc).__name__}"]}
-
     if not isinstance(manifest, dict):
         return {"ok": False, "errors": ["manifest_not_object"]}
+    version = manifest.get("schemaVersion")
+    # 第 1 版沒有涵蓋範圍的證據，不讀取；True 與 2.0 在 Python 會等於整數，所以比對型別。
+    if type(version) is not int or version != MANIFEST_SCHEMA_VERSION:
+        return {"ok": False, "errors": ["manifest_schema_unsupported"]}
 
-    for field in REQUIRED_MANIFEST_CHECKS:
-        val = manifest.get(field)
-        if field in ("deterministicTestsPassed", "antiLeakClean"):
-            if val is not True:
-                errors.append(f"check_not_true:{field}")
-        else:
-            if not val or (isinstance(val, str) and not val.strip()):
-                errors.append(f"field_missing:{field}")
+    structure, errors = manifest_errors(manifest)
+    if structure:
+        return {"ok": False, "errors": structure + errors}
 
-    audit = manifest.get("independentAudit")
-    if isinstance(audit, dict):
-        if audit.get("selfAudit") is True or audit.get("reviewer") == audit.get("author"):
-            errors.append("invalid_independent_audit:self_audit_disallowed")
-
-    expected = manifest.get("snapshot")
-    if not isinstance(expected, dict):
-        errors.append("snapshot_missing")
-        return {"ok": False, "errors": errors}
-
-    actual = compute_snapshot(repo)
-    for key in ("head", "diffHeadAppsProductSha256", "untrackedAppsProduct", "dist"):
-        if expected.get(key) != actual.get(key):
-            errors.append(f"snapshot_mismatch:{key}")
-
-    return {"ok": not errors, "errors": errors, "actual": actual}
+    expected = manifest["snapshot"]
+    try:
+        actual = compute_snapshot(repo)
+    except SnapshotError as exc:
+        return {"ok": False, "errors": [*errors, str(exc)]}
+    if expected["head"] != actual["head"]:
+        errors.append("snapshot_mismatch:head")
+    errors += [f"snapshot_mismatch:content:{listed}" for listed in SNAPSHOT_PATHS if expected["content"][listed] != actual["content"][listed]]
+    if expected["dist"] != actual["dist"]:
+        errors.append("snapshot_mismatch:dist")
+    result = {"ok": not errors, "errors": errors, "actual": actual}
+    if expected["gitEvidence"] != actual["gitEvidence"]:
+        # `git add` 不改變執行內容，所以只提示，不算失敗。
+        result["gitEvidenceChanged"] = True
+    return result
 
 
 # Closed tool whitelist (launcher MANAGED_TOOLS plus known native tools); `ctf_*` plugin IDs fold into dotted names.
@@ -3106,7 +3286,11 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "snapshot":
-        m = build_manifest_template(Path(args.repo))
+        try:
+            m = build_manifest_template(Path(args.repo))
+        except SnapshotError as exc:
+            sys.stdout.write(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2) + "\n")
+            return 1
         text = json.dumps(m, ensure_ascii=False, indent=2) + "\n"
         if args.out:
             out_path = Path(args.out)

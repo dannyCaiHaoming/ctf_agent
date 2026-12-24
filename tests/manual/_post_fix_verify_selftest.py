@@ -1,18 +1,26 @@
 """Self-test of post-fix-verify.py, loaded only by its `--self-test`. All runs are fictional."""
 
+import contextlib
+import copy
+import hashlib
+import io
 import json
+import os
+import posixpath
+import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 # `post_fix_verify` is the running main script, registered under that name by its `run_self_test`.
 from post_fix_verify import (
-    ALLOWED_RUN_STATUSES, CONTEXT_PRESSURE_KEYS, DENIAL_CAUSES, DENIAL_CAUSE_OF, DENIAL_CAUSE_REASONS,
+    ALLOWED_RUN_STATUSES, CONTEXT_PRESSURE_KEYS, DENIAL_CAUSES, DENIAL_CAUSE_OF, DENIAL_CAUSE_REASONS, NOT_COVERED,
     REPLAY_BUILDERS_V2, REPLAY_SCHEMA, REPLAY_SCHEMA_V2, REPLAY_SECTIONS, REPLAY_SECTIONS_V2, ReplayContext,
-    ReplayQuality, RunSnapshot, SECTIONS, analyze_run, build_manifest_template, denial_cause, diagnose_run,
+    ReplayQuality, RunSnapshot, SECTIONS, SNAPSHOT_NOT_EXECUTED, SNAPSHOT_PATHS, SnapshotError, analyze_run, build_manifest_template, denial_cause, diagnose_run,
     exclusive_quantile, is_valid_pressure_budget, pressure_budget_state, render_diagnostics, render_markdown,
-    render_replay, replay_metrics, verify_manifest, workbook_entries,
+    main, render_replay, replay_metrics, verify_manifest, workbook_entries,
 )
 
 
@@ -938,6 +946,493 @@ def self_test_workbook_invalidates(root: Path) -> None:
     assert cleared_metrics["postCriticWrites"]["postCriticEntryIds"] == 0, cleared_metrics
 
 
+class SyntheticRepo:
+    """一個涵蓋 SNAPSHOT_PATHS 每一項的合成倉庫，以及對它鎖定的有效 manifest。"""
+
+    def __init__(self, root: Path, label: str) -> None:
+        self.dir, self.manifest_path = root / f"snapshot-{label}", root / f"snapshot-{label}.json"
+        self.dir.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.test")
+        self.git("config", "user.name", "Test")
+        for listed in SNAPSHOT_PATHS:
+            self.write(self.member(listed), f"original {listed}\n")
+        for rel in ("docs/a.md", "tests/contract/a.test.ts"):
+            self.write(rel, "not executed\n")
+        self.write(".gitignore", "dist/\n*.ignored\n__pycache__/\nnode_modules/\n.DS_Store\n")
+        self.write("apps/local.ignored", "original\n")
+        self.write("dist/a.js", "original\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "init")
+        self.manifest = self.lock()
+
+    @staticmethod
+    def member(listed: str) -> str:
+        """清單項目裡一定存在的檔案：目錄項目用 nested/file.txt，檔案項目就是它自己。"""
+        return f"{listed}nested/file.txt" if listed.endswith("/") else listed
+
+    def git(self, *args: str) -> None:
+        subprocess.check_call(["git", "-C", str(self.dir), *args], stdout=subprocess.DEVNULL)
+
+    def write(self, rel: str, text: str) -> Path:
+        path = self.dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def lock(self) -> dict[str, Any]:
+        return {**build_manifest_template(self.dir), "authorization": "synthetic authorization", "deterministicTestsPassed": True, "antiLeakClean": True,
+                "independentAudit": {"author": "author", "reviewer": "reviewer", "selfAudit": False, "reference": "synthetic"}}
+
+    def verify(self, manifest: Any = None) -> dict[str, Any]:
+        text = manifest if isinstance(manifest, str) else json.dumps(self.manifest if manifest is None else manifest)
+        self.manifest_path.write_text(text, encoding="utf-8")
+        return verify_manifest(self.dir, self.manifest_path)
+
+    def errors(self, manifest: Any = None) -> list[str]:
+        res = self.verify(manifest)
+        assert res["ok"] is (not res["errors"]), res
+        return res["errors"]
+
+    @contextlib.contextmanager
+    def replaced(self, rel: str) -> Iterator[Path]:
+        """把既有檔案或目錄移開，讓案例在原位放別的東西；結束時還原原本的 inode。"""
+        path, saved = self.dir / rel, self.manifest_path.with_suffix(".saved")
+        os.rename(path, saved)
+        try:
+            yield path
+        finally:
+            if path.is_symlink() or not path.is_dir():
+                path.unlink(missing_ok=True)
+            else:
+                subprocess.check_call(["rm", "-rf", str(path)])
+            os.rename(saved, path)
+
+
+def assert_locked_out(repo: SyntheticRepo, error: str) -> None:
+    """verify 失敗且沒有部分結果；snapshot 也不產生 manifest。"""
+    res = repo.verify()
+    assert res == {"ok": False, "errors": [error]}, res
+    try:
+        build_manifest_template(repo.dir)
+    except SnapshotError as exc:
+        assert str(exc) == error, exc
+    else:
+        raise AssertionError(f"snapshot accepted: {error}")
+
+
+def self_test_snapshot_content(root: Path) -> None:
+    repo = SyntheticRepo(root, "content")
+    res = repo.verify()
+    assert res["ok"] and "gitEvidenceChanged" not in res and list(res["actual"]["content"]) == list(SNAPSHOT_PATHS), res
+    assert repo.errors(dict(reversed(list(repo.manifest.items())))) == []
+    reordered = copy.deepcopy(repo.manifest)
+    reordered["snapshot"]["content"] = dict(reversed(list(reordered["snapshot"]["content"].items())))
+    assert repo.errors(reordered) == []
+
+    # 不執行的路徑可以改；空目錄與明列排除的項目不影響摘要。
+    for rel in ("docs/a.md", "tests/contract/a.test.ts", "apps/__pycache__/x.pyc", "apps/node_modules/pkg/index.js", "apps/.DS_Store"):
+        repo.write(rel, "changed\n")
+    (repo.dir / "apps/empty").mkdir()
+    assert repo.errors() == []
+    # 略過的只有這些名稱的目錄；同名的一般檔案照樣計入。
+    named = repo.write("config/node_modules", "a file\n")
+    assert repo.errors() == ["snapshot_mismatch:content:config/"]
+    named.unlink()
+
+    for listed in SNAPSHOT_PATHS:
+        expected, path = [f"snapshot_mismatch:content:{listed}"], repo.dir / repo.member(listed)
+        original = path.read_bytes()
+        path.write_bytes(original.replace(b"original", b"modified"))  # 大小不變
+        assert repo.errors() == expected, listed
+        path.write_bytes(original)
+        assert repo.errors() == [], listed
+        path.chmod(0o755)
+        assert repo.errors() == expected, listed
+        path.chmod(0o644)
+        path.unlink()
+        assert repo.errors() == expected, listed
+        path.mkdir()
+        assert repo.errors() == expected, listed
+        (path / "inside.txt").write_bytes(original)
+        assert repo.errors() == expected, listed
+        (path / "inside.txt").unlink()
+        path.rmdir()
+        path.write_bytes(original)
+        if listed.endswith("/"):
+            added = repo.write(f"{listed}added.txt", "added\n")
+            assert repo.errors() == expected, listed
+            added.unlink()
+        assert repo.errors() == [], listed
+
+    # 檔案項目的「新增」：鎖定時不存在、之後才出現。整個目錄消失也要被抓到。
+    with repo.replaced("tsconfig.json"):
+        absent = repo.lock()
+        assert absent["snapshot"]["content"]["tsconfig.json"] == {"exists": False, "fileCount": 0, "sha256": None}
+        assert repo.errors(absent) == []
+    assert repo.errors(absent) == ["snapshot_mismatch:content:tsconfig.json"]
+    with repo.replaced("tests"):
+        assert repo.errors() == ["snapshot_mismatch:content:tests/manual/"]
+    with repo.replaced("dist"):
+        assert repo.errors() == ["snapshot_mismatch:dist"]
+
+    # Git 看不到的改動：assume-unchanged、skip-worktree 與被忽略的檔案。
+    path = repo.dir / repo.member("packages/")
+    original = path.read_bytes()
+    for flag in ("assume-unchanged", "skip-worktree"):
+        repo.git("update-index", f"--{flag}", repo.member("packages/"))
+        path.write_text("hidden\n", encoding="utf-8")
+        assert repo.errors() == ["snapshot_mismatch:content:packages/"], flag
+        path.write_bytes(original)
+        repo.git("update-index", f"--no-{flag}", repo.member("packages/"))
+    repo.write("apps/local.ignored", "changed!\n")
+    assert repo.errors() == ["snapshot_mismatch:content:apps/"]
+    repo.write("apps/local.ignored", "original\n")
+
+    # `git add` 不改變內容：仍通過，只提示暫存狀態不同。
+    repo.write("product/draft.md", "draft\n")
+    path.write_text("edited\n", encoding="utf-8")
+    locked = repo.lock()
+    counts = lambda manifest: {kind: item["count"] for kind, item in manifest["snapshot"]["gitEvidence"].items()}
+    assert counts(locked) == {"staged": 0, "unstaged": 1, "untracked": 1}, locked
+    repo.git("add", "-A")
+    res = repo.verify(locked)
+    assert res["ok"] and res["gitEvidenceChanged"] is True, res
+    assert counts(repo.lock()) == {"staged": 2, "unstaged": 0, "untracked": 0}
+    # 同樣的位元組提交後，只有 HEAD 不同。
+    repo.git("commit", "-q", "-m", "second")
+    assert repo.errors(locked) == ["snapshot_mismatch:head"]
+
+    # 繼承的 GIT_* 不得把工具導向別的倉庫；證據也不受影響。
+    clean = repo.lock()
+    other = SyntheticRepo(root, "other")
+    polluted = {"GIT_DIR": str(other.dir / ".git"), "GIT_WORK_TREE": str(other.dir), "GIT_INDEX_FILE": str(root / "absent-index")}
+    os.environ.update(polluted)
+    try:
+        res = repo.verify(clean)
+    finally:
+        for name in polluted:
+            del os.environ[name]
+    assert res["ok"] and "gitEvidenceChanged" not in res, res
+    # 工具不寫倉庫：index 的位元組與修改時間都不變。
+    index = repo.dir / ".git/index"
+    os.utime(repo.dir / repo.member("apps/"))
+    before = (index.read_bytes(), index.stat().st_mtime_ns)
+    repo.lock()
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+
+
+def self_test_snapshot_names(root: Path) -> None:
+    repo = SyntheticRepo(root, "names")
+    names = ["中文檔名.txt", "with space.txt", "line\nbreak.txt", 'quote".txt']
+    digests = []
+    for setting in ("true", "false"):
+        repo.git("config", "core.quotePath", setting)
+        for name in names:
+            path = repo.write(f"config/{name}", "one\n")
+        locked = repo.lock()
+        assert locked["snapshot"]["content"]["config/"]["fileCount"] == len(names) + 1, locked
+        digests.append(locked["snapshot"])
+        assert repo.errors(locked) == []
+        for name in names:
+            path = repo.dir / "config" / name
+            path.write_text("two\n", encoding="utf-8")
+            assert repo.errors(locked) == ["snapshot_mismatch:content:config/"], (setting, name)
+            path.unlink()
+            assert repo.errors(locked) == ["snapshot_mismatch:content:config/"], (setting, name)
+            path.write_text("one\n", encoding="utf-8")
+            assert repo.errors(locked) == [], (setting, name)
+            added = repo.write(f"config/新增 {name}", "one\n")
+            assert repo.errors(locked) == ["snapshot_mismatch:content:config/"], (setting, name)
+            added.unlink()
+    assert digests[0] == digests[1]
+    # 摘要輸入的格式固定：依路徑位元組排序（所以 a.txt 在 a/b.txt 之前），每筆一行正規化 JSON。
+    for rel, text in (("a/b.txt", "one\n"), ("a.txt", "one\n"), ("run.sh", "one\n")):
+        repo.write(f"docker/{rel}", text)
+    (repo.dir / "docker/run.sh").chmod(0o755)
+    one, original = hashlib.sha256(b"one\n").hexdigest(), hashlib.sha256(b"original docker/\n").hexdigest()
+    lines = (f'["docker/a.txt",false,4,"{one}"]\n["docker/a/b.txt",false,4,"{one}"]\n'
+             f'["docker/nested/file.txt",false,17,"{original}"]\n["docker/run.sh",true,4,"{one}"]\n')
+    assert repo.lock()["snapshot"]["content"]["docker/"] == {"exists": True, "fileCount": 4, "sha256": hashlib.sha256(lines.encode()).hexdigest()}
+
+    # 錯誤訊息裡的控制字元須跳脫。
+    link = repo.dir / "config/evil\n| row"
+    link.symlink_to("absent")
+    assert_locked_out(repo, "snapshot_unsupported_entry:symlink:config/evil\\x0a| row")
+
+
+def self_test_snapshot_entries(root: Path) -> None:
+    repo = SyntheticRepo(root, "entries")
+    outside = root / "outside"
+    outside.mkdir()
+    same = outside / "same.txt"
+    same.write_text("original apps/\n", encoding="utf-8")
+
+    # 連結的目標內容正確也不接受：目標之後改變時，連結本身看不出來。
+    for name, target in (("file", same), ("directory", outside), ("broken", root / "absent"), ("node_modules", outside), (".DS_Store", same), (".env", same)):
+        link = repo.dir / "apps" / name
+        link.symlink_to(target)
+        assert_locked_out(repo, f"snapshot_unsupported_entry:symlink:apps/{name}")
+        link.unlink()
+    with repo.replaced(repo.member("apps/")) as path:
+        path.symlink_to(same)
+        assert_locked_out(repo, "snapshot_unsupported_entry:symlink:apps/nested/file.txt")
+        same.write_text("changed target\n", encoding="utf-8")
+        assert_locked_out(repo, "snapshot_unsupported_entry:symlink:apps/nested/file.txt")
+    # 路徑根、中間目錄與 dist 本身是連結；失效連結不得記為「不存在」。
+    for rel in ("apps", "package.json", "dist", "tests", "tests/manual"):
+        for target in (outside, root / "absent"):
+            with repo.replaced(rel) as path:
+                path.symlink_to(target)
+                assert_locked_out(repo, f"snapshot_unsupported_entry:symlink:{rel}")
+    assert repo.errors() == []
+
+    fifo = repo.dir / "docker/pipe"
+    os.mkfifo(fifo)
+    assert_locked_out(repo, "snapshot_unsupported_entry:special:docker/pipe")
+    fifo.unlink()
+
+    secret = "SYNTH-ENV-MARKER"
+    for name in (".env", ".env.local", ".env.example.local"):
+        path = repo.write(f"packages/nested/{name}", f"KEY={secret}\n")
+        assert_locked_out(repo, f"snapshot_unsupported_entry:credential_file:packages/nested/{name}")
+        assert secret not in json.dumps(repo.verify())
+        path.unlink()
+    path = repo.write("packages/.env.example", "KEY=\n")
+    assert repo.errors() == ["snapshot_mismatch:content:packages/"]
+    path.unlink()
+
+    raw_name = os.fsencode(repo.dir / "config") + b"/bad-\xff.txt"
+    try:
+        os.close(os.open(raw_name, os.O_CREAT | os.O_WRONLY, 0o644))
+    except OSError:
+        print("skipped: this file system refuses names that are not UTF-8", file=sys.stderr)
+    else:
+        assert_locked_out(repo, "snapshot_unsupported_entry:name_encoding:config")
+        os.unlink(raw_name)
+
+    if os.geteuid() == 0:
+        print("skipped: permission cases mean nothing for root", file=sys.stderr)
+    else:
+        for rel in (repo.member("product/"), "product/nested"):
+            path = repo.dir / rel
+            mode = path.stat().st_mode & 0o777
+            path.chmod(0)
+            try:
+                assert_locked_out(repo, f"snapshot_unreadable:{rel}")
+            finally:
+                path.chmod(mode)
+    # 中間路徑是一般檔案：lstat 回報的不是 FileNotFoundError，所以不算「不存在」。
+    with repo.replaced("tests") as path:
+        path.write_text("a file\n", encoding="utf-8")
+        assert_locked_out(repo, "snapshot_unreadable:tests/manual")
+
+    # 讀取期間被改寫或整檔替換：第一次讀取之後才動手。
+    victim, real_read = repo.dir / repo.member("apps/"), os.read
+    original = victim.read_bytes()
+
+    def rewrite() -> None:
+        victim.write_bytes(original + b"more")
+
+    def swap() -> None:
+        fresh = victim.with_name("fresh")
+        fresh.write_bytes(original)
+        os.replace(fresh, victim)
+
+    for change in (rewrite, swap):
+        pending: list[Callable[[], None]] = [change]
+
+        def racing_read(fd: int, size: int) -> bytes:
+            data = real_read(fd, size)
+            if data == original and pending:
+                pending.pop()()
+            return data
+
+        os.read = racing_read
+        try:
+            errors = repo.errors()
+        finally:
+            os.read = real_read
+        assert not pending and errors == ["snapshot_unstable:apps/nested/file.txt"], (change.__name__, errors)
+        victim.write_bytes(original)
+    assert repo.errors() == []
+
+
+def self_test_manifest_structure(root: Path) -> None:
+    repo = SyntheticRepo(root, "structure")
+    good = repo.manifest
+    absent = object()
+
+    def changed(path: str, value: Any) -> dict[str, Any]:
+        """深拷貝後改一欄；路徑以 | 分隔，因為清單項目自己含有點與斜線。"""
+        manifest = copy.deepcopy(good)
+        *parents, last = path.split("|")
+        node = manifest
+        for part in parents:
+            node = node[part]
+        if value is absent:
+            del node[last]
+        else:
+            node[last] = value
+        return manifest
+
+    # 版本：只接受整數 2，且立即停止，不附帶其他錯誤。
+    for value in (absent, None, 1, 3, True, 2.0, "2", [2]):
+        res = repo.verify({**changed("schemaVersion", value), "authorization": None})
+        assert res == {"ok": False, "errors": ["manifest_schema_unsupported"]}, (value, res)
+    v1_snapshot = {"head": good["snapshot"]["head"], "diffHeadAppsProductSha256": "0" * 64, "untrackedAppsProduct": {}, "dist": good["snapshot"]["dist"]}
+    assert repo.errors({**good, "schemaVersion": 1, "snapshot": v1_snapshot}) == ["manifest_schema_unsupported"]
+    disguised = repo.verify({**good, "snapshot": v1_snapshot})
+    assert "actual" not in disguised and set(disguised["errors"]) == {
+        "manifest_invalid:snapshot.content", "manifest_invalid:snapshot.gitEvidence", "manifest_invalid:snapshot.notCovered", "manifest_invalid:unknown_field"}, disguised
+
+    text = json.dumps(good)
+    for raw, error in (
+        ("{broken", "manifest_invalid_json:JSONDecodeError"), (text[:-1] + ', "notes": "again"}', "manifest_invalid_json:ValueError"),
+        (text.replace('"count": 0', '"count": 0, "count": 0', 1), "manifest_invalid_json:ValueError"), ("[]", "manifest_not_object"), ("null", "manifest_not_object"),
+    ):
+        assert repo.verify(raw) == {"ok": False, "errors": [error]}, raw[:40]
+    missing = root / "no-such-manifest.json"
+    assert verify_manifest(repo.dir, missing) == {"ok": False, "errors": [f"manifest_missing:{missing}"]}
+
+    digest, tree = "0" * 64, {"exists": True, "fileCount": 1, "sha256": "0" * 64}
+    bad_trees = [absent, None, [], "x", {}, {**tree, "extra": 1}, {"exists": True, "fileCount": 1}, {**tree, "exists": 1}, {**tree, "fileCount": True}, {**tree, "fileCount": 1.0},
+                 {**tree, "fileCount": -1}, {**tree, "sha256": None}, {**tree, "sha256": "0" * 63}, {**tree, "sha256": digest + "\n"}, {**tree, "exists": False},
+                 {"exists": False, "fileCount": False, "sha256": None}, {"exists": False, "fileCount": 0, "sha256": digest}]
+    evidence = good["snapshot"]["gitEvidence"]
+    count = {"count": 0, "sha256": digest}
+    structural: list[tuple[str, list[Any], str]] = [
+        ("snapshot", [absent, None, [], "x"], "snapshot_missing"),
+        ("snapshot|head", [absent, None, 7, "", "0" * 39, "0" * 41, "g" * 40, "0" * 40 + "\n"], "manifest_invalid:snapshot.head"),
+        ("snapshot|content", [absent, None, [], "x"], "manifest_invalid:snapshot.content"),
+        ("snapshot|content|extra/", [tree], "manifest_invalid:snapshot.content.unknown"),
+        ("snapshot|dist", bad_trees, "manifest_invalid:snapshot.dist"),
+        ("snapshot|gitEvidence", [absent, None, [], {}, {**evidence, "extra": count}, {k: v for k, v in evidence.items() if k != "staged"}, {**evidence, "staged": 1},
+                                  {**evidence, "staged": {"count": 0}}, {**evidence, "staged": {**count, "count": True}}, {**evidence, "staged": {**count, "sha256": None}}],
+         "manifest_invalid:snapshot.gitEvidence"),
+        ("snapshot|notCovered", [absent, None, [], "node_modules", list(NOT_COVERED)[1:], [*NOT_COVERED, "extra"]], "manifest_invalid:snapshot.notCovered"),
+        ("authorization", [False, 0, 1, [], ["x"]], "manifest_invalid:authorization"),
+        ("independentAudit", ["", "   ", "someone reviewed it", [], False, 1, {"author": "a"}, {"reviewer": "b"}, {"author": " ", "reviewer": "b"}, {"author": "a", "reviewer": 1},
+                              {"author": "a", "reviewer": "b", "selfAudit": None}, {"author": "a", "reviewer": "b", "selfAudit": "no"}, {"author": "a", "reviewer": "b", "selfAudit": 0},
+                              {"author": "a", "reviewer": "b", "reference": 1}, {"author": "a", "reviewer": "b", "extra": "x"}], "manifest_invalid:independentAudit"),
+        ("boundaryChange", [absent, None, 0, "false"], "manifest_invalid:boundaryChange"),
+        ("notes", [absent, None, 1, []], "manifest_invalid:notes"),
+        ("SYNTH-FIELD-MARKER", [1], "manifest_invalid:unknown_field"),
+        ("snapshot|SYNTH-FIELD-MARKER", [1], "manifest_invalid:unknown_field"),
+    ]
+    for listed in SNAPSHOT_PATHS:
+        structural.append((f"snapshot|content|{listed}", [absent], f"manifest_invalid:snapshot.content.missing:{listed}"))
+        structural.append((f"snapshot|content|{listed}", bad_trees[1:], f"manifest_invalid:snapshot.content.type:{listed}"))
+    for path, values, error in structural:
+        for value in values:
+            assert repo.verify(changed(path, value)) == {"ok": False, "errors": [error]}, (path, value)
+
+    review: list[tuple[str, list[Any], str]] = [
+        ("authorization", [absent, None, "", "  \n", {}], "field_missing:authorization"),
+        ("independentAudit", [absent, None, {}], "field_missing:independentAudit"),
+        ("independentAudit", [{"author": "same", "reviewer": "same"}, {"author": "Same Person", "reviewer": "  same person "}, {"author": "a", "reviewer": "b", "selfAudit": True}],
+         "invalid_independent_audit:self_audit_disallowed"),
+        ("deterministicTestsPassed", [absent, None, False, 1, "true"], "check_not_true:deterministicTestsPassed"),
+        ("antiLeakClean", [absent, None, False, 1, "true"], "check_not_true:antiLeakClean"),
+    ]
+    for path, values, error in review:
+        for value in values:
+            res = repo.verify(changed(path, value))
+            assert not res["ok"] and res["errors"] == [error] and "actual" in res, (path, value, res)
+    for path, value in (("authorization", {"scope": "synthetic"}), ("independentAudit", {"author": "a", "reviewer": "b"}), ("boundaryChange", True), ("notes", "")):
+        assert repo.errors(changed(path, value)) == [], (path, value)
+
+    # 審查錯誤與內容錯誤一次回報；多一個結構錯誤就不再比對內容，但審查錯誤仍列出。
+    repo.write(repo.member("apps/"), "drifted\n")
+    both = repo.verify(changed("authorization", None))
+    assert both["errors"] == ["field_missing:authorization", "snapshot_mismatch:content:apps/"] and "actual" in both, both
+    broken = repo.verify({**changed("notes", 1), "authorization": None, "boundaryChange": None})
+    assert broken == {"ok": False, "errors": ["manifest_invalid:boundaryChange", "manifest_invalid:notes", "field_missing:authorization"]}, broken
+
+
+def self_test_manifest_cli(root: Path) -> None:
+    repo = SyntheticRepo(root, "cli")
+
+    def cli(*args: str) -> tuple[int, dict[str, Any]]:
+        out, argv = io.StringIO(), sys.argv
+        sys.argv = ["post-fix-verify.py", *args]
+        try:
+            with contextlib.redirect_stdout(out):
+                code = main()
+        finally:
+            sys.argv = argv
+        return code, json.loads(out.getvalue())
+
+    manifest, target = str(repo.manifest_path), ("--repo", str(repo.dir))
+    run_dir = root / "runs" / "synthetic-manifest-cli"
+    run_dir.mkdir(parents=True)
+    v1 = {**repo.manifest, "schemaVersion": 1}
+    link = repo.dir / "apps/link"
+    cases: list[tuple[dict[str, Any], bool, list[str]]] = [
+        (repo.manifest, False, []), (v1, False, ["manifest_schema_unsupported"]), ({**repo.manifest, "notes": 1}, False, ["manifest_invalid:notes"]),
+        ({**repo.manifest, "authorization": None}, False, ["field_missing:authorization"]),
+        ({**repo.manifest, "snapshot": {**repo.manifest["snapshot"], "head": "0" * 40}}, False, ["snapshot_mismatch:head"]),
+        (repo.manifest, True, ["snapshot_unsupported_entry:symlink:apps/link"]),
+    ]
+    for value, linked, errors in cases:
+        if linked:
+            link.symlink_to("nested")
+        repo.manifest_path.write_text(json.dumps(value), encoding="utf-8")
+        code, res = cli("verify", *target, "--manifest", manifest)
+        assert (code, res["errors"]) == (1 if errors else 0, errors), res
+        code, report = cli("check", str(run_dir), *target, "--manifest", manifest, "--format", "json")
+        assert (code, report["manifestVerification"]["errors"], len(report["runs"])) == (1 if errors else 0, errors, 1), report
+    # 不帶 --manifest 時仍可分析舊 run，不受快照狀態影響。
+    assert cli("check", str(run_dir), "--format", "json")[0] == 0
+
+    # snapshot 失敗：不建立也不改寫 --out。
+    kept, fresh = root / "kept-manifest.json", root / "new-dir" / "manifest.json"
+    kept.write_text("previous\n", encoding="utf-8")
+    failed = (1, {"ok": False, "errors": ["snapshot_unsupported_entry:symlink:apps/link"]})
+    for out_path in (kept, fresh):
+        assert cli("snapshot", *target, "--out", str(out_path)) == failed
+    assert cli("snapshot", *target) == failed
+    assert kept.read_text(encoding="utf-8") == "previous\n" and not fresh.parent.exists()
+    link.unlink()
+    sys_argv, sys.argv = sys.argv, ["post-fix-verify.py", "snapshot", *target, "--out", str(fresh)]
+    try:
+        assert main() == 0
+    finally:
+        sys.argv = sys_argv
+    written = json.loads(fresh.read_text(encoding="utf-8"))
+    assert written["snapshot"] == repo.manifest["snapshot"] and written["schemaVersion"] == 2, written
+    outside = root / "not-a-repository"
+    outside.mkdir()
+    assert cli("snapshot", "--repo", str(outside)) == (1, {"ok": False, "errors": ["snapshot_git_failed"]})
+
+
+def self_test_snapshot_lists(_root: Path) -> None:
+    """讀取真實倉庫，但只比對路徑：新路徑必須由作者決定要不要納入快照。"""
+    repo = Path(__file__).resolve().parents[2]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    tracked = subprocess.check_output(["git", "-C", str(repo), "ls-files", "-z"], env=env).decode("utf-8").split("\0")[:-1]
+    listed = (*SNAPSHOT_PATHS, *SNAPSHOT_NOT_EXECUTED)
+    assert len(set(listed)) == len(listed), listed
+
+    def owners(path: str) -> list[str]:
+        return [item for item in listed if path == item or (item.endswith("/") and path.startswith(item))]
+
+    unlisted = sorted({"/".join(path.split("/")[:2 if path.startswith("tests/") else 1]) for path in tracked if len(owners(path)) != 1})
+    assert unlisted == [], f"decide whether the snapshot covers these paths: {unlisted}"
+    assert owners("new-top-level/file.ts") == [] and owners("tests/new-kind/file.ts") == [] and owners("package.json.bak") == []
+
+    relative_import = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)(["'])(\.{1,2}/[^"'\n]+)\1""")
+    seen, escaping = 0, []
+    for path in tracked:
+        if path.startswith(("apps/", "packages/")) and path.endswith((".ts", ".mts", ".js", ".mjs")) and (repo / path).is_file():
+            for match in relative_import.finditer((repo / path).read_text(encoding="utf-8")):
+                seen += 1
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(path), match[2]))
+                if not any(item in SNAPSHOT_PATHS for item in owners(target)):
+                    escaping.append(f"{path} -> {match[2]}")
+    assert seen > 0 and escaping == [], escaping
+
+
 def self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="post-fix-verify-self-") as tmp:
         root = Path(tmp)
@@ -985,7 +1480,7 @@ def self_test() -> None:
         (repo / "apps" / "a.ts").write_text("export const a = 2;\n", encoding="utf-8")
         subprocess.check_call(["git", "-C", str(repo), "add", "apps/a.ts"])
         res = verify_manifest(repo, manifest_path)
-        assert not res["ok"] and "snapshot_mismatch:diffHeadAppsProductSha256" in res["errors"], res
+        assert not res["ok"] and res["errors"] == ["snapshot_mismatch:content:apps/"], res
         subprocess.check_call(["git", "-C", str(repo), "reset", "-q", "HEAD", "--", "apps/a.ts"])
         subprocess.check_call(["git", "-C", str(repo), "checkout", "-q", "--", "apps/a.ts"])
 
@@ -1321,7 +1816,8 @@ def self_test() -> None:
             assert f"| unknown | {shown} |" in s_md and "SYNTH-STATE-MARKER" not in json.dumps(s) + s_md, s_md
 
         # V13: `check --diagnostics` over fictional runs in the launcher's shape.
-        for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_concurrency, self_test_sources, self_test_replay, self_test_workbook_invalidates):
+        for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_concurrency, self_test_sources, self_test_replay, self_test_workbook_invalidates,
+                      self_test_snapshot_content, self_test_snapshot_names, self_test_snapshot_entries, self_test_manifest_structure, self_test_manifest_cli, self_test_snapshot_lists):
             check(root)
 
     print("self-test ok")

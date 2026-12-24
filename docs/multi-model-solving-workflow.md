@@ -73,11 +73,11 @@
   npm run build
   npm run test:deterministic
   ```
-- 由**主控**在批次目錄落地一筆唯讀驗收紀錄（`<batch>/audit-manifest.json`），透過唯讀腳本鎖定**完整執行快照**（覆蓋 `HEAD`、涵蓋 staged 與 unstaged 的 `git diff HEAD -- apps/ product/`、未追蹤產品新增檔，以及實際執行的 `dist/` 產物摘要），並填入授權範圍、獨立審計參考、測試結果與反洩露狀態：
+- 由**主控**在批次目錄落地一筆唯讀驗收紀錄（`<batch>/audit-manifest.json`），透過唯讀腳本鎖定**完整執行快照**（`HEAD`、[腳本](../tests/manual/post-fix-verify.py)的 `SNAPSHOT_PATHS` 與 `dist/` 的實際位元組摘要；涵蓋與未涵蓋範圍見 [V28 規格](superpowers/specs/2026-12-25-design-v28-deterministic-eval-and-snapshot-fixes.md) §2.3），並填入授權範圍、獨立審計參考、測試結果與反洩露狀態：
   ```bash
   python3 -B -I tests/manual/post-fix-verify.py snapshot --repo . --out <batch>/audit-manifest.json
   ```
-  > 註：單純比對 `git diff -- apps/ product/` 會漏掉已暫存（staged）修改與實際執行的 `dist/`，一律改以上述快照摘要為準。
+  > 註：不得以 `git diff` 代替上述快照：它看不到被忽略的檔案、`assume-unchanged` 的改動與符號連結的目標內容。涵蓋路徑內若有符號連結、特殊檔案、不可讀檔案或 `.env`，工具會直接失敗；先排除該項目再重新鎖定。`independentAudit` 須為物件並填 `author` 與 `reviewer`，不接受字串；舊格式的 manifest 須重新產生。
 
 ### Step 4：派發 OpenCode 實驗角色執行（對受審快照唯讀）
 - 將授權邊界（題目清單、單題時間與 token 上限、模型／provider、0 retry、不可改倉庫與驗收紀錄）寫入實驗派單或 `/tmp/ctf-goal/experiment-<tag>-prompt.md`。
