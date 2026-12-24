@@ -2,7 +2,7 @@
 
 本仓库开发 CTF 题目自动求解 harness：host、薄控制层、OpenCode 接入与测试。解题由运行时 Solver 完成，开发会话不替它解题。用中文回复（用户偏好繁体）。
 
-文档格式、索引、链接、测试数据、依赖边界与产品资产泄漏由 `npm test` 中的 lint 检查（`tests/contract/docs-lint.test.ts`、`tests/contract/repo-boundaries.test.ts`）；不通过时改内容，不调高基线。本文只写 lint 抓不到的判断。
+文档格式、索引、链接、测试数据、依赖边界与产品资产泄漏由 `npm test` 中的 lint 检查（`tests/contract/docs-lint.test.ts`、`tests/contract/repo-boundaries.test.ts`）；不通过时改内容，不调高基线。验收命令是 `npm run check`。本文只写 lint 抓不到的判断。
 
 ## 边界
 
@@ -29,29 +29,7 @@
 - 修改開發代碼（`apps/`、`packages/`、`scripts/`、`tests/`）前，依 [TypeScript 優化與開發準則](docs/development/typescript-guidelines.md) 與已安裝的第三方開發 Skill（[typescript-clean-code](.claude/skills/typescript-clean-code/SKILL.md)、[typescript-skill](.claude/skills/typescript-skill/SKILL.md)）執行：先建 typecheck／測試基線，小步做行為等價優化，關鍵註釋寫「為什麼」與不變量，不調高任何 lint 基線。
 - 想理解一次 run、插件 RPC 與 ControlService 控制流，或要補教學性註釋：讀 [產品運行與控制流導覽](docs/development/run-lifecycle.md)。
 - 第三方 Skill 的來源、commit 與授權見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)。這些規範與 Skill 僅供開發使用，不寫入或複製進 `product/`。
-- 模型固定使用 Opus 5.6／Sonnet 5.6；若執行環境無對應版本，回報使用者，不自行降版或換族。
+- 模型固定使用 Opus 5.6／Sonnet 5.6；若執行環境無對應版本，回報使用者，不自行降版或換族。[開發手冊 §3](docs/multi-model-arch-dev-workflow.md#3-中斷處置與實作回退) 預先授權的實作回退不算自行換族。
 
 <!-- handoff:learnings:begin -->
-## Session Learnings (auto-updated by handoff)
-
-### Implicit Rules
-- Reply in Chinese, user prefers Traditional
-- Implementer sub-agent must not commit; main session does acceptance
-- product/, AGENTS.md, CLAUDE.md, docs/ off-limits for this dispatch
-- Dispatches 1→2→3 strictly serial because they share control-service.ts
-- Real runs / target contact / real model calls need explicit user authorization with object, env, model/provider, token budget
-- Lint baselines (docs-lint, repo-boundaries) never raised
-- Commit messages end with Co-Authored-By: Claude Opus 5.6 trailer
-
-### Key Decisions
-- Decision: gate on settings.methodIndex && offlineKnowledgeGuidanceEnabled(context) — Reason: brief specifies both; methodIndex off also disables candidates
-- Decision: per-challenge Promise cache in ControlService, failure evicted and folds to undefined — Reason: materialsDir pinned read-only; detection must never fail a projection
-- Decision: field omitted entirely when empty; included in intakeHash (coordinator) and version digest (solver/recon) only when non-empty — Reason: zero shape/version change for existing Web/no-material tests
-- Decision: candidate file names passed through store.clean + redactions at presentation, then re-fit to 1536 B — Reason: cache holds raw names; later-added secrets must still be redacted
-- Decision: new audit op knowledge.signal {tool:'skill',name} recorded after sessionSkillLoads update and {tool:'read',path} after checkReadPath (now returns path relative to skillRoot) — Reason: existing audit lacks skill names/read paths so usedSignals would be empty in real runs; placed after auditSeq update to keep existing seq semantics; flagged as beyond brief
-- Decision: audit summary refs use skill/ref keys, coordinator folds multiple challenge blocks into one summary — Reason: avoid ref-name collisions, whitelist-only no file names
-- Decision: stricter magic rules: GZIP needs 1F8B08, pcapng needs byte-order magic at offset 8, pyc check moved after other magics (pcapng 0A0D0D0A collided), tar checked last; base64 rejects intra-line spaces and needs mixed case plus digit/symbol; statement.md crypto/number-theory only when target===null — Reason: reduce false positives per strict no-mis-trigger rule
-- Decision: 16-material slice includes statement.md — Reason: matches existing intake names slice(0,16)
-- Decision: truncation clamps names to 64 chars, then round-robin pops files from last candidate backward, then reasons, then whole tail candidates — Reason: deterministic interpretation of spec §2.2.2
-
 <!-- handoff:learnings:end -->

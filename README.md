@@ -208,7 +208,7 @@ sequenceDiagram
 ## 7. 開發方式
 
 - **工程模式與實驗模式分開**：預設在工程模式下開發 harness（源碼、測試、設計、文檔與不操作題目的本地驗證）；需要連接題目服務或啟動真實求解時改用實驗模式，先由用戶給出對象、環境、用途與 token 預算。
-- **思考與實現分模型**：需求判斷、design、plan、驗收由主 session（Opus 5.6）完成；按已定 plan 改代碼與測試交 Sonnet 5.6。用戶明說用 codex 時才改用 codex 對應型號（見 [`CLAUDE.md`](CLAUDE.md)）。
+- **思考與實現分模型**：需求判斷、design、plan、驗收由主 session（Opus 5.6）完成；按已定 plan 改代碼與測試時，A、B 級交 `implementer-high`（`claude-opus-5-6`），C 級交 `implementer`（`claude-sonnet-5-6`），分級與中斷處置見 [開發手冊](docs/multi-model-arch-dev-workflow.md)。用戶明說用 codex 時才改用 codex 對應型號（見 [`CLAUDE.md`](CLAUDE.md)）。
 - **分層驗證陳述**：fixture／stub 全綠只證明工程鏈路；解題能力、模型遵循與發布形態只認對應層次的真實證據。
 
 ---
@@ -216,14 +216,15 @@ sequenceDiagram
 ## 8. 常用命令
 
 ```bash
-npm install --legacy-peer-deps # run 外安裝依賴（解決 @opencode/plugin 可選 peer vite>=6 與 vitest 2.x vite@5 版本衝突）
+npm ci --legacy-peer-deps  # run 外按 lockfile 安裝依賴
+npm run check              # 唯一驗收命令：typecheck + build + 全套測試
 npm test                   # 全套測試
-npm run test:deterministic # 無模型確定性測試（bootstrap + contract）
+npm run test:deterministic # 開發中的快速回饋（bootstrap + contract），不作為驗收
 npm run typecheck
 npm run build
 ```
 
-> V15 已將 OpenCode Runtime 固定為 `2.5.1`（`@opencode/client`／`@opencode/plugin` `2.5.1`、`effect` `4.1.0`），完成 Bridge、插件、Launcher、ControlService、Episode Learning 與產品資產遷移；設計與驗證紀錄見 [V15 規格](docs/superpowers/specs/2026-12-17-design-v15-opencode-v2-5-1-migration.md)。因 `@opencode/plugin` 的可選 peer `vite>=6` 與 `vitest@2.1.8` 使用的 `vite@5` 衝突，安裝依賴需使用 `npm install --legacy-peer-deps`。
+> V15 已將 OpenCode Runtime 固定為 `2.5.1`（`@opencode/client`／`@opencode/plugin` `2.5.1`、`effect` `4.1.0`），完成 Bridge、插件、Launcher、ControlService、Episode Learning 與產品資產遷移；設計與驗證紀錄見 [V15 規格](docs/superpowers/specs/2026-12-17-design-v15-opencode-v2-5-1-migration.md)。因 `@opencode/plugin` 的可選 peer `vite>=6` 與 `vitest@2.1.8` 使用的 `vite@5` 衝突，安裝依賴需帶 `--legacy-peer-deps`；只有新增或升級依賴時才用 `npm install --legacy-peer-deps`，並一併提交 lockfile。
 
 產品入口（需先取得本批模型調用與 token 預算授權）：
 
@@ -251,7 +252,7 @@ npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>] (--tool-i
 | `.claude/skills/` | 第三方開發 Skill：`typescript-clean-code`（bmad-labs/skills，MIT）與 `typescript-skill`（jamesmbeams/typescript-skill，MIT）；來源與固定 commit 見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)（只供開發使用，不進 `product/`） |
 | `config/` | release profile、OpenCode provider 配置與題目配置範例 |
 | `docker/tool-image/` | 解題工具映像（Ubuntu 24.04 ARM64）與工具清單 |
-| `tests/` | `bootstrap`、`contract`（確定性，CI 執行）、`eval`（評估腳本的測試）、`manual` |
+| `tests/` | `bootstrap`、`contract`（確定性）、`eval`（評估腳本的測試），皆由 CI 執行；`manual` |
 | `fixtures/` | 本地合成靶場（只證明接線，不證明解題能力） |
 | `docs/gates/` | 最小原始證據（含[代理文字消融記錄](docs/gates/agent-text-ablation-20261206/README.md)） |
 | `docs/local-challenges.md` | 本地題目清單（`tests/manual/alibaba-eligibility.py` 會讀取） |

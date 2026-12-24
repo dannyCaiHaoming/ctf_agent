@@ -1,0 +1,225 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { parse as parseYaml } from 'yaml';
+import { classifyPattern, loadPolicy, parsePolicy, POLICY_PATH, ruleForFile, type Policy } from '../../scripts/devloop/policy.js';
+
+// V29 §2：流程規則只有一處定義。以前逐檔改型號與命令，每次都有檔案沒跟上；這裡把每個引用處與 policy.json 比對。
+// 只讀檔案，不執行 codex.sh（它的型號探測會發出真實模型呼叫）。檢查是純函式，下方以改過的內容自檢，證明失步真的會被抓到。
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const policy = loadPolicy();
+
+const DEV = 'docs/multi-model-arch-dev-workflow.md', SOLVE = 'docs/multi-model-solving-workflow.md';
+const GUIDE = 'docs/development/typescript-guidelines.md', CI = '.github/workflows/ci.yml', CODEX = 'scripts/codex.sh';
+const AGENT_AB = '.claude/agents/implementer-high.md', AGENT_C = '.claude/agents/implementer.md';
+const PROSE = [DEV, SOLVE, 'AGENTS.md', 'CLAUDE.md', 'README.md', GUIDE, AGENT_AB, AGENT_C];
+const FILES = [...PROSE, CI, CODEX, 'package.json'];
+type Files = Readonly<Record<string, string>>;
+const real: Files = Object.fromEntries(FILES.map(name => [name, readFileSync(join(REPO, name), 'utf8')]));
+
+// ---------- 型號 ----------
+
+/** 文字中提到的開發模型，正規化為政策的寫法：「Claude Opus 5.6」與 claude-opus-5-6 相同。供應商前綴不計。 */
+function modelsIn(source: string): string[] {
+  const claude = [...source.matchAll(/\b(opus|sonnet|haiku)[- ](\d+)[.-](\d+)/gi)].map(m => `claude-${m[1]}-${m[2]}-${m[3]}`);
+  const others = [...source.matchAll(/\b(?:gpt[- ][\d.]+[- ][a-z]+|gemini[- ][\d.]+[- ][a-z]+|deepseek[- ]v[\d.]+[- ][a-z]+)/gi)].map(m => m[0].replace(/ /g, '-'));
+  return [...new Set([...claude, ...others].map(name => name.toLowerCase()))];
+}
+const bare = (model: string) => model.split('/').at(-1)!;
+
+const ROLE_ROWS: ReadonlyArray<readonly [string, keyof Policy['roles']]> = [
+  ['方案設計', 'design'], ['獨立審計（實作前與實作後）', 'audit'], ['A、B 級實作', 'implementAB'], ['C 級實作', 'implementC'], ['實作回退', 'implementFallback'],
+];
+
+function modelDrift(p: Policy, files: Files): string[] {
+  const out: string[] = [];
+  const known = new Set([...Object.values(p.roles).map(role => bare(role.model)), p.codexCli.think, p.codexCli.impl]);
+  for (const name of [...PROSE, CODEX]) for (const model of modelsIn(files[name]!)) if (!known.has(model)) out.push(`${name}: 政策沒有的型號 ${model}`);
+  for (const [label, key] of ROLE_ROWS) {
+    const { provider, model, options } = p.roles[key];
+    const entries = Object.entries(options).map(([k, v]) => `${k}: "${v}"`).join(', ');
+    const target = `\`providerInstanceId: "${provider}"\`, \`model: "${model}"\`, \`options: ${entries ? `{ ${entries} }` : '{}'}\``;
+    const rows = files[DEV]!.split('\n').filter(line => line.startsWith(`| **${label}** |`));
+    if (rows.length !== 1 || !rows[0]!.includes(target)) out.push(`${DEV}: 角色「${label}」與政策不符`);
+  }
+  for (const [name, key] of [[AGENT_AB, 'implementAB'], [AGENT_C, 'implementC']] as const) {
+    const front = asRecord(parseYaml(/^---\n([\s\S]*?)\n---\n/.exec(files[name]!)?.[1] ?? ''));
+    const { model, options } = p.roles[key];
+    if (front.model !== model || front.effort !== options.effort) out.push(`${name}: model 或 effort 與政策不符`);
+  }
+  // 兩個入口都寫明哪個子代理用哪個型號，對調也要抓到。
+  for (const name of ['CLAUDE.md', 'README.md']) {
+    const pair = `A、B 級交 \`implementer-high\`（\`${p.roles.implementAB.model}\`），C 級交 \`implementer\`（\`${p.roles.implementC.model}\`）`;
+    if (!files[name]!.includes(pair)) out.push(`${name}: 子代理與型號的對應不符`);
+  }
+  for (const mode of ['think', 'impl'] as const) {
+    const assigned = new RegExp(`^\\s*${mode}\\)\\s+model="([^"]+)"`, 'm').exec(files[CODEX]!)?.[1];
+    const usage = new RegExp(`${mode}\\s*：([\\w.-]+)`).exec(files[CODEX]!)?.[1];
+    if (assigned !== p.codexCli[mode] || usage !== p.codexCli[mode]) out.push(`${CODEX}: ${mode} 型號與政策不符`);
+  }
+  return out;
+}
+
+// ---------- 命令 ----------
+
+const asRecord = (value: unknown): Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+
+function commandDrift(p: Policy, files: Files): string[] {
+  const out: string[] = [];
+  const scripts = asRecord(asRecord(JSON.parse(files['package.json']!)).scripts);
+  if (p.acceptance !== 'npm run check' || scripts.check !== 'npm run typecheck && npm run build && npm test' || scripts.test !== 'vitest run') out.push('package.json: 驗收內容不是 typecheck、build 與全部測試');
+
+  const steps = asList(asRecord(asRecord(asRecord(parseYaml(files[CI]!)).jobs).check).steps).map(asRecord);
+  const uses = (action: string) => steps.findIndex(step => String(step.uses).startsWith(`${action}@`));
+  const runs = steps.flatMap(step => typeof step.run === 'string' ? [step.run] : []);
+  if (runs.join('\n') !== [p.install, p.acceptance].join('\n')) out.push(`${CI}: 安裝或驗收命令與政策不符`);
+  const python = uses('actions/setup-python');
+  if (python < 0 || asRecord(steps[python]!.with)['python-version'] !== '3.13' || python > steps.findIndex(step => step.run === p.acceptance)) out.push(`${CI}: 沒有在驗收前固定 Python 3.13`);
+  if (uses('actions/checkout') < 0 || 'fetch-depth' in asRecord(steps[uses('actions/checkout')]!.with)) out.push(`${CI}: checkout 應維持預設深度`);
+
+  for (const name of PROSE.filter(file => file !== 'CLAUDE.md')) if (!files[name]!.includes(p.acceptance)) out.push(`${name}: 沒有引用驗收命令`);
+  if (!files['README.md']!.split('\n').some(line => line.startsWith(`${p.install} `))) out.push('README.md: 安裝命令與政策不符');
+  for (const name of PROSE) files[name]!.split('\n').forEach((line, index) => {
+    const at = `${name}:${index + 1}`;
+    for (const m of line.matchAll(/npm (?:ci|install)\b(?! --legacy-peer-deps)/g)) out.push(`${at}: ${m[0]} 缺少 --legacy-peer-deps`);
+    if (line.includes('test:deterministic') && !line.includes('快速回饋')) out.push(`${at}: test:deterministic 不是驗收命令`);
+  });
+  return out;
+}
+
+// ---------- 規則唯一 ----------
+
+/** 每個標記只准在開發手冊出現一次。標記取自定義本身（表格列），連結與引用不會命中。 */
+const DEFINITIONS = ['| F1 `role` |', '| F11 `disclosed` |', '| `safety_refusal` |', '| `scope_violation` |', '| `boundaryChange` |', '| `realRun` |'];
+/** 分級表的列首。README.md 的 A／B／C 是產品工作分塊，與審計分級無關，所以不查。 */
+const LEVELS = ['| **A** |', '| **B** |', '| **C** |'];
+/** 已廢止的說法：舊的審計豁免、一律禁止改派、可選的實作後審計，以及不看事實的固定聲明。 */
+const RETIRED = [/免送\s*Codex/, /不須派發\s*\**Codex/, /換另一個模型接手/, /不得靠並發改派/, /凡涉及宿主邏輯、工具契約、狀態機/, /必要時追加一輪/, /建議追加一輪/, /不涉及任何 LLM 攻擊利用/, /levelRationale/];
+
+function ruleDrift(files: Files): string[] {
+  const out: string[] = [];
+  const count = (source: string, mark: string) => source.split('\n').filter(line => line.startsWith(mark)).length;
+  for (const mark of [...DEFINITIONS, ...LEVELS]) for (const name of PROSE) {
+    if (name === 'README.md' && LEVELS.includes(mark)) continue;
+    const n = count(files[name]!, mark);
+    if (n !== (name === DEV ? 1 : 0)) out.push(`${name}: 規則「${mark}」出現 ${n} 次`);
+  }
+  for (const name of PROSE) for (const phrase of RETIRED) if (phrase.test(files[name]!)) out.push(`${name}: 已廢止的說法 ${phrase.source}`);
+  const links: ReadonlyArray<readonly [string, string]> = [[SOLVE, '#審計門檻與分級'], [SOLVE, '#3-中斷處置與實作回退'], ['AGENTS.md', '#3-中斷處置與實作回退'], ['CLAUDE.md', '#審計門檻與分級']];
+  for (const [name, anchor] of links) if (!files[name]!.includes(`multi-model-arch-dev-workflow.md${anchor}`)) out.push(`${name}: 沒有連到開發手冊 ${anchor}`);
+  return out;
+}
+
+const drift = (files: Files, p: Policy = policy) => [...modelDrift(p, files), ...commandDrift(p, files), ...ruleDrift(files)];
+
+describe('V29 workflow policy: one definition, every reference in step', () => {
+  it('models, commands and rules in the documents, agents, CI and codex.sh match policy.json', () => {
+    expect(drift(real)).toEqual([]);
+  });
+
+  const { implementAB, implementC } = policy.roles;
+  it.each<[string, string, string, string]>([
+    ['主表的實作型號', DEV, `\`model: "${implementAB.model}"\``, '`model: "claude-opus-5-5"`'],
+    ['主表的 C 級型號換成 A、B 級的', DEV, `\`model: "${implementC.model}"\``, `\`model: "${implementAB.model}"\``],
+    ['主表的回退變體', DEV, 'options: { variant: "max" }', 'options: { variant: "low" }'],
+    ['主表的審計選項', DEV, 'reasoningEffort: "high"', 'reasoningEffort: "low"'],
+    ['主表的設計 provider', DEV, 'providerInstanceId: "antigravity"', 'providerInstanceId: "opencode"'],
+    ['手冊正文的顯示名稱', DEV, '（Codex GPT 6.3 Astra）', '（Codex GPT 6.2 Astra）'],
+    ['做題手冊的顯示名稱', SOLVE, 'Codex GPT 6.3 Astra', 'Codex GPT 6.2 Astra'],
+    ['做題手冊的實驗模型', SOLVE, 'OpenCode DeepSeek V4.1 Flash High', 'OpenCode DeepSeek V4 Flash High'],
+    ['AGENTS.md 的型號', 'AGENTS.md', 'Opus 5.6', 'Opus 5.5'],
+    ['CLAUDE.md 的對應', 'CLAUDE.md', `\`implementer\`（\`${implementC.model}\`）`, `\`implementer\`（\`${implementAB.model}\`）`],
+    ['README.md 的對應', 'README.md', `\`implementer-high\`（\`${implementAB.model}\`）`, `\`implementer-high\`（\`${implementC.model}\`）`],
+    ['C 級子代理的型號', AGENT_C, `model: ${implementC.model}`, `model: ${implementAB.model}`],
+    ['A、B 級子代理的型號', AGENT_AB, `model: ${implementAB.model}`, `model: ${implementC.model}`],
+    ['A、B 級子代理的強度', AGENT_AB, 'effort: high', 'effort: low'],
+    ['codex.sh 的實際型號', CODEX, `think) model="${policy.codexCli.think}"`, 'think) model="gpt-6.2-astra"'],
+    ['codex.sh 的用法說明', CODEX, `impl ：${policy.codexCli.impl}`, `impl ：${policy.codexCli.think}`],
+    ['package.json 的驗收內容', 'package.json', 'npm run typecheck && npm run build && npm test', 'npm run typecheck && npm run test:deterministic'],
+    ['package.json 的測試範圍', 'package.json', '"test": "vitest run"', '"test": "vitest run tests/contract"'],
+    ['CI 的安裝旗標', CI, policy.install, 'npm ci'],
+    ['CI 的驗收命令', CI, 'run: npm run check', 'run: npm run test:deterministic'],
+    ['CI 沒有 Python', CI, 'actions/setup-python@v5', 'actions/setup-go@v5'],
+    ['CI 的 Python 版本', CI, "'3.13'", "'3.10'"],
+    ['CI 的 checkout 深度', CI, '- uses: actions/checkout@v4', '- uses: actions/checkout@v4\n        with:\n          fetch-depth: 0'],
+    ['README.md 的安裝旗標', 'README.md', policy.install, 'npm ci'],
+    ['README.md 的安裝命令', 'README.md', policy.install, 'npm install --legacy-peer-deps'],
+    ['AGENTS.md 的驗收命令', 'AGENTS.md', policy.acceptance, 'npm test'],
+    ['TypeScript 準則的驗收命令', GUIDE, policy.acceptance, 'npm test'],
+    ['做題手冊改回快速檢查', SOLVE, policy.acceptance, 'npm run test:deterministic'],
+    ['做題手冊恢復審計豁免', SOLVE, '本手冊不另設豁免', '免送 Codex'],
+    ['開發手冊恢復禁止改派', DEV, '不得靠並發繞過 §3', '不得靠並發改派其他模型繞過'],
+    ['固定聲明', SOLVE, '符合事實的**《強制工程邊界聲明》**', '「不涉及任何 LLM 攻擊利用」'],
+    ['做題手冊另寫一份分級', SOLVE, '## 3. 強制合規紅線', '| **B** | 不必審計 |\n\n## 3. 強制合規紅線'],
+    ['AGENTS.md 另寫回退條件', 'AGENTS.md', '## 判断', '| F1 `role` | 任何角色 |\n\n## 判断'],
+    ['開發手冊刪去回退條件', DEV, '| F11 `disclosed` |', '| disclosed |'],
+    ['做題手冊沒有連結', SOLVE, '#3-中斷處置與實作回退', ''],
+  ])('catches a mismatch: %s', (_label, file, from, to) => {
+    expect(real[file], '樣本文字已不存在，請更新本案例').toContain(from);
+    const problems = drift({ ...real, [file]: real[file]!.replaceAll(from, to) });
+    expect(problems).not.toEqual([]);
+    expect(problems.every(problem => problem.startsWith(file)), problems.join('\n')).toBe(true);
+  });
+
+  it('changing only the policy is caught at every place that quotes it', () => {
+    const newer: Policy = { ...policy, roles: { ...policy.roles, implementAB: { ...implementAB, model: 'claude-opus-9-9' } } };
+    const files = new Set(drift(real, newer).map(problem => problem.split(':')[0]));
+    expect([...files].sort()).toEqual([AGENT_AB, 'AGENTS.md', 'CLAUDE.md', 'README.md', DEV].sort());
+  });
+});
+
+describe('V29 workflow policy: path levels', () => {
+  const listed = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: REPO, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean);
+
+  it('every version-controlled path has exactly one longest rule', () => {
+    expect(listed.length).toBeGreaterThan(100);
+    expect(listed.filter(file => !ruleForFile(policy, file))).toEqual([]);
+    const tied = listed.filter(file => {
+      const lengths = policy.paths.filter(rule => rule.path.endsWith('/') ? file.startsWith(rule.path) : file === rule.path).map(rule => rule.path.length);
+      return lengths.filter(length => length === Math.max(...lengths)).length !== 1;
+    });
+    expect(tied).toEqual([]);
+  });
+
+  it('unknown files and new top-level directories stay unclassified, never C', () => {
+    for (const path of ['newdir/file.ts', 'UNKNOWN.md', 'README.md.bak', 'apps', 'appsx/a.ts', 'newdir/**', 'tests/**', 'tests/new/a.test.ts']) expect(classifyPattern(policy, path), path).toBeUndefined();
+  });
+
+  it.each([
+    ['tests/contract/**', 'B', true], ['docs/**', 'B', true], ['apps/**', 'B', true], ['apps/launcher/src/launch/**', 'B', true], ['apps/launcher/src/progress/**', 'B', false], ['scripts/**', 'B', true],
+    ['docs/superpowers/**', 'C', false], ['tests/eval/**', 'C', false], ['tests/contract/some-new.test.ts', 'C', false], ['README.md', 'C', false],
+    ['tests/contract/docs-lint.test.ts', 'B', true], ['tests/contract/repo-boundaries.test.ts', 'B', true], ['tests/contract/root-instructions.test.ts', 'B', true], ['tests/contract/workflow-policy.test.ts', 'B', true],
+    ['scripts/devloop/policy.json', 'B', true], [DEV, 'B', true], [SOLVE, 'B', true], ['AGENTS.md', 'B', true], [AGENT_C, 'B', true], [CI, 'B', true], ['package-lock.json', 'B', true],
+    ['apps/cli/src/composition/releaseProfile.ts', 'B', true], ['apps/launcher/src/launch.ts', 'B', true], ['packages/opencode-bridge/src/server.ts', 'B', true], ['product/AGENTS.md', 'B', false],
+  ] as const)('%s is level %s (sensitive: %s)', (pattern, level, sensitive) => {
+    expect(classifyPattern(policy, pattern)).toEqual({ level, sensitive });
+  });
+});
+
+describe('V29 workflow policy: file validation', () => {
+  const source = readFileSync(POLICY_PATH, 'utf8');
+  const edited = (change: (value: Record<string, any>) => void) => { const value = JSON.parse(source); change(value); return JSON.stringify(value); };
+
+  it('accepts the shipped file unchanged', () => {
+    expect(parsePolicy(source)).toEqual(JSON.parse(source));
+  });
+
+  it.each<[string, (value: Record<string, any>) => void]>([
+    ['未知欄位', value => { value.extra = 1; }],
+    ['角色的未知欄位', value => { value.roles.audit.note = 'x'; }],
+    ['缺少角色', value => { delete value.roles.implementC; }],
+    ['空型號', value => { value.roles.audit.model = ' '; }],
+    ['其他結構版本', value => { value.schema = 2; }],
+    ['回退延伸到 C 級', value => { value.fallback.levels.push('C'); }],
+    ['由 C 級實作回退', value => { value.fallback.from = 'implementC'; }],
+    ['重複路徑', value => { value.paths.push(value.paths[0]); }],
+    ['敏感路徑標成 C 級', value => { value.paths[0].level = 'C'; }],
+    ['不支援的級別', value => { value.paths[0].level = 'A'; }],
+    ...['', '.', './', '/', '/docs/', './docs/', '../x', 'docs//', 'docs/**'].map((path): [string, (value: Record<string, any>) => void] => [`非法路徑 ${JSON.stringify(path)}`, value => { value.paths[0].path = path; }]),
+  ])('refuses %s', (_label, change) => {
+    expect(() => parsePolicy(edited(change))).toThrow();
+  });
+});

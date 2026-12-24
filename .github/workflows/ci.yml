@@ -13,6 +13,9 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run test:deterministic
+      # tests/ 會執行需要 tomllib（Python 3.11 以上）的腳本，不依賴執行環境預裝的版本。
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: npm ci --legacy-peer-deps
+      - run: npm run check

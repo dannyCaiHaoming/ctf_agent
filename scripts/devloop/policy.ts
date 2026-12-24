@@ -1,0 +1,66 @@
+// 開發流程政策的讀取與驗證。policy.json 是型號、命令與路徑分級的唯一來源；文件只引用它，由 workflow-policy.test.ts 核對。
+// 只讀檔，不連線、不呼叫模型，也不進入產品運行上下文。
+import { readFileSync } from 'node:fs';
+import { dirname, join, posix } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+
+export const POLICY_PATH = join(dirname(fileURLToPath(import.meta.url)), 'policy.json');
+
+const text = z.string().trim().min(1);
+const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
+
+// 結尾斜線表示整個目錄，否則是精確檔案。normalize('.') 等於自身，所以要另外拒絕。
+const isRulePath = (path: string): boolean => {
+  const bare = path.endsWith('/') ? path.slice(0, -1) : path;
+  return bare !== '' && bare !== '.' && !bare.startsWith('/') && !/[\\*?\0]/.test(bare)
+    && posix.normalize(bare) === bare && !bare.endsWith('/') && bare.split('/')[0] !== '..';
+};
+// 敏感路徑必須是 B 級：C 級免除實作前審計，兩者並存會讓紅線檔案略過審計。
+const pathRule = z.object({ path: z.string().refine(isRulePath, 'rule_path'), level: z.enum(['B', 'C']), sensitive: z.boolean() }).strict()
+  .refine(rule => !rule.sensitive || rule.level === 'B', 'sensitive_level');
+
+export const Policy = z.object({
+  schema: z.literal(1), version: z.number().int().positive(),
+  install: text, acceptance: text,
+  roles: z.object({ design: actor, audit: actor, implementAB: actor, implementC: actor, implementFallback: actor }).strict(),
+  // 回退只預先授權給 A、B 級的首選實作模型；擴大對象是使用者的決定，不能只靠改資料達成。
+  fallback: z.object({ levels: z.tuple([z.literal('A'), z.literal('B')]), from: z.literal('implementAB'), to: z.literal('implementFallback') }).strict(),
+  codexCli: z.object({ think: text, impl: text }).strict(),
+  // 路徑不重複，最長前綴因此必定唯一：能涵蓋同一檔案的不同前綴，長度必不相同。
+  paths: z.array(pathRule).min(1).refine(rules => new Set(rules.map(rule => rule.path)).size === rules.length, 'rule_duplicate')
+}).strict();
+export type Policy = z.infer<typeof Policy>;
+export type PathRule = Policy['paths'][number];
+
+export function parsePolicy(source: string): Policy {
+  return Policy.parse(JSON.parse(source));
+}
+export function loadPolicy(path: string = POLICY_PATH): Policy {
+  return parsePolicy(readFileSync(path, 'utf8'));
+}
+
+const covers = (rule: PathRule, file: string): boolean => rule.path.endsWith('/') ? file.startsWith(rule.path) : file === rule.path;
+
+/** 單一檔案的最長規則。未分類時回 undefined，呼叫端不得把它當成 C 級。 */
+export function ruleForFile(policy: Policy, file: string): PathRule | undefined {
+  return policy.paths.filter(rule => covers(rule, file)).sort((a, b) => b.path.length - a.path.length)[0];
+}
+
+export interface Classification { level: 'B' | 'C'; sensitive: boolean }
+
+/**
+ * 精確檔案或 `dir/**` 的分級。目錄樣式取所有相交規則中的最高級別，否則以寬樣式就能把紅線檔案當成 C 級。
+ * 目錄本身沒有規則涵蓋時視為未分類，因為其中可能出現沒有分級的檔案。
+ */
+export function classifyPattern(policy: Policy, pattern: string): Classification | undefined {
+  if (!pattern.endsWith('/**')) {
+    const rule = ruleForFile(policy, pattern);
+    return rule && { level: rule.level, sensitive: rule.sensitive };
+  }
+  const dir = pattern.slice(0, -2);
+  const own = policy.paths.filter(rule => rule.path.endsWith('/') && dir.startsWith(rule.path)).sort((a, b) => b.path.length - a.path.length)[0];
+  if (!own) return undefined;
+  const touched = [own, ...policy.paths.filter(rule => rule.path.startsWith(dir))];
+  return { level: touched.some(rule => rule.level === 'B') ? 'B' : 'C', sensitive: touched.some(rule => rule.sensitive) };
+}

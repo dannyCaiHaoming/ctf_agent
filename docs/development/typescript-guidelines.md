@@ -22,7 +22,7 @@
 
 ```bash
 npm run typecheck
-npm test
+npm run test:deterministic                               # 開發中的快速回饋，不作為驗收
 npx tsc --noEmit --noUnusedLocals --noUnusedParameters   # 只讀診斷，不用直接當 CI gate
 ```
 
@@ -50,8 +50,8 @@ npx tsc --noEmit --noUnusedLocals --noUnusedParameters   # 只讀診斷，不用
 
 ## 5. 完成條件
 
-- `npm run typecheck` 通過。
-- 至少跑過受影響的契約測試；涉及跨模組/共用流程時跑 `npm test`。
+- 驗收命令 `npm run check` 通過（依序執行 typecheck、build 與全部測試）。
+- 開發途中可只跑受影響的測試取得快速回饋，但不能代替上一項。
 - `docs-lint`、`repo-boundaries` 等基線類檢查維持通過，且沒有調高任何基線。
 - diff 只包含本次目的；不覆蓋工作區內既有的未提交變更。
 - 若加入或修改開發註釋，確認它解釋的是責任、不變量或流程，而不是重述程式碼。

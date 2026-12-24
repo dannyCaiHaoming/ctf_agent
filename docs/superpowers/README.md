@@ -1,6 +1,6 @@
 # 文档索引
 
-通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-12-18。
+通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-12-25。
 
 ## 如何按需阅读
 
@@ -11,7 +11,7 @@
 - 执行已授权工作：读对应的现存 plan §0 及其引用的 design。plan 是临时交接物，不是另一份设计权威；没有 plan 不等于尚未实作。
 - 复盘未解题、排查失败时序或积累跨题通用经验：读 [未解题诊断与能力缺口复盘手册](../unsolved-challenge-diagnosis-playbook.md)（纯工程模式手册，永不注入产品运行上下文）。
 - 复用多模型做题（实验模式跑题与只读复盘）流程（实验与只读复盘角色固定为 OpenCode DeepSeek V4.1 Flash High）、边界授权／受审快照锁定、并发与 worktree 隔离及解决后成效校验 SOP：读 [多模型做题工作流手册](../multi-model-solving-workflow.md)（纯工程模式手册，永不注入产品运行上下文；离线核对脚本见 `tests/manual/post-fix-verify.py`）。
-- 复用多模型开发流程（OpenCode DeepSeek V4.1 Flash Max 流程控制 → Gemini 4 Neon 方案设计 → Codex GPT 6.3 Astra 审核 → Claude Opus 5.6 High 优先实作，Claude 安全拦截回退 OpenCode DeepSeek V4.1 Flash Max，含【强制工程边界声明】）：读 [多模型开发工作流手册](../multi-model-arch-dev-workflow.md)（纯工程模式手册，永不注入产品运行上下文）。
+- 复用多模型开发流程（根源审查 → 方案设计 → 唯读审计 → 实作 → 无模型验收；含角色与型号、审计分级、中断回退及符合事实的【强制工程边界声明】）：读 [多模型开发工作流手册](../multi-model-arch-dev-workflow.md)（纯工程模式手册，永不注入产品运行上下文）。
 - 准备修补既有机制，或同一失败在修复后再次出现：先做 [开发手册 §4 Step 0 根源审查](../multi-model-arch-dev-workflow.md#step-0根源審查先決定該不該修這個機制再決定怎麼修)，确认引入来源、当时前提与替代方案，再决定保留、改写、取代或移除。
 - 需要核对失败、版本或原始证据：沿 design 指定的位置读取必要记录，不默认加载整个 gates 或 run。历史迁移文档不作为当前任务清单。
 - 修改开发代码或想理解产品运行与控制流：读 [TypeScript 优化与开发准则](../development/typescript-guidelines.md) 与 [产品运行与控制流导览](../development/run-lifecycle.md)；第三方开发 Skill（`typescript-clean-code`、`typescript-skill`，来源与固定 commit 见 [UPSTREAM.md](../../.claude/skills/UPSTREAM.md)）仅开发使用，不进入 `product/`。
@@ -26,7 +26,7 @@
 | --- | --- | --- |
 | 判断跨组件职责、产品范围或验收要求 | [核心设计 v1](specs/2026-10-22-ctf-agent-design-v1.md) | 当前架构依据（2026-11-28）：§1.5 允许 run 前白名单外部依赖预取但不开放 run 中联网或扩大 scope，并明确远端／VPN 路由不等同授权与外部回连默认关闭；§1.6 保留全题分母并可并列可行解出率；第 3 节仍有待决项（双模式远端接入与档位 1 被动回连已实作并通过无模型契约验收，真实远端／VPN 连通仍待实测）。 |
 | 排查 Coordinator／Recon／Solver 重复探索、交接后无推进，区分架构与能力问题 | [团队决策上下文](specs/2026-11-07-design-v1-team-decision-context.md) | 进行中（2026-12-04）：工作簿与假设证据引用已落地，解题收益未验证；停止规则只部分遵守，§6.3 已区分假设性环境归因（`ezoj`）与已证实外部供给缺口；未更新条目提示与候选交回提示不实作；工作簿省略优先压短列并保护关键条目；目标不可达收尾已写入角色档，行为未验证（§6.3）；§6.4 Critic 只读工作簿视图与假设判别观察（`test`）均已落地并通过无模型契约测试（真实 run 效果待观察）。 |
-| 判断一次失败卡在方法发现、内容、承接、派单措辞还是模型能力；改提示或 Skill 前先定位 | [固定决策点诊断](specs/2026-11-18-design-v1-fixed-decision-point-diagnosis.md) | 暂缓（2026-11-19）：合成对照结束，Q2–Q5 未成立，记为 unknown 并停止；harness 保留，已支持本地无害 job、用量与逐次理由记录，并用于候选交回与短列展开的合成案例；§9 仅作局部回归材料。 |
+| 判断一次失败卡在方法发现、内容、承接、派单措辞还是模型能力；改提示或 Skill 前先定位 | [固定决策点诊断](specs/2026-11-18-design-v1-fixed-decision-point-diagnosis.md) | 暂缓（2026-11-19）：合成对照结束，Q2–Q5 未成立，记为 unknown 并停止；harness 已于 2026-12-23 移除（见 git 历史），§9 仅作历史记录。 |
 | 修改产品资产布局、固定副本、原生 Skill／Reference 载入 | [A／B 产品资产与 Skill](specs/2026-10-22-design-v1-ab-product-assets.md) | 资产复制、metadata、版本记录已接入；历史无模型 skill → read 连通成立。当前角色准入与 Skill 根内受控 read 已接入，见下方 Skill 核对 §7.2；共用知识目录仍待按需推进。 |
 | 修改角色／Web Skill 中的工具用法，排查旧接口描述 | [产品角色与 Web Skill 契约对齐](specs/2026-10-24-design-v1-product-instruction-contract-alignment.md) | 六份产品文档清理已完成、无模型回归与复核通过；必要清理及剩余收口已提交（`31b10b58`、`f7ad776b`）。不证明模型遵循。 |
 | 修正报告 blocker 的交接、无依据重包或重算比较区间 | [Agent 交接连续性](specs/2026-10-24-design-v1-agent-handoff-continuity.md) | 一般派单、交回与续接见[团队决策 §6.2](specs/2026-11-07-design-v1-team-decision-context.md#62-派單與交回的內容契約)。报告 blocker 和比较区间以交接设计 §5.1、§7 为准，最小修改已实施并通过无模型回归（`77e40a5d`），效率改善未验证。 |
