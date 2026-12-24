@@ -171,10 +171,23 @@ export type SolverCheckpointReason = 'turn_wall_clock' | 'turn_model_calls' | 'p
  */
 export interface SolverCheckpoint {
   due?: { reason: SolverCheckpointReason; triggeredAt: number }; presented?: { admitNo: number; at: number; reason: SolverCheckpointReason };
-  graceCallsUsed: number; hasWorkbookWrite: boolean; experimentsSinceWorkbook: number;
+  graceCallsUsed: number;
   /** Confirmed compactions already judged for `post_compaction`; each one is judged once. */
   lastEvaluatedCompactions: number;
 }
+/**
+ * V25 §3.1、V26 §2.1：一個 domain-solver execution 的工作簿與假設節奏計數，不論是否配置檢查點都維護。
+ * `hasWorkbookWrite` 不進審計或投影；假設兩欄只進 `state.cadence` 與交回事實，不進檢查點或審計。
+ */
+export interface SolverCadence { hasWorkbookWrite: boolean; experimentsSinceWorkbook: number; hasHypothesisWrite: boolean; experimentsSinceHypothesis: number }
+/** `state.cadence`：純事實，不帶停損語義。 */
+export interface SolverCadenceView {
+  experiments_since_workbook: number; compactions: number; calls_since_compaction: number;
+  /** 首次寫入 hypothesis 前也累加，由 `hypothesis_written` 區分「沒寫過」與「剛寫過」。 */
+  experiments_since_hypothesis: number; hypothesis_written: boolean;
+}
+/** V26 §2.2：`host_facts` 每題的 live 方向計數，一律在任何裁切前計算。 */
+export interface ChallengeDirectionCounts { open_hypotheses: number; open_questions: number; open_hypotheses_missing_test_or_prediction: number }
 /** V22 §3.3: what is known about the reasoning of one primary call; `heavy` stays undefined while a configured threshold lacks evidence. */
 export interface ReasoningStepFact {
   settled: boolean; durationMs?: number; reasoningDurationMs?: number; reasoningTokens?: number; heavy: boolean | undefined;
@@ -193,6 +206,8 @@ export interface ContextSnapshot {
   readonly turn: { readonly dispatchedAt?: number; readonly modelCalls: number } | null;
   readonly closure: { readonly state: SolverClosure['state']; readonly reason: string | null } | null;
   readonly checkpoint?: { readonly executionRef: string; readonly view: Readonly<SolverCheckpointView> };
+  /** V25 §3.1：只有唯一且角色相符的 running domain-solver execution 才有；closure 期間仍保留。 */
+  readonly cadence?: Readonly<SolverCadenceView>;
 }
 /** `break`: the call's outcome is unknown, so it neither extends a streak nor blocks the ones behind it. */
 export type SettledOutcome = { kind: 'fingerprint'; tool: string; fingerprint: string; family?: string } | { kind: 'break' };

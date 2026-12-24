@@ -110,6 +110,51 @@ describe('V18 host_facts in the Coordinator and Recovery Critic context', () => 
   });
 });
 
+describe('V26 live direction counts in host_facts', () => {
+  const zero = { open_hypotheses: 0, open_questions: 0, open_hypotheses_missing_test_or_prediction: 0 };
+  const strip = (block: any) => ({ ...block, challenges: block.challenges.map(({ direction: _direction, ...c }: any) => c) });
+
+  it.each(['root', 'critic'] as const)('%s: a change is a delta with the new counts, then unchanged, full on compaction; a vanished direction resends the whole block', async session => {
+    const f = fixture();
+    const { id } = await f.note(0, { slot: 'hypotheses', status: 'open', text: 'synthetic hypothesis' });
+    const base = await f.prepare(session);
+    expect(base.body.mode).toBe('full');
+    expect(base.body.host_facts.challenges.map((c: any) => c.direction)).toEqual([{ open_hypotheses: 1, open_questions: 0, open_hypotheses_missing_test_or_prediction: 1 }, zero]);
+    // The revision keeps every V18 count: only the new missing-field count moves inside host_facts.
+    await f.note(0, { slot: 'hypotheses', status: 'open', text: 'synthetic hypothesis', test: 'synthetic test', prediction: 'synthetic prediction', supersedes: id });
+    const delta = await f.prepare(session, base.res.version);
+    expect(delta.body.mode).toBe('delta');
+    expect(delta.body.host_facts.challenges[0].direction).toEqual({ open_hypotheses: 1, open_questions: 0, open_hypotheses_missing_test_or_prediction: 0 });
+    expect(strip(delta.body.host_facts)).toEqual(strip(base.body.host_facts));
+    expect((await f.prepare(session, delta.res.version)).res).toEqual({ version: delta.res.version, unchanged: true });
+    expect((await f.prepare(session, delta.res.version, 'compacting')).body).toMatchObject({ mode: 'full', host_facts: delta.body.host_facts });
+    const without = strip(delta.body.host_facts);
+    spyOnInternal(f.service, 'hostFacts').mockReturnValue(without);
+    const gone = await f.prepare(session, delta.res.version);
+    expect(gone.body).toEqual({ mode: 'delta', version: gone.res.version, base_version: delta.res.version, host_facts: without });
+  });
+
+  it.each([['root', 8_000], ['critic', 12_000]] as const)('%s: counts are taken before any view trimming, and the %i-character workbook view stays the same', async (session, limit) => {
+    const f = fixture({ ids: ['X'] });
+    for (let i = 0; i < 12; i++) await f.note(0, { slot: 'hypotheses', status: 'open', text: `synthetic hypothesis ${i} ${'h'.repeat(270)}`, ...(i < 5 ? { test: 'synthetic test', prediction: 'synthetic prediction' } : {}) });
+    for (let i = 0; i < 10; i++) await f.note(0, { slot: 'questions', text: `synthetic question ${i} ${'q'.repeat(270)}` });
+    const { body } = await f.prepare(session);
+    expect(body.host_facts.challenges[0].direction).toEqual({ open_hypotheses: 12, open_questions: 10, open_hypotheses_missing_test_or_prediction: 7 });
+    expect(JSON.stringify(body.workbook).length).toBeLessThanOrEqual(limit);
+    expect(body.workbook.coverage.short_ids).toEqual([1, 2, 3, 4, 13, 14]); // The view keeps full text for the slot cap of 8 only.
+    spyOnInternal(f.service, 'hostFacts').mockReturnValue(undefined);
+    expect((await f.prepare(session)).body.workbook).toEqual(body.workbook);
+  });
+
+  it.each(['root', 'critic'] as const)('%s: the context.presented summary states the omitted directions and the exact size', async session => {
+    const f = fixture({ ids: Array.from({ length: 3 }, (_, i) => `c${i}-${'x'.repeat(54)}`) });
+    const { body } = await f.prepare(session, undefined, 'compacting');
+    expect(body.host_facts.challenges.map((c: any) => 'direction' in c)).toEqual([true, false, false]);
+    expect(body.host_facts.challenges.every((c: any) => 'channels' in c)).toBe(true);
+    expect((f.audit('context.presented').at(-1)!.detail as any).host_facts).toEqual({ challenges: 3, bytes: bytes(body.host_facts), omitted: { direction: 2 } });
+  });
+});
+
 // ---------------------------------------------------------------- phase
 
 describe('V18 challenge phase', () => {

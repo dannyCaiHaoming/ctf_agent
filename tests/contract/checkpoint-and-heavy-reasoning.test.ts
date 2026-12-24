@@ -395,6 +395,215 @@ describe('V22 §3.3: heavy reasoning steps', () => {
   });
 });
 
+describe('V25 §3.1: state.cadence without any checkpoint key', () => {
+  /** V26 起共 5 欄；未另給時，兩種實驗計數相同且還沒寫過 hypothesis。 */
+  const cadence = (experiments_since_workbook: number, compactions = 0, calls_since_compaction = 0, experiments_since_hypothesis = experiments_since_workbook, hypothesis_written = false) =>
+    ({ experiments_since_workbook, compactions, calls_since_compaction, experiments_since_hypothesis, hypothesis_written });
+  const failing = async (f: ReturnType<typeof fixture>, sid: string) => {
+    await f.exec(sid, 'workspace.write', { path: 'work/bad.js', content: 'process.exit(3)' });
+    await f.exec(sid, 'job.run', { argv: [process.execPath, 'bad.js'] });
+  };
+
+  it('is always projected for a running domain-solver, counts experiments and restarts at a successful workbook write only', async () => {
+    const f = fixture();
+    await f.dispatch('sx'); await f.dispatch('sr', 'recon');
+    const first = await f.project('sx');
+    expect(first.payload.state.cadence).toEqual(cadence(0));
+    expect(first.payload.state).not.toHaveProperty('checkpoint');
+    await f.job('sx', 'one'); await failing(f, 'sx');
+    await f.job('sr', 'other');
+    expect((await f.project('sx')).payload.state.cadence).toEqual(cadence(2));
+    await expect(f.exec('sx', 'recon.note', { slot: 'facts' })).rejects.toThrow();
+    await f.note('sr', 'recon observation');
+    expect((await f.project('sx')).payload.state.cadence).toEqual(cadence(2));
+    const write = () => f.service.handle('sx', 'tool.execute', { tool: 'recon.note', args: { slot: 'facts', text: 'synthetic observation' }, callID: 'fixed-call', messageID: 'fixed-message' });
+    await write();
+    expect((await f.project('sx')).payload.state.cadence).toEqual(cadence(0, 0, 0, 2));
+    await f.job('sx', 'two');
+    await write(); // The same call replayed writes nothing new.
+    expect((await f.project('sx')).payload.state.cadence).toEqual(cadence(1, 0, 0, 3));
+    expect(f.audit('solver.checkpoint')).toEqual([]);
+    expect((await f.project('sr')).payload.state).not.toHaveProperty('cadence');
+  });
+
+  it('keeps the raw solver.checkpoint detail to its V22 keys after a workbook write', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2 });
+    const ref = await f.dispatch('sx');
+    await f.note('sx', 'synthetic observation'); await f.job('sx', 'one'); await f.call('sx'); await f.call('sx');
+    expect(f.audit('solver.checkpoint')).toEqual([{ challengeId: 'X', execution: ref, reason: 'turn_model_calls', primaryCalls: 2, compactions: 0, primaryCallsSinceCompaction: 2,
+      experimentsSinceWorkbook: 1, heavyReasoningSteps: 0, heavyReasoningTotalMs: 0, turnElapsedMs: expect.any(Number) }]);
+  });
+
+  it('counts confirmed compactions and the primary calls after the last one, whether `ended` or the next primary confirms it', async () => {
+    const f = fixture();
+    await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    await f.call('sx', compaction);
+    expect((await f.project('sx')).payload.state.cadence).toEqual(cadence(0, 0, 2)); // Not confirmed yet.
+    await f.call('sx');
+    expect((await f.project('sx')).payload.state.cadence).toEqual(cadence(0, 1, 1));
+    // A separate run: the engine's `ended` names no compaction, so the host accepts it only for the session's single one.
+    const g = fixture();
+    await g.dispatch('sy'); await g.call('sy');
+    await g.call('sy', compaction); await g.event('sy', { kind: 'compaction', status: 'ended' });
+    expect((await g.project('sy')).payload.state.cadence).toEqual(cadence(0, 1, 0));
+    await g.call('sy');
+    expect((await g.project('sy')).payload.state.cadence).toEqual(cadence(0, 1, 1));
+  });
+
+  it('a resumed session starts from zero: experiments, compactions and calls stay with the old execution', async () => {
+    const f = fixture();
+    const first = await f.dispatch('sx');
+    await f.job('sx', 'one'); await f.call('sx'); await f.call('sx', compaction); await f.call('sx');
+    expect((await f.project('sx')).payload.state.cadence).toEqual(cadence(1, 1, 1));
+    f.end(first);
+    await f.dispatch('sx', 'domain-solver', 'sx');
+    expect((await f.project('sx')).payload.state.cadence).toEqual(cadence(0));
+  });
+
+  it('stays visible during closure, where the checkpoint is not', async () => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverClosureAfterModelCalls: 3 });
+    await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    expect((await f.project('sx')).payload.state).toMatchObject({ checkpoint: { due: true }, cadence: cadence(0, 0, 2) });
+    await f.call('sx');
+    const { state } = (await f.project('sx')).payload;
+    expect(state.closure.state).toBe('closure');
+    expect(state.cadence).toEqual(cadence(0, 0, 3));
+    expect(state).not.toHaveProperty('checkpoint');
+  });
+
+  it('a delta carries it only when it changed, compaction sends it in full, and its disappearance forces a full projection', async () => {
+    const f = fixture();
+    const ref = await f.dispatch('sx');
+    const first = await f.project('sx');
+    expect(await f.project('sx', first.version)).toMatchObject({ unchanged: true, payload: undefined });
+    await f.exec('sx', 'workspace.write', { path: 'work/a.txt', content: 'synthetic' });
+    const other = await f.project('sx', first.version);
+    expect(other.payload.mode).toBe('delta');
+    expect(other.payload.state ?? {}).not.toHaveProperty('cadence');
+    await f.job('sx', 'one');
+    const changed = await f.project('sx', other.version);
+    expect(changed.payload).toMatchObject({ mode: 'delta', state: { cadence: cadence(1) } });
+    expect((await f.project('sx', changed.version, 'compacting')).payload).toMatchObject({ mode: 'full', state: { cadence: cadence(1) } });
+    f.end(ref);
+    const gone = await f.project('sx', changed.version);
+    expect(gone.payload.mode).toBe('full');
+    expect(gone.payload.state).not.toHaveProperty('cadence');
+  });
+
+  it('is projected with the workbook switched off', async () => {
+    const f = fixture({}, { context: { workbook: false } });
+    await f.dispatch('sx'); await f.job('sx', 'one');
+    const { payload } = await f.project('sx');
+    expect(payload).not.toHaveProperty('workbook');
+    expect(payload.state.cadence).toEqual(cadence(1));
+  });
+
+  it('never reaches the static-analyst projection', async () => {
+    const f = fixture({ allowParallelStaticAnalysis: true });
+    await f.dispatch('sx'); await f.dispatch('sa', 'static-analyst');
+    expect(Object.keys((await f.project('sa')).payload.state)).toEqual(['publications']);
+  });
+});
+
+describe('V26: hypothesis cadence in the projection, the hand-back and the checkpoint', () => {
+  const PREMISES = [{ statement: 'synthetic premise', status: 'assumed', refs: [] }];
+  const hypothesisOf = async (f: ReturnType<typeof fixture>) => {
+    const { experiments_since_hypothesis: n, hypothesis_written: written } = (await f.project('sx')).payload.state.cadence;
+    return [n, written];
+  };
+
+  it('any hypotheses write restarts it, whatever the status or revision; a refuted entry replacing a hypothesis and a replayed write do not', async () => {
+    const f = fixture({ maxToolJobs: 40 });
+    await f.dispatch('sx');
+    await f.exec('sx', 'recon.note', { slot: 'questions', text: 'synthetic question that would settle the premise' });
+    let runs = 0;
+    const settle = () => f.job('sx', `run${++runs}`);
+    await settle();
+    expect(await hypothesisOf(f)).toEqual([1, false]);
+    const write = async (args: Record<string, unknown>) => Number((await f.exec('sx', 'recon.note', { slot: 'hypotheses', status: 'open', text: 'synthetic hypothesis', ...args })).id);
+    const open = await write({});
+    expect(await hypothesisOf(f)).toEqual([0, true]);
+    for (const args of [{ status: 'supported' }, { status: 'refuted', scope: 'synthetic scope', premises: PREMISES }, { supersedes: open }]) {
+      await settle();
+      expect(await hypothesisOf(f)).toEqual([1, true]);
+      await write(args);
+      expect(await hypothesisOf(f), JSON.stringify(args)).toEqual([0, true]);
+    }
+    const replaced = await write({ text: 'synthetic hypothesis to replace' });
+    await settle();
+    await f.exec('sx', 'recon.note', { slot: 'refuted', text: 'synthetic exclusion', scope: 'synthetic scope', premises: PREMISES, supersedes: replaced });
+    expect(await hypothesisOf(f)).toEqual([1, true]);
+    const fixed = () => f.service.handle('sx', 'tool.execute', { tool: 'recon.note', args: { slot: 'hypotheses', status: 'open', text: 'synthetic replay' }, callID: 'fixed-call', messageID: 'fixed-message' });
+    await fixed();
+    expect(await hypothesisOf(f)).toEqual([0, true]);
+    await settle();
+    await fixed();
+    expect(await hypothesisOf(f)).toEqual([1, true]);
+  });
+
+  it('a change of these two fields alone is a delta with the cadence only; then unchanged, full on compaction, and full without it once gone', async () => {
+    const f = fixture();
+    const ref = await f.dispatch('sx');
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now()); // 凍結時間，投影裡只剩節奏會變。
+    const inner = internalsOf(f.service);
+    const settle = (seq: number) => inner.noteSettledExperiment({ tool: 'http.request', execution: ref, challengeId: 'X' }, 'completed', false, seq, 'fp');
+    settle(1); inner.noteWorkbookWrite(ref, 'facts');
+    const base = await f.project('sx');
+    expect(base.payload.state.cadence).toMatchObject({ experiments_since_workbook: 0, experiments_since_hypothesis: 1, hypothesis_written: false });
+    inner.noteWorkbookWrite(ref, 'hypotheses');
+    const changed = await f.project('sx', base.version), cadence = { experiments_since_workbook: 0, compactions: 0, calls_since_compaction: 0, experiments_since_hypothesis: 0, hypothesis_written: true };
+    expect(changed.version).not.toBe(base.version);
+    expect(changed.payload).toMatchObject({ mode: 'delta', base_version: base.version });
+    expect(changed.payload.state).toEqual({ cadence });
+    expect(await f.project('sx', changed.version)).toMatchObject({ version: changed.version, unchanged: true, payload: undefined });
+    expect((await f.project('sx', changed.version, 'compacting')).payload).toMatchObject({ mode: 'full', state: { cadence } });
+    f.end(ref);
+    const gone = await f.project('sx', changed.version);
+    expect(gone.payload.mode).toBe('full');
+    expect(gone.payload.state).not.toHaveProperty('cadence');
+  });
+
+  it('never reaches the raw solver.checkpoint detail or state.checkpoint, before or after a hypothesis was written', async () => {
+    for (const entry of [{ slot: 'facts' }, { slot: 'hypotheses', status: 'open' }]) {
+      const f = fixture({ solverCheckpointAfterModelCalls: 2 });
+      const ref = await f.dispatch('sx');
+      await f.exec('sx', 'recon.note', { ...entry, text: 'synthetic entry' }); await f.job('sx', 'one'); await f.call('sx'); await f.call('sx');
+      expect(f.audit('solver.checkpoint'), entry.slot).toEqual([{ challengeId: 'X', execution: ref, reason: 'turn_model_calls', primaryCalls: 2, compactions: 0, primaryCallsSinceCompaction: 2,
+        experimentsSinceWorkbook: 1, heavyReasoningSteps: 0, heavyReasoningTotalMs: 0, turnElapsedMs: expect.any(Number) }]);
+      expect((await f.project('sx')).payload.state.checkpoint, entry.slot).toEqual({ due: true, reason: 'turn_model_calls', primary_calls: 2, calls_since_compaction: 2, compactions: 0,
+        experiments_since_workbook: 1, heavy_reasoning_steps: 0, heavy_reasoning_total_ms: 0 });
+    }
+  });
+
+  it('decision facts follow every stage of an execution, restart on resume, and reading them changes nothing', async () => {
+    const f = fixture();
+    const inner = internalsOf(f.service);
+    const first = await f.dispatch('sx');
+    const facts = (ref: string) => { const { experimentsSinceHypothesis, hypothesisWritten } = f.decisionFacts(ref); return [experimentsSinceHypothesis, hypothesisWritten]; };
+    const audits = f.service.audit.length;
+    expect(facts(first)).toEqual([0, false]);
+    expect(inner.solverCadences.size).toBe(0);
+    expect(f.service.audit).toHaveLength(audits);
+    await f.job('sx', 'one'); await f.job('sx', 'two');
+    expect(facts(first)).toEqual([2, false]);
+    await f.note('sx', 'synthetic fact');
+    expect(facts(first)).toEqual([2, false]);
+    await f.exec('sx', 'recon.note', { slot: 'hypotheses', status: 'open', text: 'synthetic hypothesis' });
+    expect(facts(first)).toEqual([0, true]);
+    await f.job('sx', 'three');
+    expect(facts(first)).toEqual([1, true]);
+    f.end(first);
+    const resumed = await f.dispatch('sx', 'domain-solver', 'sx'), recon = await f.dispatch('sr', 'recon');
+    expect(facts(resumed)).toEqual([0, false]);
+    expect(facts(first)).toEqual([1, true]);
+    await f.job('sr', 'four');
+    for (const key of ['experimentsSinceHypothesis', 'hypothesisWritten']) expect(f.decisionFacts(recon)).not.toHaveProperty(key);
+    expect(inner.solverCadences.size).toBe(1);
+  });
+});
+
 describe('V22 §3.2 / §3.5: hand-over facts and the progress projection', () => {
   it('decision facts carry the reason and the step count, and every display path renders the same closed text', async () => {
     const f = fixture({ heavyReasoningStepTokens: 1000, solverCheckpointHeavyReasoningStreak: 1 });

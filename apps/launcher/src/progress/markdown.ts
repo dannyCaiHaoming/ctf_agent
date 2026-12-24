@@ -170,8 +170,9 @@ export function renderProgressMarkdown(events: readonly ProgressEvent[], summary
   if (!signals.length) lines.push('- 尚無 http.request／job.run 結果指紋。');
   else for (const { signal, hasOutcomes } of signals) {
     const closureNote = signal.closuresSinceReview > 0 ? `；自上次 Critic／候選後觸發探索 closure ${signal.closuresSinceReview} 次` : '';
-    if (!hasOutcomes) lines.push(`- \`${signal.challenge}\`: 無工具結果指紋${closureNote}`);
-    else lines.push(`- \`${signal.challenge}\`: 最近連續相同結果 ${signal.consecutiveSameOutcome} 次${signal.lastRepeatedTool ? `（\`${signal.lastRepeatedTool}\`）` : ''}；距上次工作簿條目／新產物發布已執行 ${signal.toolsSinceWorkbookChange} 次${signal.repeatedOutcomes.length ? `；重複結果：${signal.repeatedOutcomes.map(g => `\`${g.tool}\` \`${g.outcomeFingerprint}\` ×${g.count}`).join('、')}` : ''}${closureNote}`);
+    const httpNote = signal.jobsSinceLastHttpCall !== undefined ? `；距上次 HTTP 呼叫完成或逾時以來，結束或逾時的 job.run 共 ${signal.jobsSinceLastHttpCall} 次` : '';
+    if (!hasOutcomes) lines.push(`- \`${signal.challenge}\`: 無工具結果指紋${closureNote}${httpNote}`);
+    else lines.push(`- \`${signal.challenge}\`: 最近連續相同結果 ${signal.consecutiveSameOutcome} 次${signal.lastRepeatedTool ? `（\`${signal.lastRepeatedTool}\`）` : ''}；距上次工作簿條目／新產物發布已執行 ${signal.toolsSinceWorkbookChange} 次${signal.repeatedOutcomes.length ? `；重複結果：${signal.repeatedOutcomes.map(g => `\`${g.tool}\` \`${g.outcomeFingerprint}\` ×${g.count}`).join('、')}` : ''}${closureNote}${httpNote}`);
   }
   lines.push('', '## Recovery Critic 判斷', '');
   const critic = notesOf(events, 'critic');

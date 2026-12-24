@@ -207,6 +207,8 @@ export const COORDINATOR_MAX_CHARS=8000,COORDINATOR_LINE=120;
 export const CRITIC_MAX_CHARS=12000,CRITIC_LINE=300,CRITIC_CLOSED_QUESTION_LINE=200;
 /** V19 B2b: Recovery Critic invalidated_refutations block bounds (newest relations, 200-code-point text, 8 shown source ids). */
 export const INVALIDATED_REFUTATIONS_MAX=8,CRITIC_INVALIDATED_REFUTATION_LINE=200,CRITIC_INVALIDATED_BY_MAX=8;
+/** V25 §3.2：每題只留最新幾筆被取代的方向（questions／hypotheses），正文依角色行寬裁切；空間不足時再縮到 SHORT_TEXT_CHARS。 */
+export const DIRECTION_REVISIONS_MAX=8,COORDINATOR_DIRECTION_REVISION_LINE=120,CRITIC_DIRECTION_REVISION_LINE=200;
 /** Recovery Critic full rows of refutations: at most this many tested premises, each a cleaned statement prefix plus its refs' mechanical kinds. */
 export const TESTED_PREMISES_MAX=4,TESTED_PREMISE_CHARS=80;
 /** Slots whose evidence refs the Coordinator sees next to the text: the support behind a fact, a refuted route or a hypothesis travels with it. */
@@ -258,6 +260,82 @@ const criticShort=(e:CoordinatorEntry)=>({...coordinatorShort(e),
 /** Recovery Critic only: the newest closed (dropped or answered) questions of a challenge, so a closing reason stays reviewable after the entry leaves the slot lists. */
 const CLOSED_QUESTIONS_MAX=8;
 interface ClosedQuestion {id:number;sequence:number;status:string;text:string}
+
+/** 一筆被取代的方向條目；`superseded_by` 是直接取代它的列，不是鏈尾。`truncated` 只表示空間不足時的再縮短，初次行寬裁切不標。 */
+export interface DirectionRevision {id:number;slot:'questions'|'hypotheses';role:string;status?:string;text:string;superseded_by:number;truncated?:true}
+interface DirectionHistory {revisions:DirectionRevision[];omitted:number}
+type SlottedRow={row:WorkbookRow;note:NonNullable<WorkbookRow['note_json']>;id:number;sequence:number};
+/** 與 `workbookRelationHistory` 相同的合法列規則與「同 id 後者覆蓋」，兩者對「哪一列代表這個 id」的看法才一致。 */
+function slottedRowIndex(rows:readonly WorkbookRow[]):Map<number,SlottedRow> {
+  const slotted:SlottedRow[]=[];
+  for(const row of rows) {
+    const note=parseDispatchNote(row.note_json) as SlottedRow['note']|undefined;
+    if(row.kind!=='decision'||!note||typeof note.slot!=='string'||!(WORKBOOK_SLOTS as readonly string[]).includes(note.slot))continue;
+    const id=Number(row.id),sequence=Number(row.sequence);
+    if(Number.isSafeInteger(id)&&id>=1&&Number.isFinite(sequence))slotted.push({row,note,id,sequence});
+  }
+  slotted.sort((a,b)=>a.sequence-b.sequence||a.id-b.id);
+  return new Map(slotted.map(r=>[r.id,r]));
+}
+/**
+ * 一題被取代的方向修訂，舊到新。關係只要有一處不一致（缺端、自指、指向未來、重複 id 使取代列不再指回舊列、槽位不相容）就略過該筆：
+ * 這裡只補線索，寧可少列也不猜，也不動共享摺疊。清洗或組裝失敗同樣直接略過而不記入 failed_ids，免得改變既有 coverage。
+ */
+function directionHistory(rows:readonly WorkbookRow[],critic:boolean,clean:(text:string)=>string):DirectionHistory {
+  const index=slottedRowIndex(rows),line=critic?CRITIC_DIRECTION_REVISION_LINE:COORDINATOR_DIRECTION_REVISION_LINE;
+  const found:{revision:DirectionRevision;sort:[number,number,number]}[]=[];
+  for(const [oldId,replacementId] of workbookRelationHistory(rows).supersededBy) {
+    const old=index.get(oldId),next=index.get(replacementId);
+    if(!old||!next||next.note.supersedes!==oldId||oldId>=replacementId||old.sequence>next.sequence)continue;
+    const slot=old.note.slot;
+    if(slot!=='questions'&&slot!=='hypotheses')continue;
+    if(next.note.slot!==slot&&!(slot==='hypotheses'&&next.note.slot==='refuted'))continue;
+    const status=typeof old.note.status==='string'?old.note.status:undefined;
+    // Coordinator 看不到問題的結案理由；歷史正文不得成為繞過這條邊界的途徑。
+    if(!critic&&(status==='answered'||status==='dropped'))continue;
+    if(typeof old.note.text!=='string')continue;
+    try {
+      found.push({revision:{id:oldId,slot,role:old.row.role??'recon',...(status===undefined?{}:{status}),text:clip(clean(old.note.text),line),superseded_by:replacementId},
+        sort:[next.sequence,old.sequence,oldId]});
+    }catch{/* 見函式說明：略過，不記失敗。 */}
+  }
+  found.sort((a,b)=>a.sort[0]-b.sort[0]||a.sort[1]-b.sort[1]||a.sort[2]-b.sort[2]);
+  const omitted=Math.max(0,found.length-DIRECTION_REVISIONS_MAX);
+  return {revisions:found.slice(omitted).map(f=>f.revision),omitted};
+}
+/** 第一筆修訂的取代列 id 最小的那一題；全部清空時沒有。跨題只能比 id：sequence 是逐題編號。 */
+function oldestHistory(histories:readonly DirectionHistory[]):DirectionHistory|undefined {
+  const head=(h:DirectionHistory)=>h.revisions[0]?.superseded_by??Infinity;
+  return histories.filter(h=>h.revisions.length).reduce<DirectionHistory|undefined>((oldest,h)=>oldest&&head(oldest)<=head(h)?oldest:h,undefined);
+}
+/**
+ * V25 §3.2：在已完成降壓的基準視圖上附加方向修訂史。基準先定案，修訂史只用剩餘空間，因此不可能讓保護列、折疊或 shortfall 變差；
+ * 每次變動都量實際序列化長度（標 `truncated` 可能反而變長），放不下就逐步退回，最後原樣回傳基準。
+ */
+function withDirectionRevisions<C extends object,V extends {challenges:C[]}>(baseline:V,histories:ReadonlyArray<DirectionHistory|undefined>,cap:number) {
+  type Header=C&{direction_revisions?:DirectionRevision[];direction_revisions_omitted?:number};
+  const base:V&{challenges:Header[]}=baseline;
+  const build=():V&{challenges:Header[]}=>({...baseline,challenges:baseline.challenges.map((c,i)=>{const h=histories[i];return {...c,
+    ...(h?.revisions.length?{direction_revisions:h.revisions}:{}),...(h&&h.omitted>0?{direction_revisions_omitted:h.omitted}:{})};})});
+  const fits=(view:V)=>JSON.stringify(view).length<=cap;
+  if(!fits(base)||!histories.some(h=>h&&(h.revisions.length||h.omitted)))return base;
+  let result=build();
+  const kept=histories.flatMap(h=>h?[h]:[]),pending=kept.map(h=>({...h,revisions:[...h.revisions]}));
+  while(!fits(result)) {
+    const revision=oldestHistory(pending)?.revisions.shift();
+    if(!revision)break;
+    const text=clip(revision.text.replace(/[\r\n\u2028\u2029]/g,''),SHORT_TEXT_CHARS);
+    if(text===revision.text)continue;
+    revision.text=text;revision.truncated=true;result=build();
+  }
+  while(!fits(result)) {
+    const history=oldestHistory(kept);
+    if(!history)break;
+    history.revisions.shift();history.omitted++;result=build();
+  }
+  // 到這裡仍放不下時歷史已清空、只剩計數；去掉計數就是基準本身。
+  return fits(result)?result:base;
+}
 export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:number|null,clean:(text:string)=>string,maxChars?:number,role:'coordinator'|'recovery-critic'='coordinator') {
   const critic=role==='recovery-critic',line=critic?CRITIC_LINE:COORDINATOR_LINE;
   // An explicit cap wins; otherwise each role has its own default budget.
@@ -436,7 +514,8 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
     r=>{const s=sections.find(x=>!x.collapsed&&x.shown.get(r.slot)!.includes(r))!;s.shown.set(r.slot,s.shown.get(r.slot)!.filter(x=>x!==r));omitted.set(r.id,'total_cap');result=build();},lost,
     ()=>{for(const s of [...sections].sort((a,b)=>a.updated-b.updated).slice(0,-1)){if(size()<=cap)break;s.collapsed=true;result=build();}});
   const included=sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat().map(r=>r.id)).sort((a,b)=>a-b);
-  return {view:result,included_ids:included,short_ids:result.coverage.short_ids,...(lost.length?{capacity_shortfall:true as const}:{}),chars:JSON.stringify(result).length};
+  const view=withDirectionRevisions(result,sections.map((s,i)=>s.collapsed?undefined:directionHistory(challenges[i]!.rows,critic,clean)),cap);
+  return {view,included_ids:included,short_ids:result.coverage.short_ids,...(lost.length?{capacity_shortfall:true as const}:{}),chars:JSON.stringify(view).length};
 }
 
 /** Per-entry and per-part hashes of a presented role view: the base for entry-level deltas. */

@@ -3,6 +3,7 @@
  * 全部同步、沒有佇列：每個方法在呼叫端目前所在的位置（佇列內或外）執行；停止子會話、SDK／資源等待與准入順序留在呼叫端。
  * 只往下認識派單狀態機；時間保留、模型呼叫紀錄等上層事實經建構時注入的同步函式，一律當下取值。
  */
+import type { WorkbookSlot } from '../experience-store.js';
 import type { ModelCallRecord, ModelReliabilityTracker } from '../model-reliability.js';
 import { evaluateContextPressure, requestSaturated, resolveRequestKind, type ContextPressureDecisionFact } from '../model-reliability.js';
 import type { StopReasonCode } from '../progress-ledger.js';
@@ -12,8 +13,8 @@ import type { ControlSettings } from './control-settings.js';
 import type { DispatchState } from './dispatch-state.js';
 import { familyFingerprint, localStopFor } from './execution-facts.js';
 import { ControlDenied, SOLVER_CLOSURE_DENIAL, SOLVER_CLOSURE_DENIED } from './policy.js';
-import type { Binding, ChallengeTimeReserve, ContextSnapshot, ControlOptions, Execution, ReasoningStepFact, Resource, SettledOutcome, SolverCheckpoint,
-  SolverCheckpointReason, SolverCheckpointView, SolverClosure } from './types.js';
+import type { Binding, ChallengeTimeReserve, ContextSnapshot, ControlOptions, Execution, ReasoningStepFact, Resource, SettledOutcome, SolverCadence, SolverCadenceView,
+  SolverCheckpoint, SolverCheckpointReason, SolverCheckpointView, SolverClosure } from './types.js';
 
 /** 停滯順序登記與判斷只需要的呼叫欄位；`outcomeOrder`、`outcomeRecorded`、`familyFingerprint` 寫回呼叫端的物件（既有快照形狀）。 */
 export type StagnationCall = Pick<Resource, 'sessionID' | 'tool' | 'execution' | 'outcomeOrder' | 'outcomeRecorded' | 'familyFingerprint'>;
@@ -45,6 +46,8 @@ export class SolverLifecycle {
   private readonly solverClosures = new Map<string, SolverClosure>();
   /** V22 §3.2: keyed by execution ref like the closures, so a resumed session starts over; only used while a checkpoint trigger is configured. */
   private readonly solverCheckpoints = new Map<string, SolverCheckpoint>();
+  /** V25 §3.1：以 execution ref 為鍵（續接即新 ref，從零起算）；與檢查點設定無關，因為節奏事實沒有停損語義。 */
+  private readonly solverCadences = new Map<string, SolverCadence>();
   /** V22 §3.3: execution ref -> admitNo -> reasoning facts of its primary calls; empty unless a heavy step threshold is configured. */
   private readonly reasoningSteps = new Map<string, Map<number, ReasoningStepFact>>();
   /** V22 §3.3: record copies pushed by the tracker hook, which may run outside the state queue; drained only inside it. */
@@ -215,11 +218,19 @@ export class SolverLifecycle {
   discardOutcomes(execution: Execution): void { this.solverClosures.get(execution.ref)?.settledOutcomes.clear(); }
   // ---- 檢查點與推理步驟 ----
 
+  /** 首次使用時建立；非 domain-solver 或未知的 ref 沒有節奏計數。 */
+  private cadenceFor(ref: string): SolverCadence | undefined {
+    if (this.deps.dispatch().executionView.get(ref)?.role !== 'domain-solver') return undefined;
+    let cadence = this.solverCadences.get(ref);
+    if (!cadence) { cadence = { hasWorkbookWrite: false, experimentsSinceWorkbook: 0, hasHypothesisWrite: false, experimentsSinceHypothesis: 0 }; this.solverCadences.set(ref, cadence); }
+    return cadence;
+  }
+
   /** Checkpoint state of a domain-solver execution, created on first use; undefined for other roles or without a configured trigger. */
   private checkpointFor(ref: string): SolverCheckpoint | undefined {
     if (!this.deps.settings().solverCheckpointConfigured() || this.deps.dispatch().executionView.get(ref)?.role !== 'domain-solver') return undefined;
     let checkpoint = this.solverCheckpoints.get(ref);
-    if (!checkpoint) { checkpoint = { graceCallsUsed: 0, hasWorkbookWrite: false, experimentsSinceWorkbook: 0, lastEvaluatedCompactions: 0 }; this.solverCheckpoints.set(ref, checkpoint); }
+    if (!checkpoint) { checkpoint = { graceCallsUsed: 0, lastEvaluatedCompactions: 0 }; this.solverCheckpoints.set(ref, checkpoint); }
     return checkpoint;
   }
   private confirmedHeavySteps(ref: string): ReasoningStepFact[] { return [...this.reasoningSteps.get(ref)?.values() ?? []].filter(s => s.eventRecorded); }
@@ -259,14 +270,20 @@ export class SolverLifecycle {
       ...(r.observedUsage.availability === 'reported' && r.observedUsage.output !== null ? { outputTokens: r.observedUsage.output } : {}),
       ...(thresholdMs !== undefined ? { thresholdMs } : {}), ...(thresholdTokens !== undefined ? { thresholdTokens } : {}) });
   }
-  /** Host counts behind the checkpoint of one execution. Only primary calls bound to it count; compactions need confirmed success. */
-  private checkpointFacts(execution: Execution, checkpoint: SolverCheckpoint) {
+  /**
+   * Host counts of one execution shared by its cadence and its checkpoint. Only primary calls bound to it count; compactions need confirmed success.
+   * 這些鍵會經 checkpointFacts 展開進審計，所以假設節奏（V26）只在 cadenceView 另取，不加在這裡。
+   */
+  private cadenceFacts(execution: Execution) {
     const primary = this.deps.models().recordsForExecution(execution.ref).filter(r => r.requestKind === 'primary').map(r => r.admitNo);
     const compactions = this.deps.models().confirmedCompactions(execution.ref), lastCompaction = compactions.at(-1) ?? 0;
-    const heavy = this.confirmedHeavySteps(execution.ref);
     return { primary, compactions: compactions.length, primaryCallsSinceCompaction: primary.filter(n => n > lastCompaction).length,
-      experimentsSinceWorkbook: checkpoint.experimentsSinceWorkbook, heavyReasoningSteps: heavy.length,
-      heavyReasoningTotalMs: heavy.reduce((sum, s) => sum + (s.durationMs ?? 0), 0) };
+      experimentsSinceWorkbook: this.cadenceFor(execution.ref)?.experimentsSinceWorkbook ?? 0 };
+  }
+  /** 欄位集合即 `solver.checkpoint` 審計 detail 的來源（`primary` 以外全部展開），內部旗標不得加進來。 */
+  private checkpointFacts(execution: Execution) {
+    const heavy = this.confirmedHeavySteps(execution.ref);
+    return { ...this.cadenceFacts(execution), heavyReasoningSteps: heavy.length, heavyReasoningTotalMs: heavy.reduce((sum, s) => sum + (s.durationMs ?? 0), 0) };
   }
   /**
    * V22 §3.2: judges the checkpoint of the session's running domain-solver execution and commits `due` once with the first reason in priority order.
@@ -278,7 +295,7 @@ export class SolverLifecycle {
     const execution = this.deps.dispatch().turnExecution(binding), checkpoint = execution ? this.checkpointFor(execution.ref) : undefined;
     if (!execution || !checkpoint || this.solverClosures.get(execution.ref)?.state === 'closure') return undefined;
     this.drainRecordUpdates();
-    const budget = this.deps.options().budget, facts = this.checkpointFacts(execution, checkpoint);
+    const budget = this.deps.options().budget, facts = this.checkpointFacts(execution), cadence = this.cadenceFor(execution.ref);
     const newCompaction = facts.compactions > checkpoint.lastEvaluatedCompactions;
     checkpoint.lastEvaluatedCompactions = facts.compactions;
     if (checkpoint.due) return { execution, checkpoint };
@@ -289,7 +306,7 @@ export class SolverLifecycle {
     const reason: SolverCheckpointReason | undefined = reached(turnElapsedMs, budget.solverCheckpointAfterTurnMs) ? 'turn_wall_clock'
       : reached(facts.primary.length, budget.solverCheckpointAfterModelCalls) ? 'turn_model_calls'
       : budget.solverCheckpointOnCompactionWithoutWorkbook === true && newCompaction && this.deps.settings().contextSettings().workbook
-        && (!checkpoint.hasWorkbookWrite || checkpoint.experimentsSinceWorkbook >= 1) ? 'post_compaction'
+        && (!(cadence?.hasWorkbookWrite ?? false) || facts.experimentsSinceWorkbook >= 1) ? 'post_compaction'
       : reached(streak, budget.solverCheckpointHeavyReasoningStreak) ? 'heavy_reasoning_streak'
       : reached(facts.heavyReasoningTotalMs, budget.solverCheckpointHeavyReasoningTotalMs) ? 'heavy_reasoning_total_ms' : undefined;
     if (reason) {
@@ -324,16 +341,20 @@ export class SolverLifecycle {
     const closure = this.solverClosure(execution);
     this.evaluateTimedClosure(binding.sessionID, execution, closure, binding.expiresAt, now); // A timed trigger that also holds keeps its own reason.
     this.enterSolverClosure(binding.sessionID, execution, closure, 'checkpoint_grace_exhausted', { trigger: 'checkpoint_grace_exhausted', checkpointReason: reason,
-      primaryCalls: this.checkpointFacts(execution, checkpoint).primary.length, graceCalls }, now);
+      primaryCalls: this.checkpointFacts(execution).primary.length, graceCalls }, now);
   }
-  /** workbook 寫入：檢查點只在它之後的實驗才算「未寫入」。 */
-  noteWorkbookWrite(ref: string): void {
-    const checkpoint = this.checkpointFor(ref);
-    if (checkpoint) { checkpoint.hasWorkbookWrite = true; checkpoint.experimentsSinceWorkbook = 0; }
+  /** 成功的 workbook 寫入：之後的實驗才算「未寫入」。`slot` 必填，漏傳會讓假設節奏悄悄失準；只有 hypotheses 槽位（任何狀態或修訂）重置假設節奏。 */
+  noteWorkbookWrite(ref: string, slot: WorkbookSlot): void {
+    const cadence = this.cadenceFor(ref);
+    if (!cadence) return;
+    cadence.hasWorkbookWrite = true; cadence.experimentsSinceWorkbook = 0;
+    if (slot === 'hypotheses') { cadence.hasHypothesisWrite = true; cadence.experimentsSinceHypothesis = 0; }
   }
-  /** 交還時的宿主事實；讀取前呼叫端須先 drainRecordUpdates。 */
-  handoverFacts(ref: string): { checkpointReason: SolverCheckpointReason | undefined; heavyReasoningSteps: number } {
-    return { checkpointReason: this.solverCheckpoints.get(ref)?.due?.reason, heavyReasoningSteps: this.confirmedHeavySteps(ref).length };
+  /** 交還時的宿主事實；讀取前呼叫端須先 drainRecordUpdates。純讀：不經 cadenceFor，以免查詢本身建立節奏狀態；假設兩欄只給 domain-solver。 */
+  handoverFacts(ref: string): { checkpointReason: SolverCheckpointReason | undefined; heavyReasoningSteps: number; experimentsSinceHypothesis?: number; hypothesisWritten?: boolean } {
+    const cadence = this.solverCadences.get(ref), solver = this.deps.dispatch().executionView.get(ref)?.role === 'domain-solver';
+    return { checkpointReason: this.solverCheckpoints.get(ref)?.due?.reason, heavyReasoningSteps: this.confirmedHeavySteps(ref).length,
+      ...(solver ? { experimentsSinceHypothesis: cadence?.experimentsSinceHypothesis ?? 0, hypothesisWritten: cadence?.hasHypothesisWrite ?? false } : {}) };
   }
   /** V22 §3.2: refreshes the timed closure, then the checkpoint, inside the state queue and returns plain values for one projection. */
   contextSnapshot(binding: Binding): ContextSnapshot {
@@ -343,11 +364,18 @@ export class SolverLifecycle {
       now, localStop: (running ? localStopFor(running)?.reason : undefined) ?? null,
       turn: turn ? { ...(turn.dispatchedAt !== undefined ? { dispatchedAt: turn.dispatchedAt } : {}), modelCalls: turn.modelCalls ?? 0 } : null,
       closure: solver ? { state: solver.state, reason: solver.reason ?? null } : null,
-      ...(evaluated?.checkpoint.due ? { checkpoint: { executionRef: evaluated.execution.ref, view: this.checkpointView(evaluated.execution, evaluated.checkpoint, evaluated.checkpoint.due.reason) } } : {})
+      ...(evaluated?.checkpoint.due ? { checkpoint: { executionRef: evaluated.execution.ref, view: this.checkpointView(evaluated.execution, evaluated.checkpoint, evaluated.checkpoint.due.reason) } } : {}),
+      // V25 §3.1：綁定與 execution 的角色都須相符；沒有唯一 execution 時省略，不猜。
+      ...(turn && binding.role === 'domain-solver' && turn.role === binding.role ? { cadence: this.cadenceView(turn) } : {})
     };
   }
+  private cadenceView(execution: Execution): SolverCadenceView {
+    const facts = this.cadenceFacts(execution), cadence = this.cadenceFor(execution.ref);
+    return { experiments_since_workbook: facts.experimentsSinceWorkbook, compactions: facts.compactions, calls_since_compaction: facts.primaryCallsSinceCompaction,
+      experiments_since_hypothesis: cadence?.experimentsSinceHypothesis ?? 0, hypothesis_written: cadence?.hasHypothesisWrite ?? false };
+  }
   private checkpointView(execution: Execution, checkpoint: SolverCheckpoint, reason: SolverCheckpointReason): SolverCheckpointView {
-    const facts = this.checkpointFacts(execution, checkpoint), graceCalls = this.deps.options().budget.solverCheckpointGraceCalls;
+    const facts = this.checkpointFacts(execution), graceCalls = this.deps.options().budget.solverCheckpointGraceCalls;
     return { due: true, reason, primary_calls: facts.primary.length, calls_since_compaction: facts.primaryCallsSinceCompaction, compactions: facts.compactions,
       experiments_since_workbook: facts.experimentsSinceWorkbook, ...(graceCalls !== undefined ? { grace_calls_remaining: Math.max(0, graceCalls - checkpoint.graceCallsUsed) } : {}),
       heavy_reasoning_steps: facts.heavyReasoningSteps, heavy_reasoning_total_ms: facts.heavyReasoningTotalMs };
@@ -395,8 +423,8 @@ export class SolverLifecycle {
       : resource.tool === 'job.run' ? jobTerminalConfirmed && result !== 'cancelled' && result !== 'failed_to_start' && result !== 'cleanup_unknown' : false;
     if (!experiment) return;
     this.settledExperiments.push({ challengeId: resource.challengeId, seq, outcomeFingerprint });
-    const checkpoint = resource.execution ? this.checkpointFor(resource.execution) : undefined;
-    if (checkpoint) checkpoint.experimentsSinceWorkbook++;
+    const cadence = resource.execution ? this.cadenceFor(resource.execution) : undefined;
+    if (cadence) { cadence.experimentsSinceWorkbook++; cadence.experimentsSinceHypothesis++; }
   }
   experimentsSince(challenge: string, seq: number): number { return this.settledExperiments.filter(e => e.challengeId === challenge && e.seq > seq).length; }
   /** 結算上一回合：有新結算的實驗就把無進展計數歸零，否則加一。每次回合結束只呼叫一次，在判斷是否開新回合之前。 */

@@ -22,10 +22,13 @@ import { auditDetail, HOST_FACTS_MAX_BYTES } from './projections.js';
 import type { ResourceLedger } from './resource-ledger.js';
 import type { SolverLifecycle } from './solver-lifecycle.js';
 import { computeTimeReserve } from './time-reserve.js';
-import type { AuditRecord, Binding, BindingChannelSnapshot, ChallengeChannelSnapshot, ChallengePhase, ChallengeTimeReserve, ControlOptions, Execution, Role, SolverCheckpointReason, StopBlocker, StopReadiness } from './types.js';
+import type { AuditRecord, Binding, BindingChannelSnapshot, ChallengeChannelSnapshot, ChallengeDirectionCounts, ChallengePhase, ChallengeTimeReserve, ControlOptions, Execution, Role, SolverCheckpointReason, StopBlocker, StopReadiness } from './types.js';
 
 /** V12-3: from this many whole minutes before the time reserve, a stop warning states that a Critic re-review still fits. */
 const CRITIC_REREVIEW_MIN_MINUTES = 3;
+/** `host_facts` 區塊；每題的其他欄位依序為 phase、stop_readiness、channels、direction。 */
+type HostFactsBlock = { challenges: Array<Record<string, unknown> & { challenge: string }>; omitted?: Record<string, number> };
+const hostFactsFit = (block: HostFactsBlock) => Buffer.byteLength(JSON.stringify(block), 'utf8') <= HOST_FACTS_MAX_BYTES;
 
 export interface ControlFactsDeps {
   /** 一律當下取值；建構時 facade 的其他成員可能尚未建立。 */
@@ -53,8 +56,9 @@ export class ControlFacts {
 
   /** Display-only numbers at a hand-back boundary, all from existing host records; carries no advice. */
   decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean;
-    childLengthTruncations?: number; emptyChildResult?: boolean; contextPressure?: ContextPressureDecisionFact; checkpointReason?: SolverCheckpointReason; heavyReasoningSteps?: number } {
-    const { checkpointReason, heavyReasoningSteps } = this.deps.solver().handoverFacts(e.ref);
+    childLengthTruncations?: number; emptyChildResult?: boolean; contextPressure?: ContextPressureDecisionFact; checkpointReason?: SolverCheckpointReason; heavyReasoningSteps?: number;
+    experimentsSinceHypothesis?: number; hypothesisWritten?: boolean } {
+    const { checkpointReason, heavyReasoningSteps, experimentsSinceHypothesis, hypothesisWritten } = this.deps.solver().handoverFacts(e.ref);
     const now = Date.now(), dispatches: Record<string, number> = {};
     for (const x of this.deps.dispatch().executionView.values()) if (x.run === e.run && x.challengeId === e.challengeId) dispatches[x.role] = (dispatches[x.role] ?? 0) + 1;
     let closuresSinceReview = 0;
@@ -90,6 +94,8 @@ export class ControlFacts {
       ...childTruncationFacts(e.resultFacts),
       // V22 §3.2: hand-over facts of this execution, omitted unless its checkpoint was due or a heavy step was confirmed while it ran.
       ...(checkpointReason ? { checkpointReason } : {}), ...(heavyReasoningSteps > 0 ? { heavyReasoningSteps } : {}),
+      // V26 §2.3：handoverFacts 依 ref 查角色，這裡再查 e.role；兩者不一致時不得帶出 Solver 專屬欄位。0 與 false 是合法事實，照常輸出。
+      ...(e.role === 'domain-solver' && experimentsSinceHypothesis !== undefined && hypothesisWritten !== undefined ? { experimentsSinceHypothesis, hypothesisWritten } : {}),
       // V19 Batch 4a: pure read of the cached evaluation; omitted unless this execution triggered context pressure.
       ...(() => { const contextPressure = this.deps.solver().contextPressureOf(e.ref); return contextPressure ? { contextPressure } : {}; })() };
   }
@@ -204,6 +210,7 @@ export class ControlFacts {
    * V18 WP-P4/P5b: the `host_facts` block of the Coordinator/Critic context: per challenge (in run order) its phase, stop readiness (status and
    * non-zero blocker counts) and compact channels. Time-invariant between state changes (no remaining time). At most HOST_FACTS_MAX_BYTES:
    * deterministic trimming from the last challenge backwards, first channels, then blocker counts, then whole challenges, each counted in `omitted`.
+   * V26 §2.2: the trimmed block is then final; live direction counts only use the bytes it leaves free.
    */
   hostFacts(ids: readonly string[], now: number): Record<string, unknown> | undefined {
     if (!ids.length) return undefined;
@@ -212,12 +219,12 @@ export class ControlFacts {
       const blockers = Object.fromEntries(STOP_BLOCKERS.filter(code => r.blockers[code] > 0).map(code => [code, r.blockers[code]]));
       return { challenge: id, phase: this.challengePhase(id),
         stop_readiness: { status: r.status, ...(r.exempt ? { exempt: r.exempt } : {}), ...(Object.keys(blockers).length ? { blockers } : {}), ...(r.overflow ? { overflow: true } : {}) } as Record<string, unknown>,
-        ...(channels ? { channels: compactChannels(channels) } : {}) } as Record<string, unknown>;
+        ...(channels ? { channels: compactChannels(channels) } : {}) } as HostFactsBlock['challenges'][number];
     });
     const omitted = { channels: 0, blockers: 0, challenges: 0 };
-    const build = () => ({ challenges: entries, ...(omitted.channels || omitted.blockers || omitted.challenges
+    const build = (): HostFactsBlock => ({ challenges: entries, ...(omitted.channels || omitted.blockers || omitted.challenges
       ? { omitted: Object.fromEntries(Object.entries(omitted).filter(([, n]) => n > 0)) } : {}) });
-    const fits = () => Buffer.byteLength(JSON.stringify(build()), 'utf8') <= HOST_FACTS_MAX_BYTES;
+    const fits = () => hostFactsFit(build());
     for (const level of ['channels', 'blockers', 'challenges'] as const) {
       for (let i = entries.length - 1; i >= 0 && !fits(); i--) {
         const e = entries[i]!;
@@ -227,7 +234,29 @@ export class ControlFacts {
       }
       if (fits()) break;
     }
-    return build();
+    return this.withDirectionCounts(build());
+  }
+  /**
+   * V26 §2.2：在已裁切完的 V18 基準上附加每題 `direction`。放不下時由尾端逐題整塊略去並計入 `omitted.direction`；連計數都放不下就原樣退回基準，
+   * 所以新欄位永遠不會擠掉既有事實。沒有 store 或工作簿關閉時不是略去，而是沒有這項事實，故不計數。
+   */
+  private withDirectionCounts(base: HostFactsBlock): HostFactsBlock {
+    const store = this.options.experienceStore;
+    if (!store || !this.deps.settings().contextSettings().workbook || !base.challenges.length) return base;
+    const directions = base.challenges.map(c => this.directionCounts(store, c.challenge));
+    for (let kept = directions.length; kept >= 0; kept--) {
+      const dropped = directions.length - kept;
+      const block: HostFactsBlock = { challenges: base.challenges.map((c, i) => i < kept ? { ...c, direction: directions[i] } : c),
+        ...(base.omitted || dropped ? { omitted: { ...base.omitted, ...(dropped ? { direction: dropped } : {}) } } : {}) };
+      if (hostFactsFit(block)) return block;
+    }
+    return base;
+  }
+  /** 與 stopReadiness、challengePhase 同一折疊口徑；只看欄位有無，不讀內容。`prediction` 已由折疊濾掉空白，`test` 只濾掉非字串。 */
+  private directionCounts(store: ExperienceStore, challengeId: string): ChallengeDirectionCounts {
+    const active = activeEntries(store.workbookRecords(this.options.runId ?? 'run', challengeId)), hypotheses = active.filter(isOpenHypothesis);
+    return { open_hypotheses: hypotheses.length, open_questions: active.filter(isOpenQuestion).length,
+      open_hypotheses_missing_test_or_prediction: hypotheses.filter(e => !e.test?.trim() || e.prediction === undefined).length };
   }
   /** V21 (設計 §3 第二張表): why a challenge is closed, from host facts only; `null` while it is open. First match wins, in table order. */
   challengeClosure(challenge: string): ChallengeClosure | null {

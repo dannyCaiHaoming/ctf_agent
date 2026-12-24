@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { completionText, syncText } from '../../apps/opencode-plugin/src/display.js';
 import { hardeningBudgetError } from '../../apps/cli/src/composition/releaseProfile.js';
 import { classifyChildResult, type ChildMessage, type ChildSource } from '../../apps/launcher/src/child-result.js';
 import { normalizeV2Messages } from '../../packages/opencode-bridge/src/v2-client.js';
@@ -1111,5 +1112,57 @@ describe('V19 Batch 4a ControlService context pressure end-to-end', () => {
     expect(f.audit('context.pressure')).toHaveLength(1);
     expect(f.audit('context.pressure')[0]!.detail).toMatchObject({ execution: ref1 });
     expect(internalsOf(f.service).executionContextPressure.get(ref2)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------- V26 hypothesis cadence at the hand-back
+
+describe('V26 §2.3: the hand-back keeps the hypothesis cadence it was first given', () => {
+  const ordinary = '<task id="solver" state="completed">\n<task_result>report</task_result>\n</task>';
+  async function handBackFixture(background: boolean) {
+    const h = createControlHarness(temp, { runId: 'v26', budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4 }, challenges: [{ id: 'X' }] });
+    const ref = await h.dispatch('solver', { challenge: 'X', background, callID: 'dispatch', messageID: 'u1' });
+    const inner = internalsOf(h.service);
+    let seq = 0;
+    const settleOne = () => inner.noteSettledExperiment({ tool: 'http.request', execution: ref, challengeId: 'X' }, 'completed', false, ++seq, 'fp');
+    const after = (metadata: Record<string, unknown> = {}, output = ordinary) => h.service.handle('root', 'tool.after',
+      { tool: 'task', callID: 'dispatch', metadata: { parentSessionId: 'root', sessionId: 'solver', ...metadata }, output }) as Promise<any>;
+    const notice = () => h.service.handle('root', 'chat.message', { agent: 'coordinator', messageID: 'n1', parts: [{ type: 'text', synthetic: true,
+      text: `<task id="solver" state="completed">\n<summary>Background task completed: [ctf:${ref}]</summary>\n<task_result>report</task_result>\n</task>` }] }) as Promise<any>;
+    return { ref, settleOne, wrote: () => inner.noteWorkbookWrite(ref, 'hypotheses'), after, notice, live: () => inner.decisionFacts(h.execution('solver')) };
+  }
+
+  it('background: a replayed notice returns the first snapshot even though the live facts moved on', async () => {
+    const f = await handBackFixture(true);
+    f.settleOne(); f.settleOne();
+    const first = await f.notice();
+    expect(first.completionDisplays[0].decisionFacts).toMatchObject({ experimentsSinceHypothesis: 2, hypothesisWritten: false });
+    expect(completionText(first.completionDisplays[0])).toContain(', experiments_since_hypothesis=2, hypothesis_written=false');
+    f.wrote();
+    expect(f.live()).toMatchObject({ experimentsSinceHypothesis: 0, hypothesisWritten: true });
+    expect(await f.notice()).toEqual(first);
+  });
+
+  it('sync: the final value is shown once', async () => {
+    const f = await handBackFixture(false);
+    f.settleOne(); f.wrote(); f.settleOne();
+    const { syncDisplay } = await f.after();
+    expect(syncDisplay.decisionFacts).toMatchObject({ experimentsSinceHypothesis: 1, hypothesisWritten: true });
+    expect(syncText(syncDisplay)).toContain(', experiments_since_hypothesis=1, hypothesis_written=true');
+    expect(await f.after()).toEqual({ ok: true });
+  });
+
+  it('sync promoted to background: the running snapshot is shown once and never refreshed by a repeated reply', async () => {
+    const f = await handBackFixture(false);
+    f.settleOne();
+    const { syncDisplay } = await f.after({ background: true }, 'running');
+    expect(syncDisplay.decisionFacts).toMatchObject({ experimentsSinceHypothesis: 1, hypothesisWritten: false });
+    f.wrote(); f.settleOne(); f.settleOne();
+    expect(await f.after({ background: true }, 'running')).toEqual({ ok: true });
+    expect(await f.after()).toEqual({ ok: true });
+    expect(syncDisplay.decisionFacts).toMatchObject({ experimentsSinceHypothesis: 1, hypothesisWritten: false });
+    expect(f.live()).toMatchObject({ experimentsSinceHypothesis: 2, hypothesisWritten: true });
+    // A promoted execution has no accepted background notice today, so no second display can carry newer values.
+    await expect(f.notice()).rejects.toThrow('duplicate completion');
   });
 });

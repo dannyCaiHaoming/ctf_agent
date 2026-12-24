@@ -58,6 +58,8 @@ export interface ControlServiceInternals {
   latestPackages: EvidenceFacts['latestPackages'];
   latestRedirectSeq: AuditView['latestRedirectSeq'];
   modelContextLimits: SolverLifecycle['modelContextLimits'];
+  noteSettledExperiment: SolverLifecycle['noteSettledExperiment'];
+  noteWorkbookWrite: SolverLifecycle['noteWorkbookWrite'];
   options: ControlService['options'];
   outputSources: ResourceLedger['outputSources'];
   packages: Collaborators['packages'];
@@ -81,6 +83,7 @@ export interface ControlServiceInternals {
   settledExperiments: SolverLifecycle['settledExperiments'];
   skillRefsHintState: EvidenceFacts['skillRefsHintState'];
   skills: Collaborators['skills'];
+  solverCadences: SolverLifecycle['solverCadences'];
   solverCheckpoints: SolverLifecycle['solverCheckpoints'];
   solverClosures: SolverLifecycle['solverClosures'];
   source: SessionRoots['source'];
@@ -132,6 +135,8 @@ const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; typ
   latestPackages: { field: 'evidenceFacts', type: EvidenceFacts },
   latestRedirectSeq: { field: 'collaborators.auditView', type: AuditView },
   modelContextLimits: { field: 'solver', type: SolverLifecycle },
+  noteSettledExperiment: { field: 'solver', type: SolverLifecycle },
+  noteWorkbookWrite: { field: 'solver', type: SolverLifecycle },
   outputSources: { field: 'ledger', type: ResourceLedger },
   packages: { field: 'collaborators' },
   pending: { field: 'dispatch', type: DispatchState },
@@ -152,6 +157,7 @@ const OWNERS: Partial<Record<keyof ControlServiceInternals, { field: string; typ
   settleResource: { field: 'ledger', type: ResourceLedger },
   skillRefsHintState: { field: 'evidenceFacts', type: EvidenceFacts },
   skills: { field: 'collaborators' },
+  solverCadences: { field: 'solver', type: SolverLifecycle },
   solverCheckpoints: { field: 'solver', type: SolverLifecycle },
   solverClosures: { field: 'solver', type: SolverLifecycle },
   source: { field: 'sessionRoots', type: SessionRoots },

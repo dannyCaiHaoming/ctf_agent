@@ -207,7 +207,7 @@ export class ProcessRecorder {
       ...(evidence_kinds?{evidence_kinds}:{}),...(has_test?{has_test}:{}),...(has_prediction?{has_prediction}:{}),...(has_filter?{has_filter}:{}),text,execution,
       scope_present:typeof a.scope==='string'&&a.scope.trim()!=='',evidence_ref_count:rawRefs.length,...(provenance_tier?{provenance_tier}:{})});
     if(execution)this.deps.ledger().telemetry(execution).workbookEntries++;
-    if(execution)this.deps.solver().noteWorkbookWrite(execution);
+    if(execution)this.deps.solver().noteWorkbookWrite(execution,entry.slot);
     this.deps.solver().resetSolverStreak(sessionID);
     // Role-compression design §3.4: non-blocking; artifact.publish stays the only content-evidence contract.
     const refutation=entry.slot==='refuted'||(entry.slot==='hypotheses'&&entry.status==='refuted'),warnings:string[]=[];

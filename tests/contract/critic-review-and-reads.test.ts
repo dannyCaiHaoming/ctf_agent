@@ -472,6 +472,19 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
     expect(solver).not.toHaveProperty('criticNotesWritten');
     const unstarted = { ...f.execution('solver-X'), role: 'recovery-critic', childID: undefined, challengeId: undefined };
     expect(internalsOf(f.service).decisionFacts(unstarted)).toMatchObject({ criticNotesWritten: 0, closuresSinceReview: 1 });
+    // V26：ref 仍指向 Solver，但角色是 Critic，不得帶出 Solver 專屬的假設節奏。
+    expect(solver).toMatchObject({ experimentsSinceHypothesis: 0, hypothesisWritten: false });
+    for (const key of ['experimentsSinceHypothesis', 'hypothesisWritten']) expect(internalsOf(f.service).decisionFacts(unstarted)).not.toHaveProperty(key);
+  });
+
+  it('V26: a domain-solver execution whose ref belongs to another role, or to no execution, carries no hypothesis cadence', async () => {
+    const f = criticFixture();
+    await f.critic();
+    for (const ref of [f.execution('critic').ref, 'unknown-ref']) {
+      const facts = internalsOf(f.service).decisionFacts({ ...f.execution('solver-X'), ref });
+      for (const key of ['experimentsSinceHypothesis', 'hypothesisWritten']) expect(facts, ref).not.toHaveProperty(key);
+    }
+    expect(internalsOf(f.service).solverCadences.size).toBe(0);
   });
 
   it.each([false, true])('a reliability isolation hands the facts back to the Coordinator (background=%s), and a fresh Critic can be dispatched', async background => {

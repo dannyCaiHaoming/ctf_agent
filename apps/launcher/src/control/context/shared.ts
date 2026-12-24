@@ -47,8 +47,10 @@ export function contextState(control:InvestigationStateHost,binding:Binding,view
     ...(binding.role==='domain-solver'&&control.options.budget.allowAsyncJobs===true?{async_jobs:{enabled:true,max_wait_ms:MAX_WAIT_MS}}:{}),
     // V18 WP-P2: host phase of the bound challenge (Domain Solver only); a closed enum, sent again only when it changes.
     ...(binding.role==='domain-solver'?{phase:control.challengePhase(challenge)}:{}),
-    // V22 §3.2: present only while a checkpoint is due and the execution is not in closure, so every other state keeps its shape and version.
+    // V22 §3.2: present only while a checkpoint is due and the execution is not in closure, so it adds nothing to any other state.
     ...(snapshot.checkpoint?{checkpoint:snapshot.checkpoint.view}:{}),
+    // V25 §3.1：節奏事實與檢查點設定無關，running domain-solver 一律帶出；其他角色的形狀不變。
+    ...(snapshot.cadence?{cadence:snapshot.cadence}:{}),
   };
 }
 /** Delta state: only changed fields; publications as upserted items (by ref) plus removed refs, so merging rebuilds the full list. */

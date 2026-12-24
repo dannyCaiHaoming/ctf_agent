@@ -119,14 +119,26 @@ describe('ProcessRecorder：工作簿與學習輸入', () => {
     const f = setup();
     const { execution } = f.child();
     const order: string[] = [];
-    vi.spyOn(f.solver, 'noteWorkbookWrite').mockImplementation(ref => { order.push(`write:${ref}:${f.ledger.telemetry(ref).workbookEntries}:${f.ops('workbook.entry').length}`); });
+    vi.spyOn(f.solver, 'noteWorkbookWrite').mockImplementation((ref, slot) => { order.push(`write:${ref}:${slot}:${f.ledger.telemetry(ref).workbookEntries}:${f.ops('workbook.entry').length}`); });
     vi.spyOn(f.solver, 'resetSolverStreak').mockImplementation(session => { order.push(`reset:${session}`); });
     const written = f.recorder.recordWorkbookEntry('s1', f.store, 'X', { slot: 'hypotheses', text: 'synthetic', status: 'supported' }, { id: 7, sequence: 2 });
-    expect(order).toEqual([`write:${execution.ref}:1:1`, 'reset:s1']);
+    expect(order).toEqual([`write:${execution.ref}:hypotheses:1:1`, 'reset:s1']);
     expect(written!.warnings).toHaveLength(1);
     expect(f.ops('workbook.entry')[0]!.detail).toMatchObject({ challenge: 'X', slot: 'hypotheses', id: 7, sequence: 2, status: 'supported', text: 'synthetic',
       execution: execution.ref, scope_present: false, evidence_ref_count: 0 });
     expect(f.recorder.recordWorkbookEntry('s1', f.store, 'X', { text: 'no slot' }, { id: 8, sequence: 3 })).toBeUndefined();
+  });
+
+  it('每種槽位都原樣傳給 noteWorkbookWrite；沒有 execution 的寫入不傳', () => {
+    const f = setup();
+    const { execution } = f.child();
+    const writes = vi.spyOn(f.solver, 'noteWorkbookWrite');
+    const premises = [{ statement: 'synthetic premise', status: 'assumed', refs: [] }];
+    const entries = [{ slot: 'facts' }, { slot: 'questions' }, { slot: 'candidate' }, { slot: 'refuted', scope: 'synthetic scope', premises }, { slot: 'hypotheses', status: 'open' }];
+    entries.forEach((entry, i) => f.recorder.recordWorkbookEntry('s1', f.store, 'X', { text: 'synthetic', ...entry }, { id: i + 1, sequence: i + 1 }));
+    expect(writes.mock.calls).toEqual(entries.map(entry => [execution.ref, entry.slot]));
+    f.recorder.coordinatorNote(f.root, { callID: 'k1', args: { challenge: 'X', slot: 'questions', text: 'synthetic question' } });
+    expect(writes).toHaveBeenCalledTimes(entries.length);
   });
 
   it('Coordinator 重播直接返回，不重複寫 audit', () => {

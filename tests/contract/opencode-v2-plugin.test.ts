@@ -3,6 +3,7 @@ import { Schema } from 'effect';
 import defaultPluginModule, {
   pluginId, pluginModule, strictStruct, type CompactionEvent, type ContextEvent
 } from '../../apps/opencode-plugin/src/index.js';
+import { completionText, syncText, type DecisionFacts } from '../../apps/opencode-plugin/src/display.js';
 import {
   acceptsArgs, backgroundResult, contentText, createPluginHarness, decodeArgs, denied, mockControl, nestedShape, settle,
   type PluginHarness
@@ -1174,5 +1175,62 @@ describe('V19 Batch 4a plugin decisionLine context pressure token', () => {
     expect(illegal.after.endsWith('\n' + expectedIllegal)).toBe(true);
     expect(illegal.text).not.toContain(SECRET);
     expect(illegal.after).not.toContain(SECRET);
+  });
+});
+
+// -----------------------------------------------------------------------------------------------------------------
+// V26 §2.3: the hypothesis cadence token of the decision line, on the prompt, synthetic and synchronous paths.
+
+describe('V26 plugin decisionLine hypothesis cadence token', () => {
+  const fact = { role: 'domain-solver', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 4, source: 'associated' };
+  const base = { remainingMs: 760_000, turnMs: 785_000, dispatches: { 'domain-solver': 1 }, packaged: false };
+  const line = 'decision facts: remaining=12m40s, turn=13m05s, dispatches=domain-solver×1, packaged=no';
+  /** The fact block of every display path, for one set of facts. */
+  async function render(decisionFacts: unknown) {
+    const control = mockControl(call => call.operation === 'chat.message' ? { completionDisplays: [{ ref: 'ref', ...fact, decisionFacts }] }
+      : call.operation === 'tool.after' ? { syncDisplay: { callID: 'call', ...fact, decisionFacts } } : call.operation === 'model.call' ? ADMIT : {});
+    const h = createPluginHarness();
+    try {
+      const prompt = (await h.prompt({ sessionID: 'root', messageID: 'notice', text: '', record: false })).split('\n\n').at(-1)!;
+      const sync = (await h.toolAfter({ tool: 'task', sessionID: 'root', callID: 'call', output: 'native', metadata: {} })).output;
+      const event = await h.synthetic({ sessionID: 'root', messageID: 'syn', text: backgroundResult({ sessionID: 'child', state: 'completed', description: '[ctf:ref-1]' }), model: MODEL });
+      const synthetic = contentText(event.messages.at(-1)!.content);
+      return { prompt, sync, synthetic };
+    } finally { control.restore(); h.dispose(); }
+  }
+
+  it.each([
+    [0, false], [3, false], [0, true], [Number.MAX_SAFE_INTEGER, true]
+  ])('renders %i/%s identically on all three paths, between the checkpoint and the context pressure, outside the JSON', async (experimentsSinceHypothesis, hypothesisWritten) => {
+    const token = `, experiments_since_hypothesis=${experimentsSinceHypothesis}, hypothesis_written=${hypothesisWritten}`;
+    for (const [path, text] of Object.entries(await render({ ...base, experimentsSinceHypothesis, hypothesisWritten }))) {
+      expect(text.endsWith(`\n${line}${token}`), path).toBe(true);
+      expect(text, path).toContain(JSON.stringify(path === 'sync' ? { callID: 'call', ...fact } : { ref: 'ref', ...fact }));
+      expect(text, path).not.toMatch(/experimentsSinceHypothesis|hypothesisWritten/);
+    }
+    const full = await render({ ...base, experimentsSinceHypothesis, hypothesisWritten, checkpointReason: 'turn_model_calls', heavyReasoningSteps: 2,
+      contextPressure: { promptTokens: null, contextLimit: null, ratio: null, effectiveMaxTokens: 1024, recommendFreshSession: true } });
+    for (const [path, text] of Object.entries(full))
+      expect(text.endsWith(`\n${line}, checkpoint=turn_model_calls, heavy_reasoning_steps=2${token}, context_pressure=true(max_tokens=1024,recommend_fresh_session=true)`), path).toBe(true);
+  });
+
+  it('a missing or illegal half drops the whole pair and leaves the line character for character unchanged', async () => {
+    const MARKER = 'fictional-cadence-marker-0123456789';
+    // NaN and Infinity do not survive the JSON transport, so the formatter itself is checked for every value.
+    const numbers: unknown[] = [undefined, null, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, '2', MARKER, true];
+    const flags: unknown[] = [undefined, null, 0, 1, 'true', MARKER];
+    const pairs = [...numbers.map(n => ({ experimentsSinceHypothesis: n, hypothesisWritten: true })), ...flags.map(w => ({ experimentsSinceHypothesis: 2, hypothesisWritten: w }))];
+    const plain = syncText({ decisionFacts: base });
+    expect(plain.endsWith(`\n${line}`)).toBe(true);
+    for (const pair of pairs) {
+      const decisionFacts = { ...base, ...pair } as DecisionFacts;
+      expect(syncText({ decisionFacts }), String(Object.values(pair))).toBe(plain);
+      expect(completionText({ ref: 'ref', ...fact, decisionFacts }).endsWith(`\n${line}`), String(Object.values(pair))).toBe(true);
+    }
+    for (const pair of [{ experimentsSinceHypothesis: 2 }, { hypothesisWritten: true }, { experimentsSinceHypothesis: MARKER, hypothesisWritten: MARKER }])
+      for (const [path, text] of Object.entries(await render({ ...base, ...pair }))) {
+        expect(text.endsWith(`\n${line}`), path).toBe(true);
+        expect(text, path).not.toContain(MARKER);
+      }
   });
 });

@@ -83,9 +83,9 @@ export async function prepareContext(control:InvestigationContextHost,projection
   if(placement!=='compacting'&&visible===version&&!skillRefs)return {version,unchanged:true};
   // Append-only: a visible base yields only what changed since it; otherwise (first, compaction, restart) the full projection.
   const visibleBase=placement==='compacting'||!visible?undefined:projection.contextBases.get(binding.sessionID)?.get(visible);
-  // A Web block, dispatch_references block or checkpoint that disappeared against a base that had one cannot be expressed as a delta: full projection.
+  // A Web block, dispatch_references block, checkpoint or cadence that disappeared against a base that had one cannot be expressed as a delta: full projection.
   const base=visibleBase&&!(visibleBase.webHash!==webHash&&!webBlock)&&!(visibleBase.dispatchRefsHash!==undefined&&!dispatchRefs)
-    &&!(visibleBase.state.checkpoint!==undefined&&!snapshot.checkpoint)?visibleBase:undefined;
+    &&!(visibleBase.state.checkpoint!==undefined&&!snapshot.checkpoint)&&!(visibleBase.state.cadence!==undefined&&!snapshot.cadence)?visibleBase:undefined;
   const webDelta=!!base&&base.webHash!==webHash&&!!webBlock;
   const dispatchRefsDelta=!!base&&base.dispatchRefsHash!==dispatchRefsHash&&!!dispatchRefs;
   const isInitialFull=!base&&!visible&&placement!=='compacting'&&!projection.presentedSessions.has(binding.sessionID);

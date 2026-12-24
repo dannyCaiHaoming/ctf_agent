@@ -12,7 +12,9 @@ import { ControlSettings } from '../../apps/launcher/src/control/control-setting
 import { EvidenceFacts } from '../../apps/launcher/src/control/evidence-facts.js';
 import { ResourceLedger } from '../../apps/launcher/src/control/resource-ledger.js';
 import type { ControlOptions, Role } from '../../apps/launcher/src/control/types.js';
+import { HOST_FACTS_MAX_BYTES } from '../../apps/launcher/src/control/projections.js';
 import { addRootSession, createDispatch, createIdleSolver, createQuietLedger, openChildSession } from './helpers/state-machine-fixture.js';
+import { rawEntry } from './helpers/workbook-fixtures.js';
 
 // V23：兩個唯讀判斷類別只搭真的狀態機、AuditLog 與 ExperienceStore，不建 ControlService。
 const T0 = 1_000_000;
@@ -165,5 +167,99 @@ describe('ControlFacts', () => {
     f.world.completions = [{ run: 'A', challenge: 'X', solved: true } as never];
     expect(f.facts.roundDecision({ noProgressRounds: 0, closingRoundUsed: false }, T0).decision.action).toBe('end');
     expect(f.log.entries).toHaveLength(before);
+  });
+});
+
+describe('ControlFacts：host_facts 的 live 方向計數（V26 §2.2）', () => {
+  type Block = { challenges: Array<Record<string, unknown>>; omitted?: Record<string, number> };
+  const hostFacts = (f: ReturnType<typeof setup>, ids: readonly string[]) => f.facts.hostFacts(ids, T0) as Block;
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+  const direction = (open_hypotheses: number, open_questions: number, open_hypotheses_missing_test_or_prediction: number) =>
+    ({ open_hypotheses, open_questions, open_hypotheses_missing_test_or_prediction });
+  const hypothesis = (over: Record<string, unknown> = {}) => ({ slot: 'hypotheses', status: 'open', text: 'synthetic hypothesis', ...over });
+
+  it('只計 live 的 open 條目；test 或 prediction 任一缺漏、空白或非字串，每列只計一次', () => {
+    const f = setup();
+    const add = (args: Record<string, unknown>) => f.write('s1', 'domain-solver', args);
+    const both = { test: 'synthetic test', prediction: 'synthetic prediction' };
+    add(question);
+    const old = add(hypothesis());
+    add(hypothesis({ ...both, supersedes: old }));
+    expect(hostFacts(f, ['X']).challenges[0]!.direction).toEqual(direction(1, 1, 0));
+    add(hypothesis()); add(hypothesis({ test: both.test })); add(hypothesis({ prediction: both.prediction }));
+    expect(hostFacts(f, ['X']).challenges[0]!.direction).toEqual(direction(4, 1, 3));
+    // 規則訂立前的歷史列：缺省 status 視為 open；空白與非字串視為缺漏。
+    rawEntry(f.store, 'X', { slot: 'hypotheses', text: 'raw', ...both });
+    for (const bad of [{ test: '  ' }, { test: 7 }, { prediction: ' \n' }, { prediction: ['x'] }]) rawEntry(f.store, 'X', { slot: 'hypotheses', text: 'raw', ...both, ...bad });
+    rawEntry(f.store, 'X', { slot: 'questions', text: 'raw' });
+    expect(hostFacts(f, ['X']).challenges[0]!.direction).toEqual(direction(9, 2, 7));
+    // 已有結論、已結案或被取代的條目，以及其他槽位都不計。
+    add(hypothesis({ status: 'supported' })); add(hypothesis({ status: 'refuted', scope: refuted.scope, premises: refuted.premises })); add(refuted);
+    add({ slot: 'facts', text: 'synthetic fact' });
+    for (const status of ['answered', 'dropped']) add({ ...question, status });
+    add({ ...question, supersedes: add(question) });
+    const [x, y] = hostFacts(f, ['X', 'Y']).challenges;
+    expect(x!.direction).toEqual(direction(9, 3, 7));
+    expect(x!.stop_readiness).toMatchObject({ blockers: { open_hypotheses: 9, open_questions: 3 } });
+    expect(f.facts.stopReadiness('X', T0).blockers).toMatchObject({ open_hypotheses: 9, open_questions: 3 });
+    expect(y!.direction).toEqual(direction(0, 0, 0));
+  });
+
+  it('沒有 store 或工作簿關閉時省略，而且不算被略去', () => {
+    const ids = Array.from({ length: 6 }, (_, i) => `c${i}-${'x'.repeat(40)}`);
+    const off = setup({}, ids);
+    off.write('s1', 'domain-solver', hypothesis(), undefined, ids[0]!);
+    (off.options as { context?: unknown }).context = { workbook: false };
+    const none = setup({}, ids);
+    (none.options as { experienceStore?: unknown }).experienceStore = undefined;
+    for (const f of [off, none]) {
+      const block = hostFacts(f, ids);
+      expect(block.challenges.every(c => !('direction' in c))).toBe(true);
+      expect(block.omitted!.channels).toBeGreaterThan(0);
+      expect(block.omitted).not.toHaveProperty('direction');
+    }
+    expect(off.facts.hostFacts([], T0)).toBeUndefined();
+  });
+
+  // V18 基準在這裡逐字寫死，不由受測程式產生：A 題有一條 open hypothesis 與一條 open question，三題都還沒有 Critic 覆核。
+  const CHANNELS = { http: 'not_applicable', jobs: 'unavailable', callback: 'unconfigured', any_active: true };
+  const baseline = (ids: readonly string[], withChannels: number): Block => ({
+    challenges: ids.map((challenge, i) => ({ challenge, phase: 'explore',
+      stop_readiness: { status: 'blocked', blockers: { no_critic_review: 1, ...(i === 0 ? { open_hypotheses: 1, open_questions: 1 } : {}) } },
+      ...(i < withChannels ? { channels: CHANNELS } : {}) })),
+    ...(withChannels < ids.length ? { omitted: { channels: ids.length - withChannels } } : {})
+  });
+  /** 只加長最後一題的 id，讓基準剛好是指定的位元組數。 */
+  const idsFor = (target: number, withChannels: number) => {
+    const ids = ['A', 'B', 'C'], pad = target - bytes(baseline(ids, withChannels));
+    expect(pad).toBeGreaterThanOrEqual(0);
+    return ['A', 'B', `C${'x'.repeat(pad)}`];
+  };
+  const COUNTS = [direction(1, 1, 1), direction(0, 0, 0), direction(0, 0, 0)];
+  const ONE = bytes({ a: 0, direction: COUNTS[0] }) - bytes({ a: 0 }), NEW_OMITTED = Buffer.byteLength(',"omitted":{"direction":3}'), OLD_OMITTED = Buffer.byteLength(',"direction":3');
+  const MAX = HOST_FACTS_MAX_BYTES;
+  it.each([
+    ['三題都剛好放得下', MAX - 3 * ONE, 3, 3, 0],
+    ['差 1 位元組：只略去尾端一題', MAX - 3 * ONE + 1, 3, 2, 1],
+    ['略去兩題', MAX - 2 * ONE - NEW_OMITTED + 1, 3, 1, 2],
+    ['只剩計數剛好放得下', MAX - NEW_OMITTED, 3, 0, 3],
+    ['計數差 1 位元組：退回基準', MAX - NEW_OMITTED + 1, 3, 0, 0],
+    ['基準恰好 1024：退回基準', MAX, 3, 0, 0],
+    ['已有 omitted.channels：計數剛好放得下', MAX - OLD_OMITTED, 2, 0, 3],
+    ['已有 omitted.channels：計數差 1 位元組，退回基準', MAX - OLD_OMITTED + 1, 2, 0, 0],
+    ['已有 omitted.channels 且基準恰好 1024', MAX, 2, 0, 0]
+  ] as const)('1,024 B 壓力：%s', (_, target, withChannels, kept, dropped) => {
+    const ids = idsFor(target, withChannels), base = baseline(ids, withChannels);
+    expect(bytes(base)).toBe(target);
+    const f = setup({}, ids);
+    f.write('s1', 'domain-solver', hypothesis(), undefined, 'A'); f.write('s1', 'domain-solver', question, undefined, 'A');
+    const block = hostFacts(f, ids);
+    const omitted = { ...base.omitted, ...(dropped ? { direction: dropped } : {}) };
+    // V27 §3.4：比結構，不比鍵順序；陣列順序、鍵集與每個值仍須與獨立基準一致。
+    expect(block).toEqual({ challenges: base.challenges.map((c, i) => i < kept ? { ...c, direction: COUNTS[i] } : c), ...(Object.keys(omitted).length ? { omitted } : {}) });
+    expect(bytes(block)).toBeLessThanOrEqual(MAX);
+    const stripped = Object.fromEntries(Object.entries(block.omitted ?? {}).filter(([key]) => key !== 'direction'));
+    expect({ challenges: block.challenges.map(({ direction: _direction, ...c }) => c), ...(Object.keys(stripped).length ? { omitted: stripped } : {}) }).toEqual(base);
+    expect(hostFacts(f, ids)).toEqual(block);
   });
 });

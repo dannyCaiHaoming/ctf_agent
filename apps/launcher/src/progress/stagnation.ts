@@ -27,13 +27,22 @@ export function repeated(events: readonly ProgressEvent[]): Array<{ tool: string
  */
 const STAGNATION_TOOLS = new Set(['http.request', 'job.run']);
 const STAGNATION_REPEATED_MAX = 5;
-interface StagnationSignal {
+/** V25 §3.3：直接比對 `facts.result`；事件 status 把多種失敗都映射成 `failed`，分不出逾時與連線失敗。 */
+const HTTP_CALL_TOOLS = new Set(['http.request', 'http.batch']);
+const HTTP_CALL_RESULTS = new Set(['completed', 'timeout']);
+const JOB_ENDED_RESULTS = new Set(['exited', 'timed_out']);
+export interface StagnationSignal {
   challenge: string;
   consecutiveSameOutcome: number;
   lastRepeatedTool: string | null;
   toolsSinceWorkbookChange: number;
   closuresSinceReview: number;
   repeatedOutcomes: Array<{ tool: string; outcomeFingerprint: string; count: number }>;
+  /**
+   * V25 §3.3：距上次 HTTP 呼叫完成或逾時以來，結束或逾時的 job.run 數；尚無這種 HTTP 呼叫時省略。只是呼叫層級統計，不代表有效實驗：
+   * 事件不含 http.batch 子項狀態，子項全部失敗的批次仍會歸零。
+   */
+  jobsSinceLastHttpCall?: number;
 }
 export function stagnationEntries(events: readonly ProgressEvent[]): Array<{ signal: StagnationSignal; hasOutcomes: boolean }> {
   const byChallenge = new Map<string, { consecutive: number; lastKey?: string; lastTool?: string; since: number; closures: number; counts: Map<string, { tool: string; outcomeFingerprint: string; count: number }>; seen: Set<string> }>();
@@ -42,6 +51,8 @@ export function stagnationEntries(events: readonly ProgressEvent[]): Array<{ sig
     if (!found) { found = { consecutive: 0, since: 0, closures: 0, counts: new Map(), seen: new Set() }; byChallenge.set(challenge, found); }
     return found;
   };
+  // 獨立於 byChallenge：在這裡登記題目不得改變既有列的順序或出現條件。有鍵即代表已有合格 HTTP 呼叫。
+  const jobsSinceHttp = new Map<string, number>();
   for (const event of events) {
     if (event.status === 'denied' || event.status === 'unknown') continue;
     const facts = object(event.facts);
@@ -63,6 +74,9 @@ export function stagnationEntries(events: readonly ProgressEvent[]): Array<{ sig
     if (!event.challenge) continue;
     if (event.op === 'tool.settled') {
       const tool = typeof facts.tool === 'string' ? facts.tool : '', outcomeFingerprint = typeof facts.outcomeFingerprint === 'string' ? facts.outcomeFingerprint : '';
+      const result = typeof facts.result === 'string' ? facts.result : '', jobs = jobsSinceHttp.get(event.challenge);
+      if (HTTP_CALL_TOOLS.has(tool) && HTTP_CALL_RESULTS.has(result)) jobsSinceHttp.set(event.challenge, 0);
+      else if (tool === 'job.run' && JOB_ENDED_RESULTS.has(result) && jobs !== undefined) jobsSinceHttp.set(event.challenge, jobs + 1);
       if (!STAGNATION_TOOLS.has(tool) || !outcomeFingerprint) continue;
       const s = state(event.challenge), key = `${tool}/${outcomeFingerprint}`;
       s.consecutive = s.lastKey === key ? s.consecutive + 1 : 1;
@@ -84,7 +98,8 @@ export function stagnationEntries(events: readonly ProgressEvent[]): Array<{ sig
       challenge, consecutiveSameOutcome: s.consecutive, lastRepeatedTool: s.consecutive >= 2 ? s.lastTool ?? null : null, toolsSinceWorkbookChange: s.since,
       closuresSinceReview: s.closures,
       repeatedOutcomes: [...s.counts.values()].filter(g => g.count >= 2).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool) || a.outcomeFingerprint.localeCompare(b.outcomeFingerprint))
-        .slice(0, STAGNATION_REPEATED_MAX).map(g => ({ ...g }))
+        .slice(0, STAGNATION_REPEATED_MAX).map(g => ({ ...g })),
+      ...(jobsSinceHttp.has(challenge) ? { jobsSinceLastHttpCall: jobsSinceHttp.get(challenge) } : {})
     }
   }));
 }
