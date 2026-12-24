@@ -185,6 +185,8 @@ export interface SolverCadenceView {
   experiments_since_workbook: number; compactions: number; calls_since_compaction: number;
   /** 首次寫入 hypothesis 前也累加，由 `hypothesis_written` 區分「沒寫過」與「剛寫過」。 */
   experiments_since_hypothesis: number; hypothesis_written: boolean;
+  /** V26.2：讀取當下為本題首次 Solver 派發、剩餘牆鐘已過半，且可確認沒有候選或 package；其餘情形（含無法確認）一律省略。 */
+  first_turn_half_elapsed_no_candidate?: true;
 }
 /** V26 §2.2：`host_facts` 每題的 live 方向計數，一律在任何裁切前計算。 */
 export interface ChallengeDirectionCounts { open_hypotheses: number; open_questions: number; open_hypotheses_missing_test_or_prediction: number }

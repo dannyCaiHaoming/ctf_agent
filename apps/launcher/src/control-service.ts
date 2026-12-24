@@ -76,7 +76,8 @@ export class ControlService {
     models: () => this.modelReliability,
     stopped: () => Boolean(this.stopReason),
     rootSessionId: () => this.rootId,
-    timeReserve: (challenge, now, expiresAt, run) => this.controlFacts.challengeTimeReserve(challenge, now, expiresAt, run)
+    timeReserve: (challenge, now, expiresAt, run) => this.controlFacts.challengeTimeReserve(challenge, now, expiresAt, run),
+    firstTurnHalfElapsedNoCandidate: (execution, now, expiresAt) => this.controlFacts.firstTurnHalfElapsedNoCandidate(execution, now, expiresAt)
   });
   /** 證據出處與可見性的唯讀判斷（V23 §2）；依賴一律延後取值。 */
   private readonly evidenceFacts: EvidenceFacts = new EvidenceFacts({

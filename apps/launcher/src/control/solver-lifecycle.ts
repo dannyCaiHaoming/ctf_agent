@@ -37,6 +37,8 @@ export interface SolverLifecycleDeps {
   rootSessionId(): string | undefined;
   /** 題目當下的時間保留事實；每次在原本的時機求值，不快取。 */
   timeReserve(challenge: string | undefined, now: number, expiresAt: number, run: string): ChallengeTimeReserve | undefined;
+  /** V26.2 §2.3：首輪過半且無候選的唯讀判斷；未注入視為無法確認，投影省略該鍵。 */
+  firstTurnHalfElapsedNoCandidate?(execution: Execution, now: number, expiresAt: number): boolean;
 }
 
 export class SolverLifecycle {
@@ -365,13 +367,14 @@ export class SolverLifecycle {
       closure: solver ? { state: solver.state, reason: solver.reason ?? null } : null,
       ...(evaluated?.checkpoint.due ? { checkpoint: { executionRef: evaluated.execution.ref, view: this.checkpointView(evaluated.execution, evaluated.checkpoint, evaluated.checkpoint.due.reason) } } : {}),
       // V25 §3.1：綁定與 execution 的角色都須相符；沒有唯一 execution 時省略，不猜。
-      ...(turn && binding.role === 'domain-solver' && turn.role === binding.role ? { cadence: this.cadenceView(turn) } : {})
+      ...(turn && binding.role === 'domain-solver' && turn.role === binding.role ? { cadence: this.cadenceView(turn, now) } : {})
     };
   }
-  private cadenceView(execution: Execution): SolverCadenceView {
+  private cadenceView(execution: Execution, now: number): SolverCadenceView {
     const facts = this.cadenceFacts(execution), cadence = this.cadenceFor(execution.ref);
     return { experiments_since_workbook: facts.experimentsSinceWorkbook, compactions: facts.compactions, calls_since_compaction: facts.primaryCallsSinceCompaction,
-      experiments_since_hypothesis: cadence?.experimentsSinceHypothesis ?? 0, hypothesis_written: cadence?.hasHypothesisWrite ?? false };
+      experiments_since_hypothesis: cadence?.experimentsSinceHypothesis ?? 0, hypothesis_written: cadence?.hasHypothesisWrite ?? false,
+      ...(this.deps.firstTurnHalfElapsedNoCandidate?.(execution, now, this.deps.options().expiresAt) === true ? { first_turn_half_elapsed_no_candidate: true as const } : {}) };
   }
   private checkpointView(execution: Execution, checkpoint: SolverCheckpoint, reason: SolverCheckpointReason): SolverCheckpointView {
     const facts = this.checkpointFacts(execution), graceCalls = this.deps.options().budget.solverCheckpointGraceCalls;

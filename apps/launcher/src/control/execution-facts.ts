@@ -86,6 +86,22 @@ export function parseCompletionNotice(text: string): CompletionNotice | undefine
   if (!childID || !/^[\w.-]{1,128}$/.test(childID) || !state || refs.size !== 1) return undefined;
   return { childID, state, ref: [...refs][0]!, text };
 }
+/**
+ * V26.2 §2.1：`now` 是否已過本題首次 domain-solver 派發當時剩餘牆鐘的一半（等號成立，不以分鐘取整）。
+ * 首次依派發記錄順序取同 (run, challengeId) 的第一筆，含已失敗、取消或結束者；時間缺漏、非有限或倒置時一律 false，不猜。
+ */
+export function isFirstSolverTurnPastHalfway(executions: Iterable<Execution>, execution: Execution, now: number, expiresAt: number): boolean {
+  const { role, run, challengeId, dispatchedAt } = execution;
+  if (role !== 'domain-solver' || typeof challengeId !== 'string' || challengeId === '') return false;
+  if (dispatchedAt === undefined || ![dispatchedAt, now, expiresAt, expiresAt - dispatchedAt].every(Number.isFinite)) return false;
+  if (expiresAt <= dispatchedAt || now < dispatchedAt) return false;
+  for (const first of executions) {
+    if (first.role !== 'domain-solver' || first.run !== run || first.challengeId !== challengeId) continue;
+    // 同 ref 但派發時間不一致，表示傳入的不是宿主記錄本身，不採信其時間。
+    return first.ref === execution.ref && first.dispatchedAt === dispatchedAt && now - dispatchedAt >= expiresAt - now;
+  }
+  return false;
+}
 /** The local stop of an execution, whichever host rule caused it; handed back through the one native notice path. */
 export const localStopFor = (e: Execution): ReconStop | undefined => e.reliabilityStop ?? e.closureCapStop ?? e.staticAnalystCapStop;
 /** Visible ids at most (overflow beyond it is counted, never hidden from the counts); closed questions at most 8 of them. */

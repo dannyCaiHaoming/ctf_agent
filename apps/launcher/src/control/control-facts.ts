@@ -16,7 +16,7 @@ import type { ContextSettings } from '../../../cli/src/composition/releaseProfil
 import type { AuditView } from './audit-view.js';
 import type { DispatchState } from './dispatch-state.js';
 import type { EvidenceFacts } from './evidence-facts.js';
-import { isOpenHypothesis, isOpenQuestion, isClosedQuestion, isProposedCandidate, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX, compactChannels, childTruncationFacts } from './execution-facts.js';
+import { isOpenHypothesis, isOpenQuestion, isClosedQuestion, isProposedCandidate, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX, compactChannels, childTruncationFacts, isFirstSolverTurnPastHalfway } from './execution-facts.js';
 import { CHALLENGE_ROLES, STOP_BLOCKERS } from './policy.js';
 import { auditDetail, HOST_FACTS_MAX_BYTES } from './projections.js';
 import type { ResourceLedger } from './resource-ledger.js';
@@ -57,7 +57,7 @@ export class ControlFacts {
   /** Display-only numbers at a hand-back boundary, all from existing host records; carries no advice. */
   decisionFacts(e: Execution): { remainingMs: number; turnMs: number; dispatches: Record<string, number>; packaged: boolean; remainingJobs?: number; criticNotesWritten?: number; closuresSinceReview?: number; unreviewedRefutations?: number; criticReviewRecommended?: boolean;
     childLengthTruncations?: number; emptyChildResult?: boolean; contextPressure?: ContextPressureDecisionFact; checkpointReason?: SolverCheckpointReason; heavyReasoningSteps?: number;
-    experimentsSinceHypothesis?: number; hypothesisWritten?: boolean } {
+    experimentsSinceHypothesis?: number; hypothesisWritten?: boolean; firstTurnHalfElapsedNoCandidate?: true } {
     const { checkpointReason, heavyReasoningSteps, experimentsSinceHypothesis, hypothesisWritten } = this.deps.solver().handoverFacts(e.ref);
     const now = Date.now(), dispatches: Record<string, number> = {};
     for (const x of this.deps.dispatch().executionView.values()) if (x.run === e.run && x.challengeId === e.challengeId) dispatches[x.role] = (dispatches[x.role] ?? 0) + 1;
@@ -96,6 +96,8 @@ export class ControlFacts {
       ...(checkpointReason ? { checkpointReason } : {}), ...(heavyReasoningSteps > 0 ? { heavyReasoningSteps } : {}),
       // V26 §2.3：handoverFacts 依 ref 查角色，這裡再查 e.role；兩者不一致時不得帶出 Solver 專屬欄位。0 與 false 是合法事實，照常輸出。
       ...(e.role === 'domain-solver' && experimentsSinceHypothesis !== undefined && hypothesisWritten !== undefined ? { experimentsSinceHypothesis, hypothesisWritten } : {}),
+      // V26.2 §2.4：讀取當下的正向事實，不成立或無法確認時省略。
+      ...(this.firstTurnHalfElapsedNoCandidate(e, now) ? { firstTurnHalfElapsedNoCandidate: true as const } : {}),
       // V19 Batch 4a: pure read of the cached evaluation; omitted unless this execution triggered context pressure.
       ...(() => { const contextPressure = this.deps.solver().contextPressureOf(e.ref); return contextPressure ? { contextPressure } : {}; })() };
   }
@@ -124,6 +126,13 @@ export class ControlFacts {
     const store = this.options.experienceStore;
     if (!store || !this.deps.settings().contextSettings().workbook) return true;
     return activeEntries(store.allRecords(run, challenge)).some(isProposedCandidate);
+  }
+  /**
+   * V26.2 §2.2：首次 Solver 派發的剩餘牆鐘已過半，且可確認本題沒有候選或 package。純讀；先判時間，多數查詢不必讀 store。
+   * 候選狀態無從確認（缺題號、無 store、工作簿關閉）時沿用上面的保守語義，回 false。
+   */
+  firstTurnHalfElapsedNoCandidate(e: Execution, now: number, expiresAt: number = this.options.expiresAt): boolean {
+    return isFirstSolverTurnPastHalfway(this.deps.dispatch().executionView.values(), e, now, expiresAt) && !this.hasCandidateOrPackageForChallenge(e.run, e.challengeId);
   }
   /** 題目當下的時間保留事實（r32）；計算見 computeTimeReserve。 */
   challengeTimeReserve(challenge: string | undefined, now: number, expiresAt: number = this.options.expiresAt, run: string = this.options.runId ?? 'run'): ChallengeTimeReserve | undefined {

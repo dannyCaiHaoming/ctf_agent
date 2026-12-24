@@ -1233,4 +1233,33 @@ describe('V26 plugin decisionLine hypothesis cadence token', () => {
         expect(text, path).not.toContain(MARKER);
       }
   });
+
+  const HALF_TOKEN = ', first_turn_half_elapsed_no_candidate=true';
+  it('V26.2: renders the first-turn half-elapsed fact identically on all three paths, after the cadence and before the context pressure', async () => {
+    const cadence = { experimentsSinceHypothesis: 3, hypothesisWritten: false }, cadenceToken = ', experiments_since_hypothesis=3, hypothesis_written=false';
+    const contextPressure = { promptTokens: null, contextLimit: null, ratio: null, effectiveMaxTokens: 1024, recommendFreshSession: true };
+    for (const [extra, tokens] of [
+      [{}, HALF_TOKEN],
+      [{ ...cadence, contextPressure }, `${cadenceToken}${HALF_TOKEN}, context_pressure=true(max_tokens=1024,recommend_fresh_session=true)`]
+    ] as const)
+      for (const [path, text] of Object.entries(await render({ ...base, ...extra, firstTurnHalfElapsedNoCandidate: true }))) {
+        expect(text.endsWith(`\n${line}${tokens}`), path).toBe(true);
+        expect(text, path).toContain(JSON.stringify(path === 'sync' ? { callID: 'call', ...fact } : { ref: 'ref', ...fact }));
+        expect(text, path).not.toContain('firstTurnHalfElapsedNoCandidate');
+      }
+  });
+
+  it('V26.2: anything but a strict true leaves the line character for character unchanged and is never echoed', async () => {
+    const MARKER = 'fictional-half-elapsed-marker-0123456789';
+    // As above, NaN and Infinity are checked on the formatter because the JSON transport would turn them into null.
+    const illegal: unknown[] = [undefined, false, null, 0, 1, 'true', Number.NaN, Number.POSITIVE_INFINITY, { value: MARKER }, MARKER];
+    const completion = { ref: 'ref', ...fact };
+    for (const value of illegal) {
+      const decisionFacts = { ...base, firstTurnHalfElapsedNoCandidate: value } as DecisionFacts;
+      expect(syncText({ decisionFacts }), String(value)).toBe(syncText({ decisionFacts: base }));
+      expect(completionText({ ...completion, decisionFacts }), String(value)).toBe(completionText({ ...completion, decisionFacts: base }));
+    }
+    const plain = await render(base);
+    for (const value of [false, 1, 'true', { value: MARKER }, MARKER]) expect(await render({ ...base, firstTurnHalfElapsedNoCandidate: value }), String(value)).toEqual(plain);
+  });
 });
