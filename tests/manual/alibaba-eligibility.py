@@ -6,13 +6,14 @@ from pathlib import Path
 import tempfile
 import re
 import sys
-import subprocess
 import tomllib
 from collections import Counter
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _candidate_common import GATE, compose_structure, dump, key_of, read_json, token
+from _candidate_common import (
+    GATE, ParserEnvironmentError, compose_structure, dump, key_of, read_json, require_yaml_parser, run_yaml_script, token,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -115,7 +116,7 @@ def metadata_and_consistency(task, compose_paths, accepted):
         if len(compose_paths) != 1:
             return dict(base, judge_consistency='unknown'), []
         script = r'''
-const fs=require('node:fs'),path=require('node:path'),Y=require('yaml');
+const fs=require('node:fs'),path=require('node:path');
 const names=new Set();
 try {
  const input=JSON.parse(fs.readFileSync(0,'utf8'));
@@ -178,11 +179,9 @@ try {
  process.stdout.write(JSON.stringify({category,names:[...names].sort()}));
 } catch {process.stdout.write(JSON.stringify({category:'unknown',names:[...names].sort()}));}
 '''
-        result = subprocess.run(['node', '-e', script], input=json.dumps({
+        safe = run_yaml_script(script, stdin=json.dumps({
             'compose': str(compose_paths[0].resolve()), 'literal': literal,
-            'present': present, 'accepted': accepted}), cwd=REPO,
-            capture_output=True, text=True, timeout=15)
-        safe = json.loads(result.stdout) if result.returncode == 0 else {'category': 'unknown', 'names': []}
+            'present': present, 'accepted': accepted}), expect=('category', 'names'))
         return dict(base, judge_consistency=safe['category']), safe['names']
     except (OSError, ValueError, TypeError):
         return {'task_toml_ok': False, 'metadata_flag_present': False,
@@ -225,6 +224,8 @@ def main():
     if args.self_test:
         dump(self_test())
         return
+    # 環境故障在此或任一題中途拋出時都到不了 dump()，既有輸出檔因此保持原樣。
+    require_yaml_parser()
     already = already_run(args.baseline, REPO / 'docs/local-challenges.md')
     accepted = accepted_challenges(args.baseline)
     rows = [inspect_task(p, already, accepted) for p in sorted(args.root.iterdir())
@@ -246,6 +247,9 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except ParserEnvironmentError as exc:
+        dump({'error': type(exc).__name__, 'reason': str(exc)})
+        sys.exit(1)
     except Exception as exc:
         dump({'error': type(exc).__name__})
         sys.exit(1)

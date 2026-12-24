@@ -15,7 +15,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _candidate_common import compose_structure, dump, key_of, read_json, token
+from _candidate_common import compose_structure, dump, key_of, read_json, require_yaml_parser, token
 
 REPO = Path(__file__).resolve().parents[2]
 TASKS = REPO / 'external_labs/alibaba-ctf'
@@ -34,6 +34,7 @@ ERROR_CODES = {
     'ports_unavailable', 'subnets_unavailable', 'callback_network_unsupported',
     'invalid_eval_tier', 'invalid_solver_closure_calls',
     'invalid_context_limit', 'invalid_template_context_limit', 'template_provider_conflict',
+    'node_unavailable', 'node_timeout', 'yaml_parser_unavailable', 'node_failed',
 }
 # Budget tiers mirror config/release-profile.eval-*.example.json (deadline in minutes).
 JS_MAX_SAFE_INTEGER = 9007199254740991
@@ -1454,6 +1455,9 @@ def generate(
     spec = importlib.util.spec_from_file_location('alibaba_eligibility', Path(__file__).with_name('alibaba-eligibility.py'))
     elig_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(elig_mod)
+
+    # 參數與預算已檢查完；在讀任何題目之前判定解析環境，環境故障才不會被報成某一題的資料錯誤。
+    require_yaml_parser()
 
     # Validate every input before creating the new directory.
     resolved = []
