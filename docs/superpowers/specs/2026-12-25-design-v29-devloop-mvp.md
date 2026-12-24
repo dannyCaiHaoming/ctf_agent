@@ -1,6 +1,6 @@
 # V29：開發流程規則統一與工作包紀錄
 
-**狀態（2026-12-25）：已定稿（Codex 初審與 Gemini 4 Neon 複核通過），尚未實作；本輪只做步驟 1、2，不是完整工作流，不涉及真實 run。**
+**狀態（2026-12-25）：已實作步驟 1、2 並通過無模型驗收（typecheck、build、npm test 89 檔／3,316 項）與 Gemini 4 Neon 實作後審計；步驟 3–5 後續，尚非完整工作流；真實 run 未驗證。**
 
 ## 0. 範圍、依據與 Non-Goals
 
@@ -371,7 +371,9 @@
 
 **上鎖時 C 級沒有捷徑：** 任一引用的訊號上鎖時，C 級也必須備妥規格，並走 `DESIGN → AUDIT → READY`；`gate <WP-ID> READY` 對 `DESIGN → READY` 回 `lock_audit_required`。原因是設計審計必須綁定 `specDigest`，沒有規格就沒有可審的對象。C 級在 `READY` 之後才因其他工作包的修補而上鎖時，下一次 `gate` 同樣拒絕，須退回 `DESIGN`。
 
-所有上鎖的工作包進入 `READY`，設計審計都須有一筆 `ref: "root.lock"` 的意見，且處置不是 `open` 或 `deferred`。沒有新證據時，只能走 `OBSERVE_ONLY`、`EXTERNAL_GAP` 或 `CLOSED_NO_CHANGE`。
+**鎖定在整個開發期重查：** 訊號可能在 `READY` 之後才因其他工作包而上鎖，所以不分級別，`AUDIT` 至 `ACCEPTED_OFFLINE` 的每次 `gate` 與 `status` 都重算上表三項；`READY` 起另查下述的審計意見。
+
+所有上鎖的工作包從進入 `READY` 起，設計審計都須有一筆 `ref: "root.lock"` 的意見，且處置不是 `open` 或 `deferred`，否則回 `lock_audit_opinion`。沒有新證據時，只能走 `OBSERVE_ONLY`、`EXTERNAL_GAP` 或 `CLOSED_NO_CHANGE`。
 
 **解除：** 一次審查只放行該工作包，不清除計數；下一個工作包仍須重新說明。只有上述確認，或對第 2 項加入 `changes_default` 修補，才會解除。
 
@@ -391,9 +393,9 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 
 - 只有**引用的訊號都未上鎖**的 C 級可由 `DESIGN` 直接到 `READY`。結構檢查拒絕 A、B 級走這條邊；上鎖與否要讀帳本，由 `gate` 檢查。C 級一旦進入 `AUDIT`，`spec` 就必填。
 - `AUDIT`、`READY`、`IMPLEMENT`、`VERIFY`、`POST_AUDIT` 都可退回 `DESIGN`；後兩者也可退回 `IMPLEMENT`。
-- `ACCEPTED_OFFLINE` 在提交前內容改變時，退回 `VERIFY`。填入 `landed` 後不能再退回開發期狀態；需要再改就開新的工作包。
+- `ACCEPTED_OFFLINE` 在提交前內容改變時，退回 `VERIFY`。退回後的重新驗收是一次新的驗收，須再次提交才能填 `landed`（§4.2）。填入 `landed` 後不能再退回開發期狀態；需要再改就開新的工作包。
 - `CONFIRMED`、`RECURRED`、`CLOSED_NO_CHANGE` 是終點。再現後以**新的**工作包承接同一訊號，歷史由帳本延續。
-- 任一非終點狀態可進入 `BLOCKED_USER`，之後只能回到 `blocked.from`、`DESIGN` 或 `CLOSED_NO_CHANGE`；回到原狀態時重新執行該狀態的 gate。
+- 任一非終點狀態可進入 `BLOCKED_USER`，之後只能回到 `blocked.from`、`DESIGN` 或 `CLOSED_NO_CHANGE`；回到原狀態時重新執行該狀態的 gate。由阻塞返回 `ACCEPTED_OFFLINE` 不算新的驗收；返回 `EXPOSED` 則算一次新的曝露（§4.3）。
 - 沒有行為預期的工具或文件工作，以 `exposure.mode: not_applicable` 停在 `ACCEPTED_OFFLINE`。
 
 ### 4.2 跨狀態不變量
@@ -402,10 +404,33 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 
 | 時期 | 狀態 | 讀取目前工作區 |
 | --- | --- | :---: |
-| 開發期 | `AUDIT` 至 `ACCEPTED_OFFLINE`，且 `landed` 為空 | 是 |
-| 曝露期 | `landed` 已填；包括 `AWAITING_EXPOSURE`、`EXPOSED`、`CONFIRMED`、`RECURRED` | 否 |
+| 開發期 | `AUDIT` 至 `ACCEPTED_OFFLINE`，且 `landed` 為空或尚未生效 | 是 |
+| 曝露期 | `ACCEPTED_OFFLINE` 且 `landed` 已生效；以及 `AWAITING_EXPOSURE`、`EXPOSED`、`CONFIRMED`、`RECURRED` | 否 |
 
 `BLOCKED_USER` 依 `blocked.from` 歸屬。
+
+**`landed` 只在這次驗收提交之後才生效。** `landed` 會停止全部開發期檢查；若能在驗收提交前填入，就能略過失敗的驗收、缺少的實作後審計、越界改動或審計後的規格修改。因此 `gate` 與 `HEAD` 上的同一份紀錄比對，兩項都成立才算生效：
+
+1. **這次驗收已提交：** 最近一次通過驗收的 `history` 項目已在 `HEAD` 的紀錄中。由 `BLOCKED_USER` 返回 `ACCEPTED_OFFLINE` 只是回到原處，不算通過驗收（§12 的 `lastAcceptance()`）。
+2. **提交時不是未落地的阻塞：** `HEAD` 上的紀錄處於 `ACCEPTED_OFFLINE`，或原本就帶 `landed`。阻塞狀態不重查開發期條件，所以只提交阻塞紀錄，不能證明驗收成立。
+
+已填 `landed` 而不生效時，不論目標狀態都回 `landed_before_accepted`；`ACCEPTED_OFFLINE` 另外照常執行全部開發期檢查。據此：
+
+| 情形 | 結果 |
+| --- | --- |
+| 在 `VERIFY` 或 `POST_AUDIT` 先填 `landed`，再進 `ACCEPTED_OFFLINE` | 拒絕，無論驗收本身是否成立 |
+| 驗收尚未提交就填 `landed` 並直接跳到 `AWAITING_EXPOSURE` 或更後面 | 拒絕 |
+| 驗收提交後退回 `VERIFY` 重新驗收，沿用先前的提交來填 `landed` | 拒絕；新的驗收須先提交 |
+| 驗收未提交，趁 `BLOCKED_USER` 填入 `landed` | 拒絕，進入阻塞時也查。`landed` 留空時仍可隨時停下詢問 |
+| `HEAD` 上是未帶 `landed` 的阻塞紀錄，返回 `ACCEPTED_OFFLINE` 時填 `landed` | 拒絕；先以空的 `landed` 返回並提交，再填 |
+| `HEAD` 上的阻塞紀錄已帶 `landed`，返回 `ACCEPTED_OFFLINE` | 通過。一般進入 `ACCEPTED_OFFLINE` 時 `landed` 必須為空；由阻塞返回不是新的驗收，若也拒絕，已落地的工作包就無法解除阻塞 |
+
+**結構檢查先擋下不需要讀 `HEAD` 就能判定的情形：**
+
+- `landed` 必須有對應的驗收，且該次驗收之後沒有再進入 `ACCEPTED_OFFLINE` 之前的狀態，否則回 `landed_state`。只看目前狀態不夠：`OBSERVE_ONLY`、`EXTERNAL_GAP`、`CLOSED_NO_CHANGE` 都可能從未驗收。已落地的工作包由阻塞進入 `CLOSED_NO_CHANGE` 仍然有效。
+- `landed.at` 不早於這次驗收的時間，否則回 `landed_before_accepted`。
+
+**`landed` 提交後即凍結。** 不論目標狀態，清空或改寫已提交的 `landed`（包括 `commit` 與 `at`）都回 `record_changed: landed`：清空就能退回開發期重做，改寫則會讓曝露對應到另一個提交。提交後才發現填錯，須開新的工作包。
 
 **開發期：** 進入每個狀態時**一律重新計算**，不沿用先前結果。因此 C 級由 `DESIGN` 直接到 `READY` 也會受檢。
 
@@ -417,10 +442,12 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | `test_removal_needs_b` | C 級沒有刪改 `tests/` 下的既有內容（§2.2） |
 | `boundary_unknown` | `facts` 沒有 `unknown` |
 | `boundary_unsupported` | `challengeMaterials`、`credentials` 都為 `no` |
-| `authorization_missing` | A 級有 `boundary_change` 授權，且綁定目前的工作包、規格與範圍摘要 |
+| `authorization_missing` | A 級有 `boundary_change` 授權，且綁定目前的工作包、規格與範圍摘要；規格檔不存在時一律不成立 |
 | `sensitive_rationale` | 碰到敏感路徑而 `boundaryChange` 為 `no` 時，已填 `boundaryRationale` |
 | `design_audit_invalid` | A、B 級，以及上鎖的 C 級：有一筆對**目前** `specDigest`、`scopeDigest`、`policyDigest` 有效的設計審計（§4.3）。適用於 `READY`、`IMPLEMENT`、`VERIFY`、`POST_AUDIT`、`ACCEPTED_OFFLINE` |
 | `lock_audit_required` | 上鎖的 C 級有規格，且最近一次離開 `DESIGN` 是進入 `AUDIT`。適用狀態同上 |
+| `lock_full_review`、`lock_new_evidence`、`lock_rationale` | 引用的訊號上鎖時，§3.7 的三項條件成立 |
+| `lock_audit_opinion` | 引用的訊號上鎖時，設計審計有已處置的 `root.lock` 意見（§3.7）。適用狀態同 `design_audit_invalid` |
 | `scope_conflict` | 沒有違反 §3.5 的並行排他 |
 
 `design_audit_invalid` 不能由較新的實作或驗收代替。例如 B 級以規格 S1 通過審計後，把規格改成 S2，再重做實作與驗收，使它們都帶 S2 的摘要：沒有對 S2 的審計，`VERIFY` 與 `ACCEPTED_OFFLINE` 仍然拒絕。
@@ -430,7 +457,9 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | 碼 | 條件 |
 | --- | --- |
 | `landed_missing` | `landed` 已填，且該提交是目前 `HEAD` 的祖先 |
-| `record_changed` | 相對 `HEAD` 的版本，`scope`、`spec`、`level`、`root` 沒有改動；只附加的清單沒有被改寫 |
+| `landed_before_accepted` | `landed` 已生效（見上）；開發期與阻塞狀態填了 `landed` 時同樣檢查 |
+| `authorization_missing` | 每次進入 `EXPOSED` 都已各自消耗一筆 `real_run` 授權（§4.3） |
+| `record_changed` | 相對 `HEAD` 的版本，`scope`、`spec`、`level`、`root` 沒有改動；只附加的清單沒有被改寫。已提交的 `landed` 沒有清空或改寫，此項不限曝露期，任何狀態都檢查 |
 | `exposure_commit` | 曝露事件引用的每個 `productCommit` 都包含 `landed.commit`；否則該 run 沒有執行到這次修補 |
 
 級別只能提高，不能在同一工作包內降低。改變級別要回 `DESIGN`。
@@ -444,17 +473,31 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | `ROOT_REVIEW` | 每個 `signals[].id` 的帳本存在，`patchKeys` 都查得到 |
 | `DESIGN` | 根源審查完整；類別不是 `external_gap` 或 `insufficient_evidence`；已選定方案；通過 §3.7 |
 | `AUDIT` | 規格存在且摘要相符；`base` 有效；`exposure.mode` 為 `signals` 時，每個訊號都有驗收預期。`not_applicable` 的工具或文件工作不要求預期，但須寫明理由 |
-| `READY` | 上鎖時，設計審計另有 §3.7 要求的 `root.lock` 意見 |
+| `READY` | 上鎖時，設計審計另有 §3.7 要求的 `root.lock` 意見；之後的開發期狀態同樣要求 |
 | `IMPLEMENT` | 沒有 `baseline_overlap` |
 | `VERIFY` | 最近一次實作呼叫為 `completed`，其 `actor` 等於政策對該級別的設定，或是符合 F1–F11 的回退；呼叫的規格、範圍、政策摘要與目前相同；須有設計審計時，該審計的 `callSeq` 早於這次實作呼叫；實際改動全部在範圍內 |
 | `POST_AUDIT` | 有一筆**有效的驗收** |
-| `ACCEPTED_OFFLINE` | 有一筆有效的驗收；需要實作後審計時，另有一筆**有效的實作後審計** |
-| `AWAITING_EXPOSURE` | `exposure.mode` 為 `signals`；`landed` 已填；每個訊號的帳本都有本工作包的 `patch` 事件，且其 `key` 已列入 `patchKeys` |
-| `EXPOSED` | 有未消耗的 `real_run` 授權，綁定紀錄中的規格與範圍摘要，並寫明用途、對象、環境、provider、模型、token 預算與次數；轉移時填 `consumedAt` |
+| `ACCEPTED_OFFLINE` | 有一筆有效的驗收；需要實作後審計時，另有一筆**有效的實作後審計**；`landed` 為空，或已生效（§4.2） |
+| `AWAITING_EXPOSURE` | `exposure.mode` 為 `signals`；`landed` 已填且已生效；每個訊號的帳本都有本工作包的 `patch` 事件，且其 `key` 已列入 `patchKeys` |
+| `EXPOSED` | 有未消耗的 `real_run` 授權，綁定紀錄中的規格與範圍摘要，並寫明用途、對象、環境、provider、模型、token 預算與次數；先前每次曝露都已消耗授權（見下方計數規則）；轉移時填 `consumedAt` |
 | `CONFIRMED` | 本工作包的每個訊號都有涵蓋**本工作包修補**的曝露事件，`eligible > 0` 且 `recurred = 0` |
 | `RECURRED` | 任一訊號有涵蓋本工作包修補的曝露事件，`eligible > 0` 且 `recurred > 0` |
 
 分母為 0 只能回到 `AWAITING_EXPOSURE`。`real_run` 授權單次有效，不延伸到下一次；紀錄用中性描述代替題名。
+
+**`real_run` 授權的計數規則：** 只檢查「有沒有一筆可用的授權」，會讓第一次的授權在退回 `AWAITING_EXPOSURE` 後一直沿用，所以比對筆數。只計入 `kind` 為 `real_run`，且綁定紀錄中規格與範圍摘要的授權：
+
+- `exposedCount`：`history` 中 `to` 為 `EXPOSED` 的筆數；
+- `unused`、`consumed`：`consumedAt` 為空、不為空的授權筆數。
+
+| 檢查時機 | 條件，不成立時回 `authorization_missing` |
+| --- | --- |
+| 進入 `EXPOSED` 之前（`exposedCount` 已含這一次） | `unused ≥ 1`，且 `consumed ≥ exposedCount − 1` |
+| 已在 `EXPOSED`，以及曝露期的其他狀態 | `consumed ≥ exposedCount` |
+
+- **離開 `EXPOSED` 後仍檢查：** `AWAITING_EXPOSURE`、`CONFIRMED`、`RECURRED` 也適用第二列，否則一次寫入兩個轉移，就能略過授權。
+- **備用授權：** 事先取得、尚未消耗的授權可以多於一筆，不影響第二列。
+- **保守的副作用：** 由 `EXPOSED` 進入 `BLOCKED_USER` 再返回，`history` 會多一筆 `EXPOSED`，因此算一次新的曝露，須有新的授權。阻塞期間的授權狀況無法由紀錄證明，寧可多問一次，也不沿用舊授權。
 
 **有效的設計審計：** 最近一筆 `phase: design`，同時滿足：
 
@@ -484,7 +527,7 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | --- | :---: | --- |
 | `status [--json]` | ✓ | 驗證全部紀錄與帳本，列出狀態、阻塞、失效的審計或驗收、再現鎖、未曝露清單與 §6.3 指標；唯讀 |
 | `gate <WP-ID> <狀態>` | ✓ | 檢查能否進入該狀態，列出全部不通過的碼；唯讀 |
-| `digest [<WP-ID>] [--body <檔案>]` | ✓ | 輸出驗收摘要、政策摘要與可直接貼入 `base` 的基準；給定工作包時另列規格與範圍摘要。`--body` 只接受 `.devloop/` 內的檔案；唯讀 |
+| `digest [<WP-ID>] [--body <檔案>]` | ✓ | 輸出驗收摘要、政策摘要與可直接貼入 `base` 的基準；給定工作包時另列規格與範圍摘要。`--body` 只接受 `.devloop/` 內的檔案，且路徑須已正規化：含 `..`、`.`、重複或結尾斜線、反斜線、NUL 時，不讀檔就回 `path_outside`；唯讀 |
 | `brief <WP-ID> <角色> [--fallback-of <seq>]` | 〔後續〕 | 產生派單與聲明，檢查 F1–F11；唯讀 |
 | `record …` | 〔後續〕 | 附加單筆結果或轉移狀態；唯一會寫紀錄的命令 |
 | `verify <WP-ID>` | 〔後續〕 | 依 §3.4 執行驗收並產生證據 |
@@ -498,7 +541,7 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 2. **轉移：** 填好目標狀態需要的內容，先跑 `gate <WP-ID> <目標狀態>`；通過後才在 `history` 附加一筆並改 `state`；最後跑 `status`。
 3. **失效時：** 摘要不符就退回對應狀態，不得改寫舊的審計或驗收來湊合目前內容。
 4. **單一寫入者：** 紀錄只由主控編輯，子代理只回報結果。人工編輯沒有鎖，兩個會話不得同時改同一紀錄。
-5. **提交：** 紀錄與它描述的改動一起提交，或緊接在後。未填 `landed` 前，`status` 會持續檢查驗收是否失效。改動提交後，**先確認 `status` 沒有回報 `acceptance_stale`**，再填 `landed`；填入後該驗收視為歷史證據，不再受後續工作影響。工具不能證明填入前真的做過這次確認。
+5. **提交：** 紀錄與它描述的改動一起提交，或緊接在後。未填 `landed` 前，`status` 會持續檢查驗收是否失效。`ACCEPTED_OFFLINE` 的紀錄與改動**都提交後**，先確認 `status` 沒有回報 `acceptance_stale`，再填 `landed`；提早填入會得到 `landed_before_accepted`（§4.2）。退回 `VERIFY` 重新驗收後，須再提交一次才能填。填入後該驗收視為歷史證據，不再受後續工作影響。工具不能證明填入前真的做過這次確認。
 6. **帳本事件：** 依下表寫入每個引用訊號的帳本，與對應的紀錄改動放在同一次提交。
 
 | 時機 | 事件 | 內容 |
@@ -508,7 +551,7 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | `ACCEPTED_OFFLINE` 填入 `landed` 時 | `patch` | 選定方案的 `effect` 與 `landed.commit`；同時把 `key` 加入 `signals[].patchKeys`。`not_applicable` 的工作包不寫 |
 | 離開 `EXPOSED` 前 | `exposure` | `key` 為 `<WP-ID>/exposure-<n>`；涵蓋的 `patchKeys`、分母、再現數與 run 引用。分母為 0 也要寫 |
 
-`gate` 與 `HEAD` 的紀錄比對，刪改已提交的附加內容會回 `append_only`。尚未提交的紀錄沒有這層保護。
+`gate` 與 `HEAD` 的紀錄比對，刪改已提交的附加內容會回 `append_only`。尚未提交的紀錄沒有這層保護。`HEAD` 上的紀錄或帳本存在但不符合 §12 時回 `committed_invalid`，結束碼 2：無法比對，就不能當成沒有改寫。
 
 ### 5.2 離線與隔離
 
@@ -576,6 +619,7 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | `devloop.test.ts`：結構 | 六種案例通過 | 未知欄位、手改 `state`、`history` 斷裂、`unavailable` 帶計數、`pending` 帶結束時間或 `workspace.after`、非 `pending` 缺 `workspace.after`、拒絕而無理由 |
 | 結構：路徑 | 精確檔案、`dir/**` | `.`、`./**`、`/**`、`apps/`、`apps//**`、`apps//x`、`./x`、`../x`、絕對路徑、`**` |
 | 結構：授權 | 三種 `kind` 各一個合法案例 | `boundary_change` 或 `real_run` 帶 `covers` 或 `callSeq`（各自單獨錯）；`fallback` 缺 `covers`、缺 `callSeq`、`covers` 重複；`id` 或 `callSeq` 為 0；`consumedAt` 早於授權時間 |
+| 結構：`landed` 時序 | `landed.at` 不早於驗收 | 早於這次驗收；驗收前的狀態填 `landed`；從未驗收的 `OBSERVE_ONLY`、`EXTERNAL_GAP`、`CLOSED_NO_CHANGE` 填 `landed`；驗收後退回設計再改為觀察而仍帶 `landed` |
 | 結構：編號與引用 | 連續編號、引用存在 | 編號重複或跳號；`callSeq`、`implementSeq`、`confirms`、`fallbackOf` 指向不存在或角色不符的紀錄；結束早於開始；時間帶小數秒 |
 | 轉移 | `EDGES` 每條邊 | 其餘組合全部拒絕；`ACCEPTED_OFFLINE` 直接到 `CONFIRMED`；阻塞後跳到非原狀態；A、B 級由 `DESIGN` 直接到 `READY`；C 級在 `AUDIT` 而無規格 |
 | `not_applicable` | B 級工具工作沒有 `expectations` 也能進 `AUDIT`，並停在 `ACCEPTED_OFFLINE` | `signals` 模式缺任一訊號的預期；`not_applicable` 進入 `AWAITING_EXPOSURE` |
@@ -587,14 +631,16 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | 實作後審計 | 獨立審計者、摘要相符 | 缺少審計；審計者就是實作模型；`phase` 為 `design`；早於實作呼叫；`acceptanceDigest` 不同 |
 | 基準 | 別人的改動保持不變，不計入 | 只改可執行位元；工作區或基準提交內有符號連結；不可讀檔案；無效 UTF-8 檔名；未追蹤、刪除、改名、同檔再改、還原；中文、空格與換行檔名；基準與範圍重疊；`assume-unchanged` 檔案改動 |
 | 並行 | 不相交的兩個 `IMPLEMENT` | 範圍相交；`VERIFY` 期間另有持有者；阻塞中的持有者 |
-| 再現鎖 | 一次可見性修補不上鎖；`changes_default` 後解除；有新證據且說明後可再選 `opt_in`；自己的修補不鎖住或解開自己，但計入下一個工作包 | 兩次未確認；確認只涵蓋較舊修補；已確認後再現；再現後只涵蓋舊修補的確認；`eligible = 0` 不解除；重複引用舊證據；上鎖的 C 級走 `DESIGN → READY`；上鎖的 C 級沒有規格；C 級在 `READY` 後才上鎖 |
+| 再現鎖 | 一次可見性修補不上鎖；`changes_default` 後解除；有新證據且說明後可再選 `opt_in`；自己的修補不鎖住或解開自己，但計入下一個工作包 | 兩次未確認；確認只涵蓋較舊修補；已確認後再現；再現後只涵蓋舊修補的確認；`eligible = 0` 不解除；重複引用舊證據；上鎖的 C 級走 `DESIGN → READY`；上鎖的 C 級沒有規格；C 級在 `READY` 後才上鎖；`IMPLEMENT`、`VERIFY`、`POST_AUDIT`、`ACCEPTED_OFFLINE` 期間才上鎖而缺新證據、理由或 `root.lock` 意見 |
 | 帳本 | 同一提交的兩個修補各有身份；多訊號各自計算 | 跨工作包重複回填；順序倒退；曝露引用不存在的修補；無關訊號的修補影響判斷 |
 | 回退紀錄 | `safety_refusal` 與 `service_failure`，F1–F11 成立且**不要求授權** | 取消未確認；設定曾變更或 `unknown`；殘留不符；四個摘要任一不同；重複消耗，包括 `pending`；模型、provider 或 options 不符；回退模型已拒絕過；授權綁定其他工作包、範圍或呼叫；以授權放行不可放行的項目；C 級、設計或審計角色回退；未註明前次結果 |
 | 回退授權 | A 級，以及 `productMethodAssets: yes` 的 B 級：有 `covers: ["boundary"]` 授權，`consumedAt` 已填且不晚於回退的 `endedAt`，`binds.callSeq` 等於 `fallbackOf`，其餘條件成立 | 同樣兩種情況而沒有授權，回 F6；`consumedAt` 為空或晚於 `endedAt`；`binds.callSeq` 指向另一次中斷；只有 `covers: ["settings"]`；以 `boundary` 授權代替設計審計或 `boundary_change` |
 | 回退模型曾拒絕 | 回退模型先前只有 `service_failure` | 先前對同一規格與範圍有 `safety_refusal`、`scope_violation` 或 `unknown` |
-| 曝露授權 | 綁定且未消耗 | 缺用途或預算；已消耗；摘要不符 |
+| 曝露授權 | 綁定且未消耗；第二次曝露另有一筆新授權；另有備用授權 | 缺用途或預算；已消耗；摘要不符；第二次曝露沒有新授權，或 `status` 時新授權尚未消耗；第一次的授權未消耗；由阻塞返回 `EXPOSED` 而沒有新授權；離開 `EXPOSED` 後缺已消耗的授權 |
+| `landed` 生效 | 驗收提交後才填；已帶 `landed` 的阻塞紀錄返回 | §4.2 表中每一種拒絕情形；預填 `landed` 時，驗收失敗、缺實作後審計、改動越界與規格修改仍各自被回報；清空或改寫已提交的 `landed` |
 | 曝露期 | `landed` 後，工作區另有未提交改動、新提交與其他持有者，仍可進 `AWAITING_EXPOSURE` 與 `EXPOSED` | 缺 `landed`；`landed` 不是 `HEAD` 的祖先；`landed` 後改 `scope`；`productCommit` 不含 `landed.commit`；帳本缺本工作包的 `patch`；`landed` 後退回 `VERIFY` 或 `DESIGN` |
-| 離線隔離（啟動 CLI） | 三個命令在淺層與完整倉庫可執行，執行前後倉庫內容與 index 不變 | 缺少 `tsx` 或 `zod`；非法編號；紀錄檔或目錄為連結；`--body` 指向目錄外；惡意 Git 設定、別名與過濾器不被觸發；`PATH` 中的假 `git` 記錄到的參數都在允許範本內 |
+| 已提交內容 | 與 `HEAD` 比對後只有附加 | `HEAD` 上的帳本缺 `events`、`events` 不是陣列或不是物件，回 `committed_invalid` |
+| 離線隔離（啟動 CLI） | 三個命令在淺層與完整倉庫可執行，執行前後倉庫內容與 index 不變 | 缺少 `tsx` 或 `zod`；非法編號；紀錄檔或目錄為連結；`--body` 指向目錄外，包括 `.devloop/../` 開頭而目標不存在；惡意 Git 設定、別名與過濾器不被觸發；`PATH` 中的假 `git` 記錄到的參數都在允許範本內 |
 | 洩漏 | 合成紀錄通過 | §5.3 每條最低規則一例；失敗訊息不含命中內容 |
 
 結構、路徑、授權、編號、確認審計與再現鎖各列已有暫存原型並通過；需要讀取 Git 或帳本的 `gate` 各列尚無原型。
@@ -674,7 +720,7 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 
 | 檔案 | 改動 |
 | --- | --- |
-| `scripts/devloop/record.ts` | §12 的結構、`openBlockers()` 與 `lockOf()` |
+| `scripts/devloop/record.ts` | §12 的結構、`lastAcceptance()`、`openBlockers()` 與 `lockOf()` |
 | `scripts/devloop/digest.ts` | 摘要、驗收輸入集合、基準與改動集合 |
 | `scripts/devloop/git.ts` | §5.2 的參數範本與環境 |
 | `scripts/devloop/gate.ts` | 不變量、各狀態條件、審計與驗收效力、回退紀錄檢查；純函式 |
@@ -759,7 +805,7 @@ git diff --check
 
 ### 11.2 修訂稿覆核（Gemini 4 Neon High）
 
-全部採納，沒有不同意見。覆核後的版本尚未複審。
+全部採納，沒有不同意見。修訂稿經 Gemini 4 Neon High 聚焦複核確認原阻塞全部解決；實作後審計見 §11.3。
 
 | 項目 | 處置 | 章節 |
 | --- | --- | --- |
@@ -777,11 +823,28 @@ git diff --check
 | **NT-2、NT-3** 註記與錨點 | 採納為實作注意事項 | §8.1 |
 | **NT-4** 靜態核對通過 | 結構與政策已改動，因此重新核對一致性與路徑涵蓋 | §2.2、§12 |
 
+### 11.3 實作後審計（Gemini 4 Neon High）
+
+實作後審計發現 3 項 Blocker 與 3 項 Major，全部修復並補反例後複核可接受；另修 2 項非阻塞加固。
+
+| 項目 | 處置 | 章節 |
+| --- | --- | --- |
+| 實作後 BL-1：預填 `landed` 可跳過開發期檢查 | 採納：只有本次驗收已提交且 `landed` 生效才進曝露期；新增 `landed_before_accepted`；補 `VERIFY` 預填、未提交即填、退回重驗、阻塞中填與阻塞返回反例 | §4.2、§4.3、§6.1、§12 |
+| 實作後 BL-2：`real_run` 授權可重複使用 | 採納：依 `exposedCount` 與綁定目前摘要的授權未消耗／已消耗數量判斷；離開 `EXPOSED` 後仍檢查；阻塞返回視為新曝露 | §4.3、§6.1 |
+| 實作後 BL-3：`readInside` 路徑穿越預讀 | 採納：在讀檔前正規化並拒絕 `..`、反斜線、NUL 與結尾斜線，回 `path_outside` | §5.2、§6.1 |
+| 實作後 MJ-1：上鎖未覆蓋開發期後段 | 採納：`AUDIT` 至 `ACCEPTED_OFFLINE` 一律重查上鎖與 `root.lock` 意見 | §3.7、§4.2、§6.1 |
+| 實作後 MJ-2：規格為空時授權匹配 | 採納：A 級授權要求目前 `specDigest` 非空且相符 | §4.2、§6.1 |
+| 實作後 MJ-3：已提交帳本損壞靜默回空 | 採納：`HEAD` 帳本結構錯誤回 `committed_invalid`，與紀錄一致 | §5.1、§5.2、§6.1 |
+| 複核加固：已提交 `landed` 可被清除或改寫；未驗收狀態可帶 `landed` | 採納：`landed` 提交後凍結（`record_changed: landed`）；無有效驗收紀錄時 `landed_state`；補 `EXPOSED → BLOCKED_USER → EXPOSED` 新授權測試 | §4.2、§6.1、§12 |
+| 複核結論 | Gemini 4 Neon 聚焦複核確認 3 項 Blocker、3 項 Major 全解且無新阻塞，可接受 | — |
+
 ## 12. 結構定義
 
-以下是 `scripts/devloop/record.ts` 的正式定義。狀態必填、轉移、引用、未解決的 blocker 與鎖定邏輯以此為準；需要讀取檔案或 Git 的檢查在 `gate.ts`。
+以下是 `scripts/devloop/record.ts` 的正式定義，兩者逐字一致，修改時須同步。狀態必填、轉移、引用、未解決的 blocker 與鎖定邏輯以此為準；需要讀取檔案或 Git 的檢查在 `gate.ts`，包括 `landed` 是否生效（§4.2）與 `real_run` 授權的計數（§4.3）；這裡的 `landed_before_accepted` 只比對時間。
 
 ```ts
+// 工作包紀錄與訊號帳本的結構（V29 §12）。只看得到單一檔案：需要 Git、帳本或目前工作區的檢查在 gate.ts。
+// 錯誤訊息都是固定碼，不含欄位內容，因為紀錄可能誤填不該外流的文字。
 import { z } from 'zod';
 import { posix } from 'node:path';
 
@@ -819,6 +882,10 @@ export const EDGES: Readonly<Record<State, readonly State[]>> = {
   OBSERVE_ONLY: ['ROOT_REVIEW', 'CLOSED_NO_CHANGE'], EXTERNAL_GAP: ['ROOT_REVIEW', 'CLOSED_NO_CHANGE'],
   CONFIRMED: [], RECURRED: [], CLOSED_NO_CHANGE: [], BLOCKED_USER: ['DESIGN', 'CLOSED_NO_CHANGE']   // 另可回到 blocked.from
 };
+
+/** 最近一次通過驗收的位置；由阻塞返回只是回到原處，不是新的驗收。沒有時為 -1。 */
+export const lastAcceptance = (history: ReadonlyArray<{ from: State | null; to: State }>): number =>
+  history.findLastIndex(h => h.to === 'ACCEPTED_OFFLINE' && h.from !== 'BLOCKED_USER');
 
 const root = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('brief'), class: z.literal('implementation_error'), premise: evidence, mismatch: evidence }).strict(),
@@ -946,7 +1013,11 @@ export const WorkRecord = z.object({
   // DESIGN→READY 只給 C 級。只看最近一次離開 DESIGN，因為升級後會重新經過 DESIGN。上鎖的 C 級由 gate 拒絕，這裡看不到帳本。
   const design = r.history.map(h => h.to).lastIndexOf('DESIGN');
   if (design >= 0 && r.history[design + 1]?.to === 'READY' && r.level !== 'C') fail('audit_skipped');
-  if (r.landed && order < State.options.indexOf('ACCEPTED_OFFLINE')) fail('landed_state');
+  // 只看目前狀態不夠：OBSERVE_ONLY、CLOSED_NO_CHANGE 排在後面，卻可能從未驗收。從未驗收時由 SIGNAL 起算，因此必定不成立。
+  const accepted = lastAcceptance(r.history), early = State.options.indexOf('ACCEPTED_OFFLINE');
+  if (r.landed && r.history.slice(Math.max(accepted, 0)).some(h => State.options.indexOf(h.to) < early)) fail('landed_state');
+  // 填寫時間早於這次驗收的 landed，指的是更早的內容。是否已先提交驗收，要讀 HEAD，由 gate 檢查。
+  if (r.landed && accepted >= 0 && r.landed.at < r.history[accepted]!.at) fail('landed_before_accepted');
   if (upTo('AWAITING_EXPOSURE') && (!r.landed || r.exposure?.mode !== 'signals')) fail('need_landed');
   if (r.root?.mode === 'full') {
     const { options, chosen, class: cls } = r.root;
@@ -971,6 +1042,11 @@ export const WorkRecord = z.object({
   });
   if (r.authorizations.some(a => a.binds.workPackage !== r.id)) fail('authorization_target');
 });
+export type WorkRecord = z.infer<typeof WorkRecord>;
+export type Call = WorkRecord['calls'][number];
+export type BaseEntry = NonNullable<WorkRecord['base']>['entries'][number];
+/** 編輯到一半的紀錄還不能通過整份結構檢查時，digest 只需要這兩個欄位。 */
+export const Draft = z.object({ scope: scope.nullable().optional(), spec: z.object({ path: file }).nullable().optional() });
 
 // ---------- 訊號帳本 ----------
 const runRef = z.object({ date: z.string().date(), productCommit: commit, ordinal: count.positive(), configDigest: digest.nullable(),
@@ -1019,4 +1095,9 @@ export function lockOf(signal: Signal, self?: string): Lock {
 
 ## 13. 實作與驗收結果
 
-尚未實作。
+- 提交：步驟 1 `b8b6ac73`；步驟 2 為本次提交（V29 步驟 2 與規格結果同步）。
+- 主控獨立驗收（2026-12-25）：`npm run typecheck`、`npm run build`、`npm run check`（89 檔／3,316 項）、`npm run devloop -- status --json`（目前無紀錄，exit 0）、`git diff --check` 全部通過；`docs-lint`、`repo-boundaries`、`workflow-policy`、`root-instructions` 隨全套測試通過，未調高 lint 基線。
+- `devloop.test.ts` 覆蓋結構、轉移、分級、審計與驗收綁定、基準與並行、再現鎖與帳本、回退 F1–F11、曝露授權、離線隔離與洩漏反例；`devloop-records.test.ts` 與 `repo-boundaries.test.ts` 覆蓋最低洩漏檢查。
+- 實作後獨立審計：Gemini 4 Neon High 發現 3 Blocker、3 Major，全部修正後聚焦複核可接受；之後再加強已提交 `landed` 凍結與未驗收回歸，主控重跑全套通過。
+- 觀察到的既有偶發失敗：`tests/contract/eval-diagnostics.test.ts` 偶發 1 ms 時序差異；未修改該測試，重跑通過並記錄。
+- 邊界：本輪只完成步驟 1、2；`brief`、`record`、`verify`、回退 gate、首個工作包回填、`leak-scan`、`index` 仍為後續。遠端 CI、`codex.sh` 真實型號探測、`implementer-high` 實際派單與工作包流程降低返工／再現率的效益皆未驗證。

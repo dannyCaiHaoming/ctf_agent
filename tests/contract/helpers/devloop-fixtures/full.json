@@ -1,0 +1,28 @@
+{
+  "state": "AUDIT", "level": "B",
+  "root": { "mode": "full", "class": "design_direction",
+    "answers": {
+      "phenomenon": { "text": "合成現象", "refs": ["apps/launcher/src/workbook.ts:1"] }, "origin": { "text": "合成來源", "refs": ["<commit>"] },
+      "rationale": { "text": "unknown", "refs": [] }, "premise": { "text": "已改變", "refs": ["apps/launcher/src/workbook.ts:2"] },
+      "patchHistory": { "text": "見訊號帳本", "refs": [] }, "alternatives": { "text": "見 options", "refs": [] } },
+    "options": [
+      { "id": "keep", "kind": "keep", "effect": "none", "reason": "原問題仍在" },
+      { "id": "replace", "kind": "replace", "effect": "changes_default", "reason": "由宿主接手" },
+      { "id": "remove", "kind": "remove", "effect": "changes_default", "reason": "無人接手原問題" } ],
+    "chosen": "replace", "newEvidence": null, "lockRationale": null },
+  "base": { "commit": "<commit>", "capturedAt": "2026-12-26T00:02:00Z", "workspace": "main",
+    "entries": [{ "path": "docs/other.md", "tracked": true, "kind": "file", "executable": false, "digest": "<other>" }] },
+  "scope": { "write": ["apps/launcher/src/workbook.ts", "tests/contract/workbook.test.ts"], "read": [], "forbidden": ["product/**"], "taskKind": "architecture",
+    "facts": { "boundaryChange": "no", "productMethodAssets": "no", "network": "no", "targetContact": "no", "challengeMaterials": "no",
+      "realModelCalls": "no", "containers": "no", "credentials": "no", "realRun": "no" }, "boundaryRationale": null },
+  "spec": { "path": "docs/superpowers/specs/example.md", "digest": "<spec>" },
+  "expectations": [{ "signal": "SIG-synthetic-gap", "denominator": "遇到觸發條件的次數", "expectedChange": "欄位出現", "noRegression": "其他投影不變", "falsifier": "條件成立但欄位缺少" }],
+  "exposure": { "mode": "signals" },
+  "history": [
+    { "at": "2026-12-26T00:00:00Z", "from": null, "to": "SIGNAL", "reason": "建立" },
+    { "at": "2026-12-26T00:01:00Z", "from": "SIGNAL", "to": "TRIAGE", "reason": "分類" },
+    { "at": "2026-12-26T00:01:00Z", "from": "TRIAGE", "to": "ROOT_REVIEW", "reason": "完整審查" },
+    { "at": "2026-12-26T00:02:00Z", "from": "ROOT_REVIEW", "to": "DESIGN", "reason": "選定取代" },
+    { "at": "2026-12-26T00:03:00Z", "from": "DESIGN", "to": "AUDIT", "reason": "送審" }
+  ]
+}

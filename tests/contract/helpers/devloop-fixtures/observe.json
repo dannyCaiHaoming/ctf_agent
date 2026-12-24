@@ -1,0 +1,20 @@
+{
+  "state": "OBSERVE_ONLY",
+  "root": { "mode": "full", "class": "insufficient_evidence",
+    "answers": {
+      "phenomenon": { "text": "合成現象", "refs": ["apps/launcher/src/workbook.ts:1"] }, "origin": { "text": "unknown", "refs": [] },
+      "rationale": { "text": "unknown", "refs": [] }, "premise": { "text": "unknown", "refs": [] },
+      "patchHistory": { "text": "見訊號帳本", "refs": [] }, "alternatives": { "text": "見 options", "refs": [] } },
+    "options": [
+      { "id": "keep", "kind": "keep", "effect": "none", "reason": "無法判斷" },
+      { "id": "replace", "kind": "replace", "effect": "changes_default", "reason": "證據不足" },
+      { "id": "remove", "kind": "remove", "effect": "changes_default", "reason": "證據不足" } ],
+    "chosen": null, "newEvidence": null, "lockRationale": null },
+  "observation": { "question": "呈現後是否交回", "metric": "呈現到交回的時間", "reopenWhen": "有效分母大於 0" },
+  "history": [
+    { "at": "2026-12-26T00:00:00Z", "from": null, "to": "SIGNAL", "reason": "建立" },
+    { "at": "2026-12-26T00:01:00Z", "from": "SIGNAL", "to": "TRIAGE", "reason": "分類" },
+    { "at": "2026-12-26T00:01:00Z", "from": "TRIAGE", "to": "ROOT_REVIEW", "reason": "完整審查" },
+    { "at": "2026-12-26T00:02:00Z", "from": "ROOT_REVIEW", "to": "OBSERVE_ONLY", "reason": "證據不足" }
+  ]
+}

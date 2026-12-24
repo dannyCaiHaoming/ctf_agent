@@ -275,6 +275,16 @@ export function findFlagsOrChallengeNames(text: string): string[] {
   return hits;
 }
 
+/**
+ * 工作包紀錄的檔名與逐行內容。回傳只有檔案序號、行號（檔名為 0）與規則碼：命中的名稱不能再由測試日誌外流。
+ * JSON 的 `\\uXXXX` 先還原，否則跳脫寫法可以避開比對。
+ */
+export function workRecordHits(files: ReadonlyArray<readonly [name: string, text: string]>): string[] {
+  const unescape = (text: string) => text.replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  return files.flatMap(([name, text], index) => [name, ...text.split('\n')]
+    .flatMap((line, i) => findFlagsOrChallengeNames(unescape(line)).length > 0 ? [`#${index + 1}:${i} name_or_flag`] : []));
+}
+
 // ---------- 檔案列舉 ----------
 
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'runs', 'external_labs', '.git', '__pycache__']);
@@ -454,6 +464,11 @@ describe('repo-boundaries: 真實倉庫', () => {
     expect(problems).toEqual([]);
   });
 
+  it('docs/superpowers/work/** 的檔名與內容不含旗標樣式字串與本機題目名稱', () => {
+    const files = ALL.filter((f) => f.startsWith('docs/superpowers/work/')).map((f) => [f, readFileSync(join(REPO, f), 'utf8')] as const);
+    expect(workRecordHits(files)).toEqual([]);
+  });
+
   it('tests/** 與 fixtures/** 只用保留範圍 IP、合成主機與佔位旗標', () => {
     const problems: string[] = [];
     for (const f of ALL.filter((x) => x.startsWith('tests/') || x.startsWith('fixtures/'))) {
@@ -612,6 +627,12 @@ describe('repo-boundaries: 純函式自檢', () => {
     expect(findBadHosts(`http://${dot(8, 8, 8, 8)}/`)).toEqual([dot(8, 8, 8, 8)]);
     const lookalike = ['notoracle', 'cloud.com'].join(''); // built at runtime so this file's own scan stays clean
     expect(findBadHosts(`https://${lookalike}`)).toEqual([lookalike]);
+  });
+
+  it('工作包紀錄：命中檔名、內容與跳脫寫法，訊息不含命中的名稱', () => {
+    const name = LOCAL_CHALLENGE_NAMES[0]!, escaped = `\\u${name.charCodeAt(0).toString(16).padStart(4, '0')}${name.slice(1)}`;
+    const hits = workRecordHits([['WP-20261226-01.json', '{\n"title": "合成"\n}'], [`${name}.json`, `a\n${name.toUpperCase()}\n${escaped}`], ['x', 'flag{synthetic-1}']]);
+    expect(hits).toEqual(['#2:0 name_or_flag', '#2:2 name_or_flag', '#2:3 name_or_flag', '#3:1 name_or_flag']);
   });
 
   it('旗標內容規則', () => {

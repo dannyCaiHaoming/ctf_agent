@@ -1,0 +1,17 @@
+{
+  "state": "READY", "level": "C",
+  "root": { "mode": "brief", "class": "implementation_error",
+    "premise": { "text": "原前提仍成立", "refs": ["docs/example.md:1"] }, "mismatch": { "text": "文件與程式不符", "refs": ["docs/example.md:9"] } },
+  "base": { "commit": "<commit>", "capturedAt": "2026-12-26T00:02:00Z", "workspace": "main", "entries": [] },
+  "scope": { "write": ["docs/example.md"], "read": [], "forbidden": ["product/**"], "taskKind": "process_docs",
+    "facts": { "boundaryChange": "no", "productMethodAssets": "no", "network": "no", "targetContact": "no", "challengeMaterials": "no",
+      "realModelCalls": "no", "containers": "no", "credentials": "no", "realRun": "no" }, "boundaryRationale": null },
+  "exposure": { "mode": "not_applicable", "reason": "只改文件" },
+  "history": [
+    { "at": "2026-12-26T00:00:00Z", "from": null, "to": "SIGNAL", "reason": "建立" },
+    { "at": "2026-12-26T00:01:00Z", "from": "SIGNAL", "to": "TRIAGE", "reason": "分類" },
+    { "at": "2026-12-26T00:01:00Z", "from": "TRIAGE", "to": "ROOT_REVIEW", "reason": "簡查" },
+    { "at": "2026-12-26T00:02:00Z", "from": "ROOT_REVIEW", "to": "DESIGN", "reason": "前提成立" },
+    { "at": "2026-12-26T00:03:00Z", "from": "DESIGN", "to": "READY", "reason": "C 級免審" }
+  ]
+}
