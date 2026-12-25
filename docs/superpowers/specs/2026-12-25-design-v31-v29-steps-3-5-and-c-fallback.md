@@ -1,6 +1,6 @@
 # V31：C 級回退與工作包派單、寫入、驗收命令
 
-**狀態（2026-12-25）：已依五輪 Codex 實作前審計修訂，結論為可進入實作；尚未實作，只做離線工具，不授權真實 run。**
+**狀態（2026-12-25）：已實作並通過無模型驗收（typecheck、build、npm test 92 檔／3,868 項，含 V32 整合）與 Gemini 4 Neon 實作後審計；只做離線工具，不授權真實 run。**
 
 ## 0. 範圍、依據與 Non-Goals
 
@@ -1114,6 +1114,14 @@ git diff --check
 - **批次全部依序執行：** 取代逐檔拆分歸屬。
 - **沒有 `--input` 的 `gate` 維持 V30 行為：** 進入 `EXPOSED` 時只執行五步中的前兩步。它沿用最後一筆 `history` 的時間，若在這個時間模擬消耗，之後才取得的合法授權會被誤判為時間錯誤。依審計建議補明：只有 `gate --input` 是正式轉移的一致性預演；並加入「授權晚於最後一筆 `history`、早於實際轉移」的正向案例。
 
+### 11.7 實作後審計（Gemini 4 Neon High）
+
+使用者因 Codex 額度耗盡授權 Gemini 4 Neon 做實作後審計。首輪 0 Blocker、4 Major（M1 重複 `record spec`／`record base` 空交易誤報；M2 `brief --input` 缺 `clock_backwards`；M3 `input_invalid: fallbackOf` 結束碼；M4 缺 `blocked` 鍵觸發 `internal_error`）與 4 Note（N1 `SIG-*.json` 檔名金鑰脫敏、N2 `blockersOf` 重用 `openBlockers`、N3 括號內反斜線、N4 `refetchCall` 審計 actor 重驗）全部修復並補反例；聚焦複核確認全部已解、無新阻塞，結論**可接受**。
+
 ## 12. 實作與驗收結果
 
-尚未實作。
+- 提交：規格 `71189c70`；實作 `d634607a`；本驗收收尾為本文件所在提交（已 rebase 於 `a38129ac` V32 之上）。
+- 主控獨立驗收（2026-12-25）：`npm run check`（92 檔／3,868 項）、`npm run devloop -- status --json`（含首個工作包，exit 0）、`devloop -- leak-scan`（exit 0；歷史文件含題名 59）、`devloop -- index --check`（exit 0；歷史列只報告）、`git diff --check` 全部通過；三支 Python self-test 通過；未調高 lint 基線。
+- 實作後獨立審計：Gemini 4 Neon High 首輪 4 Major／4 Note 全部修復後聚焦確認可接受；V29 §12 與 `record.ts` 逐字核對測試通過。
+- 首個工作包 `WP-20261225-01`：`OBSERVE_ONLY`、訊號帳本 8 筆歷史補丁（另含兩筆共用同一提交）與自動 `review`、量測 `unknown`，無虛構審計／驗收／曝露。
+- 邊界：只做離線工具與合成測試；真實模型回退品質、實際派單流程、遠端 CI、跨檔案系統實際掛載與所有曝露狀態仍為未驗證；曝露狀態維持未曝露。

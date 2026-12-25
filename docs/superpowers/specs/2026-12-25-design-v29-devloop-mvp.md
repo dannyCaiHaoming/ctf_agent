@@ -1,6 +1,6 @@
 # V29：開發流程規則統一與工作包紀錄
 
-**狀態（2026-12-25）：已實作步驟 1、2 並通過無模型驗收（typecheck、build、npm test 89 檔／3,442 項）、V30 加固與 Gemini 4 Neon 實作後審計；步驟 3–5 後續，尚非完整工作流；真實 run 未驗證。**
+**狀態（2026-12-25）：步驟 1–5 已全部實作並通過無模型驗收（typecheck、build、npm test 92 檔／3,868 項，含 V30／V32）與 Gemini 4 Neon 實作後審計；步驟 3–5 由 V31 完成 C 級回退與工具；真實 run 未驗證。**
 
 ## 0. 範圍、依據與 Non-Goals
 
@@ -1273,4 +1273,5 @@ export function lockOf(signal: Signal, self?: string): Lock {
 - 實作後獨立審計：Gemini 4 Neon High 發現 3 Blocker、3 Major，全部修正後聚焦複核可接受；之後再加強已提交 `landed` 凍結與未驗收回歸，主控重跑全套通過。
 - 觀察到的既有偶發失敗：`tests/contract/eval-diagnostics.test.ts` 偶發 1 ms 時序差異；未修改該測試，重跑通過並記錄。
 - V30 加固（`2ec56c6f` 與 V30 B）：依 Codex 延遲覆核 14 項修正並同步本規格（逐筆實作與回退、設計審計綁定、`docs/gates` 不讀內容、`landed`/`exposures` 配對、刪除摘要、A1/A2 等）；Gemini 實作後審計無 Blocker／Major、可接受；全套 89 檔／3,442 項通過。
-- 邊界：本輪只完成步驟 1、2；`brief`、`record`、`verify`、回退 gate、首個工作包回填、`leak-scan`、`index` 仍為後續。遠端 CI、`codex.sh` 真實型號探測、`implementer-high` 實際派單與工作包流程降低返工／再現率的效益皆未驗證。
+- V31 完成步驟 3–5（`brief`、`record`、`verify`、回退 gate 含 C 級回退、首個工作包回填、`leak-scan`、`index`）；Gemini 實作後審計 4 Major／4 Note 修復後可接受；整合 V32 後全套 92 檔／3,868 項通過。
+- 邊界：步驟 1–5 的離線契約已完成；`brief`、`record`、`verify`、回退 gate、首個工作包回填、`leak-scan`、`index` 仍為後續。遠端 CI、`codex.sh` 真實型號探測、`implementer-high` 實際派單與工作包流程降低返工／再現率的效益皆未驗證。
