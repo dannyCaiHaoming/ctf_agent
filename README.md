@@ -208,7 +208,7 @@ sequenceDiagram
 ## 7. 開發方式
 
 - **工程模式與實驗模式分開**：預設在工程模式下開發 harness（源碼、測試、設計、文檔與不操作題目的本地驗證）；需要連接題目服務或啟動真實求解時改用實驗模式，先由用戶給出對象、環境、用途與 token 預算。
-- **思考與實現分模型**：需求判斷、design、plan、驗收由主 session 完成；按已定 plan 改代碼與測試時，A、B 級交 `implementer-high`（`claude-sonnet-5-6`），C 級交 `implementer`（`claude-sonnet-5-6`），分級與中斷處置見 [開發手冊](docs/multi-model-arch-dev-workflow.md)。用戶明說用 codex 時才改用 codex 對應型號（見 [`CLAUDE.md`](CLAUDE.md)）。
+- **思考與實現分模型**：需求判斷、design、plan、驗收由主 session 完成；按已定 plan 改代碼與測試時，A、B 級交 `implementer-high`（`claude-sonnet-5-6`），C 級交 `implementer`（`claude-sonnet-5-6`），問題排查、分級與中斷處置見 [開發手冊](docs/multi-model-arch-dev-workflow.md)。用戶明說用 codex 時才改用 codex 對應型號（見 [`CLAUDE.md`](CLAUDE.md)）。
 - **分層驗證陳述**：fixture／stub 全綠只證明工程鏈路；解題能力、模型遵循與發布形態只認對應層次的真實證據。
 
 ---
