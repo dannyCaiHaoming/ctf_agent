@@ -4,14 +4,15 @@ import { readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ZodError, ZodIssue } from 'zod';
-import { attribute, digestOf, keepsEveryLine, readInside, readRegular, sha256, specDigest, WORK_DIR, Workspace, type Change } from './digest.js';
-import { gate, ledgerRewrites, periodOf, STALE_CODES, type Facts, type Problem, type WorkspaceFacts } from './gate.js';
+import { attribute, digestOf, keepsEveryLine, landedAcceptance, readInside, readRegular, sha256, specDigest, WORK_DIR, Workspace, type Change } from './digest.js';
+import { gate, ledgerRewrites, orphanProblems, periodOf, STALE_CODES, type Facts, type Problem, type WorkspaceFacts } from './gate.js';
 import { DevloopError, Git, type TreeEntry } from './git.js';
 import { parsePolicy, type Policy } from './policy.js';
-import { Draft, lockOf, Signal, State, WorkRecord } from './record.js';
+import { designOf, DesignDraft, Draft, lockOf, Signal, State, WorkRecord } from './record.js';
 
 const SIGNAL_DIR = `${WORK_DIR}/signals`, SPEC_DIR = 'docs/superpowers/specs', LOCAL_DIR = '.devloop';
 const WP = /^WP-\d{8}-\d{2}$/, SIG = /^SIG-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const POLICY_FILE = 'scripts/devloop/policy.json';
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 // ---------- 參數 ----------
@@ -97,6 +98,7 @@ class Context {
   readonly head: string;
   readonly policy: Policy;
   readonly policyDigest: string;
+  private readonly policyAt = new Map<string, readonly [digest: string, policy: Policy] | undefined>();
   readonly signals: Loaded<Signal>;
   readonly records: Loaded<WorkRecord>;
   private headTree?: Map<string, TreeEntry>;
@@ -107,7 +109,7 @@ class Context {
     this.git = new Git(root);
     this.head = this.git.head();
     this.workspace = new Workspace(root, this.git);
-    const file = 'scripts/devloop/policy.json', bytes = readRegular(root, file);
+    const file = POLICY_FILE, bytes = readRegular(root, file);
     if (!bytes) throw new DevloopError('file_missing', file);
     const source = parseJson(bytes.content, file);
     try { this.policy = parsePolicy(JSON.stringify(source)); } catch { throw new DevloopError('policy_invalid', file); }
@@ -165,6 +167,28 @@ class Context {
     return parsed.data.events;
   }
 
+  /** 某個提交上的政策。查不到或不符合現行結構時不列為候選：相關呼叫會因政策不明而被拒，不猜測。 */
+  private committedPolicy(commit: string) {
+    if (!this.policyAt.has(commit)) {
+      const tree = commit === this.head ? this.tree() : this.git.resolve(commit) === undefined ? undefined : this.git.tree(commit), entry = tree?.get(POLICY_FILE);
+      let found: readonly [string, Policy] | undefined;
+      if (entry) try { const source = parseJson(this.git.blob(entry.oid), POLICY_FILE); found = [digestOf(source), parsePolicy(JSON.stringify(source))]; } catch { /* 不是有效政策 */ }
+      this.policyAt.set(commit, found);
+    }
+    return this.policyAt.get(commit);
+  }
+  private policies(record: WorkRecord): Map<string, Policy> {
+    const committed = [this.head, ...(record.base ? [record.base.commit] : [])].flatMap(commit => { const found = this.committedPolicy(commit); return found ? [found] : []; });
+    return new Map([...committed, [this.policyDigest, this.policy]]);
+  }
+  private landedContent({ landed, base }: WorkRecord): ReturnType<Facts['landedContent']> {
+    if (!landed || !base || this.git.resolve(landed.commit) === undefined) return null;
+    const earlier = base.entries.length > 0;
+    if (earlier && this.git.resolve(base.commit) === undefined) return { problem: { code: 'history_unavailable', at: 'base.commit' } };
+    const found = landedAcceptance(this.git.tree(landed.commit), earlier ? this.git.tree(base.commit) : new Map(), base.entries);
+    return 'conflict' in found ? { problem: { code: 'landed_content', at: found.conflict } } : found;
+  }
+
   spec(path: string): string { return specDigest(readInside(this.root, SPEC_DIR, path).toString('utf8')); }
 
   private workspaceFacts(record: WorkRecord): WorkspaceFacts {
@@ -186,7 +210,7 @@ class Context {
       try { current = this.spec(spec.path); } catch (error) { if (!(error instanceof DevloopError) || error.code !== 'file_missing') throw error; }
     }
     return {
-      policy: this.policy, policyDigest: this.policyDigest, specDigest: current, baseAncestry,
+      policy: this.policy, policyDigest: this.policyDigest, policies: this.policies(record), specDigest: current, baseAncestry, landedContent: () => this.landedContent(record),
       workspace: baseAncestry === 'yes' ? this.workspaceFacts(record) : null,
       containsLanded: commit => landed ? this.git.ancestry(landed.commit, commit === 'HEAD' ? this.head : commit) : 'unavailable',
       signals: this.signals.valid, committedEvents: new Map(record.signals.map(s => [s.id, this.committedEvents(s.id)])),
@@ -227,7 +251,7 @@ function runGate(ctx: Context, id: string, target: State): Result {
 function runDigest(ctx: Context, command: Extract<Command, { name: 'digest' }>, now: Date): Result {
   const out: Record<string, unknown> = {
     acceptance: ctx.acceptance(), policy: ctx.policyDigest,
-    base: { commit: ctx.head, capturedAt: utcSeconds(now), workspace: isMainWorkspace(ctx.root) ? 'main' : 'worktree', entries: ctx.changesFrom(ctx.head).changes }
+    base: { commit: ctx.head, capturedAt: utcSeconds(now), entries: ctx.changesFrom(ctx.head).changes }
   };
   if (command.id !== undefined) {
     const file = recordFile(command.id), raw = ctx.records.raw.get(command.id);
@@ -236,6 +260,8 @@ function runDigest(ctx: Context, command: Extract<Command, { name: 'digest' }>, 
     if (!draft.success) return { code: 2, lines: structureProblems(draft.error, file).map(show) };
     out.spec = draft.data.spec ? ctx.spec(draft.data.spec.path) : null;
     out.scope = draft.data.scope ? digestOf(draft.data.scope) : null;
+    const design = DesignDraft.safeParse(raw);
+    out.design = design.success ? digestOf(designOf(design.data)) : null;
   }
   if (command.body !== undefined) {
     // 檔名由使用者給定，讀取失敗時不回顯。
@@ -244,8 +270,6 @@ function runDigest(ctx: Context, command: Extract<Command, { name: 'digest' }>, 
   return { code: 0, lines: [JSON.stringify(out, null, 2)] };
 }
 const utcSeconds = (now: Date) => `${now.toISOString().slice(0, 19)}Z`;
-/** 附加的工作區以 `.git` 檔案指回主倉庫。 */
-const isMainWorkspace = (root: string) => readdirSync(root, { withFileTypes: true }).some(entry => entry.name === '.git' && entry.isDirectory());
 
 const count = <T>(items: readonly T[], test: (item: T) => boolean) => items.filter(test).length;
 /** 分母為 0 時沒有比率可言；寫 0 會被誤讀成沒有再現或審計全部不成立。 */
@@ -269,7 +293,7 @@ export function metrics(records: readonly WorkRecord[], signals: readonly Signal
     recurrence: ratio(count(exposures, e => e.recurred > 0), exposures.length), awaitingExposure: waiting,
     pendingPatches: Object.fromEntries(signals.map(s => [s.id, lockOf(s).pendingPatches.length])),
     auditFixed: ratio(count(blockers, d => d === 'fixed'), blockers.length), outcomes, fallbacks: count(calls, c => c.fallbackOf !== null),
-    rework: count(history, h => (h.from === 'VERIFY' || h.from === 'POST_AUDIT') && (h.to === 'IMPLEMENT' || h.to === 'DESIGN'))
+    rework: count(history, h => (h.from === 'VERIFY' || h.from === 'POST_AUDIT' || h.from === 'ACCEPTED_OFFLINE') && (h.to === 'IMPLEMENT' || h.to === 'DESIGN'))
   };
 }
 
@@ -292,6 +316,9 @@ function runStatus(ctx: Context, json: boolean, now: Date): Result {
     const problems = attempt(record.id, () => gate(record, ctx.facts(record), false));
     return { id: record.id, state: record.state, level: record.level, blockedFrom: record.blocked?.from ?? null, stale: [...new Set(problems.map(p => p.code).filter(code => STALE_CODES.includes(code)))], problems };
   });
+  // 本身有錯誤的紀錄已在上面列出，不再把它的事件當成找不到主人；紀錄自己報過的也不重複。
+  const seen = new Set(rows.flatMap(row => row.problems.map(show)));
+  ledgers.push(...orphanProblems(signals, ctx.records.valid, owner => !ctx.records.problems.some(p => p.at?.split('#')[0] === recordFile(owner))).filter(problem => !seen.has(show(problem))));
   const locks = signals.map(s => ({ id: s.id, ...lockOf(s) })), measured = metrics(records, signals, now);
   const code = errors.length > 0 ? 2 : ledgers.length > 0 || rows.some(row => row.problems.length > 0) ? 1 : 0;
   if (json) return { code, report: true, lines: [JSON.stringify({ errors, ledgers, records: rows, signals: locks, metrics: measured }, null, 2)] };

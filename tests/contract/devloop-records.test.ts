@@ -1,15 +1,16 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { workFiles } from '../../scripts/devloop/digest.js';
 import { Signal, WorkRecord } from '../../scripts/devloop/record.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 // V29 §5.3：入庫的工作包紀錄與訊號帳本，結構必須有效，且不含本機路徑、端點、會話編號、旗標或憑證。
 // 紀錄由人工填寫，所以 CI 要在任何紀錄出現之前就有這些規則。失敗訊息只有檔案序號、行號與規則碼：
 // 命中的內容正是不該外流的東西，不能再被測試日誌印一次。題目名稱的檢查在 repo-boundaries.test.ts。
-const HERE = dirname(fileURLToPath(import.meta.url)), WORK = join(resolve(HERE, '../..'), 'docs/superpowers/work');
+const HERE = dirname(fileURLToPath(import.meta.url)), REPO = resolve(HERE, '../..'), WORK_DIR = 'docs/superpowers/work';
 const temp = useTempCleanup();
 const MAX_TEXT = 2000;
 
@@ -37,15 +38,13 @@ function scan(content: string): string[] {
   return [...new Set([...strings, ...lines].flatMap(([line, text]) => rulesHit(text).map(code => `${line} ${code}`)))];
 }
 
-function check(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  const files = readdirSync(dir, { withFileTypes: true, recursive: true }).filter(entry => !entry.isDirectory())
-    .map(entry => ({ regular: entry.isFile(), path: join(entry.parentPath, entry.name) })).sort((a, b) => a.path < b.path ? -1 : 1);
-  return files.flatMap(({ regular, path }, index) => {
-    const at = `#${index + 1}`, name = path.slice(dir.length + 1), kind = /^(signals\/)?((?:WP|SIG)-[\w-]+)\.json$/.exec(name);
+/** 列舉與讀取都交給 `workFiles()`：連結、特殊檔案與不可讀的項目沒有內容，也不會被跟隨。空名稱表示工作目錄本身。 */
+function check(root: string): string[] {
+  return workFiles(root).flatMap(({ name, content: bytes }, index) => {
+    const at = name === '' ? '#0' : `#${index + 1}`, kind = /^(signals\/)?((?:WP|SIG)-[\w-]+)\.json$/.exec(name);
     const problems = rulesHit(name).map(code => `${at}:0 ${code}`);
-    if (!regular) return [...problems, `${at}:0 not_a_file`];
-    const content = readFileSync(path, 'utf8');
+    if (!bytes) return [...problems, `${at}:0 not_a_file`];
+    const content = bytes.toString('utf8');
     problems.push(...scan(content).map(hit => `${at}:${hit}`));
     if (!kind) return [...problems, `${at}:0 unexpected_file`];
     let value: unknown;
@@ -58,22 +57,27 @@ function check(dir: string): string[] {
 }
 
 describe('devloop records: committed files', () => {
-  it('every record and ledger is valid and free of private data', () => expect(check(WORK)).toEqual([]));
+  it('every record and ledger is valid and free of private data', () => expect(check(REPO)).toEqual([]));
+  it('V29 §12 is the record definition, word for word', () => {
+    const spec = readFileSync(join(REPO, 'docs/superpowers/specs/2026-12-25-design-v29-devloop-mvp.md'), 'utf8'), section = spec.slice(spec.indexOf('\n## 12. ')), blocks = [...section.slice(0, section.indexOf('\n## 13. ')).matchAll(/^```ts\n([\s\S]*?)^```$/gm)];
+    expect(blocks.map(block => block[1])).toEqual([readFileSync(join(REPO, 'scripts/devloop/record.ts'), 'utf8')]);
+  });
 });
 
 describe('devloop records: self-check', () => {
   const initial = readFileSync(join(HERE, 'helpers/devloop-fixtures/initial.json'), 'utf8');
   const withTitle = (title: string) => JSON.stringify({ ...JSON.parse(initial) as object, title }, null, 2);
   const ledger = JSON.stringify({ schema: 1, id: 'SIG-synthetic-gap', title: '合成', definition: { signal: '合成', denominator: '合成' }, events: [] });
+  /** 只含工作目錄的合成倉庫根目錄。 */
   const tree = (files: Record<string, string>) => {
-    const dir = join(temp.tempDir('devloop-records-'), 'work');
+    const root = temp.tempDir('devloop-records-'), dir = join(root, WORK_DIR);
     for (const [name, text] of Object.entries(files)) { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), text); }
-    return dir;
+    return root;
   };
 
   it('accepts synthetic records, and every fixture text', () => {
     expect(check(tree({ 'WP-20261226-01.json': initial, 'signals/SIG-synthetic-gap.json': ledger }))).toEqual([]);
-    expect(check(join(temp.tempDir('devloop-none-'), 'work'))).toEqual([]);
+    expect(check(temp.tempDir('devloop-none-'))).toEqual([]);
     for (const name of readdirSync(join(HERE, 'helpers/devloop-fixtures'))) expect(scan(readFileSync(join(HERE, 'helpers/devloop-fixtures', name), 'utf8')), name).toEqual([]);
   });
   it('ordinary wording is not a leak', () => {
@@ -102,8 +106,32 @@ describe('devloop records: self-check', () => {
     expect(check(tree({ 'WP-20261226-01.json': withTitle('') }))).toEqual(['#1:0 structure_invalid']);
     expect(check(tree({ 'WP-20261226-02.json': initial }))).toEqual(['#1:0 id_mismatch']);
     expect(check(tree({ 'notes.md': '合成', 'signals/WP-20261226-01.json': initial }))).toEqual(['#1:0 unexpected_file', '#2:0 structure_invalid']);
-    const dir = tree({ 'WP-20261226-01.json': initial });
-    symlinkSync('WP-20261226-01.json', join(dir, 'WP-20261226-02.json'));
-    expect(check(dir)).toEqual(['#2:0 not_a_file']);
+    const root = tree({ 'WP-20261226-01.json': initial });
+    symlinkSync('WP-20261226-01.json', join(root, WORK_DIR, 'WP-20261226-02.json'));
+    expect(check(root)).toEqual(['#2:0 not_a_file']);
+  });
+
+  describe('nothing outside the repository is listed or read', () => {
+    const LEAK = '/home/someone/notes', outside = () => { const dir = temp.tempDir('devloop-outside-'); writeFileSync(join(dir, 'SIG-outside.json'), LEAK); return dir; };
+    it('a linked file and a linked directory each give one entry without content', () => {
+      const root = tree({ 'WP-20261226-01.json': initial }), dir = outside();
+      symlinkSync(join(dir, 'SIG-outside.json'), join(root, WORK_DIR, 'WP-20261226-02.json'));
+      symlinkSync(dir, join(root, WORK_DIR, 'signals'));
+      expect(workFiles(root).map(({ name, content }) => [name, content !== undefined])).toEqual([['WP-20261226-01.json', true], ['WP-20261226-02.json', false], ['signals', false]]);
+      expect(check(root)).toEqual(['#2:0 not_a_file', '#3:0 not_a_file']);
+    });
+    it('a link at or above the work directory stops there', () => {
+      for (const depth of [1, 2, 3]) {
+        const root = tree({ 'signals/SIG-outside.json': LEAK }), at = join(root, WORK_DIR.split('/').slice(0, depth).join('/')), moved = join(temp.tempDir('devloop-moved-'), 'x');
+        renameSync(at, moved);
+        symlinkSync(moved, at);
+        expect(check(root), String(depth)).toEqual(['#0:0 not_a_file']);
+      }
+    });
+    it.skipIf(process.platform !== 'linux' || process.getuid?.() === 0)('unreadable files and directories are reported, not skipped', () => {
+      const root = tree({ 'WP-20261226-01.json': initial, 'signals/SIG-synthetic-gap.json': ledger }), file = join(root, WORK_DIR, 'WP-20261226-01.json'), dir = join(root, WORK_DIR, 'signals');
+      chmodSync(file, 0); chmodSync(dir, 0);
+      try { expect(check(root)).toEqual(['#1:0 not_a_file', '#2:0 not_a_file']); } finally { chmodSync(dir, 0o755); chmodSync(file, 0o644); }
+    });
   });
 });

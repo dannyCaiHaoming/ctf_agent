@@ -1,15 +1,15 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { acceptanceDigest, attribute, canonical, digestOf, keepsEveryLine, sha256, specDigest, type AcceptanceEntry } from '../../scripts/devloop/digest.js';
-import { fallbackProblems, gate, intersects, ledgerRewrites, type Facts } from '../../scripts/devloop/gate.js';
-import type { Ancestry } from '../../scripts/devloop/git.js';
+import { acceptanceDigest, attribute, canonical, digestOf, keepsEveryLine, sha256, specDigest, Workspace, type AcceptanceEntry } from '../../scripts/devloop/digest.js';
+import { fallbackProblems, gate, intersects, ledgerRewrites, orphanProblems, type Facts } from '../../scripts/devloop/gate.js';
+import { Git, type Ancestry } from '../../scripts/devloop/git.js';
 import { execute, metrics, parseArgs } from '../../scripts/devloop/main.js';
 import { loadPolicy } from '../../scripts/devloop/policy.js';
-import { EDGES, lockOf, openBlockers, Signal, State, WorkRecord, type Audit, type Call } from '../../scripts/devloop/record.js';
+import { designOf, EDGES, lockOf, openBlockers, Signal, State, WorkRecord, type Audit, type Call } from '../../scripts/devloop/record.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 // V29 §6.1：工作包紀錄、摘要、gate 與命令列。需要 Git 的案例都在臨時倉庫；標題、呼叫與路徑全是合成值。
@@ -31,11 +31,17 @@ type Case = keyof typeof LAYERS;
 /** 每一層整欄取代前一層，不是合併修補：null 在這裡是值。 */
 function record(name: Case, marks: Marks = {}): WorkRecord {
   const layers = LAYERS[name], merge = (m: Marks) => Object.assign({}, ...layers.map(layer => part(layer, m))) as WorkRecord;
-  const scope = merge(marks).scope;
-  return merge({ ...(scope ? { scope: digestOf(scope) } : {}), ...marks });
+  const first = merge(marks);
+  return merge({ ...(first.scope ? { scope: digestOf(first.scope) } : {}), design: digestOf(designOf(first)), ...marks });
 }
 type Edit<T = WorkRecord> = (value: T) => void;
-const edited = (name: Case, edit: Edit): WorkRecord => { const value = record(name); edit(value); return value; };
+/** 案例預設審計看過修改後的內容：仍帶著原 `designDigest` 的審計跟著更新，讓每個案例只有一個變因。要測審計之後才改，另行修改結果。 */
+const edited = (name: Case, edit: Edit): WorkRecord => {
+  const value = record(name), before = digestOf(designOf(value));
+  edit(value);
+  for (const audit of value.audits) if (audit.designDigest === before) audit.designDigest = digestOf(designOf(value));
+  return value;
+};
 const codesOf = (value: unknown): string[] => { const parsed = WorkRecord.safeParse(value); return parsed.success ? [] : parsed.error.issues.map(issue => issue.message); };
 const at = (minute: number) => `2026-12-26T00:${String(minute).padStart(2, '0')}:00Z`;
 const moved = (r: WorkRecord, minute: number, ...states: State[]) => { for (const to of states) { r.history.push({ at: at(minute), from: r.state, to, reason: '合成' }); r.state = to; } };
@@ -43,7 +49,7 @@ const SPEC = h('spec'), POLICY = h('policy');
 
 type Authorization = WorkRecord['authorizations'][number];
 const authorization = (r: WorkRecord, kind: Authorization['kind'], over: Partial<Omit<Authorization, 'binds'>> & { binds?: Partial<Authorization['binds']> } = {}): Authorization => ({
-  id: 1, kind, at: at(6), grantedBy: 'user', evidence: '使用者確認', covers: kind === 'fallback' ? ['boundary'] : [], consumedAt: null,
+  id: 1, kind, at: at(kind === 'boundary_change' ? 2 : 6), grantedBy: 'user', evidence: '使用者確認', covers: kind === 'fallback' ? ['boundary'] : [], consumedAt: null,
   run: kind === 'real_run' ? { purpose: '驗證', object: '合成對象', environment: '本機', provider: 'synthetic', model: 'synthetic', tokenBudget: 1, maxRuns: 1 } : null, ...over,
   binds: { workPackage: r.id, specDigest: r.spec?.digest ?? null, scopeDigest: digestOf(r.scope), callSeq: kind === 'fallback' ? 2 : null, ...over.binds }
 });
@@ -69,15 +75,15 @@ describe('devloop record: structure', () => {
     ['選了不存在的方案', 'full', r => { if (r.root?.mode === 'full') r.root.chosen = 'none'; }, 'root_chosen'],
     ['證據不足仍選方案', 'full', r => { if (r.root?.mode === 'full') r.root.class = 'insufficient_evidence'; }, 'root_no_design'],
     ['重複訊號', 'initial', r => { r.signals.push(r.signals[0]!); }, 'duplicate'],
-    ['驗收前就填 landed', 'full', r => { r.landed = { commit: 'a'.repeat(40), at: at(9) }; }, 'landed_state'],
-    ['從未驗收的 OBSERVE_ONLY 填 landed', 'observe', r => { r.landed = { commit: 'a'.repeat(40), at: at(30) }; }, 'landed_state'],
-    ['從未驗收的 EXTERNAL_GAP 填 landed', 'observe', r => { r.history.at(-1)!.to = 'EXTERNAL_GAP'; r.state = 'EXTERNAL_GAP'; r.observation = null; r.landed = { commit: 'a'.repeat(40), at: at(30) }; }, 'landed_state'],
-    ['從未驗收的 CLOSED_NO_CHANGE 填 landed', 'initial', r => { moved(r, 1, 'TRIAGE', 'CLOSED_NO_CHANGE'); r.landed = { commit: 'a'.repeat(40), at: at(30) }; }, 'landed_state'],
-    ['驗收後退回設計再改為觀察，仍帶 landed', 'accepted', r => { moved(r, 20, 'BLOCKED_USER', 'DESIGN', 'ROOT_REVIEW', 'OBSERVE_ONLY'); r.observation = { question: 'x', metric: 'x', reopenWhen: 'x' }; r.landed = { commit: 'a'.repeat(40), at: at(30) }; }, 'landed_state'],
-    ['landed 早於驗收', 'accepted', r => { r.landed = { commit: 'a'.repeat(40), at: at(7) }; }, 'landed_before_accepted'],
+    ['驗收前就填 landed', 'full', r => { r.landed = { commit: 'a'.repeat(40), at: at(9), verification: 1 }; }, 'landed_state'],
+    ['從未驗收的 OBSERVE_ONLY 填 landed', 'observe', r => { r.landed = { commit: 'a'.repeat(40), at: at(30), verification: 1 }; }, 'landed_state'],
+    ['從未驗收的 EXTERNAL_GAP 填 landed', 'observe', r => { r.history.at(-1)!.to = 'EXTERNAL_GAP'; r.state = 'EXTERNAL_GAP'; r.observation = null; r.landed = { commit: 'a'.repeat(40), at: at(30), verification: 1 }; }, 'landed_state'],
+    ['從未驗收的 CLOSED_NO_CHANGE 填 landed', 'initial', r => { moved(r, 1, 'TRIAGE', 'CLOSED_NO_CHANGE'); r.landed = { commit: 'a'.repeat(40), at: at(30), verification: 1 }; }, 'landed_state'],
+    ['驗收後退回設計再改為觀察，仍帶 landed', 'accepted', r => { moved(r, 20, 'BLOCKED_USER', 'DESIGN', 'ROOT_REVIEW', 'OBSERVE_ONLY'); r.observation = { question: 'x', metric: 'x', reopenWhen: 'x' }; r.landed = { commit: 'a'.repeat(40), at: at(30), verification: 1 }; }, 'landed_state'],
+    ['landed 早於驗收', 'accepted', r => { r.landed = { commit: 'a'.repeat(40), at: at(7), verification: 1 }; }, 'landed_before_accepted'],
     ['pending 帶結束時間', 'accepted', r => { Object.assign(r.calls[1]!, { outcome: 'pending' }); }, 'call_pending'],
     ['非 pending 缺 workspace.after', 'accepted', r => { r.calls[1]!.workspace.after = null; }, 'call_pending'],
-    ['拒絕而無理由', 'blocked', r => { r.calls[1]!.outcomeEvidence = null; }, 'call_evidence'],
+    ['拒絕而無理由', 'blocked', r => { Object.assign(r.calls[1]!, { endedAt: at(6), outcome: 'safety_refusal', termination: 'cancel_confirmed', workspace: { before: h('tree-0'), after: h('tree-0'), residue: 'clean' } }); }, 'call_evidence'],
     ['結束早於開始', 'accepted', r => { r.calls[1]!.endedAt = at(4); }, 'call_time'],
     ['驗收結束早於開始', 'accepted', r => { r.verifications[0]!.endedAt = at(6); }, 'verification_time'],
     ['自審', 'accepted', r => { r.audits[0]!.reviewer = 'gemini-4-neon'; }, 'audit_self'],
@@ -90,6 +96,16 @@ describe('devloop record: structure', () => {
     ['驗收指向審計呼叫', 'accepted', r => { r.verifications[0]!.implementSeq = 1; }, 'ref_call'],
     ['回退指向審計呼叫', 'accepted', r => { Object.assign(r.calls[1]!, { fallbackOf: 1, priorOutcomeDisclosed: true }); }, 'ref_call'],
     ['回退未註明前次結果', 'accepted', r => { r.calls[1]!.fallbackOf = 1; }, 'call_fallback'],
+    ['同一審計以同編號先 open 再 fixed', 'accepted', r => { r.audits[0]!.findings = [finding('open'), finding('fixed')]; }, 'audit_finding_duplicate'],
+    ['確認審計重用原呼叫', 'accepted', r => { r.audits.push({ ...r.audits[0]!, id: 2, confirms: 1 }); }, 'audit_call_order'],
+    ['確認審計引用較早的呼叫', 'accepted', r => { const { seq } = auditCall(r); r.audits[0]!.callSeq = seq; r.audits.push({ ...r.audits[0]!, id: 2, callSeq: 1, confirms: 1 }); }, 'audit_call_order'],
+    ['呼叫開始時間倒退', 'accepted', r => { auditCall(r, { startedAt: at(4) }); }, 'call_order'],
+    ['兩筆實作重疊', 'accepted', r => { r.calls[1]!.endedAt = at(8); call(r, { startedAt: at(7), endedAt: at(9) }); }, 'call_overlap'],
+    ['前一筆仍為 pending 就再派實作', 'blocked', r => { call(r, { startedAt: at(7) }); }, 'call_overlap'],
+    ['未確認停止就再派實作', 'accepted', r => { r.calls[1]!.termination = 'cancel_unconfirmed'; call(r, { termination: 'ended' }); }, 'call_overlap'],
+    ['沒有改變行為卻要等曝露', 'brief', r => { r.exposure = { mode: 'signals' }; }, 'exposure_effect'],
+    ['選了不改變行為的方案卻要等曝露', 'full', r => { if (r.root?.mode === 'full') for (const option of r.root.options) option.effect = 'none'; }, 'exposure_effect'],
+    ['landed 引用不存在的驗收', 'accepted', r => { r.landed = { commit: 'a'.repeat(40), at: at(9), verification: 2 }; }, 'ref_verification'],
   ])('rejects %s', (_label, name, edit, code) => expect(codesOf(edited(name, edit))).toContain(code));
 
   it.each<[string, Case, (r: any) => void]>([
@@ -98,6 +114,11 @@ describe('devloop record: structure', () => {
     ['unavailable 帶計數', 'accepted', r => { r.calls[0].usage.input = 0; }],
     ['時間帶小數秒', 'accepted', r => { r.calls[1].endedAt = '2026-12-26T00:06:00.5Z'; }],
     ['時間帶時區位移', 'accepted', r => { r.calls[1].endedAt = '2026-12-26T00:06:00+08:00'; }],
+    ['手填工作區的舊格式', 'full', r => { r.base.workspace = 'worktree'; }],
+    ['以空的 refs 表示沒有新證據', 'full', r => { r.root.newEvidence = { text: '合成', refs: [] }; }],
+    ['簡查沒有說明效果', 'brief', r => { delete r.root.effect; }],
+    ['只計路徑的項目帶物件編號', 'full', r => { r.base.entries[0].kind = 'listed'; }],
+    ['檔案項目沒有物件編號', 'full', r => { r.base.entries[0].oid = null; }],
     ['notChecked 為空', 'accepted', r => { r.audits[0].notChecked = []; }],
     ['非法編號', 'initial', r => { r.id = 'WP-1'; }],
     ['方案少於三個', 'full', r => { r.root.options.pop(); }],
@@ -153,7 +174,7 @@ describe('devloop record: transitions', () => {
       ROOT_REVIEW: ['DESIGN', 'OBSERVE_ONLY', 'EXTERNAL_GAP', 'CLOSED_NO_CHANGE', 'BLOCKED_USER'], DESIGN: ['ROOT_REVIEW', 'AUDIT', 'READY', 'BLOCKED_USER'],
       AUDIT: ['DESIGN', 'READY', 'BLOCKED_USER'], READY: ['DESIGN', 'IMPLEMENT', 'BLOCKED_USER'], IMPLEMENT: ['DESIGN', 'VERIFY', 'BLOCKED_USER'],
       VERIFY: ['DESIGN', 'IMPLEMENT', 'POST_AUDIT', 'ACCEPTED_OFFLINE', 'BLOCKED_USER'], POST_AUDIT: ['DESIGN', 'IMPLEMENT', 'ACCEPTED_OFFLINE', 'BLOCKED_USER'],
-      ACCEPTED_OFFLINE: ['VERIFY', 'AWAITING_EXPOSURE', 'BLOCKED_USER'], AWAITING_EXPOSURE: ['EXPOSED', 'BLOCKED_USER'], EXPOSED: ['AWAITING_EXPOSURE', 'CONFIRMED', 'RECURRED', 'BLOCKED_USER'],
+      ACCEPTED_OFFLINE: ['DESIGN', 'IMPLEMENT', 'VERIFY', 'AWAITING_EXPOSURE', 'BLOCKED_USER'], AWAITING_EXPOSURE: ['EXPOSED', 'BLOCKED_USER'], EXPOSED: ['AWAITING_EXPOSURE', 'CONFIRMED', 'RECURRED', 'BLOCKED_USER'],
       CONFIRMED: [], RECURRED: [], OBSERVE_ONLY: ['ROOT_REVIEW', 'CLOSED_NO_CHANGE', 'BLOCKED_USER'], EXTERNAL_GAP: ['ROOT_REVIEW', 'CLOSED_NO_CHANGE', 'BLOCKED_USER'],
       CLOSED_NO_CHANGE: [], BLOCKED_USER: ['DESIGN', 'CLOSED_NO_CHANGE'],
     });
@@ -175,11 +196,11 @@ describe('devloop record: transitions', () => {
   });
 
   it('landed is required for the exposure period, forbids going back, and not_applicable never awaits exposure', () => {
-    const landed = { commit: 'a'.repeat(40), at: at(9) };
+    const landed = { commit: 'a'.repeat(40), at: at(9), verification: 1 };
     expect(codesOf(edited('accepted', r => { r.landed = landed; moved(r, 10, 'AWAITING_EXPOSURE'); }))).toEqual([]);
     expect(codesOf(edited('accepted', r => moved(r, 10, 'AWAITING_EXPOSURE')))).toContain('need_landed');
     expect(codesOf(edited('accepted', r => { r.landed = landed; r.exposure = { mode: 'not_applicable', reason: '工具' }; moved(r, 10, 'AWAITING_EXPOSURE'); }))).toContain('need_landed');
-    for (const back of [['VERIFY'], ['VERIFY', 'DESIGN']] as State[][]) expect(codesOf(edited('accepted', r => { r.landed = landed; moved(r, 10, ...back); }))).toContain('landed_state');
+    for (const back of [['VERIFY'], ['VERIFY', 'DESIGN'], ['IMPLEMENT'], ['DESIGN']] as State[][]) expect(codesOf(edited('accepted', r => { r.landed = landed; moved(r, 10, ...back); }))).toContain('landed_state');
   });
 
   it('a tooling package without expectations may enter AUDIT', () => {
@@ -191,7 +212,11 @@ describe('devloop record: transitions', () => {
 
 const finding = (disposition: Audit['findings'][number]['disposition'], over: Partial<Audit['findings'][number]> = {}): Audit['findings'][number] =>
   ({ id: 'B1', severity: 'blocker', ref: 'scope', claim: '合成', disposition, reason: ['rejected', 'deferred'].includes(disposition) ? '理由' : null, ...over });
-const audits = (r: WorkRecord, ...list: Array<Partial<Audit>>) => { r.audits = list.map((over, i) => ({ ...r.audits[0]!, id: i + 1, ...over })); };
+/** 第二筆起各有自己的審計呼叫：重用同一次呼叫不是有效紀錄。 */
+const audits = (r: WorkRecord, ...list: Array<Partial<Audit>>) => {
+  const first = r.audits[0]!;
+  r.audits = list.map((over, i) => ({ ...first, id: i + 1, callSeq: i === 0 ? first.callSeq : auditCall(r).seq, ...over }));
+};
 
 describe('devloop record: blockers accumulate over audits', () => {
   it.each<[string, Array<Partial<Audit>>, string[]]>([
@@ -219,9 +244,14 @@ const SIG = 'SIG-synthetic-gap', WP1 = 'WP-20261226-01', WP2 = 'WP-20261226-02';
 const patch = (key: string, order: number, effect: Effect = 'adds_visibility', workPackage: string | null = null): Event => ({ type: 'patch', key, order, at: '2026-12-24', workPackage, commits: [], effect, summary: '合成' });
 const run = (productCommit = 'a'.repeat(40)) => ({ date: '2026-12-25', productCommit, ordinal: 1, configDigest: null, source: 'control-audit.json' as const, fields: ['op'] });
 const exposure = (key: string, order: number, patchKeys: string[], eligible: number, recurred: number, commit?: string): Event => ({ type: 'exposure', key, order, at: '2026-12-25', patchKeys, eligible, recurred, runs: eligible ? [run(commit)] : [] });
-const review = (key: string, order: number, workPackage: string, refs: string[]): Event => ({ type: 'review', key, order, at: '2026-12-25', workPackage, class: 'design_direction', newEvidence: { text: '合成', refs } });
+const review = (key: string, order: number, workPackage: string, refs: string[] | null): Event => ({ type: 'review', key, order, at: '2026-12-25', workPackage, class: 'design_direction', newEvidence: refs && { text: '合成', refs } });
 const signal = (...events: Event[]): Signal => ({ schema: 1, id: SIG, title: '合成', definition: { signal: '合成', denominator: '合成' }, events });
 const V1 = patch('V1/a', 10), V2 = patch('V2/b', 20);
+/** 完整審查的案例在帳本中應有的事件。 */
+const reviewed = (...events: Event[]) => signal(review(`${WP1}/review-1`, 1, WP1, null), ...events);
+/** 同上，但結論取自紀錄本身；供改動了 `newEvidence` 的案例使用。 */
+const reviewedAs = (r: WorkRecord, ledger: Signal): Signal => r.root?.mode !== 'full' ? ledger
+  : { ...ledger, events: [{ type: 'review', key: `${WP1}/review-1`, order: 1, at: '2026-12-25', workPackage: WP1, class: r.root.class, newEvidence: r.root.newEvidence }, ...ledger.events] };
 
 describe('devloop signals: ledger and recurrence lock', () => {
   it.each<[string, Event[], boolean, string[]]>([
@@ -246,6 +276,16 @@ describe('devloop signals: ledger and recurrence lock', () => {
     expect([lockOf(own, WP1).locked, lockOf(own, WP2).locked]).toEqual([false, true]);
     expect(lockOf(signal(V1, V2, patch('V3/c', 30, 'changes_default', WP1)), WP1).locked).toBe(true);
   });
+  it('a confirmation of only its own patch does not release someone else’s, but a recurrence still counts', () => {
+    const own = patch('V3/c', 30, 'changes_default', WP1), more = patch('V4/d', 40, 'opt_in'), seen = (keys: string[], recurred = 0) => exposure('V3/e', 50, keys, 2, recurred);
+    const locked = (...events: Event[]) => lockOf(signal(...events), WP1);
+    // 自己的修補排在別人的之後，只證明自己有效；若以它的先後清除，等於自行解鎖。
+    expect(locked(V1, V2, own, seen(['V3/c']))).toMatchObject({ locked: true, pendingPatches: ['V1/a', 'V2/b'] });
+    expect(lockOf(signal(V1, V2, own, seen(['V3/c']))).locked).toBe(false);
+    expect(locked(V1, V2, own, seen(['V2/b', 'V3/c'])).locked).toBe(false);
+    expect(locked(V1, V2, own, more, seen(['V3/c', 'V2/b']))).toMatchObject({ locked: false, pendingPatches: ['V4/d'] });
+    expect(locked(V1, own, seen(['V3/c'], 1))).toMatchObject({ locked: true, recurredAt: 50 });
+  });
 
   it.each<[string, Event[], string]>([
     ['重複回填同一修補', [V1, patch('V1/a', 20, 'opt_in', WP2)], 'event_duplicate'], ['順序倒退', [V2, V1], 'event_order'],
@@ -269,9 +309,9 @@ describe('devloop signals: ledger and recurrence lock', () => {
 
 // ---------- gate（純函式） ----------
 
-function facts(over: Partial<Facts> = {}, ledger: Signal = signal(V1)): Facts {
+function facts(over: Partial<Facts> = {}, ledger: Signal = reviewed(V1)): Facts {
   return {
-    policy, policyDigest: POLICY, specDigest: SPEC, baseAncestry: 'yes', containsLanded: () => 'yes', signals: new Map([[SIG, ledger]]), committedEvents: new Map(), committed: null, others: [],
+    policy, policyDigest: POLICY, policies: new Map([[POLICY, policy], [h('policy-2'), policy]]), landedContent: () => ({ digest: h('tree-1') }), specDigest: SPEC, baseAncestry: 'yes', containsLanded: () => 'yes', signals: new Map([[SIG, ledger]]), committedEvents: new Map(), committed: null, others: [],
     workspace: { acceptance: h('tree-1'), own: ['apps/launcher/src/workbook.ts'], baselineChanged: [], testsReduced: [] }, ...over
   };
 }
@@ -288,8 +328,14 @@ function until(state: State, edit: Edit = () => {}): WorkRecord {
     edit(r);
   });
 }
-const call = (r: WorkRecord, over: Partial<Call>): Call => { const next = { ...structuredClone(r.calls[1]!), seq: r.calls.length + 1, startedAt: at(6), endedAt: at(7), ...over }; r.calls.push(next); return next; };
-const auditCall = (r: WorkRecord, over: Partial<Call> = {}): Call => { const next = { ...structuredClone(r.calls[0]!), seq: r.calls.length + 1, startedAt: at(6), endedAt: at(7), ...over }; r.calls.push(next); return next; };
+/** 接在最後一筆呼叫之後，不重疊；同一秒交接是合法的。 */
+function append(r: WorkRecord, like: Call, over: Partial<Call>): Call {
+  const startedAt = [at(6), r.calls.at(-1)!.endedAt ?? at(6)].sort().at(-1)!, next = { ...structuredClone(like), seq: r.calls.length + 1, startedAt, endedAt: [at(7), startedAt].sort().at(-1)!, ...over };
+  r.calls.push(next);
+  return next;
+}
+const call = (r: WorkRecord, over: Partial<Call>) => append(r, r.calls.find(c => c.role === 'implement')!, over);
+const auditCall = (r: WorkRecord, over: Partial<Call> = {}) => append(r, r.calls.find(c => c.role === 'audit')!, over);
 
 describe('devloop gate: development period', () => {
   it.each(['AUDIT', 'READY', 'IMPLEMENT', 'VERIFY', 'ACCEPTED_OFFLINE'] as const)('the complete case may enter %s', state => expect(check(until(state))).toEqual([]));
@@ -329,6 +375,12 @@ describe('devloop gate: development period', () => {
     ['收錄後修改', 'ACCEPTED_OFFLINE', () => {}, { workspace: { acceptance: h('tree-2'), own: [], baselineChanged: [], testsReduced: [] } }, 'acceptance_stale:verifications.0'],
     ['驗收後改範圍', 'ACCEPTED_OFFLINE', r => { r.scope!.read = ['docs/**']; }, {}, 'verification_invalid:digest'],
     ['驗收後又有新的實作', 'ACCEPTED_OFFLINE', r => { call(r, {}); }, {}, 'verification_invalid:implementSeq'],
+    ...(['targetContact', 'realModelCalls', 'realRun'] as const).map((name): [string, State, Edit, Partial<Facts>, string] =>
+      [`${name} 即使已授權邊界改動`, 'AUDIT', r => { r.level = 'A'; r.scope!.facts[name] = 'yes'; r.authorizations = [authorization(r, 'boundary_change')]; }, {}, `boundary_unsupported:scope.facts.${name}`]),
+    ['寫入不讀內容的目錄', 'AUDIT', r => { r.scope!.write.push('docs/gates/old/**'); }, {}, 'scope_unsupported:scope.write.2'],
+    ['寫入範圍包含不讀內容的目錄', 'AUDIT', r => { r.scope!.write.push('docs/**'); }, {}, 'scope_unsupported:scope.write.2'],
+    ...(['IMPLEMENT', 'VERIFY', 'POST_AUDIT', 'ACCEPTED_OFFLINE'] as const).map((state): [string, State, Edit, Partial<Facts>, string] =>
+      [`${state} 期間基準與範圍重疊`, state === 'POST_AUDIT' ? 'VERIFY' : state, r => { if (state === 'POST_AUDIT') moved(r, 8, 'POST_AUDIT'); r.scope!.write.push('docs/other.md'); }, {}, 'baseline_overlap:docs/other.md']),
   ])('refuses: %s', (_label, state, edit, over, code) => expect(check(until(state, edit), facts(over))).toContain(code));
 
   it('A with a bound authorization passes AUDIT, and productMethodAssets alone stays B', () => {
@@ -349,6 +401,15 @@ describe('devloop gate: development period', () => {
   });
 });
 
+/** 在既有審計之前插入一筆設計呼叫，其餘引用跟著後移。 */
+function designedBefore(r: WorkRecord, endedAt: string): void {
+  const [audit, ...rest] = r.calls as [Call, ...Call[]];
+  const design: Call = { ...structuredClone(audit), role: 'design', actor: { provider: 'x', model: 'gemini-4-neon', options: {} }, startedAt: at(2), endedAt };
+  r.calls = [design, audit, ...rest].map((c, i) => ({ ...c, seq: i + 1, fallbackOf: c.fallbackOf === null ? null : c.fallbackOf + 1 }));
+  for (const x of r.audits) x.callSeq++;
+  for (const x of r.verifications) x.implementSeq++;
+}
+
 describe('devloop gate: audits', () => {
   const design = (code: string) => `design_audit_invalid:${code}`;
   it.each<[string, Edit, Partial<Facts>, string]>([
@@ -363,9 +424,44 @@ describe('devloop gate: audits', () => {
     ['仍有 open blocker', r => audits(r, { findings: [finding('open')] }), {}, design('blocker')],
     ['deferred blocker', r => audits(r, { findings: [finding('deferred')] }), {}, design('blocker')],
     ['全新的空審計', r => audits(r, { findings: [finding('open')] }, { findings: [] }), {}, design('blocker')],
+    ['審計的 provider 不同', r => { r.calls[0]!.actor.provider = 'other'; }, {}, design('actor')],
+    ['審計的 options 不同', r => { r.calls[0]!.actor.options = {}; }, {}, design('actor')],
+    ['設計呼叫在審計開始後才結束', r => { designedBefore(r, at(4)); }, {}, design('order')],
   ])('refuses READY: %s', (_label, edit, over, code) => expect(check(until('READY', edit), facts(over))).toContain(code));
 
   it('an open major or note does not block', () => expect(check(until('READY', r => audits(r, { findings: [finding('open', { severity: 'major' }), finding('deferred', { id: 'N1', severity: 'note' })] })))).toEqual([]));
+
+  it('handing over within the same second is fine; overlapping by a second is not', () => {
+    const timed = (edit: Edit) => check(until('ACCEPTED_OFFLINE', edit));
+    expect(timed(r => { designedBefore(r, at(3)); r.calls[1]!.endedAt = at(5); r.verifications[0]!.startedAt = at(6); })).toEqual([]);
+    expect(timed(r => { r.calls[0]!.endedAt = '2026-12-26T00:05:01Z'; })).toEqual(['implement_before_audit:calls.1']);
+    expect(timed(r => { r.verifications[0]!.startedAt = '2026-12-26T00:05:59Z'; })).toEqual(['verification_invalid:order']);
+  });
+
+  describe('the audit covers the root decision, not only the spec', () => {
+    const OTHER = 'SIG-other', full = (r: WorkRecord) => { if (r.root?.mode !== 'full') throw new Error('案例應為完整審查'); return r.root; };
+    /** 審計之後才改；其餘條件照樣成立。 */
+    const later = (edit: Edit, again: Edit = () => {}) => {
+      const r = until('READY');
+      edit(r); again(r);
+      return check(r, facts({ signals: new Map(r.signals.map(({ id }) => [id, { ...reviewedAs(r, signal(V1)), id }])) }));
+    };
+    const CHANGES: Array<[string, Edit]> = [
+      ['換成未上鎖的訊號', r => { r.signals = [{ id: OTHER, patchKeys: [] }]; r.expectations[0]!.signal = OTHER; }],
+      ['改選方案', r => { full(r).chosen = full(r).options.find(o => o.id !== full(r).chosen && o.effect !== 'none')!.id; }],
+      ['newEvidence', r => { full(r).newEvidence = { text: '合成', refs: ['docs/new.md:1'] }; }], ['lockRationale', r => { full(r).lockRationale = '改寫'; }],
+      ['expectations', r => { r.expectations[0]!.falsifier = '改寫'; }], ['exposure', r => { r.exposure = { mode: 'not_applicable', reason: '改寫' }; }],
+    ];
+    it.each(CHANGES)('refuses READY after changing: %s', (_label, edit) => expect(later(edit)).toEqual([design('design')]));
+    it.each(CHANGES)('a confirming audit restores it: %s', (_label, edit) => {
+      const confirmed: Edit = r => { const { seq } = auditCall(r); r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, designDigest: digestOf(designOf(r)) }); };
+      expect(later(edit, confirmed).filter(code => code.startsWith('design_audit_invalid'))).toEqual([]);
+    });
+    it('the level is covered too; patchKeys are not, because they are filled in on landing', () => {
+      expect(later(r => { r.level = 'A'; r.authorizations = [authorization(r, 'boundary_change')]; })).toEqual([design('design')]);
+      expect(later(r => { r.signals[0]!.patchKeys = ['V1/a']; })).toEqual([]);
+    });
+  });
 
   /** 規格由 S1 改成 S2 後，重做實作與驗收，使它們都帶 S2。 */
   const S2 = h('spec-2'), P2 = h('policy-2');
@@ -407,6 +503,8 @@ describe('devloop gate: audits', () => {
       ['沒有列出實作模型', r => post(r, { authors: ['gemini-4-neon'] }), 'authors'], ['驗收摘要不同', r => post(r, { acceptanceDigest: h('tree-0') }), 'acceptance'],
       ['審計之後又有新的實作', r => { post(r); r.verifications.push({ ...r.verifications[0]!, id: 2, implementSeq: call(r, {}).seq }); }, 'order'],
       ['仍有 blocker', r => post(r, { findings: [finding('open')] }), 'blocker'], ['審計者不符', r => post(r, { reviewer: 'other' }), 'reviewer'],
+      ['provider 不同', r => post(r, {}, { actor: { ...r.calls[0]!.actor, provider: 'other' } }), 'actor'], ['options 不同', r => post(r, {}, { actor: { ...r.calls[0]!.actor, options: {} } }), 'actor'],
+      ['早於驗收結束', r => post(r, {}, { startedAt: at(7) }), 'order'], ['根源結論在審計後改變', r => post(r, { designDigest: h('x') }), 'design'],
     ])('refuses: %s', (_label, edit, code) => expect(accept(edit)).toContain(`post_audit_invalid:${code}`));
     it('cannot be written by the implementing model, or carry the design phase', () => {
       expect(codesOf(until('ACCEPTED_OFFLINE', r => post(r, { reviewer: 'claude-opus-5-6' })))).toContain('audit_self');
@@ -424,7 +522,7 @@ describe('devloop gate: parallel packages and flakes', () => {
     expect(enter('VERIFY', other('IMPLEMENT'))).toContain(`scope_conflict:${WP2}`);
     expect(enter('IMPLEMENT', other('VERIFY'))).toEqual([`scope_conflict:${WP2}`]);
     expect(enter('VERIFY', other('IMPLEMENT', r => { r.blocked = { from: 'IMPLEMENT', code: 'x', needs: 'x' }; moved(r, 9, 'BLOCKED_USER'); }))).toContain(`scope_conflict:${WP2}`);
-    for (const x of [other('READY'), other('ACCEPTED_OFFLINE'), other('VERIFY', r => { r.base!.workspace = 'worktree'; })]) expect(enter('VERIFY', x), x.state).toEqual([]);
+    for (const x of [other('READY'), other('ACCEPTED_OFFLINE'), other('VERIFY', r => { r.landed = { commit: 'a'.repeat(40), at: at(9), verification: 1 }; })]) expect(enter('VERIFY', x), x.state).toEqual([]);
   });
   it('pattern intersection is by directory, not by string prefix', () => {
     for (const [a, b, hit] of [['apps/**', 'apps/x', true], ['apps/a/**', 'apps/**', true], ['apps/**', 'apps2/x', false], ['apps/a', 'apps/a', true], ['apps/a', 'apps/ab', false], ['apps/a/**', 'apps/b/**', false]] as const) {
@@ -446,7 +544,8 @@ describe('devloop gate: recurrence lock', () => {
   const locked = signal(V1, V2, review(`${WP2}/review-1`, 30, WP2, ['old-evidence']));
   const root = (over: Partial<Extract<NonNullable<WorkRecord['root']>, { mode: 'full' }>>): Edit => r => { Object.assign(r.root!, over); };
   const fresh = { newEvidence: { text: '合成', refs: ['old-evidence', 'new-evidence'] } };
-  const design = (edit: Edit) => check(until('DESIGN', edit), facts({}, locked));
+  const against = (r: WorkRecord, ledger = locked, over: Partial<Facts> = {}, entering = true) => check(r, facts(over, reviewedAs(r, ledger)), entering);
+  const design = (edit: Edit) => against(until('DESIGN', edit));
   it('DESIGN needs a full review with evidence no other package used, and a rationale for the same kind of patch', () => {
     expect(design(root(fresh))).toEqual([]);
     expect(design(() => {})).toEqual([`lock_new_evidence:${SIG}`]);
@@ -460,7 +559,7 @@ describe('devloop gate: recurrence lock', () => {
     expect(check(until('DESIGN', root({ newEvidence: { text: '合成', refs: ['mine'] } })), facts({}, signal(V1, V2, review(`${WP1}/review-1`, 30, WP1, ['mine']))))).toEqual([]);
   });
   it('READY needs a settled audit opinion on root.lock', () => {
-    const ready = (...list: Array<Partial<Audit>>) => check(until('READY', r => { root(fresh)(r); audits(r, ...list); }), facts({}, locked));
+    const ready = (...list: Array<Partial<Audit>>) => against(until('READY', r => { root(fresh)(r); audits(r, ...list); }));
     const opinion = (disposition: Audit['findings'][number]['disposition']) => finding(disposition, { id: 'L1', severity: 'note', ref: 'root.lock' });
     expect(ready({})).toEqual(['lock_audit_opinion:audits']);
     expect(ready({ findings: [opinion('open')] })).toEqual(['lock_audit_opinion:audits']);
@@ -471,7 +570,7 @@ describe('devloop gate: recurrence lock', () => {
   it.each(['IMPLEMENT', 'VERIFY', 'POST_AUDIT', 'ACCEPTED_OFFLINE'] as const)('a lock that appears after READY is checked again in %s', state => {
     const settled: Partial<Audit> = { findings: [finding('fixed', { id: 'L1', severity: 'note', ref: 'root.lock' })] };
     const at_ = (edit: Edit) => state === 'POST_AUDIT' ? until('VERIFY', r => { moved(r, 8, 'POST_AUDIT'); edit(r); }) : until(state, edit);
-    const both = (edit: Edit, ledger = locked) => { const r = at_(edit), [enter, stay] = [true, false].map(entering => check(r, facts({}, ledger), entering)); expect(stay).toEqual(enter); return enter; };
+    const both = (edit: Edit, ledger = locked) => { const r = at_(edit), [enter, stay] = [true, false].map(entering => against(r, ledger, {}, entering)); expect(stay).toEqual(enter); return enter; };
     expect(both(() => {}, signal(V1))).toEqual([]);
     expect(both(() => {})).toEqual([`lock_new_evidence:${SIG}`, 'lock_audit_opinion:audits']);
     expect(both(root(fresh))).toEqual(['lock_audit_opinion:audits']);
@@ -480,8 +579,8 @@ describe('devloop gate: recurrence lock', () => {
     expect(both(r => { root(fresh)(r); audits(r, settled); })).toEqual([]);
   });
   it('AUDIT checks the review but not yet the audit opinion', () => {
-    expect(check(until('AUDIT'), facts({}, locked))).toEqual([`lock_new_evidence:${SIG}`]);
-    expect(check(until('AUDIT', root(fresh)), facts({}, locked))).toEqual([]);
+    expect(against(until('AUDIT'))).toEqual([`lock_new_evidence:${SIG}`]);
+    expect(against(until('AUDIT', root(fresh)))).toEqual([]);
   });
   it('a locked C package has no shortcut, also when the lock appears after READY', () => {
     const f = facts({ specDigest: null, workspace: { acceptance: h('x'), own: [], baselineChanged: [], testsReduced: [] } }, locked);
@@ -494,6 +593,122 @@ describe('devloop gate: recurrence lock', () => {
 
 // ---------- 回退 ----------
 
+describe('devloop gate: ledger and record refer to each other', () => {
+  const both = (r: WorkRecord) => { r.signals.push({ id: 'SIG-other', patchKeys: [] }); r.expectations.push({ ...r.expectations[0]!, signal: 'SIG-other' }); };
+  it('a full review leaves its conclusion in every cited ledger once ROOT_REVIEW is over', () => {
+    const inState = (r: WorkRecord, ledger: Signal) => check(r, facts({}, ledger));
+    for (const r of [until('DESIGN'), until('READY'), until('ACCEPTED_OFFLINE'), record('observe')]) {
+      const own = reviewedAs(r, signal(V1));
+      expect(inState(r, own), r.state).toEqual([]);
+      expect(inState(r, signal(V1)), r.state).toEqual([`review_event_missing:${SIG}`]);
+      expect(inState(r, { ...own, events: own.events.map(e => e.type === 'review' ? { ...e, newEvidence: { text: '合成', refs: ['docs/x.md:1'] } } : e) }), r.state).toEqual([`review_event_mismatch:${SIG}`]);
+      expect(inState(r, { ...own, events: own.events.map(e => e.type === 'review' ? { ...e, class: 'premise_expired' as const } : e) }), r.state).toEqual([`review_event_mismatch:${SIG}`]);
+    }
+    expect(inState(until('ROOT_REVIEW'), signal(V1))).toEqual([]);
+    expect(inState(until('READY', r => { r.blocked = { from: 'READY', code: 'x', needs: 'x' }; moved(r, 9, 'BLOCKED_USER'); }), signal(V1))).toEqual([]);
+  });
+  it('two signals need two events, and the last one of each ledger counts', () => {
+    const r = until('READY', both), with_ = (ledger: Signal) => check(r, facts({ signals: new Map([[SIG, reviewed(V1)], ['SIG-other', { ...ledger, id: 'SIG-other' }]]) }));
+    expect(with_(reviewed())).toEqual([]);
+    expect(with_(signal())).toEqual(['review_event_missing:SIG-other']);
+    expect(with_(reviewed(review(`${WP1}/review-2`, 9, WP1, ['docs/x.md:1'])))).toEqual(['review_event_mismatch:SIG-other']);
+  });
+  it.each(['review-0', 'review-01', 'review-1x', 'note'])('a review keyed %s does not count', key => {
+    expect(check(until('READY'), facts({}, signal(review(`${WP1}/${key}`, 1, WP1, null), V1)))).toContain(`review_event_missing:${SIG}`);
+  });
+  it('a ledger event naming this package has to be cited by it', () => {
+    const orphan = (r: WorkRecord, signals: Array<[string, Signal]>) => check(r, facts({ signals: new Map(signals) })).filter(code => code.startsWith('ledger_orphan'));
+    const mine = patch('V3/mine', 30, 'changes_default', WP1), seen = (key: string) => exposure(key, 40, ['V1/a'], 0, 0);
+    expect(orphan(until('READY'), [[SIG, reviewed(V1, mine)]])).toEqual([`ledger_orphan:${SIG}:V3/mine`]);
+    expect(orphan(until('READY', r => { r.signals[0]!.patchKeys = ['V3/mine']; }), [[SIG, reviewed(V1, mine)]])).toEqual([]);
+    expect(orphan(until('READY'), [[SIG, reviewed(V1)], ['SIG-other', { ...reviewed(), id: 'SIG-other' }]])).toEqual([`ledger_orphan:SIG-other:${WP1}/review-1`]);
+    for (const n of ['0', '01', '1x', '1', '1/2']) expect(orphan(until('READY'), [[SIG, reviewed(V1, seen(`${WP1}/exposure-${n}`))]]), n).toEqual([`ledger_orphan:${SIG}:${WP1}/exposure-${n}`]);
+    // 沒有工作包編號的歷史事件，以及別的工作包的事件，都不是這一個的問題。
+    expect(orphan(until('READY'), [[SIG, reviewed(V1, V2, seen('V1/e'), exposure(`${WP2}/exposure-9`, 50, ['V1/a'], 0, 0))]])).toEqual([]);
+  });
+  it('status checks every ledger against every record', () => {
+    const r = until('READY'), all = (...events: Event[]) => orphanProblems([signal(V1, ...events)], new Map([[r.id, r]])).map(p => p.at);
+    expect(all(review(`${WP1}/review-1`, 11, WP1, null))).toEqual([]);
+    expect(all(review(`${WP2}/review-1`, 11, WP2, null), patch('V4/d', 40, 'opt_in', WP2), exposure(`${WP2}/exposure-1`, 50, ['V1/a'], 0, 0))).toEqual([`${SIG}:${WP2}/review-1`, `${SIG}:V4/d`, `${SIG}:${WP2}/exposure-1`]);
+  });
+  it('cited signals and patches are never dropped, not even while blocked or without an audit', () => {
+    const drop = (committed: WorkRecord, over: Partial<Facts> = {}) => (edit: Edit) => { const now = structuredClone(committed); edit(now); return check(now, facts({ committed, ...over, signals: new Map(now.signals.map(({ id }) => [id, { ...reviewedAs(now, signal(V1)), id }])) })); };
+    const lost: Edit = r => { r.signals.pop(); if (r.expectations.length > 1) r.expectations.pop(); };
+    const C = edited('brief', r => { r.signals.push({ id: 'SIG-other', patchKeys: [] }); });
+    expect(drop(C, { specDigest: null, workspace: null })(lost)).toEqual(['record_changed:signals']);
+    const cBlocked = edited('brief', r => { r.signals.push({ id: 'SIG-other', patchKeys: [] }); r.blocked = { from: 'READY', code: 'x', needs: 'x' }; moved(r, 9, 'BLOCKED_USER'); });
+    expect(drop(cBlocked)(lost)).toEqual(['record_changed:signals']);
+    expect(drop(until('READY', r => { r.signals[0]!.patchKeys = ['V1/a']; }))(r => { r.signals[0]!.patchKeys = []; })).toEqual(['record_changed:signals']);
+    expect(drop(until('READY'))(r => { r.signals[0]!.patchKeys = ['V1/a']; })).toEqual([]);
+  });
+});
+
+describe('devloop gate: every dispatch is checked, not only the last one', () => {
+  const { implementAB, implementC, implementFallback } = policy.roles;
+  const good: Partial<Call> = { actor: structuredClone(implementAB) as Call['actor'], outcome: 'completed', outcomeEvidence: null, termination: 'ended' };
+  const retry = (r: WorkRecord, over: Partial<Call> = {}) => { r.verifications[0]!.implementSeq = call(r, { ...good, ...over }).seq; };
+  const dispatched = (edit: Edit, over: Partial<Facts> = {}, state: State = 'VERIFY') => check(until(state, edit), facts(over));
+
+  it('a service failure may be followed by the same model', () => {
+    expect(dispatched(r => { Object.assign(r.calls[1]!, { outcome: 'service_failure', outcomeEvidence: 'x' }); retry(r); })).toEqual([]);
+  });
+  it.each<[string, Call['actor']]>([['回退模型', implementFallback as Call['actor']], ['其他模型', { provider: 'x', model: 'other', options: {} }], ['相同模型、不同 options', { ...implementAB, options: {} } as Call['actor']]])('an unmarked dispatch to %s is not repaired by a later one', (_label, actor) => {
+    expect(dispatched(r => { r.calls[1]!.actor = structuredClone(actor); retry(r); })).toEqual(['implement_actor:calls.1']);
+    const A = (r: WorkRecord) => { r.level = 'A'; r.authorizations = [authorization(r, 'boundary_change')]; r.calls[1]!.actor = structuredClone(actor); retry(r); };
+    expect(dispatched(A)).toEqual(['implement_actor:calls.1']);
+    const C = edited('brief', r => {
+      const from = until('VERIFY').calls[1]!, scopeDigest = digestOf(r.scope), one = { ...from, specDigest: null, scopeDigest };
+      r.calls = [{ ...one, seq: 1, actor: structuredClone(actor) }, { ...one, seq: 2, startedAt: at(6), actor: structuredClone(implementC) as Call['actor'] }];
+      moved(r, 5, 'IMPLEMENT', 'VERIFY');
+    });
+    expect(check(C, facts({ specDigest: null, workspace: { acceptance: h('x'), own: [], baselineChanged: [], testsReduced: [] } }))).toEqual(['implement_actor:calls.0']);
+  });
+
+  describe('level C raised to B', () => {
+    const raised = (edit: Edit = () => {}): Edit => r => {
+      const [audit, implement] = r.calls as [Call, Call];
+      r.calls = [{ ...structuredClone(implement), seq: 1, specDigest: null, actor: structuredClone(implementC) as Call['actor'], startedAt: at(2), endedAt: at(3) }, { ...audit, seq: 2 }, { ...implement, seq: 3 }];
+      r.audits[0]!.callSeq = 2; r.verifications[0]!.implementSeq = 3;
+      edit(r);
+    };
+    it('keeps the earlier call as history once the first choice has done the work again', () => {
+      expect(dispatched(raised())).toEqual([]);
+      const waiting = raised(r => { r.calls.pop(); r.verifications = []; });
+      expect(dispatched(waiting, {}, 'IMPLEMENT')).toEqual([]);
+      expect(dispatched(waiting)).toContain('implement_actor:calls.0');
+    });
+    it('covers neither a call that had a spec nor level A', () => {
+      expect(dispatched(raised(r => { r.calls[0]!.specDigest = SPEC; }))).toEqual(['implement_actor:calls.0']);
+      expect(dispatched(raised(r => { r.level = 'A'; r.authorizations = [authorization(r, 'boundary_change', { at: at(1) })]; }))).toEqual(expect.arrayContaining(['implement_actor:calls.0']));
+    });
+  });
+
+  it('each call is judged by the policy it was made under, and an unknown one is refused', () => {
+    const older = structuredClone(policy); older.roles.implementFallback.model = 'older-fallback';
+    const P = h('policy-0'), stale = (r: WorkRecord) => {
+      Object.assign(r.calls[0]!, { policyDigest: P }); r.audits[0]!.policyDigest = P;
+      Object.assign(r.calls[1]!, { policyDigest: P, outcome: 'service_failure', outcomeEvidence: 'x', workspace: { before: h('tree-0'), after: h('tree-0'), residue: 'clean' } });
+      call(r, { policyDigest: P, actor: structuredClone(older.roles.implementFallback) as Call['actor'], fallbackOf: 2, priorOutcomeDisclosed: true, outcome: 'completed', outcomeEvidence: null, workspace: { before: h('tree-0'), after: h('tree-1'), residue: 'kept' } });
+      const { seq } = auditCall(r, { policyDigest: POLICY });
+      r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, policyDigest: POLICY });
+      retry(r, { policyDigest: POLICY });
+    };
+    expect(dispatched(stale, { policies: new Map([[POLICY, policy], [P, older]]) })).toEqual([]);
+    expect(dispatched(stale, { policies: new Map([[POLICY, policy], [P, policy]]) })).toEqual(['fallback_invalid:calls.2:F10']);
+    expect(dispatched(stale, { policies: new Map([[POLICY, policy]]) })).toEqual(['call_policy_unknown:calls.1', 'call_policy_unknown:calls.2']);
+  });
+
+  it('level A needs its boundary authorization before the dispatch, also when the level was set by hand', () => {
+    const A = (over: Parameters<typeof authorization>[2] | null, edit: Edit = () => {}): Edit => r => { r.level = 'A'; edit(r); if (over) r.authorizations = [authorization(r, 'boundary_change', over)]; };
+    expect(dispatched(A({ at: at(5) }))).toEqual([]);
+    expect(dispatched(A({ at: at(6) }))).toEqual(['authorization_late:calls.1']);
+    expect(dispatched(A(null))).toEqual(['authorization_missing:authorizations', 'authorization_late:calls.1']);
+    expect(dispatched(A({ binds: { scopeDigest: h('x') } }))).toContain('authorization_late:calls.1');
+    // 兩邊都沒有規格不算相符。
+    expect(dispatched(A({ binds: { specDigest: null } }, r => { r.calls[1]!.specDigest = null; }))).toContain('authorization_late:calls.1');
+  });
+});
+
 describe('devloop gate: fallback F1–F11', () => {
   const FALLBACK = policy.roles.implementFallback;
   /** 首選實作中斷（呼叫 2），回退完成（呼叫 3），進入 VERIFY。 */
@@ -504,7 +719,9 @@ describe('devloop gate: fallback F1–F11', () => {
       edit(r);
     });
   }
-  const failed = (r: WorkRecord) => check(r).filter(code => code.startsWith('fallback_invalid')).map(code => code.split(':')[1]);
+  const clean = { policy, sensitive: false, designAuditValid: true, scopeCurrent: true };
+  const failed = (r: WorkRecord) => check(r).filter(code => code.startsWith('fallback_invalid')).map(code => code.slice('fallback_invalid:'.length));
+  const followed: Edit = r => { r.verifications[0]!.implementSeq = call(r, { actor: structuredClone(policy.roles.implementAB) as Call['actor'], fallbackOf: null, priorOutcomeDisclosed: false, specDigest: SPEC, scopeDigest: digestOf(r.scope), policyDigest: POLICY, outcome: 'completed', outcomeEvidence: null, termination: 'ended', settings: { switchPrompt: 'none', globalConfigChanged: 'no' }, workspace: { before: h('tree-1'), after: h('tree-1'), residue: 'kept' } }).seq; };
 
   it.each(['safety_refusal', 'service_failure', 'unknown'] as const)('%s with every condition met needs no authorization', outcome => {
     expect(check(fallback(r => { r.calls[1]!.outcome = outcome; }))).toEqual([]);
@@ -512,30 +729,74 @@ describe('devloop gate: fallback F1–F11', () => {
 
   it.each<[string, Edit, string]>([
     ['中斷的不是首選模型', r => { r.calls[1]!.actor.options = {}; }, 'F1'], ['範圍越界不回退', r => { r.calls[1]!.outcome = 'scope_violation'; }, 'F2'],
-    ['未完成不回退', r => { r.calls[1]!.outcome = 'incomplete'; }, 'F2'], ['取消未確認', r => { r.calls[1]!.termination = 'cancel_unconfirmed'; }, 'F3'],
+    ['未完成不回退', r => { r.calls[1]!.outcome = 'incomplete'; }, 'F2'],
     ['接受了模型切換', r => { r.calls[1]!.settings.switchPrompt = 'accepted'; }, 'F4'], ['設定是否改變不明', r => { r.calls[1]!.settings.globalConfigChanged = 'unknown'; }, 'F4'],
     ['有殘留', r => { r.calls[1]!.workspace.residue = 'kept'; }, 'F5'], ['聲稱乾淨但摘要不同', r => { r.calls[1]!.workspace.after = h('tree-9'); }, 'F5'],
     ['規格不同', r => { r.calls[1]!.specDigest = h('x'); }, 'F7'], ['範圍不同', r => { r.calls[1]!.scopeDigest = h('x'); }, 'F7'],
     ['政策不同', r => { r.calls[1]!.policyDigest = h('x'); }, 'F7'], ['正文不同', r => { r.calls[2]!.bodyDigest = h('x'); }, 'F7'],
     ['模型不符', r => { r.calls[2]!.actor.model = 'other'; }, 'F10'], ['provider 不符', r => { r.calls[2]!.actor.provider = 'other'; }, 'F10'], ['options 不符', r => { r.calls[2]!.actor.options = { variant: 'high' }; }, 'F10'],
     ['設計審計失效', r => audits(r, { findings: [finding('open')] }), 'F6'],
-  ])('refuses: %s', (_label, edit, code) => expect(failed(fallback(edit))).toEqual([code]));
+    ['中斷結束後、回退開始前工作區改變', r => { r.calls[2]!.workspace.before = h('tree-9'); }, 'F5'],
+  ])('refuses: %s', (_label, edit, code) => {
+    expect(failed(fallback(edit))).toEqual([`calls.2:${code}`]);
+    // 後面再有一筆普通而完成的實作，也不能蓋掉已經發生的派單。
+    expect(failed(fallback(r => { edit(r); followed(r); }))).toEqual([`calls.2:${code}`]);
+  });
+
+  it('a compliant fallback stays compliant after an ordinary implementation', () => expect(check(fallback(followed))).toEqual([]));
+
+  describe('the audit has to be valid when the fallback is dispatched', () => {
+    /** 先回退，之後才補上完整有效的審計與普通實作。 */
+    const late = (vary: Edit, renewed: Partial<Audit> = {}) => check(fallback(r => {
+      const valid = structuredClone(r.audits[0]!), clean = structuredClone(r.calls[0]!);
+      vary(r);
+      const { seq } = append(r, clean, {});
+      r.audits.push({ ...valid, id: 2, callSeq: seq, ...renewed });
+      followed(r);
+    }));
+    it.each<[string, Edit, Partial<Audit>?]>([
+      ['審計者不符政策', r => { r.audits[0]!.reviewer = 'other'; r.calls[0]!.actor.model = 'other'; }], ['審計呼叫未完成', r => { Object.assign(r.calls[0]!, { outcome: 'incomplete', outcomeEvidence: 'x' }); }],
+      ['provider 不同', r => { r.calls[0]!.actor.provider = 'other'; }], ['options 不同', r => { r.calls[0]!.actor.options = {}; }],
+      ['仍有未解決的 blocker', r => { r.audits[0]!.findings = [finding('open')]; }, { confirms: 1, findings: [finding('fixed')] }],
+      ['審計結束晚於回退開始', r => { r.calls[0]!.endedAt = '2026-12-26T00:06:01Z'; }], ['審計的是其他內容', r => { r.audits[0]!.specDigest = h('x'); r.calls[0]!.specDigest = h('x'); }],
+    ])('refuses: %s', (_label, vary, renewed) => expect(late(vary, renewed)).toEqual(['fallback_invalid:calls.2:F6']));
+    it('refuses: 漏列設計者', () => {
+      const r = fallback(x => { designedBefore(x, at(3)); x.audits[0]!.authors = ['someone-else']; const { seq } = auditCall(x); x.audits.push({ ...x.audits[0]!, id: 2, callSeq: seq, authors: ['gemini-4-neon'] }); followed(x); });
+      expect(check(r)).toEqual(['fallback_invalid:calls.3:F6']);
+    });
+    it('a valid one passes', () => expect(late(() => {})).toEqual([]));
+  });
 
   it('one interruption allows one fallback, also when the other one is still pending', () => {
     const pending: Partial<Call> = { outcome: 'pending', endedAt: null, termination: null, workspace: { before: h('tree-0'), after: null, residue: null } };
-    for (const over of [{}, pending]) {
-      const r = fallback(x => { const first = x.calls.pop()!; x.calls.push({ ...structuredClone(first), ...over }, { ...first, seq: 4 }); });
-      expect(failed(r)).toEqual(['F8']);
-    }
+    const twice = (over: Partial<Call>) => fallback(x => { const first = x.calls.pop()!; x.calls.push({ ...structuredClone(first), ...over }, { ...first, seq: 4, startedAt: at(7) }); });
+    expect(failed(twice({}))).toEqual(['calls.2:F8', 'calls.3:F8']);
+    // 整份紀錄中，兩個寫入者重疊會先被結構拒絕；條件本身仍在函式層核對。
+    const overlapping = twice(pending);
+    expect(codesOf(overlapping)).toEqual(['call_overlap']);
+    expect(fallbackProblems(overlapping, overlapping.calls[3]!, clean)).toEqual(['F8']);
   });
 
-  it.each<[Call['outcome'], string[]]>([['service_failure', []], ['safety_refusal', ['F9']], ['scope_violation', ['F9']], ['unknown', ['F9']]])('an earlier %s of the fallback model', (outcome, codes) => {
-    const r = fallback(x => { const last = x.calls.pop()!; x.calls.push({ ...structuredClone(last), fallbackOf: null, priorOutcomeDisclosed: false, outcome, outcomeEvidence: 'x' }, { ...last, seq: 4 }); });
+  it('an interruption that never confirmed it stopped blocks every later writer', () => {
+    const r = fallback(x => { x.calls[1]!.termination = 'cancel_unconfirmed'; });
+    expect(codesOf(r)).toEqual(['call_overlap']);
+    expect(fallbackProblems(r, r.calls[2]!, clean)).toEqual(['F3']);
+    const late = fallback(x => { x.calls[1]!.endedAt = at(7); });
+    expect(codesOf(late)).toEqual(['call_overlap']);
+    expect(fallbackProblems(late, late.calls[2]!, clean)).toEqual(['F3']);
+  });
+
+  it.each<[Call['outcome'], string[]]>([['service_failure', []], ['safety_refusal', ['calls.3:F9']], ['scope_violation', ['calls.3:F9']], ['unknown', ['calls.3:F9']]])('an earlier %s of the fallback model', (outcome, codes) => {
+    const r = fallback(x => { const last = x.calls.pop()!; x.calls.push({ ...structuredClone(last), fallbackOf: null, priorOutcomeDisclosed: false, outcome, outcomeEvidence: 'x' }, { ...last, seq: 4, startedAt: at(7) }); });
     expect(failed(r)).toEqual(codes);
   });
 
+  it('a later refusal of the fallback model does not undo an earlier compliant fallback', () => {
+    expect(failed(fallback(r => { call(r, { actor: structuredClone(FALLBACK) as Call['actor'], outcome: 'safety_refusal', outcomeEvidence: 'x' }); followed(r); }))).toEqual([]);
+  });
+
   it('C, design and audit calls have no fallback, and the prior outcome must be disclosed', () => {
-    const r = fallback(), input = { policy, sensitive: false, designAuditValid: true }, last = r.calls[2]!;
+    const r = fallback(), input = clean, last = r.calls[2]!;
     expect(fallbackProblems({ ...r, level: 'C' }, last, input)).toContain('F1');
     expect(fallbackProblems({ ...r, calls: [r.calls[0]!, { ...r.calls[1]!, role: 'design' }, last] }, last, input)).toContain('F1');
     expect(fallbackProblems(r, { ...last, priorOutcomeDisclosed: false }, input)).toEqual(['F11']);
@@ -556,20 +817,24 @@ describe('devloop gate: fallback F1–F11', () => {
     };
     it.each(LEVELS)('%s needs a consumed boundary authorization', (_label, edit) => {
       const attempt = (over?: Parameters<typeof authorization>[2] | null) => failed(fallback(r => { rebind(edit)(r); if (over !== null) sign(over)(r); }));
-      expect(attempt(null)).toEqual(['F6']);
+      const F6 = ['calls.2:F6'];
+      expect(attempt(null)).toEqual(F6);
       expect(attempt()).toEqual([]);
-      expect(attempt({ consumedAt: null })).toEqual(['F6']);
-      expect(attempt({ consumedAt: at(8) })).toEqual(['F6']);
-      expect(attempt({ covers: ['settings'] })).toEqual(['F6']);
-      expect(attempt({ binds: { callSeq: 3 } })).toEqual(['F6']);
-      expect(attempt({ binds: { scopeDigest: h('x') } })).toEqual(['F6']);
-      expect(attempt({ binds: { specDigest: h('x') } })).toEqual(['F6']);
+      expect(attempt({ consumedAt: null })).toEqual(F6);
+      // 派單後、回退結束前才消耗；以及中斷之前就取得。
+      expect(attempt({ consumedAt: '2026-12-26T00:06:30Z' })).toEqual(F6);
+      expect(attempt({ consumedAt: at(8) })).toEqual(F6);
+      expect(attempt({ at: at(5) })).toEqual(F6);
+      expect(attempt({ covers: ['settings'] })).toEqual(F6);
+      expect(attempt({ binds: { callSeq: 3 } })).toEqual(F6);
+      expect(attempt({ binds: { scopeDigest: h('x') } })).toEqual(F6);
+      expect(attempt({ binds: { specDigest: h('x') } })).toEqual(F6);
     });
     it('releases only F4 and F6, never the audit, the A boundary change or the other conditions', () => {
       const both: Edit = sign({ covers: ['boundary', 'settings'] });
       expect(failed(fallback(r => { r.calls[1]!.settings.switchPrompt = 'accepted'; both(r); }))).toEqual([]);
-      expect(failed(fallback(r => { audits(r, { findings: [finding('open')] }); both(r); }))).toEqual(['F6']);
-      expect(failed(fallback(r => { r.calls[1]!.termination = 'cancel_unconfirmed'; r.calls[1]!.workspace.residue = 'kept'; both(r); }))).toEqual(['F3', 'F5']);
+      expect(failed(fallback(r => { audits(r, { findings: [finding('open')] }); both(r); }))).toEqual(['calls.2:F6']);
+      expect(failed(fallback(r => { r.calls[1]!.outcome = 'scope_violation'; r.calls[1]!.workspace.residue = 'kept'; both(r); }))).toEqual(['calls.2:F2', 'calls.2:F5']);
       const noBoundaryChange = fallback(r => { rebind(LEVELS[0]![1])(r); r.authorizations = []; both(r); });
       expect(check(noBoundaryChange)).toContain('authorization_missing:authorizations');
     });
@@ -584,29 +849,75 @@ describe('devloop gate: fallback F1–F11', () => {
 // ---------- 曝露期 ----------
 
 const developing = facts;
+describe('devloop gate: accepted but not landed', () => {
+  const S2 = h('spec-2'), f = (over: Partial<Facts> = {}) => facts({ specDigest: S2, ...over });
+  const back = (to: State, edit: Edit = () => {}) => until('ACCEPTED_OFFLINE', r => { moved(r, 9, to); edit(r); });
+  it('may return as far as the change requires, and is judged there', () => {
+    expect(check(back('DESIGN'), f())).toEqual([]);
+    expect(check(back('IMPLEMENT'), f())).toEqual(expect.arrayContaining(['design_audit_invalid:digest', 'spec_changed:spec.digest']));
+    for (const to of ['IMPLEMENT', 'VERIFY'] as const) expect(check(back(to)), to).toEqual([]);
+  });
+  it('a changed spec goes through the audit again and reaches acceptance', () => {
+    const r = back('DESIGN', x => {
+      x.spec!.digest = S2;
+      const { seq } = auditCall(x, { specDigest: S2, startedAt: at(10), endedAt: at(11) });
+      x.audits.push({ ...x.audits[0]!, id: 2, callSeq: seq, confirms: 1, specDigest: S2 });
+      const again = call(x, { specDigest: S2, startedAt: at(12), endedAt: at(13) }).seq;
+      x.verifications.push({ ...x.verifications[0]!, id: 2, implementSeq: again, specDigest: S2, startedAt: at(14), endedAt: at(15) });
+      moved(x, 16, 'AUDIT', 'READY', 'IMPLEMENT', 'VERIFY', 'ACCEPTED_OFFLINE');
+    });
+    expect(check(r, f())).toEqual([]);
+  });
+  it('is closed once it has landed', () => {
+    for (const to of ['DESIGN', 'IMPLEMENT', 'VERIFY'] as const) expect(codesOf(back(to, r => { r.landed = { commit: 'a'.repeat(40), at: at(8), verification: 1 }; })), to).toContain('landed_state');
+  });
+  it('landed names the last committed acceptance', () => {
+    const twice = (landed: WorkRecord['landed']) => until('ACCEPTED_OFFLINE', r => { r.verifications.push({ ...r.verifications[0]!, id: 2, digestBefore: h('tree-2'), digestAfter: h('tree-2') }); r.landed = landed; });
+    const land = (verification: number, digest: string, committed = twice(null)) => check(twice({ commit: 'a'.repeat(40), at: at(9), verification }), facts({ committed, landedContent: () => ({ digest }) }));
+    expect(land(2, h('tree-2'))).toEqual([]);
+    expect(land(1, h('tree-1'))).toEqual(['landed_verification:landed.verification']);
+    // 填寫時才加上的驗收從未被檢查過。
+    expect(land(2, h('tree-2'), until('ACCEPTED_OFFLINE'))).toEqual(['landed_verification:landed.verification']);
+  });
+});
+
 describe('devloop gate: exposure period', () => {
-  const landed = { commit: 'b'.repeat(40), at: at(9) };
-  const MINE = patch('V3/mine', 30, 'changes_default', WP1), ledger = (...more: Event[]) => signal(V1, MINE, ...more);
-  const at_ = (state: 'AWAITING_EXPOSURE' | 'EXPOSED' | 'CONFIRMED' | 'RECURRED', edit: Edit = () => {}) => edited('accepted', r => {
+  const landed = { commit: 'b'.repeat(40), at: at(9), verification: 1 };
+  const MINE = { ...patch('V3/mine', 30, 'changes_default', WP1), commits: [landed.commit] } as Event, ledger = (...more: Event[]) => reviewed(V1, MINE, ...more);
+  /** 第 n 次曝露的事件；預設沒有分母。 */
+  const seen = (n: number, eligible = 0, recurred = 0, patchKeys = ['V3/mine']): Event => exposure(`${WP1}/exposure-${n}`, 30 + n * 10, patchKeys, eligible, recurred);
+  type Grant = NonNullable<Parameters<typeof authorization>[2]>;
+  const used: Grant = { consumedAt: at(10) };
+  /** 每筆授權依序對應一次曝露；多出的授權是備用。 */
+  const signed = (...list: Grant[]): Edit => r => {
+    r.authorizations = list.map((over, i) => authorization(r, 'real_run', { id: i + 1, ...over }));
+    r.exposures = r.history.filter(x => x.to === 'EXPOSED').map((_, i) => ({ id: i + 1, authorization: i + 1 }));
+  };
+  const at_ = (state: 'AWAITING_EXPOSURE' | 'EXPOSED' | 'CONFIRMED' | 'RECURRED', edit: Edit = signed(used)) => edited('accepted', r => {
     r.landed = landed; r.signals[0]!.patchKeys = ['V3/mine'];
     moved(r, 10, 'AWAITING_EXPOSURE', ...(state === 'AWAITING_EXPOSURE' ? [] : ['EXPOSED' as const]), ...(state === 'CONFIRMED' || state === 'RECURRED' ? [state] : []));
     edit(r);
   });
   /** 工作區資料刻意給成全部失效：曝露期不得讀它。 */
-  const noisy: Partial<Facts> = { workspace: { acceptance: h('later'), own: ['AGENTS.md', 'newdir/x'], baselineChanged: ['docs/other.md'], testsReduced: [] }, specDigest: h('later'), policyDigest: h('later'), baseAncestry: 'no',
+  const noisy: Partial<Facts> = { workspace: { acceptance: h('later'), own: ['AGENTS.md', 'newdir/x'], baselineChanged: ['docs/other.md'], testsReduced: [] }, specDigest: h('later'), policyDigest: h('later'), policies: new Map(), baseAncestry: 'no',
     others: [until('VERIFY', r => { r.id = WP2; })] };
-  const signed = (...list: Array<Parameters<typeof authorization>[2]>): Edit => r => { r.authorizations = (list.length ? list : [{}]).map((over, i) => authorization(r, 'real_run', { id: i + 1, ...over })); };
   /** 驗收已提交、尚未填 landed：這是進入曝露期之前 HEAD 應有的樣子。 */
   const facts = (over: Partial<Facts>, ledger: Signal) => developing({ committed: until('ACCEPTED_OFFLINE'), ...over }, ledger);
 
   it('later work in the repository does not matter once the package has landed', () => {
     expect(check(at_('AWAITING_EXPOSURE'), facts(noisy, ledger()))).toEqual([]);
-    expect(check(at_('EXPOSED', signed()), facts(noisy, ledger()))).toEqual([]);
+    expect(check(at_('EXPOSED', signed({})), facts(noisy, ledger()))).toEqual([]);
   });
   it.each<[string, Ancestry, string]>([['不是祖先', 'no', 'landed_missing:landed.commit'], ['查不到', 'unavailable', 'history_unavailable:landed.commit']])('landed commit: %s', (_label, result, code) => {
     expect(check(at_('AWAITING_EXPOSURE'), facts({ containsLanded: () => result }, ledger()))).toEqual([code]);
   });
-  it('scope, spec, level and root are frozen against HEAD', () => {
+  it('the landed commit has to reproduce the accepted content, whatever its ancestry', () => {
+    const land = (landedContent: Facts['landedContent']) => check(at_('AWAITING_EXPOSURE'), facts({ landedContent }, ledger()));
+    expect(land(() => ({ digest: h('tree-0') }))).toEqual(['landed_content:landed.commit']);
+    expect(land(() => ({ problem: { code: 'landed_content', at: 'docs/other.md' } }))).toEqual(['landed_content:docs/other.md']);
+    expect(land(() => ({ problem: { code: 'history_unavailable', at: 'base.commit' } }))).toEqual(['history_unavailable:base.commit']);
+  });
+  it('what the audit saw is frozen against HEAD, and cited signals and patches only grow', () => {
     const now = at_('AWAITING_EXPOSURE');
     const changed = (edit: Edit) => { const committed = structuredClone(now); edit(committed); return check(now, facts({ committed }, ledger())); };
     expect(changed(() => {})).toEqual([]);
@@ -614,60 +925,113 @@ describe('devloop gate: exposure period', () => {
     expect(changed(r => { r.spec!.digest = h('x'); })).toEqual(['record_changed:spec']);
     expect(changed(r => { r.level = 'C'; })).toEqual(['record_changed:level']);
     expect(changed(r => { if (r.root?.mode === 'full') r.root.lockRationale = 'x'; })).toEqual(['record_changed:root']);
+    expect(changed(r => { r.expectations[0]!.falsifier = 'x'; })).toEqual(['record_changed:expectations']);
+    expect(changed(r => { r.exposure = { mode: 'not_applicable', reason: 'x' }; })).toEqual(['record_changed:exposure']);
+    expect(changed(r => { r.signals[0]!.patchKeys.push('V1/a'); })).toEqual(['record_changed:signals']);
+    expect(changed(r => { r.signals.push({ id: 'SIG-other', patchKeys: [] }); })).toEqual(['record_changed:signals']);
   });
-  it('AWAITING_EXPOSURE needs the package’s own patch in the ledger and in patchKeys', () => {
-    expect(check(at_('AWAITING_EXPOSURE', r => { r.signals[0]!.patchKeys = ['V1/a']; }), facts({}, ledger()))).toEqual([`patch_event_missing:${SIG}`]);
-    expect(check(at_('AWAITING_EXPOSURE', r => { r.signals[0]!.patchKeys = ['V1/a']; }), facts({}, signal(V1)))).toEqual([`patch_event_missing:${SIG}`]);
+  it('AWAITING_EXPOSURE needs the package’s own patch in the ledger and in patchKeys, telling the same story as the record', () => {
+    const cites: Edit = r => { r.signals[0]!.patchKeys = ['V1/a']; };
+    expect(check(at_('AWAITING_EXPOSURE', cites), facts({}, ledger()))).toEqual([`ledger_orphan:${SIG}:V3/mine`, `patch_event_missing:${SIG}`]);
+    expect(check(at_('AWAITING_EXPOSURE', cites), facts({}, reviewed(V1)))).toEqual([`patch_event_missing:${SIG}`]);
+    const told = (over: Partial<Extract<Event, { type: 'patch' }>>) => check(at_('AWAITING_EXPOSURE'), facts({}, reviewed(V1, { ...MINE, ...over } as Event)));
+    expect(told({})).toEqual([]);
+    for (const over of [{ effect: 'opt_in' as const }, { commits: [] }, { commits: ['c'.repeat(40)] }]) expect(told(over)).toEqual([`patch_event_mismatch:${SIG}`]);
+    expect(told({ commits: ['c'.repeat(40), landed.commit] })).toEqual([]);
   });
+
+  const missing = (n: number) => `authorization_missing:exposures.${n - 1}`;
   it('EXPOSED needs one unused run authorization for exactly this content', () => {
-    const missing = ['authorization_missing:authorizations'], enter = (edit?: Edit, entering = true) => check(at_('EXPOSED', edit), facts({}, ledger()), entering);
-    expect(enter()).toEqual(missing);
-    expect(enter(signed({ consumedAt: at(11) }))).toEqual(missing);
-    expect(enter(signed({ binds: { specDigest: h('x') } }))).toEqual(missing);
-    expect(enter(signed({ binds: { scopeDigest: h('x') } }))).toEqual(missing);
-    expect(enter(r => { r.authorizations = [authorization(r, 'boundary_change')]; })).toEqual(missing);
-    expect(enter(signed({ consumedAt: at(11) }), false)).toEqual([]);
-    expect(enter(signed(), false)).toEqual(missing);
+    const enter = (grant: Grant, entering = true) => check(at_('EXPOSED', signed(grant)), facts({}, ledger()), entering);
+    expect([enter({}), enter(used, false)]).toEqual([[], []]);
+    expect([enter(used), enter({}, false)]).toEqual([[missing(1)], [missing(1)]]);
+    for (const binds of [{ specDigest: h('x') }, { scopeDigest: h('x') }]) expect([enter({ binds }), enter({ ...used, binds }, false)]).toEqual([[missing(1)], [missing(1)]]);
+  });
+  it('the structure pairs every entry with its own run authorization, consumed no later than the entry', () => {
+    const codes = (edit: Edit) => codesOf(at_('EXPOSED', r => { signed(used, used)(r); edit(r); }));
+    expect(codes(() => {})).toEqual([]);
+    expect(codes(r => { r.exposures = []; })).toEqual(['exposure_entry']);
+    expect(codes(r => { r.exposures.push({ id: 2, authorization: 2 }); })).toEqual(['exposure_entry']);
+    expect(codes(r => { r.exposures[0]!.id = 2; })).toEqual(['id_order']);
+    expect(codes(r => { r.exposures[0]!.authorization = 9; })).toEqual(['exposure_authorization']);
+    expect(codes(r => { r.authorizations[0] = authorization(r, 'boundary_change'); })).toEqual(['exposure_authorization']);
+    expect(codes(r => { r.authorizations[0]!.consumedAt = at(11); })).toEqual(['exposure_authorization']);
+    expect(codes(r => { moved(r, 12, 'AWAITING_EXPOSURE', 'EXPOSED'); r.exposures.push({ id: 2, authorization: 1 }); })).toEqual(['exposure_authorization']);
+  });
+
+  it('an event written together with the entry is judged against the record as it will be', () => {
+    expect(check(at_('EXPOSED', signed({})), facts({}, ledger(seen(1))))).toEqual([]);
+    expect(check(at_('EXPOSED', signed({})), facts({}, ledger(seen(2))))).toEqual([`ledger_orphan:${SIG}:${WP1}/exposure-2`]);
+  });
+  it('a brief review with an effect may be confirmed by exposure', () => {
+    const brief = (edit: Edit = () => {}) => at_('CONFIRMED', r => { signed(used)(r); r.root = { ...record('brief').root as Extract<WorkRecord['root'], { mode: 'brief' }>, effect: 'changes_default' }; edit(r); });
+    const f = (r: WorkRecord, event: Event = MINE) => check(r, facts({ committed: { ...until('ACCEPTED_OFFLINE'), root: r.root, audits: r.audits } }, signal(V1, event, seen(1, 2))));
+    expect(f(brief())).toEqual([]);
+    expect(f(brief(), { ...MINE, effect: 'opt_in' } as Event)).toEqual([`patch_event_mismatch:${SIG}`]);
   });
   describe('each exposure uses up its own authorization', () => {
-    const used = { consumedAt: at(11) }, missing = ['authorization_missing:authorizations'];
-    const again = (edit: Edit, entering: boolean) => check(at_('EXPOSED', r => { moved(r, 12, 'AWAITING_EXPOSURE', 'EXPOSED'); edit(r); }), facts({}, ledger()), entering);
+    const later: Grant = { at: at(11) }, second: Grant = { ...later, consumedAt: at(12) };
+    const again = (edit: Edit, entering: boolean, events: Event[] = [seen(1)]) => check(at_('EXPOSED', r => { moved(r, 12, 'AWAITING_EXPOSURE', 'EXPOSED'); edit(r); }), facts({}, ledger(...events)), entering);
     it.each<[string, Edit, string[], string[]]>([
-      ['沒有新授權', signed(used), missing, missing], ['新授權尚未消耗', signed(used, {}), [], missing], ['新授權已消耗', signed(used, used), missing, []],
-      ['第一次的授權也未消耗', signed({}, {}), missing, missing], ['已消耗兩筆，另有一筆備用', signed(used, used, {}), [], []],
-      ['新授權綁定其他範圍', signed(used, { binds: { scopeDigest: h('x') } }), missing, missing], ['已消耗的授權綁定其他規格', signed(used, { ...used, binds: { specDigest: h('x') } }), missing, missing],
+      ['新授權尚未消耗', signed(used, later), [], [missing(2)]], ['新授權已消耗', signed(used, second), [missing(2)], []],
+      ['第一次的授權也未消耗', signed({}, {}), [missing(1)], [missing(1), missing(2)]], ['已消耗兩筆，另有一筆備用', signed(used, second, {}), [missing(2)], []],
+      ['新授權綁定其他範圍', signed(used, { ...later, binds: { scopeDigest: h('x') } }), [missing(2)], [missing(2)]], ['已消耗的授權綁定其他規格', signed(used, { ...second, binds: { specDigest: h('x') } }), [missing(2)], [missing(2)]],
+      ['第一次的授權綁定其他範圍', signed({ ...used, binds: { scopeDigest: h('x') } }, second), [missing(1), missing(2)], [missing(1)]],
     ])('second time: %s', (_label, edit, enter, stay) => expect([again(edit, true), again(edit, false)]).toEqual([enter, stay]));
     it('returning to EXPOSED from a block counts as another exposure', () => {
-      const back = (edit: Edit, entering: boolean) => check(at_('EXPOSED', r => { moved(r, 12, 'BLOCKED_USER', 'EXPOSED'); edit(r); }), facts({}, ledger()), entering);
-      expect([back(signed(used), true), back(signed(used), false)]).toEqual([missing, missing]);
-      expect([back(signed(used, {}), true), back(signed(used, {}), false)]).toEqual([[], missing]);
-      expect(back(signed(used, used), false)).toEqual([]);
+      const back = (edit: Edit, entering: boolean, events: Event[] = [seen(1)]) => check(at_('EXPOSED', r => { moved(r, 12, 'BLOCKED_USER', 'EXPOSED'); edit(r); }), facts({}, ledger(...events)), entering);
+      expect(codesOf(at_('EXPOSED', r => { signed(used)(r); moved(r, 12, 'BLOCKED_USER', 'EXPOSED'); }))).toEqual(['exposure_entry']);
+      expect([back(signed(used, later), true), back(signed(used, later), false)]).toEqual([[], [missing(2)]]);
+      expect(back(signed(used, second), false)).toEqual([]);
+      expect(back(signed(used, second), false, [])).toEqual([`exposure_event_missing:${SIG}:1`]);
     });
-    it('leaving EXPOSED does not hide a missing authorization', () => {
+    it('leaving EXPOSED does not hide a missing or misbound authorization', () => {
       for (const next of ['AWAITING_EXPOSURE', 'CONFIRMED', 'RECURRED'] as const) {
-        const left = (edit: Edit) => check(at_('EXPOSED', r => { moved(r, 12, next); edit(r); }), facts({}, ledger(exposure('V3/e', 40, ['V3/mine'], 2, next === 'RECURRED' ? 1 : 0))));
-        expect(left(signed()), next).toEqual(missing);
-        expect(left(signed(used)), next).toEqual([]);
+        const left = (grant: Grant) => check(at_('EXPOSED', r => { moved(r, 12, next); signed(grant)(r); }), facts({}, ledger(seen(1, 2, next === 'RECURRED' ? 1 : 0))));
+        expect(left({}), next).toEqual([missing(1)]);
+        expect(left({ ...used, binds: { specDigest: h('x') } }), next).toEqual([missing(1)]);
+        expect(left(used), next).toEqual([]);
       }
+    });
+    it('every finished exposure has an event in each cited ledger that covers this package’s patch', () => {
+      const done = (...events: Event[]) => check(at_('EXPOSED', r => { moved(r, 12, 'AWAITING_EXPOSURE', 'EXPOSED', 'AWAITING_EXPOSURE'); signed(used, second)(r); }), facts({}, ledger(...events)));
+      expect(done(seen(1), seen(2))).toEqual([]);
+      expect(done(seen(2))).toEqual([`exposure_event_missing:${SIG}:1`]);
+      expect(done(seen(1))).toEqual([`exposure_event_missing:${SIG}:2`]);
+      expect(done(seen(1, 0, 0, ['V1/a']), seen(2))).toEqual([`exposure_event_missing:${SIG}:1`]);
+    });
+    it('the runs of one exposure, counted once over all ledgers, stay within its authorization', () => {
+      const other = 'SIG-other', runs = (...ordinals: number[]) => ({ ...seen(1, 2), runs: ordinals.map(ordinal => ({ ...run(), ordinal })) }) as Event;
+      const spend = (maxRuns: number, mine: Event, theirs: Event) => {
+        const r = at_('EXPOSED', x => { moved(x, 12, 'AWAITING_EXPOSURE'); x.signals.push({ id: other, patchKeys: ['V3/mine'] }); x.expectations.push({ ...x.expectations[0]!, signal: other }); signed(used)(x); x.authorizations[0]!.run!.maxRuns = maxRuns; });
+        // 第二個訊號在驗收前就已引用，所以 HEAD 上的紀錄也有它。
+        const committed = structuredClone(until('ACCEPTED_OFFLINE'));
+        Object.assign(committed, { signals: [...committed.signals, { id: other, patchKeys: [] }], expectations: r.expectations, audits: r.audits });
+        return check(r, facts({ committed, signals: new Map([[SIG, ledger(mine)], [other, { ...ledger(theirs), id: other }]]) }, ledger()));
+      };
+      expect(spend(1, runs(1), runs(1))).toEqual([]);
+      expect(spend(1, runs(1), runs(2))).toEqual(['exposure_over_runs:1']);
+      expect(spend(2, runs(1), runs(1, 2))).toEqual([]);
+      expect(spend(1, runs(1, 2), runs(1))).toEqual(['exposure_over_runs:1']);
     });
   });
   it('the outcome counts only exposures of this package’s patch, with a denominator, on a product that contains it', () => {
-    const end = (state: 'CONFIRMED' | 'RECURRED', event: Event, contains: Facts['containsLanded'] = () => 'yes') => check(at_(state, signed({ consumedAt: at(11) })), facts({ containsLanded: contains }, ledger(event)));
-    const no = [`exposure_unconfirmed:${SIG}`];
-    expect(end('CONFIRMED', exposure('V3/e', 40, ['V3/mine'], 2, 0))).toEqual([]);
-    expect(end('CONFIRMED', exposure('V3/e', 40, ['V3/mine'], 0, 0))).toEqual(no);
-    expect(end('CONFIRMED', exposure('V3/e', 40, ['V3/mine'], 2, 1))).toEqual(no);
-    expect(end('CONFIRMED', exposure('V3/e', 40, ['V1/a'], 2, 0))).toEqual(no);
-    expect(end('RECURRED', exposure('V3/e', 40, ['V3/mine'], 2, 1))).toEqual([]);
-    expect(end('RECURRED', exposure('V3/e', 40, ['V1/a'], 2, 1))).toEqual(['exposure_not_recurred:signals']);
+    const end = (state: 'CONFIRMED' | 'RECURRED', event: Event, contains: Facts['containsLanded'] = () => 'yes') => check(at_(state), facts({ containsLanded: contains }, ledger(event)));
+    const no = `exposure_unconfirmed:${SIG}`, uncovered = `exposure_event_missing:${SIG}:1`;
+    expect(end('CONFIRMED', seen(1, 2))).toEqual([]);
+    expect(end('CONFIRMED', seen(1, 0))).toEqual([no]);
+    expect(end('CONFIRMED', seen(1, 2, 1))).toEqual([no]);
+    expect(end('CONFIRMED', seen(1, 2, 0, ['V1/a']))).toEqual([uncovered, no]);
+    expect(end('RECURRED', seen(1, 2, 1))).toEqual([]);
+    expect(end('RECURRED', seen(1, 2, 1, ['V1/a']))).toEqual([uncovered, 'exposure_not_recurred:signals']);
     const old = (commit: string): Ancestry => commit === 'HEAD' ? 'yes' : 'no';
-    expect(end('CONFIRMED', exposure('V3/e', 40, ['V3/mine'], 2, 0), old)).toEqual([`exposure_commit:${SIG}:V3/e`]);
-    expect(end('RECURRED', exposure('V3/e', 40, ['V1/a'], 2, 1), old)).toEqual(['exposure_not_recurred:signals']);
+    expect(end('CONFIRMED', seen(1, 2), old)).toEqual([`exposure_commit:${SIG}:${WP1}/exposure-1`]);
+    expect(end('RECURRED', seen(1, 2, 1, ['V1/a']), old)).toEqual([uncovered, 'exposure_not_recurred:signals']);
   });
 });
 
 describe('devloop gate: landed cannot replace the acceptance', () => {
-  const landed = { commit: 'b'.repeat(40), at: at(20) }, early = 'landed_before_accepted:landed';
+  const landed = { commit: 'b'.repeat(40), at: at(20), verification: 1 }, early = 'landed_before_accepted:landed';
   const landing = (edit: Edit = () => {}) => until('ACCEPTED_OFFLINE', r => { r.landed = landed; edit(r); });
   it.each<[string, Edit, Partial<Facts>, string]>([
     ['驗收失敗', r => { r.verifications[0]!.exitCode = 1; }, {}, 'verification_invalid:exitCode'],
@@ -691,7 +1055,7 @@ describe('devloop gate: landed cannot replace the acceptance', () => {
     for (const committed of [until('ACCEPTED_OFFLINE'), landing()]) expect(check(redo, facts({ committed }))).toContain(early);
   });
   it('once committed it is neither cleared nor rewritten, in any state', () => {
-    const changed = 'record_changed:landed', other = { commit: 'c'.repeat(40), at: at(20) }, states: Edit[] = [() => {}, r => moved(r, 21, 'AWAITING_EXPOSURE'), r => { r.blocked = { from: 'ACCEPTED_OFFLINE', code: 'x', needs: 'x' }; moved(r, 21, 'BLOCKED_USER'); }];
+    const changed = 'record_changed:landed', other = { commit: 'c'.repeat(40), at: at(20), verification: 1 }, states: Edit[] = [() => {}, r => moved(r, 21, 'AWAITING_EXPOSURE'), r => { r.blocked = { from: 'ACCEPTED_OFFLINE', code: 'x', needs: 'x' }; moved(r, 21, 'BLOCKED_USER'); }];
     for (const move of states) {
       const against = (edit: Edit) => check(landing(r => { move(r); edit(r); }), facts({ committed: landing() }));
       expect(against(r => { r.landed = other; })).toContain(changed);
@@ -780,16 +1144,16 @@ describe('devloop digests', () => {
     expect(digestOf(['a', 'b'])).not.toBe(digestOf(['b', 'a']));
   });
   it('the acceptance digest is independent of listing order', () => {
-    const list: AcceptanceEntry[] = [['a', 'file', false, h('1')], ['b', 'deleted']];
+    const list: AcceptanceEntry[] = [['a', 'file', false, h('1')], ['b', 'listed']];
     expect(acceptanceDigest(list)).toBe(acceptanceDigest([...list].reverse()));
-    expect(acceptanceDigest(list)).not.toBe(acceptanceDigest([['a', 'file', true, h('1')], ['b', 'deleted']]));
+    expect(acceptanceDigest(list)).not.toBe(acceptanceDigest([['a', 'file', true, h('1')], ['b', 'listed']]));
   });
   it('kept lines are compared in order', () => {
     const keeps = (a: string, b: string) => keepsEveryLine(Buffer.from(a), Buffer.from(b));
     expect([keeps('a\nb\n', 'x\na\ny\nb'), keeps('', 'x'), keeps('a\na\n', 'a\n'), keeps('a\nb\n', 'b\na\n'), keeps('a\n', 'ab\n')]).toEqual([true, true, false, false, false]);
   });
   it('separates own changes from earlier ones', () => {
-    const e = (path: string, digest: string | null = h('1'), executable = false) => ({ path, tracked: true, kind: digest === null ? 'deleted' as const : 'file' as const, executable, digest });
+    const e = (path: string, oid: string | null = h('1'), executable = false) => ({ path, tracked: true, kind: oid === null ? 'deleted' as const : 'file' as const, executable, oid });
     expect(attribute([e('a'), e('b'), e('c'), e('d')], [{ ...e('a'), tracked: false }, e('b', h('1'), true), e('c', null), e('x')])).toEqual({ own: [e('x')], baselineChanged: ['b', 'c', 'd'] });
   });
 });
@@ -815,7 +1179,7 @@ function repository(): string {
   return repo;
 }
 const devloop = (repo: string, ...argv: string[]) => execute(argv, { root: repo, now: NOW });
-interface Digests { acceptance: string; policy: string; base: NonNullable<WorkRecord['base']>; spec?: string | null; scope?: string | null; body?: string }
+interface Digests { acceptance: string; policy: string; base: NonNullable<WorkRecord['base']>; spec?: string | null; scope?: string | null; design?: string | null; body?: string }
 function digest(repo: string, ...argv: string[]): Digests {
   const result = devloop(repo, 'digest', ...argv);
   expect(result.code, result.lines.join('\n')).toBe(0);
@@ -829,7 +1193,7 @@ function accepted(repo: string, options: { base?: Digests['base']; edit?: Edit; 
   const now = digest(repo), r = record('accepted', { spec: specDigest(readFileSync(join(repo, SPEC_PATH), 'utf8')), policy: now.policy, 'tree-1': now.acceptance });
   r.base = base;
   options.edit?.(r);
-  put(repo, LEDGER, JSON.stringify(signal(V1)));
+  put(repo, LEDGER, JSON.stringify(reviewed(V1)));
   save(repo, r);
   return r;
 }
@@ -860,15 +1224,19 @@ describe('devloop in a repository: acceptance binding', () => {
     expect(devloop(repo, 'status').code).toBe(1);
   });
 
-  it('a staged deletion stays valid after the commit; an unstaged one is recorded as deleted and does not', () => {
+  it.each<[string, (repo: string) => void]>([
+    ['刪除', repo => rmSync(join(repo, 'docs/other.md'))], ['改名', repo => renameSync(join(repo, 'docs/other.md'), join(repo, 'docs/renamed.md'))],
+  ])('unstaged, staged and committed give the same digest: %s', (_label, change) => {
     const repo = repository(), full = digest(repo).acceptance;
-    rmSync(join(repo, 'docs/other.md'));
+    change(repo);
     const unstaged = digest(repo).acceptance;
-    git(repo, 'rm', '-q', 'docs/other.md');
+    git(repo, 'add', '-A');
     const staged = digest(repo).acceptance;
-    git(repo, 'commit', '-qm', 'remove');
-    expect(digest(repo).acceptance).toBe(staged);
-    expect(new Set([full, unstaged, staged]).size).toBe(3);
+    git(repo, 'commit', '-qm', 'change');
+    expect([staged, digest(repo).acceptance]).toEqual([unstaged, unstaged]);
+    expect(unstaged).not.toBe(full);
+    put(repo, 'docs/other.md', '另一份內容\n');
+    expect([full, unstaged]).not.toContain(digest(repo).acceptance);
   });
 
   it('docs/gates counts by path only, work records and ignored files not at all', () => {
@@ -900,7 +1268,11 @@ describe('devloop in a repository: acceptance binding', () => {
     put(repo, '.devloop/WP/body.md', '派單正文');
     const out = digest(repo, WP1, '--body', '.devloop/WP/body.md');
     expect(out).toMatchObject({ spec: specDigest(FILES[SPEC_PATH]!), scope: digestOf(record('full').scope), body: h('派單正文'), policy: digestOf(JSON.parse(readFileSync(join(REPO, 'scripts/devloop/policy.json'), 'utf8'))) });
-    expect(out.base).toEqual({ commit: git(repo, 'rev-parse', 'HEAD'), capturedAt: '2026-12-28T00:00:00Z', workspace: 'main', entries: [] });
+    expect(out.base).toEqual({ commit: git(repo, 'rev-parse', 'HEAD'), capturedAt: '2026-12-28T00:00:00Z', entries: [] });
+    expect(out.design).toBeNull();
+    // 填完之後，工具印出的值就是 gate 核對的值。
+    const full = accepted(repo);
+    expect(digest(repo, WP1).design).toBe(full.audits[0]!.designDigest);
   });
 });
 
@@ -1004,10 +1376,11 @@ describe('devloop in a repository: exposure and committed history', () => {
   it('a landed package ignores later work, and refuses rewriting what was committed', () => {
     const repo = repository(), r = accepted(repo);
     git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'work');
-    r.landed = { commit: git(repo, 'rev-parse', 'HEAD'), at: at(9) };
+    r.landed = { commit: git(repo, 'rev-parse', 'HEAD'), at: at(9), verification: 1 };
     r.signals[0]!.patchKeys = ['V3/mine'];
     save(repo, r);
-    put(repo, LEDGER, JSON.stringify(signal(V1, patch('V3/mine', 30, 'changes_default', WP1))));
+    const mine = { ...patch('V3/mine', 30, 'changes_default', WP1), commits: [r.landed.commit] } as Event;
+    put(repo, LEDGER, JSON.stringify(reviewed(V1, mine)));
     put(repo, WORKBOOK, 'export const a = 9;\n'); put(repo, 'newdir/x', 'x\n');
     git(repo, 'commit', '-q', '--allow-empty', '-m', 'later');
     expect(enter(repo, 'AWAITING_EXPOSURE')).toEqual({ code: 0, lines: [`pass: ${WP1} AWAITING_EXPOSURE`] });
@@ -1016,7 +1389,7 @@ describe('devloop in a repository: exposure and committed history', () => {
     save(repo, { ...r, history: r.history.map((x, i) => i === 1 ? { ...x, reason: '改寫' } : x) });
     expect(enter(repo, 'AWAITING_EXPOSURE').lines).toEqual(['append_only: history.1']);
     save(repo, r);
-    put(repo, LEDGER, JSON.stringify(signal(patch('V3/mine', 30, 'changes_default', WP1))));
+    put(repo, LEDGER, JSON.stringify(reviewed(mine)));
     expect(devloop(repo, 'status').lines).toContain(`錯誤 append_only: ${SIG}.events`);
     rmSync(join(repo, LEDGER));
     expect(devloop(repo, 'status')).toMatchObject({ code: 2 });
@@ -1025,16 +1398,16 @@ describe('devloop in a repository: exposure and committed history', () => {
 
 describe('devloop in a repository: checks that used to be skipped', () => {
   const commit = (repo: string) => { git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'work'); return git(repo, 'rev-parse', 'HEAD'); };
-  const MINE = patch('V3/mine', 30, 'changes_default', WP1);
+  const mineAt = (landed: string) => ({ ...patch('V3/mine', 30, 'changes_default', WP1), commits: [landed] }) as Event;
 
   it('landed filled in before the acceptance is committed fails gate and status', () => {
     const repo = repository(), r = accepted(repo, { edit: x => { x.history.pop(); x.state = 'VERIFY'; x.verifications[0]!.exitCode = 1; } });
     const head = commit(repo);
-    save(repo, { ...r, landed: { commit: head, at: at(20) } });
+    save(repo, { ...r, landed: { commit: head, at: at(20), verification: 1 } });
     const both = ['landed_before_accepted: landed', 'verification_invalid: exitCode'];
     expect(enter(repo, 'ACCEPTED_OFFLINE')).toEqual({ code: 1, lines: both });
     moved(r, 8, 'ACCEPTED_OFFLINE');
-    save(repo, { ...r, landed: { commit: head, at: at(20) } });
+    save(repo, { ...r, landed: { commit: head, at: at(20), verification: 1 } });
     const status = devloop(repo, 'status');
     expect(status.code).toBe(1);
     expect(status.lines).toEqual(expect.arrayContaining(both.map(line => `  ${line}`)));
@@ -1042,21 +1415,30 @@ describe('devloop in a repository: checks that used to be skipped', () => {
 
   it('a second exposure needs a second authorization in gate and status', () => {
     const repo = repository(), r = accepted(repo);
-    r.landed = { commit: commit(repo), at: at(9) };
+    r.landed = { commit: commit(repo), at: at(9), verification: 1 };
     r.signals[0]!.patchKeys = ['V3/mine'];
-    r.authorizations = [authorization(r, 'real_run', { consumedAt: at(11) })];
-    put(repo, LEDGER, JSON.stringify(signal(V1, MINE)));
+    r.authorizations = [authorization(r, 'real_run', { consumedAt: at(10) })];
+    r.exposures = [{ id: 1, authorization: 1 }];
+    put(repo, LEDGER, JSON.stringify(reviewed(V1, mineAt(r.landed.commit), exposure(`${WP1}/exposure-1`, 40, ['V3/mine'], 0, 0))));
     moved(r, 10, 'AWAITING_EXPOSURE', 'EXPOSED', 'AWAITING_EXPOSURE');
     save(repo, r);
-    expect(devloop(repo, 'status').code).toBe(0);
-    const missing = 'authorization_missing: authorizations';
-    expect(enter(repo, 'EXPOSED')).toEqual({ code: 1, lines: [missing] });
-    const status = (...more: Authorization[]) => { const next = structuredClone(r); next.authorizations.push(...more); moved(next, 12, 'EXPOSED'); save(repo, next); return devloop(repo, 'status'); };
-    const second = authorization(r, 'real_run', { id: 2 });
-    for (const result of [status(), status(second)]) { expect(result.code).toBe(1); expect(result.lines).toContain(`  ${missing}`); }
-    expect(status({ ...second, consumedAt: at(12) }).code).toBe(0);
-    save(repo, { ...r, authorizations: [...r.authorizations, second] });
-    expect(enter(repo, 'EXPOSED')).toEqual({ code: 0, lines: [`pass: ${WP1} EXPOSED`] });
+    expect(devloop(repo, 'status')).toMatchObject({ code: 0 });
+    expect(enter(repo, 'EXPOSED')).toEqual({ code: 1, lines: [`exposure_entry: ${RECORD}`] });
+    const second = authorization(r, 'real_run', { id: 2, at: at(11) });
+    const next = (authorizationId: number, consumedAt: string | null, entered: boolean) => {
+      const x = structuredClone(r);
+      x.authorizations.push({ ...second, consumedAt });
+      x.exposures.push({ id: 2, authorization: authorizationId });
+      if (entered) moved(x, 12, 'EXPOSED');
+      save(repo, x);
+      return entered ? devloop(repo, 'status') : enter(repo, 'EXPOSED');
+    };
+    // 沿用第一次的授權，不論寫在進入之前或之後。
+    expect(next(1, null, false)).toEqual({ code: 1, lines: [`exposure_authorization: ${RECORD}`] });
+    expect(next(1, null, true)).toMatchObject({ code: 2 });
+    expect(next(2, null, false)).toEqual({ code: 0, lines: [`pass: ${WP1} EXPOSED`] });
+    expect(next(2, null, true)).toMatchObject({ code: 1, lines: expect.arrayContaining(['  authorization_missing: exposures.1']) });
+    expect(next(2, at(12), true)).toMatchObject({ code: 0 });
   });
 
   it.each<[string, unknown]>([['缺 events', { ...signal(V1), events: undefined }], ['events 不是陣列', { ...signal(V1), events: {} }], ['不是物件', null]])('a committed ledger that cannot be compared is an error, not an empty one: %s', (_label, broken) => {
@@ -1070,6 +1452,95 @@ describe('devloop in a repository: checks that used to be skipped', () => {
     expect(status.code).toBe(2);
     expect(status.lines.filter(line => line.includes('committed_invalid'))).toEqual([`錯誤 committed_invalid: ${LEDGER}`]);
     expect(status.lines).toContain(`${WP1} ACCEPTED_OFFLINE B`);
+  });
+});
+
+describe('devloop in a repository: the landed commit is what was accepted', () => {
+  const commit = (repo: string, ...paths: string[]) => { git(repo, 'add', ...(paths.length ? paths : ['-A'])); git(repo, 'commit', '-qm', 'work'); return git(repo, 'rev-parse', 'HEAD'); };
+  /** 開工前別人的改動：修改、刪除、未追蹤新增，以及只計路徑的目錄。 */
+  const dirty = (repo: string) => { put(repo, 'docs/other.md', '別人的\n'); rmSync(join(repo, 'fixtures/data.txt')); put(repo, 'docs/new.md', 'x\n'); put(repo, 'docs/gates/new.txt', 'x\n'); return digest(repo).base; };
+  const land = (repo: string, r: WorkRecord, landed: string) => {
+    const x = structuredClone(r);
+    x.landed = { commit: landed, at: at(9), verification: 1 }; x.signals[0]!.patchKeys = ['V3/mine'];
+    save(repo, x);
+    put(repo, LEDGER, JSON.stringify(reviewed(V1, { ...patch('V3/mine', 30, 'changes_default', WP1), commits: [landed] } as Event)));
+    return enter(repo, 'AWAITING_EXPOSURE').lines;
+  };
+  const PASS = [`pass: ${WP1} AWAITING_EXPOSURE`], RECORDS = 'docs/superpowers/work';
+
+  it.each<[string, (repo: string) => string]>([
+    ['只提交自己的檔案', repo => commit(repo, WORKBOOK, RECORDS)], ['別人的改動已原樣提交', repo => commit(repo)],
+    ['分次提交，填最後一個', repo => { commit(repo, RECORDS); commit(repo, 'docs/other.md'); return commit(repo, WORKBOOK); }],
+    ['合併提交', repo => { git(repo, 'checkout', '-qb', 'side'); commit(repo, WORKBOOK, RECORDS); git(repo, 'stash', '-qu'); git(repo, 'checkout', '-q', 'main'); git(repo, 'merge', '-q', '--no-ff', '-m', 'merge', 'side'); return git(repo, 'rev-parse', 'HEAD'); }],
+  ])('passes: %s', (_label, change) => {
+    const repo = repository(), base = dirty(repo), r = accepted(repo, { base }), landed = change(repo);
+    expect(land(repo, r, landed)).toEqual(PASS);
+    // 落地後的工作區與這次驗收無關。
+    put(repo, WORKBOOK, 'export const a = 9;\n'); put(repo, 'newdir/x', 'x\n');
+    expect(enter(repo, 'AWAITING_EXPOSURE').lines).toEqual(PASS);
+  });
+
+  it.each<[string, (repo: string) => string, string]>([
+    ['較早的祖先', repo => { const earlier = git(repo, 'rev-parse', 'HEAD'); commit(repo); return earlier; }, 'landed.commit'],
+    ['漏了已驗收的檔案', repo => commit(repo, RECORDS, 'docs/other.md'), 'landed.commit'], ['多了一個檔案', repo => { put(repo, 'docs/extra.md', 'x\n'); return commit(repo); }, 'landed.commit'],
+    ['只差可執行位元', repo => { chmodSync(join(repo, WORKBOOK), 0o755); return commit(repo); }, 'landed.commit'],
+    ['基準修改的第三種內容', repo => { put(repo, 'docs/other.md', '第三種\n'); return commit(repo); }, 'docs/other.md'],
+    ['基準刪除的第三種內容', repo => { put(repo, 'fixtures/data.txt', '第三種\n'); return commit(repo); }, 'fixtures/data.txt'],
+    ['基準未追蹤新增的第三種內容', repo => { put(repo, 'docs/new.md', '第三種\n'); return commit(repo); }, 'docs/new.md'],
+  ])('refuses: %s', (_label, change, where) => {
+    const repo = repository(), base = dirty(repo), r = accepted(repo, { base }), landed = change(repo);
+    expect(land(repo, r, landed)).toEqual([`landed_content: ${where}`]);
+  });
+
+  it('a commit that holds a link is not guessed at', () => {
+    const repo = repository(), r = accepted(repo);
+    symlinkSync('other.md', join(repo, 'docs/link.md'));
+    const landed = commit(repo);
+    expect(land(repo, r, landed)).toEqual(['tree_unsupported: docs/link.md']);
+  });
+
+  it('needs the base commit only when there were earlier changes to account for', () => {
+    for (const [earlier, expected] of [[true, ['history_unavailable: base.commit']], [false, PASS]] as const) {
+      const repo = repository(), base = earlier ? dirty(repo) : digest(repo).base, r = accepted(repo, { base });
+      commit(repo);
+      const clone = join(temp.tempDir('devloop-shallow-'), 'clone');
+      git(repo, 'clone', '-q', '--depth', '1', `file://${repo}`, clone);
+      expect(land(clone, r, git(clone, 'rev-parse', 'HEAD')), String(earlier)).toEqual(expected);
+    }
+  });
+});
+
+describe('devloop in a repository: what status shows', () => {
+  it('a fallback that breaks a condition is visible before it runs', () => {
+    const repo = repository();
+    accepted(repo, { edit: r => {
+      r.history = r.history.slice(0, r.history.findIndex(x => x.to === 'IMPLEMENT') + 1); r.state = 'IMPLEMENT'; r.verifications = [];
+      Object.assign(r.calls[1]!, { outcome: 'safety_refusal', outcomeEvidence: '供應商政策拒答', termination: 'cancel_confirmed', settings: { switchPrompt: 'accepted', globalConfigChanged: 'no' }, workspace: { before: h('tree-0'), after: h('tree-0'), residue: 'clean' } });
+      call(r, { actor: structuredClone(policy.roles.implementFallback) as Call['actor'], fallbackOf: 2, priorOutcomeDisclosed: true, outcome: 'pending', outcomeEvidence: null, endedAt: null, termination: null, settings: { switchPrompt: 'none', globalConfigChanged: 'no' }, workspace: { before: h('tree-0'), after: null, residue: null } });
+    } });
+    const status = devloop(repo, 'status');
+    expect([status.code, status.lines.filter(line => line.startsWith('  '))]).toEqual([1, ['  fallback_invalid: calls.2:F4']]);
+  });
+  it('a ledger that names a missing package is an error, and one that names a broken record is not reported twice', () => {
+    const repo = repository(), line = `錯誤 ledger_orphan: ${SIG}:${WP2}/review-1`;
+    put(repo, LEDGER, JSON.stringify(signal(V1, review(`${WP2}/review-1`, 11, WP2, null))));
+    expect(devloop(repo, 'status')).toMatchObject({ code: 1, lines: expect.arrayContaining([line]) });
+    put(repo, `docs/superpowers/work/${WP2}.json`, '{');
+    const broken = devloop(repo, 'status');
+    expect([broken.code, broken.lines.includes(line)]).toEqual([2, false]);
+  });
+  it('changes in the path-only directory are listed without their content', () => {
+    const repo = repository(), gone = 'docs/gates/old/evidence.txt';
+    const entries = () => digest(repo).base.entries.filter(e => e.path.startsWith('docs/gates/')).map(e => [e.path, e.kind, e.executable, e.oid]);
+    put(repo, gone, 'other\n');
+    expect(entries()).toEqual([]);
+    chmodSync(join(repo, gone), 0o755);
+    expect(entries()).toEqual([[gone, 'listed', true, null]]);
+    rmSync(join(repo, gone)); put(repo, 'docs/gates/new.txt', 'x\n');
+    expect(entries()).toEqual([['docs/gates/new.txt', 'listed', false, null], [gone, 'deleted', false, null]]);
+    accepted(repo, { base: { ...digest(repo).base, entries: [] } });
+    expect(enter(repo, 'ACCEPTED_OFFLINE').lines).toEqual(expect.arrayContaining(['scope_changed: docs/gates/new.txt', `scope_changed: ${gone}`]));
+    expect(() => new Workspace(repo, new Git(repo)).content(gone)).toThrow('path_only');
   });
 });
 
@@ -1127,7 +1598,7 @@ describe('devloop command line', () => {
   it('gate looks at the record as it will be, so content for the next state may already be filled in', () => {
     const repo = repository(), r = record('observe');
     r.history.pop(); r.state = 'ROOT_REVIEW';
-    put(repo, LEDGER, JSON.stringify(signal(V1)));
+    put(repo, LEDGER, JSON.stringify(reviewedAs(r, signal(V1))));
     save(repo, r);
     expect(enter(repo, 'OBSERVE_ONLY').code).toBe(0);
     expect(enter(repo, 'DESIGN')).toMatchObject({ code: 1, lines: expect.arrayContaining([`root_chosen: ${RECORD}`]) });
@@ -1137,10 +1608,12 @@ describe('devloop command line', () => {
 
   it('metrics report “no sample” instead of zero, and count each blocker once', () => {
     expect(metrics([], [], NOW)).toMatchObject({ recurrence: null, auditFixed: null, awaitingExposure: [], fallbacks: 0, rework: 0 });
-    const waiting = edited('accepted', r => { r.landed = { commit: 'a'.repeat(40), at: at(9) }; moved(r, 10, 'AWAITING_EXPOSURE'); audits(r, { findings: [finding('open'), finding('open', { id: 'B2' })] }, { confirms: 1, findings: [finding('fixed'), finding('open', { id: 'B2' })] }); });
+    const waiting = edited('accepted', r => { r.landed = { commit: 'a'.repeat(40), at: at(9), verification: 1 }; moved(r, 10, 'AWAITING_EXPOSURE'); audits(r, { findings: [finding('open'), finding('open', { id: 'B2' })] }, { confirms: 1, findings: [finding('fixed'), finding('open', { id: 'B2' })] }); });
     const reworked = until('VERIFY', r => moved(r, 9, 'DESIGN'));
     const ledger = signal(V1, exposure('V1/e', 20, ['V1/a'], 0, 0), exposure('V1/f', 30, ['V1/a'], 2, 1), V2 && patch('V4/d', 40));
-    expect(metrics([waiting, reworked], [ledger], NOW)).toMatchObject({ recurrence: { part: 1, whole: 1 }, auditFixed: { part: 1, whole: 2 }, awaitingExposure: [{ id: WP1, days: 1 }], pendingPatches: { [SIG]: 2 }, rework: 1, outcomes: { completed: 4 } });
+    expect(metrics([waiting, reworked], [ledger], NOW)).toMatchObject({ recurrence: { part: 1, whole: 1 }, auditFixed: { part: 1, whole: 2 }, awaitingExposure: [{ id: WP1, days: 1 }], pendingPatches: { [SIG]: 2 }, rework: 1, outcomes: { completed: 5 } });
+    const back = (to: State) => metrics([until('ACCEPTED_OFFLINE', r => moved(r, 9, to))], [], NOW).rework;
+    expect([back('IMPLEMENT'), back('DESIGN'), back('VERIFY')]).toEqual([1, 1, 0]);
   });
 });
 
@@ -1216,6 +1689,51 @@ describe('devloop process: offline and read-only', () => {
     const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => { const parts = line.split('\x1f'); return { args: parts.slice(0, -1).join(' '), env: parts.at(-1)!.trim() }; });
     expect(calls.length).toBeGreaterThan(10);
     for (const one of calls) { expect(one.args).toMatch(allowed); expect(one.env).toBe('GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0'); }
+  });
+
+  it('never opens a file under docs/gates, by path or through git', () => {
+    const repo = installed(repository()), dir = temp.tempDir('devloop-watch-'), opened = join(dir, 'opened'), asked = join(dir, 'asked'), hook = join(dir, 'hook.mjs');
+    put(repo, 'docs/gates/kept.txt', 'kept\n'); git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'gates');
+    const { base } = digest(repo);
+    accepted(repo, { base });
+    put(repo, 'docs/gates/old/evidence.txt', 'changed\n'); put(repo, 'docs/gates/new.txt', 'new\n');
+    writeFileSync(hook, `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const append = fs.appendFileSync, log = ${JSON.stringify(opened)};
+let busy = false;
+const wrap = (owner, name) => { const real = owner[name]; owner[name] = function (path, ...rest) { if (!busy && typeof path !== 'number') { busy = true; try { append(log, String(path) + '\\n'); } finally { busy = false; } } return real.call(this, path, ...rest); }; };
+for (const name of ['openSync', 'open', 'readFileSync', 'readFile', 'createReadStream', 'copyFileSync', 'copyFile', 'cpSync', 'cp']) wrap(fs, name);
+for (const name of ['open', 'readFile', 'copyFile', 'cp']) wrap(fs.promises, name);
+syncBuiltinESMExports();
+`);
+    const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(dir, 'git'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${asked}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    const gates = ['kept.txt', 'old/evidence.txt', 'new.txt'].map(name => join(repo, 'docs/gates', name));
+    const oids = [...gates.map(path => git(repo, 'hash-object', path)), ...git(repo, 'ls-tree', '-r', 'HEAD', 'docs/gates').split('\n').map(line => line.split(/\s+/)[2]!)];
+    const env = { PATH: `${dir}:${process.env.PATH ?? ''}`, NODE_OPTIONS: `--import=${pathToFileURL(hook).href}` };
+    const watched = [['status'], ['digest', WP1], ['gate', WP1, 'ACCEPTED_OFFLINE']].map(args => {
+      writeFileSync(opened, ''); writeFileSync(asked, '');
+      const result = cli(repo, args, env), paths = readFileSync(opened, 'utf8').split('\n'), calls = readFileSync(asked, 'utf8');
+      // 先證明監測有效：範圍內的一般檔案必定被開啟，git 也必定經過替身。
+      expect(paths, args[0]).toContain(join(repo, WORKBOOK));
+      expect(calls, args[0]).toContain('ls-files');
+      expect(paths.filter(path => path.includes('docs/gates')), args[0]).toEqual([]);
+      for (const oid of oids) expect(calls.split('\n').filter(line => line.includes('cat-file') && line.includes(oid)), args[0]).toEqual([]);
+      return result;
+    });
+    expect(watched.map(result => result.code)).toEqual([1, 0, 1]);
+    expect(watched[2]!.err + watched[2]!.out).toContain('scope_changed: docs/gates/new.txt');
+  });
+  it.skipIf(process.platform !== 'linux' || process.getuid?.() === 0)('gives the same answers when those files cannot be read', () => {
+    const repo = repository();
+    accepted(repo);
+    const run = () => [['status', '--json'], ['digest', WP1], ['gate', WP1, 'ACCEPTED_OFFLINE']].map(args => devloop(repo, ...args));
+    const readable = run();
+    // 0o200：擁有者可執行位元不變，只拿掉讀取權限。
+    chmodSync(join(repo, 'docs/gates/old/evidence.txt'), 0o200);
+    expect(() => readFileSync(join(repo, 'docs/gates/old/evidence.txt'))).toThrow();
+    expect(run()).toEqual(readable);
+    expect(readable.map(result => result.code)).toEqual([0, 0, 0]);
   });
 
   it('imports only the listed built-ins, zod and files of its own directory', () => {

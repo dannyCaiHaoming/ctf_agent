@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { UNSUPPORTED_FACTS } from '../../scripts/devloop/gate.js';
 import { classifyPattern, loadPolicy, parsePolicy, POLICY_PATH, ruleForFile, type Policy } from '../../scripts/devloop/policy.js';
 
 // V29 §2：流程規則只有一處定義。以前逐檔改型號與命令，每次都有檔案沒跟上；這裡把每個引用處與 policy.json 比對。
@@ -117,8 +118,8 @@ function ruleDrift(files: Files): string[] {
 // ---------- 事實聲明 ----------
 
 const FACTS = ['boundaryChange', 'productMethodAssets', 'network', 'targetContact', 'challengeMaterials', 'realModelCalls', 'containers', 'credentials', 'realRun'];
-/** 值為 `yes` 時工作包不承接的欄位；沒有任何授權可以放行。 */
-const UNSUPPORTED = ['challengeMaterials', 'credentials', 'targetContact', 'realModelCalls', 'realRun'];
+/** 值為 `yes` 時工作包不承接的欄位，取自 `gate` 實際拒絕的那一份；沒有任何授權可以放行。 */
+const UNSUPPORTED: readonly string[] = UNSUPPORTED_FACTS;
 /** 列出不承接欄位的每一處：檔案、該行的辨識文字，以及預期處數。 */
 const UNSUPPORTED_AT: ReadonlyArray<readonly [file: string, mark: string, places: number]> = [[DEV, '的工作不由本流程承接', 1], [SPEC, '的工作不由本流程承接', 2], [SPEC, '| `boundary_unsupported` |', 1]];
 

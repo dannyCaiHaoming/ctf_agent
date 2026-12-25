@@ -1,6 +1,6 @@
 # V30：工作包檢查與批次產生器的審計加固
 
-**狀態（2026-12-25）：已定稿（Gemini 4 Neon 實作前審計通過），尚未實作；只做無模型加固，不授權真實 run。**
+**狀態（2026-12-25）：已實作並通過無模型驗收（typecheck、build、npm test 89 檔／3,442 項）與 Gemini 4 Neon 實作後審計；只做無模型加固，不授權真實 run。**
 
 ## 0. 範圍、依據與 Non-Goals
 
@@ -590,6 +590,14 @@ git diff --check
 
 **審計未涵蓋：** 沒有執行命令或測試；沒有逐行讀完 `alibaba-batch-config.py` 與 eval 測試；沒有檢視未變更的 `apps/`、`packages/`、`product/` 與 `docs/gates/` 內容。
 
+### 11.2 實作後審計（Gemini 4 Neon）
+
+Gemini 4 Neon High 對 V30 A（`2ec56c6f`）與 B（工作區 diff）做實作後獨立唯讀審計：無 Blocker、無 Major，結論可接受；三項 Note 分別為本節收尾同步、`verificationProblems` 變數可日後合併、`orphanProblems` 對非標準 `review` 鍵名僅備註。所有 14 項與 V30 §2.1–§2.14 均核實完成，未發現新邊界或安全退化。
+
 ## 12. 實作與驗收結果
 
-尚未實作。
+- 提交：規格 `5ff2f8ec`；V30 A（項目 10–14）`2ec56c6f`；V30 B（項目 1–9）為本提交。
+- 主控獨立驗收（2026-12-25）：`npm run check`（89 檔／3,442 項）、`npm run devloop -- status --json`（目前無紀錄，exit 0）、`git diff --check` 全部通過；A1/A2 Python self-test 全過；`docs-lint`、`repo-boundaries`、`workflow-policy`、`root-instructions` 隨全套測試通過，未調高 lint 基線。
+- 測試覆蓋：15 個原反例先在舊碼失敗、修正後通過；突變測試 44 個（最終全部被測試抓到）；`docs/gates/` 開檔監測、`landed_content` 基準第三版本、逐筆回退／審計時間與 actor、exposures 逐次授權配對等皆有正反案例。
+- 實作後獨立審計：Gemini 4 Neon High 無 Blocker／Major，可接受；V29 §12 與 `record.ts` 逐字一致的契約測試通過。
+- 邊界：只完成 V30 無模型加固；V29 步驟 3–5、真實模型行為、遠端 CI、真實工作包流程效益仍為未驗證；曝露狀態維持未曝露。

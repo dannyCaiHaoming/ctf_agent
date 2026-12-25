@@ -1,14 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { workFiles } from '../../scripts/devloop/digest.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 // 倉庫邊界 lint：不自建 provider 求解循環、OpenCode 只用公開接口、產品資產不含單題答案、測試資料只用合成值。
 // 所有檢查在目錄或檔案不存在時直接略過。
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const temp = useTempCleanup();
 
 // 新增本機題目時補上（不分大小寫比對 product/** 的追蹤文字檔）。
 const LOCAL_CHALLENGE_NAMES = [
@@ -279,11 +282,15 @@ export function findFlagsOrChallengeNames(text: string): string[] {
  * 工作包紀錄的檔名與逐行內容。回傳只有檔案序號、行號（檔名為 0）與規則碼：命中的名稱不能再由測試日誌外流。
  * JSON 的 `\\uXXXX` 先還原，否則跳脫寫法可以避開比對。
  */
-export function workRecordHits(files: ReadonlyArray<readonly [name: string, text: string]>): string[] {
+export function workRecordHits(files: ReadonlyArray<readonly [name: string, text: string | undefined]>): string[] {
   const unescape = (text: string) => text.replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-  return files.flatMap(([name, text], index) => [name, ...text.split('\n')]
-    .flatMap((line, i) => findFlagsOrChallengeNames(unescape(line)).length > 0 ? [`#${index + 1}:${i} name_or_flag`] : []));
+  return files.flatMap(([name, text], index) => {
+    const at = name === '' ? '#0' : `#${index + 1}`, hits = [name, ...text?.split('\n') ?? []].flatMap((line, i) => findFlagsOrChallengeNames(unescape(line)).length > 0 ? [`${at}:${i} name_or_flag`] : []);
+    return text === undefined ? [...hits, `${at}:0 not_a_file`] : hits;
+  });
 }
+/** 連結、特殊檔案與不可讀的項目沒有內容；不經過會跟隨連結的 `walk()`。 */
+const workRecords = (root: string) => workFiles(root).map(({ name, content }) => [name, content?.toString('utf8')] as const);
 
 // ---------- 檔案列舉 ----------
 
@@ -465,8 +472,7 @@ describe('repo-boundaries: 真實倉庫', () => {
   });
 
   it('docs/superpowers/work/** 的檔名與內容不含旗標樣式字串與本機題目名稱', () => {
-    const files = ALL.filter((f) => f.startsWith('docs/superpowers/work/')).map((f) => [f, readFileSync(join(REPO, f), 'utf8')] as const);
-    expect(workRecordHits(files)).toEqual([]);
+    expect(workRecordHits(workRecords(REPO))).toEqual([]);
   });
 
   it('tests/** 與 fixtures/** 只用保留範圍 IP、合成主機與佔位旗標', () => {
@@ -633,6 +639,16 @@ describe('repo-boundaries: 純函式自檢', () => {
     const name = LOCAL_CHALLENGE_NAMES[0]!, escaped = `\\u${name.charCodeAt(0).toString(16).padStart(4, '0')}${name.slice(1)}`;
     const hits = workRecordHits([['WP-20261226-01.json', '{\n"title": "合成"\n}'], [`${name}.json`, `a\n${name.toUpperCase()}\n${escaped}`], ['x', 'flag{synthetic-1}']]);
     expect(hits).toEqual(['#2:0 name_or_flag', '#2:2 name_or_flag', '#2:3 name_or_flag', '#3:1 name_or_flag']);
+  });
+
+  it('工作包紀錄：連到倉庫外的檔案與目錄只回報，不讀內容、不列檔名', () => {
+    const name = LOCAL_CHALLENGE_NAMES[0]!, base = temp.tempDir('work-links-'), outside = join(base, 'outside'), work = join(base, 'repo/docs/superpowers/work');
+    mkdirSync(outside); mkdirSync(work, { recursive: true });
+    writeFileSync(join(outside, `${name}.json`), name);
+    writeFileSync(join(work, 'WP-20261226-01.json'), '{}');
+    symlinkSync(join(outside, `${name}.json`), join(work, 'WP-20261226-02.json'));
+    symlinkSync(outside, join(work, 'signals'));
+    expect(workRecordHits(workRecords(join(base, 'repo')))).toEqual(['#2:0 not_a_file', '#3:0 not_a_file']);
   });
 
   it('旗標內容規則', () => {

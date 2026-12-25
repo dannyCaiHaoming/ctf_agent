@@ -1,14 +1,15 @@
 // 摘要、驗收輸入集合與改動歸屬（V29 §3.3–§3.5）。只讀檔；任何無法確定內容的檔案都使命令失敗，不略過。
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, posix, sep } from 'node:path';
 import { DevloopError, type Git, type TreeEntry } from './git.js';
 import type { BaseEntry } from './record.js';
 
 /** 證據本身寫在這裡；若計入，寫下驗收結果就會使該次驗收失效。 */
 export const WORK_DIR = 'docs/superpowers/work';
-/** 歷史原始證據：連結檢查只看路徑是否存在，沒有測試讀取內容。 */
-const PATH_ONLY_DIR = 'docs/gates/';
+/** 歷史原始證據：依倉庫的讀取邊界不讀內容，只看路徑、檔案類型與可執行位元。 */
+export const PATH_ONLY = 'docs/gates/**';
+export const pathOnly = (path: string): boolean => path.startsWith(PATH_ONLY.slice(0, -2));
 const RESULTS_TITLE = '實作與驗收結果';
 
 export const sha256 = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex');
@@ -103,62 +104,128 @@ export function readInside(root: string, dir: string, path: string): Buffer {
   return file.content;
 }
 
+/** `name` 相對於工作包目錄；空字串表示目錄本身。`content` 為 undefined 表示不是可安全讀取的一般檔案。 */
+export interface WorkFile { name: string; content: Buffer | undefined }
+/**
+ * 工作包目錄下的每個項目，供洩漏檢查使用。逐層 `lstat`，連結與特殊檔案只回報、不進入也不讀取：
+ * 跟隨連結會把倉庫外的檔名與內容帶進測試輸出。無法判斷的項目一律列出，不略過。
+ */
+export function workFiles(root: string): WorkFile[] {
+  const kindOf = (path: string) => { try { const stat = lstatSync(join(root, path)); return stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : 'other'; } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'other'; } };
+  const out: WorkFile[] = [], refuse = (name: string) => { out.push({ name, content: undefined }); };
+  const walk = (name: string) => {
+    let children: string[];
+    try { children = readdirSync(join(root, WORK_DIR, name)); } catch { return refuse(name); }
+    for (const child of children) {
+      const path = name ? `${name}/${child}` : child, kind = kindOf(`${WORK_DIR}/${path}`);
+      if (kind === 'directory') { walk(path); continue; }
+      if (kind !== 'file') { refuse(path); continue; }
+      try { out.push({ name: path, content: readRegular(root, `${WORK_DIR}/${path}`)?.content }); } catch { refuse(path); }
+    }
+  };
+  const parts = WORK_DIR.split('/');
+  for (let i = 1; i <= parts.length; i++) {
+    const kind = kindOf(parts.slice(0, i).join('/'));
+    if (kind === 'missing') return [];
+    if (kind !== 'directory') return [{ name: '', content: undefined }];
+  }
+  walk('');
+  return out.sort((a, b) => a.name < b.name ? -1 : 1);
+}
+
 // ---------- 驗收輸入集合與改動 ----------
 
 const inWork = (path: string) => path.startsWith(`${WORK_DIR}/`);
 
-export type AcceptanceEntry = readonly [path: string, kind: 'file', executable: boolean, digest: string] | readonly [path: string, kind: 'deleted' | 'listed'];
-/** 摘要只看路徑、可執行位元與內容，不看是否追蹤或 HEAD，所以把同樣內容提交後仍相同。 */
+/** 某個檔案在某個時間點的樣子。`listed` 只有路徑進入驗收摘要；可執行位元仍供改動判斷使用。 */
+type Content = { kind: 'file'; executable: boolean; oid: string } | { kind: 'listed'; executable: boolean };
+export type AcceptanceEntry = readonly [path: string, kind: 'file', executable: boolean, oid: string] | readonly [path: string, kind: 'listed'];
+/**
+ * 只含目前存在的檔案，只看路徑、可執行位元與內容，不看是否追蹤或 HEAD，所以把同樣內容提交後仍相同。
+ * 刪除不另記一筆：提交之後沒有任何來源還知道那個路徑，補記就會使摘要在提交時改變。路徑消失本身已使摘要不同。
+ */
 export const acceptanceDigest = (entries: readonly AcceptanceEntry[]): string => digestOf([...entries].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+const acceptanceOf = (files: Iterable<readonly [path: string, content: Content]>): string =>
+  acceptanceDigest([...files].map(([path, c]): AcceptanceEntry => c.kind === 'file' ? [path, 'file', c.executable, c.oid] : [path, 'listed']));
 
 export type Change = BaseEntry;
 
-/** 目前工作區的內容。每個檔案在一次命令內只讀一次，讓各項摘要描述同一份內容。 */
+/** 提交中的檔案，套用與工作區相同的集合規則。物件編號取自 `ls-tree`，不讀內容。 */
+function committedFiles(tree: ReadonlyMap<string, TreeEntry>): Map<string, Content> {
+  const out = new Map<string, Content>();
+  for (const [path, { mode, oid }] of tree) {
+    if (mode !== '100644' && mode !== '100755') throw new DevloopError('tree_unsupported', path);
+    if (!inWork(path)) out.set(path, pathOnly(path) ? { kind: 'listed', executable: mode === '100755' } : { kind: 'file', executable: mode === '100755', oid });
+  }
+  return out;
+}
+
+/** 目前工作區的內容。每個檔案在一次命令內只看一次，讓各項摘要描述同一份內容。 */
 export class Workspace {
-  private readonly cache = new Map<string, { executable: boolean; digest: string; oid: string } | undefined>();
+  private readonly cache = new Map<string, Content | undefined>();
   private listed?: string[];
   private index?: Set<string>;
   constructor(private readonly root: string, private readonly git: Git) {}
 
   private files(): string[] { return this.listed ??= this.git.files().filter(path => !inWork(path)); }
-  private read(path: string) {
-    if (!this.cache.has(path)) {
-      const file = readRegular(this.root, path);
-      this.cache.set(path, file && { executable: file.executable, digest: sha256(file.content), oid: createHash('sha1').update(`blob ${file.content.length}\0`).update(file.content).digest('hex') });
-    }
+  private look(path: string): Content | undefined {
+    if (!this.cache.has(path)) this.cache.set(path, pathOnly(path) ? this.name(path) : this.read(path));
     return this.cache.get(path);
+  }
+  private name(path: string): Content | undefined {
+    const file = readRegular(this.root, path, { content: false });
+    return file && { kind: 'listed', executable: file.executable };
+  }
+  private read(path: string): Content | undefined {
+    const file = this.open(path);
+    return file && { kind: 'file', executable: file.executable, oid: createHash('sha1').update(`blob ${file.content.length}\0`).update(file.content).digest('hex') };
+  }
+  /** 唯一讀取內容的地方。呼叫端應已先分流；這裡再擋一次，日後新增的呼叫端漏掉時會失敗而不是讀到。 */
+  private open(path: string) {
+    if (pathOnly(path)) throw new DevloopError('path_only', path);
+    return readRegular(this.root, path);
   }
 
   acceptance(): string {
-    return acceptanceDigest(this.files().map((path): AcceptanceEntry => {
-      if (path.startsWith(PATH_ONLY_DIR)) return [path, readRegular(this.root, path, { content: false }) ? 'listed' : 'deleted'];
-      const file = this.read(path);
-      return file ? [path, 'file', file.executable, file.digest] : [path, 'deleted'];
-    }));
+    return acceptanceOf(this.files().flatMap(path => { const now = this.look(path); return now ? [[path, now] as const] : []; }));
   }
 
-  /** 相對某個提交已改動的每一個檔案。以實際位元組計算物件編號，不依賴索引或 diff。 */
+  /** 相對某個提交已改動的每一個檔案。以實際位元組計算物件編號，不依賴索引或 diff；只計路徑的檔案不比較內容。 */
   changes(tree: ReadonlyMap<string, TreeEntry>): Change[] {
-    const tracked = this.index ??= this.git.tracked(), present = new Set(this.files()), out: Change[] = [];
-    for (const [path, { mode }] of tree) if (mode !== '100644' && mode !== '100755') throw new DevloopError('tree_unsupported', path);
-    for (const path of [...new Set([...tree.keys(), ...present])].sort()) {
-      if (inWork(path)) continue;
-      const before = tree.get(path), now = present.has(path) ? this.read(path) : undefined;
-      if (now) {
-        if (before && before.oid === now.oid && (before.mode === '100755') === now.executable) continue;
-        out.push({ path, tracked: tracked.has(path), kind: 'file', executable: now.executable, digest: now.digest });
-      } else if (before) out.push({ path, tracked: tracked.has(path), kind: 'deleted', executable: false, digest: null });
+    const tracked = this.index ??= this.git.tracked(), present = new Set(this.files()), committed = committedFiles(tree), out: Change[] = [];
+    for (const path of [...new Set([...committed.keys(), ...present])].sort()) {
+      const before = committed.get(path), now = present.has(path) ? this.look(path) : undefined;
+      if (canonical(before) === canonical(now)) continue;
+      const kind = now?.kind ?? 'deleted';
+      out.push({ path, tracked: tracked.has(path), kind, executable: now?.executable ?? false, oid: now?.kind === 'file' ? now.oid : null });
     }
     return out;
   }
 
   /** 目前內容；不存在回 undefined。 */
-  content(path: string): Buffer | undefined { return readRegular(this.root, path)?.content; }
+  content(path: string): Buffer | undefined { return this.open(path)?.content; }
+}
+
+/**
+ * 由提交重算驗收摘要。驗收當時的工作區可能含有別人尚未提交的改動，所以要疊上 `base.entries` 才能重現。
+ * 疊上之前先核對：提交中該路徑必須是原本的內容（別人沒提交）或基準記錄的內容（別人原樣提交）。
+ * 直接覆寫會蓋掉提交中未經驗收的第三種內容，使摘要看似相符。
+ */
+export function landedAcceptance(landed: ReadonlyMap<string, TreeEntry>, base: ReadonlyMap<string, TreeEntry>, entries: readonly BaseEntry[]): { digest: string } | { conflict: string } {
+  const files = committedFiles(landed), before = committedFiles(base);
+  // 只計路徑的檔案不比較可執行位元：它不在驗收摘要內。
+  const same = (a: Content | undefined, b: Content | undefined) => a?.kind === b?.kind && (a?.kind !== 'file' || canonical(a) === canonical(b));
+  for (const { path, kind, executable, oid } of entries) {
+    const recorded: Content | undefined = kind === 'deleted' ? undefined : kind === 'listed' ? { kind, executable } : { kind, executable, oid: oid! };
+    if (!same(files.get(path), before.get(path)) && !same(files.get(path), recorded)) return { conflict: path };
+    if (recorded) files.set(path, recorded); else files.delete(path);
+  }
+  return { digest: acceptanceOf(files) };
 }
 
 /** 把目前的改動分成本工作包的，與基準中已有、但內容又變了因而無法歸屬的。是否追蹤不計：暫存別人的檔案不改變內容。 */
 export function attribute(base: readonly BaseEntry[], current: readonly Change[]): { own: Change[]; baselineChanged: string[] } {
-  const same = (a: Change, b: Change) => a.kind === b.kind && a.executable === b.executable && a.digest === b.digest;
+  const same = (a: Change, b: Change) => a.kind === b.kind && a.executable === b.executable && a.oid === b.oid;
   const now = new Map(current.map(change => [change.path, change])), known = new Set(base.map(entry => entry.path));
   return {
     own: current.filter(change => !known.has(change.path)),
