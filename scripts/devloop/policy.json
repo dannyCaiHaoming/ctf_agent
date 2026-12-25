@@ -5,11 +5,11 @@
   "acceptance": "npm run check",
   "roles": {
     "design": { "provider": "antigravity", "model": "gemini-4-neon", "options": { "thought_level": "high" } },
-    "audit": { "provider": "codex", "model": "gpt-6.3-astra", "options": { "reasoningEffort": "high" } },
-    "auditSubstitute": { "provider": "antigravity", "model": "gemini-4-neon", "options": { "thought_level": "high" } },
-    "auditLastResort": { "provider": "claudeAgent", "model": "claude-sonnet-5-6", "options": {} },
-    "implementAB": { "provider": "claudeAgent", "model": "claude-opus-5-6", "options": { "effort": "high" } },
-    "implementC": { "provider": "claudeAgent", "model": "claude-sonnet-5-6", "options": {} },
+    "audit": { "provider": "claudeAgent", "model": "claude-opus-5-6", "options": { "effort": "high" } },
+    "auditSubstitute": { "provider": "codex", "model": "gpt-6.3-astra", "options": { "reasoningEffort": "medium" } },
+    "auditLastResort": { "provider": "antigravity", "model": "gemini-4-neon", "options": { "thought_level": "high" } },
+    "implementAB": { "provider": "claudeAgent", "model": "claude-sonnet-5-6", "options": { "effort": "max" } },
+    "implementC": { "provider": "claudeAgent", "model": "claude-sonnet-5-6", "options": { "effort": "max" } },
     "implementFallback": { "provider": "opencode", "model": "huoshan1/deepseek-v4.1-flash", "options": { "variant": "max" } }
   },
   "fallback": { "from": { "A": "implementAB", "B": "implementAB", "C": "implementC" }, "to": "implementFallback" },

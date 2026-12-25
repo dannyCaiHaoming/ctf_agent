@@ -17,14 +17,14 @@
 | --- | --- | --- | --- |
 | **流程控制（主控）與最終驗收** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }` | 界定任務與授權邊界、完成 §4 Step 0 根源審查並負責其結論、判定級別、派發各角色子任務、收斂審計意見、執行獨立無模型驗證、反洩露抽核與文件索引同步。實作由誰完成都不改變主控的驗收責任。 |
 | **方案設計** | Gemini 4 Neon | `providerInstanceId: "antigravity"`, `model: "gemini-4-neon"`, `options: { thought_level: "high" }` | 盤點實碼與契約現況、起草架構優化方案、精確改動清單與無模型契約測試清單；不直接修改檔案、不啟動容器或模型 run。 |
-| **獨立審計（實作前與實作後）** | Codex GPT 6.3 Astra | `providerInstanceId: "codex"`, `model: "gpt-6.3-astra"`, `options: { reasoningEffort: "high" }` | **唯讀把關**：核對方案與真實原始碼、架構不變條件（薄控制層、OpenCode 公開介面、最小權限、資料隔離）、邊界案例、既有測試衝突與過擬合風險；不修改任何檔案、不啟動容器或模型 run。何時必須審計見 [§4 的分級](#審計門檻與分級)。 |
-| **替代審計（須逐次授權）** | Gemini 4 Neon High | `providerInstanceId: "antigravity"`, `model: "gemini-4-neon"`, `options: { thought_level: "high" }` | 首選審計額度不足、服務不可用或安全拒絕，且使用者為該工作包的該階段授權時使用；可審敏感路徑與 C 級。它起草過的規格不能自己審。條件見 [§4 的替代審計](#替代審計)。 |
-| **最後替代審計（須逐次授權，只限非敏感 B 級）** | Claude Sonnet 5.6 | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`, `options: {}` | 前兩者都不可用時才申請。不審 A 級、敏感路徑與任何 C 級；審計能力未經量測，申請時須告知使用者。 |
-| **A、B 級實作** | Claude Opus 5.6 High | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-6"`, `options: { effort: "high" }` | 嚴格依定稿規格修改程式碼、新增／更新無模型契約測試、同步規格文件，並執行驗收命令 `npm run check`；不執行 `git commit`／`git push`，不執行任何真實求解 run 或目標連線。 |
-| **C 級實作** | Claude Sonnet 5.6 | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`, `options: {}` | 只改 C 級路徑，其餘限制與 A、B 級實作相同；發現需要碰到 B 級路徑時停下回報。 |
+| **獨立審計（實作前與實作後）** | Claude Opus 5.6 High | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-6"`, `options: { effort: "high" }` | **唯讀把關**：核對方案與真實原始碼、架構不變條件（薄控制層、OpenCode 公開介面、最小權限、資料隔離）、邊界案例、既有測試衝突與過擬合風險；不修改任何檔案、不啟動容器或模型 run。何時必須審計見 [§4 的分級](#審計門檻與分級)。 |
+| **替代審計（須逐次授權）** | Codex GPT 6.3 Astra | `providerInstanceId: "codex"`, `model: "gpt-6.3-astra"`, `options: { reasoningEffort: "medium" }` | 首選審計額度不足、服務不可用或安全拒絕，且使用者為該工作包的該階段授權時使用；可審敏感路徑與 C 級。它起草過的規格不能自己審。條件見 [§4 的替代審計](#替代審計)。 |
+| **最後替代審計（須逐次授權，只限非敏感 B 級）** | Gemini 4 Neon High | `providerInstanceId: "antigravity"`, `model: "gemini-4-neon"`, `options: { thought_level: "high" }` | 前兩者都不可用時才申請。不審 A 級、敏感路徑與任何 C 級；它起草過的規格不能自己審。 |
+| **A、B 級實作** | Claude Sonnet 5.6 Max | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`, `options: { effort: "max" }` | 嚴格依定稿規格修改程式碼、新增／更新無模型契約測試、同步規格文件，並執行驗收命令 `npm run check`；不執行 `git commit`／`git push`，不執行任何真實求解 run 或目標連線。 |
+| **C 級實作** | Claude Sonnet 5.6 Max | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`, `options: { effort: "max" }` | 只改 C 級路徑，其餘限制與 A、B 級實作相同；發現需要碰到 B 級路徑時停下回報。 |
 | **實作回退** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }` | 任一級別的實作中斷，且 [§3.2](#32-回退條件) 的條件全部成立時啟用。規格、範圍、測試與驗收標準與原派單相同，限制也相同。 |
 
-> **在 Claude Code 內直接工作、沒有 T3 派單時**：A、B 級交給 [`implementer-high`](../.claude/agents/implementer-high.md)，C 級交給 [`implementer`](../.claude/agents/implementer.md)。
+> **在 Claude Code 內直接工作、沒有 T3 派單時**：A、B 級交給 [`implementer-high`](../.claude/agents/implementer-high.md)，C 級交給 [`implementer`](../.claude/agents/implementer.md)（皆為 Claude Sonnet 5.6 Max）。
 >
 > **註（OpenCode 模型識別碼）**：本環境的 `opencode` 實例暴露 `huoshan1/deepseek-v4.1-flash`（`variant`：`low`／`high`／`max`）與 `huoshan1/MiniMax-M4`；原 `deepseek_harness` 實例與舊的 `volcengine`／`zhipu`／`baidu` 渠道條目已停用。開發流程控制與實作回退固定使用 `variant: "max"`；做題手冊的實驗模式跑題與唯讀復盤使用 `variant: "high"`。若所需模型或變體不可用，先經 `orchestrator_capabilities` 確認，再依使用者當次指示處理；未經指示不私自改用其他模型或變體。
 
@@ -65,16 +65,16 @@
 
 聲明只用來如實描述任務，不用來影響供應商的判斷。`challengeMaterials`、`credentials`、`targetContact`、`realModelCalls` 或 `realRun` 為 `yes` 的工作不由本流程承接，停下詢問使用者。後三項屬於真實執行，須依 [AGENTS.md](../AGENTS.md)「边界」一節取得當次授權，再依 [做題手冊](multi-model-solving-workflow.md) 另行處理。
 
-### 2.2 降低 Claude Opus 5.6 安全過濾器誤判的派單實踐
+### 2.2 降低 Claude 模型安全過濾器誤判的派單實踐
 
-Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名詞的開發派單容易產生非預期的誤攔截（false positive）。為盡量確保 Claude Opus 5.6 High 能順利完成純工程實作，派單前主控須執行以下四項純工程化整理（目的是**如實呈現純軟體架構任務本質**，絕非掩飾越界需求）：
+Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名詞的開發派單容易產生非預期的誤攔截（false positive）。為盡量確保審計（Claude Opus 5.6 High）與實作（Claude Sonnet 5.6 Max）能順利完成純工程任務，派單前主控須執行以下四項純工程化整理（目的是**如實呈現純軟體架構任務本質**，絕非掩飾越界需求）：
 
 1. **只用軟體工程對象描述需求**：
    - 使用精確的程式碼模組、型別、函式與資料契約詞彙（例如 `ControlService`、`ExperienceStore`、`takeSkillReferences`、`evidence_refs`、`method_index`、`progress-ledger`、位元組上限、排序規則、回傳型別與錯誤碼）。
-   - **不將**歷史題目名稱、漏洞類型細節、攻擊鏈敘述或題面背景貼進實作派單；若需說明動機，僅寫抽象的工程問題（例如「未指名檔名時按字母序截斷導致配置檔案錯配」「`evidence_refs` 驗證規則未放行受管資源識別碼」）。
+   - **不將**歷史題目名稱、漏洞類型細節、攻擊鏈敘述或題面背景貼進審計或實作派單；若需說明動機，僅寫抽象的工程問題（例如「未指名檔名時按字母序截斷導致配置檔案錯配」「`evidence_refs` 驗證規則未放行受管資源識別碼」）。
 2. **純宿主架構與領域文字資產分流派單**：
    - 將 `apps/`、`packages/`、`config/`、`tests/contract/` 的純 TypeScript 程式碼與測試改動，與 `product/skills/` 內含安全領域方法詞彙的參考文字拆成不同派單；
-   - 優先讓 Claude Opus 5.6 High 專注處理純宿主程式碼、插件、狀態機與契約測試，避免無關領域詞彙連累整批程式實作被攔截。
+   - 優先讓 Claude 模型專注處理純宿主程式碼、插件、狀態機與契約測試，避免無關領域詞彙連累整批程式實作被攔截。
 3. **收窄唯讀檢索範圍**：
    - 在派單中明確列出需要讀取與修改的精確檔案路徑清單與行號範圍；
    - 明確要求子代理**不要讀取** `external_labs/`、歷史 `runs/` 或 `docs/superpowers/analysis/` 內的題目復盤長文。
@@ -221,7 +221,7 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
   5. **明確不做（Non-Goals）**，防止範圍膨脹。
 - 方案設計只提案與列出改動清單，不直接修改檔案；產出交回主控整理後送審。
 
-### Step 2：審計把關（Codex GPT 6.3 Astra）與定稿
+### Step 2：審計把關（Claude Opus 5.6 High）與定稿
 - 開頭附 §2.1 的事實聲明，透過 `delegate_task`（`role: "review"`, `mode: "async"`）派發給 §1 的獨立審計角色進行唯讀審計：
   - 檢查 Step 0 結論：引入來源是否屬實、前提是否真的改變、替代方案是否公平比較，以及方案是否只是在原機制上再加一層檢查；
   - 檢查方案是否與真實實碼、型別與執行順序一致；

@@ -1,7 +1,8 @@
 ---
 name: implementer
-description: 按已定 brief 執行 C 級改動的實作子代理（Sonnet 5.6）。A、B 級改動用 implementer-high。主 session 做需求判斷、design 與驗收。
+description: 按已定 brief 執行 C 級改動的實作子代理（Sonnet 5.6 Max）。A、B 級改動用 implementer-high。主 session 做需求判斷、design 與驗收。
 model: claude-sonnet-5-6
+effort: max
 ---
 
 照 brief 修改 C 級路徑的文件與測試。途中可只跑受影響的測試，完成前跑驗收命令 `npm run check`。

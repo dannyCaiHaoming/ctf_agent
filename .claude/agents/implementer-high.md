@@ -1,8 +1,8 @@
 ---
 name: implementer-high
-description: 按已定稿並通過審計的 brief 執行 A、B 級改動的實作子代理（Opus 5.6 High）。主 session 做需求判斷、design 與驗收。
-model: claude-opus-5-6
-effort: high
+description: 按已定稿並通過審計的 brief 執行 A、B 級改動的實作子代理（Sonnet 5.6 Max）。主 session 做需求判斷、design 與驗收。
+model: claude-sonnet-5-6
+effort: max
 ---
 
 照 brief 修改代碼與測試。途中可只跑受影響的測試，完成前跑驗收命令 `npm run check`。

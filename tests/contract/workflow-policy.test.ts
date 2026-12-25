@@ -160,19 +160,21 @@ describe('V29 workflow policy: one definition, every reference in step', () => {
   const { implementAB, implementC } = policy.roles;
   it.each<[string, string, string, string]>([
     ['主表的實作型號', DEV, `\`model: "${implementAB.model}"\``, '`model: "claude-opus-5-5"`'],
-    ['主表的 C 級型號換成 A、B 級的', DEV, `\`model: "${implementC.model}"\``, `\`model: "${implementAB.model}"\``],
+    ['主表的 C 級型號換成其他模型', DEV, '| **C 級實作** | Claude Sonnet 5.6 Max | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`', '| **C 級實作** | Claude Sonnet 5.6 Max | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-6"`'],
     ['主表的回退變體', DEV, 'options: { variant: "max" }', 'options: { variant: "low" }'],
-    ['主表的審計選項', DEV, 'reasoningEffort: "high"', 'reasoningEffort: "low"'],
+    ['主表的審計選項', DEV, 'options: { effort: "high" }', 'options: { effort: "low" }'],
+    ['主表的替代審計選項', DEV, 'reasoningEffort: "medium"', 'reasoningEffort: "low"'],
     ['主表的設計 provider', DEV, 'providerInstanceId: "antigravity"', 'providerInstanceId: "opencode"'],
-    ['手冊正文的顯示名稱', DEV, '（Codex GPT 6.3 Astra）', '（Codex GPT 6.2 Astra）'],
-    ['做題手冊的顯示名稱', SOLVE, 'Codex GPT 6.3 Astra', 'Codex GPT 6.2 Astra'],
+    ['手冊正文的顯示名稱', DEV, '（Claude Opus 5.6 High）', '（Claude Opus 5.5 High）'],
+    ['做題手冊的顯示名稱', SOLVE, 'Claude Opus 5.6 High', 'Claude Opus 5.5 High'],
     ['做題手冊的實驗模型', SOLVE, 'OpenCode DeepSeek V4.1 Flash High', 'OpenCode DeepSeek V4 Flash High'],
     ['AGENTS.md 的型號', 'AGENTS.md', 'Opus 5.6', 'Opus 5.5'],
-    ['CLAUDE.md 的對應', 'CLAUDE.md', `\`implementer\`（\`${implementC.model}\`）`, `\`implementer\`（\`${implementAB.model}\`）`],
-    ['README.md 的對應', 'README.md', `\`implementer-high\`（\`${implementAB.model}\`）`, `\`implementer-high\`（\`${implementC.model}\`）`],
-    ['C 級子代理的型號', AGENT_C, `model: ${implementC.model}`, `model: ${implementAB.model}`],
-    ['A、B 級子代理的型號', AGENT_AB, `model: ${implementAB.model}`, `model: ${implementC.model}`],
-    ['A、B 級子代理的強度', AGENT_AB, 'effort: high', 'effort: low'],
+    ['CLAUDE.md 的對應', 'CLAUDE.md', '`implementer`（`claude-sonnet-5-6`）', '`implementer`（`claude-opus-5-6`）'],
+    ['README.md 的對應', 'README.md', '`implementer-high`（`claude-sonnet-5-6`）', '`implementer-high`（`claude-opus-5-6`）'],
+    ['C 級子代理的型號', AGENT_C, `model: ${implementC.model}`, 'model: claude-opus-5-6'],
+    ['A、B 級子代理的型號', AGENT_AB, `model: ${implementAB.model}`, 'model: claude-opus-5-6'],
+    ['A、B 級子代理的強度', AGENT_AB, 'effort: max', 'effort: high'],
+    ['C 級子代理的強度', AGENT_C, 'effort: max', 'effort: high'],
     ['codex.sh 的實際型號', CODEX, `think) model="${policy.codexCli.think}"`, 'think) model="gpt-6.2-astra"'],
     ['codex.sh 的用法說明', CODEX, `impl ：${policy.codexCli.impl}`, `impl ：${policy.codexCli.think}`],
     ['package.json 的驗收內容', 'package.json', 'npm run typecheck && npm run build && npm test', 'npm run typecheck && npm run test:deterministic'],
@@ -213,7 +215,7 @@ describe('V29 workflow policy: one definition, every reference in step', () => {
   it('changing only the policy is caught at every place that quotes it', () => {
     const newer: Policy = { ...policy, roles: { ...policy.roles, implementAB: { ...implementAB, model: 'claude-opus-9-9' } } };
     const files = new Set(drift(real, newer).map(problem => problem.split(':')[0]));
-    expect([...files].sort()).toEqual([AGENT_AB, 'AGENTS.md', 'CLAUDE.md', 'README.md', DEV].sort());
+    expect([...files].sort()).toEqual([AGENT_AB, 'CLAUDE.md', 'README.md', DEV].sort());
   });
 });
 
@@ -270,7 +272,7 @@ describe('V29 workflow policy: file validation', () => {
     ['名單指向其他角色', value => { value.auditSubstitutes[0].role = 'implementAB'; }],
     ['最後替代可審敏感路徑', value => { value.auditSubstitutes[1].sensitive = true; }],
     ['兩個替代審計者是同一個模型', value => { value.roles.auditLastResort = value.roles.auditSubstitute; }],
-    ['替代審計者就是首選', value => { value.roles.auditSubstitute.model = ' GPT-6.3-Astra '; }],
+    ['替代審計者就是首選', value => { value.roles.auditSubstitute.model = ' Claude-Opus-5-6 '; }],
     ['主控換供應商名稱進入名單', value => { value.roles.auditSubstitute = { provider: 'other', model: 'another/DeepSeek-V4.1-Flash', options: {} }; }],
     ['內容版本不是正整數', value => { value.version = 0; }],
     ['缺少 C 級的回退來源', value => { delete value.fallback.from.C; }],

@@ -46,7 +46,7 @@ describe('devloop record: structure', () => {
     ['結束早於開始', 'accepted', r => { r.calls[1]!.endedAt = at(4); }, 'call_time'],
     ['驗收結束早於開始', 'accepted', r => { r.verifications[0]!.endedAt = at(6); }, 'verification_time'],
     ['自審', 'accepted', r => { r.audits[0]!.reviewer = 'gemini-4-neon'; }, 'audit_self'],
-    ['自審只差大小寫與空白', 'accepted', r => { r.audits[0]!.authors = [' GPT-6.3-Astra ']; }, 'audit_self'],
+    ['自審只差大小寫與空白', 'accepted', r => { r.audits[0]!.authors = [' Claude-Opus-5-6 ']; }, 'audit_self'],
     ['設計審計帶驗收摘要', 'accepted', r => { r.audits[0]!.acceptanceDigest = h('x'); }, 'audit_phase'],
     ['呼叫編號跳號', 'accepted', r => { r.calls[1]!.seq = 3; }, 'call_seq'],
     ['審計編號重複', 'accepted', r => { r.audits.push(r.audits[0]!); }, 'id_order'],
@@ -274,7 +274,7 @@ describe('devloop gate: development period', () => {
     ['帳本不存在', 'AUDIT', () => {}, { signals: new Map() }, `signal_missing:${SIG}`],
     ['引用帳本沒有的修補', 'AUDIT', r => { r.signals[0]!.patchKeys = ['V9/q']; }, {}, `patch_key_missing:${SIG}`],
     ['實作只是派出', 'VERIFY', r => { call(r, { outcome: 'incomplete', outcomeEvidence: 'x' }); }, {}, 'implement_incomplete:calls'],
-    ['實作模型不是政策的首選', 'VERIFY', r => { r.calls[1]!.actor.model = 'claude-sonnet-5-6'; }, {}, 'implement_actor:calls.1'],
+    ['實作模型不是政策的首選', 'VERIFY', r => { r.calls[1]!.actor.model = 'claude-opus-5-6'; }, {}, 'implement_actor:calls.1'],
     ['實作設定不同', 'VERIFY', r => { r.calls[1]!.actor.options = { effort: 'low' }; }, {}, 'implement_actor:calls.1'],
     ['改動超出範圍', 'VERIFY', () => {}, { workspace: { acceptance: h('tree-1'), own: ['docs/x.md'], baselineChanged: [], testsReduced: [] } }, 'scope_changed:docs/x.md'],
     ['驗收失敗', 'ACCEPTED_OFFLINE', r => { r.verifications[0]!.exitCode = 1; }, {}, 'verification_invalid:exitCode'],
@@ -398,7 +398,7 @@ describe('devloop gate: audits', () => {
     };
     const post = (r: WorkRecord, over: Partial<Audit> = {}, callOver: Partial<Call> = {}) => {
       const c = auditCall(r, { role: 'review', startedAt: at(8), endedAt: at(8), ...callOver });
-      r.audits.push({ ...r.audits[0]!, id: 2, phase: 'post_implementation', callSeq: c.seq, authors: ['gemini-4-neon', 'claude-opus-5-6'], acceptanceDigest: h('tree-1'), ...over });
+      r.audits.push({ ...r.audits[0]!, id: 2, phase: 'post_implementation', callSeq: c.seq, authors: ['gemini-4-neon', 'claude-sonnet-5-6'], acceptanceDigest: h('tree-1'), ...over });
     };
     const accept = (edit: Edit) => check(until('ACCEPTED_OFFLINE', r => { sensitive(r); edit(r); }));
     it('is required for sensitive paths and for A, and accepts an independent one', () => {
@@ -415,7 +415,7 @@ describe('devloop gate: audits', () => {
       ['早於驗收結束', r => post(r, {}, { startedAt: at(7) }), 'order'], ['根源結論在審計後改變', r => post(r, { designDigest: h('x') }), 'design'],
     ])('refuses: %s', (_label, edit, code) => expect(accept(edit)).toContain(`post_audit_invalid:${code}`));
     it('cannot be written by the implementing model, or carry the design phase', () => {
-      expect(codesOf(until('ACCEPTED_OFFLINE', r => post(r, { reviewer: 'claude-opus-5-6' })))).toContain('audit_self');
+      expect(codesOf(until('ACCEPTED_OFFLINE', r => post(r, { reviewer: 'claude-sonnet-5-6' })))).toContain('audit_self');
       expect(codesOf(until('ACCEPTED_OFFLINE', r => post(r, { phase: 'design', acceptanceDigest: null })))).toContain('ref_call');
     });
   });
@@ -586,8 +586,9 @@ describe('devloop gate: every dispatch is checked, not only the last one', () =>
       expect(dispatched(waiting)).toContain('implement_actor:calls.0');
     });
     it('covers neither a call that had a spec nor level A', () => {
-      expect(dispatched(raised(r => { r.calls[0]!.specDigest = SPEC; }))).toEqual(['implement_actor:calls.0']);
-      expect(dispatched(raised(r => { r.level = 'A'; r.authorizations = [authorization(r, 'boundary_change', { at: at(1) })]; }))).toEqual(expect.arrayContaining(['implement_actor:calls.0']));
+      const other = { provider: 'x', model: 'other', options: {} }, useOther: Edit = r => { r.calls[0]!.actor = structuredClone(other); r.audits[0]!.authors.push('other'); };
+      expect(dispatched(raised(r => { useOther(r); r.calls[0]!.specDigest = SPEC; }))).toEqual(['implement_actor:calls.0']);
+      expect(dispatched(raised(r => { useOther(r); r.level = 'A'; r.authorizations = [authorization(r, 'boundary_change', { at: at(1) })]; }))).toEqual(expect.arrayContaining(['implement_actor:calls.0']));
     });
   });
 
@@ -718,9 +719,10 @@ describe('devloop gate: fallback F1–F11', () => {
     expect(failed(fallback(r => { call(r, { actor: structuredClone(FALLBACK) as Call['actor'], outcome: 'safety_refusal', outcomeEvidence: 'x' }); followed(r); }))).toEqual([]);
   });
 
-  it('design calls have no fallback, C does not start from the A/B model, and the prior outcome must be disclosed', () => {
+  it('design calls have no fallback, a fallback starts from the level first choice, and the prior outcome must be disclosed', () => {
     const r = fallback(), input = clean, last = r.calls[2]!;
-    expect(fallbackProblems({ ...r, level: 'C' }, last, input)).toEqual(['F1']);
+    const other = { ...r.calls[1]!, actor: structuredClone(policy.roles.audit) as Call['actor'] };
+    expect(fallbackProblems({ ...r, calls: [r.calls[0]!, other, last] }, last, input)).toEqual(['F1']);
     expect(fallbackProblems({ ...r, calls: [r.calls[0]!, { ...r.calls[1]!, role: 'design' }, last] }, last, input)).toEqual(['F1']);
     expect(fallbackProblems(r, { ...last, priorOutcomeDisclosed: false }, input)).toEqual(['F11']);
   });
@@ -867,7 +869,7 @@ describe('devloop gate: interruptions, retries and fallback at every level', () 
   });
 
   it('a C fallback starts from the C model only', () => {
-    expect(codes('C', [['first', 'safety_refusal', { actor: clone(ROLES.implementAB) as Actor }], ['fallback', 'completed']])).toEqual(['implement_actor:calls.0', 'fallback_invalid:calls.1:F1']);
+    expect(codes('C', [['first', 'safety_refusal', { actor: clone(ROLES.audit) as Actor }], ['fallback', 'completed']])).toEqual(['implement_actor:calls.0', 'fallback_invalid:calls.1:F1']);
   });
 
   describe('models and settings', () => {
@@ -970,11 +972,10 @@ describe('devloop gate: interruptions, retries and fallback at every level', () 
     it('the old fallback is no result for the raised package', () => {
       expect(check(raised('B', null, false))).toEqual(['implement_actor:calls.1', 'implement_stale:calls.1', 'implement_before_audit:calls.1']);
     });
-    it('C with a spec cannot be raised, and nothing is raised to A', () => {
-      const refused = ['implement_actor:calls.0', 'fallback_invalid:calls.1:F1', 'fallback_invalid:calls.1:F6'];
-      expect(check(raised('B', SPEC))).toEqual(refused);
-      expect(check(raised('A', SPEC))).toEqual(refused);
-      expect(check(raised('A', null))).toEqual(['dispatch_mismatch:calls.0', 'implement_actor:calls.0', 'dispatch_mismatch:calls.1', 'fallback_invalid:calls.1:F1']);
+    it('C with a spec still needs its audit, and raising to A leaves the old dispatch snapshots', () => {
+      expect(check(raised('B', SPEC))).toEqual(['fallback_invalid:calls.1:F6']);
+      expect(check(raised('A', SPEC))).toEqual(['fallback_invalid:calls.1:F6']);
+      expect(check(raised('A', null))).toEqual(['dispatch_mismatch:calls.0', 'dispatch_mismatch:calls.1']);
     });
   });
 
@@ -1066,7 +1067,7 @@ describe('devloop gate: audits that were dispatched or recorded, required or not
   const review_ = (r: WorkRecord, over: Partial<Call> = {}) => auditCall(r, { role: 'review', startedAt: at(8), endedAt: at(8), ...over });
   const post = (r: WorkRecord, findings: Audit['findings'] = [], over: Partial<Audit> = {}) => {
     const { seq } = review_(r);
-    r.audits.push({ ...r.audits[0]!, id: r.audits.length + 1, phase: 'post_implementation', callSeq: seq, authors: ['gemini-4-neon', 'claude-opus-5-6'], acceptanceDigest: h('tree-1'), findings, ...over });
+    r.audits.push({ ...r.audits[0]!, id: r.audits.length + 1, phase: 'post_implementation', callSeq: seq, authors: ['gemini-4-neon', 'claude-sonnet-5-6'], acceptanceDigest: h('tree-1'), findings, ...over });
   };
   const sensitive: Edit = r => { r.scope!.write.push('AGENTS.md'); r.scope!.boundaryRationale = '只改文字'; for (const x of [...r.calls, ...r.audits, ...r.verifications]) x.scopeDigest = digestOf(r.scope); };
   const land = (edit: Edit) => check(until('ACCEPTED_OFFLINE', r => { edit(r); r.landed = { commit: 'a'.repeat(40), at: at(9), verification: 1 }; }), facts({ committed: until('ACCEPTED_OFFLINE', edit) }));

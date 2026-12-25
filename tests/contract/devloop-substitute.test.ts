@@ -8,7 +8,7 @@ import { append, at, auditCall, audits, authorization, call, check, codesOf, cre
 
 // V33 §2：替代審計。這裡只測結構與 gate；命令的行為在 devloop-write.test.ts。
 
-const { auditSubstitute: GEMINI, auditLastResort: SONNET, audit: CODEX, implementAB: OPUS, implementC, implementFallback: DEEPSEEK } = policy.roles;
+const { auditSubstitute: ASTRA, auditLastResort: GEMINI, audit: OPUS, implementAB: SONNET, implementC, implementFallback: DEEPSEEK } = policy.roles;
 const actorOf = (role: { provider: string; model: string; options: Readonly<Record<string, string>> }) => structuredClone(role) as Call['actor'];
 type Grant = Partial<NonNullable<Authorization['substitute']>>;
 /** 加入一筆替代授權。`consumedAt` 預設等於第一筆引用它的呼叫的開始時間。 */
@@ -38,22 +38,22 @@ const post = (r: WorkRecord, role: SubstituteRole, over: Partial<Audit> = {}) =>
 };
 
 describe('V33 substitute audits: who may audit', () => {
-  it('Gemini may audit a sensitive package drafted and implemented by Opus, with one authorization for each phase', () => {
+  it('Astra may audit a sensitive package drafted by Opus and implemented by Sonnet, with one authorization for each phase', () => {
     const r = until('ACCEPTED_OFFLINE', by('auditSubstitute', OPUS.model, x => { sensitive(x); }));
     expect(check(r)).toEqual(['post_audit_invalid:missing']);
     expect(check(until('ACCEPTED_OFFLINE', x => { by('auditSubstitute', OPUS.model, sensitive)(x); post(x, 'auditSubstitute'); }))).toEqual([]);
     // 實作前的授權不能用在實作後。
     expect(codesOf(until('ACCEPTED_OFFLINE', x => { by('auditSubstitute', OPUS.model, sensitive)(x); post(x, 'auditSubstitute'); pin(x.calls.at(-1)!, { auditAuthorization: 1 }); x.authorizations[1]!.consumedAt = null; }))).toContain('ref_dispatch');
   });
-  it('Sonnet may audit a B package without sensitive paths that Gemini drafted and Opus implemented', () => {
-    for (const state of ['READY', 'ACCEPTED_OFFLINE'] as const) expect(check(until(state, by('auditLastResort', GEMINI.model))), state).toEqual([]);
+  it('Gemini may audit a B package without sensitive paths that Opus drafted and Sonnet implemented', () => {
+    for (const state of ['READY', 'ACCEPTED_OFFLINE'] as const) expect(check(until(state, by('auditLastResort', OPUS.model))), state).toEqual([]);
   });
-  it.each<[string, Edit]>([['敏感路徑', sensitive], ['A 級', levelA]])('Sonnet may not audit: %s; Gemini may', (_label, edit) => {
+  it.each<[string, Edit]>([['敏感路徑', sensitive], ['A 級', levelA]])('Gemini may not audit: %s; Astra may', (_label, edit) => {
     const seen = (role: SubstituteRole) => check(until('READY', by(role, 'synthetic-author', edit)));
     expect(seen('auditLastResort')).toEqual(['design_audit_invalid:substitute', 'audit_substitute_scope:calls.0']);
     expect(seen('auditSubstitute')).toEqual([]);
   });
-  it('level C, locked or voluntary, may be audited by Gemini but not by Sonnet', () => {
+  it('level C, locked or voluntary, may be audited by Astra but not by Gemini', () => {
     const levelC = (role: SubstituteRole, locked: boolean) => {
       const r = until('READY', x => {
         x.level = 'C'; x.scope!.write = ['docs/other.md']; rescope(x);
@@ -69,11 +69,12 @@ describe('V33 substitute audits: who may audit', () => {
       expect(levelC('auditLastResort', locked), String(locked)).toContain('audit_substitute_scope:calls.0');
     }
   });
-  it('the ranking comes from the policy: Opus and the controller are not on the list', () => {
-    expect([CODEX, OPUS, DEEPSEEK].map(actor => rankOf(policy, actorOf(actor)))).toEqual([undefined, undefined, undefined]);
-    expect(rankOf(policy, actorOf(SONNET))).toEqual({ sensitive: false, higher: [{ role: 'audit', actor: CODEX }, { role: 'auditSubstitute', actor: GEMINI }] });
+  it('the ranking comes from the policy: Opus, Sonnet and the controller are not on the list', () => {
+    expect([OPUS, SONNET, DEEPSEEK].map(actor => rankOf(policy, actorOf(actor)))).toEqual([undefined, undefined, undefined]);
+    expect(rankOf(policy, actorOf(ASTRA))).toEqual({ sensitive: true, higher: [{ role: 'audit', actor: OPUS }] });
+    expect(rankOf(policy, actorOf(GEMINI))).toEqual({ sensitive: false, higher: [{ role: 'audit', actor: OPUS }, { role: 'auditSubstitute', actor: ASTRA }] });
     const listed = (actor: Call['actor']) => check(until('READY', r => { by('auditSubstitute')(r); r.calls[0]!.actor = actor; r.authorizations[0]!.substitute!.actor = actor; r.audits[0]!.reviewer = actor.model; }));
-    for (const actor of [actorOf(OPUS), actorOf(DEEPSEEK), { ...actorOf(GEMINI), options: {} }]) expect(listed(actor), actor.model).toEqual(['design_audit_invalid:authorization', 'audit_substitute_unlisted:calls.0']);
+    for (const actor of [actorOf(OPUS), actorOf(SONNET), actorOf(DEEPSEEK), { ...actorOf(ASTRA), options: {} }]) expect(listed(actor), actor.model).toEqual(['design_audit_invalid:authorization', 'audit_substitute_unlisted:calls.0']);
   });
 });
 
@@ -83,8 +84,8 @@ describe('V33 substitute audits: the authorization', () => {
     ['執行中', pending], ['失敗', { outcome: 'service_failure', outcomeEvidence: 'x' }], ['已完成未收錄', {}],
   ])('every unauthorized audit call is reported, also when it is not recorded: %s', (_label, over) => {
     const seen = (actor: Call['actor']) => check(until('READY', r => { r.calls.pop(); r.verifications = []; auditCall(r, { actor, ...over }); }));
-    for (const actor of [actorOf(GEMINI), actorOf(SONNET), { ...actorOf(CODEX), provider: 'other' }, { ...actorOf(CODEX), options: {} }]) expect(seen(actor), actor.model).toContain('authorization_missing:calls.1');
-    expect(seen(actorOf(CODEX))).not.toContain('authorization_missing:calls.1');
+    for (const actor of [actorOf(ASTRA), actorOf(GEMINI), { ...actorOf(OPUS), provider: 'other' }, { ...actorOf(OPUS), options: {} }]) expect(seen(actor), actor.model).toContain('authorization_missing:calls.1');
+    expect(seen(actorOf(OPUS))).not.toContain('authorization_missing:calls.1');
   });
   it('a recorded audit by the wrong model keeps its reason and is not reported twice', () => {
     expect(check(until('READY', r => { r.calls[0]!.actor.options = {}; }))).toEqual(['design_audit_invalid:actor']);
@@ -114,7 +115,7 @@ describe('V33 substitute audits: the authorization', () => {
     const [audit, implement] = r.calls as [Call, Call];
     r.calls = [{ ...structuredClone(audit), endedAt: at(3), outcome: 'safety_refusal', outcomeEvidence: 'x', ...over }, { ...audit, seq: 2 }, { ...implement, seq: 3 }];
     r.audits[0]!.callSeq = 2; r.verifications = [];
-    r.calls[1]!.actor = actorOf(GEMINI); Object.assign(r.audits[0]!, { reviewer: GEMINI.model, authors: ['synthetic-author'] });
+    r.calls[1]!.actor = actorOf(ASTRA); Object.assign(r.audits[0]!, { reviewer: ASTRA.model, authors: ['synthetic-author'] });
     use(r, r.calls[1]!, grant(r, 'auditSubstitute', { reason: 'safety_refusal', after: 1, ...granted }));
     edit(r);
   });
@@ -127,15 +128,15 @@ describe('V33 substitute audits: the authorization', () => {
     ['自己', after({}, { after: 2 }), 'authorization_substitute'], ['已完成', after({ outcome: 'completed', outcomeEvidence: null }, { reason: 'quota' }), 'authorization_substitute'],
     ['仍在執行', after(pending, { reason: 'quota' }), 'authorization_substitute'], ['在授權之後才結束', after({ endedAt: at(4) }), 'authorization_substitute'],
     ['理由與結果不符', after({ outcome: 'service_failure' }), 'authorization_substitute'], ['理由與結果不符（反向）', after({}, { reason: 'quota' }), 'authorization_substitute'],
-    ['範圍越界不是理由', after({ outcome: 'scope_violation' }, { reason: 'unavailable' }), 'authorization_substitute'], ['模型與替代者相同', after({ actor: actorOf(GEMINI) }), 'authorization_substitute'],
+    ['範圍越界不是理由', after({ outcome: 'scope_violation' }, { reason: 'unavailable' }), 'authorization_substitute'], ['模型與替代者相同', after({ actor: actorOf(ASTRA) }), 'authorization_substitute'],
   ])('the interrupted call must fit: %s', (_label, r, code) => expect(codesOf(r)).toContain(code));
   it('a lower rank cannot stand in for a higher one; a higher one that refused can be followed by the next', () => {
     // 手寫的紀錄：Gemini 的授權接在 Sonnet 的中斷之後。
-    expect(check(after({ actor: actorOf(SONNET) }))).toEqual(expect.arrayContaining(['audit_substitute_unlisted:calls.1', 'design_audit_invalid:authorization']));
+    expect(check(after({ actor: actorOf(GEMINI) }))).toEqual(expect.arrayContaining(['audit_substitute_unlisted:calls.1', 'design_audit_invalid:authorization']));
     const second = until('READY', r => {
       by('auditLastResort')(r);
       const [audit, implement] = r.calls as [Call, Call];
-      r.calls = [{ ...structuredClone(audit), actor: actorOf(GEMINI), endedAt: at(3), outcome: 'safety_refusal', outcomeEvidence: 'x' }, pin({ ...audit, seq: 2 }, { auditAuthorization: 2 }), { ...implement, seq: 3 }];
+      r.calls = [{ ...structuredClone(audit), actor: actorOf(ASTRA), endedAt: at(3), outcome: 'safety_refusal', outcomeEvidence: 'x' }, pin({ ...audit, seq: 2 }, { auditAuthorization: 2 }), { ...implement, seq: 3 }];
       r.audits[0]!.callSeq = 2; r.verifications = []; r.authorizations = [];
       use(r, r.calls[0]!, grant(r, 'auditSubstitute'));
       use(r, r.calls[1]!, grant(r, 'auditLastResort', { reason: 'safety_refusal', after: 1 }));
@@ -148,14 +149,14 @@ describe('V33 substitute audits: how often one authorization counts', () => {
   const failure: Partial<Call> = { outcome: 'service_failure', outcomeEvidence: 'x' };
   /** 一筆授權之下依序的審計呼叫；`confirms` 沒有給時是完整審計。已完成的都收錄。 */
   const series = (...list: Array<Partial<Call> & { confirms?: number; first?: true }>) => until('READY', r => {
-    const like = r.calls[0]!; like.actor = actorOf(GEMINI);
+    const like = r.calls[0]!; like.actor = actorOf(ASTRA);
     r.calls = []; r.audits = []; r.verifications = [];
     const id = grant(r, 'auditSubstitute');
     list.forEach(({ confirms, first, ...over }, i) => {
       const c: Call = { ...structuredClone(like), seq: i + 1, startedAt: at(3), endedAt: at(3), ...over };
       r.calls.push(c); pin(c, { confirms: confirms ?? null });
       // `first` 是期間改派的首選審計，不引用授權。
-      if (first) c.actor = actorOf(CODEX); else use(r, c, id);
+      if (first) c.actor = actorOf(OPUS); else use(r, c, id);
       if (c.outcome === 'completed') r.audits.push({ id: r.audits.length + 1, callSeq: c.seq, phase: 'design', confirms: confirms ?? null, specDigest: c.specDigest!, scopeDigest: c.scopeDigest, policyDigest: POLICY, designDigest: c.designDigest, acceptanceDigest: null, authors: ['synthetic-author'], reviewer: c.actor.model, findings: [], notChecked: ['x'] });
     });
     if (r.audits.length === 0) { r.history.pop(); r.state = 'AUDIT'; }
@@ -186,7 +187,7 @@ describe('V33 substitute audits: how often one authorization counts', () => {
     });
     expect(codesOf(crossed)).toEqual(['ref_dispatch']);
     // 首選不能確認替代者的審計，反過來也不行：審計者不同，授權也不同。
-    expect(codesOf(until('READY', r => { by('auditSubstitute')(r); audits(r, {}, { confirms: 1, reviewer: CODEX.model }); r.calls.at(-1)!.actor = actorOf(CODEX); }))).toEqual(expect.arrayContaining(['ref_dispatch', 'audit_confirms']));
+    expect(codesOf(until('READY', r => { by('auditSubstitute')(r); audits(r, {}, { confirms: 1, reviewer: OPUS.model }); r.calls.at(-1)!.actor = actorOf(OPUS); }))).toEqual(expect.arrayContaining(['ref_dispatch', 'audit_confirms']));
   });
 });
 
@@ -199,28 +200,31 @@ describe('V33 substitute audits: independence', () => {
   };
   it('a model that made a design call cannot audit, whatever the spelling', () => {
     for (const model of ['gemini-4-neon', ' Gemini-4-Neon ']) {
-      expect(self(until('READY', r => { auditCall(r, { role: 'design', actor: { provider: 'x', model, options: {} } }); unrecorded('auditSubstitute')(r); })), model).toEqual(['audit_self:calls.3']);
+      expect(self(until('READY', r => { auditCall(r, { role: 'design', actor: { provider: 'x', model, options: {} } }); unrecorded('auditLastResort')(r); })), model).toEqual(['audit_self:calls.3']);
     }
   });
   it('an interrupted implementer counts, because its code may have stayed', () => {
-    expect(self(until('READY', r => { call(r, { actor: actorOf(implementC), outcome: 'incomplete', outcomeEvidence: 'x' }); unrecorded('auditLastResort')(r); }))).toEqual(['audit_self:calls.3']);
+    const r = until('READY', r => {
+      call(r, { actor: actorOf(implementC), outcome: 'incomplete', outcomeEvidence: 'x' });
+      auditCall(r, { actor: actorOf(implementC), startedAt: at(8), endedAt: at(8) });
+    });
+    expect(self(r)).toEqual(['audit_self:calls.3']);
   });
   it('the author of a spec written by hand stays excluded after the implementation', () => {
     const r = (author: string) => until('ACCEPTED_OFFLINE', x => { x.audits[0]!.authors = [author]; sensitive(x); unrecorded('auditSubstitute', 'post_implementation')(x); });
-    expect(self(r(GEMINI.model))).toEqual(['audit_self:calls.2']);
+    expect(self(r(ASTRA.model))).toEqual(['audit_self:calls.2']);
     expect(self(r('synthetic-author'))).toEqual([]);
     // 收錄時漏列作者，也不能使它成立。
-    const recorded = until('ACCEPTED_OFFLINE', x => { x.audits[0]!.authors = [GEMINI.model]; sensitive(x); post(x, 'auditSubstitute', { authors: [OPUS.model] }); });
+    const recorded = until('ACCEPTED_OFFLINE', x => { x.audits[0]!.authors = [ASTRA.model]; sensitive(x); post(x, 'auditSubstitute', { authors: [SONNET.model] }); });
     expect(check(recorded)).toEqual(expect.arrayContaining(['audit_self:calls.2', 'post_audit_invalid:authors']));
   });
   it('a level C implementer cannot audit the design after the package is raised to B', () => {
     const r = until('READY', x => {
       const [audit, implement] = x.calls as [Call, Call];
-      x.calls = [{ ...structuredClone(implement), seq: 1, specDigest: null, actor: actorOf(implementC), startedAt: at(2), endedAt: at(2) }, { ...audit, seq: 2, actor: actorOf(SONNET) }];
+      x.calls = [{ ...structuredClone(implement), seq: 1, specDigest: null, actor: actorOf(implementC), startedAt: at(2), endedAt: at(2) }, { ...audit, seq: 2, actor: actorOf(implementC) }];
       x.audits = []; x.verifications = []; x.history.pop(); x.state = 'AUDIT';
-      use(x, x.calls[1]!, grant(x, 'auditLastResort'));
     });
-    expect(check(r)).toEqual(['audit_self:calls.1']);
+    expect(check(r)).toEqual(expect.arrayContaining(['audit_self:calls.1']));
   });
 });
 
@@ -258,7 +262,7 @@ describe('V33 substitute audits: history keeps the eligibility of its own time',
 describe('V33 substitute audits: a blocker belongs to whoever raised it', () => {
   type Step = [reviewer: string, ...findings: Audit['findings']];
   const open = (...steps: Step[]) => openBlockers(steps.map(([reviewer, ...findings], i) => ({ ...edited('accepted', () => {}).audits[0]!, id: i + 1, reviewer, findings })), 'design');
-  const C = CODEX.model, G = GEMINI.model;
+  const C = OPUS.model, G = ASTRA.model;
   it.each<[string, Step[], string[]]>([
     ['另一位重列後再否決', [[C, finding('open')], [G, finding('open')], [G, finding('rejected')]], ['B1']], ['另一位先延後再否決', [[C, finding('open')], [G, finding('deferred')], [G, finding('rejected')]], ['B1']],
     ['另一位直接否決', [[C, finding('open')], [G, finding('rejected')]], ['B1']], ['另一位漏列', [[C, finding('open')], [G]], ['B1']], ['另一位調低嚴重度', [[C, finding('open')], [G, finding('open', { severity: 'note' })]], ['B1']],
@@ -270,9 +274,9 @@ describe('V33 substitute audits: a blocker belongs to whoever raised it', () => 
     const swapped = (disposition: 'rejected' | 'fixed') => until('READY', r => {
       r.verifications = []; const implement = r.calls.pop()!;
       r.audits[0]!.findings = [finding('open')];
-      const c = auditCall(r, { actor: actorOf(GEMINI), startedAt: at(4), endedAt: at(4) });
+      const c = auditCall(r, { actor: actorOf(ASTRA), startedAt: at(4), endedAt: at(4) });
       use(r, c, grant(r, 'auditSubstitute', {}, { at: at(4) }));
-      r.audits.push({ ...r.audits[0]!, id: 2, callSeq: c.seq, authors: ['synthetic-author'], reviewer: GEMINI.model, findings: [finding(disposition)] });
+      r.audits.push({ ...r.audits[0]!, id: 2, callSeq: c.seq, authors: ['synthetic-author'], reviewer: ASTRA.model, findings: [finding(disposition)] });
       r.audits[0]!.authors = ['synthetic-author'];
       append(r, implement, {});
     });
@@ -286,9 +290,9 @@ describe('V33 substitute audits: a blocker belongs to whoever raised it', () => 
         if (x.root?.mode === 'full') x.root.newEvidence = { text: '合成', refs: ['docs/new.md:1'] };
         x.calls.pop(); x.verifications = [];
         x.audits[0]!.authors = ['synthetic-author']; x.audits[0]!.findings = raised ? [opinion(raised)] : [];
-        const c = auditCall(x, { actor: actorOf(GEMINI), startedAt: at(4), endedAt: at(4) });
+        const c = auditCall(x, { actor: actorOf(ASTRA), startedAt: at(4), endedAt: at(4) });
         use(x, c, grant(x, 'auditSubstitute', {}, { at: at(4) }));
-        x.audits.push({ ...x.audits[0]!, id: 2, callSeq: c.seq, reviewer: GEMINI.model, findings: [opinion(disposition)] });
+        x.audits.push({ ...x.audits[0]!, id: 2, callSeq: c.seq, reviewer: ASTRA.model, findings: [opinion(disposition)] });
       });
       return check(r, facts({}, reviewedAs(r, signal(V1, V2))));
     };
@@ -297,8 +301,8 @@ describe('V33 substitute audits: a blocker belongs to whoever raised it', () => 
     expect(locked(null, 'rejected')).toEqual([]);
   });
   it.each<[string, SubstituteRole | 'audit', SubstituteRole | 'audit', 'open' | 'fixed', string[]]>([
-    ['Codex 在中間提出，Gemini 確認自己較早的審計', 'auditSubstitute', 'audit', 'open', ['lock_audit_opinion:audits']],
-    ['Gemini 在中間提出，Codex 確認自己較早的審計', 'audit', 'auditSubstitute', 'open', ['lock_audit_opinion:audits']],
+    ['Opus 在中間提出，Astra 確認自己較早的審計', 'auditSubstitute', 'audit', 'open', ['lock_audit_opinion:audits']],
+    ['Astra 在中間提出，Opus 確認自己較早的審計', 'audit', 'auditSubstitute', 'open', ['lock_audit_opinion:audits']],
     ['中間的意見已修', 'auditSubstitute', 'audit', 'fixed', []]
   ])('a confirming audit cannot step over an open root.lock opinion of another auditor: %s', (_label, own, other, disposition, expected) => {
     const r = until('READY', x => {

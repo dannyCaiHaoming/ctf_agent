@@ -457,7 +457,7 @@ describe('devloop brief: fetching a saved dispatch again', () => {
 });
 
 describe('devloop substitute audits, by command', () => {
-  const GEMINI = policy.roles.auditSubstitute, SONNET = policy.roles.auditLastResort;
+  const ASTRA = policy.roles.auditSubstitute, GEMINI = policy.roles.auditLastResort;
   const allow = (repo: string, role: 'auditSubstitute' | 'auditLastResort' = 'auditSubstitute', over: object = {}) => rec(repo, 'authorization', { kind: 'audit_substitute', evidence: '使用者確認', role, reason: 'quota', after: null, ...over });
   const cite = (id: number, over: object = {}) => ({ auditAuthorization: id, ...over });
   const again = (repo: string, seq: number) => run(repo, 'brief', WP1, '--call', String(seq), '--body', BODY);
@@ -468,21 +468,21 @@ describe('devloop substitute audits, by command', () => {
     const repo = await at('A', 'AUDIT');
     ok(allow(repo));
     const { scope, spec, authorizations } = load(repo);
-    expect(authorizations[1]).toEqual({ id: 2, kind: 'audit_substitute', at: stamp(), grantedBy: 'user', evidence: '使用者確認', covers: [], run: null, consumedAt: null, substitute: { phase: 'design', actor: GEMINI, reason: 'quota', after: null }, binds: { workPackage: WP1, specDigest: spec!.digest, scopeDigest: digestOf(scope), callSeq: null } });
+    expect(authorizations[1]).toEqual({ id: 2, kind: 'audit_substitute', at: stamp(), grantedBy: 'user', evidence: '使用者確認', covers: [], run: null, consumedAt: null, substitute: { phase: 'design', actor: ASTRA, reason: 'quota', after: null }, binds: { workPackage: WP1, specDigest: spec!.digest, scopeDigest: digestOf(scope), callSeq: null } });
     const before = files(repo), text = ok(rehearse(repo, 'audit', cite(2))).lines;
     expect(files(repo)).toEqual(before);
     expect(ok(dispatch(repo, 'audit', cite(2))).lines).toEqual(text);
-    expect(last(repo)).toMatchObject({ actor: GEMINI, dispatch: { auditAuthorization: 2, level: 'A', scopeSensitive: false } });
+    expect(last(repo)).toMatchObject({ actor: ASTRA, dispatch: { auditAuthorization: 2, level: 'A', scopeSensitive: false } });
     expect(load(repo).authorizations[1]!.consumedAt).toBe(last(repo).startedAt);
     ok(finished(repo)); ok(collect(repo));
     to(repo, 'READY', 'IMPLEMENT'); implemented(repo); to(repo, 'VERIFY'); await verified(repo); to(repo, 'POST_AUDIT');
     both(repo, cite(2), [bad, reused], 'review');
     ok(allow(repo)); ok(dispatch(repo, 'review', cite(3))); ok(finished(repo)); ok(collect(repo));
-    expect(load(repo).audits.map(a => [a.reviewer, a.authors])).toEqual([[GEMINI.model, ['synthetic-author']], [GEMINI.model, ['synthetic-author', policy.roles.implementAB.model]]]);
+    expect(load(repo).audits.map(a => [a.reviewer, a.authors])).toEqual([[ASTRA.model, ['synthetic-author']], [ASTRA.model, ['synthetic-author', policy.roles.implementAB.model]]]);
     to(repo, 'ACCEPTED_OFFLINE');
-    const used = [{ phase: 'design', model: GEMINI.model, reason: 'quota', authorization: 2 }, { phase: 'post_implementation', model: GEMINI.model, reason: 'quota', authorization: 3 }];
+    const used = [{ phase: 'design', model: ASTRA.model, reason: 'quota', authorization: 2 }, { phase: 'post_implementation', model: ASTRA.model, reason: 'quota', authorization: 3 }];
     expect((JSON.parse(run(repo, 'status', '--json').lines[0]!) as { records: unknown[] }).records).toMatchObject([{ id: WP1, substituteAudits: used, problems: [] }]);
-    expect(run(repo, 'status').lines).toEqual(expect.arrayContaining([`  替代審計（實作前）：${GEMINI.model}，理由 quota，授權 #2`, `  替代審計（實作後）：${GEMINI.model}，理由 quota，授權 #3`]));
+    expect(run(repo, 'status').lines).toEqual(expect.arrayContaining([`  替代審計（實作前）：${ASTRA.model}，理由 quota，授權 #2`, `  替代審計（實作後）：${ASTRA.model}，理由 quota，授權 #3`]));
   });
   it('a dispatch without a substitute needs no new field, and reports none', async () => {
     const repo = await at('B', 'ACCEPTED_OFFLINE');
@@ -493,7 +493,7 @@ describe('devloop substitute audits, by command', () => {
     const wrong = await at('B', 'DESIGN'), repo = await at('B', 'AUDIT'), no = (target: string, lines: string[], ...args: ['auditSubstitute' | 'auditLastResort', object?]) => refuses(target, () => allow(target, ...args), lines, lines[0]!.startsWith('input_invalid') || lines[0]!.startsWith('authorization_substitute') ? 2 : 1);
     no(wrong, ['record_state: state'], 'auditSubstitute');
     for (const role of ['audit', 'implementAB', 'implementFallback']) no(repo, ['input_invalid: role'], role as 'auditSubstitute');
-    for (const [field, value] of [['covers', []], ['actor', GEMINI], ['phase', 'design'], ['consumedAt', null]] as const) no(repo, ['input_invalid: .'], 'auditSubstitute', { [field]: value });
+    for (const [field, value] of [['covers', []], ['actor', ASTRA], ['phase', 'design'], ['consumedAt', null]] as const) no(repo, ['input_invalid: .'], 'auditSubstitute', { [field]: value });
     refuses(repo, () => rec(repo, 'authorization', { kind: 'fallback', evidence: 'x', covers: ['settings'], callSeq: 1, run: null, role: 'auditSubstitute' }), ['input_invalid: .'], 2);
     refuses(repo, () => allow(repo, 'auditSubstitute', { after: 9 }), [`ref_call: ${RECORD}`]);
     put(repo, SPEC_PATH, FILES[SPEC_PATH]!.replace('正文。', '正文！'));
@@ -501,7 +501,7 @@ describe('devloop substitute audits, by command', () => {
 
     const drafted = await at('B', 'DESIGN');
     ok(dispatch(drafted, 'design')); ok(finished(drafted)); to(drafted, 'AUDIT');
-    no(drafted, ['audit_self: calls.0'], 'auditSubstitute'); ok(allow(drafted, 'auditLastResort'));
+    no(drafted, ['audit_self: calls.0'], 'auditLastResort'); ok(allow(drafted, 'auditSubstitute'));
     for (const kind of ['A', 'Cs'] as const) no(await at(kind, 'AUDIT'), ['audit_substitute_scope: role'], 'auditLastResort');
     const sensitive = designed('B', r => { r.scope!.write = ['docs/multi-model-arch-dev-workflow.md']; r.scope!.boundaryRationale = '合成'; });
     to(sensitive, 'AUDIT'); no(sensitive, ['audit_substitute_scope: role'], 'auditLastResort'); ok(allow(sensitive));
@@ -521,7 +521,7 @@ describe('devloop substitute audits, by command', () => {
     refuses(repo, () => dispatch(repo, role, cite(1)), ['brief_state: state']);
     to(repo, state); ok(dispatch(repo, role, cite(1)));
   });
-  it('a refusal by the first choice, then by Gemini, may be followed by Sonnet; a lower rank cannot come first', async () => {
+  it('a refusal by the first choice, then by Astra, may be followed by Gemini; a lower rank cannot come first', async () => {
     const repo = await at('B', 'AUDIT');
     ok(dispatch(repo, 'audit')); ok(interrupted(repo, 'safety_refusal'));
     refuses(repo, () => allow(repo, 'auditSubstitute', { reason: 'safety_refusal' }), [`authorization_substitute: ${RECORD}#authorizations.0`], 2);
@@ -529,8 +529,8 @@ describe('devloop substitute audits, by command', () => {
     ok(dispatch(repo, 'audit', cite(1))); ok(interrupted(repo, 'safety_refusal'));
     ok(allow(repo, 'auditLastResort', { reason: 'safety_refusal', after: 2 }));
     const info = (over: object) => { rehearse(repo, 'audit', over); return JSON.parse(ok(run(repo, 'brief', WP1, '--input', IN, '--json')).lines[0]!) as { auditor: unknown; text: string; digests: { prompt: string } }; };
-    const seen = info(cite(2)), rank = (gemini: boolean) => ({ authorization: 2, higherRanked: [{ role: 'audit', model: policy.roles.audit.model, eligible: true }, { role: 'auditSubstitute', model: GEMINI.model, eligible: gemini }] });
-    expect([seen.auditor, seen.text.includes(GEMINI.model), seen.text.includes(SONNET.model)]).toEqual([rank(true), false, false]);
+    const seen = info(cite(2)), rank = (gemini: boolean) => ({ authorization: 2, higherRanked: [{ role: 'audit', model: policy.roles.audit.model, eligible: true }, { role: 'auditSubstitute', model: ASTRA.model, eligible: gemini }] });
+    expect([seen.auditor, seen.text.includes(ASTRA.model), seen.text.includes(GEMINI.model)]).toEqual([rank(true), false, false]);
     ok(dispatch(repo, 'audit', cite(2)));
     expect(ok(again(repo, 3)).lines).toEqual([seen.text]);
     ok(finished(repo)); ok(collect(repo)); to(repo, 'READY');
@@ -541,9 +541,9 @@ describe('devloop substitute audits, by command', () => {
   });
   it('who else could have audited is told to the controller only: the text and its digest stay the same', async () => {
     const info = (repo: string) => { rehearse(repo, 'audit', cite(1)); return JSON.parse(ok(run(repo, 'brief', WP1, '--input', IN, '--json')).lines[0]!) as { auditor: { higherRanked: Array<{ eligible: boolean }> }; text: string; digests: { prompt: string } }; };
-    const [free, drafted] = await Promise.all([false, true].map(async byGemini => {
+    const [free, drafted] = await Promise.all([false, true].map(async byHigher => {
       const repo = await at('B', 'DESIGN');
-      ok(dispatch(repo, 'design', byGemini ? {} : { actor: { provider: 'x', model: 'designer-2', options: {} } })); ok(finished(repo)); to(repo, 'AUDIT'); ok(allow(repo, 'auditLastResort'));
+      ok(dispatch(repo, 'design', { actor: byHigher ? policy.roles.auditSubstitute : { provider: 'x', model: 'designer-2', options: {} } })); ok(finished(repo)); to(repo, 'AUDIT'); ok(allow(repo, 'auditLastResort'));
       return info(repo);
     }));
     expect([free!, drafted!].map(x => x.auditor.higherRanked.map(h => h.eligible))).toEqual([[true, true], [true, false]]);
@@ -593,22 +593,21 @@ describe('devloop substitute audits, by command', () => {
   });
   it('the author of a hand-written spec is refused in every command', async () => {
     const repo = await at('B', 'AUDIT');
-    ok(dispatch(repo, 'audit')); ok(finished(repo)); ok(collect(repo, { authors: [GEMINI.model] }));
+    ok(dispatch(repo, 'audit')); ok(finished(repo)); ok(collect(repo, { authors: [ASTRA.model] }));
     ok(rec(repo, 'authorization', { kind: 'audit_substitute', evidence: 'x', role: 'auditLastResort', reason: 'quota', after: null }));
     refuses(repo, () => allow(repo), ['audit_self: audits.0']);
     to(repo, 'READY', 'IMPLEMENT'); implemented(repo); to(repo, 'VERIFY'); await verified(repo); to(repo, 'POST_AUDIT');
     refuses(repo, () => allow(repo), ['audit_self: audits.0']);
     // 即使授權是手寫進去的，派單仍然拒絕。
-    edit(repo, r => { r.authorizations.push({ ...r.authorizations[0]!, id: 2, substitute: { phase: 'post_implementation', actor: GEMINI as Call['actor'], reason: 'quota', after: null } }); });
+    edit(repo, r => { r.authorizations.push({ ...r.authorizations[0]!, id: 2, substitute: { phase: 'post_implementation', actor: ASTRA as Call['actor'], reason: 'quota', after: null } }); });
     both(repo, cite(2), [at_('audit_self', 'audits.0')], 'review');
   });
-  it('level C work done by Sonnet cannot be audited by Sonnet after it was raised to B', async () => {
+  it('level C work done by Sonnet can be audited by Gemini after it was raised to B', async () => {
     const repo = await at('C', 'IMPLEMENT');
     implemented(repo, DOC); to(repo, 'DESIGN');
     edit(repo, r => { r.level = 'B'; r.scope!.write = [DOC, WORKBOOK]; });
     ok(rec(repo, 'spec', { path: SPEC_PATH })); to(repo, 'AUDIT');
-    refuses(repo, () => allow(repo, 'auditLastResort'), ['audit_self: calls.0']);
-    ok(allow(repo));
+    ok(allow(repo, 'auditLastResort'));
   });
   it('cited wrongly', async () => {
     const repo = await at('B', 'AUDIT');
@@ -757,7 +756,7 @@ describe('devloop record: inputs, captures and facts', () => {
     const post = await at('B', 'VERIFY');
     await verified(post); to(post, 'POST_AUDIT'); audited(post, 'review', { findings: [finding('open')] });
     refuses(post, () => go(post, 'ACCEPTED_OFFLINE'), ['post_audit_invalid: blocker']);
-    expect(load(post).audits.at(-1)).toMatchObject({ phase: 'post_implementation', acceptanceDigest: last(post).workspace.before, authors: ['synthetic-author', 'claude-opus-5-6'], reviewer: 'gpt-6.3-astra' });
+    expect(load(post).audits.at(-1)).toMatchObject({ phase: 'post_implementation', acceptanceDigest: last(post).workspace.before, authors: ['synthetic-author', 'claude-sonnet-5-6'], reviewer: 'claude-opus-5-6' });
   });
   it('an audit keeps what it was given: rewriting the root decision afterwards shows as stale', async () => {
     const repo = await at('B', 'AUDIT');
