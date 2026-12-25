@@ -298,6 +298,23 @@ Run 目錄大致長這樣：
 - `completion.request` 只接受 coordinator 對明確 challenge/version 的請求；宿主重新核對固定候選位元組、Verifier 結果與平台／oracle 回執。只有權威 `accepted` 才能把整題記為 `solved`；未知結果要暫停，不可盲目重送。
 - 收尾寫出的 `state/run.json`、`evidence/*` 與 `progress.jsonl` 是除錯與驗收的主要入口；看 run 時先讀 `run.json` 的 `status`、`stopReason`、`timeline`、`rootResult`，再依 `control-audit.json`／`admissions.json`／`model-calls.json` 追單次事件。
 
+### 離線排查與狀態機復現工具
+
+兩者都不連網、不呼叫模型。
+
+- 事件查詢 [`scripts/run-query.ts`](../../scripts/run-query.ts)：只讀 `state/run.json`、`progress.jsonl`、`evidence/control-audit.json`，輸出前再去敏一次。
+
+  ```sh
+  npx --no-install tsx scripts/run-query.ts summary <runDir>
+  npx --no-install tsx scripts/run-query.ts events <runDir> --op solver.checkpoint,solver.closure --format jsonl
+  npx --no-install tsx scripts/run-query.ts find <runDir> --text checkpoint --ignore-case
+  ```
+
+  `events` 另可依 `--kind`、`--role`、`--challenge`、`--status`、`--session`、`--since`／`--until`（毫秒或帶時區的 ISO 時間）篩選，並有 `--limit`、`--tail`、`--follow`；`--follow` 只讀 `progress.jsonl`，按 Ctrl-C 結束。拒絕原因只取自摘要前綴，不另分類。
+- 狀態機情境 [`createStateMachineScenario`](../../tests/contract/helpers/state-machine-fixture.ts)：以真實的稽核、分派、solver 與資源狀態機組裝，不註冊 hook、不啟用假計時器。
+- 復現範本 [`state-machine-repro-template.ts`](../../tests/manual/state-machine-repro-template.ts)：複製後改呼叫順序與預算，用 `npx --no-install tsx <範本路徑>` 直接執行。
+- 排查時讀上述結構化欄位即可，不把 `messages-*.json` 的原文帶進會話。
+
 ## 7. 建議閱讀順序
 
 1. [`apps/launcher/src/launch.ts`](../../apps/launcher/src/launch.ts)：先看 `launch()` 與 `runLaunch()` 的串接，再依六個階段讀 [`launch/`](../../apps/launcher/src/launch/) 的 `prepare.ts`、`run-loop.ts`、`finalize.ts`。

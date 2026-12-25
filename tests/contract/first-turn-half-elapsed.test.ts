@@ -1,13 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { completionText, syncText } from '../../apps/opencode-plugin/src/display.js';
 import type { Publication } from '../../apps/launcher/src/artifact-tools.js';
-import { ControlSettings } from '../../apps/launcher/src/control/control-settings.js';
 import { isFirstSolverTurnPastHalfway } from '../../apps/launcher/src/control/execution-facts.js';
-import type { ControlOptions, Execution } from '../../apps/launcher/src/control/types.js';
+import type { Execution } from '../../apps/launcher/src/control/types.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 import { parseResult } from './helpers/control-service-harness.js';
 import { createNativeFixture, type NativeFixtureOptions } from './helpers/native-dispatch-fixture.js';
-import { addRootSession, createDispatch, createIdleSolver, openChildSession } from './helpers/state-machine-fixture.js';
+import { createStateMachineScenario } from './helpers/state-machine-fixture.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { rawEntry } from './helpers/workbook-fixtures.js';
 
@@ -82,11 +81,8 @@ describe('isFirstSolverTurnPastHalfway（V26.2 §2.1）', () => {
 });
 
 it('SolverLifecycle 未注入查詢時省略該鍵', () => {
-  const options = { budget: { maxModelCalls: 100, maxObservableTokens: 1000 }, expiresAt: T0 + LEFT, runId: 'A', challenges: [{ id: 'X' }] } as unknown as ControlOptions;
-  const settings = new ControlSettings(options);
-  const { dispatch, log } = createDispatch({ options, settings }, { onExecutionEnded: () => undefined, onExecutionCancelled: () => undefined, telemetryOf: () => { throw new Error('unused'); } });
-  const solver = createIdleSolver({ options, settings, dispatch, log });
-  const { binding } = openChildSession(dispatch, addRootSession(dispatch, options.expiresAt, T0), 's1', 'domain-solver', 'X', options.expiresAt, T0);
+  const { solver, openChild } = createStateMachineScenario({ t0: T0, expiresInMs: LEFT, timeReserve: () => undefined, telemetryOf: () => { throw new Error('unused'); } });
+  const { binding } = openChild('s1', 'domain-solver');
   at(HALF);
   expect(solver.contextSnapshot(binding).cadence).toEqual(FIVE);
 });

@@ -6,7 +6,7 @@ import type { SubstituteRole } from '../../scripts/devloop/policy.js';
 import { openBlockers, type Audit, type Call, type WorkRecord } from '../../scripts/devloop/record.js';
 import { append, at, auditCall, audits, authorization, call, check, codesOf, credit, edited, facts, finding, h, NOW, pin, policy, POLICY, REPO, reviewedAs, signal, until, V1, V2, type Authorization, type Edit } from './helpers/devloop-repo.js';
 
-// V33 §2：替代審計。這裡只測結構與 gate；命令的行為在 devloop-write.test.ts。
+// V33 §2：替代審計。這裡只測結構與 gate；命令的行為在 devloop-write-substitute.test.ts。
 
 const { auditSubstitute: ASTRA, auditLastResort: GEMINI, audit: OPUS, implementAB: SONNET, implementC, implementFallback: DEEPSEEK } = policy.roles;
 const actorOf = (role: { provider: string; model: string; options: Readonly<Record<string, string>> }) => structuredClone(role) as Call['actor'];

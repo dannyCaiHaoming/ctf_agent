@@ -7,7 +7,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/tsc-typecheck.tsbuildinfo",
+    "test:fast": "tsx scripts/test-fast.ts",
     "test:deterministic": "vitest run tests/bootstrap tests/contract",
     "test:eval": "vitest run tests/eval",
     "check": "npm run typecheck && npm run build && npm test",

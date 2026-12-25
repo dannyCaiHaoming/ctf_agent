@@ -277,7 +277,9 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
    ```bash
    npm run check
    ```
-   > 這是唯一的驗收命令，依序執行 typecheck、build 與全部測試。`npm run test:deterministic` 只作開發中的快速回饋，不能代替驗收。測試已涵蓋 `tests/contract/docs-lint.test.ts` 與 `tests/contract/repo-boundaries.test.ts`；若失敗一律修正內容，**不得調高基線或削弱測試斷言**。
+   > 這是唯一的驗收命令，依序執行 typecheck、build 與全部測試。`npm run test:deterministic` 只作開發中的快速回饋，不能代替驗收。`npm run test:fast` 同樣僅作開發中的快速回饋，不能代替驗收。測試已涵蓋 `tests/contract/docs-lint.test.ts` 與 `tests/contract/repo-boundaries.test.ts`；若失敗一律修正內容，**不得調高基線或削弱測試斷言**。
+   >
+   > 有工作包紀錄時，由主控執行的 `npm run devloop -- verify <WP-ID>` 通過，且其後 `gate` 通過，即滿足本項，不必另跑一次；子代理與 worktree 的結果依 [§5.1](#51-工程實作並發) 不算。工具不記錄執行者，由主控負責。
 2. **Diff 與合規抽核**：
    - 核對改動對準 Step 0 的根源：原失敗反例已有測試，原機制防止的問題仍有負向測試；若結論是取代，舊機制、設定鍵與角色檔說明已一併移除。
    - 檢查 `git status` 與 `git diff` 確認無未預期檔案、無單題名稱／解法／憑證洩露、無未授權變更（例如未追蹤的臨時檔）。

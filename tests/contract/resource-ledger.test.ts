@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ControlSettings } from '../../apps/launcher/src/control/control-settings.js';
-import { ResourceLedger } from '../../apps/launcher/src/control/resource-ledger.js';
 import type { AuditRecord, ControlOptions, OutputSource, Resource, Role } from '../../apps/launcher/src/control/types.js';
-import { addRootSession, createDispatch, createIdleSolver, openChildSession } from './helpers/state-machine-fixture.js';
+import { createStateMachineScenario } from './helpers/state-machine-fixture.js';
 
 // V23：ResourceLedger 只搭真的 DispatchState 與 SolverLifecycle，不需要 ControlService 或 SDK client。
 const T0 = 1_000_000;
@@ -12,23 +10,17 @@ afterEach(() => { vi.useRealTimers(); });
 const limits = { perSecond: 1, burst: 2, maxHopsPerRun: 3 };
 
 function setup(budget: Partial<ControlOptions['budget']> = {}) {
-  const options = { budget: { maxModelCalls: 100, maxObservableTokens: 1000, ...budget }, expiresAt: T0 + 600_000, runId: 'A', challenges: [{ id: 'X' }] } as unknown as ControlOptions;
-  const settings = new ControlSettings(options);
   const world = { monotonic: 0, onAudit: (_record: AuditRecord): void => undefined };
   const httpSettled: Array<[string, string]> = [];
-  const { dispatch, log } = createDispatch({ options, settings }, {
-    onExecutionEnded: () => undefined, onExecutionCancelled: () => undefined,
-    telemetryOf: execution => ledger.telemetry(execution)
-  }, record => { world.onAudit(record); });
-  const solver = createIdleSolver({ options, settings, dispatch, log });
-  const ledger: ResourceLedger = new ResourceLedger({
-    options: () => options, audit: { record: (...entry) => log.record(...entry) },
-    dispatch: () => dispatch, solver: () => solver,
-    httpLedger: () => ({ settled: (challenge, result) => { httpSettled.push([challenge, result]); } }),
-    publicationSnapshot: () => []
-  }, limits, () => world.monotonic);
-  const root = addRootSession(dispatch, options.expiresAt, T0);
-  const child = (sessionID = 's1', role: Role = 'domain-solver') => openChildSession(dispatch, root, sessionID, role, 'X', options.expiresAt, T0);
+  const scenario = createStateMachineScenario({
+    t0: T0, budget, pacing: limits,
+    timeReserve: () => undefined,
+    monotonicNow: () => world.monotonic,
+    onAudit: record => { world.onAudit(record); },
+    onHttpSettled: (challenge, result) => { httpSettled.push([challenge, result]); }
+  });
+  const { ledger, solver, dispatch, log, options } = scenario;
+  const child = (sessionID = 's1', role: Role = 'domain-solver') => scenario.openChild(sessionID, role);
   const resource = (callID: string, tool: string, over: Partial<Resource> = {}): Resource => {
     const operation: Resource = { run: 'A', sessionID: 's1', challengeId: 'X', callID, tool, state: 'active', controller: new AbortController(), deadline: T0 + 60_000, ...over };
     ledger.register(`${operation.sessionID}/${callID}`, operation, {});
