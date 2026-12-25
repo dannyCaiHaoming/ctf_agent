@@ -208,6 +208,22 @@ describe('V32 §2.2.1：儲存值的共享讀取', () => {
     expect(() => parse(['a'], () => { throw new Error('x'); })).toThrow('x');
   });
 
+  it('正規化改變字串時裁切前再清洗一次：折行組出的清單值不殘留；沒改變就不重洗；第二次清洗的例外同樣外拋', () => {
+    const list = masking('DEMO ALPHA');
+    for (const raw of ['DEMO\nALPHA', 'DEMO\r\n\u2028ALPHA']) {
+      expect(list(raw)).toBe(raw); // 原始字串沒有連續匹配，只洗一次會漏。
+      expect(parse([`need ${raw}`], list)).toEqual(['need <redacted>']);
+    }
+    // 組出的值跨第 80 字元：第二次清洗也必須在裁切之前。
+    expect(parse(['a'.repeat(75) + 'DEMO\nALPHA'], list)).toEqual(['a'.repeat(75) + '<reda']);
+    // 清單值本身含換行：只有對未裁切、未正規化的原值清洗才命中。
+    expect(parse(['a'.repeat(75) + 'DEMO\nALPHA'], masking('DEMO\nALPHA'))).toEqual(['a'.repeat(75) + '<reda']);
+    const seen: string[] = [], recording = (text: string) => { seen.push(text); return text; };
+    expect(parse(['plain', 'two\nlines'], recording)).toEqual(['plain', 'two lines']);
+    expect(seen).toEqual(['plain', 'two\nlines', 'two lines']);
+    expect(() => parse(['DEMO\nALPHA'], t => { if (t === 'DEMO ALPHA') throw new Error('second'); return t; })).toThrow('second');
+  });
+
   it('cleanWorkbookNote：無鍵者不增鍵，無效值移除該鍵，其他欄位不變', () => {
     expect(cleanWorkbookNote({ slot: 'facts', text: 'a' }, identity)).toEqual({ slot: 'facts', text: 'a' });
     expect(cleanWorkbookNote({ slot: 'facts', text: 'a', missing_primitives: ['x'] }, identity)).toEqual({ slot: 'facts', text: 'a' });
@@ -226,6 +242,17 @@ describe('V32 §2.2.1：儲存值的共享讀取', () => {
     const encoded = { kind: 'decision', note_json: { missing_primitives: { encoding: 'base64', data, content: data, note: 'S1' } } };
     expect(scrubRecordMissingPrimitives(encoded, masking('S1'), 'fixed').note_json.missing_primitives).toEqual({ encoding: 'utf8', data: 'need <redacted>', content: 'need <redacted>', note: '<redacted>' });
     expect(() => scrubRecordMissingPrimitives(encoded, t => { if (t === 'need S1') throw new Error(LEAK); return t; }, 'fixed')).toThrow(/^fixed$/);
+  });
+
+  it('scrubRecordMissingPrimitives：物件清洗先收到整個欄位值，結果再逐字串清洗；物件清洗拋錯也只給固定訊息', () => {
+    const value = [{ password: 'P1', note: 'S1' }], before = { kind: 'decision', note_json: { text: 'S1', missing_primitives: value } };
+    const cleanObject = vi.fn((_: unknown): unknown => [{ password: '<masked>', note: 'S1' }]);
+    expect(scrubRecordMissingPrimitives(before, masking('S1'), 'fixed', cleanObject).note_json).toEqual({ text: 'S1', missing_primitives: [{ password: '<masked>', note: '<redacted>' }] });
+    expect(cleanObject.mock.calls).toEqual([[value]]);
+    expect(() => scrubRecordMissingPrimitives(before, identity, 'fixed', () => { throw new Error(LEAK); })).toThrow(/^fixed$/);
+    const other = { kind: 'tool', note_json: { missing_primitives: value } };
+    expect(scrubRecordMissingPrimitives(other, identity, 'fixed', cleanObject)).toBe(other);
+    expect(cleanObject).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -414,14 +441,19 @@ describe('V32 §2.2.3：handoff 快照與 Episode 草稿', () => {
   // base64 形態也不得殘留：只比對明文會漏掉未解碼就寫出的情形。
   const expectNoMarkers = (text: string) => { for (const marker of [WORKBOOK_RUN_SECRET, LATER, base64(WORKBOOK_RUN_SECRET).data, base64(`${WORKBOOK_RUN_SECRET} ${LATER}`).data]) expect(text).not.toContain(marker); };
   const handoff = (f: ReturnType<typeof fixture>, call = 'handoff') => f.exec('recon', 'recon.note', { kind: 'handoff', next_reason: 'ready' }, call);
+  /** 讀回 handoff 索引並組回全部分塊。 */
+  const readSnapshot = async (f: ReturnType<typeof fixture>, result: any) => {
+    const publications = internalsOf(f.service).publications;
+    const index = JSON.parse((await publications.bytes('A', 'X', result.snapshot.export.ref)).bytes.toString('utf8'));
+    const parts = Buffer.concat(await Promise.all(index.parts.map(async (p: { ref: string }) => (await publications.bytes('A', 'X', p.ref)).bytes)));
+    return { index, parts };
+  };
 
   it.each(SHAPES)('handoff：意圖檔與分塊來自同一份去敏副本（%s）', async (_, shape) => {
     const f = fixture(), id = seed(f, shape);
     const result = await handoff(f);
     expect(result.snapshot.status).toBe('complete');
-    const publications = internalsOf(f.service).publications;
-    const index = JSON.parse((await publications.bytes('A', 'X', result.snapshot.export.ref)).bytes.toString('utf8'));
-    const parts = Buffer.concat(await Promise.all(index.parts.map(async (p: { ref: string }) => (await publications.bytes('A', 'X', p.ref)).bytes)));
+    const { index, parts } = await readSnapshot(f, result);
     expect(createHash('sha256').update(parts).digest('hex')).toBe(index.sha256);
     const fixed = JSON.parse(parts.toString('utf8')), intents = intentFiles(f.root);
     expect(intents).toHaveLength(1);
@@ -472,6 +504,65 @@ describe('V32 §2.2.3：handoff 快照與 Episode 草稿', () => {
     // input_hash 就是落盤的去敏內容的雜湊。
     const { episode_id: _e, version: _v, input_hash, content: _c, episode_status: _s, lesson_status: _l, lesson_ids: _i, usage: _u, requests: _r, created_at: _t, ...fixed } = episode;
     expect(createHash('sha256').update(JSON.stringify(fixed)).digest('hex')).toBe(input_hash);
+  });
+
+  it('敏感鍵下的 base64 物件：先 handoff 再產生 Episode，意圖檔、分塊與兩類來源都沿用 store 的結構化遮罩', async () => {
+    // 密碼值刻意不登記在任何清單：只有依鍵名遮罩才擋得住，且必須在解碼後的明文寫進成品之前。
+    const PASSWORD = 'SYNTH_ALPHA_ZZ', REASON = 'SYNTH_REASON_ZZ', f = fixture();
+    const expectClean = (text: string) => {
+      expectNoMarkers(text);
+      for (const marker of [PASSWORD, REASON, base64(PASSWORD).data, base64(LATER).data, 'reasoning_content']) expect(text).not.toContain(marker);
+      expect(text).toContain('ordinary value'); // 一般 base64 物件仍解碼保留，證明欄位不是整個被丟掉。
+    };
+    const id = rawEntry(f.store, 'X', { slot: 'questions', status: 'open', text: 'kept text',
+      missing_primitives: [{ password: base64(PASSWORD), reasoning_content: REASON }, base64(WORKBOOK_RUN_SECRET), base64(LATER), base64('ordinary value')] });
+    f.store.addRedactions([LATER]);
+    const decoded = (text: string) => ({ encoding: 'utf8', data: text, content: text });
+    const expected = [{ password: '<redacted>' }, decoded('<redacted>'), decoded('<redacted>'), decoded('ordinary value')];
+
+    // publishing 版意圖檔隨後會被 complete 版覆寫，只能在第一次發布當下讀取。
+    const publications = internalsOf(f.service).publications, publish = publications.publish.bind(publications), intents: string[] = [];
+    const spy = vi.spyOn(publications, 'publish').mockImplementation((...args) => { intents.push(...intentFiles(f.root)); return publish(...args); });
+    const result = await handoff(f);
+    spy.mockRestore();
+    expect(result.snapshot.status).toBe('complete');
+    intents.push(...intentFiles(f.root));
+    expect([...new Set(intents.map(text => JSON.parse(text).state))]).toEqual(['publishing', 'complete']);
+    const { index, parts } = await readSnapshot(f, result);
+    for (const text of [...intents, parts.toString('utf8')]) expectClean(text);
+    expect(JSON.parse(parts.toString('utf8')).records.find((r: { id: number }) => r.id === id).note_json.missing_primitives).toEqual(expected);
+
+    const [episode] = await f.service.learningInputs() as [Episode];
+    const persisted = f.store.getEpisode(episode.episode_id, episode.version)!;
+    const source = (ref: string) => persisted.input.sources.find((s: { ref: string }) => s.ref === ref);
+    expect(source(`recon:${id}`).content.note_json.missing_primitives).toEqual(expected);
+    expectClean(JSON.stringify(source(`recon:${id}`)));
+    expect(index.parts).toHaveLength(1);
+    expectClean(JSON.stringify(source(`artifact:${index.parts[0].ref}`)));
+    for (const text of [JSON.stringify(persisted), JSON.stringify(prepareEpisodeInput(episode)), readEpisode(f.store, episode)]) expectClean(text);
+
+    const page = await f.exec('recon', 'recon.read', {});
+    const shown = page.records.find((r: { id: number }) => r.id === id);
+    expect(shown.note_json.missing_primitives[0]).toEqual({ password: '<redacted>' });
+    for (const marker of [PASSWORD, REASON, base64(PASSWORD).data, 'reasoning_content']) expect(JSON.stringify(page)).not.toContain(marker);
+  });
+
+  it('物件清洗拋錯：handoff 不寫意圖檔也不發布，Episode 不落草稿，兩邊都只有固定訊息', async () => {
+    const f = fixture();
+    seed(f, [{ note: BOOM }]);
+    const original = f.store.clean.bind(f.store);
+    vi.spyOn(f.store, 'clean').mockImplementation(value => {
+      if (Array.isArray(value) && JSON.stringify(value).includes(BOOM)) throw new Error(`boom ${LEAK}`);
+      return original(value);
+    });
+    const result = await handoff(f);
+    expect(result.snapshot).toMatchObject({ status: 'partial', parts: [] });
+    expect(intentFiles(f.root)).toEqual([]);
+    expect(f.service.publicationSnapshot()).toEqual([]);
+    expect(f.ops('recon.snapshot').at(-1)!.detail).toMatchObject({ error: 'handoff snapshot redaction failed' });
+    await expect(f.service.learningInputs()).rejects.toThrow(/^learning input redaction failed$/);
+    expect(Number((f.store.db.prepare('SELECT COUNT(*) AS n FROM episodes').get() as { n: number }).n)).toBe(0);
+    expect(JSON.stringify([f.service.audit, result])).not.toMatch(new RegExp(`${LEAK}|${BOOM}`));
   });
 
   it.each([['明文', [BOOM]], ['base64 解碼後才命中', base64(BOOM)]])('Episode 清洗拋錯：固定錯誤中止，不寫草稿也不快取（%s）', async (_, shape) => {
@@ -723,6 +814,7 @@ describe('V32 §2.5：host_facts 方向計數', () => {
     expect(next).not.toHaveProperty('host_facts');
     expect(parseContext((await prepareContext(service, session, { placement: 'compacting' })).text).host_facts).toEqual(facts);
     const audited = service.audit.filter(r => r.op === 'context.presented').map(r => (r.detail as any).host_facts).filter(Boolean);
+    expect(audited.length).toBeGreaterThan(0); // 空集合會讓下一行的逐項檢查恆真。
     for (const summary of audited) expect(Object.keys(summary).every(k => ['challenges', 'bytes', 'omitted'].includes(k))).toBe(true);
     expect(activeEntries(store.workbookRecords('A', ids.at(-1)!))[0]!.missing_primitives).toEqual(['x']);
   });

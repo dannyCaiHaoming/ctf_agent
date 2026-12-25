@@ -23,13 +23,16 @@ export function cleanNoteMissingPrimitives<T>(note: T, clean: (text: string) => 
 /**
  * V32 §2.2：原始紀錄在凍結成 handoff 快照或進入學習輸入之前，只對 decision 列的 `note_json.missing_primitives` 再去敏；其餘欄位與列參照不動，
  * 也不做工作簿的槽位過濾、去重或裁切。base64 物件先解碼再清洗，否則下游 store 解碼時只會套用 store 清單而漏掉 run 清單。
- * 清洗失敗一律換成呼叫端給的固定訊息，不退回原文。
+ * `cleanObject` 先對整個欄位值執行：依鍵名遮罩（password、token…）與移除 reasoning_content 需要看得到物件結構，拆成單一字串後就無從判斷，
+ * 而 handoff 分塊之後又會以純文字進入學習輸入，下游補不回來。
+ * 兩段清洗失敗一律換成呼叫端給的固定訊息，不退回原文。
  */
-export function scrubRecordMissingPrimitives<T>(row: T, clean: (text: string) => string, failureMessage: string): T {
+export function scrubRecordMissingPrimitives<T>(row: T, clean: (text: string) => string, failureMessage: string, cleanObject: (value: unknown) => unknown = value => value): T {
   if (!row || typeof row !== 'object') return row;
   const record = row as Record<string, unknown>, note = record.note_json;
   if (record.kind !== 'decision' || !note || typeof note !== 'object' || Array.isArray(note) || !Object.hasOwn(note, 'missing_primitives')) return row;
-  const safeClean = (text: string): string => { try { return clean(text); } catch { throw new Error(failureMessage); } };
+  const guarded = <A, R>(fn: (input: A) => R) => (input: A): R => { try { return fn(input); } catch { throw new Error(failureMessage); } };
+  const safeClean = guarded(clean), safeCleanObject = guarded(cleanObject);
   const scrub = (value: unknown): unknown => {
     if (typeof value === 'string') return safeClean(value);
     if (Array.isArray(value)) return value.map(scrub);
@@ -43,7 +46,7 @@ export function scrubRecordMissingPrimitives<T>(row: T, clean: (text: string) =>
     }));
   };
   const fields = note as Record<string, unknown>;
-  return { ...record, note_json: { ...fields, missing_primitives: scrub(fields.missing_primitives) } } as T;
+  return { ...record, note_json: { ...fields, missing_primitives: scrub(safeCleanObject(fields.missing_primitives)) } } as T;
 }
 /** Cleans the free text of a workbook note again at presentation, so later-added secrets are covered; ids, refs and statuses stay as stored. */
 export function cleanWorkbookNote<T>(note: T, clean: (text: string) => string): T {

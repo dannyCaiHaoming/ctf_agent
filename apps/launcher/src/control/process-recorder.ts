@@ -236,7 +236,7 @@ export class ProcessRecorder {
       const sources:EpisodeSource[]=[];
       // V32：saveDraft 只套用 store 清單，故 run 清單要在這裡、1 MiB 選取與 input_hash 之前套用；清洗失敗即中止本次草稿。
       const clean=(text:string)=>redactProgressText(String(store.clean(text)),this.options.redactions);
-      const rows=store.allRecords(this.options.runId??'run',challenge.id).map(r=>scrubRecordMissingPrimitives(r,clean,'learning input redaction failed'));
+      const rows=store.allRecords(this.options.runId??'run',challenge.id).map(r=>scrubRecordMissingPrimitives(r,clean,'learning input redaction failed',value=>store.clean(value)));
       for(const row of rows)sources.push({ref:`recon:${row.id}`,content:row});
       for(const e of executions) {
         if(!e.childID)continue;

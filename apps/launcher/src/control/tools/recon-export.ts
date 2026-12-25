@@ -25,7 +25,7 @@ export function freezeHandoff(control: HandoffHost, binding:Binding,note:{id:num
     try {
       // Freeze row contents before asynchronous publication; later terminal updates cannot alter this snapshot.
       // V32：之後才註冊的敏感值可能仍留在舊列；意圖檔、digest 與分塊都由同一份去敏副本產生，清洗失敗則什麼都不寫。
-      const rows=store.allRecords(scope.run,scope.challenge).map(r=>scrubRecordMissingPrimitives(r,clean,HANDOFF_REDACTION_FAILED));
+      const rows=store.allRecords(scope.run,scope.challenge).map(r=>scrubRecordMissingPrimitives(r,clean,HANDOFF_REDACTION_FAILED,value=>store.clean(value)));
       const fixed={schema:'recon-handoff-v1',run:scope.run,challenge:scope.challenge,handoff_id:Number(note.id),records:rows,
         coverage:{total:rows.length,last_id:rows.at(-1)?.id??null,version:digest(rows),frozen_at:Date.now(),in_flight_ids:rows.filter(r=>r.status==='running').map(r=>r.id)},
         gaps:[...(!rows.some(r=>r.kind==='decision')?['decision not recorded']:[]),...(control.processFailures.has(scope.challenge)?['process storage paused; history may be incomplete']:[])]};

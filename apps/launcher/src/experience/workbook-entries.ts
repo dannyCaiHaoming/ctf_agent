@@ -61,6 +61,7 @@ export function parseStoredWorkbookInvalidates(n:{slot?:unknown;status?:unknown;
 const oneLine=(text:string)=>text.replace(/[\r\n\u2028\u2029]+/g,' ').trim();
 /**
  * V32 §2.2：工作簿投影讀取 `missing_primitives` 的唯一入口。先清洗未裁切的原值再裁切：反過來做，跨過第 80 個字元的敏感值會留下前綴。
+ * 正規化若改變了字串，裁切前再清洗一次：換行折成空白可能組出原值裡並不連續的清單值。
  * 舊資料中槽位或形狀不符的內容靜默略過；`clean` 拋出的例外刻意不攔，由呼叫端隔離該列或中止投影，絕不退回未清洗原文。
  */
 export function parseStoredWorkbookMissingPrimitives(n:{slot?:unknown;missing_primitives?:unknown},clean?:(text:string)=>string):string[]|undefined {
@@ -69,7 +70,8 @@ export function parseStoredWorkbookMissingPrimitives(n:{slot?:unknown;missing_pr
   const items=new Set<string>();
   for(const raw of n.missing_primitives as unknown[]) {
     if(typeof raw!=='string')continue;
-    const text=oneLine(wellFormedString(clean?clean(raw):raw));
+    const cleaned=clean?clean(raw):raw,normalized=oneLine(wellFormedString(cleaned));
+    const text=clean&&normalized!==cleaned?clean(normalized):normalized;
     const clipped=Array.from(text).slice(0,WORKBOOK_MISSING_PRIMITIVE_CHARS).join('').trim();
     if(clipped)items.add(clipped);
     if(items.size>=WORKBOOK_MISSING_PRIMITIVES_MAX)break;
