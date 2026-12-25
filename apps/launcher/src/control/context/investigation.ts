@@ -13,7 +13,7 @@ import { summarizeWebCandidateAudit } from '../../web-knowledge-guidance.js';
 import { workbookBase, workbookDelta, workbookView, type WorkbookRole } from '../../workbook.js';
 import type { InvestigationContextHost } from '../host.js';
 import { ControlDenied } from '../policy.js';
-import { FULL_INDEX_GUIDANCE, remember, skillReferencesAudit, SUMMARY_GUIDANCE } from '../projections.js';
+import { cleanNoteMissingPrimitives, FULL_INDEX_GUIDANCE, remember, skillReferencesAudit, SUMMARY_GUIDANCE } from '../projections.js';
 import type { Binding } from '../types.js';
 import { prepareCoordinatorContext } from './coordinator.js';
 import { prepareReferenceContext } from './reference.js';
@@ -48,6 +48,8 @@ export async function prepareContext(control:InvestigationContextHost,projection
   const state=contextState(control,binding,view,snapshot);
   const settings=control.contextSettings(),summaryMode=settings.index==='summary';
   const clean=control.cleaner(store);
+  // V32：拒絕會連同錯誤細節落審計，清洗器的例外文字可能含敏感值，故在投影邊界換成固定拒絕。
+  const safeClean=(text:string)=>{try{return clean(text);}catch{throw new ControlDenied('control error','redaction failed');}};
   const isMethodRole=binding.role==='recon'||binding.role==='domain-solver';
   const installed=isMethodRole&&(settings.methodIndex||settings.priorSkills)?await control.knowledge.getInstalledSkills():[];
   const methodIndex=isMethodRole&&settings.methodIndex?formatMethodIndex(installed):[];
@@ -60,7 +62,7 @@ export async function prepareContext(control:InvestigationContextHost,projection
   const webHash=webBlock?digest(webBlock):undefined;
   const skillRefsResult=isMethodRole&&placement!=='compacting'?await control.skills.takeSkillReferences(binding):undefined;
   const skillRefs=skillRefsResult?.assembled;
-  const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,workbookHost(control,challenge,state.publications)):null;
+  const workbook=settings.workbook?workbookView(rows,binding.role as WorkbookRole,workbookHost(control,challenge,state.publications),safeClean):null;
   // V19 B3c: read after the last await so workbook and dispatch references come from one moment; zero reads without focus ids.
   const dispatchRefs=control.resolveDispatchReferences(binding,store,binding.challengeId,clean);
   const dispatchRefsHash=dispatchRefs?digest(dispatchRefs.block):undefined;
@@ -104,7 +106,7 @@ export async function prepareContext(control:InvestigationContextHost,projection
       ...stateDelta(state,stateHashes,publicationHashes,base),...workbookPart(),...(base.experience!==experienceHash?{experience}:{})}
     :{mode:'full',version,current_question,
       ...(summaryMode?{index_summary:summary}:{index:{entries:view.index,coverage:view.coverage}}),
-      recent:view.recent.map(r=>recentRepeats.has(r.id)?{...r,repeat_of:recentRepeats.get(r.id)}:r),state,...workbookPart(),experience,interpretation:view.interpretation,
+      recent:view.recent.map(r=>({...r,note:cleanNoteMissingPrimitives(r.note,safeClean),...(recentRepeats.has(r.id)?{repeat_of:recentRepeats.get(r.id)}:{})})),state,...workbookPart(),experience,interpretation:view.interpretation,
       guidance:summaryMode?SUMMARY_GUIDANCE:FULL_INDEX_GUIDANCE,...methodFields};
   if(webDelta)payload.web_knowledge_candidates=webBlock;
   const dispatchRefsSent=!!dispatchRefs&&(!base||dispatchRefsDelta);

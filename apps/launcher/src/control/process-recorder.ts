@@ -15,7 +15,7 @@ import type { AuditLog } from './audit-log.js';
 import type { DispatchState } from './dispatch-state.js';
 import type { EvidenceFacts } from './evidence-facts.js';
 import { ControlDenied, MANAGED_TOOLS, PROCESS_CLOSURE_TOOLS, PROCESS_RECORDING_ROLES, normalizeNativeToolArgs } from './policy.js';
-import { FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING } from './projections.js';
+import { FILE_LAUNDERING_WARNING, SUPPORTED_NON_EXEC_WARNING, OPEN_HYPOTHESIS_WITHOUT_TEST_WARNING, scrubRecordMissingPrimitives } from './projections.js';
 import type { ResourceLedger } from './resource-ledger.js';
 import type { SkillDelivery } from './skill-delivery.js';
 import type { SolverLifecycle } from './solver-lifecycle.js';
@@ -203,6 +203,8 @@ export class ProcessRecorder {
     this.deps.record(sessionID,'workbook.entry',true,undefined,{challenge,slot:entry.slot,id:Number(note.id),sequence:Number(note.sequence),
       ...(entry.status===undefined?{}:{status:entry.status}),...(typeof a.supersedes==='number'?{supersedes:a.supersedes}:{}),
       ...(entry.invalidates?.length?{invalidates:entry.invalidates}:{}),
+      // V32：只記去敏前的去重筆數，原語正文不進審計。
+      ...(entry.missing_primitives?.length?{missing_primitives_count:entry.missing_primitives.length}:{}),
       ...(entry.premises?{premises_tested:entry.premises.filter(p=>p.status==='tested').length,premises_assumed:entry.premises.filter(p=>p.status==='assumed').length,tested_non_exec}:{}),
       ...(evidence_kinds?{evidence_kinds}:{}),...(has_test?{has_test}:{}),...(has_prediction?{has_prediction}:{}),...(has_filter?{has_filter}:{}),text,execution,
       scope_present:typeof a.scope==='string'&&a.scope.trim()!=='',evidence_ref_count:rawRefs.length,...(provenance_tier?{provenance_tier}:{})});
@@ -232,7 +234,9 @@ export class ProcessRecorder {
         try {const candidate=await this.deps.packages().candidateBytes(this.options.runId??'run',challenge.id,publication.ref,()=>{});store.addRedactions([candidate.toString('utf8'),candidate.toString('base64')]);}catch{/* missing candidate is already visible in source gaps */}
       }
       const sources:EpisodeSource[]=[];
-      const rows=store.allRecords(this.options.runId??'run',challenge.id);
+      // V32：saveDraft 只套用 store 清單，故 run 清單要在這裡、1 MiB 選取與 input_hash 之前套用；清洗失敗即中止本次草稿。
+      const clean=(text:string)=>redactProgressText(String(store.clean(text)),this.options.redactions);
+      const rows=store.allRecords(this.options.runId??'run',challenge.id).map(r=>scrubRecordMissingPrimitives(r,clean,'learning input redaction failed'));
       for(const row of rows)sources.push({ref:`recon:${row.id}`,content:row});
       for(const e of executions) {
         if(!e.childID)continue;

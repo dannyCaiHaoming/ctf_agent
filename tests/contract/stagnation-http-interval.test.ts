@@ -11,6 +11,8 @@ import { useTempCleanup } from './helpers/temp-cleanup.js';
 // V25 §3.3：距上次 HTTP 呼叫以來的 job 結算數，只看宿主事件的呼叫層級事實。全為合成審計，不執行任何工具。
 const temp = useTempCleanup();
 const NOTE = (n: number) => `；距上次 HTTP 呼叫完成或逾時以來，結束或逾時的 job.run 共 ${n} 次`;
+// V32：未寫過 hypotheses 時附在行尾的呼叫級計數。
+const NO_HYP_NOTE = (n: number) => `；尚未寫入 hypotheses（已完成或逾時的 HTTP／job 呼叫共 ${n} 次）`;
 type Entry = [op: string, detail: Record<string, unknown>, over?: Partial<AuditRecord>];
 
 let calls = 0;
@@ -40,7 +42,7 @@ describe('V25 §3.3：jobsSinceLastHttpCall', () => {
     expect(step(job(), ['progress.note', { challenge: 'X', stage: 'recovery', route: 'continue', summary: 'synthetic' }, { role: 'recovery-critic' }]))
       .toMatchObject({ toolsSinceWorkbookChange: 1, closuresSinceReview: 0, jobsSinceLastHttpCall: 3 });
     expect(step(closure())).toMatchObject({ jobsSinceLastHttpCall: 3 });
-    expect(line(entries)).toMatch(new RegExp(`觸發探索 closure 1 次${NOTE(3)}$`));
+    expect(line(entries)).toMatch(new RegExp(`觸發探索 closure 1 次${NOTE(3)}${NO_HYP_NOTE(4)}$`));
     const digest = progressDigest(audit(entries), { runId: 'A', limit: 1 });
     expect(digest.recent).toHaveLength(1);
     expect(digest.stagnation).toEqual(signals(entries));
@@ -51,7 +53,7 @@ describe('V25 §3.3：jobsSinceLastHttpCall', () => {
       expect(interval([call, job(), job()])).toBe(2);
       expect(interval([http(), job(), call])).toBe(0);
     }
-    expect(line([http(), job(), http()])).toMatch(new RegExp(`${NOTE(0)}$`));
+    expect(line([http(), job(), http()])).toMatch(new RegExp(`${NOTE(0)}${NO_HYP_NOTE(3)}$`));
   });
 
   it('只有 exited／timed_out 的 job 計入，不論 exit code；其他終態與其他工具不計', () => {
@@ -78,13 +80,15 @@ describe('V25 §3.3：jobsSinceLastHttpCall', () => {
   it('缺結果指紋的事件仍計入新統計，既有指紋統計不變', () => {
     const bare = { outcomeFingerprint: undefined };
     const [signal] = signals([job(), http('completed', bare), job('exited', bare), job('exited', bare)]);
-    expect(signal).toEqual({ challenge: 'X', consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 1, closuresSinceReview: 0, repeatedOutcomes: [], jobsSinceLastHttpCall: 2 });
+    expect(signal).toEqual({ challenge: 'X', consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 1, closuresSinceReview: 0, repeatedOutcomes: [], jobsSinceLastHttpCall: 2,
+      callsSinceLastHypothesis: 4, hypothesisWritten: false });
   });
 
   it('沒有合格 HTTP 歷史時完全省略欄位與文案', () => {
     const entries = [job(), http('connection_refused')];
-    expect(Object.keys(signals(entries)[0]!)).toEqual(['challenge', 'consecutiveSameOutcome', 'lastRepeatedTool', 'toolsSinceWorkbookChange', 'closuresSinceReview', 'repeatedOutcomes'] satisfies Array<keyof StagnationSignal>);
-    expect(line(entries)).toBe('- `X`: 最近連續相同結果 1 次；距上次工作簿條目／新產物發布已執行 2 次');
+    expect(Object.keys(signals(entries)[0]!)).toEqual(['challenge', 'consecutiveSameOutcome', 'lastRepeatedTool', 'toolsSinceWorkbookChange', 'closuresSinceReview', 'repeatedOutcomes',
+      'callsSinceLastHypothesis', 'hypothesisWritten'] satisfies Array<keyof StagnationSignal>);
+    expect(line(entries)).toBe(`- \`X\`: 最近連續相同結果 1 次；距上次工作簿條目／新產物發布已執行 2 次${NO_HYP_NOTE(1)}`);
   });
 
   it('各題獨立，穿插事件不改變既有列的順序', () => {
@@ -95,7 +99,7 @@ describe('V25 §3.3：jobsSinceLastHttpCall', () => {
   it('只有 http.batch 不成列；有 closure 時走無指紋分支並附上文案', () => {
     expect(signals([batch()])).toEqual([]);
     expect(markdown([batch()])).toContain('- 尚無 http.request／job.run 結果指紋。');
-    expect(line([batch(), closure()])).toBe(`- \`X\`: 無工具結果指紋；自上次 Critic／候選後觸發探索 closure 1 次${NOTE(0)}`);
+    expect(line([batch(), closure()])).toBe(`- \`X\`: 無工具結果指紋；自上次 Critic／候選後觸發探索 closure 1 次${NOTE(0)}${NO_HYP_NOTE(1)}`);
   });
 
   it('progress.read 帶出同一統計，小 limit 不截短', async () => {

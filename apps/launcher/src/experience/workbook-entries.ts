@@ -1,5 +1,6 @@
 // 工作簿條目的欄位規則、拒絕訊息與同題關係摺疊。
 import type { z } from 'zod';
+import { wellFormedString } from './json-bytes.js';
 
 /** Workbook entries (team-decision design §6.1): slotted decisions folded into the current state of one challenge. */
 export const WORKBOOK_SLOTS=['facts','hypotheses','refuted','questions','candidate'] as const;
@@ -24,6 +25,8 @@ export type WorkbookPremiseStatus=typeof WORKBOOK_PREMISE_STATUS[number];
 export interface WorkbookPremise {statement:string;status:WorkbookPremiseStatus;refs:string[]}
 /** V19 B2b: a facts entry or supported hypothesis may invalidate at most this many refuted workbook entries. */
 export const WORKBOOK_INVALIDATES_MAX=4;
+/** V32 §2.1：hypotheses／questions 自述還缺哪些原語。宿主只管形狀、上限與清洗，從不判斷是否真的缺，也不影響任何停止或成功判定。 */
+export const WORKBOOK_MISSING_PRIMITIVES_MAX=4,WORKBOOK_MISSING_PRIMITIVE_CHARS=80;
 /** Shared refutation shape test for stored workbook notes (refuted slot or hypotheses with status refuted). */
 export function isWorkbookRefutation(n:{slot?:unknown;status?:unknown}):boolean {
   return n.slot==='refuted'||(n.slot==='hypotheses'&&n.status==='refuted');
@@ -54,11 +57,30 @@ export function parseStoredWorkbookInvalidates(n:{slot?:unknown;status?:unknown;
   const parsed=validateInvalidatesField(n.invalidates,{selfId,supersedes:n.supersedes});
   return parsed.error?undefined:parsed.ids;
 }
+/** 把任何換行串折成單一空白再去頭尾；寫入檢查與儲存值讀取用同一條規則，兩邊的去重結果才一致。 */
+const oneLine=(text:string)=>text.replace(/[\r\n\u2028\u2029]+/g,' ').trim();
+/**
+ * V32 §2.2：工作簿投影讀取 `missing_primitives` 的唯一入口。先清洗未裁切的原值再裁切：反過來做，跨過第 80 個字元的敏感值會留下前綴。
+ * 舊資料中槽位或形狀不符的內容靜默略過；`clean` 拋出的例外刻意不攔，由呼叫端隔離該列或中止投影，絕不退回未清洗原文。
+ */
+export function parseStoredWorkbookMissingPrimitives(n:{slot?:unknown;missing_primitives?:unknown},clean?:(text:string)=>string):string[]|undefined {
+  if(n.slot!=='hypotheses'&&n.slot!=='questions')return undefined;
+  if(!Array.isArray(n.missing_primitives))return undefined;
+  const items=new Set<string>();
+  for(const raw of n.missing_primitives as unknown[]) {
+    if(typeof raw!=='string')continue;
+    const text=oneLine(wellFormedString(clean?clean(raw):raw));
+    const clipped=Array.from(text).slice(0,WORKBOOK_MISSING_PRIMITIVE_CHARS).join('').trim();
+    if(clipped)items.add(clipped);
+    if(items.size>=WORKBOOK_MISSING_PRIMITIVES_MAX)break;
+  }
+  return items.size?[...items]:undefined;
+}
 /** Model-actionable note refusal (workbook entries, related_ids, evidence_refs): fixed text plus record ids and slot names only, never note content. */
 export class NoteRefused extends Error {}
 /** `<what> exceeds <max> characters (<field>: <n> characters, limit <max>)`: field name, actual length and limit in one refusal. */
 const tooLong=(what:string,field:string,length:number,max:number,advice?:string)=>new NoteRefused(`${what} exceeds ${max} characters (${field}: ${length} characters, limit ${max})${advice?`; ${advice}`:''}`);
-const NOTE_FIELDS=['kind','related_ids','evidence_refs','observation','assessment','next_action','next_reason','slot','text','status','scope','test','prediction','filter','supersedes','premises','invalidates'] as const;
+const NOTE_FIELDS=['kind','related_ids','evidence_refs','observation','assessment','next_action','next_reason','slot','text','status','scope','test','prediction','filter','supersedes','missing_primitives','premises','invalidates'] as const;
 const issuePath=(path:readonly (string|number)[])=>path.length?path.map((p,i)=>typeof p==='number'?`[${p}]`:`${i?'.':''}${p}`).join(''):'arguments';
 const valueAt=(input:unknown,path:readonly (string|number)[])=>path.reduce<unknown>((v,k)=>v&&typeof v==='object'?(v as Record<string|number,unknown>)[k]:undefined,input);
 const safeName=(name:string)=>name.replace(/[^\w.-]/g,'?').slice(0,40);
@@ -84,14 +106,31 @@ export function describeNoteIssues(issues:readonly z.ZodIssue[],input:unknown):s
 const PREDICTION_SLOT='prediction is only accepted on hypotheses entries';
 const FILTER_SLOT='filter is only accepted on facts, refuted entries and hypotheses with status refuted';
 const INVALIDATES_SLOT='invalidates is only accepted on facts entries and hypotheses with status supported';
+const MISSING_PRIMITIVES_SLOT='missing_primitives is only accepted on hypotheses and questions entries';
 export const INVALIDATES_EXEC_REQUIRED='invalidates requires at least one execution-backed evidence_ref (http or job capture), not file-only, episode/lesson, or unbacked claims';
 const REFUTATION_SCOPE_REQUIRED='refuted entries and refuted hypotheses require scope: state the exact tested scope, layer, or filter criteria';
 /** V19 B2a: a refutation states its own non-blank scope; supersedes never inherits the replaced entry's scope. */
 function checkRefutationScope(scope:unknown):void {
   if(typeof scope!=='string'||!scope.trim())throw new NoteRefused(REFUTATION_SCOPE_REQUIRED);
 }
+/** V32 §2.1：原始筆數與長度都在去重、trim 之前檢查，拒絕訊息才對得上模型實際送出的內容；訊息只含欄位、索引與數量。 */
+function checkMissingPrimitives(value:unknown):string[] {
+  if(!Array.isArray(value))throw new NoteRefused(`missing_primitives must be an array of 1 to ${WORKBOOK_MISSING_PRIMITIVES_MAX} non-empty strings`);
+  if(value.length===0)throw new NoteRefused(`missing_primitives cannot be empty; omit it or list 1 to ${WORKBOOK_MISSING_PRIMITIVES_MAX} missing primitives`);
+  if(value.length>WORKBOOK_MISSING_PRIMITIVES_MAX)throw new NoteRefused(`missing_primitives accepts at most ${WORKBOOK_MISSING_PRIMITIVES_MAX} items (missing_primitives: ${value.length} items, limit ${WORKBOOK_MISSING_PRIMITIVES_MAX})`);
+  const items=new Set<string>();
+  for(let index=0;index<value.length;index++) {
+    const raw:unknown=value[index];
+    if(typeof raw!=='string')throw new NoteRefused(`missing_primitives[${index}] must be a string`);
+    if(raw.length>WORKBOOK_MISSING_PRIMITIVE_CHARS)throw tooLong('missing_primitives item',`missing_primitives[${index}]`,raw.length,WORKBOOK_MISSING_PRIMITIVE_CHARS);
+    const item=oneLine(raw);
+    if(!item)throw new NoteRefused(`missing_primitives[${index}] cannot be empty; omit it or state the missing primitive`);
+    items.add(item);
+  }
+  return [...items];
+}
 /** Validates the workbook fields of a note; returns the slot, effective status and normalized premises, or null for a plain decision/handoff. */
-export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:string;status?:string;scope?:string;test?:string;prediction?:string;filter?:string;supersedes?:number;premises?:unknown;invalidates?:unknown;evidence_refs?:string[]}):{slot:WorkbookSlot;status?:string;premises?:WorkbookPremise[];invalidates?:number[]}|null {
+export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:string;status?:string;scope?:string;test?:string;prediction?:string;filter?:string;supersedes?:number;premises?:unknown;invalidates?:unknown;missing_primitives?:unknown;evidence_refs?:string[]}):{slot:WorkbookSlot;status?:string;premises?:WorkbookPremise[];invalidates?:number[];missing_primitives?:string[]}|null {
   if(a.slot===undefined) {
     if(a.text!==undefined||a.status!==undefined||a.scope!==undefined||a.supersedes!==undefined)throw new NoteRefused('text, status, scope and supersedes require slot');
     if(a.premises!==undefined)throw new NoteRefused('premises require slot refuted, or slot hypotheses with status refuted');
@@ -99,6 +138,7 @@ export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:strin
     if(a.prediction!==undefined)throw new NoteRefused(PREDICTION_SLOT);
     if(a.filter!==undefined)throw new NoteRefused(FILTER_SLOT);
     if(a.invalidates!==undefined)throw new NoteRefused(INVALIDATES_SLOT);
+    if(a.missing_primitives!==undefined)throw new NoteRefused(MISSING_PRIMITIVES_SLOT);
     return null;
   }
   if(a.kind!=='decision')throw new NoteRefused('a workbook entry must be a decision, not a handoff');
@@ -122,6 +162,11 @@ export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:strin
     if(a.slot!=='facts'&&a.slot!=='refuted'&&!(a.slot==='hypotheses'&&a.status==='refuted'))throw new NoteRefused(FILTER_SLOT);
     if(typeof a.filter!=='string'||!a.filter.trim())throw new NoteRefused('filter cannot be empty; omit it or state the scan predicate the entry was established under');
     if(a.filter.length>WORKBOOK_FILTER_MAX)throw tooLong('workbook filter','filter',a.filter.length,WORKBOOK_FILTER_MAX);
+  }
+  let missing_primitives:string[]|undefined;
+  if(a.missing_primitives!==undefined) {
+    if(a.slot!=='hypotheses'&&a.slot!=='questions')throw new NoteRefused(MISSING_PRIMITIVES_SLOT);
+    missing_primitives=checkMissingPrimitives(a.missing_primitives);
   }
   const rule=WORKBOOK_STATUS[a.slot];
   // Premises belong to refutations only: a refuted entry, or a hypothesis marked status refuted (a hypothesis refuted is the same claim
@@ -150,10 +195,10 @@ export function checkWorkbookEntry(a:{kind:string;slot?:WorkbookSlot;text?:strin
   }
   // Both refutation shapes share one gate: premises are checked first so a missing premise keeps its own refusal, then the scope is mandatory.
   const isRefutation=a.slot==='refuted'||(a.slot==='hypotheses'&&status==='refuted');
-  if(!isRefutation)return {slot:a.slot,...(status===undefined?{}:{status}),...(invalidates!==undefined?{invalidates}:{})};
+  if(!isRefutation)return {slot:a.slot,...(status===undefined?{}:{status}),...(invalidates!==undefined?{invalidates}:{}),...(missing_primitives!==undefined?{missing_primitives}:{})};
   const premises=checkPremises(a.premises,a.evidence_refs??[]);
   checkRefutationScope(a.scope);
-  return {slot:a.slot,...(status===undefined?{}:{status}),premises};
+  return {slot:a.slot,...(status===undefined?{}:{status}),premises,...(missing_primitives!==undefined?{missing_primitives}:{})};
 }
 /** Shape of the premises behind a refuted route; `tested` premises must cite at least one of the entry's own evidence refs. */
 function checkPremises(value:unknown,evidenceRefs:string[]):WorkbookPremise[] {
@@ -175,7 +220,7 @@ function checkPremises(value:unknown,evidenceRefs:string[]):WorkbookPremise[] {
   });
 }
 /** A decision or step row as the folds read it: id, order and the stored note, plus the columns some views look at. */
-export type WorkbookRow={id:number;sequence:number;kind:string;role?:string|null;updated_at?:number;created_at?:number;tool?:string|null;result_json?:unknown;note_json?:{slot?:string;status?:string;text?:string;scope?:string;test?:string;prediction?:unknown;filter?:unknown;supersedes?:number;invalidates?:unknown;evidence_refs?:string[];related_ids?:number[];premises?:WorkbookPremise[];assessment?:unknown;next_action?:unknown;next_reason?:unknown;observation?:unknown}|null};
+export type WorkbookRow={id:number;sequence:number;kind:string;role?:string|null;updated_at?:number;created_at?:number;tool?:string|null;result_json?:unknown;note_json?:{slot?:string;status?:string;text?:string;scope?:string;test?:string;prediction?:unknown;filter?:unknown;supersedes?:number;missing_primitives?:unknown;invalidates?:unknown;evidence_refs?:string[];related_ids?:number[];premises?:WorkbookPremise[];assessment?:unknown;next_action?:unknown;next_reason?:unknown;observation?:unknown}|null};
 export interface WorkbookRelationHistory {
   supersededBy: Map<number, number>;
   invalidatedBy: Map<number, number[]>;

@@ -12,27 +12,27 @@ import { lessonContent, list, text, type EpisodeContent, type EpisodeSource, typ
 import { evaluateReconPhase4 as phase4, planReconRead as planRead } from './experience/recon-planner.js';
 import { ReconPresenter } from './experience/recon-presenter.js';
 import {
-  RECON_SELECTOR_SCHEMA, selectReconRows, type PlanReconReadOptions, type PlannedReconRead, type ReconIndexRow, type ReconSelectionEvaluation,
+  RECON_READ_REDACTION_FAILED, RECON_SELECTOR_SCHEMA, selectReconRows, type PlanReconReadOptions, type PlannedReconRead, type ReconIndexRow, type ReconSelectionEvaluation,
   type ReconStoredRow, type TrajectoryIndex
 } from './experience/recon-types.js';
 import { indexFingerprint, indexRow, parsedJson, row as decodeRow, workbookRelationMaps as relationMapsOf } from './experience/rows.js';
 import {
-  INVALIDATES_EXEC_REQUIRED, NoteRefused, WORKBOOK_INVALIDATES_MAX, WORKBOOK_PREMISES_MAX, WORKBOOK_SLOTS, checkWorkbookEntry, describeNoteIssues,
-  isWorkbookRefutation, type WorkbookRow, type WorkbookSlot
+  INVALIDATES_EXEC_REQUIRED, NoteRefused, WORKBOOK_INVALIDATES_MAX, WORKBOOK_MISSING_PRIMITIVES_MAX, WORKBOOK_PREMISES_MAX, WORKBOOK_SLOTS, checkWorkbookEntry,
+  describeNoteIssues, isWorkbookRefutation, type WorkbookRow, type WorkbookSlot
 } from './experience/workbook-entries.js';
 
 export { describeSource, episodeContent, familyKey, lessonContent, type EpisodeContent, type EpisodeSource, type LessonContent } from './experience/episode-source.js';
 export { jsonUtf8Bytes, truncateStringToJsonUtf8Bytes } from './experience/json-bytes.js';
 export {
   RECON_CURSOR_RE, RECON_EXPORT_CHUNK_BYTES, RECON_EXPORT_MAX_BYTES, RECON_IN_FLIGHT_CAP, RECON_PROCESS_STORAGE_CALL_ID_MAX_JSON_BYTES,
-  RECON_READ_MAX_BYTES, RECON_READ_MIN_BYTES, RECON_TRUNCATED_PREVIEW_MAX_JSON_BYTES, type ChunkedReconReadExport, type PlanReconReadOptions,
+  RECON_READ_MAX_BYTES, RECON_READ_MIN_BYTES, RECON_READ_REDACTION_FAILED, RECON_TRUNCATED_PREVIEW_MAX_JSON_BYTES, type ChunkedReconReadExport, type PlanReconReadOptions,
   type PlannedReconRead, type ProcessStorageState, type PublicPublication, type ReconIndexRow, type ReconReadCoverage, type ReconReadExport,
   type ReconReadPageBody, type ReconReadToolResult, type TrajectoryIndex, type UnavailableReconReadExport
 } from './experience/recon-types.js';
 export {
-  NoteRefused, WORKBOOK_FILTER_MAX, WORKBOOK_INVALIDATES_MAX, WORKBOOK_PREDICTION_MAX, WORKBOOK_PREMISES_MAX, WORKBOOK_PREMISE_STATUS,
+  NoteRefused, WORKBOOK_FILTER_MAX, WORKBOOK_INVALIDATES_MAX, WORKBOOK_MISSING_PRIMITIVES_MAX, WORKBOOK_MISSING_PRIMITIVE_CHARS, WORKBOOK_PREDICTION_MAX, WORKBOOK_PREMISES_MAX, WORKBOOK_PREMISE_STATUS,
   WORKBOOK_PREMISE_TEXT_MAX, WORKBOOK_SCOPE_MAX, WORKBOOK_SLOTS, WORKBOOK_STATUS, WORKBOOK_TEST_MAX, WORKBOOK_TEXT_MAX, checkWorkbookEntry,
-  describeNoteIssues, isWorkbookRefutation, parseStoredWorkbookInvalidates, workbookRelationHistory, type WorkbookPremise,
+  describeNoteIssues, isWorkbookRefutation, parseStoredWorkbookInvalidates, parseStoredWorkbookMissingPrimitives, workbookRelationHistory, type WorkbookPremise,
   type WorkbookPremiseStatus, type WorkbookRelationHistory, type WorkbookRow, type WorkbookSlot
 } from './experience/workbook-entries.js';
 
@@ -188,6 +188,7 @@ export class ExperienceStore {
   note(s:ProcessScope,input:unknown,validEvidence:(r:string)=>boolean,options?:NoteOptions) {
     const parsed=z.object({kind:z.enum(['decision','handoff']).default('decision'),related_ids:z.array(z.number().int().positive()).max(40).default([]),evidence_refs:z.array(z.string().min(1).max(160)).max(32).default([]),observation:text.optional(),assessment:text.optional(),next_action:text.optional(),next_reason:text.optional(),
       slot:z.enum(WORKBOOK_SLOTS).optional(),text:text.optional(),status:z.string().max(40).optional(),scope:text.optional(),test:text.optional(),prediction:text.optional(),filter:text.optional(),supersedes:z.number().int().positive().optional(),
+      missing_primitives:z.array(z.string().max(4000)).max(WORKBOOK_MISSING_PRIMITIVES_MAX).optional(),
       premises:z.array(z.object({statement:z.string().max(4000),status:z.string().max(40),refs:z.array(z.string().max(4000))}).strict()).max(WORKBOOK_PREMISES_MAX).optional(),
       invalidates:z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).max(WORKBOOK_INVALIDATES_MAX).optional()}).strict().safeParse(input);
     if(!parsed.success)throw new NoteRefused(describeNoteIssues(parsed.error.issues,input));
@@ -204,6 +205,7 @@ export class ExperienceStore {
     if(entry?.invalidates?.length&&!call)throw new NoteRefused('invalidates writes require a non-empty call_id');
     const normalized:Record<string,unknown>=entry?{...args,status:entry.status,...(entry.premises?{premises:entry.premises}:{})}:{...args};
     if(entry?.invalidates)normalized.invalidates=entry.invalidates; else delete normalized.invalidates;
+    if(entry?.missing_primitives)normalized.missing_primitives=entry.missing_primitives; else delete normalized.missing_primitives;
     const payloadJson=this.json(normalized);
     // Check-and-insert in one transaction: only a still-active entry can be superseded, so concurrent writers cannot fork it.
     return this.transaction(()=>{
@@ -324,10 +326,18 @@ export class ExperienceStore {
     const row=this.db.prepare('SELECT * FROM recon_turns WHERE run_id=? AND challenge_id=? AND id=? LIMIT 1').get(run,challenge,id) as unknown as ReconStoredRow|undefined;
     return row?decodeRow(row) as Record<string,unknown>:undefined;
   }
-  private presenter() {return new ReconPresenter(value=>this.clean(value));}
+  /** `extraClean` 是呼叫端（run）的附加去敏清單；清洗器拋出的例外文字可能含敏感值，一律換成固定訊息。 */
+  private presenter(extraClean?:(text:string)=>string) {
+    return new ReconPresenter(value=>{
+      try {
+        const cleaned:unknown=this.clean(value);
+        return extraClean&&typeof cleaned==='string'?extraClean(cleaned):cleaned;
+      }catch{throw new Error(RECON_READ_REDACTION_FAILED);}
+    });
+  }
   /** 見 experience/recon-planner.ts。 */
   planReconRead(run:string,challenge:string,args:unknown={},options:PlanReconReadOptions={}):PlannedReconRead {
-    return planRead(this.db,this.presenter(),run,challenge,args,options);
+    return planRead(this.db,this.presenter(options.extraClean),run,challenge,args,options);
   }
   // 以下兩個 protected 委派只供契約測試直接驗證呈現與 Phase 4 分層；產品路徑走 recon-planner。
   protected presentReconRecord(r:ReconStoredRow,supersededBy:Map<number,number>,invalidatedBy?:Map<number,number[]>):Record<string,unknown> {

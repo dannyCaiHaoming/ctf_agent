@@ -1009,6 +1009,35 @@ class SyntheticRepo:
             os.rename(saved, path)
 
 
+def self_test_workbook_missing_primitives(root: Path) -> None:
+    """V32: `workbook.entry` may carry a bounded missing_primitives_count; no report reads it, so every report equals the one of the same run without it."""
+    marker, slots = "SYNTH-PRIMITIVE-MARKER", ("hypotheses", "questions", "facts", "refuted", "candidate")
+
+    def reports(label: str, slot: str, extra: dict[str, Any]) -> tuple[str, str, str]:
+        # Reports name the run directory, so every variant uses the same directory name under its own parent.
+        run = SyntheticRun(root / "missing-primitives" / label, "primitives")
+        entry = {"challenge": "X", "slot": slot, "id": 7, "sequence": 1, "scope_present": False, "text": "synthetic"}
+        run.log(2, "workbook.entry", "solver-a", "domain-solver", {**entry, **extra})
+        run.log(3, "workbook.entry", "solver-a", "domain-solver", {**entry, "id": 8, "sequence": 2, "supersedes": 7, **extra})
+        run.finish(10)
+        run_dir = run.write()
+        for name in ("progress.jsonl", "evidence/control-audit.json"):
+            assert all(key in (run_dir / name).read_text(encoding="utf-8") for key in extra), (label, name)
+        report = analyze_run(run_dir)
+        return (json.dumps(report, sort_keys=True), render_markdown({"runs": [report]}),
+                json.dumps(analyze_run(run_dir, False, True, 1)["replayMetrics"], sort_keys=True))
+
+    for slot in slots:
+        baseline = reports(f"{slot}-baseline", slot, {})
+        variants: list[tuple[str, dict[str, Any]]] = [(f"count-{n}", {"missing_primitives_count": n}) for n in (1, 2, 3, 4)]
+        variants += [(f"invalid-{i}", {"missing_primitives_count": bad}) for i, bad in enumerate((True, False, 0, -1, 5, 1.5, "2", ["x"]))]
+        variants += [("body", {"missing_primitives": [marker], "missing_primitives_count": 1}), ("count-text", {"missing_primitives_count": marker})]
+        for label, extra in variants:
+            shown = reports(f"{slot}-{label}", slot, extra)
+            assert shown == baseline, (slot, label, shown, baseline)
+            assert marker not in "".join(shown), (slot, label)
+
+
 def assert_locked_out(repo: SyntheticRepo, error: str) -> None:
     """verify 失敗且沒有部分結果；snapshot 也不產生 manifest。"""
     res = repo.verify()
@@ -1817,6 +1846,7 @@ def self_test() -> None:
 
         # V13: `check --diagnostics` over fictional runs in the launcher's shape.
         for check in (self_test_timing, self_test_lifecycle, self_test_tools, self_test_termination, self_test_concurrency, self_test_sources, self_test_replay, self_test_workbook_invalidates,
+                      self_test_workbook_missing_primitives,
                       self_test_snapshot_content, self_test_snapshot_names, self_test_snapshot_entries, self_test_manifest_structure, self_test_manifest_cli, self_test_snapshot_lists):
             check(root)
 

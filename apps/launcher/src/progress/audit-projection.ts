@@ -1,7 +1,7 @@
 // 把宿主 audit 記錄投影成去敏的 ProgressEvent；只放行固定欄位與封閉詞彙。
 import { isRole } from '../control/policy.js';
 import type { AuditRecord } from '../control/types.js';
-import { parseStoredWorkbookInvalidates } from '../experience/workbook-entries.js';
+import { WORKBOOK_MISSING_PRIMITIVES_MAX, parseStoredWorkbookInvalidates } from '../experience/workbook-entries.js';
 import { ROUND_MODES, isRunEndReason } from '../run-lifecycle.js';
 import { object, safeString, shortText } from './redaction.js';
 import {
@@ -298,6 +298,10 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
         const selfId = typeof detail.id === 'number' && Number.isSafeInteger(detail.id) && detail.id >= 1 ? detail.id : undefined;
         const parsed = parseStoredWorkbookInvalidates({ slot: detail.slot, status: detail.status, invalidates: detail.invalidates, supersedes: detail.supersedes }, selfId);
         if (parsed) facts.invalidates = parsed;
+      }
+      // V32：先驗槽位再放行受界計數；原語正文鍵從不在放行清單內。
+      if (detail.slot === 'hypotheses' || detail.slot === 'questions') {
+        copyNumbers(detail, facts, ['missing_primitives_count'], v => Number.isSafeInteger(v) && v >= 1 && v <= WORKBOOK_MISSING_PRIMITIVES_MAX);
       }
       return facts;
     }

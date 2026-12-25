@@ -189,7 +189,11 @@ export interface SolverCadenceView {
   first_turn_half_elapsed_no_candidate?: true;
 }
 /** V26 §2.2：`host_facts` 每題的 live 方向計數，一律在任何裁切前計算。 */
-export interface ChallengeDirectionCounts { open_hypotheses: number; open_questions: number; open_hypotheses_missing_test_or_prediction: number }
+export interface ChallengeDirectionCounts {
+  open_hypotheses: number; open_questions: number; open_hypotheses_missing_test_or_prediction: number;
+  /** V32：含有效 `missing_primitives` 的 open 條目數；為 0 時省略，否則三題的常態大小就會超過 host_facts 的 1,024 B。 */
+  open_hypotheses_with_missing_primitives?: number; open_questions_with_missing_primitives?: number;
+}
 /** V22 §3.3: what is known about the reasoning of one primary call; `heavy` stays undefined while a configured threshold lacks evidence. */
 export interface ReasoningStepFact {
   settled: boolean; durationMs?: number; reasoningDurationMs?: number; reasoningTokens?: number; heavy: boolean | undefined;

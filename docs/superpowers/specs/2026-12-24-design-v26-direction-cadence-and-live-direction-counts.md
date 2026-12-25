@@ -47,7 +47,7 @@
   - `open_hypotheses`：`active.filter(isOpenHypothesis).length`；
   - `open_questions`：`active.filter(isOpenQuestion).length`；
   - `open_hypotheses_missing_test_or_prediction`：open hypotheses 中 `test` 為非字串／空白或 `prediction` 缺失者（每列最多計 1；`prediction` 已經 `workbookPrediction` 非空白檢查；`test` 需 `typeof === 'string' && trim() !== ''`）。
-  - 不新增 `workbookTest` 匯出；不呼叫 `workbookView`／`coordinatorView`；不計被 supersede、supported／refuted、closed 條目；0 仍輸出三欄 0。
+  - 不新增 `workbookTest` 匯出；不呼叫 `workbookView`／`coordinatorView`；不計被 supersede、supported／refuted、closed 條目；0 仍輸出三欄 0。（[V32](2026-12-25-design-v32-direction-primitives-and-stagnation-signal.md) 於 `host_facts.challenges[].direction` 增選填 `open_hypotheses_with_missing_primitives`／`open_questions_with_missing_primitives`，為 0 時省略並沿用同一 1,024 B 保護規則。）
 - **投影與 1024 B 壓力（`control-facts.ts` `hostFacts()`）：**
   1. 先按 V18 原順序（`channels`→`blockers`→`challenges`）完成既有裁切並凍結，得 V18 基準 `omitted = { channels, blockers, challenges }`。移除所有新鍵後，既有欄位與既有 `omitted` 結構須與同輸入的 V18 基準相同、不得劣化，總長不超過 1,024 B（[V27 規格](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) §3.1 改寫；原要求為逐位元組相等）。
   2. 僅當基準 `<= 1,024` UTF-8 B、store 與 workbook 可用且存活題目非空時，對存活題目附加完整 `direction` 物件；若超限由尾端往前逐題整塊刪除 `direction` 並累加 `omitted.direction`；`omitted` 僅在至少一項 > 0 時出現。若連計數本身仍放不下，退回精確 V18 基準（不輸出 `direction`／`omitted.direction`）。

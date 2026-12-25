@@ -73,9 +73,9 @@ describe('C4: outcomeFingerprint and progressDigest.stagnation', () => {
     expect(new Set(fingerprints).size).toBe(1);
     expect(JSON.stringify(service.audit)).not.toContain(SECRET);
     expect(signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 2, lastRepeatedTool: 'job.run', toolsSinceWorkbookChange: 2, closuresSinceReview: 0,
-      repeatedOutcomes: [{tool: 'job.run', outcomeFingerprint: fingerprints[0], count: 2}]});
+      repeatedOutcomes: [{tool: 'job.run', outcomeFingerprint: fingerprints[0], count: 2}], callsSinceLastHypothesis: 2, hypothesisWritten: false});
     // Y's identical outcome never adds to X's run.
-    expect(signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 1, closuresSinceReview: 0, repeatedOutcomes: []});
+    expect(signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 1, lastRepeatedTool: null, toolsSinceWorkbookChange: 1, closuresSinceReview: 0, repeatedOutcomes: [], callsSinceLastHypothesis: 1, hypothesisWritten: false});
 
     await run('sx', 'a.js');
     expect(signal('X')).toMatchObject({consecutiveSameOutcome: 3, toolsSinceWorkbookChange: 3});
@@ -312,8 +312,8 @@ describe('M5: optional domain-solver closure', () => {
     // Pure closure without any job.run/http.request outcome fingerprints on X and Y.
     await model('sx');
     await model('sy');
-    expect(f.signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 0, lastRepeatedTool: null, toolsSinceWorkbookChange: 0, closuresSinceReview: 1, repeatedOutcomes: []});
-    expect(f.signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 0, lastRepeatedTool: null, toolsSinceWorkbookChange: 0, closuresSinceReview: 1, repeatedOutcomes: []});
+    expect(f.signal('X')).toEqual({challenge: 'X', consecutiveSameOutcome: 0, lastRepeatedTool: null, toolsSinceWorkbookChange: 0, closuresSinceReview: 1, repeatedOutcomes: [], callsSinceLastHypothesis: 0, hypothesisWritten: false});
+    expect(f.signal('Y')).toEqual({challenge: 'Y', consecutiveSameOutcome: 0, lastRepeatedTool: null, toolsSinceWorkbookChange: 0, closuresSinceReview: 1, repeatedOutcomes: [], callsSinceLastHypothesis: 0, hypothesisWritten: false});
 
     // Pure-closure markdown rendering must distinguish missing outcome fingerprints from 0 identical outcomes.
     const dir1 = join(f.root, 'ledger-pure'); mkdirSync(dir1);

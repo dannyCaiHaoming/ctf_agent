@@ -128,7 +128,11 @@ export interface PlanReconReadOptions {
   maxBytes?: number;
   maxExportBytes?: number;
   processStorage?: ProcessStorageState;
+  /** V32 §2.2.2：store 清單之外再套用的清洗（run 去敏清單），在分頁、預覽截斷與匯出計長之前生效。 */
+  extraClean?: (text: string) => string;
 }
+/** 清洗器例外的固定訊息：動態例外文字可能含敏感值，不得離開呈現層。 */
+export const RECON_READ_REDACTION_FAILED = 'recon read redaction failed';
 
 export interface PlannedReconRead {
   readonly pageWithoutExport: ReconReadPageBody;

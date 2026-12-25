@@ -61,7 +61,7 @@ export const schemas: Record<string, AnySchema> = {
   'recon.note': Schema.Struct({ kind: opt(literals(['decision', 'handoff'])), related_ids: opt(list(positive, { max: 40 })), evidence_refs: opt(list(str, { max: 32 })),
     observation: opt(strMax(4000)), assessment: opt(strMax(4000)), next_action: opt(strMax(4000)), next_reason: opt(strMax(4000)),
     slot: opt(literals(['facts', 'hypotheses', 'refuted', 'questions', 'candidate'])), text: opt(strMax(300)), status: opt(strMax(40)), scope: opt(strMax(160)),
-    test: opt(strMax(200)), prediction: opt(strMax(160)), filter: opt(strMax(120)), supersedes: opt(positive),
+    test: opt(strMax(200)), prediction: opt(strMax(160)), filter: opt(strMax(120)), supersedes: opt(positive), missing_primitives: opt(list(strLen(1, 80), { min: 1, max: 4 })),
     premises: opt(list(strictStruct({ statement: strMax(80), status: literals(['tested', 'assumed']), refs: list(str) }), { max: 4 })), invalidates: opt(list(safePositive, { min: 1, max: 4 })), challenge: opt(strMax(128)) }),
   'recon.read': Schema.Struct({ kind: opt(literals(['tool', 'decision', 'handoff'])), after_id: opt(nonNegative), ids: opt(list(positive, { max: 40 })), step_id: opt(strLen(1, 128)),
     cursor: opt(Schema.String.check(Schema.isPattern(/^[1-9]\d{0,9}:[1-9]\d{0,9}$/))), start_sequence: opt(nonNegative), end_sequence: opt(positive), limit: opt(intRange(1, 40)) }),

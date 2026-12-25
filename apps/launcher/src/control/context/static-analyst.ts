@@ -23,6 +23,8 @@ export async function prepareStaticAnalystContext(control:StaticAnalystContextHo
   const run=control.options.runId??'run',challenge=findChallenge(control.options.challenges??[],binding.challengeId),placement=body.placement,compacting=placement==='compacting';
   const store=control.options.experienceStore,settings=control.contextSettings();
   const clean=control.cleaner(store);
+  // V32：與 investigation.ts 相同，清洗器的例外文字不得進入拒絕審計。
+  const safeClean=(text:string)=>{try{return clean(text);}catch{throw new ControlDenied('control error','redaction failed');}};
   const methodIndex=settings.methodIndex?formatMethodIndex(await control.knowledge.getInstalledSkills()):[];
   const offline=await control.knowledge.offlineCandidates(challenge,clean),web=await control.knowledge.webCandidates(challenge);
   const skillRefsResult=compacting?undefined:await control.skills.takeSkillReferences(binding),skillRefs=skillRefsResult?.assembled;
@@ -33,7 +35,7 @@ export async function prepareStaticAnalystContext(control:StaticAnalystContextHo
   const host=workbookHost(control,challenge,publications);
   // V19 B3c: one workbookRecords query feeds both views; never allRecords or other sessions' tool payloads.
   const wbRows=store&&settings.workbook?store.workbookRecords(run,challenge.id):[];
-  const workbook=store&&settings.workbook?workbookView(wbRows.map(r=>({...r,note_json:cleanWorkbookNote(r.note_json,clean)})),
+  const workbook=store&&settings.workbook?workbookView(wbRows.map(r=>({...r,note_json:cleanWorkbookNote(r.note_json,safeClean)})),
     'static-analyst',{...host,goal:{...host.goal,materials:host.goal.materials.map(clean)}}):null;
   const dispatchRefs=store&&settings.workbook?control.resolveDispatchReferences(binding,store,challenge.id,clean,wbRows):undefined;
   const dispatchRefsHash=dispatchRefs?digest(dispatchRefs.block):undefined;

@@ -263,9 +263,13 @@ export class ControlFacts {
   }
   /** 與 stopReadiness、challengePhase 同一折疊口徑；只看欄位有無，不讀內容。`prediction` 已由折疊濾掉空白，`test` 只濾掉非字串。 */
   private directionCounts(store: ExperienceStore, challengeId: string): ChallengeDirectionCounts {
-    const active = activeEntries(store.workbookRecords(this.options.runId ?? 'run', challengeId)), hypotheses = active.filter(isOpenHypothesis);
-    return { open_hypotheses: hypotheses.length, open_questions: active.filter(isOpenQuestion).length,
-      open_hypotheses_missing_test_or_prediction: hypotheses.filter(e => !e.test?.trim() || e.prediction === undefined).length };
+    const active = activeEntries(store.workbookRecords(this.options.runId ?? 'run', challengeId)), hypotheses = active.filter(isOpenHypothesis), questions = active.filter(isOpenQuestion);
+    const withMissing = (entries: typeof active) => entries.filter(e => e.missing_primitives?.length).length;
+    const hypothesesWithMissing = withMissing(hypotheses), questionsWithMissing = withMissing(questions);
+    return { open_hypotheses: hypotheses.length, open_questions: questions.length,
+      open_hypotheses_missing_test_or_prediction: hypotheses.filter(e => !e.test?.trim() || e.prediction === undefined).length,
+      ...(hypothesesWithMissing > 0 ? { open_hypotheses_with_missing_primitives: hypothesesWithMissing } : {}),
+      ...(questionsWithMissing > 0 ? { open_questions_with_missing_primitives: questionsWithMissing } : {}) };
   }
   /** V21 (設計 §3 第二張表): why a challenge is closed, from host facts only; `null` while it is open. First match wins, in table order. */
   challengeClosure(challenge: string): ChallengeClosure | null {

@@ -210,7 +210,7 @@ const PUBLIC: Record<string, { required: readonly string[]; optional: readonly s
   'completion.request': { required: ['challenge', 'version'], optional: ['result'] },
   'progress.read': { required: [], optional: ['limit'] },
   'progress.note': { required: ['stage', 'route', 'summary'], optional: ['blocker', 'repeatedRoute', 'nextAction', 'capabilityGap', 'challenge', 'reviewed_ids', 'required_checks', 'skip_review_reason', 'stop_reason_code', 'unverified_risks', 'review_mode'] },
-  'recon.note': { required: [], optional: ['kind', 'related_ids', 'evidence_refs', 'observation', 'assessment', 'next_action', 'next_reason', 'slot', 'text', 'status', 'scope', 'test', 'prediction', 'filter', 'supersedes', 'premises', 'invalidates', 'challenge'] },
+  'recon.note': { required: [], optional: ['kind', 'related_ids', 'evidence_refs', 'observation', 'assessment', 'next_action', 'next_reason', 'slot', 'text', 'status', 'scope', 'test', 'prediction', 'filter', 'supersedes', 'missing_primitives', 'premises', 'invalidates', 'challenge'] },
   'recon.read': { required: [], optional: ['kind', 'after_id', 'ids', 'step_id', 'cursor', 'start_sequence', 'end_sequence', 'limit'] },
   'experience.search': { required: ['query'], optional: ['tags', 'kind', 'limit'] },
   'experience.read': { required: ['kind', 'id'], optional: ['version', 'cursor'] },
@@ -407,6 +407,8 @@ describe('V19 B2b: recon.note invalidates schema and description budget (T16)', 
     expect(clausesWith(text, [/\binvalidates\b/, /\b1\s*(?:-|to)\s*4\b/, /\brefuted\b/, /\bhttp\/job\b/, /\bevidence_refs\b/])).not.toEqual([]);
     expect(clausesWith(text, [/\bevidence_refs\b/, /\bartifact\b/, /\bepisode:id@version\b/, /\blesson:id@version\b/])).not.toEqual([]);
     for (const phrase of ['at most 300 characters', 'at most 200 characters', 'supersedes', 'premises', 'No secrets']) expect(text).toContain(phrase);
+    // V32：1-4 項、每項 80 字元，只用於 hypotheses／questions。
+    expect(clausesWith(text, [/\bmissing_primitives\b/, /\b1\s*(?:-|to)\s*4\b/, /<=80\b/, /\bhypotheses\/questions\b/])).not.toEqual([]);
     expect(text).not.toContain('Recon only:');
     expect(sumBytes(DESCRIBED_TOOLS)).toBeLessThanOrEqual(DESCRIPTION_BUDGET.describedTotalMaxBytes);
     expect(sumBytes(domainSolverAllowed())).toBeLessThanOrEqual(DESCRIPTION_BUDGET.domainSolverMaxBytes);

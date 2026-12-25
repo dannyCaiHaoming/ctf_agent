@@ -104,7 +104,7 @@
   - `workbook.entry`、`artifact.published`、`progress.note`、`solver.closure` 皆不重置；`cleanup_unknown` 之後的遲到 `exited`／`timed_out` 事件各依事件流計一次，`cleanup_unknown` 本身不計。
   - `hasHttpCall === false` 時完全省略欄位；`true` 時輸出整數（含 0）。獨立 Map 保存新計數，不改變 `byChallenge` 插入順序、既有欄位定義、`STAGNATION_TOOLS` 過濾或 `repeatedOutcomes` 分組。挑戰出現條件沿用 `.filter(([, s]) => s.counts.size > 0 || s.closures > 0)`。
   - 已知缺口（明列）：`http.batch` 整批 `completed`／`timeout` 但所有子項皆失敗時仍會歸零；事件不含子項狀態。文案一律稱「HTTP 呼叫」，不得稱「實測成功」或「有效實驗」。
-- **呈現：** `progress/markdown.ts` 停滯段（約 L169-175）於既有關閉備註之後、`!== undefined` 時附加 `；距上次 HTTP 呼叫完成或逾時以來，結束或逾時的 job.run 共 N 次`（兩個分支皆適用；未定義時字串完全不變）；`progressDigest()` 與 `progress.read` 自動帶出欄位。
+- **呈現：** `progress/markdown.ts` 停滯段（約 L169-175）於既有關閉備註之後、`!== undefined` 時附加 `；距上次 HTTP 呼叫完成或逾時以來，結束或逾時的 job.run 共 N 次`（兩個分支皆適用；未定義時字串完全不變）；`progressDigest()` 與 `progress.read` 自動帶出欄位。（[V32](2026-12-25-design-v32-direction-primitives-and-stagnation-signal.md) 沿用同一事件層呼叫級口徑，在 `StagnationSignal` 與 `progress.md` 補充 `callsSinceLastHypothesis`／`hypothesisWritten`。）
 
 ## 4. 精確改動清單
 

@@ -267,6 +267,9 @@ describe('V15 group 7: 33 tool schemas, descriptions and strict fail-closed vali
     const premise = { statement: 'x', status: 'tested', refs: ['r'] };
     ok('recon.note', { premises: Array(4).fill(premise) }); ok('recon.note', { premises: Array(5).fill(premise) }, false);
     ok('recon.note', { premises: [{ ...premise, statement: 'x'.repeat(81) }] }, false);
+    // V32：missing_primitives 1-4 項、每項 1-80 個 UTF-16 單位；純空白字串與槽位由宿主拒絕。
+    for (const good of [['x'], ['a', 'b', 'c', 'd'], ['x'.repeat(80)], ['😀'.repeat(40)], ['   ']]) ok('recon.note', { missing_primitives: good });
+    for (const bad of [[], [''], ['x'.repeat(81)], ['😀'.repeat(41)], Array(5).fill('x'), [1], [null], 'x', null, undefined]) ok('recon.note', { missing_primitives: bad }, false);
     // diffPath
     for (const path of ['materials/a', 'work/dir/a', 'published/ref.bin']) { ok('workspace.view', { path }); ok('workspace.diff', { a: path, b: path }); }
     for (const path of ['callbacks/a', 'materials/../a', 'materials/./a', 'materials//a', 'materials/', 'a', '/materials/a', 'materials\\a', 'materials/a\0b']) {
