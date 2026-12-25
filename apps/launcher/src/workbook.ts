@@ -135,17 +135,15 @@ const PRESSURE_GROUPS:((e:{slot:WorkbookSlot;status?:string})=>boolean)[]=[
   isProtectedEntry,
 ];
 /** Short row of a role view: identity, status, an 80-character text prefix and counts; expand it with recon.read by id. */
-function shortRow(e:WorkbookEntry,omitMissingPrimitivesCount?:boolean) {
+function shortRow(e:WorkbookEntry) {
   return {id:e.id,slot:e.slot,role:e.role,...(e.status===undefined?{}:{status:e.status}),
     text:Array.from(e.text.replace(/[\r\n\u2028\u2029]/g,'')).slice(0,SHORT_TEXT_CHARS).join('')+'…',truncated:true as const,
     evidence_refs_count:e.evidence_refs.length,...(e.slot==='refuted'&&e.scope!==undefined?{scope_truncated:true as const}:{}),
-    ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(e),...missingPrimitivesCount(e,omitMissingPrimitivesCount),
+    ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(e),
     ...(e.premises?{premises_count:e.premises.length,assumed_count:e.premises.filter(p=>p.status==='assumed').length}:{})};
 }
 /** V18 WP-P4: short rows and Coordinator rows carry only whether a prediction or filter was written, never its text. */
 const predictionFilterFlags=(e:{prediction?:string;filter?:string})=>({...(e.prediction!==undefined?{has_prediction:true as const}:{}),...(e.filter!==undefined?{has_filter:true as const}:{})});
-/** V32：短列只帶原語筆數，不帶正文；極限容量壓力下連筆數也可省略。 */
-const missingPrimitivesCount=(e:{missing_primitives?:string[]},omit?:boolean)=>!omit&&e.missing_primitives?.length?{missing_primitives_count:e.missing_primitives.length}:{};
 type Omission='slot_cap'|'total_cap';
 interface Pressured {short:boolean;slot:WorkbookSlot;status?:string;id:number;sequence:number}
 /**
@@ -169,62 +167,83 @@ function relieve<T extends Pressured>(rows:()=>T[],size:()=>number,cap:number,co
   between?.();
   pressurePass(rows(),size,cap,true,drop,lost);
 }
-type PrimitiveRow=Pressured&{e:{missing_primitives?:string[]};omitMissingPrimitivesCount?:boolean};
-/**
- * V32 §2.4.2：帶 `missing_primitives` 的版面只做兩件事：照既有順序壓短列，仍超限再逐筆拿掉短列的筆數；從不折疊或丟列。
- * 仍放不下時呼叫端改用無新欄位基準，不在這份全壓短的版面上繼續：短文字壓成短列反而變長，接著丟列會丟掉基準本來留得住的保護列。
- * 筆數跨題逐筆移除，`id` 決勝只用在這一步；既有壓縮與丟列仍只依 `sequence` 穩定排序。
- */
-function fitMissingPrimitives<T extends PrimitiveRow>(rows:readonly T[],size:()=>number,cap:number,rebuild:()=>void):void {
-  if(pressurePass(rows,size,cap,false,r=>{r.short=true;rebuild();}))return;
-  const counted=rows.filter(r=>r.short&&r.e.missing_primitives?.length).sort((a,b)=>a.sequence-b.sequence||a.id-b.id);
-  for(const inGroup of PRESSURE_GROUPS)for(const r of counted.filter(inGroup)) {
-    r.omitMissingPrimitivesCount=true;rebuild();
-    if(size()<=cap)return;
-  }
-}
 const withoutMissingPrimitives=<E extends {missing_primitives?:string[]}>({missing_primitives:_m,...e}:E)=>e;
+type PrimitiveEntry={id:number;sequence:number;slot:WorkbookSlot;status?:string;missing_primitives:string[]};
+type PrimitiveField={missing_primitives:string[]}|{missing_primitives_count:number};
+/** 帶新欄位的條目，以 id 為鍵。`id` 是資料庫主鍵，跨題唯一。 */
+const primitiveEntries=(entries:readonly (Omit<PrimitiveEntry,'missing_primitives'>&{missing_primitives?:string[]})[])=>
+  new Map(entries.flatMap(({id,sequence,slot,status,missing_primitives})=>missing_primitives?.length?[[id,{id,sequence,slot,status,missing_primitives}] as const]:[]));
+type SlotRows=Readonly<Record<string,ReadonlyArray<{id:number}>>>;
+/** 視圖中的所有槽位：角色視圖在頂層；Coordinator 與 Critic 在各題之下，已折疊的題目沒有槽位。 */
+const presentedSlots=(view:PresentedView):SlotRows[]=>[view.slots,...(view.challenges??[]).map(c=>c.slots)].filter((s):s is SlotRows=>s!==undefined);
+/** 只複製帶新欄位的列，不修改輸入；欄位加在列物件的最後。 */
+function attachFields<V extends PresentedView>(view:V,fields:ReadonlyMap<number,PrimitiveField>):V {
+  const attach=(slots:SlotRows)=>Object.fromEntries(Object.entries(slots).map(([slot,rows])=>[slot,rows.map(r=>{const field=fields.get(r.id);return field?{...r,...field}:r;})]));
+  return {...view,...(view.slots?{slots:attach(view.slots)}:{}),...(view.challenges?{challenges:view.challenges.map(c=>c.slots?{...c,slots:attach(c.slots)}:c)}:{})};
+}
+/**
+ * V34 §2：在已定案的視圖上附加 missing_primitives，只用剩餘空間；移除新欄位後必須與輸入逐位元組相同，因此既有列不會因它而壓短、折疊或丟失。
+ * 放不下時先把完整列的正文換成筆數，再移除欄位；兩步都先非保護列、後保護列，同組由舊到新。定案視圖已超限或一個都放不下時原樣回傳。
+ */
+function withMissingPrimitives<V extends PresentedView>(settled:V,entries:ReadonlyMap<number,PrimitiveEntry>,shortIds:ReadonlySet<number>,cap:number):V {
+  // 每個欄位在列尾的實際長度：去掉一個大括號，補一個逗號。各列互不影響，所以可直接相加，不必每次重建視圖。
+  const cost=(field:PrimitiveField)=>JSON.stringify(field).length-1;
+  const count=(e:PrimitiveEntry):PrimitiveField=>({missing_primitives_count:e.missing_primitives.length});
+  const shown=presentedSlots(settled).flatMap(s=>Object.values(s).flat()).flatMap(r=>entries.get(r.id)??[])
+    .sort((a,b)=>Number(isProtectedEntry(a))-Number(isProtectedEntry(b))||a.sequence-b.sequence||a.id-b.id);
+  let room=cap-JSON.stringify(settled).length;
+  if(room<=0||!shown.length)return settled;
+  const placed=shown.map(e=>({e,field:shortIds.has(e.id)?count(e):{missing_primitives:e.missing_primitives} as PrimitiveField}));
+  for(const {field} of placed)room-=cost(field);
+  for(const p of placed) {
+    if(room>=0)break;
+    // 單項短原語的筆數反而較長，留給下一步直接移除。
+    const saved=cost(p.field)-cost(count(p.e));
+    if(saved>0){p.field=count(p.e);room+=saved;}
+  }
+  let removed=0;
+  for(const {field} of placed){if(room>=0)break;room+=cost(field);removed++;}
+  if(removed===placed.length)return settled;
+  const view=attachFields(settled,new Map(placed.slice(removed).map(({e,field})=>[e.id,field])));
+  return JSON.stringify(view).length<=cap?view:settled; // 仍以實際長度為準
+}
 
 /** Role view: per-slot caps choose how many newest entries keep full text; older ones and total-cap pressure become short rows. */
 export function workbookView(rows:readonly WorkbookRow[],role:WorkbookRole,host:WorkbookHost,clean?:(text:string)=>string) {
   const view=VIEWS[role],active=activeEntries(rows,clean).filter(e=>view.slots.includes(e.slot)&&!(e.status&&CLOSED_STATUS.has(e.status)));
   const hostPart=Object.fromEntries(view.host.map(k=>[k,host[k]]));
-  type Row=PrimitiveRow&{e:WorkbookEntry};
-  /** 一次完整的版面配置，各自持有列狀態。`keepsPrimitives` 只壓縮不丟列，可能放不下。 */
-  const arrange=(entries:readonly WorkbookEntry[],keepsPrimitives:boolean)=>{
-    const omitted=new Map<number,Omission>(),lost:number[]=[];
-    const shown=new Map<WorkbookSlot,Row[]>();
-    for(const slot of view.slots) {
-      const all=entries.filter(e=>e.slot===slot).sort((a,b)=>a.sequence-b.sequence),full=all.length-SLOT_CAPS[slot];
-      shown.set(slot,all.map((e,i)=>({e,short:i<full,slot:e.slot,...(e.status===undefined?{}:{status:e.status}),id:e.id,sequence:e.sequence})));
-    }
-    const ids=(short:boolean)=>[...shown.values()].flat().filter(r=>r.short===short).map(r=>r.id).sort((a,b)=>a-b);
-    const build=()=>({
-      slots:Object.fromEntries(view.slots.map(s=>[s,shown.get(s)!.map(r=>r.short?shortRow(r.e,r.omitMissingPrimitivesCount):present(r.e))])),
-      ...hostPart,
-      coverage:{
-        per_slot:Object.fromEntries(view.slots.map(s=>[s,{active:entries.filter(e=>e.slot===s).length,presented:shown.get(s)!.length}])),
-        omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries([...omitted].map(([id,r])=>[id,r])),
-        max_chars:view.maxChars,complete:omitted.size===0,
-        full_ids:ids(false),short_ids:ids(true),
-        ...(lost.length?{capacity_shortfall:true as const,protected_omitted_ids:[...lost].sort((a,b)=>a-b)}:{}),
-      },
-      guidance:role==='static-analyst'?READ_ONLY_GUIDANCE:'Current state of this challenge as written by Recon/Solver, not tool facts. Entries marked truncated are short rows: expand them with recon.read by id. Open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. Supersede your own role\'s entry to update it; read omitted ids with recon.read. Published artifacts are listed once, in state.publications of this context. Later context blocks carry workbook changes by entry id: upserted entries replace or add (each names its slot), removed ids leave the view, and only changed parts (goal, candidate_host, coverage) are repeated.',
-    });
-    let result=build();
-    const size=()=>JSON.stringify(result).length;
-    const rowsShown=()=>[...shown.values()].flat();
-    if(keepsPrimitives)fitMissingPrimitives(rowsShown(),size,view.maxChars,()=>{result=build();});
-    else relieve(rowsShown,size,view.maxChars,
-      r=>{r.short=true;result=build();},
-      r=>{shown.set(r.slot,shown.get(r.slot)!.filter(x=>x!==r));omitted.set(r.id,'total_cap');result=build();},lost);
-    const included=[...shown.values()].flat().map(r=>r.id).sort((a,b)=>a-b);
-    return {view:result,included_ids:included,omitted_ids:result.coverage.omitted_ids,short_ids:result.coverage.short_ids,
-      ...(lost.length?{capacity_shortfall:true as const}:{}),chars:JSON.stringify(result).length};
-  };
-  // V32：兩種版面共用同一次摺疊與清洗。沒有新欄位時只走既有版面；有新欄位但放不下時退回無新欄位的基準。
-  const kept=active.some(e=>e.missing_primitives)?arrange(active,true):undefined;
-  return kept&&kept.chars<=view.maxChars?kept:arrange(active.map(withoutMissingPrimitives),false);
+  type Row=Pressured&{e:WorkbookEntry};
+  const entries=active.map(withoutMissingPrimitives);
+  const omitted=new Map<number,Omission>(),lost:number[]=[];
+  const shown=new Map<WorkbookSlot,Row[]>();
+  for(const slot of view.slots) {
+    const all=entries.filter(e=>e.slot===slot).sort((a,b)=>a.sequence-b.sequence),full=all.length-SLOT_CAPS[slot];
+    shown.set(slot,all.map((e,i)=>({e,short:i<full,slot:e.slot,...(e.status===undefined?{}:{status:e.status}),id:e.id,sequence:e.sequence})));
+  }
+  const ids=(short:boolean)=>[...shown.values()].flat().filter(r=>r.short===short).map(r=>r.id).sort((a,b)=>a-b);
+  const build=()=>({
+    slots:Object.fromEntries(view.slots.map(s=>[s,shown.get(s)!.map(r=>r.short?shortRow(r.e):present(r.e))])),
+    ...hostPart,
+    coverage:{
+      per_slot:Object.fromEntries(view.slots.map(s=>[s,{active:entries.filter(e=>e.slot===s).length,presented:shown.get(s)!.length}])),
+      omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries([...omitted].map(([id,r])=>[id,r])),
+      max_chars:view.maxChars,complete:omitted.size===0,
+      full_ids:ids(false),short_ids:ids(true),
+      ...(lost.length?{capacity_shortfall:true as const,protected_omitted_ids:[...lost].sort((a,b)=>a-b)}:{}),
+    },
+    guidance:role==='static-analyst'?READ_ONLY_GUIDANCE:'Current state of this challenge as written by Recon/Solver, not tool facts. Entries marked truncated are short rows: expand them with recon.read by id. Open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. Supersede your own role\'s entry to update it; read omitted ids with recon.read. Published artifacts are listed once, in state.publications of this context. Later context blocks carry workbook changes by entry id: upserted entries replace or add (each names its slot), removed ids leave the view, and only changed parts (goal, candidate_host, coverage) are repeated.',
+  });
+  let result=build();
+  const size=()=>JSON.stringify(result).length;
+  const rowsShown=()=>[...shown.values()].flat();
+  relieve(rowsShown,size,view.maxChars,
+    r=>{r.short=true;result=build();},
+    r=>{shown.set(r.slot,shown.get(r.slot)!.filter(x=>x!==r));omitted.set(r.id,'total_cap');result=build();},lost);
+  const included=[...shown.values()].flat().map(r=>r.id).sort((a,b)=>a-b);
+  // V34：版面先定案，缺原語欄位最後才附加。
+  const presented=withMissingPrimitives(result,primitiveEntries(active),new Set(result.coverage.short_ids),view.maxChars);
+  return {view:presented,included_ids:included,omitted_ids:result.coverage.omitted_ids,short_ids:result.coverage.short_ids,
+    ...(lost.length?{capacity_shortfall:true as const}:{}),chars:JSON.stringify(presented).length};
 }
 
 /** Coordinator view (team-decision design §6.1): restricted fields, one-line facts, no candidate text, cleaned again at presentation. */
@@ -276,14 +295,14 @@ const premiseCount=(e:CoordinatorEntry)=>({
   ...(e.pre_critic_refs?{pre_critic_refs:e.pre_critic_refs}:{}),
 });
 /** Coordinator short row: id, author role and status (the slot is the list it sits in); hypotheses and candidates keep their cleaned evidence refs. */
-const coordinatorShort=(e:CoordinatorEntry,omitMissingPrimitivesCount?:boolean)=>({id:e.id,role:e.role,...(e.status===undefined?{}:{status:e.status}),
-  ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(e),...missingPrimitivesCount(e,omitMissingPrimitivesCount),
+const coordinatorShort=(e:CoordinatorEntry)=>({id:e.id,role:e.role,...(e.status===undefined?{}:{status:e.status}),
+  ...(e.slot==='hypotheses'&&e.test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(e),
   ...((e.slot==='hypotheses'||e.slot==='candidate')&&e.evidence_refs!==undefined?{evidence_refs:e.evidence_refs}:{}),...premiseCount(e)});
 /**
  * Recovery Critic short row (r22): the Coordinator short row plus an 80-character one-line text prefix marked truncated, and scope_truncated when the
  * entry had a scope. A candidate never carries text, in full rows, short rows or deltas.
  */
-const criticShort=(e:CoordinatorEntry,omitMissingPrimitivesCount?:boolean)=>({...coordinatorShort(e,omitMissingPrimitivesCount),
+const criticShort=(e:CoordinatorEntry)=>({...coordinatorShort(e),
   ...(e.invalidates_ids?.length?{invalidates_count:e.invalidates_ids.length}:{}),
   ...(e.slot!=='candidate'&&typeof e.text==='string'?{text:clip(e.text.replace(/[\r\n\u2028\u2029]/g,''),SHORT_TEXT_CHARS),truncated:true as const,
     ...(e.scope!==undefined?{scope_truncated:true as const}:{})}:{})});
@@ -371,8 +390,8 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
   // An explicit cap wins; otherwise each role has its own default budget.
   const cap=maxChars??(critic?CRITIC_MAX_CHARS:COORDINATOR_MAX_CHARS);
   const failed:Record<number,'assembly_failed'>={},truncated:number[]=[];
-  type Row=PrimitiveRow&{e:CoordinatorEntry};
-  // Assembled (and cleaned) exactly once: every arrangement below shares these entries and the failure decisions.
+  type Row=Pressured&{e:CoordinatorEntry};
+  // Assembled (and cleaned) exactly once: the layout and the missing_primitives fields share these entries and the failure decisions.
   const assembled=challenges.map(c=>{
     const entries:CoordinatorEntry[]=[],closed:ClosedQuestion[]=[],prov=c.provenance;
     const live=liveWorkbookEntries(c.rows);
@@ -465,107 +484,96 @@ export function coordinatorView(challenges:CoordinatorChallenge[],remainingMin:n
     const closedQuestions=closed.sort((a,b)=>a.sequence-b.sequence).slice(-CLOSED_QUESTIONS_MAX).map(({sequence:_q,text,...q})=>({...q,text:clip(text,CRITIC_CLOSED_QUESTION_LINE)}));
     return {id:c.id,updated,entries,host:c.host,closedQuestions,invalidatedItems,invalidatedOmitted};
   });
-  /**
-   * 一次完整的版面配置，各自持有列、折疊與失效區狀態。給了 `base` 就是帶 `missing_primitives` 的版面：失效區直接沿用基準定案後的內容，
-   * 新欄位才不會多擠掉失效紀錄；之後只壓縮不折疊、不丟列，可能放不下。
-   */
-  const arrange=(parts:typeof assembled,base?:ReadonlyArray<Pick<typeof assembled[number],'invalidatedItems'|'invalidatedOmitted'>>)=>{
-    const omitted=new Map<number,Omission>(),lost:number[]=[];
-    const sections=parts.map((part,i)=>{
-      const shown=new Map<WorkbookSlot,Row[]>();
-      for(const slot of WORKBOOK_SLOTS) {
-        const all=part.entries.filter(e=>e.slot===slot).sort((a,b)=>a.sequence-b.sequence),full=all.length-SLOT_CAPS[slot];
-        shown.set(slot,all.map((e,i)=>({e,short:i<full,slot:e.slot,...(e.status===undefined?{}:{status:e.status}),id:e.id,sequence:e.sequence})));
-      }
-      const {invalidatedItems,invalidatedOmitted}=base?.[i]??part;
-      return {...part,shown,collapsed:false,invalidatedItems:structuredClone(invalidatedItems),invalidatedOmitted};
-    });
-    const ids=(short:boolean)=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat()).filter(r=>r.short===short).map(r=>r.id).sort((a,b)=>a-b);
-    const build=()=>({
-      remaining_min:remainingMin,
-      challenges:sections.map(s=>s.collapsed
-        ?{challenge:s.id,collapsed:true,active:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.length]))}
-        :{challenge:s.id,
-          ...(critic&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),
-          ...(critic&&s.invalidatedItems.length?{invalidated_refutations:s.invalidatedItems.map(x=>x.item)}:{}),
-          ...(critic&&s.invalidatedOmitted>0?{invalidated_refutations_omitted:s.invalidatedOmitted}:{}),
-          slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return critic?criticShort(r.e,r.omitMissingPrimitivesCount):coordinatorShort(r.e,r.omitMissingPrimitivesCount);const {sequence:_q,slot:_s,premises,scope,test,prediction,filter,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,supersedes,tested_premises,...e}=r.e;const counts=premiseCount(r.e);
-          // Coordinator: counts only (plus has_test boolean). Recovery Critic: scope, ref_kinds, hypothesis test, counts, the text of assumed premises, the
-          // entry it superseded (supersedes_id, so a revised fact stays visible as a revision) and a short tested-premise summary with ref kinds.
-          if(!critic)return {...e,...(test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(r.e),...counts};
-          return {...e,...(supersedes!==undefined?{supersedes_id:supersedes}:{}),...(scope!==undefined?{scope}:{}),...(ref_kinds?.length?{ref_kinds}:{}),...(test!==undefined?{test}:{}),
-            ...(prediction!==undefined?{prediction}:{}),...(filter!==undefined?{filter}:{}),...counts,
-            ...(premises?.some(p=>p.status==='assumed')?{assumed_premises:premises.filter(p=>p.status==='assumed').map(p=>p.statement)}:{}),...(tested_premises?.length?{tested_premises}:{})};})])),...s.host}),
-      coverage:{failed_ids:Object.keys(failed).map(Number).sort((a,b)=>a-b),failed_reasons:failed,truncated_ids:[...truncated].sort((a,b)=>a-b),
-        omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries(omitted),collapsed:sections.filter(s=>s.collapsed).map(s=>s.id),max_chars:cap,
-        full_ids:ids(false),short_ids:ids(true),
-        ...(lost.length?{capacity_shortfall:true as const,protected_omitted_ids:[...lost].sort((a,b)=>a-b)}:{})},
-      guidance:critic
-        ?'Read-only workbook view for Recovery Critic: entries written by Recon/Solver/Coordinator, cleaned and restricted; not tool facts. Short rows (truncated) carry id, author role, status and at most an 80-character text prefix; candidates never carry text; open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. You cannot write workbook entries or call recon.read; inspect active entries and host state directly, and record your judgement with progress.note. Later context blocks carry changes by entry id.'
-        :'Workbook entries written by Recon/Solver/Coordinator, cleaned and restricted for coordination; not tool facts. Short rows carry only id, slot, author role and status; open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. Write or close questions with recon.note (challenge, slot=questions, supersedes). Later context blocks carry changes by entry id: upserted entries (with challenge and slot) replace or add, removed ids leave the view, changed challenge headers (host facts or collapsed state) replace the header, and remaining_min/coverage are repeated only when they change.',
-    });
-    let result=build();
-    const size=()=>JSON.stringify(result).length;
-    if(critic&&!base&&size()>cap) {
-      // Pressure order: shrink invalidated source lists (1 then 0), text (80 code points), remove scope, drop oldest items;
-      // only after that may relieve() compress or drop ordinary slot rows or collapse older challenges.
-      const addTruncated=(item:CriticInvalidatedRefutation,field:InvalidatedTruncatedField)=>{
-        const set=new Set<InvalidatedTruncatedField>(item.truncated_fields??[]);set.add(field);
-        item.truncated_fields=INVALIDATED_TRUNCATED_ORDER.filter(f=>set.has(f));
-      };
-      const openItems=()=>sections.filter(s=>!s.collapsed).flatMap(s=>s.invalidatedItems).sort((a,b)=>a.sort[0]-b.sort[0]||a.sort[1]-b.sort[1]||a.item.id-b.item.id);
-      for(const item of openItems()) {
+  const omitted=new Map<number,Omission>(),lost:number[]=[];
+  const sections=assembled.map(part=>{
+    const shown=new Map<WorkbookSlot,Row[]>();
+    for(const slot of WORKBOOK_SLOTS) {
+      const all=part.entries.filter(e=>e.slot===slot).map(withoutMissingPrimitives).sort((a,b)=>a.sequence-b.sequence),full=all.length-SLOT_CAPS[slot];
+      shown.set(slot,all.map((e,i)=>({e,short:i<full,slot:e.slot,...(e.status===undefined?{}:{status:e.status}),id:e.id,sequence:e.sequence})));
+    }
+    return {...part,shown,collapsed:false};
+  });
+  const ids=(short:boolean)=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat()).filter(r=>r.short===short).map(r=>r.id).sort((a,b)=>a-b);
+  const build=()=>({
+    remaining_min:remainingMin,
+    challenges:sections.map(s=>s.collapsed
+      ?{challenge:s.id,collapsed:true,active:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.length]))}
+      :{challenge:s.id,
+        ...(critic&&s.closedQuestions.length?{closed_questions:s.closedQuestions}:{}),
+        ...(critic&&s.invalidatedItems.length?{invalidated_refutations:s.invalidatedItems.map(x=>x.item)}:{}),
+        ...(critic&&s.invalidatedOmitted>0?{invalidated_refutations_omitted:s.invalidatedOmitted}:{}),
+        slots:Object.fromEntries(WORKBOOK_SLOTS.map(k=>[k,s.shown.get(k)!.map(r=>{if(r.short)return critic?criticShort(r.e):coordinatorShort(r.e);const {sequence:_q,slot:_s,premises,scope,test,prediction,filter,ref_kinds,tested_non_exec_count:_tne,pre_critic_refs:_pcr,supersedes,tested_premises,...e}=r.e;const counts=premiseCount(r.e);
+        // Coordinator: counts only (plus has_test boolean). Recovery Critic: scope, ref_kinds, hypothesis test, counts, the text of assumed premises, the
+        // entry it superseded (supersedes_id, so a revised fact stays visible as a revision) and a short tested-premise summary with ref kinds.
+        if(!critic)return {...e,...(test!==undefined?{has_test:true as const}:{}),...predictionFilterFlags(r.e),...counts};
+        return {...e,...(supersedes!==undefined?{supersedes_id:supersedes}:{}),...(scope!==undefined?{scope}:{}),...(ref_kinds?.length?{ref_kinds}:{}),...(test!==undefined?{test}:{}),
+          ...(prediction!==undefined?{prediction}:{}),...(filter!==undefined?{filter}:{}),...counts,
+          ...(premises?.some(p=>p.status==='assumed')?{assumed_premises:premises.filter(p=>p.status==='assumed').map(p=>p.statement)}:{}),...(tested_premises?.length?{tested_premises}:{})};})])),...s.host}),
+    coverage:{failed_ids:Object.keys(failed).map(Number).sort((a,b)=>a-b),failed_reasons:failed,truncated_ids:[...truncated].sort((a,b)=>a-b),
+      omitted_ids:[...omitted.keys()].sort((a,b)=>a-b),omitted_reasons:Object.fromEntries(omitted),collapsed:sections.filter(s=>s.collapsed).map(s=>s.id),max_chars:cap,
+      full_ids:ids(false),short_ids:ids(true),
+      ...(lost.length?{capacity_shortfall:true as const,protected_omitted_ids:[...lost].sort((a,b)=>a-b)}:{})},
+    guidance:critic
+      ?'Read-only workbook view for Recovery Critic: entries written by Recon/Solver/Coordinator, cleaned and restricted; not tool facts. Short rows (truncated) carry id, author role, status and at most an 80-character text prefix; candidates never carry text; open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. You cannot write workbook entries or call recon.read; inspect active entries and host state directly, and record your judgement with progress.note. Later context blocks carry changes by entry id.'
+      :'Workbook entries written by Recon/Solver/Coordinator, cleaned and restricted for coordination; not tool facts. Short rows carry only id, slot, author role and status; open hypotheses, open questions and proposed candidates are never omitted for space, at most shortened. Write or close questions with recon.note (challenge, slot=questions, supersedes). Later context blocks carry changes by entry id: upserted entries (with challenge and slot) replace or add, removed ids leave the view, changed challenge headers (host facts or collapsed state) replace the header, and remaining_min/coverage are repeated only when they change.',
+  });
+  let result=build();
+  const size=()=>JSON.stringify(result).length;
+  if(critic&&size()>cap) {
+    // Pressure order: shrink invalidated source lists (1 then 0), text (80 code points), remove scope, drop oldest items;
+    // only after that may relieve() compress or drop ordinary slot rows or collapse older challenges.
+    const addTruncated=(item:CriticInvalidatedRefutation,field:InvalidatedTruncatedField)=>{
+      const set=new Set<InvalidatedTruncatedField>(item.truncated_fields??[]);set.add(field);
+      item.truncated_fields=INVALIDATED_TRUNCATED_ORDER.filter(f=>set.has(f));
+    };
+    const openItems=()=>sections.filter(s=>!s.collapsed).flatMap(s=>s.invalidatedItems).sort((a,b)=>a.sort[0]-b.sort[0]||a.sort[1]-b.sort[1]||a.item.id-b.item.id);
+    for(const item of openItems()) {
+      if(size()<=cap)break;
+      if(item.item.invalidated_by.length>1) {
+        item.item.invalidated_by=item.item.invalidated_by.slice(0,1);
+        item.item.invalidated_by_omitted=item.item.invalidated_by_count-item.item.invalidated_by.length;
+        addTruncated(item.item,'invalidated_by');result=build();
         if(size()<=cap)break;
-        if(item.item.invalidated_by.length>1) {
-          item.item.invalidated_by=item.item.invalidated_by.slice(0,1);
-          item.item.invalidated_by_omitted=item.item.invalidated_by_count-item.item.invalidated_by.length;
-          addTruncated(item.item,'invalidated_by');result=build();
-          if(size()<=cap)break;
-        }
-        if(item.item.invalidated_by.length>0) {
-          item.item.invalidated_by=[];
-          item.item.invalidated_by_omitted=item.item.invalidated_by_count;
-          addTruncated(item.item,'invalidated_by');result=build();
-        }
       }
-      for(const item of openItems()) {
-        if(size()<=cap)break;
-        const next=clip(item.item.text,SHORT_TEXT_CHARS);
-        if(next!==item.item.text){item.item.text=next;addTruncated(item.item,'text');result=build();}
-      }
-      for(const item of openItems()) {
-        if(size()<=cap)break;
-        if(item.item.scope!==undefined){delete item.item.scope;addTruncated(item.item,'scope');result=build();}
-      }
-      while(size()>cap) {
-        let oldest:{s:typeof sections[number];item:InvalidatedSectionItem}|undefined;
-        for(const s of sections) {
-          if(s.collapsed||!s.invalidatedItems.length)continue;
-          const candidate=s.invalidatedItems[0]!;
-          if(!oldest||candidate.sort[0]<oldest.item.sort[0]||(candidate.sort[0]===oldest.item.sort[0]&&(candidate.sort[1]<oldest.item.sort[1]||(candidate.sort[1]===oldest.item.sort[1]&&candidate.item.id<oldest.item.item.id))))oldest={s,item:candidate};
-        }
-        if(!oldest)break;
-        oldest.s.invalidatedItems.shift();
-        oldest.s.invalidatedOmitted++;
-        result=build();
+      if(item.item.invalidated_by.length>0) {
+        item.item.invalidated_by=[];
+        item.item.invalidated_by_omitted=item.item.invalidated_by_count;
+        addTruncated(item.item,'invalidated_by');result=build();
       }
     }
-    // Over the cap: compress every open challenge oldest first, then collapse the least recently updated challenges
-    // (never the most recent one), then drop short rows of what remains open; never by content.
-    const openRows=()=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat());
-    if(base)fitMissingPrimitives(openRows(),size,cap,()=>{result=build();});
-    else relieve(openRows,size,cap,
-      r=>{r.short=true;result=build();},
-      r=>{const s=sections.find(x=>!x.collapsed&&x.shown.get(r.slot)!.includes(r))!;s.shown.set(r.slot,s.shown.get(r.slot)!.filter(x=>x!==r));omitted.set(r.id,'total_cap');result=build();},lost,
-      ()=>{for(const s of [...sections].sort((a,b)=>a.updated-b.updated).slice(0,-1)){if(size()<=cap)break;s.collapsed=true;result=build();}});
-    return {sections,result,lost};
-  };
-  // V32：無新欄位的版面先獨立定案；帶新欄位的版面沿用它的失效區，只有不折疊、不丟列就放得下時才採用。
-  const plain=arrange(assembled.map(s=>({...s,entries:s.entries.map(withoutMissingPrimitives)})));
-  const kept=assembled.some(s=>s.entries.some(e=>e.missing_primitives))?arrange(assembled,plain.sections):undefined;
-  const {sections,result,lost}=kept&&JSON.stringify(kept.result).length<=cap?kept:plain;
+    for(const item of openItems()) {
+      if(size()<=cap)break;
+      const next=clip(item.item.text,SHORT_TEXT_CHARS);
+      if(next!==item.item.text){item.item.text=next;addTruncated(item.item,'text');result=build();}
+    }
+    for(const item of openItems()) {
+      if(size()<=cap)break;
+      if(item.item.scope!==undefined){delete item.item.scope;addTruncated(item.item,'scope');result=build();}
+    }
+    while(size()>cap) {
+      let oldest:{s:typeof sections[number];item:InvalidatedSectionItem}|undefined;
+      for(const s of sections) {
+        if(s.collapsed||!s.invalidatedItems.length)continue;
+        const candidate=s.invalidatedItems[0]!;
+        if(!oldest||candidate.sort[0]<oldest.item.sort[0]||(candidate.sort[0]===oldest.item.sort[0]&&(candidate.sort[1]<oldest.item.sort[1]||(candidate.sort[1]===oldest.item.sort[1]&&candidate.item.id<oldest.item.item.id))))oldest={s,item:candidate};
+      }
+      if(!oldest)break;
+      oldest.s.invalidatedItems.shift();
+      oldest.s.invalidatedOmitted++;
+      result=build();
+    }
+  }
+  // Over the cap: compress every open challenge oldest first, then collapse the least recently updated challenges
+  // (never the most recent one), then drop short rows of what remains open; never by content.
+  const openRows=()=>sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat());
+  relieve(openRows,size,cap,
+    r=>{r.short=true;result=build();},
+    r=>{const s=sections.find(x=>!x.collapsed&&x.shown.get(r.slot)!.includes(r))!;s.shown.set(r.slot,s.shown.get(r.slot)!.filter(x=>x!==r));omitted.set(r.id,'total_cap');result=build();},lost,
+    ()=>{for(const s of [...sections].sort((a,b)=>a.updated-b.updated).slice(0,-1)){if(size()<=cap)break;s.collapsed=true;result=build();}});
   const included=sections.filter(s=>!s.collapsed).flatMap(s=>[...s.shown.values()].flat().map(r=>r.id)).sort((a,b)=>a-b);
-  const view=withDirectionRevisions(result,sections.map((s,i)=>s.collapsed?undefined:directionHistory(challenges[i]!.rows,critic,clean)),cap);
+  // V34：修訂史是既有內容，先於缺原語欄位附加。
+  const revised=withDirectionRevisions(result,sections.map((s,i)=>s.collapsed?undefined:directionHistory(challenges[i]!.rows,critic,clean)),cap);
+  const view=withMissingPrimitives(revised,primitiveEntries(assembled.flatMap(s=>s.entries)),new Set(result.coverage.short_ids),cap);
   return {view,included_ids:included,short_ids:result.coverage.short_ids,...(lost.length?{capacity_shortfall:true as const}:{}),chars:JSON.stringify(view).length};
 }
 

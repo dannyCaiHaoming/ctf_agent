@@ -79,6 +79,45 @@ const solverView = (rows: WorkbookRow[], materials?: string[], role: WorkbookRol
 };
 const counted = (entries: any[]) => entries.filter(e => 'missing_primitives_count' in e).map(e => e.id);
 
+// ── V34 §2：以不含新欄位的定案視圖為基準，不鎖定字元數 ──
+/** `omitted_ids` 只有角色視圖在外層另給一份；Coordinator 與 Critic 只寫在 coverage。 */
+type Presented = { view: { coverage: { omitted_ids: number[] } }; chars: number; included_ids: number[]; short_ids: number[]; omitted_ids?: number[]; capacity_shortfall?: true };
+const PRIMITIVE_KEYS = new Set(['missing_primitives', 'missing_primitives_count']);
+const withoutPrimitiveFields = (view: unknown) => JSON.parse(JSON.stringify(view, (key, value) => PRIMITIVE_KEYS.has(key) ? undefined : value));
+/** 帶新欄位的列：完整列標 body，短列或降級後的列標 count。 */
+const primitiveFields = (view: any): Record<number, 'body' | 'count'> => Object.fromEntries([view, ...(view.challenges ?? [])].flatMap((c: any) => Object.values(c.slots ?? {}).flat() as any[])
+  .filter(e => 'missing_primitives' in e || 'missing_primitives_count' in e).map(e => [e.id, 'missing_primitives' in e ? 'body' : 'count']));
+/** 欄位附加在列尾時佔用的長度，由序列化結果推算。 */
+const bodyCost = (items: string[]) => JSON.stringify({ a: 0, missing_primitives: items }).length - JSON.stringify({ a: 0 }).length;
+const countCost = (n: number) => JSON.stringify({ a: 0, missing_primitives_count: n }).length - JSON.stringify({ a: 0 }).length;
+function expectBaseline(out: Presented, base: Presented, cap: number, label = '') {
+  expect(withoutPrimitiveFields(out.view), label).toEqual(base.view);
+  expect(JSON.stringify(withoutPrimitiveFields(out.view)), label).toBe(JSON.stringify(base.view));
+  expect([out.included_ids, out.short_ids, out.omitted_ids, out.capacity_shortfall], label).toEqual([base.included_ids, base.short_ids, base.omitted_ids, base.capacity_shortfall]);
+  if ('omitted_ids' in out) expect(out.omitted_ids, label).toEqual(out.view.coverage.omitted_ids);
+  expect(out.chars, label).toBe(JSON.stringify(out.view).length);
+  if (base.chars <= cap) expect(out.chars, label).toBeLessThanOrEqual(cap); else expect(out.view, label).toEqual(base.view);
+}
+/** 可見基底加上條目級 delta 應還原出完整視圖，包括 coverage、remaining_min 與不隨 delta 送出的 guidance。 */
+const rebuildCoordinator = (base: any, delta: any) => ({ ...base, remaining_min: 'remaining_min' in delta ? delta.remaining_min : base.remaining_min,
+  challenges: applyViewDelta(base, delta), coverage: delta.coverage ?? base.coverage });
+const bareChallenges = (challenges: CoordinatorChallenge[]) => challenges.map(c => ({ ...c, rows: withoutField([...c.rows]) }));
+/** 上限本身也寫在 coverage 內，位數會改變長度，所以以最終上限重新量測，直到剩餘空間正好是 `room`。 */
+function atRoom(challenges: CoordinatorChallenge[], role: Role, room: number, clean = identity) {
+  const measure = (cap: number) => project(bareChallenges(challenges), role, cap, clean);
+  let cap = 1_000_000, base = measure(cap);
+  for (let i = 0; i < 5 && cap - base.chars !== room; i++) { cap = base.chars + room; base = measure(cap); }
+  expect(cap - base.chars).toBe(room);
+  return { cap, base, out: project(challenges, role, cap, clean) };
+}
+/** 角色視圖沒有上限參數，改以 goal.materials 的填充字串調整定案長度。 */
+function solverAtRoom(rows: WorkbookRow[], room: number, role: WorkbookRole = 'domain-solver') {
+  const bare = withoutField(rows), empty = solverView(bare, [''], role), cap = empty.coverage.max_chars as number;
+  const fill = ['m'.repeat(cap - empty.chars - room)], base = solverView(bare, fill, role);
+  expect(cap - base.chars).toBe(room);
+  return { cap, base, out: solverView(rows, fill, role) };
+}
+
 describe('V32 §2.1：寫入契約', () => {
   const check = (over: Record<string, unknown>) => checkWorkbookEntry({ kind: 'decision', text: 'synthetic', ...over } as never);
   const hypothesis = (missing_primitives: unknown, over = {}) => check({ slot: 'hypotheses', status: 'open', missing_primitives, ...over });
@@ -615,84 +654,280 @@ describe('V32 §2.4：呈現與容量保護', () => {
     }
   });
 
-  it('長文 96／62／53 列：只省略最舊短列的筆數，不丟任何列', () => {
-    for (const [role, n, chars, kept] of [['coordinator', 96, 7_977, 6], ['recovery-critic', 62, 11_977, 1]] as const) {
-      const rows = rowsOf(n, one), out = single(rows, role), base = single(withoutField(rows), role);
-      expect(out.chars).toBe(chars);
-      expect(out.coverage).toEqual({ ...base.coverage, full_ids: [], short_ids: rows.map(r => r.id) });
-      expect(out.coverage.omitted_ids).toEqual([]);
-      expect(out.capacity_shortfall).toBeUndefined();
-      expect(counted(out.list[0].slots.hypotheses)).toEqual(rows.slice(-kept).map(r => r.id));
+  // ── V34 §2：先定案、後附加 ──
+  const long = (id: number) => Array.from({ length: 4 }, (_, k) => `${id}-${k}-`.padEnd(80, 'p'));
+  const facts = (n: number, chars: number) => rowsOf(n, () => ({ slot: 'facts', status: undefined, text: 'f'.repeat(chars) }));
+  const questions = (from: number, n: number, chars: number) => Array.from({ length: n }, (_, i) => row(from + i, from + i, { slot: 'questions', text: 'q'.repeat(chars), missing_primitives: long(from + i) }));
+  const ROLE_VIEWS = ['domain-solver', 'recon', 'static-analyst'] as const, CHALLENGE_VIEWS = ['coordinator', 'recovery-critic'] as const;
+
+  it('反例：基準沒有短列時，長原語不得壓短任何既有列，只部分放入', () => {
+    const solverRows = [...facts(13, 300), ...questions(14, 8, 300)], coordinatorRows = [...facts(10, 200), ...questions(11, 8, 200)];
+    const cases = [
+      ...ROLE_VIEWS.map(role => { const out = solverView(solverRows, undefined, role), base = solverView(withoutField(solverRows), undefined, role); return { role, out, base, cap: base.coverage.max_chars as number }; }),
+      ...CHALLENGE_VIEWS.map(role => ({ role, ...atRoom([challenge('X', coordinatorRows)], role, 100) })),
+    ];
+    for (const { role, out, base, cap } of cases) {
+      expect(base.short_ids, role).toEqual([]);
+      expectBaseline(out, base, cap, role);
+      const kinds = Object.values(primitiveFields(out.view));
+      expect(kinds.length, role).toBeGreaterThan(0);
+      expect(kinds.filter(k => k === 'body').length, role).toBeLessThan(8);
     }
-    const rows = rowsOf(53, one), out = solverView(rows);
-    expect(out.chars).toBe(11_993);
-    expect([out.omitted_ids, out.coverage.omitted_ids, out.capacity_shortfall]).toEqual([[], [], undefined]);
-    expect(counted(out.slots.hypotheses!)).toEqual([52, 53]);
   });
 
-  it('短文 113／87 列：壓短反而變長，整體退回無新欄位的基準並保留 8 筆完整列', () => {
-    const critic = lastOnly(113, ['x']), view = single(critic, 'recovery-critic');
-    expect(view.view).toEqual(single(withoutField(critic), 'recovery-critic').view);
-    expect(view.chars).toBe(11_990);
-    const solver = lastOnly(87, ['x', 'y', 'z', 'w']), role = solverView(solver, ['statement.md']);
-    expect(role).toEqual(solverView(withoutField(solver), ['statement.md']));
-    expect(role.chars).toBe(11_963);
-    for (const out of [view, role]) {
+  it('同一筆 open hypothesis 只差 4 項長原語：facts 與 refuted 接近上限時都不壓短', () => {
+    const rows = [...facts(8, 200), ...Array.from({ length: 6 }, (_, i) => row(20 + i, 20 + i, { slot: 'refuted', status: undefined, text: 'r'.repeat(200), scope: 's'.repeat(80), premises: [] })),
+      row(30, 30, { missing_primitives: long(30) })];
+    const room = countCost(4);
+    for (const { out, base, cap } of [solverAtRoom(rows, room), ...CHALLENGE_VIEWS.map(role => atRoom([challenge('X', rows)], role, room))]) {
+      expect(base.short_ids).toEqual([]);
+      expectBaseline(out, base, cap);
+      expect(primitiveFields(out.view)).toEqual({ 30: 'count' });
+    }
+  });
+
+  it('剩餘空間 0、1、差 1、剛好與足夠：依序不放、放筆數、放正文；基準已超限時原樣回傳', () => {
+    const items = ['x'.repeat(40)], rows = [...facts(2, 50), row(3, 3, { missing_primitives: items })];
+    const [body, count] = [bodyCost(items), countCost(1)];
+    for (const [room, kind] of [[0], [1], [count - 1], [count, 'count'], [body - 1, 'count'], [body, 'body'], [5_000, 'body']] as const)
+      for (const { out, base, cap } of [...ROLE_VIEWS.map(role => solverAtRoom(rows, room, role)), ...CHALLENGE_VIEWS.map(role => atRoom([challenge('X', rows)], role, room))]) {
+        expectBaseline(out, base, cap, `room ${room}`);
+        expect(primitiveFields(out.view), `room ${room}`).toEqual(kind ? { 3: kind } : {});
+      }
+    for (const role of CHALLENGE_VIEWS) {
+      const out = project([challenge('X', rows)], role, 100), base = project([challenge('X', withoutField(rows))], role, 100);
+      expect(base.chars).toBeGreaterThan(100);
+      expectBaseline(out, base, 100, role);
+    }
+    const over = ['m'.repeat(13_000)], base = solverView(withoutField(rows), over);
+    expect(base.chars).toBeGreaterThan(base.coverage.max_chars);
+    expect(solverView(rows, over)).toEqual(base);
+  });
+
+  it('減少順序：先全部換成筆數再移除；非保護列先於保護列，同組先比 sequence，相同才以 id 決勝', () => {
+    const items = ['a'.repeat(40), 'b'.repeat(40)], field = { missing_primitives: items };
+    const both = (from: number) => [row(from, 1, field), row(from + 1, 2, { status: 'supported', ...field })];
+    const pair = [challenge('A', both(20)), challenge('B', both(10))];
+    // 同為保護列、跨題且 id 與 sequence 順序相反：sequence 較小的 20 先處理。
+    const crossed = [challenge('A', [row(20, 1, field)]), challenge('B', [row(10, 2, field)])];
+    const [body, count] = [bodyCost(items), countCost(2)];
+    for (const [challenges, order] of [[pair, [11, 21, 10, 20]], [crossed, [20, 10]]] as const) for (const role of CHALLENGE_VIEWS) for (let k = 0; k <= order.length; k++) {
+      const swapped = atRoom([...challenges], role, order.length * body - k * (body - count)), removed = atRoom([...challenges], role, (order.length - k) * count);
+      for (const { out, base, cap } of [swapped, removed]) expectBaseline(out, base, cap, `${role} ${k}`);
+      expect(primitiveFields(swapped.out.view)).toEqual(Object.fromEntries(order.map((id, i) => [id, i < k ? 'count' : 'body'])));
+      expect(primitiveFields(removed.out.view)).toEqual(Object.fromEntries(order.slice(k).map(id => [id, 'count'])));
+    }
+    const mixed = pair[0]!.rows as WorkbookRow[];
+    expect(primitiveFields(solverAtRoom(mixed, body + count).out.view)).toEqual({ 20: 'body', 21: 'count' });
+    expect(primitiveFields(solverAtRoom(mixed, count).out.view)).toEqual({ 20: 'count' });
+  });
+
+  it('單項短原語：筆數反而較長，不替換，空間不足時由舊到新直接移除', () => {
+    const rows = [1, 2].map(id => row(id, id, { missing_primitives: ['x'] })), body = bodyCost(['x']);
+    expect(countCost(1)).toBeGreaterThan(body);
+    for (const [room, kept] of [[2 * body, [1, 2]], [2 * body - 1, [2]], [body, [2]], [body - 1, []]] as const)
+      for (const { out, base, cap } of [solverAtRoom(rows, room), ...CHALLENGE_VIEWS.map(role => atRoom([challenge('X', rows)], role, room))]) {
+        expectBaseline(out, base, cap, `room ${room}`);
+        expect(primitiveFields(out.view), `room ${room}`).toEqual(Object.fromEntries(kept.map(id => [id, 'body'])));
+      }
+  });
+
+  it('長文多列：基準仍有完整列而剩餘空間很小時，coverage 與基準完全相同', () => {
+    const views = [
+      ...CHALLENGE_VIEWS.map(role => (rows: WorkbookRow[]) => single(rows, role)),
+      (rows: WorkbookRow[]) => solverView(rows),
+    ];
+    for (const view of views) {
+      // 由基準搜尋最後一個仍保有完整列、但已因總上限壓短的列數。
+      let n = 9, base = view(withoutField(rowsOf(n, one)));
+      for (;;) { const next = view(withoutField(rowsOf(n + 1, one))); if (!next.coverage.full_ids.length) break; n++; base = next; }
+      const rows = rowsOf(n, one), out = view(rows), cap = base.coverage.max_chars;
+      expect(base.included_ids).toHaveLength(n);
+      expect(base.coverage.full_ids.length).toBeGreaterThan(0);
+      expect(base.coverage.short_ids.length).toBeGreaterThan(n - 8);
+      expectBaseline(out, base, cap);
+      expect(out.coverage).toEqual(base.coverage);
+      expect(Object.keys(primitiveFields(out.view)).length).toBeLessThan(n);
+    }
+  });
+
+  it('短文多列：剩餘空間容不下任何一筆時輸出等於基準，並保留 8 筆完整列', () => {
+    // 由基準搜尋列數：未受總上限壓縮（8 筆完整列），並為填充字串保留固定餘裕，文案或列形狀微調時不必改數字。
+    const items = ['x', 'y', 'z', 'w'], room = countCost(4) - 1, FILL = 200;
+    const fits = (n: number) => { const base = solverView(withoutField(lastOnly(n, items)), ['']); return base.coverage.full_ids.length === 8 && base.chars + room + FILL <= base.coverage.max_chars; };
+    let n = 9;
+    expect(fits(n)).toBe(true);
+    while (fits(n + 1)) n++;
+    expect(n).toBeGreaterThan(40); // 仍是多列情境
+    const critic = atRoom([challenge('X', lastOnly(n, ['x']))], 'recovery-critic', bodyCost(['x']) - 1), solver = solverAtRoom(lastOnly(n, items), room);
+    for (const { out, base } of [critic, solver]) {
+      expect(out).toEqual(base);
+      expect(out.included_ids).toHaveLength(n);
       expect(out.coverage.full_ids).toHaveLength(8);
       expect([out.coverage.omitted_ids, out.coverage.protected_omitted_ids, out.capacity_shortfall]).toEqual([[], undefined, undefined]);
     }
   });
 
-  it('跨題同 sequence：筆數以 id 決勝，既有壓縮維持穩定題序，已折疊時原樣退回基準', () => {
+  it('跨題同 sequence：短列筆數以 id 決勝，既有壓縮維持穩定題序，折疊與基準相同', () => {
     const nine = (from: number) => Array.from({ length: 9 }, (_, i) => row(from + i, i + 1, i === 0 ? { missing_primitives: ['x'] } : {}));
-    const pair = () => [challenge('A', nine(20)), challenge('B', nine(10))];
-    const base = (cap: number) => project(pair().map(c => ({ ...c, rows: withoutField([...c.rows]) })), 'coordinator', cap);
-    const tight = project(pair(), 'coordinator', 2_474);
-    expect(tight.list.flatMap(c => counted(c.slots.hypotheses))).toEqual([20]);
-    expect(tight.coverage.collapsed).toEqual([]);
-    expect(project(pair(), 'coordinator', 5_803).coverage.short_ids).toEqual([10, 20, 21]);
-    const folded = project(pair(), 'coordinator', 2_444);
-    expect(folded.coverage.collapsed).toEqual(['A']);
-    expect(folded.view).toEqual(base(2_444).view);
+    const pair = [challenge('A', nine(20)), challenge('B', nine(10))];
+    const tight = atRoom(pair, 'coordinator', countCost(1));
+    expect(tight.base.short_ids).toEqual([10, 20]);
+    expect(primitiveFields(tight.out.view)).toEqual({ 20: 'count' });
+    // 由基準往下搜尋第一個多壓短一列，以及第一個折疊的上限。
+    const search = (from: number, step: number, stop: (base: ReturnType<typeof project>) => boolean) => {
+      for (let cap = from; cap > 1_000; cap -= step) { const base = project(bareChallenges(pair), 'coordinator', cap); if (stop(base)) return { cap, base, out: project(pair, 'coordinator', cap) }; }
+      throw new Error('no such cap');
+    };
+    const pressed = search(tight.cap, 5, base => base.short_ids.length > 2), folded = search(pressed.cap, 20, base => base.coverage.collapsed.length > 0);
+    expect(pressed.base.short_ids).toEqual([10, 20, 21]);
+    expect(folded.base.coverage.collapsed).toEqual(['A']);
+    for (const { out, base, cap } of [tight, pressed, folded]) expectBaseline(out, base, cap, `cap ${cap}`);
   });
 
-  it('任何上限下都不比基準多折疊、多丟列或多降失效區；一次清洗的失敗決策兩邊共用', () => {
+  it('任何上限下移除新欄位後都等於基準；一次清洗的失敗決策兩邊共用', () => {
     const ids = (from: number, n: number, note: (i: number) => Note) => Array.from({ length: n }, (_, i) => row(from + i, i + 1, note(i)));
     const invalidated = [row(60, 20, { slot: 'refuted', status: undefined, text: 'r'.repeat(250), scope: 's'.repeat(150), premises: [] }), row(61, 21, { slot: 'facts', status: undefined, text: 'f', invalidates: [60] })];
     const pair = (field: boolean) => [
       challenge('A', ids(1, 12, i => ({ text: 't'.repeat(i * 20 + 1), ...(field && i % 2 ? { missing_primitives: ['x'.repeat(40), 'y'] } : {}) }))),
       challenge('B', [...ids(30, 12, i => ({ slot: 'questions', text: 'q', ...(i === 5 ? { text: field ? 'q' : BOOM } : {}), ...(field ? { missing_primitives: [i === 5 ? BOOM : 'z'] } : {}) })), ...invalidated])];
     const clean = (t: string) => { if (t === BOOM) throw new Error(LEAK); return t; };
-    let kept = 0, fellBack = 0;
-    for (const role of ['coordinator', 'recovery-critic'] as const) for (let cap = 2_000; cap <= 9_000; cap += 250) {
+    const seen = { all: 0, partial: 0, none: 0 }, total = 6 + 11;
+    for (const role of CHALLENGE_VIEWS) for (let cap = 2_000; cap <= 9_000; cap += 250) {
       const out = project(pair(true), role, cap, clean), base = project(pair(false), role, cap, clean);
       expect(out.coverage.failed_ids).toEqual([35]);
       expect(out.included_ids).not.toContain(35);
-      for (const key of ['failed_ids', 'omitted_ids', 'collapsed', 'capacity_shortfall', 'protected_omitted_ids']) expect(out.coverage[key], `${role} ${cap} ${key}`).toEqual(base.coverage[key]);
-      expect(out.list.map(c => [c.invalidated_refutations, c.invalidated_refutations_omitted])).toEqual(base.list.map(c => [c.invalidated_refutations, c.invalidated_refutations_omitted]));
-      if (JSON.stringify(out.view).includes('missing_primitives')) { kept++; expect(out.chars).toBeLessThanOrEqual(cap); } else { fellBack++; expect(out.view).toEqual(base.view); }
+      expectBaseline(out, base, cap, `${role} ${cap}`);
+      const n = Object.keys(primitiveFields(out.view)).length;
+      seen[n === total ? 'all' : n > 0 ? 'partial' : 'none']++;
     }
-    expect(Math.min(kept, fellBack)).toBeGreaterThan(0);
+    expect(Math.min(...Object.values(seen)), JSON.stringify(seen)).toBeGreaterThan(0);
   });
 
-  it('真短缺：300 條 open hypotheses 有沒有新欄位，短缺與省略清單完全相同', () => {
+  describe('同一份 Critic 輸入：修訂史、失效區、可折疊題目與原語競爭', () => {
+    const input = (): CoordinatorChallenge[] => ['A', 'B'].map((id, c) => {
+      const from = c * 100;
+      return challenge(id, [
+        row(from + 1, 1, { text: 'old '.repeat(40) }), row(from + 2, 2, { text: 'new '.repeat(40), supersedes: from + 1, missing_primitives: long(2) }),
+        ...Array.from({ length: 4 }, (_, i) => row(from + 3 + i, 3 + i, { slot: 'questions', text: 'q'.repeat(150), missing_primitives: long(i) })),
+        row(from + 10, 10, { slot: 'refuted', status: undefined, text: 'r'.repeat(250), scope: 's'.repeat(150), premises: [] }),
+        row(from + 11, 11, { slot: 'facts', status: undefined, text: 'f'.repeat(100), invalidates: [from + 10] }),
+      ]);
+    });
+    /** 上限由大到小掃描；現行流程先縮減失效區、再跨題折疊，兩種狀態不會在同一上限出現。 */
+    const search = (accept: (base: ReturnType<typeof project>, out: ReturnType<typeof project>) => boolean) => {
+      const start = atRoom(input(), 'recovery-critic', 400).cap;
+      for (let cap = start; cap > 1_500; cap -= 10) {
+        const base = project(bareChallenges(input()), 'recovery-critic', cap), out = project(input(), 'recovery-critic', cap);
+        if (accept(base, out)) return { cap, base, out };
+      }
+      throw new Error('no such cap');
+    };
+
+    it('上限 A：失效區與修訂史仍在且沒有折疊，原語只用剩餘空間', () => {
+      const { cap, base, out } = search((b, o) => !b.coverage.collapsed.length && b.list.every(c => c.invalidated_refutations?.length && c.direction_revisions?.length)
+        && Object.values(primitiveFields(o.view)).includes('count'));
+      expectBaseline(out, base, cap);
+      expect(out.list.map(c => [c.invalidated_refutations, c.direction_revisions])).toEqual(base.list.map(c => [c.invalidated_refutations, c.direction_revisions]));
+      expect(Object.keys(primitiveFields(out.view)).length).toBeGreaterThan(0);
+    });
+
+    it('修訂史先於原語：空間只夠修訂史時，修訂史完整保留而原語不出現', () => {
+      const { out, base, cap } = atRoom(input(), 'recovery-critic', 0);
+      expect(base.list.map(c => c.direction_revisions.map((r: any) => [r.id, r.truncated]))).toEqual([[[1, undefined]], [[101, undefined]]]);
+      expectBaseline(out, base, cap);
+      expect(primitiveFields(out.view)).toEqual({});
+    });
+
+    it('上限 B：較舊的題目已折疊，折疊與省略清單不變，折疊題目不帶新欄位', () => {
+      const { cap, base, out } = search((b, o) => b.coverage.collapsed.length > 0 && Object.keys(primitiveFields(o.view)).length > 0);
+      expect(base.coverage.collapsed).toEqual(['A']);
+      expectBaseline(out, base, cap);
+      expect(out.list[0]).toEqual({ challenge: 'A', collapsed: true, active: base.list[0].active });
+      expect(Object.keys(primitiveFields(out.view)).every(id => Number(id) > 100)).toBe(true);
+    });
+  });
+
+  it('真短缺：300 條 open hypotheses 的短缺與省略清單不因新欄位改變', () => {
     const rows = rowsOf(300, one), bare = withoutField(rows);
-    for (const role of ['coordinator', 'recovery-critic'] as const) {
-      const out = single(rows, role);
+    for (const [out, base] of [...CHALLENGE_VIEWS.map(role => [single(rows, role), single(bare, role)] as const), [solverView(rows), solverView(bare)] as const]) {
       expect(out.capacity_shortfall).toBe(true);
-      expect(out.view).toEqual(single(bare, role).view);
+      expect(out.coverage.protected_omitted_ids.length).toBeGreaterThan(0);
+      expectBaseline(out, base, base.coverage.max_chars);
     }
-    const out = solverView(rows);
-    expect(out.coverage.protected_omitted_ids.length).toBeGreaterThan(0);
-    expect(out).toEqual(solverView(bare));
   });
 
-  it('delta：短列筆數因壓力消失會進 upserted；同筆數只改底層文字不會；套用後等於 full', () => {
-    const rows = rowsOf(97, one), view = (n: number) => single(rows.slice(0, n), 'coordinator').view as any;
-    const roomy = view(40), tight = view(97), delta = coordinatorDelta(tight, coordinatorBase(tight, digest), coordinatorBase(roomy, digest))!;
+  it('Engineer：候選列即使存有新欄位，任何剩餘空間下輸出都與基準相同', () => {
+    const rows = [1, 2].map(id => row(id, id, { slot: 'candidate', status: 'proposed', text: 'c'.repeat(100), missing_primitives: ['ISOLATED'] }));
+    const view = (input: WorkbookRow[], fill: number) => {
+      const out = workbookView(input, 'engineer', { goal: { challenge: 'X', materials: [], submission: null }, candidate_host: { packages: ['p'.repeat(fill)], completions: [] } });
+      return { ...out, max: (out.view.coverage as any).max_chars as number };
+    };
+    const empty = view(withoutField(rows), 0);
+    for (const room of [-1_000, 0, 1, bodyCost(['ISOLATED']), 1_000]) {
+      const fill = empty.max - empty.chars - room, base = view(withoutField(rows), fill), out = view(rows, fill);
+      if (room >= 0) expect(empty.max - base.chars).toBe(room);
+      expect(out).toEqual(base);
+      expect(JSON.stringify(out.view)).not.toMatch(/ISOLATED|missing_primitives/);
+    }
+  });
+
+  it('清洗後才計長：項目變長、合併後以清洗結果的長度與筆數為準', () => {
+    const rows = [row(1, 1, { missing_primitives: ['S1', 'S2', 'keep'] })], clean = masking('S1', 'S2'), items = ['<redacted>', 'keep'];
+    for (const role of CHALLENGE_VIEWS) for (const [room, expected] of [
+      [bodyCost(items), { missing_primitives: items }], [bodyCost(items) - 1, { missing_primitives_count: 2 }], [countCost(2) - 1, {}],
+    ] as const) {
+      const { out, base, cap } = atRoom([challenge('X', rows)], role, room, clean);
+      expectBaseline(out, base, cap, `${role} ${room}`);
+      const entry = out.list[0].slots.hypotheses[0];
+      expect(Object.fromEntries(Object.entries(entry).filter(([k]) => PRIMITIVE_KEYS.has(k)))).toEqual(expected);
+    }
+  });
+
+  it('附加時不修改輸入，也不改寫 __proto__、已存在的 #2 與深層巢狀的宿主欄位', () => {
+    const freeze = <T>(value: T): T => { if (value && typeof value === 'object' && !Object.isFrozen(value)) { Object.freeze(value); Object.values(value).forEach(freeze); } return value; };
+    const nested = JSON.parse('{"a":'.repeat(200) + '1' + '}'.repeat(200));
+    const odd = JSON.parse('{"__proto__":{"polluted":true},"x":1,"x#2":2}');
+    const items = ['__proto__', 'x', 'x#2'], rows = freeze([row(1, 1, { missing_primitives: items }), row(2, 2)]);
+    const host = freeze({ ...HOST, channels: { odd, nested } });
+    for (const role of CHALLENGE_VIEWS) {
+      const { out, base, cap } = atRoom([{ id: '__proto__', rows, host }], role, 1_000);
+      expectBaseline(out, base, cap, role);
+      const [first, second] = out.list[0].slots.hypotheses;
+      expect(first.missing_primitives).toEqual(items);
+      expect(Object.getPrototypeOf(first)).toBe(Object.prototype);
+      expect([first.polluted, out.list[0].polluted]).toEqual([undefined, undefined]);
+      expect(second).toEqual(base.list[0].slots.hypotheses[1]);
+      expect(JSON.stringify(out.list[0].channels)).toBe(JSON.stringify({ odd, nested }));
+    }
+    const { out, base, cap } = solverAtRoom(rows, 1_000);
+    expectBaseline(out, base, cap);
+    expect(out.slots.hypotheses![0].missing_primitives).toEqual(items);
+  });
+
+  it('delta：欄位因壓力消失會進 upserted；同筆數只改底層文字不會；套用後等於 full', () => {
+    // 由輸出搜尋「全部放入」與「部分放入」的邊界；兩邊都不丟列。
+    const view = (n: number) => single(rowsOf(n, one), 'coordinator'), placed = (n: number) => Object.keys(primitiveFields(view(n).view)).length;
+    let n = 9;
+    while (placed(n + 1) === n + 1) n++;
+    // 剩餘分鐘同時改變，位數相同所以不影響容量。
+    const roomy = view(n).view as any, tight = coordinatorView([challenge('X', rowsOf(n + 1, one))], 29, identity).view as any;
+    expect([roomy.remaining_min, tight.remaining_min]).toEqual([30, 29]);
+    expect([roomy.coverage.omitted_ids, tight.coverage.omitted_ids]).toEqual([[], []]);
+    expect(placed(n + 1)).toBeGreaterThan(0);
+    const delta = coordinatorDelta(tight, coordinatorBase(tight, digest), coordinatorBase(roomy, digest))!;
     expect(counted(roomy.challenges[0].slots.hypotheses)).toContain(1);
     expect(delta.upserted.find((e: any) => e.id === 1)).toEqual({ challenge: 'X', slot: 'hypotheses', id: 1, role: 'domain-solver', status: 'open', evidence_refs: [] });
-    expect(applyViewDelta(roomy, delta)).toEqual(tight.challenges);
+    expect(rebuildCoordinator(roomy, delta)).toEqual(tight);
+
+    // 欄位出現、換成筆數、消失：每一步該列都進 upserted。
+    const items = ['a'.repeat(40), 'b'], steps = [0, bodyCost(items), countCost(2), 0].map(room => atRoom([challenge('X', [row(1, 1, { missing_primitives: items })])], 'coordinator', room).out.view as any);
+    expect(steps.map(v => primitiveFields(v)[1])).toEqual([undefined, 'body', 'count', undefined]);
+    for (const [before, after] of steps.slice(1).map((v, i) => [steps[i], v])) {
+      const step = coordinatorDelta(after, coordinatorBase(after, digest), coordinatorBase(before, digest))!;
+      expect(step.upserted.map(e => e.id)).toEqual([1]);
+      expect(rebuildCoordinator(before, step)).toEqual(after);
+    }
 
     const swap = (text: string) => solverView(rowsOf(9, id => ({ text: `t${id}`, ...(id === 1 || id === 9 ? { missing_primitives: [text] } : {}) }))).view as any;
     const [before, after] = [swap('need a'), swap('need b')];
