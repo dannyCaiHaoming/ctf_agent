@@ -1,20 +1,26 @@
 // 輸入檔的結構，以及把輸入轉成下一份紀錄與帳本的純函式（V31 §2.4）。不讀檔、不寫檔。
 // 全部 strict：由宿主計算的欄位（摘要、時間、編號）出現在輸入中就是結構錯誤，不會悄悄採用或忽略。
 import { z } from 'zod';
-import { actor, authorizationKind, blocked, commit, count, covers, exposureEntry, file, findings, flakes, notChecked, observation, outcome, residue, role, runGrant, runRef, settings,
-  sigId, State, termination, text, usage, wpId, type Signal, type WorkRecord } from './record.js';
+import { actor, authorizationKind, blocked, commit, count, covers, exposureEntry, file, findings, flakes, isAudit, notChecked, observation, outcome, residue, role, runGrant, runRef, settings,
+  sigId, State, substituteReason, termination, text, usage, wpId, type Signal, type WorkRecord } from './record.js';
 
 const seq = count.positive(), devloopPath = z.string().regex(/^\.devloop\/./);
 
 export const CallInput = z.object({
-  role, body: devloopPath, fallbackOf: seq.nullable(), fallbackAuthorizations: z.array(seq).max(2), confirms: seq.nullable(), actor: actor.optional()
-}).strict().refine(v => v.fallbackOf === null || v.role === 'implement', { path: ['fallbackOf'] });
+  role, body: devloopPath, fallbackOf: seq.nullable(), fallbackAuthorizations: z.array(seq).max(2), confirms: seq.nullable(), actor: actor.optional(),
+  auditAuthorization: seq.nullable().default(null)
+}).strict().refine(v => v.fallbackOf === null || v.role === 'implement', { path: ['fallbackOf'] })
+  .refine(v => v.auditAuthorization === null || isAudit(v.role), { path: ['auditAuthorization'] });
 export type CallInput = z.infer<typeof CallInput>;
 export const ResultInput = z.object({
   seq, outcome: outcome.exclude(['pending']), outcomeEvidence: text.nullable(), termination, settings, residue, usage: usage.optional()
 }).strict();
 export const AuditInput = z.object({ callSeq: seq, authors: z.array(text), findings, notChecked }).strict();
-export const AuthorizationInput = z.object({ kind: authorizationKind, evidence: text, covers, callSeq: seq.nullable(), run: runGrant.nullable() }).strict();
+// 替代審計只說明用名單中的哪一個、為什麼，以及接在哪次中斷之後；階段、完整設定與摘要由宿主填寫。
+export const AuthorizationInput = z.discriminatedUnion('kind', [
+  z.object({ kind: authorizationKind.exclude(['audit_substitute']), evidence: text, covers, callSeq: seq.nullable(), run: runGrant.nullable() }).strict(),
+  z.object({ kind: z.literal('audit_substitute'), evidence: text, role: z.enum(['auditSubstitute', 'auditLastResort']), reason: substituteReason, after: seq.nullable() }).strict()
+]);
 export const LandInput = z.object({ commit, patch: z.object({ name: z.string().regex(/^[a-z0-9-]+$/), summary: text }).strict().nullable() }).strict();
 export const ExposureInput = z.object({ results: z.array(z.object({ signal: sigId, eligible: count, recurred: count, runs: z.array(runRef) }).strict()) }).strict();
 export const SpecInput = z.object({ path: file }).strict();
@@ -93,9 +99,9 @@ export function nextTransition(source: WorkRecord, signals: ReadonlyMap<string, 
   return { record, signals: !step.prefilled && leaves ? reviewed(source, signals, step.at) : new Map() };
 }
 
-/** 第 `n` 筆消耗於這次轉移；進入 EXPOSED 的第 3 步。 */
+/** 消耗所選的授權。只寫一次：替代審計的重試與確認會再次引用同一筆，改寫已提交的時間就是改寫歷史。 */
 export const consume = (record: WorkRecord, ids: readonly number[], now: string): WorkRecord =>
-  ({ ...record, authorizations: record.authorizations.map(a => ids.includes(a.id) ? { ...a, consumedAt: now } : a) });
+  ({ ...record, authorizations: record.authorizations.map(a => ids.includes(a.id) && a.consumedAt === null ? { ...a, consumedAt: now } : a) });
 
 // ---------- 預填 ----------
 

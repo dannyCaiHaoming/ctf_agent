@@ -3,8 +3,8 @@
 // 每次都重新計算，不沿用紀錄裡「先前已通過」的說法。一次列出全部問題，避免逐項來回。
 import { canonical, digestOf, PATH_ONLY, WORK_DIR } from './digest.js';
 import type { Ancestry } from './git.js';
-import { classifyPattern, firstChoice, ruleForFile, type Classification, type Level, type Policy } from './policy.js';
-import { designOf, effectOf, lastAcceptance, lockOf, openBlockers, State, type Audit, type Call, type FactName, type Signal, type WorkRecord } from './record.js';
+import { classifyPattern, firstChoice, ruleForFile, type Classification, type Level, type Policy, type SubstituteRole } from './policy.js';
+import { designOf, effectOf, isAudit, lastAcceptance, lockOf, openBlockers, openFindings, State, type Audit, type Authorization, type Call, type FactName, type Signal, type WorkRecord } from './record.js';
 
 /** `at` 只放欄位路徑、條件碼或倉庫相對路徑，不放欄位內容。 */
 export interface Problem { code: string; at?: string }
@@ -116,7 +116,9 @@ export function factProblems(scope: Scope): Problem[] {
  * 工作區會繼續改變，日後就無法重算同一個答案。
  */
 export const boundaryClear = (policy: Policy, scope: Scope): boolean =>
-  Object.values(scope.facts).every(value => value === 'no') && (!classify(policy, scope, []).sensitive || scope.boundaryRationale !== null);
+  Object.values(scope.facts).every(value => value === 'no') && (!scopeSensitive(policy, scope) || scope.boundaryRationale !== null);
+/** 寫入範圍是否含敏感路徑，派單時同樣存成快照：替代審計者的資格以當時為準。 */
+export const scopeSensitive = (policy: Policy, scope: Scope): boolean => classify(policy, scope, []).sensitive;
 
 // ---------- 現況彙整 ----------
 
@@ -150,17 +152,56 @@ const currentBasis = (v: View): Basis =>
 /** 每筆呼叫的級別。紀錄只存目前值；唯一可分辨的升級歷史是「沒有規格的 C 級」升為 B 級。 */
 export const levelAt = (record: WorkRecord, call: Call): Level => record.level === 'B' && call.specDigest === null ? 'C' : record.level;
 
+// ---------- 誰可以審 ----------
+
+export interface Author { model: string; at: string }
+/**
+ * 不能審第 `seq` 筆呼叫所看內容的模型：設計者、先前全部實作者，以及較早審計記下的作者。
+ * 中斷的實作也可能留下程式碼；主會話手寫的規格沒有設計呼叫，作者只出現在 `authors`。
+ * 設計呼叫的範圍由呼叫端決定：判斷歷史時只看當時已有的，否則之後新增的設計會使當時合規的回退失效。
+ */
+export function authorsBefore(record: WorkRecord, seq: number, designs: readonly Call[] = designCalls(record, seq)): Author[] {
+  return [...designs, ...implementCalls(record).filter(c => c.seq < seq)].map(c => ({ model: c.actor.model, at: `calls.${c.seq - 1}` }))
+    .concat(record.audits.filter(a => a.callSeq < seq).flatMap(a => a.authors.map(model => ({ model, at: `audits.${a.id - 1}` }))));
+}
+
+/** 這筆審計呼叫所依據的替代授權；使用首選審計時為 null。結構檢查已確認引用成立。 */
+const substituteOf = (record: WorkRecord, call: Call): Authorization['substitute'] => call.dispatch.auditAuthorization === null ? null : record.authorizations[call.dispatch.auditAuthorization - 1]!.substitute;
+
+/** 名單中的替代者，以及順位比它高的審計設定；不在名單時為 undefined。 */
+export function rankOf(policy: Policy, actor: Call['actor']): { sensitive: boolean; higher: Array<{ role: 'audit' | SubstituteRole; actor: Call['actor'] }> } | undefined {
+  const index = policy.auditSubstitutes.findIndex(entry => same(policy.roles[entry.role], actor));
+  return index < 0 ? undefined : { sensitive: policy.auditSubstitutes[index]!.sensitive, higher: (['audit', ...policy.auditSubstitutes.slice(0, index).map(entry => entry.role)] as const).map(role => ({ role, actor: policy.roles[role] })) };
+}
+/** 替代者在某一版政策與某一份級別、敏感判斷下的資格。授權只解除「必須是首選」，不能放寬名單與範圍。 */
+export function substituteProblems(record: Pick<WorkRecord, 'calls'>, policy: Policy, { actor, after }: Pick<NonNullable<Authorization['substitute']>, 'actor' | 'after'>, work: { level: Level; sensitive: boolean }): string[] {
+  const rank = rankOf(policy, actor), broke = after === null ? undefined : record.calls[after - 1];
+  if (!rank || (broke && isAudit(broke.role) && !rank.higher.some(h => sameModel(h.actor, broke.actor)))) return ['audit_substitute_unlisted'];
+  return !rank.sensitive && (work.level !== 'B' || work.sensitive) ? ['audit_substitute_scope'] : [];
+}
+const dispatchedWork = ({ dispatch }: Call) => ({ level: dispatch.level, sensitive: dispatch.scopeSensitive });
+
+/** 每個階段最後一筆已收錄的審計若由替代者完成，列出它；供 status 揭露。 */
+export function substituteAudits(record: WorkRecord): Array<{ phase: Audit['phase']; model: string; reason: NonNullable<Authorization['substitute']>['reason']; authorization: number }> {
+  return PHASES.flatMap(phase => {
+    const audit = lastAudit(record, phase), call = audit && record.calls[audit.callSeq - 1]!, used = call && substituteOf(record, call);
+    return used ? [{ phase, model: used.actor.model, reason: used.reason, authorization: call.dispatch.auditAuthorization! }] : [];
+  });
+}
+
 /**
  * 一筆審計對 `expected` 的內容是否有效；空清單表示有效。目前的審計與回退當時的審計共用這一份條件，
- * 差別只在對準哪一份內容、用哪一版政策，以及要列入作者的設計呼叫。
+ * 差別只在對準哪一份內容、用哪一版政策，以及要列入作者的設計呼叫。替代者的資格一律以派單當時的快照判斷；
+ * `now` 是目前的級別與敏感判斷，只有目前的審計才需要。
  */
-function auditFaults(record: WorkRecord, audit: Audit, input: { expected: Basis; policy: Policy; authors: readonly string[] }): string[] {
-  const call = record.calls[audit.callSeq - 1]!, role = input.policy.roles.audit, authors = new Set(audit.authors.map(norm)), out: string[] = [];
+function auditFaults(record: WorkRecord, audit: Audit, input: { expected: Basis; policy: Policy; authors: readonly string[]; now?: { level: Level; sensitive: boolean } }): string[] {
+  const call = record.calls[audit.callSeq - 1]!, substitute = substituteOf(record, call), role = substitute?.actor ?? input.policy.roles.audit, authors = new Set(audit.authors.map(norm)), out: string[] = [];
   if (input.expected.specDigest === null || !same(digests(audit), digests(input.expected))) out.push('digest');
   if (audit.designDigest !== input.expected.designDigest) out.push('design');
   if (call.dispatch.specPath !== input.expected.specPath) out.push('path');
   if (norm(audit.reviewer) !== norm(role.model) || norm(call.actor.model) !== norm(audit.reviewer)) out.push('reviewer');
   if (!same(call.actor, role)) out.push('actor');
+  if (substitute) for (const code of new Set([dispatchedWork(call), ...(input.now ? [input.now] : [])].flatMap(work => substituteProblems(record, input.policy, substitute, work)))) out.push(code === 'audit_substitute_scope' ? 'substitute' : 'authorization');
   if (input.authors.some(model => !authors.has(norm(model)))) out.push('authors');
   if (call.outcome !== 'completed' || call.designDigest !== audit.designDigest || !same(digests(call), digests(audit))) out.push('call');
   if (audit.phase === 'design' && designCalls(record, audit.callSeq).some(c => c.endedAt === null || c.endedAt > call.startedAt)) out.push('order');
@@ -191,7 +232,8 @@ const PHASES = ['design', 'post_implementation'] as const;
 function auditProblems(v: View, phase: Audit['phase'], extraAuthors: readonly string[] = []): string[] {
   const { record, facts } = v, audit = lastAudit(record, phase);
   if (!audit) return ['missing'];
-  return auditFaults(record, audit, { expected: currentBasis(v), policy: facts.policy, authors: [...designCalls(record).map(c => c.actor.model), ...extraAuthors] });
+  // 目前的審計要看全部設計呼叫：審計之後的設計也會改變它所看的內容。
+  return auditFaults(record, audit, { expected: currentBasis(v), policy: facts.policy, authors: [...authorsBefore(record, audit.callSeq, designCalls(record)).map(a => a.model), ...extraAuthors], now: { level: record.level, sensitive: v.sensitive } });
 }
 
 // ---------- 每一筆實作呼叫 ----------
@@ -204,7 +246,7 @@ function auditedBefore(record: WorkRecord, call: Call, policy: Policy): boolean 
   const { auditRequired, audit: id } = call.dispatch, audit = id === null ? undefined : record.audits[id - 1];
   if (!audit) return !auditRequired;
   if (!endedBefore(record.calls[audit.callSeq - 1]!, call)) return false;
-  return auditFaults(record, audit, { expected: basisOf(call), policy, authors: designCalls(record, audit.callSeq).map(c => c.actor.model) }).length === 0;
+  return auditFaults(record, audit, { expected: basisOf(call), policy, authors: authorsBefore(record, audit.callSeq).map(a => a.model) }).length === 0;
 }
 /** 時間只到秒，同一秒視為合法的交接。 */
 const endedBefore = (earlier: Call, later: Call) => earlier.endedAt !== null && earlier.endedAt <= later.startedAt;
@@ -274,8 +316,20 @@ function retryProblems(record: WorkRecord, call: Call, policy: Policy | undefine
 /** 派單快照與可重算的部分是否相同。範圍已改變時，當時的事實無從重算，只採用快照。 */
 function snapshotKept(v: View, call: Call, policy: Policy | undefined): boolean {
   const { record } = v, { dispatch } = call;
-  if (policy && call.scopeDigest === v.scopeDigest && dispatch.boundaryClear !== boundaryClear(policy, record.scope!)) return false;
+  if (policy && call.scopeDigest === v.scopeDigest && (dispatch.boundaryClear !== boundaryClear(policy, record.scope!) || dispatch.scopeSensitive !== scopeSensitive(policy, record.scope!))) return false;
+  // 級別屬於 designDigest，不屬於 scopeDigest：範圍不變時也能升級，只看範圍會把合法的歷史呼叫判為不符。
+  if (call.designDigest === v.designDigest && dispatch.level !== record.level) return false;
   return call.role !== 'implement' || (dispatch.audit === (lastAudit(record, 'design', call.seq)?.id ?? null) && (dispatch.auditRequired || levelAt(record, call) === 'C'));
+}
+
+/** 每一筆審計呼叫派單時是否允許，包括未收錄、未完成與失敗的；`auditFaults()` 只看最後一筆已收錄的。 */
+function auditCallProblems(record: WorkRecord, call: Call, policy: Policy | undefined): string[] {
+  const out: string[] = [], substitute = substituteOf(record, call);
+  if (!policy) out.push('call_policy_unknown');
+  if (authorsBefore(record, call.seq).some(a => norm(a.model) === norm(call.actor.model))) out.push('audit_self');
+  if (policy && substitute) out.push(...substituteProblems(record, policy, substitute, dispatchedWork(call)));
+  if (policy && !substitute && !same(call.actor, policy.roles.audit)) out.push('authorization_missing');
+  return out;
 }
 
 /**
@@ -287,6 +341,7 @@ function dispatchProblems(v: View, needsAuthorization: boolean): Problem[] {
   for (const call of record.calls) {
     const at = `calls.${call.seq - 1}`, policy = facts.policies.get(call.policyDigest);
     if (!snapshotKept(v, call, policy)) out.push({ code: 'dispatch_mismatch', at });
+    if (isAudit(call.role)) for (const code of auditCallProblems(record, call, policy)) out.push({ code, at });
     if (call.role !== 'implement') continue;
     if (!policy) out.push({ code: 'call_policy_unknown', at });
     else if (call.fallbackOf !== null) {
@@ -366,11 +421,15 @@ function invariantProblems(v: View): Problem[] {
   return out;
 }
 
-/** 設計審計（或它所確認的原審計）對 root.lock 有已處置的意見。 */
+/**
+ * 設計審計（或它所確認的原審計）對 root.lock 有已處置的意見。其他審計者提出而仍未解決的意見，不能由這一位否決。
+ * 未解決的意見要看全部設計審計：`confirms` 可以指向更早的審計，只看到那一筆為止會漏掉中間別人提出的意見。
+ */
 function hasLockOpinion(record: WorkRecord): boolean {
   for (let audit = record.audits.filter(a => a.phase === 'design').at(-1); audit; audit = record.audits.find(a => a.id === audit!.confirms)) {
     const opinion = audit.findings.filter(f => f.ref === 'root.lock').at(-1);
-    if (opinion) return opinion.disposition === 'fixed' || opinion.disposition === 'rejected';
+    if (opinion) return (opinion.disposition === 'fixed' || opinion.disposition === 'rejected')
+      && [...openFindings(record.audits, 'design', f => f.ref === 'root.lock').values()].every(by => by === norm(audit!.reviewer));
   }
   return false;
 }
@@ -424,6 +483,19 @@ function postAuditProblems(v: View): Problem[] {
   return codes.map(at => ({ code: 'post_audit_invalid', at }));
 }
 
+/**
+ * 審計者不符而沒有授權時，若同一筆呼叫已由「目前的審計」或引用它的回退（F6）回報，就不再重複。
+ * 其餘呼叫沒有別的檢查會看到，必須保留。
+ */
+function withoutRepeats(record: WorkRecord, found: readonly Problem[]): Problem[] {
+  const has = (code: string, ...at: string[]) => found.some(p => p.code === code && at.includes(p.at ?? ''));
+  const told = new Set([
+    ...PHASES.filter(phase => has(phase === 'design' ? 'design_audit_invalid' : 'post_audit_invalid', 'reviewer', 'actor')).map(phase => lastAudit(record, phase)?.callSeq),
+    ...record.calls.filter(c => c.dispatch.audit !== null && has('fallback_invalid', `calls.${c.seq - 1}:F6`)).map(c => record.audits[c.dispatch.audit! - 1]!.callSeq)
+  ].map(seq => `calls.${(seq ?? 0) - 1}`));
+  return found.filter(p => p.code !== 'authorization_missing' || !told.has(p.at ?? ''));
+}
+
 function developmentProblems(v: View): Problem[] {
   const { record, target } = v, out = invariantProblems(v);
   // 訊號可能在 READY 之後才因其他工作包而上鎖，所以每個狀態都重查，不只在進入時。
@@ -434,7 +506,7 @@ function developmentProblems(v: View): Problem[] {
   if (AUDITED.includes(target)) out.push(...unsettledAudits(record, target === 'ACCEPTED_OFFLINE' ? PHASES : ['design']));
   if (target === 'POST_AUDIT' || target === 'ACCEPTED_OFFLINE') out.push(...verificationProblems(record, v.facts));
   if (target === 'ACCEPTED_OFFLINE') out.push(...postAuditProblems(v));
-  return out;
+  return withoutRepeats(record, out);
 }
 
 // ---------- 帳本與紀錄互相對應 ----------

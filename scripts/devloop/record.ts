@@ -77,13 +77,19 @@ const scope = z.object({
   boundaryRationale: text.nullable()
 }).strict();
 
-export const authorizationKind = z.enum(['boundary_change', 'fallback', 'real_run']);
+const level = z.enum(['A', 'B', 'C']);
+const phase = z.enum(['design', 'post_implementation']);
+export const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
+export const authorizationKind = z.enum(['boundary_change', 'fallback', 'real_run', 'audit_substitute']);
+export const substituteReason = z.enum(['quota', 'unavailable', 'safety_refusal']);
+/** 使用者允許由誰代替首選審計。`after` 是較高順位審計者中斷的呼叫；沒有派出過則為 null。 */
+const substitute = z.object({ phase, actor, reason: substituteReason, after: count.positive().nullable() }).strict();
 export const covers = z.array(z.enum(['boundary', 'settings']));
 export const runGrant = z.object({ purpose: text, object: text, environment: text, provider: text, model: text, tokenBudget: count.positive(), maxRuns: count.positive() }).strict();
 const authorization = z.object({
   id: count.positive(), kind: authorizationKind, at, grantedBy: z.literal('user'), evidence: text,
   binds: z.object({ workPackage: wpId, specDigest: digest.nullable(), scopeDigest: digest, callSeq: count.positive().nullable() }).strict(),
-  covers, run: runGrant.nullable(),
+  covers, run: runGrant.nullable(), substitute: substitute.nullable(),
   consumedAt: at.nullable()
 }).strict().superRefine((a, ctx) => {
   if ((a.kind === 'real_run') !== (a.run !== null)) ctx.addIssue({ code: 'custom', message: 'authorization_run' });
@@ -91,9 +97,11 @@ const authorization = z.object({
   const ok = a.kind === 'fallback' ? a.covers.length > 0 && unique(a.covers) && a.binds.callSeq !== null : a.covers.length === 0 && a.binds.callSeq === null;
   if (!ok) ctx.addIssue({ code: 'custom', message: 'authorization_fallback' });
   if (a.consumedAt !== null && a.consumedAt < a.at) ctx.addIssue({ code: 'custom', message: 'authorization_time' });
+  const s = a.substitute;
+  if ((a.kind === 'audit_substitute') !== (s !== null) || (s && (a.binds.specDigest === null || (s.reason === 'safety_refusal' && s.after === null)))) ctx.addIssue({ code: 'custom', message: 'authorization_substitute' });
 });
+export type Authorization = z.infer<typeof authorization>;
 
-export const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
 export const usage = z.discriminatedUnion('availability', [
   z.object({ availability: z.literal('unavailable') }).strict(),
   z.object({ availability: z.literal('reported'), input: count, output: count, reasoning: count }).strict()
@@ -109,10 +117,13 @@ const dispatch = z.object({
   historyLength: count.positive(),        // 派單時 history 的筆數。時間只到秒，不能用來分辨同一秒內的先後
   specPath: file.nullable(),
   promptDigest: digest,                   // 工具產生的整段派單文字
+  level,                                  // 派單當時的級別
+  scopeSensitive: z.boolean(),            // 只由當時的政策與範圍計算，不含工作區改動
   boundaryClear: z.boolean(),             // 九項事實全為 no，且敏感路徑已有理由
   auditRequired: z.boolean(),             // A、B 級實作，或派單時上鎖的 C 級實作
   audit: count.positive().nullable(),     // 實作派單當時最後一筆設計審計
   confirms: count.positive().nullable(),  // 審計派單所確認的原審計
+  auditAuthorization: count.positive().nullable(),  // 放行替代審計者的授權；使用首選審計，或不是審計呼叫時為 null
   boundaryAuthorization: count.positive().nullable(),
   fallbackAuthorizations: z.array(count.positive()).max(2)
 }).strict();
@@ -135,7 +146,7 @@ export const findings = z.array(z.object({ id: text, severity: z.enum(['blocker'
   disposition: z.enum(['open', 'fixed', 'rejected', 'deferred']), reason: text.nullable() }).strict());
 export const notChecked = z.array(text).min(1);
 const audit = z.object({
-  id: count.positive(), callSeq: count.positive(), phase: z.enum(['design', 'post_implementation']), confirms: count.positive().nullable(),
+  id: count.positive(), callSeq: count.positive(), phase, confirms: count.positive().nullable(),
   specDigest: digest, scopeDigest: digest, policyDigest: digest, designDigest: digest, acceptanceDigest: digest.nullable(),
   authors: z.array(text).min(1), reviewer: text, findings, notChecked
 }).strict().superRefine((a, ctx) => {
@@ -146,14 +157,47 @@ const audit = z.object({
   if (!unique(a.findings.map(f => f.id))) ctx.addIssue({ code: 'custom', message: 'audit_finding_duplicate' });
 });
 export type Audit = z.infer<typeof audit>;
-/** 同一階段到目前為止仍未解決的 blocker。後一筆審計漏列、或只調低嚴重度，都不算解決。 */
-export function openBlockers(audits: readonly Audit[], phase: Audit['phase']): string[] {
-  const open = new Set<string>();
-  for (const f of audits.filter(a => a.phase === phase).flatMap(a => a.findings)) {
-    if (f.disposition === 'fixed' || f.disposition === 'rejected') open.delete(f.id);
-    else if (f.severity === 'blocker') open.add(f.id);
+/**
+ * 同一階段到目前為止仍未解決的意見，以及最先提出它的審計者。後一筆審計漏列、或只調低嚴重度，都不算解決。
+ * 任何審計者都能在核對後標 `fixed`；`rejected` 只有提出者本人有效，重列同一編號也不會取得這個權利，否則換一個審計者就能否決不利的意見。
+ */
+export function openFindings(audits: readonly Audit[], phase: Audit['phase'], counted: (f: Audit['findings'][number]) => boolean = f => f.severity === 'blocker'): Map<string, string> {
+  const open = new Map<string, string>();
+  for (const a of audits.filter(x => x.phase === phase)) for (const f of a.findings) {
+    const by = norm(a.reviewer);
+    if (f.disposition === 'fixed' || (f.disposition === 'rejected' && open.get(f.id) === by)) open.delete(f.id);
+    else if (f.disposition !== 'rejected' && counted(f) && !open.has(f.id)) open.set(f.id, by);
   }
-  return [...open];
+  return open;
+}
+export const openBlockers = (audits: readonly Audit[], phase: Audit['phase']): string[] => [...openFindings(audits, phase).keys()];
+
+type AuditCall = Pick<z.infer<typeof call>, 'seq' | 'role' | 'startedAt' | 'actor' | 'specDigest' | 'scopeDigest'> & { dispatch: Pick<z.infer<typeof dispatch>, 'auditAuthorization' | 'confirms'> };
+interface AuditTrail { id: string; authorizations: readonly Authorization[]; audits: readonly Audit[]; calls: ReadonlyArray<z.infer<typeof call>> }
+export const PHASE_OF = { audit: 'design', review: 'post_implementation' } as const;
+export const isAudit = (role: Role): role is keyof typeof PHASE_OF => role === 'audit' || role === 'review';
+/**
+ * 審計呼叫引用的授權是否成立。只看紀錄，派單前與落盤後共用；名單與適用範圍要讀政策，由 gate.ts 核對。
+ * 「授權先於派單」不在這裡重查：`consumedAt` 不早於授權時間，又必須等於第一次派單的時間。
+ * 確認審計可以對應改過的規格，但必須與原審計用同一筆授權，否則舊授權能借別人的審計略過規格摘要。首選審計兩端都是 null，走同一條規則。
+ */
+export function auditAuthorized(r: AuditTrail, c: AuditCall): boolean {
+  const { auditAuthorization: id, confirms } = c.dispatch, a = id === null ? null : r.authorizations[id - 1], origin = confirms === null ? null : r.audits[confirms - 1];
+  if (origin && r.calls[origin.callSeq - 1]?.dispatch.auditAuthorization !== id) return false;
+  if (a === null) return true;
+  return a?.kind === 'audit_substitute' && a.substitute !== null && isAudit(c.role) && a.substitute.phase === PHASE_OF[c.role] && sameActor(a.substitute.actor, c.actor)
+    && a.binds.workPackage === r.id && a.binds.scopeDigest === c.scopeDigest && (origin ? true : a.binds.specDigest === c.specDigest);
+}
+const sameActor = (a: AuditCall['actor'], b: AuditCall['actor']) => a.provider === b.provider && a.model === b.model
+  && JSON.stringify(Object.entries(a.options).sort()) === JSON.stringify(Object.entries(b.options).sort());
+/** 替代授權的使用次數以（授權、確認對象）分組：每組一筆，只有第一筆是服務故障時才能以相同內容重試一次。 */
+export function auditReused(calls: AuditTrail['calls'], c: AuditCall): boolean {
+  const { auditAuthorization, confirms } = c.dispatch;
+  if (auditAuthorization === null) return false;
+  const [first, ...more] = calls.filter(x => x.seq < c.seq && x.dispatch.auditAuthorization === auditAuthorization && x.dispatch.confirms === confirms);
+  if (!first) return false;
+  return more.length > 0 || first.outcome !== 'service_failure' || first.endedAt === null || first.endedAt > c.startedAt || first.specDigest !== c.specDigest || first.scopeDigest !== c.scopeDigest
+    || calls.some(x => x.seq > first.seq && x.seq < c.seq && x.role === c.role && x.outcome !== 'service_failure');
 }
 
 export const flakes = z.array(z.object({ test: text, failures: count.positive(), reruns: count.positive(), workPackage: wpId.nullable() }).strict());
@@ -164,7 +208,6 @@ const verification = z.object({
   capture: z.literal('runner'), environment: z.object({ node: text, npm: text, python: text }).strict(), files: count.nullable(), tests: count.nullable(), flakes
 }).strict().refine(v => v.endedAt >= v.startedAt, 'verification_time');
 
-const level = z.enum(['A', 'B', 'C']);
 const signals = z.array(z.object({ id: sigId, patchKeys: z.array(key) }).strict()).min(1);
 const expectations = z.array(z.object({ signal: sigId, denominator: text, expectedChange: text, noRegression: text, falsifier: text }).strict());
 const exposure = z.discriminatedUnion('mode', [z.object({ mode: z.literal('signals') }).strict(), z.object({ mode: z.literal('not_applicable'), reason: text }).strict()]);
@@ -244,6 +287,12 @@ export const WorkRecord = z.object({
   if (r.audits.some(a => roleOf(a.callSeq) !== (a.phase === 'design' ? 'audit' : 'review'))) fail('ref_call');
   if (r.verifications.some(v => roleOf(v.implementSeq) !== 'implement')) fail('ref_call');
   if (r.authorizations.some(a => a.binds.callSeq !== null && roleOf(a.binds.callSeq) !== 'implement')) fail('ref_call');
+  for (const { at: when, substitute: s } of r.authorizations) {
+    if (!s || s.after === null) continue;
+    const broke = r.calls[s.after - 1], wanted = s.reason === 'safety_refusal' ? ['safety_refusal'] : ['service_failure', 'unknown', 'cancelled'];
+    if (!broke || !isAudit(broke.role) || PHASE_OF[broke.role] !== s.phase) fail('ref_call');
+    else if (broke.endedAt === null || broke.endedAt > when || !wanted.includes(broke.outcome) || norm(broke.actor.model) === norm(s.actor.model)) fail('authorization_substitute');
+  }
   // 只核對這筆呼叫自身的一致性。與目前的規格、範圍或政策是否相同，由 gate 依「歷史」與「目前證據」分別判斷。
   if (r.calls.some((c, i) => {
     const d = c.dispatch, earlier = (id: number | null, phase: Audit['phase']) => { const a = id === null ? undefined : r.audits[id - 1]; return id === null || (a?.phase === phase && a.callSeq < c.seq); };
@@ -252,10 +301,14 @@ export const WorkRecord = z.object({
       || d.historyLength > r.history.length || (i > 0 && d.historyLength < r.calls[i - 1]!.dispatch.historyLength)
       || r.history[d.historyLength - 1]!.at > c.startedAt || (next !== undefined && next.at < c.startedAt)
       || (c.role !== 'implement' && (d.audit !== null || d.auditRequired)) || !earlier(d.audit, 'design')
-      || (c.role !== 'audit' && c.role !== 'review' && d.confirms !== null) || !earlier(d.confirms, c.role === 'audit' ? 'design' : 'post_implementation')
+      || !auditAuthorized(r, c)
+      || (!isAudit(c.role) && d.confirms !== null) || !earlier(d.confirms, c.role === 'audit' ? 'design' : 'post_implementation')
       || (boundary !== null && (c.role === 'design' || boundary?.kind !== 'boundary_change' || c.specDigest === null || boundary.binds.specDigest !== c.specDigest || boundary.binds.scopeDigest !== c.scopeDigest || boundary.at > c.startedAt))
       || (c.fallbackOf === null && d.fallbackAuthorizations.length > 0) || !unique(d.fallbackAuthorizations) || d.fallbackAuthorizations.some(id => r.authorizations[id - 1]?.kind !== 'fallback');
   })) fail('ref_dispatch');
+  // 授權在第一次派單時消耗，之後不改寫；重試與確認審計沿用同一筆。
+  if (r.authorizations.some(a => { const first = r.calls.find(c => c.dispatch.auditAuthorization === a.id); return first !== undefined && a.consumedAt !== first.startedAt; })) fail('ref_dispatch');
+  if (r.calls.some(c => auditReused(r.calls, c))) fail('authorization_reused');
   // 一筆授權只放行一次回退。
   if (!unique(r.calls.flatMap(c => [...new Set(c.dispatch.fallbackAuthorizations)]))) fail('authorization_reused');
   r.audits.forEach((a, i) => {

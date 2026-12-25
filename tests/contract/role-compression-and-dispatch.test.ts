@@ -267,10 +267,12 @@ describe('submission snapshot (role-compression design §3.3)', () => {
 
   it('shows in_flight while a submission runs and unknown_pending after an unrelated reply', async () => {
     const r = requests();
-    let release!: (value: unknown) => void;
-    const slow = judge({ attempts: { kind: 'unlimited' } }, ({ intent, challenge }) => new Promise(resolve => { release = () => resolve({ intent, challenge, status: 'accepted', completed: true }); }));
+    let release!: (value: unknown) => void, entered!: () => void;
+    const submitting = new Promise<void>(resolve => { entered = resolve; });
+    const slow = judge({ attempts: { kind: 'unlimited' } }, ({ intent, challenge }) => new Promise(resolve => { release = () => resolve({ intent, challenge, status: 'accepted', completed: true }); entered(); }));
     const work = r.request('R', { challenge: 'X', version: 'v1' }, slow, bytes('candidate'), noop);
-    await new Promise(resolve => setTimeout(resolve, 20));
+    // Wait for the submission to reach the judge, not for a time: under load a fixed wait ends before `release` is set.
+    await submitting;
     const during = r.submissionSnapshot('R', 'X', slow);
     expect(during).toMatchObject({ in_flight: true, unknown_pending: true, allowed: false, oracle_first: { eligible_now: false } });
     expect(during.reasons).toContain('pending same challenge');

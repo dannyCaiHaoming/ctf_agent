@@ -2,10 +2,10 @@
 // 被匯入時不執行任何命令；進入點是 run.mjs。只有 `record` 與 `verify` 會寫入，而且只經過 store.ts。
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { prepareCall, refetchCall } from './brief.js';
+import { auditorOf, prepareCall, refetchCall } from './brief.js';
 import { Context, LOCAL_DIR, recordFile, show, structureCode, structureProblems, utcSeconds, WP, type Result } from './context.js';
 import { digestOf, readInside, readRegular, sha256, WORK_DIR } from './digest.js';
-import { gate, ledgerRewrites, orphanProblems, STALE_CODES, type Problem } from './gate.js';
+import { gate, ledgerRewrites, orphanProblems, STALE_CODES, substituteAudits, type Problem } from './gate.js';
 import { DevloopError, Git } from './git.js';
 import { checkIndex } from './index-check.js';
 import { challengeNames, leakScan } from './leak.js';
@@ -137,7 +137,7 @@ function runBrief(ctx: Context, command: Extract<Command, { name: 'brief' }>, no
   const { call, text } = prepared;
   if (!command.json) return { code: 0, lines: [text] };
   const { specDigest, scopeDigest, policyDigest, designDigest, bodyDigest, dispatch: { promptDigest } } = call;
-  return { code: 0, lines: [JSON.stringify({ target: call.actor, digests: { spec: specDigest, scope: scopeDigest, policy: policyDigest, design: designDigest, body: bodyDigest, prompt: promptDigest }, text }, null, 2)] };
+  return { code: 0, lines: [JSON.stringify({ target: call.actor, auditor: auditorOf(ctx.policy, record, call), digests: { spec: specDigest, scope: scopeDigest, policy: policyDigest, design: designDigest, body: bodyDigest, prompt: promptDigest }, text }, null, 2)] };
 }
 
 function runLeakScan(root: string): Result {
@@ -215,7 +215,7 @@ function runStatus(ctx: Context, json: boolean, now: Date): Result {
   const ledgers = signals.flatMap(s => attempt(s.id, () => ledgerRewrites(s.id, ctx.committedEvents(s.id), s.events)));
   const rows = records.map(record => {
     const problems = attempt(record.id, () => gate(record, ctx.facts(record), false));
-    return { id: record.id, state: record.state, level: record.level, blockedFrom: record.blocked?.from ?? null, stale: [...new Set(problems.map(p => p.code).filter(code => STALE_CODES.includes(code)))], problems };
+    return { id: record.id, state: record.state, level: record.level, blockedFrom: record.blocked?.from ?? null, substituteAudits: substituteAudits(record), stale: [...new Set(problems.map(p => p.code).filter(code => STALE_CODES.includes(code)))], problems };
   });
   // 本身有錯誤的紀錄已在上面列出，不再把它的事件當成找不到主人；紀錄自己報過的也不重複。
   const seen = new Set(rows.flatMap(row => row.problems.map(show)));
@@ -228,7 +228,8 @@ function runStatus(ctx: Context, json: boolean, now: Date): Result {
   return { code, report: true, lines: [
     `工作包 ${records.length}，訊號 ${signals.length}`,
     ...[...errors, ...ledgers].map(problem => `錯誤 ${show(problem)}`), ...notices.map(notice => `提醒 ${show(notice)}`),
-    ...rows.flatMap(row => [`${row.id} ${row.state}${row.blockedFrom ? `（自 ${row.blockedFrom}）` : ''} ${row.level}${row.stale.length ? ` 證據失效：${row.stale.join('、')}` : ''}`, ...row.problems.map(problem => `  ${show(problem)}`)]),
+    ...rows.flatMap(row => [`${row.id} ${row.state}${row.blockedFrom ? `（自 ${row.blockedFrom}）` : ''} ${row.level}${row.stale.length ? ` 證據失效：${row.stale.join('、')}` : ''}`,
+      ...row.substituteAudits.map(used => `  替代審計（${used.phase === 'design' ? '實作前' : '實作後'}）：${used.model}，理由 ${used.reason}，授權 #${used.authorization}`), ...row.problems.map(problem => `  ${show(problem)}`)]),
     ...locks.map(lock => `${lock.id} ${lock.locked ? '上鎖' : '未上鎖'}，未確認修補 ${lock.pendingPatches.length}`),
     ...waiting.map(item => `未曝露 ${item.id}：${item.days} 天`),
     `已曝露再現率 ${rate(measured.recurrence)}；未曝露存量 ${waiting.length}${waiting.length ? `，最長 ${Math.max(...waiting.map(item => item.days))} 天` : ''}；審計成立率 ${rate(measured.auditFixed)}`,

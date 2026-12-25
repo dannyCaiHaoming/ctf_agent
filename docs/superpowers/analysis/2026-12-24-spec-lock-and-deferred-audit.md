@@ -48,7 +48,7 @@
 | U4 | 旁路 Observer：critic 不等交回，只讀最近數輪軌跡做輕量糾偏 | V23 診斷 §7.1-4 | 尚無規格；L4 的「不新增自動喚醒」也不利 | 監督只能發生在交回後，V23 整輪沒有中途復核 |
 | U5 | 角色契約更新：每微輪更新方向欄位、前提標來源且可被推翻、量測 Skill 載入後是否遵守 | V23 診斷 §7.2 | L5、L15 | 規則已知道要寫，但沒有空間寫進角色檔；也沒有新規格承接 |
 | U6 | 通用方法資產：環境與原語先行的盤點卡、多階段題先取得執行環境再深入的提醒 | V23 診斷 §7.3 | L15 | 這輪診斷列為跨題通用修復，但 V25／V26 都禁改 `product/`，沒有其他規格認領 |
-| U7 | 判別力投影與停損；有效實驗口徑 | V23 診斷 §7.1-2；V25 §1.3、§3.3 | L8、缺少門檻校準 | V25 只做出呼叫層級的 `jobsSinceLastHttpCall`；`http.batch` 全失敗仍會歸零，無法代表「對目標的實測」或「有效實驗」；87 個指紋不同的 job 仍不算停滯 |
+| U7 | 判別力投影與停損；有效實驗口徑 | V23 診斷 §7.1-2；V25 §1.3、§3.3 | L8、缺少門檻校準 | V25 只做出呼叫層級的 `jobsSinceLastHttpCall`；`http.batch` 全失敗仍會歸零，無法代表「對目標的實測」或「有效實驗」；87 個指紋不同的 job 仍不算停滯。V32 已再提供缺原語欄位、方向計數與跨 execution 的 `callsSinceLastHypothesis`；停損與有效實驗判定仍未做 |
 | U8 | V14 六項併發能力在出廠 profile 可用 | V14、V24 §5 | L2 | static-analyst 永遠預設停用；Critic 讀已結算未發布輸出預設拒絕，V17／V18／V23 均有讀取被拒樣本；非同步 job、隔離清點無法直接在出廠 profile 使用 |
 | U9 | V18 硬化預設與出廠 profile 可用：`family_and_outcome`、`maxRootContinuations` 的 `missing_text` 續跑、`solverTurnMaxJobs`、`verificationJobReserve`、`roleMaxOutputTokens` | V18 | L2 | 修好的行為只在專門改過的 run profile 生效；預設仍走舊行為（例如 root 只對 `length` 連續兩次續跑） |
 | U10 | V20 飽和收束保護進主 profile | V20 | L3 | 主評估 profile 沒有 `contextClosureMinOutputTokens`；壓縮失效或輸出額度被推理吃光時少一道保底 |

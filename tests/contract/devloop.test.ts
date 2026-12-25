@@ -9,7 +9,7 @@ import { fallbackProblems, gate, intersects, ledgerRewrites, orphanProblems, typ
 import { Git, type Ancestry } from '../../scripts/devloop/git.js';
 import { metrics, parseArgs, type Command } from '../../scripts/devloop/main.js';
 import { designOf, EDGES, lockOf, openBlockers, Signal, State, WorkRecord, type Audit, type Call } from '../../scripts/devloop/record.js';
-import { accepted, append, at, auditCall, audits, authorization, call, check, cli, codesOf, devloop, digest, edited, enter, exposure, facts, FILES, finding, git, h, installed, LAYERS, LEDGER, moved, NOW, patch, pin, POLICY, policy, put, RECORD, record, REPO, repository, review, reviewed, reviewedAs, run, save, SIG, signal, snapshot, SPEC, SPEC_PATH, sync, temp, until, V1, V2, WORKBOOK, WP1, WP2, yes, type Authorization, type Case, type Digests, type Edit, type Event } from './helpers/devloop-repo.js';
+import { accepted, append, at, auditCall, audits, authorization, call, check, cli, codesOf, credit, devloop, digest, edited, enter, exposure, facts, FILES, finding, git, h, installed, LAYERS, LEDGER, moved, NOW, patch, pin, POLICY, policy, put, RECORD, record, REPO, repository, review, reviewed, reviewedAs, run, save, SIG, signal, snapshot, SPEC, SPEC_PATH, sync, temp, until, V1, V2, WORKBOOK, WP1, WP2, yes, type Authorization, type Case, type Digests, type Edit, type Event } from './helpers/devloop-repo.js';
 
 // V29 §6.1：工作包紀錄、摘要、gate 與命令列。需要 Git 的案例都在臨時倉庫；共用的合成紀錄在 helpers/devloop-repo.ts。
 
@@ -362,7 +362,7 @@ describe('devloop gate: audits', () => {
     ];
     it.each(CHANGES)('refuses READY after changing: %s', (_label, edit) => expect(later(edit)).toEqual([design('design')]));
     it.each(CHANGES)('a confirming audit restores it: %s', (_label, edit) => {
-      const confirmed: Edit = r => { const designDigest = digestOf(designOf(r)), { seq } = auditCall(r, { designDigest }); r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, designDigest }); sync(r); };
+      const confirmed: Edit = r => { const designDigest = digestOf(designOf(r)), { seq } = auditCall(r, { designDigest }); r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, designDigest }); credit(r); sync(r); };
       expect(later(edit, confirmed).filter(code => code.startsWith('design_audit_invalid'))).toEqual([]);
     });
     it('the level is covered too; patchKeys are not, because they are filled in on landing', () => {
@@ -381,7 +381,7 @@ describe('devloop gate: audits', () => {
   it.each<[string, { specDigest?: string; policyDigest?: string }]>([['規格', { specDigest: S2 }], ['政策', { policyDigest: P2 }]])('redoing implementation and acceptance does not replace the audit after changing: %s', (_label, digests) => {
     for (const state of ['VERIFY', 'ACCEPTED_OFFLINE'] as const) expect(check(until(state, r => redone(r, digests)), facts(digests)), state).toContain(design('digest'));
   });
-  const confirm = (r: WorkRecord) => { const seq = auditCall(r, { specDigest: S2 }).seq; r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, specDigest: S2 }); };
+  const confirm = (r: WorkRecord) => { const seq = auditCall(r, { specDigest: S2 }).seq; r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, specDigest: S2 }); credit(r); };
   it('a confirming audit, then implementation, then acceptance passes; the other order does not', () => {
     const f = facts({ specDigest: S2 });
     for (const state of ['VERIFY', 'ACCEPTED_OFFLINE'] as const) {
@@ -576,7 +576,7 @@ describe('devloop gate: every dispatch is checked, not only the last one', () =>
     const raised = (edit: Edit = () => {}): Edit => r => {
       const [audit, implement] = r.calls as [Call, Call];
       r.calls = [{ ...structuredClone(implement), seq: 1, specDigest: null, actor: structuredClone(implementC) as Call['actor'], startedAt: at(2), endedAt: at(3) }, { ...audit, seq: 2 }, { ...implement, seq: 3 }];
-      r.audits[0]!.callSeq = 2; r.verifications[0]!.implementSeq = 3;
+      r.audits[0]!.callSeq = 2; r.verifications[0]!.implementSeq = 3; credit(r);
       edit(r);
     };
     it('keeps the earlier call as history once the first choice has done the work again', () => {
@@ -598,12 +598,12 @@ describe('devloop gate: every dispatch is checked, not only the last one', () =>
       Object.assign(r.calls[1]!, { policyDigest: P, outcome: 'service_failure', outcomeEvidence: 'x', workspace: { before: h('tree-0'), after: h('tree-0'), residue: 'clean' } });
       call(r, { policyDigest: P, actor: structuredClone(older.roles.implementFallback) as Call['actor'], fallbackOf: 2, priorOutcomeDisclosed: true, outcome: 'completed', outcomeEvidence: null, workspace: { before: h('tree-0'), after: h('tree-1'), residue: 'kept' } });
       const { seq } = auditCall(r, { policyDigest: POLICY });
-      r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, policyDigest: POLICY });
+      r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, policyDigest: POLICY }); credit(r);
       retry(r, { policyDigest: POLICY });
     };
     expect(dispatched(stale, { policies: new Map([[POLICY, policy], [P, older]]) })).toEqual([]);
     expect(dispatched(stale, { policies: new Map([[POLICY, policy], [P, policy]]) })).toEqual(['fallback_invalid:calls.2:F10']);
-    expect(dispatched(stale, { policies: new Map([[POLICY, policy]]) })).toEqual(['call_policy_unknown:calls.1', 'call_policy_unknown:calls.2']);
+    expect(dispatched(stale, { policies: new Map([[POLICY, policy]]) })).toEqual(['call_policy_unknown:calls.0', 'call_policy_unknown:calls.1', 'call_policy_unknown:calls.2']);
   });
 
   it('level A needs its boundary authorization before the dispatch, also when the level was set by hand', () => {
@@ -669,7 +669,7 @@ describe('devloop gate: fallback F1–F11', () => {
       serviceFailure(r);
       vary(r);
       const { seq } = append(r, clean, {});
-      r.audits.push({ ...valid, id: 2, callSeq: seq, ...renewed });
+      r.audits.push({ ...valid, id: 2, callSeq: seq, ...renewed }); credit(r);
       followed(r);
     }));
     it.each<[string, Edit, Partial<Audit>?]>([
@@ -679,7 +679,7 @@ describe('devloop gate: fallback F1–F11', () => {
       ['審計結束晚於回退開始', r => { r.calls[0]!.endedAt = '2026-12-26T00:06:01Z'; }], ['審計的是其他內容', r => { r.audits[0]!.specDigest = h('x'); r.calls[0]!.specDigest = h('x'); }],
     ])('refuses: %s', (_label, vary, renewed) => expect(late(vary, renewed)).toEqual(['fallback_invalid:calls.2:F6']));
     it('refuses: 漏列設計者', () => {
-      const r = fallback(x => { serviceFailure(x); designedBefore(x, at(3)); x.audits[0]!.authors = ['someone-else']; const { seq } = auditCall(x); x.audits.push({ ...x.audits[0]!, id: 2, callSeq: seq, authors: ['gemini-4-neon'] }); followed(x); });
+      const r = fallback(x => { serviceFailure(x); designedBefore(x, at(3)); x.audits[0]!.authors = ['someone-else']; const { seq } = auditCall(x); x.audits.push({ ...x.audits[0]!, id: 2, callSeq: seq, authors: ['gemini-4-neon'] }); credit(x); followed(x); });
       expect(check(r)).toEqual(['fallback_invalid:calls.3:F6']);
     });
     it('a valid one passes', () => expect(late(() => {})).toEqual([]));
@@ -957,7 +957,7 @@ describe('devloop gate: interruptions, retries and fallback at every level', () 
         S(['READY', 'IMPLEMENT'], 2); S(['DESIGN', 'AUDIT'], 3); S(['READY'], 4); S(['IMPLEMENT'], 5); S(['VERIFY'], 6);
         r.calls = [...early.map(c => ({ ...clone(c), startedAt: at(2), endedAt: at(2), specDigest: spec, scopeDigest: h('scope-0') })), { ...clone(late[0]!), seq: 3, scopeDigest }, ...(redo ? [{ ...clone(late[1]!), seq: 4, scopeDigest }] : [])];
         for (const c of r.calls.slice(0, 2)) pin(c, { historyLength: 6, auditRequired: spec !== null });
-        r.audits[0]!.callSeq = 3;
+        r.audits[0]!.callSeq = 3; credit(r);
         if (level === 'A') { r.authorizations = [authorization(r, 'boundary_change')]; }
       });
     };
@@ -1123,14 +1123,17 @@ describe('devloop gate: audits that were dispatched or recorded, required or not
 });
 
 describe('devloop in a repository: policy versions', () => {
-  it('a call made under a policy of an older structure is not guessed at', () => {
+  it.each([1, 2])('a call made under a policy of structure %i is not guessed at', schema => {
     const repo = repository(), path = 'scripts/devloop/policy.json', now = readFileSync(join(repo, path), 'utf8');
-    const old = JSON.stringify({ ...JSON.parse(now), schema: 1, version: 1, fallback: { levels: ['A', 'B'], from: 'implementAB', to: 'implementFallback' } });
+    const old = JSON.stringify({ ...JSON.parse(now), schema, version: schema, ...(schema === 1 ? { fallback: { levels: ['A', 'B'], from: 'implementAB', to: 'implementFallback' } } : {}) });
     put(repo, path, old); git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'old policy');
     put(repo, path, now);
     const { base } = digest(repo);
     accepted(repo, { base, edit: r => { r.calls[1]!.policyDigest = digestOf(JSON.parse(old)); } });
     expect(enter(repo, 'ACCEPTED_OFFLINE').lines).toEqual(['call_policy_unknown: calls.1', 'implement_stale: calls.1']);
+    // 審計呼叫也一樣，即使還沒有收錄。
+    accepted(repo, { base, edit: r => { const { seq } = auditCall(r, { policyDigest: digestOf(JSON.parse(old)) }); expect(seq).toBe(3); } });
+    expect(enter(repo, 'ACCEPTED_OFFLINE').lines).toEqual(['call_policy_unknown: calls.2', 'audit_unrecorded: calls.2']);
   });
 });
 
@@ -1149,7 +1152,7 @@ describe('devloop gate: accepted but not landed', () => {
     const r = back('DESIGN', x => {
       x.spec!.digest = S2;
       const { seq } = auditCall(x, { specDigest: S2, startedAt: at(10), endedAt: at(11) });
-      x.audits.push({ ...x.audits[0]!, id: 2, callSeq: seq, confirms: 1, specDigest: S2 });
+      x.audits.push({ ...x.audits[0]!, id: 2, callSeq: seq, confirms: 1, specDigest: S2 }); credit(x);
       const again = call(x, { specDigest: S2, startedAt: at(12), endedAt: at(13) }).seq;
       x.verifications.push({ ...x.verifications[0]!, id: 2, implementSeq: again, specDigest: S2, startedAt: at(14), endedAt: at(15) });
       moved(x, 16, 'AUDIT', 'READY', 'IMPLEMENT', 'VERIFY', 'ACCEPTED_OFFLINE');

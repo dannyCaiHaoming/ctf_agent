@@ -1254,7 +1254,9 @@ def window_truncated(index: RunIndex) -> bool | None:
 def diagnose_timing(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
     q.absorb(index.identity + index.state_problems + index.audit.problems + index.progress.problems + index.join_problems + index.call_problems)
     audit, progress = index.audit, index.progress
-    window = progress.events[-1]["t"] if progress.events else None
+    # The launcher books `model.usage` once OpenCode has closed and learning is done, so the run of them at the very end is no service time.
+    # Every other event counts, also one after the close: leaving those out would hide it. Truncation still compares the whole streams.
+    window = next((e["t"] for e in reversed(progress.events) if e["op"] != "model.usage"), None)
     truncated = window_truncated(index)
     if truncated is not False:
         q.note("window_truncated" if truncated else "window_unverified")

@@ -4,7 +4,7 @@ import type { ZodTypeAny, z } from 'zod';
 import { INPUT_LIMIT, prepareCall } from './brief.js';
 import { Context, LOCAL_DIR, parseJson, recordFile, show, signalFile, structureCode, structureProblems, utcSeconds, type Result } from './context.js';
 import { digestOf, readInside } from './digest.js';
-import { effectiveState, gate, periodOf, REWRITE_CODES, unrecordedAudits, type Problem } from './gate.js';
+import { authorsBefore, effectiveState, gate, periodOf, REWRITE_CODES, scopeSensitive, substituteProblems, unrecordedAudits, type Problem } from './gate.js';
 import { DevloopError } from './git.js';
 import { leakCodes } from './leak.js';
 import { AuditInput, AuthorizationInput, CallInput, consume, ExposureInput, Head, LandInput, lastTime, nextTransition, ResultInput, SpecInput, TransitionInput, withEvent, type Next } from './record-input.js';
@@ -107,7 +107,7 @@ const audit: Handler = (_ctx, record, input) => {
   const { callSeq, authors, findings, notChecked } = input as z.infer<typeof AuditInput>, found = record.calls[callSeq - 1];
   if (!found || (found.role !== 'audit' && found.role !== 'review')) return invalid('callSeq');
   if (found.outcome !== 'completed' || !unrecordedAudits(record, [found.role]).includes(found)) return state(`calls.${callSeq - 1}`);
-  const post = found.role === 'review', known = record.calls.filter(c => c.seq < callSeq && (c.role === 'design' || (post && c.role === 'implement' && c.outcome === 'completed'))).map(c => c.actor.model);
+  const post = found.role === 'review', known = authorsBefore(record, callSeq).map(a => a.model);
   const names = [...authors, ...known].filter((name, i, all) => all.findIndex(other => norm(other) === norm(name)) === i);
   // 摘要一律取自呼叫：派單之後內容若已改變，紀錄會如實顯示審計過期，而不是宣稱審計者看過新的內容。
   const { specDigest, scopeDigest, policyDigest, designDigest } = found;
@@ -117,8 +117,28 @@ const audit: Handler = (_ctx, record, input) => {
   }] }) };
 };
 
-const authorization: Handler = (ctx, record, input, now) => {
-  const { kind, evidence, covers, callSeq, run } = input as z.infer<typeof AuthorizationInput>, from = effectiveState(record), { scope, spec } = record;
+/** 替代審計的授權。資格不符時在寫入前拒絕：使用者同意一個必然不能用的人選沒有意義。 */
+const substituteAudit = (ctx: Context, record: WorkRecord, input: Extract<z.infer<typeof AuthorizationInput>, { kind: 'audit_substitute' }>, now: Date): Built | Failure => {
+  const from = effectiveState(record), { scope, spec } = record, { role, reason, after, evidence } = input, actor = ctx.policy.roles[role];
+  if (from !== 'AUDIT' && from !== 'POST_AUDIT') return state();
+  if (!scope) return state('scope');
+  if (!spec || ctx.spec(spec.path) !== spec.digest) return state('spec');
+  const problems = [
+    ...authorsBefore(record, record.calls.length + 1).filter(a => norm(a.model) === norm(actor.model)).map(a => ({ code: 'audit_self', at: a.at })),
+    ...substituteProblems(record, ctx.policy, { actor, after }, { level: record.level, sensitive: scopeSensitive(ctx.policy, scope) }).map(code => ({ code, at: 'role' }))
+  ];
+  if (problems.length > 0) return fail(1, ...problems);
+  return { decision: false, next: only({ ...record, authorizations: [...record.authorizations, {
+    id: record.authorizations.length + 1, kind: 'audit_substitute', at: utcSeconds(now), grantedBy: 'user', evidence, covers: [], run: null, consumedAt: null,
+    substitute: { phase: from === 'AUDIT' ? 'design' : 'post_implementation', actor, reason, after },
+    binds: { workPackage: record.id, specDigest: spec.digest, scopeDigest: digestOf(scope), callSeq: null }
+  }] }) };
+};
+
+const authorization: Handler = (ctx, record, raw, now) => {
+  const input = raw as z.infer<typeof AuthorizationInput>;
+  if (input.kind === 'audit_substitute') return substituteAudit(ctx, record, input, now);
+  const { kind, evidence, covers, callSeq, run } = input, from = effectiveState(record), { scope, spec } = record;
   const allowed: Record<typeof kind, () => boolean> = {
     boundary_change: () => ['DESIGN', 'AUDIT', 'READY', 'IMPLEMENT'].includes(from),
     fallback: () => from === 'IMPLEMENT',
@@ -130,7 +150,7 @@ const authorization: Handler = (ctx, record, input, now) => {
   if (kind === 'boundary_change' && (!spec || ctx.spec(spec.path) !== spec.digest)) return state('spec');
   if (kind === 'fallback') { const last = record.calls.filter(c => c.role === 'implement').at(-1); if (!last || last.seq !== callSeq || last.endedAt === null) return state('callSeq'); }
   return { decision: false, next: only({ ...record, authorizations: [...record.authorizations, {
-    id: record.authorizations.length + 1, kind, at: utcSeconds(now), grantedBy: 'user', evidence, covers, run, consumedAt: null,
+    id: record.authorizations.length + 1, kind, at: utcSeconds(now), grantedBy: 'user', evidence, covers, run, substitute: null, consumedAt: null,
     binds: { workPackage: record.id, specDigest: spec?.digest ?? null, scopeDigest: digestOf(scope), callSeq }
   }] }) };
 };

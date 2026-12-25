@@ -18,6 +18,8 @@
 | **流程控制（主控）與最終驗收** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }` | 界定任務與授權邊界、完成 §4 Step 0 根源審查並負責其結論、判定級別、派發各角色子任務、收斂審計意見、執行獨立無模型驗證、反洩露抽核與文件索引同步。實作由誰完成都不改變主控的驗收責任。 |
 | **方案設計** | Gemini 4 Neon | `providerInstanceId: "antigravity"`, `model: "gemini-4-neon"`, `options: { thought_level: "high" }` | 盤點實碼與契約現況、起草架構優化方案、精確改動清單與無模型契約測試清單；不直接修改檔案、不啟動容器或模型 run。 |
 | **獨立審計（實作前與實作後）** | Codex GPT 6.3 Astra | `providerInstanceId: "codex"`, `model: "gpt-6.3-astra"`, `options: { reasoningEffort: "high" }` | **唯讀把關**：核對方案與真實原始碼、架構不變條件（薄控制層、OpenCode 公開介面、最小權限、資料隔離）、邊界案例、既有測試衝突與過擬合風險；不修改任何檔案、不啟動容器或模型 run。何時必須審計見 [§4 的分級](#審計門檻與分級)。 |
+| **替代審計（須逐次授權）** | Gemini 4 Neon High | `providerInstanceId: "antigravity"`, `model: "gemini-4-neon"`, `options: { thought_level: "high" }` | 首選審計額度不足、服務不可用或安全拒絕，且使用者為該工作包的該階段授權時使用；可審敏感路徑與 C 級。它起草過的規格不能自己審。條件見 [§4 的替代審計](#替代審計)。 |
+| **最後替代審計（須逐次授權，只限非敏感 B 級）** | Claude Sonnet 5.6 | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`, `options: {}` | 前兩者都不可用時才申請。不審 A 級、敏感路徑與任何 C 級；審計能力未經量測，申請時須告知使用者。 |
 | **A、B 級實作** | Claude Opus 5.6 High | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-6"`, `options: { effort: "high" }` | 嚴格依定稿規格修改程式碼、新增／更新無模型契約測試、同步規格文件，並執行驗收命令 `npm run check`；不執行 `git commit`／`git push`，不執行任何真實求解 run 或目標連線。 |
 | **C 級實作** | Claude Sonnet 5.6 | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`, `options: {}` | 只改 C 級路徑，其餘限制與 A、B 級實作相同；發現需要碰到 B 級路徑時停下回報。 |
 | **實作回退** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }` | 任一級別的實作中斷，且 [§3.2](#32-回退條件) 的條件全部成立時啟用。規格、範圍、測試與驗收標準與原派單相同，限制也相同。 |
@@ -148,7 +150,7 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
 | B 級實作，九項事實全為 `no` | 重試一次，或依條件回退 | F1–F11 成立即回退，不詢問 |
 | A 級實作，以及 `productMethodAssets: yes` 的 B 級 | 重試一次；要回退須先取得授權 | 停下；取得 `boundary` 授權且其餘條件成立後回退 |
 | C 級實作 | 重試一次，或依條件回退 | F1–F11 成立即回退，不詢問 |
-| 方案設計、審計 | 重試一次，再失敗則停下 | 停下並詢問使用者；沒有預先授權的替代模型，主控不能兼任審計 |
+| 方案設計、審計 | 重試一次，再失敗則停下 | 停下並詢問使用者；沒有預先授權的替代模型，主控不能兼任審計。審計可由使用者依 [替代審計](#替代審計) 逐次授權名單中的模型 |
 | 實驗跑題、唯讀復盤 | 依原授權與剩餘預算決定 | 停下並詢問使用者；該角色的模型固定，見 [做題手冊 §2.3](multi-model-solving-workflow.md#23-服務故障降級-vs-供應商安全拒絕嚴格區分) |
 
 ### 3.4 處置步驟
@@ -229,6 +231,19 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
   - 採納的阻塞項直接修訂進定稿規格；
   - 若有設計取捨分歧，在定稿中明寫理由；高風險邊界分歧須先向使用者確認再動工。
 - 採納意見會改變規格，原審計對新內容失效：由同一審計者針對差異做一次確認審計，才進入實作。
+- 首選審計不可用時停下詢問使用者，不自行換模型。
+
+#### 替代審計
+
+名單、順位與適用範圍以 [`policy.json`](../scripts/devloop/policy.json) 的 `auditSubstitutes` 為準。名單只表示可以向使用者申請，不是預先授權；完整規則見 [V33 規格](superpowers/specs/2026-12-25-design-v33-development-workflow-governance.md) §2。
+
+- **何時可申請**：額度不足、服務不可用或安全拒絕。不能為了得到較好的結論而換審計者。
+- **授權範圍**：一筆授權只適用於一個工作包的一個階段、一個模型，以及當時的規格與範圍。它放行一次完整審計、其後的確認審計，以及服務故障後的一次重試。實作前與實作後各需一筆，必須在派單之前取得。
+- **授權不能解除的條件**：設計者、所有實作者（包括中斷的）與先前審計記下的作者都不能審；審計順序、未解決的 blocker 與摘要核對照舊。
+- **C 級的審計**：上鎖而必須送審，或自願送審，都只能用順位最高的替代者，不能用最後替代者。
+- **換審計者**：新的審計者做完整審計，不能接續別人的確認。前一位提出的 blocker 須以原編號處理：核對證據後可標 `fixed`；`rejected` 只有提出者本人有效。
+- **操作**：以 `record <WP-ID> authorization` 寫入，輸入為 `kind: "audit_substitute"`、`role`、`reason`、`after`（較高順位審計者中斷的呼叫編號，沒有派出過則為 `null`）與 `evidence`；再於 `brief` 與 `record call` 的輸入填 `auditAuthorization`。`brief --json` 的 `auditor` 列出順位較高者是否仍有資格。沒有工作包紀錄時，由主控依同一套規則核對並記錄授權。
+- **揭露**：規格驗收欄寫明審計模型、理由與「未經首選審計」。敏感工作建議在首選恢復後補做延遲覆核，由主控安排。
 
 #### 審計門檻與分級
 
@@ -266,7 +281,7 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
 2. **Diff 與合規抽核**：
    - 核對改動對準 Step 0 的根源：原失敗反例已有測試，原機制防止的問題仍有負向測試；若結論是取代，舊機制、設定鍵與角色檔說明已一併移除。
    - 檢查 `git status` 與 `git diff` 確認無未預期檔案、無單題名稱／解法／憑證洩露、無未授權變更（例如未追蹤的臨時檔）。
-   - 依 [分級表](#審計門檻與分級) 需要實作後審計時，必須在驗收通過後派發獨立審計（附 §2.1 聲明），審計者不得是實作模型；未完成不算驗收。
+   - 依 [分級表](#審計門檻與分級) 需要實作後審計時，必須在驗收通過後派發獨立審計（附 §2.1 聲明），審計者不得是設計或實作模型；未完成不算驗收。
 3. **文件與索引同步**：
    - 依 `docs/superpowers/README.md` 同步受影響的設計規格與索引狀態，明寫「已通過無模型確定性測試，真實模型行為收益尚未實測」（嚴格區分工程鏈路驗證與真實運行驗證）。
 4. **交付邊界**：
@@ -282,7 +297,7 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
 | `status [--json]` | 核對全部紀錄，列出失效的證據、再現鎖、未曝露清單，以及未完成的寫入與殘留的鎖 |
 | `gate <WP-ID> <狀態> [--input <檔案>]` | 轉移前預演，一次列出全部不通過的項目；`--input` 使用與 `record transition` 相同的輸入檔 |
 | `brief <WP-ID> --input <檔案>` | 派單前預演：核對事實、審計、回退與重試條件，通過才輸出派單文字 |
-| `record <WP-ID> <種類> [--input <檔案>]` | 寫入紀錄；種類為 `base`、`spec`、`call`、`result`、`audit`、`authorization`、`land`、`exposure`、`transition` |
+| `record <WP-ID> <種類> [--input <檔案>]` | 寫入紀錄；種類為 `base`、`spec`、`call`、`result`、`audit`、`authorization`（含替代審計）、`land`、`exposure`、`transition` |
 | `verify <WP-ID> [--flakes <檔案>]` | 執行 `npm run check` 並寫入驗收證據；驗收不能手寫 |
 | `digest [<WP-ID>] [--body <檔案>]` | 單獨查看各項摘要 |
 | `leak-scan`、`index --check` | 掃描題名、金鑰與家目錄；核對規格索引的狀態日期 |

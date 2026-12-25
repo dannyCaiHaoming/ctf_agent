@@ -33,7 +33,8 @@ function modelsIn(source: string): string[] {
 const bare = (model: string) => model.split('/').at(-1)!;
 
 const ROLE_ROWS: ReadonlyArray<readonly [string, keyof Policy['roles']]> = [
-  ['方案設計', 'design'], ['獨立審計（實作前與實作後）', 'audit'], ['A、B 級實作', 'implementAB'], ['C 級實作', 'implementC'], ['實作回退', 'implementFallback'],
+  ['方案設計', 'design'], ['獨立審計（實作前與實作後）', 'audit'], ['替代審計（須逐次授權）', 'auditSubstitute'], ['最後替代審計（須逐次授權，只限非敏感 B 級）', 'auditLastResort'],
+  ['A、B 級實作', 'implementAB'], ['C 級實作', 'implementC'], ['實作回退', 'implementFallback'],
 ];
 
 function modelDrift(p: Policy, files: Files): string[] {
@@ -261,8 +262,16 @@ describe('V29 workflow policy: file validation', () => {
     ['角色的未知欄位', value => { value.roles.audit.note = 'x'; }],
     ['缺少角色', value => { delete value.roles.implementC; }],
     ['空型號', value => { value.roles.audit.model = ' '; }],
-    ['較舊的結構版本', value => { value.schema = 1; }],
-    ['較新的結構版本', value => { value.schema = 3; }],
+    ['較舊的結構版本', value => { value.schema = 2; }],
+    ['較新的結構版本', value => { value.schema = 4; }],
+    ['名單多一項', value => { value.auditSubstitutes.push(value.auditSubstitutes[0]); }],
+    ['名單少一項', value => { value.auditSubstitutes.pop(); }],
+    ['名單調換順序', value => { value.auditSubstitutes.reverse(); }],
+    ['名單指向其他角色', value => { value.auditSubstitutes[0].role = 'implementAB'; }],
+    ['最後替代可審敏感路徑', value => { value.auditSubstitutes[1].sensitive = true; }],
+    ['兩個替代審計者是同一個模型', value => { value.roles.auditLastResort = value.roles.auditSubstitute; }],
+    ['替代審計者就是首選', value => { value.roles.auditSubstitute.model = ' GPT-6.3-Astra '; }],
+    ['主控換供應商名稱進入名單', value => { value.roles.auditSubstitute = { provider: 'other', model: 'another/DeepSeek-V4.1-Flash', options: {} }; }],
     ['內容版本不是正整數', value => { value.version = 0; }],
     ['缺少 C 級的回退來源', value => { delete value.fallback.from.C; }],
     ['多一個級別', value => { value.fallback.from.D = 'implementC'; }],

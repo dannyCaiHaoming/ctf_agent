@@ -10,6 +10,9 @@ export const POLICY_PATH = join(dirname(fileURLToPath(import.meta.url)), 'policy
 const text = z.string().trim().min(1);
 const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
 
+/** 去掉供應商前綴的型號。只比 provider 或完整型號，主控換一個供應商名稱就能進入審計名單。 */
+const bareModel = ({ model }: z.infer<typeof actor>): string => model.split('/').at(-1)!.trim().toLowerCase();
+
 // 結尾斜線表示整個目錄，否則是精確檔案。normalize('.') 等於自身，所以要另外拒絕。
 const isRulePath = (path: string): boolean => {
   const bare = path.endsWith('/') ? path.slice(0, -1) : path;
@@ -21,10 +24,16 @@ const pathRule = z.object({ path: z.string().refine(isRulePath, 'rule_path'), le
   .refine(rule => !rule.sensitive || rule.level === 'B', 'sensitive_level');
 
 export const Policy = z.object({
-  schema: z.literal(2), version: z.number().int().positive(),
+  schema: z.literal(3), version: z.number().int().positive(),
   // 驗收命令固定：verify 會執行它，只改資料不能換成別的腳本。
   install: text, acceptance: z.literal('npm run check'),
-  roles: z.object({ design: actor, audit: actor, implementAB: actor, implementC: actor, implementFallback: actor }).strict(),
+  roles: z.object({ design: actor, audit: actor, auditSubstitute: actor, auditLastResort: actor, implementAB: actor, implementC: actor, implementFallback: actor }).strict()
+    .refine(roles => new Set([roles.audit, roles.auditSubstitute, roles.auditLastResort, roles.implementFallback].map(bareModel)).size === 4, 'audit_models'),
+  // 首選審計不可用時，使用者可以逐次授權的替代者；順序就是順位。長度、順序與適用範圍都是 literal，理由與 fallback 相同。
+  auditSubstitutes: z.tuple([
+    z.object({ role: z.literal('auditSubstitute'), sensitive: z.literal(true) }).strict(),
+    z.object({ role: z.literal('auditLastResort'), sensitive: z.literal(false) }).strict()
+  ]),
   // 使用者已授權三個級別的首選實作模型回退到同一個設定。值都是 literal：再擴大或換對象是使用者的決定，不能只靠改資料達成。
   fallback: z.object({
     from: z.object({ A: z.literal('implementAB'), B: z.literal('implementAB'), C: z.literal('implementC') }).strict(),
@@ -37,6 +46,7 @@ export const Policy = z.object({
 export type Policy = z.infer<typeof Policy>;
 export type PathRule = Policy['paths'][number];
 export type Level = keyof Policy['fallback']['from'];
+export type SubstituteRole = Policy['auditSubstitutes'][number]['role'];
 /** 某級別的首選實作設定：非回退呼叫、F1 與派單都由此取得，不分處判斷「哪一級用哪個模型」。 */
 export const firstChoice = (policy: Policy, level: Level): Policy['roles']['implementAB'] => policy.roles[policy.fallback.from[level]];
 

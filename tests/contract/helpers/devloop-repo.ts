@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect } from 'vitest';
 import { digestOf, sha256, specDigest } from '../../../scripts/devloop/digest.js';
-import { boundaryClear, gate, lastAudit, type Facts } from '../../../scripts/devloop/gate.js';
+import { authorsBefore, boundaryClear, gate, lastAudit, scopeSensitive, type Facts } from '../../../scripts/devloop/gate.js';
 import { execute } from '../../../scripts/devloop/main.js';
 import { loadPolicy } from '../../../scripts/devloop/policy.js';
 import { designOf, WorkRecord, type Audit, type Call, type FactName, type Signal, type State } from '../../../scripts/devloop/record.js';
@@ -46,8 +46,8 @@ export function sync(r: WorkRecord, before = digestOf(designOf(r))): WorkRecord 
     const implement = c.role === 'implement', bound = r.authorizations.filter(a => a.kind === 'boundary_change' && c.specDigest !== null && a.binds.specDigest === c.specDigest && a.binds.scopeDigest === c.scopeDigest && a.at <= c.startedAt);
     c.dispatch = {
       historyLength: Math.max(1, r.history.filter(x => x.at <= c.startedAt).length), specPath: c.specDigest === null ? null : r.spec?.path ?? SPEC_PATH, promptDigest: h('prompt'),
-      boundaryClear: r.scope === null || boundaryClear(policy, r.scope), auditRequired: implement && r.level !== 'C' && !(r.level === 'B' && c.specDigest === null),
-      audit: implement ? lastAudit(r, 'design', c.seq)?.id ?? null : null, confirms: r.audits.find(a => a.callSeq === c.seq)?.confirms ?? null,
+      level: r.level, scopeSensitive: r.scope !== null && scopeSensitive(policy, r.scope), boundaryClear: r.scope === null || boundaryClear(policy, r.scope), auditRequired: implement && r.level !== 'C' && !(r.level === 'B' && c.specDigest === null),
+      audit: implement ? lastAudit(r, 'design', c.seq)?.id ?? null : null, confirms: r.audits.find(a => a.callSeq === c.seq)?.confirms ?? null, auditAuthorization: null,
       boundaryAuthorization: levelA && c.role !== 'design' ? bound.at(-1)?.id ?? null : null, fallbackAuthorizations: [], ...pinned.get(c)
     };
   }
@@ -69,7 +69,7 @@ export const SPEC = h('spec'), POLICY = h('policy');
 export type Authorization = WorkRecord['authorizations'][number];
 export const authorization = (r: WorkRecord, kind: Authorization['kind'], over: Partial<Omit<Authorization, 'binds'>> & { binds?: Partial<Authorization['binds']> } = {}): Authorization => ({
   id: 1, kind, at: at(kind === 'boundary_change' ? 2 : 6), grantedBy: 'user', evidence: '使用者確認', covers: kind === 'fallback' ? ['boundary'] : [], consumedAt: null,
-  run: kind === 'real_run' ? { purpose: '驗證', object: '合成對象', environment: '本機', provider: 'synthetic', model: 'synthetic', tokenBudget: 1, maxRuns: 1 } : null, ...over,
+  run: kind === 'real_run' ? { purpose: '驗證', object: '合成對象', environment: '本機', provider: 'synthetic', model: 'synthetic', tokenBudget: 1, maxRuns: 1 } : null, substitute: null, ...over,
   binds: { workPackage: r.id, specDigest: r.spec?.digest ?? null, scopeDigest: digestOf(r.scope), callSeq: kind === 'fallback' ? 2 : null, ...over.binds }
 });
 
@@ -77,10 +77,16 @@ export const authorization = (r: WorkRecord, kind: Authorization['kind'], over: 
 
 export const finding = (disposition: Audit['findings'][number]['disposition'], over: Partial<Audit['findings'][number]> = {}): Audit['findings'][number] =>
   ({ id: 'B1', severity: 'blocker', ref: 'scope', claim: '合成', disposition, reason: ['rejected', 'deferred'].includes(disposition) ? '理由' : null, ...over });
+/** 手寫的審計照工具收錄時的方式補上先前的實作者與已知作者；預設為最後一筆。 */
+export const credit = (r: WorkRecord, id = r.audits.length) => {
+  const audit = r.audits[id - 1]!;
+  audit.authors = [...new Set([...audit.authors, ...authorsBefore(r, audit.callSeq).map(a => a.model)])];
+};
 /** 第二筆起各有自己的審計呼叫：重用同一次呼叫不是有效紀錄。 */
 export const audits = (r: WorkRecord, ...list: Array<Partial<Audit>>) => {
   const first = r.audits[0]!;
   r.audits = list.map((over, i) => ({ ...first, id: i + 1, callSeq: i === 0 ? first.callSeq : auditCall(r).seq, ...over }));
+  list.forEach((over, i) => { if (i > 0 && !over.authors) credit(r, i + 1); });
 };
 
 // ---------- 帳本 ----------

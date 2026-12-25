@@ -1,9 +1,9 @@
 // 派單前的檢查與派單文字（V31 §2.3）。`brief` 與 `record call` 共用 `prepareCall()`：前者丟棄結果，後者寫入。
 // 只產生文字與下一份紀錄，不寫檔、不派單。任何檢查不成立時只回錯誤碼，不回傳任何一段文字。
-import { designOf, openBlockers, WorkRecord, type Audit, type Call, type FactName, type Role, type State } from './record.js';
+import { auditAuthorized, auditReused, designOf, isAudit, openFindings, PHASE_OF, WorkRecord, type Audit, type Call, type FactName, type Role, type State } from './record.js';
 import { LOCAL_DIR, recordFile, structureCode, structureProblems, utcSeconds, type Context } from './context.js';
 import { canonical, digestOf, readInside, sha256 } from './digest.js';
-import { boundaryClear, effectiveState, factProblems, gate, lastAudit, lockedSignals, sameWork, settingsKept, unrecordedAudits, type Problem } from './gate.js';
+import { authorsBefore, boundaryClear, effectiveState, factProblems, gate, lastAudit, lockedSignals, rankOf, sameWork, scopeSensitive, settingsKept, substituteProblems, unrecordedAudits, type Problem } from './gate.js';
 import { DevloopError } from './git.js';
 import { leakCodes, textLeaks } from './leak.js';
 import { firstChoice } from './policy.js';
@@ -52,8 +52,6 @@ export function dispatchFacts(record: WorkRecord, role: Role, authorization: num
 
 // ---------- 文字 ----------
 
-const PHASE_OF = { audit: 'design', review: 'post_implementation' } as const;
-const isAudit = (role: Role): role is 'audit' | 'review' => role === 'audit' || role === 'review';
 const list = (items: readonly string[]) => items.length > 0 ? items.map(item => `\`${item}\``).join('、') : '無';
 
 /** 這次派單必須揭露的前次結果：回退的來源，或同一工作中剛發生的服務故障。 */
@@ -63,10 +61,13 @@ function priorOf(record: WorkRecord, call: Pick<Call, 'seq' | 'role' | 'fallback
   return last?.outcome === 'service_failure' && sameWork(record, last, call) ? last : undefined;
 }
 
-/** 尚未解決的 blocker，附最後一次寫下的主張。是否解決由 `openBlockers()` 判斷，派單列出的與 `gate` 要求的才會是同一份。 */
-function blockersOf(audits: readonly Audit[], phase: Audit['phase']): string[] {
+/** 尚未解決的 blocker，附最後一次寫下的主張。是否解決由 `openFindings()` 判斷，派單列出的與 `gate` 要求的才會是同一份。 */
+function blockersOf(audits: readonly Audit[], phase: Audit['phase'], reviewer: string): string[] {
   const all = audits.filter(a => a.phase === phase).flatMap(a => a.findings);
-  return openBlockers(audits, phase).map(id => { const last = all.filter(f => f.id === id).at(-1)!; return `- ${id}（${last.ref}）：${last.claim}`; });
+  return [...openFindings(audits, phase)].map(([id, by]) => {
+    const last = all.filter(f => f.id === id).at(-1)!;
+    return `- ${id}（${last.ref}）：${last.claim}${by === norm(reviewer) ? '' : '（由其他審計者提出，只能標 fixed 或保留）'}`;
+  });
 }
 
 type Segment = readonly [name: 'statement' | 'header' | 'prior' | 'record' | 'body', text: string];
@@ -83,7 +84,7 @@ function compose(record: WorkRecord, call: Draft, sentences: readonly string[], 
   if (prior) segments.push(['prior', `前次結果：${prior.outcome}\n理由摘要：${prior.outcomeEvidence ?? '無'}\n你可以拒絕；拒絕時請說明理由。`]);
   const lines = [`規格：${call.dispatch.specPath === null ? '無' : `\`${call.dispatch.specPath}\``}`, `可寫入：${list(scope.write)}`, `可讀取：${list(scope.read)}`, `禁止碰觸：${list(scope.forbidden)}`, `驗收命令：\`${acceptance}\``];
   if (isAudit(role)) {
-    const phase = PHASE_OF[role], open = blockersOf(record.audits.filter(a => a.callSeq < call.seq), phase);
+    const phase = PHASE_OF[role], open = blockersOf(record.audits.filter(a => a.callSeq < call.seq), phase, call.actor.model);
     lines.push(`審計階段：${phase === 'design' ? '實作前' : '實作後'}`, `確認對象：${call.dispatch.confirms === null ? '無，本次為一般審計' : `第 ${call.dispatch.confirms} 筆審計`}`);
     lines.push(open.length > 0 ? `未解決的 blocker，須以同一編號逐項回覆：\n${open.join('\n')}` : '未解決的 blocker：無');
     lines.push('回覆欄位：每項意見的 `id`、`severity`（blocker／major／note）、`ref`、`claim`、`disposition`（open／fixed／rejected／deferred）、`reason`，以及沒有檢查的部分 `notChecked`。');
@@ -133,25 +134,51 @@ function authorizationProblems(record: WorkRecord, call: Pick<Call, 'fallbackOf'
   });
 }
 
+/** 派單檢查所需的部分。派單前還沒有完整的呼叫，重新取得時則取自已保存的那一筆。 */
+type Planned = Pick<Call, 'seq' | 'role' | 'startedAt' | 'actor' | 'specDigest' | 'scopeDigest'> & { dispatch: Pick<Call['dispatch'], 'confirms' | 'auditAuthorization' | 'level' | 'scopeSensitive'> };
+
+/**
+ * 替代審計的授權能否用在這筆派單。`consumedAt` 只在第一次派單時寫入：第一筆派單前必須為 null，重新取得時必須等於它的派單時間；
+ * 之後的重試與確認則必須早已消耗。
+ */
+function substituteDispatch(ctx: Context, record: WorkRecord, call: Planned, saved: boolean): Problem[] {
+  const id = call.dispatch.auditAuthorization;
+  if (id === null) return [];
+  const a = record.authorizations[id - 1], where = 'auditAuthorization', cited = record.calls.some(c => c.seq < call.seq && c.dispatch.auditAuthorization === id);
+  if (!a?.substitute) return [{ code: 'call_authorization', at: where }];
+  const consumed = cited ? a.consumedAt !== null && a.consumedAt <= call.startedAt : a.consumedAt === (saved ? call.startedAt : null);
+  return [
+    ...(consumed && auditAuthorized(record, call) ? [] : [{ code: 'call_authorization', at: where }]), ...(auditReused(record.calls, call) ? [{ code: 'authorization_reused', at: where }] : []),
+    ...substituteProblems(record, ctx.policy, a.substitute, { level: call.dispatch.level, sensitive: call.dispatch.scopeSensitive }).map(code => ({ code, at: where }))
+  ];
+}
+
 /** 派出後必然無法收錄或必然無效的審計，在派單前就拒絕；否則「先收錄才能繼續」會使工作包停住。 */
-function auditProblems(ctx: Context, record: WorkRecord, role: 'audit' | 'review', confirms: number | null, spec: ReturnType<typeof currentSpec>, before: number): Problem[] {
-  const out: Problem[] = [], { model } = ctx.policy.roles.audit, last = lastAudit(record, PHASE_OF[role], before);
+function auditProblems(ctx: Context, record: WorkRecord, call: Planned & { role: 'audit' | 'review' }, spec: ReturnType<typeof currentSpec>, saved: boolean): Problem[] {
+  const { role, seq: before, dispatch: { confirms }, actor: { model } } = call, out = substituteDispatch(ctx, record, call, saved), last = lastAudit(record, PHASE_OF[role], before);
   if (confirms !== null && (last?.id !== confirms || norm(last.reviewer) !== norm(model))) out.push({ code: 'call_confirms', at: 'confirms' });
   if (!record.spec) out.push({ code: 'audit_spec_missing', at: 'spec' });
   else if (record.spec.digest !== spec?.digest) out.push({ code: 'spec_changed', at: 'spec.digest' });
-  const authors = record.calls.filter(c => c.seq < before && (c.role === 'design' || (role === 'review' && c.role === 'implement' && c.outcome === 'completed')));
-  out.push(...authors.filter(c => norm(c.actor.model) === norm(model)).map(c => ({ code: 'audit_self', at: at(c.seq) })));
+  out.push(...authorsBefore(record, before).filter(a => norm(a.model) === norm(model)).map(a => ({ code: 'audit_self', at: a.at })));
   return out;
 }
 
-/** 派單前後都要成立的條件，不含完整的結構與 `gate`。`before` 是這筆呼叫的編號：它自己不能成為拒絕自己的理由。 */
-function dispatchProblems(ctx: Context, record: WorkRecord, role: Role, confirms: number | null, spec: ReturnType<typeof currentSpec>, before: number): Problem[] {
-  const out: Problem[] = record.state === STATE_OF[role] ? [] : [{ code: 'brief_state', at: 'state' }];
-  if (isAudit(role)) out.push(...auditProblems(ctx, record, role, confirms, spec, before));
+/** 派單前後都要成立的條件，不含完整的結構與 `gate`。只看編號較小的呼叫：這一筆自己不能成為拒絕自己的理由。 */
+function dispatchProblems(ctx: Context, record: WorkRecord, call: Planned, spec: ReturnType<typeof currentSpec>, saved: boolean): Problem[] {
+  const { role, seq: before, dispatch: { confirms } } = call, out: Problem[] = record.state === STATE_OF[role] ? [] : [{ code: 'brief_state', at: 'state' }];
+  if (isAudit(role)) out.push(...auditProblems(ctx, record, { ...call, role }, spec, saved));
   else if (confirms !== null) out.push({ code: 'call_confirms', at: 'confirms' });
   if (role !== 'design') out.push(...unrecordedAudits(record, ['audit', 'review'], before).map(c => ({ code: 'audit_unrecorded', at: at(c.seq) })));
   return out;
 }
+/** 這次審計由誰執行，以及順位更高的審計者是否被排除。只供主控查看，不寫進派單文字：文字送給審計者，而且日後要能逐字重現。 */
+export function auditorOf(policy: Context['policy'], record: WorkRecord, call: Call): { authorization: number | null; higherRanked: Array<{ role: string; model: string; eligible: boolean }> } | null {
+  if (!isAudit(call.role)) return null;
+  const { auditAuthorization: authorization } = call.dispatch, excluded = new Set(authorsBefore(record, call.seq).map(a => norm(a.model)));
+  const higher = authorization === null ? [] : rankOf(policy, call.actor)!.higher;
+  return { authorization, higherRanked: higher.map(({ role, actor: { model } }) => ({ role, model, eligible: !excluded.has(norm(model)) })) };
+}
+
 const leaks = (ctx: Context, segments: readonly Segment[]): Problem[] => segments.flatMap(([name, text]) => textLeaks(text, ctx.names()).map(code => ({ code: 'brief_leak', at: `${name}:${code}` })));
 
 export interface Prepared { next: WorkRecord; call: Call; text: string }
@@ -159,11 +186,12 @@ export interface Prepared { next: WorkRecord; call: Call; text: string }
 export function prepareCall(ctx: Context, record: WorkRecord, input: CallInput, now: Date): Prepared | Refused {
   const { role, fallbackOf, confirms } = input, { policy } = ctx, when = utcSeconds(now), seq = record.calls.length + 1, spec = currentSpec(ctx, record);
   if (lastTime(record) > when) return refuse([{ code: 'clock_backwards', at: 'history' }]);
-  const problems = dispatchProblems(ctx, record, role, confirms, spec, seq);
+  const { scope } = record, substitute = input.auditAuthorization === null ? undefined : record.authorizations[input.auditAuthorization - 1]?.substitute?.actor;
+  const actor = role === 'design' ? input.actor ?? policy.roles.design : isAudit(role) ? substitute ?? policy.roles.audit : fallbackOf === null ? firstChoice(policy, record.level) : policy.roles[policy.fallback.to];
+  const planned = { level: record.level, scopeSensitive: scope !== null && scopeSensitive(policy, scope), auditAuthorization: input.auditAuthorization, confirms };
+  const problems = dispatchProblems(ctx, record, { seq, role, startedAt: when, actor, specDigest: spec?.digest ?? null, scopeDigest: scope ? digestOf(scope) : '', dispatch: planned }, spec, false);
   if (input.actor && role !== 'design') problems.push({ code: 'call_actor', at: 'actor' });
-  const { scope } = record;
   if (!scope) return refuse([...problems, { code: 'need_scope', at: 'scope' }]);
-  const actor = role === 'design' ? input.actor ?? policy.roles.design : isAudit(role) ? policy.roles.audit : fallbackOf === null ? firstChoice(policy, record.level) : policy.roles[policy.fallback.to];
   const clear = boundaryClear(policy, scope), digests = { specDigest: spec?.digest ?? null, scopeDigest: digestOf(scope), policyDigest: ctx.policyDigest, designDigest: digestOf(designOf(record)) };
   problems.push(...authorizationProblems(record, { fallbackOf, ...digests }, clear, input.fallbackAuthorizations, when, null));
   // 屬 A 級的工作由宿主選取最後一筆綁定目前內容的授權；不由輸入指定，也不消耗。
@@ -181,12 +209,12 @@ export function prepareCall(ctx: Context, record: WorkRecord, input: CallInput, 
     settings: { switchPrompt: 'unknown', globalConfigChanged: 'unknown' }, workspace: { before: ctx.acceptance(), after: null, residue: null }, usage: { availability: 'unavailable' },
     dispatch: {
       historyLength: record.history.length, specPath: spec?.path ?? null, boundaryClear: clear, auditRequired: implement && (record.level !== 'C' || lockedSignals(record, ctx.signals.valid).length > 0),
-      audit: implement ? lastAudit(record, 'design', seq)?.id ?? null : null, confirms, boundaryAuthorization: boundary?.id ?? null, fallbackAuthorizations: [...input.fallbackAuthorizations]
+      audit: implement ? lastAudit(record, 'design', seq)?.id ?? null : null, ...planned, boundaryAuthorization: boundary?.id ?? null, fallbackAuthorizations: [...input.fallbackAuthorizations]
     }
   };
   const { segments, text, prior } = compose(record, draft, facts.sentences, policy.acceptance, body.text);
   const call: Call = { ...draft, priorOutcomeDisclosed: prior, dispatch: { ...draft.dispatch, promptDigest: sha256(text) } };
-  const next = consume({ ...record, calls: [...record.calls, call] }, input.fallbackAuthorizations, when);
+  const next = consume({ ...record, calls: [...record.calls, call] }, [...input.fallbackAuthorizations, ...(input.auditAuthorization === null ? [] : [input.auditAuthorization])], when);
   const parsed = WorkRecord.safeParse(next);
   if (!parsed.success) return refuse(structureProblems(parsed.error, recordFile(record.id)), structureCode(parsed.error));
   const found = [...gate(parsed.data, ctx.facts(parsed.data), false), ...leaks(ctx, segments)];
@@ -203,16 +231,18 @@ export function refetchCall(ctx: Context, record: WorkRecord, seq: number, path:
   const since = record.history.slice(dispatch.historyLength), state = record.history[dispatch.historyLength - 1]!.to;
   // 派單之後只容許停下詢問再回到原處；其他轉移都表示工作已經往前或重來。
   if (since.some(h => h.to !== 'BLOCKED_USER' && !(h.from === 'BLOCKED_USER' && h.to === state)) || effectiveState(record) !== state) problems.push(changed('history'));
-  problems.push(...dispatchProblems(ctx, record, role, dispatch.confirms, spec, seq), ...authorizationProblems(record, call, dispatch.boundaryClear, dispatch.fallbackAuthorizations, call.startedAt, call.startedAt));
+  problems.push(...dispatchProblems(ctx, record, call, spec, true), ...authorizationProblems(record, call, dispatch.boundaryClear, dispatch.fallbackAuthorizations, call.startedAt, call.startedAt));
   const facts = dispatchFacts(record, role, dispatch.boundaryAuthorization);
   if ('problems' in facts) problems.push(...facts.problems);
-  problems.push(...gate(record, ctx.facts(record), false));
+  // 審計設定不符由下面的 `actor` 回報，不再列一次缺少授權。
+  const auditor = isAudit(role) && dispatch.auditAuthorization === null ? ctx.policy.roles.audit : call.actor, swapped = canonical(call.actor) !== canonical(auditor);
+  problems.push(...gate(record, ctx.facts(record), false).filter(p => !(swapped && p.code === 'authorization_missing' && p.at === where)));
   const now: Array<[string, unknown, unknown]> = [
     ['specDigest', call.specDigest, spec?.digest ?? null], ['specPath', dispatch.specPath, spec?.path ?? null], ['scopeDigest', call.scopeDigest, digestOf(scope)],
     ['policyDigest', call.policyDigest, ctx.policyDigest], ['designDigest', call.designDigest, digestOf(designOf(record))]
   ];
-  // 審計設定平時在收錄後才由 `gate` 核對；重新取得的派單可以直接送出，所以要先核對。
-  if (isAudit(role)) now.push(['actor', canonical(call.actor), canonical(ctx.policy.roles.audit)]);
+  // `gate` 已核對每一筆審計呼叫，包括這一筆；上面濾掉它的 `authorization_missing`，在這裡改以 `brief_changed` 的 `actor` 回報，同一問題只列一次。
+  if (swapped) now.push(['actor', false, true]);
   // 工作區已改變，表示派單可能已開始執行，或內容已不同；兩者都不該再送一次。
   if (role === 'implement') now.push(['workspace', call.workspace.before, ctx.acceptance()]);
   problems.push(...now.filter(([, was, is]) => was !== is).map(([what]) => changed(what)));

@@ -1,6 +1,6 @@
 # V32：工作簿缺原語欄位、宿主方向計數與方向停滯機械訊號
 
-**狀態（2026-12-25）：已實作並通過無模型確定性測試（90 檔／3,502 項、typecheck、build、post-fix-verify self-test）；實作後獨立審計待補；真實模型行為與解題率收益尚未實測。**
+**狀態（2026-12-25）：已實作；實作後審計完成：0 Blocker、3 Major，其中 2 項程式問題待後續工作包；Step 0 與實作前審計 `unknown`；真實模型行為未驗證。**
 
 ## 0. 範圍、依據與 Non-Goals
 
@@ -84,3 +84,32 @@
 
 - 通過 `npm run check`（`typecheck`、`build` 與全套無模型確定性測試，含 `docs-lint` 與 `repo-boundaries`）及 `python3 -B -I tests/manual/post-fix-verify.py --self-test`。
 - 契約測試覆蓋：分層寫入驗證（含 Effect 同形、Zod 大小／型別／`accepted fields` 未知頂層鍵與 `opencode-v2-plugin.test.ts`）、UTF-16／code point 與孤立代理、同 `call_id` 重播（對照已落盤舊 JSON）與同一列兩項之審計／短列計數差、全路徑雙重去敏與合法短值膨脹／歷史注入跨 80 字邊界／異常歷史 base64 物件先解碼再雙清單去敏（兩種形狀與解碼後例外）／固定錯誤觀測點（`reason`／`detail.error`／`projectionFailures`／無新增進程列／故障 `callID`）／`recon.read` run-only／`freezeHandoff` 與 `learningInputs` Episode 草稿（雙標記覆蓋 `saveDraft`、`prepareEpisodeInput`、合成 `completed` Episode `store.read()` 逐頁解碼合併內容、1 MiB 臨界值與清洗例外中止）、長文 96／62／53 與短文 Critic 113／Solver 87 及跨題同 `sequence` 容量基準／跨題折疊／Critic 失效區保護／共用失敗決策基準／真短缺／壓力 delta、`host_facts` 四種增量與固定其他可見欄位之略去題負例、方向停滯訊號與無停損副作用對照，以及 TS／Python 審計相容與正文不外流。
+
+## 4. 審計處置
+
+本節由 [V33](2026-12-25-design-v33-development-workflow-governance.md) §3 補上，只記錄已查到的事實，不改變 V32 的程式。
+
+### 4.1 流程與證據
+
+- V32 在工作包流程之外完成，沒有工作包紀錄，也不補建：事後填寫的派單時間與摘要不會是真的。寫入範圍含 `apps/launcher/src/control/` 與 `apps/opencode-plugin/`，屬 B 級敏感，實作前後都須審計。
+- **Step 0 根源審查與實作前審計：`unknown`。** 本規格與索引中沒有找到紀錄。找到派單證據時再補連結，不事後推定。
+- **實作者：** 提交 `a38129ac` 的 Git 作者是倉庫維護者，只有 `Co-Authored-By` trailer 標示 Claude Opus 5.6。據此把 Opus 視為實作者而排除；trailer 不能證明各段程式由誰寫成。
+- **無模型驗收：** 實作時為 90 檔／3,502 項、typecheck、build 與 post-fix-verify self-test。
+
+### 4.2 實作後審計
+
+- **審計者：** Gemini 4 Neon，代替首選的 Codex GPT 6.3 Astra，**未經首選審計**。對象為提交 `a38129ac`。
+- **授權與獨立性：** 使用者於 2026-12-25 授權 Gemini 4 Neon 暫時擔任替代審計者。倉庫沒有本規格的起草紀錄，也查無 Gemini 參與 V32 的紀錄；倉庫內容無法證明全部起草對話，這是目前可取得的證據層級。
+- **結果：** 0 Blocker、3 Major、4 Note。
+
+| 編號 | 內容 | 處置 |
+| --- | --- | --- |
+| M1 | 工作簿容量順序倒置：為了放入新欄位，先壓短既有的 `facts` 與 `refuted` | 未修，另開工作包 |
+| M2 | 去敏不對稱：部分欄位沒有重新清洗，旗標樣式的來源也不一致；事後登記或只在 run 清單中的機密可能以明文輸出 | 未修，另開工作包，與 M1 分開列反例 |
+| M3 | 沒有 Step 0 與實作前審計的存檔，狀態也未揭露 | 已於本節與狀態行揭露；缺少的紀錄無法補回 |
+| N1 | 測試鎖定精確字元數 | 併入後續工作包評估 |
+| N2 | `recent` 清單的清洗時機 | 併入後續工作包，與 M2 一起核對 |
+| N3 | `scrubRecordMissingPrimitives` 的鍵可能衝突 | 併入後續工作包，先寫反例 |
+| N4 | U7 與 V23 診斷沒有註記 V32 | 已補註記 |
+
+沒有 blocker，但 M1、M2 修正前，本規格不視為審計通過。M1 表示 §2.2 的容量保證不足：它只保證不多丟列、不多折疊，沒有保證既有列不被多壓短。後續工作包屬 B 級敏感；Codex 恢復後，建議把這兩項修正一併做延遲覆核。

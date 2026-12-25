@@ -1,6 +1,6 @@
 # V33：開發流程治理（替代審計、V32 流程補齊、文件一致性與偶發測試）
 
-**狀態（2026-12-25）：已通過 Gemini 4 Neon 實作前差異確認，準備入庫實作；尚未實作；只處理開發流程，不改解題行為，不授權真實 run。**
+**狀態（2026-12-25）：已實作並通過無模型驗收（typecheck、build、npm test 93 檔／3,974 項）與 Gemini 4 Neon 實作後審計；只處理開發流程，不改解題行為，不授權真實 run。**
 
 ## 0. 範圍、依據與 Non-Goals
 
@@ -23,8 +23,8 @@
 | B1 審計沒有替代途徑 | `gate.ts` 的 `auditFaults()` 要求審計呼叫的 `actor` 與 `policy.roles.audit` 完全相同；`brief.ts` 的派單、重取與確認審計也直接取同一欄位。使用者改派模型時，唯一做法是改政策檔 | 設計缺口：獨立性規則和「指定哪個模型」被寫成同一個條件。Codex 額度是外部限制，工具修不了 | 替換：分開「誰有資格」與「這次由誰審」 |
 | B2 V32 未走工作包流程 | V32 改了 `control/` 與 `opencode-plugin/`，屬 B 級敏感；規格沒有 Step 0 紀錄與審計處置。實作後審計已在本規格起草後完成，但 V32 規格與索引仍寫待補 | 流程漏接。當時的工具不會主動發現「沒有建立工作包的改動」 | 記錄真實審計並揭露缺口，不補造紀錄 |
 | 文件矛盾 | V29 的驗收結果有一行說 `brief` 等仍為後續，與上一行及狀態行相反；V31 兩處以現在式寫「沒有任何紀錄」，但已有 `WP-20261225-01` | 文件問題：回填後沒有同步 | 逐處修正（§4） |
-| B5 `eval-diagnostics` 偶發失敗 | 被比較的兩個時間使用不同起點，而且服務窗的終點可能晚於引擎關閉（§5.1） | 量測定義問題；目前只有靜態證據 | 先重現，再修量測腳本 |
-| B5 `role-compression-and-dispatch` 偶發失敗 | 規格只記錄負載下失敗一次、單獨執行通過，沒有記錄是哪一項 | `unknown` | 只列探針，不修 |
+| B5 `eval-diagnostics` 偶發失敗 | 被比較的兩個時間使用不同起點，而且服務窗的終點可能晚於引擎關閉（§5.1） | 量測定義問題；已重現 | 已修正：只改量測腳本，保留原斷言 |
+| B5 `role-compression-and-dispatch` 偶發失敗 | 測試固定等 20 ms，負載下提交回呼還沒被呼叫（§5.2） | 測試等待條件問題；已重現 | 已修正：改等回呼事件，不改產品程式 |
 
 **考慮過但不採用的做法：**
 
@@ -180,7 +180,7 @@ export const AuthorizationInput = z.discriminatedUnion('kind', [
 - 任何合格的審計者都可以在核對證據後標 `fixed`。
 - `rejected` 只有提出者本人標記才有效。
 - 修改規格不會自動清除 blocker。解決方式只有兩種：由提出者標 `rejected`，或修訂後由任一合格審計者以原編號標 `fixed`。
-- `hasLockOpinion()` 使用同一規則：對其他審計者提出且仍未解決的 `root.lock` 意見標 `rejected`，不算已處置。
+- `hasLockOpinion()` 使用同一規則：對其他審計者提出且仍未解決的 `root.lock` 意見標 `rejected`，不算已處置。未解決的意見取自全部設計審計，包括確認審計以 `confirms` 跳過的中間審計。
 - `brief` 列出未解決的 blocker 時，若提出者不是這次的審計者，附註「只能標 `fixed` 或保留」。首選審計自己的派單文字不變。
 
 「前一順位是否真的不可用」工具無法證明，由使用者授權時判斷。同一模型拒絕後能否再次授權，也由使用者決定。
@@ -210,7 +210,7 @@ export const AuthorizationInput = z.discriminatedUnion('kind', [
 | 同上 | 沒有引用授權，而完整 `actor`（provider、model、options）不等於當時的首選設定 | `authorization_missing`，位置為該呼叫 |
 | `gate`，目前的審計 | 已收錄的審計無效 | `design_audit_invalid` 或 `post_audit_invalid`。既有的 `reviewer`、`actor` 原因不變，新增 `authorization` 與 `substitute` |
 
-同一筆呼叫已在「目前的審計」一列回報 `reviewer` 或 `actor` 時，不再回報 `authorization_missing`，既有斷言因此不變。
+同一筆呼叫已在「目前的審計」一列回報 `reviewer` 或 `actor`，或引用該審計的回退已回報 `fallback_invalid`（F6）時，不再回報 `authorization_missing`，既有斷言因此不變。其餘審計呼叫沒有別的檢查會看到，一律回報（V29 §4.3）。
 
 **`brief --json`** 新增中繼欄位，不寫進派單文字，也不進入 `promptDigest`：
 
@@ -303,16 +303,24 @@ M1、M2 與 N1–N3 涉及 `apps/launcher/src/workbook.ts` 與 `control/`，屬 
 
 ### 5.1 `eval-diagnostics`
 
-失敗的斷言是 `launcherClosedMs >= serviceWindowMs`。靜態讀碼得到兩個原因：
+失敗的斷言是 `launcherClosedMs >= serviceWindowMs`。原因有兩個，第 1 點已重現，第 2 點由讀碼得出：
 
 1. **終點不同。** `serviceWindowMs` 取 `progress.jsonl` 最後一個事件。收尾先標記 `opencode_closed`，再關閉 RPC、執行學習，最後才寫 `model.usage`。這些事件晚於引擎關閉，但 V13 定義服務窗時還不存在；它們由 V18 加入。
 2. **起點不同。** `opencode_closed` 從 `RunState` 建立時起算，`progress` 事件從較晚建立的 `AuditLog` 起算。平時這段差距掩蓋了第 1 點；收尾變慢時斷言就會失敗。
 
-若成立，啟用學習的 run 也會把學習時間算進 `serviceWindowMs` 與 `residualMs`，影響不限於測試。**目前沒有重現，也沒有量到數值：** 本機 `runs/` 沒有可用的 `progress.jsonl`。
+因此啟用學習的 run 也會把學習時間算進 `serviceWindowMs` 與 `residualMs`，影響不限於測試。對真實 run 的影響沒有量到數值：本機 `runs/` 沒有可用的 `progress.jsonl`。
 
-**步驟：**
+**重現（修正前）：**
 
-1. **先重現。** 在 Python self-test 建立一份在 `opencode_closed` 之後才寫入 `model.usage` 的紀錄；在 TypeScript 測試中以 spy 包住 `ExperienceStore.prototype.close` 或 `Server.prototype.close`，在 `opencode_closed` 與 `recordModelUsage()` 之間加入短延遲，呼叫原方法後還原，不改 `apps/`。兩者都應在修改前穩定失敗。若不失敗，停止修改，改記 `unknown` 並回報。
+| 方式 | `serviceWindowMs` | 比較對象 |
+| --- | --- | --- |
+| 未修改的基線，`npm run check` 自然失敗一次 | 3,685 | `launcherClosedMs` 3,678，差 7 ms |
+| TypeScript 測試，在關閉後加入 1,500 ms 延遲 | 5,074 | 關閉前最後一個事件 3,569 |
+| Python self-test，關閉後才寫入 `model.usage` | 905 | `launcherClosedMs` 157 |
+
+**作法：**
+
+1. **重現用的測試。** Python self-test 建立一份在 `opencode_closed` 之後才寫入 `model.usage` 的紀錄；`eval-diagnostics.test.ts` 以 spy 包住 `ExperienceStore.prototype.close`，在 `opencode_closed` 與 `recordModelUsage()` 之間加入延遲，呼叫原方法後還原，不改 `apps/`。兩者在修改前都失敗，並保留為回歸測試。
 2. **最小修正。** 只改 `tests/manual/post-fix-verify.py` 的 `diagnose_timing()`：服務窗取最後一個不屬於尾端 `model.usage` 的事件。
    - 只略過串流結尾連續的 `model.usage`；其他事件照算。
    - `window_truncated()` 仍以完整串流的最後序號比對，不改。
@@ -320,15 +328,26 @@ M1、M2 與 N1–N3 涉及 `apps/launcher/src/workbook.ts` 與 `control/`，屬 
 3. **原斷言保留，不加容差。** 在這個測試中，剩下的最後事件發生在關閉之前，而且起點較晚，數值只會更小。這個推論有兩個前提：系統時鐘沒有倒退；關閉後沒有其他事件。真實 run 中，極少數被拒的 RPC 事件可能晚於 `opencode_closed`；本輪不處理，也不略過這類事件。
 4. **同步 V13** 的 `serviceWindowMs` 定義，註明 V18 之後的差別。修正前後的報告不能直接比較這兩個欄位。
 
-`tests/manual/` 屬於 V28 的受審快照範圍，修改後舊快照會按設計失效，須在驗收欄說明。
+**驗證：** Python self-test 通過；`eval-diagnostics.test.ts` 連續執行 3 次，每次 2 項全部通過。
+
+**V28 受審快照：** `tests/manual/` 屬於受審快照範圍。這次修改 `post-fix-verify.py` 與它的 self-test，修改前建立的快照因此按 V28 的設計失效，不能沿用；需要時須重新建立並送審。
 
 ### 5.2 `role-compression-and-dispatch`
 
-現有紀錄沒有失敗的測試名稱，不能判斷原因。可能受負載影響的是多處 20、200 與 1000 ms 的短等待，部分在等待真實子程序。
+起草時沒有失敗的測試名稱，不能判斷原因，所以先以探針重現，再按失敗位置修正。探針不連線、不呼叫模型。
 
-- **探針：** 在固定的 CPU 負載下重複執行此檔 50 次，記錄失敗的測試名稱、斷言、耗時與負載設定。不連線、不呼叫模型。
-- **有失敗：** 按失敗位置另定修正。等待條件不明確時，改為等待可觀察的事件，不只加長時間。
-- **沒有失敗：** 記錄次數與負載，維持 `unknown`，不改測試。
+- **負載：** 14 核心，5 路並行加 10 個忙迴圈；1 分鐘平均負載的中位數約 19–21。
+- **重現：** 整檔執行 50 次，失敗 5 次，都是「shows in_flight while a submission runs and unknown_pending after an unrelated reply」，錯誤為 `release is not a function`，該測試耗時 36–49 ms。
+- **根因：** 測試送出提交後固定等 20 ms，就假定判題回呼已被呼叫。負載下回呼較晚進入，`release` 還沒賦值。這是測試的等待條件問題，不是產品缺陷。
+- **修正：** 回呼進入時通知測試，測試改等這個事件，不再等固定時間。輸入與斷言不變，沒有改動產品程式。
+- **驗證（相同負載）：**
+
+  | 執行方式 | 修正前 | 修正後 |
+  | --- | --- | --- |
+  | 整檔 50 次 | 失敗 5 次 | 全部通過 |
+  | 只跑該測試 40 次 | 失敗 28 次 | 全部通過 |
+
+- **範圍：** 只修已重現的這一處。同檔其他短等待在探針中沒有失敗，不改。
 - 之後任何一次偶發失敗都必須記下測試名稱；`verify` 的 `flakes` 欄位已能保存。
 
 ## 6. 已知限制與授權
@@ -349,7 +368,7 @@ M1、M2 與 N1–N3 涉及 `apps/launcher/src/workbook.ts` 與 `control/`，屬 
 | --- | --- | --- | --- |
 | 1 | 替代審計 | `scripts/devloop/` 的 `policy.json`、`policy.ts`、`record.ts`、`record-input.ts`、`record-write.ts`、`gate.ts`、`brief.ts`、`main.ts`；`tests/contract/` 的 `workflow-policy.test.ts`、`devloop.test.ts`、`devloop-write.test.ts`、`devloop-records.test.ts`；`tests/contract/helpers/devloop-repo.ts` 與 `devloop-fixtures/` 的 `accepted.json`、`blocked.json`；開發手冊；V29 §2.1、§3.2、§4.3、§5.1、§10、§12 | B，敏感 |
 | 2 | 其餘文件同步，包含 V32 的審計處置 | §4 其他各列、V32 規格、索引 | C |
-| 3 | `eval-diagnostics` 重現與修正；`role-compression` 探針 | `tests/manual/post-fix-verify.py` 與 self-test、`tests/contract/eval-diagnostics.test.ts`、V13 | B |
+| 3 | `eval-diagnostics` 與 `role-compression` 的重現與修正 | `tests/manual/post-fix-verify.py` 與 self-test、`tests/contract/eval-diagnostics.test.ts`、`tests/contract/role-compression-and-dispatch.test.ts`、V13 | B |
 
 - **`workflow-policy.test.ts`：** `ROLE_ROWS` 加入兩個替代角色；政策負向測試加入 `schema: 2`、`schema: 4`、名單長度與順序、模型重複。
 - **fixture：** 兩份含呼叫的 fixture 補 `dispatch` 新欄位；測試中手寫的審計若少列先前的實作者，補齊 `authors`。原案例的預期結果不改。
@@ -392,6 +411,7 @@ M1、M2 與 N1–N3 涉及 `apps/launcher/src/workbook.ts` 與 `control/`，屬 
 | Blocker 所有權 | Codex 提出，Gemini 重列 `open`，再由 Gemini 的確認審計標 `rejected` | 仍未解決 |
 | Blocker 所有權 | Gemini 漏列或降級；只改規格；Gemini 以原編號標 `fixed`；Codex 自己標 `rejected` | 前兩種未解決；後兩種解除 |
 | 上鎖意見 | Codex 的 `root.lock` 意見未解決，由 Gemini 標 `rejected` | `lock_audit_opinion` |
+| 上鎖意見 | Gemini 標 `fixed` 後，Codex 另提未解決的意見，Gemini 再以 `confirms` 確認自己較早的審計；兩者對調亦同 | `lock_audit_opinion` |
 | 換人 | Gemini 用 `confirms` 接續 Codex | `call_confirms` |
 | 回退 | 回退當時的設計審計為合法替代；為未授權替代 | F6 通過；不通過 |
 | 政策版本 | 審計呼叫引用 `schema: 2` 的政策，但尚未收錄 | `call_policy_unknown` |
@@ -425,7 +445,7 @@ M1、M2 與 N1–N3 涉及 `apps/launcher/src/workbook.ts` 與 `control/`，屬 
 - 進行期間政策改版兩次以上的工作包，舊審計呼叫可能與舊實作呼叫一樣回 `call_policy_unknown`。這是既有限制，V33 只是把它擴大到審計呼叫。
 - V32 的 M1、M2 尚未修正，影響工作簿內容完整性與去敏；V33 只揭露。
 - V32 的 Step 0 與實作前審計為 `unknown`；Gemini 未參與 V32 僅有 commit metadata 與使用者授權可佐證，倉庫無法證明全部起草對話。
-- `eval-diagnostics` 的原因經兩次靜態讀碼一致，但尚未重現；`role-compression-and-dispatch` 的原因為 `unknown`。
+- `eval-diagnostics` 與 `role-compression-and-dispatch` 都已重現並修正（§5）。前者對真實 run 數值的影響沒有量測。
 - 沒有核對 T3 目錄是否支援 Sonnet 的推理強度，沒有查詢遠端 CI，沒有執行真實 run，也沒有量測本流程是否減少返工。
 
 ## 11. 審計意見處置
@@ -465,6 +485,16 @@ M1、M2 與 N1–N3 涉及 `apps/launcher/src/workbook.ts` 與 `control/`，屬 
 
 **審計未涵蓋：** 未執行命令或測試，未查 T3 目錄，未逐行讀完 devloop 測試與 Python self-test，未查 CI。
 
+### 11.1 實作後審計（Gemini 4 Neon High，替代審計者）
+
+使用者因 Codex 額度不足授權 Gemini 4 Neon 擔任替代審計者；V33 由 Opus 起草與實作，Gemini 只做審計。首輪結果 0 Blocker、2 Major、4 Note：M1 `hasLockOpinion()` 的截取範圍可被手寫 `confirms` 跳過中間審計（已改為查看全部審計並補 3 案例）；M2 V33 規格 §1／§5.1／§10 的 `eval-diagnostics` 狀態矛盾與收尾同步（已修正並補 §12）；N1 `withoutRepeats` 措辭、N2 `brief.ts` 過時註釋、N4 `record authorization` 命令層測試已補。修正後主控重跑全套通過。另一相鄰既有缺口（同一審計者經手寫 `confirms` 跳過自己未解意見）不在本次審計範圍，列入後續工作包。
+
 ## 12. 實作與驗收結果
 
-尚未實作。完成後記錄：各批提交、測試數量、審計者與是否替代、偶發測試的重現數據、文件同步結果與未完成項目。
+- 提交：規格 `7ffb0e77`；實作與文件收尾為本提交（V33 實作 commit）。
+- 主控獨立驗收（2026-12-25）：`npm run check`（93 檔／3,974 項）、`npm run devloop -- status --json`（`WP-20261225-01` 無錯誤、`substituteAudits` 空）、`devloop -- leak-scan`、`devloop -- index --check`、`python3 -B -I tests/manual/post-fix-verify.py --self-test`、`git diff --check` 全部通過；未調高 lint 基線。
+- 替代審計政策：`policy.json` schema 3／version 3、Codex 仍首選、Gemini 4 Neon 第一替代（可審敏感路徑）、Claude Sonnet 5.6 最後替代（僅非敏感 B 級）、Opus 不列入；每次使用須使用者授權；所有作者／實作者獨立性、blocker 所有權、確認審計授權、重試與 `after` 規則依規格實作。
+- 偶發測試：`eval-diagnostics.test.ts:90` 已以 spy 重現並修正 `post-fix-verify.py` 的 `diagnose_timing()`（原斷言保留、未加容差）；`role-compression-and-dispatch.test.ts` 固定 20 ms 改等回呼事件（輸入與斷言不變），高負載下驗證通過。
+- V32 規格已補「審計處置」與誠實揭露（0 Blocker、3 Major、4 Note；Step 0／實作前審計 `unknown`；M1/M2 待後續工作包）；V29/V30/V31/V13/U7/V23/run-lifecycle 文件與索引已同步；修改 `tests/manual/` 會使舊 V28 受審快照按設計失效，需時重新建立。
+- 實作後審計：Gemini 4 Neon 首輪 0 Blocker、2 Major、4 Note，全部修復／補文件後重跑通過；本審計為替代審計，未經首選 Codex，依規格在文件揭露。
+- 邊界：未查遠端 CI、未授權真實 run、未校準 Sonnet 5.6（能力 unknown）、未使用真實工作包替代審計；V32 的 A3/A4 程式修正及同審計者確認跳過缺口屬後續工作包。

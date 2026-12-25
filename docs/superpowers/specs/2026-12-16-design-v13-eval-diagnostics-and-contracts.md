@@ -20,7 +20,7 @@ Non-Goals：
 
 `post-fix-verify.py check --diagnostics` 在既有報告之外附加 `diagnostics.timing`，預設關閉且不改變既有輸出。
 
-- `serviceWindowMs` 取最後有效 `progress.jsonl` 的 `elapsedMs`；`launcherClosedMs` 獨立取 `state/run.json` timeline 的 `opencode_closed`（缺則 `null`）。
+- `serviceWindowMs` 取最後有效 `progress.jsonl` 的 `elapsedMs`，但略過串流結尾連續的 `model.usage`；全部都是 `model.usage` 時為 `null`。V18 起宿主在引擎關閉、學習結束之後才寫這類事件，計入會把收尾時間當成服務時間（依 V33 §5.1 修正，修正前後的 `serviceWindowMs`、`coverageRatio` 與 `residualMs` 不能直接比較）。`windowTruncated` 仍比對完整串流；`launcherClosedMs` 獨立取 `state/run.json` timeline 的 `opencode_closed`（缺則 `null`）。
 - 模型區間以 audit `model.call` ↔ `model.settled` 的同 run `admitNo` 配對並核對 session/role，半開區間 `[call.t, settled.t)`；含失敗、incomplete、timeout，拒絕准入不計。
 - `sumDurationMs`、`completedCount/P50/P90Exclusive/Max`、`allMaxMs` 採 `settled.durationMs`；完成分位數只計 `outcome=completed`，P90 採 exclusive `(n+1)*p` 插值，排位越界為 `null`；`allMaxMs` 含全部 outcome。`unionMs` 取模型區間聯集；與 duration 差 >1ms 記問題碼。
 - 工具區間由 progress `tool.settled` 的 `elapsedMs - durationMs` 還原並合併；`toolOnlyMs` 為工具聯集扣除模型聯集；`residualMs = 觀察窗 - unionMs - toolOnlyMs`。越界不靜默裁切。

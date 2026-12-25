@@ -12,6 +12,7 @@ vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOrigin
 
 import { ControlService, type AuditRecord } from '../../apps/launcher/src/control-service.js';
 import { launch } from '../../apps/launcher/src/launch.js';
+import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { ProgressLedger, criticReviewOf, foldWorkbookAuditState, isRefutationReviewed, workbookAuditKey } from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { buildControlService } from './helpers/control-service-harness.js';
@@ -101,6 +102,22 @@ describe('V13 diagnostics read what the launcher writes', () => {
     expect(tools.byTool['workspace.write']).toMatchObject({ executeDenied: 0, registered: 1, settledOk: 1 });
 
     expect(termination).toMatchObject({ runStatus: 'deadline_exceeded', stopReason: 'deadline', terminalRole: 'coordinator', interruption: ['global_deadline'], retryEvents: 0, isolatedChildren: 0, authoritativeResult: 'no_submission' });
+  });
+
+  // V33 §5.1: `model.usage` is written after the engine has closed. A slow shutdown used to push the service window past the close.
+  it('work after the engine has closed is not service time, however long it takes', async () => {
+    const close = ExperienceStore.prototype.close, wait = new Int32Array(new SharedArrayBuffer(4));
+    const slow = vi.spyOn(ExperienceStore.prototype, 'close').mockImplementation(function (this: ExperienceStore) { Atomics.wait(wait, 0, 0, 1_500); return close.call(this); });
+    const dir = await launched({ wallClockMs: 3_000 }, async ({ handle }) => {
+      await handle('root', 'model.call', { agent: 'coordinator', provider: 'fake', model: 'model', messageID: 'u-root' });
+    });
+    expect(slow).toHaveBeenCalled();
+    const events = readFileSync(join(dir, 'progress.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { op: string; elapsedMs: number });
+    const { timing } = report(dir).diagnostics;
+    expect(events.at(-1)!.op).toBe('model.usage');
+    expect(timing).toMatchObject({ windowTruncated: false, serviceWindowMs: events.findLast(e => e.op !== 'model.usage')!.elapsedMs });
+    expect(timing.launcherClosedMs).toBeGreaterThanOrEqual(timing.serviceWindowMs);
+    expect(timing.unionMs + timing.toolOnlyMs + timing.residualMs).toBe(timing.serviceWindowMs);
   });
 });
 

@@ -132,6 +132,27 @@ def self_test_timing(root: Path) -> None:
     assert (t["completedP50Ms"], t["completedP90ExclusiveMs"], t["completedMaxMs"], t["allMaxMs"]) == (70, None, 80, 80), t
     assert all(d["quality"][s] == {"status": "complete", "problems": {}} for s in SECTIONS), d["quality"]
 
+    # V33: the launcher writes `model.usage` after OpenCode has closed and learning has finished. That bookkeeping is no service time.
+    def closed_late(label: str, *after: tuple[int, str]) -> dict[str, Any]:
+        r = run(label, (1, 0, 60))
+        for t, op in after:
+            r.log(t, op, "root", "coordinator", {})
+        return r.diagnose()
+
+    plain = closed_late("usage-none")["timing"]
+    d = closed_late("usage-after-close", (900, "model.usage"), (905, "model.usage"))
+    assert d["timing"] == plain and plain["serviceWindowMs"] == 120 and plain["launcherClosedMs"] == 157 and plain["residualMs"] == 60, d["timing"]
+    assert d["quality"]["timing"] == {"status": "complete", "problems": {}}, d["quality"]
+    # Only the run of them at the very end is left out: any other event after the close still counts, and so does what lies before it.
+    t = closed_late("usage-then-other", (900, "model.usage"), (910, "aborted"))["timing"]
+    assert t["serviceWindowMs"] == 910 and t["residualMs"] == 850, t
+    t = closed_late("other-then-usage", (910, "aborted"), (920, "model.usage"))["timing"]
+    assert t["serviceWindowMs"] == 910, t
+    r = run("usage-only")
+    r.audit, r.progress = [], []
+    r.log(5, "model.usage", "root", "coordinator", {})
+    assert r.diagnose()["timing"]["serviceWindowMs"] is None
+
     # The longest call failed: it is the overall maximum and no completed percentile. Outcomes may share one duration legitimately.
     t = run("failed-longest", (1, 0, 10), (2, 10, 110, {"outcome": "request_timeout"})).diagnose()["timing"]
     assert t["completedMaxMs"] == 10 and t["allMaxMs"] == 100 and t["completedCount"] == 1 and t["completedP50Ms"] == 10, t

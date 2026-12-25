@@ -286,6 +286,15 @@ Run 目錄大致長這樣：
 - 模型不能結束 run：`stop_and_report`、`stop_reason_code` 與 stop readiness 只是紀錄。每個 run 恰好寫一筆 `run.end`，其 `endReason` 由宿主計算，也寫入 `state/run.json`。`status=completed` 不代表解出，解出只看可信回執。
 - `checkBudget()` 只讀 SDK messages 觀測用量；`model-reliability.ts` 另外追蹤請求／串流逾時、provider retry、子會話失敗容忍度與隔離。子會話可被停止而 run 繼續，根會話失敗或超額失敗才停止整個 run。
 - 工作簿（`workbook.ts`、`experience-store.ts`）保留模型提出的 facts／hypotheses／refuted／questions／candidate，由宿主投影、去敏並標記證據出處；`progress.note` 是流程檢查點，不是成功的依據。
+- 宿主另外提供三組方向與節奏的計數，協助模型判斷是否該換方向。它們只看呼叫與工作簿紀錄，不代表有效實驗，本身也不觸發停止或收尾：
+
+  | 位置 | 來源與統計範圍 |
+  | --- | --- |
+  | `state.cadence` 與交回時的 `decisionFacts` | [`solver-lifecycle.ts`](../../apps/launcher/src/control/solver-lifecycle.ts)、[`control-facts.ts`](../../apps/launcher/src/control/control-facts.ts)；單一 `domain-solver` execution 內，自上次寫入 hypothesis 以來的實驗數，以及是否寫過 |
+  | `host_facts.challenges[].direction` | `control-facts.ts`；每題目前工作簿中 open 的 hypotheses 與 questions 數、缺少 `test` 或 `prediction` 的數量，以及標有 `missing_primitives` 的數量。超出容量時整題略去並計入 `omitted.direction` |
+  | `stagnation[]`（`progress.read` 與 `progress.md`） | [`stagnation.ts`](../../apps/launcher/src/progress/stagnation.ts)；整題、跨 execution 的事件統計，例如 `jobsSinceLastHttpCall`、`callsSinceLastHypothesis` 與 `hypothesisWritten`，可由歷史事件重算 |
+
+  欄位定義見 [V25](../superpowers/specs/2026-12-24-design-v25-direction-revisions-and-progress-cadence.md)、[V26](../superpowers/specs/2026-12-24-design-v26-direction-cadence-and-live-direction-counts.md) 與 [V32 §1](../superpowers/specs/2026-12-25-design-v32-direction-primitives-and-stagnation-signal.md)。
 - `completion.request` 只接受 coordinator 對明確 challenge/version 的請求；宿主重新核對固定候選位元組、Verifier 結果與平台／oracle 回執。只有權威 `accepted` 才能把整題記為 `solved`；未知結果要暫停，不可盲目重送。
 - 收尾寫出的 `state/run.json`、`evidence/*` 與 `progress.jsonl` 是除錯與驗收的主要入口；看 run 時先讀 `run.json` 的 `status`、`stopReason`、`timeline`、`rootResult`，再依 `control-audit.json`／`admissions.json`／`model-calls.json` 追單次事件。
 
