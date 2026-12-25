@@ -71,12 +71,12 @@ describe('progress ledger safe projection', () => {
     expect(two.fingerprint).toBe(one.fingerprint);
     const events = [
       { seq: 1, t: 1, at: startedAt + 1, sessionID: 'root', role: 'coordinator', op: 'model.call', allow: true, detail: { admitNo: 1, maxOutputTokens: 900, role: 'coordinator' } },
-      { seq: 2, t: 2, at: startedAt + 2, sessionID: 'solver', role: 'domain-solver', challengeId: 'mfw', op: 'tool.registered', allow: true,
-        detail: { callID: 'call-1', tool: 'job.run', challengeId: 'mfw', safeArgs: one.summary, argFingerprint: one.fingerprint, args: { argv: [SECRET, CANDIDATE] } } },
-      { seq: 3, t: 3, at: startedAt + 3, sessionID: 'solver', role: 'domain-solver', challengeId: 'mfw', op: 'tool.settled', allow: true,
+      { seq: 2, t: 2, at: startedAt + 2, sessionID: 'solver', role: 'domain-solver', challengeId: 'synthetic-case', op: 'tool.registered', allow: true,
+        detail: { callID: 'call-1', tool: 'job.run', challengeId: 'synthetic-case', safeArgs: one.summary, argFingerprint: one.fingerprint, args: { argv: [SECRET, CANDIDATE] } } },
+      { seq: 3, t: 3, at: startedAt + 3, sessionID: 'solver', role: 'domain-solver', challengeId: 'synthetic-case', op: 'tool.settled', allow: true,
         detail: { callID: 'call-1', tool: 'job.run', result: 'failed' } },
-      { seq: 4, t: 4, at: startedAt + 4, sessionID: 'solver', role: 'domain-solver', challengeId: 'mfw', op: 'tool.registered', allow: true,
-        detail: { callID: 'call-2', tool: 'job.run', challengeId: 'mfw', safeArgs: two.summary, argFingerprint: two.fingerprint } },
+      { seq: 4, t: 4, at: startedAt + 4, sessionID: 'solver', role: 'domain-solver', challengeId: 'synthetic-case', op: 'tool.registered', allow: true,
+        detail: { callID: 'call-2', tool: 'job.run', challengeId: 'synthetic-case', safeArgs: two.summary, argFingerprint: two.fingerprint } },
       { seq: 5, t: 5, at: startedAt + 5, sessionID: 'critic', role: 'recovery-critic', op: 'progress.note', allow: true,
         detail: { stage: 'recovery', route: 'redirect', summary: `blocked on ${CANDIDATE}`, blocker: 'same failed command', repeatedRoute: 'job.run:call-1', nextAction: 'inspect input encoding', capabilityGap: { kind: 'reference', detail: 'missing encoding note' } } },
       { seq: 6, t: 6, at: startedAt + 6, sessionID: 'root', role: 'coordinator', op: 'progress.note', allow: true,
@@ -90,7 +90,7 @@ describe('progress ledger safe projection', () => {
     expect(jsonl).not.toContain(SECRET);
     expect(jsonl).not.toContain(CANDIDATE);
     expect(jsonl).not.toContain('"args"');
-    expect(JSON.parse(jsonl.trim().split('\n')[1]!)).toMatchObject({ v: 1, seq: 2, role: 'domain-solver', challenge: 'mfw', kind: 'tool', status: 'started' });
+    expect(JSON.parse(jsonl.trim().split('\n')[1]!)).toMatchObject({ v: 1, seq: 2, role: 'domain-solver', challenge: 'synthetic-case', kind: 'tool', status: 'started' });
 
     const report = await readFile(join(dir, 'progress.md'), 'utf8');
     for (const heading of ['## Run 摘要', '## 停滯／重複訊號', '## Recovery Critic 判斷', '## Coordinator 決策', '## 能力缺口候選', '## 事件時間線', '## 證據索引']) expect(report).toContain(heading);

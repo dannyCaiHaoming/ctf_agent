@@ -3,19 +3,20 @@
 import { z } from 'zod';
 import { posix } from 'node:path';
 
-const text = z.string().trim().min(1).max(2000);
+// 匯出的子結構供 record-input.ts 重用：輸入檔與紀錄對同一欄位只有一種寫法。
+export const text = z.string().trim().min(1).max(2000);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
-const commit = z.string().regex(/^[0-9a-f]{40}$/);
+export const commit = z.string().regex(/^[0-9a-f]{40}$/);
 const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);  // Git 物件編號
 const at = z.string().datetime({ precision: 0 });       // UTC 到秒，例如 2026-12-25T00:00:00Z；固定長度，所以可直接比較字串
-const count = z.number().int().nonnegative();
-const wpId = z.string().regex(/^WP-\d{8}-\d{2}$/);
-const sigId = z.string().regex(/^SIG-[a-z0-9]+(?:-[a-z0-9]+)*$/);
+export const count = z.number().int().nonnegative();
+export const wpId = z.string().regex(/^WP-\d{8}-\d{2}$/);
+export const sigId = z.string().regex(/^SIG-[a-z0-9]+(?:-[a-z0-9]+)*$/);
 const key = z.string().regex(/^[A-Za-z0-9.-]+\/[a-z0-9-]+$/);  // <設計編號或工作包編號>/<短名>
 // normalize('.') 與 normalize('apps/') 都等於自身，所以 '.' 與結尾斜線要另外拒絕；'./**'、'apps//**' 去掉 '/**' 後也由此擋下。
 const isPath = (p: string) => p !== '' && p !== '.' && !p.startsWith('/') && !p.endsWith('/') && !/[\\*?\0]/.test(p)
   && posix.normalize(p) === p && p.split('/')[0] !== '..';
-const file = z.string().refine(isPath);
+export const file = z.string().refine(isPath);
 const pattern = z.string().refine(p => isPath(p.endsWith('/**') ? p.slice(0, -3) : p));  // 只收精確檔案或 dir/**
 const evidence = z.object({ text, refs: z.array(text) }).strict();
 // 沒有新證據只有 null 一種寫法；空的 refs 會看起來像有證據。
@@ -23,6 +24,8 @@ const newEvidence = z.object({ text, refs: z.array(text).min(1) }).strict().null
 const effect = z.enum(['changes_default', 'opt_in', 'adds_visibility', 'none']);
 const rootClass = z.enum(['implementation_error', 'premise_expired', 'design_direction', 'external_gap', 'insufficient_evidence']);
 const fact = z.enum(['no', 'yes', 'unknown']);
+const factName = z.enum(['boundaryChange', 'productMethodAssets', 'network', 'targetContact', 'challengeMaterials', 'realModelCalls', 'containers', 'credentials', 'realRun']);
+export type FactName = z.infer<typeof factName>;
 const unique = (xs: readonly unknown[]) => new Set(xs).size === xs.length;
 const norm = (name: string) => name.trim().toLowerCase();
 
@@ -69,14 +72,18 @@ const scope = z.object({
   taskKind: z.enum(['architecture', 'tooling', 'process_docs', 'readonly_analysis', 'data_processing', 'deploy_script']),
   facts: z.object({ boundaryChange: fact, productMethodAssets: fact, network: fact, targetContact: fact, challengeMaterials: fact,
     realModelCalls: fact, containers: fact, credentials: fact, realRun: fact }).strict(),
+  // 值為 yes 的事實各有一筆實際涉及的內容。缺少或多出由 gate 檢查，讓草稿仍可計算摘要。
+  factDetails: z.array(z.object({ fact: factName, detail: text }).strict()),
   boundaryRationale: text.nullable()
 }).strict();
 
+export const authorizationKind = z.enum(['boundary_change', 'fallback', 'real_run']);
+export const covers = z.array(z.enum(['boundary', 'settings']));
+export const runGrant = z.object({ purpose: text, object: text, environment: text, provider: text, model: text, tokenBudget: count.positive(), maxRuns: count.positive() }).strict();
 const authorization = z.object({
-  id: count.positive(), kind: z.enum(['boundary_change', 'fallback', 'real_run']), at, grantedBy: z.literal('user'), evidence: text,
+  id: count.positive(), kind: authorizationKind, at, grantedBy: z.literal('user'), evidence: text,
   binds: z.object({ workPackage: wpId, specDigest: digest.nullable(), scopeDigest: digest, callSeq: count.positive().nullable() }).strict(),
-  covers: z.array(z.enum(['boundary', 'settings'])),
-  run: z.object({ purpose: text, object: text, environment: text, provider: text, model: text, tokenBudget: count.positive(), maxRuns: count.positive() }).strict().nullable(),
+  covers, run: runGrant.nullable(),
   consumedAt: at.nullable()
 }).strict().superRefine((a, ctx) => {
   if ((a.kind === 'real_run') !== (a.run !== null)) ctx.addIssue({ code: 'custom', message: 'authorization_run' });
@@ -86,19 +93,35 @@ const authorization = z.object({
   if (a.consumedAt !== null && a.consumedAt < a.at) ctx.addIssue({ code: 'custom', message: 'authorization_time' });
 });
 
-const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
-const usage = z.discriminatedUnion('availability', [
+export const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
+export const usage = z.discriminatedUnion('availability', [
   z.object({ availability: z.literal('unavailable') }).strict(),
   z.object({ availability: z.literal('reported'), input: count, output: count, reasoning: count }).strict()
 ]);
+export const role = z.enum(['design', 'audit', 'implement', 'review']);
+export type Role = z.infer<typeof role>;
+export const termination = z.enum(['ended', 'cancel_confirmed', 'cancel_unconfirmed']);
+export const settings = z.object({ switchPrompt: z.enum(['none', 'not_accepted', 'accepted', 'unknown']), globalConfigChanged: fact }).strict();
+export const residue = z.enum(['clean', 'reverted', 'kept', 'unknown']);
+export const outcome = z.enum(['pending', 'completed', 'service_failure', 'safety_refusal', 'scope_violation', 'cancelled', 'incomplete', 'unknown']);
+/** 派單當時的判斷依據，之後不改寫。紀錄只存目前的範圍、審計與授權；事後才重算，會把後來的內容當成派單時看到的。 */
+const dispatch = z.object({
+  historyLength: count.positive(),        // 派單時 history 的筆數。時間只到秒，不能用來分辨同一秒內的先後
+  specPath: file.nullable(),
+  promptDigest: digest,                   // 工具產生的整段派單文字
+  boundaryClear: z.boolean(),             // 九項事實全為 no，且敏感路徑已有理由
+  auditRequired: z.boolean(),             // A、B 級實作，或派單時上鎖的 C 級實作
+  audit: count.positive().nullable(),     // 實作派單當時最後一筆設計審計
+  confirms: count.positive().nullable(),  // 審計派單所確認的原審計
+  boundaryAuthorization: count.positive().nullable(),
+  fallbackAuthorizations: z.array(count.positive()).max(2)
+}).strict();
 const call = z.object({
-  seq: count.positive(), role: z.enum(['design', 'audit', 'implement', 'review']), startedAt: at, endedAt: at.nullable(), actor,
-  specDigest: digest.nullable(), scopeDigest: digest, policyDigest: digest, bodyDigest: digest,
+  seq: count.positive(), role, startedAt: at, endedAt: at.nullable(), actor,
+  specDigest: digest.nullable(), scopeDigest: digest, policyDigest: digest, designDigest: digest, bodyDigest: digest, dispatch,
   fallbackOf: count.positive().nullable(), priorOutcomeDisclosed: z.boolean(),
-  outcome: z.enum(['pending', 'completed', 'service_failure', 'safety_refusal', 'scope_violation', 'cancelled', 'incomplete', 'unknown']),
-  outcomeEvidence: text.nullable(), termination: z.enum(['ended', 'cancel_confirmed', 'cancel_unconfirmed']).nullable(),
-  settings: z.object({ switchPrompt: z.enum(['none', 'not_accepted', 'accepted', 'unknown']), globalConfigChanged: fact }).strict(),
-  workspace: z.object({ before: digest, after: digest.nullable(), residue: z.enum(['clean', 'reverted', 'kept', 'unknown']).nullable() }).strict(),
+  outcome, outcomeEvidence: text.nullable(), termination: termination.nullable(), settings,
+  workspace: z.object({ before: digest, after: digest.nullable(), residue: residue.nullable() }).strict(),
   usage
 }).strict().superRefine((c, ctx) => {
   const pending = c.outcome === 'pending';
@@ -108,13 +131,13 @@ const call = z.object({
   if (c.endedAt !== null && c.endedAt < c.startedAt) ctx.addIssue({ code: 'custom', message: 'call_time' });
 });
 
+export const findings = z.array(z.object({ id: text, severity: z.enum(['blocker', 'major', 'note']), ref: text, claim: text,
+  disposition: z.enum(['open', 'fixed', 'rejected', 'deferred']), reason: text.nullable() }).strict());
+export const notChecked = z.array(text).min(1);
 const audit = z.object({
   id: count.positive(), callSeq: count.positive(), phase: z.enum(['design', 'post_implementation']), confirms: count.positive().nullable(),
   specDigest: digest, scopeDigest: digest, policyDigest: digest, designDigest: digest, acceptanceDigest: digest.nullable(),
-  authors: z.array(text).min(1), reviewer: text,
-  findings: z.array(z.object({ id: text, severity: z.enum(['blocker', 'major', 'note']), ref: text, claim: text,
-    disposition: z.enum(['open', 'fixed', 'rejected', 'deferred']), reason: text.nullable() }).strict()),
-  notChecked: z.array(text).min(1)
+  authors: z.array(text).min(1), reviewer: text, findings, notChecked
 }).strict().superRefine((a, ctx) => {
   if (a.authors.some(name => norm(name) === norm(a.reviewer))) ctx.addIssue({ code: 'custom', message: 'audit_self' });
   if ((a.phase === 'post_implementation') !== (a.acceptanceDigest !== null)) ctx.addIssue({ code: 'custom', message: 'audit_phase' });
@@ -133,11 +156,12 @@ export function openBlockers(audits: readonly Audit[], phase: Audit['phase']): s
   return [...open];
 }
 
+export const flakes = z.array(z.object({ test: text, failures: count.positive(), reruns: count.positive(), workPackage: wpId.nullable() }).strict());
 const verification = z.object({
   id: count.positive(), implementSeq: count.positive(), command: text, exitCode: z.number().int(), startedAt: at, endedAt: at,
   digestBefore: digest, digestAfter: digest, specDigest: digest.nullable(), scopeDigest: digest, policyDigest: digest,
-  capture: z.enum(['manual', 'runner']), environment: z.object({ node: text, npm: text, python: text }).strict(), files: count, tests: count,
-  flakes: z.array(z.object({ test: text, failures: count.positive(), reruns: count.positive(), workPackage: wpId.nullable() }).strict())
+  // 只由 verify 產生；取不到數量時為 null，不以 0 代替。
+  capture: z.literal('runner'), environment: z.object({ node: text, npm: text, python: text }).strict(), files: count.nullable(), tests: count.nullable(), flakes
 }).strict().refine(v => v.endedAt >= v.startedAt, 'verification_time');
 
 const level = z.enum(['A', 'B', 'C']);
@@ -145,16 +169,20 @@ const signals = z.array(z.object({ id: sigId, patchKeys: z.array(key) }).strict(
 const expectations = z.array(z.object({ signal: sigId, denominator: text, expectedChange: text, noRegression: text, falsifier: text }).strict());
 const exposure = z.discriminatedUnion('mode', [z.object({ mode: z.literal('signals') }).strict(), z.object({ mode: z.literal('not_applicable'), reason: text }).strict()]);
 
+export const observation = z.object({ question: text, metric: text, reopenWhen: text }).strict();
+export const blocked = z.object({ from: State, code: text, needs: text }).strict();
+// 第 n 筆對應 history 中第 n 次進入 EXPOSED，各自引用一筆授權。
+export const exposureEntry = z.object({ id: count.positive(), authorization: count.positive() }).strict();
+
 export const WorkRecord = z.object({
   schema: z.literal(1), id: wpId, title: text, state: State, level, signals,
-  root: root.nullable(), observation: z.object({ question: text, metric: text, reopenWhen: text }).strict().nullable(),
+  root: root.nullable(), observation: observation.nullable(),
   base: base.nullable(), scope: scope.nullable(), spec: z.object({ path: file, digest }).strict().nullable(),
   expectations, exposure: exposure.nullable(),
   authorizations: z.array(authorization), calls: z.array(call), audits: z.array(audit), verifications: z.array(verification),
-  blocked: z.object({ from: State, code: text, needs: text }).strict().nullable(),
+  blocked: blocked.nullable(),
   landed: z.object({ commit, at, verification: count.positive() }).strict().nullable(),
-  // 第 n 筆對應 history 中第 n 次進入 EXPOSED，各自引用一筆授權。
-  exposures: z.array(z.object({ id: count.positive(), authorization: count.positive() }).strict()),
+  exposures: z.array(exposureEntry),
   history: z.array(z.object({ at, from: State.nullable(), to: State, reason: text }).strict()).min(1)
 }).strict().superRefine((r, ctx) => {
   const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
@@ -211,12 +239,28 @@ export const WorkRecord = z.object({
   if (writers.some((c, i) => writers.slice(0, i).some(p => p.endedAt === null || p.endedAt > c.startedAt || p.termination === 'cancel_unconfirmed'))) fail('call_overlap');
   if (r.audits.some((a, i) => i > 0 && a.callSeq <= r.audits[i - 1]!.callSeq)) fail('audit_call_order');
   if ([r.audits, r.verifications, r.authorizations, r.exposures].some(list => list.some((x, i) => x.id !== i + 1))) fail('id_order');
-  const role = (seq: number) => r.calls[seq - 1]?.role;
-  if (r.calls.some(c => c.fallbackOf !== null && role(c.fallbackOf) !== 'implement')) fail('ref_call');
-  if (r.audits.some(a => role(a.callSeq) !== (a.phase === 'design' ? 'audit' : 'review'))) fail('ref_call');
-  if (r.verifications.some(v => role(v.implementSeq) !== 'implement')) fail('ref_call');
-  if (r.authorizations.some(a => a.binds.callSeq !== null && role(a.binds.callSeq) !== 'implement')) fail('ref_call');
+  const roleOf = (seq: number) => r.calls[seq - 1]?.role;
+  if (r.calls.some(c => c.fallbackOf !== null && roleOf(c.fallbackOf) !== 'implement')) fail('ref_call');
+  if (r.audits.some(a => roleOf(a.callSeq) !== (a.phase === 'design' ? 'audit' : 'review'))) fail('ref_call');
+  if (r.verifications.some(v => roleOf(v.implementSeq) !== 'implement')) fail('ref_call');
+  if (r.authorizations.some(a => a.binds.callSeq !== null && roleOf(a.binds.callSeq) !== 'implement')) fail('ref_call');
+  // 只核對這筆呼叫自身的一致性。與目前的規格、範圍或政策是否相同，由 gate 依「歷史」與「目前證據」分別判斷。
+  if (r.calls.some((c, i) => {
+    const d = c.dispatch, earlier = (id: number | null, phase: Audit['phase']) => { const a = id === null ? undefined : r.audits[id - 1]; return id === null || (a?.phase === phase && a.callSeq < c.seq); };
+    const boundary = d.boundaryAuthorization === null ? null : r.authorizations[d.boundaryAuthorization - 1], next = r.history[d.historyLength];
+    return (d.specPath === null) !== (c.specDigest === null)
+      || d.historyLength > r.history.length || (i > 0 && d.historyLength < r.calls[i - 1]!.dispatch.historyLength)
+      || r.history[d.historyLength - 1]!.at > c.startedAt || (next !== undefined && next.at < c.startedAt)
+      || (c.role !== 'implement' && (d.audit !== null || d.auditRequired)) || !earlier(d.audit, 'design')
+      || (c.role !== 'audit' && c.role !== 'review' && d.confirms !== null) || !earlier(d.confirms, c.role === 'audit' ? 'design' : 'post_implementation')
+      || (boundary !== null && (c.role === 'design' || boundary?.kind !== 'boundary_change' || c.specDigest === null || boundary.binds.specDigest !== c.specDigest || boundary.binds.scopeDigest !== c.scopeDigest || boundary.at > c.startedAt))
+      || (c.fallbackOf === null && d.fallbackAuthorizations.length > 0) || !unique(d.fallbackAuthorizations) || d.fallbackAuthorizations.some(id => r.authorizations[id - 1]?.kind !== 'fallback');
+  })) fail('ref_dispatch');
+  // 一筆授權只放行一次回退。
+  if (!unique(r.calls.flatMap(c => [...new Set(c.dispatch.fallbackAuthorizations)]))) fail('authorization_reused');
   r.audits.forEach((a, i) => {
+    // 確認對象在派單時就決定；收錄時才改，等於替審計者宣稱看過另一筆審計。
+    if (a.confirms !== (r.calls[a.callSeq - 1]?.dispatch.confirms ?? null)) return fail('audit_confirms');
     if (a.confirms === null) return;
     const origin = r.audits.slice(0, i).find(o => o.id === a.confirms);
     if (!origin || origin.phase !== a.phase || norm(origin.reviewer) !== norm(a.reviewer)) return fail('audit_confirms');
@@ -236,7 +280,7 @@ export const designOf = (r: Pick<WorkRecord, 'level' | 'signals' | 'root' | 'exp
   ({ level: r.level, signals: r.signals.map(s => s.id).sort(), root: r.root, expectations: r.expectations, exposure: r.exposure });
 
 // ---------- 訊號帳本 ----------
-const runRef = z.object({ date: z.string().date(), productCommit: commit, ordinal: count.positive(), configDigest: digest.nullable(),
+export const runRef = z.object({ date: z.string().date(), productCommit: commit, ordinal: count.positive(), configDigest: digest.nullable(),
   source: z.enum(['metadata.json', 'progress.jsonl', 'control-audit.json']), fields: z.array(text).min(1) }).strict();
 const event = z.discriminatedUnion('type', [
   z.object({ type: z.literal('patch'), key, order: count.positive(), at: z.string().date(), workPackage: wpId.nullable(), commits: z.array(commit), effect, summary: text }).strict(),

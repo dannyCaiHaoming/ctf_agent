@@ -16,5 +16,5 @@ if (!existsSync(loader) || !existsSync(join(modules, 'zod', 'package.json'))) {
   const { register } = await import(pathToFileURL(loader).href);
   register();
   const { main } = await import(pathToFileURL(join(here, 'main.ts')).href);
-  process.exitCode = main(process.argv.slice(2));
+  process.exitCode = await main(process.argv.slice(2));
 }

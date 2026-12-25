@@ -1,251 +1,149 @@
-// devloop 的命令列（V29 §5）。三個命令都唯讀：由人工編輯紀錄，這裡只檢查一致性並回報固定碼。
-// 被匯入時不執行任何命令；進入點是 run.mjs。
-import { readdirSync } from 'node:fs';
+// devloop 的命令列（V29 §5、V31 §2）。解析參數、選擇命令並決定結束碼；各命令的規則在各自的模組。
+// 被匯入時不執行任何命令；進入點是 run.mjs。只有 `record` 與 `verify` 會寫入，而且只經過 store.ts。
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ZodError, ZodIssue } from 'zod';
-import { attribute, digestOf, keepsEveryLine, landedAcceptance, readInside, readRegular, sha256, specDigest, WORK_DIR, Workspace, type Change } from './digest.js';
-import { gate, ledgerRewrites, orphanProblems, periodOf, STALE_CODES, type Facts, type Problem, type WorkspaceFacts } from './gate.js';
-import { DevloopError, Git, type TreeEntry } from './git.js';
-import { parsePolicy, type Policy } from './policy.js';
-import { designOf, DesignDraft, Draft, lockOf, Signal, State, WorkRecord } from './record.js';
+import { prepareCall, refetchCall } from './brief.js';
+import { Context, LOCAL_DIR, recordFile, show, structureCode, structureProblems, utcSeconds, WP, type Result } from './context.js';
+import { digestOf, readInside, readRegular, sha256, WORK_DIR } from './digest.js';
+import { gate, ledgerRewrites, orphanProblems, STALE_CODES, type Problem } from './gate.js';
+import { DevloopError, Git } from './git.js';
+import { checkIndex } from './index-check.js';
+import { challengeNames, leakScan } from './leak.js';
+import { CallInput, nextTransition, prefilled, TransitionInput } from './record-input.js';
+import { evaluateTransition, failed, KINDS, readInput, requireSettled, runRecord, runRecover, type Kind } from './record-write.js';
+import { designOf, DesignDraft, Draft, lockOf, State, WorkRecord, type Signal } from './record.js';
+import { heldLocks, orphans, pendingTransaction, type Probe } from './store.js';
+import { runVerify, type VerifyCommand, type VerifyOptions } from './verify.js';
 
-const SIGNAL_DIR = `${WORK_DIR}/signals`, SPEC_DIR = 'docs/superpowers/specs', LOCAL_DIR = '.devloop';
-const WP = /^WP-\d{8}-\d{2}$/, SIG = /^SIG-[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const POLICY_FILE = 'scripts/devloop/policy.json';
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 // ---------- 參數 ----------
 
 export type Command =
   | { name: 'status'; json: boolean }
-  | { name: 'gate'; id: string; target: State }
-  | { name: 'digest'; id?: string; body?: string };
+  | { name: 'gate'; id: string; target: State; input?: string }
+  | { name: 'digest'; id?: string; body?: string }
+  | { name: 'brief'; id: string; input: string; json: boolean }
+  | { name: 'brief'; id: string; call: number; body: string; json: boolean }
+  | { name: 'record'; id: string; kind: Kind; input?: string }
+  | { name: 'record'; recover: true }
+  | ({ name: 'verify' } & VerifyCommand)
+  | { name: 'leak-scan' }
+  | { name: 'index' };
+
+/** 位置參數與成對的選項。未知、重複或缺值的選項一律拒絕：看錯一個參數，就可能檢查了別的東西。 */
+function split(args: readonly string[], valued: readonly string[], flags: readonly string[] = []): { rest: string[]; options: Map<string, string> } | undefined {
+  const rest: string[] = [], options = new Map<string, string>();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!arg.startsWith('--')) { rest.push(arg); continue; }
+    const value = flags.includes(arg) ? '' : valued.includes(arg) ? args[++i] : undefined;
+    if (value === undefined || options.has(arg)) return undefined;
+    options.set(arg, value);
+  }
+  return { rest, options };
+}
+const WHOLE = /^[1-9]\d{0,5}$/;
 
 export function parseArgs(argv: readonly string[]): Command {
-  const [name, ...rest] = argv, usage = () => new DevloopError('usage');
-  if (name === 'status') {
-    if (rest.length > 1 || (rest.length === 1 && rest[0] !== '--json')) throw usage();
-    return { name, json: rest.length === 1 };
-  }
+  const [name, ...args] = argv, usage = () => new DevloopError('usage');
+  const need = (valued: readonly string[], flags: readonly string[], positions: number) => {
+    const found = split(args, valued, flags);
+    if (!found || found.rest.length !== positions) throw usage();
+    return found;
+  };
+  if (name === 'status') return { name, json: need([], ['--json'], 0).options.has('--json') };
   if (name === 'gate') {
-    const [id, state] = rest, target = State.safeParse(state);
-    if (rest.length !== 2 || !WP.test(id!) || !target.success) throw usage();
-    return { name, id: id!, target: target.data };
+    const { rest: [id, state], options } = need(['--input'], [], 2), target = State.safeParse(state), input = options.get('--input');
+    if (!WP.test(id!) || !target.success) throw usage();
+    return { name, id: id!, target: target.data, ...(input === undefined ? {} : { input }) };
   }
   if (name === 'digest') {
-    const out: Command = { name };
-    for (let i = 0; i < rest.length; i++) {
-      const arg = rest[i]!;
-      if (arg === '--body' && out.body === undefined && rest[i + 1] !== undefined) out.body = rest[++i]!;
-      else if (WP.test(arg) && out.id === undefined) out.id = arg;
-      else throw usage();
-    }
-    return out;
+    const found = split(args, ['--body']), id = found?.rest[0], body = found?.options.get('--body');
+    if (!found || found.rest.length > 1 || (id !== undefined && !WP.test(id))) throw usage();
+    return { name, ...(id === undefined ? {} : { id }), ...(body === undefined ? {} : { body }) };
   }
+  if (name === 'brief') {
+    const { rest: [id], options } = need(['--input', '--call', '--body'], ['--json'], 1), input = options.get('--input'), call = options.get('--call'), body = options.get('--body'), json = options.has('--json');
+    if (!WP.test(id!)) throw usage();
+    if (input !== undefined && call === undefined && body === undefined) return { name, id: id!, input, json };
+    if (input === undefined && call !== undefined && WHOLE.test(call) && body !== undefined) return { name, id: id!, call: Number(call), body, json };
+    throw usage();
+  }
+  if (name === 'record') {
+    if (args.length === 1 && args[0] === 'recover') return { name, recover: true };
+    const { rest: [id, kind], options } = need(['--input'], [], 2), input = options.get('--input'), known = KINDS.find(k => k === kind);
+    // 只有 `base` 沒有輸入：它的內容全部由宿主計算。
+    if (!WP.test(id!) || !known || (known === 'base') !== (input === undefined)) throw usage();
+    return { name, id: id!, kind: known, ...(input === undefined ? {} : { input }) };
+  }
+  if (name === 'verify') {
+    const { rest: [id], options } = need(['--flakes', '--timeout-minutes'], [], 1), flakes = options.get('--flakes'), minutes = options.get('--timeout-minutes') ?? '30';
+    if (!WP.test(id!) || !WHOLE.test(minutes) || Number(minutes) > 120) throw usage();
+    return { name, id: id!, minutes: Number(minutes), ...(flakes === undefined ? {} : { flakes }) };
+  }
+  if (name === 'leak-scan') { need([], [], 0); return { name }; }
+  if (name === 'index') { if (!need([], ['--check'], 0).options.has('--check')) throw usage(); return { name }; }
   throw usage();
-}
-
-// ---------- 結構錯誤 ----------
-
-/** Zod 的訊息會帶出收到的值，所以只用錯誤種類與欄位路徑；自訂訊息本來就是固定碼。 */
-function issueCode(issue: ZodIssue): string {
-  return issue.code === 'custom' && /^[a-z]+(?:_[a-z]+)*$/.test(issue.message) ? issue.message : `field_${issue.code}`;
-}
-function structureProblems(error: ZodError, file: string): Problem[] {
-  return error.issues.map(issue => {
-    // actor.options 的鍵由使用者填寫，也算內容；其他路徑片段都是固定欄位名或索引。
-    const path = issue.path.map((part, i) => issue.path[i - 1] === 'options' && typeof part === 'string' ? '?' : part).join('.');
-    return { code: issueCode(issue), at: path ? `${file}#${path}` : file };
-  });
-}
-
-// ---------- 讀取 ----------
-
-interface Loaded<T> { valid: Map<string, T>; raw: Map<string, unknown>; problems: Problem[] }
-
-/** 目錄不存在表示還沒有紀錄。出現不認得的項目時不略過，否則放錯位置的紀錄永遠不會被檢查。 */
-function listJson(root: string, dir: string, id: RegExp, allowedDirs: readonly string[]): { ids: string[]; problems: Problem[] } {
-  const parts = dir.split('/');
-  let entries;
-  try {
-    for (let i = 1; i <= parts.length; i++) {
-      const parent = parts.slice(0, i - 1).join('/');
-      const entry = readdirSync(join(root, parent), { withFileTypes: true }).find(e => e.name === parts[i - 1]);
-      if (!entry) return { ids: [], problems: [] };
-      if (!entry.isDirectory()) throw new DevloopError(entry.isSymbolicLink() ? 'file_symlink' : 'file_special', parts.slice(0, i).join('/'));
-    }
-    entries = readdirSync(join(root, dir), { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : 1);
-  } catch (error) { throw error instanceof DevloopError ? error : new DevloopError('file_unreadable', dir); }
-  const ids: string[] = [], problems: Problem[] = [];
-  entries.forEach((entry, index) => {
-    const name = entry.name.endsWith('.json') ? entry.name.slice(0, -'.json'.length) : '';
-    if (id.test(name)) ids.push(name);
-    // 不認得的檔名可能本身就帶有不該外流的名稱，只報位置。
-    else if (!(allowedDirs.includes(entry.name) && entry.isDirectory())) problems.push({ code: 'work_unexpected', at: `${dir}#${index + 1}` });
-  });
-  return { ids, problems };
-}
-
-function parseJson(bytes: Buffer, file: string): unknown {
-  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { throw new DevloopError('json_invalid', file); }
-}
-const recordFile = (id: string) => `${WORK_DIR}/${id}.json`, signalFile = (id: string) => `${SIGNAL_DIR}/${id}.json`;
-
-class Context {
-  readonly git: Git;
-  readonly workspace: Workspace;
-  readonly head: string;
-  readonly policy: Policy;
-  readonly policyDigest: string;
-  private readonly policyAt = new Map<string, readonly [digest: string, policy: Policy] | undefined>();
-  readonly signals: Loaded<Signal>;
-  readonly records: Loaded<WorkRecord>;
-  private headTree?: Map<string, TreeEntry>;
-  private accepted?: string;
-  private readonly byBase = new Map<string, { tree: Map<string, TreeEntry>; changes: Change[] }>();
-
-  constructor(readonly root: string) {
-    this.git = new Git(root);
-    this.head = this.git.head();
-    this.workspace = new Workspace(root, this.git);
-    const file = POLICY_FILE, bytes = readRegular(root, file);
-    if (!bytes) throw new DevloopError('file_missing', file);
-    const source = parseJson(bytes.content, file);
-    try { this.policy = parsePolicy(JSON.stringify(source)); } catch { throw new DevloopError('policy_invalid', file); }
-    this.policyDigest = digestOf(source);
-    this.signals = this.load(SIGNAL_DIR, SIG, [], signalFile, Signal);
-    this.records = this.load(WORK_DIR, WP, ['signals'], recordFile, WorkRecord);
-  }
-
-  private load<T extends { id: string }>(dir: string, id: RegExp, dirs: readonly string[], file: (id: string) => string, schema: { safeParse(value: unknown): { success: true; data: T } | { success: false; error: ZodError } }): Loaded<T> {
-    const listed = listJson(this.root, dir, id, dirs), out: Loaded<T> = { valid: new Map(), raw: new Map(), problems: listed.problems };
-    for (const name of listed.ids) {
-      let raw: unknown;
-      try { raw = parseJson(readInside(this.root, dir, file(name)), file(name)); } catch (error) {
-        if (!(error instanceof DevloopError)) throw error;
-        out.problems.push({ code: error.code, ...(error.at === undefined ? {} : { at: error.at }) });
-        continue;
-      }
-      out.raw.set(name, raw);
-      const parsed = schema.safeParse(raw);
-      if (!parsed.success) out.problems.push(...structureProblems(parsed.error, file(name)));
-      else if (parsed.data.id !== name) out.problems.push({ code: 'id_mismatch', at: file(name) });
-      else out.valid.set(name, parsed.data);
-    }
-    return out;
-  }
-
-  acceptance(): string { return this.accepted ??= this.workspace.acceptance(); }
-  tree(): Map<string, TreeEntry> { return this.headTree ??= this.git.tree(this.head); }
-  changesFrom(commit: string) {
-    const known = this.byBase.get(commit);
-    if (known) return known;
-    const tree = commit === this.head ? this.tree() : this.git.tree(commit), out = { tree, changes: this.workspace.changes(tree) };
-    this.byBase.set(commit, out);
-    return out;
-  }
-  /** HEAD 上的版本，由物件讀取，不經過工作區或過濾器。 */
-  committed(file: string): unknown {
-    const entry = this.tree().get(file);
-    return entry && parseJson(this.git.blob(entry.oid), file);
-  }
-  committedRecord(id: string): WorkRecord | null {
-    const raw = this.committed(recordFile(id));
-    if (raw === undefined) return null;
-    const parsed = WorkRecord.safeParse(raw);
-    // 無法與已提交的版本比對，就不能宣稱沒有改寫歷史。
-    if (!parsed.success) throw new DevloopError('committed_invalid', recordFile(id));
-    return parsed.data;
-  }
-  committedEvents(id: string): readonly unknown[] {
-    const raw = this.committed(signalFile(id));
-    if (raw === undefined) return [];
-    const parsed = Signal.safeParse(raw);
-    // 當成沒有事件，就會略過改寫檢查。
-    if (!parsed.success) throw new DevloopError('committed_invalid', signalFile(id));
-    return parsed.data.events;
-  }
-
-  /** 某個提交上的政策。查不到或不符合現行結構時不列為候選：相關呼叫會因政策不明而被拒，不猜測。 */
-  private committedPolicy(commit: string) {
-    if (!this.policyAt.has(commit)) {
-      const tree = commit === this.head ? this.tree() : this.git.resolve(commit) === undefined ? undefined : this.git.tree(commit), entry = tree?.get(POLICY_FILE);
-      let found: readonly [string, Policy] | undefined;
-      if (entry) try { const source = parseJson(this.git.blob(entry.oid), POLICY_FILE); found = [digestOf(source), parsePolicy(JSON.stringify(source))]; } catch { /* 不是有效政策 */ }
-      this.policyAt.set(commit, found);
-    }
-    return this.policyAt.get(commit);
-  }
-  private policies(record: WorkRecord): Map<string, Policy> {
-    const committed = [this.head, ...(record.base ? [record.base.commit] : [])].flatMap(commit => { const found = this.committedPolicy(commit); return found ? [found] : []; });
-    return new Map([...committed, [this.policyDigest, this.policy]]);
-  }
-  private landedContent({ landed, base }: WorkRecord): ReturnType<Facts['landedContent']> {
-    if (!landed || !base || this.git.resolve(landed.commit) === undefined) return null;
-    const earlier = base.entries.length > 0;
-    if (earlier && this.git.resolve(base.commit) === undefined) return { problem: { code: 'history_unavailable', at: 'base.commit' } };
-    const found = landedAcceptance(this.git.tree(landed.commit), earlier ? this.git.tree(base.commit) : new Map(), base.entries);
-    return 'conflict' in found ? { problem: { code: 'landed_content', at: found.conflict } } : found;
-  }
-
-  spec(path: string): string { return specDigest(readInside(this.root, SPEC_DIR, path).toString('utf8')); }
-
-  private workspaceFacts(record: WorkRecord): WorkspaceFacts {
-    const { tree, changes } = this.changesFrom(record.base!.commit), { own, baselineChanged } = attribute(record.base!.entries, changes);
-    const reduced = record.level !== 'C' ? [] : own.filter(change => {
-      const before = change.path.startsWith('tests/') ? tree.get(change.path) : undefined;
-      if (!before) return false;
-      const now = change.kind === 'file' ? this.workspace.content(change.path) : undefined;
-      return !now || !keepsEveryLine(this.git.blob(before.oid), now);
-    });
-    return { acceptance: this.acceptance(), own: own.map(c => c.path), baselineChanged, testsReduced: reduced.map(c => c.path) };
-  }
-
-  facts(record: WorkRecord): Facts {
-    const committed = this.committedRecord(record.id), development = periodOf(record, committed) === 'development', { base, spec, landed } = record;
-    const baseAncestry = development && base ? this.git.ancestry(base.commit, this.head) : null;
-    let current: string | null = null;
-    if (development && spec) {
-      try { current = this.spec(spec.path); } catch (error) { if (!(error instanceof DevloopError) || error.code !== 'file_missing') throw error; }
-    }
-    return {
-      policy: this.policy, policyDigest: this.policyDigest, policies: this.policies(record), specDigest: current, baseAncestry, landedContent: () => this.landedContent(record),
-      workspace: baseAncestry === 'yes' ? this.workspaceFacts(record) : null,
-      containsLanded: commit => landed ? this.git.ancestry(landed.commit, commit === 'HEAD' ? this.head : commit) : 'unavailable',
-      signals: this.signals.valid, committedEvents: new Map(record.signals.map(s => [s.id, this.committedEvents(s.id)])),
-      committed, others: [...this.records.valid.values()].filter(other => other.id !== record.id)
-    };
-  }
 }
 
 // ---------- 命令 ----------
 
-/** `report` 表示內容是完整報告而非錯誤訊息：即使結束碼為 2，也寫到標準輸出，讓 `--json` 的讀者拿得到。 */
-export interface Result { code: 0 | 1 | 2; lines: string[]; report?: true }
-const show = (problem: Problem) => problem.at === undefined ? problem.code : `${problem.code}: ${problem.at}`;
+export type { Result } from './context.js';
 
+/** 沒有 `--input`：檢查紀錄目前寫好的內容。預填的下一狀態內容轉成輸入後，仍由 `nextTransition()` 產生候選。 */
 function runGate(ctx: Context, id: string, target: State): Result {
   const file = recordFile(id), raw = ctx.records.raw.get(id);
   if (raw === undefined && !ctx.records.problems.some(p => p.at === file)) return { code: 2, lines: [`file_missing: ${file}`] };
   // 這一份可能正為下一個狀態填寫內容，尚不符合目前狀態的結構，所以只看轉移後的樣子；其他檔案則必須有效，否則無法判斷並行與鎖定。
   const broken = [...ctx.signals.problems, ...ctx.records.problems.filter(p => raw === undefined || p.at?.split('#')[0] !== file)];
-  if (broken.length > 0) return { code: 2, lines: broken.map(show) };
-  const source = raw as { state?: unknown; blocked?: unknown; history?: unknown } | null | undefined;
-  if (typeof source !== 'object' || source === null || source === undefined || !Array.isArray(source.history)) return { code: 2, lines: [`field_invalid_type: ${file}`] };
-  const entering = source.state !== target, last = source.history.at(-1) as { at?: unknown } | undefined;
-  const parsed = WorkRecord.safeParse(entering ? {
-    ...source, state: target, blocked: target === 'BLOCKED_USER' ? source.blocked : null,
-    history: [...source.history, { at: last?.at, from: source.state, to: target, reason: 'gate' }]
-  } : source);
-  if (!parsed.success) {
-    // 欄位本身的錯誤是結構錯誤；整份紀錄層級的固定碼則表示目標狀態的條件尚未滿足。
-    const structural = parsed.error.issues.some(issue => issue.path.length > 0 || issue.code !== 'custom');
-    return { code: structural ? 2 : 1, lines: structureProblems(parsed.error, file).map(show) };
+  if (broken.length > 0) return failed({ code: 2, problems: broken });
+  if (typeof raw !== 'object' || raw === null || !Array.isArray((raw as { history?: unknown }).history)) return { code: 2, lines: [`field_invalid_type: ${file}`] };
+  const value = raw as Record<string, unknown> & { history: unknown[] }, entering = value.state !== target;
+  let candidate: unknown = value;
+  if (entering) {
+    const taken = prefilled(value, target);
+    if ('issues' in taken) return failed({ code: taken.issues.some(issue => issue.path.length > 0) ? 2 : 1, problems: structureProblems(taken, file) });
+    // 沿用最後一筆 history 的時間：以目前時間檢查會使人工預填的內容因時間先後而不成立。
+    const next = nextTransition(taken.source, ctx.signals.valid, { ...taken.input, reason: 'gate', at: (value.history.at(-1) as { at?: string } | null)?.at as string, prefilled: true });
+    if ('misplaced' in next) return { code: 2, lines: next.misplaced.map(at => `input_invalid: ${at}`) };
+    // 第二道核對：重建的內容必須就是檔案中的內容，否則檢查的是另一份紀錄。
+    // 缺少的欄位沒有內容可核對，交由下面的結構檢查回報。
+    if (Array.isArray(value.exposures) && digestOf(next.record.exposures) !== digestOf(value.exposures)) return { code: 1, lines: [`id_order: ${file}`] };
+    if (target === 'BLOCKED_USER' && value.blocked !== undefined && digestOf(next.record.blocked ?? null) !== digestOf(value.blocked)) return { code: 1, lines: [`blocked: ${file}`] };
+    candidate = next.record;
   }
+  const parsed = WorkRecord.safeParse(candidate);
+  if (!parsed.success) return failed({ code: structureCode(parsed.error), problems: structureProblems(parsed.error, file) });
   if (parsed.data.id !== id) return { code: 2, lines: [`id_mismatch: ${file}`] };
   const problems = gate(parsed.data, ctx.facts(parsed.data), entering);
-  return problems.length > 0 ? { code: 1, lines: problems.map(show) } : { code: 0, lines: [`pass: ${id} ${target}`] };
+  return problems.length > 0 ? failed({ code: 1, problems }) : { code: 0, lines: [`pass: ${id} ${target}`] };
+}
+
+/** 有 `--input`：正式轉移的一致性預演，與 `record transition` 使用同一個函式，只差鎖與寫入。 */
+function rehearse(ctx: Context, id: string, target: State, path: string, now: Date): Result {
+  const input = readInput(ctx, path, TransitionInput);
+  if (input.to !== target) return { code: 2, lines: ['input_invalid: to'] };
+  const next = evaluateTransition(ctx, id, input, now);
+  return 'problems' in next ? failed(next) : { code: 0, lines: [`pass: ${id} ${target}`] };
+}
+
+function runBrief(ctx: Context, command: Extract<Command, { name: 'brief' }>, now: Date): Result {
+  const input = 'input' in command ? readInput(ctx, command.input, CallInput) : undefined, file = recordFile(command.id), broken = ctx.broken(), record = ctx.records.valid.get(command.id);
+  if (broken.length > 0) return failed({ code: 2, problems: broken });
+  if (!record) return { code: 2, lines: [`file_missing: ${file}`] };
+  const prepared = input ? prepareCall(ctx, record, input, now) : refetchCall(ctx, record, (command as { call: number }).call, (command as { body: string }).body);
+  if ('problems' in prepared) return failed(prepared);
+  const { call, text } = prepared;
+  if (!command.json) return { code: 0, lines: [text] };
+  const { specDigest, scopeDigest, policyDigest, designDigest, bodyDigest, dispatch: { promptDigest } } = call;
+  return { code: 0, lines: [JSON.stringify({ target: call.actor, digests: { spec: specDigest, scope: scopeDigest, policy: policyDigest, design: designDigest, body: bodyDigest, prompt: promptDigest }, text }, null, 2)] };
+}
+
+function runLeakScan(root: string): Result {
+  const { problems, history, binary, unread } = leakScan(root, new Git(root), challengeNames(root));
+  const notes = [`歷史文件含題名的檔案 ${history}`, ...(binary > 0 ? [`含 NUL、只檢查檔名的檔案 ${binary}`] : []), ...(unread > 0 ? [`強制範圍以外無法讀取的檔案 ${unread}`] : [])];
+  return { code: problems.length > 0 ? 1 : 0, report: true, lines: [...problems.map(show), ...notes] };
 }
 
 function runDigest(ctx: Context, command: Extract<Command, { name: 'digest' }>, now: Date): Result {
@@ -269,7 +167,6 @@ function runDigest(ctx: Context, command: Extract<Command, { name: 'digest' }>, 
   }
   return { code: 0, lines: [JSON.stringify(out, null, 2)] };
 }
-const utcSeconds = (now: Date) => `${now.toISOString().slice(0, 19)}Z`;
 
 const count = <T>(items: readonly T[], test: (item: T) => boolean) => items.filter(test).length;
 /** 分母為 0 時沒有比率可言；寫 0 會被誤讀成沒有再現或審計全部不成立。 */
@@ -298,7 +195,11 @@ export function metrics(records: readonly WorkRecord[], signals: readonly Signal
 }
 
 function runStatus(ctx: Context, json: boolean, now: Date): Result {
-  const errors: Problem[] = [...ctx.signals.problems, ...ctx.records.problems];
+  const errors: Problem[] = [...ctx.signals.problems, ...ctx.records.problems], pending = pendingTransaction(ctx.root);
+  // 未完成的交易期間，磁碟上的紀錄與帳本可能彼此不一致，所以是錯誤；殘留的暫存目錄與鎖只需提醒。
+  if (pending.state === 'incomplete') errors.push(...pending.journal.targets.map(target => ({ code: 'transaction_incomplete', at: target.path })));
+  if (pending.state === 'invalid') errors.push({ code: 'transaction_invalid', at: '.devloop/transaction.json' });
+  const notices: Problem[] = [...orphans(ctx.root).map(at => ({ code: 'transaction_orphan', at })), ...heldLocks(ctx.root).map(at => ({ code: 'lock_held', at }))];
   // 刪除已提交的紀錄或帳本，也是改寫歷史。
   for (const file of ctx.tree().keys()) if (file.startsWith(`${WORK_DIR}/`) && !readRegular(ctx.root, file, { content: false })) errors.push({ code: 'append_only', at: file });
   const signals = [...ctx.signals.valid.values()], records = [...ctx.records.valid.values()];
@@ -321,12 +222,12 @@ function runStatus(ctx: Context, json: boolean, now: Date): Result {
   ledgers.push(...orphanProblems(signals, ctx.records.valid, owner => !ctx.records.problems.some(p => p.at?.split('#')[0] === recordFile(owner))).filter(problem => !seen.has(show(problem))));
   const locks = signals.map(s => ({ id: s.id, ...lockOf(s) })), measured = metrics(records, signals, now);
   const code = errors.length > 0 ? 2 : ledgers.length > 0 || rows.some(row => row.problems.length > 0) ? 1 : 0;
-  if (json) return { code, report: true, lines: [JSON.stringify({ errors, ledgers, records: rows, signals: locks, metrics: measured }, null, 2)] };
+  if (json) return { code, report: true, lines: [JSON.stringify({ errors, notices, ledgers, records: rows, signals: locks, metrics: measured }, null, 2)] };
   const rate = (value: { part: number; whole: number } | null) => value ? `${value.part}/${value.whole}` : '無樣本';
   const waiting = measured.awaitingExposure;
   return { code, report: true, lines: [
     `工作包 ${records.length}，訊號 ${signals.length}`,
-    ...[...errors, ...ledgers].map(problem => `錯誤 ${show(problem)}`),
+    ...[...errors, ...ledgers].map(problem => `錯誤 ${show(problem)}`), ...notices.map(notice => `提醒 ${show(notice)}`),
     ...rows.flatMap(row => [`${row.id} ${row.state}${row.blockedFrom ? `（自 ${row.blockedFrom}）` : ''} ${row.level}${row.stale.length ? ` 證據失效：${row.stale.join('、')}` : ''}`, ...row.problems.map(problem => `  ${show(problem)}`)]),
     ...locks.map(lock => `${lock.id} ${lock.locked ? '上鎖' : '未上鎖'}，未確認修補 ${lock.pendingPatches.length}`),
     ...waiting.map(item => `未曝露 ${item.id}：${item.days} 天`),
@@ -335,20 +236,43 @@ function runStatus(ctx: Context, json: boolean, now: Date): Result {
   ] };
 }
 
-export function execute(argv: readonly string[], options: { root?: string; now?: Date } = {}): Result {
-  const now = options.now ?? new Date();
+/** 內部選項：`probe` 供中斷測試在寫入步驟之間結束程序。 */
+export interface Options { root?: string; now?: Date; probe?: Probe }
+/** 重讀時發現檔案已被別人改動，是可以重試的不通過，不是環境錯誤。 */
+const SOFT = ['record_changed_on_disk'];
+const caught = (error: unknown): Result => {
+  // 其他例外的訊息可能含檔案內容或本機路徑，不輸出。
+  if (!(error instanceof DevloopError)) return { code: 2, lines: ['internal_error'] };
+  return { code: SOFT.includes(error.code) ? 1 : 2, lines: [error.message] };
+};
+
+/** `verify` 以外的全部命令。`verify` 需要等待子程序，只能由非同步的 `main()` 執行。 */
+export function execute(argv: readonly string[], options: Options = {}): Result {
+  const now = options.now ?? new Date(), root = options.root ?? REPO;
   try {
-    const command = parseArgs(argv), ctx = new Context(options.root ?? REPO);
-    if (command.name === 'gate') return runGate(ctx, command.id, command.target);
-    return command.name === 'digest' ? runDigest(ctx, command, now) : runStatus(ctx, command.json, now);
-  } catch (error) {
-    // 其他例外的訊息可能含檔案內容或本機路徑，不輸出。
-    return { code: 2, lines: [error instanceof DevloopError ? error.message : 'internal_error'] };
-  }
+    const command = parseArgs(argv);
+    switch (command.name) {
+      case 'verify': throw new DevloopError('usage');
+      case 'record': return 'recover' in command ? runRecover(root, options.probe) : runRecord(root, command, now, options.probe);
+      case 'leak-scan': return runLeakScan(root);
+      case 'index': return checkIndex(root);
+      case 'digest': return runDigest(new Context(root), command, now);
+      case 'status': return runStatus(new Context(root), command.json, now);
+      case 'brief': requireSettled(root); return runBrief(new Context(root), command, now);
+      case 'gate': requireSettled(root); return command.input === undefined ? runGate(new Context(root), command.id, command.target) : rehearse(new Context(root), command.id, command.target, command.input, now);
+    }
+  } catch (error) { return caught(error); }
+}
+export async function executeVerify(argv: readonly string[], options: { root?: string } & VerifyOptions = {}): Promise<Result> {
+  try {
+    const command = parseArgs(argv);
+    if (command.name !== 'verify') throw new DevloopError('usage');
+    return await runVerify(options.root ?? REPO, command, options);
+  } catch (error) { return caught(error); }
 }
 
-export function main(argv: readonly string[]): number {
-  const { code, lines, report } = execute(argv);
+export async function main(argv: readonly string[]): Promise<number> {
+  const { code, lines, report } = argv[0] === 'verify' ? await executeVerify(argv) : execute(argv);
   (code === 2 && !report ? process.stderr : process.stdout).write(`${lines.join('\n')}\n`);
   return code;
 }

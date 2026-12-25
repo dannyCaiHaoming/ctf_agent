@@ -1,0 +1,116 @@
+{
+  "schema": 1,
+  "id": "SIG-child-supervision-gap",
+  "title": "長子會話執行期間協調者沒有監督機會",
+  "definition": {
+    "signal": "子會話執行期間，協調者長時間沒有任何模型呼叫",
+    "denominator": "有子會話連續執行超過 10 分鐘的 run"
+  },
+  "events": [
+    {
+      "type": "patch",
+      "key": "V21/host-round",
+      "order": 10,
+      "at": "2026-12-22",
+      "workPackage": null,
+      "commits": [
+        "20109503f575dcf761ec8710b5c29c29f8725c87"
+      ],
+      "effect": "changes_default",
+      "summary": "宿主在根會話穩定閒置後決定開下一回合或結束 run；只作用於根會話閒置之後，不影響子會話執行期間"
+    },
+    {
+      "type": "patch",
+      "key": "V22/soft-checkpoint",
+      "order": 20,
+      "at": "2026-12-23",
+      "workPackage": null,
+      "commits": [
+        "df88427a2b9678ce2a2967f432b0709631a719cb"
+      ],
+      "effect": "opt_in",
+      "summary": "子會話的兩階段軟檢查點；所有設定鍵預設省略，未配置時不觸發"
+    },
+    {
+      "type": "patch",
+      "key": "V25/progress-cadence",
+      "order": 30,
+      "at": "2026-12-25",
+      "workPackage": null,
+      "commits": [
+        "f3b4127a5c64015642e5784b0eb9ca96f601748d"
+      ],
+      "effect": "adds_visibility",
+      "summary": "把實驗與壓縮次數等節奏事實改為常駐投影"
+    },
+    {
+      "type": "patch",
+      "key": "V26/hypothesis-cadence",
+      "order": 40,
+      "at": "2026-12-25",
+      "workPackage": null,
+      "commits": [
+        "f3b4127a5c64015642e5784b0eb9ca96f601748d"
+      ],
+      "effect": "adds_visibility",
+      "summary": "節奏事實加入假設更新，並投影方向的即時計數；與前一筆同在一個提交"
+    },
+    {
+      "type": "patch",
+      "key": "V27/eval-current-checkpoint",
+      "order": 50,
+      "at": "2026-12-25",
+      "workPackage": null,
+      "commits": [
+        "a86ab2ec227662b639e941ec393c8a20f338204a"
+      ],
+      "effect": "opt_in",
+      "summary": "新增明選的 eval-current 範例組合，其中啟用軟檢查點；產品預設不變"
+    },
+    {
+      "type": "patch",
+      "key": "V26.2/first-turn-half-elapsed",
+      "order": 60,
+      "at": "2026-12-25",
+      "workPackage": null,
+      "commits": [
+        "28f059ab13c6af3573ba1025435ab0b998db29a9"
+      ],
+      "effect": "adds_visibility",
+      "summary": "首輪過半而沒有候選時投影一項事實；不發訊息，也不喚醒協調者"
+    },
+    {
+      "type": "patch",
+      "key": "V26.4/long-soft-reminder",
+      "order": 70,
+      "at": "2026-12-25",
+      "workPackage": null,
+      "commits": [
+        "cb6312bebd23ec99a342b4cd9815a874e5c1cd38"
+      ],
+      "effect": "opt_in",
+      "summary": "新增明選的 long-soft 評估組，寫入軟提醒設定；產品預設不變"
+    },
+    {
+      "type": "patch",
+      "key": "V28/eval-current-batch",
+      "order": 80,
+      "at": "2026-12-25",
+      "workPackage": null,
+      "commits": [
+        "21b2717859fdbb320e8e615874a1e5306cdf0f71"
+      ],
+      "effect": "opt_in",
+      "summary": "批次可明選 eval-current；不改變預設"
+    },
+    {
+      "type": "review",
+      "key": "WP-20261225-01/review-1",
+      "workPackage": "WP-20261225-01",
+      "class": "insufficient_evidence",
+      "newEvidence": null,
+      "order": 90,
+      "at": "2026-12-25"
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 // 摘要、驗收輸入集合與改動歸屬（V29 §3.3–§3.5）。只讀檔；任何無法確定內容的檔案都使命令失敗，不略過。
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { join, posix, sep } from 'node:path';
 import { DevloopError, type Git, type TreeEntry } from './git.js';
 import type { BaseEntry } from './record.js';
@@ -60,11 +60,21 @@ export function specDigest(content: string): string {
 
 // ---------- 讀檔 ----------
 
+/** 先看大小再讀，而且至多多讀一個位元組：檔案可能在兩者之間變大，回報的大小不能單獨作準。 */
+function limited(fd: number, size: number, limit: number, path: string): Buffer {
+  if (size > limit) throw new DevloopError('input_too_large', path);
+  const buffer = Buffer.alloc(limit + 1);
+  let length = 0;
+  for (let n = -1; n !== 0 && length <= limit;) length += n = readSync(fd, buffer, length, limit + 1 - length, null);
+  if (length > limit) throw new DevloopError('input_too_large', path);
+  return buffer.subarray(0, length);
+}
+
 /**
  * 逐層確認不是符號連結後，讀取倉庫內的一般檔案。不存在回 undefined。
  * 連結會讓摘要或紀錄指向倉庫外、或日後可悄悄換掉的內容，所以一律拒絕而不跟隨。
  */
-export function readRegular(root: string, path: string, options: { content: boolean } = { content: true }): { executable: boolean; content: Buffer } | undefined {
+export function readRegular(root: string, path: string, options: { content: boolean; limit?: number } = { content: true }): { executable: boolean; content: Buffer } | undefined {
   const parts = path.split('/');
   try {
     for (let i = 1; i < parts.length; i++) {
@@ -81,7 +91,7 @@ export function readRegular(root: string, path: string, options: { content: bool
     try {
       const opened = fstatSync(fd);
       if (!opened.isFile()) throw new DevloopError('file_special', path);
-      return { executable: (opened.mode & 0o100) !== 0, content: readFileSync(fd) };
+      return { executable: (opened.mode & 0o100) !== 0, content: options.limit === undefined ? readFileSync(fd) : limited(fd, opened.size, options.limit, path) };
     } finally { closeSync(fd); }
   } catch (error) {
     if (error instanceof DevloopError) throw error;
@@ -92,13 +102,13 @@ export function readRegular(root: string, path: string, options: { content: bool
 }
 
 /**
- * 讀取必須位於 `dir` 之內的檔案；實際路徑也要留在該目錄。
+ * 讀取必須位於 `dir` 之內的檔案；實際路徑也要留在該目錄。`limit` 用於大小由使用者決定的輸入檔。
  * 路徑須在碰到檔案系統之前就確認：`dir/../x` 也以 `dir/` 開頭，先讀再查會讀到目錄外的檔案，並以錯誤碼透露它是否存在。
  * 開頭符合且等於正規化結果的路徑不含 `..`、`.`、重複或開頭的斜線；結尾斜線、反斜線與 NUL 不受正規化影響，另外拒絕。
  */
-export function readInside(root: string, dir: string, path: string): Buffer {
+export function readInside(root: string, dir: string, path: string, limit?: number): Buffer {
   if (!path.startsWith(`${dir}/`) || posix.normalize(path) !== path || path.endsWith('/') || /[\\\0]/.test(path)) throw new DevloopError('path_outside', dir);
-  const file = readRegular(root, path);
+  const file = readRegular(root, path, { content: true, ...(limit === undefined ? {} : { limit }) });
   if (!file) throw new DevloopError('file_missing', path);
   if (!realpathSync(join(root, path)).startsWith(join(realpathSync(root), ...dir.split('/')) + sep)) throw new DevloopError('path_outside', dir);
   return file.content;

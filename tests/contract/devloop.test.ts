@@ -1,58 +1,17 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { acceptanceDigest, attribute, canonical, digestOf, keepsEveryLine, sha256, specDigest, Workspace, type AcceptanceEntry } from '../../scripts/devloop/digest.js';
+import { acceptanceDigest, attribute, canonical, digestOf, keepsEveryLine, specDigest, Workspace, type AcceptanceEntry } from '../../scripts/devloop/digest.js';
 import { fallbackProblems, gate, intersects, ledgerRewrites, orphanProblems, type Facts } from '../../scripts/devloop/gate.js';
 import { Git, type Ancestry } from '../../scripts/devloop/git.js';
-import { execute, metrics, parseArgs } from '../../scripts/devloop/main.js';
-import { loadPolicy } from '../../scripts/devloop/policy.js';
+import { metrics, parseArgs, type Command } from '../../scripts/devloop/main.js';
 import { designOf, EDGES, lockOf, openBlockers, Signal, State, WorkRecord, type Audit, type Call } from '../../scripts/devloop/record.js';
-import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { accepted, append, at, auditCall, audits, authorization, call, check, cli, codesOf, devloop, digest, edited, enter, exposure, facts, FILES, finding, git, h, installed, LAYERS, LEDGER, moved, NOW, patch, pin, POLICY, policy, put, RECORD, record, REPO, repository, review, reviewed, reviewedAs, run, save, SIG, signal, snapshot, SPEC, SPEC_PATH, sync, temp, until, V1, V2, WORKBOOK, WP1, WP2, yes, type Authorization, type Case, type Digests, type Edit, type Event } from './helpers/devloop-repo.js';
 
-// V29 §6.1：工作包紀錄、摘要、gate 與命令列。需要 Git 的案例都在臨時倉庫；標題、呼叫與路徑全是合成值。
-const HERE = dirname(fileURLToPath(import.meta.url)), REPO = resolve(HERE, '../..'), FIXTURES = join(HERE, 'helpers/devloop-fixtures');
-const temp = useTempCleanup();
-const policy = loadPolicy();
-const NOW = new Date('2026-12-28T00:00:00Z');
-
-// ---------- 合成紀錄 ----------
-
-const h = sha256;
-type Marks = Record<string, string>;
-/** 案例檔中的 `<名稱>` 換成該名稱的 SHA-256，或測試指定的實際值。 */
-function part(name: string, marks: Marks = {}): Record<string, unknown> {
-  return JSON.parse(readFileSync(join(FIXTURES, `${name}.json`), 'utf8').replace(/"<([a-z0-9-]+)>"/g, (_, key: string) => JSON.stringify(marks[key] ?? (key === 'commit' ? h(key).slice(0, 40) : h(key)))));
-}
-const LAYERS = { initial: ['initial'], brief: ['initial', 'brief'], full: ['initial', 'full'], blocked: ['initial', 'full', 'blocked'], accepted: ['initial', 'full', 'accepted'], observe: ['initial', 'observe'] } as const;
-type Case = keyof typeof LAYERS;
-/** 每一層整欄取代前一層，不是合併修補：null 在這裡是值。 */
-function record(name: Case, marks: Marks = {}): WorkRecord {
-  const layers = LAYERS[name], merge = (m: Marks) => Object.assign({}, ...layers.map(layer => part(layer, m))) as WorkRecord;
-  const first = merge(marks);
-  return merge({ ...(first.scope ? { scope: digestOf(first.scope) } : {}), design: digestOf(designOf(first)), ...marks });
-}
-type Edit<T = WorkRecord> = (value: T) => void;
-/** 案例預設審計看過修改後的內容：仍帶著原 `designDigest` 的審計跟著更新，讓每個案例只有一個變因。要測審計之後才改，另行修改結果。 */
-const edited = (name: Case, edit: Edit): WorkRecord => {
-  const value = record(name), before = digestOf(designOf(value));
-  edit(value);
-  for (const audit of value.audits) if (audit.designDigest === before) audit.designDigest = digestOf(designOf(value));
-  return value;
-};
-const codesOf = (value: unknown): string[] => { const parsed = WorkRecord.safeParse(value); return parsed.success ? [] : parsed.error.issues.map(issue => issue.message); };
-const at = (minute: number) => `2026-12-26T00:${String(minute).padStart(2, '0')}:00Z`;
-const moved = (r: WorkRecord, minute: number, ...states: State[]) => { for (const to of states) { r.history.push({ at: at(minute), from: r.state, to, reason: '合成' }); r.state = to; } };
-const SPEC = h('spec'), POLICY = h('policy');
-
-type Authorization = WorkRecord['authorizations'][number];
-const authorization = (r: WorkRecord, kind: Authorization['kind'], over: Partial<Omit<Authorization, 'binds'>> & { binds?: Partial<Authorization['binds']> } = {}): Authorization => ({
-  id: 1, kind, at: at(kind === 'boundary_change' ? 2 : 6), grantedBy: 'user', evidence: '使用者確認', covers: kind === 'fallback' ? ['boundary'] : [], consumedAt: null,
-  run: kind === 'real_run' ? { purpose: '驗證', object: '合成對象', environment: '本機', provider: 'synthetic', model: 'synthetic', tokenBudget: 1, maxRuns: 1 } : null, ...over,
-  binds: { workPackage: r.id, specDigest: r.spec?.digest ?? null, scopeDigest: digestOf(r.scope), callSeq: kind === 'fallback' ? 2 : null, ...over.binds }
-});
+// V29 §6.1：工作包紀錄、摘要、gate 與命令列。需要 Git 的案例都在臨時倉庫；共用的合成紀錄在 helpers/devloop-repo.ts。
 
 describe('devloop record: structure', () => {
   it.each(Object.keys(LAYERS) as Case[])('accepts the %s case', name => expect(codesOf(record(name))).toEqual([]));
@@ -95,6 +54,7 @@ describe('devloop record: structure', () => {
     ['審計指向實作呼叫', 'accepted', r => { r.audits[0]!.callSeq = 2; }, 'ref_call'],
     ['驗收指向審計呼叫', 'accepted', r => { r.verifications[0]!.implementSeq = 1; }, 'ref_call'],
     ['回退指向審計呼叫', 'accepted', r => { Object.assign(r.calls[1]!, { fallbackOf: 1, priorOutcomeDisclosed: true }); }, 'ref_call'],
+    ['手寫的驗收來源', 'accepted', r => { Object.assign(r.verifications[0]!, { capture: 'manual' }); }, 'Invalid literal value, expected "runner"'],
     ['回退未註明前次結果', 'accepted', r => { r.calls[1]!.fallbackOf = 1; }, 'call_fallback'],
     ['同一審計以同編號先 open 再 fixed', 'accepted', r => { r.audits[0]!.findings = [finding('open'), finding('fixed')]; }, 'audit_finding_duplicate'],
     ['確認審計重用原呼叫', 'accepted', r => { r.audits.push({ ...r.audits[0]!, id: 2, confirms: 1 }); }, 'audit_call_order'],
@@ -210,14 +170,6 @@ describe('devloop record: transitions', () => {
 
 // ---------- 審計累計 ----------
 
-const finding = (disposition: Audit['findings'][number]['disposition'], over: Partial<Audit['findings'][number]> = {}): Audit['findings'][number] =>
-  ({ id: 'B1', severity: 'blocker', ref: 'scope', claim: '合成', disposition, reason: ['rejected', 'deferred'].includes(disposition) ? '理由' : null, ...over });
-/** 第二筆起各有自己的審計呼叫：重用同一次呼叫不是有效紀錄。 */
-const audits = (r: WorkRecord, ...list: Array<Partial<Audit>>) => {
-  const first = r.audits[0]!;
-  r.audits = list.map((over, i) => ({ ...first, id: i + 1, callSeq: i === 0 ? first.callSeq : auditCall(r).seq, ...over }));
-};
-
 describe('devloop record: blockers accumulate over audits', () => {
   it.each<[string, Array<Partial<Audit>>, string[]]>([
     ['同編號標為 fixed', [{ findings: [finding('open')] }, { confirms: 1, findings: [finding('fixed')] }], []],
@@ -237,21 +189,6 @@ describe('devloop record: blockers accumulate over audits', () => {
 });
 
 // ---------- 帳本與再現鎖 ----------
-
-type Event = Signal['events'][number];
-type Effect = Extract<Event, { type: 'patch' }>['effect'];
-const SIG = 'SIG-synthetic-gap', WP1 = 'WP-20261226-01', WP2 = 'WP-20261226-02';
-const patch = (key: string, order: number, effect: Effect = 'adds_visibility', workPackage: string | null = null): Event => ({ type: 'patch', key, order, at: '2026-12-24', workPackage, commits: [], effect, summary: '合成' });
-const run = (productCommit = 'a'.repeat(40)) => ({ date: '2026-12-25', productCommit, ordinal: 1, configDigest: null, source: 'control-audit.json' as const, fields: ['op'] });
-const exposure = (key: string, order: number, patchKeys: string[], eligible: number, recurred: number, commit?: string): Event => ({ type: 'exposure', key, order, at: '2026-12-25', patchKeys, eligible, recurred, runs: eligible ? [run(commit)] : [] });
-const review = (key: string, order: number, workPackage: string, refs: string[] | null): Event => ({ type: 'review', key, order, at: '2026-12-25', workPackage, class: 'design_direction', newEvidence: refs && { text: '合成', refs } });
-const signal = (...events: Event[]): Signal => ({ schema: 1, id: SIG, title: '合成', definition: { signal: '合成', denominator: '合成' }, events });
-const V1 = patch('V1/a', 10), V2 = patch('V2/b', 20);
-/** 完整審查的案例在帳本中應有的事件。 */
-const reviewed = (...events: Event[]) => signal(review(`${WP1}/review-1`, 1, WP1, null), ...events);
-/** 同上，但結論取自紀錄本身；供改動了 `newEvidence` 的案例使用。 */
-const reviewedAs = (r: WorkRecord, ledger: Signal): Signal => r.root?.mode !== 'full' ? ledger
-  : { ...ledger, events: [{ type: 'review', key: `${WP1}/review-1`, order: 1, at: '2026-12-25', workPackage: WP1, class: r.root.class, newEvidence: r.root.newEvidence }, ...ledger.events] };
 
 describe('devloop signals: ledger and recurrence lock', () => {
   it.each<[string, Event[], boolean, string[]]>([
@@ -309,34 +246,6 @@ describe('devloop signals: ledger and recurrence lock', () => {
 
 // ---------- gate（純函式） ----------
 
-function facts(over: Partial<Facts> = {}, ledger: Signal = reviewed(V1)): Facts {
-  return {
-    policy, policyDigest: POLICY, policies: new Map([[POLICY, policy], [h('policy-2'), policy]]), landedContent: () => ({ digest: h('tree-1') }), specDigest: SPEC, baseAncestry: 'yes', containsLanded: () => 'yes', signals: new Map([[SIG, ledger]]), committedEvents: new Map(), committed: null, others: [],
-    workspace: { acceptance: h('tree-1'), own: ['apps/launcher/src/workbook.ts'], baselineChanged: [], testsReduced: [] }, ...over
-  };
-}
-/** 結構必須先通過：gate 只處理有效紀錄，案例若本身無效就沒有測到 gate。 */
-function check(r: WorkRecord, f: Facts = facts(), entering = true): string[] {
-  expect(codesOf(r), '案例本身不是有效紀錄').toEqual([]);
-  return gate(r, f, entering).map(problem => problem.at === undefined ? problem.code : `${problem.code}:${problem.at}`);
-}
-/** 依需要把驗收完成的案例退回較早的狀態；history 只保留到該狀態。 */
-function until(state: State, edit: Edit = () => {}): WorkRecord {
-  return edited('accepted', r => {
-    r.history = r.history.slice(0, r.history.findIndex(x => x.to === state) + 1);
-    r.state = state;
-    edit(r);
-  });
-}
-/** 接在最後一筆呼叫之後，不重疊；同一秒交接是合法的。 */
-function append(r: WorkRecord, like: Call, over: Partial<Call>): Call {
-  const startedAt = [at(6), r.calls.at(-1)!.endedAt ?? at(6)].sort().at(-1)!, next = { ...structuredClone(like), seq: r.calls.length + 1, startedAt, endedAt: [at(7), startedAt].sort().at(-1)!, ...over };
-  r.calls.push(next);
-  return next;
-}
-const call = (r: WorkRecord, over: Partial<Call>) => append(r, r.calls.find(c => c.role === 'implement')!, over);
-const auditCall = (r: WorkRecord, over: Partial<Call> = {}) => append(r, r.calls.find(c => c.role === 'audit')!, over);
-
 describe('devloop gate: development period', () => {
   it.each(['AUDIT', 'READY', 'IMPLEMENT', 'VERIFY', 'ACCEPTED_OFFLINE'] as const)('the complete case may enter %s', state => expect(check(until(state))).toEqual([]));
   it('the C case may enter READY without a spec or an audit', () => {
@@ -348,12 +257,12 @@ describe('devloop gate: development period', () => {
     ['未分類的寫入範圍', 'AUDIT', r => { r.scope!.write.push('newdir/**'); }, {}, 'path_unclassified:scope.write.2'],
     ['未分類的實際改動', 'AUDIT', () => {}, { workspace: { acceptance: h('tree-1'), own: ['newdir/x'], baselineChanged: [], testsReduced: [] } }, 'path_unclassified:newdir/x'],
     ['facts 為 unknown', 'AUDIT', r => { r.scope!.facts.network = 'unknown'; }, {}, 'boundary_unknown:scope.facts.network'],
-    ['讀取題目材料', 'AUDIT', r => { r.scope!.facts.challengeMaterials = 'yes'; }, {}, 'boundary_unsupported:scope.facts.challengeMaterials'],
-    ['讀取憑證', 'AUDIT', r => { r.scope!.facts.credentials = 'yes'; }, {}, 'boundary_unsupported:scope.facts.credentials'],
-    ['A 級事實標成 B 級', 'AUDIT', r => { r.scope!.facts.containers = 'yes'; }, {}, 'level_too_low:level'],
-    ['A 級沒有授權', 'AUDIT', r => { r.level = 'A'; r.scope!.facts.network = 'yes'; }, {}, 'authorization_missing:authorizations'],
-    ['A 級授權綁定其他範圍', 'AUDIT', r => { r.level = 'A'; r.scope!.facts.network = 'yes'; r.authorizations = [authorization(r, 'boundary_change', { binds: { scopeDigest: h('x') } })]; }, {}, 'authorization_missing:authorizations'],
-    ['A 級規格檔不存在，授權也綁定空規格', 'AUDIT', r => { r.level = 'A'; r.scope!.facts.network = 'yes'; r.authorizations = [authorization(r, 'boundary_change', { binds: { specDigest: null } })]; }, { specDigest: null }, 'authorization_missing:authorizations'],
+    ['讀取題目材料', 'AUDIT', r => { yes(r, 'challengeMaterials'); }, {}, 'boundary_unsupported:scope.facts.challengeMaterials'],
+    ['讀取憑證', 'AUDIT', r => { yes(r, 'credentials'); }, {}, 'boundary_unsupported:scope.facts.credentials'],
+    ['A 級事實標成 B 級', 'AUDIT', r => { yes(r, 'containers'); }, {}, 'level_too_low:level'],
+    ['A 級沒有授權', 'AUDIT', r => { r.level = 'A'; yes(r, 'network'); }, {}, 'authorization_missing:authorizations'],
+    ['A 級授權綁定其他範圍', 'AUDIT', r => { r.level = 'A'; yes(r, 'network'); r.authorizations = [authorization(r, 'boundary_change', { binds: { scopeDigest: h('x') } })]; }, {}, 'authorization_missing:authorizations'],
+    ['A 級規格檔不存在，授權也綁定空規格', 'AUDIT', r => { r.level = 'A'; yes(r, 'network'); r.authorizations = [authorization(r, 'boundary_change', { binds: { specDigest: null } })]; }, { specDigest: null }, 'authorization_missing:authorizations'],
     ['敏感路徑沒有理由', 'AUDIT', r => { r.scope!.write.push('docker/**'); }, {}, 'sensitive_rationale:scope.boundaryRationale'],
     ['審計後實際改到敏感路徑', 'READY', () => {}, { workspace: { acceptance: h('tree-1'), own: ['AGENTS.md'], baselineChanged: [], testsReduced: [] } }, 'sensitive_rationale:scope.boundaryRationale'],
     ['規格檔已改', 'AUDIT', () => {}, { specDigest: h('spec-2') }, 'spec_changed:spec.digest'],
@@ -370,13 +279,12 @@ describe('devloop gate: development period', () => {
     ['改動超出範圍', 'VERIFY', () => {}, { workspace: { acceptance: h('tree-1'), own: ['docs/x.md'], baselineChanged: [], testsReduced: [] } }, 'scope_changed:docs/x.md'],
     ['驗收失敗', 'ACCEPTED_OFFLINE', r => { r.verifications[0]!.exitCode = 1; }, {}, 'verification_invalid:exitCode'],
     ['驗收命令不同', 'ACCEPTED_OFFLINE', r => { r.verifications[0]!.command = 'npm test'; }, {}, 'verification_invalid:command'],
-    ['宣稱由工具執行', 'ACCEPTED_OFFLINE', r => { r.verifications[0]!.capture = 'runner'; }, {}, 'verification_invalid:capture'],
     ['執行中修改', 'ACCEPTED_OFFLINE', r => { r.verifications[0]!.digestBefore = h('tree-0'); }, {}, 'verification_invalid:changed_while_running'],
     ['收錄後修改', 'ACCEPTED_OFFLINE', () => {}, { workspace: { acceptance: h('tree-2'), own: [], baselineChanged: [], testsReduced: [] } }, 'acceptance_stale:verifications.0'],
     ['驗收後改範圍', 'ACCEPTED_OFFLINE', r => { r.scope!.read = ['docs/**']; }, {}, 'verification_invalid:digest'],
     ['驗收後又有新的實作', 'ACCEPTED_OFFLINE', r => { call(r, {}); }, {}, 'verification_invalid:implementSeq'],
     ...(['targetContact', 'realModelCalls', 'realRun'] as const).map((name): [string, State, Edit, Partial<Facts>, string] =>
-      [`${name} 即使已授權邊界改動`, 'AUDIT', r => { r.level = 'A'; r.scope!.facts[name] = 'yes'; r.authorizations = [authorization(r, 'boundary_change')]; }, {}, `boundary_unsupported:scope.facts.${name}`]),
+      [`${name} 即使已授權邊界改動`, 'AUDIT', r => { r.level = 'A'; yes(r, name); r.authorizations = [authorization(r, 'boundary_change')]; }, {}, `boundary_unsupported:scope.facts.${name}`]),
     ['寫入不讀內容的目錄', 'AUDIT', r => { r.scope!.write.push('docs/gates/old/**'); }, {}, 'scope_unsupported:scope.write.2'],
     ['寫入範圍包含不讀內容的目錄', 'AUDIT', r => { r.scope!.write.push('docs/**'); }, {}, 'scope_unsupported:scope.write.2'],
     ...(['IMPLEMENT', 'VERIFY', 'POST_AUDIT', 'ACCEPTED_OFFLINE'] as const).map((state): [string, State, Edit, Partial<Facts>, string] =>
@@ -384,8 +292,8 @@ describe('devloop gate: development period', () => {
   ])('refuses: %s', (_label, state, edit, over, code) => expect(check(until(state, edit), facts(over))).toContain(code));
 
   it('A with a bound authorization passes AUDIT, and productMethodAssets alone stays B', () => {
-    expect(check(until('AUDIT', r => { r.level = 'A'; r.scope!.facts.network = 'yes'; r.authorizations = [authorization(r, 'boundary_change')]; }))).toEqual([]);
-    expect(check(until('AUDIT', r => { r.scope!.facts.productMethodAssets = 'yes'; }))).toEqual([]);
+    expect(check(until('AUDIT', r => { r.level = 'A'; yes(r, 'network'); r.authorizations = [authorization(r, 'boundary_change')]; }))).toEqual([]);
+    expect(check(until('AUDIT', r => { yes(r, 'productMethodAssets'); }))).toEqual([]);
   });
 
   it('level C never reaches READY with B paths, mixed scopes, wide test patterns or reduced tests', () => {
@@ -396,7 +304,7 @@ describe('devloop gate: development period', () => {
   });
 
   it('asking the user is always possible, even when the invariants fail', () => {
-    const r = until('IMPLEMENT', x => { x.scope!.facts.credentials = 'yes'; x.blocked = { from: 'IMPLEMENT', code: 'boundary', needs: '確認' }; moved(x, 9, 'BLOCKED_USER'); });
+    const r = until('IMPLEMENT', x => { yes(x, 'credentials'); x.blocked = { from: 'IMPLEMENT', code: 'boundary', needs: '確認' }; moved(x, 9, 'BLOCKED_USER'); });
     expect(check(r, facts({ baseAncestry: 'no', workspace: null }))).toEqual([]);
   });
 });
@@ -454,11 +362,11 @@ describe('devloop gate: audits', () => {
     ];
     it.each(CHANGES)('refuses READY after changing: %s', (_label, edit) => expect(later(edit)).toEqual([design('design')]));
     it.each(CHANGES)('a confirming audit restores it: %s', (_label, edit) => {
-      const confirmed: Edit = r => { const { seq } = auditCall(r); r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, designDigest: digestOf(designOf(r)) }); };
+      const confirmed: Edit = r => { const designDigest = digestOf(designOf(r)), { seq } = auditCall(r, { designDigest }); r.audits.push({ ...r.audits[0]!, id: 2, callSeq: seq, confirms: 1, designDigest }); sync(r); };
       expect(later(edit, confirmed).filter(code => code.startsWith('design_audit_invalid'))).toEqual([]);
     });
     it('the level is covered too; patchKeys are not, because they are filled in on landing', () => {
-      expect(later(r => { r.level = 'A'; r.authorizations = [authorization(r, 'boundary_change')]; })).toEqual([design('design')]);
+      expect(later(r => { r.level = 'A'; r.authorizations = [authorization(r, 'boundary_change')]; for (const c of r.calls) c.dispatch.boundaryAuthorization = 1; })).toEqual([design('design')]);
       expect(later(r => { r.signals[0]!.patchKeys = ['V1/a']; })).toEqual([]);
     });
   });
@@ -657,7 +565,7 @@ describe('devloop gate: every dispatch is checked, not only the last one', () =>
     const A = (r: WorkRecord) => { r.level = 'A'; r.authorizations = [authorization(r, 'boundary_change')]; r.calls[1]!.actor = structuredClone(actor); retry(r); };
     expect(dispatched(A)).toEqual(['implement_actor:calls.1']);
     const C = edited('brief', r => {
-      const from = until('VERIFY').calls[1]!, scopeDigest = digestOf(r.scope), one = { ...from, specDigest: null, scopeDigest };
+      const from = until('VERIFY').calls[1]!, scopeDigest = digestOf(r.scope), one = { ...from, specDigest: null, scopeDigest, designDigest: digestOf(designOf(r)) };
       r.calls = [{ ...one, seq: 1, actor: structuredClone(actor) }, { ...one, seq: 2, startedAt: at(6), actor: structuredClone(implementC) as Call['actor'] }];
       moved(r, 5, 'IMPLEMENT', 'VERIFY');
     });
@@ -700,12 +608,17 @@ describe('devloop gate: every dispatch is checked, not only the last one', () =>
 
   it('level A needs its boundary authorization before the dispatch, also when the level was set by hand', () => {
     const A = (over: Parameters<typeof authorization>[2] | null, edit: Edit = () => {}): Edit => r => { r.level = 'A'; edit(r); if (over) r.authorizations = [authorization(r, 'boundary_change', over)]; };
-    expect(dispatched(A({ at: at(5) }))).toEqual([]);
-    expect(dispatched(A({ at: at(6) }))).toEqual(['authorization_late:calls.1']);
+    // 審計在第 3 分鐘派出，它與實作的快照都引用同一筆授權。
+    const cited = until('VERIFY', A({ at: at(3) }));
+    expect([cited.calls.map(c => c.dispatch.boundaryAuthorization), check(cited)]).toEqual([[1, 1], []]);
+    expect(dispatched(A({ at: at(3) }, r => { pin(r.calls[1]!, { boundaryAuthorization: null }); }))).toEqual(['authorization_late:calls.1']);
     expect(dispatched(A(null))).toEqual(['authorization_missing:authorizations', 'authorization_late:calls.1']);
-    expect(dispatched(A({ binds: { scopeDigest: h('x') } }))).toContain('authorization_late:calls.1');
+    // 引用了錯誤的授權，由結構層拒絕。
+    const wrong = (over: Parameters<typeof authorization>[2], edit: Edit = () => {}) => codesOf(until('VERIFY', A(over, r => { edit(r); pin(r.calls[1]!, { boundaryAuthorization: 1 }); })));
+    expect(wrong({ at: at(5) })).toEqual([]);
+    for (const over of [{ at: at(6) }, { binds: { scopeDigest: h('x') } }, { binds: { specDigest: h('x') } }]) expect(wrong(over)).toEqual(['ref_dispatch']);
     // 兩邊都沒有規格不算相符。
-    expect(dispatched(A({ binds: { specDigest: null } }, r => { r.calls[1]!.specDigest = null; }))).toContain('authorization_late:calls.1');
+    expect(wrong({ binds: { specDigest: null } }, r => { r.calls[1]!.specDigest = null; })).toEqual(['ref_dispatch']);
   });
 });
 
@@ -719,8 +632,9 @@ describe('devloop gate: fallback F1–F11', () => {
       edit(r);
     });
   }
-  const clean = { policy, sensitive: false, designAuditValid: true, scopeCurrent: true };
+  const clean = { policy, designAuditValid: true };
   const failed = (r: WorkRecord) => check(r).filter(code => code.startsWith('fallback_invalid')).map(code => code.slice('fallback_invalid:'.length));
+  const serviceFailure: Edit = r => { r.calls[1]!.outcome = 'service_failure'; };
   const followed: Edit = r => { r.verifications[0]!.implementSeq = call(r, { actor: structuredClone(policy.roles.implementAB) as Call['actor'], fallbackOf: null, priorOutcomeDisclosed: false, specDigest: SPEC, scopeDigest: digestOf(r.scope), policyDigest: POLICY, outcome: 'completed', outcomeEvidence: null, termination: 'ended', settings: { switchPrompt: 'none', globalConfigChanged: 'no' }, workspace: { before: h('tree-1'), after: h('tree-1'), residue: 'kept' } }).seq; };
 
   it.each(['safety_refusal', 'service_failure', 'unknown'] as const)('%s with every condition met needs no authorization', outcome => {
@@ -743,12 +657,16 @@ describe('devloop gate: fallback F1–F11', () => {
     expect(failed(fallback(r => { edit(r); followed(r); }))).toEqual([`calls.2:${code}`]);
   });
 
-  it('a compliant fallback stays compliant after an ordinary implementation', () => expect(check(fallback(followed))).toEqual([]));
+  it('a compliant fallback stays compliant after an ordinary implementation, but a refusal is not asked again', () => {
+    expect(check(fallback(r => { serviceFailure(r); followed(r); }))).toEqual([]);
+    expect(check(fallback(followed))).toEqual(['retry_refused:calls.3']);
+  });
 
   describe('the audit has to be valid when the fallback is dispatched', () => {
     /** 先回退，之後才補上完整有效的審計與普通實作。 */
     const late = (vary: Edit, renewed: Partial<Audit> = {}) => check(fallback(r => {
       const valid = structuredClone(r.audits[0]!), clean = structuredClone(r.calls[0]!);
+      serviceFailure(r);
       vary(r);
       const { seq } = append(r, clean, {});
       r.audits.push({ ...valid, id: 2, callSeq: seq, ...renewed });
@@ -761,7 +679,7 @@ describe('devloop gate: fallback F1–F11', () => {
       ['審計結束晚於回退開始', r => { r.calls[0]!.endedAt = '2026-12-26T00:06:01Z'; }], ['審計的是其他內容', r => { r.audits[0]!.specDigest = h('x'); r.calls[0]!.specDigest = h('x'); }],
     ])('refuses: %s', (_label, vary, renewed) => expect(late(vary, renewed)).toEqual(['fallback_invalid:calls.2:F6']));
     it('refuses: 漏列設計者', () => {
-      const r = fallback(x => { designedBefore(x, at(3)); x.audits[0]!.authors = ['someone-else']; const { seq } = auditCall(x); x.audits.push({ ...x.audits[0]!, id: 2, callSeq: seq, authors: ['gemini-4-neon'] }); followed(x); });
+      const r = fallback(x => { serviceFailure(x); designedBefore(x, at(3)); x.audits[0]!.authors = ['someone-else']; const { seq } = auditCall(x); x.audits.push({ ...x.audits[0]!, id: 2, callSeq: seq, authors: ['gemini-4-neon'] }); followed(x); });
       expect(check(r)).toEqual(['fallback_invalid:calls.3:F6']);
     });
     it('a valid one passes', () => expect(late(() => {})).toEqual([]));
@@ -770,11 +688,12 @@ describe('devloop gate: fallback F1–F11', () => {
   it('one interruption allows one fallback, also when the other one is still pending', () => {
     const pending: Partial<Call> = { outcome: 'pending', endedAt: null, termination: null, workspace: { before: h('tree-0'), after: null, residue: null } };
     const twice = (over: Partial<Call>) => fallback(x => { const first = x.calls.pop()!; x.calls.push({ ...structuredClone(first), ...over }, { ...first, seq: 4, startedAt: at(7) }); });
-    expect(failed(twice({}))).toEqual(['calls.2:F8', 'calls.3:F8']);
+    // 第二筆跳過了較晚的第一筆回退，所以另有 F1；第一筆引用的是最近一筆，單獨證明 F8。
+    expect(failed(twice({}))).toEqual(['calls.2:F8', 'calls.3:F1', 'calls.3:F8']);
     // 整份紀錄中，兩個寫入者重疊會先被結構拒絕；條件本身仍在函式層核對。
     const overlapping = twice(pending);
     expect(codesOf(overlapping)).toEqual(['call_overlap']);
-    expect(fallbackProblems(overlapping, overlapping.calls[3]!, clean)).toEqual(['F8']);
+    expect([2, 3].map(i => fallbackProblems(overlapping, overlapping.calls[i]!, clean))).toEqual([['F8'], ['F1', 'F8']]);
   });
 
   it('an interruption that never confirmed it stopped blocks every later writer', () => {
@@ -786,8 +705,12 @@ describe('devloop gate: fallback F1–F11', () => {
     expect(fallbackProblems(late, late.calls[2]!, clean)).toEqual(['F3']);
   });
 
-  it.each<[Call['outcome'], string[]]>([['service_failure', []], ['safety_refusal', ['calls.3:F9']], ['scope_violation', ['calls.3:F9']], ['unknown', ['calls.3:F9']]])('an earlier %s of the fallback model', (outcome, codes) => {
-    const r = fallback(x => { const last = x.calls.pop()!; x.calls.push({ ...structuredClone(last), fallbackOf: null, priorOutcomeDisclosed: false, outcome, outcomeEvidence: 'x' }, { ...last, seq: 4, startedAt: at(7) }); });
+  it.each<[Call['outcome'], string[]]>([['service_failure', []], ['safety_refusal', ['calls.4:F9']], ['scope_violation', ['calls.4:F9']], ['unknown', ['calls.4:F9']]])('an earlier %s of the fallback model', (outcome, codes) => {
+    // 兩者之間再有一筆首選中斷作為來源，回退條件才只剩 F9。
+    const r = fallback(x => {
+      const last = x.calls.pop()!, origin = structuredClone(x.calls[1]!);
+      x.calls.push({ ...structuredClone(last), fallbackOf: null, priorOutcomeDisclosed: false, outcome, outcomeEvidence: 'x', workspace: { before: h('tree-0'), after: h('tree-0'), residue: 'clean' } }, { ...origin, seq: 4, startedAt: at(7), endedAt: at(7) }, { ...last, seq: 5, startedAt: at(7), fallbackOf: 4 });
+    });
     expect(failed(r)).toEqual(codes);
   });
 
@@ -795,24 +718,29 @@ describe('devloop gate: fallback F1–F11', () => {
     expect(failed(fallback(r => { call(r, { actor: structuredClone(FALLBACK) as Call['actor'], outcome: 'safety_refusal', outcomeEvidence: 'x' }); followed(r); }))).toEqual([]);
   });
 
-  it('C, design and audit calls have no fallback, and the prior outcome must be disclosed', () => {
+  it('design calls have no fallback, C does not start from the A/B model, and the prior outcome must be disclosed', () => {
     const r = fallback(), input = clean, last = r.calls[2]!;
-    expect(fallbackProblems({ ...r, level: 'C' }, last, input)).toContain('F1');
-    expect(fallbackProblems({ ...r, calls: [r.calls[0]!, { ...r.calls[1]!, role: 'design' }, last] }, last, input)).toContain('F1');
+    expect(fallbackProblems({ ...r, level: 'C' }, last, input)).toEqual(['F1']);
+    expect(fallbackProblems({ ...r, calls: [r.calls[0]!, { ...r.calls[1]!, role: 'design' }, last] }, last, input)).toEqual(['F1']);
     expect(fallbackProblems(r, { ...last, priorOutcomeDisclosed: false }, input)).toEqual(['F11']);
   });
 
   describe('user authorization', () => {
-    const sign = (over: Parameters<typeof authorization>[2] = {}): Edit => r => { r.authorizations.push(authorization(r, 'fallback', { id: r.authorizations.length + 1, consumedAt: at(6), ...over })); };
+    const sign = (over: Parameters<typeof authorization>[2] = {}): Edit => r => {
+      const id = r.authorizations.length + 1, call_ = r.calls[2]!;
+      r.authorizations.push(authorization(r, 'fallback', { id, consumedAt: at(6), ...over }));
+      pin(call_, { fallbackAuthorizations: r.authorizations.flatMap(a => a.kind === 'fallback' ? [a.id] : []) });
+    };
     const LEVELS: Array<[string, Edit]> = [
-      ['A 級', r => { r.level = 'A'; r.scope!.facts.network = 'yes'; }],
-      ['productMethodAssets 為 yes 的 B 級', r => { r.scope!.facts.productMethodAssets = 'yes'; }],
+      ['A 級', r => { r.level = 'A'; yes(r, 'network'); }],
+      ['productMethodAssets 為 yes 的 B 級', r => { yes(r, 'productMethodAssets'); }],
       ['敏感路徑沒有理由', r => { r.scope!.write.push('AGENTS.md'); }],
     ];
     /** 改了範圍，所有證據都要跟著綁到新的範圍，案例才只剩一個變因。 */
     const rebind = (edit: Edit): Edit => r => {
       edit(r);
       for (const x of [...r.calls, ...r.audits]) x.scopeDigest = digestOf(r.scope);
+      // 派單快照的事實判斷與授權由 sync 依新的範圍推算。
       if (r.level === 'A') r.authorizations.push(authorization(r, 'boundary_change'));
     };
     it.each(LEVELS)('%s needs a consumed boundary authorization', (_label, edit) => {
@@ -843,6 +771,366 @@ describe('devloop gate: fallback F1–F11', () => {
   it('an accepted fallback always needs a post-implementation audit', () => {
     const r = fallback(x => { x.verifications[0]!.implementSeq = 3; moved(x, 9, 'ACCEPTED_OFFLINE'); });
     expect(check(r)).toEqual(['post_audit_invalid:missing']);
+  });
+});
+
+// ---------- V31 §2.1–§2.2 ----------
+
+describe('devloop gate: interruptions, retries and fallback at every level', () => {
+  type Actor = Call['actor'];
+  const ROLES = policy.roles, clone = <T,>(value: T): T => structuredClone(value);
+  type Step = [who: 'first' | 'fallback', outcome: Call['outcome'], over?: Partial<Call>];
+  /** `C` 沒有規格與審計；`Cs` 是帶規格、經過審計而未上鎖的 C 級。 */
+  type Kind = 'B' | 'C' | 'Cs';
+  const own: Partial<Facts> = { workspace: { acceptance: h('tree-1'), own: [], baselineChanged: [], testsReduced: [] } };
+  const factsOf = (kind: Kind, over: Partial<Facts> = {}) => ({ ...own, ...(kind === 'C' ? { specDigest: null } : {}), ...over });
+  /** 同一秒內依序派出的實作，內容全部相同；回退預設引用前一筆。最後進入 VERIFY。 */
+  function sequence(kind: Kind, steps: Step[], edit: Edit = () => {}): WorkRecord {
+    const template = until('VERIFY').calls[1]!;
+    const fill: Edit = r => {
+      if (kind !== 'B') { r.level = 'C'; r.scope!.write = ['docs/a.md']; }
+      const scopeDigest = digestOf(r.scope), designDigest = digestOf(designOf(r)), first = clone(kind === 'B' ? ROLES.implementAB : ROLES.implementC) as Actor;
+      r.calls = r.calls.filter(c => c.role !== 'implement');
+      for (const x of [...r.calls, ...r.audits]) x.scopeDigest = scopeDigest;
+      for (const [who, outcome, over] of steps) {
+        const done = outcome === 'completed', seq = r.calls.length + 1;
+        r.calls.push({ ...clone(template), seq, startedAt: at(5), endedAt: at(5), scopeDigest, designDigest, specDigest: kind === 'C' ? null : SPEC, actor: who === 'first' ? first : clone(ROLES.implementFallback) as Actor,
+          fallbackOf: who === 'first' ? null : seq - 1, priorOutcomeDisclosed: who === 'fallback', outcome, outcomeEvidence: done ? null : '合成理由',
+          workspace: { before: h('tree-0'), after: h(done ? 'tree-1' : 'tree-0'), residue: done ? 'kept' : 'clean' }, ...over });
+      }
+      edit(r);
+      for (const c of r.calls) if (c.designDigest === designDigest) c.designDigest = digestOf(designOf(r));
+    };
+    return kind === 'C' ? edited('brief', r => { moved(r, 5, 'IMPLEMENT'); moved(r, 6, 'VERIFY'); fill(r); }) : until('VERIFY', r => { r.verifications = []; fill(r); });
+  }
+  const codes = (kind: Kind, steps: Step[], edit?: Edit, over?: Partial<Facts>) => check(sequence(kind, steps, edit), facts(factsOf(kind, over)));
+  const implementOf = (r: WorkRecord, n: number) => r.calls.filter(c => c.role === 'implement')[n - 1]!;
+  /** 案例中第 n 筆實作的位置；B 級與帶規格的 C 級前面有一筆審計。 */
+  const place = (kind: Kind, n: number) => `calls.${n - (kind === 'C' ? 1 : 0)}`;
+  const accept: Edit = r => {
+    const last = r.calls.at(-1)!;
+    r.verifications = [{ ...record('accepted').verifications[0]!, implementSeq: last.seq, specDigest: last.specDigest, scopeDigest: last.scopeDigest }];
+    moved(r, 8, 'ACCEPTED_OFFLINE');
+  };
+
+  describe.each(['B', 'C', 'Cs'] as const)('level %s', kind => {
+    it.each(['safety_refusal', 'service_failure', 'unknown'] as const)('%s, then the fallback, needs no authorization', outcome => {
+      expect(codes(kind, [['first', outcome], ['fallback', 'completed']])).toEqual([]);
+    });
+    it.each<[string, Step[], Array<[n: number, code: string]>]>([
+      ['首選故障 → 首選完成', [['first', 'service_failure'], ['first', 'completed']], []],
+      ['首選故障 → 首選故障 → 首選', [['first', 'service_failure'], ['first', 'service_failure'], ['first', 'completed']], [[3, 'retry_exhausted']]],
+      ['首選故障 → 首選故障 → 回退完成', [['first', 'service_failure'], ['first', 'service_failure'], ['fallback', 'completed']], []],
+      ['首選故障 → 回退故障 → 首選', [['first', 'service_failure'], ['fallback', 'service_failure'], ['first', 'completed']], []],
+      ['首選故障 → 首選故障 → 回退故障 → 首選', [['first', 'service_failure'], ['first', 'service_failure'], ['fallback', 'service_failure'], ['first', 'completed']], [[4, 'retry_exhausted']]],
+      ['首選故障 → 首選完成 → 首選故障 → 首選', [['first', 'service_failure'], ['first', 'completed'], ['first', 'service_failure'], ['first', 'completed']], []],
+      ['首選故障 → 首選未完成 → 首選故障 → 首選', [['first', 'service_failure'], ['first', 'incomplete'], ['first', 'service_failure'], ['first', 'completed']], []],
+      ['首選故障 → 回退安全拒絕 → 首選', [['first', 'service_failure'], ['fallback', 'safety_refusal'], ['first', 'completed']], [[3, 'fallback_refused']]],
+      ['首選故障 → 回退結果不明 → 首選', [['first', 'service_failure'], ['fallback', 'unknown'], ['first', 'completed']], [[3, 'fallback_refused']]],
+      ['首選拒絕 → 首選', [['first', 'safety_refusal'], ['first', 'completed']], [[2, 'retry_refused']]],
+      ['首選結果不明 → 首選', [['first', 'unknown'], ['first', 'completed']], [[2, 'retry_refused']]],
+      ['首選拒絕 → 回退完成 → 首選', [['first', 'safety_refusal'], ['fallback', 'completed'], ['first', 'completed']], [[3, 'retry_refused']]],
+      ['首選越界 → 首選', [['first', 'scope_violation'], ['first', 'completed']], [[2, 'scope_refused']]],
+    ])('%s', (_label, steps, expected) => expect(codes(kind, steps)).toEqual(expected.map(([n, code]) => `${code}:${place(kind, n)}`)));
+    it('首選故障 → 首選越界 → 回退：引用哪一筆都不成立', () => {
+      const steps = (fallbackOf: number): Step[] => [['first', 'service_failure'], ['first', 'scope_violation'], ['fallback', 'completed', { fallbackOf }]], last = place(kind, 3), base = kind === 'C' ? 0 : 1;
+      expect(codes(kind, steps(base + 1))).toEqual([`fallback_invalid:${last}:F1`, `scope_refused:${last}`]);
+      expect(codes(kind, steps(base + 2))).toEqual([`fallback_invalid:${last}:F2`, `scope_refused:${last}`]);
+    });
+
+    const at_ = place(kind, 2), F = (code: string) => `fallback_invalid:${at_}:${code}`;
+    it.each<[string, Edit, () => string[]]>([
+      ['來源的 options 不同', r => { implementOf(r, 1).actor.options = { effort: 'x' }; }, () => [`implement_actor:${place(kind, 1)}`, F('F1')]],
+      ['未完成不回退', r => { implementOf(r, 1).outcome = 'incomplete'; }, () => [F('F2')]],
+      ['越界不回退', r => { implementOf(r, 1).outcome = 'scope_violation'; }, () => [F('F2'), `scope_refused:${at_}`]],
+      ['接受了模型切換', r => { implementOf(r, 1).settings.switchPrompt = 'accepted'; }, () => [F('F4')]],
+      ['有殘留', r => { implementOf(r, 1).workspace.residue = 'kept'; }, () => [F('F5')]],
+      ['事實快照不清楚', r => { pin(implementOf(r, 2), { boundaryClear: false }); }, () => [`dispatch_mismatch:${at_}`, F('F6')]],
+      ['正文不同', r => { implementOf(r, 1).bodyDigest = h('x'); }, () => [F('F7')]],
+      ['根源結論不同', r => { implementOf(r, 1).designDigest = h('x'); }, () => [F('F7')]],
+      ['回退到 A、B 級的首選', r => { implementOf(r, 2).actor = clone(ROLES.implementAB) as Actor; }, () => [F('F10')]],
+      ['回退到 C 級的首選', r => { implementOf(r, 2).actor = clone(ROLES.implementC) as Actor; }, () => [F('F10')]],
+      ['回退的 options 不同', r => { implementOf(r, 2).actor.options = { variant: 'low' }; }, () => [F('F10')]],
+    ])('refuses a fallback: %s', (_label, edit, expected) => expect(codes(kind, [['first', 'service_failure'], ['fallback', 'completed']], edit)).toEqual(expected()));
+    it('refuses the rest at the function level, where the structure would stop first', () => {
+      const r = sequence(kind, [['first', 'service_failure'], ['fallback', 'completed']]), last = implementOf(r, 2), input = { policy, designAuditValid: true };
+      expect(fallbackProblems(r, last, input)).toEqual([]);
+      expect(fallbackProblems(r, last, { ...input, designAuditValid: false })).toEqual(['F6']);
+      expect(fallbackProblems(r, { ...last, priorOutcomeDisclosed: false }, input)).toEqual(['F11']);
+      const running = clone(r); implementOf(running, 1).termination = 'cancel_unconfirmed';
+      expect(fallbackProblems(running, implementOf(running, 2), input)).toEqual(['F3']);
+      const twice = clone(r); twice.calls.push({ ...clone(last), seq: twice.calls.length + 1 });
+      expect([2, 3].map(n => fallbackProblems(twice, implementOf(twice, n), input))).toEqual([['F8'], ['F1', 'F8']]);
+      const refused = sequence(kind, [['first', 'service_failure'], ['fallback', 'safety_refusal'], ['first', 'service_failure'], ['fallback', 'completed']]);
+      expect(fallbackProblems(refused, implementOf(refused, 4), input)).toEqual(['F9']);
+    });
+  });
+
+  it('a C fallback starts from the C model only', () => {
+    expect(codes('C', [['first', 'safety_refusal', { actor: clone(ROLES.implementAB) as Actor }], ['fallback', 'completed']])).toEqual(['implement_actor:calls.0', 'fallback_invalid:calls.1:F1']);
+  });
+
+  describe('models and settings', () => {
+    const older = clone(policy); older.roles.implementC.options = { effort: 'low' };
+    const P0 = h('policy-0'), was = { policyDigest: P0, actor: clone(older.roles.implementC) as Actor };
+    const both: Partial<Facts> = { policies: new Map([[POLICY, policy], [P0, older]]) };
+    it('a service failure is not retried with other settings, even if each call matches its own policy', () => {
+      expect(codes('C', [['first', 'service_failure', was], ['first', 'completed']], undefined, both)).toEqual(['retry_settings:calls.1']);
+      expect(codes('C', [['first', 'service_failure', was], ['first', 'completed', was], ['first', 'completed']], undefined, both)).toEqual([]);
+    });
+    it('a refusal belongs to the model, whatever its options, policy, wording or spelling', () => {
+      const again = (first: Partial<Call>, second: Partial<Call> = {}, over: Partial<Facts> = both) => codes('C', [['first', 'safety_refusal', first], ['first', 'completed', second]], undefined, over);
+      expect(again(was)).toEqual(['retry_refused:calls.1']);
+      expect(again({}, { bodyDigest: h('body-2') })).toEqual(['retry_refused:calls.1']);
+      const spelled = { ...clone(ROLES.implementC), provider: ' ClaudeAgent ', model: 'CLAUDE-sonnet-5-6' } as Actor;
+      expect(again({ actor: spelled })).toEqual(['implement_actor:calls.0', 'retry_refused:calls.1']);
+    });
+  });
+
+  describe('what counts as the same work', () => {
+    const S2 = h('spec-2');
+    /** 首選被拒之後的歷史；全部發生在同一秒，只能以筆數分辨先後。 */
+    const later = (path: State[], length: number, spec: string) => {
+      const r = sequence('Cs', [['first', 'safety_refusal'], ['first', 'completed', { specDigest: spec }]], x => {
+        x.history = x.history.slice(0, -1); x.state = 'IMPLEMENT';
+        moved(x, 5, ...path); moved(x, 5, 'VERIFY');
+        pin(implementOf(x, 1), { historyLength: 7 }); pin(implementOf(x, 2), { historyLength: length });
+        x.spec!.digest = spec;
+      });
+      return check(r, facts(factsOf('Cs', { specDigest: spec })));
+    };
+    const redesign: State[] = ['DESIGN', 'AUDIT', 'READY', 'IMPLEMENT'];
+    it('new content after passing DESIGN is new work, also within one second', () => expect(later(redesign, 11, S2)).toEqual([]));
+    it.each<[string, State[], number, string]>([
+      ['改了規格而沒有回到 DESIGN', [], 7, S2], ['回到 DESIGN 而內容沒有改變', redesign, 11, SPEC],
+      ['兩筆都在回到設計之前派出', redesign, 7, S2],
+    ])('%s: still the same work', (_label, path, length, spec) => expect(later(path, length, spec)).toEqual(['retry_refused:calls.2']));
+    it('finishing other work in between does not clear a refusal', () => {
+      const r = sequence('Cs', [['first', 'safety_refusal'], ['first', 'completed', { specDigest: S2 }], ['first', 'completed']], x => {
+        x.history = x.history.slice(0, -1); x.state = 'IMPLEMENT';
+        moved(x, 5, ...redesign, ...redesign); moved(x, 5, 'VERIFY');
+        [7, 11, 15].forEach((historyLength, i) => pin(implementOf(x, i + 1), { historyLength }));
+      });
+      expect(check(r, facts(factsOf('Cs')))).toEqual(['retry_refused:calls.3']);
+    });
+  });
+
+  describe('locks, upgrades and what follows a C fallback', () => {
+    const steps: Step[] = [['first', 'safety_refusal'], ['fallback', 'completed']];
+    const lockedNow = signal(V1, V2), settled = [finding('fixed', { id: 'L1', severity: 'note', ref: 'root.lock' })];
+    const fresh: Edit = r => { if (r.root?.mode === 'full') r.root.newEvidence = { text: '合成', refs: ['docs/new.md:1'] }; };
+    const locked = (r: WorkRecord) => facts(factsOf(r.spec ? 'Cs' : 'C'), reviewedAs(r, lockedNow));
+    it('a locked C package may fall back once its audit is valid', () => {
+      const r = sequence('Cs', steps, x => { fresh(x); x.audits[0]!.findings = settled; for (const n of [1, 2]) pin(implementOf(x, n), { auditRequired: true }); });
+      expect(check(r, locked(r))).toEqual([]);
+    });
+    it('locking afterwards does not turn an earlier fallback into a violation; unlocking does not repair one', () => {
+      const plain = sequence('C', steps);
+      expect(check(plain, locked(plain))).toEqual(['design_audit_invalid:missing', 'lock_audit_required:history', 'lock_full_review:root.mode', 'lock_audit_opinion:audits', 'implement_before_audit:calls.1']);
+      expect(codes('C', steps, r => { pin(implementOf(r, 2), { auditRequired: true }); })).toEqual(['fallback_invalid:calls.1:F6']);
+    });
+    it('an audit that exists has to be valid even when it was not required', () => {
+      expect(codes('Cs', steps, r => { r.audits[0]!.findings = [finding('open')]; })).toEqual(['fallback_invalid:calls.2:F6', 'design_audit_invalid:blocker']);
+    });
+    it('a C fallback is accepted without a post-implementation audit, until the root decision changes', () => {
+      const done = () => sequence('C', steps, accept), f = facts(factsOf('C'));
+      expect(check(done(), f)).toEqual([]);
+      const rewrites: Edit[] = [r => { if (r.root?.mode === 'brief') r.root.premise.text = '改寫'; }, r => { r.expectations.push({ signal: SIG, denominator: 'x', expectedChange: 'x', noRegression: 'x', falsifier: 'x' }); }];
+      for (const rewrite of rewrites) { const r = done(); rewrite(r); expect(check(r, f)).toEqual(['implement_stale:calls.1']); }
+    });
+    it('filling in a pending result cannot touch what was known at dispatch', () => {
+      const now = sequence('C', steps), before = clone(now);
+      Object.assign(implementOf(before, 2), { outcome: 'pending', endedAt: null, termination: null, workspace: { before: h('tree-0'), after: null, residue: null } });
+      before.history.pop(); before.state = 'IMPLEMENT';
+      const against = (edit: Edit) => { const r = clone(now); edit(r); return check(r, facts(factsOf('C', { committed: before }))); };
+      expect(against(() => {})).toEqual([]);
+      expect(against(r => { implementOf(r, 2).dispatch.promptDigest = h('x'); })).toEqual(['append_only:calls.1']);
+      expect(against(r => { for (const n of [1, 2]) implementOf(r, n).designDigest = h('x'); })).toEqual(['append_only:calls.0', 'append_only:calls.1', 'implement_stale:calls.1']);
+    });
+
+    /** 沒有規格的 C 級先回退完成，再回 DESIGN 升為 B 級、補規格與審計，由 B 級首選重做。 */
+    const raised = (level: 'A' | 'B', spec: string | null, redo = true) => {
+      const early = sequence('C', steps).calls, late = until('VERIFY').calls;
+      return edited('accepted', r => {
+        const scopeDigest = digestOf(r.scope), S = (states: State[], minute: number) => moved(r, minute, ...states);
+        r.level = level; r.history = r.history.slice(0, 4); r.state = 'DESIGN'; r.verifications = [];
+        S(['READY', 'IMPLEMENT'], 2); S(['DESIGN', 'AUDIT'], 3); S(['READY'], 4); S(['IMPLEMENT'], 5); S(['VERIFY'], 6);
+        r.calls = [...early.map(c => ({ ...clone(c), startedAt: at(2), endedAt: at(2), specDigest: spec, scopeDigest: h('scope-0') })), { ...clone(late[0]!), seq: 3, scopeDigest }, ...(redo ? [{ ...clone(late[1]!), seq: 4, scopeDigest }] : [])];
+        for (const c of r.calls.slice(0, 2)) pin(c, { historyLength: 6, auditRequired: spec !== null });
+        r.audits[0]!.callSeq = 3;
+        if (level === 'A') { r.authorizations = [authorization(r, 'boundary_change')]; }
+      });
+    };
+    it('C without a spec may be raised to B: the old fallback stays history, and still calls for a post-implementation audit', () => {
+      const r = raised('B', null);
+      expect(check(r)).toEqual([]);
+      const done = clone(r); accept(done);
+      expect(check(done)).toEqual(['post_audit_invalid:missing']);
+    });
+    it('the old fallback is no result for the raised package', () => {
+      expect(check(raised('B', null, false))).toEqual(['implement_actor:calls.1', 'implement_stale:calls.1', 'implement_before_audit:calls.1']);
+    });
+    it('C with a spec cannot be raised, and nothing is raised to A', () => {
+      const refused = ['implement_actor:calls.0', 'fallback_invalid:calls.1:F1', 'fallback_invalid:calls.1:F6'];
+      expect(check(raised('B', SPEC))).toEqual(refused);
+      expect(check(raised('A', SPEC))).toEqual(refused);
+      expect(check(raised('A', null))).toEqual(['dispatch_mismatch:calls.0', 'implement_actor:calls.0', 'dispatch_mismatch:calls.1', 'fallback_invalid:calls.1:F1']);
+    });
+  });
+
+  describe('which authorization releases what', () => {
+    const steps: Step[] = [['first', 'service_failure'], ['fallback', 'completed']];
+    /** 依序加入回退授權，並由回退呼叫選取 `cite`（預設全部）。 */
+    const grant = (list: Array<Parameters<typeof authorization>[2]>, cite?: number[]): Edit => r => {
+      const callSeq = implementOf(r, 1).seq;
+      list.forEach((over, i) => r.authorizations.push(authorization(r, 'fallback', { id: i + 1, at: at(5), consumedAt: at(5), ...over, binds: { callSeq, ...over?.binds } })));
+      pin(implementOf(r, 2), { fallbackAuthorizations: cite ?? list.map((_, i) => i + 1) });
+    };
+    const switched: Edit = r => { implementOf(r, 1).settings.globalConfigChanged = 'yes'; };
+    const assets: Edit = r => { yes(r, 'productMethodAssets'); for (const x of [...r.calls, ...r.audits]) x.scopeDigest = digestOf(r.scope); };
+    const all = (...edits: Edit[]): Edit => r => { for (const edit of edits) edit(r); };
+    it('C without a spec: a settings authorization bound to “no spec”', () => {
+      expect(codes('C', steps, switched)).toEqual(['fallback_invalid:calls.1:F4']);
+      expect(codes('C', steps, all(switched, grant([{ covers: ['settings'] }])))).toEqual([]);
+      expect(codes('C', steps, all(switched, grant([{ covers: ['settings'], binds: { specDigest: SPEC } }])))).toEqual(['fallback_invalid:calls.1:F4']);
+    });
+    it('B: one authorization for both items, or two for one each', () => {
+      const need = all(assets, switched);
+      expect(codes('B', steps, need)).toEqual(['fallback_invalid:calls.2:F4', 'fallback_invalid:calls.2:F6']);
+      expect(codes('B', steps, all(need, grant([{ covers: ['boundary', 'settings'] }])))).toEqual([]);
+      expect(codes('B', steps, all(need, grant([{ covers: ['boundary'] }, { covers: ['settings'] }])))).toEqual([]);
+      expect(codes('B', steps, all(need, grant([{ covers: ['boundary'] }, { covers: ['settings'] }], [1])))).toEqual(['fallback_invalid:calls.2:F4']);
+      expect(codes('B', steps, all(need, grant([{ covers: ['boundary', 'settings'] }], [])))).toEqual(['fallback_invalid:calls.2:F4', 'fallback_invalid:calls.2:F6']);
+      expect(codes('B', steps, all(assets, grant([{ covers: ['boundary'], binds: { specDigest: null } }])))).toEqual(['fallback_invalid:calls.2:F6']);
+    });
+    it('the structure refuses reuse, duplicates, other kinds and citations outside a fallback', () => {
+      const refused = (steps_: Step[], edit: Edit) => codesOf(sequence('B', steps_, edit)), one = grant([{ covers: ['settings'] }]);
+      expect(refused(steps, one)).toEqual([]);
+      expect(refused([...steps, ['fallback', 'completed']], r => { one(r); pin(implementOf(r, 3), { fallbackAuthorizations: [1] }); })).toEqual(['authorization_reused']);
+      expect(refused(steps, r => { one(r); pin(implementOf(r, 2), { fallbackAuthorizations: [1, 1] }); })).toEqual(['ref_dispatch']);
+      expect(refused(steps, r => { one(r); pin(implementOf(r, 2), { fallbackAuthorizations: [2] }); })).toEqual(['ref_dispatch']);
+      expect(refused(steps, r => { r.authorizations = [authorization(r, 'boundary_change')]; pin(implementOf(r, 2), { fallbackAuthorizations: [1] }); })).toEqual(['ref_dispatch']);
+      expect(refused(steps, r => { one(r); pin(implementOf(r, 1), { fallbackAuthorizations: [1] }); pin(implementOf(r, 2), { fallbackAuthorizations: [] }); })).toEqual(['ref_dispatch']);
+    });
+    it('changing method assets is never level C', () => {
+      const r = edited('brief', x => { yes(x, 'productMethodAssets'); });
+      expect(check(r, facts(factsOf('C')))).toEqual(['level_too_low:level']);
+    });
+  });
+
+  describe('what was known at dispatch is kept apart from what is current', () => {
+    const steps: Step[] = [['first', 'service_failure'], ['fallback', 'completed']];
+    const mismatch = (list: string[]) => list.filter(code => code.startsWith('dispatch_mismatch'));
+    it('later changes of scope, path levels or the workspace leave earlier calls alone', () => {
+      // 範圍已改變：舊呼叫的事實無法重算，只採用快照。
+      expect(mismatch(codes('C', steps, r => { for (const c of r.calls) { c.scopeDigest = h('scope-0'); pin(c, { boundaryClear: false }); } }))).toEqual([]);
+      // 政策日後把這個檔案改為敏感；呼叫依它當時的政策判斷。
+      const newer = clone(policy); newer.paths.push({ path: 'docs/a.md', level: 'B', sensitive: true });
+      const P2 = h('policy-9'), f: Partial<Facts> = { policy: newer, policyDigest: P2, policies: new Map([[POLICY, policy], [P2, newer]]) };
+      expect(codes('C', steps, undefined, f)).toEqual(['level_too_low:level', 'sensitive_rationale:scope.boundaryRationale', 'implement_stale:calls.1']);
+      expect(mismatch(codes('C', steps, r => { for (const c of r.calls) c.policyDigest = P2; }, f))).toEqual(['dispatch_mismatch:calls.0', 'dispatch_mismatch:calls.1']);
+      expect(codes('B', steps, undefined, { workspace: { acceptance: h('tree-1'), own: ['AGENTS.md'], baselineChanged: [], testsReduced: [] } })).toEqual(['sensitive_rationale:scope.boundaryRationale', 'scope_changed:AGENTS.md']);
+    });
+    it('refuses a snapshot that differs from what can be recomputed', () => {
+      expect(codes('B', [['first', 'completed']], r => { pin(implementOf(r, 1), { boundaryClear: false }); })).toEqual(['dispatch_mismatch:calls.1']);
+      expect(codes('B', [['first', 'completed']], r => { pin(implementOf(r, 1), { auditRequired: false }); })).toEqual(['dispatch_mismatch:calls.1']);
+      expect(codes('B', [['first', 'completed']], r => { pin(implementOf(r, 1), { audit: null }); })).toEqual(['dispatch_mismatch:calls.1']);
+      expect(codes('B', [['first', 'completed']], r => { pin(r.calls[0]!, { boundaryClear: false }); })).toEqual(['dispatch_mismatch:calls.0']);
+      const twice = until('VERIFY', r => { const implement = r.calls.pop()!; r.verifications = []; audits(r, {}, { confirms: 1 }); append(r, implement, {}); pin(r.calls[2]!, { audit: 1 }); });
+      expect(check(twice)).toEqual(['dispatch_mismatch:calls.2']);
+    });
+    it.each<[string, Edit]>([
+      ['有規格摘要而沒有路徑', r => { pin(implementOf(r, 1), { specPath: null }); }], ['沒有規格摘要而有路徑', r => { implementOf(r, 1).specDigest = null; pin(implementOf(r, 1), { specPath: 'docs/a.md' }); }],
+      ['筆數遞減', r => { pin(implementOf(r, 1), { historyLength: 7 }); pin(implementOf(r, 2), { historyLength: 6 }); }], ['筆數超出', r => { pin(implementOf(r, 2), { historyLength: 9 }); }],
+      ['筆數指向較晚的轉移', r => { pin(implementOf(r, 2), { historyLength: 8 }); }], ['筆數早於已發生的轉移', r => { pin(implementOf(r, 1), { historyLength: 5 }); pin(implementOf(r, 2), { historyLength: 5 }); }],
+      ['審計呼叫帶實作的欄位', r => { pin(r.calls[0]!, { auditRequired: true }); }], ['審計呼叫引用審計', r => { pin(r.calls[0]!, { audit: 1 }); }], ['實作帶確認對象', r => { pin(implementOf(r, 1), { confirms: 1 }); }],
+      ['引用不存在的審計', r => { pin(implementOf(r, 1), { audit: 2 }); }], ['確認不存在的審計', r => { pin(r.calls[0]!, { confirms: 2 }); r.audits[0]!.confirms = 2; }],
+    ])('the structure refuses: %s', (_label, edit) => expect(codesOf(sequence('B', steps, edit))).toContain('ref_dispatch'));
+    it('a spec that only moved is another file: F7, and no current evidence', () => {
+      const moved_ = 'docs/superpowers/specs/moved.md';
+      expect(codes('B', steps, r => { pin(implementOf(r, 1), { specPath: moved_ }); })).toEqual(['fallback_invalid:calls.2:F7']);
+      const r = sequence('B', steps); r.spec!.path = moved_;
+      expect(check(r, facts(factsOf('B')))).toEqual(['design_audit_invalid:path', 'implement_stale:calls.2']);
+    });
+    it('the confirmed audit is fixed when the audit is dispatched', () => {
+      const r = until('READY', x => audits(x, {}, { confirms: 1 }));
+      expect(codesOf(r)).toEqual([]);
+      r.audits[1]!.confirms = null;
+      expect(codesOf(r)).toEqual(['audit_confirms']);
+    });
+  });
+});
+
+describe('devloop gate: audits that were dispatched or recorded, required or not', () => {
+  const PENDING: Partial<Call> = { outcome: 'pending', endedAt: null, termination: null, workspace: { before: h('tree-1'), after: null, residue: null } };
+  const review_ = (r: WorkRecord, over: Partial<Call> = {}) => auditCall(r, { role: 'review', startedAt: at(8), endedAt: at(8), ...over });
+  const post = (r: WorkRecord, findings: Audit['findings'] = [], over: Partial<Audit> = {}) => {
+    const { seq } = review_(r);
+    r.audits.push({ ...r.audits[0]!, id: r.audits.length + 1, phase: 'post_implementation', callSeq: seq, authors: ['gemini-4-neon', 'claude-opus-5-6'], acceptanceDigest: h('tree-1'), findings, ...over });
+  };
+  const sensitive: Edit = r => { r.scope!.write.push('AGENTS.md'); r.scope!.boundaryRationale = '只改文字'; for (const x of [...r.calls, ...r.audits, ...r.verifications]) x.scopeDigest = digestOf(r.scope); };
+  const land = (edit: Edit) => check(until('ACCEPTED_OFFLINE', r => { edit(r); r.landed = { commit: 'a'.repeat(40), at: at(9), verification: 1 }; }), facts({ committed: until('ACCEPTED_OFFLINE', edit) }));
+  const both = (edit: Edit) => { const r = until('ACCEPTED_OFFLINE', edit), [enter, stay] = [true, false].map(entering => check(r, facts(), entering)); expect(stay).toEqual(enter); return [enter, land(edit)]; };
+
+  it.each<[string, Edit]>([['必要', sensitive], ['非必要', () => {}]])('a second post-implementation audit cannot be left out (%s)', (_label, base) => {
+    const code = ['audit_unrecorded:calls.3'];
+    expect(both(r => { base(r); post(r); })).toEqual([[], []]);
+    expect(both(r => { base(r); post(r); review_(r, PENDING); })).toEqual([code, code]);
+    expect(both(r => { base(r); post(r); review_(r); })).toEqual([code, code]);
+    // 沒有完成的審計沒有意見可以收錄。
+    expect(both(r => { base(r); post(r); review_(r, { outcome: 'service_failure', outcomeEvidence: 'x' }); })).toEqual([[], []]);
+    expect(both(r => { base(r); post(r); post(r); })).toEqual([[], []]);
+    expect(both(r => { base(r); post(r); post(r, [finding('open')]); })).toEqual([['post_audit_invalid:blocker'], ['post_audit_invalid:blocker']]);
+  });
+  it('an unrecorded design audit blocks every state from READY on, but neither asking nor going back', () => {
+    for (const state of ['READY', 'IMPLEMENT', 'VERIFY', 'ACCEPTED_OFFLINE'] as const) for (const over of [{}, PENDING]) {
+      const r = until(state, x => { x.calls = x.calls.slice(0, 1); auditCall(x, { startedAt: at(4), endedAt: at(4), ...over }); if (state !== 'READY') { const c = append(x, until('VERIFY').calls[1]!, { startedAt: at(5), endedAt: at(6) }); x.verifications[0]!.implementSeq = c.seq; } else x.verifications = []; });
+      expect(check(r), state).toEqual(['audit_unrecorded:calls.1']);
+      for (const to of state === 'READY' ? ['BLOCKED_USER', 'DESIGN'] as const : ['BLOCKED_USER'] as const) {
+        const next = structuredClone(r); if (to === 'BLOCKED_USER') next.blocked = { from: state, code: 'x', needs: 'x' };
+        moved(next, 20, to);
+        expect(check(next), `${state} ${to}`).toEqual([]);
+      }
+    }
+  });
+  it('a blocker of a voluntary audit stays until the same id is settled; a stale voluntary audit without one does not matter', () => {
+    const open = ['post_audit_invalid:blocker'], settle = (disposition: 'fixed' | 'rejected') => (r: WorkRecord) => { post(r, [finding('open')]); post(r, [finding(disposition)], { confirms: 2 }); };
+    expect(both(r => post(r, [finding('open')]))).toEqual([open, open]);
+    expect(both(r => { post(r, [finding('open')]); post(r); })).toEqual([open, open]);
+    expect(both(r => { post(r, [finding('open')]); post(r, [finding('open', { severity: 'note' })]); })).toEqual([open, open]);
+    expect(both(r => { post(r, [finding('open')]); post(r, [finding('fixed', { id: 'B2' })]); })).toEqual([open, open]);
+    for (const disposition of ['fixed', 'rejected'] as const) expect(both(settle(disposition))).toEqual([[], []]);
+    expect(both(r => post(r, [], { acceptanceDigest: h('tree-0') }))).toEqual([[], []]);
+  });
+  it('the same content that failed first needs an explanation', () => {
+    const verified = (first: Partial<WorkRecord['verifications'][number]>, last: Partial<WorkRecord['verifications'][number]> = {}) => check(until('ACCEPTED_OFFLINE', r => { const v = r.verifications[0]!; r.verifications = [{ ...v, exitCode: 1, ...first }, { ...v, id: 2, ...last }]; }));
+    expect(verified({})).toEqual(['flake_missing:verifications.1']);
+    expect(verified({}, { flakes: [{ test: 'synthetic', failures: 1, reruns: 1, workPackage: null }] })).toEqual([]);
+    for (const other of [{ exitCode: 0 }, { digestBefore: h('tree-0') }, { digestBefore: h('tree-0'), digestAfter: h('tree-0') }, { specDigest: h('x') }, { scopeDigest: h('x') }, { policyDigest: h('x') }]) expect(verified(other), JSON.stringify(other)).toEqual([]);
+    expect(verified({}, { exitCode: 2 })).toEqual(['verification_invalid:exitCode']);
+  });
+  it('the package directory is never a write target', () => {
+    for (const write of ['docs/superpowers/work/**', RECORD, 'docs/superpowers/**']) {
+      expect(check(edited('brief', r => { r.scope!.write = [write]; }), facts({ specDigest: null, workspace: { acceptance: h('x'), own: [], baselineChanged: [], testsReduced: [] } })), write).toEqual(['scope_unsupported:scope.write.0']);
+    }
+  });
+  it('every fact that is yes says what it involves, exactly once, and no other fact does', () => {
+    const detail = (edit: Edit) => check(until('AUDIT', edit)), missing = ['fact_detail:scope.facts.productMethodAssets'];
+    expect(detail(r => { r.scope!.facts.productMethodAssets = 'yes'; })).toEqual(missing);
+    expect(detail(r => { yes(r, 'productMethodAssets'); r.scope!.factDetails.push({ fact: 'productMethodAssets', detail: '另一筆' }); })).toEqual(missing);
+    expect(detail(r => { r.scope!.factDetails = [{ fact: 'productMethodAssets', detail: '多出' }]; })).toEqual(missing);
+  });
+});
+
+describe('devloop in a repository: policy versions', () => {
+  it('a call made under a policy of an older structure is not guessed at', () => {
+    const repo = repository(), path = 'scripts/devloop/policy.json', now = readFileSync(join(repo, path), 'utf8');
+    const old = JSON.stringify({ ...JSON.parse(now), schema: 1, version: 1, fallback: { levels: ['A', 'B'], from: 'implementAB', to: 'implementFallback' } });
+    put(repo, path, old); git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'old policy');
+    put(repo, path, now);
+    const { base } = digest(repo);
+    accepted(repo, { base, edit: r => { r.calls[1]!.policyDigest = digestOf(JSON.parse(old)); } });
+    expect(enter(repo, 'ACCEPTED_OFFLINE').lines).toEqual(['call_policy_unknown: calls.1', 'implement_stale: calls.1']);
   });
 });
 
@@ -965,7 +1253,7 @@ describe('devloop gate: exposure period', () => {
   });
   it('a brief review with an effect may be confirmed by exposure', () => {
     const brief = (edit: Edit = () => {}) => at_('CONFIRMED', r => { signed(used)(r); r.root = { ...record('brief').root as Extract<WorkRecord['root'], { mode: 'brief' }>, effect: 'changes_default' }; edit(r); });
-    const f = (r: WorkRecord, event: Event = MINE) => check(r, facts({ committed: { ...until('ACCEPTED_OFFLINE'), root: r.root, audits: r.audits } }, signal(V1, event, seen(1, 2))));
+    const f = (r: WorkRecord, event: Event = MINE) => check(r, facts({ committed: { ...until('ACCEPTED_OFFLINE'), root: r.root, audits: r.audits, calls: r.calls } }, signal(V1, event, seen(1, 2))));
     expect(f(brief())).toEqual([]);
     expect(f(brief(), { ...MINE, effect: 'opt_in' } as Event)).toEqual([`patch_event_mismatch:${SIG}`]);
   });
@@ -1006,7 +1294,7 @@ describe('devloop gate: exposure period', () => {
         const r = at_('EXPOSED', x => { moved(x, 12, 'AWAITING_EXPOSURE'); x.signals.push({ id: other, patchKeys: ['V3/mine'] }); x.expectations.push({ ...x.expectations[0]!, signal: other }); signed(used)(x); x.authorizations[0]!.run!.maxRuns = maxRuns; });
         // 第二個訊號在驗收前就已引用，所以 HEAD 上的紀錄也有它。
         const committed = structuredClone(until('ACCEPTED_OFFLINE'));
-        Object.assign(committed, { signals: [...committed.signals, { id: other, patchKeys: [] }], expectations: r.expectations, audits: r.audits });
+        Object.assign(committed, { signals: [...committed.signals, { id: other, patchKeys: [] }], expectations: r.expectations, audits: r.audits, calls: r.calls });
         return check(r, facts({ committed, signals: new Map([[SIG, ledger(mine)], [other, { ...ledger(theirs), id: other }]]) }, ledger()));
       };
       expect(spend(1, runs(1), runs(1))).toEqual([]);
@@ -1117,10 +1405,11 @@ describe('devloop gate: committed content is append-only', () => {
   it('the level is never lowered, and the base is only recaptured through DESIGN', () => {
     expect(against(until('READY', r => { r.level = 'A'; }), until('READY'))).toContain('level_lowered:level');
     const recapture: Edit = r => { r.base!.capturedAt = at(3); };
-    expect(against(until('AUDIT'), until('READY', recapture))).toEqual([]);
-    expect(against(until('READY'), until('IMPLEMENT', recapture))).toEqual(['base_changed:base']);
-    const again = until('READY', r => { moved(r, 5, 'DESIGN', 'AUDIT'); recapture(r); });
-    expect(against(until('READY'), again)).toEqual([]);
+    // 這些狀態還沒有派出實作；案例留著的後來呼叫會使 history 筆數不一致。
+    const at_ = (state: State, edit: Edit = () => {}) => until(state, r => { r.calls = r.calls.filter(c => c.role !== 'implement'); r.verifications = []; edit(r); });
+    expect(against(at_('AUDIT'), at_('READY', recapture))).toEqual([]);
+    expect(against(at_('READY'), at_('IMPLEMENT', recapture))).toEqual(['base_changed:base']);
+    expect(against(at_('READY'), at_('READY', r => { moved(r, 5, 'DESIGN', 'AUDIT'); recapture(r); }))).toEqual([]);
   });
 });
 
@@ -1159,45 +1448,6 @@ describe('devloop digests', () => {
 });
 
 // ---------- 臨時倉庫 ----------
-
-const GIT_ENV = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
-const git = (repo: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=synthetic', '-c', 'user.email=synthetic@example.test', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8', env: GIT_ENV }).trim();
-const put = (repo: string, path: string, text: string) => { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), text); };
-const SPEC_PATH = 'docs/superpowers/specs/example.md', WORKBOOK = 'apps/launcher/src/workbook.ts', RECORD = `docs/superpowers/work/${WP1}.json`, LEDGER = `docs/superpowers/work/signals/${SIG}.json`;
-const FILES: Record<string, string> = {
-  '.gitignore': 'node_modules\n.devloop/\n', 'package.json': '{ "type": "module" }\n', [SPEC_PATH]: '# 合成\n\n**狀態（2026-12-26）：定稿。**\n\n## 1. 規則\n\n正文。\n\n## 2. 實作與驗收結果\n\n無。\n', [WORKBOOK]: 'export const a = 1;\n',
-  'tests/contract/workbook.test.ts': 'one\ntwo\n', 'tests/contract/helpers/data.json': '{\n}\n', 'tests/eval/x.test.ts': 'one\ntwo\n', 'docs/other.md': '其他\n', 'docs/gates/old/evidence.txt': 'old\n',
-  'vitest.config.ts': 'export default {};\n', 'tsconfig.build.json': '{}\n', 'fixtures/data.txt': 'x\n'
-};
-function repository(): string {
-  const repo = temp.tempDir('devloop-');
-  for (const [path, text] of Object.entries(FILES)) put(repo, path, text);
-  cpSync(join(REPO, 'scripts/devloop'), join(repo, 'scripts/devloop'), { recursive: true });
-  git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-qm', 'base');
-  return repo;
-}
-const devloop = (repo: string, ...argv: string[]) => execute(argv, { root: repo, now: NOW });
-interface Digests { acceptance: string; policy: string; base: NonNullable<WorkRecord['base']>; spec?: string | null; scope?: string | null; design?: string | null; body?: string }
-function digest(repo: string, ...argv: string[]): Digests {
-  const result = devloop(repo, 'digest', ...argv);
-  expect(result.code, result.lines.join('\n')).toBe(0);
-  return JSON.parse(result.lines[0]!) as Digests;
-}
-const save = (repo: string, r: WorkRecord) => put(repo, RECORD, JSON.stringify(r, null, 2));
-/** 以倉庫實際內容組成紀錄：先擷取基準，再改範圍內的檔案，最後收錄驗收。 */
-function accepted(repo: string, options: { base?: Digests['base']; edit?: Edit; change?: boolean } = {}): WorkRecord {
-  const base = options.base ?? digest(repo).base;
-  if (options.change !== false) put(repo, WORKBOOK, 'export const a = 2;\n');
-  const now = digest(repo), r = record('accepted', { spec: specDigest(readFileSync(join(repo, SPEC_PATH), 'utf8')), policy: now.policy, 'tree-1': now.acceptance });
-  r.base = base;
-  options.edit?.(r);
-  put(repo, LEDGER, JSON.stringify(reviewed(V1)));
-  save(repo, r);
-  return r;
-}
-const enter = (repo: string, state: State) => devloop(repo, 'gate', WP1, state);
 
 describe('devloop in a repository: acceptance binding', () => {
   it('accepted content stays valid when it is only committed', () => {
@@ -1439,6 +1689,20 @@ describe('devloop in a repository: checks that used to be skipped', () => {
     expect(next(2, null, false)).toEqual({ code: 0, lines: [`pass: ${WP1} EXPOSED`] });
     expect(next(2, null, true)).toMatchObject({ code: 1, lines: expect.arrayContaining(['  authorization_missing: exposures.1']) });
     expect(next(2, at(12), true)).toMatchObject({ code: 0 });
+
+    // 以輸入檔預演：編號由宿主計算，候選紀錄恰有兩筆，檔案不變。
+    const rehearse = (authorizationId?: number) => {
+      const x = structuredClone(r);
+      x.authorizations.push(second);
+      save(repo, x);
+      put(repo, '.devloop/in.json', JSON.stringify({ to: 'EXPOSED', reason: '合成', ...(authorizationId === undefined ? {} : { authorization: authorizationId }) }));
+      const before = readFileSync(join(repo, RECORD), 'utf8'), result = devloop(repo, 'gate', WP1, 'EXPOSED', '--input', '.devloop/in.json');
+      expect(readFileSync(join(repo, RECORD), 'utf8')).toBe(before);
+      return result;
+    };
+    expect(rehearse(2)).toEqual({ code: 0, lines: [`pass: ${WP1} EXPOSED`] });
+    expect(rehearse(1)).toEqual({ code: 1, lines: [`exposure_authorization: ${RECORD}`] });
+    expect(rehearse()).toEqual({ code: 2, lines: ['input_invalid: authorization'] });
   });
 
   it.each<[string, unknown]>([['缺 events', { ...signal(V1), events: undefined }], ['events 不是陣列', { ...signal(V1), events: {} }], ['不是物件', null]])('a committed ledger that cannot be compared is an error, not an empty one: %s', (_label, broken) => {
@@ -1547,14 +1811,26 @@ describe('devloop in a repository: what status shows', () => {
 // ---------- 命令列 ----------
 
 describe('devloop command line', () => {
-  it('parses exactly the three commands of this round', () => {
-    expect(parseArgs(['status'])).toEqual({ name: 'status', json: false });
-    expect(parseArgs(['status', '--json'])).toEqual({ name: 'status', json: true });
-    expect(parseArgs(['gate', WP1, 'READY'])).toEqual({ name: 'gate', id: WP1, target: 'READY' });
-    expect(parseArgs(['digest', '--body', '.devloop/x', WP1])).toEqual({ name: 'digest', id: WP1, body: '.devloop/x' });
-    for (const argv of [[], ['record'], ['brief', WP1], ['verify', WP1], ['status', 'x'], ['gate', WP1], ['gate', '../x', 'READY'], ['gate', WP1, 'DONE'], ['gate', WP1, 'READY', 'x'], ['digest', 'x'], ['digest', WP1, WP1], ['digest', '--body']]) {
+  it.each<[string[], Command]>([
+    [['status'], { name: 'status', json: false }], [['status', '--json'], { name: 'status', json: true }],
+    [['gate', WP1, 'READY'], { name: 'gate', id: WP1, target: 'READY' }], [['gate', WP1, 'READY', '--input', '.devloop/x'], { name: 'gate', id: WP1, target: 'READY', input: '.devloop/x' }],
+    [['digest'], { name: 'digest' }], [['digest', '--body', '.devloop/x', WP1], { name: 'digest', id: WP1, body: '.devloop/x' }],
+    [['brief', WP1, '--input', 'x'], { name: 'brief', id: WP1, input: 'x', json: false }], [['brief', WP1, '--call', '2', '--body', 'x', '--json'], { name: 'brief', id: WP1, call: 2, body: 'x', json: true }],
+    [['record', 'recover'], { name: 'record', recover: true }], [['record', WP1, 'base'], { name: 'record', id: WP1, kind: 'base' }],
+    ...(['spec', 'call', 'result', 'audit', 'authorization', 'land', 'exposure', 'transition'] as const).map((kind): [string[], Command] => [['record', WP1, kind, '--input', 'x'], { name: 'record', id: WP1, kind, input: 'x' }]),
+    [['verify', WP1], { name: 'verify', id: WP1, minutes: 30 }], [['verify', WP1, '--flakes', 'x', '--timeout-minutes', '120'], { name: 'verify', id: WP1, minutes: 120, flakes: 'x' }],
+    [['leak-scan'], { name: 'leak-scan' }], [['index', '--check'], { name: 'index' }],
+  ])('parses %j', (argv, command) => expect(parseArgs(argv)).toEqual(command));
+  it('refuses everything else', () => {
+    for (const argv of [[], ['unknown'], ['status', 'x'], ['status', '--json', '--json'], ['gate', WP1], ['gate', '../x', 'READY'], ['gate', WP1, 'DONE'], ['gate', WP1, 'READY', 'x'], ['gate', WP1, 'READY', '--input'], ['gate', WP1, 'READY', '--input', 'x', '--input', 'x'],
+      ['digest', 'x'], ['digest', WP1, WP1], ['digest', '--body'], ['record'], ['record', WP1], ['record', WP1, 'call'], ['record', WP1, 'base', '--input', 'x'], ['record', WP1, 'verification', '--input', 'x'], ['record', 'recover', WP1], ['record', 'x', 'base'],
+      ['brief', WP1], ['brief', WP1, '--input', 'x', '--body', 'y'], ['brief', WP1, '--call', '2'], ['brief', WP1, '--call', '0', '--body', 'x'], ['brief', WP1, '--call', '2x', '--body', 'x'], ['brief', '--input', 'x'],
+      ['verify'], ['verify', 'x'], ['verify', WP1, '--unknown', 'x'], ...['0', '121', '1.5', '-1', 'x'].map(minutes => ['verify', WP1, '--timeout-minutes', minutes]), ['verify', WP1, '--flakes'],
+      ['leak-scan', 'x'], ['leak-scan', '--json'], ['index'], ['index', '--check', 'x']]) {
       expect(() => parseArgs(argv), argv.join(' ')).toThrow('usage');
     }
+    // 需要等待子程序的命令不能由同步入口執行。
+    expect(devloop(repository(), 'verify', WP1)).toEqual({ code: 2, lines: ['usage'] });
   });
 
   it('structure errors give the field path but never the value', () => {
@@ -1604,6 +1880,15 @@ describe('devloop command line', () => {
     expect(enter(repo, 'DESIGN')).toMatchObject({ code: 1, lines: expect.arrayContaining([`root_chosen: ${RECORD}`]) });
     expect(enter(repo, 'READY')).toMatchObject({ code: 1, lines: expect.arrayContaining([`history_edge: ${RECORD}`]) });
     expect(devloop(repo, 'gate', WP2, 'READY')).toEqual({ code: 2, lines: [`file_missing: docs/superpowers/work/${WP2}.json`] });
+    // 以輸入檔預演時，原紀錄不得帶預填內容，而 `review` 事件由候選帳本提供。
+    const input = { to: 'OBSERVE_ONLY', reason: '合成', observation: r.observation };
+    put(repo, '.devloop/in.json', JSON.stringify(input));
+    const rehearse = () => devloop(repo, 'gate', WP1, 'OBSERVE_ONLY', '--input', '.devloop/in.json');
+    expect(rehearse()).toMatchObject({ code: 2, lines: [`observation: ${RECORD}`] });
+    save(repo, { ...r, observation: null });
+    put(repo, LEDGER, JSON.stringify(signal(V1)));
+    expect(rehearse()).toEqual({ code: 0, lines: [`pass: ${WP1} OBSERVE_ONLY`] });
+    expect(enter(repo, 'OBSERVE_ONLY')).toEqual({ code: 1, lines: [`observation: ${RECORD}`] });
   });
 
   it('metrics report “no sample” instead of zero, and count each blocker once', () => {
@@ -1618,33 +1903,23 @@ describe('devloop command line', () => {
 });
 
 describe('devloop process: offline and read-only', () => {
-  /** 檔案內容、權限與 index 的完整快照；`.git` 內只看會被唯讀命令意外更新的部分。 */
-  function snapshot(dir: string, at = ''): string[] {
-    return readdirSync(join(dir, at), { withFileTypes: true }).flatMap(entry => {
-      const path = at ? `${at}/${entry.name}` : entry.name, full = join(dir, path);
-      if (entry.isSymbolicLink()) return [`${path} -> ${readlinkSync(full)}`];
-      return entry.isDirectory() ? [path, ...snapshot(dir, path)] : [`${path} ${lstatSync(full).mode} ${h(readFileSync(full))}`];
-    }).sort();
-  }
-  function installed(repo: string, packages: string[] = ['tsx', 'zod', 'esbuild', '@esbuild', 'get-tsconfig', 'resolve-pkg-maps']): string {
-    mkdirSync(join(repo, 'node_modules'));
-    for (const name of packages) if (existsSync(join(REPO, 'node_modules', name))) symlinkSync(join(REPO, 'node_modules', name), join(repo, 'node_modules', name));
-    return repo;
-  }
-  const cli = (repo: string, args: string[], env: Record<string, string> = {}) => {
-    const result = spawnSync(process.execPath, [join(repo, 'scripts/devloop/run.mjs'), ...args], { encoding: 'utf8', cwd: temp.tempDir('devloop-cwd-'), env: { PATH: process.env.PATH ?? '', HOME: temp.tempDir('devloop-home-'), ...env } });
-    return { code: result.status, out: result.stdout, err: result.stderr };
+  const COMMANDS = [['status'], ['status', '--json'], ['digest', WP1], ['gate', WP1, 'ACCEPTED_OFFLINE'], ['leak-scan'], ['index', '--check'], ['gate', WP1, 'CONFIRMED', '--input', '.devloop/in.json'], ['brief', WP1, '--input', '.devloop/call.json']];
+  /** 後四個命令需要的輸入與索引。這裡使用真實時鐘，所以最後兩個命令選用不論時間都會被拒的輸入。 */
+  const prepared = (repo: string) => {
+    put(repo, 'docs/superpowers/README.md', '# 索引\n\n更新日期：2026-12-26。\n');
+    put(repo, '.devloop/in.json', JSON.stringify({ to: 'CONFIRMED', reason: '合成' }));
+    put(repo, '.devloop/body.md', '正文'); put(repo, '.devloop/call.json', JSON.stringify({ role: 'implement', body: '.devloop/body.md', fallbackOf: null, fallbackAuthorizations: [], confirms: null }));
   };
-  const COMMANDS = [['status'], ['status', '--json'], ['digest', WP1], ['gate', WP1, 'ACCEPTED_OFFLINE']];
 
   it('runs in full and shallow repositories without changing a byte or the index', () => {
     const repo = repository();
+    prepared(repo);
     accepted(repo);
     git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'work');
     const clone = join(temp.tempDir('devloop-shallow-'), 'clone');
     git(repo, 'clone', '-q', '--depth', '1', `file://${repo}`, clone);
-    for (const [target, codes] of [[repo, [0, 0, 0, 0]], [clone, [1, 1, 0, 1]]] as const) {
-      installed(target);
+    for (const [target, codes] of [[repo, [0, 0, 0, 0, 0, 0, 1, 1]], [clone, [1, 1, 0, 1, 0, 0, 1, 1]]] as const) {
+      installed(target); prepared(target);
       const before = snapshot(target);
       expect(COMMANDS.map(args => cli(target, args).code)).toEqual(codes);
       expect(snapshot(target)).toEqual(before);
@@ -1668,6 +1943,7 @@ describe('devloop process: offline and read-only', () => {
 
   it('runs git only with the listed read-only arguments, and never triggers configured programs', () => {
     const repo = installed(repository());
+    prepared(repo);
     accepted(repo);
     git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'work');
     const bin = temp.tempDir('devloop-bin-'), log = join(bin, 'log'), marker = join(bin, 'triggered'), trap = join(bin, 'trap');
@@ -1680,7 +1956,7 @@ describe('devloop process: offline and read-only', () => {
     put(repo, 'docs/other.md', FILES['docs/other.md']!);
     const before = snapshot(repo);
     const env = { PATH: `${bin}:${process.env.PATH ?? ''}`, GIT_DIR: '/nonexistent', GIT_EXTERNAL_DIFF: trap };
-    expect(COMMANDS.map(args => cli(repo, args, env).code)).toEqual([0, 0, 0, 0]);
+    expect(COMMANDS.map(args => cli(repo, args, env).code)).toEqual([0, 0, 0, 0, 0, 0, 1, 1]);
     expect(snapshot(repo)).toEqual(before);
     expect(existsSync(marker)).toBe(false);
 
@@ -1736,27 +2012,55 @@ syncBuiltinESMExports();
     expect(readable.map(result => result.code)).toEqual([0, 0, 0]);
   });
 
-  it('imports only the listed built-ins, zod and files of its own directory', () => {
-    const dir = join(REPO, 'scripts/devloop'), builtins = ['node:fs', 'node:path', 'node:crypto', 'node:url', 'node:child_process', 'zod'], problems: string[] = [];
-    let relatives = 0;
-    for (const name of readdirSync(dir).filter(file => /\.(?:ts|mjs)$/.test(file))) {
-      const file = ts.createSourceFile(name, readFileSync(join(dir, name), 'utf8'), ts.ScriptTarget.Latest, true);
-      const visit = (node: ts.Node): void => {
-        const isImport = ts.isImportDeclaration(node) || ts.isExportDeclaration(node), dynamic = ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword;
-        const target = isImport ? node.moduleSpecifier : dynamic ? node.arguments[0] : undefined;
-        if (target && ts.isStringLiteralLike(target)) {
-          if (target.text.startsWith('.')) {
-            relatives++;
-            const path = relative(dir, resolve(dir, target.text.replace(/\.js$/, '.ts')));
-            if (path.startsWith('..') || path.includes(sep) || !existsSync(join(dir, path))) problems.push(`${name}: ${target.text}`);
-          } else if (!builtins.includes(target.text)) problems.push(`${name}: ${target.text}`);
-        } else if (dynamic && name !== 'run.mjs') problems.push(`${name}: 動態匯入`);
-        ts.forEachChild(node, visit);
-      };
-      visit(file);
-    }
-    expect(problems).toEqual([]);
-    expect(relatives).toBeGreaterThan(5);
+  /** 檔案 → 可匯入的模組與名稱。沒有列出的檔案只能用 `EVERY`；表中的檔案可以還不存在。 */
+  const EVERY: Record<string, readonly string[]> = {
+    'node:fs': ['closeSync', 'constants', 'existsSync', 'fstatSync', 'lstatSync', 'openSync', 'readdirSync', 'readFileSync', 'readSync', 'realpathSync'],
+    'node:path': ['dirname', 'join', 'posix', 'sep'], 'node:crypto': ['createHash'], 'node:url': ['fileURLToPath', 'pathToFileURL'], zod: ['z', 'ZodError', 'ZodIssue', 'ZodTypeAny'],
+  };
+  const EXTRA: Record<string, Record<string, readonly string[]>> = {
+    'git.ts': { 'node:child_process': ['spawnSync'] }, 'verify.ts': { 'node:child_process': ['ChildProcess', 'spawn', 'spawnSync'] }, 'leak.ts': { 'node:net': ['isIP'] },
+    'store.ts': { 'node:crypto': ['createHash', 'randomBytes'], 'node:fs': ['fchmodSync', 'fsyncSync', 'mkdirSync', 'renameSync', 'rmdirSync', 'unlinkSync', 'writeSync'] },
+  };
+  /** 會寫入的開檔旗標只准出現在 store.ts；`openSync` 本身也用來讀檔，所以另外檢查。 */
+  const WRITE_FLAGS = ['O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND', 'O_EXCL'], GLOBALS = ['fetch', 'WebSocket', 'EventSource', 'XMLHttpRequest', 'require', 'eval'];
+  function importProblems(name: string, text: string, exists: (path: string) => boolean = () => true): string[] {
+    const problems: string[] = [], bad = (what: string) => { problems.push(`${name}: ${what}`); };
+    const names = (module: string) => [...(EVERY[module] ?? []), ...(EXTRA[name]?.[module] ?? [])];
+    const visit = (node: ts.Node): void => {
+      const isImport = ts.isImportDeclaration(node) || ts.isExportDeclaration(node), dynamic = ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const target = isImport ? node.moduleSpecifier : dynamic ? node.arguments[0] : undefined;
+      if (target && ts.isStringLiteralLike(target) && target.text.startsWith('.')) {
+        const path = target.text.replace(/^\.\//, '').replace(/\.js$/, '.ts');
+        if (path.includes('/') || path.startsWith('.') || !exists(path)) bad(target.text);
+      } else if (target && isImport && ts.isStringLiteralLike(target)) {
+        const module = target.text, clause = ts.isImportDeclaration(node) ? node.importClause : undefined, bindings = clause?.namedBindings;
+        // 命名空間、預設、改名轉出與只為副作用的匯入，都看不出用了哪些成員。
+        if (names(module).length === 0) bad(module);
+        else if (!clause || clause.name || !bindings || !ts.isNamedImports(bindings)) bad(`${module} 不是具名匯入`);
+        else for (const { propertyName, name: local } of bindings.elements) { const used = (propertyName ?? local).text; if (!names(module).includes(used)) bad(`${module}.${used}`); }
+      } else if (dynamic && name !== 'run.mjs') bad('動態匯入');
+      if (ts.isIdentifier(node) && name !== 'store.ts' && WRITE_FLAGS.includes(node.text)) bad(node.text);
+      if (ts.isIdentifier(node) && GLOBALS.includes(node.text) && !(ts.isPropertyAssignment(node.parent) && node.parent.name === node)) bad(node.text);
+      ts.forEachChild(node, visit);
+    };
+    visit(ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true));
+    return problems;
+  }
+  it('imports only what the table allows, by name, and nothing that could reach the network', () => {
+    const dir = join(REPO, 'scripts/devloop'), files = readdirSync(dir).filter(file => /\.(?:ts|mjs)$/.test(file));
+    expect(files.length).toBeGreaterThan(6);
+    expect(files.flatMap(name => importProblems(name, readFileSync(join(dir, name), 'utf8'), path => existsSync(join(dir, path))))).toEqual([]);
+  });
+  it.each<[string, string, string[]]>([
+    ['record.ts', "import { writeFileSync } from 'node:fs';", ['node:fs.writeFileSync']], ['record.ts', "import { mkdirSync as x } from 'node:fs';", ['node:fs.mkdirSync']], ['store.ts', "import { mkdirSync, renameSync } from 'node:fs';", []],
+    ['record.ts', "import * as fs from 'node:fs';", ['node:fs 不是具名匯入']], ['record.ts', "import fs from 'node:fs';", ['node:fs 不是具名匯入']], ['record.ts', "export * from 'node:fs';", ['node:fs 不是具名匯入']],
+    ['digest.ts', "openSync('x', constants.O_WRONLY);", ['O_WRONLY']], ['brief.ts', "import { spawn } from 'node:child_process';", ['node:child_process']], ['git.ts', "import { spawn } from 'node:child_process';", ['node:child_process.spawn']],
+    ['verify.ts', "import { spawn, spawnSync } from 'node:child_process';", []], ['leak.ts', "import { isIP } from 'node:net';", []], ['leak.ts', "import * as net from 'node:net';", ['node:net 不是具名匯入']],
+    ['leak.ts', "import { connect as isIP } from 'node:net';", ['node:net.connect']], ['leak.ts', "await import('node:net');", ['動態匯入']], ['digest.ts', "import { isIP } from 'node:net';", ['node:net']],
+    ...['node:http', 'node:https', 'node:http2', 'node:tls', 'node:dgram', 'node:dns', 'node:module', 'undici'].map((module): [string, string, string[]] => ['main.ts', `import { x } from '${module}';`, [module]]),
+    ['main.ts', "await fetch('x');", ['fetch']], ['main.ts', "new globalThis.WebSocket('x');", ['WebSocket']], ['main.ts', "new EventSource('x');", ['EventSource']], ['main.ts', "import { x } from '../../apps/x.js';", ['../../apps/x.js']], ['main.ts', "import { x } from './none.js';", ['./none.js']],
+  ])('the restriction itself is tested: %s %s', (name, source, expected) => {
+    expect(importProblems(name, source, path => path !== 'none.ts')).toEqual(expected.map(what => `${name}: ${what}`));
   });
 
   it('the npm script points at the entry', () => {

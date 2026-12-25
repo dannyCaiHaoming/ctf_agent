@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "id": "WP-20261225-01",
+  "title": "長子會話監督：協調者在子會話執行期間沒有監督機會",
+  "state": "OBSERVE_ONLY",
+  "level": "B",
+  "signals": [
+    {
+      "id": "SIG-child-supervision-gap",
+      "patchKeys": []
+    }
+  ],
+  "root": {
+    "mode": "full",
+    "class": "insufficient_evidence",
+    "answers": {
+      "phenomenon": {
+        "text": "宿主回合要求根會話閒置、結果連續兩次穩定且沒有未完成的工作。子會話執行期間條件不成立，所以宿主不會評估，也不會通知協調者。這是程式事實；間隔的實際長度與影響為 unknown",
+        "refs": [
+          "apps/launcher/src/launch/run-loop.ts:130-144"
+        ]
+      },
+      "origin": {
+        "text": "宿主管理回合由 V21 引入，未完成工作的條件在它之前已存在",
+        "refs": [
+          "docs/superpowers/specs/2026-12-22-design-v21-host-owned-run-lifecycle.md",
+          "20109503f575dcf761ec8710b5c29c29f8725c87"
+        ]
+      },
+      "rationale": {
+        "text": "避免在子會話執行中途並發喚醒，以及與預算、取消互相競爭；子會話層另以明選的軟檢查點承接",
+        "refs": [
+          "docs/superpowers/specs/2026-12-24-design-v26-2-first-turn-half-elapsed-fact.md:15"
+        ]
+      },
+      "premise": {
+        "text": "沒有未完成工作才評估的前提仍成立。執行中喚醒是否安全為 unknown：現有的父會話喚醒只服務已被宿主停止的子會話，不能證明執行中有相同語義",
+        "refs": [
+          "apps/launcher/src/control/child-flows.ts:201-253"
+        ]
+      },
+      "patchHistory": {
+        "text": "八筆修補記在訊號帳本，都沒有曝露紀錄。只有第一筆改變預設，而且只作用於根會話閒置之後；其餘為明選設定或增加可見性，沒有改變子會話執行期間的預設行為",
+        "refs": [
+          "docs/superpowers/work/signals/SIG-child-supervision-gap.json"
+        ]
+      },
+      "alternatives": {
+        "text": "比較沿用軟檢查點、固定條件下喚醒協調者、移除未使用的投影，以及恢復單輪牆鐘上限；缺少有效分母，無法比較實際效果",
+        "refs": [
+          "docs/superpowers/specs/2026-12-25-design-v31-v29-steps-3-5-and-c-fallback.md"
+        ]
+      }
+    },
+    "options": [
+      {
+        "id": "keep-soft-checkpoint",
+        "kind": "keep",
+        "effect": "none",
+        "reason": "沿用明選的軟檢查點，不改程式；是否足夠須先有曝露紀錄才能判斷"
+      },
+      {
+        "id": "wake-coordinator",
+        "kind": "replace",
+        "effect": "changes_default",
+        "reason": "在固定條件下由宿主喚醒協調者；需先證明執行中喚醒的去重、取消與預算語義，目前沒有證據"
+      },
+      {
+        "id": "remove-unused-projections",
+        "kind": "remove",
+        "effect": "changes_default",
+        "reason": "移除沒有被使用的節奏投影以降低複雜度；是否真的沒有被使用為 unknown"
+      },
+      {
+        "id": "restore-turn-wall-clock",
+        "kind": "other",
+        "effect": "changes_default",
+        "reason": "恢復單輪牆鐘上限可以縮短間隔，但會中斷仍有進展的子會話，代價為 unknown"
+      }
+    ],
+    "chosen": null,
+    "newEvidence": null,
+    "lockRationale": null
+  },
+  "observation": {
+    "question": "協調者在長子會話期間沒有模型呼叫，是否造成可避免的延誤",
+    "metric": "分母內 run 的最長間隔，以及間隔結束後協調者的處置",
+    "reopenWhen": "使用者授權真實驗證，且取得至少一筆有效分母"
+  },
+  "base": null,
+  "scope": null,
+  "spec": null,
+  "expectations": [],
+  "exposure": null,
+  "authorizations": [],
+  "calls": [],
+  "audits": [],
+  "verifications": [],
+  "blocked": null,
+  "landed": null,
+  "exposures": [],
+  "history": [
+    {
+      "at": "2026-12-25T04:45:29Z",
+      "from": null,
+      "to": "SIGNAL",
+      "reason": "首個工作包：回填已核對的歷史修補後建立"
+    },
+    {
+      "at": "2026-12-25T04:45:31Z",
+      "from": "SIGNAL",
+      "to": "TRIAGE",
+      "reason": "同一訊號已有多筆未確認的修補，須完整審查"
+    },
+    {
+      "at": "2026-12-25T04:45:32Z",
+      "from": "TRIAGE",
+      "to": "ROOT_REVIEW",
+      "reason": "依六題重新審查，不再直接加修補"
+    },
+    {
+      "at": "2026-12-25T04:45:34Z",
+      "from": "ROOT_REVIEW",
+      "to": "OBSERVE_ONLY",
+      "reason": "缺少可證明有效分母的結構化證據，不足以選定方案"
+    }
+  ]
+}

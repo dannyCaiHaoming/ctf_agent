@@ -1,6 +1,6 @@
 {
-  "schema": 1,
-  "version": 1,
+  "schema": 2,
+  "version": 2,
   "install": "npm ci --legacy-peer-deps",
   "acceptance": "npm run check",
   "roles": {
@@ -10,7 +10,7 @@
     "implementC": { "provider": "claudeAgent", "model": "claude-sonnet-5-6", "options": {} },
     "implementFallback": { "provider": "opencode", "model": "huoshan1/deepseek-v4.1-flash", "options": { "variant": "max" } }
   },
-  "fallback": { "levels": ["A", "B"], "from": "implementAB", "to": "implementFallback" },
+  "fallback": { "from": { "A": "implementAB", "B": "implementAB", "C": "implementC" }, "to": "implementFallback" },
   "codexCli": { "think": "gpt-6.3-astra", "impl": "gpt-6.2-sol" },
   "paths": [
     { "path": "tests/contract/docs-lint.test.ts", "level": "B", "sensitive": true },

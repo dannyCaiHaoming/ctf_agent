@@ -5,18 +5,18 @@
 ## 0. 範圍、依據與 Non-Goals
 
 - **依據：** 2026-12-25 架構與流程檢討的第二部分、使用者裁決（§1.1），Codex GPT 6.3 Astra 對初稿的唯讀審計，以及 Gemini 4 Neon High 對修訂稿的唯讀覆核（處置見 §11）。行號以 `83d3e06` 為準。
-- **本輪實作（步驟 1、2）：**
+- **本規格實作（步驟 1、2）：**
   1. 統一互相矛盾的流程規則，清掉常駐指令中的過期限制，並以 `policy.json` 與一致性測試防止再次失步。
   2. 工作包紀錄與訊號帳本的結構、摘要、`gate`、`status`、`digest`，以及人工建立與更新紀錄的契約。
-- **後續、尚未實作（步驟 3–5）：** `brief`、`record`、回退 gate、自動驗收、首個工作包回填、`leak-scan`、`index`。它們需要的欄位與不變量本輪就完整定義。各節以 **〔後續〕** 標明。
-- **不能宣稱的事：** 步驟 1、2 完成後，紀錄仍由人工編輯，工具只檢查一致性。不得寫成「已具備完整工作流」。
+- **步驟 3–5 由 [V31](2026-12-25-design-v31-v29-steps-3-5-and-c-fallback.md) 完成：** `brief`、`record`、回退 gate、`verify`、首個工作包、`leak-scan` 與 `index`。規則已寫回本規格的對應章節，設計理由、測試與驗收結果見 V31。
+- **不能宣稱的事：** 工具寫入的摘要與時間可信，但仍不能證明模型輸出屬實、審計獨立，或主控送出的就是工具產生的派單。
 - **Non-Goals：**
   - 腳本不呼叫模型、不包裝 provider、不派單、不開網路連線、不建立 worktree、不執行 commit 或 push。
   - 不改 `product/`、`apps/`、`packages/`；開發流程資料不進入產品運行上下文。
   - 不調高任何 lint 基線。既有規格只加版本註記，不改結論（本輪只有 V3，見 §2.5）。
   - 不新增產品機制，不授權真實 run。所有曝露狀態維持「未曝露」。
 
-以上 Non-Goals 只界定本規格的工作範圍，不是後續設計的永久限制。部分規則由 [V30](2026-12-25-design-v30-audit-hardening.md) 修訂，修訂結果直接寫在本規格的對應章節。
+以上 Non-Goals 只界定本規格的工作範圍，不是後續設計的永久限制。部分規則由 [V30](2026-12-25-design-v30-audit-hardening.md) 與 [V31](2026-12-25-design-v31-v29-steps-3-5-and-c-fallback.md) 修訂，修訂結果直接寫在本規格的對應章節。
 
 ## 1. 現況問題與裁決
 
@@ -25,9 +25,10 @@
 | 項目 | 裁決 | 落實 |
 | --- | --- | --- |
 | 安全拒絕後的處置 | 保留預先授權的回退，不取消，也不改成每次詢問 | §2.1：條件可由紀錄證明時直接回退；不能證明時才停下 |
-| V29 範圍 | 本輪只做步驟 1、2 | §0、§9 |
+| V29 範圍 | 先做步驟 1、2；其後裁決直接完成步驟 3–5，不等試用結果 | §0、§9 |
+| C 級實作中斷 | 與 A、B 級使用同一個回退模型與 F1–F11，不另設替代模型 | §2.1 |
 | 模型 | A、B 級 Opus 5.6 High；C 級 Sonnet 5.6 | §2.3 |
-| 回退後 | A、B 級一律實作後審計；回退派單正文與被拒派單相同 | §2.1 |
+| 回退後 | A、B 級一律實作後審計，C 級由主控檢視完整差異；回退派單正文與被拒派單相同 | §2.1 |
 | 真實驗證 | 暫不做 | 沒有授權紀錄就不能進入 `EXPOSED` |
 | `node_modules` | 本輪不鎖定 | 見 [V28](2026-12-25-design-v28-deterministic-eval-and-snapshot-fixes.md) §6 |
 
@@ -73,9 +74,9 @@
 | P3 P2＋工作包紀錄與唯讀檢查（步驟 2） | P2 全部，加上審計失效、分級過低、基準不清、連續未曝露修補 | 紀錄不屬實；命令未照順序執行 | 每個工作包一份 JSON | 做題手冊 `:59-63,67,83` 的暫存草稿與手寫驗收表 |
 | P4 P3＋派單、寫入、回退 gate、掃描（步驟 3–5） | P3 全部，加上派單抄寫錯誤與紀錄寫入競態 | 模型自述不實 | 最高 | 手寫派單標頭 |
 
-**採用順序：** 先 P2，再試用 P3；P4 等試用結果。P2 的效益不依賴 P3，可單獨保留。
+**採用順序：** 先 P2，再 P3；原訂 P4 等試用結果，後由使用者裁決直接實作（V31）。P2 的效益不依賴 P3，可單獨保留。
 
-**P3 必要性複審：** 連續三個工作包沒有攔下任何真實錯誤，或同一欄位三次都只填 `unknown`、「不適用」時觸發。主控列出每項檢查的命中次數、成本與它原本防止的問題，由審計者核對，使用者決定保留、簡化或移除。沒有命中不等於沒有必要，因此不自動刪除；複審完成前也不再新增檢查或例外。
+**P3、P4 必要性複審：** 連續三個工作包沒有攔下任何真實錯誤，或同一欄位三次都只填 `unknown`、「不適用」時觸發。主控列出每項檢查的命中次數、成本與它原本防止的問題，由審計者核對，使用者決定保留、簡化或移除。沒有命中不等於沒有必要，因此不自動刪除；複審完成前也不再新增檢查或例外。`brief`、`record`、`verify`、`leak-scan` 與 `index` 適用同一條件。
 
 ## 2. 統一後的規則
 
@@ -85,7 +86,7 @@
 
 | `outcome` | 判斷依據 | 處置 |
 | --- | --- | --- |
-| `service_failure` | 逾時、容量、額度、連線或伺服器重啟，且沒有政策理由 | 可用同一設定重試一次；仍失敗則依下表回退 |
+| `service_failure` | 逾時、容量、額度、連線或伺服器重啟，且沒有政策理由 | 可用**完全相同的設定**重試一次；仍失敗則依下表回退 |
 | `safety_refusal` | 供應商政策拒答，或安全原因觸發的模型切換視窗 | 不以同一模型重試、不改寫派單再試；依下表回退一次 |
 | `scope_violation` | 拒絕理由或檢視結果顯示任務本身越界，或實作者越出範圍 | 不回退；回 `DESIGN` 或 `BLOCKED_USER` |
 | `cancelled` | 使用者或主控主動取消 | 不自動重派 |
@@ -98,34 +99,48 @@
 
 | 碼 | 條件 | 證明欄位 | 使用者授權可放行 |
 | --- | --- | --- | :---: |
-| F1 `role` | 被中斷的是 A 或 B 級實作，實際 `actor` 等於首選實作設定，以回退呼叫的 `policyDigest` 所指政策為準 | `calls[].role`、`actor`、`level` | 否 |
+| F1 `role` | 被中斷的是**這次回退之前最近一筆**實作，級別與回退相同，實際 `actor` 等於該級別的首選實作設定，以回退呼叫的 `policyDigest` 所指政策為準 | `calls[].role`、`actor`、`level` | 否 |
 | F2 `outcome` | `service_failure`、`safety_refusal` 或 `unknown`，並有理由摘要 | `outcome`、`outcomeEvidence` | 否 |
 | F3 `terminated` | 原委派已自行結束，或取消已確認，且結束時間不晚於回退開始；`cancel_unconfirmed` 不通過 | `termination`、`endedAt`、`startedAt` | 否，須先確認停止 |
 | F4 `settings` | 沒有接受模型切換，也沒有改動全域設定；`unknown` 不通過 | `settings` | 是，`settings`：使用者確認設定已還原 |
 | F5 `residue` | 殘留為 `clean` 或 `reverted`；中斷前後的工作區摘要相同，且等於回退開始前的摘要 | `workspace.before`、`after`、`residue` | 否，須先還原 |
-| F6 `boundary` | `scope.facts` 全為 `no`；敏感路徑已有理由；派單當時已有完整有效的設計審計（見下方） | `scope`、`audits` | 是，`boundary`：只解除 facts 或敏感路徑的疑義，不能代替審計，也不能代替 A 級的 `boundary_change` 授權 |
-| F7 `same_work` | 規格、範圍、政策與派單正文的摘要，都與被中斷的呼叫相同 | 四個 `*Digest` | 否 |
+| F6 `boundary` | `scope.facts` 全為 `no`；敏感路徑已有理由；A、B 級與派單當時上鎖的 C 級已有完整有效的設計審計；未上鎖的 C 級若已有設計審計，它也須有效（見下方） | `dispatch`、`audits` | 是，`boundary`：只解除 facts 或敏感路徑的疑義，不能代替審計，也不能代替 A 級的 `boundary_change` 授權 |
+| F7 `same_work` | 規格、範圍、政策、根源結論與派單正文的摘要，以及規格路徑，都與被中斷的呼叫相同 | 五個 `*Digest`、`dispatch.specPath` | 否 |
 | F8 `not_consumed` | 沒有其他呼叫的 `fallbackOf` 指向同一次中斷，包括 `pending` | `calls[].fallbackOf` | 否 |
-| F9 `not_refused` | 回退模型對同一規格與範圍，沒有**較早的** `safety_refusal`、`scope_violation` 或 `unknown` 呼叫；`service_failure` 不算拒絕 | `calls[]` | 否 |
+| F9 `not_refused` | 回退模型對同一工作（見下方），沒有**較早的** `safety_refusal`、`scope_violation` 或 `unknown` 呼叫；`service_failure` 不算拒絕 | `calls[]` | 否 |
 | F10 `config` | 回退呼叫的 provider、model、options 與該呼叫 `policyDigest` 所指的政策完全相同 | `actor` | 否 |
 | F11 `disclosed` | 回退派單註明前一次結果 | `priorOutcomeDisclosed` | 否 |
 
 - **一次性：** 派單**前**先寫入一筆 `outcome: "pending"` 的回退呼叫，寫入即消耗資格。唯讀的派單產生器不能維持一次性，所以不以「曾產生派單」計算。
 - **授權綁定：** `fallback` 授權綁定工作包、範圍摘要、規格摘要與中斷呼叫的 `seq`，只放行 `covers` 列出的項目，寫入 `pending` 回退呼叫的同時填 `consumedAt`。任一摘要改變就不適用。
 - **授權先於派單：** 回退呼叫寫入時已經派單，所以 `gate` 要求該授權在中斷之後取得、派單之前消耗：`中斷的 endedAt ≤ 授權的 at ≤ consumedAt ≤ 回退的 startedAt`，且 `binds.callSeq` 等於回退呼叫的 `fallbackOf`。派單後才補的授權，派單時並不存在。防止重用靠 F8：同一次中斷只允許一筆回退呼叫。`real_run` 則在進入 `EXPOSED` 前檢查，要求尚未消耗。
-- **F6 的審計：** 取回退呼叫之前的最後一筆設計審計，它在派單當時須全部成立：三個摘要等於回退呼叫的摘要；審計呼叫已 `completed`、摘要相符，且在回退開始前結束；`reviewer` 與審計呼叫的完整 `actor` 等於當時政策的審計設定；`authors` 包含在它之前的全部設計模型，且那些設計呼叫都已在審計開始前結束；沒有未解決的 blocker。之後補上的審計或普通實作都不能抵銷。範圍改變後，紀錄只剩目前的 `scope`，舊呼叫的 facts 與敏感路徑部分無法重算，其餘條件仍檢查。
-- **F6 對 A 級不會自動成立：** A 級的定義就是某項 facts 為 `yes`；B 級也可能有 `productMethodAssets: yes`。這兩種情況被中斷時預設停下，取得 `covers: ["boundary"]` 的 `fallback` 授權後才能回退。免詢問的自動回退因此只適用於 facts 全為 `no` 的 B 級。這與現行手冊「邊界無疑義」的前提一致，沒有縮小既有授權。
+- **F6 的審計：** 取回退呼叫之前的最後一筆設計審計，它在派單當時須全部成立：三個摘要等於回退呼叫的摘要；審計呼叫已 `completed`、摘要相符，且在回退開始前結束；`reviewer` 與審計呼叫的完整 `actor` 等於當時政策的審計設定；`authors` 包含在它之前的全部設計模型，且那些設計呼叫都已在審計開始前結束；沒有未解決的 blocker。之後補上的審計或普通實作都不能抵銷。facts、敏感路徑理由與是否必須審計，都取自派單當時的快照（`dispatch.boundaryClear`、`auditRequired`、`audit`），所以日後改範圍、解鎖或上鎖都不影響既有派單的判斷。
+- **F6 對 A 級不會自動成立：** A 級的定義就是某項 facts 為 `yes`；B 級也可能有 `productMethodAssets: yes`。這兩種情況被中斷時預設停下，取得 `covers: ["boundary"]` 的 `fallback` 授權後才能回退。免詢問的自動回退因此只適用於 facts 全為 `no` 的 B、C 級。這與現行手冊「邊界無疑義」的前提一致，沒有縮小既有授權。
 - **紀錄不是授權來源：** 授權只能來自使用者。紀錄轉述使用者說過的話，不能創造或擴大授權，也不能解除供應商的限制。回退模型若同樣拒絕，立即停止並回報。
 - **正文相同的理由：** 這把「依授權由另一個模型做同一件已審工作」和「改寫措辭直到有人接受」分開。後者仍然禁止。只允許角色標頭與前次結果註記不同，兩者不計入 `bodyDigest`。
 - **不成立時：** 進入 `BLOCKED_USER`，寫明未通過的條件碼與需要的決定。
-- **回退後：** A、B 級一律做實作後審計；最終回覆與規格驗收欄如實記錄前次中斷。
+- **回退後：** A、B 級一律做實作後審計。C 級不要求獨立審計，但主控須檢視完整差異並通過完整驗收；完成後改寫根源結論、預期或訊號，舊實作即失效（`implement_stale`）。最終回覆與規格驗收欄如實記錄前次中斷。
+
+**停止與重試：** 以「同一工作」與「同一模型」判斷，沒有任何授權可以放行。
+
+| 碼 | 不得再派的情況 |
+| --- | --- |
+| `scope_refused` | 同一工作先前有任何 `scope_violation`；之後的任何實作呼叫，包括回退 |
+| `fallback_refused` | 同一工作中，回退模型先前是 `safety_refusal` 或 `unknown`；之後的任何實作呼叫 |
+| `retry_refused` | 同一工作中，同一模型先前是 `safety_refusal` 或 `unknown`；後來由回退完成也不清除 |
+| `retry_settings` | 連續的服務故障之後，以不同的完整 `actor` 重試 |
+| `retry_exhausted` | 連續的服務故障中，同類呼叫已有兩筆；首選與回退分開計算 |
+
+- **同一工作：** 除非 `specDigest` 或 `scopeDigest` 已不同，**而且**兩次派單之間 `history` 有一次進入 `DESIGN`。先後以 `dispatch.historyLength` 判斷，因為時間只到秒。
+- **同一模型：** 只看 `provider` 與 `model`，不看 options、政策版本或派單正文。
+- 完整序列表見 V31 §2.1。
 
 **每一筆實作呼叫都檢查，不只最後一筆。** 派單已經發生，後面再有合規的實作也不能抵銷；不合規時須結束該工作包並另開。
 
 | 檢查 | 條件 | 碼 |
 | --- | --- | --- |
 | 回退呼叫 | F1–F11；多筆不合規時逐筆列出 | `fallback_invalid: calls.<i>:F3` |
-| 非回退呼叫（`fallbackOf` 為 `null`） | 完整 `actor` 等於該級別的首選實作：C 級為 `implementC`，A、B 級為 `implementAB`。用回退模型實作就必須標示為回退 | `implement_actor` |
+| 非回退呼叫（`fallbackOf` 為 `null`） | 完整 `actor` 等於該級別的首選實作：由政策的 `fallback.from` 決定，C 級為 `implementC`，A、B 級為 `implementAB`。用回退模型實作就必須標示為回退 | `implement_actor` |
 | 政策 | `policyDigest` 等於目前檔案、`HEAD` 或 `base.commit` 三個版本之一的政策；都不相符時不猜測 | `call_policy_unknown` |
 | A 級，包括手動定級 | 範圍摘要等於目前值的呼叫，在開始之前已有綁定同一規格與範圍的 `boundary_change` 授權；規格摘要為 `null` 時不成立 | `authorization_late` |
 
@@ -133,15 +148,14 @@
 - **一個寫入者：** 同一工作包的實作依序進行。前一筆須已確認停止並結束，才能派下一筆，否則結構回 `call_overlap`；需要並行時拆成不同工作包。
 - **未確認停止前維持 `pending`：** 可進入 `BLOCKED_USER`，以 `blocked.needs` 寫明須確認的事，確認後才填結果與 `cancel_confirmed`。`cancel_unconfirmed` 只在決定放棄該工作包時填寫；填入後不得再派實作，須以 `CLOSED_NO_CHANGE` 結束並另開工作包。
 
-步驟 3 之前沒有派單前的自動檢查。主控以人工逐項核對同一張表並寫入紀錄；寫入 `pending` 的呼叫後、實際派單前執行 `status`，就會列出上述問題。
+派單前以 `brief` 預演，通過後以 `record call` 寫入；兩者執行同一個函式，任一條件不成立就不輸出派單文字。這就是回退 gate。沒有工作包紀錄的工作，由主控以同一張表逐項核對。
 
 **各角色的適用範圍：**
 
 | 角色 | 服務故障 | 安全拒絕 |
 | --- | --- | --- |
-| B 級實作，facts 全為 `no`（Opus 5.6 High） | 重試一次，或依條件回退 | F1–F11 成立即回退，不詢問 |
+| B 級實作（Opus 5.6 High）與 C 級實作（Sonnet 5.6），facts 全為 `no` | 重試一次，或依條件回退 | F1–F11 成立即回退，不詢問 |
 | A 級實作，以及 `productMethodAssets: yes` 的 B 級（Opus 5.6 High） | 重試一次；要回退須先取得授權 | 停下；取得 `fallback`（`covers: ["boundary"]`）授權，且其餘條件成立後回退 |
-| C 級實作（Sonnet 5.6） | 重試一次，再失敗則停下 | 停下並詢問使用者。現行預先授權的對象是 Opus 5.6 High，不自行延伸到 Sonnet |
 | 方案設計、審計 | 重試一次，再失敗則停下 | 停下並詢問使用者；沒有預先授權的替代模型，主控不能兼任審計。使用者改派審計模型時，見 §10 的已知缺口 |
 | 實驗跑題、唯讀復盤 | 依原授權與剩餘預算決定 | 停下並詢問使用者；該角色的模型固定 |
 
@@ -150,8 +164,8 @@
 | 級別 | 判定 | 實作前審計 | 實作後審計 | 使用者授權 |
 | --- | --- | --- | --- | --- |
 | **A** | `boundaryChange`、`network`、`targetContact`、`realModelCalls`、`containers` 或 `realRun` 任一為 `yes` | 必須 | 必須 | 必須 |
-| **B** | 不屬 A，且寫入範圍碰到任一 B 級路徑 | 必須 | 任一次完成的實作呼叫是回退，或碰到敏感路徑時必須 | 不需要 |
-| **C** | 寫入範圍全部是 C 級路徑 | 不需要；引用的訊號上鎖時必須（§3.7） | 不需要 | 不需要，但見下方適用條件 |
+| **B** | 不屬 A，且寫入範圍碰到任一 B 級路徑，或 `productMethodAssets` 為 `yes` | 必須 | 任一次完成的實作呼叫是回退，或碰到敏感路徑時必須 | 不需要 |
+| **C** | 寫入範圍全部是 C 級路徑 | 不需要；引用的訊號上鎖時必須（§3.7） | 不需要，包括回退（§2.1） | 不需要，但見下方適用條件 |
 
 `challengeMaterials`、`credentials`、`targetContact`、`realModelCalls`、`realRun` 為 `yes` 的工作不由本流程承接，直接進入 `BLOCKED_USER`。後三項仍判為 A 級，只是工作包不承接（§2.6）。
 
@@ -168,6 +182,7 @@
 | C | 否 | 其餘 `docs/`、`tests/contract/`；`tests/eval/`、`tests/bootstrap/`、`README.md` |
 
 - **敏感的判準：** 決定工具權限、provider 政策、預算、沙箱或憑證載入的程式，以及守護紅線的測試與流程文件。`launch.ts` 與 `launch/` 組裝控制服務、預算與停止條件；`opencode-plugin/` 是工具授權的入口；`composition/` 驗證預算設定並載入 `.env`；`opencode-bridge/` 產生 OpenCode 的權限與 provider 政策。
+- **自願做的審計也算數：** 審計一旦派出，即使該級別不要求，也須收錄並解決其中的 blocker，才能完成（§4.2）。沒有規格的 C 級不派正式審計，因為審計須綁定規格摘要。
 - **未分類路徑不得當成 C：** 回 `path_unclassified`，先更新政策檔。以 `83d3e06` 的全部受版本控制路徑核對，上表沒有未分類項目；測試會持續檢查。
 - **目錄樣式取最高級別：** `dir/**` 的級別是所有相交規則中最高者。`tests/contract/` 的一般測試檔是 C 級，但樣式 `tests/contract/**` 與上列紅線檔相交，所以屬 B 級敏感。C 級測試工作要列出精確檔名。
 - **不得以理由降級：** 移除初稿的 `levelRationale`。單行錯字或註釋修正可以不建工作包，但仍不得碰敏感路徑，且執行期字串不算錯字。
@@ -235,14 +250,16 @@
 | `credentials` | 不讀取憑證或 `.env` |
 | `realRun` | 不執行真實求解 run |
 
-- 開頭一句依 `taskKind` 寫明工作種類：架構優化、離線工具、流程文件、唯讀分析、資料處理或部署腳本。
-- 值為 `yes` 時不寫否定句，改寫實際涉及的內容與授權編號。
+- **由 `brief` 產生：** 句子的唯一來源是 `brief.ts` 的 `FACT_SENTENCES`，測試核對本表與開發手冊逐字相同。沒有工作包紀錄時才由主控依此表手寫。
+- 開頭一句依 `taskKind` 寫明工作種類：架構優化、離線工具、流程文件、唯讀分析、資料處理或部署腳本。唯讀角色寫成「本次任務是對〈種類〉工作的唯讀設計」或「唯讀審計」。
+- **值為 `yes` 時不寫否定句，** 改寫 `scope.factDetails` 中的實際內容；每個 `yes` 恰有一筆，缺少時回 `fact_detail`。`boundaryChange`、`network`、`containers` 另寫使用者授權編號，並註明它不是真實執行授權。`productMethodAssets` 屬 B 級，不需要授權，所以不寫依據。
+- **`DESIGN` 期間的唯讀設計一律寫「尚待使用者授權」：** 規格仍會改變，而授權綁定規格摘要，此時不能宣稱已取得。
 - `network` 為 `yes` 指連到 loopback 以外的位址，包括安裝套件、`git fetch`、`git push` 與遠端 API。loopback 例外只限測試自己啟動的合成服務；經本機連接埠轉接到題目、目標或真實模型服務，仍算 `targetContact` 或 `realModelCalls`。
 - `challengeMaterials`、`credentials`、`targetContact`、`realModelCalls`、`realRun` 為 `yes` 的工作不由本流程承接，回 `boundary_unsupported`：開發期一律離線驗收，任何授權都不能放行。真實執行只能在落地後以 `real_run` 授權進入 `EXPOSED`，或依做題手冊另行授權。
 - **`boundary_change` 不是執行授權：** 它只放行「修改會影響邊界的程式」。連接題目服務、運行題目腳本、真實求解 run 與真實模型驗證，仍須依 [AGENTS.md](../../../AGENTS.md)「边界」一節，由使用者給出對象、環境、用途、模型與 token 預算，且單次有效。`network`、`containers` 為 `yes` 仍是 A 級，須有 `boundary_change`。
 - 任一值為 `unknown` 時回 `boundary_unknown`，**停止派單**，先確認事實，不輸出推測的聲明。
 - 事實由主控依實際操作、材料與讀寫範圍填寫。工具只核對欄位值與授權紀錄是否一致，不能證明句子為真。
-- 步驟 3 之前由主控依此表手寫。聲明的目的只在如實描述任務，不用來影響供應商的判斷。
+- 聲明的目的只在如實描述任務，不用來影響供應商的判斷。
 
 ## 3. 紀錄與帳本
 
@@ -265,6 +282,9 @@
 
 - **建立時不要求後期欄位：** 尚無內容的物件欄位為 `null`、清單為 `[]`。必填條件隨狀態增加，由 `superRefine` 檢查（§4.1）。
 - **只附加的清單：** `history`、`calls`、`audits`、`verifications`、`authorizations`、`exposures` 與帳本 `events` 只能附加；`signals` 的編號與 `patchKeys` 只能增加。例外只有兩個：`pending` 呼叫填入結果，以及授權填入 `consumedAt`。結構檢查看不到舊版本，所以由 `gate` 與 `HEAD` 的版本比對。
+- **派單快照：** 每筆呼叫帶 `designDigest` 與 `dispatch`，保存日後會改變、因而無法重算的派單事實：`historyLength`、規格路徑、整段文字的 `promptDigest`、邊界是否無疑義、是否必須先審計與當時的審計、確認對象，以及使用的授權。由 `record call` 填寫；引用不符時回 `ref_dispatch`，同一筆回退授權用於兩次呼叫回 `authorization_reused`。
+- **確認對象先寫在呼叫：** `audits[].confirms` 須等於該審計呼叫的 `dispatch.confirms`，不能在收錄時才改指。
+- **`scope.factDetails`：** 每個值為 `yes` 的事實恰有一筆實際內容（§2.6）。
 - **編號與引用：** `calls[].seq` 以及 `audits`、`verifications`、`authorizations`、`exposures` 的 `id` 都從 1 連續遞增。`audits[].callSeq`、`audits[].confirms`、`verifications[].implementSeq`、`fallbackOf`、`binds.callSeq`、`landed.verification` 與 `exposures[].authorization` 必須指向存在且角色相符的紀錄。結束時間不得早於開始時間；時間一律為 UTC 到秒，同一秒視為合法的先後。
 - **依序且不重用：** `calls[].startedAt` 依 `seq` 不遞減（`call_order`）；`audits[].callSeq` 嚴格遞增（`audit_call_order`），所以每筆審計各有自己的呼叫；同一份審計的 `findings[].id` 不重複（`audit_finding_duplicate`），否則可以在同一份內先列 `open` 再列 `fixed`。
 - **沒有新證據就寫 `null`：** `root.newEvidence` 與 `review` 事件相同，不為 `null` 時 `refs` 至少一項。
@@ -322,22 +342,23 @@
 
 **`docs/gates/` 不由工作包承接：** `scope.write` 與它相交時回 `scope_unsupported`；在其中新增、刪除或改權限，會得到 `scope_changed`。既有檔案只改內容時工具不會發現，由主控在收尾時執行 `git status --porcelain -- docs/gates` 核對。
 
-**執行時綁定：** 證據必須攜帶測試當時的內容，不能在收錄時重算後補上。
+**執行時綁定：** 證據必須攜帶測試當時的內容，不能在收錄時重算後補上。`verify <WP-ID>` 依序完成下列各步，人工不能填寫 `verifications`：
 
-1. 執行 `digest`，記為 `digestBefore`。
+1. 確認狀態為 `VERIFY` 且 `gate` 沒有問題，取 `digestBefore` 與規格、範圍、政策摘要。
 2. 執行政策的驗收命令。
-3. 再執行 `digest`，記為 `digestAfter`。
-4. 把兩個摘要、結束碼與環境版本寫入 `verifications`。
+3. 重新載入全部紀錄，取 `digestAfter`，並重驗 `VERIFY` 的全部不變量：帳本與其他工作包可能在期間改變，而它們不在驗收摘要內。
+4. 把兩個摘要、結束碼、測試數量與環境版本寫入 `verifications`；失敗的結果同樣寫入。
 
 `gate` 要求 `digestBefore`、`digestAfter` 與**目前重算值**三者相同，只比對，不覆寫。所以測試前後取樣不同、收錄後修改內容或驗收後修改測試設定，都會失敗。三者相同只證明這三個時間點的內容相同，不能證明期間沒有修改後又還原。
 
-- **文件收尾：** 規格狀態、驗收結果與索引也在集合內。先跑一次驗收取得數字，把文件寫完，再跑一次作為正式證據；第二次之後只改工作包紀錄。實作後審計在第二次之後進行，結論只寫入紀錄；規格驗收結果一節事先註明「實作後審計見工作包紀錄」，否則回填結論會使驗收與審計同時失效。
-- **限制：** 本輪的 `capture` 只能是 `manual`。工具能證明三個摘要一致，不能證明第 2 步真的執行過。〔後續〕步驟 3 的 `verify` 命令由工具依序完成四步，寫 `runner`。
+- **文件收尾：** 規格狀態、驗收結果與索引也在集合內。先在 `VERIFY` 之外以 `npm run check` 取得數字，把文件寫完，再以 `verify` 取得正式證據；之後只改工作包紀錄。實作後審計在 `verify` 之後進行，結論只寫入紀錄；規格驗收結果一節事先註明「實作後審計見工作包紀錄」，否則回填結論會使驗收與審計同時失效。
+- **`capture` 只能是 `runner`：** 手寫的 `manual` 在結構層就被拒絕。本機的 npm、`package.json` 腳本與測試是可信前提；`verify` 不另設網路隔離，也不宣稱已隔離。
+- **同樣內容先失敗後通過，** 而 `flakes` 為空時回 `flake_missing`。失敗那次執行中內容改變，就不能斷定是偶發，因此不適用。
 - `node_modules`、`.env` 與環境變數不在集合內；`environment` 只記錄 Node、npm、Python 版本。
 
 ### 3.5 基準與改動歸屬
 
-`base` 在 `DESIGN` 期間以 `digest` 的輸出填入，記錄當時相對 `base.commit` 已改動的**每一個**檔案：路徑、是否追蹤、類型（`file`、`deleted`，或只計路徑的 `listed`）、可執行位元與物件編號；只有 `file` 有物件編號。改名不另設類型，一律視為刪除加新增。
+`base` 最晚在 `DESIGN` 期間以 `record <WP-ID> base` 填入，記錄當時相對 `base.commit` 已改動的**每一個**檔案：路徑、是否追蹤、類型（`file`、`deleted`，或只計路徑的 `listed`）、可執行位元與物件編號；只有 `file` 有物件編號。改名不另設類型，一律視為刪除加新增。
 
 改動集合的計算不使用 `git diff`，因此不受過濾器、外部差異程式與索引旗標影響：
 
@@ -350,7 +371,7 @@
 | 情況 | 判定 |
 | --- | --- |
 | 檔案不在基準清單，目前有改動 | 屬於本工作包，必須在 `scope.write` 內 |
-| `docs/superpowers/work/` 內的紀錄 | 不計入改動集合，由契約測試檢查 |
+| `docs/superpowers/work/` 內的紀錄 | 不計入改動集合，由契約測試檢查；也不得列入 `scope.write`，否則回 `scope_unsupported` |
 | 在基準清單，內容與可執行位元都與基準相同 | 屬於別的工作，不計入 |
 | 在基準清單，內容或可執行位元已改變、被還原或被刪除 | `baseline_changed`：無法區分歸屬，停下 |
 | `IMPLEMENT`、`VERIFY`、`POST_AUDIT`、`ACCEPTED_OFFLINE` 期間，基準清單與 `scope.write` 相交 | `baseline_overlap`：先提交或改用隔離工作區。`AUDIT`、`READY` 還可以重新擷取基準，所以不檢查 |
@@ -476,14 +497,18 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | 碼 | 條件 |
 | --- | --- |
 | `scope_invalid` | `write` 非空，只含精確檔案或 `dir/**`；不與 `forbidden` 相交 |
-| `scope_unsupported` | `write` 不與 `docs/gates/` 相交（§3.4） |
+| `scope_unsupported` | `write` 不與 `docs/gates/`（§3.4）或 `docs/superpowers/work/`（§3.5）相交 |
 | `path_unclassified` | 寫入範圍與實際改動的每個路徑都有分級 |
-| `level_too_low` | `level` 不低於由寫入範圍、實際改動與 `facts` 推導的級別 |
+| `level_too_low` | `level` 不低於由寫入範圍、實際改動與 `facts` 推導的級別；`productMethodAssets` 為 `yes` 時至少為 B 級 |
+| `fact_detail` | 每個值為 `yes` 的事實都有 `factDetails` |
 | `test_removal_needs_b` | C 級改動後，`tests/` 下基準檔案的每一行仍依原順序存在；不證明測試語義沒有改變（§2.2） |
 | `boundary_unknown` | `facts` 沒有 `unknown` |
 | `boundary_unsupported` | `challengeMaterials`、`credentials`、`targetContact`、`realModelCalls`、`realRun` 都為 `no`（§2.6） |
 | `authorization_missing` | A 級有 `boundary_change` 授權，且綁定目前的工作包、規格與範圍摘要；規格檔不存在時一律不成立 |
-| `authorization_late`、`implement_actor`、`fallback_invalid`、`call_policy_unknown` | 每一筆實作呼叫都符合 §2.1 |
+| `authorization_late`、`implement_actor`、`fallback_invalid`、`call_policy_unknown`、`scope_refused`、`fallback_refused`、`retry_refused`、`retry_settings`、`retry_exhausted` | 每一筆實作呼叫都符合 §2.1 |
+| `dispatch_mismatch` | 派單快照與當時可重算的事實相符；範圍、規格或政策已改變而無法重算的項目不比對 |
+| `audit_unrecorded` | 進入 `READY` 起，已派出的設計審計都已收錄；進入 `ACCEPTED_OFFLINE` 與第一次填 `landed` 時，已派出的實作後審計也都已收錄 |
+| `design_audit_invalid: blocker`、`post_audit_invalid: blocker` | 已收錄的審計沒有未解決的 blocker，不論該級別是否要求審計。一般審計漏列、調低嚴重度或改用新編號，都不能清除 |
 | `review_event_missing`、`review_event_mismatch`、`ledger_orphan` | 紀錄與帳本互相對應（§3.6）；曝露期與結束狀態同樣檢查 |
 | `sensitive_rationale` | 碰到敏感路徑而 `boundaryChange` 為 `no` 時，已填 `boundaryRationale` |
 | `design_audit_invalid` | A、B 級，以及上鎖的 C 級：有一筆對**目前** `specDigest`、`scopeDigest`、`policyDigest`、`designDigest` 有效的設計審計（§4.3）。適用於 `READY`、`IMPLEMENT`、`VERIFY`、`POST_AUDIT`、`ACCEPTED_OFFLINE` |
@@ -566,7 +591,9 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 - 逐筆列出原審計仍未解決的 blocker。漏列是結構錯誤（`audit_confirm_cover`）。審計者認為仍未解決時可以照實標 `open`，紀錄可保存，但審計不算有效；
 - 使用自己的、較晚的審計呼叫；四個摘要等於目前值，與一般設計審計相同。
 
-**有效的驗收：** 最近一筆 `verifications`，結束碼為 0，命令等於政策值，三個驗收摘要相同（§3.4），規格、範圍、政策摘要等於目前值，`implementSeq` 指向最近一次 `completed` 的實作呼叫，且在它結束之後才開始（`verification_invalid: order`）。
+**有效的驗收：** 最近一筆 `verifications`，由 `verify` 寫入（`capture: runner`），結束碼為 0，命令等於政策值，三個驗收摘要相同（§3.4），規格、範圍、政策摘要等於目前值，`implementSeq` 指向最近一次 `completed` 的實作呼叫，且在它結束之後才開始（`verification_invalid: order`）。
+
+**必要與自願的審計分開檢查：** 必要的審計須**完整有效**；自願的審計不要求仍有效，但必須已收錄，且其中的 blocker 都已解決。
 
 **有效的實作後審計：** 除設計審計的條件外（設計呼叫的先後不重查），`phase` 為 `post_implementation`、`authors` 包含實際實作的模型、`callSeq` 的角色為 `review`、晚於實作呼叫且在有效驗收結束後才開始，`acceptanceDigest` 等於有效驗收的摘要。
 
@@ -578,43 +605,58 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 
 入口為 `npm run devloop -- <命令>`，內容是 `node scripts/devloop/run.mjs`。結束碼：0 通過，1 檢查不通過，2 參數、結構或環境錯誤。錯誤只輸出固定碼、欄位路徑與倉庫相對路徑，不回顯欄位內容。
 
-| 命令 | 本輪 | 輸出與副作用 |
-| --- | :---: | --- |
-| `status [--json]` | ✓ | 驗證全部紀錄與帳本，列出狀態、阻塞、失效的審計或驗收、再現鎖、未曝露清單與 §6.3 指標；唯讀 |
-| `gate <WP-ID> <狀態>` | ✓ | 檢查能否進入該狀態，列出全部不通過的碼；唯讀 |
-| `digest [<WP-ID>] [--body <檔案>]` | ✓ | 輸出驗收摘要、政策摘要與可直接貼入 `base` 的基準；給定工作包時另列規格、範圍與根源結論（`design`）的摘要，相關欄位還不完整時 `design` 為 `null`。`--body` 只接受 `.devloop/` 內的檔案，且路徑須已正規化：含 `..`、`.`、重複或結尾斜線、反斜線、NUL 時，不讀檔就回 `path_outside`；唯讀 |
-| `brief <WP-ID> <角色> [--fallback-of <seq>]` | 〔後續〕 | 產生派單與聲明，檢查 F1–F11；唯讀 |
-| `record …` | 〔後續〕 | 附加單筆結果或轉移狀態；唯一會寫紀錄的命令 |
-| `verify <WP-ID>` | 〔後續〕 | 依 §3.4 執行驗收並產生證據 |
-| `leak-scan`、`index` | 〔後續〕 | §5.3、§5.4 |
+| 命令 | 輸出與副作用 |
+| --- | --- |
+| `status [--json]` | 驗證全部紀錄與帳本，列出狀態、阻塞、失效的審計或驗收、再現鎖、未曝露清單與 §6.3 指標；另列未完成的交易（結束碼 2）與殘留的鎖、暫存目錄（只提醒）。唯讀 |
+| `gate <WP-ID> <狀態> [--input <檔案>]` | 檢查能否進入該狀態，列出全部不通過的碼。有 `--input` 時與 `record transition` 的結果一致，只差鎖與寫入；沒有時只檢查目前寫好的內容。唯讀 |
+| `digest [<WP-ID>] [--body <檔案>]` | 輸出驗收摘要、政策摘要與基準；給定工作包時另列規格、範圍與根源結論（`design`）的摘要，相關欄位還不完整時 `design` 為 `null`。`--body` 只接受 `.devloop/` 內的檔案，且路徑須已正規化：含 `..`、`.`、重複或結尾斜線、反斜線、NUL 時，不讀檔就回 `path_outside`；唯讀 |
+| `brief <WP-ID> --input <檔案> [--json]` | 預演派單：執行全部派單前檢查，通過才輸出聲明與派單文字。唯讀 |
+| `brief <WP-ID> --call <seq> --body <檔案> [--json]` | 重新通過檢查後，輸出與已寫入呼叫相同的派單文字；內容已改變時回 `brief_changed`。唯讀 |
+| `record <WP-ID> <種類> [--input <檔案>]` | 寫入一筆紀錄。種類為 `base`、`spec`、`call`、`result`、`audit`、`authorization`、`land`、`exposure`、`transition` |
+| `record recover` | 完成或清理中斷的寫入（§5.1） |
+| `verify <WP-ID> [--flakes <檔案>] [--timeout-minutes <1–120>]` | 依 §3.4 執行驗收並寫入證據，預設逾時 30 分鐘 |
+| `leak-scan`、`index --check` | §5.3、§5.4；唯讀 |
 
-### 5.1 人工建立與更新契約（本輪）
+輸入檔都在 `.devloop/` 內，上限 64 KiB；由宿主計算的欄位出現在輸入中就是結構錯誤（`input_invalid`）。各命令的輸入結構與錯誤碼見 V31 §2.3–§2.5、§4。
 
-本輪沒有寫入命令，由主控直接編輯 JSON：
+### 5.1 建立與更新契約
+
+**人工編輯：** 新建紀錄與帳本、標題、級別、訊號、`root`、`scope`、`expectations`、`exposure`。**其餘一律由 `record` 與 `verify` 寫入，** 人工不填摘要、時間與編號。
 
 1. **建立：** 複製 §3.2 的初建案例，填入新編號、標題、級別與訊號；訊號沒有帳本時先建帳本。
-2. **轉移：** 填好目標狀態需要的內容，先跑 `gate <WP-ID> <目標狀態>`；通過後才在 `history` 附加一筆並改 `state`；最後跑 `status`。
-3. **失效時：** 摘要不符就退回對應狀態，不得改寫舊的審計或驗收來湊合目前內容。
-4. **單一寫入者：** 紀錄只由主控編輯，子代理只回報結果。人工編輯沒有鎖，兩個會話不得同時改同一紀錄。
-5. **提交：** 紀錄與它描述的改動一起提交，或緊接在後。未填 `landed` 前，`status` 會持續檢查驗收是否失效。`ACCEPTED_OFFLINE` 的紀錄與改動**都提交後**才填 `landed`：最後一個相關提交、時間與最後一筆驗收的編號；提早填入會得到 `landed_before_accepted`（§4.2）。提交的內容是否就是驗收過的內容，由 `landed_content` 重算。退回開發期重新驗收後，須再提交一次才能填。填入後該驗收視為歷史證據，不再受後續工作影響。
-6. **帳本事件：** 依下表寫入每個引用訊號的帳本，與對應的紀錄改動放在同一次提交。
+2. **轉移：** 填好人工欄位後，以 `gate <WP-ID> <狀態> --input <檔案>` 預演，再以同一份輸入執行 `record <WP-ID> transition`。`observation`、`blocked` 與曝露授權是該次轉移的輸入，在同一次寫入中加入或清空。沒有 `--input` 的 `gate` 也接受預先填好的這三個欄位，但它通過不代表 `record transition` 一定通過。
+3. **派單：** 以 `brief` 預演，再以 `record <WP-ID> call` 寫入 `pending` 呼叫並取得派單文字，**之後**才實際派單。寫入即消耗回退資格與所選授權。委派停止並完成必要的還原後，立即以 `record <WP-ID> result` 填結果；審計另以 `record <WP-ID> audit` 收錄。
+4. **失效時：** 摘要不符就退回對應狀態，不得改寫舊的審計或驗收來湊合目前內容。
+5. **決定與事實分開：** `call`、`transition`、`land` 只在沒有任何問題時寫入；`result`、`audit`、`authorization`、`exposure` 照實寫入不利的結果，只拒絕改寫既有內容。
+6. **單一寫入者：** 紀錄只由主控更新，子代理只回報結果。工具以鎖防止兩個命令同時寫入；人工編輯沒有鎖，不得與命令同時進行。`verify` 執行期間，任何工作包都不能寫入。
+7. **提交：** 工具不提交。紀錄與它描述的改動一起提交，或緊接在後。`ACCEPTED_OFFLINE` 的紀錄與改動**都提交後**才執行 `record <WP-ID> land`；提早執行會得到 `landed_before_accepted`（§4.2）。提交的內容是否就是驗收過的內容，由 `landed_content` 重算。退回開發期重新驗收後，須再提交一次才能落地。
+
+**寫入與恢復：**
+
+- 一次寫入可能包含數個帳本與一份紀錄，檔案系統不能同時改名。所以先在 `.devloop/tx-<識別>/` 寫妥全部新內容與交易描述，發布為 `.devloop/transaction.json`，再逐一改名。
+- 發布之前中斷：目標檔不變，只留下暫存目錄（`transaction_orphan`），不影響其他命令。
+- 發布之後中斷：`status` 回 `transaction_incomplete`，`gate`、`brief`、`record`、`verify` 一律拒絕，直到 `record recover` 完成其餘改名。重跑原命令不能恢復，因為會產生新的時間與編號。
+- 目標檔或暫存檔已不是原版本或新版本時回 `transaction_conflict`；交易描述損壞時回 `transaction_invalid`。兩者都不改任何檔案，由主控人工處理。
+- 殘留的鎖不自動清除，也不判斷持有者是否存活：確認沒有程序在執行後手動刪除，再執行 `record recover`。
+
+**帳本事件：** 由對應的命令寫入每個引用訊號的帳本，與紀錄改動在同一筆交易。
 
 | 時機 | 事件 | 內容 |
 | --- | --- | --- |
-| 建立工作包前，訊號沒有帳本 | 建立帳本 | 定義、分母，以及可查證的既有 `patch` |
-| 完整根源審查結束，離開 `ROOT_REVIEW` 時 | `review` | `key` 為 `<WP-ID>/review-<n>`；類別與 `root.newEvidence`。結論是不改動時也要寫，否則同一份舊證據可被重複使用。簡查不寫 |
-| `ACCEPTED_OFFLINE` 填入 `landed` 時 | `patch` | 簡查或選定方案的 `effect` 與 `landed.commit`；同時把 `key` 加入 `signals[].patchKeys`。`not_applicable` 的工作包不寫 |
-| 離開 `EXPOSED` 前 | `exposure` | `key` 為 `<WP-ID>/exposure-<n>`；涵蓋的 `patchKeys`、分母、再現數與 run 引用。分母為 0 也要寫 |
+| 建立工作包前，訊號沒有帳本 | 人工建立帳本 | 定義、分母，以及可查證的既有 `patch` |
+| 完整根源審查結束，`transition` 離開 `ROOT_REVIEW` 時 | `review` | `key` 為 `<WP-ID>/review-<n>`；類別與 `root.newEvidence`。結論是不改動時也要寫，否則同一份舊證據可被重複使用；最後一筆已是相同結論時不重複。簡查不寫 |
+| `ACCEPTED_OFFLINE` 執行 `land` 時 | `patch` | 簡查或選定方案的 `effect` 與 `landed.commit`；同時把 `key` 加入 `signals[].patchKeys`。`not_applicable` 的工作包不寫 |
+| 離開 `EXPOSED` 前執行 `exposure`；進入阻塞後仍可補記剛中斷的那一次 | `exposure` | `key` 為 `<WP-ID>/exposure-<n>`；涵蓋的 `patchKeys`、分母、再現數與 run 引用。分母為 0 也要寫 |
 
-進入 `EXPOSED` 之前，另在紀錄的 `exposures` 附加一筆，引用這一次的 `real_run` 授權（§4.3）。
+進入 `EXPOSED` 的轉移以輸入選定這一次的 `real_run` 授權，由同一次寫入附加 `exposures` 項目並填 `consumedAt`（§4.3）。
 
 `gate` 與 `HEAD` 的紀錄比對，刪改已提交的附加內容會回 `append_only`。尚未提交的紀錄沒有這層保護。`HEAD` 上的紀錄或帳本存在但不符合 §12 時回 `committed_invalid`，結束碼 2：無法比對，就不能當成沒有改寫。
 
 ### 5.2 離線與隔離
 
 - **依賴：** `run.mjs` 是純 JavaScript。它先確認倉庫內已安裝 `tsx` 與 `zod`，再以本機 `tsx` 載入 `main.ts`；缺少任一項時回 `tool_dependency_missing`，結束碼 2。不使用 `npx`，避免缺少套件時尋找或安裝遠端版本。
-- **匯入：** `scripts/devloop/` 只匯入 `node:fs`、`node:path`、`node:crypto`、`node:url`、`node:child_process`、`zod` 與同目錄檔案。測試解析每個相對匯入的實際路徑，不得離開該目錄。
-- **子程序：** 只執行 `git`，且只允許下列參數範本：
+- **匯入：** `scripts/devloop/` 只匯入 `node:fs`、`node:path`、`node:crypto`、`node:url`、`zod` 與同目錄檔案，一律具名匯入。另有三項例外：只有 `git.ts` 與 `verify.ts` 匯入 `node:child_process`；只有 `store.ts` 匯入會寫檔的 `node:fs` 函式；只有 `leak.ts` 匯入 `node:net`，且只限 `isIP`。測試以「檔案 → 可匯入的模組與名稱」對照表檢查語法樹。
+- **子程序：** `verify` 可執行 `npm run check`、`npm --version` 與 `python3 --version`，都不經 shell。除此之外只執行 `git`，且只允許下列參數範本：
 
 | 用途 | 子命令 |
 | --- | --- |
@@ -624,41 +666,41 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 
   提交與物件編號先以正規表示式確認為十六進位。固定加上 `--no-optional-locks`、`-c core.fsmonitor=false`、`-c core.quotePath=false`，移除所有 `GIT_*` 環境變數後設 `GIT_TERMINAL_PROMPT=0`、`GIT_NO_LAZY_FETCH=1`。不使用 `diff`、`status`、別名或任何會寫入的子命令；不經 shell。
 - **路徑：** 工作包與訊號編號先通過正規表示式才組成路徑。讀取前確認每一層都不是符號連結，且實際路徑仍在倉庫的預期目錄內。
-- **〔後續〕寫入：** 以獨占方式建立同目錄的鎖檔；在持鎖期間重讀並比對摘要，寫入以獨占且不跟隨連結方式建立的暫存檔，同步後改名，最後釋放鎖。單靠「讀入後比對再改名」不能防止兩個寫入者，所以必須持鎖。殘留鎖檔只回報，不自動刪除。
+- **寫入：** 只寫 `docs/superpowers/work/` 與 `.devloop/`，而且只經過 `store.ts`。暫存檔放在 `.devloop/`，不放目標目錄；鎖、暫存檔、交易描述與日誌都以獨占且不跟隨連結的方式建立。`.devloop/`、`work/` 與 `signals/` 須在同一檔案系統，否則回 `work_filesystem`。防的是意外，不宣稱抵抗同一使用者刻意替換目錄。
 
 ### 5.3 洩漏檢查
 
-**本輪的最低檢查：** 任何紀錄入庫前，CI 必須已有下列規則，所以與紀錄結構同一個提交加入：
+規則在 `scripts/devloop/leak.ts`，由契約測試、`leak-scan`、`brief`、`record` 與 `verify` 共用。
 
-- 契約測試檢查 `docs/superpowers/work/**` 的全部字串：絕對路徑、`file:` URL、會話與訊息編號、含主機的 URL、IP、旗標樣式、金鑰樣式與超過 2,000 字的內容，一律拒絕。
-- 在 `repo-boundaries.test.ts` 內新增案例，用該檔既有名單掃描同一目錄的檔名與內容。名單留在原檔，不從測試檔匯出，也不改既有比對方式。
+**工作包目錄：** 任何紀錄入庫前，CI 必須已有下列規則：
+
+- 契約測試檢查 `docs/superpowers/work/**` 的全部字串：絕對路徑、`file:` URL、會話與訊息編號、含主機的 URL、IP、旗標樣式、金鑰樣式與超過 2,000 字的內容，一律拒絕；含 NUL 的檔案也照常檢查。`record` 與 `verify` 在寫入前對整份新內容套用同一組規則。
+- 在 `repo-boundaries.test.ts` 內以該檔既有名單掃描同一目錄的檔名與內容。名單留在原檔，也不改既有比對方式。
 - 失敗訊息只含檔案序號、行號與規則碼。
 - 兩個測試都經 `digest.ts` 的 `workFiles()` 列舉與讀取：由工作目錄逐層 `lstat`，連結、特殊檔案與不可讀的項目只回報 `not_a_file`，不進入也不讀取；工作目錄或上層是連結時回 `#0:0 not_a_file`。不使用遞迴列舉，避免把倉庫外的檔名或內容帶進測試輸出。
 
-**〔後續〕`leak-scan`：**
+**`leak-scan`：**
 
 | 主題 | 規則 |
 | --- | --- |
-| 名稱來源 | `docs/local-challenges.md` 有三張題目表，格式不同：3 列短名（可能帶括號說明，沒有年份與類別）、25 列與 43 列的「年份-類別-名稱」。依標題欄精確辨識；標題不符、列數為 0 或名稱無法解析時回 `source_unrecognized`，不當成沒有命中 |
-| 完整名稱 | 不分大小寫的子字串比對 |
-| 既有名單 | 11 項維持不分大小寫的子字串比對，不削弱 |
-| 新增短名 | 6 個字元以上採不分大小寫的子字串比對；較短或與普通詞相撞者列為歧義，只比對完整名稱。歧義清單保存名稱的 SHA-256，不寫名稱本身 |
-| 檔名 | 與內容同樣掃描 |
-| 強制範圍 | `apps/`、`packages/`、`product/`、`config/`、`fixtures/`、`tests/`、`scripts/`、`docs/superpowers/work/`，以及檔名日期不早於 2026-12-25 的規格 |
-| 精確豁免 | `docs/local-challenges.md`、`docs/gates/`、`scripts/pull-alibaba-images.sh`、`tests/contract/repo-boundaries.test.ts` |
-| 只報告 | 更早的規格與分析文件；不改寫，也不新增基線數字 |
-| 敏感資料 | 沿用本輪的最低規則，擴大到強制範圍 |
-| 輸出 | 規則碼、行號與路徑；路徑本身命中時只印路徑摘要的前 12 位。不印名稱 |
+| 名稱來源 | `docs/local-challenges.md` 的三張題目表，依標題列精確辨識，另加 `repo-boundaries.test.ts` 的既有名單。標題不符、列數為 0 或任一列無法解析時回 `source_unrecognized`，不當成沒有命中 |
+| 比對 | 不分大小寫的子字串；`-`、`_` 與空白視為相同。完整名稱與既有名單一律比對；短名 6 個字元以上才單獨比對。歧義清單保存名稱的 SHA-256，目前為空 |
+| 檔名 | 與內容同樣掃描；命中時只印路徑摘要的前 12 位 |
+| 工作包目錄 | 上列全部規則與題名 |
+| 其餘強制範圍 | `apps/`、`packages/`、`product/`、`config/`、`fixtures/`、`tests/`、`scripts/`，以及檔名日期不早於 2026-12-25 的規格：題名、固定前綴的金鑰（`secret_strict`）與使用者家目錄（`home_path`） |
+| 精確豁免 | `docs/local-challenges.md`、`docs/gates/`（不讀內容）、`scripts/pull-alibaba-images.sh`、`tests/contract/repo-boundaries.test.ts` |
+| 只報告 | 更早的規格與其他文件，只列出含題名的檔案數；不改寫，也不新增基線數字 |
+| 輸出 | 規則碼、路徑與行號，不印名稱或命中內容 |
 
-以目前內容試掃：三張表共 71 個短名，其中 6 個少於 6 個字元；既有名單涵蓋 15 個。`tests/contract/` 有 2 個檔案命中 6 字元以上的短名，須在步驟 5 逐一判定是歧義或真正洩漏，不能預先宣稱強制範圍為 0 命中。
+**沒有把全部規則擴大到強制範圍：** 旗標樣式、URL、絕對路徑與一般金鑰指派在程式碼與測試中有數百處合法用法。因此這些資料在 `apps/`、`packages/`、`config/`、`scripts/` 與新規格中**未覆蓋**，仍靠差異檢視；逐項覆蓋表見 V31 §2.6。
 
-### 5.4 索引日期〔後續〕
+### 5.4 索引日期
 
 `docs/superpowers/README.md` 第三欄是自由文字，沒有日期欄位。依「第三欄第一個日期」擷取，65 份規格中 23 列沒有日期、8 列早於規格狀態日期；審計以另一種擷取方式得到 24 與 3。結果隨擷取方式改變，正說明不能直接當成過期判定。
 
 - **標準：** 自本規格起，新規格的索引列第三欄以「`<狀態>（YYYY-MM-DD）`」開頭，該日期即索引日期。
-- **強制檢查：** 只對檔名日期不早於 2026-12-25 的規格，要求格式正確且不早於規格狀態行的日期。
-- **歷史列：** 只在報告列出「無標準日期」，不算失敗、不改寫、不寫入基線。日後修改該規格時順帶改成標準格式。
+- **強制檢查：** `index --check` 只對檔名日期不早於 2026-12-25 的規格，要求恰有一列、格式正確、日期存在且不早於規格狀態行的日期，並要求首段的更新日期不早於這些列。以連結的目標檔名辨識，不看顯示文字。契約測試對真實倉庫執行同一函式。
+- **歷史列：** 只報告沒有日期與較舊的數量，不算失敗、不改寫、不寫入基線。日後修改該規格時順帶改成標準格式。
 
 本輪人工修正索引三處：第 3 行的更新日期、第 14 行的流程說明，以及第 29 行仍稱保留已刪除工具的文字。
 
@@ -695,7 +737,7 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | 並行 | 不相交的兩個 `IMPLEMENT` | 範圍相交；`VERIFY` 期間另有持有者；阻塞中的持有者；派單後基準與範圍重疊 |
 | 再現鎖 | 一次可見性修補不上鎖；`changes_default` 後解除；有新證據且說明後可再選 `opt_in`；自己的修補不鎖住或解開自己，但計入下一個工作包 | 兩次未確認；確認只涵蓋較舊修補；已確認後再現；再現後只涵蓋舊修補的確認；`eligible = 0` 不解除；重複引用舊證據；上鎖的 C 級走 `DESIGN → READY`；上鎖的 C 級沒有規格；C 級在 `READY` 後才上鎖；`IMPLEMENT`、`VERIFY`、`POST_AUDIT`、`ACCEPTED_OFFLINE` 期間才上鎖而缺新證據、理由或 `root.lock` 意見 |
 | 帳本 | 同一提交的兩個修補各有身份；多訊號各自計算；進入下一狀態時才加入的項目以轉移後紀錄判斷 | 缺 `review` 或內容不同；事件引用不存在、未引用該訊號的工作包；曝露序號為 0、補零或帶後綴；只涵蓋自身修補的確認解開別人的鎖；跨工作包重複回填；順序倒退；曝露引用不存在的修補；無關訊號的修補影響判斷 |
-| 回退紀錄 | `safety_refusal` 與 `service_failure`，F1–F11 成立且**不要求授權** | 取消未確認；設定曾變更或 `unknown`；殘留不符；四個摘要任一不同；重複消耗，包括 `pending`；模型、provider 或 options 不符；回退模型已拒絕過；授權綁定其他工作包、範圍或呼叫；以授權放行不可放行的項目；C 級、設計或審計角色回退；未註明前次結果 |
+| 回退紀錄 | `safety_refusal` 與 `service_failure`，F1–F11 成立且**不要求授權** | 取消未確認；設定曾變更或 `unknown`；殘留不符；任一摘要不同；跳過最近一筆實作；重複消耗，包括 `pending`；模型、provider 或 options 不符；回退模型已拒絕過；授權綁定其他工作包、範圍或呼叫；以授權放行不可放行的項目；設計或審計角色回退；未註明前次結果 |
 | 回退授權 | A 級，以及 `productMethodAssets: yes` 的 B 級：有 `covers: ["boundary"]` 授權，在中斷後取得、派單前消耗，`binds.callSeq` 等於 `fallbackOf`，其餘條件成立 | 同樣兩種情況而沒有授權，回 F6；`consumedAt` 為空或晚於派單；授權早於中斷結束；`binds.callSeq` 指向另一次中斷；只有 `covers: ["settings"]`；以 `boundary` 授權代替設計審計或 `boundary_change` |
 | 回退模型曾拒絕 | 回退模型先前只有 `service_failure` | 先前對同一規格與範圍有 `safety_refusal`、`scope_violation` 或 `unknown` |
 | 曝露配對 | 綁定且未消耗；第二次曝露另有一筆新授權；另有備用授權 | 缺用途或預算；已消耗；摘要不符；兩次曝露引用同一授權；`status` 時新授權尚未消耗；第一次的授權未消耗；由阻塞返回 `EXPOSED` 而沒有新項目；離開 `EXPOSED` 後授權未消耗或綁定其他內容；缺某一次的曝露事件；run 數超過 `maxRuns` |
@@ -704,16 +746,16 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | `landed` 生效 | 驗收提交後才填；已帶 `landed` 的阻塞紀錄返回 | §4.2 表中每一種拒絕情形；預填 `landed` 時，驗收失敗、缺實作後審計、改動越界與規格修改仍各自被回報；清空或改寫已提交的 `landed` |
 | 曝露期 | `landed` 後，工作區另有未提交改動、新提交與其他持有者，仍可進 `AWAITING_EXPOSURE` 與 `EXPOSED` | 缺 `landed`；`landed` 不是 `HEAD` 的祖先；`landed` 後改 `scope`；`productCommit` 不含 `landed.commit`；帳本缺本工作包的 `patch`，或其 `effect`、`commits` 不符；`landed` 後退回 `VERIFY` 或 `DESIGN` |
 | 已提交內容 | 與 `HEAD` 比對後只有附加 | `HEAD` 上的帳本缺 `events`、`events` 不是陣列或不是物件，回 `committed_invalid` |
-| 離線隔離（啟動 CLI） | 三個命令在淺層與完整倉庫可執行，執行前後倉庫內容與 index 不變 | 缺少 `tsx` 或 `zod`；非法編號；紀錄檔或目錄為連結；`--body` 指向目錄外，包括 `.devloop/../` 開頭而目標不存在；惡意 Git 設定、別名與過濾器不被觸發；`PATH` 中的假 `git` 記錄到的參數都在允許範本內 |
+| 離線隔離（啟動 CLI） | 唯讀命令在淺層與完整倉庫可執行，執行前後倉庫內容與 index 不變 | 缺少 `tsx` 或 `zod`；非法編號；紀錄檔或目錄為連結；`--body` 指向目錄外，包括 `.devloop/../` 開頭而目標不存在；惡意 Git 設定、別名與過濾器不被觸發；`PATH` 中的假 `git` 記錄到的參數都在允許範本內 |
 | 洩漏 | 合成紀錄通過；§12 與 `record.ts` 逐字一致 | §5.3 每條最低規則一例；失敗訊息不含命中內容；連到倉庫外的檔案、子目錄或上層目錄，以及不可讀的項目，只得 `not_a_file` |
 
 結構、路徑、授權、編號、確認審計與再現鎖各列已有暫存原型並通過；需要讀取 Git 或帳本的 `gate` 各列尚無原型。
 
 測試只讀取 `codex.sh`，不執行它。不鎖定輸出排版或位元組數，避免重演 [V27](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md) 處理過的過度鎖定。
 
-### 6.2 後續步驟的測試〔後續〕
+### 6.2 步驟 3–5 的測試
 
-派單正文與聲明、寫入鎖的雙寫者競態、`verify` 執行順序、三張題目表解析與豁免、索引日期格式。各步驟開始前須先補齊反例清單並送審。
+派單文字與聲明、C 級回退與重試序列、寫入與中斷恢復、`verify`、題名來源、掃描範圍與索引，見 [V31](2026-12-25-design-v31-v29-steps-3-5-and-c-fallback.md) §7；檔案為 `devloop-write.test.ts`、`devloop-leak.test.ts` 與既有各檔。
 
 ### 6.3 指標
 
@@ -730,29 +772,15 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 
 安全拒絕次數不得當成要「降低」的目標：那會誘導改寫措辭，而不是如實描述任務。
 
-## 7. 第一個工作包：長子會話監督〔後續〕
+## 7. 第一個工作包：長子會話監督
 
-本輪不建立此紀錄。以下是步驟 4 的輸入，標明已核對與未核對的部分。
+紀錄為 `WP-20261225-01`，訊號為 `SIG-child-supervision-gap`；內容、修補清單與建立步驟見 [V31](2026-12-25-design-v31-v29-steps-3-5-and-c-fallback.md) §3。以下是不能推論的事：
 
-- **訊號：** `SIG-child-supervision-gap`。
-- **程式事實（已核對）：** 宿主回合需要根會話閒置、結果連續兩次穩定，且 `hasOutstandingWork()` 為否（`apps/launcher/src/launch/run-loop.ts:130-144`）。子 execution 執行期間條件不成立，因此不會評估。
-- **量測（撰寫者的離線統計，審計未獨立複算）：** 最近兩個未解的 45 分鐘 run 中，coordinator 最長無模型呼叫的間隔為 38.4 與 39.7 分鐘；Critic 在 43.0 與 43.1 分鐘才派出，都沒有 note。各版本 n=1，不能寫成因果。回填時須由結構化欄位重新計算；做不到就寫 `unknown`。
-- **不能推論的事：** 已有的父會話喚醒路徑（`apps/launcher/src/control/child-flows.ts:201-253`）只服務**已被宿主停止**的背景子會話，依賴 `stop_reply` 交付、通知去重與停止原因。它不證明子會話仍在執行時，喚醒父會話有相同語義。
-
-| `order` | `key` | 提交 | `effect` | 曝露 |
-| ---: | --- | --- | --- | --- |
-| 10 | [`V21`](2026-12-22-design-v21-host-owned-run-lifecycle.md)`/host-round` | `2010950` | `changes_default`，只作用於根會話閒置後 | 須由結構化欄位重新核對 |
-| 20 | [`V22`](2026-12-23-design-v22-child-attribution-checkpoints-and-callback-observability.md)`/soft-checkpoint` | `df88427` | `opt_in` | 未曝露 |
-| 30 | [`V25`](2026-12-24-design-v25-direction-revisions-and-progress-cadence.md)`/progress-cadence` | `f3b4127` | `adds_visibility` | 未曝露 |
-| 40 | [`V26`](2026-12-24-design-v26-direction-cadence-and-live-direction-counts.md)`/hypothesis-cadence` | `f3b4127` | `adds_visibility` | 未曝露 |
-| 50 | [`V27`](2026-12-24-design-v27-relax-over-specified-locks-and-blocked-behavior-fixes.md)`/eval-current-checkpoint` | `a86ab2e` | `opt_in` | 未曝露 |
-| 60 | [`V26.2`](2026-12-24-design-v26-2-first-turn-half-elapsed-fact.md)`/first-turn-half-elapsed` | `28f059a` | `adds_visibility` | 未曝露 |
-| 70 | [`V26.4`](2026-12-24-design-v26-4-long-soft-eval-tier.md)`/long-soft-reminder` | `cb6312b` | `opt_in` | 未曝露 |
-
-- **V28 的影響：** V28 A2 讓批次能明選 `eval-current`。它提供啟用途徑，不改變預設；若當時已提交，另記一筆 `opt_in`。因此事件數與鎖定結果必須由 `lockOf()` 對實際帳本計算，不在規格或測試寫死次數。
-- 不替 V22–V27 逐一補建工作包。追溯填寫當時沒有的審計或驗收紀錄會製造假證據。
-- **待比較的方案：** 使用既有軟檢查點、宿主在固定條件下喚醒 coordinator、恢復單輪牆鐘上限、移除未使用的投影。
-- **建議結論：** 證據不足以選擇。使用者已決定暫不做真實驗證，因此只走到 `ROOT_REVIEW` 或 `OBSERVE_ONLY`，不設計新機制。
+- **沒有曝露事件不等於從未遇到觸發條件：** 只表示沒有取得可證明有效分母的結構化證據。
+- **量測為 `unknown`：** 撰寫者曾以離線方式估算最近兩個 run 的最長無模型呼叫間隔，但沒有獨立複算，不抄入紀錄，也不能寫成因果。
+- 已有的父會話喚醒路徑（`apps/launcher/src/control/child-flows.ts:201-253`）只服務**已被宿主停止**的背景子會話，依賴 `stop_reply` 交付、通知去重與停止原因。它不證明子會話仍在執行時，喚醒父會話有相同語義。
+- 不替 V21–V28 逐一補建工作包。追溯填寫當時沒有的審計或驗收紀錄會製造假證據。
+- 鎖定結果由 `lockOf()` 對實際帳本計算，不在規格或測試寫死次數。
 
 ## 8. 精確改動清單
 
@@ -794,6 +822,7 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 | `tests/contract/devloop-records.test.ts`、`repo-boundaries.test.ts` | 真實紀錄的結構檢查與最低洩漏檢查；沒有紀錄時仍以合成案例自檢 |
 | `docs/multi-model-arch-dev-workflow.md` | §4 加入人工建立與更新契約的連結 |
 
+- 步驟 3–5 的檔案清單見 [V31](2026-12-25-design-v31-v29-steps-3-5-and-c-fallback.md) §5。
 - `scripts/` 不在 `tsconfig.json` 的 `include` 中；模組由測試匯入時會一併做型別檢查。`main.ts` 匯出參數解析函式，被匯入時不執行 CLI。不擴大 `include`，避免 `build` 把它輸出到 `dist/`。
 - **不改動：** `apps/**`、`packages/**`、`product/**`、`config/**`、`package-lock.json`、lint 基線。
 
@@ -801,22 +830,22 @@ SIGNAL → TRIAGE → ROOT_REVIEW → DESIGN → AUDIT → READY → IMPLEMENT �
 
 | 步驟 | 狀態 | 內容 | 完成條件 |
 | ---: | --- | --- | --- |
-| 1 | 本輪 | §2 規則統一、指令清理、政策與一致性測試、CI 命令 | 六組矛盾只剩一種說法；測試能抓到任一處失步 |
-| 2 | 本輪 | 結構、摘要、`gate`、`status`、`digest`、人工契約、最低洩漏檢查 | §6.1 的正反案例全部通過 |
-| 3 | 後續，未實作 | `brief`、`record`、`verify` 與回退 gate | 開始前補反例並送審 |
-| 4 | 後續，未實作 | 第一個工作包回填 | 曝露狀態維持未曝露 |
-| 5 | 後續，未實作 | `leak-scan`、`index` | 開始前先處理既有命中 |
+| 1 | 已完成 | §2 規則統一、指令清理、政策與一致性測試、CI 命令 | 六組矛盾只剩一種說法；測試能抓到任一處失步 |
+| 2 | 已完成 | 結構、摘要、`gate`、`status`、`digest`、人工契約、最低洩漏檢查 | §6.1 的正反案例全部通過 |
+| 3 | 由 V31 實作 | `brief`、`record`、`verify` 與回退 gate | 開始前補反例並送審 |
+| 4 | 由 V31 實作 | 第一個工作包回填 | 曝露狀態維持未曝露 |
+| 5 | 由 V31 實作 | `leak-scan`、`index` | 開始前先處理既有命中 |
 
 - V28 先於本規格提交；兩份規格互相連結，須在同一次文件提交加入。
 - 步驟 1 單獨提交即生效，且不依賴步驟 2。先做它的理由：六組矛盾已證實，每次派單都受影響，成本最低。
-- 步驟 2 完成後先用兩到三個工作包，再決定是否做步驟 3–5。使用者可在任何時候停在步驟 1。
+- 原訂步驟 2 先試用兩到三個工作包，再決定是否做步驟 3–5；使用者後來裁決直接完成（§1.1）。步驟 3–5 的驗收結果與未驗證項見 V31 §9、§12。
 
 ## 10. 風險、驗收與未驗證邊界
 
 | 風險 | 處置 |
 | --- | --- |
 | 流程工具本身變成負擔 | §1.4 的必要性複審；沒有建立工作包的小改動不被 CI 阻擋 |
-| 人工編輯 JSON 出錯 | 結構拒絕未知欄位；`gate` 一次列出全部問題 |
+| 人工編輯 JSON 出錯 | 摘要、時間與編號由工具寫入；結構拒絕未知欄位；`gate` 一次列出全部問題 |
 | 紀錄自洽但不屬實 | 工具不能判斷。審計是否獨立、結果碼是否正確、測試是否對準原失敗，仍由主控負責、使用者抽查 |
 | 驗收摘要涵蓋整個倉庫，容易失效 | 刻意如此；收尾順序見 §3.4，提交後以 `landed` 凍結 |
 | 確認審計增加往返 | 只核對差異；若多數確認審計沒有發現問題，納入 §1.4 的必要性複審 |
@@ -912,19 +941,20 @@ git diff --check
 import { z } from 'zod';
 import { posix } from 'node:path';
 
-const text = z.string().trim().min(1).max(2000);
+// 匯出的子結構供 record-input.ts 重用：輸入檔與紀錄對同一欄位只有一種寫法。
+export const text = z.string().trim().min(1).max(2000);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
-const commit = z.string().regex(/^[0-9a-f]{40}$/);
+export const commit = z.string().regex(/^[0-9a-f]{40}$/);
 const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);  // Git 物件編號
 const at = z.string().datetime({ precision: 0 });       // UTC 到秒，例如 2026-12-25T00:00:00Z；固定長度，所以可直接比較字串
-const count = z.number().int().nonnegative();
-const wpId = z.string().regex(/^WP-\d{8}-\d{2}$/);
-const sigId = z.string().regex(/^SIG-[a-z0-9]+(?:-[a-z0-9]+)*$/);
+export const count = z.number().int().nonnegative();
+export const wpId = z.string().regex(/^WP-\d{8}-\d{2}$/);
+export const sigId = z.string().regex(/^SIG-[a-z0-9]+(?:-[a-z0-9]+)*$/);
 const key = z.string().regex(/^[A-Za-z0-9.-]+\/[a-z0-9-]+$/);  // <設計編號或工作包編號>/<短名>
 // normalize('.') 與 normalize('apps/') 都等於自身，所以 '.' 與結尾斜線要另外拒絕；'./**'、'apps//**' 去掉 '/**' 後也由此擋下。
 const isPath = (p: string) => p !== '' && p !== '.' && !p.startsWith('/') && !p.endsWith('/') && !/[\\*?\0]/.test(p)
   && posix.normalize(p) === p && p.split('/')[0] !== '..';
-const file = z.string().refine(isPath);
+export const file = z.string().refine(isPath);
 const pattern = z.string().refine(p => isPath(p.endsWith('/**') ? p.slice(0, -3) : p));  // 只收精確檔案或 dir/**
 const evidence = z.object({ text, refs: z.array(text) }).strict();
 // 沒有新證據只有 null 一種寫法；空的 refs 會看起來像有證據。
@@ -932,6 +962,8 @@ const newEvidence = z.object({ text, refs: z.array(text).min(1) }).strict().null
 const effect = z.enum(['changes_default', 'opt_in', 'adds_visibility', 'none']);
 const rootClass = z.enum(['implementation_error', 'premise_expired', 'design_direction', 'external_gap', 'insufficient_evidence']);
 const fact = z.enum(['no', 'yes', 'unknown']);
+const factName = z.enum(['boundaryChange', 'productMethodAssets', 'network', 'targetContact', 'challengeMaterials', 'realModelCalls', 'containers', 'credentials', 'realRun']);
+export type FactName = z.infer<typeof factName>;
 const unique = (xs: readonly unknown[]) => new Set(xs).size === xs.length;
 const norm = (name: string) => name.trim().toLowerCase();
 
@@ -978,14 +1010,18 @@ const scope = z.object({
   taskKind: z.enum(['architecture', 'tooling', 'process_docs', 'readonly_analysis', 'data_processing', 'deploy_script']),
   facts: z.object({ boundaryChange: fact, productMethodAssets: fact, network: fact, targetContact: fact, challengeMaterials: fact,
     realModelCalls: fact, containers: fact, credentials: fact, realRun: fact }).strict(),
+  // 值為 yes 的事實各有一筆實際涉及的內容。缺少或多出由 gate 檢查，讓草稿仍可計算摘要。
+  factDetails: z.array(z.object({ fact: factName, detail: text }).strict()),
   boundaryRationale: text.nullable()
 }).strict();
 
+export const authorizationKind = z.enum(['boundary_change', 'fallback', 'real_run']);
+export const covers = z.array(z.enum(['boundary', 'settings']));
+export const runGrant = z.object({ purpose: text, object: text, environment: text, provider: text, model: text, tokenBudget: count.positive(), maxRuns: count.positive() }).strict();
 const authorization = z.object({
-  id: count.positive(), kind: z.enum(['boundary_change', 'fallback', 'real_run']), at, grantedBy: z.literal('user'), evidence: text,
+  id: count.positive(), kind: authorizationKind, at, grantedBy: z.literal('user'), evidence: text,
   binds: z.object({ workPackage: wpId, specDigest: digest.nullable(), scopeDigest: digest, callSeq: count.positive().nullable() }).strict(),
-  covers: z.array(z.enum(['boundary', 'settings'])),
-  run: z.object({ purpose: text, object: text, environment: text, provider: text, model: text, tokenBudget: count.positive(), maxRuns: count.positive() }).strict().nullable(),
+  covers, run: runGrant.nullable(),
   consumedAt: at.nullable()
 }).strict().superRefine((a, ctx) => {
   if ((a.kind === 'real_run') !== (a.run !== null)) ctx.addIssue({ code: 'custom', message: 'authorization_run' });
@@ -995,19 +1031,35 @@ const authorization = z.object({
   if (a.consumedAt !== null && a.consumedAt < a.at) ctx.addIssue({ code: 'custom', message: 'authorization_time' });
 });
 
-const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
-const usage = z.discriminatedUnion('availability', [
+export const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
+export const usage = z.discriminatedUnion('availability', [
   z.object({ availability: z.literal('unavailable') }).strict(),
   z.object({ availability: z.literal('reported'), input: count, output: count, reasoning: count }).strict()
 ]);
+export const role = z.enum(['design', 'audit', 'implement', 'review']);
+export type Role = z.infer<typeof role>;
+export const termination = z.enum(['ended', 'cancel_confirmed', 'cancel_unconfirmed']);
+export const settings = z.object({ switchPrompt: z.enum(['none', 'not_accepted', 'accepted', 'unknown']), globalConfigChanged: fact }).strict();
+export const residue = z.enum(['clean', 'reverted', 'kept', 'unknown']);
+export const outcome = z.enum(['pending', 'completed', 'service_failure', 'safety_refusal', 'scope_violation', 'cancelled', 'incomplete', 'unknown']);
+/** 派單當時的判斷依據，之後不改寫。紀錄只存目前的範圍、審計與授權；事後才重算，會把後來的內容當成派單時看到的。 */
+const dispatch = z.object({
+  historyLength: count.positive(),        // 派單時 history 的筆數。時間只到秒，不能用來分辨同一秒內的先後
+  specPath: file.nullable(),
+  promptDigest: digest,                   // 工具產生的整段派單文字
+  boundaryClear: z.boolean(),             // 九項事實全為 no，且敏感路徑已有理由
+  auditRequired: z.boolean(),             // A、B 級實作，或派單時上鎖的 C 級實作
+  audit: count.positive().nullable(),     // 實作派單當時最後一筆設計審計
+  confirms: count.positive().nullable(),  // 審計派單所確認的原審計
+  boundaryAuthorization: count.positive().nullable(),
+  fallbackAuthorizations: z.array(count.positive()).max(2)
+}).strict();
 const call = z.object({
-  seq: count.positive(), role: z.enum(['design', 'audit', 'implement', 'review']), startedAt: at, endedAt: at.nullable(), actor,
-  specDigest: digest.nullable(), scopeDigest: digest, policyDigest: digest, bodyDigest: digest,
+  seq: count.positive(), role, startedAt: at, endedAt: at.nullable(), actor,
+  specDigest: digest.nullable(), scopeDigest: digest, policyDigest: digest, designDigest: digest, bodyDigest: digest, dispatch,
   fallbackOf: count.positive().nullable(), priorOutcomeDisclosed: z.boolean(),
-  outcome: z.enum(['pending', 'completed', 'service_failure', 'safety_refusal', 'scope_violation', 'cancelled', 'incomplete', 'unknown']),
-  outcomeEvidence: text.nullable(), termination: z.enum(['ended', 'cancel_confirmed', 'cancel_unconfirmed']).nullable(),
-  settings: z.object({ switchPrompt: z.enum(['none', 'not_accepted', 'accepted', 'unknown']), globalConfigChanged: fact }).strict(),
-  workspace: z.object({ before: digest, after: digest.nullable(), residue: z.enum(['clean', 'reverted', 'kept', 'unknown']).nullable() }).strict(),
+  outcome, outcomeEvidence: text.nullable(), termination: termination.nullable(), settings,
+  workspace: z.object({ before: digest, after: digest.nullable(), residue: residue.nullable() }).strict(),
   usage
 }).strict().superRefine((c, ctx) => {
   const pending = c.outcome === 'pending';
@@ -1017,13 +1069,13 @@ const call = z.object({
   if (c.endedAt !== null && c.endedAt < c.startedAt) ctx.addIssue({ code: 'custom', message: 'call_time' });
 });
 
+export const findings = z.array(z.object({ id: text, severity: z.enum(['blocker', 'major', 'note']), ref: text, claim: text,
+  disposition: z.enum(['open', 'fixed', 'rejected', 'deferred']), reason: text.nullable() }).strict());
+export const notChecked = z.array(text).min(1);
 const audit = z.object({
   id: count.positive(), callSeq: count.positive(), phase: z.enum(['design', 'post_implementation']), confirms: count.positive().nullable(),
   specDigest: digest, scopeDigest: digest, policyDigest: digest, designDigest: digest, acceptanceDigest: digest.nullable(),
-  authors: z.array(text).min(1), reviewer: text,
-  findings: z.array(z.object({ id: text, severity: z.enum(['blocker', 'major', 'note']), ref: text, claim: text,
-    disposition: z.enum(['open', 'fixed', 'rejected', 'deferred']), reason: text.nullable() }).strict()),
-  notChecked: z.array(text).min(1)
+  authors: z.array(text).min(1), reviewer: text, findings, notChecked
 }).strict().superRefine((a, ctx) => {
   if (a.authors.some(name => norm(name) === norm(a.reviewer))) ctx.addIssue({ code: 'custom', message: 'audit_self' });
   if ((a.phase === 'post_implementation') !== (a.acceptanceDigest !== null)) ctx.addIssue({ code: 'custom', message: 'audit_phase' });
@@ -1042,11 +1094,12 @@ export function openBlockers(audits: readonly Audit[], phase: Audit['phase']): s
   return [...open];
 }
 
+export const flakes = z.array(z.object({ test: text, failures: count.positive(), reruns: count.positive(), workPackage: wpId.nullable() }).strict());
 const verification = z.object({
   id: count.positive(), implementSeq: count.positive(), command: text, exitCode: z.number().int(), startedAt: at, endedAt: at,
   digestBefore: digest, digestAfter: digest, specDigest: digest.nullable(), scopeDigest: digest, policyDigest: digest,
-  capture: z.enum(['manual', 'runner']), environment: z.object({ node: text, npm: text, python: text }).strict(), files: count, tests: count,
-  flakes: z.array(z.object({ test: text, failures: count.positive(), reruns: count.positive(), workPackage: wpId.nullable() }).strict())
+  // 只由 verify 產生；取不到數量時為 null，不以 0 代替。
+  capture: z.literal('runner'), environment: z.object({ node: text, npm: text, python: text }).strict(), files: count.nullable(), tests: count.nullable(), flakes
 }).strict().refine(v => v.endedAt >= v.startedAt, 'verification_time');
 
 const level = z.enum(['A', 'B', 'C']);
@@ -1054,16 +1107,20 @@ const signals = z.array(z.object({ id: sigId, patchKeys: z.array(key) }).strict(
 const expectations = z.array(z.object({ signal: sigId, denominator: text, expectedChange: text, noRegression: text, falsifier: text }).strict());
 const exposure = z.discriminatedUnion('mode', [z.object({ mode: z.literal('signals') }).strict(), z.object({ mode: z.literal('not_applicable'), reason: text }).strict()]);
 
+export const observation = z.object({ question: text, metric: text, reopenWhen: text }).strict();
+export const blocked = z.object({ from: State, code: text, needs: text }).strict();
+// 第 n 筆對應 history 中第 n 次進入 EXPOSED，各自引用一筆授權。
+export const exposureEntry = z.object({ id: count.positive(), authorization: count.positive() }).strict();
+
 export const WorkRecord = z.object({
   schema: z.literal(1), id: wpId, title: text, state: State, level, signals,
-  root: root.nullable(), observation: z.object({ question: text, metric: text, reopenWhen: text }).strict().nullable(),
+  root: root.nullable(), observation: observation.nullable(),
   base: base.nullable(), scope: scope.nullable(), spec: z.object({ path: file, digest }).strict().nullable(),
   expectations, exposure: exposure.nullable(),
   authorizations: z.array(authorization), calls: z.array(call), audits: z.array(audit), verifications: z.array(verification),
-  blocked: z.object({ from: State, code: text, needs: text }).strict().nullable(),
+  blocked: blocked.nullable(),
   landed: z.object({ commit, at, verification: count.positive() }).strict().nullable(),
-  // 第 n 筆對應 history 中第 n 次進入 EXPOSED，各自引用一筆授權。
-  exposures: z.array(z.object({ id: count.positive(), authorization: count.positive() }).strict()),
+  exposures: z.array(exposureEntry),
   history: z.array(z.object({ at, from: State.nullable(), to: State, reason: text }).strict()).min(1)
 }).strict().superRefine((r, ctx) => {
   const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
@@ -1120,12 +1177,28 @@ export const WorkRecord = z.object({
   if (writers.some((c, i) => writers.slice(0, i).some(p => p.endedAt === null || p.endedAt > c.startedAt || p.termination === 'cancel_unconfirmed'))) fail('call_overlap');
   if (r.audits.some((a, i) => i > 0 && a.callSeq <= r.audits[i - 1]!.callSeq)) fail('audit_call_order');
   if ([r.audits, r.verifications, r.authorizations, r.exposures].some(list => list.some((x, i) => x.id !== i + 1))) fail('id_order');
-  const role = (seq: number) => r.calls[seq - 1]?.role;
-  if (r.calls.some(c => c.fallbackOf !== null && role(c.fallbackOf) !== 'implement')) fail('ref_call');
-  if (r.audits.some(a => role(a.callSeq) !== (a.phase === 'design' ? 'audit' : 'review'))) fail('ref_call');
-  if (r.verifications.some(v => role(v.implementSeq) !== 'implement')) fail('ref_call');
-  if (r.authorizations.some(a => a.binds.callSeq !== null && role(a.binds.callSeq) !== 'implement')) fail('ref_call');
+  const roleOf = (seq: number) => r.calls[seq - 1]?.role;
+  if (r.calls.some(c => c.fallbackOf !== null && roleOf(c.fallbackOf) !== 'implement')) fail('ref_call');
+  if (r.audits.some(a => roleOf(a.callSeq) !== (a.phase === 'design' ? 'audit' : 'review'))) fail('ref_call');
+  if (r.verifications.some(v => roleOf(v.implementSeq) !== 'implement')) fail('ref_call');
+  if (r.authorizations.some(a => a.binds.callSeq !== null && roleOf(a.binds.callSeq) !== 'implement')) fail('ref_call');
+  // 只核對這筆呼叫自身的一致性。與目前的規格、範圍或政策是否相同，由 gate 依「歷史」與「目前證據」分別判斷。
+  if (r.calls.some((c, i) => {
+    const d = c.dispatch, earlier = (id: number | null, phase: Audit['phase']) => { const a = id === null ? undefined : r.audits[id - 1]; return id === null || (a?.phase === phase && a.callSeq < c.seq); };
+    const boundary = d.boundaryAuthorization === null ? null : r.authorizations[d.boundaryAuthorization - 1], next = r.history[d.historyLength];
+    return (d.specPath === null) !== (c.specDigest === null)
+      || d.historyLength > r.history.length || (i > 0 && d.historyLength < r.calls[i - 1]!.dispatch.historyLength)
+      || r.history[d.historyLength - 1]!.at > c.startedAt || (next !== undefined && next.at < c.startedAt)
+      || (c.role !== 'implement' && (d.audit !== null || d.auditRequired)) || !earlier(d.audit, 'design')
+      || (c.role !== 'audit' && c.role !== 'review' && d.confirms !== null) || !earlier(d.confirms, c.role === 'audit' ? 'design' : 'post_implementation')
+      || (boundary !== null && (c.role === 'design' || boundary?.kind !== 'boundary_change' || c.specDigest === null || boundary.binds.specDigest !== c.specDigest || boundary.binds.scopeDigest !== c.scopeDigest || boundary.at > c.startedAt))
+      || (c.fallbackOf === null && d.fallbackAuthorizations.length > 0) || !unique(d.fallbackAuthorizations) || d.fallbackAuthorizations.some(id => r.authorizations[id - 1]?.kind !== 'fallback');
+  })) fail('ref_dispatch');
+  // 一筆授權只放行一次回退。
+  if (!unique(r.calls.flatMap(c => [...new Set(c.dispatch.fallbackAuthorizations)]))) fail('authorization_reused');
   r.audits.forEach((a, i) => {
+    // 確認對象在派單時就決定；收錄時才改，等於替審計者宣稱看過另一筆審計。
+    if (a.confirms !== (r.calls[a.callSeq - 1]?.dispatch.confirms ?? null)) return fail('audit_confirms');
     if (a.confirms === null) return;
     const origin = r.audits.slice(0, i).find(o => o.id === a.confirms);
     if (!origin || origin.phase !== a.phase || norm(origin.reviewer) !== norm(a.reviewer)) return fail('audit_confirms');
@@ -1145,7 +1218,7 @@ export const designOf = (r: Pick<WorkRecord, 'level' | 'signals' | 'root' | 'exp
   ({ level: r.level, signals: r.signals.map(s => s.id).sort(), root: r.root, expectations: r.expectations, exposure: r.exposure });
 
 // ---------- 訊號帳本 ----------
-const runRef = z.object({ date: z.string().date(), productCommit: commit, ordinal: count.positive(), configDigest: digest.nullable(),
+export const runRef = z.object({ date: z.string().date(), productCommit: commit, ordinal: count.positive(), configDigest: digest.nullable(),
   source: z.enum(['metadata.json', 'progress.jsonl', 'control-audit.json']), fields: z.array(text).min(1) }).strict();
 const event = z.discriminatedUnion('type', [
   z.object({ type: z.literal('patch'), key, order: count.positive(), at: z.string().date(), workPackage: wpId.nullable(), commits: z.array(commit), effect, summary: text }).strict(),

@@ -21,7 +21,7 @@ describe('policy environment', () => {
       expect(() => safeEnvironment({ [key]: 'synthetic' })).toThrow(`secret-like environment key rejected: ${key}`);
     });
 
-  it.each(['OPENAI_API_KEY=bad', 'ANTHROPIC_API_KEY=bad', 'AWS_SECRET_ACCESS_KEY=bad', '-----BEGIN RSA PRIVATE KEY-----'])(
+  it.each(['OPENAI_API_KEY=bad', 'ANTHROPIC_API_KEY=bad', 'AWS_SECRET_ACCESS_KEY=bad', ['-----BEGIN RSA', 'PRIVATE KEY-----'].join(' ')])(
     'rejects the secret value %s under an ordinary key', value => {
       expect(() => safeEnvironment({ A_VALID_PATH: value })).toThrow('secret-like environment value rejected: A_VALID_PATH');
     });

@@ -358,7 +358,7 @@ describe('V3-P2 summarizeKnowledgeLifecycle: candidate shown != delivered != use
 
 // ---- V5-1 Web knowledge guidance (moved from v5-web-knowledge-and-closure-critic in V17-P4) ----
 const SECRET = 'S3CR3T-V5-COOKIE-VALUE';
-const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ2NSJ9.c2lnbmF0dXJlX3Y1';
+const JWT = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJ2NSJ9', 'c2lnbmF0dXJlX3Y1'].join('.'); // 拼接構成，避免洩漏掃描把合成樣本當成金鑰
 
 // ---- Synthetic, inert ZIP layouts (never decompressed; only entry names are read). ----
 const local = (name: string) => { const h = Buffer.alloc(30); h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(name.length, 26); return Buffer.concat([h, Buffer.from(name)]); };

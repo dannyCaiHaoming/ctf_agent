@@ -21,17 +21,24 @@ const pathRule = z.object({ path: z.string().refine(isRulePath, 'rule_path'), le
   .refine(rule => !rule.sensitive || rule.level === 'B', 'sensitive_level');
 
 export const Policy = z.object({
-  schema: z.literal(1), version: z.number().int().positive(),
-  install: text, acceptance: text,
+  schema: z.literal(2), version: z.number().int().positive(),
+  // 驗收命令固定：verify 會執行它，只改資料不能換成別的腳本。
+  install: text, acceptance: z.literal('npm run check'),
   roles: z.object({ design: actor, audit: actor, implementAB: actor, implementC: actor, implementFallback: actor }).strict(),
-  // 回退只預先授權給 A、B 級的首選實作模型；擴大對象是使用者的決定，不能只靠改資料達成。
-  fallback: z.object({ levels: z.tuple([z.literal('A'), z.literal('B')]), from: z.literal('implementAB'), to: z.literal('implementFallback') }).strict(),
+  // 使用者已授權三個級別的首選實作模型回退到同一個設定。值都是 literal：再擴大或換對象是使用者的決定，不能只靠改資料達成。
+  fallback: z.object({
+    from: z.object({ A: z.literal('implementAB'), B: z.literal('implementAB'), C: z.literal('implementC') }).strict(),
+    to: z.literal('implementFallback')
+  }).strict(),
   codexCli: z.object({ think: text, impl: text }).strict(),
   // 路徑不重複，最長前綴因此必定唯一：能涵蓋同一檔案的不同前綴，長度必不相同。
   paths: z.array(pathRule).min(1).refine(rules => new Set(rules.map(rule => rule.path)).size === rules.length, 'rule_duplicate')
 }).strict();
 export type Policy = z.infer<typeof Policy>;
 export type PathRule = Policy['paths'][number];
+export type Level = keyof Policy['fallback']['from'];
+/** 某級別的首選實作設定：非回退呼叫、F1 與派單都由此取得，不分處判斷「哪一級用哪個模型」。 */
+export const firstChoice = (policy: Policy, level: Level): Policy['roles']['implementAB'] => policy.roles[policy.fallback.from[level]];
 
 export function parsePolicy(source: string): Policy {
   return Policy.parse(JSON.parse(source));

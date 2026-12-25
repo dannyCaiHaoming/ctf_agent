@@ -4,8 +4,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { FACT_SENTENCES } from '../../scripts/devloop/brief.js';
 import { UNSUPPORTED_FACTS } from '../../scripts/devloop/gate.js';
-import { classifyPattern, loadPolicy, parsePolicy, POLICY_PATH, ruleForFile, type Policy } from '../../scripts/devloop/policy.js';
+import { classifyPattern, firstChoice, loadPolicy, parsePolicy, POLICY_PATH, ruleForFile, type Policy } from '../../scripts/devloop/policy.js';
 
 // V29 §2：流程規則只有一處定義。以前逐檔改型號與命令，每次都有檔案沒跟上；這裡把每個引用處與 policy.json 比對。
 // 只讀檔案，不執行 codex.sh（它的型號探測會發出真實模型呼叫）。檢查是純函式，下方以改過的內容自檢，證明失步真的會被抓到。
@@ -98,8 +99,8 @@ function commandDrift(p: Policy, files: Files): string[] {
 const DEFINITIONS = ['| F1 `role` |', '| F11 `disclosed` |', '| `safety_refusal` |', '| `scope_violation` |', '| `boundaryChange` |', '| `realRun` |'];
 /** 分級表的列首。README.md 的 A／B／C 是產品工作分塊，與審計分級無關，所以不查。 */
 const LEVELS = ['| **A** |', '| **B** |', '| **C** |'];
-/** 已廢止的說法：舊的審計豁免、一律禁止改派、可選的實作後審計，以及不看事實的固定聲明。 */
-const RETIRED = [/免送\s*Codex/, /不須派發\s*\**Codex/, /換另一個模型接手/, /不得靠並發改派/, /凡涉及宿主邏輯、工具契約、狀態機/, /必要時追加一輪/, /建議追加一輪/, /不涉及任何 LLM 攻擊利用/, /levelRationale/];
+/** 已廢止的說法：舊的審計豁免、一律禁止改派、可選的實作後審計、不看事實的固定聲明，以及 C 級不得回退。 */
+const RETIRED = [/免送\s*Codex/, /不須派發\s*\**Codex/, /換另一個模型接手/, /不得靠並發改派/, /凡涉及宿主邏輯、工具契約、狀態機/, /必要時追加一輪/, /建議追加一輪/, /不涉及任何 LLM 攻擊利用/, /levelRationale/, /不自行延伸到 C 級/, /只在 A、B 級實作中斷/];
 
 function ruleDrift(files: Files): string[] {
   const out: string[] = [];
@@ -129,8 +130,9 @@ const factRows = (source: string) => source.split('\n').flatMap(line => { const 
 function factDrift(files: Files): string[] {
   const out: string[] = [], rows = factRows(files[DEV]!), spec = factRows(files[SPEC]!);
   for (const [name, found] of [[DEV, rows], [SPEC, spec]] as const) if (found.map(([fact]) => fact).join() !== FACTS.join()) out.push(`${name}: 事實表不是既定的九項`);
-  const expected = new Map(spec);
-  for (const [fact, sentence] of rows) if (expected.get(fact) !== sentence) out.push(`${DEV}: ${fact} 的句子與 V29 規格不同`);
+  // 三處逐字一致：派單實際使用的是程式中的那一份。
+  const written: Readonly<Record<string, string>> = FACT_SENTENCES;
+  for (const [name, found] of [[DEV, rows], [SPEC, spec]] as const) for (const [fact, sentence] of found) if (sentence !== written[fact]) out.push(`${name}: ${fact} 的句子與派單使用的不同`);
   // 範例寫在行內程式碼中，不能再含反引號。
   const examples = files[DEV]!.split('\n').filter(line => line.startsWith('> `【強制工程邊界聲明】'));
   if (examples.length !== 1) out.push(`${DEV}: 聲明範例應恰有一處`);
@@ -186,12 +188,14 @@ describe('V29 workflow policy: one definition, every reference in step', () => {
     ['做題手冊改回快速檢查', SOLVE, policy.acceptance, 'npm run test:deterministic'],
     ['做題手冊恢復審計豁免', SOLVE, '本手冊不另設豁免', '免送 Codex'],
     ['開發手冊恢復禁止改派', DEV, '不得靠並發繞過 §3', '不得靠並發改派其他模型繞過'],
+    ['開發手冊恢復 C 級不得回退', DEV, '| C 級實作 | 重試一次，或依條件回退 |', '| C 級實作 | 預先授權不自行延伸到 C 級 |'],
     ['固定聲明', SOLVE, '符合事實的**《強制工程邊界聲明》**', '「不涉及任何 LLM 攻擊利用」'],
     ['做題手冊另寫一份分級', SOLVE, '## 3. 強制合規紅線', '| **B** | 不必審計 |\n\n## 3. 強制合規紅線'],
     ['AGENTS.md 另寫回退條件', 'AGENTS.md', '## 判断', '| F1 `role` | 任何角色 |\n\n## 判断'],
     ['開發手冊刪去回退條件', DEV, '| F11 `disclosed` |', '| disclosed |'],
     ['做題手冊沒有連結', SOLVE, '#3-中斷處置與實作回退', ''],
     ['手冊表格的事實句子', DEV, '| `network` | 不建立對外網路連線', '| `network` | 不開啟網路連線'],
+    ['V29 表格的事實句子', SPEC, '| `network` | 不建立對外網路連線', '| `network` | 不開啟網路連線'],
     ['手冊範例的事實句子', DEV, '方法文字；不建立對外網路連線；本機 loopback 的隔離測試不計；', '方法文字；'],
     ['手冊範例的最後一句', DEV, '不讀取憑證或 .env；不執行真實求解 run。', '不讀取憑證或 .env。'],
     ['手冊表格少一項事實', DEV, '| `containers` | 不啟動容器 |\n', ''],
@@ -247,15 +251,26 @@ describe('V29 workflow policy: file validation', () => {
   it('accepts the shipped file unchanged', () => {
     expect(parsePolicy(source)).toEqual(JSON.parse(source));
   });
+  it('the content version is any positive integer, and each level names its first choice', () => {
+    expect(parsePolicy(edited(value => { value.version = 9; })).version).toBe(9);
+    expect((['A', 'B', 'C'] as const).map(level => firstChoice(policy, level))).toEqual([policy.roles.implementAB, policy.roles.implementAB, policy.roles.implementC]);
+  });
 
   it.each<[string, (value: Record<string, any>) => void]>([
     ['未知欄位', value => { value.extra = 1; }],
     ['角色的未知欄位', value => { value.roles.audit.note = 'x'; }],
     ['缺少角色', value => { delete value.roles.implementC; }],
     ['空型號', value => { value.roles.audit.model = ' '; }],
-    ['其他結構版本', value => { value.schema = 2; }],
-    ['回退延伸到 C 級', value => { value.fallback.levels.push('C'); }],
-    ['由 C 級實作回退', value => { value.fallback.from = 'implementC'; }],
+    ['較舊的結構版本', value => { value.schema = 1; }],
+    ['較新的結構版本', value => { value.schema = 3; }],
+    ['內容版本不是正整數', value => { value.version = 0; }],
+    ['缺少 C 級的回退來源', value => { delete value.fallback.from.C; }],
+    ['多一個級別', value => { value.fallback.from.D = 'implementC'; }],
+    ['C 級由 A、B 級的模型開始', value => { value.fallback.from.C = 'implementAB'; }],
+    ['B 級由 C 級的模型開始', value => { value.fallback.from.B = 'implementC'; }],
+    ['回退到其他角色', value => { value.fallback.to = 'implementAB'; }],
+    ['驗收命令換成其他腳本', value => { value.acceptance = 'npm run dev'; }],
+    ['驗收命令為空', value => { value.acceptance = ''; }],
     ['重複路徑', value => { value.paths.push(value.paths[0]); }],
     ['敏感路徑標成 C 級', value => { value.paths[0].level = 'C'; }],
     ['不支援的級別', value => { value.paths[0].level = 'A'; }],

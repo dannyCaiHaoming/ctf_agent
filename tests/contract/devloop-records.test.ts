@@ -1,63 +1,29 @@
 import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
-import { isIP } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { workFiles } from '../../scripts/devloop/digest.js';
-import { Signal, WorkRecord } from '../../scripts/devloop/record.js';
+import { Git } from '../../scripts/devloop/git.js';
+import { checkIndex } from '../../scripts/devloop/index-check.js';
+import { challengeNames, leakScan, NO_NAMES, rulesHit, scanText, scanWork, type Names } from '../../scripts/devloop/leak.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 // V29 §5.3：入庫的工作包紀錄與訊號帳本，結構必須有效，且不含本機路徑、端點、會話編號、旗標或憑證。
-// 紀錄由人工填寫，所以 CI 要在任何紀錄出現之前就有這些規則。失敗訊息只有檔案序號、行號與規則碼：
-// 命中的內容正是不該外流的東西，不能再被測試日誌印一次。題目名稱的檢查在 repo-boundaries.test.ts。
+// 部分欄位由人工填寫，所以 CI 要在任何紀錄出現之前就有這些規則。規則與掃描在 scripts/devloop/leak.ts，與工具共用同一份；
+// 失敗訊息只有檔案序號、行號與規則碼：命中的內容正是不該外流的東西，不能再被測試日誌印一次。
 const HERE = dirname(fileURLToPath(import.meta.url)), REPO = resolve(HERE, '../..'), WORK_DIR = 'docs/superpowers/work';
 const temp = useTempCleanup();
 const MAX_TEXT = 2000;
-
-const PATTERNS: ReadonlyArray<readonly [code: string, pattern: RegExp]> = [
-  // 前面不是路徑字元的斜線，後面至少兩層；或家目錄、磁碟機代號。倉庫相對路徑的斜線前面一定有字元。
-  ['absolute_path', /(?<![\w.@~)\]}*/-])\/[\w.@-]+\/|(?<![\w/])\/(?:home|Users|private|tmp|var|etc|root|opt|mnt)\b|(?<!\w)~\/|(?<![A-Za-z])[A-Za-z]:\\|\\\\[\w.-]+\\/],
-  ['file_url', /\bfile:/i],
-  ['session_id', /\b(?:ses|msg)_[0-9A-Za-z]{6,}|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i],
-  ['url_host', /\b[a-z][a-z0-9+.-]*:\/\/[^\s/]/i],
-  ['flag', /\b\w{2,32}\{[^}\r\n]{1,512}\}/],
-  ['secret', /\bsk-[\w-]{16,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_\w{20,}|\bxox[abprs]-[\w-]{10,}|\beyJ[\w-]{10,}\.[\w-]{10,}|-----BEGIN |\bbearer\s+\S{12,}|(?:api[_-]?key|access[_-]?key|token|secret|password|passwd)["']?\s*[:=]\s*["']?[^\s"',]{8,}/i],
-];
-function rulesHit(text: string): string[] {
-  const hits = PATTERNS.filter(([, pattern]) => pattern.test(text)).map(([code]) => code);
-  const addresses = text.match(/(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)|(?<![\w:])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?![\w:])/gi) ?? [];
-  if (addresses.some(value => isIP(value) !== 0)) hits.push('ip');
-  if (text.length > MAX_TEXT) hits.push('too_long');
-  return hits;
-}
-/** 逐一檢查解碼後的字串（含鍵名）：JSON 的跳脫寫法不能用來避開規則。不是 JSON 的檔案改為逐行檢查。 */
-function scan(content: string): string[] {
-  const lineAt = (index: number) => content.slice(0, index).split('\n').length;
-  const strings = [...content.matchAll(/"(?:[^"\\\n]|\\.)*"/g)].flatMap(m => { try { return [[lineAt(m.index), JSON.parse(m[0]) as string] as const]; } catch { return []; } });
-  const lines = content.split('\n').map((line, i) => [i + 1, line] as const);
-  return [...new Set([...strings, ...lines].flatMap(([line, text]) => rulesHit(text).map(code => `${line} ${code}`)))];
-}
-
-/** 列舉與讀取都交給 `workFiles()`：連結、特殊檔案與不可讀的項目沒有內容，也不會被跟隨。空名稱表示工作目錄本身。 */
-function check(root: string): string[] {
-  return workFiles(root).flatMap(({ name, content: bytes }, index) => {
-    const at = name === '' ? '#0' : `#${index + 1}`, kind = /^(signals\/)?((?:WP|SIG)-[\w-]+)\.json$/.exec(name);
-    const problems = rulesHit(name).map(code => `${at}:0 ${code}`);
-    if (!bytes) return [...problems, `${at}:0 not_a_file`];
-    const content = bytes.toString('utf8');
-    problems.push(...scan(content).map(hit => `${at}:${hit}`));
-    if (!kind) return [...problems, `${at}:0 unexpected_file`];
-    let value: unknown;
-    try { value = JSON.parse(content); } catch { return [...problems, `${at}:0 json_invalid`]; }
-    const parsed = (kind[1] ? Signal : WorkRecord).safeParse(value);
-    if (!parsed.success) problems.push(`${at}:0 structure_invalid`);
-    else if (parsed.data.id !== kind[2]) problems.push(`${at}:0 id_mismatch`);
-    return problems;
-  });
-}
+/** 位置加規則碼；預設不查題名，因為合成目錄沒有名稱來源。 */
+const check = (root: string, names: Names = NO_NAMES) => scanWork(root, names).map(({ index, line, code }) => `#${index}:${line} ${code}`);
+const scan = (content: string) => scanText(content, NO_NAMES);
 
 describe('devloop records: committed files', () => {
-  it('every record and ledger is valid and free of private data', () => expect(check(REPO)).toEqual([]));
+  it('every record and ledger is valid and free of private data', () => expect(check(REPO, challengeNames(REPO))).toEqual([]));
+  it('no path covered by the scan holds a challenge name, a strict secret or a home directory', () => {
+    expect(leakScan(REPO, new Git(REPO), challengeNames(REPO)).problems.map(({ code, at }) => `${code}: ${at}`)).toEqual([]);
+  });
+  it('the index has one current row for every specification since V31', () => expect(checkIndex(REPO)).toMatchObject({ code: 0 }));
   it('V29 §12 is the record definition, word for word', () => {
     const spec = readFileSync(join(REPO, 'docs/superpowers/specs/2026-12-25-design-v29-devloop-mvp.md'), 'utf8'), section = spec.slice(spec.indexOf('\n## 12. ')), blocks = [...section.slice(0, section.indexOf('\n## 13. ')).matchAll(/^```ts\n([\s\S]*?)^```$/gm)];
     expect(blocks.map(block => block[1])).toEqual([readFileSync(join(REPO, 'scripts/devloop/record.ts'), 'utf8')]);
@@ -86,10 +52,10 @@ describe('devloop records: self-check', () => {
 
   // 樣本以拼接構成，避免其他掃描把本檔當成洩漏。
   it.each<[string, string]>([
-    ['absolute_path', '見 /srv/data/x'], ['absolute_path', '見/home/user'], ['absolute_path', '~/notes'], ['absolute_path', 'C:\\work'], ['file_url', ['file', '///x'].join(':')],
+    ['absolute_path', '見 /srv/data/x'], ['absolute_path', ['見', 'home', 'user'].join('/')], ['home_path', ['見 ', 'home', 'user'].join('/')], ['absolute_path', '~/notes'], ['absolute_path', 'C:\\work'], ['file_url', ['file', '///x'].join(':')],
     ['session_id', ['ses', 'abcdef123456'].join('_')], ['session_id', ['msg', 'abcdef123456'].join('_')], ['session_id', '01234567-89ab-cdef-0123-456789abcdef'], ['url_host', 'https://a.example.test/x'], ['url_host', 'ws://localhost'],
     ['ip', '位於 192.0.2.10'], ['ip', '192.0.2.10:8080'], ['ip', '2001:db8::1'], ['flag', 'flag{synthetic-1}'], ['flag', 'custom{synthetic}'],
-    ['secret', `sk-${'a'.repeat(20)}`], ['secret', `Bearer ${'a'.repeat(20)}`], ['secret', `api_key=${'a'.repeat(12)}`], ['secret', ['-----BEGIN', 'PRIVATE KEY-----'].join(' ')], ['too_long', '長'.repeat(MAX_TEXT + 1)],
+    ['secret', `sk-${'a'.repeat(20)}`], ['secret', `Bearer ${'a'.repeat(20)}`], ['secret', `api_key=${'a'.repeat(12)}`], ['secret', ['-----BEGIN', 'PRIVATE KEY-----'].join(' ')], ['secret_strict', ['-----BEGIN', 'PRIVATE KEY-----'].join(' ')], ['secret_strict', `sk-${'a'.repeat(20)}`], ['too_long', '長'.repeat(MAX_TEXT + 1)],
   ])('finds %s in %j', (code, text) => {
     const problems = check(tree({ 'WP-20261226-01.json': withTitle(text) }));
     expect(problems).toContain(`#1:4 ${code}`);
@@ -112,7 +78,7 @@ describe('devloop records: self-check', () => {
   });
 
   describe('nothing outside the repository is listed or read', () => {
-    const LEAK = '/home/someone/notes', outside = () => { const dir = temp.tempDir('devloop-outside-'); writeFileSync(join(dir, 'SIG-outside.json'), LEAK); return dir; };
+    const LEAK = ['', 'home', 'someone', 'notes'].join('/'), outside = () => { const dir = temp.tempDir('devloop-outside-'); writeFileSync(join(dir, 'SIG-outside.json'), LEAK); return dir; };
     it('a linked file and a linked directory each give one entry without content', () => {
       const root = tree({ 'WP-20261226-01.json': initial }), dir = outside();
       symlinkSync(join(dir, 'SIG-outside.json'), join(root, WORK_DIR, 'WP-20261226-02.json'));

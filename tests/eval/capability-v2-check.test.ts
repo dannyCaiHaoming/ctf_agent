@@ -7,6 +7,7 @@ import {
   judgeSubcases, MISC_09_SUBCASES, parseCliArgs, REJECTION_CODES, runSelfTest, SAFE_ARCHIVE_LIMITS, validateReport,
   type AnalysisReport, type ContainerObservation
 } from '../manual/capability-v2-check.mjs';
+import { challengeNames } from '../../scripts/devloop/leak.js';
 
 // V2-I2 L1 contract for tests/manual/capability-v2-check.mts: catalogue shape, offline self-test, strict judgement and hygiene.
 // Nothing here starts a container; the L2 run (`--suite all` against the tool image) is a separate, explicitly authorized step.
@@ -14,14 +15,6 @@ import {
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT_PATH = join(REPO, 'tests', 'manual', 'capability-v2-check.mts');
 const SCRIPT_TEXT = readFileSync(SCRIPT_PATH, 'utf8');
-
-/** Reads a `const NAME = [ 'a', 'b' ];` string list out of another test file without importing (and re-registering) it. */
-function readStringList(file: string, constName: string): string[] {
-  const text = readFileSync(join(REPO, file), 'utf8');
-  const m = new RegExp(`const ${constName} = \\[([\\s\\S]*?)\\];`).exec(text);
-  if (!m) throw new Error(`${constName} not found in ${file}`);
-  return [...m[1]!.matchAll(/'([^']+)'/g)].map(x => x[1]!);
-}
 
 const goodReport: AnalysisReport = {
   sampleType: 'synthetic sample', domain: 'misc', confirmed: ['checked'], tools: ['file', 'python3'],
@@ -158,15 +151,14 @@ describe('capability-v2-check: isolation and hygiene', () => {
     }
   });
 
-  it('contains no local challenge name (explicit list from repo-boundaries and method-index tests)', () => {
-    const names = [
-      ...readStringList('tests/contract/repo-boundaries.test.ts', 'LOCAL_CHALLENGE_NAMES'),
-      ...readStringList('tests/contract/method-index-and-prior-skills.test.ts', 'FORBIDDEN_REPO_CHALLENGES')
-    ];
-    expect(names).toContain('MHGA');
-    expect(names.length).toBeGreaterThanOrEqual(10);
-    const lower = SCRIPT_TEXT.toLowerCase();
-    expect(names.filter(n => lower.includes(n.toLowerCase()))).toEqual([]);
+  it('contains no local challenge name (the single list shared with devloop leak-scan)', () => {
+    const names = challengeNames(REPO);
+    // 訊息只含序號：名單與命中的名稱都不印出。先確認名單可用，否則「沒有命中」沒有意義。
+    expect(names.listed.flatMap((name, i) => names.hit(name) ? [] : [`listed #${i}`])).toEqual([]);
+    expect(names.tables.map((table, i) => table.length > 0 ? 'ok' : `table #${i} is empty`)).toEqual(['ok', 'ok', 'ok']);
+    expect(names.tables.flatMap((table, t) => table.flatMap((short, i) => short.length < 6 || names.hit(short) ? [] : [`table #${t}:${i}`]))).toEqual([]);
+    expect(() => challengeNames(join(REPO, 'fixtures'))).toThrow('source_unrecognized');
+    expect(SCRIPT_TEXT.split('\n').flatMap((line, i) => names.hit(line) ? [`challenge_name: line ${i + 1}`] : [])).toEqual([]);
   });
 
   it('uses only reserved 192.0.2.x addresses, no URLs and no flag-shaped strings', () => {

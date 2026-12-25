@@ -321,7 +321,7 @@ describe('A: keys outside the schema are dropped and named; everything else stil
 
 describe('dropped key names are model-chosen: redacted and bounded',()=>{
  it('redacts, truncates names and caps the list',async()=>{
-  const f=learningFixture(),secret='sk-synthetic-secret-0001';f.store.addRedactions([secret]);
+  const f=learningFixture(),secret=['sk','synthetic-secret-0001'].join('-');f.store.addRedactions([secret]);
   const extras:any={};extras[`k_${secret}`]=1;extras['n'.repeat(300)]=1;for(let i=0;i<40;i++)extras['x'+i]=1;
   script([{...ep(f.first),...extras},{lessons:[]}]);
   await learnEpisodes(f.options);const d=f.store.getEpisode(f.e.episode_id)!.requests[0].dropped_keys as string[];

@@ -14,16 +14,16 @@ import {
 } from './helpers/skill-fixtures.js';
 import { prepareContext as prepare, parseResult as parseBody } from './helpers/control-service-harness.js';
 import { internalsOf } from './helpers/control-service-internals.js';
+import { challengeNames } from '../../scripts/devloop/leak.js';
 
 const BLOCKED_OAST_HOSTS = [
   'oast.pro', 'oast.live', 'oast.site', 'oast.online', 'oast.fun', 'oast.me',
   'interact.sh', 'interactsh.com', 'burpcollaborator.net', 'dnslog.cn', 'ceye.io',
   'requestbin.com', 'webhook.site', 'pipedream.net'
 ];
-const FORBIDDEN_REPO_CHALLENGES = [
-  'EspressoCoffee', 'Bad_Traveling', 'ac5a1bc0', 'ezoj', 'throwback',
-  'RustAction', '8a6ac7ff', 'easyCAS', 'mfw', 'seizurecipher'
-];
+/** 題名只從唯一的名單取得，不手抄；失敗訊息只有檔案序號與行號，不印名稱。 */
+const CHALLENGES = challengeNames(REPO_ROOT);
+const nameHits = (text: string, file = 0) => text.split('\n').flatMap((line, i) => CHALLENGES.hit(line) ? [`challenge_name: #${file}:${i + 1}`] : []);
 
 const REVERSE_REFS = ['binary-format-and-static-analysis', 'bytecode-and-firmware-unpacking', 'cross-arch-dynamic-observation'];
 const REVERSE_REFS_TOTAL_MAX_BYTES = 22 * 1024;
@@ -495,11 +495,11 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       const full = join(dir, e.name);
       return e.isDirectory() ? walk(full) : [full];
     });
-    for (const file of walk(skillsDir)) {
+    for (const [index, file] of walk(skillsDir).entries()) {
       const lower = readFileSync(file, 'utf8').toLowerCase();
       for (const host of BLOCKED_OAST_HOSTS) expect(lower).not.toContain(host);
       for (const cmd of ['apt install', 'apt-get install', 'pip install', 'git clone', 'tavily']) expect(lower).not.toContain(cmd);
-      for (const name of FORBIDDEN_REPO_CHALLENGES) expect(lower).not.toContain(name.toLowerCase());
+      expect(nameHits(lower, index)).toEqual([]);
     }
   });
 });
@@ -871,7 +871,8 @@ describe('r36 B: deserialization reference contract', () => {
     expect(level3Headings).toContain('### 非標準二進位序列化器與過濾清單／無回顯排查');
     for (const phrase of ['軌道 A', '軌道 B', '次生原語', '無回顯／非 OOB 可觀測驗證']) expect(content).toContain(phrase);
     const lower = content.toLowerCase();
-    for (const forbidden of ['fileury', 'fury', 'undertow', 'janino', 'guava', 'espressocoffee', 'mhga', 'ezbean', 'bad_traveling', 'ac5a1bc0']) {
+    expect(nameHits(lower)).toEqual([]);
+    for (const forbidden of ['fury', 'undertow', 'janino', 'guava']) {
       expect(lower).not.toContain(forbidden);
     }
   });
