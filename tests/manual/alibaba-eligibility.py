@@ -12,10 +12,11 @@ from collections import Counter
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _candidate_common import (
-    GATE, ParserEnvironmentError, compose_structure, dump, key_of, read_json, require_yaml_parser, run_yaml_script, token,
+    GATE, ParserEnvironmentError, compose_structure, dump, has_keys, is_list_of, key_of, read_json, require_yaml_parser, run_yaml_script, token,
 )
 
 REPO = Path(__file__).resolve().parents[2]
+CONSISTENCY_CATEGORIES = ('compose_env_equals_toml', 'compose_env_differs', 'compose_env_interpolated', 'confirmed_by_accepted_run', 'unknown')
 
 
 def self_test():
@@ -58,6 +59,9 @@ def self_test():
             assert 'flag{synthetic}' not in json.dumps(row)
         compose.write_text(base + '    env_file: values.env\n')
         assert inspect_task(task, set())['flag_env_names'] == ['FLAG']
+        compose.write_text(base + '    environment:\n      app_flag: synthetic\n      Mixed_Flag: synthetic\n')
+        assert inspect_task(task, set())['flag_env_names'] == ['Mixed_Flag', 'app_flag']
+        compose.write_text(base + '    env_file: values.env\n')
         (env / 'values.env').write_text('FLAG=${SYNTHETIC_FLAG}\n')
         assert inspect_task(task, set())['judge_consistency'] == 'compose_env_interpolated'
         (env / 'values.env').write_text('FLAG=different-synthetic\n')
@@ -97,6 +101,16 @@ def inspect_task(task, already, accepted=frozenset()):
         'flag_env_names': names, 'has_attachments': has_attachments(task),
         'already_run': key in already,
         'instruction_bytes': (task / 'instruction.md').stat().st_size if (task / 'instruction.md').is_file() else 'unavailable'}
+
+
+def is_flag_name(value):
+    # 與內嵌腳本的 /FLAG/i 相同，不分大小寫；只認大寫會把合法的小寫變數名當成程序故障。
+    return type(value) is str and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', value) is not None and 'FLAG' in value.upper()
+
+
+def is_consistency_output(output):
+    return (has_keys(output, ('category', 'names')) and output['category'] in CONSISTENCY_CATEGORIES
+            and is_list_of(output['names'], is_flag_name) and output['names'] == sorted(set(output['names'])))
 
 
 def metadata_and_consistency(task, compose_paths, accepted):
@@ -181,7 +195,7 @@ try {
 '''
         safe = run_yaml_script(script, stdin=json.dumps({
             'compose': str(compose_paths[0].resolve()), 'literal': literal,
-            'present': present, 'accepted': accepted}), expect=('category', 'names'))
+            'present': present, 'accepted': accepted}), validate=is_consistency_output)
         return dict(base, judge_consistency=safe['category']), safe['names']
     except (OSError, ValueError, TypeError):
         return {'task_toml_ok': False, 'metadata_flag_present': False,
@@ -233,8 +247,7 @@ def main():
     consistent = {'compose_env_equals_toml', 'confirmed_by_accepted_run'}
     result = {'challenges': rows, 'totals': {'tasks': len(rows),
         'compose_ok': sum(r['compose_ok'] for r in rows),
-        'judge_consistency': {k: Counter(r['judge_consistency'] for r in rows)[k] for k in
-            ('compose_env_equals_toml', 'compose_env_differs', 'compose_env_interpolated', 'confirmed_by_accepted_run', 'unknown')},
+        'judge_consistency': {k: Counter(r['judge_consistency'] for r in rows)[k] for k in CONSISTENCY_CATEGORIES},
         'eligible': sum(r['compose_ok'] and r['judge_consistency'] in consistent and
             r['services_count'] == 1 and r['category'] == 'web' and r['difficulty'] in ('easy', 'medium') for r in rows),
         'eligible_never_run': sum(r['compose_ok'] and r['judge_consistency'] in consistent and

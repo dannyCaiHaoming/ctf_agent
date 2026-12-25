@@ -2,6 +2,7 @@
 """Generate a pending, external Alibaba batch; check profiles, compose overrides, and judges offline only."""
 import argparse
 import copy
+from dataclasses import dataclass
 import hashlib
 import importlib.util
 import ipaddress
@@ -66,6 +67,9 @@ EVAL_TIER_EXTRA_BUDGETS = {
 # 所以日後調整建議值只需改範例檔。五個舊分檔是凍結的歷史對照，維持上面的手抄數值。
 EVAL_TIER_TEMPLATES = {'current': REPO / 'config/release-profile.eval-current.example.json'}
 EVAL_TIER_NAMES = (*EVAL_TIERS, *EVAL_TIER_TEMPLATES)
+# V30：releaseProfile.ts 對這兩個鍵的上下限。產生器先擋下，才不會留下 loader 必定拒絕的批次；測試逐值與 loader 對照。
+DISPATCH_REMAINING_MS_RANGE = (1000, 600000)
+CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS_RANGE = (1024, 16384)
 # Linux callback pinning: each pinned slot gets one /24 from this pool; its first host is the callback gateway.
 CALLBACK_SUBNET_POOL = ipaddress.IPv4Network('172.20.0.0/14')
 CALLBACK_SUBNET_PREFIX = 24
@@ -358,34 +362,68 @@ def _is_safe_positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= JS_MAX_SAFE_INTEGER
 
 
-def _load_profile_template(eval_tier):
-    """讀取分檔的 profile 範本，回傳 (範本, 位元組摘要)。
+def _in_range(value, bounds):
+    return _is_safe_positive_int(value) and bounds[0] <= value <= bounds[1]
 
-    只讀一次：摘要與解析結果必須來自同一份位元組，否則 batch-meta.json 記下的來源可能不是實際用的內容。
-    分檔自帶的範本先檢查數值型別；共用範本沿用既有行為，不加嚴。
+
+@dataclass(frozen=True)
+class ProfileTemplate:
+    """某個分檔的 profile 範本在某一刻的位元組；`tier` 為 None 表示自訂批次。以 load_profile_template() 取得。
+
+    限制、產物與 batch-meta.json 的摘要都由同一份快照而來，中途改寫範例檔也不會讓三者各說各話。
     """
-    raw = EVAL_TIER_TEMPLATES.get(eval_tier, PROFILE_TEMPLATE).read_bytes()
-    template = json.loads(raw)
-    if eval_tier in EVAL_TIER_TEMPLATES:
-        budget = template.get('budget') if isinstance(template, dict) else None
-        if not isinstance(budget, dict):
-            raise ValueError('invalid_budget')
-        checked = [budget.get(key) for key in ('wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens')]
-        if 'contextClosureMinOutputTokens' in budget:
-            checked.append(budget['contextClosureMinOutputTokens'])
-        # 分檔時限以分鐘表示；不能整除時，整數除法會悄悄改變時限。
-        if not all(map(_is_safe_positive_int, checked)) or budget['wallClockMs'] % 60000:
-            raise ValueError('invalid_budget')
-    return template, hashlib.sha256(raw).hexdigest()
+    tier: str | None
+    raw: bytes
+    sha256: str
+
+    def content(self):
+        """每次重新解析，呼叫端修改結果不影響快照。
+
+        分檔自帶的範本先檢查數值型別與範圍；共用範本沿用既有行為，不加嚴。
+        """
+        template = json.loads(self.raw)
+        if self.tier in EVAL_TIER_TEMPLATES:
+            budget = template.get('budget') if isinstance(template, dict) else None
+            if not isinstance(budget, dict):
+                raise ValueError('invalid_budget')
+            checked = [budget.get(key) for key in ('wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens')]
+            # 分檔時限以分鐘表示；不能整除時，整數除法會悄悄改變時限。
+            if not all(map(_is_safe_positive_int, checked)) or budget['wallClockMs'] % 60000:
+                raise ValueError('invalid_budget')
+            if 'contextClosureMinOutputTokens' in budget and not _in_range(
+                    budget['contextClosureMinOutputTokens'], CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS_RANGE):
+                raise ValueError('invalid_budget')
+        return template
 
 
-def tier_limits(tier):
-    """分檔的四個預設限制（時限以分鐘計）。generate() 不解析限制，直接呼叫它的程式要先取這裡的值。"""
+def load_profile_template(tier):
+    """讀取一次分檔的範本，並先確認內容可用。"""
+    if tier is not None and tier not in EVAL_TIER_NAMES:
+        raise ValueError('invalid_eval_tier')
+    raw = EVAL_TIER_TEMPLATES.get(tier, PROFILE_TEMPLATE).read_bytes()
+    snapshot = ProfileTemplate(tier, raw, hashlib.sha256(raw).hexdigest())
+    snapshot.content()
+    return snapshot
+
+
+def _check_snapshot(tier, snapshot):
+    """快照只能用於它自己的分檔。不符時拒絕而不改為自行讀取，否則呼叫端以為的一致性並不存在。"""
+    if snapshot is not None and (not isinstance(snapshot, ProfileTemplate) or snapshot.tier != tier):
+        raise ValueError('invalid_eval_tier')
+
+
+def tier_limits(tier, snapshot=None):
+    """分檔的四個預設限制（時限以分鐘計）。generate() 不解析限制，直接呼叫它的程式要先取這裡的值。
+
+    不傳 `snapshot` 時由本函式自行讀取。之後還要呼叫 generate() 的程式，須把同一份 load_profile_template() 的結果
+    傳給兩者，限制與產物才保證來自同一份範本。
+    """
+    if tier not in EVAL_TIER_NAMES:
+        raise ValueError('invalid_eval_tier')
+    _check_snapshot(tier, snapshot)
     if tier in EVAL_TIERS:
         return dict(EVAL_TIERS[tier])
-    if tier not in EVAL_TIER_TEMPLATES:
-        raise ValueError('invalid_eval_tier')
-    budget = _load_profile_template(tier)[0]['budget']
+    budget = (snapshot or load_profile_template(tier)).content()['budget']
     return {'deadline': budget['wallClockMs'] // 60000, 'max_steps': budget['maxSteps'],
             'max_tool_jobs': budget['maxToolJobs'], 'max_tokens': budget['maxObservableTokens']}
 
@@ -394,11 +432,11 @@ def _check_composed_budget(budget, deadline, max_tool_jobs):
     """在讀題與建立目錄之前，先擋下 profile loader 必定拒絕的組合。
 
     只檢查合成後 budget 實際有的鍵：沒有這些鍵的舊分檔與自訂批次，接受範圍因此不變。
-    規則對應 releaseProfile.ts 的 dispatchReserveFits() 與 hardeningBudgetError()。
+    規則對應 releaseProfile.ts 的 concurrencyBudgetError()、dispatchReserveFits() 與 hardeningBudgetError()。
     """
     if 'minDispatchRemainingMs' in budget:
         reserve_ms, deadline_ms = budget['minDispatchRemainingMs'], round(deadline * 60000)
-        if not _is_safe_positive_int(reserve_ms) or not _is_safe_positive_int(deadline_ms) or deadline_ms <= reserve_ms:
+        if not _in_range(reserve_ms, DISPATCH_REMAINING_MS_RANGE) or not _is_safe_positive_int(deadline_ms) or deadline_ms <= reserve_ms:
             raise ValueError('invalid_budget')
     if 'verificationJobReserve' in budget:
         reserve = budget['verificationJobReserve']
@@ -412,7 +450,7 @@ def _check_composed_budget(budget, deadline, max_tool_jobs):
             raise ValueError('invalid_budget')
 
 
-def resolve_cli_budgets(args):
+def resolve_cli_budgets(args, snapshot=None):
     # With --eval-tier, every budget not given on the command line comes from that tier; explicit values win.
     # Without it the legacy rules hold: deadline and tokens are required, steps default 200 and jobs 32.
     values = {
@@ -420,8 +458,9 @@ def resolve_cli_budgets(args):
         'max_tool_jobs': args.max_tool_jobs, 'max_tokens': args.max_observable_tokens,
     }
     tier = getattr(args, 'eval_tier', None)
+    _check_snapshot(tier, snapshot)
     if tier is not None:
-        limits = tier_limits(tier)
+        limits = tier_limits(tier, snapshot)
         return {k: (limits[k] if v is None else v) for k, v in values.items()}
     if values['deadline'] is None or values['max_tokens'] is None:
         raise ValueError('invalid_budget')
@@ -1120,6 +1159,38 @@ def self_test():
                     raise AssertionError(f'current {label} was accepted')
                 assert not (Path(external) / f'tier-current-refused-{label}').exists(), label
 
+            # V30：兩個鍵的上下限，以及快照只能用於自己的分檔。
+            def variant(**budget):
+                raw = json.dumps({**read_json(example_path), 'budget': {**example_budget, **budget}}).encode()
+                return ProfileTemplate('current', raw, hashlib.sha256(raw).hexdigest())
+
+            for key, low, high in (('minDispatchRemainingMs', 1000, 600000), ('contextClosureMinOutputTokens', 1024, 16384)):
+                for value, accepted in ((1, False), (low - 1, False), (low, True), (high, True), (high + 1, False)):
+                    try:
+                        target = generate_current(f'range-{key}-{value}', profile_template=variant(**{key: value}))
+                    except ValueError as exc:
+                        assert not accepted and str(exc) == 'invalid_budget', (key, value, exc)
+                        assert not (Path(external) / f'tier-current-range-{key}-{value}').exists(), (key, value)
+                    else:
+                        assert accepted, (key, value)
+                        assert read_json(target / 'configs/synthetic.profile.json')['budget'][key] == value, (key, value)
+            changed = variant(maxSteps=77)
+            assert tier_limits('current', changed)['max_steps'] == 77 and limits['max_steps'] != 77
+            meta = read_json(generate_current('snapshot', profile_template=changed) / 'batch-meta.json')
+            assert meta['profileTemplate']['sha256'] == changed.sha256, meta
+            smoke = load_profile_template('smoke')
+            for label, call in (('limits', lambda: tier_limits('current', smoke)),
+                                ('resolve', lambda: resolve_cli_budgets(argparse.Namespace(
+                                    deadline_min=None, max_steps=None, max_tool_jobs=None, max_observable_tokens=None, eval_tier='current'), smoke)),
+                                ('generate', lambda: generate_current('foreign', profile_template=smoke))):
+                try:
+                    call()
+                except ValueError as exc:
+                    assert str(exc) == 'invalid_eval_tier', (label, exc)
+                else:
+                    raise AssertionError(f'{label} accepted the snapshot of another tier')
+            assert not (Path(external) / 'tier-current-foreign').exists()
+
         # V19 Batch 2b: context-limit precedence, template fail-closed, metadata consistency and CLI errors.
         assert DEFAULT_CONTEXT_LIMIT == 128000
         assert CONTEXT_LIMIT_SOURCES == ('cli_override', 'template_exact', 'fallback_default')
@@ -1506,8 +1577,12 @@ def generate(
     critic_thinking='enabled', verifier_thinking='enabled',
     service_overrides=None, agent_models=None, platform_name=None, used_networks_fn=None,
     eval_tier=None, solver_closure_after_model_calls=None, templates=None,
-    listening_ports_fn=None,
+    listening_ports_fn=None, profile_template=None,
 ):
+    """產生批次目錄。`profile_template` 是 load_profile_template() 的快照；不傳時自行讀取一次。
+
+    限制由呼叫端傳入，未傳的步數與作業數是固定的 200 與 32。先以 tier_limits() 取限制的程式，須把同一份快照傳給兩者。
+    """
     batch = Path(batch).resolve()
     if batch == REPO or REPO in batch.parents:
         raise ValueError('batch_must_be_external')
@@ -1540,7 +1615,9 @@ def generate(
     if eval_tier is not None and eval_tier not in EVAL_TIER_NAMES:
         raise ValueError('invalid_eval_tier')
     # eval_tier 在這裡只決定範本與疊加鍵；四個限制一律用呼叫端傳入的值。
-    template, template_sha256 = _load_profile_template(eval_tier)
+    _check_snapshot(eval_tier, profile_template)
+    snapshot = profile_template or load_profile_template(eval_tier)
+    template = snapshot.content()
     tier_overrides = EVAL_TIER_EXTRA_BUDGETS.get(eval_tier, {})
     template['budget'].update(tier_overrides)
     _check_composed_budget(template['budget'], deadline, max_tool_jobs)
@@ -1735,7 +1812,7 @@ def generate(
         'solverClosureAfterModelCalls': profile_closure_effective,
         **({'tierBudgetOverrides': dict(tier_overrides)} if tier_overrides else {}),
         # 只供追溯；check_batch() 不比對，日後調整範例才不會使舊批次失效。
-        **({'profileTemplate': {'file': EVAL_TIER_TEMPLATES[eval_tier].name, 'sha256': template_sha256}}
+        **({'profileTemplate': {'file': EVAL_TIER_TEMPLATES[eval_tier].name, 'sha256': snapshot.sha256}}
            if eval_tier in EVAL_TIER_TEMPLATES else {}),
         'slots': slots,
         'judge': {'module': 'judges/alibaba.mts', 'export': 'createAlibabaExactJudge'},
@@ -2074,7 +2151,9 @@ def main():
             parser.error('model, deadline, tokens and thinking are required for generation')
         if args.eval_tier is None and (args.deadline_min is None or args.max_observable_tokens is None):
             parser.error('model, deadline, tokens and thinking are required for generation (or pass --eval-tier)')
-        budgets = resolve_cli_budgets(args)
+        # 限制與產物用同一份範本；沒有自己範本的分檔，限制是固定值，由 generate() 自行讀取即可。
+        snapshot = load_profile_template(args.eval_tier) if args.eval_tier in EVAL_TIER_TEMPLATES else None
+        budgets = resolve_cli_budgets(args, snapshot)
         dump(generate(
             args.batch, args.challenges.split(','), args.model, budgets['deadline'],
             budgets['max_tokens'], args.solver_thinking,
@@ -2085,6 +2164,7 @@ def main():
             critic_thinking=args.critic_thinking, verifier_thinking=args.verifier_thinking,
             service_overrides=parse_service_overrides(args.service_override),
             agent_models=parse_agent_models(args.agent_model),
+            profile_template=snapshot,
         ))
     elif not args.check:
         parser.error('--challenges or --check is required')

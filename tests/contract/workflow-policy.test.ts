@@ -14,8 +14,9 @@ const policy = loadPolicy();
 const DEV = 'docs/multi-model-arch-dev-workflow.md', SOLVE = 'docs/multi-model-solving-workflow.md';
 const GUIDE = 'docs/development/typescript-guidelines.md', CI = '.github/workflows/ci.yml', CODEX = 'scripts/codex.sh';
 const AGENT_AB = '.claude/agents/implementer-high.md', AGENT_C = '.claude/agents/implementer.md';
+const SPEC = 'docs/superpowers/specs/2026-12-25-design-v29-devloop-mvp.md';
 const PROSE = [DEV, SOLVE, 'AGENTS.md', 'CLAUDE.md', 'README.md', GUIDE, AGENT_AB, AGENT_C];
-const FILES = [...PROSE, CI, CODEX, 'package.json'];
+const FILES = [...PROSE, SPEC, CI, CODEX, 'package.json'];
 type Files = Readonly<Record<string, string>>;
 const real: Files = Object.fromEntries(FILES.map(name => [name, readFileSync(join(REPO, name), 'utf8')]));
 
@@ -113,7 +114,39 @@ function ruleDrift(files: Files): string[] {
   return out;
 }
 
-const drift = (files: Files, p: Policy = policy) => [...modelDrift(p, files), ...commandDrift(p, files), ...ruleDrift(files)];
+// ---------- 事實聲明 ----------
+
+const FACTS = ['boundaryChange', 'productMethodAssets', 'network', 'targetContact', 'challengeMaterials', 'realModelCalls', 'containers', 'credentials', 'realRun'];
+/** 值為 `yes` 時工作包不承接的欄位；沒有任何授權可以放行。 */
+const UNSUPPORTED = ['challengeMaterials', 'credentials', 'targetContact', 'realModelCalls', 'realRun'];
+/** 列出不承接欄位的每一處：檔案、該行的辨識文字，以及預期處數。 */
+const UNSUPPORTED_AT: ReadonlyArray<readonly [file: string, mark: string, places: number]> = [[DEV, '的工作不由本流程承接', 1], [SPEC, '的工作不由本流程承接', 2], [SPEC, '| `boundary_unsupported` |', 1]];
+
+/** 兩欄的事實表：欄位名與值為 `no` 時的句子。 */
+const factRows = (source: string) => source.split('\n').flatMap(line => { const m = /^\| `(\w+)` \| ([^|]+) \|$/.exec(line); return m && FACTS.includes(m[1]!) ? [[m[1]!, m[2]!] as const] : []; });
+
+function factDrift(files: Files): string[] {
+  const out: string[] = [], rows = factRows(files[DEV]!), spec = factRows(files[SPEC]!);
+  for (const [name, found] of [[DEV, rows], [SPEC, spec]] as const) if (found.map(([fact]) => fact).join() !== FACTS.join()) out.push(`${name}: 事實表不是既定的九項`);
+  const expected = new Map(spec);
+  for (const [fact, sentence] of rows) if (expected.get(fact) !== sentence) out.push(`${DEV}: ${fact} 的句子與 V29 規格不同`);
+  // 範例寫在行內程式碼中，不能再含反引號。
+  const examples = files[DEV]!.split('\n').filter(line => line.startsWith('> `【強制工程邊界聲明】'));
+  if (examples.length !== 1) out.push(`${DEV}: 聲明範例應恰有一處`);
+  for (const [fact, sentence] of rows) if (!examples[0]?.includes(`${sentence.replaceAll('`', '')}${fact === FACTS.at(-1) ? '。' : '；'}`)) out.push(`${DEV}: 範例缺少 ${fact} 的句子`);
+  for (const [name, mark, places] of UNSUPPORTED_AT) {
+    const lines = files[name]!.split('\n').filter(line => line.includes(mark));
+    if (lines.length !== places) out.push(`${name}: 「${mark}」應有 ${places} 處`);
+    for (const line of lines) {
+      // 承接句只看標記之前，其後說明的是別的事；表格列則看整行。
+      const listed = [...(mark.startsWith('|') ? line : line.slice(0, line.indexOf(mark))).matchAll(/`(\w+)`/g)].map(m => m[1]!).filter(fact => FACTS.includes(fact));
+      if ([...listed].sort().join() !== [...UNSUPPORTED].sort().join()) out.push(`${name}: 不承接的欄位不是既定的五個`);
+    }
+  }
+  return out;
+}
+
+const drift = (files: Files, p: Policy = policy) => [...modelDrift(p, files), ...commandDrift(p, files), ...ruleDrift(files), ...factDrift(files)];
 
 describe('V29 workflow policy: one definition, every reference in step', () => {
   it('models, commands and rules in the documents, agents, CI and codex.sh match policy.json', () => {
@@ -157,6 +190,13 @@ describe('V29 workflow policy: one definition, every reference in step', () => {
     ['AGENTS.md 另寫回退條件', 'AGENTS.md', '## 判断', '| F1 `role` | 任何角色 |\n\n## 判断'],
     ['開發手冊刪去回退條件', DEV, '| F11 `disclosed` |', '| disclosed |'],
     ['做題手冊沒有連結', SOLVE, '#3-中斷處置與實作回退', ''],
+    ['手冊表格的事實句子', DEV, '| `network` | 不建立對外網路連線', '| `network` | 不開啟網路連線'],
+    ['手冊範例的事實句子', DEV, '方法文字；不建立對外網路連線；本機 loopback 的隔離測試不計；', '方法文字；'],
+    ['手冊範例的最後一句', DEV, '不讀取憑證或 .env；不執行真實求解 run。', '不讀取憑證或 .env。'],
+    ['手冊表格少一項事實', DEV, '| `containers` | 不啟動容器 |\n', ''],
+    ['手冊少一個不承接欄位', DEV, '`targetContact`、`realModelCalls` 或 `realRun` 為 `yes`', '`targetContact` 或 `realModelCalls` 為 `yes`'],
+    ['V29 規格少一個不承接欄位', SPEC, '`realRun` 都為 `no`', '都為 `no`'],
+    ['V29 規格的承接句少一個欄位', SPEC, '`challengeMaterials`、`credentials`、`targetContact`、`realModelCalls`、`realRun` 為 `yes`', '`challengeMaterials`、`credentials` 為 `yes`'],
   ])('catches a mismatch: %s', (_label, file, from, to) => {
     expect(real[file], '樣本文字已不存在，請更新本案例').toContain(from);
     const problems = drift({ ...real, [file]: real[file]!.replaceAll(from, to) });

@@ -857,7 +857,7 @@ describe('V26.4 alibaba-batch-config: the explicit long-soft tier', () => {
 
 // 獨立入口，不沿用 PY_HARNESS：後者換掉兩處 compose_structure，全綠不能證明 YAML 解析可用。
 // 這裡只注入埠、網路列舉與 compose 渲染結果；解析、generate()、check_batch() 與 loader 都是真的。
-const REAL_PATH_DRIVER = `import argparse, importlib.util, json, sys
+const REAL_PATH_DRIVER = `import argparse, contextlib, importlib.util, io, json, os, sys
 from pathlib import Path
 manual, data = Path(sys.argv[1]), json.load(sys.stdin)
 sys.path.insert(0, str(manual))
@@ -868,6 +868,50 @@ spec.loader.exec_module(mod)
 
 def render(_compose, _override):
     return (0, json.dumps({"name": "synthetic", "services": {"app": {}}}), "")
+
+# 稽核事件涵蓋所有開檔方式，所以計數不依賴產生器用哪個函式讀範本。
+template_reads = []
+def audit(event, args):
+    if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)) and os.fsdecode(args[0]) == str(mod.EVAL_TIER_TEMPLATES["current"]) and (args[1] or "r")[0] == "r":
+        template_reads.append(1)
+sys.addaudithook(audit)
+
+def run_main(case):
+    """真實的 main()；可在解析限制之後、產生之前改寫範例檔。"""
+    real_generate, real_resolve, out = mod.generate, mod.resolve_cli_budgets, io.StringIO()
+    def resolve(*args, **kwargs):
+        values = real_resolve(*args, **kwargs)
+        mod.EVAL_TIER_TEMPLATES["current"].write_text(case["rewrite"], encoding="utf-8")
+        return values
+    mod.generate = lambda *args, **kwargs: real_generate(*args, **{
+        **kwargs, "tasks": Path(case["tasks"]), "platform_name": "macos", "used_networks_fn": lambda: [], "listening_ports_fn": lambda: set()})
+    mod.resolve_cli_budgets = resolve
+    sys.argv = ["alibaba-batch-config.py", *case["argv"]]
+    template_reads.clear()
+    try:
+        with contextlib.redirect_stdout(out):
+            mod.main()
+    finally:
+        mod.generate, mod.resolve_cli_budgets = real_generate, real_resolve
+    return {"reads": len(template_reads)}
+
+def run_snapshot(case):
+    """同一份快照供三個函式使用；template 是快照的分檔，tier 是要求的分檔。"""
+    snapshot = mod.load_profile_template(case["template"])
+    fields = {"deadline_min": 30, "max_steps": None, "max_tool_jobs": None, "max_observable_tokens": 1000, "eval_tier": case["tier"]}
+    calls = {
+        "limits": lambda: mod.tier_limits(case["tier"], snapshot),
+        "resolve": lambda: mod.resolve_cli_budgets(argparse.Namespace(**fields), snapshot),
+        "generate": lambda: mod.generate(Path(case["batch"]), ["alpha"], case["model"], 30, 1000, "enabled", tasks=Path(case["tasks"]), max_tool_jobs=32, platform_name="macos",
+                                         used_networks_fn=lambda: [], listening_ports_fn=lambda: set(), eval_tier=case["tier"], profile_template=snapshot)["generated"],
+    }
+    out = {}
+    for name, call in calls.items():
+        try:
+            out[name] = call()
+        except ValueError as exc:
+            out[name] = str(exc)
+    return out
 
 def run(case):
     if "example" in case:
@@ -880,6 +924,22 @@ def run(case):
         return mod.resolve_cli_budgets(argparse.Namespace(**{**fields, **case["args"]}))
     if case["op"] == "check":
         return mod.check_batch(Path(case["batch"]), compose_config_fn=render)
+    if case["op"] == "main":
+        return run_main(case)
+    if case["op"] == "snapshot":
+        return run_snapshot(case)
+    if case["op"] == "immutable":
+        snapshot = mod.load_profile_template("current")
+        before = (snapshot.tier, snapshot.raw, snapshot.sha256)
+        content = snapshot.content()
+        content["budget"].clear()
+        refused = 0
+        for name in ("tier", "raw", "sha256"):
+            try:
+                setattr(snapshot, name, None)
+            except AttributeError:
+                refused += 1
+        return {"refused": refused, "same": before == (snapshot.tier, snapshot.raw, snapshot.sha256), "budget": snapshot.content()["budget"]}
     return mod.generate(Path(case["batch"]), ["alpha"], case["model"], case["deadline"], case["max_tokens"], "enabled", tasks=Path(case["tasks"]),
                         platform_name="macos", used_networks_fn=lambda: [], listening_ports_fn=lambda: set(), **case["options"])
 
@@ -1055,6 +1115,54 @@ describe('V28 A2 alibaba-batch-config: the current tier uses its own template', 
       if (edge.ok) expect(loaded, `${edge.field}=${edge.value}`).toBe('loaded');
       else expect(loaded, `${edge.field}=${edge.value}`).toContain('invalid budget.');
     }
+  });
+
+  it('V30: the two ranges of the loader hold for a tier with its own template, value by value', async () => {
+    const root = temp.tempDir('alibaba-batch-current-ranges-');
+    const repo = repoCopy(root);
+    makeTasks(root, ['alpha']);
+    // 預期結果只用來確認樣本兩邊都有；接受與否以真正的 loader 為準。
+    const samples = { minDispatchRemainingMs: [[1, false], [999, false], [1000, true], [600_000, true], [600_001, false]], contextClosureMinOutputTokens: [[1, false], [1023, false], [1024, true], [16_384, true], [16_385, false]] } as const;
+    const cases = Object.entries(samples).flatMap(([key, values]) => values.map(([value, ok]) => ({ key, value, ok, text: withBudget({ [key]: value }) })));
+    for (const [index, { key, value, ok, text }] of cases.entries()) {
+      const file = join(root, `range-${index}.profile.json`);
+      writeFileSync(file, text);
+      const loaded = await loadReleaseProfile(file).then(() => 'loaded', (error: unknown) => String(error));
+      expect(loaded.includes(`invalid budget.${key}`), `${key}=${value}: ${loaded}`).toBe(!ok);
+    }
+    const refused = cases.filter(item => !item.ok).map(({ text }, index) => ({ ...refusal(root, `refused-${index}`), example: text }));
+    const accepted = cases.filter(item => item.ok), acceptedCases = accepted.map(({ text }, index) => ({ ...generation(root, `accepted-${index}`), example: text }));
+    const results = drive(repo, [...refused, ...acceptedCases]);
+    allRefused(refused, results.slice(0, refused.length));
+    allOk(results.slice(refused.length));
+    accepted.forEach(({ key, value }, index) => expect(budgetOf(acceptedCases[index]!.batch)[key]).toBe(value));
+  });
+
+  it('V30: one main() run reads the template once, so a rewrite in between changes neither the product nor its digest', () => {
+    const root = temp.tempDir('alibaba-batch-current-once-');
+    const repo = repoCopy(root), batch = join(root, 'batch');
+    const tasks = makeTasks(root, ['alpha']);
+    const first = withBudget({ maxSteps: 77, callbackMaxActivePerSession: 3 }), second = withBudget({ maxSteps: 78, callbackMaxActivePerSession: 4 });
+    const [result] = drive(repo, [{ op: 'main', tasks, example: first, rewrite: second, argv: ['--batch', batch, '--challenges', 'alpha', '--model', MODEL, '--solver-thinking', 'enabled', '--eval-tier', 'current'] }]);
+    expect(result).toEqual({ ok: true, value: { reads: 1 } });
+    expect(readFileSync(join(repo, 'config', EXAMPLE), 'utf8'), '改寫沒有發生').toBe(second);
+    expect(budgetOf(batch)).toEqual(asRecord((JSON.parse(first) as Record<string, unknown>).budget));
+    expect(asRecord(metaOf(batch).profileTemplate).sha256).toBe(createHash('sha256').update(first).digest('hex'));
+  });
+
+  it('V30: a snapshot serves only its own tier in all three functions, and changing its parsed content does not change it', () => {
+    const root = temp.tempDir('alibaba-batch-current-snapshot-');
+    const tasks = makeTasks(root, ['alpha']);
+    const pairs = [['current', 'current'], ['smoke', 'smoke'], ['smoke', 'current'], ['current', 'smoke'], [null, 'current'], ['current', null], ['long', 'smoke']] as const;
+    const results = drive(REPO, pairs.map(([template, tier], index) => ({ op: 'snapshot', template, tier, tasks, model: MODEL, batch: join(root, `pair-${index}`) })));
+    allOk(results);
+    const values = results.map(result => asRecord(result.value));
+    for (const [index, [template, tier]] of pairs.entries()) {
+      if (template === tier) expect(values[index], `${template}/${tier}`).toMatchObject({ limits: { deadline: expect.any(Number) }, resolve: { deadline: 30 }, generate: true });
+      else expect(values[index], `${template}/${tier}`).toEqual({ limits: 'invalid_eval_tier', resolve: 'invalid_eval_tier', generate: 'invalid_eval_tier' });
+      expect(existsSync(join(root, `pair-${index}`))).toBe(template === tier);
+    }
+    expect(drive(REPO, [{ op: 'immutable' }])).toEqual([{ ok: true, value: { refused: 3, same: true, budget: exampleBudget() } }]);
   });
 
   it('a template with an illegal number is refused before any task is read, by generate() and by the CLI values', () => {

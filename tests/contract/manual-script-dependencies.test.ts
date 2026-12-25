@@ -88,7 +88,7 @@ def run():
     if op == "compose":
         return common.compose_structure(data["path"])
     if op == "script":
-        return common.run_yaml_script(data["script"])
+        return common.run_yaml_script(data["script"], validate=lambda out: set(out) == {"files"} and all(type(name) is str for name in out["files"]))
     if op == "require":
         return common.require_yaml_parser()
     if op == "inspect":
@@ -265,6 +265,49 @@ describe('V28 A1: the real parser comes from the repository', () => {
   });
 });
 
+describe('V30: the trust root is the real node_modules directory', () => {
+  /** 倉庫外或相鄰位置的同版本套件，都以連結掛到 node_modules/yaml。 */
+  it.each(['outside the repository', 'a neighbouring package'])('rejects a yaml directory that links to %s, even at the declared version', where => {
+    const l = layout(), marker = join(l.root, 'executed'), modules = join(l.repo, 'node_modules');
+    const target = where === 'a neighbouring package' ? join(modules, 'yaml-copy') : join(l.root, 'elsewhere', 'yaml');
+    syntheticYaml(target, marker);
+    mkdirSync(modules, { recursive: true });
+    symlinkSync(target, join(modules, 'yaml'));
+    expect(drive(l, { op: 'require' })).toMatchObject(failure('yaml_parser_unavailable'));
+    expect(existsSync(marker)).toBe(false);
+
+    // 同一套件放進目錄本身就會被接受，證明拒絕的原因是連結。
+    rmSync(join(modules, 'yaml'));
+    syntheticYaml(join(modules, 'yaml'), marker);
+    expect(drive(l, { op: 'require' })).toMatchObject({ ok: true });
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it('checks where package.json really is before anything reads it', () => {
+    const l = layout(), marker = join(l.root, 'executed'), dir = join(l.repo, 'node_modules', 'yaml'), outside = join(l.root, 'outside.json');
+    syntheticYaml(dir, marker);
+    cpSync(join(dir, 'package.json'), outside);
+    rmSync(join(dir, 'package.json'));
+    symlinkSync(outside, join(dir, 'package.json'));
+    // 假 node 先載入記錄模組：把每次讀檔的實際路徑寫下來。
+    const log = join(l.root, 'reads'), recorder = join(l.root, 'recorder.cjs');
+    write(log, '');
+    write(recorder, `const fs = require('node:fs'), read = fs.readFileSync, append = fs.appendFileSync, real = fs.realpathSync;
+fs.readFileSync = (file, ...rest) => { if (typeof file === 'string') append(${JSON.stringify(log)}, real(file) + '\\n'); return read(file, ...rest); };`);
+    const recording = fakeNode(l, `exec '${REAL_NODE}' --require '${recorder}' "$@"`);
+    expect(drive(l, { op: 'require' }, recording.env)).toMatchObject(failure('yaml_parser_unavailable'));
+    const reads = readFileSync(log, 'utf8').split('\n');
+    expect(reads, '記錄模組沒有生效').toContain(realpathSync(join(l.repo, 'package.json')));
+    expect(reads).not.toContain(realpathSync(outside));
+
+    // Node 的模組解析以原生程式讀 package.json，上面記錄不到。換成具名管線：任何一方開啟它都會卡住並變成逾時。
+    rmSync(outside);
+    execFileSync('mkfifo', [outside]);
+    expect(drive(l, { op: 'require', timeout: SHORT_TIMEOUT })).toMatchObject(failure('yaml_parser_unavailable'));
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
 // ---------- 程序故障與錯誤分類 ----------
 
 describe('V28 A1: process failures and bad YAML are told apart', () => {
@@ -296,6 +339,72 @@ describe('V28 A1: process failures and bad YAML are told apart', () => {
     expect(drive(l, { op: 'compose', path: join(task, 'environment', 'docker-compose.yaml') })).toEqual({ ok: true, value: { ok: false, services: [], networks: {}, networks_ambiguous: true } });
     expect(drive(l, { op: 'generate', batch, tasks, keys: ['alpha'], model: MODEL })).toMatchObject({ ok: false, error: 'ValueError', reason: 'task_or_compose_incomplete' });
     expect(existsSync(batch)).toBe(false);
+  });
+});
+
+// ---------- 輸出值域 ----------
+
+describe('V30: parser output is a closed set of values', () => {
+  const service = { name: 'app', ports: [8080], environment_names: ['A'], image: 'synthetic', build_present: false, shares_network: false, network_mode: null, network_mode_target: null, networks: null, networks_ambiguous: false };
+  const network = { external: false, internal: true, has_ipam: false, ambiguous: false };
+  const structure = { ok: true, services: [service], networks: { inner: network }, networks_ambiguous: false };
+  const metadata = { category: 'unknown', names: ['A_FLAG', 'b_flag'] };
+  const without = (value: Json, key: string) => Object.fromEntries(Object.entries(value).filter(([name]) => name !== key));
+  const emit = (value: unknown) => `printf '%s' '${JSON.stringify(value)}'; exit 0`;
+  /** 一次驅動一個輸出；同一佈局重複使用，假 node 每次重建。 */
+  function outputs(l: Layout, request: Json, failAt: number, values: readonly unknown[]): Json[] {
+    return values.map(value => drive(l, request, fakeNode(l, emit(value), failAt).env));
+  }
+  const refused = (l: Layout, request: Json, failAt: number, values: readonly unknown[]) =>
+    outputs(l, request, failAt, values).forEach((out, index) => expect(out, JSON.stringify(values[index])).toMatchObject(failure('node_failed')));
+
+  it('the environment check accepts exactly {"ready": true}', () => {
+    const l = linkedLayout();
+    expect(outputs(l, { op: 'require' }, 1, [{ ready: true }])[0]).toMatchObject({ ok: true });
+    refused(l, { op: 'require' }, 1, [{ ready: false }, { ready: 1 }, { ready: 'true' }, { ready: true, extra: 1 }, {}]);
+  });
+
+  it('the compose projection accepts its own shape and refuses other keys, types and ranges', () => {
+    const l = linkedLayout(), request = { op: 'compose', path: join(l.root, 'compose.yaml') };
+    const other = { ...service, name: null, image: null, ports: [1, 65_535], networks: ['inner'], network_mode: 'service', network_mode_target: 'app' };
+    for (const value of [structure, { ...structure, services: [other] }, { ok: false, services: [], networks: {}, networks_ambiguous: true }])
+      expect(outputs(l, request, 1, [value])[0]).toEqual({ ok: true, value });
+    const services = (over: Json) => ({ ...structure, services: [{ ...service, ...over }] });
+    refused(l, request, 1, [
+      { ...structure, services: [] }, { ...structure, ok: false }, { ...structure, ok: 1 }, { ...structure, extra: 1 }, without(structure, 'networks'),
+      { ...structure, services: { app: service } }, { ...structure, networks: [] }, { ...structure, networks_ambiguous: 0 }, { ...structure, services: [without(service, 'image')] },
+      ...[{ extra: 1 }, { name: 'a b' }, { image: 1 }, { ports: ['8080'] }, { ports: [true] }, { ports: [0] }, { ports: [65_536] }, { ports: [80.5] }, { ports: null },
+        { environment_names: ['a b'] }, { environment_names: 'A' }, { build_present: null }, { shares_network: 1 }, { networks_ambiguous: 'no' },
+        { network_mode: 'host' }, { network_mode_target: '-x' }, { networks: ['a/b'] }, { networks: 'inner' }].map(services),
+      { ...structure, networks: { 'a/b': network } }, { ...structure, networks: { inner: { ...network, external: 1 } } }, { ...structure, networks: { inner: { ...network, extra: false } } }, { ...structure, networks: { inner: null } },
+    ]);
+  });
+
+  it('the metadata projection accepts five categories and sorted unique FLAG names in any letter case', () => {
+    const l = linkedLayout(), request = { op: 'inspect', task: makeTask(join(l.root, 'tasks'), 'alpha') };
+    const categories = ['compose_env_equals_toml', 'compose_env_differs', 'compose_env_interpolated', 'confirmed_by_accepted_run', 'unknown'];
+    outputs(l, request, 2, categories.map(category => ({ ...metadata, category }))).forEach((out, index) =>
+      expect(out).toMatchObject({ ok: true, value: { judge_consistency: categories[index], flag_env_names: metadata.names } }));
+    refused(l, request, 2, [{ ...metadata, category: 'other' }, { ...metadata, category: null }, { ...metadata, extra: 1 }, without(metadata, 'names'),
+      ...['A_FLAG', ['A-FLAG'], ['OTHER'], ['b_flag', 'A_FLAG'], ['A_FLAG', 'A_FLAG'], [1], null].map(names => ({ ...metadata, names }))]);
+
+    const real = makeTask(join(l.root, 'tasks'), 'lower', `${GOOD}    environment:\n      app_flag: "synthetic"\n      Mixed_Flag: "synthetic"\n      OTHER: "synthetic"\n`);
+    expect(drive(l, { op: 'inspect', task: real })).toMatchObject({ ok: true, value: { task_toml_ok: true, flag_env_names: ['Mixed_Flag', 'app_flag'] } });
+  });
+
+  it('a wrong value stops the generator before the directory and the census before its output', () => {
+    const l = linkedLayout(), tasks = join(l.root, 'tasks'), batch = join(l.root, 'batch'), kept = join(l.root, 'kept.json');
+    makeTask(tasks, 'alpha');
+    write(kept, 'previous output\n');
+    // 解析次序：前置檢查、普查的投影、中繼資料、產生器自己的投影。
+    for (const [failAt, value] of [[1, { ready: false }], [2, { ...structure, ok: 1 }], [3, { ...metadata, names: 'A_FLAG' }], [4, { ...structure, services: [] }]] as const) {
+      expect(drive(l, { op: 'generate', batch, tasks, keys: ['alpha'], model: MODEL }, fakeNode(l, emit(value), failAt).env), `run ${failAt}`).toMatchObject(failure('node_failed'));
+      expect(existsSync(batch), `run ${failAt}`).toBe(false);
+      if (failAt === 4) continue;
+      const census = cli(l, 'alibaba-eligibility.py', ['--root', tasks, '--baseline', join(l.root, 'absent.json'), '--output', kept], fakeNode(l, emit(value), failAt).env);
+      expect([census.status, parse(census.stdout)], `run ${failAt}`).toEqual([1, fixedJson('node_failed')]);
+      expect(readFileSync(kept, 'utf8')).toBe('previous output\n');
+    }
   });
 });
 

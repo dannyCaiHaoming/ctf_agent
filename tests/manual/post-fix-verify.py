@@ -4,8 +4,10 @@
 Zero model calls, zero Docker calls, zero repository writes. Outputs ONLY digests,
 counts, booleans, and seq numbers (never message text, tool payloads, flags, or secrets).
 
-`snapshot` / `verify` lock the actual bytes, file set and executable bits of SNAPSHOT_PATHS and `dist/`, plus HEAD
-(V28 §2.3). NOT_COVERED lists what a passing snapshot does not prove. Entries whose executed content cannot be proven
+`snapshot` / `verify` lock the actual bytes, file set and owner-executable bits of SNAPSHOT_PATHS and `dist/`, plus HEAD
+(V28 §2.3). Both assume that nothing else writes to the workspace while they run: each file is compared before and after
+it is read, but the tree as a whole is not captured at one instant. Group and other permissions and timestamps are not
+recorded. NOT_COVERED lists what a passing snapshot does not prove. Entries whose executed content cannot be proven
 (symlinks, special or unreadable files) fail the whole snapshot. This catches accidental drift after review; it does not
 resist someone who can rewrite the manifest or this script.
 
