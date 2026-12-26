@@ -772,7 +772,8 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     const f = setup();
     const start = now;
     f.dispatched('ex-sx', start);
-    const facts = () => internalsOf(f.service).decisionFacts(internalsOf(f.service).executions.get('ex-sx') as never);
+    const execution = () => f.service.executionSnapshot().find(e => e.ref === 'ex-sx')!;
+    const facts = () => internalsOf(f.service).decisionFacts(execution());
     const assign = async () => {
       await f.call('root', 'challenge.unassign', {role: 'domain-solver'});
       return f.call('root', 'challenge.assign', {role: 'domain-solver', challenge: 'X'});
@@ -782,7 +783,7 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     now = start + TURN;
     expect(await f.check('sx')).toMatch('solver closure');
     // Before hand-back: execution still running.
-    expect(internalsOf(f.service).executions.get('ex-sx')!.state).toBe('running');
+    expect(execution().state).toBe('running');
     expect(internalsOf(f.service).closuresSinceReview('X')).toBe(1);
     expect(f.signal('X')).toMatchObject({closuresSinceReview: 1});
     expect(facts()).toMatchObject({closuresSinceReview: 1, criticReviewRecommended: true});
@@ -828,33 +829,35 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     await c.handle('root', 'tool.execute', {tool: 'challenge.assign', args: {role: 'domain-solver', challenge: 'X'}});
     const dispatchAt = now;
     await c.handle('root', 'tool.before', {tool: 'task', callID: 'dispatch-a', args: {subagent_type: 'domain-solver', background: false}});
-    const first = [...internalsOf(c).executions.values()].find((e: any) => e.callID === 'dispatch-a');
+    const execution = (callID: string) => c.executionSnapshot().find(e => e.callID === callID)!;
+    const first = execution('dispatch-a');
     expect(first).toMatchObject({state: 'starting', dispatchedAt: dispatchAt});
     // Startup delay past the threshold while still starting: nothing to observe, no closure.
     now = dispatchAt + TURN + 5000;
     expect(closures()).toHaveLength(0);
     await c.handle('a', 'chat.message', {agent: 'domain-solver'});
-    expect(first!.state).toBe('running');
+    expect(execution('dispatch-a')).toMatchObject({ref: first.ref, state: 'running'});
     expect(await check()).toMatch('solver closure');
     expect(closures()).toHaveLength(1);
     // The clock starts at dispatch, so the startup delay counts.
-    expect(closures()[0]!.detail).toMatchObject({trigger: 'turn_wall_clock', execution: first!.ref, turnElapsedMs: TURN + 5000, closureAfterTurnMs: TURN});
+    expect(closures()[0]!.detail).toMatchObject({trigger: 'turn_wall_clock', execution: first.ref, turnElapsedMs: TURN + 5000, closureAfterTurnMs: TURN});
 
     // Hand back, then resume the same child by task_id: a new running execution with a fresh dispatchedAt and its own closure state.
-    first!.state = 'completed';
-    for (const s of internalsOf(c).syncCalls.values()) s.state = 'done';
+    await c.handle('root', 'tool.after', {tool: 'task', callID: 'dispatch-a', metadata: {parentSessionId: 'root', sessionId: 'a'},
+      output: '<task id="a" state="completed">\n<task_result>report</task_result>\n</task>'});
+    expect(execution('dispatch-a').state).toBe('completed');
     now += 1000;
     const resumeAt = now;
     await c.handle('root', 'tool.before', {tool: 'task', callID: 'resume-1', args: {subagent_type: 'domain-solver', task_id: 'a'}});
-    const second = [...internalsOf(c).executions.values()].find((e: any) => e.callID === 'resume-1');
+    const second = execution('resume-1');
     expect(second).toMatchObject({state: 'running', childID: 'a', dispatchedAt: resumeAt});
-    expect(second!.ref).not.toBe(first!.ref);
+    expect(second.ref).not.toBe(first.ref);
     now = resumeAt + TURN - 1;
     expect(await check()).toBe('allowed');
     now = resumeAt + TURN;
     expect(await check()).toMatch('solver closure');
     expect(closures()).toHaveLength(2);
-    expect(closures()[1]!.detail).toMatchObject({trigger: 'turn_wall_clock', execution: second!.ref, turnElapsedMs: TURN});
+    expect(closures()[1]!.detail).toMatchObject({trigger: 'turn_wall_clock', execution: second.ref, turnElapsedMs: TURN});
   });
 
   it('progress-ledger keeps only finite numeric turnElapsedMs / closureAfterTurnMs and drops synthetic strings, arrays and non-finite values', async () => {
