@@ -37,8 +37,9 @@
 - `eval-baseline`、`eval-smoke`、`eval-standard`、`eval-long`、`eval-primary` 維持原值供跨批對照，不加入後來的欄位；`eval-long-checkpoint` 維持 V22 對照值。日後調整建議值只改 `eval-current`。
 - 啟用：派發最小剩餘時間、非同步 job、並行 static-analyst（12 次）、Critic 讀取已結算輸出、隔離搶救摘要、`stagnationMode: family_and_outcome`、Verifier 作業保留、單次執行作業上限、root 續接上限、context 壓力警告、`contextClosureMinOutputTokens: 4096` 與 V22 軟檢查點、推理逾時。
 - 不設 `solverClosureAfterModelCalls`／`solverClosureAfterTurnMs`，改由軟檢查點提醒交接；也不設 `roleMaxOutputTokens`。`pi.volcano-plan.example.json` 宣告的輸出上限（`maxTokens` 8000）高於 4096 可啟動，但仍會出現既有的 `model_output_limit_low` 警告。
+- 校準（2026-12-27）：依 Pi 真實 run 的 checkpoint closure 訊號（38 次 closure，其中 31 次由 `post_compaction` 觸發），`eval-current` 的 `solverCheckpointGraceCalls` 由 6 調為 12。調高主要是延後 closure，未必減少次數；寫入工作簿不會重置寬限。歷史凍結基線不變；解題率影響尚未驗證。
 
-這組能力組合只有無模型測試，真實模型上的 token、收束與解題率影響未驗證。
+調整前的組合（寬限 6 次、35 分）已有初步真實 Pi run 觀察；現行組合在真實模型上的 token、收束與解題率影響仍未完整驗證。
 
 範例數值只是預算模板，不構成題目、模型、provider 或 token 預算的執行授權；每批仍須按該批授權調整。
 
