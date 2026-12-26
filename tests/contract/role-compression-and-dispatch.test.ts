@@ -93,7 +93,6 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
     // An unknown role still names only the active subagents.
     await expect(task('bogus', { subagent_type: 'nobody' })).rejects.toThrow('subagent_type must be one of: domain-solver, verifier, recovery-critic');
     expect(service.audit.filter(a => a.op === 'dispatch.register')).toHaveLength(0);
-    await service.stopAll('test');
   });
 
   it('refuses a disabled-role session at binding and at direct tool execution', async () => {
@@ -107,7 +106,6 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
     await expect(service.handle('old-recon', 'tool.before', { tool: 'ctf_workspace_list', callID: 'r3', args: {} })).rejects.toThrow('role disabled');
     inject('old-intake', 'intake');
     await expect(service.handle('old-intake', 'tool.execute', { tool: 'challenge.list', callID: 'i1', args: {} })).rejects.toThrow('role disabled');
-    await service.stopAll('test');
   });
 
   it('keeps the active roles dispatchable and historical recon workbook entries readable', async () => {
@@ -133,7 +131,6 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
     expect(JSON.stringify(coordinatorView.workbook)).toContain('historical recon fact');
     inject('critic', 'recovery-critic');
     expect((await prepare('critic', { placement: 'chat.message', messageID: 'p3' })).text).toContain('historical recon fact');
-    await service.stopAll('test');
   });
 });
 
@@ -152,7 +149,6 @@ describe('single active domain-solver per challenge (role-compression design §3
     await service.handle('coord-2', 'tool.execute', { tool: 'challenge.unassign', callID: 'u1', args: { role: 'domain-solver' } });
     await service.handle('root', 'task.event', { callID: 'c1', state: 'error', error: 'native start failed' });
     await expect(assign('domain-solver', 'X', 'coord-2')).resolves.toMatchObject({ challenge: 'X' });
-    await service.stopAll('test');
   });
 
   it('does not double-count an execution and its pending entry (limit 2 admits a second, refuses a third)', async () => {
@@ -164,7 +160,6 @@ describe('single active domain-solver per challenge (role-compression design §3
     await task('c2', { subagent_type: 'domain-solver', background: true }, 'coord-2');
     service.bindings.set('coord-3', { ...service.bindings.get('coord-2')!, sessionID: 'coord-3' });
     await expect(assign('domain-solver', 'X', 'coord-3')).rejects.toThrow(DENIAL);
-    await service.stopAll('test');
   });
 
   it('refuses at dispatch time too: a declaration made before another solver became active cannot start a second one', async () => {
@@ -174,7 +169,6 @@ describe('single active domain-solver per challenge (role-compression design §3
     await assign('domain-solver', 'X');
     await task('c1', { subagent_type: 'domain-solver', background: false });
     await expect(task('c2', { subagent_type: 'domain-solver', background: false }, 'coord-2')).rejects.toThrow(DENIAL);
-    await service.stopAll('test');
   });
 
   it('refuses while another solver execution is starting or running, allows different challenges, and frees the slot after settlement or task.stop', async () => {
@@ -191,7 +185,6 @@ describe('single active domain-solver per challenge (role-compression design §3
     expect(stopped.state).toBe('stopped');
     await expect(assign('domain-solver', 'X')).resolves.toMatchObject({ challenge: 'X' });
     await expect(task('cx2', { subagent_type: 'domain-solver' })).resolves.toMatchObject({ allowed: true });
-    await service.stopAll('test');
   });
 
   it('refuses a cross-session resume of a solver while a different solver on the same challenge is active', async () => {
@@ -205,14 +198,12 @@ describe('single active domain-solver per challenge (role-compression design §3
     await expect(task('resume-2', { subagent_type: 'domain-solver', task_id: 'solver-1' })).resolves.toMatchObject({ allowed: true });
     // The resumed session itself is now running: the existing same-session rule still refuses a duplicate resume.
     await expect(task('resume-3', { subagent_type: 'domain-solver', task_id: 'solver-1' })).rejects.toThrow('denied: dispatch');
-    await service.stopAll('test');
   });
 
   it('turns off with 0', async () => {
-    const { service, inject, assign } = setup({ maxSolvers: 0 });
+    const { inject, assign } = setup({ maxSolvers: 0 });
     inject('other', 'domain-solver', 'X', 'running');
     await expect(assign('domain-solver', 'X')).resolves.toMatchObject({ challenge: 'X' });
-    await service.stopAll('test');
   });
 });
 
@@ -349,7 +340,6 @@ describe('Coordinator-only intake projection (role-compression design §3.1)', (
     const compact = body((await prepare('root', { placement: 'compacting', visibleVersion: changed.version })).text);
     expect(compact.mode).toBe('full');
     expect(compact.intake.challenges).toHaveLength(3);
-    await service.stopAll('test');
   });
 
   it('sends workbook delta and intake together when both change, and keeps the workbook within 8000 characters', async () => {
@@ -371,7 +361,6 @@ describe('Coordinator-only intake projection (role-compression design §3.1)', (
     // The workbook header carries the enriched submission facts too.
     const header = full.workbook.challenges.find((c: any) => c.challenge === 'X');
     expect(JSON.stringify(header)).toContain('oracle_first');
-    await service.stopAll('test');
   });
 
   it('never gives intake to the Recovery Critic', async () => {
@@ -385,12 +374,11 @@ describe('Coordinator-only intake projection (role-compression design §3.1)', (
     expect(critic.text).not.toContain('"intake"');
     const compact = await prepare('critic', { placement: 'compacting' });
     expect(body(compact.text)).not.toHaveProperty('intake');
-    await service.stopAll('test');
   });
 
   it('carries intake on the workbook-off Coordinator path, versioned by its digest', async () => {
     const judges = { X: judgeX() };
-    const { service, prepare } = setup({ workbook: false, judges, challenges: challenges() });
+    const { prepare } = setup({ workbook: false, judges, challenges: challenges() });
     const first = await prepare('root', { placement: 'chat.message', messageID: 'm1' });
     const full = body(first.text);
     expect(full).not.toHaveProperty('workbook');
@@ -401,7 +389,6 @@ describe('Coordinator-only intake projection (role-compression design §3.1)', (
     const changed = await prepare('root', { placement: 'chat.message', messageID: 'm3', visibleVersion: first.version });
     expect(changed.version).not.toBe(first.version);
     expect(body(changed.text).intake.challenges[0].submission_snapshot.remaining).toBe(2);
-    await service.stopAll('test');
   });
 });
 
@@ -455,7 +442,6 @@ describe('file laundering warning and refutation scope on recon.note (role-compr
     const entries = service.audit.filter(a => a.op === 'workbook.entry');
     expect(entries).toHaveLength(6);
     expect(entries.map(a => (a.detail as {tested_non_exec?: number}).tested_non_exec)).toEqual([1, 1, 0, 0, 0, undefined]);
-    await service.stopAll('test');
   });
 });
 

@@ -60,7 +60,6 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     expect(await note('solver-a', { slot: 'facts', text: 'service fact', evidence_refs: [httpRef], invalidates: [R.id] })).toHaveProperty('id');
     expect(await note('solver-a', { slot: 'hypotheses', status: 'supported', text: 'supported hypothesis', evidence_refs: [httpRef], invalidates: [R.id] })).toHaveProperty('id');
     await expect(note('recon', { slot: 'questions', text: 'q', invalidates: [R.id] })).rejects.toThrow(SLOT_REFUSAL);
-    store.close();
   });
 
   it('T02: validates raw array length before uniqueness, safe integers, same-write supersedes and stores sorted ids', async () => {
@@ -88,7 +87,6 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     const plain = await note('solver-a', { slot: 'facts', text: 'plain fact' });
     expect(store.allRecords('A', 'X').find(r => Number(r.id) === plain.id)!.note_json).not.toHaveProperty('invalidates');
     await expect(note('solver-a', { slot: 'facts', text: 'ok', colour: 'x' })).rejects.toThrow(/accepted fields: .*premises, invalidates$/);
-    store.close();
   });
 
   it('T03: validates target existence, challenge/run, kind, refutation shape, supersede state, self replay and cross-role sources', async () => {
@@ -140,7 +138,6 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     expect(live.find(e => e.id === reconRef.id)?.invalidated_by).toEqual([cross.id]);
     expect(live.find(e => e.id === reconHyp.id)?.invalidated_by).toEqual([cross.id]);
     expect(activeEntries(store.allRecords('A', 'X')).map(e => e.id)).not.toContain(reconRef.id);
-    store.close();
   });
 
   it('T06: keeps multiple live invalidating sources, restores on last supersede and never inherits invalidates', async () => {
@@ -176,7 +173,6 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     await note('solver-a', { slot: 'facts', text: 'source g2', evidence_refs: [httpRef], supersedes: G1.id });
     expect(byId(R2.id)?.invalidated_by).toBeUndefined();
     expect(activeEntries(store.allRecords('A', 'X')).map(e => e.id)).toContain(R2.id);
-    store.close();
   });
 
   it('T11: hand-seeded invalidates on candidate/questions/refuted sources are ignored and candidate text never enters Critic blocks', () => {
@@ -207,7 +203,6 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     const coordinator = coordinatorProjection(challenges, 30, (t: string) => t).view as any;
     expect(coordinator.challenges.find((c: any) => c.challenge === 'X')).not.toHaveProperty('invalidated_refutations');
     expect(JSON.stringify(coordinator)).not.toContain('SYNTH-CANDIDATE-BODY');
-    store.close();
   });
 
   it('T13: records() and planReconRead() fold relations from all same-challenge rows for restricted selectors', async () => {
@@ -245,7 +240,6 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     const Rnew = await note('solver-a', { slot: 'refuted', text: 'legacy new', scope: SCOPE, evidence_refs: [httpRef], premises: tested(httpRef), supersedes: Rold.id });
     expect(store.records('A', 'X', { ids: [Rold.id] }).records[0]).toMatchObject({ superseded_by: Rnew.id });
     expect(store.records('A', 'X', { ids: [Rold.id] }).records[0]).not.toHaveProperty('invalidated_by');
-    store.close();
   });
 
   it('T17: a legacy unscoped SQLite refutation is invalidated by a new exec fact without crashing while new refutations still require scope', async () => {
@@ -263,6 +257,5 @@ describe('V19 B2b: cross-slot invalidates writes, fold and full-challenge projec
     const view = workbookView(rows, 'domain-solver', HOST).view as any;
     expect(view.slots.refuted.map((e: any) => e.id)).not.toContain(legacy);
     await expect(note('solver-a', { slot: 'refuted', text: 'new unscoped refutation', premises: ASSUMED })).rejects.toThrow('require scope');
-    store.close();
   });
 });

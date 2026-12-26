@@ -60,7 +60,6 @@ describe('Recon investigation context (design §4)', () => {
     expect(seen).toEqual(ids);
     // Index cursors are the same tokens recon.read accepts.
     expect(store.records('A', 'X', {cursor: investigationView(store, 'A', 'X', {limit: 7}).coverage.next_cursor!}).records[0]!.id).toBe(ids[7]);
-    store.close();
   });
 
   it('projects every step without recency, decision or byte-budget selection', async () => {
@@ -81,7 +80,6 @@ describe('Recon investigation context (design §4)', () => {
       expect(step.status).not.toBe('running');
       if (step.kind === 'tool') { expect(step.args).toEqual(row.args_json); expect(step.result).toEqual(row.result_json); }
     }
-    store.close();
   });
 
   it('pages an oversized index mechanically and keeps earlier steps reachable', async () => {
@@ -96,7 +94,6 @@ describe('Recon investigation context (design §4)', () => {
     let cursor: string | undefined;
     do { const page = investigationView(store, 'A', 'X', {cursor, limit: 200}); reached.push(...page.index.map((e: any) => e.id)); cursor = page.coverage.next_cursor ?? undefined; } while (cursor);
     expect(reached).toEqual(ids);
-    store.close();
   });
 
   it('appends only the state delta relative to the visible version and skips the same version', async () => {
@@ -114,7 +111,6 @@ describe('Recon investigation context (design §4)', () => {
     expect(delta.index.coverage.total).toBe(6);
     // An unknown visible version (e.g. after compaction or restart) yields the full projection.
     expect(body((await prepare(service, 'recon', {messageID: 'u2', placement: 'chat.message', visibleVersion: 'unknown'})).text).mode).toBe('full');
-    store.close();
   });
 
   it('sends the experience block only when the presented lesson set changes; signals go to the audit', async () => {
@@ -140,7 +136,6 @@ describe('Recon investigation context (design §4)', () => {
     const last = [...detail!.values()].at(-1);
     expect(last!.experience_refs).toEqual(['lesson:L1@1', 'lesson:L2@1']);
     expect(last!.retrieval).toMatchObject({query: expect.any(String), signals: expect.any(Array)});
-    store.close();
   });
 
   it('blocks the outbound model request after a projection failure until a projection succeeds', async () => {
@@ -154,7 +149,6 @@ describe('Recon investigation context (design §4)', () => {
     await expect(service.handle('recon-b', 'model.call', {agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'b1', contextDeliveries: []})).resolves.toHaveProperty('maxOutputTokens');
     const ok = await prepare(service, 'recon', {messageID: 'u2', placement: 'chat.message'});
     await expect(service.handle('recon', 'model.call', {agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'u2', contextDeliveries: [{version: ok.version, placement: 'chat.message', messageID: 'u2'}]})).resolves.toHaveProperty('maxOutputTokens');
-    store.close();
   });
 
   it('product Pi extension hooks and host service: append-only, audited, isolated and fail-closed end to end', async () => {
@@ -167,52 +161,50 @@ describe('Recon investigation context (design §4)', () => {
         catch (error) { return new RawReply(403, JSON.stringify({ error: String((error as Error).message) })); }
       }
     });
-    try {
-      await h.start('recon', 'recon'); await h.start('recon-b', 'recon');
-      // The context block the message port appends as a suffix to the outgoing user message.
-      const message = async (sessionID: string, id: string) => {
-        const accepted = await h.messages.onIncomingMessage(sessionID, { agent: 'recon', messageID: id, parts: [{ type: 'text', text: 'dispatch' }], synthetic: false });
-        expect(accepted.suffix).toHaveLength(1);
-        return accepted.suffix[0]!;
-      };
-      const appended = await message('recon', 'u1');
-      expect(body(appended)).toMatchObject({mode: 'full', index: {coverage: {total: 3, complete: true}}});
-      // The time facts are in the text actually appended to the outbound message, not only in hook results.
-      // The investigationFixture execution has no dispatch time, so elapsed is unknown (null) while the call count is known (0).
-      expect(body(appended).state.budget).toEqual(expect.objectContaining({remaining_min: expect.any(Number), turn_elapsed_min: null, turn_model_calls: 0}));
-      seed(store, 1, 16, 'job');
-      const toolOutput = await h.emit('tool_result', 'recon', { toolName: 'ctf_workspace_read', toolCallId: 'c1', input: {}, content: [{ type: 'text', text: 'native' }], details: {}, isError: false });
-      expect(toolOutput.content[0]).toEqual({type: 'text', text: 'native'});
-      const delta = toolOutput.content.slice(1).map((part: { type: string; text?: string }) => part.text ?? '').join('\n');
-      expect(body(delta)).toMatchObject({mode: 'delta', index: {entries: [expect.objectContaining({session_id: 'job'})]}});
-      // The next admitted model request consumes both pending projections and books them as presented.
-      await h.gate.beforeModelCall('recon', { requestKind: 'primary', attempt: 0, providerID: 'stub', modelID: 'scripted', messageID: 'u1',
-        requestMessageIDs: ['u1'], engineMaxTokens: 1000, requestMaxTokensObserved: 1000 });
-      await h.flush('recon');
-      const presented = service.audit.filter(a => a.op === 'context.presented').map(a => a.detail as any);
-      expect(presented.map(d => [d.placement, d.mode, d.sha256, d.bytes])).toEqual([
-        ['chat.message', 'full', createHash('sha256').update(appended).digest('hex'), Buffer.byteLength(appended)],
-        ['tool.execute.after', 'delta', createHash('sha256').update(delta).digest('hex'), Buffer.byteLength(delta)]]);
-      // Session B sees its own full projection regardless of A's visible version.
-      expect(body(await message('recon-b', 'b1')).mode).toBe('full');
-      // Ordinary request messages are not touched by the context hook even with Recon tools enabled.
-      const history = [{role: 'user', content: [{type: 'text', text: 'dispatch\n\n' + appended}]}];
-      const snapshot = structuredClone(history);
-      expect(await h.emit('context', 'recon', { messages: history }, { branch: [] })).toBeUndefined();
-      expect(history).toEqual(snapshot);
-      // Projection failure: the hook reports an error result and the next outbound message is refused, only for that session.
-      store.db.exec('ALTER TABLE recon_turns RENAME TO recon_turns_hidden');
-      const failed = await h.emit('tool_result', 'recon', { toolName: 'ctf_workspace_read', toolCallId: 'c2', input: {}, content: [{ type: 'text', text: 'native' }], details: {}, isError: false });
-      expect(failed).toMatchObject({isError: true});
-      await expect(h.messages.onIncomingMessage('recon', { agent: 'recon', messageID: 'u2', parts: [{ type: 'text', text: 'dispatch' }], synthetic: false })).rejects.toThrow();
-      await expect(h.messages.onIncomingMessage('recon-b', { agent: 'recon', messageID: 'b1', parts: [{ type: 'text', text: 'dispatch' }], synthetic: false })).resolves.toMatchObject({suffix: [expect.any(String)]});
-      store.db.exec('ALTER TABLE recon_turns_hidden RENAME TO recon_turns');
-    } finally { store.close(); }
+    await h.start('recon', 'recon'); await h.start('recon-b', 'recon');
+    // The context block the message port appends as a suffix to the outgoing user message.
+    const message = async (sessionID: string, id: string) => {
+      const accepted = await h.messages.onIncomingMessage(sessionID, { agent: 'recon', messageID: id, parts: [{ type: 'text', text: 'dispatch' }], synthetic: false });
+      expect(accepted.suffix).toHaveLength(1);
+      return accepted.suffix[0]!;
+    };
+    const appended = await message('recon', 'u1');
+    expect(body(appended)).toMatchObject({mode: 'full', index: {coverage: {total: 3, complete: true}}});
+    // The time facts are in the text actually appended to the outbound message, not only in hook results.
+    // The investigationFixture execution has no dispatch time, so elapsed is unknown (null) while the call count is known (0).
+    expect(body(appended).state.budget).toEqual(expect.objectContaining({remaining_min: expect.any(Number), turn_elapsed_min: null, turn_model_calls: 0}));
+    seed(store, 1, 16, 'job');
+    const toolOutput = await h.emit('tool_result', 'recon', { toolName: 'ctf_workspace_read', toolCallId: 'c1', input: {}, content: [{ type: 'text', text: 'native' }], details: {}, isError: false });
+    expect(toolOutput.content[0]).toEqual({type: 'text', text: 'native'});
+    const delta = toolOutput.content.slice(1).map((part: { type: string; text?: string }) => part.text ?? '').join('\n');
+    expect(body(delta)).toMatchObject({mode: 'delta', index: {entries: [expect.objectContaining({session_id: 'job'})]}});
+    // The next admitted model request consumes both pending projections and books them as presented.
+    await h.gate.beforeModelCall('recon', { requestKind: 'primary', attempt: 0, providerID: 'stub', modelID: 'scripted', messageID: 'u1',
+      requestMessageIDs: ['u1'], engineMaxTokens: 1000, requestMaxTokensObserved: 1000 });
+    await h.flush('recon');
+    const presented = service.audit.filter(a => a.op === 'context.presented').map(a => a.detail as any);
+    expect(presented.map(d => [d.placement, d.mode, d.sha256, d.bytes])).toEqual([
+      ['chat.message', 'full', createHash('sha256').update(appended).digest('hex'), Buffer.byteLength(appended)],
+      ['tool.execute.after', 'delta', createHash('sha256').update(delta).digest('hex'), Buffer.byteLength(delta)]]);
+    // Session B sees its own full projection regardless of A's visible version.
+    expect(body(await message('recon-b', 'b1')).mode).toBe('full');
+    // Ordinary request messages are not touched by the context hook even with Recon tools enabled.
+    const history = [{role: 'user', content: [{type: 'text', text: 'dispatch\n\n' + appended}]}];
+    const snapshot = structuredClone(history);
+    expect(await h.emit('context', 'recon', { messages: history }, { branch: [] })).toBeUndefined();
+    expect(history).toEqual(snapshot);
+    // Projection failure: the hook reports an error result and the next outbound message is refused, only for that session.
+    store.db.exec('ALTER TABLE recon_turns RENAME TO recon_turns_hidden');
+    const failed = await h.emit('tool_result', 'recon', { toolName: 'ctf_workspace_read', toolCallId: 'c2', input: {}, content: [{ type: 'text', text: 'native' }], details: {}, isError: false });
+    expect(failed).toMatchObject({isError: true});
+    await expect(h.messages.onIncomingMessage('recon', { agent: 'recon', messageID: 'u2', parts: [{ type: 'text', text: 'dispatch' }], synthetic: false })).rejects.toThrow();
+    await expect(h.messages.onIncomingMessage('recon-b', { agent: 'recon', messageID: 'b1', parts: [{ type: 'text', text: 'dispatch' }], synthetic: false })).resolves.toMatchObject({suffix: [expect.any(String)]});
+    store.db.exec('ALTER TABLE recon_turns_hidden RENAME TO recon_turns');
   });
 
   it('budget carries whole-minute time facts and per-turn model calls of the running execution only', async () => {
     for (const mode of ['background', 'sync'] as const) {
-      const {store, service} = investigationFixture();
+      const {service} = investigationFixture();
       const s = internalsOf(service), t = Date.now();
       s.options.expiresAt = t + 21.5 * 60000;
       for (const id of ['recon', 'recon-b']) Object.assign(s.executions.get(`ex-${id}`)!, {mode, dispatchedAt: t - 3.5 * 60000});
@@ -236,7 +228,6 @@ describe('Recon investigation context (design §4)', () => {
       expect(await budget('recon')).toMatchObject({remaining_min: 21, turn_elapsed_min: null, turn_model_calls: null});
       s.executions.set('ex-recon-3', {...s.executions.get('ex-recon-b'), ref: 'ex-recon-3'} as never);
       expect(await budget('recon-b')).toMatchObject({turn_elapsed_min: null, turn_model_calls: null});
-      store.close();
     }
   });
 });
@@ -337,11 +328,10 @@ describe('index summary projection', () => {
     // The same repeat is not announced again by the next delta.
     const later = body((await prepare(service, 'solver-a', {placement: 'tool.execute.after', callID: 't2', visibleVersion: (await prepare(service, 'solver-a', {placement: 'tool.execute.after', callID: 't1b', visibleVersion: first.version})).version})).text ?? HEADER + '{}');
     expect(later.repeats).toBeUndefined();
-    store.close();
   });
 
   it('another session\'s new steps reach the delta only as a summary change, never as index entries', async () => {
-    const {store, service, step} = indexSummaryFixture();
+    const {service, step} = indexSummaryFixture();
     step('solver-a', 'workspace.read', {path: 'work/a'});
     const first = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'chat.message'});
     step('recon', 'workspace.read', {path: 'work/b'});
@@ -349,13 +339,12 @@ describe('index summary projection', () => {
     expect(next).not.toHaveProperty('index');
     expect(next.index_summary.total).toBe(2);
     expect(JSON.stringify(next)).not.toContain('work/b');
-    store.close();
   });
 });
 
 describe('workbook switched off', () => {
   it('injects no workbook, refuses slotted writes, keeps plain Recon notes, and gives the Coordinator sanitized intake only', async () => {
-    const {store, service, note} = indexSummaryFixture({index: 'summary', workbook: false});
+    const {service, note} = indexSummaryFixture({index: 'summary', workbook: false});
     const first = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'chat.message'});
     expect(body(first.text)).not.toHaveProperty('workbook');
     await expect(note('recon', {slot: 'facts', text: 'fact'})).rejects.toThrow('workbook disabled for this run');
@@ -368,7 +357,6 @@ describe('workbook switched off', () => {
     const coordPayload = body(coord.text);
     expect(coordPayload).not.toHaveProperty('workbook');
     expect(coordPayload.intake.challenges.map((c: any) => c.id)).toEqual(['X']);
-    store.close();
   });
 });
 
@@ -402,7 +390,7 @@ const traceV1Fixture = () => {
 describe('complete Recon trace', () => {
   it('migrates a real v1 store and labels legacy rows as not original-complete', () => {
     const path = traceV1Fixture();
-    const store = new ExperienceStore(path);
+    const store = openStore(path);
 
     expect(store.db.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 3 });
     expect(store.db.prepare("PRAGMA index_info('recon_scope')").all().map(row => row.name))
@@ -418,7 +406,6 @@ describe('complete Recon trace', () => {
     });
     expect(row.step_id).toMatch(/^[0-9a-f-]{36}$/);
     expect(row.sequence).toBe(1);
-    store.close();
   });
 
   it('preserves oversized tool args and result with reconstructable metadata', () => {
@@ -450,7 +437,6 @@ describe('complete Recon trace', () => {
       transformation: 'none',
     });
     expect(row.original_complete).toBe(true);
-    store.close();
   });
 
   it('marks redaction scope without presenting a sanitized payload as original-complete', () => {
@@ -472,7 +458,6 @@ describe('complete Recon trace', () => {
     expect(row.args_meta.original_size).toBeGreaterThan(row.args_meta.size);
     expect(row.result_meta).toMatchObject({ transformation: 'redacted', redactions: ['output'] });
     expect(row.original_complete).toBe(true);
-    store.close();
   });
 
   it('keeps cross-session order and monotonic terminal state across duplicate events', () => {
@@ -503,7 +488,6 @@ describe('complete Recon trace', () => {
     expect(rows[0]!.args_json).toEqual({ path: 'work/a' });
     expect(rows[0]!.status).toBe('completed');
     expect(rows[0]!.result_json).toEqual({ output: 'complete terminal' });
-    store.close();
   });
 
   it('exposes the same snapshot publication refs and completeness in the trace index', () => {
@@ -521,7 +505,6 @@ describe('complete Recon trace', () => {
       result_ref: 'artifact-1', result_sha256: publication.sha256, result_size: 32_000, result_complete: true,
     });
     expect(page.coverage.included_ids).toEqual([1]);
-    store.close();
   });
 });
 
@@ -555,7 +538,6 @@ describe('step recording for every challenge-bound solving role (design §3)',()
     expect(large.result_json).toMatchObject({ref:expect.any(String),originalComplete:true});
     expect(large.result_meta).toMatchObject({storage:'artifact',complete:true});
     expect(store.records('A','X').index.map(e=>e.role)).toEqual(rows.map(r=>r.role));
-    store.close();
   });
 
   it('records through tool.execute for a Solver too, and never trusts a model-supplied role',async()=>{
@@ -563,18 +545,17 @@ describe('step recording for every challenge-bound solving role (design §3)',()
     await service.handle('domain-solver','tool.execute',{tool:'workspace.write',callID:'w',messageID:'a1',args:{path:'work/n.txt',content:'synthetic',role:'recon'}});
     const [row]=store.allRecords('A','X');
     expect(row).toMatchObject({role:'domain-solver',tool:'workspace.write',status:'completed'});
-    store.close();
   });
 
   it('migrates a v2 store to v3 with role=recon on old rows, idempotently',() => {
     const path=join(cleanup.tempDir('solve-roles-v2-'),'m.sqlite');
-    const first=new ExperienceStore(path);
+    const first=openStore(path);
     first.start({run:'A',challenge:'X',session:'s',call:'c'},'workspace.read',{path:'work/a'});
     first.db.exec('ALTER TABLE recon_turns DROP COLUMN role;PRAGMA user_version=2');
     first.close();
     const raw=new DatabaseSync(path);expect(raw.prepare('PRAGMA table_info(recon_turns)').all().some((c:any)=>c.name==='role')).toBe(false);raw.close();
     for(let i=0;i<2;i++) {
-      const store=new ExperienceStore(path);
+      const store=openStore(path);
       expect(store.db.prepare('PRAGMA user_version').get()).toMatchObject({user_version:3});
       expect(store.allRecords('A','X').map(r=>r.role)).toEqual(['recon']);
       store.close();
@@ -595,7 +576,6 @@ describe('step recording for every challenge-bound solving role (design §3)',()
       await expect(service.handle(role,'tool.execute',{tool:'recon.read',callID:'read-'+role,args:{}})).rejects.toThrow('tool not permitted');
     // Reading the trace is not itself a step.
     expect(store.allRecords('A','X').map(r=>r.call_id)).toEqual(['r1','s1']);
-    store.close();
   });
 
   it('puts the recording role on every step-list line',() => {
@@ -606,7 +586,6 @@ describe('step recording for every challenge-bound solving role (design §3)',()
     const lines=prepared.step_list.lines.map(l=>l.split('|'));
     expect(lines.map(l=>l[1])).toEqual(sources.map(s=>s.ref));
     expect(lines.map(l=>l[2])).toEqual([...ROLES]);
-    store.close();
   });
 });
 
@@ -630,7 +609,6 @@ describe('event-first ordering keeps real arguments (r17)',()=>{
     await service.handle('recon','process.event',ev('d1',{status:'error',error:'denied before execute'}));
     const row=rowOf(store,'d1');
     expect(row.status).toBe('error');expect(row.args_meta).toMatchObject({complete:false});expect(row.original_complete).toBe(false);
-    store.close();
   });
   it('(c) event carrying input is saved as before, and a later start cannot overwrite complete args',async()=>{
     const {store,service}=eventFirstFixture();
@@ -638,7 +616,6 @@ describe('event-first ordering keeps real arguments (r17)',()=>{
     expect(rowOf(store,'e1')).toMatchObject({args_json:{path:'work/e.txt',content:'first'},original_complete:true});
     await service.handle('recon','tool.execute',{tool:'workspace.write',callID:'e1',messageID:'m-e1',args:{path:'work/e.txt',content:'second'}});
     expect(rowOf(store,'e1').args_json).toEqual({path:'work/e.txt',content:'first'});
-    store.close();
   });
   it('(d) >16 KiB args stay an artifact ref when the event came first, hash matches the bytes',async()=>{
     const {store,service}=eventFirstFixture();const big={path:'work/f.txt',content:'a'.repeat(40000)};
@@ -651,7 +628,6 @@ describe('event-first ordering keeps real arguments (r17)',()=>{
     do {const page=await internalsOf(service).publications.read('A','X',{ref:row.args_json.ref,...(cursor?{cursor}:{})});pages.push(Buffer.from(page.data,'base64'));cursor=page.nextCursor??undefined;} while(cursor);
     const bytes=Buffer.concat(pages);
     expect(createHash('sha256').update(bytes).digest('hex')).toBe(row.args_json.sha256);expect(row.args_meta.sha256).toBe(row.args_json.sha256);
-    store.close();
   });
   it('result and terminal monotonicity are unchanged by the backfill',async()=>{
     const {store,service}=eventFirstFixture();
@@ -659,7 +635,6 @@ describe('event-first ordering keeps real arguments (r17)',()=>{
     await service.handle('recon','tool.execute',{tool:'workspace.write',callID:'g1',messageID:'m-g1',args:{path:'work/g.txt',content:'x'}});
     const row=rowOf(store,'g1');
     expect(row).toMatchObject({status:'error',args_json:{path:'work/g.txt',content:'x'}});expect(row.result_json).toMatchObject({error:'cancelled'});
-    store.close();
   });
   it('pending event with input {} is a placeholder; tool.execute supplies the real args',async()=>{
     const {store,service}=eventFirstFixture();
@@ -667,13 +642,11 @@ describe('event-first ordering keeps real arguments (r17)',()=>{
     expect(rowOf(store,'p1')).toMatchObject({original_complete:false,args_meta:{complete:false}});
     await service.handle('recon','tool.execute',{tool:'workspace.write',callID:'p1',messageID:'m-p1',args:{path:'work/p.txt',content:'real'}});
     expect(rowOf(store,'p1')).toMatchObject({args_json:{path:'work/p.txt',content:'real'},original_complete:true,args_meta:{complete:true}});
-    store.close();
   });
   it('pending event with input {} is upgraded by a later running event carrying the real input',async()=>{
     const {store,service}=eventFirstFixture();
     await service.handle('recon','process.event',ev('p2',{status:'pending',input:{},raw:''}));
     await service.handle('recon','process.event',ev('p2',{status:'running',input:{path:'work/q.txt',content:'real'}}));
     expect(rowOf(store,'p2')).toMatchObject({args_json:{path:'work/q.txt',content:'real'},original_complete:true,args_meta:{complete:true}});
-    store.close();
   });
 });

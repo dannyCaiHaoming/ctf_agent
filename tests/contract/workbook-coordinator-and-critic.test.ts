@@ -27,11 +27,10 @@ describe('Coordinator workbook writes', () => {
       await expect(coordinatorNote(service, {challenge: 'X', ...args})).rejects.toThrow('can only write questions');
     await expect(note('recon', {challenge: 'X', slot: 'facts', text: 'recon names a challenge'})).rejects.toThrow('challenge is bound by the host');
     await expect(note('solver-a', {challenge: 'X', slot: 'facts', text: 'solver names a challenge'})).rejects.toThrow('challenge is bound by the host');
-    store.close();
   });
 
   it('supersedes any role\'s question; nobody else crosses roles; never across challenges or slots', async () => {
-    const {store, service, note} = fixture();
+    const {service, note} = fixture();
     const rq = await note('recon', {slot: 'questions', text: 'recon question'});
     const sq = await note('solver-a', {slot: 'questions', text: 'solver question'});
     await expect(coordinatorNote(service, {challenge: 'X', slot: 'questions', text: 'recon question answered', status: 'answered', supersedes: rq.id})).resolves.toHaveProperty('id');
@@ -41,7 +40,6 @@ describe('Coordinator workbook writes', () => {
     const fact = await note('recon', {slot: 'facts', text: 'recon fact'});
     await expect(coordinatorNote(service, {challenge: 'X', slot: 'questions', text: 'fact as question', supersedes: fact.id})).rejects.toThrow();
     await expect(coordinatorNote(service, {challenge: 'Y', slot: 'questions', text: 'cross challenge', supersedes: cq.id})).rejects.toThrow('workbook entry of this challenge');
-    store.close();
   });
 });
 
@@ -53,11 +51,10 @@ describe('Coordinator workbook view', () => {
     store.addRedactions(['later-secret-value-4455']);
     const {projection} = await coordinatorView(service);
     for (const leaked of [RUN_SECRET, 'flag{synthetic}', 'later-secret-value-4455', 'session=abc', 'tok123']) expect(projection.text).not.toContain(leaked);
-    store.close();
   });
 
   it('presents whitelisted fields only: one-line facts, no candidate text, no scope, index or state', async () => {
-    const {store, service, note} = fixture();
+    const {service, note} = fixture();
     const fact = await note('recon', {slot: 'facts', text: 'f'.repeat(200), scope: 'scope stays out'});
     await note('recon', {slot: 'hypotheses', text: 'h'.repeat(250), status: 'open'});
     await note('solver-a', {slot: 'candidate', text: 'candidate text must not reach the coordinator'});
@@ -75,7 +72,6 @@ describe('Coordinator workbook view', () => {
     for (const key of ['index', 'recent', 'state', 'experience']) expect(payload).not.toHaveProperty(key);
     expect(x).toMatchObject({submission: expect.any(Object), packages: [], completions: [], executions: expect.objectContaining({'domain-solver': {total: 2, running: 2}})});
     expect(payload.workbook.remaining_min).toEqual(expect.any(Number));
-    store.close();
   });
 
   it('carries cleaned evidence refs with hypotheses, not with questions', async () => {
@@ -90,7 +86,6 @@ describe('Coordinator workbook view', () => {
     expect(hyp.evidence_refs[0]).toBe(ref);
     expect(projection.text).not.toContain(RUN_SECRET);
     expect(x.slots.questions.find((e: any) => e.id === q)).not.toHaveProperty('evidence_refs');
-    store.close();
   });
 
   it('omits an entry that cannot be assembled and keeps the others', async () => {
@@ -101,7 +96,6 @@ describe('Coordinator workbook view', () => {
     expect(section(payload, 'X').slots.facts.map((e: any) => e.id)).toEqual([good.id]);
     expect(payload.workbook.coverage.failed_ids).toEqual([bad]);
     expect(payload.workbook.coverage.failed_reasons[bad]).toBe('assembly_failed');
-    store.close();
   });
 
   it('a single challenge over the cap is never collapsed: short rows first, then only the oldest facts are omitted', async () => {
@@ -121,7 +115,6 @@ describe('Coordinator workbook view', () => {
     const shortQuestion = section(payload, 'X').slots.questions.find((e: any) => coverage.short_ids.includes(e.id));
     expect(shortQuestion).toEqual({id: shortQuestion.id, role: 'recon'});
     expect(JSON.stringify(payload.workbook).length).toBeLessThanOrEqual(8000);
-    store.close();
   });
 
   it('keeps cleaned evidence refs on short hypothesis rows of the Coordinator view', () => {
@@ -152,13 +145,12 @@ describe('Coordinator workbook injection', () => {
     await expect(prepare(service, 'root', {messageID: 'cu2', placement: 'chat.message'})).rejects.toThrow();
     await expect(service.handle('root', 'model.call', {agent: 'coordinator', provider: 'stub', model: 'scripted', messageID: 'cu2', contextDeliveries: []})).rejects.toThrow(/context projection/);
     store.db.exec('ALTER TABLE recon_turns_hidden RENAME TO recon_turns');
-    store.close();
   });
 });
 
 describe('workbook entry-level delta', () => {
   it('sends far less than the whole workbook per change once the workbook is large', async () => {
-    const {store, service, note} = fixture();
+    const {service, note} = fixture();
     for (let i = 0; i < 15; i++) await note('recon', {slot: 'facts', text: `${i}:` + 'f'.repeat(250)});
     const first = await prepare(service, 'solver-a', {messageID: 'u1', placement: 'chat.message'});
     const fullChars = JSON.stringify(body(first.text).workbook).length;
@@ -166,7 +158,6 @@ describe('workbook entry-level delta', () => {
     const d = body((await prepare(service, 'solver-a', {placement: 'tool.execute.after', callID: 'x', visibleVersion: first.version})).text).workbook;
     expect(d.upserted).toHaveLength(1);
     expect(JSON.stringify(d).length).toBeLessThan(fullChars / 5);
-    store.close();
   });
 });
 
@@ -256,7 +247,5 @@ describe('Recovery Critic read-only workbook view', () => {
     bindSession(noWbService, 'critic', 'recovery-critic');
     expect(await prepare(noWbService, 'critic', {messageID: 'cu-off', placement: 'chat.message'})).toEqual({});
 
-    noWbStore.close();
-    store.close();
   });
 });

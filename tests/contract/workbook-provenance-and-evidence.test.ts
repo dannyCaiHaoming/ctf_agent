@@ -48,7 +48,6 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     const byId = new Map(challenge(critic(store)).closed_questions.map((q: any) => [q.id, q.text]));
     expect(byId.get(whole)).toBe('w'.repeat(200));
     expect(byId.get(cut)).toBe('r'.repeat(199) + '…');
-    store.close();
   });
 
   it('is absent from the Coordinator view', async () => {
@@ -57,7 +56,6 @@ describe('Recovery Critic closed_questions (unverified-premise design §2, candi
     expect(challenge(critic(store))).toHaveProperty('closed_questions');
     expect(challenge(coordinator(store))).not.toHaveProperty('closed_questions');
     expect(JSON.stringify(coordinator(store).view)).not.toContain('closed_questions');
-    store.close();
   });
 });
 
@@ -148,11 +146,10 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(description('progress.read')).toContain('unreviewedRefutations');
 
     await service.stopAll('test');
-    store.close();
   });
 
   it('Gap 1: exposes cleaned, CRITIC_LINE-bounded scope on Critic full rows while keeping Coordinator whitelisted', async () => {
-    const {store, service, note} = fixture();
+    const {service, note} = fixture();
     withCritic(service);
     const factScope = `only checks header pair ${RUN_SECRET} ` + 's'.repeat(95);
     // Store-cleaned on write (SECRET at the 160-char scope cap expands to a longer marker): a scope beyond CRITIC_LINE is truncated at presentation.
@@ -196,7 +193,6 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(kx.slots.questions.find((e: any) => e.id === q.id)).not.toHaveProperty('scope');
 
     await service.stopAll('test');
-    store.close();
   });
 
   it('Gap 3: classifies evidence_refs provenance mechanically, records non-exec tested counts without blocking, and shows tested text only as Critic tested_premises', async () => {
@@ -264,7 +260,6 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(coord.projection.text).not.toContain('evidence_meta');
 
     await service.stopAll('test');
-    store.close();
   });
 });
 
@@ -536,6 +531,5 @@ describe('V19 B2b T04: invalidates requires host-classified http/job execution e
       const event = service.audit.find(a => a.op === 'workbook.entry' && (a.detail as { id?: number }).id === written.id);
       expect(event?.detail, label).toMatchObject({ invalidates: [R.id] });
     }
-    store.close();
   });
 });
