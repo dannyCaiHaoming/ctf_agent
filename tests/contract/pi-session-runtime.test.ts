@@ -287,7 +287,6 @@ const defaultRoles: Record<string, PiRoleDefinition> = {
 
 interface MakeRuntimeOptions {
   fake?: ReturnType<typeof createFakeHost>;
-  host?: PiHostExtensionRuntime;
   createHostExtension?: (hooks: PiEngineRuntime['sessionHooks']) => PiHostExtensionRuntime;
   roles?: Record<string, PiRoleDefinition>;
   reply?: ReplyHandler;
@@ -320,7 +319,7 @@ async function makeRuntime(options: MakeRuntimeOptions = {}) {
     ...(options.agentsFile !== undefined ? { agentsFile: options.agentsFile } : {}),
     ...(options.createHostExtension !== undefined
       ? { createHostExtension: options.createHostExtension }
-      : { hostExtension: options.host ?? fake.runtime }),
+      : { hostExtension: fake.runtime }),
     ...(options.retry !== undefined ? { retry: options.retry } : {}),
     ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
     ...(options.compactionRule !== undefined ? { compactionRule: options.compactionRule } : {}),
@@ -498,7 +497,7 @@ describe('PiEngineRuntime：deliverMessage / promptAsync', () => {
         return { suffix: ['SUFFIX-A', 'SUFFIX-B'] };
       },
     };
-    const { runtime, script } = await makeRuntime({ host: fake.runtime });
+    const { runtime, script } = await makeRuntime({ fake });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
     fake.state.setPending(root.id, 'chat_message');
 
@@ -552,7 +551,7 @@ describe('PiEngineRuntime：deliverMessage / promptAsync', () => {
         return { suffix: [] };
       },
     });
-    const { runtime, script } = await makeRuntime({ host: fake.runtime });
+    const { runtime, script } = await makeRuntime({ fake });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
     const input = { sessionID: root.id, messageID: 'msg_reject', parts: [{ type: 'text' as const, text: 'reject me' }] };
     await expect(runtime.session.promptAsync(input)).rejects.toThrow('denied: synthetic reject');
@@ -685,7 +684,7 @@ describe('PiEngineRuntime：settling 代管、abort 與重試', () => {
         return { suffix: [] };
       },
     });
-    const { runtime, script } = await makeRuntime({ host: fake.runtime });
+    const { runtime, script } = await makeRuntime({ fake });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
     targetID = root.id;
     await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
@@ -783,7 +782,7 @@ describe('PiEngineRuntime：settling 代管、abort 與重試', () => {
       },
     });
     setPending = fake.state.setPending;
-    const { runtime, script } = await makeRuntime({ host: fake.runtime });
+    const { runtime, script } = await makeRuntime({ fake });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
     await expect(runtime.deliverMessage(root.id, { messageID: 'msg_fail', text: 'fail' })).rejects.toThrow('denied: synthetic chat failure');
     expect(fail).toBe(false);
@@ -905,9 +904,7 @@ describe('PiEngineRuntime：身份、liveToolStates 與正規化', () => {
         : primary.shift() ?? { content: textContent('extra') },
     });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_1', text: 'first synthetic context line '.repeat(20) });
-    await until('first answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 1);
-    await waitIdle(runtime, root.id);
+    await firstHistoryTurn(runtime, root.id);
     await runtime.deliverMessage(root.id, { messageID: 'msg_2', text: 'second' });
     await until('recovered answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).some((m) => textOfMessage(m).includes('recovered')));
     await waitIdle(runtime, root.id);
@@ -972,46 +969,80 @@ function syntheticSubagentTool(getRuntime: () => PiEngineRuntime): ToolDefinitio
   };
 }
 
+interface DispatchScript {
+  child?: (context: TranscriptContext, turn: number) => ScriptReply;
+  /** 第一輪由工具派發，這個回呼從第二輪開始。 */
+  parent?: (context: TranscriptContext, turn: number) => ScriptReply;
+  dispatches?: readonly { id: string; prompt: string }[];
+}
+
+const childTask = [{ id: 'call_dispatch', prompt: 'child task' }];
+const gatedChild = (gate: Promise<unknown>, text = 'child done') =>
+  (_context: TranscriptContext, turn: number): ScriptReply => ({ content: textContent(text), gate: turn === 1 ? gate : undefined });
+
+function dispatchReplies({ child, parent, dispatches = [{ id: 'call_dispatch_0', prompt: 'child task' }] }: DispatchScript): ReplyHandler {
+  let parentCalls = 0, childCalls = 0;
+  return (context) => {
+    if (requestText(context).includes('Solver role.')) return child ? child(context, ++childCalls) : { content: textContent('child report') };
+    if (++parentCalls === 1) {
+      return {
+        content: toolCallContent(...dispatches.map(({ id, prompt }) => ({
+          id, name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt },
+        }))),
+        stopReason: 'toolUse',
+      };
+    }
+    return parent ? parent(context, parentCalls)
+      : { content: textContent(lastUserText(context).includes('<background-result') ? 'saw notice' : 'parent idle') };
+  };
+}
+
+/** 建立後才由案例呼叫 start，讓攔截器能在第一則訊息前綁定父 session。 */
+async function dispatchFlow(options: DispatchScript & Omit<MakeRuntimeOptions, 'reply' | 'fake'> = {}) {
+  const { fakeOptions, child, parent, dispatches, ...rest } = options;
+  const made = await makeRuntime({
+    ...rest,
+    fakeOptions: {
+      ...fakeOptions,
+      extensionFactory: (pi) => {
+        pi.registerTool(syntheticSubagentTool(() => made.runtime));
+        return fakeOptions?.extensionFactory?.(pi);
+      },
+    },
+    reply: dispatchReplies({ child, parent, dispatches }),
+  });
+  const root = (await made.runtime.session.create({ agent: 'coordinator' })).data;
+  return { ...made, root, start: () => made.runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' }) };
+}
+
+const onlyChild = async (runtime: PiEngineRuntime, rootID: string) => {
+  await until('child exists', async () => (await runtime.session.children({ sessionID: rootID })).data.length === 1);
+  return (await runtime.session.children({ sessionID: rootID })).data[0]!;
+};
+
 describe('PiEngineRuntime：subagent 背景派發與喚醒', () => {
   it('背景派發：立即返回、child 建立與標題、父 liveToolStates 早於 tool.after、child settle 後 synthetic 喚醒父', async () => {
     const childGate = deferred();
-    let runtimeRef!: PiEngineRuntime;
-    let rootID = '';
     let childID = '';
     let parentMessagesAtChildChat: Awaited<ReturnType<PiEngineRuntime['session']['messages']>>['data'] | undefined;
-    let childCalls = 0;
-    let parentCalls = 0;
-    const fake = createFakeHost({
-      extensionFactory: (pi) => { pi.registerTool(syntheticSubagentTool(() => runtimeRef)); },
-      messagePort: async (sessionID, message) => {
-        if (sessionID !== rootID && childID === '') {
-          childID = sessionID;
-          parentMessagesAtChildChat = (await runtimeRef.session.messages({ sessionID: rootID })).data;
-        }
-        if (message.synthetic && message.parts[0]?.text.includes('<background-result')) {
-          return { suffix: ['[CTF host result facts] synthetic completion'] };
-        }
-        return { suffix: [] };
+    const { runtime, script, root, start } = await dispatchFlow({
+      dispatches: childTask,
+      child: gatedChild(childGate.promise, 'child report'),
+      parent: context => ({ content: textContent(requestText(context).includes('<background-result') ? 'saw notice' : 'parent idle') }),
+      fakeOptions: {
+        messagePort: async (sessionID, message) => {
+          if (sessionID !== root.id && childID === '') {
+            childID = sessionID;
+            parentMessagesAtChildChat = (await runtime.session.messages({ sessionID: root.id })).data;
+          }
+          if (message.synthetic && message.parts[0]?.text.includes('<background-result')) {
+            return { suffix: ['[CTF host result facts] synthetic completion'] };
+          }
+          return { suffix: [] };
+        },
       },
     });
-    const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
-      reply: (context) => {
-        const text = requestText(context);
-        if (text.includes('Solver role.')) {
-          childCalls += 1;
-          return { content: textContent('child report'), gate: childCalls === 1 ? childGate.promise : undefined };
-        }
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_dispatch', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'child task' } }), stopReason: 'toolUse' };
-        if (text.includes('<background-result')) return { content: textContent('saw notice') };
-        return { content: textContent('parent idle') };
-      },
-    });
-    runtimeRef = runtime;
-    const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    rootID = root.id;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
+    await start();
     await until('child created and parent idle', async () =>
       (await runtime.session.children({ sessionID: root.id })).data.length === 1 &&
       (await runtime.session.status({})).data[root.id]?.type === 'idle');
@@ -1054,37 +1085,21 @@ describe('PiEngineRuntime：subagent 背景派發與喚醒', () => {
 
   it('續接同一 child 保留歷史；執行中 child 的第二則訊息與續接都被拒', async () => {
     const childGate = deferred();
-    let runtimeRef!: PiEngineRuntime;
     let childID = '';
-    let parentCalls = 0;
-    let childCalls = 0;
-    const fake = createFakeHost({
-      extensionFactory: (pi) => { pi.registerTool(syntheticSubagentTool(() => runtimeRef)); },
-    });
-    const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
-      reply: (context) => {
-        const text = requestText(context);
-        if (text.includes('Solver role.')) {
-          childCalls += 1;
-          if (childCalls === 1) return { content: textContent('first report'), gate: childGate.promise };
-          return { content: textContent('second report') };
-        }
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_dispatch', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'child task' } }), stopReason: 'toolUse' };
+    const { runtime, script, root, start } = await dispatchFlow({
+      dispatches: childTask,
+      child: (_, turn) => turn === 1 ? { content: textContent('first report'), gate: childGate.promise } : { content: textContent('second report') },
+      parent: (context, turn) => {
         if (lastUserText(context).includes('<background-result')) return { content: textContent('saw notices') };
-        if (parentCalls === 2) return { content: textContent('parent idle') };
-        if (parentCalls === 4) {
+        if (turn === 2) return { content: textContent('parent idle') };
+        if (turn === 4) {
           return { content: toolCallContent({ id: 'call_resume', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'follow-up', sessionID: childID } }), stopReason: 'toolUse' };
         }
         return { content: textContent('parent idle 2') };
       },
     });
-    runtimeRef = runtime;
-    const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
-    await until('child running', async () => (await runtime.session.children({ sessionID: root.id })).data.length === 1);
-    const child = (await runtime.session.children({ sessionID: root.id })).data[0]!;
+    await start();
+    const child = await onlyChild(runtime, root.id);
     childID = child.id;
     await waitIdle(runtime, root.id);
     expect((await runtime.session.status({})).data[child.id]).toEqual({ type: 'busy' });
@@ -1128,30 +1143,17 @@ describe('PiEngineRuntime：subagent 背景派發與喚醒', () => {
 
   it('child 完成時父忙碌：synthetic 以 steer 即時投遞並在同一次執行消化', async () => {
     const childGate = deferred();
-    let runtimeRef!: PiEngineRuntime;
-    let parentCalls = 0;
-    let childCalls = 0;
-    const fake = createFakeHost({ extensionFactory: (pi) => { pi.registerTool(syntheticSubagentTool(() => runtimeRef)); } });
-    const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
-      reply: (context) => {
-        const text = requestText(context);
-        if (text.includes('Solver role.')) {
-          childCalls += 1;
-          return { content: textContent('child done'), gate: childCalls === 1 ? childGate.promise : undefined };
-        }
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_dispatch', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'child task' } }), stopReason: 'toolUse' };
-        if (parentCalls === 2) return { content: toolCallContent({ id: 'call_wait', name: 'ctf_probe', arguments: { tag: 'wait', waitMs: 120 } }), stopReason: 'toolUse' };
-        if (text.includes('<background-result')) return { content: textContent('saw busy notice') };
+    const { runtime, script, root, start } = await dispatchFlow({
+      dispatches: childTask,
+      child: gatedChild(childGate.promise),
+      parent: (context, turn) => {
+        if (turn === 2) return { content: toolCallContent({ id: 'call_wait', name: 'ctf_probe', arguments: { tag: 'wait', waitMs: 120 } }), stopReason: 'toolUse' };
+        if (requestText(context).includes('<background-result')) return { content: textContent('saw busy notice') };
         return { content: textContent('parent done') };
       },
     });
-    runtimeRef = runtime;
-    const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
-    await until('child exists', async () => (await runtime.session.children({ sessionID: root.id })).data.length === 1);
-    const child = (await runtime.session.children({ sessionID: root.id })).data[0]!;
+    await start();
+    const child = await onlyChild(runtime, root.id);
     await until('parent tool waiting', async () => toolParts((await runtime.session.messages({ sessionID: root.id })).data).some((part) => part.callID === 'call_wait' && part.state.status === 'running'));
     childGate.resolve();
     await until('busy notice consumed', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).some((message) => textOfMessage(message).includes('saw busy notice')));
@@ -1166,35 +1168,15 @@ describe('PiEngineRuntime：subagent 背景派發與喚醒', () => {
   it('child 在父 settling 期間完成：通知由 registry 代管、status busy、解除後交給 Pi', async () => {
     const childGate = deferred();
     const park = parkInSettle();
-    let runtimeRef!: PiEngineRuntime;
-    let parentCalls = 0;
-    let childCalls = 0;
-    const fake = createFakeHost({
-      extensionFactory: (pi) => {
-        pi.registerTool(syntheticSubagentTool(() => runtimeRef));
-        return park.extensionFactory(pi);
-      },
+    const { runtime, script, root, start } = await dispatchFlow({
+      dispatches: childTask,
+      child: gatedChild(childGate.promise),
+      parent: context => ({ content: textContent(requestText(context).includes('<background-result') ? 'saw settled notice' : 'parent done') }),
+      fakeOptions: { extensionFactory: park.extensionFactory },
     });
-    const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
-      reply: (context) => {
-        const text = requestText(context);
-        if (text.includes('Solver role.')) {
-          childCalls += 1;
-          return { content: textContent('child done'), gate: childCalls === 1 ? childGate.promise : undefined };
-        }
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_dispatch', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'child task' } }), stopReason: 'toolUse' };
-        if (text.includes('<background-result')) return { content: textContent('saw settled notice') };
-        return { content: textContent('parent done') };
-      },
-    });
-    runtimeRef = runtime;
-    const root = (await runtime.session.create({ agent: 'coordinator' })).data;
     park.setTarget(root.id);
-    await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
-    await until('child exists', async () => (await runtime.session.children({ sessionID: root.id })).data.length === 1);
-    const child = (await runtime.session.children({ sessionID: root.id })).data[0]!;
+    await start();
+    const child = await onlyChild(runtime, root.id);
     await park.entered;
     const before = { calls: script.calls.length, status: (await runtime.session.status({})).data[root.id]?.type };
     childGate.resolve();
@@ -1214,28 +1196,13 @@ describe('PiEngineRuntime：subagent 背景派發與喚醒', () => {
 
   it('stopAll 與 abort 後不喚醒父、停止子；已停止的 session 拒絕送訊', async () => {
     const childGate = deferred();
-    let runtimeRef!: PiEngineRuntime;
-    let parentCalls = 0;
-    let childCalls = 0;
-    const fake = createFakeHost({ extensionFactory: (pi) => { pi.registerTool(syntheticSubagentTool(() => runtimeRef)); } });
-    const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
-      reply: (context) => {
-        const text = requestText(context);
-        if (text.includes('Solver role.')) {
-          childCalls += 1;
-          return { content: textContent('child done'), gate: childCalls === 1 ? childGate.promise : undefined };
-        }
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_dispatch', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'child task' } }), stopReason: 'toolUse' };
-        return { content: textContent('parent done') };
-      },
+    const { runtime, script, fake, root, start } = await dispatchFlow({
+      dispatches: childTask,
+      child: gatedChild(childGate.promise),
+      parent: () => ({ content: textContent('parent done') }),
     });
-    runtimeRef = runtime;
-    const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
-    await until('child exists', async () => (await runtime.session.children({ sessionID: root.id })).data.length === 1);
-    const child = (await runtime.session.children({ sessionID: root.id })).data[0]!;
+    await start();
+    const child = await onlyChild(runtime, root.id);
     await waitIdle(runtime, root.id);
     const beforeCalls = script.calls.length;
     await runtime.stopAll();
@@ -1260,8 +1227,6 @@ describe('PiEngineRuntime：真實 extension 接線與分類器', () => {
     let runtimeRef!: PiEngineRuntime;
     let rootID = '';
     let childID = '';
-    let parentCalls = 0;
-    let childCalls = 0;
     let parentMessagesAtChildChat: Awaited<ReturnType<PiEngineRuntime['session']['messages']>>['data'] | undefined;
     const handler: ControlHandler = async (call) => {
       if (call.operation === 'tool.before' && call.input.tool === 'subagent') return { allowed: true, taskDescription: subagentDescription };
@@ -1283,17 +1248,11 @@ describe('PiEngineRuntime：真實 extension 接線與分類器', () => {
     const { runtime, control, script } = await makeRealRuntime({
       handler,
       tools: ['recon.note'],
-      reply: (context) => {
-        const text = requestText(context);
-        if (text.includes('Solver role.')) {
-          childCalls += 1;
-          return { content: textContent('child report'), gate: childCalls === 1 ? childGate.promise : undefined };
-        }
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_dispatch', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'child task' } }), stopReason: 'toolUse' };
-        if (lastUserText(context).includes('<background-result')) return { content: textContent('saw real notice') };
-        return { content: textContent('parent waiting') };
-      },
+      reply: dispatchReplies({
+        dispatches: childTask,
+        child: gatedChild(childGate.promise, 'child report'),
+        parent: context => ({ content: textContent(lastUserText(context).includes('<background-result') ? 'saw real notice' : 'parent waiting') }),
+      }),
     });
     runtimeRef = runtime;
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
@@ -1353,9 +1312,7 @@ describe('PiEngineRuntime：真實 extension 接線與分類器', () => {
         : { content: textContent('answer') },
     });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_1', text: 'first synthetic context line '.repeat(20) });
-    await until('first answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 1);
-    await waitIdle(runtime, root.id);
+    await firstHistoryTurn(runtime, root.id);
     await runtime.deliverMessage(root.id, { messageID: 'msg_2', text: 'second' });
     await until('second answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 2);
     await waitIdle(runtime, root.id);
@@ -1372,27 +1329,14 @@ describe('PiEngineRuntime：真實 extension 接線與分類器', () => {
   });
 
   it('WP-0 #4 等價：child 直接路徑與工具步經 classifyChildResult 判 complete/stop', async () => {
-    let runtimeRef!: PiEngineRuntime;
-    let parentCalls = 0;
-    let childCalls = 0;
-    const fake = createFakeHost({ extensionFactory: (pi) => { pi.registerTool(syntheticSubagentTool(() => runtimeRef)); } });
-    const { runtime } = await makeRuntime({
-      host: fake.runtime,
-      reply: (context) => {
-        const text = requestText(context);
-        if (text.includes('Solver role.')) {
-          childCalls += 1;
-          if (childCalls === 1) return { content: toolCallContent({ id: 'call_child_tool', name: 'ctf_probe', arguments: { tag: 'child' } }), stopReason: 'toolUse' };
-          return { content: textContent('child final') };
-        }
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_dispatch', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'child task' } }), stopReason: 'toolUse' };
-        return { content: textContent('parent done') };
-      },
+    const { runtime, root, start } = await dispatchFlow({
+      dispatches: childTask,
+      child: (_, turn) => turn === 1
+        ? { content: toolCallContent({ id: 'call_child_tool', name: 'ctf_probe', arguments: { tag: 'child' } }), stopReason: 'toolUse' }
+        : { content: textContent('child final') },
+      parent: () => ({ content: textContent('parent done') }),
     });
-    runtimeRef = runtime;
-    const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
+    await start();
     await until('child completed and parent idle', async () => {
       const children = (await runtime.session.children({ sessionID: root.id })).data;
       if (children.length !== 1) return false;
@@ -1429,7 +1373,7 @@ describe('PiEngineRuntime：宿主壓縮與 overflow', () => {
     });
     let primaryCalls = 0;
     const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
+      fake,
       contextWindow: 10_000,
       compaction: { reserveTokens: 1_000, keepRecentTokens: 1 },
       reply: (context, call) => {
@@ -1443,12 +1387,7 @@ describe('PiEngineRuntime：宿主壓縮與 overflow', () => {
       },
     });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_1', text: 'first synthetic context line '.repeat(20) });
-    await until('first answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 1);
-    await waitIdle(runtime, root.id);
-    await runtime.deliverMessage(root.id, { messageID: 'msg_2', text: 'second synthetic context line '.repeat(20) });
-    await until('second answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 2);
-    await waitIdle(runtime, root.id);
+    await twoHistoryTurns(runtime, root.id);
     expect((await runtime.session.messages({ sessionID: root.id })).compactions).toEqual([]);
 
     events.length = 0;
@@ -1481,9 +1420,7 @@ describe('PiEngineRuntime：宿主壓縮與 overflow', () => {
         : primary.shift() ?? { content: textContent('unexpected') },
     });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_1', text: 'first synthetic context line '.repeat(20) });
-    await until('first answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 1);
-    await waitIdle(runtime, root.id);
+    await firstHistoryTurn(runtime, root.id);
     await runtime.deliverMessage(root.id, { messageID: 'msg_2', text: 'second' });
     await until('final error', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).some((m) => m.info.finish === 'error'));
     await waitIdle(runtime, root.id);
@@ -1511,12 +1448,7 @@ describe('PiEngineRuntime：宿主壓縮與 overflow', () => {
     const notSent = await runtime.session.compact({ sessionID: root.id, id: 'msg_compact_aborted' }, { signal: aborted.signal });
     expect(notSent.data).toEqual({ state: 'not_sent', id: 'msg_compact_aborted', reason: 'aborted' });
 
-    await runtime.deliverMessage(root.id, { messageID: 'msg_1', text: 'first synthetic context line '.repeat(20) });
-    await until('first answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 1);
-    await waitIdle(runtime, root.id);
-    await runtime.deliverMessage(root.id, { messageID: 'msg_2', text: 'second synthetic context line '.repeat(20) });
-    await until('second answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 2);
-    await waitIdle(runtime, root.id);
+    await twoHistoryTurns(runtime, root.id);
     const before = script.calls.filter((call) => call.isSummary).length;
     const once = await runtime.session.compact({ sessionID: root.id, id: 'msg_compact_1' });
     expect(once.data).toEqual({ state: 'enqueued', id: 'msg_compact_1' });
@@ -1538,12 +1470,7 @@ describe('PiEngineRuntime：宿主壓縮與 overflow', () => {
         : { content: textContent('answer') },
     });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_1', text: 'first synthetic context line '.repeat(20) });
-    await until('first answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 1);
-    await waitIdle(runtime, root.id);
-    await runtime.deliverMessage(root.id, { messageID: 'msg_2', text: 'second synthetic context line '.repeat(20) });
-    await until('second answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 2);
-    await waitIdle(runtime, root.id);
+    await twoHistoryTurns(runtime, root.id);
 
     const compacting = runtime.session.compact({ sessionID: root.id, id: 'msg_compact_hang' });
     await until('summary started', () => fake.state.compactionSignals.length === 1 && script.calls.some((call) => call.isSummary));
@@ -1577,17 +1504,12 @@ describe('PiEngineRuntime：宿主壓縮與 overflow', () => {
       },
     });
     const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
+      fake,
       compaction: { reserveTokens: 1_000, keepRecentTokens: 1 },
       reply: (context) => isSummaryRequest(context) ? { content: textContent('SUMMARY') } : { content: textContent('answer') },
     });
     const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_1', text: 'first synthetic context line '.repeat(20) });
-    await until('first answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 1);
-    await waitIdle(runtime, root.id);
-    await runtime.deliverMessage(root.id, { messageID: 'msg_2', text: 'second synthetic context line '.repeat(20) });
-    await until('second answer', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).length === 2);
-    await waitIdle(runtime, root.id);
+    await twoHistoryTurns(runtime, root.id);
 
     fake.state.setPending(root.id, 'compaction');
     const incomingBefore = fake.state.incoming.length;
@@ -1610,27 +1532,13 @@ describe('PiEngineRuntime：宿主壓縮與 overflow', () => {
 describe('PiEngineRuntime：subagent 中止與通知撤銷', () => {
   it('abort(parent) 同步停止子 session 且不喚醒父', async () => {
     const childGate = deferred();
-    let runtimeRef!: PiEngineRuntime;
-    let parentCalls = 0;
-    let childCalls = 0;
-    const fake = createFakeHost({ extensionFactory: (pi) => { pi.registerTool(syntheticSubagentTool(() => runtimeRef)); } });
-    const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
-      reply: (context) => {
-        if (requestText(context).includes('Solver role.')) {
-          childCalls += 1;
-          return { content: textContent('child done'), gate: childCalls === 1 ? childGate.promise : undefined };
-        }
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_dispatch', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'child task' } }), stopReason: 'toolUse' };
-        return { content: textContent('parent done') };
-      },
+    const { runtime, script, fake, root, start } = await dispatchFlow({
+      dispatches: childTask,
+      child: gatedChild(childGate.promise),
+      parent: () => ({ content: textContent('parent done') }),
     });
-    runtimeRef = runtime;
-    const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
-    await until('child exists', async () => (await runtime.session.children({ sessionID: root.id })).data.length === 1);
-    const child = (await runtime.session.children({ sessionID: root.id })).data[0]!;
+    await start();
+    const child = await onlyChild(runtime, root.id);
     await waitIdle(runtime, root.id);
     const callsBefore = script.calls.length;
     await runtime.session.abort({ sessionID: root.id });
@@ -1644,30 +1552,19 @@ describe('PiEngineRuntime：subagent 中止與通知撤銷', () => {
   });
 
   it('派發失敗撤銷通知：不喚醒父；之後 child 手動完成也不通知', async () => {
-    let runtimeRef!: PiEngineRuntime;
     let allowChild = false;
-    let rootID = '';
-    let parentCalls = 0;
-    const fake = createFakeHost({
-      extensionFactory: (pi) => { pi.registerTool(syntheticSubagentTool(() => runtimeRef)); },
-      messagePort: (sessionID) => {
-        if (sessionID !== rootID && !allowChild) throw new Error('denied: child chat refused');
-        return { suffix: [] };
+    const { runtime, script, fake, root, start } = await dispatchFlow({
+      dispatches: childTask,
+      child: () => ({ content: textContent('child done') }),
+      parent: () => ({ content: textContent('parent continued') }),
+      fakeOptions: {
+        messagePort: (sessionID) => {
+          if (sessionID !== root.id && !allowChild) throw new Error('denied: child chat refused');
+          return { suffix: [] };
+        },
       },
     });
-    const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
-      reply: (context) => {
-        if (requestText(context).includes('Solver role.')) return { content: textContent('child done') };
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_dispatch', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'child task' } }), stopReason: 'toolUse' };
-        return { content: textContent('parent continued') };
-      },
-    });
-    runtimeRef = runtime;
-    const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    rootID = root.id;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
+    await start();
     await until('parent continued and child idle', async () => {
       const children = (await runtime.session.children({ sessionID: root.id })).data;
       return children.length === 1 && (await runtime.session.status({})).data[root.id]?.type === 'idle' &&
@@ -1692,23 +1589,12 @@ describe('PiEngineRuntime：subagent 中止與通知撤銷', () => {
 
 describe('PiEngineRuntime：subagent 邊界', () => {
   it('短 child 在 deliver 返回前 settle：通知已預先登記，仍送達父一次', async () => {
-    let runtimeRef!: PiEngineRuntime;
-    let parentCalls = 0;
-    const fake = createFakeHost({ extensionFactory: (pi) => { pi.registerTool(syntheticSubagentTool(() => runtimeRef)); } });
-    const { runtime, script } = await makeRuntime({
-      host: fake.runtime,
-      reply: (context) => {
-        const text = requestText(context);
-        if (text.includes('Solver role.')) return { content: textContent('short child') };
-        parentCalls += 1;
-        if (parentCalls === 1) return { content: toolCallContent({ id: 'call_short', name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt: 'quick' } }), stopReason: 'toolUse' };
-        if (lastUserText(context).includes('<background-result')) return { content: textContent('saw short notice') };
-        return { content: textContent('parent idle') };
-      },
+    const { runtime, script, root, start } = await dispatchFlow({
+      dispatches: [{ id: 'call_short', prompt: 'quick' }],
+      child: () => ({ content: textContent('short child') }),
+      parent: context => ({ content: textContent(lastUserText(context).includes('<background-result') ? 'saw short notice' : 'parent idle') }),
     });
-    runtimeRef = runtime;
-    const root = (await runtime.session.create({ agent: 'coordinator' })).data;
-    await runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' });
+    await start();
     await until('short notice consumed', async () => assistantMessages((await runtime.session.messages({ sessionID: root.id })).data).some((m) => textOfMessage(m).includes('saw short notice')));
     await waitIdle(runtime, root.id);
     const messages = (await runtime.session.messages({ sessionID: root.id })).data;
@@ -1737,51 +1623,6 @@ const notices = async (runtime: PiEngineRuntime, sessionID: string) =>
 const isNotice = (message: IncomingMessage) => message.synthetic && (message.parts[0]?.text.includes('<background-result') ?? false);
 const failingPrompt = () => new Error('synthetic pi refusal');
 
-interface FlowOptions extends Omit<MakeRuntimeOptions, 'reply' | 'host' | 'fake'> {
-  /** child 第 n 次模型回應。 */
-  child?: (context: TranscriptContext, n: number) => ScriptReply;
-  /** 父的第一個回應派出的工作；省略時派一個。 */
-  dispatches?: readonly string[];
-}
-
-/** coordinator 第一個回應派 child；看到完成通知回 `saw notice`。child 預設回 `child report`。 */
-async function dispatchFlow(options: FlowOptions = {}) {
-  let runtimeRef!: PiEngineRuntime;
-  let parentCalls = 0;
-  let childCalls = 0;
-  const { child = () => ({ content: textContent('child report') }), dispatches = ['child task'], fakeOptions, ...rest } = options;
-  const made = await makeRuntime({
-    ...rest,
-    fakeOptions: {
-      ...fakeOptions,
-      extensionFactory: (pi) => {
-        pi.registerTool(syntheticSubagentTool(() => runtimeRef));
-        return fakeOptions?.extensionFactory?.(pi);
-      },
-    },
-    reply: (context) => {
-      if (requestText(context).includes('Solver role.')) { childCalls += 1; return child(context, childCalls); }
-      parentCalls += 1;
-      if (parentCalls === 1) {
-        return {
-          content: toolCallContent(...dispatches.map((prompt, index) => ({
-            id: `call_dispatch_${index}`, name: 'subagent', arguments: { agent: 'domain-solver', description: subagentDescription, prompt },
-          }))),
-          stopReason: 'toolUse',
-        };
-      }
-      return { content: textContent(lastUserText(context).includes('<background-result') ? 'saw notice' : 'parent idle') };
-    },
-  });
-  runtimeRef = made.runtime;
-  const root = (await made.runtime.session.create({ agent: 'coordinator' })).data;
-  return { ...made, root, start: () => made.runtime.deliverMessage(root.id, { messageID: 'msg_start', text: 'start' }) };
-}
-
-const onlyChild = async (runtime: PiEngineRuntime, rootID: string) => {
-  await until('child exists', async () => (await runtime.session.children({ sessionID: rootID })).data.length === 1);
-  return (await runtime.session.children({ sessionID: rootID })).data[0]!;
-};
 const noticeText = async (runtime: PiEngineRuntime, rootID: string) => {
   await until('notice answered', async () =>
     assistantMessages((await runtime.session.messages({ sessionID: rootID })).data).some((message) => textOfMessage(message).includes('saw notice')));
@@ -1810,12 +1651,17 @@ function failAfterRun(fail: (sessionID: string) => boolean) {
   });
 }
 
-async function twoHistoryTurns(runtime: PiEngineRuntime, rootID: string) {
-  for (const [index, messageID] of ['msg_1', 'msg_2'].entries()) {
-    await runtime.deliverMessage(rootID, { messageID, text: `synthetic context line ${index} `.repeat(20) });
-    await until(`answer ${index + 1}`, async () => assistantMessages((await runtime.session.messages({ sessionID: rootID })).data).length === index + 1);
-    await waitIdle(runtime, rootID);
-  }
+async function firstHistoryTurn(runtime: PiEngineRuntime, sessionID: string) {
+  await runtime.deliverMessage(sessionID, { messageID: 'msg_1', text: 'first synthetic context line '.repeat(20) });
+  await until('first answer', async () => assistantMessages((await runtime.session.messages({ sessionID })).data).length === 1);
+  await waitIdle(runtime, sessionID);
+}
+
+async function twoHistoryTurns(runtime: PiEngineRuntime, sessionID: string) {
+  await firstHistoryTurn(runtime, sessionID);
+  await runtime.deliverMessage(sessionID, { messageID: 'msg_2', text: 'second synthetic context line '.repeat(20) });
+  await until('second answer', async () => assistantMessages((await runtime.session.messages({ sessionID })).data).length === 2);
+  await waitIdle(runtime, sessionID);
 }
 
 describe('M1：顯式壓縮與送訊序列化', () => {
@@ -1826,7 +1672,11 @@ describe('M1：顯式壓縮與送訊序列化', () => {
       reply: (context) => isSummaryRequest(context) ? { content: textContent('SUMMARY'), gate: summaryGate.promise } : { content: textContent('answer') },
     });
     const root = (await made.runtime.session.create({ agent: 'coordinator' })).data;
-    await twoHistoryTurns(made.runtime, root.id);
+    for (const [index, messageID] of ['msg_1', 'msg_2'].entries()) {
+      await made.runtime.deliverMessage(root.id, { messageID, text: `synthetic context line ${index} `.repeat(20) });
+      await until(`answer ${index + 1}`, async () => assistantMessages((await made.runtime.session.messages({ sessionID: root.id })).data).length === index + 1);
+      await waitIdle(made.runtime, root.id);
+    }
     const compacting = made.runtime.session.compact({ sessionID: root.id, id: 'msg_compact' });
     await until('summary requested', () => made.script.calls.some((call) => call.isSummary));
     return { ...made, root, compacting, releaseSummary: () => summaryGate.resolve() };
@@ -2421,7 +2271,7 @@ describe('subagent 組合情境', () => {
   it('同一父訊息平行派發兩個 child：各自完成、各送一次帶自己回覆的通知', async () => {
     const childGate = deferred();
     const { runtime, script, events, root, start } = await dispatchFlow({
-      dispatches: ['task alpha', 'task beta'],
+      dispatches: [{ id: 'call_dispatch_0', prompt: 'task alpha' }, { id: 'call_dispatch_1', prompt: 'task beta' }],
       child: (context) => ({ content: textContent(`report for ${lastUserText(context)}`), gate: childGate.promise }),
     });
     await start();

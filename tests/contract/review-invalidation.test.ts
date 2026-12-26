@@ -34,11 +34,9 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
     return { n: Number(row.n), maxId: Number(row.maxId), maxSeq: Number(row.maxSeq) };
   };
   const telemetry = (service: ControlService) => internalsOf(service).executionTelemetry.get('ex-solver-a')?.workbookEntries ?? 0;
-  const close = async (f: ReturnType<typeof fixture>) => { await f.service.stopAll('test'); f.store.close(); };
 
   it('T05: legacy same-challenge decision and handoff rows sharing one call_id replay by matching kind; cross-challenge reuse still refuses', async () => {
-    const f = fixture();
-    const { service, store } = f;
+    const { service, store } = fixture();
     const insertRaw = (kind: 'decision' | 'handoff', note: Record<string, unknown>) => {
       const sequence = Number((store.db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', 'X') as { n: number }).n);
       const info = store.db.prepare(`INSERT INTO recon_turns(step_id,run_id,challenge_id,session_id,role,call_id,sequence,kind,note_json,status,original_complete,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'completed',1,?,?)`)
@@ -61,19 +59,21 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
     expect(() => store.note({ run: 'A', challenge: 'Y', session: 'recon', call: 'legacy-dual' }, { slot: 'facts', text: 'legacy dual decision' }, () => true))
       .toThrow('recon.note call_id was already used in a different challenge');
     expect({ rows: rowCount(), wb: wbCount() }).toEqual({ rows: rowsBefore, wb: wbBefore });
-    await close(f);
   });
 
   it('T05: refused invalidates writes, replay conflicts and missing call_ids leave zero side effects and consume no sequence', async () => {
-    const f = fixture();
-    const { service, store, note, call } = f;
+    const { service, store, note } = fixture();
     const httpRef = execRef(service);
     const R = await note('solver-a', refutation('valid refutation target', [httpRef]));
     const R2 = await note('solver-a', refutation('superseded refutation target', [httpRef]));
     const R2sup = await note('solver-a', { ...refutation('superseding refutation target', [httpRef]), supersedes: R2.id });
     const now = Date.now();
     const resetSpy = spyOnInternalPrototype('resetSolverStreak');
-    const before = { db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length, telemetry: telemetry(service), readiness: service.stopReadiness('X', now), audit: service.audit.length, resets: resetSpy.mock.calls.length };
+    const sideEffects = () => ({
+      db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length,
+      telemetry: telemetry(service), readiness: service.stopReadiness('X', now), resets: resetSpy.mock.calls.length
+    });
+    const before = sideEffects();
     const refusals: Array<[Record<string, unknown>, string]> = [
       [{ slot: 'facts', text: 'bad target fact', evidence_refs: [httpRef], invalidates: [999999] }, 'is not a workbook entry of this challenge'],
       [{ slot: 'facts', text: 'duplicate target fact', evidence_refs: [httpRef], invalidates: [R.id, R.id] }, 'invalidates must not contain duplicate entry ids'],
@@ -102,11 +102,11 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
     // Same call_id identical request is an idempotent replay; conflicts (remove/change/self) refuse with zero side effects.
     const replayArgs = { slot: 'facts', text: 'replay fact', evidence_refs: [httpRef], invalidates: [R.id] };
     const first = await service.handle('solver-a', 'tool.execute', { tool: 'recon.note', callID: 'replay-inv', messageID: 'rp-1', args: replayArgs }) as any;
-    const afterFirst = { db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length, telemetry: telemetry(service), readiness: service.stopReadiness('X', now), resets: resetSpy.mock.calls.length };
+    const afterFirst = sideEffects();
     const replay = await service.handle('solver-a', 'tool.execute', { tool: 'recon.note', callID: 'replay-inv', messageID: 'rp-2', args: replayArgs }) as any;
     expect(replay).toMatchObject({ id: first.id, sequence: first.sequence });
     expect(replay).not.toHaveProperty('replayed');
-    expect({ db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length, telemetry: telemetry(service), readiness: service.stopReadiness('X', now), resets: resetSpy.mock.calls.length }).toEqual(afterFirst);
+    expect(sideEffects()).toEqual(afterFirst);
     for (const [badArgs, message] of [
       [{ slot: 'facts', text: 'replay fact', evidence_refs: [httpRef] }, 'recon.note call_id was already used with different arguments'],
       [{ ...replayArgs, invalidates: [R2.id] }, 'recon.note call_id was already used with different arguments'],
@@ -114,7 +114,7 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
     ] as Array<[Record<string, unknown>, string]>) {
       await expect(service.handle('solver-a', 'tool.execute', { tool: 'recon.note', callID: 'replay-inv', messageID: 'rp-bad', args: badArgs }), message).rejects.toThrow(message);
     }
-    expect({ db: dbState(store), wb: service.audit.filter(a => a.op === 'workbook.entry').length, telemetry: telemetry(service), readiness: service.stopReadiness('X', now), resets: resetSpy.mock.calls.length }).toEqual({ db: afterFirst.db, wb: afterFirst.wb, telemetry: afterFirst.telemetry, readiness: afterFirst.readiness, resets: afterFirst.resets });
+    expect(sideEffects()).toEqual(afterFirst);
     // A blank or missing call_id is refused before any row is written.
     const rowsBeforeBlank = dbState(store).n;
     for (const callId of [undefined, '   ']) {
@@ -130,14 +130,11 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
     const plainOne = store.note(plainScope, { slot: 'facts', text: 'no call one' }, () => true) as { sequence: number };
     const plainTwo = store.note({ ...plainScope, call: '   ' }, { slot: 'facts', text: 'blank call two' }, () => true) as { sequence: number };
     expect(plainTwo.sequence).toBe(plainOne.sequence + 1);
-    void call;
-    await close(f);
   });
 
   it('T07: a model-written invalidates does not clear unreviewed_refutations, warnings or decisionFacts', async () => {
     {
-      const f = fixture();
-      const { service, store, note } = f;
+      const { service, store, note, call } = fixture();
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation('route refuted before any critic', [httpRef]));
       const F = await note('solver-a', { slot: 'facts', text: 'exec fact before any critic', evidence_refs: [httpRef], invalidates: [R.id] });
@@ -150,44 +147,28 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       const facts = internalsOf(service).decisionFacts(internalsOf(service).executions.get('ex-solver-a') as never);
       expect(typeof facts.unreviewedRefutations).toBe('number');
       expect(facts.unreviewedRefutations).toBe(1);
-      const warned = await f.call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X' });
+      const warned = await call('root', 'progress.note', { stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', challenge: 'X' });
       expect(warned.warnings.join('\n')).toContain(`unreviewed_refutations [${R.id}]`);
       expect(F).toHaveProperty('id');
-      await close(f);
     }
-    {
-      const f = fixture();
-      const { service, note, criticNote } = f;
+    for (const scenario of ['after triage', 'with unrelated review']) {
+      const { service, note, criticNote } = fixture();
       await criticNote({ route: 'continue', challenge: 'X', review_mode: 'triage', reviewed_ids: [] });
       const httpRef = execRef(service);
-      const R = await note('solver-a', refutation('route refuted after triage', [httpRef]));
-      const F = await note('solver-a', { slot: 'facts', text: 'exec fact after triage', evidence_refs: [httpRef], invalidates: [R.id] });
+      const R = await note('solver-a', refutation(`route refuted ${scenario}`, [httpRef]));
+      const F = await note('solver-a', { slot: 'facts', text: `exec fact ${scenario}`, evidence_refs: [httpRef], invalidates: [R.id] });
+      if (scenario === 'with unrelated review') {
+        await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [99999] });
+      }
       const readiness = service.stopReadiness('X');
-      expect(readiness.blockers.unreviewed_refutations).toBe(1);
-      expect(readiness.blockers.post_critic_entries).toBe(1);
-      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
-      expect(readiness.ids.post_critic_entries).toEqual([F.id]);
-      await close(f);
-    }
-    {
-      const f = fixture();
-      const { service, note, criticNote } = f;
-      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'triage', reviewed_ids: [] });
-      const httpRef = execRef(service);
-      const R = await note('solver-a', refutation('route refuted with unrelated review', [httpRef]));
-      const F = await note('solver-a', { slot: 'facts', text: 'exec fact with unrelated review', evidence_refs: [httpRef], invalidates: [R.id] });
-      await criticNote({ route: 'continue', challenge: 'X', review_mode: 'stop_review', reviewed_ids: [99999] });
-      const readiness = service.stopReadiness('X');
-      expect(readiness.blockers.unreviewed_refutations).toBe(1);
-      expect(readiness.blockers.post_critic_entries).toBe(1);
-      expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
-      expect(readiness.ids.post_critic_entries).toEqual([F.id]);
-      await close(f);
+      expect(readiness.blockers.unreviewed_refutations, scenario).toBe(1);
+      expect(readiness.blockers.post_critic_entries, scenario).toBe(1);
+      expect(readiness.ids.unreviewed_refutations, scenario).toEqual([R.id]);
+      expect(readiness.ids.post_critic_entries, scenario).toEqual([F.id]);
     }
     {
       // SQLite relation with a missing workbook.entry audit source fails closed: R stays unreviewed even after a Critic review of R.
-      const f = fixture();
-      const { service, store, note, criticNote } = f;
+      const { service, store, note, criticNote } = fixture();
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation('route with unaudited source', [httpRef]));
       const sourceId = insertRawFact(store, { slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
@@ -200,14 +181,12 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       readiness = service.stopReadiness('X');
       expect(readiness.blockers.unreviewed_refutations).toBe(1);
       expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
-      await close(f);
     }
   });
 
   it('T09: restoring a refutation after its last source is superseded requires a new review; partial source retirement reopens it too', async () => {
     for (const variant of ['legacy', 'source', 'both'] as const) {
-      const f = fixture();
-      const { service, note, criticNote } = f;
+      const { service, note, criticNote } = fixture();
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation(`restored route ${variant}`, [httpRef]));
       const F = await note('solver-a', { slot: 'facts', text: `source fact ${variant}`, evidence_refs: [httpRef], invalidates: [R.id] });
@@ -231,11 +210,9 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       const cleared = service.stopReadiness('X');
       expect(cleared.blockers.unreviewed_refutations, variant).toBe(0);
       expect(cleared.blockers.post_critic_entries, variant).toBe(0);
-      await close(f);
     }
     {
-      const f = fixture();
-      const { service, note, criticNote } = f;
+      const { service, note, criticNote } = fixture();
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation('partial source route', [httpRef]));
       const F1 = await note('solver-a', { slot: 'facts', text: 'source one', evidence_refs: [httpRef], invalidates: [R.id] });
@@ -255,13 +232,11 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       readiness = service.stopReadiness('X');
       expect(readiness.blockers.unreviewed_refutations).toBe(0);
       expect(readiness.blockers.post_critic_entries).toBe(0);
-      await close(f);
     }
   });
 
   it('T05: Coordinator same-challenge replay is idempotent, cross-challenge reuse refuses with zero side effects and sequence stays continuous', async () => {
-    const f = fixture();
-    const { service, store } = f;
+    const { service, store } = fixture();
     const dbCount = (challenge: string) => Number((store.db.prepare('SELECT COUNT(*) AS n FROM recon_turns WHERE run_id=? AND challenge_id=?').get('A', challenge) as { n: number }).n);
     const wbCount = () => service.audit.filter(a => a.op === 'workbook.entry').length;
     const coord = (callID: string, args: Record<string, unknown>) => service.handle('root', 'tool.execute', { tool: 'recon.note', callID, messageID: `coord-${callID}`, args }) as Promise<any>;
@@ -287,13 +262,11 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
     const nextX = await coord('coord-next-x', { challenge: 'X', slot: 'questions', text: 'next question on X' });
     expect(nextX.sequence).toBe(first.sequence + 1);
     expect(wbCount()).toBe(before.wb + 2);
-    await close(f);
   });
 
   it('T09: an unaudited source retired by an audited or unaudited replacement keeps the refutation unreviewed until a post-retirement review', async () => {
     {
-      const f = fixture();
-      const { service, store, note, criticNote } = f;
+      const { service, store, note, criticNote } = fixture();
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation('route with unaudited source retired by audit', [httpRef]));
       const sourceId = insertRawFact(store, { slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
@@ -316,11 +289,9 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       readiness = service.stopReadiness('X');
       expect(readiness.blockers.unreviewed_refutations).toBe(0);
       expect(readiness.blockers.post_critic_entries).toBe(0);
-      await close(f);
     }
     {
-      const f = fixture();
-      const { service, store, note, criticNote } = f;
+      const { service, store, note, criticNote } = fixture();
       const httpRef = execRef(service);
       const R = await note('solver-a', refutation('route with unaudited source retired unaudited', [httpRef]));
       const sourceId = insertRawFact(store, { slot: 'facts', text: 'unaudited source', invalidates: [R.id] });
@@ -330,7 +301,6 @@ describe('V19 B2b: invalidates stop blockers, review clearing, restoration and a
       expect(readiness.blockers.unreviewed_refutations).toBe(1);
       expect(readiness.ids.unreviewed_refutations).toEqual([R.id]);
       expect(internalsOf(service).auditProvenance('A', 'X', store.allRecords('A', 'X')).unreviewedRefutations).toContain(R.id);
-      await close(f);
     }
   });
 });

@@ -26,7 +26,7 @@ const fixture = (extra?: Record<string, unknown>, xTarget?: unknown) => createRe
 
 describe('C1: Critic review binds (challenge, reviewed_ids)', () => {
   it('two challenges, three claims: reviewing A on X clears only A; same-challenge B and other-challenge C stay; pre_critic_refs never crosses challenges', async () => {
-    const {service, note, criticNote, publishFile, store} = fixture();
+    const {service, note, criticNote, publishFile} = fixture();
     await note('recon', OPEN_QUESTION);
     await note('recon-y', OPEN_QUESTION);
     const refY = await publishFile('recon-y', 'y-scan');
@@ -64,12 +64,10 @@ describe('C1: Critic review binds (challenge, reviewed_ids)', () => {
     await criticNote({challenge: 'X', reviewed_ids: [a.id]});
     ({payload} = await view(service, 'root'));
     expect(section(payload, 'X').unreviewed_refutations).toEqual([e.id]);
-    await service.stopAll('test');
-    store.close();
   });
 
   it('validates challenge, reviewed_ids and required_checks; a challenge outside the run is refused; lists are deduplicated and sorted', async () => {
-    const {service, criticNote, store} = fixture();
+    const {service, criticNote} = fixture();
     await expect(criticNote({challenge: 'Z'})).rejects.toThrow('challenge outside run');
     await expect(criticNote({challenge: '   '})).rejects.toThrow('progress challenge');
     await expect(criticNote({challenge: 'x'.repeat(129)})).rejects.toThrow('progress challenge');
@@ -90,14 +88,12 @@ describe('C1: Critic review binds (challenge, reviewed_ids)', () => {
     expect(schemaKeys('progress.note')).toEqual(expect.arrayContaining(['challenge', 'reviewed_ids', 'required_checks']));
     expect(description('progress.read')).toContain('criticHistory');
     expect(description('progress.read')).toContain('stagnation');
-    await service.stopAll('test');
-    store.close();
   });
 });
 
 describe('C2: Critic structured view', () => {
   it('truncation at the 300/200/120-char boundaries never splits a 4-byte character into a lone surrogate', async () => {
-    const {service, note, store} = fixture();
+    const {service, note} = fixture();
     // Emoji at code points 118, 198 and 298 of the cleaned text (the last one reached through redaction inflation, since a stored text holds
     // at most 300 code units): the old code-unit slices would have cut each one in half.
     const wide = 'a'.repeat(118) + '\u{1F600}' + 'a'.repeat(79) + '\u{1F600}' + 'flag{} '.repeat(6) + 'aaa' + '\u{1F600}' + 'a'.repeat(20);
@@ -118,12 +114,10 @@ describe('C2: Critic structured view', () => {
       }
       expect(payload.workbook.coverage.truncated_ids).toContain(fact.id);
     }
-    await service.stopAll('test');
-    store.close();
   });
 
   it('worst case: dense facts/refutations with tested premises, supersedes, scopes, tests, protected entries and closures on two challenges keep the Coordinator view <= 8000 and the Critic view <= 12000 chars with no capacity_shortfall', async () => {
-    const {service, note, publishFile, store} = fixture();
+    const {service, note, publishFile} = fixture();
     const refX = await publishFile('recon', 'x-static');
     const refY = await publishFile('recon-y', 'y-static');
     const dense = (ref: string) => Array.from({length: 4}, (_, i) => ({statement: `tested premise ${i} `.padEnd(80, 't'), status: 'tested', refs: [ref]}));
@@ -180,14 +174,12 @@ describe('C2: Critic structured view', () => {
       expect(c.slots.hypotheses.filter((e: any) => e.status === 'open')).toHaveLength(8);
       expect(c.slots.candidate).toHaveLength(3);
     }
-    await service.stopAll('test');
-    store.close();
   });
 });
 
 describe('C3: progress.read criticHistory and required_checks', () => {
   it('keeps the newest 4 Critic notes per challenge with challenge, reviewed_ids and cleaned required_checks; latestCritic is unchanged', async () => {
-    const {service, call, criticNote, store} = fixture();
+    const {service, call, criticNote} = fixture();
     for (let i = 0; i < 5; i++) await criticNote({summary: `x review ${i}`, challenge: 'X', reviewed_ids: [i + 1], nextAction: `next ${i}`});
     // Y's reviews never push X's out of the history.
     for (let i = 0; i < 5; i++) await criticNote({summary: `y review ${i}`, challenge: 'Y'});
@@ -210,8 +202,6 @@ describe('C3: progress.read criticHistory and required_checks', () => {
     // The raw audit holds the cleaned checks too.
     const raw = JSON.stringify(service.audit.filter(r => r.op === 'progress.note'));
     expect(raw).not.toContain(RUN_SECRET);
-    await service.stopAll('test');
-    store.close();
   });
 });
 
@@ -251,8 +241,6 @@ describe('M4: host terminal facts in progress.md', () => {
     expect(report).not.toContain(RUN_SECRET);
     const decisionSection = report.slice(report.indexOf('## Coordinator 決策'), report.indexOf('## 能力缺口候選'));
     expect(decisionSection).toContain('challenge=`X`');
-    await service.stopAll('test');
-    store.close();
   });
 });
 
@@ -262,7 +250,7 @@ describe('P0-A: engineer dispatch requires an active proposed candidate', () => 
   const REASON = 'engineer requires an active proposed candidate in the challenge workbook; use recon or domain-solver for investigation';
 
   it('denies engineer without a candidate, allows it after a proposed candidate, denies again once withdrawn; recon and domain-solver unaffected', async () => {
-    const {service, note, store} = fixture();
+    const {service, note} = fixture();
     await expect(assign(service, 'engineer')).rejects.toThrow(REASON);
     await expect(assign(service, 'recon')).resolves.toBeDefined();
     // Single-active-solver guard blocks a second domain-solver on X while ex-solver-a is still running; settle it first to test engineer guard independence.
@@ -278,15 +266,11 @@ describe('P0-A: engineer dispatch requires an active proposed candidate', () => 
 
     await note('solver-a', {slot: 'candidate', text: 'synthetic candidate', status: 'withdrawn', supersedes: cand.id});
     await expect(assign(service, 'engineer')).rejects.toThrow(REASON);
-    await service.stopAll('test');
-    store.close();
   });
 
   it('the guard also applies on the ctf_challenge_assign tool.before path', async () => {
-    const {service, store} = fixture();
+    const {service} = fixture();
     await expect(service.handle('root', 'tool.before', {tool: 'ctf_challenge_assign', callID: 'b1', args: {role: 'engineer', challenge: 'X'}})).rejects.toThrow(REASON);
-    await service.stopAll('test');
-    store.close();
   });
 });
 
@@ -296,7 +280,7 @@ describe('M1/M3: progress.note skip_review_reason and non-blocking Coordinator w
     withoutStopNotice(call('root', 'progress.note', {stage: 'finalize', route: 'stop_and_report', summary: 'synthetic stop', ...args}));
 
   it('validates skip_review_reason (trimmed, 1..300) and keeps it redacted in the audit and progress.md', async () => {
-    const {root, service, call, store} = fixture();
+    const {root, service, call} = fixture();
     await expect(stop(call, {skip_review_reason: '   '})).rejects.toThrow('denied: invalid skip_review_reason');
     await expect(stop(call, {skip_review_reason: 'x'.repeat(301)})).rejects.toThrow('denied: invalid skip_review_reason');
     await expect(stop(call, {skip_review_reason: 42})).rejects.toThrow('denied: invalid skip_review_reason');
@@ -318,12 +302,10 @@ describe('M1/M3: progress.note skip_review_reason and non-blocking Coordinator w
     expect(decisions).toContain('跳過復核理由：budget exhausted');
     expect(report).not.toContain(RUN_SECRET);
     expect(readFileSync(join(dir, 'progress.jsonl'), 'utf8')).not.toContain(RUN_SECRET);
-    await service.stopAll('test');
-    store.close();
   });
 
   it('redirect with required_checks warns until the Coordinator writes a questions entry after the latest applicable Critic note', async () => {
-    const {service, call, criticNote, store} = fixture();
+    const {service, call, criticNote} = fixture();
     const redirect = (args: Record<string, unknown> = {}) => call('root', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'adopt', challenge: 'X', required_checks: ['check the scope'], ...args});
     await criticNote({challenge: 'X', required_checks: ['check the scope']});
     const warned = await redirect();
@@ -341,8 +323,6 @@ describe('M1/M3: progress.note skip_review_reason and non-blocking Coordinator w
     expect(await redirect()).not.toHaveProperty('warnings');
     await criticNote({challenge: 'X'});
     expect((await redirect()).warnings).toHaveLength(1);
-    await service.stopAll('test');
-    store.close();
   });
 });
 
@@ -351,11 +331,13 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
   async function dispatchFixture(challengeIds: string[] = ['X', 'Y']) {
     const root = temp.tempDir('redirect-resume-');
     const store = new ExperienceStore(join(root, 'experience.sqlite'), []);
+    temp.register(() => store.close());
     const agents = new Map<string, string>();
     const client = {session: {get: async ({sessionID}: any) => ({data: {id: sessionID, parentID: 'root', agent: agents.get(sessionID)}}), messages: async () => ({data: []}), children: async () => ({data: []}), abort: async () => ({data: true})}};
     const service = buildControlService({client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000,
       budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3},
       challenges: challengeIds.map(id => ({id, title: null, target: null, reachability: null, materials: [], materialsDir: join(root, `workspace/${id}/materials`)}))});
+    temp.register(() => service.stopAll('test'));
     for (const id of challengeIds) mkdirSync(join(root, `workspace/${id}/materials`), {recursive: true});
     service.bindRoot('root');
     bindSession(service, 'critic', 'recovery-critic');
@@ -375,8 +357,7 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
     const settle = (sid: string) => { for (const e of internalsOf(service).executions.values()) if (e.childID === sid) e.state = 'completed'; };
     const resume = (sid: string) => service.handle('root', 'tool.before', {tool: 'task', callID: `r${++n}`, args: {subagent_type: 'domain-solver', task_id: sid, background: true}}) as Promise<any>;
     const decide = (route: string, challenge?: string) => exec('root', 'progress.note', {stage: 'recovery', route, summary: 'synthetic decision', ...(challenge ? {challenge} : {})});
-    const cleanup = async () => { await service.stopAll('test'); store.close(); };
-    return {service, exec, register, dispatch, settle, resume, decide, cleanup};
+    return {service, exec, register, dispatch, settle, resume, decide};
   }
 
   it('multi-challenge: a redirect on X refuses resuming the older X solver only; a fresh solver is unaffected; the message stays under the plugin limit', async () => {
@@ -394,7 +375,6 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
     // A solver dispatched after the redirect resumes normally.
     await f.dispatch('sx2', 'X');
     expect(await f.resume('sx2')).toMatchObject({allowed: true});
-    await f.cleanup();
   });
 
   it('single-challenge: a legacy redirect without challenge applies; continue and a lone Critic redirect never lock', async () => {
@@ -411,7 +391,6 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
     await expect(f.resume('s1')).rejects.toThrow(MESSAGE);
     const denied = f.service.audit.filter(r => r.op === 'tool.before' && !r.allow).at(-1);
     expect(denied).toBeDefined();
-    await f.cleanup();
   });
 
   it('a session registered before the redirect but bound after it is still older and refused', async () => {
@@ -425,7 +404,6 @@ describe('M2: a Coordinator redirect retires older domain-solver sessions', () =
     bindSession(f.service, 'injected', 'domain-solver', 'X');
     internalsOf(f.service).dispatched.set('injected', {parent: 'root', role: 'domain-solver', background: true});
     expect(await f.resume('injected')).toMatchObject({allowed: true});
-    await f.cleanup();
   });
 });
 
@@ -572,7 +550,6 @@ describe('V19 B2a: refuted entries and hypotheses require their own non-blank sc
     const closures = refusedFixture.service.audit.filter(r => r.op === 'solver.closure');
     expect(closures).toHaveLength(1);
     expect(closures[0]?.detail).toMatchObject({trigger: 'stagnation', streak: 3, threshold: 3, challengeId: 'X', execution: 'ex-solver-a'});
-    await refusedFixture.service.stopAll('test');
 
     // Group 2: independent execution; a scoped refutation resets the streak, so two later identical outcomes stay below threshold.
     const scopedFixture = fixture({budget});
@@ -582,7 +559,6 @@ describe('V19 B2a: refuted entries and hypotheses require their own non-blank sc
     await scopedFixture.note('solver-a', {slot: 'refuted', text: 'scoped progress entry', scope: SCOPE, premises: assumed});
     await runTwice(scopedFixture);
     expect(scopedFixture.service.audit.filter(r => r.op === 'solver.closure')).toHaveLength(0);
-    await scopedFixture.service.stopAll('test');
   });
 
   it('T09: a missing scope is refused before the file-laundering warning, which remains for scoped file-only premises', async () => {

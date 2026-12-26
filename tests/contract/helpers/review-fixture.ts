@@ -13,9 +13,12 @@ const ROLES: Record<string, [string, string]> = {recon: ['recon', 'X'], 'solver-
 export function createReviewFixture(temp: TempCleanup, extra: Record<string, unknown> = {}, xTarget: unknown = null) {
   const root = temp.tempDir('role-review-'), materials = materialsIn(root);
   const store = new ExperienceStore(join(root, 'experience.sqlite'), [SECRET]);
+  // 依註冊反序先停服務，再關閉資料庫，斷言失敗也要清理。
+  temp.register(() => store.close());
   const service = createStubService(root, {experienceStore: store, expiresAt: Date.now() + 30 * 60000 + 30000,
     budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 3}, redactions: [RUN_SECRET],
     challenges: [{id: 'X', title: null, target: xTarget as never, reachability: null, materials: [], materialsDir: materials}, ...sharedChallenges(materials, ['Y'])], ...extra});
+  temp.register(() => service.stopAll('test'));
   service.bindRoot('root');
   for (const [id, [role, challenge]] of Object.entries(ROLES)) bindWorking(service, id, role, challenge);
   bindWorking(service, 'critic', 'recovery-critic');

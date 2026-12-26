@@ -151,18 +151,16 @@ describe('dep-prefetch security guards and parsers', () => {
       path: 'README.md',
       content: 'https://objectstorage.uk-london-1.oraclecloud.com/n/fake/a.tar.gz'
     }], 'arm64')).toEqual([]);
-    await expect(safeOfficialFetch('https://objectstorage.uk-london-1.oraclecloud.com/a.tar.gz', {
+    const runtimeFetchOptions = () => ({
       allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST),
       redirectHostPatterns: DEFAULT_RUNTIME_REDIRECT_ALLOWLIST,
       maxBytes: 64,
       dnsLookup: publicDns
-    })).rejects.toMatchObject({ reason: 'host_denied' });
+    });
+    await expect(safeOfficialFetch('https://objectstorage.uk-london-1.oraclecloud.com/a.tar.gz', runtimeFetchOptions())).rejects.toMatchObject({ reason: 'host_denied' });
 
     const oracleRedirected = await safeOfficialFetch('https://gds.oracle.com/download/a.tar.gz', {
-      allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST),
-      redirectHostPatterns: DEFAULT_RUNTIME_REDIRECT_ALLOWLIST,
-      maxBytes: 64,
-      dnsLookup: publicDns,
+      ...runtimeFetchOptions(),
       transport: async ({ url }) => {
         if (url.hostname === 'gds.oracle.com') {
           return { statusCode: 302, headers: { location: 'https://objectstorage.uk-london-1.oraclecloud.com/n/id/b/bin/o/a.tar.gz' }, chunks: [] };
@@ -173,10 +171,7 @@ describe('dep-prefetch security guards and parsers', () => {
     expect(Buffer.from(oracleRedirected).toString('utf8')).toBe('oracle-cloud-ok');
 
     await expect(safeOfficialFetch('https://gds.oracle.com/download/a.tar.gz', {
-      allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST),
-      redirectHostPatterns: DEFAULT_RUNTIME_REDIRECT_ALLOWLIST,
-      maxBytes: 64,
-      dnsLookup: publicDns,
+      ...runtimeFetchOptions(),
       transport: async ({ url }) => {
         if (url.hostname === 'gds.oracle.com') {
           return { statusCode: 302, headers: { location: 'https://objectstorage.uk-london-1.oraclecloud.com/n/id/o/a.tar.gz' }, chunks: [] };
@@ -186,10 +181,7 @@ describe('dep-prefetch security guards and parsers', () => {
     })).rejects.toMatchObject({ reason: 'host_denied' });
 
     await expect(safeOfficialFetch('https://gds.oracle.com/download/a.tar.gz', {
-      allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST),
-      redirectHostPatterns: DEFAULT_RUNTIME_REDIRECT_ALLOWLIST,
-      maxBytes: 64,
-      dnsLookup: publicDns,
+      ...runtimeFetchOptions(),
       transport: async () => ({ statusCode: 302, headers: { location: 'https://evil.oraclecloud.com/payload' }, chunks: [] })
     })).rejects.toMatchObject({ reason: 'host_denied' });
   });
@@ -307,15 +299,13 @@ describe('dep-prefetch security guards and parsers', () => {
       return hit;
     };
 
-    const recA = await prefetchDeps({
-      image: 'dummy',
-      materials: [{ challenge: 'c1', dir: work }],
-      cacheDir,
-      stateDir: stateA,
-      scan: async () => ({ poms: [{ challenge: 'c1', path: 'challenge.zip!app/pom.xml', content: challengePom }], texts: [], skipped: 0 }),
+    const prefetchMaven = (cacheDir: string, stateDir: string, path: string) => prefetchDeps({
+      image: 'dummy', materials: [{ challenge: 'c1', dir: work }], cacheDir, stateDir,
+      scan: async () => ({ poms: [{ challenge: 'c1', path, content: challengePom }], texts: [], skipped: 0 }),
       inspectArch: linuxArm64,
       fetch: mockFetch
     });
+    const recA = await prefetchMaven(cacheDir, stateA, 'challenge.zip!app/pom.xml');
 
     expect(recA.result).toBe('ready');
     expect(recA.maven.result).toBe('ready');
@@ -330,15 +320,7 @@ describe('dep-prefetch security guards and parsers', () => {
 
     // Second run uses verified local cache (zero fetches)
     const fetchesBefore = networkFetches;
-    const recB = await prefetchDeps({
-      image: 'dummy',
-      materials: [{ challenge: 'c1', dir: work }],
-      cacheDir,
-      stateDir: stateB,
-      scan: async () => ({ poms: [{ challenge: 'c1', path: 'pom.xml', content: challengePom }], texts: [], skipped: 0 }),
-      inspectArch: linuxArm64,
-      fetch: mockFetch
-    });
+    const recB = await prefetchMaven(cacheDir, stateB, 'pom.xml');
     expect(networkFetches).toBe(fetchesBefore);
     expect(recB.maven.cacheHits).toBe(6);
 
@@ -346,15 +328,7 @@ describe('dep-prefetch security guards and parsers', () => {
     const badCache = temp.tempDir('dep-bad-');
     files.set('https://repo1.maven.org/maven2/org/example/lib-b/4.5.6/lib-b-4.5.6.jar.sha1', Buffer.from('0'.repeat(40)));
     files.delete('https://repo1.maven.org/maven2/org/example/lib-b/4.5.6/lib-b-4.5.6.jar.sha256');
-    const recBad = await prefetchDeps({
-      image: 'dummy',
-      materials: [{ challenge: 'c1', dir: work }],
-      cacheDir: badCache,
-      stateDir: join(badCache, 'state'),
-      scan: async () => ({ poms: [{ challenge: 'c1', path: 'pom.xml', content: challengePom }], texts: [], skipped: 0 }),
-      inspectArch: linuxArm64,
-      fetch: mockFetch
-    });
+    const recBad = await prefetchMaven(badCache, join(badCache, 'state'), 'pom.xml');
     expect(recBad.result).toBe('failed');
     expect(recBad.maven.reason).toBe('checksum_mismatch');
     expect(recBad.mounts).toEqual([]);
@@ -380,17 +354,17 @@ describe('dep-prefetch security guards and parsers', () => {
     const state2 = join(work, 'state2');
     let fetched = 0;
 
-    const okRec = await prefetchDeps({
-      image: 'dummy',
-      materials: [{ challenge: 'c1', dir: work }],
-      cacheDir,
-      stateDir: state1,
+    const runtimeOptions = (stateDir: string) => ({
+      image: 'dummy', materials: [{ challenge: 'c1', dir: work }], cacheDir, stateDir,
       scan: async () => ({
         poms: [],
         texts: [{ challenge: 'c1', path: 'statement.md', content: 'Runtime: https://gds.oracle.com/download/graalvm-jdk-21_linux-aarch64_bin.tar.gz' }],
         skipped: 0
       }),
-      inspectArch: linuxArm64,
+      inspectArch: linuxArm64
+    });
+    const okRec = await prefetchDeps({
+      ...runtimeOptions(state1),
       fetch: async () => { fetched++; return Buffer.from('fake-tar-gz-bytes'); },
       unpack: async ({ destDir }) => {
         await mkdir(join(destDir, 'bin'), { recursive: true });
@@ -412,16 +386,7 @@ describe('dep-prefetch security guards and parsers', () => {
 
     // Second run uses cache
     const cachedRec = await prefetchDeps({
-      image: 'dummy',
-      materials: [{ challenge: 'c1', dir: work }],
-      cacheDir,
-      stateDir: state2,
-      scan: async () => ({
-        poms: [],
-        texts: [{ challenge: 'c1', path: 'statement.md', content: 'Runtime: https://gds.oracle.com/download/graalvm-jdk-21_linux-aarch64_bin.tar.gz' }],
-        skipped: 0
-      }),
-      inspectArch: linuxArm64,
+      ...runtimeOptions(state2),
       fetch: async () => { fetched++; return Buffer.from('should-not-refetch'); },
       unpack: async ({ destDir }) => { await mkdir(destDir, { recursive: true }); }
     });
@@ -431,16 +396,7 @@ describe('dep-prefetch security guards and parsers', () => {
     // Unpack failure cleans staged dest and leaves no mounts
     const badState = join(work, 'state-bad');
     const badRec = await prefetchDeps({
-      image: 'dummy',
-      materials: [{ challenge: 'c1', dir: work }],
-      cacheDir,
-      stateDir: badState,
-      scan: async () => ({
-        poms: [],
-        texts: [{ challenge: 'c1', path: 'statement.md', content: 'Runtime: https://gds.oracle.com/download/graalvm-jdk-21_linux-aarch64_bin.tar.gz' }],
-        skipped: 0
-      }),
-      inspectArch: linuxArm64,
+      ...runtimeOptions(badState),
       fetch: async () => Buffer.from('unused'),
       unpack: async ({ destDir }) => {
         await mkdir(destDir, { recursive: true });
@@ -459,6 +415,7 @@ describe('dep-prefetch security guards and parsers', () => {
   it('streams downloads to disk with Range/206 resume, fallback, 416 handling, and SSRF/size cleanup', async () => {
     const dir = temp.tempDir('dep-dl-');
     const allowlist = new Set(DEFAULT_RUNTIME_ALLOWLIST);
+    const resumeOptions = { allowlist, maxBytes: 1024, dnsLookup: publicDns };
     const fullBytes = Buffer.from('0123456789abcdefghij');
     const expectedSha = sha256(fullBytes);
 
@@ -505,9 +462,7 @@ describe('dep-prefetch security guards and parsers', () => {
     await writeFile(p2, fullBytes.subarray(0, 10));
     await writeFile(`${p2}.json`, JSON.stringify({ url: 'https://gds.oracle.com/b.tar.gz', etag: '"e2"', totalBytes: fullBytes.length }));
     const r2 = await safeOfficialDownloadToFile('https://gds.oracle.com/b.tar.gz', p2, {
-      allowlist,
-      maxBytes: 1024,
-      dnsLookup: publicDns,
+      ...resumeOptions,
       streamTransport: async ({ headers }) => {
         expect(headers.range).toBe('bytes=10-');
         return {
@@ -524,9 +479,7 @@ describe('dep-prefetch security guards and parsers', () => {
     await writeFile(p3, Buffer.from('stale-prefix'));
     await writeFile(`${p3}.json`, JSON.stringify({ url: 'https://gds.oracle.com/c.tar.gz', totalBytes: fullBytes.length }));
     const r3 = await safeOfficialDownloadToFile('https://gds.oracle.com/c.tar.gz', p3, {
-      allowlist,
-      maxBytes: 1024,
-      dnsLookup: publicDns,
+      ...resumeOptions,
       streamTransport: async () => ({
         statusCode: 200,
         headers: { 'content-length': String(fullBytes.length) },
@@ -541,9 +494,7 @@ describe('dep-prefetch security guards and parsers', () => {
     await writeFile(p4a, fullBytes);
     await writeFile(`${p4a}.json`, JSON.stringify({ url: 'https://gds.oracle.com/d.tar.gz' }));
     const r4a = await safeOfficialDownloadToFile('https://gds.oracle.com/d.tar.gz', p4a, {
-      allowlist,
-      maxBytes: 1024,
-      dnsLookup: publicDns,
+      ...resumeOptions,
       streamTransport: async () => ({
         statusCode: 416,
         headers: { 'content-range': `bytes */${fullBytes.length}` },
@@ -558,9 +509,7 @@ describe('dep-prefetch security guards and parsers', () => {
     await writeFile(`${p4b}.json`, JSON.stringify({ url: 'https://gds.oracle.com/d2.tar.gz' }));
     let c4b = 0;
     const r4b = await safeOfficialDownloadToFile('https://gds.oracle.com/d2.tar.gz', p4b, {
-      allowlist,
-      maxBytes: 1024,
-      dnsLookup: publicDns,
+      ...resumeOptions,
       streamTransport: async ({ headers }) => {
         c4b++;
         if (c4b === 1) {
@@ -713,7 +662,7 @@ describe('dep-prefetch security guards and parsers', () => {
 
   it('supports progress-aware retries, backoff, 429/503 Retry-After, archive magic validation, and prefetch CLI args', async () => {
     const dir = temp.tempDir('dep-p0-p1-');
-    const allowlist = new Set(DEFAULT_RUNTIME_ALLOWLIST);
+    const retryOptions = { allowlist: new Set(DEFAULT_RUNTIME_ALLOWLIST), maxBytes: 1024, maxRetries: 2, dnsLookup: publicDns };
     const full = Buffer.concat([Buffer.from([0x1f, 0x8b]), Buffer.from('abcdefghijklmnopqrstuv')]); // 24 bytes
 
     // Progress-aware retry: 6 drops advancing 4 bytes each succeed even with maxRetries=2
@@ -721,10 +670,7 @@ describe('dep-prefetch security guards and parsers', () => {
     let drops = 0;
     const events: string[] = [];
     const resProg = await safeOfficialDownloadToFile('https://gds.oracle.com/p.tar.gz', pProg, {
-      allowlist,
-      maxBytes: 1024,
-      maxRetries: 2,
-      dnsLookup: publicDns,
+      ...retryOptions,
       sleep: async () => {},
       onProgress: e => events.push(`${e.event}:${e.downloadedBytes}`),
       streamTransport: async ({ headers }) => {
@@ -750,10 +696,7 @@ describe('dep-prefetch security guards and parsers', () => {
     const pStall = join(dir, 'stall.part');
     const sleeps: number[] = [];
     await expect(safeOfficialDownloadToFile('https://gds.oracle.com/s.tar.gz', pStall, {
-      allowlist,
-      maxBytes: 1024,
-      maxRetries: 2,
-      dnsLookup: publicDns,
+      ...retryOptions,
       sleep: async ms => { sleeps.push(ms); },
       streamTransport: async () => { throw new Error('econnreset'); }
     })).rejects.toMatchObject({ reason: 'network:econnreset' });
@@ -764,10 +707,7 @@ describe('dep-prefetch security guards and parsers', () => {
     const retryAfterSleeps: number[] = [];
     let call503 = 0;
     const res503 = await safeOfficialDownloadToFile('https://gds.oracle.com/r.tar.gz', p503, {
-      allowlist,
-      maxBytes: 1024,
-      maxRetries: 2,
-      dnsLookup: publicDns,
+      ...retryOptions,
       sleep: async ms => { retryAfterSleeps.push(ms); },
       streamTransport: async () => {
         call503++;

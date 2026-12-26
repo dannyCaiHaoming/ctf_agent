@@ -43,22 +43,19 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     await expect(note('recon', {slot: 'facts', text: 'fact with status', status: 'open'})).rejects.toThrow('take no status');
     await expect(note('recon', {kind: 'handoff', slot: 'facts', text: 'handoff entry'})).rejects.toThrow('must be a decision');
     await expect(note('recon', {text: 'text without slot'})).rejects.toThrow('require slot');
-    store.close();
   });
 
   it('lets only the Domain Solver write candidate entries', async () => {
-    const {store, service, note} = fixture();
+    const {service, note} = fixture();
     await expect(note('recon', {slot: 'candidate', text: 'recon candidate'})).rejects.toThrow('candidate entries are written by the Domain Solver only');
     await expect(coordinatorNote(service, {challenge: 'X', slot: 'candidate', text: 'coordinator candidate'})).rejects.toThrow('can only write questions');
     await expect(note('solver-a', {slot: 'candidate', text: 'solver candidate'})).resolves.toHaveProperty('id');
-    store.close();
   });
 
   it('refuses unbound related_ids and evidence_refs with actionable messages', async () => {
-    const {store, note} = fixture();
+    const {note} = fixture();
     await expect(note('solver-a', {slot: 'facts', text: 'fact with a shortened ref', evidence_refs: ['b962d132']})).rejects.toThrow('evidence_refs must be complete refs');
     await expect(note('recon', {observation: 'decision with a foreign record', related_ids: [999]})).rejects.toThrow('related_ids 999 is not a record of this challenge');
-    store.close();
   });
 
   it('cleans secrets and flag forms from entry text on write', async () => {
@@ -67,7 +64,6 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     const text = store.allRecords('A', 'X')[0].note_json.text as string;
     expect(text).not.toContain(SECRET);
     expect(text).not.toContain('flag{synthetic}');
-    store.close();
   });
 
   it('supersedes by role across sessions, never across roles, slots or challenges, and only an active entry', async () => {
@@ -96,7 +92,6 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     const by = Object.fromEntries(page.records.map((r: any) => [r.id, r.superseded_by]));
     expect([by[s1.id], by[s2.id], by[s3.id]]).toEqual([s2.id, s3.id, null]);
     expect(store.allRecords('A', 'X').some((r: any) => 'superseded_by' in r)).toBe(false);
-    store.close();
   });
 
   it('lets the Domain Solver close a Recon hypothesis (hypotheses or refuted); every other cross-role supersede stays refused', async () => {
@@ -128,17 +123,15 @@ describe('challenge workbook entries (team-decision §6.1)', () => {
     await expect(note('recon', {slot: 'hypotheses', text: 'recon rewrites solver', status: 'refuted', scope: SCOPE, supersedes: s1.id, premises: ASSUMED})).rejects.toThrow('its own role');
     await expect(note('recon', {slot: 'refuted', text: 'recon retires solver guess', scope: SCOPE, supersedes: s1.id, premises: ASSUMED})).rejects.toThrow('its own role');
     await expect(note('recon', {slot: 'hypotheses', text: 'recon reopens', status: 'open', supersedes: supported.id})).rejects.toThrow('its own role');
-    store.close();
   });
 
   it('admits the Solver for workbook entries only; Engineer and Verifier cannot write; Recon decisions and handoffs unchanged', async () => {
-    const {store, note} = fixture();
+    const {note} = fixture();
     await expect(note('solver-a', {observation: 'plain decision'})).rejects.toThrow('solver notes must be workbook entries');
     await expect(note('solver-a', {kind: 'handoff', observation: 'handoff'})).rejects.toThrow('solver notes must be workbook entries');
     await expect(note('engineer', {slot: 'candidate', text: 'engineer entry'})).rejects.toThrow('tool not permitted');
     await expect(note('verifier', {slot: 'facts', text: 'verifier entry'})).rejects.toThrow('tool not permitted');
     await expect(note('recon', {observation: 'plain recon decision'})).resolves.toHaveProperty('id');
-    store.close();
   });
 });
 
@@ -182,7 +175,6 @@ describe('V19 B2a: refutation scope hard contract', () => {
     expect(stored.scope).toBe(spaced);
     const hyp = await note('recon', {slot: 'hypotheses', text: 'refuted hypothesis with spaced scope', status: 'refuted', scope: spaced, premises: ASSUMED});
     expect(store.allRecords('A', 'X').find(r => Number(r.id) === hyp.id)!.note_json.scope).toBe(spaced);
-    store.close();
   });
 
   it('T03: earlier field errors keep priority over a missing scope, and overlong scope wins over a bad premise', () => {
@@ -213,7 +205,7 @@ describe('V19 B2a: refutation scope hard contract', () => {
   });
 
   it('T04: non-refutation slots keep scope optional and still enforce its length', async () => {
-    const {store, note} = fixture();
+    const {note} = fixture();
     const writes: Array<[string, Record<string, unknown>]> = [
       ['recon', {slot: 'facts', text: 'synthetic fact'}],
       ['recon', {slot: 'hypotheses', status: 'open', text: 'synthetic open hypothesis', test: 'synthetic test'}],
@@ -233,7 +225,6 @@ describe('V19 B2a: refutation scope hard contract', () => {
     await expect(note('recon', {kind: 'handoff', observation: 'handoff without slot'})).resolves.toBeDefined();
     await expect(note('recon', {slot: 'facts', text: 'overlong scope fact', scope: 's'.repeat(161)})).rejects.toThrow('(scope: 161 characters, limit 160)');
     expect(() => checkWorkbookEntry({kind: 'decision', slot: 'facts', text: 'fact', scope: 's'.repeat(161)})).toThrow('(scope: 161 characters, limit 160)');
-    store.close();
   });
 });
 
@@ -254,7 +245,6 @@ describe('workbook fold and caps', () => {
     const shortRefuted = (result.view as any).slots.refuted.find((e: any) => e.truncated);
     if (shortRefuted) expect(shortRefuted.scope_truncated).toBe(true);
     for (const e of (result.view as any).slots.facts.filter((x: any) => x.truncated)) expect(Array.from(e.text).length).toBe(81);
-    store.close();
   });
 
   it('drops a protected entry only as a named capacity shortfall when even short rows cannot fit', async () => {
@@ -270,7 +260,6 @@ describe('workbook fold and caps', () => {
     expect(coverage.protected_omitted_ids).toEqual(result.omitted_ids);
     expect(result.omitted_ids).toEqual(hyps.slice(0, result.omitted_ids.length));
     expect(coverage.full_ids).toEqual([]);
-    store.close();
   });
 
   it('builds role views: Engineer sees only candidates; Recon sees no candidate slot; no role repeats the publication catalog', async () => {
@@ -286,13 +275,12 @@ describe('workbook fold and caps', () => {
     expect(Object.keys(recon.slots)).toEqual(['facts', 'hypotheses', 'refuted', 'questions']);
     expect(recon).not.toHaveProperty('candidate_host');
     for (const v of [engineer, recon, workbookView(store.allRecords('A', 'X'), 'domain-solver', host).view as any]) expect(v).not.toHaveProperty('materials');
-    store.close();
   });
 });
 
 describe('workbook injection', () => {
   it('lists a published artifact once, in state.publications, not again in the workbook', async () => {
-    const {root, store, service, note} = fixture();
+    const {root, service, note} = fixture();
     await note('recon', {slot: 'facts', text: 'fact'});
     mkdirSync(join(root, 'workspace/X/work/recon'), {recursive: true});
     writeFileSync(join(root, 'workspace/X/work/recon/baseline'), 'baseline bytes');
@@ -301,7 +289,6 @@ describe('workbook injection', () => {
     expect(payload.state.publications.map((x: any) => x.ref)).toEqual([p.ref]);
     expect(payload.workbook).not.toHaveProperty('materials');
     expect(JSON.stringify(payload.workbook)).not.toContain(p.ref);
-    store.close();
   });
 
   it('audits the presented workbook ids and fails closed when the fold cannot be built', async () => {
@@ -319,17 +306,15 @@ describe('workbook injection', () => {
     await expect(prepare(service, 'solver-a', {messageID: 's2', placement: 'chat.message'})).rejects.toThrow();
     await expect(service.handle('solver-a', 'model.call', {agent: 'domain-solver', provider: 'stub', model: 'scripted', messageID: 's2', contextDeliveries: []})).rejects.toThrow(/context projection/);
     store.db.exec('ALTER TABLE recon_turns_hidden RENAME TO recon_turns');
-    store.close();
   });
 
   it('episode sources keep the Solver as author of its entries', async () => {
-    const {store, service, note} = fixture();
+    const {service, note} = fixture();
     const entry = await note('solver-a', {slot: 'facts', text: 'solver authored fact'});
     const inputs = await service.learningInputs();
     const sources = inputs.flatMap((e: any) => e.input?.sources ?? []);
     const source = sources.find((s: any) => s.ref === `recon:${entry.id}`);
     expect(source?.content?.role).toBe('domain-solver');
-    store.close();
   });
 });
 
@@ -478,7 +463,7 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
   const entries = (service: ControlService) => ((service as any).audit as any[]).filter(r => r.op === 'workbook.entry');
 
   it('records no event for handoffs, decisions without slot, or refused writes', async () => {
-    const {store, service, note} = fixture();
+    const {service, note} = fixture();
     await note('recon', {kind: 'handoff', observation: 'handoff'});
     await note('recon', {observation: 'plain recon decision'});
     await expect(note('recon', {slot: 'refuted', text: 'no premises'})).rejects.toThrow('require premises');
@@ -488,11 +473,10 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
     await note('recon', {slot: 'facts', text: 'accepted'});
     expect(entries(service)).toHaveLength(1);
     await service.stopAll('test');
-    store.close();
   });
 
   it('records the Coordinator\'s questions writes with the named challenge', async () => {
-    const {store, service} = fixture();
+    const {service} = fixture();
     const q = await coordinatorNote(service, {challenge: 'Y', slot: 'questions', text: 'coordinator question'});
     const closed = await coordinatorNote(service, {challenge: 'Y', slot: 'questions', text: 'coordinator closes it', status: 'answered', supersedes: q.id});
     const events = entries(service);
@@ -503,7 +487,6 @@ describe('workbook.entry audit events (unverified-premise design §2, candidate 
     expect(events[0]).toMatchObject({role: 'coordinator', sessionID: 'root'});
     await expect(coordinatorNote(service, {challenge: 'Y', slot: 'facts', text: 'refused'})).rejects.toThrow();
     expect(entries(service)).toHaveLength(2);
-    store.close();
   });
 });
 
@@ -532,7 +515,6 @@ describe('V18 workbook prediction and filter (WP-P4)', () => {
     await expect(note('recon', {slot: 'facts', text: 'ok', filter: ''})).rejects.toThrow('filter cannot be empty');
     await expect(note('recon', {slot: 'facts', text: 'ok', filter: 7})).rejects.toThrow('filter must be string, received number');
     await expect(note('recon', {slot: 'facts', text: 'ok', colour: 'x'})).rejects.toThrow(/accepted fields: .*test, prediction, filter, supersedes/);
-    store.close();
   });
 
   it('full rows carry the text, short and Coordinator rows only has_prediction/has_filter, the Critic reads both; history outside the rules is ignored', () => {
