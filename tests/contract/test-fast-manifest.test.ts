@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildVitestArgs, listAllTestFiles, main, selectFastTestFiles, SLOW_TEST_FILES, validateExclusions } from '../../scripts/test-fast.js';
+import vitestConfig from '../../vitest.config.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 // `test:fast` 排除清單的防腐檢查：清單只能指向存在的測試檔，且與快速清單合起來正好是全部。
@@ -30,7 +31,7 @@ describe('test:fast 排除清單', () => {
   });
 
   it('列舉規則與 vitest.config.ts 的 include 一致', () => {
-    expect(read('vitest.config.ts')).toContain("include: ['tests/**/*.{test,gate}.ts']");
+    expect(vitestConfig.test?.include).toEqual(['tests/**/*.{test,gate}.ts']);
     expect(all).toContain('tests/contract/test-fast-manifest.test.ts');
     const root = tree(['tests/a.test.ts', 'tests/sub/b.gate.ts', 'tests/sub/c.ts', 'tests/sub/node_modules/d.test.ts', 'tests/.cache/e.test.ts', 'tests/sub/f.test.tsx', 'other/g.test.ts']);
     expect(listAllTestFiles(root)).toEqual(['tests/a.test.ts', 'tests/sub/b.gate.ts']);
@@ -41,6 +42,11 @@ describe('test:fast 排除清單', () => {
     expect(fast.filter(file => SLOW_TEST_FILES.includes(file))).toEqual([]);
     expect([...fast, ...SLOW_TEST_FILES].sort()).toEqual([...all].sort());
     expect(fast.length).toBeGreaterThan(SLOW_TEST_FILES.length);
+    // Pi 的行程內接線仍給快速回饋，受管 Worker 的慢檔由全量驗收及受影響的單跑承接。
+    expect(fast).toContain('tests/contract/pi-session-runtime.test.ts');
+    for (const name of ['worker', 'launch', 'learning']) {
+      expect(SLOW_TEST_FILES).toContain(`tests/contract/pi-${name}.test.ts`);
+    }
   });
 
   it('額外引數接在快速清單之後原樣傳給 vitest', () => {

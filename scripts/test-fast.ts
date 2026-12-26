@@ -24,6 +24,10 @@ export const SLOW_TEST_FILES: readonly string[] = Object.freeze([
   // 拆分後實測最慢的兩個檔（約 69–72 秒、53 秒），依「先量測再列入」加入；驗收仍會全跑。
   'tests/contract/verification-and-completion.test.ts',
   'tests/contract/launch-and-run-prep.test.ts',
+  // 受管 Pi Worker 需要反覆啟動子行程。行程內的 session、extension、gate 測試仍留在快速集合。
+  'tests/contract/pi-worker.test.ts',
+  'tests/contract/pi-launch.test.ts',
+  'tests/contract/pi-learning.test.ts',
   'tests/eval/alibaba-batch-config.test.ts',
   'tests/eval/alibaba-batch-config-templates.test.ts',
   'tests/eval/alibaba-batch-config-current-tier.test.ts'
@@ -31,6 +35,7 @@ export const SLOW_TEST_FILES: readonly string[] = Object.freeze([
 
 const RISK_NOTE = '[test:fast] repo-boundaries 不跑，略過的不只匯入邊界，還有私有成員存取、測試資料的 IP／主機／旗標規則、產品資產與工作包紀錄掃描；'
   + '改動相關檔案時請單跑 npx vitest run tests/contract/repo-boundaries.test.ts。'
+  + '\n[test:fast] 改到 Pi Worker、啟動或題後學習時，請用 npx vitest run 單跑對應的 tests/contract/pi-{worker,launch,learning}.test.ts。'
   + '\n[test:fast] 也不跑 verification-and-completion、launch-and-run-prep 等排除清單檔案（見 SLOW_TEST_FILES）；改動驗證、完成或啟動流程時請單跑對應檔。';
 
 /** 與 vitest.config.ts 的 include（`tests/**\/*.{test,gate}.ts`）一致，回傳倉庫相對的 POSIX 路徑。 */
@@ -65,7 +70,7 @@ export function main(argv: readonly string[], repoRoot: string = REPO, stderr: (
     return 2;
   }
   const fast = selectFastTestFiles(all);
-  console.log(`[test:fast] running ${fast.length}/${all.length} files (excluded ${all.length - fast.length} slow files; NOT a substitute for npm run check)`);
+  console.log(`[test:fast] base selection: ${fast.length}/${all.length} files (${all.length - fast.length} slow files omitted before extra filters; NOT a substitute for npm run check)`);
   console.log(RISK_NOTE);
   // 直接用目前的 node 執行本機安裝的 vitest：不經 npx，缺少套件時不會嘗試下載。
   const child = spawnSync(process.execPath, [join(repoRoot, 'node_modules', 'vitest', 'vitest.mjs'), ...buildVitestArgs(fast, argv)], { cwd: repoRoot, stdio: 'inherit' });

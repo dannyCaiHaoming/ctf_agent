@@ -344,7 +344,7 @@ prepareCall(ctx, id, input: CallInput, now): { next: WorkRecord; text: string } 
 
 - **正文：** `body` 是 `.devloop/` 內的**檔案路徑**，不是紀錄中有 2,000 字上限的文字欄位。檔案上限 64 KiB，須為有效 UTF-8；`bodyDigest` 取**原始位元組**的 SHA-256，不去除空白、不轉換換行。
 - **F7 的涵蓋範圍：** 第 4 段的輸入是規格、範圍、政策與根源結論的摘要，加上 `dispatch.specPath`，F7 逐項比對，所以回退收到同一份工作。第 1–3 段依角色與前次結果改變，屬預期。
-- **固定限制：** 唯讀角色不修改檔案、不啟動容器或模型 run、不再轉派。`implement` 只改 `scope.write`；完成前執行驗收命令；不 commit、不 push、不啟動真實 run；範圍不足時停下回報；不再轉派。
+- **固定限制：** 唯讀角色不修改檔案、不啟動容器或模型 run、不再轉派。`implement` 只改 `scope.write`；依[測試治理 D3](2026-12-26-design-test-governance.md#43-開發回饋與最終驗收)完成開發檢查，驗收命令由主控執行；不 commit、不 push、不啟動真實 run；範圍不足時停下回報；不再轉派。
 - **`--json`：** 另輸出 `target`（provider、model、options）與各摘要。T3 的 `role` 等參數以 `orchestrator_capabilities` 為準，工具不代填。
 
 **重新取得同一份派單：** `record call` 成功時會輸出整段文字；之後可用 `brief --call <seq>` 重新產生。它的輸出同樣可以直接送出，所以不能只比對文字，須**重新通過派單檢查**：

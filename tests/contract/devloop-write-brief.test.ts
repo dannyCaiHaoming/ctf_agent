@@ -36,6 +36,13 @@ describe('devloop record: the whole flow', () => {
 
 // ---------- §7.2 ----------
 
+// 只核對命令的責任歸屬，不鎖定整段派單的措辭或版面。
+function expectImplementationChecks(text: string) {
+  expect(text).toContain('npm run typecheck');
+  expect(text).toMatch(/主控[^\n]*npm run check/);
+  expect(text).not.toContain('完成前執行驗收命令');
+}
+
 describe('devloop brief: the rehearsal and the dispatch are the same', () => {
   it.each<[string, Kind, Point, Call['role'], object]>([
     ['design', 'B', 'DESIGN', 'design', {}], ['design by another model', 'B', 'DESIGN', 'design', { actor: { provider: 'x', model: 'designer-2', options: {} } }],
@@ -51,6 +58,8 @@ describe('devloop brief: the rehearsal and the dispatch are the same', () => {
     expect([call.dispatch.promptDigest, call.bodyDigest, call.priorOutcomeDisclosed]).toEqual([sha256(text), sha256('派單正文\n'), false]);
     // 段落順序，以及正文原樣在最後。
     expect(['【強制工程邊界聲明】', `工作包：${WP1}`, '規格：', '派單正文\n'].map(part => text.indexOf(part)).every((x, i, all) => x >= 0 && (i === 0 || x > all[i - 1]!))).toBe(true);
+    if (role === 'implement') expectImplementationChecks(text);
+    else expect(text).not.toContain('npm run typecheck');
     expect(text.endsWith('派單正文\n')).toBe(true);
     // 之後可重新取得同一份。
     const saved = readFileSync(join(repo, RECORD), 'utf8');
@@ -220,6 +229,7 @@ describe('devloop brief: fallbacks and their authorizations', () => {
   it('a refusal is followed by the fallback at every level, with the earlier result in the text', async () => {
     for (const kind of ['B', 'C', 'Cs'] as const) {
       const repo = await broken(kind), n = origin(repo), text = ok(dispatch(repo, 'implement', { fallbackOf: n })).lines[0]!;
+      expectImplementationChecks(text);
       expect(text).toContain('前次結果：safety_refusal\n理由摘要：合成理由\n你可以拒絕；拒絕時請說明理由。');
       expect(last(repo)).toMatchObject({ fallbackOf: n, priorOutcomeDisclosed: true, actor: policy.roles.implementFallback });
     }

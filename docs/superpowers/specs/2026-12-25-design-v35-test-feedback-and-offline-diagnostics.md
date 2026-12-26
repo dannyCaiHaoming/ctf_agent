@@ -48,6 +48,8 @@
 
 ### 3.2 `test:fast` 與增量 typecheck
 
+以下為 V35 量測當時的清單。Pi 遷移後的分層、適用範圍與量測見[測試治理 §7](2026-12-26-design-test-governance.md#7-本輪裁決與驗收)。
+
 - `npm run test:fast` 執行 [`scripts/test-fast.ts`](../../../scripts/test-fast.ts)：列舉 `tests/**/*.{test,gate}.ts`，扣掉 `SLOW_TEST_FILES`（15 檔）後交給本地 vitest。清單中任一檔不存在即以退出碼 2 失敗。額外引數原樣傳給 vitest；檔名引數是「或」比對，只會擴大範圍。
 - `typecheck` 改為 `tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/tsc-typecheck.tsbuildinfo`。已核實：目錄自動建立；冷、熱與連續第二次執行都抓得到型別錯誤，修正後恢復通過；沒有測試鎖住 `typecheck` 字串；快取在被忽略目錄，不進驗收摘要。
 

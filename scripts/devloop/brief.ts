@@ -78,12 +78,19 @@ function compose(record: WorkRecord, call: Draft, sentences: readonly string[], 
   segments.push(['statement', `【強制工程邊界聲明】${sentences[0]}。${sentences.slice(1).join('；')}。`]);
   const roles: Record<Role, string> = { design: '方案設計', audit: '實作前設計審計', implement: call.fallbackOf === null ? '實作' : '實作回退', review: '實作後審計' };
   const limits = role === 'implement'
-    ? '只修改下列可寫入範圍；完成前執行驗收命令；不執行 git commit 或 git push；不啟動真實求解 run；範圍不足時停下回報，不自行擴大；不再轉派給其他代理。'
+    ? '只修改下列可寫入範圍；不執行 git commit 或 git push；不啟動真實求解 run；範圍不足時停下回報，不自行擴大；不再轉派給其他代理。'
     : '唯讀：不修改任何檔案；不啟動容器或模型 run；不再轉派給其他代理。';
   segments.push(['header', `工作包：${record.id}\n角色：${roles[role]}\n級別：${record.level}\n限制：${limits}`]);
   if (prior) segments.push(['prior', `前次結果：${prior.outcome}\n理由摘要：${prior.outcomeEvidence ?? '無'}\n你可以拒絕；拒絕時請說明理由。`]);
-  const lines = [`規格：${call.dispatch.specPath === null ? '無' : `\`${call.dispatch.specPath}\``}`, `可寫入：${list(scope.write)}`, `可讀取：${list(scope.read)}`, `禁止碰觸：${list(scope.forbidden)}`, `驗收命令：\`${acceptance}\``];
+  const lines = [`規格：${call.dispatch.specPath === null ? '無' : `\`${call.dispatch.specPath}\``}`, `可寫入：${list(scope.write)}`, `可讀取：${list(scope.read)}`, `禁止碰觸：${list(scope.forbidden)}`, `主控整合驗收命令：\`${acceptance}\``];
+  if (role === 'implement') {
+    lines.push('開發檢查：程式或測試改動跑 `npm run typecheck` 與受影響測試（含相關慢檔），建置或載入入口改動加跑 `npm run build`。純文件跑相關 lint。回報結果與未驗證項。');
+    lines.push('已有充分保障可沿用並指出位置，只補具體缺口，保留原反例及必要負向保護。');
+  } else if (role === 'design') {
+    lines.push('驗證計畫：指出要辨識的失敗、可沿用的保障及缺口，選能可信驗證的最低成本層次。');
+  }
   if (isAudit(role)) {
+    lines.push('雙向審計：查漏測、重複驗證、實作細節耦合與多餘防禦。補測須指出失敗模式、既有缺口、影響及層次，精簡須指出保障由何處承接。無具體風險的偏好不列為 blocker。');
     const phase = PHASE_OF[role], open = blockersOf(record.audits.filter(a => a.callSeq < call.seq), phase, call.actor.model);
     lines.push(`審計階段：${phase === 'design' ? '實作前' : '實作後'}`, `確認對象：${call.dispatch.confirms === null ? '無，本次為一般審計' : `第 ${call.dispatch.confirms} 筆審計`}`);
     lines.push(open.length > 0 ? `未解決的 blocker，須以同一編號逐項回覆：\n${open.join('\n')}` : '未解決的 blocker：無');

@@ -18,10 +18,17 @@
 4. **小步、可回退**。一次只處理一類問題（例如死碼、重複邏輯、命名、註釋），避免把搬家、改介面、改行為混在同一個 diff。
 5. **註釋寫「為什麼」**。Security invariant、排序理由、host 與模型責任分界、失敗時 fail-closed 的原因要寫；不要逐行翻譯程式碼，也不要把長篇分析塞進原始碼。新增或改寫的說明性註釋以繁體中文為主；既有英文註釋除非同區塊一起整理，不必逐條翻譯。型別名、API、錯誤碼與指令保留原文。
 
+### 驗證範圍
+
+- 先定位可觀察的失敗與現有保障。已有案例能辨識錯誤時直接引用。缺口依[開發手冊 §4](../multi-model-arch-dev-workflow.md#驗證計畫與測試分層)選擇最低可信層次，保留獨立期望值、原始反例和各邊界的負向保護。
+- 在 CLI、檔案、RPC 或 SDK 等信任邊界解析資料。同一信任範圍內沿用已解析型別。資料可能變動、跨程序或經過非同步等待後，仍須核對當下狀態、授權與額度。
+- 精確格式、呼叫順序或次數有契約或可觀察後果時才鎖定。優先觀察公開結果，必要的故障注入仍經既有測試入口。
+
 ## 2. 常用診斷
 
 ```bash
 npm run typecheck
+npm run test:fast                                        # 快速回饋，受影響的慢檔另跑
 npm run test:deterministic                               # 開發中的快速回饋，不作為驗收
 npx tsc --noEmit --noUnusedLocals --noUnusedParameters   # 只讀診斷，不用直接當 CI gate
 ```
@@ -50,8 +57,8 @@ npx tsc --noEmit --noUnusedLocals --noUnusedParameters   # 只讀診斷，不用
 
 ## 5. 完成條件
 
-- 驗收命令 `npm run check` 通過（依序執行 typecheck、build 與全部測試）。
-- 開發途中可只跑受影響的測試取得快速回饋，但不能代替上一項。
+- 主控對最終整合內容執行驗收命令 `npm run check` 並確認通過（依序執行 typecheck、build 與全部測試）。
+- 實作代理交付前依[手冊 Step 3](../multi-model-arch-dev-workflow.md#實作代理的開發檢查)執行開發檢查，回報結果與未驗證項。開發檢查不能代替主控驗收。
 - `docs-lint`、`repo-boundaries` 等基線類檢查維持通過，且沒有調高任何基線。
 - diff 只包含本次目的；不覆蓋工作區內既有的未提交變更。
 - 若加入或修改開發註釋，確認它解釋的是責任、不變量或流程，而不是重述程式碼。

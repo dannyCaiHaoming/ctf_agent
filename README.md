@@ -223,6 +223,7 @@ sequenceDiagram
 npm ci --legacy-peer-deps  # run 外按 lockfile 安裝依賴
 npm run check              # 唯一驗收命令：typecheck + build + 全套測試
 npm test                   # 全套測試
+npm run test:fast          # 開發中的快速回饋，另跑受影響的慢檔（見 scripts/test-fast.ts）
 npm run test:deterministic # 開發中的快速回饋（bootstrap + contract），不作為驗收
 npm run typecheck
 npm run build
