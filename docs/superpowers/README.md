@@ -9,6 +9,7 @@
 - 需要确认全局架构、职责、授权或验收边界：读 [核心设计 v1](specs/2026-10-22-ctf-agent-design-v1.md) 的相关章节。
 - 修改某个具体能力：读对应详细 design；详细 design 是核心设计的子文件，具体决策及验证限制以它为准。
 - 执行已授权工作：读对应的现存 plan §0 及其引用的 design。plan 是临时交接物，不是另一份设计权威；没有 plan 不等于尚未实作。
+- 恢复在途开发工作或查看长期能力决策：读 [当前开发交接（handoff.md）](handoff.md) 与 [长期能力规格（designs/）](designs/workflow/multi-model-dev-workflow.md)。`specs/` 承接 `devloop` 受审定稿与历史记录，`designs/` 维护长期能力决策快照，`plans/` 收口即删。
 - 复盘未解题、排查失败时序或积累跨题通用经验：读 [未解题诊断与能力缺口复盘手册](../unsolved-challenge-diagnosis-playbook.md)（纯工程模式手册，永不注入产品运行上下文）。
 - 复用多模型做题（实验模式跑题与只读复盘）流程（实验与只读复盘角色固定为 OpenCode DeepSeek V4.1 Flash High）、边界授权／受审快照锁定、并发与 worktree 隔离及解决后成效校验 SOP：读 [多模型做题工作流手册](../multi-model-solving-workflow.md)（纯工程模式手册，永不注入产品运行上下文；离线核对脚本见 `tests/manual/post-fix-verify.py`）。
 - 复用多模型开发流程（前置排查 → 根源审查 → 核心修复提案与裁决 → 方案设计 → 唯读审计 → 实作 → 无模型验收；含角色与型号、审计分级、中断回退及符合事实的【强制工程边界声明】）：读 [多模型开发工作流手册](../multi-model-arch-dev-workflow.md)（纯工程模式手册，永不注入产品运行上下文）。

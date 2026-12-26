@@ -43,11 +43,22 @@ function expectImplementationChecks(text: string) {
   expect(text).not.toContain('完成前執行驗收命令');
 }
 
+/** 沒有聲明段的回退派單，操作邊界只能寫在「限制」行。 */
+function expectNeutralLimits(text: string) {
+  expect(text).not.toContain('【強制工程邊界聲明】');
+  const limits = text.split('\n').find(line => line.startsWith('限制：'));
+  for (const item of ['不連線目標', '不讀取憑證或 `.env`', '不讀取題目材料', '不呼叫真實求解模型', '不啟動真實求解 run', '不修改產品的角色、Skill 或方法文字', '不建立對外網路連線', '不啟動容器', '不新增或放寬工具、網路、沙箱、權限或預算']) expect(limits).toContain(item);
+}
+
+const CODEX = { provider: 'codex', model: 'gpt-6.3-astra', options: {} };
+
 describe('devloop brief: the rehearsal and the dispatch are the same', () => {
-  it.each<[string, Kind, Point, Call['role'], object]>([
-    ['design', 'B', 'DESIGN', 'design', {}], ['design by another model', 'B', 'DESIGN', 'design', { actor: { provider: 'x', model: 'designer-2', options: {} } }],
-    ['audit', 'B', 'AUDIT', 'audit', {}], ['implement', 'B', 'IMPLEMENT', 'implement', {}], ['level C', 'C', 'IMPLEMENT', 'implement', {}], ['level A', 'A', 'IMPLEMENT', 'implement', {}],
-  ])('%s: same text, digests and target; brief writes nothing', async (_label, kind, point, role, over) => {
+  // `expectsStatement` 逐列手寫，不由程式中的常數推導，否則常數寫錯時期望會跟著錯。
+  it.each<[string, Kind, Point, Call['role'], object, boolean]>([
+    ['design', 'B', 'DESIGN', 'design', {}, false], ['design by another model', 'B', 'DESIGN', 'design', { actor: { provider: 'x', model: 'designer-2', options: {} } }, false],
+    ['design by codex', 'B', 'DESIGN', 'design', { actor: CODEX }, true],
+    ['audit', 'B', 'AUDIT', 'audit', {}, true], ['implement', 'B', 'IMPLEMENT', 'implement', {}, true], ['level C', 'C', 'IMPLEMENT', 'implement', {}, true], ['level A', 'A', 'IMPLEMENT', 'implement', {}, true],
+  ])('%s: same text, digests and target; brief writes nothing', async (_label, kind, point, role, over, expectsStatement) => {
     const repo = await at(kind, point), before = files(repo), text = ok(rehearse(repo, role, over)).lines[0]!;
     const json = JSON.parse(ok(run(repo, 'brief', WP1, '--input', IN, '--json')).lines[0]!) as { target: unknown; text: string; digests: Record<string, unknown> };
     expect(files(repo)).toEqual(before);
@@ -56,9 +67,13 @@ describe('devloop brief: the rehearsal and the dispatch are the same', () => {
     expect(json).toEqual({ target: call.actor, auditor: role === 'audit' ? { authorization: null, higherRanked: [] } : null, text, digests: { spec: call.specDigest, scope: call.scopeDigest, policy: call.policyDigest, design: call.designDigest, body: call.bodyDigest, prompt: call.dispatch.promptDigest } });
     expect(call.actor).toEqual((over as { actor?: unknown }).actor ?? policy.roles[role === 'design' ? 'design' : role === 'audit' ? 'audit' : policy.fallback.from[level]]);
     expect([call.dispatch.promptDigest, call.bodyDigest, call.priorOutcomeDisclosed]).toEqual([sha256(text), sha256('派單正文\n'), false]);
-    // 段落順序，以及正文原樣在最後。
-    expect(['【強制工程邊界聲明】', `工作包：${WP1}`, '規格：', '派單正文\n'].map(part => text.indexOf(part)).every((x, i, all) => x >= 0 && (i === 0 || x > all[i - 1]!))).toBe(true);
-    if (role === 'implement') expectImplementationChecks(text);
+    // 段落順序，以及正文原樣在最後。沒有聲明段時，派單直接由角色標頭開始。
+    const parts = [...(expectsStatement ? ['【強制工程邊界聲明】'] : []), `工作包：${WP1}`, '規格：', '派單正文\n'];
+    expect(text.startsWith(parts[0]!)).toBe(true);
+    expect(parts.map(part => text.indexOf(part)).every((x, i, all) => x >= 0 && (i === 0 || x > all[i - 1]!))).toBe(true);
+    if (!expectsStatement) expect(text).not.toContain('【強制工程邊界聲明】');
+    // 附聲明的實作派單，值為 `yes` 的內容只寫在聲明裡，不重複列例外。
+    if (role === 'implement') { expectImplementationChecks(text); expect(text).not.toContain('邊界例外：'); }
     else expect(text).not.toContain('npm run typecheck');
     expect(text.endsWith('派單正文\n')).toBe(true);
     // 之後可重新取得同一份。
@@ -89,10 +104,14 @@ describe('devloop brief: the rehearsal and the dispatch are the same', () => {
     to(repo, 'READY');
   });
   it('the statement says what is true: every “no” sentence, the details of every “yes”, and never an authorization during DESIGN', async () => {
-    const plain = ok(rehearse(await at('B', 'DESIGN'), 'design')).lines[0]!.split('\n')[0]!;
-    expect(plain).toBe(`【強制工程邊界聲明】本次任務是對架構優化工作的唯讀設計。${Object.values(FACT_SENTENCES).join('；')}。`);
+    // 預設的方案設計模型不附聲明，所以設計階段的聲明內容以會附聲明的 provider 驗證。
+    const firstLine = (repo: string, role: Call['role'], over: object = {}) => ok(rehearse(repo, role, over)).lines[0]!.split('\n')[0]!;
+    const fresh = await at('B', 'DESIGN'), sentences = Object.values(FACT_SENTENCES).join('；');
+    expect(firstLine(fresh, 'design', { actor: CODEX })).toBe(`【強制工程邊界聲明】本次任務是對架構優化工作的唯讀設計。${sentences}。`);
+    expect(ok(rehearse(fresh, 'design')).lines[0]).not.toContain('【強制工程邊界聲明】');
+    expect(firstLine(await at('B', 'AUDIT'), 'audit')).toBe(`【強制工程邊界聲明】本次任務是對架構優化工作的唯讀審計。${sentences}。`);
     for (const name of ['boundaryChange', 'network', 'containers'] as const) {
-      const repo = designed('A', r => { r.scope!.facts.network = 'no'; r.scope!.factDetails = []; yes(r, name); }), design = ok(rehearse(repo, 'design')).lines[0]!;
+      const repo = designed('A', r => { r.scope!.facts.network = 'no'; r.scope!.factDetails = []; yes(r, name); }), design = ok(rehearse(repo, 'design', { actor: CODEX })).lines[0]!;
       expect(design).toContain('所屬工作預計涉及合成內容，尚待使用者授權；本派單只做唯讀設計，不執行上述操作');
       expect(design).not.toContain('依使用者授權');
       await advance(repo, 'A', 'AUDIT');
@@ -204,7 +223,9 @@ describe('devloop brief: refusals', () => {
     both(audit, 'audit', { confirms: 1 }, [at_('brief_leak', `record:${code}`)]);
     const fact = await at('B', 'DESIGN');
     edit(fact, r => { yes(r, 'productMethodAssets'); r.scope!.factDetails[0]!.detail = value; });
-    both(fact, 'design', {}, [at_('brief_leak', `statement:${code}`)]);
+    both(fact, 'design', { actor: CODEX }, [at_('brief_leak', `statement:${code}`)]);
+    // 不附聲明的派單文字裡沒有這段明細，改由紀錄本身的洩漏檢查攔下；同樣不輸出任何派單文字。
+    both(fact, 'design', {}, [at_('record_leak', code)]);
     // 不入庫的正文可以有一般絕對路徑與 URL。
     const usual = await at('B', 'IMPLEMENT');
     put(usual, BODY, '見 /srv/data/x 與 https://a.example.test/x');
@@ -230,12 +251,37 @@ describe('devloop brief: fallbacks and their authorizations', () => {
     for (const kind of ['B', 'C', 'Cs'] as const) {
       const repo = await broken(kind), n = origin(repo), text = ok(dispatch(repo, 'implement', { fallbackOf: n })).lines[0]!;
       expectImplementationChecks(text);
+      expectNeutralLimits(text);
+      // 九項事實全為 `no`：沒有例外可列。
+      expect(text).not.toContain('邊界例外：');
       expect(text).toContain('前次結果：safety_refusal\n理由摘要：合成理由\n你可以拒絕；拒絕時請說明理由。');
       expect(last(repo)).toMatchObject({ fallbackOf: n, priorOutcomeDisclosed: true, actor: policy.roles.implementFallback });
     }
     const retried = await broken('B', {}, 'service_failure');
     expect(ok(dispatch(retried, 'implement')).lines[0]).toContain('前次結果：service_failure');
     expect(last(retried).priorOutcomeDisclosed).toBe(true);
+  });
+  it('without the statement the fallback still says what the work touches, and that the authorization is not for execution', async () => {
+    // B 級只有方法資產為 `yes`：列出實際明細，但不虛構授權句。
+    const assets = designed('B', r => yes(r, 'productMethodAssets'));
+    to(assets, 'AUDIT'); audited(assets, 'audit'); to(assets, 'READY', 'IMPLEMENT'); ok(dispatch(assets, 'implement')); ok(interrupted(assets, 'service_failure'));
+    allow(assets, ['boundary']);
+    const methods = ok(dispatch(assets, 'implement', { fallbackOf: 2, fallbackAuthorizations: [1] })).lines[0]!;
+    // A 級：保留授權依據，以及「只放行修改程式」的界線。授權 #1 是邊界變更，#2 是回退。
+    const network = await at('A', 'IMPLEMENT');
+    ok(dispatch(network, 'implement')); ok(interrupted(network, 'service_failure'));
+    allow(network, ['boundary']);
+    const boundary = ok(dispatch(network, 'implement', { fallbackOf: 2, fallbackAuthorizations: [2] })).lines[0]!;
+
+    for (const [repo, text] of [[assets, methods], [network, boundary]] as const) {
+      expect(last(repo).actor).toEqual(policy.roles.implementFallback);
+      expectNeutralLimits(text);
+      // 例外行是派單文字的一部分，重新取得須逐字相同。
+      expect(ok(run(repo, 'brief', WP1, '--call', String(last(repo).seq), '--body', BODY)).lines).toEqual([text]);
+    }
+    expect(methods).toContain('邊界例外：所屬工作會修改產品的角色、Skill 或方法文字：合成內容。');
+    expect(methods).not.toContain('使用者授權');
+    expect(boundary).toContain('邊界例外：所屬工作涉及合成內容，依使用者授權 #1；該授權只放行修改程式，不是真實執行授權。');
   });
   it('the conditions are checked before the dispatch', async () => {
     const repo = await broken('B'), F = (code: string) => at_('fallback_invalid', `calls.2:${code}`);

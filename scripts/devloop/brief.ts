@@ -29,8 +29,10 @@ const KIND = { architecture: '架構優化', tooling: '離線工具', process_do
 const READ_ONLY: Readonly<Partial<Record<Role, string>>> = { design: '設計', audit: '審計', review: '審計' };
 /** 需要使用者授權才能修改的事實；`productMethodAssets` 屬 B 級，不寫授權依據。 */
 const AUTHORIZED: readonly FactName[] = ['boundaryChange', 'network', 'containers'];
+/** 派單開頭附加【強制工程邊界聲明】段落的目標 provider；九項事實檢查仍適用於全部角色。 */
+export const STATEMENT_PROVIDERS: ReadonlySet<string> = new Set(['claudeAgent', 'codex']);
 
-/** 四種角色共用，不依賴 `gate`：`DESIGN` 不執行開發期檢查，卻同樣要輸出聲明。缺少任何必要事實就只回問題。 */
+/** 四種角色共用，不依賴 `gate`：`DESIGN` 不執行開發期檢查，卻同樣要核對事實並組句；是否寫進派單由 `STATEMENT_PROVIDERS` 決定。缺少任何必要事實就只回問題。 */
 export function dispatchFacts(record: WorkRecord, role: Role, authorization: number | null): { sentences: string[] } | { problems: Problem[] } {
   const { scope } = record;
   if (!scope) return { problems: [{ code: 'need_scope', at: 'scope' }] };
@@ -75,15 +77,24 @@ type Draft = Omit<Call, 'dispatch' | 'priorOutcomeDisclosed'> & { dispatch: Omit
 /** 只使用派單當時就已固定的內容，所以日後可以重新產生同一份文字。正文原樣放在最後，不修改也不加結尾。 */
 function compose(record: WorkRecord, call: Draft, sentences: readonly string[], acceptance: string, body: string): { segments: Segment[]; text: string; prior: boolean } {
   const { role } = call, scope = record.scope!, prior = priorOf(record, call), segments: Segment[] = [];
-  segments.push(['statement', `【強制工程邊界聲明】${sentences[0]}。${sentences.slice(1).join('；')}。`]);
+  const includeStatement = STATEMENT_PROVIDERS.has(call.actor.provider);
+  if (includeStatement) segments.push(['statement', `【強制工程邊界聲明】${sentences[0]}。${sentences.slice(1).join('；')}。`]);
   const roles: Record<Role, string> = { design: '方案設計', audit: '實作前設計審計', implement: call.fallbackOf === null ? '實作' : '實作回退', review: '實作後審計' };
-  const limits = role === 'implement'
-    ? '只修改下列可寫入範圍；不執行 git commit 或 git push；不啟動真實求解 run；範圍不足時停下回報，不自行擴大；不再轉派給其他代理。'
-    : '唯讀：不修改任何檔案；不啟動容器或模型 run；不再轉派給其他代理。';
+  // 沒有聲明段時，操作邊界只能由「限制」行承載；值為 `yes` 的事實另在下方「邊界例外」列出。
+  const limits = role !== 'implement'
+    ? '唯讀：不修改任何檔案；不啟動容器或模型 run；不再轉派給其他代理。'
+    : includeStatement
+      ? '只修改下列可寫入範圍；不執行 git commit 或 git push；不啟動真實求解 run；範圍不足時停下回報，不自行擴大；不再轉派給其他代理。'
+      : '只修改下列可寫入範圍；不執行 git commit 或 git push；不連線目標、不讀取憑證或 `.env`、不讀取題目材料、不呼叫真實求解模型、不啟動真實求解 run，未於下方列明者不修改產品的角色、Skill 或方法文字，不建立對外網路連線、不啟動容器、不新增或放寬工具、網路、沙箱、權限或預算；範圍不足時停下回報，不自行擴大；不再轉派給其他代理。';
   segments.push(['header', `工作包：${record.id}\n角色：${roles[role]}\n級別：${record.level}\n限制：${limits}`]);
   if (prior) segments.push(['prior', `前次結果：${prior.outcome}\n理由摘要：${prior.outcomeEvidence ?? '無'}\n你可以拒絕；拒絕時請說明理由。`]);
   const lines = [`規格：${call.dispatch.specPath === null ? '無' : `\`${call.dispatch.specPath}\``}`, `可寫入：${list(scope.write)}`, `可讀取：${list(scope.read)}`, `禁止碰觸：${list(scope.forbidden)}`, `主控整合驗收命令：\`${acceptance}\``];
   if (role === 'implement') {
+    if (!includeStatement) {
+      // `sentences.slice(1)` 與 `FACT_SENTENCES` 鍵序一一對應。省略聲明時，實際涉及的內容與「授權不是執行授權」的界線仍須保留。
+      const names = Object.keys(FACT_SENTENCES) as FactName[], yesSentences = sentences.slice(1).filter((_, i) => scope.facts[names[i]!] === 'yes');
+      if (yesSentences.length > 0) lines.push(`邊界例外：${yesSentences.join('；')}。`);
+    }
     lines.push('開發檢查：程式或測試改動跑 `npm run typecheck` 與受影響測試（含相關慢檔），建置或載入入口改動加跑 `npm run build`。純文件跑相關 lint。回報結果與未驗證項。');
     lines.push('已有充分保障可沿用並指出位置，只補具體缺口，保留原反例及必要負向保護。');
     if (record.level === 'C' && scope.write.some(path => path.startsWith('tests/'))) {
