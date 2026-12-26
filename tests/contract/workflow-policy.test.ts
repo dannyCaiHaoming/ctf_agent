@@ -167,7 +167,7 @@ describe('V29 workflow policy: one definition, every reference in step', () => {
     ['主表的設計 provider', DEV, 'providerInstanceId: "antigravity"', 'providerInstanceId: "opencode"'],
     ['手冊正文的顯示名稱', DEV, '（Claude Opus 5.6 High）', '（Claude Opus 5.5 High）'],
     ['做題手冊的顯示名稱', SOLVE, 'Claude Opus 5.6 High', 'Claude Opus 5.5 High'],
-    ['做題手冊的實驗模型', SOLVE, 'OpenCode DeepSeek V4.1 Flash High', 'OpenCode DeepSeek V4 Flash High'],
+    ['做題手冊的實驗模型', SOLVE, 'Pi DeepSeek V4.1 Flash High', 'Pi DeepSeek V4 Flash High'],
     ['AGENTS.md 的型號', 'AGENTS.md', 'Opus 5.6', 'Opus 5.5'],
     ['CLAUDE.md 的對應', 'CLAUDE.md', '`implementer`（`claude-sonnet-5-6`）', '`implementer`（`claude-opus-5-6`）'],
     ['README.md 的對應', 'README.md', '`implementer-high`（`claude-sonnet-5-6`）', '`implementer-high`（`claude-opus-5-6`）'],

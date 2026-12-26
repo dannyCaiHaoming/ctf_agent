@@ -26,7 +26,7 @@
 
 > **在 Claude Code 內直接工作、沒有 T3 派單時**：A、B 級交給 [`implementer-high`](../.claude/agents/implementer-high.md)，C 級交給 [`implementer`](../.claude/agents/implementer.md)（皆為 Claude Sonnet 5.6）。代理檔省略 `effort`，由 Claude Code 依呼叫參數、環境及模型設定決定，跨模型時不保證沿用主 session 的強度。T3 派單仍按上表傳入 `options`。
 >
-> **註（OpenCode 模型識別碼）**：本環境的 `opencode` 實例暴露 `huoshan1/deepseek-v4.1-flash`（`variant`：`low`／`high`／`max`）與 `huoshan1/MiniMax-M4`；原 `deepseek_harness` 實例與舊的 `volcengine`／`zhipu`／`baidu` 渠道條目已停用。開發流程控制與實作回退固定使用 `variant: "max"`；做題手冊的實驗模式跑題與唯讀復盤使用 `variant: "high"`。若所需模型或變體不可用，先經 `orchestrator_capabilities` 確認，再依使用者當次指示處理；未經指示不私自改用其他模型或變體。
+> **註（OpenCode 模型識別碼）**：本環境的 `opencode` 實例暴露 `huoshan1/deepseek-v4.1-flash`（`variant`：`low`／`high`／`max`）與 `huoshan1/MiniMax-M4`；原 `deepseek_harness` 實例與舊的 `volcengine`／`zhipu`／`baidu` 渠道條目已停用。開發流程控制與實作回退固定使用 `variant: "max"`；做題手冊的實驗模式跑題與唯讀復盤改用 `pi` 實例，參數見 [做題手冊 §1](multi-model-solving-workflow.md#1-角色與模型分工t3-code-delegate_task)。若所需模型或變體不可用，先經 `orchestrator_capabilities` 確認，再依使用者當次指示處理；未經指示不私自改用其他模型或變體。
 
 ---
 
