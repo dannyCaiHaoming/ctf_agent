@@ -7,7 +7,7 @@ import { attribute, digestOf, keepsEveryLine, landedAcceptance, readInside, read
 import { periodOf, type Facts, type Problem, type WorkspaceFacts } from './gate.js';
 import { DevloopError, Git, type TreeEntry } from './git.js';
 import { challengeNames, type Names } from './leak.js';
-import { parsePolicy, type Policy } from './policy.js';
+import { parsePolicy, ruleForFile, type Policy } from './policy.js';
 import { Signal, WorkRecord } from './record.js';
 
 export const SIGNAL_DIR = `${WORK_DIR}/signals`, SPEC_DIR = 'docs/superpowers/specs', LOCAL_DIR = '.devloop';
@@ -176,13 +176,25 @@ export class Context {
 
   private workspaceFacts(record: WorkRecord): WorkspaceFacts {
     const { tree, changes } = this.changesFrom(record.base!.commit), { own, baselineChanged } = attribute(record.base!.entries, changes);
-    const reduced = record.level !== 'C' ? [] : own.filter(change => {
-      const before = change.path.startsWith('tests/') ? tree.get(change.path) : undefined;
-      if (!before) return false;
-      const now = change.kind === 'file' ? this.workspace.content(change.path) : undefined;
-      return !now || !keepsEveryLine(this.git.blob(before.oid), now);
-    });
-    return { acceptance: this.acceptance(), own: own.map(c => c.path), baselineChanged, testsReduced: reduced.map(c => c.path) };
+    const testsReduced: string[] = [];
+    let rewriteCandidate: string | undefined;
+    if (record.level === 'C') for (const change of own) {
+      const { path } = change, before = path.startsWith('tests/') ? tree.get(path) : undefined;
+      if (!before) continue;
+      const now = change.kind === 'file' ? this.workspace.content(path) : undefined;
+      const pilot = ruleForFile(this.policy, path)?.equivalentRewrite;
+      if (pilot && change.executable !== (before.mode === '100755')) {
+        testsReduced.push(path);
+        continue;
+      }
+      if (now && keepsEveryLine(this.git.blob(before.oid), now)) continue;
+      testsReduced.push(path);
+      // 基準可能已含未提交的政策修改，不能讓工作區自行給這次改寫放行。
+      if (pilot && own.length === 1 && now?.toString('utf8').trim()
+        && this.committedPolicy(record.base!.commit)?.[0] === this.policyDigest
+        && this.committedPolicy(this.head)?.[0] === this.policyDigest) rewriteCandidate = path;
+    }
+    return { acceptance: this.acceptance(), own: own.map(c => c.path), baselineChanged, testsReduced, rewriteCandidate };
   }
 
   /** `signals` 可換成候選帳本：轉移與它寫入的事件要一起判斷。 */

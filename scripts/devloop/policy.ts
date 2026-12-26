@@ -20,8 +20,13 @@ const isRulePath = (path: string): boolean => {
     && posix.normalize(bare) === bare && !bare.endsWith('/') && bare.split('/')[0] !== '..';
 };
 // 敏感路徑必須是 B 級：C 級免除實作前審計，兩者並存會讓紅線檔案略過審計。
-const pathRule = z.object({ path: z.string().refine(isRulePath, 'rule_path'), level: z.enum(['B', 'C']), sensitive: z.boolean() }).strict()
-  .refine(rule => !rule.sensitive || rule.level === 'B', 'sensitive_level');
+const pathRule = z.object({
+  path: z.string().refine(isRulePath, 'rule_path'), level: z.enum(['B', 'C']), sensitive: z.boolean(),
+  equivalentRewrite: z.literal(true).optional()
+}).strict()
+  .refine(rule => !rule.sensitive || rule.level === 'B', 'sensitive_level')
+  // D2 只核准這一檔。政策可撤回試點，不能只靠新增路徑規則擴大到混有紅線的檔案。
+  .refine(rule => !rule.equivalentRewrite || (rule.level === 'C' && rule.path === 'tests/contract/stagnation-http-interval.test.ts'), 'rewrite_pilot');
 
 export const Policy = z.object({
   schema: z.literal(3), version: z.number().int().positive(),

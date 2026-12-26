@@ -50,8 +50,8 @@ function modelDrift(p: Policy, files: Files): string[] {
   }
   for (const [name, key] of [[AGENT_AB, 'implementAB'], [AGENT_C, 'implementC']] as const) {
     const front = asRecord(parseYaml(/^---\n([\s\S]*?)\n---\n/.exec(files[name]!)?.[1] ?? ''));
-    const { model, options } = p.roles[key];
-    if (front.model !== model || front.effort !== options.effort) out.push(`${name}: model 或 effort 與政策不符`);
+    if (front.model !== p.roles[key].model) out.push(`${name}: model 與政策不符`);
+    if (Object.hasOwn(front, 'effort')) out.push(`${name}: 不應固定 Claude Code 的 effort`);
   }
   // 兩個入口都寫明哪個子代理用哪個型號，對調也要抓到。
   for (const name of ['CLAUDE.md', 'README.md']) {
@@ -173,8 +173,9 @@ describe('V29 workflow policy: one definition, every reference in step', () => {
     ['README.md 的對應', 'README.md', '`implementer-high`（`claude-sonnet-5-6`）', '`implementer-high`（`claude-opus-5-6`）'],
     ['C 級子代理的型號', AGENT_C, `model: ${implementC.model}`, 'model: claude-opus-5-6'],
     ['A、B 級子代理的型號', AGENT_AB, `model: ${implementAB.model}`, 'model: claude-opus-5-6'],
-    ['A、B 級子代理的強度', AGENT_AB, 'effort: max', 'effort: high'],
-    ['C 級子代理的強度', AGENT_C, 'effort: max', 'effort: high'],
+    ['T3 實作選項漂移', DEV, 'options: { effort: "max" }', 'options: { effort: "high" }'],
+    ['A、B 級子代理固定強度', AGENT_AB, `model: ${implementAB.model}`, `model: ${implementAB.model}\neffort: max`],
+    ['C 級子代理固定強度', AGENT_C, `model: ${implementC.model}`, `model: ${implementC.model}\neffort: max`],
     ['codex.sh 的實際型號', CODEX, `think) model="${policy.codexCli.think}"`, 'think) model="gpt-6.2-astra"'],
     ['codex.sh 的用法說明', CODEX, `impl ：${policy.codexCli.impl}`, `impl ：${policy.codexCli.think}`],
     ['package.json 的驗收內容', 'package.json', 'npm run typecheck && npm run build && npm test', 'npm run typecheck && npm run test:deterministic'],
@@ -286,6 +287,8 @@ describe('V29 workflow policy: file validation', () => {
     ['驗收命令為空', value => { value.acceptance = ''; }],
     ['重複路徑', value => { value.paths.push(value.paths[0]); }],
     ['敏感路徑標成 C 級', value => { value.paths[0].level = 'C'; }],
+    ['敏感檔開放等價改寫', value => { value.paths[0].equivalentRewrite = true; }],
+    ['整個目錄開放等價改寫', value => { value.paths.push({ path: 'tests/contract/helpers/', level: 'C', sensitive: false, equivalentRewrite: true }); }],
     ['不支援的級別', value => { value.paths[0].level = 'A'; }],
     ...['', '.', './', '/', '/docs/', './docs/', '../x', 'docs//', 'docs/**'].map((path): [string, (value: Record<string, any>) => void] => [`非法路徑 ${JSON.stringify(path)}`, value => { value.paths[0].path = path; }]),
   ])('refuses %s', (_label, change) => {

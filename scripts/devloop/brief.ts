@@ -86,6 +86,9 @@ function compose(record: WorkRecord, call: Draft, sentences: readonly string[], 
   if (role === 'implement') {
     lines.push('開發檢查：程式或測試改動跑 `npm run typecheck` 與受影響測試（含相關慢檔），建置或載入入口改動加跑 `npm run build`。純文件跑相關 lint。回報結果與未驗證項。');
     lines.push('已有充分保障可沿用並指出位置，只補具體缺口，保留原反例及必要負向保護。');
+    if (record.level === 'C' && scope.write.some(path => path.startsWith('tests/'))) {
+      lines.push('既有測試僅限手冊 §4 的單檔試點可等價改寫，須交代前後情境與斷言。其餘刪改、搬移或等價性不明時停下回報。');
+    }
   } else if (role === 'design') {
     lines.push('驗證計畫：指出要辨識的失敗、可沿用的保障及缺口，選能可信驗證的最低成本層次。');
   }

@@ -1,6 +1,6 @@
 {
   "schema": 3,
-  "version": 3,
+  "version": 4,
   "install": "npm ci --legacy-peer-deps",
   "acceptance": "npm run check",
   "roles": {
@@ -26,6 +26,7 @@
     { "path": "tests/contract/workflow-policy.test.ts", "level": "B", "sensitive": true },
     { "path": "tests/contract/devloop-records.test.ts", "level": "B", "sensitive": true },
     { "path": "tests/contract/manual-script-dependencies.test.ts", "level": "B", "sensitive": true },
+    { "path": "tests/contract/stagnation-http-interval.test.ts", "level": "C", "sensitive": false, "equivalentRewrite": true },
     { "path": "tests/contract/", "level": "C", "sensitive": false },
     { "path": "tests/eval/", "level": "C", "sensitive": false },
     { "path": "tests/bootstrap/", "level": "C", "sensitive": false },

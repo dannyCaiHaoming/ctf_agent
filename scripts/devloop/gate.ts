@@ -17,6 +17,8 @@ export interface WorkspaceFacts {
   baselineChanged: readonly string[];
   /** C 級改動中，刪改了既有測試內容的檔案。 */
   testsReduced: readonly string[];
+  /** 原地改寫且政策已提交的單一試點檔。等價性仍須主控複檢。 */
+  rewriteCandidate?: string;
 }
 export interface Facts {
   policy: Policy;
@@ -402,7 +404,10 @@ function invariantProblems(v: View): Problem[] {
   scope.write.forEach((pattern, i) => { if (intersects(PATH_ONLY, pattern) || intersects(`${WORK_DIR}/**`, pattern)) out.push({ code: 'scope_unsupported', at: `scope.write.${i}` }); });
   out.push(...problems);
   if (record.level > level) out.push({ code: 'level_too_low', at: 'level' });
-  if (record.level === 'C') for (const path of facts.workspace?.testsReduced ?? []) out.push({ code: 'test_removal_needs_b', at: path });
+  if (record.level === 'C') for (const path of facts.workspace?.testsReduced ?? []) {
+    if (path === facts.workspace?.rewriteCandidate && scope.write.length === 1 && scope.write[0] === path) continue;
+    out.push({ code: 'test_removal_needs_b', at: path });
+  }
   out.push(...factProblems(scope));
   const needsAuthorization = record.level === 'A' || level === 'A';
   if (needsAuthorization && !record.authorizations.some(a => a.kind === 'boundary_change' && facts.specDigest !== null && a.binds.specDigest === facts.specDigest && a.binds.scopeDigest === v.scopeDigest)) {

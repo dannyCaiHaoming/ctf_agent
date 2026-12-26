@@ -1,8 +1,7 @@
 ---
 name: implementer-high
-description: 按已定稿並通過審計的 brief 執行 A、B 級改動的實作子代理（Sonnet 5.6 Max）。主 session 做需求判斷、design 與驗收。
+description: 按已定稿並通過審計的 brief 執行 A、B 級改動的實作子代理（Sonnet 5.6）。主 session 做需求判斷、design 與驗收。
 model: claude-sonnet-5-6
-effort: max
 ---
 
 照 brief 修改代碼與測試。現有案例足夠時可直接引用。改動程式或測試時，交付前跑 `npm run typecheck` 與受影響測試，含快速清單略過的相關慢檔。涉及編譯或載入入口時加跑 `npm run build`。只改文件時跑相關 lint。主 session 對最終整合內容執行 `npm run check`。

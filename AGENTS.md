@@ -26,7 +26,7 @@
 
 ## 開發規範與導覽
 
-- 修改開發代碼（`apps/`、`packages/`、`scripts/`、`tests/`）前，依 [TypeScript 優化與開發準則](docs/development/typescript-guidelines.md) 與已安裝的第三方開發 Skill（[typescript-clean-code](.claude/skills/typescript-clean-code/SKILL.md)、[typescript-skill](.claude/skills/typescript-skill/SKILL.md)）執行：先建 typecheck／測試基線，小步做行為等價優化，關鍵註釋寫「為什麼」與不變量，不調高任何 lint 基線。
+- 修改開發代碼（`apps/`、`packages/`、`scripts/`、`tests/`）前，依 [TypeScript 優化與開發準則](docs/development/typescript-guidelines.md) 先建 typecheck／測試基線，小步做行為等價優化，關鍵註釋寫「為什麼」與不變量，不調高任何 lint 基線。第三方開發 Skill 依準則按任務選讀。
 - 想理解一次 run、extension 控制 RPC 與 ControlService 控制流，或要補教學性註釋：讀 [產品運行與控制流導覽](docs/development/run-lifecycle.md)。
 - 第三方 Skill 的來源、commit 與授權見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)。這些規範與 Skill 僅供開發使用，不寫入或複製進 `product/`。
 - 模型固定使用 Opus 5.6／Sonnet 5.6；若執行環境無對應版本，回報使用者，不自行降版或換族。[開發手冊 §3](docs/multi-model-arch-dev-workflow.md#3-中斷處置與實作回退) 預先授權的實作回退不算自行換族。

@@ -15,7 +15,7 @@
 - 收到用户提出的问题点，需要先详尽排查再通过多模型协作找出核心修复方案：先做 [开发手册 §4 前置排查](../multi-model-arch-dev-workflow.md#前置排查問題點受理與問題卡) 形成问题卡，经 Step 0 后做 [核心修复提案与裁决](../multi-model-arch-dev-workflow.md#核心修復提案與裁決)，再进入 Step 1。
 - 准备修补既有机制，或同一失败在修复后再次出现：先做 [开发手册 §4 Step 0 根源审查](../multi-model-arch-dev-workflow.md#step-0根源審查先決定該不該修這個機制再決定怎麼修)，确认引入来源、当时前提与替代方案，再决定保留、改写、取代或移除。
 - 需要核对失败、版本或原始证据：沿 design 指定的位置读取必要记录，不默认加载整个 gates 或 run。历史迁移文档不作为当前任务清单。
-- 修改开发代码或想理解产品运行与控制流：读 [TypeScript 优化与开发准则](../development/typescript-guidelines.md) 与 [产品运行与控制流导览](../development/run-lifecycle.md)；第三方开发 Skill（`typescript-clean-code`、`typescript-skill`，来源与固定 commit 见 [UPSTREAM.md](../../.claude/skills/UPSTREAM.md)）仅开发使用，不进入 `product/`。
+- 修改开发代码或想理解产品运行与控制流：读 [TypeScript 优化与开发准则](../development/typescript-guidelines.md) 与 [产品运行与控制流导览](../development/run-lifecycle.md)；第三方开发 Skill 按任务选读（`typescript-clean-code`、`typescript-skill`，来源与固定 commit 见 [UPSTREAM.md](../../.claude/skills/UPSTREAM.md)）仅开发使用，不进入 `product/`。
 
 本索引只帮助选择文档，不会自动加载内容，也不向产品解题 Agent 注入这些开发资料。状态描述不授予真实模型运行、提交或部署权限；按用户当前目标推进，不由索引推导下一项任务。
 
@@ -88,7 +88,7 @@
 | 治理替代審計、V32 流程與文件一致性、偶發測試 | [V33：開發流程治理](specs/2026-12-25-design-v33-development-workflow-governance.md) | 已實作並通過無模型驗收與 Gemini 4 Neon 實作後審計（2026-12-25）：93 檔／3,974 項；V32 A3/A4 修正另開工作包，真實 run 未驗證。 |
 | 修正工作簿新欄位容量順序與儲存紀錄去敏 | [V34：工作簿新欄位的容量順序與儲存紀錄去敏統一](specs/2026-12-25-design-v34-v32-workbook-capacity-and-redaction-fixes.md) | 部分實作（2026-12-25）：批次 1 已實作並通過 Codex 實作後審計（93 檔／3,989 項）；批次 2–4 待修訂確認。 |
 | 加快開發中的測試回饋與驗收、離線查詢 run 事件或重現狀態機序列 | [V35：開發測試回饋、離線排查與狀態機復現工具](specs/2026-12-25-design-v35-test-feedback-and-offline-diagnostics.md) | 已實作並通過無模型確定性測試與實作後審計（2026-12-25）：104 檔／4,039 項，主控獨立驗收 3 次全過；慢檔拆分、`test:fast`、增量 typecheck、`run-query` 與狀態機情境；真實模型行為收益未實測。 |
-| 判斷測試是否充分、審計補測要求、分配驗收責任或調整 Pi 快速測試 | [測試治理與分層回饋](specs/2026-12-26-design-test-governance.md) | 已實作 D1、D3、D4（2026-12-26）。快速清單及對照組各三次通過。D2、D5、D6 未啟用，真實模型收益未驗證。 |
+| 判斷測試是否充分、審計補測要求、分配驗收責任或調整 Pi 快速測試 | [測試治理與分層回饋](specs/2026-12-26-design-test-governance.md) | 已實作 D1、D3、D4、D5a、D5b（2026-12-26）。D2 限進度統計測試單檔試點，D6 暫緩。快速清單及對照組各三次通過，真實模型收益未驗證。 |
 | C 級回退與工作包派單、寫入、驗收命令 | [V31：C 級回退與工作包派單、寫入、驗收命令](specs/2026-12-25-design-v31-v29-steps-3-5-and-c-fallback.md) | 已實作並通過無模型驗收與實作後審計（2026-12-25）：92 檔／3,868 項；真實 run 未驗證。 |
 | 修復 V19-A3 子結果歸因、非停擺式檢查點交接與重推理治理、回呼觀測模型與防盲試訊號 | [V22：子結果歸因修復、非停擺式檢查點交接與回呼觀測硬化](specs/2026-12-23-design-v22-child-attribution-checkpoints-and-callback-observability.md) | 已實作並通過無模型驗收（2026-12-23，86 檔／2,798 項、typecheck、build、post-fix-verify self-test）；真實模型收益未驗證。 |
 | 精简产品角色清单、将 Intake／同题互斥／提交快照上移宿主或瘦身角色提示词 | [角色压缩与确定性宿主流程](specs/2026-12-04-design-v1-role-compression-and-deterministic-flows.md) | 已落地／待真实 run 验证（2026-12-04）：保留 1 主角色（`coordinator`）＋4 活跃子角色（`domain-solver`/`engineer`/`verifier`/`recovery-critic`）（`engineer` 其后由 V4 停用，现行为 1 主角色＋3 子角色），在 `opencode.json` 与 `ControlService`（`disabledRoles`）双层停用 `intake`/`recon`/`reference`/`strategy`（保留 9 角色 `ROLES` 历史兼容）；落地 Coordinator 专属去敏 `intake` 投影与 `submission_snapshot`、同题单一活跃 Solver 互斥、`recon.note` 纯 `file` `tested` 前提非阻断提醒，并将 `product/` 提示词由 52,279 bytes 压至 24,189 bytes（`coordinator.md` 15,211→4,981 bytes）；通过 `typecheck`、`build` 与全套 64 档／1,055 项确定性测试；真实模型遵循与 token／解出率收益待授权 run。 |

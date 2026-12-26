@@ -24,7 +24,7 @@
 | **C 級實作** | Claude Sonnet 5.6 Max | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`, `options: { effort: "max" }` | 只改 C 級路徑，其餘限制與 A、B 級實作相同；發現需要碰到 B 級路徑時停下回報。 |
 | **實作回退** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }` | 任一級別的實作中斷，且 [§3.2](#32-回退條件) 的條件全部成立時啟用。規格、範圍、測試與驗收標準與原派單相同，限制也相同。 |
 
-> **在 Claude Code 內直接工作、沒有 T3 派單時**：A、B 級交給 [`implementer-high`](../.claude/agents/implementer-high.md)，C 級交給 [`implementer`](../.claude/agents/implementer.md)（皆為 Claude Sonnet 5.6 Max）。
+> **在 Claude Code 內直接工作、沒有 T3 派單時**：A、B 級交給 [`implementer-high`](../.claude/agents/implementer-high.md)，C 級交給 [`implementer`](../.claude/agents/implementer.md)（皆為 Claude Sonnet 5.6）。代理檔省略 `effort`，由 Claude Code 依呼叫參數、環境及模型設定決定，跨模型時不保證沿用主 session 的強度。T3 派單仍按上表傳入 `options`。
 >
 > **註（OpenCode 模型識別碼）**：本環境的 `opencode` 實例暴露 `huoshan1/deepseek-v4.1-flash`（`variant`：`low`／`high`／`max`）與 `huoshan1/MiniMax-M4`；原 `deepseek_harness` 實例與舊的 `volcengine`／`zhipu`／`baidu` 渠道條目已停用。開發流程控制與實作回退固定使用 `variant: "max"`；做題手冊的實驗模式跑題與唯讀復盤使用 `variant: "high"`。若所需模型或變體不可用，先經 `orchestrator_capabilities` 確認，再依使用者當次指示處理；未經指示不私自改用其他模型或變體。
 
@@ -316,7 +316,9 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
 - **未分類路徑不得當成 C**：先更新政策檔。
 - **目錄樣式取最高級別**：`dir/**` 的級別是所有相交規則中最高者，所以 `tests/contract/**` 屬 B 級敏感；C 級測試工作要列出精確檔名。
 - **A 級的 `boundary_change` 授權不是執行授權**：它只放行「修改會影響邊界的程式」。連接題目服務、運行題目腳本、真實求解 run 與真實模型驗證，仍須由使用者另外給出對象、環境、用途、模型與 token 預算，且單次有效。上表中的 `targetContact`、`realModelCalls`、`realRun` 仍判為 A 級，只是不由本流程承接（§2.1）。
-- **C 級不得削弱測試**：刪改或改名 `tests/` 下任何已追蹤檔案的既有內容，至少升為 B 級。工具只能保守證明「基準的每一行仍依原順序存在」，不能證明測試語義沒有改變：在既有檔案加入略過標記、提早返回，或改動被引用的輔助函式，都可能通過。C 級工作改到既有測試時，主控須人工檢視該檔的完整差異。
+- **C 級不得削弱測試**。除下列試點外，`tests/` 下既有檔案的刪改、改名或搬移至少升為 B 級。devloop 檢查基準每一行是否仍按原順序存在。
+- **D2 單檔試點**。只允許政策標記 `equivalentRewrite: true` 的 [進度統計測試](../tests/contract/stagnation-http-interval.test.ts)。brief、`scope.write` 與實際改動都只能列這個精確檔名。基準提交、HEAD 與工作區的政策摘要須一致。限原地改案例名、抽取檔內 setup 或保留所有情境的參數化。刪檔、清空、改權限、搬移、改共用 helper 或 fixture、涉及紅線或改變執行條件時，停下並至少升為 B 級。
+- **主控複檢**。逐行檢查和試點都不能證明語義等價。C 級工作改到既有測試時，主控須檢視完整差異，逐一核對輸入、前置狀態、獨立期望、斷言、負向情境、副作用和實際執行條件，留意略過、提前返回和 fixture 變化。不能確認等價時至少升為 B 級。試點須交代前後對應，仍跑完整驗收。
 - **自願做的審計也算數**：審計一旦派出，即使該級別不要求，也須收錄並解決其中的 blocker，才能完成。
 - **C 級只免除實作前審計這一步**：工作仍限於使用者當次要求的範圍，由主控複檢並跑完整驗收命令。
 - 單行錯字或註釋修正不必走完整流程，但不得碰敏感路徑；執行期字串不算錯字。

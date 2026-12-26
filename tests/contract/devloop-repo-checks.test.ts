@@ -183,6 +183,40 @@ describe('devloop in a repository: baseline and ownership', () => {
     }
   });
 
+  const pilot = 'tests/contract/stagnation-http-interval.test.ts';
+  const denied = `test_removal_needs_b: ${pilot}`;
+  it.each([true, false])('C 級單檔原地改寫，試點政策已提交 = %s', committed => {
+    const repo = repository(), file = 'scripts/devloop/policy.json', r = record('brief');
+    put(repo, pilot, "it('old name', check);\n");
+    if (!committed) put(repo, file, JSON.stringify({ ...policy, paths: policy.paths.filter(rule => rule.path !== pilot) }));
+    git(repo, 'add', pilot, file); git(repo, 'commit', '-qm', 'pilot base');
+    // 已存在於工作區基準的政策改動也不能給試點自行授權。
+    if (!committed) put(repo, file, JSON.stringify(policy));
+    r.base = digest(repo).base;
+    r.scope!.write = [pilot];
+    put(repo, LEDGER, JSON.stringify(signal(V1)));
+    save(repo, r);
+    put(repo, pilot, "it('new name', check);\n");
+    if (!committed) {
+      expect(enter(repo, 'READY').lines).toEqual([denied]);
+      return;
+    }
+    expect(enter(repo, 'READY')).toEqual({ code: 0, lines: [`pass: ${WP1} READY`] });
+
+    r.scope!.write.push('tests/eval/x.test.ts');
+    save(repo, r);
+    expect(enter(repo, 'READY').lines).toContain(denied);
+    r.scope!.write = [pilot];
+    save(repo, r);
+    chmodSync(join(repo, pilot), 0o755);
+    expect(enter(repo, 'READY').lines).toContain(denied);
+    chmodSync(join(repo, pilot), 0o644);
+    put(repo, pilot, '  \n');
+    expect(enter(repo, 'READY').lines).toContain(denied);
+    rmSync(join(repo, pilot));
+    expect(enter(repo, 'READY').lines).toContain(denied);
+  });
+
   it.each<[string, (repo: string) => void, string[]]>([
     ['附加一行', repo => put(repo, 'tests/contract/workbook.test.ts', 'zero\none\nhalf\ntwo\nthree\n'), []],
     ['刪除一行', repo => put(repo, 'tests/contract/workbook.test.ts', 'one\n'), ['tests/contract/workbook.test.ts']], ['改寫一行', repo => put(repo, 'tests/eval/x.test.ts', 'one\n2\n'), ['tests/eval/x.test.ts']],
