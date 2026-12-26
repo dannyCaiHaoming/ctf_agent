@@ -6,24 +6,24 @@
 /** UTF-8 byte ceilings of the shared rules and role files, frontmatter and newlines included (V16-2). */
 export const ROLE_FILE_MAX_BYTES = Object.freeze({
   'product/AGENTS.md': 3_000,
-  'product/opencode/agents/domain-solver.md': 4_500,
-  'product/opencode/agents/coordinator.md': 4_000,
-  'product/opencode/agents/recovery-critic.md': 3_500,
-  'product/opencode/agents/verifier.md': 3_039,
-  'product/opencode/agents/static-analyst.md': 2_000
+  'product/pi/agents/domain-solver.md': 4_500,
+  'product/pi/agents/coordinator.md': 4_000,
+  'product/pi/agents/recovery-critic.md': 3_500,
+  'product/pi/agents/verifier.md': 3_039,
+  'product/pi/agents/static-analyst.md': 2_000
 } as const);
 
 /** The shared rules and the three roles that V16-2 slimmed. */
 export const SLIMMED_ROLE_FILES = Object.freeze([
   'product/AGENTS.md',
-  'product/opencode/agents/domain-solver.md',
-  'product/opencode/agents/coordinator.md',
-  'product/opencode/agents/recovery-critic.md'
+  'product/pi/agents/domain-solver.md',
+  'product/pi/agents/coordinator.md',
+  'product/pi/agents/recovery-critic.md'
 ] as const);
 /** Ceiling of the four slimmed files together. */
 export const SLIMMED_ROLE_FILES_MAX_BYTES = 15_000;
 /** The unchanged Verifier, added to the slimmed files for the default role set. */
-export const DEFAULT_ROLE_EXTRA_FILE = 'product/opencode/agents/verifier.md';
+export const DEFAULT_ROLE_EXTRA_FILE = 'product/pi/agents/verifier.md';
 /** Ceiling of the slimmed files plus the Verifier. */
 export const DEFAULT_ROLE_FILES_MAX_BYTES = 18_039;
 

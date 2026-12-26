@@ -1,0 +1,10 @@
+{
+  "profileId": "m1-t1-dev",
+  "solverMode": "m1",
+  "solverProfile": { "promptTemplateVersion": "pi-t1/v1", "toolManifestVersion": "ctf-managed-t1/v1" },
+  "pi": { "configPath": "./pi.m1.example.json" },
+  "reference": { "enabled": false },
+  "budget": { "wallClockMs": 600000, "maxSteps": 40, "maxToolJobs": 20, "maxObservableTokens": 100000 },
+  "learning": { "enabled": true, "maxObservableTokens": 40000, "wallClockMs": 120000 },
+  "os": { "platform": "macos" }
+}

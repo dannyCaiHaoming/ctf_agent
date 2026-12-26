@@ -34,7 +34,7 @@ export interface ModelCallRecord {
   userMessageID: string | null;
   assistantMessageID: string | null;
   startedAt: number;
-  /** First OpenCode stream part/delta event seen by the host; not the HTTP response-header time. */
+  /** First engine stream part/delta event seen by the host; not the HTTP response-header time. */
   firstActivityAt: number | null;
   lastActivityAt: number;
   endedAt: number | null;
@@ -54,7 +54,7 @@ export interface ModelCallRecord {
   /** V19 Batch 4a: host Execution.ref bound at model.call admission for child executions; omitted for root or unbound calls. */
   executionRef?: string;
   /**
-   * V22 §3.3: first reasoning and first text/tool output of the current attempt, from events the plugin tied to this admission and attempt.
+   * V22 §3.3: first reasoning and first text/tool output of the current attempt, from events the extension tied to this admission and attempt.
    * Omitted while unobserved; a missing value never means "no reasoning happened" before the call settled.
    */
   reasoningFirstAt?: number;

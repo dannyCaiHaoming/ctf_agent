@@ -205,7 +205,7 @@ describe('V3-P2 detector: boundaries', () => {
 function unboundService(prefix: string, challenges: PreparedChallenge[], context?: Partial<ContextSettings>) {
   const root = makeTempDir(prefix);
   const workdir = join(root, 'opencode');
-  const skillRoot = join(workdir, 'config', 'opencode', 'skills');
+  const skillRoot = join(workdir, 'config', 'pi', 'skills');
   mkdirSync(workdir, { recursive: true });
   const store = storeIn(cleanup, root);
   const service = createStubService(root, {
@@ -534,10 +534,9 @@ describe('V5-1 candidates, installed filter and byte bounds', () => {
 describe('V5-1 release profile: context.webKnowledgeGuidance', () => {
   it('is an optional boolean that defaults to on without changing the effective context shape', async () => {
     const dir = makeTempDir('v5-profile-');
-    writeFileSync(join(dir, 'oc.json'), '{}');
     const load = async (extra: Record<string, unknown>) => {
       const path = join(dir, `p-${Math.random().toString(36).slice(2)}.json`);
-      await writeFile(path, JSON.stringify({ profileId: 'p', opencode: { configPath: 'oc.json' }, reference: { enabled: false }, os: { platform: 'linux' },
+      await writeFile(path, JSON.stringify({ profileId: 'p', pi: { configPath: 'pi.json' }, reference: { enabled: false }, os: { platform: 'linux' },
         budget: { wallClockMs: 10000, maxSteps: 10, maxToolJobs: 1, maxObservableTokens: 10000 }, ...extra }));
       return loadReleaseProfile(path);
     };
@@ -1003,7 +1002,7 @@ describe('V26.3 parser controls: entry-name parser and raw marker scan are uncha
 
 /** Coordinator plus Domain Solver, Recon and an enabled Static Analyst per challenge; a fixed clock makes versions comparable between arms. */
 async function zipService(challenges: PreparedChallenge[], context?: Partial<ContextSettings>) {
-  const root = makeTempDir('v263-svc-'), workdir = join(root, 'opencode'), skillRoot = join(workdir, 'config', 'opencode', 'skills');
+  const root = makeTempDir('v263-svc-'), workdir = join(root, 'opencode'), skillRoot = join(workdir, 'config', 'pi', 'skills');
   mkdirSync(workdir, { recursive: true });
   await copyRealSkillsTo(skillRoot);
   const store = storeIn(cleanup, root);

@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { translateExternalConfig } from '../../packages/opencode-bridge/src/v2-config.js';
+import { translatePiConfig } from '../../packages/pi-bridge/src/pi-config.js';
 import { useTempCleanup } from '../contract/helpers/temp-cleanup.js';
-import { JS_MAX_SAFE_INTEGER, asRecord, asArray, expectFailure, configLimit, jsonFile, editJson, makeTasks, templateFile, generateMany, checkBatches, cli } from './helpers/alibaba-batch-config-harness.js';
+import { JS_MAX_SAFE_INTEGER, PI_ENV, asRecord, asArray, expectFailure, configLimit, jsonFile, editJson, makeTasks, templateFile, generateMany, checkBatches, cli } from './helpers/alibaba-batch-config-harness.js';
 
 // V19：`tests/manual/alibaba-batch-config.py` 的模板失敗即關閉與整合。
 // 零容器、零網路、零模型呼叫；共用輔助在 helpers/alibaba-batch-config-harness.ts。
@@ -15,21 +15,26 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
     const templates = join(root, 'templates');
     mkdirSync(templates, { recursive: true });
     const tasks = makeTasks(root, ['alpha']);
+    const entry = (value: unknown) => ({ providers: { 'tpl-bad': { models: { m1: value } } } });
     const badTemplates: Array<[string, unknown]> = [
-      ['ctx-0', { providers: { 'tpl-bad': { models: { m1: { limit: { context: 0 } } } } } }],
-      ['ctx-neg', { providers: { 'tpl-bad': { models: { m1: { limit: { context: -10 } } } } } }],
-      ['ctx-bool', { providers: { 'tpl-bad': { models: { m1: { limit: { context: true } } } } } }],
-      ['ctx-float', '{"providers":{"tpl-bad":{"models":{"m1":{"limit":{"context":128000.0}}}}}}'],
-      ['ctx-str', { providers: { 'tpl-bad': { models: { m1: { limit: { context: '128000' } } } } } }],
-      ['ctx-null', { providers: { 'tpl-bad': { models: { m1: { limit: { context: null } } } } } }],
-      ['ctx-unsafe', { providers: { 'tpl-bad': { models: { m1: { limit: { context: JS_MAX_SAFE_INTEGER + 1 } } } } } }],
-      ['limit-nondict', { providers: { 'tpl-bad': { models: { m1: { limit: 'bad' } } } } }],
-      ['entry-nondict', { providers: { 'tpl-bad': { models: { m1: 'bad' } } } }],
+      ['ctx-0', entry({ contextWindow: 0 })],
+      ['ctx-neg', entry({ contextWindow: -10 })],
+      ['ctx-bool', entry({ contextWindow: true })],
+      ['ctx-float', '{"providers":{"tpl-bad":{"models":{"m1":{"contextWindow":128000.0}}}}}'],
+      ['ctx-str', entry({ contextWindow: '128000' })],
+      ['ctx-null', entry({ contextWindow: null })],
+      ['ctx-unsafe', entry({ contextWindow: JS_MAX_SAFE_INTEGER + 1 })],
+      ['max-0', entry({ maxTokens: 0 })],
+      ['max-float', '{"providers":{"tpl-bad":{"models":{"m1":{"maxTokens":8000.0}}}}}'],
+      ['max-str', entry({ maxTokens: '8000' })],
+      ['entry-nondict', entry('bad')],
+      ['other-entry-nondict', { providers: { 'tpl-bad': { models: { m1: {}, m9: 'bad' } } } }],
       ['models-nondict', { providers: { 'tpl-bad': { models: [] } } }],
       ['root-list', []],
       ['container-nondict', { providers: [] }],
       ['provider-nondict', { providers: { 'tpl-bad': 'bad' } }],
-      ['legacy-container-nondict', { provider: [] }],
+      ['provider-missing', { providers: { other: {} } }],
+      ['providers-missing', { provider: { 'tpl-bad': {} } }],
       ['broken-json', '{not json'],
       ['invalid-utf8', Buffer.from([0x7b, 0xff, 0xfe, 0x7d])],
     ];
@@ -48,67 +53,29 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
       expectFailure(result, 'invalid_template_context_limit');
       expect(result.exists).toBe(false);
     }
-    const conflict = templateFile(templates, 'conflict.json', {
-      providers: { 'tpl-bad': { models: { m1: {} } } },
-      provider: { 'tpl-bad': { npm: 'different', models: { m1: {} } } },
-    });
-    const [conflicted] = generateMany({ tasks, keys: ['alpha'], platform_name: 'macos' },
-      [{ batch: join(root, 'conflict'), model: 'tpl-bad/m1', templates: { 'tpl-bad': conflict } }]);
-    expectFailure(conflicted, 'template_provider_conflict');
-    expect(conflicted?.exists).toBe(false);
-    // B02: both containers validate the matched model context before type-sensitive conflict comparison.
-    for (const [name, providersContext, providerContext, override] of [
-      ['both-int-bool', '1', 'true', null],
-      ['both-bool-int', 'true', '1', 262144],
-      ['both-int-float', '1', '1.0', 300],
-      ['both-float-int', '1.0', '1', null],
+    // Every requested model of the provider is validated, not only the main one, also when an override replaces the value.
+    for (const [name, second, override] of [
+      ['second-bool', 'true', null],
+      ['second-str-override', '"1"', 262144],
+      ['second-float-override', '1.0', 300],
     ] as const) {
-      const raw = `{"providers":{"tpl-bad":{"models":{"m1":{"limit":{"context":${providersContext}}}}}},"provider":{"tpl-bad":{"models":{"m1":{"limit":{"context":${providerContext}}}}}}}`;
-      const path = templateFile(templates, `${name}.json`, raw);
-      const [bad] = generateMany({ tasks, keys: ['alpha'], platform_name: 'macos' },
-        [{ batch: join(root, `dual-${name}`), model: 'tpl-bad/m1', templates: { 'tpl-bad': path }, context_limit: override }]);
-      expectFailure(bad, 'invalid_template_context_limit');
-      expect(bad?.exists).toBe(false);
-    }
-    const equalContainers = templateFile(templates, 'equal-containers.json', {
-      providers: { 'tpl-bad': { models: { m1: { limit: { context: 65536 } } } } },
-      provider: { 'tpl-bad': { models: { m1: { limit: { context: 65536 } } } } },
-    });
-    const [equalOk] = generateMany({ tasks, keys: ['alpha'], platform_name: 'macos' },
-      [{ batch: join(root, 'equal-containers'), model: 'tpl-bad/m1', templates: { 'tpl-bad': equalContainers } }]);
-    expect(equalOk?.ok, JSON.stringify(equalOk)).toBe(true);
-    // Same provider, main + agent model: both models are validated in both containers before conflict comparison.
-    for (const [name, providersSecond, providerSecond, override] of [
-      ['second-int-bool', '1', 'true', null],
-      ['second-bool-int', 'true', '1', 262144],
-      ['second-int-float', '1', '1.0', 300],
-      ['second-float-int', '1.0', '1', null],
-    ] as const) {
-      const raw = `{"providers":{"tpl-bad":{"models":{"main":{"limit":{"context":65536}},"second":{"limit":{"context":${providersSecond}}}}}},"provider":{"tpl-bad":{"models":{"main":{"limit":{"context":65536}},"second":{"limit":{"context":${providerSecond}}}}}}}`;
+      const raw = `{"providers":{"tpl-bad":{"models":{"main":{"contextWindow":65536},"second":{"contextWindow":${second}}}}}}`;
       const path = templateFile(templates, `${name}.json`, raw);
       const [bad] = generateMany({ tasks, keys: ['alpha'], platform_name: 'macos' }, [{
-        batch: join(root, `dual-${name}`), model: 'tpl-bad/main', agent_models: { verifier: 'tpl-bad/second' },
+        batch: join(root, `agent-${name}`), model: 'tpl-bad/main', agent_models: { verifier: 'tpl-bad/second' },
         templates: { 'tpl-bad': path }, context_limit: override,
       }]);
       expectFailure(bad, 'invalid_template_context_limit');
       expect(bad?.exists).toBe(false);
     }
-    const settingsConflict = templateFile(templates, 'settings-conflict.json', {
-      providers: { 'tpl-bad': { settings: { x: 1 }, models: { m1: {} } } },
-      provider: { 'tpl-bad': { settings: { x: 1 }, options: { x: true }, models: { m1: {} } } },
+    const valid = templateFile(templates, 'valid-two.json', {
+      providers: { 'tpl-bad': { models: { main: { contextWindow: 65536 }, second: { contextWindow: 65536, maxTokens: 100 } } } },
     });
-    const [settingsBad] = generateMany({ tasks, keys: ['alpha'], platform_name: 'macos' },
-      [{ batch: join(root, 'settings-conflict'), model: 'tpl-bad/m1', templates: { 'tpl-bad': settingsConflict } }]);
-    expectFailure(settingsBad, 'template_provider_conflict');
-    expect(settingsBad?.exists).toBe(false);
-    const settingsOnly = templateFile(templates, 'settings-only.json', {
-      providers: { 'tpl-bad': { settings: { x: 1 }, options: { x: true }, models: { m1: {} } } },
-    });
-    const [settingsOnlyBad] = generateMany({ tasks, keys: ['alpha'], platform_name: 'macos' },
-      [{ batch: join(root, 'settings-only-conflict'), model: 'tpl-bad/m1', templates: { 'tpl-bad': settingsOnly } }]);
-    expectFailure(settingsOnlyBad, 'template_provider_conflict');
-    expect(settingsOnlyBad?.exists).toBe(false);
-    const nanTemplate = templateFile(templates, 'nan.json', '{"providers":{"tpl-bad":{"models":{"m1":{"limit":{"context":NaN}}}}}}');
+    const [validOk] = generateMany({ tasks, keys: ['alpha'], platform_name: 'macos' }, [{
+      batch: join(root, 'valid-two'), model: 'tpl-bad/main', agent_models: { verifier: 'tpl-bad/second' }, templates: { 'tpl-bad': valid },
+    }]);
+    expect(validOk?.ok, JSON.stringify(validOk)).toBe(true);
+    const nanTemplate = templateFile(templates, 'nan.json', '{"providers":{"tpl-bad":{"models":{"m1":{"contextWindow":NaN}}}}}');
     const [nanBad] = generateMany({ tasks, keys: ['alpha'], platform_name: 'macos' },
       [{ batch: join(root, 'nan-template'), model: 'tpl-bad/m1', templates: { 'tpl-bad': nanTemplate } }]);
     expectFailure(nanBad, 'invalid_template_context_limit');
@@ -138,14 +105,14 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
       'deepseek/deepseek-v4-pro': { context: 1000000, output: 32000, contextSource: 'template_exact' },
       'volcano-coding/deepseek-v4-1-flash-261017': { context: 128000, output: 32000, contextSource: 'template_exact' },
     });
-    const config = jsonFile(join(batch, 'configs/opencode.alpha.json'));
+    const config = jsonFile(join(batch, 'configs/pi.alpha.json'));
     expect(configLimit(config, 'deepseek', 'deepseek-v4-pro')).toMatchObject({ context: 1000000, output: 32000 });
-    expect(() => translateExternalConfig(config)).not.toThrow();
+    expect(() => translatePiConfig(config, PI_ENV)).not.toThrow();
     const [report] = checkBatches([batch]);
     expect(report?.passed).toBe(true);
     const rows = asArray(report?.challenges).map(asRecord);
     const alpha = rows.find(row => row.challenge === 'alpha');
-    expect(alpha).toMatchObject({ model_limits_ok: true, profile_loaded: true, opencode_loaded: true });
+    expect(alpha).toMatchObject({ model_limits_ok: true, profile_loaded: true, pi_loaded: true });
   });
 
   it('C06: explicit override applies to every generated model, including both safe boundaries', () => {
@@ -170,8 +137,8 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
       for (const entry of Object.values(limits)) {
         expect(asRecord(entry)).toMatchObject({ context: expected, output: 32000, contextSource: 'cli_override' });
       }
-      const config = jsonFile(join(batch, 'configs/opencode.alpha.json'));
-      expect(() => translateExternalConfig(config)).not.toThrow();
+      const config = jsonFile(join(batch, 'configs/pi.alpha.json'));
+      expect(() => translatePiConfig(config, PI_ENV)).not.toThrow();
       const provider = 'volcano-plan';
       expect(configLimit(config, provider, 'volcengine/deepseek-v4.1-flash')).toMatchObject({ context: expected, output: 32000 });
       if (index === 1) expect(configLimit(config, 'deepseek', 'deepseek-v4-pro')).toMatchObject({ context: expected, output: 32000 });
@@ -224,21 +191,21 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
       copies.push({ name, dir });
       return dir;
     };
-    const alphaCfg = 'configs/opencode.alpha.json';
-    const betaCfg = 'configs/opencode.beta.json';
+    const alphaCfg = 'configs/pi.alpha.json';
+    const betaCfg = 'configs/pi.beta.json';
     const first = copy('first-config');
     editJson(join(first, alphaCfg), cfg => {
-      const models = asRecord(asRecord(asRecord(cfg.provider)['volcano-plan']).models);
-      asRecord(asRecord(models['volcengine/deepseek-v4.1-flash']).limit).context = 999;
+      const models = asRecord(asRecord(asRecord(cfg.providers)['volcano-plan']).models);
+      asRecord(models['volcengine/deepseek-v4.1-flash']).contextWindow = 999;
     });
     const last = copy('last-config');
     editJson(join(last, betaCfg), cfg => {
-      const models = asRecord(asRecord(asRecord(cfg.provider).deepseek).models);
-      asRecord(asRecord(models['deepseek-v4-pro']).limit).context = 999;
+      const models = asRecord(asRecord(asRecord(cfg.providers).deepseek).models);
+      asRecord(models['deepseek-v4-pro']).contextWindow = 999;
     });
     const missingModel = copy('missing-model');
     editJson(join(missingModel, alphaCfg), cfg => {
-      const models = asRecord(asRecord(asRecord(cfg.provider).deepseek).models);
+      const models = asRecord(asRecord(asRecord(cfg.providers).deepseek).models);
       delete models['deepseek-v4-pro'];
     });
     const corruptConfig = copy('corrupt-config');
@@ -257,7 +224,7 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
     });
     const badAgent = copy('bad-agent');
     editJson(join(badAgent, alphaCfg), cfg => {
-      asRecord(asRecord(cfg.agent).verifier).model = 'deepseek/deepseek-flash';
+      asRecord(asRecord(cfg.agents).verifier).model = 'deepseek/deepseek-flash#high';
     });
     const badMetaModel = copy('bad-meta-model');
     editJson(join(badMetaModel, 'batch-meta.json'), meta => { meta.model = 'deepseek/deepseek-flash'; });
@@ -268,7 +235,7 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
     });
     const movedModel = copy('moved-model');
     editJson(join(movedModel, alphaCfg), cfg => {
-      const providers = asRecord(cfg.provider);
+      const providers = asRecord(cfg.providers);
       const original = asRecord(providers['volcano-plan']);
       const models = asRecord(original.models);
       const moved = asRecord(models['volcengine/deepseek-v4.1-flash']);
@@ -278,7 +245,7 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
     });
     const extraAgents = copy('extra-agents');
     editJson(join(extraAgents, alphaCfg), cfg => {
-      cfg.agents = { extra: { model: 'deepseek/deepseek-flash' } };
+      asRecord(cfg.agents).extra = { model: 'deepseek/deepseek-flash#high' };
     });
     const corruptMeta = copy('corrupt-meta');
     writeFileSync(join(corruptMeta, 'batch-meta.json'), '{bad json');
@@ -290,7 +257,7 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
     {
       const path = join(nanConfig, alphaCfg);
       const text = readFileSync(path, 'utf8');
-      writeFileSync(path, text.replace(/"context":\s*\d+/, '"context": NaN'));
+      writeFileSync(path, text.replace(/"contextWindow":\s*\d+/, '"contextWindow": NaN'));
     }
     const nanConfigOther = copy('nan-config-other');
     {
@@ -363,6 +330,43 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
     }
   });
 
+  it('N11: check_batch refuses a profile that points anywhere but this batch Pi config', () => {
+    const root = temp.tempDir('alibaba-batch-n11-');
+    const tasks = makeTasks(root, ['alpha', 'beta']);
+    const baseBatch = join(root, 'base');
+    const [generated] = generateMany({
+      tasks, keys: ['alpha', 'beta'], model: 'volcano-plan/volcengine/deepseek-v4.1-flash', platform_name: 'macos',
+    }, [{ batch: baseBatch }]);
+    expect(generated?.ok, JSON.stringify(generated)).toBe(true);
+    const repointed = (name: string, configPath: (dir: string) => string): string => {
+      const dir = join(root, name);
+      cpSync(baseBatch, dir, { recursive: true });
+      editJson(join(dir, 'configs/alpha.profile.json'), profile => { profile.pi = { configPath: configPath(dir) }; });
+      return dir;
+    };
+    // 同一個檔案的其他拼法照收；別的檔案（即使能載入、內容相同）一律拒絕。
+    const sameFile = [repointed('dot-relative', () => './pi.alpha.json'), repointed('absolute', dir => realpathSync(join(dir, 'configs/pi.alpha.json')))];
+    const otherFile = [repointed('other-slot', () => 'pi.beta.json'), repointed('elsewhere', dir => {
+      mkdirSync(join(dir, 'configs/alt'));
+      cpSync(join(dir, 'configs/pi.alpha.json'), join(dir, 'configs/alt/pi.alpha.json'));
+      return 'alt/pi.alpha.json';
+    })];
+    const reports = checkBatches([...sameFile, ...otherFile]);
+    const rowsOf = (report: Record<string, unknown>) => Object.fromEntries(asArray(report.challenges).map(asRecord).map(row => [String(row.challenge), row]));
+    for (const report of reports.slice(0, sameFile.length)) {
+      expect(report.passed, JSON.stringify(report)).toBe(true);
+      expect(rowsOf(report)).toMatchObject({ alpha: { pi_config_path_ok: true }, beta: { pi_config_path_ok: true } });
+    }
+    for (const report of reports.slice(sameFile.length)) {
+      expect(report.passed, JSON.stringify(report)).toBe(false);
+      expect(rowsOf(report)).toMatchObject({
+        alpha: { profile_loaded: true, pi_loaded: true, model_limits_ok: true, pi_config_path_ok: false, pi_config_path_error: 'pi_config_path_mismatch' },
+        beta: { pi_config_path_ok: true },
+      });
+    }
+    expect(reports).toHaveLength(sameFile.length + otherFile.length);
+  });
+
   it('C11: output_limit applies to main and agent models and matches modelLimits', () => {
     const root = temp.tempDir('alibaba-batch-c11-');
     const tasks = makeTasks(root, ['alpha']);
@@ -375,9 +379,9 @@ describe('V19 alibaba-batch-config: template fail-closed and integration', () =>
     expect(meta.outputLimit).toBe(8000);
     const limits = asRecord(meta.modelLimits);
     for (const entry of Object.values(limits)) expect(asRecord(entry).output).toBe(8000);
-    const config = jsonFile(join(batch, 'configs/opencode.alpha.json'));
+    const config = jsonFile(join(batch, 'configs/pi.alpha.json'));
     expect(configLimit(config, 'volcano-plan', 'deepseek-v4.1-flash')).toMatchObject({ output: 8000 });
     expect(configLimit(config, 'deepseek', 'deepseek-v4-pro')).toMatchObject({ output: 8000 });
-    expect(() => translateExternalConfig(config)).not.toThrow();
+    expect(() => translatePiConfig(config, PI_ENV)).not.toThrow();
   });
 });

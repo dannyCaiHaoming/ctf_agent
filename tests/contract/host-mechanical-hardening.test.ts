@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { completionText, syncText } from '../../apps/opencode-plugin/src/display.js';
+import { completionText, syncText } from '../../apps/pi-extension/src/display.js';
 import { hardeningBudgetError } from '../../apps/cli/src/composition/releaseProfile.js';
 import { classifyChildResult, type ChildMessage, type ChildSource } from '../../apps/launcher/src/child-result.js';
-import { normalizeV2Messages } from '../../packages/opencode-bridge/src/v2-client.js';
 import { childTruncationFacts } from '../../apps/launcher/src/control/execution-facts.js';
 import { type ControlService, familyFingerprint, type AuditRecord, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
@@ -175,32 +174,25 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
     expect(r).not.toHaveProperty('lengthSteps');
   });
 
-  it('T06 five settled tool steps (one tool error), a synthetic trigger, more tool steps and a 7,671-char final report, built by the bridge', () => {
-    const tool = (id: string, created: number, error = false) => ({ id, type: 'assistant', agent: 'verifier', finish: 'tool-calls', time: { created, completed: created + 1 },
-      content: [{ type: 'tool', id: `t-${id}`, name: 'read', executed: false, state: error ? { status: 'error', error: { message: 'experiment failed' } } : { status: 'completed', content: [{ type: 'text', text: 'r' }] } }] });
-    const raw = [{ id: 'u1', type: 'user', text: 'verify', time: { created: 10 } },
-      ...[0, 1, 2, 3, 4].map(i => tool(`a${i}`, 11 + i * 2, i === 2)),
-      { id: 's1', type: 'synthetic', text: 'background notice', time: { created: 21 } },
-      tool('b0', 22), tool('b1', 24),
-      { id: 'fin', type: 'assistant', agent: 'verifier', finish: 'stop', content: [{ type: 'text', text: 'x'.repeat(7671) }], time: { created: 26, completed: 27 } },
-      { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 28 } }];
-    const messages = normalizeV2Messages('c', raw);
+  it('T06 five settled tool steps (one tool error), a synthetic trigger, more tool steps and a 7,671-char final report', () => {
+    const tool = (id: string, parent: string, created: number, error = false) =>
+      reply(id, parent, created, created + 1, 'tool-calls', '', {}, [toolPart(`t-${id}`, error ? 'error' : 'completed')]);
+    const messages: ChildMessage[] = [trigger('u1', 10, 'user'),
+      ...[0, 1, 2, 3, 4].map(i => tool(`a${i}`, 'u1', 11 + i * 2, i === 2)),
+      trigger('s1', 21, 'synthetic'), tool('b0', 's1', 22), tool('b1', 's1', 24),
+      reply('fin', 's1', 26, 27, 'stop', 'x'.repeat(7671))];
     expect(messages.filter(m => m.info.role === 'assistant').map(m => m.info.parentID)).toEqual(['u1', 'u1', 'u1', 'u1', 'u1', 's1', 's1', 's1']);
     expect(classify(messages)).toMatchObject({ assistantMessageID: 'fin', completeness: 'complete', reason: 'stop', finish: 'stop', textChars: 7671, hasError: false });
-    // Without the bridge facts the direct path cannot cross parents: five direct tool steps and no terminal stay ambiguous.
+    // Without the segment/trigger facts the direct path cannot cross parents: five direct tool steps and no terminal stay ambiguous.
     const legacy = messages.map(m => { const { executionSegment: _s, triggerKind: _k, ...info } = m.info; return { ...m, info }; });
     expect(classify(legacy)).toMatchObject({ completeness: 'unknown', reason: 'multiple_assistants', assistantMessageID: null });
   });
 
-  it('T07 empty length steps spread over parents before a final stop, built by the bridge, count once each', () => {
-    const raw = [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } },
-      { id: 'a1', type: 'assistant', finish: 'length', content: [{ type: 'reasoning', text: 'r' }], time: { created: 11, completed: 12 } },
-      { id: 's2', type: 'synthetic', text: 'n', time: { created: 13 } },
-      { id: 'a2', type: 'assistant', finish: 'length', content: [], time: { created: 14, completed: 15 } },
-      { id: 's3', type: 'synthetic', text: 'n', time: { created: 16 } },
-      { id: 'a3', type: 'assistant', finish: 'stop', content: [{ type: 'text', text: 'done' }], time: { created: 17, completed: 18 } },
-      { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 19 } }];
-    expect(classify(normalizeV2Messages('c', raw))).toMatchObject({ assistantMessageID: 'a3', completeness: 'complete', reason: 'stop', textChars: 4, lengthSteps: 2 });
+  it('T07 empty length steps spread over parents before a final stop count once each', () => {
+    const messages: ChildMessage[] = [trigger('u1', 10, 'user'),
+      { info: { id: 'a1', sessionID: 'c', role: 'assistant', parentID: 'u1', finish: 'length', time: { created: 11, completed: 12 }, executionSegment: 0 }, parts: [{ type: 'reasoning', text: 'r' }] },
+      trigger('s2', 13, 'synthetic'), reply('a2', 's2', 14, 15, 'length'), trigger('s3', 16, 'synthetic'), reply('a3', 's3', 17, 18, 'stop', 'done')];
+    expect(classify(messages)).toMatchObject({ assistantMessageID: 'a3', completeness: 'complete', reason: 'stop', textChars: 4, lengthSteps: 2 });
   });
 
   it('T08 all-empty length steps across parents stay incomplete and count the final one', () => {
@@ -214,20 +206,13 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
   });
 
   it('T10 two idle segments never pollute each other', () => {
-    const raw = [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } }, { id: 's2', type: 'synthetic', text: 'n', time: { created: 11 } },
-      { id: 'a1', type: 'assistant', finish: 'stop', content: [{ type: 'text', text: 'first' }], time: { created: 12, completed: 13 } },
-      { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 14 } },
-      { id: 'u2', type: 'user', text: 'again', time: { created: 20 } },
-      { id: 'a2', type: 'assistant', content: [{ type: 'text', text: 'partial' }], time: { created: 21 } }];
-    const messages = normalizeV2Messages('c', raw);
+    const messages: ChildMessage[] = [trigger('u1', 10, 'user'), trigger('s2', 11, 'synthetic'), reply('a1', 's2', 12, 13, 'stop', 'first'),
+      trigger('u2', 20, 'user', { executionSegment: 1 }), reply('a2', 'u2', 21, undefined, 'stop', 'partial', { executionSegment: 1 })];
     expect(classify(messages)).toMatchObject({ assistantMessageID: 'a1', completeness: 'complete', textChars: 5 });
     expect(classify(messages, true, { ...source, userMessageID: 'u2' })).toMatchObject({ assistantMessageID: 'a2', completeness: 'unknown', reason: 'not_completed' });
     // u1 → a1 (length) → idle → s2 → a2 (stop): the later synthetic belongs to another execution and is never taken.
-    const crossed = normalizeV2Messages('c', [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } },
-      { id: 'a1', type: 'assistant', finish: 'length', content: [], time: { created: 11, completed: 12 } },
-      { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 13 } },
-      { id: 's2', type: 'synthetic', text: 'n', time: { created: 14 } },
-      { id: 'a2', type: 'assistant', finish: 'stop', content: [{ type: 'text', text: 'later' }], time: { created: 15, completed: 16 } }]);
+    const crossed: ChildMessage[] = [trigger('u1', 10, 'user'), reply('a1', 'u1', 11, 12, 'length'),
+      trigger('s2', 14, 'synthetic', { executionSegment: 1 }), reply('a2', 's2', 15, 16, 'stop', 'later', { executionSegment: 1 })];
     expect(classify(crossed)).toMatchObject({ assistantMessageID: 'a1', completeness: 'incomplete', reason: 'length' });
   });
 
@@ -352,11 +337,6 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
     ['interrupted tool', () => { const m = base(); m[1] = toolStep('a1', 'u1', 11, 12, 'tool-calls', '', toolPart('t1', 'error', { interrupted: true })); return m; }],
     ['tool step after the terminal', () => [...base(), toolStep('a3', 's2', 16, 17)]],
     ['terminal followed by another assistant', () => [...base(), reply('a3', 's2', 16, 17, 'length')]],
-    ['failed idle terminal from the bridge', () => normalizeV2Messages('c', [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } },
-      { id: 'a1', type: 'assistant', finish: 'length', content: [], time: { created: 11, completed: 12 } }, { id: 's2', type: 'synthetic', text: 'n', time: { created: 13 } },
-      { id: 'i1', type: 'idle', outcome: 'failed', time: { created: 14 } }])],
-    ['interrupted idle terminal from the bridge', () => normalizeV2Messages('c', [{ id: 'u1', type: 'user', text: 'go', time: { created: 10 } },
-      { id: 's2', type: 'synthetic', text: 'n', time: { created: 13 } }, { id: 'i1', type: 'idle', outcome: 'interrupted', time: { created: 14 } }])],
   ] as const)('T17 %s stays ambiguous', (_, build) => {
     expect(classify(build())).toMatchObject({ completeness: 'unknown', reason: 'multiple_assistants', assistantMessageID: null });
   });
@@ -401,36 +381,73 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
     ({ id, type: 'assistant', finish: over.finish ?? 'tool-calls', time: { created, completed }, content: [
       ...(over.text ? [{ type: 'text', text: over.text }] : []),
       { type: 'tool', id: `t-${id}`, name: 'read', executed: over.executed ?? false, state: { status: over.status ?? 'completed', content: [{ type: 'text', text: 'r' }] } }] });
-  /** 經 bridge 正規化的單一 succeeded 段；parentID、executionSegment 與 triggerKind 都由 bridge 填。 */
-  const viaBridge = (...raw: Array<Record<string, unknown>>) =>
-    normalizeV2Messages('c', [...raw, { id: 'idle', type: 'idle', outcome: 'succeeded', time: { created: 99_999 } }]);
+  // 測試內手寫的最小投影，只把上面的原始片段拼成分類案例要的單段 `ChildMessage`（parent 依同樣的 pending trigger 規則）。
+  // 它不是正式 normalizer：正式投影在 packages/pi-bridge/src/message-normalizer.ts，由 pi-config-and-normalizer.test.ts 覆蓋。
+  const fixtureProjection = (sessionID: string, raw: Array<Record<string, unknown>>): ChildMessage[] => {
+    const out: ChildMessage[] = [];
+    let pending: Array<Record<string, any>> = [], parent: string | undefined;
+    const resolveParent = (): string | undefined => {
+      if (!pending.length) return undefined;
+      if (pending.some(t => typeof t.id !== 'string' || !t.id || !Number.isFinite((t.time as { created?: unknown } | undefined)?.created))) return undefined;
+      if (pending.filter(t => t.type === 'user').length > 1) return undefined;
+      for (let i = 1; i < pending.length; i++) if (!(((pending[i - 1]!.time as { created: number }).created) < ((pending[i]!.time as { created: number }).created))) return undefined;
+      return pending.at(-1)!.id as string;
+    };
+    for (const m of raw) {
+      if (m.type === 'user' || m.type === 'synthetic') {
+        pending.push(m);
+        out.push({ info: { id: m.id as string, sessionID, role: 'user', time: { created: (m.time as { created: number }).created }, executionSegment: 0, triggerKind: m.type as 'user' | 'synthetic' },
+          parts: [{ type: 'text', text: String(m.text ?? ''), ...(m.type === 'synthetic' ? { synthetic: true as const } : {}) }] });
+        continue;
+      }
+      if (m.type === 'idle') { pending = []; parent = undefined; continue; }
+      if (m.type !== 'assistant') continue;
+      if (pending.length) { parent = resolveParent(); pending = []; }
+      const parts: Part[] = [];
+      for (const part of m.content as Array<Record<string, any>>) {
+        if (part.type === 'text') parts.push({ type: 'text', text: String(part.text) });
+        else if (part.type === 'reasoning') parts.push({ type: 'reasoning', text: String(part.text) });
+        else if (part.type === 'tool') {
+          const status = part.state?.status === 'streaming' ? 'pending' : part.state?.status;
+          parts.push({ type: 'tool', id: part.id as string, callID: part.id as string, tool: part.name as string,
+            metadata: { providerExecuted: part.executed === true ? true : false },
+            state: { status, metadata: {}, ...(status === 'completed' ? { output: 'r' } : {}), ...(status === 'error' ? { error: 'tool error' } : {}) } });
+        }
+      }
+      out.push({ info: { id: m.id as string, sessionID, role: 'assistant', ...(parent !== undefined ? { parentID: parent } : {}),
+        finish: m.finish as string, time: m.time as { created: number; completed?: number }, executionSegment: 0 },
+        parts });
+    }
+    return out;
+  };
+  const fixtureMessages = (...raw: Array<Record<string, unknown>>): ChildMessage[] => fixtureProjection('c', raw);
 
   it('V22 non-empty length → synthetic → stop is one continued report; textChars covers both parts', () => {
-    const r = classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'partial'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')));
+    const r = classify(fixtureMessages(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'partial'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')));
     expect(r).toMatchObject({ assistantMessageID: 'a2', finish: 'stop', completeness: 'complete', reason: 'stop', textChars: 12, lengthSteps: 1 });
     expect(childTruncationFacts(r)).toEqual({ childLengthTruncations: 1 });
   });
 
   it('V22 several continued parts add up; a final length stays incomplete', () => {
     const head = [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'a'.repeat(3)), rawTrigger('s2', 13)];
-    const three = classify(viaBridge(...head, rawReply('a2', 14, 15, 'length', 'b'.repeat(5)), rawTrigger('s3', 16), rawReply('a3', 17, 18, 'stop', 'c'.repeat(7))));
+    const three = classify(fixtureMessages(...head, rawReply('a2', 14, 15, 'length', 'b'.repeat(5)), rawTrigger('s3', 16), rawReply('a3', 17, 18, 'stop', 'c'.repeat(7))));
     expect(three).toMatchObject({ assistantMessageID: 'a3', completeness: 'complete', reason: 'stop', textChars: 15, lengthSteps: 2 });
-    const cut = classify(viaBridge(...head, rawReply('a2', 14, 15, 'length', 'b'.repeat(5))));
+    const cut = classify(fixtureMessages(...head, rawReply('a2', 14, 15, 'length', 'b'.repeat(5))));
     expect(cut).toMatchObject({ assistantMessageID: 'a2', completeness: 'incomplete', reason: 'length', textChars: 8, lengthSteps: 2 });
     expect(childTruncationFacts(cut)).toEqual({ childLengthTruncations: 2 });
   });
 
   it('V22 a blank step may precede the non-empty length of the same trigger; a blank final stop never completes the report', () => {
-    expect(classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a0', 11, 12, 'length', ' '), rawReply('a1', 13, 14, 'length', 'partial'), rawTrigger('s2', 15), rawReply('a2', 16, 17, 'stop', 'final'))))
+    expect(classify(fixtureMessages(rawTrigger('u1', 10, 'user'), rawReply('a0', 11, 12, 'length', ' '), rawReply('a1', 13, 14, 'length', 'partial'), rawTrigger('s2', 15), rawReply('a2', 16, 17, 'stop', 'final'))))
       .toMatchObject({ assistantMessageID: 'a2', completeness: 'complete', textChars: 12, lengthSteps: 2 });
-    const blank = classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'partial'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', '  ')));
+    const blank = classify(fixtureMessages(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'partial'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', '  ')));
     expect(blank).toMatchObject({ assistantMessageID: 'a2', completeness: 'incomplete', reason: 'missing_text', textChars: 9, lengthSteps: 1 });
     expect(childTruncationFacts(blank)).toEqual({ childLengthTruncations: 1 });
   });
 
   it('V22 blank intermediate length keeps the V18 counts on both the direct and the cross-parent path', () => {
-    const direct = (...replies: Array<Record<string, unknown>>) => classify(viaBridge(rawTrigger('u1', 10, 'user'), ...replies));
-    const crossed = (first: Record<string, unknown>, second: Record<string, unknown>) => classify(viaBridge(rawTrigger('u1', 10, 'user'), first, rawTrigger('s2', 13), second));
+    const direct = (...replies: Array<Record<string, unknown>>) => classify(fixtureMessages(rawTrigger('u1', 10, 'user'), ...replies));
+    const crossed = (first: Record<string, unknown>, second: Record<string, unknown>) => classify(fixtureMessages(rawTrigger('u1', 10, 'user'), first, rawTrigger('s2', 13), second));
     for (const build of [direct, crossed]) {
       const empty = build(rawReply('a1', 11, 12, 'length', '  '), rawReply('a2', 14, 15, 'length'));
       expect(empty).toMatchObject({ completeness: 'incomplete', reason: 'length', textChars: 0, lengthSteps: 2 });
@@ -443,11 +460,11 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
 
   it('V22 a tool step with finish=length is neither report text nor a report truncation', () => {
     const tool = rawTool('t1', 11, 12, { finish: 'length', text: 'thinking aloud' });
-    const plain = classify(viaBridge(rawTrigger('u1', 10, 'user'), tool, rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')));
+    const plain = classify(fixtureMessages(rawTrigger('u1', 10, 'user'), tool, rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')));
     expect(plain).toMatchObject({ completeness: 'complete', textChars: 5 });
     expect(plain).not.toHaveProperty('lengthSteps');
     expect(childTruncationFacts(plain)).toEqual({});
-    expect(classify(viaBridge(rawTrigger('u1', 10, 'user'), tool, rawReply('a1', 12, 13, 'length', 'partial'), rawTrigger('s2', 14), rawReply('a2', 15, 16, 'stop', 'final'))))
+    expect(classify(fixtureMessages(rawTrigger('u1', 10, 'user'), tool, rawReply('a1', 12, 13, 'length', 'partial'), rawTrigger('s2', 14), rawReply('a2', 15, 16, 'stop', 'final'))))
       .toMatchObject({ completeness: 'complete', textChars: 12, lengthSteps: 1 });
   });
 
@@ -462,31 +479,31 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
     ['earlier non-empty stop', [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'stop', 'early'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')]],
     ['last trigger without an assistant', [rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawTrigger('s2', 13)]],
   ] as const)('V22 %s stays ambiguous', (_, raw) => {
-    expect(classify(viaBridge(...raw))).toMatchObject(AMBIGUOUS);
+    expect(classify(fixtureMessages(...raw))).toMatchObject(AMBIGUOUS);
   });
 
   it('V22 a non-empty length never skips a synthetic trigger without an assistant; a blank one still may', () => {
-    const chain = (text: string) => viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', text), rawTrigger('s2', 13), rawTrigger('s3', 14), rawReply('a3', 15, 16, 'stop', 'final'));
+    const chain = (text: string) => fixtureMessages(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', text), rawTrigger('s2', 13), rawTrigger('s3', 14), rawReply('a3', 15, 16, 'stop', 'final'));
     expect(chain('one').filter(m => m.info.role === 'assistant').map(m => m.info.parentID)).toEqual(['u1', 's3']);
     expect(classify(chain('one'))).toMatchObject(AMBIGUOUS);
     expect(classify(chain(' '))).toMatchObject({ assistantMessageID: 'a3', completeness: 'complete', textChars: 5, lengthSteps: 1 });
     // 空 trigger 在續寫鏈後段時同樣拒絕，不只檢查來源之後的第一個。
-    expect(classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'length', 'two'),
+    expect(classify(fixtureMessages(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'one'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'length', 'two'),
       rawTrigger('s3', 16), rawTrigger('s4', 17), rawReply('a4', 18, 19, 'stop', 'final')))).toMatchObject(AMBIGUOUS);
     // 空 trigger 在非空 length 之前，不影響其後相鄰的續寫。
-    expect(classify(viaBridge(rawTrigger('u1', 10, 'user'), rawTrigger('s2', 11), rawTrigger('s3', 12), rawReply('a3', 13, 14, 'length', 'one'), rawTrigger('s4', 15), rawReply('a4', 16, 17, 'stop', 'final'))))
+    expect(classify(fixtureMessages(rawTrigger('u1', 10, 'user'), rawTrigger('s2', 11), rawTrigger('s3', 12), rawReply('a3', 13, 14, 'length', 'one'), rawTrigger('s4', 15), rawReply('a4', 16, 17, 'stop', 'final'))))
       .toMatchObject({ assistantMessageID: 'a4', completeness: 'complete', textChars: 8, lengthSteps: 1 });
   });
 
   it('V22 without a trusted ordinary completion a non-empty length is never continued', () => {
-    const r = classify(viaBridge(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'partial'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')), false);
+    const r = classify(fixtureMessages(rawTrigger('u1', 10, 'user'), rawReply('a1', 11, 12, 'length', 'partial'), rawTrigger('s2', 13), rawReply('a2', 14, 15, 'stop', 'final')), false);
     expect(r).toMatchObject({ assistantMessageID: 'a1', completeness: 'incomplete', reason: 'length', textChars: 7 });
     expect(r).not.toHaveProperty('lengthSteps');
   });
 
   // u1@10000 → 工具步驟 → s2@13000 → a2@14000。
   const race = (created: number, completed: number, over: Parameters<typeof rawTool>[3] = {}) =>
-    viaBridge(rawTrigger('u1', 10_000, 'user'), rawTool('t1', created, completed, over), rawTrigger('s2', 13_000), rawReply('a2', 14_000, 15_000, 'stop', 'final'));
+    fixtureMessages(rawTrigger('u1', 10_000, 'user'), rawTool('t1', created, completed, over), rawTrigger('s2', 13_000), rawReply('a2', 14_000, 15_000, 'stop', 'final'));
 
   it.each([
     ['finishes 8 ms after the trigger', 11_000, 13_008, true],
@@ -503,7 +520,7 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
   });
 
   it('V22 tool race: a step crosses at most the one adjacent trigger', () => {
-    const crossing = (completed: number) => viaBridge(rawTrigger('u1', 10_000, 'user'), rawTool('t1', 11_000, completed), rawTrigger('s2', 13_000), rawTrigger('s3', 13_500), rawReply('a3', 14_000, 15_000, 'stop', 'final'));
+    const crossing = (completed: number) => fixtureMessages(rawTrigger('u1', 10_000, 'user'), rawTool('t1', 11_000, completed), rawTrigger('s2', 13_000), rawTrigger('s3', 13_500), rawReply('a3', 14_000, 15_000, 'stop', 'final'));
     expect(classify(crossing(13_499))).toMatchObject({ assistantMessageID: 'a3', completeness: 'complete' });
     for (const completed of [13_500, 13_501]) expect(classify(crossing(completed))).toMatchObject(AMBIGUOUS);
   });
@@ -532,8 +549,8 @@ describe('V19-A3 child result: cross-parent attribution inside one trusted execu
     const deliver = async (background: boolean) => {
       const h = createControlHarness(temp, { runId: 'v22', budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 4 }, challenges: [{ id: 'X' }] });
       const child = 'solver', rootMessages = h.client.session.messages;
-      const sdk = normalizeV2Messages(child, [rawTrigger('u1', 10_000, 'user'), rawTool('t1', 11_000, 11_500), rawReply('a1', 11_600, 12_000, 'length', first),
-        rawTrigger('s2', 13_000), rawReply('a2', 14_000, 15_000, finish, last), { id: 'i1', type: 'idle', outcome: 'succeeded', time: { created: 16_000 } }]);
+      const sdk = fixtureProjection(child, [rawTrigger('u1', 10_000, 'user'), rawTool('t1', 11_000, 11_500), rawReply('a1', 11_600, 12_000, 'length', first),
+        rawTrigger('s2', 13_000), rawReply('a2', 14_000, 15_000, finish, last)]);
       h.client.session.messages = async input => input.sessionID === child ? { data: sdk as never } : rootMessages(input);
       const ref = await h.dispatch(child, { challenge: 'X', background, callID: 'dispatch', messageID: 'u1' });
       const result = '<task_result>report</task_result>\n</task>';
@@ -752,7 +769,7 @@ describe('V18 model usage facts and role output caps', () => {
   });
 
   it('warns model_output_limit_low from the declared model limit or a role cap, never from an unknown limit alone', () => {
-    const config = { provider: { p: { models: { small: { limit: { output: 4_096 } }, big: { limit: { output: 65_536 } }, unknown: {} } } } };
+    const config = { providers: { p: { models: { small: { maxTokens: 4_096 }, big: { maxTokens: 65_536 }, unknown: {} } } } };
     expect(outputLimitWarnings({ config, agentModels: { coordinator: 'p/small' }, roles: ['coordinator'] })).toEqual(['model_output_limit_low']);
     expect(outputLimitWarnings({ config, agentModels: {}, defaultModel: 'p/big', roles: ['coordinator', 'recon'] })).toEqual([]);
     expect(outputLimitWarnings({ config, agentModels: {}, defaultModel: 'p/unknown', roles: ['recon'] })).toEqual([]);

@@ -112,14 +112,14 @@ export function lastPresentedDetail(service: ControlService, session: string): a
 // ---- ControlService fixtures ----
 
 /**
- * Method-index fixture (two challenges, 60 s run, skills under `opencode/config/opencode/skills`, created lazily by the
+ * Method-index fixture (two challenges, 60 s run, skills under `opencode/config/pi/skills`, created lazily by the
  * test): Recon, Solver, Engineer, Verifier, Critic, Intake, Strategy and Reference sessions, plus one seed fact on X.
  * `context` is passed only when given, so "no option" and an explicit setting stay distinct.
  */
 export function createMethodIndexFixture(cleanup: TempCleanup, opts?: { context?: Partial<ContextSettings> }) {
   const root = cleanup.tempDir('method-index-');
   const workdir = join(root, 'opencode');
-  const skillRoot = join(workdir, 'config', 'opencode', 'skills');
+  const skillRoot = join(workdir, 'config', 'pi', 'skills');
   const materialsX = join(root, 'workspace', 'X', 'materials');
   const materialsY = join(root, 'workspace', 'Y', 'materials');
   mkdirSync(workdir, { recursive: true });
@@ -172,7 +172,7 @@ export function createMethodIndexFixture(cleanup: TempCleanup, opts?: { context?
  */
 export function createSolverRefsFixture(cleanup: TempCleanup) {
   const root = cleanup.tempDir('r36-');
-  const skillRoot = join(root, 'opencode', 'config', 'opencode', 'skills');
+  const skillRoot = join(root, 'opencode', 'config', 'pi', 'skills');
   mkdirSync(skillRoot, { recursive: true });
   const materials = (id: string) => { const d = join(root, 'workspace', id, 'materials'); mkdirSync(d, { recursive: true }); return d; };
   const store = storeIn(cleanup, root);

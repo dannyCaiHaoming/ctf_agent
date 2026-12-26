@@ -1,0 +1,152 @@
+{
+  "compaction": {
+    "reserveRatio": 0.25,
+    "keepRecentTokens": 15000
+  },
+  "toolOutput": {
+    "maxLines": 2000,
+    "maxBytes": 262144
+  },
+  "roles": {
+    "coordinator": {
+      "allowedTools": [
+        "subagent",
+        "ctf_challenge_assign",
+        "ctf_challenge_unassign",
+        "ctf_task_stop",
+        "ctf_verification_read",
+        "ctf_completion_request",
+        "ctf_progress_read",
+        "ctf_progress_note",
+        "ctf_recon_note"
+      ]
+    },
+    "intake": {
+      "disabled": true,
+      "allowedTools": [
+        "ctf_challenge_list",
+        "ctf_challenge_read"
+      ]
+    },
+    "recon": {
+      "disabled": true,
+      "allowedTools": [
+        "ctf_workspace_list",
+        "ctf_workspace_read",
+        "ctf_workspace_view",
+        "ctf_workspace_search",
+        "ctf_workspace_diff",
+        "ctf_workspace_write",
+        "ctf_job_run",
+        "ctf_job_read",
+        "ctf_job_cancel",
+        "ctf_http_request",
+        "ctf_http_batch",
+        "ctf_callback_create",
+        "ctf_callback_poll",
+        "ctf_callback_close",
+        "ctf_artifact_publish",
+        "ctf_artifact_read",
+        "ctf_experience_search",
+        "ctf_experience_read",
+        "ctf_recon_note",
+        "ctf_recon_read"
+      ]
+    },
+    "reference": {
+      "disabled": true,
+      "allowedTools": [
+        "ctf_experience_search",
+        "ctf_experience_read"
+      ]
+    },
+    "strategy": {
+      "disabled": true,
+      "allowedTools": []
+    },
+    "domain-solver": {
+      "allowedTools": [
+        "ctf_workspace_list",
+        "ctf_workspace_read",
+        "ctf_workspace_view",
+        "ctf_workspace_search",
+        "ctf_workspace_diff",
+        "ctf_workspace_write",
+        "ctf_job_run",
+        "ctf_job_read",
+        "ctf_job_cancel",
+        "ctf_http_request",
+        "ctf_http_batch",
+        "ctf_callback_create",
+        "ctf_callback_poll",
+        "ctf_callback_close",
+        "ctf_artifact_publish",
+        "ctf_artifact_read",
+        "ctf_package_publish",
+        "ctf_package_read",
+        "ctf_experience_search",
+        "ctf_experience_read",
+        "ctf_recon_read",
+        "ctf_recon_note"
+      ]
+    },
+    "engineer": {
+      "disabled": true,
+      "allowedTools": [
+        "ctf_workspace_list",
+        "ctf_workspace_read",
+        "ctf_workspace_view",
+        "ctf_workspace_search",
+        "ctf_workspace_diff",
+        "ctf_workspace_write",
+        "ctf_job_run",
+        "ctf_job_read",
+        "ctf_job_cancel",
+        "ctf_artifact_publish",
+        "ctf_artifact_read",
+        "ctf_package_publish",
+        "ctf_package_read",
+        "ctf_experience_search",
+        "ctf_experience_read",
+        "ctf_recon_read"
+      ]
+    },
+    "verifier": {
+      "allowedTools": [
+        "ctf_workspace_list",
+        "ctf_workspace_read",
+        "ctf_workspace_view",
+        "ctf_workspace_search",
+        "ctf_workspace_diff",
+        "ctf_workspace_write",
+        "ctf_job_run",
+        "ctf_job_read",
+        "ctf_job_cancel",
+        "ctf_artifact_read",
+        "ctf_package_read",
+        "ctf_package_prepare",
+        "ctf_verification_report"
+      ]
+    },
+    "recovery-critic": {
+      "allowedTools": [
+        "ctf_progress_read",
+        "ctf_progress_note",
+        "ctf_artifact_read"
+      ]
+    },
+    "static-analyst": {
+      "disabled": true,
+      "allowedTools": [
+        "ctf_workspace_list",
+        "ctf_workspace_read",
+        "ctf_workspace_search",
+        "ctf_workspace_view",
+        "ctf_workspace_diff",
+        "ctf_artifact_read",
+        "ctf_experience_search",
+        "ctf_experience_read"
+      ]
+    }
+  }
+}

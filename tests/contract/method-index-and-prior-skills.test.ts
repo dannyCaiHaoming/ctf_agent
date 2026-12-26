@@ -380,7 +380,7 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       .rejects.toThrow(/denied: read path/);
   });
 
-  it('validates bidirectional reference links, <=10 refs/Skill OpenCode cap, size caps, hygiene and required structures', () => {
+  it('validates bidirectional reference links, <=10 refs/Skill cap, size caps, hygiene and required structures', () => {
     const skillsDir = join(PRODUCT_DIR, 'skills');
     const skillDirs = readdirSync(skillsDir).sort();
     expect(skillDirs).toEqual(EXPECTED_SKILLS);
@@ -390,7 +390,7 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       const skillText = readFileSync(join(dir, 'SKILL.md'), 'utf8');
       const refsDir = join(dir, 'references');
       const actualRefs = readdirSync(refsDir).filter(n => n.endsWith('.md')).sort();
-      // Guard against OpenCode 1.19.3 `<skill_files>` 10-file sampling truncation (observed in r7).
+      // Cap set under the retired engine, whose `<skill_files>` listing sampled only 10 files (observed in r7); kept as a product limit.
       expect(actualRefs.length).toBeLessThanOrEqual(MAX_SKILL_REFERENCES);
       const linkedRefs = [...new Set([...skillText.matchAll(/references\/([a-z0-9-]+\.md)/g)].map(m => m[1]!))].sort();
       expect(linkedRefs).toEqual(actualRefs);

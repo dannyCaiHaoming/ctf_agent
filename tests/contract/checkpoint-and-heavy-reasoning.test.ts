@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { completionText, syncText, type DecisionFacts } from '../../apps/opencode-plugin/src/display.js';
+import { completionText, syncText, type DecisionFacts } from '../../apps/pi-extension/src/display.js';
 import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
 import { type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';

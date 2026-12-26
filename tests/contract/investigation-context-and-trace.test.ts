@@ -12,6 +12,7 @@ import { parseContext as body, prepareContext as prepare } from './helpers/contr
 import { bindSession, bindWorking, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
+import { createExtensionHarness, RawReply } from './helpers/pi-extension-test-harness.js';
 
 // Investigation context and trace (V17-P4): Recon investigation context (design §4), index summary and context run settings, the complete
 // Recon trace, step recording for every solving role (design §3) and event-first argument backfill (r17). Synthetic data only.
@@ -156,32 +157,38 @@ describe('Recon investigation context (design §4)', () => {
     store.close();
   });
 
-  it('product plugin hooks and host service: append-only, audited, isolated and fail-closed end to end', async () => {
-    const {vi} = await import('vitest');
-    const {createPluginHarness} = await import('./helpers/v2-plugin-test-harness.js');
+  it('product Pi extension hooks and host service: append-only, audited, isolated and fail-closed end to end', async () => {
     const {store, service} = investigationFixture();
     seed(store, 3);
-    const mocked = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      const b = JSON.parse(String(init?.body));
-      try { return new Response(JSON.stringify({result: await service.handle(b.sessionID, b.operation, b.input)}), {status: 200}); }
-      catch (error) { return new Response(JSON.stringify({error: String((error as Error).message)}), {status: 403}); }
+    const h = await createExtensionHarness(cleanup, {
+      tools: ['recon.note', 'recon.read'],
+      handler: async call => {
+        try { return await service.handle(call.sessionID, call.operation, call.input); }
+        catch (error) { return new RawReply(403, JSON.stringify({ error: String((error as Error).message) })); }
+      }
     });
     try {
-      const h = createPluginHarness({tools: ['recon.note', 'recon.read']});
-      // The prompt text the engine sends: the original text, then each appended block after a blank line.
-      const message = async (sessionID: string, id: string) => { const text = await h.prompt({sessionID, agent: 'recon', messageID: id, text: 'dispatch'}); expect(text.startsWith('dispatch\n\n')).toBe(true); return text.slice('dispatch\n\n'.length); };
-      const params = (sessionID: string, id: string) => h.context({sessionID, agent: 'recon', messageID: id, model: {providerID: 'stub', id: 'scripted'}});
+      await h.start('recon', 'recon'); await h.start('recon-b', 'recon');
+      // The context block the message port appends as a suffix to the outgoing user message.
+      const message = async (sessionID: string, id: string) => {
+        const accepted = await h.messages.onIncomingMessage(sessionID, { agent: 'recon', messageID: id, parts: [{ type: 'text', text: 'dispatch' }], synthetic: false });
+        expect(accepted.suffix).toHaveLength(1);
+        return accepted.suffix[0]!;
+      };
       const appended = await message('recon', 'u1');
       expect(body(appended)).toMatchObject({mode: 'full', index: {coverage: {total: 3, complete: true}}});
       // The time facts are in the text actually appended to the outbound message, not only in hook results.
       // The investigationFixture execution has no dispatch time, so elapsed is unknown (null) while the call count is known (0).
       expect(body(appended).state.budget).toEqual(expect.objectContaining({remaining_min: expect.any(Number), turn_elapsed_min: null, turn_model_calls: 0}));
       seed(store, 1, 16, 'job');
-      const toolOutput = await h.toolAfter({sessionID: 'recon', tool: 'ctf_workspace_read', callID: 'c1', output: 'native', metadata: {}});
+      const toolOutput = await h.emit('tool_result', 'recon', { toolName: 'ctf_workspace_read', toolCallId: 'c1', input: {}, content: [{ type: 'text', text: 'native' }], details: {}, isError: false });
       expect(toolOutput.content[0]).toEqual({type: 'text', text: 'native'});
-      const delta = toolOutput.output.slice('native\n'.length);
+      const delta = toolOutput.content.slice(1).map((part: { type: string; text?: string }) => part.text ?? '').join('\n');
       expect(body(delta)).toMatchObject({mode: 'delta', index: {entries: [expect.objectContaining({session_id: 'job'})]}});
-      await params('recon', 'u1');
+      // The next admitted model request consumes both pending projections and books them as presented.
+      await h.gate.beforeModelCall('recon', { requestKind: 'primary', attempt: 0, providerID: 'stub', modelID: 'scripted', messageID: 'u1',
+        requestMessageIDs: ['u1'], engineMaxTokens: 1000, requestMaxTokensObserved: 1000 });
+      await h.flush('recon');
       const presented = service.audit.filter(a => a.op === 'context.presented').map(a => a.detail as any);
       expect(presented.map(d => [d.placement, d.mode, d.sha256, d.bytes])).toEqual([
         ['chat.message', 'full', createHash('sha256').update(appended).digest('hex'), Buffer.byteLength(appended)],
@@ -191,15 +198,16 @@ describe('Recon investigation context (design §4)', () => {
       // Ordinary request messages are not touched by the context hook even with Recon tools enabled.
       const history = [{role: 'user', content: [{type: 'text', text: 'dispatch\n\n' + appended}]}];
       const snapshot = structuredClone(history);
-      expect((await h.context({sessionID: 'recon', agent: 'recon', messageID: 'u1', messages: history})).messages).toBe(history);
+      expect(await h.emit('context', 'recon', { messages: history }, { branch: [] })).toBeUndefined();
       expect(history).toEqual(snapshot);
-      // Projection failure: the hook throws and the next outbound request is refused, only for that session.
+      // Projection failure: the hook reports an error result and the next outbound message is refused, only for that session.
       store.db.exec('ALTER TABLE recon_turns RENAME TO recon_turns_hidden');
-      await expect(h.toolAfter({sessionID: 'recon', tool: 'ctf_workspace_read', callID: 'c2', output: 'native', metadata: {}})).rejects.toThrow();
-      await expect(params('recon', 'u1')).rejects.toThrow(/context projection/);
-      await expect(params('recon-b', 'b1')).resolves.toMatchObject({options: {maxTokens: expect.any(Number)}});
+      const failed = await h.emit('tool_result', 'recon', { toolName: 'ctf_workspace_read', toolCallId: 'c2', input: {}, content: [{ type: 'text', text: 'native' }], details: {}, isError: false });
+      expect(failed).toMatchObject({isError: true});
+      await expect(h.messages.onIncomingMessage('recon', { agent: 'recon', messageID: 'u2', parts: [{ type: 'text', text: 'dispatch' }], synthetic: false })).rejects.toThrow();
+      await expect(h.messages.onIncomingMessage('recon-b', { agent: 'recon', messageID: 'b1', parts: [{ type: 'text', text: 'dispatch' }], synthetic: false })).resolves.toMatchObject({suffix: [expect.any(String)]});
       store.db.exec('ALTER TABLE recon_turns_hidden RENAME TO recon_turns');
-    } finally { mocked.mockRestore(); store.close(); }
+    } finally { store.close(); }
   });
 
   it('budget carries whole-minute time facts and per-turn model calls of the running execution only', async () => {
@@ -293,7 +301,7 @@ describe('projected context state', () => {
 describe('context run settings', () => {
   const profile = (context?: unknown) => {
     const dir = cleanup.tempDir('profile-'), path = join(dir, 'p.json');
-    writeFileSync(path, JSON.stringify({profileId: 'p', opencode: {configPath: 'oc.json'}, reference: {enabled: false}, os: {platform: 'macos'},
+    writeFileSync(path, JSON.stringify({profileId: 'p', pi: {configPath: 'pi.json'}, reference: {enabled: false}, os: {platform: 'macos'},
       budget: {wallClockMs: 1, maxSteps: 1, maxToolJobs: 1, maxObservableTokens: 1}, ...(context === undefined ? {} : {context})}));
     return loadReleaseProfile(path);
   };

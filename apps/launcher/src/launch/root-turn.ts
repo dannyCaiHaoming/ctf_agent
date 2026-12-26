@@ -1,8 +1,8 @@
 // 根會話回合的固定訊息、續跑判定與停止原因對照：主迴圈使用的純規則。
-import type { NormalizedMessage } from '@ctf/opencode-bridge';
+import type { NormalizedMessage } from '@ctf/pi-bridge';
 import { classifyRootResult, trailingContinuableTurns, trailingLengthTurns, type RootResult } from '../root-result.js';
 
-/** V15: exported v2 messages (`NormalizedMessage`) feed the root classifier unchanged; this fails to compile otherwise. */
+/** V15: exported engine messages (`NormalizedMessage`) feed the root classifier unchanged; this fails to compile otherwise. */
 export const ROOT_RESULT_ACCEPTS_V2_MESSAGES: NormalizedMessage[] extends Parameters<typeof classifyRootResult>[0] ? true : never = true;
 
 export const ROOT_CONTINUATION_MESSAGE = '上一回合因單次輸出上限中斷，沒有產生可用正文。請依目前進度直接決定下一步：派單、提交，或給出最終報告；不要重複長篇分析。';

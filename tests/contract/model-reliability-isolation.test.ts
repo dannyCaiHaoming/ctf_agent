@@ -4,20 +4,20 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const fake = vi.hoisted(() => ({ start: vi.fn() }));
-vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedOpenCode: fake.start }));
+vi.mock('@ctf/pi-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedPi: fake.start }));
 
-import { loadOpenCodeConfig, PROVIDER_TIMER_MAX_MS } from '../../packages/opencode-bridge/src/server.js';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
 import { launch, statusForStopReason } from '../../apps/launcher/src/launch.js';
-import { createPluginHarness, hostPluginOptions } from './helpers/v2-plugin-test-harness.js';
+import { loadPiConfig, PROVIDER_TIMER_MAX_MS, type PiRuntimeEvent, type StartManagedPiOptions } from '@ctf/pi-bridge';
+import { controlEndpoint, controlRpc, fakeManagedPi, piConfigDocument } from './helpers/pi-launch-fixture.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createControlHarness, buildControlService } from './helpers/control-service-harness.js';
 import { deferred } from './helpers/async-utils.js';
 import { bindSession } from './helpers/bound-service.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 
-// Model reliability isolation and launch wiring (V17-P5b): fixtures and stand-ins only; no OpenCode process,
+// Model reliability isolation and launch wiring (V17-P5b): fixtures and stand-ins only; no engine process,
 // no provider, no network beyond the loopback control RPC.
 const SECRET = 'fictional-reliability-secret-0123456789';
 const baseBudget = { wallClockMs: 10000, maxSteps: 10, maxToolJobs: 1, maxObservableTokens: 10000 };
@@ -25,18 +25,19 @@ let dir: string;
 const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); fake.start.mockReset(); delete process.env.MODEL_RELIABILITY_TEST_KEY; } });
 beforeEach(() => { dir = realpathSync(temp.tempDir('model-reliability-')); });
 
-describe('OpenCode provider options: validation and pass-through', () => {
-  const write = async (options: Record<string, unknown>) => {
-    const path = join(dir, `oc-${Math.random().toString(36).slice(2)}.json`);
-    await writeFile(path, JSON.stringify({ model: 'p/m', provider: { p: { npm: '@ai-sdk/openai-compatible', options, models: { m: {} } } } }));
+describe('Pi provider timeout options: validation and pass-through', () => {
+  const write = async (timeouts: Record<string, unknown>) => {
+    const path = join(dir, `pi-${Math.random().toString(36).slice(2)}.json`);
+    await writeFile(path, JSON.stringify({ model: 'p/m', providers: { p: { api: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1', apiKey: '$PI_TIMEOUT_KEY', timeouts, models: { m: {} } } } }));
     return path;
   };
-  it('accepts false or 1..2^31-1 for timeout/headerTimeout/chunkTimeout and blocks anything else before start', async () => {
+  const env = { PI_TIMEOUT_KEY: 'synthetic-timeout-key' };
+  it('accepts false or 1..2^31-1 for requestMs/headerMs/streamIdleMs and blocks anything else before start', async () => {
     expect(PROVIDER_TIMER_MAX_MS).toBe(2_147_483_647);
-    await expect(loadOpenCodeConfig(await write({ timeout: false, headerTimeout: 1, chunkTimeout: 2_147_483_647 }))).resolves.toBeTruthy();
+    await expect(loadPiConfig(await write({ requestMs: false, headerMs: 1, streamIdleMs: 2_147_483_647 }), env)).resolves.toBeTruthy();
     for (const bad of [0, -5, 1.5, 2_147_483_648, true, '300000', null]) {
-      for (const key of ['timeout', 'headerTimeout', 'chunkTimeout']) {
-        await expect(loadOpenCodeConfig(await write({ [key]: bad }))).rejects.toThrow(`blocked_configuration: provider.p.options.${key}`);
+      for (const key of ['requestMs', 'headerMs', 'streamIdleMs']) {
+        await expect(loadPiConfig(await write({ [key]: bad }), env)).rejects.toThrow(`blocked_configuration: providers.p.timeouts.${key}`);
       }
     }
   });
@@ -89,10 +90,12 @@ const launchClient = (assistant: () => Record<string, unknown>, rootType: () => 
   abort: vi.fn(async () => ({ data: true }))
 } });
 /** The offline one-challenge launch inputs under this case's `dir`. */
-const writeLaunchFiles = async (providerOptions: Record<string, unknown>, budget: Record<string, unknown>) => {
-  await writeFile(join(dir, 'oc.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: providerOptions, models: { model: {} } } } }));
+const writeLaunchFiles = async (budget: Record<string, unknown>, timeouts?: Record<string, unknown>) => {
+  process.env.MODEL_RELIABILITY_TEST_KEY = SECRET;
+  const pi = piConfigDocument('MODEL_RELIABILITY_TEST_KEY');
+  await writeFile(join(dir, 'pi.json'), JSON.stringify({ ...pi, providers: { fake: { ...pi.providers.fake, ...(timeouts ? { timeouts } : {}) } } }));
   await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'fixture' }] }));
-  await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', opencode: { configPath: 'oc.json' }, challenges: 'challenges.json', reference: { enabled: false },
+  await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', pi: { configPath: 'pi.json' }, challenges: 'challenges.json', reference: { enabled: false },
     learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 }, budget, os: { platform: 'linux' } }));
 };
 /** Hands the ControlService that `launch()` builds to the case. */
@@ -110,25 +113,24 @@ describe('launch(): cancellation, terminal mapping and evidence', () => {
 
   let rootStatus: string;
   let lastStartSignal: AbortSignal | undefined;
-  let startConfig: { plugins: unknown[]; providers: Record<string, { settings: Record<string, unknown> }> };
+  let engine: StartManagedPiOptions;
   const client = () => launchClient(() => ({ time: { created: Date.now() } }), () => rootStatus);
-  const setup = async (budget: Record<string, unknown> = {}, opencode: Record<string, unknown> = {}) => {
-    process.env.MODEL_RELIABILITY_TEST_KEY = SECRET;
-    await writeLaunchFiles({ apiKey: '{env:MODEL_RELIABILITY_TEST_KEY}', baseURL: 'http://127.0.0.1:1', ...opencode }, { ...baseBudget, ...budget });
+  const setup = async (budget: Record<string, unknown> = {}, timeouts?: Record<string, unknown>) => {
+    await writeLaunchFiles({ ...baseBudget, ...budget }, timeouts);
     rootStatus = 'busy'; lastStartSignal = undefined;
-    fake.start.mockImplementation(async (options: { config: typeof startConfig; signal: AbortSignal }) => {
-      startConfig = options.config; lastStartSignal = options.signal; return { client: client(), close: vi.fn(async () => undefined), version: 'fake-sdk-1' };
+    fake.start.mockImplementation(async (options: StartManagedPiOptions) => {
+      engine = options; lastStartSignal = options.signal; return fakeManagedPi(client());
     });
   };
   const admit = async (rootId: string) => {
-    const plugin = createPluginHarness({ ...hostPluginOptions(startConfig), tools: [] });
-    await plugin.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, messageID: 'u1', maxTokens: 1000 });
+    await controlRpc(controlEndpoint(engine), rootId, 'model.call', { agent: 'coordinator', provider: 'fake', model: 'model', messageID: 'u1',
+      requestMessageIDs: ['u1'], contextDeliveries: [], requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 1000 });
   };
   const json = async (name: string) => JSON.parse(await readFile(join(dir, 'runs/run', name), 'utf8'));
   const options = (signal?: AbortSignal, extra: Record<string, unknown> = {}) => ({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run',
     experienceDb: 'isolated', ...(signal ? { signal } : {}), ...extra });
 
-  it('pre-start abort: nothing is created and OpenCode is never started', async () => {
+  it('pre-start abort: nothing is created and the engine is never started', async () => {
     await setup();
     const result = await launch(options(AbortSignal.abort()));
     expect(result).toEqual({ code: 1, status: 'cancelled' });
@@ -145,7 +147,7 @@ describe('launch(): cancellation, terminal mapping and evidence', () => {
     }));
     const result = await launch(options(cancel.signal));
     expect(result).toMatchObject({ code: 1, status: 'cancelled' });
-    expect(await json('state/run.json')).toMatchObject({ status: 'cancelled', stopReason: 'user_cancelled', opencodeStarted: false,
+    expect(await json('state/run.json')).toMatchObject({ status: 'cancelled', stopReason: 'user_cancelled', engineStarted: false,
       modelReliability: { totalAdmittedCalls: 0, finalFailureCategory: 'user_cancelled', cancelled: true } });
     expect(await json('evidence/model-calls.json')).toEqual([]);
   });
@@ -172,10 +174,10 @@ describe('launch(): cancellation, terminal mapping and evidence', () => {
 
   it('a request timeout stops the run as failed / model_request_timeout and passes the limits to the engine config', async () => {
     // Equal limits cross together with no activity; the fixed priority makes it a request timeout.
-    await setup({ modelRequestTimeoutMs: 300, modelStreamIdleTimeoutMs: 300 }, { timeout: false, chunkTimeout: 900_000, headerTimeout: 1000 });
+    await setup({ modelRequestTimeoutMs: 300, modelStreamIdleTimeoutMs: 300 }, { requestMs: false, streamIdleMs: 900_000, headerMs: 1000 });
     const result = await launch(options(undefined, { onStarted: async ({ rootId }: { rootId: string }) => admit(rootId) }));
     expect(result).toMatchObject({ code: 1, status: 'failed' });
-    expect(startConfig.providers.fake!.settings).toMatchObject({ timeout: 300, chunkTimeout: 300, headerTimeout: 1000 });
+    expect(engine.config.providers.fake!.timeouts).toEqual({ requestMs: 300, streamIdleMs: 300, headerMs: 1000 });
     const run = await json('state/run.json');
     expect(run).toMatchObject({ status: 'failed', stopReason: 'model_request_timeout', modelReliability: { finalFailureCategory: 'request_timeout', failedCalls: 1 } });
     expect(await json('evidence/model-calls.json')).toMatchObject([{ outcome: 'request_timeout', timeoutSource: 'request_timeout' }]);
@@ -188,6 +190,42 @@ describe('launch(): cancellation, terminal mapping and evidence', () => {
     const run = await json('state/run.json');
     expect(run).toMatchObject({ stopReason: 'deadline', modelReliability: { finalFailureCategory: 'overall_deadline', config: { maxProviderRetries: null } } });
     expect(await json('evidence/model-calls.json')).toMatchObject([{ outcome: 'deadline_exceeded', timeoutSource: 'overall_deadline' }]);
+  });
+
+  it('writes the gate ledgers after every session stopped and before the engine closes, with free text masked', async () => {
+    await setup();
+    const order: string[] = [];
+    fake.start.mockImplementation(async (startOptions: StartManagedPiOptions) => {
+      engine = startOptions;
+      return fakeManagedPi(client(), {
+        stopAll: async () => { order.push('stopAll'); },
+        gateLedgers: async () => {
+          order.push('gateLedgers');
+          return { root: { requests: [], compactions: [], refusals: [{ code: 'gate_refused', requestKind: 'primary', created: 1, detail: `control said ${SECRET}` }] } };
+        },
+        close: async () => { order.push('close'); }
+      });
+    });
+    const result = await launch(options(undefined, { deadlineMs: 700, onStarted: async ({ rootId }: { rootId: string }) => admit(rootId) }));
+    expect(result).toMatchObject({ status: 'deadline_exceeded' });
+    expect(order).toEqual(['stopAll', 'gateLedgers', 'close']);
+    const written = await readFile(join(dir, 'runs/run/evidence/gate-ledger.json'), 'utf8');
+    expect(written).not.toContain(SECRET);
+    expect(JSON.parse(written)).toEqual({ root: { requests: [], compactions: [], refusals: [{ code: 'gate_refused', requestKind: 'primary', created: 1, detail: 'control said <redacted>' }] } });
+  });
+
+  it('a Worker that cannot return its ledgers leaves a timeline note and does not block the run record', async () => {
+    await setup();
+    fake.start.mockImplementation(async (startOptions: StartManagedPiOptions) => {
+      engine = startOptions;
+      return fakeManagedPi(client(), { gateLedgers: async () => { throw new Error(`worker gone ${SECRET}`); } });
+    });
+    const result = await launch(options(undefined, { deadlineMs: 700, onStarted: async ({ rootId }: { rootId: string }) => admit(rootId) }));
+    expect(result).toMatchObject({ status: 'deadline_exceeded' });
+    expect(existsSync(join(dir, 'runs/run/evidence/gate-ledger.json'))).toBe(false);
+    const run = await json('state/run.json');
+    expect(run.timeline.map((e: { event: string }) => e.event)).toContain('gate_ledger_unavailable');
+    expect(JSON.stringify(run)).not.toContain(SECRET);
   });
 });
 
@@ -333,8 +371,8 @@ describe('V4 §2.5 launch(): both reliability checkpoints', () => {
   const client = () => launchClient(() => ({ time: { created: Date.now(), completed: Date.now() },
     ...(rootError ? { error: { name: 'APIError', data: { statusCode: 503 } } } : {}) }), () => rootState);
   const setup = async (budget: Record<string, unknown>) => {
-    await writeLaunchFiles({ baseURL: 'http://127.0.0.1:1' }, { ...baseBudget, ...budget });
-    fake.start.mockImplementation(async () => ({ client: client(), close: vi.fn(async () => undefined), version: 'fake-sdk-1' }));
+    await writeLaunchFiles({ ...baseBudget, ...budget });
+    fake.start.mockImplementation(async () => fakeManagedPi(client()));
     captureService(service => { captured = service; });
   };
   const json = async (name: string) => JSON.parse(await readFile(join(dir, 'runs/run', name), 'utf8'));
@@ -449,7 +487,7 @@ describe('V6.1 §1 background isolation wake', () => {
     expect(f.c.hasOutstandingWork(sent.isolationNoticeSentAt! + 1000)).toBe(false);
     expect(f.wakes()).toMatchObject([{ sessionID: 'bg', allow: true, detail: { ref: e.ref, role: 'domain-solver', challenge: 'X', reason: 'child_model_request_timeout', outcome: 'sent' } }]);
     expect(f.wakes()[0]!.reason).toBeUndefined();
-    // OpenCode runs the synthetic wake through chat.message: the stop facts are delivered once and queued.
+    // The engine runs the synthetic wake through chat.message: the stop facts are delivered once and queued.
     expect(await f.notice('bg', e.ref, 'wake-1')).toMatchObject({ completionDisplays: [{ ref: e.ref, reason: 'child_model_request_timeout' }] });
     const queued = f.execution('bg');
     expect(queued).toMatchObject({ isolationNotice: 'delivered', delivery: 'queued', noticeMessageID: 'wake-1' });
@@ -564,6 +602,20 @@ describe('V6.1 §1 background isolation wake', () => {
     expect(g.execution('bg2').isolationNotice).toBe('failed');
   });
 
+  it('the default wake budget covers a slow pre-delivery compaction: the wake is sent, not recorded as failed', async () => {
+    // Pi compacts before it accepts a message, so `promptAsync` can return tens of seconds later.
+    vi.useFakeTimers();
+    try {
+      const f = await fixture({ promptAsync: () => new Promise(resolve => setTimeout(() => resolve({ data: undefined }), 25_000)) });
+      await f.bind('bg', true);
+      const running = f.isolate('bg');
+      await vi.advanceTimersByTimeAsync(25_000);
+      await running;
+      expect(f.wakes().map(r => [(r.detail as { outcome: string }).outcome, r.allow])).toEqual([['sent', true]]);
+      expect(f.promptAsync!.mock.calls[0]![1].signal.aborted).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('without session.promptAsync the wake is recorded unavailable (allow:false) and the run is not held', async () => {
     const f = await fixture({ promptAsync: null });
     await f.bind('bg', true);
@@ -615,7 +667,7 @@ describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root 
     vi.fn(async (input: { sessionID: string; agent: string; parts: Array<{ type: string; synthetic?: boolean; text: string }> }) => {
       if (input.parts[0]?.synthetic !== true) return {};
       wakeCalls.push(input);
-      // Stand-in for OpenCode: the wake prompt runs through chat.message, then the next root request (model.call) consumes it.
+      // Stand-in for the engine: the wake prompt runs through chat.message, then the next root request (model.call) consumes it.
       setTimeout(() => void (async () => {
         rootState = 'busy';
         await captured!.handle('root', 'chat.message', { agent: input.agent, messageID: 'wake-msg', parts: input.parts });
@@ -628,8 +680,8 @@ describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root 
   beforeEach(() => { rootState = 'idle'; captured = undefined; wakeCalls.length = 0; });
 
   it('isolation of a running background child: synthetic wake to the root, delivered and consumed before root_idle; completed, not cut short', async () => {
-    await writeLaunchFiles({ baseURL: 'http://127.0.0.1:1' }, { ...baseBudget });
-    fake.start.mockImplementation(async () => ({ client: client(), close: vi.fn(async () => undefined), version: 'fake-sdk-1' }));
+    await writeLaunchFiles({ ...baseBudget });
+    fake.start.mockImplementation(async () => fakeManagedPi(client()));
     captureService(service => { captured = service; });
     const ref = crypto.randomUUID();
     let hit: unknown;
@@ -665,5 +717,35 @@ describe('V6.1 §1.2 launch(): an isolated background child wakes the idle root 
     const timeline = run.timeline as Array<{ event: string; t: number }>;
     expect(timeline.map(e => e.event)).toContain('child_reliability_isolated');
     expect(timeline.find(e => e.event === 'root_idle')!.t).toBeGreaterThan(timeline.find(e => e.event === 'child_reliability_isolated')!.t + 300);
+  });
+
+  it('a wake that was accepted and then lost fails the run like a lost root message, under the same message id', async () => {
+    await writeLaunchFiles({ ...baseBudget });
+    let emit: ((event: PiRuntimeEvent) => void) | undefined;
+    const lost: string[] = [];
+    // The engine accepts the wake, then fails to write it: only the runtime event carries the news.
+    const losing = () => launchClient(() => ({ finish: 'stop', time: { created: 2, completed: 3 } }), () => 'idle', [{ type: 'text', text: 'waiting for the background child' }],
+      vi.fn(async (input: { messageID: string; parts: Array<{ synthetic?: boolean }> }) => {
+        if (input.parts[0]?.synthetic !== true) return {};
+        lost.push(input.messageID);
+        setTimeout(() => emit!({ type: 'delivery_failed', sessionID: 'root', messageID: input.messageID, error: 'refused after accept' }), 50);
+        return {};
+      }));
+    fake.start.mockImplementation(async (options: StartManagedPiOptions) => { emit = options.onRuntimeEvent; return fakeManagedPi(losing()); });
+    captureService(service => { captured = service; });
+    let hit: unknown;
+    vi.spyOn(ControlService.prototype, 'checkModelReliabilityDetailed').mockImplementation(() => { const h = hit; hit = undefined; return h as never; });
+    const onStarted = async () => {
+      const control = captured!;
+      bindSession(control, 'child-bg', 'domain-solver', 'offline');
+      internalsOf(control).executions.set('ref-lost', { mode: 'background', source: { status: 'unknown', userMessageID: null, observedAt: null, reason: 'pending' },
+        resultFacts: null, ref: 'ref-lost', run: 'run', parent: 'root', callID: 'call-bg', role: 'domain-solver', challengeId: 'offline', childID: 'child-bg', state: 'running', delivered: false });
+      setTimeout(() => { hit = { action: 'isolate_child', reason: 'model_stream_stalled', sessionID: 'child-bg', admitNo: 7 }; }, 700);
+    };
+    const result = await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', experienceDb: 'isolated', deadlineMs: 15_000, onStarted });
+    expect(lost).toHaveLength(1);
+    expect(result).toMatchObject({ status: 'failed' });
+    const run = JSON.parse(await readFile(join(dir, 'runs/run/state/run.json'), 'utf8'));
+    expect(JSON.stringify(run.timeline)).toContain('engine refused a host message after accepting it: refused after accept');
   });
 });

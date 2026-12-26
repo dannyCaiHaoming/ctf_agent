@@ -1,6 +1,6 @@
 // 命令列參數與 LaunchOptions：launch() 的對外輸入形狀，與 run 流程本身無關。
 import { fileURLToPath } from 'node:url';
-import type { V2Client } from '@ctf/opencode-bridge';
+import type { EngineClient } from '@ctf/pi-bridge';
 
 export const DEFAULT_PROFILE = fileURLToPath(new URL('../../../../config/release-profile.volcano-plan.example.json', import.meta.url));
 
@@ -26,10 +26,10 @@ export interface LaunchOptions {
   depProxy?: string;
   /** Override per-runtime total download timeout (ms) during pre-run dependency prefetch. */
   depTimeoutMs?: number;
-  /** Test seam: called once after the start message is sent, with the launcher's own SDK client. */
+  /** Test seam: called once after the start message is sent, with the launcher's own engine client. */
   /** Host-only adapters include nonsecret submission limits; absent limits refuse submission. */
   completionJudges?:Readonly<Record<string,import('../completion-tools.js').CompletionJudge>>;
-  onStarted?: (context: { client: V2Client; rootId: string }) => Promise<void>;
+  onStarted?: (context: { client: EngineClient; rootId: string }) => Promise<void>;
   /** V3 §2.1.2 #4: external cancellation. Before start nothing is launched; during startup the engine start is aborted; afterwards the run stops gracefully with `user_cancelled`. */
   signal?: AbortSignal;
 }

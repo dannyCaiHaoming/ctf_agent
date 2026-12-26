@@ -241,7 +241,9 @@ describe('V29 workflow policy: path levels', () => {
     ['docs/superpowers/**', 'C', false], ['tests/eval/**', 'C', false], ['tests/contract/some-new.test.ts', 'C', false], ['README.md', 'C', false],
     ['tests/contract/docs-lint.test.ts', 'B', true], ['tests/contract/repo-boundaries.test.ts', 'B', true], ['tests/contract/root-instructions.test.ts', 'B', true], ['tests/contract/workflow-policy.test.ts', 'B', true],
     ['scripts/devloop/policy.json', 'B', true], [DEV, 'B', true], [SOLVE, 'B', true], ['AGENTS.md', 'B', true], [AGENT_C, 'B', true], [CI, 'B', true], ['package-lock.json', 'B', true],
-    ['apps/cli/src/composition/releaseProfile.ts', 'B', true], ['apps/launcher/src/launch.ts', 'B', true], ['packages/opencode-bridge/src/server.ts', 'B', true], ['product/AGENTS.md', 'B', false],
+    ['apps/cli/src/composition/releaseProfile.ts', 'B', true], ['apps/launcher/src/launch.ts', 'B', true], ['packages/policy/src/index.ts', 'B', true], ['product/AGENTS.md', 'B', false],
+    // Pi 遷移的控制層目錄在建立前先標為敏感；若缺規則，會落到 apps/、packages/ 的非敏感兜底。
+    ['apps/pi-extension/src/index.ts', 'B', true], ['packages/pi-bridge/src/server.ts', 'B', true],
   ] as const)('%s is level %s (sensitive: %s)', (pattern, level, sensitive) => {
     expect(classifyPattern(policy, pattern)).toEqual({ level, sensitive });
   });

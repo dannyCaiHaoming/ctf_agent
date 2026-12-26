@@ -24,7 +24,8 @@ import { CookieJar, createHttpTools, HttpRefused, MAX_BODY_PATH_BYTES, MAX_REQUE
 import { readWorkspaceBytes, type WorkspaceRoots } from '../../apps/launcher/src/workspace-tools.js';
 
 import type { HttpResponseFacts } from '../../apps/launcher/src/artifact-tools.js';
-import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { schemaOf } from './helpers/pi-contract-harness.js';
+import { CONTROL_TOKEN, createExtensionHarness } from './helpers/pi-extension-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createControlFixture, listenHttp, listenOn, localCallbackBackend, realTempDir, createMvp1Control } from './helpers/http-and-callback-harness.js';
 import { deferred } from './helpers/async-utils.js';
@@ -849,9 +850,8 @@ describe('MVP-1 §2.2.2: CookieJar expiration, paths, redirect hygiene & use_coo
       .rejects.toBeInstanceOf(HttpRefused);
 
     // http.batch forwards per-item use_cookies and plugin schema accepts use_cookies on both http.request and http.batch.
-    const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['http.request', 'http.batch'] });
-    const reqSchema = plugin.schemaOf('http.request');
-    const batchSchema = plugin.schemaOf('http.batch');
+    const reqSchema = schemaOf('http.request');
+    const batchSchema = schemaOf('http.batch');
     expect(reqSchema.safeParse({ url: `${srvA.origin}/1`, use_cookies: false }).success).toBe(true);
     expect(reqSchema.safeParse({ url: `${srvA.origin}/1`, use_cookies: 'false' }).success).toBe(false);
     expect(batchSchema.safeParse({ requests: [{ url: `${srvA.origin}/1`, use_cookies: false }, { url: `${srvA.origin}/2` }] }).success).toBe(true);
@@ -1113,10 +1113,12 @@ describe('V8-1B host and plugin surfaces', () => {
     let reply: unknown;
     const server = createServer((req, res) => { req.resume(); res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: reply })); });
     const controlUrl = `http://127.0.0.1:${await listenTracked(server)}/control`;
-    const plugin = createPluginHarness({ controlUrl, controlToken: 'x'.repeat(40), tools: ['http.request'] });
+    const h = await createExtensionHarness(temp, { controlUrl, controlToken: CONTROL_TOKEN, tools: ['http.request'] });
+    await h.start('ds', 'domain-solver'); h.assistant('ds', 'msg_a1');
     const relayed = async (error: unknown) => {
       reply = error;
-      return plugin.toolBefore({ sessionID: 'ds', tool: 'ctf_http_request', callID: 'c', input: { url: 'http://127.0.0.1:9/' } }).then(() => 'allowed', e => (e as Error).message);
+      return h.approve('ds', 'ctf_http_request', 'c', { url: 'http://127.0.0.1:9/' })
+        .then(verdict => verdict?.block ? String(verdict.reason) : 'allowed');
     };
     const text = (length: number) => `denied: ${'y'.repeat(length - 8)}`;
     for (const length of [200, 201, 400]) expect(await relayed(text(length)), String(length)).toBe(text(length));

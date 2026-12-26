@@ -1,9 +1,9 @@
 import {ExperienceStore} from './experience-store.js';
-// Debug/release entry launcher: prepares an isolated run directory, copies product assets, starts
-// `opencode serve` through startManagedOpenCode, sends one fixed start message to the coordinator,
+// Debug/release entry launcher: prepares an isolated run directory, copies product assets, starts one
+// managed Pi worker through startManagedPi, sends one fixed start message to the coordinator,
 // waits for the root session to go idle (or the deadline) and saves state + evidence. It never creates
 // child sessions, forwards tool calls or writes follow-up prompts. The control service (control-service.ts) runs in
-// this process: the product plugin binds sessions, admits model calls and authorizes tools through a loopback RPC.
+// this process: the host extension (apps/pi-extension) binds sessions, admits model calls and authorizes tools through a loopback RPC.
 //
 // Usage: npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>]
 //          [--runs-root <dir>] [--run-id <id>] [--product <dir>] [--deadline-ms <n>]
@@ -11,18 +11,19 @@ import {ExperienceStore} from './experience-store.js';
 import { writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startManagedOpenCode } from '@ctf/opencode-bridge';
+import { startManagedPi, type ManagedPi } from '@ctf/pi-bridge';
 import { Blocked } from './blocked.js';
-import { ControlService, ROLES } from './control-service.js';
+import { ControlService, MANAGED_TOOLS, ROLES } from './control-service.js';
 import { ModelReliabilityTracker, effectiveModelReliability } from './model-reliability.js';
-import { DEPS_MOUNT } from './job-tools.js';
+import { DEPS_MOUNT, TOOL_INVENTORY_PATH } from './job-tools.js';
 import { ProgressLedger } from './progress-ledger.js';
 import { startControlRpc } from './control-rpc.js';
 import { loadLocalEnv } from '../../cli/src/composition/localEnv.js';
 import { loadReleaseProfile, effectiveContext, dispatchReserveFits, type ReleaseProfile } from '../../cli/src/composition/releaseProfile.js';
-import { extractDisabledRoles, extractModelContextLimits, hardeningBudget, outputLimitWarnings } from './launch/config.js';
+import { COORDINATOR, extractModelContextLimits, hardeningBudget, outputLimitWarnings } from './launch/config.js';
 import { DEFAULT_PROFILE, parseLaunchArgs, type LaunchOptions } from './launch/cli.js';
 import { prepareLaunch } from './launch/prepare.js';
+import { EngineEvents } from './launch/engine-events.js';
 import { RunState } from './launch/run-state.js';
 import { runLoop } from './launch/run-loop.js';
 import { finalizeRun } from './launch/finalize.js';
@@ -30,10 +31,13 @@ import { closeOnce, releaseAfterFailure } from './launch/release.js';
 
 export { ROOT_RESULT_ACCEPTS_V2_MESSAGES, ROOT_CONTINUATION_MESSAGE, ROOT_EMPTY_CONTINUATION_MESSAGE, START_MESSAGE, rootContinuationTrigger, statusForStopReason } from './launch/root-turn.js';
 export { extractDisabledRoles, applyStaticAnalystOptIn, hardeningBudget, extractModelContextLimits, MODEL_OUTPUT_LIMIT_LOW, outputLimitWarnings,
-  assertOutputLimitAboveClosureFloor, mergeAgentOptions, configDigest, type AgentModelAllowlist } from './launch/config.js';
+  assertOutputLimitAboveClosureFloor, configDigest } from './launch/config.js';
 export { collectLayer } from './launch/files.js';
 export { inspectToolImage, formatToolSummary } from './launch/tool-image.js';
 export { parseLaunchArgs, type LaunchOptions } from './launch/cli.js';
+
+/** 宿主 extension 的公開入口；原始碼（tsx）與編譯輸出的目錄佈局相同，只有副檔名不同。 */
+const EXTENSION_MODULE = fileURLToPath(new URL(`../../pi-extension/src/index.${import.meta.url.endsWith('.ts') ? 'ts' : 'js'}`, import.meta.url));
 
 export async function launch(options: LaunchOptions): Promise<{ code: number; status: string; runDir?: string }> {
   // Pre-start cancellation: nothing is created or started.
@@ -64,21 +68,21 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   if (options.signal?.aborted) return { code: 1, status: 'cancelled' };
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const launched = await prepareLaunch(options, profile, rpc, repoRoot);
-  const { loaded, runDir, runId, real, experienceDbPath, secrets, callbackToken, prepared, configDirectory, baseConfig, productAgents, merged, pluginPackage,
-    toolImage, toolMounts, hasDepsMount, config, effectiveAllowedModels, runModel } = launched;
+  const { runDir, runId, real, experienceDbPath, secrets, callbackToken, prepared, configDirectory, productAgents, disabledRoles, product, piConfig, roles,
+    agentsFile, agentModels, maxRetries, toolImage, toolSummary, toolMounts, hasDepsMount, runModel } = launched;
   const state = new RunState(secrets);
   const { timeline, mark, scrub } = state;
   const progress = new ProgressLedger({ directory: runDir, runId, redactions: secrets, startedAt: state.t0 });
   await progress.initialize();
   const experience = new ExperienceStore(experienceDbPath,secrets);
   const closeExperience = closeOnce(() => experience.close());
-  // Cancelled after preparation but before (or during) engine startup: a minimal cancelled record, no OpenCode left running.
+  // Cancelled after preparation but before (or during) engine startup: a minimal cancelled record, no engine left running.
   const cancelledBeforeStart = async (phase: 'before_start' | 'startup') => {
     await closeExperience();
     mark('user_cancelled', { phase });
     const reliability = new ModelReliabilityTracker(effectiveModelReliability(profile.budget));
     await writeFile(join(real.evidence, 'model-calls.json'), '[]', { flag: 'wx' }).catch(() => undefined);
-    await writeFile(join(real.state, 'run.json'), scrub(JSON.stringify({ runId, status: 'cancelled', stopReason: 'user_cancelled', opencodeStarted: false, deadlineMs,
+    await writeFile(join(real.state, 'run.json'), scrub(JSON.stringify({ runId, status: 'cancelled', stopReason: 'user_cancelled', engineStarted: false, deadlineMs,
       model: runModel, budget: profile.budget, modelReliability: reliability.summary('cancelled', 'user_cancelled'), paths: real, timeline }, null, 2)), { flag: 'wx' });
     return { code: 1, status: 'cancelled', runDir };
   };
@@ -88,10 +92,15 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   const forwardStartupAbort = () => controller.abort();
   options.signal?.addEventListener('abort', forwardStartupAbort, { once: true });
   mark('start', { runId, deadlineMs });
-  let engine: Awaited<ReturnType<typeof startManagedOpenCode>>;
+  const events = new EngineEvents(state);
+  let engine: ManagedPi;
   try {
-    engine = await startManagedOpenCode({ directory: real.opencode, config, environment: loaded.environment,
-      binaryPath: profile.opencode.binaryPath, signal: controller.signal, expectedPluginPaths: [pluginPackage] });
+    // 每個 run 一個新的 Worker：`stopAll` 之後它不再接受新工作。
+    engine = await startManagedPi({ config: piConfig, roles, extensionModulePath: EXTENSION_MODULE,
+      extension: { controlUrl: rpc.url, controlToken: rpc.token, tools: MANAGED_TOOLS, skillRoot: join(configDirectory, 'skills'),
+        ...(toolImage ? { toolInventory: TOOL_INVENTORY_PATH, ...(toolSummary ? { toolSummary } : {}) } : {}) },
+      agentsFile, defaultAgent: COORDINATOR, retry: { maxRetries }, compactionRule: product.compaction, toolOutput: product.toolOutput,
+      stateDir: join(runDir, 'pi'), signal: controller.signal, onRuntimeEvent: events.onRuntimeEvent });
   } catch (error) {
     options.signal?.removeEventListener('abort', forwardStartupAbort);
     if (options.signal?.aborted) return cancelledBeforeStart('startup');
@@ -100,16 +109,18 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
   options.signal?.removeEventListener('abort', forwardStartupAbort);
   if (controller.signal.aborted) { try { await engine.close(); } catch { /* already stopped by the startup abort */ } return cancelledBeforeStart('startup'); }
   // 引擎已啟動：之後任何例外都要釋放引擎、經驗庫與 control 持有的資源（RPC 由 launch() 關閉）。
-  const closeEngine = closeOnce(() => engine.close());
+  let closing = false;
+  const closeEngine = closeOnce(() => { closing = true; return engine.close(); });
+  // Worker 自己結束（不是本啟動器關的）時停止 run；之後的呼叫都會失敗，`close()` 仍照常回收。
+  void engine.exited.then(exit => { if (!closing) events.workerExited(exit); });
   let started: ControlService | undefined;
   try {
-    mark('opencode_started', { version: engine.version });
+    mark('engine_started', { engine: 'pi', version: engine.version });
     const client = engine.client;
     const deadlineAt = Date.now() + deadlineMs; // one deadline for the launcher loop and for every binding's expiry
     const context = effectiveContext(profile.context);
-    const disabledRoles = extractDisabledRoles(baseConfig.agents);
-    const modelContextLimits = extractModelContextLimits(config);
-    const control = started = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, effectiveAllowedModels, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
+    const modelContextLimits = extractModelContextLimits(piConfig.config);
+    const control = started = new ControlService({ context, disabledRoles, experienceStore:experience, completionJudges:options.completionJudges, client, runId, effectiveAllowedModels: piConfig.effectiveAllowedModels, budget: { maxModelCalls: profile.budget.maxSteps, maxObservableTokens: profile.budget.maxObservableTokens, maxToolJobs: profile.budget.maxToolJobs,
       httpRatePerSecond: profile.budget.httpRatePerSecond, httpBurst: profile.budget.httpBurst, maxHttpHops: profile.budget.maxHttpHops, allowHttpBatch: profile.budget.allowHttpBatch, allowHttpBodyPacing: profile.budget.allowHttpBodyPacing, allowCallbackRespond: profile.budget.allowCallbackRespond,
       allowCallbackHttpStatic: profile.budget.allowCallbackHttpStatic, callbackMaxActivePerSession: profile.budget.callbackMaxActivePerSession,
       targetUnreachableRefusals: profile.budget.targetUnreachableRefusals, targetUnreachableSpanMs: profile.budget.targetUnreachableSpanMs,
@@ -126,7 +137,8 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
       allowParallelStaticAnalysis: profile.budget.allowParallelStaticAnalysis, staticAnalystMaxModelCalls: profile.budget.staticAnalystMaxModelCalls,
       allowCriticSettledOutputRead: profile.budget.allowCriticSettledOutputRead, allowIsolationSalvageSummary: profile.budget.allowIsolationSalvageSummary,
       ...hardeningBudget(profile.budget) },
-      expiresAt: deadlineAt, workdir: real.opencode, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
+      expiresAt: deadlineAt, workdir: real.engine, skillRoot: join(configDirectory, 'skills'), challenges: prepared, redactions: secrets, onAudit: record => progress.append(record),
+      onHostMessageSent: id => events.sent(id),
       // Raw profile deployment: ControlService keeps an omitted `mode` apart from its defaulted value.
       deployment: profile.deployment, ...(callbackToken ? { callbackToken } : {}),
       ...(modelContextLimits.size ? { modelContextLimits } : {}),
@@ -136,12 +148,12 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
         ...(hasDepsMount ? { toolEnv: { CTF_DEPS: DEPS_MOUNT } } : {})
       } : {}) });
     attach(control);
-    const outputWarnings = outputLimitWarnings({ config, defaultModel: runModel, agentModels: merged.models, roleMaxOutputTokens: profile.budget.roleMaxOutputTokens,
+    const outputWarnings = outputLimitWarnings({ config: piConfig.config, defaultModel: runModel, agentModels, roleMaxOutputTokens: profile.budget.roleMaxOutputTokens,
       roles: ROLES.filter(role => productAgents.has(role) && !disabledRoles.includes(role) && (role !== 'static-analyst' || profile.budget.allowParallelStaticAnalysis === true)) });
     const startupWarnings = [...control.callbackSnapshot().warnings, ...outputWarnings];
     if (startupWarnings.length) mark('startup_warning', { warnings: startupWarnings });
-    await runLoop({ state, options, profile, control, client, progress, real, merged, deadlineAt });
-    return await finalizeRun({ state, launched, profile, deadlineMs, control, engine, closeEngine, closeExperience, client, rpc, experience, progress, context, outputWarnings });
+    await runLoop({ state, options, profile, control, client, progress, real, agentModels, events, deadlineAt });
+    return await finalizeRun({ state, launched, profile, deadlineMs, control, engine, events, closeEngine, closeExperience, rpc, experience, progress, context, outputWarnings });
   } catch (error) { return await releaseAfterFailure(error, started, closeEngine, closeExperience); }
 }
 

@@ -70,7 +70,7 @@ function markedRun(): Required<RunFiles> {
   log(95, 'model.settled', { admitNo: 2, outcome: `outcome-${MARK}`, timeoutSource: MARK, durationMs: 15 });
   log(100, 'stop_marked', { reason: `reason-${MARK}` });
   return { audit, progress, completion: [], state: { runId: `run-${MARK}`, rootSessionId: `root-${MARK}`, status: `status-${MARK}`, stopReason: `reason-${MARK}`,
-    timeline: [{ t: 0, event: 'start' }, { t: 120, event: 'opencode_closed', detail: MARK }] } };
+    timeline: [{ t: 0, event: 'start' }, { t: 120, event: 'engine_closed', detail: MARK }] } };
 }
 
 describe('V13 check --diagnostics: the option and the report without it', () => {

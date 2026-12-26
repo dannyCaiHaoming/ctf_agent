@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterator
 
 # `post_fix_verify` is the running main script, registered under that name by its `run_self_test`.
 from post_fix_verify import (
-    ALLOWED_RUN_STATUSES, CONTEXT_PRESSURE_KEYS, DENIAL_CAUSES, DENIAL_CAUSE_OF, DENIAL_CAUSE_REASONS, NOT_COVERED,
+    ALLOWED_RUN_STATUSES, CONTEXT_PRESSURE_KEYS, DENIAL_CAUSES, DENIAL_CAUSE_OF, DENIAL_CAUSE_REASONS, FORBIDDEN_TOP_DIRS, NOT_COVERED,
     REPLAY_BUILDERS_V2, REPLAY_SCHEMA, REPLAY_SCHEMA_V2, REPLAY_SECTIONS, REPLAY_SECTIONS_V2, ReplayContext,
     ReplayQuality, RunSnapshot, SECTIONS, SNAPSHOT_NOT_EXECUTED, SNAPSHOT_PATHS, SnapshotError, analyze_run, build_manifest_template, denial_cause, diagnose_run,
     exclusive_quantile, is_valid_pressure_budget, pressure_budget_state, render_diagnostics, render_markdown,
@@ -85,7 +85,7 @@ class SyntheticRun:
         self.log(t, "stop_marked", "root", "coordinator", {"reason": reason})
         self.log(t, "stop_enumerated", "root", "coordinator", {"sessions": ["root"]})
         self.state.update(status=status, stopReason=reason)
-        self.timeline += ([{"t": t + 30, "event": "root_idle"}] if reason == "completed" else []) + [{"t": t + 37, "event": "opencode_closed"}]
+        self.timeline += ([{"t": t + 30, "event": "root_idle"}] if reason == "completed" else []) + [{"t": t + 37, "event": "engine_closed"}]
 
     def write(self) -> Path:
         for sub in ("state", "evidence"):
@@ -132,7 +132,13 @@ def self_test_timing(root: Path) -> None:
     assert (t["completedP50Ms"], t["completedP90ExclusiveMs"], t["completedMaxMs"], t["allMaxMs"]) == (70, None, 80, 80), t
     assert all(d["quality"][s] == {"status": "complete", "problems": {}} for s in SECTIONS), d["quality"]
 
-    # V33: the launcher writes `model.usage` after OpenCode has closed and learning has finished. That bookkeeping is no service time.
+    # Runs recorded before the Pi engine name the close `opencode_closed`; it still closes the window.
+    legacy = run("legacy-close", (1, 0, 60))
+    legacy.timeline[-1]["event"] = "opencode_closed"
+    t = legacy.diagnose()["timing"]
+    assert t["launcherClosedMs"] == 157 and t["windowTruncated"] is False, t
+
+    # V33: the launcher writes `model.usage` after the engine has closed and learning has finished. That bookkeeping is no service time.
     def closed_late(label: str, *after: tuple[int, str]) -> dict[str, Any]:
         r = run(label, (1, 0, 60))
         for t, op in after:
@@ -737,6 +743,17 @@ def self_test_replay(root: Path) -> None:
     assert metrics["sources"]["modelCalls"] == "forbidden" and metrics["quality"]["truncation"]["status"] == "unavailable", metrics
     assert metrics["jobBurn"]["admitted"] == 1 and metrics["quality"]["knowledgeFunnel"] == {"status": "unavailable", "codes": ["event_absent"]}, metrics
     assert marker not in json.dumps(metrics) and marker not in "\n".join(render_replay(1, metrics)), metrics
+    # Every other forbidden top directory holds solving data or session state; the list is spelled out here on purpose,
+    # so dropping one from the constant cannot drop its case.
+    areas = ("engine", "open" + "code", "pi", "workspace", "learning")
+    assert FORBIDDEN_TOP_DIRS == frozenset(areas), sorted(FORBIDDEN_TOP_DIRS)
+    link = run_dir / "evidence" / "model-calls.json"
+    for area in areas:
+        (run_dir / area).mkdir()
+        (run_dir / area / "calls.json").write_text("[]", encoding="utf-8")
+        link.unlink()
+        link.symlink_to(f"../{area}/calls.json")
+        assert analyze_run(run_dir, False, True)["replayMetrics"]["sources"]["modelCalls"] == "forbidden", area
     snap = RunSnapshot(run_dir.resolve(), True)
     snap.status = None  # type: ignore[assignment]
     failed = replay_metrics(snap)

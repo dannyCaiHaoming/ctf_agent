@@ -34,7 +34,7 @@ export function createDiagnosticsRuns(temp: TempCleanup) {
   function save(audit: unknown, progress: string | undefined, runId: string, closedAt: number) {
     const dir = join(tempDir(), 'run');
     for (const sub of ['state', 'evidence']) mkdirSync(join(dir, sub), { recursive: true });
-    writeFileSync(join(dir, 'state/run.json'), JSON.stringify({ runId, rootSessionId: 'root', status: 'completed', stopReason: 'completed', budget: {}, timeline: [{ t: 0, event: 'start' }, { t: closedAt, event: 'opencode_closed' }] }));
+    writeFileSync(join(dir, 'state/run.json'), JSON.stringify({ runId, rootSessionId: 'root', status: 'completed', stopReason: 'completed', budget: {}, timeline: [{ t: 0, event: 'start' }, { t: closedAt, event: 'engine_closed' }] }));
     writeFileSync(join(dir, 'evidence/completion-results.json'), '[]');
     if (audit !== undefined) writeFileSync(join(dir, 'evidence/control-audit.json'), JSON.stringify(audit));
     if (progress !== undefined) writeFileSync(join(dir, 'progress.jsonl'), progress);

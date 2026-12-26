@@ -11,7 +11,8 @@ import { extractDisabledRoles, START_MESSAGE } from '../../apps/launcher/src/lau
 import { prepareRun } from '../../apps/launcher/src/run-prep.js';
 import { readMaterial } from '../../apps/launcher/src/intake-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
-import { agentPermission, createPluginHarness, readProductConfig } from './helpers/v2-plugin-test-harness.js';
+import { agentPermission, readProductConfig } from './helpers/pi-contract-harness.js';
+import { createExtensionHarness } from './helpers/pi-extension-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { loopbackTarget } from './helpers/loopback-target.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
@@ -74,11 +75,10 @@ describe('dual-layer role authorization (role-compression design §2)', () => {
       .toEqual(['intake', 'recon', 'engineer']);
     for (const value of [undefined, null, 'agent', [], { recon: null }]) expect(extractDisabledRoles(value)).toEqual([]);
     expect(START_MESSAGE).not.toContain('Intake');
-    const product = join(__dirname, '../../product/opencode/opencode.json');
-    if (existsSync(product)) {
-      const config = JSON.parse(readFileSync(product, 'utf8')) as { agents?: unknown };
-      expect(extractDisabledRoles(config.agents).sort()).toEqual([...PRODUCT_DISABLED_ROLES, 'static-analyst'].sort()); // V14: opt-in role, shipped disabled
-    }
+    const product = join(__dirname, '../../product/pi/pi.json');
+    expect(existsSync(product)).toBe(true);
+    const config = JSON.parse(readFileSync(product, 'utf8')) as { roles?: unknown };
+    expect(extractDisabledRoles(config.roles).sort()).toEqual([...PRODUCT_DISABLED_ROLES, 'static-analyst'].sort()); // V14: opt-in role, shipped disabled
   });
 
   it('refuses disabled roles at challenge.assign/unassign (both layers), new task dispatch and resume, naming the active subagents', async () => {
@@ -497,11 +497,12 @@ async function coordExec(c: ControlService, id: string, tool: string, args: obje
   return c.handle(id, 'tool.execute', { tool, args, callID });
 }
 
-it('Coordinator product plugin stops only owned child, idempotently through real RPC', async () => {
+it('Coordinator Pi extension stops only owned child, idempotently through real RPC', async () => {
   const { c, abort } = await coordinatorFixture(); const rpc = await startControlRpc((id, op, input, signal) => c.handle(id, op, input, signal)); temp.register(rpc.close);
-  const h = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['task.stop'] });
-  async function stop() { return h.run('task.stop', { task_id: 'a' }, { sessionID: 'root', callID: `stop-${Math.random()}`, signal: new AbortController().signal }); }
-  const results = await Promise.all([stop(), stop()]); expect(results.map(r => JSON.parse(r.output).state)).toEqual(['stopped', 'stopped']);
+  const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['task.stop'] });
+  await h.start('root', 'coordinator'); h.assistant('root', 'msg_a1');
+  async function stop() { const out = await h.callTool('root', 'ctf_task_stop', `stop-${Math.random()}`, { task_id: 'a' }); expect(out.isError).toBe(false); return out.text; }
+  const results = await Promise.all([stop(), stop()]); expect(results.map(r => JSON.parse(r).state)).toEqual(['stopped', 'stopped']);
   expect(abort.mock.calls.filter(([p]) => (p as { sessionID: string }).sessionID === 'a')).toHaveLength(1);
   expect(c.bindings.get('a')?.state).toBe('revoked'); expect(c.bindings.get('b')?.state).toBe('active');
   await expect(c.handle('a', 'model.call', { agent: 'recon' })).rejects.toThrow('session revoked');
@@ -555,9 +556,9 @@ it('actual completion and stop race settles resource exactly once and repeated s
   await coordExec(c, 'root', 'task.stop', { task_id: 'a' }); expect(abort.mock.calls.filter(([p]) => (p as { sessionID: string }).sessionID === 'a')).toHaveLength(1);
 });
 it('tool visibility grants stop exclusively to Coordinator', async () => {
-  const config = readProductConfig(); const roles = Object.keys(config.agents).filter(role => config.agents[role]!.permissions); expect(roles).toContain('coordinator');
+  const config = readProductConfig(); const roles = Object.keys(config.roles); expect(roles).toContain('coordinator');
   for (const role of roles) expect(agentPermission(config, role, 'ctf_task_stop') === 'allow').toBe(role === 'coordinator');
-  expect(config.permissions.some(r => r.action === 'ctf_task_stop' && r.effect === 'allow')).toBe(false);
+  expect(Object.values(config.roles).flatMap(role => role.allowedTools)).toContain('ctf_task_stop');
 });
 it('an unreturned SDK abort is bounded and cached as unknown, with no blind retry', async () => {
   const { c, abort } = await coordinatorFixture(); abort.mockImplementationOnce(() => new Promise(() => {})); vi.useFakeTimers();

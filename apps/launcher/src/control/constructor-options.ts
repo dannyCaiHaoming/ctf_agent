@@ -15,7 +15,7 @@ export const DEFAULT_TARGET_UNREACHABLE = { refusals: 10, spanMs: 300000 };
 export function isolationTimeouts(options: Pick<ControlOptions, 'isolationNoticeAckMs' | 'isolationWakeTimeoutMs'>): { noticeAckMs: number; wakeTimeoutMs: number } {
   for (const [name, value] of [['isolationNoticeAckMs', options.isolationNoticeAckMs], ['isolationWakeTimeoutMs', options.isolationWakeTimeoutMs]] as const)
     if (value !== undefined && !(Number.isSafeInteger(value) && value >= 1)) throw new Error(`invalid ${name}`);
-  return { noticeAckMs: options.isolationNoticeAckMs ?? 5_000, wakeTimeoutMs: options.isolationWakeTimeoutMs ?? 4_000 };
+  return { noticeAckMs: options.isolationNoticeAckMs ?? 5_000, wakeTimeoutMs: options.isolationWakeTimeoutMs ?? 30_000 };
 }
 
 export function httpLimitsOf(budget: ControlOptions['budget']): HttpLimits {

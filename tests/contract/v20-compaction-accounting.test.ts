@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { extractCompactions, normalizeV2Messages, wrapV2Client } from '../../packages/opencode-bridge/src/v2-client.js';
 import {
   ModelReliabilityTracker, continuationSaturated, evaluateContextPressure, parseModelEvent, requestSaturated, type ModelCallRecord, type ModelReliabilityConfig
 } from '../../apps/launcher/src/model-reliability.js';
@@ -20,50 +19,6 @@ import { modelCallRecord, reportedPromptUsage } from './helpers/model-call-recor
 
 const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
 const tokens = (input: number, output = 1, reasoning = 0) => ({ input, output, reasoning, cache: { read: 0, write: 0 } });
-
-// -----------------------------------------------------------------------------------------------------------------
-// Bridge: compactions next to, never inside, the normalized messages
-// -----------------------------------------------------------------------------------------------------------------
-
-describe('V20 C: session.messages reports compactions beside the unchanged message list', () => {
-  const raw = [
-    { type: 'user', id: 'u1', text: 'go', time: { created: 1 } },
-    { type: 'assistant', id: 'a1', agent: 'domain-solver', content: [], time: { created: 2, completed: 3 }, finish: 'stop', tokens: tokens(10) },
-    { type: 'compaction', id: 'c1', status: 'completed', reason: 'auto', time: { created: 4 }, summary: 'SUMMARY TEXT', tokens: tokens(100, 20, 3) },
-    { type: 'compaction', id: 'c2', status: 'running', reason: 'auto', time: { created: 5 }, summary: '' },
-    { type: 'compaction', id: 'c3', status: 'failed', reason: 'auto', time: { created: 6 }, error: { type: 'x' } },
-    { type: 'idle', id: 'i1', outcome: 'completed', time: { created: 7 } }
-  ];
-
-  it('extracts id, status, created and legal tokens only, never the summary, and keeps each id once', () => {
-    expect(extractCompactions(raw)).toEqual([
-      { id: 'c1', status: 'completed', created: 4, tokens: { input: 100, output: 20, reasoning: 3, cache: { read: 0, write: 0 } } },
-      { id: 'c2', status: 'running', created: 5 },
-      { id: 'c3', status: 'failed', created: 6 }
-    ]);
-    expect(JSON.stringify(extractCompactions(raw))).not.toContain('SUMMARY TEXT');
-    expect(extractCompactions([...raw, { ...raw[2]!, tokens: tokens(999) }]).filter(c => c.id === 'c1')).toHaveLength(1);
-    // Illegal counters mean "no tokens", never a substituted 0.
-    expect(extractCompactions([{ type: 'compaction', id: 'c9', status: 'completed', tokens: { input: 1, output: -1, reasoning: 0 } },
-      { type: 'compaction', id: 'c8', status: 'weird' }, { type: 'compaction', status: 'completed' }, null, 'x'])).toEqual([{ id: 'c9', status: 'completed' }]);
-  });
-
-  it('leaves normalizeV2Messages unchanged: a compaction is neither a trigger nor an assistant', () => {
-    const withCompactions = normalizeV2Messages('s1', raw);
-    const without = normalizeV2Messages('s1', raw.filter(m => m.type !== 'compaction'));
-    expect(withCompactions).toEqual(without);
-    expect(withCompactions.map(m => m.info.role)).toEqual(['user', 'assistant']);
-  });
-
-  it('the wrapped client returns {data, compactions} over every page', async () => {
-    const pages = [{ data: raw.slice(0, 3), cursor: { next: 'p2' } }, { data: raw.slice(3), cursor: {} }];
-    const rawClient: any = { message: { list: vi.fn(async () => pages.shift()) } };
-    const client = wrapV2Client(rawClient, '/dir');
-    const result = await client.session.messages({ sessionID: 's1' });
-    expect(result.data.map(m => m.info.id)).toEqual(['u1', 'a1']);
-    expect(result.compactions.map(c => c.id)).toEqual(['c1', 'c2', 'c3']);
-  });
-});
 
 // -----------------------------------------------------------------------------------------------------------------
 // Tracker: compaction events and the settlement of compaction calls
@@ -527,7 +482,7 @@ describe('V20 D4: the budget field in profile validation and launch', () => {
   });
 
   it('blocks the launch when an active role declares an output limit at or below the floor; unknown limits and an absent floor pass', () => {
-    const config = (output?: number) => ({ providers: { p: { models: { m: { ...(output !== undefined ? { limit: { context: 200_000, output } } : {}) } } } } });
+    const config = (output?: number) => ({ providers: { p: { models: { m: { ...(output !== undefined ? { contextWindow: 200_000, maxTokens: output } : {}) } } } } });
     const input = (output: number | undefined, minOutputTokens: number | undefined) =>
       ({ config: config(output), defaultModel: 'p/m', agentModels: {}, roles: ['coordinator', 'domain-solver'], ...(minOutputTokens !== undefined ? { minOutputTokens } : {}) });
     expect(() => assertOutputLimitAboveClosureFloor(input(4096, 4096))).toThrow(/contextClosureMinOutputTokens \(4096\) must be below the declared output limit of coordinator \(4096\)/);
@@ -536,7 +491,7 @@ describe('V20 D4: the budget field in profile validation and launch', () => {
     expect(() => assertOutputLimitAboveClosureFloor(input(undefined, 4096))).not.toThrow();
     expect(() => assertOutputLimitAboveClosureFloor(input(1000, undefined))).not.toThrow();
     // A per-role model that differs from the default is the one judged.
-    expect(() => assertOutputLimitAboveClosureFloor({ config: { providers: { p: { models: { big: { limit: { context: 1, output: 32_000 } }, small: { limit: { context: 1, output: 2048 } } } } } },
+    expect(() => assertOutputLimitAboveClosureFloor({ config: { providers: { p: { models: { big: { contextWindow: 1, maxTokens: 32_000 }, small: { contextWindow: 1, maxTokens: 2048 } } } } },
       defaultModel: 'p/big', agentModels: { 'domain-solver': 'p/small' }, roles: ['coordinator', 'domain-solver'], minOutputTokens: 4096 })).toThrow(/domain-solver \(2048\)/);
   });
 });

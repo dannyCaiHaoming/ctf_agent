@@ -1,44 +1,35 @@
-// V3/V6.1/V15 L2 acceptance: the real local OpenCode v2.5.1 runtime (startManagedOpenCode via launch()) against a
+// V3/V6.1/V15 L2 acceptance: the real managed Pi worker (startManagedPi via launch()) against a
 // loopback OpenAI-compatible mock HTTP provider. Eight controlled scenarios (normal, slow_normal, request_timeout,
 // stream_stalled, provider_error, user_cancel, overall_deadline, background_child_isolation) plus four SF-06 engine
 // probes (v2_policies_isolation, v2_context_hook_fail_closed, v2_strict_schema_unknown_key,
 // v2_workspace_view_file_content). Zero real model calls, zero external network: every provider is
 // http://127.0.0.1:<port>. Every case asserts status / stopReason / finalFailureCategory, providerRequests === 1,
-// per-call evidence (evidence/model-calls.json), elapsed bounds and cleanup (no residual mock connection, no OpenCode
-// process left with the run directory as its cwd). Any mismatch exits non-zero.
+// per-call evidence (evidence/model-calls.json), elapsed bounds and cleanup (no residual mock connection, no engine
+// process left with the run's worker state directory as its cwd). Any mismatch exits non-zero.
 //
 // Elapsed bounds are checked on the run clock (`runElapsedMs`: engine ready -> launch() returned), the same basis as the
-// run deadline; the total including the OpenCode boot (`elapsedMs`) is reported next to it.
-// v2.5.1 delivers structured retry errors to plugins: provider_error must carry httpStatusCode === 503 (strict).
+// run deadline; the total including the worker boot (`elapsedMs`) is reported next to it.
+// The managed gate reports the HTTP status of a refused request: provider_error must carry httpStatusCode === 503 (strict).
 //
 // V6.1 design §3 adds the eighth case, `background_child_isolation`: a scripted mock (still loopback, zero real model
-// calls) lets the root dispatch a background domain-solver with the native v2 `subagent` tool whose stream stalls; the
-// host isolates the child and wakes the idle root through the public client `promptAsync` (v2 synthetic inbox notice).
+// calls) lets the root dispatch a background domain-solver with the host `subagent` tool whose stream stalls; the
+// host isolates the child and wakes the idle root through the engine client `promptAsync` (synthetic notice).
 // The case collects every provider request body and checks the audit and the woken root request.
 //
 // Usage: npx tsx tests/manual/model-reliability-check.mts [--json] [--case <name>[,<name>...]] [--keep]
-// OpenCode binary: OPENCODE_BIN, else ~/.local/bin/opencode, else `opencode` on PATH (version must be 2.5.1).
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
-import { accessSync, constants, readdirSync, readlinkSync } from 'node:fs';
+import { readdirSync, readlinkSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { launch } from '../../apps/launcher/src/launch.js';
-import { OPENCODE_RUNTIME_VERSION, parseOpenCodeVersion } from '../../packages/opencode-bridge/src/server.js';
+import { PINNED_PI_VERSION } from '../../packages/pi-bridge/src/worker-protocol.js';
 import { endScriptedCompletion } from './scripted-sse.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-
-function resolveOpenCodeBin(): string {
-  const fromEnv = process.env.OPENCODE_BIN?.trim();
-  if (fromEnv) return fromEnv;
-  const candidate = join(homedir(), '.local', 'bin', 'opencode');
-  try { accessSync(candidate, constants.X_OK); return candidate; } catch { return 'opencode'; }
-}
 
 type Behavior = 'normal' | 'slow_normal' | 'request_timeout' | 'stream_stalled' | 'provider_error' | 'user_cancel' | 'overall_deadline';
 interface Case {
@@ -66,7 +57,7 @@ const CASES: Case[] = [
   { name: 'user_cancel', limits: { request: 10000, streamIdle: 8000, deadline: 15000, maxRetries: 0 },
     expect: { status: 'cancelled', stopReason: 'user_cancelled', finalFailureCategory: 'user_cancelled', outcome: 'cancelled', cancelled: true, usage: 'unavailable',
       maxElapsedMs: 15000, maxAbortToReturnMs: 5000 } },
-  // Design table: deadline=2500. On the reference machine OpenCode needs time from engine-ready to the first provider
+  // Design table: deadline=2500. On the reference machine the engine needs time from engine-ready to the first provider
   // request; 4000 keeps the request in flight when the deadline fires, still far below request=12000, and keeps the same
   // 8 s bound.
   { name: 'overall_deadline', limits: { request: 12000, streamIdle: 3000, deadline: 4000, maxRetries: 0 },
@@ -80,18 +71,22 @@ const chunk = (delta: Record<string, unknown>, finish: string | null = null, usa
   choices: usage && !finish ? [] : [{ index: 0, delta, finish_reason: finish }], ...(usage ? { usage } : {}) })}\n\n`;
 const USAGE = { prompt_tokens: 120, completion_tokens: 8, total_tokens: 128 };
 
-/** Native OpenCode v2.5.1 config: `providers` + `package` + `settings`. */
-const v2OpenCodeConfig = (port: number, extra: Record<string, unknown> = {}) => ({
+/** Pi external config of the loopback provider; `model` adds fields to the mock model declaration. */
+const piConfig = (port: number, extra: Record<string, unknown> = {}, model: Record<string, unknown> = {}) => ({
   model: `mock/${MODEL}`,
   providers: {
     mock: {
-      package: '@ai-sdk/openai-compatible', name: 'Mock',
-      settings: { apiKey: '{env:MODEL_RELIABILITY_MOCK_KEY}', baseURL: `http://127.0.0.1:${port}/v1` },
-      models: { [MODEL]: { name: 'Mock model' } }
+      api: 'openai-completions', name: 'Mock', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: '$MODEL_RELIABILITY_MOCK_KEY',
+      models: { [MODEL]: { name: 'Mock model', ...model } }
     }
   },
   ...extra
 });
+/** Writes the engine config of one case and returns the profile entry that points at it. */
+async function writeEngineConfig(dir: string, config: unknown) {
+  await writeFile(join(dir, 'pi.json'), JSON.stringify(config));
+  return { pi: { configPath: 'pi.json' } };
+}
 
 /** Listens on an ephemeral loopback port, tracking connections so `close` can destroy the ones deliberately left open. */
 async function listenTracked(server: Server, sockets: Set<Socket>, label: string) {
@@ -155,7 +150,7 @@ async function startMock(behavior: Behavior, onRequest: () => void) {
   };
 }
 
-/** Linux: processes whose cwd is inside the run's OpenCode directory (the engine is spawned there). */
+/** Linux: processes whose cwd is inside the run's Pi worker state directory (the worker is spawned there). */
 function residualProcesses(directory: string): number[] {
   const found: number[] = [];
   let entries: string[] = [];
@@ -169,7 +164,7 @@ function residualProcesses(directory: string): number[] {
 
 interface CaseResult { name: string; pass: boolean; failures: string[]; facts: Record<string, unknown> }
 
-async function runCase(c: Case, binary: string, keep: boolean): Promise<CaseResult> {
+async function runCase(c: Case, keep: boolean): Promise<CaseResult> {
   const failures: string[] = [];
   const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
   const dir = await mkdtemp(join(tmpdir(), `model-reliability-${c.name}-`));
@@ -181,9 +176,9 @@ async function runCase(c: Case, binary: string, keep: boolean): Promise<CaseResu
   const facts: Record<string, unknown> = {};
   try {
     process.env.MODEL_RELIABILITY_MOCK_KEY = 'mock-provider-key-not-a-secret-0001';
-    await writeFile(join(dir, 'opencode.json'), JSON.stringify(v2OpenCodeConfig(mock.port)));
+    const engines = await writeEngineConfig(dir, piConfig(mock.port));
     await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'Offline fixture used only for the reliability check.' }] }));
-    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: `model-reliability-${c.name}`, opencode: { configPath: 'opencode.json', binaryPath: binary },
+    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: `model-reliability-${c.name}`, ...engines,
       challenges: 'challenges.json', reference: { enabled: false }, learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 },
       budget: { wallClockMs: c.limits.deadline, maxSteps: 10, maxToolJobs: 1, maxObservableTokens: 200000,
         modelRequestTimeoutMs: c.limits.request, modelStreamIdleTimeoutMs: c.limits.streamIdle, maxProviderRetries: c.limits.maxRetries }, os: { platform: 'linux' } }));
@@ -194,12 +189,12 @@ async function runCase(c: Case, binary: string, keep: boolean): Promise<CaseResu
     const elapsedMs = returnedAt - started;
     const runDir = join(dir, 'runs', 'run');
     const run = JSON.parse(await readFile(join(runDir, 'state', 'run.json'), 'utf8')) as Record<string, any>;
-    const engineReadyT = (run.timeline as Array<{ t: number; event: string }> | undefined)?.find(item => item.event === 'opencode_started')?.t;
+    const engineReadyT = (run.timeline as Array<{ t: number; event: string }> | undefined)?.find(item => item.event === 'engine_started')?.t;
     const runElapsedMs = engineReadyT === undefined ? elapsedMs : elapsedMs - engineReadyT;
     const calls = JSON.parse(await readFile(join(runDir, 'evidence', 'model-calls.json'), 'utf8')) as Array<Record<string, any>>;
     // Cleanup: give in-flight socket closes a moment, then require none left.
     for (let i = 0; i < 20 && mock.openSockets > 0; i++) await delay(100);
-    const residual = residualProcesses(join(runDir, 'opencode'));
+    const residual = residualProcesses(join(runDir, 'pi'));
     const root = calls.find(call => call.sessionID === run.rootSessionId) ?? calls[0];
     Object.assign(facts, { status: result.status, stopReason: run.stopReason, finalFailureCategory: run.modelReliability?.finalFailureCategory,
       providerRequests: mock.requests, otherProviderRequests: mock.otherRequests, elapsedMs, runElapsedMs, admittedCalls: calls.length,
@@ -218,7 +213,7 @@ async function runCase(c: Case, binary: string, keep: boolean): Promise<CaseResu
     if (c.expect.firstActivity) check(root?.firstActivityAt !== null && root?.firstActivityAt !== undefined, 'firstActivityAt is null');
     check(root?.observedUsage?.availability === c.expect.usage, `observedUsage ${root?.observedUsage?.availability} != ${c.expect.usage}`);
     if (c.expect.usage === 'unavailable') check(root?.observedUsage?.input === null && root?.observedUsage?.output === null, 'unavailable usage carries numbers');
-    check(engineReadyT !== undefined, 'opencode_started missing from the timeline');
+    check(engineReadyT !== undefined, 'engine_started missing from the timeline');
     check(runElapsedMs < c.expect.maxElapsedMs, `run elapsed ${runElapsedMs}ms >= ${c.expect.maxElapsedMs}ms`);
     if (c.expect.minDurationMs !== undefined) check((root?.durationMs ?? 0) >= c.expect.minDurationMs, `durationMs ${root?.durationMs} < ${c.expect.minDurationMs}`);
     if (c.expect.providerErrorClass) check(root?.providerErrorClass === c.expect.providerErrorClass, `providerErrorClass ${root?.providerErrorClass} != ${c.expect.providerErrorClass}`);
@@ -244,8 +239,8 @@ const BG_LIMITS = { request: 20000, streamIdle: 1500, deadline: 40000 };
 interface ProviderRequest { at: number; who: 'root' | 'child'; step: string; body: string }
 
 /** Loopback OpenAI-compatible provider scripted by the request content: the root assigns, dispatches a background child with
- * the native v2 `subagent` tool and goes idle; the child stalls after one chunk; a root request that carries the v2
- * background failure notice finishes the run. */
+ * the host `subagent` tool and goes idle; the child stalls after one chunk; a root request that carries the background
+ * failure notice finishes the run. */
 async function startScriptedMock(requests: ProviderRequest[]) {
   const sockets = new Set<Socket>();
   let otherRequests = 0, seq = 0;
@@ -295,7 +290,7 @@ async function startScriptedMock(requests: ProviderRequest[]) {
   };
 }
 
-async function runBackgroundIsolationCase(binary: string, keep: boolean): Promise<CaseResult> {
+async function runBackgroundIsolationCase(keep: boolean): Promise<CaseResult> {
   const failures: string[] = [];
   const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
   const dir = await mkdtemp(join(tmpdir(), `model-reliability-${BG_CASE}-`));
@@ -304,9 +299,9 @@ async function runBackgroundIsolationCase(binary: string, keep: boolean): Promis
   const facts: Record<string, unknown> = {};
   try {
     process.env.MODEL_RELIABILITY_MOCK_KEY = 'mock-provider-key-not-a-secret-0001';
-    await writeFile(join(dir, 'opencode.json'), JSON.stringify(v2OpenCodeConfig(mock.port)));
+    const engines = await writeEngineConfig(dir, piConfig(mock.port));
     await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'Offline fixture used only for the reliability check.' }] }));
-    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: `model-reliability-${BG_CASE}`, opencode: { configPath: 'opencode.json', binaryPath: binary },
+    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: `model-reliability-${BG_CASE}`, ...engines,
       challenges: 'challenges.json', reference: { enabled: false }, learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 },
       budget: { wallClockMs: BG_LIMITS.deadline, maxSteps: 20, maxToolJobs: 1, maxObservableTokens: 200000,
         modelRequestTimeoutMs: BG_LIMITS.request, modelStreamIdleTimeoutMs: BG_LIMITS.streamIdle, maxProviderRetries: 0 }, os: { platform: 'linux' } }));
@@ -318,7 +313,7 @@ async function runBackgroundIsolationCase(binary: string, keep: boolean): Promis
     const run = JSON.parse(await readFile(join(runDir, 'state', 'run.json'), 'utf8')) as Record<string, any>;
     const audit = JSON.parse(await readFile(join(runDir, 'evidence', 'control-audit.json'), 'utf8')) as Array<{ seq: number; op: string; allow: boolean; sessionID: string; detail?: any }>;
     for (let i = 0; i < 20 && mock.openSockets > 0; i++) await delay(100);
-    const residual = residualProcesses(join(runDir, 'opencode'));
+    const residual = residualProcesses(join(runDir, 'pi'));
     const isolated = audit.filter(r => r.op === 'model.child_isolated');
     const wakes = audit.filter(r => r.op === 'model.child_isolated.wake');
     const ref: string | undefined = isolated[0]?.detail?.ref ?? undefined;
@@ -342,11 +337,14 @@ async function runBackgroundIsolationCase(binary: string, keep: boolean): Promis
     check(wakes[0]?.detail?.outcome === 'sent' && wakes[0]?.allow === true && wakes[0]?.detail?.ref === ref, `wake ${JSON.stringify(wakes[0]?.detail)} is not outcome sent for ${ref}`);
     check(results.length === 1 && results[0]!.detail?.resultFacts?.reason === 'child_model_stream_stalled', `task.result for ${ref}: ${JSON.stringify(results.map(r => r.detail?.resultFacts?.reason))}`);
     check(delivered.length === 1, `task.delivered for ${ref}: ${delivered.length} != 1`);
-    check(ignored.length === 0, `${ignored.length} task.completion.ignored record(s)`);
+    // The engine's own failure notice may arrive before the host's reliability check; it is turned down once so the host wake stays the only delivery.
+    check(ignored.length <= 1 && ignored.every(r => r.detail?.reason === 'superseded by reliability isolation'),
+      `unexpected task.completion.ignored: ${JSON.stringify(ignored.map(r => r.detail?.reason))}`);
+    check(!wokenText.includes('The subagent run failed'), 'the engine failure notice reached the root next to the host notice');
     check(!!woken, 'no root request after the wake');
     check(!!ref && wokenText.includes('<background-result kind="subagent"') && wokenText.includes(`[ctf:${ref}]`) &&
       wokenText.includes('Host isolated background child session (child_model_stream_stalled)'),
-      'woken root request lacks the v2 synthetic notice');
+      'woken root request lacks the synthetic notice');
     check(!!factsMarker && factsMarker.test(wokenText), 'woken root request lacks [CTF host result facts] of the same ref');
     check(wakes.length === 1 && delivered.length === 1 && wakes[0]!.seq < delivered[0]!.seq, 'task.delivered precedes the wake record');
     check(mock.openSockets === 0, `${mock.openSockets} mock provider connection(s) still open`);
@@ -404,15 +402,15 @@ async function startProbeMock(handler: (request: ProbeRequest, seq: number) => P
   };
 }
 
-async function writeProbeFiles(dir: string, binary: string, input: {
+async function writeProbeFiles(dir: string, input: {
   port: number; profileId: string; config?: unknown; challenges?: unknown;
   limits?: { request?: number; streamIdle?: number; deadline?: number; maxSteps?: number; maxToolJobs?: number; maxObservableTokens?: number };
 }) {
   process.env.MODEL_RELIABILITY_MOCK_KEY = 'mock-provider-key-not-a-secret-0001';
-  await writeFile(join(dir, 'opencode.json'), JSON.stringify(input.config ?? v2OpenCodeConfig(input.port)));
+  const engines = await writeEngineConfig(dir, input.config ?? piConfig(input.port));
   await writeFile(join(dir, 'challenges.json'), JSON.stringify(input.challenges ?? { challenges: [{ id: 'offline', statement: 'Offline fixture used only for the reliability check.' }] }));
   const limits = input.limits ?? {};
-  await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: input.profileId, opencode: { configPath: 'opencode.json', binaryPath: binary },
+  await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: input.profileId, ...engines,
     challenges: 'challenges.json', reference: { enabled: false }, learning: { enabled: false, maxObservableTokens: 1, wallClockMs: 1 },
     budget: { wallClockMs: limits.deadline ?? 30000, maxSteps: limits.maxSteps ?? 20, maxToolJobs: limits.maxToolJobs ?? 2,
       maxObservableTokens: limits.maxObservableTokens ?? 200000, modelRequestTimeoutMs: limits.request ?? 15000,
@@ -431,7 +429,7 @@ const lastToolResultText = (request: ProbeRequest | undefined) => {
   return typeof message?.content === 'string' ? message.content : JSON.stringify(message?.content ?? '');
 };
 
-async function runPoliciesIsolationProbe(binary: string, keep: boolean): Promise<CaseResult> {
+async function runPoliciesIsolationProbe(keep: boolean): Promise<CaseResult> {
   const name = 'v2_policies_isolation';
   const failures: string[] = [];
   const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
@@ -439,38 +437,31 @@ async function runPoliciesIsolationProbe(binary: string, keep: boolean): Promise
   const mock = await startProbeMock(() => ({ text: 'Run finished: policy probe.' }));
   const facts: Record<string, unknown> = {};
   try {
-    const config = {
-      model: `mock/${MODEL}`,
-      policies: [{ action: 'provider.use', resource: '*', effect: 'deny' }, { action: 'provider.use', resource: 'mock', effect: 'allow' }],
-      providers: {
-        mock: { package: '@ai-sdk/openai-compatible', name: 'Mock',
-          settings: { apiKey: '{env:MODEL_RELIABILITY_MOCK_KEY}', baseURL: `http://127.0.0.1:${mock.port}/v1` }, models: { [MODEL]: { name: 'Mock model' } } },
-        blocked: { package: '@ai-sdk/openai-compatible', name: 'Blocked',
-          settings: { apiKey: '{env:MODEL_RELIABILITY_MOCK_KEY}', baseURL: 'http://127.0.0.1:1/v1' }, models: { blocked: { name: 'Blocked model' } } }
-      }
-    };
-    await writeProbeFiles(dir, binary, { port: mock.port, profileId: `model-reliability-${name}`, config, limits: { deadline: 20000 } });
-    let skillNames: string[] = [], providerIds: string[] = [];
+    const config = piConfig(mock.port, {
+      policies: [{ action: 'provider.use', resource: '*', effect: 'deny' }, { action: 'provider.use', resource: 'mock', effect: 'allow' }]
+    });
+    Object.assign(config.providers, { blocked: { api: 'openai-completions', name: 'Blocked', baseUrl: 'http://127.0.0.1:1/v1',
+      apiKey: '$MODEL_RELIABILITY_MOCK_KEY', models: { blocked: { name: 'Blocked model' } } } });
+    await writeProbeFiles(dir, { port: mock.port, profileId: `model-reliability-${name}`, config, limits: { deadline: 20000 } });
+    let skillNames: string[] = [], agentNames: string[] = [];
     const result = await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', allowHostJobs: true, experienceDb: 'isolated',
       deadlineMs: 20000, onStarted: async ({ client }) => {
-        const location = { directory: client.directory };
-        const skills = await client.raw.skill.list({ location });
-        const providers = await client.raw.provider.list({ location });
-        skillNames = skills.data.map(skill => skill.name).sort();
-        providerIds = providers.data.map(provider => provider.id).sort();
+        skillNames = ((await client.app.skills()).data ?? []).map(skill => skill.name).sort();
+        agentNames = ((await client.app.agents()).data ?? []).map(agent => agent.name).sort();
       } });
     const runDir = join(dir, 'runs', 'run');
     const run = JSON.parse(await readFile(join(runDir, 'state', 'run.json'), 'utf8')) as Record<string, any>;
     for (let i = 0; i < 20 && mock.openSockets > 0; i++) await delay(100);
-    const residual = residualProcesses(join(runDir, 'opencode'));
+    const residual = residualProcesses(join(runDir, 'pi'));
     const expectedSkills = readdirSync(join(REPO, 'product', 'skills'), { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
-    Object.assign(facts, { status: result.status, skillNames, expectedSkills, providerIds, providerRequests: mock.requests.length,
+    const roles = JSON.parse(await readFile(join(REPO, 'product', 'pi', 'pi.json'), 'utf8')).roles as Record<string, { disabled?: boolean }>;
+    const expectedAgents = Object.keys(roles).filter(role => !roles[role]!.disabled).sort();
+    Object.assign(facts, { status: result.status, skillNames, expectedSkills, agentNames, providerRequests: mock.requests.length,
       openSockets: mock.openSockets, residualProcesses: residual.length });
     check(result.status === 'completed' && run.status === 'completed', `status ${result.status}/${run.status} != completed`);
     check(JSON.stringify(skillNames) === JSON.stringify(expectedSkills), `skills ${JSON.stringify(skillNames)} != product CTF skills`);
     check(!skillNames.includes('opencode') && !skillNames.includes('report') && !skillNames.includes('browser'), 'built-in skill is visible');
-    check(providerIds.includes('mock'), `authorized provider missing: ${JSON.stringify(providerIds)}`);
-    check(!providerIds.includes('blocked'), `blocked provider is visible: ${JSON.stringify(providerIds)}`);
+    check(JSON.stringify(agentNames) === JSON.stringify(expectedAgents), `agents ${JSON.stringify(agentNames)} != enabled product roles`);
     check(mock.requests.length === 1, `providerRequests ${mock.requests.length} != 1`);
     check(mock.otherRequests === 0, `otherProviderRequests ${mock.otherRequests} != 0`);
     check(mock.openSockets === 0, `${mock.openSockets} mock provider connection(s) still open`);
@@ -485,14 +476,14 @@ async function runPoliciesIsolationProbe(binary: string, keep: boolean): Promise
   return { name, pass: failures.length === 0, failures, facts };
 }
 
-async function runContextHookFailClosedProbe(binary: string, keep: boolean): Promise<CaseResult> {
+async function runContextHookFailClosedProbe(keep: boolean): Promise<CaseResult> {
   const name = 'v2_context_hook_fail_closed';
   const failures: string[] = [];
   const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
   const dir = await mkdtemp(join(tmpdir(), `model-reliability-${name}-`));
-  // Step 1 uses a live, enabled mock provider and calls a read-only tool to prove the provider and plugin work.
-  // Step 2 re-enters `session.hook('context')` with `maxSteps: 1` exhausted, causing the host `model.call` RPC to deny
-  // and the plugin to throw inside the context hook; the engine must fail closed with zero second provider request.
+  // Step 1 uses a live, enabled mock provider and calls a read-only tool to prove the provider and host extension work.
+  // Step 2 asks for the second request with `maxSteps: 1` exhausted: the host `model.call` admission denies it and the
+  // managed gate must fail closed with zero second provider request.
   const mock = await startProbeMock(request => {
     if (!calledTool(request, 'ctf_progress_read')) {
       return { toolCall: { name: 'ctf_progress_read', arguments: {} } };
@@ -501,14 +492,14 @@ async function runContextHookFailClosedProbe(binary: string, keep: boolean): Pro
   });
   const facts: Record<string, unknown> = {};
   try {
-    await writeProbeFiles(dir, binary, { port: mock.port, profileId: `model-reliability-${name}`, limits: { deadline: 15000, maxSteps: 1 } });
+    await writeProbeFiles(dir, { port: mock.port, profileId: `model-reliability-${name}`, limits: { deadline: 15000, maxSteps: 1 } });
     const result = await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', allowHostJobs: true, experienceDb: 'isolated',
       deadlineMs: 15000 });
     const runDir = join(dir, 'runs', 'run');
     const run = JSON.parse(await readFile(join(runDir, 'state', 'run.json'), 'utf8')) as Record<string, any>;
     const audit = JSON.parse(await readFile(join(runDir, 'evidence', 'control-audit.json'), 'utf8')) as Array<{ op: string; allow: boolean; reason?: string }>;
     for (let i = 0; i < 20 && mock.openSockets > 0; i++) await delay(100);
-    const residual = residualProcesses(join(runDir, 'opencode'));
+    const residual = residualProcesses(join(runDir, 'pi'));
     const modelCalls = audit.filter(record => record.op === 'model.call');
     const allowedModelCalls = modelCalls.filter(record => record.allow === true).length;
     const deniedModelCalls = modelCalls.filter(record => record.allow === false);
@@ -519,7 +510,7 @@ async function runContextHookFailClosedProbe(binary: string, keep: boolean): Pro
     check(modelCalls[0]?.allow === true, `first model.call was not allowed: ${JSON.stringify(modelCalls[0])}`);
     check(modelCalls[1]?.allow === false && modelCalls[1]?.reason === 'budget denied',
       `second model.call was not denied with reason "budget denied": ${JSON.stringify(modelCalls[1])}`);
-    check(mock.requests.length === 1, `providerRequests ${mock.requests.length} != 1 (refused context hook reached provider)`);
+    check(mock.requests.length === 1, `providerRequests ${mock.requests.length} != 1 (refused admission reached provider)`);
     check(run.stopReason === 'budget' && result.status === 'budget_exceeded', `unexpected terminal ${result.status}/${run.stopReason}`);
     check(mock.otherRequests === 0, `otherProviderRequests ${mock.otherRequests} != 0`);
     check(mock.openSockets === 0, `${mock.openSockets} mock provider connection(s) still open`);
@@ -534,7 +525,7 @@ async function runContextHookFailClosedProbe(binary: string, keep: boolean): Pro
   return { name, pass: failures.length === 0, failures, facts };
 }
 
-async function runStrictSchemaProbe(binary: string, keep: boolean): Promise<CaseResult> {
+async function runStrictSchemaProbe(keep: boolean): Promise<CaseResult> {
   const name = 'v2_strict_schema_unknown_key';
   const failures: string[] = [];
   const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
@@ -556,14 +547,14 @@ async function runStrictSchemaProbe(binary: string, keep: boolean): Promise<Case
   });
   const facts: Record<string, unknown> = {};
   try {
-    await writeProbeFiles(dir, binary, { port: mock.port, profileId: `model-reliability-${name}`, limits: { deadline: 30000, request: 15000, streamIdle: 5000 } });
+    await writeProbeFiles(dir, { port: mock.port, profileId: `model-reliability-${name}`, limits: { deadline: 30000, request: 15000, streamIdle: 5000 } });
     const result = await launch({ profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', allowHostJobs: true, experienceDb: 'isolated',
       deadlineMs: 30000 });
     const runDir = join(dir, 'runs', 'run');
     const run = JSON.parse(await readFile(join(runDir, 'state', 'run.json'), 'utf8')) as Record<string, any>;
     const audit = JSON.parse(await readFile(join(runDir, 'evidence', 'control-audit.json'), 'utf8')) as Array<{ op: string; allow: boolean; detail?: any }>;
     for (let i = 0; i < 20 && mock.openSockets > 0; i++) await delay(100);
-    const residual = residualProcesses(join(runDir, 'opencode'));
+    const residual = residualProcesses(join(runDir, 'pi'));
     const childRequests = mock.requests.filter(request => isChildRequest(request, marker));
     const toolResult = lastToolResultText(childRequests[1]);
     const relatedAudit = audit.filter(record => ['tool.before', 'tool.execute', 'tool.after', 'tool.registered'].includes(record.op) &&
@@ -587,7 +578,7 @@ async function runStrictSchemaProbe(binary: string, keep: boolean): Promise<Case
   return { name, pass: failures.length === 0, failures, facts };
 }
 
-async function runWorkspaceViewProbe(binary: string, keep: boolean): Promise<CaseResult> {
+async function runWorkspaceViewProbe(keep: boolean): Promise<CaseResult> {
   const name = 'v2_workspace_view_file_content';
   const failures: string[] = [];
   const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
@@ -611,8 +602,9 @@ async function runWorkspaceViewProbe(binary: string, keep: boolean): Promise<Cas
   const facts: Record<string, unknown> = {};
   try {
     await writeFile(join(dir, 'tiny.png'), Buffer.from(pngBase64, 'base64'));
-    await writeProbeFiles(dir, binary, {
-      port: mock.port, profileId: `model-reliability-${name}`,
+    // The managed gate sends tool images only to a model that declares image input.
+    await writeProbeFiles(dir, {
+      port: mock.port, profileId: `model-reliability-${name}`, config: piConfig(mock.port, {}, { input: ['text', 'image'] }),
       challenges: { challenges: [{ id: 'offline', statement: 'Offline fixture used only for the reliability check.', materials: ['tiny.png'] }] },
       limits: { deadline: 30000, request: 15000, streamIdle: 5000 }
     });
@@ -622,7 +614,7 @@ async function runWorkspaceViewProbe(binary: string, keep: boolean): Promise<Cas
     const run = JSON.parse(await readFile(join(runDir, 'state', 'run.json'), 'utf8')) as Record<string, any>;
     const audit = JSON.parse(await readFile(join(runDir, 'evidence', 'control-audit.json'), 'utf8')) as Array<{ op: string; allow: boolean; detail?: any }>;
     for (let i = 0; i < 20 && mock.openSockets > 0; i++) await delay(100);
-    const residual = residualProcesses(join(runDir, 'opencode'));
+    const residual = residualProcesses(join(runDir, 'pi'));
     const childRequests = mock.requests.filter(request => isChildRequest(request, marker));
     const second = childRequests[1];
     const expectedDataUrl = `data:image/png;base64,${pngBase64}`;
@@ -667,42 +659,30 @@ const argv = process.argv.slice(2);
 const json = argv.includes('--json');
 const keep = argv.includes('--keep');
 const only = (() => { const i = argv.indexOf('--case'); return i >= 0 ? new Set(argv[i + 1]?.split(',')) : undefined; })();
-const binary = resolveOpenCodeBin();
-let versionOutput = 'unavailable';
-let version = 'unavailable';
-try {
-  versionOutput = execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 10000 }).trim();
-  version = parseOpenCodeVersion(versionOutput) ?? versionOutput;
-} catch { /* reported below */ }
-if (version !== OPENCODE_RUNTIME_VERSION) {
-  const reason = `OpenCode ${OPENCODE_RUNTIME_VERSION} required; found ${version}`;
-  console.log(json ? JSON.stringify({ pass: false, reason }) : reason);
-  process.exit(2);
-}
 const results: CaseResult[] = [];
 for (const c of CASES.filter(c => !only || only.has(c.name))) {
-  const r = await runCase(c, binary, keep);
+  const r = await runCase(c, keep);
   results.push(r);
   if (!json) console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.name} ${JSON.stringify(r.facts)}${r.failures.length ? `\n  - ${r.failures.join('\n  - ')}` : ''}`);
 }
 if (!only || only.has(BG_CASE)) {
-  const r = await runBackgroundIsolationCase(binary, keep);
+  const r = await runBackgroundIsolationCase(keep);
   results.push(r);
   if (!json) console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.name} ${JSON.stringify(r.facts)}${r.failures.length ? `\n  - ${r.failures.join('\n  - ')}` : ''}`);
 }
-const probes: Array<{ name: string; run: (binary: string, keep: boolean) => Promise<CaseResult> }> = [
+const probes: Array<{ name: string; run: (keep: boolean) => Promise<CaseResult> }> = [
   { name: 'v2_policies_isolation', run: runPoliciesIsolationProbe },
   { name: 'v2_context_hook_fail_closed', run: runContextHookFailClosedProbe },
   { name: 'v2_strict_schema_unknown_key', run: runStrictSchemaProbe },
   { name: 'v2_workspace_view_file_content', run: runWorkspaceViewProbe }
 ];
 for (const probe of probes.filter(probe => !only || only.has(probe.name))) {
-  const r = await probe.run(binary, keep);
+  const r = await probe.run(keep);
   results.push(r);
   if (!json) console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.name} ${JSON.stringify(r.facts)}${r.failures.length ? `\n  - ${r.failures.join('\n  - ')}` : ''}`);
 }
 const passed = results.filter(r => r.pass).length;
-const summary = { opencodeVersion: version, realModelCalls: 0, passed, total: results.length, pass: passed === results.length && results.length > 0, cases: results };
+const summary = { piVersion: PINNED_PI_VERSION, realModelCalls: 0, passed, total: results.length, pass: passed === results.length && results.length > 0, cases: results };
 if (json) console.log(JSON.stringify(summary, null, 2));
 else console.log(`${passed}/${results.length} scenarios passed`);
 process.exit(summary.pass ? 0 : 1);

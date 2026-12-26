@@ -1,5 +1,5 @@
 /** 控制層的用量帳：擁有各 session 的 assistant／compaction 用量與缺口標記，以及每次模型准入的帳；bindings 只讀。全部同步。 */
-import type { NormalizedCompaction } from '@ctf/opencode-bridge';
+import type { NormalizedCompaction } from '@ctf/pi-bridge';
 import { modelUsageFinish, validTokens as validUsageTokens, type ModelCallRecord } from '../model-reliability.js';
 import { summarizeUsage, validTokens } from './execution-facts.js';
 import type { AuditLog } from './audit-log.js';

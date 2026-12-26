@@ -1,5 +1,5 @@
 /**
- * V21 host-round probe: real OpenCode v2.5.1 engine + real launch() + real product plugin, driven by a scripted localhost provider and a
+ * V21 host-round probe: real launch() + real managed Pi worker + real host extension, driven by a scripted localhost provider and a
  * harmless local HTTP target. ZERO real model calls, no real provider, no real challenge target.
  *
  * Proves (transport/lifecycle only): in the real engine a host round sent with session.promptAsync reaches the provider as exactly one new
@@ -9,7 +9,7 @@
  * Scenario: start turn: the Coordinator dispatches one Solver, the Solver makes one http.request and hands back, the Coordinator ends in plain
  * text. Host rounds 1 and 2: the Coordinator only answers in plain text. Expected no-progress count: 0 -> 1 -> 2 -> end.
  *
- * Usage: npx tsx tests/manual/host-round-probe.ts   (OPENCODE_BIN overrides the opencode binary). Prints a compact JSON; exit code 0 = pass.
+ * Usage: npx tsx tests/manual/host-round-probe.ts. Prints a compact JSON; exit code 0 = pass.
  */
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -19,7 +19,6 @@ import { join } from 'node:path';
 import { launch } from '../../apps/launcher/src/launch.js';
 import { endScriptedCompletion } from './scripted-sse.js';
 
-const OPENCODE_BIN = process.env.OPENCODE_BIN || 'opencode';
 const root = await mkdtemp(join(tmpdir(), 'v21-round-probe-'));
 interface Seen { seq: number; who: string; lastRole: string; lastText: string; calls: string[]; content: string }
 const seen: Seen[] = [];
@@ -64,11 +63,12 @@ await new Promise<void>(r => stub.listen(0, '127.0.0.1', r));
 process.env.V21_STUB_KEY = 'nonsecret-local-only';
 process.env.HTTP_PROXY = process.env.HTTPS_PROXY = process.env.ALL_PROXY = 'http://127.0.0.1:9'; process.env.NO_PROXY = '127.0.0.1,localhost';
 await writeFile(join(root, 'input.txt'), 'nonsecret probe material');
-const config = { model: 'stub/scripted', enabled_providers: ['stub'], provider: { stub: { npm: '@ai-sdk/openai-compatible',
-  options: { baseURL: `http://127.0.0.1:${(stub.address() as { port: number }).port}/v1`, apiKey: '{env:V21_STUB_KEY}' }, models: { scripted: { limit: { context: 65536, output: 2048 } } } } } };
-await writeFile(join(root, 'opencode.json'), JSON.stringify(config));
+const stubURL = `http://127.0.0.1:${(stub.address() as { port: number }).port}/v1`;
+const config = { model: 'stub/scripted', enabled_providers: ['stub'], providers: { stub: { api: 'openai-completions', baseUrl: stubURL, apiKey: '$V21_STUB_KEY',
+  models: { scripted: { contextWindow: 65536, maxTokens: 2048 } } } } };
+await writeFile(join(root, 'pi.json'), JSON.stringify(config));
 await writeFile(join(root, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'X', statement: 'V21 probe fixture; no oracle', materials: ['input.txt'], target: { protocol: 'http', url: targetURL } }] }));
-await writeFile(join(root, 'profile.json'), JSON.stringify({ profileId: 'v21-probe', challenges: 'challenges.json', opencode: { configPath: 'opencode.json', binaryPath: OPENCODE_BIN }, reference: { enabled: false },
+await writeFile(join(root, 'profile.json'), JSON.stringify({ profileId: 'v21-probe', challenges: 'challenges.json', pi: { configPath: 'pi.json' }, reference: { enabled: false },
   budget: { wallClockMs: 180_000, maxSteps: 60, maxObservableTokens: 100_000, maxToolJobs: 3 }, os: { platform: 'linux' } }));
 
 const checks: Record<string, unknown> = {};

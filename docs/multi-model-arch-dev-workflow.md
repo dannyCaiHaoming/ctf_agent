@@ -17,7 +17,7 @@
 | --- | --- | --- | --- |
 | **流程控制（主控）與最終驗收** | OpenCode DeepSeek V4.1 Flash Max | `providerInstanceId: "opencode"`, `model: "huoshan1/deepseek-v4.1-flash"`, `options: { variant: "max" }` | 界定任務與授權邊界、受理使用者問題點並主導前置排查與核心修復提案收斂、完成 §4 Step 0 根源審查並負責其結論、判定級別、派發各角色子任務、收斂審計意見、執行獨立無模型驗證、反洩露抽核與文件索引同步。實作由誰完成都不改變主控的驗收責任。 |
 | **方案設計** | Gemini 4 Neon | `providerInstanceId: "antigravity"`, `model: "gemini-4-neon"`, `options: { thought_level: "high" }` | 盤點實碼與契約現況、執行前置排查的事實蒐證與核心修復提案起草、起草架構優化方案、精確改動清單與無模型契約測試清單；不直接修改檔案、不啟動容器或模型 run。 |
-| **獨立審計（實作前與實作後）** | Claude Opus 5.6 High | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-6"`, `options: { effort: "high" }` | **唯讀把關**：核對方案與真實原始碼、架構不變條件（薄控制層、OpenCode 公開介面、最小權限、資料隔離）、邊界案例、既有測試衝突與過擬合風險；不修改任何檔案、不啟動容器或模型 run。何時必須審計見 [§4 的分級](#審計門檻與分級)。 |
+| **獨立審計（實作前與實作後）** | Claude Opus 5.6 High | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-6"`, `options: { effort: "high" }` | **唯讀把關**：核對方案與真實原始碼、架構不變條件（薄控制層、Pi 公開 SDK／extension 介面、最小權限、資料隔離）、邊界案例、既有測試衝突與過擬合風險；不修改任何檔案、不啟動容器或模型 run。何時必須審計見 [§4 的分級](#審計門檻與分級)。 |
 | **替代審計（須逐次授權）** | Codex GPT 6.3 Astra | `providerInstanceId: "codex"`, `model: "gpt-6.3-astra"`, `options: { reasoningEffort: "medium" }` | 首選審計額度不足、服務不可用或安全拒絕，且使用者為該工作包的該階段授權時使用；可審敏感路徑與 C 級。它起草過的規格不能自己審。條件見 [§4 的替代審計](#替代審計)。 |
 | **最後替代審計（須逐次授權，只限非敏感 B 級）** | Gemini 4 Neon High | `providerInstanceId: "antigravity"`, `model: "gemini-4-neon"`, `options: { thought_level: "high" }` | 前兩者都不可用時才申請。不審 A 級、敏感路徑與任何 C 級；它起草過的規格不能自己審。 |
 | **A、B 級實作** | Claude Sonnet 5.6 Max | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`, `options: { effort: "max" }` | 嚴格依定稿規格修改程式碼、新增／更新無模型契約測試、同步規格文件，並執行驗收命令 `npm run check`；不執行 `git commit`／`git push`，不執行任何真實求解 run 或目標連線。 |
@@ -224,7 +224,7 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
 | **實作錯誤** | 前提仍成立，程式碼沒有做到設計要求 | 局部修正，補上原失敗反例 |
 | **前提過期** | 設計在當時合理，環境或上下游已改變 | 只在前提仍成立的範圍保留舊規則，其餘改寫；明確更新鎖住舊行為的測試 |
 | **設計方向錯誤** | 職責、預設行為或決定者放錯位置，補丁只能增加檢查 | 取代原機制，同一次改動移除舊機制及其設定鍵，並更新原 spec；不讓新舊兩套並存 |
-| **外部缺口** | 環境、供應商或 OpenCode 公開接口不足 | 記錄缺口並回報，不在宿主側旁路 |
+| **外部缺口** | 環境、供應商或 Pi 公開接口不足 | 記錄缺口並回報，不在宿主側旁路 |
 | **證據不足** | 無法區分以上幾類 | 先補觀測或無模型探針，不進入修復實作 |
 
 **防止矯枉過正：** 「現在有更好的方案」是待證明的主張，保留原設計也是有效結論。原機制防止的問題必須保留負向測試；同一份 run 只說明現象時，不得寫成因果或解題率收益。
@@ -235,7 +235,7 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
 
 | 例子 | 引入來源與當時理由 | 為何繼續修補無效 | 結論與處置 |
 | --- | --- | --- | --- |
-| 提早停止（[V21](superpowers/specs/2026-12-22-design-v21-host-owned-run-lifecycle.md)） | [入口設計](superpowers/specs/2026-10-22-design-v1-entry-local-debug.md)只送一次啟動訊息並以 `session.idle` 判斷完成，因為進程退出碼無法反映子 Agent 失敗，且流程應由 OpenCode 驅動 | 後續的警告、停止理由欄位與 stop gate 都只檢查紀錄，沒有改變「閒置即結束」這個預設 | **設計方向錯誤**：改由宿主決定 run 結束，stop gate 及其設定鍵一併移除 |
+| 提早停止（[V21](superpowers/specs/2026-12-22-design-v21-host-owned-run-lifecycle.md)） | [入口設計](superpowers/specs/2026-10-22-design-v1-entry-local-debug.md)只送一次啟動訊息並以 `session.idle` 判斷完成，因為進程退出碼無法反映子 Agent 失敗，且流程應由 OpenCode（當時的引擎）驅動 | 後續的警告、停止理由欄位與 stop gate 都只檢查紀錄，沒有改變「閒置即結束」這個預設 | **設計方向錯誤**：改由宿主決定 run 結束，stop gate 及其設定鍵一併移除 |
 | 子結果漏判（[V22 §1.1](superpowers/specs/2026-12-23-design-v22-child-attribution-checkpoints-and-callback-observability.md#11-瓶頸-1v19-a3-漏判)） | V18 規定較早的 `length` 必須是空正文，用來防止兩份報告被當成一份 | V19 把規則沿用到跨 `synthetic` 的續寫，原前提不涵蓋這種情況 | **前提過期**：同 parent 路徑保留原規則，只改寫跨 `synthetic` 路徑 |
 
 **分工：** 主控負責結論；可由方案設計角色唯讀蒐集第 1–5 題的證據（已在 [前置排查](#前置排查問題點受理與問題卡) 核實的證據直接沿用，不重複蒐證），Step 2 審計須獨立核對。實作派單只帶結論與工程化的規則，不附題目復盤長文（見 §2.2）。
@@ -266,7 +266,7 @@ Claude Opus 5.6 具備較嚴格的安全過濾機制，對包含安全領域名�
 - 讀取相關原始碼、契約測試與對應 `docs/superpowers/specs/` 規格，核實問題確實存在於當前 `HEAD`（避免對已經修復的歷史現象重複設計）。
 - 起草方案設計（草稿可放在不入庫的 `.devloop/<WP-ID>/` 或對應設計規格），明確列出：
   1. **根源審查結論與根因對應**（Step 0 的六題答案與類別；哪個模組、哪行實碼行為導致什麼工程問題）；
-  2. **不可破壞的架構不變條件**（不自建 provider 求解循環、OpenCode 僅走公開 plugin／SDK／server 介面、身份／hash／路徑／預算／狀態由宿主計算、模型自述不改變成功狀態）；
+  2. **不可破壞的架構不變條件**（不自建 provider 求解循環、Pi 僅走公開 SDK／extension 介面、身份／hash／路徑／預算／狀態由宿主計算、模型自述不改變成功狀態）；
   3. **精確改動清單**（檔案路徑、函式／介面簽章、錯誤語義、預設值與向後相容策略）；
   4. **無模型契約測試清單**（正向場景、原始失敗反例、邊界條件與既有測試影響評估）；
   5. **明確不做（Non-Goals）**，防止範圍膨脹。

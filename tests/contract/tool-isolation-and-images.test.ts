@@ -5,7 +5,7 @@ import {
   DEPS_MOUNT, DEFAULT_CONTAINER_LIMITS, JobManager, TOOL_INVENTORY_PATH, ToolContainers, containerLimitArgs, type JobBinding
 } from '../../apps/launcher/src/job-tools.js';
 import { formatToolSummary, parseLaunchArgs } from '../../apps/launcher/src/launch.js';
-import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { descriptionViews } from './helpers/tool-description-views.js';
 import { realTempDir } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
@@ -169,20 +169,19 @@ describe('ToolContainers.removeAll', () => {
 // ---------------------------------------------------------------- tool image option
 
 // Tool image design §4–§5: the option is off by default; when on, job.run points to the image's tool inventory.
-const base = { controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['job.run', 'job.read'] };
 
 describe('tool image option', () => {
   it('leaves the job.run description unchanged without a tool inventory', () => {
-    const hooks = createPluginHarness(base);
-    expect(hooks.description('ctf_job_run')).not.toContain('inventory');
+    const { description } = descriptionViews();
+    expect(description('job.run')).not.toContain('inventory');
   });
 
   it('points job.run, and only job.run, to the tool inventory when the tool image is on', () => {
-    const plain = createPluginHarness(base);
-    const hooks = createPluginHarness({ ...base, toolInventory: TOOL_INVENTORY_PATH });
-    expect(hooks.description('ctf_job_run')).toContain(TOOL_INVENTORY_PATH);
-    expect(hooks.description('ctf_job_run').startsWith(plain.description('ctf_job_run'))).toBe(true);
-    expect(hooks.description('ctf_job_read')).toBe(plain.description('ctf_job_read'));
+    const plain = descriptionViews();
+    const hooks = descriptionViews({ toolInventory: TOOL_INVENTORY_PATH });
+    expect(hooks.description('job.run')).toContain(TOOL_INVENTORY_PATH);
+    expect(hooks.description('job.run').startsWith(plain.description('job.run'))).toBe(true);
+    expect(hooks.description('job.read')).toBe(plain.description('job.read'));
   });
 
   it('parses --tool-image, --dep-cache, --dep-proxy, --dep-timeout-ms, and --allow-fake-ip-proxy cleanly', () => {
@@ -208,15 +207,15 @@ describe('tool image option', () => {
   });
 
   it('appends compact toolSummary to job.run only when toolInventory is set', () => {
-    const plain = createPluginHarness(base);
-    const hooks = createPluginHarness({ ...base, toolInventory: TOOL_INVENTORY_PATH, toolSummary: 'Web core ready: php 8.3, mvn 3.8' });
-    const desc = hooks.description('ctf_job_run');
+    const plain = descriptionViews();
+    const hooks = descriptionViews({ toolInventory: TOOL_INVENTORY_PATH, toolSummary: 'Web core ready: php 8.3, mvn 3.8' });
+    const desc = hooks.description('job.run');
     expect(desc).toContain(TOOL_INVENTORY_PATH);
     expect(desc).toContain('Web core ready: php 8.3, mvn 3.8');
-    expect(hooks.description('ctf_job_read')).toBe(plain.description('ctf_job_read'));
+    expect(hooks.description('job.read')).toBe(plain.description('job.read'));
 
-    const withoutInventory = createPluginHarness({ ...base, toolSummary: 'Should not show alone' });
-    expect(withoutInventory.description('ctf_job_run')).not.toContain('Should not show alone');
+    const withoutInventory = descriptionViews({ toolSummary: 'Should not show alone' });
+    expect(withoutInventory.description('job.run')).not.toContain('Should not show alone');
   });
 
   it('formats compact inventory summary and mounted deps without leaking host paths', () => {

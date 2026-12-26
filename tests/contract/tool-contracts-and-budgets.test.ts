@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MANAGED_TOOLS, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
-import { MANAGED_TOOL_DESCRIPTIONS, MANAGED_TOOL_NAMES, STRICT_TOOLS, managedToolId } from '../../apps/opencode-plugin/src/index.js';
+import { MANAGED_TOOL_DESCRIPTIONS, MANAGED_TOOL_NAMES, STRICT_TOOLS, managedArguments, managedToolId } from '../../apps/pi-extension/src/index.js';
 import * as EXPECTED from './helpers/contract-expectations.js';
 import {
   DEFAULT_ROLE_EXTRA_FILE, DEFAULT_ROLE_FILES_MAX_BYTES, DESCRIBED_TOOLS, DESCRIPTION_BUDGET, GENERIC_DESCRIPTION_PREFIX, GENERIC_DESCRIPTION_TOOLS,
@@ -14,8 +14,8 @@ import {
 } from './helpers/contract-expectations.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
-  acceptsArgs, createPluginHarness, nestedShape, requiredKeys, schemaKeys
-} from './helpers/v2-plugin-test-harness.js';
+  acceptsArgs, nestedShape, requiredKeys, schemaKeys
+} from './helpers/pi-contract-harness.js';
 import { messageOf, buildControlService } from './helpers/control-service-harness.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 import { descriptionViews, domainSolverAllowed, withFocus } from './helpers/tool-description-views.js';
@@ -26,10 +26,9 @@ import { descriptionViews, domainSolverAllowed, withFocus } from './helpers/tool
 // processes only; no model, no container.
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const CONTROL = { controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123' };
-/** One plugin with every managed tool; a description depends on no option but the tool inventory, which stays unset here. */
-const plugin = createPluginHarness({ ...CONTROL, tools: [...MANAGED_TOOL_NAMES_EXPECTED] });
-const { description, bytes, sumBytes } = descriptionViews(plugin);
+/** The extension's registered tool ids and descriptions; no option but the tool inventory is set here. */
+const toolIds = () => [...MANAGED_TOOL_NAMES].map(managedToolId).sort();
+const { description, bytes, sumBytes } = descriptionViews();
 
 /** Every rule needs one clause (split at `.` or `;`) that states all of its parts; wording, order and position stay free (V27 §3.4). */
 const clausesWith = (text: string, parts: readonly RegExp[]) => text.split(/[.;]\s|[.;]$/).filter(clause => parts.every(part => part.test(clause)));
@@ -81,8 +80,8 @@ describe('managed tool registry and description budgets', () => {
     expect([...MANAGED_TOOL_NAMES].sort()).toEqual([...MANAGED_TOOL_NAMES_EXPECTED]);
     expect(MANAGED_TOOL_NAMES).toHaveLength(33);
     expect([...STRICT_TOOLS].sort()).toEqual([...STRICT_TOOLS_EXPECTED]);
-    expect(plugin.toolIds()).toEqual(MANAGED_TOOL_NAMES_EXPECTED.map(managedToolId).sort());
-    for (const tool of STRICT_TOOLS) expect(plugin.toolIds(), tool).toContain(managedToolId(tool));
+    expect(toolIds()).toEqual(MANAGED_TOOL_NAMES_EXPECTED.map(managedToolId).sort());
+    for (const tool of STRICT_TOOLS) expect(toolIds(), tool).toContain(managedToolId(tool));
     expect(Object.keys(MANAGED_TOOL_DESCRIPTIONS).sort()).toEqual([...DESCRIBED_TOOLS].sort());
     expect(DESCRIBED_TOOLS).toHaveLength(29);
     for (const name of DESCRIBED_TOOLS) {
@@ -95,8 +94,8 @@ describe('managed tool registry and description budgets', () => {
     const active = domainSolverAllowed();
     expect(active.length).toBeGreaterThan(0);
     expect(sumBytes(active)).toBeLessThanOrEqual(DESCRIPTION_BUDGET.domainSolverMaxBytes);
-    // V4 dispatch-2 preview: the Solver set plus the two package tools. opencode-config.test.ts pins both in the exact Solver
-    // permission set, so today this is the set above; kept so that the bound still holds if they ever leave that set.
+    // V4 dispatch-2 preview: the Solver set plus the two package tools. pi-product.test.ts pins both in the exact domain-solver
+    // tool list, so today this is the set above; kept so that the bound still holds if they ever leave that list.
     const preview = [...new Set([...active, 'package.publish', 'package.read'])];
     expect(preview).toContain('package.publish'); expect(preview).toContain('package.read');
     expect(sumBytes(preview)).toBeLessThanOrEqual(DESCRIPTION_BUDGET.domainSolverMaxBytes);
@@ -155,20 +154,13 @@ describe('managed tool registry and description budgets', () => {
     expect(description('completion.request')).toContain('>=2 remaining'); expect(description('completion.request')).toContain('run policy requiring verification');
   });
 
-  it('plugin strictArgs refuse one-sided ranges and mixed comparison before the host sees them', async () => {
-    const seen: unknown[] = [];
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_u, init) => { seen.push(JSON.parse(String(init!.body))); return new Response(JSON.stringify({ result: {} }), { status: 200 }); });
-    let seq = 0;
-    const call = (tool: string, args: Record<string, unknown>) => plugin.toolBefore({ tool: managedToolId(tool), sessionID: 's', callID: `c-${++seq}`, input: args });
-    try {
-      await expect(call('package.publish', { candidate: { ref: 'r', start: 1 }, extraction: 'x' })).rejects.toThrow('denied: argument');
-      await expect(call('verification.report', { judgment: 'verified', mode: 'reproduce', rationale: 'r', sourceFlow: 's', comparison: { evidence: 0, start: 0, end: 1, match: 'exact' } })).rejects.toThrow('denied: argument');
-      await expect(call('verification.report', { judgment: 'verified', mode: 'reproduce', rationale: 'r', sourceFlow: 's', comparison: { evidence: 0, end: 1 } })).rejects.toThrow('denied: argument');
-      expect(seen).toHaveLength(0);
-      await call('package.publish', { candidate: { ref: 'r' }, extraction: 'x' });
-      await call('verification.report', { judgment: 'verified', mode: 'reproduce', rationale: 'r', sourceFlow: 's', comparison: { evidence: 0, match: 'line' } });
-      expect(seen).toHaveLength(2);
-    } finally { fetchSpy.mockRestore(); }
+  it('Pi prepareArguments refuses one-sided ranges and mixed comparison before the host sees them', () => {
+    const prepare = (tool: string) => managedArguments(tool);
+    expect(() => prepare('package.publish')({ candidate: { ref: 'r', start: 1 }, extraction: 'x' })).toThrow('denied: argument');
+    expect(() => prepare('verification.report')({ judgment: 'verified', mode: 'reproduce', rationale: 'r', sourceFlow: 's', comparison: { evidence: 0, start: 0, end: 1, match: 'exact' } })).toThrow('denied: argument');
+    expect(() => prepare('verification.report')({ judgment: 'verified', mode: 'reproduce', rationale: 'r', sourceFlow: 's', comparison: { evidence: 0, end: 1 } })).toThrow('denied: argument');
+    expect(prepare('package.publish')({ candidate: { ref: 'r' }, extraction: 'x' })).toMatchObject({ candidate: { ref: 'r' } });
+    expect(prepare('verification.report')({ judgment: 'verified', mode: 'reproduce', rationale: 'r', sourceFlow: 's', comparison: { evidence: 0, match: 'line' } })).toMatchObject({ comparison: { match: 'line' } });
   });
 });
 
@@ -255,7 +247,7 @@ describe('V14-1C tool contract matrix: the plugin schemas', () => {
   it('every managed tool has exactly the public keys of the table, required and optional alike', () => {
     expect([...MANAGED_TOOLS].sort()).toEqual([...MANAGED_TOOL_NAMES_EXPECTED]);
     expect(Object.keys(PUBLIC).sort()).toEqual([...MANAGED_TOOLS].sort());
-    expect(plugin.toolIds()).toEqual([...MANAGED_TOOLS].map(managedToolId).sort());
+    expect(toolIds()).toEqual([...MANAGED_TOOLS].map(managedToolId).sort());
     for (const [tool, { required, optional }] of Object.entries(PUBLIC)) {
       const keys = schemaKeys(tool), needed = requiredKeys(tool);
       expect([needed, keys.filter(k => !needed.includes(k)).sort()], tool).toEqual([[...required].sort(), [...optional].sort()]);

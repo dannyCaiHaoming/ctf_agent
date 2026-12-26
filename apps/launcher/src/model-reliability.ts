@@ -1,5 +1,5 @@
 // V3 Phase 1 (design v3 §2.1): per-request model reliability bookkeeping. Pure logic, no I/O.
-// The plugin forwards sanitized OpenCode events (`model.event`), the control service records admissions and tool starts,
+// The Pi host extension forwards sanitized engine events (`model.event`), the control service records admissions and tool starts,
 // and the launcher loop asks `check()` for the reliability stop reason. Only whitelisted facts are kept: no message text,
 // reasoning text, deltas, raw error messages or credentials ever enter a record.
 
@@ -34,11 +34,12 @@ export const MAX_TIMER_MS = MODEL_TIMER_MAX_MS;
 export { modelReliabilityBudgetError };
 /** V4 §2.5: default of budget.maxChildReliabilityStops when any reliability limit is configured. */
 export const DEFAULT_CHILD_RELIABILITY_STOPS = 2;
-/** Slack between the engine's own chunk timer and the host-observed last activity (plugin RPC latency, throttling). */
+/** Slack between the engine's own stream-idle timer and the host-observed last activity (extension RPC latency, throttling). */
 export const STALL_TOLERANCE_MS = 250;
 /**
- * V10-1B: the engine's `chunkTimeout` equals the host stream-idle limit. While a retry is still allowed, the host waits this much longer
- * so the engine times out first and retries in-session. Idle limits below the minimum keep exact enforcement.
+ * V10-1B: the engine's stream-idle limit (the request gate's `streamIdleMs`, from the same profile value) equals the host stream-idle limit.
+ * While a retry is still allowed, the host waits this much longer so the engine reports its own timeout first. Idle limits below the minimum
+ * keep exact enforcement.
  */
 export const ENGINE_RETRY_GRACE_MS = 5_000;
 export const ENGINE_RETRY_GRACE_MIN_IDLE_MS = 10_000;
@@ -105,10 +106,10 @@ interface Internal extends Omit<ModelCallRecord, 'executionRef'> {
   /** A failure signal waiting for `check()`: a provider error or a retry beyond the limit, with when it was seen. */
   failure?: { kind: 'error' | 'retry_limit'; at: number };
   /**
-   * V10-1A: true after a legacy `tool-call` (`pending` tool part) activity; OpenCode 1.19.3 emitted no further deltas during
-   * tool-argument streaming, so the host idle check deferred to the engine's `chunkTimeout` + host request limit until another
-   * activity or retry arrived. V15: OpenCode v2.5.1 streams `session.tool.input.*` live as `tool-call-delta`, which refreshes
-   * `lastActivityAt` like any delta and never sets this flag, so the host idle check stays active during argument streaming.
+   * V10-1A: true after a legacy `tool-call` (`pending` tool part) activity. The v1 engine emitted no further deltas during
+   * tool-argument streaming, so the host idle check deferred to the engine's own stream timer + host request limit until another
+   * activity or retry arrived. Since V15 (and with the Pi extension) streamed tool arguments arrive as `tool-call-delta`, which
+   * refreshes `lastActivityAt` like any delta and never sets this flag, so the host idle check stays active during argument streaming.
    */
   streamingToolCall: boolean;
   /**
@@ -157,11 +158,11 @@ export function finalFailureCategoryFor(stopReason: string | null | undefined): 
   }
 }
 
-/** Local OpenCode bookkeeping parts that do not represent upstream streamed token progress (`step-start` fires before any token). */
+/** Engine bookkeeping part types that do not represent upstream streamed token progress (`step-start` fires before any token). */
 export const NON_STREAM_PART_TYPES = new Set(['tool', 'step-start', 'step-finish', 'snapshot', 'patch', 'compaction']);
-/** Legacy (OpenCode 1.19.3) tool part activity after which no deltas arrive until the call ends. */
+/** Legacy (v1 engine) tool part activity after which no deltas arrive until the call ends. */
 const LEGACY_SILENT_TOOL_CALL = 'tool-call';
-/** V15: v2.5.1 live tool-argument stream (`session.tool.input.started/delta/ended`); refreshes activity, never defers idle. */
+/** V15: live tool-argument stream (the Pi extension sends it for streamed tool-call arguments); refreshes activity, never defers idle. */
 export const TOOL_CALL_DELTA = 'tool-call-delta';
 
 /**
@@ -390,6 +391,11 @@ export class ModelReliabilityTracker {
   /** V4 §2.5: child-session reliability failures isolated so far. */
   get isolatedChildStops(): number { return this.childIsolatedStops; }
 
+  /** 這個 session 有已回報、但下一次 `checkDetailed` 才會定案（隔離或停 run）的可靠性失敗。 */
+  hasPendingFailure(sessionID: string): boolean {
+    return this.enabled && !this.finalized && this.active.get(sessionID)?.failure !== undefined;
+  }
+
   /** Run stop: every unsettled call takes the outcome of the run-level reason; the call that caused a reliability stop keeps its own. */
   finalizeAll(stopReason: string, now: number): void {
     if (this.finalized) return;
@@ -521,8 +527,8 @@ export class ModelReliabilityTracker {
       this.bind(record, event.messageID);
     }
     const errored = event.errorName !== undefined;
-    // The host outcome counts as an error for the usage criterion: OpenCode 1.19.3 leaves a request aborted while waiting for a
-    // retry as completed, without error and with {0,0,0}; that placeholder must never become reported usage.
+    // The host outcome counts as an error for the usage criterion: an engine can report a request aborted while waiting for a
+    // retry as completed, without error and with {0,0,0} (seen on the v1 engine); that placeholder must never become reported usage.
     const hostUnfinished = record.settled && record.outcome !== 'completed';
     const usage = { tokens: event.tokens, time: { completed: event.completed }, error: errored ? event.errorName : hostUnfinished ? record.outcome : undefined };
     const newlyReported = record.observedUsage.availability !== 'reported' && isValidReportedUsage(usage);
@@ -624,8 +630,8 @@ export class ModelReliabilityTracker {
 
   /**
    * A timeout-like failure is attributed to the host limit it actually crossed; HTTP status errors are never re-labelled.
-   * The engine's own `timeout`/`chunkTimeout` mirror the host limits, so a network/timeout failure after the first stream activity
-   * and before the request limit is a mid-stream stall (OpenCode 1.19.3 reports it as a retry with an SSE read timeout).
+   * The engine's own request and stream-idle timers mirror the host limits, so a network/timeout failure after the first stream
+   * activity and before the request limit is a mid-stream stall.
    */
   private timingReason(record: Internal, at: number): { reason: ReliabilityStopReason; source: TimeoutSource } | undefined {
     const cls = this.errorClass(record);

@@ -4,7 +4,8 @@ import {join} from 'node:path';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import { type ControlService } from '../../apps/launcher/src/control-service.js';
 import {ProgressLedger, progressDigest, validateProgressNote} from '../../apps/launcher/src/progress-ledger.js';
-import {decodeArgs} from './helpers/v2-plugin-test-harness.js';
+import {decodeArgs, schemaKeys} from './helpers/pi-contract-harness.js';
+import { descriptionViews } from './helpers/tool-description-views.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { activeEntries } from '../../apps/launcher/src/workbook.js';
 import { workbookSection as section } from './helpers/workbook-fixtures.js';
@@ -83,13 +84,12 @@ describe('C1: Critic review binds (challenge, reviewed_ids)', () => {
     // Denied notes never count as reviews.
     expect(service.audit.filter(r => r.op === 'progress.note' && r.allow)).toHaveLength(1);
 
-    const {createPluginHarness, schemaKeys} = await import('./helpers/v2-plugin-test-harness.js');
-    const hooks = createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['progress.note', 'progress.read']});
-    expect(hooks.description('ctf_progress_note')).toContain('reviewed_ids');
-    expect(hooks.description('ctf_progress_note')).toContain('required_checks');
+    const { description } = descriptionViews();
+    expect(description('progress.note')).toContain('reviewed_ids');
+    expect(description('progress.note')).toContain('required_checks');
     expect(schemaKeys('progress.note')).toEqual(expect.arrayContaining(['challenge', 'reviewed_ids', 'required_checks']));
-    expect(hooks.description('ctf_progress_read')).toContain('criticHistory');
-    expect(hooks.description('ctf_progress_read')).toContain('stagnation');
+    expect(description('progress.read')).toContain('criticHistory');
+    expect(description('progress.read')).toContain('stagnation');
     await service.stopAll('test');
     store.close();
   });

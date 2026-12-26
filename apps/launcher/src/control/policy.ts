@@ -24,7 +24,7 @@ export const isRole = (value: unknown): value is Role => typeof value === 'strin
 export const DISPATCH: Partial<Record<Role, readonly Role[]>> = { coordinator: ROLES.filter(role => role !== 'coordinator') };
 /**
  * Native capability table (managed tools are checked separately, so every other tool is denied). V15: `subagent` is the
- * OpenCode v2 dispatch tool; `task` stays as a transitional, defensive alias with the same single owner.
+ * engine's dispatch tool; `task` stays as a transitional, defensive alias with the same single owner.
  */
 export const NATIVE_TOOL_ROLES: Record<string, readonly Role[]> = { skill: ROLES, read: ROLES, subagent: ['coordinator'], task: ['coordinator'] };
 /** Native dispatch tools: v2 `subagent` (always background) and the transitional v1 `task`. */
@@ -67,7 +67,7 @@ export function subagentWording(error: unknown): unknown {
   return text === error.message.slice('denied: dispatch: '.length) ? error : new ControlDenied('dispatch', text);
 }
 
-/** Managed intake tools (E design section 4): OpenCode reports them under their plugin ids, the plugin executes them under their names. */
+/** Managed intake tools (E design section 4): the engine reports them under their tool ids, the host executes them under their names. */
 export const INTAKE_BY_ID = new Map(INTAKE_TOOLS.map(name => [`ctf_${name.replaceAll('.', '_')}`, name]));
 
 /** C design section 3.2: fixed, static hints for codes whose only audience already holds the matching capability
@@ -100,7 +100,7 @@ const FIXED_HINTS: Record<string, string> = {
   'artifact source': 'ref must be a value actually returned by a prior artifact.publish (or package.publish) call in this run and challenge; a ref-looking string written in a note, handoff or your own reasoning is not one.',
 };
 /** Model-visible, per-role `read path` hints (C design section 3.2 item 1). Roles outside this set have no
- * `workspace.*` grant at all (see `product/opencode/opencode.json`): pointing them at `workspace.read` would be
+ * `workspace.*` grant at all (see `product/pi/pi.json`): pointing them at `workspace.read` would be
  * wrong advice, so they get a different fixed sentence instead. */
 export const READ_PATH_HINT_WORKSPACE = 'read is limited to the Skill directory; for materials/work/published use workspace.read (or workspace.list/workspace.search/workspace.view) with a path rooted at materials/, work/ or published/.';
 export const READ_PATH_HINT_NO_WORKSPACE = 'read is limited to the Skill directory; your role has no workspace.* grant and no other file access to materials/work/published.';
@@ -112,8 +112,8 @@ export const CRITIC_UNPUBLISHED_RESOURCE_HINT = 'ref is an unpublished http/job 
 export const CRITIC_SETTLED_READ_GENERIC_HINT = 'the request does not name output that recovery-critic can read in this run. Pass a published ref, or a cleanly settled http/job resource with its challenge (and stream stdout or stderr for a job); pass nextCursor unchanged.';
 
 /**
- * V22 §4.5：`callback.create` 參數錯誤的封閉固定句，絕不含原始輸入。外掛層對形狀錯誤使用同一批句子
- * （apps/opencode-plugin/src/facts.ts），兩邊由契約測試核對一致。
+ * V22 §4.5：`callback.create` 參數錯誤的封閉固定句，絕不含原始輸入。引擎側對形狀錯誤使用同一批句子
+ * （apps/pi-extension/src/schemas.ts），兩邊由契約測試核對一致。
  */
 export const CALLBACK_ARG_HINTS: Readonly<Record<CallbackArgCode, string>> = Object.freeze({
   unknown_key: 'only protocol, label, responses, tcp_framing, http_response and http_routes are accepted.',

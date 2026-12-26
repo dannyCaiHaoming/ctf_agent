@@ -7,7 +7,7 @@ import type { PreparedChallenge } from './run-prep.js';
 import type { CallbackAvailability } from './callback-tools.js';
 
 export const INTAKE_TOOLS = ['challenge.list', 'challenge.read'];
-/** Bytes of text per page; well below the 262144-byte `tool_output.max_bytes` of product/opencode/opencode.json. */
+/** Bytes of text per page; well below the 262144-byte `toolOutput.maxBytes` of product/pi/pi.json. */
 export const PAGE_BYTES = 32768;
 
 /** Thrown for any refusal; the control service turns `code` into a fixed denial message. */

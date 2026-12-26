@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { completionText, syncText } from '../../apps/opencode-plugin/src/display.js';
+import { completionText, syncText } from '../../apps/pi-extension/src/display.js';
 import type { Publication } from '../../apps/launcher/src/artifact-tools.js';
 import { isFirstSolverTurnPastHalfway } from '../../apps/launcher/src/control/execution-facts.js';
 import type { Execution } from '../../apps/launcher/src/control/types.js';

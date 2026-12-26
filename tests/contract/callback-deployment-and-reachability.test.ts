@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const fakeBridge = vi.hoisted(() => ({ start: vi.fn() }));
-vi.mock('@ctf/opencode-bridge', async importOriginal => ({
+vi.mock('@ctf/pi-bridge', async importOriginal => ({
   ...await importOriginal<object>(),
-  startManagedOpenCode: fakeBridge.start
+  startManagedPi: fakeBridge.start
 }));
 
 import { loadReleaseProfile, isBlockedPublicOastHost } from '../../apps/cli/src/composition/releaseProfile.js';
@@ -26,7 +26,10 @@ import {
   MAX_STATIC_HTTP_ROUTES,
   MAX_STATIC_HTTP_SERVES_PER_CHANNEL
 } from '../../apps/launcher/src/callback-tools.js';
-import { createPluginHarness, hostPluginOptions, schemaKeys } from './helpers/v2-plugin-test-harness.js';
+import type { StartManagedPiOptions } from '@ctf/pi-bridge';
+import { managedToolId } from '../../apps/pi-extension/src/index.js';
+import { schemaKeys } from './helpers/pi-contract-harness.js';
+import { controlEndpoint, controlRpc, fakeManagedPi } from './helpers/pi-launch-fixture.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
   RecordingCallbackBackend, createControlFixture, freePort, hasOpenssl, listenHttp, listenHttps, postControl, realTempDir, selfSignedTls,
@@ -81,7 +84,7 @@ function dualControl(options: {
 
 describe('deployment release profile & JSON schema validation', () => {
   it('accepts valid local-docker and remote-competition deployment configs and rejects invalid ones', async () => {
-    const base = JSON.parse(await readFile('config/release-profile.m1-opencode.example.json', 'utf8'));
+    const base = JSON.parse(await readFile('config/release-profile.m1.example.json', 'utf8'));
     const path = join(temp.tempDir('prof-'), 'profile.json');
     const load = async (deployment: unknown) => {
       await writeFile(path, JSON.stringify({ ...base, ...(deployment === undefined ? {} : { deployment }) }));
@@ -169,7 +172,7 @@ describe('deployment release profile & JSON schema validation', () => {
 });
 
 describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
-  it('blocks unsafe remote-competition launches before OpenCode starts and scrubs callbackToken', async () => {
+  it('blocks unsafe remote-competition launches before the engine starts and scrubs callbackToken', async () => {
     const srv = await listenHttp(temp, (_q, r) => r.end('ok'));
     const makeCase = (name: string, deployment: unknown) => {
       const cfg = writeLaunchProfile(temp, realTempDir(temp, `launch-${name}-`), {
@@ -266,11 +269,11 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
 
     let capturedOpts!: { controlUrl: string; controlToken: string };
     const client = solverLaunchClient();
-    fakeBridge.start.mockImplementation(async (opts: { config: unknown; environment?: Record<string, string> }) => {
-      // Never inject OAST token into OpenCode process env.
-      expect(JSON.stringify(opts.environment ?? {})).not.toContain(OAST_SECRET);
-      capturedOpts = hostPluginOptions(opts.config);
-      return { client, close: async () => {}, version: 'fake-1' };
+    fakeBridge.start.mockImplementation(async (opts: StartManagedPiOptions) => {
+      // Never hand the OAST token to the engine: the worker environment and settings come only from these options.
+      expect(JSON.stringify(opts)).not.toContain(OAST_SECRET);
+      capturedOpts = controlEndpoint(opts);
+      return fakeManagedPi(client, { version: 'fake-1' });
     });
 
     let pollResult: Record<string, unknown> | undefined;
@@ -281,20 +284,24 @@ describe('launch guardrails and remote-http-oast end-to-end wiring', () => {
       runId: 'r-oast',
       deadlineMs: 8000,
       onStarted: async ({ rootId }) => {
-        const h = createPluginHarness({ ...capturedOpts, tools: ['challenge.list', 'callback.create', 'callback.poll'] });
-        await h.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
-        await postControl(capturedOpts, { sessionID: rootId, operation: 'tool.execute', input: { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'web' } } });
-        await h.toolBefore({ sessionID: rootId, tool: 'task', callID: 'disp', input: { subagent_type: 'domain-solver' } });
-        await h.prompt({ sessionID: 'solver', agent: 'domain-solver', messageID: 'u2' });
+        const call = (sessionID: string, operation: string, input: unknown) => controlRpc(capturedOpts, sessionID, operation, input);
+        await call(rootId, 'context.prepare', { placement: 'chat.message' });
+        await call(rootId, 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'web' } });
+        await call(rootId, 'tool.before', { tool: 'task', callID: 'disp', args: { subagent_type: 'domain-solver' } });
+        await call('solver', 'chat.message', { agent: 'domain-solver', messageID: 'u2', parts: [{ type: 'text', text: 'dispatch' }] });
+        await call('solver', 'context.prepare', { placement: 'chat.message', messageID: 'u2' });
 
-        const created = await postControl(capturedOpts, { sessionID: 'solver', operation: 'tool.execute', input: { tool: 'callback.create', callID: 'cb1', args: { protocol: 'http', label: 'blind-rce' } } })
-          .then(r => r.json()) as { result: { channel: string; returnPath: string } };
-        expect(created.result.returnPath).toBe('unknown');
+        const createArgs = { protocol: 'http', label: 'blind-rce' };
+        await call('solver', 'tool.before', { tool: 'ctf_callback_create', callID: 'cb1', args: createArgs });
+        const created = await call('solver', 'tool.execute', { tool: 'callback.create', callID: 'cb1', messageID: 'm1', args: createArgs }) as { channel: string; returnPath: string };
+        await call('solver', 'tool.after', { tool: 'callback.create', callID: 'cb1', output: JSON.stringify(created) });
+        expect(created.returnPath).toBe('unknown');
 
-        const polled = await postControl(capturedOpts, { sessionID: 'solver', operation: 'tool.execute', input: { tool: 'callback.poll', callID: 'cb2', args: { channel: created.result.channel } } })
-          .then(r => r.json()) as { result: Record<string, unknown> };
-        pollResult = polled.result;
-        await h.toolAfter({ sessionID: rootId, tool: 'task', callID: 'disp', output: '<task id="solver" state="completed">\n</task>', metadata: { parentSessionId: rootId, sessionId: 'solver' } });
+        const pollArgs = { channel: created.channel };
+        await call('solver', 'tool.before', { tool: 'ctf_callback_poll', callID: 'cb2', args: pollArgs });
+        pollResult = await call('solver', 'tool.execute', { tool: 'callback.poll', callID: 'cb2', args: pollArgs }) as Record<string, unknown>;
+        await call('solver', 'tool.after', { tool: 'callback.poll', callID: 'cb2', output: JSON.stringify(pollResult) });
+        await call(rootId, 'tool.after', { tool: 'task', callID: 'disp', output: '<task id="solver" state="completed">\n</task>', metadata: { parentSessionId: rootId, sessionId: 'solver' } });
       }
     });
 
@@ -703,13 +710,8 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
     await expect(exec('rec', 'callback.poll', { channel: created.channel })).resolves.toMatchObject({ status: 'open' });
     await expect(exec('rec', 'callback.close', { channel: created.channel })).resolves.toMatchObject({ closed: true });
 
-    // Plugin registration check: strictly Tier-1 fields only, zero Tier-2 custom response/redirect args.
-    const h = createPluginHarness({
-      controlUrl: 'http://127.0.0.1:43210/control',
-      controlToken: 'x'.repeat(40),
-      tools: ['callback.create', 'callback.poll', 'callback.close']
-    });
-    expect(h.toolIds()).toEqual(['ctf_callback_close', 'ctf_callback_create', 'ctf_callback_poll']);
+    // Extension registration check: strictly Tier-1 fields only, zero Tier-2 custom response/redirect args.
+    expect(['callback.close', 'callback.create', 'callback.poll'].map(managedToolId).sort()).toEqual(['ctf_callback_close', 'ctf_callback_create', 'ctf_callback_poll']);
     expect(schemaKeys('callback.create')).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
     expect(schemaKeys('callback.poll')).toEqual(['channel', 'cursor', 'limit', 'wait_ms']);
     expect(schemaKeys('callback.close')).toEqual(['channel']);

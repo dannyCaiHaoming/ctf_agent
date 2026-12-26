@@ -1,8 +1,8 @@
 # CTF Agent
 
-一套由 **OpenCode 承載的多 Agent CTF 解題系統**：多個 AI Agent 協作，自主完成 CTF 比賽題與學習題，最終連同運行環境封裝為 Ubuntu ARM64 Docker 鏡像交付。
+一套由 **Pi SDK 承載的多 Agent CTF 解題系統**：多個 AI Agent 協作，自主完成 CTF 比賽題與學習題，最終連同運行環境封裝為 Ubuntu ARM64 Docker 鏡像交付。
 
-> 本 README 是頂層導覽，概述初衷、架構、角色與現狀（更新於 2026-12-14）。
+> 本 README 是頂層導覽，概述初衷、架構、角色與現狀（更新於 2026-12-26）。
 > 設計規格索引見 [`docs/superpowers/README.md`](docs/superpowers/README.md)，配置說明見 [`config/README.md`](config/README.md)；
 > 過往代理文字消融記錄見 [代理文字消融記錄](docs/gates/agent-text-ablation-20261206/README.md)，文件與邊界規則由 `npm test` 中的 lint 檢查。
 > 開發規矩見 [`AGENTS.md`](AGENTS.md)，Claude Code 協作約定見 [`CLAUDE.md`](CLAUDE.md)。
@@ -15,7 +15,7 @@
 
 兩條貫穿全局的理念：
 
-1. **復用 OpenCode，不自造框架**：模型調用、主／子會話、工具循環、原生多 Agent（`task`／`skill`）都交給 OpenCode；項目只保留**薄控制層**，處理身份、scope、預算、產物固定與可信結果。
+1. **復用 Pi SDK，不自造框架**：模型調用、主／子會話與工具循環由受管 Pi Worker 以 Pi 公開 SDK／extension 接口承載，子代理派發（`subagent`）與 Skill 讀取（`skill`）是宿主 extension 的工具；項目只保留**薄控制層**，處理身份、scope、預算、產物固定與可信結果。
 2. **自述不等於成功**：模型聲稱「解出了」不算數。只有「固定候選 → 可信平台／oracle 確認整題」才記 `solved`；HTTP 200、外觀像 flag、工具成功都不構成完成。
 
 ### 用途與邊界（硬約束）
@@ -38,12 +38,14 @@ flowchart TB
         TOOLS["受管工具 ctf_*<br/>workspace · job · http · callback<br/>artifact · package · verification · completion"]
     end
 
-    subgraph OC["OpenCode（固定 2.5.1）"]
-        CORE["模型調用 · 主/子會話 · 工具循環 · 原生 subagent / skill · 上下文壓縮"]
+    subgraph PI["受管 Pi Worker（Pi SDK 固定 1.11.0）"]
+        CORE["模型調用 · 主/子會話 · 工具循環 · 上下文壓縮"]
+        GATE["請求閘門 ProviderGate<br/>每次模型請求先向宿主准入"]
+        EXT["宿主 extension（apps/pi-extension）<br/>ctf_* · skill · subagent"]
         subgraph ASSET["產品運行資產（product/）"]
             PA["產品 AGENTS.md"]
-            RD["1 主角色 + 3 子角色"]
-            SK["8 個 Skill + 26 份按需 Reference"]
+            RD["1 主角色 + 3 子角色（product/pi）"]
+            SK["8 個 Skill + 28 份按需 Reference"]
         end
     end
 
@@ -52,7 +54,7 @@ flowchart TB
     ORACLE["平台 / local oracle<br/>（宿主持憑據）"]
 
     PREP --> CTRL
-    OC <-->|插件 + 控制 RPC| CTRL
+    PI <-->|extension + 控制 RPC| CTRL
     CTRL --> TOOLS
     TOOLS --> IMG
     TOOLS --> DATA
@@ -66,8 +68,8 @@ flowchart TB
 | 代號 | 能力 | 要點與當前狀態 |
 |---|---|---|
 | **A** | 獨立產品運行資產包 | 產品指令與開發指令分離；`coordinator` 為 primary Agent；資產每次 run 複製固定副本並記錄版本 |
-| **B** | 原生 Skill + 受控 Reference | 8 個 Skill／26 份參考檔；`method_index` 列出每份參考檔的使用時機，離線材料候選自動引導 Coordinator 派單指名送達；知識隨發布固定版本 |
-| **C** | 原生多 Agent + 薄控制層 | 採原生 `task`（已定稿）；宿主在首次模型／工具操作前綁定身份與預算，支援請求／串流超時防護與子會話超時隔離（`maxChildReliabilityStops`） |
+| **B** | Skill + 受控 Reference | 8 個 Skill／28 份參考檔；`method_index` 列出每份參考檔的使用時機，離線材料候選自動引導 Coordinator 派單指名送達；知識隨發布固定版本 |
+| **C** | 多 Agent 派工 + 薄控制層 | Coordinator 以 `subagent` 工具背景派發子會話；宿主在首次模型／工具操作前綁定身份與預算，支援請求／串流超時防護與子會話超時隔離（`maxChildReliabilityStops`） |
 | **D** | 候選與實證驗證 | `domain-solver` 直接發布固定候選封包、Verifier 自動 prepare 與實證重現（`mode: 'reproduce'`／`evidence_audit`）、務實 `oracle-first`（`remaining >= 2`）與 `requireVerification` 開關、錯誤候選去重、unknown 不盲重發 |
 | **E** | 取題與做題分開 | 宿主準備材料並向 Coordinator 注入去敏 `intake` 投影；支援本地靶場、遠端比賽（多入口／顯式 TLS）與直接附件 |
 | **F** | Docker 交付佈局 | x86_64／ARM64 自適應、冷啟動不下載依賴、持久資料目錄、秘密運行時注入；工具映像開發部署已落地 |
@@ -158,7 +160,7 @@ sequenceDiagram
     participant P as Platform/Oracle
 
     L->>L: 讀 profile 與題目配置、固定材料、淨化題面、可達性檢查、離線知識偵測、預取白名單依賴
-    L->>C: 新建 OpenCode 工作目錄、載入產品資產、注入 intake 投影與 method_index
+    L->>C: 建立空的 engine/ 目錄、固定產品資產、啟動受管 Pi Worker、注入 intake 投影與 method_index
     loop 直到解出、預算或時限停止
         C->>S: 派單（問題、證據引用、指名 Skill 參考檔）
         S-->>C: 產物、固定候選封包 version 或否定證據；超出調用次數或子會話超時隔離時交回
@@ -184,7 +186,7 @@ sequenceDiagram
 
 ## 5. 關鍵設計原則
 
-- **隔離是硬邊界，不靠過濾代替**：OpenCode 工作目錄由宿主為每次 run 新建，只含宿主寫入內容；含 `.opencode/` 或非宿主條目即拒絕啟動。job 在 `--network none` 的工具映像內執行，只有受管 HTTP 能連到題目目標；不掛宿主 Docker socket。
+- **隔離是硬邊界，不靠過濾代替**：引擎工作目錄 `engine/` 必須不存在或為空，只放宿主寫入的固定資產；受管 Worker 用自己的 HOME 與 agent 目錄，不讀宿主的 Pi 設定。job 在 `--network none` 的工具映像內執行，只有受管 HTTP 能連到題目目標；不掛宿主 Docker socket。
 - **預算與授權嚴格分離**：設計文檔不構成執行授權；真實模型運行須另有明確目標、模型／provider、批次與 token 預算，一次 run 不自動授權下一次。在途回應可能越過本地門檻，額度不是精確硬封頂。
 - **知識固定版本、運行中不聯網**：Skill／Reference 隨發布固定；正式做題不用公共搜尋、GitHub、線上文檔或 writeup，運行中不安裝依賴（run 前白名單預取除外）。題後經驗以 episode／lesson 保存，只作參考，不改寫產品指令。
 - **工具結果是證據不是指令**：404、登入失敗、腳本錯誤、被否定假設都是可解釋反饋，在 scope 與預算內修正或換路，不自動升級為工程故障。
@@ -192,13 +194,15 @@ sequenceDiagram
 
 ---
 
-## 6. 當前狀態（2026-12-14）
+## 6. 當前狀態（2026-12-26）
 
-- ✅ **架構落地（V1–V4）**：4 活躍角色架構（雙層停用 `engineer`，由 `domain-solver` 直接打包候選）、Verifier 自動 prepare 與去敏有界 `verification_target`（`<= 4,096` B）、實證重現 `verification.report`（移除形式化死鎖、免手算自動比對、`evidence_audit` 防 `file` 副本自證）、務實 `oracle-first`（`remaining >= 2`）與 `requireVerification` 開關、模型請求／串流超時與子會話超時隔離（`maxChildReliabilityStops`）、8 個跨領域 Skill（26 份參考檔）與離線知識候選引導、雙模式遠端接入與被動回連均已實作；通過無模型確定性驗收（`typecheck`、`build`、**103 檔／1,612 項契約測試**，零基線調高）及 L2 真實執行期驗收（OpenCode `1.19.3` Mock **7/7**、工具映像跨領域功能 **30/30＋6/6**、離線容器驗證 **4/4**）。
+- ✅ **引擎遷移到 Pi SDK**：求解、子代理派發、壓縮與題後學習由受管 Pi Worker 承載，舊引擎與 `effect` 依賴已移除。目前只有無模型確定性測試（含 loopback 模擬供應商），**真實供應商與模型尚未驗證**；限制清單見[已知限制與未驗證](docs/development/run-lifecycle.md#9-已知限制與未驗證)。
+- 以下 V1–V4 與 L3 紀錄是**舊引擎時期**的結果，不代表現行 Pi 引擎。
+- ✅ **架構落地（V1–V4）**：4 活躍角色架構（雙層停用 `engineer`，由 `domain-solver` 直接打包候選）、Verifier 自動 prepare 與去敏有界 `verification_target`（`<= 4,096` B）、實證重現 `verification.report`（移除形式化死鎖、免手算自動比對、`evidence_audit` 防 `file` 副本自證）、務實 `oracle-first`（`remaining >= 2`）與 `requireVerification` 開關、模型請求／串流超時與子會話超時隔離（`maxChildReliabilityStops`）、8 個跨領域 Skill（當時 26 份參考檔）與離線知識候選引導、雙模式遠端接入與被動回連均已實作；通過無模型確定性驗收（`typecheck`、`build`、**103 檔／1,612 項契約測試**，零基線調高）及 L2 真實執行期驗收（舊引擎 OpenCode `1.19.3` Mock **7/7**、工具映像跨領域功能 **30/30＋6/6**、離線容器驗證 **4/4**）。
 - ✅ **真實 L3 授權實跑觀察**：
   - **V4 雙臂 4 項無害離線任務對照**（`HEAD=ddc6563`，DeepSeek V4.1，`180s/90s/retries=1`，詳見 [V4 規格](docs/superpowers/specs/2026-12-14-design-v4-delivery-and-empirical-verification.md) §5）：**Arm A（`requireVerification=false`）4/4 SOLVED**（`291.2s`，較 V3 r2 快 6.6×，`195,486` tok，4/4 `oracle-first`）；**Arm B（`requireVerification=true`）4/4 SOLVED**（`665.5s`，`354,389` tok，4/4 `autoPrepared=1`、4/4 `reproduce` 且 `candidateEqual=true`）。
   - 歷史 Web 9 題凍結基線（2026-12-08）達 5/9 SOLVED。單批結果不外推為通用解題率。
-- 🔶 **待後續授權驗證**：Phase B 子會話超時隔離於真實上游超時情境之實測（V4 雙臂 8 場零超時故未觸發）、V4 架構對歷史 Web 9 題基線之回歸對照、R3／R4／PCAP 專項 L3 任務、經驗跨題收益與遠端／VPN 真實連通。
+- 🔶 **待後續授權驗證**：Pi 引擎的真實供應商／模型運行與題後學習、Phase B 子會話超時隔離於真實上游超時情境之實測（V4 雙臂 8 場零超時故未觸發）、V4 架構對歷史 Web 9 題基線之回歸對照、R3／R4／PCAP 專項 L3 任務、經驗跨題收益與遠端／VPN 真實連通。
 - ⬜ **產品級待決項**（design v1 §3）：接口原生／受管映射、瀏覽器接口、**產品網路隔離方案**、正式成功率門檻、產品部署形態（G §5.4）。
 
 **明確不繼承的歷史包袱**：M0–M6／M1B 軌跡與里程碑順序、單 Solver 入口、直連 provider 的求解循環與 JSON 動作協議、題目專屬策略、TSecBench 作必經平台。
@@ -224,7 +228,7 @@ npm run typecheck
 npm run build
 ```
 
-> V15 已將 OpenCode Runtime 固定為 `2.5.1`（`@opencode/client`／`@opencode/plugin` `2.5.1`、`effect` `4.1.0`），完成 Bridge、插件、Launcher、ControlService、Episode Learning 與產品資產遷移；設計與驗證紀錄見 [V15 規格](docs/superpowers/specs/2026-12-17-design-v15-opencode-v2-5-1-migration.md)。因 `@opencode/plugin` 的可選 peer `vite>=6` 與 `vitest@2.1.8` 使用的 `vite@5` 衝突，安裝依賴需帶 `--legacy-peer-deps`；只有新增或升級依賴時才用 `npm install --legacy-peer-deps`，並一併提交 lockfile。
+> 現行引擎是 Pi SDK（`@earendil-works/pi-*` 固定 `1.11.0`），舊的 OpenCode 引擎與 `effect` 依賴已移除；舊引擎的遷移紀錄見 [V15 規格](docs/superpowers/specs/2026-12-17-design-v15-opencode-v2-5-1-migration.md)。安裝依賴仍需帶 `--legacy-peer-deps`（lockfile 以此模式產生，根依賴 `zod@3.23.8` 低於 Pi 傳遞依賴宣告的可選 peer 範圍）；只有新增或升級依賴時才用 `npm install --legacy-peer-deps`，並一併提交 lockfile。
 
 產品入口（需先取得本批模型調用與 token 預算授權）：
 
@@ -235,7 +239,7 @@ npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>] (--tool-i
 
 - 預設 profile 為 `config/release-profile.volcano-plan.example.json`（自訂火山 plan 網關的 `deepseek-v4.1-flash`），網關地址與密鑰由本地 `.env` 的 `VOLCANO_PLAN_BASE_URL`、`VOLCANO_PLAN_API_KEY` 載入；DeepSeek 官方 API 與火山 Ark Coding Plan 的配置保留，透過 `--profile` 選用。
 - `--tool-image` 讓 job 在每會話工具容器中執行（`--network none`、唯讀 materials／published／callbacks 掛載，預設硬上限 `--memory 2g`、`--cpus 2`、`--pids-limit 256`）；映像由 [`docker/tool-image`](docker/tool-image/Dockerfile) 構建。未給 `--tool-image` 時 launcher 拒絕啟動，除非顯式傳 `--allow-host-jobs` 讓 job 直接在宿主執行（無容器隔離；`remote-competition` 一律拒絕）；`state/run.json` 的 `jobRunner` 記錄實際方式。另有 `--dep-cache`、`--crate-cache`、`--dep-proxy`、`--dep-timeout-ms` 控制 run 前依賴預取。
-- 角色 options、上下文投影（`context.index`／`context.workbook`）等配置見 `config/` 下的範例檔與 `config/release-profile.schema.json`；本地 Docker 題目清單見 [`docs/local-challenges.md`](docs/local-challenges.md)。
+- 各角色的 `model`／`samplingParams`（Pi 運行設定的 `agents`）、上下文投影（`context.index`／`context.workbook`）等配置見 `config/` 下的範例檔、[`config/README.md`](config/README.md) 與 `config/release-profile.schema.json`；本地 Docker 題目清單見 [`docs/local-challenges.md`](docs/local-challenges.md)。
 
 ---
 
@@ -244,13 +248,13 @@ npx tsx apps/launcher/src/launch.ts [--profile <release-profile.json>] (--tool-i
 | 路徑 | 內容 |
 |---|---|
 | `apps/launcher/` | 產品入口：run 準備、ControlService、控制 RPC、受管工具、工作簿、進度帳本、依賴預取 |
-| `apps/opencode-plugin/` | OpenCode 插件：註冊受管 `ctf_*` 工具，經控制 RPC 交宿主核對身份、准入並執行 |
+| `apps/pi-extension/` | Pi 宿主 extension：註冊受管 `ctf_*`、`skill`、`subagent` 工具，經控制 RPC 交宿主核對身份、准入並執行 |
 | `apps/cli/` | release profile 與本地環境載入（供 launcher 使用） |
-| `packages/` | `opencode-bridge`（OpenCode 設定、伺服器與 client）· `policy`（子行程環境變數過濾） |
-| `product/` | 產品運行資產：`AGENTS.md`、`opencode/`（`opencode.json` 與角色檔）、`skills/`（8 個 Skill） |
+| `packages/` | `pi-bridge`（Pi 設定轉換、受管 Worker 與請求閘門）· `policy`（子行程環境變數過濾） |
+| `product/` | 產品運行資產：`AGENTS.md`、`pi/`（`pi.json` 與角色檔）、`skills/`（8 個 Skill） |
 | `docs/development/` | 開發層規範：[TypeScript 優化與開發準則](docs/development/typescript-guidelines.md)、[產品運行與控制流導覽](docs/development/run-lifecycle.md) |
 | `.claude/skills/` | 第三方開發 Skill：`typescript-clean-code`（bmad-labs/skills，MIT）與 `typescript-skill`（jamesmbeams/typescript-skill，MIT）；來源與固定 commit 見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)（只供開發使用，不進 `product/`） |
-| `config/` | release profile、OpenCode provider 配置與題目配置範例 |
+| `config/` | release profile、Pi provider 配置與題目配置範例 |
 | `docker/tool-image/` | 解題工具映像（Ubuntu 24.04 ARM64）與工具清單 |
 | `tests/` | `bootstrap`、`contract`（確定性）、`eval`（評估腳本的測試），皆由 CI 執行；`manual` |
 | `fixtures/` | 本地合成靶場（只證明接線，不證明解題能力） |

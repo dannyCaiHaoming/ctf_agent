@@ -2,7 +2,7 @@ import {describe, expect, it, vi} from 'vitest';
 import {createHash} from 'node:crypto';
 import { ExperienceStore, RECON_EXPORT_CHUNK_BYTES, RECON_EXPORT_MAX_BYTES, RECON_IN_FLIGHT_CAP, RECON_PROCESS_STORAGE_CALL_ID_MAX_JSON_BYTES, RECON_READ_MAX_BYTES, RECON_READ_MIN_BYTES, jsonUtf8Bytes, truncateStringToJsonUtf8Bytes, type ChunkedReconReadExport } from '../../apps/launcher/src/experience-store.js';
 import {INDEX_PAGE, RECENT_STEPS, investigationView} from '../../apps/launcher/src/investigation-context.js';
-import {MANAGED_TOOL_DESCRIPTIONS} from '../../apps/opencode-plugin/src/index.js';
+import {MANAGED_TOOL_DESCRIPTIONS} from '../../apps/pi-extension/src/index.js';
 import {DESCRIBED_TOOLS, DESCRIPTION_BUDGET} from './helpers/contract-expectations.js';
 import {useTempCleanup} from './helpers/temp-cleanup.js';
 import { asNumber, asRecord, asString, bulkInsert, createReconReadFixture, firstRecord, parseExport, rowIdOf, scopeOf, seedTool, type PublisherAccess } from './helpers/recon-read-fixture.js';

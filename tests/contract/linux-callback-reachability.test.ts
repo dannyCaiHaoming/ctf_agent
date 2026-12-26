@@ -3,9 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const fakeBridge = vi.hoisted(() => ({ start: vi.fn() }));
-vi.mock('@ctf/opencode-bridge', async importOriginal => ({
+vi.mock('@ctf/pi-bridge', async importOriginal => ({
   ...await importOriginal<object>(),
-  startManagedOpenCode: fakeBridge.start
+  startManagedPi: fakeBridge.start
 }));
 
 import { classifyAdvertiseScope, isLoopbackHost, isWildcardBind, loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
@@ -17,6 +17,7 @@ import {
 } from '../../apps/launcher/src/callback-tools.js';
 import { launch } from '../../apps/launcher/src/launch.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { fakeManagedPi } from './helpers/pi-launch-fixture.js';
 import { RecordingCallbackBackend, createControlFixture, idleLaunchClient, realTempDir, writeLaunchProfile } from './helpers/http-and-callback-harness.js';
 
 // Linux callback reachability design §2.2.2 / §2.3: advertise-scope classification, startup warning and persisted
@@ -177,7 +178,7 @@ describe('launch() startup warning and persisted warnings', () => {
     ['address', { bindHost: '192.0.2.10', advertiseHost: '192.0.2.10' }, 'address', []]
   ] as const)('local-docker %s', async (name, hosts, scope, warnings) => {
     const cfg = writeCase(name, {}, { mode: 'local-docker', callback: { policy: 'allowed', backend: 'local-listener', ...hosts } });
-    fakeBridge.start.mockImplementation(async () => ({ client: idleClient(), close: async () => {}, version: 'fake-1' }));
+    fakeBridge.start.mockImplementation(async () => fakeManagedPi(idleClient(), { version: 'fake-1' }));
     const res = await launch({ allowHostJobs: true, profile: cfg.profile, runsRoot: cfg.runsRoot, runId: 'r1', deadlineMs: 8000 });
     expect(res.status).toBe('completed');
     const run = JSON.parse(await readFile(join(cfg.runsRoot, 'r1', 'state', 'run.json'), 'utf8'));
@@ -197,7 +198,7 @@ describe('launch() startup warning and persisted warnings', () => {
 
   it('keeps warnings an empty array when callbacks are disabled', async () => {
     const cfg = writeCase('disabled', {}, { mode: 'local-docker', callback: { policy: 'disabled' } });
-    fakeBridge.start.mockImplementation(async () => ({ client: idleClient(), close: async () => {}, version: 'fake-1' }));
+    fakeBridge.start.mockImplementation(async () => fakeManagedPi(idleClient(), { version: 'fake-1' }));
     const res = await launch({ allowHostJobs: true, profile: cfg.profile, runsRoot: cfg.runsRoot, runId: 'r1', deadlineMs: 8000 });
     expect(res.status).toBe('completed');
     const run = JSON.parse(await readFile(join(cfg.runsRoot, 'r1', 'state', 'run.json'), 'utf8'));
@@ -207,7 +208,7 @@ describe('launch() startup warning and persisted warnings', () => {
     expect(evidence).not.toHaveProperty('advertiseScope');
   });
 
-  it('refuses an http static opt-in without an explicit deployment mode before starting OpenCode', async () => {
+  it('refuses an http static opt-in without an explicit deployment mode before starting the engine', async () => {
     const cfg = writeCase('implicit', { allowCallbackHttpStatic: true }, undefined);
     const err = await launch({ allowHostJobs: true, profile: cfg.profile, runsRoot: cfg.runsRoot, runId: 'r1', deadlineMs: 2000 }).then(() => undefined, e => e as Error);
     expect(err?.message).toMatch(/^blocked_configuration: budget\.allowCallbackHttpStatic requires an explicit deployment\.mode local-docker/);

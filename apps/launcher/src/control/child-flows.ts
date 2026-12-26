@@ -2,7 +2,7 @@
  * 子會話的非同步流程：首次綁定、停止、可靠性隔離、喚醒父會話與收取子會話結果（V23 §2）。
  * 放在一起是因為它們都在佇列外等 SDK／資源、回到 facade 的同一條序列佇列改狀態；本類沒有自己的佇列。
  */
-import { createMessageID } from '@ctf/opencode-bridge';
+import { createMessageID } from '@ctf/pi-bridge';
 import type { CallbackManager } from '../callback-tools.js';
 import { classifyChildResult, unknownChildResult, type ChildSource, type ChildResult } from '../child-result.js';
 import type { JobManager } from '../job-tools.js';
@@ -20,7 +20,7 @@ import type { Binding, ControlOptions, Execution, ParentWakeOp, ReconStop, Role,
 
 export interface ChildFlowsDeps {
   /** 一律當下取值；建構時 facade 的其他成員可能尚未建立。 */
-  options(): Pick<ControlOptions, 'client' | 'runId' | 'expiresAt'>;
+  options(): Pick<ControlOptions, 'client' | 'runId' | 'expiresAt' | 'onHostMessageSent'>;
   settings(): Pick<ControlSettings, 'disabledRoles' | 'contextPressureConfigured'>;
   dispatch(): Pick<DispatchState, 'bindings' | 'executionView' | 'live' | 'pendingDispatch' | 'executionForCall' | 'takePending' | 'addChildBinding' | 'attachBoundExecution' |
     'isolation' | 'setIsolation' | 'latestActiveExecutionOfChild' | 'latestExecutionOfChild' | 'setLocalStop' | 'releaseParentWait' | 'beginSalvage' | 'salvageLine' |
@@ -32,7 +32,7 @@ export interface ChildFlowsDeps {
   skills(): Pick<SkillDelivery, 'dispatchTexts' | 'recordDispatchText'>;
   jobs(): Pick<JobManager, 'cancelAll'>;
   callbacks(): Pick<CallbackManager, 'closeSession' | 'closeAll'>;
-  models(): Pick<ModelReliabilityTracker, 'isolatedChildStops'>;
+  models(): Pick<ModelReliabilityTracker, 'isolatedChildStops' | 'hasPendingFailure'>;
   record: AuditLog['record'];
   /** facade 的唯一序列佇列。 */
   serial<T>(fn: () => T): Promise<T>;
@@ -74,6 +74,9 @@ function nativeDispatchChild(messages: ReadonlyArray<{ parts: ReadonlyArray<unkn
   return child.parentID === execution.parent && child.agent === execution.role && title.includes(`[ctf:${execution.ref}]`) &&
     input.description === title ? childID : undefined;
 }
+
+/** 控制面拒收重複通知的整句回覆（`receiveCompletion` 丟出的 `ControlDenied`，經引擎原樣傳回）；只認整句完全相符。 */
+const DUPLICATE_NOTICE_REPLY = 'denied: duplicate completion';
 
 export class ChildFlows {
   constructor(private readonly deps: ChildFlowsDeps, private readonly isolationWakeTimeoutMs: number) {}
@@ -194,7 +197,7 @@ export class ChildFlows {
   }
   /**
    * V6.1 §1.1 step 4 (V12-2: shared with the post-closure cap): wakes the idle parent of a locally stopped background child through the
-   * public SDK `promptAsync`, reusing the native notice format so the plugin's existing hooks carry it. Writes exactly one `op` record
+   * public SDK `promptAsync`, reusing the native notice format so the extension's existing delivery path carries it. Writes exactly one `op` record
    * per stop, never duplicates a native notice that already arrived, never downgrades `delivered`, and never throws or stops the run.
    */
   private async wakeStoppedChildParent(e: Execution, childSessionID: string, localReason: string, who: { role: Role; challenge: string | null }, op: ParentWakeOp, signal?: AbortSignal): Promise<void> {
@@ -222,7 +225,7 @@ export class ChildFlows {
     const salvage = this.dispatch.salvageLine(e);
     // V15: the native v2 background notice shape, delivered as a synthetic inbox message (never a user prompt).
     const text = `<background-result kind="subagent" sessionID="${plan.childID}" state="error" description="[ctf:${e.ref}]">\n${what} Check workbook, publications and remaining budget before deciding next step.${salvage ? `\n${salvage}` : ''}\n</background-result>`;
-    let outcome: 'sent' | 'failed' | 'skipped';
+    let outcome: 'sent' | 'duplicate' | 'failed' | 'skipped';
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     try {
@@ -230,6 +233,8 @@ export class ChildFlows {
       const wakeSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
       // `session.status` must check the woken parent's inbox, so a queued wake is never settled as an idle parent.
       this.options.client.track?.(plan.parentID);
+      // 受理之後的寫入失敗只經引擎事件以同一 id 回報（比照根訊息讓 run 失敗），所以送出前先登記。
+      this.options.onHostMessageSent?.(plan.wakeMessageID);
       const prompt = Promise.resolve().then(() => this.options.client.session.promptAsync({ sessionID: plan.parentID, agent: plan.parentRole,
         messageID: plan.wakeMessageID, parts: [{ type: 'text', synthetic: true, text }] }, { throwOnError: true, signal: wakeSignal }));
       prompt.catch(() => undefined);
@@ -241,11 +246,15 @@ export class ChildFlows {
         signal.addEventListener('abort', onAbort, { once: true });
       });
       outcome = await Promise.race([prompt.then(() => 'sent' as const), timeout, aborted]) === 'sent' ? 'sent' : 'skipped';
-    } catch { outcome = signal?.aborted || this.stopReason ? 'skipped' : 'failed'; }
+    } catch (error) {
+      outcome = signal?.aborted || this.stopReason ? 'skipped' : error instanceof Error && error.message === DUPLICATE_NOTICE_REPLY ? 'duplicate' : 'failed';
+    }
     finally { clearTimeout(timer); if (onAbort) signal?.removeEventListener('abort', onAbort); }
     try {
       await this.serial(() => {
-        if (outcome === 'sent') { this.dispatch.sendPendingNotice(e); wake('sent'); }
+        // 引擎的失敗通知已先把停止事實交給父會話，喚醒因此被當成重複拒收：沒有要補送的東西。
+        if (outcome === 'duplicate' && e.noticeMessageID !== undefined) wake('already_delivered');
+        else if (outcome === 'sent') { this.dispatch.sendPendingNotice(e); wake('sent'); }
         else { this.dispatch.failPendingNotice(e); if (outcome === 'skipped') wake('skipped'); else wake('failed', false, 'wake failed'); }
       });
     } catch { this.dispatch.failPendingNotice(e); }
@@ -347,7 +356,7 @@ export class ChildFlows {
   /**
    * V15: background notices of one `chat.message`, in the native v2 shape `<background-result kind="subagent" ...>` or the
    * transitional v1 `<task id=... state=...>`. Only synthetic text counts: a part flagged `synthetic: true`, or an unflagged
-   * part (the v2 plugin forwards the canonical text without the flag) that the launcher's own SDK export shows as a
+   * part (a forwarded canonical text can lack the flag) that the launcher's own SDK export shows as a
    * synthetic message with exactly this id and text. Unproven text is ordinary text; an unavailable export refuses.
    */
   private async completionNotices(parent: string, body: Record<string, unknown>): Promise<CompletionNotice[]> {
@@ -408,17 +417,27 @@ export class ChildFlows {
           if (!this.stopReason) this.solver.recordExecutionContextPressure(e);
           continue;
         }
-        // V15: OpenCode v2.5.1 natively delivers a synthetic `<background-result ... state="interrupted">` to the parent
-        // inbox when a background subagent is interrupted, alongside the host's own wake notice (`isolationWakeMessageID`).
-        // Pair at most one non-completed companion notice with the host wake without re-delivering or rejecting; any third
-        // notice or a `completed` notice still throws `duplicate completion`.
+        // The host's own wake reaching this point means the stop facts already travelled with another notice (the engine's failure
+        // notice for the same child): refuse it, so the parent gets one notice, not two.
+        if (localStop && messageID !== undefined && messageID === e.isolationWakeMessageID) {
+          this.record(parent, 'task.completion.ignored', true, undefined, { ref: e.ref, reason: 'already delivered before host wake', messageID });
+          throw new ControlDenied('duplicate completion');
+        }
+        // V15: the other order. A native or engine companion notice that follows the delivered host wake is paired once,
+        // without re-delivering or rejecting; any third notice or a `completed` notice still throws `duplicate completion`.
         if (localStop && e.isolationNotice !== undefined && e.isolationWakeMessageID && !e.isolationCompanionMessageID
-          && notice.state !== 'completed' && messageID !== undefined
-          && (messageID === e.isolationWakeMessageID || e.noticeMessageID === e.isolationWakeMessageID)) {
+          && notice.state !== 'completed' && messageID !== undefined && e.noticeMessageID === e.isolationWakeMessageID) {
           this.dispatch.noteCompanionNotice(e, messageID);
           continue;
         }
         if (e.delivered) { this.dispatch.noteLateResult(e, part.text);this.record(parent,'task.completion.ignored',true,undefined,{ref:e.ref,reason:'duplicate or late',messageID:body.messageID});throw new ControlDenied('duplicate completion'); }
+        // The engine reports a failed child as soon as its stream ends, ahead of the run loop's next reliability check. Accepting
+        // it here would end the execution as a plain error and lose the isolation: leave it running, so the check isolates the
+        // child and hands the stop facts back through the host's own wake.
+        if (notice.state !== 'completed' && !localStop && !this.stopReason && e.childID && this.bindings.get(e.childID)?.state === 'active' && this.modelReliability.hasPendingFailure(e.childID)) {
+          this.record(parent,'task.completion.ignored',true,undefined,{ref:e.ref,reason:'superseded by reliability isolation',messageID:body.messageID});
+          throw new ControlDenied('completion superseded');
+        }
         accepted.push(e.ref);
         this.dispatch.completeByNotice(e, notice.state==='completed'?'completed':'failed', part.text);this.executionEnded(e);
         this.dispatch.queueNotice(e, body.messageID, Boolean(this.stopReason));

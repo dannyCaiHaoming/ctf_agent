@@ -1,4 +1,4 @@
-// Run preparation: before OpenCode starts, check every challenge and pin its materials into
+// Run preparation: before the engine starts, check every challenge and pin its materials into
 // workspace/<id>/materials/. Everything is validated first and written afterwards, so a rejected run
 // leaves nothing under workspace/. Any failure rejects the whole run (Blocked).
 import { createHash } from 'node:crypto';

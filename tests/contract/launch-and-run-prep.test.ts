@@ -1,21 +1,36 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { appendFile, cp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPluginHarness, hostPluginOptions } from './helpers/v2-plugin-test-harness.js';
+import type { StartManagedPiOptions } from '@ctf/pi-bridge';
+import { controlEndpoint, controlRpc, fakeManagedPi, piConfigDocument } from './helpers/pi-launch-fixture.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 const fake = vi.hoisted(() => ({ start: vi.fn(), failWrite: '' }));
-vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedOpenCode: fake.start }));
+vi.mock('@ctf/pi-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedPi: fake.start }));
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
   return { ...fs, writeFile: async (...args: Parameters<typeof fs.writeFile>) => {
     if (fake.failWrite && String(args[0]).endsWith(fake.failWrite)) throw new Error('injected write failure');
     return fs.writeFile(...args);
+  } };
+});
+const learningWiring = vi.hoisted(() => ({ calls: [] as any[], reports: [] as any[] }));
+vi.mock('../../apps/launcher/src/episode-learning.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../apps/launcher/src/episode-learning.js')>();
+  return { ...actual, learnEpisodes: async (options: Parameters<typeof actual.learnEpisodes>[0]) => {
+    learningWiring.calls.push(options);
+    if (options.budget && options.episodes.length) {
+      const report = { status: 'completed', reason: null, requests: 2, usage: { availability: 'reported', input: 1, output: 1, reasoning: 0, lowerBound: false },
+        episodes: options.episodes.map(e => ({ id: e.episode_id, version: e.version, status: 'completed' })), thinkingLevel: 'off' };
+      learningWiring.reports.push(report);
+      return report;
+    }
+    return actual.learnEpisodes(options);
   } };
 });
 import { launch, parseLaunchArgs, ROOT_CONTINUATION_MESSAGE } from '../../apps/launcher/src/launch.js';
@@ -37,7 +52,7 @@ let dir: string;
 let mode: string;
 let reads: number;
 let childGets: number;
-let config: { plugins: Array<{ package: string; options: Record<string, unknown> }>; agents?: Record<string, Record<string, unknown>> };
+let engine: StartManagedPiOptions;
 let client: ReturnType<typeof makeClient>;
 let close: ReturnType<typeof vi.fn>;
 const error = (text: string) => new Error(`${text}: ${SECRET}`);
@@ -71,27 +86,25 @@ async function launchSetup() {
   dir = realpathSync(temp.tempDir('launch-evidence-'));
   rootSequence = undefined; mode = ''; reads = 0; childGets = 0; fake.failWrite = '';
   process.env.LAUNCH_EVIDENCE_TEST_KEY = SECRET;
-  await writeFile(join(dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: {
-    npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:LAUNCH_EVIDENCE_TEST_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} }
-  } } }));
+  await writeFile(join(dir, 'pi.json'), JSON.stringify(piConfigDocument('LAUNCH_EVIDENCE_TEST_KEY')));
   await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'offline', statement: 'fixture' }] }));
-  await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 'test', opencode: { configPath: 'opencode.json' }, challenges: 'challenges.json', reference: { enabled: false },
+  await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 'test', pi: { configPath: 'pi.json' }, challenges: 'challenges.json', reference: { enabled: false },
     budget: { wallClockMs: 10000, maxSteps: 10, maxToolJobs: 1, maxObservableTokens: 10000 }, os: { platform: 'macos' } }));
   client = makeClient(); close = vi.fn(async () => { if (mode === 'close') throw error('close failed'); });
-  fake.start.mockImplementation(async (options: { config: typeof config }) => { config = options.config; return { client, close, version: 'fake-sdk-1' }; });
+  fake.start.mockImplementation(async (options: StartManagedPiOptions) => { engine = options; return fakeManagedPi(client, { close }); });
 }
 async function run(failInStart = false, deadlineMs?: number) {
   const childRole = 'domain-solver';
   return launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs, onStarted: async ({ rootId }) => {
-    const opts = hostPluginOptions(config);
-    const h = createPluginHarness({ ...opts, tools: [] });
-    await h.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
-    await fetch(opts.controlUrl, { method: 'POST', headers: { authorization: `Bearer ${opts.controlToken}` },
-      body: JSON.stringify({ sessionID: rootId, operation: 'tool.execute', input: { tool: 'challenge.assign', args: { role: childRole, challenge: 'offline' } } }) });
-    await h.toolBefore({ sessionID: rootId, tool: 'task', callID: 'dispatch', input: { subagent_type: childRole } });
+    const opts = controlEndpoint(engine);
+    await controlRpc(opts, rootId, 'model.call', { agent: 'coordinator', provider: 'fake', model: 'model', messageID: 'u1',
+      requestMessageIDs: ['u1'], contextDeliveries: [], requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 1000 });
+    await controlRpc(opts, rootId, 'tool.execute', { tool: 'challenge.assign', args: { role: childRole, challenge: 'offline' } });
+    await controlRpc(opts, rootId, 'tool.before', { tool: 'task', callID: 'dispatch', args: { subagent_type: childRole } });
     if (mode !== 'pending') {
-      await h.prompt({ sessionID: 'child', agent: childRole, messageID: 'user-child' });
-      await h.toolAfter({ sessionID: rootId, tool: 'task', callID: 'dispatch', output: 'native terminal', metadata: { parentSessionId: rootId, sessionId: 'child' } });
+      await controlRpc(opts, 'child', 'chat.message', { agent: childRole, messageID: 'user-child', parts: [{ type: 'text', text: 'dispatch' }] });
+      await controlRpc(opts, 'child', 'context.prepare', { placement: 'chat.message', messageID: 'user-child' });
+      await controlRpc(opts, rootId, 'tool.after', { tool: 'task', callID: 'dispatch', output: 'native terminal', metadata: { parentSessionId: rootId, sessionId: 'child' } });
     }
     if (failInStart) throw error('original run failed');
   } });
@@ -121,11 +134,20 @@ describe('launch failure evidence with SDK stand-in only', () => {
     expect(await run()).toMatchObject({ code: 0, status: 'completed' });
     expect((await json('evidence/http-ledger.json')).limits).toEqual({ perSecond: 0.5, burst: 3, maxHopsPerRun: 7 });
   });
+  it('runs the ControlService from the engine directory: a Skill path relative to it is admitted', async () => {
+    // launch 把產品資產複製到 engine/config/pi；只有 workdir 是 engine/ 時，這個相對路徑才解析得到 Skill 根目錄。
+    const skill = (await readdir(join(REPO, 'product', 'skills'))).sort()[0]!;
+    let admitted: unknown;
+    await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', onStarted: async ({ rootId }) => {
+      admitted = await controlRpc(controlEndpoint(engine), rootId, 'tool.before', { tool: 'read', callID: 'r1', args: { filePath: `config/pi/skills/${skill}/SKILL.md` } });
+    } });
+    expect(admitted).toEqual({ allowed: true });
+  });
   it('keeps normal success and complete reported usage', async () => {
     expect(await run()).toMatchObject({ code: 0, status: 'completed' });
     const record = await checkEvidence();
     expect(record.usageTotal).toMatchObject({ availability: 'reported', input_tokens: 800, output_tokens: 300, reasoning_tokens: 100, lowerBound: false });
-    expect(record.opencodeVersion).toBe('fake-sdk-1');
+    expect(record.piVersion).toBe('fake-sdk-1');
   });
   it('retains admitted calls and known usage after SDK read failure', async () => {
     mode = 'usage';
@@ -443,49 +465,102 @@ it('R2: final input persistence failure alone leaves the completed solve unchang
  expect(await json('evidence/learning.json')).toMatchObject({status:'pending',input_capture:{status:'pending'}});
 });
 
+describe('N2 launch -> learning wiring', () => {
+  beforeEach(launchSetup);
+  beforeEach(() => { learningWiring.calls.length = 0; learningWiring.reports.length = 0; });
+  afterEach(() => { learningWiring.calls.length = 0; learningWiring.reports.length = 0; });
+  it('learnEpisodes receives the external Pi config (not the solve timeouts) and evidence/learning.json records thinkingLevel', async () => {
+    const profilePath = join(dir, 'profile.json'), profile = JSON.parse(await readFile(profilePath, 'utf8'));
+    profile.learning = { enabled: true, maxObservableTokens: 40000, wallClockMs: 120000 };
+    profile.budget = { ...profile.budget, modelRequestTimeoutMs: 12345, modelStreamIdleTimeoutMs: 9999, maxProviderRetries: 0, maxChildReliabilityStops: 2 };
+    await writeFile(profilePath, JSON.stringify(profile));
+    const piPath = join(dir, 'pi.json'), piDocument = JSON.parse(await readFile(piPath, 'utf8'));
+    piDocument.agents = { 'domain-solver': { samplingParams: { temperature: 0.1 } } };
+    piDocument.providers.fake.timeouts = { requestMs: 60000, headerMs: 30000, streamIdleMs: 20000 };
+    await writeFile(piPath, JSON.stringify(piDocument));
+    const opts = () => controlEndpoint(engine);
+    const result = await launch({ allowHostJobs: true, profile: profilePath, runsRoot: join(dir, 'runs'), runId: 'run', deadlineMs: 10000,
+      onStarted: async ({ rootId }) => {
+        await controlRpc(opts(), rootId, 'model.call', { agent: 'coordinator', provider: 'fake', model: 'model', messageID: 'u1',
+          requestMessageIDs: ['u1'], contextDeliveries: [], requestKind: 'primary', requestMaxTokensObserved: true, engineMaxTokens: 1000 });
+        await controlRpc(opts(), rootId, 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'offline' } });
+        await controlRpc(opts(), rootId, 'tool.before', { tool: 'task', callID: 'dispatch', args: { subagent_type: 'domain-solver' } });
+        await controlRpc(opts(), 'child', 'chat.message', { agent: 'domain-solver', messageID: 'user-child', parts: [{ type: 'text', text: 'dispatch' }] });
+        await controlRpc(opts(), rootId, 'tool.after', { tool: 'task', callID: 'dispatch', output: 'native terminal', metadata: { parentSessionId: rootId, sessionId: 'child' } });
+      } });
+    expect(result).toMatchObject({ code: 0, status: 'completed' });
+    expect(learningWiring.calls).toHaveLength(1);
+    const call = learningWiring.calls[0]!;
+    // The solve engine config applies the release-profile model limits; learning keeps the external provider timeouts.
+    expect(engine.config.providers.fake!.timeouts).toEqual({ requestMs: 12345, headerMs: 30000, streamIdleMs: 9999 });
+    expect(call.config.providers.fake!.timeouts).toEqual({ requestMs: 60000, headerMs: 30000, streamIdleMs: 20000 });
+    expect(call.config.model).toBe('fake/model');
+    expect(call.config.agents).toEqual({ 'domain-solver': { samplingParams: { temperature: 0.1 } } });
+    expect(call.budget).toMatchObject({ maxObservableTokens: 40000, wallClockMs: 120000 });
+    expect(call.episodes.length).toBeGreaterThan(0);
+    expect(await json('evidence/learning.json')).toMatchObject({ status: 'completed', thinkingLevel: 'off', input_capture: { status: 'completed' } });
+    expect((await json('state/run.json')).learning).toMatchObject({ status: 'completed' });
+  });
+});
+
 describe('runtime agent options', () => {
   beforeEach(launchSetup);
-  const setRuntimeAgent = async (agent?: unknown) => {
-    const path = join(dir, 'opencode.json'), value = JSON.parse(await readFile(path, 'utf8'));
-    if (agent !== undefined) value.agent = agent;
+  const setRuntimeAgents = async (agents: unknown, models?: Record<string, unknown>) => {
+    const path = join(dir, 'pi.json'), value = JSON.parse(await readFile(path, 'utf8'));
+    if (agents !== undefined) value.agents = agents;
+    if (models) value.providers.fake.models = models;
     await writeFile(path, JSON.stringify(value));
   };
-  const productAgents = async () => JSON.parse(await readFile(join(process.cwd(), 'product/opencode/opencode.json'), 'utf8')).agents;
-  const thinking = { type: 'disabled' };
-  it('merges options over same-name product agent and leaves other agents unchanged', async () => {
-    await setRuntimeAgent({ 'domain-solver': { options: { thinking } }, recon: { options: { reasoningEffort: 'low' } } });
+  const productRoles = async () => JSON.parse(await readFile(join(process.cwd(), 'product/pi/pi.json'), 'utf8')).roles as Record<string, { disabled?: boolean; allowedTools: string[] }>;
+  const enabled = (roles: Awaited<ReturnType<typeof productRoles>>) => Object.keys(roles).filter(name => !roles[name]!.disabled).sort();
+  it('hands role settings to the engine for enabled roles only and leaves the product roles unchanged', async () => {
+    await setRuntimeAgents({ 'domain-solver': { samplingParams: { temperature: 0.1 } }, recon: { samplingParams: { top_p: 0.5 } } });
     expect(await run()).toMatchObject({ code: 0, status: 'completed' });
-    const base = await productAgents();
-    const agent = config.agents as Record<string, Record<string, any>>;
-    expect(agent['domain-solver']).toEqual({ ...base['domain-solver'], request: { ...base['domain-solver']?.request, body: { ...base['domain-solver']?.request?.body, thinking } } });
-    expect(agent.recon).toEqual({ ...base.recon, request: { ...base.recon?.request, body: { ...base.recon?.request?.body, reasoningEffort: 'low' } } });
-    expect(agent.build).toEqual(base.build);
+    const base = await productRoles();
+    expect(engine.config.agents).toEqual({ 'domain-solver': { samplingParams: { temperature: 0.1 } } });
+    expect(Object.keys(engine.roles).sort()).toEqual(enabled(base));
+    for (const [name, role] of Object.entries(engine.roles)) expect(role.allowedTools).toEqual(base[name]!.allowedTools);
     const record = await checkEvidence();
-    expect(record.agentOptions).toEqual({ 'domain-solver': { thinking }, recon: { reasoningEffort: 'low' } });
+    expect(record.agentOptions).toEqual({ 'domain-solver': { temperature: 0.1 }, recon: { top_p: 0.5 } });
   });
-  it('lets runtime options override same-key product options', async () => {
+  it('lets a role model override the default model and records the effective thinking levels', async () => {
+    await setRuntimeAgents({ 'domain-solver': { model: 'fake/other#high' } }, { model: {}, other: { reasoning: true } });
+    expect(await run()).toMatchObject({ code: 0, status: 'completed' });
+    expect(engine.config.agents).toEqual({ 'domain-solver': { model: 'fake/other#high' } });
+    const record = await json('state/run.json');
+    expect(record.model).toBe('fake/model');
+    expect(record.configuredAgentModels).toEqual({ 'domain-solver': 'fake/other#high' });
+    expect(record.thinkingLevels).toMatchObject({ coordinator: 'off', 'domain-solver': 'high' });
+    expect(Object.keys(record.thinkingLevels).sort()).toEqual(enabled(await productRoles()));
+  });
+  it.each([
+    ['request', 'roles.coordinator', { roles: { coordinator: { allowedTools: [], request: { body: { a: 1 } } } } }, /unsupported key request/],
+    ['model', 'runtime field', { roles: { coordinator: { allowedTools: [] } }, model: 'fake/model' }, /runtime field model/],
+  ])('refuses a product that carries %s (%s)', async (_name, _where, extra, pattern) => {
     const product = join(dir, 'product');
-    await mkdir(join(product, 'opencode', 'agents'), { recursive: true });
-    await writeFile(join(product, 'opencode', 'agents', 'demo.md'), '---\ndescription: d\nmode: subagent\n---\nbody\n');
-    await writeFile(join(product, 'opencode', 'opencode.json'), JSON.stringify({ agents: { demo: { description: 'kept', request: { body: { a: 1, b: 2 } } } } }));
-    await setRuntimeAgent({ demo: { options: { b: 3, c: 4 } } });
-    expect(await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', product })).toMatchObject({ code: 0 });
-    expect(config.agents).toEqual({ demo: { description: 'kept', request: { body: { a: 1, b: 3, c: 4 } } } });
+    await mkdir(join(product, 'pi', 'agents'), { recursive: true });
+    await writeFile(join(product, 'pi', 'agents', 'coordinator.md'), '---\ndescription: d\nmode: primary\n---\nbody\n');
+    await writeFile(join(product, 'pi', 'pi.json'), JSON.stringify({ compaction: { reserveRatio: 0.25, keepRecentTokens: 15000 }, toolOutput: { maxLines: 2000, maxBytes: 262144 }, ...extra }));
+    await expect(launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run', product })).rejects.toThrow(pattern);
+    expect(fake.start).not.toHaveBeenCalled();
   });
   it.each([
     ['prompt', { 'domain-solver': { prompt: 'x' } }],
-    ['permission', { 'domain-solver': { options: {}, permission: { '*': 'allow' } } }],
-    ['undeclared model', { 'domain-solver': { options: {}, model: 'a/b' } }],
+    ['permission', { 'domain-solver': { permission: { '*': 'allow' } } }],
+    ['undeclared model', { 'domain-solver': { model: 'a/b' } }],
     ['disable', { coordinator: { disable: true } }],
-    ['unknown agent', { 'no-such-agent': { options: { a: 1 } } }]
-  ])('blocks %s before OpenCode starts', async (_name, agent) => {
-    await setRuntimeAgent(agent);
+    ['unknown agent', { 'no-such-agent': { samplingParams: { temperature: 1 } } }]
+  ])('blocks %s before the engine starts', async (_name, agents) => {
+    await setRuntimeAgents(agents);
     await expect(run()).rejects.toThrow(/blocked_configuration/);
     expect(fake.start).not.toHaveBeenCalled();
   });
-  it('without runtime agent leaves the product agent config unchanged and records no options', async () => {
+  it('without runtime agents passes the product roles unchanged and records no options', async () => {
     expect(await run()).toMatchObject({ code: 0 });
-    expect(config.agents).toEqual((await productAgents()));
+    const base = await productRoles();
+    expect(engine.config.agents).toEqual({});
+    expect(Object.keys(engine.roles).sort()).toEqual(enabled(base));
+    for (const [name, role] of Object.entries(engine.roles)) expect(role.allowedTools).toEqual(base[name]!.allowedTools);
     const record = await checkEvidence();
     expect(record.agentOptions).toEqual({});
     expect(record.configuredAgentModels).toEqual({});
@@ -500,7 +575,7 @@ async function prepSetup() {
   prepRoot = realpathSync(temp.tempDir('run-prep-'));
   prepCounter = 0;
   process.env.RUN_PREP_TEST_KEY = TEST_SECRET;
-  await writeFile(join(prepRoot, 'opencode.json'), JSON.stringify({ model: 'test/model', provider: { test: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:RUN_PREP_TEST_KEY}' }, models: { model: {} } } } }));
+  await writeFile(join(prepRoot, 'pi.json'), JSON.stringify(piConfigDocument('RUN_PREP_TEST_KEY')));
 }
 
 /** Writes a profile (optionally with a challenge list) in a fresh directory and returns launch() against it. */
@@ -509,7 +584,7 @@ async function attempt(list: unknown, files: Record<string, string | Buffer> = {
   await mkdir(dir, { recursive: true });
   for (const [name, content] of Object.entries(files)) { await mkdir(join(dir, name, '..'), { recursive: true }); await writeFile(join(dir, name), content); }
   if (list !== undefined) await writeFile(join(dir, 'challenges.json'), typeof list === 'string' ? list : JSON.stringify(list));
-  await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 'test', opencode: { configPath: '../opencode.json' }, reference: { enabled: false },
+  await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 'test', pi: { configPath: '../pi.json' }, reference: { enabled: false },
     budget: { wallClockMs: 1000, maxSteps: 1, maxToolJobs: 1, maxObservableTokens: 1000 }, os: { platform: 'macos' }, ...profileExtra }));
   const runsRoot = join(dir, 'runs');
   const result = await launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot, runId: 'r1', deadlineMs: 1000 }).then(() => undefined, e => e as Error);
@@ -521,8 +596,8 @@ async function expectBlocked(list: unknown, files: Record<string, string | Buffe
   expect(r.error?.message).toMatch(/^blocked_configuration: /);
   expect(r.error?.message).toMatch(pattern);
   expect(fake.start).not.toHaveBeenCalled();
-  // OpenCode never started: its working directory is untouched and the reason is on record.
-  expect(await readdir(join(r.runDir, 'opencode'))).toEqual([]);
+  // The engine never started: its working directory is untouched and the reason is on record.
+  expect(await readdir(join(r.runDir, 'engine'))).toEqual([]);
   expect(JSON.parse(await readFile(join(r.runDir, 'evidence', 'run-prep-rejection.json'), 'utf8')).reason).toMatch(pattern);
   expect(await readdir(join(r.runDir, 'workspace'))).toEqual([]);
   return r;
@@ -562,6 +637,18 @@ describe('run preparation (behaviour 1: rejections)', () => {
   it('rejects materials and statements containing a control credential', async () => {
     await expectBlocked({ challenges: [{ id: 'a', materials: ['m.txt'] }] }, { 'm.txt': `key=${TEST_SECRET}` }, /control credential found in m\.txt/);
     await expectBlocked({ challenges: [{ id: 'a', statement: `use ${TEST_SECRET} to log in` }] }, {}, /control credential found in statement\.md/);
+  });
+  it('rejects a product asset containing a control credential before the engine starts', async () => {
+    const dir = join(prepRoot, 'asset'), productDir = join(dir, 'product');
+    await cp(join(REPO, 'product'), productDir, { recursive: true });
+    await appendFile(join(productDir, 'AGENTS.md'), `\nkey=${TEST_SECRET}\n`);
+    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'a', statement: 'x y' }] }));
+    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', pi: { configPath: '../pi.json' }, challenges: 'challenges.json', reference: { enabled: false },
+      budget: { wallClockMs: 1000, maxSteps: 1, maxToolJobs: 1, maxObservableTokens: 1000 }, os: { platform: 'macos' } }));
+    await expect(launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), product: productDir, runsRoot: join(dir, 'runs'), runId: 'r1' }))
+      .rejects.toThrow(/control credential found in product asset AGENTS\.md/);
+    expect(fake.start).not.toHaveBeenCalled();
+    await expect(stat(join(dir, 'runs', 'r1', 'engine', 'config', 'pi', 'AGENTS.md'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
   it('rejects an unreachable target (closed local port) within the timeout and records it', async () => {
     const port = await free();
@@ -617,7 +704,7 @@ describe('run preparation (behaviours 2-6)', () => {
       temp.register(() => new Promise<void>(res => { server.close(() => res()); }));
       const port = (server.address() as { port: number }).port;
       const bytes = Buffer.from([0, 1, 2, 255, 254, 10, 13]);
-      // A successful launch() would start OpenCode, so the success path drives prepareRun, the function launch() calls.
+      // A successful launch() would start the engine, so the success path drives prepareRun, the function launch() calls.
       const { prepareRun } = await import('../../apps/launcher/src/run-prep.js');
       const dir = join(prepRoot, 'direct');
       await mkdir(join(dir, 'in'), { recursive: true });
@@ -650,16 +737,14 @@ describe('run preparation (behaviours 2-6)', () => {
       expect(JSON.stringify(evidenceJson)).not.toContain(TEST_SECRET);
     });
   });
-  it('keeps pinned materials out of the OpenCode working directory and keeps the existing working-directory checks', async () => {
+  it('keeps pinned materials out of the engine working directory and keeps the existing working-directory checks', async () => {
     const dir = join(prepRoot, 'workdir');
-    await mkdir(join(dir, 'runs', 'r1', 'opencode', '.opencode'), { recursive: true });
+    await mkdir(join(dir, 'runs', 'r1', 'engine'), { recursive: true });
+    await writeFile(join(dir, 'runs', 'r1', 'engine', 'stray'), 'x');
     await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'a', statement: 'x y' }] }));
-    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', opencode: { configPath: '../opencode.json' }, challenges: 'challenges.json', reference: { enabled: false },
+    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: 't', pi: { configPath: '../pi.json' }, challenges: 'challenges.json', reference: { enabled: false },
       budget: { wallClockMs: 1000, maxSteps: 1, maxToolJobs: 1, maxObservableTokens: 1000 }, os: { platform: 'macos' } }));
-    await expect(launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'r1' })).rejects.toThrow(/contains \.opencode\//);
-    await rm(join(dir, 'runs', 'r1', 'opencode', '.opencode'), { recursive: true });
-    await writeFile(join(dir, 'runs', 'r1', 'opencode', 'stray'), 'x');
-    await expect(launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'r1' })).rejects.toThrow(/not empty/);
+    await expect(launch({ allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'r1' })).rejects.toThrow(/engine working directory is not empty/);
   });
 });
 
@@ -677,12 +762,11 @@ describe('release profile', () => {
 it('launches with the custom Volcano plan model when no profile is supplied', async () => {
   const options = parseLaunchArgs([]);
   const profile = await loadReleaseProfile(options.profile!);
-  const config = JSON.parse(await readFile(profile.opencode.configPath, 'utf8'));
-  expect(config.model).toBe('volcano-plan/deepseek-v4.1-flash');
-  expect(config.providers['volcano-plan'].settings).toEqual({
-    baseURL: '{env:VOLCANO_PLAN_BASE_URL}',
-    apiKey: '{env:VOLCANO_PLAN_API_KEY}'
-  });
+  const engineConfig = JSON.parse(await readFile(profile.pi.configPath, 'utf8'));
+  expect(engineConfig.model).toBe('volcano-plan/deepseek-v4.1-flash#high');
+  expect(engineConfig.providers['volcano-plan']).toMatchObject({ baseUrl: '$VOLCANO_PLAN_BASE_URL', apiKey: '$VOLCANO_PLAN_API_KEY' });
+  // Post-run learning reads the same Pi config without role overrides (top-level model #high).
+  expect(engineConfig.agents.coordinator).toEqual({ model: 'volcano-plan/deepseek-v4.1-flash#off' });
 });
 
 it('preserves an explicit profile and rejects incomplete arguments', () => {
@@ -724,14 +808,11 @@ describe('MVP-1 §2.2.7: eval-baseline profile & --experience-db isolation', () 
     temp.register(() => new Promise<void>(done => { server.closeAllConnections(); server.close(() => done()); }));
     const target = { origin: `http://127.0.0.1:${(server.address() as { port: number }).port}` };
     process.env.SYNTH_PROVIDER_KEY = 'provider-secret-12345678901234567890';
-    await writeFile(join(dir, 'opencode.json'), JSON.stringify({
-      model: 'fake/model',
-      provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } }
-    }));
+    await writeFile(join(dir, 'pi.json'), JSON.stringify(piConfigDocument('SYNTH_PROVIDER_KEY')));
     await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'web', target: { protocol: 'http', url: target.origin } }] }));
     await writeFile(join(dir, 'profile.json'), JSON.stringify({
       profileId: 'mvp1-exp',
-      opencode: { configPath: 'opencode.json' },
+      pi: { configPath: 'pi.json' },
       challenges: 'challenges.json',
       reference: { enabled: false },
       budget: { wallClockMs: 10_000, maxSteps: 10, maxToolJobs: 2, maxObservableTokens: 10_000 },
@@ -739,28 +820,24 @@ describe('MVP-1 §2.2.7: eval-baseline profile & --experience-db isolation', () 
       os: { platform: 'macos' }
     }));
 
-    fake.start.mockImplementation(async () => ({
-      version: 'fake-1',
-      close: async () => {},
-      client: {
-        track: () => undefined,
-        app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
-        session: {
-          create: async () => ({ data: { id: 'root' } }),
-          promptAsync: async () => ({}),
-          get: async () => ({ data: { id: 'root', agent: 'coordinator' } }),
-          children: async () => ({ data: [] }),
-          messages: async () => ({
-            data: [
-              { info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] },
-              { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 5, output: 2, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }
-            ]
-          }),
-          status: async () => ({ data: { root: { type: 'idle' } } }),
-          abort: async () => ({ data: true })
-        }
+    fake.start.mockImplementation(async () => fakeManagedPi({
+      track: () => undefined,
+      app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
+      session: {
+        create: async () => ({ data: { id: 'root' } }),
+        promptAsync: async () => ({}),
+        get: async () => ({ data: { id: 'root', agent: 'coordinator' } }),
+        children: async () => ({ data: [] }),
+        messages: async () => ({
+          data: [
+            { info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] },
+            { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 5, output: 2, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }
+          ]
+        }),
+        status: async () => ({ data: { root: { type: 'idle' } } }),
+        abort: async () => ({ data: true })
       }
-    }));
+    }, { version: 'fake-1' }));
 
     const runsRoot = join(dir, 'runs');
     const customDb = join(dir, 'custom-dir', 'exp.sqlite');
@@ -792,7 +869,7 @@ describe('MVP-1 §2.2.7: eval-baseline profile & --experience-db isolation', () 
     await expect(stat(join(runsRoot, 'r-shared', 'state', 'experience.sqlite'))).rejects.toThrow();
     expect(JSON.parse(await readFile(join(runsRoot, 'r-shared', 'state', 'run.json'), 'utf8')).experienceDbMode).toBe('shared');
 
-    // 4. inside repository rejected before OpenCode starts
+    // 4. inside repository rejected before the engine starts
     const beforeCalls = fake.start.mock.calls.length;
     await expect(launch({
       allowHostJobs: true, profile: join(dir, 'profile.json'), runsRoot, runId: 'r-bad', deadlineMs: 5000,

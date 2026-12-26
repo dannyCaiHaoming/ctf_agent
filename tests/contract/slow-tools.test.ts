@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { type ControlService } from '../../apps/launcher/src/control-service.js';
 import { JOB_OUTPUT_LIMIT } from '../../apps/launcher/src/job-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
-import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { createExtensionHarness } from './helpers/pi-extension-test-harness.js';
 import { listenHttp, type Handler } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { dispatchTranscript } from './helpers/bound-service.js';
@@ -223,16 +223,19 @@ it('fake-clock host wait approval caps at binding lifetime and expires an alread
   expect(c.httpLedgerSnapshot().challenges[0]?.hops).toEqual({ started: 1, responded: 0, unresolved: 1, rejected: {} });
 });
 
-it('product plugin correlates trusted before/execute through the public v2 ToolContext id (sessionID, messageID, id)', async () => {
+it('Pi extension correlates trusted before/execute through the host-bound assistant message id and call id', async () => {
   const seen: Array<{ operation: string; input: Record<string, unknown> }> = [];
   const rpc = await startControlRpc(async (_id, operation, input) => { seen.push({ operation, input: input as Record<string, unknown> }); return operation === 'tool.before' ? { allowed: true, rpcTimeoutMs: 25000 } : { ok: true }; }); temp.register(rpc.close);
-  const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
+  const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
+  await h.start('a', 'domain-solver'); h.assistant('a', 'm-1');
   const args = { url: 'http://127.0.0.1:1', timeout_ms: 20000 };
-  await plugin.toolBefore({ sessionID: 'a', messageID: 'm-1', tool: 'ctf_http_request', callID: 'trusted-call', input: args });
-  // Another message's call with the same id is not this approval.
-  await expect(plugin.executeTool('ctf_http_request', args, { sessionID: 'a', messageID: 'm-2', callID: 'trusted-call' })).rejects.toThrow('missing trusted call');
-  await plugin.toolBefore({ sessionID: 'a', messageID: 'm-1', tool: 'ctf_http_request', callID: 'trusted-call-2', input: args });
-  await plugin.executeTool('ctf_http_request', args, { sessionID: 'a', messageID: 'm-1', callID: 'trusted-call-2', signal: new AbortController().signal });
+  await h.approve('a', 'ctf_http_request', 'trusted-call', args);
+  // Another active message with the same call id is not this approval.
+  h.assistant('a', 'm-2');
+  await expect(h.execute('a', 'ctf_http_request', 'trusted-call', args)).rejects.toThrow('missing trusted call');
+  h.assistant('a', 'm-1');
+  await h.approve('a', 'ctf_http_request', 'trusted-call-2', args);
+  await h.execute('a', 'ctf_http_request', 'trusted-call-2', args);
   expect(seen.filter(r => r.operation === 'tool.execute').map(r => [r.input.callID, r.input.messageID])).toEqual([['trusted-call-2', 'm-1']]);
 });
 
@@ -302,15 +305,18 @@ it('expiry cancels an already delivered job and refuses its handle after expiry'
 it('concurrent same-session same-tool calls retain distinct trusted markers and cannot replay one', async () => {
   const seen: Array<{ operation: string; input: Record<string, unknown> }> = [];
   const rpc = await startControlRpc(async (_id, operation, input) => { seen.push({ operation, input: input as Record<string, unknown> }); return { allowed: true }; }); temp.register(rpc.close);
-  const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.read'] });
+  const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.read'] });
+  await h.start('a', 'domain-solver'); h.assistant('a', 'm-1');
   const argsA = { path: 'work/A' }; const argsB = { path: 'work/B' };
-  await Promise.all([plugin.toolBefore({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'A', input: argsA }), plugin.toolBefore({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'B', input: argsB })]);
+  await Promise.all([h.approve('a', 'ctf_workspace_read', 'A', argsA), h.approve('a', 'ctf_workspace_read', 'B', argsB)]);
   // Arguments of one approval never run under another call's id (argument fingerprint), and the mark is consumed anyway.
-  await expect(plugin.executeTool('ctf_workspace_read', argsA, { sessionID: 'a', callID: 'B' })).rejects.toThrow('missing trusted call');
-  await plugin.toolBefore({ sessionID: 'a', tool: 'ctf_workspace_read', callID: 'B', input: argsB });
-  await Promise.all([plugin.executeTool('ctf_workspace_read', argsB, { sessionID: 'a', callID: 'B' }), plugin.executeTool('ctf_workspace_read', argsA, { sessionID: 'a', callID: 'A' })]);
-  expect(seen.filter(r => r.operation === 'tool.execute').map(r => [r.input.callID, (r.input.args as { path: string }).path])).toEqual([['B', 'work/B'], ['A', 'work/A']]);
-  await expect(plugin.executeTool('ctf_workspace_read', argsA, { sessionID: 'a', callID: 'A' })).rejects.toThrow('missing trusted call');
+  await expect(h.execute('a', 'ctf_workspace_read', 'B', argsA)).rejects.toThrow('missing trusted call');
+  await h.emit('tool_execution_end', 'a', { toolCallId: 'B', toolName: 'ctf_workspace_read', isError: true, result: { content: [] } });
+  await h.approve('a', 'ctf_workspace_read', 'B', argsB);
+  await Promise.all([h.execute('a', 'ctf_workspace_read', 'B', argsB), h.execute('a', 'ctf_workspace_read', 'A', argsA)]);
+  expect(Object.fromEntries(seen.filter(r => r.operation === 'tool.execute').map(r => [r.input.callID, (r.input.args as { path: string }).path]))).toEqual({ B: 'work/B', A: 'work/A' });
+  expect(seen.filter(r => r.operation === 'tool.execute')).toHaveLength(2);
+  await expect(h.execute('a', 'ctf_workspace_read', 'A', argsA)).rejects.toThrow('missing trusted call');
 });
 
 it('real C applies session and challenge job limits with independent capacity in another challenge', async () => {
@@ -454,8 +460,13 @@ it('terminal candidate RPC limit follows timeout and cleanup rather than wait_ms
   const approval = await c.handle('a', 'tool.before', { tool: 'ctf_job_run', callID: 'long-approval', args }) as { rpcTimeoutMs: number };
   expect(approval.rpcTimeoutMs).toBe(609000);
   const rpc = await startControlRpc(async (_id, op) => op === 'tool.before' ? approval : { state: 'exited' }); temp.register(rpc.close);
-  const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['job.run'] });
-  await expect(plugin.run('job.run', args, { sessionID: 'a', callID: 'long-approval', signal: new AbortController().signal })).resolves.toMatchObject({ output: '{"state":"exited"}' });
+  const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['job.run'] });
+  await h.start('a', 'domain-solver'); h.assistant('a', 'msg_a1');
+  // `completion` is a host-only internal argument (not offered to the model); the Pi extension refuses it before RPC.
+  const internal = await h.callTool('a', 'ctf_job_run', 'internal-key', args);
+  expect(internal.isError).toBe(true); expect(internal.text).toMatch(/denied: argument/);
+  const out = await h.callTool('a', 'ctf_job_run', 'long-approval', { argv: ['true'], wait_ms: 1, timeout_ms: 600000 });
+  expect(out.isError).toBe(false); expect(JSON.parse(out.text)).toEqual({ state: 'exited' });
   await expect(execute(c, 'a', 'job.run', { ...args, completion: 'garbage' }, 'bad-completion')).rejects.toThrow();
 });
 

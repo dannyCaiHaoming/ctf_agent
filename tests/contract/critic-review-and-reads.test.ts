@@ -9,7 +9,7 @@ import { buildCriticHistory, ControlDenied, type ControlOptions, type ControlSer
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { CRITIC_HISTORY_MAX } from '../../apps/launcher/src/progress-ledger.js';
 import { digest } from '../../apps/launcher/src/investigation-context.js';
-import { agentPermission, readProductConfig } from './helpers/v2-plugin-test-harness.js';
+import { agentPermission, readProductConfig } from './helpers/pi-contract-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { loopbackTarget } from './helpers/loopback-target.js';
 import { createNativeFixture } from './helpers/native-dispatch-fixture.js';
@@ -513,7 +513,7 @@ describe('V9-2 Recovery Critic that ended without a note', () => {
   // V16-1: the fixed wording of the Coordinator's zero-note re-dispatch line is no longer locked here. What the host guarantees
   // stays tested above (the fact `critic_notes_written=0` reaches the Coordinator; a fresh Critic can be dispatched after an
   // isolation) and in critic-signals-and-reminders (`challenge.assign` names the zero-note Critic). The permission that the re-dispatch needs (the Coordinator
-  // alone may dispatch, recovery-critic is enabled) moved to opencode-config.test.ts in V17-P1. Whether the model re-dispatches once is
+  // alone may dispatch, recovery-critic is enabled) moved out in V17-P1; pi-product.test.ts pins it now. Whether the model re-dispatches once is
   // guidance: V16 P2 manual review and V16-4 observation.
 });
 
@@ -594,12 +594,13 @@ describe('V9-3 Recovery Critic artifact.read of an unpublished resource', () => 
   it('the Critic may read artifacts but neither publish nor run anything: by effective permission and at the host', async () => {
     const config = readProductConfig();
     expect(agentPermission(config, 'recovery-critic', 'ctf_artifact_read')).toBe('allow');
-    for (const tool of ['ctf_artifact_publish', 'ctf_package_publish', 'ctf_job_run', 'ctf_http_request']) expect(agentPermission(config, 'recovery-critic', tool), tool).not.toBe('allow');
+    for (const tool of ['ctf_artifact_publish', 'ctf_package_publish', 'ctf_job_run', 'ctf_http_request', 'bash', 'subagent']) expect(agentPermission(config, 'recovery-critic', tool), tool).not.toBe('allow');
     const f = criticFixture({ ids: ['X'] });
     expect(internalsOf(f.service).options.budget).not.toHaveProperty('allowCriticSettledOutputRead');
     await f.critic();
     await expect(f.service.handle('critic', 'tool.before', { tool: 'ctf_artifact_read', callID: 'b-read', args: {} })).resolves.toMatchObject({ allowed: true });
-    for (const tool of ['ctf_artifact_publish', 'ctf_job_run'])
+    // `bash` 與 `subagent` 是引擎層的原生名稱：控制面一樣要拒絕 Critic，不能只靠 session 的工具清單。
+    for (const tool of ['ctf_artifact_publish', 'ctf_job_run', 'bash', 'subagent'])
       await expect(f.service.handle('critic', 'tool.before', { tool, callID: `b-${tool}`, args: {} }), tool).rejects.toThrow('tool not permitted');
   });
 });

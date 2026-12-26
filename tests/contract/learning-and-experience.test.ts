@@ -1,23 +1,73 @@
 // Learning and experience contracts (V17-P7): episode learning lifecycle, mechanical source selection and relaxed
-// output bounds, R8 unknown-key tolerance / model-derived output cap, the persistent
-// experience store and the process / experience host tools. Synthetic trajectories only; the managed OpenCode start is
-// mocked (one file-level vi.mock shared by both learning suites) and every case owns its temporary roots through its
-// own cleanup registry.
+// output bounds, R8 unknown-key tolerance / model-derived output cap, the Pi learning worker wiring, the persistent
+// experience store and the process / experience host tools. Synthetic trajectories only; the managed Pi start is
+// mocked (one file-level vi.mock shared by all learning suites; the real worker runs in pi-learning.test.ts) and every
+// case owns its temporary roots through its own cleanup registry.
 import {describe,it,expect,vi,beforeEach} from 'vitest';
 import {createHash} from 'node:crypto';
-import {join} from 'node:path';
+import {readFile} from 'node:fs/promises';
+import {join,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 const calls=vi.hoisted(()=>({start:vi.fn()}));
-vi.mock('@ctf/opencode-bridge',async importOriginal=>({...await importOriginal<object>(),startManagedOpenCode:calls.start}));
+vi.mock('@ctf/pi-bridge',async importOriginal=>({...await importOriginal<object>(),startManagedPi:calls.start}));
+import {parseModelRef,translatePiConfig,type LoadedPiConfig,type PiHostExtensionModule,type PiHostExtensionRuntime,type StartManagedPiOptions} from '@ctf/pi-bridge';
+import {createControlClient} from '../../apps/pi-extension/src/control-client.js';
+import {createPiHostExtension} from '../../apps/pi-extension/src/learning.js';
+import {startControlRpc} from '../../apps/launcher/src/control-rpc.js';
 import {learnEpisodes,prepareEpisodeInput,modelOutputLimit,decodeLearningResponse} from '../../apps/launcher/src/episode-learning.js';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import {familyKey} from '../../apps/launcher/src/experience/episode-source.js';
-import {createPluginHarness,hostPluginOptions} from './helpers/v2-plugin-test-harness.js';
 import {useTempCleanup} from './helpers/temp-cleanup.js';
 import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 import { internalsOf } from './helpers/control-service-internals.js';
+import { fakeManagedPi } from './helpers/pi-launch-fixture.js';
 
 const temp=useTempCleanup();
 beforeEach(()=>{calls.start.mockReset();});
+
+// ---------------------------------------------------------------- Pi learning fixtures
+
+/** 外部 Pi 設定（迴路 provider、合成金鑰），和正式流程走同一個 `translatePiConfig`；`maxTokens: null` 表示不宣告。 */
+function learningConfig({model='local/script#high',reasoning=true,maxTokens=8000,thinkingLevelMap,extra={}}:{model?:string;reasoning?:boolean;maxTokens?:number|null;thinkingLevelMap?:Record<string,string|null>;extra?:Record<string,unknown>}={}) {
+ return translatePiConfig({model,providers:{local:{api:'openai-completions',baseUrl:'http://127.0.0.1:1/v1',apiKey:'$LEARN_KEY',compat:{supportsStore:false,thinkingFormat:'deepseek',supportsReasoningEffort:false},
+  models:{script:{reasoning,contextWindow:100_000,...(maxTokens===null?{}:{maxTokens}),...(thinkingLevelMap?{thinkingLevelMap}:{})},'b/c':{contextWindow:100_000,maxTokens:12000}}}},...extra},{LEARN_KEY:'synthetic-key'});
+}
+/** 第 n 個請求的回覆：Pi 正規化訊息裡學習用得到的欄位（`output` 已扣除 reasoning；沒回報用量時沒有 `tokens`）。 */
+interface Answer {text:string;finish?:string;error?:{name:string;data:{message?:string;statusCode?:number}};tokens?:{input:number;output:number;reasoning:number}}
+const answer=(text:string,over:Partial<Answer>={}):Answer=>({finish:'stop',tokens:{input:10,output:10,reasoning:0},...over,text});
+interface Turn {options:StartManagedPiOptions;sessionID:string;host:PiHostExtensionRuntime}
+/**
+ * 受管 Worker 的替身：和 Worker 一樣依 `extensionModulePath` 載入 extension，用它的 port 向學習控制面送訊與取得
+ * 准入。`delivered`／`admitted` 是兩步之間與之後插入的動作。
+ */
+function fakeWorker(answers:(turn:number)=>Answer,hooks:{delivered?:(turn:Turn)=>unknown;admitted?:(turn:Turn)=>unknown;closeError?:Error}={}) {
+ const seen={options:[] as StartManagedPiOptions[],prompts:[] as string[],limits:[] as number[],admitNos:[] as number[],created:0,closed:0};
+ calls.start.mockImplementation(async(options:StartManagedPiOptions)=>{
+  seen.options.push(options);
+  const {createPiHostExtension:create}=await import(options.extensionModulePath) as PiHostExtensionModule;
+  const agents=new Map<string,string>(),turns=new Map<string,number>(),{providerID,modelID}=parseModelRef(options.config.model);
+  const host=create({...options.extension,sessionHooks:{agentOf:id=>agents.get(id),activeAssistantMessageID:()=>undefined},subagentPort:{dispatch:async()=>{throw new Error('unused');}}});
+  return fakeManagedPi({session:{
+   create:async(input:{agent:string})=>{const id=`ses_${++seen.created}`;agents.set(id,input.agent);return {data:{id}};},
+   promptAsync:async({sessionID,agent,messageID,parts}:{sessionID:string;agent:string;messageID:string;parts:Array<{type:'text';text:string}>})=>{
+    turns.set(sessionID,seen.prompts.push(parts[0]!.text)-1);
+    await host.messagePort.onIncomingMessage(sessionID,{agent,messageID,parts,synthetic:false});
+    await hooks.delivered?.({options,sessionID,host});
+    const admission=await host.gatePort.beforeModelCall(sessionID,{requestKind:'primary',attempt:0,providerID,modelID,messageID,requestMessageIDs:[messageID],engineMaxTokens:100_000,requestMaxTokensObserved:100_000});
+    seen.admitNos.push(admission.admitNo);seen.limits.push(admission.maxOutputTokens);
+    await hooks.admitted?.({options,sessionID,host});
+    return {data:{id:messageID}};
+   },
+   messages:async({sessionID}:{sessionID:string})=>{
+    const turn=turns.get(sessionID)!,{text,finish,error,tokens}=answers(turn);
+    return {compactions:[],omitted:[],data:[{info:{id:`msg_reply${turn}`,sessionID,role:'assistant',time:{created:1,completed:2},...(finish!==undefined?{finish}:{}),...(error?{error}:{}),...(tokens?{tokens:{...tokens,cache:{read:0,write:0}}}:{})},
+     parts:[{type:'reasoning',text:'reasoning is not part of the reply'},{type:'text',text}]}]};
+   },
+  }},{close:async()=>{seen.closed++;if(hooks.closeError)throw hooks.closeError;}});
+ });
+ return seen;
+}
+const controlOf=({extension}:StartManagedPiOptions)=>createControlClient({controlUrl:new URL(extension.controlUrl),controlToken:extension.controlToken});
 
 // ---------------------------------------------------------------- episode learning (episode-learning)
 
@@ -25,7 +75,7 @@ describe('learning lifecycle',()=>{
  it('old profile without learning budget and explicit stop persist inputs but never start a provider',async()=>{
   const root=temp.tempDir('learning-lifecycle-'),store=new ExperienceStore(join(root,'memory.sqlite'));
   const e=store.saveDraft({run_id:'A',challenge_id:'X',outcome:'unknown',outcome_ref:'unknown submission',end_reason:'deadline',input:{sources:[{ref:'x',content:'persist me'}]}});
-  const options={store,episodes:[e],directory:join(root,'learning'),config:{model:'fake/model'},environment:{}};
+  const options={store,episodes:[e],directory:join(root,'learning'),config:learningConfig()};
   expect(await learnEpisodes(options)).toMatchObject({status:'pending',reason:'learning budget not configured',requests:0});
   expect(await learnEpisodes({...options,budget:{maxObservableTokens:100,wallClockMs:1000},explicitStop:true})).toMatchObject({status:'pending',reason:'explicit stop',requests:0});
   expect(calls.start).not.toHaveBeenCalled();store.close();const reopened=new ExperienceStore(join(root,'memory.sqlite'));expect(reopened.getEpisode(e.episode_id)!.input.sources[0].content).toBe('persist me');reopened.close();
@@ -33,29 +83,24 @@ describe('learning lifecycle',()=>{
  it('unknown prior receipt is not automatically retried',async()=>{
   const root=temp.tempDir('learning-unknown-'),store=new ExperienceStore(join(root,'memory.sqlite'));
   const e=store.saveDraft({run_id:'A',challenge_id:'X',outcome:'unsolved',outcome_ref:[],end_reason:'completed',input:{sources:[]}});e.episode_status='unknown';e.requests=[{state:'unknown',sessionID:'old'}];store.saveEpisode(e);
-  expect(await learnEpisodes({store,episodes:[e],directory:join(root,'learning'),config:{model:'fake/model'},environment:{},budget:{maxObservableTokens:10000,wallClockMs:1000}})).toMatchObject({status:'no_pending',requests:0});expect(calls.start).not.toHaveBeenCalled();store.close();
+  expect(await learnEpisodes({store,episodes:[e],directory:join(root,'learning'),config:learningConfig(),budget:{maxObservableTokens:10000,wallClockMs:1000}})).toMatchObject({status:'no_pending',requests:0});expect(calls.start).not.toHaveBeenCalled();store.close();
  });
 });
 
 function configuredFixture() {
  const root=temp.tempDir('learning-rpc-'),store=new ExperienceStore(join(root,'memory.sqlite'));
  const e=store.saveDraft({run_id:'A',challenge_id:'X',outcome:'unknown',outcome_ref:['unknown receipt'],end_reason:'completed',input:{sources:[{ref:'execution:1',content:'SQL_FAILED'}],experience_refs:[]}});
- return {store,e,options:{store,episodes:[e],directory:join(root,'learning'),config:{model:'local/script'},environment:{},budget:{maxObservableTokens:20000,wallClockMs:3000}}};
+ return {store,e,options:{store,episodes:[e],directory:join(root,'learning'),config:learningConfig(),budget:{maxObservableTokens:20000,wallClockMs:3000}}};
 }
 it('persists unknown receipt and refuses to repeat it after restart',async()=>{
  const {store,e,options}=configuredFixture();let admissions=0;
- calls.start.mockImplementation(async(input:any)=>{
-  const plugin=createPluginHarness(hostPluginOptions(input.config));
-  return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{
-   const output={maxOutputTokens:4096};await (output.maxOutputTokens=(await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u1',maxTokens:output.maxOutputTokens})).options.maxTokens!);admissions++;throw new Error('lost response after admission');
-  }}}};
- });
+ fakeWorker(()=>answer(''),{admitted:()=>{admissions++;throw new Error('lost response after admission');}});
  const r=await learnEpisodes(options);expect(r.requests).toBe(1);expect(admissions).toBe(1);expect(store.getEpisode(e.episode_id)!.episode_status).toBe('unknown');
  const saved=store.getEpisode(e.episode_id)!;expect(saved.requests[0].state).toBe('unknown');expect(await learnEpisodes({...options,episodes:[saved]})).toMatchObject({status:'no_pending',requests:0});expect(calls.start).toHaveBeenCalledTimes(1);store.close();
 });
 it('budget too small never admits a request and leaves trusted outcome intact',async()=>{
- const {store,e,options}=configuredFixture();calls.start.mockResolvedValue({close:async()=>{},client:{session:{create:vi.fn(()=>{throw new Error('must not create a request');})}}});
- const r=await learnEpisodes({...options,budget:{maxObservableTokens:1,wallClockMs:3000}});expect(r.requests).toBe(0);expect(store.getEpisode(e.episode_id)).toMatchObject({episode_status:'budget_exhausted',outcome:'unknown',lesson_status:'pending'});store.close();
+ const {store,e,options}=configuredFixture();const seen=fakeWorker(()=>answer(''));
+ const r=await learnEpisodes({...options,budget:{maxObservableTokens:1,wallClockMs:3000}});expect(r.requests).toBe(0);expect(seen.created).toBe(0);expect(store.getEpisode(e.episode_id)).toMatchObject({episode_status:'budget_exhausted',outcome:'unknown',lesson_status:'pending'});store.close();
 });
 
 it('binds host final judge alongside inconclusive verifier and validates only presented sources',async()=>{
@@ -70,12 +115,7 @@ it('binds host final judge alongside inconclusive verifier and validates only pr
 
 it.each(['length','tool-calls',undefined])('retains finish=%s response and usage, never parses it as complete or creates lessons',async(finish)=>{
  const {store,e,options}=configuredFixture();
- calls.start.mockImplementation(async(input:any)=>{
-  const plugin=createPluginHarness(hostPluginOptions(input.config));
-  return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{
-   await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u1',maxTokens:4096});
-  },messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish,tokens:{input:10,output:3073,reasoning:1023}},parts:[{type:'text',text:'{"summary":"valid JSON must still fail"}'}]}]})}}};
- });
+ fakeWorker(()=>answer('{"summary":"valid JSON must still fail"}',{finish,tokens:{input:10,output:3073,reasoning:1023}}));
  const r=await learnEpisodes(options),saved=store.getEpisode(e.episode_id)!;
  expect(r.requests).toBe(1);expect(saved.episode_status).toBe('failed');expect(saved.lesson_status).toBe('pending');expect(saved.content).toBeNull();expect(saved.requests[0]).toMatchObject({state:'received',finish:finish??null,usage:{output:3073,reasoning:1023},response:{text:'{"summary":"valid JSON must still fail"}'}});expect(store.search({query:'valid'}).results).toEqual([]);store.close();
 });
@@ -165,9 +205,7 @@ it('host fills source_range over the complete trajectory and keeps drafts idempo
  store.close();
 });
 
-function scripted(response:any){
- calls.start.mockImplementation(async(input:any)=>{const plugin=createPluginHarness(hostPluginOptions(input.config));return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u1',maxTokens:4096});},messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish:'stop',tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(response)}]}]})}}};});
-}
+const scripted=(response:any)=>fakeWorker(()=>answer(JSON.stringify(response)));
 const step=(r:string)=>({stage:'recon',action:'a',observation:'o',reason:'r',source_refs:[r]});
 it.each([
  ['ref outside provided sources',[{text:'403 on empty form',source_refs:['recon:omitted']}],'unbound episode'],
@@ -225,10 +263,8 @@ it('drops single-step families before multi-step ones when excerpts overflow',as
 });
 
 // r17: bounds relaxed per design §7 (summary 1,200; tags/failed/unresolved 12; other strings 600; lesson arrays 8, strings 600).
-function sequenced(responses:any[],finish='stop'){
- let i=-1;
- calls.start.mockImplementation(async(input:any)=>{const plugin=createPluginHarness(hostPluginOptions(input.config));return {close:async()=>{},client:{session:{create:async()=>({data:{id:'s1'}}),promptAsync:async()=>{i++;await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u'+i,maxTokens:4096});},messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish,tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(responses[Math.min(i,responses.length-1)])}]}]})}}};});
-}
+/** Scripted replies in order; `limits` records the output limit each request was admitted with and `created` the sessions. */
+const sequenced=(responses:any[],finish='stop')=>fakeWorker(turn=>answer(JSON.stringify(responses[Math.min(turn,responses.length-1)]),{finish}));
 async function boundsFixture(){
  const {prepareEpisodeInput}=await import('../../apps/launcher/src/episode-learning.js');const f=configuredFixture();
  f.e.input.sources=[fam(1,'http.request',{method:'GET',url:'https://app.example.test/a'},403)];
@@ -239,8 +275,7 @@ describe('relaxed learning output bounds (r17)',()=>{
  it('accepts a 1,000-char summary, 10 tags and a lesson with 8-item arrays; both prompts state the new limits',async()=>{
   const f=await boundsFixture();const ep={summary:'s'.repeat(1000),tech_tags:Array.from({length:10},(_,i)=>'t'+i),steps:[step(f.first)],failed_paths:[],unresolved:[],experience_refs:[]};
   const lesson={lessons:[{title:'t',tags:['a'],when:'w'.repeat(600),steps:Array(8).fill('x'.repeat(600)),checks:['c'],avoid:['a'],limits:['l']}]};
-  const prompts:string[]=[];sequenced([ep,lesson]);
-  const inner=calls.start.getMockImplementation()!;calls.start.mockImplementation(async(input:any)=>{const h:any=await inner(input);const pa=h.client.session.promptAsync;h.client.session.promptAsync=async(a:any)=>{prompts.push(JSON.stringify(a));return pa(a);};return h;});
+  const {prompts}=sequenced([ep,lesson]);
   await learn(f);
   const saved=f.store.getEpisode(f.e.episode_id)!;expect(saved.error??null).toBeNull();expect(saved.content!.summary).toHaveLength(1000);expect(saved.lesson_status).not.toBe('failed');
   expect(prompts[0]).toContain('1,200');expect(prompts[0]).not.toContain('at most 400');expect(prompts.at(-1)).toContain('at most 8 items');expect(prompts.at(-1)).toContain('at most 600');
@@ -267,25 +302,17 @@ describe('relaxed learning output bounds (r17)',()=>{
 // `step` is the episode-learning helper above (identical definition).
 
 const lessonBody=(extra:any={})=>({title:'t',tags:['a'],when:'w',steps:['s'],checks:['c'],avoid:['a'],limits:['l'],...extra});
-function learningFixture(model='local/script',providers?:any) {
+function learningFixture(config:LoadedPiConfig=learningConfig()) {
  const root=temp.tempDir('learning-r8-'),store=new ExperienceStore(join(root,'memory.sqlite'));
  const e=store.saveDraft({run_id:'A',challenge_id:'X',outcome:'unknown',outcome_ref:['unknown receipt'],end_reason:'completed',input:{sources:[{ref:'recon:1',content:{id:1,sequence:1,kind:'tool',tool:'http.request',status:'completed',args_json:{method:'GET',url:'https://app.example.test/a'},result_json:{status:403}}}],experience_refs:[]}});
  const first=(prepareEpisodeInput(e) as any).sources[0].ref as string;
- return {root,store,e,first,options:{store,episodes:[e],directory:join(root,'learning'),config:{model,...(providers?{provider:providers}:{})} as any,environment:{},budget:{maxObservableTokens:100000,wallClockMs:3000}}};
-}
-/** Scripted replies in order; records the output limit each request was admitted with and how many sessions were created. */
-function script(responses:any[],finish='stop') {
- const seen={limits:[] as number[],created:0};let i=-1;
- calls.start.mockImplementation(async(input:any)=>{const plugin=createPluginHarness(hostPluginOptions(input.config));return {close:async()=>{},client:{session:{create:async()=>{seen.created++;return {data:{id:'s1'}};},promptAsync:async()=>{
-  i++;const out:any={maxOutputTokens:1e9};await (out.maxOutputTokens=(await plugin.context({sessionID:'s1',agent:'reference',model:{providerID:'local',id:'script'},messageID:'u'+i,maxTokens:out.maxOutputTokens})).options.maxTokens!);seen.limits.push(out.maxOutputTokens);
- },messages:async()=>({data:[{info:{role:'assistant',time:{completed:1},finish,tokens:{input:10,output:10,reasoning:0}},parts:[{type:'text',text:JSON.stringify(responses[Math.min(i,responses.length-1)])}]}]})}}};});
- return seen;
+ return {root,store,e,first,options:{store,episodes:[e],directory:join(root,'learning'),config,budget:{maxObservableTokens:100000,wallClockMs:3000}}};
 }
 const ep=(first:string,extra:any={})=>({summary:'s',tech_tags:[],steps:[step(first)],failed_paths:[],unresolved:[],experience_refs:[],...extra});
 
 describe('A: keys outside the schema are dropped and named; everything else still rejected',()=>{
  it('accepts lessons carrying title_note:null, stores only schema fields, reports the dropped keys',async()=>{
-  const f=learningFixture();script([ep(f.first),{lessons:[lessonBody({title_note:null}),lessonBody({title:'u',title_note:null})]}]);
+  const f=learningFixture();sequenced([ep(f.first),{lessons:[lessonBody({title_note:null}),lessonBody({title:'u',title_note:null})]}]);
   const r=await learnEpisodes(f.options),saved=f.store.getEpisode(f.e.episode_id)!;
   expect(saved.lesson_status).toBe('completed');expect(saved.lesson_ids).toHaveLength(2);expect(r.status).toBe('completed');
   expect(r.episodes[0].dropped_keys.lesson).toEqual(['lessons.0.title_note','lessons.1.title_note']);
@@ -296,7 +323,7 @@ describe('A: keys outside the schema are dropped and named; everything else stil
   f.store.close();
  });
  it('drops extra keys in episode top level, steps and failed_paths/unresolved objects',async()=>{
-  const f=learningFixture();script([{...ep(f.first,{failed_paths:[{text:'x',source_refs:[f.first],confidence:1}],unresolved:[{text:'y',source_refs:[f.first],why:null}]}),mood:'ok',steps:[{...step(f.first),note:null}]},{lessons:[]}]);
+  const f=learningFixture();sequenced([{...ep(f.first,{failed_paths:[{text:'x',source_refs:[f.first],confidence:1}],unresolved:[{text:'y',source_refs:[f.first],why:null}]}),mood:'ok',steps:[{...step(f.first),note:null}]},{lessons:[]}]);
   await learnEpisodes(f.options);const saved=f.store.getEpisode(f.e.episode_id)!;
   expect(saved.episode_status).toBe('completed');expect(JSON.stringify(saved.content)).not.toMatch(/mood|note|confidence|why/);
   expect(saved.requests[0].dropped_keys.sort()).toEqual(['failed_paths.0.confidence','mood','steps.0.note','unresolved.0.why']);f.store.close();
@@ -307,11 +334,11 @@ describe('A: keys outside the schema are dropped and named; everything else stil
   ['over bounds',{lessons:[lessonBody({tags:Array(9).fill('a'),title_note:null})]}],
   ['4 lessons',{lessons:Array(4).fill(lessonBody())}],
  ])('still rejects a lesson reply with %s',async(_n,reply)=>{
-  const f=learningFixture();script([ep(f.first),reply]);await learnEpisodes(f.options);
+  const f=learningFixture();sequenced([ep(f.first),reply]);await learnEpisodes(f.options);
   const saved=f.store.getEpisode(f.e.episode_id)!;expect(saved.lesson_status).toBe('failed');expect(saved.lesson_ids).toEqual([]);expect(f.store.db.prepare('SELECT 1 FROM lessons').all()).toEqual([]);f.store.close();
  });
  it('still rejects an episode missing a required field even with extra keys',async()=>{
-  const f=learningFixture();const {summary:_s,...rest}=ep(f.first);script([{...rest,extra:1}]);await learnEpisodes(f.options);
+  const f=learningFixture();const {summary:_s,...rest}=ep(f.first);sequenced([{...rest,extra:1}]);await learnEpisodes(f.options);
   expect(f.store.getEpisode(f.e.episode_id)).toMatchObject({episode_status:'failed',content:null});f.store.close();
  });
  it('stored schemas stay strict',()=>{
@@ -323,7 +350,7 @@ describe('dropped key names are model-chosen: redacted and bounded',()=>{
  it('redacts, truncates names and caps the list',async()=>{
   const f=learningFixture(),secret=['sk','synthetic-secret-0001'].join('-');f.store.addRedactions([secret]);
   const extras:any={};extras[`k_${secret}`]=1;extras['n'.repeat(300)]=1;for(let i=0;i<40;i++)extras['x'+i]=1;
-  script([{...ep(f.first),...extras},{lessons:[]}]);
+  sequenced([{...ep(f.first),...extras},{lessons:[]}]);
   await learnEpisodes(f.options);const d=f.store.getEpisode(f.e.episode_id)!.requests[0].dropped_keys as string[];
   expect(JSON.stringify(d)).not.toContain(secret);expect(d).toHaveLength(33);expect(d.some(k=>k.endsWith('[truncated]')&&k.length<=128+12)).toBe(true);expect(d.at(-1)).toBe('[10 more dropped]');
   expect(d.every(k=>k.length<=140)).toBe(true);f.store.close();
@@ -341,46 +368,219 @@ describe('learning reply with a prose preamble',()=>{
 
 describe('report carries the learning finish reason',()=>{
  it('reports finish=length and failed episode status when the reply is cut',async()=>{
-  const f=learningFixture();script([ep(f.first)],'length');const r=await learnEpisodes(f.options);
+  const f=learningFixture();sequenced([ep(f.first)],'length');const r=await learnEpisodes(f.options);
   expect(r.episodes[0].episode_status).toBe('failed');expect(r.episodes[0].finish).toBe('length');f.store.close();
  });
 });
 
 describe('B: output cap comes from the model config',()=>{
- const providers=(output:number)=>({local:{models:{script:{limit:{context:100000,output}}}}});
- it('reads limit.output, falls back to a default when absent',()=>{
-  expect(modelOutputLimit({model:'local/script',provider:providers(8000)} as any)).toBe(8000);
-  expect(modelOutputLimit({model:'local/script'} as any)).toBe(8000);
-  expect(modelOutputLimit({model:'a/b/c',provider:{a:{models:{'b/c':{limit:{output:12000}}}}}} as any)).toBe(12000);
+ const capped=(maxTokens:number)=>learningFixture(learningConfig({maxTokens}));
+ it('reads the registered maxTokens, falls back to a default when the model declares none',()=>{
+  expect(modelOutputLimit(learningConfig())).toBe(8000);
+  expect(modelOutputLimit(learningConfig({model:'local/b/c'}))).toBe(12000);
+  expect(modelOutputLimit({...learningConfig(),providers:{}})).toBe(8000);
+  // 只認自有鍵；缺值以外的非法值（0、壞的引用、沒有設定）同樣回到後備值。
+  for(const model of ['local/absent','local/toString','toString/script','bad'])expect(modelOutputLimit({...learningConfig(),model}),model).toBe(8000);
+  const zero=learningConfig(),local=zero.providers.local!;
+  expect(modelOutputLimit({...zero,providers:{local:{...local,registration:{...local.registration,models:local.registration.models!.map(m=>({...m,maxTokens:0}))}}}})).toBe(8000);
+  expect(modelOutputLimit(null as never)).toBe(8000);
+  // translatePiConfig 會替缺省的 maxTokens 補上 Pi 的預設值，正式流程因此走不到上面的後備值。
+  expect(modelOutputLimit(learningConfig({maxTokens:null}))).toBe(16384);
  });
- it('admits requests with maxOutputTokens=limit.output when the budget allows, and shrinks under a tight budget',async()=>{
-  let f=learningFixture('local/script',providers(8000));let seen=script([ep(f.first),{lessons:[]}]);await learnEpisodes(f.options);expect(seen.limits).toEqual([8000,8000]);f.store.close();
-  f=learningFixture('local/script',providers(16000));seen=script([ep(f.first),{lessons:[]}]);await learnEpisodes(f.options);expect(seen.limits).toEqual([16000,16000]);f.store.close();
-  f=learningFixture('local/script',providers(8000));seen=script([ep(f.first),{lessons:[]}]);
+ it('admits requests with maxOutputTokens=maxTokens when the budget allows, and shrinks under a tight budget',async()=>{
+  let f=capped(8000);let seen=sequenced([ep(f.first),{lessons:[]}]);await learnEpisodes(f.options);expect(seen.limits).toEqual([8000,8000]);f.store.close();
+  f=capped(16000);seen=sequenced([ep(f.first),{lessons:[]}]);await learnEpisodes(f.options);expect(seen.limits).toEqual([16000,16000]);f.store.close();
+  f=capped(8000);seen=sequenced([ep(f.first),{lessons:[]}]);
   const r=await learnEpisodes({...f.options,budget:{maxObservableTokens:9000,wallClockMs:3000}});
   expect(seen.limits[0]).toBeLessThan(8000);expect(seen.limits[0]).toBeGreaterThanOrEqual(256);expect(r.requests).toBeGreaterThanOrEqual(1);f.store.close();
  });
  it('budget below the floor still reports learning budget exhausted without a request',async()=>{
-  const f=learningFixture('local/script',providers(8000));const seen=script([ep(f.first)]);
+  const f=capped(8000);const seen=sequenced([ep(f.first)]);
   await learnEpisodes({...f.options,budget:{maxObservableTokens:100,wallClockMs:3000}});
   expect(seen.created).toBe(0);expect(f.store.getEpisode(f.e.episode_id)).toMatchObject({episode_status:'budget_exhausted'});f.store.close();
  });
  it('refuses before any request when the model limit is below what a bounded reply needs',async()=>{
-  const f=learningFixture('local/script',providers(4096));const seen=script([ep(f.first)]);const r=await learnEpisodes(f.options);
+  const f=capped(4096);const seen=sequenced([ep(f.first)]);const r=await learnEpisodes(f.options);
   const saved=f.store.getEpisode(f.e.episode_id)!;expect(r.requests).toBe(0);expect(seen.created).toBe(0);expect(saved.episode_status).toBe('failed');expect(saved.error).toMatch(/output limit 4096 is below/);f.store.close();
  });
  it('finish=length is still fail-closed and not retried',async()=>{
-  const f=learningFixture('local/script',providers(8000));const seen=script([ep(f.first)],'length');const r=await learnEpisodes(f.options);
+  const f=capped(8000);const seen=sequenced([ep(f.first)],'length');const r=await learnEpisodes(f.options);
   expect(r.requests).toBe(1);expect(seen.created).toBe(1);expect(f.store.getEpisode(f.e.episode_id)).toMatchObject({episode_status:'failed',content:null});f.store.close();
  });
  it('a completed episode with a pending lesson sends only the lesson request and keeps its content',async()=>{
-  const f=learningFixture('local/script');script([ep(f.first),{lessons:[{tags:[]}]}]);await learnEpisodes(f.options);
+  const f=learningFixture();sequenced([ep(f.first),{lessons:[{tags:[]}]}]);await learnEpisodes(f.options);
   const failed=f.store.getEpisode(f.e.episode_id)!;expect(failed).toMatchObject({episode_status:'completed',lesson_status:'failed'});
   expect(f.store.getEpisode('missing-id')).toBeUndefined();
   failed.lesson_status='pending';delete failed.error;f.store.saveEpisode(failed);
-  const seen=script([{lessons:[lessonBody({title_note:null})]}]);const r=await learnEpisodes({...f.options,episodes:[failed]});
+  const seen=sequenced([{lessons:[lessonBody({title_note:null})]}]);const r=await learnEpisodes({...f.options,episodes:[failed]});
   expect(r).toMatchObject({status:'completed',requests:1});expect(seen.limits).toHaveLength(1);
   expect(f.store.getEpisode(f.e.episode_id)).toMatchObject({episode_status:'completed',lesson_status:'completed',content:failed.content});f.store.close();
+ });
+});
+
+// ---------------------------------------------------------------- Pi learning worker (WP-5C)
+
+const reportOf=async(directory:string)=>JSON.parse(await readFile(join(directory,'learning-report.json'),'utf8'));
+
+describe('learning thinking level',()=>{
+ it.each([
+  ['#high on a reasoning model','high','local/script#high',true],
+  ['#off on a reasoning model','off','local/script#off',true],
+  ['no variant on a reasoning model','high','local/script',true],
+  ['no variant on a model without reasoning','off','local/script',false],
+ ] as const)('%s runs at thinkingLevel %s',async(_name,level,model,reasoning)=>{
+  const f=learningFixture(learningConfig({model,reasoning}));const seen=sequenced([ep(f.first),{lessons:[]}]);
+  const r=await learnEpisodes(f.options);
+  expect(r).toMatchObject({status:'completed',thinkingLevel:level,requests:2});
+  expect(seen.options[0]!.roles.reference).toMatchObject({thinkingLevel:level});
+  expect(await reportOf(f.options.directory)).toMatchObject({thinkingLevel:level,requests:2});
+  expect(f.store.getEpisode(f.e.episode_id)!.model).toBe(model);
+  f.store.close();
+ });
+ it('refuses a model that disables `high` unless the reference names a level: no Worker, reason recorded',async()=>{
+  const f=learningFixture(learningConfig({model:'local/script',thinkingLevelMap:{high:null}}));const seen=fakeWorker(()=>answer(''));
+  const r=await learnEpisodes(f.options);
+  expect(r).toMatchObject({status:'failed',requests:0,episodes:[]});
+  expect(String(r.error)).toContain('learning model local/script does not support thinking level high; write an explicit #level');
+  expect(r).not.toHaveProperty('thinkingLevel');
+  expect(calls.start).not.toHaveBeenCalled();expect(seen.prompts).toEqual([]);
+  expect(await reportOf(f.options.directory)).toMatchObject({status:'failed',requests:0,error:r.error});
+  const saved=f.store.getEpisode(f.e.episode_id)!;
+  expect(saved).toMatchObject({episode_status:'pending',requests:[],error:r.error});
+  f.store.close();
+ });
+ it.each([
+  ['an explicit #off on a model that disables `high`','local/script#off',{high:null},'off'],
+  ['no variant on a model that disables only another level','local/script',{low:null},'high'],
+ ] as const)('%s runs at thinkingLevel %s',async(_name,model,thinkingLevelMap,level)=>{
+  const f=learningFixture(learningConfig({model,thinkingLevelMap:{...thinkingLevelMap}}));const seen=sequenced([ep(f.first),{lessons:[]}]);
+  expect(await learnEpisodes(f.options)).toMatchObject({status:'completed',thinkingLevel:level,requests:2});
+  expect(seen.options[0]!.roles.reference).toMatchObject({thinkingLevel:level});
+  f.store.close();
+ });
+});
+
+describe('managed learning worker wiring',()=>{
+ it('starts one tool-free worker for the learning role only, on the external config, and closes it',async()=>{
+  const f=learningFixture(learningConfig({extra:{agents:{verifier:{model:'local/b/c'}},disabled_providers:['spare']}}));
+  const seen=sequenced([ep(f.first),{lessons:[]}]);
+  await learnEpisodes(f.options);
+  expect(calls.start).toHaveBeenCalledTimes(1);
+  const options=seen.options[0]!;
+  expect(Object.keys(options.roles)).toEqual(['reference']);
+  expect(options.roles.reference).toMatchObject({name:'reference',mode:'primary',allowedTools:[]});
+  expect(options).toMatchObject({defaultAgent:'reference',retry:{maxRetries:0},extension:{tools:[],skillRoot:resolve(f.options.directory)}});
+  expect(options.extensionModulePath).toBe(fileURLToPath(new URL('../../apps/pi-extension/src/learning.ts',import.meta.url)));
+  expect(options).not.toHaveProperty('stateDir');expect(options).not.toHaveProperty('agentsFile');
+  // 外部設定照用，但解題角色的模型覆寫不帶進來；停用的 provider 仍在准入規則裡。
+  expect(options.config.agents).toEqual({});
+  expect(options.config.model).toBe('local/script#high');
+  expect(options.config.effectiveAllowedModels.providerRules).toContainEqual({action:'provider.use',resource:'spare',effect:'deny'});
+  expect(seen.closed).toBe(1);
+  f.store.close();
+ });
+ it('admits one model request per session for the learning role only and denies every other operation',async()=>{
+  const f=learningFixture(),denials:Record<string,string>={},request={agent:'reference',provider:'local',model:'script',requestKind:'primary'};
+  const probe=async(label:string,call:Promise<unknown>)=>{denials[label]=await call.then(()=>'allowed',(error:Error)=>error.message);};
+  const seen=fakeWorker(turn=>answer(JSON.stringify([ep(f.first),{lessons:[]}][turn])),{
+   delivered:async({options,sessionID})=>{
+    if(sessionID!=='ses_1')return;
+    const control=controlOf(options);
+    await probe('other session',control.call('ses_other','model.call',request));
+    await probe('other agent',control.call(sessionID,'model.call',{...request,agent:'verifier'}));
+    await probe('other model',control.call(sessionID,'model.call',{...request,model:'b/c'}));
+    await probe('other provider',control.call(sessionID,'model.call',{...request,provider:'spare'}));
+    await probe('compaction request',control.call(sessionID,'model.call',{...request,requestKind:'compaction'}));
+    await probe('other agent message',control.call(sessionID,'chat.message',{agent:'verifier'}));
+    await probe('tool',control.call(sessionID,'tool.before',{tool:'bash'}));
+   },
+   admitted:async({options,sessionID})=>{if(sessionID==='ses_1')await probe('second admission',controlOf(options).call(sessionID,'model.call',request));},
+  });
+  const r=await learnEpisodes(f.options);
+  expect(denials).toEqual({'other session':'denied: learning context','other agent':'denied: learning model','other model':'denied: learning model','other provider':'denied: learning model',
+   'compaction request':'denied: learning model','other agent message':'denied: learning context',tool:'denied: learning tools disabled','second admission':'denied: learning budget'});
+  expect(r).toMatchObject({status:'completed',requests:2});
+  expect(seen.admitNos).toEqual([1,1]);
+  // 控制面隨學習結束關閉。
+  await expect(controlOf(seen.options[0]!).call('ses_1','model.call',request)).rejects.toThrow('denied: control unavailable');
+  f.store.close();
+ });
+ it('fails the waiting request on delivery_failed for its session and only warns for other events',async()=>{
+  const f=learningFixture();const warn=vi.spyOn(process,'emitWarning').mockImplementation(()=>{});
+  try{
+   fakeWorker(()=>answer(JSON.stringify(ep(f.first))),{delivered:({options,sessionID})=>{
+    options.onRuntimeEvent!({type:'delivery_failed',sessionID:'ses_other',messageID:'msg_x',error:'unrelated'});
+    options.onRuntimeEvent!({type:'delivery_failed',sessionID,messageID:'msg_x',error:'synthetic rejection'});
+   }});
+   const r=await learnEpisodes(f.options),saved=f.store.getEpisode(f.e.episode_id)!;
+   expect(saved).toMatchObject({episode_status:'unknown',content:null});
+   expect(saved.requests[0]).toMatchObject({state:'unknown',usage:{availability:'unavailable'}});
+   expect(saved.error).toContain('learning delivery failed: synthetic rejection');
+   expect(r.usage.lowerBound).toBe(true);
+   expect(warn.mock.calls).toEqual([['delivery_failed: unrelated','LearningEngine']]);
+  }finally{warn.mockRestore();f.store.close();}
+ });
+ it('records a failed worker start in the report and leaves the episode pending',async()=>{
+  const f=learningFixture();calls.start.mockRejectedValue(new Error('synthetic start failure'));
+  const r=await learnEpisodes(f.options);
+  expect(r).toMatchObject({status:'failed',requests:0,error:'Error: synthetic start failure'});
+  expect(await reportOf(f.options.directory)).toMatchObject({status:'failed',requests:0});
+  expect(f.store.getEpisode(f.e.episode_id)).toMatchObject({episode_status:'pending',requests:[],error:'Error: synthetic start failure'});
+  f.store.close();
+ });
+ it('records only the error name and HTTP status of an errored answer, never the provider text',async()=>{
+  const f=learningFixture();
+  fakeWorker(()=>answer('',{error:{name:'APIError',data:{message:'synthetic provider body echoing the request',statusCode:429}},tokens:undefined}));
+  const r=await learnEpisodes(f.options),saved=f.store.getEpisode(f.e.episode_id)!;
+  expect(saved).toMatchObject({episode_status:'failed',error:'Error: learning assistant failed: APIError (HTTP 429)'});
+  expect(saved.requests[0]).toMatchObject({state:'received',error:{name:'APIError',statusCode:429}});
+  expect(r.episodes[0]).toMatchObject({status:'failed',error:saved.error});
+  expect(JSON.stringify([r,saved,await reportOf(f.options.directory)])).not.toContain('synthetic provider body');
+  f.store.close();
+ });
+ it('keeps the result and still writes the report when closing the worker fails',async()=>{
+  const f=learningFixture();
+  const seen=fakeWorker(turn=>answer(JSON.stringify([ep(f.first),{lessons:[]}][turn])),{closeError:new Error('synthetic close failure')});
+  const r=await learnEpisodes(f.options);
+  expect(seen.closed).toBe(1);
+  expect(r).toMatchObject({status:'completed',requests:2,error:'Error: synthetic close failure'});
+  expect(await reportOf(f.options.directory)).toMatchObject({status:'completed',requests:2,error:'Error: synthetic close failure'});
+  expect(f.store.getEpisode(f.e.episode_id)).toMatchObject({episode_status:'completed',lesson_status:'completed'});
+  // 控制面照樣關閉。
+  await expect(controlOf(seen.options[0]!).call('ses_1','model.call',{})).rejects.toThrow('denied: control unavailable');
+  f.store.close();
+ });
+ it.each([
+  ['an all-zero placeholder',{tokens:{input:0,output:0,reasoning:0}},'completed'],
+  ['an all-zero placeholder with an empty reply',{tokens:{input:0,output:0,reasoning:0},text:''},'failed'],
+  ['unreported usage',{tokens:undefined},'completed'],
+  ['an errored answer that carries tokens',{error:{name:'APIError',data:{message:'synthetic'}}},'failed'],
+ ])('keeps %s unavailable and retains the reservation',async(_name,over,status)=>{
+  const f=learningFixture();
+  fakeWorker(turn=>({...answer(JSON.stringify([ep(f.first),{lessons:[]}][turn])),...over}));
+  const r=await learnEpisodes(f.options),saved=f.store.getEpisode(f.e.episode_id)!;
+  expect(saved.episode_status).toBe(status);
+  expect(saved.usage).toMatchObject({availability:'unavailable',reservedTokens:r.reservedTokens});
+  expect(saved.requests[0]).toMatchObject({state:'received',usage:{availability:'unavailable'}});
+  expect(r.usage).toEqual({availability:'unavailable',input:0,output:0,reasoning:0,lowerBound:true});
+  expect(r.reservedTokens).toBeGreaterThan(8000);
+  f.store.close();
+ });
+});
+
+describe('learning extension boundaries',()=>{
+ it('refuses compaction and tool calls, and a tool-bearing or non-loopback control service',async()=>{
+  const options={controlUrl:'http://127.0.0.1:1',controlToken:'t'.repeat(32),tools:[] as string[],skillRoot:temp.tempDir('learning-ext-'),
+   sessionHooks:{agentOf:()=>undefined,activeAssistantMessageID:()=>undefined},subagentPort:{dispatch:async()=>{throw new Error('unused');}}};
+  const {compactionPort,extensionFactory}=createPiHostExtension(options);
+  await expect(compactionPort.prepareCompaction('ses_1')).rejects.toThrow('denied: compaction disabled');
+  // 假的 ExtensionAPI 只有 `on`：註冊任何工具都會直接拋錯。
+  const handlers:Array<[string,()=>unknown]>=[];void extensionFactory({on:(name:string,handler:()=>unknown)=>{handlers.push([name,handler]);}} as never);
+  expect(handlers.map(([name])=>name)).toEqual(['tool_call']);
+  expect(handlers[0]![1]()).toEqual({block:true,reason:'denied: learning tools disabled'});
+  expect(()=>createPiHostExtension({...options,tools:['bash']})).toThrow('invalid authenticated loopback control service');
+  expect(()=>createPiHostExtension({...options,controlUrl:'http://198.51.100.1:80'})).toThrow('invalid authenticated loopback control service');
+  expect(()=>createPiHostExtension({...options,controlToken:'short'})).toThrow('invalid authenticated loopback control service');
  });
 });
 

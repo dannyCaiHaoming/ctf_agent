@@ -5,14 +5,12 @@ import type {
   VerificationTarget, CriticHistoryProjectionEntry, ChallengeChannelSnapshot, BindingChannelSnapshot, StopBlocker, StopReadiness, ChallengePhase, CandidateReadiness
 } from '../../apps/launcher/src/control-service.js';
 import { coordinatorView, isWorkbookSlotVisibleToRole, workbookView, DISPATCH_REFERENCES_GUIDANCE, DISPATCH_REFERENCES_MAX_BYTES, type DispatchReferenceRole } from '../../apps/launcher/src/workbook.js';
-import {
-  MANAGED_TOOL_NAMES, managedToolId
-} from '../../apps/opencode-plugin/src/index.js';
+import { managedArguments } from '../../apps/pi-extension/src/index.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { messageOf } from './helpers/control-service-harness.js';
 import {
-  acceptsArgs, createPluginHarness, schemaKeys, requiredKeys
-} from './helpers/v2-plugin-test-harness.js';
+  acceptsArgs, schemaKeys, requiredKeys
+} from './helpers/pi-contract-harness.js';
 import { presentedRecords } from './helpers/skill-fixtures.js';
 import { RUN, buildPure, createB3cFixture, entryById, pureRow } from './helpers/dispatch-reference-fixture.js';
 import { internalsOf } from './helpers/control-service-internals.js';
@@ -21,7 +19,6 @@ import { withFocus } from './helpers/tool-description-views.js';
 // V19 Batch 3c (B1): structured challenge.assign focus_ids and host-authoritative dispatch_references.
 // Synthetic data only; no model, no container, no network.
 
-const CONTROL = { controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123' };
 const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); } });
 const makeB3cFixture = (opts?: Parameters<typeof createB3cFixture>[1]) => createB3cFixture(temp, opts);
 
@@ -42,7 +39,6 @@ const EXPECTED_CONTROL_RUNTIME_EXPORTS = [
 // ---------------------------------------------------------------------------------------------------------------
 
 describe('V19 B3c T01: plugin schema and zero-RPC refusal', () => {
-  const plugin = createPluginHarness({ ...CONTROL, tools: [...MANAGED_TOOL_NAMES] });
   it('accepts omitted and valid 1..12 positive safe integer arrays', () => {
     const good = [undefined, [1], [3, 1, 2], Array.from({ length: 12 }, (_, i) => i + 1), [Number.MAX_SAFE_INTEGER], [5, 2, 5]];
     for (const value of good) expect(acceptsArgs('challenge.assign', withFocus(value)), JSON.stringify(value)).toBe(true);
@@ -62,16 +58,10 @@ describe('V19 B3c T01: plugin schema and zero-RPC refusal', () => {
       const args = withFocus(value, explicitUndefined);
       expect(acceptsArgs('challenge.assign', args), JSON.stringify(args)).toBe(false);
     }
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ result: {} }), { status: 200 }));
-    try {
-      for (const [value, explicitUndefined] of bad) {
-        await expect(plugin.toolBefore({
-          tool: managedToolId('challenge.assign'), sessionID: 'root', callID: `bad-${JSON.stringify(value)}`,
-          input: withFocus(value, explicitUndefined)
-        }), JSON.stringify(value)).rejects.toThrow('denied: argument');
-      }
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally { fetchSpy.mockRestore(); }
+    const prepare = managedArguments('challenge.assign');
+    for (const [value, explicitUndefined] of bad) {
+      expect(() => prepare(withFocus(value, explicitUndefined)), JSON.stringify(value)).toThrow('denied: argument');
+    }
   });
 });
 

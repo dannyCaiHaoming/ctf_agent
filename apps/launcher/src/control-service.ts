@@ -1,10 +1,10 @@
 import { ExperienceStore } from './experience-store.js';
 import { classifyChildResult, unknownChildResult } from './child-result.js';
 // Control service (design v1 C): lives in the launcher process, owns the session binding table, the run budget
-// ledger, the role capability table and the stop sequence. The product plugin inside OpenCode only forwards hook
+// ledger, the role capability table and the stop sequence. The host extension inside the Pi worker only forwards hook
 // events here and obeys the reply. Every failure path is a denial; denial messages are fixed short codes and never
-// contain words OpenCode could classify as retryable.
-import { isModelAllowedByConfig, type NormalizedCompaction } from '@ctf/opencode-bridge';
+// contain words the engine could classify as retryable.
+import { isModelAllowedByConfig, type NormalizedCompaction } from '@ctf/pi-bridge';
 import { INTAKE_TOOLS, listChallenges, readMaterial } from './intake-tools.js';
 import { HttpRefused } from './http-tools.js';
 import { HttpLedger } from './http-ledger.js';
@@ -293,7 +293,7 @@ export class ControlService {
       firstSeenAt: fact.firstSeenAt, confirmedAt: fact.confirmedAt, ...(change.clearedAt === undefined ? {} : { clearedAt: change.clearedAt }) });
   }
 
-  /** V3 §2.1.2: sanitized plugin lifecycle fact; bound sessions only. */
+  /** V3 §2.1.2: sanitized extension lifecycle fact; bound sessions only. */
   private modelEvent(sessionID: string, body: Record<string, unknown>): void {
     if (!this.bindings.has(sessionID)) return;
     const event = parseModelEvent(body);
@@ -450,12 +450,12 @@ export class ControlService {
       });
       const result = prepared && typeof prepared === 'object' && 'execute' in prepared ? await (prepared as Outside).execute() : prepared;
       await this.recorder.recordProcess(binding, operation, body, 'completed', result);
-      // Admission-time observation only (what chat.params reported), not upstream completion or billing; the plugin still gets `result` unchanged.
+      // Admission-time observation only (what the request gate reported), not upstream completion or billing; the extension still gets `result` unchanged.
       this.record(sessionID, operation, true, undefined, operation === 'model.call' ? { ...(result as Record<string, unknown>),
         hostProjectionBytes: this.usage.admissionProjectionBytesOf((result as { admitNo: number }).admitNo) ?? 0,
         observedProvider: typeof body.provider === 'string' && body.provider ? body.provider : null,
         observedModel: typeof body.model === 'string' && body.model ? body.model : null,
-        // V19 A1: only a legal kind sent by the plugin is recorded; an old RPC keeps its exact pre-V19 audit shape (no `unknown` invented here).
+        // V19 A1: only a legal kind sent by the extension is recorded; an old RPC keeps its exact pre-V19 audit shape (no `unknown` invented here).
         ...(resolveRequestKind(body.requestKind) !== 'unknown' ? { requestKind: body.requestKind } : {}) } : { tool: body.tool, callID: body.callID, result: 'returned' });
       return result;
     } catch (error) {
@@ -547,7 +547,8 @@ export class ControlService {
         const read = await this.options.client.session.messages({ sessionID: id }, { throwOnError: true, ...(signal ? { signal } : {}) });
         const messages = read.data;
         if (!messages) this.markUsageIncomplete(id);
-        else this.observeUsage(id, messages as Message[], read.compactions ?? []);
+        // 被引擎省略的嘗試只退出結果分類，用量仍併入記帳。
+        else this.observeUsage(id, [...messages, ...(read.omitted ?? [])] as Message[], read.compactions ?? []);
       } catch (error) {
         this.markUsageIncomplete(id);
         this.record(id, 'usage.read', false, 'usage unavailable', String(error));
@@ -584,7 +585,7 @@ export class ControlService {
     this.admitted++;
     const requestMessageIDs = new Set(Array.isArray(body.requestMessageIDs) ? body.requestMessageIDs.filter((id): id is string => typeof id === 'string') : []);
     this.dispatch.consumeNotices(binding.sessionID, requestMessageIDs, this.admitted);
-    // The plugin requires two positive integers: admitNo counts from 1 and the budget check above leaves >= 1 whole token.
+    // The extension requires two positive integers: admitNo counts from 1 and the budget check above leaves >= 1 whole token.
     // V18 WP-P5: a configured role cap only tightens this admission cap, never raises it.
     // V20: a compaction summary that hits a role cap fails the compaction and the whole execution, so only the remaining budget bounds it.
     const tokenRoom = Math.floor(maxObservableTokens - this.observed);
@@ -886,7 +887,7 @@ export class ControlService {
     } };
   }
 
-  /** Audit correlation only: ties the task call to the child session reported by OpenCode, and releases an unconsumed pending slot. */
+  /** Audit correlation only: ties the task call to the child session reported by the engine, and releases an unconsumed pending slot. */
   private toolAfter(sessionID: string, body: Record<string, unknown>): { ok: true } | Outside {
     if (body.tool === 'skill') {
       const callID = typeof body.callID === 'string' ? body.callID : '';
@@ -919,7 +920,7 @@ export class ControlService {
             this.dispatch.finishSyncWait(c); this.dispatch.markSyncDisplayed(c);
             this.dispatch.setSyncFacts(c, unknownChildResult(c.source, localStop.reason));
             this.record(sessionID, 'sync.result', true, undefined, { callID, childID: child, facts: c.facts, localStop, ...(salvage ? { salvage } : {}) });
-            // The existing plugin renders syncDisplay verbatim; no plugin/transport changes are needed.
+            // The host extension renders syncDisplay verbatim; no extension/transport changes are needed.
             if (this.stopReason || this.bindings.get(sessionID)?.state !== 'active' || Date.now() >= this.options.expiresAt) return { ok: true };
             this.solver.recordExecutionContextPressure(execution);
             return { ok: true, syncDisplay: { callID, role: c.role, completeness: 'unknown', reason: localStop.reason,

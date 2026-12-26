@@ -1,0 +1,28 @@
+{
+  "model": "volcano-coding/deepseek-v4-1-flash-261017#high",
+  "agents": {
+    "coordinator": { "model": "volcano-coding/deepseek-v4-1-flash-261017#off" },
+    "domain-solver": { "model": "volcano-coding/deepseek-v4-1-flash-261017#high" },
+    "engineer": { "model": "volcano-coding/deepseek-v4-1-flash-261017#high" },
+    "recovery-critic": { "model": "volcano-coding/deepseek-v4-1-flash-261017#high" },
+    "verifier": { "model": "volcano-coding/deepseek-v4-1-flash-261017#high" },
+    "static-analyst": { "model": "volcano-coding/deepseek-v4-1-flash-261017#high" }
+  },
+  "providers": {
+    "volcano-coding": {
+      "name": "Volcano Ark Coding Plan",
+      "api": "openai-completions",
+      "baseUrl": "https://ark.cn-beijing.volces.com/api/coding/v3",
+      "apiKey": "$ARK_API_KEY",
+      "compat": { "supportsStore": false, "thinkingFormat": "deepseek", "supportsReasoningEffort": false },
+      "models": {
+        "deepseek-v4-1-flash-261017": {
+          "name": "DeepSeek v4.1 Flash",
+          "reasoning": true,
+          "contextWindow": 128000,
+          "maxTokens": 8000
+        }
+      }
+    }
+  }
+}

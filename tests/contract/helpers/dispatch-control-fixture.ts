@@ -20,7 +20,7 @@ export async function makeControlFixture(temp: TempCleanup, options: {
 } = {}) {
   const root = temp.tempDir('mvp1-audit-');
   const workdir = join(root, 'opencode');
-  const skillRoot = join(workdir, 'config', 'opencode', 'skills');
+  const skillRoot = join(workdir, 'config', 'pi', 'skills');
   const materialsDir = join(root, 'workspace', 'X', 'materials');
   const materialsDirY = join(root, 'workspace', 'Y', 'materials');
   await mkdir(workdir, { recursive: true });

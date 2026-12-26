@@ -63,7 +63,7 @@ export function extractPromptUsage(info: UsageInfo): PromptUsage {
   return { availability: 'reported', cacheRead: read, cacheWrite: safeNonNegInt(write) ? write : null, promptTokens: input + read };
 }
 
-/** Closed request kind of an RPC value; anything else (absent, old plugin, free text) is `unknown`. */
+/** Closed request kind of an RPC value; anything else (absent, older sender, free text) is `unknown`. */
 export function resolveRequestKind(raw: unknown): ModelRequestKind {
   return raw === 'primary' || raw === 'compaction' ? raw : 'unknown';
 }
@@ -73,7 +73,7 @@ export interface RequestMaxTokensInput { hostCap?: unknown; requestMaxTokensObse
  * Truth table of the request max-tokens facts. Only a complete observation (`requestMaxTokensObserved === true`, an explicit
  * `engineMaxTokens` value or null, a boolean-or-absent invalid flag, a legal host cap) is trusted; an incomplete or malformed
  * observation is `unobserved`, never guessed. Within a complete observation an explicit invalid flag wins over any engine value
- * (and an illegal engine value is invalid on its own); `effectiveMaxTokens` mirrors the plugin clamp.
+ * (and an illegal engine value is invalid on its own); `effectiveMaxTokens` mirrors the request-gate clamp.
  */
 export function resolveRequestMaxTokens(input: RequestMaxTokensInput): RequestMaxTokensFacts {
   const hostCap = safePositiveInt(input.hostCap) ? input.hostCap : null;

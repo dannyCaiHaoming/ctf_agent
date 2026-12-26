@@ -10,6 +10,9 @@ import { expect } from 'vitest';
 export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 export const SCRIPT = join(REPO, 'tests', 'manual', 'alibaba-batch-config.py');
 export const JS_MAX_SAFE_INTEGER = 9007199254740991;
+/** Placeholders for every variable the shipped Pi examples reference; the loader never reads real credentials here. */
+export const PI_ENV = { VOLCANO_PLAN_BASE_URL: 'http://127.0.0.1:9999/v1', VOLCANO_PLAN_API_KEY: 'synthetic',
+  ARK_API_KEY: 'synthetic', DEEPSEEK_API_KEY: 'synthetic', DASHSCOPE_API_KEY: 'synthetic' };
 
 export const PY_HARNESS = `import argparse, contextlib, importlib.util, io, json, os, re, sys
 from pathlib import Path
@@ -55,7 +58,7 @@ def templates_value(data):
 
 def build_once(data):
     try:
-        config, limits = mod.build_opencode_config_with_meta(
+        config, limits = mod.build_pi_config_with_meta(
             data.get("model"), data.get("role_thinking") or default_thinking(), data.get("output_limit", 32000),
             data.get("agent_models") or {}, data.get("context_limit"), templates=templates_value(data))
         return {"ok": True, "config": config, "model_limits": limits}
@@ -123,13 +126,6 @@ request = decode(json.loads(sys.stdin.read()))
 op = request.get("op")
 if op == "build":
     output = build_once(request)
-elif op == "build_legacy":
-    try:
-        config = mod.build_opencode_config(request["model"], request.get("role_thinking") or default_thinking(),
-                                           request.get("output_limit", 32000), request.get("agent_models") or {})
-        output = {"ok": True, "config": config}
-    except Exception as exc:
-        output = {"ok": False, "error": type(exc).__name__, "reason": str(exc)}
 elif op == "parse_many":
     output = [parse_value(request.get("kind", "context"), raw) for raw in request.get("raws", [])]
 elif op == "generate_many":
@@ -180,10 +176,11 @@ export function limitEntry(limits: Record<string, unknown>, full: string): Recor
   return asRecord(limits[full]);
 }
 
+/** Limits of one model in a generated Pi config, under the batch metadata's names. */
 export function configLimit(config: Record<string, unknown>, provider: string, model: string): Record<string, unknown> {
-  const providers = asRecord(config.provider);
-  const models = asRecord(asRecord(providers[provider]).models);
-  return asRecord(asRecord(models[model]).limit);
+  const providers = asRecord(config.providers);
+  const entry = asRecord(asRecord(asRecord(providers[provider]).models)[model]);
+  return { context: entry.contextWindow, output: entry.maxTokens };
 }
 
 export function jsonFile(path: string): Record<string, unknown> {

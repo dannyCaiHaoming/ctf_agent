@@ -38,18 +38,19 @@ function fixture({ budget = ON as Partial<RunBudget>, ids = ['X'] as readonly st
 
 describe('V14-2B static-analyst is off in four layers', () => {
   it('the product entry is disabled, names no model and allows exactly the read-only tools', () => {
-    const entry = JSON.parse(readFileSync(join(REPO, 'product/opencode/opencode.json'), 'utf8')).agents[ROLE];
+    const entry = JSON.parse(readFileSync(join(REPO, 'product/pi/pi.json'), 'utf8')).roles[ROLE];
     expect(entry.disabled).toBe(true);
     expect(entry).not.toHaveProperty('model');
-    expect(readFileSync(join(REPO, 'product/opencode/agents/static-analyst.md'), 'utf8').split('---')[1]).not.toMatch(/^model:/m);
-    expect(entry.permissions).toEqual([{ action: '*', resource: '*', effect: 'deny' }, ...['doom_loop', 'read', 'skill', 'ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view',
-      'ctf_workspace_diff', 'ctf_artifact_read', 'ctf_experience_search', 'ctf_experience_read'].map(action => ({ action, resource: '*', effect: 'allow' }))]);
+    expect(readFileSync(join(REPO, 'product/pi/agents/static-analyst.md'), 'utf8').split('---')[1]).not.toMatch(/^\s*model:/m);
+    expect([...entry.allowedTools].sort()).toEqual(['ctf_artifact_read', 'ctf_experience_read', 'ctf_experience_search',
+      'ctf_workspace_diff', 'ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view']);
   });
 
   it('the launcher lifts the marker for an exact true only and never changes its input', () => {
-    const agent = { [ROLE]: { disabled: true, permissions: [{ action: '*', resource: '*', effect: 'deny' }] }, recon: { disabled: true } }, before = structuredClone(agent);
+    const allowedTools = ['ctf_workspace_list', 'ctf_workspace_read'];
+    const agent = { [ROLE]: { disabled: true, allowedTools }, recon: { disabled: true, allowedTools: [] } }, before = structuredClone(agent);
     for (const budget of [{}, { allowParallelStaticAnalysis: false }, { allowParallelStaticAnalysis: 'true' as never }]) expect(applyStaticAnalystOptIn(agent, budget)).toEqual(before);
-    expect(applyStaticAnalystOptIn(agent, ON)).toEqual({ [ROLE]: { permissions: [{ action: '*', resource: '*', effect: 'deny' }] }, recon: { disabled: true } });
+    expect(applyStaticAnalystOptIn(agent, ON)).toEqual({ [ROLE]: { allowedTools }, recon: { disabled: true, allowedTools: [] } });
     expect(agent).toEqual(before);
     // A legacy v1 spelling is lifted the same way (never left half-disabled).
     expect(applyStaticAnalystOptIn({ [ROLE]: { disable: true } }, ON)).toEqual({ [ROLE]: {} });
@@ -421,7 +422,7 @@ describe('V14-2B attribution in the progress ledger and the offline diagnostics'
     const run = join(temp.tempDir('v14-analyst-'), 'run');
     for (const sub of ['state', 'evidence']) mkdirSync(join(run, sub), { recursive: true });
     writeFileSync(join(run, 'state/run.json'), JSON.stringify({ runId: 'real', rootSessionId: 'root', status: 'completed', stopReason: 'completed', budget: {},
-      timeline: [{ t: 0, event: 'start' }, { t: Date.now() - startedAt + 100, event: 'opencode_closed' }] }));
+      timeline: [{ t: 0, event: 'start' }, { t: Date.now() - startedAt + 100, event: 'engine_closed' }] }));
     writeFileSync(join(run, 'evidence/completion-results.json'), '[]');
     writeFileSync(join(run, 'evidence/control-audit.json'), JSON.stringify(f.c.audit));
     writeFileSync(join(run, 'progress.jsonl'), lines);

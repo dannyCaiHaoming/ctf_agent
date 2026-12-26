@@ -1,13 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "required": ["profileId", "opencode", "reference", "budget", "os"],
+  "required": ["profileId", "pi", "reference", "budget", "os"],
   "properties": {
     "profileId": { "type": "string", "minLength": 1 },
     "solverMode": { "enum": ["m1"] },
-    "opencode": {
+    "pi": {
       "type": "object", "required": ["configPath"], "additionalProperties": false,
-      "properties": { "configPath": { "type": "string", "minLength": 1 }, "binaryPath": { "type": "string", "minLength": 1 } }
+      "description": "Pi SDK external model config (the packages/pi-bridge pi-config format) shared by the solving engine and the post-run episode learning; the path is relative to the profile. The managed worker is started with the launcher's own Node executable, so there is no binaryPath.",
+      "properties": { "configPath": { "type": "string", "minLength": 1 } }
     },
     "challenges": { "type": "string", "minLength": 1 },
     "solverProfile": {
@@ -67,11 +68,11 @@
         "solverClosureGraceCalls": { "type": "integer", "minimum": 1, "maximum": 20, "description": "V12: model calls still admitted to one domain-solver execution after it entered closure; the next one is refused and the child is stopped, its published results kept. Compaction requests neither use nor hit this limit (V27). Admission-only: an in-flight model call is never interrupted. Absent means no limit." },
         "solverClosureGraceMs": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "V12: wall-clock ms since one domain-solver execution entered closure from which its next model call, a compaction request included, is refused and the child is stopped. Admission-only: an in-flight model call is never interrupted. Absent means no limit." },
         "solverClosureNoCandidateReserveMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (r27): smaller time reserve in ms used while the challenge has no active proposed workbook candidate and no package published in this run. Requires solverClosureReserveMs and must not exceed it (checked by loadReleaseProfile). Absent keeps the single reserve." },
-        "modelRequestTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: wait limit in ms for one model request; overrides every declared provider's OpenCode options.timeout (also false or larger values). Safe integer up to the Node.js timer limit; false is not accepted. Absent keeps the engine default." },
-        "modelHeaderTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: response-header wait limit in ms, passed to OpenCode options.headerTimeout. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
-        "modelStreamIdleTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: stream no-progress limit in ms for the host watchdog, passed to OpenCode options.chunkTimeout. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
+        "modelRequestTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: wait limit in ms for one model request; overrides every declared provider's timeouts.requestMs of the solving engine's Pi config (also false or larger values; post-run learning keeps the config's own timeouts). Safe integer up to the Node.js timer limit; false is not accepted. Absent keeps the config's value or the engine default." },
+        "modelHeaderTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: response-header wait limit in ms; overrides every declared provider's timeouts.headerMs of the solving engine's Pi config. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
+        "modelStreamIdleTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: stream no-progress limit in ms for the host watchdog; also overrides every declared provider's timeouts.streamIdleMs of the solving engine's Pi config. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
         "modelReasoningTimeoutMs": { "type": "integer", "minimum": 10000, "maximum": 2147483647, "description": "V22: longest time in ms one request may stream only reasoning, counted from its first reasoning activity, before it stops as model_stream_stalled (reasoning_timeout). Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile and the control service). Absent means off." },
-        "maxProviderRetries": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V3 design §2.1.1: OpenCode retry attempts tolerated per request before the run stops with provider_error. Absent: 0 when any model timeout is set, otherwise no interception." },
+        "maxProviderRetries": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V3 design §2.1.1: engine retry attempts tolerated per request before the run stops with provider_error. Absent: 0 when any model timeout is set, otherwise no interception." },
         "maxChildReliabilityStops": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V4 design §2.5: model request timeouts, stream stalls or provider errors of non-root child sessions isolated (child stopped, run continues) before such a failure stops the whole run; 0 disables isolation. A root-session failure always stops the run. Absent: 2 when any model timeout or maxProviderRetries is set, otherwise unused." },
         "requireVerification": { "type": "boolean", "description": "V4 design §2.4: true refuses oracle-first completion and requires an independent Verifier result for every trusted submission. Absent or false lets the host admit oracle-first when its deterministic rules hold." },
         "minDispatchRemainingMs": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "V14: least binding time in ms a domain-solver or recovery-critic dispatch (new or resumed) may start with; exactly this much left is allowed. Must be below wallClockMs and below the effective launch deadline (checked by the loader and the launcher). Verifier dispatches and completion.request are exempt. Absent means off." },

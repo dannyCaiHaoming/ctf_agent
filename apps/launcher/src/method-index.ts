@@ -9,7 +9,7 @@ export const METHOD_INDEX_MAX_BYTES = 6144;
 export const KNOWN_SKILL_CATEGORIES = ['web', 'reverse', 'pwn', 'crypto', 'misc', 'mobile', 'general'] as const;
 /** Head length (characters) of a compact `method_index` line. */
 export const COMPACT_HEAD_CHARS = 48;
-/** OpenCode 1.19.3 native `skill` samples `<skill_files>` at 10 entries; keep every Skill at or below this cap. */
+/** 每個 Skill 的參考檔上限。舊引擎的 `skill` 工具只抽樣列出 10 個檔案時訂下；Pi 的 `skill` 工具會全部列出，上限保留以限制清單大小。 */
 export const MAX_SKILL_REFERENCES = 10;
 export const PRIOR_SKILL_NOTE = '上一輪同題同角色曾載入；是否重新載入由你判斷。';
 /**

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Release profiles, the profile schema and the run budget fields (V17-P1). Merged from the capability eval prep (eval-* profiles), V14 budget config validation, the model reliability profile cases and the eval-primary
@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 // startControlRpc, so the cases that do not count starts see the unchanged function.
 const fakeBridge = vi.hoisted(() => ({ start: vi.fn() }));
 const rpcStart = vi.hoisted(() => ({ calls: 0 }));
-vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedOpenCode: fakeBridge.start }));
+vi.mock('@ctf/pi-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedPi: fakeBridge.start }));
 vi.mock('../../apps/launcher/src/control-rpc.js', async importOriginal => {
   const real = await importOriginal<typeof import('../../apps/launcher/src/control-rpc.js')>();
   return { ...real, startControlRpc: (...args: Parameters<typeof real.startControlRpc>) => { rpcStart.calls++; return real.startControlRpc(...args); } };
@@ -24,6 +24,7 @@ import { extractModelContextLimits, launch } from '../../apps/launcher/src/launc
 import { effectiveModelReliability, MAX_TIMER_MS } from '../../apps/launcher/src/model-reliability.js';
 import { CLOSURE_CAP_EXPECTED, EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET, EVAL_LONG_SOFT_ADDED_BUDGET, EVAL_LONG_SOFT_EXPECTED_BUDGET, EVAL_PRIMARY_EXPECTED_BUDGET, RELIABILITY_BOUNDS, RELIABILITY_ENVELOPE_CHANGED } from './eval-profile-expectations.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { fakeManagedPi, piConfigDocument } from './helpers/pi-launch-fixture.js';
 import { createStubService, storeIn } from './helpers/bound-service.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 import { buildControlService } from './helpers/control-service-harness.js';
@@ -38,17 +39,23 @@ const temp = useTempCleanup({ after: () => { vi.restoreAllMocks(); vi.unstubAllE
 function syntheticProfile({ profileId, base, budget = {}, challenge = 'X', deployment }: { profileId: string; base: Record<string, unknown>; budget?: Record<string, unknown>; challenge?: string; deployment?: unknown }) {
   const dir = temp.tempDir('release-profile-'), file = join(dir, 'profile.json');
   vi.stubEnv('SYNTH_PROVIDER_KEY', 'synthetic-provider-key-1234567890');
-  writeFileSync(join(dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } } }));
+  writeFileSync(join(dir, 'pi.json'), JSON.stringify(piConfigDocument('SYNTH_PROVIDER_KEY')));
   writeFileSync(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: challenge, statement: 'synthetic statement' }] }));
-  writeFileSync(file, JSON.stringify({ profileId, opencode: { configPath: 'opencode.json' }, challenges: 'challenges.json', reference: { enabled: false },
+  writeFileSync(file, JSON.stringify({ profileId, pi: { configPath: 'pi.json' }, challenges: 'challenges.json', reference: { enabled: false },
     budget: { ...base, ...budget }, os: { platform: 'linux' }, ...(deployment ? { deployment } : {}) }));
   return { file, dir };
+}
+/** Replaces the model declarations of the synthetic engine config in `dir`. */
+function writePiModels(dir: string, models: Record<string, unknown>) {
+  const pi = piConfigDocument('SYNTH_PROVIDER_KEY');
+  writeFileSync(join(dir, 'pi.json'), JSON.stringify({ ...pi, providers: { fake: { ...pi.providers.fake, models } } }));
 }
 /** An engine whose root answers at once; returns the ControlService that launch() builds. */
 function answeringEngine() {
   const done = [{ info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] }, { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 1, output: 1, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }];
-  fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
-    session: { create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}), get: async () => ({ data: { id: 'root' } }), children: async () => ({ data: [] }), messages: async () => ({ data: done }), status: async () => ({ data: { root: { type: 'idle' } } }), abort: async () => ({ data: true }) } } });
+  fakeBridge.start.mockResolvedValue(fakeManagedPi({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
+    session: { create: async () => ({ data: { id: 'root' } }), promptAsync: async () => ({}), get: async () => ({ data: { id: 'root' } }), children: async () => ({ data: [] }), messages: async () => ({ data: done }), status: async () => ({ data: { root: { type: 'idle' } } }), abort: async () => ({ data: true }) } },
+    { version: 'fake-1' }));
   let seen: ControlService | undefined;
   const original = ControlService.prototype.bindRoot;
   vi.spyOn(ControlService.prototype, 'bindRoot').mockImplementation(function (this: ControlService, id: string) { seen = this; return original.call(this, id); });
@@ -275,7 +282,7 @@ describe('V8-3 … V13-05 eval-primary and eval-baseline example profiles', () =
 const baseBudget = { wallClockMs: 10000, maxSteps: 10, maxToolJobs: 1, maxObservableTokens: 10000 };
 async function profileWith(budget: Record<string, unknown>, extra: Record<string, unknown> = {}) {
   const path = join(realpathSync(temp.tempDir('model-reliability-')), 'profile.json');
-  writeFileSync(path, JSON.stringify({ profileId: 'p', opencode: { configPath: 'oc.json' }, reference: { enabled: false }, os: { platform: 'linux' },
+  writeFileSync(path, JSON.stringify({ profileId: 'p', pi: { configPath: 'pi.json' }, reference: { enabled: false }, os: { platform: 'linux' },
     budget: { ...baseBudget, ...budget }, ...extra }));
   return loadReleaseProfile(path);
 }
@@ -719,27 +726,29 @@ describe('V19 Batch 4a launch forwarding', () => {
 });
 
 describe('V19 Batch 4a extractModelContextLimits and constructor normalization', () => {
-  it('extracts only positive safe integer limit.context, with v2 providers taking precedence over v1 provider', () => {
+  it('extracts only positive safe integer Pi contextWindow values and ignores legacy limit/provider shapes', () => {
     const config = {
       providers: {
-        p: { models: { m: { limit: { context: 128_000 } }, zero: { limit: { context: 0 } }, neg: { limit: { context: -1 } },
-          frac: { limit: { context: 1.5 } }, str: { limit: { context: '4096' } }, missing: {}, nullLimit: { limit: null } } }
+        p: { models: { m: { contextWindow: 128_000 }, zero: { contextWindow: 0 }, neg: { contextWindow: -1 },
+          frac: { contextWindow: 1.5 }, str: { contextWindow: '4096' }, missing: {}, nullLimit: { contextWindow: null } } }
       },
-      provider: {
-        p: { models: { m: { limit: { context: 99 } }, v1: { limit: { context: 4096 } } } },
-        old: { models: { x: { limit: { context: 8192 } } } }
-      }
+      provider: { old: { models: { x: { limit: { context: 8192 } } } } }
     };
-    expect([...extractModelContextLimits(config).entries()].sort()).toEqual([['old/x', 8192], ['p/m', 128_000], ['p/v1', 4096]]);
+    expect([...extractModelContextLimits(config).entries()]).toEqual([['p/m', 128_000]]);
+  });
+
+  it('reads the Pi model field contextWindow the same way', () => {
+    const config = { providers: { p: { models: { m: { contextWindow: 64_000 }, zero: { contextWindow: 0 }, str: { contextWindow: '64000' }, missing: {} } } } };
+    expect([...extractModelContextLimits(config).entries()]).toEqual([['p/m', 64_000]]);
   });
 
   it('ignores missing/illegal values, inherited keys and reserved prototype keys', () => {
-    const hostile = JSON.parse('{"providers":{"__proto__":{"models":{"m":{"limit":{"context":10}}}},"constructor":{"models":{"m":{"limit":{"context":20}}}},"prototype":{"models":{"m":{"limit":{"context":30}}}},"p":{"models":{"__proto__":{"limit":{"context":40}},"constructor":{"limit":{"context":50}},"prototype":{"limit":{"context":60}},"m":{"limit":{"context":70}},"zero":{"limit":{"context":0}},"str":{"limit":{"context":"70"}},"bad":{"limit":{"context":70.5}},"nullLimit":{"limit":null}}}}}');
+    const hostile = JSON.parse('{"providers":{"__proto__":{"models":{"m":{"contextWindow":10}}},"constructor":{"models":{"m":{"contextWindow":20}}},"prototype":{"models":{"m":{"contextWindow":30}}},"p":{"models":{"__proto__":{"contextWindow":40},"constructor":{"contextWindow":50},"prototype":{"contextWindow":60},"m":{"contextWindow":70},"zero":{"contextWindow":0},"str":{"contextWindow":"70"},"bad":{"contextWindow":70.5},"nullLimit":{"contextWindow":null}}}}}');
     expect([...extractModelContextLimits(hostile).entries()]).toEqual([['p/m', 70]]);
-    const inheritedContainer = Object.create({ providers: { p: { models: { m: { limit: { context: 99 } } } } } });
+    const inheritedContainer = Object.create({ providers: { p: { models: { m: { contextWindow: 99 } } } } });
     expect(extractModelContextLimits(inheritedContainer).size).toBe(0);
-    const inheritedLimit = Object.create({ context: 123 });
-    expect(extractModelContextLimits({ providers: { p: { models: { m: { limit: inheritedLimit } } } } }).size).toBe(0);
+    const inheritedLimit = Object.create({ contextWindow: 123 });
+    expect(extractModelContextLimits({ providers: { p: { models: { m: inheritedLimit } } } }).size).toBe(0);
     expect(extractModelContextLimits(null).size).toBe(0);
     expect(extractModelContextLimits([]).size).toBe(0);
   });
@@ -747,8 +756,7 @@ describe('V19 Batch 4a extractModelContextLimits and constructor normalization',
   it('launch() passes a non-empty extracted Map to ControlService and omits it when empty', async () => {
     const seen = answeringEngine();
     const p = v4aProfile({ contextPressureWarnRatio: 0.75 });
-    writeFileSync(join(p.dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible',
-      options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: { limit: { context: 128_000 } }, other: { limit: { context: 0 } } } } } }));
+    writePiModels(p.dir, { model: { contextWindow: 128_000 }, other: {} });
     mkdirSync(join(p.dir, 'runs'));
     await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
     const service = seen() as ControlService;
@@ -827,8 +835,7 @@ describe('V20 contextClosureMinOutputTokens: schema, loader and ControlService a
   it('launch refuses with Blocked before any engine starts when a declared output limit is at or below the floor', async () => {
     const profileWithLimit = (output: number, floor: number | undefined) => {
       const p = v20Profile(floor === undefined ? {} : { contextClosureMinOutputTokens: floor });
-      writeFileSync(join(p.dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible',
-        options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: { limit: { context: 200_000, output } } } } } }));
+      writePiModels(p.dir, { model: { contextWindow: 200_000, maxTokens: output } });
       mkdirSync(join(p.dir, 'runs'));
       return p;
     };
@@ -983,11 +990,10 @@ describe('V27: frozen historical profiles and usable shipped examples', () => {
 
 describe('V27: eval-current enables the implemented capabilities', () => {
   const read = () => readJson(examplePath('eval-current'));
-  /** The budget of eval-current in a synthetic profile; the model declares the output limit of config/opencode.volcano-plan.example.json. */
+  /** The budget of eval-current in a synthetic profile; the engine model declares the output limit of config/pi.volcano-plan.example.json. */
   function currentProfile(output: number) {
     const p = syntheticProfile({ profileId: 'synthetic-eval-current', base: read().budget, deployment: read().deployment });
-    writeFileSync(join(p.dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' },
-      models: { model: { limit: { context: 128_000, output } } } } } }));
+    writePiModels(p.dir, { model: { contextWindow: 128_000, maxTokens: output } });
     mkdirSync(join(p.dir, 'runs'));
     // No deadlineMs override: it would have to stay above minDispatchRemainingMs, and the scripted root ends the run by itself.
     return { ...p, start: () => launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined }) };
@@ -1013,7 +1019,7 @@ describe('V27: eval-current enables the implemented capabilities', () => {
     expect(budget.verificationJobReserve + budget.solverTurnMaxJobs).toBeLessThan(budget.maxToolJobs);
     // The checkpoint of a turn comes before the time reserve of the run.
     expect(budget.solverCheckpointAfterTurnMs + budget.solverClosureReserveMs).toBeLessThan(budget.wallClockMs);
-    const { output } = readJson('config/opencode.volcano-plan.example.json').providers['volcano-plan'].models['deepseek-v4.1-flash'].limit;
+    const output: number = readJson('config/pi.volcano-plan.example.json').providers['volcano-plan'].models['deepseek-v4.1-flash'].maxTokens;
     expect(budget.contextClosureMinOutputTokens).toBeLessThan(output);
     expect(budget.heavyReasoningStepTokens).toBeLessThan(output);
   });
@@ -1106,4 +1112,70 @@ describe('V26.4: eval-long-soft', () => {
       ...Object.keys(EVAL_LONG_SOFT_ADDED_BUDGET)]) expect(section, text).toContain(text);
     expect(lines.find(line => line.includes('--eval-tier {baseline,smoke,standard,long}'))).toContain('`long-soft`');
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Pi-only release profiles: `pi` is required and the only model config; the old `opencode` field is rejected.
+
+describe('Pi-only release profile', () => {
+  /** eval-smoke with `pi` replaced, written into a fresh directory; `drop` removes a top-level field. */
+  function profileWith(pi: unknown, drop?: string) {
+    const raw: Record<string, unknown> = { ...readJson(examplePath('eval-smoke')), pi };
+    if (drop) delete raw[drop];
+    const dir = temp.tempDir('release-profile-pi-'), file = join(dir, 'profile.json');
+    writeFileSync(file, JSON.stringify(raw));
+    return { raw, dir, file };
+  }
+
+  it('the schema declares pi as a required strict object and no opencode field', () => {
+    expect(schema.required).toEqual(['profileId', 'pi', 'reference', 'budget', 'os']);
+    expect(schema.properties).not.toHaveProperty('opencode');
+    expect(schema.properties.pi).toMatchObject({ type: 'object', required: ['configPath'], additionalProperties: false,
+      properties: { configPath: { type: 'string', minLength: 1 } } });
+    expect(Object.keys(schema.properties.pi.properties)).toEqual(['configPath']);
+  });
+
+  it.each<[string, unknown, string]>([
+    ['a missing configPath', {}, '$.pi: missing configPath'],
+    ['an empty configPath', { configPath: '' }, '$.pi.configPath: too short'],
+    ['a non-string configPath', { configPath: 7 }, '$.pi.configPath: expected string'],
+    ['an extra key', { configPath: 'pi.json', models: {} }, '$.pi: unknown key models'],
+    ['binaryPath', { configPath: 'pi.json', binaryPath: '/usr/bin/node' }, '$.pi: unknown key binaryPath'],
+    ['a string', 'pi.json', '$.pi: expected object'],
+    ['an array', ['pi.json'], '$.pi: expected object'],
+    ['null', null, '$.pi: expected object']
+  ])('schema and loader both refuse %s', async (_name, pi, schemaError) => {
+    const { raw, file } = profileWith(pi);
+    expect(validate(schema, raw)).toContain(schemaError);
+    await expect(loadReleaseProfile(file)).rejects.toThrow('invalid pi configuration');
+  });
+
+  it('loads pi alone and resolves its path from the profile directory', async () => {
+    const { raw, dir, file } = profileWith({ configPath: 'nested/pi.json' });
+    expect(validate(schema, raw)).toEqual([]);
+    const profile = await loadReleaseProfile(file);
+    expect(profile.pi).toEqual({ configPath: join(dir, 'nested', 'pi.json') });
+    expect(profile).not.toHaveProperty('opencode');
+  });
+
+  it('refuses a profile without pi and rejects the retired opencode field', async () => {
+    const missingPi = profileWith({ configPath: 'pi.json' }, 'pi');
+    expect(validate(schema, missingPi.raw)).toContain('$: missing pi');
+    await expect(loadReleaseProfile(missingPi.file)).rejects.toThrow('Pi pi.configPath is required');
+    const legacy = profileWith({ configPath: 'pi.json' });
+    (legacy.raw as Record<string, unknown>).opencode = { configPath: 'old.json' };
+    writeFileSync(legacy.file, JSON.stringify(legacy.raw));
+    expect(validate(schema, legacy.raw)).toContain('$: unknown key opencode');
+    await expect(loadReleaseProfile(legacy.file)).rejects.toThrow('release profile contains unknown fields');
+  });
+
+  it.each([['deepseek', 'deepseek'], ['m1', 'm1'], ['volcano-coding', 'volcano-coding'], ['volcano-plan', 'volcano-plan'],
+    ...['baseline', 'smoke', 'standard', 'long', 'long-checkpoint', 'long-soft', 'primary', 'current'].map(tier => [`eval-${tier}`, 'volcano-plan'])])(
+    'release-profile.%s ships pi.%s.example.json and resolves it', async (profileName, piName) => {
+      const piConfig = join(REPO, 'config', `pi.${piName}.example.json`);
+      const profile = await loadReleaseProfile(join(REPO, examplePath(profileName!)));
+      expect(profile.pi).toEqual({ configPath: piConfig });
+      expect(existsSync(piConfig)).toBe(true);
+      expect(profile).not.toHaveProperty('opencode');
+    });
 });

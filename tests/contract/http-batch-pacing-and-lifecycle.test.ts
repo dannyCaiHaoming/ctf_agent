@@ -24,13 +24,14 @@ vi.mock('node:http', async importOriginal => {
     : (real.request as (...a: unknown[]) => unknown)(...args) };
 });
 
-import { ControlService, MAX_ACTIVE_PACED_HTTP_PER_CHALLENGE, MAX_ACTIVE_PACED_HTTP_PER_RUN, MANAGED_TOOLS } from '../../apps/launcher/src/control-service.js';
+import { ControlService, MAX_ACTIVE_PACED_HTTP_PER_CHALLENGE, MAX_ACTIVE_PACED_HTTP_PER_RUN } from '../../apps/launcher/src/control-service.js';
 import {
   CookieJar, createHttpTools, HttpRefused, parseBodyPacing, MAX_BODY_PACING_CHUNK_BYTES, MAX_BODY_PACING_CHUNKS, MAX_BODY_PACING_DURATION_MS,
   MAX_BODY_PACING_INTERVAL_MS, MIN_BODY_PACING_CHUNK_BYTES, MIN_BODY_PACING_INTERVAL_MS
 } from '../../apps/launcher/src/http-tools.js';
 import { summarizeToolArgs } from '../../apps/launcher/src/progress-ledger.js';
-import { acceptsArgs, createPluginHarness, nestedShape } from './helpers/v2-plugin-test-harness.js';
+import { acceptsArgs, nestedShape } from './helpers/pi-contract-harness.js';
+import { descriptionViews } from './helpers/tool-description-views.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createBoundHostFixture, type BoundHostOptions } from './helpers/native-dispatch-fixture.js';
 import { createControlFixture, listenHttp, listenOn, createMvp1Control } from './helpers/http-and-callback-harness.js';
@@ -798,8 +799,8 @@ describe('V12-1 admission: opt-in, deployment, concurrency, batch', () => {
   });
 
   it('http.batch size: plugin schema, host bound and description agree on 2 to 8 items', async () => {
-    const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: MANAGED_TOOLS });
-    const batch = { description: plugin.description('http.batch') };
+    const { description } = descriptionViews();
+    const batch = { description: description('http.batch') };
     const items = (count: number) => Array.from({ length: count }, () => ({ url: 'http://127.0.0.1/' }));
     expect([1, 2, 8, 9].map(count => acceptsArgs('http.batch', { requests: items(count) }))).toEqual([false, true, true, false]);
     const { batchMax } = (await hostFixture().call('root', 'progress.read')).httpBounds;
@@ -849,15 +850,15 @@ describe('V12-1 admission: opt-in, deployment, concurrency, batch', () => {
   });
 
   it('the plugin offers a strict body_pacing on http.request only, with the host bounds', () => {
-    const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: MANAGED_TOOLS });
+    const { description } = descriptionViews();
     const ok = (value: unknown) => acceptsArgs('http.request', { url: 'http://127.0.0.1/', ...(value === undefined ? {} : { body_pacing: value }) });
     expect(ok(undefined)).toBe(true);
     for (const c of [MIN_BODY_PACING_CHUNK_BYTES, MAX_BODY_PACING_CHUNK_BYTES]) for (const i of [MIN_BODY_PACING_INTERVAL_MS, MAX_BODY_PACING_INTERVAL_MS]) expect(ok({ chunk_bytes: c, interval_ms: i })).toBe(true);
     for (const bad of [{ chunk_bytes: 0, interval_ms: 100 }, { chunk_bytes: MAX_BODY_PACING_CHUNK_BYTES + 1, interval_ms: 100 }, { chunk_bytes: 1, interval_ms: MIN_BODY_PACING_INTERVAL_MS - 1 },
       { chunk_bytes: 1, interval_ms: MAX_BODY_PACING_INTERVAL_MS + 1 }, { chunk_bytes: 1 }, { chunk_bytes: 1, interval_ms: 100, extra: 1 }]) expect(ok(bad)).toBe(false);
-    expect(nestedShape('http.request', ['body_pacing'])).toMatchObject({ keys: ['chunk_bytes', 'interval_ms'], required: ['chunk_bytes', 'interval_ms'], keepsUnknown: true });
-    expect(Buffer.byteLength(plugin.description('http.request'), 'utf8')).toBe(492);
+    expect(nestedShape('http.request', ['body_pacing'])).toMatchObject({ keys: ['chunk_bytes', 'interval_ms'], required: ['chunk_bytes', 'interval_ms'], keepsUnknown: false });
+    expect(Buffer.byteLength(description('http.request'), 'utf8')).toBe(492);
     expect(nestedShape('http.batch', ['requests', '[]']).keys).not.toContain('body_pacing');
-    expect(plugin.description('http.batch')).not.toContain('body_pacing');
+    expect(description('http.batch')).not.toContain('body_pacing');
   });
 });

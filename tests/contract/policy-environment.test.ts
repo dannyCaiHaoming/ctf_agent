@@ -1,4 +1,4 @@
-// Credential and production-source boundaries: the environment handed to the managed OpenCode process carries no
+// Credential and production-source boundaries: the environment handed to the managed Pi Worker process carries no
 // secrets, the secret scanner's current reach, and retired solver pipelines stay out of the sources.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readdir, readFile } from 'node:fs/promises';

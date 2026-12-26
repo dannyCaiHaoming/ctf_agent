@@ -72,7 +72,7 @@
 
 ### 2.2 批次記錄
 
-批次目錄都在倉庫外 run-data。12-08 起模型為 `volcano-plan/volcengine/deepseek-v4.1-flash`（thinking 開啟）、`--experience-db isolated`、0 retry。每題多為 n=1，不能當成功率。
+批次目錄都在倉庫外 run-data。12-08 起模型為 `volcano-plan/volcengine/deepseek-v4.1-flash`（thinking 開啟）、`--experience-db isolated`、0 retry。每題多為 n=1，不能當成功率。下表是舊引擎時期的記錄（版本欄的引擎版本指當時的 OpenCode），不代表現行 Pi 引擎。
 
 | 日期 | 批次 | 版本／預算 | 範圍 | 結果 |
 | --- | --- | --- | --- | --- |

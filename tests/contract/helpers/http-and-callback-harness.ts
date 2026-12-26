@@ -15,6 +15,7 @@ import { type ControlService, type ControlOptions, type RunBudget } from '../../
 import { ExperienceStore } from '../../../apps/launcher/src/experience-store.js';
 import type { TempCleanup } from './temp-cleanup.js';
 import { buildControlService } from './control-service-harness.js';
+import { piConfigDocument } from './pi-launch-fixture.js';
 
 /**
  * Shared plumbing for the Callback / HTTP / Reachability contract tests (V17 §4). Every resource is created per test
@@ -236,7 +237,7 @@ export function createControlFixture(temp: TempCleanup, options: ControlFixtureO
     };
   });
   const workdir = join(dir, 'opencode');
-  const skillRoot = join(workdir, 'config', 'opencode', 'skills');
+  const skillRoot = join(workdir, 'config', 'pi', 'skills');
   mkdirSync(skillRoot, { recursive: true });
   const store = options.store === false ? undefined : new ExperienceStore(join(dir, 'experience.sqlite'), options.store?.redactions);
   if (store) temp.register(() => store.close());
@@ -317,13 +318,13 @@ export function createControlFixture(temp: TempCleanup, options: ControlFixtureO
   return { dir, service, store, roles, dispatch, dispatchSync, bindDirect, exec, execute };
 }
 
-// ---------------------------------------------------------------- launch() profiles and scripted OpenCode clients
+// ---------------------------------------------------------------- launch() profiles and scripted engine clients
 
 export const SYNTH_PROVIDER_KEY = 'provider-secret-12345678901234567890';
 
 /**
- * Writes `opencode.json`, `challenges.json` and `profile.json` for `launch()` into `dir`, sets
- * `SYNTH_PROVIDER_KEY` and registers its removal. `budget` and `os` are written exactly as given.
+ * Writes `pi.json` (solving engine and post-run learning), `challenges.json` and `profile.json` for `launch()`
+ * into `dir`, sets `SYNTH_PROVIDER_KEY` and registers its removal. `budget` and `os` are written exactly as given.
  */
 export function writeLaunchProfile(temp: TempCleanup, dir: string, options: {
   profileId: string;
@@ -334,14 +335,11 @@ export function writeLaunchProfile(temp: TempCleanup, dir: string, options: {
 }) {
   process.env.SYNTH_PROVIDER_KEY = SYNTH_PROVIDER_KEY;
   temp.register(() => { delete process.env.SYNTH_PROVIDER_KEY; });
-  writeFileSync(join(dir, 'opencode.json'), JSON.stringify({
-    model: 'fake/model',
-    provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } }
-  }));
+  writeFileSync(join(dir, 'pi.json'), JSON.stringify(piConfigDocument('SYNTH_PROVIDER_KEY')));
   writeFileSync(join(dir, 'challenges.json'), JSON.stringify({ challenges: options.challenges }));
   writeFileSync(join(dir, 'profile.json'), JSON.stringify({
     profileId: options.profileId,
-    opencode: { configPath: 'opencode.json' },
+    pi: { configPath: 'pi.json' },
     challenges: 'challenges.json',
     reference: { enabled: false },
     budget: options.budget,
@@ -356,7 +354,7 @@ const assistant = (id: string, sessionID: string, parentID: string, agent: strin
   parts: [{ type: 'text', text }]
 });
 
-/** Scripted OpenCode client: a Coordinator root that dispatched one `solver` domain-solver, both idle and finished. */
+/** Scripted engine client: a Coordinator root that dispatched one `solver` domain-solver, both idle and finished. */
 export function solverLaunchClient() {
   return {
     app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
@@ -378,7 +376,7 @@ export function solverLaunchClient() {
   };
 }
 
-/** Scripted OpenCode client: a Coordinator root that finishes without dispatching anything. */
+/** Scripted engine client: a Coordinator root that finishes without dispatching anything. */
 export function idleLaunchClient() {
   return {
     track: () => undefined,

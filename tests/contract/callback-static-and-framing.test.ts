@@ -6,9 +6,9 @@ import { connect, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 
 const fakeBridge = vi.hoisted(() => ({ start: vi.fn() }));
-vi.mock('@ctf/opencode-bridge', async importOriginal => ({
+vi.mock('@ctf/pi-bridge', async importOriginal => ({
   ...await importOriginal<object>(),
-  startManagedOpenCode: fakeBridge.start
+  startManagedPi: fakeBridge.start
 }));
 
 import { loadReleaseProfile } from '../../apps/cli/src/composition/releaseProfile.js';
@@ -31,7 +31,10 @@ import {
 } from '../../apps/launcher/src/callback-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { launch } from '../../apps/launcher/src/launch.js';
-import { createPluginHarness, hostPluginOptions, schemaKeys } from './helpers/v2-plugin-test-harness.js';
+import type { StartManagedPiOptions } from '@ctf/pi-bridge';
+import { schemaKeys } from './helpers/pi-contract-harness.js';
+import { createExtensionHarness } from './helpers/pi-extension-test-harness.js';
+import { controlEndpoint, controlRpc, fakeManagedPi } from './helpers/pi-launch-fixture.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
   CountingCallbackBackend, RecordingCallbackBackend, b64, callbackBinder, channelToken, createControlFixture, fetchBytes, listenHttp,
@@ -257,12 +260,14 @@ describe('2. closed http_response parameters (plugin entry and host entry)', () 
       return service.handle(sessionID, operation, input, signal);
     });
     temp.register(() => rpc.close());
-    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create'] });
+    const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create'] });
+    await h.start('ds', 'domain-solver'); h.assistant('ds', 'msg_a1');
     expect(schemaKeys('callback.create')).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
     let seq = 0;
     const viaPlugin = async (args: Record<string, unknown>) => {
-      const result = await plugin.run('callback.create', structuredClone(args), { sessionID: 'ds', messageID: 'm1', callID: `p-${++seq}`, signal: new AbortController().signal });
-      return JSON.parse(result.output) as { url: string };
+      const out = await h.callTool('ds', 'ctf_callback_create', `p-${++seq}`, structuredClone(args));
+      if (out.isError) throw new Error(out.text);
+      return JSON.parse(out.text) as { url: string };
     };
 
     const ok = await viaPlugin(staticArgs);
@@ -504,7 +509,7 @@ describe('5. P3 session active cap: pass-through and per-instance isolation', ()
     const dir = realTempDir(temp, 'r31-profile-');
     const load = async (extra: Record<string, unknown>) => {
       const file = join(dir, `p-${Math.random().toString(36).slice(2)}.json`);
-      await writeFile(file, JSON.stringify({ profileId: 'p', opencode: { configPath: './opencode.json' }, reference: { enabled: false },
+      await writeFile(file, JSON.stringify({ profileId: 'p', pi: { configPath: './pi.json' }, reference: { enabled: false },
         budget: { wallClockMs: 1000, maxSteps: 5, maxToolJobs: 1, maxObservableTokens: 1000, ...extra }, os: { platform: 'macos' } }));
       return loadReleaseProfile(file);
     };
@@ -554,9 +559,9 @@ describe('5. P3 session active cap: pass-through and per-instance isolation', ()
     });
     let capturedOpts!: { controlUrl: string; controlToken: string };
     const client = solverLaunchClient();
-    fakeBridge.start.mockImplementation(async (opts: { config: unknown }) => {
-      capturedOpts = hostPluginOptions(opts.config);
-      return { client, close: async () => {}, version: 'fake-1' };
+    fakeBridge.start.mockImplementation(async (opts: StartManagedPiOptions) => {
+      capturedOpts = controlEndpoint(opts);
+      return fakeManagedPi(client, { version: 'fake-1' });
     });
 
     const observed: { served?: string; denial?: string; opened?: number } = {};
@@ -567,22 +572,26 @@ describe('5. P3 session active cap: pass-through and per-instance isolation', ()
       runId: 'r-e2e',
       deadlineMs: 8000,
       onStarted: async ({ rootId }) => {
-        const plugin = createPluginHarness({ ...capturedOpts, tools: ['challenge.list', 'callback.create'] });
-        await plugin.context({ sessionID: rootId, agent: 'coordinator', model: { providerID: 'fake', id: 'model' }, maxTokens: 1000 });
-        await postControl(capturedOpts, { sessionID: rootId, operation: 'tool.execute', input: { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'web' } } });
-        await plugin.toolBefore({ sessionID: rootId, tool: 'task', callID: 'disp', input: { subagent_type: 'domain-solver' } });
-        await plugin.prompt({ sessionID: 'solver', agent: 'domain-solver', messageID: 'u2' });
+        const call = (sessionID: string, operation: string, input: unknown) => controlRpc(capturedOpts, sessionID, operation, input);
+        await call(rootId, 'context.prepare', { placement: 'chat.message' });
+        await call(rootId, 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'web' } });
+        await call(rootId, 'tool.before', { tool: 'task', callID: 'disp', args: { subagent_type: 'domain-solver' } });
+        await call('solver', 'chat.message', { agent: 'domain-solver', messageID: 'u2', parts: [{ type: 'text', text: 'dispatch' }] });
+        await call('solver', 'context.prepare', { placement: 'chat.message', messageID: 'u2' });
         let seq = 0;
         const create = async (args: Record<string, unknown>) => {
-          const result = await plugin.run('callback.create', structuredClone(args), { sessionID: 'solver', messageID: 'm1', callID: `cb-${++seq}`, signal: new AbortController().signal });
-          return JSON.parse(result.output) as { url: string };
+          const callID = `cb-${++seq}`;
+          await call('solver', 'tool.before', { tool: 'ctf_callback_create', callID, args });
+          const result = await call('solver', 'tool.execute', { tool: 'callback.create', callID, messageID: 'm1', args: structuredClone(args) }) as { url: string };
+          await call('solver', 'tool.after', { tool: 'callback.create', callID, output: JSON.stringify(result) });
+          return result;
         };
         const first = await create(staticArgs);
         observed.served = (await fetchBytes(first.url)).body.toString();
         observed.opened = 1;
         for (let i = 0; i < 5; i++) { await create({ protocol: 'http' }); observed.opened++; }
         observed.denial = await create({ protocol: 'http' }).then(() => 'created', e => (e as Error).message);
-        await plugin.toolAfter({ sessionID: rootId, tool: 'task', callID: 'disp', output: '<task id="solver" state="completed">\n</task>', metadata: { parentSessionId: rootId, sessionId: 'solver' } });
+        await call(rootId, 'tool.after', { tool: 'task', callID: 'disp', output: '<task id="solver" state="completed">\n</task>', metadata: { parentSessionId: rootId, sessionId: 'solver' } });
       }
     });
 
@@ -974,16 +983,20 @@ describe('V8-1A host switches and the plugin entry', () => {
     }
   });
 
-  it('the plugin passes both new arguments to the host and refuses unknown nested keys and out-of-range values without contacting it', async () => {
+  it('the extension passes both new arguments to the host and refuses unknown nested keys and out-of-range values without contacting it', async () => {
     const { service, backend } = await controlFixture({ budget: { allowCallbackRespond: true, allowCallbackHttpStatic: true } });
     const seen: string[] = [];
-    const rpc = await startControlRpc(async (sessionID, operation, input, signal) => { seen.push(operation); return service.handle(sessionID, operation, input, signal); });
+    const rpc = await startControlRpc(async (sessionID, operation, input, signal) => { if (operation === 'tool.before' || operation === 'tool.execute') seen.push(operation); return service.handle(sessionID, operation, input, signal); });
     temp.register(() => rpc.close());
-    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create'] });
+    const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create'] });
+    await h.start('ds', 'domain-solver'); h.assistant('ds', 'msg_a1');
     expect(schemaKeys('callback.create')).toEqual(['http_response', 'http_routes', 'label', 'protocol', 'responses', 'tcp_framing']);
     let seq = 0;
-    const call = async (args: Record<string, unknown>) =>
-      JSON.parse((await plugin.run('callback.create', structuredClone(args), { sessionID: 'ds', messageID: 'm', callID: `p-${++seq}`, signal: new AbortController().signal })).output) as { url: string; port: number };
+    const call = async (args: Record<string, unknown>) => {
+      const out = await h.callTool('ds', 'ctf_callback_create', `p-${++seq}`, structuredClone(args));
+      if (out.isError) throw new Error(out.text);
+      return JSON.parse(out.text) as { url: string; port: number };
+    };
     const tcp = await call(framed);
     const c = await client(tcp.port);
     c.socket.write('x\n'); await c.seen(MARKER);

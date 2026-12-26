@@ -1,6 +1,6 @@
 # 文档索引
 
-通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-12-25。
+通用 CTF 解题 Agent 的开发文档入口。更新日期：2026-12-26。
 
 ## 如何按需阅读
 
@@ -65,7 +65,8 @@
 | 离线核对请求主体节奏、收束后准入上限与可见性契约的版本来源与默认值 | [受限请求主体节奏、收束后准入上限与治理可观测性 V12（回溯整理）](specs/2026-12-16-design-v12-body-pacing-closure-cap-and-visibility.md) | 回溯整理（原 V12 定稿未入库）：由 `6582670`、V12 契约测试与批次核对表重建 V12-1～V12-4 的来源、默认、原反例、已验／未暴露／未知与替代决议；不重验历史审计手续；真实模型收益未验证。 |
 | 离线核对评测运行的时间占比、执行归属、拒绝归因、终止分类，或对齐工具描述与配置期望契约 | [V13：评估诊断与契约校正设计](specs/2026-12-16-design-v13-eval-diagnostics-and-contracts.md) | V13-01～V13-06 已完成并通过无模型验收（2026-12-17）：`post-fix-verify.py check --diagnostics` 提供 timing／lifecycle／tools／termination 与 quality 诊断（默认关闭、原报表不变），补 `http.batch` 描述与配置期望 fixture、`required_checks`、停止警告边界测试，并完成 V9–V12 回溯规格、旧测试映射与 V11-3 通用化重整；经 Codex GPT 6.3 Astra High 审计 M1–M6 吸收、Claude Opus 5.5 High 实作与验收、主控独立验证；真实模型行为收益尚未实测。 |
 | 离线量测模型／工具并发，修改停止产物归属、停滞判定、派发时间下限或拒绝分类，启用异步 job、只读并行角色 `static-analyst`、Critic 读取已结算输出，或核对工具契约矩阵与角色档字节上限 | [V14：并发地基、状态契约与受控 Agent 内并发设计](specs/2026-12-17-design-v14-concurrency-foundation-and-intra-agent-parallelism.md) | V14-1A～1C、V14-2A～2C 已实现（2026-12-17）；六个 `budget.*` 开关全部默认关闭；已通过无模型确定性测试，真实模型行为收益尚未实测。 |
-| 迁移 OpenCode Runtime 至 v2.5.1、核对 v1→v2 配置翻译、插件接口与 L2 引擎行为 | [OpenCode v2.5.1 Runtime 迁移 V15](specs/2026-12-17-design-v15-opencode-v2-5-1-migration.md) | 已实现并通过 L1 无模型确定性验收（120 档／2,136 项）与 L2 真实 OpenCode v2.5.1 无模型探针（12/12，含 `httpStatusCode===503` 与 4 项 SF-06 引擎行为）；真实模型解题行为尚未实测。 |
+| 迁移 OpenCode Runtime 至 v2.5.1、核对 v1→v2 配置翻译、插件接口与 L2 引擎行为 | [OpenCode v2.5.1 Runtime 迁移 V15](specs/2026-12-17-design-v15-opencode-v2-5-1-migration.md) | **已由 Pi SDK 遷移取代**（見下一列），以下為當時紀錄：已实现并通过 L1 无模型确定性验收（120 档／2,136 项）与 L2 真实 OpenCode v2.5.1 无模型探针（12/12，含 `httpStatusCode===503` 与 4 项 SF-06 引擎行为）；真实模型解题行为尚未实测。 |
+| 查現行引擎（受管 Pi Worker、請求閘門、宿主壓縮）的架構與裁定，或核對源碼註解裡的「定稿 §」章節 | [Pi SDK 引擎遷移](specs/2026-12-26-design-pi-sdk-migration.md) | 已實作並通過無模型驗收（2026-12-26）：固定版本 `1.11.0` 的 Pi SDK 取代 OpenCode 2.5.1，OpenCode 與 `effect` 已移除；全量 108 檔／4,383 項、typecheck、build 通過；真實供應商、模型與題後學習未驗證。 |
 | 松绑角色 Prompt 文案锁、精简共用规则与角色提示词、将胖 `SKILL.md` 收敛为分诊路由表 | [V16：上下文瘦身、文案锁松绑与测试治理设计](specs/2026-12-18-design-v16-context-slimming-and-test-governance.md) | V16-1～V16-3 已离线实作并通过无模型验收（2026-12-18，120 档／2,131 项；四档提示词 14,198 B、八份 Skill 入口 18,194 B）；§2 的 L3 对照基线与 V16-4 未执行（用户选择先离线实作），真实模型行为收益尚未实测；量测与实码依据见 [宿主控制、测试锁与上下文预算分析](analysis/2026-12-18-host-control-test-locks-and-context-budget-analysis.md)。 |
 | 按功能领域合并跨版本契约测试、抽出共用测试 fixture、降低测试规模与重复覆盖 | [V17：测试规模优化与压缩设计](specs/2026-12-18-design-v17-test-suite-compression.md) | 已实作并完成无模型终验（2026-12-18）：契约测试 108→55 档、0 跨领域版本档、单档 ≤1,133 行、67 档／2,116 项测试全绿；契约行数 34,940→33,361、重复量测 3,791→3,192（未达原行数与重复硬目标，已如实记录）；P5a/P5b 曾按 workflow 回退 DeepSeek V4.1 Flash Max；真实模型收益未验证。 |
 | 修复未解題診斷 P0–P5（離線 replay、宿主機械層、流程契約、方法卡、Critic context 與輸出長度；不做多模型） | [V18：未解題診斷修復 P0–P5（單模型）](specs/2026-12-19-design-v18-p0-p5-reliability-workflow-and-context-hardening.md) | 已實作並通過無模型驗收（2026-12-19，71 檔／2,256 項；typecheck、build、npm test、post-fix-verify --self-test 全綠）；已吸收 Codex 首輪與第二輪審計；自動 phase compaction 與跨工具 artifact pointer 延後；真實模型收益尚未實測。 |

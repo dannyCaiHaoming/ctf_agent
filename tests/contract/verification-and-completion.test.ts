@@ -15,7 +15,8 @@ import {candidateMatches,reportSchema} from '../../apps/launcher/src/verificatio
 import {CompletionRequests,strictUtf8,type CompletionJudge,type SubmissionLimits} from '../../apps/launcher/src/completion-tools.js';
 import {loadReleaseProfile} from '../../apps/cli/src/composition/releaseProfile.js';
 import {createCandidatePackageFixture,createSolverDeliveryFixture,writeGateEvidence,DELIVERY_SECRET as SECRET} from './helpers/candidate-package-fixture.js';
-import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
+import { schemaOf } from './helpers/pi-contract-harness.js';
+import { createExtensionHarness } from './helpers/pi-extension-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { bindSession } from './helpers/bound-service.js';
 import { internalsOf, replaceInternal } from './helpers/control-service-internals.js';
@@ -32,6 +33,8 @@ const completionEvidence=(name:string,items:Record<string,Buffer|object>)=>write
 const report=(job:string,judgment='verified')=>({judgment,mode:'recompute',rationale:'Local fixture recomputation under explicit trusted local execution premise',sourceFlow:'Inspect script and fixed input; compare stdout exact bytes to candidate',premises:[{statement:'Trusted stable local execution, no untrusted concurrent writers',status:'assumed'}],issues:[],requirements:{continuousIntegrity:false,declaredDependenciesOnly:false},evidence:[{kind:'job',job,stream:'stdout',necessary:true,context:'Whole local stdout answers fixture; stderr irrelevant'}],comparison:{evidence:0,start:0,end:9}});
 async function ready(script="const b=require('node:fs').readFileSync('data/input.bin');process.stdout.write(Buffer.concat([Buffer.from('旗{é}'),b.subarray(0,2)]))",wrongCandidate=false,judge?:any){
  const f=await createCandidatePackageFixture(temp,judge);const a=await f.publish('engineer','work/check.cjs',Buffer.from(script));const wrong=wrongCandidate?await f.publish('engineer','work/wrong.bin',Buffer.from('INCORRECT')):undefined;const p=await f.exec('engineer','package.publish',{...f.args,...(wrong?{candidate:{ref:wrong.ref,start:0,end:9}}:{}),files:[...f.args.files,{kind:'artifact',ref:a.ref,path:'check.cjs',purpose:'script'}]});await f.bind('verifier','verifier','X',p.version);const prep=await f.exec('verifier','package.prepare');const j=await f.exec('verifier','job.run',{preparation:prep.preparation,argv:[process.execPath,'check.cjs'],timeout_ms:5000});
+ // 機器過載時 job 可能超過 timeout_ms 被終止而沒有輸出；在這裡就失敗，不要讓後面的位元組範圍比對只報 'comparison range'。
+ expect(j.state,'fixture job must finish within its timeout').toBe('exited');
  return {...f,p,prep,j,readResult:async(r:any,version=p.version)=>{
   const chunks:Buffer[]=[];let cursor:string|undefined,page:any;let size:number|undefined,digest:string|undefined;
   do{page=await f.exec('root','verification.read',{challenge:'X',version,result:r.result,...(cursor?{cursor}:{})});expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(262144);expect(page.report.offset).toBe(chunks.reduce((n,b)=>n+b.length,0));if(size!==undefined){expect(page.report.size).toBe(size);expect(page.report.sha256).toBe(digest);}size=page.report.size;digest=page.report.sha256;chunks.push(Buffer.from(page.report.data,'base64'));cursor=page.report.nextCursor??undefined;}while(cursor);
@@ -251,9 +254,8 @@ describe('D minimal review contract',()=>{
  });
 });
 
-it('plugin schema admits minimal LLM/unable reports to the host without adding claims',async()=>{
- const {createPluginHarness}=await import('./helpers/v2-plugin-test-harness.js');
- const schema=createPluginHarness({tools:['verification.report']}).schemaOf('verification.report');
+it('tool schema admits minimal LLM/unable reports to the host without adding claims',async()=>{
+ const schema=schemaOf('verification.report');
  for(const [mode,judgment] of [['llm','verified'],['unable','inconclusive']]){const a={mode,judgment,rationale:'Existing materials review',sourceFlow:'Fixed explanation'};expect(schema.parse(a)).toEqual(a);}
 });
 
@@ -721,7 +723,7 @@ describe('V4 oracle-first eligibility',()=>{
   }
  });
  it('release profile accepts boolean requireVerification only and the schema documents it',async()=>{
-  const base=JSON.parse(await readFile('config/release-profile.m1-opencode.example.json','utf8'));
+  const base=JSON.parse(await readFile('config/release-profile.m1.example.json','utf8'));
   const path=join(temp.tempDir('v4-profile-'),'profile.json');
   const load=async(budget:Record<string,unknown>)=>{await writeFile(path,JSON.stringify({...base,budget:{...base.budget,...budget}}));return loadReleaseProfile(path);};
   await expect(load({requireVerification:true})).resolves.toMatchObject({budget:{requireVerification:true}});
@@ -806,8 +808,18 @@ async function rpcStopFixture(mode:'drop'|'before'|'after'){
   if(publish&&mode!=='before'){publicationReply=JSON.parse(payload);entered.release();if(mode==='after')await resume.promise;if(mode==='drop'){r.destroy();return;}}
   r.writeHead(response.status,{'content-type':'application/json'}).end(payload);
  })().catch(()=>{r.destroy();});});await new Promise<void>(r=>proxy.listen(0,'127.0.0.1',r));
- const h=createPluginHarness({controlUrl:`http://127.0.0.1:${(proxy.address() as any).port}/control`,controlToken:rpc.token,tools:['workspace.write','artifact.publish','task.stop']});let seq=0;
- async function call(sid:string,name:string,args:any){return h.run(name,args,{sessionID:sid,callID:`c${++seq}`,signal:new AbortController().signal});}
+ const h=await createExtensionHarness(temp,{controlUrl:`http://127.0.0.1:${(proxy.address() as any).port}/control`,controlToken:rpc.token,tools:['workspace.write','artifact.publish','task.stop']});
+ await h.start('solver','domain-solver');await h.start('root','coordinator');
+ h.assistant('solver','msg_solver');h.assistant('root','msg_root');
+ let seq=0;
+ async function call(sid:string,name:string,args:any){
+  const tool=`ctf_${name.replaceAll('.','_')}`,callID=`c${++seq}`;
+  const verdict=await h.approve(sid,tool,callID,args);
+  if(verdict?.block)throw new Error(String(verdict.reason));
+  const result=await h.execute(sid,tool,callID,args);
+  const text=(result.content as Array<{type:string;text?:string}>).filter(part=>part.type==='text').map(part=>part.text??'').join('\n');
+  return {content:result.content,output:text,text};
+ }
  await call('solver','workspace.write',{path:'work/a',content:'fixed-h7-bytes'});
  return {root,service,entered,resume,call,get publishRequests(){return publishRequests;},get publicationReply(){return publicationReply;},close:async()=>{resume.release();await service.stopAll('test end');await new Promise<void>(r=>{proxy.close(()=>r());proxy.closeAllConnections();});await rpc.close();}};
 }
@@ -817,10 +829,10 @@ describe('H7 real HTTP failure boundary (component regression)',()=>{
   const f=await rpcStopFixture('drop');try{await expect(f.call('solver','artifact.publish',{source:'file',path:'work/a'})).rejects.toThrow('denied: control unavailable');expect(f.publishRequests).toBe(1);const pubs=f.service.publicationSnapshot();expect(pubs).toHaveLength(1);expect(f.publicationReply.result.ref).toBe(pubs[0]!.ref);expect(await readFile(join(f.root,'X',pubs[0]!.path),'utf8')).toBe('fixed-h7-bytes');expect(f.service.resourceSnapshot().every(r=>r.state==='settled')).toBe(true);}finally{await f.close();}
  });
  it('R2 task.stop before request dispatch denies pending publish and yields no usable reference',async()=>{
-  const f=await rpcStopFixture('before');try{const pending=f.call('solver','artifact.publish',{source:'file',path:'work/a'});const rejected=expect(pending).rejects.toThrow('denied: session revoked');await f.entered.promise;const stopped=await f.call('root','task.stop',{task_id:'solver'}) as any;expect(JSON.parse(stopped.output).state).toBe('stopped');f.resume.release();await rejected;expect(f.service.publicationSnapshot()).toHaveLength(0);expect(f.publishRequests).toBe(1);expect(f.service.executionSnapshot()[0]!.delivery).toBe('stop_reply');}finally{await f.close();}
+  const f=await rpcStopFixture('before');try{const pending=f.call('solver','artifact.publish',{source:'file',path:'work/a'});const rejected=expect(pending).rejects.toThrow('denied: session revoked');await f.entered.promise;const stopped=await f.call('root','task.stop',{task_id:'solver'}) as any;expect(JSON.parse(stopped.text).state).toBe('stopped');f.resume.release();await rejected;expect(f.service.publicationSnapshot()).toHaveLength(0);expect(f.publishRequests).toBe(1);expect(f.service.executionSnapshot()[0]!.delivery).toBe('stop_reply');}finally{await f.close();}
  });
  it('R3 committed reply delayed past task.stop retains fact; execution cannot deliver it',async()=>{
-  const f=await rpcStopFixture('after');try{const pending=f.call('solver','artifact.publish',{source:'file',path:'work/a'});await f.entered.promise;expect(f.service.publicationSnapshot()).toHaveLength(1);const stopped=await f.call('root','task.stop',{task_id:'solver'}) as any;expect(JSON.parse(stopped.output).state).toBe('stopped');f.resume.release();const late=await pending as any;expect(JSON.parse(late.output).ref).toBe(f.service.publicationSnapshot()[0]!.ref);expect(f.service.executionSnapshot()[0]).toMatchObject({state:'cancelled',delivery:'stop_reply',delivered:true});await expect(f.service.handle('solver','tool.before',{tool:'ctf_artifact_publish',callID:'late',args:{}})).rejects.toThrow('session revoked');expect(f.publishRequests).toBe(1);}finally{await f.close();}
+  const f=await rpcStopFixture('after');try{const pending=f.call('solver','artifact.publish',{source:'file',path:'work/a'});await f.entered.promise;expect(f.service.publicationSnapshot()).toHaveLength(1);const stopped=await f.call('root','task.stop',{task_id:'solver'}) as any;expect(JSON.parse(stopped.text).state).toBe('stopped');f.resume.release();const late=await pending as any;expect(JSON.parse(late.text).ref).toBe(f.service.publicationSnapshot()[0]!.ref);expect(f.service.executionSnapshot()[0]).toMatchObject({state:'cancelled',delivery:'stop_reply',delivered:true});await expect(f.service.handle('solver','tool.before',{tool:'ctf_artifact_publish',callID:'late',args:{}})).rejects.toThrow('session revoked');expect(f.publishRequests).toBe(1);}finally{await f.close();}
  });
 });
 

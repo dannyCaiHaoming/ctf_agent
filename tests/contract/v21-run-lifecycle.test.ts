@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 // The engine start is faked for every launch() in this file (same seam as release-profiles-and-budgets.test.ts).
 const fakeBridge = vi.hoisted(() => ({ start: vi.fn() }));
-vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedOpenCode: fakeBridge.start }));
+vi.mock('@ctf/pi-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedPi: fakeBridge.start }));
 
 import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
@@ -18,6 +18,7 @@ import {
   allClosedReason, closingRoundMessage, decideRound, exploreRoundMessage, type ChallengeClosure, type RoundFacts
 } from '../../apps/launcher/src/run-lifecycle.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { fakeManagedPi, piConfigDocument } from './helpers/pi-launch-fixture.js';
 import { bindSession, createStubService, materialsIn, sharedChallenges } from './helpers/bound-service.js';
 import { internalsOf, spyOnInternal, spyOnInternalPrototype } from './helpers/control-service-internals.js';
 
@@ -561,9 +562,9 @@ describe('V21 lifecycle records', () => {
 function syntheticProfile(budget: Record<string, unknown> = {}) {
   const dir = temp.tempDir('v21-launch-'), file = join(dir, 'profile.json');
   vi.stubEnv('SYNTH_PROVIDER_KEY', 'synthetic-provider-key-1234567890');
-  writeFileSync(join(dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } } }));
+  writeFileSync(join(dir, 'pi.json'), JSON.stringify(piConfigDocument('SYNTH_PROVIDER_KEY')));
   writeFileSync(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'X', statement: 'synthetic statement' }] }));
-  writeFileSync(file, JSON.stringify({ profileId: 'synthetic-v21', opencode: { configPath: 'opencode.json' }, challenges: 'challenges.json', reference: { enabled: false },
+  writeFileSync(file, JSON.stringify({ profileId: 'synthetic-v21', pi: { configPath: 'pi.json' }, challenges: 'challenges.json', reference: { enabled: false },
     budget: { wallClockMs: 700_000, maxSteps: 50, maxToolJobs: 3, maxObservableTokens: 1_000_000, ...budget }, os: { platform: 'linux' } }));
   mkdirSync(join(dir, 'runs'));
   return { file, dir };
@@ -581,11 +582,12 @@ function scriptedEngine(script: { onPrompt?: (index: number, text: string, servi
   let service: ControlService | undefined;
   const original = ControlService.prototype.bindRoot;
   vi.spyOn(ControlService.prototype, 'bindRoot').mockImplementation(function (this: ControlService, id: string) { service = this; return original.call(this, id); });
-  fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
+  fakeBridge.start.mockResolvedValue(fakeManagedPi({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) },
     session: { create: async () => ({ data: { id: 'root' } }), get: async () => ({ data: { id: 'root' } }), children: async () => ({ data: [] }), abort: async () => ({ data: true }),
       promptAsync: async (input: { parts: Array<{ text: string }> }) => { const text = input.parts[0]!.text; prompts.push(text); script.onPrompt?.(prompts.length - 1, text, service!); return {}; },
       messages: async () => ({ data: script.messages ? script.messages(service!) : [USER, assistant('a1')] }),
-      status: async (_input: unknown, options?: { signal?: AbortSignal }) => { if (script.statusFails) throw new Error('status unavailable'); return { data: script.status ? await script.status(options?.signal) : { root: { type: 'idle' } } }; } } } });
+      status: async (_input: unknown, options?: { signal?: AbortSignal }) => { if (script.statusFails) throw new Error('status unavailable'); return { data: script.status ? await script.status(options?.signal) : { root: { type: 'idle' } } }; } } },
+    { version: 'fake-1' }));
   return { prompts, service: () => service! };
 }
 /** An http experiment of the solver execution, as a settled managed call would leave it. */

@@ -1,4 +1,4 @@
-// Loopback RPC between the product plugin (inside OpenCode) and the control service (inside the launcher).
+// Loopback RPC between the product host extension (inside the managed Pi worker) and the control service (inside the launcher).
 // Safety properties: 127.0.0.1 only, per-run random bearer credential, constant-time comparison, request size cap.
 // Session identity is not resolved here: the handler receives the session ID, so it can bind an unknown session on its first hook.
 import { randomBytes, timingSafeEqual } from 'node:crypto';

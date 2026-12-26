@@ -10,8 +10,8 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
  */
 export interface WorkspaceRoots { materialsDir: string; workDir: string; publishedDir: string; callbacksDir?: string }
 /**
- * V15: host-owned result shape of `workspace.view`, shared by `ControlService` (producer) and the OpenCode plugin
- * (which converts it to v2 `Tool.Result` content). No engine package types are involved.
+ * V15: host-owned result shape of `workspace.view`, shared by `ControlService` (producer) and the Pi extension
+ * (which converts it to Pi tool result content). No engine package types are involved.
  */
 export interface WorkspaceViewAttachment { url: string; mime: string; filename?: string }
 export interface WorkspaceViewResult { output: string; attachments?: WorkspaceViewAttachment[] }

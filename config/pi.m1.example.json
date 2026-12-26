@@ -1,0 +1,29 @@
+{
+  "model": "bailian/deepseek-v4-flash-0731#off",
+  "agents": {
+    "coordinator": { "model": "bailian/deepseek-v4-flash-0731#off" },
+    "domain-solver": { "model": "bailian/deepseek-v4-flash-0731#off" },
+    "engineer": { "model": "bailian/deepseek-v4-flash-0731#off" },
+    "recovery-critic": { "model": "bailian/deepseek-v4-flash-0731#off" },
+    "verifier": { "model": "bailian/deepseek-v4-flash-0731#off" },
+    "static-analyst": { "model": "bailian/deepseek-v4-flash-0731#off" }
+  },
+  "providers": {
+    "bailian": {
+      "name": "Bailian standard API",
+      "api": "openai-completions",
+      "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "apiKey": "$DASHSCOPE_API_KEY",
+      "compat": { "supportsStore": false, "thinkingFormat": "deepseek", "supportsReasoningEffort": false },
+      "models": {
+        "deepseek-v4-flash-0731": {
+          "name": "DeepSeek v4 Flash",
+          "reasoning": true,
+          "contextWindow": 128000,
+          "maxTokens": 8000,
+          "samplingParams": { "temperature": 0.2 }
+        }
+      }
+    }
+  }
+}

@@ -3,7 +3,7 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { V2Client } from '@ctf/opencode-bridge';
+import { createMessageID, type EngineClient } from '@ctf/pi-bridge';
 import { CLEANUP_SDK_TIMEOUT_MS, type ControlService } from '../control-service.js';
 import { MAX_TIMER_MS } from '../model-reliability.js';
 import { classifyRootResult, canSettleRoot } from '../root-result.js';
@@ -12,12 +12,13 @@ import type { ReleaseProfile } from '../../../cli/src/composition/releaseProfile
 import { COORDINATOR } from './config.js';
 import { ROOT_CONTINUATION_MESSAGE, ROOT_EMPTY_CONTINUATION_MESSAGE, START_MESSAGE, rootContinuationTrigger, statusForStopReason } from './root-turn.js';
 import type { LaunchOptions } from './cli.js';
+import type { EngineEvents } from './engine-events.js';
 import type { PreparedLaunch } from './prepare.js';
 import type { RunState } from './run-state.js';
 
-export async function runLoop(input: { state: RunState; options: LaunchOptions; profile: ReleaseProfile; control: ControlService; client: V2Client;
-  progress: ProgressLedger; real: PreparedLaunch['real']; merged: PreparedLaunch['merged']; deadlineAt: number }): Promise<void> {
-  const { state, options, profile, control, client, progress, real, merged, deadlineAt } = input;
+export async function runLoop(input: { state: RunState; options: LaunchOptions; profile: ReleaseProfile; control: ControlService; client: EngineClient;
+  progress: ProgressLedger; real: PreparedLaunch['real']; agentModels: PreparedLaunch['agentModels']; events: EngineEvents; deadlineAt: number }): Promise<void> {
+  const { state, options, profile, control, client, progress, real, agentModels, events, deadlineAt } = input;
   const { t0, sessionIds, mark, scrub, observeRoot, fail, save, learningFailure } = state;
   let eagerLearningFailed=false;
   // Main-flow SDK calls and waits follow loopController: an external cancel or the deadline interrupts any blocked call,
@@ -25,6 +26,12 @@ export async function runLoop(input: { state: RunState; options: LaunchOptions; 
   const loopController = new AbortController();
   const signal = loopController.signal;
   const abortLoop = () => { if (!signal.aborted) loopController.abort(); };
+  // 一則根訊息一個固定 id：受理之後的寫入失敗由引擎事件以同一 id 回報（不把受理當成已寫入）。
+  const sendRoot = async (text: string) => {
+    const messageID = createMessageID();
+    events.sent(messageID);
+    await client.session.promptAsync({ sessionID: state.rootId, agent: COORDINATOR, messageID, parts: [{ type: 'text', text }] }, { throwOnError: true, signal });
+  };
   options.signal?.addEventListener('abort', abortLoop, { once: true });
   if (options.signal?.aborted) abortLoop();
   const deadlineDelay = deadlineAt - Date.now();
@@ -69,19 +76,20 @@ export async function runLoop(input: { state: RunState; options: LaunchOptions; 
     const skills = (await client.app.skills({}, { throwOnError: true, signal })).data ?? [];
     // Configured intent (configuredAgentModels) and engine-listed agents[].model stay separate; agents are kept as returned.
     mark('inventory', { agents: agents.map(a => ({ name: a.name, mode: a.mode, ...(a.model ? { model: a.model } : {}) })), skills: skills.map(s => ({ name: s.name, location: s.location })),
-      configuredAgentModels: merged.models });
-    await writeFile(join(real.evidence, 'inventory.json'), scrub(JSON.stringify({ agents, skills, configuredAgentModels: merged.models }, null, 2)), { flag: 'wx' });
+      configuredAgentModels: agentModels });
+    await writeFile(join(real.evidence, 'inventory.json'), scrub(JSON.stringify({ agents, skills, configuredAgentModels: agentModels }, null, 2)), { flag: 'wx' });
     const session = await client.session.create({ title: 'CTF Agent run', agent: COORDINATOR }, { throwOnError: true, signal });
     state.rootId = session.data!.id; sessionIds.add(state.rootId);
     client.track(state.rootId); // session.status also checks the root inbox, so queued input is never settled as an idle root
     control.bindRoot(state.rootId); // bound as coordinator before the first message, hence before the first model request
     mark('root_bound', { rootId: state.rootId });
-    await client.session.promptAsync({ sessionID: state.rootId, agent: COORDINATOR, parts: [{ type: 'text', text: START_MESSAGE }] }, { throwOnError: true, signal });
+    await sendRoot(START_MESSAGE);
     mark('start_message_sent', { rootId: state.rootId });
     await options.onStarted?.({ client, rootId: state.rootId });
     let idleSeen = 0;
     let idleSource = '';
     while (true) {
+      if (events.failure && !runStopReason()) throw new Error(events.failure);
       if (!runStopReason()) await control.checkBudget(signal);
       if(!eagerLearningFailed&&control.completionSnapshot().some(r=>r.solved)) {
         try{await control.learningInputs(true);}
@@ -121,7 +129,7 @@ export async function runLoop(input: { state: RunState; options: LaunchOptions; 
             const at = Date.now();
             progress.append({ seq: control.audit.at(-1)?.seq ?? 0, t: at - t0, at, sessionID: state.rootId, op: 'root.continuation', allow: true,
               detail: { sequence: state.rootContinuations, assistantMessageID: state.lastContinuedAssistant, ...(profile.budget.maxRootContinuations !== undefined ? { trigger: continuation } : {}) } });
-            await client.session.promptAsync({ sessionID: state.rootId, agent: COORDINATOR, parts: [{ type: 'text', text: continuation === 'length' ? ROOT_CONTINUATION_MESSAGE : ROOT_EMPTY_CONTINUATION_MESSAGE }] }, { throwOnError: true, signal });
+            await sendRoot(continuation === 'length' ? ROOT_CONTINUATION_MESSAGE : ROOT_EMPTY_CONTINUATION_MESSAGE);
           }
           await delay(500, undefined, { signal });
           continue;
@@ -139,7 +147,7 @@ export async function runLoop(input: { state: RunState; options: LaunchOptions; 
           if (round.action === 'open_round') {
             idleSeen = 0; idleSource = '';
             mark('host_round', { mode: round.mode, assistantMessageID: state.rootResult.assistantMessageID });
-            await client.session.promptAsync({ sessionID: state.rootId, agent: COORDINATOR, parts: [{ type: 'text', text: round.text }] }, { throwOnError: true, signal });
+            await sendRoot(round.text);
             await delay(500, undefined, { signal });
             continue;
           }

@@ -42,7 +42,7 @@ export function normalizeKnowledgeRefKey(value: unknown): string | undefined {
   return `${m[1]}/${ref}`;
 }
 
-/** Plugin IDs (`ctf_http_request`) fold into dotted tool names (`http.request`), as the audit and replay use them. */
+/** Engine tool IDs (`ctf_http_request`) fold into dotted tool names (`http.request`), as the audit and replay use them. */
 const toolFamily = (tool: unknown): string | undefined => {
   if (typeof tool !== 'string' || !tool || tool.length > 64) return undefined;
   return tool.startsWith('ctf_') ? tool.slice(4).replace(/_/g, '.') : tool;

@@ -8,13 +8,14 @@ import { join } from 'node:path';
 // launcher, ControlService and ProgressLedger around a scripted engine (V13, V14-1A), and the Python replay metrics against the TS
 // workbook fold (V19). The report's own cases are in tests/eval/. No model, no container, loopback HTTP only.
 const fakeBridge = vi.hoisted(() => ({ start: vi.fn() }));
-vi.mock('@ctf/opencode-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedOpenCode: fakeBridge.start }));
+vi.mock('@ctf/pi-bridge', async importOriginal => ({ ...await importOriginal<object>(), startManagedPi: fakeBridge.start }));
 
 import { ControlService, type AuditRecord } from '../../apps/launcher/src/control-service.js';
 import { launch } from '../../apps/launcher/src/launch.js';
 import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { ProgressLedger, criticReviewOf, foldWorkbookAuditState, isRefutationReviewed, workbookAuditKey } from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
+import { fakeManagedPi, piConfigDocument } from './helpers/pi-launch-fixture.js';
 import { buildControlService } from './helpers/control-service-harness.js';
 import { CONCURRENCY_MARK, createDiagnosticsRuns, report, section } from './helpers/eval-diagnostics-runs.js';
 import { CHALLENGE, SECTIONS, createReplaySynth, criticLog, finishRun, replay, replayV2 } from './helpers/replay-synth.js';
@@ -34,9 +35,9 @@ describe('V13 diagnostics read what the launcher writes', () => {
     const dir = tempDir(), file = join(dir, 'profile.json');
     vi.stubEnv('SYNTH_PROVIDER_KEY', 'synthetic-provider-key-1234567890');
     temp.register(() => { vi.unstubAllEnvs(); });
-    writeFileSync(join(dir, 'opencode.json'), JSON.stringify({ model: 'fake/model', provider: { fake: { npm: '@ai-sdk/openai-compatible', options: { apiKey: '{env:SYNTH_PROVIDER_KEY}', baseURL: 'http://127.0.0.1:1' }, models: { model: {} } } } }));
+    writeFileSync(join(dir, 'pi.json'), JSON.stringify(piConfigDocument('SYNTH_PROVIDER_KEY')));
     writeFileSync(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'X', statement: 'synthetic statement' }] }));
-    writeFileSync(file, JSON.stringify({ profileId: 'synthetic-v13', opencode: { configPath: 'opencode.json' }, challenges: 'challenges.json', reference: { enabled: false },
+    writeFileSync(file, JSON.stringify({ profileId: 'synthetic-v13', pi: { configPath: 'pi.json' }, challenges: 'challenges.json', reference: { enabled: false },
       budget: { wallClockMs: 60_000, maxSteps: 50, maxToolJobs: 5, maxObservableTokens: 1_000_000, ...budget }, os: { platform: 'linux' } }));
     let service!: ControlService, n = 0, driven: Promise<void> | undefined;
     const bindRoot = ControlService.prototype.bindRoot;
@@ -52,13 +53,13 @@ describe('V13 diagnostics read what the launcher writes', () => {
     const answer = [{ info: { id: 'u1', role: 'user', time: { created: 1 } }, parts: [] },
       { info: { id: 'a1', sessionID: 'root', parentID: 'u1', role: 'assistant', agent: 'coordinator', tokens: { input: 1, output: 1, reasoning: 0 }, finish: 'stop', time: { created: 2, completed: 3 } }, parts: [{ type: 'text', text: 'done' }] }];
     const dispatches = () => ({ info: { id: 'dispatches', sessionID: 'root', role: 'user' }, parts: children.map(child => ({ type: 'tool', tool: 'task', callID: `dispatch-${child}`, state: { metadata: { sessionId: child } } })) });
-    fakeBridge.start.mockResolvedValue({ version: 'fake-1', close: async () => {}, client: { track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
+    fakeBridge.start.mockResolvedValue(fakeManagedPi({ track: () => undefined, app: { agents: async () => ({ data: [] }), skills: async () => ({ data: [] }) }, session: {
       create: async () => ({ data: { id: 'root' } }), abort: async () => ({ data: true }), children: async () => ({ data: [] }),
       get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, agent: agents.get(sessionID), ...(sessionID === 'root' ? {} : { parentID: 'root' }) } }),
       messages: async ({ sessionID }: { sessionID: string }) => ({ data: sessionID === 'root' ? [...answer, dispatches()] : [] }),
       status: async () => ({ data: { root: { type: 'idle' } } }),
       promptAsync: async () => { await (driven ??= drive({ handle: service.handle.bind(service), dispatch, exec })); return {}; }
-    } } });
+    } }, { version: 'fake-1' }));
     await launch({ profile: file, runsRoot: join(dir, 'runs'), runId: 'v13', allowHostJobs: true, toolImage: undefined });
     await driven;
     return join(dir, 'runs', 'v13');

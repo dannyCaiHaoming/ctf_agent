@@ -85,6 +85,17 @@ export interface LinkContext {
   read(path: string): string;
 }
 
+/** WP-6B 退役的引擎資產路徑；歷史 specs／analysis 保留原文連結，不因刪除目標而失效。 */
+const RETIRED_ENGINE_DIR = ['open', 'code'].join('');
+const RETIRED_TARGET_PREFIXES = Object.freeze([
+  `apps/${RETIRED_ENGINE_DIR}-plugin/`,
+  `packages/${RETIRED_ENGINE_DIR}-bridge/`,
+  `product/${RETIRED_ENGINE_DIR}/`,
+  `config/${RETIRED_ENGINE_DIR}.`,
+  `tests/contract/${RETIRED_ENGINE_DIR}`
+]);
+const isRetiredTarget = (target: string) => RETIRED_TARGET_PREFIXES.some(prefix => target.startsWith(prefix));
+
 /** file 為倉庫相對路徑（posix）。回傳失效連結的描述。 */
 export function findBrokenLinks(file: string, content: string, ctx: LinkContext): string[] {
   const broken: string[] = [];
@@ -97,7 +108,7 @@ export function findBrokenLinks(file: string, content: string, ctx: LinkContext)
       ? file
       : pathPart.startsWith('/') ? pathPart.slice(1) : posix.normalize(posix.join(posix.dirname(file), pathPart));
     if (!ctx.exists(target)) {
-      broken.push(`${file}: 目標檔不存在 -> ${raw}`);
+      if (!(file.startsWith('docs/superpowers/') && isRetiredTarget(target))) broken.push(`${file}: 目標檔不存在 -> ${raw}`);
       continue;
     }
     if (anchor && target.endsWith('.md')) {
@@ -287,6 +298,16 @@ describe('docs-lint: 純函式自檢', () => {
     expect(broken.join('\n')).toContain('missing.md');
     expect(broken.join('\n')).toContain('#nope');
     expect(broken.join('\n')).toContain('#程式碼標題');
+  });
+
+  it('退役引擎資產的失效連結只豁免 docs/superpowers/ 下的歷史文件', () => {
+    const retired = (path: string) => `[x](../../../${path})`;
+    const spec = 'docs/superpowers/specs/x.md';
+    expect(findBrokenLinks(spec, retired('apps/opencode-plugin/src/index.ts'), mem)).toEqual([]);
+    expect(findBrokenLinks(spec, retired('product/opencode/opencode.json'), mem)).toEqual([]);
+    expect(findBrokenLinks('docs/other.md', retired('apps/opencode-plugin/src/index.ts'), mem)).not.toEqual([]);
+    expect(findBrokenLinks('README.md', '[x](apps/opencode-plugin/src/index.ts)', mem)).not.toEqual([]);
+    expect(findBrokenLinks(spec, retired('apps/launcher/src/removed.ts'), mem)).not.toEqual([]);
   });
 
   it('狀態行與 plan/spec 規則', () => {

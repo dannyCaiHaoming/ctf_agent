@@ -11,8 +11,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@ctf/policy': fileURLToPath(new URL('./packages/policy/src/index.ts', import.meta.url)),
-      '@ctf/opencode-plugin': fileURLToPath(new URL('./apps/opencode-plugin/src/index.ts', import.meta.url)),
-      '@ctf/opencode-bridge': fileURLToPath(new URL('./packages/opencode-bridge/src/index.ts', import.meta.url)),
+      '@ctf/pi-bridge': fileURLToPath(new URL('./packages/pi-bridge/src/index.ts', import.meta.url)),
       '@ctf/local-target': fileURLToPath(new URL('./fixtures/local-target/src/server.ts', import.meta.url))
     }
   }

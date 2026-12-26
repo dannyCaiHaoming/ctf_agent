@@ -391,7 +391,7 @@ describe('HTTP accounting without sockets', () => {
 
 describe('release profile HTTP limit fields', () => {
   it('requires finite positive rates, positive safe integer counts and known budget fields', async () => {
-    const base = JSON.parse(await readFile('config/release-profile.m1-opencode.example.json', 'utf8'));
+    const base = JSON.parse(await readFile('config/release-profile.m1.example.json', 'utf8'));
     const path = join(temp.tempDir('http-ledger-profile-'), 'profile.json');
     const load = async (budget: Record<string, unknown>) => {
       await writeFile(path, JSON.stringify({ ...base, budget: { ...base.budget, ...budget } }).replace('"overflow"', '1e999'));
@@ -686,7 +686,7 @@ describe('G §4.7 target unreachable through the control service', () => {
 
 describe('G §4.7 release profile fields', () => {
   it('accepts a non-negative integer threshold (0 turns it off) and a positive integer span, and rejects anything else', async () => {
-    const base = JSON.parse(await readFile('config/release-profile.m1-opencode.example.json', 'utf8'));
+    const base = JSON.parse(await readFile('config/release-profile.m1.example.json', 'utf8'));
     const path = join(temp.tempDir('target-unreachable-profile-'), 'profile.json');
     const load = async (budget: Record<string, unknown>) => {
       await writeFile(path, JSON.stringify({ ...base, budget: { ...base.budget, ...budget } }));

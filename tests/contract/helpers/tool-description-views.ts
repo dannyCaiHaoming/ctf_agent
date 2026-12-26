@@ -1,10 +1,10 @@
-import { managedToolId } from '../../../apps/opencode-plugin/src/index.js';
+import { toolDescription } from '../../../apps/pi-extension/src/index.js';
 import { DESCRIBED_TOOLS } from './contract-expectations.js';
-import { agentPermission, readProductConfig, type createPluginHarness } from './v2-plugin-test-harness.js';
+import { agentPermission, managedToolId, readProductConfig } from './pi-contract-harness.js';
 
-/** Views over one plugin harness's tool descriptions; the byte budgets they are compared with stay in the tests. */
-export function descriptionViews(plugin: ReturnType<typeof createPluginHarness>) {
-  const description = (name: string) => plugin.description(name);
+/** Views over the Pi extension's tool descriptions; the byte budgets they are compared with stay in the tests. */
+export function descriptionViews(image: { toolInventory?: string; toolSummary?: string } = {}) {
+  const description = (name: string) => toolDescription(name, image);
   const bytes = (name: string) => Buffer.byteLength(description(name), 'utf8');
   const sumBytes = (names: readonly string[]) => names.reduce((total, name) => total + bytes(name), 0);
   return { description, bytes, sumBytes };

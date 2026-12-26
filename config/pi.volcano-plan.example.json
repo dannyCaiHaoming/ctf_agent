@@ -1,0 +1,28 @@
+{
+  "model": "volcano-plan/deepseek-v4.1-flash#high",
+  "agents": {
+    "coordinator": { "model": "volcano-plan/deepseek-v4.1-flash#off" },
+    "domain-solver": { "model": "volcano-plan/deepseek-v4.1-flash#high" },
+    "engineer": { "model": "volcano-plan/deepseek-v4.1-flash#high" },
+    "recovery-critic": { "model": "volcano-plan/deepseek-v4.1-flash#high" },
+    "verifier": { "model": "volcano-plan/deepseek-v4.1-flash#high" },
+    "static-analyst": { "model": "volcano-plan/deepseek-v4.1-flash#high" }
+  },
+  "providers": {
+    "volcano-plan": {
+      "name": "Volcano Custom Plan (AI Gateway)",
+      "api": "openai-completions",
+      "baseUrl": "$VOLCANO_PLAN_BASE_URL",
+      "apiKey": "$VOLCANO_PLAN_API_KEY",
+      "compat": { "supportsStore": false, "thinkingFormat": "deepseek", "supportsReasoningEffort": false },
+      "models": {
+        "deepseek-v4.1-flash": {
+          "name": "DeepSeek v4.1 Flash",
+          "reasoning": true,
+          "contextWindow": 128000,
+          "maxTokens": 8000
+        }
+      }
+    }
+  }
+}

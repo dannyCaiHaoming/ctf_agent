@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { workFiles } from '../../scripts/devloop/digest.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
-// 倉庫邊界 lint：不自建 provider 求解循環、OpenCode 只用公開接口、產品資產不含單題答案、測試資料只用合成值。
+// 倉庫邊界 lint：不自建 provider 求解循環、Pi 只用公開接口、已移除的 OpenCode 與 effect 不得回來、產品資產不含單題答案、測試資料只用合成值。
 // 所有檢查在目錄或檔案不存在時直接略過。
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -42,6 +42,14 @@ const ALLOWED_HOSTS: Record<string, string> = {
   x: '單標籤佔位主機（scope 字串樣本）',
   t: '單標籤佔位主機（target-unreachable 事件樣本 origin）',
   evil: '單標籤佔位主機（scope 越界負向案例）'
+};
+/** 只在指定測試檔放行的官方端點（固定期望比對 config 範例）；其他 tests/** 與 fixtures/** 一律只能用合成主機。 */
+const FILE_ALLOWED_HOSTS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  'tests/contract/pi-config-and-normalizer.test.ts': {
+    'api.deepseek.com': 'config/pi.deepseek.example.json 的官方 API 端點',
+    'dashscope.aliyuncs.com': 'config/pi.m1.example.json 的官方相容端點',
+    'ark.cn-beijing.volces.com': 'config/pi.volcano-coding.example.json 的官方端點'
+  }
 };
 const ALLOWED_FLAG_PREFIXES = ['synthetic', 'fictional', 'evil', 'right', 'wrong', 'proof', 'private', 'x'];
 // 以程式碼字面量拼接旗標或格式化模板時的起始字元（空字串亦允許）。
@@ -201,23 +209,61 @@ export function subpathExported(exportsField: Record<string, unknown>, subpath: 
   return patterns.length > 0 && exportsField[patterns[0]!] !== null;
 }
 
-/** V15 §3.1: OpenCode runtime and Effect versions are pinned exactly. */
-export function isPinnedRuntimePackage(name: string): boolean {
-  return name === 'effect' || name.startsWith('@opencode/') || name.startsWith(['@opencode', 'ai/'].join('-'));
+/** OpenCode 的 npm scope；名稱拼接組成，本檔與測試資料才不會出現字面值。 */
+const OPENCODE_SCOPE = ['@open', 'code'].join('');
+/** WP-6B：OpenCode 執行期與 `effect` 已整個移除，任何依賴、匯入或 node_modules 路徑都不得再出現。 */
+export function isRemovedRuntimePackage(name: string): boolean {
+  return name.startsWith(`${OPENCODE_SCOPE}/`) || name.startsWith(`${OPENCODE_SCOPE}-ai/`) || name === 'opencode' || name === 'opencode-ai' || name === 'effect' || name.startsWith('@effect/');
 }
-/** V15 §2: v1 packages and the in-process SDK/core are never used (process isolation, no native PTY dependency). */
-export function isForbiddenOpenCodePackage(name: string): boolean {
-  return name.startsWith(['@opencode', 'ai/'].join('-')) || name === '@opencode/sdk' || name === '@opencode/core';
+/** `node_modules/<已移除套件>` written as a path (assembled from parts so this file never matches itself). */
+const REMOVED_MODULE_PATH = new RegExp(['node_modules', `(?:${OPENCODE_SCOPE}(?:-ai)?/|@effect/|(?:opencode|opencode-ai|effect)(?![\\w-]))`].join('/'), 'g');
+/** WP-6B 退役的路徑：目錄、設定檔與舊契約測試都不得重建（空目錄或未追蹤檔案也算）。回傳仍然存在的相對路徑。 */
+export function retiredPathsPresent(root: string): string[] {
+  const name = ['open', 'code'].join('');
+  const entries = (dir: string, retired: (entry: string) => boolean) => existsSync(join(root, dir))
+    ? readdirSync(join(root, dir)).filter(retired).map(entry => `${dir}/${entry}`) : [];
+  return [
+    ...[`apps/${name}-plugin`, `packages/${name}-bridge`, `product/${name}`].filter(path => existsSync(join(root, path))),
+    ...entries('config', entry => entry.startsWith(`${name}.`)),
+    ...entries('tests/contract', entry => entry.startsWith(name) && /\.(test|gate)\.ts$/.test(entry))
+  ];
 }
-/** `node_modules/<forbidden package>` written as a path (pattern assembled from parts so this file never matches itself). */
-const FORBIDDEN_MODULE_PATH = new RegExp(`node_modules/(?:${['@opencode', 'ai'].join('-')}/|@opencode/(?:sdk|core)(?:/|\\b))`, 'g');
-/** Packages the host foundation plugin may import (plus `node:` built-ins, which have no package name). */
-const PLUGIN_ALLOWED_PACKAGES = ['@opencode/plugin', 'effect'];
-/** `@opencode/<pkg>[/<subpath>]` -> full package name (the exports cache key) and subpath. */
-export function opencodeImport(specifier: string): { packageName: string; subpath: string } | undefined {
-  const m = /^(@opencode\/[^/]+)(?:\/(.+))?$/.exec(specifier);
+/** 鎖檔裡實際安裝的套件名稱（含巢狀安裝）；專案本身的 `""` 條目不算。 */
+export function lockedPackageNames(lock: { packages?: Record<string, unknown> }): string[] {
+  const marker = 'node_modules/';
+  return Object.keys(lock.packages ?? {}).flatMap(key => { const at = key.lastIndexOf(marker); return at === -1 ? [] : [key.slice(at + marker.length)]; });
+}
+/** Pi SDK 與 typebox 一律精確版本：SDK 的小版本就可能改變事件與持久化語義。 */
+export function isPinnedPiPackage(name: string): boolean {
+  return name.startsWith('@earendil-works/pi-') || name === 'typebox';
+}
+/** `@earendil-works/pi-<pkg>[/<subpath>]` -> full package name and subpath. */
+export function piImport(specifier: string): { packageName: string; subpath: string } | undefined {
+  const m = /^(@earendil-works\/pi-[^/]+)(?:\/(.+))?$/.exec(specifier);
   return m ? { packageName: m[1]!, subpath: m[2] ?? '' } : undefined;
 }
+/** 直接引用 Pi 套件內部檔案的路徑（拼接組成，避免本檔命中）。 */
+const PI_MODULE_PATH = new RegExp(['node_modules', '@earendil-works', ''].join('/'), 'g');
+const PI_SDK_PACKAGES = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-ai', '@earendil-works/pi-agent-core'];
+/** 受限目錄與它允許匯入的套件（另允許 `node:` 內建與不離開該目錄的相對路徑）。 */
+const CONFINED_ROOTS: ReadonlyArray<readonly [root: string, packages: readonly string[]]> = [
+  ['apps/pi-extension', [...PI_SDK_PACKAGES, 'typebox']],
+  ['packages/pi-bridge', [...PI_SDK_PACKAGES, '@ctf/policy']]
+];
+/** 受限目錄裡只有指定檔案可以多匯入的套件：Worker 入口以 undici 公開的 dispatcher 掛在 provider 請求上。 */
+const CONFINED_FILE_PACKAGES: Readonly<Record<string, readonly string[]>> = {
+  'packages/pi-bridge/src/worker-entry.ts': ['undici']
+};
+/** 受限目錄裡違反依賴邊界的匯入（型別匯入與轉匯出也算）。 */
+export function confinedImportViolations(file: string, source: string, root: string, packages: readonly string[]): string[] {
+  return importSpecifiers(source).filter((spec) => {
+    if (spec.startsWith('node:')) return false;
+    if (spec.startsWith('.')) return !posix.join(posix.dirname(file), spec).startsWith(`${root}/`);
+    const name = packageNameOf(spec);
+    return name === undefined || !packages.includes(name);
+  });
+}
+
 /** A package's `exports`, or the reason it cannot be checked (missing package.json, missing or non-object exports). */
 export function readExports(packageName: string, root = REPO): Record<string, unknown> | string {
   const pkgJson = join(root, 'node_modules', ...packageName.split('/'), 'package.json');
@@ -243,19 +289,21 @@ export function findBadIps(text: string): string[] {
     .filter((ip) => !isReservedIPv4(ip) && !(ip in ALLOWED_PUBLIC_IPS));
 }
 
-function hostAllowed(host: string): boolean {
+function hostAllowed(host: string, file: string): boolean {
   const h = host.toLowerCase();
   if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return isReservedIPv4(h) || h in ALLOWED_PUBLIC_IPS;
   if (h === 'localhost' || h.endsWith('.localhost')) return true;
   if (/\.(test|example|invalid)$/.test(h) || h === 'example' || h === 'test' || h === 'invalid') return true;
   if (/(^|\.)example\.(com|net|org)$/.test(h)) return true;
+  if (Object.hasOwn(FILE_ALLOWED_HOSTS[file] ?? {}, h)) return true;
   return Object.keys(ALLOWED_HOSTS).some((p) => (p.startsWith('*.') ? h.endsWith(p.slice(1)) : h === p));
 }
 
-export function findBadHosts(text: string): string[] {
+/** `file` 是倉庫相對路徑；只有它對應的例外清單才生效，省略就只用全域清單。 */
+export function findBadHosts(text: string, file = ''): string[] {
   const bad: string[] = [];
   for (const m of text.matchAll(/\bhttps?:\/\/(?:[^\s/@'"`<>]*@)?([A-Za-z0-9._-]+)/g)) {
-    if (!hostAllowed(m[1]!)) bad.push(m[1]!);
+    if (!hostAllowed(m[1]!, file)) bad.push(m[1]!);
   }
   return bad;
 }
@@ -349,30 +397,72 @@ describe('repo-boundaries: 真實倉庫', () => {
     expect(problems).toEqual([]);
   });
 
-  it('OpenCode 與 effect 依賴為精確版本（@opencode/*、@opencode-ai/*、effect）', () => {
+  it('退役的目錄、設定檔與舊契約測試沒有重建', () => {
+    expect(retiredPathsPresent(REPO)).toEqual([]);
+  });
+
+  it('套件清單與 lockfile 沒有 OpenCode 與 effect', () => {
     const problems: string[] = [];
+    for (const m of manifests) {
+      const deps = depsOf(JSON.parse(readFileSync(join(REPO, m), 'utf8')) as Record<string, unknown>);
+      for (const name of Object.keys(deps)) if (isRemovedRuntimePackage(name)) problems.push(`${m}: 依賴 ${name}`);
+    }
+    const locked = lockedPackageNames(JSON.parse(readFileSync(join(REPO, 'package-lock.json'), 'utf8')) as { packages?: Record<string, unknown> });
+    expect(locked).toContain('typebox'); // 鎖檔解析不得落空
+    for (const name of locked) if (isRemovedRuntimePackage(name)) problems.push(`package-lock.json: ${name}`);
+    expect(problems).toEqual([]);
+  });
+
+  it('apps/、packages/ 與 tests/ 不匯入 OpenCode 與 effect，也不引用它們的 node_modules 路徑', () => {
+    const problems: string[] = [];
+    let checked = 0;
+    for (const f of ALL.filter((x) => /^(apps|packages|tests)\/.+\.(ts|mts|cts|js|mjs|cjs)$/.test(x))) {
+      const text = readText(f);
+      if (text === undefined) continue;
+      checked++;
+      for (const spec of importSpecifiers(text)) {
+        const name = packageNameOf(spec);
+        if (name && isRemovedRuntimePackage(name)) problems.push(`${f}: 匯入 ${spec}`);
+      }
+      // Generated imports (`resolve('node_modules/<pkg>/...')`) are dependencies too.
+      for (const m of text.matchAll(REMOVED_MODULE_PATH)) problems.push(`${f}: 路徑 ${m[0]}`);
+    }
+    expect(problems).toEqual([]);
+    expect(checked).toBeGreaterThan(100);
+  });
+
+  it('Pi SDK 與 typebox 依賴為精確版本，Pi 套件版本一致', () => {
+    const problems: string[] = [];
+    const piVersions = new Set<string>();
     let pinned = 0;
     for (const m of manifests) {
       const deps = depsOf(JSON.parse(readFileSync(join(REPO, m), 'utf8')) as Record<string, unknown>);
       for (const [name, v] of Object.entries(deps)) {
-        if (!isPinnedRuntimePackage(name)) continue;
+        if (!isPinnedPiPackage(name)) continue;
         pinned++;
         if (!isExactSemver(v)) problems.push(`${m}: ${name}@${v} 不是精確 semver`);
+        if (piImport(name)) piVersions.add(v);
       }
     }
     expect(problems).toEqual([]);
-    expect(pinned).toBeGreaterThanOrEqual(3); // @opencode/client、@opencode/plugin、effect
+    expect(pinned).toBeGreaterThanOrEqual(4); // pi-coding-agent、pi-ai、pi-agent-core、typebox
+    expect([...piVersions]).toHaveLength(1);
   });
 
-  it('apps/ 與 packages/ 匯入的 @opencode/* subpath 都在對應套件 exports 中（缺 package.json 或 exports 明確失敗）', () => {
+  it('undici 是精確版本的直接依賴', () => {
+    const root = depsOf(JSON.parse(readFileSync(join(REPO, 'package.json'), 'utf8')) as Record<string, unknown>);
+    expect(isExactSemver(root.undici ?? '')).toBe(true);
+  });
+
+  it('apps/、packages/、tests/ 匯入的 @earendil-works/pi-* subpath 都在套件 exports 中，且不引用套件內部路徑', () => {
     const problems: string[] = [];
     const exportsCache = new Map<string, Record<string, unknown> | string>();
     let checked = 0;
-    for (const f of sourceFiles) {
+    for (const f of ALL.filter((x) => /^(apps|packages|tests)\/.+\.(ts|mts|cts|js|mjs|cjs)$/.test(x))) {
       const text = readText(f);
       if (text === undefined) continue;
       for (const spec of importSpecifiers(text)) {
-        const target = opencodeImport(spec);
+        const target = piImport(spec);
         if (!target) continue;
         checked++;
         if (!exportsCache.has(target.packageName)) exportsCache.set(target.packageName, readExports(target.packageName));
@@ -380,43 +470,25 @@ describe('repo-boundaries: 真實倉庫', () => {
         if (typeof exp === 'string') problems.push(`${f}: ${spec}: ${exp}`);
         else if (!subpathExported(exp, target.subpath)) problems.push(`${f}: ${spec} 不在 ${target.packageName} 的 exports 中`);
       }
+      for (const m of text.matchAll(PI_MODULE_PATH)) problems.push(`${f}: 路徑 ${m[0]}`);
     }
     expect(problems).toEqual([]);
     expect(checked).toBeGreaterThan(0);
   });
 
-  it('apps/、packages/ 與 tests/ 不匯入也不依賴 @opencode-ai/*、@opencode/sdk、@opencode/core', () => {
+  it('apps/pi-extension/ 與 packages/pi-bridge/ 只匯入允許的套件與目錄內檔案，contracts.ts 只含型別', () => {
     const problems: string[] = [];
-    for (const m of manifests) {
-      const deps = depsOf(JSON.parse(readFileSync(join(REPO, m), 'utf8')) as Record<string, unknown>);
-      for (const name of Object.keys(deps)) if (isForbiddenOpenCodePackage(name)) problems.push(`${m}: 依賴 ${name}`);
-    }
-    for (const f of ALL.filter((x) => /^(apps|packages|tests)\/.+\.(ts|mts|cts|js|mjs|cjs)$/.test(x))) {
-      const text = readText(f);
-      if (text === undefined) continue;
-      for (const spec of importSpecifiers(text)) {
-        const name = packageNameOf(spec);
-        if (name && isForbiddenOpenCodePackage(name)) problems.push(`${f}: 匯入 ${spec}`);
-      }
-      // Generated imports (`resolve('node_modules/<pkg>/...')`) are dependencies too.
-      for (const m of text.matchAll(FORBIDDEN_MODULE_PATH)) problems.push(`${f}: 路徑 ${m[0]}`);
-    }
-    expect(problems).toEqual([]);
-  });
-
-  it('apps/opencode-plugin/src/** 不匯入 zod（插件只依賴 @opencode/plugin、effect 與 Node 內建）', () => {
-    const problems: string[] = [];
-    const files = sourceFiles.filter((f) => f.startsWith('apps/opencode-plugin/src/'));
-    expect(files.length).toBeGreaterThan(0);
-    for (const f of files) {
-      const text = readText(f);
-      if (text === undefined) continue;
-      for (const spec of importSpecifiers(text)) {
-        const name = packageNameOf(spec);
-        if (name === 'zod') problems.push(`${f}: 匯入 ${spec}`);
-        else if (name && !PLUGIN_ALLOWED_PACKAGES.includes(name)) problems.push(`${f}: 匯入非允許套件 ${spec}`);
+    for (const [root, packages] of CONFINED_ROOTS) {
+      for (const f of sourceFiles.filter((x) => x.startsWith(`${root}/src/`))) {
+        const text = readText(f);
+        if (text === undefined) continue;
+        for (const spec of confinedImportViolations(f, text, root, [...packages, ...CONFINED_FILE_PACKAGES[f] ?? []])) problems.push(`${f}: 匯入 ${spec}`);
+        if (root === 'apps/pi-extension' && !f.endsWith('/entry.ts') && importsFacade(text, 'index')) problems.push(`${f}: 匯入 index`);
       }
     }
+    const contracts = 'packages/pi-bridge/src/contracts.ts';
+    expect(sourceFiles).toContain(contracts);
+    for (const line of runtimeDeclarations(readText(contracts) ?? '')) problems.push(`${contracts}: runtime 宣告 ${line}`);
     expect(problems).toEqual([]);
   });
 
@@ -450,17 +522,6 @@ describe('repo-boundaries: 真實倉庫', () => {
     expect(checked).toBeGreaterThanOrEqual(CONTROL_BASE.length);
   });
 
-  it('apps/opencode-plugin/src/ 除 entry.ts 外不匯入插件入口 index（含 type-only 與轉匯出）', () => {
-    const files = sourceFiles.filter((f) => f.startsWith('apps/opencode-plugin/src/') && !f.endsWith('/entry.ts'));
-    expect(files.length).toBeGreaterThan(0);
-    const problems: string[] = [];
-    for (const f of files) {
-      const text = readText(f);
-      if (text !== undefined && importsFacade(text, 'index')) problems.push(`${f}: 匯入 index`);
-    }
-    expect(problems).toEqual([]);
-  });
-
   it('product/** 不含旗標樣式字串與本機題目名稱', () => {
     const problems: string[] = [];
     for (const f of ALL.filter((x) => x.startsWith('product/'))) {
@@ -481,7 +542,7 @@ describe('repo-boundaries: 真實倉庫', () => {
       const text = readText(f);
       if (text === undefined) continue;
       for (const ip of findBadIps(text)) problems.push(`${f}: IP ${ip}`);
-      for (const h of findBadHosts(text)) problems.push(`${f}: 主機 ${h}`);
+      for (const h of findBadHosts(text, f)) problems.push(`${f}: 主機 ${h}`);
       for (const fl of findBadFlags(text)) problems.push(`${f}: 旗標 ${fl}`);
     }
     expect(problems).toEqual([]);
@@ -498,42 +559,61 @@ describe('repo-boundaries: 純函式自檢', () => {
     expect(isForbiddenProvider('@anthropic-ai/sdk')).toBe(true);
     expect(isForbiddenProvider('ai')).toBe(true);
     expect(isForbiddenProvider('aixyz')).toBe(false);
-    expect(isForbiddenProvider(['@opencode', 'ai/sdk'].join('-'))).toBe(false);
-    expect(isForbiddenProvider('@opencode/client')).toBe(false);
+    expect(isForbiddenProvider(`${OPENCODE_SCOPE}-ai/sdk`)).toBe(false);
+    expect(isForbiddenProvider(`${OPENCODE_SCOPE}/client`)).toBe(false);
     expect(importSpecifiers("import a from 'openai';\nconst b = require('ollama');\nawait import('x/y');\nexport * from './z'"))
       .toEqual(['openai', 'ollama', 'x/y', './z']);
     expect(packageNameOf('@scope/p/sub')).toBe('@scope/p');
     expect(packageNameOf('node:fs')).toBeUndefined();
   });
 
-  it('OpenCode 版本與 exports', () => {
+  it('已移除套件的名稱、匯入、路徑與鎖檔判定', () => {
+    for (const name of [`${OPENCODE_SCOPE}/client`, `${OPENCODE_SCOPE}/plugin`, `${OPENCODE_SCOPE}/sdk`, `${OPENCODE_SCOPE}/core`, `${OPENCODE_SCOPE}-ai/sdk`, `${OPENCODE_SCOPE}-ai/plugin`, 'opencode', 'opencode-ai', 'effect', '@effect/platform-node'])
+      expect(isRemovedRuntimePackage(name), name).toBe(true);
+    for (const name of ['effect-ts', 'effects', 'zod', `${OPENCODE_SCOPE}x/x`, 'opencode-extra', '@ctf/pi-bridge']) expect(isRemovedRuntimePackage(name), name).toBe(false);
+    const sample = ['import a from ', "'", `${OPENCODE_SCOPE}-ai/plugin`, "';"].join('');
+    expect(importSpecifiers(sample).map(packageNameOf).filter((n): n is string => !!n).some(isRemovedRuntimePackage)).toBe(true);
+    const mod = (pkg: string) => ['node_modules', pkg].join('/');
+    const paths = [`${OPENCODE_SCOPE}/core/x`, `${OPENCODE_SCOPE}-ai/plugin`, `${OPENCODE_SCOPE}/client/dist/x.js`, 'effect', 'effect/dist/x.js', '@effect/platform-node', 'opencode-ai/bin', 'effect-ts', 'typebox', 'effects'].map(mod).join(' ');
+    expect([...paths.matchAll(REMOVED_MODULE_PATH)]).toHaveLength(7);
+    expect(lockedPackageNames({ packages: { '': {}, [mod('effect')]: {}, [`${mod('a')}/${mod('@b/c')}`]: {} } })).toEqual(['effect', '@b/c']);
+  });
+
+  it('版本與 exports 解析', () => {
     expect(isExactSemver('1.19.0')).toBe(true);
     expect(isExactSemver('2.5.1')).toBe(true);
-    for (const name of ['@opencode/client', '@opencode/plugin', 'effect', ['@opencode', 'ai/plugin'].join('-')]) expect(isPinnedRuntimePackage(name), name).toBe(true);
-    for (const name of ['effect-ts', 'zod', '@opencodex/x']) expect(isPinnedRuntimePackage(name), name).toBe(false);
-    for (const name of [['@opencode', 'ai/sdk'].join('-'), ['@opencode', 'ai/plugin'].join('-'), '@opencode/sdk', '@opencode/core']) expect(isForbiddenOpenCodePackage(name), name).toBe(true);
-    for (const name of ['@opencode/client', '@opencode/plugin', 'opencode', '@opencode/sdk-extra']) expect(isForbiddenOpenCodePackage(name), name).toBe(false);
-    expect(opencodeImport('@opencode/client')).toEqual({ packageName: '@opencode/client', subpath: '' });
-    expect(opencodeImport('@opencode/plugin/effect')).toEqual({ packageName: '@opencode/plugin', subpath: 'effect' });
-    expect(opencodeImport('effect')).toBeUndefined();
-    expect(readExports('@opencode/does-not-exist')).toBe('@opencode/does-not-exist 缺 package.json');
-    expect(typeof readExports('@opencode/client')).toBe('object');
-    expect(subpathExported(readExports('@opencode/plugin') as Record<string, unknown>, '')).toBe(true);
-    expect(subpathExported(readExports('@opencode/plugin') as Record<string, unknown>, 'effect')).toBe(true);
-    for (const blockedPath of ['gui/host', 'gui/builtin', 'gui/anything']) expect(subpathExported(readExports('@opencode/plugin') as Record<string, unknown>, blockedPath), blockedPath).toBe(false);
+    for (const v of ['^1.19.0', '~1.19.0', '*', 'git:x', 'github:a/b', 'file:../x', 'link:x', 'http://x']) expect(isExactSemver(v)).toBe(false);
+    expect(readExports('@earendil-works/does-not-exist')).toBe('@earendil-works/does-not-exist 缺 package.json');
+    expect(typeof readExports('@earendil-works/pi-ai')).toBe('object');
+    expect(subpathExported(readExports('@earendil-works/pi-ai') as Record<string, unknown>, 'compat')).toBe(true);
     expect(subpathExported({ '.': {}, './x/*': {}, './x/private/*': null }, 'x/private/a')).toBe(false);
     expect(subpathExported({ '.': {}, './x/*': {}, './x/private/*': null }, 'x/public/a')).toBe(true);
-    const sample = ['import a from ', "'", ['@opencode', 'ai/plugin'].join('-'), "';"].join('');
-    expect(importSpecifiers(sample).map(packageNameOf).filter((n): n is string => !!n).some(isForbiddenOpenCodePackage)).toBe(true);
-    expect([...`resolve('node_modules/${['@opencode', 'ai'].join('-')}/plugin/dist/tool.js')`.matchAll(FORBIDDEN_MODULE_PATH)]).toHaveLength(1);
-    const mod = (pkg: string) => ['node_modules', '@opencode', pkg].join('/');
-    expect([...`${mod('core/x')} ${mod('sdk')} ${mod('client/x')}`.matchAll(FORBIDDEN_MODULE_PATH)]).toHaveLength(2);
-    for (const v of ['^1.19.0', '~1.19.0', '*', 'git:x', 'github:a/b', 'file:../x', 'link:x', 'http://x']) expect(isExactSemver(v)).toBe(false);
     const exp = { '.': {}, './tool': {}, './v2/*': {} };
     expect(subpathExported(exp, '')).toBe(true);
     expect(subpathExported(exp, 'tool')).toBe(true);
     expect(subpathExported(exp, 'v2/client')).toBe(true);
     expect(subpathExported(exp, 'internal/secret')).toBe(false);
+  });
+
+  it('Pi 版本、exports 與依賴邊界', () => {
+    for (const name of ['@earendil-works/pi-ai', '@earendil-works/pi-coding-agent', '@earendil-works/pi-agent-core', 'typebox']) expect(isPinnedPiPackage(name), name).toBe(true);
+    for (const name of ['@earendil-works/other', 'typebox-extra', 'effect']) expect(isPinnedPiPackage(name), name).toBe(false);
+    expect(piImport('@earendil-works/pi-ai/compat')).toEqual({ packageName: '@earendil-works/pi-ai', subpath: 'compat' });
+    expect(piImport('typebox')).toBeUndefined();
+    const exp = readExports('@earendil-works/pi-coding-agent') as Record<string, unknown>;
+    expect(subpathExported(exp, '')).toBe(true);
+    expect(subpathExported(exp, 'dist/core/agent-session.js')).toBe(false);
+    expect([...`resolve('node_modules/${'@earendil-works'}/pi-ai/dist/index.js')`.matchAll(PI_MODULE_PATH)]).toHaveLength(1);
+    const [, bridge] = CONFINED_ROOTS[1]!, [, extension] = CONFINED_ROOTS[0]!;
+    const violations = (source: string, packages: readonly string[] = bridge) => confinedImportViolations('packages/pi-bridge/src/a.ts', source, 'packages/pi-bridge', packages);
+    for (const sample of ["import { a } from './contracts.js';", "import { b } from 'node:fs';", "import type { C } from '@earendil-works/pi-ai/compat';", "import { d } from '@ctf/policy';"])
+      expect(violations(sample), sample).toEqual([]);
+    for (const sample of ["import { a } from 'fs';", "import { z } from 'zod';", "import { x } from '../../../apps/launcher/src/x.js';", "export * from '@ctf/local-target';",
+      "const m = await import('../../policy/src/index.js');", "import { t } from 'typebox';", "import { r } from '/abs/x.js';",
+      "import { Agent } from 'undici';", "import { Agent } from 'undici/lib/dispatcher/agent.js';"])
+      expect(violations(sample), sample).toHaveLength(1);
+    expect(violations("import { d } from '@ctf/policy';", extension)).toHaveLength(1);
+    expect(violations("import { T } from 'typebox';", extension)).toEqual([]);
   });
 
   it('control/ 分層：control-service 匯入與 types.ts runtime 宣告', () => {
@@ -633,6 +713,32 @@ describe('repo-boundaries: 純函式自檢', () => {
     expect(findBadHosts(`http://${dot(8, 8, 8, 8)}/`)).toEqual([dot(8, 8, 8, 8)]);
     const lookalike = ['notoracle', 'cloud.com'].join(''); // built at runtime so this file's own scan stays clean
     expect(findBadHosts(`https://${lookalike}`)).toEqual([lookalike]);
+  });
+
+  it('主機規則：官方端點只在指定的固定期望測試檔放行', () => {
+    const allowedIn = 'tests/contract/pi-config-and-normalizer.test.ts';
+    // 主機名以陣列拼接，本檔自身的掃描才不會命中。
+    const official = [['api', 'deepseek', 'com'], ['dashscope', 'aliyuncs', 'com'], ['ark', 'cn-beijing', 'volces', 'com']].map(parts => parts.join('.'));
+    for (const host of official) {
+      expect(findBadHosts(`https://${host}/v1`, allowedIn), host).toEqual([]);
+      for (const other of ['tests/contract/pi-launch.test.ts', 'fixtures/synthetic.json', ''])
+        expect(findBadHosts(`https://${host}/v1`, other), `${host} in ${other}`).toEqual([host]);
+      // 例外只認完整主機名，不擴及子網域。
+      const sub = ['sub', host].join('.');
+      expect(findBadHosts(`https://${sub}`, allowedIn), host).toEqual([sub]);
+    }
+  });
+
+  it('退役路徑：目錄、設定檔與舊契約測試任一重建都檢出，其他檔案不算', () => {
+    const root = temp.tempDir('retired-paths-'), name = ['open', 'code'].join('');
+    const write = (path: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), ''); };
+    for (const path of ['config/pi.m1.example.json', 'tests/contract/pi-launch.test.ts', `tests/contract/${name}-notes.md`, `apps/pi-extension/src/${name}.ts`]) write(path);
+    expect(retiredPathsPresent(root)).toEqual([]);
+    const retired = [`apps/${name}-plugin`, `packages/${name}-bridge`, `product/${name}`];
+    for (const path of retired) mkdirSync(join(root, path), { recursive: true });
+    const files = [`config/${name}.m1.example.json`, `tests/contract/${name}-v2-plugin.test.ts`, `tests/contract/${name}.test.ts`];
+    for (const path of files) write(path);
+    expect(retiredPathsPresent(root).sort()).toEqual([...retired, ...files].sort());
   });
 
   it('工作包紀錄：命中檔名、內容與跳脫寫法，訊息不含命中的名稱', () => {

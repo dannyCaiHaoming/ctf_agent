@@ -285,7 +285,7 @@ describe('M5: optional domain-solver closure', () => {
       const file = join(dir, name);
       writeFileSync(file, JSON.stringify({
         profileId: 'synthetic-solver-closure',
-        opencode: {configPath: './opencode.json'},
+        pi: {configPath: './pi.json'},
         reference: {enabled: false},
         budget: {wallClockMs: 600000, maxSteps: 50, maxToolJobs: 20, maxObservableTokens: 50000, ...extraBudget},
         os: {platform: 'macos'}
@@ -492,7 +492,7 @@ describe('r27: solverClosureNoCandidateReserveMs', () => {
     let i = 0;
     const load = (extraBudget: Record<string, unknown>) => {
       const file = join(dir, `p${++i}.json`);
-      writeFileSync(file, JSON.stringify({profileId: 'synthetic-nocand', opencode: {configPath: './opencode.json'}, reference: {enabled: false},
+      writeFileSync(file, JSON.stringify({profileId: 'synthetic-nocand', pi: {configPath: './pi.json'}, reference: {enabled: false},
         budget: {wallClockMs: 600000, maxSteps: 50, maxToolJobs: 20, maxObservableTokens: 50000, ...extraBudget}, os: {platform: 'macos'}}));
       return loadReleaseProfile(file);
     };
@@ -562,7 +562,7 @@ describe('V6-1: solverClosureAfterTurnMs (turn_wall_clock)', () => {
     let i = 0;
     const load = (extraBudget: Record<string, unknown>) => {
       const file = join(dir, `p${++i}.json`);
-      writeFileSync(file, JSON.stringify({profileId: 'synthetic-turn', opencode: {configPath: './opencode.json'}, reference: {enabled: false},
+      writeFileSync(file, JSON.stringify({profileId: 'synthetic-turn', pi: {configPath: './pi.json'}, reference: {enabled: false},
         budget: {wallClockMs: 600000, maxSteps: 50, maxToolJobs: 20, maxObservableTokens: 50000, ...extraBudget}, os: {platform: 'macos'}}));
       return loadReleaseProfile(file);
     };

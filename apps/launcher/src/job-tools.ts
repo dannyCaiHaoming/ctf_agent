@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
-/** Bytes per `job.read` page; well below the 262144-byte `tool_output.max_bytes` of product/opencode/opencode.json. */
+/** Bytes per `job.read` page; well below the 262144-byte `toolOutput.maxBytes` of product/pi/pi.json. */
 export const JOB_PAGE_BYTES = 32768;
 /** Stored bytes per output stream; anything past this is dropped and the stream is marked truncated. */
 export const JOB_OUTPUT_LIMIT = 1048576;

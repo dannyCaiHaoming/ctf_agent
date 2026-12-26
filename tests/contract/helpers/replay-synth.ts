@@ -23,7 +23,7 @@ export function finishRun(r: LoggableRun): void {
   r.log(30, 'stop_marked', 'root', 'coordinator', { reason: 'completed' });
   r.log(31, 'stop_enumerated', 'root', 'coordinator', { sessions: ['root'] });
   r.state.status = 'completed'; r.state.stopReason = 'completed';
-  r.state.timeline = [{ t: 0, event: 'start' }, { t: 67, event: 'root_idle' }, { t: 74, event: 'opencode_closed' }];
+  r.state.timeline = [{ t: 0, event: 'start' }, { t: 67, event: 'root_idle' }, { t: 74, event: 'engine_closed' }];
 }
 export const criticLog = (r: LoggableRun, t: number, detail: Row = {}) =>
   r.log(t, 'progress.note', 'critic-1', 'recovery-critic', { challenge: CHALLENGE, stage: 'recovery', route: 'continue', summary: 'synthetic review', ...detail });
@@ -153,7 +153,7 @@ export function createReplaySynth(temp: TempCleanup) {
       runId, rootSessionId: 'root', status: 'completed', stopReason: 'completed',
       budget: { maxToolJobs: 2, maxObservableTokens: 1000 },
       usageTotal: { availability: 'reported', input_tokens: 10, output_tokens: 5, reasoning_tokens: 1, lowerBound: false },
-      timeline: [{ t: 0, event: 'start' }, { t: 100, event: 'opencode_closed' }],
+      timeline: [{ t: 0, event: 'start' }, { t: 100, event: 'engine_closed' }],
     };
     const modelCalls = [{
       admitNo: 1, sessionID: 'root', role: 'coordinator', provider: 'p', model: 'm', finish: 'stop',

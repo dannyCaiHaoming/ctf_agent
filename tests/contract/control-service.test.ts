@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { join, relative } from 'node:path';
 import { ControlDenied, type ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { MAX_BODY_BYTES, startControlRpc } from '../../apps/launcher/src/control-rpc.js';
-import { createPluginHarness, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { createExtensionHarness } from './helpers/pi-extension-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture, holdingTarget } from './helpers/native-dispatch-fixture.js';
 import { createControlHarness, messageOf, buildControlService } from './helpers/control-service-harness.js';
@@ -228,16 +228,21 @@ describe('control service permission layer', () => {
 });
 
 describe('plugin denies when the control service cannot answer', () => {
-  const context = (h: PluginHarness) => h.context({ sessionID: 'root', agent: 'coordinator', model: { providerID: 'p', id: 'm' }, maxTokens: 1000 });
+  const facts = () => ({ requestKind: 'primary' as const, attempt: 0, providerID: 'p', modelID: 'm', messageID: 'msg_u1', requestMessageIDs: ['msg_u1'], engineMaxTokens: 1000, requestMaxTokensObserved: 1000 });
+  const extensionFor = async (controlUrl: string, controlToken: string, options: { tools?: string[]; requestTimeoutMs?: number } = {}) => {
+    const h = await createExtensionHarness(temp, { controlUrl, controlToken, tools: options.tools ?? [], ...(options.requestTimeoutMs !== undefined ? { requestTimeoutMs: options.requestTimeoutMs } : {}) });
+    await h.start('root', 'coordinator'); h.assistant('root', 'msg_a1');
+    return h;
+  };
+  const context = (h: Awaited<ReturnType<typeof extensionFor>>) => h.gate.beforeModelCall('root', facts());
 
   it('rejects a wrong transport credential and accepts the right one', async () => {
     const rpc = await startControlRpc(async () => ({ maxOutputTokens: 500, admitNo: 1 }));
     try {
-      const wrong = createPluginHarness({ controlUrl: rpc.url, controlToken: 'x'.repeat(48) });
+      const wrong = await extensionFor(rpc.url, 'x'.repeat(48));
       await expect(context(wrong)).rejects.toThrow('denied');
-      const right = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token });
-      const out = await context(right);
-      expect(out.options.maxTokens).toBe(500);
+      const right = await extensionFor(rpc.url, rpc.token);
+      await expect(context(right)).resolves.toEqual({ admitNo: 1, maxOutputTokens: 500 });
     } finally { await rpc.close(); }
   });
 
@@ -263,21 +268,22 @@ describe('plugin denies when the control service cannot answer', () => {
   it('rejects when the service never replies, is unreachable, or replies with something unusable', async () => {
     const silent = await startControlRpc(() => new Promise(() => undefined));
     try {
-      const h = createPluginHarness({ controlUrl: silent.url, controlToken: silent.token, requestTimeoutMs: 200 });
+      const h = await extensionFor(silent.url, silent.token, { requestTimeoutMs: 200 });
       await expect(context(h)).rejects.toThrow('denied');
-      await expect(h.toolBefore({ tool: 'read', sessionID: 'root', callID: 'c', input: {} })).rejects.toThrow('denied');
+      const verdict = await h.approve('root', 'read', 'c', {});
+      expect(verdict).toMatchObject({ block: true, reason: expect.stringContaining('denied') });
     } finally { await silent.close(); }
     const garbage = await startControlRpc(async () => 'not an admission');
     try {
-      await expect(context(createPluginHarness({ controlUrl: garbage.url, controlToken: garbage.token }))).rejects.toThrow('denied');
+      await expect(context(await extensionFor(garbage.url, garbage.token))).rejects.toThrow('denied: control reply');
     } finally { await garbage.close(); }
     // An admission without a positive admitNo is no admission either.
     const partial = await startControlRpc(async () => ({ maxOutputTokens: 500 }));
     try {
-      await expect(context(createPluginHarness({ controlUrl: partial.url, controlToken: partial.token }))).rejects.toThrow('denied: control reply');
+      await expect(context(await extensionFor(partial.url, partial.token))).rejects.toThrow('denied: control reply');
     } finally { await partial.close(); }
-    const gone = createPluginHarness({ controlUrl: silent.url, controlToken: silent.token });
-    await expect(gone.prompt({ sessionID: 'root', messageID: 'm' })).rejects.toThrow('denied');
+    const gone = await extensionFor(silent.url, silent.token);
+    await expect(context(gone)).rejects.toThrow('denied');
   });
 });
 
@@ -765,9 +771,9 @@ describe('C design section 3.2 item 1: read path denial carries rootTag diagnost
   it('classifies materials/work/published-looking sandbox paths and skill-adjacent paths, never allowing them', async () => {
     const { workdir, before, service } = await cDenialFixture();
     for (const [sub, tag] of [['materials/statement.md', 'materials'], ['work/ses_x/note.txt', 'work'],
-      ['published/abc.bin', 'published'], ['config/opencode/skills/x/SKILL.md', 'skill'],
+      ['published/abc.bin', 'published'], ['config/pi/skills/x/SKILL.md', 'skill'],
       // `skill` needs both a leading config/ and a skills segment; either one alone stays outside.
-      ['config/opencode/other/SKILL.md', 'outside'], ['other/skills/x/SKILL.md', 'outside']] as const) {
+      ['config/pi/other/SKILL.md', 'outside'], ['other/skills/x/SKILL.md', 'outside']] as const) {
       const err = await before('solver', 'read', { filePath: join(workdir, sub) }).catch((e: Error) => e);
       expect(err).toBeInstanceOf(Error);
       expect((err as Error).message).toBe('denied: read path. read is limited to the Skill directory; '
@@ -948,27 +954,31 @@ describe('r21 §1: long control RPC keepalive', () => {
     expect(text.startsWith('\n')).toBe(true);
     expect(JSON.parse(text)).toEqual({ error: 'denied: synthetic late refusal' });
 
-    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
-    await expect(plugin.run('http.request', { url: 'http://127.0.0.1:1' }, { sessionID: 's1', callID: 'late', signal: new AbortController().signal })).rejects.toThrow('denied: synthetic late refusal');
+    const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
+    await h.start('s1', 'domain-solver'); h.assistant('s1', 'msg_a1');
+    const args = { url: 'http://127.0.0.1:1' };
+    await h.approve('s1', 'ctf_http_request', 'late', args);
+    await expect(h.execute('s1', 'ctf_http_request', 'late', args)).rejects.toThrow('denied: synthetic late refusal');
   });
 
-  it('the plugin sends x-ctf-heartbeat only above 60s and parses a newline-prefixed reply', async () => {
+  it('the extension sends x-ctf-heartbeat only above 60s and parses a newline-prefixed reply', async () => {
     const seen: Array<{ operation: string; headers: IncomingHttpHeaders }> = [];
     const server = createServer(async (request, response) => {
       const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(chunk as Buffer);
       const operation = JSON.parse(Buffer.concat(chunks).toString()).operation as string;
       seen.push({ operation, headers: request.headers });
-      if (operation === 'tool.before') { response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ result: { allowed: true, rpcTimeoutMs: seen.length === 1 ? 70_000 : 30_000 } })); return; }
+      if (operation === 'tool.before') { const count = seen.filter(entry => entry.operation === 'tool.before').length; response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ result: { allowed: true, rpcTimeoutMs: count === 1 ? 70_000 : 30_000 } })); return; }
       response.writeHead(200, { 'content-type': 'application/json' }); response.write('\n'); await rpcSleep(20); response.write('\n');
       response.end(JSON.stringify({ result: { synthetic: true } }));
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     temp.register(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
     const port = (server.address() as { port: number }).port;
-    const plugin = createPluginHarness({ controlUrl: `http://127.0.0.1:${port}/control`, controlToken: 'synthetic-token-0123456789abcdef0123', tools: ['http.request'] });
-    const signal = new AbortController().signal;
-    expect(await plugin.run('http.request', { url: 'http://127.0.0.1:1' }, { sessionID: 's1', callID: 'long', signal })).toEqual({ content: [{ type: 'text', text: '{"synthetic":true}' }], output: '{"synthetic":true}' });
-    await plugin.run('http.request', { url: 'http://127.0.0.1:1' }, { sessionID: 's1', callID: 'short', signal });
+    const h = await createExtensionHarness(temp, { controlUrl: `http://127.0.0.1:${port}/control`, controlToken: 'synthetic-token-0123456789abcdef0123', tools: ['http.request'] });
+    await h.start('s1', 'domain-solver'); h.assistant('s1', 'msg_a1');
+    const args = { url: 'http://127.0.0.1:1' };
+    expect((await h.callTool('s1', 'ctf_http_request', 'long', args)).text).toBe('{"synthetic":true}');
+    expect((await h.callTool('s1', 'ctf_http_request', 'short', args)).text).toBe('{"synthetic":true}');
     const executes = seen.filter(s => s.operation === 'tool.execute');
     expect(executes.map(s => s.headers['x-ctf-heartbeat'])).toEqual(['1', undefined]);
     // Hooks using the 15s default never ask for heartbeats.
@@ -983,10 +993,11 @@ describe('r21 §1: long control RPC keepalive', () => {
       await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
       return 'never sent';
     }, { heartbeatIntervalMs: 20 }); temp.register(rpc.close);
-    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
+    const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['http.request'] });
+    await h.start('s1', 'domain-solver'); h.assistant('s1', 'msg_a1');
     const args = { url: 'http://127.0.0.1:1' }, abort = new AbortController();
-    await plugin.toolBefore({ sessionID: 's1', tool: 'ctf_http_request', callID: 'aborted', input: args });
-    const pending = plugin.executeTool('ctf_http_request', args, { sessionID: 's1', callID: 'aborted', signal: abort.signal });
+    await h.approve('s1', 'ctf_http_request', 'aborted', args);
+    const pending = h.execute('s1', 'ctf_http_request', 'aborted', args, abort.signal);
     await rpcSleep(80); abort.abort();
     await expect(pending).rejects.toThrow('denied: control unavailable');
     await vi.waitFor(() => expect(handlerSignal?.aborted).toBe(true));
@@ -1050,9 +1061,13 @@ describe('MVP-1 §2.2.3: control-rpc 8 MiB request cap & JSON 413', () => {
 
     const rpc = await startControlRpc((sid, op, input, signal) => h.service.handle(sid, op, input, signal));
     temp.register(rpc.close);
-    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.write'] });
-    const execWrite = (callID: string, args: Record<string, unknown>) =>
-      plugin.run('workspace.write', structuredClone(args), { sessionID: 'solver-1', messageID: 'm-w1', callID, signal: new AbortController().signal });
+    const ext = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.write'] });
+    await ext.start('solver-1', 'domain-solver'); ext.assistant('solver-1', 'msg_a1');
+    const execWrite = async (callID: string, args: Record<string, unknown>) => {
+      const out = await ext.callTool('solver-1', 'ctf_workspace_write', callID, structuredClone(args));
+      if (out.isError) throw new Error(out.text);
+      return out;
+    };
 
     // 1 MiB base64 (~1.33 MiB RPC payload)
     const rawBin = Buffer.alloc(1024 * 1024, 0xab);
@@ -1079,8 +1094,8 @@ describe('MVP-1 §2.2.3: control-rpc 8 MiB request cap & JSON 413', () => {
     expect(await bigRaw.json()).toEqual({ error: 'denied: request too large' });
 
     const hugeArgs = { path: 'work/huge.txt', content: '\x01'.repeat(1_500_000), encoding: 'utf8' };
-    await expect(plugin.toolBefore({ sessionID: 'solver-1', tool: 'ctf_workspace_write', callID: 'w-8m', input: hugeArgs }))
-      .rejects.toThrow('denied: request too large');
+    const huge = await ext.callTool('solver-1', 'ctf_workspace_write', 'w-8m', hugeArgs);
+    expect(huge.isError).toBe(true); expect(huge.text).toContain('denied: request too large');
   });
 });
 

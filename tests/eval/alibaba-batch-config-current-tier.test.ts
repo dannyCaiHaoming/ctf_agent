@@ -178,7 +178,7 @@ describe('V28 A2 alibaba-batch-config: the current tier uses its own template', 
     expect(bad?.passed).toBe(false);
     expect(asRecord(asArray(bad?.challenges)[0])).toMatchObject({ profile_loaded: false, gap: 'release_profile_load_failed' });
 
-    const own = ['profileId', 'opencode', 'challenges', 'os'];
+    const own = ['profileId', 'pi', 'challenges', 'os'];
     const shared = (profile: Record<string, unknown>) => Object.fromEntries(Object.entries(profile).filter(([key]) => !own.includes(key)));
     expect(budgetOf(full.batch)).toEqual(exampleBudget());
     expect(shared(profileOf(full.batch))).toEqual(shared(example()));

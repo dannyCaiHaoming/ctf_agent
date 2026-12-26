@@ -26,7 +26,7 @@ import { CALLBACK_ARG_HINTS, callbackArgHint } from '../../apps/launcher/src/con
 import type { AuditRecord } from '../../apps/launcher/src/control/types.js';
 import { projectAudit } from '../../apps/launcher/src/progress/audit-projection.js';
 import { summarizeToolArgs } from '../../apps/launcher/src/progress/redaction.js';
-import { createPluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { createExtensionHarness } from './helpers/pi-extension-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
   CountingCallbackBackend, RecordingCallbackBackend, b64, callbackBinder, channelToken, createControlFixture, fetchBytes, localCallbackBackend, openTcp, trackedCallbackManager
@@ -754,19 +754,23 @@ describe('WP-3B 外掛預檢', () => {
     const seen: string[] = [];
     const rpc = await startControlRpc(async (sessionID, operation, input, signal) => { seen.push(operation); return service.handle(sessionID, operation, input, signal); });
     temp.register(() => rpc.close());
-    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create', 'callback.poll'] });
+    const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['callback.create', 'callback.poll'] });
+    await h.start('ds-web', 'domain-solver'); h.assistant('ds-web', 'msg_a1');
     let n = 0;
-    const context = () => ({ sessionID: 'ds-web', messageID: 'm', callID: `p-${++n}`, signal: signal() });
+    const call = async (tool: string, args: unknown) => {
+      const out = await h.callTool('ds-web', tool, `p-${++n}`, structuredClone(args));
+      return out.isError ? out.text : out.text;
+    };
     for (const { code, args, shape } of ARG_CASES) {
       const before = seen.length;
       const label = `${code} ${JSON.stringify(args)?.slice(0, 80)}`;
-      expect(await messageOfRefusal(plugin.run('callback.create', structuredClone(args) as Record<string, unknown>, context())), label).toBe(argMessage(code));
+      expect(await call('ctf_callback_create', args), label).toBe(argMessage(code));
       expect(seen.slice(before).includes('tool.execute'), label).toBe(!shape);
-      if (shape) expect(seen.length, label).toBe(before);
+      if (shape) expect(seen.slice(before).filter(op => op === 'tool.before' || op === 'tool.execute'), label).toEqual([]);
     }
     expect(backend.creates).toEqual([]);
     // 其他工具維持原本的無說明拒絕。
-    expect(await messageOfRefusal(plugin.run('callback.poll', { channel: RAW }, context()))).toBe('denied: argument');
+    expect(await call('ctf_callback_poll', { channel: RAW })).toMatch(/^denied: argument/);
   });
 });
 

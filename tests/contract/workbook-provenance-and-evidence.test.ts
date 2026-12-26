@@ -2,8 +2,7 @@ import {describe,expect,it} from 'vitest';
 import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import {ControlService} from '../../apps/launcher/src/control-service.js';
 import {workbookView, coordinatorView as coordinatorProjection, classifyEvidenceRef, summarizeEvidenceKinds, countTestedNonExecPremises} from '../../apps/launcher/src/workbook.js';
-import {managedToolId} from '../../apps/opencode-plugin/src/index.js';
-import {createPluginHarness} from './helpers/v2-plugin-test-harness.js';
+import { descriptionViews } from './helpers/tool-description-views.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {createWorkbookFixture, WORKBOOK_RUN_SECRET, WORKBOOK_SECRET, coordinatorView, workbookSection as section} from './helpers/workbook-fixtures.js';
 import {createSolverRefsFixture} from './helpers/skill-fixtures.js';
@@ -143,11 +142,10 @@ describe('claim escalation, provenance and review closure (2026-12-04 design)', 
     expect(criticPres.test).toContain('<redacted>');
     expect(criticPres.test).not.toContain('presentation-secret-7788');
 
-    // Plugin tool schema advertises test (<=200 chars) and unreviewedRefutations.
-    const {createPluginHarness} = await import('./helpers/v2-plugin-test-harness.js');
-    const hooks = createPluginHarness({controlUrl: 'http://127.0.0.1:12345', controlToken: 'x'.repeat(40), tools: ['recon.note', 'progress.read']});
-    expect(hooks.description('ctf_recon_note')).toContain('at most 200 characters');
-    expect(hooks.description('ctf_progress_read')).toContain('unreviewedRefutations');
+    // Pi extension tool schema advertises test (<=200 chars) and unreviewedRefutations.
+    const { description } = descriptionViews();
+    expect(description('recon.note')).toContain('at most 200 characters');
+    expect(description('progress.read')).toContain('unreviewedRefutations');
 
     await service.stopAll('test');
     store.close();
@@ -444,8 +442,8 @@ describe('r36 A2: settled http/job resource refs as workbook evidence_refs', () 
   });
 
   it('refusal text and the recon.note description name http/job resource refs', () => {
-    const hooks = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'bridge-test-token-that-is-long-enough-123', tools: ['recon.note'] });
-    const description = hooks.description(managedToolId('recon.note'));
+    const { description: describeTool } = descriptionViews();
+    const description = describeTool('recon.note');
     expect(description.endsWith('evidence_refs: artifact refs, http/job resource refs, or episode:id@version / lesson:id@version. No secrets.')).toBe(true);
     expect(EVIDENCE_REFUSAL.startsWith('evidence_refs must be complete refs')).toBe(true);
   });

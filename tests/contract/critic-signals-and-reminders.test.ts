@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { type RunBudget } from '../../apps/launcher/src/control-service.js';
-import { renderHandBack } from './helpers/v2-plugin-test-harness.js';
+import { renderHandBack } from './helpers/pi-extension-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createSwitchFixture } from './helpers/native-dispatch-fixture.js';
 import { bindWorking, createStubService, createToolCaller, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
@@ -209,7 +209,7 @@ describe('plugin decisionLine renders the Critic signals; other text unchanged',
     const base = { remainingMs: 760000, turnMs: 785000, dispatches: { [fact.role]: dispatches }, packaged: false };
     const line = `decision facts: remaining=12m40s, turn=13m05s, dispatches=${fact.role}×${dispatches}, packaged=no`;
     for (const [extra, suffix] of cases) {
-      const rendered = await renderHandBack(fact, { ...base, ...extra });
+      const rendered = await renderHandBack(temp, fact, { ...base, ...extra });
       expect(rendered.prompt.endsWith('\n' + line + suffix), JSON.stringify(extra)).toBe(true);
       expect(rendered.after.endsWith('\n' + line + suffix), JSON.stringify(extra)).toBe(true);
     }

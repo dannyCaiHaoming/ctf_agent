@@ -1,0 +1,38 @@
+{
+  "model": "deepseek/deepseek-flash#high",
+  "agents": {
+    "coordinator": { "model": "deepseek/deepseek-flash#off" },
+    "domain-solver": { "model": "deepseek/deepseek-flash#high" },
+    "engineer": { "model": "deepseek/deepseek-flash#high" },
+    "recovery-critic": { "model": "deepseek/deepseek-flash#high" },
+    "verifier": { "model": "deepseek/deepseek-flash#high" },
+    "static-analyst": { "model": "deepseek/deepseek-flash#high" }
+  },
+  "policies": [
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "deepseek", "effect": "allow" }
+  ],
+  "providers": {
+    "deepseek": {
+      "name": "DeepSeek Official API",
+      "api": "openai-completions",
+      "baseUrl": "https://api.deepseek.com",
+      "apiKey": "$DEEPSEEK_API_KEY",
+      "compat": { "thinkingFormat": "deepseek", "supportsReasoningEffort": false, "requiresReasoningContentOnAssistantMessages": true },
+      "models": {
+        "deepseek-flash": {
+          "name": "DeepSeek Flash",
+          "reasoning": true,
+          "contextWindow": 1000000,
+          "maxTokens": 8000
+        },
+        "deepseek-v4-pro": {
+          "name": "DeepSeek V4 Pro",
+          "reasoning": true,
+          "contextWindow": 1000000,
+          "maxTokens": 8000
+        }
+      }
+    }
+  }
+}

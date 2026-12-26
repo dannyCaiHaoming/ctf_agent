@@ -8,7 +8,8 @@ import {
 } from '../../apps/launcher/src/model-reliability.js';
 import { summarizeUsage } from '../../apps/launcher/src/control-service.js';
 import { ProgressLedger } from '../../apps/launcher/src/progress-ledger.js';
-import { createPluginHarness, settle, type PluginHarness } from './helpers/v2-plugin-test-harness.js';
+import { settle } from './helpers/pi-contract-harness.js';
+import { createExtensionHarness, type ExtensionHarness } from './helpers/pi-extension-test-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { modelCallRecord, reportedPromptUsage } from './helpers/model-call-records.js';
 
@@ -60,7 +61,7 @@ describe('ModelReliabilityTracker: the seven scenarios', () => {
     expect(t.check({}, 150)).toBe('provider_error');
     expect(call(t)).toMatchObject({ outcome: 'provider_error', timeoutSource: 'provider_retry_limit', providerErrorClass: 'server_error', httpStatusCode: 503, retryAttempts: 1 });
     expect(retries).toEqual([{ admitNo: 1, sessionID: 'root', attempt: 1, providerErrorClass: 'server_error', httpStatusCode: 503 }]);
-    // Status-only retry (what OpenCode 1.19.3 publishes for a retried 503): class from the hint, status code stays unknown (null), never invented.
+    // Status-only retry (as the retired OpenCode 1.19.3 published a retried 503): class from the hint, status code stays unknown (null), never invented.
     const statusOnly = tracker().t;
     start(statusOnly, 0);
     expect(statusOnly.check({ root: { type: 'retry', attempt: 1, message: 'upstream unavailable', next: 9 } }, 200)).toBe('provider_error');
@@ -159,7 +160,7 @@ describe('ModelReliabilityTracker: ordering, late events and slow tools', () => 
     expect(call(t).assistantMessageID).toBeNull();
     t.observeMessages('root', [reply('a1')], 100_200);
     expect(call(t)).toMatchObject({ assistantMessageID: 'a1', outcome: 'cancelled', observedUsage: { availability: 'unavailable' } });
-    // OpenCode 1.19.3 marks a request aborted during a retry wait as completed without error and {0,0,0}: still unavailable for this call.
+    // The retired OpenCode 1.19.3 marked a request aborted during a retry wait as completed without error and {0,0,0}: still unavailable for this call.
     t.observeMessages('root', [{ info: { ...reply('a1').info, time: { created: 100_050, completed: 100_150 } } }], 100_300);
     expect(call(t).observedUsage).toEqual({ availability: 'unavailable', input: null, output: null, reasoning: null });
     t.observeMessages('root', [{ info: { ...reply('a1', 100_050, { input: 30, output: 2, reasoning: 0 }).info, time: { created: 100_050, completed: 100_150 } } }], 100_400);
@@ -258,43 +259,48 @@ describe('error classification whitelist and sanitization', () => {
     expect(await readFile(join(dir, 'progress.md'), 'utf8')).toContain('reason=model_request_timeout（seq 3）; status=failed');
   });
 
-  it('the plugin forwards only sanitized lifecycle facts, throttles stream activity and never reads deltas', async () => {
-    const requests: Array<{ sessionID: string; operation: string; input: Record<string, unknown> }> = [];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      requests.push(JSON.parse(String(init?.body))); return new Response(JSON.stringify({ result: {} }), { status: 200 });
-    });
-    const h = createPluginHarness();
-    await h.event('session.retry.scheduled', { sessionID: 'root', assistantMessageID: 'a1', attempt: 1, at: 99, error: { type: 'provider', status: 503, message: `upstream unavailable ${SECRET}`, response: { body: SECRET } } });
-    await h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a1', started: 1, system: SECRET });
-    await h.event('session.step.failed', { sessionID: 'root', assistantMessageID: 'a1', error: { type: 'api', status: 500, message: SECRET, response: { body: SECRET } },
-      tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } } }, { created: 2 });
-    await h.event('session.execution.failed', { sessionID: 'root', error: { type: 'api', status: 503, message: SECRET, response: { body: SECRET } } });
-    await h.event('session.text.delta', { sessionID: 'root', assistantMessageID: 'a1', delta: SECRET });
-    await h.event('session.text.delta', { sessionID: 'root', assistantMessageID: 'a1', delta: SECRET });
-    await h.event('session.reasoning.delta', { sessionID: 'root', assistantMessageID: 'a1', delta: SECRET });
-    await h.retry({ sessionID: 'root', attempt: 2, retry: true, error: { type: 'provider', status: 503, message: SECRET } });
-    await settle();
-    const model = requests.filter(r => r.operation === 'model.event');
-    expect(JSON.stringify(requests)).not.toContain(SECRET);
-    expect(model.map(r => r.input)).toEqual([
-      { kind: 'status', status: 'retry', messageID: 'a1', attempt: 1, next: 99, statusCode: 503, hint: 'server_error' },
-      { kind: 'message', messageID: 'a1', created: 1 },
+  it('the Pi extension forwards only sanitized lifecycle facts and never reads raw deltas', async () => {
+    const h = await createExtensionHarness(temp);
+    await h.start('root', 'coordinator'); h.assistant('root', 'msg_a1');
+    const facts = () => ({ requestKind: 'primary' as const, attempt: 0, providerID: 'p', modelID: 'm', messageID: 'msg_u1', requestMessageIDs: ['msg_u1'], engineMaxTokens: 1000, requestMaxTokensObserved: 1000 });
+    await h.gate.beforeModelCall('root', facts());
+    await h.emit('message_start', 'root', { message: { role: 'assistant', content: [{ type: 'text', text: SECRET }] } });
+    // Failure + retry: only the closed error vocabulary and status codes are forwarded, never provider text.
+    h.gate.onRequestSettled('root', { admitNo: 1, attempt: 0, requestKind: 'primary', status: 'failed', httpStatusCode: 429 });
+    await h.emit('message_end', 'root', { message: { role: 'assistant', api: 'openai-completions', provider: 'p', model: 'm', stopReason: 'error',
+      errorMessage: `429 rate limit exceeded ${SECRET} response body ${SECRET}`, content: [], usage: { input: 3, output: 4, reasoning: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 7 }, timestamp: 2 } });
+    const retried = h.gate.retryAdmission('root', { ...facts(), attempt: 1 });
+    expect(retried).toEqual({ admitNo: 1, maxOutputTokens: 1_000 });
+    // Stream activity maps only the closed part type; extra raw properties are never read.
+    const touched: string[] = [];
+    const data: Record<string, unknown> = { admitNo: 1, attempt: 1, requestKind: 'primary', part: 'text' };
+    for (const key of ['delta', 'input', 'raw']) Object.defineProperty(data, key, { enumerable: true, get: () => { touched.push(key); return SECRET; } });
+    h.gate.onStreamEvent('root', data as never);
+    h.gate.onStreamEvent('root', { admitNo: 1, attempt: 1, requestKind: 'primary', part: 'reasoning' });
+    // A later non-retryable failure settles through message + session_error, still without raw provider text.
+    await h.gate.beforeModelCall('root', facts());
+    h.gate.onRequestSettled('root', { admitNo: 2, attempt: 0, requestKind: 'primary', status: 'failed', httpStatusCode: 400 });
+    await h.emit('message_end', 'root', { message: { role: 'assistant', api: 'openai-completions', provider: 'p', model: 'm', stopReason: 'error',
+      errorMessage: `400 bad request ${SECRET} response body ${SECRET}`, content: [], usage: { input: 3, output: 4, reasoning: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 7 }, timestamp: 3 } });
+    await h.emit('agent_settled', 'root', { aborted: false });
+    await h.flush('root');
+    const events = h.control.calls.filter(c => c.operation === 'model.event').map(c => c.input as Record<string, unknown>);
+    expect(touched).toEqual([]);
+    expect(JSON.stringify(h.control.calls)).not.toContain(SECRET);
+    expect(events).toEqual(expect.arrayContaining([
       { kind: 'status', status: 'busy' },
-      { kind: 'message', messageID: 'a1', completed: 2, errorName: 'APIError', statusCode: 500, tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } } },
-      { kind: 'session_error', errorName: 'APIError', statusCode: 500 },
-      { kind: 'session_error', errorName: 'APIError', statusCode: 503 },
       { kind: 'status', status: 'idle' },
-      { kind: 'stream_activity', messageID: 'a1', partType: 'delta' },
-      { kind: 'retry_part', attempt: 2, statusCode: 503, errorName: 'APIError', hint: 'unknown' }
-    ]);
-    // The second delta and the reasoning delta fell inside the 200 ms window; one trailing report follows, still without text.
-    await new Promise(resolve => setTimeout(resolve, 260));
-    const trailing = requests.filter(r => r.operation === 'model.event').slice(model.length);
-    expect(trailing.map(r => r.input)).toEqual([{ kind: 'stream_activity', messageID: 'a1', partType: 'reasoning' }]);
+      { kind: 'retry_part', attempt: 1, errorName: 'APIError', statusCode: 429, hint: 'rate_limit' },
+      { kind: 'status', status: 'retry', attempt: 1, statusCode: 429, hint: 'rate_limit' },
+      expect.objectContaining({ kind: 'stream_activity', partType: 'delta' })
+    ]));
+    const kinds = events.map(event => event.kind);
+    expect(kinds).toContain('message'); expect(kinds).toContain('session_error');
     // A failing control endpoint never blocks or throws from the event subscription.
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => { throw new Error('down'); });
-    await expect(h.event('session.step.started', { sessionID: 'root', assistantMessageID: 'a2' })).resolves.toBeUndefined();
-    h.dispose();
+    const broken = await createExtensionHarness(temp, { handler: call => { if (call.operation === 'model.event') throw new Error('down'); return undefined; } });
+    await broken.start('root', 'coordinator');
+    await expect(broken.emit('agent_settled', 'root', { aborted: true })).resolves.toBeUndefined();
+    await broken.flush('root');
   });
 });
 
@@ -398,42 +404,51 @@ describe('V4 §2.5 ModelReliabilityTracker.checkDetailed: graded decision', () =
 const V10_SECRET = 'fictional-v10-secret-0123456789';
 
 describe('V10-1A / V15 live tool-argument streaming counts as stream activity', () => {
-  let requests: Array<{ operation: string; input: Record<string, unknown> }>;
-  let plugin: PluginHarness;
-  beforeEach(() => {
-    requests = [];
-    vi.useFakeTimers({ now: 1_000_000 });
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      requests.push(JSON.parse(String(init?.body)));
-      return new Response(JSON.stringify({ result: { recorded: true } }), { status: 200 });
-    });
-    plugin = createPluginHarness();
+  let h: ExtensionHarness;
+  beforeEach(async () => {
+    h = await createExtensionHarness(temp);
+    await h.start('root', 'coordinator'); h.assistant('root', 'msg_a1');
+    await h.gate.beforeModelCall('root', { requestKind: 'primary', attempt: 0, providerID: 'p', modelID: 'm', messageID: 'msg_u1', requestMessageIDs: ['msg_u1'], engineMaxTokens: 1000, requestMaxTokensObserved: 1000 });
   });
-  afterEach(() => { plugin.dispose(); vi.useRealTimers(); vi.restoreAllMocks(); });
-  const modelEvents = () => requests.filter(r => r.operation === 'model.event').map(r => r.input);
-  const toolInput = (type: string, extra: Record<string, unknown> = {}) => plugin.event(type, { sessionID: 'root', assistantMessageID: 'a1', id: 'c1', ...extra });
+  afterEach(() => { vi.restoreAllMocks(); });
+  const modelEvents = () => h.control.calls.filter(c => c.operation === 'model.event').map(c => c.input);
+  const streamPart = async (part: 'tool-call' | 'text') => {
+    h.gate.onStreamEvent('root', { admitNo: 1, attempt: 0, requestKind: 'primary', part });
+    await h.flush('root');
+    return modelEvents().filter(e => (e as { kind: string }).kind === 'stream_activity').at(-1);
+  };
 
   it('reports only the sanitized part type and adds no read of delta, input or raw', async () => {
     const touched: string[] = [];
-    const data: Record<string, unknown> = { sessionID: 'root', assistantMessageID: 'a1', id: 'c1' };
+    const data: Record<string, unknown> = { admitNo: 1, attempt: 0, requestKind: 'primary', part: 'tool-call' };
     for (const key of ['delta', 'input', 'raw']) Object.defineProperty(data, key, { enumerable: true, get: () => { touched.push(key); return V10_SECRET; } });
-    await plugin.event('session.tool.input.delta', data);
+    h.gate.onStreamEvent('root', data as never);
+    await h.flush('root');
     expect(touched).toEqual([]);
-    expect(modelEvents()).toEqual([{ kind: 'stream_activity', messageID: 'a1', partType: 'tool-call-delta' }]);
+    expect(modelEvents()).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'stream_activity', partType: 'tool-call-delta', admitNo: 1, attempt: 0 })]));
     expect(JSON.stringify(modelEvents())).not.toContain(V10_SECRET);
   });
 
   it('keeps local bookkeeping events excluded', async () => {
-    for (const type of ['session.step.ended', 'session.compaction.ended', 'session.agent.selected', 'session.created'])
-      await plugin.event(type, { sessionID: 'root', assistantMessageID: 'a1' });
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(modelEvents().filter(e => e.kind === 'stream_activity')).toEqual([]);
+    // 這些是 extension 實際掛了 handler 的生命週期事件；沒有 handler 的事件名送了也不會發生任何事，下面的否定斷言會變成空話。
+    const usage = { input: 3, output: 4, reasoning: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 7 };
+    const assistant = { role: 'assistant', api: 'openai-completions', provider: 'p', model: 'm', stopReason: 'stop', content: [], usage, timestamp: 2 };
+    h.gate.onRequestSettled('root', { admitNo: 1, attempt: 0, requestKind: 'primary', status: 'completed', httpStatusCode: 200 });
+    for (const [type, event] of [['session_start', { reason: 'startup' }], ['agent_start', {}], ['message_start', { message: assistant }], ['message_end', { message: assistant }],
+      ['agent_settled', { aborted: false }]] as const) {
+      expect(h.pi.handlers.has(type), type).toBe(true);
+      await h.emit(type, 'root', event);
+    }
+    await h.flush('root');
+    const events = modelEvents() as Array<{ kind: string; status?: string }>;
+    expect(events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'status', status: 'busy' }), expect.objectContaining({ kind: 'message' }),
+      expect.objectContaining({ kind: 'status', status: 'idle' })]));
+    expect(events.filter(e => e.kind === 'stream_activity')).toEqual([]);
   });
 
   it('the host counts the forwarded event as progress without deferring the idle check; the legacy silent `tool-call` still defers', async () => {
-    await toolInput('session.tool.input.delta');
-    const forwarded = parseModelEvent(modelEvents()[0])!;
-    expect(forwarded).toEqual({ kind: 'stream_activity', messageID: 'a1', partType: TOOL_CALL_DELTA });
+    const forwarded = parseModelEvent(await streamPart('tool-call'))!;
+    expect(forwarded).toMatchObject({ kind: 'stream_activity', partType: TOOL_CALL_DELTA });
     expect(NON_STREAM_PART_TYPES.has('tool')).toBe(true);
     expect(NON_STREAM_PART_TYPES.has(TOOL_CALL_DELTA)).toBe(false);
     const { t, record } = v10Tracker({ maxProviderRetries: 0 });
@@ -751,7 +766,7 @@ describe('V19 A1 tracker request facts and prompt-usage merge', () => {
     t.finalizeAll('user_cancelled', 10);
     expect(call(t)).toMatchObject({ outcome: 'cancelled', cancelled: true });
     const before = { outcome: call(t).outcome, endedAt: call(t).endedAt, durationMs: call(t).durationMs };
-    // OpenCode may export the aborted request as completed, without error and with {0,0,0}: still a placeholder for the host.
+    // An engine may export the aborted request as completed, without error and with {0,0,0}: still a placeholder for the host.
     t.observeMessages('root', [assistant('a1', { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })], 20);
     t.observeMessages('root', [assistant('a1', { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, { time: { created: 1 } })], 30);
     expect(call(t)).toMatchObject({ ...before, observedUsage: { availability: 'unavailable' },

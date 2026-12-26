@@ -1,242 +1,167 @@
 /**
- * Transport-only probe of OpenCode v2.5.1 automatic compaction inside one tool loop (the shape of a Solver execution).
- * Real engine, scripted localhost provider: zero real model calls, no semantic, cost or provider-acceptance proof.
+ * Pi host-compaction probe: real launch() + managed Pi worker + product host extension + ControlService, driven by a scripted
+ * localhost provider and a harmless local HTTP target, so that automatic compaction happens inside one Solver tool loop.
+ * ZERO real model calls and no real target. It proves transport and host wiring only, not summary quality, cost or provider
+ * acceptance.
  *
- * Usage: tsx tests/manual/auto-compaction-probe.ts [--host] [output.json]
+ * Scenarios, one run each:
+ * - ok: one compaction mid-loop. The first Solver request after it carries the re-anchor (verbatim dispatch text and a full
+ *   host projection) next to the summary, later requests extend it byte for byte, every provider response is booked once
+ *   (the summary included), and every model call completes.
+ * - truncated_summary: the summary ends with finish_reason `length`. Nothing is committed and the Solver sends no further
+ *   request: no default compaction and no request on the uncompacted history.
  *
- * Default mode: transport only (a probe-owned plugin logs what the hooks and events carry).
- * --host (V20 §5.2): additionally loads the real product plugin (apps/opencode-plugin) against a real ControlService behind the real
- * loopback control RPC. The probe session is bound as the root `coordinator` (no child dispatch is scripted: the engine only ever
- * sees the scripted provider), so "dispatch text" is the text of the session's prompt. Checks: the first request after the compaction
- * carries the dispatch text and the full projection, later requests extend it byte for byte, compaction usage is booked by the host,
- * and no reliability decision (timeout/stall/closure) fires. Still zero real model calls.
+ * Usage: npx tsx tests/manual/auto-compaction-probe.ts [output.json]. Exit code 0 = every check holds.
  */
-import { createHash } from 'node:crypto';
-import { createServer, type ServerResponse } from 'node:http';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PLUGIN_ID, startManagedOpenCode } from '../../packages/opencode-bridge/src/server.js';
-import { normalizeV2Messages } from '../../packages/opencode-bridge/src/v2-client.js';
-import { ControlService } from '../../apps/launcher/src/control-service.js';
-import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
-import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
+import { launch } from '../../apps/launcher/src/launch.js';
 import { endScriptedCompletion } from './scripted-sse.js';
 
-const HOST = process.argv.includes('--host');
-const productPluginDir = join(process.cwd(), 'apps/opencode-plugin');
 const outputArg = process.argv.slice(2).find(arg => !arg.startsWith('--'));
-
-const CONTEXT_LIMIT = 100_000, OUTPUT_LIMIT = 8_000, BUFFER = '25%', KEEP_TOKENS = 2_000;
-const THRESHOLD = CONTEXT_LIMIT * 0.75;
+const CONTEXT_WINDOW = 100_000, OUTPUT_LIMIT = 8_000;
+/** Reported prompt size grows by this per Solver step since the last compaction; product/pi/pi.json reserves 25%. */
 const STEP_TOKENS = 20_000, TOOL_STEPS = 6;
-/** Compaction usage is distinct from every other scripted number, so its presence in a host view is unambiguous. */
-const COMPACTION_USAGE = { prompt_tokens: 4_321, completion_tokens: 321 };
-const SUMMARY = '## Objective\n- scripted summary\n\n## Work State\n### Active\n- scripted\n\n## Next Move\n1. continue';
+/** Text of every tool step, so the history exceeds the product's keepRecentTokens and there is something to summarize. */
+const FILLER = 'F'.repeat(24_000);
+/** Distinct from every other scripted number, so the booked total shows whether the summary was counted. */
+const SUMMARY_USAGE = { prompt_tokens: 4_321, completion_tokens: 321 };
+const DISPATCH = 'PROBE_DISPATCH run the local steps one request at a time';
+const SUMMARY = '## Goal\n- PROBE_SUMMARY_TEXT';
+const REANCHOR = '[CTF host re-anchor after context compaction]';
 
-type Scenario = 'ok' | 'bad_summary' | 'summary_length' | 'hook_denied';
-interface WireMessage { role: string; content?: unknown; reasoning_content?: unknown; tool_calls?: Array<{ id: string }>; tool_call_id?: string }
-interface Wire { scenario: string; kind: 'primary' | 'compaction'; maxTokens: number | null; tools: number; messages: number; assistants: number;
-  assistantsWithReasoning: number; reasoningMarkers: number; checkpoint: boolean; originalPrompt: boolean; pairingComplete: boolean; reportedPrompt: number; body?: WireMessage[] }
+type Scenario = 'ok' | 'truncated_summary';
+interface WireMessage { role: string; content?: unknown; tool_calls?: Array<{ function: { name: string } }> }
+interface Wire { kind: 'summary' | 'solver' | 'coordinator'; messages: WireMessage[]; prompt: number; completion: number }
+interface CallRecord { role: string; requestKind: string; outcome: string | null }
+
+const textOf = (content: unknown): string => typeof content === 'string' ? content
+  : Array.isArray(content) ? content.map(part => typeof part?.text === 'string' ? part.text : '').join('\n') : '';
 
 const root = await mkdtemp(join(tmpdir(), 'auto-compaction-probe-'));
-const eventsPath = join(root, 'events.jsonl'), pluginDir = join(root, 'plugin');
-await writeFile(eventsPath, '');
-await mkdir(pluginDir, { recursive: true });
-await writeFile(join(pluginDir, 'package.json'), JSON.stringify({ name: '@ctf/auto-compaction-probe', private: true, type: 'module', exports: { '.': './index.js' } }));
-await writeFile(join(pluginDir, 'index.js'), `
-import {appendFile} from 'node:fs/promises';
-import {Plugin} from '@opencode/plugin';
-import {Schema} from 'effect';
-const log=value=>appendFile(${JSON.stringify(eventsPath)},JSON.stringify(value)+'\\n');
-const denied=new Set();
-async function setup(ctx){
- const regs=[];
- regs.push(await ctx.tool.transform(editor=>editor.add({name:'probe_step',description:'Local probe step',input:Schema.Struct({}),
-   execute:async()=>({content:[{type:'text',text:'TOOL_RESULT '+'x'.repeat(4000)}]})})));
- regs.push(await ctx.session.hook('prompt',async ev=>{if(ev.prompt.text.includes('SCENARIO:hook_denied'))denied.add(ev.sessionID);}));
- regs.push(await ctx.session.hook('context',async ev=>{
-   const canonical=await ctx.session.context({sessionID:ev.sessionID});
-   await log({hook:'context',sessionID:ev.sessionID,maxTokens:ev.options.maxTokens??null,canonicalTypes:canonical.map(m=>m.type),
-     requestShape:ev.messages.map(m=>m.role+':'+(typeof m.content==='string'?m.content:JSON.stringify(m.content)).slice(0,40)),
-     trigger:[...canonical].reverse().find(m=>m.type==='user'||m.type==='synthetic')?.id??null});
- }));
- regs.push(await ctx.session.hook('compaction',async ev=>{
-   const canonicalAtCompaction=await ctx.session.context({sessionID:ev.sessionID});
-   await log({hook:'compaction',sessionID:ev.sessionID,agent:ev.agent,maxTokens:ev.options.maxTokens??null,
-     requestShape:ev.messages.map(m=>m.role+':'+(typeof m.content==='string'?m.content:JSON.stringify(m.content)).slice(0,40)),canonicalTypes:canonicalAtCompaction.map(m=>m.type)});
-   if(denied.has(ev.sessionID))throw new Error('denied: probe');
-   ev.system.push({type:'text',text:'COMPACTION_HOOK_PROJECTION'});
- }));
- const stop=new AbortController();
- const loop=(async()=>{try{for await(const e of ctx.event.subscribe({signal:stop.signal})){
-   if(/^session\\.(compaction|usage|execution)/.test(e.type)&&!e.type.endsWith('.delta'))await log({event:e.type,sessionID:e.data?.sessionID,data:{...e.data,text:undefined,native:undefined}});
- }}catch{/* closed */}})();
- return async()=>{stop.abort();await loop;await Promise.allSettled(regs.map(r=>r.dispose()));};
-}
-export default Plugin.define({id:${JSON.stringify(HOST ? 'ctf-probe-instrumentation' : PLUGIN_ID)},setup});
-`);
+const target = createServer((_request, response) => { response.writeHead(200, { 'content-type': 'text/plain' }); response.end('probe-target-body'); });
+await new Promise<void>(done => target.listen(0, '127.0.0.1', done));
+const targetURL = `http://127.0.0.1:${(target.address() as { port: number }).port}/`;
 
-const wires: Wire[] = [];
-const stepsServed = new Map<string, number>(), sinceCompaction = new Map<string, number>();
-let sequence = 0, running: Scenario = 'ok';
-
-function send(response: ServerResponse, delta: object, finish: string, usage: { prompt_tokens: number; completion_tokens: number }): void {
-  const base = { id: `chatcmpl-${++sequence}`, object: 'chat.completion.chunk', created: 1, model: 'scripted' };
-  response.writeHead(200, { 'content-type': 'text/event-stream' });
-  endScriptedCompletion(response, base, delta, finish, { ...usage, total_tokens: usage.prompt_tokens + usage.completion_tokens });
+/** One scripted provider: the Coordinator dispatches one Solver, which makes TOOL_STEPS requests and then reports. */
+function scripted(scenario: Scenario, wires: Wire[]) {
+  let served = 0, sinceSummary = 0, sequence = 0;
+  return createServer((request, response) => {
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk as Buffer));
+      const body = JSON.parse(Buffer.concat(chunks).toString()) as { messages: WireMessage[]; tools?: Array<{ function: { name: string } }> };
+      const offered = (body.tools ?? []).map(tool => tool.function.name);
+      const called = body.messages.flatMap(message => message.tool_calls?.map(call => call.function.name) ?? []);
+      const kind: Wire['kind'] = JSON.stringify(body.messages).includes('context summarization assistant') ? 'summary'
+        : offered.includes('ctf_http_request') ? 'solver' : 'coordinator';
+      let content = '', usage = { prompt_tokens: 10, completion_tokens: 5 }, finish = 'stop';
+      const calls: Array<{ name: string; args: object }> = [];
+      if (kind === 'summary') {
+        sinceSummary = 0;
+        content = SUMMARY;
+        usage = SUMMARY_USAGE;
+        if (scenario === 'truncated_summary') finish = 'length';
+      } else if (kind === 'solver') {
+        usage = { prompt_tokens: ++sinceSummary * STEP_TOKENS, completion_tokens: 50 };
+        if (++served > TOOL_STEPS) content = 'PROBE_SOLVER_DONE';
+        else {
+          content = FILLER;
+          calls.push({ name: 'ctf_http_request', args: { url: targetURL, timeout_ms: 3000 } });
+        }
+      } else if (!called.includes('ctf_challenge_assign')) calls.push({ name: 'ctf_challenge_assign', args: { role: 'domain-solver', challenge: 'X' } });
+      else if (!called.includes('subagent')) calls.push({ name: 'subagent', args: { agent: 'domain-solver', description: 'compaction probe solver', prompt: DISPATCH } });
+      else content = 'PROBE_COORDINATOR_DONE';
+      wires.push({ kind, messages: body.messages, prompt: usage.prompt_tokens, completion: usage.completion_tokens });
+      const id = ++sequence;
+      const delta = { role: 'assistant', ...(content ? { content } : {}), ...(calls.length ? { tool_calls: calls.map((call, index) => (
+        { index, id: `call_${id}_${index}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } })) } : {}) };
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      endScriptedCompletion(response, { id: `chatcmpl-${id}`, object: 'chat.completion.chunk', created: 1, model: 'scripted' }, delta,
+        calls.length ? 'tool_calls' : finish, { ...usage, total_tokens: usage.prompt_tokens + usage.completion_tokens });
+    })().catch(error => response.writeHead(500).end(String(error)));
+  });
 }
 
-const stub = createServer((request, response) => { void (async () => {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(Buffer.from(chunk as Buffer));
-  const body = JSON.parse(Buffer.concat(chunks).toString()) as { messages: WireMessage[]; max_tokens?: number; max_completion_tokens?: number; tools?: unknown[] };
-  const text = JSON.stringify(body.messages);
-  // Compaction drops the original prompt, so the running scenario is host state; the hook projection marks every compaction request.
-  const scenario = running;
-  const compaction = text.includes('COMPACTION_HOOK_PROJECTION');
-  const assistants = body.messages.filter(m => m.role === 'assistant');
-  const calls = assistants.flatMap(m => m.tool_calls ?? []).map(c => c.id).sort(), results = body.messages.flatMap(m => m.tool_call_id ?? []).sort();
-  const grown = (sinceCompaction.get(scenario) ?? 0) + 1;
-  const prompt = compaction ? COMPACTION_USAGE.prompt_tokens : grown * STEP_TOKENS;
-  wires.push({ scenario, kind: compaction ? 'compaction' : 'primary', maxTokens: body.max_tokens ?? body.max_completion_tokens ?? null, tools: body.tools?.length ?? 0, messages: body.messages.length,
-    assistants: assistants.length, assistantsWithReasoning: assistants.filter(m => typeof m.reasoning_content === 'string' && m.reasoning_content.length > 0).length,
-    reasoningMarkers: (text.match(/REASONING_MARK/g) ?? []).length, checkpoint: text.includes('<conversation-checkpoint>'), originalPrompt: text.includes('SCENARIO:'),
-    pairingComplete: JSON.stringify(calls) === JSON.stringify(results), reportedPrompt: prompt,
-    ...(HOST && !compaction && text.includes('<conversation-checkpoint>') ? { body: body.messages } : {}) });
-  if (compaction) {
-    sinceCompaction.set(scenario, 0);
-    send(response, { role: 'assistant', content: scenario === 'bad_summary' ? 'no template here' : SUMMARY }, scenario === 'summary_length' ? 'length' : 'stop', COMPACTION_USAGE);
-    return;
+async function runScenario(scenario: Scenario) {
+  const wires: Wire[] = [];
+  const stub = scripted(scenario, wires);
+  await new Promise<void>(done => stub.listen(0, '127.0.0.1', done));
+  const dir = await mkdtemp(join(root, `${scenario}-`));
+  try {
+    await writeFile(join(dir, 'pi.json'), JSON.stringify({ model: 'stub/scripted', enabled_providers: ['stub'], providers: { stub: {
+      api: 'openai-completions', baseUrl: `http://127.0.0.1:${(stub.address() as { port: number }).port}/v1`, apiKey: '$PROBE_STUB_KEY',
+      models: { scripted: { contextWindow: CONTEXT_WINDOW, maxTokens: OUTPUT_LIMIT } } } } }));
+    await writeFile(join(dir, 'input.txt'), 'nonsecret probe material');
+    await writeFile(join(dir, 'challenges.json'), JSON.stringify({ challenges: [{ id: 'X', statement: 'compaction probe fixture; no oracle',
+      materials: ['input.txt'], target: { protocol: 'http', url: targetURL } }] }));
+    await writeFile(join(dir, 'profile.json'), JSON.stringify({ profileId: `auto-compaction-probe-${scenario}`, challenges: 'challenges.json',
+      pi: { configPath: 'pi.json' }, reference: { enabled: false }, os: { platform: 'linux' },
+      budget: { wallClockMs: 180_000, maxSteps: 60, maxObservableTokens: 5_000_000, maxToolJobs: 3 } }));
+    const result = await launch({ allowHostJobs: true, experienceDb: 'isolated', profile: join(dir, 'profile.json'), runsRoot: join(dir, 'runs'), runId: 'run' });
+    const json = async (path: string) => JSON.parse(await readFile(join(dir, 'runs', 'run', path), 'utf8'));
+    const state = await json('state/run.json') as { status: string; usageTotal: { input_tokens: number; output_tokens: number } };
+    const records = await json('evidence/model-calls.json') as CallRecord[];
+    return { status: result.status, state, records, wires };
+  } finally {
+    stub.closeAllConnections();
+    await new Promise<void>(done => stub.close(() => done()));
   }
-  sinceCompaction.set(scenario, grown);
-  const served = (stepsServed.get(scenario) ?? 0) + 1;
-  stepsServed.set(scenario, served);
-  const reasoning_content = `REASONING_MARK ${'r'.repeat(400)}`;
-  if (served > TOOL_STEPS) send(response, { role: 'assistant', reasoning_content, content: 'LOCAL_DONE' }, 'stop', { prompt_tokens: prompt, completion_tokens: 50 });
-  else send(response, { role: 'assistant', reasoning_content, tool_calls: [{ index: 0, id: `call_${sequence + 1}`, type: 'function', function: { name: 'probe_step', arguments: '{}' } }] },
-    'tool_calls', { prompt_tokens: prompt, completion_tokens: 50 });
-})().catch(error => response.writeHead(500).end(String(error))); });
-await new Promise<void>(done => stub.listen(0, '127.0.0.1', done));
+}
 
+function checksOf(scenario: Scenario, { status, state, records, wires }: Awaited<ReturnType<typeof runScenario>>): Record<string, boolean> {
+  const firstSummary = wires.findIndex(wire => wire.kind === 'summary');
+  const summaries = wires.filter(wire => wire.kind === 'summary').length;
+  const after = wires.slice(firstSummary + 1).filter(wire => wire.kind === 'solver');
+  const compactions = records.filter(record => record.requestKind === 'compaction');
+  const committed = wires.some(wire => wire.kind !== 'summary' && JSON.stringify(wire.messages).includes('PROBE_SUMMARY_TEXT'));
+  if (scenario === 'truncated_summary') return {
+    summaryRequested: firstSummary >= 0,
+    noSolverRequestAfterFailure: firstSummary >= 0 && after.length === 0,
+    nothingCommitted: !committed,
+    compactionNotCompleted: compactions.length > 0 && compactions.every(record => record.outcome !== 'completed'),
+  };
+  const anchored = after[0]?.messages.map(message => textOf(message.content)).find(text => text.startsWith(REANCHOR)) ?? '';
+  const sum = (field: 'prompt' | 'completion') => wires.reduce((total, wire) => total + wire[field], 0);
+  return {
+    // A split turn may ask for two summaries, but all of them belong to the one compaction before the next request.
+    oneCompaction: firstSummary >= 0 && wires.slice(firstSummary + summaries).every(wire => wire.kind !== 'summary'),
+    summaryCommitted: committed,
+    reanchorHasDispatchText: anchored.includes(`Latest dispatch text of this session, verbatim:\n${DISPATCH}`),
+    reanchorHasFullProjection: anchored.includes('[CTF investigation context]') && anchored.includes('"mode":"full"'),
+    prefixStable: after.length > 1 && after.every((wire, index) => index === 0
+      || JSON.stringify(wire.messages.slice(0, after[index - 1]!.messages.length)) === JSON.stringify(after[index - 1]!.messages)),
+    everyResponseBookedOnce: state.usageTotal.input_tokens === sum('prompt') && state.usageTotal.output_tokens === sum('completion'),
+    everyModelCallCompleted: compactions.length === summaries && records.every(record => record.outcome === 'completed'),
+    runCompleted: status === 'completed' && state.status === 'completed',
+  };
+}
+
+process.env.PROBE_STUB_KEY = 'nonsecret-local-only';
 // Any non-loopback request fails at a dead proxy instead of leaving the machine.
 process.env.HTTP_PROXY = process.env.HTTPS_PROXY = process.env.ALL_PROXY = 'http://127.0.0.1:9';
 process.env.NO_PROXY = '127.0.0.1,localhost';
-const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 120_000);
-let engine: Awaited<ReturnType<typeof startManagedOpenCode>> | undefined, failure: string | undefined;
 const scenarios: Record<string, unknown> = {};
-const hostChecks: Record<string, unknown> = {};
-// --host: the real ControlService behind the real control RPC; its client is the engine client once the engine is up.
-const rpcLog: Array<{ sessionID: string; operation: string; input: unknown; result?: unknown; error?: string }> = [];
-let service: ControlService | undefined;
-const hostRoot = join(root, 'host');
-const rpc = HOST ? await startControlRpc(async (sessionID, operation, input, signal) => {
-  try { const result = await service!.handle(sessionID, operation, input, signal); rpcLog.push({ sessionID, operation, input, result }); return result; }
-  catch (error) { rpcLog.push({ sessionID, operation, input, error: String(error).slice(0, 200) }); throw error; }
-}) : undefined;
+let failure: string | undefined;
 try {
-  const denyAll = { action: '*', resource: '*', effect: 'deny' } as const;
-  engine = await startManagedOpenCode({
-    directory: join(root, 'runtime'), binaryPath: process.env.OPENCODE_BIN ?? 'opencode', signal: abort.signal, environment: {},
-    // Host mode loads two plugins; only the product one carries the host plugin id and is gated on.
-    ...(HOST ? { expectedPluginPaths: [productPluginDir] } : {}),
-    config: {
-      model: 'stub/deepseek-scripted', update: 'disable', share: 'disabled', snapshots: false, websearch: false,
-      compaction: { auto: true, background: false, buffer: BUFFER, keep: { tokens: KEEP_TOKENS } },
-      policies: [{ action: 'provider.use', resource: '*', effect: 'deny' }, { action: 'provider.use', resource: 'stub', effect: 'allow' }, { action: 'skill.use', resource: '*', effect: 'deny' }],
-      plugins: [{ package: pluginDir }, ...(rpc ? [{ package: productPluginDir, options: { controlUrl: rpc.url, controlToken: rpc.token, tools: ['recon.note'] } }] : [])], permissions: [denyAll],
-      agents: { [HOST ? 'coordinator' : 'probe']: { mode: 'all', system: 'PROBE_AGENT', permissions: [denyAll, { action: 'probe_step', resource: '*', effect: 'allow' }] }, compaction: { disabled: true } },
-      providers: { stub: { package: '@ai-sdk/openai-compatible', settings: { baseURL: `http://127.0.0.1:${(stub.address() as { port: number }).port}/v1`, apiKey: 'local-only' },
-        models: { 'deepseek-scripted': { limit: { context: CONTEXT_LIMIT, output: OUTPUT_LIMIT } } } } }
-    }
-  });
-  const client = engine.client;
-  const agentName = HOST ? 'coordinator' : 'probe';
-  if (HOST) {
-    await mkdir(join(hostRoot, 'workspace/X/materials'), { recursive: true });
-    service = new ControlService({ client: client as never, runId: 'probe', experienceStore: new ExperienceStore(join(hostRoot, 'experience.sqlite'), []),
-      workdir: join(hostRoot, 'opencode'), skillRoot: join(hostRoot, 'skills'), expiresAt: Date.now() + 30 * 60000,
-      budget: { maxModelCalls: 200, maxObservableTokens: 5_000_000, maxToolJobs: 3 },
-      challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: join(hostRoot, 'workspace/X/materials') }] });
+  for (const scenario of ['ok', 'truncated_summary'] satisfies Scenario[]) {
+    const outcome = await runScenario(scenario);
+    const checks = checksOf(scenario, outcome);
+    const failed = Object.entries(checks).filter(([, holds]) => !holds).map(([name]) => `${scenario}.${name}`);
+    if (failed.length) failure = [failure, `checks failed: ${failed.join(', ')}`].filter(Boolean).join('; ');
+    scenarios[scenario] = { status: outcome.status, checks, requests: outcome.wires.map(wire => `${wire.kind}:${wire.prompt}`),
+      calls: outcome.records.map(record => `${record.role}:${record.requestKind}:${record.outcome}`) };
   }
-  for (const scenario of (HOST ? ['ok'] : ['ok', 'bad_summary', 'summary_length', 'hook_denied']) satisfies Scenario[]) {
-    running = scenario;
-    const session = (await client.session.create({ title: scenario, agent: agentName }, { throwOnError: true })).data!;
-    if (HOST) {
-      service!.bindRoot(session.id);
-      await service!.handle(session.id, 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'X' }, callID: 'assign1', messageID: 'm0' });
-    }
-    let waitError: string | null = null;
-    await client.session.promptAsync({ sessionID: session.id, agent: agentName, parts: [{ type: 'text', text: `SCENARIO:${scenario} run the local steps` }] }, { throwOnError: true });
-    try { await client.raw.session.wait({ sessionID: session.id }); } catch (error) { waitError = String(error).slice(0, 300); }
-    await new Promise(done => setTimeout(done, 200)); // let the event subscription flush
-    const listed: Array<Record<string, unknown>> = [];
-    let cursor: string | undefined;
-    do {
-      const page = await client.raw.message.list({ sessionID: session.id, limit: 100, ...(cursor === undefined ? { order: 'asc' as const } : { cursor }) } as never) as unknown as { data?: unknown[]; cursor?: { next?: string } };
-      listed.push(...(page.data ?? []) as Array<Record<string, unknown>>);
-      cursor = page.cursor?.next;
-    } while (cursor);
-    const normalized = normalizeV2Messages(session.id, listed);
-    const events = (await readFile(eventsPath, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>).filter(e => e.sessionID === session.id);
-    scenarios[scenario] = {
-      waitError, wires: wires.filter(w => w.scenario === scenario),
-      listed: listed.map(m => ({ type: m.type, status: m.status, finish: m.finish, outcome: m.outcome, tokens: m.tokens, error: m.error })),
-      normalized: normalized.map(m => ({ role: m.info.role, parent: m.info.parentID !== undefined, finish: m.info.finish, input: m.info.tokens?.input ?? null, error: m.info.error?.name })), events
-    };
-    if (HOST) {
-      const checks: Record<string, boolean | string | number> = {};
-      const asText = (message: WireMessage) => typeof message.content === 'string' ? message.content : JSON.stringify(message.content);
-      const post = wires.filter(w => w.scenario === scenario && w.kind === 'primary' && w.body);
-      const first = post[0];
-      const checkpointAt = first?.body?.findIndex(m => m.role === 'user' && asText(m).includes('<conversation-checkpoint>')) ?? -1;
-      const checkpointText = first && checkpointAt >= 0 ? asText(first.body![checkpointAt]!) : '';
-      const checkpointIDs = new Set(listed.filter(m => m.type === 'compaction').map(m => String(m.id)));
-      const anchorCalls = rpcLog.filter(r => r.operation === 'context.prepare' && (r.input as { placement?: string }).placement === 'chat.message' && checkpointIDs.has(String((r.input as { messageID?: string }).messageID)));
-      const anchorPrepare = anchorCalls.find(r => (r.result as { text?: string } | null)?.text);
-      const projectionText = (anchorPrepare?.result as { text?: string } | undefined)?.text ?? '';
-      checks.compactionRequests = wires.filter(w => w.scenario === scenario && w.kind === 'compaction').length;
-      checks.postCompactionRequests = post.length;
-      checks.firstRequestHasAnchor = checkpointText.includes('[CTF host re-anchor after context compaction]');
-      checks.firstRequestHasDispatchText = checkpointText.includes(`SCENARIO:${scenario} run the local steps`);
-      checks.projectionLength = projectionText.length;
-      checks.firstRequestHasFullProjection = projectionText.length > 0 && checkpointText.includes(projectionText);
-      // Prefix stability: each later request starts with the previous request's messages, byte for byte (cache-friendly append-only).
-      const digest = (messages: WireMessage[]) => createHash('sha256').update(JSON.stringify(messages)).digest('hex').slice(0, 12);
-      checks.prefixStable = post.length > 0 && post.every((w, i) => i === 0 || digest(w.body!.slice(0, post[i - 1]!.body!.length)) === digest(post[i - 1]!.body!));
-      checks.anchorPrepareCalls = anchorCalls.length;
-      checks.compactionMessages = checkpointIDs.size;
-      // Host accounting: the session's messages plus compactions go through the same observeUsage path as the final export.
-      const exported = await client.session.messages({ sessionID: session.id });
-      service!.observeUsage(session.id, exported.data, exported.compactions ?? []);
-      const usage = service!.usageSnapshot().sessions[session.id];
-      checks.usageInput = usage?.input ?? -1;
-      checks.usageAvailability = String(usage?.availability);
-      checks.compactionUsageBooked = (usage?.input ?? 0) >= COMPACTION_USAGE.prompt_tokens && (usage?.output ?? 0) >= COMPACTION_USAGE.completion_tokens
-        && exported.compactions?.some(c => c.status === 'completed' && c.tokens?.input === COMPACTION_USAGE.prompt_tokens) === true;
-      // No reliability misjudgement: every settled model call completed, nothing stopped or isolated, no closure.
-      const records = service!.modelReliability.snapshot().filter(r => r.sessionID === session.id);
-      checks.recordOutcomes = [...new Set(records.map(r => String(r.outcome)))].join(',');
-      checks.compactionRecords = records.filter(r => r.requestKind === 'compaction').length;
-      checks.noMisjudgement = records.every(r => r.outcome === 'completed' || r.outcome === null) && !service!.audit.some(r => r.op === 'solver.closure' || /stop|isolat/.test(r.op) && /model|reliab/.test(r.op));
-      checks.rpcErrors = rpcLog.filter(r => r.error).length;
-      hostChecks[scenario] = { checks, rpcErrors: [...new Set(rpcLog.filter(r => r.error).map(r => `${r.operation}(${(r.input as { tool?: string }).tool ?? ''}): ${r.error}`))] };
-    }
-  }
-} catch (error) { failure = error instanceof Error ? error.stack ?? error.message : String(error); process.exitCode = 1; }
-finally {
-  clearTimeout(timer);
-  await engine?.close();
-  stub.closeAllConnections();
-  await new Promise<void>(done => stub.close(() => done()));
-  await rpc?.close();
-  await service?.stopAll('probe done');
+} catch (error) {
+  failure = error instanceof Error ? error.stack ?? error.message : String(error);
+} finally {
+  target.closeAllConnections();
+  await new Promise<void>(done => target.close(() => done()));
 }
-// Host mode self-asserts: every boolean check must hold, and exactly one compaction must have been anchored.
-const failedChecks = Object.entries(hostChecks).flatMap(([name, value]) => Object.entries((value as { checks: Record<string, unknown> }).checks)
-  .filter(([key, v]) => v === false || (key === 'anchorPrepareCalls' && v !== 1)).map(([key]) => `${name}.${key}`));
-if (failedChecks.length) { failure ??= `host checks failed: ${failedChecks.join(', ')}`; process.exitCode = 1; }
-const report = { status: failure ? 'failed' : 'completed', failure, engineVersion: engine?.version, realModelCalls: 0, mode: HOST ? 'host (real product plugin + real ControlService)' : 'transport', threshold: THRESHOLD, scenarios, ...(HOST ? { hostChecks } : {}) };
+const report = { probe: 'auto-compaction', status: failure ? 'failed' : 'completed', failure, realModelCalls: 0, scenarios };
 const output = outputArg ?? join(root, 'report.json');
 await writeFile(output, JSON.stringify(report, null, 2));
 console.log(JSON.stringify({ status: report.status, failure, output }));
+process.exit(failure ? 1 : 0);

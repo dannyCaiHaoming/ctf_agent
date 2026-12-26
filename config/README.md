@@ -1,15 +1,15 @@
 # 配置
 
-產品 launcher 預設使用 `release-profile.volcano-plan.example.json`（自訂火山 plan 網關的 `deepseek-v4.1-flash`），可透過 `--profile` 覆寫，模型設置由其 `opencode.configPath` 引用的配置提供。Provider 憑證僅通過 OpenCode 配置的環境變量引用注入。加載配置不證明餘額或網絡可用。
+產品 launcher 預設使用 `release-profile.volcano-plan.example.json`（自訂火山 plan 網關的 `deepseek-v4.1-flash`），可透過 `--profile` 覆寫。求解引擎是受管 Pi Worker，模型設置由 profile 的 `pi.configPath` 引用的 Pi 配置提供；題後學習使用同一份配置（見下文「題後學習」）。Provider 憑證僅通過配置的環境變量引用注入。加載配置不證明餘額或網絡可用。
 
 - `release-profile.schema.json`：release profile 的 schema。
-- `release-profile.volcano-plan.example.json`：自訂火山 plan，引用 `opencode.volcano-plan.example.json`（launcher 預設）。
+- `release-profile.volcano-plan.example.json`：自訂火山 plan，引用 `pi.volcano-plan.example.json`（launcher 預設）。
 - `release-profile.eval-baseline.example.json`：local-docker 評估基線範例，smoke／standard／long 三檔分檔範例見下表（基線顯式開啟 M5 參數、`allowHttpBatch`、`allowCallbackRespond`、`allowCallbackHttpStatic`、`callbackMaxActivePerSession: 6` 並關閉題後學習 `learning.enabled: false`）；搭配 `--experience-db isolated` 可避免跨 run 歷史注入。`os.platform` 範例值為 `linux`：Schema 宣告其列舉（`macos`／`linux`），目前 launcher 不據此選擇執行平台。callback 範例值維持迴圈 `127.0.0.1`（安全預設），Linux 批次的可達設定由 `tests/manual/alibaba-batch-config.py` 依題目網段閘道產出。
-- `release-profile.volcano-coding.example.json`：火山 Ark Coding Plan，引用 `opencode.volcano-coding.example.json`。
-- `release-profile.m1-opencode.example.json`：引用 `opencode.m1.example.json`。
-- `release-profile.deepseek.example.json`：DeepSeek 官方 API，引用 `opencode.deepseek.example.json`。
+- `release-profile.volcano-coding.example.json`：火山 Ark Coding Plan，引用 `pi.volcano-coding.example.json`。
+- `release-profile.m1.example.json`：M1 開發用 profile（`m1-t1-dev`），引用 `pi.m1.example.json`。
+- `release-profile.deepseek.example.json`：DeepSeek 官方 API，引用 `pi.deepseek.example.json`。
 
-三份分檔評估範例（smoke／standard／long）與 `eval-baseline` 共用其餘全部欄位（`opencode`、`challenges`、`reference`、`learning`、`deployment`、`os`、M5／callback／batch 參數與 `solverClosureAfterModelCalls: 24`），只差 `profileId` 與四個預算數值；設計依據見[能力評估準備](../docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md) §2.2。`tests/manual/alibaba-batch-config.py --eval-tier {baseline,smoke,standard,long}` 使用相同數值，另可明選 `long-soft`（見下文 `eval-long-soft`）與 `current`（用自己的範本，見下文 `eval-current`）：
+三份分檔評估範例（smoke／standard／long）與 `eval-baseline` 共用其餘全部欄位（`pi`、`challenges`、`reference`、`learning`、`deployment`、`os`、M5／callback／batch 參數與 `solverClosureAfterModelCalls: 24`），只差 `profileId` 與四個預算數值；設計依據見[能力評估準備](../docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md) §2.2。`tests/manual/alibaba-batch-config.py --eval-tier {baseline,smoke,standard,long}` 使用相同數值，另可明選 `long-soft`（見下文 `eval-long-soft`）與 `current`（用自己的範本，見下文 `eval-current`）：
 
 | 範例 | `profileId` | 牆鐘 | `maxSteps` | `maxToolJobs` | `maxObservableTokens` | 用途 |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -36,7 +36,7 @@
 
 - `eval-baseline`、`eval-smoke`、`eval-standard`、`eval-long`、`eval-primary` 維持原值供跨批對照，不加入後來的欄位；`eval-long-checkpoint` 維持 V22 對照值。日後調整建議值只改 `eval-current`。
 - 啟用：派發最小剩餘時間、非同步 job、並行 static-analyst（12 次）、Critic 讀取已結算輸出、隔離搶救摘要、`stagnationMode: family_and_outcome`、Verifier 作業保留、單次執行作業上限、root 續接上限、context 壓力警告、`contextClosureMinOutputTokens: 4096` 與 V22 軟檢查點、推理逾時。
-- 不設 `solverClosureAfterModelCalls`／`solverClosureAfterTurnMs`，改由軟檢查點提醒交接；也不設 `roleMaxOutputTokens`。`opencode.volcano-plan.example.json` 宣告的輸出上限 8000 高於 4096 可啟動，但仍會出現既有的 `model_output_limit_low` 警告。
+- 不設 `solverClosureAfterModelCalls`／`solverClosureAfterTurnMs`，改由軟檢查點提醒交接；也不設 `roleMaxOutputTokens`。`pi.volcano-plan.example.json` 宣告的輸出上限（`maxTokens` 8000）高於 4096 可啟動，但仍會出現既有的 `model_output_limit_low` 警告。
 
 這組能力組合只有無模型測試，真實模型上的 token、收束與解題率影響未驗證。
 
@@ -44,29 +44,38 @@
 
 ## 自訂火山 plan（AI Gateway）
 
-在倉庫根目錄的 `.env` 設置 `VOLCANO_PLAN_BASE_URL` 與 `VOLCANO_PLAN_API_KEY`。配置使用預裝的 `@ai-sdk/openai-compatible`，`baseURL` 與 `apiKey` 都只寫 `{env:...}` 引用，因此網關地址和憑證都不入庫；`{env:...}` 對 `options.baseURL` 同樣生效，已用 `opencode serve` 的 `/config` 核對替換結果。模型為 `volcano-plan/deepseek-v4.1-flash`。`baseURL` 不寫結尾斜線：適配器會先 `withoutTrailingSlash` 再拼 `/chat/completions`，寫法不影響實際請求路徑，只是避免出現兩份不同字面值。
+在倉庫根目錄的 `.env` 設置 `VOLCANO_PLAN_BASE_URL` 與 `VOLCANO_PLAN_API_KEY`。Pi 配置宣告 `api: openai-completions`，`baseUrl` 與 `apiKey` 只寫 `$變量名` 引用，因此網關地址和憑證都不入庫。模型為 `volcano-plan/deepseek-v4.1-flash`，`baseUrl` 不寫結尾斜線。思考層級寫在模型引用的 `#level`（`#off`、`#high` 等；求解角色省略即 `off`，題後學習的規則見下文「題後學習」）；配合 `compat.thinkingFormat: deepseek` 與 `supportsReasoningEffort: false`，請求只帶 `thinking: {type: enabled|disabled}`、不帶 `reasoning_effort`（僅在 loopback 測試核對過）。
 
-目前只完成配置改動，未對該網關發起真實請求，因此不證明端點可達、`deepseek-v4.1-flash` 這個模型名被接受或計費可用。`limit` 沿用同族的保守值（context 128000、output 8000），如網關另有上限需按實測調整。
+目前只完成配置改動，未對該網關發起真實請求，因此不證明端點可達、`deepseek-v4.1-flash` 這個模型名被接受或計費可用。`contextWindow`／`maxTokens` 沿用同族的保守值（128000／8000），如網關另有上限需按實測調整。
 
-## 各角色 options 與 model（運行設定的 `agent` 欄位）
+## 各角色 model 與 samplingParams（Pi 運行設定的 `agents` 欄位）
 
-launcher 除了 `provider`、`model`、`enabled_providers`、`disabled_providers`，還會讀取 profile 引用的 OpenCode 設定中的 `agent.<角色>.options` 與 `agent.<角色>.model`。`options` 與產品 `opencode.json` 中同名 agent 的 `options` 合併（運行設定覆蓋同名鍵），用於放只對特定 provider 有效的請求參數；`model` 為該角色指定另一個已宣告的模型。限制：
+launcher 讀取 profile 引用的 Pi 配置：頂層 `model`、`providers`、`enabled_providers`／`disabled_providers`／`policies`，以及 `agents.<角色>`。`model` 為該角色指定另一個已宣告的模型與思考層級，`samplingParams` 只放純取樣參數。限制：
 
-- 每個角色項只接受 `options`、`model`，且至少要有一個；空物件 `{}`、`prompt`、`permission`、`mode`、`steps`、`disable`、`tools` 等其他鍵，或產品未定義的角色名，一律以 `blocked_configuration` 拒絕。
-- `model` 寫成 `provider/model`，只按第一個 `/` 切分，所以 model ID 本身可以含 `/`（例如 `volcano-plan/volcengine/deepseek-v4.1-flash`）；provider 與 model 都必須在同一份運行設定的 `provider.<id>.models.<modelId>` 宣告為物件；`__proto__`、`constructor`、`prototype` 一律拒絕。
-- 過濾語義與 OpenCode 2.5.1 一致：`disabled_providers` 優先於 `enabled_providers`；`enabled_providers: []` 不接受任何角色模型；原生 `providers.<id>` 與 `policies`（`provider.use`）採最後匹配規則為準（last-match-wins），外部設定可續用向後相容的 `provider`／`agent` 與 `options`／`prompt`／`disable` 等舊鍵，由載入器逐層翻譯為 `providers`／`agents`／`settings`／`system`／`disabled`；`provider.<id>.whitelist` 必須含該模型（`[]` 全拒），`blacklist` 不可含該模型，翻譯後以模型 `disabled: true` 及宿主有效准入集合強制執行。
-- 載入時另檢核結構：`provider.<id>.npm` 與模型層 `provider.<id>.models.<modelId>.provider.npm` 都只能是預裝 adapter（`@ai-sdk/openai-compatible`、`@ai-sdk/openai`、`@ai-sdk/anthropic`）；清單欄位必須是字串陣列，模型項不可為 `null`。憑據鍵仍須寫成 `{env:...}`，此檢查按鍵名比對，不保證涵蓋任意自訂 header 或 option 鍵。
-- 角色模型與頂層模型共用同一份求解階段准入次數（`maxModelCalls`）與已觀測 token 停止門檻（`maxObservableTokens`）。沒有 `agent` 時行為不變。題後學習的設定另行組裝，只用頂層 `model`、轉送 `disabled_providers`，不讀這個欄位，預算也獨立。
-- 生效的各角色 options 寫入 `state/run.json` 的 `agentOptions`（`configSha256` 也已涵蓋），可據此區分批次的兩組 run。
-- 模型證據分三層，口徑不同、不互相回填：`configuredAgentModels`（`state/run.json`、`evidence/inventory.json`、timeline 的 `inventory` 事件）只表示運行設定宣告了哪些覆寫；`evidence/inventory.json` 的 `agents[].model` 原樣保留 OpenCode 列出的值；`evidence/admissions.json` 每筆准入的 `observedProvider`／`observedModel` 是准入當下 plugin 回報的值（缺失記 `null`），不代表上游完成或計費。`progress.md` 的 `Model` 仍是頂層模型。
+- 每個角色項只接受 `model`、`samplingParams`，且至少要有一個；空物件 `{}`、其他鍵或產品未定義的角色名一律以 `blocked_configuration` 拒絕。停用角色的設定只記錄、不交給引擎。
+- `model` 寫成 `provider/model[#level]`，只按第一個 `/` 切分，model ID 本身可以含 `/`（例如 `volcano-plan/volcengine/deepseek-v4.1-flash`）；provider 與 model 都必須在同一份配置的 `providers.<id>.models` 宣告；`__proto__`、`constructor`、`prototype` 一律拒絕。
+- `disabled_providers` 優先於 `enabled_providers`；`policies` 只能用 `provider.use`，最後匹配者為準；`providers.<id>.whitelist` 必須含該模型（`[]` 全拒），`blacklist` 不可含該模型。
+- 每個 provider 只宣告一種 `api`（`openai-completions`、`openai-responses`、`anthropic-messages`）；`apiKey`、`headers` 等憑據只能寫整值環境變量引用。模型要接收圖片（例如 `workspace.view` 的圖片結果）須明寫 `input: ["text","image"]`，預設只有文字。
+- 角色模型與頂層模型共用同一份求解階段准入次數（`maxModelCalls`）與已觀測 token 停止門檻（`maxObservableTokens`）。題後學習使用同一份配置的頂層 `model`，不讀 `agents`，預算也獨立（見下文「題後學習」）。
+- 生效的各角色參數寫入 `state/run.json` 的 `agentOptions`，思考層級寫入 `thinkingLevels`（`configSha256` 也已涵蓋），可據此區分批次的兩組 run。
+- 模型證據分三層，口徑不同、不互相回填：`configuredAgentModels`（`state/run.json`、`evidence/inventory.json`、timeline 的 `inventory` 事件）只表示運行設定宣告了哪些覆寫；`evidence/inventory.json` 的 `agents[].model` 原樣保留引擎列出的值；`evidence/admissions.json` 每筆准入的 `observedProvider`／`observedModel` 是准入當下 extension 回報的值（缺失記 `null`），不代表上游完成或計費。`progress.md` 的 `Model` 仍是頂層模型。
 
-只對 `domain-solver` 關閉思考的範例片段（加在運行設定的頂層，不新增範例設定檔；自訂火山網關認這個參數，`reasoning_effort` 無效）。r20 對比後，使用 `volcano-plan/deepseek-v4.1-flash` 的批次預設加上這一段；依據與未驗證範圍見[解題延遲與上下文成本](../docs/superpowers/specs/2026-11-04-design-v1-run-latency-and-context-cost.md) §3.2：
+只對 `domain-solver` 關閉思考的範例片段（加在運行設定的頂層，不新增範例設定檔）。r20 對比後，使用 `volcano-plan/deepseek-v4.1-flash` 的批次建議關閉 `domain-solver` 思考；依據與未驗證範圍見[解題延遲與上下文成本](../docs/superpowers/specs/2026-11-04-design-v1-run-latency-and-context-cost.md) §3.2：
 
 ```json
-"agent": {
-  "domain-solver": { "options": { "thinking": { "type": "disabled" } } }
+"agents": {
+  "domain-solver": { "model": "volcano-plan/deepseek-v4.1-flash#off" }
 }
 ```
+
+## 題後學習（profile 的 `learning` 欄位）
+
+run 以 `completed`、`deadline`、`budget` 或 `error` 停止後，launcher 另啟一個不帶任何工具的受管 Pi Worker 整理經驗：每個待處理的 episode 最多兩次請求（整理、提煉）。它讀同一份 `pi.configPath` 配置的頂層 `model`，不套用 release profile 的模型逾時，也不讀 `agents`。預算由 profile 的 `learning.maxObservableTokens`／`wallClockMs` 獨立控制，`learning.enabled: false` 停用。
+
+- 思考層級：頂層 `model` 寫了 `#level` 就照用；沒寫時，`reasoning: true` 的模型用 `high`，其他模型用 `off`。模型以 `thinkingLevelMap` 停用 `high`（`{"high": null}`）時必須明寫 `#level`，否則學習直接失敗、不送請求。實際使用的層級寫入 `evidence/learning.json` 的 `thinkingLevel`。
+- 輸出上限：取模型的 `maxTokens`；未宣告時 Pi 登記預設值 16384（查不到已登記模型時才退回 8000）。上限低於 6000 時不送請求；剩餘學習預算不足時本次上限再收緊。
+- 取樣參數：模型層的 `samplingParams`／`samplingParamsByThinkingLevel` 照常套用（例如 `pi.m1.example.json` 的 `temperature: 0.2`），`agents.<角色>.samplingParams` 不套用。
+- 計量：學習預算只累計 input、output、reasoning tokens，快取讀寫 tokens 不計入。
 
 ## 投影內容（運行設定的 `context` 欄位）
 
@@ -117,7 +126,7 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 
 `solverCheckpointGraceCalls` 需要呼叫數、牆鐘或壓縮觸發之一（壓縮觸發須為 `true`）；省略時只提醒、不升級。兩個重推理觸發都需要 `heavyReasoningStepMs` 或 `heavyReasoningStepTokens`。審計事件為 `solver.checkpoint`、`solver.checkpoint.presented` 與 `model.heavy_reasoning`；`presented` 只表示投影已附於獲准入的請求，不代表模型已讀取。
 
-`heavyReasoningStepTokens` 必須低於運行設定宣告的單次輸出上限才可能達到：`opencode.volcano-plan.example.json` 宣告 context 128000、output 8000，門檻 6000 可達；批次以 `--context-limit 262144 --output-limit 32000` 覆寫時可沿用同一份 profile。
+`heavyReasoningStepTokens` 必須低於運行設定宣告的單次輸出上限才可能達到：`pi.volcano-plan.example.json` 宣告 `contextWindow` 128000、`maxTokens` 8000，門檻 6000 可達；批次以 `--context-limit 262144 --output-limit 32000` 覆寫時可沿用同一份 profile。
 
 ### 請求 body 分段寫入（`budget.allowHttpBodyPacing`）
 
@@ -125,9 +134,9 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 
 ## DeepSeek 官方 API
 
-在倉庫根目錄的 `.env` 設置 `DEEPSEEK_API_KEY`（欄位範例見 `.env.example`）。launcher 從當前目錄讀取 `.env`，已有進程環境變量優先；密鑰只注入受管 OpenCode 進程，不寫入產品資產或 JSON 配置。`.env` 已被 Git 忽略。
+在倉庫根目錄的 `.env` 設置 `DEEPSEEK_API_KEY`（欄位範例見 `.env.example`）。launcher 從當前目錄讀取 `.env`，已有進程環境變量優先；密鑰只注入受管 Pi Worker 進程（求解與題後學習各啟一個），不寫入產品資產或 JSON 配置。`.env` 已被 Git 忽略。
 
-配置使用預裝的 `@ai-sdk/openai-compatible`，連接 `https://api.deepseek.com`。該配置檔預設為 `deepseek/deepseek-flash`；切換 Pro 時將配置頂層 `model` 改為 `deepseek/deepseek-v4-pro`。思考內容透過 `reasoning_content` 在工具循環中傳遞。範例將單次輸出上限設為 8000 tokens，這是本地保守設定，不是服務商最大輸出能力；不填固定價格以免將時段價格誤記為實測成本。
+Pi 配置以 `openai-completions` 連接 `https://api.deepseek.com`。該配置檔預設為 `deepseek/deepseek-flash`；切換 Pro 時將頂層 `model` 與 `agents.<角色>.model` 一併改為 `deepseek/deepseek-v4-pro`。思考內容透過 `reasoning_content` 在工具循環中傳遞（`requiresReasoningContentOnAssistantMessages`）。範例將單次輸出上限設為 8000 tokens，這是本地保守設定，不是服務商最大輸出能力；不填固定價格以免將時段價格誤記為實測成本。
 
 launcher 預設已切到自訂火山 plan，使用 DeepSeek 要顯式傳 profile。取得題目、provider/model、批次與 token 預算的明確授權後，從倉庫根目錄執行：
 
@@ -138,13 +147,13 @@ npx tsx apps/launcher/src/launch.ts --profile config/release-profile.volcano-cod
 
 執行前按本批授權調整 profile 的題目與預算。範例數值不構成模型運行授權。
 
-2026-10-29 最小真實驗證通過：OpenCode 1.19.3 → 產品 plugin → ControlService 的 `ctf_progress_read` → 工具結果回傳 → 模型準確返回僅存在於工具結果的 runId。兩次正常 API 請求共 1250 tokens（輸入 1203、輸出 47，包含 384 個快取輸入 tokens），總預算 5000，無重試。驗證使用隔離的精簡診斷提示、關閉思考模式、每次輸出上限 256，以及本地出站請求／預算限制；未改寫 OpenCode 的模型或工具循環。此結果不代表完整九角色求解、思考模式或解題能力驗收。
+歷史紀錄：2026-10-29 以舊引擎做過最小真實驗證，結果只適用於舊引擎，不代表現行 Pi 引擎的行為已驗證。當時的鏈路是 OpenCode 1.19.3 → 產品 plugin → ControlService 的 `ctf_progress_read` → 工具結果回傳 → 模型準確返回僅存在於工具結果的 runId。兩次正常 API 請求共 1250 tokens（輸入 1203、輸出 47，包含 384 個快取輸入 tokens），總預算 5000，無重試。驗證使用隔離的精簡診斷提示、關閉思考模式、每次輸出上限 256，以及本地出站請求／預算限制；未改寫 OpenCode 的模型或工具循環。此結果不代表完整九角色求解、思考模式或解題能力驗收。
 
-官方依據（2026-10-29 核對）：[首次調用 API](https://api-docs.deepseek.com/zh-cn/)、[模型細節](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)、[OpenCode 接入](https://api-docs.deepseek.com/zh-cn/quick_start/agent_integrations/opencode/)。當前 API 名稱以首次調用與模型細節頁為準。
+官方依據（2026-10-29 核對）：[首次調用 API](https://api-docs.deepseek.com/zh-cn/)、[模型細節](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)。當前 API 名稱以首次調用與模型細節頁為準。
 
 以下兩份是舊格式樣例，當前 loader 已拒絕其直連模型格式，保留作為拒絕用例（見 `tests/bootstrap/test-harness.test.ts`）：
 
 - `release-profile.example.json`
 - `release-profile.m1-bailian-deepseek-v4-flash.example.json`
 
-新配置必須使用 OpenCode 格式；不要重新啟用 JSON 動作協議。
+模型配置一律使用 Pi 格式（求解與題後學習共用）；舊的 OpenCode 格式不再支援。不要重新啟用 JSON 動作協議。

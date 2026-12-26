@@ -1,4 +1,4 @@
-// 不受信任插件事件的正規化與解析。
+// 不受信任 extension 事件的正規化與解析。
 // 只放行白名單事實，tracker 收到的一律是解析後的 ModelEvent。
 
 import { classifyProviderError, isExplicitTimeoutHint, safeStatusCode } from './errors.js';
@@ -17,7 +17,7 @@ export type ModelEvent =
   | { kind: 'message'; messageID: string; parentID?: string; created?: number; completed?: number; finish?: string; errorName?: string; statusCode?: number;
       isRetryable?: boolean; hint?: string; timeoutHint?: boolean; tokens?: { input: number; output: number; reasoning: number; cache?: CacheTokens } }
   | { kind: 'retry_part'; messageID?: string; attempt?: number; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean }
-  /** `admitNo` and `attempt` come together, and only when the plugin tied the raw event to that admission and attempt (V22 §3.3). */
+  /** `admitNo` and `attempt` come together, and only when the extension tied the raw event to that admission and attempt (V22 §3.3). */
   | { kind: 'stream_activity'; messageID?: string; partType?: string; admitNo?: number; attempt?: number }
   /** V22 §3.3: first reasoning or first output of one admission attempt; carries no text and is never throttled. */
   | { kind: 'stream_phase'; phase: 'reasoning' | 'output'; messageID?: string; admitNo: number; attempt: number }
@@ -25,7 +25,7 @@ export type ModelEvent =
   | { kind: 'compaction'; status: 'ended' | 'failed'; errorName?: string; statusCode?: number; isRetryable?: boolean; hint?: string; timeoutHint?: boolean;
       tokens?: { input: number; output: number; reasoning: number; cache?: CacheTokens } };
 
-/** Sanitizes an untrusted plugin payload into a ModelEvent; anything unknown is dropped. */
+/** Sanitizes an untrusted extension payload into a ModelEvent; anything unknown is dropped. */
 export function parseModelEvent(raw: unknown): ModelEvent | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const b = raw as Record<string, unknown>;

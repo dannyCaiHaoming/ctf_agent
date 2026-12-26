@@ -43,7 +43,7 @@ SNAPSHOT_NOT_EXECUTED = (
     ".env.example", ".gitignore", ".nvmrc", "AGENTS.md", "CLAUDE.md", "README.md", "tsconfig.build.json", "vitest.config.ts",
 )
 # 原樣寫入 manifest，讓讀者看到快照沒有證明什麼。
-NOT_COVERED = ("node_modules", "environment_variables", "env_files", "tool_image", "opencode_binary", "node_version", "batch_directory")
+NOT_COVERED = ("node_modules", "environment_variables", "env_files", "tool_image", "node_version", "batch_directory")
 SKIPPED_DIRS = frozenset({"__pycache__", "node_modules"})
 GIT_EVIDENCE_KINDS = ("staged", "unstaged", "untracked")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -484,7 +484,9 @@ REPLAY_FILES = {
     "toolResources": "evidence/tool-resources.json",
 }
 # Areas a fixed source must never resolve into, even through a link that stays inside the run: transcripts and solving data.
-FORBIDDEN_TOP_DIRS = frozenset({"workspace", "opencode", "learning"})
+# `engine/` is the engine working directory (`opencode/` in runs recorded before the Pi engine); `pi/` holds the Pi session state.
+LEGACY_ENGINE_DIR = "open" + "code"
+FORBIDDEN_TOP_DIRS = frozenset({"workspace", "engine", LEGACY_ENGINE_DIR, "pi", "learning"})
 FORBIDDEN_ANY_DIRS = frozenset({"materials", "transcripts"})
 TRANSCRIPT_NAME_RE = re.compile(r"(?:messages-.*|.*transcript.*)", re.IGNORECASE)
 
@@ -1235,8 +1237,12 @@ def exclusive_quantile(sorted_values: list[int | float], numerator: int, denomin
     return tidy(low if not remainder else low + (sorted_values[rank] - low) * remainder / denominator)
 
 
+# The launcher books this once its engine has closed; runs recorded before the Pi engine say opencode_closed.
+ENGINE_CLOSED_EVENTS = ("engine_closed", "opencode_closed")
+
+
 def window_truncated(index: RunIndex) -> bool | None:
-    """False only for a fully recorded end: terminal state, matching stop_marked, the stop sequence in both streams and opencode_closed.
+    """False only for a fully recorded end: terminal state, matching stop_marked, the stop sequence in both streams and the engine close.
 
     A deadline or provider stop recorded to its end is a complete window. None: a source needed to judge it is absent.
     """
@@ -1246,7 +1252,7 @@ def window_truncated(index: RunIndex) -> bool | None:
     stop = index.stop
     ended = stop is not None and any(e["seq"] > stop["seq"] for e in index.ops("stop_enumerated"))
     recorded = ended and any(e["op"] == "stop_enumerated" for e in index.progress.events) and index.progress.last_seq() == index.audit.last_seq()
-    closed = any(item.get("event") == "opencode_closed" for item in index.timeline)
+    closed = any(item.get("event") in ENGINE_CLOSED_EVENTS for item in index.timeline)
     return not (closed_key(index.state.get("status"), ALLOWED_RUN_STATUSES) not in (None, "other") and reason not in (None, "other")
                 and recorded and stop["detail"].get("reason") == index.state.get("stopReason") and closed)
 
@@ -1254,13 +1260,13 @@ def window_truncated(index: RunIndex) -> bool | None:
 def diagnose_timing(index: RunIndex, q: SectionQuality) -> dict[str, Any]:
     q.absorb(index.identity + index.state_problems + index.audit.problems + index.progress.problems + index.join_problems + index.call_problems)
     audit, progress = index.audit, index.progress
-    # The launcher books `model.usage` once OpenCode has closed and learning is done, so the run of them at the very end is no service time.
+    # The launcher books `model.usage` once the engine has closed and learning is done, so the run of them at the very end is no service time.
     # Every other event counts, also one after the close: leaving those out would hide it. Truncation still compares the whole streams.
     window = next((e["t"] for e in reversed(progress.events) if e["op"] != "model.usage"), None)
     truncated = window_truncated(index)
     if truncated is not False:
         q.note("window_truncated" if truncated else "window_unverified")
-    closes = [item for item in index.timeline if item.get("event") == "opencode_closed"]
+    closes = [item for item in index.timeline if item.get("event") in ENGINE_CLOSED_EVENTS]
     closed_ms = safe_ms(closes[0].get("t")) if len(closes) == 1 else None
     if index.state is not None and closed_ms is None:
         q.note("launcher_close_missing" if not closes else "launcher_close_conflict" if len(closes) > 1 else "invalid_number")

@@ -14,8 +14,8 @@ import * as workspace from '../../apps/launcher/src/workspace-tools.js';
 import {
   WorkspaceRefused, diffWorkspace, listWorkspace, readWorkspace, searchWorkspace, writeWorkspace, type WorkspaceRoots
 } from '../../apps/launcher/src/workspace-tools.js';
-import type { ToolContent } from '../../apps/opencode-plugin/src/index.js';
-import { agentPermission, createPluginHarness, readProductConfig, requiredKeys, ruleEffect, schemaKeys } from './helpers/v2-plugin-test-harness.js';
+import { agentPermission, readProductConfig, requiredKeys, schemaKeys, schemaOf } from './helpers/pi-contract-harness.js';
+import { createExtensionHarness } from './helpers/pi-extension-test-harness.js';
 import { listenHttp, realTempDir, trackedCallbackManager } from './helpers/http-and-callback-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { internalsOf } from './helpers/control-service-internals.js';
@@ -156,7 +156,7 @@ describe('workspace.diff: saved literal lines only', () => {
   });
 
   it('requires two root-qualified paths in the plugin schema', () => {
-    const schema = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['workspace.diff'] }).schemaOf('workspace.diff');
+    const schema = schemaOf('workspace.diff');
     expect(schema.safeParse({ a: 'work/before.txt', b: 'published/snapshot.bin' }).success).toBe(true);
     for (const args of [{}, { a: 'work/a' }, { a: '.', b: 'work/b' }, { a: 'a', b: 'work/b' }, { a: 'work/a', b: '/tmp/b' }]) {
       expect(schema.safeParse(args).success).toBe(false);
@@ -279,7 +279,7 @@ describe('workspace tools (G-V3)', () => {
     for (const args of [{}, { needle: '' }, { needles: [] }, { needles: [''] }, { needles: ['ok', 1] }, { needles: 'ok' }, { needles: null }]) {
       await expect(searchWorkspace(roots, args)).rejects.toBeInstanceOf(WorkspaceRefused);
     }
-    const schema = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['workspace.search'] }).schemaOf('workspace.search');
+    const schema = schemaOf('workspace.search');
     expect(schema.safeParse({ needle: 'ok' }).success).toBe(true);
     expect(schema.safeParse({ needle: '' }).success).toBe(false);
     expect(schema.safeParse({ needles: ['alpha', 'beta'] }).success).toBe(true);
@@ -556,25 +556,28 @@ describe('workspace.view plumbing only (no model visibility or reading claim)', 
     }
   );
 
-  it('preserves the structured attachment through real control RPC and plugin execute', async () => {
+  it('preserves the structured attachment through real control RPC and Pi extension execute', async () => {
     const f = await viewFixture();
     const rpc = await startControlRpc((id, op, input, signal) => f.service.handle(id, op, input, signal)); temp.register(rpc.close);
-    const plugin = createPluginHarness({ controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.view', 'workspace.read'] });
+    const h = await createExtensionHarness(temp, { controlUrl: rpc.url, controlToken: rpc.token, tools: ['workspace.view', 'workspace.read'] });
+    await h.start('domain-solver', 'domain-solver'); h.assistant('domain-solver', 'msg_a1');
     const args = { path: 'materials/image.bin' };
-    const context = { sessionID: 'domain-solver', callID: 'plugin-view', signal: new AbortController().signal };
-    await expect(plugin.executeTool('ctf_workspace_view', args, context)).rejects.toThrow('missing trusted call');
-    await plugin.toolBefore({ sessionID: 'domain-solver', tool: 'ctf_workspace_view', callID: 'plugin-view', input: args });
-    // V15: the host result becomes v2 Tool.Result content: the JSON text, then one `file` item with the exact bytes.
-    const viewed = await plugin.executeTool('ctf_workspace_view', args, context);
+    await expect(h.execute('domain-solver', 'ctf_workspace_view', 'plugin-view', args)).rejects.toThrow('missing trusted call');
+    await h.approve('domain-solver', 'ctf_workspace_view', 'plugin-view', args);
+    // The host result becomes Pi Tool content: the JSON text, then one image item with the exact bytes.
+    const viewed = await h.execute('domain-solver', 'ctf_workspace_view', 'plugin-view', args);
     expect(viewed.content).toHaveLength(2);
-    expectImage({ output: viewed.output, attachments: viewed.content.slice(1).map(c => { const file = c as Extract<ToolContent, { type: 'file' }>; return { mime: file.mime, url: file.uri }; }) }, args.path, 'image/png', png);
-    expect(viewed.content[1]).toEqual({ type: 'file', uri: `data:image/png;base64,${png.toString('base64')}`, mime: 'image/png' });
-    await expect(plugin.executeTool('ctf_workspace_view', args, context)).rejects.toThrow('missing trusted call');
+    expect(viewed.content[0]!.type).toBe('text');
+    expect(JSON.parse((viewed.content[0] as { text: string }).text)).toMatchObject({ path: args.path, mime: 'image/png', size: png.length });
+    expect(viewed.content[1]).toEqual({ type: 'image', data: png.toString('base64'), mimeType: 'image/png' });
+    await expect(h.execute('domain-solver', 'ctf_workspace_view', 'plugin-view', args)).rejects.toThrow('missing trusted call');
     // Existing non-image managed results retain their JSON text contract.
     const readArgs = { path: 'materials/image.bin' };
-    await plugin.toolBefore({ sessionID: 'domain-solver', tool: 'ctf_workspace_read', callID: 'plugin-read', input: readArgs });
-    const read = await plugin.executeTool('ctf_workspace_read', readArgs, { sessionID: 'domain-solver', callID: 'plugin-read' });
-    expect(read.content).toEqual([{ type: 'text', text: read.output }]); expect(JSON.parse(read.output)).toMatchObject({ size: png.length });
+    await h.approve('domain-solver', 'ctf_workspace_read', 'plugin-read', readArgs);
+    const read = await h.execute('domain-solver', 'ctf_workspace_read', 'plugin-read', readArgs);
+    expect(read.content).toHaveLength(1);
+    const readText = (read.content[0] as { type: string; text: string }).text;
+    expect(read.content).toEqual([{ type: 'text', text: readText }]); expect(JSON.parse(readText)).toMatchObject({ size: png.length });
   });
 
   it('refuses non-images despite an image suffix and refuses oversized local or fixed bytes', async () => {
@@ -674,11 +677,10 @@ describe('workspace.view plumbing only (no model visibility or reading claim)', 
     expect(f.service.resourceSnapshot().at(-1)).toMatchObject({ tool: 'workspace.view', state: 'settled', result: 'cancelled' });
   });
 
-  it('exposes exactly one required root-qualified path in the plugin schema', () => {
-    const plugin = createPluginHarness({ controlUrl: 'http://127.0.0.1:43210/control', controlToken: 'x'.repeat(40), tools: ['workspace.view'] });
+  it('exposes exactly one required root-qualified path in the tool schema', () => {
     expect(schemaKeys('workspace.view')).toEqual(['path']);
     expect(requiredKeys('workspace.view')).toEqual(['path']);
-    const schema = plugin.schemaOf('workspace.view');
+    const schema = schemaOf('workspace.view');
     expect(schema.safeParse({ path: 'materials/image.bin' }).success).toBe(true);
     for (const path of [undefined, null, '.', 'work', 'file.png', '/tmp/a', 'work/../a', 'work/./a', 'work//a', 'data:image/png;base64,abc', 'https://example.com/a']) {
       expect(schema.safeParse({ path }).success).toBe(false);
@@ -813,18 +815,15 @@ describe('intake tools: listing (criterion 5)', () => {
 
 describe('visibility configuration (criterion 6)', () => {
   it('allows the two tools for intake only', async () => {
-    const config = readProductConfig(join(__dirname, '..', '..', 'product', 'opencode', 'opencode.json'));
+    const config = readProductConfig();
     const tools = ['ctf_challenge_list', 'ctf_challenge_read'];
-    for (const tool of tools) expect(config.permissions.some(rule => rule.action === tool)).toBe(false);
-    expect(ruleEffect(config.permissions, 'ctf_challenge_list')).toBe('deny');
-    let checked = 0;
-    for (const [name, agent] of Object.entries(config.agents)) {
-      if (agent.permissions === undefined) continue;
-      checked++;
+    // Pi roles are closed whitelists: only roles listing a tool allow it; no global allow rule bypasses the lists.
+    expect(Object.keys(config.roles).length).toBeGreaterThan(1);
+    for (const [name, role] of Object.entries(config.roles)) {
       for (const tool of tools) expect(agentPermission(config, name, tool) === 'allow', `${name} ${tool}`).toBe(name === 'intake');
-      if (name !== 'intake') expect(agent.permissions[0]).toEqual({ action: '*', resource: '*', effect: 'deny' });
+      if (name !== 'intake') expect(role.allowedTools).not.toContain(tools[0]);
     }
-    expect(checked).toBeGreaterThan(1);
+    for (const tool of tools) expect(agentPermission(config, 'intake', tool)).toBe('allow');
   });
 });
 

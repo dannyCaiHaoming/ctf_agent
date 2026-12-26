@@ -1,5 +1,5 @@
 // Shared control-service types only (no runtime code, enforced by repo-boundaries). Depends on policy.ts for type-only imports.
-import type { CallOptions, EffectiveAllowedModels, NormalizedCompaction, NormalizedMessage, V2Client } from '@ctf/opencode-bridge';
+import type { CallOptions, EffectiveAllowedModels, EngineClient, NormalizedCompaction, NormalizedMessage } from '@ctf/pi-bridge';
 import type { ArtifactSource } from '../artifact-tools.js';
 import type { ContextSettings, DeploymentSettings, HardeningBudget } from '../../../cli/src/composition/releaseProfile.js';
 import type { WorkbookBase } from '../workbook.js';
@@ -130,13 +130,13 @@ export interface SessionUsage {
   incomplete: boolean;
 }
 
-/** V15: the slice of the v2 host client (`@ctf/opencode-bridge` `V2Client`) the control service uses. */
+/** V15: the slice of the engine client (`@ctf/pi-bridge` `EngineClient`) the control service uses. */
 export interface ControlClient {
   /** Adds a session to the inbox check of `session.status` (woken parents). */
   track?(sessionID: string): void;
-  /** V20: `compactions` is optional on purpose; a client that does not report them (older doubles) is read as having none. */
-  session: Pick<V2Client['session'], 'promptAsync' | 'children' | 'abort' | 'get'> & {
-    messages(input: { sessionID: string }, opts?: CallOptions): Promise<{ data: NormalizedMessage[]; compactions?: readonly NormalizedCompaction[] }>;
+  /** V20: `compactions` and `omitted` are optional on purpose; a client that does not report them (older doubles) is read as having none. */
+  session: Pick<EngineClient['session'], 'promptAsync' | 'children' | 'abort' | 'get'> & {
+    messages(input: { sessionID: string }, opts?: CallOptions): Promise<{ data: NormalizedMessage[]; compactions?: readonly NormalizedCompaction[]; omitted?: NormalizedMessage[] }>;
   };
 }
 
@@ -268,7 +268,7 @@ export interface ControlOptions {
   client: ControlClient;
   budget: RunBudget;
   /**
-   * V15: host-computed model admission of the effective OpenCode config (`toV2ServerConfig`). When present every
+   * V15: host-computed model admission of the effective engine config (the Pi config's `effectiveAllowedModels`). When present every
    * `model.call` must name an admitted provider/model; absent keeps the previous behavior (no host-side model filter).
    */
   effectiveAllowedModels?: EffectiveAllowedModels;
@@ -276,7 +276,7 @@ export interface ControlOptions {
   httpMonotonicNow?: () => number;
   /** Absolute time (epoch ms) after which every binding lapses. */
   expiresAt: number;
-  /** OpenCode working directory; relative `read` paths resolve against it. */
+  /** Engine working directory; relative `read` paths resolve against it. */
   workdir: string;
   /** Skill copy directory of this run; the only tree `read` may reach in this version. */
   skillRoot: string;
@@ -286,6 +286,8 @@ export interface ControlOptions {
   redactions?: readonly string[];
   /** Incremental human-review projection callback; the full audit remains authoritative. */
   onAudit?: (record: AuditRecord) => void;
+  /** 宿主把喚醒訊息交給引擎前呼叫：受理之後的失敗只經引擎事件回報，呼叫端以同一 messageID 認出它。 */
+  onHostMessageSent?: (messageID: string) => void;
   /** Run jobs in per-session containers of this tool image (tool image design §4); absent means host-side jobs. */
   toolImage?: string;
   /** Read-only mounts added to every tool container (prefetched crates, design §7); ignored without toolImage. */
@@ -309,7 +311,8 @@ export interface ControlOptions {
   maxConcurrentSolversPerChallenge?: number;
   /** V6.1 §1.1: bounded keep-alive (ms) of a background isolation notice while `sent` or `queued` awaits consumption. Default 5000. */
   isolationNoticeAckMs?: number;
-  /** V6.1 §1.1: independent race limit (ms) of the one `promptAsync` wake call after a background isolation. Default 4000. */
+  /** V6.1 §1.1: independent race limit (ms) of the one `promptAsync` wake call after a background isolation. Default 30000:
+   * the engine accepts the message only after any pre-delivery compaction of the parent, so a slow summary must not read as a lost wake. */
   isolationWakeTimeoutMs?: number;
   /** V19 Batch 4a: declared model context limits keyed `${provider}/${model}`; normalized in the constructor (invalid entries ignored). */
   modelContextLimits?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;

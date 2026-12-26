@@ -14,7 +14,7 @@ const deferred = <T>() => { let resolve!: (value: T) => void; const promise = ne
 const flush = () => vi.advanceTimersByTimeAsync(0);
 
 function setup() {
-  const world = { stopReason: undefined as string | undefined, snapshotFails: false };
+  const world = { stopReason: undefined as string | undefined, snapshotFails: false, pendingFailure: undefined as string | undefined };
   const client = {
     session: {
       abort: vi.fn(async (): Promise<{ data: boolean }> => ({ data: true })),
@@ -38,7 +38,7 @@ function setup() {
   const flows: ChildFlows = new ChildFlows({
     options: () => options, settings: () => settings, dispatch: () => dispatch, solver: () => solver, ledger: () => ledger,
     skills: () => ({ dispatchTexts: new Map(), recordDispatchText: () => undefined }), jobs: () => jobs,
-    callbacks: () => ({ closeSession: async () => undefined, closeAll: async () => undefined }), models: () => ({ isolatedChildStops: 1 }),
+    callbacks: () => ({ closeSession: async () => undefined, closeAll: async () => undefined }), models: () => ({ isolatedChildStops: 1, hasPendingFailure: (sessionID: string) => world.pendingFailure === sessionID }),
     record: (...entry) => log.record(...entry), serial, stopReason: () => world.stopReason, rootSessionId: () => 'root',
     roots: () => { throw new Error('unused'); }, publicationSnapshot: () => [],
     resourceSnapshot: () => { if (world.snapshotFails) throw new Error('snapshot unavailable'); return ledger.resourceSnapshot(); },
@@ -58,7 +58,7 @@ function setup() {
     text: `<background-result kind="subagent" sessionID="s1" state="${state}" description="[ctf:${execution.ref}]">\nstopped\n</background-result>` }] });
   const resource = (): Resource => ({ run: 'A', sessionID: 's1', challengeId: 'X', callID: 'r1', tool: 'workspace.list', execution: execution.ref,
     state: 'active', controller: new AbortController(), deadline: T0 + 60_000 });
-  return { world, client, jobs, log, dispatch, ledger, flows, binding, execution, trail, notice, resource };
+  return { world, client, options, jobs, log, dispatch, ledger, flows, binding, execution, trail, notice, resource };
 }
 
 describe('ChildFlows：喚醒父會話與原生通知', () => {
@@ -90,6 +90,68 @@ describe('ChildFlows：喚醒父會話與原生通知', () => {
     expect(f.client.session.promptAsync).not.toHaveBeenCalled();
     expect(f.execution.isolationNotice).toBe('delivered');
     expect(f.trail()).toEqual(['task.cancel', 'revoke', 'task.result', 'aborted', 'task.stop.result', 'model.child_isolated', 'model.child_isolated.wake:already_delivered']);
+  });
+
+  it('引擎通知先到、宿主喚醒隨後被拒：父會話只收到一次，喚醒記 already_delivered', async () => {
+    const f = setup();
+    let wakeID = '';
+    f.client.session.promptAsync.mockImplementationOnce(async input => {
+      // 父會話的佇列讓引擎通知排在喚醒前面：喚醒自己的 chat.message 被拒，拒絕原樣回到 promptAsync。
+      wakeID = input.messageID;
+      expect((await f.flows.receiveCompletion('root', f.notice('engine-1', 'error'))).refs).toEqual([f.execution.ref]);
+      await f.flows.receiveCompletion('root', f.notice(input.messageID, 'error'));
+      return { data: {} };
+    });
+    await expect(f.flows.isolateChildReliabilityStop('s1', 'model_stream_stalled')).resolves.toMatchObject({ state: 'stopped' });
+    expect(f.trail()).toEqual(['task.cancel', 'revoke', 'aborted', 'task.stop.result', 'model.child_isolated', 'task.result',
+      'task.completion.ignored', 'model.child_isolated.wake:already_delivered']);
+    expect(f.log.entries.find(entry => entry.op === 'task.completion.ignored')!.detail)
+      .toEqual({ ref: f.execution.ref, reason: 'already delivered before host wake', messageID: wakeID });
+    // 父會話拿到的是引擎那一則：沒有伴隨配對，執行狀態不因被拒的喚醒改變。
+    expect(f.execution).toMatchObject({ isolationNotice: 'delivered', delivery: 'queued', noticeMessageID: 'engine-1' });
+    expect(f.execution.isolationCompanionMessageID).toBeUndefined();
+    expect(f.client.session.promptAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it('控制面以外的重複字樣或引擎通知未到時的拒絕，仍記喚醒失敗', async () => {
+    for (const message of ['denied: duplicate completion', 'denied: duplicate completion (other)']) {
+      const f = setup();
+      f.client.session.promptAsync.mockImplementationOnce(async () => { throw new Error(message); });
+      await f.flows.isolateChildReliabilityStop('s1', 'model_stream_stalled');
+      expect(f.execution.isolationNotice, message).toBe('failed');
+      expect(f.trail().slice(-1), message).toEqual(['model.child_isolated.wake:failed!']);
+    }
+  });
+
+  it('送出喚醒前先登記喚醒訊息 ID，登記值與 promptAsync 相同', async () => {
+    const f = setup();
+    const registered = vi.fn<(messageID: string) => void>();
+    f.options.onHostMessageSent = registered;
+    f.client.session.promptAsync.mockImplementationOnce(async input => {
+      expect(registered.mock.calls).toEqual([[input.messageID]]);
+      return { data: {} };
+    });
+    await f.flows.isolateChildReliabilityStop('s1', 'model_timeout');
+    expect(f.client.session.promptAsync).toHaveBeenCalledTimes(1);
+    expect(registered).toHaveBeenCalledTimes(1);
+    expect(registered.mock.calls[0]![0]).toBe(f.client.session.promptAsync.mock.calls[0]![0].messageID);
+  });
+
+  it('child 有尚未定案的可靠性失敗時拒收引擎的失敗通知，隔離後由宿主喚醒送達', async () => {
+    const f = setup();
+    f.world.pendingFailure = 's1';
+    await expect(f.flows.receiveCompletion('root', f.notice('native-1', 'error'))).rejects.toThrow(/^denied: completion superseded$/);
+    expect(f.execution).toMatchObject({ state: 'running', delivered: false });
+    await f.flows.isolateChildReliabilityStop('s1', 'model_stream_stalled');
+    expect(f.client.session.promptAsync).toHaveBeenCalledTimes(1);
+    expect(f.trail()).toEqual(['task.completion.ignored', 'task.cancel', 'revoke', 'aborted', 'task.stop.result', 'model.child_isolated', 'model.child_isolated.wake:sent']);
+  });
+
+  it('可靠性失敗未定案不影響成功的完成通知', async () => {
+    const f = setup();
+    f.world.pendingFailure = 's1';
+    expect((await f.flows.receiveCompletion('root', f.notice('native-1', 'completed'))).refs).toEqual([f.execution.ref]);
+    expect(f.execution.state).toBe('completed');
   });
 
   it('喚醒逾時記 failed 一次，不拋出', async () => {

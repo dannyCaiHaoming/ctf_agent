@@ -392,7 +392,7 @@ it('T20 sync source change during the SDK wait wins over a legal cross-parent re
 });
 
 // §8.3: a synchronous dispatch owns a trusted per-call execution, so its source role can publish like a background one.
-// Only the OpenCode identity answers are scripted; files, publications and packages are the real host implementations.
+// Only the engine identity answers are scripted; files, publications and packages are the real host implementations.
 async function deliveryFixture(){
  const dir=temp.tempDir('g-sync-id-');
  const materials=join(dir,'X/materials');await mkdir(materials,{recursive:true});

@@ -98,7 +98,8 @@ export interface ReleaseProfile {
   profileId: string;
   solverMode?: 'm1';
   solverProfile?: { promptTemplateVersion: string; toolManifestVersion: string };
-  opencode: { configPath: string; binaryPath?: string };
+  /** 求解引擎（受管 Pi Worker）與題後學習共用的外部模型設定檔（pi-config 格式）。Worker 用 `process.execPath` 啟動，所以沒有 `binaryPath`。 */
+  pi: { configPath: string };
   challenges?: string;
   reference: { enabled: boolean };
   learning?: { enabled?: boolean; maxObservableTokens: number; wallClockMs: number };
@@ -128,7 +129,7 @@ export interface ReleaseProfile {
     /** V12-2: model calls (safe integer 1..20) and wall-clock ms (safe integer 1000..600000) still admitted to one domain-solver execution after it entered closure; the next model call at or beyond either limit is refused and the child is stopped. Absent means no such limit. */
     solverClosureGraceCalls?: number; solverClosureGraceMs?: number;
     /** V3 §2.1.1: per-request model limits in ms (safe integers 1..2147483647, never false). Header and stream-idle limits must not exceed the request limit.
-     * Configured values override every declared provider's OpenCode `timeout`/`headerTimeout`/`chunkTimeout`. Absent keeps the engine defaults. */
+     * Configured values override every declared provider's `timeouts` in the solving engine's Pi config (post-run learning keeps the config's own). Absent keeps the config's values, or the engine defaults. */
     modelRequestTimeoutMs?: number; modelHeaderTimeoutMs?: number; modelStreamIdleTimeoutMs?: number;
     /** V22 §3.1: ms (safe integer 10000..2147483647, at most modelRequestTimeoutMs when both are set) one request may keep streaming reasoning without any text or tool output. Absent means off. */
     modelReasoningTimeoutMs?: number;
@@ -157,22 +158,20 @@ export async function loadReleaseProfile(path: string): Promise<ReleaseProfile> 
   if (/(?:api[_-]?key|secret|password|credential)\s*:/i.test(raw)) throw new Error('release profile must not contain secrets');
   const value = JSON.parse(raw);
   assertReleaseProfile(value);
-  value.opencode.configPath = resolve(dirname(resolve(path)), value.opencode.configPath);
-  if (value.challenges !== undefined) value.challenges = resolve(dirname(resolve(path)), value.challenges);
+  const profileDir = dirname(resolve(path));
+  value.pi.configPath = resolve(profileDir, value.pi.configPath);
+  if (value.challenges !== undefined) value.challenges = resolve(profileDir, value.challenges);
   return value;
 }
 
 function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (!value || typeof value !== 'object') throw new Error('invalid release profile');
   const profile = value as Record<string, unknown>;
-  const allowed = new Set(['profileId', 'solverMode', 'solverProfile', 'opencode', 'challenges', 'reference', 'budget', 'os', 'learning', 'context', 'deployment']);
+  const allowed = new Set(['profileId', 'solverMode', 'solverProfile', 'pi', 'challenges', 'reference', 'budget', 'os', 'learning', 'context', 'deployment']);
   if (Object.keys(profile).some(key => !allowed.has(key) && key !== 'model')) throw new Error('release profile contains unknown fields');
-  if (profile.model !== undefined || profile.solverMode === 'm0') throw new Error('direct-provider profiles are retired; use an OpenCode release profile');
-  if (profile.opencode === undefined) throw new Error('OpenCode opencode.configPath is required');
-  const engine = profile.opencode as Record<string, unknown>;
-  if (!engine || typeof engine !== 'object' || typeof engine.configPath !== 'string' || !engine.configPath ||
-    Object.keys(engine).some(key => !['configPath', 'binaryPath'].includes(key)) ||
-    (engine.binaryPath !== undefined && typeof engine.binaryPath !== 'string')) throw new Error('invalid opencode configuration');
+  if (profile.model !== undefined || profile.solverMode === 'm0') throw new Error('direct-provider profiles are retired; use a release profile whose pi.configPath names the Pi provider config');
+  if (profile.pi === undefined) throw new Error('Pi pi.configPath is required');
+  assertPiSettings(profile.pi);
   if (Object.keys(profile).some(key => !allowed.has(key))) throw new Error('release profile contains unknown fields');
   for (const key of ['profileId', 'reference', 'budget', 'os']) if (!(key in profile)) throw new Error(`missing ${key}`);
   if (profile.challenges !== undefined && (typeof profile.challenges !== 'string' || !profile.challenges)) throw new Error('invalid challenges path');
@@ -496,6 +495,13 @@ export function classifyAdvertiseScope(host: string): CallbackAdvertiseScope {
   if (isWildcardBind(host)) return 'wildcard';
   if (isLoopbackHost(host)) return 'loopback';
   return 'address';
+}
+
+/** 只收 `configPath`：多出的鍵（尤其 `binaryPath`）一律拒絕，避免看似生效、實際沒人讀。 */
+function assertPiSettings(raw: unknown): void {
+  const pi = raw as Record<string, unknown> | null;
+  if (!pi || typeof pi !== 'object' || typeof pi.configPath !== 'string' || !pi.configPath ||
+    Object.keys(pi).some(key => key !== 'configPath')) throw new Error('invalid pi configuration');
 }
 
 function assertDeploymentSettings(raw: unknown): void {

@@ -103,7 +103,7 @@ const normalizeTarget = (target: HarnessTarget | null | undefined) => {
 export function createControlHarness(temp: TempCleanup, options: ControlHarnessOptions) {
   const dir = options.dir ?? temp.tempDir('control-harness-');
   const workdir = options.workdir ?? join(dir, 'opencode');
-  const skillRoot = options.skillRoot ?? join(workdir, 'config', 'opencode', 'skills');
+  const skillRoot = options.skillRoot ?? join(workdir, 'config', 'pi', 'skills');
   mkdirSync(workdir, { recursive: true });
   mkdirSync(skillRoot, { recursive: true });
 

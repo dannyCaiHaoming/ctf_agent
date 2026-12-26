@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { useTempCleanup } from '../contract/helpers/temp-cleanup.js';
 import { EVAL_LONG_SOFT_ADDED_BUDGET, EVAL_LONG_SOFT_EXPECTED_BUDGET } from '../contract/eval-profile-expectations.js';
@@ -55,7 +55,7 @@ describe('V19 alibaba-batch-config: context-limit precedence and validation', ()
   it('C04: omitted models/limit/context legally fall back; a missing template path also falls back', () => {
     const root = temp.tempDir('alibaba-batch-tpl-');
     const path = templateFile(root, 'omitted.json', {
-      providers: { 'tpl-ok': { models: { m1: { name: 'm1' }, m2: { name: 'm2', limit: {} }, m3: { name: 'm3', limit: { context: 65536 } } } } },
+      providers: { 'tpl-ok': { models: { m1: { name: 'm1' }, m2: { name: 'm2', maxTokens: 4000 }, m3: { name: 'm3', contextWindow: 65536 } } } },
     });
     const out = build({
       model: 'tpl-ok/m1', agent_models: { verifier: 'tpl-ok/m2', engineer: 'tpl-ok/m3' },
@@ -113,11 +113,10 @@ describe('V19 alibaba-batch-config: context-limit precedence and validation', ()
     expect(limitEntry(asRecord(meta.modelLimits), 'custom-gw/org/model')).toMatchObject({ contextSource: 'fallback_default' });
   });
 
-  it('C11/M5: legacy four-argument builder compatibility and output-limit validation', () => {
-    const legacy = asRecord(pyHarness({ op: 'build_legacy', model: 'volcano-plan/deepseek-v4.1-flash', output_limit: 8000,
-      agent_models: { verifier: 'deepseek/deepseek-v4-pro' } }));
-    expect(legacy.ok).toBe(true);
-    const config = asRecord(legacy.config);
+  it('C11/M5: the output limit reaches main and agent models and is validated before mkdir', () => {
+    const built = build({ model: 'volcano-plan/deepseek-v4.1-flash', output_limit: 8000,
+      agent_models: { verifier: 'deepseek/deepseek-v4-pro' } });
+    const config = asRecord(built.config);
     expect(configLimit(config, 'volcano-plan', 'deepseek-v4.1-flash')).toMatchObject({ output: 8000 });
     expect(configLimit(config, 'deepseek', 'deepseek-v4-pro')).toMatchObject({ output: 8000 });
     const root = temp.tempDir('alibaba-batch-budget-');
@@ -251,4 +250,45 @@ describe('V26.4 alibaba-batch-config: the explicit long-soft tier', () => {
     expect(help.stdout).toContain('long-soft');
     expect(help.stdout.replace(/\s+/g, ' ')).toContain('must be above 180000 ms');
   });
+});
+
+describe('alibaba-batch-config: every slot also gets a Pi config for the solving engine', () => {
+  const MODEL = 'volcano-plan/deepseek-v4.1-flash';
+
+  it('mirrors models, limits and role thinking, takes connection settings from the Pi examples, and the Pi loader accepts it', () => {
+    const root = temp.tempDir('alibaba-batch-pi-');
+    const tasks = makeTasks(root, ['alpha']);
+    const batch = join(root, 'batch');
+    const [generated] = generateMany({ tasks, keys: ['alpha'], model: MODEL, platform_name: 'macos' },
+      [{ batch, agent_models: { verifier: 'deepseek/deepseek-v4-pro', 'recovery-critic': 'custom-gw/m1' } }]);
+    expect(generated?.ok, JSON.stringify(generated)).toBe(true);
+    const pi = jsonFile(join(batch, 'configs/pi.alpha.json'));
+    expect(pi.model).toBe(`${MODEL}#high`);
+    expect(pi.agents).toEqual({
+      coordinator: { model: `${MODEL}#off` }, 'domain-solver': { model: `${MODEL}#high` }, engineer: { model: `${MODEL}#high` },
+      'recovery-critic': { model: 'custom-gw/m1#high' }, verifier: { model: 'deepseek/deepseek-v4-pro#high' },
+    });
+    const providers = asRecord(pi.providers);
+    const example = (name: string) => asRecord(asRecord(jsonFile(join(REPO, `config/pi.${name}.example.json`)).providers)[name]);
+    for (const name of ['volcano-plan', 'deepseek']) {
+      const { models: _models, ...connection } = example(name);
+      expect(providers[name]).toMatchObject(connection);
+    }
+    expect(providers['custom-gw']).toMatchObject({ api: 'openai-completions', baseUrl: '$CUSTOM_GW_BASE_URL', apiKey: '$CUSTOM_GW_API_KEY' });
+    const model = (provider: string, id: string) => asRecord(asRecord(asRecord(providers[provider]).models)[id]);
+    expect(model('volcano-plan', 'deepseek-v4.1-flash')).toMatchObject({ reasoning: true, contextWindow: 128000, maxTokens: 32000 });
+    expect(model('deepseek', 'deepseek-v4-pro')).toMatchObject({ contextWindow: 1000000, maxTokens: 32000 });
+    expect(model('custom-gw', 'm1')).toMatchObject({ contextWindow: 128000, maxTokens: 32000 });
+    expect(asRecord(jsonFile(join(batch, 'configs/alpha.profile.json')).pi)).toEqual({ configPath: 'pi.alpha.json' });
+
+    const [report] = checkBatches([batch]);
+    expect(report?.passed, JSON.stringify(report)).toBe(true);
+    expect(asArray(report?.challenges)[0]).toMatchObject({ profile_loaded: true, pi_loaded: true, model_limits_ok: true });
+    expect(readdirSync(join(batch, 'configs')).filter(name => name.startsWith('opencode'))).toEqual([]);
+    expect(Object.keys(asRecord(asRecord(jsonFile(join(batch, 'batch-meta.json')).slots).alpha))).not.toContain('opencode');
+    editJson(join(batch, 'configs/pi.alpha.json'), config => { asRecord(asRecord(config.agents).coordinator).model = `${MODEL}#high`; });
+    const [tampered] = checkBatches([batch]);
+    expect(asArray(tampered?.challenges)[0]).toMatchObject({ model_limits_ok: false, model_limits_error: 'model_limits_mismatch' });
+  });
+
 });
