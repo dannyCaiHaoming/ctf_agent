@@ -74,15 +74,16 @@ describe('V19 B3c T02: host focus_ids validation on both paths with zero side ef
     const f = makeB3cFixture();
     const ids = Array.from({ length: 12 }, (_, i) => f.insert({ slot: 'facts', text: `synthetic fact ${i}` }));
     await expect(f.before('root', 'ctf_challenge_assign', { role: 'domain-solver', challenge: 'X', focus_ids: [ids[0]] })).resolves.toEqual({ allowed: true });
-    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toBeUndefined();
+    expect(await f.unassign('domain-solver')).toEqual({ cleared: false });
     const chosen = [ids[4], ids[1], ids[4]];
     const result = await f.assign('domain-solver', 'X', { focus_ids: chosen });
     expect(result).toMatchObject({ challenge: 'X', focus_ids: [ids[1], ids[4]] });
     expect(result.focus_ids).toEqual([ids[1], ids[4]]);
     const assignAudit = f.c.audit.filter(a => a.op === 'assign' && a.allow).at(-1)!;
     expect((assignAudit.detail as any).focus_ids).toEqual([ids[1], ids[4]]);
-    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [ids[1], ids[4]] });
-    await f.unassign('domain-solver');
+    const { execution } = await f.dispatch('normalized', { assignFirst: false });
+    expect(execution).toMatchObject({ challengeId: 'X', focusIds: [ids[1], ids[4]] });
+    await f.finish('normalized');
     const all = [...ids].reverse();
     const twelve = await f.assign('domain-solver', 'X', { focus_ids: all });
     expect(twelve.focus_ids).toEqual([...ids].sort((a, b) => a - b));
@@ -199,7 +200,7 @@ describe('V19 B3c T04: first dispatch projection is host-authoritative and audit
     });
     expect(f.c.audit.find(a => a.op === 'dispatch.register' && a.allow && (a.detail as any).callID === callID)!.detail)
       .toMatchObject({ role: 'domain-solver', challengeId: 'X', focus_ids: [factId, refutedId] });
-    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toBeUndefined();
+    expect(await f.unassign('domain-solver')).toEqual({ cleared: false });
     expect(f.execution('solver-a')).toMatchObject({ focusIds: [factId, refutedId], state: 'running', challengeId: 'X' });
     const p = await f.prepare('solver-a', { placement: 'chat.message', messageID: 'u1', callID: 'c1' });
     expect(p.payload.mode).toBe('full');
@@ -459,9 +460,9 @@ describe('V19 B3c T08: task_id resume lifecycle', () => {
     await f.assign('domain-solver', 'X', { focus_ids: [fact2] });
     expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: true, task_id: 'resume-child' })))
       .toBe('denied: dispatch: domain-solver session predates latest redirect. dispatch a fresh domain-solver without task_id');
-    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [fact2] });
     expect(f.c.executionSnapshot()).toHaveLength(countBefore);
-    await f.unassign('domain-solver');
+    const { execution } = await f.dispatch('after-redirect', { assignFirst: false });
+    expect(execution).toMatchObject({ challengeId: 'X', focusIds: [fact2] });
   });
 
   it('minDispatchRemainingMs refusal keeps the declaration and focus ids', async () => {
@@ -475,9 +476,10 @@ describe('V19 B3c T08: task_id resume lifecycle', () => {
       expect(await messageOf(f.before('root', 'task', { subagent_type: 'domain-solver', background: true, task_id: 'budget-child' })))
         .toBe('denied: dispatch: insufficient remaining time for new dispatch');
     } finally { spy.mockRestore(); }
-    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toMatchObject({ challenge: 'X', focusIds: [fact] });
     expect(f.c.audit.filter(a => a.op === 'dispatch.resume' && a.allow)).toHaveLength(0);
-    await f.unassign('domain-solver');
+    // 恢復可派發時間後，不重新指派，直接重試同一個續接請求。
+    await f.before('root', 'task', { subagent_type: 'domain-solver', background: true, task_id: 'budget-child' }, { callID: 'retry' });
+    expect(f.execution('budget-child')).toMatchObject({ callID: 'retry', challengeId: 'X', focusIds: [fact] });
   });
 
   it('V26.4: with a 180 s reserve a refused dispatch keeps declaration and focus ids, and the same declaration is then consumed at 180000', async () => {
@@ -529,7 +531,6 @@ describe('V19 B3c T09: declaration and execution cleanup', () => {
     const fact = f.insert({ slot: 'facts', text: 'synthetic cleanup fact' });
     await f.assign('domain-solver', 'X', { focus_ids: [fact] });
     expect(await f.unassign('domain-solver')).toEqual({ cleared: true });
-    expect(internalsOf(f.c).getDeclaration('root', 'domain-solver')).toBeUndefined();
     expect(internalsOf(f.c).declarationRecords.size).toBe(0);
     expect(await f.unassign('domain-solver')).toEqual({ cleared: false });
 
