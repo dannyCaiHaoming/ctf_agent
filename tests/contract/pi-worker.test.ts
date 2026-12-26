@@ -438,8 +438,9 @@ describe('受管 Pi Worker：啟動失敗一律 fail-closed', { timeout: WORKER_
     const directory = temp.tempDir('pi-worker-exit-');
     const pidFile = join(directory, 'pids.json');
     const hanging = extensionModule('await new Promise(() => undefined);');
-    const stateDirs = () => readdirSync(join(directory, '..')).filter((name) => name.startsWith('ctf-pi-worker-'));
-    const before = stateDirs();
+    // 只觀察本案自動建立的目錄。指定 stateDir 會改由呼叫端負責清理。
+    vi.stubEnv('TMPDIR', directory);
+    const stateDirs = () => readdirSync(directory).filter(name => name.startsWith('ctf-pi-worker-'));
 
     const timedOut = await startupFailure({ extensionModulePath: hanging, startupTimeoutMs: 1_000 });
     expect(timedOut.code).toBe('timeout');
@@ -449,8 +450,10 @@ describe('受管 Pi Worker：啟動失敗一律 fail-closed', { timeout: WORKER_
     const { options } = await workerOptions({ extensionModulePath: hanging, signal: controller.signal });
     const aborting = startManagedPi(options);
     await until('the worker process', () => workerPids().length === 1);
+    const activeDirs = stateDirs();
     controller.abort(new Error('run cancelled'));
     await expect(aborting).rejects.toThrow('run cancelled');
+    expect(activeDirs).toHaveLength(1);
 
     const exiting = extensionModule(`
       import { spawn } from 'node:child_process';
@@ -466,7 +469,7 @@ describe('受管 Pi Worker：啟動失敗一律 fail-closed', { timeout: WORKER_
     expect(workerPids()).toEqual([]);
     const { grandchild } = readPids(pidFile);
     await until('the grandchild to be reaped', () => !alive(grandchild));
-    expect(stateDirs()).toEqual(before);
+    expect(stateDirs()).toEqual([]);
   });
 
   it('不支援的代理、非宿主金鑰變數與相對路徑在啟動任何行程前拒絕', async () => {
