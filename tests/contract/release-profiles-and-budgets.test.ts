@@ -62,6 +62,20 @@ function answeringEngine() {
   return () => seen!;
 }
 
+type SyntheticProfile = ReturnType<typeof syntheticProfile>;
+
+// 有些拒絕案例會檢查 runs 尚未建立，不能在共用啟動入口預建目錄。
+function launchProfile(p: SyntheticProfile, deadline: { deadlineMs?: number } = { deadlineMs: 4_000 }) {
+  return launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, ...deadline });
+}
+
+async function launchService(p: SyntheticProfile) {
+  const seen = answeringEngine();
+  mkdirSync(join(p.dir, 'runs'));
+  await launchProfile(p);
+  return seen();
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // 能力評估準備設計 §2–§3（docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md）：
 // 四份 eval 範例 profile。無模型、無網路、無容器。
@@ -416,15 +430,14 @@ describe('V12 budget fields: schema, profile loader, launcher and ControlService
     }
   });
 
-  const start = (p: { file: string; dir: string }, deadline: { deadlineMs?: number } = { deadlineMs: 4000 }) => launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, ...deadline });
   it.each([['omitted', undefined], ['remote-competition', { mode: 'remote-competition', route: 'vpn' }]])('launch() refuses the pacing opt-in with deployment %s before starting the engine', async (_name, deployment) => {
-    expect(await messageOf(start(profile({ allowHttpBodyPacing: true }, deployment)))).toMatch(/^blocked_configuration: budget\.allowHttpBodyPacing requires an explicit deployment\.mode local-docker/);
+    expect(await messageOf(launchProfile(profile({ allowHttpBodyPacing: true }, deployment)))).toMatch(/^blocked_configuration: budget\.allowHttpBodyPacing requires an explicit deployment\.mode local-docker/);
     expect(fakeBridge.start).not.toHaveBeenCalled();
   });
 
   it('launch() forwards the three fields and the explicit mode to ControlService', async () => {
     const seen = answeringEngine();
-    await start(profile({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 }, { mode: 'local-docker' }));
+    await launchProfile(profile({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 }, { mode: 'local-docker' }));
     expect(internalsOf(seen()).options.budget).toMatchObject({ allowHttpBodyPacing: true, solverClosureGraceCalls: 3, solverClosureGraceMs: 2_000 });
     expect(internalsOf(seen()).httpBodyPacingEnabled()).toBe(true);
   });
@@ -432,7 +445,7 @@ describe('V12 budget fields: schema, profile loader, launcher and ControlService
   it.each([['shorter than wallClockMs', { deadlineMs: 4_000 }, 4_000], ['longer than wallClockMs', { deadlineMs: 45_000 }, 45_000], ['omitted, so wallClockMs applies', {}, 20_000]] as const)(
     'launch() deadlineMs %s decides the run deadline', async (_name, deadline, expected) => {
       const seen = answeringEngine(), p = profile({ wallClockMs: 20_000 }), before = Date.now();
-      await start(p, deadline);
+      await launchProfile(p, deadline);
       const after = Date.now(), expiresAt = internalsOf(seen()).options.expiresAt as number;
       expect(expiresAt).toBeGreaterThanOrEqual(before + expected);
       expect(expiresAt).toBeLessThanOrEqual(after + expected);
@@ -516,14 +529,14 @@ describe('V14 minDispatchRemainingMs stays strictly inside the time limit', () =
 
   it.each([['equal to the reserve', 5_000], ['below the reserve', 4_999]])('launch() refuses a deadlineMs override %s before any RPC, directory or engine', async (_name, deadlineMs) => {
     const p = v14Profile({ minDispatchRemainingMs: 5_000 }), runsRoot = join(p.dir, 'runs');
-    expect(await messageOf(launch({ profile: p.file, runsRoot, runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs }))).toBe('blocked_configuration: budget.minDispatchRemainingMs must be below the run deadline');
+    expect(await messageOf(launchProfile(p, { deadlineMs }))).toBe('blocked_configuration: budget.minDispatchRemainingMs must be below the run deadline');
     expect([rpcStart.calls, fakeBridge.start.mock.calls.length, existsSync(runsRoot)]).toEqual([0, 0, false]);
   });
 
   it.each([0, -1, 1.5, Number.NaN, 2 ** 53])('launch() refuses the run deadline %s before any RPC, with or without the reserve', async deadlineMs => {
     for (const budget of [{}, { minDispatchRemainingMs: 5_000 }]) {
       const p = v14Profile(budget);
-      expect(await messageOf(launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs }))).toBe('blocked_configuration: run deadline must be a positive integer of milliseconds');
+      expect(await messageOf(launchProfile(p, { deadlineMs }))).toBe('blocked_configuration: run deadline must be a positive integer of milliseconds');
       expect([rpcStart.calls, existsSync(join(p.dir, 'runs'))]).toEqual([0, false]);
     }
   });
@@ -539,12 +552,10 @@ describe('V14 minDispatchRemainingMs stays strictly inside the time limit', () =
 describe('V14 launch() forwarding', () => {
   /** Launches against an engine whose root answers at once; returns the budget that launch() hands to the ControlService. */
   async function launched(budget: Record<string, unknown>) {
-    const seen = answeringEngine();
     const p = v14Profile(budget);
-    mkdirSync(join(p.dir, 'runs'));
-    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    const service = await launchService(p);
     expect(readdirSync(join(p.dir, 'runs'))).toContain('r1');
-    return internalsOf(seen()).options.budget as unknown as Record<string, unknown>;
+    return internalsOf(service).options.budget as unknown as Record<string, unknown>;
   }
 
   it('forwards all six fields, and leaves them undefined when the profile has none', async () => {
@@ -598,13 +609,7 @@ describe('V18 hardening budget fields: schema, loader and ControlService agree',
 });
 
 describe('V18 launch() forwarding and stop readiness', () => {
-  async function launchedService(budget: Record<string, unknown>) {
-    const seen = answeringEngine();
-    const p = v18Profile(budget);
-    mkdirSync(join(p.dir, 'runs'));
-    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    return seen() as ControlService;
-  }
+  const launchedService = (budget: Record<string, unknown>) => launchService(v18Profile(budget));
 
   it('forwards present fields only and records one stop.readiness audit at the normal stop', async () => {
     const service = await launchedService({ verificationJobReserve: 1, maxRootContinuations: 1 });
@@ -703,13 +708,7 @@ describe('V19 Batch 4a context pressure budget: schema, loader and ControlServic
 });
 
 describe('V19 Batch 4a launch forwarding', () => {
-  async function launchedService(budget: Record<string, unknown>) {
-    const seen = answeringEngine();
-    const p = v4aProfile(budget);
-    mkdirSync(join(p.dir, 'runs'));
-    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    return seen() as ControlService;
-  }
+  const launchedService = (budget: Record<string, unknown>) => launchService(v4aProfile(budget));
 
   it('forwards only the configured 4a budget fields and leaves absent ones undefined', async () => {
     const both = await launchedService({ contextPressureWarnRatio: 0.75, contextPressureMinMaxTokens: 2048 });
@@ -754,20 +753,13 @@ describe('V19 Batch 4a extractModelContextLimits and constructor normalization',
   });
 
   it('launch() passes a non-empty extracted Map to ControlService and omits it when empty', async () => {
-    const seen = answeringEngine();
     const p = v4aProfile({ contextPressureWarnRatio: 0.75 });
     writePiModels(p.dir, { model: { contextWindow: 128_000 }, other: {} });
-    mkdirSync(join(p.dir, 'runs'));
-    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    const service = seen() as ControlService;
+    const service = await launchService(p);
     expect([...internalsOf(service).modelContextLimits.entries()]).toEqual([['fake/model', 128_000]]);
     expect([...(internalsOf(service).options.modelContextLimits as ReadonlyMap<string, number>).entries()]).toEqual([['fake/model', 128_000]]);
 
-    const seenEmpty = answeringEngine();
-    const empty = v4aProfile({});
-    mkdirSync(join(empty.dir, 'runs'));
-    await launch({ profile: empty.file, runsRoot: join(empty.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    const plain = seenEmpty() as ControlService;
+    const plain = await launchService(v4aProfile({}));
     expect(internalsOf(plain).options).not.toHaveProperty('modelContextLimits');
     expect(internalsOf(plain).modelContextLimits.size).toBe(0);
   });
@@ -820,16 +812,10 @@ describe('V20 contextClosureMinOutputTokens: schema, loader and ControlService a
   });
 
   it('launch forwards only a configured value', async () => {
-    const seen = answeringEngine();
-    const p = v20Profile({ contextClosureMinOutputTokens: 4096 });
-    mkdirSync(join(p.dir, 'runs'));
-    await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    expect(internalsOf(seen()).options.budget.contextClosureMinOutputTokens).toBe(4096);
-    const seenNone = answeringEngine();
-    const none = v20Profile({});
-    mkdirSync(join(none.dir, 'runs'));
-    await launch({ profile: none.file, runsRoot: join(none.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-    expect(internalsOf(seenNone()).options.budget.contextClosureMinOutputTokens).toBeUndefined();
+    const service = await launchService(v20Profile({ contextClosureMinOutputTokens: 4096 }));
+    expect(internalsOf(service).options.budget.contextClosureMinOutputTokens).toBe(4096);
+    const none = await launchService(v20Profile({}));
+    expect(internalsOf(none).options.budget.contextClosureMinOutputTokens).toBeUndefined();
   });
 
   it('launch refuses with Blocked before any engine starts when a declared output limit is at or below the floor', async () => {
@@ -841,15 +827,15 @@ describe('V20 contextClosureMinOutputTokens: schema, loader and ControlService a
     };
     const blocked = profileWithLimit(4096, 4096);
     answeringEngine();
-    await expect(launch({ profile: blocked.file, runsRoot: join(blocked.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 }))
+    await expect(launchProfile(blocked))
       .rejects.toThrow(/contextClosureMinOutputTokens \(4096\) must be below the declared output limit of coordinator \(4096\)/);
     expect(fakeBridge.start).not.toHaveBeenCalled();
     // One above the floor, or no floor at all, launches as before.
     const above = profileWithLimit(4097, 4096);
-    await launch({ profile: above.file, runsRoot: join(above.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    await launchProfile(above);
     expect(fakeBridge.start).toHaveBeenCalledTimes(1);
     const noFloor = profileWithLimit(512, undefined);
-    await launch({ profile: noFloor.file, runsRoot: join(noFloor.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
+    await launchProfile(noFloor);
     expect(fakeBridge.start).toHaveBeenCalledTimes(2);
   });
 });
@@ -930,11 +916,8 @@ describe('V22 checkpoint and reasoning budget: schema, loader and ControlService
 
   it('launch forwards all nine fields when configured and none otherwise', async () => {
     const launched = async (budget: Record<string, unknown>) => {
-      const seen = answeringEngine();
       const p = syntheticProfile({ profileId: 'synthetic-v22', base: { wallClockMs: 700_000, maxSteps: 5, maxToolJobs: 2, maxObservableTokens: 10_000 }, budget });
-      mkdirSync(join(p.dir, 'runs'));
-      await launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined, deadlineMs: 4_000 });
-      return internalsOf(seen()).options.budget as unknown as Record<string, unknown>;
+      return internalsOf(await launchService(p)).options.budget as unknown as Record<string, unknown>;
     };
     const nine = Object.fromEntries(V22_FIELDS.map(key => [key, (EVAL_LONG_CHECKPOINT_EXPECTED_BUDGET as Record<string, unknown>)[key]]));
     expect(Object.values(nine)).not.toContain(undefined);
@@ -996,7 +979,7 @@ describe('V27: eval-current enables the implemented capabilities', () => {
     writePiModels(p.dir, { model: { contextWindow: 128_000, maxTokens: output } });
     mkdirSync(join(p.dir, 'runs'));
     // No deadlineMs override: it would have to stay above minDispatchRemainingMs, and the scripted root ends the run by itself.
-    return { ...p, start: () => launch({ profile: p.file, runsRoot: join(p.dir, 'runs'), runId: 'r1', allowHostJobs: true, toolImage: undefined }) };
+    return { ...p, start: () => launchProfile(p, {}) };
   }
 
   it('shares the four main limits and every non-budget field with eval-primary, and turns each capability group on', async () => {
@@ -1054,7 +1037,7 @@ describe('V26.4: eval-long-soft', () => {
   /** The example budget in a synthetic profile; `start` counts on a scripted engine whose root answers at once. */
   function softProfile(budget: Record<string, unknown> = {}) {
     const p = syntheticProfile({ profileId: 'synthetic-eval-long-soft', base: read().budget, budget, deployment: read().deployment }), runsRoot = join(p.dir, 'runs');
-    return { ...p, runsRoot, start: (deadlineMs?: number) => launch({ profile: p.file, runsRoot, runId: 'r1', allowHostJobs: true, toolImage: undefined, ...(deadlineMs === undefined ? {} : { deadlineMs }) }) };
+    return { ...p, runsRoot, start: (deadlineMs?: number) => launchProfile(p, deadlineMs === undefined ? {} : { deadlineMs }) };
   }
 
   it('is exactly the frozen 16-key budget and differs from eval-long only in its id and the four added keys', async () => {
