@@ -1,15 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { completionText, syncText, type DecisionFacts } from '../../apps/pi-extension/src/display.js';
 import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
 import { type RunBudget } from '../../apps/launcher/src/control-service.js';
-import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
 import { projectAudit } from '../../apps/launcher/src/progress/audit-projection.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { internalsOf } from './helpers/control-service-internals.js';
-import { buildControlService } from './helpers/control-service-harness.js';
+import { createModelSessionFixture } from './helpers/native-dispatch-fixture.js';
 import { EVAL_LONG_SOFT_EXPECTED_BUDGET } from './eval-profile-expectations.js';
 
 /**
@@ -26,34 +23,20 @@ function fixture(budget: Partial<RunBudget> = {}, options: { context?: Partial<C
   let offset = 0;
   vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
   const root = temp.tempDir('checkpoint-');
-  mkdirSync(join(root, 'workspace/X/materials'), { recursive: true });
-  const store = new ExperienceStore(join(root, 'experience.sqlite'), []);
-  const agents = new Map<string, string>();
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: agents.get(sessionID) } }),
-    messages: async () => ({ data: [] }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = buildControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
-    expiresAt: Date.now() + (options.leftMs ?? 120 * 60_000), budget: { maxModelCalls: 200, maxObservableTokens: 1_000_000, maxToolJobs: 20, ...budget },
-    ...(options.context ? { context: options.context } : {}),
-    challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: join(root, 'workspace/X/materials') }] } as never);
-  service.bindRoot('root');
-  temp.register(async () => { await service.stopAll('cleanup'); store.close(); });
-  let n = 0;
-  const exec = (sid: string, tool: string, args: object) => service.handle(sid, 'tool.execute', { tool, args, callID: `c${++n}`, messageID: `m${n}` }) as Promise<any>;
+  const { service, agents, exec, next, dispatch: start } = createModelSessionFixture(temp, root, {
+    expiresInMs: options.leftMs ?? 120 * 60_000, context: options.context,
+    budget: { maxModelCalls: 200, maxObservableTokens: 1_000_000, maxToolJobs: 20, ...budget }
+  });
   const executions = () => internalsOf(service).executions as Map<string, any>;
   const dispatch = async (sid: string, role = 'domain-solver', taskId?: string) => {
-    agents.set(sid, role);
-    await exec('root', 'challenge.assign', { role, challenge: 'X' });
-    const callID = `t${++n}`;
-    await service.handle('root', 'tool.before', { tool: 'task', callID, args: { subagent_type: role, background: true, ...(taskId ? { task_id: taskId } : {}) } });
-    await service.handle('root', 'tool.after', { tool: 'task', callID, metadata: { sessionId: sid }, output: 'running' });
-    await service.handle(sid, 'chat.message', { agent: role });
+    await start(sid, role, taskId);
     return [...executions().values()].findLast(e => e.childID === sid && e.state === 'running').ref as string;
   };
   const call = (sid: string, body: Record<string, unknown> = {}) =>
     service.handle(sid, 'model.call', { agent: agents.get(sid), provider: 'p', model: 'm', requestKind: 'primary', ...body }) as Promise<{ admitNo: number }>;
   const event = (sid: string, body: Record<string, unknown>) => service.handle(sid, 'model.event', body);
   const project = async (sid: string, visibleVersion?: string, placement = 'tool.execute.after'): Promise<Projection> => {
-    const callID = `p${++n}`;
+    const callID = `p${next()}`;
     const reply = await service.handle(sid, 'context.prepare', { placement, callID, ...(visibleVersion ? { visibleVersion } : {}) }) as any;
     return { version: reply.version, unchanged: reply.unchanged, payload: reply.text ? JSON.parse(reply.text.slice(reply.text.indexOf('{'))) : undefined, delivery: { version: reply.version, placement, callID } };
   };
@@ -63,7 +46,7 @@ function fixture(budget: Partial<RunBudget> = {}, options: { context?: Partial<C
     await exec(sid, 'job.run', { argv: [process.execPath, `${output}.js`] });
   };
   const note = (sid: string, text: string) => exec(sid, 'recon.note', { slot: 'facts', text });
-  const before = (sid: string, tool: string) => service.handle(sid, 'tool.before', { tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b${++n}`, args: {} }) as Promise<any>;
+  const before = (sid: string, tool: string) => service.handle(sid, 'tool.before', { tool: `ctf_${tool.replaceAll('.', '_')}`, callID: `b${next()}`, args: {} }) as Promise<any>;
   /** One finished primary call: `reasonMs` of observed reasoning, then the terminal message with (or without) usage. */
   const step = async (sid: string, facts: { reasonMs?: number; tokens?: { input: number; output: number; reasoning: number }; body?: Record<string, unknown> } = {}) => {
     const { admitNo } = await call(sid, facts.body), messageID = `a${admitNo}`;

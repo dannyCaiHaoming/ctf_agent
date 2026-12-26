@@ -3,12 +3,11 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {createServer, type RequestListener} from 'node:http';
 import {join} from 'node:path';
 import {loadReleaseProfile} from '../../apps/cli/src/composition/releaseProfile.js';
-import {ExperienceStore} from '../../apps/launcher/src/experience-store.js';
 import { type ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import {ProgressLedger, progressDigest} from '../../apps/launcher/src/progress-ledger.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { createNativeFixture, holdingTarget } from './helpers/native-dispatch-fixture.js';
-import { bindSession, createStubService, createToolCaller, dispatchTranscript } from './helpers/bound-service.js';
+import { bindSession, createStubService, createToolCaller, dispatchTranscript, storeIn } from './helpers/bound-service.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 import { buildControlService } from './helpers/control-service-harness.js';
 
@@ -30,13 +29,13 @@ function fixture(budget: Partial<RunBudget> = {}, target?: string) {
   const root = temp.tempDir('solver-closure-');
   const dirs = {X: join(root, 'workspace/X/materials'), Y: join(root, 'workspace/Y/materials')};
   for (const dir of Object.values(dirs)) mkdirSync(dir, {recursive: true});
-  const store = new ExperienceStore(join(root, 'experience.sqlite'), []);
+  const store = storeIn(temp, root);
   const targetFact = target ? {protocol: 'http' as const, url: target, host: '127.0.0.1', port: Number(new URL(target).port)} : null;
   const service = createStubService(root, {experienceStore: store, expiresAt: Date.now() + 30 * 60000,
     budget: {maxModelCalls: 50, maxObservableTokens: 10000, maxToolJobs: 40, ...budget}, redactions: [SECRET],
     challenges: [{id: 'X', title: null, target: targetFact, reachability: null, materials: [], materialsDir: dirs.X}, {id: 'Y', title: null, target: null, reachability: null, materials: [], materialsDir: dirs.Y}]});
-  service.bindRoot('root');
   temp.register(() => service.stopAll('cleanup'));
+  service.bindRoot('root');
   const solver = (id: string, challenge: string, ref = `ex-${id}`) => {
     bindSession(service, id, 'domain-solver', challenge, Date.now() + 30 * 60000);
     internalsOf(service).executions.set(ref, {ref, childID: id, role: 'domain-solver', state: 'running', run: 'A', parent: 'root', challengeId: challenge, delivered: true, source: {status: 'conflict'} as never} as never);

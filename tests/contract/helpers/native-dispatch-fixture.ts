@@ -1,9 +1,11 @@
 import type { ServerResponse } from 'node:http';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
 import { vi } from 'vitest';
 import type { ControlOptions, RunBudget } from '../../../apps/launcher/src/control-service.js';
-import { createControlHarness, type ControlHarnessOptions, type HarnessChallengeSpec } from './control-service-harness.js';
+import { buildControlService, createControlHarness, type ControlHarnessOptions, type HarnessChallengeSpec } from './control-service-harness.js';
+import { createToolCaller, materialsIn, sharedChallenges, storeIn, stubClient } from './bound-service.js';
 import type { TempCleanup } from './temp-cleanup.js';
 import { internalsOf } from './control-service-internals.js';
 
@@ -205,4 +207,35 @@ export function createBoundHostFixture(temp: TempCleanup, secret: string, {
   };
   const resources = () => [...internalsOf(service).resources.values()] as Array<{ tool: string; state: string; paced?: boolean; result?: string }>;
   return { service, store: store!, call, context, resources };
+}
+
+/** Checkpoint 與 compaction 走相同的背景派發流程，保留每案自己的時鐘、預算及訊息讀取。 */
+export function createModelSessionFixture(temp: TempCleanup, root: string, options: {
+  budget: RunBudget; expiresInMs: number; context?: ControlOptions['context'];
+  messages?: (input: { sessionID: string }) => Promise<{ data: unknown[] }>;
+}) {
+  const materials = materialsIn(root), store = storeIn(temp, root);
+  const agents = new Map<string, string>();
+  const { session } = stubClient();
+  const client = { session: {
+    ...session, messages: options.messages ?? session.messages,
+    get: async ({ sessionID }: { sessionID: string }) => ({ data: { id: sessionID, parentID: 'root', agent: agents.get(sessionID) } })
+  } };
+  const service = buildControlService({
+    client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'),
+    expiresAt: Date.now() + options.expiresInMs, budget: options.budget, challenges: sharedChallenges(materials, ['X']),
+    ...(options.context ? { context: options.context } : {})
+  });
+  temp.register(() => service.stopAll('cleanup'));
+  service.bindRoot('root');
+  const { call: exec, next } = createToolCaller(service);
+  const dispatch = async (sid: string, role = 'domain-solver', taskId?: string) => {
+    agents.set(sid, role);
+    if (role !== 'recovery-critic') await exec('root', 'challenge.assign', { role, challenge: 'X' });
+    const callID = `t${next()}`;
+    await service.handle('root', 'tool.before', { tool: 'task', callID, args: { subagent_type: role, background: true, ...(taskId ? { task_id: taskId } : {}) } });
+    await service.handle('root', 'tool.after', { tool: 'task', callID, metadata: { sessionId: sid }, output: 'running' });
+    await service.handle(sid, 'chat.message', { agent: role });
+  };
+  return { service, agents, exec, next, dispatch };
 }

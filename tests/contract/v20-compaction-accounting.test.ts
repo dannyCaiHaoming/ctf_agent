@@ -1,18 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import {
   ModelReliabilityTracker, continuationSaturated, evaluateContextPressure, parseModelEvent, requestSaturated, type ModelCallRecord, type ModelReliabilityConfig
 } from '../../apps/launcher/src/model-reliability.js';
 import { type ControlService, summarizeUsage, type RunBudget } from '../../apps/launcher/src/control-service.js';
-import { ExperienceStore } from '../../apps/launcher/src/experience-store.js';
 import { progressDigest } from '../../apps/launcher/src/progress-ledger.js';
 import { assertOutputLimitAboveClosureFloor, hardeningBudget } from '../../apps/launcher/src/launch.js';
 import { CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS, hardeningBudgetError } from '../../apps/cli/src/composition/releaseProfile.js';
 import { Blocked } from '../../apps/launcher/src/blocked.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { internalsOf } from './helpers/control-service-internals.js';
-import { buildControlService } from './helpers/control-service-harness.js';
+import { createModelSessionFixture } from './helpers/native-dispatch-fixture.js';
 import { modelCallRecord, reportedPromptUsage } from './helpers/model-call-records.js';
 
 /** V20 §4.3 / §4.4 host side: compaction usage, tracker events, context pressure after a compaction, the admission gate and the resume refusal. */
@@ -208,32 +205,15 @@ describe('V20 D4: saturation facts come from the engine value only', () => {
 type CompactionRead = { id: string; status: 'running' | 'completed' | 'failed'; tokens?: { input: number; output: number; reasoning: number } };
 function fixture(budget: Partial<RunBudget> = {}) {
   const root = temp.tempDir('v20-control-');
-  mkdirSync(join(root, 'workspace/X/materials'), { recursive: true });
-  const store = new ExperienceStore(join(root, 'experience.sqlite'), []);
-  const agents = new Map<string, string>();
   const state = { messages: [] as any[], compactions: undefined as CompactionRead[] | undefined };
-  const client = { session: { get: async ({ sessionID }: any) => ({ data: { id: sessionID, parentID: 'root', agent: agents.get(sessionID) } }),
-    messages: async ({ sessionID }: any) => ({ data: state.messages, ...(state.compactions && sessionID === 'sx' ? { compactions: state.compactions } : {}) }), children: async () => ({ data: [] }), abort: async () => ({ data: true }) } };
-  const service = buildControlService({ client: client as never, runId: 'A', experienceStore: store, workdir: join(root, 'opencode'), skillRoot: join(root, 'skills'), expiresAt: Date.now() + 30 * 60000,
-    budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 3, ...budget },
-    challenges: [{ id: 'X', title: null, target: null, reachability: null, materials: [], materialsDir: join(root, 'workspace/X/materials') }] });
-  service.bindRoot('root');
-  temp.register(async () => { await service.stopAll('cleanup'); store.close(); });
-  let n = 0;
-  const exec = (sid: string, tool: string, args: object) => service.handle(sid, 'tool.execute', { tool, args, callID: `c${++n}`, messageID: `m${n}` }) as Promise<any>;
-  /** A running domain-solver (or other role) execution bound through the native dispatch path. */
-  const dispatch = async (sid: string, role = 'domain-solver') => {
-    agents.set(sid, role);
-    if (role !== 'recovery-critic') await exec('root', 'challenge.assign', { role, challenge: 'X' });
-    const callID = `t${++n}`;
-    await service.handle('root', 'tool.before', { tool: 'task', callID, args: { subagent_type: role, background: true } });
-    await service.handle('root', 'tool.after', { tool: 'task', callID, metadata: { sessionId: sid }, output: 'running' });
-    await service.handle(sid, 'chat.message', { agent: role });
-  };
+  const { service, agents, exec, next, dispatch } = createModelSessionFixture(temp, root, {
+    expiresInMs: 30 * 60_000, budget: { maxModelCalls: 50, maxObservableTokens: 100_000, maxToolJobs: 3, ...budget },
+    messages: async ({ sessionID }) => ({ data: state.messages, ...(state.compactions && sessionID === 'sx' ? { compactions: state.compactions } : {}) })
+  });
   const settle = (sid: string) => { for (const e of internalsOf(service).executions.values()) if (e.childID === sid) e.state = 'completed'; };
   const modelCall = (sid: string, body: Record<string, unknown> = {}) => service.handle(sid, 'model.call', { agent: 'domain-solver', provider: 'p', model: 'm', requestKind: 'primary', ...body }) as Promise<any>;
   const observed = (engineMaxTokens: unknown) => ({ requestMaxTokensObserved: true, engineMaxTokens });
-  const resume = (sid: string, role = 'domain-solver') => service.handle('root', 'tool.before', { tool: 'task', callID: `r${++n}`, args: { subagent_type: role, task_id: sid, background: true } }) as Promise<any>;
+  const resume = (sid: string, role = 'domain-solver') => service.handle('root', 'tool.before', { tool: 'task', callID: `r${next()}`, args: { subagent_type: role, task_id: sid, background: true } }) as Promise<any>;
   const closures = () => service.audit.filter(r => r.op === 'solver.closure');
   return { service, exec, dispatch, settle, modelCall, observed, resume, closures, state, agents };
 }
