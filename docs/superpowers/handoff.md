@@ -2,7 +2,7 @@
 spec_schema_version: 1
 spec_ids: [multi-model-dev-workflow]
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-27T15:10:07+09:00"
+updated_at: "2026-12-27T16:38:07+09:00"
 ---
 
 # 當前開發交接
@@ -13,22 +13,22 @@ updated_at: "2026-12-27T15:10:07+09:00"
 
 ## 當前焦點
 
-- 本次交付為[開發手冊](../multi-model-arch-dev-workflow.md)與[做題手冊](../multi-model-solving-workflow.md)的協作流程設計。主控負責追蹤原始目標，並檢查模型之間是否重複核查同一爭點。
-- [長期決策與驗收情境](designs/workflow/multi-model-dev-workflow.md)記錄本次取捨。基線 `61e9d029` 已包含前次防空轉文件，無須重複提交。沒有活動 plan。
-- 本次範圍限於兩份手冊、決策檔與本交接。題庫、壓縮機制、其測試、規格和索引另有工作進行，勿混入本次差異。
+- 模式 B 修復驗證批 `eval-pi-web-20261227-modeb-lengthfix-4web-2canary-35m` 已於閘門 4 熔斷後停止，不再滾動補位。
+- 受審 commit：`74f26de4`；修復 ID：`length-turn-boundary-compaction`（`docs/superpowers/specs/2026-12-27-design-host-compaction-length-turn-boundary.md`）。
+- 批次證據：`eval-pi-web-20261227-modeb-lengthfix-4web-2canary-35m` 批次目錄下的 `report.md`、`audit-manifest.json`、各題 `*.run-report.md`／`*.post-run-diagnosis.md`；主控 `post-fix-verify.py verify` 與 `check` 均 PASS，5 個完成 run 清理完成，所有目標埠已釋放。
+- 本次沒有新工作包；題庫 `docs/local-challenges.md` 與本交接的更新目前未提交，需使用者另行授權。
 
 ## 交接與恢復
 
 | 原始目標 | 已確認的證據與判斷 | 剩餘工作與負責人 |
 | --- | --- | --- |
-| 工作流能按證據收斂，又保留獨立審計 | 已比較單人定案、固定多輪互審及按分歧追問。採最後一項，這次沒有追加分析追問，保留正式審計和實質反證的處理 | 主控已依決策檔走讀追問與交接條件。實際長時會話輪次與成效仍未量測 |
-| 追蹤前次修復與原始實驗結果 | [題庫批次摘要](../local-challenges.md#22-批次記錄)中的模式 B 紀錄已列出 `370967b4` 的部分復測。摘要記載金絲雀 2 題通過，原未解題中 3 題未解、1 題未跑。原始結果尚未達成，不能用整批解出數代替 | 實驗主控恢復時先核對受審快照、原始結構化證據及計次，再按[原驗收條件](specs/2026-12-27-design-checkpoint-satisfaction-and-compaction-summary.md)分別判定機制與剩餘問題。此處只引用工作區摘要，未獨立驗證該批次 |
+| 依最新做題工作流驗證 `74f26de4` 修復並推進 web/medium 未解題 | 受對準未解題實際完成 3 題：0 解出、0 有效提交（皆 `time_exhausted`、無 provider／engine 錯誤）；第 4 題因累計 4 run 分診停點後閘門 4 熔斷未跑，不記失敗。已解金絲雀 2/2 解出（各 1 次提交、confirmed／accepted），橫向無回歸 | 使用者判據「受對準未解題取得權威解出」未達成；本批已停手 |
+| 判定修復機制是否生效 | 原訊號為 `length` 含工具呼叫續跑且達壓縮門檻的 `turn_end` 跳過壓縮；本批實際有效分母 0（**未曝露**）：唯一 `length` 未伴隨工具呼叫續跑，execution 直接結束，隨後係 `dispatch.resume` 的 idle 壓縮；其餘 4 題 `length=0`。不能判修復有效或無效，也不解鎖再跑 | 若要再跑同題需新已審實質修復或使用者明文例外，且不自動解除閘門 1／3 |
+| 交叉歸因剩餘未解 | 3 題受對準未解題再次呈現 0 候選／0 提交；共同訊號偏向探索收斂、交接與時間配置的累積缺口（漏斗 3 訊號），無新的可重現宿主控制流缺陷；`post_compaction` 5/5 satisfied、0 `context_pressure`、無 provider／engine 錯誤 | 若轉工程軌，先做離線 Step 0 與有限比較；不在未授權下擴大範圍或換模型 |
 | 長子會話監督 | [WP-20261225-01](work/WP-20261225-01.json) 停在 `OBSERVE_ONLY` | 由原工作包主控依既有恢復條件處理 |
 
 ## 收口邊界
 
-- 文件與工程驗收已完成，證據見[決策檔驗證邊界](designs/workflow/multi-model-dev-workflow.md#驗證邊界)。本次四份文件的提交與推送已獲使用者授權，實際狀態以 Git 與遠端分支為準。
-- 若恢復 `solving-workflow-v2`，先對照現行做題手冊重做基底，避免覆寫 §2.1、§4 與 §5 的授權、分診和防空轉規則。
-
-- 本次沒有變更執行工具、產品資產、計次或授權。新的真實驗證、提交與推送均須依原有規則取得授權。
-- 恢復時以實際分支、工作區、工作包和批次證據為準。保留其他會話的 `.handoff/`、`.devloop/` 資料與未提交差異。
+- 本批已依閘門 4 熔斷並向使用者回報；不消耗剩餘預算開新題或補位，不重跑同碼。
+- 本次沒有變更工具、產品資產、預算或模型設定。任何新真實驗證、提交與推送均須依原授權與防空轉規則另行取得明確指示。
+- 前項工作流文件交付已由 `5c257b7a` 提交；保留其他會話的 `.handoff/`、`.devloop/` 資料與未提交差異。

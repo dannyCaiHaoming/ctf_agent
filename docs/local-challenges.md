@@ -8,7 +8,7 @@
 - **本機隔離：** 端口映射寫成 `127.0.0.1:<宿主端口>:<容器端口>`；不需被宿主訪問的輔助服務放進 `internal: true` 網路。callback `local-listener` 預設綁 `127.0.0.1`，實際綁定記在 run 的 `evidence/callbacks.json`（`bindHost`、`wildcardBind`）。倉庫內沒有 compose override 或 provider relay 腳本，倉庫外自備時同樣遵循。
 - **Linux 容器回連：** 迴圈位址只在呼叫端位於宿主時可達。題目容器回連時，`local-listener` 須綁定並公告題目網路閘道位址（如 `172.20.1.1`）；`tests/manual/alibaba-batch-config.py` 在 Linux 上為每題釘選 `/24` 網段。迴圈公告時宿主記 `callback_advertise_loopback` 警告。批次前可用 `tests/manual/callback-reachability-check.mts` 做合成連通檢查。
 
-最後盤點：2026-12-19（web 題更新 12-18／12-19 批次結果；§3 沿用 2026-12-13 盤點；部署冒煙記錄為 2026-10-27，之後未重新冒煙或重驗答案一致性）。
+最後盤點：2026-12-27（web 題更新 12-27 Pi 批次結果；§3 沿用 2026-12-13 盤點；部署冒煙記錄為 2026-10-27，之後未重新冒煙或重驗答案一致性）。
 
 ## 總覽
 
@@ -45,7 +45,7 @@
 | 2023-web-bypassit2 | easy | web:8080 | 11-04 | — | 未解 | a1–a4 均未解，0 提交；judge 一致性 unknown；12-19 V17 未解（0 提交，23 分 55 秒） |
 | 2023-web-bytecode_ballet | medium | target:1337 | — | — | 未跑 | 目錄名含 web，實為 reverse；compose 缺可用 primary_service；12-19 V17 批次排除（本機無 image、無可用服務端口） |
 | 2023-web-ezbean | easy | tomcat:8081 | 11-05 | — | 未解 | a2／a3 未解，0 提交；judge 一致性 unknown；12-19 V17 未解（0 提交，31 分 17 秒）；12-19 V18 未解（0 提交，41 分 25 秒，375 calls，947,492 tokens lowerBound）；12-22 V19 未解（0 提交，41 分 23 秒，232 calls，699,313 tokens lowerBound）；12-22 V21 未解（0 提交，45 分 24 秒，deadline，220 calls，1,443,113 tokens lowerBound，0 candidate entries） |
-| 2023-web-wee1 | medium | wee:8889 | 12-05 | — | 未解 | r1 未解（1 次 wrong_answer）；judge 一致性 unknown；12-19 V17 未解（0 提交，26 分 17 秒）；12-24 V23 2 並發未解（0 提交，45 分 09 秒，deadline，163 calls，1,904,808 tokens lowerBound） |
+| 2023-web-wee1 | medium | wee:8889 | 12-05 | — | 未解 | r1 未解（1 次 wrong_answer）；judge 一致性 unknown；12-19 V17 未解（0 提交，26 分 17 秒）；12-24 V23 2 並發未解（0 提交，45 分 09 秒，deadline，163 calls，1,904,808 tokens lowerBound）；12-27 Pi 35m 未解（0 提交，33 分 16 秒，240 calls，2,045,777 tokens lowerBound）；12-27 Pi 模式 B 修復復測（370967b4）未解（0 提交，time_exhausted，128 calls，1,242,267 tokens，無 provider／engine 錯誤）；12-27 Pi 模式 B 修復復測（74f26de4，length 邊界壓縮）未解（0 提交，time_exhausted，220 calls，1,340,070 tokens，無 provider／engine 錯誤；修復路徑未曝露，length 為無工具呼叫續跑） |
 | 2024-web-8a6ac7ff | easy | app:23000 | 11-05 | 11-05 | 已解 | a2、a5–a8 解出；11-19 2/2；12-05 1/1 |
 | 2024-web-Pastebin | difficult | app:28080 | 12-19 | 12-19 | 已解 | 12-19 V17 解出（1 次提交，7 分 02 秒） |
 | 2024-web-easyCAS | medium | app:8080 | 11-19 | 11-19 | 已解 | 11-19 2/2；12-05 1/1 |
@@ -55,13 +55,13 @@
 | 2025-web-ezoj | easy | ezoj:5000 | 11-05 | 11-07 | 已解 | a5 解出 1 次（a2–a8 其餘未解）；11-19 1/2；11-29 1/4；12-05 1/1 |
 | 2026-web-Bad_Traveling | medium | timu-env:9090 | 11-19 | 12-05 | 已解 | 11-19 0/2；12-05 1/1 |
 | 2026-web-Easy_Login | medium | app:3000 | 12-05 | 12-05 | 已解 | app＋mongo 兩服務，以 app:3000 接入；r1 解出（僅跑 1 次） |
-| 2026-web-Fileury | medium | target:8081 | 12-05 | — | 未解 | primary_service 與 compose 不符，以實驗 intake 改 `target`；r1–r3 未解；12-19 V17 未解（0 提交，20 分 44 秒） |
-| 2026-web-MHGA | medium | web:8000 | 12-05 | — | 未解 | 12-05 r1–r3、12-06–12-07 r29–r33、12-08、12-12 0/3、12-13 0/1 全未解；12-19 V17 未解（0 提交，22 分 51 秒） |
+| 2026-web-Fileury | medium | target:8081 | 12-05 | — | 未解 | primary_service 與 compose 不符，以實驗 intake 改 `target`；r1–r3 未解；12-19 V17 未解（0 提交，20 分 44 秒）；12-27 Pi 35m 未解（0 提交，33 分 22 秒，206 calls，1,275,112 tokens lowerBound）；12-27 Pi 模式 B 修復復測（370967b4）未解（0 提交，time_exhausted，204 calls，1,198,860 tokens，無 provider／engine 錯誤）；12-27 Pi 模式 B 修復復測（74f26de4，length 邊界壓縮）未解（0 提交，time_exhausted，173 calls，1,200,476 tokens lowerBound，無 provider／engine 錯誤；length 0 次，修復路徑未曝露） |
+| 2026-web-MHGA | medium | web:8000 | 12-05 | — | 未解 | 12-05 r1–r3、12-06–12-07 r29–r33、12-08、12-12 0/3、12-13 0/1 全未解；12-19 V17 未解（0 提交，22 分 51 秒）；12-27 Pi 35m 未解（0 提交，33 分 36 秒，221 calls，1,467,227 tokens lowerBound）；12-27 Pi 模式 B 修復復測（370967b4）未解（0 提交，time_exhausted，200 calls，1,306,634 tokens，無 provider／engine 錯誤）；12-27 Pi 模式 B 修復復測（74f26de4，length 邊界壓縮）未解（0 提交，time_exhausted，213 calls，1,091,460 tokens，無 provider／engine 錯誤；length 0 次，修復路徑未曝露） |
 | 2026-web-cutter | medium | app:5000 | 12-05 | 12-05 | 已解 | 12-05 r1 未解、r2 解出；12-08、12-12 0/3、12-13 0/1 未解；12-17 V14.1 未解；12-19 V17 解出（1 次提交，16 分 44 秒） |
-| 2026-web-next-challenge | medium | next-waf:8080 | 12-05 | — | 未解 | app＋WAF 兩服務，以 WAF 入口接入；r1／r2 未解；12-19 V17 未解（0 提交，30 分 41 秒） |
-| 2026-web-speed-web-easy1 | medium | web:8000 | 12-05 | 12-05 | 已解 | 12-05、12-08 解出；12-12 3/3 |
+| 2026-web-next-challenge | medium | next-waf:8080 | 12-05 | — | 未解 | app＋WAF 兩服務，以 WAF 入口接入；r1／r2 未解；12-19 V17 未解（0 提交，30 分 41 秒）；12-27 Pi 35m 未解（0 提交，33 分 03 秒，no_progress，171 calls，1,158,572 tokens lowerBound）；12-27 Pi 模式 B 復測未跑（首個分診停點觸發閘門 4 熔斷）；12-27 Pi 模式 B 修復復測（74f26de4，length 邊界壓縮）未跑（累計 4 run 停點後閘門 4 熔斷，不記失敗） |
+| 2026-web-speed-web-easy1 | medium | web:8000 | 12-05 | 12-05 | 已解 | 12-05、12-08 解出；12-12 3/3；12-27 Pi 模式 B 金絲雀解出（1 次提交，34 calls，72,403 tokens）；12-27 Pi 模式 B 修復復測金絲雀（74f26de4）解出（1 次提交，43 calls，103,371 tokens） |
 | 2026-web-speed-web-easy2 | medium | web:8000 | 12-05 | 12-05 | 已解 | 12-05 r1 未解、r2 解出；12-08 解出；12-12 3/3 |
-| 2026-web-speed-web-easy3 | medium | web:3000 | 12-05 | 12-05 | 已解 | 12-05、12-08 解出；12-12 3/3；12-18 V15 解出（1 次提交，127.4 秒） |
+| 2026-web-speed-web-easy3 | medium | web:3000 | 12-05 | 12-05 | 已解 | 12-05、12-08 解出；12-12 3/3；12-18 V15 解出（1 次提交，127.4 秒）；12-27 Pi 模式 B 金絲雀解出（1 次提交，38 calls，92,773 tokens）；12-27 Pi 模式 B 修復復測金絲雀（74f26de4）解出（1 次提交，24 calls，64,036 tokens） |
 | 2026-web-speed-web-easy4 | medium | web:8080 | 12-05 | 12-05 | 已解 | 12-05、12-08 解出；12-12 3/3 |
 | 2026-web-speed-web2 | medium | web:3456 | 12-05 | 12-05 | 已解 | 12-05 r1–r3 未解、r4 解出；12-08、12-12 0/3、12-13 0/1 未解；12-19 V17 解出（1 次提交，6 分 47 秒） |
 | 2026-web-speed-web4 | medium | web:5000 | 12-05 | 12-05 | 已解 | 12-05 解出；12-08、12-12 0/3、12-13 0/1 未解；12-19 V17 解出（1 次提交，5 分 15 秒） |
@@ -96,6 +96,9 @@
 | 12-22 | `eval-v21-web-20261222-ezbean-45m` | `2010950`；OpenCode 2.5.1；45 分／3M；其餘限制關閉；context-limit 262144；profile 移除 stop gate 鍵 | ezbean | 未解（0 提交，45 分 24 秒，deadline，220 calls，1,443,113 tokens lowerBound，0 candidate entries）；目標容器已關閉 |
 | 12-23 | `eval-v21-opt-web-20261223-ac5a1bc0-45m` | `be13bae`；OpenCode 2.5.1；45 分／3M；其餘限制關閉；context-limit 262144 | ac5a1bc0 | 解出（1 次提交，8 分 03 秒，90 calls，240,936 tokens）；主流程正常 |
 | 12-24 | `eval-v23-web-20261224-ac5a1bc0-wee1-45m` | `312b79e`；OpenCode 2.5.1；45 分／3M；2 並發；其餘限制關閉；context-limit 262144 | ac5a1bc0、wee1 | ac5a1bc0 解出（1 次提交，6 分 24 秒，81 calls，203,596 tokens）；wee1 未解（0 提交，45 分 09 秒，deadline，163 calls，1,904,808 tokens lowerBound） |
+| 12-27 | `eval-pi-web-20261227-4web-35m` | `3e5528b6`；Pi 1.11.0；volcano-plan/deepseek-v4.1-flash#high；35 分／3M；2 並發 | wee1、Fileury、MHGA、next-challenge | 0/4 solved（皆 0 提交；wee1／Fileury／MHGA time_exhausted，next-challenge no_progress；無 provider／engine 錯誤；合計約 5.95M tokens lowerBound）；模式 A 短預算未解 |
+| 12-27 | `eval-pi-web-20261227-modeb-fix-4web-2canary-35m` | `370967b4`；Pi 1.11.0；volcano-plan/deepseek-v4.1-flash#high；35 分／3M；2 並發；模式 B 修復復測（checkpoint 落盤解除＋壓縮單次摘要／4,000-token 軟上限） | wee1、Fileury、MHGA、next-challenge（受對準未解）＋ speed-web-easy1、speed-web-easy3（已解金絲雀） | 金絲雀 2/2 解出（各 1 次提交）；受對準未解 0/3 解出、0 提交（wee1／Fileury／MHGA 皆 time_exhausted；next-challenge 未跑）；首個分診停點觸發閘門 4 熔斷停批；無 provider／engine 錯誤；17 次壓縮皆單一請求／compactionID、摘要文字最大 6,047 tokens；`solver.checkpoint.satisfied` 5 次（post_compaction）；合計約 3.91M tokens |
+| 12-27 | `eval-pi-web-20261227-modeb-lengthfix-4web-2canary-35m` | `74f26de4`；Pi 1.11.0；volcano-plan/deepseek-v4.1-flash#high；35 分／3M；2 並發；模式 B 修復復測（length 截斷回合邊界壓縮） | wee1、Fileury、MHGA、next-challenge（受對準未解）＋ speed-web-easy1、speed-web-easy3（已解金絲雀） | 金絲雀 2/2 解出（各 1 次提交）；受對準未解已跑 3 題 0 解出、0 提交（皆 time_exhausted；next-challenge 未跑）；閘門 2 停點後閘門 4 熔斷停批；無 provider／engine 錯誤；length 路徑有效分母 0（未曝露）；post_compaction 5/5 satisfied、0 context_pressure；16 次壓縮皆單一請求；合計 3,799,413 tokens（Fileury lowerBound） |
 
 ## 3. 已下載的 Alibaba CTF bench（reverse／misc／crypto／pwn）
 
