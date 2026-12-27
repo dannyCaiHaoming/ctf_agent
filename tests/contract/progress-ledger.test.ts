@@ -635,3 +635,93 @@ describe('V19 Batch 4a context.pressure progress-ledger whitelist', () => {
     expect(rows[4].summary).toBe('context pressure (ratio)');
   });
 });
+
+describe('knowledge delivery and read events: closed projection, ledger only', () => {
+  const at = Date.parse('2026-12-28T00:00:00.000Z');
+  const audit = (details: Array<[string, unknown]>) => details.map(([op, detail], i) => ({
+    seq: i + 1, t: i + 1, at: at + i + 1, sessionID: 'solver', role: 'domain-solver', challengeId: 'synthetic-case', op, allow: true, detail
+  })) as never[];
+  const written = async (records: never[]) => {
+    const dir = temp.tempDir('progress-knowledge-');
+    const ledger = new ProgressLedger({ directory: dir, runId: 'run-knowledge', redactions: [SECRET], startedAt: at });
+    await ledger.initialize();
+    for (const record of records) ledger.append(record);
+    await ledger.flush();
+    const jsonl = await readFile(join(dir, 'progress.jsonl'), 'utf8');
+    return { jsonl, facts: jsonl.trim().split('\n').map(line => JSON.parse(line).facts) };
+  };
+
+  it('context.presented keeps counts, closed values and well-shaped keys; files and triggers are filtered in pairs', async () => {
+    const full = { method_index_count: 8, delivery: 'model_request', admitNo: 3,
+      skill_references: { count: 2, bytes: 40, targeted: true,
+        files: ['synth-web/a.md', 'not a path', 'synth-web/b.md', 'synth-web/c.md', `synth-web/${SECRET}.md`, 'synth-web/references/d.md', 'synth-web/SKILL.md'],
+        triggers: ['load', 'load', 'bogus', 'peer', 'load', 'dispatch', 'load'] },
+      offline_knowledge_candidates: { count: 1, skills: ['misc-forensics-analysis', 'Bad Skill', SECRET],
+        refs: ['misc-forensics-analysis/file-format-and-encoding', 'misc-forensics-analysis/x.md', '../etc/passwd'], reasons: ['magic_zip', 'material_python_web', 'free words'] },
+      web_knowledge_candidates: { count: 1, skills: ['web-exploitation'], refs: ['web-exploitation/injection-sql-nosql-cmd'], reasons: ['http_header_xml', 'magic_zip'] },
+      note: `free words ${SECRET}`, workbook: { chars: 12 }, prior_skills_names: ['synth-web'], dispatch_references: { ids: [1] } };
+    const listOnly = { delivery: 'compaction_context', skill_references: { count: 0, bytes: 0, targeted: false, files: [], triggers: [] },
+      offline_knowledge_candidates: { count: 0, skills: [], refs: [], reasons: [] } };
+    const illegal = { method_index_count: -1, delivery: 'elsewhere', admitNo: 0, skill_references: { count: -1, bytes: 1.5, targeted: 'yes', files: ['synth-web/a.md'] },
+      offline_knowledge_candidates: 'free words', web_knowledge_candidates: { count: 'free words', skills: 'free words' } };
+    const many = { skill_references: { files: Array.from({ length: 40 }, (_, i) => `synth-web/f${i}.md`), triggers: Array.from({ length: 40 }, () => 'load') } };
+    const { jsonl, facts } = await written(audit([['context.presented', full], ['context.presented', listOnly], ['context.presented', illegal], ['context.presented', many]]));
+    expect(facts[0]).toEqual({ delivery: 'model_request', admitNo: 3, method_index_count: 8,
+      skill_references: { count: 2, bytes: 40, targeted: true, files: ['synth-web/a.md', 'synth-web/c.md'], triggers: ['load', 'peer'] },
+      offline_knowledge_candidates: { count: 1, skills: ['misc-forensics-analysis'], refs: ['misc-forensics-analysis/file-format-and-encoding'], reasons: ['magic_zip'] },
+      web_knowledge_candidates: { count: 1, skills: ['web-exploitation'], refs: ['web-exploitation/injection-sql-nosql-cmd'], reasons: ['http_header_xml'] } });
+    expect(facts[1]).toEqual(listOnly);
+    // A files list without its triggers is not paired, so neither is claimed.
+    expect(facts[2]).toEqual({ skill_references: {}, web_knowledge_candidates: {} });
+    expect(facts[3].skill_references.files).toHaveLength(32);
+    expect(facts[3].skill_references.triggers).toHaveLength(32);
+    expect(jsonl).not.toContain(SECRET);
+    expect(jsonl).not.toContain('free words');
+    expect(jsonl).not.toContain('passwd');
+  });
+
+  it('knowledge.signal and assign.recommended copy only their validated fields, with redactions applied', async () => {
+    const { jsonl, facts } = await written(audit([
+      ['knowledge.signal', { tool: 'skill', name: 'synth-web', note: 'free words' }],
+      ['knowledge.signal', { tool: 'skill', name: 'free words' }],
+      ['knowledge.signal', { tool: 'skill', name: SECRET }],
+      ['knowledge.signal', { tool: 'read', path: 'synth-web/references/a.md', name: 'synth-web' }],
+      ['knowledge.signal', { tool: 'read', path: 'synth-web/references/../SKILL.md' }],
+      ['knowledge.signal', { tool: 'shell', name: 'synth-web', path: 'synth-web/SKILL.md' }],
+      ['assign.recommended', { role: 'domain-solver', challenge: 'synthetic-case', undelivered_skill_refs: ['free words'],
+        recommended_skill_refs: ['synth-web/a.md', 'synth-web/a', `synth-web/${SECRET}.md`, 42] }],
+      ['assign.recommended', { role: 'free words', challenge: 'synthetic-case', recommended_skill_refs: 'synth-web/a.md' }]
+    ]));
+    expect(facts).toEqual([
+      { tool: 'skill', name: 'synth-web' },
+      { tool: 'skill' },
+      { tool: 'skill' },
+      { tool: 'read', path: 'synth-web/references/a.md' },
+      { tool: 'read' },
+      undefined,
+      { role: 'domain-solver', challenge: 'synthetic-case', recommended_skill_refs: ['synth-web/a.md'] },
+      { challenge: 'synthetic-case' }
+    ]);
+    expect(jsonl).not.toContain(SECRET);
+    expect(jsonl).not.toContain('free words');
+  });
+
+  it('progressDigest leaves the facts of these three events empty while progress.jsonl carries them', async () => {
+    const records = audit([
+      ['context.presented', { delivery: 'model_request', admitNo: 1, method_index_count: 8 }],
+      ['knowledge.signal', { tool: 'skill', name: 'synth-web' }],
+      ['assign.recommended', { role: 'domain-solver', challenge: 'synthetic-case', recommended_skill_refs: ['synth-web/a.md'] }],
+      ['assign', { role: 'domain-solver', challenge: 'synthetic-case' }]
+    ]);
+    const recent = progressDigest(records, { runId: 'run-knowledge' }).recent as Array<{ op: string; facts: unknown }>;
+    expect(recent.map(event => [event.op, event.facts])).toEqual([
+      ['context.presented', {}], ['knowledge.signal', {}], ['assign.recommended', {}], ['assign', { role: 'domain-solver', challenge: 'synthetic-case' }]
+    ]);
+    const { facts } = await written(records);
+    expect(facts.slice(0, 3)).toEqual([
+      { delivery: 'model_request', admitNo: 1, method_index_count: 8 },
+      { tool: 'skill', name: 'synth-web' },
+      { role: 'domain-solver', challenge: 'synthetic-case', recommended_skill_refs: ['synth-web/a.md'] }
+    ]);
+  });
+});

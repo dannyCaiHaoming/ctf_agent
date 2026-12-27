@@ -293,6 +293,9 @@ describe('V14-2B only explicitly published artifacts of the challenge are visibl
     await load('a', 'analyst-skill');
     expect(loads.has('a')).toBe(false);
     expect([...loads]).toEqual(peers);
+    // It is only signalled (knowledge funnel visibility), once per callID however often the engine reports it.
+    await load('a', 'analyst-skill');
+    expect(f.c.audit.filter(a => a.op === 'knowledge.signal' && a.sessionID === 'a').map(a => a.detail)).toEqual([{ tool: 'skill', name: 'analyst-skill' }]);
     await f.notice('s', 'completed');
     await f.dispatch('s2');
     expect(parseContext((await f.project('s2', 'chat.message')).text).prior_skills.records.map((r: { name: string }) => r.name)).toEqual(['solver-skill']);

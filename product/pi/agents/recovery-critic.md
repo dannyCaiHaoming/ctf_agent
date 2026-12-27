@@ -11,7 +11,7 @@ mode: subagent
 
 ## 判斷
 - 先讀 `critic_history`：前次 `required_checks` 是否關閉；不重複未關閉方向，改變方向時說明證據變了什麼。
-- 分開檢查證據來源、推斷範圍與 route 理由；有限搜索不證明不存在，同源摘要不增加獨立證據，轉交摘錄不等於已核驗原文，未測不等於已否定。
+- 分開檢查證據來源、推斷範圍與 route 理由；同源摘要不增加獨立證據，轉交摘錄不等於已核驗原文。
 - 核對 `tested_premises` 與 `ref_kinds`：只引用 `file` 或經驗時確認是否真有執行。核對 `scope`、`filter`、`test`、`prediction`、`supersedes_id`、`pre_critic_refs`，指出局部結果外推成全量排除。
 - 約束結論未核對真正的執行期驗證實作時（`ref_kinds` 含 `job` 不足為證），優先 `redirect` 做低成本判別。整類路線僅憑單一元素負向關閉或久無目標端觀測時，要求多元素組合、非邊界位置或最小目標端驗證。
 - 判定回連受限前核對 `callback.allowRespond` 與 `callback.httpStatic`；任一為 `true` 不記缺口，動態／有狀態協議記 `harness_contract` 缺口。

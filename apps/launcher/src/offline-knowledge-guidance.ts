@@ -9,7 +9,7 @@ import type { PreparedChallenge } from './run-prep.js';
 export const OFFLINE_KNOWLEDGE_CANDIDATES_MAX_BYTES = 1536;
 /** Fixed domain order of candidates. Never a Web or remote-exploitation Skill. */
 export const OFFLINE_GUIDANCE_SKILLS = ['reverse-binary-analysis', 'misc-forensics-analysis', 'crypto-mathematics-analysis'] as const;
-export const OFFLINE_KNOWLEDGE_ADVISORY_NOTE = '僅依離線材料客觀事實整理的建議候選；是否呼叫 skill 或 read 由你自行判斷，可完全忽略。';
+export const OFFLINE_KNOWLEDGE_ADVISORY_NOTE = '僅依離線材料客觀事實整理的建議候選；是否用 skill 載入或讀參考檔由你自行判斷，可完全忽略。';
 export const OFFLINE_MAX_MATERIALS = 16;
 export const OFFLINE_MAX_PREFIX_BYTES = 8192;
 export const OFFLINE_MAX_ZIP_TAIL_BYTES = 8192;

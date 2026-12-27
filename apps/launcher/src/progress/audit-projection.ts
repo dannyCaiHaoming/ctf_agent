@@ -2,7 +2,10 @@
 import { isRole } from '../control/policy.js';
 import type { AuditRecord } from '../control/types.js';
 import { WORKBOOK_MISSING_PRIMITIVES_MAX, WORKBOOK_SLOTS, parseStoredWorkbookInvalidates } from '../experience/workbook-entries.js';
+import { normalizeKnowledgeRefKey } from '../knowledge-funnel.js';
+import { OFFLINE_REASON_CODES, knowledgeReadSignalPath, knowledgeSkillSignalName } from '../offline-knowledge-guidance.js';
 import { ROUND_MODES, isRunEndReason } from '../run-lifecycle.js';
+import { WEB_REASON_CODES } from '../web-knowledge-guidance.js';
 import { object, safeString, shortText } from './redaction.js';
 import {
   PROGRESS_NOTE_CHALLENGE_MAX, PROGRESS_NOTE_CHECKS_MAX, PROGRESS_NOTE_CHECK_CHARS, PROGRESS_NOTE_REVIEWED_MAX, PROGRESS_NOTE_RISKS_MAX,
@@ -44,6 +47,58 @@ const STATIC_STALL_OP = 'callback.static_stall_signal';
 const HOST_ID = /^[\w.-]{1,128}$/;
 /** 這些事件的題號只取白名單後的值，非法字串不得改由頂層欄位帶出。 */
 const STRICT_CHALLENGE_OPS = new Set([STATIC_STALL_OP, 'solver.checkpoint', 'solver.checkpoint.presented', 'solver.checkpoint.satisfied', 'model.heavy_reasoning']);
+
+// context.presented／knowledge.signal／assign.recommended：知識送達與讀取的封閉投影。只放行計數、固定詞彙與形狀固定的
+// 名稱、鍵與路徑；正文、自由文字與其他欄位一律丟棄。
+const PRESENTED_DELIVERIES = new Set(['model_request', 'compaction_context']);
+const REFERENCE_TRIGGERS = new Set(['load', 'dispatch', 'peer']);
+const OFFLINE_REASONS = new Set<string>(OFFLINE_REASON_CODES);
+const WEB_REASONS = new Set<string>(WEB_REASON_CODES);
+const KNOWLEDGE_LIST_MAX = 32;
+
+/** `<skill>/<ref>`：沿用漏斗的鍵正規化，原樣相同才算。 */
+const isReferenceKey = (value: string): boolean => normalizeKnowledgeRefKey(value) === value;
+/** `<skill>/<ref>.md`。 */
+const isReferenceFile = (value: string): boolean => value.endsWith('.md') && isReferenceKey(value.slice(0, -3));
+const isSkillName = (value: string): boolean => knowledgeSkillSignalName(value) === value;
+
+/** 逐項先遮蔽再驗形狀，只留合法項，最多 32 個。 */
+function safeList(values: readonly unknown[], redactions: readonly string[], ok: (v: string) => boolean): string[] {
+  return values.flatMap(value => {
+    const text = safeString(value, redactions);
+    return text !== undefined && ok(text) ? [text] : [];
+  }).slice(0, KNOWLEDGE_LIST_MAX);
+}
+
+/** skill_references 的計數與檔名／觸發配對：同一索引兩者都合法才一起保留，避免錯位。 */
+function skillReferenceFacts(value: unknown, redactions: readonly string[]): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const detail = object(value), facts: Record<string, unknown> = {};
+  copyNumbers(detail, facts, ['count', 'bytes'], isCount);
+  if (typeof detail.targeted === 'boolean') facts.targeted = detail.targeted;
+  const { files, triggers } = detail;
+  if (Array.isArray(files) && Array.isArray(triggers)) {
+    const pairs = files.flatMap((file, i) => {
+      const key = safeString(file, redactions), trigger: unknown = triggers[i];
+      return key !== undefined && isReferenceFile(key) && typeof trigger === 'string' && REFERENCE_TRIGGERS.has(trigger) ? [{ key, trigger }] : [];
+    }).slice(0, KNOWLEDGE_LIST_MAX);
+    facts.files = pairs.map(pair => pair.key);
+    facts.triggers = pairs.map(pair => pair.trigger);
+  }
+  return facts;
+}
+
+/** offline／web 知識候選摘要：計數、skill 名、ref 鍵與該類的固定 reason 代碼。 */
+function candidateFacts(value: unknown, redactions: readonly string[], reasons: ReadonlySet<string>): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const detail = object(value), facts: Record<string, unknown> = {};
+  copyNumbers(detail, facts, ['count'], isCount);
+  for (const [key, ok] of [['skills', isSkillName], ['refs', isReferenceKey], ['reasons', (v: string) => reasons.has(v)]] as const) {
+    const list = detail[key];
+    if (Array.isArray(list)) facts[key] = safeList(list, redactions, ok);
+  }
+  return facts;
+}
 
 function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'progress.note') return role === 'recovery-critic' ? 'critic' : 'decision';
@@ -284,6 +339,35 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       return facts;
     }
     case 'assign.clear': return pick(detail, ['role', 'challenge', 'version', 'cleared'], redactions);
+    case 'assign.recommended': {
+      const facts: Record<string, unknown> = {};
+      const role = safeString(detail.role, redactions);
+      if (isRole(role)) facts.role = role;
+      if (typeof detail.challenge === 'string') facts.challenge = shortText(detail.challenge, redactions);
+      if (Array.isArray(detail.recommended_skill_refs)) facts.recommended_skill_refs = safeList(detail.recommended_skill_refs, redactions, isReferenceFile);
+      return facts;
+    }
+    case 'context.presented': {
+      const facts: Record<string, unknown> = {};
+      copyClosed(detail, facts, 'delivery', PRESENTED_DELIVERIES);
+      copyNumbers(detail, facts, ['admitNo'], v => Number.isSafeInteger(v) && v >= 1);
+      copyNumbers(detail, facts, ['method_index_count'], isCount);
+      const references = skillReferenceFacts(detail.skill_references, redactions);
+      if (references) facts.skill_references = references;
+      for (const [key, reasons] of [['offline_knowledge_candidates', OFFLINE_REASONS], ['web_knowledge_candidates', WEB_REASONS]] as const) {
+        const candidates = candidateFacts(detail[key], redactions, reasons);
+        if (candidates) facts[key] = candidates;
+      }
+      return facts;
+    }
+    case 'knowledge.signal': {
+      // 欄位沿用寫入端的驗證，投影不會比宿主紀錄寬；其他 tool 值整個 facts 留空。
+      if (detail.tool !== 'skill' && detail.tool !== 'read') return {};
+      const [key, validate] = detail.tool === 'skill' ? ['name', knowledgeSkillSignalName] as const : ['path', knowledgeReadSignalPath] as const;
+      const text = safeString(detail[key], redactions);
+      const value = text === undefined ? undefined : validate(text);
+      return { tool: detail.tool, ...(value === undefined ? {} : { [key]: value }) };
+    }
     case 'dispatch.register': case 'dispatch.resume': {
       const facts = pick(detail, ['role', 'callID', 'taskId', 'challengeId', 'version', 'argsFingerprint', 'declarationConsumed'], redactions);
       const focusIds = safeFocusIds(detail.focus_ids);

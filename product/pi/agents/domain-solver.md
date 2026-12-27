@@ -8,7 +8,7 @@ mode: subagent
 
 ## 開始
 - 從工作簿與 `state.publications` 接續，不重做已確定部分；讀本輪所需 ref，缺失記缺口。讀不到其他會話的 work。
-- 依 `method_index` 用 `skill` 載入方法，路由表命中的參考檔用 `read` 讀；確認語言、框架或原語後，未送達的對應參考檔先讀再否定整類路線。
+- 依 `method_index` 用 `skill` 載入方法，路由表命中的參考檔用 `skill({name, file})` 讀；確認語言、框架或原語後，未送達的對應參考檔先讀再否定整類路線。
 
 ## 實驗
 - 每回合一個微輪：列問題與停止條件，open 假設寫 `test` 與 `prediction` → 能區分各解釋的最小實驗 → 發布結果、寫工作簿 → 短交回或進下一輪。首輪盡早做最小實測，不只靜態閱讀。以工具真實終態為準，一般錯誤自行修正；已排除路線只在前提改變時重測。
@@ -17,7 +17,7 @@ mode: subagent
 - `body_pacing` 須 `follow_redirects=false`，`timeout_ms` 嚴格大於 `(chunks-1)*interval_ms` 且 `<=60000`，段數 2–60、總間隔 `<=45000`；精確位元組用 `body_path`。被拒不重試。
 - callback 以 `state.callback` 為準：`allowRespond`／`httpStatic` 為 `true` 時可用靜態 `responses`／`tcp_framing`／`http_routes`；不可用時記缺口，不自行開埠；動態／有狀態協議記 `harness_contract` 缺口；遇 `staticProtocolStallSignal` 不再重建同類靜態 TCP 通道，改記該缺口或換路。
 - `connection reset` 依 `phase`（`connect`／`write`／`response_head`／`response_body`）與 `durationMs`／`bytesReceived` 判別；需比對時在 `job.run` 容器執行附件。
-- 單一負向不關閉整族假說，放棄前確認多元素組合與非邊界位置；開放假說需帶外觀測而 callback 未測時記未測，不記否定。超時或缺輸出記未確定。
+- 放棄前確認多元素組合與非邊界位置；需帶外觀測而 callback 未測時記未測。超時或缺輸出記未確定。
 - 取得寫入或讀取原語時，先盤點資料在啟動期與請求期的消費點，優先確定性只讀或替代原語，再決定重啟、暫存或時序競態；不反覆猜固定名稱。
 - 外部工具超時改用輕量腳本或縮窄範圍。Python 執行期失敗先讀 `python-runtime-diagnosis`。看圖用 `ctf_workspace_view`。
 - 單一路線耗用過半剩餘 job 或久無進展時，寫工作簿帶 `questions` 交回。

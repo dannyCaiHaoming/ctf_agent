@@ -697,6 +697,43 @@ describe('V5-1 control-service: challenge.assign, progress.read and switches', (
     expect(await tool(all.service, 'root', 'challenge.assign', { role: 'domain-solver', challenge: 'W' })).toEqual({ challenge: 'W' });
   });
 
+  it('assign.recommended records exactly the returned references before the reply, nothing when there are none, and leaves the assign record as it was', async () => {
+    const W = webChallenge('W', { 'requirements.txt': 'flask' });
+    const { service, skillRoot, idle } = webService([W]);
+    await copyRealSkillsTo(skillRoot); idle();
+    const reply = await tool(service, 'root', 'challenge.assign', { role: 'domain-solver', challenge: 'W' });
+    expect(reply.recommended_skill_refs.length).toBeGreaterThan(0);
+    const records = service.audit.filter(a => a.op.startsWith('assign'));
+    expect(records.map(a => a.op)).toEqual(['assign', 'assign.recommended']);
+    expect(records[0]!.detail).toEqual({ role: 'domain-solver', challenge: 'W', version: undefined });
+    // The prose-carrying undelivered hint never enters the audit; the reference keys are those of the reply.
+    expect(records[1]!.detail).toEqual({ role: 'domain-solver', challenge: 'W', recommended_skill_refs: reply.recommended_skill_refs });
+
+    const none = webService([webChallenge('W', {})]);
+    await copyRealSkillsTo(none.skillRoot); none.idle();
+    expect(await tool(none.service, 'root', 'challenge.assign', { role: 'domain-solver', challenge: 'W' })).not.toHaveProperty('recommended_skill_refs');
+    expect(none.service.audit.filter(a => a.op === 'assign.recommended')).toEqual([]);
+  });
+
+  it('an unassign racing the pending recommendation keeps the committed assign semantics and leaves no declaration behind', async () => {
+    const W = webChallenge('W', { 'requirements.txt': 'flask' });
+    const { service, skillRoot, idle } = webService([W]);
+    await copyRealSkillsTo(skillRoot); idle();
+    const knowledge = internalsOf(service).knowledge;
+    const read = knowledge.recommendedSkillRefs.bind(knowledge);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(knowledge, 'recommendedSkillRefs').mockImplementation(async (...args) => { await gate; return read(...args); });
+
+    const assigning = tool(service, 'root', 'challenge.assign', { role: 'domain-solver', challenge: 'W' });
+    expect(await tool(service, 'root', 'challenge.unassign', { role: 'domain-solver' })).toEqual({ cleared: true });
+    release();
+    expect((await assigning).recommended_skill_refs.length).toBeGreaterThan(0);
+    // The trailing record only describes what the reply recommended; it does not revive the cleared declaration.
+    expect(service.audit.filter(a => a.op.startsWith('assign')).map(a => a.op)).toEqual(['assign', 'assign.clear', 'assign.recommended']);
+    await expect(tool(service, 'root', 'challenge.assign', { role: 'domain-solver', challenge: 'W' })).resolves.toMatchObject({ challenge: 'W' });
+  });
+
   it('progress.read adds webKnowledgeCandidates per online challenge with candidates, and omits the key otherwise', async () => {
     const W = webChallenge('W', { 'pom.xml': '' }), X = webChallenge('X', {}), O = webChallenge('O', { 'pom.xml': '' }, null);
     const { service, skillRoot, observe } = webService([W, X, O]);

@@ -4,9 +4,11 @@ import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from
 import { join } from 'node:path';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import {
-  COMPACT_HEAD_CHARS, formatCompactMethodIndexLine, formatMethodIndex, formatMethodIndexLine, KNOWN_SKILL_CATEGORIES, loadInstalledSkills,
-  MAX_SKILL_REFERENCES, METHOD_INDEX_MAX_BYTES, PRIOR_SKILL_NOTE, SKILL_REFERENCES_MAX_BYTES, skillCategory, type InstalledSkill
+  COMPACT_HEAD_CHARS, DISPATCH_DELIVERY_PREAMBLE, formatCompactMethodIndexLine, formatMethodIndex, formatMethodIndexLine, KNOWN_SKILL_CATEGORIES,
+  loadInstalledSkills, MAX_SKILL_REFERENCES, METHOD_INDEX_MAX_BYTES, PRIOR_SKILL_NOTE, SKILL_REFERENCES_MAX_BYTES, skillCategory, type InstalledSkill
 } from '../../apps/launcher/src/method-index.js';
+import { OFFLINE_KNOWLEDGE_ADVISORY_NOTE } from '../../apps/launcher/src/offline-knowledge-guidance.js';
+import { WEB_KNOWLEDGE_ADVISORY_NOTE } from '../../apps/launcher/src/web-knowledge-guidance.js';
 import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
@@ -380,6 +382,23 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       .rejects.toThrow(/denied: read path/);
   });
 
+  it('model-visible guidance never asks for a native `read`: reference files are opened with skill({name, file})', () => {
+    const roleDir = join(PRODUCT_DIR, 'pi', 'agents');
+    const texts: Array<[string, string]> = [
+      ['product/AGENTS.md', readFileSync(join(PRODUCT_DIR, 'AGENTS.md'), 'utf8')],
+      ...readdirSync(roleDir).map((name): [string, string] => [`product/pi/agents/${name}`, readFileSync(join(roleDir, name), 'utf8')]),
+      ...EXPECTED_SKILLS.map((name): [string, string] => [`product/skills/${name}/SKILL.md`, readFileSync(join(PRODUCT_DIR, 'skills', name, 'SKILL.md'), 'utf8')]),
+      ['offline advisory note', OFFLINE_KNOWLEDGE_ADVISORY_NOTE],
+      ['web advisory note', WEB_KNOWLEDGE_ADVISORY_NOTE],
+      ['dispatch preamble', DISPATCH_DELIVERY_PREAMBLE]
+    ];
+    // Exact wordings that send the model to a `read` tool Pi does not offer; shorthand such as `ctf_workspace_list`／`read` is not one.
+    const forbidden = [/原生\s*`?read(?![\w.])/, /參考檔[^\n`]{0,8}`?read`?(?![\w.])/, /skill\s*或\s*`?read(?![\w.])/, /經\s*`?read(?![\w.])/, /用\s*`read`\s*讀/];
+    for (const [label, text] of texts) for (const pattern of forbidden) expect(text, `${label}: ${pattern}`).not.toMatch(pattern);
+    for (const phrase of ['skill({name})', 'skill({name, file})', 'references/<檔名>.md', '<skill_files>', '不可直接當 file']) expect(DISPATCH_DELIVERY_PREAMBLE, phrase).toContain(phrase);
+    expect(texts.find(([label]) => label === 'product/AGENTS.md')![1]).toContain('參考檔用 `skill({name, file})` 讀取');
+  });
+
   it('validates bidirectional reference links, <=10 refs/Skill cap, size caps, hygiene and required structures', () => {
     const skillsDir = join(PRODUCT_DIR, 'skills');
     const skillDirs = readdirSync(skillsDir).sort();
@@ -400,18 +419,18 @@ describe('Suite D: real product/skills static, link, size, hygiene and checkRead
       const text = readFileSync(join(skillsDir, newSkill, 'SKILL.md'), 'utf8');
       expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(6144);
       expect(text.split(/\r?\n/).length).toBeLessThanOrEqual(120);
-      expect(text).toContain('read');
+      expect(text).toContain(`skill({name: "${newSkill}", file: "references/`);
     }
 
     // V16-3: every SKILL.md is a triage router of at most 2,500 UTF-8 bytes (frontmatter and newlines included),
-    // keeps name/description frontmatter, and every slimmed router still tells the agent to `read` its references.
+    // keeps name/description frontmatter, and every slimmed router still tells the agent how to open its references.
     for (const skill of skillDirs) {
       const text = readFileSync(join(skillsDir, skill, 'SKILL.md'), 'utf8');
       const bytes = Buffer.byteLength(text, 'utf8');
       expect(bytes, skill).toBeGreaterThan(0);
       expect(bytes, skill).toBeLessThanOrEqual(SKILL_ENTRY_MAX_BYTES);
       expect(text, skill).toMatch(new RegExp(`^---\\nname: ${skill}\\n(?:category: [a-z]+\\n)?description: \\S[^\\n]*\\n---\\n`));
-      if (skill !== 'python-runtime-diagnosis') expect(text, skill).toContain('read');
+      expect(text, skill).toContain(`skill({name: "${skill}", file: "references/`);
     }
 
     // V16-3: shared cap for every existing reference file; stricter per-group caps below still apply.
@@ -704,7 +723,7 @@ describe('V18 WP-P3: recon method cards, triage routing and 24 KiB projection co
     const rows = text.split(/\r?\n/).filter(l => /^\| .*\]\(references\/[a-z0-9-]+\.md\) \|$/.test(l));
     expect(rows.map(l => l.match(/\]\(references\/([a-z0-9-]+)\.md\)/)![1])).toEqual(RECON_REFS);
     for (const ref of RECON_REFS) expect(text.split(`references/${ref}.md`).length - 1, ref).toBe(1);
-    for (const phrase of ['`read`', '<skill_files>', 'ctf_recon_read', 'ctf_recon_note', 'decision', 'related_ids', 'evidence_refs', 'kind:"handoff"', 'snapshot.export.ref', 'ctf_artifact_publish'])
+    for (const phrase of ['skill({name: "recon-investigation", file: "references/', '<skill_files>', 'ctf_recon_read', 'ctf_recon_note', 'decision', 'related_ids', 'evidence_refs', 'kind:"handoff"', 'snapshot.export.ref', 'ctf_artifact_publish'])
       expect(text, phrase).toContain(phrase);
   });
 

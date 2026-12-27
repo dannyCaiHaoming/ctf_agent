@@ -17,7 +17,7 @@ export const PRIOR_SKILL_NOTE = '上一輪同題同角色曾載入；是否重�
  * shared rules were never presented by this session's own native `skill` load, so the body must not arrive bare.
  */
 export const DISPATCH_DELIVERY_PREAMBLE =
-  '宿主送達的參考檔正文（由 skill 載入〔本 session 或同題工作角色〕或派單閉集指名觸發）。所屬 Skill 的症狀路由表與共用執行守則在其 SKILL.md（可用 skill 載入或原生 read 讀取）；remaining 檔案照舊可經 read 讀取。';
+  '宿主送達的參考檔正文（由 skill 載入〔本 session 或同題工作角色〕或派單閉集指名觸發）。所屬 Skill 的症狀路由表與共用執行守則在其 SKILL.md，用 skill({name}) 載入；remaining 的檔案用 skill({name, file}) 讀取：file 寫 references/<檔名>.md（或 <skill_files> 清單中的絕對路徑），remaining 列的 <skill>/<ref>.md 不可直接當 file。';
 
 export interface InstalledSkill {
   name: string;
@@ -275,7 +275,7 @@ export interface AssembledSkillReferences {
 
 /**
  * Assembles one bounded block from per-Skill file lists (already in delivery order): whole files only, in order, until the next
- * whole file would exceed the cap; everything after that point is listed (not truncated) so the `read` path stays the fallback.
+ * whole file would exceed the cap; everything after that point is listed (not truncated) so `skill({name, file})` stays the fallback.
  * A block carrying any non-`load`-triggered group (dispatch or peer) gets the fixed preamble.
  */
 export function assembleSkillReferences(groups: readonly SkillReferenceGroup[], maxBytes = SKILL_REFERENCES_MAX_BYTES): AssembledSkillReferences | undefined {

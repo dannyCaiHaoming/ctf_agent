@@ -10,7 +10,7 @@ Version: 2
 
 適用：`materials/` 含 ELF／PE／Mach-O、目標檔或靜態庫、`.class`／`.jar`、`.pyc`、APK、壓縮或韌體映像，需確認格式與架構、還原邏輯或常數、解包內嵌資料，或以可控輸入觀察行為。不適用：可直接閱讀的原始碼題；只需與遠端服務互動的 Web 題。
 
-**必讀**：本檔只是路由表與共用守則，格式判讀細節與工具限制都在參考檔。命中後**立即用原生 `read` 讀 `<skill_files>` 中對應 `<file>` 的絕對路徑**（或 `<Base directory>/references/<檔名>.md`）。
+**必讀**：本檔只是路由表與共用守則，格式判讀細節與工具限制都在參考檔。命中後**立即用 `skill({name: "reverse-binary-analysis", file: "references/<檔名>.md"})` 讀對應參考檔**（`file` 亦可用 `<skill_files>` 的絕對路徑）。
 
 | 檔案特徵或需求 | 參考檔 |
 | --- | --- |

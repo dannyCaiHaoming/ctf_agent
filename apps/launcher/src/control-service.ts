@@ -390,7 +390,7 @@ export class ControlService {
           // Reject closure before path I/O as well as again in the serialized tool precheck.
           await this.serial(() => { this.dispatch.live(binding!); this.checkReconTool(binding!, 'read'); });
           const readPath = await this.sessionRoots.checkReadPath(normalizeNativeToolArgs('read', body.args), binding!.role);
-          // V3 §2.2.3 usedSignals: an admitted native read of a Skill file (relative to the skill root); other paths are not recorded.
+          // V3 §2.2.3 usedSignals: an admitted `read` of a Skill file (Pi approves `skill({name, file})` as `read`), relative to the skill root; other paths are not recorded.
           const signalPath = knowledgeReadSignalPath(readPath);
           if (signalPath) this.record(sessionID, 'knowledge.signal', true, undefined, { tool: 'read', path: signalPath });
         }

@@ -8,7 +8,7 @@ mode: subagent
 
 ## 輸入
 - 宿主注入唯讀工作簿、`state.publications`（你可讀的已發布產物）、`method_index`、建議性知識候選與派單點名的 `skill_references`。
-- 材料與產物用 `ctf_workspace_list`／`read`／`search`／`view`／`diff` 讀 `materials/` 與 `published/`，或以 `ctf_artifact_read` 按 ref 讀。方法用原生 `skill` 載入，參考檔用 `read`。歷史經驗用 `ctf_experience_search`／`ctf_experience_read`，僅供參考。
+- 材料與產物用 `ctf_workspace_list`／`read`／`search`／`view`／`diff` 讀 `materials/` 與 `published/`，或以 `ctf_artifact_read` 按 ref 讀。方法與參考檔用 `skill`／`skill({name, file})` 讀。歷史經驗用 `ctf_experience_search`／`ctf_experience_read`，僅供參考。
 
 ## 方法
 - 先寫下要回答的問題與停止條件；先搜尋定位，再分頁細讀。同回合並發讀取互不相依的檔案。

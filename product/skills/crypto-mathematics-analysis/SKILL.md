@@ -10,7 +10,7 @@ Version: 2
 
 適用：題目給出 Hash、MAC、密文、公鑰參數、簽章或數學關係式，需辨認原語、核對參數，或把文字描述的計算寫成程式並獨立驗證。不適用：純編碼還原改用 `misc-forensics-analysis`；編譯產物或位元組碼改用 `reverse-binary-analysis`。
 
-**必讀**：本檔只是路由表與共用守則，參數前提、工具邊界與驗證範例都在參考檔。命中後**立即用原生 `read` 讀 `<skill_files>` 中對應 `<file>` 的絕對路徑**（或 `<Base directory>/references/<檔名>.md`）。
+**必讀**：本檔只是路由表與共用守則，參數前提、工具邊界與驗證範例都在參考檔。命中後**立即用 `skill({name: "crypto-mathematics-analysis", file: "references/<檔名>.md"})` 讀對應參考檔**（`file` 亦可用 `<skill_files>` 的絕對路徑）。
 
 | 特徵或需求 | 參考檔 |
 | --- | --- |

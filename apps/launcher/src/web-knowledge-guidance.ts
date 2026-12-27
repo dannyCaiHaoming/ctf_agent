@@ -11,7 +11,7 @@ import type { PreparedChallenge } from './run-prep.js';
 export const WEB_KNOWLEDGE_CANDIDATES_MAX_BYTES = 1536;
 /** Fixed domain order of candidates. */
 export const WEB_GUIDANCE_SKILLS = ['web-cve-playbook', 'web-exploitation', 'python-runtime-diagnosis', 'web-session-diagnosis'] as const;
-export const WEB_KNOWLEDGE_ADVISORY_NOTE = '僅依唯讀材料與受管 HTTP 回應客觀事實整理的建議候選；是否呼叫 skill 或 read 由你自行判斷，可完全忽略。';
+export const WEB_KNOWLEDGE_ADVISORY_NOTE = '僅依唯讀材料與受管 HTTP 回應客觀事實整理的建議候選；是否用 skill 載入或讀參考檔由你自行判斷，可完全忽略。';
 export const WEB_MAX_MATERIALS = 16;
 export const WEB_MAX_PREFIX_BYTES = 8192;
 export const WEB_MAX_ZIP_TAIL_BYTES = 8192;

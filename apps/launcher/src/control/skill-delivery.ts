@@ -39,8 +39,17 @@ export class SkillDelivery {
     if (texts.length > 64) texts.splice(0, texts.length - 64);
     this.dispatchTexts.set(childID, texts);
   }
+  /**
+   * A completed `skill` load. Working roles (recon/domain-solver/reference) record it for reference delivery, prior_skills and peer
+   * relays. V14: coordinator and static-analyst loads are only observed (`knowledge.signal`): no load record, no prior_skills, no
+   * relay from or to them; widening the relay is deferred until its context cost is assessed. Other roles record nothing.
+   */
   recordCompletedSkill(binding: Binding | undefined, skillName: unknown, callID?: unknown): void {
-    if (!binding || !binding.challengeId || !['recon', 'domain-solver', 'reference'].includes(binding.role)) return;
+    if (!binding) return;
+    const observedOnly = binding.role === 'coordinator' || binding.role === 'static-analyst';
+    // The challenge a load is recorded under; undefined for observed-only roles.
+    const loadChallenge = ['recon', 'domain-solver', 'reference'].includes(binding.role) ? binding.challengeId : undefined;
+    if (!observedOnly && !loadChallenge) return;
     if (typeof skillName !== 'string') return;
     const name = skillName.trim();
     if (!name) return;
@@ -49,10 +58,11 @@ export class SkillDelivery {
       if (this.completedSkillCalls.has(key)) return;
       this.completedSkillCalls.add(key);
     }
+    if (!loadChallenge) { this.recordSkillSignal(binding.sessionID, name); return; }
     const existing = this.sessionSkillLoads.get(binding.sessionID);
     if (!existing) {
       const order = ++this.skillLoadOrder;
-      this.sessionSkillLoads.set(binding.sessionID, { sessionID: binding.sessionID, challengeId: binding.challengeId, role: binding.role, skills: [{ name, order, auditSeq: this.currentSeq() }], order });
+      this.sessionSkillLoads.set(binding.sessionID, { sessionID: binding.sessionID, challengeId: loadChallenge, role: binding.role, skills: [{ name, order, auditSeq: this.currentSeq() }], order });
     } else {
       const known = existing.skills.find(s => s.name === name);
       // A repeated load keeps its order but moves its audit position, so a reload after a redirect counts as a fresh peer load.
@@ -62,10 +72,13 @@ export class SkillDelivery {
         existing.skills.push({ name, order: existing.order, auditSeq: this.currentSeq() });
       }
     }
-    // V3 §2.2.3 usedSignals: a successful native skill call (name-shaped only); not proof the model used it in reasoning.
-    const signalName = knowledgeSkillSignalName(name);
-    if (signalName) this.record(binding.sessionID, 'knowledge.signal', true, undefined, { tool: 'skill', name: signalName });
+    this.recordSkillSignal(binding.sessionID, name);
     if (effectiveContext(this.options.context).skillReferences) void this.skillReferenceFiles(name);
+  }
+  /** V3 §2.2.3 usedSignals: a successful native skill call (name-shaped only); not proof the model used it in reasoning. */
+  private recordSkillSignal(sessionID: string, name: string): void {
+    const signalName = knowledgeSkillSignalName(name);
+    if (signalName) this.record(sessionID, 'knowledge.signal', true, undefined, { tool: 'skill', name: signalName });
   }
   /** Loads (once) the reference bodies of an installed Skill; unknown names yield nothing and are never cached or read from disk. */
   private async skillReferenceFiles(name: string): Promise<SkillReferenceFile[]> {

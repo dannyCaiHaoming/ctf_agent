@@ -20,4 +20,4 @@ description: Python 程式或解釋器中的操作失敗（例外、權限拒絕
 - questions：能區分解釋的最小缺失證據。
 - 下一步限於現有授權；授權外的操作寫成停止理由，技術上可行不代替授權。
 
-需要機制細節時，只讀 `references/runtime-boundaries.md` 的對應小節。
+需要機制細節時，用 `skill({name: "python-runtime-diagnosis", file: "references/runtime-boundaries.md"})` 讀對應小節。

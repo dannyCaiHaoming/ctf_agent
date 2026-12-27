@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
+import { join } from 'node:path';
 import { ControlService } from '../../apps/launcher/src/control-service.js';
 import type { ContextSettings } from '../../apps/cli/src/composition/releaseProfile.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import { makeControlFixture } from './helpers/dispatch-control-fixture.js';
-import { createMethodIndexFixture, eightReferences, recordDispatchText, recordSkillLoad, writeSkill } from './helpers/skill-fixtures.js';
+import { createMethodIndexFixture, eightReferences, nativeSkillLoad, recordDispatchText, recordSkillLoad, writeSkill } from './helpers/skill-fixtures.js';
+import { bindWorking, createStubService, materialsIn, sharedChallenges, storeIn } from './helpers/bound-service.js';
 import { prepareContext as prepare, parseResult as parseBody } from './helpers/control-service-harness.js';
 import { internalsOf } from './helpers/control-service-internals.js';
 
@@ -73,6 +75,41 @@ describe('Suite H: peer-triggered delivery from a same-challenge working-role lo
     const relayed = await next(service, 'solver-1', solverFull.version, 'c2');
     expect(files(relayed)).toEqual([]);
     expect(parseBody(relayed).skill_references.remaining).toBe('remaining: ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'template-and-expression', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
+  });
+});
+
+describe('observed-only loads: coordinator and static-analyst are signalled, never relayed', () => {
+  const signals = (service: ControlService, session: string) => service.audit.filter(a => a.op === 'knowledge.signal' && a.sessionID === session).map(a => a.detail);
+  const delivered = async (service: ControlService, session: string, messageID: string) => parseBody(await prepare(service, session, { messageID, placement: 'chat.message' })).skill_references;
+
+  it('a coordinator load in a single-challenge run is signalled once but never reaches the solver, the analyst or itself as references', async () => {
+    const root = cleanup.tempDir('observed-');
+    const skillRoot = join(root, 'skills');
+    writeSkill(skillRoot, 'synth-web', eight());
+    const store = storeIn(cleanup, root);
+    const service = createStubService(root, { experienceStore: store, skillRoot, expiresAt: Date.now() + 60_000,
+      budget: { maxModelCalls: 50, maxObservableTokens: 10_000, maxToolJobs: 3, allowParallelStaticAnalysis: true }, challenges: sharedChallenges(materialsIn(root), ['X']) });
+    cleanup.register(() => service.stopAll('test'));
+    service.bindRoot('root');
+    bindWorking(service, 'solver-1', 'domain-solver', 'X');
+    bindWorking(service, 'analyst-1', 'static-analyst', 'X');
+    store.note({ run: 'A', challenge: 'X', session: 'solver-1', role: 'domain-solver', call: 'seed', message: 'm0' }, { slot: 'facts', text: 'seed fact' }, () => true);
+
+    // The real tool path: admission, completion, then the duplicate native event of the same call.
+    await service.handle('root', 'tool.before', { tool: 'skill', callID: 'sk1', args: { name: 'synth-web' } });
+    await service.handle('root', 'tool.after', { tool: 'skill', callID: 'sk1', metadata: {}, output: 'loaded' });
+    await nativeSkillLoad(service, 'root', 'synth-web', 'sk1');
+    expect(signals(service, 'root')).toEqual([{ tool: 'skill', name: 'synth-web' }]);
+    expect(internalsOf(service).skills['sessionSkillLoads'].size).toBe(0);
+    for (const session of ['solver-1', 'analyst-1', 'root']) expect(await delivered(service, session, `m-${session}`), session).toBeUndefined();
+    expect(parseBody(await prepare(service, 'solver-1', { messageID: 'm2', placement: 'chat.message' })).prior_skills).toBeUndefined();
+
+    // A solver load is a peer source for the other working roles; the analyst still receives nothing from it.
+    await nativeSkillLoad(service, 'solver-1', 'synth-web', 'sk2');
+    await nativeSkillLoad(service, 'analyst-1', 'synth-web', 'sk3');
+    expect(signals(service, 'analyst-1')).toEqual([{ tool: 'skill', name: 'synth-web' }]);
+    expect(await delivered(service, 'analyst-1', 'm-analyst-2')).toBeUndefined();
+    expect([...internalsOf(service).skills['sessionSkillLoads'].keys()]).toEqual(['solver-1']);
   });
 });
 

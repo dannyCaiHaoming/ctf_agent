@@ -23,6 +23,9 @@ export {
   type ProgressEvent, type ReviewMode, type StopReasonCode, type ToolArgumentSummary
 } from './progress/types.js';
 
+/** 送達／讀取紀錄只供 progress.jsonl 離線檢視；模型可見的 digest 留 facts 鍵但清空，不重複帶入已呈現的內容。 */
+const DIGEST_FACTLESS_OPS: ReadonlySet<string> = new Set(['context.presented', 'knowledge.signal', 'assign.recommended']);
+
 export class ProgressLedger {
   private readonly events: ProgressEvent[] = [];
   private readonly directory: string;
@@ -68,7 +71,7 @@ export function progressDigest(audit: readonly AuditRecord[], input: { runId: st
   const events = projectAudit(audit, input.runId, input.redactions);
   const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 80)));
   const compact = (event: ProgressEvent) => ({ seq: event.seq, at: event.at, role: event.role ?? null, challenge: event.challenge ?? null,
-    kind: event.kind, op: event.op, status: event.status, summary: event.summary, facts: event.facts ?? {} });
+    kind: event.kind, op: event.op, status: event.status, summary: event.summary, facts: DIGEST_FACTLESS_OPS.has(event.op) ? {} : event.facts ?? {} });
   return {
     schema: 'progress-digest/v1', runId: input.runId, generatedAt: new Date().toISOString(), eventCount: events.length,
     usage: input.usage ? { availability: input.usage.availability, observableTokens: input.usage.input + input.usage.output + input.usage.reasoning, incomplete: input.usage.incomplete } : null,

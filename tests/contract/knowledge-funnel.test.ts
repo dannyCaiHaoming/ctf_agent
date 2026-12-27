@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { computeKnowledgeFunnel, normalizeKnowledgeRefKey, KNOWLEDGE_FUNNEL_SCHEMA, type KnowledgeFunnelAuditRecord } from '../../apps/launcher/src/knowledge-funnel.js';
+import { loadInstalledSkills } from '../../apps/launcher/src/method-index.js';
+import { createStubService, materialsIn, storeIn } from './helpers/bound-service.js';
+import { copyRealSkillsTo } from './helpers/skill-fixtures.js';
+import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 // V18 WP-P3b: pure knowledge-funnel aggregate. Synthetic skill and reference names only.
+const cleanup = useTempCleanup();
 const INSTALLED = [
   { name: 'alpha-method', references: ['first-card', 'second-card', 'third.card'] },
   { name: 'beta-method', references: ['only-card'] }
@@ -109,5 +116,28 @@ describe('V18 knowledge funnel: rates, order and post-delivery proxy', () => {
     ], INSTALLED);
     expect(Object.keys(f)).toEqual(['schema', 'installedRefs', 'suggested', 'delivered', 'read', 'suggestedDelivered', 'suggestedRead', 'rates', 'postDeliveryEvents', 'appliedProxyObserved']);
     expect(JSON.stringify(f)).not.toContain('synthetic-funnel-marker');
+  });
+});
+
+describe('knowledge funnel reads the host assign recommendation', () => {
+  it('counts the references of a real challenge.assign (assign.recommended) as suggested, without any funnel change', async () => {
+    const root = cleanup.tempDir('funnel-assign-');
+    const skillRoot = join(root, 'skills');
+    await copyRealSkillsTo(skillRoot);
+    const materialsDir = materialsIn(root);
+    writeFileSync(join(materialsDir, 'requirements.txt'), 'flask');
+    const target = { protocol: 'http', url: 'http://127.0.0.1:8080/' } as never;
+    const service = createStubService(root, {
+      experienceStore: storeIn(cleanup, root), skillRoot, expiresAt: Date.now() + 60_000,
+      budget: { maxModelCalls: 50, maxObservableTokens: 10_000, maxToolJobs: 3 },
+      challenges: [{ id: 'W', title: null, target, reachability: null, materials: [{ name: 'requirements.txt', size: 5, sha256: 'a'.repeat(64) }] as never, materialsDir }]
+    });
+    cleanup.register(() => service.stopAll('test'));
+    service.bindRoot('root');
+
+    const reply = await service.handle('root', 'tool.execute', { tool: 'challenge.assign', args: { role: 'domain-solver', challenge: 'W' } }) as { recommended_skill_refs?: string[] };
+    expect(reply.recommended_skill_refs?.length).toBeGreaterThan(0);
+    const funnel = computeKnowledgeFunnel(service.audit, await loadInstalledSkills(skillRoot));
+    expect(funnel).toMatchObject({ suggested: reply.recommended_skill_refs!.length, delivered: 0, read: 0, rates: { delivery: 0, read: 0 } });
   });
 });

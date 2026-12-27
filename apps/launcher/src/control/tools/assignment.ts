@@ -31,7 +31,14 @@ export function declareChallenge(control: AssignmentHost, binding: Binding, body
   };
   // V5 §2.1.2: delivered files are read in the serial section; the candidate and installed-skill reads happen outside it.
   const webRefs=role==='domain-solver'&&control.contextSettings().skillReferences&&control.knowledge.webGuidanceOn()&&control.options.challenges?.find(c=>c.id===challenge)?.target;
-  const extras=async(hint:{deliveredFiles:Set<string>}|null,delivered:Set<string>|null)=>({...(hint?await control.knowledge.undeliveredSkillRefs(hint.deliveredFiles):{}),...(delivered?await control.knowledge.recommendedSkillRefs(challenge!,delivered):{})});
+  const extras=async(hint:{deliveredFiles:Set<string>}|null,delivered:Set<string>|null)=>{
+    const undelivered=hint?await control.knowledge.undeliveredSkillRefs(hint.deliveredFiles):{};
+    const recommended:{recommended_skill_refs?:string[]}=delivered?await control.knowledge.recommendedSkillRefs(challenge!,delivered):{};
+    // Written before the reply so the knowledge funnel sees what was recommended; the committed `assign` record stays as it was.
+    // `undelivered_skill_refs` carries prose and stays out of the audit.
+    if(recommended.recommended_skill_refs)control.record(binding.sessionID,'assign.recommended',true,undefined,{role,challenge,recommended_skill_refs:recommended.recommended_skill_refs});
+    return {...undelivered,...recommended};
+  };
   if(version)return {execute:async()=>{await control.packages.candidateBytes(control.options.runId??'run',challenge!,version,()=>control.live(binding));
     const committed=await control.serial(commit);const hint=control.skillRefsHintState(role,challenge!),delivered=webRefs?control.auditView.deliveredFilesSinceRedirect(challenge!):null;
     return hint||delivered?{...committed,...await extras(hint,delivered)}:committed;}};

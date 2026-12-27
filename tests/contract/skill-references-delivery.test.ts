@@ -177,6 +177,9 @@ describe('Suite F: dispatch-named skill_references (closed-set file names, per-f
     // Dispatch groups follow loaded ones and run in installed (alphabetical) order; named files only, the unnamed rest listed.
     expect(files(res)).toEqual(['synth-small/a-first.md', 'synth-web/template-and-expression.md']);
     expect(parseBody(res).skill_references.preamble).toContain('SKILL.md');
+    // The preamble names the only read path Pi offers, and the `references/` form that the `remaining` keys do not have.
+    for (const phrase of ['skill({name})', 'skill({name, file})', 'references/<檔名>.md']) expect(parseBody(res).skill_references.preamble).toContain(phrase);
+    expect(parseBody(res).skill_references.preamble).not.toMatch(/原生|經 read|read 讀/);
     expect(parseBody(res).skill_references.remaining).toBe('remaining: synth-small/b-second.md, ' + ['auth-jwt', 'deser', 'file-upload', 'injection', 'node-client', 'ssrf-http', 'xxe-and-xml-parsers'].map(n => `synth-web/${n}.md`).join(', '));
     await service.handle('recon-1', 'model.call', { agent: 'recon', provider: 'stub', model: 'scripted', messageID: 'm2', contextDeliveries: [{ version: res.version, placement: 'tool.execute.after', callID: 'c1' }] });
     expect((service.audit.filter(a => a.op === 'context.presented').at(-1)!.detail as any).skill_references)
