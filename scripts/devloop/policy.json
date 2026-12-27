@@ -1,16 +1,24 @@
 {
   "schema": 3,
-  "version": 4,
+  "version": 5,
   "install": "npm ci --legacy-peer-deps",
   "acceptance": "npm run check",
   "roles": {
     "design": { "provider": "antigravity", "model": "gemini-4-neon", "options": { "thought_level": "high" } },
+    "docsEdit": { "provider": "antigravity", "model": "gemini-4-neon", "options": { "thought_level": "high" } },
     "audit": { "provider": "claudeAgent", "model": "claude-opus-5-6", "options": { "effort": "high" } },
     "auditSubstitute": { "provider": "codex", "model": "gpt-6.3-astra", "options": { "reasoningEffort": "medium" } },
     "auditLastResort": { "provider": "antigravity", "model": "gemini-4-neon", "options": { "thought_level": "high" } },
     "implementAB": { "provider": "claudeAgent", "model": "claude-sonnet-5-6", "options": { "effort": "max" } },
-    "implementC": { "provider": "claudeAgent", "model": "claude-sonnet-5-6", "options": { "effort": "max" } },
+    "implementC": { "provider": "claudeAgent", "model": "claude-sonnet-5-6", "options": { "effort": "high" } },
     "implementFallback": { "provider": "opencode", "model": "huoshan1/deepseek-v4.1-flash", "options": { "variant": "max" } }
+  },
+  "quotaRouting": {
+    "weeklyWeights": { "gemini": 1, "claude": 2, "codex": 0.5 },
+    "softThresholdPct": 70,
+    "hardThresholdPct": 85,
+    "auditPool": ["audit", "auditSubstitute", "auditLastResort"],
+    "docsEditFallback": "audit"
   },
   "fallback": { "from": { "A": "implementAB", "B": "implementAB", "C": "implementC" }, "to": "implementFallback" },
   "auditSubstitutes": [
@@ -56,8 +64,8 @@
     { "path": ".claude/", "level": "B", "sensitive": true },
     { "path": "AGENTS.md", "level": "B", "sensitive": true },
     { "path": "CLAUDE.md", "level": "B", "sensitive": true },
-    { "path": "docs/multi-model-arch-dev-workflow.md", "level": "B", "sensitive": true },
-    { "path": "docs/multi-model-solving-workflow.md", "level": "B", "sensitive": true },
+    { "path": "docs/multi-model-arch-dev-workflow.md", "level": "C", "sensitive": false },
+    { "path": "docs/multi-model-solving-workflow.md", "level": "C", "sensitive": false },
     { "path": "docs/gates/", "level": "B", "sensitive": true },
     { "path": "docs/", "level": "C", "sensitive": false },
     { "path": "README.md", "level": "C", "sensitive": false },

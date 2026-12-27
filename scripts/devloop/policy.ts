@@ -10,6 +10,17 @@ export const POLICY_PATH = join(dirname(fileURLToPath(import.meta.url)), 'policy
 const text = z.string().trim().min(1);
 const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
 
+// 週額度分流的名單與門檻：名單限於審計角色，門檻維持軟 < 硬；文件與交接依這份水位切換。
+const quotaRouting = z.object({
+  weeklyWeights: z.object({ gemini: z.number().positive(), claude: z.number().positive(), codex: z.number().positive() }).strict(),
+  softThresholdPct: z.number().int().min(1).max(100),
+  hardThresholdPct: z.number().int().min(1).max(100),
+  auditPool: z.array(z.enum(['audit', 'auditSubstitute', 'auditLastResort'])).min(1)
+    .refine(pool => new Set(pool).size === pool.length, 'quota_audit_pool'),
+  docsEditFallback: z.literal('audit')
+}).strict()
+  .refine(value => value.softThresholdPct < value.hardThresholdPct, 'quota_thresholds');
+
 /** 去掉供應商前綴的型號。只比 provider 或完整型號，主控換一個供應商名稱就能進入審計名單。 */
 const bareModel = ({ model }: z.infer<typeof actor>): string => model.split('/').at(-1)!.trim().toLowerCase();
 
@@ -32,9 +43,10 @@ export const Policy = z.object({
   schema: z.literal(3), version: z.number().int().positive(),
   // 驗收命令固定：verify 會執行它，只改資料不能換成別的腳本。
   install: text, acceptance: z.literal('npm run check'),
-  roles: z.object({ design: actor, audit: actor, auditSubstitute: actor, auditLastResort: actor, implementAB: actor, implementC: actor, implementFallback: actor }).strict()
+  roles: z.object({ design: actor, docsEdit: actor.optional(), audit: actor, auditSubstitute: actor, auditLastResort: actor, implementAB: actor, implementC: actor, implementFallback: actor }).strict()
     .refine(roles => new Set([roles.audit, roles.auditSubstitute, roles.auditLastResort, roles.implementFallback].map(bareModel)).size === 4, 'audit_models'),
-  // 首選審計不可用時，使用者可以逐次授權的替代者；順序就是順位。長度、順序與適用範圍都是 literal，理由與 fallback 相同。
+  quotaRouting: quotaRouting.optional(),
+  // 政策分流與使用者授權共用順位與敏感路徑限制。
   auditSubstitutes: z.tuple([
     z.object({ role: z.literal('auditSubstitute'), sensitive: z.literal(true) }).strict(),
     z.object({ role: z.literal('auditLastResort'), sensitive: z.literal(false) }).strict()
@@ -47,7 +59,9 @@ export const Policy = z.object({
   codexCli: z.object({ think: text, impl: text }).strict(),
   // 路徑不重複，最長前綴因此必定唯一：能涵蓋同一檔案的不同前綴，長度必不相同。
   paths: z.array(pathRule).min(1).refine(rules => new Set(rules.map(rule => rule.path)).size === rules.length, 'rule_duplicate')
-}).strict();
+}).strict()
+  // 歷史 v4 派單按原始政策核對，不能補造當時不存在的角色或預授權。
+  .refine(p => p.roles.docsEdit !== undefined || (p.version === 4 && !p.quotaRouting), { path: ['roles', 'docsEdit'] });
 export type Policy = z.infer<typeof Policy>;
 export type PathRule = Policy['paths'][number];
 export type Level = keyof Policy['fallback']['from'];

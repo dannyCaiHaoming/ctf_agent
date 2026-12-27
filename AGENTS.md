@@ -2,7 +2,7 @@
 
 本仓库开发 CTF 题目自动求解 harness：host、薄控制层、Pi 接入与测试。解题由运行时 Solver 完成，开发会话不替它解题。用中文回复（用户偏好繁体）。
 
-文档格式、索引、链接、测试数据、依赖边界与产品资产泄漏由 `npm test` 中的 lint 检查（`tests/contract/docs-lint.test.ts`、`tests/contract/repo-boundaries.test.ts`）；不通过时改内容，不调高基线。验收命令是 `npm run check`。本文只写 lint 抓不到的判断。
+先按[開發手冊入口分流](docs/multi-model-arch-dev-workflow.md#入口分流)。輕量工作按該列驗收即結案，其餘完整驗收用 `npm run check`。文件與倉庫邊界 lint 失敗時修內容，不調高基線。
 
 ## 边界
 
@@ -28,7 +28,7 @@
 
 - 改開發碼前依 [TypeScript 準則](docs/development/typescript-guidelines.md) 建基線、小步等價優化、註釋寫「為什麼」與不變量、不調高 lint 基線；第三方 Skill（見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)，僅供開發，不進 `product/`）按任務選讀。控制流見 [run 生命週期導覽](docs/development/run-lifecycle.md)。
 - 採用 `fucxxx-codex-spec` 分流設計／計畫／實作／復核／恢復／收口（小修走輕量路徑；多模型分工、聲明與回退見開發手冊）：入口 `~/.claude/skills/fucxxx-codex-spec/SKILL.md`（Codex `~/.codex/skills/`，四能力同包根），資料根 `docs/superpowers/`（按任務選讀 `handoff.md`／`designs/`／`plans/`，以實碼為準）。
-- 模型固定 Opus 5.6／Sonnet 5.6，缺版本即回報不私換；[開發手冊 §3](docs/multi-model-arch-dev-workflow.md#3-中斷處置與實作回退) 預授權回退不計。
+- Claude 固定 Opus 5.6／Sonnet 5.6。依手冊 §1.1 在授權池內分流，實作回退依[手冊 §3](docs/multi-model-arch-dev-workflow.md#3-中斷處置與實作回退)，池外缺版本即回報。
 - 「繼續多模型做題工作流」或接手未解批次，先走 [模式 C](docs/multi-model-solving-workflow.md#模式-c歷史復盤與工程分流)。
 
 <!-- handoff:learnings:begin -->

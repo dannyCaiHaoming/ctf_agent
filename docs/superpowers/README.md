@@ -14,9 +14,8 @@
 - 复用多模型做题（实验模式跑题与只读复盘）流程（实验与只读复盘角色固定为 Pi DeepSeek V4.1 Flash High）、边界授权／受审快照锁定、并发与 worktree 隔离及解决后成效校验 SOP：读 [多模型做题工作流手册](../multi-model-solving-workflow.md)（纯工程模式手册，永不注入产品运行上下文；离线核对脚本见 `tests/manual/post-fix-verify.py`）。
 - 收到「繼續多模型做題工作流」或接手未解批次：先走 [做題手冊 §4 模式 C](../multi-model-solving-workflow.md#模式-c歷史復盤與工程分流)（主控離線歷史復盤與工程分流，不預設啟動實驗）。
 - 未解出題的參考流程對照與能力歸因（僅隔離唯讀復盤角色讀該題 `solution/`、主控凍結盲態 Part A、輸出僅去敏流程事實）：見 [做題手冊 §3／模式 C](../multi-model-solving-workflow.md#模式-c歷史復盤與工程分流) 與 [診斷手冊 §1.2](../unsolved-challenge-diagnosis-playbook.md#12-受控參考流程階段對照與能力歸因)。
-- 复用多模型开发流程（前置排查 → 根源审查 → 核心修复提案与裁决 → 方案设计 → 唯读审计 → 实作 → 无模型验收；含角色与型号、审计分级、中断回退及符合事实的【强制工程边界声明】）：读 [多模型开发工作流手册](../multi-model-arch-dev-workflow.md)（纯工程模式手册，永不注入产品运行上下文）。
-- 收到用户提出的问题点，需要先详尽排查再通过多模型协作找出核心修复方案：先做 [开发手册 §4 前置排查](../multi-model-arch-dev-workflow.md#前置排查問題點受理與問題卡) 形成问题卡，经 Step 0 后做 [核心修复提案与裁决](../multi-model-arch-dev-workflow.md#核心修復提案與裁決)，再进入 Step 1。
-- 准备修补既有机制，或同一失败在修复后再次出现：先做 [开发手册 §4 Step 0 根源审查](../multi-model-arch-dev-workflow.md#step-0根源審查先決定該不該修這個機制再決定怎麼修)，确认引入来源、当时前提与替代方案，再决定保留、改写、取代或移除。
+- 開發、測試與文件維護先看[入口分流](../multi-model-arch-dev-workflow.md#入口分流)，按改動範圍選擇角色與驗收方式。
+- 標準流程遇到未定位問題，見[前置排查](../multi-model-arch-dev-workflow.md#前置排查問題點受理與問題卡)。失敗重現時按 [Step 0](../multi-model-arch-dev-workflow.md#step-0根源審查先決定該不該修這個機制再決定怎麼修)複查原前提。需使用者決定取捨時才整理[提案](../multi-model-arch-dev-workflow.md#核心修復提案與裁決)。
 - 需要核对失败、版本或原始证据：沿 design 指定的位置读取必要记录，不默认加载整个 gates 或 run。历史迁移文档不作为当前任务清单。
 - 修改开发代码或想理解产品运行与控制流：读 [TypeScript 优化与开发准则](../development/typescript-guidelines.md) 与 [产品运行与控制流导览](../development/run-lifecycle.md)；第三方开发 Skill 按任务选读（`typescript-clean-code`、`typescript-skill`，来源与固定 commit 见 [UPSTREAM.md](../../.claude/skills/UPSTREAM.md)）仅开发使用，不进入 `product/`。
 

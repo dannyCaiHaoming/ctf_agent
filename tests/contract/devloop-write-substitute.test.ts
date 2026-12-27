@@ -19,7 +19,7 @@ describe('devloop substitute audits, by command', () => {
   const allow = (repo: string, role: 'auditSubstitute' | 'auditLastResort' = 'auditSubstitute', over: object = {}) => rec(repo, 'authorization', { kind: 'audit_substitute', evidence: '使用者確認', role, reason: 'quota', after: null, ...over });
   const cite = (id: number, over: object = {}) => ({ auditAuthorization: id, ...over });
   const again = (repo: string, seq: number) => run(repo, 'brief', WP1, '--call', String(seq), '--body', BODY);
-  const both = (repo: string, over: object, lines: string[], role: Call['role'] = 'audit') => { refuses(repo, () => rehearse(repo, role, over), lines); refuses(repo, () => dispatch(repo, role, over), lines); };
+  const both = (repo: string, over: object, lines: string[], role: Call['role'] = 'audit', code: 1 | 2 = 1) => { refuses(repo, () => rehearse(repo, role, over), lines, code); refuses(repo, () => dispatch(repo, role, over), lines, code); };
   const id = 'auditAuthorization', bad = at_('call_authorization', id), reused = at_('authorization_reused', id);
 
   it('the host fills in the phase, the settings and the digests; both phases go through to acceptance', async () => {
@@ -61,7 +61,7 @@ describe('devloop substitute audits, by command', () => {
     ok(dispatch(drafted, 'design')); ok(finished(drafted)); to(drafted, 'AUDIT');
     no(drafted, ['audit_self: calls.0'], 'auditLastResort'); ok(allow(drafted, 'auditSubstitute'));
     for (const kind of ['A', 'Cs'] as const) no(await at(kind, 'AUDIT'), ['audit_substitute_scope: role'], 'auditLastResort');
-    const sensitive = designed('B', r => { r.scope!.write = ['docs/multi-model-arch-dev-workflow.md']; r.scope!.boundaryRationale = '合成'; });
+    const sensitive = designed('B', r => { r.scope!.write = ['AGENTS.md']; r.scope!.boundaryRationale = '合成'; });
     to(sensitive, 'AUDIT'); no(sensitive, ['audit_substitute_scope: role'], 'auditLastResort'); ok(allow(sensitive));
   });
   it('a package without a spec has nothing to bind the authorization to', async () => {
@@ -189,5 +189,98 @@ describe('devloop substitute audits, by command', () => {
     change(repo);
     const result = again(repo, 1);
     expect([result.code, result.lines]).toEqual([code ?? 1, expect.arrayContaining(lines)]);
+  });
+
+  // 政策分流：審計派單直接帶 `auditRoute`，不另外寫授權。
+  describe('policy routes', () => {
+    const route = (role: 'auditSubstitute' | 'auditLastResort' = 'auditSubstitute', reason = 'quota', over: object = {}) => ({ auditRoute: { role, reason, evidence: '合成水位', ...over } });
+    const numbers = (repo: string) => [load(repo).authorizations.length, load(repo).calls.map(c => c.dispatch.auditAuthorization)];
+
+    it('both phases: the rehearsal writes nothing, the dispatch creates and consumes the record, and status names its source', async () => {
+      const repo = await at('A', 'AUDIT'), before = files(repo), text = ok(rehearse(repo, 'audit', route())).lines;
+      expect(files(repo)).toEqual(before);
+      expect(ok(dispatch(repo, 'audit', route())).lines).toEqual(text);
+      const { scope, spec, authorizations } = load(repo), { startedAt } = last(repo);
+      expect(authorizations[1]).toEqual({ id: 2, kind: 'audit_substitute', at: startedAt, grantedBy: 'policy', evidence: '合成水位', covers: [], run: null, consumedAt: startedAt, substitute: { phase: 'design', actor: ASTRA, reason: 'quota', after: null }, binds: { workPackage: WP1, specDigest: spec!.digest, scopeDigest: digestOf(scope), callSeq: null } });
+      expect(last(repo)).toMatchObject({ actor: ASTRA, dispatch: { auditAuthorization: 2 } });
+      expect(ok(again(repo, 1)).lines).toEqual(text);
+      ok(finished(repo)); ok(collect(repo));
+      to(repo, 'READY', 'IMPLEMENT'); implemented(repo); to(repo, 'VERIFY'); await verified(repo); to(repo, 'POST_AUDIT');
+      ok(dispatch(repo, 'review', route('auditSubstitute', 'unavailable'))); ok(finished(repo)); ok(collect(repo));
+      to(repo, 'ACCEPTED_OFFLINE');
+      expect((JSON.parse(run(repo, 'status', '--json').lines[0]!) as { records: unknown[] }).records).toMatchObject([{ problems: [], substituteAudits: [
+        { phase: 'design', model: ASTRA.model, reason: 'quota', authorization: 2, grantedBy: 'policy' }, { phase: 'post_implementation', model: ASTRA.model, reason: 'unavailable', authorization: 3, grantedBy: 'policy' }] }]);
+      expect(run(repo, 'status').lines).toContain(`  替代審計（實作前）：${ASTRA.model}，理由 quota，政策分流 #2`);
+    });
+    it('only an audit dispatch without a hand-written number may ask for one, and nothing is left behind when it fails', async () => {
+      const repo = await at('B', 'AUDIT');
+      both(repo, { ...route(), auditAuthorization: 1 }, ['input_invalid: auditRoute'], 'audit', 2);
+      for (const role of ['design', 'implement'] as const) both(repo, route(), ['input_invalid: auditRoute'], role, 2);
+      for (const [field, value] of [['role', 'audit'], ['reason', 'safety_refusal'], ['evidence', ' ']] as const) both(repo, route('auditSubstitute', 'quota', { [field]: value }), [`input_invalid: auditRoute.${field}`], 'audit', 2);
+      both(repo, route('auditSubstitute', 'quota', { evidence: '見 https://example.invalid/x' }), ['record_leak: url_host']);
+      expect(load(repo).authorizations).toEqual([]);
+    });
+    it('the host joins a higher-ranked service failure; a retry keeps the number, so the limit cannot be reset', async () => {
+      const repo = await at('B', 'AUDIT'), down = () => ok(interrupted(repo, 'service_failure'));
+      ok(dispatch(repo, 'audit')); down();
+      ok(dispatch(repo, 'audit', route('auditSubstitute', 'unavailable'))); down();
+      expect(load(repo).authorizations).toMatchObject([{ grantedBy: 'policy', substitute: { after: 1 } }]);
+      ok(dispatch(repo, 'audit', route('auditSubstitute', 'unavailable'))); down();
+      expect(numbers(repo)).toEqual([1, [null, 1, 1]]);
+      both(repo, route(), [reused]);
+      // 空走一次設計仍是同一工作。
+      to(repo, 'DESIGN', 'AUDIT'); both(repo, route(), [reused]);
+      ok(dispatch(repo, 'audit', route('auditLastResort', 'unavailable')));
+      expect(load(repo).authorizations[1]).toMatchObject({ substitute: { actor: GEMINI, after: 3 } });
+    });
+    it('a number the user granted is kept too', async () => {
+      const repo = await at('B', 'AUDIT');
+      ok(allow(repo)); ok(dispatch(repo, 'audit', cite(1))); ok(interrupted(repo, 'service_failure'));
+      ok(dispatch(repo, 'audit', route())); ok(interrupted(repo, 'service_failure'));
+      expect(numbers(repo)).toEqual([1, [1, 1]]);
+      both(repo, route(), [reused]);
+    });
+    it.each(['safety_refusal', 'unknown'] as const)('after %s only the user can name another auditor', async outcome => {
+      const repo = await at('B', 'AUDIT');
+      ok(dispatch(repo, 'audit')); ok(interrupted(repo, outcome));
+      both(repo, route(), ['audit_route_refused: calls.1']);
+      ok(allow(repo, 'auditSubstitute', { reason: outcome === 'unknown' ? 'unavailable' : outcome, after: 1 }));
+      ok(dispatch(repo, 'audit', cite(1)));
+      // 使用者另行授權後發生服務故障，仍不能讓自動分流借用這筆授權重試。
+      ok(interrupted(repo, 'service_failure'));
+      both(repo, route(), ['audit_route_refused: calls.2']);
+      ok(dispatch(repo, 'audit', cite(1)));
+    });
+    it('author_conflict needs the record to show that the first choice wrote the content; a routed author is still refused', async () => {
+      both(await at('B', 'AUDIT'), route('auditSubstitute', 'author_conflict'), ['audit_route_author: calls.0']);
+      const drafted = async (actor: Call['actor']) => { const repo = await at('B', 'DESIGN'); ok(dispatch(repo, 'design', { actor })); ok(finished(repo)); to(repo, 'AUDIT'); return repo; };
+      const byFirst = await drafted(policy.roles.audit as Call['actor']);
+      both(byFirst, {}, ['audit_self: calls.0']);
+      ok(dispatch(byFirst, 'audit', route('auditSubstitute', 'author_conflict')));
+      both(await drafted(ASTRA as Call['actor']), route(), ['audit_self: calls.0']);
+    });
+    it.each<[string, (p: { quotaRouting?: { auditPool: string[] } }) => void]>([
+      ['沒有審計池', p => { delete p.quotaRouting; }], ['角色不在池內', p => { p.quotaRouting!.auditPool = ['audit']; }]
+    ])('the policy in force decides: %s', async (_label, change) => {
+      const repo = await at('B', 'DESIGN'), path = 'scripts/devloop/policy.json', p = JSON.parse(readFileSync(join(repo, path), 'utf8')) as Parameters<typeof change>[0];
+      change(p); put(repo, path, JSON.stringify(p)); commitAll(repo); ok(rec(repo, 'base')); to(repo, 'AUDIT');
+      both(repo, route(), ['audit_route_pool: calls.0']);
+    });
+    it('the last resort stays outside sensitive paths', async () => {
+      const repo = designed('B', r => { r.scope!.write = ['AGENTS.md']; r.scope!.boundaryRationale = '合成'; });
+      to(repo, 'AUDIT');
+      both(repo, route('auditLastResort'), [at_('audit_substitute_scope', id)]);
+      ok(dispatch(repo, 'audit', route()));
+    });
+    it('a confirming audit stays on the number of the audit it confirms; a full audit of revised content gets its own', async () => {
+      const repo = await at('B', 'AUDIT');
+      ok(dispatch(repo, 'audit', route())); ok(finished(repo)); ok(collect(repo, { findings: [finding('open')] })); commitAll(repo);
+      to(repo, 'DESIGN'); put(repo, SPEC_PATH, FILES[SPEC_PATH]!.replace('正文。', '修訂。')); ok(rec(repo, 'spec', { path: SPEC_PATH })); to(repo, 'AUDIT');
+      ok(rehearse(repo, 'audit', route()));
+      expect(JSON.parse(ok(run(repo, 'brief', WP1, '--input', IN, '--json')).lines[0]!)).toMatchObject({ auditor: { authorization: 2 } });
+      ok(dispatch(repo, 'audit', { confirms: 1, ...route() })); ok(finished(repo)); ok(collect(repo, { findings: [finding('fixed')] }));
+      expect(numbers(repo)).toEqual([1, [1, 1]]);
+      to(repo, 'READY');
+    });
   });
 });

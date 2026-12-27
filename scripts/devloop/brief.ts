@@ -3,7 +3,7 @@
 import { auditAuthorized, auditReused, designOf, isAudit, openFindings, PHASE_OF, WorkRecord, type Audit, type Call, type FactName, type Role, type State } from './record.js';
 import { LOCAL_DIR, recordFile, structureCode, structureProblems, utcSeconds, type Context } from './context.js';
 import { canonical, digestOf, readInside, sha256 } from './digest.js';
-import { authorsBefore, boundaryClear, effectiveState, factProblems, gate, lastAudit, lockedSignals, rankOf, sameWork, scopeSensitive, settingsKept, substituteProblems, unrecordedAudits, type Problem } from './gate.js';
+import { authorsBefore, boundaryClear, effectiveState, factProblems, gate, lastAudit, lockedSignals, rankOf, routeProblems, sameModel, sameWork, scopeSensitive, settingsKept, substituteProblems, unrecordedAudits, type Problem } from './gate.js';
 import { DevloopError } from './git.js';
 import { leakCodes, textLeaks } from './leak.js';
 import { firstChoice } from './policy.js';
@@ -200,16 +200,40 @@ export function auditorOf(policy: Context['policy'], record: WorkRecord, call: C
   return { authorization, higherRanked: higher.map(({ role, actor: { model } }) => ({ role, model, eligible: !excluded.has(norm(model)) })) };
 }
 
+/**
+ * 把分流要求換成授權編號。同一工作、階段與模型沿用原編號，確認審計沿用原審計的編號，重建紀錄才不會重置重試上限；
+ * 否則在副本上建立一筆 `grantedBy: policy`。能不能用由派單檢查與 `gate` 判斷，沒有通過時副本整份丟棄。
+ */
+function routeAudit(policy: Context['policy'], record: WorkRecord, input: CallInput, specDigest: string | undefined, when: string): { record: WorkRecord; authorization: number | null } {
+  const { role, confirms, auditRoute: route } = input, { scope } = record;
+  // 沒有範圍或規格就沒有可綁定的內容；原有檢查會回報缺了什麼。
+  if (!route || !isAudit(role) || !scope || specDigest === undefined) return { record, authorization: input.auditAuthorization };
+  const actor = policy.roles[route.role], here = { specDigest, scopeDigest: digestOf(scope), dispatch: { historyLength: record.history.length } };
+  const mine = (c: Call) => c.role === role && sameModel(c.actor, actor) && c.dispatch.auditAuthorization !== null;
+  const prior = confirms === null ? record.calls.find(c => mine(c) && sameWork(record, c, here)) : record.calls[(record.audits[confirms - 1]?.callSeq ?? 0) - 1];
+  if (prior && mine(prior)) return { record, authorization: prior.dispatch.auditAuthorization };
+  // 較高順位的審計者在這項工作中服務故障時，由宿主接上最後那一次，不由輸入指定。
+  const { higher } = rankOf(policy, actor)!, broke = record.calls.filter(c => c.role === role && c.outcome === 'service_failure' && higher.some(h => sameModel(h.actor, c.actor)) && sameWork(record, c, here)).at(-1);
+  const id = record.authorizations.length + 1;
+  return { authorization: id, record: { ...record, authorizations: [...record.authorizations, {
+    id, kind: 'audit_substitute', at: when, grantedBy: 'policy', evidence: route.evidence, covers: [], run: null, consumedAt: null,
+    substitute: { phase: PHASE_OF[role], actor, reason: route.reason, after: broke?.seq ?? null },
+    binds: { workPackage: record.id, specDigest, scopeDigest: here.scopeDigest, callSeq: null }
+  }] } };
+}
+
 const leaks = (ctx: Context, segments: readonly Segment[]): Problem[] => segments.flatMap(([name, text]) => textLeaks(text, ctx.names()).map(code => ({ code: 'brief_leak', at: `${name}:${code}` })));
 
 export interface Prepared { next: WorkRecord; call: Call; text: string }
 /** 在副本上加入呼叫並模擬授權消耗。摘要與揭露旗標取自實際文字，所以先組文字、再做完整檢查；通過之前文字不離開這個函式。 */
-export function prepareCall(ctx: Context, record: WorkRecord, input: CallInput, now: Date): Prepared | Refused {
-  const { role, fallbackOf, confirms } = input, { policy } = ctx, when = utcSeconds(now), seq = record.calls.length + 1, spec = currentSpec(ctx, record);
-  if (lastTime(record) > when) return refuse([{ code: 'clock_backwards', at: 'history' }]);
-  const { scope } = record, substitute = input.auditAuthorization === null ? undefined : record.authorizations[input.auditAuthorization - 1]?.substitute?.actor;
-  const actor = role === 'design' ? input.actor ?? policy.roles.design : isAudit(role) ? substitute ?? policy.roles.audit : fallbackOf === null ? firstChoice(policy, record.level) : policy.roles[policy.fallback.to];
-  const planned = { level: record.level, scopeSensitive: scope !== null && scopeSensitive(policy, scope), auditAuthorization: input.auditAuthorization, confirms };
+export function prepareCall(ctx: Context, source: WorkRecord, input: CallInput, now: Date): Prepared | Refused {
+  const { role, fallbackOf, confirms } = input, { policy } = ctx, when = utcSeconds(now), seq = source.calls.length + 1, spec = currentSpec(ctx, source);
+  if (lastTime(source) > when) return refuse([{ code: 'clock_backwards', at: 'history' }]);
+  // 政策分流只在副本上建立授權；之後的檢查與手填授權編號相同。
+  const { record, authorization } = routeAudit(policy, source, input, spec?.digest, when);
+  const { scope } = record, substitute = authorization === null ? undefined : record.authorizations[authorization - 1]?.substitute?.actor;
+  const actor = role === 'design' ? input.actor ?? policy.roles.design : isAudit(role) ? substitute ?? policy.roles[input.auditRoute?.role ?? 'audit'] : fallbackOf === null ? firstChoice(policy, record.level) : policy.roles[policy.fallback.to];
+  const planned = { level: record.level, scopeSensitive: scope !== null && scopeSensitive(policy, scope), auditAuthorization: authorization, confirms };
   const problems = dispatchProblems(ctx, record, { seq, role, startedAt: when, actor, specDigest: spec?.digest ?? null, scopeDigest: scope ? digestOf(scope) : '', dispatch: planned }, spec, false);
   if (input.actor && role !== 'design') problems.push({ code: 'call_actor', at: 'actor' });
   if (!scope) return refuse([...problems, { code: 'need_scope', at: 'scope' }]);
@@ -235,7 +259,12 @@ export function prepareCall(ctx: Context, record: WorkRecord, input: CallInput, 
   };
   const { segments, text, prior } = compose(record, draft, facts.sentences, policy.acceptance, body.text);
   const call: Call = { ...draft, priorOutcomeDisclosed: prior, dispatch: { ...draft.dispatch, promptDigest: sha256(text) } };
-  const next = consume({ ...record, calls: [...record.calls, call] }, [...input.fallbackAuthorizations, ...(input.auditAuthorization === null ? [] : [input.auditAuthorization])], when);
+  // 沿用舊使用者授權時，gate 只能看見原來源。仍須核對本次政策請求，避免拒絕後自動續派。
+  if (input.auditRoute && authorization !== null && record.authorizations[authorization - 1]?.grantedBy === 'user') {
+    const issues = routeProblems(record, call, policy, input.auditRoute.reason);
+    if (issues.length) return refuse(issues.map(code => ({ code, at: at(seq) })));
+  }
+  const next = consume({ ...record, calls: [...record.calls, call] }, [...input.fallbackAuthorizations, ...(authorization === null ? [] : [authorization])], when);
   const parsed = WorkRecord.safeParse(next);
   if (!parsed.success) return refuse(structureProblems(parsed.error, recordFile(record.id)), structureCode(parsed.error));
   const found = [...gate(parsed.data, ctx.facts(parsed.data), false), ...leaks(ctx, segments)];

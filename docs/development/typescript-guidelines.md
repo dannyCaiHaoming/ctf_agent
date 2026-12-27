@@ -57,8 +57,8 @@ npx tsc --noEmit --noUnusedLocals --noUnusedParameters   # 只讀診斷，不用
 
 ## 5. 完成條件
 
-- 主控對最終整合內容執行驗收命令 `npm run check` 並確認通過（依序執行 typecheck、build 與全部測試）。
-- 實作代理交付前依[手冊 Step 3](../multi-model-arch-dev-workflow.md#實作代理的開發檢查)執行開發檢查，回報結果與未驗證項。開發檢查不能代替主控驗收。
+- 主控依[開發手冊入口分流](../multi-model-arch-dev-workflow.md#入口分流)核對最終內容。輕量工作完成對應檢查即可結案。完整驗收執行 `npm run check`（typecheck、build 與全部測試）。
+- 實作代理交付前依[手冊 Step 3](../multi-model-arch-dev-workflow.md#實作代理的開發檢查)執行開發檢查，回報結果與未驗證項。主控可沿用涵蓋最終差異的定向結果。
 - `docs-lint`、`repo-boundaries` 等基線類檢查維持通過，且沒有調高任何基線。
 - diff 只包含本次目的；不覆蓋工作區內既有的未提交變更。
 - 若加入或修改開發註釋，確認它解釋的是責任、不變量或流程，而不是重述程式碼。

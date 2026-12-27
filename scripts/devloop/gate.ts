@@ -168,7 +168,8 @@ export function authorsBefore(record: WorkRecord, seq: number, designs: readonly
 }
 
 /** 這筆審計呼叫所依據的替代授權；使用首選審計時為 null。結構檢查已確認引用成立。 */
-const substituteOf = (record: WorkRecord, call: Call): Authorization['substitute'] => call.dispatch.auditAuthorization === null ? null : record.authorizations[call.dispatch.auditAuthorization - 1]!.substitute;
+const grantOf = (record: WorkRecord, call: Call): Authorization | null => call.dispatch.auditAuthorization === null ? null : record.authorizations[call.dispatch.auditAuthorization - 1]!;
+const substituteOf = (record: WorkRecord, call: Call): Authorization['substitute'] => grantOf(record, call)?.substitute ?? null;
 
 /** 名單中的替代者，以及順位比它高的審計設定；不在名單時為 undefined。 */
 export function rankOf(policy: Policy, actor: Call['actor']): { sensitive: boolean; higher: Array<{ role: 'audit' | SubstituteRole; actor: Call['actor'] }> } | undefined {
@@ -183,11 +184,11 @@ export function substituteProblems(record: Pick<WorkRecord, 'calls'>, policy: Po
 }
 const dispatchedWork = ({ dispatch }: Call) => ({ level: dispatch.level, sensitive: dispatch.scopeSensitive });
 
-/** 每個階段最後一筆已收錄的審計若由替代者完成，列出它；供 status 揭露。 */
-export function substituteAudits(record: WorkRecord): Array<{ phase: Audit['phase']; model: string; reason: NonNullable<Authorization['substitute']>['reason']; authorization: number }> {
+/** 每個階段最後一筆已收錄的審計若由替代者完成，列出它與授權來源；供 status 揭露。 */
+export function substituteAudits(record: WorkRecord): Array<{ phase: Audit['phase']; model: string; reason: NonNullable<Authorization['substitute']>['reason']; authorization: number; grantedBy: Authorization['grantedBy'] }> {
   return PHASES.flatMap(phase => {
-    const audit = lastAudit(record, phase), call = audit && record.calls[audit.callSeq - 1]!, used = call && substituteOf(record, call);
-    return used ? [{ phase, model: used.actor.model, reason: used.reason, authorization: call.dispatch.auditAuthorization! }] : [];
+    const audit = lastAudit(record, phase), grant = audit && grantOf(record, record.calls[audit.callSeq - 1]!), used = grant?.substitute;
+    return used ? [{ phase, model: used.actor.model, reason: used.reason, authorization: grant.id, grantedBy: grant.grantedBy }] : [];
   });
 }
 
@@ -254,7 +255,7 @@ function auditedBefore(record: WorkRecord, call: Call, policy: Policy): boolean 
 const endedBefore = (earlier: Call, later: Call) => earlier.endedAt !== null && earlier.endedAt <= later.startedAt;
 
 /** 模型身份只看 provider 與型號：改 options 或換一版政策，仍是同一個已經拒絕過的模型。 */
-const sameModel = (a: Call['actor'], b: Call['actor']) => norm(a.provider) === norm(b.provider) && norm(a.model) === norm(b.model);
+export const sameModel = (a: Call['actor'], b: Call['actor']) => norm(a.provider) === norm(b.provider) && norm(a.model) === norm(b.model);
 /**
  * 較早的呼叫是否屬於同一工作。只有內容已不同「而且」兩次派單之間進入過 DESIGN，才算新的工作；
  * 否則改一個字或空走一次設計，就能繞過先前的拒絕。以 `history` 的位置判斷，因為同一秒內的先後無法由時間分辨。
@@ -324,12 +325,27 @@ function snapshotKept(v: View, call: Call, policy: Policy | undefined): boolean 
   return call.role !== 'implement' || (dispatch.audit === (lastAudit(record, 'design', call.seq)?.id ?? null) && (dispatch.auditRequired || levelAt(record, call) === 'C'));
 }
 
+/**
+ * 政策分流只放行沒有爭議的改派：角色在審計池內、作者衝突能由紀錄證實、同一工作沒有審計被拒或結果不明，
+ * 而且同一工作、階段與模型沒有用過別的授權編號。以派單當時的政策與較早的呼叫判斷，之後的事件不回頭影響。
+ */
+export function routeProblems(record: WorkRecord, call: Call, policy: Policy, reason: NonNullable<Authorization['substitute']>['reason']): string[] {
+  const out: string[] = [], earlier = record.calls.filter(c => c.seq < call.seq && isAudit(c.role) && sameWork(record, c, call));
+  const role = policy.auditSubstitutes.find(entry => same(policy.roles[entry.role], call.actor))?.role;
+  if (!role || !policy.quotaRouting?.auditPool.includes(role)) out.push('audit_route_pool');
+  if (reason === 'author_conflict' && !authorsBefore(record, call.seq).some(a => norm(a.model) === norm(policy.roles.audit.model))) out.push('audit_route_author');
+  if (earlier.some(c => REFUSED.includes(c.outcome))) out.push('audit_route_refused');
+  if (earlier.some(c => c.role === call.role && sameModel(c.actor, call.actor) && c.dispatch.auditAuthorization !== call.dispatch.auditAuthorization)) out.push('audit_route_duplicate');
+  return out;
+}
+
 /** 每一筆審計呼叫派單時是否允許，包括未收錄、未完成與失敗的；`auditFaults()` 只看最後一筆已收錄的。 */
 function auditCallProblems(record: WorkRecord, call: Call, policy: Policy | undefined): string[] {
-  const out: string[] = [], substitute = substituteOf(record, call);
+  const out: string[] = [], grant = grantOf(record, call), substitute = grant?.substitute;
   if (!policy) out.push('call_policy_unknown');
   if (authorsBefore(record, call.seq).some(a => norm(a.model) === norm(call.actor.model))) out.push('audit_self');
   if (policy && substitute) out.push(...substituteProblems(record, policy, substitute, dispatchedWork(call)));
+  if (policy && substitute && grant?.grantedBy === 'policy') out.push(...routeProblems(record, call, policy, substitute.reason));
   if (policy && !substitute && !same(call.actor, policy.roles.audit)) out.push('authorization_missing');
   return out;
 }

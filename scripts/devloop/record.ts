@@ -82,12 +82,14 @@ const phase = z.enum(['design', 'post_implementation']);
 export const actor = z.object({ provider: text, model: text, options: z.record(z.string(), z.string()) }).strict();
 export const authorizationKind = z.enum(['boundary_change', 'fallback', 'real_run', 'audit_substitute']);
 export const substituteReason = z.enum(['quota', 'unavailable', 'safety_refusal']);
-/** 使用者允許由誰代替首選審計。`after` 是較高順位審計者中斷的呼叫；沒有派出過則為 null。 */
-const substitute = z.object({ phase, actor, reason: substituteReason, after: count.positive().nullable() }).strict();
+/** 政策分流的理由。安全拒絕要停下回報使用者，所以不在其中；作者衝突只能由紀錄證實。 */
+export const routeReason = z.enum(['quota', 'unavailable', 'author_conflict']);
+/** 由誰代替首選審計。`after` 是較高順位審計者中斷的呼叫；沒有派出過則為 null。 */
+const substitute = z.object({ phase, actor, reason: z.enum([...substituteReason.options, 'author_conflict']), after: count.positive().nullable() }).strict();
 export const covers = z.array(z.enum(['boundary', 'settings']));
 export const runGrant = z.object({ purpose: text, object: text, environment: text, provider: text, model: text, tokenBudget: count.positive(), maxRuns: count.positive() }).strict();
 const authorization = z.object({
-  id: count.positive(), kind: authorizationKind, at, grantedBy: z.literal('user'), evidence: text,
+  id: count.positive(), kind: authorizationKind, at, grantedBy: z.enum(['user', 'policy']), evidence: text,
   binds: z.object({ workPackage: wpId, specDigest: digest.nullable(), scopeDigest: digest, callSeq: count.positive().nullable() }).strict(),
   covers, run: runGrant.nullable(), substitute: substitute.nullable(),
   consumedAt: at.nullable()
@@ -99,6 +101,8 @@ const authorization = z.object({
   if (a.consumedAt !== null && a.consumedAt < a.at) ctx.addIssue({ code: 'custom', message: 'authorization_time' });
   const s = a.substitute;
   if ((a.kind === 'audit_substitute') !== (s !== null) || (s && (a.binds.specDigest === null || (s.reason === 'safety_refusal' && s.after === null)))) ctx.addIssue({ code: 'custom', message: 'authorization_substitute' });
+  // 政策分流只涵蓋替代審計與自己的理由；使用者授權沿用原本的理由。
+  if (a.grantedBy === 'policy' ? !s || !routeReason.safeParse(s.reason).success : s?.reason === 'author_conflict') ctx.addIssue({ code: 'custom', message: 'authorization_source' });
 });
 export type Authorization = z.infer<typeof authorization>;
 
@@ -308,6 +312,8 @@ export const WorkRecord = z.object({
   })) fail('ref_dispatch');
   // 授權在第一次派單時消耗，之後不改寫；重試與確認審計沿用同一筆。
   if (r.authorizations.some(a => { const first = r.calls.find(c => c.dispatch.auditAuthorization === a.id); return first !== undefined && a.consumedAt !== first.startedAt; })) fail('ref_dispatch');
+  // 政策分流的紀錄只隨派單建立：建立時間就是第一次派單的時間，沒有呼叫引用的就是孤立紀錄。
+  if (r.authorizations.some(a => a.grantedBy === 'policy' && r.calls.find(c => c.dispatch.auditAuthorization === a.id)?.startedAt !== a.at)) fail('ref_dispatch');
   if (r.calls.some(c => auditReused(r.calls, c))) fail('authorization_reused');
   // 一筆授權只放行一次回退。
   if (!unique(r.calls.flatMap(c => [...new Set(c.dispatch.fallbackAuthorizations)]))) fail('authorization_reused');

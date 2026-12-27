@@ -968,9 +968,9 @@ describe('devloop gate: interruptions, retries and fallback at every level', () 
       expect(check(raised('B', null, false))).toEqual(['implement_actor:calls.1', 'implement_stale:calls.1', 'implement_before_audit:calls.1']);
     });
     it('C with a spec still needs its audit, and raising to A leaves the old dispatch snapshots', () => {
-      expect(check(raised('B', SPEC))).toEqual(['fallback_invalid:calls.1:F6']);
-      expect(check(raised('A', SPEC))).toEqual(['fallback_invalid:calls.1:F6']);
-      expect(check(raised('A', null))).toEqual(['dispatch_mismatch:calls.0', 'dispatch_mismatch:calls.1']);
+      expect(check(raised('B', SPEC))).toEqual(['implement_actor:calls.0', 'fallback_invalid:calls.1:F1', 'fallback_invalid:calls.1:F6']);
+      expect(check(raised('A', SPEC))).toEqual(['implement_actor:calls.0', 'fallback_invalid:calls.1:F1', 'fallback_invalid:calls.1:F6']);
+      expect(check(raised('A', null))).toEqual(['dispatch_mismatch:calls.0', 'implement_actor:calls.0', 'dispatch_mismatch:calls.1', 'fallback_invalid:calls.1:F1']);
     });
   });
 

@@ -1,16 +1,19 @@
 // 輸入檔的結構，以及把輸入轉成下一份紀錄與帳本的純函式（V31 §2.4）。不讀檔、不寫檔。
 // 全部 strict：由宿主計算的欄位（摘要、時間、編號）出現在輸入中就是結構錯誤，不會悄悄採用或忽略。
 import { z } from 'zod';
-import { actor, authorizationKind, blocked, commit, count, covers, exposureEntry, file, findings, flakes, isAudit, notChecked, observation, outcome, residue, role, runGrant, runRef, settings,
+import { actor, authorizationKind, blocked, commit, count, covers, exposureEntry, file, findings, flakes, isAudit, notChecked, observation, outcome, residue, role, routeReason, runGrant, runRef, settings,
   sigId, State, substituteReason, termination, text, usage, wpId, type Signal, type WorkRecord } from './record.js';
 
-const seq = count.positive(), devloopPath = z.string().regex(/^\.devloop\/./);
+const seq = count.positive(), devloopPath = z.string().regex(/^\.devloop\/./), substituteRole = z.enum(['auditSubstitute', 'auditLastResort']);
 
 export const CallInput = z.object({
   role, body: devloopPath, fallbackOf: seq.nullable(), fallbackAuthorizations: z.array(seq).max(2), confirms: seq.nullable(), actor: actor.optional(),
-  auditAuthorization: seq.nullable().default(null)
+  auditAuthorization: seq.nullable().default(null),
+  // 依政策分流到替代審計者：不必先寫授權，授權由宿主隨派單建立。
+  auditRoute: z.object({ role: substituteRole, reason: routeReason, evidence: text }).strict().optional()
 }).strict().refine(v => v.fallbackOf === null || v.role === 'implement', { path: ['fallbackOf'] })
-  .refine(v => v.auditAuthorization === null || isAudit(v.role), { path: ['auditAuthorization'] });
+  .refine(v => v.auditAuthorization === null || isAudit(v.role), { path: ['auditAuthorization'] })
+  .refine(v => v.auditRoute === undefined || (isAudit(v.role) && v.auditAuthorization === null), { path: ['auditRoute'] });
 export type CallInput = z.infer<typeof CallInput>;
 export const ResultInput = z.object({
   seq, outcome: outcome.exclude(['pending']), outcomeEvidence: text.nullable(), termination, settings, residue, usage: usage.optional()
@@ -19,7 +22,7 @@ export const AuditInput = z.object({ callSeq: seq, authors: z.array(text), findi
 // 替代審計只說明用名單中的哪一個、為什麼，以及接在哪次中斷之後；階段、完整設定與摘要由宿主填寫。
 export const AuthorizationInput = z.discriminatedUnion('kind', [
   z.object({ kind: authorizationKind.exclude(['audit_substitute']), evidence: text, covers, callSeq: seq.nullable(), run: runGrant.nullable() }).strict(),
-  z.object({ kind: z.literal('audit_substitute'), evidence: text, role: z.enum(['auditSubstitute', 'auditLastResort']), reason: substituteReason, after: seq.nullable() }).strict()
+  z.object({ kind: z.literal('audit_substitute'), evidence: text, role: substituteRole, reason: substituteReason, after: seq.nullable() }).strict()
 ]);
 export const LandInput = z.object({ commit, patch: z.object({ name: z.string().regex(/^[a-z0-9-]+$/), summary: text }).strict().nullable() }).strict();
 export const ExposureInput = z.object({ results: z.array(z.object({ signal: sigId, eligible: count, recurred: count, runs: z.array(runRef) }).strict()) }).strict();

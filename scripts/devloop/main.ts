@@ -229,7 +229,7 @@ function runStatus(ctx: Context, json: boolean, now: Date): Result {
     `工作包 ${records.length}，訊號 ${signals.length}`,
     ...[...errors, ...ledgers].map(problem => `錯誤 ${show(problem)}`), ...notices.map(notice => `提醒 ${show(notice)}`),
     ...rows.flatMap(row => [`${row.id} ${row.state}${row.blockedFrom ? `（自 ${row.blockedFrom}）` : ''} ${row.level}${row.stale.length ? ` 證據失效：${row.stale.join('、')}` : ''}`,
-      ...row.substituteAudits.map(used => `  替代審計（${used.phase === 'design' ? '實作前' : '實作後'}）：${used.model}，理由 ${used.reason}，授權 #${used.authorization}`), ...row.problems.map(problem => `  ${show(problem)}`)]),
+      ...row.substituteAudits.map(used => `  替代審計（${used.phase === 'design' ? '實作前' : '實作後'}）：${used.model}，理由 ${used.reason}，${used.grantedBy === 'policy' ? '政策分流' : '授權'} #${used.authorization}`), ...row.problems.map(problem => `  ${show(problem)}`)]),
     ...locks.map(lock => `${lock.id} ${lock.locked ? '上鎖' : '未上鎖'}，未確認修補 ${lock.pendingPatches.length}`),
     ...waiting.map(item => `未曝露 ${item.id}：${item.days} 天`),
     `已曝露再現率 ${rate(measured.recurrence)}；未曝露存量 ${waiting.length}${waiting.length ? `，最長 ${Math.max(...waiting.map(item => item.days))} 天` : ''}；審計成立率 ${rate(measured.auditFixed)}`,

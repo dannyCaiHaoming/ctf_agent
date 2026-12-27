@@ -5,12 +5,13 @@ title: 多模型開發工作流與文檔生命週期
 domain: workflow
 status: active
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-27T21:20:00+09:00"
+updated_at: "2026-12-27T23:51:41+09:00"
 code_refs:
   - scripts/devloop/brief.ts
   - scripts/devloop/policy.json
 test_refs:
   - tests/contract/devloop-write-brief.test.ts
+  - tests/contract/devloop-write-substitute.test.ts
   - tests/contract/workflow-policy.test.ts
   - tests/contract/root-instructions.test.ts
   - tests/contract/docs-lint.test.ts
@@ -35,8 +36,23 @@ verified_at: "2026-12-27T21:20:00+09:00"
 | --- | --- |
 | 角色分工、事實聲明、中斷與回退、審計分級與驗收 | [開發手冊](../../../multi-model-arch-dev-workflow.md)，其中[中斷與回退](../../../multi-model-arch-dev-workflow.md#3-中斷處置與實作回退)與[審計分級](../../../multi-model-arch-dev-workflow.md#審計門檻與分級)各只有一處定義 |
 | 型號、命令、路徑分級 | [policy.json](../../../../scripts/devloop/policy.json) |
+| 週額度分流、角色梯隊與純文件快速通道 | [開發手冊](../../../multi-model-arch-dev-workflow.md) §1、§1.1、§4；[policy.json](../../../../scripts/devloop/policy.json) 的 `quotaRouting` |
 | 派單前檢查與派單文字 | [brief.ts](../../../../scripts/devloop/brief.ts) |
 | 做題批次防空轉閘門、四漏斗分診與雙軌隔離 | [做題手冊](../../../multi-model-solving-workflow.md)（[§4 批次防空轉閘門](../../../multi-model-solving-workflow.md#批次防空轉閘門模式-ab-共用)、[§5 隔離規範](../../../multi-model-solving-workflow.md#5-隔離規範多題並發與邊跑題邊開發)） |
+
+## 入口分流與審計獨立性
+
+先按[開發手冊](../../../multi-model-arch-dev-workflow.md)的入口決定驗收範圍。錯字與狀態同步、純文件和一般 C 級小修完成相應檢查即可結案。敏感路徑、混合變更、既有受審工作與上鎖訊號沿用適用的審計和證據要求。CI 與 devloop 的完整驗收不變。
+
+主控按週額度與可用性選人，先排除作者，再按級別與審計池挑選獨立審計者。Opus 接手設計時可直接交 Codex 審。設計和長文件不得降級給實作或回退模型。
+
+[原替代審計規格](../../specs/2026-12-25-design-v33-development-workflow-governance.md)的逐次授權改為池內預授權。主控隨派單送出分流理由，宿主綁定實際模型、階段、規格與範圍，區分政策分流和使用者授權。安全拒絕停下回報。確認、阻塞項歸屬及重試沿用原限制。
+
+政策派單契約以 `e82440be` 和本批既有未提交的 v5 政策、手冊與契約測試為基線。直接接續同批修改，未另建工作包，保留其他工作的交接差異。
+
+- `brief` 預演與 `record call` 共用 `auditRoute`（替代角色、理由、證據）。只允許審計派單，與手填授權編號互斥。由宿主建立並消耗 `grantedBy: policy` 的替代審計紀錄，狀態區分來源。保留舊使用者授權的讀寫。
+- `gate` 依當時政策檢查池、作者與敏感限制。缺少池時不能自動改派。`author_conflict` 須從 `authorsBefore` 證實首選是作者，未登錄的作者須先釐清，不能假報額度不足。
+- `sameWork` 內已有審計安全拒絕或結果未知，禁止政策改派。宿主推導較高順位服務故障的 `after`。同工作、階段、模型沿用原編號，避免重建紀錄重置重試上限。`gate` 也拒絕同工作、階段與模型重複建立政策紀錄或換號重試。確認仍綁原審計。預演不落盤，失敗不留下孤立紀錄。
 
 ## 根因比較與原始目標
 
@@ -44,12 +60,11 @@ verified_at: "2026-12-27T21:20:00+09:00"
 
 [提案與裁決](../../../multi-model-arch-dev-workflow.md#核心修復提案與裁決)和正式設計共用證據。追問次數只約束分析比較。正式審計獨立處理阻塞項，保留改稿後的確認程序。
 
-- 參與根因排查、比較、裁決或起草的模型都算作者，不得審同一工作包。
-- **作者人工核對：** Step 0 前不寫 `record call`，工具不會自動識別作者。走工作包時，Step 1 須以 `record call` 收錄 `design` 呼叫；未收錄時，主控申請替代審計前須人工核對作者名單，不得對參與過的同一 Gemini 模型申請 `auditLastResort`，並在首筆審計的 `authors` 填入該模型。
+- 參與根因排查、比較、裁決或起草的模型都算作者。主控補錄工具看不到的作者，派單前一併排除。
 
 ## 派單聲明契約
 
-- `brief.ts` 的 `STATEMENT_PROVIDERS` 是 `claudeAgent` 與 `codex`：只有派給這兩者的派單在開頭附【強制工程邊界聲明】。九項事實檢查適用全部角色與 provider，拒絕條件與錯誤碼不變。
+- `brief.ts` 的 `STATEMENT_PROVIDERS` 是 `claudeAgent` 與 `codex`：只有派給這兩者的派單在開頭附【強制工程邊界聲明】。工作包內所有角色沿用九項事實檢查，拒絕條件與錯誤碼不變。
 - **本決定取代 [V31 規格](../../specs/2026-12-25-design-v31-v29-steps-3-5-and-c-fallback.md)中「派單文字第 1 段固定輸出【強制工程邊界聲明】」的規定。** V31 的其餘段落、摘要與回退條件不變。
 - 不附聲明的實作回退（`opencode`）仍保留操作邊界：標頭 `限制：` 改用中性限制句，值為 `yes` 的事實以 `邊界例外：` 列出實際內容；A 級事實保留「該授權只放行修改程式，不是真實執行授權」。
 - **已知取捨：** 唯讀且不附聲明的呼叫（Gemini 的 `design` 與 `auditLastResort`）同時省略 `yes` 明細與 `no` 禁止句（含不讀憑證、不讀題目材料、不連線目標、不連外網）；這些呼叫沒有寫入權限，讀取與連線邊界由根指令 `AGENTS.md` 與主控在派單正文補充承接。
@@ -144,12 +159,12 @@ verified_at: "2026-12-27T21:20:00+09:00"
 
 ## Non-Goals
 
-- 不改替代審計的授權條件。
+- 保留真實執行與 A 級邊界變更各自的使用者授權。任何授權都不能允許自審。
 - 測試治理沿用既有決策 [D1–D5](../../specs/2026-12-26-design-test-governance.md)，不另建 `check:essential`。
 
 ## 驗證邊界
 
-入口分流由開發主控依文件執行，尚無腳本層的強制攔截。逐組分診規則以六批 37 次既有紀錄驗收，包含 29 份舊診斷配對與同一終態下的反例。`npm run check` 通過 108 檔、4,415 項。實作前審計通過，實作後審計通過手冊與決策文件，交接經主會話修正未查狀態及不同計時起點後複核。這只驗證流程與工程契約，不能證明失敗主因或真實解題收益。
+模式 C 的入口分流由開發主控依文件執行，尚無腳本層的強制攔截。逐組分診規則以六批 37 次既有紀錄驗收，包含 29 份舊診斷配對與同一終態下的反例。`npm run check` 通過 108 檔、4,415 項。實作前審計通過，實作後審計通過手冊與決策文件，交接經主會話修正未查狀態及不同計時起點後複核。這只驗證流程與工程契約，不能證明失敗主因或真實解題收益。
 
 基線 `a090b317` 上的模式 C 入口初版已通過無模型確定性測試（`npm run check`，108 檔、4,415 項），索引與反洩露檢查通過。Claude Opus 5.6 High 實作前後獨立審計均為 `APPROVE`。主控走讀上方入口情境，另核對已授權批次中斷、未曝露與跨會話重複「繼續」。真實模型行為收益尚未實測。
 

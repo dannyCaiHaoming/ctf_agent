@@ -99,6 +99,10 @@ describe('V33 substitute audits: the authorization', () => {
     ['種類與內容不相配', a => { a.kind = 'boundary_change'; }, 'authorization_substitute'], ['缺少內容', a => { a.substitute = null; }, 'authorization_substitute'],
     ['沒有規格', a => { a.binds.specDigest = null; }, 'authorization_substitute'], ['安全拒絕而沒有指明呼叫', a => { a.substitute!.reason = 'safety_refusal'; }, 'authorization_substitute'],
     ['帶有回退項目', a => { a.covers = ['boundary']; }, 'authorization_fallback'],
+    ['使用者授權以作者衝突為理由', a => { a.substitute!.reason = 'author_conflict'; }, 'authorization_source'],
+    ['政策分流以安全拒絕為理由', a => { a.grantedBy = 'policy'; a.substitute!.reason = 'safety_refusal'; a.substitute!.after = 1; }, 'authorization_source'],
+    ['政策分流用在其他種類', a => { a.grantedBy = 'policy'; a.kind = 'boundary_change'; a.substitute = null; }, 'authorization_source'],
+    ['政策分流的紀錄不是隨派單建立', a => { a.grantedBy = 'policy'; a.at = at(2); }, 'ref_dispatch'],
   ])('the schema refuses a mismatch: %s', (_label, change, code) => {
     const r = until('READY', by('auditSubstitute'));
     expect(codesOf(r)).toEqual([]);
@@ -108,6 +112,9 @@ describe('V33 substitute audits: the authorization', () => {
   it('one that is not cited, or cited by another kind of call, releases nothing', () => {
     expect(codesOf(until('READY', r => { by('auditSubstitute')(r); pin(r.calls[0]!, { auditAuthorization: 9 }); }))).toContain('ref_dispatch');
     expect(codesOf(until('READY', r => { grant(r, 'auditSubstitute', {}, { consumedAt: at(5) }); pin(r.calls[1]!, { auditAuthorization: 1 }); }))).toContain('ref_dispatch');
+    // 沒有派單引用的政策分流紀錄是孤立紀錄；使用者授權可以先取得、之後才用。
+    expect(codesOf(until('READY', r => { grant(r, 'auditSubstitute', {}, { grantedBy: 'policy', consumedAt: at(3) }); }))).toContain('ref_dispatch');
+    expect(codesOf(until('READY', r => { grant(r, 'auditSubstitute'); }))).toEqual([]);
   });
 
   /** 首選先中斷，接著由替代者完成設計審計。 */
@@ -142,6 +149,31 @@ describe('V33 substitute audits: the authorization', () => {
       use(r, r.calls[1]!, grant(r, 'auditLastResort', { reason: 'safety_refusal', after: 1 }));
     });
     expect(check(second)).toEqual([]);
+  });
+
+  /** 政策分流的紀錄與第一次派單同時建立。 */
+  const asRoute = (r: WorkRecord, id: number, c: Call) => Object.assign(r.authorizations[id - 1]!, { grantedBy: 'policy', at: c.startedAt });
+  it('gate judges a policy route by the pool of its time, the recorded authors and earlier refusals', () => {
+    const routed = (over: Grant = {}) => until('READY', r => { by('auditSubstitute')(r); asRoute(r, 1, r.calls[0]!); Object.assign(r.authorizations[0]!.substitute!, over); });
+    expect(check(routed())).toEqual([]);
+    expect(check(routed({ reason: 'author_conflict' }))).toEqual(['audit_route_author:calls.0']);
+    for (const quotaRouting of [undefined, { ...policy.quotaRouting!, auditPool: ['audit' as const] }]) {
+      expect(check(routed(), facts({ policies: new Map([[POLICY, { ...policy, quotaRouting }]]) }))).toEqual(['audit_route_pool:calls.0']);
+    }
+    const followed = (outcome: Call['outcome']) => check(after({ outcome }, { reason: 'quota', after: null }, r => { asRoute(r, 1, r.calls[1]!); }));
+    for (const outcome of ['safety_refusal', 'unknown'] as const) expect(followed(outcome), outcome).toEqual(['audit_route_refused:calls.1']);
+    expect(followed('cancelled')).toEqual([]);
+  });
+  it('gate refuses a route under a second number for the same work, phase and model; a later user grant stays as before', () => {
+    const twice = (first: 'user' | 'policy', next: 'user' | 'policy') => check(until('READY', r => {
+      by('auditSubstitute')(r);
+      if (first === 'policy') asRoute(r, 1, r.calls[0]!);
+      const c = auditCall(r);
+      use(r, c, grant(r, 'auditSubstitute', {}, { grantedBy: next, at: c.startedAt }));
+      r.audits.push({ ...r.audits[0]!, id: 2, callSeq: c.seq }); credit(r);
+    }));
+    for (const first of ['user', 'policy'] as const) expect(twice(first, 'policy'), first).toEqual(['audit_route_duplicate:calls.2']);
+    expect(twice('policy', 'user')).toEqual([]);
   });
 });
 

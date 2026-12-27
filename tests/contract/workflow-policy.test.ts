@@ -33,7 +33,7 @@ function modelsIn(source: string): string[] {
 const bare = (model: string) => model.split('/').at(-1)!;
 
 const ROLE_ROWS: ReadonlyArray<readonly [string, keyof Policy['roles']]> = [
-  ['方案設計', 'design'], ['獨立審計（實作前與實作後）', 'audit'], ['替代審計（須逐次授權）', 'auditSubstitute'], ['最後替代審計（須逐次授權，只限非敏感 B 級）', 'auditLastResort'],
+  ['方案設計', 'design'], ['純文件實作（規範／手冊／長文件重構）', 'docsEdit'], ['獨立審計（實作前與實作後）', 'audit'], ['替代審計（額度分流）', 'auditSubstitute'], ['最後替代審計（額度分流，只限非敏感 B 級）', 'auditLastResort'],
   ['A、B 級實作', 'implementAB'], ['C 級實作', 'implementC'], ['實作回退', 'implementFallback'],
 ];
 
@@ -42,7 +42,9 @@ function modelDrift(p: Policy, files: Files): string[] {
   const known = new Set([...Object.values(p.roles).map(role => bare(role.model)), p.codexCli.think, p.codexCli.impl]);
   for (const name of [...PROSE, CODEX]) for (const model of modelsIn(files[name]!)) if (!known.has(model)) out.push(`${name}: 政策沒有的型號 ${model}`);
   for (const [label, key] of ROLE_ROWS) {
-    const { provider, model, options } = p.roles[key];
+    const role = p.roles[key];
+    if (!role) { out.push(`政策缺少角色「${label}」`); continue; }
+    const { provider, model, options } = role;
     const entries = Object.entries(options).map(([k, v]) => `${k}: "${v}"`).join(', ');
     const target = `\`providerInstanceId: "${provider}"\`, \`model: "${model}"\`, \`options: ${entries ? `{ ${entries} }` : '{}'}\``;
     const rows = files[DEV]!.split('\n').filter(line => line.startsWith(`| **${label}** |`));
@@ -100,8 +102,9 @@ function commandDrift(p: Policy, files: Files): string[] {
 const DEFINITIONS = ['| F1 `role` |', '| F11 `disclosed` |', '| `safety_refusal` |', '| `scope_violation` |', '| `boundaryChange` |', '| `realRun` |'];
 /** 分級表的列首。README.md 的 A／B／C 是產品工作分塊，與審計分級無關，所以不查。 */
 const LEVELS = ['| **A** |', '| **B** |', '| **C** |'];
-/** 已廢止的說法：舊的審計豁免、一律禁止改派、可選的實作後審計、不看事實的固定聲明，以及 C 級不得回退。 */
-const RETIRED = [/免送\s*Codex/, /不須派發\s*\**Codex/, /換另一個模型接手/, /不得靠並發改派/, /凡涉及宿主邏輯、工具契約、狀態機/, /必要時追加一輪/, /建議追加一輪/, /不涉及任何 LLM 攻擊利用/, /levelRationale/, /不自行延伸到 C 級/, /只在 A、B 級實作中斷/];
+/** 已廢止的說法，包含會把輕量工作或池內改派拉回舊流程的條款。 */
+const RETIRED = [/免送\s*Codex/, /不須派發\s*\**Codex/, /換另一個模型接手/, /不得靠並發改派/, /凡涉及宿主邏輯、工具契約、狀態機/, /必要時追加一輪/, /建議追加一輪/, /不涉及任何 LLM 攻擊利用/, /levelRationale/, /不自行延伸到 C 級/, /只在 A、B 級實作中斷/,
+  /首選審計若已成為作者，停下詢問使用者/, /C 級只免除實作前審計這一步/];
 
 function ruleDrift(files: Files): string[] {
   const out: string[] = [];
@@ -160,7 +163,7 @@ describe('V29 workflow policy: one definition, every reference in step', () => {
   const { implementAB, implementC } = policy.roles;
   it.each<[string, string, string, string]>([
     ['主表的實作型號', DEV, `\`model: "${implementAB.model}"\``, '`model: "claude-opus-5-5"`'],
-    ['主表的 C 級型號換成其他模型', DEV, '| **C 級實作** | Claude Sonnet 5.6 Max | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`', '| **C 級實作** | Claude Sonnet 5.6 Max | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-6"`'],
+    ['主表的 C 級型號換成其他模型', DEV, '| **C 級實作** | Claude Sonnet 5.6 High | `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-6"`', '| **C 級實作** | Claude Sonnet 5.6 High | `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-6"`'],
     ['主表的回退變體', DEV, 'options: { variant: "max" }', 'options: { variant: "low" }'],
     ['主表的審計選項', DEV, 'options: { effort: "high" }', 'options: { effort: "low" }'],
     ['主表的替代審計選項', DEV, 'reasoningEffort: "medium"', 'reasoningEffort: "low"'],
@@ -192,6 +195,7 @@ describe('V29 workflow policy: one definition, every reference in step', () => {
     ['做題手冊改回快速檢查', SOLVE, policy.acceptance, 'npm run test:deterministic'],
     ['做題手冊恢復審計豁免', SOLVE, '本手冊不另設豁免', '免送 Codex'],
     ['開發手冊恢復禁止改派', DEV, '不得靠並發繞過 §3', '不得靠並發改派其他模型繞過'],
+    ['作者衝突又要逐次詢問', DEV, '## 入口分流', '## 入口分流\n首選審計若已成為作者，停下詢問使用者'],
     ['開發手冊恢復 C 級不得回退', DEV, '| C 級實作 | 重試一次，或依條件回退 |', '| C 級實作 | 預先授權不自行延伸到 C 級 |'],
     ['固定聲明', SOLVE, '符合事實的**《強制工程邊界聲明》**', '「不涉及任何 LLM 攻擊利用」'],
     ['做題手冊另寫一份分級', SOLVE, '## 3. 強制合規紅線', '| **B** | 不必審計 |\n\n## 3. 強制合規紅線'],
@@ -239,9 +243,10 @@ describe('V29 workflow policy: path levels', () => {
 
   it.each([
     ['tests/contract/**', 'B', true], ['docs/**', 'B', true], ['apps/**', 'B', true], ['apps/launcher/src/launch/**', 'B', true], ['apps/launcher/src/progress/**', 'B', false], ['scripts/**', 'B', true],
+    ['docs/gates/**', 'B', true], ['CLAUDE.md', 'B', true],
     ['docs/superpowers/**', 'C', false], ['tests/eval/**', 'C', false], ['tests/contract/some-new.test.ts', 'C', false], ['README.md', 'C', false],
     ['tests/contract/docs-lint.test.ts', 'B', true], ['tests/contract/repo-boundaries.test.ts', 'B', true], ['tests/contract/root-instructions.test.ts', 'B', true], ['tests/contract/workflow-policy.test.ts', 'B', true],
-    ['scripts/devloop/policy.json', 'B', true], [DEV, 'B', true], [SOLVE, 'B', true], ['AGENTS.md', 'B', true], [AGENT_C, 'B', true], [CI, 'B', true], ['package-lock.json', 'B', true],
+    ['scripts/devloop/policy.json', 'B', true], [DEV, 'C', false], [SOLVE, 'C', false], ['AGENTS.md', 'B', true], [AGENT_C, 'B', true], [CI, 'B', true], ['package-lock.json', 'B', true],
     ['apps/cli/src/composition/releaseProfile.ts', 'B', true], ['apps/launcher/src/launch.ts', 'B', true], ['packages/policy/src/index.ts', 'B', true], ['product/AGENTS.md', 'B', false],
     // Pi 遷移的控制層目錄在建立前先標為敏感；若缺規則，會落到 apps/、packages/ 的非敏感兜底。
     ['apps/pi-extension/src/index.ts', 'B', true], ['packages/pi-bridge/src/server.ts', 'B', true],
@@ -261,11 +266,23 @@ describe('V29 workflow policy: file validation', () => {
     expect(parsePolicy(edited(value => { value.version = 9; })).version).toBe(9);
     expect((['A', 'B', 'C'] as const).map(level => firstChoice(policy, level))).toEqual([policy.roles.implementAB, policy.roles.implementAB, policy.roles.implementC]);
   });
+  it('reads v4 dispatch policies without inventing a docs role or a routing pool', () => {
+    const old = edited(value => { value.version = 4; delete value.roles.docsEdit; delete value.quotaRouting; });
+    expect(parsePolicy(old)).toEqual(JSON.parse(old));
+  });
+  it('quotaRouting is optional and ships with the agreed routing defaults', () => {
+    expect(parsePolicy(edited(value => { delete value.quotaRouting; })).quotaRouting).toBeUndefined();
+    expect(policy.quotaRouting).toEqual({
+      weeklyWeights: { gemini: 1, claude: 2, codex: 0.5 }, softThresholdPct: 70, hardThresholdPct: 85,
+      auditPool: ['audit', 'auditSubstitute', 'auditLastResort'], docsEditFallback: 'audit'
+    });
+  });
 
   it.each<[string, (value: Record<string, any>) => void]>([
     ['未知欄位', value => { value.extra = 1; }],
     ['角色的未知欄位', value => { value.roles.audit.note = 'x'; }],
     ['缺少角色', value => { delete value.roles.implementC; }],
+    ['新版缺少純文件角色', value => { delete value.roles.docsEdit; }],
     ['空型號', value => { value.roles.audit.model = ' '; }],
     ['較舊的結構版本', value => { value.schema = 2; }],
     ['較新的結構版本', value => { value.schema = 4; }],
@@ -277,12 +294,20 @@ describe('V29 workflow policy: file validation', () => {
     ['兩個替代審計者是同一個模型', value => { value.roles.auditLastResort = value.roles.auditSubstitute; }],
     ['替代審計者就是首選', value => { value.roles.auditSubstitute.model = ' Claude-Opus-5-6 '; }],
     ['主控換供應商名稱進入名單', value => { value.roles.auditSubstitute = { provider: 'other', model: 'another/DeepSeek-V4.1-Flash', options: {} }; }],
+    ['額度比例的未知供應商', value => { value.quotaRouting.weeklyWeights.other = 1; }],
+    ['額度比例非正數', value => { value.quotaRouting.weeklyWeights.gemini = 0; }],
+    ['額度門檻軟硬倒置', value => { value.quotaRouting.softThresholdPct = 90; }],
+    ['審計池重複角色', value => { value.quotaRouting.auditPool.push('audit'); }],
+    ['審計池未知角色', value => { value.quotaRouting.auditPool[0] = 'implementAB'; }],
+    ['純文件回退不是審計角色', value => { value.quotaRouting.docsEditFallback = 'implementAB'; }],
+    ['額度路由未知欄位', value => { value.quotaRouting.extra = true; }],
     ['內容版本不是正整數', value => { value.version = 0; }],
     ['缺少 C 級的回退來源', value => { delete value.fallback.from.C; }],
     ['多一個級別', value => { value.fallback.from.D = 'implementC'; }],
     ['C 級由 A、B 級的模型開始', value => { value.fallback.from.C = 'implementAB'; }],
     ['B 級由 C 級的模型開始', value => { value.fallback.from.B = 'implementC'; }],
     ['回退到其他角色', value => { value.fallback.to = 'implementAB'; }],
+    ['缺少審計池', value => { delete value.quotaRouting.auditPool; }],
     ['驗收命令換成其他腳本', value => { value.acceptance = 'npm run dev'; }],
     ['驗收命令為空', value => { value.acceptance = ''; }],
     ['重複路徑', value => { value.paths.push(value.paths[0]); }],
