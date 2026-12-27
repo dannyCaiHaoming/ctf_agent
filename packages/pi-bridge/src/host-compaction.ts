@@ -230,10 +230,10 @@ export class HostCompaction {
     });
   };
 
-  /** 只在長回合工具循環中途（回應完整、還會再呼叫模型）且達門檻時壓縮。 */
+  /** 只在長回合工具循環中途（含 `length` 截斷後 Pi 產生錯誤 toolResult 並續跑的回合）且達門檻時壓縮。 */
   #midTurnPreparation({ message, toolResults, outcome }: TurnEndEvent, ctx: ExtensionContext): Preparation | undefined {
     if (outcome !== 'completed' || !toolResults.length || message.role !== 'assistant') return undefined;
-    if (message.stopReason === 'length' || message.stopReason === 'error' || message.stopReason === 'aborted') return undefined;
+    if (message.stopReason === 'error' || message.stopReason === 'aborted') return undefined;
     const contextWindow = ctx.model?.contextWindow;
     if (!contextWindow) return undefined;
     const branch = ctx.sessionManager.getBranch();

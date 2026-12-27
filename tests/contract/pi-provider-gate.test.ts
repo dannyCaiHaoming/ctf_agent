@@ -313,6 +313,18 @@ const toolReply = (input: number): Reply => ({
   content: [{ type: 'toolCall', id: 'call_1', name: 'probe', arguments: { q: 'x' } }], stopReason: 'toolUse',
   usage: { ...zeroUsage(), input, output: 10, totalTokens: input + 10 },
 });
+/** 被輸出上限截斷但仍帶工具呼叫：Pi 不執行該呼叫，回錯誤結果後續跑。 */
+const truncatedToolReply = (input: number, output: number): Reply => ({
+  ...toolReply(input), stopReason: 'length', usage: { ...zeroUsage(), input, output, totalTokens: input + output },
+});
+/**
+ * Pi 估算脈絡時，回應的時間戳不早於前面的摘要就沿用該回應的用量。摘要回覆前讓時鐘走過目前這一毫秒，
+ * 免得摘要 entry 與截斷回應同毫秒，使壓縮後的請求沿用壓縮前的舊用量。
+ */
+function passCurrentMillisecond(): void {
+  const start = Date.now();
+  while (Date.now() <= start) { /* 等時鐘前進 */ }
+}
 
 /** gate 的拒絕碼：Pi 不得把它們當成可重試或 overflow。 */
 const REFUSAL_CODES = ['gate_refused', 'gate_pending_failure', 'gate_unmanaged_model', 'gate_cap_violation', 'gate_deadline'];
@@ -1141,5 +1153,55 @@ describe('HostCompaction：邊界路徑', () => {
     expect(last!.summary).not.toContain(SPLIT_TURN);
     expect(t.gate.ledger.compactions.map((item) => item.status)).toEqual(['completed', 'completed']);
     expect(t.lastAssistant()).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'final' }] });
+  });
+
+  it('length 截斷且帶工具呼叫的回合達門檻：摘要更早歷史，下一步請求保有截斷呼叫與錯誤結果、拿回完整輸出額度', async () => {
+    const t = await harness({ contextWindow: 10_000, reply: replies(
+      [textReply('first answer'), truncatedToolReply(9_500, 100), textReply('after-length-compaction')],
+      () => { passCurrentMillisecond(); return textReply('SUMMARY'); }) });
+    await twoTurns(t);
+    expect(requestKinds(t.gate)).toEqual(['primary', 'primary', 'compaction', 'primary']);
+    const summaries = summaryCalls(t.script.calls);
+    expect(summaries).toHaveLength(1);
+    expectBodyContains(summaries[0]!.context, ['first synthetic filler', 'first answer', 'second synthetic filler']);
+    expect(bodyText(summaries[0]!.context.messages)).not.toContain('was not executed');
+    expect(t.compactions()).toHaveLength(1);
+    // 切點不拆開截斷呼叫與它的錯誤結果。
+    expect(t.compactions()[0]!.firstKeptEntryId).toBe(firstToolCallEntry(t).id);
+    const next = primaryCalls(t.script.calls).at(-1)!;
+    expectBodyContains(next.context, ['SUMMARY', 'was not executed']);
+    expect(next.context.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: 'assistant', content: [expect.objectContaining({ type: 'toolCall', id: 'call_1', name: 'probe' })] }),
+      expect.objectContaining({ role: 'toolResult', toolCallId: 'call_1', isError: true }),
+    ]));
+    // 沒壓縮時引擎會把這次請求的輸出上限夾到 1。
+    expect(t.fake.state.calls.at(-1)!.facts).toMatchObject({ requestKind: 'primary', engineMaxTokens: 4_000 });
+    expect(t.lastAssistant()).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'after-length-compaction' }] });
+    expect(t.gate.ledger.compactions.map((item) => item.status)).toEqual(['completed']);
+    expect(t.fake.state.reports).toEqual([{ sessionID: 'ses_host', report: { status: 'ended' } }]);
+  });
+
+  it('length 截斷且帶工具呼叫的回合未達門檻：不壓縮，下一步請求收到錯誤結果後照常完成', async () => {
+    const t = await harness({ contextWindow: 10_000, reply: replies(
+      [textReply('first answer'), truncatedToolReply(100, 20), textReply('continued-without-compaction')]) });
+    await twoTurns(t);
+    expect(requestKinds(t.gate)).toEqual(['primary', 'primary', 'primary']);
+    expect(summaryCalls(t.script.calls)).toEqual([]);
+    expect(t.compactions()).toEqual([]);
+    expect(t.fake.state.reports).toEqual([]);
+    expect(bodyText(primaryCalls(t.script.calls).at(-1)!.context.messages)).toContain('was not executed');
+    expect(t.lastAssistant()).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'continued-without-compaction' }] });
+  });
+
+  it('length 截斷且帶工具呼叫的回合壓縮準備失敗：不寫摘要，下一步請求被 pendingFailure 擋下', async () => {
+    const t = await harness({ contextWindow: 10_000, reply: replies([textReply('first answer'), truncatedToolReply(9_500, 100)]) });
+    t.fake.state.prepareErrors.push(new Error('control down'));
+    await twoTurns(t);
+    expect(t.compactions()).toEqual([]);
+    expect(summaryCalls(t.script.calls)).toEqual([]);
+    expect(t.fake.state.pending).toBe('compaction');
+    expect(t.lastAssistant()).toMatchObject({ stopReason: 'error', errorMessage: 'gate_pending_failure' });
+    expect(primaryCalls(t.script.calls)).toHaveLength(2);
+    expect(t.fake.state.reports).toEqual([{ sessionID: 'ses_host', report: { status: 'failed', errorName: 'context_prepare_failed' } }]);
   });
 });

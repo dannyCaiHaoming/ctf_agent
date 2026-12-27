@@ -77,7 +77,7 @@ launcher（宿主行程）
 
 ### 3.5 宿主接管壓縮與 length
 
-- Pi 自動壓縮關閉（`compaction.enabled=false`，連帶停掉 `length` 自動恢復）。`length` 回應原樣保留，不另做摘要或重試，續寫交給既有的 run loop（根）與子結果分類（子）。
+- Pi 自動壓縮關閉（`compaction.enabled=false`，連帶停掉 `length` 自動恢復）。沒有工具呼叫、結束本次執行的 `length` 回應原樣保留，不另做摘要或重試，續寫交給既有的 run loop（根）與子結果分類（子）。帶工具呼叫的 `length` 回應由 Pi 以錯誤 `toolResult` 續跑工具循環，此時宿主的 `turn_end` 門檻壓縮照常適用：只摘要更早的歷史，截斷回應與錯誤結果留在保留尾段（見 [`length` 回合邊界的門檻壓縮](2026-12-27-design-host-compaction-length-turn-boundary.md)）。
 - 三條路徑共用一個核心，以公開 `compact()` 摘要並同樣經閘門（`requestKind: compaction`）：閒置／顯式（`session_before_compact`）、長回合中途（`turn_end` 門檻）、context overflow 恢復（`agent_before_settle`，每個執行段最多一次）。閒置時送訊前先檢查門檻。
 - 任何失敗一律不寫摘要、不落回 Pi 預設壓縮，並以 `pendingFailure` 擋下一次請求（閒置壓縮被中止除外）。
 - 固定附加保留準則；壓縮後在會被等待的 `context` hook 完成重新錨定，再放行下一個請求。
