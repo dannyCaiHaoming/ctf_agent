@@ -5,7 +5,7 @@ title: 多模型開發工作流與文檔生命週期
 domain: workflow
 status: active
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-27T01:01:00+09:00"
+updated_at: "2026-12-27T11:32:00+09:00"
 code_refs:
   - scripts/devloop/brief.ts
   - scripts/devloop/policy.json
@@ -16,7 +16,7 @@ test_refs:
   - tests/contract/docs-lint.test.ts
 implementation: integrated
 verification: passed
-verified_at: "2026-12-27T00:57:00+09:00"
+verified_at: "2026-12-27T11:32:00+09:00"
 ---
 
 # 多模型開發工作流與文檔生命週期
@@ -36,6 +36,7 @@ verified_at: "2026-12-27T00:57:00+09:00"
 | 角色分工、事實聲明、中斷與回退、審計分級與驗收 | [開發手冊](../../../multi-model-arch-dev-workflow.md)，其中[中斷與回退](../../../multi-model-arch-dev-workflow.md#3-中斷處置與實作回退)與[審計分級](../../../multi-model-arch-dev-workflow.md#審計門檻與分級)各只有一處定義 |
 | 型號、命令、路徑分級 | [policy.json](../../../../scripts/devloop/policy.json) |
 | 派單前檢查與派單文字 | [brief.ts](../../../../scripts/devloop/brief.ts) |
+| 做題批次防空轉閘門、四漏斗分診與雙軌隔離 | [做題手冊](../../../multi-model-solving-workflow.md)（[§4 批次防空轉閘門](../../../multi-model-solving-workflow.md#批次防空轉閘門模式-ab-共用)、[§5 隔離規範](../../../multi-model-solving-workflow.md#5-隔離規範多題並發與邊跑題邊開發)） |
 
 ## 前置排查與 Step 0
 
@@ -64,6 +65,14 @@ verified_at: "2026-12-27T00:57:00+09:00"
 - 其他機器未安裝此 Skill 時，按缺口回報，沿用開發手冊規則。
 - **覆蓋缺口：** `designs/` 與 `handoff.md` 目前不在 `devloop leak-scan` 的規格強制檢查與 `index --check` 的自動覆蓋範圍內，由主控收尾時人工抽核洩露。
 
+## 做題批次防空轉閘門
+
+- **決策動機：** 原本的滾動補位建立在「大題庫、單一會話掃描」的前提上。改用長時自動化循環搭配小題集並跨會話重啟後，前提已過期：同一批未解題在沒有實質修復時被反覆重跑，整輪零解出、零提交後仍未停手。
+- **四項硬規則：** 未解題跨批、跨重啟至多計次 1 次；每滿 1 輪或每 4 個完成 run 停下分診；命中四漏斗修復門檻後，未落實質修復不得再開下一輪；整輪 0 解出且 0 提交即熔斷。
+- **計次與解鎖：** 產生批次前以每個 run 的 `evidence/challenges.json` 為主要來源彙整跨批計次，派發時做離線預檢；每項已審實質修復對每題只放行 1 次模式 B 復測；只改數值參數預設不視為實質修復。
+- **已知殘餘風險：** 目前僅靠流程文件與預檢清單約束，尚未在腳本層硬鎖拒發。若後續長時自動化會話仍越過文字預檢重複跑題，須把該紀錄作為新證據回到 Step 0，評估升級為腳本層強制。
+- 完整條文只在做題手冊 [§4](../../../multi-model-solving-workflow.md#批次防空轉閘門模式-ab-共用)／[§5](../../../multi-model-solving-workflow.md#5-隔離規範多題並發與邊跑題邊開發) 定義，此處不重複維護。
+
 ## Non-Goals
 
 - 不改替代審計的授權條件。
@@ -71,5 +80,6 @@ verified_at: "2026-12-27T00:57:00+09:00"
 
 ## 驗證邊界
 
-- **無模型契約與工具驗收（2026-12-27）**：經獨立審計（Claude Opus 5.6 High）實作前確認審計 `APPROVE`、Claude Sonnet 5.6 Max 於隔離 worktree 實作並整合回主工作區；主控執行完整 `npm run check`（`typecheck && build && vitest run`）通過 108/108 檔、4,390/4,390 項測試，`devloop index --check` 與 `devloop leak-scan` 皆 exit 0，可選結構檢查 `spec.py check`（上游 `b4dccc9`）回報 0 錯誤 0 警告；實作後獨立審計（Claude Opus 5.6 High）結論 `APPROVE`。
+- **工作流簡化與 `fucxxx-codex-spec` 接入輪次（2026-12-27，commit `c8feeef3`）**：經獨立審計（Claude Opus 5.6 High）實作前確認審計 `APPROVE`、Claude Sonnet 5.6 Max 於隔離 worktree 實作並整合回主工作區；主控執行完整 `npm run check`（`typecheck && build && vitest run`）通過 108/108 檔、4,390/4,390 項測試，`devloop index --check` 與 `devloop leak-scan` 皆 exit 0，可選結構檢查 `spec.py check`（上游 `b4dccc9`）回報 0 錯誤 0 警告；實作後獨立審計（Claude Opus 5.6 High）結論 `APPROVE`。
+- **做題批次防空轉閘門輪次（2026-12-27，基線 `370967b4`）**：經獨立審計（Claude Opus 5.6 High）實作前審計、確認審計至最終差異確認 `APPROVE`（並由主控核實 `finalize.ts:143` 必寫 `completion-results.json`），Claude Sonnet 5.6 Max 實作 3 份流程文件；實作後獨立審計（Claude Opus 5.6 High）結論 `APPROVE`，收口吸收 N1–N5 後主控重跑完整 `npm run check`（`typecheck && build && vitest run`）通過 108/108 檔、4,412/4,412 項測試，`devloop index --check`、`devloop leak-scan` 與 `spec.py check`（0 錯誤 0 警告）皆 exit 0。真實長時會話對文字閘門與預檢清單的遵循度尚未實測。
 - [派單測試](../../../../tests/contract/devloop-write-brief.test.ts)核對各 provider 是否附聲明、回退的中性限制與例外行。這些只證明工程與工具鏈行為，真實模型收到精簡派單後的遵循收益尚未實測。
