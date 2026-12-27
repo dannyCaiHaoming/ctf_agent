@@ -1,7 +1,7 @@
 // 把宿主 audit 記錄投影成去敏的 ProgressEvent；只放行固定欄位與封閉詞彙。
 import { isRole } from '../control/policy.js';
 import type { AuditRecord } from '../control/types.js';
-import { WORKBOOK_MISSING_PRIMITIVES_MAX, parseStoredWorkbookInvalidates } from '../experience/workbook-entries.js';
+import { WORKBOOK_MISSING_PRIMITIVES_MAX, WORKBOOK_SLOTS, parseStoredWorkbookInvalidates } from '../experience/workbook-entries.js';
 import { ROUND_MODES, isRunEndReason } from '../run-lifecycle.js';
 import { object, safeString, shortText } from './redaction.js';
 import {
@@ -29,8 +29,9 @@ const CHILD_ISOLATION_WAKE_OUTCOMES = new Set(['sent', 'already_delivered', 'una
 const SOLVER_CLOSURE_TRIGGERS = new Set(['stagnation', 'turn_model_calls', 'turn_wall_clock', 'time_reserve', 'context_pressure', 'checkpoint_grace_exhausted']);
 // V12-2 solver.closure.cap / solver.closure.cap.wake facts; anything else is dropped. The wake shares the outcome vocabulary above.
 const CLOSURE_CAP_ENTERED_BY = new Set(['stagnation', 'turn_model_calls', 'turn_wall_clock', 'time_reserve', 'context_pressure', 'checkpoint_grace_exhausted']);
-// V22 §3.2/§3.3 solver.checkpoint, solver.checkpoint.presented and model.heavy_reasoning facts; anything else is dropped.
+// V22 §3.2/§3.3 solver.checkpoint, solver.checkpoint.presented, solver.checkpoint.satisfied and model.heavy_reasoning facts; anything else is dropped.
 const CHECKPOINT_REASONS = new Set(['turn_wall_clock', 'turn_model_calls', 'post_compaction', 'heavy_reasoning_streak', 'heavy_reasoning_total_ms']);
+const WORKBOOK_SLOT_SET = new Set<string>(WORKBOOK_SLOTS);
 const HEAVY_REASONING_TRIGGERS = new Set(['tokens', 'duration', 'both']);
 const CLOSURE_CAP_REASON = 'solver_closure_grace_exhausted';
 // V14 static_analyst.cap / static_analyst.cap.wake facts, under the same rule.
@@ -42,14 +43,14 @@ const MODEL_ERROR_CLASSES = new Set(['auth', 'rate_limit', 'server_error', 'clie
 const STATIC_STALL_OP = 'callback.static_stall_signal';
 const HOST_ID = /^[\w.-]{1,128}$/;
 /** 這些事件的題號只取白名單後的值，非法字串不得改由頂層欄位帶出。 */
-const STRICT_CHALLENGE_OPS = new Set([STATIC_STALL_OP, 'solver.checkpoint', 'solver.checkpoint.presented', 'model.heavy_reasoning']);
+const STRICT_CHALLENGE_OPS = new Set([STATIC_STALL_OP, 'solver.checkpoint', 'solver.checkpoint.presented', 'solver.checkpoint.satisfied', 'model.heavy_reasoning']);
 
 function eventKind(op: string, role?: string): ProgressEvent['kind'] {
   if (op === 'progress.note') return role === 'recovery-critic' ? 'critic' : 'decision';
   if (op === 'model.call' || op === 'model.settled' || op === 'model.usage' || op === 'model.retry' || op === 'model.heavy_reasoning' || op === 'model.child_isolated' || op === 'model.child_isolated.wake' || op === 'context.pressure') return 'model';
   if (op.startsWith('tool.') || op === STATIC_STALL_OP || /^(artifact|package|verification|completion)\./.test(op)) return 'tool';
   if (/^(assign|dispatch|task\.)/.test(op)) return 'dispatch';
-  if (/^budget/.test(op) || op === 'solver.checkpoint' || op === 'solver.checkpoint.presented' || op === 'solver.closure' || op === 'solver.closure.cap' || op === 'solver.closure.cap.wake' || op === 'static_analyst.cap' || op === 'static_analyst.cap.wake') return 'budget';
+  if (/^budget/.test(op) || op === 'solver.checkpoint' || op === 'solver.checkpoint.presented' || op === 'solver.checkpoint.satisfied' || op === 'solver.closure' || op === 'solver.closure.cap' || op === 'solver.closure.cap.wake' || op === 'static_analyst.cap' || op === 'static_analyst.cap.wake') return 'budget';
   if (/^(bind|aborted|revoke|stop_|usage\.)/.test(op)) return 'session';
   if (op === 'error') return 'error';
   return 'run';
@@ -245,6 +246,15 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       copyNumbers(detail, facts, ['admitNo'], v => Number.isSafeInteger(v) && v >= 1);
       return facts;
     }
+    case 'solver.checkpoint.satisfied': {
+      const facts: Record<string, unknown> = {};
+      copyHostIds(detail, facts, ['challengeId', 'execution'], redactions);
+      copyClosed(detail, facts, 'reason', CHECKPOINT_REASONS);
+      copyClosed(detail, facts, 'slot', WORKBOOK_SLOT_SET);
+      if (typeof detail.wasPresented === 'boolean') facts.wasPresented = detail.wasPresented;
+      copyNumbers(detail, facts, ['graceCallsUsed'], isCount);
+      return facts;
+    }
     case 'model.heavy_reasoning': {
       const facts: Record<string, unknown> = {};
       copyHostIds(detail, facts, ['challengeId', 'execution'], redactions);
@@ -401,6 +411,7 @@ function summaryFor(record: AuditRecord, facts: Record<string, unknown>, redacti
   if (record.op === 'task.completion') return `child task ${String(facts.state ?? 'completed')}`;
   if (record.op === 'solver.checkpoint') return `solver checkpoint due: ${String(facts.reason ?? 'observed')}`;
   if (record.op === 'solver.checkpoint.presented') return `solver checkpoint attached to model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''}`;
+  if (record.op === 'solver.checkpoint.satisfied') return `solver checkpoint satisfied: ${String(facts.reason ?? 'observed')}${typeof facts.slot === 'string' ? ` via ${facts.slot}` : ''}`;
   if (record.op === 'model.heavy_reasoning') return `model call${typeof facts.admitNo === 'number' ? ` #${facts.admitNo}` : ''} heavy reasoning (${String(facts.trigger ?? 'observed')})`;
   if (record.op === 'solver.closure') return `solver closure: ${String(facts.trigger ?? 'entered')}${typeof facts.streak === 'number' ? ` (${facts.streak} identical ${String(facts.tool ?? 'tool')} outcomes)` : ''}`;
   if (record.op === 'solver.closure.cap') return `solver closure cap: child stopped after ${typeof facts.closureCalls === 'number' ? facts.closureCalls : 'unknown'} post-closure model calls; run continues`;

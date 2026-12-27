@@ -128,7 +128,8 @@ const accepts = (tool: string, input: unknown) => managedToolRule(tool)!.check(i
 const FROZEN_RETENTION_RULES = [
   'Retention rules from the host for this summary. Put everything into the sections of the template you were given; do not add headings or sections.',
   'Keep, one item per line and only as facts: routes already tried that failed, each with its reason; exact values still needed (identifiers, offsets, hashes, parameters, commands); artifact refs; workbook entry ids; jobs not yet finished (job id and purpose).',
-  'State uncertainty plainly. Do not invent results.'
+  'State uncertainty plainly. Do not invent results.',
+  'Keep the entire summary under 4,000 tokens. When updating a longer previous summary, consolidate and drop superseded progress narration instead of copying it verbatim, but never drop failed routes with their reasons, still-needed exact values, artifact refs, workbook entry ids, or unfinished jobs.'
 ].join('\n');
 
 describe('WP-3 工具註冊與參數契約', () => {
@@ -158,6 +159,7 @@ describe('WP-3 工具註冊與參數契約', () => {
     const described = DESCRIBED_TOOLS.reduce((total, name) => total + Buffer.byteLength(toolDescription(name, {}), 'utf8'), 0);
     expect(described).toBeLessThanOrEqual(DESCRIPTION_BUDGET.describedTotalMaxBytes);
     expect(COMPACTION_RETENTION_RULES).toBe(FROZEN_RETENTION_RULES);
+    expect(COMPACTION_RETENTION_RULES).not.toContain('Additional Context');
     // schema 判得出的短碼句子與宿主一致（宿主另有只能由語義判定的短碼）。
     expect(HOST_CALLBACK_HINTS).toMatchObject(CALLBACK_ARG_HINTS);
   });
@@ -1368,8 +1370,11 @@ describe('WP-3 真實 Pi AgentSession（腳本化供應商）', () => {
     await h.send('third synthetic dispatch');
     await h.flush();
     const summaries = h.calls.filter(call => isSummaryRequest(call.context));
+    expect(summaries).toHaveLength(1);
     expect(requestText(summaries[0]!.context)).toContain('[COMPACTING PROJECTION]');
     expect(requestText(summaries[0]!.context)).toContain('Retention rules from the host');
+    // 只證明軟上限指令隨摘要請求送出；模型是否遵守不在無模型驗證範圍。
+    expect(requestText(summaries[0]!.context)).toContain('under 4,000 tokens');
     expect(h.control.inputs('model.call').filter(input => input.requestKind === 'compaction').length).toBeGreaterThan(0);
     expect(h.control.events('compaction').length).toBeGreaterThan(0);
     expect(h.control.events('compaction').every(event => event.status === 'ended')).toBe(true);

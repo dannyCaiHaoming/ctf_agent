@@ -126,7 +126,7 @@ function checksOf(scenario: Scenario, { status, state, records, wires }: Awaited
   const anchored = after[0]?.messages.map(message => textOf(message.content)).find(text => text.startsWith(REANCHOR)) ?? '';
   const sum = (field: 'prompt' | 'completion') => wires.reduce((total, wire) => total + wire[field], 0);
   return {
-    // A split turn may ask for two summaries, but all of them belong to the one compaction before the next request.
+    // A compaction asks for one summary (split turns included); any summary after the first block would be another compaction.
     oneCompaction: firstSummary >= 0 && wires.slice(firstSummary + summaries).every(wire => wire.kind !== 'summary'),
     summaryCommitted: committed,
     reanchorHasDispatchText: anchored.includes(`Latest dispatch text of this session, verbatim:\n${DISPATCH}`),

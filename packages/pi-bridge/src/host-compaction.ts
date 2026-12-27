@@ -46,7 +46,7 @@ function quietly(report: () => void): void {
 
 /**
  * 摘要回應沒有非空白文字（空內容、只有 thinking、全空白）就讓 `compact()` 失敗：它只擋錯誤與截斷，而
- * split-turn 標題與檔案清單會讓合併後的空摘要看起來非空，所以逐個請求檢查。
+ * 它附加的檔案清單會讓空摘要看起來非空，所以直接檢查回應本身。
  */
 function requireSummaryText(send: StreamFn): StreamFn {
   return async (model, context, options) => {
@@ -106,6 +106,20 @@ function prepare(branch: SessionEntry[], tokensBefore: number, settings: HostCom
     fileOps: fileOperations([...messagesToSummarize, ...turnPrefixMessages], previous),
     settings: { enabled: true, ...settings },
   };
+}
+
+/**
+ * 將 Pi 或宿主組出的壓縮準備正規化為單一摘要請求：宿主壓縮後會重新錨定派工原文與完整投影，
+ * 不需要 split-turn 第二份回合前段摘要；併入 `messagesToSummarize` 並保留原切點、前次摘要與檔案清單。
+ * 不修改傳入物件。沒有任何可摘要訊息時回傳 `undefined`。
+ */
+function singleSummaryPreparation(preparation: Preparation): Preparation | undefined {
+  const messagesToSummarize = preparation.turnPrefixMessages.length > 0
+    ? [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]
+    : preparation.messagesToSummarize;
+  if (messagesToSummarize.length === 0) return undefined;
+  if (!preparation.isSplitTurn && preparation.turnPrefixMessages.length === 0) return preparation;
+  return { ...preparation, messagesToSummarize, turnPrefixMessages: [], isSplitTurn: false };
 }
 
 const compactionDraft = ({ summary, firstKeptEntryId, details, usage }: HostCompactionResult): CompactionEntryDraft =>
@@ -250,7 +264,8 @@ export class HostCompaction {
     let compactionID: string | undefined;
     let stage: 'prepare' | 'summarize' = 'prepare';
     try {
-      const preparation = build();
+      const raw = build();
+      const preparation = raw ? singleSummaryPreparation(raw) : undefined;
       if (!preparation) return undefined;
       const model = ctx.model;
       if (!model) throw new Error('no model selected');

@@ -287,7 +287,8 @@ export class SolverLifecycle {
     return { ...this.cadenceFacts(execution), heavyReasoningSteps: heavy.length, heavyReasoningTotalMs: heavy.reduce((sum, s) => sum + (s.durationMs ?? 0), 0) };
   }
   /**
-   * V22 §3.2: judges the checkpoint of the session's running domain-solver execution and commits `due` once with the first reason in priority order.
+   * V22 §3.2: judges the checkpoint of the session's running domain-solver execution. While one is `due` it keeps the first reason in priority
+   * order; only `post_compaction` can be satisfied by a workbook write, after which the triggers are judged again.
    * Runs inside the state queue only. Undefined when nothing is configured, no execution is running, or it is already in closure.
    * `admitting` is the call being admitted right now: it cannot have reasoning evidence yet, so the streak is judged on the calls before it.
    */
@@ -312,6 +313,7 @@ export class SolverLifecycle {
       : reached(facts.heavyReasoningTotalMs, budget.solverCheckpointHeavyReasoningTotalMs) ? 'heavy_reasoning_total_ms' : undefined;
     if (reason) {
       checkpoint.due = { reason, triggeredAt: now };
+      checkpoint.satisfied = undefined; // 新的 due 取代舊的已解除事實。
       const { primary, ...counts } = facts;
       this.deps.audit.record(binding.sessionID, 'solver.checkpoint', true, undefined, { challengeId: execution.challengeId, execution: execution.ref, reason, primaryCalls: primary.length, ...counts,
         ...(turnElapsedMs !== undefined ? { turnElapsedMs } : {}) });
@@ -344,17 +346,39 @@ export class SolverLifecycle {
     this.enterSolverClosure(binding.sessionID, execution, closure, 'checkpoint_grace_exhausted', { trigger: 'checkpoint_grace_exhausted', checkpointReason: reason,
       primaryCalls: this.checkpointFacts(execution).primary.length, graceCalls }, now);
   }
-  /** 成功的 workbook 寫入：之後的實驗才算「未寫入」。`slot` 必填，漏傳會讓假設節奏悄悄失準；只有 hypotheses 槽位（任何狀態或修訂）重置假設節奏。 */
+  /**
+   * 成功的 workbook 寫入：之後的實驗才算「未寫入」，待落盤的 `post_compaction` 檢查點也隨之解除。
+   * `slot` 必填，漏傳會讓假設節奏悄悄失準；只有 hypotheses 槽位（任何狀態或修訂）重置假設節奏。
+   */
   noteWorkbookWrite(ref: string, slot: WorkbookSlot): void {
     const cadence = this.cadenceFor(ref);
     if (!cadence) return;
     cadence.hasWorkbookWrite = true; cadence.experimentsSinceWorkbook = 0;
     if (slot === 'hypotheses') { cadence.hasHypothesisWrite = true; cadence.experimentsSinceHypothesis = 0; }
+    this.satisfyCompactionCheckpoint(ref, slot);
   }
-  /** 交還時的宿主事實；讀取前呼叫端須先 drainRecordUpdates。純讀：不經 cadenceFor，以免查詢本身建立節奏狀態；假設兩欄只給 domain-solver。 */
+  /**
+   * `post_compaction` 只是要求落盤的提醒，寫入即可解除；其餘原因不可逆。closure 單向，已結束的 execution 的交回事實不得改寫。
+   * 只讀既有狀態（不經 checkpointFor），查詢本身不建立檢查點；`lastEvaluatedCompactions` 保留，同一次壓縮不再觸發。
+   */
+  private satisfyCompactionCheckpoint(ref: string, slot: WorkbookSlot): void {
+    const execution = this.deps.dispatch().executionView.get(ref), checkpoint = this.solverCheckpoints.get(ref);
+    if (execution?.state !== 'running' || this.solverClosures.get(ref)?.state === 'closure' || checkpoint?.due?.reason !== 'post_compaction') return;
+    const { reason } = checkpoint.due, wasPresented = checkpoint.presented !== undefined, { graceCallsUsed } = checkpoint;
+    checkpoint.due = undefined; checkpoint.presented = undefined; checkpoint.graceCallsUsed = 0;
+    checkpoint.satisfied = { reason, at: Date.now() };
+    this.deps.audit.record(execution.childID ?? execution.parent, 'solver.checkpoint.satisfied', true, undefined,
+      { ...(execution.challengeId !== undefined ? { challengeId: execution.challengeId } : {}), execution: execution.ref, reason, slot, wasPresented, graceCallsUsed });
+  }
+  /**
+   * 交還時的宿主事實；讀取前呼叫端須先 drainRecordUpdates。純讀：不經 cadenceFor，以免查詢本身建立節奏狀態；假設兩欄只給 domain-solver。
+   * `checkpointReason`：目前的 `due`；否則是已解除、其後沒有實驗且未進 closure 的 `post_compaction`（軟交接事實不因落盤而消失）。
+   */
   handoverFacts(ref: string): { checkpointReason: SolverCheckpointReason | undefined; heavyReasoningSteps: number; experimentsSinceHypothesis?: number; hypothesisWritten?: boolean } {
     const cadence = this.solverCadences.get(ref), solver = this.deps.dispatch().executionView.get(ref)?.role === 'domain-solver';
-    return { checkpointReason: this.solverCheckpoints.get(ref)?.due?.reason, heavyReasoningSteps: this.confirmedHeavySteps(ref).length,
+    const checkpoint = this.solverCheckpoints.get(ref);
+    const satisfied = checkpoint?.satisfied?.reason === 'post_compaction' && this.solverClosures.get(ref)?.state !== 'closure';
+    return { checkpointReason: checkpoint?.due?.reason ?? (satisfied ? 'post_compaction' : undefined), heavyReasoningSteps: this.confirmedHeavySteps(ref).length,
       ...(solver ? { experimentsSinceHypothesis: cadence?.experimentsSinceHypothesis ?? 0, hypothesisWritten: cadence?.hasHypothesisWrite ?? false } : {}) };
   }
   /** V22 §3.2: refreshes the timed closure, then the checkpoint, inside the state queue and returns plain values for one projection. */
@@ -425,8 +449,12 @@ export class SolverLifecycle {
       : resource.tool === 'job.run' ? jobTerminalConfirmed && result !== 'cancelled' && result !== 'failed_to_start' && result !== 'cleanup_unknown' : false;
     if (!experiment) return;
     this.settledExperiments.push({ challengeId: resource.challengeId, seq, outcomeFingerprint });
-    const cadence = resource.execution ? this.cadenceFor(resource.execution) : undefined;
-    if (cadence) { cadence.experimentsSinceWorkbook++; cadence.experimentsSinceHypothesis++; }
+    const ref = resource.execution, cadence = ref ? this.cadenceFor(ref) : undefined;
+    if (!ref || !cadence) return;
+    cadence.experimentsSinceWorkbook++; cadence.experimentsSinceHypothesis++;
+    // 解除後做過實驗，舊的已解除事實不得再代表交回狀態，之後再寫工作簿也不恢復；已結束的 execution 不因晚到的結算改寫交回事實。
+    const checkpoint = this.solverCheckpoints.get(ref);
+    if (checkpoint && this.deps.dispatch().executionView.get(ref)?.state === 'running') checkpoint.satisfied = undefined;
   }
   experimentsSince(challenge: string, seq: number): number { return this.settledExperiments.filter(e => e.challengeId === challenge && e.seq > seq).length; }
   /** 結算上一回合：有新結算的實驗就把無進展計數歸零，否則加一。每次回合結束只呼叫一次，在判斷是否開新回合之前。 */

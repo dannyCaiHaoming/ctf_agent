@@ -752,11 +752,24 @@ const requestKinds = (gate: ProviderGate): GateRequestKind[] => gate.ledger.requ
 
 /** Pi 的 overflow 樣式之一。 */
 const OVERFLOW: Reply = { stopReason: 'error', errorMessage: 'prompt is too long: 20000 tokens > 10000 maximum', content: [] };
+/** Pi 為 split turn 拼接第二份摘要時加的標題；單一摘要請求不得出現。 */
+const SPLIT_TURN = '**Turn Context (split turn):**';
+/** 檔案工具呼叫（harness 沒有註冊，Pi 回錯誤結果後照常續行），只用來讓檔案清單非空。 */
+const fileReply = (name: string, path: string): Reply => ({ content: [{ type: 'toolCall', id: `call_${name}`, name, arguments: { path } }], stopReason: 'toolUse' });
 
 async function twoTurns(t: Awaited<ReturnType<typeof harness>>) {
   await t.send(`first ${LONG}`);
   await t.send(`second ${LONG}`);
 }
+
+/** transcript 中指定角色的訊息 entry，用來獨立算出預期的切點。 */
+const entriesOf = (t: Awaited<ReturnType<typeof harness>>, role: 'user' | 'assistant') =>
+  t.sessionManager.getEntries().flatMap((entry) => (entry.type === 'message' && entry.message.role === role ? [entry] : []));
+const firstToolCallEntry = (t: Awaited<ReturnType<typeof harness>>) => entriesOf(t, 'assistant').find((entry) => bodyText(entry.message).includes('"toolCall"'))!;
+const expectBodyContains = (context: TranscriptContext, parts: string[]) => {
+  const body = bodyText(context.messages);
+  for (const part of parts) expect(body, part).toContain(part);
+};
 
 describe('HostCompaction：session.compact 路徑', () => {
   it('經 gate 以 compaction 送出、帶保留指令、maxRetries 0；寫入帶新 hostCompactionID 並上報 ended', async () => {
@@ -775,18 +788,39 @@ describe('HostCompaction：session.compact 路徑', () => {
     expect(t.fake.state.prepared).toEqual(['ses_host']);
     expect(t.fake.state.reports).toEqual([{ sessionID: 'ses_host', report: { status: 'ended' } }]);
     const compactionCalls = t.fake.state.calls.filter((call) => call.facts.requestKind === 'compaction');
-    expect(compactionCalls.length).toBeGreaterThan(0);
+    expect(compactionCalls).toHaveLength(1);
+    // 切點落在回合起點時照舊：一個摘要請求，保留段從第二則使用者訊息開始。
+    expect(summaryCalls(t.script.calls)).toHaveLength(1);
+    expect(entry!.firstKeptEntryId).toBe(entriesOf(t, 'user').at(-1)!.id);
     // 每個壓縮請求在結束時收掉自己的准入。
     expect(t.fake.state.ended).toEqual(t.fake.state.calls.map((_call, index) => index + 1));
   });
 
-  it('切在回合中途時分別摘要歷史與回合前段，兩個請求同一 compactionID', async () => {
-    const t = await harness({ reply: replies([textReply('first answer'), toolReply(100)]), keepRecentTokens: 1 });
+  it('切在回合中途時只送一個涵蓋歷史與回合前段的摘要請求，不改動 Pi 的 preparation', async () => {
+    const seen: Array<[split: boolean, history: number, prefix: number]> = [];
+    // 排在宿主壓縮之後，拿到的是同一個事件物件。
+    const observe: ExtensionFactory = (pi) => {
+      pi.on('session_before_compact', ({ preparation }) => {
+        seen.push([preparation.isSplitTurn, preparation.messagesToSummarize.length, preparation.turnPrefixMessages.length]);
+      });
+    };
+    const t = await harness({ keepRecentTokens: 1, later: [observe],
+      reply: replies([fileReply('read', 'history.txt'), textReply('first answer'), fileReply('write', 'written.txt'), fileReply('edit', 'edited.txt')]) });
     await twoTurns(t);
+    const kept = entriesOf(t, 'assistant').at(-1)!.id;
     await t.session.compact('custom focus');
-    expect(summaryCalls(t.script.calls)).toHaveLength(2);
-    expect(new Set(t.gate.ledger.requests.filter((record) => record.requestKind === 'compaction').map((record) => record.requestKind === 'compaction' && record.compactionID)).size).toBe(1);
-    expect(t.compactions()[0]!.summary).toContain('**Turn Context (split turn):**');
+    expect(seen).toEqual([[true, 4, 5]]);
+    const summaries = summaryCalls(t.script.calls);
+    expect(summaries).toHaveLength(1);
+    expectBodyContains(summaries[0]!.context, ['first synthetic filler', 'first answer', 'second synthetic filler', 'Keep the synthetic retention rules.', 'custom focus']);
+    const summaryBody = bodyText(summaries[0]!.context.messages);
+    expect(summaryBody.indexOf('first answer')).toBeLessThan(summaryBody.indexOf('second synthetic filler'));
+    expect(summaryBody).not.toContain('<previous-summary>');
+    expect(t.gate.ledger.requests.filter((record) => record.requestKind === 'compaction')).toHaveLength(1);
+    const [entry] = t.compactions();
+    expect(entry).toMatchObject({ firstKeptEntryId: kept, summary: expect.stringContaining('SUMMARY'),
+      details: { readFiles: ['history.txt'], modifiedFiles: ['edited.txt', 'written.txt'] } });
+    expect(entry!.summary).not.toContain(SPLIT_TURN);
   });
 
   it.each<[string, (state: ReturnType<typeof fakePort>['state']) => void, string]>([
@@ -858,19 +892,19 @@ describe('HostCompaction：session.compact 路徑', () => {
     expect(compactions).toEqual([expect.objectContaining({ status: 'failed', tokens: expect.anything() })]);
   });
 
-  it.each<[string, number]>([['歷史摘要', 1], ['回合前段摘要', 2]])(
-    'split turn 的%s空白：整次壓縮失敗，標題與檔案清單不能充當摘要', async (_label, blankAt) => {
-      let summaries = 0;
-      const t = await harness({ reply: replies([textReply('first answer'), toolReply(100)], () => textReply(++summaries === blankAt ? ' ' : 'SUMMARY')),
-        keepRecentTokens: 1 });
-      await twoTurns(t);
-      await expect(t.session.compact()).rejects.toThrow('Compaction cancelled');
-      // 第一個就空白時不再花第二個摘要請求。
-      expect(summaryCalls(t.script.calls)).toHaveLength(blankAt);
-      expect(t.compactions()).toEqual([]);
-      expect(t.fake.state.reports).toEqual(failedReport());
-      expect(t.fake.state.pending).toBe('compaction');
-    });
+  it.each<[string, Reply]>([
+    ['空白', textReply(' ')],
+    ['空內容', { content: [] }],
+    ['只有 thinking', { content: [{ type: 'thinking', thinking: 'reasoning only' }] }],
+  ])('split turn 的唯一摘要回應%s：整次壓縮失敗，檔案清單不能充當摘要', async (_label, reply) => {
+    const t = await harness({ reply: replies([fileReply('read', 'history.txt'), textReply('first answer'), toolReply(100)], () => reply), keepRecentTokens: 1 });
+    await twoTurns(t);
+    await expect(t.session.compact()).rejects.toThrow('Compaction cancelled');
+    expect(summaryCalls(t.script.calls)).toHaveLength(1);
+    expect(t.compactions()).toEqual([]);
+    expect(t.fake.state.reports).toEqual(failedReport());
+    expect(t.fake.state.pending).toBe('compaction');
+  });
 
   it('摘要請求遇 307：不跟隨、上報帶狀態碼、不寫摘要', async () => {
     const mock = await startMock();
@@ -1058,5 +1092,54 @@ describe('HostCompaction：邊界路徑', () => {
     expect(t.compactions()).toHaveLength(1);
     expect(primaryCalls(t.script.calls)).toHaveLength(3);
     expect(t.lastAssistant()).toMatchObject({ stopReason: 'error' });
+  });
+
+  it('長回合中途切在工具呼叫回合內：一個摘要請求涵蓋歷史與回合前段，回合照常完成', async () => {
+    const t = await harness({ reply: replies([textReply('first answer'), toolReply(9_500), textReply('final')]), contextWindow: 10_000, keepRecentTokens: 1 });
+    await twoTurns(t);
+    const summaries = summaryCalls(t.script.calls);
+    expect(summaries).toHaveLength(1);
+    expectBodyContains(summaries[0]!.context, ['first synthetic filler', 'first answer', 'second synthetic filler']);
+    expect(requestKinds(t.gate)).toEqual(['primary', 'primary', 'compaction', 'primary']);
+    const [entry] = t.compactions();
+    expect(entry!.firstKeptEntryId).toBe(firstToolCallEntry(t).id); // 切點在回合中途。
+    expect(entry!.summary).not.toContain(SPLIT_TURN);
+    expect(t.gate.ledger.compactions.map((item) => item.status)).toEqual(['completed']);
+    expect(bodyText(primaryCalls(t.script.calls).at(-1)!.context.messages)).toContain('SUMMARY');
+    expect(t.lastAssistant()).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'final' }] });
+  });
+
+  it('context overflow 發生在多步回合中途：恢復壓縮只送一個摘要請求，移除失敗回應並續跑', async () => {
+    const t = await harness({ reply: replies([textReply('first answer'), toolReply(100), OVERFLOW, textReply('recovered')]), keepRecentTokens: 1 });
+    await twoTurns(t);
+    const summaries = summaryCalls(t.script.calls);
+    expect(summaries).toHaveLength(1);
+    expectBodyContains(summaries[0]!.context, ['first synthetic filler', 'first answer', 'second synthetic filler']);
+    expect(t.gate.ledger.requests.filter((record) => record.requestKind === 'compaction')).toHaveLength(1);
+    const [entry] = t.compactions();
+    expect(entry!.firstKeptEntryId).toBe(firstToolCallEntry(t).id);
+    expect(entry!.summary).not.toContain(SPLIT_TURN);
+    const failed = entriesOf(t, 'assistant').find((item) => bodyText(item.message).includes('prompt is too long'))!;
+    expect(t.sessionManager.getEntries()).toContainEqual(expect.objectContaining({ type: 'context_edit', targetId: failed.id, replacement: null }));
+    expect(t.lastAssistant()).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'recovered' }] });
+  });
+
+  it('同一長回合第二次壓縮切進該回合：帶前次摘要的單一請求，不再原字複製前次摘要', async () => {
+    let summaries = 0;
+    const secondStep: Reply = { ...toolReply(9_500), content: [{ type: 'toolCall', id: 'call_2', name: 'probe', arguments: { q: 'y' } }] };
+    // keepRecentTokens 8：第一次切在回合起點（含整個回合），第二次才切進同一回合。
+    const t = await harness({ contextWindow: 10_000, keepRecentTokens: 8,
+      reply: replies([textReply('first answer'), toolReply(9_500), secondStep, textReply('final')], () => textReply(`SUMMARY ${++summaries}`)) });
+    await twoTurns(t);
+    const calls = summaryCalls(t.script.calls);
+    expect(calls).toHaveLength(2);
+    expectBodyContains(calls[1]!.context, ['<previous-summary>', 'SUMMARY 1', 'second synthetic filler']);
+    const [first, last] = t.compactions();
+    expect(first!.firstKeptEntryId).toBe(entriesOf(t, 'user').at(-1)!.id);
+    expect(last!.firstKeptEntryId).toBe(firstToolCallEntry(t).id);
+    expect(last!.summary).toContain('SUMMARY 2');
+    expect(last!.summary).not.toContain(SPLIT_TURN);
+    expect(t.gate.ledger.compactions.map((item) => item.status)).toEqual(['completed', 'completed']);
+    expect(t.lastAssistant()).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'final' }] });
   });
 });

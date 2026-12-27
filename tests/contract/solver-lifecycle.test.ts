@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StagnationCall } from '../../apps/launcher/src/control/solver-lifecycle.js';
 import { computeTimeReserve } from '../../apps/launcher/src/control/time-reserve.js';
-import type { Binding, ChallengeTimeReserve, ControlOptions, Execution, Role } from '../../apps/launcher/src/control/types.js';
+import type { Binding, ChallengeTimeReserve, ControlOptions, Execution, Role, SolverCheckpoint, SolverCheckpointReason } from '../../apps/launcher/src/control/types.js';
 import type { ModelCallRecord } from '../../apps/launcher/src/model-reliability.js';
+import { completionText, syncText } from '../../apps/pi-extension/src/display.js';
 import { createStateMachineScenario } from './helpers/state-machine-fixture.js';
 
 // V23：SolverLifecycle 只搭真的 DispatchState，不需要 ControlService 或 SDK client。
@@ -185,6 +186,182 @@ describe('SolverLifecycle：推理步驟與檢查點', () => {
     expect(f.solver.contextSnapshot(binding).checkpoint?.view.experiments_since_workbook).toBe(1);
     f.solver.noteWorkbookWrite(execution.ref, 'facts');
     expect(f.solver.contextSnapshot(binding).checkpoint?.view.experiments_since_workbook).toBe(0);
+  });
+});
+
+describe('SolverLifecycle：post_compaction 由落盤解除（V22 §3.2 版本註記 2026-12-27）', () => {
+  const carried = (ref: string, reason: SolverCheckpointReason = 'post_compaction') => [{ checkpoint: { due: true, reason, executionRef: ref } }];
+  const checkpointsOf = (solver: unknown) => (solver as { solverCheckpoints: Map<string, SolverCheckpoint> }).solverCheckpoints;
+  /** primary #1 之後有一次已確認壓縮（admitNo 2），primary #3 是壓縮後的下一個呼叫；尚未寫工作簿。 */
+  function compacted(budget: Partial<ControlOptions['budget']> = {}) {
+    const f = setup({ solverCheckpointOnCompactionWithoutWorkbook: true, ...budget });
+    const { binding, execution } = f.child();
+    f.world.primary = [record({ admitNo: 1, executionRef: execution.ref }), record({ admitNo: 3, executionRef: execution.ref })];
+    f.world.compactions = [2];
+    const admit = (admitNo: number, deliveries: ReadonlyArray<Record<string, unknown>> = []) => f.solver.admitSolverCheckpoint(binding, admitNo, 'primary', deliveries, T0);
+    const due = () => f.solver.contextSnapshot(binding).checkpoint?.view;
+    const settle = () => f.solver.noteSettledExperiment({ tool: 'http.request', execution: execution.ref, challengeId: 'X' }, 'completed', false, 1, 'fp');
+    const write = (slot: 'facts' | 'hypotheses' = 'facts') => f.solver.noteWorkbookWrite(execution.ref, slot);
+    const reason = () => f.solver.handoverFacts(execution.ref).checkpointReason;
+    return { ...f, binding, execution, admit, due, settle, write, reason };
+  }
+  type F = ReturnType<typeof compacted>;
+
+  it('寬限期內落盤即解除：記一筆審計，之後不扣寬限、不升級，交回仍帶軟交接事實', () => {
+    const f = compacted({ solverCheckpointGraceCalls: 2 });
+    f.admit(3);
+    f.admit(4, carried(f.execution.ref));
+    f.admit(5);
+    f.write();
+    expect(f.events('solver.checkpoint.satisfied')).toEqual([
+      { challengeId: 'X', execution: f.execution.ref, reason: 'post_compaction', slot: 'facts', wasPresented: true, graceCallsUsed: 1 }]);
+    expect(f.due()).toBeUndefined();
+    for (const admitNo of [6, 7, 8]) f.admit(admitNo, carried(f.execution.ref));
+    expect(f.closureOf(f.binding)).toEqual({ state: 'exploration', reason: null });
+    expect(f.events('solver.closure')).toEqual([]);
+    expect(f.reason()).toBe('post_compaction');
+    f.write(); // 已無 due：第二次寫入不再記解除。
+    expect(f.events('solver.checkpoint.satisfied')).toHaveLength(1);
+  });
+
+  it('尚未呈現就落盤：wasPresented=false，舊 delivery 之後不記呈現、不扣寬限', () => {
+    const f = compacted({ solverCheckpointGraceCalls: 1 });
+    expect(f.due()).toMatchObject({ reason: 'post_compaction' });
+    f.write('hypotheses');
+    expect(f.events('solver.checkpoint.satisfied')).toEqual([expect.objectContaining({ slot: 'hypotheses', wasPresented: false, graceCallsUsed: 0 })]);
+    for (const admitNo of [4, 5, 6]) f.admit(admitNo, carried(f.execution.ref));
+    expect([f.events('solver.checkpoint.presented'), f.events('solver.closure')]).toEqual([[], []]);
+  });
+
+  it('未設寬限的純提醒同樣解除', () => {
+    const f = compacted();
+    f.admit(3); f.admit(4, carried(f.execution.ref)); f.admit(5);
+    f.write();
+    expect(f.events('solver.checkpoint.satisfied')).toEqual([expect.objectContaining({ wasPresented: true, graceCallsUsed: 0 })]);
+    expect(f.due()).toBeUndefined();
+  });
+
+  it('同一次壓縮不再觸發；之後的實驗清掉已解除事實；新壓縮以完整寬限重新成立', () => {
+    const f = compacted({ solverCheckpointGraceCalls: 2 });
+    f.admit(3); f.admit(4, carried(f.execution.ref)); f.admit(5); // 解除前已用掉 1 次寬限。
+    f.write();
+    f.settle(); // 解除後緊接著有新實驗：已判斷過的那次壓縮不得重觸發。
+    expect(f.due()).toBeUndefined();
+    expect(f.reason()).toBeUndefined();
+    f.write();
+    f.world.compactions = [2, 6]; // 沒有新實驗的新壓縮只是已評估。
+    expect(f.due()).toBeUndefined();
+    f.settle(); // 只有新實驗、沒有新壓縮：不重觸發舊壓縮。
+    expect(f.due()).toBeUndefined();
+    f.world.compactions = [2, 6, 9];
+    expect(f.due()).toMatchObject({ reason: 'post_compaction', compactions: 3, experiments_since_workbook: 1, grace_calls_remaining: 2 });
+    expect(f.events('solver.checkpoint')).toHaveLength(2);
+    expect(f.events('solver.checkpoint').at(-1)).toMatchObject({ reason: 'post_compaction', compactions: 3, experimentsSinceWorkbook: 1 });
+    f.admit(10, carried(f.execution.ref));
+    expect(f.events('solver.checkpoint.presented').map(e => e.admitNo)).toEqual([4, 10]);
+  });
+
+  it('解除當下已達標的呼叫數門檻立即接手，不被壓制；新 due 清掉已解除事實', () => {
+    const f = setup({ solverCheckpointOnCompactionWithoutWorkbook: true, solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1 });
+    const { binding, execution } = f.child();
+    const reason = () => f.solver.contextSnapshot(binding).checkpoint?.view.reason;
+    f.world.primary = [record({ admitNo: 2, executionRef: execution.ref })];
+    f.world.compactions = [1];
+    expect(reason()).toBe('post_compaction');
+    f.world.primary = [...f.world.primary, record({ admitNo: 3, executionRef: execution.ref })];
+    expect(reason()).toBe('post_compaction'); // 已 due：第一個原因不改寫。
+    f.solver.noteWorkbookWrite(execution.ref, 'facts');
+    expect(reason()).toBe('turn_model_calls');
+    expect(f.log.entries.filter(e => e.op.startsWith('solver.checkpoint')).map(e => [e.op, (e.detail as { reason: string }).reason])).toEqual([
+      ['solver.checkpoint', 'post_compaction'], ['solver.checkpoint.satisfied', 'post_compaction'], ['solver.checkpoint', 'turn_model_calls']]);
+    expect(f.solver.handoverFacts(execution.ref).checkpointReason).toBe('turn_model_calls');
+  });
+
+  it.each<[SolverCheckpointReason, Partial<ControlOptions['budget']>, (f: ReturnType<typeof setup>, ref: string) => void]>([
+    ['turn_model_calls', { solverCheckpointAfterModelCalls: 1 }, () => undefined],
+    ['turn_wall_clock', { solverCheckpointAfterTurnMs: 10_000 }, () => { vi.setSystemTime(T0 + 10_000); }],
+    ['heavy_reasoning_streak', { solverCheckpointHeavyReasoningStreak: 1, heavyReasoningStepMs: 500 },
+      (f, ref) => { f.solver.queueRecordUpdate(record({ admitNo: 1, executionRef: ref })); }],
+    ['heavy_reasoning_total_ms', { solverCheckpointHeavyReasoningTotalMs: 30_000, heavyReasoningStepMs: 500 },
+      (f, ref) => { f.solver.queueRecordUpdate(record({ admitNo: 1, executionRef: ref, durationMs: 30_000 })); }]
+  ])('%s 不因落盤解除，寬限用盡照常升級', (reason, budget, arrange) => {
+    const f = setup({ ...budget, solverCheckpointGraceCalls: 1 });
+    const { binding, execution } = f.child();
+    f.world.primary = [record({ admitNo: 1, executionRef: execution.ref })];
+    arrange(f, execution.ref);
+    const admit = (admitNo: number) => f.solver.admitSolverCheckpoint(binding, admitNo, 'primary', carried(execution.ref, reason), Date.now());
+    admit(2); admit(3); // 呈現，再用掉唯一的寬限。
+    f.solver.noteWorkbookWrite(execution.ref, 'facts');
+    expect(f.solver.contextSnapshot(binding).checkpoint?.view).toMatchObject({ reason, grace_calls_remaining: 0 });
+    expect(f.events('solver.checkpoint.satisfied')).toEqual([]);
+    expect(f.events('solver.checkpoint.presented')).toHaveLength(1);
+    admit(4);
+    expect(f.events('solver.closure').map(e => e.trigger)).toEqual(['checkpoint_grace_exhausted']);
+    expect(f.solver.handoverFacts(execution.ref).checkpointReason).toBe(reason);
+  });
+
+  it.each<[string, Partial<ControlOptions['budget']>, (f: F) => void]>([
+    ['checkpoint_grace_exhausted', { solverCheckpointGraceCalls: 0 }, f => { f.admit(3, carried(f.execution.ref)); f.admit(4); }],
+    ['time_reserve', { solverClosureReserveMs: 500 }, f => { f.due(); f.world.reserveActive = true; }],
+    ['stagnation', { solverStagnationThreshold: 1 }, f => {
+      f.due();
+      const call: StagnationCall = { sessionID: 's1', tool: 'http.request', execution: f.execution.ref };
+      f.solver.registerOutcomeOrder(call);
+      f.solver.recordStagnationOutcome(call, { kind: 'fingerprint', tool: 'http.request', fingerprint: 'same' });
+    }]
+  ])('已因 %s 進入 closure：落盤不反轉、不記解除，交回原因不變', (closureReason, budget, enter) => {
+    const f = compacted(budget);
+    enter(f);
+    expect(f.closureOf(f.binding)).toEqual({ state: 'closure', reason: closureReason });
+    f.write();
+    expect(f.closureOf(f.binding)).toEqual({ state: 'closure', reason: closureReason });
+    expect(f.events('solver.checkpoint.satisfied')).toEqual([]);
+    expect(f.reason()).toBe('post_compaction');
+  });
+
+  it('execution 結束後的落盤與晚到實驗都不改寫交回事實', () => {
+    const pending = compacted({ solverCheckpointGraceCalls: 1 });
+    pending.due();
+    pending.execution.state = 'completed';
+    pending.write();
+    expect(pending.events('solver.checkpoint.satisfied')).toEqual([]);
+    expect(pending.reason()).toBe('post_compaction');
+    const satisfied = compacted({ solverCheckpointGraceCalls: 1 });
+    satisfied.due(); satisfied.write();
+    satisfied.execution.state = 'completed';
+    satisfied.settle(); satisfied.write();
+    expect(satisfied.reason()).toBe('post_compaction');
+    expect(satisfied.events('solver.checkpoint.satisfied')).toHaveLength(1);
+  });
+
+  it('交回事實三態：解除後立即交回帶軟交接；做過實驗即省略且不因再寫而復活；進入 closure 後省略', () => {
+    const lines = (f: F) => {
+      const { checkpointReason } = f.solver.handoverFacts(f.execution.ref);
+      const decisionFacts = { remainingMs: 1, turnMs: 1, dispatches: {}, packaged: false, ...(checkpointReason ? { checkpointReason } : {}) };
+      return [syncText({ decisionFacts }),
+        completionText({ ref: 'ex-1', role: 'domain-solver', completeness: 'complete', reason: 'ok', finish: 'stop', textChars: 1, source: 'associated', decisionFacts })];
+    };
+    const immediate = compacted();
+    immediate.due(); immediate.write();
+    expect(immediate.reason()).toBe('post_compaction');
+    for (const text of lines(immediate)) expect(text).toContain(', checkpoint=post_compaction');
+    const worked = compacted();
+    worked.due(); worked.write(); worked.settle();
+    expect(worked.reason()).toBeUndefined();
+    for (const text of lines(worked)) expect(text).not.toContain('checkpoint=');
+    worked.write();
+    expect(worked.reason()).toBeUndefined();
+    const closed = compacted({ solverClosureReserveMs: 500 });
+    closed.due(); closed.write();
+    closed.world.reserveActive = true;
+    expect(closed.closureOf(closed.binding)?.state).toBe('closure');
+    expect(closed.reason()).toBeUndefined();
+  });
+
+  it('落盤、實驗與交回查詢都不替未評估的 execution 建立檢查點狀態', () => {
+    const f = compacted({ solverCheckpointGraceCalls: 1 });
+    f.write(); f.settle(); f.reason();
+    expect(checkpointsOf(f.solver).size).toBe(0);
   });
 });
 

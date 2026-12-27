@@ -14,7 +14,8 @@ export const DISPATCH_ANCHOR_MAX_BYTES = 8192;
 export const COMPACTION_RETENTION_RULES = [
   'Retention rules from the host for this summary. Put everything into the sections of the template you were given; do not add headings or sections.',
   'Keep, one item per line and only as facts: routes already tried that failed, each with its reason; exact values still needed (identifiers, offsets, hashes, parameters, commands); artifact refs; workbook entry ids; jobs not yet finished (job id and purpose).',
-  'State uncertainty plainly. Do not invent results.'
+  'State uncertainty plainly. Do not invent results.',
+  'Keep the entire summary under 4,000 tokens. When updating a longer previous summary, consolidate and drop superseded progress narration instead of copying it verbatim, but never drop failed routes with their reasons, still-needed exact values, artifact refs, workbook entry ids, or unfinished jobs.'
 ].join('\n');
 
 /** 只由送訊入口的非 synthetic 訊息餵入（背景完成通知不是派工文字）。 */

@@ -92,7 +92,8 @@ export class ControlFacts {
       ...(criticReviewRecommended ? { criticReviewRecommended: true } : {}),
       // V18: child truncation facts, omitted when zero so existing shapes are unchanged.
       ...childTruncationFacts(e.resultFacts),
-      // V22 §3.2: hand-over facts of this execution, omitted unless its checkpoint was due or a heavy step was confirmed while it ran.
+      // V22 §3.2: hand-over facts of this execution, omitted unless its checkpoint was due (or a `post_compaction` one was satisfied by a
+      // workbook write with no experiment since, outside closure) or a heavy step was confirmed while it ran.
       ...(checkpointReason ? { checkpointReason } : {}), ...(heavyReasoningSteps > 0 ? { heavyReasoningSteps } : {}),
       // V26 §2.3：handoverFacts 依 ref 查角色，這裡再查 e.role；兩者不一致時不得帶出 Solver 專屬欄位。0 與 false 是合法事實，照常輸出。
       ...(e.role === 'domain-solver' && experimentsSinceHypothesis !== undefined && hypothesisWritten !== undefined ? { experimentsSinceHypothesis, hypothesisWritten } : {}),

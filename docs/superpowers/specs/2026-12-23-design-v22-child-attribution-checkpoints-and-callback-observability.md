@@ -122,6 +122,8 @@
 
 > 版本註記（V26.4）：`eval-long-soft` 範例與 `--eval-tier long-soft` 屬明選評估組，不改本節設定鍵未配置時的語義。詳見 [V26.4 規格](2026-12-24-design-v26-4-long-soft-eval-tier.md)。
 
+> 版本註記（2026-12-27）：只有 `post_compaction` 可由落盤解除：仍在執行且未進 closure 的 execution 成功寫入工作簿後，該檢查點清除並記 `solver.checkpoint.satisfied` 審計；其餘原因與單向 closure 不變。詳見 [檢查點落盤解除與壓縮摘要單次化及軟上限設計](2026-12-27-design-checkpoint-satisfaction-and-compaction-summary.md)。
+
 ### 3.1 新預算設定鍵與校驗
 
 | 設定鍵（`budget`） | 型別與範圍 | 預設 | 語義與跨欄位規則 |

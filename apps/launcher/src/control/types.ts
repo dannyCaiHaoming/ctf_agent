@@ -168,12 +168,15 @@ export type SolverCheckpointReason = 'turn_wall_clock' | 'turn_model_calls' | 'p
 /**
  * V22 §3.2: checkpoint state of one domain-solver execution, keyed by its ref. `due` keeps the first reason; `presented` means the host attached the
  * projection to an admitted primary request (not that the model read it), and only from then on are grace calls counted.
+ * 唯一可逆的原因是 `post_compaction`：成功寫入工作簿即解除，並留下 `satisfied` 供交回事實使用；其餘原因不可逆。
  */
 export interface SolverCheckpoint {
   due?: { reason: SolverCheckpointReason; triggeredAt: number }; presented?: { admitNo: number; at: number; reason: SolverCheckpointReason };
   graceCallsUsed: number;
   /** Confirmed compactions already judged for `post_compaction`; each one is judged once. */
   lastEvaluatedCompactions: number;
+  /** 已解除的 `post_compaction`；之後有已結算實驗或新的 `due` 即清除，舊事實不會復活。 */
+  satisfied?: { reason: 'post_compaction'; at: number };
 }
 /**
  * V25 §3.1、V26 §2.1：一個 domain-solver execution 的工作簿與假設節奏計數，不論是否配置檢查點都維護。

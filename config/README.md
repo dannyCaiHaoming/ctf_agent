@@ -37,7 +37,7 @@
 - `eval-baseline`、`eval-smoke`、`eval-standard`、`eval-long`、`eval-primary` 維持原值供跨批對照，不加入後來的欄位；`eval-long-checkpoint` 維持 V22 對照值。日後調整建議值只改 `eval-current`。
 - 啟用：派發最小剩餘時間、非同步 job、並行 static-analyst（12 次）、Critic 讀取已結算輸出、隔離搶救摘要、`stagnationMode: family_and_outcome`、Verifier 作業保留、單次執行作業上限、root 續接上限、context 壓力警告、`contextClosureMinOutputTokens: 4096` 與 V22 軟檢查點、推理逾時。
 - 不設 `solverClosureAfterModelCalls`／`solverClosureAfterTurnMs`，改由軟檢查點提醒交接；也不設 `roleMaxOutputTokens`。`pi.volcano-plan.example.json` 宣告的輸出上限（`maxTokens` 8000）高於 4096 可啟動，但仍會出現既有的 `model_output_limit_low` 警告。
-- 校準（2026-12-27）：依 Pi 真實 run 的 checkpoint closure 訊號（38 次 closure，其中 31 次由 `post_compaction` 觸發），`eval-current` 的 `solverCheckpointGraceCalls` 由 6 調為 12。調高主要是延後 closure，未必減少次數；寫入工作簿不會重置寬限。歷史凍結基線不變；解題率影響尚未驗證。
+- 校準（2026-12-27）：依 Pi 真實 run 的 checkpoint closure 訊號（38 次 closure，其中 31 次由 `post_compaction` 觸發），`eval-current` 的 `solverCheckpointGraceCalls` 由 6 調為 12。調高主要是延後 closure，未必減少次數。`post_compaction` 檢查點在未進 closure 時因成功寫入工作簿而解除，不再消耗寬限（見下文「軟檢查點交接」）；其餘原因寫入工作簿不會重置寬限。歷史凍結基線不變；解題率影響尚未驗證。
 
 調整前的組合（寬限 6 次、35 分）已有初步真實 Pi run 觀察；現行組合在真實模型上的 token、收束與解題率影響仍未完整驗證。
 
@@ -118,14 +118,18 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 | --- | --- | --- |
 | `solverCheckpointAfterTurnMs` | `10000..3600000` | `turn_wall_clock`：自派發起的牆鐘毫秒 |
 | `solverCheckpointAfterModelCalls` | `2..200` | `turn_model_calls`：primary 模型呼叫數，不含壓縮 |
-| `solverCheckpointOnCompactionWithoutWorkbook` | 布林 | `post_compaction`：壓縮確認成功後，尚未寫工作簿或寫入後又有新實驗；`context.workbook: false` 時不生效 |
+| `solverCheckpointOnCompactionWithoutWorkbook` | 布林 | `post_compaction`：壓縮確認成功後，尚未寫工作簿或寫入後又有新實驗；成功寫入工作簿即解除（見下文）；`context.workbook: false` 時不生效 |
 | `solverCheckpointHeavyReasoningStreak` | `1..20` | `heavy_reasoning_streak`：最近連續重推理步數 |
 | `solverCheckpointHeavyReasoningTotalMs` | `30000..3600000` | `heavy_reasoning_total_ms`：重推理步的呼叫時長合計 |
 | `heavyReasoningStepMs` | `10000..600000` | 單步推理時長門檻，達到即算重推理步 |
 | `heavyReasoningStepTokens` | `1000..131072` | 單步推理 token 門檻，只採 provider 實際回報的用量 |
 | `solverCheckpointGraceCalls` | `1..20` | 檢查點附於獲准入的 primary 請求後仍容許的 primary 呼叫數，超過即進入 closure（`checkpoint_grace_exhausted`） |
 
-`solverCheckpointGraceCalls` 需要呼叫數、牆鐘或壓縮觸發之一（壓縮觸發須為 `true`）；省略時只提醒、不升級。兩個重推理觸發都需要 `heavyReasoningStepMs` 或 `heavyReasoningStepTokens`。審計事件為 `solver.checkpoint`、`solver.checkpoint.presented` 與 `model.heavy_reasoning`；`presented` 只表示投影已附於獲准入的請求，不代表模型已讀取。
+`solverCheckpointGraceCalls` 需要呼叫數、牆鐘或壓縮觸發之一（壓縮觸發須為 `true`）；省略時只提醒、不升級。兩個重推理觸發都需要 `heavyReasoningStepMs` 或 `heavyReasoningStepTokens`。
+
+只有 `post_compaction` 可由落盤解除：同一 `domain-solver` 執行仍在進行、未進 closure 時成功寫入工作簿（任一槽位；拒寫、重播與其他角色的寫入不算），host 清除該檢查點與寬限計數並記 `solver.checkpoint.satisfied`，下一次投影不再帶 `state.checkpoint`。解除後照常依上表重新判定（例如已達呼叫數或牆鐘門檻會改以該原因重新成立），同一次壓縮不再觸發；之後沒有新實驗且未進 closure 就交回時，事實行仍帶 `checkpoint=post_compaction`。其餘原因不可逆，寬限用盡進入 closure。
+
+審計事件為 `solver.checkpoint`、`solver.checkpoint.presented`、`solver.checkpoint.satisfied` 與 `model.heavy_reasoning`；`presented` 只表示投影已附於獲准入的請求，不代表模型已讀取。
 
 `heavyReasoningStepTokens` 必須低於運行設定宣告的單次輸出上限才可能達到：`pi.volcano-plan.example.json` 宣告 `contextWindow` 128000、`maxTokens` 8000，門檻 6000 可達；批次以 `--context-limit 262144 --output-limit 32000` 覆寫時可沿用同一份 profile。
 

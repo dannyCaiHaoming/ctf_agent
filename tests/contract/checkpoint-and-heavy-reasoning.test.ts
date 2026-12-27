@@ -162,6 +162,66 @@ describe('V22 §3.2: post_compaction', () => {
   });
 });
 
+describe('V22 §3.2: post_compaction is satisfied by a workbook write', () => {
+  const budget = { solverCheckpointOnCompactionWithoutWorkbook: true, solverCheckpointGraceCalls: 1 };
+  /** Primary, compaction, primary: the last one confirms the compaction and, without a fresh write, raises the checkpoint. */
+  const compacted = async (f: ReturnType<typeof fixture>) => { await f.call('sx'); await f.call('sx', compaction); await f.call('sx'); };
+
+  it('clears the presented checkpoint, forces a full projection without it, uses no more grace and keeps the hand-back fact until an experiment', async () => {
+    const f = fixture(budget);
+    const ref = await f.dispatch('sx');
+    await compacted(f);
+    const due = await f.project('sx');
+    expect(due.payload.state.checkpoint).toMatchObject({ reason: 'post_compaction', grace_calls_remaining: 1 });
+    await f.call('sx', { contextDeliveries: [due.delivery] });
+    await f.note('sx', 'synthetic fact');
+    expect(f.audit('solver.checkpoint.satisfied')).toEqual([
+      { challengeId: 'X', execution: ref, reason: 'post_compaction', slot: 'facts', wasPresented: true, graceCallsUsed: 0 }]);
+    const after = await f.project('sx', due.version);
+    expect(after.payload.mode).toBe('full');
+    expect(after.payload.state).not.toHaveProperty('checkpoint');
+    for (let i = 0; i < 4; i++) await f.call('sx'); // Without the write, grace 1 would have closed on the second of these.
+    expect(await f.before('sx', 'job.run')).toMatchObject({ allowed: true });
+    expect([f.audit('solver.closure'), f.audit('solver.checkpoint').length]).toEqual([[], 1]);
+    expect(f.decisionFacts(ref)).toMatchObject({ checkpointReason: 'post_compaction' });
+    await f.job('sx', 'one');
+    expect(f.decisionFacts(ref)).not.toHaveProperty('checkpointReason');
+    expect(projectAudit(f.service.audit.filter(r => r.op === 'solver.checkpoint.satisfied'), 'A')).toEqual([expect.objectContaining({
+      sessionId: 'sx', kind: 'budget', status: 'observed', challenge: 'X', summary: 'solver checkpoint satisfied: post_compaction via facts' })]);
+  });
+
+  it('a refused write, a replayed write and another role writing satisfy nothing; the grace still ends in closure', async () => {
+    const f = fixture(budget);
+    await f.dispatch('sx'); await f.dispatch('sr', 'recon');
+    const write = () => f.service.handle('sx', 'tool.execute', { tool: 'recon.note', args: { slot: 'facts', text: 'synthetic observation' }, callID: 'fixed-call', messageID: 'fixed-message' });
+    await write();
+    await f.job('sx', 'one'); // An experiment after the entry is what makes the compaction ask again.
+    await compacted(f);
+    const due = await f.project('sx');
+    await f.call('sx', { contextDeliveries: [due.delivery] });
+    await expect(f.exec('sx', 'recon.note', { slot: 'facts' })).rejects.toThrow();
+    await write(); // The same call replayed writes nothing new.
+    await f.note('sr', 'recon observation');
+    expect(f.audit('solver.checkpoint.satisfied')).toEqual([]);
+    expect((await f.project('sx')).payload.state.checkpoint).toMatchObject({ reason: 'post_compaction' });
+    await f.call('sx'); await f.call('sx');
+    expect(f.audit('solver.closure').map(d => d.trigger)).toEqual(['checkpoint_grace_exhausted']);
+    expect(internalsOf(f.service).closuresSinceReview('X')).toBe(1);
+  });
+
+  it('a checkpoint that was only prepared is satisfied as not presented, and the stale delivery presents nothing', async () => {
+    const f = fixture(budget);
+    await f.dispatch('sx');
+    await compacted(f);
+    const due = await f.project('sx');
+    expect(due.payload.state.checkpoint).toMatchObject({ reason: 'post_compaction' });
+    await f.note('sx', 'synthetic fact');
+    await f.call('sx', { contextDeliveries: [due.delivery] });
+    expect(f.audit('solver.checkpoint.satisfied')).toEqual([expect.objectContaining({ wasPresented: false, graceCallsUsed: 0 })]);
+    expect(f.audit('solver.checkpoint.presented')).toEqual([]);
+  });
+});
+
 describe('V22 §3.2: presented, grace and the closure upgrade', () => {
   it('checkpoint-only configuration: presented costs nothing, grace 1 allows exactly one more call, the next enters closure', async () => {
     const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceCalls: 1, solverClosureGraceCalls: 2 });
@@ -617,6 +677,10 @@ describe('V22 §3.2 / §3.5: hand-over facts and the progress projection', () =>
     expect(event('solver.checkpoint', { ...due, text: MARKER }).facts).toEqual(due);
     const presented = { challengeId: 'X', execution: 'ex-1', reason: 'turn_model_calls', admitNo: 9 };
     expect(event('solver.checkpoint.presented', presented)).toMatchObject({ kind: 'budget', facts: presented, summary: 'solver checkpoint attached to model call #9' });
+    const satisfied = { challengeId: 'X', execution: 'ex-1', reason: 'post_compaction', slot: 'facts', wasPresented: true, graceCallsUsed: 0 };
+    const projected = event('solver.checkpoint.satisfied', { ...satisfied, text: MARKER });
+    expect(projected).toMatchObject({ kind: 'budget', status: 'observed', challenge: 'X', summary: 'solver checkpoint satisfied: post_compaction via facts' });
+    expect(projected.facts).toEqual(satisfied);
     const heavy = { challengeId: 'X', execution: 'ex-1', role: 'domain-solver', admitNo: 4, trigger: 'both', durationMs: 9, reasoningDurationMs: 8, reasoningTokens: 7, outputTokens: 6, thresholdMs: 5, thresholdTokens: 4 };
     expect(event('model.heavy_reasoning', heavy)).toMatchObject({ kind: 'model', facts: heavy, summary: 'model call #4 heavy reasoning (both)' });
     const closure = { challengeId: 'X', execution: 'ex-1', trigger: 'checkpoint_grace_exhausted', checkpointReason: 'turn_model_calls', primaryCalls: 9, graceCalls: 6 };
@@ -627,13 +691,16 @@ describe('V22 §3.2 / §3.5: hand-over facts and the progress projection', () =>
 
   it('drops or closes every illegal value and never echoes it', () => {
     const bad = { challengeId: `${MARKER} /x`, execution: { a: MARKER }, reason: MARKER, trigger: MARKER, role: MARKER, admitNo: 0, primaryCalls: -1, compactions: '3', turnElapsedMs: Number.NaN,
-      durationMs: 1.5, reasoningTokens: MARKER, checkpointReason: MARKER, graceCalls: MARKER, closureReason: MARKER, timeoutSource: MARKER };
-    for (const op of ['solver.checkpoint', 'solver.checkpoint.presented', 'model.heavy_reasoning']) {
+      durationMs: 1.5, reasoningTokens: MARKER, checkpointReason: MARKER, graceCalls: MARKER, closureReason: MARKER, timeoutSource: MARKER,
+      slot: MARKER, wasPresented: 'true', graceCallsUsed: -1 };
+    for (const op of ['solver.checkpoint', 'solver.checkpoint.presented', 'solver.checkpoint.satisfied', 'model.heavy_reasoning']) {
       const e = event(op, bad);
       expect(JSON.stringify(e), op).not.toContain(MARKER);
       expect(e, op).not.toHaveProperty('challenge');
       expect(e, op).not.toHaveProperty('facts');
     }
+    expect(event('solver.checkpoint.satisfied', bad).summary).toBe('solver checkpoint satisfied: observed');
+    expect(event('solver.checkpoint.satisfied', { graceCallsUsed: 1.5 })).not.toHaveProperty('facts');
     expect(event('solver.closure', { trigger: MARKER, checkpointReason: MARKER, graceCalls: MARKER }).facts).toEqual({ trigger: 'other' });
     expect(event('solver.closure', { execution: 'ex-1' }).facts).toEqual({ execution: 'ex-1' });
     expect(event('solver.closure.cap', bad).facts ?? {}).not.toHaveProperty('closureReason');
