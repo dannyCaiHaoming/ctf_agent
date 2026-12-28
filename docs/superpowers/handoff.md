@@ -2,7 +2,7 @@
 spec_schema_version: 1
 spec_ids: [multi-model-dev-workflow]
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-27T21:28:00+09:00"
+updated_at: "2026-12-28T10:55:00+09:00"
 ---
 
 # 當前開發交接
@@ -13,27 +13,66 @@ updated_at: "2026-12-27T21:28:00+09:00"
 
 ## 當前焦點
 
-- **本輪已完成做題工作流文件修訂並進入[模式 C 能力歸因](../multi-model-solving-workflow.md#模式-c歷史復盤與工程分流)準備**：主控與 Gemini 獨立分析後定案，Claude Opus 5.6 High 實作前（三輪至 APPROVE）與實作後獨立審計均通過；Claude Sonnet 5.6 Max 實作文件。完整驗收 `npm run check` 通過 108 檔／4,415 項，文件契約、索引、反洩露與 diff 檢查通過。未授權新實驗、補跑、容器或額外求解模型，未提交或推送。原題未達標，既有工程分診結果保留；能力歸因待 Part B 授權。
+- **已完成修復包 `6ce853db` 與四題復測批 `eval-pi-web-20261228-protocolfix-4web-25m`**：修復 redirect resume 認定、HTTP transport 封閉投影與 `httpBatch` 失敗計數；Opus 5.6 High 前後審計 `APPROVE`，`npm run check` 108 檔／4,490 項通過。四題（`wee1`、`Fileury`、`MHGA`、`next-challenge`）各跑 1 次：全部 `time_exhausted`、0 提交、0 解出；無 provider／engine 錯誤；清理完成，快照 verify/check 通過；依閘門 4 停批回報。
+- **前一批 `d88e14da` 修復包與 `eval-pi-web-20261228-readfix-4web-25m`**：27 檔文件／程式修復，Opus 實作前後 APPROVE，`npm run check` 108 檔／4,454 項；新樣本批四題中 `Jtools` 解出（1 confirmed 提交），`bypassit2`／`ezbean`／`Easy_Login` 未解；無 provider／engine 錯誤。
+- **使用者已記錄常設授權（2026-12-28，`/goal` 解出所有 Web 中等難度題）**：目標題目為四道歷史未解 medium：`2023-web-wee1`、`2026-web-Fileury`、`2026-web-MHGA`、`2026-web-next-challenge`；**不加入 `Easy_Login` 回歸**；環境 local Docker、Pi SDK；求解模型 `volcano-plan/deepseek-v4.1-flash`（thinking high）；每題 25 分鐘（1,500,000 ms）／3,000,000 observable tokens；最多 2 並發；按單題預算、不另設總額上限。使用者同意「先修復再復測」並明確表示此授權記錄起來、下次不用再問；在此目標範圍內沿用（除使用者另有指示）。排除邊界：`bytecode_ballet` 實為 reverse 且無映像／端口、`seizure cipher` 無本機資產／映像／已核對 judge，皆排除。
+- 上一輪已完成[模式 C 能力歸因](../multi-model-solving-workflow.md#模式-c歷史復盤與工程分流)（四筆 Part A＋Part B 對照）；本輪以獨立 Step 0 與使用者選定的新樣本批接續，原工作流文件仍保留。
 - 模式 B 修復驗證批 `eval-pi-web-20261227-modeb-lengthfix-4web-2canary-35m` 已於閘門 4 熔斷後停止，不再滾動補位。
 - 受審 commit：`74f26de4`；修復 ID：`length-turn-boundary-compaction`（`docs/superpowers/specs/2026-12-27-design-host-compaction-length-turn-boundary.md`）。
 - 批次證據：`eval-pi-web-20261227-modeb-lengthfix-4web-2canary-35m` 批次目錄下的 `report.md`、`audit-manifest.json`、各題 `*.run-report.md`／`*.post-run-diagnosis.md`；主控 `post-fix-verify.py verify` 與 `check` 均 PASS，5 個完成 run 清理完成，所有目標埠已釋放。
 - 上批題庫與交接已由 `a090b317` 提交。本次主控已依每次執行的結構化紀錄，向[題庫批次表](../local-challenges.md#22-批次記錄)補登原先漏列的 R2–R4 共 23 次。六批均納入計次，未變更題目狀態。
 
+## 本輪 protocolfix 復測批（2026-12-28）
+
+- **修復包**：commit `6ce853db`（`fix(control): count resumed redirects and project HTTP transport failures`，11 檔）。`domainDispatchedSince` 接受 Critic redirect 後同題 domain-solver 的 `dispatch.register`／`dispatch.resume`；`http.request` 失敗的 `phase/durationMs/bytesReceived/statusCode` 封閉投影與 `http.batch` 七欄計數（`total/ok/failed/connectionReset/timeout/cancelled/other`）寫入結構化紀錄；`denialCategory` 只留 `progress.jsonl`，不進模型 digest。設計與審計見 `.devloop/protocol-turn-fix-20261228/`。
+- **驗收**：Opus 5.6 High 實作前（v2）與實作後審計均 `APPROVE`；`npm run check` 通過 108 檔／4,490 項；索引、反洩露、diff 檢查通過；快照鎖定 `6ce853db`，`post-fix-verify.py verify`／`check` 通過；四題容器與埠已清理，無 provider／engine 錯誤。
+- **授權**：使用者 2026-12-28 常設授權：四道歷史未解 medium（`wee1`、`Fileury`、`MHGA`、`next-challenge`），不加入 `Easy_Login` 回歸；local Docker、Pi SDK、`volcano-plan/deepseek-v4.1-flash#high`；每題 25 分鐘／3,000,000 observable tokens；2 並發；按單題預算；此目標下不再重問。
+- **結果**（四題各 1 次，全部 `time_exhausted`、0 有效提交、0 解出）：`run_5028b723`（`wee1`，185 calls，1,390,254 tokens，read 2、delivered 5，2 closure）；`run_28ff8bde`（`Fileury`，129 calls，1,009,185 tokens，read 5、suggestedRead 2/2，1 closure）；`run_98f592da`（`MHGA`，158 calls，1,114,507 tokens，read 2、suggestedRead 1/2，5 host rounds）；`run_ce984bef`（`next-challenge`，65 calls，646,968 tokens，suggested 6、delivered 0，read 2）。四題皆有終態、providerErrorCounts={}、engine-errors 不存在；gate 4 熔斷停批，未重跑。
+- **新觀察**：`httpBatch` 投影已生效（Fileury 3、wee1 4、next-challenge 10 筆），無 HTTP reset 因此 `transport` facts 0；但 `next-challenge` 有 suggested 6／delivered 0（`skill_references` 未送達），且 65 calls 耗 25 分鐘；四題仍 0 提交，顯示協議／知識投影修復未改變本批解題收斂結果，未解主因仍需下一個離線 Step 0（不先重跑）。
+- **收口**：本批無補跑、無重跑；工作區 `docs/local-challenges.md` 與本交接已更新。`6ce853db` 以前的 d88e14da 批次紀錄亦已納入題庫表。未 push。
+
+## 本輪修復包與新樣本批（2026-12-28）
+
+- **修復包**：commit `d88e14da`（`fix(skill): align reference reads with skill tool and audit knowledge funnel`，27 檔）。內容：模型可見指引統一改 `skill({name, file})` 與 `references/<檔名>.md`；coordinator/static-analyst 只記 `knowledge.signal`，不改 V14 送達與 peer 角色；`assignment.ts` 保留提交順序並另記 `assign.recommended`；`audit-projection.ts` 放行 `context.presented`／`knowledge.signal`／`assign.recommended` 封閉鍵；`progressDigest` 對三事件清空 facts；前提驗證等重複規則收斂至 `product/AGENTS.md`。設計與審計見 `.devloop/knowledge-contract-fix-20261227/`。
+- **修復驗收**：`npm run check` 108 檔／4,454 項、`devloop index --check`、`leak-scan`、`git diff --check` 通過；Claude Opus 5.6 High 實作前（v2）與實作後審計均 `APPROVE`。`product/AGENTS.md` 2,993/3,000 B、`static-analyst.md` 1,996/2,000 B、最大 `SKILL.md` 2,480/2,500 B；未調高任何基線。
+- **批次**：`eval-pi-web-20261228-readfix-4web-25m`，受審 commit `d88e14da`，Pi SDK 1.11.0，求解模型 `volcano-plan/deepseek-v4.1-flash#high`，25 分鐘／2,000,000 observable tokens／題，最多 2 並發，每題 1 次。使用者原選 5 題，`seizure cipher` 因本機無題目資產、映像或已核對 judge 已排除且不替換；實際執行 4 題（2 道先前未解復測＋2 道從未在 Pi 跑過的 medium 對照）。`bypassit2`／`ezbean` 先前 2026-12-26 Pi runs 各 2 次均為 engine/provider/deadline 錯誤，本批依使用者明文指定各 1 次。
+- **批次核對**：`post-fix-verify.py verify` 與 `check` 通過（4 個 run 均有終態，清理完成，無殘留容器／埠，無 provider／engine 錯誤）；`audit-manifest.json` 已鎖定 `d88e14da` 與核對紀錄；四份 `*.run-report.md` 已落盤（實驗角色連線中斷前完成 4 次 run 與清理，主控以結構化資料核對並由唯讀子任務補寫兩份缺漏報告，未重跑）。
+
+| run 前綴 | 類型 | 終態 | admitted calls | observable tokens | 提交／解出 | 知識漏斗（read；suggestedRead；suggestedDelivered） | 行為摘要 |
+| --- | --- | --- | ---: | ---: | --- | --- | --- |
+| `run_0e36a3df` | 未解復測 | time_exhausted | 145 | 1,125,248 | 0／0 | 5；2/2；2/2 | 45 experiments；2 closures（grace、time_reserve）；3 completions；後段未形成提交 |
+| `run_a0483341` | 未解復測 | no_progress | 164 | 902,017 | 0／0 | 3；2/2；2/2 | 7 host rounds、10 completions、20 progress notes、4 checkpoints、53 experiments；重複交回與續開 |
+| `run_626b2cb4` | medium 對照 | solved | 42 | 99,735 | 1／confirmed／accepted | 1；0/4；2/4 | 4 分 17 秒；無 critic；15 experiments；正常解出 |
+| `run_b980ef9b` | medium 對照 | no_progress | 136 | 371,421 | 0／0 | 2；0/5；4/5 | 2 rounds、剩餘 916,640 ms（約 15 分）；僅 7 experiments、7 job／20 HTTP、11 次 connection reset 拒絕；coordinator 48／critic 20 呼叫 |
+
+- **三項觀察**：
+  1. 參考檔讀取契約修復生效：四筆 run 都出現 `knowledge.signal` 的 `read`（5／3／1／2 次），`suggestedRead` 在兩道未解復測均為 2/2；不再依賴原生 `read`。注意 `usedSignals.skillCalls` 與 funnel `suggested` 自本版起涵蓋更多來源，跨版本不可直接比較。
+  2. medium 對照為 1/2 解出：`run_626b2cb4` 在 4 分 17 秒、42 calls 解出，顯示 Pi／DeepSeek 在此題未受協議稅拖垮；另一題在剩餘約 15 分時以 `no_progress` 結束（僅 7 次 job、20 次 HTTP、11 次 connection reset），需另做結構化 Step 0，不能由 provider／engine（0 錯誤）解釋。
+  3. 中後段停擺／協議負擔仍是跨題候選：`run_b980ef9b` 136 calls 僅 7 experiments、2 rounds 即收束且剩 15 分；`run_a0483341` 7 rounds／10 completions／20 progress notes；`run_0e36a3df` 2 closures 後時間耗盡且未提交。下一輪若要改善解題能力，優先做「協議減負與中後段實驗推進」的窄 Step 0（含 connection reset 與 `no_progress` 停止路徑），不先疊提示詞或再開老題重跑。
+- **本批未完成／後續**：`seizure cipher` 待本機具備資產、映像與已核對 judge 才可執行；本批 4 題無重跑、無補位。修復包已提交本機 `d88e14da`（未 push）；批次紀錄與交接尚在工作區未提交。
+- **新樣本批後的窄 Step 0（協議減負與中後段推進）**：Gemini 4 Neon High 只讀結構化資料完成，主控已核對重點：
+  - `run_b980ef9b`（medium 對照）在剩餘 916,640 ms 時 `no_progress`：宿主 `noProgressRounds=2`；Round 1 只派 Critic（10 calls）、Round 2 的 `http.batch` 2 項全 `response_head` reset（0 實驗），再派 Critic/stop；全 run 21 次 HTTP 皆 0 回應、11 次 `response_head` reset。`target-reachability` 只認 `ECONNREFUSED`，沒有「連續 0 回應 reset」宿主事實；`audit-projection` 也丟掉 `tool.execute` 的 transport 診斷與 `http.batch` 全失敗細節。reset 的服務端／容器根因仍未知，需執行期日誌或隔離檢查，不能先猜。
+  - `run_a0483341` 的 7 rounds／10 completions／20 progress notes 是 `stop_and_report(capability_gap, skip)` → 宿主開新回合 → `dispatch.resume` 同一 Solver（每輪 1–4 實驗）的拉鋸；`audit-view.domainDispatchedSince` 只認 `dispatch.register`，resume 後已執行 36 次實驗仍掛 `critic_redirect_unexecuted=1`（已證實的宿主要件錯位）。
+  - `run_0e36a3df` 的 2 closures 分別是 `checkpoint_grace_exhausted`／`time_reserve` 後寬限耗盡觸發 cap；`recon.note` 缺 `slot` 被拒 2 次、duplicate completion 2 次屬既有機制；45 次實驗未收斂成候選仍屬策略／能力，不是宿主阻擋。
+  - 可觀測性：新批 4 筆都已出現 `knowledge.signal`／`context.presented` facts／`assign.recommended`／`knowledge.funnel`；但 11 次 `read` 全部來自 `static-analyst`，`domain-solver` `read=0`（部分可能因參考正文已隨 `skill_references` 內聯送達），`knowledge.funnel` 不分角色會使 read rate 易被誤讀；`progress.jsonl` 仍看不到 `context.presented.mode/bytes/workbook`、transport 診斷與 `http.batch` 單項錯誤。
+  - 下一步候選（未改碼）：(A) HTTP 0 回應 reset 的宿主事實與封閉投影（需先查清 Easy_Login 服務端／容器根因）；(B) 修正 `dispatch.resume` 的 redirect 執行認定，並審查 `stop_and_report`→新回合→resume 的無效回合（需先抽查 `run_a0483341` Round 1–5 實驗語意與既有契約測試）。在真實 run 授權前不改碼、不開批。
+
 ## 本輪工作流修訂與能力歸因狀態
 
 - **修訂文件**：[做題手冊](../multi-model-solving-workflow.md)、[診斷手冊](../unsolved-challenge-diagnosis-playbook.md)（新增 §1.2）、[工作流設計](designs/workflow/multi-model-dev-workflow.md)、[索引](README.md)、[本機題目清單](../local-challenges.md)。內容新增受控參考流程對照、能力歸因 `A1–A6`、Part A／Part B 分離、去敏邊界、完成條件與改進分流；工程閘門 1–4、評測隔離與有限比較保留。規則全文只在診斷手冊 §1.2。
 - **選樣（主控在讀參考前完成）**：依 §1.2 每題至多 1 筆代表性 run；取最新受審版本中未權威解出、時限設定 ≥ 30 分鐘、有實際派發、已排除漏斗 1 者。四筆如下，均已凍結 Part A（暫存 `.devloop/solving-capability-eval-20261227/parta/`，不入庫；均標記「非盲，已讀舊診斷」）。
-- 對照狀態：四筆皆 **未對照（無授權）**；尚未派 Part B、尚未讀任何 `solution/`。依 §1.2，首次對照前須有使用者當次明示的題目、材料（僅該題 `solution/`）、用途、模型／provider（Pi 唯讀復盤角色）與預算／上限；目前缺預算／上限之明示，待使用者確認。未確認前不得宣告能力歸因完成。
+- 對照狀態：**四筆皆已對照**。授權依據：使用者明示「授權以上四筆唯讀對照，單題目 token 上限 3M」；由 Pi 唯讀復盤角色（DeepSeek V4.1 Flash High）執行，只讀各題 `solution/solve.sh` 與該 run 結構化欄位。主控已核對引用 `seq` 存在與宿主事件一致，並將 Part A（凍結）＋Part B（去敏整理）寫入各批次目錄的 `modec-flow-gap-<runShort>.md`（倉庫外，不覆寫原檔）。原始回傳較具體的機制詞未落盤；僅主控會話與 T3 紀錄曾見，屬已登錄的殘餘風險。
 
-| 代表性 run（對應四個原未解題各 1 筆） | 受審版本 | 選樣理由 |
-| --- | --- | --- |
-| `run_b7d8f39f` | `74f26de4` | 最新受審版本；35 分／3M；有派發；time_exhausted；非漏斗 1；0 權威解出 |
-| `run_079a6a32` | `74f26de4` | 最新受審版本；35 分／3M；有派發；time_exhausted；非漏斗 1；0 權威解出 |
-| `run_3d91b8d1` | `74f26de4` | 最新受審版本；35 分／3M；有派發；time_exhausted；非漏斗 1；0 權威解出 |
-| `run_5103c35b` | `0f47ddfa` | 最新兩個版本未執行該題；往前取最近符合版本 r4；該版另一筆為引擎錯誤（漏斗 1）；本筆 35 分／3M；有派發；time_exhausted；0 權威解出 |
+| 代表性 run | 受審版本 | 首個實質斷點 | 能力歸因摘要（去敏） | 處置 |
+| --- | --- | --- | --- | --- |
+| `run_b7d8f39f` | `74f26de4` | 構造/驗證階段 seq 1788（2037 該路徑被否定） | 主 A5 構造未收斂原因未定；次 A4 方法紀律訊號；A2 無可重現缺陷；A6 保留於未實測後段 | 觀察，不改碼 |
+| `run_079a6a32` | `74f26de4` | 推進下一階段前提 seq 1698 | 主 A3 通用知識/工具內容缺口；次 A4；A1／A2 已排除 | 單題觀察（未達跨 ≥2 同類缺口） |
+| `run_3d91b8d1` | `74f26de4` | 互動序列收斂 seq 2445 | 主 A5；次 A4；A6 部分（A3／A4 分界未能定案） | 觀察，不改碼 |
+| `run_5103c35b` | `0f47ddfa` | 內部可達面→條件改寫交界 seq 1036 | 主 A5；A3／A4 候選；A6 保留 | 單題觀察／局部停點 |
 
-- 既有工程分診與跨批核對見下節；本輪未重掃已核實的計數與通知。
-- 下一項離線驗證：取得使用者對四筆參考流程對照的明示授權與上限後，才派 Pi 唯讀復盤角色產出去敏 Part B；主控再以宿主 `seq` 反查。若未授權，維持「未對照」，只能宣告工程分診完成。
+- 跨題結論：四筆均無 A1 環境／供給故障，無可證實的 A2 宿主控制流缺陷；首個斷點都在中後段構造、前提或收斂階段，最後以 `time_exhausted`（約 112–119 秒保留量）結束且 0 權威解出。各筆 A3／A4 訊號不是「同一具體缺口」，未達漏斗 3 的跨 ≥2 題門檻，因此**不修改產品方法資產、不新增提示詞、不開新實驗、不重跑**。
+- 後續可離線處理的候選（未達立即改碼門檻）：(1) A4 相關規則在 `product/pi/agents/` 與既有 Skill 已有同義條文，任何改動須先做 Step 0 審查，不得原地疊加提示詞；(2) 三筆 run 的知識漏斗顯示建議知識 delivered/read 轉化偏低（其中一筆建議未送達、兩筆 read 為 0），內容相關性未證實，先作觀察；(3) 工作簿摘要截斷（≤120 字）使 A3／A4 邊界多次無法判定，屬復盤證據缺口，後續若改資料呈現須另走開發流程。
+- 本次四筆代表性能力歸因完成；全批工程分診的未查文字主張與舊停點依下節保留，未重掃已核實的計數與通知。
 
 ## 模式 C 的跨批核對
 
@@ -153,5 +192,5 @@ OpenCode 主控依模式 C 接手了 33 次原未解執行和 4 次對照。主�
 ## 收口邊界
 
 - 本批已依閘門 4 熔斷並向使用者回報；不消耗剩餘預算開新題或補位，不重跑同碼。
-- 本輪工作流文件、前輪模式 C 文件與歷史補登尚未提交；沒有變更工具、產品資產、預算或模型設定。Part B 尚未派發；任何新真實驗證、提交與推送均須依原授權與防空轉規則另行取得明確指示。
+- 本輪修復包已提交本機 `d88e14da`（未 push）；批次 `eval-pi-web-20261228-readfix-4web-25m` 已完成 4 次執行與清理，題庫批次表與本交接尚在工作區未提交。`seizure cipher` 未執行；任何新真實驗證、提交與推送均須依原授權與防空轉規則另行取得明確指示。
 - 前項工作流文件交付已由 `5c257b7a` 提交；保留其他會話的 `.handoff/`、`.devloop/` 資料與未提交差異。
