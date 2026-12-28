@@ -9,7 +9,7 @@
 - `release-profile.m1.example.json`：M1 開發用 profile（`m1-t1-dev`），引用 `pi.m1.example.json`。
 - `release-profile.deepseek.example.json`：DeepSeek 官方 API，引用 `pi.deepseek.example.json`。
 
-停用的相容欄位：`solverMode`、`solverProfile`、`reference`、`os` 在 schema 標記為 `deprecated`，沒有 runtime 效果。舊 profile 帶著它們仍可載入，新 profile 可全部省略；仍保留的只有格式檢查（`solverMode: m0` 拒絕、`m1` 須帶 `solverProfile`）。現有範例檔保留原欄位。
+停用的相容欄位：`solverMode`、`solverProfile`、`reference`、`os` 在 schema 標記為 `deprecated`，沒有 runtime 效果。舊 profile 帶著它們仍可載入，新 profile 可全部省略；仍保留的只有格式檢查（`solverMode: m0` 拒絕、`m1` 須帶 `solverProfile`）。五份現行範例（`eval-current`、`volcano-plan`、`volcano-coding`、`deepseek`、`m1`）已省略這些停用欄位；歷史凍結基線範例與兩份退役拒絕範例（`release-profile.example.json`、`release-profile.m1-bailian-deepseek-v4-flash.example.json`）保留原欄位供跨批對照與相容／拒絕驗證；`alibaba-batch-config.py --eval-tier current` 也不再寫入 `os`。
 
 三份分檔評估範例（smoke／standard／long）與 `eval-baseline` 共用其餘全部欄位（`pi`、`challenges`、`reference`、`learning`、`deployment`、`os`、M5／callback／batch 參數與 `solverClosureAfterModelCalls: 24`），只差 `profileId` 與四個預算數值；設計依據見[能力評估準備](../docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md) §2.2。`tests/manual/alibaba-batch-config.py --eval-tier {baseline,smoke,standard,long}` 使用相同數值，另可明選 `long-soft`（見下文 `eval-long-soft`）與 `current`（用自己的範本，見下文 `eval-current`）：
 

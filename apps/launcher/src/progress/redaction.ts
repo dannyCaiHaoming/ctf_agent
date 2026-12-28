@@ -99,8 +99,6 @@ export function summarizeToolArgs(tool: string, rawArgs: unknown, redactions: re
     case 'completion.request': summary = { challenge: safeString(args.challenge, redactions), version: safeString(args.version, redactions), result: safeString(args.result, redactions) }; break;
     case 'challenge.assign': summary = { role: safeString(args.role, redactions), challenge: safeString(args.challenge, redactions), version: safeString(args.version, redactions) ?? null, ...(Array.isArray(args.focus_ids) ? { focusIdsCount: args.focus_ids.length } : {}) }; break;
     case 'challenge.unassign': summary = { role: safeString(args.role, redactions) }; break;
-    case 'challenge.list': summary = {}; break;
-    case 'challenge.read': summary = { id: safeString(args.id, redactions), path: safeString(args.path, redactions), cursorPresent: args.cursor !== undefined }; break;
     case 'task.stop': summary = { taskId: safeString(args.task_id, redactions) }; break;
     case 'progress.read': summary = { limit: typeof args.limit === 'number' ? args.limit : null }; break;
     case 'progress.note': summary = { stage: safeString(args.stage, redactions), route: safeString(args.route, redactions),

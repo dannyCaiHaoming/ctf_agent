@@ -178,11 +178,14 @@ describe('V28 A2 alibaba-batch-config: the current tier uses its own template', 
     expect(bad?.passed).toBe(false);
     expect(asRecord(asArray(bad?.challenges)[0])).toMatchObject({ profile_loaded: false, gap: 'release_profile_load_failed' });
 
-    const own = ['profileId', 'pi', 'challenges', 'os'];
+    const own = ['profileId', 'pi', 'challenges'];
     const shared = (profile: Record<string, unknown>) => Object.fromEntries(Object.entries(profile).filter(([key]) => !own.includes(key)));
     expect(budgetOf(full.batch)).toEqual(exampleBudget());
     expect(shared(profileOf(full.batch))).toEqual(shared(example()));
     expect(Object.keys(profileOf(full.batch)).sort()).toEqual(Object.keys(example()).sort());
+    // The current template carries neither retired field, so the generator must not add `os` back.
+    expect(profileOf(full.batch)).not.toHaveProperty('os');
+    expect(profileOf(full.batch)).not.toHaveProperty('reference');
     expect('solverClosureAfterModelCalls' in budgetOf(full.batch)).toBe(false);
     const meta = metaOf(full.batch);
     expect(meta).toMatchObject({ evalTier: 'current', solverClosureAfterModelCalls: null, deadlineMs: exampleBudget().wallClockMs,

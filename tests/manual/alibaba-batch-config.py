@@ -1663,7 +1663,8 @@ def generate(
             profile['budget']['contextClosureMinOutputTokens'] = output_floor
         else:
             profile['budget'].pop('contextClosureMinOutputTokens', None)
-        profile['os'] = {'platform': platform_name}
+        if 'os' in profile:
+            profile['os'] = {'platform': platform_name}
         if pin:
             profile['deployment']['callback']['bindHost'] = pin['bindHost']
             profile['deployment']['callback']['advertiseHost'] = pin['advertiseHost']

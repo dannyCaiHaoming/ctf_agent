@@ -1,6 +1,5 @@
 // Role and tool capability tables, fixed hints and the denial contract (ControlDenied). Bottom layer: imports no other control/ file.
 import { isDeepStrictEqual } from 'node:util';
-import { INTAKE_TOOLS, IntakeRefused, checkMaterialPath, findChallenge } from '../intake-tools.js';
 import type { PreparedChallenge } from '../run-prep.js';
 import type { HttpTransportDiagnostics } from '../http-tools.js';
 import { MAX_CALLBACKS_CREATED_PER_CHALLENGE, MAX_CALLBACKS_CREATED_PER_RUN, MAX_CALLBACKS_CREATED_PER_SESSION, MAX_CALLBACKS_PER_CHALLENGE, MAX_CALLBACKS_PER_RUN, MAX_CALLBACKS_PER_SESSION, type CallbackArgCode } from '../callback-tools.js';
@@ -66,12 +65,6 @@ export function subagentWording(error: unknown): unknown {
   for (const [pattern, replacement] of SUBAGENT_WORDING) text = text.replace(pattern, replacement);
   return text === error.message.slice('denied: dispatch: '.length) ? error : new ControlDenied('dispatch', text);
 }
-
-/**
- * Legacy intake tools (E design section 4), no longer in MANAGED_TOOLS and so never registered for a model. INTAKE_BY_ID and checkIntake keep
- * history and direct host calls working: the engine reports a call under its tool id, the host executes it under its name.
- */
-export const INTAKE_BY_ID = new Map(INTAKE_TOOLS.map(name => [`ctf_${name.replaceAll('.', '_')}`, name]));
 
 /** C design section 3.2: fixed, static hints for codes whose only audience already holds the matching capability
  * (checkSolver gates `workspace.*`/`artifact.*` to CHALLENGE_ROLES before these codes can be thrown), so one
@@ -200,17 +193,6 @@ export type ChallengePhase = typeof CHALLENGE_PHASES[number];
 
 /** 判斷所需的呼叫者事實；policy 是最底層，只取結構上需要的欄位。 */
 type Caller = { readonly role: Role; readonly challengeId?: string };
-
-/** Both layers (tool.before and tool.execute) run this: role must be intake, the challenge must belong to this run. */
-export function checkIntake(challenges: PreparedChallenge[] | undefined, binding: Caller, name: string, rawArgs: unknown): Record<string, unknown> {
-  if (binding.role !== 'intake') throw new ControlDenied('tool not permitted', name);
-  const args = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
-  if (name === 'challenge.read') {
-    try { findChallenge(challenges ?? [], args.id); checkMaterialPath(args.path); } catch (error) { throw intakeRefusal(error); }
-  }
-  return args;
-}
-export function intakeRefusal(error: unknown): ControlDenied { return new ControlDenied(error instanceof IntakeRefused ? error.code : 'control error'); }
 
 export function checkProgress(binding: Caller, name: string): void {
   if (!['coordinator', 'recovery-critic'].includes(binding.role)) throw new ControlDenied('tool not permitted', name);

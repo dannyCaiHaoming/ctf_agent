@@ -5,7 +5,6 @@ import { classifyChildResult, unknownChildResult } from './child-result.js';
 // events here and obeys the reply. Every failure path is a denial; denial messages are fixed short codes and never
 // contain words the engine could classify as retryable.
 import { isModelAllowedByConfig, type NormalizedCompaction } from '@ctf/pi-bridge';
-import { INTAKE_TOOLS, listChallenges, readMaterial } from './intake-tools.js';
 import { HttpRefused } from './http-tools.js';
 import { HttpLedger } from './http-ledger.js';
 import type { TargetReachabilityChange, TargetUnreachableSnapshot } from './target-reachability.js';
@@ -16,7 +15,7 @@ import { ModelReliabilityTracker, continuationSaturated, effectiveModelReliabili
 import { validateWorkspaceArgsShape, WorkspaceRefused } from './workspace-tools.js';
 import { fingerprintJson, redactProgressText, summarizeToolArgs } from './progress-ledger.js';
 import { closingRoundMessage, exploreRoundMessage, type DecisionEndReason, type RoundMode } from './run-lifecycle.js';
-import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, SOLVER_CLOSURE_GRACE_EXHAUSTED, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, INTAKE_BY_ID, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES, checkIntake, intakeRefusal, checkProgress, checkSolver, waitLimit } from './control/policy.js';
+import { ROLES, PRODUCT_DISABLED_ROLES, PROCESS_CLOSURE_TOOLS, STATIC_ANALYST_DEFAULT_MAX_CALLS, STATIC_ANALYST_CAP_EXHAUSTED, SOLVER_CLOSURE_GRACE_EXHAUSTED, NATIVE_TOOL_ROLES, isDispatchTool, normalizeNativeToolArgs, subagentWording, CRITIC_SETTLED_READ_GENERIC_HINT, ControlDenied, SOLVER_TOOLS, EXPERIENCE_TOOLS, PROGRESS_TOOLS, MANAGED_TOOLS, SOLVER_CLOSURE_GRACE_DENIAL, STATIC_ANALYST_CAP_DENIAL, isAsyncJob, STOP_BLOCKERS, CHALLENGE_PHASES, checkProgress, checkSolver, waitLimit } from './control/policy.js';
 import { summarizeUsage, FAMILY_FINGERPRINT_VERSION, familyFingerprint, SALVAGE_LINE_MAX_BYTES, formatSalvageLine, parseCompletionNotice, localStopFor, STOP_READINESS_IDS_MAX, STOP_READINESS_CLOSED_QUESTIONS_MAX,  compactChannels } from './control/execution-facts.js';
 import { VERIFIER_TARGET_MAX_BYTES, candidatePreview, fitVerificationTarget, CRITIC_HISTORY_MAX_BYTES, buildCriticHistory, fitCriticHistory, CRITIC_ARTIFACT_PAGE_BYTES, sanitizeCriticArtifactText, HOST_FACTS_MAX_BYTES } from './control/projections.js';
 import { UsageLedger } from './control/usage-ledger.js';
@@ -663,8 +662,6 @@ export class ControlService {
       const jobs = managed === 'job.run' ? { remainingJobs: this.ledger.checkToolJobs(binding) } : {};
       return { allowed: true, ...jobs, rpcTimeoutMs: waitLimit(this.options.budget, binding, managed, (body.args ?? {}) as Record<string, unknown>) + 5000 };
     }
-    const intake = INTAKE_BY_ID.get(tool);
-    if (intake) { checkIntake(this.options.challenges, binding, intake, body.args); return { allowed: true }; }
     const allowed = Object.hasOwn(NATIVE_TOOL_ROLES, tool) && NATIVE_TOOL_ROLES[tool]!.includes(binding.role);
     if (!allowed) throw new ControlDenied('tool not permitted', tool);
     const args = normalizeNativeToolArgs(tool, body.args);
@@ -757,19 +754,7 @@ export class ControlService {
     if(name==='verification.read') return readVerification(this.port, binding, body, signal);
     if(name==='completion.request') return requestCompletion(this.port, binding, body, signal);
     if (SOLVER_TOOLS.includes(name)) return this.prepareSolver(binding, name, body.args, body.callID, signal);
-    if (!INTAKE_TOOLS.includes(name)) throw new ControlDenied('no managed tools');
-    const args = checkIntake(this.options.challenges, binding, name, body.args);
-    const challenges = this.options.challenges ?? [];
-    if (name === 'challenge.list') return listChallenges(
-      challenges,
-      c => this.collaborators.completions.status(this.options.runId ?? 'run', c.id, this.options.completionJudges?.[c.id]),
-      {
-        deployment: { mode: this.settings.deployment.mode, ...(this.settings.deployment.route ? { route: this.settings.deployment.route } : {}) },
-        // V19 Batch 4b (A4): challenge.list intentionally keeps callback: availability(); capabilities live in intake, progress.read, state and snapshots.
-        callback: this.collaborators.callbacks.availability()
-      }
-    );
-    return { execute: async () => { try { return await readMaterial(challenges, args); } catch (error) { throw intakeRefusal(error); } } };
+    throw new ControlDenied('no managed tools');
   }
 
   /** V18 WP-P1 (MF-08): read-only channel facts; see ControlFacts. */

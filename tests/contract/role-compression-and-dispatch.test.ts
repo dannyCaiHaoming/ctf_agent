@@ -9,7 +9,6 @@ import { type ControlService, PRODUCT_DISABLED_ROLES, ROLES, formatSalvageLine, 
 import { CompletionRequests, type CompletionJudge, type SubmissionLimits } from '../../apps/launcher/src/completion-tools.js';
 import { extractDisabledRoles, START_MESSAGE } from '../../apps/launcher/src/launch.js';
 import { prepareRun } from '../../apps/launcher/src/run-prep.js';
-import { readMaterial } from '../../apps/launcher/src/intake-tools.js';
 import { startControlRpc } from '../../apps/launcher/src/control-rpc.js';
 import { agentPermission, readProductConfig } from './helpers/pi-contract-harness.js';
 import { createExtensionHarness } from './helpers/pi-extension-test-harness.js';
@@ -584,8 +583,6 @@ async function teamFixture() {
 // Missing first-bind preparation or a common work root breaks real E materials and session isolation.
 it('E prepareRun binds the real materials and prepares separate work before first admission', async () => {
   const { c, dir, challenges, bind, execute } = await teamFixture();
-  await bind('intake', 'intake');
-  expect(await execute('intake', 'challenge.list')).toMatchObject({ challenges: [{ id: 'X' }] });
   await bind('solver', 'domain-solver'); await bind('engineer', 'engineer');
   expect(challenges[0]!.materialsDir).toBe(join(dir, 'workspace/X/materials'));
   for (const id of ['solver', 'engineer']) {
@@ -602,23 +599,19 @@ it('E prepareRun binds the real materials and prepares separate work before firs
   for (const path of ['materials/statement.md', 'published/fake.txt']) await expect(execute('engineer', 'workspace.write', { path, content: 'no' })).rejects.toThrow();
 });
 
-// Divergent page/cursor/binary handling would make Intake and Solver see different pinned evidence.
-it('E and G read the same UTF-8 pages and binary signature and reject escaping links', async () => {
+// Wrong page, cursor or binary handling would give the Solver different evidence than what run preparation pinned.
+it('workspace.read rebuilds the pinned UTF-8 pages, reports the binary signature and rejects escaping links', async () => {
   const { dir, challenges, bind, execute } = await teamFixture(); await bind('solver', 'domain-solver');
-  for (const path of ['statement.md', 'binary.bin']) {
-    let cursor: string | undefined;
-    do {
-      const e = await readMaterial(challenges, { id: 'X', path, cursor });
-      const g = await execute('solver', 'workspace.read', { path: `materials/${path}`, cursor }) as Record<string, unknown>;
-      const { id: _id, path: _path, ...expected } = e;
-      expect(g).toEqual({ path: `materials/${path}`, ...expected });
-      cursor = 'nextCursor' in e ? e.nextCursor ?? undefined : undefined;
-    } while (cursor);
-  }
-  await expect(readMaterial(challenges, { id: 'X', path: 'statement.md', cursor: '32768' })).rejects.toThrow('cursor');
+  let text = '', cursor: string | undefined, pages = 0, done = false;
+  do {
+    const page = await execute('solver', 'workspace.read', { path: 'materials/statement.md', cursor }) as { text: string; nextCursor: string | null; done: boolean };
+    text += page.text; pages++; done = page.done; cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  expect(pages).toBeGreaterThan(1); expect(done).toBe(true);
+  expect(text).toBe('a'.repeat(32767) + '界'.repeat(20));
+  expect(await execute('solver', 'workspace.read', { path: 'materials/binary.bin' })).toMatchObject({ binary: true, size: 9, signature: '00ff010203040506' });
   await expect(execute('solver', 'workspace.read', { path: 'materials/statement.md', cursor: '32768' })).rejects.toThrow('cursor');
   await symlink(join(dir, 'binary.bin'), join(challenges[0]!.materialsDir, 'escape'));
-  await expect(readMaterial(challenges, { id: 'X', path: 'escape' })).rejects.toThrow('material path');
   await expect(execute('solver', 'workspace.read', { path: 'materials/escape' })).rejects.toThrow('workspace path');
 });
 

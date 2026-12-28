@@ -908,3 +908,62 @@ describe('V18 candidate readiness',()=>{
   } finally {resume.release();spy.mockRestore();}
  });
 });
+
+// ---------------------------------------------------------------- job 輸出完整性：脫離行程組的子行程仍持有管線
+// 脫離的子行程把主行程的某個輸出 fd 多持有 30 秒，主行程照常 exit 0：該串流在收尾寬限內讀不到 EOF，
+// 位元組數沒超過上限也不代表宿主拿到了完整輸出。
+const HOLDER_PID_FILE='holder.pid';
+const HELD_OUTPUT=Buffer.from([0xe6,0x97,0x97,0x7b,0xc3,0xa9,0x7d,0,255]);
+const holderScript=(fd:1|2)=>`process.stdout.write(Buffer.from([${[...HELD_OUTPUT]}]));`+
+ `const c=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>process.stdout.write("LATE"),30000)'],{detached:true,stdio:${fd===1?"['ignore',1,'ignore']":"['ignore','ignore',2]"}});`+
+ `require('node:fs').writeFileSync('${HOLDER_PID_FILE}',String(c.pid));c.unref();`;
+// PID 檔由 job 自己寫出，清理時才讀；要在啟動 job 之前登記，斷言中途失敗也不留下子行程。
+function killHolderOnCleanup(pidFile:string){temp.register(async()=>{
+ try{const pid=Number(await readFile(pidFile,'utf8'));
+  // 空檔會讓 Number 得 0，而 kill(0) 會打到整個行程組，必須先擋掉。
+  if(Number.isSafeInteger(pid)&&pid>1)process.kill(pid,'SIGKILL');}
+ catch(error){const code=(error as NodeJS.ErrnoException).code;if(code!=='ENOENT'&&code!=='ESRCH')throw error;}
+});}
+async function verifierHolderJob(fd:1|2){
+ const f=await createCandidatePackageFixture(temp);const p=await f.exec('engineer','package.publish',f.args);await f.bind('verifier','verifier','X',p.version);const prep=await f.exec('verifier','package.prepare');
+ killHolderOnCleanup(join(f.root,'X/work/verifier',prep.directory,HOLDER_PID_FILE));
+ const j=await f.exec('verifier','job.run',{preparation:prep.preparation,argv:[process.execPath,'-e',holderScript(fd)],timeout_ms:5000});
+ expect(j).toMatchObject({state:'exited',exitCode:0,reapIncomplete:false});
+ const snapshot=(stream:'stdout'|'stderr')=>internalsOf(f.s).jobs.outputSnapshot({sessionId:'verifier',challengeId:'X'},j.job,stream);
+ return {...f,j,snapshot};
+}
+describe('job output completeness with a detached holder',()=>{
+ it('a necessary stdout that never reached EOF cannot verify',async()=>{
+  const f=await verifierHolderJob(1);
+  expect(f.snapshot('stdout').bytes).toEqual(HELD_OUTPUT);
+  expect.soft(f.snapshot('stdout').complete).toBe(false);expect.soft(f.snapshot('stderr').complete).toBe(true);
+  await f.exec('verifier','verification.report',report(f.j.job));
+  const stored=f.s.verificationResultSnapshot()[0]!;expect(stored.hostChecks.candidateEqual).toBe(true);
+  expect.soft(stored.evidence[0]!.originalComplete).toBe(false);
+  expect.soft(stored.hostChecks.blockers).toContain('necessary source incomplete or unknown');
+  expect.soft(stored.effectiveJudgment).toBe('inconclusive');
+ });
+ it('a fixed artifact of such a stdout stays incomplete and cannot carry an audit',async()=>{
+  const f=await createCandidatePackageFixture(temp);
+  killHolderOnCleanup(join(f.root,'X/work/domain-solver',HOLDER_PID_FILE));
+  const j=await f.exec('domain-solver','job.run',{argv:[process.execPath,'-e',holderScript(1)],timeout_ms:5000});
+  expect(j).toMatchObject({state:'exited',exitCode:0,reapIncomplete:false});
+  const publication=await f.exec('domain-solver','artifact.publish',{source:'job',job:j.job,stream:'stdout'});
+  expect.soft(publication.originalComplete).toBe(false);
+  const p=await f.exec('engineer','package.publish',f.args);await f.bind('verifier','verifier','X',p.version);
+  await f.exec('verifier','verification.report',{judgment:'verified',mode:'evidence_audit',rationale:'Audit the fixed output of the Solver job',sourceFlow:'Inspect the published job stdout',
+   evidence:[{kind:'artifact',ref:publication.ref,necessary:true,context:'Whole fixed stdout of the Solver job'}]});
+  const stored=f.s.verificationResultSnapshot()[0]!;
+  expect.soft(stored.evidence[0]!.originalComplete).toBe(false);
+  expect.soft(stored.hostChecks.blockers).toContain('necessary source incomplete or unknown');
+  expect.soft(stored.effectiveJudgment).toBe('inconclusive');
+ });
+ it('a holder on a nonnecessary stderr leaves the complete stdout conclusion verified',async()=>{
+  const f=await verifierHolderJob(2);const a=report(f.j.job);
+  a.evidence.push({kind:'job',job:f.j.job,stream:'stderr',necessary:false,context:'Diagnostic stream; the conclusion uses stdout only'});
+  await f.exec('verifier','verification.report',a);
+  const stored=f.s.verificationResultSnapshot()[0]!;
+  expect(stored.evidence.map(e=>e.originalComplete)).toEqual([true,false]);
+  expect(stored.effectiveJudgment).toBe('verified');
+ });
+});

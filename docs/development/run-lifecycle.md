@@ -320,7 +320,7 @@ Run 目錄大致長這樣：
 
 `tool.before` 先做 cheap precheck：角色能否用這個工具、參數形狀、目前 job／HTTP 限額等，但不消耗資源。`tool.execute` 才在 `serial()` 裡真正登記：
 
-- `executeManaged()` 路由 experience/recon、progress、task.stop、challenge.assign/unassign、verification.read、completion.request 與 intake 工具；task.stop 與 intake 留在 facade，其餘 handler 在 [`control/tools/`](../../apps/launcher/src/control/tools/) 的 `experience.ts`（含 `recon-export.ts`）、`progress.ts`、`assignment.ts`、`completion.ts`；
+- `executeManaged()` 路由 experience/recon、progress、task.stop、challenge.assign/unassign、verification.read、completion.request；task.stop 留在 facade，其餘 handler 在 [`control/tools/`](../../apps/launcher/src/control/tools/) 的 `experience.ts`（含 `recon-export.ts`）、`progress.ts`、`assignment.ts`、`completion.ts`；
 - `prepareSolver()` 處理 workspace、http、callback、job、artifact、package、verification.report 等工具：先在佇列內向 `ResourceLedger` 登記不可重複的 call、計算 deadline／限額／audit，再回傳 `{ execute }` 讓真正的 I/O 在佇列外跑（執行段是 [`control/tools/solver-tools.ts`](../../apps/launcher/src/control/tools/solver-tools.ts) 的 `runSolverTool()`）；
 - 工具結束由 `ResourceLedger.settleResource()` 記錄 `tool.settled`、捕獲輸出、必要時對 solver 停滯 streak 計數；
 - 背景 job／被動 callback 是唯一可能跨工具呼叫存活的資源，收尾與 `stopAll()` 會另行取消或清理。
@@ -396,5 +396,5 @@ Run 目錄大致長這樣：
 6. **題後學習未經真實供應商驗證。** 模型層的取樣參數（例如 `pi.m1.example.json` 的 `temperature`）套用到學習，求解時的壓縮摘要請求也套用（模型層 `samplingParams` 對該模型的每個請求生效）。學習預算只計 input、output、reasoning tokens，快取讀寫 tokens 不計入（與解題預算同口徑）。學習的 `delivery_failed`（受理後投遞失敗）只用替身 Worker 測過；真實 Worker 測的是供應商不回應時在學習期限收束。
 7. **控制面沒有結構化拒絕碼。** 完成通知等分支靠整句比對 `denied: ...` 字串；對不上時按一般失敗處理（fail closed）。加上 `code` 欄位延後處理。
 8. **無模型測試只證明工程鏈路**（含 loopback 模擬供應商），不證明真實供應商的線協議、延遲或解題能力。
-9. **高負載時全量測試偶發 `verification comparison range` 失敗；另有 job 輸出不完整卻標為完整的缺陷。** 偶發失敗已確認一種原因：`verification-and-completion` 測試夾具的 job 超過 5 秒逾時被終止、沒有輸出，驗證報告的位元組範圍就越界（強制逾時可重現；夾具現在先斷言 job 正常結束）。產品側另外確認：[`job-tools.ts`](../../apps/launcher/src/job-tools.ts) 的 `finish()` 最多等 500 ms 收串流；`outputSnapshot` 的 `complete` 只看「未截斷且正常結束」，沒有納入串流的 `inputComplete`，`reapIncomplete` 又只依行程組判定。子行程以 `setsid` 脫離行程組、仍持有 stdout 時，之後寫出的內容會遺失，輸出仍標 `complete`（本機以無害命令重現）。[`verification-results.ts`](../../apps/launcher/src/verification-results.ts) 依賴 `originalComplete` 擋必要證據，因此可能放行不完整的證據。此缺陷遷移前就存在、非 Pi 遷移引入，尚未修復，另立後續工作包；它與上述偶發失敗是否有關尚未證實。
+9. **高負載時全量測試偶發 `verification comparison range` 失敗；job 輸出完整性只修了宿主路徑。** 偶發失敗已確認一種原因：`verification-and-completion` 測試夾具的 job 超過 5 秒逾時被終止、沒有輸出，驗證報告的位元組範圍就越界（強制逾時可重現；夾具現在先斷言 job 正常結束）。另一缺陷是子行程以 `setsid` 脫離行程組、仍持有 stdout 時輸出仍標 `complete`，可能放行不完整的必要證據；**宿主 job 路徑已修復**：[`job-tools.ts`](../../apps/launcher/src/job-tools.ts) 的 `outputSnapshot` 納入串流的 `inputComplete`，`finish()` 並銷毀未達 EOF 的父行程端讀取管線，脫離的行程之後寫入會收到 `EPIPE`。限制仍在：`reapIncomplete` 只依行程組判定，脫離的行程不會被終止；預設容器路徑（`docker exec`）的 `readableEnded` 只證明本機 docker 客戶端關閉了管線，容器內行程脫離行程組的情況未實測驗證。此缺陷與上述偶發失敗是否有關尚未證實。
 10. **父會話仍可能收到兩則背景通知。** 宿主喚醒先到、引擎的失敗通知後到時，控制面把後者當伴隨通知配對一次（沿用 V15 的相容行為）：不重複記帳、不改執行狀態，但引擎那則訊息仍會進父會話。要只留一則需另案收斂。

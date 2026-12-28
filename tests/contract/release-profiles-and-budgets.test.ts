@@ -1061,6 +1061,35 @@ describe('V27: frozen historical profiles and usable shipped examples', () => {
     expect(validate(schema, raw)).toEqual([]);
     await expect(loadReleaseProfile(join(REPO, 'config', name))).resolves.toMatchObject({ profileId: raw.profileId, budget: raw.budget });
   });
+
+  it.each(['eval-current', 'volcano-plan', 'volcano-coding', 'deepseek', 'm1'])('the current example %s omits the retired compatibility fields', name => {
+    const example = readJson(examplePath(name));
+    for (const key of ['solverMode', 'solverProfile', 'reference', 'os']) expect(example, key).not.toHaveProperty(key);
+  });
+});
+
+describe('release profiles that still carry the retired compatibility fields', () => {
+  const base = { profileId: 'synthetic-compat', pi: { configPath: 'pi.json' }, budget: { wallClockMs: 60_000, maxSteps: 1, maxToolJobs: 1, maxObservableTokens: 1_000 } };
+  const solverProfile = { promptTemplateVersion: 'pi-t1/v1', toolManifestVersion: 'ctf-managed-t1/v1' };
+  const load = (profile: Record<string, unknown>) => {
+    const file = join(temp.tempDir('compat-profile-'), 'profile.json');
+    writeFileSync(file, JSON.stringify(profile));
+    return loadReleaseProfile(file);
+  };
+
+  it('accepts a legacy m1 profile with solverProfile, reference and os, in the schema and the loader', async () => {
+    const legacy = { ...base, solverMode: 'm1', solverProfile, reference: { enabled: false }, os: { platform: 'linux' } };
+    expect(validate(schema, legacy)).toEqual([]);
+    await expect(load(legacy)).resolves.toMatchObject({ solverMode: 'm1', solverProfile, reference: { enabled: false }, os: { platform: 'linux' } });
+  });
+
+  it.each([
+    ['m1 without solverProfile', { solverMode: 'm1' }, 'M1 solverProfile is required'],
+    ['m1 with an unknown solverProfile key', { solverMode: 'm1', solverProfile: { ...solverProfile, extra: 'x' } }, 'invalid M1 solverProfile versions'],
+    ['m0 without model', { solverMode: 'm0' }, 'direct-provider profiles are retired']
+  ])('the loader refuses %s', async (_name, extra, message) => {
+    await expect(load({ ...base, ...extra })).rejects.toThrow(message);
+  });
 });
 
 describe('V27: eval-current enables the implemented capabilities', () => {
@@ -1077,7 +1106,11 @@ describe('V27: eval-current enables the implemented capabilities', () => {
   it('shares the four main limits and every non-budget field with eval-primary, and turns each capability group on', async () => {
     const current = read(), primary = readJson(examplePath('eval-primary'));
     for (const key of BUDGET_KEYS) expect(current.budget[key], key).toBe(primary.budget[key]);
-    expect({ ...current, profileId: primary.profileId, budget: primary.budget }).toEqual(primary);
+    // eval-current 省略停用的相容欄位；凍結的 eval-primary 保留原值，先鎖住它再比對其餘欄位。
+    expect(primary.reference).toEqual({ enabled: false });
+    expect(primary.os).toEqual({ platform: 'linux' });
+    const { reference: _reference, os: _os, ...primaryShared } = primary;
+    expect({ ...current, profileId: primary.profileId, budget: primary.budget }).toEqual(primaryShared);
     expect(current.profileId).toBe('eval-current-local-docker');
     const { budget } = await loadReleaseProfile(join(REPO, examplePath('eval-current')));
     for (const key of [...V14_FIELDS, ...V4A_FIELDS, ...V22_FIELDS, ...V18_FIELDS.filter(k => k !== 'roleMaxOutputTokens'), 'contextClosureMinOutputTokens']) expect(budget, key).toHaveProperty(key);

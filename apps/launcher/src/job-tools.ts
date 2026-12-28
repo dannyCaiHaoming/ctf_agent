@@ -287,7 +287,8 @@ export class JobManager {
     if(!job.settled || job.reapIncomplete) throw new JobRefused('job not settled');
     const stream=which==='stdout'?job.stdout:which==='stderr'?job.stderr:undefined;
     if(!stream) throw new JobRefused('stream');
-    return {bytes:Buffer.concat(stream.chunks),complete:!stream.truncated && job.state==='exited',state:job.state};
+    // 串流未達 EOF（例如脫離行程組的子行程在收尾寬限後仍持有管線）時，即使未達位元組上限也不可標為完整。
+    return {bytes:Buffer.concat(stream.chunks),complete:stream.inputComplete && !stream.truncated && job.state==='exited',state:job.state};
   }
 
   /** V14: the same settled, fully reaped output for a host reader that holds only the recorded owner of the job, not a session binding. */
@@ -424,6 +425,9 @@ export class JobManager {
     const failedToStart = job.state === 'failed_to_start';
     job.stdout.inputComplete = failedToStart || job.child.stdout!.readableEnded;
     job.stderr.inputComplete = failedToStart || job.child.stderr!.readableEnded;
+    // 銷毀未達 EOF 的讀取端以釋放父行程端 fd；脫離行程組的子行程之後再寫入該管線會收到 EPIPE。
+    if (!job.stdout.inputComplete) job.child.stdout?.destroy();
+    if (!job.stderr.inputComplete) job.child.stderr?.destroy();
     closeStream(job.stdout);
     closeStream(job.stderr);
     job.settled = true;

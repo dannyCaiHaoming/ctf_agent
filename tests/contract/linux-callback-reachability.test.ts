@@ -123,18 +123,15 @@ async function linuxControl(deployment: unknown, budget: Record<string, unknown>
 const HEADER = '[CTF investigation context]\n';
 
 describe('ControlService read entries', () => {
-  it('shows advertiseScope through progress.read, challenge.list and the Coordinator intake summary', async () => {
+  it('shows advertiseScope through progress.read and the Coordinator intake summary', async () => {
     for (const [callback, scope] of [
       [local({ bindHost: '127.0.0.1' }), 'loopback'],
       [local({ bindHost: '0.0.0.0', advertiseHost: '192.0.2.10' }), 'address'],
       [local({ bindHost: '172.20.0.1', advertiseHost: '172.20.0.1', returnPath: 'verified' }), 'address']
     ] as const) {
-      const { service, bindChild, exec } = await linuxControl({ mode: 'local-docker', callback });
+      const { service, exec } = await linuxControl({ mode: 'local-docker', callback });
       const digest = await exec('root', 'progress.read', { limit: 5 }) as { callback: Record<string, unknown> };
       expect(digest.callback).toMatchObject({ status: 'available', backend: 'local-listener', advertiseScope: scope });
-      await bindChild('in', 'intake');
-      const listed = await exec('in', 'challenge.list') as { callback: Record<string, unknown> };
-      expect(listed.callback).toEqual(digest.callback);
       const prepared = await service.handle('root', 'context.prepare', { placement: 'chat.message', messageID: 'm1' }) as { text: string };
       expect(prepared.text.startsWith(HEADER)).toBe(true);
       const projection = JSON.parse(prepared.text.slice(HEADER.length)) as { intake: { callback: Record<string, unknown> } };

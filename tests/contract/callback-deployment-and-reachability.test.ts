@@ -30,6 +30,7 @@ import type { StartManagedPiOptions } from '@ctf/pi-bridge';
 import { managedToolId } from '../../apps/pi-extension/src/index.js';
 import { schemaKeys } from './helpers/pi-contract-harness.js';
 import { controlEndpoint, controlRpc, fakeManagedPi } from './helpers/pi-launch-fixture.js';
+import { parseContext } from './helpers/control-service-harness.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 import {
   RecordingCallbackBackend, createControlFixture, freePort, hasOpenssl, listenHttp, listenHttps, postControl, realTempDir, selfSignedTls,
@@ -478,7 +479,7 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
       [{ policy: 'allowed', backend: 'local-listener', bindHost: '127.0.0.1', returnPath: 'unknown' }, { status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: 'loopback', allowRespond: false, httpStatic: false }]
     ] as const;
     for (const [callback, expected] of cases) {
-      const { dispatch: bindChild, exec } = await dualControl({
+      const { dispatch: bindChild, exec, execute } = await dualControl({
         challenges: [{ id: 'web' }],
         deployment: { mode: 'local-docker', callback }
       });
@@ -492,7 +493,7 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
         expect(digest).not.toHaveProperty('totalEvents');
         expect(digest).not.toHaveProperty('activeChannels');
       }
-      await expect(exec('critic', 'challenge.list')).rejects.toThrow('tool not permitted');
+      await expect(execute('critic', 'challenge.list')).rejects.toThrow('denied: no managed tools');
     }
   });
 
@@ -502,14 +503,16 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
       ['disabled', 'unconfigured', 'denied: callback unconfigured'],
       ['prohibited', 'prohibited', 'denied: callback prohibited']
     ] as const) {
-      const { dispatch: bindChild, exec } = await dualControl({
+      const { service, dispatch: bindChild, exec } = await dualControl({
         challenges: [{ id: 'web', target: { protocol: 'http', url: srv.origin } }],
         deployment: { mode: 'remote-competition', route: 'vpn', callback: { policy } }
       });
-      await bindChild('in', 'intake');
-      const listed = await exec('in', 'challenge.list') as Record<string, unknown>;
-      expect(listed.deployment).toEqual({ mode: 'remote-competition', route: 'vpn' });
-      expect(listed.callback).toEqual({ status: expectedStatus, returnPath: 'not_applicable', backend: null });
+      const projected = await service.handle('root', 'context.prepare', { placement: 'chat.message', messageID: 'm-degrade' }) as { text: string };
+      const { intake } = parseContext(projected.text);
+      const callback = { status: expectedStatus, returnPath: 'not_applicable', backend: null };
+      expect(intake.deployment).toEqual({ mode: 'remote-competition', route: 'vpn' });
+      expect(intake.callback).toEqual(callback);
+      expect((await exec('root', 'progress.read', { limit: 5 }) as { callback: unknown }).callback).toEqual(callback);
 
       await bindChild('ds', 'domain-solver', 'web');
       await expect(exec('ds', 'callback.create', { protocol: 'http' })).rejects.toThrow(code);
@@ -528,10 +531,6 @@ describe('tier-1 passive callback tools (policy, HTTP/TCP, caps, permissions, cl
       redactions: [CONTROL_SECRET],
       maxConcurrentSolversPerChallenge: 0
     });
-
-    await bindChild('in', 'intake');
-    const listed = await exec('in', 'challenge.list') as { callback: unknown };
-    expect(listed.callback).toEqual({ status: 'available', returnPath: 'unknown', backend: 'local-listener', advertiseScope: 'loopback', allowRespond: false, httpStatic: false });
 
     await bindChild('ds1', 'domain-solver', 'c1');
     await bindChild('ds2', 'domain-solver', 'c1');
@@ -791,7 +790,7 @@ async function capControl(deployment: unknown, budget: Record<string, unknown>) 
 }
 
 describe('CAP-1 ControlService read entries', () => {
-  it('projects the same callback truth through intake, progress.read, challenge.list and domain-solver context.prepare', async () => {
+  it('projects the same callback truth through the Coordinator intake, progress.read and domain-solver context.prepare', async () => {
     const cases = [
       [{ allowCallbackRespond: true, allowCallbackHttpStatic: true }, { allowRespond: true, httpStatic: true }],
       [{ allowCallbackRespond: true }, { allowRespond: true, httpStatic: false }],
@@ -804,9 +803,6 @@ describe('CAP-1 ControlService read entries', () => {
       const { service, dispatch: bindChild, exec, prepare } = await capControl({ mode: 'local-docker', callback: local }, budget);
       const digest = await exec('root', 'progress.read', { limit: 5 }) as { callback: unknown };
       expect(digest.callback, label).toEqual(expected);
-      await bindChild('in', 'intake');
-      const listed = await exec('in', 'challenge.list') as { callback: unknown };
-      expect(listed.callback, label).toEqual(expected);
       const intake = await prepare('root', { placement: 'chat.message', messageID: 'm-root' });
       expect(intake.body.intake.callback, label).toEqual(expected);
       await bindChild('ds', 'domain-solver', 'web');

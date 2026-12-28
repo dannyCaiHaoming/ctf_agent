@@ -22,7 +22,7 @@ export function readProgress(control: ProgressHost, binding: Binding, body: Reco
   const callbackCapabilities = control.callbacks.capabilitySnapshot();
   const reply = {...progressDigest(control.audit, { runId: control.options.runId ?? 'run', redactions: control.options.redactions, limit: typeof args.limit === 'number' ? args.limit : undefined,
     usage: { ...control.usageSnapshot().total } }),completion:{challenges:(control.options.challenges??[]).map(c=>control.completions.status(control.options.runId??'run',c.id,control.options.completionJudges?.[c.id])),budget:{admittedModelCalls:control.admitted,maxModelCalls:control.options.budget.maxModelCalls,observedTokens:control.observed,maxObservableTokens:control.options.budget.maxObservableTokens,deadline:control.options.expiresAt,stopped:control.stopReason??null,...jobBudget}},callback:control.callbacks.availability(),
-    // V19 Batch 4b (A4): protocol capabilities only when non-null; challenge.list intentionally keeps callback: availability().
+    // V19 Batch 4b (A4): protocol capabilities only when non-null.
     ...(callbackCapabilities?{callbackCapabilities}:{}),
     httpBounds:control.httpBounds(),...(prefetchedMounts.length?{prefetchedMounts}:{}),callbackUsage:control.auditView.callbackUsage(),timeReserve:timeReserve??{configured:false,active:false},channels:control.progressChannels(binding),phase:Object.fromEntries((control.options.challenges??[]).map(c=>[c.id,control.challengePhase(c.id)])),...(control.options.budget.allowCriticSettledOutputRead===true?{criticSettledOutputRead:true}:{})};
   // r34: the same per-challenge hint challenge.assign carries, so a resumed Solver's undelivered references stay visible to the Coordinator.
