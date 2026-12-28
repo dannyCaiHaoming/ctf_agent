@@ -1059,3 +1059,64 @@ describe('V22 §3.3: reasoning phases, late terminals and the reasoning timeout'
     expect(call(fresh)).toMatchObject({ outcome: 'completed', observedUsage: { input: 3 } });
   });
 });
+
+describe('roleReasoningTimeoutMs: per-role override of the reasoning limit', () => {
+  const ROLES = { 'recovery-critic': 120_000 } as const, ROOT = { rootSessionId: 'root' };
+  const begin = (t: ModelReliabilityTracker, admitNo: number, role: string, sessionID: string, now = 0) =>
+    t.start({ admitNo, sessionID, role, provider: 'mock', model: 'mock-model', userMessageID: `u${admitNo}` }, now);
+  const reasoning = (t: ModelReliabilityTracker, now: number, admitNo: number, sessionID: string) =>
+    t.event(sessionID, parseModelEvent({ kind: 'stream_phase', phase: 'reasoning', admitNo, attempt: 0 })!, now);
+  const output = (t: ModelReliabilityTracker, now: number, admitNo: number, sessionID: string) =>
+    t.event(sessionID, parseModelEvent({ kind: 'stream_activity', partType: 'delta', admitNo, attempt: 0 })!, now);
+
+  it.each([['lower', 240_000, 120_000], ['higher', 100_000, 300_000]])('a %s role limit replaces the global one for that role only', (_name, global, own) => {
+    const t = new ModelReliabilityTracker(effectiveModelReliability({ modelReasoningTimeoutMs: global, roleReasoningTimeoutMs: { 'recovery-critic': own } }));
+    begin(t, 1, 'domain-solver', 'solver'); begin(t, 2, 'recovery-critic', 'critic');
+    reasoning(t, 0, 1, 'solver'); reasoning(t, 0, 2, 'critic');
+    const order = own < global ? [['critic', own, 2], ['solver', global, 1]] as const : [['solver', global, 1], ['critic', own, 2]] as const;
+    for (const [sessionID, at, admitNo] of order) {
+      expect(t.checkDetailed({}, at - 1, ROOT), sessionID).toBeUndefined();
+      expect(t.checkDetailed({}, at, ROOT), sessionID).toEqual({ action: 'isolate_child', reason: 'model_stream_stalled', sessionID, admitNo });
+      expect(call(t, admitNo)).toMatchObject({ outcome: 'stream_stalled', timeoutSource: 'reasoning_timeout' });
+    }
+  });
+
+  it('alone it limits the listed roles only, and identified output still stops their clock', () => {
+    const t = new ModelReliabilityTracker(effectiveModelReliability({ roleReasoningTimeoutMs: ROLES }));
+    expect(t.enabled).toBe(true);
+    begin(t, 1, 'domain-solver', 'solver'); begin(t, 2, 'recovery-critic', 'critic'); begin(t, 3, 'recovery-critic', 'answered');
+    for (const [admitNo, sessionID] of [[1, 'solver'], [2, 'critic'], [3, 'answered']] as const) reasoning(t, 0, admitNo, sessionID);
+    output(t, 50, 1, 'solver'); output(t, 50, 3, 'answered');
+    expect(call(t, 3).nonReasoningFirstAt).toBe(50);
+    expect(call(t, 1)).not.toHaveProperty('nonReasoningFirstAt'); // No limit applies to this role, so no second witness is kept.
+    expect(t.checkDetailed({}, 10_000_000, ROOT)).toMatchObject({ action: 'isolate_child', sessionID: 'critic' });
+    expect(t.checkDetailed({}, 10_000_001, ROOT)).toBeUndefined();
+  });
+
+  it('an abort at a role limit is attributed as a reasoning timeout for that role only', () => {
+    const abort = (role: string) => {
+      const t = new ModelReliabilityTracker(effectiveModelReliability({ modelReasoningTimeoutMs: 240_000, roleReasoningTimeoutMs: ROLES }));
+      begin(t, 1, role, 'root'); reasoning(t, 100, 1, 'root');
+      t.event('root', parseModelEvent({ kind: 'session_error', errorName: 'MessageAbortedError' })!, 120_100);
+      return { reason: t.check({}, 120_100), record: call(t) };
+    };
+    expect(abort('recovery-critic')).toMatchObject({ reason: 'model_stream_stalled', record: { timeoutSource: 'reasoning_timeout' } });
+    expect(abort('domain-solver')).toMatchObject({ reason: undefined, record: { outcome: 'cancelled', timeoutSource: 'none' } });
+  });
+
+  it('child hits are isolated within the allowance and stop the run beyond it', () => {
+    const t = new ModelReliabilityTracker(effectiveModelReliability({ roleReasoningTimeoutMs: ROLES, maxChildReliabilityStops: 1 }));
+    const critic = (admitNo: number, at: number) => { begin(t, admitNo, 'recovery-critic', `c${admitNo}`, at); reasoning(t, at, admitNo, `c${admitNo}`); return t.checkDetailed({}, at + 120_000, ROOT); };
+    expect(critic(1, 0)).toMatchObject({ action: 'isolate_child', admitNo: 1 });
+    expect(critic(2, 200_000)).toMatchObject({ action: 'stop_run', admitNo: 2 });
+  });
+
+  it('the reported config carries a copy only when a role limit is set', () => {
+    const t = new ModelReliabilityTracker(effectiveModelReliability({ roleReasoningTimeoutMs: ROLES }));
+    const reported = t.summary('completed', 'completed').config;
+    reported.roleReasoningTimeoutMs!['recovery-critic'] = 1;
+    expect(t.summary('completed', 'completed').config.roleReasoningTimeoutMs).toEqual(ROLES);
+    const off = new ModelReliabilityTracker(effectiveModelReliability({ roleReasoningTimeoutMs: {} }));
+    expect(Object.keys(off.summary('completed', 'completed').config)).not.toContain('roleReasoningTimeoutMs');
+  });
+});

@@ -338,6 +338,63 @@ describe('V22 §3.2: presented, grace and the closure upgrade', () => {
   });
 });
 
+describe('checkpoint wall-clock grace (solverCheckpointGraceMs)', () => {
+  it.each([['primary', {}], ['compaction', compaction]] as const)('the %s call that crosses it stays admitted and uncounted, then exploration is refused', async (_kind, crossing) => {
+    const f = fixture({ solverCheckpointAfterModelCalls: 2, solverCheckpointGraceMs: 240_000, solverClosureGraceCalls: 1 });
+    const ref = await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx');
+    const due = await f.project('sx');
+    expect(due.payload.state.checkpoint).toMatchObject({ reason: 'turn_model_calls', grace_remaining_min: 4 });
+    expect(due.payload.state.checkpoint).not.toHaveProperty('grace_calls_remaining');
+    expect(due.payload.state.closure).toMatchObject({ state: 'exploration', reason: null });
+    await f.call('sx', { contextDeliveries: [due.delivery] });
+    f.advance(130_000);
+    const half = await f.project('sx', due.version);
+    expect(half.payload.state.checkpoint.grace_remaining_min).toBe(1);
+    expect(f.audit('solver.closure')).toEqual([]);
+    f.advance(110_000);
+    await f.call('sx', crossing);
+    expect(f.audit('solver.closure')).toEqual([{ challengeId: 'X', execution: ref, trigger: 'checkpoint_grace_exhausted', checkpointReason: 'turn_model_calls', primaryCalls: 3,
+      graceMs: 240_000, graceElapsedMs: expect.any(Number) }]);
+    await expect(f.before('sx', 'job.run')).rejects.toThrow('solver closure');
+    const closed = await f.project('sx', half.version);
+    expect(closed.payload.mode).toBe('full');
+    expect(closed.payload.state).not.toHaveProperty('checkpoint');
+    expect(closed.payload.state.closure).toMatchObject({ state: 'closure', reason: 'checkpoint_grace_exhausted' });
+    await f.call('sx'); // The only post-closure call: the crossing one was not counted.
+    await expect(f.call('sx')).rejects.toThrow('grace budget exhausted');
+    expect(f.audit('solver.closure.cap')).toEqual([expect.objectContaining({ closureReason: 'checkpoint_grace_exhausted', closureCalls: 1 })]);
+  });
+
+  it.each([true, false])('post_compaction is not judged at tool entry: a batch that writes the workbook (%s) decides at the next model.call', async writes => {
+    const f = fixture({ solverCheckpointOnCompactionWithoutWorkbook: true, solverCheckpointGraceMs: 10_000 });
+    await f.dispatch('sx');
+    await f.call('sx'); await f.call('sx', compaction); await f.call('sx');
+    const due = await f.project('sx');
+    await f.call('sx', { contextDeliveries: [due.delivery] });
+    f.advance(10_000); // The presenting call itself outlasted the grace.
+    for (const tool of ['recon.note', 'job.run']) expect(await f.before('sx', tool), tool).toMatchObject({ allowed: true }); // Both entries precede both executions.
+    if (writes) await f.note('sx', 'synthetic fact');
+    await f.job('sx', 'one');
+    expect(f.audit('solver.closure')).toEqual([]);
+    await f.call('sx');
+    expect(f.audit('solver.closure').map(d => [d.trigger, d.checkpointReason])).toEqual(writes ? [] : [['checkpoint_grace_exhausted', 'post_compaction']]);
+    expect(f.audit('solver.checkpoint.satisfied')).toHaveLength(writes ? 1 : 0);
+  });
+
+  it('other reasons close at the tool entry that finds the grace spent', async () => {
+    const f = fixture({ solverCheckpointAfterTurnMs: 10_000, solverCheckpointGraceMs: 10_000 });
+    await f.dispatch('sx');
+    f.advance(10_000);
+    await f.call('sx');
+    const due = await f.project('sx');
+    await f.call('sx', { contextDeliveries: [due.delivery] });
+    f.advance(10_000);
+    await expect(f.before('sx', 'job.run')).rejects.toThrow('solver closure');
+    expect(f.audit('solver.closure').map(d => [d.trigger, d.checkpointReason])).toEqual([['checkpoint_grace_exhausted', 'turn_wall_clock']]);
+  });
+});
+
 describe('V22 §3.3: heavy reasoning steps', () => {
   it('duration and tokens that arrive one after the other give one event', async () => {
     const f = fixture({ heavyReasoningStepMs: 10_000, heavyReasoningStepTokens: 1000 });
@@ -687,6 +744,13 @@ describe('V22 §3.2 / §3.5: hand-over facts and the progress projection', () =>
     expect(event('solver.closure', closure)).toMatchObject({ kind: 'budget', facts: closure, summary: 'solver closure: checkpoint_grace_exhausted' });
     expect(event('solver.closure.cap', { closureReason: 'checkpoint_grace_exhausted', closureCalls: 4 }).facts).toEqual({ closureReason: 'checkpoint_grace_exhausted', closureCalls: 4 });
     expect(event('model.settled', { admitNo: 1, outcome: 'stream_stalled', timeoutSource: 'reasoning_timeout' }).facts.timeoutSource).toBe('reasoning_timeout');
+  });
+
+  it('a wall-clock closure also carries graceMs and graceElapsedMs; illegal values are dropped', () => {
+    const base = { challengeId: 'X', execution: 'ex-1', trigger: 'checkpoint_grace_exhausted', checkpointReason: 'turn_wall_clock', primaryCalls: 2 };
+    expect(event('solver.closure', { ...base, graceMs: 240_000, graceElapsedMs: 240_017 }).facts).toEqual({ ...base, graceMs: 240_000, graceElapsedMs: 240_017 });
+    for (const bad of [-1, 1.5, '240000', Number.NaN, null, MARKER])
+      expect(event('solver.closure', { ...base, graceMs: bad, graceElapsedMs: bad }).facts, String(bad)).toEqual(base);
   });
 
   it('drops or closes every illegal value and never echoes it', () => {

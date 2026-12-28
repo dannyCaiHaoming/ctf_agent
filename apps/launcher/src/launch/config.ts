@@ -32,7 +32,7 @@ export function hardeningBudget(budget: ReleaseProfile['budget']): HardeningBudg
 }
 const HARDENING_BUDGET_KEYS = ['verificationJobReserve', 'solverTurnMaxJobs', 'stagnationMode',
   'roleMaxOutputTokens', 'maxRootContinuations', 'contextPressureWarnRatio', 'contextPressureMinMaxTokens', 'contextClosureMinOutputTokens',
-  'solverCheckpointAfterModelCalls', 'solverCheckpointAfterTurnMs', 'solverCheckpointOnCompactionWithoutWorkbook', 'solverCheckpointGraceCalls',
+  'solverCheckpointAfterModelCalls', 'solverCheckpointAfterTurnMs', 'solverCheckpointOnCompactionWithoutWorkbook', 'solverCheckpointGraceCalls', 'solverCheckpointGraceMs',
   'heavyReasoningStepMs', 'heavyReasoningStepTokens', 'solverCheckpointHeavyReasoningStreak', 'solverCheckpointHeavyReasoningTotalMs'] as const satisfies ReadonlyArray<keyof HardeningBudget>;
 
 /**

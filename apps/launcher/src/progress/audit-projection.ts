@@ -308,7 +308,7 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       const facts = pick(detail, ['challengeId', 'execution', 'trigger', 'streak', 'threshold', 'tool', 'outcomeFingerprint', 'remainingMs', 'reserveMs', 'modelCalls', 'closureAfterModelCalls', 'engineMaxTokens', 'contextClosureMinOutputTokens'], redactions);
       if (facts.trigger !== undefined && !(typeof detail.trigger === 'string' && SOLVER_CLOSURE_TRIGGERS.has(detail.trigger))) facts.trigger = 'other';
       copyClosed(detail, facts, 'checkpointReason', CHECKPOINT_REASONS);
-      copyNumbers(detail, facts, ['primaryCalls', 'graceCalls'], isCount);
+      copyNumbers(detail, facts, ['primaryCalls', 'graceCalls', 'graceMs', 'graceElapsedMs'], isCount);
       // V18: descriptive only (the closure decision stays with the control service): the stagnation mode and the bounded family hash.
       if (detail.stagnationMode === 'family_and_outcome') facts.stagnationMode = detail.stagnationMode;
       if (typeof detail.familyFingerprint === 'string' && /^[0-9a-f]{1,32}$/.test(detail.familyFingerprint)) facts.familyFingerprint = detail.familyFingerprint;

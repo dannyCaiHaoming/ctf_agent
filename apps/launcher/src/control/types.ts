@@ -1,7 +1,7 @@
 // Shared control-service types only (no runtime code, enforced by repo-boundaries). Depends on policy.ts for type-only imports.
 import type { CallOptions, EffectiveAllowedModels, EngineClient, NormalizedCompaction, NormalizedMessage } from '@ctf/pi-bridge';
 import type { ArtifactSource } from '../artifact-tools.js';
-import type { ContextSettings, DeploymentSettings, HardeningBudget } from '../../../cli/src/composition/releaseProfile.js';
+import type { ContextSettings, DeploymentSettings, HardeningBudget, HardeningRole } from '../../../cli/src/composition/releaseProfile.js';
 import type { WorkbookBase } from '../workbook.js';
 import type { ExperienceStore } from '../experience-store.js';
 import type { ChildResult, ChildSource } from '../child-result.js';
@@ -18,6 +18,8 @@ export interface StaticAnalystBase { fixed: string; workbook: WorkbookBase | nul
 export interface RunBudget extends HardeningBudget {
   /** V22 §3.1: ms one request may keep streaming reasoning without text or tool output; absent means off. */
   modelReasoningTimeoutMs?: number;
+  /** 按角色覆寫上一項；未列角色沿用 modelReasoningTimeoutMs。 */
+  roleReasoningTimeoutMs?: Partial<Record<HardeningRole, number>>;
   /** Upper bound on admitted model calls (release profile `maxSteps`, transitional mapping). */
   maxModelCalls: number;
   /** Upper bound on observed input+output+reasoning tokens (release profile `maxObservableTokens`). */
@@ -206,7 +208,7 @@ export interface ReasoningStepFact {
 /** `state.checkpoint` of the investigation projection. */
 export interface SolverCheckpointView {
   due: true; reason: SolverCheckpointReason; primary_calls: number; calls_since_compaction: number; compactions: number; experiments_since_workbook: number;
-  grace_calls_remaining?: number; heavy_reasoning_steps: number; heavy_reasoning_total_ms: number;
+  grace_calls_remaining?: number; grace_remaining_min?: number; heavy_reasoning_steps: number; heavy_reasoning_total_ms: number;
 }
 /** V22 §3.2: facts of one session taken inside the state queue, so building a projection neither changes state nor writes an audit record. */
 export interface ContextSnapshot {

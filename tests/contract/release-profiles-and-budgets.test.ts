@@ -17,7 +17,7 @@ vi.mock('../../apps/launcher/src/control-rpc.js', async importOriginal => {
 });
 
 import {
-  CONTEXT_PRESSURE_MIN_MAX_TOKENS, CONTEXT_PRESSURE_WARN_RATIO, checkpointAndReasoningBudgetError, concurrencyBudgetError, dispatchReserveFits, effectiveContext, hardeningBudgetError, loadReleaseProfile, offlineKnowledgeGuidanceEnabled
+  CONTEXT_PRESSURE_MIN_MAX_TOKENS, CONTEXT_PRESSURE_WARN_RATIO, HARDENING_ROLES, checkpointAndReasoningBudgetError, concurrencyBudgetError, dispatchReserveFits, effectiveContext, hardeningBudgetError, loadReleaseProfile, offlineKnowledgeGuidanceEnabled
 } from '../../apps/cli/src/composition/releaseProfile.js';
 import { ControlService, type RunBudget } from '../../apps/launcher/src/control-service.js';
 import { extractModelContextLimits, launch } from '../../apps/launcher/src/launch.js';
@@ -939,6 +939,98 @@ describe('V22 checkpoint and reasoning budget: schema, loader and ControlService
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// 檢查點牆鐘寬限與按角色的推理上限。兩欄晚於 V22，不放進 V22_RANGES／V22_FIELDS：那份清單對照凍結的 eval-long-checkpoint。
+
+const CHECKPOINT_GRACE_FIELDS = ['solverCheckpointGraceMs', 'roleReasoningTimeoutMs'] as const;
+
+describe('checkpoint wall-clock grace and per-role reasoning timeout: schema, loader and ControlService agree; launch forwards', () => {
+  const smoke = readJson('config/release-profile.eval-smoke.example.json');
+  const schemaErrors = (budget: Record<string, unknown>) => { const p = structuredClone(smoke); Object.assign(p.budget, budget); return validate(schema, p); };
+  const accepts = async (budget: Record<string, unknown>) => {
+    const name = JSON.stringify(budget);
+    expect(schemaErrors(budget), name).toEqual([]);
+    expect((await load(budget)).budget, name).toMatchObject(budget);
+    expect(() => construct(budget), name).not.toThrow();
+  };
+  /** `inSchema: false` marks the size comparison JSON Schema cannot express. */
+  const refuses = async (budget: Record<string, unknown>, field: string, inSchema = true) => {
+    const name = `${field} ${JSON.stringify(budget)}`;
+    expect(schemaErrors(budget).length > 0, name).toBe(inSchema);
+    expect(await messageOf(load(budget)), name).toContain(`invalid budget.${field}`);
+    expect(() => construct(budget), name).toThrow(`invalid budget.${field}`);
+  };
+  const bad = (min: number, max: number) => [min - 1, max + 1, 0, -min, min + 0.5, String(min), true, null, Number.NaN, Number.POSITIVE_INFINITY];
+
+  it('declares solverCheckpointGraceMs as an optional integer and roleReasoningTimeoutMs as a closed per-role object', () => {
+    const budget = readJson('config/release-profile.schema.json').properties.budget;
+    expect(budget.properties.solverCheckpointGraceMs).toMatchObject({ type: 'integer', minimum: 10_000, maximum: 3_600_000 });
+    expect(budget.properties.roleReasoningTimeoutMs).toMatchObject({ type: 'object', additionalProperties: false });
+    expect(Object.keys(budget.properties.roleReasoningTimeoutMs.properties)).toEqual([...HARDENING_ROLES]);
+    for (const role of HARDENING_ROLES) expect(budget.properties.roleReasoningTimeoutMs.properties[role], role).toEqual({ type: 'integer', minimum: 10_000, maximum: 2_147_483_647 });
+    for (const key of CHECKPOINT_GRACE_FIELDS) expect(budget.required, key).not.toContain(key);
+  });
+
+  it('solverCheckpointGraceMs: both ends are accepted and every other shape is refused by name', async () => {
+    const trigger = { solverCheckpointAfterModelCalls: 24 };
+    for (const ok of [10_000, 3_600_000]) await accepts({ ...trigger, solverCheckpointGraceMs: ok });
+    for (const value of bad(10_000, 3_600_000)) await refuses({ ...trigger, solverCheckpointGraceMs: value }, 'solverCheckpointGraceMs');
+  });
+
+  it('solverCheckpointGraceMs needs the same trigger as the call grace, and the two graces may stand together', async () => {
+    const grace = { solverCheckpointGraceMs: 240_000 };
+    for (const trigger of [{ solverCheckpointAfterModelCalls: 24 }, { solverCheckpointAfterTurnMs: 600_000 }, { solverCheckpointOnCompactionWithoutWorkbook: true }]) await accepts({ ...grace, ...trigger });
+    for (const none of [{}, { solverCheckpointOnCompactionWithoutWorkbook: false }, { heavyReasoningStepTokens: 6_000, solverCheckpointHeavyReasoningStreak: 2 }])
+      await refuses({ ...grace, ...none }, 'solverCheckpointGraceMs');
+    await accepts({ ...grace, solverCheckpointGraceCalls: 6, solverCheckpointAfterModelCalls: 24 });
+  });
+
+  it('roleReasoningTimeoutMs: every role and both ends are accepted; unknown roles and every other shape are refused by name', async () => {
+    for (const ok of [10_000, 2_147_483_647]) await accepts({ roleReasoningTimeoutMs: { 'recovery-critic': ok } });
+    await accepts({ roleReasoningTimeoutMs: Object.fromEntries(HARDENING_ROLES.map(role => [role, 120_000])) });
+    await accepts({ roleReasoningTimeoutMs: {} });
+    for (const value of bad(10_000, 2_147_483_647)) await refuses({ roleReasoningTimeoutMs: { 'recovery-critic': value } }, 'roleReasoningTimeoutMs.recovery-critic');
+    for (const shape of [null, 5, 'recovery-critic', [120_000], true]) await refuses({ roleReasoningTimeoutMs: shape }, 'roleReasoningTimeoutMs');
+    await refuses({ roleReasoningTimeoutMs: { solver: 120_000 } }, 'roleReasoningTimeoutMs.unknown');
+  });
+
+  it('each role limit must fit in the request timeout, and may be above or below the global reasoning limit', async () => {
+    await accepts({ modelRequestTimeoutMs: 240_000, modelReasoningTimeoutMs: 100_000, roleReasoningTimeoutMs: { recon: 240_000, 'recovery-critic': 50_000 } });
+    await refuses({ modelRequestTimeoutMs: 240_000, roleReasoningTimeoutMs: { recon: 240_001 } }, 'roleReasoningTimeoutMs.recon', false);
+  });
+
+  it('effective values: unset or empty keeps the key set; a role limit alone turns the guard on with the usual defaults', () => {
+    const none = effectiveModelReliability({});
+    expect(Object.keys(none)).not.toContain('roleReasoningTimeoutMs');
+    expect(Object.keys(effectiveModelReliability({ roleReasoningTimeoutMs: {} }))).toEqual(Object.keys(none));
+    expect(effectiveModelReliability({ roleReasoningTimeoutMs: {} })).toEqual(none);
+    const roles = { 'recovery-critic': 120_000 } as const, config = effectiveModelReliability({ roleReasoningTimeoutMs: roles });
+    expect(config).toEqual({ modelRequestTimeoutMs: null, modelHeaderTimeoutMs: null, modelStreamIdleTimeoutMs: null, maxProviderRetries: 0, maxChildReliabilityStops: 2, roleReasoningTimeoutMs: roles });
+    expect(config.roleReasoningTimeoutMs).not.toBe(roles);
+  });
+
+  it('launch forwards both fields when configured and neither otherwise', async () => {
+    const launched = async (budget: Record<string, unknown>) => {
+      const p = syntheticProfile({ profileId: 'synthetic-grace', base: { wallClockMs: 700_000, maxSteps: 5, maxToolJobs: 2, maxObservableTokens: 10_000 }, budget });
+      return internalsOf(await launchService(p)).options.budget as unknown as Record<string, unknown>;
+    };
+    const both = { solverCheckpointAfterModelCalls: 24, solverCheckpointGraceMs: 240_000, roleReasoningTimeoutMs: { 'recovery-critic': 120_000 } };
+    expect(await launched(both)).toMatchObject(both);
+    const plain = await launched({});
+    for (const key of CHECKPOINT_GRACE_FIELDS) expect(plain, key).not.toHaveProperty(key);
+  });
+
+  it('eval-current sets both, inside the time limit and the request limit; the frozen V22 and V26.4 profiles carry neither', () => {
+    const { budget } = readJson('config/release-profile.eval-current.example.json');
+    expect(budget).toMatchObject({ solverCheckpointGraceMs: 240_000, roleReasoningTimeoutMs: { 'recovery-critic': 120_000 } });
+    expect(Object.keys(budget.roleReasoningTimeoutMs)).toEqual(['recovery-critic']);
+    expect(budget.solverCheckpointAfterTurnMs + budget.solverCheckpointGraceMs + budget.solverClosureGraceMs + budget.solverClosureReserveMs).toBeLessThan(budget.wallClockMs);
+    expect(budget.roleReasoningTimeoutMs['recovery-critic']).toBeLessThanOrEqual(budget.modelRequestTimeoutMs);
+    for (const name of ['eval-long-checkpoint', 'eval-long-soft']) for (const key of CHECKPOINT_GRACE_FIELDS)
+      expect(readJson(`config/release-profile.${name}.example.json`).budget, `${name} ${key}`).not.toHaveProperty(key);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // V27 §3.2: the historical profiles stay frozen; implemented capabilities may ship in any other example, and eval-current is the suggested one.
 
 const HISTORICAL_PROFILES = ['eval-baseline', 'eval-smoke', 'eval-standard', 'eval-long', 'eval-primary'] as const;
@@ -947,7 +1039,7 @@ const RETIRED_PROFILES = ['release-profile.example.json', 'release-profile.m1-ba
 const examplePath = (name: string) => `config/release-profile.${name}.example.json`;
 
 describe('V27: frozen historical profiles and usable shipped examples', () => {
-  const LATER_FIELDS = [...V14_FIELDS, ...V18_FIELDS, ...V4A_FIELDS, ...V22_FIELDS, 'contextClosureMinOutputTokens'];
+  const LATER_FIELDS = [...V14_FIELDS, ...V18_FIELDS, ...V4A_FIELDS, ...V22_FIELDS, 'contextClosureMinOutputTokens', ...CHECKPOINT_GRACE_FIELDS];
   const named = readdirSync(join(REPO, 'config')).filter(name => /^release-profile\.(?:.*\.)?example\.json$/.test(name) && !RETIRED_PROFILES.includes(name));
 
   it.each(HISTORICAL_PROFILES)('%s carries no field that was added after its freeze', name => {

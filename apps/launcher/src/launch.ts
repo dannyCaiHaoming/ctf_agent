@@ -131,6 +131,7 @@ async function runLaunch(options: LaunchOptions, profile: ReleaseProfile, deadli
       modelRequestTimeoutMs: profile.budget.modelRequestTimeoutMs, modelHeaderTimeoutMs: profile.budget.modelHeaderTimeoutMs,
       modelStreamIdleTimeoutMs: profile.budget.modelStreamIdleTimeoutMs, maxProviderRetries: profile.budget.maxProviderRetries,
       ...(profile.budget.modelReasoningTimeoutMs !== undefined ? { modelReasoningTimeoutMs: profile.budget.modelReasoningTimeoutMs } : {}),
+      ...(profile.budget.roleReasoningTimeoutMs !== undefined ? { roleReasoningTimeoutMs: profile.budget.roleReasoningTimeoutMs } : {}),
       ...(profile.budget.maxChildReliabilityStops !== undefined ? { maxChildReliabilityStops: profile.budget.maxChildReliabilityStops } : {}),
       ...(profile.budget.requireVerification !== undefined ? { requireVerification: profile.budget.requireVerification } : {}),
       minDispatchRemainingMs: profile.budget.minDispatchRemainingMs, allowAsyncJobs: profile.budget.allowAsyncJobs,

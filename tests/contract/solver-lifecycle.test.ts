@@ -365,6 +365,132 @@ describe('SolverLifecycle：post_compaction 由落盤解除（V22 §3.2 版本�
   });
 });
 
+describe('SolverLifecycle：檢查點牆鐘寬限（solverCheckpointGraceMs）', () => {
+  const GRACE = 240_000;
+  const carried = (ref: string, reason: SolverCheckpointReason = 'turn_model_calls') => [{ checkpoint: { due: true, reason, executionRef: ref } }];
+  /** turn_model_calls 檢查點（primary #1 已記錄），呼叫 #2 在 T0 呈現它。 */
+  function presented(budget: Partial<ControlOptions['budget']> = {}) {
+    vi.setSystemTime(T0);
+    const f = setup({ solverCheckpointAfterModelCalls: 1, solverCheckpointGraceMs: GRACE, ...budget });
+    const { binding, execution } = f.child();
+    f.world.primary = [record({ admitNo: 1, executionRef: execution.ref })];
+    const admit = (admitNo: number, at: number, requestKind = 'primary') => f.solver.admitSolverCheckpoint(binding, admitNo, requestKind, carried(execution.ref), at);
+    admit(2, T0);
+    return { ...f, binding, execution, admit };
+  }
+  const exhausted = (ref: string, graceElapsedMs: number, checkpointReason: SolverCheckpointReason = 'turn_model_calls') =>
+    ({ challengeId: 'X', execution: ref, trigger: 'checkpoint_grace_exhausted', checkpointReason, primaryCalls: 1, graceMs: GRACE, graceElapsedMs });
+
+  it('只設 graceMs：未呈現不計時；呈現後到期，工具入口即時收束且審計帶 graceMs／graceElapsedMs', () => {
+    const f = setup({ solverCheckpointAfterModelCalls: 1, solverCheckpointGraceMs: GRACE });
+    const { binding, execution } = f.child();
+    f.world.primary = [record({ admitNo: 1, executionRef: execution.ref })];
+    const view = () => f.solver.contextSnapshot(binding).checkpoint?.view;
+    expect(view()).toMatchObject({ grace_remaining_min: 4 });
+    expect(view()).not.toHaveProperty('grace_calls_remaining');
+    vi.setSystemTime(T0 + 10 * GRACE);
+    f.solver.checkSolverClosure(binding, 'http.request'); // 只有 due、未呈現：不收束。
+    f.solver.evaluateAdmissionTriggers(binding, execution, {});
+    expect(f.closureOf(binding)).toEqual({ state: 'exploration', reason: null });
+    f.solver.admitSolverCheckpoint(binding, 2, 'primary', carried(execution.ref), Date.now());
+    vi.setSystemTime(Date.now() + 60_001);
+    expect(view()).toMatchObject({ grace_remaining_min: 2 });
+    vi.setSystemTime(T0 + 11 * GRACE - 1);
+    expect(f.closureOf(binding)).toEqual({ state: 'exploration', reason: null });
+    vi.setSystemTime(T0 + 11 * GRACE);
+    expect(() => f.solver.checkSolverClosure(binding, 'http.request')).toThrow('solver closure');
+    expect(f.events('solver.closure')).toEqual([exhausted(execution.ref, GRACE)]);
+    expect(view()).toBeUndefined();
+  });
+
+  it('准入路徑同樣判定：兜底在本次呼叫內收束；壓縮呼叫不走兜底，由時間判定收束', () => {
+    const fallback = presented();
+    fallback.admit(3, T0 + GRACE - 1);
+    expect(fallback.events('solver.closure')).toEqual([]);
+    fallback.admit(4, T0 + GRACE);
+    expect(fallback.events('solver.closure')).toEqual([exhausted(fallback.execution.ref, GRACE)]);
+    expect(fallback.solver.countClosureCall(fallback.execution.ref)).toBeUndefined();
+    const compaction = presented();
+    compaction.admit(3, T0 + GRACE, 'compaction');
+    expect(compaction.events('solver.closure')).toEqual([]);
+    vi.setSystemTime(T0 + GRACE);
+    compaction.solver.evaluateAdmissionTriggers(compaction.binding, compaction.execution, { requestKind: 'compaction' });
+    expect(compaction.events('solver.closure')).toEqual([exhausted(compaction.execution.ref, GRACE)]);
+  });
+
+  it('time_reserve 與 turn_wall_clock 先於牆鐘寬限；同時成立保留它們的原因', () => {
+    const reserved = presented({ solverClosureReserveMs: 500 });
+    reserved.world.reserveActive = true;
+    vi.setSystemTime(T0 + GRACE);
+    expect(reserved.closureOf(reserved.binding)).toEqual({ state: 'closure', reason: 'time_reserve' });
+    const turn = presented({ solverClosureAfterTurnMs: GRACE });
+    vi.setSystemTime(T0 + GRACE);
+    turn.solver.evaluateAdmissionTriggers(turn.binding, turn.execution, {});
+    expect(turn.events('solver.closure').map(e => e.trigger)).toEqual(['turn_wall_clock']);
+  });
+
+  it('與呼叫數寬限先到者生效；呼叫數觸發的審計鍵不變', () => {
+    const byCalls = presented({ solverCheckpointGraceCalls: 1 });
+    byCalls.admit(3, T0 + 1); byCalls.admit(4, T0 + 2);
+    expect(byCalls.events('solver.closure')).toEqual([
+      { challengeId: 'X', execution: byCalls.execution.ref, trigger: 'checkpoint_grace_exhausted', checkpointReason: 'turn_model_calls', primaryCalls: 1, graceCalls: 1 }]);
+    const byClock = presented({ solverCheckpointGraceCalls: 5 });
+    byClock.admit(3, T0 + GRACE);
+    expect(byClock.events('solver.closure')).toEqual([exhausted(byClock.execution.ref, GRACE)]);
+  });
+
+  describe('post_compaction：牆鐘只在 model.call 准入路徑判定', () => {
+    /** 呈現請求本身耗時超過寬限，時鐘停在它回傳第一批工具的時刻。 */
+    function late() {
+      vi.setSystemTime(T0);
+      const f = setup({ solverCheckpointOnCompactionWithoutWorkbook: true, solverCheckpointGraceMs: GRACE });
+      const { binding, execution } = f.child();
+      f.world.primary = [record({ admitNo: 1, executionRef: execution.ref }), record({ admitNo: 3, executionRef: execution.ref })];
+      f.world.compactions = [2];
+      f.solver.admitSolverCheckpoint(binding, 3, 'primary', carried(execution.ref, 'post_compaction'), T0);
+      expect(f.events('solver.checkpoint.presented')).toHaveLength(1);
+      vi.setSystemTime(T0 + GRACE + 1);
+      const nextCall = () => { f.solver.evaluateAdmissionTriggers(binding, execution, {}); f.solver.admitSolverCheckpoint(binding, 4, 'primary', [], Date.now()); };
+      return { ...f, binding, execution, nextCall };
+    }
+
+    it('同批 [recon.note, 其他工具] 的入口不收束，寫入先解除，下一次 model.call 不再收束', () => {
+      const f = late();
+      for (const tool of ['recon.note', 'http.request', 'recon.note']) f.solver.checkSolverClosure(f.binding, tool); // before、before、execute
+      expect(f.solver.contextSnapshot(f.binding)).toMatchObject({ closure: { state: 'exploration' }, checkpoint: { view: { grace_remaining_min: 0 } } });
+      f.solver.noteWorkbookWrite(f.execution.ref, 'facts');
+      f.solver.checkSolverClosure(f.binding, 'http.request'); // 同批另一個工具的 execute
+      f.nextCall();
+      expect(f.events('solver.closure')).toEqual([]);
+      expect(f.events('solver.checkpoint.satisfied')).toHaveLength(1);
+    });
+
+    it('同批沒有成功寫入：下一次 model.call 收束，之後寫入不解除', () => {
+      const f = late();
+      for (const tool of ['http.request', 'job.run']) f.solver.checkSolverClosure(f.binding, tool);
+      expect(f.events('solver.closure')).toEqual([]);
+      f.nextCall();
+      expect(f.events('solver.closure')).toEqual([{ ...exhausted(f.execution.ref, GRACE + 1, 'post_compaction'), primaryCalls: 2 }]);
+      f.solver.noteWorkbookWrite(f.execution.ref, 'facts');
+      expect(f.closureOf(f.binding)).toEqual({ state: 'closure', reason: 'checkpoint_grace_exhausted' });
+      expect(f.events('solver.checkpoint.satisfied')).toEqual([]);
+    });
+
+    it('兜底單獨也判定；到期前寫入解除後不再觸發', () => {
+      const fallback = late();
+      fallback.solver.admitSolverCheckpoint(fallback.binding, 4, 'primary', [], Date.now());
+      expect(fallback.events('solver.closure').map(e => e.trigger)).toEqual(['checkpoint_grace_exhausted']);
+      const early = late();
+      vi.setSystemTime(T0 + GRACE - 1);
+      early.solver.noteWorkbookWrite(early.execution.ref, 'facts');
+      vi.setSystemTime(T0 + 3 * GRACE);
+      early.solver.checkSolverClosure(early.binding, 'http.request');
+      early.nextCall();
+      expect(early.events('solver.closure')).toEqual([]);
+    });
+  });
+});
+
 describe('SolverLifecycle：進度節奏（V25 §3.1）', () => {
   it('未配置檢查點也計數；只有合格實驗算數，成功寫入歸零，且不寫審計', () => {
     const f = setup();

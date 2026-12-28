@@ -115,6 +115,7 @@
 
 - 方法卡只寫跨題通用：判別實驗／競爭模型／負面主張 scope+filter、artifact-first 取證、配額與渠道策略、callback 陽性對照、源碼與執行期分歧；零題名、零端點、零套件、零 payload。
 - `computeKnowledgeFunnel`：正規化 `skill/ref` 與 `skill/ref.md`、安裝清單白名單、事件順序去重、suggested 集合交集、delivery/read rates（分母 0 → null）、`postDeliveryEvents`（新 tool families、workbook entries、hypotheses with test）、`appliedProxyObserved` 僅機械 proxy；由宿主在 finalize 前寫入 `evidence/control-audit.json` 的 `knowledge.funnel` 事件（固定聚合），Python replay 只讀該聚合；舊資料缺失回 `unavailable`。
+- 版本註記（2026-12-28）：`delivered`／`read` 只計求解角色（`domain-solver`、`recon`、`reference`；未帶角色的紀錄仍計），`coordinator`、`intake`、`strategy`、`engineer`、`verifier`、`recovery-critic`、`static-analyst` 一律不計；`suggested` 不排除任何角色。`knowledge-funnel/v1` 的鍵集合不變，但此前後的 `delivered`／`read` 不可直接跨批比較。
 - 容量：全庫 method_index ≤6,144 B；單 Skill refs ≤10；`method-index-and-prior-skills.test.ts` 更新 clue-map 精確斷言與總數 26→28；新增投影 24 KiB 競爭測試（多 Skill 截斷／重新送達）。
 
 ### WP-P4：同一模型下的 Agent 能力

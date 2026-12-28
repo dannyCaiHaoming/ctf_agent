@@ -3,7 +3,7 @@
 // and the launcher loop asks `check()` for the reliability stop reason. Only whitelisted facts are kept: no message text,
 // reasoning text, deltas, raw error messages or credentials ever enter a record.
 
-import { MODEL_TIMER_MAX_MS, modelReliabilityBudgetError } from '../../cli/src/composition/releaseProfile.js';
+import { MODEL_TIMER_MAX_MS, modelReliabilityBudgetError, type HardeningRole } from '../../cli/src/composition/releaseProfile.js';
 import { classifyProviderError, isExplicitTimeoutHint, safeStatusCode, type ProviderErrorClass } from './reliability/errors.js';
 import { messageTokens, safeAttempt, safeErrorName, safeFinish, safeId, safeTime, type ModelEvent } from './reliability/events.js';
 import type {
@@ -54,6 +54,8 @@ export interface ModelReliabilityBudget {
   modelHeaderTimeoutMs?: number;
   modelStreamIdleTimeoutMs?: number;
   modelReasoningTimeoutMs?: number;
+  /** 按角色覆寫推理上限；省略或空物件等同未設定。 */
+  roleReasoningTimeoutMs?: Partial<Record<HardeningRole, number>>;
   maxProviderRetries?: number;
   maxChildReliabilityStops?: number;
 }
@@ -63,6 +65,8 @@ export interface ModelReliabilityConfig {
   modelStreamIdleTimeoutMs: number | null;
   /** V22 §3.3: present only when configured, so an unconfigured effective config keeps its shape. */
   modelReasoningTimeoutMs?: number;
+  /** 同上：有設定角色覆寫時才出現。 */
+  roleReasoningTimeoutMs?: Partial<Record<HardeningRole, number>>;
   /** null: no retry interception (no timeout and no retry limit configured). */
   maxProviderRetries: number | null;
   /** V4 §2.5: child-session reliability stops isolated before the run stops; 0 disables isolation, null when no reliability limit is configured. */
@@ -76,14 +80,17 @@ export interface ModelReliabilityConfig {
  */
 export function effectiveModelReliability(budget: ModelReliabilityBudget | undefined): ModelReliabilityConfig {
   const b = budget ?? {};
+  // 空物件不算設定，未設定時有效設定的鍵集合保持原樣。複製一份，呼叫端事後改寫不影響 tracker。
+  const roleReasoning = Object.entries(b.roleReasoningTimeoutMs ?? {}).filter(([, value]) => value !== undefined);
   const anyTimeout = b.modelRequestTimeoutMs !== undefined || b.modelHeaderTimeoutMs !== undefined || b.modelStreamIdleTimeoutMs !== undefined
-    || b.modelReasoningTimeoutMs !== undefined;
+    || b.modelReasoningTimeoutMs !== undefined || roleReasoning.length > 0;
   const enabled = anyTimeout || b.maxProviderRetries !== undefined;
   return {
     modelRequestTimeoutMs: b.modelRequestTimeoutMs ?? null,
     modelHeaderTimeoutMs: b.modelHeaderTimeoutMs ?? null,
     modelStreamIdleTimeoutMs: b.modelStreamIdleTimeoutMs ?? null,
     ...(b.modelReasoningTimeoutMs !== undefined ? { modelReasoningTimeoutMs: b.modelReasoningTimeoutMs } : {}),
+    ...(roleReasoning.length > 0 ? { roleReasoningTimeoutMs: Object.fromEntries(roleReasoning) } : {}),
     maxProviderRetries: b.maxProviderRetries ?? (anyTimeout ? 0 : null),
     maxChildReliabilityStops: b.maxChildReliabilityStops ?? (enabled ? DEFAULT_CHILD_RELIABILITY_STOPS : null)
   };
@@ -257,7 +264,7 @@ export class ModelReliabilityTracker {
           : (!event.messageID || !seen?.has(event.messageID));
         if (!ok) return;
         // The reasoning limit must never stop a call that already produced output, so throttled output activity counts as a second witness.
-        if (identified && this.config.modelReasoningTimeoutMs !== undefined && (event.partType === 'delta' || event.partType === TOOL_CALL_DELTA)) record.nonReasoningFirstAt ??= now;
+        if (identified && this.reasoningTimeoutFor(record.role) !== undefined && (event.partType === 'delta' || event.partType === TOOL_CALL_DELTA)) record.nonReasoningFirstAt ??= now;
         record.lastActivityAt = Math.max(record.lastActivityAt, now);
         record.firstActivityAt ??= now;
         record.timeoutHint = false;
@@ -355,8 +362,9 @@ export class ModelReliabilityTracker {
     const consider = (reason: ReliabilityStopReason, record: Internal, source: TimeoutSource) => {
       if (!best || STOP_ORDER.indexOf(reason) < STOP_ORDER.indexOf(best.reason) || STOP_ORDER.indexOf(reason) === STOP_ORDER.indexOf(best.reason) && record.admitNo < best.record.admitNo) best = { reason, record, source };
     };
-    const { modelRequestTimeoutMs: request, modelStreamIdleTimeoutMs: idle, modelReasoningTimeoutMs: reasoning } = this.config;
+    const { modelRequestTimeoutMs: request, modelStreamIdleTimeoutMs: idle } = this.config;
     for (const record of this.active.values()) {
+      const reasoning = this.reasoningTimeoutFor(record.role);
       // Within one call the earliest crossing wins; across calls the fixed priority order decides.
       const crossings: Array<{ reason: ReliabilityStopReason; source: TimeoutSource; at: number }> = [];
       if (request !== null && now - record.startedAt >= request) crossings.push({ reason: 'model_request_timeout', source: 'request_timeout', at: record.startedAt + request });
@@ -452,7 +460,7 @@ export class ModelReliabilityTracker {
     };
     const failed = new Set<ModelCallOutcome>(['request_timeout', 'stream_stalled', 'provider_error', 'local_error']);
     return {
-      config: { ...this.config },
+      config: { ...this.config, ...(this.config.roleReasoningTimeoutMs ? { roleReasoningTimeoutMs: { ...this.config.roleReasoningTimeoutMs } } : {}) },
       totalAdmittedCalls: records.length,
       completedCalls: records.filter(r => r.outcome === 'completed').length,
       failedCalls: records.filter(r => r.outcome !== null && failed.has(r.outcome)).length,
@@ -468,6 +476,13 @@ export class ModelReliabilityTracker {
       childIsolatedStops: this.childIsolatedStops,
       truncationStats: truncationStats(records)
     };
+  }
+
+  /** 推理 watchdog 的唯一查表：角色覆寫優先，其次全域值；undefined 表示這個角色不限。三個判定點必須走同一查表，否則歸因與結算會分歧。 */
+  private reasoningTimeoutFor(role: string): number | undefined {
+    const overrides = this.config.roleReasoningTimeoutMs;
+    const override = overrides && Object.hasOwn(overrides, role) ? overrides[role as HardeningRole] : undefined;
+    return override ?? this.config.modelReasoningTimeoutMs;
   }
 
   private matchesAttempt(record: Internal, admitNo: number | undefined, attempt: number | undefined): boolean {
@@ -637,7 +652,8 @@ export class ModelReliabilityTracker {
     const cls = this.errorClass(record);
     // Only no-status errors or 200 OK mid-stream errors can be reclassified by timing; 1xx/3xx/4xx/5xx HTTP statuses are never timing stalls.
     if ((record.httpStatusCode !== null && record.httpStatusCode !== 200) || !['network_or_timeout', 'aborted', 'unknown'].includes(cls)) return undefined;
-    const { modelRequestTimeoutMs: request, modelStreamIdleTimeoutMs: idle, modelHeaderTimeoutMs: header, modelReasoningTimeoutMs: reasoning } = this.config;
+    const { modelRequestTimeoutMs: request, modelStreamIdleTimeoutMs: idle, modelHeaderTimeoutMs: header } = this.config;
+    const reasoning = this.reasoningTimeoutFor(record.role);
     if (request !== null && at - record.startedAt >= request - timingTolerance(request)) return { reason: 'model_request_timeout', source: 'request_timeout' };
     if (idle !== null && at - record.lastActivityAt >= idle - timingTolerance(idle)) return { reason: 'model_stream_stalled', source: 'stream_idle_timeout' };
     if (idle !== null && record.timeoutHint && cls === 'network_or_timeout' && record.firstActivityAt !== null) {

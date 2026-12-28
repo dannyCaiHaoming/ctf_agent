@@ -124,6 +124,7 @@
 ```
 
 - 版本註記（2026-12-27）：上方 JSON 是 V27 當時內容。2026-12-27 已把 `eval-current` 的 `solverCheckpointGraceCalls` 由 6 校準為 12（待真實 run 驗證）；現行值以 `config/release-profile.eval-current.example.json` 為準，歷史凍結基線不變。
+- 版本註記（2026-12-28）：`eval-current` 另設 `solverCheckpointGraceMs: 240000` 與 `roleReasoningTimeoutMs: {"recovery-critic": 120000}`（待真實 run 驗證），語義見 [V22 規格](2026-12-23-design-v22-child-attribution-checkpoints-and-callback-observability.md) §3；歷史凍結基線不變。
 - 選值理由：沿用 `eval-primary` 的 30 分／300 步／64 job／3M token；啟用 V14 六項能力、V18 `family_and_outcome`／`verificationJobReserve`／`solverTurnMaxJobs`／`maxRootContinuations`、V19-4a 警告、V20 飽和收束、V22 軟檢查點與推理逾時。`roleMaxOutputTokens` 刻意省略，避免未實測前壓縮思考模型輸出。`solverClosureAfterModelCalls`／`solverClosureAfterTurnMs` 省略，改用軟檢查點；`contextClosureMinOutputTokens=4096` 小於宣告輸出上限 8,000，相容 `model_output_limit_low` 既有警告。
 - `config/README.md` 新增 `eval-current` 說明，明記它是當前建議範本而非執行授權；歷史基線保持凍結。
 - 版本註記（V28）：批次產生器已可明選 `--eval-tier current` 使用這份範例，四個限制由範例推導。見 [V28 規格](2026-12-25-design-v28-deterministic-eval-and-snapshot-fixes.md) §2.2。

@@ -58,9 +58,10 @@ export class ControlSettings {
   /** Any path into the domain-solver closure is configured: an M5 trigger, or a checkpoint grace that ends in closure (V22 §3.2).
    * The solver closure is shown in the state exactly when it can be entered; a checkpoint that only reminds keeps the earlier closure shape. */
   solverClosureConfigured(): boolean {
-    const { solverStagnationThreshold, solverClosureReserveMs, solverClosureAfterModelCalls, solverClosureAfterTurnMs, contextClosureMinOutputTokens, solverCheckpointGraceCalls } = this.options.budget;
+    const { solverStagnationThreshold, solverClosureReserveMs, solverClosureAfterModelCalls, solverClosureAfterTurnMs, contextClosureMinOutputTokens, solverCheckpointGraceCalls,
+      solverCheckpointGraceMs } = this.options.budget;
     return solverStagnationThreshold !== undefined || solverClosureReserveMs !== undefined || solverClosureAfterModelCalls !== undefined || solverClosureAfterTurnMs !== undefined ||
-      contextClosureMinOutputTokens !== undefined || solverCheckpointGraceCalls !== undefined;
+      contextClosureMinOutputTokens !== undefined || solverCheckpointGraceCalls !== undefined || solverCheckpointGraceMs !== undefined;
   }
 
   /** Any V22 checkpoint trigger is configured; `false` for the compaction trigger is the same as absent. */

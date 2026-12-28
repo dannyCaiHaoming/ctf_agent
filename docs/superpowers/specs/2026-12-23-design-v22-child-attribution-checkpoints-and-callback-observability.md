@@ -124,6 +124,10 @@
 
 > 版本註記（2026-12-27）：只有 `post_compaction` 可由落盤解除：仍在執行且未進 closure 的 execution 成功寫入工作簿後，該檢查點清除並記 `solver.checkpoint.satisfied` 審計；其餘原因與單向 closure 不變。詳見 [檢查點落盤解除與壓縮摘要單次化及軟上限設計](2026-12-27-design-checkpoint-satisfaction-and-compaction-summary.md)。
 
+> 版本註記（2026-12-28）：新增兩個可選 budget 鍵，省略即維持原行為。
+> - `solverCheckpointGraceMs`（`10000..3600000`，觸發依賴同 `solverCheckpointGraceCalls`）：檢查點呈現後的牆鐘寬限，與呼叫寬限先到者生效；超限進入既有單向 closure（`trigger: checkpoint_grace_exhausted`，審計帶 `graceMs`／`graceElapsedMs`），`state.checkpoint` 另帶取整分鐘的 `grace_remaining_min`。`post_compaction` 的牆鐘只在 `model.call` 准入判定，工具入口與投影不判定，讓同批工具先完成工作簿寫入。
+> - `roleReasoningTimeoutMs`（角色 → `10000..2147483647`，不得超過 `modelRequestTimeoutMs`）：按角色覆寫本節的 `modelReasoningTimeoutMs`，未列角色沿用它；判定、結算與子會話隔離不變。
+
 ### 3.1 新預算設定鍵與校驗
 
 | 設定鍵（`budget`） | 型別與範圍 | 預設 | 語義與跨欄位規則 |

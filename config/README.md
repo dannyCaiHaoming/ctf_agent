@@ -35,9 +35,10 @@
 `eval-current`（`release-profile.eval-current.example.json`，`profileId` 為 `eval-current-local-docker`）是當前建議範本，不是執行授權；批次須明選 `alibaba-batch-config.py --eval-tier current` 才會使用，四個限制與其餘預算鍵都取自本檔，設計依據見 [V28 規格](../docs/superpowers/specs/2026-12-25-design-v28-deterministic-eval-and-snapshot-fixes.md) §2.2。它沿用 `eval-primary` 的 30 分／300 步／64 個工具作業／3,000,000 token，並以既有欄位啟用已實作的能力。與歷史凍結基線的差異：
 
 - `eval-baseline`、`eval-smoke`、`eval-standard`、`eval-long`、`eval-primary` 維持原值供跨批對照，不加入後來的欄位；`eval-long-checkpoint` 維持 V22 對照值。日後調整建議值只改 `eval-current`。
-- 啟用：派發最小剩餘時間、非同步 job、並行 static-analyst（12 次）、Critic 讀取已結算輸出、隔離搶救摘要、`stagnationMode: family_and_outcome`、Verifier 作業保留、單次執行作業上限、root 續接上限、context 壓力警告、`contextClosureMinOutputTokens: 4096` 與 V22 軟檢查點、推理逾時。
+- 啟用：派發最小剩餘時間、非同步 job、並行 static-analyst（12 次）、Critic 讀取已結算輸出、隔離搶救摘要、`stagnationMode: family_and_outcome`、Verifier 作業保留、單次執行作業上限、root 續接上限、context 壓力警告、`contextClosureMinOutputTokens: 4096` 與 V22 軟檢查點、推理逾時（含 `recovery-critic` 專用上限）、檢查點牆鐘寬限。
 - 不設 `solverClosureAfterModelCalls`／`solverClosureAfterTurnMs`，改由軟檢查點提醒交接；也不設 `roleMaxOutputTokens`。`pi.volcano-plan.example.json` 宣告的輸出上限（`maxTokens` 8000）高於 4096 可啟動，但仍會出現既有的 `model_output_limit_low` 警告。
 - 校準（2026-12-27）：依 Pi 真實 run 的 checkpoint closure 訊號（38 次 closure，其中 31 次由 `post_compaction` 觸發），`eval-current` 的 `solverCheckpointGraceCalls` 由 6 調為 12。調高主要是延後 closure，未必減少次數。`post_compaction` 檢查點在未進 closure 時因成功寫入工作簿而解除，不再消耗寬限（見下文「軟檢查點交接」）；其餘原因寫入工作簿不會重置寬限。歷史凍結基線不變；解題率影響尚未驗證。
+- 校準（2026-12-28）：依一批 Web 四題 25 分鐘 run 的觀察（檢查點送達後呼叫寬限未用完卻又耗去約 10 分鐘；Critic 單次呼叫推理超過 3 分鐘而無輸出），`eval-current` 加設 `solverCheckpointGraceMs: 240000`（檢查點呈現後 4 分鐘，與 12 次呼叫寬限先到者生效）與 `roleReasoningTimeoutMs: {"recovery-critic": 120000}`（其餘角色沿用 `modelReasoningTimeoutMs: 240000`）。歷史凍結基線不變；真實模型下的收束與解題率影響尚未驗證。
 
 調整前的組合（寬限 6 次、35 分）已有初步真實 Pi run 觀察；現行組合在真實模型上的 token、收束與解題率影響仍未完整驗證。
 
@@ -98,6 +99,7 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 
 - `modelRequestTimeoutMs`／`modelHeaderTimeoutMs`／`modelStreamIdleTimeoutMs`：單次模型請求總超時、首活動等待上限與串流靜默上限（毫秒）。
 - `modelReasoningTimeoutMs`（`10000..2147483647`）：單次請求自首次推理活動起，只收到推理而沒有正文或工具輸出的上限；達到時記為 `model_stream_stalled`（`timeoutSource: reasoning_timeout`）。與 `modelRequestTimeoutMs` 同時設定時不得大於它。可單獨設定。
+- `roleReasoningTimeoutMs`（角色名 → `10000..2147483647`）：按角色覆寫 `modelReasoningTimeoutMs`（可更高或更低），未列角色沿用它、未設定就不限；同樣的推理判定、`reasoning_timeout` 結算與子會話隔離。各值與 `modelRequestTimeoutMs` 同時設定時不得大於它；省略或 `{}` 等同未設定；單獨設定也會啟用模型可靠性護欄（`maxProviderRetries` 預設 `0`、`maxChildReliabilityStops` 預設 `2`）。
 - `maxProviderRetries`（`0..10`）：單次請求容許的 provider 重試次數（設定任一模型超時而省略時預設 `0`）。
 - `maxChildReliabilityStops`（`0..10`）：非 root 子會話遇模型超時／斷流／`provider_error` 時容許隔離中止並保留已落盤工件的次數上限（啟用任一模型可靠性欄位而省略時預設 `2`；設 `0` 停用隔離直接停全 run）。
 - `requireVerification`（布林，預設 `false`）：設為 `true` 時一律拒絕 `oracle-first`，強制每題必經獨立 Verifier 實證檢驗後方可提交。
@@ -112,7 +114,7 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 
 ### 軟檢查點交接（`budget.solverCheckpoint*`）
 
-八個可選欄位，全部省略即停用；詳見 [V22 規格](../docs/superpowers/specs/2026-12-23-design-v22-child-attribution-checkpoints-and-callback-observability.md) §3。以單次 domain-solver 執行（派發或 `task_id` 續接）為單位，任一觸發條件成立時，host 在狀態投影加入 `state.checkpoint`，提示角色寫工作簿後交回；不拒絕任何工具。多個條件同時成立時依下表順序固定第一個原因。
+九個可選欄位，全部省略即停用；詳見 [V22 規格](../docs/superpowers/specs/2026-12-23-design-v22-child-attribution-checkpoints-and-callback-observability.md) §3。以單次 domain-solver 執行（派發或 `task_id` 續接）為單位，任一觸發條件成立時，host 在狀態投影加入 `state.checkpoint`，提示角色寫工作簿後交回；不拒絕任何工具。多個條件同時成立時依下表順序固定第一個原因。
 
 | 欄位 | 範圍 | 觸發原因／用途 |
 | --- | --- | --- |
@@ -124,8 +126,11 @@ release profile 可選的 `context` 欄位決定 host 注入給角色的上下�
 | `heavyReasoningStepMs` | `10000..600000` | 單步推理時長門檻，達到即算重推理步 |
 | `heavyReasoningStepTokens` | `1000..131072` | 單步推理 token 門檻，只採 provider 實際回報的用量 |
 | `solverCheckpointGraceCalls` | `1..20` | 檢查點附於獲准入的 primary 請求後仍容許的 primary 呼叫數，超過即進入 closure（`checkpoint_grace_exhausted`） |
+| `solverCheckpointGraceMs` | `10000..3600000` | 同上，改以呈現後的牆鐘毫秒計；與呼叫數寬限先到者生效 |
 
-`solverCheckpointGraceCalls` 需要呼叫數、牆鐘或壓縮觸發之一（壓縮觸發須為 `true`）；省略時只提醒、不升級。兩個重推理觸發都需要 `heavyReasoningStepMs` 或 `heavyReasoningStepTokens`。
+`solverCheckpointGraceCalls`／`solverCheckpointGraceMs` 需要呼叫數、牆鐘或壓縮觸發之一（壓縮觸發須為 `true`）；兩者都省略時只提醒、不升級。兩個重推理觸發都需要 `heavyReasoningStepMs` 或 `heavyReasoningStepTokens`。
+
+`solverCheckpointGraceMs` 自檢查點首次附於獲准入的 primary 請求起算，尚未呈現不計時。到期在 `model.call` 准入、工具入口與投影判定；`post_compaction` 例外，只在 `model.call` 准入判定，讓同批工具（可能含解除它的 `recon.note`）先完成，代價是到期後最多多放行一批工具。跨越到期的那次 `model.call`（含壓縮）照常准入，不計入收束期次數。投影的 `state.checkpoint` 另帶取整分鐘的 `grace_remaining_min`；審計 `solver.closure` 由牆鐘觸發時帶 `graceMs`／`graceElapsedMs`，由呼叫數觸發時帶 `graceCalls`。
 
 只有 `post_compaction` 可由落盤解除：同一 `domain-solver` 執行仍在進行、未進 closure 時成功寫入工作簿（任一槽位；拒寫、重播與其他角色的寫入不算），host 清除該檢查點與寬限計數並記 `solver.checkpoint.satisfied`，下一次投影不再帶 `state.checkpoint`。解除後照常依上表重新判定（例如已達呼叫數或牆鐘門檻會改以該原因重新成立），同一次壓縮不再觸發；之後沒有新實驗且未進 closure 就交回時，事實行仍帶 `checkpoint=post_compaction`。其餘原因不可逆，寬限用盡進入 closure。
 

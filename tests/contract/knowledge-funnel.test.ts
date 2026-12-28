@@ -141,3 +141,33 @@ describe('knowledge funnel reads the host assign recommendation', () => {
     expect(funnel).toMatchObject({ suggested: reply.recommended_skill_refs!.length, delivered: 0, read: 0, rates: { delivery: 0, read: 0 } });
   });
 });
+
+describe('knowledge funnel counts delivery and reads of the solving roles only', () => {
+  const card = 'alpha-method/references/first-card.md';
+  const one = (role: string | null | undefined) => {
+    seq = 0;
+    return computeKnowledgeFunnel([
+      presented({ offline_knowledge_candidates: { refs: ['alpha-method/first-card'] } }, { role }),
+      presented({ skill_references: { files: ['alpha-method/first-card.md'] } }, { role }),
+      rec('knowledge.signal', { tool: 'read', path: card }, { role })
+    ], INSTALLED);
+  };
+
+  it.each(['coordinator', 'intake', 'strategy', 'engineer', 'verifier', 'recovery-critic', 'static-analyst'])('%s: no delivery and no read counts, its recommendation still does', role => {
+    expect(one(role)).toMatchObject({ suggested: 1, delivered: 0, read: 0, suggestedDelivered: 0, suggestedRead: 0, rates: { delivery: 0, read: 0 }, appliedProxyObserved: false });
+  });
+
+  it.each(['domain-solver', 'recon', 'reference', null, undefined])('%s: delivery and read count', role => {
+    expect(one(role)).toMatchObject({ suggested: 1, delivered: 1, read: 1, suggestedDelivered: 1, suggestedRead: 1, rates: { delivery: 1, read: 1 } });
+  });
+
+  it('in a mixed run the read rate reflects the solving roles only', () => {
+    seq = 0;
+    const f = computeKnowledgeFunnel([
+      presented({ offline_knowledge_candidates: { refs: ['alpha-method/first-card', 'alpha-method/second-card'] } }, { role: 'coordinator' }),
+      rec('knowledge.signal', { tool: 'read', path: card }, { role: 'static-analyst' }),
+      rec('knowledge.signal', { tool: 'read', path: 'alpha-method/references/second-card.md' })
+    ], INSTALLED);
+    expect(f).toMatchObject({ suggested: 2, read: 1, suggestedRead: 1, rates: { read: 0.5 } });
+  });
+});

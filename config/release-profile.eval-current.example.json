@@ -23,6 +23,7 @@
     "solverCheckpointAfterTurnMs": 600000,
     "solverCheckpointOnCompactionWithoutWorkbook": true,
     "solverCheckpointGraceCalls": 12,
+    "solverCheckpointGraceMs": 240000,
     "heavyReasoningStepMs": 120000,
     "heavyReasoningStepTokens": 6000,
     "solverCheckpointHeavyReasoningStreak": 2,
@@ -43,6 +44,7 @@
     "modelHeaderTimeoutMs": 90000,
     "modelStreamIdleTimeoutMs": 90000,
     "modelReasoningTimeoutMs": 240000,
+    "roleReasoningTimeoutMs": { "recovery-critic": 120000 },
     "maxProviderRetries": 3,
     "maxChildReliabilityStops": 6,
     "requireVerification": false

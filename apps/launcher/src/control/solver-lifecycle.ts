@@ -90,8 +90,12 @@ export class SolverLifecycle {
     closure.state = 'closure'; closure.reason = reason; closure.enteredAt = now; closure.closureCalls = 0;
     this.deps.audit.record(sessionID, 'solver.closure', true, undefined, { challengeId: execution.challengeId, execution: execution.ref, ...detail });
   }
-  /** Time-reserve then turn wall-clock triggers against one `now`; shared by admit() and refreshSolverClosure() (V7 §4.2, V27 §3.3.1). */
-  private evaluateTimedClosure(sessionID: string, execution: Execution, closure: SolverClosure, expiresAt: number, now: number): void {
+  /**
+   * Time-reserve, turn wall-clock, then checkpoint wall-clock grace triggers against one `now`; shared by admit() and refreshSolverClosure() (V7 §4.2, V27 §3.3.1).
+   * 檢查點牆鐘寬限從「已呈現」起算。`post_compaction` 的牆鐘只在 model.call 准入路徑判定（`allowPostCompactionGrace`）；工具入口與投影（refreshSolverClosure）一律不判定：
+   * Pi 平行執行同批工具、先送完所有 `tool.before` 才執行，工具入口一收束，同批的 `recon.note` 就解除不了檢查點。延到下一次 model.call 時整批工具已結束，代價是最多多放行一批工具。
+   */
+  private evaluateTimedClosure(sessionID: string, execution: Execution, closure: SolverClosure, expiresAt: number, now: number, allowPostCompactionGrace = false): void {
     if (closure.state === 'exploration') {
       const tr = this.deps.timeReserve(execution.challengeId, now, expiresAt, execution.run);
       if (tr?.active) this.enterSolverClosure(sessionID, execution, closure, 'time_reserve', { trigger: 'time_reserve', remainingMs: tr.remainingMs, reserveMs: tr.effectiveReserveMs }, now);
@@ -102,10 +106,18 @@ export class SolverLifecycle {
       if (turnElapsedMs >= afterTurnMs)
         this.enterSolverClosure(sessionID, execution, closure, 'turn_wall_clock', { trigger: 'turn_wall_clock', turnElapsedMs, closureAfterTurnMs: afterTurnMs }, now);
     }
+    const graceMs = this.deps.options().budget.solverCheckpointGraceMs, checkpoint = this.solverCheckpoints.get(execution.ref);
+    if (closure.state !== 'exploration' || graceMs === undefined || !checkpoint?.due || !checkpoint.presented) return;
+    if (checkpoint.due.reason === 'post_compaction' && !allowPostCompactionGrace) return;
+    const graceElapsedMs = Math.max(0, now - checkpoint.presented.at);
+    if (graceElapsedMs >= graceMs)
+      this.enterSolverClosure(sessionID, execution, closure, 'checkpoint_grace_exhausted', { trigger: 'checkpoint_grace_exhausted', checkpointReason: checkpoint.due.reason,
+        primaryCalls: this.deps.models().recordsForExecution(execution.ref).filter(r => r.requestKind === 'primary').length, graceMs, graceElapsedMs }, now);
   }
   /**
-   * Time-reserve trigger (M5) then turn wall-clock trigger (V6 §2.1.2), both against one `now`; returns the execution's current phase (one-way closure).
-   * The wall-clock trigger needs a numeric dispatchedAt, so a hand-built execution without it never enters turn_wall_clock.
+   * Time-reserve trigger (M5), turn wall-clock trigger (V6 §2.1.2), then checkpoint wall-clock grace, all against one `now`; returns the execution's current
+   * phase (one-way closure). The wall-clock trigger needs a numeric dispatchedAt, so a hand-built execution without it never enters turn_wall_clock.
+   * 呼叫端是工具入口與投影，所以刻意沿用 `allowPostCompactionGrace` 的預設 false（原因見 evaluateTimedClosure）；其他檢查點原因與另兩個時間觸發在這裡即時收束。
    */
   private refreshSolverClosure(binding: Binding, now: number = Date.now()): SolverClosure | undefined {
     if (binding.role !== 'domain-solver') return;
@@ -138,12 +150,12 @@ export class SolverLifecycle {
   }
   /** model.call 准入中由模型呼叫本身觸發的 closure；呼叫端已確認是 domain-solver 的本回合並計入本次呼叫（壓縮除外）。 */
   evaluateAdmissionTriggers(binding: Binding, turn: Execution, body: Record<string, unknown>): void {
-    const { solverClosureReserveMs, solverClosureAfterTurnMs, solverClosureAfterModelCalls: afterCalls } = this.deps.options().budget;
-    // V27 §3.3.1：任一觸發鍵存在才建立 closure 狀態。以同一 `now` 依序判定 time_reserve、turn_wall_clock、turn_model_calls，再判定 context_pressure；
+    const { solverClosureReserveMs, solverClosureAfterTurnMs, solverClosureAfterModelCalls: afterCalls, solverCheckpointGraceMs } = this.deps.options().budget;
+    // V27 §3.3.1：任一觸發鍵存在才建立 closure 狀態。以同一 `now` 依序判定 time_reserve、turn_wall_clock、檢查點牆鐘寬限（含 post_compaction）、turn_model_calls，再判定 context_pressure；
     // 先成立者保留自己的原因。都不拒絕這次已准入的呼叫，也不扣寬限；時間判定與 refreshSolverClosure 共用。
-    if (solverClosureReserveMs !== undefined || solverClosureAfterTurnMs !== undefined || afterCalls !== undefined) {
+    if (solverClosureReserveMs !== undefined || solverClosureAfterTurnMs !== undefined || afterCalls !== undefined || solverCheckpointGraceMs !== undefined) {
       const now = Date.now(), closure = this.solverClosure(turn);
-      this.evaluateTimedClosure(binding.sessionID, turn, closure, binding.expiresAt, now);
+      this.evaluateTimedClosure(binding.sessionID, turn, closure, binding.expiresAt, now, true);
       // V27 §3.3.2：壓縮呼叫沒有計入本回合次數，也就不能觸發次數 closure；時間觸發照常判定。
       if (closure.state === 'exploration' && afterCalls !== undefined && resolveRequestKind(body.requestKind) !== 'compaction' && (turn.modelCalls ?? 0) >= afterCalls)
         this.enterSolverClosure(binding.sessionID, turn, closure, 'turn_model_calls', { trigger: 'turn_model_calls', modelCalls: turn.modelCalls, closureAfterModelCalls: afterCalls }, now);
@@ -325,6 +337,7 @@ export class SolverLifecycle {
    * checkpoint makes it presented and costs no grace. Each later primary uses one grace call; the first one beyond the grace enters the one-way
    * closure, and like any call that crosses a trigger it stays admitted and is not counted as a closure call. A compaction request never presents
    * the checkpoint even when it consumed the delivery: the full projection after it carries the checkpoint again.
+   * 牆鐘寬限（solverCheckpointGraceMs）與次數寬限先到者生效。
    */
   admitSolverCheckpoint(binding: Binding, admitNo: number, requestKind: unknown, deliveries: ReadonlyArray<Record<string, unknown>>, now: number): void {
     const evaluated = this.evaluateSolverCheckpoint(binding, now, admitNo);
@@ -338,7 +351,12 @@ export class SolverLifecycle {
       this.deps.audit.record(binding.sessionID, 'solver.checkpoint.presented', true, undefined, { challengeId: execution.challengeId, execution: execution.ref, admitNo, reason });
       return;
     }
-    const graceCalls = this.deps.options().budget.solverCheckpointGraceCalls;
+    const { solverCheckpointGraceCalls: graceCalls, solverCheckpointGraceMs: graceMs } = this.deps.options().budget;
+    // 牆鐘兜底：admit() 與本次呼叫之間時鐘可能跨界。只設 graceMs 也要生效，所以放在 graceCalls 的提前返回之前。
+    if (graceMs !== undefined && Math.max(0, now - checkpoint.presented.at) >= graceMs) {
+      this.evaluateTimedClosure(binding.sessionID, execution, this.solverClosure(execution), binding.expiresAt, now, true);
+      return;
+    }
     if (graceCalls === undefined) return;
     if (checkpoint.graceCallsUsed < graceCalls) { checkpoint.graceCallsUsed++; return; }
     const closure = this.solverClosure(execution);
@@ -389,7 +407,7 @@ export class SolverLifecycle {
       now, localStop: (running ? localStopFor(running)?.reason : undefined) ?? null,
       turn: turn ? { ...(turn.dispatchedAt !== undefined ? { dispatchedAt: turn.dispatchedAt } : {}), modelCalls: turn.modelCalls ?? 0 } : null,
       closure: solver ? { state: solver.state, reason: solver.reason ?? null } : null,
-      ...(evaluated?.checkpoint.due ? { checkpoint: { executionRef: evaluated.execution.ref, view: this.checkpointView(evaluated.execution, evaluated.checkpoint, evaluated.checkpoint.due.reason) } } : {}),
+      ...(evaluated?.checkpoint.due ? { checkpoint: { executionRef: evaluated.execution.ref, view: this.checkpointView(evaluated.execution, evaluated.checkpoint, evaluated.checkpoint.due.reason, now) } } : {}),
       // V25 §3.1：綁定與 execution 的角色都須相符；沒有唯一 execution 時省略，不猜。
       ...(turn && binding.role === 'domain-solver' && turn.role === binding.role ? { cadence: this.cadenceView(turn, now) } : {})
     };
@@ -400,10 +418,13 @@ export class SolverLifecycle {
       experiments_since_hypothesis: cadence?.experimentsSinceHypothesis ?? 0, hypothesis_written: cadence?.hasHypothesisWrite ?? false,
       ...(this.deps.firstTurnHalfElapsedNoCandidate?.(execution, now, this.deps.options().expiresAt) === true ? { first_turn_half_elapsed_no_candidate: true as const } : {}) };
   }
-  private checkpointView(execution: Execution, checkpoint: SolverCheckpoint, reason: SolverCheckpointReason): SolverCheckpointView {
-    const facts = this.checkpointFacts(execution), graceCalls = this.deps.options().budget.solverCheckpointGraceCalls;
+  private checkpointView(execution: Execution, checkpoint: SolverCheckpoint, reason: SolverCheckpointReason, now: number): SolverCheckpointView {
+    const facts = this.checkpointFacts(execution), { solverCheckpointGraceCalls: graceCalls, solverCheckpointGraceMs: graceMs } = this.deps.options().budget;
+    // 取整分鐘（同 budget.remaining_min）：逐毫秒的值會讓每次投影都變，delta 去重失效。未呈現時寬限尚未起算。
+    const presentedMs = checkpoint.presented ? Math.max(0, now - checkpoint.presented.at) : 0;
     return { due: true, reason, primary_calls: facts.primary.length, calls_since_compaction: facts.primaryCallsSinceCompaction, compactions: facts.compactions,
       experiments_since_workbook: facts.experimentsSinceWorkbook, ...(graceCalls !== undefined ? { grace_calls_remaining: Math.max(0, graceCalls - checkpoint.graceCallsUsed) } : {}),
+      ...(graceMs !== undefined ? { grace_remaining_min: Math.floor(Math.max(0, graceMs - presentedMs) / 60_000) } : {}),
       heavy_reasoning_steps: facts.heavyReasoningSteps, heavy_reasoning_total_ms: facts.heavyReasoningTotalMs };
   }
   // ---- context pressure ----
