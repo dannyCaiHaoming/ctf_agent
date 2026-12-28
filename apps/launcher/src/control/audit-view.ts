@@ -145,9 +145,14 @@ export class AuditView {
     }
     return latest;
   }
-  /** Whether a domain-solver dispatch was registered for the challenge after audit `seq`; a Coordinator redirect note or a resumed session is not a registration. */
+  /**
+   * Whether a domain-solver was dispatched for the challenge after audit `seq`: an admitted `dispatch.register` or `dispatch.resume`, since either
+   * one lets the Solver run again. A Coordinator redirect note is not a dispatch, and a refused one records neither op. The warning text still
+   * says "dispatch registered" and is meant to cover a resume too.
+   * Known limit: a resume that only wraps up also counts, so "Critic redirect → resume → Coordinator redirect → stop" no longer warns.
+   */
   domainDispatchedSince(challenge: string, seq: number): boolean {
-    return this.audit.some(a => a.seq > seq && a.allow && a.op === 'dispatch.register'
+    return this.audit.some(a => a.seq > seq && a.allow && (a.op === 'dispatch.register' || a.op === 'dispatch.resume')
       && (a.detail as Record<string, unknown> | undefined)?.role === 'domain-solver' && (a.detail as Record<string, unknown> | undefined)?.challengeId === challenge);
   }
   /**

@@ -406,7 +406,7 @@ export class ControlFacts {
    * Role-review design §3.6 (M1/M3): non-blocking reminders on a Coordinator progress.note; the note itself is always accepted.
    * stop_and_report without skip_review_reason: unreviewed refutations, open hypotheses, open questions, post-Critic entries or (r28) working-role
    * entries with no applicable Critic note yet, (r32) a latest attributed Critic redirect with required_checks and no later domain-solver
-   * dispatch.register for that challenge (all while the target is not currently unreachable), or proposed candidates.
+   * dispatch.register or dispatch.resume for that challenge (all while the target is not currently unreachable), or proposed candidates.
    * redirect with required_checks: fewer new Coordinator `questions` entries (excluding `supersedes`) for that challenge since the latest applicable Critic note than `required_checks.length`.
    */
   coordinatorNoteWarnings(binding:Binding,note:ReturnType<typeof validateProgressNote>):string[] {
@@ -445,8 +445,8 @@ export class ControlFacts {
           // V18 (MF-09): questions answered or dropped after the latest applicable Critic note and not covered by a later one (reviewed_ids clears them).
           const closures=this.deps.auditView().postCriticPendingEntries(ch,rows).filter(isClosedQuestion).map(e=>e.id).sort((a,b)=>a-b);
           if(closures.length)warnings.push(`${ch}: post_critic_question_closures [${closures.slice(0,STOP_READINESS_CLOSED_QUESTIONS_MAX).join(',')}${closures.length>STOP_READINESS_CLOSED_QUESTIONS_MAX?',…':''}] — questions closed after the latest Critic review; dispatch recovery-critic to confirm them, or set skip_review_reason`);
-          // r32: the latest Critic note attributed to this challenge recommended redirect with required_checks and no domain-solver dispatch was
-          // registered for it afterwards. A Coordinator redirect note or a resumed session is not a new registration.
+          // r32: the latest Critic note attributed to this challenge recommended redirect with required_checks and no domain-solver dispatch
+          // (register or resume) happened for it afterwards. A Coordinator redirect note is not a dispatch.
           const latestCritic=this.deps.auditView().latestCriticNote(ch);
           const checks=latestCritic?.detail.route==='redirect'&&Array.isArray(latestCritic.detail.required_checks)?latestCritic.detail.required_checks:[];
           if(latestCritic&&checks.length>0&&!this.deps.auditView().domainDispatchedSince(ch,latestCritic.seq)) {

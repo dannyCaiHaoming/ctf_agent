@@ -1,6 +1,7 @@
 // 把宿主 audit 記錄投影成去敏的 ProgressEvent；只放行固定欄位與封閉詞彙。
-import { isRole } from '../control/policy.js';
+import { isRole, type DenialCategory } from '../control/policy.js';
 import type { AuditRecord } from '../control/types.js';
+import type { HttpTransportPhase } from '../http-tools.js';
 import { WORKBOOK_MISSING_PRIMITIVES_MAX, WORKBOOK_SLOTS, parseStoredWorkbookInvalidates } from '../experience/workbook-entries.js';
 import { normalizeKnowledgeRefKey } from '../knowledge-funnel.js';
 import { OFFLINE_REASON_CODES, knowledgeReadSignalPath, knowledgeSkillSignalName } from '../offline-knowledge-guidance.js';
@@ -41,6 +42,11 @@ const CLOSURE_CAP_REASON = 'solver_closure_grace_exhausted';
 const STATIC_ANALYST_CAP_REASON = 'static_analyst_model_calls_exhausted';
 const CHILD_STOP_STATES = new Set(['stopped', 'unknown', 'completed', 'failed']);
 const MODEL_ERROR_CLASSES = new Set(['auth', 'rate_limit', 'server_error', 'client_error', 'context_overflow', 'content_filter', 'output_length', 'network_or_timeout', 'aborted', 'unknown']);
+// tool.execute 失敗紀錄的拒絕類別與 HTTP 傳輸階段；以型別列舉，上游增減成員時這裡會型別錯誤。
+const DENIAL_CATEGORIES: Record<DenialCategory, true> = { policy: true, closure: true, budget: true, dispatch: true, validation: true, artifact_source: true, transport: true, state: true, other: true };
+const TRANSPORT_PHASES: Record<HttpTransportPhase, true> = { connect: true, write: true, response_head: true, response_body: true };
+// http.batch 結算的封閉計數欄位（resource-ledger.ts httpBatchSummary）。
+const HTTP_BATCH_KEYS = ['total', 'ok', 'failed', 'connectionReset', 'timeout', 'cancelled', 'other'] as const;
 
 // V22 §4.6 callback.static_stall_signal：只放行宿主識別碼與計數，其他值整欄省略。
 const STATIC_STALL_OP = 'callback.static_stall_signal';
@@ -122,6 +128,34 @@ function statusFor(record: AuditRecord, result?: unknown): string {
 }
 
 const isCount = (v: number): boolean => Number.isSafeInteger(v) && v >= 0;
+const isCountValue = (v: unknown): v is number => typeof v === 'number' && isCount(v);
+
+/**
+ * `http.request` 連線失敗紀錄的 `error` 是 JSON 字串：只重建白名單欄位，原字串（可能含路徑或自由文字）永不帶出。
+ * phase／durationMs／bytesReceived 必填，statusCode 選填；任一缺漏或不合法即整個省略，不留部分欄位。
+ */
+function safeTransport(error: unknown): Record<string, unknown> | undefined {
+  if (typeof error !== 'string') return undefined;
+  let parsed: unknown;
+  try { parsed = JSON.parse(error); } catch { return undefined; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const { phase, durationMs, bytesReceived, statusCode } = parsed as Record<string, unknown>;
+  if (typeof phase !== 'string' || !Object.hasOwn(TRANSPORT_PHASES, phase) || !isCountValue(durationMs) || !isCountValue(bytesReceived)) return undefined;
+  if (statusCode !== undefined && !(isCountValue(statusCode) && statusCode >= 100 && statusCode <= 599)) return undefined;
+  return { phase, durationMs, bytesReceived, ...(statusCode !== undefined ? { statusCode } : {}) };
+}
+
+/** 七個計數皆為非負安全整數且兩條不變式成立才整欄保留。 */
+function safeHttpBatch(value: unknown): Record<string, number> | undefined {
+  const detail = object(value), counts: Partial<Record<typeof HTTP_BATCH_KEYS[number], number>> = {};
+  for (const key of HTTP_BATCH_KEYS) {
+    const count = detail[key];
+    if (!isCountValue(count)) return undefined;
+    counts[key] = count;
+  }
+  const { total, ok, failed, connectionReset, timeout, cancelled, other } = counts as Record<typeof HTTP_BATCH_KEYS[number], number>;
+  return total === ok + failed && failed === connectionReset + timeout + cancelled + other ? counts as Record<string, number> : undefined;
+}
 
 /** 只複製通過 ok 的 number；其他型別一律丟棄，鍵序依 keys。 */
 function copyNumbers(detail: Record<string, unknown>, facts: Record<string, unknown>, keys: readonly string[], ok: (v: number) => boolean): void {
@@ -266,6 +300,8 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       const facts = pick(detail, ['callID', 'tool', 'job', 'result', 'exitCode', 'durationMs'], redactions);
       // C4: a host-computed short hash of structured result facts; accepted only as a bounded hex string.
       if (typeof detail.outcomeFingerprint === 'string' && /^[0-9a-f]{1,32}$/.test(detail.outcomeFingerprint)) facts.outcomeFingerprint = detail.outcomeFingerprint;
+      const httpBatch = safeHttpBatch(detail.httpBatch);
+      if (httpBatch) facts.httpBatch = httpBatch;
       return facts;
     }
     case 'solver.closure': {
@@ -331,7 +367,15 @@ function safeDetail(op: string, raw: unknown, redactions: readonly string[]): Re
       if (typeof detail.outcome === 'string' && CHILD_ISOLATION_WAKE_OUTCOMES.has(detail.outcome)) facts.outcome = detail.outcome;
       return facts;
     }
-    case 'tool.before': case 'tool.execute': case 'tool.after': return pick(detail, ['tool', 'callID', 'result'], redactions);
+    case 'tool.before': case 'tool.after': return pick(detail, ['tool', 'callID', 'result'], redactions);
+    case 'tool.execute': {
+      // 失敗紀錄的封閉診斷：denialCategory 只放固定詞彙（digest 另行剔除），傳輸欄位只限 http.request。
+      const facts = pick(detail, ['tool', 'callID', 'result'], redactions);
+      if (typeof detail.denialCategory === 'string' && Object.hasOwn(DENIAL_CATEGORIES, detail.denialCategory)) facts.denialCategory = detail.denialCategory;
+      const transport = detail.tool === 'http.request' ? safeTransport(detail.error) : undefined;
+      if (transport) facts.transport = transport;
+      return facts;
+    }
     case 'assign': {
       const facts = pick(detail, ['role', 'challenge', 'version', 'cleared'], redactions);
       const focusIds = safeFocusIds(detail.focus_ids);

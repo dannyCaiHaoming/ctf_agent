@@ -48,7 +48,7 @@ describe('V25 §3.3：jobsSinceLastHttpCall', () => {
     expect(digest.stagnation).toEqual(signals(entries));
   });
 
-  it('completed 與 timeout 的 http.request／http.batch 都歸零，歸零值保留 0；批次子項狀態不在事件內', () => {
+  it('completed 與 timeout 的 http.request／http.batch 都歸零，歸零值保留 0；歸零不看批次子項狀態', () => {
     for (const call of [http(), http('timeout'), batch(), batch('timeout')]) {
       expect(interval([call, job(), job()])).toBe(2);
       expect(interval([http(), job(), call])).toBe(0);

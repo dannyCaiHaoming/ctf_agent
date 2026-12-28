@@ -12,6 +12,7 @@ import { withoutStopNotice } from './helpers/stop-notice.js';
 import { bindSession, storeIn } from './helpers/bound-service.js';
 import { CONTEXT_HEADER as HEADER, buildControlService } from './helpers/control-service-harness.js';
 import { internalsOf } from './helpers/control-service-internals.js';
+import { AuditView } from '../../apps/launcher/src/control/audit-view.js';
 
 // Critic view (V17-P2): the r22 Recovery Critic view budget and entry-level delta rebuild, the r32 time reserve fact and Critic
 // redirect reminder, and the V19 B2b invalidated_refutations block. The other host-fact projections are in
@@ -22,7 +23,7 @@ const temp = useTempCleanup({ before: () => { vi.restoreAllMocks(); } });
 // ---------------------------------------------------------------- r32 time reserve and redirect reminder
 
 // r32 design v2: the host time_reserve fact shared by solver closure, the Coordinator/Critic header and progress.read, and the
-// non-blocking stop_and_report reminder for a Critic redirect with required_checks and no later domain-solver dispatch registration.
+// non-blocking stop_and_report reminder for a Critic redirect with required_checks and no later domain-solver dispatch (register or resume).
 // Synthetic local data only; every assertion is about mechanical clock comparisons, identities, sequences and serialized sizes.
 const SECRET = 'synthetic-store-secret-0123456789';
 const RUN_SECRET = 'synthetic-run-redaction-9876543210';
@@ -269,36 +270,99 @@ describe('r32 §2.3: progress.read timeReserve', () => {
   });
 });
 
-describe('r32 §2.4: Critic redirect with required_checks and no later domain-solver dispatch registration', () => {
+describe('r32 §2.4: Critic redirect with required_checks and no later domain-solver dispatch (register or resume)', () => {
   const lastCriticSeq = (f: ReturnType<typeof fixture>) => f.service.audit.filter(r => r.op === 'progress.note' && r.allow && r.role === 'recovery-critic').at(-1)!.seq;
   const message = (c: string, seq: number, checks: number, reserve = '') =>
     `${c}: latest recovery-critic note (seq ${seq}) recommended redirect (${checks} required_checks) with no later domain-solver dispatch registered for this challenge${reserve} — review redirect or set skip_review_reason`;
-
-  it('warns with host facts and the time_reserve fact, is audited, survives a Coordinator redirect note and a resume, and clears on dispatch.register', async () => {
+  const blocker = (f: ReturnType<typeof fixture>) => f.service.stopReadiness('X').blockers.critic_redirect_unexecuted;
+  const dispatched = (f: ReturnType<typeof fixture>, op: 'dispatch.register' | 'dispatch.resume', challenge: string, after: number) =>
+    f.service.audit.some(r => r.op === op && r.allow && r.seq > after && (r.detail as any).challengeId === challenge);
+  /** A settled X Solver followed by a Critic redirect; `before` runs between the two. The warning and the blocker are confirmed before returning. */
+  const warned = async (before?: (f: ReturnType<typeof fixture>) => Promise<unknown>) => {
     const f = fixture({budget: RESERVE, remainingMs: 16 * MIN, running: false});
     await f.dispatch('old-x', 'X');
+    await before?.(f);
     await f.criticNote({challenge: 'X', required_checks: ['check the scope', 'check the layer']});
     const seq = lastCriticSeq(f);
     const expected = message('X', seq, 2, ' (time_reserve active=false, effective_reserve_ms=120000, remaining_before_reserve_min=14)');
-    const warned = await f.stop({challenge: 'X'});
-    expect(warned.warnings).toEqual([expected]);
+    expect((await f.stop({challenge: 'X'})).warnings).toEqual([expected]);
+    expect(blocker(f)).toBe(1);
+    return {f, seq, expected};
+  };
+
+  it('warns with host facts and the time_reserve fact, is audited, and survives a Coordinator redirect note', async () => {
+    const {f, expected} = await warned();
     const audited = f.service.audit.filter(r => r.op === 'progress.note' && r.role === 'coordinator').at(-1)!;
     expect((audited.detail as any).warnings).toEqual([expected, STOP_AND_REPORT_NOTICE]);
-    // Resuming the older session is not a new registration.
-    expect(await f.resume('old-x')).toMatchObject({allowed: true});
-    expect(f.service.audit.some(r => r.op === 'dispatch.resume' && r.seq > seq)).toBe(true);
-    f.settle('old-x');
-    expect((await f.stop({challenge: 'X'})).warnings).toEqual([expected]);
-    // Writing the Coordinator redirect note alone does not either.
     await f.call('root', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'adopt', challenge: 'X', required_checks: ['check the scope']});
     expect((await f.stop({challenge: 'X'})).warnings).toEqual([expected]);
-    // A domain-solver registration for Y does not clear X.
+    expect(blocker(f)).toBe(1);
+  });
+
+  it('a domain-solver register or resume for another challenge does not clear it', async () => {
+    const {f, seq, expected} = await warned(x => x.dispatch('old-y', 'Y'));
     await f.dispatch('fresh-y', 'Y');
+    expect(await f.resume('old-y')).toMatchObject({allowed: true});
+    f.settle('old-y');
+    expect(dispatched(f, 'dispatch.register', 'Y', seq)).toBe(true);
+    expect(dispatched(f, 'dispatch.resume', 'Y', seq)).toBe(true);
     expect((await f.stop({challenge: 'X'})).warnings).toEqual([expected]);
+    expect(blocker(f)).toBe(1);
+  });
+
+  it('skip_review_reason suppresses the warning', async () => {
+    const {f} = await warned();
     expect(await f.stop({challenge: 'X', skip_review_reason: 'deadline reached'})).not.toHaveProperty('warnings');
+  });
+
+  it('a later dispatch.register for the challenge clears it', async () => {
+    const {f, seq} = await warned();
     await f.register('fresh-x', 'X');
-    expect(f.service.audit.some(r => r.op === 'dispatch.register' && (r.detail as any).challengeId === 'X' && r.seq > seq)).toBe(true);
+    expect(dispatched(f, 'dispatch.register', 'X', seq)).toBe(true);
     expect(await f.stop({challenge: 'X'})).not.toHaveProperty('warnings');
+    expect(blocker(f)).toBe(0);
+  });
+
+  it('a dispatch.resume after the Critic redirect clears it', async () => {
+    const {f, seq} = await warned();
+    expect(await f.resume('old-x')).toMatchObject({allowed: true});
+    f.settle('old-x');
+    expect(dispatched(f, 'dispatch.resume', 'X', seq)).toBe(true);
+    expect(dispatched(f, 'dispatch.register', 'X', seq)).toBe(false);
+    expect(await f.stop({challenge: 'X'})).not.toHaveProperty('warnings');
+    expect(blocker(f)).toBe(0);
+  });
+
+  it('a dispatch.resume before the Critic redirect does not clear it', async () => {
+    const {f, seq, expected} = await warned(async x => {
+      expect(await x.resume('old-x')).toMatchObject({allowed: true});
+      x.settle('old-x');
+    });
+    expect(f.service.audit.some(r => r.op === 'dispatch.resume' && r.allow && r.seq < seq)).toBe(true);
+    expect((await f.stop({challenge: 'X'})).warnings).toEqual([expected]);
+    expect(blocker(f)).toBe(1);
+  });
+
+  it('a refused resume does not clear it, and a denied dispatch.resume record never counts', async () => {
+    const {f, seq, expected} = await warned();
+    // A Coordinator redirect after the old Solver was created makes the host refuse to resume it.
+    await f.call('root', 'progress.note', {stage: 'recovery', route: 'redirect', summary: 'adopt', challenge: 'X'});
+    await expect(f.resume('old-x')).rejects.toThrow('predates latest redirect');
+    expect(dispatched(f, 'dispatch.resume', 'X', seq)).toBe(false);
+    expect((await f.stop({challenge: 'X'})).warnings).toEqual([expected]);
+    expect(blocker(f)).toBe(1);
+    const record = (allow: boolean) => ({seq: 5, t: 5, at: 5, sessionID: 'root', op: 'dispatch.resume', allow, detail: {role: 'domain-solver', challengeId: 'X'}});
+    expect(new AuditView([record(false)], {challenges: []}).domainDispatchedSince('X', 1)).toBe(false);
+    expect(new AuditView([record(true)], {challenges: []}).domainDispatchedSince('X', 1)).toBe(true);
+    const otherRole = (role: string) => ({ ...record(true), detail: { role, challengeId: 'X' } });
+    expect(new AuditView([otherRole('static-analyst'), otherRole('recovery-critic')], {challenges: []}).domainDispatchedSince('X', 1)).toBe(false);
+  });
+
+  it('the stop readiness blocker itself goes from 1 to 0 across a resume', async () => {
+    const {f} = await warned();
+    expect(blocker(f)).toBe(1);
+    expect(await f.resume('old-x')).toMatchObject({allowed: true});
+    expect(blocker(f)).toBe(0);
   });
 
   it('without a configured reserve the reminder carries no time_reserve fact', async () => {

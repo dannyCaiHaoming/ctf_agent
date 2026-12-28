@@ -22,6 +22,24 @@ export const MAX_ACTIVE_PACED_HTTP_PER_RUN = 2;
 
 type HttpAdapter = ReturnType<typeof createHttpTools>;
 
+/**
+ * `http.batch` 各項結果的封閉計數，只寫進 `tool.settled` 稽核（供進度檢視）；不進 outcomeFingerprint、資源快照或實驗計數。
+ * 不變式：total = ok + failed，failed = connectionReset + timeout + cancelled + other；任何非數字都算 failed，確保恆成立。
+ * `failed` 不等於傳輸失敗：`other` 也包含 http rate、scope、connection refused 等。
+ */
+function httpBatchSummary(results: readonly unknown[]) {
+  const summary = { total: results.length, ok: 0, failed: 0, connectionReset: 0, timeout: 0, cancelled: 0, other: 0 };
+  for (const status of results) {
+    if (typeof status === 'number') { summary.ok++; continue; }
+    summary.failed++;
+    if (status === 'connection reset') summary.connectionReset++;
+    else if (status === 'timeout') summary.timeout++;
+    else if (status === 'cancelled') summary.cancelled++;
+    else summary.other++;
+  }
+  return summary;
+}
+
 export interface ResourceLedgerDeps {
   /** 一律當下取值；建構 ResourceLedger 時 facade 的其他成員可能尚未建立。 */
   options(): ControlOptions;
@@ -183,9 +201,11 @@ export class ResourceLedger {
     // The call's arguments are deliberately excluded, so a renamed script or changed argv with the same result keeps the same fingerprint.
     const outcomeFingerprint = fingerprintJson({ tool: resource.tool, result, ...(exitCode !== undefined ? { exitCode } : {}),
       ...(streams ? { streams } : {}), ...(resource.outcome ?? {}), ...(outcome ?? {}) }).slice(0, 16);
+    const batchResults = resource.tool === 'http.batch' && Array.isArray(resource.outcome?.results) ? resource.outcome.results as unknown[] : undefined;
     const settledSeq = this.deps.audit.record(resource.sessionID, 'tool.settled', resource.state === 'settled', undefined, {
       callID: resource.callID, tool: resource.tool, job: resource.job, result,
-      ...(exitCode !== undefined ? { exitCode } : {}), ...(streams ? { streams } : {}), outcomeFingerprint
+      ...(exitCode !== undefined ? { exitCode } : {}), ...(streams ? { streams } : {}),
+      ...(batchResults ? { httpBatch: httpBatchSummary(batchResults) } : {}), outcomeFingerprint
     });
     if (counted && result !== 'cleanup_unknown') this.deps.solver().noteSettledExperiment(resource, result, jobTerminalConfirmed, settledSeq, outcomeFingerprint, batchHopStarted);
     // r36: captured outputs take the exact seq returned by `tool.settled` (immune to synchronous onAudit re-entry);

@@ -40,7 +40,7 @@ export interface StagnationSignal {
   repeatedOutcomes: Array<{ tool: string; outcomeFingerprint: string; count: number }>;
   /**
    * V25 §3.3：距上次 HTTP 呼叫完成或逾時以來，結束或逾時的 job.run 數；尚無這種 HTTP 呼叫時省略。只是呼叫層級統計，不代表有效實驗：
-   * 事件不含 http.batch 子項狀態，子項全部失敗的批次仍會歸零。
+   * 本欄不讀事件的 http.batch 子項計數（`httpBatch`），子項全部失敗的批次仍會歸零。
    */
   jobsSinceLastHttpCall?: number;
   /**

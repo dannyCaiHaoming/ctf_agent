@@ -26,6 +26,16 @@ export {
 /** 送達／讀取紀錄只供 progress.jsonl 離線檢視；模型可見的 digest 留 facts 鍵但清空，不重複帶入已呈現的內容。 */
 const DIGEST_FACTLESS_OPS: ReadonlySet<string> = new Set(['context.presented', 'knowledge.signal', 'assign.recommended']);
 
+/**
+ * digest 的 facts 是模型可見的：拒絕類別只供稽核（progress.jsonl 保留），這裡剔除。
+ * `tool.execute` 的 `transport` 與 `tool.settled` 的 `httpBatch`（皆為封閉 enum／整數）刻意保留，是模型可見的新事實。
+ */
+function digestFacts(event: ProgressEvent): Record<string, unknown> {
+  if (DIGEST_FACTLESS_OPS.has(event.op)) return {};
+  const { denialCategory: _auditOnly, ...facts } = event.facts ?? {};
+  return facts;
+}
+
 export class ProgressLedger {
   private readonly events: ProgressEvent[] = [];
   private readonly directory: string;
@@ -71,7 +81,7 @@ export function progressDigest(audit: readonly AuditRecord[], input: { runId: st
   const events = projectAudit(audit, input.runId, input.redactions);
   const limit = Math.max(1, Math.min(200, Math.floor(input.limit ?? 80)));
   const compact = (event: ProgressEvent) => ({ seq: event.seq, at: event.at, role: event.role ?? null, challenge: event.challenge ?? null,
-    kind: event.kind, op: event.op, status: event.status, summary: event.summary, facts: DIGEST_FACTLESS_OPS.has(event.op) ? {} : event.facts ?? {} });
+    kind: event.kind, op: event.op, status: event.status, summary: event.summary, facts: digestFacts(event) });
   return {
     schema: 'progress-digest/v1', runId: input.runId, generatedAt: new Date().toISOString(), eventCount: events.length,
     usage: input.usage ? { availability: input.usage.availability, observableTokens: input.usage.input + input.usage.output + input.usage.reasoning, incomplete: input.usage.incomplete } : null,

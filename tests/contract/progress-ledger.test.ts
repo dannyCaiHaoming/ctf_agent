@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { ProgressLedger, progressDigest, foldWorkbookAuditState, isRefutationReviewed, workbookAuditKey, type ProgressEvent, renderProgressMarkdown, summarizeToolArgs, validateProgressNote } from '../../apps/launcher/src/progress-ledger.js';
+import { projectAudit } from '../../apps/launcher/src/progress/audit-projection.js';
+import type { AuditRecord } from '../../apps/launcher/src/control/types.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
 
 const temp = useTempCleanup();
@@ -723,5 +725,87 @@ describe('knowledge delivery and read events: closed projection, ledger only', (
       { tool: 'skill', name: 'synth-web' },
       { role: 'domain-solver', challenge: 'synthetic-case', recommended_skill_refs: ['synth-web/a.md'] }
     ]);
+  });
+});
+
+describe('tool failure transport and http.batch counts projection', () => {
+  const record = (seq: number, op: string, detail: Record<string, unknown>, allow = true): AuditRecord =>
+    ({ seq, t: seq, at: 1_900_000_000_000 + seq, sessionID: 'solver', role: 'domain-solver', challengeId: 'synthetic-case', op, allow, ...(allow ? {} : { reason: 'denied: connection reset' }), detail });
+  const failed = (error: unknown, over: Record<string, unknown> = {}, op = 'tool.execute') =>
+    record(1, op, { tool: 'http.request', callID: 'c1', error, denialCategory: 'transport', ...over }, false);
+  const facts = (entry: AuditRecord) => projectAudit([entry], 'A')[0]!.facts;
+  const base = { tool: 'http.request', callID: 'c1', denialCategory: 'transport' };
+  const hop = { phase: 'response_head', durationMs: 5, bytesReceived: 0 };
+  const counts = { total: 3, ok: 1, failed: 2, connectionReset: 1, timeout: 1, cancelled: 0, other: 0 };
+  const settledBase = { callID: 'c2', tool: 'http.batch', result: 'completed' };
+  const settled = (httpBatch: unknown) => record(2, 'tool.settled', { ...settledBase, httpBatch });
+
+  it('keeps the closed transport shape of a failed http.request, with or without a status code, and drops extra keys', () => {
+    expect(facts(failed(JSON.stringify(hop)))).toEqual({ ...base, transport: hop });
+    const withStatus = { phase: 'response_body', durationMs: 9, bytesReceived: 12, statusCode: 502 };
+    expect(facts(failed(JSON.stringify(withStatus)))).toEqual({ ...base, transport: withStatus });
+    expect(facts(failed(JSON.stringify({ ...hop, url: `/private/${SECRET}`, body: CANDIDATE })))).toEqual({ ...base, transport: hop });
+  });
+
+  it.each<[string, unknown]>([
+    ['free text', `Error: connect failed at /private/${SECRET}`],
+    ['a JSON array', JSON.stringify([hop])],
+    ['JSON null', 'null'],
+    ['a JSON number', '42'],
+    ['a JSON string', JSON.stringify(SECRET)],
+    ['an object with only foreign keys', JSON.stringify({ path: SECRET })],
+    ['an unknown phase', JSON.stringify({ ...hop, phase: 'dns' })],
+    ['a prototype-named phase', JSON.stringify({ ...hop, phase: 'toString' })],
+    ['a missing bytesReceived', JSON.stringify({ phase: 'connect', durationMs: 1 })],
+    ['a negative duration', JSON.stringify({ ...hop, durationMs: -1 })],
+    ['fractional bytes', JSON.stringify({ ...hop, bytesReceived: 0.5 })],
+    ['a string status', JSON.stringify({ ...hop, statusCode: '200' })],
+    ['an out-of-range status', JSON.stringify({ ...hop, statusCode: 600 })],
+    ['a null status', JSON.stringify({ ...hop, statusCode: null })],
+    ['a non-string error', hop],
+    ['an absent error', undefined]
+  ])('omits transport for %s without throwing or echoing the error', (_name, error) => {
+    const event = projectAudit([failed(error)], 'A')[0]!;
+    expect(event.facts).toEqual(base);
+    expect(JSON.stringify(event)).not.toContain(SECRET);
+  });
+
+  it('reads transport only from tool.execute of http.request; tool.before and tool.after keep the old projection', () => {
+    const shape = JSON.stringify(hop);
+    for (const tool of ['http.batch', 'callback.create', 'job.run']) expect(facts(failed(shape, { tool }))).toEqual({ tool, callID: 'c1', denialCategory: 'transport' });
+    for (const op of ['tool.before', 'tool.after']) expect(facts(failed(shape, {}, op))).toEqual({ tool: 'http.request', callID: 'c1' });
+  });
+
+  it('keeps only the closed denialCategory values', () => {
+    for (const category of ['policy', 'closure', 'budget', 'dispatch', 'validation', 'artifact_source', 'transport', 'state', 'other']) {
+      expect(facts(failed(undefined, { denialCategory: category }))).toHaveProperty('denialCategory', category);
+    }
+    for (const category of ['constructor', '__proto__', `free ${SECRET}`, 3, null, ['budget']]) {
+      expect(facts(failed(undefined, { denialCategory: category }))).not.toHaveProperty('denialCategory');
+    }
+  });
+
+  it('keeps httpBatch only when all seven counts are valid and both invariants hold', () => {
+    expect(facts(settled({ ...counts, urls: [SECRET] }))).toEqual({ ...settledBase, httpBatch: counts });
+    const { cancelled: _omitted, ...missing } = counts;
+    for (const bad of [undefined, null, [], 'x', 5, missing, { ...counts, failed: '2' }, { ...counts, total: 4 }, { ...counts, other: 1 },
+      // 兩條不變式成立、只有計數本身不合法：負數與非整數。
+      { total: 1, ok: 2, failed: -1, connectionReset: -1, timeout: 0, cancelled: 0, other: 0 },
+      { total: 2, ok: 0.5, failed: 1.5, connectionReset: 1.5, timeout: 0, cancelled: 0, other: 0 }]) {
+      expect(facts(settled(bad))).toEqual(settledBase);
+    }
+  });
+
+  it('writes denialCategory, transport and httpBatch to progress.jsonl, and only denialCategory stays out of the digest', async () => {
+    const dir = realpathSync(temp.tempDir('progress-transport-'));
+    const ledger = new ProgressLedger({ directory: dir, runId: 'A' });
+    await ledger.initialize();
+    const records = [failed(JSON.stringify(hop)), settled(counts)];
+    for (const entry of records) ledger.append(entry);
+    await ledger.flush();
+    const lines = (await readFile(join(dir, 'progress.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line) as ProgressEvent);
+    expect(lines.map(line => line.facts)).toEqual([{ ...base, transport: hop }, { ...settledBase, httpBatch: counts }]);
+    const recent = progressDigest(records, { runId: 'A' }).recent as Array<{ facts: Record<string, unknown> }>;
+    expect(recent.map(event => event.facts)).toEqual([{ tool: 'http.request', callID: 'c1', transport: hop }, { ...settledBase, httpBatch: counts }]);
   });
 });

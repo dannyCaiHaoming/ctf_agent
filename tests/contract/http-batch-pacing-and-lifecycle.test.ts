@@ -30,6 +30,7 @@ import {
   MAX_BODY_PACING_INTERVAL_MS, MIN_BODY_PACING_CHUNK_BYTES, MIN_BODY_PACING_INTERVAL_MS
 } from '../../apps/launcher/src/http-tools.js';
 import { summarizeToolArgs } from '../../apps/launcher/src/progress-ledger.js';
+import { projectAudit } from '../../apps/launcher/src/progress/audit-projection.js';
 import { acceptsArgs, nestedShape } from './helpers/pi-contract-harness.js';
 import { descriptionViews } from './helpers/tool-description-views.js';
 import { useTempCleanup } from './helpers/temp-cleanup.js';
@@ -312,6 +313,42 @@ describe('r26 http.batch fan-out', () => {
     const names = seen[0]!.raw.filter((_v, i) => i % 2 === 0);
     expect(names).toEqual(expect.arrayContaining(['X-Custom-Mixed', 'Authorization']));
     expect(names).not.toContain('x-custom-mixed');
+  });
+});
+// ---------------------------------------------------------------- http.batch settled failure counts
+
+describe('http.batch settled failure counts', () => {
+  /** A `/reset` path drops the connection before any response; every other path answers 200. */
+  const resetting: RequestListener = (req, res) => {
+    if (req.url?.startsWith('/reset')) { req.socket.resetAndDestroy(); return; }
+    res.writeHead(200); res.end('ok');
+  };
+  const none = { connectionReset: 0, timeout: 0, cancelled: 0, other: 0 };
+
+  it.each<[string, string[], Array<number | string>, Record<string, number>]>([
+    ['every item reset', ['/reset-1', '/reset-2'], ['connection reset', 'connection reset'], { total: 2, ok: 0, failed: 2, ...none, connectionReset: 2 }],
+    ['partial success', ['/a', '/reset', '/b'], [200, 'connection reset', 200], { total: 3, ok: 2, failed: 1, ...none, connectionReset: 1 }]
+  ])('%s: the call still completes and the counts reach the audit and the projection', async (_name, paths, results, expected) => {
+    const target = await server(resetting);
+    const { c } = await batchFixture(target);
+    const reply = await batch(c, 'a', paths.map(path => ({ url: `${target}${path}` })));
+    expect(reply.results.map(r => r.status ?? r.error)).toEqual(results);
+    const settled = c.audit.filter(a => a.op === 'tool.settled').at(-1)!;
+    expect(settled.detail).toMatchObject({ tool: 'http.batch', result: 'completed', httpBatch: expected });
+    const event = projectAudit(c.audit, 'run-batch').find(e => e.seq === settled.seq)!;
+    expect(event.facts).toMatchObject({ tool: 'http.batch', result: 'completed', httpBatch: expected });
+    expect(JSON.stringify(event)).not.toContain(target);
+  });
+
+  it('a failed single http.request reaches the projection as closed transport diagnostics', async () => {
+    const target = await server(resetting);
+    const { c } = await batchFixture(target);
+    await expect(c.handle('a', 'tool.execute', { tool: 'http.request', args: { url: `${target}/reset` }, callID: 'one' })).rejects.toThrow('connection reset');
+    const failure = c.audit.find(a => a.op === 'tool.execute' && !a.allow)!;
+    const event = projectAudit(c.audit, 'run-batch').find(e => e.seq === failure.seq)!;
+    expect(event.facts).toEqual({ tool: 'http.request', callID: 'one', denialCategory: 'transport',
+      transport: { phase: expect.any(String), durationMs: expect.any(Number), bytesReceived: 0 } });
+    expect(JSON.stringify(event)).not.toContain(target);
   });
 });
 // ---------------------------------------------------------------- V27 §3.3.5 http.batch settled experiments

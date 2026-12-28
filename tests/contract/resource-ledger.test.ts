@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuditRecord, ControlOptions, OutputSource, Resource, Role } from '../../apps/launcher/src/control/types.js';
+import { fingerprintJson } from '../../apps/launcher/src/progress-ledger.js';
 import { createStateMachineScenario } from './helpers/state-machine-fixture.js';
 
 // V23：ResourceLedger 只搭真的 DispatchState 與 SolverLifecycle，不需要 ControlService 或 SDK client。
@@ -178,6 +179,38 @@ describe('ResourceLedger：結算', () => {
     expect(abandon).not.toHaveBeenCalled();
     f.ledger.watch(f.resource('k2', 'http.request'), rpc.signal, abandon);
     expect(abandon).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ResourceLedger：http.batch 失敗計數', () => {
+  const none = { connectionReset: 0, timeout: 0, cancelled: 0, other: 0 };
+  const settle = (results: unknown[] | undefined, tool = 'http.batch') => {
+    const f = setup();
+    const call = f.resource('k1', tool);
+    if (results) f.ledger.setOutcome(call, { status: 'batch', results });
+    f.ledger.settleResource(call, 'completed');
+    return { f, detail: f.settledRecords()[0]!.detail as Record<string, unknown> };
+  };
+
+  it.each<[string, unknown[], Record<string, number>]>([
+    ['全部 connection reset', ['connection reset', 'connection reset'], { total: 2, ok: 0, failed: 2, ...none, connectionReset: 2 }],
+    ['部分成功（任何數字狀態碼都算 ok）', [200, 'connection reset', 500], { total: 3, ok: 2, failed: 1, ...none, connectionReset: 1 }],
+    ['逾時、取消與其他字串', ['timeout', 'cancelled', 'connection refused', 'http rate', 'error'], { total: 5, ok: 0, failed: 5, ...none, timeout: 1, cancelled: 1, other: 3 }],
+    ['非數字非字串的項目仍算 failed 與 other', [null, {}, true, undefined, 204], { total: 5, ok: 1, failed: 4, ...none, other: 4 }]
+  ])('%s', (_name, results, expected) => {
+    const summary = settle(results).detail.httpBatch as Record<string, number>;
+    expect(summary).toEqual(expected);
+    expect(summary.ok! + summary.failed!).toBe(summary.total);
+    expect(summary.connectionReset! + summary.timeout! + summary.cancelled! + summary.other!).toBe(summary.failed);
+  });
+
+  it('只寫進 tool.settled 稽核：指紋與快照不含計數；其他工具與沒有 results 的批次不寫', () => {
+    const results = ['timeout', 200];
+    const { f, detail } = settle(results);
+    expect(detail.outcomeFingerprint).toBe(fingerprintJson({ tool: 'http.batch', result: 'completed', status: 'batch', results }).slice(0, 16));
+    expect(JSON.stringify(f.ledger.resourceSnapshot())).not.toContain('httpBatch');
+    expect(settle(results, 'http.request').detail).not.toHaveProperty('httpBatch');
+    expect(settle(undefined).detail).not.toHaveProperty('httpBatch');
   });
 });
 
