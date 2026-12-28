@@ -485,6 +485,7 @@ describe('V20: the role output cap clamps primary calls and never compaction cal
     const compaction = await f.modelCall('sx', { requestKind: 'compaction' });
     expect(compaction.maxOutputTokens).toBe(100_000);
     expect(internalsOf(f.service).admissionCaps.get(compaction.admitNo)).toBe(100_000);
+    expect(await f.modelCall('sx')).toMatchObject({ maxOutputTokens: 4096 });
   });
 
   it('keeps compaction bounded by the remaining observable budget', async () => {

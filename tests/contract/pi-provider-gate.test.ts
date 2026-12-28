@@ -1205,3 +1205,46 @@ describe('HostCompaction：邊界路徑', () => {
     expect(t.fake.state.reports).toEqual([{ sessionID: 'ses_host', report: { status: 'failed', errorName: 'context_prepare_failed' } }]);
   });
 });
+
+describe('HostCompaction：摘要固定關閉思考', () => {
+  /** Pi 的 compact() 只有 thinkingLevel 非 off 時才把 reasoning 帶進摘要請求，所以 undefined 代表收到 off。 */
+  const expectSummaryOff = (t: Awaited<ReturnType<typeof harness>>) => {
+    expect(t.session.thinkingLevel).toBe('high');
+    const primaries = primaryCalls(t.script.calls);
+    expect(primaries.length).toBeGreaterThan(0);
+    for (const call of primaries) expect(call.options.reasoning).toBe('high');
+    const summaries = summaryCalls(t.script.calls);
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]!.options.reasoning).toBeUndefined();
+    expect(summaries[0]!.options.maxTokens).toBe(4_000);
+    expect(summaries[0]!.options.maxRetries).toBe(0);
+    expect(bodyText(summaries[0]!.context.messages)).toContain('Keep the synthetic retention rules.');
+  };
+
+  it('session_before_compact：session #high 時摘要仍以 off 送出，單一摘要與 4,000-token 模型上限不變', async () => {
+    const t = await harness({ reply: replies() });
+    t.session.setThinkingLevel('high');
+    await twoTurns(t);
+    await t.session.compact();
+    expect(t.compactions()).toHaveLength(1);
+    expectSummaryOff(t);
+  });
+
+  it('turn_end：session #high 時長回合中途壓縮仍以 off 送出，單一摘要與 4,000-token 模型上限不變', async () => {
+    const t = await harness({ reply: replies([textReply('first answer'), toolReply(9_500), textReply('final')]), contextWindow: 10_000 });
+    t.session.setThinkingLevel('high');
+    await twoTurns(t);
+    expect(t.compactions()).toHaveLength(1);
+    expect(t.lastAssistant()).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'final' }] });
+    expectSummaryOff(t);
+  });
+
+  it('agent_before_settle：session #high 時 overflow 恢復壓縮仍以 off 送出，單一摘要與 4,000-token 模型上限不變', async () => {
+    const t = await harness({ reply: replies([textReply('first answer'), OVERFLOW, textReply('recovered')]) });
+    t.session.setThinkingLevel('high');
+    await twoTurns(t);
+    expect(t.compactions()).toHaveLength(1);
+    expect(t.lastAssistant()).toMatchObject({ content: [{ type: 'text', text: 'recovered' }] });
+    expectSummaryOff(t);
+  });
+});

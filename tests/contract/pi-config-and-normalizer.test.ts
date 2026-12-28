@@ -994,10 +994,13 @@ describe('config/pi.*.example.json', () => {
     const level = (ref: string) => parseModelRef(ref).variant;
     expect(level(document.model)).toBe(name === 'm1' ? 'off' : 'high');
     expect(Object.keys(document.agents).sort()).toEqual(['coordinator', 'domain-solver', 'engineer', 'recovery-critic', 'static-analyst', 'verifier']);
+    const offRoles = new Set<string>(name === 'm1' ? Object.keys(document.agents)
+      : name === 'volcano-plan' ? ['coordinator', 'engineer', 'recovery-critic', 'verifier', 'static-analyst']
+        : ['coordinator']);
     for (const [role, settings] of Object.entries<{ model: string }>(document.agents)) {
       expect(Object.keys(settings), role).toEqual(['model']);
       expect(bare(settings.model), role).toBe(bare(document.model));
-      expect(level(settings.model), role).toBe(name === 'm1' || role === 'coordinator' ? 'off' : 'high');
+      expect(level(settings.model), role).toBe(offRoles.has(role) ? 'off' : 'high');
     }
     for (const provider of Object.values<{ compat: object }>(document.providers)) {
       expect(provider.compat).toMatchObject({ thinkingFormat: 'deepseek', supportsReasoningEffort: false });

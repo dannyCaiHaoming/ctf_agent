@@ -5,7 +5,7 @@
  * （`compaction.enabled=false`），門檻與保留量沿用同一組值。
  */
 import { isContextOverflow, type AssistantMessage } from '@earendil-works/pi-ai';
-import type { AgentMessage, StreamFn, ThinkingLevel } from '@earendil-works/pi-agent-core';
+import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
 import {
   buildSessionProjection, calculateContextTokens, compact, estimateTokens, findCutPoint, shouldCompact,
   type AgentBeforeSettleEvent, type AgentSession, type CompactionEntryDraft, type CompactionResult, type ExtensionContext,
@@ -180,11 +180,9 @@ export class HostCompaction {
   }
 
   readonly extension: ExtensionFactory = (pi) => {
-    const thinkingLevel = () => pi.getThinkingLevel();
-
     pi.on('session_before_compact', async (event, ctx) => {
       try {
-        const result = await this.#summarize(() => event.preparation, ctx, thinkingLevel, event.signal, 'session', event.customInstructions);
+        const result = await this.#summarize(() => event.preparation, ctx, event.signal, 'session', event.customInstructions);
         if (result) return { compaction: result };
       } catch {
         // `#summarize` 自行上報；這裡只保證任何情況都不落回預設壓縮。
@@ -194,7 +192,7 @@ export class HostCompaction {
 
     pi.on('turn_end', async (event, ctx) => {
       try {
-        const result = await this.#summarize(() => this.#midTurnPreparation(event, ctx), ctx, thinkingLevel, ctx.signal, 'boundary');
+        const result = await this.#summarize(() => this.#midTurnPreparation(event, ctx), ctx, ctx.signal, 'boundary');
         return result ? { entries: [...event.entries, compactionDraft(result)] } : undefined;
       } catch {
         return undefined;
@@ -208,7 +206,7 @@ export class HostCompaction {
         // 每個 segment 最多恢復一次，再次溢出就讓錯誤收束。
         this.#recoveredSegment = this.#segment;
         const result = await this.#summarize(() => prepare(failed.before, projectedTokens(failed.before), this.#options.settings),
-          ctx, thinkingLevel, undefined, 'boundary');
+          ctx, undefined, 'boundary');
         if (!result) return undefined;
         return { entries: [...event.entries, { type: 'context_edit', targetId: failed.entryID, replacement: null }, compactionDraft(result)], continue: true };
       } catch {
@@ -256,7 +254,7 @@ export class HostCompaction {
 
   /** 任何失敗都回 `undefined` 並完成上報與 pendingFailure；呼叫端各自決定「取消」或「不寫入」。 */
   async #summarize(
-    build: () => Preparation | undefined, ctx: ExtensionContext, thinkingLevel: () => ThinkingLevel, signal: AbortSignal | undefined,
+    build: () => Preparation | undefined, ctx: ExtensionContext, signal: AbortSignal | undefined,
     path: CommitPath, customInstructions?: string,
   ): Promise<HostCompactionResult | undefined> {
     const { sessionID, gate, port } = this.#options;
@@ -273,8 +271,9 @@ export class HostCompaction {
       const { instructions } = await port.prepareCompaction(sessionID, cancel);
       cancel.throwIfAborted();
       stage = 'summarize';
+      // 摘要固定關閉思考：不繼承 session 的 #high，避免輔助角色或長回合壓縮白耗牆鐘、擠占摘要輸出預算。
       const summary = await compact(preparation, model, undefined, undefined, [instructions, customInstructions].filter(Boolean).join('\n\n'),
-        cancel, thinkingLevel(), requireSummaryText(gate.compactionStreamFn(compactionID)), undefined, NO_RETRY, undefined, undefined);
+        cancel, 'off', requireSummaryText(gate.compactionStreamFn(compactionID)), undefined, NO_RETRY, undefined, undefined);
       cancel.throwIfAborted();
       this.#awaiting.set(compactionID, path);
       const details = isPlainObject(summary.details) ? summary.details : {};

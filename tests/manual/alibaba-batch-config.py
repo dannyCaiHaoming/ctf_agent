@@ -78,7 +78,7 @@ CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS_RANGE = (1024, 16384)
 # Linux callback pinning: each pinned slot gets one /24 from this pool; its first host is the callback gateway.
 CALLBACK_SUBNET_POOL = ipaddress.IPv4Network('172.20.0.0/14')
 CALLBACK_SUBNET_PREFIX = 24
-VALID_ROLES = ('coordinator', 'domain-solver', 'engineer', 'recovery-critic', 'verifier')
+VALID_ROLES = ('coordinator', 'domain-solver', 'engineer', 'recovery-critic', 'verifier', 'static-analyst')
 
 _WRAPPER_PREFIX_RE = re.compile(
     r'\ADo not stop solving this CTF challenge[^\n]*(?:/logs/agent/flag\.txt)[^\n]*\n+',
@@ -823,10 +823,18 @@ def self_test():
             assert 'opencode' not in mac_profile and all('opencode' not in s for s in meta['slots'].values())
             assert mac_profile['pi'] == {'configPath': 'pi.synthetic.json'}
             pi = json.loads((batch / 'configs/pi.synthetic.json').read_text())
-            assert pi['agents']['coordinator']['model'] == f'{model}#off' and pi['agents']['domain-solver']['model'] == f'{model}#high'
+            assert pi['model'] == f'{model}#high'
+            assert pi['agents'] == {
+                'coordinator': {'model': f'{model}#off'},
+                'domain-solver': {'model': f'{model}#high'},
+                'engineer': {'model': f'{model}#off'},
+                'recovery-critic': {'model': f'{model}#off'},
+                'verifier': {'model': f'{model}#off'},
+                'static-analyst': {'model': f'{model}#off'},
+            }, pi['agents']
             pi_path = batch / 'configs/pi.synthetic.json'
             saved_pi = pi_path.read_text()
-            pi['agents']['verifier']['model'] = f'{model}#off'
+            pi['agents']['verifier']['model'] = f'{model}#high'
             pi_path.write_text(json.dumps(pi))
             assert 'model_limits_mismatch' in json.dumps(check_batch(batch, compose_config_fn=fake_render))
             pi_path.write_text(saved_pi)
@@ -1519,8 +1527,9 @@ def self_test():
 def generate(
     batch, keys, model, deadline, max_tokens, thinking, tasks=TASKS, *,
     max_steps=200, max_tool_jobs=32, output_limit=32000, context_limit=None,
-    coordinator_thinking='disabled', engineer_thinking='enabled',
-    critic_thinking='enabled', verifier_thinking='enabled',
+    coordinator_thinking='disabled', engineer_thinking='disabled',
+    critic_thinking='disabled', verifier_thinking='disabled',
+    static_analyst_thinking='disabled',
     service_overrides=None, agent_models=None, platform_name=None, used_networks_fn=None,
     eval_tier=None, solver_closure_after_model_calls=None, templates=None,
     listening_ports_fn=None, profile_template=None,
@@ -1542,6 +1551,7 @@ def generate(
         'engineer': engineer_thinking,
         'recovery-critic': critic_thinking,
         'verifier': verifier_thinking,
+        'static-analyst': static_analyst_thinking,
     }
     if token(model) == 'unknown' or split_model_ref(model) is None or any(v not in ('enabled', 'disabled') for v in role_thinking.values()):
         raise ValueError('invalid_model_or_thinking')
@@ -2060,9 +2070,10 @@ def main():
     parser.add_argument('--max-observable-tokens', type=int)
     parser.add_argument('--solver-thinking', choices=['enabled', 'disabled'])
     parser.add_argument('--coordinator-thinking', choices=['enabled', 'disabled'], default='disabled')
-    parser.add_argument('--engineer-thinking', choices=['enabled', 'disabled'], default='enabled')
-    parser.add_argument('--critic-thinking', choices=['enabled', 'disabled'], default='enabled')
-    parser.add_argument('--verifier-thinking', choices=['enabled', 'disabled'], default='enabled')
+    parser.add_argument('--engineer-thinking', choices=['enabled', 'disabled'], default='disabled')
+    parser.add_argument('--critic-thinking', choices=['enabled', 'disabled'], default='disabled')
+    parser.add_argument('--verifier-thinking', choices=['enabled', 'disabled'], default='disabled')
+    parser.add_argument('--static-analyst-thinking', choices=['enabled', 'disabled'], default='disabled')
     parser.add_argument('--max-steps', type=int, default=None, help='default 200, or the --eval-tier value')
     parser.add_argument('--max-tool-jobs', type=int, default=None, help='default 32, or the --eval-tier value')
     parser.add_argument('--eval-tier', choices=EVAL_TIER_NAMES, default=None,
@@ -2105,6 +2116,7 @@ def main():
             eval_tier=args.eval_tier, solver_closure_after_model_calls=args.solver_closure_after_model_calls,
             coordinator_thinking=args.coordinator_thinking, engineer_thinking=args.engineer_thinking,
             critic_thinking=args.critic_thinking, verifier_thinking=args.verifier_thinking,
+            static_analyst_thinking=args.static_analyst_thinking,
             service_overrides=parse_service_overrides(args.service_override),
             agent_models=parse_agent_models(args.agent_model),
             profile_template=snapshot,

@@ -265,8 +265,13 @@ describe('alibaba-batch-config: every slot also gets a Pi config for the solving
     const pi = jsonFile(join(batch, 'configs/pi.alpha.json'));
     expect(pi.model).toBe(`${MODEL}#high`);
     expect(pi.agents).toEqual({
-      coordinator: { model: `${MODEL}#off` }, 'domain-solver': { model: `${MODEL}#high` }, engineer: { model: `${MODEL}#high` },
-      'recovery-critic': { model: 'custom-gw/m1#high' }, verifier: { model: 'deepseek/deepseek-v4-pro#high' },
+      coordinator: { model: `${MODEL}#off` }, 'domain-solver': { model: `${MODEL}#high` }, engineer: { model: `${MODEL}#off` },
+      'recovery-critic': { model: 'custom-gw/m1#off' }, verifier: { model: 'deepseek/deepseek-v4-pro#off' },
+      'static-analyst': { model: `${MODEL}#off` },
+    });
+    expect(jsonFile(join(batch, 'batch-meta.json')).roleThinking).toEqual({
+      coordinator: 'disabled', 'domain-solver': 'enabled', engineer: 'disabled',
+      'recovery-critic': 'disabled', verifier: 'disabled', 'static-analyst': 'disabled',
     });
     const providers = asRecord(pi.providers);
     const example = (name: string) => asRecord(asRecord(jsonFile(join(REPO, `config/pi.${name}.example.json`)).providers)[name]);
@@ -289,6 +294,28 @@ describe('alibaba-batch-config: every slot also gets a Pi config for the solving
     editJson(join(batch, 'configs/pi.alpha.json'), config => { asRecord(asRecord(config.agents).coordinator).model = `${MODEL}#high`; });
     const [tampered] = checkBatches([batch]);
     expect(asArray(tampered?.challenges)[0]).toMatchObject({ model_limits_ok: false, model_limits_error: 'model_limits_mismatch' });
+  });
+
+  it('CLI defaults keep auxiliary roles #off and explicit thinking flags can restore #high', () => {
+    const root = temp.tempDir('alibaba-batch-pi-thinking-');
+    const tasks = makeTasks(root, ['alpha']);
+    const run = (name: string, extra: string[]) => {
+      const batch = join(root, name);
+      const out = asRecord(pyHarness({ op: 'main', tasks, argv: ['--batch', batch, '--challenges', 'alpha', '--model', MODEL,
+        '--solver-thinking', 'enabled', '--deadline-min', '30', '--max-observable-tokens', '1000', '--check', ...extra] }));
+      expect(out.code, String(out.stdout)).toBe(0);
+      return asRecord(jsonFile(join(batch, 'configs/pi.alpha.json')).agents);
+    };
+    const defaults = {
+      coordinator: { model: `${MODEL}#off` }, 'domain-solver': { model: `${MODEL}#high` }, engineer: { model: `${MODEL}#off` },
+      'recovery-critic': { model: `${MODEL}#off` }, verifier: { model: `${MODEL}#off` }, 'static-analyst': { model: `${MODEL}#off` },
+    };
+    expect(run('defaults', [])).toEqual(defaults);
+    expect(run('overrides', ['--critic-thinking', 'enabled', '--static-analyst-thinking', 'enabled'])).toEqual({
+      ...defaults,
+      'recovery-critic': { model: `${MODEL}#high` },
+      'static-analyst': { model: `${MODEL}#high` },
+    });
   });
 
 });
