@@ -8,13 +8,7 @@
     "exactOptionalPropertyTypes": false,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "types": ["node"],
-    "baseUrl": ".",
-    "paths": {
-      "@ctf/policy": ["packages/policy/src/index.ts"],
-      "@ctf/pi-bridge": ["packages/pi-bridge/src/index.ts"],
-      "@ctf/local-target": ["fixtures/local-target/src/server.ts"]
-    }
+    "types": ["node"]
   },
-  "include": ["apps/**/*.ts", "packages/**/*.ts", "tests/**/*.ts", "fixtures/**/*.ts", "vitest.config.ts"]
+  "include": ["apps/**/*.ts", "scripts/*.ts", "tests/tools/**/*.ts", "tests/agent/**/*.ts", "tests/helpers/**/*.ts", "fixtures/**/*.ts", "vitest.config.ts"]
 }

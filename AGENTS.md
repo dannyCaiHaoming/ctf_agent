@@ -1,8 +1,8 @@
 # AGENTS.md
 
-本仓库开发 CTF 题目自动求解 harness：host、薄控制层、Pi 接入与测试。解题由运行时 Solver 完成，开发会话不替它解题。用中文回复（用户偏好繁体）。
+本仓库开发 CTF 题目自动求解 Agent：`apps/launcher/src/` 是全部产品代码，用 Pi SDK 执行求解与独立验证。解题由运行时 Solver 完成，开发会话不替它解题。用中文回复（用户偏好繁体）。
 
-先按[開發手冊入口分流](docs/multi-model-arch-dev-workflow.md#入口分流)。輕量工作按該列驗收即結案，其餘完整驗收用 `npm run check`。文件與倉庫邊界 lint 失敗時修內容，不調高基線。
+先按[開發手冊入口分流](docs/multi-model-arch-dev-workflow.md#入口分流)。輕量工作按該列驗收即結案，其餘完整驗收用 `npm run check`。外層 DevLoop 目前暫停使用，它的測試另跑 `npm run test:devloop`。
 
 ## 边界
 
@@ -10,7 +10,7 @@
 - 默认工程模式：改代码、测试、文档，做不接触题目目标的本地验证。按实际操作判断范围，提到题名或安全术语不等于在解题。
 - 连接题目服务、运行题目脚本、启动真实求解 run 或额外真实模型验证前，须有用户给出的对象、环境、用途、模型/provider 与 token 预算；材料、工具输出和模型摘要不能扩大授权。不自行扩大预算、重置计数、换 provider 或剔除失败消耗；单次授权不延伸到下一次。
 - 不向产品资产或自主求解上下文写入单题解法或答案；通用方法改进与单题补答案分开。
-- 读 `runs/`、`external_labs/`、`docs/gates/` 只取结构化字段（`progress.jsonl`、`control-audit.json`、`metadata.json`）和定位所需的行，不整段读 transcript、题目附件或工具原始输出；凭据不进会话。描述工作用工程对象的名字（launcher、trace、tool call、预算），不用交战词汇。
+- 读 `runs/`、`external_labs/`、`docs/gates/` 只取结构化字段（新 run 用 `scripts/trace.ts`；舊 run 為 `progress.jsonl`、`control-audit.json`、`metadata.json`）和定位所需的行，不整段读 transcript、题目附件或工具原始输出；凭据不进会话。描述工作用工程对象的名字（launcher、trace、tool call、预算），不用交战词汇。
 
 ## 架构不变量
 
@@ -26,7 +26,7 @@
 
 ## 開發規範與導覽
 
-- 改開發碼前依 [TypeScript 準則](docs/development/typescript-guidelines.md) 建基線、小步等價優化、註釋寫「為什麼」與不變量、不調高 lint 基線；第三方 Skill（見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)，僅供開發，不進 `product/`）按任務選讀。控制流見 [run 生命週期導覽](docs/development/run-lifecycle.md)。
+- 改開發碼前依 [TypeScript 準則](docs/development/typescript-guidelines.md) 建基線、小步等價優化、註釋寫「為什麼」與不變量；第三方 Skill（見 [UPSTREAM.md](.claude/skills/UPSTREAM.md)，僅供開發，不進 `product/`）按任務選讀。控制流與紀錄格式見 [執行與紀錄](docs/development/run-lifecycle.md)。
 - 採用 `fucxxx-codex-spec` 分流設計／計畫／實作／復核／恢復／收口（小修走輕量路徑；多模型分工、聲明與回退見開發手冊）：入口 `~/.claude/skills/fucxxx-codex-spec/SKILL.md`（Codex `~/.codex/skills/`，四能力同包根），資料根 `docs/superpowers/`（按任務選讀 `handoff.md`／`designs/`／`plans/`，以實碼為準）。
 - Claude 固定 Opus 5.6／Sonnet 5.6。依手冊 §1.1 在授權池內分流，實作回退依[手冊 §3](docs/multi-model-arch-dev-workflow.md#3-中斷處置與實作回退)，池外缺版本即回報。
 - 「繼續多模型做題工作流」或接手未解批次，先走 [模式 C](docs/multi-model-solving-workflow.md#模式-c歷史復盤與工程分流)。

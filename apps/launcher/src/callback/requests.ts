@@ -79,12 +79,12 @@ function parseStaticReply(value: Record<string, unknown>, argCode: CallbackArgCo
   return { status, contentType, body: canonicalBase64(value.body_base64, MAX_STATIC_HTTP_BODY_BASE64_CHARS, MAX_STATIC_HTTP_BODY_BYTES, argCode) };
 }
 
-/** Validates the closed `http_response` object (G §5.5 opt-in). */
+/** Validates the closed `http_response` object (opt-in). */
 function parseHttpResponse(raw: unknown): HttpStaticResponse {
   return parseStaticReply(closedObject(raw, ['status', 'content_type', 'body_base64'], 'http_response_fields'), 'http_response_fields');
 }
 
-/** Validates the closed `http_routes` table (V8 §2.1.3): unique plain paths, decoded bodies capped in total. */
+/** Validates the closed `http_routes` table: unique plain paths, decoded bodies capped in total. */
 function parseHttpRoutes(raw: unknown): HttpStaticRoute[] {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_STATIC_HTTP_ROUTES) throw refuse('http_routes_fields');
   const routes: HttpStaticRoute[] = [];
@@ -102,7 +102,7 @@ function parseHttpRoutes(raw: unknown): HttpStaticRoute[] {
   return routes;
 }
 
-/** Validates the closed `tcp_framing` object (V8 §2.1.2); mode-specific keys are required in their mode and refused elsewhere. */
+/** Validates the closed `tcp_framing` object; mode-specific keys are required in their mode and refused elsewhere. */
 export function parseTcpFraming(raw: unknown, responses: Buffer[] | undefined): TcpFraming {
   // `responses` only exists on TCP channels, so its absence also covers framing on HTTP.
   if (!responses) throw refuse('tcp_framing_requires_responses');

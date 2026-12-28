@@ -1,0 +1,244 @@
+/**
+ * Pi 與供應商之間唯一的模型請求出口。每次嘗試固定做四件事：預算准入 → 記錄實際送出的請求主體 → 送出並計時 → 記錄輸出與用量。
+ * 工具迴圈、重試時機與上下文組裝都由 Pi 負責，這裡不改寫任何內容。
+ */
+import {
+  createAssistantMessageEventStream, hasApi, InMemoryCredentialStore, type Api, type AssistantMessage, type AssistantMessageEventStream,
+  type FetchFunction, type Model, type SimpleStreamOptions, type TranscriptContext
+} from '@earendil-works/pi-ai';
+import { streamSimple as anthropicStream } from '@earendil-works/pi-ai/api/anthropic-messages';
+import { streamSimple as completionsStream } from '@earendil-works/pi-ai/api/openai-completions';
+import { streamSimple as responsesStream } from '@earendil-works/pi-ai/api/openai-responses';
+import { clampMaxTokensToContext } from '@earendil-works/pi-ai/api/simple-options';
+import { ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { Dispatcher1Wrapper, EnvHttpProxyAgent } from 'undici';
+import { BudgetExceeded, type RunBudget, type TokenUsage } from './budget.js';
+import { isPlainObject, PROVIDER_TIMER_MAX_MS, type LimitField, type LoadedPiConfig, type PiProvider, type ProviderTimeouts } from './pi-config.js';
+import type { BlobRef, Trace } from './trace.js';
+
+const ABORT_GRACE_MS = 500;
+const LIMIT_FIELDS: readonly LimitField[] = ['max_tokens', 'max_completion_tokens', 'max_output_tokens'];
+/** 各 API 請求主體中屬於「上下文」的欄位；其餘欄位就是請求參數。 */
+const CONTEXT_FIELDS = ['system', 'instructions', 'messages', 'input', 'tools'];
+
+/** 不可重試的本地拒絕；文字刻意避開 Pi 判為暫時性錯誤的字樣。 */
+class Refused extends Error {}
+
+export interface CallScope {
+  readonly session: string;
+  readonly role: string;
+  readonly challenge: string;
+  /** 目前這個請求是正常回合還是壓縮摘要。 */
+  kind(): 'turn' | 'compaction';
+  /** 請求寫入紀錄後呼叫：收到實際送出的訊息清單，用來確認工具結果與注入內容真的送達。 */
+  onRequest(request: number, messages: readonly unknown[]): void;
+  onResponse(request: number, message: AssistantMessage): void;
+  /** 預算用完或紀錄寫不進去：必須停止整個 run。 */
+  onFatal(error: Error): void;
+}
+
+export interface ModelGateway { /** 整個 run 的請求流水號。 */ requests: number; trace: Trace; budget: RunBudget; providers: LoadedPiConfig['providers']; timeouts: ProviderTimeouts }
+
+let requestDispatcher: { dispatcher: Dispatcher1Wrapper; timeoutMs: number } | undefined;
+/**
+ * 讓模型請求走環境代理，且連線層時限不早於我們自己的計時器。Node 內建 fetch 的預設時限約 300 秒，
+ * 到期會被當成網路錯誤重試，掩蓋真正設定的上限。
+ */
+function dispatcherFor(timeoutMs: number): Dispatcher1Wrapper {
+  if (requestDispatcher?.timeoutMs !== timeoutMs) {
+    requestDispatcher = { timeoutMs, dispatcher: new Dispatcher1Wrapper(new EnvHttpProxyAgent({ allowH2: false, proxyTunnel: true, headersTimeout: timeoutMs, bodyTimeout: timeoutMs })) };
+  }
+  return requestDispatcher.dispatcher;
+}
+
+function transport(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions): AssistantMessageEventStream {
+  if (hasApi(model, 'openai-completions')) return completionsStream(model, context, options);
+  if (hasApi(model, 'openai-responses')) return responsesStream(model, context, options);
+  if (hasApi(model, 'anthropic-messages')) return anthropicStream(model, context, options);
+  throw new Refused('model api is not supported');
+}
+
+const emptyMessage = (model: Model<Api>): AssistantMessage => ({
+  role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id, stopReason: 'pending', timestamp: Date.now(),
+  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+});
+
+/** 供應商沒回報時 Pi 給全 0；那是「不可得」，不是用量為 0。 */
+export function reportedUsage(message: AssistantMessage): TokenUsage | undefined {
+  const { input, output, cacheRead, cacheWrite, reasoning } = message.usage;
+  return input || output || cacheRead || cacheWrite ? { input, output, cacheRead, cacheWrite, ...(reasoning !== undefined ? { reasoning } : {}) } : undefined;
+}
+
+/** 上限欄位只能是設定指定的那一個，且不得超過准入值。 */
+function assertCap(provider: PiProvider, payload: unknown, field: LimitField, cap: number): void {
+  if (!isPlainObject(payload)) throw new Refused('request payload is not an object');
+  const value = payload[field];
+  if (typeof value !== 'number' || value < 1 || value > cap || LIMIT_FIELDS.some(name => name !== field && payload[name] !== undefined)) {
+    throw new Refused(`request payload does not respect the admitted ${field}`);
+  }
+  const thinking = provider.api === 'anthropic-messages' ? payload.thinking : undefined;
+  if (isPlainObject(thinking) && typeof thinking.budget_tokens === 'number' && thinking.budget_tokens >= value) throw new Refused('thinking budget does not fit the admitted output cap');
+}
+
+/** 三個計時器：整個請求、等回應標頭、兩個串流事件之間。先到期者中止請求並留下來源。 */
+class Clock {
+  readonly #abort = new AbortController();
+  readonly #timers = new Map<string, NodeJS.Timeout>();
+  expired: string | undefined;
+  constructor(private readonly limits: ProviderTimeouts) {}
+  get signal() { return this.#abort.signal; }
+  start() { this.#arm('request', this.limits.requestMs); this.#arm('header', this.limits.headerMs); }
+  progress() { this.#clear('header'); this.#arm('stream_idle', this.limits.streamIdleMs); }
+  stop() { for (const name of [...this.#timers.keys()]) this.#clear(name); }
+  #clear(name: string) { clearTimeout(this.#timers.get(name)); this.#timers.delete(name); }
+  #arm(name: string, ms: number | false | undefined) {
+    this.#clear(name);
+    if (typeof ms === 'number') this.#timers.set(name, setTimeout(() => { this.expired ??= name; this.#abort.abort(); }, ms));
+  }
+}
+
+/** 一個會話的請求記錄器；`stream` 註冊成 Pi provider 的串流入口。 */
+class SessionStream {
+  #previous: string[] = [];
+  #sessionRequest = 0;
+  #retryOf: number | undefined;
+
+  constructor(private readonly gateway: ModelGateway, private readonly scope: CallScope) {}
+
+  readonly stream = (model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions = {}): AssistantMessageEventStream => {
+    const output = createAssistantMessageEventStream();
+    void this.#attempt(model, context, options, output);
+    return output;
+  };
+
+  async #attempt(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions, output: AssistantMessageEventStream): Promise<void> {
+    const { trace, budget } = this.gateway, provider = this.gateway.providers[model.provider];
+    const kind = this.scope.kind(), startedAt = Date.now();
+    // 壓縮只是整理既有對話；長思考曾吃光摘要的輸出額度。
+    if (kind === 'compaction') options = { ...options, reasoning: undefined };
+    let request: number | undefined, cap: number | undefined, status: number | undefined, firstTokenMs: number | undefined;
+    let closed = false, partial: AssistantMessage | undefined, final: AssistantMessage | undefined, refusal: Error | undefined;
+    const clock = new Clock({ ...provider?.timeouts, ...this.gateway.timeouts });
+    try {
+      const field = provider?.limitFields[model.id];
+      if (!provider || !field) throw new Refused('model is not declared in the Pi config');
+      options.signal?.throwIfAborted();
+      const wanted = Math.min(clampMaxTokensToContext(model, context, model.maxTokens), options.maxTokens ?? Number.MAX_SAFE_INTEGER);
+      const admitted = cap = budget.admitModelCall(wanted);
+      let sends = 0;
+      const send: FetchFunction = async (input, init) => {
+        // 一次嘗試只准一次 HTTP；adapter 自行重送會繞過預算與紀錄。3xx 不跟隨，避免金鑰送到別的來源。
+        if (++sends > 1) throw refusal = new Refused('the adapter attempted a second HTTP request');
+        try { request = this.#recordRequest(model, kind, init?.body, options.reasoning); } catch (error) { refusal = error as Error; throw error; }
+        const limit = typeof this.gateway.timeouts.requestMs === 'number' ? this.gateway.timeouts.requestMs : PROVIDER_TIMER_MAX_MS;
+        const extended: RequestInit & { dispatcher: Dispatcher1Wrapper } = { ...init, redirect: 'manual', dispatcher: dispatcherFor(limit) };
+        return globalThis.fetch(input, extended);
+      };
+      const signal = options.signal ? AbortSignal.any([options.signal, clock.signal]) : clock.signal;
+      clock.start();
+      const events = transport({ ...model, maxTokens: admitted }, context, {
+        ...options, maxTokens: admitted, maxRetries: 0, signal, deferred: false, disableContinuation: true, timeoutMs: PROVIDER_TIMER_MAX_MS, fetch: send,
+        onPayload: async (payload, target) => {
+          const actual = await options.onPayload?.(payload, target) ?? payload;
+          try { assertCap(provider, actual, field, admitted); } catch (error) { refusal = error as Error; throw error; }
+          return actual;
+        },
+        onResponse: async (response, target) => { status = response.status; clock.progress(); await options.onResponse?.(response, target); }
+      });
+      const consume = async () => {
+        for await (const event of events) {
+          if (closed) return;
+          if (event.type === 'done') { final = event.message; return; }
+          if (event.type === 'error') { final = event.error; return; }
+          partial = event.partial;
+          if (event.type !== 'start') firstTokenMs ??= Date.now() - startedAt;
+          clock.progress();
+          output.push(event);
+        }
+      };
+      // 中止後給 adapter 一小段時間交回部分內容，之後不再等它。
+      await Promise.race([consume(), new Promise<void>(resolve => {
+        const later = () => { setTimeout(resolve, ABORT_GRACE_MS).unref(); };
+        if (signal.aborted) later(); else signal.addEventListener('abort', later, { once: true });
+      })]);
+    } catch (error) { refusal ??= error as Error; }
+    clock.stop();
+    closed = true;
+
+    const message = this.#outcome(model, final, partial, refusal, clock.expired, options.signal?.aborted === true);
+    try {
+      const usage = reportedUsage(message);
+      if (cap !== undefined) budget.settleModelCall(cap, usage);
+      this.#recordResponse(request, kind, message, { startedAt, status, firstTokenMs, timeout: clock.expired, usage });
+    } catch (error) { refusal ??= error as Error; }
+    if (refusal instanceof BudgetExceeded || trace.failure) this.scope.onFatal(trace.failure ?? refusal!);
+    if (message.stopReason === 'error' || message.stopReason === 'aborted') output.push({ type: 'error', reason: message.stopReason, error: message });
+    else output.push({ type: 'done', reason: message.stopReason as 'stop', message });
+    output.end();
+  }
+
+  #outcome(model: Model<Api>, final: AssistantMessage | undefined, partial: AssistantMessage | undefined, refusal: Error | undefined, expired: string | undefined, aborted: boolean): AssistantMessage {
+    const base = final ?? partial ?? emptyMessage(model);
+    if (final && final.stopReason !== 'error' && final.stopReason !== 'aborted') return final;
+    if (aborted) return { ...base, stopReason: 'aborted', errorMessage: 'request was aborted' };
+    if (refusal) return { ...base, stopReason: 'error', errorMessage: refusal.message };
+    // 寫成 Pi 認得的暫時性錯誤：模型請求沒有外部副作用，逾時可依 maxProviderRetries 重試。
+    if (expired) return { ...base, stopReason: 'error', errorMessage: `request timed out (${expired})` };
+    return { ...base, stopReason: 'error', errorMessage: final?.errorMessage ?? 'provider stream ended without a result' };
+  }
+
+  /** 記錄 fetch 收到的主體本身，也就是真正送出的內容，而不是組裝前的中間結構。 */
+  #recordRequest(model: Model<Api>, kind: 'turn' | 'compaction', body: unknown, reasoning: unknown): number {
+    const { trace, budget } = this.gateway, { session, role, challenge } = this.scope;
+    if (typeof body !== 'string') throw new Refused('request body cannot be recorded');
+    const payload = JSON.parse(body) as Record<string, unknown>;
+    const stored: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(payload)) {
+      stored[key] = !CONTEXT_FIELDS.includes(key) ? value : Array.isArray(value) ? value.map(item => trace.blob(item)) : trace.blob(value);
+    }
+    const messages = (payload.messages ?? payload.input) as unknown;
+    const ids = Array.isArray(stored.messages ?? stored.input) ? ((stored.messages ?? stored.input) as BlobRef[]).map(ref => ref.$blob) : [];
+    const n = ++this.gateway.requests;
+    trace.event('model.request', {
+      request: n, session, role, challenge, sessionRequest: ++this.#sessionRequest, kind, provider: model.provider, model: model.id, api: model.api,
+      ...(this.#retryOf !== undefined ? { retryOf: this.#retryOf } : {}), thinking: reasoning ?? 'off',
+      payload: stored,
+      // 與同一會話上一個同類請求相比：沿用幾則、新增哪些、哪些不再送出（壓縮後最明顯）。
+      ...(kind === 'turn' ? { context: { messages: ids.length, added: ids.flatMap((id, i) => this.#previous.includes(id) ? [] : [i]), removed: this.#previous.filter(id => !ids.includes(id)).map(id => ({ $blob: id })) } } : {}),
+      budgetBefore: budget.remaining()
+    });
+    if (kind === 'turn') this.#previous = ids;
+    this.scope.onRequest(n, Array.isArray(messages) ? messages : []);
+    return n;
+  }
+
+  #recordResponse(request: number | undefined, kind: string, message: AssistantMessage, facts: { startedAt: number; status?: number; firstTokenMs?: number; timeout?: string; usage?: TokenUsage }): void {
+    const { session, role } = this.scope;
+    const failed = message.stopReason === 'error' || message.stopReason === 'aborted';
+    const texts = message.content.flatMap(part => part.type === 'text' ? [part.text] : []);
+    const reasoning = message.content.flatMap(part => part.type === 'thinking' && part.thinking ? [part.thinking] : []);
+    const calls = message.content.flatMap(part => part.type === 'toolCall' ? [{ id: part.id, name: part.name, arguments: part.arguments }] : []);
+    this.gateway.trace.event('model.response', {
+      request: request ?? null, ...(request === undefined ? { sent: false } : {}), session, role, kind,
+      text: texts.join(''), reasoning: reasoning.length ? reasoning.join('\n') : null, toolCalls: calls,
+      finishReason: message.stopReason, usage: facts.usage ?? 'unavailable', latencyMs: Date.now() - facts.startedAt,
+      firstTokenMs: facts.firstTokenMs ?? null, httpStatus: facts.status ?? null,
+      ...(failed ? { error: message.errorMessage ?? null } : {}), ...(facts.timeout ? { timeout: facts.timeout } : {}),
+      ...(message.stopReason === 'aborted' ? { cancelled: true } : {})
+    });
+    this.#retryOf = message.stopReason === 'error' && kind === 'turn' ? request : undefined;
+    if (request !== undefined) this.scope.onResponse(request, message);
+  }
+}
+
+/** 每個會話一個 `ModelRuntime`：只有外部設定宣告的 provider 能送出請求，不讀使用者的 models.json／auth.json，也不上網更新目錄。 */
+export async function createModelRuntime(gateway: ModelGateway, scope: CallScope): Promise<ModelRuntime> {
+  const runtime = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false, refreshOnCreate: false, credentials: new InMemoryCredentialStore() });
+  const { stream } = new SessionStream(gateway, scope);
+  for (const [id, provider] of Object.entries(gateway.providers)) runtime.registerProvider(id, { ...provider.registration, streamSimple: stream });
+  // Pi 內建 provider 會自己讀環境金鑰；擋住它們，否則請求會繞過預算與紀錄。
+  const builtin = runtime.streamSimple.bind(runtime);
+  runtime.streamSimple = (model, context, options) => gateway.providers[model.provider] ? builtin(model, context, options) : stream(model, context as TranscriptContext, options);
+  runtime.stream = ((model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions) => runtime.streamSimple(model, context, options)) as typeof runtime.stream;
+  return runtime;
+}

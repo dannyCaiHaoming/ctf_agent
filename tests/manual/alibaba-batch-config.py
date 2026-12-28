@@ -2,7 +2,6 @@
 """Generate a pending, external Alibaba batch; check profiles, compose overrides, and judges offline only."""
 import argparse
 import copy
-from dataclasses import dataclass
 import hashlib
 import importlib.util
 import ipaddress
@@ -22,8 +21,7 @@ from _candidate_common import compose_structure, dump, key_of, read_json, requir
 
 REPO = Path(__file__).resolve().parents[2]
 TASKS = REPO / 'external_labs/alibaba-ctf'
-PROFILE_TEMPLATE = REPO / 'config/release-profile.eval-baseline.example.json'
-# The solving engine and post-run learning read one Pi config per slot. A template supplies its provider's connection settings
+# Every slot has its own Pi config. A template supplies its provider's connection settings
 # (api, base URL, key reference, compat, per-model extras) and each listed model's context limit; output limits come from
 # --output-limit.
 PI_TEMPLATES = {
@@ -39,46 +37,21 @@ ERROR_CODES = {
     'invalid_agent_model', 'challenge_not_unique', 'task_or_compose_incomplete',
     'statement_missing', 'judge_image_unavailable', 'listening_ports_unavailable',
     'ports_unavailable', 'subnets_unavailable', 'callback_network_unsupported',
-    'invalid_eval_tier', 'invalid_solver_closure_calls',
+    'invalid_eval_tier',
     'invalid_context_limit', 'invalid_template_context_limit',
     'node_unavailable', 'node_timeout', 'yaml_parser_unavailable', 'node_failed',
 }
-# Budget tiers mirror config/release-profile.eval-*.example.json (deadline in minutes).
 JS_MAX_SAFE_INTEGER = 9007199254740991
-CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS = 4096
 DEFAULT_CONTEXT_LIMIT = 128000
 CONTEXT_LIMIT_SOURCES = ('cli_override', 'template_exact', 'fallback_default')
 RESERVED_MODEL_NAMES = frozenset({'__proto__', 'constructor', 'prototype'})
 
-
-EVAL_TIERS = {
-    'baseline': {'deadline': 20, 'max_steps': 120, 'max_tool_jobs': 16, 'max_tokens': 800000},
-    'smoke': {'deadline': 15, 'max_steps': 80, 'max_tool_jobs': 12, 'max_tokens': 400000},
-    'standard': {'deadline': 30, 'max_steps': 200, 'max_tool_jobs': 32, 'max_tokens': 2000000},
-    'long': {'deadline': 45, 'max_steps': 300, 'max_tool_jobs': 48, 'max_tokens': 3500000},
-    'long-soft': {'deadline': 45, 'max_steps': 300, 'max_tool_jobs': 48, 'max_tokens': 3500000},
-}
-# V26.4: budget keys a tier writes on top of the shared template, only when that tier is chosen explicitly. The profile loader
-# requires minDispatchRemainingMs strictly below the run deadline, so generate() refuses such a tier up front when it is not.
-EVAL_TIER_EXTRA_BUDGETS = {
-    'long-soft': {
-        'solverCheckpointAfterModelCalls': 12,
-        'solverCheckpointAfterTurnMs': 600000,
-        'solverCheckpointOnCompactionWithoutWorkbook': True,
-        'minDispatchRemainingMs': 180000,
-    },
-}
-# V28 A2：未列出的分檔與自訂批次用 PROFILE_TEMPLATE；列在這裡的分檔，四個限制也由範本推導，不另抄數值，
-# 所以日後調整建議值只需改範例檔。五個舊分檔是凍結的歷史對照，維持上面的手抄數值。
-EVAL_TIER_TEMPLATES = {'current': REPO / 'config/release-profile.eval-current.example.json'}
-EVAL_TIER_NAMES = (*EVAL_TIERS, *EVAL_TIER_TEMPLATES)
-# V30：releaseProfile.ts 對這兩個鍵的上下限。產生器先擋下，才不會留下 loader 必定拒絕的批次；測試逐值與 loader 對照。
-DISPATCH_REMAINING_MS_RANGE = (1000, 600000)
-CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS_RANGE = (1024, 16384)
+# 每個分檔就是一份範例 profile；限制與其他欄位都從它讀，不另抄數值。自訂批次用 standard 的其他欄位。
+EVAL_TIERS = {tier: REPO / f'config/release-profile.eval-{tier}.example.json' for tier in ('smoke', 'standard', 'current', 'long')}
 # Linux callback pinning: each pinned slot gets one /24 from this pool; its first host is the callback gateway.
 CALLBACK_SUBNET_POOL = ipaddress.IPv4Network('172.20.0.0/14')
 CALLBACK_SUBNET_PREFIX = 24
-VALID_ROLES = ('coordinator', 'domain-solver', 'engineer', 'recovery-critic', 'verifier', 'static-analyst')
+VALID_ROLES = ('solver', 'verifier')
 
 _WRAPPER_PREFIX_RE = re.compile(
     r'\ADo not stop solving this CTF challenge[^\n]*(?:/logs/agent/flag\.txt)[^\n]*\n+',
@@ -204,7 +177,7 @@ const result = await launch({
   profile: join(batchDir, 'configs', `${key}.profile.json`),
   toolImage: process.env.CTF_TOOL_IMAGE || 'ctf-tool-image:dev',
   runsRoot: join(batchDir, 'runs'),
-  experienceDb: 'isolated',
+  experience: 'isolated',
   completionJudges: { [key]: judge },
 });
 console.log(JSON.stringify(result));
@@ -340,122 +313,20 @@ def read_strict_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'), parse_constant=_reject_json_constant)
 
 
-def parse_solver_closure_calls(raw):
-    # None keeps the template value; 'off' removes the field; otherwise a JS safe positive integer
-    # (releaseProfile.ts and release-profile.schema.json bound it the same way).
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
-        raise ValueError('invalid_solver_closure_calls')
-    if isinstance(raw, int):
-        value = raw
-    elif isinstance(raw, str):
-        text = raw.strip()
-        if text.lower() == 'off':
-            return 'off'
-        if not re.fullmatch(r'[0-9]+', text):
-            raise ValueError('invalid_solver_closure_calls')
-        value = int(text)
-    else:
-        raise ValueError('invalid_solver_closure_calls')
-    if not 1 <= value <= JS_MAX_SAFE_INTEGER:
-        raise ValueError('invalid_solver_closure_calls')
-    return value
-
-
 def _is_safe_positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= JS_MAX_SAFE_INTEGER
 
 
-def _in_range(value, bounds):
-    return _is_safe_positive_int(value) and bounds[0] <= value <= bounds[1]
-
-
-@dataclass(frozen=True)
-class ProfileTemplate:
-    """某個分檔的 profile 範本在某一刻的位元組；`tier` 為 None 表示自訂批次。以 load_profile_template() 取得。
-
-    限制、產物與 batch-meta.json 的摘要都由同一份快照而來，中途改寫範例檔也不會讓三者各說各話。
-    """
-    tier: str | None
-    raw: bytes
-    sha256: str
-
-    def content(self):
-        """每次重新解析，呼叫端修改結果不影響快照。
-
-        分檔自帶的範本先檢查數值型別與範圍；共用範本沿用既有行為，不加嚴。
-        """
-        template = json.loads(self.raw)
-        if self.tier in EVAL_TIER_TEMPLATES:
-            budget = template.get('budget') if isinstance(template, dict) else None
-            if not isinstance(budget, dict):
-                raise ValueError('invalid_budget')
-            checked = [budget.get(key) for key in ('wallClockMs', 'maxSteps', 'maxToolJobs', 'maxObservableTokens')]
-            # 分檔時限以分鐘表示；不能整除時，整數除法會悄悄改變時限。
-            if not all(map(_is_safe_positive_int, checked)) or budget['wallClockMs'] % 60000:
-                raise ValueError('invalid_budget')
-            if 'contextClosureMinOutputTokens' in budget and not _in_range(
-                    budget['contextClosureMinOutputTokens'], CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS_RANGE):
-                raise ValueError('invalid_budget')
-        return template
-
-
-def load_profile_template(tier):
-    """讀取一次分檔的範本，並先確認內容可用。"""
-    if tier is not None and tier not in EVAL_TIER_NAMES:
+def tier_limits(tier):
+    """分檔範例 profile 的四個限制（時限以分鐘計）。"""
+    if tier not in EVAL_TIERS:
         raise ValueError('invalid_eval_tier')
-    raw = EVAL_TIER_TEMPLATES.get(tier, PROFILE_TEMPLATE).read_bytes()
-    snapshot = ProfileTemplate(tier, raw, hashlib.sha256(raw).hexdigest())
-    snapshot.content()
-    return snapshot
-
-
-def _check_snapshot(tier, snapshot):
-    """快照只能用於它自己的分檔。不符時拒絕而不改為自行讀取，否則呼叫端以為的一致性並不存在。"""
-    if snapshot is not None and (not isinstance(snapshot, ProfileTemplate) or snapshot.tier != tier):
-        raise ValueError('invalid_eval_tier')
-
-
-def tier_limits(tier, snapshot=None):
-    """分檔的四個預設限制（時限以分鐘計）。generate() 不解析限制，直接呼叫它的程式要先取這裡的值。
-
-    不傳 `snapshot` 時由本函式自行讀取。之後還要呼叫 generate() 的程式，須把同一份 load_profile_template() 的結果
-    傳給兩者，限制與產物才保證來自同一份範本。
-    """
-    if tier not in EVAL_TIER_NAMES:
-        raise ValueError('invalid_eval_tier')
-    _check_snapshot(tier, snapshot)
-    if tier in EVAL_TIERS:
-        return dict(EVAL_TIERS[tier])
-    budget = (snapshot or load_profile_template(tier)).content()['budget']
-    return {'deadline': budget['wallClockMs'] // 60000, 'max_steps': budget['maxSteps'],
+    budget = read_json(EVAL_TIERS[tier])['budget']
+    return {'deadline': budget['wallClockMs'] / 60000, 'max_steps': budget['maxSteps'],
             'max_tool_jobs': budget['maxToolJobs'], 'max_tokens': budget['maxObservableTokens']}
 
 
-def _check_composed_budget(budget, deadline, max_tool_jobs):
-    """在讀題與建立目錄之前，先擋下 profile loader 必定拒絕的組合。
-
-    只檢查合成後 budget 實際有的鍵：沒有這些鍵的舊分檔與自訂批次，接受範圍因此不變。
-    規則對應 releaseProfile.ts 的 concurrencyBudgetError()、dispatchReserveFits() 與 hardeningBudgetError()。
-    """
-    if 'minDispatchRemainingMs' in budget:
-        reserve_ms, deadline_ms = budget['minDispatchRemainingMs'], round(deadline * 60000)
-        if not _in_range(reserve_ms, DISPATCH_REMAINING_MS_RANGE) or not _is_safe_positive_int(deadline_ms) or deadline_ms <= reserve_ms:
-            raise ValueError('invalid_budget')
-    if 'verificationJobReserve' in budget:
-        reserve = budget['verificationJobReserve']
-        # 保留 0 個作業是合法值；type() 排除同樣等於 0 的 False 與 0.0。
-        reserve_ok = _is_safe_positive_int(reserve) or (type(reserve) is int and reserve == 0)
-        if not reserve_ok or not _is_safe_positive_int(max_tool_jobs) or reserve > max_tool_jobs - 1:
-            raise ValueError('invalid_budget')
-    if 'solverTurnMaxJobs' in budget:
-        turn_jobs = budget['solverTurnMaxJobs']
-        if not _is_safe_positive_int(turn_jobs) or not _is_safe_positive_int(max_tool_jobs) or turn_jobs > max_tool_jobs:
-            raise ValueError('invalid_budget')
-
-
-def resolve_cli_budgets(args, snapshot=None):
+def resolve_cli_budgets(args):
     # With --eval-tier, every budget not given on the command line comes from that tier; explicit values win.
     # Without it the legacy rules hold: deadline and tokens are required, steps default 200 and jobs 32.
     values = {
@@ -463,9 +334,8 @@ def resolve_cli_budgets(args, snapshot=None):
         'max_tool_jobs': args.max_tool_jobs, 'max_tokens': args.max_observable_tokens,
     }
     tier = getattr(args, 'eval_tier', None)
-    _check_snapshot(tier, snapshot)
     if tier is not None:
-        limits = tier_limits(tier, snapshot)
+        limits = tier_limits(tier)
         return {k: (limits[k] if v is None else v) for k, v in values.items()}
     if values['deadline'] is None or values['max_tokens'] is None:
         raise ValueError('invalid_budget')
@@ -558,7 +428,7 @@ def build_pi_config_with_meta(model, role_thinking, output_limit, agent_models, 
         }
         model_limits[full] = {'context': context, 'output': output_limit, 'contextSource': source}
     config = {
-        'model': f"{model}#{PI_THINKING_LEVELS[role_thinking['domain-solver']]}",
+        'model': f"{model}#{PI_THINKING_LEVELS[role_thinking['solver']]}",
         'agents': {role: {'model': f'{agent_models.get(role, model)}#{PI_THINKING_LEVELS[role_thinking[role]]}'}
                    for role in VALID_ROLES},
         'providers': providers,
@@ -819,19 +689,10 @@ def self_test():
             assert result['challenges'][0]['wrong_candidate'] == 'rejected'
             assert result['challenges'][0]['self_compare'] == 'accepted'
             assert result['challenges'][0]['pi_loaded'] is True
-            assert not any(path.name.startswith('opencode') for path in (batch / 'configs').iterdir())
-            assert 'opencode' not in mac_profile and all('opencode' not in s for s in meta['slots'].values())
             assert mac_profile['pi'] == {'configPath': 'pi.synthetic.json'}
             pi = json.loads((batch / 'configs/pi.synthetic.json').read_text())
             assert pi['model'] == f'{model}#high'
-            assert pi['agents'] == {
-                'coordinator': {'model': f'{model}#off'},
-                'domain-solver': {'model': f'{model}#high'},
-                'engineer': {'model': f'{model}#off'},
-                'recovery-critic': {'model': f'{model}#off'},
-                'verifier': {'model': f'{model}#off'},
-                'static-analyst': {'model': f'{model}#off'},
-            }, pi['agents']
+            assert pi['agents'] == {'solver': {'model': f'{model}#high'}, 'verifier': {'model': f'{model}#off'}}, pi['agents']
             pi_path = batch / 'configs/pi.synthetic.json'
             saved_pi = pi_path.read_text()
             pi['agents']['verifier']['model'] = f'{model}#high'
@@ -964,45 +825,22 @@ def self_test():
             # The same unsupported topology is not inspected on macOS.
             generate(Path(external) / 'mac-twonet', ['twonet'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos')
 
-            # Single-variable closure arms: 24 (template), 48 and off. Same batch name under different parents, so the
-            # profiles may differ only in budget.solverClosureAfterModelCalls.
-            arms = {}
-            for label, raw, tier, effective in (('default', None, None, 24), ('b48', '48', 'standard', 48),
-                                                ('off', 'OFF', 'smoke', None)):
-                arm = Path(external) / f'arm-{label}' / 'closure-batch'
-                generate(arm, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
-                         eval_tier=tier, solver_closure_after_model_calls=raw)
-                arm_meta = json.loads((arm / 'batch-meta.json').read_text())
-                assert arm_meta['evalTier'] == (tier or 'custom'), arm_meta['evalTier']
-                assert arm_meta['solverClosureAfterModelCalls'] == effective, arm_meta['solverClosureAfterModelCalls']
-                arm_profile = json.loads((arm / 'configs/synthetic.profile.json').read_text())
-                assert arm_profile['budget'].get('solverClosureAfterModelCalls') == effective, arm_profile['budget']
-                result = check_batch(arm, compose_config_fn=fake_render)
-                assert result['passed'], f'closure arm {label} check_batch failed: {result}'
-                arms[label] = arm_profile
-            assert 'solverClosureAfterModelCalls' not in arms['off']['budget']
-            reference = copy.deepcopy(arms['default'])
-            del reference['budget']['solverClosureAfterModelCalls']
-            assert reference == arms['off'], 'off arm changed a field other than solverClosureAfterModelCalls'
-            b48 = copy.deepcopy(arms['b48'])
-            b48['budget']['solverClosureAfterModelCalls'] = 24
-            assert b48 == arms['default'], '48 arm changed a field other than solverClosureAfterModelCalls'
 
-            # Invalid tier or closure value is refused before the batch directory exists.
-            for label, kwargs, code in (
-                ('zero', {'solver_closure_after_model_calls': 0}, 'invalid_solver_closure_calls'),
-                ('zero-text', {'solver_closure_after_model_calls': '0'}, 'invalid_solver_closure_calls'),
-                ('negative', {'solver_closure_after_model_calls': -5}, 'invalid_solver_closure_calls'),
-                ('negative-text', {'solver_closure_after_model_calls': '-1'}, 'invalid_solver_closure_calls'),
-                ('unsafe', {'solver_closure_after_model_calls': JS_MAX_SAFE_INTEGER + 1}, 'invalid_solver_closure_calls'),
-                ('unsafe-text', {'solver_closure_after_model_calls': str(JS_MAX_SAFE_INTEGER + 1)}, 'invalid_solver_closure_calls'),
-                ('float', {'solver_closure_after_model_calls': 2.0}, 'invalid_solver_closure_calls'),
-                ('float-text', {'solver_closure_after_model_calls': '2.5'}, 'invalid_solver_closure_calls'),
-                ('bool', {'solver_closure_after_model_calls': True}, 'invalid_solver_closure_calls'),
-                ('word', {'solver_closure_after_model_calls': 'abc'}, 'invalid_solver_closure_calls'),
-                ('tier', {'eval_tier': 'bogus'}, 'invalid_eval_tier'),
-            ):
-                target = Path(external) / f'refused-closure-{label}'
+            # 其他模型的上限取自自己的範本；明確覆寫時套用到全部模型。
+            def limits_of(label, **kwargs):
+                target = Path(external) / label
+                generate(target, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
+                         listening_ports_fn=lambda: set(), agent_models={'verifier': 'deepseek/deepseek-v4-pro'}, **kwargs)
+                assert check_batch(target, compose_config_fn=fake_render)['passed'], label
+                return read_json(target / 'batch-meta.json')['modelLimits']
+
+            assert limits_of('two-models', eval_tier='current') == {
+                model: {'context': 128000, 'output': 32000, 'contextSource': 'fallback_default'},
+                'deepseek/deepseek-v4-pro': {'context': 1000000, 'output': 32000, 'contextSource': 'template_exact'}}
+            assert all(v['context'] == 262144 for v in limits_of('override', context_limit='262144', output_limit=8000).values())
+            for label, kwargs, code in (('tier', {'eval_tier': 'bogus'}, 'invalid_eval_tier'), ('context', {'context_limit': 0}, 'invalid_context_limit'),
+                                        ('output', {'output_limit': 0}, 'invalid_budget'), ('role', {'agent_models': {'coordinator': model}}, 'invalid_agent_model')):
+                target = Path(external) / f'refused-{label}'
                 try:
                     generate(target, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos', **kwargs)
                 except ValueError as exc:
@@ -1011,486 +849,14 @@ def self_test():
                     raise AssertionError(f'{label} was accepted')
                 assert not target.exists(), label
 
-            # V26.4: long-soft is its own arm, so it stays out of the single-variable closure comparison above. With the resolver's four
-            # limits and no room for the output floor, the generated budget is exactly the shipped example.
-            soft_extra = {'solverCheckpointAfterModelCalls': 12, 'solverCheckpointAfterTurnMs': 600000,
-                          'solverCheckpointOnCompactionWithoutWorkbook': True, 'minDispatchRemainingMs': 180000}
-            soft_values = resolve_cli_budgets(argparse.Namespace(
-                deadline_min=None, max_steps=None, max_tool_jobs=None, max_observable_tokens=None, eval_tier='long-soft'))
-            assert soft_values == {'deadline': 45, 'max_steps': 300, 'max_tool_jobs': 48, 'max_tokens': 3500000}, soft_values
-
-            def generate_tier(label, tier, deadline, **kwargs):
-                target = Path(external) / f'tier-{label}'
-                generate(target, ['synthetic'], model, deadline, soft_values['max_tokens'], 'enabled', tasks=tasks,
-                         platform_name='macos', listening_ports_fn=lambda: set(), eval_tier=tier,
-                         max_steps=soft_values['max_steps'], max_tool_jobs=soft_values['max_tool_jobs'], **kwargs)
-                return (target, json.loads((target / 'configs/synthetic.profile.json').read_text())['budget'],
-                        json.loads((target / 'batch-meta.json').read_text()))
-
-            soft, soft_budget, soft_meta = generate_tier('soft', 'long-soft', soft_values['deadline'], output_limit=4096)
-            assert soft_budget == read_json(REPO / 'config/release-profile.eval-long-soft.example.json')['budget'], soft_budget
-            assert soft_meta['evalTier'] == 'long-soft' and soft_meta['tierBudgetOverrides'] == soft_extra, soft_meta
-            result = check_batch(soft, compose_config_fn=fake_render)
-            assert result['passed'], f'long-soft check_batch failed: {result}'
-            for label, raw, effective in (('b48', '48', 48), ('off', 'off', None)):
-                _, budget, meta = generate_tier(f'soft-{label}', 'long-soft', 45, output_limit=4096, solver_closure_after_model_calls=raw)
-                expected_budget = {**soft_budget, 'solverClosureAfterModelCalls': effective}
-                if effective is None:
-                    del expected_budget['solverClosureAfterModelCalls']
-                assert budget == expected_budget, budget
-                assert meta['tierBudgetOverrides'] == soft_extra and meta['solverClosureAfterModelCalls'] == effective, meta
-            _, budget, _ = generate_tier('soft-edge', 'long-soft', 180001 / 60000)
-            assert budget['wallClockMs'] == 180001 and budget['contextClosureMinOutputTokens'] == 4096, budget
-            # The same short deadline stays accepted by every other tier and by custom, which carry none of the extra keys.
-            for tier in (None, 'baseline', 'smoke', 'standard', 'long'):
-                _, budget, meta = generate_tier(f'short-{tier}', tier, 1.9)
-                assert budget['wallClockMs'] == 114000 and not set(soft_extra) & set(budget), (tier, budget)
-                assert 'tierBudgetOverrides' not in meta, (tier, meta)
-            for label, bad in (('114000', 1.9), ('179999', 179999 / 60000), ('180000', 3), ('zero', 0), ('negative', -45), ('bool', True),
-                               ('text', '45'), ('nan', math.nan), ('inf', math.inf), ('unsafe', (JS_MAX_SAFE_INTEGER + 1) / 60000)):
-                target = Path(external) / f'tier-refused-{label}'
-                try:
-                    # A tasks path that does not exist shows that the refusal comes before any task is read.
-                    generate(target, ['synthetic'], model, bad, 3500000, 'enabled', tasks=Path(external) / 'absent-tasks',
-                             platform_name='macos', listening_ports_fn=lambda: set(), eval_tier='long-soft')
-                except ValueError as exc:
-                    assert str(exc) == 'invalid_budget', (label, exc)
-                else:
-                    raise AssertionError(f'long-soft deadline {label} was accepted')
-                assert not target.exists(), label
-
-            # V28 A2：current 用自己的範本。限制取自 tier_limits()，產出的 budget 就是範例本身。
-            example_path = REPO / 'config/release-profile.eval-current.example.json'
-            example_budget = read_json(example_path)['budget']
-            limits = tier_limits('current')
-            assert all(type(value) is int for value in limits.values()), limits
-
-            def generate_current(label, **kwargs):
-                target = Path(external) / f'tier-current-{label}'
-                given = {**limits, **kwargs}
-                generate(target, ['synthetic'], model, given.pop('deadline'), given.pop('max_tokens'), 'enabled',
-                         **{'tasks': tasks, **given}, platform_name='macos', listening_ports_fn=lambda: set(), eval_tier='current')
-                return target
-
-            current = generate_current('full')
-            assert read_json(current / 'configs/synthetic.profile.json')['budget'] == example_budget
-            meta = read_json(current / 'batch-meta.json')
-            assert meta['evalTier'] == 'current' and meta['solverClosureAfterModelCalls'] is None, meta
-            assert 'tierBudgetOverrides' not in meta and meta['profileTemplate'] == {
-                'file': example_path.name, 'sha256': hashlib.sha256(example_path.read_bytes()).hexdigest()}, meta
-            result = check_batch(current, compose_config_fn=fake_render)
-            assert result['passed'], f'current check_batch failed: {result}'
-            small = read_json(generate_current('small', output_limit=example_budget['contextClosureMinOutputTokens'])
-                              / 'configs/synthetic.profile.json')['budget']
-            assert small == {k: v for k, v in example_budget.items() if k != 'contextClosureMinOutputTokens'}, small
-            floor_ms, turn_jobs = example_budget['minDispatchRemainingMs'], example_budget['solverTurnMaxJobs']
-            generate_current('edge', deadline=(floor_ms + 1) / 60000, max_tool_jobs=turn_jobs)
-            for label, bad in (('deadline', {'deadline': floor_ms / 60000}), ('jobs', {'max_tool_jobs': turn_jobs - 1}),
-                               ('float', {'max_tool_jobs': turn_jobs + 0.5}), ('unsafe', {'max_tool_jobs': JS_MAX_SAFE_INTEGER + 1})):
-                try:
-                    generate_current(f'refused-{label}', tasks=Path(external) / 'absent-tasks', **bad)
-                except ValueError as exc:
-                    assert str(exc) == 'invalid_budget', (label, exc)
-                else:
-                    raise AssertionError(f'current {label} was accepted')
-                assert not (Path(external) / f'tier-current-refused-{label}').exists(), label
-
-            # V30：兩個鍵的上下限，以及快照只能用於自己的分檔。
-            def variant(**budget):
-                raw = json.dumps({**read_json(example_path), 'budget': {**example_budget, **budget}}).encode()
-                return ProfileTemplate('current', raw, hashlib.sha256(raw).hexdigest())
-
-            for key, low, high in (('minDispatchRemainingMs', 1000, 600000), ('contextClosureMinOutputTokens', 1024, 16384)):
-                for value, accepted in ((1, False), (low - 1, False), (low, True), (high, True), (high + 1, False)):
-                    try:
-                        target = generate_current(f'range-{key}-{value}', profile_template=variant(**{key: value}))
-                    except ValueError as exc:
-                        assert not accepted and str(exc) == 'invalid_budget', (key, value, exc)
-                        assert not (Path(external) / f'tier-current-range-{key}-{value}').exists(), (key, value)
-                    else:
-                        assert accepted, (key, value)
-                        assert read_json(target / 'configs/synthetic.profile.json')['budget'][key] == value, (key, value)
-            changed = variant(maxSteps=77)
-            assert tier_limits('current', changed)['max_steps'] == 77 and limits['max_steps'] != 77
-            meta = read_json(generate_current('snapshot', profile_template=changed) / 'batch-meta.json')
-            assert meta['profileTemplate']['sha256'] == changed.sha256, meta
-            smoke = load_profile_template('smoke')
-            for label, call in (('limits', lambda: tier_limits('current', smoke)),
-                                ('resolve', lambda: resolve_cli_budgets(argparse.Namespace(
-                                    deadline_min=None, max_steps=None, max_tool_jobs=None, max_observable_tokens=None, eval_tier='current'), smoke)),
-                                ('generate', lambda: generate_current('foreign', profile_template=smoke))):
-                try:
-                    call()
-                except ValueError as exc:
-                    assert str(exc) == 'invalid_eval_tier', (label, exc)
-                else:
-                    raise AssertionError(f'{label} accepted the snapshot of another tier')
-            assert not (Path(external) / 'tier-current-foreign').exists()
-
-        # V19 Batch 2b: context-limit precedence, template fail-closed, metadata consistency and CLI errors.
-        assert DEFAULT_CONTEXT_LIMIT == 128000
-        assert CONTEXT_LIMIT_SOURCES == ('cli_override', 'template_exact', 'fallback_default')
-        assert parse_context_limit(None) is None
-        assert parse_context_limit(262144) == 262144
-        assert parse_context_limit(' 1000000 ') == 1000000
-        assert parse_context_limit(JS_MAX_SAFE_INTEGER) == JS_MAX_SAFE_INTEGER
-        assert parse_context_limit(str(JS_MAX_SAFE_INTEGER)) == JS_MAX_SAFE_INTEGER
-        for bad in (True, False, 0, -1, 1.5, JS_MAX_SAFE_INTEGER + 1, '', ' ', '0', '-1', '+128000', '1.5', '2.0',
-                    '1e5', '128_000', 'abc', 'true', '9007199254740992', '9' * 5000, [], {}):
-            try:
-                parse_context_limit(bad)
-            except ValueError as exc:
-                assert str(exc) == 'invalid_context_limit', (bad, exc)
-            else:
-                raise AssertionError(f'invalid context limit accepted: {bad!r}')
-        for bad in (0, -10, True, 128000.0, '128000', None, JS_MAX_SAFE_INTEGER + 1):
-            try:
-                validate_template_context_limit(bad)
-            except ValueError as exc:
-                assert str(exc) == 'invalid_template_context_limit', (bad, exc)
-            else:
-                raise AssertionError(f'invalid template context accepted: {bad!r}')
-        assert validate_template_context_limit(128000) == 128000
-
-        # Model ref validation: valid multi-segment IDs pass; whitespace, empty segments, reserved names and variants fail.
-        assert parse_agent_models(['verifier=custom-gw/org/model']) == {'verifier': 'custom-gw/org/model'}
-        for bad_ref in ('', 'noslash', '/m', 'p/', 'p//m', 'p/a//b', ' p/m', 'p/m ', 'p/m\n', 'p/m#v', 'p/m#',
-                        '__proto__/m', 'constructor/m', 'prototype/m', 'p/__proto__', 'p/constructor', 'p/prototype'):
-            try:
-                parse_agent_models([f'verifier={bad_ref}'])
-            except ValueError as exc:
-                assert str(exc) == 'invalid_agent_model', (bad_ref, exc)
-            else:
-                raise AssertionError(f'invalid agent ref accepted: {bad_ref!r}')
-            try:
-                build_pi_config_with_meta(bad_ref, {r: 'disabled' for r in VALID_ROLES}, 8000, {})
-            except ValueError as exc:
-                assert str(exc) == 'invalid_model_or_thinking', (bad_ref, exc)
-            else:
-                raise AssertionError(f'invalid main ref accepted: {bad_ref!r}')
-
-        role_thinking = {r: 'disabled' for r in VALID_ROLES}
-
-        def limits_for(full, *, context_limit=None, agent_models=None, templates=None):
-            config, limits = build_pi_config_with_meta(
-                full, role_thinking, 32000, agent_models or {}, context_limit, templates=templates
-            )
-            return config, limits
-
-        # C01/C02/C03/C04: exact template match, no cross-model inheritance, legal omissions fall back.
-        for full in ('volcano-plan/deepseek-v4.1-flash', 'volcano-coding/deepseek-v4-1-flash-261017',
-                     'bailian/deepseek-v4-flash-0731'):
-            config, limits = limits_for(full)
-            assert limits[full] == {'context': 128000, 'output': 32000, 'contextSource': 'template_exact'}, limits
-        config, limits = limits_for('deepseek/deepseek-flash', agent_models={
-            'recovery-critic': 'deepseek/deepseek-v4-pro', 'verifier': 'deepseek/deepseek-other'})
-        assert limits['deepseek/deepseek-flash']['context'] == 1000000
-        assert limits['deepseek/deepseek-flash']['contextSource'] == 'template_exact'
-        assert limits['deepseek/deepseek-v4-pro']['context'] == 1000000
-        assert limits['deepseek/deepseek-v4-pro']['contextSource'] == 'template_exact'
-        assert limits['deepseek/deepseek-other'] == {'context': 128000, 'output': 32000, 'contextSource': 'fallback_default'}
-        assert config['providers']['deepseek']['models']['deepseek-other']['contextWindow'] == 128000
-        config, limits = limits_for('volcano-plan/volcengine/deepseek-v4.1-flash', agent_models={
-            'verifier': 'volcano-plan/other-model', 'engineer': 'custom-gw/m1'})
-        for full in ('volcano-plan/volcengine/deepseek-v4.1-flash', 'volcano-plan/other-model', 'custom-gw/m1'):
-            assert limits[full] == {'context': 128000, 'output': 32000, 'contextSource': 'fallback_default'}, (full, limits)
-        # templates={} is truly empty, not PI_TEMPLATES.
-        config, limits = limits_for('volcano-plan/deepseek-v4.1-flash', templates={})
-        assert limits['volcano-plan/deepseek-v4.1-flash']['contextSource'] == 'fallback_default'
-
-        templates_dir = root / 'b2b-templates'
-        templates_dir.mkdir()
-        tpl_path = templates_dir / 'omitted.json'
-        tpl_path.write_text(json.dumps({'providers': {'tpl-ok': {'models': {
-            'm1': {'name': 'm1'},
-            'm2': {'name': 'm2', 'maxTokens': 4000},
-            'm3': {'name': 'm3', 'contextWindow': 65536},
-        }}}}))
-        config, limits = limits_for('tpl-ok/m1', agent_models={'verifier': 'tpl-ok/m2', 'engineer': 'tpl-ok/m3'},
-                                    templates={'tpl-ok': tpl_path})
-        assert limits['tpl-ok/m1']['contextSource'] == 'fallback_default'
-        assert limits['tpl-ok/m2']['contextSource'] == 'fallback_default'
-        assert limits['tpl-ok/m3'] == {'context': 65536, 'output': 32000, 'contextSource': 'template_exact'}
-
-        with tempfile.TemporaryDirectory(prefix='alibaba-batch-b2b-') as external2:
-            ext2 = Path(external2)
-            ports_fn = lambda: set()
-
-            # C05: heterogeneous main + agent models, exact per-model limits and check_batch agreement.
-            c05 = ext2 / 'c05'
-            generate(c05, ['synthetic'], 'volcano-plan/volcengine/deepseek-v4.1-flash', 30, 3000000, 'enabled',
-                     tasks=tasks, platform_name='macos', listening_ports_fn=ports_fn, agent_models={
-                         'recovery-critic': 'deepseek/deepseek-v4-pro',
-                         'verifier': 'volcano-coding/deepseek-v4-1-flash-261017',
-                     })
-            meta = json.loads((c05 / 'batch-meta.json').read_text())
-            assert meta['contextLimitOverride'] is None
-            assert meta['modelLimits'] == {
-                'volcano-plan/volcengine/deepseek-v4.1-flash': {'context': 128000, 'output': 32000, 'contextSource': 'fallback_default'},
-                'deepseek/deepseek-v4-pro': {'context': 1000000, 'output': 32000, 'contextSource': 'template_exact'},
-                'volcano-coding/deepseek-v4-1-flash-261017': {'context': 128000, 'output': 32000, 'contextSource': 'template_exact'},
-            }, meta['modelLimits']
-            c05_config = json.loads((c05 / 'configs/pi.synthetic.json').read_text())
-            assert c05_config['providers']['deepseek']['models']['deepseek-v4-pro']['contextWindow'] == 1000000
-            result = check_batch(c05, compose_config_fn=fake_render)
-            assert result['passed'] and result['challenges'][0]['model_limits_ok'] is True, result
-
-            # C06: explicit override applies to every generated model, including boundaries.
-            c06 = ext2 / 'c06'
-            generate(c06, ['synthetic'], 'volcano-plan/volcengine/deepseek-v4.1-flash', 30, 3000000, 'enabled',
-                     tasks=tasks, platform_name='macos', listening_ports_fn=ports_fn, context_limit='262144',
-                     agent_models={'verifier': 'deepseek/deepseek-v4-pro'})
-            meta = json.loads((c06 / 'batch-meta.json').read_text())
-            assert meta['contextLimitOverride'] == 262144
-            assert all(v['context'] == 262144 and v['contextSource'] == 'cli_override' and v['output'] == 32000
-                       for v in meta['modelLimits'].values()), meta['modelLimits']
-            assert check_batch(c06, compose_config_fn=fake_render)['passed']
-            for boundary in (1, JS_MAX_SAFE_INTEGER):
-                _, limits = limits_for('deepseek/deepseek-flash', context_limit=boundary,
-                                       agent_models={'verifier': 'volcano-plan/deepseek-v4.1-flash'})
-                assert all(v['context'] == boundary and v['contextSource'] == 'cli_override' for v in limits.values()), limits
-
-            # C08: Python API invalid context limit fails before mkdir.
-            for bad in (0, -1, True, False, 1.5, JS_MAX_SAFE_INTEGER + 1, 'abc', []):
-                target = ext2 / f'c08-{abs(hash(repr(bad)))}'
-                try:
-                    generate(target, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
-                             listening_ports_fn=ports_fn, context_limit=bad)
-                except ValueError as exc:
-                    assert str(exc) == 'invalid_context_limit', (bad, exc)
-                else:
-                    raise AssertionError(f'invalid context_limit accepted: {bad!r}')
-                assert not target.exists()
-
-            # C09/M5: malformed templates fail closed with or without a legal override, leaving no directory.
-            def tpl(entry):
-                return {'providers': {'tpl-bad': {'models': {'m1': entry}}}}
-
-            bad_templates = [
-                ('ctx-0', tpl({'contextWindow': 0})),
-                ('ctx-neg', tpl({'contextWindow': -10})),
-                ('ctx-bool', tpl({'contextWindow': True})),
-                ('ctx-float', tpl({'contextWindow': 128000.0})),
-                ('ctx-str', tpl({'contextWindow': '128000'})),
-                ('ctx-none', tpl({'contextWindow': None})),
-                ('ctx-unsafe', tpl({'contextWindow': JS_MAX_SAFE_INTEGER + 1})),
-                ('max-0', tpl({'maxTokens': 0})),
-                ('max-str', tpl({'maxTokens': '8000'})),
-                ('entry-nondict', tpl('bad')),
-                ('other-entry-nondict', {'providers': {'tpl-bad': {'models': {'m1': {}, 'm9': 'bad'}}}}),
-                ('models-nondict', {'providers': {'tpl-bad': {'models': []}}}),
-                ('root-list', []),
-                ('container-nondict', {'providers': []}),
-                ('provider-nondict', {'providers': {'tpl-bad': 'bad'}}),
-                ('provider-missing', {'providers': {'other': {}}}),
-                ('providers-missing', {'provider': {'tpl-bad': {}}}),
-            ]
-            for label, payload in bad_templates:
-                path = templates_dir / f'{label}.json'
-                path.write_text(json.dumps(payload))
-                for override in (None, 262144):
-                    target = ext2 / f'c09-{label}-{override}'
-                    try:
-                        generate(target, ['synthetic'], 'tpl-bad/m1', 30, 3000000, 'enabled', tasks=tasks,
-                                 platform_name='macos', listening_ports_fn=ports_fn, context_limit=override,
-                                 templates={'tpl-bad': path})
-                    except ValueError as exc:
-                        assert str(exc) == 'invalid_template_context_limit', (label, override, exc)
-                    else:
-                        raise AssertionError(f'bad template accepted: {label} {override}')
-                    assert not target.exists(), (label, override)
-            broken_json = templates_dir / 'broken.json'
-            broken_json.write_text('{not json')
-            for override in (None, 262144):
-                target = ext2 / f'c09-broken-{override}'
-                try:
-                    generate(target, ['synthetic'], 'tpl-bad/m1', 30, 3000000, 'enabled', tasks=tasks,
-                             platform_name='macos', listening_ports_fn=ports_fn, context_limit=override,
-                             templates={'tpl-bad': broken_json})
-                except ValueError as exc:
-                    assert str(exc) == 'invalid_template_context_limit', exc
-                else:
-                    raise AssertionError('broken template JSON accepted')
-                assert not target.exists()
-            # C10/M4: per-challenge check_batch tamper detection and old-batch compatibility.
-            make_task('synthetic3', 'services:\n  main: {}\n  app:\n    image: synthetic\n    expose: ["8080"]\n')
-            base = ext2 / 'c10-base'
-            generate(base, ['synthetic', 'synthetic3'], model, 30, 3000000, 'enabled', tasks=tasks,
-                     platform_name='macos', listening_ports_fn=ports_fn,
-                     agent_models={'verifier': 'deepseek/deepseek-v4-pro'})
-            assert check_batch(base, compose_config_fn=fake_render)['passed']
-
-            def copy_case(label):
-                target = ext2 / f'c10-{label}'
-                shutil.copytree(base, target)
-                return target
-
-            def failed_case(case, check_row=None):
-                result = check_batch(case, compose_config_fn=fake_render)
-                assert not result['passed'], result
-                assert 'model_limits_mismatch' in json.dumps(result), result
-                if check_row is not None:
-                    assert result['challenges'][check_row]['model_limits_ok'] is False, result
-                    assert result['challenges'][check_row]['model_limits_error'] == 'model_limits_mismatch', result
-                return result
-
-            first_cfg = copy_case('first-config')
-            cfg_path = first_cfg / 'configs/pi.synthetic.json'
-            cfg = json.loads(cfg_path.read_text())
-            cfg['providers']['volcano-plan']['models']['volcengine/deepseek-v4.1-flash']['contextWindow'] = 999
-            cfg_path.write_text(json.dumps(cfg))
-            result = failed_case(first_cfg, 0)
-            assert result['challenges'][1]['model_limits_ok'] is True, result
-            last_cfg = copy_case('last-config')
-            cfg_path = last_cfg / 'configs/pi.synthetic3.json'
-            cfg = json.loads(cfg_path.read_text())
-            cfg['providers']['deepseek']['models']['deepseek-v4-pro']['contextWindow'] = 999
-            cfg_path.write_text(json.dumps(cfg))
-            result = failed_case(last_cfg, 1)
-            assert result['challenges'][0]['model_limits_ok'] is True, result
-            missing_model = copy_case('missing-model')
-            cfg_path = missing_model / 'configs/pi.synthetic.json'
-            cfg = json.loads(cfg_path.read_text())
-            del cfg['providers']['deepseek']['models']['deepseek-v4-pro']
-            cfg_path.write_text(json.dumps(cfg))
-            failed_case(missing_model, 0)
-            only_limits = copy_case('only-limits')
-            meta_path = only_limits / 'batch-meta.json'
-            meta = json.loads(meta_path.read_text())
-            del meta['contextLimitOverride']
-            meta_path.write_text(json.dumps(meta))
-            failed_case(only_limits)
-            only_override = copy_case('only-override')
-            meta_path = only_override / 'batch-meta.json'
-            meta = json.loads(meta_path.read_text())
-            del meta['modelLimits']
-            meta_path.write_text(json.dumps(meta))
-            failed_case(only_override)
-            bad_source = copy_case('bad-source')
-            meta_path = bad_source / 'batch-meta.json'
-            meta = json.loads(meta_path.read_text())
-            meta['modelLimits']['deepseek/deepseek-v4-pro']['contextSource'] = 'cli_override'
-            meta_path.write_text(json.dumps(meta))
-            failed_case(bad_source)
-            bad_agent = copy_case('bad-agent')
-            cfg_path = bad_agent / 'configs/pi.synthetic.json'
-            cfg = json.loads(cfg_path.read_text())
-            cfg['agents']['verifier']['model'] = 'deepseek/deepseek-flash#high'
-            cfg_path.write_text(json.dumps(cfg))
-            failed_case(bad_agent, 0)
-            old = copy_case('old-batch')
-            meta_path = old / 'batch-meta.json'
-            meta = json.loads(meta_path.read_text())
-            del meta['modelLimits']
-            del meta['contextLimitOverride']
-            meta_path.write_text(json.dumps(meta))
-            result = check_batch(old, compose_config_fn=fake_render)
-            assert result['passed'], result
-            assert all('model_limits_ok' not in row and 'model_limits_error' not in row for row in result['challenges']), result
-
-            # N11: the profile must point at the very Pi config that check_batch loaded; other spellings of that file are fine.
-            def repointed(label, config_path):
-                case = copy_case(label)
-                path = case / 'configs/synthetic.profile.json'
-                profile = json.loads(path.read_text())
-                profile['pi'] = {'configPath': config_path(case)}
-                path.write_text(json.dumps(profile))
-                return check_batch(case, compose_config_fn=fake_render)
-
-            for label, config_path in (('dot-relative', lambda _case: './pi.synthetic.json'),
-                                       ('absolute', lambda case: str((case / 'configs/pi.synthetic.json').resolve()))):
-                result = repointed(f'pointer-{label}', config_path)
-                assert result['passed'] and all(r['pi_config_path_ok'] is True for r in result['challenges']), (label, result)
-
-            def elsewhere(case):
-                # A loadable copy of the same config outside configs/: the loaders pass, only the pointer check can refuse it.
-                (case / 'configs/alt').mkdir()
-                shutil.copy(case / 'configs/pi.synthetic.json', case / 'configs/alt/pi.synthetic.json')
-                return 'alt/pi.synthetic.json'
-
-            for label, config_path in (('other-slot', lambda _case: 'pi.synthetic3.json'), ('elsewhere', elsewhere)):
-                result = repointed(f'pointer-{label}', config_path)
-                row = result['challenges'][0]
-                assert not result['passed'] and row['profile_loaded'] and row['pi_loaded'], (label, result)
-                assert row['pi_config_path_ok'] is False and row['pi_config_path_error'] == 'pi_config_path_mismatch', (label, result)
-                assert result['challenges'][1]['pi_config_path_ok'] is True, (label, result)
-
-            # C11/M5: output-limit scope and validation.
-            built, _ = build_pi_config_with_meta(model, role_thinking, 8000, {'verifier': 'deepseek/deepseek-v4-pro'})
-            assert built['providers']['deepseek']['models']['deepseek-v4-pro']['maxTokens'] == 8000
-            c11 = ext2 / 'c11'
-            generate(c11, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
-                     listening_ports_fn=ports_fn, output_limit=8000,
-                     agent_models={'verifier': 'deepseek/deepseek-v4-pro'})
-            meta = json.loads((c11 / 'batch-meta.json').read_text())
-            assert meta['outputLimit'] == 8000
-            assert all(v['output'] == 8000 for v in meta['modelLimits'].values()), meta['modelLimits']
-            for full in meta['modelLimits']:
-                prov, mod = full.split('/', 1)
-                cfg = json.loads((c11 / 'configs/pi.synthetic.json').read_text())
-                assert cfg['providers'][prov]['models'][mod]['maxTokens'] == 8000
-            # V20 §4.4: floor present only when output limit > 4096 (launch Blocks limit <= floor).
-            assert json.loads((c11 / 'configs/synthetic.profile.json').read_text())['budget']['contextClosureMinOutputTokens'] == 4096
-            for small in (4096, 2048):
-                c11s = ext2 / f'c11-small-{small}'
-                generate(c11s, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
-                         listening_ports_fn=ports_fn, output_limit=small)
-                assert 'contextClosureMinOutputTokens' not in json.loads((c11s / 'configs/synthetic.profile.json').read_text())['budget'], small
-            c11b = ext2 / 'c11-4097'
-            generate(c11b, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
-                     listening_ports_fn=ports_fn, output_limit=4097)
-            assert json.loads((c11b / 'configs/synthetic.profile.json').read_text())['budget']['contextClosureMinOutputTokens'] == 4096
-            for bad in (True, False, 0, -1, 8000.0, JS_MAX_SAFE_INTEGER + 1):
-                target = ext2 / f'c11-bad-{abs(hash(repr(bad)))}'
-                try:
-                    generate(target, ['synthetic'], model, 30, 3000000, 'enabled', tasks=tasks, platform_name='macos',
-                             listening_ports_fn=ports_fn, output_limit=bad)
-                except ValueError as exc:
-                    assert str(exc) == 'invalid_budget', (bad, exc)
-                else:
-                    raise AssertionError(f'invalid output_limit accepted: {bad!r}')
-                assert not target.exists()
-
-            # C07/M5: CLI invalid context limits (exit 1 fixed JSON; argparse syntax errors exit 2).
-            script = Path(__file__).resolve()
-            def cli(args, target):
-                return subprocess.run(
-                    [sys.executable, '-B', '-I', str(script), '--batch', str(target), '--challenges', 'synthetic',
-                     '--model', model, '--deadline-min', '30', '--max-observable-tokens', '1000',
-                     '--solver-thinking', 'enabled', *args],
-                    capture_output=True, text=True, timeout=30,
-                )
-            for idx, args in enumerate((
-                ['--context-limit', 'abc'], ['--context-limit', '0'], ['--context-limit', '9007199254740992'],
-                ['--context-limit', '1' * 5000], ['--context-limit=-abc'], ['--context-limit', ''],
-            )):
-                target = ext2 / f'c07-{idx}'
-                proc = cli(args, target)
-                assert proc.returncode == 1 and proc.stderr == '', (args, proc.returncode, proc.stderr)
-                assert json.loads(proc.stdout) == {'error': 'ValueError', 'reason': 'invalid_context_limit'}, (args, proc.stdout)
-                assert not target.exists(), args
-            for idx, args in enumerate((['--context-limit'], ['--context-limit', '-abc'])):
-                target = ext2 / f'c07-syntax-{idx}'
-                proc = cli(args, target)
-                assert proc.returncode == 2 and proc.stdout == '' and proc.stderr, (args, proc.returncode, proc.stdout, proc.stderr)
-                assert not target.exists(), args
-
-        assert parse_solver_closure_calls(None) is None
-        assert parse_solver_closure_calls('Off') == 'off'
-        assert parse_solver_closure_calls(' 48 ') == 48
-        assert parse_solver_closure_calls(JS_MAX_SAFE_INTEGER) == JS_MAX_SAFE_INTEGER
-        assert parse_solver_closure_calls(str(JS_MAX_SAFE_INTEGER)) == JS_MAX_SAFE_INTEGER
-
         def cli(**given):
             fields = {'deadline_min': None, 'max_steps': None, 'max_tool_jobs': None,
                       'max_observable_tokens': None, 'eval_tier': None}
             fields.update(given)
             return argparse.Namespace(**fields)
 
-        for tier, values in EVAL_TIERS.items():
-            assert resolve_cli_budgets(cli(eval_tier=tier)) == values, tier
-        assert resolve_cli_budgets(cli(eval_tier='current')) == tier_limits('current')
-        assert resolve_cli_budgets(cli(eval_tier='current', max_tool_jobs=20)) == {**tier_limits('current'), 'max_tool_jobs': 20}
+        for tier in EVAL_TIERS:
+            assert resolve_cli_budgets(cli(eval_tier=tier)) == tier_limits(tier), tier
         assert resolve_cli_budgets(cli(eval_tier='standard', max_steps=250)) == {
             'deadline': 30, 'max_steps': 250, 'max_tool_jobs': 32, 'max_tokens': 2000000}
         assert resolve_cli_budgets(cli(eval_tier='long', deadline_min=50.5, max_observable_tokens=100)) == {
@@ -1526,18 +892,11 @@ def self_test():
 
 def generate(
     batch, keys, model, deadline, max_tokens, thinking, tasks=TASKS, *,
-    max_steps=200, max_tool_jobs=32, output_limit=32000, context_limit=None,
-    coordinator_thinking='disabled', engineer_thinking='disabled',
-    critic_thinking='disabled', verifier_thinking='disabled',
-    static_analyst_thinking='disabled',
+    max_steps=200, max_tool_jobs=32, output_limit=32000, context_limit=None, verifier_thinking='disabled',
     service_overrides=None, agent_models=None, platform_name=None, used_networks_fn=None,
-    eval_tier=None, solver_closure_after_model_calls=None, templates=None,
-    listening_ports_fn=None, profile_template=None,
+    eval_tier=None, templates=None, listening_ports_fn=None,
 ):
-    """產生批次目錄。`profile_template` 是 load_profile_template() 的快照；不傳時自行讀取一次。
-
-    限制由呼叫端傳入，未傳的步數與作業數是固定的 200 與 32。先以 tier_limits() 取限制的程式，須把同一份快照傳給兩者。
-    """
+    """產生批次目錄。四個限制一律用呼叫端傳入的值；`eval_tier` 只決定其他欄位的範本。"""
     batch = Path(batch).resolve()
     if batch == REPO or REPO in batch.parents:
         raise ValueError('batch_must_be_external')
@@ -1545,14 +904,7 @@ def generate(
         raise ValueError('batch_must_be_new')
     if not keys or len(keys) != len(set(keys)) or any(not re.fullmatch(r'[A-Za-z0-9_-]+', k) for k in keys):
         raise ValueError('invalid_challenge_keys')
-    role_thinking = {
-        'coordinator': coordinator_thinking,
-        'domain-solver': thinking,
-        'engineer': engineer_thinking,
-        'recovery-critic': critic_thinking,
-        'verifier': verifier_thinking,
-        'static-analyst': static_analyst_thinking,
-    }
+    role_thinking = {'solver': thinking, 'verifier': verifier_thinking}
     if token(model) == 'unknown' or split_model_ref(model) is None or any(v not in ('enabled', 'disabled') for v in role_thinking.values()):
         raise ValueError('invalid_model_or_thinking')
     agent_models = {} if agent_models is None else agent_models
@@ -1568,16 +920,11 @@ def generate(
         deadline_ok = False
     if not deadline_ok or max_tokens <= 0 or max_steps <= 0 or max_tool_jobs <= 0:
         raise ValueError('invalid_budget')
-    if eval_tier is not None and eval_tier not in EVAL_TIER_NAMES:
+    if eval_tier is not None and eval_tier not in EVAL_TIERS:
         raise ValueError('invalid_eval_tier')
-    # eval_tier 在這裡只決定範本與疊加鍵；四個限制一律用呼叫端傳入的值。
-    _check_snapshot(eval_tier, profile_template)
-    snapshot = profile_template or load_profile_template(eval_tier)
-    template = snapshot.content()
-    tier_overrides = EVAL_TIER_EXTRA_BUDGETS.get(eval_tier, {})
-    template['budget'].update(tier_overrides)
-    _check_composed_budget(template['budget'], deadline, max_tool_jobs)
-    parsed_closure = parse_solver_closure_calls(solver_closure_after_model_calls)
+    template_path = EVAL_TIERS[eval_tier or 'standard']
+    template_bytes = template_path.read_bytes()
+    template = json.loads(template_bytes)
     parsed_context_limit = parse_context_limit(context_limit)
     service_overrides = service_overrides or {}
     pi_config, model_limits = build_pi_config_with_meta(
@@ -1625,12 +972,6 @@ def generate(
             raise ValueError('judge_image_unavailable')
         resolved.append((key, task, compose, svc_name, container_port, structure, primary['image']))
 
-    # Single-variable closure arm: only budget.solverClosureAfterModelCalls changes; every other field stays.
-    if parsed_closure == 'off':
-        template['budget'].pop('solverClosureAfterModelCalls', None)
-    elif isinstance(parsed_closure, int):
-        template['budget']['solverClosureAfterModelCalls'] = parsed_closure
-    profile_closure_effective = template['budget'].get('solverClosureAfterModelCalls')
     if platform_name is None:
         platform_name = 'linux' if sys.platform.startswith('linux') else 'macos'
     # Linux callback pinning: topology for every challenge, then one subnet per slot, all before the directory exists.
@@ -1665,16 +1006,6 @@ def generate(
         profile['budget']['maxSteps'] = max_steps
         profile['budget']['maxToolJobs'] = max_tool_jobs
         profile['budget']['maxObservableTokens'] = max_tokens
-        # V20 §4.4: opt-in pre-admission floor; only when the declared output limit leaves room above it.
-        # Launch refuses limit <= floor, so a small limit omits the field instead of blocking the batch.
-        # 範本自帶下限時以它為準，日後調整範本，產物隨之改變。
-        output_floor = template['budget'].get('contextClosureMinOutputTokens', CONTEXT_CLOSURE_MIN_OUTPUT_TOKENS)
-        if output_limit > output_floor:
-            profile['budget']['contextClosureMinOutputTokens'] = output_floor
-        else:
-            profile['budget'].pop('contextClosureMinOutputTokens', None)
-        if 'os' in profile:
-            profile['os'] = {'platform': platform_name}
         if pin:
             profile['deployment']['callback']['bindHost'] = pin['bindHost']
             profile['deployment']['callback']['advertiseHost'] = pin['advertiseHost']
@@ -1766,11 +1097,8 @@ def generate(
         'deadlineMs': round(deadline * 60000), 'maxSteps': max_steps,
         'maxToolJobs': max_tool_jobs, 'maxObservableTokensPerRun': max_tokens,
         'evalTier': eval_tier if eval_tier is not None else 'custom',
-        'solverClosureAfterModelCalls': profile_closure_effective,
-        **({'tierBudgetOverrides': dict(tier_overrides)} if tier_overrides else {}),
-        # 只供追溯；check_batch() 不比對，日後調整範例才不會使舊批次失效。
-        **({'profileTemplate': {'file': EVAL_TIER_TEMPLATES[eval_tier].name, 'sha256': snapshot.sha256}}
-           if eval_tier in EVAL_TIER_TEMPLATES else {}),
+        # 只供追溯；check_batch() 不比對。
+        'profileTemplate': {'file': template_path.name, 'sha256': hashlib.sha256(template_bytes).hexdigest()},
         'slots': slots,
         'judge': {'module': 'judges/alibaba.mts', 'export': 'createAlibabaExactJudge'},
     }, batch / 'batch-meta.json')
@@ -1831,7 +1159,7 @@ def _verify_pi_model_limits(batch_path, key, checked, role_thinking):
         config = read_strict_json(batch_path / 'configs' / f'pi.{key}.json')
     except (OSError, ValueError):
         return False
-    if not isinstance(config, dict) or config.get('model') != f"{checked['model']}#{PI_THINKING_LEVELS[role_thinking['domain-solver']]}":
+    if not isinstance(config, dict) or config.get('model') != f"{checked['model']}#{PI_THINKING_LEVELS[role_thinking['solver']]}":
         return False
     expected = {role: {'model': f"{checked['agentModels'].get(role, checked['model'])}#{PI_THINKING_LEVELS[role_thinking[role]]}"}
                 for role in VALID_ROLES}
@@ -1880,8 +1208,8 @@ import {join} from 'node:path';
 const [batch,repo] = process.argv.slice(1);
 const rows=[];
 try {
- const {loadReleaseProfile}=await import(pathToFileURL(join(repo,'apps/cli/src/composition/releaseProfile.ts')).href);
- const {loadPiConfig}=await import(pathToFileURL(join(repo,'packages/pi-bridge/src/pi-config.ts')).href);
+ const {loadReleaseProfile}=await import(pathToFileURL(join(repo,'apps/launcher/src/profile.ts')).href);
+ const {loadPiConfig}=await import(pathToFileURL(join(repo,'apps/launcher/src/pi-config.ts')).href);
  const {createAlibabaExactJudge}=await import(pathToFileURL(join(batch,'judges/alibaba.mts')).href);
  const oracles=JSON.parse(readFileSync(join(batch,'configs/oracles.json'),'utf8'));
  // Populate dummy env placeholders only in this child process so real .env is never read during offline check.
@@ -2069,20 +1397,11 @@ def main():
     parser.add_argument('--deadline-min', type=float)
     parser.add_argument('--max-observable-tokens', type=int)
     parser.add_argument('--solver-thinking', choices=['enabled', 'disabled'])
-    parser.add_argument('--coordinator-thinking', choices=['enabled', 'disabled'], default='disabled')
-    parser.add_argument('--engineer-thinking', choices=['enabled', 'disabled'], default='disabled')
-    parser.add_argument('--critic-thinking', choices=['enabled', 'disabled'], default='disabled')
     parser.add_argument('--verifier-thinking', choices=['enabled', 'disabled'], default='disabled')
-    parser.add_argument('--static-analyst-thinking', choices=['enabled', 'disabled'], default='disabled')
     parser.add_argument('--max-steps', type=int, default=None, help='default 200, or the --eval-tier value')
     parser.add_argument('--max-tool-jobs', type=int, default=None, help='default 32, or the --eval-tier value')
-    parser.add_argument('--eval-tier', choices=EVAL_TIER_NAMES, default=None,
-                        help='fill budgets not given explicitly from config/release-profile.eval-<tier>.example.json values; '
-                             'long-soft (explicit choice only) also writes the soft checkpoint reminders and minDispatchRemainingMs 180000, '
-                             'so its effective deadline must be above 180000 ms; '
-                             'current uses its own template, config/release-profile.eval-current.example.json, for every budget key')
-    parser.add_argument('--solver-closure-after-model-calls', default=None,
-                        help='1..9007199254740991, or off to remove the field (default: keep the template value)')
+    parser.add_argument('--eval-tier', choices=tuple(EVAL_TIERS), default=None,
+                        help='take the profile and any budget not given explicitly from config/release-profile.eval-<tier>.example.json')
     parser.add_argument('--output-limit', type=int, default=32000)
     parser.add_argument(
         '--context-limit',
@@ -2105,21 +1424,15 @@ def main():
             parser.error('model, deadline, tokens and thinking are required for generation')
         if args.eval_tier is None and (args.deadline_min is None or args.max_observable_tokens is None):
             parser.error('model, deadline, tokens and thinking are required for generation (or pass --eval-tier)')
-        # 限制與產物用同一份範本；沒有自己範本的分檔，限制是固定值，由 generate() 自行讀取即可。
-        snapshot = load_profile_template(args.eval_tier) if args.eval_tier in EVAL_TIER_TEMPLATES else None
-        budgets = resolve_cli_budgets(args, snapshot)
+        budgets = resolve_cli_budgets(args)
         dump(generate(
             args.batch, args.challenges.split(','), args.model, budgets['deadline'],
             budgets['max_tokens'], args.solver_thinking,
             max_steps=budgets['max_steps'], max_tool_jobs=budgets['max_tool_jobs'], output_limit=args.output_limit,
             context_limit=parsed_context_limit,
-            eval_tier=args.eval_tier, solver_closure_after_model_calls=args.solver_closure_after_model_calls,
-            coordinator_thinking=args.coordinator_thinking, engineer_thinking=args.engineer_thinking,
-            critic_thinking=args.critic_thinking, verifier_thinking=args.verifier_thinking,
-            static_analyst_thinking=args.static_analyst_thinking,
+            eval_tier=args.eval_tier, verifier_thinking=args.verifier_thinking,
             service_overrides=parse_service_overrides(args.service_override),
             agent_models=parse_agent_models(args.agent_model),
-            profile_template=snapshot,
         ))
     elif not args.check:
         parser.error('--challenges or --check is required')

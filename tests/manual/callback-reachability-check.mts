@@ -14,7 +14,7 @@ import { createServer, type Server } from 'node:http';
 import { connect, isIP, type AddressInfo } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
-import { isLoopbackHost, isWildcardBind } from '../../apps/cli/src/composition/releaseProfile.ts';
+import { isLoopbackHost, isWildcardBind } from '../../apps/launcher/src/profile.ts';
 
 const run = promisify(execFile);
 const docker = async (...args: string[]) => (await run('docker', args, { maxBuffer: 16 << 20 })).stdout.trim();

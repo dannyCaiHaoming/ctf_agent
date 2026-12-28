@@ -8,12 +8,10 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/tsc-typecheck.tsbuildinfo",
-    "test:fast": "tsx scripts/test-fast.ts",
-    "test:deterministic": "vitest run tests/bootstrap tests/contract",
-    "test:eval": "vitest run tests/eval",
-    "check": "npm run typecheck && npm run build && npm test",
-    "test": "vitest run",
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "test": "vitest run tests/agent tests/tools",
+    "check": "npm run typecheck && npm run build && npm test",
+    "test:devloop": "tsc --noEmit -p scripts/devloop && vitest run tests/devloop",
     "devloop": "node scripts/devloop/run.mjs",
     "target:start": "tsx fixtures/local-target/src/server.ts 8787"
   },

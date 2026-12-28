@@ -46,7 +46,7 @@ async function collect(challenge: Challenge, secrets: string[]): Promise<Pinned[
   return files.map(f => ({ ...f, sha256: sha256(f.content), bytes: f.content.length }));
 }
 
-/** What the control service needs to serve the intake tools: the pinned facts of one challenge, no host paths except `materialsDir`. */
+/** The pinned facts of one challenge, no host paths except `materialsDir`. */
 export interface PreparedChallenge {
   id: string; title: string | null; target: Challenge['target'] | null; reachability: Reachability | null;
   extraTargets?: Challenge['extraTargets'];

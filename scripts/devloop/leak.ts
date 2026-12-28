@@ -39,7 +39,7 @@ export function rulesHit(text: string): string[] {
 
 // ---------- 題名 ----------
 
-const LIST = 'docs/local-challenges.md', BOUNDARIES = 'tests/contract/repo-boundaries.test.ts', SELF = 'scripts/devloop/leak.ts';
+const LIST = 'docs/local-challenges.md', BOUNDARIES = 'tests/tools/product-assets.test.ts', SELF = 'scripts/devloop/leak.ts';
 /** 與普通詞相撞而不單獨比對的短名，以正規化後的 SHA-256 記錄，避免把名稱直接寫進倉庫；短字串可被窮舉，不視為保密。 */
 const AMBIGUOUS: readonly string[] = [];
 const SHORT = 6;

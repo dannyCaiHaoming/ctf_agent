@@ -1,4 +1,4 @@
-// `http.request` (G design section 4), executed host-side for one bound challenge. Every URL is compared with the
+// `http.request`, executed host-side for one bound challenge. Every URL is compared with the
 // challenge's authorized origin before a socket is opened; each redirect hop is checked the same way. The address used
 // for the check is the address the socket connects to (no second DNS lookup), and connections are never reused, so a
 // later DNS answer cannot move a request. Nothing here injects credentials or reads the process proxy environment.
@@ -23,7 +23,7 @@ export const MAX_SAVED_BODY = 4 * 1024 * 1024;
 export const MAX_HEADER_OUTPUT = 16 * 1024;
 export const DEFAULT_TIMEOUT_MS = 15000;
 export const MAX_TIMEOUT_MS = 60000;
-/** V12-1 bounds of the opt-in `body_pacing` of one `http.request`; the single source for validation and for every projection of them. */
+/** bounds of the opt-in `body_pacing` of one `http.request`; the single source for validation and for every projection of them. */
 export const MIN_BODY_PACING_CHUNK_BYTES = 1;
 export const MAX_BODY_PACING_CHUNK_BYTES = 65_536;
 export const MIN_BODY_PACING_INTERVAL_MS = 100;
@@ -36,7 +36,7 @@ const REFUSED_REQUEST_HEADERS = new Set(['connection', 'keep-alive', 'transfer-e
 const REDIRECT_BODY_STRIP_HEADERS = new Set(['content-type']);
 const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization']);
 
-/** How far one hop got before its transport failed (V8 §2.2). */
+/** How far one hop got before its transport failed. */
 export type HttpTransportPhase = 'connect' | 'write' | 'response_head' | 'response_body';
 /** Closed enum and non-negative integers only: never a URL, path, header, body or credential. */
 export interface HttpTransportDiagnostics {
@@ -49,7 +49,7 @@ export interface HttpTransportDiagnostics {
 /** Thrown for any refusal; `code` is a fixed short reason, never request content. `diagnostics` accompanies only `connection reset`. */
 export class HttpRefused extends Error { constructor(readonly code: string, readonly diagnostics?: HttpTransportDiagnostics) { super(code); } }
 
-/** G §4.7: Node transport error codes mapped to the fixed refusal codes; anything unlisted stays `network`. */
+/** Node transport error codes mapped to the fixed refusal codes; anything unlisted stays `network`. */
 const TRANSPORT_CODES: Record<string, string> = {
   ECONNREFUSED: 'connection refused',
   ECONNRESET: 'connection reset', EPIPE: 'connection reset',
@@ -191,8 +191,8 @@ export interface HttpOperation {
   readonly signal: AbortSignal;
   readonly deadline: number;
   capture?: (bytes: Buffer, complete: boolean, http: HttpResponseFacts) => void;
-  /** Host accounting (G §5.6): an in-scope hop's request was created, its full response was read, or the connection
-   * was refused (G §4.7; `detail` is the address and port that hop actually connected to, `origin` is its target origin). */
+  /** Host accounting: an in-scope hop's request was created, its full response was read, or the connection
+   * was refused (`detail` is the address and port that hop actually connected to, `origin` is its target origin). */
   onHop?: (event: 'started' | 'responded' | 'refused', detail?: { address: string; port: number }, origin?: string) => void;
   /** Reserves a hop just before request creation. Returns a refusal code or a callback to undo an unused reservation. */
   admitHop?: (origin?: string) => string | (() => void);
@@ -540,7 +540,7 @@ function parseFlag(value: unknown): boolean {
 export interface BodyPacing { chunkBytes: number; intervalMs: number; chunks: number }
 
 /**
- * V12-1: strict, closed-shape validation before DNS or any socket. The planned span only has to fit the request's own timeout;
+ * strict, closed-shape validation before DNS or any socket. The planned span only has to fit the request's own timeout;
  * it never extends a deadline. Pacing is single-hop: redirects must be off, and there must be a body of at least two chunks.
  */
 export function parseBodyPacing(raw: unknown, body: Buffer | undefined, followRedirects: boolean, timeoutMs: number): BodyPacing | undefined {
@@ -587,7 +587,7 @@ interface SendInput {
   jar: CookieJar;
   useCookies: boolean;
   allowInsecureTls: boolean;
-  /** V12-1: validated pacing of this hop's body; absent writes the body at once. */
+  /** validated pacing of this hop's body; absent writes the body at once. */
   bodyPacing?: BodyPacing;
   /** Aborted when the host stops the whole request (cancel or deadline). */
   signal: AbortSignal;
@@ -649,7 +649,7 @@ function send(input: SendInput): Promise<Sent> {
     let statusCode: number | undefined;
     let settled = false;
     const connected = () => { if (phase === 'connect') phase = 'write'; };
-    /** V12-1: ends the paced writer on the first of host stop, failure, request close or an early response. */
+    /** ends the paced writer on the first of host stop, failure, request close or an early response. */
     const pacingAbort = new AbortController();
     const stopPacing = () => pacingAbort.abort();
     /** Shared by request and response errors: the first terminal event wins, later ones are ignored. */

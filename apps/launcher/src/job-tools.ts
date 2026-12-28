@@ -1,11 +1,11 @@
-// Managed jobs (G design section 5), executed host-side or in a per-session tool container. argv runs directly with no shell, each job in its own process
+// Managed jobs, executed host-side or in a per-session tool container. argv runs directly with no shell, each job in its own process
 // group, with a whitelisted environment and /dev/null on stdin. Every handle is checked against the caller's binding.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
-/** Bytes per `job.read` page; well below the 262144-byte `toolOutput.maxBytes` of product/pi/pi.json. */
+/** Bytes per `job.read` page; well below the tool result limit in agent.ts. */
 export const JOB_PAGE_BYTES = 32768;
 /** Stored bytes per output stream; anything past this is dropped and the stream is marked truncated. */
 export const JOB_OUTPUT_LIMIT = 1048576;
@@ -22,12 +22,12 @@ const DEFAULT_WAIT_MS = 5000;
 export const MAX_WAIT_MS = 30000;
 /** Maximum JSON-encoded excerpt data per stream (excluding its surrounding quotes and metadata). */
 const EXCERPT_DATA_BYTES = 2048;
-/** V14: maximum JSON-encoded tail data per stream of a timed-out or cancelled job (binary: 768 raw bytes, 1024 base64 characters). */
+/** maximum JSON-encoded tail data per stream of a timed-out or cancelled job (binary: 768 raw bytes, 1024 base64 characters). */
 export const TAIL_EXCERPT_DATA_BYTES = 1024;
 
 export type JobState = 'running' | 'exited' | 'timed_out' | 'cancelled' | 'failed_to_start';
 
-/** The caller's binding (C design section 3, G design section 2.2). A handle is valid only for the same session and challenge. */
+/** The caller's binding. A handle is valid only for the same session and challenge. */
 export interface JobBinding {
   sessionId: string;
   challengeId: string;
@@ -40,7 +40,7 @@ export interface JobBinding {
 
 type JobOwner = Pick<JobBinding, 'sessionId' | 'challengeId'>;
 
-/** Thrown for any refusal; the control service turns `code` into a fixed denial message. */
+/** Thrown for any refusal; the tool layer turns `code` into a fixed denial message. */
 export class JobRefused extends Error { constructor(readonly code: string) { super(code); } }
 
 interface Stream {
@@ -64,7 +64,7 @@ interface Deferred { promise: Promise<void>; resolve: () => void }
  */
 export interface JobContainers {
   container(binding: JobBinding): Promise<string | undefined>;
-  /** The image's fixed PATH (G design 5.3); the host PATH is never passed into the container. */
+  /** The image's fixed PATH; the host PATH is never passed into the container. */
   path: string;
   docker?: string;
   /** Whitelisted extra container-only environment variables (e.g. CTF_DEPS). */
@@ -100,7 +100,7 @@ export function containerLimitArgs(overrides: Partial<ContainerLimits> = {}): st
 /**
  * One container per solving session, created at its first job and reused until `removeAll` at the end of the run.
  * `--init` reaps orphans, so a cancelled group leaves no zombie members; materials and published are read-only.
- * Network defaults to none: job network scope is still open (G design 5.5).
+ * Network defaults to none: job network scope is still open.
  */
 export class ToolContainers implements JobContainers {
   readonly path: string;
@@ -109,7 +109,7 @@ export class ToolContainers implements JobContainers {
   private readonly started = new Map<string, Promise<string>>();
   private readonly limitArgs: string[];
   constructor(private readonly options: { image: string; prefix: string; network?: string; user?: string; path?: string; docker?: string;
-    /** Extra read-only mounts shared by every session container, e.g. prefetched crates/deps (design §7). */
+    /** Extra read-only mounts shared by every session container, e.g. prefetched crates/deps. */
     mounts?: ReadonlyArray<{ source: string; target: string }>;
     /** Extra environment variables passed only in container mode after whitelist filtering. */
     extraEnv?: Readonly<Record<string, string>>;
@@ -281,7 +281,7 @@ export class JobManager {
     };
   }
 
-  /** Fixed host-memory output from the real stream, never an editable work file. D prototype. */
+  /** Fixed host-memory output from the real stream, never an editable work file. */
   outputSnapshot(binding: JobOwner, handle: unknown, which: unknown) {
     const job=this.own(binding,handle);
     if(!job.settled || job.reapIncomplete) throw new JobRefused('job not settled');
@@ -289,11 +289,6 @@ export class JobManager {
     if(!stream) throw new JobRefused('stream');
     // 串流未達 EOF（例如脫離行程組的子行程在收尾寬限後仍持有管線）時，即使未達位元組上限也不可標為完整。
     return {bytes:Buffer.concat(stream.chunks),complete:stream.inputComplete && !stream.truncated && job.state==='exited',state:job.state};
-  }
-
-  /** V14: the same settled, fully reaped output for a host reader that holds only the recorded owner of the job, not a session binding. */
-  settledOutputSnapshot(sessionId: string, challengeId: string, handle: unknown, which: unknown) {
-    return this.outputSnapshot({ sessionId, challengeId }, handle, which);
   }
 
   /** Ends the job's process group and returns the final state once the job has settled. */
@@ -311,14 +306,6 @@ export class JobManager {
     const job = this.own(binding, handle);
     if (!job.settled) return undefined;
     return { stdout: streamMetadata(job.stdout), stderr: streamMetadata(job.stderr) };
-  }
-
-  /** sha256 of each stream's captured bytes, for the host's mechanical outcome fingerprint only; never returns the bytes. */
-  streamDigests(binding: JobBinding, handle: string) {
-    const job = this.own(binding, handle);
-    if (!job.settled) return undefined;
-    const digest = (stream: Stream) => createHash('sha256').update(Buffer.concat(stream.chunks)).digest('hex');
-    return { stdout: digest(job.stdout), stderr: digest(job.stderr) };
   }
 
   async cancelAll(sessionId?: string): Promise<void> {
@@ -441,7 +428,7 @@ function snapshot(job: Job) {
 
 /** A quick look at captured bytes only; neither this preview nor a null cursor proves complete evidence. */
 function terminalSnapshot(job: Job) {
-  // V14: only closed streams have a final end, and only an interrupted job is likely to end with the line that explains it.
+  // only closed streams have a final end, and only an interrupted job is likely to end with the line that explains it.
   const withTail = job.settled && (job.state === 'timed_out' || job.state === 'cancelled');
   return { ...snapshot(job), excerpts: {
     stdout: streamExcerpt(job.stdout, 'stdout', job.settled, withTail),
@@ -458,18 +445,6 @@ export interface TailExcerpt {
   length: number;
   /** The capture limit dropped later output, so this is the end of the captured window, not of the real output. */
   fromTruncatedStream: boolean;
-}
-
-/** Removes the reply-only tails from a job result. Anything persisted or shared beyond the calling session takes this copy. */
-export function stripExcerptsTail<T>(result: T): T {
-  const excerpts = result && typeof result === 'object' ? (result as { excerpts?: unknown }).excerpts : undefined;
-  if (!excerpts || typeof excerpts !== 'object') return result;
-  const stripped = Object.fromEntries(Object.entries(excerpts).map(([name, excerpt]) => {
-    if (!excerpt || typeof excerpt !== 'object') return [name, excerpt];
-    const { tail: _tail, ...rest } = excerpt as Record<string, unknown>;
-    return [name, rest];
-  }));
-  return { ...result, excerpts: stripped };
 }
 
 /** The last `count` captured bytes, copied without joining the whole capture. */
@@ -632,12 +607,9 @@ function writeStream(stream: Stream, chunk: Buffer) {
   }
 }
 
+/** 串流的紀錄事實：實際存檔位元組數、是否截斷、是否收到 EOF 且未截斷。 */
 function streamMetadata(stream: Stream) {
-  return {
-    stored_bytes: stream.storedBytes,
-    truncated: stream.truncated,
-    ...(stream.inputComplete ? { dropped_bytes: stream.droppedBytes } : {})
-  };
+  return { bytes: stream.storedBytes, truncated: stream.truncated, complete: stream.inputComplete && !stream.truncated };
 }
 
 function closeStream(stream: Stream) {

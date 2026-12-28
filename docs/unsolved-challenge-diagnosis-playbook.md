@@ -1,5 +1,7 @@
 # 未解題診斷與能力缺口復盤手冊（積累式）
 
+> **目前狀態（2026-12-28）**：產品已簡化為單行程、兩個角色，外層開發流程暫停使用。本文提到的 ControlService、工作簿、`run-query`、`post-fix-verify.py`、`test:fast` 與 `tests/contract/` 已移除，只適用於舊 run；新 run 用 `npx tsx scripts/trace.ts <run 目錄>` 查看，格式見 [執行與紀錄](development/run-lifecycle.md)。
+
 **狀態：現行（積累式工程手冊）。**
 
 > 本手冊為純離線工程模式復盤方法論，**永不注入產品運行上下文**；不記錄題解、payload、利用鏈、目標位址、憑證或可直接重放樣本。涉及具體題面、附件或目標的深查，仍須依倉庫規範在獨立「實驗模式」會話處理；本檔只沉澱結構化訊號、排查流程與跨題通用能力缺口，後續遇到未解題時可持續追加。與題目逐輪記錄的索引關係見[逐題題解分析](superpowers/analysis/2026-11-26-ctf-challenge-analyses.md)。

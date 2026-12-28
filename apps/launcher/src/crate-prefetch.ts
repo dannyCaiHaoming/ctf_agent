@@ -1,4 +1,4 @@
-// Tool image design §7: before the run clock starts, fetch the crates.io packages a challenge's own Cargo.lock
+// Before the run clock starts, fetch the crates.io packages a challenge's own Cargo.lock
 // pins, check each against the lockfile checksum, and hand them to jobs as a read-only offline Cargo source.
 // Untrusted archives and .crate files are only read inside a no-network tool container; the host downloads and hashes.
 import { execFile } from 'node:child_process';

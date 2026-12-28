@@ -6,13 +6,13 @@ import {WorkspaceRefused} from './workspace-tools.js';
 import {trimAsciiWhitespace} from './candidate-package-tools.js';
 const text=z.string().min(1).max(8192).refine(s=>!s.includes('\0'));
 const offset=z.number().int().safe().nonnegative();
-// V4 §2.3: an exact half-open range, or a host byte match (default trimmed); never both, never one range side alone.
+// an exact half-open range, or a host byte match (default trimmed); never both, never one range side alone.
 const comparisonSchema=z.union([
  z.object({evidence:z.number().int().nonnegative(),start:offset,end:offset}).strict(),
  z.object({evidence:z.number().int().nonnegative(),match:z.enum(['exact','trimmed','line']).optional()}).strict()
 ]);
 export type ComparisonMatch='exact'|'trimmed'|'line';
-/** V4 §2.3 match semantics. Only isAsciiWhitespace is trimmed; NUL and non-ASCII spaces always count. */
+/** match semantics. Only isAsciiWhitespace is trimmed; NUL and non-ASCII spaces always count. */
 export function candidateMatches(output:Buffer,expected:Buffer,match:ComparisonMatch):boolean{
  if(match==='exact')return output.equals(expected);
  const want=trimAsciiWhitespace(expected);
@@ -74,7 +74,7 @@ export class VerificationResults {
    if(e.terminal&&(e.terminal.state!=='exited'||e.terminal.exitCode!==0))blockers.push('necessary job unsuccessful');
   }
   const necessary=evidence.filter(e=>e.necessary);
-  // V4 §2.3: formal meta-proofs the host can never establish for a container job are advisory only; they never downgrade.
+  // formal meta-proofs the host can never establish for a container job are advisory only; they never downgrade.
   const advisories:string[]=[];
   if(original.requirements?.continuousIntegrity&&(!necessary.length||necessary.some(e=>e.association?.continuousIntegrity!=='proven')))advisories.push('continuous integrity unknown');
   if(original.requirements?.declaredDependenciesOnly&&(!necessary.length||necessary.some(e=>e.association?.undeclaredDependencies!=='proven_absent')))advisories.push('undeclared dependencies unknown');

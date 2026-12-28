@@ -38,7 +38,7 @@ const recordScope=(r:CompletionRecord)=>{
 const challengeKey=(challenge:string,judge:CompletionJudge|undefined)=>JSON.stringify([challenge,judge?scopeOf(judge):null]);
 const unresolved=(r:CompletionRecord)=>['intent','sent','unknown'].includes(r.state);
 export interface CompletionPolicy {
- /** V4 §2.4: true refuses every oracle-first request; absent/false lets the host rules decide. */
+ /** true refuses every oracle-first request; absent/false lets the host rules decide. */
  requireVerification?:boolean;
 }
 export class CompletionRequests {
@@ -99,7 +99,7 @@ export class CompletionRequests {
   return {challenge,judgeAvailable:!!judge,allowed:reasons.length===0,reasons,remaining,nextAllowedAt,limits:judge?.limits??{attempts:{kind:'unknown'}}};
  }
  /**
-  * V4 §2.4: the single oracle-first rule set (no Verifier result), shared by submissionSnapshot() and request().
+  * the single oracle-first rule set (no Verifier result), shared by submissionSnapshot() and request().
   * `remaining` comes from the live status() ledger; request() passes its own intent as excludeIntent.
   * Any failure sends the caller to the independent Verifier path.
   */
@@ -120,7 +120,7 @@ export class CompletionRequests {
   return {status:st,failed};
  }
  /**
-  * Point-in-time, display-only view of the submission state (role-compression design §3.3). Not authorization:
+  * Point-in-time, display-only view of the submission state. Not authorization:
   * request() re-checks every rule live. No timestamp of its own, so identical state hashes identically.
   */
  submissionSnapshot(run:string,challenge:string,judge:CompletionJudge|undefined){
@@ -181,5 +181,5 @@ export class CompletionRequests {
   this.busy.set(key,work);void work.finally(()=>{if(this.busy.get(key)===work)this.busy.delete(key);}).catch(()=>{});return work;
  }
 }
-/** Adapter for legacy string-only oracles. Reject rather than replace/trim/normalize. */
+/** For judges that only take strings. Reject rather than replace/trim/normalize. */
 export function strictUtf8(bytes:Buffer){const s=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);if(!Buffer.from(s,'utf8').equals(bytes))deny('non-roundtrippable UTF-8');return s;}

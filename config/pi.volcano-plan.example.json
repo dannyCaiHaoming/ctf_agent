@@ -1,12 +1,12 @@
 {
   "model": "volcano-plan/deepseek-v4.1-flash#high",
   "agents": {
-    "coordinator": { "model": "volcano-plan/deepseek-v4.1-flash#off" },
-    "domain-solver": { "model": "volcano-plan/deepseek-v4.1-flash#high" },
-    "engineer": { "model": "volcano-plan/deepseek-v4.1-flash#off" },
-    "recovery-critic": { "model": "volcano-plan/deepseek-v4.1-flash#off" },
-    "verifier": { "model": "volcano-plan/deepseek-v4.1-flash#off" },
-    "static-analyst": { "model": "volcano-plan/deepseek-v4.1-flash#off" }
+    "solver": {
+      "model": "volcano-plan/deepseek-v4.1-flash#high"
+    },
+    "verifier": {
+      "model": "volcano-plan/deepseek-v4.1-flash#off"
+    }
   },
   "providers": {
     "volcano-plan": {
@@ -14,7 +14,11 @@
       "api": "openai-completions",
       "baseUrl": "$VOLCANO_PLAN_BASE_URL",
       "apiKey": "$VOLCANO_PLAN_API_KEY",
-      "compat": { "supportsStore": false, "thinkingFormat": "deepseek", "supportsReasoningEffort": false },
+      "compat": {
+        "supportsStore": false,
+        "thinkingFormat": "deepseek",
+        "supportsReasoningEffort": false
+      },
       "models": {
         "deepseek-v4.1-flash": {
           "name": "DeepSeek v4.1 Flash",

@@ -1,5 +1,7 @@
 # 多模型開發工作流手冊（架構優化與實作）
 
+> **目前狀態（2026-12-28）**：產品已簡化為單行程、兩個角色，外層開發流程暫停使用。本文提到的 ControlService、工作簿、`run-query`、`post-fix-verify.py`、`test:fast` 與 `tests/contract/` 已移除，只適用於舊 run；新 run 用 `npx tsx scripts/trace.ts <run 目錄>` 查看，格式見 [執行與紀錄](development/run-lifecycle.md)。
+
 > 定位：本手冊規範本倉庫純代碼、架構、測試與文件的離線多模型開發流程：先經[入口分流](#入口分流)判定輕量或完整路徑，再依級別推進設計、審計、實作與驗收。本手冊**不包含**題目運行、容器拉起或實驗模式跑題循環，**永不注入產品運行上下文**。
 >
 > **規則唯一來源**：本手冊定義入口分流、角色分工（§1）、事實聲明（§2.1）、中斷與回退（§3）、審計分級與驗收（§4），其他文件只連結。型號、命令與路徑分級以 [`policy.json`](../scripts/devloop/policy.json) 為準，由 `tests/contract/workflow-policy.test.ts` 核對；依據見 [V29 規格](superpowers/specs/2026-12-25-design-v29-devloop-mvp.md)。

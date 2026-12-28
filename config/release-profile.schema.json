@@ -1,152 +1,54 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CTF Agent release profile",
   "type": "object",
+  "additionalProperties": false,
   "required": ["profileId", "pi", "budget"],
   "properties": {
     "profileId": { "type": "string", "minLength": 1 },
-    "solverMode": { "enum": ["m1"], "deprecated": true, "description": "Deprecated compatibility field with no runtime consumer; older profiles stay accepted. m0 is rejected, and m1 still requires solverProfile (checked by loadReleaseProfile)." },
     "pi": {
-      "type": "object", "required": ["configPath"], "additionalProperties": false,
-      "description": "Pi SDK external model config (the packages/pi-bridge pi-config format) shared by the solving engine and the post-run episode learning; the path is relative to the profile. The managed worker is started with the launcher's own Node executable, so there is no binaryPath.",
-      "properties": { "configPath": { "type": "string", "minLength": 1 } }
+      "type": "object", "additionalProperties": false, "required": ["configPath"],
+      "properties": { "configPath": { "type": "string", "minLength": 1, "description": "外部 Pi 模型設定檔，相對於本檔。" } }
     },
-    "challenges": { "type": "string", "minLength": 1 },
-    "solverProfile": {
-      "type": "object",
-      "deprecated": true,
-      "description": "Deprecated compatibility field with no runtime consumer; older profiles stay accepted. Required by loadReleaseProfile only when solverMode is m1.",
-      "required": ["promptTemplateVersion", "toolManifestVersion"],
-      "properties": {
-        "promptTemplateVersion": { "type": "string", "minLength": 1 },
-        "toolManifestVersion": { "type": "string", "minLength": 1 }
-      },
-      "additionalProperties": false
-    },
-    "reference": { "type": "object", "deprecated": true, "description": "Deprecated compatibility field with no runtime consumer: it enables or disables nothing. Older profiles stay accepted.", "required": ["enabled"], "properties": { "enabled": { "type": "boolean" } }, "additionalProperties": false },
-    "context": {
-      "type": "object",
-      "description": "Projection content (Recon redesign §4). Omitted keys take the defaults.",
-      "additionalProperties": false,
-      "properties": {
-        "index": { "enum": ["summary", "full"], "default": "summary" },
-        "workbook": { "type": "boolean", "default": true },
-        "methodIndex": { "type": "boolean", "default": true, "description": "Installed-skill method index in projections." },
-        "priorSkills": { "type": "boolean", "default": true, "description": "Prior skill hints in projections." },
-        "skillReferences": { "type": "boolean", "default": true, "description": "Skill reference delivery on load/dispatch/peer triggers." },
-        "offlineKnowledgeGuidance": { "type": "boolean", "default": true, "description": "V3 design §2.2.2: advisory offline-material knowledge candidates in projections. Omitted means true." },
-        "webKnowledgeGuidance": { "type": "boolean", "default": true, "description": "V5 design §2.1.1: advisory online-Web knowledge candidates in projections. Omitted means true." }
-      }
-    },
-    "learning": {
-      "type": "object", "required": ["maxObservableTokens", "wallClockMs"], "additionalProperties": false,
-      "properties": {
-        "enabled": { "type": "boolean", "default": true },
-        "maxObservableTokens": { "type": "integer", "minimum": 1 },
-        "wallClockMs": { "type": "integer", "minimum": 1 }
-      }
-    },
+    "challenges": { "type": "string", "minLength": 1, "description": "題目清單，相對於本檔。" },
     "budget": {
-      "type": "object",
+      "type": "object", "additionalProperties": false,
       "required": ["wallClockMs", "maxSteps", "maxToolJobs", "maxObservableTokens"],
       "properties": {
-        "wallClockMs": { "type": "integer", "minimum": 1 },
-        "maxSteps": { "type": "integer", "minimum": 1 },
-        "maxToolJobs": { "type": "integer", "minimum": 1 },
-        "maxObservableTokens": { "type": "integer", "minimum": 1 },
-        "httpRatePerSecond": { "type": "number", "exclusiveMinimum": 0, "maximum": 1.7976931348623157e308, "description": "G design §4.6: sustained sent HTTP hops per second per target origin. Absent takes the launcher default 20." },
-        "httpBurst": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "G design §4.6: burst of sent HTTP hops per target origin. Absent takes the launcher default 50." },
-        "maxHttpHops": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "G design §4.6: total sent HTTP hops per run across all targets. Absent takes the launcher default 5000." },
-        "targetUnreachableRefusals": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "G design §4.7: refused connections to a challenge target before the host rechecks it with one TCP connect; 0 turns the judgement off. Absent takes the launcher default 10." },
-        "targetUnreachableSpanMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "G design §4.7: minimum milliseconds between the first and the latest counted refusal before the recheck. Absent takes the launcher default 300000." },
-        "allowHttpBatch": { "type": "boolean", "description": "G design §4.6: opt-in for the concurrent http.batch tool. Absent or false keeps the single-request surface." },
-        "allowHttpBodyPacing": { "type": "boolean", "description": "V12: opt-in for bounded chunked body pacing on single http.request calls. Requires explicit deployment.mode local-docker; absent or false disables body_pacing." },
-        "allowCallbackRespond": { "type": "boolean", "description": "G design §5.5: opt-in for host-managed static TCP replies on callback channels. Absent or false keeps receive-only." },
-        "allowCallbackHttpStatic": { "type": "boolean", "description": "G design §5.5 (2026-12-07): opt-in for one host-managed static HTTP response (http_response: status 200|404, content_type, body_base64 <=64 KiB) per HTTP callback channel. Independent of allowCallbackRespond. Requires an explicit deployment.mode local-docker with an allowed local-listener callback; otherwise the launcher refuses to start. Absent or false keeps the fixed empty 200/404." },
-        "callbackMaxActivePerSession": { "type": "integer", "minimum": 1, "maximum": 6, "description": "G design §5.5 (2026-12-07): open passive callback channels per session (1..6). Absent takes 4. Challenge (8) and run (16) active caps and cumulative creation caps (32/64/128) are unchanged." },
-        "solverStagnationThreshold": { "type": "integer", "minimum": 2, "maximum": 9007199254740991, "description": "Role-review design §3.2 (M5): consecutive identical http.request/job.run outcomes within one domain-solver execution that switch it to closure. Absent means off." },
-        "solverClosureReserveMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (M5): remaining binding time in ms at or below which a running domain-solver switches to closure. Absent means off." },
-        "solverClosureAfterModelCalls": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (M5): admitted model calls within one domain-solver execution after which it switches to closure. Compaction requests are not counted (V27). Absent means off." },
-        "solverClosureAfterTurnMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "V6 design §2.1 (turn_wall_clock): wall-clock ms since one domain-solver execution was dispatched (or resumed by task_id) after which it switches to closure. Soft closure: in-flight model requests and tools are not interrupted. Absent means off." },
-        "solverClosureGraceCalls": { "type": "integer", "minimum": 1, "maximum": 20, "description": "V12: model calls still admitted to one domain-solver execution after it entered closure; the next one is refused and the child is stopped, its published results kept. Compaction requests neither use nor hit this limit (V27). Admission-only: an in-flight model call is never interrupted. Absent means no limit." },
-        "solverClosureGraceMs": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "V12: wall-clock ms since one domain-solver execution entered closure from which its next model call, a compaction request included, is refused and the child is stopped. Admission-only: an in-flight model call is never interrupted. Absent means no limit." },
-        "solverClosureNoCandidateReserveMs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Role-review design §3.2 (r27): smaller time reserve in ms used while the challenge has no active proposed workbook candidate and no package published in this run. Requires solverClosureReserveMs and must not exceed it (checked by loadReleaseProfile). Absent keeps the single reserve." },
-        "modelRequestTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: wait limit in ms for one model request; overrides every declared provider's timeouts.requestMs of the solving engine's Pi config (also false or larger values; post-run learning keeps the config's own timeouts). Safe integer up to the Node.js timer limit; false is not accepted. Absent keeps the config's value or the engine default." },
-        "modelHeaderTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: response-header wait limit in ms; overrides every declared provider's timeouts.headerMs of the solving engine's Pi config. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
-        "modelStreamIdleTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "V3 design §2.1.1: stream no-progress limit in ms for the host watchdog; also overrides every declared provider's timeouts.streamIdleMs of the solving engine's Pi config. Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile)." },
-        "modelReasoningTimeoutMs": { "type": "integer", "minimum": 10000, "maximum": 2147483647, "description": "V22: longest time in ms one request may stream only reasoning, counted from its first reasoning activity, before it stops as model_stream_stalled (reasoning_timeout). Must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile and the control service). Absent means off." },
-        "roleReasoningTimeoutMs": { "type": "object", "additionalProperties": false, "description": "Per-role override of modelReasoningTimeoutMs (same host reasoning watchdog and reasoning_timeout settlement), higher or lower than it; roles not listed keep modelReasoningTimeoutMs, or no limit when that is absent. Each value must not exceed modelRequestTimeoutMs when both are set (checked by loadReleaseProfile and the control service). Absent or {} means no override.", "properties": { "coordinator": { "type": "integer", "minimum": 10000, "maximum": 2147483647 }, "intake": { "type": "integer", "minimum": 10000, "maximum": 2147483647 }, "recon": { "type": "integer", "minimum": 10000, "maximum": 2147483647 }, "reference": { "type": "integer", "minimum": 10000, "maximum": 2147483647 }, "strategy": { "type": "integer", "minimum": 10000, "maximum": 2147483647 }, "domain-solver": { "type": "integer", "minimum": 10000, "maximum": 2147483647 }, "engineer": { "type": "integer", "minimum": 10000, "maximum": 2147483647 }, "verifier": { "type": "integer", "minimum": 10000, "maximum": 2147483647 }, "recovery-critic": { "type": "integer", "minimum": 10000, "maximum": 2147483647 }, "static-analyst": { "type": "integer", "minimum": 10000, "maximum": 2147483647 } } },
-        "maxProviderRetries": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V3 design §2.1.1: engine retry attempts tolerated per request before the run stops with provider_error. Absent: 0 when any model timeout is set, otherwise no interception." },
-        "maxChildReliabilityStops": { "type": "integer", "minimum": 0, "maximum": 10, "description": "V4 design §2.5: model request timeouts, stream stalls or provider errors of non-root child sessions isolated (child stopped, run continues) before such a failure stops the whole run; 0 disables isolation. A root-session failure always stops the run. Absent: 2 when any model timeout or maxProviderRetries is set, otherwise unused." },
-        "requireVerification": { "type": "boolean", "description": "V4 design §2.4: true refuses oracle-first completion and requires an independent Verifier result for every trusted submission. Absent or false lets the host admit oracle-first when its deterministic rules hold." },
-        "minDispatchRemainingMs": { "type": "integer", "minimum": 1000, "maximum": 600000, "description": "V14: least binding time in ms a domain-solver or recovery-critic dispatch (new or resumed) may start with; exactly this much left is allowed. Must be below wallClockMs and below the effective launch deadline (checked by the loader and the launcher). Verifier dispatches and completion.request are exempt. Absent means off." },
-        "allowAsyncJobs": { "type": "boolean", "description": "V14: opt-in for job.run wait_ms without completion=terminal, which returns a running handle for job.read/job.cancel. Never available to the Verifier. Absent or false refuses it." },
-        "allowParallelStaticAnalysis": { "type": "boolean", "description": "V14: opt-in reserved for the read-only static-analyst role beside a domain-solver. Absent or false keeps it off." },
-        "staticAnalystMaxModelCalls": { "type": "integer", "minimum": 1, "maximum": 30, "description": "V14: model calls admitted to one static-analyst execution; compaction requests neither use nor hit this limit (V27). Requires allowParallelStaticAnalysis true." },
-        "allowCriticSettledOutputRead": { "type": "boolean", "description": "V14: opt-in for recovery-critic artifact.read of cleanly settled but unpublished http/job output, sanitized and paged. Absent or false keeps published refs only." },
-        "allowIsolationSalvageSummary": { "type": "boolean", "description": "V14: opt-in for a host-counted one-line inventory (<=256 bytes) in the hand-back of a locally stopped child execution. Absent or false keeps the existing notice." },
-        "verificationJobReserve": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "V18: job.run admissions kept for the Verifier as a fixed reserve level; non-verifier job.run is admitted only below maxToolJobs minus this value. Must be below maxToolJobs (checked by loadReleaseProfile). Never refunded. Absent means no reserve." },
-        "solverTurnMaxJobs": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "V18: job.run admissions per domain-solver execution; later job.run calls of that execution are refused while HTTP, callback and workspace tools stay available. At most maxToolJobs (checked by loadReleaseProfile). Absent means no per-execution limit." },
-        "stagnationMode": { "enum": ["outcome_only", "family_and_outcome"], "description": "V18: stagnation streak key. outcome_only (default) keeps the tool plus outcome fingerprint; family_and_outcome adds a host-bounded call-family fingerprint." },
-        "roleMaxOutputTokens": { "type": "object", "additionalProperties": false, "description": "V18: per-role output-token caps that only tighten the admission cap.", "properties": { "coordinator": { "type": "integer", "minimum": 256, "maximum": 131072 }, "intake": { "type": "integer", "minimum": 256, "maximum": 131072 }, "recon": { "type": "integer", "minimum": 256, "maximum": 131072 }, "reference": { "type": "integer", "minimum": 256, "maximum": 131072 }, "strategy": { "type": "integer", "minimum": 256, "maximum": 131072 }, "domain-solver": { "type": "integer", "minimum": 256, "maximum": 131072 }, "engineer": { "type": "integer", "minimum": 256, "maximum": 131072 }, "verifier": { "type": "integer", "minimum": 256, "maximum": 131072 }, "recovery-critic": { "type": "integer", "minimum": 256, "maximum": 131072 }, "static-analyst": { "type": "integer", "minimum": 256, "maximum": 131072 } } },
-        "maxRootContinuations": { "type": "integer", "minimum": 0, "maximum": 5, "description": "V18: consecutive root continuations. Absent keeps length-only continuation up to 2; configured counts length and empty stop turns together, 0 turns both off." },
-        "contextPressureWarnRatio": { "type": "number", "exclusiveMinimum": 0.5, "maximum": 0.99, "description": "V19 Batch 4a: opt-in promptTokens/contextLimit warning ratio in (0.5, 0.99]. Absent disables ratio-based context pressure warnings." },
-        "contextPressureMinMaxTokens": { "type": "integer", "minimum": 256, "maximum": 16384, "description": "V19 Batch 4a: opt-in engine maxTokens floor (256..16384) paired with repeated length finishes (>=2) within one execution for a context pressure warning. Absent disables low-output-cap pressure warnings." },
-        "contextClosureMinOutputTokens": { "type": "integer", "minimum": 1024, "maximum": 16384, "description": "V20: opt-in engine maxTokens floor (1024..16384). A domain-solver primary request whose engine limit is at or below it enters closure (context_pressure), resuming such a session by task_id is refused, and a declared model output limit at or below it blocks the launch. Absent keeps all behaviour." },
-        "solverCheckpointAfterModelCalls": { "type": "integer", "minimum": 2, "maximum": 200, "description": "V22: primary model calls of one domain-solver execution (compaction excluded) after which the soft hand-off checkpoint is due (turn_model_calls). Absent means off." },
-        "solverCheckpointAfterTurnMs": { "type": "integer", "minimum": 10000, "maximum": 3600000, "description": "V22: wall-clock ms since one domain-solver execution was dispatched or resumed after which the soft hand-off checkpoint is due (turn_wall_clock). Absent means off." },
-        "solverCheckpointOnCompactionWithoutWorkbook": { "type": "boolean", "description": "V22: true makes a confirmed compaction raise the checkpoint (post_compaction) when the execution has not written the workbook, or has settled an experiment since its last write. A successful workbook write of the running execution outside closure satisfies this checkpoint; every other checkpoint reason stays once raised. Has no effect with context.workbook false. Absent or false means off." },
-        "solverCheckpointGraceCalls": { "type": "integer", "minimum": 1, "maximum": 20, "description": "V22: primary calls still admitted after the checkpoint was presented; the next one enters closure (checkpoint_grace_exhausted). A post_compaction checkpoint satisfied by a workbook write before closure uses no more grace; the other reasons cannot be satisfied. Requires solverCheckpointAfterModelCalls, solverCheckpointAfterTurnMs or solverCheckpointOnCompactionWithoutWorkbook true. Absent keeps the checkpoint a reminder only." },
-        "solverCheckpointGraceMs": { "type": "integer", "minimum": 10000, "maximum": 3600000, "description": "Wall-clock ms since the checkpoint was presented after which the execution enters closure (checkpoint_grace_exhausted), however few primary calls it used; with solverCheckpointGraceCalls the first reached wins. Judged at model.call admission and, except for post_compaction, also at tool entry and in projections (tools of one batch may still write the workbook first). The same trigger requirement as solverCheckpointGraceCalls applies. Absent means off." },
-        "heavyReasoningStepMs": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "V22: observed reasoning time in ms at which one primary call counts as a heavy reasoning step. Absent means the time is not used." },
-        "heavyReasoningStepTokens": { "type": "integer", "minimum": 1000, "maximum": 131072, "description": "V22: provider-reported reasoning tokens at which one primary call counts as a heavy reasoning step; unavailable usage stays unknown. Absent means tokens are not used." },
-        "solverCheckpointHeavyReasoningStreak": { "type": "integer", "minimum": 1, "maximum": 20, "description": "V22: latest consecutive heavy reasoning steps of one execution that raise the checkpoint (heavy_reasoning_streak). Requires heavyReasoningStepMs or heavyReasoningStepTokens. Absent means off." },
-        "solverCheckpointHeavyReasoningTotalMs": { "type": "integer", "minimum": 30000, "maximum": 3600000, "description": "V22: summed call duration in ms of one execution's heavy reasoning steps that raises the checkpoint (heavy_reasoning_total_ms). Requires heavyReasoningStepMs or heavyReasoningStepTokens. Absent means off." }
-      },
-      "dependentRequired": { "solverClosureNoCandidateReserveMs": ["solverClosureReserveMs"], "verificationJobReserve": ["maxToolJobs"], "solverTurnMaxJobs": ["maxToolJobs"] },
-      "if": { "required": ["staticAnalystMaxModelCalls"] },
-      "then": { "required": ["allowParallelStaticAnalysis"], "properties": { "allowParallelStaticAnalysis": { "const": true } } },
-      "allOf": [
-        {
-          "if": { "required": ["solverCheckpointGraceCalls"] },
-          "then": {
-            "anyOf": [
-              { "required": ["solverCheckpointAfterModelCalls"] },
-              { "required": ["solverCheckpointAfterTurnMs"] },
-              { "required": ["solverCheckpointOnCompactionWithoutWorkbook"], "properties": { "solverCheckpointOnCompactionWithoutWorkbook": { "const": true } } }
-            ]
-          }
-        },
-        {
-          "if": { "required": ["solverCheckpointGraceMs"] },
-          "then": {
-            "anyOf": [
-              { "required": ["solverCheckpointAfterModelCalls"] },
-              { "required": ["solverCheckpointAfterTurnMs"] },
-              { "required": ["solverCheckpointOnCompactionWithoutWorkbook"], "properties": { "solverCheckpointOnCompactionWithoutWorkbook": { "const": true } } }
-            ]
-          }
-        },
-        {
-          "if": { "anyOf": [{ "required": ["solverCheckpointHeavyReasoningStreak"] }, { "required": ["solverCheckpointHeavyReasoningTotalMs"] }] },
-          "then": { "anyOf": [{ "required": ["heavyReasoningStepMs"] }, { "required": ["heavyReasoningStepTokens"] }] }
-        }
-      ],
-      "additionalProperties": false
+        "wallClockMs": { "type": "integer", "minimum": 1, "maximum": 2147483647, "description": "整個 run 的時間上限。" },
+        "maxSteps": { "type": "integer", "minimum": 1, "description": "模型請求總數上限，含重試與壓縮。" },
+        "maxToolJobs": { "type": "integer", "minimum": 1, "description": "ctf_job_run 總數上限，含驗證者的 job。" },
+        "maxObservableTokens": { "type": "integer", "minimum": 1, "description": "input + output tokens 上限；不計快取讀寫。" },
+        "httpRatePerSecond": { "type": "number", "exclusiveMinimum": 0, "default": 20 },
+        "httpBurst": { "type": "integer", "minimum": 1, "default": 50 },
+        "maxHttpHops": { "type": "integer", "minimum": 1, "default": 5000 },
+        "modelRequestTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "modelHeaderTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "modelStreamIdleTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "maxProviderRetries": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3 },
+        "maxContinuations": { "type": "integer", "minimum": 0, "maximum": 20, "default": 2, "description": "模型自行停下但題目未結束時，最多再請它繼續幾次。" },
+        "callbackMaxActivePerSession": { "type": "integer", "minimum": 1, "maximum": 6, "default": 4 },
+        "allowHttpBatch": { "type": "boolean", "default": false },
+        "allowHttpBodyPacing": { "type": "boolean", "default": false },
+        "allowCallbackRespond": { "type": "boolean", "default": false },
+        "allowCallbackHttpStatic": { "type": "boolean", "default": false },
+        "allowAsyncJobs": { "type": "boolean", "default": false },
+        "requireVerification": { "type": "boolean", "default": false, "description": "true 時沒有獨立驗證結果就不能提交。" }
+      }
     },
-    "os": { "type": "object", "deprecated": true, "description": "Deprecated compatibility field with no runtime consumer: the launcher does not select an execution platform from it. Older profiles stay accepted.", "required": ["platform"], "properties": { "platform": { "enum": ["macos", "linux"] } }, "additionalProperties": false },
+    "experience": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "save": { "type": "boolean", "default": false, "description": "收尾時把去敏筆記存入跨 run 經驗檔。" } }
+    },
     "deployment": {
-      "type": "object",
-      "required": ["mode"],
-      "additionalProperties": false,
+      "type": "object", "additionalProperties": false, "required": ["mode"],
       "properties": {
         "mode": { "enum": ["local-docker", "remote-competition"] },
         "route": { "enum": ["public", "vpn"] },
         "sharedOriginBlocked": { "type": "boolean" },
         "teamQuotaEnforced": { "type": "boolean" },
         "callback": {
-          "type": "object",
-          "required": ["policy"],
-          "additionalProperties": false,
+          "type": "object", "additionalProperties": false, "required": ["policy"],
           "properties": {
             "policy": { "enum": ["disabled", "prohibited", "allowed"] },
             "backend": { "enum": ["local-listener", "remote-http-oast"] },
@@ -157,57 +59,9 @@
             "endpointUrl": { "type": "string", "minLength": 1 },
             "tokenEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
             "returnPath": { "enum": ["verified", "unknown"] }
-          },
-          "allOf": [
-            {
-              "if": { "properties": { "policy": { "const": "allowed" } } },
-              "then": { "required": ["backend"] },
-              "else": {
-                "not": {
-                  "anyOf": [
-                    { "required": ["backend"] },
-                    { "required": ["bindHost"] },
-                    { "required": ["httpPort"] },
-                    { "required": ["tcpPort"] },
-                    { "required": ["advertiseHost"] },
-                    { "required": ["endpointUrl"] },
-                    { "required": ["tokenEnv"] },
-                    { "required": ["returnPath"] }
-                  ]
-                }
-              }
-            },
-            {
-              "if": { "properties": { "policy": { "const": "allowed" }, "backend": { "const": "local-listener" } } },
-              "then": {
-                "not": {
-                  "anyOf": [
-                    { "required": ["endpointUrl"] },
-                    { "required": ["tokenEnv"] }
-                  ]
-                }
-              }
-            },
-            {
-              "if": { "properties": { "policy": { "const": "allowed" }, "backend": { "const": "remote-http-oast" } } },
-              "then": {
-                "required": ["endpointUrl"],
-                "not": {
-                  "anyOf": [
-                    { "required": ["bindHost"] },
-                    { "required": ["httpPort"] },
-                    { "required": ["tcpPort"] },
-                    { "required": ["advertiseHost"] }
-                  ]
-                }
-              }
-            }
-          ]
+          }
         }
-      },
-      "if": { "properties": { "mode": { "const": "local-docker" } } },
-      "then": { "not": { "required": ["route"] } }
+      }
     }
-  },
-  "additionalProperties": false
+  }
 }

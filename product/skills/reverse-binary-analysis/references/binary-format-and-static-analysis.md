@@ -57,11 +57,11 @@ objdump -s -j .rodata sample_o2
 r2 -q -A -c 'pdf @ main' sample_o0
 ```
 
-- **以腳本重算代替心算**：從反組譯抄出的常數與運算，用 Python 腳本重算並與自寫樣本的實際輸出比對，一致後才寫成工作簿事實。
+- **以腳本重算代替心算**：從反組譯抄出的常數與運算，用 Python 腳本重算並與自寫樣本的實際輸出比對，一致後才寫成筆記事實。
 
 ## 5. 可複用分析工件與證據綁定
 
-- **反組譯導出**：關鍵函式的 `objdump -d --start-address --stop-address` 或 `r2 pdf` 輸出存入 `work/`，以 `ctf_artifact_publish(source="file")` 發布，在工作簿寫明函式名、位址範圍與產物 SHA-256。
+- **反組譯導出**：關鍵函式的 `objdump -d --start-address --stop-address` 或 `r2 pdf` 輸出存入 `work/`，以 `ctf_artifact_publish(source="file")` 發布，在筆記寫明函式名、位址範圍與產物 SHA-256。
 - **結構摘要**：段表、符號、匯入函式與保護屬性的整理結果由一次 `ctf_job_run` 產生時，以 `source="job"` 發布，避免手抄。
 - **腳本工件**：常數還原或位元組解析腳本單獨發布，交回時附用法與已通過的自寫樣本驗證說明，下一角色可直接重跑。
 - **缺口記錄**：架構不受工具支援、符號缺失或分析結果存疑的部分，寫成待驗證項與缺口，不寫成已確定事實。

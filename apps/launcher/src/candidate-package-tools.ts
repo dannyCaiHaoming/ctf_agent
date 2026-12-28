@@ -11,7 +11,7 @@ const deny=():never=>{throw new WorkspaceRefused('candidate package');};
 const hash=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
 const text=z.string().min(1).max(8192).refine(s=>!s.includes('\0'));
 const entry={path:text,purpose:z.enum(['script','input','evidence'])};
-// V4 §2.1: start/end are both given (exact half-open range) or both omitted (host trims ASCII whitespace); one side alone is refused.
+// start/end are both given (exact half-open range) or both omitted (host trims ASCII whitespace); one side alone is refused.
 const offset=z.number().int().safe().nonnegative();
 const input=z.object({candidate:z.object({ref:text,start:offset.optional(),end:offset.optional()}).strict().refine(c=>(c.start===undefined)===(c.end===undefined)),files:z.array(z.discriminatedUnion('kind',[
  z.object({kind:z.literal('artifact'),ref:text,...entry}).strict(),z.object({kind:z.literal('material'),name:text,...entry}).strict()

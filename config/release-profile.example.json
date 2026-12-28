@@ -1,9 +1,13 @@
 {
-  "profileId": "m0-smoke",
-  "solverMode": "m0",
-  "model": { "provider": "stub", "id": "stub-tool-caller" },
-  "reference": { "enabled": false },
-  "budget": { "wallClockMs": 600000, "maxSteps": 40, "maxToolJobs": 20, "maxObservableTokens": 100000 },
-  "learning": { "enabled": true, "maxObservableTokens": 40000, "wallClockMs": 120000 },
-  "os": { "platform": "macos" }
+  "profileId": "example",
+  "pi": {
+    "configPath": "pi.volcano-plan.example.json"
+  },
+  "challenges": "challenges.example.json",
+  "budget": {
+    "wallClockMs": 300000,
+    "maxSteps": 12,
+    "maxToolJobs": 4,
+    "maxObservableTokens": 80000
+  }
 }

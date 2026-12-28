@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { loadChallengeList } from './challenges.js';
 import { DEPS_MOUNT, RUNTIME_MOUNT_PREFIX, prefetchDeps, type DownloadProgressEvent } from './dep-prefetch.js';
 import { TOOL_IMAGE_PATH } from './job-tools.js';
-import { inspectToolImage } from './launch.js';
+import { inspectToolImage } from './tool-image.js';
 
 const EXEC = promisify(execFile);
 

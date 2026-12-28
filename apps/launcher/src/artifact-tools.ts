@@ -56,7 +56,7 @@ export interface HttpResponseFacts {
   };
   contentType: { value: string | null; status: 'present' | 'missing' | 'redacted' | 'omitted_over_limit' };
 }
-export interface ArtifactSource {kind:'file'|'job'|'http'|'package'|'recon'; run:string; challenge:string; sessionID:string; execution:string|null; selectedExecution?:string; resource?:string; path?:string; stream?:string; callID?:string;http?:HttpResponseFacts}
+export interface ArtifactSource {kind:'file'|'job'|'http'|'package'; run:string; challenge:string; sessionID:string; execution:string|null; selectedExecution?:string; resource?:string; path?:string; stream?:string; callID?:string;http?:HttpResponseFacts}
 export interface Publication {ref:string;path:string;sha256:string;size:number;source:ArtifactSource;start:number;end:number;originalBytes:number;originalComplete:boolean|null;rangeComplete:true;snapshotFixed:true}
 export class ArtifactPublisher {
   private readonly records=new Map<string,{record:Publication;dir:string}>();
@@ -84,13 +84,6 @@ export class ArtifactPublisher {
     const {record,dir}=found!; const bytes=await snapshotFile(dir,[`${record.ref}.bin`]);
     if(bytes.length!==record.size||digest(bytes)!==record.sha256) deny();
     return {bytes,record:this.public(record),source:structuredClone(record.source)};
-  }
-  /** V8 §2.3.2: run-scoped read for the Recovery Critic. Only publications of challenges the host loaded into this run; an empty allow-set refuses everything. */
-  async bytesForRun(run:string,ref:unknown,allowedChallenges:ReadonlySet<string>) {
-    const found=typeof ref==='string'?this.records.get(ref):undefined;
-    if(allowedChallenges.size===0||!found||found.record.source.run!==run||!allowedChallenges.has(found.record.source.challenge)) deny();
-    const {bytes,record,source}=await this.bytes(run,found!.record.source.challenge,ref);
-    return {bytes,record,challenge:source.challenge};
   }
   async read(run:string,challenge:string,args:Record<string,unknown>) {
     const {bytes,record}=await this.bytes(run,challenge,args.ref);

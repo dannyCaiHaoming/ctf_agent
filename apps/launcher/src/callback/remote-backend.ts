@@ -1,7 +1,7 @@
 // 自架遠端 HTTP OAST backend。
 // 持有 bearer token 的唯一對外呼叫點，與本機 listener 分開。
 
-import { isBlockedPublicOastHost } from '../../../cli/src/composition/releaseProfile.js';
+import { isBlockedPublicOastHost } from '../profile.js';
 import { capHeaders } from '../preview.js';
 import { capUtf8 } from './redact.js';
 import {

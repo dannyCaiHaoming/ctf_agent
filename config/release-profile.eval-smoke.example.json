@@ -1,8 +1,9 @@
 {
   "profileId": "eval-smoke-local-docker",
-  "pi": { "configPath": "pi.volcano-plan.example.json" },
+  "pi": {
+    "configPath": "pi.volcano-plan.example.json"
+  },
   "challenges": "challenges.example.json",
-  "reference": { "enabled": false },
   "budget": {
     "wallClockMs": 900000,
     "maxSteps": 80,
@@ -11,13 +12,8 @@
     "allowHttpBatch": true,
     "allowCallbackRespond": true,
     "allowCallbackHttpStatic": true,
-    "callbackMaxActivePerSession": 6,
-    "solverStagnationThreshold": 4,
-    "solverClosureReserveMs": 180000,
-    "solverClosureNoCandidateReserveMs": 60000,
-    "solverClosureAfterModelCalls": 24
+    "callbackMaxActivePerSession": 6
   },
-  "learning": { "enabled": false, "maxObservableTokens": 40000, "wallClockMs": 120000 },
   "deployment": {
     "mode": "local-docker",
     "callback": {
@@ -26,6 +22,5 @@
       "bindHost": "127.0.0.1",
       "advertiseHost": "127.0.0.1"
     }
-  },
-  "os": { "platform": "linux" }
+  }
 }

@@ -11,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { JobManager, ToolContainers, TOOL_INVENTORY_PATH, type JobBinding } from '../../apps/launcher/src/job-tools.ts';
-import { inspectToolImage } from '../../apps/launcher/src/launch.ts';
+import { inspectToolImage } from '../../apps/launcher/src/tool-image.ts';
 
 const run = promisify(execFile);
 const cliArgs = process.argv.slice(2);
