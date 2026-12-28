@@ -101,10 +101,11 @@ function compose(record: WorkRecord, call: Draft, sentences: readonly string[], 
       lines.push('既有測試僅限手冊 §4 的單檔試點可等價改寫，須交代前後情境與斷言。其餘刪改、搬移或等價性不明時停下回報。');
     }
   } else if (role === 'design') {
+    lines.push('防禦性設計：凡提議新增機制、條件分支、配置欄位或測試，按變更合併簡答防止哪類錯誤、現有機制能否承接、是否重複責任、能否直改原邏輯、是否新增長期維護責任、有無可同步退休的舊責任（不適用者一句帶過）。');
     lines.push('驗證計畫：指出要辨識的失敗、可沿用的保障及缺口，選能可信驗證的最低成本層次。');
   }
   if (isAudit(role)) {
-    lines.push('雙向審計：查漏測、重複驗證、實作細節耦合與多餘防禦。補測須指出失敗模式、既有缺口、影響及層次，精簡須指出保障由何處承接。無具體風險的偏好不列為 blocker。');
+    lines.push('雙向審計：查正確性缺陷（含漏測）、安全與權限風險、重複責任、過度抽象、過度防禦、不必要的測試（含重複驗證與鎖定私有細節）與無實際消費者的新介面。阻塞項須指明具體失敗條件與影響；補測須指出失敗模式、既有缺口、影響及層次，精簡須指出保障由何處承接。無具體風險的設計偏好、未確認推測與額外優化建議列非阻塞；涉及安全、正確性、授權、隔離、預算、資料完整性或可信結果且證據不足以放行時仍可阻塞（須指明缺少的證據與可能後果）。');
     const phase = PHASE_OF[role], open = blockersOf(record.audits.filter(a => a.callSeq < call.seq), phase, call.actor.model);
     lines.push(`審計階段：${phase === 'design' ? '實作前' : '實作後'}`, `確認對象：${call.dispatch.confirms === null ? '無，本次為一般審計' : `第 ${call.dispatch.confirms} 筆審計`}`);
     lines.push(open.length > 0 ? `未解決的 blocker，須以同一編號逐項回覆：\n${open.join('\n')}` : '未解決的 blocker：無');

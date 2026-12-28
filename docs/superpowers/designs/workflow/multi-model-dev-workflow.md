@@ -5,7 +5,7 @@ title: 多模型開發工作流與文檔生命週期
 domain: workflow
 status: active
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-27T23:51:41+09:00"
+updated_at: "2026-12-28T16:12:24+09:00"
 code_refs:
   - scripts/devloop/brief.ts
   - scripts/devloop/policy.json
@@ -157,10 +157,18 @@ verified_at: "2026-12-27T21:20:00+09:00"
 
 [工作包終態](../../../../scripts/devloop/record.ts)與[曝露判定](../../../../scripts/devloop/gate.ts)沿用既有契約。`CONFIRMED` 只涵蓋該工作包的訊號，無法代替逐題權威結果。未達目標時，主控在交接中保留已驗證部分、證據缺口和下一個可行動作，不改寫已結束的工作包。
 
+## 防禦性設計、雙向審計與功能退休
+
+**動機。** 新增容易、修改難、刪除更難。只靠累加機制、相容分支與測試，維護成本不對稱地上升，沒有消費者的舊實作也會一直留著。
+
+- **防禦性設計六問：** 提議新增機制、條件分支、配置欄位或測試時，先答它防什麼錯誤、能否由既有機制承接、有無可退休的舊責任。定義見[開發手冊](../../../multi-model-arch-dev-workflow.md) Step 1。
+- **七項雙向審計：** 除缺陷與風險外，也查重複責任、過度抽象、過度防禦、不必要的測試與沒有消費者的新介面。阻塞判準與 `APPROVE` 逐字處方的適用限制見[開發手冊](../../../multi-model-arch-dev-workflow.md) Step 2。
+- **功能退休與六類切分：** 正式退休可隨之移除逐項列明的專用測試，仍有獨立保障價值的測試保留。分類定義見[開發手冊](../../../multi-model-arch-dev-workflow.md#變更類型與測試維護切分)，型別與相容性要求見 [TypeScript 準則](../../../development/typescript-guidelines.md)。
+
 ## Non-Goals
 
 - 保留真實執行與 A 級邊界變更各自的使用者授權。任何授權都不能允許自審。
-- 測試治理沿用既有決策 [D1–D5](../../specs/2026-12-26-design-test-governance.md)，不另建 `check:essential`。
+- 測試分層、C 級單檔試點與不另建 `check:essential` 仍沿用既有決策 [D1–D5](../../specs/2026-12-26-design-test-governance.md)；功能退休、六類測試切分、防禦性設計六問與七項雙向審計改以[開發手冊](../../../multi-model-arch-dev-workflow.md#變更類型與測試維護切分)與 [TypeScript 準則](../../../development/typescript-guidelines.md)為準。
 
 ## 驗證邊界
 
