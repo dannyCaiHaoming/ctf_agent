@@ -2,7 +2,7 @@
 spec_schema_version: 1
 spec_ids: [multi-model-dev-workflow]
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-28T10:55:00+09:00"
+updated_at: "2026-12-28T12:05:00+09:00"
 ---
 
 # 當前開發交接
@@ -21,6 +21,14 @@ updated_at: "2026-12-28T10:55:00+09:00"
 - 受審 commit：`74f26de4`；修復 ID：`length-turn-boundary-compaction`（`docs/superpowers/specs/2026-12-27-design-host-compaction-length-turn-boundary.md`）。
 - 批次證據：`eval-pi-web-20261227-modeb-lengthfix-4web-2canary-35m` 批次目錄下的 `report.md`、`audit-manifest.json`、各題 `*.run-report.md`／`*.post-run-diagnosis.md`；主控 `post-fix-verify.py verify` 與 `check` 均 PASS，5 個完成 run 清理完成，所有目標埠已釋放。
 - 上批題庫與交接已由 `a090b317` 提交。本次主控已依每次執行的結構化紀錄，向[題庫批次表](../local-challenges.md#22-批次記錄)補登原先漏列的 R2–R4 共 23 次。六批均納入計次，未變更題目狀態。
+
+## 本輪檢查點／Critic watchdog 修復包（2026-12-28）
+
+- **protocolfix 後窄 Step 0（唯讀）**：`dispatch.resume` 與 `httpBatch` 投影生效，但四題仍 0 提交。`next-challenge` `turn_wall_clock` checkpoint 後 Solver 再燒 613.4s（10.2m），Critic 單次 183.7s／32k reasoning tokens／output=0；知識漏斗 `read` 未排除非求解角色（3/4 題 read 全來自 static-analyst）；重度推理佔 next-challenge 67% 牆鐘，四題 token 僅用 22–46%。主要剩餘限制為模型策略與時間交互，無安全宿主捷徑。
+- **使用者裁決**：2026-12-28 選 A（不改模型與 25m／3M，先做窄宿主修復再復測）。
+- **修復包**：commit `c1e2f11d`（`fix(control): add checkpoint wall-clock grace and critic reasoning watchdog`，20 檔）。新增 `solverCheckpointGraceMs`（`eval-current` 240000 ms；檢查點 presented 後與呼叫數寬限先到者進 closure；`post_compaction` 牆鐘只在 `model.call` 准入判定，避免同批平行工具造成不可逆收束）、`roleReasoningTimeoutMs`（`eval-current` 僅 `recovery-critic` 120000 ms；host watchdog 於 stream_activity／checkDetailed／timingReason 一致套用）、知識漏斗 `delivered`／`read` 統一排除七個非求解角色；補 `grace_remaining_min` 投影、schema／loader／launch 透傳、文件與契約測試。設計與審計見 `.devloop/checkpoint-watchdog-fix-20261228/`。
+- **驗收**：Opus 5.6 High 實作前（三輪至 APPROVE）與實作後審計 `APPROVE`；主控 `npm run check` 108 檔／4,530 項全過（首次 devloop-write-verify 計時 flake，單檔重跑 25/25 過）、`devloop index --check`、`devloop leak-scan`、`git diff --check` 通過。未 push。
+- **下一步**：依常設授權建新受審四題復測批（25m／3M、2 並發、每題 1 次；`Fileury` 需 `--service-override Fileury=target:8081`），批後核對結構化結果、更新題庫與本交接並 commit；新實質修復通過審計，gate 4 已可續批。
 
 ## 本輪 protocolfix 復測批（2026-12-28）
 
