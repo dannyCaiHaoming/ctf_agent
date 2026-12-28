@@ -71,7 +71,7 @@ describe('product/pi 資產', () => {
     const value = product();
     const expected: Record<string, string[]> = {
       coordinator: ['ctf_challenge_assign', 'ctf_challenge_unassign', 'ctf_completion_request', 'ctf_progress_note', 'ctf_progress_read', 'ctf_recon_note', 'ctf_task_stop', 'ctf_verification_read', 'subagent'],
-      intake: ['ctf_challenge_list', 'ctf_challenge_read'],
+      intake: [],
       recon: ['ctf_artifact_publish', 'ctf_artifact_read', 'ctf_callback_close', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_experience_read', 'ctf_experience_search', 'ctf_http_batch', 'ctf_http_request',
         'ctf_job_cancel', 'ctf_job_read', 'ctf_job_run', 'ctf_recon_note', 'ctf_recon_read', 'ctf_workspace_diff', 'ctf_workspace_list', 'ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_view', 'ctf_workspace_write'],
       reference: ['ctf_experience_read', 'ctf_experience_search'],

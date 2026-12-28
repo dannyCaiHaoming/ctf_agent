@@ -39,8 +39,10 @@ flowchart TB
     end
 
     subgraph PI["受管 Pi Worker（Pi SDK 固定 1.11.0）"]
-        CORE["模型調用 · 主/子會話 · 工具循環 · 上下文壓縮"]
+        CORE["模型調用 · 主/子會話 · 工具循環"]
+        COMPACT["上下文壓縮由宿主接管（HostCompaction）<br/>Pi 自動壓縮關閉"]
         GATE["請求閘門 ProviderGate<br/>每次模型請求先向宿主准入"]
+        COMPACT --> GATE
         EXT["宿主 extension（apps/pi-extension）<br/>ctf_* · skill · subagent"]
         subgraph ASSET["產品運行資產（product/）"]
             PA["產品 AGENTS.md"]
@@ -74,13 +76,13 @@ flowchart TB
 | **E** | 取題與做題分開 | 宿主準備材料並向 Coordinator 注入去敏 `intake` 投影；支援本地靶場、遠端比賽（多入口／顯式 TLS）與直接附件 |
 | **F** | Docker 交付佈局 | x86_64／ARM64 自適應、冷啟動不下載依賴、持久資料目錄、秘密運行時注入；工具映像開發部署已落地 |
 | **G** | 工具集與執行邊界 | 受管 workspace／job／HTTP（含 `http.batch`）／被動回連（TCP 回覆與靜態 HTTP 回覆）；job 在無網路容器執行，HTTP 有共用速率與跳數上限；產品網路隔離仍為待決項 |
-| **H** | 控制層接口與角色權限 | 9 項語義能力接口；產品層只授權 **4 個活躍角色**，5 個停用角色在配置與 ControlService 雙層拒絕 |
+| **H** | 控制層接口與角色權限 | 9 項語義能力接口；產品配置預設 **4 個活躍角色**，5 個歷史角色停用、在配置與 ControlService 雙層拒絕；`static-analyst` 預設停用、可由 profile 開啟 |
 
 ---
 
 ## 3. 角色與協作關係
 
-產品保留九項**責任**（Coordination、Intake/Triage、Target Recon、Reference、Strategy、Domain Solver、Solution Engineering、Verification、Recovery Critic），經 2026-12-04 角色壓縮與 2026-12-14 V4 交付鏈瘦身後，由 **4 個活躍角色**承擔：
+產品保留九項**責任**（Coordination、Intake/Triage、Target Recon、Reference、Strategy、Domain Solver、Solution Engineering、Verification、Recovery Critic），經 2026-12-04 角色壓縮與 2026-12-14 V4 交付鏈瘦身後，產品配置預設由 **4 個活躍角色**承擔（`coordinator`、`domain-solver`、`verifier`、`recovery-critic`）。另有 5 個歷史角色停用（`intake`／`recon`／`reference`／`strategy`／`engineer`，沒有 profile 開關可啟用）；`static-analyst` 預設停用、可由 profile 開啟（`eval-current` 開啟後為 5 活躍／5 停用）：
 
 | 角色 | 狀態 | 承擔的責任 |
 |---|---|---|
@@ -88,7 +90,8 @@ flowchart TB
 | `domain-solver` | 子角色 | 探索、求解並直接發布精確候選封包（`package.publish`／`package.read`），承接原 Recon 與 Engineer |
 | `verifier` | 子角色 | 宿主自動 prepare 隔離目錄並注入 `verification_target`，對固定候選做獨立實證重現（`reproduce`）或硬證據審計（`evidence_audit`），零 HTTP，不繼承 Solver 推理 |
 | `recovery-critic` | 子角色 | 獨立唯讀復核前提、審查已否定路線、停滯時建議換路 |
-| `intake`／`recon`／`reference`／`strategy`／`engineer` | 停用 | 分別由宿主 `intake` 投影、`domain-solver`、`method_index`＋離線知識引導、Coordinator＋Critic 承接；名稱保留供歷史證據與向後相容解析 |
+| `static-analyst` | 預設停用（profile 可開啟） | 獨立上下文唯讀靜態分析，可與同題 `domain-solver` 並行；`budget.allowParallelStaticAnalysis: true` 時啟用，不執行、不寫入、不連網 |
+| `intake`／`recon`／`reference`／`strategy`／`engineer` | 停用（無開關） | 分別由宿主 `intake` 投影、`domain-solver`、`method_index`＋離線知識引導、Coordinator＋Critic 承接；名稱保留供歷史證據與向後相容解析 |
 
 ```mermaid
 flowchart TD
@@ -196,13 +199,13 @@ sequenceDiagram
 
 ## 6. 當前狀態（2026-12-26）
 
-- ✅ **引擎遷移到 Pi SDK**：求解、子代理派發、壓縮與題後學習由受管 Pi Worker 承載，舊引擎與 `effect` 依賴已移除。目前只有無模型確定性測試（含 loopback 模擬供應商），**真實供應商與模型尚未驗證**；限制清單見[已知限制與未驗證](docs/development/run-lifecycle.md#9-已知限制與未驗證)。
+- ✅ **引擎遷移到 Pi SDK**：求解與子代理派發由受管 Pi Worker 承載；上下文壓縮由宿主接管（`HostCompaction`），Pi 自動壓縮關閉；題後學習另啟不帶工具的受管 Pi Worker。舊引擎與 `effect` 依賴已移除。截至 2026-12-28 已有多批真實供應商與模型的授權運行（[批次記錄](docs/local-challenges.md#22-批次記錄)），每題樣本少，不能當成功率；**題後學習仍未經真實供應商驗證**；限制清單見[已知限制與未驗證](docs/development/run-lifecycle.md#9-已知限制與未驗證)。
 - 以下 V1–V4 與 L3 紀錄是**舊引擎時期**的結果，不代表現行 Pi 引擎。
 - ✅ **架構落地（V1–V4）**：4 活躍角色架構（雙層停用 `engineer`，由 `domain-solver` 直接打包候選）、Verifier 自動 prepare 與去敏有界 `verification_target`（`<= 4,096` B）、實證重現 `verification.report`（移除形式化死鎖、免手算自動比對、`evidence_audit` 防 `file` 副本自證）、務實 `oracle-first`（`remaining >= 2`）與 `requireVerification` 開關、模型請求／串流超時與子會話超時隔離（`maxChildReliabilityStops`）、8 個跨領域 Skill（當時 26 份參考檔）與離線知識候選引導、雙模式遠端接入與被動回連均已實作；通過無模型確定性驗收（`typecheck`、`build`、**103 檔／1,612 項契約測試**，零基線調高）及 L2 真實執行期驗收（舊引擎 OpenCode `1.19.3` Mock **7/7**、工具映像跨領域功能 **30/30＋6/6**、離線容器驗證 **4/4**）。
 - ✅ **真實 L3 授權實跑觀察**：
   - **V4 雙臂 4 項無害離線任務對照**（`HEAD=ddc6563`，DeepSeek V4.1，`180s/90s/retries=1`，詳見 [V4 規格](docs/superpowers/specs/2026-12-14-design-v4-delivery-and-empirical-verification.md) §5）：**Arm A（`requireVerification=false`）4/4 SOLVED**（`291.2s`，較 V3 r2 快 6.6×，`195,486` tok，4/4 `oracle-first`）；**Arm B（`requireVerification=true`）4/4 SOLVED**（`665.5s`，`354,389` tok，4/4 `autoPrepared=1`、4/4 `reproduce` 且 `candidateEqual=true`）。
   - 歷史 Web 9 題凍結基線（2026-12-08）達 5/9 SOLVED。單批結果不外推為通用解題率。
-- 🔶 **待後續授權驗證**：Pi 引擎的真實供應商／模型運行與題後學習、Phase B 子會話超時隔離於真實上游超時情境之實測（V4 雙臂 8 場零超時故未觸發）、V4 架構對歷史 Web 9 題基線之回歸對照、R3／R4／PCAP 專項 L3 任務、經驗跨題收益與遠端／VPN 真實連通。
+- 🔶 **待後續授權驗證**：Pi 引擎以真實供應商執行題後學習、Phase B 子會話超時隔離於真實上游超時情境之實測（V4 雙臂 8 場零超時故未觸發）、V4 架構對歷史 Web 9 題基線之回歸對照、R3／R4／PCAP 專項 L3 任務、經驗跨題收益與遠端／VPN 真實連通。
 - ⬜ **產品級待決項**（design v1 §3）：接口原生／受管映射、瀏覽器接口、**產品網路隔離方案**、正式成功率門檻、產品部署形態（G §5.4）。
 
 **明確不繼承的歷史包袱**：M0–M6／M1B 軌跡與里程碑順序、單 Solver 入口、直連 provider 的求解循環與 JSON 動作協議、題目專屬策略、TSecBench 作必經平台。

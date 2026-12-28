@@ -1,5 +1,6 @@
 // 重複工具呼叫與結果停滯的機械訊號（非語義判定）。
 import { object } from './redaction.js';
+import { closureReviewCounts, type ClosureReviewEvent } from './review.js';
 import type { ProgressEvent } from './types.js';
 
 export function repeated(events: readonly ProgressEvent[]): Array<{ tool: string; fingerprint: string; summary: Record<string, unknown>; count: number; calls: string[] }> {
@@ -51,10 +52,11 @@ export interface StagnationSignal {
   hypothesisWritten: boolean;
 }
 export function stagnationEntries(events: readonly ProgressEvent[]): Array<{ signal: StagnationSignal; hasOutcomes: boolean }> {
-  const byChallenge = new Map<string, { consecutive: number; lastKey?: string; lastTool?: string; since: number; closures: number; counts: Map<string, { tool: string; outcomeFingerprint: string; count: number }>; seen: Set<string> }>();
+  const byChallenge = new Map<string, { consecutive: number; lastKey?: string; lastTool?: string; since: number; counts: Map<string, { tool: string; outcomeFingerprint: string; count: number }>; seen: Set<string> }>();
+  const reviewEvents: ClosureReviewEvent[] = [];
   const state = (challenge: string) => {
     let found = byChallenge.get(challenge);
-    if (!found) { found = { consecutive: 0, since: 0, closures: 0, counts: new Map(), seen: new Set() }; byChallenge.set(challenge, found); }
+    if (!found) { found = { consecutive: 0, since: 0, counts: new Map(), seen: new Set() }; byChallenge.set(challenge, found); }
     return found;
   };
   // 獨立於 byChallenge：在這裡登記題目不得改變既有列的順序或出現條件。有鍵即代表已有合格 HTTP 呼叫。
@@ -65,18 +67,15 @@ export function stagnationEntries(events: readonly ProgressEvent[]): Array<{ sig
     if (event.status === 'denied' || event.status === 'unknown') continue;
     const facts = object(event.facts);
     if (event.op === 'progress.note' && event.role === 'recovery-critic') {
-      const noteChallenge = typeof facts.challenge === 'string' && facts.challenge.trim() ? facts.challenge.trim() : undefined;
-      if (noteChallenge !== undefined) {
-        const s = byChallenge.get(noteChallenge);
-        if (s) s.closures = 0;
-      } else {
-        for (const s of byChallenge.values()) s.closures = 0;
-      }
+      reviewEvents.push({ kind: 'critic', challenge: facts.challenge });
       continue;
     }
     if (event.op === 'solver.closure') {
       const ch = event.challenge ?? (typeof facts.challengeId === 'string' && facts.challengeId.trim() ? facts.challengeId.trim() : null);
-      if (ch && facts.trigger !== 'time_reserve') state(ch).closures++;
+      if (!ch) continue;
+      // 列順序就是登記順序：不計數的 time_reserve 也不登記題目。
+      if (facts.trigger !== 'time_reserve') state(ch);
+      reviewEvents.push({ kind: 'closure', challenge: ch, trigger: facts.trigger });
       continue;
     }
     if (!event.challenge) continue;
@@ -104,14 +103,15 @@ export function stagnationEntries(events: readonly ProgressEvent[]): Array<{ sig
     if (event.op === 'workbook.entry' && event.role !== 'recovery-critic' && facts.slot === 'hypotheses') directionCalls.set(event.challenge, { calls: 0, hypothesisWritten: true });
     const s = state(event.challenge);
     if (isNewArtifact) s.seen.add(facts.sha256 as string);
-    if (event.op === 'workbook.entry' && facts.slot === 'candidate' && (facts.status === undefined || facts.status === 'proposed')) s.closures = 0;
+    if (event.op === 'workbook.entry' && facts.slot === 'candidate') reviewEvents.push({ kind: 'candidate', challenge: event.challenge, status: facts.status });
     s.consecutive = 0; s.lastKey = undefined; s.since = 0;
   }
-  return [...byChallenge.entries()].filter(([, s]) => s.counts.size > 0 || s.closures > 0).map(([challenge, s]) => ({
+  const closures = closureReviewCounts(reviewEvents);
+  return [...byChallenge.entries()].filter(([challenge, s]) => s.counts.size > 0 || closures.has(challenge)).map(([challenge, s]) => ({
     hasOutcomes: s.counts.size > 0,
     signal: {
       challenge, consecutiveSameOutcome: s.consecutive, lastRepeatedTool: s.consecutive >= 2 ? s.lastTool ?? null : null, toolsSinceWorkbookChange: s.since,
-      closuresSinceReview: s.closures,
+      closuresSinceReview: closures.get(challenge) ?? 0,
       repeatedOutcomes: [...s.counts.values()].filter(g => g.count >= 2).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool) || a.outcomeFingerprint.localeCompare(b.outcomeFingerprint))
         .slice(0, STAGNATION_REPEATED_MAX).map(g => ({ ...g })),
       ...(jobsSinceHttp.has(challenge) ? { jobsSinceLastHttpCall: jobsSinceHttp.get(challenge) } : {}),

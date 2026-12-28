@@ -14,8 +14,8 @@ export { renderProgressMarkdown };
 export { validateProgressNote } from './progress/note.js';
 export { fingerprintJson, redactProgressText, summarizeToolArgs } from './progress/redaction.js';
 export {
-  CRITIC_HISTORY_MAX, criticReviewApplies, criticReviewOf, foldWorkbookAuditState, isPostCriticPending, isRefutationReviewed, workbookAuditKey,
-  type CriticReview, type WorkbookAuditEvent, type WorkbookAuditFold, type WorkbookAuditFoldEntry
+  CRITIC_HISTORY_MAX, closureReviewCounts, criticReviewApplies, criticReviewOf, foldWorkbookAuditState, isPostCriticPending, isRefutationReviewed, workbookAuditKey,
+  type ClosureReviewEvent, type CriticReview, type WorkbookAuditEvent, type WorkbookAuditFold, type WorkbookAuditFoldEntry
 } from './progress/review.js';
 export {
   PROGRESS_NOTE_CHALLENGE_MAX, PROGRESS_NOTE_CHECKS_MAX, PROGRESS_NOTE_CHECK_CHARS, PROGRESS_NOTE_REVIEWED_MAX, PROGRESS_NOTE_RISKS_MAX,

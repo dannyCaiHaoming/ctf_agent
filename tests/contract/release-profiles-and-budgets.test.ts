@@ -1203,7 +1203,7 @@ describe('Pi-only release profile', () => {
   }
 
   it('the schema declares pi as a required strict object and no opencode field', () => {
-    expect(schema.required).toEqual(['profileId', 'pi', 'reference', 'budget', 'os']);
+    expect(schema.required).toEqual(['profileId', 'pi', 'budget']);
     expect(schema.properties).not.toHaveProperty('opencode');
     expect(schema.properties.pi).toMatchObject({ type: 'object', required: ['configPath'], additionalProperties: false,
       properties: { configPath: { type: 'string', minLength: 1 } } });
@@ -1223,6 +1223,19 @@ describe('Pi-only release profile', () => {
     const { raw, file } = profileWith(pi);
     expect(validate(schema, raw)).toContain(schemaError);
     await expect(loadReleaseProfile(file)).rejects.toThrow('invalid pi configuration');
+  });
+
+  it('accepts a profile with or without the deprecated reference and os fields', async () => {
+    const withBoth = profileWith({ configPath: 'pi.json' });
+    expect(withBoth.raw).toMatchObject({ reference: expect.anything(), os: expect.anything() });
+    const without = profileWith({ configPath: 'pi.json' });
+    delete without.raw.reference;
+    delete without.raw.os;
+    writeFileSync(without.file, JSON.stringify(without.raw));
+    for (const { raw, file } of [withBoth, without]) {
+      expect(validate(schema, raw)).toEqual([]);
+      await expect(loadReleaseProfile(file)).resolves.toMatchObject({ profileId: 'eval-smoke-local-docker' });
+    }
   });
 
   it('loads pi alone and resolves its path from the profile directory', async () => {

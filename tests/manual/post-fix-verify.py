@@ -329,7 +329,7 @@ def verify_manifest(repo: Path, manifest_path: Path) -> dict[str, Any]:
     return result
 
 
-# Closed tool whitelist (launcher MANAGED_TOOLS plus known native tools); `ctf_*` plugin IDs fold into dotted names.
+# Closed tool whitelist (current launcher MANAGED_TOOLS, legacy host-only intake tools for old records, and known native tools); `ctf_*` plugin IDs fold into dotted names.
 MANAGED_TOOL_NAMES = (
     "challenge.list", "challenge.read", "challenge.assign", "challenge.unassign", "task.stop",
     "verification.read", "completion.request", "progress.read", "progress.note",

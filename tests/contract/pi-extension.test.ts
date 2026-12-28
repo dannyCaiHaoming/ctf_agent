@@ -101,9 +101,7 @@ const FULL: Record<string, Array<Record<string, unknown>>> = {
   'callback.create': [{ protocol: 'tcp', label: 'l', responses: ['r'], tcp_framing: { mode: 'chunk', delimiter_base64: 'd', frame_bytes: 1, send_first_on_connect: true, close_after_last: false },
     http_routes: [{ path: '/a', status: 200, content_type: 't', body_base64: '' }], http_response: { status: 404, content_type: 't', body_base64: '' } }],
   'callback.poll': [{ channel: UUID, cursor: '1', limit: 1, wait_ms: 0 }],
-  'callback.close': [{ channel: UUID }],
-  'challenge.list': [{}],
-  'challenge.read': [{ id: 'i', path: 'statement.md', cursor: '1' }]
+  'callback.close': [{ channel: UUID }]
 };
 const REMOVE = Symbol('remove');
 const MUTATIONS: unknown[] = [REMOVE, undefined, null, 0, 1, -1, 1.5, 2 ** 53, 8193, 65537, 600001, '', 'x', '42', 'true', 'x'.repeat(161), 'x'.repeat(301),
@@ -133,7 +131,7 @@ const FROZEN_RETENTION_RULES = [
 ].join('\n');
 
 describe('WP-3 工具註冊與參數契約', () => {
-  it('33 個受管工具、skill 與 coordinator 專用 subagent；名稱、描述與凍結期望一致', async () => {
+  it('31 個受管工具、skill 與 coordinator 專用 subagent；名稱、描述與凍結期望一致', async () => {
     const image = { toolInventory: '/opt/tools.txt', toolSummary: 'synthetic summary' };
     const h = await extension({ tools: ALL_TOOLS, ...image });
     expect([...MANAGED_TOOL_NAMES].sort()).toEqual([...MANAGED_TOOL_NAMES_EXPECTED]);

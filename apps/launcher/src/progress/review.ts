@@ -55,6 +55,30 @@ export function criticReviewApplies(review: CriticReview, challenge: string | nu
 export function criticReviews(live: readonly ProgressEvent[]): CriticReview[] {
   return live.filter(event => event.kind === 'critic' && event.op === 'progress.note').map(event => criticReviewOf(event.seq, object(event.facts)));
 }
+/** closuresSinceReview 需要的最小事件；`candidate` 只由工作簿 slot=candidate 的條目產生。 */
+export type ClosureReviewEvent =
+  | { kind: 'critic'; challenge?: unknown }
+  | { kind: 'candidate'; challenge: string; status?: unknown }
+  | { kind: 'closure'; challenge: string; trigger?: unknown };
+/**
+ * 每題自最近一次適用的 Critic note 或候選登記以來的探索 closure 次數，ControlService 與 ledger digest 共用。
+ * `time_reserve` 是時限收束、不算。具名 Critic note 只重置該題，無名（含空白）重置全部；候選僅在 proposed 或省略 status 時重置。
+ * 事件須依發生順序，且呼叫者已濾掉被拒與結果未知的記錄。
+ */
+export function closureReviewCounts(events: readonly ClosureReviewEvent[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const event of events) {
+    if (event.kind === 'closure') {
+      if (event.trigger !== 'time_reserve') counts.set(event.challenge, (counts.get(event.challenge) ?? 0) + 1);
+    } else if (event.kind === 'candidate') {
+      if (event.status === undefined || event.status === 'proposed') counts.delete(event.challenge);
+    } else {
+      const named = typeof event.challenge === 'string' ? event.challenge.trim() : '';
+      if (named) counts.delete(named); else counts.clear();
+    }
+  }
+  return counts;
+}
 /** Normalized admitted workbook.entry event for the shared audit fold (TS ControlService and ledger). */
 export interface WorkbookAuditEvent {
   seq: number;

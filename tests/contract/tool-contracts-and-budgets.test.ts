@@ -58,10 +58,10 @@ describe('contract-expectations: hand-written, frozen and independent', () => {
 
   it('every exported table is frozen, and the tables agree with each other', () => {
     for (const [name, value] of Object.entries(EXPECTED)) if (typeof value === 'object') expect(Object.isFrozen(value), name).toBe(true);
-    expect(MANAGED_TOOL_NAMES_EXPECTED).toHaveLength(33);
+    expect(MANAGED_TOOL_NAMES_EXPECTED).toHaveLength(31);
     expect([...MANAGED_TOOL_NAMES_EXPECTED]).toEqual([...MANAGED_TOOL_NAMES_EXPECTED].sort());
-    expect(new Set(MANAGED_TOOL_NAMES_EXPECTED).size).toBe(33);
-    expect(DESCRIBED_TOOLS).toHaveLength(29);
+    expect(new Set(MANAGED_TOOL_NAMES_EXPECTED).size).toBe(31);
+    expect(DESCRIBED_TOOLS).toHaveLength(27);
     expect(GENERIC_DESCRIPTION_TOOLS).toHaveLength(4);
     expect([...DESCRIBED_TOOLS, ...GENERIC_DESCRIPTION_TOOLS].sort()).toEqual([...MANAGED_TOOL_NAMES_EXPECTED]);
     for (const tool of STRICT_TOOLS_EXPECTED) expect(MANAGED_TOOL_NAMES_EXPECTED, tool).toContain(tool);
@@ -76,14 +76,14 @@ describe('contract-expectations: hand-written, frozen and independent', () => {
 });
 
 describe('managed tool registry and description budgets', () => {
-  it('registers the exact 33 managed tools and keeps the 29 description budgets without raising limits', () => {
+  it('registers the exact 31 managed tools and keeps the 27 description budgets without raising limits', () => {
     expect([...MANAGED_TOOL_NAMES].sort()).toEqual([...MANAGED_TOOL_NAMES_EXPECTED]);
-    expect(MANAGED_TOOL_NAMES).toHaveLength(33);
+    expect(MANAGED_TOOL_NAMES).toHaveLength(31);
     expect([...STRICT_TOOLS].sort()).toEqual([...STRICT_TOOLS_EXPECTED]);
     expect(toolIds()).toEqual(MANAGED_TOOL_NAMES_EXPECTED.map(managedToolId).sort());
     for (const tool of STRICT_TOOLS) expect(toolIds(), tool).toContain(managedToolId(tool));
     expect(Object.keys(MANAGED_TOOL_DESCRIPTIONS).sort()).toEqual([...DESCRIBED_TOOLS].sort());
-    expect(DESCRIBED_TOOLS).toHaveLength(29);
+    expect(DESCRIBED_TOOLS).toHaveLength(27);
     for (const name of DESCRIBED_TOOLS) {
       expect(description(name), name).not.toBe('');
       expect(description(name).startsWith(GENERIC_DESCRIPTION_PREFIX), name).toBe(false);
@@ -193,8 +193,6 @@ describe('V14-2A plugin interface: async job and settled-output arguments', () =
 
 /** (a) The public argument keys of every managed tool: `required` then `optional`. */
 const PUBLIC: Record<string, { required: readonly string[]; optional: readonly string[] }> = {
-  'challenge.list': { required: [], optional: [] },
-  'challenge.read': { required: ['id', 'path'], optional: ['cursor'] },
   'challenge.assign': { required: ['role', 'challenge'], optional: ['version', 'focus_ids'] },
   'challenge.unassign': { required: ['role'], optional: [] },
   'task.stop': { required: ['task_id'], optional: [] },

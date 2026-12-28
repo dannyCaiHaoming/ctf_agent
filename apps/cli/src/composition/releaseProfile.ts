@@ -96,12 +96,15 @@ export function effectiveDeployment(value: Partial<DeploymentSettings> | undefin
 
 export interface ReleaseProfile {
   profileId: string;
+  /** @deprecated 舊設定相容讀取；沒有 runtime consumer（只保留 `m0` 拒絕與 `m1` 須帶 `solverProfile` 的驗證）。 */
   solverMode?: 'm1';
+  /** @deprecated 舊設定相容讀取；沒有 runtime consumer。 */
   solverProfile?: { promptTemplateVersion: string; toolManifestVersion: string };
   /** 求解引擎（受管 Pi Worker）與題後學習共用的外部模型設定檔（pi-config 格式）。Worker 用 `process.execPath` 啟動，所以沒有 `binaryPath`。 */
   pi: { configPath: string };
   challenges?: string;
-  reference: { enabled: boolean };
+  /** @deprecated 舊設定相容讀取；沒有 runtime consumer。 */
+  reference?: { enabled: boolean };
   learning?: { enabled?: boolean; maxObservableTokens: number; wallClockMs: number };
   /** Projection content (Recon redesign §4): step index as a summary (default) or in full, and the challenge workbook on (default) or off. */
   context?: Partial<ContextSettings>;
@@ -151,7 +154,8 @@ export interface ReleaseProfile {
     allowCriticSettledOutputRead?: boolean;
     /** V14 opt-in: host-counted inventory line in the hand-back of a locally stopped child. Absent/false keeps the existing notice. */
     allowIsolationSalvageSummary?: boolean } & HardeningBudget;
-  os: { platform: 'macos' | 'linux' };
+  /** @deprecated 舊設定相容讀取；沒有 runtime consumer，launcher 不據此選擇執行平台。 */
+  os?: { platform: 'macos' | 'linux' };
   deployment?: DeploymentSettings;
 }
 
@@ -175,7 +179,7 @@ function assertReleaseProfile(value: unknown): asserts value is ReleaseProfile {
   if (profile.pi === undefined) throw new Error('Pi pi.configPath is required');
   assertPiSettings(profile.pi);
   if (Object.keys(profile).some(key => !allowed.has(key))) throw new Error('release profile contains unknown fields');
-  for (const key of ['profileId', 'reference', 'budget', 'os']) if (!(key in profile)) throw new Error(`missing ${key}`);
+  for (const key of ['profileId', 'budget']) if (!(key in profile)) throw new Error(`missing ${key}`);
   if (profile.challenges !== undefined && (typeof profile.challenges !== 'string' || !profile.challenges)) throw new Error('invalid challenges path');
   if (profile.solverMode !== undefined && profile.solverMode !== 'm1') throw new Error('invalid solverMode');
   if (profile.solverMode === 'm1') {

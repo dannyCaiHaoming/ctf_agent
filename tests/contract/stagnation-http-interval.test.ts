@@ -94,6 +94,11 @@ describe('V25 §3.3：jobsSinceLastHttpCall', () => {
   it('各題獨立，穿插事件不改變既有列的順序', () => {
     const entries = [batch('completed', {}, on('X')), job('exited', {}, on('Y')), job('exited', {}, on('X')), http('completed', {}, on('Y'))];
     expect(signals(entries).map(s => [s.challenge, s.jobsSinceLastHttpCall])).toEqual([['Y', 0], ['X', 1]]);
+    // closure 先登記的題目排在前面；time_reserve 不計數，也不佔位置。
+    const order = (trigger: string) => signals([['solver.closure', { challengeId: 'Y', trigger }, on('Y')], job(), job('exited', {}, on('Y'))])
+      .map(s => [s.challenge, s.closuresSinceReview]);
+    expect(order('turn_model_calls')).toEqual([['Y', 1], ['X', 0]]);
+    expect(order('time_reserve')).toEqual([['X', 0], ['Y', 0]]);
   });
 
   it('只有 http.batch 不成列；有 closure 時走無指紋分支並附上文案', () => {

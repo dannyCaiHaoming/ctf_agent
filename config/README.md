@@ -4,10 +4,12 @@
 
 - `release-profile.schema.json`：release profile 的 schema。
 - `release-profile.volcano-plan.example.json`：自訂火山 plan，引用 `pi.volcano-plan.example.json`（launcher 預設）。
-- `release-profile.eval-baseline.example.json`：local-docker 評估基線範例，smoke／standard／long 三檔分檔範例見下表（基線顯式開啟 M5 參數、`allowHttpBatch`、`allowCallbackRespond`、`allowCallbackHttpStatic`、`callbackMaxActivePerSession: 6` 並關閉題後學習 `learning.enabled: false`）；搭配 `--experience-db isolated` 可避免跨 run 歷史注入。`os.platform` 範例值為 `linux`：Schema 宣告其列舉（`macos`／`linux`），目前 launcher 不據此選擇執行平台。callback 範例值維持迴圈 `127.0.0.1`（安全預設），Linux 批次的可達設定由 `tests/manual/alibaba-batch-config.py` 依題目網段閘道產出。
+- `release-profile.eval-baseline.example.json`：local-docker 評估基線範例，smoke／standard／long 三檔分檔範例見下表（基線顯式開啟 M5 參數、`allowHttpBatch`、`allowCallbackRespond`、`allowCallbackHttpStatic`、`callbackMaxActivePerSession: 6` 並關閉題後學習 `learning.enabled: false`）；搭配 `--experience-db isolated` 可避免跨 run 歷史注入。`os` 是停用欄位（見下文「停用的相容欄位」），範例的 `os.platform: linux` 只為保留舊格式：launcher 不讀它，也不據此選擇執行平台。callback 範例值維持迴圈 `127.0.0.1`（安全預設），Linux 批次的可達設定由 `tests/manual/alibaba-batch-config.py` 依題目網段閘道產出。
 - `release-profile.volcano-coding.example.json`：火山 Ark Coding Plan，引用 `pi.volcano-coding.example.json`。
 - `release-profile.m1.example.json`：M1 開發用 profile（`m1-t1-dev`），引用 `pi.m1.example.json`。
 - `release-profile.deepseek.example.json`：DeepSeek 官方 API，引用 `pi.deepseek.example.json`。
+
+停用的相容欄位：`solverMode`、`solverProfile`、`reference`、`os` 在 schema 標記為 `deprecated`，沒有 runtime 效果。舊 profile 帶著它們仍可載入，新 profile 可全部省略；仍保留的只有格式檢查（`solverMode: m0` 拒絕、`m1` 須帶 `solverProfile`）。現有範例檔保留原欄位。
 
 三份分檔評估範例（smoke／standard／long）與 `eval-baseline` 共用其餘全部欄位（`pi`、`challenges`、`reference`、`learning`、`deployment`、`os`、M5／callback／batch 參數與 `solverClosureAfterModelCalls: 24`），只差 `profileId` 與四個預算數值；設計依據見[能力評估準備](../docs/superpowers/specs/2026-12-12-design-v1-capability-eval-prep-and-reverse-skill.md) §2.2。`tests/manual/alibaba-batch-config.py --eval-tier {baseline,smoke,standard,long}` 使用相同數值，另可明選 `long-soft`（見下文 `eval-long-soft`）與 `current`（用自己的範本，見下文 `eval-current`）：
 
@@ -37,7 +39,7 @@
 - `eval-baseline`、`eval-smoke`、`eval-standard`、`eval-long`、`eval-primary` 維持原值供跨批對照，不加入後來的欄位；`eval-long-checkpoint` 維持 V22 對照值。日後調整建議值只改 `eval-current`。
 - 啟用：派發最小剩餘時間、非同步 job、並行 static-analyst（12 次）、Critic 讀取已結算輸出、隔離搶救摘要、`stagnationMode: family_and_outcome`、Verifier 作業保留、單次執行作業上限、root 續接上限、context 壓力警告、`contextClosureMinOutputTokens: 4096` 與 V22 軟檢查點、推理逾時（含 `recovery-critic` 專用上限）、檢查點牆鐘寬限。
 - 不設 `solverClosureAfterModelCalls`／`solverClosureAfterTurnMs`，改由軟檢查點提醒交接；也不設 `roleMaxOutputTokens`。`pi.volcano-plan.example.json` 宣告的輸出上限（`maxTokens` 8000）高於 4096 可啟動，但仍會出現既有的 `model_output_limit_low` 警告。
-- 校準（2026-12-27）：依 Pi 真實 run 的 checkpoint closure 訊號（38 次 closure，其中 31 次由 `post_compaction` 觸發），`eval-current` 的 `solverCheckpointGraceCalls` 由 6 調為 12。調高主要是延後 closure，未必減少次數。`post_compaction` 檢查點在未進 closure 時因成功寫入工作簿而解除，不再消耗寬限（見下文「軟檢查點交接」）；其餘原因寫入工作簿不會重置寬限。歷史凍結基線不變；解題率影響尚未驗證。
+- 校準（2026-12-27）：依 Pi 真實 run 的 checkpoint closure 訊號，`eval-current` 的 `solverCheckpointGraceCalls` 由 6 調為 12。當時的原始統計範圍未完整留存，現有 2026-12-27 六批紀錄無法重算，因此不列次數，也不把它當收益證據。調高主要是延後 closure，未必減少次數。`post_compaction` 檢查點在未進 closure 時因成功寫入工作簿而解除，不再消耗寬限（見下文「軟檢查點交接」）；其餘原因寫入工作簿不會重置寬限。歷史凍結基線不變；解題率影響尚未驗證。
 - 校準（2026-12-28）：依一批 Web 四題 25 分鐘 run 的觀察（檢查點送達後呼叫寬限未用完卻又耗去約 10 分鐘；Critic 單次呼叫推理超過 3 分鐘而無輸出），`eval-current` 加設 `solverCheckpointGraceMs: 240000`（檢查點呈現後 4 分鐘，與 12 次呼叫寬限先到者生效）與 `roleReasoningTimeoutMs: {"recovery-critic": 120000}`（其餘角色沿用 `modelReasoningTimeoutMs: 240000`）。歷史凍結基線不變；真實模型下的收束與解題率影響尚未驗證。
 
 調整前的組合（寬限 6 次、35 分）已有初步真實 Pi run 觀察；現行組合在真實模型上的 token、收束與解題率影響仍未完整驗證。

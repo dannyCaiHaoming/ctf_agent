@@ -29,21 +29,20 @@ export const DEFAULT_ROLE_FILES_MAX_BYTES = 18_039;
 
 /** All managed tools the plugin registers, sorted. */
 export const MANAGED_TOOL_NAMES_EXPECTED = Object.freeze([
-  'artifact.publish', 'artifact.read', 'callback.close', 'callback.create', 'callback.poll', 'challenge.assign', 'challenge.list',
-  'challenge.read', 'challenge.unassign', 'completion.request', 'experience.read', 'experience.search', 'http.batch', 'http.request',
+  'artifact.publish', 'artifact.read', 'callback.close', 'callback.create', 'callback.poll', 'challenge.assign',
+  'challenge.unassign', 'completion.request', 'experience.read', 'experience.search', 'http.batch', 'http.request',
   'job.cancel', 'job.read', 'job.run', 'package.prepare', 'package.publish', 'package.read', 'progress.note', 'progress.read',
   'recon.note', 'recon.read', 'task.stop', 'verification.read', 'verification.report', 'workspace.diff', 'workspace.list',
   'workspace.read', 'workspace.search', 'workspace.view', 'workspace.write'
 ] as const);
 
-/** The 29 managed tools with their own description (the keys of the plugin description table). */
+/** The 27 managed tools with their own description (the keys of the plugin description table). */
 export const DESCRIBED_TOOLS = Object.freeze([
   'recon.note', 'recon.read', 'experience.search', 'experience.read', 'progress.read', 'progress.note',
   'completion.request', 'verification.report', 'verification.read', 'package.prepare', 'challenge.assign',
   'package.publish', 'package.read', 'artifact.publish', 'artifact.read',
   'workspace.list', 'workspace.read', 'workspace.view', 'workspace.search', 'workspace.diff', 'workspace.write',
-  'job.run', 'http.request', 'http.batch', 'callback.create', 'callback.poll', 'callback.close',
-  'challenge.list', 'challenge.read'
+  'job.run', 'http.request', 'http.batch', 'callback.create', 'callback.poll', 'callback.close'
 ] as const);
 
 /** The 4 managed tools without their own description: they fall back to the generic text. */
@@ -56,7 +55,7 @@ export const STRICT_TOOLS_EXPECTED = Object.freeze(['callback.create', 'package.
 
 /** UTF-8 byte budgets of the plugin tool descriptions. */
 export const DESCRIPTION_BUDGET = Object.freeze({
-  /** Sum of the 29 own descriptions: at least this many bytes ... */
+  /** Sum of the 27 own descriptions: at least this many bytes ... */
   describedTotalMinBytes: 6_000,
   /** ... and at most this many. */
   describedTotalMaxBytes: 11_264,

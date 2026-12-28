@@ -1,6 +1,6 @@
 /** 控制層的稽核唯讀查詢：只讀 ControlService 的同一個 audit 陣列，不持有可變狀態。 */
 import { activeEntries } from '../workbook.js';
-import { criticReviewApplies, criticReviewOf, isPostCriticPending, type CriticReview } from '../progress-ledger.js';
+import { closureReviewCounts, criticReviewApplies, criticReviewOf, isPostCriticPending, type ClosureReviewEvent, type CriticReview } from '../progress-ledger.js';
 import { auditDetail } from './projections.js';
 import type { AuditRecord, Binding, ControlOptions, Execution } from './types.js';
 
@@ -29,22 +29,17 @@ export class AuditView {
     const latest = critics.filter(c => c.e.state === 'completed' || c.e.state === 'failed' || c.e.state === 'cancelled').at(-1);
     return latest !== undefined && !critics.some(c => c.seq >= latest.seq && this.criticExecutionWroteNote(c.e, c.seq));
   }
-  /** r35: mirror progress-ledger.ts closuresSinceReview (non-time_reserve closures since latest applicable Critic note or proposed candidate). */
+  /** r35: the progress.read digest rule (closureReviewCounts), read from admitted audit records without projecting the whole trail. */
   closuresSinceReview(challenge: string): number {
-    let closures = 0;
+    const events: ClosureReviewEvent[] = [];
     for (const a of this.audit) {
       if (!a.allow) continue;
       const d = auditDetail(a);
-      if (a.op === 'progress.note' && a.role === 'recovery-critic') {
-        const noteCh = typeof d?.challenge === 'string' && d.challenge.trim() ? d.challenge.trim() : undefined;
-        if (noteCh === undefined || noteCh === challenge) closures = 0;
-      } else if (a.op === 'workbook.entry' && d?.challenge === challenge && d.slot === 'candidate' && (d.status === undefined || d.status === 'proposed')) {
-        closures = 0;
-      } else if (a.op === 'solver.closure' && d?.challengeId === challenge && d.trigger !== 'time_reserve') {
-        closures++;
-      }
+      if (a.op === 'progress.note' && a.role === 'recovery-critic') events.push({ kind: 'critic', challenge: d?.challenge });
+      else if (a.op === 'workbook.entry' && d?.challenge === challenge && d.slot === 'candidate') events.push({ kind: 'candidate', challenge, status: d.status });
+      else if (a.op === 'solver.closure' && d?.challengeId === challenge) events.push({ kind: 'closure', challenge, trigger: d.trigger });
     }
-    return closures;
+    return closureReviewCounts(events).get(challenge) ?? 0;
   }
   /** Audit `seq` of the latest admitted Coordinator `progress.note(route="redirect")` that applies to the challenge, or null. */
   latestRedirectSeq(challenge:string):number|null {

@@ -67,7 +67,10 @@ export function subagentWording(error: unknown): unknown {
   return text === error.message.slice('denied: dispatch: '.length) ? error : new ControlDenied('dispatch', text);
 }
 
-/** Managed intake tools (E design section 4): the engine reports them under their tool ids, the host executes them under their names. */
+/**
+ * Legacy intake tools (E design section 4), no longer in MANAGED_TOOLS and so never registered for a model. INTAKE_BY_ID and checkIntake keep
+ * history and direct host calls working: the engine reports a call under its tool id, the host executes it under its name.
+ */
 export const INTAKE_BY_ID = new Map(INTAKE_TOOLS.map(name => [`ctf_${name.replaceAll('.', '_')}`, name]));
 
 /** C design section 3.2: fixed, static hints for codes whose only audience already holds the matching capability
@@ -159,7 +162,7 @@ export type DenialCategory = 'policy' | 'closure' | 'budget' | 'dispatch' | 'val
 export const SOLVER_TOOLS = ['workspace.list', 'workspace.read', 'workspace.search', 'workspace.view', 'workspace.diff', 'workspace.write', 'http.request', 'http.batch', 'callback.create', 'callback.poll', 'callback.close', 'job.run', 'job.read', 'job.cancel', 'artifact.publish', 'artifact.read', 'package.publish', 'package.read', 'package.prepare', 'verification.report'];
 export const EXPERIENCE_TOOLS = ['recon.note','recon.read','experience.search','experience.read'] as const;
 export const PROGRESS_TOOLS = ['progress.read', 'progress.note'] as const;
-export const MANAGED_TOOLS = [...INTAKE_TOOLS, 'challenge.assign', 'challenge.unassign', 'task.stop', 'verification.read', 'completion.request', ...PROGRESS_TOOLS, ...EXPERIENCE_TOOLS, ...SOLVER_TOOLS];
+export const MANAGED_TOOLS = ['challenge.assign', 'challenge.unassign', 'task.stop', 'verification.read', 'completion.request', ...PROGRESS_TOOLS, ...EXPERIENCE_TOOLS, ...SOLVER_TOOLS];
 /** Tools a domain-solver in closure may no longer start: new exploration only. Publication, workbook, reads and cancellation stay usable. */
 export const SOLVER_CLOSURE_DENIED = ['http.request', 'http.batch', 'job.run', 'callback.create'];
 export const SOLVER_CLOSURE_DENIAL = 'solver closure: exploration disabled — publish needed materials, update workbook, and hand back to Coordinator';

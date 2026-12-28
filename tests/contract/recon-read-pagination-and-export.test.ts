@@ -634,9 +634,9 @@ describe('T13 role visibility, fail-closed execution and tool budget', () => {
     // No running execution fails closed.
     f.bind('recon-noexec', 'recon', 'X');
     await expect(f.service.handle('recon-noexec', 'tool.execute', {tool: 'recon.read', callID: 'noexec', messageID: 'noexec-m', args: {}})).rejects.toThrow(/artifact execution/);
-    // Tool descriptions and the 29-tool budget stay unchanged.
-    expect(DESCRIBED_TOOLS).toHaveLength(29);
-    expect(Object.keys(MANAGED_TOOL_DESCRIPTIONS)).toHaveLength(29);
+    // Tool descriptions and the 27-tool budget stay unchanged.
+    expect(DESCRIBED_TOOLS).toHaveLength(27);
+    expect(Object.keys(MANAGED_TOOL_DESCRIPTIONS)).toHaveLength(27);
     const total = DESCRIBED_TOOLS.reduce((sum, name) => sum + Buffer.byteLength(MANAGED_TOOL_DESCRIPTIONS[name] ?? '', 'utf8'), 0);
     expect(total).toBeGreaterThanOrEqual(DESCRIPTION_BUDGET.describedTotalMinBytes);
     expect(total).toBeLessThanOrEqual(DESCRIPTION_BUDGET.describedTotalMaxBytes);

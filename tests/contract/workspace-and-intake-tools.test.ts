@@ -814,16 +814,17 @@ describe('intake tools: listing (criterion 5)', () => {
 });
 
 describe('visibility configuration (criterion 6)', () => {
-  it('allows the two tools for intake only', async () => {
+  it('allows no product role to call the two legacy host-only tools', async () => {
     const config = readProductConfig();
     const tools = ['ctf_challenge_list', 'ctf_challenge_read'];
     // Pi roles are closed whitelists: only roles listing a tool allow it; no global allow rule bypasses the lists.
     expect(Object.keys(config.roles).length).toBeGreaterThan(1);
     for (const [name, role] of Object.entries(config.roles)) {
-      for (const tool of tools) expect(agentPermission(config, name, tool) === 'allow', `${name} ${tool}`).toBe(name === 'intake');
-      if (name !== 'intake') expect(role.allowedTools).not.toContain(tools[0]);
+      for (const tool of tools) {
+        expect(agentPermission(config, name, tool), `${name} ${tool}`).toBe('deny');
+        expect(role.allowedTools, name).not.toContain(tool);
+      }
     }
-    for (const tool of tools) expect(agentPermission(config, 'intake', tool)).toBe('allow');
   });
 });
 

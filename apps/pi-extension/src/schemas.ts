@@ -1,5 +1,5 @@
 /**
- * 33 個受管工具的參數契約與 `prepareArguments` 嚴格原始校驗。工具註冊、呼叫雜湊與契約測試共用同一張表；
+ * 31 個受管工具的參數契約與 `prepareArguments` 嚴格原始校驗。工具註冊、呼叫雜湊與契約測試共用同一張表；
  * 名稱、欄位與上下限須與宿主控制面一致，改動時兩邊一起改。
  */
 import { isPlainObject, type JsonObject } from './facts.js';
@@ -111,9 +111,7 @@ export const toolRules: Readonly<Record<string, Rule>> = {
     http_response: opt(obj({ status: opt(callbackStatus), content_type: opt(strMax(128)), body_base64: strMax(87384) }))
   }),
   'callback.poll': obj({ channel: uuid, cursor: opt(pattern(/^\d{1,10}$/, 'must be the returned cursor')), limit: opt(int(1, 50)), wait_ms: opt(int(0, 10000)) }),
-  'callback.close': obj({ channel: uuid }),
-  'challenge.list': obj({}),
-  'challenge.read': obj({ id: strMin(1), path: strMin(1), cursor: opt(pattern(/^\d{1,15}$/, 'must be the returned cursor')) })
+  'callback.close': obj({ channel: uuid })
 };
 /** 與既有插件相同的嚴格工具清單；本套件對所有工具的每一層都拒絕未知鍵，這份清單保留供契約比對。 */
 export const STRICT_TOOLS: readonly string[] = Object.freeze(['callback.create', 'package.publish', 'verification.report']);

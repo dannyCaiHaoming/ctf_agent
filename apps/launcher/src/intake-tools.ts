@@ -1,6 +1,7 @@
 import { filePage } from './file-page.js';
-// Intake's two managed tools (E design section 4), executed host-side by the control service. They only read what
-// run preparation pinned under workspace/<id>/materials/; nothing here writes, and no host path is ever returned.
+// Intake's two tools (E design section 4), legacy host-only: executed by the control service for history and direct tests, no longer registered
+// for a model through the managed tool list. They only read what run preparation pinned under workspace/<id>/materials/; nothing here writes,
+// and no host path is ever returned.
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, sep } from 'node:path';
 import type { PreparedChallenge } from './run-prep.js';

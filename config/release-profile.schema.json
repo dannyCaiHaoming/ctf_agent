@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "required": ["profileId", "pi", "reference", "budget", "os"],
+  "required": ["profileId", "pi", "budget"],
   "properties": {
     "profileId": { "type": "string", "minLength": 1 },
-    "solverMode": { "enum": ["m1"] },
+    "solverMode": { "enum": ["m1"], "deprecated": true, "description": "Deprecated compatibility field with no runtime consumer; older profiles stay accepted. m0 is rejected, and m1 still requires solverProfile (checked by loadReleaseProfile)." },
     "pi": {
       "type": "object", "required": ["configPath"], "additionalProperties": false,
       "description": "Pi SDK external model config (the packages/pi-bridge pi-config format) shared by the solving engine and the post-run episode learning; the path is relative to the profile. The managed worker is started with the launcher's own Node executable, so there is no binaryPath.",
@@ -13,6 +13,8 @@
     "challenges": { "type": "string", "minLength": 1 },
     "solverProfile": {
       "type": "object",
+      "deprecated": true,
+      "description": "Deprecated compatibility field with no runtime consumer; older profiles stay accepted. Required by loadReleaseProfile only when solverMode is m1.",
       "required": ["promptTemplateVersion", "toolManifestVersion"],
       "properties": {
         "promptTemplateVersion": { "type": "string", "minLength": 1 },
@@ -20,7 +22,7 @@
       },
       "additionalProperties": false
     },
-    "reference": { "type": "object", "required": ["enabled"], "properties": { "enabled": { "type": "boolean" } }, "additionalProperties": false },
+    "reference": { "type": "object", "deprecated": true, "description": "Deprecated compatibility field with no runtime consumer: it enables or disables nothing. Older profiles stay accepted.", "required": ["enabled"], "properties": { "enabled": { "type": "boolean" } }, "additionalProperties": false },
     "context": {
       "type": "object",
       "description": "Projection content (Recon redesign §4). Omitted keys take the defaults.",
@@ -131,7 +133,7 @@
       ],
       "additionalProperties": false
     },
-    "os": { "type": "object", "required": ["platform"], "properties": { "platform": { "enum": ["macos", "linux"] } }, "additionalProperties": false },
+    "os": { "type": "object", "deprecated": true, "description": "Deprecated compatibility field with no runtime consumer: the launcher does not select an execution platform from it. Older profiles stay accepted.", "required": ["platform"], "properties": { "platform": { "enum": ["macos", "linux"] } }, "additionalProperties": false },
     "deployment": {
       "type": "object",
       "required": ["mode"],
