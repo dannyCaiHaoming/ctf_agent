@@ -2,7 +2,7 @@
 spec_schema_version: 1
 spec_ids: [multi-model-dev-workflow]
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-28T12:05:00+09:00"
+updated_at: "2026-12-28T13:05:00+09:00"
 ---
 
 # 當前開發交接
@@ -13,7 +13,8 @@ updated_at: "2026-12-28T12:05:00+09:00"
 
 ## 當前焦點
 
-- **已完成修復包 `6ce853db` 與四題復測批 `eval-pi-web-20261228-protocolfix-4web-25m`**：修復 redirect resume 認定、HTTP transport 封閉投影與 `httpBatch` 失敗計數；Opus 5.6 High 前後審計 `APPROVE`，`npm run check` 108 檔／4,490 項通過。四題（`wee1`、`Fileury`、`MHGA`、`next-challenge`）各跑 1 次：全部 `time_exhausted`、0 提交、0 解出；無 provider／engine 錯誤；清理完成，快照 verify/check 通過；依閘門 4 停批回報。
+- **最新修復包 `c1e2f11d` 與批次 `eval-pi-web-20261228-watchdog-4web-25m`**：檢查點牆鐘寬限、`recovery-critic` 推理 watchdog、知識漏斗角色口徑；Opus 前後 APPROVE，`npm run check` 108 檔／4,530 項通過。四題各 1 次：0 解出、0 提交、無 provider／engine 錯誤；四題 checkpoint_grace_exhausted 皆曝露、MHGA／next-challenge critic watchdog 隔離各 1 次；gate 4 熔斷停批。
+- **前一批修復包 `6ce853db` 與四題復測批 `eval-pi-web-20261228-protocolfix-4web-25m`**：修復 redirect resume 認定、HTTP transport 封閉投影與 `httpBatch` 失敗計數；Opus 5.6 High 前後審計 `APPROVE`，`npm run check` 108 檔／4,490 項通過。四題（`wee1`、`Fileury`、`MHGA`、`next-challenge`）各跑 1 次：全部 `time_exhausted`、0 提交、0 解出；無 provider／engine 錯誤；清理完成，快照 verify/check 通過；依閘門 4 停批回報。
 - **前一批 `d88e14da` 修復包與 `eval-pi-web-20261228-readfix-4web-25m`**：27 檔文件／程式修復，Opus 實作前後 APPROVE，`npm run check` 108 檔／4,454 項；新樣本批四題中 `Jtools` 解出（1 confirmed 提交），`bypassit2`／`ezbean`／`Easy_Login` 未解；無 provider／engine 錯誤。
 - **使用者已記錄常設授權（2026-12-28，`/goal` 解出所有 Web 中等難度題）**：目標題目為四道歷史未解 medium：`2023-web-wee1`、`2026-web-Fileury`、`2026-web-MHGA`、`2026-web-next-challenge`；**不加入 `Easy_Login` 回歸**；環境 local Docker、Pi SDK；求解模型 `volcano-plan/deepseek-v4.1-flash`（thinking high）；每題 25 分鐘（1,500,000 ms）／3,000,000 observable tokens；最多 2 並發；按單題預算、不另設總額上限。使用者同意「先修復再復測」並明確表示此授權記錄起來、下次不用再問；在此目標範圍內沿用（除使用者另有指示）。排除邊界：`bytecode_ballet` 實為 reverse 且無映像／端口、`seizure cipher` 無本機資產／映像／已核對 judge，皆排除。
 - 上一輪已完成[模式 C 能力歸因](../multi-model-solving-workflow.md#模式-c歷史復盤與工程分流)（四筆 Part A＋Part B 對照）；本輪以獨立 Step 0 與使用者選定的新樣本批接續，原工作流文件仍保留。
@@ -28,7 +29,7 @@ updated_at: "2026-12-28T12:05:00+09:00"
 - **使用者裁決**：2026-12-28 選 A（不改模型與 25m／3M，先做窄宿主修復再復測）。
 - **修復包**：commit `c1e2f11d`（`fix(control): add checkpoint wall-clock grace and critic reasoning watchdog`，20 檔）。新增 `solverCheckpointGraceMs`（`eval-current` 240000 ms；檢查點 presented 後與呼叫數寬限先到者進 closure；`post_compaction` 牆鐘只在 `model.call` 准入判定，避免同批平行工具造成不可逆收束）、`roleReasoningTimeoutMs`（`eval-current` 僅 `recovery-critic` 120000 ms；host watchdog 於 stream_activity／checkDetailed／timingReason 一致套用）、知識漏斗 `delivered`／`read` 統一排除七個非求解角色；補 `grace_remaining_min` 投影、schema／loader／launch 透傳、文件與契約測試。設計與審計見 `.devloop/checkpoint-watchdog-fix-20261228/`。
 - **驗收**：Opus 5.6 High 實作前（三輪至 APPROVE）與實作後審計 `APPROVE`；主控 `npm run check` 108 檔／4,530 項全過（首次 devloop-write-verify 計時 flake，單檔重跑 25/25 過）、`devloop index --check`、`devloop leak-scan`、`git diff --check` 通過。未 push。
-- **下一步**：依常設授權建新受審四題復測批（25m／3M、2 並發、每題 1 次；`Fileury` 需 `--service-override Fileury=target:8081`），批後核對結構化結果、更新題庫與本交接並 commit；新實質修復通過審計，gate 4 已可續批。
+- **批次**：`eval-pi-web-20261228-watchdog-4web-25m`（受審 `c1e2f11d`；25m／3M；2 並發；四題各 1 次；快照與 `post-fix-verify.py check` PASS；清理完成）。四題 0 解出、0 提交、無 provider／engine 錯誤，gate 4 熔斷停批：`wee1` `run_49bc0945`（deadline，141 calls，1,333,380 tokens；checkpoint_grace_exhausted 1、time_reserve 1；funnel delivered 2、read 0）；`Fileury` `run_15144659`（time_exhausted，128 calls，775,028 tokens；checkpoint_grace_exhausted 1／elapsed 304.6s、time_reserve 1；funnel delivered 2、read 0）；`MHGA` `run_a065237c`（time_exhausted，144 calls，848,874 tokens；recovery-critic reasoning_timeout 121.6s 隔離 1；checkpoint_grace_exhausted 1、time_reserve 1；funnel delivered 2、read 0）；`next-challenge` `run_36d3f3a9`（time_exhausted，99 calls，617,269 tokens；recovery-critic reasoning_timeout 123.4s 隔離 1；checkpoint_grace_exhausted 1／elapsed 311.5s、time_reserve 1；funnel suggested 6、delivered 4、read 3）。合計 3,574,551 observable tokens。四題皆未形成 candidate／提交；修復機制已曝露但未改變本批判決。gate 4 熔斷，暫不開新批、不重跑；下一步先做離線 Step 0 或由使用者裁決（模型／預算／能力邊界）。
 
 ## 本輪 protocolfix 復測批（2026-12-28）
 
