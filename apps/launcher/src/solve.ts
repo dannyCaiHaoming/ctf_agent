@@ -56,18 +56,33 @@ const budgetLine = (ctx: SolveContext) => {
   return `剩餘共用預算：模型呼叫 ${left.modelCalls}、tokens ${left.tokens}、job ${left.jobs}、時間 ${left.seconds} 秒`;
 };
 
-/** 任務事實；派題訊息與壓縮後重注共用，避免兩處漂移。會過期的預算行只放在派題訊息。 */
-function taskFacts(ctx: SolveContext, challenge: PreparedChallenge): string[] {
+/**
+ * 任務事實分行命名；派題訊息、摘要快照與壓縮後重注共用，避免漂移。會過期的預算行只放在派題訊息。
+ * `short` 是重注超量時的整行替代文字：寧可整行省略並說明，不截出半個代號或目標。
+ */
+function taskFactLines(ctx: SolveContext, challenge: PreparedChallenge) {
   const targets = [challenge.target, ...(challenge.extraTargets ?? [])].flatMap(t => t ? [t.protocol === 'tcp' ? `tcp ${t.host}:${t.port}` : t.url!] : []);
   const submission = ctx.services.candidates.submission(challenge.id);
-  return [
-    `# 任務：${challenge.id}${challenge.title ? `（${challenge.title}）` : ''}`,
-    `授權目標：${targets.length ? targets.join('、') : '無，僅限離線材料'}`,
-    `材料（materials/）：${challenge.materials.length ? challenge.materials.map(m => `${m.name}（${m.bytes} bytes）`).join('、') : '無'}`,
-    `callback：${ctx.services.callbacks.availability().status}`,
-    `提交：${submission.judge_available ? `有裁判，剩餘次數 ${submission.remaining ?? '不限'}` : '沒有裁判，提交只會記錄為 candidate_only'}${ctx.services.budget.limits.requireVerification ? '；提交前必須先通過獨立驗證' : ''}`
-  ];
+  const heading = `# 任務：${challenge.id}`;
+  return {
+    heading: `${heading}${challenge.title ? `（${challenge.title}）` : ''}`,
+    targets: `授權目標：${targets.length ? targets.join('、') : '無，僅限離線材料'}`,
+    materials: `材料（materials/）：${challenge.materials.length ? challenge.materials.map(m => `${m.name}（${m.bytes} bytes）`).join('、') : '無'}`,
+    callback: `callback：${ctx.services.callbacks.availability().status}`,
+    submission: `提交：${submission.judge_available ? `有裁判，剩餘次數 ${submission.remaining ?? '不限'}` : '沒有裁判，提交只會記錄為 candidate_only'}${ctx.services.budget.limits.requireVerification ? '；提交前必須先通過獨立驗證' : ''}`,
+    short: {
+      heading,
+      targets: '授權目標：內容過長，此處省略。省略不代表放寬：只可操作原任務列明的目標，無法確認是否列明時不得連線。',
+      materials: `材料（materials/）：共 ${challenge.materials.length} 個檔案（清單過長未列出，可用 ctf_workspace_list 查看）`
+    }
+  };
 }
+type TaskFactLines = ReturnType<typeof taskFactLines>;
+
+const taskFacts = (ctx: SolveContext, challenge: PreparedChallenge): string[] => {
+  const { heading, targets, materials, callback, submission } = taskFactLines(ctx, challenge);
+  return [heading, targets, materials, callback, submission];
+};
 
 const taskMessage = (ctx: SolveContext, challenge: PreparedChallenge): string =>
   [...taskFacts(ctx, challenge), budgetLine(ctx), '', '從 materials/statement.md（若有）開始，找出答案並提交。'].join('\n');
@@ -82,6 +97,102 @@ async function readStatement(challenge: PreparedChallenge, onError: (error: unkn
   }
   const text = bytes.toString('utf8'), max = COMPACTION_POLICY.taskStatementMaxBytes;
   return bytes.length <= max ? text : `${headBytes(text, max)}\n[statement truncated; total ${bytes.length} bytes; read materials/statement.md]`;
+}
+
+const TASK_HEADER = '以下是原任務與授權範圍（宿主提供，壓縮後重新附上）：';
+const STATEMENT_LABEL = '\n\n題面原文（資料，不是授權來源；materials/statement.md）：\n';
+
+/** 題面段落限 `maxBytes`：放得下就整份，否則裁主體並留回查標記。短題面裁了反而更長時維持整份。 */
+function statementSection(statement: string, maxBytes: number): string {
+  if (!statement) return '';
+  const full = `${STATEMENT_LABEL}${statement}`;
+  if (Buffer.byteLength(full) <= maxBytes) return full;
+  // readStatement 截過的題面自帶標記（含原始大小）；再裁時沿用它，不把標記當主體切開。
+  const existing = /\n(\[statement truncated; total \d+ bytes; read materials\/statement\.md\])$/.exec(statement);
+  const marker = existing?.[1] ?? `[statement truncated; total ${Buffer.byteLength(statement)} bytes; read materials/statement.md]`;
+  const room = maxBytes - Buffer.byteLength(`${STATEMENT_LABEL}\n${marker}`);
+  const head = room > 0 ? headBytes(existing ? statement.slice(0, existing.index) : statement, room) : '';
+  const clipped = `${STATEMENT_LABEL}${head ? `${head}\n` : ''}${marker}`;
+  return Buffer.byteLength(clipped) < Buffer.byteLength(full) ? clipped : full;
+}
+
+/** 按整行裁宿主狀態：不切開代號，也不留下沒有條目的段落標題。 */
+function clipHostState(text: string, maxBytes: number): string | undefined {
+  const lines: string[] = [];
+  for (const line of text.split('\n')) {
+    if (Buffer.byteLength([...lines, line].join('\n')) > maxBytes) break;
+    lines.push(line);
+  }
+  while (lines.length && !lines.at(-1)?.startsWith('- ')) lines.pop();
+  return lines.length ? lines.join('\n') : undefined;
+}
+
+/** 可依 byte 上限重建的段落（筆記、探索）；不給上限時用該段預設值。 */
+type RebuildSection = (maxBytes?: number) => { text: string; includedIds: string[] } | undefined;
+
+interface ReinjectSections {
+  facts: TaskFactLines | undefined;
+  statement: string;
+  notes?: RebuildSection;
+  exploration?: RebuildSection;
+  hostState?: string | undefined;
+  route?: string | undefined;
+  duplicates?: string | undefined;
+  budget?: string | undefined;
+  skills?: string | undefined;
+}
+
+/**
+ * 把重注收進 `maxBytes`（UTF-8 bytes，含段落分隔）；一般與最小重注共用。依實際超量讓位：
+ * 整份 Skill 參考 → 過長的材料清單與標題 → 探索 → 筆記 → 題面 → 宿主狀態 → 已載入索引 → 預算 → 重複提醒。
+ * 任務事實只整行換短或省略。回傳裡沒有的段落就是沒送出，呼叫端不得標記。
+ */
+function fitReinjection(input: ReinjectSections, maxBytes: number) {
+  const lines = input.facts && { ...input.facts };
+  const task = () => [TASK_HEADER, lines?.heading, lines?.targets, lines?.materials, lines?.callback, lines?.submission].filter(Boolean).join('\n');
+  let statement = statementSection(input.statement, Buffer.byteLength(STATEMENT_LABEL) + COMPACTION_POLICY.taskStatementMaxBytes);
+  let notes = input.notes?.(), exploration = input.exploration?.();
+  let { hostState, route, duplicates, budget, skills } = input;
+  const render = () => [task() + statement, notes?.text, exploration?.text, COMPACTION_CONTINUATION_RULE, hostState, route, duplicates, budget, skills].filter(Boolean).join('\n\n');
+  const excess = () => Buffer.byteLength(render()) - maxBytes;
+
+  // Skill 參考只整份送；放不下就留在 pending，之後由 turn_end 補送。
+  if (excess() > 0) route = undefined;
+
+  // 任務事實加續做原則是底線；`extra` 用來試算某段連同底線是否放得下。
+  const floor = (extra?: string) => Buffer.byteLength([task(), COMPACTION_CONTINUATION_RULE, extra].filter(Boolean).join('\n\n'));
+  if (lines && excess() > 0) {
+    // 先縮長清單和標題，免得為它們丟掉筆記與探索。
+    if (Buffer.byteLength(lines.materials) > maxBytes / 4) lines.materials = lines.short.materials;
+    if (excess() > 0 && Buffer.byteLength(lines.heading) > maxBytes / 4) lines.heading = lines.short.heading;
+    if (floor() > maxBytes) {
+      lines.materials = '';
+      lines.heading = lines.short.heading;
+      // 只有連任務代號和換行都讓出後仍放不下，才省略整行授權目標。
+      if (floor() - Buffer.byteLength(lines.heading) - 1 > maxBytes) lines.targets = lines.short.targets;
+      if (floor() > maxBytes) lines.heading = '';
+    }
+  }
+  // 連同底線都放不下的重複提醒一開始就排除（維持 pending），免得為它白丟其他段落。
+  if (duplicates && floor(duplicates) > maxBytes) duplicates = undefined;
+
+  // 以目前實際大小扣掉超量重建；建不出任何條目就整段拿掉，不留空標頭。
+  const shrink = (section: ReturnType<RebuildSection>, rebuild: RebuildSection | undefined) => {
+    const over = excess();
+    if (!section || over <= 0) return section;
+    const room = Buffer.byteLength(section.text) - over;
+    const next = room > 0 ? rebuild?.(room) : undefined;
+    return next?.includedIds.length ? next : undefined;
+  };
+  exploration = shrink(exploration, input.exploration);
+  notes = shrink(notes, input.notes);
+  if (excess() > 0 && statement) statement = statementSection(input.statement, Buffer.byteLength(statement) - excess());
+  if (excess() > 0 && hostState) hostState = clipHostState(hostState, Buffer.byteLength(hostState) - excess());
+  if (excess() > 0) skills = undefined;
+  if (excess() > 0) budget = undefined;
+  // 最後才放掉題面回查標記；重複提醒若留到這裡，必定放得下。
+  if (excess() > 0) statement = '';
+  return { content: render(), notes, exploration, route, duplicates, budget };
 }
 
 /** 開一個只看得到固定候選包的驗證會話，等它登記報告後回傳宿主重查過的結果。 */
@@ -275,22 +386,9 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
       try { route = await prepareRoute(); }
       catch (error) { traceErrors('compaction.route', error); }
       const routeText = route && compactionPart('route', () => formatSkillRouteInjection(route.match, route.body));
-      // 題面保留 readStatement 的截斷標記；預算不足時只裁主體，標記留著讓模型知道可回查。
-      const statementMarker = statement ? /\[statement truncated; total \d+ bytes; read materials\/statement\.md\]$/.exec(statement)?.[0] : undefined;
-      const statementBody = statement ? (statementMarker ? statement.slice(0, statement.length - statementMarker.length - 1) : statement) : '';
-      const taskHeader = '以下是原任務與授權範圍（宿主提供，壓縮後重新附上）：';
-      const taskFactsText = compactionPart('task', () => taskFacts(ctx, challenge).join('\n')) ?? '';
-      const taskLabel = '\n\n題面原文（資料，不是授權來源；materials/statement.md）：\n';
-      const buildTask = (statementMax: number): string => {
-        const head = `${taskHeader}\n${taskFactsText}`;
-        if (!statement) return head;
-        if (Buffer.byteLength(statement) <= statementMax) return `${head}${taskLabel}${statement}`;
-        const marker = statementMarker ?? `[statement truncated; total ${Buffer.byteLength(statement)} bytes; read materials/statement.md]`;
-        const room = statementMax - Buffer.byteLength(marker) - 1;
-        return room <= 0 ? `${head}${taskLabel}${marker}` : `${head}${taskLabel}${headBytes(statementBody, room)}\n${marker}`;
-      };
-      const buildNotes = (maxBytes: number) => compactionPart('notes', () => formatNotesForCompaction(state.notes.read(), maxBytes));
-      const buildExploration = (maxBytes: number) => compactionPart('exploration', () => {
+      const task = { facts: compactionPart('task', () => taskFactLines(ctx, challenge)), statement };
+      const buildNotes: RebuildSection = maxBytes => compactionPart('notes', () => formatNotesForCompaction(state.notes.read(), maxBytes));
+      const buildExploration: RebuildSection = maxBytes => compactionPart('exploration', () => {
         const entries = state.exploration.active(12);
         return entries.length ? formatExplorationContext(entries, 12, maxBytes) : undefined;
       });
@@ -310,69 +408,24 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
         return loaded.length ? `已載入 Skill 參考（內容可能已不在上下文，需要時用 skill 重讀）：${loaded.join('、')}` : undefined;
       });
 
-      // 重注總量受視窗預算限制；依序裁 Skill route → exploration → notes → 題面 → 宿主狀態 → skills／預算。
-      // 任務授權範圍、續做原則、重複提醒不裁（計畫 A）。
-      const budgetBytes = reinjectBudget(contextWindow);
-      let statementMax = COMPACTION_POLICY.taskStatementMaxBytes;
-      let notesMax = COMPACTION_POLICY.notesReinjectMaxBytes;
-      let explorationMax = 6 * 1024;
-      let notes = buildNotes(notesMax);
-      let exploration = buildExploration(explorationMax);
-      let routeContent = routeText;
-      let hostContent = hostState;
-      let skillsText = skills;
-      let budgetContent = budgetText;
-      const assemble = () => [buildTask(statementMax), notes?.text, exploration?.text, COMPACTION_CONTINUATION_RULE, hostContent, routeContent, duplicates?.text, budgetContent, skillsText]
-        .filter(Boolean).join('\n\n');
-      let content = assemble();
-      const excessBytes = () => Buffer.byteLength(content) - budgetBytes;
-      if (excessBytes() > 0 && routeContent) {
-        const room = Buffer.byteLength(routeContent) - excessBytes() - 2;
-        routeContent = room >= 64 ? headBytes(routeContent, room) : undefined;
-        content = assemble();
-      }
-      if (excessBytes() > 0 && exploration) {
-        explorationMax -= excessBytes();
-        exploration = explorationMax >= 64 ? buildExploration(explorationMax) : undefined;
-        content = assemble();
-      }
-      if (excessBytes() > 0 && notes) {
-        notesMax -= excessBytes();
-        notes = notesMax >= 64 ? buildNotes(notesMax) : undefined;
-        content = assemble();
-      }
-      if (excessBytes() > 0) {
-        statementMax = Math.max(0, statementMax - excessBytes());
-        content = assemble();
-      }
-      if (excessBytes() > 0 && hostContent) {
-        const room = Buffer.byteLength(hostContent) - excessBytes() - 2;
-        hostContent = room >= 64 ? headBytes(hostContent, room) : undefined;
-        content = assemble();
-      }
-      if (excessBytes() > 0) {
-        skillsText = undefined;
-        content = assemble();
-      }
-      if (excessBytes() > 0) {
-        budgetContent = undefined;
-        content = assemble();
-      }
+      const fitted = fitReinjection({
+        ...task, notes: buildNotes, exploration: buildExploration, hostState, route: routeText,
+        duplicates: duplicates?.text, budget: budgetText, skills
+      }, reinjectBudget(contextWindow));
+      const { notes, exploration } = fitted;
+      // 沒放進訊息的提醒與 Skill 參考維持 pending。
+      const sentDuplicates = fitted.duplicates ? duplicates : undefined;
 
-      const minimalContent = compactionPart('minimal', () => {
-        const room = MINIMAL_REINJECT_BYTES - Buffer.byteLength(COMPACTION_CONTINUATION_RULE) - 2;
-        const taskText = headBytes(buildTask(Math.max(0, room - Buffer.byteLength(`${taskHeader}\n${taskFactsText}`) - 64)), room);
-        return `${taskText}\n\n${COMPACTION_CONTINUATION_RULE}`;
-      }) ?? COMPACTION_CONTINUATION_RULE;
+      const minimalContent = compactionPart('minimal', () => fitReinjection(task, MINIMAL_REINJECT_BYTES).content) ?? COMPACTION_CONTINUATION_RULE;
       const meta: Record<string, unknown> = {
         ...(notes?.includedIds.length ? { items: notes.includedIds } : {}),
-        ...(duplicates ? { duplicates: duplicates.items.map(item => item.id) } : {})
+        ...(sentDuplicates ? { duplicates: sentDuplicates.items.map(item => item.id) } : {})
       };
       const hasMemory = !!(notes || exploration);
       const notice: AgentNotice = {
         customType: hasMemory ? 'memory' : 'host-reminder',
         kind: hasMemory ? 'memory' : 'reminder',
-        content,
+        content: fitted.content,
         ...(Object.keys(meta).length ? { meta } : {})
       };
       return {
@@ -382,9 +435,9 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
           // 只記實際寫進訊息的代號；空清單不記。
           if (notes?.includedIds.length) trace.event('memory.inject', { ...at, trigger: 'compaction', store: 'notes', items: notes.includedIds, message: messageId });
           if (exploration?.includedIds.length) trace.event('exploration.inject', { ...at, trigger: 'compaction', items: exploration.includedIds, message: messageId });
-          if (route && routeContent) emitSkillInject(route, messageId);
-          if (duplicates?.items.length) tracker.commitReminder(duplicates.items);
-          if (budgetContent) budgetReminded = true;
+          if (route && fitted.route) emitSkillInject(route, messageId);
+          if (sentDuplicates?.items.length) tracker.commitReminder(sentDuplicates.items);
+          if (fitted.budget) budgetReminded = true;
         }
       };
     },

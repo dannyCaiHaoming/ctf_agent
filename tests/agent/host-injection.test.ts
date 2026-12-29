@@ -36,6 +36,8 @@ it('context 餘量不足時 turn_end 不送 entries，pending 保留到壓縮後
         usage: { prompt_tokens: 11_990, completion_tokens: 20 }
       };
     }
+    // 重注也放不下整份參考，留到下一個有餘量的工具回合。
+    if (reads === 2) return { ...call('ctf_workspace_list', { path: 'materials' }), usage: { prompt_tokens: 3_000, completion_tokens: 20 } };
     return { text: '收到注入後停止。' };
   }, LARGE_FINGERPRINT_MATERIAL, { model: { contextWindow: 16_000, maxTokens: 1000 }, budget: { maxToolJobs: 20 } });
   expect(result.status).toBe('completed');
@@ -45,14 +47,16 @@ it('context 餘量不足時 turn_end 不送 entries，pending 保留到壓縮後
   expect(firstCompaction).toBeTruthy();
 
   // 餘量不足時不可先把 route 當成 turn_end entry 送出。
-  expect(view.events.filter(event => event.type === 'message.sent' && event.kind === 'skill-route')).toHaveLength(0);
+  const routes = view.events.filter(event => event.type === 'message.sent' && event.kind === 'skill-route');
+  expect(routes).toHaveLength(1);
+  expect(routes[0]!.seq).toBeGreaterThan(firstCompaction!.seq);
   const injects = view.events.filter(event => event.type === 'retrieval.inject' && event.trigger === 'tool_fingerprint');
   expect(injects).toHaveLength(1);
   expect(injects[0]!.seq).toBeGreaterThan(firstCompaction!.seq);
   expect(injects[0]!.message).toEqual(expect.any(String));
   const delivered = view.events.find(event => event.type === 'message.delivered' && event.message === injects[0]!.message);
   expect(delivered).toBeTruthy();
-  expect(Number(delivered!.request)).toBeGreaterThanOrEqual(Number(compactions[0]!.nextRequest));
+  expect(Number(delivered!.request)).toBeGreaterThan(Number(compactions[0]!.nextRequest));
   expect(JSON.stringify(received[Number(delivered!.request) - 1]!.body.messages)).toContain('### web-cve-playbook/references/cve-js-node.md');
 });
 

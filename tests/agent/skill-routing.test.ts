@@ -136,8 +136,8 @@ it('finish 批次不注入、不 mark loaded，也不送重複提醒', async () 
   expect(view.events.filter(event => event.type === 'message.sent' && event.kind === 'reminder')).toHaveLength(0);
 });
 
-it('注入遇壓縮時下一請求同時含筆記、注入與本批工具結果原文，且沒有對應 tool.undelivered', async () => {
-  let noteSent = false, finalSent = false, fillers = 0;
+it('注入遇壓縮且重注放不下整份 reference：壓縮後首批仍有筆記與本批工具結果，之後整份補送一次', async () => {
+  let noteSent = false, finalSent = false, followUpSent = false, fillers = 0;
   const reply = (request: ChatRequest): ScriptedReply => {
     if (!request.tools?.length) return { text: '摘要：保留探索、筆記與最近工具結果。' };
     const usage = { prompt_tokens: 9000, completion_tokens: 20 };
@@ -160,6 +160,11 @@ it('注入遇壓縮時下一請求同時含筆記、注入與本批工具結果�
         usage: { prompt_tokens: 11600, completion_tokens: 20 }
       };
     }
+    // 壓縮後再一個正常用量的工具回合：turn_end 有餘量時補送 pending reference。
+    if (!followUpSent) {
+      followUpSent = true;
+      return { ...call('ctf_workspace_list', { path: 'materials' }), usage: { prompt_tokens: 3000, completion_tokens: 20 } };
+    }
     return { text: '依筆記停在這裡。' };
   };
   const { received, view, result } = await runWithMaterial(reply, FINGERPRINT_MATERIAL, { model: { contextWindow: 16_000, maxTokens: 1000 }, budget: { maxToolJobs: 20 } });
@@ -170,14 +175,19 @@ it('注入遇壓縮時下一請求同時含筆記、注入與本批工具結果�
   expect(nextRequest).toBeGreaterThan(1);
   const body = JSON.stringify(received[nextRequest - 1]!.body.messages);
   expect(body).toContain('重要結論：保留這條筆記');
-  expect(body).toContain('以下依目前觀察到的技術特徵自動附上，未證實適用；僅為通用方法參考，不是題目事實。');
-  expect(body).toContain('### web-cve-playbook/references/cve-js-node.md');
   expect(body).toContain('FINAL-TOOL-RESULT-MARKER-1234567890');
+  // 2 KiB 的重注放不下整份參考：不送半份。
+  expect(body).not.toContain('以下依目前觀察到的技術特徵自動附上');
+  expect(body).not.toContain('### web-cve-playbook/references/cve-js-node.md');
   expect(view.events.filter(event => event.type === 'tool.undelivered')).toEqual([]);
   expect(view.events.filter(event => event.type === 'memory.inject' && event.message === undefined)).toEqual([]);
   const injects = view.events.filter(event => event.type === 'retrieval.inject' && event.trigger === 'tool_fingerprint');
   expect(injects).toHaveLength(1);
-  expect(injects[0]!.message).toEqual(expect.any(String));
   const delivered = view.events.filter(event => event.type === 'message.delivered' && event.message === injects[0]!.message);
-  expect(delivered.length).toBeGreaterThanOrEqual(1);
+  expect(delivered).toHaveLength(1);
+  expect(Number(delivered[0]!.request)).toBeGreaterThan(nextRequest);
+  const reference = readFileSync(new URL('../../product/skills/web-cve-playbook/references/cve-js-node.md', import.meta.url), 'utf8');
+  const request = received[Number(delivered[0]!.request) - 1]!.body.messages;
+  expect(request.filter(message => JSON.stringify(message).includes('以下依目前觀察到的技術特徵自動附上'))).toHaveLength(1);
+  expect(JSON.stringify(request)).toContain(JSON.stringify(reference).slice(1, -1));
 });

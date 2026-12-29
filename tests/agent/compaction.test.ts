@@ -4,6 +4,7 @@ import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { expect, it, vi } from 'vitest';
 import { computeCompactionSettings, reinjectBudget } from '../../apps/launcher/src/compaction.js';
 import { ExplorationLedger } from '../../apps/launcher/src/exploration.js';
+import { startLocalTarget } from '../../fixtures/local-target/src/server.js';
 import { solvingModel } from '../../fixtures/offline-task.js';
 import { lastResult, systemText, type ChatRequest, type ReceivedRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
 import { RunView } from '../../scripts/trace.js';
@@ -42,7 +43,7 @@ const expectTask = (body: string) => {
 
 async function challengeList(entry: Record<string, unknown>, numbers = '1 2 3\n'): Promise<string> {
   const directory = temp.tempDir('compaction-challenges-'), path = join(directory, 'challenges.json');
-  await writeFile(join(directory, 'numbers.txt'), numbers);
+  for (const name of (entry.materials as string[] | undefined) ?? ['numbers.txt']) await writeFile(join(directory, name), numbers);
   await writeFile(path, JSON.stringify({ challenges: [{ id: 'offline-sum', title: '整數加總', materials: ['numbers.txt'], ...entry }] }));
   return path;
 }
@@ -239,6 +240,7 @@ it('其他宿主區段拋錯時，任務仍進摘要輸入與壓縮後重注', a
 
 it.each([
   ['沒有題面', {}],
+  ['題面超過重注上限', { statement: `答案格式為 sum=<總和>。${'z'.repeat(2_000)}` }],
   ['題面超過 8 KiB', { statement: `答案格式為 sum=<總和>。${'z'.repeat(20_000)}` }]
 ])('%s：任務照樣重注', async (_, entry) => {
   const { view, received, result } = await offlineRun(temp, script([work(1), work(2), work(3), work(4, 15_000)], () => ({ text: 'CTF-SUMMARY' })),
@@ -249,6 +251,7 @@ it.each([
   expect(body).toContain('以下是原任務與授權範圍');
   expect(body).toContain('授權目標：無，僅限離線材料');
   expect(body).toContain('提交：有裁判，剩餘次數 3');
+  expect(Buffer.byteLength(mergedReinject(received, compaction!.nextRequest))).toBeLessThanOrEqual(2 * 1024);
   if ('statement' in entry) {
     expect(body).toContain(`[statement truncated; total ${Buffer.byteLength(entry.statement)} bytes; read materials/statement.md]`);
     expect(body).not.toContain('z'.repeat(8_192));
@@ -454,17 +457,18 @@ it('16k 視窗：重注受 2 KiB 預算限制，先裁掉 Skill route，保留�
   expect(Buffer.byteLength(merged)).toBeLessThanOrEqual(2 * 1024);
   expect(merged).toContain('授權目標：無，僅限離線材料');
   expect(merged).toContain('續做原則：');
-  expect(merged).not.toContain('web-cve-playbook/references/cve-js-node.md');
+  // 壓縮前已送過的參考只可出現在已載入索引。
+  expect(merged.split('\n').filter(line => !line.startsWith('已載入 Skill 參考')).join('\n')).not.toContain('web-cve-playbook/references/cve-js-node.md');
   expect(merged).not.toContain('高頻 Web CVE 排查');
 });
 
-it('128k 視窗：重注預算足夠時保留 Skill route 與全部筆記', async () => {
+it('128k 視窗：重注預算足夠時保留已載入 Skill 索引與全部筆記', async () => {
   const { view, received, result } = await compactWithRouteAndNotes(128_000);
   expect(result.status).toBe('completed');
   const [compaction] = view.compactions() as Record<string, any>[];
   const merged = mergedReinject(received, compaction!.nextRequest);
   expect(Buffer.byteLength(merged)).toBeLessThanOrEqual(reinjectBudget(128_000));
-  expect(merged).toContain('web-cve-playbook/references/cve-js-node.md');
+  expect(merged).toMatch(/已載入 Skill 參考.*web-cve-playbook\/references\/cve-js-node\.md/);
   for (const marker of ['NOTE-1', 'NOTE-2', 'NOTE-3', 'NOTE-4']) expect(merged).toContain(marker);
 });
 
@@ -484,6 +488,43 @@ it('重注 headroom 不足時改送最小重注、記 compaction.headroom，且�
   expect(body).not.toContain('NOTE-MARK');
   expect(body).not.toContain('這是你自己寫的有效筆記');
   expect(view.events.filter(e => e.type === 'memory.inject')).toEqual([]);
+});
+
+it.each([
+  ['一般重注', 'CTF-SUMMARY'],
+  ['最小重注', `BIG ${'S'.repeat(40_000)}`]
+])('長材料清單與超長標題：%s限 2 KiB，整行精簡後保留授權與提交限制', async (kind, summary) => {
+  const materials = Array.from({ length: 55 }, (_, i) => `sample-${i}.txt`);
+  const turns = [call('ctf_note_write', { kind: 'fact', text: 'NOTE-MARK' }, filler(8_000)), work(2), work(3, 15_000)];
+  const { view, received, result } = await offlineRun(temp, script(turns, () => ({ text: summary })),
+    { model: SMALL, budget: { requireVerification: true }, profile: { challenges: await challengeList({ title: '長標題'.repeat(200), materials }) } });
+  expect(result.status).toBe('completed');
+  const merged = mergedReinject(received, (view.compactions() as Record<string, any>[])[0]!.nextRequest);
+  expect(Buffer.byteLength(merged)).toBeLessThanOrEqual(2 * 1024);
+  expect(merged).toContain('# 任務：offline-sum\n授權目標：無，僅限離線材料\n材料（materials/）：共 55 個檔案');
+  expect(merged).toContain('提交：有裁判，剩餘次數 3；提交前必須先通過獨立驗證');
+  expect(merged).toContain('續做原則：');
+  // 先精簡長行，一般重注不必為它們丟掉筆記。
+  expect(merged.includes('NOTE-MARK')).toBe(kind === '一般重注');
+});
+
+it.each([
+  ['一般重注', 'CTF-SUMMARY'],
+  ['最小重注', `BIG ${'S'.repeat(40_000)}`]
+])('超長授權目標：%s限 2 KiB，整行明示省略而非截出半個目標', async (kind, summary) => {
+  const target = await startLocalTarget();
+  temp.register(() => target.close());
+  const turns = [call('ctf_note_write', { kind: 'fact', text: 'NOTE-MARK' }, filler(8_000)), work(2), work(3, 15_000)];
+  const { view, received, result } = await offlineRun(temp, script(turns, () => ({ text: summary })),
+    { model: SMALL, budget: { requireVerification: true }, profile: { challenges: await challengeList({ materials: [], target: { protocol: 'http', url: `${target.url}/${'a'.repeat(3_000)}` } }) } });
+  expect(result.status).toBe('completed');
+  const merged = mergedReinject(received, (view.compactions() as Record<string, any>[])[0]!.nextRequest);
+  expect(Buffer.byteLength(merged)).toBeLessThanOrEqual(2 * 1024);
+  expect(merged).not.toContain('aaaa');
+  expect(merged).toContain('授權目標：內容過長，此處省略。省略不代表放寬：只可操作原任務列明的目標，無法確認是否列明時不得連線。');
+  expect(merged).toContain('提交：有裁判，剩餘次數 3；提交前必須先通過獨立驗證');
+  expect(merged).toContain('續做原則：');
+  expect(merged.includes('NOTE-MARK')).toBe(kind === '一般重注');
 });
 
 it('壓縮後重注帶已發布 ref、執行中 job 與已寫檔', async () => {
