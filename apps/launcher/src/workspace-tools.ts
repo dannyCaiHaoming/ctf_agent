@@ -13,9 +13,6 @@ const rootKeys = { materials: 'materialsDir', work: 'workDir', published: 'publi
 export const WORKSPACE_ROOTS = ['materials', 'work', 'published'];
 /** Read-only root present only when the roots carry `callbacksDir`. */
 export const CALLBACKS_ROOT = 'callbacks';
-/** 宿主寫入 solver work/ 根的回查索引快取。list／遞迴 search 略過它，結果才不隨索引更新改變；直接讀取照常。 */
-export const CONTEXT_INDEX_NAME = '.ctf-context.json';
-export const CONTEXT_INDEX_PATH = `work/${CONTEXT_INDEX_NAME}`;
 /** Root names available for these roots: the three fixed roots plus `callbacks` when configured. */
 export function workspaceRootNames(roots: WorkspaceRoots): string[] {
   return typeof roots?.callbacksDir === 'string' ? [...WORKSPACE_ROOTS, CALLBACKS_ROOT] : [...WORKSPACE_ROOTS];
@@ -121,10 +118,9 @@ export async function listWorkspace(root: WorkspaceRoots, args: Record<string, u
   const { abs, details } = await walk(realRoot, segments.slice(1), false);
   if (!details?.isDirectory()) refuse('workspace path');
   await assertInside(realRoot, abs);
-  const path = segments.join('/');
-  const dirents = (await readdir(abs, { withFileTypes: true })).filter(d => `${path}/${d.name}` !== CONTEXT_INDEX_PATH).sort(byName);
+  const dirents = (await readdir(abs, { withFileTypes: true })).sort(byName);
   const entries = await Promise.all(dirents.slice(0, LIST_LIMIT).map(d => describeEntry(abs, d.name, d)));
-  return { path, entries, truncated: dirents.length > LIST_LIMIT };
+  return { path: segments.join('/'), entries, truncated: dirents.length > LIST_LIMIT };
 }
 
 /** walk → 普通檔案 → assertInside 的固定順序；回傳前已確認路徑未逃出 realRoot。 */
@@ -393,12 +389,7 @@ export async function searchWorkspace(root: WorkspaceRoots, args: Record<string,
   }
   async function collectRoot(name: string, abs: string, realRoot: string) {
     const found: string[] = []; await collectFiles(abs, found);
-    for (const file of found) {
-      const path = [name, relative(realRoot, file).split(sep).join('/')].filter(Boolean).join('/');
-      // 只在遞迴收集時略過宿主索引；指名該檔（abs 即該檔）仍可搜。
-      if (path === CONTEXT_INDEX_PATH && file !== abs) continue;
-      files.push(file); virtualFiles.set(file, path);
-    }
+    for (const file of found) { files.push(file); virtualFiles.set(file, [name, relative(realRoot, file).split(sep).join('/')].filter(Boolean).join('/')); }
   }
   let scope: string;
   if (args.path === undefined || args.path === null) {

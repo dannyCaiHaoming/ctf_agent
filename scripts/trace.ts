@@ -84,7 +84,7 @@ export class RunView {
       return {
         seq: e.seq, type: e.type, trigger: e.trigger, source: e.source, query: e.query ?? e.item ?? null,
         item: e.item ?? null, ruleId: e.ruleId ?? null, score: e.score ?? null, matchedTags: e.matchedTags ?? null,
-        sourceToolCalls: e.sourceToolCalls ?? null, bytes: e.bytes ?? null, message: e.message ?? null, reason: e.reason ?? null, replaced: e.replaced ?? null,
+        sourceToolCalls: e.sourceToolCalls ?? null, bytes: e.bytes ?? null, message: e.message ?? null, reason: e.reason ?? null,
         results: e.results ?? null, emptyReason: e.emptyReason ?? null, injectedInRequest: reached, injectedContent
       };
     }) : NONE;

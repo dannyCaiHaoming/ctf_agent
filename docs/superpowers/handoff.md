@@ -1,24 +1,32 @@
 ---
 spec_schema_version: 1
-spec_ids: [multi-model-dev-workflow, compaction-memory, solver-runtime-controls]
+spec_ids: [multi-model-dev-workflow]
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-29T19:54:54+09:00"
+updated_at: "2026-12-29T15:10:00+09:00"
 ---
 
 # 當前開發交接
 
-產品基準 `306b25e1`。單行程執行求解與獨立驗證，控制流和 trace 格式見[執行與紀錄](../development/run-lifecycle.md)。
+產品基準 `baf9af81`。單行程執行求解與獨立驗證，控制流和 trace 格式見[執行與紀錄](../development/run-lifecycle.md)。
 
-## 五項上下文效率優化（已實作，離線驗證）
+## Skill 路由與探索審計
 
-依 2026-12-29 真實 run 檢討實作五項；設計見[壓縮與記憶](designs/launcher/compaction-memory.md)與[Skill 路由與並行邊界](designs/launcher/solver-runtime-controls.md)。前置與實作後獨立審計皆由 Opus 5.6 High 完成並 APPROVE（其後主控僅追加非阻塞測試斷言與文件）；`npm run check` 29 檔 451 項、`debug:skill-routing` 33 例、反洩露掃描 0 命中與 `git diff --check` 均通過。僅離線 fixture／假模型驗證，真實模型效果未驗證。
+主控依前次四題分析補上兩項能力（未提交，工作樹變更含 10 個修改檔與 9 個新增檔）：
 
-- **Skill 路由升級**：`SkillRouter` 改為每題 3 個 active 名額、最多 2 次汰換；只有 priority 嚴格高於最低 active 才汰換，同 priority 不換、取最早注入者；被汰換者留在 `loadedSkills` 不再自動注入；新增 `deferredList()`、trace `retrieval.inject.replaced` 與 `scripts/trace.ts` 投影。填滿當下仍在 pending 的高優先匹配會保留並可續升級。
-- **探索工具退休**：移除 `ExplorationLedger`、`ctf_exploration_plan` 與 `ctf_exploration_result`；`ActionTracker`、`exploration.duplicate` 與提醒保留，並改依同批呼叫順序逐筆處理；舊 trace 的 exploration 事件仍可由 `RunView` 讀取；`product/agents/solver.md` 已移除相關指示。
-- **工具並行邊界**：`ctf_workspace_write`、`ctf_job_run`、`ctf_job_cancel`、`ctf_http_request`、`ctf_http_batch`、`ctf_callback_create`、`ctf_callback_close`、`ctf_artifact_publish`、`ctf_package_publish`（連同 verify／completion／verification_report）標為 sequential；`ctf_note_write` 與唯讀工具維持 parallel。`solver.md` 補上獨立唯讀查詢可同批並行的通用原則。不新增自訂並發佇列。
-- **回查索引與壓縮**：新增 `apps/launcher/src/context-index.ts`；solver 的 `work/.ctf-context.json`（0600、64 KiB、先去敏再截 label、只於 `onToolBatch` 落盤）記錄已讀檔案、job（最後觀察狀態）與 HTTP 回應；list／遞迴 search／Skill 掃描／readFiles 隔離該檔。`CompactionHostSnapshot` 改為 notes、readFiles、writtenFiles、jobs、httpResponses、publications、loadedSkills、deferredSkills；notes 證據前置並限佔行寬 1/3；toolResult 摘要輸入前標 `[tool=… id=…]`（N5 關閉）；壓縮後投影 6 KiB 回查索引並附完整索引位置，已載入 Skill 只列一處。不新增摘要欄名驗證。
-- **已知限制**：16k 小視窗下索引投影最多再加 6 KiB，可能加重 N1；容器與宿主同 uid，job 的 grep 輸出仍可能帶回索引內容造成少量 Skill 誤注入；索引更新會改變列出／遞迴搜尋 `work/` 的輸出，可能使這類重複操作指紋改變而少一次提醒。方案 B／C、N2／N3 未變。
-- **文件**：[執行與紀錄](../development/run-lifecycle.md)已同步工具排程、摘要輸入、回查索引與已知限制；`docs/superpowers/README.md` 加入兩份設計連結。
+- **宿主 Skill 路由**：`apps/launcher/src/skill-routing.ts` 以通用技術指紋（詞界、同觀察必要 tag）從工具結果白名單匹配既有 reference；每回合最多 1 份、每題最多 3 份、單檔 ≤20,480 bytes，與 `skill` 工具共用 `loadedSkills`，經 `turn_end` entries 或壓縮合併訊息注入並記 `retrieval.inject`／`retrieval.defer`；verifier 不注入。
+- **探索審計**：`apps/launcher/src/exploration.ts` 與 solver-only `ctf_exploration_plan`／`ctf_exploration_result`（每題 plan 上限 8、候選 3–5、active 含 refuted）；`ActionTracker` 以正規化參數＋完整結果摘要偵測重複操作，非阻擋提醒，跨壓縮改提示先寫 note；壓縮合併注入有效探索帳本（最新 12 筆/6 KiB，只記實際寫入的 id）。`turn_end` 先檢查 context 餘量，不足時 pending 留待壓縮或下一回合；finish 後不重注。
+- **驗收**：前後審計由獨立 Opus 5.6 High 完成，最終 APPROVE（期間修正 X1、A1-A3、B1-B2、路由詞界/JS 識別字誤觸發、inject items 與 budget 回歸測試）。`npm run check` 25 檔 386 項通過；`npm run debug:skill-routing` 33 例 PASS；`git diff --check` 乾淨。四類核心案例（Java 過濾反序列化、JNDI/JDBC/Hessian、RSC/Flight、HTTP parser＋寫檔）全數命中預期 reference，保留案例（PHP/模板/SQL/JWT/XXE/逆向/密碼學/鑑識）不誤中。
+- **未驗證／後續**：只做離線 fixture 與假模型驗證，未呼叫真實模型或連線題目；真實模型是否採用注入內容與解題率需另取授權。
+
+## 上下文壓縮方案 A
+
+使用者選定先做方案 A，已實作並通過實作後審計（Opus 5.6 High APPROVE）：
+
+- 新增 `apps/launcher/src/compaction.ts`：`computeCompactionSettings`（15% reserve、上限 32k、小視窗保底，16k 等價 4000/4000）、宿主快照（task、notes、exploration、writtenFiles、publications、loadedSkills）、CTF 固定欄名摘要 prompt（task/host-state/previous-summary 全額保留，僅對話頭尾截斷；custom_message 2000 字裁切）、回應白名單驗證。
+- `agent.ts`：solver 在 `session_before_compact` 以 `ctx.modelRegistry.complete`（同模型、thinking off、走 model-stream）產生摘要；verifier 走 Pi 預設；fallback/cancel 狀態、連續 2 次自訂失敗後轉 default、`compaction.end` 記 `source`/`fallbackReason`/`cancelReason`；壓縮期間 onResponse 不記 toolCall origin。
+- `solve.ts`：每次壓縮直接重注任務區塊（授權目標、提交限制、題面原文，題面標明資料非授權來源；statement 先讀一次、8 KiB 上限）與既有 notes/exploration/pending/loaded skills；分段落容錯。
+- 測試：`tests/tools/compaction.test.ts`（31）、`tests/agent/compaction.test.ts`（22），`npm run check` 27 檔 439 項全過；`debug:skill-routing` 33/33；`git diff --check` 乾淨。分析見 [context 壓縮策略分析](../analysis/2026-12-29-context-compaction-strategies-and-options.md)。
+- 非阻塞殘留（已記錄於 run-lifecycle/分析文件，暫延後）：N1 極小視窗＋長題面在最終回覆後反覆壓縮；N2 32k 以下摘要請求可能超窗後 fallback；N3 對話空間極小時仍可能送自訂摘要；N5 超長快照裁切可能先丟證據代號；方案 B（context hook 觀察折疊）與方案 C 尚未實作。
 
 ## 開發流程清理
 
@@ -27,4 +35,3 @@ updated_at: "2026-12-29T19:54:54+09:00"
 - [工作流設計](designs/workflow/multi-model-dev-workflow.md)記錄分工和決策。[歸檔索引](../archive.md)保存舊規格、批次與證據的原始版本。
 - 舊架構最後記錄的 `c1e2f11d` 批次已因四題均無提交、無解出而停批。接手時依[做題手冊](../multi-model-solving-workflow.md)的模式 C 先做離線核對，保留原計次與停點。舊版結果和未決項見歸檔提交的同路徑交接。本次不啟動真實執行。
 - 開發 Skill 入口為 `~/.codex/skills/fucxxx-codex-spec/SKILL.md`，各階段能力位於同一技能根。資料根為 `docs/superpowers/`。
-- 上下文壓縮調研與教材見[開發索引](README.md)。

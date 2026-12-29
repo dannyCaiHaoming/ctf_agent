@@ -1,8 +1,214 @@
 /**
- * 重複操作偵測：依工具參數正規化與完整結果摘要辨認重複，產生非阻擋提醒。
- * 只由 solver 接線；verifier 不建立、不寫入也不注入。
+ * 靜態探索審計：
+ * - ExplorationLedger：每題一份的計畫／結果帳本（狀態鏡像 Notes，只在本 run 有效）。
+ * - ActionTracker：依工具參數正規化與完整結果摘要偵測重複操作，產生非阻擋提醒。
+ * 兩者都只由 solver 接線；verifier 不建立、不寫入也不注入。
  */
 import { createHash } from 'node:crypto';
+
+/** 探索工具與帳本的固定拒絕碼；tools.ts 會轉成模型可見的 denied。 */
+export class ExplorationRefused extends Error {
+  constructor(readonly code: string) { super(code); }
+}
+
+export const EXPLORATION_PLAN_LIMIT = 8;
+export const EXPLORATION_GOAL_MAX = 500;
+export const EXPLORATION_RATIONALE_MAX = 500;
+export const EXPLORATION_PREMISE_MAX = 300;
+export const EXPLORATION_CANDIDATE_ACTION_MAX = 300;
+export const EXPLORATION_EXPECTED_SIGNAL_MAX = 300;
+export const EXPLORATION_SUMMARY_MAX = 500;
+export const EXPLORATION_EVIDENCE_MAX_ITEMS = 16;
+export const EXPLORATION_EVIDENCE_ITEM_MAX = 200;
+export const EXPLORATION_SUPERSEDES_MAX = 16;
+export const EXPLORATION_CONTEXT_MAX_ENTRIES = 12;
+export const EXPLORATION_CONTEXT_MAX_BYTES = 6 * 1024;
+
+export type ExplorationCost = 'low' | 'medium' | 'high';
+export type ExplorationRisk = 'none' | 'low' | 'medium' | 'high';
+export type ExplorationStatus = 'planned' | 'confirmed' | 'refuted' | 'inconclusive';
+export type ExplorationOutcome = Exclude<ExplorationStatus, 'planned'>;
+
+export interface ExplorationCandidate {
+  action: string;
+  expected_signal: string;
+  cost: ExplorationCost;
+  risk: ExplorationRisk;
+  reversible?: boolean;
+}
+
+export interface ExplorationEntry {
+  id: string;
+  goal: string;
+  candidates: ExplorationCandidate[];
+  chosenIndex: number;
+  rationale: string;
+  premise?: string;
+  status: ExplorationStatus;
+  summary?: string;
+  evidence?: string[];
+  supersedes: string[];
+  supersededBy: string | null;
+  at: string;
+  resolvedAt?: string;
+}
+
+/** 給工具回傳與壓縮注入用的精簡摘要；不含完整候選陣列。 */
+export interface ExplorationSummary {
+  id: string;
+  goal: string;
+  chosen: ExplorationCandidate;
+  rationale: string;
+  premise?: string;
+  status: ExplorationStatus;
+  summary?: string;
+  evidence: string[];
+  supersedes: string[];
+  at: string;
+  resolvedAt?: string;
+}
+
+export interface ExplorationPlanInput {
+  goal: string;
+  candidates: ExplorationCandidate[];
+  chosen_index: number;
+  rationale: string;
+  premise?: string;
+}
+
+export interface ExplorationResultInput {
+  id: string;
+  outcome: ExplorationOutcome;
+  summary: string;
+  evidence?: string[];
+  supersedes?: string[];
+}
+
+const COSTS: readonly ExplorationCost[] = ['low', 'medium', 'high'];
+const RISKS: readonly ExplorationRisk[] = ['none', 'low', 'medium', 'high'];
+const OUTCOMES: readonly ExplorationOutcome[] = ['confirmed', 'refuted', 'inconclusive'];
+const ID_PATTERN = /^exp-\d+$/;
+const isString = (value: unknown): value is string => typeof value === 'string';
+
+function checkLength(value: unknown, max: number, code: string, required = true): string {
+  if (!isString(value) || (required && value.length === 0) || value.length > max) throw new ExplorationRefused(code);
+  return value;
+}
+
+/**
+ * 每題探索帳本。plan 次數上限 8；active 定義為未被 supersede（包含 refuted／inconclusive／planned）。
+ * 物件只存放摘要，原文仍留在對話與筆記；不進跨 run Experience。
+ */
+export class ExplorationLedger {
+  readonly #entries: ExplorationEntry[] = [];
+  readonly #byId = new Map<string, ExplorationEntry>();
+  #plans = 0;
+
+  constructor(private readonly now: () => string = () => new Date().toISOString()) {}
+
+  get planCount(): number { return this.#plans; }
+  get activeCount(): number { return this.activeEntries().length; }
+
+  plan(input: ExplorationPlanInput): ExplorationEntry {
+    if (this.#plans >= EXPLORATION_PLAN_LIMIT) throw new ExplorationRefused('exploration plan limit (max 8)');
+    const goal = checkLength(input.goal, EXPLORATION_GOAL_MAX, 'exploration goal');
+    const rationale = checkLength(input.rationale, EXPLORATION_RATIONALE_MAX, 'exploration rationale');
+    const premise = input.premise === undefined ? undefined : checkLength(input.premise, EXPLORATION_PREMISE_MAX, 'exploration premise', false);
+    if (!Array.isArray(input.candidates) || input.candidates.length < 3 || input.candidates.length > 5) throw new ExplorationRefused('exploration candidates (3..5)');
+    if (!Number.isInteger(input.chosen_index) || input.chosen_index < 0 || input.chosen_index >= input.candidates.length) {
+      throw new ExplorationRefused('exploration chosen_index out of range');
+    }
+    const candidates: ExplorationCandidate[] = input.candidates.map(candidate => {
+      if (!candidate || typeof candidate !== 'object') throw new ExplorationRefused('exploration candidate');
+      const action = checkLength(candidate.action, EXPLORATION_CANDIDATE_ACTION_MAX, 'exploration candidate action');
+      const expected_signal = checkLength(candidate.expected_signal, EXPLORATION_EXPECTED_SIGNAL_MAX, 'exploration expected_signal');
+      if (!COSTS.includes(candidate.cost)) throw new ExplorationRefused('exploration candidate cost');
+      if (!RISKS.includes(candidate.risk)) throw new ExplorationRefused('exploration candidate risk');
+      if (candidate.reversible !== undefined && typeof candidate.reversible !== 'boolean') throw new ExplorationRefused('exploration candidate reversible');
+      return {
+        action, expected_signal, cost: candidate.cost, risk: candidate.risk,
+        ...(candidate.reversible !== undefined ? { reversible: candidate.reversible } : {})
+      };
+    });
+    const id = `exp-${++this.#plans}`;
+    const entry: ExplorationEntry = {
+      id, goal, candidates, chosenIndex: input.chosen_index, rationale,
+      ...(premise !== undefined ? { premise } : {}),
+      status: 'planned', supersedes: [], supersededBy: null, at: this.now()
+    };
+    this.#entries.push(entry);
+    this.#byId.set(id, entry);
+    return entry;
+  }
+
+  result(input: ExplorationResultInput): ExplorationEntry & { entry: ExplorationEntry; superseded: string[] } {
+    if (!isString(input.id) || !ID_PATTERN.test(input.id)) throw new ExplorationRefused('exploration result id');
+    const entry = this.#byId.get(input.id);
+    if (!entry) throw new ExplorationRefused('exploration result id not found');
+    if (entry.status !== 'planned') throw new ExplorationRefused('exploration already resolved');
+    if (entry.supersededBy !== null) throw new ExplorationRefused('exploration already superseded');
+    if (!OUTCOMES.includes(input.outcome)) throw new ExplorationRefused('exploration outcome');
+    const summary = checkLength(input.summary, EXPLORATION_SUMMARY_MAX, 'exploration summary');
+    if (input.evidence !== undefined) {
+      if (!Array.isArray(input.evidence) || input.evidence.length > EXPLORATION_EVIDENCE_MAX_ITEMS) throw new ExplorationRefused('exploration evidence');
+      for (const item of input.evidence) {
+        if (!isString(item) || item.length === 0 || item.length > EXPLORATION_EVIDENCE_ITEM_MAX) throw new ExplorationRefused('exploration evidence');
+      }
+    }
+    const rawSupersedes = input.supersedes ?? [];
+    if (!Array.isArray(rawSupersedes) || rawSupersedes.length > EXPLORATION_SUPERSEDES_MAX) throw new ExplorationRefused('exploration supersedes');
+    const supersedes: string[] = [];
+    for (const targetId of rawSupersedes) {
+      if (!isString(targetId) || !ID_PATTERN.test(targetId)) throw new ExplorationRefused('exploration supersedes');
+      if (targetId === entry.id) throw new ExplorationRefused('exploration supersedes self');
+      const target = this.#byId.get(targetId);
+      if (!target) throw new ExplorationRefused('exploration supersedes unknown id');
+      if (target.supersededBy !== null) throw new ExplorationRefused('exploration supersedes already superseded');
+      if (!supersedes.includes(targetId)) supersedes.push(targetId);
+    }
+    for (const targetId of supersedes) {
+      const target = this.#byId.get(targetId)!;
+      if (target.id === entry.id) throw new ExplorationRefused('exploration supersedes self');
+      target.supersededBy = entry.id;
+    }
+    entry.status = input.outcome;
+    entry.summary = summary;
+    entry.evidence = input.evidence ? [...input.evidence] : [];
+    entry.supersedes = supersedes;
+    entry.resolvedAt = this.now();
+    // 同時提供欄位展開與 {entry, superseded}：呼叫端可直接讀 entry 欄位，也可取被取代清單。
+    return { ...entry, entry, superseded: [...supersedes] };
+  }
+
+  get(id: string): ExplorationEntry | undefined { return this.#byId.get(id); }
+
+  private activeEntries(): ExplorationEntry[] {
+    return this.#entries.filter(entry => entry.supersededBy === null);
+  }
+
+  #summary(entry: ExplorationEntry): ExplorationSummary {
+    const chosen = entry.candidates[entry.chosenIndex] ?? entry.candidates[0]!;
+    return {
+      id: entry.id, goal: entry.goal, chosen, rationale: entry.rationale,
+      ...(entry.premise !== undefined ? { premise: entry.premise } : {}),
+      status: entry.status,
+      ...(entry.summary !== undefined ? { summary: entry.summary } : {}),
+      evidence: entry.evidence ?? [], supersedes: entry.supersedes, at: entry.at,
+      ...(entry.resolvedAt !== undefined ? { resolvedAt: entry.resolvedAt } : {})
+    };
+  }
+
+  /** 最新最多 `limit` 筆（預設 12）未被 supersede 的摘要，依建立順序回傳。 */
+  active(limit = EXPLORATION_CONTEXT_MAX_ENTRIES): ExplorationSummary[] {
+    if (!Number.isInteger(limit) || limit <= 0) return [];
+    return this.activeEntries().slice(-limit).map(entry => this.#summary(entry));
+  }
+
+  /** 工具回傳用：排除目前操作的那一筆，最多 `limit` 筆摘要。 */
+  recentActive(excludeId: string | undefined, limit = 8): ExplorationSummary[] {
+    return this.activeEntries().filter(entry => entry.id !== excludeId).slice(-limit).map(entry => this.#summary(entry));
+  }
+}
 
 export interface ToolAuditAction {
   /** 宿主正規化後的動作識別；只存在記憶體，不寫進 trace。 */
@@ -137,23 +343,22 @@ export class ActionTracker {
 
   observe(records: ToolRecordForTracker | readonly ToolRecordForTracker[]): DuplicateTraceEvent[] { return this.ingest(records); }
 
-  #recordWrite(record: ToolRecordForTracker): void {
-    const value = isObject(record.value) ? record.value : {};
-    const path = str(value.path) ?? str(record.args.path);
-    let hash = str(value.sha256);
-    if (!hash && typeof record.args.content === 'string') {
-      hash = sha256(Buffer.from(record.args.content, record.args.encoding === 'base64' ? 'base64' : 'utf8'));
-    }
-    if (path && hash) this.#writtenFiles.set(path, hash);
-  }
-
   ingest(rawRecords: ToolRecordForTracker | readonly ToolRecordForTracker[]): DuplicateTraceEvent[] {
     const records: readonly ToolRecordForTracker[] = Array.isArray(rawRecords) ? rawRecords : [rawRecords as ToolRecordForTracker];
+    // 先處理成功的寫檔，讓同批 job／body_path 的指紋反映最新內容。
+    for (const record of records) {
+      if (record.isError || record.tool !== 'ctf_workspace_write') continue;
+      const value = isObject(record.value) ? record.value : {};
+      const path = str(value.path) ?? str(record.args.path);
+      let hash = str(value.sha256);
+      if (!hash && typeof record.args.content === 'string') {
+        hash = sha256(Buffer.from(record.args.content, record.args.encoding === 'base64' ? 'base64' : 'utf8'));
+      }
+      if (path && hash) this.#writtenFiles.set(path, hash);
+    }
     const events: DuplicateTraceEvent[] = [];
-    // 依 records 原始順序逐筆處理：寫檔只影響它之後的 job／body_path 指紋，同批較早的呼叫仍用寫前內容。
     for (const record of records) {
       if (record.isError) continue;
-      if (record.tool === 'ctf_workspace_write') { this.#recordWrite(record); continue; }
       if (!['ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_list', 'ctf_job_run', 'ctf_http_request', 'ctf_http_batch'].includes(record.tool)) continue;
       const kind: PairState['kind'] = record.tool.startsWith('ctf_http_') ? 'http' : record.tool === 'ctf_job_run' ? 'job' : 'workspace';
       const actions = this.#actionsFor(record, kind);
@@ -319,4 +524,53 @@ export class ActionTracker {
       if (ids.has(this.#pending[i]!.id)) this.#pending.splice(i, 1);
     }
   }
+}
+
+export interface FormattedExplorationContext {
+  text: string;
+  includedIds: string[];
+  omittedCount: number;
+}
+
+/** 壓縮後放回上下文的有效探索摘要：最新 12 筆、總長不超過 6 KiB；只回報實際進文字的 id。 */
+export function formatExplorationContext(summaries: readonly ExplorationSummary[], maxEntries = EXPLORATION_CONTEXT_MAX_ENTRIES, maxBytes = EXPLORATION_CONTEXT_MAX_BYTES): FormattedExplorationContext | undefined {
+  if (!summaries.length) return undefined;
+  const selected = summaries.slice(-maxEntries);
+  const entries = selected.map(entry => {
+    const action = entry.chosen.action ? `｜動作：${entry.chosen.action}` : '';
+    const premise = entry.premise ? `｜前提：${entry.premise}` : '';
+    const summary = entry.summary ? `：${entry.summary}` : '';
+    const evidence = entry.evidence.length ? `（證據：${entry.evidence.join('、')}）` : '';
+    return { id: entry.id, line: `- ${entry.id} [${entry.status}] ${entry.goal}${action}${premise}${summary}${evidence}` };
+  });
+  const header = '先前的對話已壓縮。以下是仍有效的探索紀錄：';
+  const omittedNote = (count: number): string => `…另有 ${count} 筆較舊探索紀錄因長度上限未列出`;
+  const build = (list: readonly { id: string; line: string }[], omitted: number): string =>
+    [header, ...list.map(item => item.line), ...(omitted > 0 ? [omittedNote(omitted)] : [])].join('\n');
+  const full = build(entries, 0);
+  if (Buffer.byteLength(full) <= maxBytes) return { text: full, includedIds: entries.map(entry => entry.id), omittedCount: 0 };
+  let chosen: { id: string; line: string }[] = [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const candidate = [entries[i]!, ...chosen];
+    if (Buffer.byteLength(build(candidate, entries.length - candidate.length)) <= maxBytes) chosen = candidate;
+    else break;
+  }
+  if (!chosen.length) {
+    const newest = entries.at(-1)!;
+    const omitted = entries.length - 1;
+    let line = newest.line;
+    const suffix = '…';
+    while (line.length > 1 && Buffer.byteLength(build([{ ...newest, line: `${line}${suffix}` }], omitted)) > maxBytes) line = line.slice(0, -1);
+    chosen = [{ id: newest.id, line: `${line}${suffix}` }];
+  }
+  let text = build(chosen, entries.length - chosen.length);
+  if (Buffer.byteLength(text) > maxBytes) {
+    // 只有 header／極小上限時才會走到這裡；按字元截到 byte 上限，不留半個多位元組字元。
+    let end = text.length;
+    while (end > 0 && Buffer.byteLength(text.slice(0, end)) > maxBytes) end--;
+    text = text.slice(0, end);
+  }
+  // 只有實際出現在文字裡的 id 才算已注入，避免 trace 把被省略的舊條目標成送達。
+  const included = chosen.filter(item => text.includes(`- ${item.id} [`));
+  return { text, includedIds: included.map(item => item.id), omittedCount: entries.length - included.length };
 }

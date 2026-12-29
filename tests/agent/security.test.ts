@@ -11,16 +11,9 @@ import { useTempCleanup } from '../helpers/temp-cleanup.js';
 const temp = useTempCleanup(), KEY = 'offline-model-key-0123456789';
 
 it('金鑰真的送給供應商，但不出現在任何保存的檔案；被遮蔽的內容有標示', async () => {
-  // 讀一個檔名帶金鑰的工作檔，讓回查索引落盤且全目錄掃描涵蓋它。
-  const named = `work/${KEY}.txt`;
   const { received, dir, view } = await offlineRun(temp, (_request, i) => i === 1
-    ? { text: `Authorization: Bearer ${KEY}`, toolCalls: [
-      { name: 'ctf_note_write', arguments: { kind: 'fact', text: `金鑰是 ${KEY}` } },
-      { name: 'ctf_workspace_write', arguments: { path: named, content: 'x' } },
-      { name: 'ctf_workspace_read', arguments: { path: named } }
-    ] } : { text: `停止 ${KEY}` });
+    ? call('ctf_note_write', { kind: 'fact', text: `金鑰是 ${KEY}` }, `Authorization: Bearer ${KEY}`) : { text: `停止 ${KEY}` });
   expect(received[0]!.headers.authorization).toBe(`Bearer ${KEY}`);
-  expect(allFiles(dir).some(file => file.endsWith('/.ctf-context.json'))).toBe(true);
   for (const file of allFiles(dir)) expect(readFileSync(file, 'utf8').includes(KEY), file).toBe(false);
   expect(JSON.stringify(view.response(1))).toContain('[redacted:');
   expect(view.omitted()).toEqual(expect.arrayContaining([expect.objectContaining({ what: '保存時遮蔽秘密', type: 'model.request' }), expect.objectContaining({ what: '保存時遮蔽秘密', type: 'model.response' })]));

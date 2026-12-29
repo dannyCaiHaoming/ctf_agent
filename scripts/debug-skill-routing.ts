@@ -65,7 +65,7 @@ for (const testCase of fixture.cases) {
       break;
     }
     if (read.bytes > MAX_SKILL_REFERENCE_BYTES) errors.push(`${match.key} exceeds ${MAX_SKILL_REFERENCE_BYTES} bytes`);
-    router.markInjected(match, read.bytes, `fixture-turn-${turn + 1}`);
+    router.markInjected(match.key, read.bytes, `fixture-turn-${turn + 1}`);
     hits.push(match.key);
     hitBytes.push(read.bytes);
   }

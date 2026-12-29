@@ -4,14 +4,14 @@ import { expect, it } from 'vitest';
 import { ANSWER, solvingModel, unfinishedModel } from '../../fixtures/offline-task.js';
 import { calledTools, lastResult } from '../../fixtures/scripted-model.js';
 import { startLocalTarget } from '../../fixtures/local-target/src/server.js';
-import { allFiles, call, offlineRun } from '../helpers/run.js';
+import { call, offlineRun } from '../helpers/run.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
 // 真實 launch()、Pi SDK、HTTP 串流與子行程；只有模型是假的，所以只證明工程鏈路。
 const temp = useTempCleanup();
 
 it('解出：完整迴圈、獨立驗證、可信提交，且只靠保存的資料就能還原每一步', async () => {
-  const { result, received, view, state, dir } = await offlineRun(temp, solvingModel);
+  const { result, received, view, state } = await offlineRun(temp, solvingModel);
   expect(result).toMatchObject({ code: 0, status: 'completed' });
   expect(state.challenges).toEqual([{ challenge: 'offline-sum', outcome: 'solved', endReason: 'solved' }]);
 
@@ -42,13 +42,6 @@ it('解出：完整迴圈、獨立驗證、可信提交，且只靠保存的資�
 
   expect(view.compactions()).toBe('未發生');
   expect(view.stop()).toMatchObject({ status: 'completed', challenges: [{ outcome: 'solved', endReason: 'solved' }] });
-
-  // 回查索引只由 solver 建立；verifier 同樣讀檔、跑 job，但沒有索引。
-  const indexes = allFiles(dir).filter(file => file.endsWith('.ctf-context.json'));
-  expect(indexes).toEqual([join(dir, 'workspace/offline-sum/work/offline-sum-solver/.ctf-context.json')]);
-  expect(JSON.parse(readFileSync(indexes[0]!, 'utf8'))).toMatchObject({
-    readFiles: [{ path: 'materials/statement.md' }, { path: 'materials/numbers.txt' }], jobs: [{ label: 'sh', state: 'exited', exitCode: 0 }]
-  });
 });
 
 it('未解出：失敗的 job 與模型的說明都保存，不會被記成成功', async () => {
