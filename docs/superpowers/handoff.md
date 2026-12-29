@@ -2,7 +2,7 @@
 spec_schema_version: 1
 spec_ids: [multi-model-dev-workflow, compaction-lifecycle]
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-30T02:03:15+09:00"
+updated_at: "2026-12-30T02:31:03+09:00"
 ---
 
 # 當前開發交接
@@ -13,7 +13,7 @@ updated_at: "2026-12-30T02:03:15+09:00"
 
 在 `ef3cd2fb` 上修正[重注裁切](designs/launcher/compaction-lifecycle.md#壓縮後重注)。按實際位元組數裁切，最小重注優先保留任務限制，Skill 參考整份放不下就延後。離線核對原案例及 `npm run check`（27 檔 487 項）通過，尚未用真實模型驗證本次修正。
 
-Fileury 真實效果驗收已於 30 分／5M 執行（`eval-fileury-20261230-compaction-quality-30m`，`ef3cd2fb`）：未解（deadline、1 提交 rejected wrong_answer），1 次 custom 壓縮（330,831 tokens、32.6s、摘要 input 123,686／output 5,597），壓縮後首動作 experiment、1 條 notes 入選送達、讀檔 11／重複 0、無退回或 headroom 觸發；verifier 取消未登記。與 `5efc3f15` 同設定對照：摘要輸入增加、讀檔與重複事件減少，但 calls／jobs 較高且同樣未解；n=1 不能宣稱因果。獨立審計未執行（本次無多模型委派工具）。 流程復盤見[2026-12-30 Fileury 壓縮品質驗收 Run 分析](analysis/2026-12-30-fileury-compaction-quality-run-analysis.md)。 依該分析 §7 的優先序，A（`ctf_job_run` variants 批次實驗）＋D（提交前格式預檢、驗證時間保護）已起草[設計](designs/launcher/batched-experiments-and-submission-guards.md)（draft，未審計、未實作）；B（收斂與配速）、C（觀察折疊）另案。
+Fileury 真實效果驗收已於 30 分／5M 執行（`eval-fileury-20261230-compaction-quality-30m`，`ef3cd2fb`）：未解（deadline、1 提交 rejected wrong_answer），1 次 custom 壓縮（330,831 tokens、32.6s、摘要 input 123,686／output 5,597），壓縮後首動作 experiment、1 條 notes 入選送達、讀檔 11／重複 0、無退回或 headroom 觸發；verifier 取消未登記。與 `5efc3f15` 同設定對照：摘要輸入增加、讀檔與重複事件減少，但 calls／jobs 較高且同樣未解；n=1 不能宣稱因果。獨立審計未執行（本次無多模型委派工具）。 流程復盤見[2026-12-30 Fileury 壓縮品質驗收 Run 分析](analysis/2026-12-30-fileury-compaction-quality-run-analysis.md)。 並發能力落差見[2026-12-30 做題 Agent 並發能力落差分析](analysis/2026-12-30-concurrency-gap-analysis.md)（目前已具備同回合平行工具呼叫與序列 variants；背景驗證、子代理、可調並發上限與角色資源隔離仍待設計）。 依該分析 §7 的優先序，A（`ctf_job_run` variants 批次實驗＋同回合平行呼叫指引）＋D（提交前格式預檢、驗證時間保護）已於 2026-12-30 完成離線實作（[設計與結果](designs/launcher/batched-experiments-and-submission-guards.md)）；`npm run check` 27 檔 497 項通過；B（收斂與配速）、C（觀察折疊）另案。
 
 壓縮品質調整已於 2026-12-30 完成離線實作並移除計畫：重注受 `reinjectBudget(視窗)`（8%、2–24 KiB）限制並依序裁 route／exploration／notes／題面／宿主狀態，`session_compact` 加 headroom 檢查（不足改送 2 KiB 最小重注並記 `compaction.headroom`）；摘要軟目標取 `min(6000, maxTokens×0.6)`、輸入預算改以 token 計（ASCII /4、非 ASCII /1）、`length` 失敗當次重試一次且不再永久關閉自訂摘要；重注新增宿主狀態段（最近 publications ref、執行中 job、未知／進行中提交、已寫檔）；`scripts/trace.ts` 新增 `compactionCycles()`／`cycles` 週期統計。`npm run check` 27 檔 482 項通過；來源標識、摘要欄名驗證、`previousSummary` 上限、observation masking 列為已知限制，真實模型效果對照待另取授權。
 

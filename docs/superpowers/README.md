@@ -8,7 +8,8 @@
 | 查求解與驗證會話、停止、預算及紀錄 | [執行與紀錄](../development/run-lifecycle.md) |
 | 了解上下文壓縮策略與三個方案 | [策略分析](analysis/2026-12-29-context-compaction-strategies-and-options.md)、[調研補充](analysis/2026-12-29-compaction-memory-research.md)、[壓縮生命週期設計](designs/launcher/compaction-lifecycle.md) |
 | 復盤最近 Fileury 壓縮品質驗收 run | [2026-12-30 Fileury 壓縮品質驗收 Run 分析](analysis/2026-12-30-fileury-compaction-quality-run-analysis.md) |
-| 規劃批次實驗與提交守門（A＋D） | [設計草稿](designs/launcher/batched-experiments-and-submission-guards.md) |
+| 規劃並發能力與背景任務 | [2026-12-30 做題 Agent 並發能力落差分析](analysis/2026-12-30-concurrency-gap-analysis.md) |
+| 批次實驗與提交守門（A＋D） | [設計與實作結果](designs/launcher/batched-experiments-and-submission-guards.md) |
 | 修改程式或測試 | [TypeScript 準則](../development/typescript-guidelines.md) |
 | 接續工作或核對流程決策 | [當前交接](handoff.md)、[工作流設計](designs/workflow/multi-model-dev-workflow.md) |
 | 接手未解批次 | [做題手冊](../multi-model-solving-workflow.md)的模式 C、[診斷手冊](../unsolved-challenge-diagnosis-playbook.md) |
