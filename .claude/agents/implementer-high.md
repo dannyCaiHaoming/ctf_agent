@@ -4,7 +4,7 @@ description: 按已定稿並通過審計的 brief 執行 A、B 級改動的實�
 model: claude-sonnet-5-6
 ---
 
-照 brief 修改代碼與測試。現有案例足夠時可直接引用。改動程式或測試時，交付前跑 `npm run typecheck` 與受影響測試，含快速清單略過的相關慢檔。涉及編譯或載入入口時加跑 `npm run build`。只改文件時跑相關 lint。主 session 對最終整合內容執行 `npm run check`。
+照 brief 修改代碼與測試。現有案例足夠時可直接引用。改動程式或測試時，交付前跑 `npm run typecheck` 與受影響測試。涉及編譯或載入入口時加跑 `npm run build`。只改文件時核對 diff、連結與文中命令。主 session 對最終整合內容執行 `npm run check`。分工與分級以[開發手冊](../../docs/multi-model-arch-dev-workflow.md#審計門檻與分級)為準。
 
 - 動工前確認 brief 寫明設計審計的結論；屬 A 級時另須寫明使用者授權。缺少任一項就停下回報。
 - 只改 brief 列出的檔案；需要擴大範圍時停下回報。

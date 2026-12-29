@@ -77,8 +77,8 @@
 | 日期 | 批次 | 版本／預算 | 範圍 | 結果 |
 | --- | --- | --- | --- | --- |
 | 11-04–11-17 | a1–a8、workbook-*、runtime-diag-* 共 15 批 | 版本與思考設定混雜 | 6 題、42 run | 原判 solved 8；只作歷史證據，見[舊基線摘要](gates/candidate-baseline-20261119/summary.json) |
-| 11-19 | `candidate-baseline-20261119-p1` | 同 HEAD、Solver 開思考 | 7 題 × 2 | 6/14 solved，約 5.37M token，見[基線摘要](gates/candidate-baseline-20261119-p1/summary.json) |
-| 11-19 | 思考設定對照 | — | 3 題、12 run | 見[對照摘要](gates/model-compare-20261119/summary.json) |
+| 11-19 | `candidate-baseline-20261119-p1` | 同 HEAD、Solver 開思考 | 7 題 × 2 | 6/14 solved，約 5.37M token，見[基線摘要](archive.md)（歷史路徑 `gates/candidate-baseline-20261119-p1/summary.json`） |
+| 11-19 | 思考設定對照 | — | 3 題、12 run | 見[對照摘要](archive.md)（歷史路徑 `gates/model-compare-20261119/summary.json`） |
 | 11-27–12-05 | EspressoCoffee r1–r22 | 迭代 | 1 題 | r22 首解 |
 | 11-29 | `validation-premise-20261129` | — | ac5a1bc0、ezoj 各 4 次 | 4/8 solved |
 | 12-05 | `eval-5role-20261205`（含 RustAction r23–r25） | `d8e48811`；45 分／3M | 11-19 基線其餘 6 題 | 首輪 5/6，r25 補上 RustAction，7 題基線達 7/7 |
@@ -86,7 +86,7 @@
 | 12-06–12-07 | MHGA r29–r33 | 控制層修正迭代 | 1 題 | 全未解 |
 | 12-08 | `eval-baseline-20261208-9web` | `f1ce8390`；800K／20 分／120 calls | 同 9 題 | 5/9，1.99M token |
 | 12-12 | `eval-closure{24,48,off}-20261212-9web` | `cee9f6b`；x86_64；同上 | 9 題 × 3 臂 | 三臂各 5/9，解出集合相同，合計 5.20M token；n=1 不足以判定 closure 門檻影響 |
-| 12-13 | `eval-cap-enhance-v1-20261213-4web` | `993bf5b`；30 分／3M | 4 道跨臂未解題 | 0/4，332K token，見[能力增強 V1 §4.4](superpowers/specs/2026-12-13-design-v1-autonomous-solving-capability-enhancement.md#44-l3-四題定向真實求解驗收結果) |
+| 12-13 | `eval-cap-enhance-v1-20261213-4web` | `993bf5b`；30 分／3M | 4 道跨臂未解題 | 0/4，332K token，見[能力增強 V1 §4.4](archive.md)（歷史路徑 `superpowers/specs/2026-12-13-design-v1-autonomous-solving-capability-enhancement.md#44-l3-四題定向真實求解驗收結果`） |
 | 12-17 | `eval-v14-1-web-20261217-cutter-35m` | `01f18c0`；35 分／3M；V14.1 concurrency | cutter | 未解，0 提交，724K token，34 分 06 秒 |
 | 12-18 | `eval-v15-web-20261218-speed-web-easy3-35m` | `b614725`；OpenCode 2.5.1；35 分／3M | speed-web-easy3 | 解出（1 次提交），127.4 秒，106K token |
 | 12-19 | `eval-v17-web-20261219-rustaction-35m` | `61f8afa`；OpenCode 2.5.1；35 分／3M | RustAction | 解出（1 次提交），258.6 秒，148K token |

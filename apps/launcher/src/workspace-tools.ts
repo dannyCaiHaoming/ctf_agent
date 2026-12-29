@@ -9,12 +9,6 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
  * callbacks are configured and is never a writable mount of a tool container.
  */
 export interface WorkspaceRoots { materialsDir: string; workDir: string; publishedDir: string; callbacksDir?: string }
-/**
- * host-owned result shape of `workspace.view`, shared by the tool layer and the Pi extension
- * (which converts it to Pi tool result content). No engine package types are involved.
- */
-export interface WorkspaceViewAttachment { url: string; mime: string; filename?: string }
-export interface WorkspaceViewResult { output: string; attachments?: WorkspaceViewAttachment[] }
 const rootKeys = { materials: 'materialsDir', work: 'workDir', published: 'publishedDir', callbacks: 'callbacksDir' } as const;
 export const WORKSPACE_ROOTS = ['materials', 'work', 'published'];
 /** Read-only root present only when the roots carry `callbacksDir`. */

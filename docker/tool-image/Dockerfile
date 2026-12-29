@@ -1,4 +1,4 @@
-# Solver tool image (candidate). Design: docs/superpowers/specs/2026-11-21-design-v1-tool-image-and-architecture.md
+# Solver tool image (candidate) for the per-session tool containers. "design §N" below: tool image design at baf9af81.
 # One RUN per capability layer so `docker history` shows each layer's size.
 # Only x86_64 builds are supported. Versions are pinned by the base digest plus the installed-package
 # manifest written to /opt/ctf-tools/packages.txt, not by an apt package snapshot.

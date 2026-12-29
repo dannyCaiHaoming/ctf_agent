@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
-import { mkdir, readFile, readdir, writeFile, symlink } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ArtifactPublisher, snapshotFile } from '../../apps/launcher/src/artifact-tools.js';
 import { isAsciiWhitespace, asciiTrimRange, trimAsciiWhitespace, candidateBoundaryFacts, candidateBoundaryWarnings } from '../../apps/launcher/src/candidate-package-tools.js';

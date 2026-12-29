@@ -219,4 +219,3 @@ describe('workspace tools (G-V3)', () => {
     expect((await readdir(join(root, 'work'))).filter(name => name.startsWith('big') || name.endsWith('.tmp'))).toEqual([]);
   });
 });
-const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');

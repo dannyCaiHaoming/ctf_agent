@@ -1,8 +1,6 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
-import { connect, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from 'node:net';
+import { connect, type AddressInfo, type Server as NetServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { CallbackManager } from '../../apps/launcher/src/callback-tools.js';
 import { LocalPassiveCallbackBackend, type CallbackListenGate } from '../../apps/launcher/src/callback/local-backend.js';
@@ -45,25 +43,6 @@ export async function listenHttp(temp: TempCleanup, handler: Handler): Promise<{
   return { server, port, origin: `http://127.0.0.1:${port}` };
 }
 
-/** HTTPS listener on 127.0.0.1 with the given self-signed material. */
-export async function listenHttps(temp: TempCleanup, tls: TlsMaterial, handler: Handler): Promise<{ server: HttpServer; port: number; origin: string }> {
-  const server = createHttpsServer(tls, handler);
-  const port = await listenOn(temp, server);
-  return { server, port, origin: `https://127.0.0.1:${port}` };
-}
-
-/** Closes a listener now (to turn its port into a refused one) and waits for the close. */
-export const shutdown = (server: HttpServer) => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); });
-
-/** A port that was free a moment ago: listened on and closed again before returning. */
-export const freePort = () => new Promise<number>(resolve => {
-  const server = createNetServer();
-  server.listen(0, '127.0.0.1', () => {
-    const port = (server.address() as AddressInfo).port;
-    server.close(() => resolve(port));
-  });
-});
-
 /** Resolves true when a TCP connect to 127.0.0.1:port is refused, false when it connects. */
 export const portRefused = (port: number) => new Promise<boolean>(resolve => {
   const socket = connect({ host: '127.0.0.1', port });
@@ -90,20 +69,6 @@ export async function fetchBytes(url: string, init?: RequestInit) {
 }
 
 export const b64 = (value: string | Buffer) => Buffer.from(value).toString('base64');
-
-// ---------------------------------------------------------------- TLS material
-
-export interface TlsMaterial { key: string; cert: string }
-export const hasOpenssl = spawnSync('openssl', ['version']).status === 0;
-
-/** Writes a one-day self-signed certificate for CN 127.0.0.1 into `dir` and returns it; `altNames` is the SAN list. */
-export function selfSignedTls(dir: string, altNames = 'IP:127.0.0.1'): TlsMaterial {
-  const key = join(dir, 'tls-key.pem');
-  const cert = join(dir, 'tls-cert.pem');
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert,
-    '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', `subjectAltName=${altNames}`], { stdio: 'ignore' });
-  return { key: readFileSync(key, 'utf8'), cert: readFileSync(cert, 'utf8') };
-}
 
 // ---------------------------------------------------------------- callback backends and managers
 

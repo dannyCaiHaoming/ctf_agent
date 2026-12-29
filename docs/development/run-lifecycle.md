@@ -7,7 +7,7 @@
 3. `agent.ts` 建立 Pi 會話。工具迴圈、暫時性錯誤的重試與上下文壓縮都用 Pi 內建的；宿主只提供工具並訂閱事件。
 4. 每次模型請求都經過 `model-stream.ts`：預算准入 → 記錄實際送出的主體 → 送出並計時 → 記錄輸出與用量。
 5. 求解者以 `ctf_package_publish` 固定候選。`ctf_verify_candidate` 會開一個獨立會話，它只看得到候選包，看不到求解者的推理；`ctf_completion_request` 把原始 bytes 交給裁判。
-6. 會話停下但題目未結束時，請它繼續一次（`maxContinuations`）。解出、預算用完、逾時、使用者停止或模型錯誤都會結束。
+6. 會話停下但題目未結束時，由 `maxContinuations` 限制續行次數（預設 2 次）。解出、預算用完、逾時、使用者停止或模型錯誤都會結束。
 7. 收尾：停止 job、容器與 callback，寫出結果。清理失敗時狀態為 `failed`。
 
 run 狀態只有 `completed`、`deadline_exceeded`、`budget_exceeded`、`cancelled`、`failed`；題目結果只有 `solved`、`candidate_only`、`unknown`、`unsolved`。`completed` 只表示流程正常結束。

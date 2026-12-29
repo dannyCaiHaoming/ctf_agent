@@ -1,4 +1,4 @@
-// No-model check for tool image design §7 (docs/superpowers/specs/2026-11-21-design-v1-tool-image-and-architecture.md),
+// No-model check of host-side dependency prefetch for the tool image,
 // never on a challenge project. Both modes end in the launcher path: ToolContainers + JobManager.run with read-only mounts.
 //   deps:   locally synthesized archives and a mock fetch, no network; Maven and runtime prefetch.
 //   crates: a self-written sample project whose few public dependencies are fetched from crates.io. Its lockfile is

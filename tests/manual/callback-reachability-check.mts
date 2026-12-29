@@ -1,4 +1,4 @@
-// Synthetic callback reachability check (docs/superpowers/specs/2026-12-09-design-v1-linux-callback-and-capability-gap-fixes.md §2.2.3).
+// Synthetic callback reachability check.
 // A temporary HTTP listener on the host, a temporary Docker bridge network and a throwaway alpine container that requests it.
 // No challenge image, no firewall change, no model call. Output: one structured JSON summary, no host addresses.
 //

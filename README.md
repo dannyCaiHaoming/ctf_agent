@@ -60,9 +60,10 @@ npx tsx scripts/offline-demo.ts <輸出目錄> [工具映像]
 
 ## 開發
 
+開發分工、分級與驗收見[開發手冊](docs/multi-model-arch-dev-workflow.md)。
+
 ```bash
-npm run check          # typecheck + build + 產品測試
-npm run test:devloop   # 外層 DevLoop 工具的測試，與產品無關
+npm run check   # typecheck + build + 產品測試
 ```
 
 | 路徑 | 內容 |
@@ -74,6 +75,5 @@ npm run test:devloop   # 外層 DevLoop 工具的測試，與產品無關
 | `scripts/trace.ts`、`scripts/offline-demo.ts` | 紀錄檢視、離線示範 |
 | `tests/agent/`、`tests/tools/` | 完整迴圈與設定；工具與隔離邊界 |
 | `tests/manual/` | 需要 Docker 或本機題庫的手動檢查與批次產生器 |
-| `scripts/devloop/`、`tests/devloop/` | 外層開發流程工具（暫停使用）；產品不依賴它們 |
 
 離線示範與測試用的是假模型，只證明工程鏈路，不代表解題能力。

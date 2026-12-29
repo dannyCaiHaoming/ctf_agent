@@ -1,4 +1,4 @@
-// No-model checks for the tool image design (docs/superpowers/specs/2026-11-21-design-v1-tool-image-and-architecture.md),
+// No-model checks for the tool image design as of commit baf9af81,
 // questions Q1-Q4. Every check goes through JobManager.run with per-session tool containers (no network, non-root).
 // Only self-written harmless samples are used. Output: JSON with booleans, counts and timings, no tool output text.
 //

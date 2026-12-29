@@ -1,1 +1,0 @@
-D public artifact fixture; no oracle

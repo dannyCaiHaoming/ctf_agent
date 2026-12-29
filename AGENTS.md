@@ -2,7 +2,7 @@
 
 本仓库开发 CTF 题目自动求解 Agent：`apps/launcher/src/` 是全部产品代码，用 Pi SDK 执行求解与独立验证。解题由运行时 Solver 完成，开发会话不替它解题。用中文回复（用户偏好繁体）。
 
-先按[開發手冊入口分流](docs/multi-model-arch-dev-workflow.md#入口分流)。輕量工作按該列驗收即結案，其餘完整驗收用 `npm run check`。外層 DevLoop 目前暫停使用，它的測試另跑 `npm run test:devloop`。
+先按[開發手冊入口分流](docs/multi-model-arch-dev-workflow.md#入口分流)，分工、分級、審計與回退以該手冊為唯一依據。輕量工作按該列驗收即結案，其餘完整驗收用 `npm run check`（只涵蓋產品）；流程文件另核對 diff、連結與命令。
 
 ## 边界
 

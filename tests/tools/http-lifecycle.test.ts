@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createServer, type RequestListener, type Server } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import { createServer as createTcpServer, type Server as TcpServer, type Socket } from 'node:net';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CookieJar, createHttpTools, HttpRefused, parseBodyPacing, MAX_BODY_PACING_CHUNK_BYTES, MAX_BODY_PACING_CHUNKS, MAX_BODY_PACING_DURATION_MS, MAX_BODY_PACING_INTERVAL_MS, MIN_BODY_PACING_CHUNK_BYTES, MIN_BODY_PACING_INTERVAL_MS } from '../../apps/launcher/src/http-tools.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
-import { listenHttp, listenOn } from '../helpers/net.js';
+import { listenOn } from '../helpers/net.js';
 import { deferred, sleep } from '../helpers/async-utils.js';
 
 
@@ -230,8 +230,6 @@ describe('G-V4 trusted HTTP lifecycle boundary', () => {
 });
 
 // ---------------------------------------------------------------- r26 http.batch
-
-const server = async (handler: RequestListener) => (await listenHttp(temp, handler)).origin;
 
 /** Raw TCP endpoint: records when request bytes arrive and leaves every reply to the test. */
 async function rawTarget(onData: (socket: Socket, received: Buffer) => void = () => {}) {

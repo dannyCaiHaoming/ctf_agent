@@ -83,7 +83,6 @@ export class Trace {
   }
 
   get failure(): Error | undefined { return this.#failure; }
-  redact(text: string): string { return this.#redactor.text(text); }
 
   /** 強制存成引用，用於會在多次請求重複出現的內容（訊息、工具定義、system prompt）。 */
   blob(value: unknown): BlobRef {
