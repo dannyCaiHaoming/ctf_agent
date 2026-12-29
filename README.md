@@ -59,6 +59,10 @@ npx tsx scripts/trace.ts <run 目錄> memory           # 另有 retrieval、comp
 npx tsx scripts/offline-demo.ts <輸出目錄> [工具映像]
 ```
 
+## 學習
+
+[Agent 上下文壓縮與記憶](docs/learning/README.md)用一份月報示範如何精簡對話、找回證據和更新記憶。練習不需安裝依賴或呼叫模型。
+
 ## 開發
 
 開發分工、分級與驗收見[開發手冊](docs/multi-model-arch-dev-workflow.md)。
