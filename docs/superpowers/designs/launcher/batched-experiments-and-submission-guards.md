@@ -64,7 +64,7 @@ parameters: obj({
 })
 ```
 
-- `argv` 與 `variants` 必須恰好一個存在；兩者皆有、兩者皆無、`variants` 超過 16 筆、名稱重複或空白 → `denied: arguments. <原因>`（沿用 `prepareArguments` 的 TypeBox 檢查與 `JobRefused` 語義）。
+- 供應商要求工具 `parameters` 根層是 `type: object`，所以 schema 只驗型別與 `variants` 1–16 筆上限；`argv` 與 `variants` 恰好一個存在在工具 `run()` 內 fail-closed 檢查（兩者皆有、兩者皆無 → `denied: arguments. exactly one of argv or variants`；名稱重複或空白 → `denied: arguments. variants names must be non-empty and unique`），且在任何 `admitJob()` 之前拒絕。
 - 每個 variant 的 `argv` 走與現行相同的 `checkArgv`（禁止 shell 字串、長度上限）。
 - verifier 工具組（`verification` 存在時）**不開放** `variants`：驗證重現只需單一 argv，維持既有 schema。
 
@@ -212,4 +212,5 @@ parameters: obj({
 - variants 回傳摘要另含 `stderrSha256` 與（啟動失敗時）`failedToStart`，供每 variant 的 `audit.actions` 計算重複摘要；`JobManager` 直接呼叫時也拒絕同時提供 `argv` 與 `variants`。
 - D1 以 `candidates.packages.candidateBytes` 取得已釘選候選 bytes，並由 `answerFormatRefusal` 回傳固定拒絕值；D2 以 `verifyTimeRefusal()` 的毫秒比較避免 `remaining().seconds` 四捨五入放行，短批次封頂到牆鐘 25%。
 - 本次工作階段無多模型委派工具，未執行獨立前後審計；由主控完成 `npm run check` 與反洩露掃描（`tests/tools/product-assets.test.ts` 通過）。
+- 首次真實 run 因 `ctf_job_run` schema 曾用根層 `Type.Union` 被供應商拒絕（`tools.6.function.parameters must be a JSON Schema of type object`）；已改回根層 `obj` 並在工具內二擇一檢查，重跑後再記錄效果。
 - 同回合平行呼叫沿用 Pi 既有 parallel executionMode，只補 `solver.md` 指引與 `tests/agent/limits.test.ts` 的重疊時間窗測試；variants 本身仍序列執行，未新增並發排程器或並發 verifier。

@@ -205,12 +205,11 @@ function jobTools(s: Services, b: SessionBinding, verification?: Verification): 
   const cwd = verification ? 'the prepared package directory' : 'work/';
   return [
     { name: 'ctf_job_run', timeout: () => 604_000,
-      parameters: verification
-        ? obj({ argv: list(str(), 1, 32), timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {}) })
-        : Type.Union([
-            Type.Object({ argv: list(str(), 1, 32), timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {}) }, { additionalProperties: false }),
-            Type.Object({ variants: list(obj({ name: str(64, 1), argv: list(str(), 1, 32) }), 1, 16), timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {}) }, { additionalProperties: false })
-          ]),
+      // 供應商要求工具 parameters 根層是 type: object；argv/variants 二擇一在工具內 fail-closed 檢查。
+      parameters: obj({
+        ...(verification ? { argv: list(str(), 1, 32) } : { argv: opt(list(str(), 1, 32)), variants: opt(list(obj({ name: str(64, 1), argv: list(str(), 1, 32) }), 1, 16)) }),
+        timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {})
+      }),
       description: `Run one program in the isolated tool environment; cwd is ${cwd}. No network and no shell: use ["sh","-c","..."] for one. $CTF_WORK is writable; $CTF_MATERIALS, $CTF_PUBLISHED and $CTF_CALLBACKS are read-only. The number of jobs is limited, so batch steps into one script.` +
         (verification ? '' : ' Give either argv or variants (1-16 named argv run sequentially in one job); each variant summary reports exit code, timedOut, bytes and stdout sha256.') +
         ' The reply holds short excerpts; read full output with ctf_job_read.' +

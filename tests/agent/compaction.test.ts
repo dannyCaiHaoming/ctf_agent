@@ -339,8 +339,9 @@ it('全無效呼叫的批次也記 aftermath（工具名取自 toolResults），
   const invalid = { toolCalls: [{ name: 'ctf_missing_tool', arguments: {} }, { name: 'ctf_job_run', arguments: {} }] };
   const { view, result } = await afterRun(compactThen(invalid, read()));
   expect(result.status).toBe('completed');
-  expect(view.events.filter(e => e.type === 'tool.end' && e.tool === 'ctf_job_run')).toEqual([expect.objectContaining({ executed: false, isError: true })]);
-  expect(aftermaths(view)).toEqual([expect.objectContaining({ firstTools: ['ctf_missing_tool', 'ctf_job_run'], actionCategory: 'experiment', crossedCompactionDuplicates: null })]);
+  expect(view.events.filter(e => e.type === 'tool.end' && e.tool === 'ctf_job_run')).toEqual([expect.objectContaining({ executed: true, isError: true, result: expect.stringContaining('exactly one of argv or variants') })]);
+  // 拒絕的呼叫仍進入本批觀察（ActionTracker 跳過 isError），因此跨壓縮重複是已觀察的 0 而非未知。
+  expect(aftermaths(view)).toEqual([expect.objectContaining({ firstTools: ['ctf_missing_tool', 'ctf_job_run'], actionCategory: 'experiment', crossedCompactionDuplicates: 0 })]);
 });
 
 it('供應商沒回報用量時 observedTokens 記 unavailable', async () => {
