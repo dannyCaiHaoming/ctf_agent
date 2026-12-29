@@ -214,3 +214,10 @@ parameters: obj({
 - 本次工作階段無多模型委派工具，未執行獨立前後審計；由主控完成 `npm run check` 與反洩露掃描（`tests/tools/product-assets.test.ts` 通過）。
 - 首次真實 run 因 `ctf_job_run` schema 曾用根層 `Type.Union` 被供應商拒絕（`tools.6.function.parameters must be a JSON Schema of type object`）；已改回根層 `obj` 並在工具內二擇一檢查，重跑後再記錄效果。
 - 同回合平行呼叫沿用 Pi 既有 parallel executionMode，只補 `solver.md` 指引與 `tests/agent/limits.test.ts` 的重疊時間窗測試；variants 本身仍序列執行，未新增並發排程器或並發 verifier。
+
+
+## 真實效果驗收（2026-12-30，Fileury）
+
+- r1 `eval-fileury-20261230-batched-guards-30m`（`719cb4a8`）：第一次模型請求即因 `ctf_job_run` schema 根層 `Type.Union` 非 `type: object` 被供應商拒絕（1 call、0 jobs、0 tokens、未接觸目標）；修正於 `217ad1da`（根層 `obj`，二擇一在工具內檢查）。
+- r2 `eval-fileury-20261230-batched-guards-30m-r2`（`217ad1da`，同設定 30 分／5M、384k/64k）：**solved**（1 次提交 43 bytes，oracle-first accepted，28 分 35 秒，206 calls，572,826 tokens，149 jobs，15 HTTP hops；1 次 custom 壓縮 328,162 tokens／29.6s；無 provider／engine 錯誤）。
+- 新機制曝露：variants 0 次；同回合多工具呼叫 12 次但無多 `ctf_job_run`；提交前格式預檢未觸發（唯一提交即符合格式）；驗證時間保護未觸發（verify 0 次）。因此本次解出不能歸因於 A＋D，屬模型單次 run 差異（n=1）；可確認 schema 修正後工具定義被供應商接受、工程鏈路正常。
