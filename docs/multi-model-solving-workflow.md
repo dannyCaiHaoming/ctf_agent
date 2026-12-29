@@ -9,7 +9,7 @@
 | 實驗跑題與唯讀復盤 | Pi DeepSeek V4.1 Flash High | `providerInstanceId: "pi"`、`model: "huoshan1/deepseek-v4.1-flash"`、`options: { thinking: "high" }` | 執行授權批次（預檢 → 起題目容器 → run → 清理 → 報告），或在離線 CLI 不足時做去敏唯讀復盤；未解題依[診斷手冊 §1.2](unsolved-challenge-diagnosis-playbook.md#12-受控參考流程階段對照與能力歸因) 寫 Part B（不回傳解法內容）。對倉庫與驗收紀錄一律唯讀 |
 | 批次主控與獨立驗收 | 使用者指定的主控會話（不參與實驗子任務） | 不固定 | 做[模式 C](#模式-c歷史復盤與工程分流)、確認授權、鎖定版本、派實驗角色、分診、獨立核對、凍結 Part A 並以宿主事件反查 Part B（不直接讀參考解法）。實驗角色不得驗收自己的結果 |
 
-上表是 T3 派單識別碼；run 內的求解模型另由 `config/pi.*.example.json` 設定（例如 `volcano-plan/deepseek-v4.1-flash#high`），兩者不混用。首次派發前以 `orchestrator_capabilities` 核對；不可用時停下詢問使用者，不換模型或推理強度。
+上表是 T3 派單識別碼；run 內的求解模型另由 `config/pi.*.example.json` 設定（例如 `volcano-plan/deepseek-v4.1-flash#high`），兩者不混用。派單形狀與可用性核對見[開發手冊 §1](multi-model-arch-dev-workflow.md#1-角色與模型分工t3-code-delegate_task)；不可用時停下詢問使用者，不換模型或推理強度。
 
 ## 2. 派單聲明、邊界授權、獨立審計與安全拒絕規則
 
