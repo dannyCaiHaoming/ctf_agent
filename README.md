@@ -61,7 +61,7 @@ npx tsx scripts/offline-demo.ts <輸出目錄> [工具映像]
 
 ## 學習
 
-[Agent 上下文壓縮與記憶](docs/learning/README.md)用一份月報示範如何精簡對話、找回證據和更新記憶。練習不需安裝依賴或呼叫模型。
+[Agent 上下文壓縮與記憶](docs/learning/README.md)介紹如何控制工具輸出、壓縮長對話、設計跨會話記憶，以及用 Compact-Bench 的方法評估效果。教材包含業界做法與實作偽碼。
 
 ## 開發
 
