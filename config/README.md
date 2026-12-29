@@ -51,8 +51,9 @@
 
 - `model` 是 `provider/model[#思考層級]`，省略層級等於 `off`；`agents` 只接受 `solver` 與 `verifier`，用來替該角色換模型。
 - `api` 可為 `openai-completions`、`openai-responses` 或 `anthropic-messages`。
+- `contextWindow` 是輸入與輸出共用的視窗，`maxTokens` 是單次輸出上限；不可把兩者設成同一個值（例如都設 384000），否則沒有輸入空間。接近壓縮門檻時，Pi 會依剩餘視窗把實際要求的輸出上限收緊。
 - 金鑰與憑證性質的標頭只能寫環境變數引用。啟動時從目前目錄的 `.env` 補上未設定的變數。
-- 只有這裡宣告的 provider 能送出請求；Pi 內建 provider 與使用者自己的 Pi 設定都不會使用。
+- 只有這裡宣告的 provider 能送出請求；Pi 內建 provider 與使用者自己的 Pi 設定都不會使用。用批次產生器建立評測設定時，contextWindow 與 maxTokens 分別由 `--context-limit`（或模板）與 `--output-limit` 決定；只改範例檔不會自動覆蓋 generator 的輸出上限預設，效果驗收須確認生成的 `modelLimits`。
 
 ## 題目清單
 

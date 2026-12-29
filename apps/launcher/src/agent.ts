@@ -9,9 +9,9 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { uuidv7, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type AgentToolResult, type CompactionResult, type ExtensionContext, type ExtensionFactory, type SessionBeforeCompactEvent, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Check, Errors } from 'typebox/value';
-import { BudgetExceeded } from './budget.js';
-import { buildCtfCompactionPrompt, computeCompactionSettings, EMPTY_SNAPSHOT, validateCompactionResponse, type CompactionFallbackReason, type CompactionHostSnapshot } from './compaction.js';
-import { createModelRuntime, type ModelGateway } from './model-stream.js';
+import { BudgetExceeded, type TokenUsage } from './budget.js';
+import { buildCtfCompactionPrompt, classifyCompactionAction, computeCompactionSettings, EMPTY_SNAPSHOT, validateCompactionResponse, type CompactionFallbackReason, type CompactionHostSnapshot } from './compaction.js';
+import { createModelRuntime, reportedUsage, type ModelGateway } from './model-stream.js';
 import { parseModelRef } from './pi-config.js';
 import { refusalText, type Tool, type ToolOutcome } from './tools.js';
 
@@ -34,12 +34,14 @@ export interface AgentCompactionInjection {
   /** track() 之後、送出之前呼叫；在此標記已注入並記事件。 */
   commit(messageId: string): void | Promise<void>;
 }
+/** `onToolBatch` 可回報的本批觀察；缺欄代表沒有觀察到。 */
+export interface ToolBatchFacts { crossedCompactionDuplicates?: number }
 export interface AgentOptions {
   gateway: ModelGateway; session: string; role: 'solver' | 'verifier'; challenge: string;
   /** 會話私有的執行目錄；不含任何題目檔案。 */
   directory: string; model: string; systemPrompt: string; tools: Tool[]; maxRetries: number;
-  /** 每批工具結束先更新狀態（掃描、追蹤重複操作）；不送訊息也不 mark。 */
-  onToolBatch?: (batch: { records: AgentToolRecord[]; finish: boolean }) => void | Promise<void>;
+  /** 每批工具結束先更新狀態（掃描、追蹤重複操作）；不送訊息也不 mark。finish 批次與全無效呼叫批次不呼叫。 */
+  onToolBatch?: (batch: { records: AgentToolRecord[]; finish: boolean }) => ToolBatchFacts | void | Promise<ToolBatchFacts | void>;
   /** 窺看本回合可合併送出的通知；不得消耗 pending（headroom 不足時會再次呼叫）。 */
   peekTurnEnd?: () => AgentNotice | undefined | Promise<AgentNotice | undefined>;
   /** 通知已 track() 且確定送出後才呼叫；在此消耗 pending、mark loaded 與記 trace。 */
@@ -68,6 +70,29 @@ export interface Agent {
 type CompactionCancelReason = 'budget_exceeded' | 'trace_failure' | 'aborted';
 /** 目前這次壓縮由誰產生摘要；寫進 `compaction.end`。 */
 interface CompactionAttempt { source: 'custom' | 'fallback' | 'default'; fallbackReason?: CompactionFallbackReason; cancelReason?: CompactionCancelReason }
+/**
+ * 一次壓縮的生命週期：`session_before_compact` 建立，`session_compact`／`session_compact_failed` 讀出後清掉。
+ * 與 `CompactionAttempt` 分開保存，退回或取消改寫來源時不丟掉序號、起點與已累計的摘要用量。
+ */
+interface CompactionLifecycle {
+  cycle: number; startedAt: number; tokensBefore: number; sincePrevCompactionMs: number | null;
+  /** 只計實際送出的請求，含退回後的預設摘要。 */
+  summaryRequests: number;
+  /** null：沒有送出任何請求；unavailable：至少一個請求沒有回報用量。 */
+  summaryUsage: TokenUsage | 'unavailable' | null;
+}
+/** 壓縮完成後、第一批工具結果出現前暫存的事實。 */
+interface PendingAftermath { cycle: number; tokensBefore: number; completedAt: number; sincePrevCompactionMs: number | null }
+
+/** 任一請求缺用量就整筆不可得，不把部分加總寫成完整值。 */
+function addUsage(total: TokenUsage | 'unavailable' | null, usage: TokenUsage | undefined): TokenUsage | 'unavailable' {
+  if (total === 'unavailable' || !usage) return 'unavailable';
+  if (!total) return usage;
+  return {
+    input: total.input + usage.input, output: total.output + usage.output, cacheRead: total.cacheRead + usage.cacheRead, cacheWrite: total.cacheWrite + usage.cacheWrite,
+    ...(total.reasoning !== undefined && usage.reasoning !== undefined ? { reasoning: total.reasoning + usage.reasoning } : {})
+  };
+}
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -98,6 +123,9 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
   const messages = new Map<string, string>();
   let compactionAttempt: CompactionAttempt = { source: 'default' };
   let customCompactionFailures = 0;
+  /** 序號只給真的開始過的壓縮；時間與未發出的 aftermath 都是會話級狀態。 */
+  let compactionCycle = 0, lastCompletedCompactionAt: number | undefined;
+  let lifecycle: CompactionLifecycle | undefined, pendingAftermath: PendingAftermath | undefined;
 
   const runtime = await createModelRuntime(gateway, {
     ...at, kind: () => compacting ? 'compaction' : 'turn', onFatal: options.onFatal,
@@ -115,8 +143,16 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
         }
       }
     },
-    // 摘要請求裡的 tool call 不會執行；記進去會讓 `Reply.toolCalls` 虛增。
-    onResponse: (request, message) => { if (!compacting) for (const part of message.content) if (part.type === 'toolCall') origin.set(part.id, request); }
+    onResponse: (request, message) => {
+      // 摘要請求裡的 tool call 不會執行，記進去會讓 `Reply.toolCalls` 虛增；這裡只累計用量。
+      if (compacting) {
+        if (!lifecycle) return;
+        lifecycle.summaryRequests++;
+        lifecycle.summaryUsage = addUsage(lifecycle.summaryUsage, reportedUsage(message));
+        return;
+      }
+      for (const part of message.content) if (part.type === 'toolCall') origin.set(part.id, request);
+    }
   });
   const ref = parseModelRef(options.model), model = runtime.getModel(ref.providerID, ref.modelID);
   if (!model) throw new Error(`model ${options.model} is not available`);
@@ -230,14 +266,24 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
     return { source, ...(fallbackReason ? { fallbackReason } : {}), ...(cancelReason ? { cancelReason } : {}) };
   };
 
+  /** `compaction.end` 的生命週期欄位；沒有對應的開始事件（Pi 在 hook 之前就放棄）時一律 null。 */
+  const lifecycleFacts = (ended: CompactionLifecycle | undefined, endedAt: number) => ({
+    cycle: ended?.cycle ?? null, durationMs: ended ? endedAt - ended.startedAt : null, tokensBefore: ended?.tokensBefore ?? null,
+    summaryRequests: ended?.summaryRequests ?? null, summaryUsage: ended?.summaryUsage ?? null, sincePrevCompactionMs: ended?.sincePrevCompactionMs ?? null
+  });
+
   const hooks: ExtensionFactory = pi => {
     pi.on('session_before_compact', async (event, ctx) => {
       compacting = true;
       compactionAttempt = { source: 'default' };
-      const { preparation: p } = event;
+      const { preparation: p } = event, startedAt = Date.now(), cycle = ++compactionCycle;
+      lifecycle = {
+        cycle, startedAt, tokensBefore: p.tokensBefore, sincePrevCompactionMs: lastCompletedCompactionAt === undefined ? null : startedAt - lastCompletedCompactionAt,
+        summaryRequests: 0, summaryUsage: null
+      };
       try {
         const kept = event.branchEntries.slice(event.branchEntries.findIndex(e => e.id === p.firstKeptEntryId));
-        trace.event('compaction.start', { ...at, reason: event.reason, tokensBefore: p.tokensBefore, splitTurn: p.isSplitTurn, previousSummary: p.previousSummary ?? null,
+        trace.event('compaction.start', { ...at, cycle, reason: event.reason, tokensBefore: p.tokensBefore, splitTurn: p.isSplitTurn, previousSummary: p.previousSummary ?? null,
           summarized: [...p.messagesToSummarize, ...p.turnPrefixMessages].map(m => trace.blob(m)), kept: kept.flatMap(e => e.type === 'message' ? [trace.blob(e.message)] : []) });
       } catch (error) { hookError('compaction.start', error); }
       // verifier 用 Pi 預設摘要，不帶 CTF 模板與宿主快照。
@@ -245,9 +291,14 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
     });
     pi.on('session_compact', async event => {
       compacting = false;
+      const completedAt = Date.now(), ended = lifecycle;
+      lifecycle = undefined;
+      lastCompletedCompactionAt = completedAt;
       trace.event('compaction.end', { ...at, reason: event.reason, status: 'completed', summary: event.compactionEntry.summary, firstKeptEntryId: event.compactionEntry.firstKeptEntryId,
-        ...compactionFacts(event.fromExtension ? 'custom' : compactionAttempt.source) });
+        ...compactionFacts(event.fromExtension ? 'custom' : compactionAttempt.source), ...lifecycleFacts(ended, completedAt) });
       if (finished) return;
+      // 下一批工具結果出現時記 aftermath；其間再次壓縮會覆蓋這一筆。
+      if (role === 'solver' && ended) pendingAftermath = { cycle: ended.cycle, tokensBefore: ended.tokensBefore, completedAt, sincePrevCompactionMs: ended.sincePrevCompactionMs };
       try {
         if (options.buildCompaction) {
           const built = await options.buildCompaction();
@@ -269,22 +320,29 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
     });
     pi.on('session_compact_failed', event => {
       compacting = false;
+      const ended = lifecycle;
+      lifecycle = undefined;
       if (event.aborted) compactionAttempt.cancelReason ??= 'aborted';
-      trace.event('compaction.end', { ...at, reason: event.reason, status: event.aborted ? 'cancelled' : 'failed', error: event.errorMessage ?? null, ...compactionFacts(compactionAttempt.source) });
+      trace.event('compaction.end', { ...at, reason: event.reason, status: event.aborted ? 'cancelled' : 'failed', error: event.errorMessage ?? null,
+        ...compactionFacts(compactionAttempt.source), ...lifecycleFacts(ended, Date.now()) });
     });
     pi.on('turn_end', async (event, ctx) => {
       let usage: ReturnType<typeof ctx.getContextUsage>;
       try { usage = ctx.getContextUsage(); }
-      catch (error) { hookError('turn_end.usage', error); return; }
+      catch (error) { hookError('turn_end.usage', error); }
       // 只在模型還會繼續（剛呼叫過工具）時送出；沒有工具結果或本 run 已結束就不注入也不 mark。
       if (!event.toolResults.length || finished) return;
       const batch: AgentToolRecord[] = [];
       const processedIds: string[] = [];
+      /** 本批模型呼叫的工具名，含參數或名稱不合法、沒有執行的呼叫。 */
+      const called: string[] = [];
       try {
         for (const result of event.toolResults) {
           const id = String((result as { toolCallId?: unknown }).toolCallId ?? '');
           processedIds.push(id);
           const record = outcomes.get(id);
+          const name = result.toolName || record?.tool;
+          if (name) called.push(name);
           if (!record) continue;
           record.isError = result.isError === true;
           batch.push({
@@ -292,11 +350,25 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
             isError: record.isError, ...(record.outcome ? { outcome: record.outcome } : {})
           });
         }
-        if (!batch.length) return;
         const finish = batch.some(record => record.outcome?.finish === true);
+        let crossedCompactionDuplicates: number | null = null;
+        if (batch.length && !finish) {
+          try {
+            const facts = await options.onToolBatch?.({ records: batch, finish: false });
+            if (facts) crossedCompactionDuplicates = facts.crossedCompactionDuplicates ?? null;
+          } catch (error) { hookError('turn_end.observe', error); }
+        }
+        // 放在下面兩個提前返回之前：全無效呼叫與 finish 批次一樣是壓縮後的首批行動。
+        if (pendingAftermath) {
+          const { cycle, tokensBefore, completedAt, sincePrevCompactionMs } = pendingAftermath;
+          pendingAftermath = undefined;
+          trace.event('compaction.aftermath', {
+            ...at, cycle, tokensBefore, observedTokens: usage?.tokens ?? 'unavailable', firstTools: called, actionCategory: classifyCompactionAction(called),
+            crossedCompactionDuplicates, sinceCompactionMs: Date.now() - completedAt, sincePrevCompactionMs
+          });
+        }
+        if (!batch.length) return;
         if (finish) { finished = true; return; }
-        try { await options.onToolBatch?.({ records: batch, finish: false }); }
-        catch (error) { hookError('turn_end.observe', error); }
 
         // headroom 檢查在窺看與 commit 之前；不足時 pending 全部保留，不 mark loaded/reminded。
         if (!usage || usage.tokens === null) return;

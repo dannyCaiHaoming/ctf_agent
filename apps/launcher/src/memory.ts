@@ -9,7 +9,8 @@ import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { Redactor } from './trace.js';
 
-export const NOTE_KINDS = ['fact', 'hypothesis', 'refuted', 'question', 'candidate'] as const;
+/** `next` 是打算做的下一步：壓縮後排在最前，完成後以 `supersedes` 更新。 */
+export const NOTE_KINDS = ['fact', 'hypothesis', 'refuted', 'question', 'candidate', 'next'] as const;
 export type NoteKind = typeof NOTE_KINDS[number];
 export interface Note { id: string; kind: NoteKind; text: string; evidence: string[]; supersedes: string[]; supersededBy: string | null; at: string }
 
@@ -70,9 +71,9 @@ export class Experience {
     return entry;
   }
 
-  /** 候選答案一律不存；沒有可保存的筆記時回傳 undefined。 */
+  /** 候選答案一律不存；`next` 只對本次求解有意義，也不存。沒有可保存的筆記時回傳 undefined。 */
   async save(input: { run: string; challenge: string; title: string | null; solved: boolean; notes: Note[] }): Promise<ExperienceEntry | undefined> {
-    const notes = input.notes.filter(n => n.kind !== 'candidate').map(n => ({ kind: n.kind, text: scrub(this.redactor, n.text) }));
+    const notes = input.notes.filter(n => n.kind !== 'candidate' && n.kind !== 'next').map(n => ({ kind: n.kind, text: scrub(this.redactor, n.text) }));
     if (!notes.length) return undefined;
     const entry: ExperienceEntry = { id: randomUUID(), run: input.run, challenge: input.challenge, title: input.title, solved: input.solved, at: new Date().toISOString(), notes };
     await mkdir(dirname(this.path), { recursive: true });

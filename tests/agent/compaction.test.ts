@@ -5,7 +5,8 @@ import { expect, it, vi } from 'vitest';
 import { computeCompactionSettings } from '../../apps/launcher/src/compaction.js';
 import { ExplorationLedger } from '../../apps/launcher/src/exploration.js';
 import { solvingModel } from '../../fixtures/offline-task.js';
-import { systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
+import { lastResult, systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
+import { RunView } from '../../scripts/trace.js';
 import { call, offlineRun } from '../helpers/run.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
@@ -108,6 +109,17 @@ it('第二次壓縮帶上先前摘要；超過 4096 tokens 的長摘要照樣接
   const second = text(summaries[1]!.body.messages.at(-1)!.content);
   expect(second).toContain('<previous-summary>\nSUMMARY-ONE ssss');
   expect(second).toContain('增量更新');
+
+  // 生命週期：序號遞增、摘要用量等於那次摘要回應回報的值、只有第二次有距上次壓縮的時間。
+  const starts = view.events.filter(e => e.type === 'compaction.start'), ends = view.events.filter(e => e.type === 'compaction.end');
+  expect([starts.map(e => e.cycle), ends.map(e => [e.cycle, e.summaryRequests])]).toEqual([[1, 2], [[1, 1], [2, 1]]]);
+  expect(ends.map(e => e.tokensBefore)).toEqual(starts.map(e => e.tokensBefore));
+  expect(ends.map(e => e.summaryUsage)).toEqual(view.events.filter(e => e.type === 'model.response' && e.kind === 'compaction').map(e => e.usage));
+  expect(ends.map(e => [typeof e.durationMs, e.sincePrevCompactionMs === null])).toEqual([['number', true], ['number', false]]);
+  expect(ends[1]!.sincePrevCompactionMs).toEqual(expect.any(Number));
+  // aftermath 以 session+cycle 配對；第二次壓縮後沒有工具批次，保持 null。
+  expect((view.compactions() as Record<string, any>[]).map(c => [c.cycle, c.aftermath?.actionCategory ?? null])).toEqual([[1, 'experiment'], [2, null]]);
+  expect(view.timeline().join('\n')).toContain('壓縮後首批工具 cycle 1：experiment（ctf_workspace_write）');
 });
 
 it.each<[string, ScriptedReply]>([
@@ -127,6 +139,16 @@ it.each<[string, ScriptedReply]>([
   expect(compaction).toMatchObject({ status: 'completed', source: 'fallback', fallbackReason: reason, summary: expect.stringContaining('DEFAULT-SUMMARY') });
   expect(view.events.filter(e => e.type === 'agent.hook_error')).toEqual([expect.objectContaining({ hook: 'compaction.custom', error: expect.stringContaining(reason) })]);
   expectTask(allText(received[compaction!.nextRequest - 1]!.body));
+
+  // 自訂與預設摘要算在同一個生命週期；任一請求缺用量（500）就整筆 unavailable，否則兩次相加。
+  const end = view.events.find(e => e.type === 'compaction.end')!;
+  const reported = view.events.filter(e => e.type === 'model.response' && e.kind === 'compaction').map(e => e.usage as 'unavailable' | { input: number; output: number });
+  expect(end).toMatchObject({ cycle: 1, summaryRequests: 2 });
+  if (reason === 'error') expect(end.summaryUsage).toBe('unavailable');
+  else {
+    const [custom, fallback] = reported as { input: number; output: number }[];
+    expect(end.summaryUsage).toMatchObject({ input: custom!.input + fallback!.input, output: custom!.output + fallback!.output });
+  }
 });
 
 it('ctx.modelRegistry.complete 拋錯時記 exception 並退回預設摘要', async () => {
@@ -172,6 +194,7 @@ it('摘要時共用預算用完：取消壓縮、不退回預設摘要', async (
   expect(state.usage.modelCalls).toBe(4);
   expect(view.events.filter(e => e.type === 'model.response' && e.kind === 'compaction')).toEqual([expect.objectContaining({ sent: false })]);
   expect(view.compactions()).toEqual([expect.objectContaining({ status: 'cancelled', source: 'custom', cancelReason: 'budget_exceeded' })]);
+  expect(view.events.find(e => e.type === 'compaction.end')).toMatchObject({ cycle: 1, summaryRequests: 0, summaryUsage: null, durationMs: expect.any(Number) });
 });
 
 it.each<[string, 'user' | 'deadline', string]>([
@@ -185,6 +208,7 @@ it.each<[string, 'user' | 'deadline', string]>([
   expect(result.status).toBe(status);
   expect(received).toHaveLength(5);
   expect(view.compactions()).toEqual([expect.objectContaining({ status: 'cancelled', source: 'custom', cancelReason: 'aborted' })]);
+  expect(view.events.find(e => e.type === 'compaction.end')).toMatchObject({ cycle: 1, summaryRequests: 1, summaryUsage: 'unavailable' });
 });
 
 it('先前摘要放不進摘要請求時以 input_budget 退回預設摘要', async () => {
@@ -253,6 +277,125 @@ it('verifier 的壓縮用 Pi 預設摘要，不帶 CTF 模板或宿主快照，�
   }
   expect(view.events.filter(e => ['memory.inject', 'exploration.inject', 'retrieval.inject'].includes(e.type) && e.role === 'verifier')).toEqual([]);
   expect(allText(received[compactions[0]!.nextRequest - 1]!.body)).not.toContain('以下是原任務與授權範圍');
+  // 壓縮後 verifier 仍呼叫工具，但不記 aftermath、不帶續做原則。
+  expect(view.events.filter(e => e.type === 'compaction.aftermath')).toEqual([]);
+  expect(view.events.find(e => e.type === 'compaction.end')).toMatchObject({ session: 'offline-sum-verifier-1', cycle: 1 });
+  for (const { body } of received) if (systemText(body).includes('角色：verifier')) expect(allText(body)).not.toContain('續做原則');
+});
+
+it('壓縮後依序重注任務、筆記（最新 next 置頂）、探索、續做原則，不帶已讀清單', async () => {
+  const turns = [
+    call('ctf_note_write', { kind: 'next', text: 'NEXT-OLD 讀材料' }),
+    call('ctf_note_write', { kind: 'fact', text: 'FACT-MARK', evidence: ['call_1_1'] }),
+    call('ctf_note_write', { kind: 'hypothesis', text: 'HYPO-MARK' }),
+    call('ctf_note_write', { kind: 'next', text: 'NEXT-NEW 跑加總' }),
+    call('ctf_exploration_plan', { goal: 'EXPLORE-GOAL', candidates: candidates(3), chosen_index: 0, rationale: 'smallest' }),
+    call('ctf_exploration_result', { id: 'exp-1', outcome: 'inconclusive', summary: 'not yet', evidence: ['call_5_1'] }),
+    call('ctf_workspace_read', { path: 'materials/numbers.txt' }, filler(8_000)),
+    call('ctf_job_run', { argv: ['sh', '-c', 'printf JOB-OUTPUT'] }, filler(8_000)),
+    { ...work(9), usage: usage(15_000) }
+  ];
+  const { view, received, result } = await offlineRun(temp, script(turns, () => ({ text: 'CTF-SUMMARY' })), { model: SMALL });
+  expect(result.status).toBe('completed');
+  const [compaction] = view.compactions() as Record<string, any>[];
+  const merged = received[compaction!.nextRequest - 1]!.body.messages.map(m => text(m.content)).find(body => body.includes('以下是原任務與授權範圍'))!;
+  const order = ['以下是原任務與授權範圍', '這是你自己寫的有效筆記', '[next] NEXT-NEW', '[hypothesis] HYPO-MARK', '[fact]（證據：call_1_1） FACT-MARK', '[next] NEXT-OLD',
+    '以下是仍有效的探索紀錄', 'exp-1 [inconclusive]（證據：call_5_1） EXPLORE-GOAL', '續做原則：'];
+  const at = order.map(mark => merged.indexOf(mark));
+  expect(at.every(index => index >= 0), JSON.stringify(at)).toBe(true);
+  expect(at).toEqual([...at].sort((a, b) => a - b));
+  // 不附已讀檔案、job 清單或工具原文。
+  const job = view.events.find(e => e.type === 'tool.end' && e.tool === 'ctf_job_run')!.raw as { job: string };
+  for (const absent of ['materials/numbers.txt', job.job, 'JOB-OUTPUT']) expect(merged).not.toContain(absent);
+  expect(view.events.find(e => e.type === 'memory.inject')).toMatchObject({ items: ['note-4', 'note-3', 'note-2', 'note-1'] });
+});
+
+/** 前三回合寫檔、第四回合超過 16k 視窗的門檻；`after` 是壓縮後的回合。 */
+const compactThen = (...after: ScriptedReply[]) => [work(1), work(2), work(3), work(4, 15_000), ...after];
+const afterRun = (turns: ScriptedReply[]) => offlineRun(temp, script(turns, () => ({ text: 'CTF-SUMMARY' })), { model: SMALL });
+const aftermaths = (view: RunView) => view.events.filter(e => e.type === 'compaction.aftermath');
+const read = () => call('ctf_workspace_read', { path: 'materials/numbers.txt' });
+
+it.each<[string, ScriptedReply, string, string]>([
+  ['讀取', read(), 'read', 'ctf_workspace_read'],
+  ['實驗', call('ctf_job_run', { argv: ['sh', '-c', 'printf after'] }), 'experiment', 'ctf_job_run'],
+  ['提交前發布', call('ctf_artifact_publish', { source: 'file', path: 'work/f1.txt' }), 'submit', 'ctf_artifact_publish'],
+  ['更新狀態', call('ctf_note_write', { kind: 'next', text: '跑下一個實驗' }), 'state_update', 'ctf_note_write']
+])('壓縮後第一批工具記一次 aftermath（%s）', async (_, first, category, tool) => {
+  const { view, result } = await afterRun(compactThen(first, work(6)));
+  expect(result.status).toBe('completed');
+  const start = view.events.find(e => e.type === 'compaction.start')!;
+  expect(aftermaths(view)).toEqual([expect.objectContaining({
+    session: 'offline-sum-solver', role: 'solver', cycle: 1, tokensBefore: start.tokensBefore, observedTokens: expect.any(Number), firstTools: [tool],
+    actionCategory: category, crossedCompactionDuplicates: 0, sinceCompactionMs: expect.any(Number), sincePrevCompactionMs: null
+  })]);
+  expect((view.compactions() as Record<string, any>[])[0]!.aftermath).toMatchObject({ actionCategory: category, firstTools: [tool], crossedCompactionDuplicates: 0 });
+});
+
+it('全無效呼叫的批次也記 aftermath（工具名取自 toolResults），之後的批次不再記', async () => {
+  const invalid = { toolCalls: [{ name: 'ctf_missing_tool', arguments: {} }, { name: 'ctf_job_run', arguments: {} }] };
+  const { view, result } = await afterRun(compactThen(invalid, read()));
+  expect(result.status).toBe('completed');
+  expect(view.events.filter(e => e.type === 'tool.end' && e.tool === 'ctf_job_run')).toEqual([expect.objectContaining({ executed: false, isError: true })]);
+  expect(aftermaths(view)).toEqual([expect.objectContaining({ firstTools: ['ctf_missing_tool', 'ctf_job_run'], actionCategory: 'experiment', crossedCompactionDuplicates: null })]);
+});
+
+it('供應商沒回報用量時 observedTokens 記 unavailable', async () => {
+  const { view, result } = await afterRun(compactThen({ ...read(), usage: null }));
+  expect(result.status).toBe('completed');
+  expect(aftermaths(view)).toEqual([expect.objectContaining({ observedTokens: 'unavailable', actionCategory: 'read' })]);
+});
+
+it('壓縮後重做相同操作：aftermath 記下跨壓縮重複數', async () => {
+  const job = () => call('ctf_job_run', { argv: ['sh', '-c', 'printf same'] });
+  const { view, result } = await afterRun([work(1), work(2), work(3), { ...job(), text: filler(8_000), usage: usage(15_000) }, job()]);
+  expect(result.status).toBe('completed');
+  expect(view.events.filter(e => e.type === 'exploration.duplicate')).toEqual([expect.objectContaining({ compaction: true })]);
+  expect(aftermaths(view)).toEqual([expect.objectContaining({ actionCategory: 'experiment', crossedCompactionDuplicates: 1 })]);
+});
+
+it('壓縮後第一批就是解題提交：記 submit，重複數為未知', async () => {
+  let version = '', step = 0;
+  const json = (request: ChatRequest, tool: string) => JSON.parse(lastResult(request, tool)) as Record<string, string>;
+  const steps: ((request: ChatRequest) => ScriptedReply)[] = [
+    () => call('ctf_workspace_write', { path: 'work/a.txt', content: 'sum=100' }, filler(8_000)),
+    () => call('ctf_artifact_publish', { source: 'file', path: 'work/a.txt' }, filler(8_000)),
+    request => call('ctf_package_publish', { candidate: { ref: json(request, 'ctf_artifact_publish').ref }, extraction: 'file content' }, filler(8_000)),
+    request => { version = json(request, 'ctf_package_publish').version!; return work(4, 15_000); },
+    () => call('ctf_completion_request', { version })
+  ];
+  const { view, state } = await offlineRun(temp, request => isSummary(request) ? { text: 'CTF-SUMMARY' } : steps[step++]?.(request) ?? { text: '停止' }, { model: SMALL });
+  expect(state.challenges[0]).toMatchObject({ outcome: 'solved' });
+  expect(aftermaths(view)).toEqual([expect.objectContaining({ firstTools: ['ctf_completion_request'], actionCategory: 'submit', crossedCompactionDuplicates: null })]);
+});
+
+it('沒有開始事件的壓縮失敗（第二次 overflow 恢復）：生命週期欄位為 null，不占序號', async () => {
+  const { view } = await offlineRun(temp, script([work(1), work(2), work(3), { status: 413 }, { status: 413 }], () => ({ text: 'CTF-SUMMARY' })), { model: SMALL });
+  const ends = view.events.filter(e => e.type === 'compaction.end');
+  expect(ends.map(e => [e.reason, e.status, e.cycle])).toEqual([['overflow', 'completed', 1], ['overflow', 'failed', null]]);
+  expect(ends[1]).toMatchObject({ durationMs: null, tokensBefore: null, summaryRequests: null, summaryUsage: null, sincePrevCompactionMs: null });
+  expect(view.events.filter(e => e.type === 'compaction.start')).toHaveLength(1);
+});
+
+it('舊紀錄沒有生命週期欄位時 compactions() 以 null 呈現', () => {
+  const view = new RunView({ truncated: false, resolve: value => value, events: [
+    { seq: 1, at: '2026-01-01T00:00:00.000Z', type: 'compaction.start', session: 's', tokensBefore: 10, summarized: [], kept: [] },
+    { seq: 2, at: '2026-01-01T00:00:01.000Z', type: 'compaction.end', session: 's', status: 'completed', summary: 'old' }
+  ] });
+  expect(view.compactions()).toEqual([expect.objectContaining({
+    status: 'completed', summary: 'old', cycle: null, durationMs: null, summaryRequests: null, summaryUsage: null, sincePrevCompactionMs: null, aftermath: null
+  })]);
+  expect(view.timeline()).toEqual(['00:00:00.000   壓縮開始：10 tokens，摘要 0 則、保留 0 則', '00:00:01.000   壓縮結束：completed']);
+});
+
+it('視窗 384000／輸出 64000：輸入約 250000 仍可要求 64000，門檻前收緊為 32768，超過 326400 才壓縮', async () => {
+  const turns = [work(1, 250_000, 100_000), work(2, 325_900, 100_000), work(3, 326_900, 100_000)];
+  const { view, received, result } = await offlineRun(temp, script(turns, () => ({ text: 'CTF-SUMMARY' })),
+    { model: { contextWindow: 384_000, maxTokens: 64_000 }, budget: { maxObservableTokens: 2_000_000 } });
+  expect(result.status).toBe('completed');
+  expect([received[1], received[2]].map(r => Number(r!.body.max_tokens))).toEqual([64_000, 32_768]);
+  expect(received.findIndex(r => isSummary(r.body))).toBe(3);
+  expect(view.compactions()).toEqual([expect.objectContaining({ status: 'completed', source: 'custom' })]);
 });
 
 it.each([[32_000, 24_000], [64_000, 51_712], [128_000, 108_800]])('視窗 %i：低於門檻 %i 不壓縮且保有輸出空間，超過才壓縮', async (window, threshold) => {

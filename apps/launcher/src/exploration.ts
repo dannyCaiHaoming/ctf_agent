@@ -5,6 +5,7 @@
  * 兩者都只由 solver 接線；verifier 不建立、不寫入也不注入。
  */
 import { createHash } from 'node:crypto';
+import { explorationBody, formatEvidenceLine } from './compaction.js';
 
 /** 探索工具與帳本的固定拒絕碼；tools.ts 會轉成模型可見的 denied。 */
 export class ExplorationRefused extends Error {
@@ -532,37 +533,33 @@ export interface FormattedExplorationContext {
   omittedCount: number;
 }
 
-/** 壓縮後放回上下文的有效探索摘要：最新 12 筆、總長不超過 6 KiB；只回報實際進文字的 id。 */
+/**
+ * 壓縮後放回上下文的有效探索摘要：最新 12 筆、總長不超過 6 KiB；只回報實際進文字的 id。
+ * 全部放得下就不裁；超過上限時單筆裁到四分之一（證據在正文前、保留整個 ref），由新到舊放入。
+ */
 export function formatExplorationContext(summaries: readonly ExplorationSummary[], maxEntries = EXPLORATION_CONTEXT_MAX_ENTRIES, maxBytes = EXPLORATION_CONTEXT_MAX_BYTES): FormattedExplorationContext | undefined {
   if (!summaries.length) return undefined;
   const selected = summaries.slice(-maxEntries);
-  const entries = selected.map(entry => {
-    const action = entry.chosen.action ? `｜動作：${entry.chosen.action}` : '';
-    const premise = entry.premise ? `｜前提：${entry.premise}` : '';
-    const summary = entry.summary ? `：${entry.summary}` : '';
-    const evidence = entry.evidence.length ? `（證據：${entry.evidence.join('、')}）` : '';
-    return { id: entry.id, line: `- ${entry.id} [${entry.status}] ${entry.goal}${action}${premise}${summary}${evidence}` };
+  const format = (entry: ExplorationSummary, max?: number) => ({
+    id: entry.id,
+    line: formatEvidenceLine(`- ${entry.id} [${entry.status}]`, entry.evidence, explorationBody({ ...entry, action: entry.chosen.action }), max)
   });
   const header = '先前的對話已壓縮。以下是仍有效的探索紀錄：';
   const omittedNote = (count: number): string => `…另有 ${count} 筆較舊探索紀錄因長度上限未列出`;
   const build = (list: readonly { id: string; line: string }[], omitted: number): string =>
     [header, ...list.map(item => item.line), ...(omitted > 0 ? [omittedNote(omitted)] : [])].join('\n');
-  const full = build(entries, 0);
-  if (Buffer.byteLength(full) <= maxBytes) return { text: full, includedIds: entries.map(entry => entry.id), omittedCount: 0 };
+  const untrimmed = selected.map(entry => format(entry));
+  const full = build(untrimmed, 0);
+  if (Buffer.byteLength(full) <= maxBytes) return { text: full, includedIds: untrimmed.map(entry => entry.id), omittedCount: 0 };
+  const entries = selected.map(entry => format(entry, Math.floor(maxBytes / 4)));
   let chosen: { id: string; line: string }[] = [];
   for (let i = entries.length - 1; i >= 0; i--) {
     const candidate = [entries[i]!, ...chosen];
     if (Buffer.byteLength(build(candidate, entries.length - candidate.length)) <= maxBytes) chosen = candidate;
     else break;
   }
-  if (!chosen.length) {
-    const newest = entries.at(-1)!;
-    const omitted = entries.length - 1;
-    let line = newest.line;
-    const suffix = '…';
-    while (line.length > 1 && Buffer.byteLength(build([{ ...newest, line: `${line}${suffix}` }], omitted)) > maxBytes) line = line.slice(0, -1);
-    chosen = [{ id: newest.id, line: `${line}${suffix}` }];
-  }
+  // 連最新一筆都放不下（極小上限）：只給它剩下的空間，仍不切開證據代號。
+  if (!chosen.length) chosen = [format(selected.at(-1)!, maxBytes - Buffer.byteLength(build([{ id: '', line: '' }], entries.length - 1)))];
   let text = build(chosen, entries.length - chosen.length);
   if (Buffer.byteLength(text) > maxBytes) {
     // 只有 header／極小上限時才會走到這裡；按字元截到 byte 上限，不留半個多位元組字元。

@@ -28,6 +28,10 @@ it('每個模型設定範例都能載入，金鑰只以環境變數引用', asyn
   }
 });
 
+it('volcano-plan 範例使用 384000 視窗與 64000 輸出上限（兩者共用視窗）', () => {
+  expect(read('pi.volcano-plan.example.json').providers['volcano-plan'].models['deepseek-v4.1-flash']).toMatchObject({ contextWindow: 384_000, maxTokens: 64_000 });
+});
+
 it('profile 拒絕未知欄位、缺少的硬上限、超出範圍的值與公用 OAST', async () => {
   const base = read('release-profile.example.json'), budget = base.budget;
   for (const [value, pattern] of [

@@ -129,6 +129,34 @@ describe('ExplorationLedger', () => {
   });
 });
 
+describe('formatExplorationContext 證據前置', () => {
+  const base: ExplorationSummary = {
+    id: 'exp-1', goal: 'goal-1', chosen: candidate('a-1'), rationale: 'r', status: 'refuted', summary: 'ruled out',
+    evidence: ['work/http/1.bin', 'call_2_1'], supersedes: [], at: '2026-01-01T00:00:00.000Z'
+  };
+
+  it('puts whole evidence refs before the text and clips bodies only when the section exceeds its limit', () => {
+    expect(formatExplorationContext([base])!.text).toBe('先前的對話已壓縮。以下是仍有效的探索紀錄：\n- exp-1 [refuted]（證據：work/http/1.bin、call_2_1） goal-1｜動作：a-1：ruled out');
+    // 單筆超過四分之一但整段放得下：不裁。
+    const long = { ...base, summary: '結'.repeat(1_000) };
+    expect(formatExplorationContext([long])!.text.endsWith(`：${long.summary}`)).toBe(true);
+    // 整段超限：各筆裁正文，證據代號整個保留或整個略去。
+    const refs = Array.from({ length: 16 }, (_, i) => `work/http/${i}-${'r'.repeat(180)}.bin`);
+    const many = Array.from({ length: 5 }, (_, i) => ({ ...base, id: `exp-${i + 1}`, summary: '結'.repeat(1_000), evidence: refs }));
+    const formatted = formatExplorationContext(many)!;
+    expect(Buffer.byteLength(formatted.text)).toBeLessThanOrEqual(6 * 1024);
+    expect(formatted.includedIds).toContain('exp-5');
+    expect(formatted.includedIds).not.toContain('exp-1');
+    for (const line of formatted.text.split('\n').filter(item => item.startsWith('- exp-'))) {
+      const items = /（證據：([^）]*)）/.exec(line)![1]!.split('、');
+      expect(items.slice(0, -1).every(item => refs.includes(item))).toBe(true);
+      expect(items.at(-1)).toBe(`另略 ${refs.length - items.length + 1} 項`);
+      expect(line).toContain('） goal-1');
+      expect(line.endsWith('…')).toBe(true);
+    }
+  });
+});
+
 describe('ActionTracker', () => {
   it('reminds on the second identical job result but not on a different result', () => {
     const tracker = new ActionTracker();

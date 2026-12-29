@@ -14,6 +14,8 @@ import { loadTrace, type LoadedTrace, type TraceEvent } from '../apps/launcher/s
 const NONE = '未發生';
 const text = (value: unknown): string => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 const short = (value: unknown, max = 100): string => { const s = (typeof value === 'string' ? value : JSON.stringify(value) ?? '').replace(/\s+/g, ' '); return s.length > max ? `${s.slice(0, max)}…` : s; };
+/** 舊紀錄與沒有開始事件的壓縮沒有序號。 */
+const cycleTag = (event: TraceEvent): string => typeof event.cycle === 'number' ? ` cycle ${event.cycle}` : '';
 
 export class RunView {
   readonly events: TraceEvent[];
@@ -127,15 +129,23 @@ export class RunView {
     };
   }
 
+  /** 生命週期欄位與 aftermath 以 session+cycle 配對；舊紀錄缺欄為 null。 */
   compactions() {
     const starts = this.of('compaction.start');
     return starts.length ? starts.map(s => {
-      const start = this.full(s)!, end = this.full(this.events.find(e => e.type === 'compaction.end' && e.session === s.session && e.seq > s.seq)), next = this.events.find(e => e.type === 'model.request' && e.session === s.session && e.kind === 'turn' && e.seq > s.seq);
+      const start = this.full(s)!, next = this.events.find(e => e.type === 'model.request' && e.session === s.session && e.kind === 'turn' && e.seq > s.seq);
+      const end = this.full(this.events.find(e => e.type === 'compaction.end' && e.session === s.session && e.seq > s.seq && (s.cycle === undefined || e.cycle === s.cycle)));
+      const after = s.cycle === undefined ? undefined : this.find('compaction.aftermath', { session: s.session, cycle: s.cycle });
       return {
-        session: s.session, reason: s.reason, tokensBefore: s.tokensBefore, summarized: start.summarized, kept: start.kept, status: end?.status ?? '沒有結束紀錄',
+        session: s.session, reason: s.reason, cycle: s.cycle ?? null, tokensBefore: s.tokensBefore, summarized: start.summarized, kept: start.kept, status: end?.status ?? '沒有結束紀錄',
         // 舊紀錄沒有來源欄位。
         source: end?.source ?? null, ...(end?.fallbackReason ? { fallbackReason: end.fallbackReason } : {}), ...(end?.cancelReason ? { cancelReason: end.cancelReason } : {}),
-        summary: end?.summary ?? null, nextRequest: next?.request ?? null
+        durationMs: end?.durationMs ?? null, summaryRequests: end?.summaryRequests ?? null, summaryUsage: end?.summaryUsage ?? null, sincePrevCompactionMs: end?.sincePrevCompactionMs ?? null,
+        summary: end?.summary ?? null, nextRequest: next?.request ?? null,
+        aftermath: after ? {
+          observedTokens: after.observedTokens, firstTools: after.firstTools, actionCategory: after.actionCategory,
+          crossedCompactionDuplicates: after.crossedCompactionDuplicates, sinceCompactionMs: after.sinceCompactionMs
+        } : null
       };
     }) : NONE;
   }
@@ -187,8 +197,9 @@ export class RunView {
         case 'exploration.result': return `  探索結果 ${String(e.id)}：${String(e.outcome)}`;
         case 'exploration.duplicate': return `  重複操作 ${String(e.id)} ${String(e.label)}${e.reminded ? '（提醒）' : ''}`;
         case 'exploration.inject': return `  重新注入探索 ${short(e.items)}`;
-        case 'compaction.start': return `  壓縮開始：${String(e.tokensBefore)} tokens，摘要 ${(e.summarized as unknown[]).length} 則、保留 ${(e.kept as unknown[]).length} 則`;
-        case 'compaction.end': return `  壓縮結束：${String(e.status)}${e.source ? `，摘要來源 ${String(e.source)}` : ''}${e.fallbackReason ? `（退回原因 ${String(e.fallbackReason)}）` : ''}${e.cancelReason ? `（取消原因 ${String(e.cancelReason)}）` : ''}`;
+        case 'compaction.start': return `  壓縮開始${cycleTag(e)}：${String(e.tokensBefore)} tokens，摘要 ${(e.summarized as unknown[]).length} 則、保留 ${(e.kept as unknown[]).length} 則`;
+        case 'compaction.end': return `  壓縮結束${cycleTag(e)}：${String(e.status)}${e.source ? `，摘要來源 ${String(e.source)}` : ''}${e.fallbackReason ? `（退回原因 ${String(e.fallbackReason)}）` : ''}${e.cancelReason ? `（取消原因 ${String(e.cancelReason)}）` : ''}${typeof e.durationMs === 'number' ? `，${e.durationMs}ms` : ''}`;
+        case 'compaction.aftermath': return `  壓縮後首批工具${cycleTag(e)}：${String(e.actionCategory)}（${(e.firstTools as string[]).join('、')}），context ${String(e.observedTokens)}，跨壓縮重複 ${String(e.crossedCompactionDuplicates ?? '未知')}`;
         case 'handoff.dispatch': return `  交接 ${String(e.from)} → ${String(e.to)}`;
         case 'handoff.return': return `  交回 ${String(e.from)} → ${String(e.to)}：${String(e.status)}`;
         case 'run.stop': return `停止：${String(e.reason)}`;

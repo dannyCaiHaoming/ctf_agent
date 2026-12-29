@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { openAgent, type Agent, type AgentNotice, type Reply } from './agent.js';
-import { COMPACTION_POLICY, headBytes, type CompactionHostSnapshot } from './compaction.js';
+import { COMPACTION_CONTINUATION_RULE, COMPACTION_POLICY, formatNotesForCompaction, headBytes, type CompactionHostSnapshot } from './compaction.js';
 import { ActionTracker, ExplorationLedger, formatExplorationContext, type PendingDuplicateReminder } from './exploration.js';
 import { CookieJar } from './http-tools.js';
 import { Notes } from './memory.js';
@@ -210,11 +210,13 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
   let verifications = 0;
   const agent = await open(ctx, binding, solverTools(services, binding, { active, verify: (version, call) => verify(ctx, binding, ++verifications, version, call) }), {
     onToolBatch: ({ records }) => {
+      let crossedCompactionDuplicates: number | undefined;
       try {
         const events = tracker.ingest(records.map(record => ({
           tool: record.tool, toolCallId: record.toolCallId, args: record.args, isError: record.isError,
           value: record.outcome?.value, ...(record.outcome?.audit ? { audit: record.outcome.audit } : {})
         })));
+        crossedCompactionDuplicates = events.filter(event => event.compaction).length;
         for (const event of events) {
           const { type: _type, ...data } = event;
           trace.event('exploration.duplicate', { ...at, ...data });
@@ -226,6 +228,8 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
         })), tracker.writtenPaths());
         router.observe(observations);
       } catch (error) { traceErrors('scan', error); }
+      // 追蹤失敗就是沒有觀察到，不回報 0。
+      return crossedCompactionDuplicates === undefined ? undefined : { crossedCompactionDuplicates };
     },
     peekTurnEnd: async () => {
       preparedTurnEnd = undefined;
@@ -265,20 +269,14 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
     getCompactionSnapshot: compactionSnapshot,
     buildCompaction: async () => {
       tracker.noteCompaction();
-      // 若本輪要注入 pending Skill reference，放在合併訊息最前面，維持固定前導說明在開頭。
+      // pending Skill reference 放在任務、筆記、探索與續做原則之後：壓縮後先看到授權範圍與目前進度，通用參考在後。
       let route: PreparedRoute | undefined;
       try { route = await prepareRoute(); }
       catch (error) { traceErrors('compaction.route', error); }
       const routeText = route && compactionPart('route', () => formatSkillRouteInjection(route.match, route.body));
       // 授權目標與提交限制每次壓縮都重新附上，不靠摘要轉述。
       const task = compactionPart('task', () => `以下是原任務與授權範圍（宿主提供，壓縮後重新附上）：\n${taskBlock()}`);
-      const notes = compactionPart('notes', () => {
-        const found = state.notes.read();
-        return found.length ? {
-          ids: found.map(note => note.id),
-          text: `先前的對話已壓縮。這是你自己寫的有效筆記：\n${found.map(n => `- ${n.id} [${n.kind}] ${n.text}${n.evidence.length ? `（證據：${n.evidence.join('、')}）` : ''}`).join('\n')}`
-        } : undefined;
-      });
+      const notes = compactionPart('notes', () => formatNotesForCompaction(state.notes.read()));
       const exploration = compactionPart('exploration', () => {
         const entries = state.exploration.active(12);
         return entries.length ? formatExplorationContext(entries, 12, 6 * 1024) : undefined;
@@ -289,10 +287,9 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
         const loaded = router.loadedList();
         return loaded.length ? `已載入 Skill 參考（內容可能已不在上下文，需要時用 skill 重讀）：${loaded.join('、')}` : undefined;
       });
-      const content = [routeText, task, notes?.text, exploration?.text, duplicates?.text, budgetText, skills].filter(Boolean).join('\n\n');
-      if (!content) return undefined;
+      const content = [task, notes?.text, exploration?.text, COMPACTION_CONTINUATION_RULE, routeText, duplicates?.text, budgetText, skills].filter(Boolean).join('\n\n');
       const meta: Record<string, unknown> = {
-        ...(notes ? { items: notes.ids } : {}),
+        ...(notes?.includedIds.length ? { items: notes.includedIds } : {}),
         ...(duplicates ? { duplicates: duplicates.items.map(item => item.id) } : {})
       };
       const hasMemory = !!notes || !!exploration;
@@ -305,8 +302,9 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
       return {
         notice,
         commit: (messageId: string) => {
-          if (notes) trace.event('memory.inject', { ...at, trigger: 'compaction', store: 'notes', items: notes.ids, message: messageId });
-          if (exploration) trace.event('exploration.inject', { ...at, trigger: 'compaction', items: exploration.includedIds, message: messageId });
+          // 只記實際寫進訊息的代號；空清單不記。
+          if (notes?.includedIds.length) trace.event('memory.inject', { ...at, trigger: 'compaction', store: 'notes', items: notes.includedIds, message: messageId });
+          if (exploration?.includedIds.length) trace.event('exploration.inject', { ...at, trigger: 'compaction', items: exploration.includedIds, message: messageId });
           if (route && routeText) emitSkillInject(route, messageId);
           if (duplicates?.items.length) tracker.commitReminder(duplicates.items);
           if (budgetText) budgetReminded = true;

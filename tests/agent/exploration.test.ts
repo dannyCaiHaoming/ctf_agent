@@ -107,7 +107,7 @@ it('壓縮後重新注入有效探索帳本（含 refuted）、不寫空 memory.
   expect(compactions).not.toBe('未發生');
   const nextRequest = Number(compactions[0]!.nextRequest);
   const body = JSON.stringify(received[nextRequest - 1]!.body.messages);
-  expect(body).toContain('exp-1 [refuted] rule out the static route');
+  expect(body).toContain('exp-1 [refuted]（證據：work/http/1.bin） rule out the static route');
   expect(body).toContain('route ruled out');
   expect(body).toContain('FINAL-MARKER');
 

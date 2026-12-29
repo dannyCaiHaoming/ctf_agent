@@ -11,6 +11,7 @@ description: 調查材料與授權目標、做實驗、產生候選，必要時�
 - 只在換方向或不可逆／高風險操作前用 `ctf_exploration_plan` 列 3–5 個候選、選定 index 與理由（一般 job 或翻頁不需要；每題上限 8 次）。plan 可與第一個動作同批送出；觀察後用 `ctf_exploration_result` 記 confirmed／refuted／inconclusive、結論與 evidence ref，取代舊條目用 `supersedes`；result 可與下一個動作同批。
 - 目標渠道不通、callback 不可用或預算用完時，改用仍可用的渠道，或說明缺口，不反覆嘗試同一個被拒的操作。收到重複操作提醒時，先看提醒附的 ref 或先寫 `ctf_note_write` 記錄結論，再決定是否重讀。
 - 有意義的發現、否定與換方向用 `ctf_note_write` 記下，附證據 ref。對話過長會被壓縮，筆記會重新放回上下文，沒寫下的細節可能消失。更新舊結論時用 `supersedes`。
+- 切換方向或預備長鏈分析時，可用 `ctf_note_write`（`kind: "next"`）記下下一個最小判別實驗；完成或前提改變時用 `supersedes` 更新，避免壓縮後重做已完成的步驟。
 - 需要參考過去其他題的做法時用 `ctf_experience_search`；結果只是線索，採用前核對條件。
 
 ## 候選與提交

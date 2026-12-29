@@ -429,7 +429,7 @@ function memoryTools(s: Services, b: SessionBinding): Tool[] {
   const { notes, challenge } = b.state, at = { session: b.session, role: b.role, challenge: challenge.id };
   return [
     { name: 'ctf_note_write', parameters: obj({ kind: oneOf([...NOTE_KINDS]), text: str(2000, 1), evidence: opt(list(str(200, 1), 0, 16)), supersedes: opt(list(Type.String({ pattern: '^note-\\d+$' }), 0, 16)) }),
-      description: 'Save one short note for this challenge (fact, hypothesis, refuted, question or candidate). evidence lists artifact, job or resource ids; supersedes replaces older notes. Active notes are put back into context after compaction. Never store credentials or cookies.',
+      description: 'Save one short note for this challenge (fact, hypothesis, refuted, question, candidate or next). next is the single next step you intend to take; the latest one is listed first after compaction, so supersede it once done. evidence lists artifact, job or resource ids; supersedes replaces older notes. Active notes are put back into context after compaction. Never store credentials or cookies.',
       run: async (args, call) => {
         const note = notes.write(args as { kind: NoteKind; text: string; evidence?: string[]; supersedes?: string[] });
         s.trace.event('memory.write', { ...at, toolCallId: call.id, note: note.id, content: note, superseded: note.supersedes });

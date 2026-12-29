@@ -6,6 +6,7 @@
 | --- | --- |
 | 了解產品、設定與驗收命令 | [README](../../README.md)、[設定](../../config/README.md)、[npm scripts](../../package.json) |
 | 查求解與驗證會話、停止、預算及紀錄 | [執行與紀錄](../development/run-lifecycle.md) |
+| 了解上下文壓縮策略與三個方案 | [策略分析](analysis/2026-12-29-context-compaction-strategies-and-options.md)、[調研補充](analysis/2026-12-29-compaction-memory-research.md)、[壓縮生命週期設計](designs/launcher/compaction-lifecycle.md) |
 | 修改程式或測試 | [TypeScript 準則](../development/typescript-guidelines.md) |
 | 接續工作或核對流程決策 | [當前交接](handoff.md)、[工作流設計](designs/workflow/multi-model-dev-workflow.md) |
 | 接手未解批次 | [做題手冊](../multi-model-solving-workflow.md)的模式 C、[診斷手冊](../unsolved-challenge-diagnosis-playbook.md) |

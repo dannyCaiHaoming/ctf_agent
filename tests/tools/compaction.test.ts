@@ -1,10 +1,15 @@
+import { join } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { describe, expect, it } from 'vitest';
 import {
-  buildCtfCompactionPrompt, computeCompactionSettings, EMPTY_SNAPSHOT, formatCompactionHostSnapshot, headBytes, validateCompactionResponse,
+  buildCtfCompactionPrompt, classifyCompactionAction, COMPACTION_CONTINUATION_RULE, computeCompactionSettings, EMPTY_SNAPSHOT, formatCompactionHostSnapshot,
+  formatEvidenceLine, formatNotesForCompaction, headBytes, sortNotesByPriority, validateCompactionResponse,
   type CompactionHostSnapshot, type CompactionPromptInput
 } from '../../apps/launcher/src/compaction.js';
+import { Experience, Notes } from '../../apps/launcher/src/memory.js';
+import { createRedactor } from '../../apps/launcher/src/trace.js';
+import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
 const HEADINGS = ['## Task, Scope & Constraints', '## Target & Tech Stack', '## Confirmed Facts', '## Refuted Approaches', '## Active Hypotheses', '## Key Files & Artifacts', '## Next Discriminating Experiment'];
 const user = (content: string): AgentMessage => ({ role: 'user', content, timestamp: 1 });
@@ -23,7 +28,7 @@ const block = (text: string, tag: string) => new RegExp(`<${tag}>\\n([\\s\\S]*?)
 describe('computeCompactionSettings', () => {
   it.each([
     [1_000, 250, 250], [4_000, 1_000, 1_000], [16_000, 4_000, 4_000], [32_000, 8_000, 8_000], [64_000, 12_288, 15_000],
-    [128_000, 19_200, 15_000], [200_000, 30_000, 15_000], [256_000, 32_000, 15_000], [1_000_000, 32_000, 15_000]
+    [128_000, 19_200, 15_000], [200_000, 30_000, 20_000], [256_000, 38_400, 25_600], [384_000, 57_600, 38_400], [1_000_000, 72_000, 38_400]
   ])('window %i → reserve %i, keep %i', (window, reserveTokens, keepRecentTokens) => {
     expect(computeCompactionSettings(window)).toEqual({ reserveTokens, keepRecentTokens });
   });
@@ -58,8 +63,8 @@ describe('formatCompactionHostSnapshot', () => {
       publications: [{ ref: 'ref-1', path: 'published/ref-1.bin', size: 12 }],
       loadedSkills: ['recon-investigation/SKILL.md']
     }));
-    expect(text).toContain('- note-1 [refuted] static route ruled out（證據：call_1_1）');
-    expect(text).toContain('- exp-1 [refuted] check route｜動作：GET /x｜前提：no auth：route is closed（證據：work/http/1.bin）');
+    expect(text).toContain('- note-1 [refuted]（證據：call_1_1） static route ruled out');
+    expect(text).toContain('- exp-1 [refuted]（證據：work/http/1.bin） check route｜動作：GET /x｜前提：no auth：route is closed');
     expect(text).toContain('- work/solve.py');
     expect(text).toContain('- ref-1（published/ref-1.bin，12 bytes）');
     expect(text).toContain('- recon-investigation/SKILL.md');
@@ -70,15 +75,27 @@ describe('formatCompactionHostSnapshot', () => {
   it('超過上限時保留最新的、寫明省略筆數，每一類都不被別類擠掉', () => {
     const notes = Array.from({ length: 60 }, (_, i) => note(i + 1, `${'x'.repeat(200)} #${i + 1}`));
     const text = formatCompactionHostSnapshot(snapshot({ notes, loadedSkills: ['web-exploitation/SKILL.md'] }));
-    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(6 * 1024);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(8 * 1024);
+    // 放得下超過舊的 6 KiB 上限。
+    expect(Buffer.byteLength(text)).toBeGreaterThan(6 * 1024);
     expect(text).toContain('- note-60 [fact]');
     expect(text).not.toContain('- note-1 [fact]');
     expect(text).toContain('web-exploitation/SKILL.md');
     const listed = text.split('\n').filter(line => line.startsWith('- note-')).length;
-    expect(text).toContain(`（另有 ${notes.length - listed} 筆較舊記錄因長度上限未列出）`);
+    expect(text).toContain(`（另有 ${notes.length - listed} 筆記錄因長度上限未列出；筆記可用 ctf_note_read 回查）`);
     // 保留下來的是連續的最新區段。
     expect(text).toContain(`- note-${notes.length - listed + 1} [fact]`);
     expect(text).not.toContain(`- note-${notes.length - listed} [fact]`);
+  });
+
+  it('筆記依續做優先序列出，超限時先留優先的，其他分區仍由新到舊', () => {
+    const notes = [{ ...note(1, 'x'.repeat(200)), kind: 'next' }, ...Array.from({ length: 59 }, (_, i) => note(i + 2, 'y'.repeat(200)))];
+    const writtenFiles = Array.from({ length: 30 }, (_, i) => `work/${'z'.repeat(100)}-${i + 1}.py`);
+    const text = formatCompactionHostSnapshot(snapshot({ notes, writtenFiles }));
+    expect(text.split('\n').slice(0, 3)).toEqual([expect.stringMatching(/^Notes:$/), expect.stringMatching(/^- note-1 \[next\] x/), expect.stringMatching(/^- note-60 \[fact\] y/)]);
+    expect(text).not.toContain('- note-2 [fact]');
+    expect(text).toContain('-30.py');
+    expect(text).not.toContain('-1.py');
   });
 
   it('多位元組內容照 UTF-8 bytes 限長，不切半個字元；單筆過長只留開頭', () => {
@@ -90,6 +107,116 @@ describe('formatCompactionHostSnapshot', () => {
       expect(text).toContain('…');
     }
     expect(headBytes('中文', 4)).toBe('中');
+  });
+});
+
+describe('sortNotesByPriority', () => {
+  const of = (id: string, kind: string) => ({ id, kind });
+
+  it('最新的 next 排最前，較舊的 next 併入其他；hypothesis → fact → refuted → 其他，同級最新在前', () => {
+    const notes = [of('n1', 'hypothesis'), of('n2', 'next'), of('n3', 'fact'), of('n4', 'refuted'), of('n5', 'question'), of('n6', 'hypothesis'), of('n7', 'next'), of('n8', 'candidate'), of('n9', 'fact')];
+    const before = [...notes];
+    expect(sortNotesByPriority(notes).map(n => n.id)).toEqual(['n7', 'n6', 'n1', 'n9', 'n3', 'n4', 'n8', 'n5', 'n2']);
+    expect(notes).toEqual(before);
+    expect(sortNotesByPriority([of('a', 'fact'), of('b', 'refuted'), of('c', 'hypothesis')]).map(n => n.id)).toEqual(['c', 'a', 'b']);
+    expect(sortNotesByPriority([])).toEqual([]);
+  });
+});
+
+describe('證據前置與筆記重注', () => {
+  const refs = Array.from({ length: 16 }, (_, i) => `call_${i}_${'r'.repeat(180)}`);
+  const evidenceItems = (line: string) => /（證據：([^）]*)）/.exec(line)![1]!.split('、');
+
+  it('全部放得下時完全不裁（單筆超過四分之一也一樣），依優先序列出並回報實際寫入的代號', () => {
+    expect(formatNotesForCompaction([
+      { id: 'note-1', kind: 'fact', text: 'f', evidence: ['call_1_1', 'job-2'] },
+      { id: 'note-2', kind: 'hypothesis', text: 'h', evidence: [] },
+      { id: 'note-3', kind: 'next', text: 'do it', evidence: [] }
+    ])).toEqual({
+      text: '先前的對話已壓縮。這是你自己寫的有效筆記：\n- note-3 [next] do it\n- note-2 [hypothesis] h\n- note-1 [fact]（證據：call_1_1、job-2） f',
+      includedIds: ['note-3', 'note-2', 'note-1'], omittedCount: 0
+    });
+    const long = { id: 'note-1', kind: 'fact', text: '長'.repeat(1_000), evidence: ['call_1_1'] };
+    expect(formatNotesForCompaction([long])!.text).toBe(`先前的對話已壓縮。這是你自己寫的有效筆記：\n- note-1 [fact]（證據：call_1_1） ${long.text}`);
+    expect(formatCompactionHostSnapshot(snapshot({ notes: [long] }))).toBe(`Notes:\n- note-1 [fact]（證據：call_1_1） ${long.text}`);
+    expect(formatNotesForCompaction([])).toBeUndefined();
+  });
+
+  it('超限時保留行首與整個代號、證據至多占單行一半，正文只裁尾端', () => {
+    const line = formatNotesForCompaction([{ id: 'note-1', kind: 'fact', text: `HEAD${'中'.repeat(2_000)}TAIL`, evidence: refs }])!.text.split('\n')[1]!;
+    expect(line.startsWith(`- note-1 [fact]（證據：${refs[0]}、`)).toBe(true);
+    const items = evidenceItems(line);
+    expect(items.slice(0, -1).every(item => refs.includes(item))).toBe(true);
+    expect(items.at(-1)).toBe(`另略 ${refs.length - items.length + 1} 項`);
+    expect(Buffer.byteLength(/（證據：[^）]*）/.exec(line)![0])).toBeLessThanOrEqual(768);
+    expect(Buffer.byteLength(line)).toBeLessThanOrEqual(1_536);
+    expect(line).toContain('） HEAD中');
+    expect(line).not.toContain('TAIL');
+    expect(line).not.toContain('\uFFFD');
+    expect(line.endsWith('中…')).toBe(true);
+  });
+
+  it('正文放得下就不裁也不加省略號；只有一個代號放不下時整個略去', () => {
+    const line = formatEvidenceLine('- note-1 [fact]', refs, 'short', 1_536);
+    expect(line.endsWith('） short')).toBe(true);
+    // 上限 100：行首與省略標記 43 bytes、省略號 3 bytes，正文剩 54。
+    expect(formatEvidenceLine('- note-1 [fact]', [refs[0]!], 'x'.repeat(100), 100)).toBe(`- note-1 [fact]（證據：另略 1 項） ${'x'.repeat(54)}…`);
+    expect(formatEvidenceLine('- note-1 [fact]', [], 'body')).toBe('- note-1 [fact] body');
+  });
+
+  it('超過 6 KiB 時依優先序放入，includedIds 只列寫進去的筆記並寫明省略筆數', () => {
+    const notes = Array.from({ length: 12 }, (_, i) => ({ id: `note-${i + 1}`, kind: i === 0 ? 'next' : 'fact', text: '字'.repeat(600), evidence: [`call_${i + 1}_1`] }));
+    const result = formatNotesForCompaction(notes)!;
+    expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(6 * 1024);
+    expect(result.includedIds.slice(0, 3)).toEqual(['note-1', 'note-12', 'note-11']);
+    expect(result.includedIds.length).toBeLessThan(12);
+    expect(result.omittedCount).toBe(12 - result.includedIds.length);
+    expect(result.text).toContain(`（另有 ${result.omittedCount} 筆筆記因長度上限未列出，可用 ctf_note_read 回查）`);
+    for (const { id } of notes) expect(result.text.includes(`- ${id} [`), id).toBe(result.includedIds.includes(id));
+    for (const id of result.includedIds) expect(result.text).toContain(`（證據：call_${id.slice(5)}_1）`);
+  });
+
+  it('續做原則是固定短文字（400 bytes 內）', () => {
+    expect(Buffer.byteLength(COMPACTION_CONTINUATION_RULE)).toBeLessThanOrEqual(400);
+    for (const word of ['[next]', 'ctf_note_write', 'supersedes', 'kind:"next"']) expect(COMPACTION_CONTINUATION_RULE).toContain(word);
+  });
+});
+
+describe('classifyCompactionAction', () => {
+  it.each([
+    ['submit', ['ctf_completion_request', 'ctf_verify_candidate', 'ctf_package_publish', 'ctf_artifact_publish']],
+    ['experiment', ['ctf_job_run', 'ctf_job_cancel', 'ctf_http_request', 'ctf_http_batch', 'ctf_workspace_write', 'ctf_workspace_diff', 'ctf_callback_create', 'ctf_callback_poll', 'ctf_callback_close']],
+    ['read', ['ctf_workspace_read', 'ctf_workspace_search', 'ctf_workspace_list', 'ctf_workspace_view', 'ctf_job_read', 'ctf_note_read', 'ctf_artifact_read', 'ctf_package_read', 'ctf_experience_search', 'ctf_experience_read', 'skill']],
+    ['state_update', ['ctf_note_write', 'ctf_exploration_plan', 'ctf_exploration_result']],
+    ['other', ['ctf_verification_report', 'ctf_unknown_tool']]
+  ])('%s', (category, tools) => {
+    for (const tool of tools) expect(classifyCompactionAction([tool]), tool).toBe(category);
+  });
+
+  it.each<[string[], string]>([
+    [['ctf_note_write', 'ctf_workspace_read', 'ctf_job_run', 'ctf_completion_request'], 'submit'],
+    [['ctf_note_write', 'ctf_workspace_read', 'ctf_job_run'], 'experiment'],
+    [['ctf_note_write', 'skill'], 'read'],
+    [['ctf_verification_report', 'ctf_note_write'], 'state_update'],
+    [[], 'other']
+  ])('混合批次 %j → %s', (tools, category) => {
+    expect(classifyCompactionAction(tools)).toBe(category);
+  });
+});
+
+describe('next 筆記', () => {
+  const temp = useTempCleanup();
+
+  it('可以寫入與取代；跨 run 經驗不保存 next 與 candidate', async () => {
+    const notes = new Notes(), first = notes.write({ kind: 'next', text: '先讀 A' });
+    notes.write({ kind: 'next', text: '改跑 B', supersedes: [first.id] });
+    notes.write({ kind: 'candidate', text: 'sum=1' });
+    notes.write({ kind: 'fact', text: '材料是整數' });
+    expect(notes.read({ kind: 'next' }).map(n => n.text)).toEqual(['改跑 B']);
+    const store = new Experience(join(temp.tempDir('experience-'), 'experience.jsonl'), createRedactor([]));
+    const saved = await store.save({ run: 'r', challenge: 'a', title: null, solved: false, notes: notes.read() });
+    expect(saved?.notes).toEqual([{ kind: 'fact', text: '材料是整數' }]);
+    await expect(store.save({ run: 'r', challenge: 'a', title: null, solved: false, notes: notes.read({ kind: 'next' }) })).resolves.toBeUndefined();
   });
 });
 
@@ -109,6 +236,13 @@ describe('buildCtfCompactionPrompt', () => {
     expect(whole.userPrompt).toContain('only history');
     expect(whole.userPrompt).not.toContain('</current-turn-prefix>');
     expect(whole.userPrompt).not.toContain('這一輪還沒結束');
+  });
+
+  it('摘要指示說明 next 筆記的用途，固定欄名不變', () => {
+    const built = prompt({ snapshot: snapshot({ notes: [{ ...note(1, 'run B'), kind: 'next' }] }) })!;
+    expect(built.systemPrompt).toContain('[next]');
+    expect(built.userPrompt).toContain('最新的 [next] 仍適用且尚未完成時排第一');
+    expect(block(built.userPrompt, 'host-state')).toContain('- note-1 [next] run B');
   });
 
   it('有先前摘要時附上原文並要求增量更新', () => {
