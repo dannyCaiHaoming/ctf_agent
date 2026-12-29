@@ -105,6 +105,7 @@ it('餘量不足時 budget 提醒 pending 會併入壓縮訊息送達一次', as
   expect(view.events.filter(event => event.type === 'message.sent' && event.kind === 'budget')).toHaveLength(0);
   const sent = view.events.filter(event => event.type === 'message.sent' && event.kind !== 'task' && String(event.text ?? '').includes('剩餘共用預算'));
   expect(sent).toHaveLength(1);
+  expect(sent[0]!.kind).toBe('reminder');
   const delivered = view.events.find(event => event.type === 'message.delivered' && event.message === sent[0]!.message);
   expect(delivered).toBeTruthy();
   expect(Number(delivered!.request)).toBeGreaterThanOrEqual(Number(compactions[0]!.nextRequest));

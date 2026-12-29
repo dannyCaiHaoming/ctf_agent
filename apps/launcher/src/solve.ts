@@ -6,8 +6,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { openAgent, type Agent, type AgentNotice, type Reply } from './agent.js';
-import { COMPACTION_POLICY, headBytes, type CompactionHostSnapshot } from './compaction.js';
-import { ActionTracker, ExplorationLedger, formatExplorationContext, type PendingDuplicateReminder } from './exploration.js';
+import { COMPACTION_POLICY, formatContextProjection, headBytes, type CompactionHandles, type CompactionHostSnapshot } from './compaction.js';
+import { RunContextIndex } from './context-index.js';
+import { ActionTracker, type PendingDuplicateReminder } from './exploration.js';
 import { CookieJar } from './http-tools.js';
 import { Notes } from './memory.js';
 import type { ModelGateway } from './model-stream.js';
@@ -15,6 +16,7 @@ import type { PreparedRun } from './prepare.js';
 import type { PreparedChallenge } from './run-prep.js';
 import { extractScanObservations, formatSkillRouteInjection, readRouteReference, SkillRouter, type SkillRouteMatch } from './skill-routing.js';
 import { solverTools, ToolRefused, verifierTools, type ChallengeState, type Services, type SessionBinding, type ToolCall } from './tools.js';
+import { CONTEXT_INDEX_PATH } from './workspace-tools.js';
 
 const CHILD_TEXT_BYTES = 16 * 1024;
 const CONTINUE = '你停下來了，但這題還沒有被裁判接受。若仍有可行的下一步，直接執行；若沒有，請用一段文字說明目前的證據、已排除的方向與缺口，不要呼叫工具。';
@@ -136,7 +138,7 @@ export function outcomeOf(ctx: SolveContext, challenge: string): Outcome {
 export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Promise<ChallengeResult> {
   const { services } = ctx, { budget, trace } = services;
   const state: ChallengeState = {
-    challenge, notes: new Notes(), jar: new CookieJar(), httpBodies: new Map(), loadedSkills: new Set(), exploration: new ExplorationLedger()
+    challenge, notes: new Notes(), jar: new CookieJar(), httpBodies: new Map(), loadedSkills: new Set()
   };
   const binding = await bind(ctx, state, 'solver', `${challenge.id}-solver`);
   const active = () => { if (ctx.stopped()) throw new ToolRefused('run stopped'); };
@@ -149,6 +151,7 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
     onEvent: (type, data) => trace.event(type, { ...at, ...data })
   });
   const tracker = new ActionTracker();
+  const contextIndex = new RunContextIndex(binding.roots.workDir, services.secrets);
   let budgetReminded = false;
   const budgetReminder = () => budget.runningLow() ? `${budgetLine(ctx)}。把還沒存的結論寫成筆記；已有可靠候選就打包並提交。` : undefined;
   const routeCache = new Map<string, { body: string; bytes: number }>();
@@ -171,11 +174,11 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
     return undefined;
   };
   const emitSkillInject = (route: PreparedRoute, messageId: string) => {
-    router.markInjected(route.match.key, route.bytes, messageId);
+    const { replaced } = router.markInjected(route.match, route.bytes, messageId);
     trace.event('retrieval.inject', {
       ...at, trigger: 'tool_fingerprint', source: 'skill', item: route.match.key, ruleId: route.match.ruleId,
       score: route.match.score, matchedTags: route.match.matchedTags, sourceToolCalls: route.match.sourceToolCalls,
-      bytes: route.bytes, message: messageId
+      bytes: route.bytes, message: messageId, ...(replaced ? { replaced } : {})
     });
   };
 
@@ -190,17 +193,24 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
     try { return build(); }
     catch (error) { traceErrors(`compaction.${name}`, error); return undefined; }
   };
+  /** 回查用清單：索引三類與其他擁有者的現有資料。 */
+  const hostHandles = (): CompactionHandles => {
+    const index = compactionPart('index', () => contextIndex.snapshot());
+    return {
+      readFiles: index?.readFiles ?? [],
+      writtenFiles: compactionPart('files', () => [...tracker.writtenFiles().keys()]) ?? [],
+      jobs: index?.jobs ?? [],
+      httpResponses: index?.httpResponses ?? [],
+      publications: compactionPart('publications', () => services.candidates.publications.snapshot().filter(p => p.source.challenge === challenge.id)
+        .slice(-5).map(({ ref, path, size }) => ({ ref, path, size }))) ?? [],
+      loadedSkills: compactionPart('skills', () => router.loadedList()) ?? [],
+      deferredSkills: compactionPart('skills', () => router.deferredList().map(match => match.key)) ?? []
+    };
+  };
   const compactionSnapshot = (): CompactionHostSnapshot => ({
     task: compactionPart('task', taskBlock) ?? '',
     notes: compactionPart('notes', () => state.notes.read().map(({ id, kind, text, evidence }) => ({ id, kind, text, evidence }))) ?? [],
-    explorations: compactionPart('exploration', () => state.exploration.active(12).map(entry => ({
-      id: entry.id, status: entry.status, goal: entry.goal, action: entry.chosen.action, evidence: entry.evidence,
-      ...(entry.premise !== undefined ? { premise: entry.premise } : {}), ...(entry.summary !== undefined ? { summary: entry.summary } : {})
-    }))) ?? [],
-    writtenFiles: compactionPart('files', () => [...tracker.writtenFiles().keys()]) ?? [],
-    publications: compactionPart('publications', () => services.candidates.publications.snapshot().filter(p => p.source.challenge === challenge.id)
-      .slice(-5).map(({ ref, path, size }) => ({ ref, path, size }))) ?? [],
-    loadedSkills: compactionPart('skills', () => router.loadedList()) ?? []
+    ...hostHandles()
   });
 
   // turn_end 合併訊息：每次送出前先窺看，實際送出後才消耗 pending；headroom 不足時整批保留。
@@ -209,7 +219,7 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
   } | undefined;
   let verifications = 0;
   const agent = await open(ctx, binding, solverTools(services, binding, { active, verify: (version, call) => verify(ctx, binding, ++verifications, version, call) }), {
-    onToolBatch: ({ records }) => {
+    onToolBatch: async ({ records }) => {
       try {
         const events = tracker.ingest(records.map(record => ({
           tool: record.tool, toolCallId: record.toolCallId, args: record.args, isError: record.isError,
@@ -223,9 +233,13 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
       try {
         const observations = extractScanObservations(records.map(record => ({
           tool: record.tool, toolCallId: record.toolCallId, args: record.args, isError: record.isError, value: record.outcome?.value
-        })), tracker.writtenPaths());
+        })), new Set([...tracker.writtenPaths(), CONTEXT_INDEX_PATH]));
         router.observe(observations);
       } catch (error) { traceErrors('scan', error); }
+      contextIndex.ingest(records.map(record => ({ tool: record.tool, args: record.args, isError: record.isError, value: record.outcome?.value })));
+      // 落盤放在整批工具結束後，避免工具執行中看到寫到一半的狀態；失敗只記紀錄，不影響 run。
+      try { await contextIndex.flush(); }
+      catch (error) { traceErrors('context_index.flush', error); }
     },
     peekTurnEnd: async () => {
       preparedTurnEnd = undefined;
@@ -279,26 +293,19 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
           text: `先前的對話已壓縮。這是你自己寫的有效筆記：\n${found.map(n => `- ${n.id} [${n.kind}] ${n.text}${n.evidence.length ? `（證據：${n.evidence.join('、')}）` : ''}`).join('\n')}`
         } : undefined;
       });
-      const exploration = compactionPart('exploration', () => {
-        const entries = state.exploration.active(12);
-        return entries.length ? formatExplorationContext(entries, 12, 6 * 1024) : undefined;
-      });
+      // 回查索引含已載入與未注入的 Skill 參考，不另列第二份。
+      const index = compactionPart('index', () => formatContextProjection(hostHandles()));
       const duplicates = compactionPart('duplicate', () => tracker.peekReminder(3, 600));
       const budgetText = compactionPart('budget', () => budgetReminded ? undefined : budgetReminder());
-      const skills = compactionPart('skills', () => {
-        const loaded = router.loadedList();
-        return loaded.length ? `已載入 Skill 參考（內容可能已不在上下文，需要時用 skill 重讀）：${loaded.join('、')}` : undefined;
-      });
-      const content = [routeText, task, notes?.text, exploration?.text, duplicates?.text, budgetText, skills].filter(Boolean).join('\n\n');
+      const content = [routeText, task, notes?.text, index, duplicates?.text, budgetText].filter(Boolean).join('\n\n');
       if (!content) return undefined;
       const meta: Record<string, unknown> = {
         ...(notes ? { items: notes.ids } : {}),
         ...(duplicates ? { duplicates: duplicates.items.map(item => item.id) } : {})
       };
-      const hasMemory = !!notes || !!exploration;
       const notice: AgentNotice = {
-        customType: hasMemory ? 'memory' : 'host-reminder',
-        kind: hasMemory ? 'memory' : 'reminder',
+        customType: notes ? 'memory' : 'host-reminder',
+        kind: notes ? 'memory' : 'reminder',
         content,
         ...(Object.keys(meta).length ? { meta } : {})
       };
@@ -306,7 +313,6 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
         notice,
         commit: (messageId: string) => {
           if (notes) trace.event('memory.inject', { ...at, trigger: 'compaction', store: 'notes', items: notes.ids, message: messageId });
-          if (exploration) trace.event('exploration.inject', { ...at, trigger: 'compaction', items: exploration.includedIds, message: messageId });
           if (route && routeText) emitSkillInject(route, messageId);
           if (duplicates?.items.length) tracker.commitReminder(duplicates.items);
           if (budgetText) budgetReminded = true;

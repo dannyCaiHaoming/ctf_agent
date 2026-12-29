@@ -44,9 +44,9 @@ export interface AgentOptions {
   peekTurnEnd?: () => AgentNotice | undefined | Promise<AgentNotice | undefined>;
   /** 通知已 track() 且確定送出後才呼叫；在此消耗 pending、mark loaded 與記 trace。 */
   commitTurnEnd?: (notice: AgentNotice, messageId: string) => void | Promise<void>;
-  /** 壓縮完成後建立合併訊息（筆記、探索、pending 路由與提醒、已載入 Skill 索引）。 */
+  /** 壓縮完成後建立合併訊息（筆記、回查索引、pending 路由與提醒）。 */
   buildCompaction?: () => AgentCompactionInjection | undefined | Promise<AgentCompactionInjection | undefined>;
-  /** solver 自訂壓縮摘要的宿主事實（任務、筆記、探索、檔案）；verifier 一律用 Pi 預設摘要。 */
+  /** solver 自訂壓縮摘要的宿主事實（任務、筆記、回查清單）；verifier 一律用 Pi 預設摘要。 */
   getCompactionSnapshot?: () => CompactionHostSnapshot;
   /** 會話結束時通知；用於記錄仍未送出的 deferred。 */
   onSessionEnd?: () => void;

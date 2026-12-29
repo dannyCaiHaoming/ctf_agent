@@ -2,8 +2,8 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { describe, expect, it } from 'vitest';
 import {
-  buildCtfCompactionPrompt, computeCompactionSettings, EMPTY_SNAPSHOT, formatCompactionHostSnapshot, headBytes, validateCompactionResponse,
-  type CompactionHostSnapshot, type CompactionPromptInput
+  buildCtfCompactionPrompt, computeCompactionSettings, EMPTY_SNAPSHOT, formatCompactionHostSnapshot, formatContextProjection, headBytes,
+  validateCompactionResponse, type CompactionHostSnapshot, type CompactionPromptInput
 } from '../../apps/launcher/src/compaction.js';
 
 const HEADINGS = ['## Task, Scope & Constraints', '## Target & Tech Stack', '## Confirmed Facts', '## Refuted Approaches', '## Active Hypotheses', '## Key Files & Artifacts', '## Next Discriminating Experiment'];
@@ -47,24 +47,42 @@ describe('computeCompactionSettings', () => {
 });
 
 describe('formatCompactionHostSnapshot', () => {
-  it('列出五類宿主事實；全空回空字串', () => {
+  it('列出各類宿主事實；全空回空字串', () => {
     expect(formatCompactionHostSnapshot(EMPTY_SNAPSHOT)).toBe('');
     expect(formatCompactionHostSnapshot(snapshot({ task: '任務不在這裡' }))).toBe('');
     const text = formatCompactionHostSnapshot(snapshot({
       task: '任務不在這裡',
-      notes: [{ id: 'note-1', kind: 'refuted', text: 'static route ruled out', evidence: ['call_1_1'] }],
-      explorations: [{ id: 'exp-1', status: 'refuted', goal: 'check route', action: 'GET /x', premise: 'no auth', summary: 'route is closed', evidence: ['work/http/1.bin'] }],
+      notes: [{ id: 'note-1', kind: 'refuted', text: 'static route ruled out', evidence: ['call_1_1'] }, { id: 'note-2', kind: 'fact', text: 'no evidence', evidence: [] }],
+      readFiles: [{ path: 'materials/a.txt', size: 40, nextCursor: '32' }],
       writtenFiles: ['work/solve.py'],
+      jobs: [{ job: 'job-1', label: 'python3', state: 'exited', exitCode: 0 }],
+      httpResponses: [{ resource: 'res-1', label: 'GET https://service.example.test/x', status: 404, bodyPath: 'work/http/1.bin' }],
       publications: [{ ref: 'ref-1', path: 'published/ref-1.bin', size: 12 }],
-      loadedSkills: ['recon-investigation/SKILL.md']
+      loadedSkills: ['recon-investigation/SKILL.md'],
+      deferredSkills: ['web-exploitation/references/xxe-and-xml-parsers.md']
     }));
-    expect(text).toContain('- note-1 [refuted] static route ruled out（證據：call_1_1）');
-    expect(text).toContain('- exp-1 [refuted] check route｜動作：GET /x｜前提：no auth：route is closed（證據：work/http/1.bin）');
+    expect(text).toContain('- note-1 [refuted]（證據：call_1_1）static route ruled out');
+    expect(text).toContain('- note-2 [fact] no evidence');
+    expect(text).toContain('- materials/a.txt（40 bytes，下一頁 cursor 32）');
     expect(text).toContain('- work/solve.py');
+    expect(text).toContain('Jobs（state／exit 為 last observed）:\n- job-1 python3（exited，exit 0）');
+    expect(text).toContain('- res-1 GET https://service.example.test/x → 404（work/http/1.bin）');
     expect(text).toContain('- ref-1（published/ref-1.bin，12 bytes）');
     expect(text).toContain('- recon-investigation/SKILL.md');
+    expect(text).toContain('- web-exploitation/references/xxe-and-xml-parsers.md');
     expect(text).not.toContain('任務不在這裡');
     expect(text).not.toContain('未列出');
+  });
+
+  it('證據過長時仍先保住 note 代號、類別與短證據，正文不被證據擠掉', () => {
+    const long = Array.from({ length: 16 }, (_, i) => `call-${i}-${'e'.repeat(180)}`);
+    const text = formatCompactionHostSnapshot(snapshot({ notes: [
+      { id: 'note-1', kind: 'fact', text: `SHORT-BODY ${'b'.repeat(3_000)}`, evidence: ['call_9_1'] },
+      ...[2, 3].map(i => ({ id: `note-${i}`, kind: 'fact', text: `BODY-${i} ${'b'.repeat(2_000)}`, evidence: long }))
+    ] }));
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(6 * 1024);
+    expect(text.startsWith('Notes:\n- note-1 [fact]（證據：call_9_1）SHORT-BODY')).toBe(true);
+    for (const i of [2, 3]) expect(text).toMatch(new RegExp(`- note-${i} \\[fact\\]（證據：call-0-[^\\n]*…）BODY-${i} b{100}`));
   });
 
   it('超過上限時保留最新的、寫明省略筆數，每一類都不被別類擠掉', () => {
@@ -93,6 +111,20 @@ describe('formatCompactionHostSnapshot', () => {
   });
 });
 
+describe('formatContextProjection', () => {
+  it('只列回查 handle（不含筆記），有索引記錄才附完整索引位置，總長受同一上限', () => {
+    const readFiles = Array.from({ length: 100 }, (_, i) => ({ path: `materials/file-${i}-${'p'.repeat(80)}`, size: i, nextCursor: null }));
+    const text = formatContextProjection({ ...EMPTY_SNAPSHOT, readFiles, loadedSkills: ['recon-investigation/SKILL.md'] });
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(6 * 1024);
+    expect(text).toContain('materials/file-99-');
+    expect(text).toContain('recon-investigation/SKILL.md');
+    expect(text.split('\n').at(-1)).toBe('完整索引：work/.ctf-context.json（用 ctf_workspace_read 讀取）');
+    const skillsOnly = formatContextProjection({ ...EMPTY_SNAPSHOT, loadedSkills: ['recon-investigation/SKILL.md'] });
+    expect(skillsOnly).not.toContain('完整索引');
+    expect(formatContextProjection(snapshot({ notes: [note(1)] }))).toBe('');
+  });
+});
+
 describe('buildCtfCompactionPrompt', () => {
   it('固定欄名、任務與宿主狀態在內；對話分成較早部分與目前這一輪', () => {
     const built = prompt({ messagesToSummarize: [user('earlier words')], snapshot: snapshot({ task: '授權目標：無', notes: [note(1)] }) })!;
@@ -109,6 +141,21 @@ describe('buildCtfCompactionPrompt', () => {
     expect(whole.userPrompt).toContain('only history');
     expect(whole.userPrompt).not.toContain('</current-turn-prefix>');
     expect(whole.userPrompt).not.toContain('這一輪還沒結束');
+  });
+
+  it('工具結果前標上已綁定的工具名稱與呼叫 ID；超過 2000 字元照樣截斷，原訊息不變', () => {
+    const toolResult: AgentMessage = {
+      role: 'toolResult', toolCallId: 'call_7_1', toolName: 'ctf_job_run', isError: false, timestamp: 1,
+      content: [{ type: 'text', text: `${'r'.repeat(2_500)}TAIL-MARK` }]
+    };
+    const failed: AgentMessage = { role: 'toolResult', toolCallId: 'call_8_1', toolName: 'ctf_workspace_read', isError: true, timestamp: 1, content: [{ type: 'text', text: 'denied: workspace path' }] };
+    const before = structuredClone([toolResult, failed]);
+    const built = prompt({ messagesToSummarize: [toolResult, failed] })!;
+    const conversation = block(built.userPrompt, 'earlier-conversation')!;
+    expect(conversation).toContain(`[Tool result]: [tool=ctf_job_run id=call_7_1] ${'r'.repeat(100)}`);
+    expect(conversation).toContain('[Tool result]: [tool=ctf_workspace_read id=call_8_1 error] denied: workspace path');
+    expect(conversation).not.toContain('TAIL-MARK');
+    expect([toolResult, failed]).toEqual(before);
   });
 
   it('有先前摘要時附上原文並要求增量更新', () => {

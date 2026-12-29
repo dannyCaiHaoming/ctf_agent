@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { expect, it, vi } from 'vitest';
 import { computeCompactionSettings } from '../../apps/launcher/src/compaction.js';
-import { ExplorationLedger } from '../../apps/launcher/src/exploration.js';
+import { RunContextIndex } from '../../apps/launcher/src/context-index.js';
 import { solvingModel } from '../../fixtures/offline-task.js';
 import { systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
 import { call, offlineRun } from '../helpers/run.js';
@@ -19,7 +19,6 @@ const isSummary = (request: ChatRequest) => !request.tools?.length;
 const isCtfSummary = (request: ChatRequest) => isSummary(request) && systemText(request).includes('上下文摘要器');
 const text = (content: unknown): string => typeof content === 'string' ? content : Array.isArray(content) ? content.map(part => (part as { text?: string }).text ?? '').join('') : '';
 const allText = (request: ChatRequest) => request.messages.map(m => text(m.content)).join('\n');
-const candidates = (count: number) => Array.from({ length: count }, (_, i) => ({ action: `action-${i}`, expected_signal: `signal-${i}`, cost: 'low', risk: 'none' }));
 
 /** 一般回合依序取用 `turns`（用完後一律停止）；摘要請求交給 `summary`。 */
 function script(turns: ScriptedReply[], summary: (request: ChatRequest, n: number) => ScriptedReply) {
@@ -46,11 +45,9 @@ async function challengeList(entry: Record<string, unknown>): Promise<string> {
   return path;
 }
 
-it('solver 的壓縮只送一次 CTF 摘要；下一次請求帶摘要、近期工具原文，並重注任務、筆記與探索', async () => {
+it('solver 的壓縮只送一次 CTF 摘要；下一次請求帶摘要、近期工具原文，並重注任務、筆記與回查索引', async () => {
   const turns: ScriptedReply[] = [
     call('ctf_note_write', { kind: 'fact', text: 'NOTE-MARK 材料是空白分隔的整數' }),
-    call('ctf_exploration_plan', { goal: 'EXPLORE-GOAL', candidates: candidates(3), chosen_index: 0, rationale: 'smallest' }),
-    call('ctf_exploration_result', { id: 'exp-1', outcome: 'refuted', summary: 'EXPLORE-REFUTED' }),
     call('skill', { name: 'recon-investigation' }),
     call('ctf_workspace_write', { path: 'work/solve.py', content: 'print(1)' }),
     call('ctf_artifact_publish', { source: 'file', path: 'work/solve.py' }),
@@ -74,10 +71,11 @@ it('solver 的壓縮只送一次 CTF 摘要；下一次請求帶摘要、近期�
   expect(view.events.filter(e => e.type === 'model.request' && e.kind === 'compaction').map(e => e.thinking)).toEqual(['off']);
 
   const summaryPrompt = text(summaries[0]!.body.messages.at(-1)!.content);
+  const publishedRef = (view.tool('call_4_1').raw as { ref: string }).ref;
   for (const expected of ['## Task, Scope & Constraints', '## Next Discriminating Experiment', '<task>', '授權目標：無，僅限離線材料', 'callback：',
-    '提交：有裁判，剩餘次數 3；提交前必須先通過獨立驗證', '答案格式為 sum=<總和>', '<host-state>', 'NOTE-MARK', '- exp-1 [refuted] EXPLORE-GOAL',
-    'recon-investigation/SKILL.md', '- work/solve.py', '<earlier-conversation>', '<current-turn-prefix>']) expect(summaryPrompt).toContain(expected);
-  expect(summaryPrompt).toContain(`- ${(view.tool('call_6_1').raw as { ref: string }).ref}（published/`);
+    '提交：有裁判，剩餘次數 3；提交前必須先通過獨立驗證', '答案格式為 sum=<總和>', '<host-state>', 'NOTE-MARK', '- materials/numbers.txt（',
+    'recon-investigation/SKILL.md', '- work/solve.py', '[tool=ctf_workspace_write id=call_3_1]', '<earlier-conversation>', '<current-turn-prefix>']) expect(summaryPrompt).toContain(expected);
+  expect(summaryPrompt).toContain(`- ${publishedRef}（published/`);
   // 首則任務訊息本身在待摘要的對話裡帶著預算行；宿主重組的任務區塊不帶（預算另有自己的重注）。
   expect(summaryPrompt.slice(0, summaryPrompt.indexOf('</task>'))).not.toContain('剩餘共用預算');
 
@@ -88,7 +86,11 @@ it('solver 的壓縮只送一次 CTF 摘要；下一次請求帶摘要、近期�
   expect(body).toContain('提交前必須先通過獨立驗證');
   expect(body).toContain('這是你自己寫的有效筆記');
   expect(body).toContain('NOTE-MARK');
-  expect(body).toContain('exp-1 [refuted] EXPLORE-GOAL');
+  // 回查索引：讀過與寫過的檔案、job、publication、已載入 Skill 與完整索引位置；Skill 不另列第二份。
+  const jobId = (view.tool('call_8_1').raw as { job: string }).job;
+  for (const expected of ['- materials/numbers.txt（', '- work/solve.py', `- ${jobId} sh（exited，exit 0）`, `- ${publishedRef}（published/`,
+    'recon-investigation/SKILL.md', '完整索引：work/.ctf-context.json']) expect(body).toContain(expected);
+  expect(body.split('recon-investigation/SKILL.md')).toHaveLength(2);
   expect(state.usage.modelCalls).toBe(received.length);
 });
 
@@ -199,8 +201,8 @@ it('先前摘要放不進摘要請求時以 input_budget 退回預設摘要', as
 });
 
 it('其他宿主區段拋錯時，任務仍進摘要輸入與壓縮後重注', async () => {
-  const active = vi.spyOn(ExplorationLedger.prototype, 'active').mockImplementation(() => { throw new Error('ledger failure'); });
-  temp.register(() => active.mockRestore());
+  const snapshot = vi.spyOn(RunContextIndex.prototype, 'snapshot').mockImplementation(() => { throw new Error('index failure'); });
+  temp.register(() => snapshot.mockRestore());
   const turns = [call('ctf_note_write', { kind: 'fact', text: 'NOTE-MARK' }), work(1), work(2), work(3), work(4, 15_000)];
   const { view, received, result } = await offlineRun(temp, script(turns, () => ({ text: 'CTF-SUMMARY' })), { model: SMALL });
   expect(result.status).toBe('completed');
@@ -210,7 +212,7 @@ it('其他宿主區段拋錯時，任務仍進摘要輸入與壓縮後重注', a
   const body = allText(received[compaction!.nextRequest - 1]!.body);
   expectTask(body);
   expect(body).toContain('NOTE-MARK');
-  expect(view.events.filter(e => e.type === 'retrieval.error').map(e => e.stage)).toEqual(['compaction.exploration', 'compaction.exploration']);
+  expect(view.events.filter(e => e.type === 'retrieval.error').map(e => e.stage)).toEqual(['compaction.index', 'compaction.index']);
 });
 
 it.each([
@@ -276,4 +278,14 @@ it('摘要回應裡的 tool call 不算本次回覆的工具呼叫，不會多�
   expect(result.status).toBe('completed');
   expect(view.compactions()).toEqual([expect.objectContaining({ status: 'completed', source: 'fallback', fallbackReason: 'tool_call' })]);
   expect(view.events.find(e => e.type === 'challenge.end')).toMatchObject({ endReason: 'agent_stopped', continuations: 1 });
+});
+
+it('回查索引落盤失敗只記一次 retrieval.error，不中止 run', async () => {
+  // job 先佔住索引檔名，之後每批落盤都失敗。
+  const { view, result } = await offlineRun(temp, script([
+    call('ctf_job_run', { argv: ['mkdir', '.ctf-context.json'] }),
+    call('ctf_workspace_read', { path: 'materials/numbers.txt' })
+  ], () => ({ text: 'unused' })));
+  expect(result.status).toBe('completed');
+  expect(view.events.filter(e => e.type === 'retrieval.error').map(e => e.stage)).toEqual(['context_index.flush']);
 });

@@ -9,9 +9,11 @@ import { readSkill, type SkillEntry } from './skills.js';
 export const MAX_SKILL_REFERENCE_BYTES = 20_480;
 /** 每筆觀察最多掃描的字元數。 */
 export const MAX_SCAN_CHARS = 32_768;
-/** 每回合最多注入一份 reference、每題最多三份。 */
+/** 每回合最多注入一份 reference、每題同時最多三份佔用名額。 */
 export const MAX_REFERENCES_PER_TURN = 1;
 export const MAX_REFERENCES_PER_CHALLENGE = 3;
+/** 名額滿後，每題最多以更高 priority 的匹配汰換已注入項目的次數。 */
+export const MAX_SKILL_UPGRADES_PER_CHALLENGE = 2;
 
 /**
  * 低特異性字串：單獨出現不計分也不滿足必要 tag 組。
@@ -281,22 +283,31 @@ export interface SkillRouterOptions {
   onEvent?: (type: string, data: Record<string, unknown>) => void;
 }
 
+/** 注入與候選清單的排序：priority、score 由高到低，同分依 ruleId。 */
+const byRank = (a: SkillRouteMatch, b: SkillRouteMatch): number =>
+  b.priority - a.priority || b.score - a.score || a.ruleId.localeCompare(b.ruleId);
+
 /**
  * 每題一個 router，與 skill 工具共用 loadedSkills（key 為 `${skill}/${file}`）。
- * pending 只保留匹配結果；真正送出時才 markInjected 並計入每題上限。
+ * pending 只保留目前仍合格的匹配；真正送出時才 markInjected 佔用名額。名額滿後，嚴格較高的 priority
+ * 可汰換最低者（有次數上限）；被汰換的 key 留在 loadedSkills，不再自動注入。
  */
 export class SkillRouter {
   readonly #pending = new Map<string, SkillRouteMatch>();
-  readonly #injected = new Set<string>();
+  /** 目前佔用名額的自動注入；插入順序即注入順序，同 priority 時汰換最早的。 */
+  readonly #active = new Map<string, SkillRouteMatch>();
+  /** 曾暫緩的匹配（每個 key 留最佳一筆），供壓縮後列出未注入的候選。 */
+  readonly #deferredMatches = new Map<string, SkillRouteMatch>();
   readonly #deferred = new Set<string>();
   readonly #options: SkillRouterOptions;
-  #injectedCount = 0;
+  #upgrades = 0;
 
   constructor(private readonly loadedSkills: Set<string>, options: SkillRouterOptions = {}) {
     this.#options = options;
   }
 
-  get injectedCount(): number { return this.#injectedCount; }
+  get injectedCount(): number { return this.#active.size; }
+  get upgradeCount(): number { return this.#upgrades; }
   get pendingCount(): number { return this.#pending.size; }
 
   observe(observations: readonly ScanObservation[]): void {
@@ -308,16 +319,12 @@ export class SkillRouter {
           const evaluation = evaluateWithText(rule, text);
           if (!evaluation) continue;
           const key = `${rule.skill}/${rule.file}`;
-          if (this.loadedSkills.has(key) || this.#injected.has(key)) continue;
+          if (this.loadedSkills.has(key) || this.#active.has(key)) continue;
           const source = observation.toolCallId ?? observation.tool;
           const match: SkillRouteMatch = {
             key, ruleId: rule.id, skill: rule.skill, file: rule.file, priority: rule.priority,
             score: evaluation.score, matchedTags: evaluation.matchedTags, sourceToolCalls: [source]
           };
-          if (this.#injectedCount >= this.#maxPerChallenge()) {
-            this.#defer(match, 'challenge_limit');
-            continue;
-          }
           const existing = this.#pending.get(key);
           if (!existing) this.#pending.set(key, match);
           else {
@@ -333,6 +340,7 @@ export class SkillRouter {
         }
       }
     }
+    this.#refresh();
   }
 
   #maxPerChallenge(): number { return this.#options.maxPerChallenge ?? MAX_REFERENCES_PER_CHALLENGE; }
@@ -341,11 +349,34 @@ export class SkillRouter {
     if (a.score !== b.score) return a.score > b.score;
     return a.ruleId < b.ruleId;
   }
-  #sorted(): SkillRouteMatch[] {
-    return [...this.#pending.values()].filter(match => !this.loadedSkills.has(match.key) && !this.#injected.has(match.key))
-      .sort((a, b) => b.priority - a.priority || b.score - a.score || a.ruleId.localeCompare(b.ruleId));
+  /** 佔用名額中 priority 最低者；同分時 Map 順序保證取最早注入者。 */
+  #lowestActive(): SkillRouteMatch | undefined {
+    let lowest: SkillRouteMatch | undefined;
+    for (const match of this.#active.values()) if (!lowest || match.priority < lowest.priority) lowest = match;
+    return lowest;
   }
+  /** 唯一的合格判斷。同 priority 不汰換，避免同級參考互相擠出。 */
+  #eligible(match: SkillRouteMatch): boolean {
+    if (this.loadedSkills.has(match.key) || this.#active.has(match.key)) return false;
+    if (this.#active.size < this.#maxPerChallenge()) return true;
+    const lowest = this.#lowestActive();
+    return lowest !== undefined && this.#upgrades < MAX_SKILL_UPGRADES_PER_CHALLENGE && match.priority > lowest.priority;
+  }
+  /**
+   * 狀態改變後重算 pending：已載入或佔用名額的靜默移出，其餘不合格者記 defer 後移出。
+   * 名額填滿當下不整批清空：仍高於最低名額的匹配要留到下一回合汰換。
+   */
+  #refresh(): void {
+    for (const [key, match] of this.#pending) {
+      if (this.#eligible(match)) continue;
+      this.#pending.delete(key);
+      if (!this.loadedSkills.has(key) && !this.#active.has(key)) this.#defer(match, 'challenge_limit');
+    }
+  }
+  #sorted(): SkillRouteMatch[] { return [...this.#pending.values()].sort(byRank); }
   #defer(match: SkillRouteMatch, reason: string): void {
+    const known = this.#deferredMatches.get(match.key);
+    if (!known || this.#better(match, known)) this.#deferredMatches.set(match.key, match);
     const id = `${match.key}\0${reason}`;
     if (this.#deferred.has(id)) return;
     this.#deferred.add(id);
@@ -357,43 +388,46 @@ export class SkillRouter {
 
   /** 查看下一個可注入的匹配但不消耗 pending；headroom 不足時使用。 */
   peekPending(): SkillRouteMatch | undefined {
-    for (const key of [...this.#pending.keys()]) if (this.loadedSkills.has(key) || this.#injected.has(key)) this.#pending.delete(key);
-    if (this.#injectedCount >= this.#maxPerChallenge()) return undefined;
+    this.#refresh();
     return this.#sorted()[0];
   }
 
-  /** 取出本回合最多一份匹配；未 markInjected 前不會計入每題上限。 */
+  /** 取出本回合最多一份匹配；未 markInjected 前不佔名額。 */
   drainPending(): SkillRouteMatch | undefined {
-    const max = this.#maxPerTurn();
-    if (max <= 0) return undefined;
-    for (const key of [...this.#pending.keys()]) if (this.loadedSkills.has(key) || this.#injected.has(key)) this.#pending.delete(key);
-    if (this.#injectedCount >= this.#maxPerChallenge()) {
-      for (const match of this.#pending.values()) this.#defer(match, 'challenge_limit');
-      return undefined;
-    }
+    if (this.#maxPerTurn() <= 0) return undefined;
+    this.#refresh();
     const next = this.#sorted()[0];
-    if (!next) return undefined;
-    this.#pending.delete(next.key);
+    if (next) this.#pending.delete(next.key);
     return next;
   }
 
-  markInjected(key: string, bytes: number, messageId?: string, ..._rest: unknown[]): void {
-    this.#pending.delete(key);
-    if (this.#injected.has(key)) return;
-    this.#injected.add(key);
-    this.loadedSkills.add(key);
-    this.#injectedCount++;
+  /** 內容確定送出後呼叫。名額已滿時汰換最低 priority 者並回報其 key，由呼叫端寫進紀錄。 */
+  markInjected(match: SkillRouteMatch, bytes: number, messageId?: string): { replaced?: string } {
     void bytes; void messageId;
-    if (this.#injectedCount >= this.#maxPerChallenge()) {
-      for (const match of this.#pending.values()) this.#defer(match, 'challenge_limit');
-      this.#pending.clear();
+    this.#pending.delete(match.key);
+    if (this.#active.has(match.key)) return {};
+    let replaced: string | undefined;
+    if (this.#active.size >= this.#maxPerChallenge()) {
+      replaced = this.#lowestActive()?.key;
+      if (replaced !== undefined) { this.#active.delete(replaced); this.#upgrades++; }
     }
+    this.#active.set(match.key, match);
+    this.loadedSkills.add(match.key);
+    this.#refresh();
+    return replaced === undefined ? {} : { replaced };
   }
 
   #maxPerTurn(): number { return this.#options.maxPerTurn ?? MAX_REFERENCES_PER_TURN; }
 
   /** 已載入／已注入的 key（含模型手動用 skill 讀過的）。 */
   loadedList(): string[] { return [...this.loadedSkills].sort(); }
+
+  /** 曾暫緩且目前仍未載入的候選，依注入優先序排（priority、score 由高到低）。 */
+  deferredList(limit = 5): SkillRouteMatch[] {
+    return [...this.#deferredMatches.values()]
+      .filter(match => !this.loadedSkills.has(match.key) && !this.#active.has(match.key))
+      .sort(byRank).slice(0, limit);
+  }
 
   /** 規則讀取或注入失敗時移除單一 pending，不標成已載入。 */
   dropPending(key: string): void { this.#pending.delete(key); }

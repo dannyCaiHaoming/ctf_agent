@@ -2,6 +2,8 @@
 
 **狀態：** 現行分析（2026-12-29）。本檔整理現行 Pi 壓縮機制、開源 Agent 記憶壓縮策略對照與本倉候選方案包。**方案 A 已依本分析實作並完成離線驗證（見 `apps/launcher/src/compaction.ts` 與 `docs/development/run-lifecycle.md`）；方案 B／C 尚未實作。**
 
+後續的[調研與建議](2026-12-29-compaction-memory-research.md)補充兩批重讀與耗時統計。下一步的範圍與基本驗收見[設計草案](../designs/launcher/compaction-memory.md)。
+
 ## 1. 範圍、資料邊界與證據等級
 
 - **分析範圍**：本倉單 solver 會話（Pi SDK 1.11.0）之上下文壓縮、舊工具觀察裁剪與跨壓縮狀態保留策略；不涵蓋多角色調度或跨題 `Experience` 經驗庫。
@@ -63,13 +65,13 @@
 
 ## 4. 本倉候選方案包（A / B / C）
 
-本倉已具備單 solver Pi 會話、[Notes](../../../apps/launcher/src/memory.ts)、[ExplorationLedger 與 ActionTracker](../../../apps/launcher/src/exploration.ts) 及壓縮後合併重注框架（[solve.ts](../../../apps/launcher/src/solve.ts)）。基於此現況，拆出三個漸進方案包：
+本倉已具備單 solver Pi 會話、[Notes](../../../apps/launcher/src/memory.ts)、[ActionTracker](../../../apps/launcher/src/exploration.ts)、回查索引與壓縮後合併重注框架（[solve.ts](../../../apps/launcher/src/solve.ts)）。探索 plan／result 與 `ExplorationLedger` 已於 2026-12-29 退休，舊紀錄仍可讀。基於此現況，拆出三個漸進方案包：
 
 ### 方案 A：Pi hook 輕量調優＋CTF 結構化摘要
 
 - **內容**：
   1. 在 `session_before_compact` 透過 Pi 公開 `ctx.modelRegistry.complete()`（仍經 [model-stream.ts](../../../apps/launcher/src/model-stream.ts) 唯一出口、thinking off、`cacheRetention: none`，並回傳 `usage`）改用 CTF 專用摘要模板，固定欄名包含 `Task, Scope & Constraints`、`Target & Tech Stack`、`Confirmed Facts`（附 ref）、`Refuted Approaches`（scope＋reason）、`Active Hypotheses`、`Key Files & Artifacts`、`Next Discriminating Experiment`。
-  2. 由宿主組合任務事實（授權目標、材料、callback、提交／驗證限制與題面，不含會過期的預算行）、`Notes`、`ExplorationLedger`、`ActionTracker.writtenFiles()`、已發布 artifact 與 `loadedSkills` 權威快照；摘要輸入以此為錨點，壓縮後由 `buildCompaction` 直接重注任務與有效記憶，不依賴模型照抄。
+  2. 由宿主組合任務事實（授權目標、材料、callback、提交／驗證限制與題面，不含會過期的預算行）、`Notes`、`ActionTracker.writtenFiles()`、回查索引、已發布 artifact 與 `loadedSkills` 權威快照；摘要輸入以此為錨點，壓縮後由 `buildCompaction` 直接重注任務與有效記憶，不依賴模型照抄。
   3. 以 `computeCompactionSettings(contextWindow)` 校準 `reserveTokens`／`keepRecentTokens`（15% 比例、上限 32,000；小視窗保底至 25%／12,288；16k 視窗與舊設定等價）。
   4. 自訂摘要失敗（含 `input_budget`、輸出截斷、空回應等）時退回 Pi 預設摘要；連續 2 次失敗後該 solver 會話改用預設；預算耗盡／中止／紀錄失敗時取消而不重打。
 - **實作落點**：[compaction.ts](../../../apps/launcher/src/compaction.ts)（純邏輯）、[agent.ts](../../../apps/launcher/src/agent.ts)（摘要呼叫、失敗與取消）、[solve.ts](../../../apps/launcher/src/solve.ts)（任務與宿主快照、`buildCompaction` 重注）。實際設定與事件欄位以 [執行與紀錄](../../development/run-lifecycle.md) 為準。

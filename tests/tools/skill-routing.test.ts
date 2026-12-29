@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   evaluateRule, extractScanObservations, formatSkillRouteInjection, GENERIC_SIGNAL_TERMS, MAX_SKILL_REFERENCE_BYTES,
-  SKILL_ROUTE_RULES, SkillRouter, validateSkillRouteRules, type ScanObservation, type ToolScanRecord
+  SKILL_ROUTE_RULES, SkillRouter, validateSkillRouteRules, type ScanObservation, type SkillRouteMatch, type ToolScanRecord
 } from '../../apps/launcher/src/skill-routing.js';
 import { listSkills, readSkill } from '../../apps/launcher/src/skills.js';
 
@@ -19,15 +19,16 @@ const observation = (text: string, tool = 'ctf_workspace_read', toolCallId = 'ca
 const record = (tool: string, value: unknown, args: Record<string, unknown> = {}, toolCallId = 'call-1', isError = false): ToolScanRecord => ({
   tool, toolCallId, args, isError, value
 });
-const drainAll = (router: SkillRouter): string[] => {
-  const keys: string[] = [];
+const drainMatches = (router: SkillRouter): SkillRouteMatch[] => {
+  const matches: SkillRouteMatch[] = [];
   for (;;) {
     const match = router.drainPending();
-    if (!match) return keys;
-    keys.push(match.key);
-    router.markInjected(match.key, 1, `msg-${keys.length}`);
+    if (!match) return matches;
+    matches.push(match);
+    router.markInjected(match, 1, `msg-${matches.length}`);
   }
 };
+const drainAll = (router: SkillRouter): string[] => drainMatches(router).map(match => match.key);
 
 describe('skill route rules and validation', () => {
   it('covers every rule target in the real product skills with files under the size cap', async () => {
@@ -158,53 +159,54 @@ describe('skill route rules and validation', () => {
     expect(splitExec.peekPending()).toBeUndefined();
   });
 
-  it('respects one reference per turn, three per challenge, dedupe and loaded-skills sharing', () => {
+  it('respects one reference per turn, three active per challenge, dedupe and loaded-skills sharing', () => {
     const loaded = new Set<string>(['web-exploitation/references/deserialization-and-chains.md']);
     const events: { type: string; data: Record<string, unknown> }[] = [];
     const router = new SkillRouter(loaded, { onEvent: (type, data) => events.push({ type, data }) });
     router.observe([observation('InitialContext lookup; ObjectFactory; HessianProxyFactory; jdbc: url; DataSource')]);
-    // 已載入的 reference 不自動注入；drain 取出後尚未 markInjected，不計入每題上限。
+    // 已載入的 reference 不自動注入；drain 取出後尚未 markInjected，不佔名額。
     expect(router.peekPending()?.key).toBe('web-cve-playbook/references/cve-java-jvm.md');
-    expect(router.drainPending()?.key).toBe('web-cve-playbook/references/cve-java-jvm.md');
+    const drained = router.drainPending()!;
+    expect(drained.key).toBe('web-cve-playbook/references/cve-java-jvm.md');
     expect(router.injectedCount).toBe(0);
     expect(router.peekPending()).toBeUndefined();
-    router.markInjected('web-cve-playbook/references/cve-java-jvm.md', 10, 'msg-loaded');
+    expect(router.markInjected(drained, 10, 'msg-loaded')).toEqual({});
     expect(router.injectedCount).toBe(1);
 
     const unlimited = new SkillRouter(new Set());
     unlimited.observe([observation('Fury ObjectInputStream resolveClass; Files.write(path); ClassLoader loadClass')]);
-    expect(unlimited.drainPending()?.key).toBe('web-exploitation/references/deserialization-and-chains.md');
-    unlimited.markInjected('web-exploitation/references/deserialization-and-chains.md', 10, 'msg-1');
-    expect(unlimited.drainPending()?.key).toBe('web-cve-playbook/references/cve-java-jvm.md');
-    unlimited.markInjected('web-cve-playbook/references/cve-java-jvm.md', 10, 'msg-2');
-    expect(unlimited.drainPending()?.key).toBe('web-exploitation/references/file-upload-and-path.md');
-    unlimited.markInjected('web-exploitation/references/file-upload-and-path.md', 10, 'msg-3');
-    expect(unlimited.drainPending()).toBeUndefined();
+    expect(drainAll(unlimited)).toEqual([
+      'web-exploitation/references/deserialization-and-chains.md',
+      'web-cve-playbook/references/cve-java-jvm.md',
+      'web-exploitation/references/file-upload-and-path.md'
+    ]);
     expect(unlimited.injectedCount).toBe(3);
-    // 超過每題上限的新匹配只記 deferred，不注入。
+
+    // 名額滿後：pending 裡高於最低佔用者（80）的 82 保留下來汰換它；低於的只記 deferred，被汰換者不再自動注入。
+    const java = observation('Fury ObjectInputStream; Files.write; WEB-INF ClassLoader');
+    const probe = new SkillRouter(new Set());
+    probe.observe([java]);
+    const [deser, cveJava, upload] = drainMatches(probe);
     events.length = 0;
     const limited = new SkillRouter(new Set(), { onEvent: (type, data) => events.push({ type, data }) });
-    limited.observe([
-      observation('Fury ObjectInputStream; Files.write; WEB-INF ClassLoader'),
-      observation('Next-Action react-server-dom-webpack decodeReply')
-    ]);
-    limited.markInjected('web-exploitation/references/deserialization-and-chains.md', 1, 'm1');
-    limited.markInjected('web-cve-playbook/references/cve-java-jvm.md', 1, 'm2');
-    limited.markInjected('web-exploitation/references/file-upload-and-path.md', 1, 'm3');
-    // 第三份 markInjected 後，剩餘 pending 都被記 challenge_limit。
-    expect(events.some(event => event.type === 'retrieval.defer' && event.data.reason === 'challenge_limit')).toBe(true);
-    const deferredBefore = events.length;
-    limited.observe([observation('jinja2 render_template_string')]);
+    limited.observe([java, observation('Next-Action react-server-dom-webpack decodeReply')]);
+    for (const match of [deser!, cveJava!, upload!]) limited.markInjected(match, 1, `m-${match.ruleId}`);
+    expect(events).toEqual([]);
+    const upgrade = limited.drainPending()!;
+    expect(upgrade.key).toBe('web-cve-playbook/references/cve-js-node.md');
+    expect(limited.markInjected(upgrade, 1, 'm4')).toEqual({ replaced: 'web-exploitation/references/file-upload-and-path.md' });
+    expect(limited).toMatchObject({ injectedCount: 3, upgradeCount: 1 });
+    limited.observe([observation('jinja2 render_template_string'), java]);
     expect(limited.drainPending()).toBeUndefined();
-    expect(events.length).toBeGreaterThan(deferredBefore);
-    expect(events.findLast(event => event.type === 'retrieval.defer')?.data).toMatchObject({ reason: 'challenge_limit' });
+    expect(events.map(event => [event.type, event.data.item, event.data.reason])).toEqual([
+      ['retrieval.defer', 'web-exploitation/references/template-and-expression.md', 'challenge_limit']
+    ]);
 
     // loadedSkills 的 key 是 `${skill}/${file}`；讀 SKILL.md 不影響 reference；標記後 loadedList 包含。
     const manualLoaded = new Set(['recon-investigation/SKILL.md']);
     const manual = new SkillRouter(manualLoaded);
     manual.observe([observation('Next-Action react-server-dom-webpack decodeReply')]);
-    expect(manual.drainPending()?.key).toBe('web-cve-playbook/references/cve-js-node.md');
-    manual.markInjected('web-cve-playbook/references/cve-js-node.md', 123, 'msg-skill');
+    expect(drainAll(manual)).toEqual(['web-cve-playbook/references/cve-js-node.md']);
     expect(manual.loadedList()).toEqual(['recon-investigation/SKILL.md', 'web-cve-playbook/references/cve-js-node.md']);
     const preloaded = new SkillRouter(new Set(['web-cve-playbook/references/cve-js-node.md']));
     preloaded.observe([observation('Next-Action react-server-dom-webpack decodeReply')]);
@@ -217,6 +219,55 @@ describe('skill route rules and validation', () => {
     pendingRouter.deferPending('session_end');
     expect(pendingEvents.find(event => event.type === 'retrieval.defer')?.data).toMatchObject({ item: 'web-cve-playbook/references/cve-js-node.md', reason: 'session_end' });
     expect(pendingRouter.injectedCount).toBe(0);
+  });
+
+  it('keeps eligible pending while filling, upgrades at most twice and lists deferred candidates', () => {
+    const loaded = new Set<string>(), deferred: unknown[] = [];
+    const router = new SkillRouter(loaded, { onEvent: (type, data) => { if (type === 'retrieval.defer') deferred.push(data.item); } });
+    router.observe([observation('union select; jwt.verify')]);
+    expect(drainAll(router)).toEqual(['web-exploitation/references/injection-sql-nosql-cmd.md', 'web-exploitation/references/auth-jwt-and-access.md']);
+    // 同一次觀察命中高、中、低三規則：注入最高後，仍高於最低名額的保留，其餘立即 defer。
+    router.observe([observation('Next-Action react-server-dom-webpack; php://filter; gopher://')]);
+    const high = router.drainPending()!;
+    expect(router.markInjected(high, 1, 'm3')).toEqual({});
+    expect(router.pendingCount).toBe(1);
+    expect(deferred).toEqual(['web-exploitation/references/ssrf-and-http-parsing.md']);
+    expect(router.markInjected(router.drainPending()!, 1, 'm4')).toEqual({ replaced: 'web-exploitation/references/auth-jwt-and-access.md' });
+    router.observe([observation('jinja2 render_template_string')]);
+    expect(router.markInjected(router.drainPending()!, 1, 'm5')).toEqual({ replaced: 'web-exploitation/references/injection-sql-nosql-cmd.md' });
+    expect(router).toMatchObject({ injectedCount: 3, upgradeCount: 2, pendingCount: 0 });
+    // 次數用完後更高 priority 也只記 deferred；被汰換的 key 不再自動注入。
+    router.observe([observation('union select; jwt.verify'), observation('Fury ObjectInputStream resolveClass')]);
+    expect(router.peekPending()).toBeUndefined();
+    expect(deferred).toEqual([
+      'web-exploitation/references/ssrf-and-http-parsing.md',
+      'web-exploitation/references/deserialization-and-chains.md',
+      'web-cve-playbook/references/cve-java-jvm.md'
+    ]);
+    expect(router.deferredList().map(match => match.key)).toEqual([
+      'web-exploitation/references/deserialization-and-chains.md',
+      'web-cve-playbook/references/cve-java-jvm.md',
+      'web-exploitation/references/ssrf-and-http-parsing.md'
+    ]);
+    loaded.add('web-exploitation/references/deserialization-and-chains.md');
+    expect(router.deferredList(1).map(match => match.key)).toEqual(['web-cve-playbook/references/cve-java-jvm.md']);
+
+    // 同 priority 不汰換。
+    const equal = new SkillRouter(new Set());
+    equal.observe([observation('Fury ObjectInputStream resolveClass'), observation('Next-Action react-server-dom-webpack decodeReply')]);
+    expect(drainAll(equal)).toHaveLength(3);
+    equal.observe([observation('parse_headers then unicodedata.normalize')]);
+    expect(equal.peekPending()).toBeUndefined();
+    expect(equal.upgradeCount).toBe(0);
+    // 最低 priority 同分時汰換最早注入者。
+    const tie = new SkillRouter(new Set());
+    tie.observe([observation('Next-Action react-server-dom-webpack decodeReply')]);
+    drainAll(tie);
+    tie.observe([observation('parse_headers then unicodedata.normalize')]);
+    drainAll(tie);
+    tie.observe([observation('Fury ObjectInputStream resolveClass')]);
+    expect(tie.markInjected(tie.drainPending()!, 1, 't3')).toEqual({});
+    expect(tie.markInjected(tie.drainPending()!, 1, 't4')).toEqual({ replaced: 'web-cve-playbook/references/cve-js-node.md' });
   });
 
   it('validates injection preamble, no matched snippet in match, and rule evaluation performance on 32 KiB', () => {

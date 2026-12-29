@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { launch } from '../../apps/launcher/src/launch.js';
+import { startLocalTarget } from '../../fixtures/local-target/src/server.js';
 import { offlineTask, solvingModel } from '../../fixtures/offline-task.js';
 import { calledTools, lastResult, startScriptedModel, systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
 import { RunView } from '../../scripts/trace.js';
@@ -180,4 +181,42 @@ it('注入遇壓縮時下一請求同時含筆記、注入與本批工具結果�
   expect(injects[0]!.message).toEqual(expect.any(String));
   const delivered = view.events.filter(event => event.type === 'message.delivered' && event.message === injects[0]!.message);
   expect(delivered.length).toBeGreaterThanOrEqual(1);
+});
+
+it('名額滿後高 priority 指紋汰換最低者，trace 記下 replaced', async () => {
+  const { view } = await runWithMaterial(request => {
+    const done = calledTools(request).length;
+    if (done === 0) return call('ctf_workspace_read', { path: 'materials/numbers.txt' });
+    if (done === 1) return call('ctf_workspace_list', { path: 'materials' });
+    if (done === 2) return call('ctf_workspace_list', { path: 'work' });
+    if (done === 3) return call('ctf_job_run', { argv: ['sh', '-c', "printf 'Next-Action react-server-dom-webpack decodeReply'"] });
+    return { text: '停止' };
+  }, 'union select\njinja2 render_template_string\njwt.verify\n');
+
+  const injects = view.events.filter(event => event.type === 'retrieval.inject' && event.trigger === 'tool_fingerprint');
+  expect(injects.map(event => [event.item, event.replaced])).toEqual([
+    ['web-exploitation/references/template-and-expression.md', undefined],
+    ['web-exploitation/references/injection-sql-nosql-cmd.md', undefined],
+    ['web-exploitation/references/auth-jwt-and-access.md', undefined],
+    ['web-cve-playbook/references/cve-js-node.md', 'web-exploitation/references/auth-jwt-and-access.md']
+  ]);
+  const projected = view.retrieval() as { item: string | null; replaced: string | null }[];
+  expect(projected.find(entry => entry.item === 'web-cve-playbook/references/cve-js-node.md')?.replaced).toBe('web-exploitation/references/auth-jwt-and-access.md');
+});
+
+it('讀回含 /graphql label 的回查索引不觸發路由', async () => {
+  const target = await startLocalTarget();
+  temp.register(() => target.close());
+  const web = join(temp.tempDir('skill-routing-web-'), 'web.json');
+  await writeFile(web, JSON.stringify({ challenges: [{ id: 'web', target: { protocol: 'http', url: target.url } }] }));
+  const { view } = await runWithMaterial(request => {
+    const done = calledTools(request).length;
+    if (done === 0) return call('ctf_http_request', { url: `${target.url}/graphql?token=query-value` });
+    if (done === 1) return call('ctf_workspace_read', { path: 'work/.ctf-context.json' });
+    return { text: '停止' };
+  }, '', { profile: { challenges: web } });
+  const saved = (view.tool('call_2_1').raw as { text: string }).text;
+  expect(saved).toContain(`GET ${target.url}/graphql`);
+  expect(saved).not.toContain('query-value');
+  expect(view.events.filter(event => event.type === 'retrieval.defer' || (event.type === 'retrieval.inject' && event.trigger === 'tool_fingerprint'))).toEqual([]);
 });
