@@ -1,13 +1,13 @@
 ---
 name: web-session-diagnosis
-description: Web 題涉及登入或會話狀態、需要比對附件源碼／路由／版本與實際行為、判斷 HTTP 回應是否完整或業務後置條件是否成立，或輸入的表示、解析、計算與業務效果不明時使用。
+description: Web 題涉及登入或會話狀態、需要比對附件源碼／路由／版本與實際行為、判斷 HTTP 回應是否完整或業務後置條件是否成立，或輸入的表示、解析、編碼與業務效果不明時使用。
 ---
 
 # Web 會話與行為診斷
 
-Version: 10
+Version: 11
 
-適用：登入、帳號或 CSRF 狀態，回應依賴先前請求；比對附件源碼、路由或版本與實際行為；判斷回應是否完整、業務效果是否發生；輸入被轉換、引發解析錯誤或計算不明。不適用：純離線計算或非 Web 題；利用原語見 `web-exploitation`，已知組件 CVE 見 `web-cve-playbook`。
+適用：登入、帳號或 CSRF 狀態，回應依賴先前請求；比對附件源碼、路由或版本與實際行為；判斷回應是否完整、業務效果是否發生；輸入被轉換、引發解析錯誤、編碼／長度差異或計算不明。不適用：純離線計算或非 Web 題；利用原語見 `web-exploitation`，已知組件 CVE 見 `web-cve-playbook`。
 
 ## 分診
 
@@ -16,7 +16,7 @@ Version: 10
 | 症狀 | 參考檔 |
 | --- | --- |
 | 源碼、路由、版本或歷史需對照實際行為；從表單或腳本追到 handler；`connection reset`；寫入後未生效 | [源碼版本與行為比對](references/source-version-and-behavior-comparison.md) |
-| 會話是否延續；2xx 後業務效果未確認；回應截斷；輸入的表示、解析或計算不明 | [輸入到可觀察效果](references/input-to-observable-effect.md) |
+| 會話是否延續；2xx 後業務效果未確認；回應截斷；輸入的表示、解析、編碼、長度差異或計算不明 | [輸入到可觀察效果](references/input-to-observable-effect.md) |
 
 ## 共用守則
 
@@ -26,3 +26,4 @@ Version: 10
 4. 副作用或恢復方式未知的改變狀態動作不執行，改用不改變狀態的檢查或回報缺少的條件。
 5. 未信任附件只在 `--network none` 的 `ctf_job_run` 容器內重現。
 6. 候選需受管 HTTP、job 或附件中可信提取證據；依賴 cookie、POST 或副作用而 Verifier 無法安全重現時註明驗證限制，不用匿名 GET 代替。目標站自己的提交介面不代表宿主配置了裁判。
+7. 解析／編碼／長度差異先分層（傳輸、代理、框架 parser、語言轉換、handler）；後段報錯不代表前段沒有落地副作用，需獨立讀回或狀態查詢確認。
