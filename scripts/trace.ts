@@ -5,7 +5,7 @@
  *   npx tsx scripts/trace.ts <run 目錄> request <n>     第 n 次請求實際送出的內容與上下文變化
  *   npx tsx scripts/trace.ts <run 目錄> response <n>    第 n 次輸出
  *   npx tsx scripts/trace.ts <run 目錄> tool <call id>  參數、原始結果、處理後結果、模型實際收到的內容
- *   npx tsx scripts/trace.ts <run 目錄> memory|retrieval|compaction|handoff|omitted|stop
+ *   npx tsx scripts/trace.ts <run 目錄> memory|retrieval|exploration|compaction|handoff|omitted|stop
  */
 import { fileURLToPath } from 'node:url';
 import { resolve as resolvePath } from 'node:path';
@@ -66,19 +66,77 @@ export class RunView {
     };
   }
 
+  private sentText(messageId: unknown): string | null {
+    if (typeof messageId !== 'string') return null;
+    const sent = this.full(this.of('message.sent', { message: messageId })[0]);
+    return typeof sent?.text === 'string' ? sent.text : null;
+  }
+
   retrieval() {
     const found = this.of(/^retrieval\./).map(e => this.full(e)!);
     return found.length ? found.map(e => {
-      const event = this.events.find(x => x.seq === e.seq)!, end = e.toolCallId ? this.find('tool.end', { toolCallId: e.toolCallId }) : undefined, reached = e.type === 'retrieval.inject' ? '隨 system prompt 進入每次請求' : this.reached(event);
-      return { seq: e.seq, type: e.type, trigger: e.trigger, source: e.source, query: e.query ?? e.item ?? null, results: e.results ?? null, emptyReason: e.emptyReason ?? null, injectedInRequest: reached, injectedContent: end ? end.result === 'same_as_raw' ? end.raw : end.result : null };
+      const event = this.events.find(x => x.seq === e.seq)!, end = e.toolCallId ? this.find('tool.end', { toolCallId: e.toolCallId }) : undefined;
+      const systemInject = e.type === 'retrieval.inject' && e.trigger === 'session_start';
+      const reached = systemInject ? '隨 system prompt 進入每次請求' : e.type === 'retrieval.defer' ? '未注入' : this.reached(event);
+      const injectedContent = e.type === 'retrieval.inject' && e.trigger === 'tool_fingerprint'
+        ? this.sentText(e.message)
+        : end ? end.result === 'same_as_raw' ? end.raw : end.result : null;
+      return {
+        seq: e.seq, type: e.type, trigger: e.trigger, source: e.source, query: e.query ?? e.item ?? null,
+        item: e.item ?? null, ruleId: e.ruleId ?? null, score: e.score ?? null, matchedTags: e.matchedTags ?? null,
+        sourceToolCalls: e.sourceToolCalls ?? null, bytes: e.bytes ?? null, message: e.message ?? null, reason: e.reason ?? null,
+        results: e.results ?? null, emptyReason: e.emptyReason ?? null, injectedInRequest: reached, injectedContent
+      };
     }) : NONE;
+  }
+
+  exploration() {
+    const plans = this.of('exploration.plan').map(e => this.full(e)!);
+    const results = this.of('exploration.result').map(e => this.full(e)!);
+    const duplicates = this.of('exploration.duplicate').map(e => {
+      const sent = this.of('message.sent').map(x => this.full(x)).find(x => Array.isArray(x?.duplicates) && (x.duplicates as unknown[]).includes(e.id));
+      const delivered = sent ? this.reached(sent as TraceEvent) : null;
+      return {
+        seq: e.seq, at: e.at, id: e.id, actionId: e.actionId, tool: e.tool, label: e.label, ref: e.ref ?? null,
+        occurrence: e.occurrence ?? null, threshold: e.threshold ?? null, reminded: e.reminded === true, compaction: e.compaction === true,
+        ...(e.readFromStart !== undefined ? { readFromStart: e.readFromStart } : {}),
+        deliveredInRequest: delivered,
+        status: e.reminded !== true ? '只記紀錄（未提醒）' : delivered === null ? '已排入提醒但沒有送達' : `已注入（第 ${delivered} 次請求）`
+      };
+    });
+    const injects = this.of('exploration.inject').map(e => {
+      const full = this.full(e)!;
+      const delivered = this.reached(full as TraceEvent);
+      return {
+        seq: e.seq, at: e.at, trigger: e.trigger ?? null, items: full.items ?? [], message: full.message ?? null,
+        status: delivered === null ? '有返回但沒有注入' : `已注入（第 ${delivered} 次請求）`
+      };
+    });
+    return {
+      plans: plans.length ? plans.map(e => ({
+        seq: e.seq, at: e.at, id: e.id, goal: e.goal, candidateCount: e.candidateCount ?? null, chosenIndex: e.chosenIndex ?? null,
+        chosenAction: e.chosenAction ?? null, cost: e.cost ?? null, risk: e.risk ?? null, reversible: e.reversible ?? null,
+        premise: e.premise ?? null, activeCount: e.activeCount ?? null, toolCallId: e.toolCallId ?? null
+      })) : NONE,
+      results: results.length ? results.map(e => ({
+        seq: e.seq, at: e.at, id: e.id, outcome: e.outcome ?? null, superseded: e.superseded ?? [], activeCount: e.activeCount ?? null,
+        summary: e.summary ?? null, evidence: e.evidence ?? [], toolCallId: e.toolCallId ?? null
+      })) : NONE,
+      duplicates: duplicates.length ? duplicates : NONE,
+      injections: injects.length ? injects : NONE
+    };
   }
 
   compactions() {
     const starts = this.of('compaction.start');
     return starts.length ? starts.map(s => {
       const start = this.full(s)!, end = this.full(this.events.find(e => e.type === 'compaction.end' && e.session === s.session && e.seq > s.seq)), next = this.events.find(e => e.type === 'model.request' && e.session === s.session && e.kind === 'turn' && e.seq > s.seq);
-      return { session: s.session, reason: s.reason, tokensBefore: s.tokensBefore, summarized: start.summarized, kept: start.kept, status: end?.status ?? '沒有結束紀錄', summary: end?.summary ?? null, nextRequest: next?.request ?? null };
+      return {
+        session: s.session, reason: s.reason, tokensBefore: s.tokensBefore, summarized: start.summarized, kept: start.kept, status: end?.status ?? '沒有結束紀錄',
+        // 舊紀錄沒有來源欄位。
+        source: end?.source ?? null, ...(end?.fallbackReason ? { fallbackReason: end.fallbackReason } : {}), ...(end?.cancelReason ? { cancelReason: end.cancelReason } : {}),
+        summary: end?.summary ?? null, nextRequest: next?.request ?? null
+      };
     }) : NONE;
   }
 
@@ -122,7 +180,15 @@ export class RunView {
         case 'memory.write': return `  筆記 ${String(e.note ?? 'experience')}`;
         case 'memory.inject': return `  重新注入筆記 ${short(e.items)}`;
         case 'retrieval.search': return `  檢索 ${String(e.source)}「${short(e.query, 40)}」→ ${(e.results as unknown[]).length} 筆`;
+        case 'retrieval.read': return `  讀取 ${String(e.source)} ${String(e.item)}`;
+        case 'retrieval.inject': return `  注入 ${String(e.source)}${e.item ? ` ${String(e.item)}` : ''}${e.trigger ? `（${String(e.trigger)}）` : ''}`;
+        case 'retrieval.defer': return `  暫緩注入 ${String(e.item ?? '')}：${String(e.reason ?? '')}`;
+        case 'exploration.plan': return `  探索計畫 ${String(e.id)}：${short(e.goal, 50)}（${String(e.chosenAction)}）`;
+        case 'exploration.result': return `  探索結果 ${String(e.id)}：${String(e.outcome)}`;
+        case 'exploration.duplicate': return `  重複操作 ${String(e.id)} ${String(e.label)}${e.reminded ? '（提醒）' : ''}`;
+        case 'exploration.inject': return `  重新注入探索 ${short(e.items)}`;
         case 'compaction.start': return `  壓縮開始：${String(e.tokensBefore)} tokens，摘要 ${(e.summarized as unknown[]).length} 則、保留 ${(e.kept as unknown[]).length} 則`;
+        case 'compaction.end': return `  壓縮結束：${String(e.status)}${e.source ? `，摘要來源 ${String(e.source)}` : ''}${e.fallbackReason ? `（退回原因 ${String(e.fallbackReason)}）` : ''}${e.cancelReason ? `（取消原因 ${String(e.cancelReason)}）` : ''}`;
         case 'handoff.dispatch': return `  交接 ${String(e.from)} → ${String(e.to)}`;
         case 'handoff.return': return `  交回 ${String(e.from)} → ${String(e.to)}：${String(e.status)}`;
         case 'run.stop': return `停止：${String(e.reason)}`;
@@ -138,11 +204,11 @@ export class RunView {
 if (process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [directory, command = 'timeline', argument] = process.argv.slice(2);
   try {
-    if (!directory) throw new Error('用法：npx tsx scripts/trace.ts <run 目錄> [request|response <n> | tool <id> | memory | retrieval | compaction | handoff | omitted | stop]');
+    if (!directory) throw new Error('用法：npx tsx scripts/trace.ts <run 目錄> [request|response <n> | tool <id> | memory | retrieval | exploration | compaction | handoff | omitted | stop]');
     const view = RunView.open(directory);
     const views: Record<string, () => unknown> = {
       timeline: () => view.timeline().join('\n'), request: () => view.request(Number(argument)), response: () => view.response(Number(argument)), tool: () => view.tool(argument ?? ''),
-      memory: () => view.memory(), retrieval: () => view.retrieval(), compaction: () => view.compactions(), handoff: () => view.handoffs(), omitted: () => view.omitted(), stop: () => view.stop()
+      memory: () => view.memory(), retrieval: () => view.retrieval(), exploration: () => view.exploration(), compaction: () => view.compactions(), handoff: () => view.handoffs(), omitted: () => view.omitted(), stop: () => view.stop()
     };
     if (!Object.hasOwn(views, command)) throw new Error(`未知指令 ${command}`);
     console.log(text(views[command]!()));

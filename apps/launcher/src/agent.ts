@@ -1,29 +1,58 @@
 /**
  * 一個 Pi 會話：建立、送訊息、把工具與壓縮事件寫進紀錄。
  * 工具迴圈、重試與上下文壓縮都用 Pi 內建的；這裡只接線，不另建迴圈。
+ * solver 的壓縮摘要由 hook 以 CTF 欄位提供（仍走唯一模型出口），失敗時退回 Pi 預設摘要。
  */
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import type { AssistantMessage } from '@earendil-works/pi-ai';
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type AgentToolResult, type ExtensionFactory, type ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { uuidv7, type AssistantMessage } from '@earendil-works/pi-ai';
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type AgentToolResult, type CompactionResult, type ExtensionContext, type ExtensionFactory, type SessionBeforeCompactEvent, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Check, Errors } from 'typebox/value';
+import { BudgetExceeded } from './budget.js';
+import { buildCtfCompactionPrompt, computeCompactionSettings, EMPTY_SNAPSHOT, validateCompactionResponse, type CompactionFallbackReason, type CompactionHostSnapshot } from './compaction.js';
 import { createModelRuntime, type ModelGateway } from './model-stream.js';
 import { parseModelRef } from './pi-config.js';
 import { refusalText, type Tool, type ToolOutcome } from './tools.js';
 
 /** 工具結果回給模型前的上限；完整原文仍在紀錄裡。 */
 const MAX_RESULT_BYTES = 262_144;
-/** 上下文剩四分之一時壓縮，保留最近約 15000 tokens。 */
-const COMPACTION = { reserveRatio: 0.25, keepRecentTokens: 15_000 };
+/** 同一 solver 會話的自訂摘要連續失敗到這個次數後，之後直接用 Pi 預設摘要，不再多花請求。 */
+const MAX_CUSTOM_COMPACTION_FAILURES = 2;
 
+export interface AgentToolRecord {
+  toolCallId: string; tool: string; args: Record<string, unknown>; isError: boolean; outcome?: ToolOutcome;
+}
+export interface AgentNotice {
+  customType: string;
+  kind: string;
+  content: string;
+  meta?: Record<string, unknown>;
+}
+export interface AgentCompactionInjection {
+  notice: AgentNotice;
+  /** track() 之後、送出之前呼叫；在此標記已注入並記事件。 */
+  commit(messageId: string): void | Promise<void>;
+}
 export interface AgentOptions {
   gateway: ModelGateway; session: string; role: 'solver' | 'verifier'; challenge: string;
   /** 會話私有的執行目錄；不含任何題目檔案。 */
   directory: string; model: string; systemPrompt: string; tools: Tool[]; maxRetries: number;
-  /** 壓縮完成後要重新放回上下文的內容。 */
+  /** 每批工具結束先更新狀態（掃描、追蹤重複操作）；不送訊息也不 mark。 */
+  onToolBatch?: (batch: { records: AgentToolRecord[]; finish: boolean }) => void | Promise<void>;
+  /** 窺看本回合可合併送出的通知；不得消耗 pending（headroom 不足時會再次呼叫）。 */
+  peekTurnEnd?: () => AgentNotice | undefined | Promise<AgentNotice | undefined>;
+  /** 通知已 track() 且確定送出後才呼叫；在此消耗 pending、mark loaded 與記 trace。 */
+  commitTurnEnd?: (notice: AgentNotice, messageId: string) => void | Promise<void>;
+  /** 壓縮完成後建立合併訊息（筆記、探索、pending 路由與提醒、已載入 Skill 索引）。 */
+  buildCompaction?: () => AgentCompactionInjection | undefined | Promise<AgentCompactionInjection | undefined>;
+  /** solver 自訂壓縮摘要的宿主事實（任務、筆記、探索、檔案）；verifier 一律用 Pi 預設摘要。 */
+  getCompactionSnapshot?: () => CompactionHostSnapshot;
+  /** 會話結束時通知；用於記錄仍未送出的 deferred。 */
+  onSessionEnd?: () => void;
+  /** 舊介面：壓縮後重注筆記。 */
   afterCompaction?: () => { text: string; items: string[] } | undefined;
-  /** 每回合結束時可附加一則提醒。 */
+  /** 舊介面：每回合提醒；仍走 turn_end entries 合併出口。 */
   reminder?: () => string | undefined;
   onFatal(error: Error): void;
 }
@@ -35,6 +64,10 @@ export interface Agent {
   abort(): Promise<void>;
   close(): void;
 }
+
+type CompactionCancelReason = 'budget_exceeded' | 'trace_failure' | 'aborted';
+/** 目前這次壓縮由誰產生摘要；寫進 `compaction.end`。 */
+interface CompactionAttempt { source: 'custom' | 'fallback' | 'default'; fallbackReason?: CompactionFallbackReason; cancelReason?: CompactionCancelReason }
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -56,12 +89,15 @@ function limitText(text: string): string {
 export async function openAgent(options: AgentOptions): Promise<Agent> {
   const { gateway, session: id, role, challenge } = options, { trace } = gateway;
   const at = { session: id, role, challenge };
-  let compacting = false, reminded = false, messageNumber = 0;
+  let compacting = false, legacyReminded = false, finished = false, messageNumber = 0;
   /** tool call id → 產生它的請求序號。 */
   const origin = new Map<string, number>();
-  const outcomes = new Map<string, { outcome?: ToolOutcome; error?: unknown; startedAt: number }>();
+  /** 本批工具紀錄：tool_execution_end 不刪除，等 turn_end 統一處理後再清。 */
+  const outcomes = new Map<string, { toolCallId: string; tool: string; args: Record<string, unknown>; outcome?: ToolOutcome; error?: unknown; startedAt: number; isError?: boolean }>();
   const undelivered = new Set<string>();
   const messages = new Map<string, string>();
+  let compactionAttempt: CompactionAttempt = { source: 'default' };
+  let customCompactionFailures = 0;
 
   const runtime = await createModelRuntime(gateway, {
     ...at, kind: () => compacting ? 'compaction' : 'turn', onFatal: options.onFatal,
@@ -79,7 +115,8 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
         }
       }
     },
-    onResponse: (request, message) => { for (const part of message.content) if (part.type === 'toolCall') origin.set(part.id, request); }
+    // 摘要請求裡的 tool call 不會執行；記進去會讓 `Reply.toolCalls` 虛增。
+    onResponse: (request, message) => { if (!compacting) for (const part of message.content) if (part.type === 'toolCall') origin.set(part.id, request); }
   });
   const ref = parseModelRef(options.model), model = runtime.getModel(ref.providerID, ref.modelID);
   if (!model) throw new Error(`model ${options.model} is not available`);
@@ -89,6 +126,11 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
     messages.set(message, text);
     trace.event('message.sent', { ...at, message, kind, text, ...extra });
     return message;
+  };
+  /** hook 自身的錯誤只降級記 trace；trace 寫入失敗由 trace.onFailure 另行停止 run。 */
+  const hookError = (hook: string, error: unknown): void => {
+    try { trace.event('agent.hook_error', { ...at, hook, error: error instanceof Error ? error.message : String(error) }); }
+    catch { /* trace failure already recorded by trace.onFailure */ }
   };
 
   const definitions = options.tools.map((tool): ToolDefinition => ({
@@ -104,9 +146,12 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
       return args;
     },
     execute: async (callID, params, signal): Promise<AgentToolResult> => {
-      const record: { outcome?: ToolOutcome; error?: unknown; startedAt: number } = { startedAt: Date.now() };
+      const args = params as Record<string, unknown>;
+      const record: { toolCallId: string; tool: string; args: Record<string, unknown>; outcome?: ToolOutcome; error?: unknown; startedAt: number } = {
+        toolCallId: callID, tool: tool.name, args, startedAt: Date.now()
+      };
       outcomes.set(callID, record);
-      const args = params as Record<string, unknown>, control = new AbortController();
+      const control = new AbortController();
       const deadline = Math.min(gateway.budget.deadline, Date.now() + (tool.timeout?.(args) ?? 15_000));
       const forward = () => control.abort('cancelled');
       signal?.addEventListener('abort', forward, { once: true });
@@ -128,34 +173,165 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
     }
   }));
 
+  /**
+   * solver 的 CTF 摘要。回傳 undefined 時由 Pi 預設摘要接手；run 正在停止（預算、紀錄失敗、中止）時取消，
+   * 不再多送請求。錯誤一律在這裡處理：Pi 把 hook 拋出的例外視為擴充故障並停止 run。
+   */
+  const solverSummary = async (event: SessionBeforeCompactEvent, ctx: ExtensionContext): Promise<{ cancel: true } | { compaction: CompactionResult } | undefined> => {
+    const { preparation: p } = event;
+    const cancel = (cancelReason: CompactionCancelReason) => { compactionAttempt = { source: 'custom', cancelReason }; return { cancel: true as const }; };
+    const fallback = (fallbackReason: CompactionFallbackReason) => { compactionAttempt = { source: 'fallback', fallbackReason }; return undefined; };
+    const stopping = (): CompactionCancelReason | undefined => trace.failure ? 'trace_failure' : event.signal.aborted ? 'aborted' : undefined;
+    const before = stopping();
+    if (before) return cancel(before);
+    if (customCompactionFailures >= MAX_CUSTOM_COMPACTION_FAILURES) return undefined;
+    try {
+      if (!p.messagesToSummarize.length && !p.turnPrefixMessages.length) return fallback('empty_input');
+      let snapshot: CompactionHostSnapshot = EMPTY_SNAPSHOT;
+      try { snapshot = options.getCompactionSnapshot?.() ?? EMPTY_SNAPSHOT; }
+      catch (error) { hookError('compaction.snapshot', error); }
+      const target = ctx.model ?? model;
+      const prompt = buildCtfCompactionPrompt({
+        messagesToSummarize: p.messagesToSummarize, turnPrefixMessages: p.turnPrefixMessages, isSplitTurn: p.isSplitTurn,
+        ...(p.previousSummary !== undefined ? { previousSummary: p.previousSummary } : {}), snapshot, contextWindow: target.contextWindow, modelMaxTokens: target.maxTokens
+      });
+      if (!prompt) return fallback('input_budget');
+      const response = await ctx.modelRegistry.complete(target,
+        { systemPrompt: prompt.systemPrompt, messages: [{ role: 'user', content: [{ type: 'text', text: prompt.userPrompt }], timestamp: Date.now() }] },
+        { maxTokens: prompt.maxTokens, signal: event.signal, cacheRetention: 'none', sessionId: uuidv7() });
+      // 預算拒絕先判：它同時讓 run 停止並中止會話，只看 signal 會把原因記成一般中止。
+      if (response.errorMessage?.startsWith('budget_exceeded')) return cancel('budget_exceeded');
+      const after = stopping();
+      if (after) return cancel(after);
+      const verdict = validateCompactionResponse(response, event.signal.aborted);
+      if (!verdict.ok) {
+        if (verdict.cancelled) return cancel('aborted');
+        customCompactionFailures++;
+        hookError('compaction.custom', `${verdict.reason}: ${verdict.detail}`);
+        return fallback(verdict.reason);
+      }
+      customCompactionFailures = 0;
+      compactionAttempt = { source: 'custom' };
+      return { compaction: { summary: verdict.summary, firstKeptEntryId: p.firstKeptEntryId, tokensBefore: p.tokensBefore, usage: response.usage } };
+    } catch (error) {
+      if (error instanceof BudgetExceeded) return cancel('budget_exceeded');
+      const reason = stopping();
+      if (reason) return cancel(reason);
+      customCompactionFailures++;
+      hookError('compaction.custom', error);
+      return fallback('exception');
+    }
+  };
+
+  /** `compaction.end` 的來源與原因欄位；用完即重置，避免沿用到下一次壓縮。 */
+  const compactionFacts = (source: CompactionAttempt['source']) => {
+    const { fallbackReason, cancelReason } = compactionAttempt;
+    compactionAttempt = { source: 'default' };
+    return { source, ...(fallbackReason ? { fallbackReason } : {}), ...(cancelReason ? { cancelReason } : {}) };
+  };
+
   const hooks: ExtensionFactory = pi => {
-    pi.on('session_before_compact', event => {
+    pi.on('session_before_compact', async (event, ctx) => {
       compacting = true;
-      const { preparation: p } = event, kept = event.branchEntries.slice(event.branchEntries.findIndex(e => e.id === p.firstKeptEntryId));
-      trace.event('compaction.start', { ...at, reason: event.reason, tokensBefore: p.tokensBefore, splitTurn: p.isSplitTurn, previousSummary: p.previousSummary ?? null,
-        summarized: [...p.messagesToSummarize, ...p.turnPrefixMessages].map(m => trace.blob(m)), kept: kept.flatMap(e => e.type === 'message' ? [trace.blob(e.message)] : []) });
+      compactionAttempt = { source: 'default' };
+      const { preparation: p } = event;
+      try {
+        const kept = event.branchEntries.slice(event.branchEntries.findIndex(e => e.id === p.firstKeptEntryId));
+        trace.event('compaction.start', { ...at, reason: event.reason, tokensBefore: p.tokensBefore, splitTurn: p.isSplitTurn, previousSummary: p.previousSummary ?? null,
+          summarized: [...p.messagesToSummarize, ...p.turnPrefixMessages].map(m => trace.blob(m)), kept: kept.flatMap(e => e.type === 'message' ? [trace.blob(e.message)] : []) });
+      } catch (error) { hookError('compaction.start', error); }
+      // verifier 用 Pi 預設摘要，不帶 CTF 模板與宿主快照。
+      return role === 'solver' ? solverSummary(event, ctx) : undefined;
     });
-    pi.on('session_compact', event => {
+    pi.on('session_compact', async event => {
       compacting = false;
-      trace.event('compaction.end', { ...at, reason: event.reason, status: 'completed', summary: event.compactionEntry.summary, firstKeptEntryId: event.compactionEntry.firstKeptEntryId });
-      const inject = options.afterCompaction?.();
-      if (!inject) return;
-      const message = track('memory', inject.text, { items: inject.items });
-      trace.event('memory.inject', { ...at, trigger: 'compaction', store: 'notes', items: inject.items, message });
-      pi.sendMessage({ customType: 'memory', content: inject.text, display: false }, { deliverAs: 'steer' });
+      trace.event('compaction.end', { ...at, reason: event.reason, status: 'completed', summary: event.compactionEntry.summary, firstKeptEntryId: event.compactionEntry.firstKeptEntryId,
+        ...compactionFacts(event.fromExtension ? 'custom' : compactionAttempt.source) });
+      if (finished) return;
+      try {
+        if (options.buildCompaction) {
+          const built = await options.buildCompaction();
+          if (!built || !built.notice.content) return;
+          const messageId = track(built.notice.kind, built.notice.content, built.notice.meta);
+          try { await built.commit(messageId); }
+          catch (error) { hookError('compaction.commit', error); }
+          pi.sendMessage({ customType: built.notice.customType, content: built.notice.content, display: false }, { deliverAs: 'steer' });
+          return;
+        }
+        const inject = options.afterCompaction?.();
+        if (!inject) return;
+        const message = track('memory', inject.text, { items: inject.items });
+        trace.event('memory.inject', { ...at, trigger: 'compaction', store: 'notes', items: inject.items, message });
+        pi.sendMessage({ customType: 'memory', content: inject.text, display: false }, { deliverAs: 'steer' });
+      } catch (error) {
+        hookError('compaction', error);
+      }
     });
     pi.on('session_compact_failed', event => {
       compacting = false;
-      trace.event('compaction.end', { ...at, reason: event.reason, status: event.aborted ? 'cancelled' : 'failed', error: event.errorMessage ?? null });
+      if (event.aborted) compactionAttempt.cancelReason ??= 'aborted';
+      trace.event('compaction.end', { ...at, reason: event.reason, status: event.aborted ? 'cancelled' : 'failed', error: event.errorMessage ?? null, ...compactionFacts(compactionAttempt.source) });
     });
-    pi.on('turn_end', event => {
-      // 只在模型還會繼續（剛呼叫過工具）時提醒，避免為了提醒多花一次請求。
-      if (reminded || !event.toolResults.length) return;
-      const text = options.reminder?.();
-      if (!text) return;
-      reminded = true;
-      track('budget', text);
-      pi.sendMessage({ customType: 'budget', content: text, display: false }, { deliverAs: 'steer' });
+    pi.on('turn_end', async (event, ctx) => {
+      let usage: ReturnType<typeof ctx.getContextUsage>;
+      try { usage = ctx.getContextUsage(); }
+      catch (error) { hookError('turn_end.usage', error); return; }
+      // 只在模型還會繼續（剛呼叫過工具）時送出；沒有工具結果或本 run 已結束就不注入也不 mark。
+      if (!event.toolResults.length || finished) return;
+      const batch: AgentToolRecord[] = [];
+      const processedIds: string[] = [];
+      try {
+        for (const result of event.toolResults) {
+          const id = String((result as { toolCallId?: unknown }).toolCallId ?? '');
+          processedIds.push(id);
+          const record = outcomes.get(id);
+          if (!record) continue;
+          record.isError = result.isError === true;
+          batch.push({
+            toolCallId: record.toolCallId, tool: record.tool, args: record.args,
+            isError: record.isError, ...(record.outcome ? { outcome: record.outcome } : {})
+          });
+        }
+        if (!batch.length) return;
+        const finish = batch.some(record => record.outcome?.finish === true);
+        if (finish) { finished = true; return; }
+        try { await options.onToolBatch?.({ records: batch, finish: false }); }
+        catch (error) { hookError('turn_end.observe', error); }
+
+        // headroom 檢查在窺看與 commit 之前；不足時 pending 全部保留，不 mark loaded/reminded。
+        if (!usage || usage.tokens === null) return;
+        let notice: AgentNotice | undefined;
+        try {
+          if (options.peekTurnEnd) notice = await options.peekTurnEnd();
+          else if (!legacyReminded && options.reminder) {
+            const text = options.reminder();
+            if (text) notice = { customType: 'budget', kind: 'budget', content: text };
+          }
+        } catch (error) {
+          hookError('turn_end.peek', error);
+          return;
+        }
+        if (!notice || !notice.content) return;
+        const { reserveTokens } = computeCompactionSettings(usage.contextWindow);
+        // 以 UTF-8 bytes/3 估計，中文等高資訊字元不要用 length/4 低估而把訊息推進壓縮切點。
+        if (usage.tokens + Math.ceil(Buffer.byteLength(notice.content, 'utf8') / 3) > usage.contextWindow - reserveTokens) return;
+
+        const messageId = track(notice.kind, notice.content, notice.meta);
+        try {
+          if (options.commitTurnEnd) await options.commitTurnEnd(notice, messageId);
+          else if (!options.peekTurnEnd && options.reminder) { legacyReminded = true; }
+        } catch (error) {
+          hookError('turn_end.commit', error);
+        }
+        return {
+          entries: [{ type: 'custom_message' as const, customType: notice.customType, content: notice.content, display: false }]
+        };
+      } catch (error) {
+        hookError('turn_end', error);
+        return;
+      } finally {
+        for (const id of processedIds) outcomes.delete(id);
+      }
     });
   };
 
@@ -163,7 +339,7 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
   mkdirSync(cwd, { recursive: true }); mkdirSync(agentDir, { recursive: true });
   const settingsManager = SettingsManager.inMemory({
     retry: { enabled: options.maxRetries > 0, maxRetries: options.maxRetries, provider: { maxRetries: 0 } },
-    compaction: { enabled: true, reserveTokens: Math.ceil(model.contextWindow * COMPACTION.reserveRatio), keepRecentTokens: Math.min(COMPACTION.keepRecentTokens, Math.floor(model.contextWindow * COMPACTION.reserveRatio)) },
+    compaction: { enabled: true, ...computeCompactionSettings(model.contextWindow) },
     cacheWarming: 'off'
   });
   const resourceLoader = new DefaultResourceLoader({
@@ -187,7 +363,8 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
       trace.event('tool.start', { ...at, toolCallId: event.toolCallId, request: origin.get(event.toolCallId) ?? null, tool: event.toolName, arguments: event.args });
     } else if (event.type === 'tool_execution_end') {
       const record = outcomes.get(event.toolCallId), outcome = record?.outcome;
-      outcomes.delete(event.toolCallId); undelivered.add(event.toolCallId);
+      if (record) record.isError = event.isError;
+      undelivered.add(event.toolCallId);
       const content = (event.result as AgentToolResult).content, text = content.flatMap(part => part.type === 'text' ? [part.text] : []).join('');
       const raw = outcome && (typeof outcome.value === 'string' ? outcome.value : JSON.stringify(outcome.value));
       trace.event('tool.end', {
@@ -218,6 +395,8 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
     },
     abort: () => session.abort(),
     close() {
+      try { options.onSessionEnd?.(); }
+      catch (error) { hookError('session_end', error); }
       // 沒有出現在任何後續請求裡的內容：模型沒收到。
       for (const toolCallId of undelivered) trace.event('tool.undelivered', { ...at, toolCallId });
       for (const message of messages.keys()) trace.event('message.undelivered', { ...at, message });

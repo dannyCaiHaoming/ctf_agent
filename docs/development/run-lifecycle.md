@@ -4,7 +4,7 @@
 
 1. `launch.ts` 讀 profile，`prepare.ts` 固定材料、檢查部署護欄與可達性、載入提示、預取依賴。任何一項不符就拒絕啟動，原因寫入 `evidence/run-prep-rejection.json`。
 2. 開始計時，寫 `run.start`。各題並行，每題由 `solve.ts` 開一個求解會話。
-3. `agent.ts` 建立 Pi 會話。工具迴圈、暫時性錯誤的重試與上下文壓縮都用 Pi 內建的；宿主只提供工具並訂閱事件。
+3. `agent.ts` 建立 Pi 會話。工具迴圈、暫時性錯誤的重試與上下文壓縮都用 Pi 內建的；宿主只提供工具並訂閱事件。壓縮只有一處接手：solver 的摘要內容由 hook 提供（見[上下文壓縮](#上下文壓縮)）。
 4. 每次模型請求都經過 `model-stream.ts`：預算准入 → 記錄實際送出的主體 → 送出並計時 → 記錄輸出與用量。
 5. 求解者以 `ctf_package_publish` 固定候選。`ctf_verify_candidate` 會開一個獨立會話，它只看得到候選包，看不到求解者的推理；`ctf_completion_request` 把原始 bytes 交給裁判。
 6. 會話停下但題目未結束時，由 `maxContinuations` 限制續行次數（預設 2 次）。解出、預算用完、逾時、使用者停止或模型錯誤都會結束。
@@ -36,10 +36,43 @@ run 狀態只有 `completed`、`deadline_exceeded`、`budget_exceeded`、`cancel
 | `model.response` | 公開文字、供應商公開的推理內容、工具呼叫、結束原因、用量、延遲、錯誤、逾時、取消 |
 | `tool.start`、`tool.end` | 觸發的請求、參數；原始結果 `raw`、處理後結果 `result`、離開碼、逾時、是否截斷 |
 | `tool.delivered`、`tool.undelivered` | 結果出現在哪次請求的第幾則訊息；後者表示模型沒收到 |
-| `memory.write`、`memory.read`、`memory.inject` | 筆記與經驗 |
-| `retrieval.search`、`retrieval.read`、`retrieval.inject` | 經驗關鍵詞搜尋與 Skill 讀取；沒有向量檢索 |
-| `compaction.start`、`compaction.end` | 被摘要與保留的訊息、摘要 |
+| `memory.write`、`memory.read`、`memory.inject` | 筆記與經驗；`memory.inject` 只在有有效 notes 時記，`items` 是 note id 陣列 |
+| `retrieval.search`、`retrieval.read`、`retrieval.inject` | 經驗關鍵詞搜尋、模型用 `skill` 讀取與宿主自動注入（`trigger: tool_fingerprint`、`source: skill`）：`item`、`ruleId`、`score`、`matchedTags`、`sourceToolCalls`、`bytes`、`message`；不記原始匹配片段。沒有向量檢索 |
+| `retrieval.defer` | 指紋匹配未注入：每題上限或會話結束仍有 pending；含 `reason` 與 `item` 等摘要。規則讀取／匹配失敗記 `retrieval.error` 並降級 |
+| `exploration.plan`、`exploration.result` | 探索計畫（`id`、`goal`、候選數、`chosenIndex`、成本／風險／可逆、前提、`activeCount`）與結果（`outcome`、`superseded`、有效摘要） |
+| `exploration.duplicate` | 重複操作偵測：遞增 `id`／`actionId`、安全 `label`、`ref`、`occurrence`、`threshold`、`reminded`、`compaction`；不含內部參數 key、查詢字串、header 值、body 或 argv 其餘參數 |
+| `exploration.inject` | 壓縮後重新注入有效探索條目；`items` 是 exp id 陣列，沒有探索條目時不記 |
+| `compaction.start`、`compaction.end` | 被摘要與保留的訊息、摘要；`compaction.end` 另有 `status`、`source`（`custom`／`fallback`／`default`），退回時有 `fallbackReason`，取消時有 `cancelReason`（舊紀錄沒有這三欄） |
 | `handoff.dispatch`、`handoff.return` | 派出的任務、子會話的最終文字、父會話收到的結果 |
+
+## 上下文壓縮
+
+壓縮時機與切點由 Pi 決定；數值與摘要內容在 `compaction.ts`，退回與取消在 `agent.ts`。
+
+- **保留量**（solver 與 verifier 相同）：估計用量超過 `contextWindow - reserveTokens` 時壓縮。`reserveTokens = min(32000, max(ceil(視窗×15%), min(ceil(視窗×25%), 12288)))`，`keepRecentTokens = min(15000, floor(視窗×25%), 視窗-reserveTokens-1)`。
+
+  | 視窗 | reserve | keep |
+  |---|---|---|
+  | 16000 | 4000 | 4000 |
+  | 32000 | 8000 | 8000 |
+  | 64000 | 12288 | 15000 |
+  | 128000 | 19200 | 15000 |
+
+- **摘要來源**：solver 在 `session_before_compact` 以單次請求（`kind: compaction`、思考關閉、無工具）產生固定欄名的 CTF 摘要，Pi 收下後不再自行摘要。verifier 一律用 Pi 預設摘要，不帶 CTF 模板與宿主快照。
+- **摘要輸入**：`<task>`（授權目標、材料、callback、提交與驗證限制、題面原文；不含預算行）、`<host-state>`（有效筆記、探索條目、寫過的檔案、已發布 artifact、已載入 Skill 參考；上限 6 KiB，超過時由新到舊保留並寫明省略筆數）、有才帶的 `<previous-summary>`，以及 `<conversation>`（較早對話與本輪前段；工具結果由 Pi 截到 2000 字元，宿主注入的訊息也截到 2000 字元）。題面超過 8 KiB 只附開頭與回查路徑，沒有題面檔就省略。
+- **輸入上限**：摘要輸出上限 `min(模型 maxTokens, 16384)`；輸入上限（bytes）為 `floor((視窗-輸出預留)×85%)×2`，輸出預留 `min(輸出上限, max(1024, 視窗×25%))`。只有對話部分會裁（保留前 20%、後 80%）；其餘部分本身就放不下時退回預設摘要。
+- **退回**：回應 `error`／`length`／`tool_call`／`incomplete`／`empty`、呼叫拋錯（`exception`）、沒有可摘要內容（`empty_input`）或放不下（`input_budget`）時改用 Pi 預設摘要（`source: fallback`）；請求失敗另記 `agent.hook_error`（`hook: compaction.custom`）。同一 solver 會話的自訂請求連續失敗 2 次（成功即歸零，`empty_input`／`input_budget` 不計）後，之後直接用預設摘要（`source: default`）。
+- **取消**：共用預算拒絕、紀錄寫入失敗、使用者停止或逾時時取消壓縮（`cancelReason`），不退回、不再送請求。
+- **請求數**：自訂請求失敗而退回時，那次壓縮比只用預設摘要多一次請求（`empty_input`／`input_budget` 不送自訂請求）；預設摘要本身是 1 次，切在一輪中間且有較早歷史時 2 次，並各自套用 provider 重試。自訂請求不重試。全部照共用預算計。
+
+## 宿主注入與探索審計
+
+- **Skill 指紋路由**：只有 solver 接上 `SkillRouter`，verifier 不建立 router、不自動注入。宿主只掃描 solver 工具結果的欄位白名單（`ctf_workspace_read.value.text`、`ctf_workspace_search.matches[].snippet`、`ctf_workspace_list.entries[].name`、`ctf_job_run` 的摘要與 tail、`ctf_job_read` 解碼內容、`ctf_http_request`／`ctf_http_batch` 的去敏 headers 與 `preview`），每筆／頁最多 32,768 字元；不掃 `callback_poll`、參數回聲、失敗結果或模型自己用 `ctf_workspace_write` 寫過的檔案。規則只從產品 Skill 路由表的通用技術類別推出，英文數字符號使用詞界比對，必要 tag 必須在同一次觀察內共現，不跨工具、檔案或回合累積；`prepare` 會驗證所有規則目標存在且單檔不超過 20,480 bytes（fail-fast）。
+- **注入額度與 pending**：每回合最多注入 1 份 reference、每題最多 3 份；與 `skill` 工具共用 `ChallengeState.loadedSkills`（key 為 `${skill}/${file}`）。模型先讀過的 reference 不自動注入，讀 `SKILL.md` 不等於讀過所有 reference；宿主注入後模型仍可手動用 `skill` 重讀。未注入的匹配留 pending，下一個有工具結果且 context 有餘量的回合再試；規則讀取／匹配失敗記 `retrieval.error` 並降級，超過上限或會話結束仍有 pending 時記 `retrieval.defer`。壓縮後不重注已載入 reference 全文，只在合併訊息附一行「已載入 Skill 參考（內容可能已不在上下文，需要時用 skill 重讀）：…」。
+- **回合結束合併出口**：`turn_end` 先讀 `ctx.getContextUsage()`；token 未知或合併訊息（budget reminder、pending Skill route、重複操作提醒）放不進 `contextWindow - reserveTokens` 時不回傳 entries，所有 pending 保留且不 mark loaded／reminded。有餘量時才以 Pi `BoundaryResult.entries` 的 `custom_message` 送出並記 `message.sent`，由 `message.delivered` 確認進入下一次請求。本批若已有 `ctf_completion_request` finish，不注入任何訊息、不 mark loaded、不送重複提醒；解題完成後觸發壓縮也不額外重注。
+- **壓縮合併訊息**：solver 每次壓縮完成後，`buildCompaction` 把仍 pending 的 Skill route（放最前）、原任務與授權範圍（與摘要的 `<task>` 同一內容，提交次數取當下值）、有效 notes、有效 exploration 條目（最新 12 筆、6 KiB）、重複操作提醒、budget reminder 與已載入 Skill 索引合併成一則 `custom_message`（以 steer 送出）。任務段落一定存在，所以每次壓縮都會送出這一則，摘要失敗退回時也一樣；壓縮若發生在模型最後一則回覆之後，會因此多一次請求。某一段讀取或組裝失敗只缺那一段（記 `retrieval.error`，`stage` 為 `compaction.<段落>`）。有 notes 才記 `memory.inject`；有 exploration 才記 `exploration.inject`（不寫空 `items`）。verifier 沒有這一步。
+- **探索計畫與重複操作**：每題 `ExplorationLedger` 的 plan 上限 8 次；`active` 定義為未被 `supersede`（包含 `refuted`／`inconclusive`／`planned`）。`ActionTracker` 只追蹤成功的 workspace read／search／list、job run、HTTP request／batch（逐子請求）；不追蹤 write、`callback_poll`、notes、exploration、artifact／package／verify／completion／skill。重複必須同時符合正規化參數與完整結果摘要（job 用 exitCode＋stdout／stderr 完整內容雜湊，HTTP 用 status＋完整 captured body 雜湊，workspace 用該頁／搜尋結果內容雜湊）；job 指紋另含模型已寫檔案的內容雜湊集合，改寫腳本後指紋改變。HTTP 第 3 次起、job／workspace 第 2 次起才提醒，同一（動作、結果）只提醒一次，每題最多 5 次提醒，其餘只記 `exploration.duplicate`；同一回合多項合併為最多 3 項、600 字元。跨壓縮時若同動作＋結果上次在壓縮前，提醒改成「先寫 ctf_note_write 記錄結論，再決定是否重讀」。
+- **已知限制**：`turn_end` 餘量檢查只看 `ctx.getContextUsage()` 的估算，不涵蓋供應商回報超限後才觸發的 overflow 壓縮（此時 pending 仍會留到壓縮合併訊息或 deferred trace，但可能多一次請求）。非同步尚未結束的 job 不記入重複追蹤（避免不完整輸出造成誤報）。壓縮方案 A 的已知邊界：極小視窗（如 16k）加長題面且壓縮發生在模型最終回覆之後時，每次重注任務可能再次觸發壓縮（N1）；32k 以下視窗的摘要請求在極端資料下可能超窗，供應商拒絕後退回預設摘要（N2）；對話可用空間僅剩極小值時仍會送出自訂摘要（N3）；超過 6 KiB 的宿主快照以行尾裁切，單筆過長可能先丟失行尾證據代號（N5）。`scripts/trace.ts` 可用 `retrieval`／`exploration`／`compaction` 檢視注入、送達與摘要來源。
 
 讀紀錄時注意：
 

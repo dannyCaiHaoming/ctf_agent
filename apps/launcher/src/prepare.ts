@@ -17,6 +17,7 @@ import type { LaunchOptions } from './launch.js';
 import { loadPiConfig, type LoadedPiConfig } from './pi-config.js';
 import { effectiveDeployment, type DeploymentSettings, type ReleaseProfile } from './profile.js';
 import { prepareRun, type PreparedChallenge } from './run-prep.js';
+import { validateSkillRouteRules } from './skill-routing.js';
 import { listSkills, parseFrontmatter, skillIndex } from './skills.js';
 import { formatToolSummary, inspectToolImage } from './tool-image.js';
 
@@ -61,7 +62,11 @@ async function loadPrompts(productDir: string, secrets: readonly string[]) {
     return text;
   };
   const skillRoot = join(productDir, 'skills'), skills = await listSkills(skillRoot);
-  for (const skill of skills) for (const file of ['SKILL.md', ...skill.references]) await read(join('skills', skill.name, file));
+  for (const skill of skills) for (const file of ['SKILL.md', ...skill.references]) {
+    const text = await read(join('skills', skill.name, file));
+    skill.fileBytes = { ...skill.fileBytes, [file]: Buffer.byteLength(text) };
+  }
+  validateSkillRouteRules(skills);
   const shared = await read('AGENTS.md'), role = async (name: string) => { const text = await read(`agents/${name}.md`); return parseFrontmatter(text)?.body ?? text; };
   return {
     skillRoot,

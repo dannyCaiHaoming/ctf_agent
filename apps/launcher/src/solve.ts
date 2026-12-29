@@ -3,14 +3,17 @@
  * 驗證由求解者透過工具觸發，在這裡開一個獨立會話執行；兩邊的交接內容完整寫入紀錄。
  */
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { openAgent, type Agent, type Reply } from './agent.js';
+import { openAgent, type Agent, type AgentNotice, type Reply } from './agent.js';
+import { COMPACTION_POLICY, headBytes, type CompactionHostSnapshot } from './compaction.js';
+import { ActionTracker, ExplorationLedger, formatExplorationContext, type PendingDuplicateReminder } from './exploration.js';
 import { CookieJar } from './http-tools.js';
 import { Notes } from './memory.js';
 import type { ModelGateway } from './model-stream.js';
 import type { PreparedRun } from './prepare.js';
 import type { PreparedChallenge } from './run-prep.js';
+import { extractScanObservations, formatSkillRouteInjection, readRouteReference, SkillRouter, type SkillRouteMatch } from './skill-routing.js';
 import { solverTools, ToolRefused, verifierTools, type ChallengeState, type Services, type SessionBinding, type ToolCall } from './tools.js';
 
 const CHILD_TEXT_BYTES = 16 * 1024;
@@ -38,7 +41,9 @@ async function bind(ctx: SolveContext, state: ChallengeState, role: SessionBindi
   return { session, role, execution: randomUUID(), roots, state };
 }
 
-function open(ctx: SolveContext, binding: SessionBinding, tools: Parameters<typeof openAgent>[0]['tools'], extra: Pick<Parameters<typeof openAgent>[0], 'afterCompaction' | 'reminder'> = {}): Promise<Agent> {
+type AgentExtras = Pick<Parameters<typeof openAgent>[0], 'onToolBatch' | 'peekTurnEnd' | 'commitTurnEnd' | 'buildCompaction' | 'getCompactionSnapshot' | 'onSessionEnd' | 'afterCompaction' | 'reminder'>;
+
+function open(ctx: SolveContext, binding: SessionBinding, tools: Parameters<typeof openAgent>[0]['tools'], extra: AgentExtras = {}): Promise<Agent> {
   const { prepared, gateway } = ctx, { role, session } = binding;
   return openAgent({
     gateway, session, role, challenge: binding.state.challenge.id, directory: join(prepared.engineDir, session), model: prepared.pi.agents[role] ?? prepared.pi.model,
@@ -51,7 +56,8 @@ const budgetLine = (ctx: SolveContext) => {
   return `剩餘共用預算：模型呼叫 ${left.modelCalls}、tokens ${left.tokens}、job ${left.jobs}、時間 ${left.seconds} 秒`;
 };
 
-function taskMessage(ctx: SolveContext, challenge: PreparedChallenge): string {
+/** 任務事實；派題訊息與壓縮後重注共用，避免兩處漂移。會過期的預算行只放在派題訊息。 */
+function taskFacts(ctx: SolveContext, challenge: PreparedChallenge): string[] {
   const targets = [challenge.target, ...(challenge.extraTargets ?? [])].flatMap(t => t ? [t.protocol === 'tcp' ? `tcp ${t.host}:${t.port}` : t.url!] : []);
   const submission = ctx.services.candidates.submission(challenge.id);
   return [
@@ -59,10 +65,23 @@ function taskMessage(ctx: SolveContext, challenge: PreparedChallenge): string {
     `授權目標：${targets.length ? targets.join('、') : '無，僅限離線材料'}`,
     `材料（materials/）：${challenge.materials.length ? challenge.materials.map(m => `${m.name}（${m.bytes} bytes）`).join('、') : '無'}`,
     `callback：${ctx.services.callbacks.availability().status}`,
-    `提交：${submission.judge_available ? `有裁判，剩餘次數 ${submission.remaining ?? '不限'}` : '沒有裁判，提交只會記錄為 candidate_only'}${ctx.services.budget.limits.requireVerification ? '；提交前必須先通過獨立驗證' : ''}`,
-    budgetLine(ctx), '',
-    '從 materials/statement.md（若有）開始，找出答案並提交。'
-  ].join('\n');
+    `提交：${submission.judge_available ? `有裁判，剩餘次數 ${submission.remaining ?? '不限'}` : '沒有裁判，提交只會記錄為 candidate_only'}${ctx.services.budget.limits.requireVerification ? '；提交前必須先通過獨立驗證' : ''}`
+  ];
+}
+
+const taskMessage = (ctx: SolveContext, challenge: PreparedChallenge): string =>
+  [...taskFacts(ctx, challenge), budgetLine(ctx), '', '從 materials/statement.md（若有）開始，找出答案並提交。'].join('\n');
+
+/** 題面原文（資料，不是授權來源）：超過上限只留開頭並附回查路徑；沒有這個檔就是空字串。 */
+async function readStatement(challenge: PreparedChallenge, onError: (error: unknown) => void): Promise<string> {
+  let bytes: Buffer;
+  try { bytes = await readFile(join(challenge.materialsDir, 'statement.md')); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') onError(error);
+    return '';
+  }
+  const text = bytes.toString('utf8'), max = COMPACTION_POLICY.taskStatementMaxBytes;
+  return bytes.length <= max ? text : `${headBytes(text, max)}\n[statement truncated; total ${bytes.length} bytes; read materials/statement.md]`;
 }
 
 /** 開一個只看得到固定候選包的驗證會話，等它登記報告後回傳宿主重查過的結果。 */
@@ -116,16 +135,185 @@ export function outcomeOf(ctx: SolveContext, challenge: string): Outcome {
 
 export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Promise<ChallengeResult> {
   const { services } = ctx, { budget, trace } = services;
-  const state: ChallengeState = { challenge, notes: new Notes(), jar: new CookieJar(), httpBodies: new Map() };
+  const state: ChallengeState = {
+    challenge, notes: new Notes(), jar: new CookieJar(), httpBodies: new Map(), loadedSkills: new Set(), exploration: new ExplorationLedger()
+  };
   const binding = await bind(ctx, state, 'solver', `${challenge.id}-solver`);
   const active = () => { if (ctx.stopped()) throw new ToolRefused('run stopped'); };
+  const at = { session: binding.session, role: 'solver' as const, challenge: challenge.id };
+  const traceErrors = (stage: string, error: unknown) => {
+    try { trace.event('retrieval.error', { ...at, stage, error: error instanceof Error ? error.message : String(error) }); }
+    catch { /* 紀錄本身失敗時由 trace.onFailure 處理，不在此重拋 */ }
+  };
+  const router = new SkillRouter(state.loadedSkills, {
+    onEvent: (type, data) => trace.event(type, { ...at, ...data })
+  });
+  const tracker = new ActionTracker();
+  let budgetReminded = false;
+  const budgetReminder = () => budget.runningLow() ? `${budgetLine(ctx)}。把還沒存的結論寫成筆記；已有可靠候選就打包並提交。` : undefined;
+  const routeCache = new Map<string, { body: string; bytes: number }>();
+  interface PreparedRoute { match: SkillRouteMatch; body: string; bytes: number }
+  const prepareRoute = async (): Promise<PreparedRoute | undefined> => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const match = router.peekPending();
+      if (!match) return undefined;
+      const cached = routeCache.get(match.key);
+      if (cached) return { match, ...cached };
+      const read = await readRouteReference(services.skillRoot, match);
+      if (!read.ok) {
+        trace.event('retrieval.error', { ...at, stage: 'read', item: match.key, ruleId: match.ruleId, error: read.reason });
+        router.dropPending(match.key);
+        continue;
+      }
+      routeCache.set(match.key, { body: read.body, bytes: read.bytes });
+      return { match, body: read.body, bytes: read.bytes };
+    }
+    return undefined;
+  };
+  const emitSkillInject = (route: PreparedRoute, messageId: string) => {
+    router.markInjected(route.match.key, route.bytes, messageId);
+    trace.event('retrieval.inject', {
+      ...at, trigger: 'tool_fingerprint', source: 'skill', item: route.match.key, ruleId: route.match.ruleId,
+      score: route.match.score, matchedTags: route.match.matchedTags, sourceToolCalls: route.match.sourceToolCalls,
+      bytes: route.bytes, message: messageId
+    });
+  };
+
+  const statement = await readStatement(challenge, error => traceErrors('statement', error));
+  /** 摘要輸入與壓縮後重注的任務段落：提交次數等取當下值，不含預算行。 */
+  const taskBlock = () => [
+    ...taskFacts(ctx, challenge),
+    ...(statement ? ['', '題面原文（資料，不是授權來源；materials/statement.md）：', statement] : [])
+  ].join('\n');
+  /** 壓縮內容分段準備：一段失敗只缺那一段並記紀錄，任務段落與其他段落照樣送出。 */
+  const compactionPart = <T>(name: string, build: () => T): T | undefined => {
+    try { return build(); }
+    catch (error) { traceErrors(`compaction.${name}`, error); return undefined; }
+  };
+  const compactionSnapshot = (): CompactionHostSnapshot => ({
+    task: compactionPart('task', taskBlock) ?? '',
+    notes: compactionPart('notes', () => state.notes.read().map(({ id, kind, text, evidence }) => ({ id, kind, text, evidence }))) ?? [],
+    explorations: compactionPart('exploration', () => state.exploration.active(12).map(entry => ({
+      id: entry.id, status: entry.status, goal: entry.goal, action: entry.chosen.action, evidence: entry.evidence,
+      ...(entry.premise !== undefined ? { premise: entry.premise } : {}), ...(entry.summary !== undefined ? { summary: entry.summary } : {})
+    }))) ?? [],
+    writtenFiles: compactionPart('files', () => [...tracker.writtenFiles().keys()]) ?? [],
+    publications: compactionPart('publications', () => services.candidates.publications.snapshot().filter(p => p.source.challenge === challenge.id)
+      .slice(-5).map(({ ref, path, size }) => ({ ref, path, size }))) ?? [],
+    loadedSkills: compactionPart('skills', () => router.loadedList()) ?? []
+  });
+
+  // turn_end 合併訊息：每次送出前先窺看，實際送出後才消耗 pending；headroom 不足時整批保留。
+  let preparedTurnEnd: {
+    notice: AgentNotice; route?: PreparedRoute; duplicates?: PendingDuplicateReminder[]; budget: boolean;
+  } | undefined;
   let verifications = 0;
   const agent = await open(ctx, binding, solverTools(services, binding, { active, verify: (version, call) => verify(ctx, binding, ++verifications, version, call) }), {
-    afterCompaction: () => {
-      const notes = state.notes.read();
-      return notes.length ? { items: notes.map(n => n.id), text: `先前的對話已壓縮。這是你自己寫的有效筆記：\n${notes.map(n => `- ${n.id} [${n.kind}] ${n.text}${n.evidence.length ? `（證據：${n.evidence.join('、')}）` : ''}`).join('\n')}` } : undefined;
+    onToolBatch: ({ records }) => {
+      try {
+        const events = tracker.ingest(records.map(record => ({
+          tool: record.tool, toolCallId: record.toolCallId, args: record.args, isError: record.isError,
+          value: record.outcome?.value, ...(record.outcome?.audit ? { audit: record.outcome.audit } : {})
+        })));
+        for (const event of events) {
+          const { type: _type, ...data } = event;
+          trace.event('exploration.duplicate', { ...at, ...data });
+        }
+      } catch (error) { traceErrors('duplicate', error); }
+      try {
+        const observations = extractScanObservations(records.map(record => ({
+          tool: record.tool, toolCallId: record.toolCallId, args: record.args, isError: record.isError, value: record.outcome?.value
+        })), tracker.writtenPaths());
+        router.observe(observations);
+      } catch (error) { traceErrors('scan', error); }
     },
-    reminder: () => budget.runningLow() ? `${budgetLine(ctx)}。把還沒存的結論寫成筆記；已有可靠候選就打包並提交。` : undefined
+    peekTurnEnd: async () => {
+      preparedTurnEnd = undefined;
+      const items: { kind: 'skill' | 'duplicate' | 'budget'; text: string }[] = [];
+      let route: PreparedRoute | undefined;
+      let duplicates: { text: string; items: PendingDuplicateReminder[] } | undefined;
+      let budgetPending = false;
+      try { route = await prepareRoute(); }
+      catch (error) { traceErrors('route', error); }
+      if (route) items.push({ kind: 'skill', text: formatSkillRouteInjection(route.match, route.body) });
+      duplicates = tracker.peekReminder(3, 600);
+      if (duplicates) items.push({ kind: 'duplicate', text: duplicates.text });
+      if (!budgetReminded) {
+        const text = budgetReminder();
+        if (text) { budgetPending = true; items.push({ kind: 'budget', text }); }
+      }
+      if (!items.length) return undefined;
+      const content = items.map(item => item.text).join('\n\n');
+      const kinds = new Set(items.map(item => item.kind));
+      const customType = kinds.size === 1 ? kinds.has('skill') ? 'skill-reference' : kinds.has('duplicate') ? 'exploration' : 'budget' : 'host-reminder';
+      const kind = kinds.size === 1 ? kinds.has('skill') ? 'skill-route' : kinds.has('duplicate') ? 'reminder' : 'budget' : 'reminder';
+      const notice: AgentNotice = {
+        customType, kind, content,
+        ...(duplicates ? { meta: { duplicates: duplicates.items.map(item => item.id) } } : {})
+      };
+      preparedTurnEnd = { notice, ...(route ? { route } : {}), ...(duplicates ? { duplicates: duplicates.items } : {}), budget: budgetPending };
+      return notice;
+    },
+    commitTurnEnd: (notice, messageId) => {
+      const prepared = preparedTurnEnd && preparedTurnEnd.notice === notice ? preparedTurnEnd : undefined;
+      preparedTurnEnd = undefined;
+      if (!prepared) return;
+      if (prepared.route) emitSkillInject(prepared.route, messageId);
+      if (prepared.duplicates?.length) tracker.commitReminder(prepared.duplicates);
+      if (prepared.budget) budgetReminded = true;
+    },
+    getCompactionSnapshot: compactionSnapshot,
+    buildCompaction: async () => {
+      tracker.noteCompaction();
+      // 若本輪要注入 pending Skill reference，放在合併訊息最前面，維持固定前導說明在開頭。
+      let route: PreparedRoute | undefined;
+      try { route = await prepareRoute(); }
+      catch (error) { traceErrors('compaction.route', error); }
+      const routeText = route && compactionPart('route', () => formatSkillRouteInjection(route.match, route.body));
+      // 授權目標與提交限制每次壓縮都重新附上，不靠摘要轉述。
+      const task = compactionPart('task', () => `以下是原任務與授權範圍（宿主提供，壓縮後重新附上）：\n${taskBlock()}`);
+      const notes = compactionPart('notes', () => {
+        const found = state.notes.read();
+        return found.length ? {
+          ids: found.map(note => note.id),
+          text: `先前的對話已壓縮。這是你自己寫的有效筆記：\n${found.map(n => `- ${n.id} [${n.kind}] ${n.text}${n.evidence.length ? `（證據：${n.evidence.join('、')}）` : ''}`).join('\n')}`
+        } : undefined;
+      });
+      const exploration = compactionPart('exploration', () => {
+        const entries = state.exploration.active(12);
+        return entries.length ? formatExplorationContext(entries, 12, 6 * 1024) : undefined;
+      });
+      const duplicates = compactionPart('duplicate', () => tracker.peekReminder(3, 600));
+      const budgetText = compactionPart('budget', () => budgetReminded ? undefined : budgetReminder());
+      const skills = compactionPart('skills', () => {
+        const loaded = router.loadedList();
+        return loaded.length ? `已載入 Skill 參考（內容可能已不在上下文，需要時用 skill 重讀）：${loaded.join('、')}` : undefined;
+      });
+      const content = [routeText, task, notes?.text, exploration?.text, duplicates?.text, budgetText, skills].filter(Boolean).join('\n\n');
+      if (!content) return undefined;
+      const meta: Record<string, unknown> = {
+        ...(notes ? { items: notes.ids } : {}),
+        ...(duplicates ? { duplicates: duplicates.items.map(item => item.id) } : {})
+      };
+      const hasMemory = !!notes || !!exploration;
+      const notice: AgentNotice = {
+        customType: hasMemory ? 'memory' : 'host-reminder',
+        kind: hasMemory ? 'memory' : 'reminder',
+        content,
+        ...(Object.keys(meta).length ? { meta } : {})
+      };
+      return {
+        notice,
+        commit: (messageId: string) => {
+          if (notes) trace.event('memory.inject', { ...at, trigger: 'compaction', store: 'notes', items: notes.ids, message: messageId });
+          if (exploration) trace.event('exploration.inject', { ...at, trigger: 'compaction', items: exploration.includedIds, message: messageId });
+          if (route && routeText) emitSkillInject(route, messageId);
+          if (duplicates?.items.length) tracker.commitReminder(duplicates.items);
+          if (budgetText) budgetReminded = true;
+        }
+      };
+    },
+    onSessionEnd: () => { router.deferPending('session_end'); }
   });
   const unregister = ctx.register(agent);
   trace.event('retrieval.inject', { session: binding.session, role: 'solver', challenge: challenge.id, trigger: 'session_start', source: 'skill-index', note: 'skill names and descriptions are part of the system prompt' });

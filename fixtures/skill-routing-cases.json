@@ -1,0 +1,830 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "core-java-filtered-deserialization",
+      "description": "Java filtered deserialization fingerprints and a separate classpath write/load sink across two observations",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-java-reader",
+          "path": "materials/Reader.java",
+          "text": "import java.io.*;\nclass Reader {\n  void read(byte[] data) throws Exception {\n    // custom Fury serializer with ClassResolver and disallowed list review\n    ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(data));\n    // resolveClass override enforces the class filter\n  }\n}\n"
+        },
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-java-writer",
+          "path": "materials/Writer.java",
+          "text": "import java.nio.file.*;\nclass Writer {\n  void store(byte[] data, String name) throws Exception {\n    Files.write(Paths.get(\"WEB-INF/classes/\" + name), data);\n    ClassLoader loader = Thread.currentThread().getContextClassLoader();\n    loader.loadClass(name);\n  }\n}\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-exploitation/references/file-upload-and-path.md"
+      ],
+      "forbiddenRefs": [
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-java-deserialization-only",
+      "description": "Java serializer filter fingerprint without a file-write or classpath sink",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-java-only",
+          "path": "materials/SessionReader.java",
+          "text": "import java.io.*;\nclass SessionReader {\n  Object load(byte[] data) throws Exception {\n    ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(data));\n    // resolveClass checks the disallowed list\n    return in.readObject();\n  }\n}\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ],
+      "forbiddenRefs": [
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-cve-playbook/references/cve-js-node.md"
+      ]
+    },
+    {
+      "id": "core-jndi-jdbc-hessian",
+      "description": "JNDI, JDBC and Hessian entry fingerprints in one source observation",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-jndi",
+          "path": "materials/Lookup.java",
+          "text": "class Lookup {\n  void resolve(String name, String url) throws Exception {\n    InitialContext ctx = new InitialContext();\n    Object ref = ctx.lookup(name);\n    ObjectFactory factory = new LocalFactory();\n    HessianProxyFactory proxy = new HessianProxyFactory();\n    String jdbcUrl = url;\n  }\n}\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-exploitation/references/deserialization-and-chains.md"
+      ],
+      "forbiddenRefs": [
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md",
+        "web-cve-playbook/references/cve-js-node.md"
+      ]
+    },
+    {
+      "id": "core-rsc-flight-next",
+      "description": "Next.js RSC Flight fingerprint in response headers and dependency notes",
+      "observations": [
+        {
+          "tool": "ctf_http_request",
+          "toolCallId": "fixture-http-next",
+          "text": "next-action: fixture-action-id\nx-nextjs-cache: HIT\nx-powered-by: Next.js\nnext.config.js depends on react-server-dom-webpack; decodeReply and decodeAction use _bundlerConfig metadata\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-cve-playbook/references/cve-js-node.md"
+      ],
+      "forbiddenRefs": [
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "core-http-parser-differential",
+      "description": "Hand-written HTTP request parser plus a separate user-controlled write/exec handler",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-parser",
+          "path": "materials/parser.py",
+          "text": "import unicodedata\ndef parse_request(raw):\n    headers = parse_headers(raw)\n    length = int(headers.get(\"length\", \"0\"))\n    if not headers.get(\"size\", \"\").isdigit():\n        length = int(unicodedata.normalize(\"NFKC\", headers[\"size\"]))\n    percent = headers[\"encoded\"].count(\"%\")\n    chunk_size = int(headers.get(\"chunk\", \"1\"), 16)\n    return headers, length\n"
+        },
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-handler",
+          "path": "materials/handler.py",
+          "text": "from pathlib import Path\nimport subprocess\ndef handle(headers, name):\n    Path(name).write_text(headers.get(\"body\", \"\"))\n    subprocess.run([\"sh\", \"-c\", headers.get(\"cmd\", \"true\")])\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-session-diagnosis/references/input-to-observable-effect.md",
+        "web-exploitation/references/file-upload-and-path.md"
+      ],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ]
+    },
+    {
+      "id": "holdout-php-deserialization",
+      "description": "PHP magic methods and unserialize sink",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-php",
+          "path": "materials/Handler.php",
+          "text": "<?php\nclass Handler {\n  public function __wakeup() { $this->boot(); }\n  public function __destruct() { unserialize($this->data); }\n}\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-exploitation/references/deserialization-and-chains.md"
+      ],
+      "forbiddenRefs": [
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ]
+    },
+    {
+      "id": "holdout-template-injection",
+      "description": "Server-side template rendering sink without exploit strings",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-template",
+          "path": "materials/views.py",
+          "text": "from jinja2 import Template\n\ndef render(user_input):\n    return render_template_string(user_input)\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-exploitation/references/template-and-expression.md"
+      ],
+      "forbiddenRefs": [
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md"
+      ]
+    },
+    {
+      "id": "holdout-sql-nosql",
+      "description": "Database query and NoSQL filter operator fingerprints",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-db",
+          "path": "materials/repo.py",
+          "text": "SQL_TABLE = \"SELECT sql FROM sqlite_master WHERE name = ?\"\nMETADATA = \"information_schema.tables\"\nFILTER = {\"name\": {\"$ne\": \"\"}}\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-exploitation/references/injection-sql-nosql-cmd.md"
+      ],
+      "forbiddenRefs": [
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ]
+    },
+    {
+      "id": "holdout-jwt-oauth",
+      "description": "JWT verification and OAuth metadata references",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-auth",
+          "path": "materials/auth.js",
+          "text": "const token = req.headers.authorization;\nconst claims = jwt.verify(token, publicKey);\nconst metadata = { jwks_uri: \"/keys\", redirect_uri: \"/callback\" };\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-exploitation/references/auth-jwt-and-access.md"
+      ],
+      "forbiddenRefs": [
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/node-and-client-side.md"
+      ]
+    },
+    {
+      "id": "holdout-xxe",
+      "description": "XML parser configuration for external entities",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-xml",
+          "path": "materials/XmlReader.java",
+          "text": "DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();\nfactory.setFeature(\"resolve_entities\", true);\nXIncludeAware parser = factory.newXIncludeAware();\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-exploitation/references/xxe-and-xml-parsers.md"
+      ],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ]
+    },
+    {
+      "id": "holdout-reverse-binary",
+      "description": "Compiled artifact analysis without web fingerprints",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-reverse",
+          "path": "materials/notes.txt",
+          "text": "file header 7f 45 4c 46, section table, objdump output; analyze constants and branch conditions.\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-crypto",
+      "description": "Cryptographic primitives and modular arithmetic",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-crypto",
+          "path": "materials/solve.py",
+          "text": "from Crypto.Cipher import AES\nkey = bytes.fromhex('00' * 16)\nvalue = pow(g, exponent, modulus)\ncheck = hmac.new(key, message, 'sha256').digest()\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-forensics",
+      "description": "Offline archive and metadata inspection",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-forensics",
+          "path": "materials/notes.py",
+          "text": "import struct, zipfile\nwith zipfile.ZipFile(path) as archive:\n    names = archive.namelist()\nprint(struct.unpack('<I', header[:4]))\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-generic-html-json",
+      "description": "Ordinary HTML and JSON HTTP response with generic headers",
+      "observations": [
+        {
+          "tool": "ctf_http_request",
+          "toolCallId": "fixture-http-plain",
+          "text": "content-type: text/html; charset=utf-8\ncontent-length: 123\nserver: demo\n\n<html><body>{\"ok\":true,\"message\":\"hello\"}</body></html>\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-plain-flask",
+      "description": "Plain Flask route rendering a template variable",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-flask",
+          "path": "materials/app.py",
+          "text": "from flask import Flask, render_template, request\napp = Flask(__name__)\n@app.get('/')\ndef index():\n    return render_template('index.html', name=request.args.get('name'))\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-js-textdecoder",
+      "description": "JavaScript text decoding without RSC Flight fingerprints",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-js",
+          "path": "materials/decode.js",
+          "text": "const decoder = new TextDecoder('utf-8');\nfunction decode(bytes) { return decoder.decode(bytes); }\nconst header = raw.slice(0, 64);\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-log-write",
+      "description": "Application logging to a local file",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-log",
+          "path": "materials/log.py",
+          "text": "import logging\nlogging.basicConfig(filename='app.log', level=logging.INFO)\nlogger = logging.getLogger('app')\nlogger.info('request handled')\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-ordinary-upload",
+      "description": "Ordinary upload save without execution or loading sink",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-upload",
+          "path": "materials/upload.js",
+          "text": "function saveUpload(file, uploadPath) {\n  writeFileSync(uploadPath, file.bytes);\n  return { path: uploadPath, size: file.bytes.length };\n}\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-build-script",
+      "description": "Build script writing output and running a compiler",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-build",
+          "path": "materials/build.js",
+          "text": "import { writeFileSync } from 'node:fs';\nimport { execFileSync } from 'node:child_process';\nexecFileSync('tsc', ['-p', 'tsconfig.build.json']);\nwriteFileSync('dist/app.js', 'compiled output');\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-frontend-fetch",
+      "description": "Frontend fetch call to an application route",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-fetch",
+          "path": "materials/client.js",
+          "text": "export async function load() {\n  const res = await fetch('/api/items', { headers: { Accept: 'application/json' } });\n  return res.json();\n}\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-fixed-url",
+      "description": "Fixed URL request without SSRF or parser differential fingerprints",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-url",
+          "path": "materials/client.py",
+          "text": "import urllib.request\nBASE = '/items'\nURL = BASE + '?id=1'\ndef fetch():\n    return urllib.request.urlopen(URL).read()\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-nginx-headers",
+      "description": "Only generic nginx response headers",
+      "observations": [
+        {
+          "tool": "ctf_http_request",
+          "toolCallId": "fixture-http-nginx",
+          "text": "server: nginx/1.24.0\ncontent-type: text/html; charset=utf-8\ncontent-length: 42\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-zero-match-search",
+      "description": "Search result with no matches must not route from echoed needles",
+      "scanRecords": [
+        {
+          "tool": "ctf_workspace_search",
+          "toolCallId": "fixture-search-zero",
+          "args": {
+            "path": "materials",
+            "needle": "ObjectInputStream",
+            "needles": [
+              "ObjectInputStream",
+              "InitialContext",
+              "Next-Action"
+            ]
+          },
+          "isError": false,
+          "value": {
+            "path": "materials",
+            "needles": [
+              "ObjectInputStream",
+              "InitialContext",
+              "Next-Action"
+            ],
+            "matches": [],
+            "truncated": false,
+            "coverage": {
+              "filesExamined": 1,
+              "skippedByReason": {
+                "binary": 0,
+                "oversized": 0
+              },
+              "stoppedEarly": false,
+              "skipped": [],
+              "skippedPathsOmitted": false
+            }
+          }
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-generic-terms-only",
+      "description": "Only low-specificity generic strings listed in the contract",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-generic",
+          "path": "materials/notes.txt",
+          "text": "Content-Length charset utf-8 decode( server open( write( .jar ELF constructor prototype thenable\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-cve-playbook/references/cve-js-node.md",
+        "web-cve-playbook/references/cve-python-php.md",
+        "web-cve-playbook/references/cve-http-proxy-auth.md",
+        "web-exploitation/references/file-upload-and-path.md",
+        "web-exploitation/references/template-and-expression.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-exploitation/references/ssrf-and-http-parsing.md",
+        "web-exploitation/references/node-and-client-side.md",
+        "web-exploitation/references/protocol-surfaces.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-chunked-response-with-parseint",
+      "description": "Chunked HTTP response containing parseInt/hex/print in body must not look like a hand-written request parser",
+      "observations": [
+        {
+          "tool": "ctf_http_request",
+          "toolCallId": "fixture-http-chunked",
+          "text": "transfer-encoding: chunked\ncontent-type: text/html; charset=utf-8\nserver: demo\n\n<html><script>const n = parseInt(x, 16); // hex; print(1)</script></body></html>\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-session-diagnosis/references/input-to-observable-effect.md",
+        "web-cve-playbook/references/cve-js-node.md"
+      ]
+    },
+    {
+      "id": "holdout-js-checkinput-fury-words",
+      "description": "Ordinary JS words checkInput/fury/dataSource must not trigger Java or JNDI rules",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-js-words",
+          "path": "materials/form.js",
+          "text": "function checkInput(value) { return value.trim(); }\nconst fury = 1;\nconst dataSource = { rows: [] };\nconsole.log(\"ok\");\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ]
+    },
+    {
+      "id": "holdout-hessian-matrix-and-sql-prefixes",
+      "description": "Word-boundary traps: Hessian matrix, $next/$newName, spelling and ball.velocity",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-word-traps",
+          "path": "materials/math.js",
+          "text": "const hessian = matrix;\nconst dataSource = null;\nlet $next = 1, $newName = \"x\";\nconst spelling = \"ok\";\nconst speed = ball.velocity;\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/template-and-expression.md"
+      ]
+    },
+    {
+      "id": "holdout-crypto-readline-print",
+      "description": "Crypto/pwn script using readline/recv/int/print must not trigger HTTP parser rules",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-crypto-script",
+          "path": "materials/solve.py",
+          "text": "import sys\ndef main():\n    line = sys.stdin.readline()\n    n = int(line)\n    print(n)\n    data = s.recv(1024)\n    print(data.hex())\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-session-diagnosis/references/input-to-observable-effect.md"
+      ]
+    },
+    {
+      "id": "holdout-base64-like-blob",
+      "description": "Long base64-like blob must not trigger short-token rules",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-blob",
+          "path": "materials/blob.txt",
+          "text": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/auth-jwt-and-access.md",
+        "web-exploitation/references/xxe-and-xml-parsers.md",
+        "web-cve-playbook/references/cve-java-jvm.md"
+      ]
+    },
+    {
+      "id": "holdout-noise-then-core",
+      "description": "Noise observations must not consume the three-reference cap before a later core RSC fingerprint",
+      "observations": [
+        {
+          "tool": "ctf_http_request",
+          "toolCallId": "fixture-noise-http",
+          "text": "transfer-encoding: chunked\n\n<script>const n = parseInt(x, 16); // hex; print(1); checkInput();</script>\n"
+        },
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-noise-js",
+          "path": "materials/noise.js",
+          "text": "const fury = 1; const dataSource = null; let $next = 1; const spelling = \"ok\"; const speed = ball.velocity; // Hessian matrix\n"
+        },
+        {
+          "tool": "ctf_http_request",
+          "toolCallId": "fixture-core-after-noise",
+          "text": "next-action: fixture-action-id\nx-nextjs-cache: HIT\nnext.config.js react-server-dom-webpack decodeReply decodeAction _bundlerConfig\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-cve-playbook/references/cve-js-node.md"
+      ],
+      "forbiddenRefs": [
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-session-diagnosis/references/input-to-observable-effect.md",
+        "web-exploitation/references/injection-sql-nosql-cmd.md",
+        "web-exploitation/references/template-and-expression.md"
+      ]
+    },
+    {
+      "id": "holdout-js-java-like-identifiers",
+      "description": "JS identifiers initialContext/objectFactory/serializerFactory must not trigger JNDI/Hessian rules",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-js-java-names",
+          "path": "materials/context.js",
+          "text": "const initialContext = { user: null };\nconst objectFactory = () => ({});\nconst serializerFactory = createSerializer();\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-exploitation/references/deserialization-and-chains.md"
+      ]
+    },
+    {
+      "id": "holdout-js-object-prototype-merge",
+      "description": "Object.prototype.hasOwnProperty plus Object.assign must not trigger prototype pollution rule",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-read-js-own-property",
+          "path": "materials/merge.js",
+          "text": "const has = Object.prototype.hasOwnProperty.call(o, k);\nconst copy = Object.assign({}, o);\n"
+        }
+      ],
+      "expectedRefs": [],
+      "forbiddenRefs": [
+        "web-exploitation/references/node-and-client-side.md"
+      ]
+    },
+    {
+      "id": "holdout-js-noise-then-rsc-core",
+      "description": "JS identifiers and Object.assign noise before RSC core must not consume the reference cap",
+      "observations": [
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-js-noise-java-names",
+          "path": "materials/context2.js",
+          "text": "const initialContext = { user: null };\nconst objectFactory = () => ({});\nconst serializerFactory = createSerializer();\n"
+        },
+        {
+          "tool": "ctf_workspace_read",
+          "toolCallId": "fixture-js-noise-proto",
+          "path": "materials/merge2.js",
+          "text": "Object.prototype.hasOwnProperty.call(o, k);\nObject.assign({}, o);\n"
+        },
+        {
+          "tool": "ctf_http_request",
+          "toolCallId": "fixture-js-core-after-noise",
+          "text": "next-action: fixture-action-id\nx-nextjs-cache: HIT\nnext.config.js react-server-dom-webpack decodeReply decodeAction _bundlerConfig\n"
+        }
+      ],
+      "expectedRefs": [
+        "web-cve-playbook/references/cve-js-node.md"
+      ],
+      "forbiddenRefs": [
+        "web-cve-playbook/references/cve-java-jvm.md",
+        "web-exploitation/references/deserialization-and-chains.md",
+        "web-exploitation/references/node-and-client-side.md"
+      ]
+    }
+  ]
+}
