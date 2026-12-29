@@ -12,6 +12,8 @@
 
 run 狀態只有 `completed`、`deadline_exceeded`、`budget_exceeded`、`cancelled`、`failed`；題目結果只有 `solved`、`candidate_only`、`unknown`、`unsolved`。`completed` 只表示流程正常結束。
 
+步驟 2 之後到 `run()` 返回前，`progress.ts` 每 5 分鐘 best-effort 向 stderr 寫一行 `[progress]`：runId、已用／剩餘時間、模型呼叫、tokens、job 與每題的粗略狀態（`running`、題目結果或 `error`）。stdout 仍只輸出最終結果 JSON，進展行不進紀錄與狀態檔。`prepare` 階段與不滿 5 分鐘的 run 沒有進展行；預設 profile 的 `wallClockMs` 是 300000，最多在截止瞬間寫一行。stderr 為管道且讀端停滯時，在途寫入可能延後行程退出，但不阻塞 `run()` 返回、不影響結果；終端機輸出被暫停（如 Ctrl-S）時，寫入會同步阻塞整個行程（含 deadline 與逾時），直到恢復輸出。
+
 ## run 目錄
 
 | 路徑 | 內容 |

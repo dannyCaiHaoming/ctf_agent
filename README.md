@@ -39,6 +39,7 @@ npx tsx apps/launcher/src/launch.ts --profile <release-profile.json> --tool-imag
 - `--tool-image`：job 在無網路、唯讀材料的容器內執行；映像由 [docker/tool-image](docker/tool-image/Dockerfile) 建置。沒有映像時必須明寫 `--allow-host-jobs`。
 - 其他參數：`--runs-root`、`--run-id`、`--deadline-ms`、`--experience <isolated|檔案>`、`--product`、`--crate-cache`、`--dep-cache`、`--dep-proxy`、`--dep-timeout-ms`、`--allow-fake-ip-proxy`。
 - `Ctrl-C` 或 `SIGTERM` 會停止所有會話與 job，並照常寫出結果。
+- 執行期間每 5 分鐘向 stderr 寫一行 `[progress]` 精簡進展（best-effort）；stdout 只輸出最終結果 JSON。`prepare` 階段與不滿 5 分鐘的 run 沒有進展行，預設 profile（`wallClockMs` 300000）最多在截止瞬間出現一行。stderr 為管道且讀端停滯時，在途寫入可能延後行程退出，不影響結果；終端機輸出被暫停（如 Ctrl-S）時，寫入會同步阻塞整個行程直到恢復輸出。
 - 裁判只能由程式傳入 `launch({ completionJudges })`；從命令列啟動時沒有裁判，提交只會記為 `candidate_only`。
 - run 資料預設放在 `~/.ctf-agent/runs/<run id>/`，不能放在倉庫裡。
 

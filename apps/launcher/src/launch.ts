@@ -21,6 +21,7 @@ import { Experience } from './memory.js';
 import type { ModelGateway } from './model-stream.js';
 import { prepare, repoRoot } from './prepare.js';
 import { loadReleaseProfile, type ReleaseProfile } from './profile.js';
+import { startProgressReporter, type ChallengeProgressState } from './progress.js';
 import { solve, type ChallengeResult, type SolveContext } from './solve.js';
 import type { Services } from './tools.js';
 import { createRedactor, Trace } from './trace.js';
@@ -92,54 +93,73 @@ async function run(options: LaunchOptions, profile: ReleaseProfile): Promise<Lau
     jobRunner: toolImage ? { kind: 'container', image: toolImage.image, id: toolImage.id } : { kind: 'host' }, retrieval: 'keyword search and skill files only; no vector retrieval',
     challenges: prepared.challenges.map(({ materialsDir: _host, ...c }) => c), judges: Object.keys(options.completionJudges ?? {}), warnings: services.callbacks.warnings()
   });
-  const deadline = setTimeout(() => stop('deadline'), limits.wallClockMs), cancel = () => stop('user_cancelled');
-  options.signal?.addEventListener('abort', cancel, { once: true });
-  if (options.signal?.aborted) cancel();
+  // 進展行只取計數、id 與封閉列舉的狀態；題名、停止原因、錯誤與模型文字都不進去。
+  const challengeStates = new Map<string, ChallengeProgressState>(prepared.challenges.map(c => [c.id, 'running']));
+  const progress = startProgressReporter({
+    snapshot: () => {
+      const used = budget.snapshot();
+      return {
+        runId, elapsedMs: Date.now() - startedAt.getTime(), remainingSeconds: budget.remaining().seconds,
+        modelCalls: used.modelCalls, maxSteps: limits.maxSteps, observableTokens: used.observableTokens, maxObservableTokens: limits.maxObservableTokens, usageUnavailable: used.usageUnavailable,
+        jobs: used.jobs, maxToolJobs: limits.maxToolJobs, challenges: Array.from(challengeStates, ([id, state]) => ({ id, state }))
+      };
+    },
+    sanitize: line => redactor.text(line)
+  });
+  try {
+    const deadline = setTimeout(() => stop('deadline'), limits.wallClockMs), cancel = () => stop('user_cancelled');
+    options.signal?.addEventListener('abort', cancel, { once: true });
+    if (options.signal?.aborted) cancel();
 
-  const results = await Promise.all(prepared.challenges.map(async (challenge): Promise<ChallengeResult | undefined> => {
-    try { return await solve(context, challenge); }
-    catch (error) {
-      problems.push(`${challenge.id}: ${error instanceof Error ? error.message : String(error)}`);
-      return undefined;
+    const results = await Promise.all(prepared.challenges.map(async (challenge): Promise<ChallengeResult | undefined> => {
+      try {
+        const result = await solve(context, challenge);
+        challengeStates.set(challenge.id, result.outcome);
+        return result;
+      } catch (error) {
+        challengeStates.set(challenge.id, 'error');
+        problems.push(`${challenge.id}: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      }
+    }));
+    clearTimeout(deadline);
+    options.signal?.removeEventListener('abort', cancel);
+
+    // 收尾：先收回外部資源，再寫結果；任何一步失敗都讓 run 不算正常完成。
+    const attempt = async (what: string, work: () => Promise<unknown>) => { try { await work(); } catch (error) { problems.push(`${what}: ${error instanceof Error ? error.message : String(error)}`); } };
+    await attempt('job cleanup', () => jobs.cancelAll());
+    await attempt('container cleanup', async () => containers?.removeAll());
+    await attempt('callback cleanup', () => services.callbacks.closeAll());
+    if (profile.experience.save) for (const result of results) if (result) {
+      await attempt('experience save', async () => {
+        const entry = await services.experience.save({ run: runId, challenge: result.challenge, title: prepared.challenges.find(c => c.id === result.challenge)?.title ?? null, solved: result.outcome === 'solved', notes: result.notes.read() });
+        trace.event('memory.write', { challenge: result.challenge, store: 'experience', trigger: 'run_end', saved: entry ?? null });
+      });
     }
-  }));
-  clearTimeout(deadline);
-  options.signal?.removeEventListener('abort', cancel);
+    const save = (path: string, value: unknown) => attempt(path, () => writeFile(join(runDir, path), redactor.text(JSON.stringify(value, null, 2)), { flag: 'wx', mode: 0o600 }));
+    await save('evidence/completion-results.json', services.candidates.records());
+    await save('evidence/verification-results.json', services.candidates.results.snapshot());
+    if (services.callbacks.snapshot().channels.length) await save('evidence/callbacks.json', services.callbacks.snapshot());
 
-  // 收尾：先收回外部資源，再寫結果；任何一步失敗都讓 run 不算正常完成。
-  const attempt = async (what: string, work: () => Promise<unknown>) => { try { await work(); } catch (error) { problems.push(`${what}: ${error instanceof Error ? error.message : String(error)}`); } };
-  await attempt('job cleanup', () => jobs.cancelAll());
-  await attempt('container cleanup', async () => containers?.removeAll());
-  await attempt('callback cleanup', () => services.callbacks.closeAll());
-  if (profile.experience.save) for (const result of results) if (result) {
-    await attempt('experience save', async () => {
-      const entry = await services.experience.save({ run: runId, challenge: result.challenge, title: prepared.challenges.find(c => c.id === result.challenge)?.title ?? null, solved: result.outcome === 'solved', notes: result.notes.read() });
-      trace.event('memory.write', { challenge: result.challenge, store: 'experience', trigger: 'run_end', saved: entry ?? null });
-    });
-  }
-  const save = (path: string, value: unknown) => attempt(path, () => writeFile(join(runDir, path), redactor.text(JSON.stringify(value, null, 2)), { flag: 'wx', mode: 0o600 }));
-  await save('evidence/completion-results.json', services.candidates.records());
-  await save('evidence/verification-results.json', services.candidates.results.snapshot());
-  if (services.callbacks.snapshot().channels.length) await save('evidence/callbacks.json', services.callbacks.snapshot());
-
-  const modelError = results.some(r => r?.endReason.startsWith('model_error'));
-  const summary = {
-    runId, status: 'completed' as RunStatus, stopReason: stopReason ?? (modelError ? 'model_error' : 'completed'),
-    challenges: prepared.challenges.map(c => {
-      const r = results.find(x => x?.challenge === c.id);
-      return { challenge: c.id, outcome: r?.outcome ?? 'unsolved', endReason: r?.endReason ?? 'error' };
-    }),
-    usage: budget.snapshot(), limits, startedAt: startedAt.toISOString(), endedAt: new Date().toISOString(), modelRequests: gateway.requests,
-    traceComplete: true, problems
-  };
-  const conclude = () => {
-    summary.status = stopReason ? STATUS[stopReason] ?? 'failed' : problems.length || modelError ? 'failed' : 'completed';
-    summary.traceComplete = !trace.failure;
-  };
-  conclude();
-  try { trace.event('run.end', { ...summary }); trace.close(); } catch (error) { problems.push(String(error)); conclude(); }
-  await save('state/run.json', summary);
-  return { code: summary.status === 'completed' ? 0 : 1, status: summary.status, runDir };
+    const modelError = results.some(r => r?.endReason.startsWith('model_error'));
+    const summary = {
+      runId, status: 'completed' as RunStatus, stopReason: stopReason ?? (modelError ? 'model_error' : 'completed'),
+      challenges: prepared.challenges.map(c => {
+        const r = results.find(x => x?.challenge === c.id);
+        return { challenge: c.id, outcome: r?.outcome ?? 'unsolved', endReason: r?.endReason ?? 'error' };
+      }),
+      usage: budget.snapshot(), limits, startedAt: startedAt.toISOString(), endedAt: new Date().toISOString(), modelRequests: gateway.requests,
+      traceComplete: true, problems
+    };
+    const conclude = () => {
+      summary.status = stopReason ? STATUS[stopReason] ?? 'failed' : problems.length || modelError ? 'failed' : 'completed';
+      summary.traceComplete = !trace.failure;
+    };
+    conclude();
+    try { trace.event('run.end', { ...summary }); trace.close(); } catch (error) { problems.push(String(error)); conclude(); }
+    await save('state/run.json', summary);
+    return { code: summary.status === 'completed' ? 0 : 1, status: summary.status, runDir };
+  } finally { progress.stop(); }
 }
 
 const VALUE_FLAGS: Record<string, keyof LaunchOptions> = {
