@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CompletionRequests, strictUtf8, type CompletionJudge, type SubmissionLimits } from '../../apps/launcher/src/completion-tools.js';
+import { answerFormatRefusal, extractAnswerFormat } from '../../apps/launcher/src/run-prep.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
 
@@ -149,4 +150,27 @@ describe('V4 oracle-first eligibility',()=>{
   await expect(strict.request('R',{challenge:'X',version:'v1'},open,bytes('x'),noop)).rejects.toThrow('verification required: verification required by run policy');
   await expect(strict.request('R',{challenge:'X',version:'v1',result:'res'},open,bytes('x'),noop)).resolves.toMatchObject({admission:'verification',solved:true});
  });
+});
+
+
+describe('答案格式預檢', () => {
+  it('從題面抽取明寫的 prefix{...} 格式；無關鍵詞或無樣式回 null', () => {
+    expect(extractAnswerFormat('把 numbers.txt 內所有整數加總，答案格式為 sum=<總和>。')).toBeNull();
+    const zh = extractAnswerFormat('請輸出答案，格式為 demo{...}。')!;
+    expect(zh.prefix).toBe('demo');
+    expect(zh.pattern.test('demo{abc}')).toBe(true);
+    expect(zh.pattern.test('demo{abc def}')).toBe(false);
+    expect(zh.pattern.test('other{abc}')).toBe(false);
+    expect(zh.pattern.test('demo{abc}\n')).toBe(false);
+    expect(extractAnswerFormat('The answer format is flag{...}.')!.prefix).toBe('flag');
+    expect(extractAnswerFormat('格式說明：見附件。')).toBeNull();
+    expect(extractAnswerFormat('沒有關鍵詞 demo{abc} 的句子')).toBeNull();
+  });
+
+  it('格式不符拒絕且不改寫候選；相符或無格式不擋', () => {
+    const format = extractAnswerFormat('答案格式為 demo{...}。')!;
+    expect(answerFormatRefusal(Buffer.from('demo{ok}'), format)).toBeUndefined();
+    expect(answerFormatRefusal(Buffer.from('bad'), format)).toEqual({ refused: 'answer_format', expected: 'demo{...}', actualPrefix: 'bad' });
+    expect(answerFormatRefusal(Buffer.from('bad'), null)).toBeUndefined();
+  });
 });

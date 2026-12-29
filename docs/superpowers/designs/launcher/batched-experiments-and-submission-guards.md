@@ -3,7 +3,7 @@ spec_schema_version: 1
 id: batched-experiments-and-submission-guards
 title: "批次實驗與提交守門（A＋D）"
 domain: launcher
-status: draft
+status: active
 depends_on: [compaction-lifecycle]
 code_refs:
   - apps/launcher/src/tools.ts
@@ -19,7 +19,10 @@ test_refs:
   - tests/agent/limits.test.ts
   - tests/tools/product-assets.test.ts
 created_at: "2026-12-30T02:30:00+09:00"
-updated_at: "2026-12-30T02:30:00+09:00"
+updated_at: "2026-12-30T02:22:37+09:00"
+implementation: integrated
+verification: passed
+verified_at: "2026-12-30T02:17:29+09:00"
 ---
 
 # 批次實驗與提交守門（A＋D）
@@ -35,7 +38,7 @@ updated_at: "2026-12-30T02:30:00+09:00"
   - 只改 `solver.md` 提示：零程式改動，但效果依賴模型採用，且本次 run 已顯示提示存在（「batch steps into one script」）但模型未採用。
   - 只做 D 不做 A：封住收尾失誤，但探索仍用滿預算，候選可能更晚產出。
   - 選 A＋D：A 從工具面讓「一次跑多個候選」成為一等公民，D 從 host 面封住兩個決定性失誤；兩者皆為 host 端邏輯，離線可驗。
-- **非目標：** 不改 Pi 公開介面或工具呼叫協定；不新增並發 job 排程器（variants 在同一 job 內序列執行）；不改裁判／oracle 比對邏輯；不做 B（stall guard、強制 `next`）與 C（觀察折疊）；不寫入任何單題格式或答案；不改 verifier 的 Pi 預設摘要與探索工具。
+- **非目標：** 不改 Pi 公開介面或工具呼叫協定；不新增並發 job 排程器（variants 在同一 job 內序列執行；同回合多個獨立工具呼叫由 Pi 既有 `executionMode: parallel` 執行，只加提示引導）；不改裁判／oracle 比對邏輯；不做 B（stall guard、強制 `next`）與 C（觀察折疊）；不寫入任何單題格式或答案；不改 verifier 的 Pi 預設摘要與探索工具。
 
 ## 不可破壞的架構不變量
 
@@ -86,9 +89,15 @@ parameters: obj({
 - 完整輸出仍在 `state/jobs/<session>/<job>/stdout.bin`，用 `ctf_job_read` 回查；不另存每個 variant 的檔案。
 - `audit.actions` 每個 variant 一筆，讓 `ActionTracker` 能偵測「同一 variant 重複執行」；`resultDigest` 為該 variant 的 exit＋stdout＋stderr 雜湊。
 
+**同回合平行呼叫（既有 Pi 能力，只加提示引導）**
+
+- Pi 的 `agent.ts` 已把非 sequential 工具設為 `executionMode: 'parallel'`；`ctf_job_run`、`ctf_http_*`、`ctf_workspace_*` 等互不依賴的呼叫在同一個助理回覆批次會並行執行，不需要新排程器。`ctf_verify_candidate`／`ctf_completion_request` 仍維持 `sequential: true`，不在此列。
+- 設計不新增並發佇列，也不改 `executionMode`；只把「同回合批次送出互不依賴的探針」寫進 `solver.md`（見下）與測試，讓模型知道 variants 與平行呼叫都是可用路徑。
+- 既有容量限制不變：`SESSION_JOB_LIMIT = 2`（每會話最多 2 個在途 job）、`CHALLENGE_JOB_LIMIT = 8`；同回合送超過 2 個 job 呼叫時，後續的會被既有的 `session job limit` 拒絕，不會繞過 `maxToolJobs` 或預算。
+
 **提示（`product/agents/solver.md`，B 級另派）**
 
-- 在「工作方式」加一條：「互不依賴的候選實驗用一個 `ctf_job_run` 的 `variants` 一次跑完（例如多組參數、多個 payload 變體），比較回傳的摘要表後才決定下一步；不要一輪只跑一個候選。」
+- 在「工作方式」加一條：「互不依賴的候選實驗優先用一個 `ctf_job_run` 的 `variants` 一次跑完（1–16 個具名 argv）；需要獨立並行或超過 16 個時，可在同一回覆批次送出多個互不依賴的 `ctf_job_run`（每會話最多 2 個在途 job）。比較摘要後才決定下一步，不要一輪只跑一個候選。」
 - 本設計只定稿文字方向與長度上限（≤ 2 行），實際派單依手冊 §1 的 product 分工。
 
 ### 錯誤語義
@@ -113,7 +122,7 @@ parameters: obj({
 
 **提交前檢查（`tools.ts` `ctf_completion_request`）**
 
-- 送 `candidates.complete` 之前，若 `challenge.answerFormat` 非 null，host 以 `candidates.packages.manifest(run, challenge, version)` 取得候選 bytes（已釘選的 immutable 內容），以 `pattern.test(utf8(bytes))` 檢查。
+- 送 `candidates.complete` 之前，若 `challenge.answerFormat` 非 null，host 以 `candidates.packages.candidateBytes(run, challenge, version, active)` 取得已釘選候選 bytes，經 `answerFormatRefusal(bytes, answerFormat)` 以 `pattern.test(utf8(bytes))` 檢查。
 - 不符 → 回傳 `{ value: { refused: 'answer_format', expected: '<prefix>{...}', actualPrefix: <前 16 bytes 的可列印字元或 hex> }, finish: false }`，**不呼叫** `candidates.complete`，不佔提交次數、不寫 `completion-results.json`、不觸發 `wrong_answer`。
 - `ctf_package_publish` 不改：候選包仍可自由發布，格式問題只在提交前擋下，讓模型有機會重新 publish 修正版（本次 run 正是這樣做的）。
 - `answerFormat` 為 null 時完全不做檢查（行為與現行相同）。
@@ -124,9 +133,9 @@ parameters: obj({
 
 **`tools.ts` `ctf_verify_candidate`**
 
-- 在呼叫 `hooks.verify` 前計算 `left = budget.remaining().seconds`；門檻 `verifyReserveSeconds = max(60, ceil(wallClockMs / 1000 × 0.05))`（30 分鐘批次＝90 秒）。
+- 在呼叫 `hooks.verify` 前計算 `left = budget.remaining().seconds`；門檻 `verifyReserveSeconds = min(max(60, ceil(wallClockMs / 1000 × 0.05)), max(1, floor(wallClockMs / 1000 × 0.25)))`（30 分鐘批次＝90 秒、5 分鐘＝60 秒、短批次封頂到 25%）。
 - `left < verifyReserveSeconds` → 回傳 `{ value: { refused: 'insufficient_time', leftSeconds: left, requiredSeconds: verifyReserveSeconds, hint: 'If oracle-first is still available, submit the corrected package directly; otherwise stop and record the candidate in notes.' }, finish: false }`，不啟動 verifier 會話。
-- 門檻常數放在 `budget.ts`（`VERIFY_RESERVE_MIN_SECONDS = 60`、`VERIFY_RESERVE_RATIO = 0.05`），由 `RunBudget` 提供唯讀 `verifyReserveSeconds()`，與 `runningLow()` 同一層級。
+- 門檻常數放在 `budget.ts`（`VERIFY_RESERVE_MIN_SECONDS = 60`、`VERIFY_RESERVE_RATIO = 0.05`、`VERIFY_RESERVE_MAX_RATIO = 0.25`），由 `RunBudget` 提供唯讀 `verifyReserveSeconds()`／`verifyTimeRefusal()`（以毫秒比較，不因四捨五入放行），與 `runningLow()` 同一層級。
 - verifier 會話啟動後仍受 deadline 中止（現行行為不變）；D2 只避免「明知來不及還啟動」。
 
 ### 錯誤語義
@@ -146,10 +155,11 @@ parameters: obj({
 | `apps/launcher/src/tools.ts` | `ctf_job_run` schema 加 `variants`（argv 改可選、二擇一）；回傳 `value.variants` 與每 variant 的 `audit.actions`；`ctf_verify_candidate` 加時間保護；`ctf_completion_request` 加格式預檢 | 敏感 B |
 | `apps/launcher/src/run-prep.ts` | `PreparedChallenge.answerFormat`；`statement.md` 格式抽取（固定正則、抽不到記 null） | B |
 | `apps/launcher/src/budget.ts` | `VERIFY_RESERVE_MIN_SECONDS`、`VERIFY_RESERVE_RATIO`、`verifyReserveSeconds()` | 敏感 B |
-| `product/agents/solver.md` | 加一條 variants 使用指引（≤ 2 行） | B（`productMethodAssets` yes） |
-| `tests/tools/jobs.test.ts` | 追加：variants 二擇一拒絕、16 筆上限、名稱重複、序列執行與分隔標記、deadline 中途到期保留已完成摘要、每 variant audit | C（追加） |
-| `tests/tools/completion.test.ts` | 追加：格式不符拒絕且不寫 completion-results、格式相符照送、題面無格式不檢查 | C（追加） |
-| `tests/agent/limits.test.ts` | 追加：剩餘時間不足時 `ctf_verify_candidate` 拒絕且不開 verifier 會話 | C（追加） |
+| `product/agents/solver.md` | 加一條 variants 與同回合平行呼叫使用指引（≤ 2 行） | B（`productMethodAssets` yes） |
+| `tests/tools/jobs.test.ts` | 追加：variants 參數拒絕（二擇一、上限、重名、空名、argv）、序列執行與分隔標記、timeout 中途到期保留已完成摘要 | C（追加） |
+| `tests/tools/completion.test.ts` | 追加：`extractAnswerFormat` 與 `answerFormatRefusal` 的格式抽取／拒絕／相符／無格式不擋 | C（追加） |
+| `tests/agent/limits.test.ts` | 追加：variants 工具層摘要與每 variant 重複追蹤、同回合多個獨立 `ctf_job_run` 由 Pi 平行執行（重疊時間窗）、提交前格式預檢（不寫 completion-results）、剩餘時間不足時 `ctf_verify_candidate` 拒絕且不開 verifier 會話 | C（追加） |
+| `tests/tools/budget.test.ts` | 追加：`verifyReserveSeconds`／`verifyTimeRefusal` 邊界 | C（追加） |
 | `docs/development/run-lifecycle.md` | 補 variants 回傳欄位、`refused` 語義、`verifyReserveSeconds` 門檻 | C |
 
 - 不改既有測試行；`ctf_job_run` 既有案例（單一 argv）行為不變。
@@ -194,3 +204,12 @@ parameters: obj({
 3. A（`job-tools.ts`、`tools.ts`、`jobs.test.ts`）。
 4. `product/agents/solver.md` 另派；`run-lifecycle.md` 同步。
 5. `npm run check`；實作後獨立審計（敏感 B）。
+
+
+## 實作結果（2026-12-30）
+
+- 版本 `ef3cd2fb` 上實作 A＋D；`npm run check` 27 檔 496 項通過。
+- variants 回傳摘要另含 `stderrSha256` 與（啟動失敗時）`failedToStart`，供每 variant 的 `audit.actions` 計算重複摘要；`JobManager` 直接呼叫時也拒絕同時提供 `argv` 與 `variants`。
+- D1 以 `candidates.packages.candidateBytes` 取得已釘選候選 bytes，並由 `answerFormatRefusal` 回傳固定拒絕值；D2 以 `verifyTimeRefusal()` 的毫秒比較避免 `remaining().seconds` 四捨五入放行，短批次封頂到牆鐘 25%。
+- 本次工作階段無多模型委派工具，未執行獨立前後審計；由主控完成 `npm run check` 與反洩露掃描（`tests/tools/product-assets.test.ts` 通過）。
+- 同回合平行呼叫沿用 Pi 既有 parallel executionMode，只補 `solver.md` 指引與 `tests/agent/limits.test.ts` 的重疊時間窗測試；variants 本身仍序列執行，未新增並發排程器或並發 verifier。

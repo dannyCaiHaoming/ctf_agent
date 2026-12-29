@@ -1,7 +1,7 @@
 // Managed jobs, executed host-side or in a per-session tool container. argv runs directly with no shell, each job in its own process
 // group, with a whitelisted environment and /dev/null on stdin. Every handle is checked against the caller's binding.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -26,6 +26,16 @@ const EXCERPT_DATA_BYTES = 2048;
 export const TAIL_EXCERPT_DATA_BYTES = 1024;
 
 export type JobState = 'running' | 'exited' | 'timed_out' | 'cancelled' | 'failed_to_start';
+
+/** 一個批次 variant：同一 job 內依序執行的 argv。 */
+export interface JobVariantSpec { name: string; argv: string[] }
+/** 每個已執行 variant 的宿主摘要；完整輸出仍在 job 的 stdout／stderr 串流。 */
+export interface JobVariantResult {
+  name: string; exitCode: number | null; timedOut: boolean;
+  stdoutBytes: number; stderrBytes: number; stdoutSha256: string; stderrSha256: string;
+  failedToStart?: true;
+}
+const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 /** The caller's binding. A handle is valid only for the same session and challenge. */
 export interface JobBinding {
@@ -180,7 +190,7 @@ interface Job {
   signal: NodeJS.Signals | null;
   stdout: Stream;
   stderr: Stream;
-  child: ChildProcess;
+  child?: ChildProcess;
   timer?: NodeJS.Timeout;
   reaping?: Promise<void>;
   reapIncomplete: boolean;
@@ -191,6 +201,8 @@ interface Job {
   abort?: () => void;
   signalOwner?: AbortSignal;
   container?: string;
+  /** 只有 variants job 有：已完成摘要與中止目前 variant 的入口。 */
+  variants?: { results: JobVariantResult[]; kill?: (state: 'timed_out' | 'cancelled') => void };
 }
 
 export class JobManager {
@@ -203,6 +215,10 @@ export class JobManager {
 
   /** Starts a job; returns its handle, and its exit code if it ends within `wait_ms`. */
   async run(binding: JobBinding, args: Record<string, unknown>, operation?: { signal: AbortSignal; deadline: number; onRegistered: (id: string) => void }) {
+    if (args.variants !== undefined) {
+      if (args.argv !== undefined) throw new JobRefused('variants');
+      return this.runVariants(binding, checkVariants(args.variants), args, operation);
+    }
     operation?.signal.throwIfAborted();
     const argv = checkArgv(args.argv);
     const timeoutMs = boundedInt(args.timeout_ms, DEFAULT_TIMEOUT_MS, 1, MAX_TIMEOUT_MS, 'timeout');
@@ -258,6 +274,103 @@ export class JobManager {
     if (operation?.signal.aborted) this.stop(job, 'cancelled');
 
     await Promise.race([job.exited.promise, delay(waitMs)]);
+    return job.state === 'running' ? snapshot(job) : terminalSnapshot(job);
+  }
+
+  /**
+   * 批次 variants：同一個 job id 與串流內依序執行每個 argv；共用 deadline、timeout_ms 與環境。
+   * 每個 variant 結束後 host 在 stdout／stderr 寫入 `=== variant <name> exit=<code> ===` 分隔標記，
+   * 摘要（exit、timedOut、bytes、sha256）留在 job.variants.results；逾時／取消只中止目前 variant。
+   */
+  private async runVariants(binding: JobBinding, variants: JobVariantSpec[], args: Record<string, unknown>, operation?: { signal: AbortSignal; deadline: number; onRegistered: (id: string) => void }) {
+    operation?.signal.throwIfAborted();
+    const timeoutMs = boundedInt(args.timeout_ms, DEFAULT_TIMEOUT_MS, 1, MAX_TIMEOUT_MS, 'timeout');
+    const waitMs = boundedInt(args.wait_ms, DEFAULT_WAIT_MS, 0, MAX_WAIT_MS, 'wait');
+    if (!isDirectory(binding.workDir)) throw new JobRefused('workdir');
+    const container = await this.options.containers?.container(binding);
+    operation?.signal.throwIfAborted();
+    this.assertCapacity(binding);
+    const id = randomUUID();
+    const dir = join(this.options.jobsRoot, binding.sessionId, id);
+    mkdirSync(dir, { recursive: true });
+    const stdout = openStream(join(dir, 'stdout.bin'));
+    let stderr: Stream;
+    try { stderr = openStream(join(dir, 'stderr.bin')); } catch (error) { closeStream(stdout); throw error; }
+    const job: Job = {
+      id, sessionId: binding.sessionId, challengeId: binding.challengeId, state: 'running',
+      exitCode: null, signal: null, reapIncomplete: false, settled: false, container,
+      stdout, stderr, variants: { results: [] }, exited: deferred(), closed: deferred(), done: deferred()
+    };
+    this.jobs.set(id, job);
+    operation?.onRegistered(id);
+    let currentChild: ChildProcess | undefined;
+    let killPromise: Promise<void> | undefined;
+    const requestStop = (state: 'timed_out' | 'cancelled') => {
+      if (job.state !== 'running') return;
+      job.state = state;
+      if (currentChild) killPromise = this.killGroup(job);
+    };
+    job.variants!.kill = requestStop;
+    const onAbort = () => requestStop(operation?.signal.reason === 'deadline' ? 'timed_out' : 'cancelled');
+    operation?.signal.addEventListener('abort', onAbort, { once: true });
+    if (operation?.signal.aborted) onAbort();
+
+    const runOne = (variant: JobVariantSpec) => new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null; failedToStart: boolean; timedOut: boolean }>(resolve => {
+      const argv = variant.argv;
+      const child = container
+        ? spawn(this.docker, ['exec', '-w', binding.workDir, container, '/usr/bin/env', '-i',
+            ...Object.entries(this.childEnv(binding, this.options.containers!)).map(([k, v]) => `${k}=${v}`),
+            '/bin/sh', '-c', CONTAINER_PROLOGUE, id, ...argv], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+        : spawn(argv[0]!, argv.slice(1), { cwd: binding.workDir, env: this.childEnv(binding), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      currentChild = child; job.child = child;
+      let exitCode: number | null = null, sig: NodeJS.Signals | null = null, failedToStart = false, timedOut = false, settled = false;
+      const finish = () => {
+        if (settled) return; settled = true; clearTimeout(timer);
+        resolve({ exitCode, signal: sig, failedToStart, timedOut });
+      };
+      const remaining = operation ? Math.max(1, operation.deadline - Date.now()) : timeoutMs;
+      const timer = setTimeout(() => { timedOut = true; requestStop('timed_out'); }, Math.min(timeoutMs, remaining));
+      child.stdout!.on('data', (chunk: Buffer) => writeStream(job.stdout, chunk));
+      child.stderr!.on('data', (chunk: Buffer) => writeStream(job.stderr, chunk));
+      child.once('exit', (code, signal) => { exitCode = code; sig = signal; });
+      child.once('error', () => { if (child.pid === undefined) { failedToStart = true; finish(); } });
+      child.once('close', () => finish());
+    });
+
+    const stateOf = (): JobState => job.state;
+    const sequence = (async () => {
+      for (const variant of variants) {
+        if (job.state !== 'running') break;
+        const startOut = job.stdout.bytes, startErr = job.stderr.bytes;
+        const result = await runOne(variant);
+        const stdoutBytes = job.stdout.bytes - startOut, stderrBytes = job.stderr.bytes - startErr;
+        const timedOut = result.timedOut || stateOf() === 'timed_out';
+        job.variants!.results.push({
+          name: variant.name, exitCode: result.failedToStart ? null : result.exitCode, timedOut, stdoutBytes, stderrBytes,
+          stdoutSha256: sha256(readRange(job.stdout.path, startOut, stdoutBytes)), stderrSha256: sha256(readRange(job.stderr.path, startErr, stderrBytes)),
+          ...(result.failedToStart ? { failedToStart: true as const } : {})
+        });
+        const exitLabel = result.failedToStart ? 'failed_to_start' : result.exitCode !== null ? String(result.exitCode) : timedOut ? 'timed_out' : stateOf() === 'cancelled' ? 'cancelled' : result.signal ?? 'null';
+        const marker = Buffer.from(`\n=== variant ${variant.name} exit=${exitLabel} ===\n`);
+        writeStream(job.stdout, marker);
+        writeStream(job.stderr, marker);
+        if (result.failedToStart) { job.state = 'failed_to_start'; job.exitCode = null; break; }
+        job.exitCode = result.exitCode; job.signal = result.signal;
+      }
+      if (job.state === 'running') job.state = 'exited';
+      if (killPromise) await killPromise;
+      operation?.signal.removeEventListener('abort', onAbort);
+      job.closed.resolve(); job.exited.resolve();
+      await this.finish(job);
+    })();
+    const handled = sequence.catch(async () => {
+      if (job.state === 'running') job.state = 'failed_to_start';
+      if (killPromise) await killPromise;
+      operation?.signal.removeEventListener('abort', onAbort);
+      job.closed.resolve(); job.exited.resolve();
+      await this.finish(job);
+    });
+    await Promise.race([handled, delay(waitMs)]);
     return job.state === 'running' ? snapshot(job) : terminalSnapshot(job);
   }
 
@@ -361,6 +474,7 @@ export class JobManager {
 
   private stop(job: Job, state: 'timed_out' | 'cancelled') {
     if (job.state !== 'running') return;
+    if (job.variants?.kill) { job.variants.kill(state); return; }
     job.state = state;
     void this.reap(job);
   }
@@ -372,6 +486,7 @@ export class JobManager {
 
   /** SIGTERM to the whole group, SIGKILL after the grace period, then wait until no member remains. */
   private async killGroup(job: Job) {
+    if (!job.child) return;
     if (job.container) return this.killContainerGroup(job, job.container);
     const pid = job.child.pid!;
     signalGroup(pid, 'SIGTERM');
@@ -392,7 +507,7 @@ export class JobManager {
     // 0: a member is alive; 1: none; 2: the prologue has not recorded the group yet.
     const alive = async () => {
       const code = await inContainer(`[ -f ${pidFile} ] || exit 2; kill -0 -- -$(cat ${pidFile}) 2>/dev/null`);
-      return code === 0 || (code === 2 && job.child.exitCode === null && job.child.signalCode === null);
+      return code === 0 || (code === 2 && job.child?.exitCode === null && job.child?.signalCode === null);
     };
     await signal('TERM');
     const deadline = Date.now() + JOB_KILL_GRACE_MS + 1000;
@@ -402,7 +517,7 @@ export class JobManager {
       if (!escalated && Date.now() >= deadline - 1000) { escalated = true; await signal('KILL'); }
       await delay(100);
     }
-    signalGroup(job.child.pid!, 'SIGTERM'); // the local client, once nothing it waits for remains
+    if (job.child) signalGroup(job.child.pid!, 'SIGTERM'); // the local client, once nothing it waits for remains
     if (job.state === 'exited' && job.exitCode === 127 && await inContainer(`[ -f ${pidFile}.missing ]`) === 0) {
       job.state = 'failed_to_start';
       job.exitCode = null;
@@ -415,11 +530,11 @@ export class JobManager {
     clearTimeout(job.timer);
     if (job.abort) job.signalOwner?.removeEventListener('abort', job.abort);
     const failedToStart = job.state === 'failed_to_start';
-    job.stdout.inputComplete = failedToStart || job.child.stdout!.readableEnded;
-    job.stderr.inputComplete = failedToStart || job.child.stderr!.readableEnded;
+    job.stdout.inputComplete = failedToStart || !job.child || job.child.stdout!.readableEnded;
+    job.stderr.inputComplete = failedToStart || !job.child || job.child.stderr!.readableEnded;
     // 銷毀未達 EOF 的讀取端以釋放父行程端 fd；脫離行程組的子行程之後再寫入該管線會收到 EPIPE。
-    if (!job.stdout.inputComplete) job.child.stdout?.destroy();
-    if (!job.stderr.inputComplete) job.child.stderr?.destroy();
+    if (!job.stdout.inputComplete) job.child?.stdout?.destroy();
+    if (!job.stderr.inputComplete) job.child?.stderr?.destroy();
     closeStream(job.stdout);
     closeStream(job.stderr);
     job.settled = true;
@@ -428,7 +543,8 @@ export class JobManager {
 }
 
 function snapshot(job: Job) {
-  return { job: job.id, state: job.state, exitCode: job.exitCode, signal: job.signal, reapIncomplete: job.reapIncomplete };
+  return { job: job.id, state: job.state, exitCode: job.exitCode, signal: job.signal, reapIncomplete: job.reapIncomplete,
+    ...(job.variants ? { variants: job.variants.results } : {}) };
 }
 
 /** A quick look at captured bytes only; neither this preview nor a null cursor proves complete evidence. */
@@ -540,6 +656,18 @@ function checkArgv(value: unknown): string[] {
     if (typeof item !== 'string' || item.includes('\0') || Buffer.byteLength(item) > ARG_MAX_BYTES) throw new JobRefused('argv');
   }
   return value as string[];
+}
+
+function checkVariants(value: unknown): JobVariantSpec[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 16) throw new JobRefused('variants');
+  const names = new Set<string>();
+  return value.map(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new JobRefused('variants');
+    const { name, argv } = item as Record<string, unknown>;
+    if (typeof name !== 'string' || !name.trim() || name.length > 64 || names.has(name)) throw new JobRefused('variants');
+    names.add(name);
+    return { name, argv: checkArgv(argv) };
+  });
 }
 
 function boundedInt(value: unknown, fallback: number, min: number, max: number, code: string): number {

@@ -46,12 +46,44 @@ async function collect(challenge: Challenge, secrets: string[]): Promise<Pinned[
   return files.map(f => ({ ...f, sha256: sha256(f.content), bytes: f.content.length }));
 }
 
+/** 題面明寫的答案格式（例如 `demo{...}`）；抽不到就是 null，不做猜測。 */
+export interface AnswerFormat { prefix: string; pattern: RegExp }
+
+const ANSWER_FORMAT_KEYWORDS = /(?:格式|format|flag|答案)/i;
+const ANSWER_FORMAT_SOURCE = String.raw`\b([A-Za-z][A-Za-z0-9_-]{0,31})\{[^{}\s]{1,64}\}`;
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * 從題面抽第一個「關鍵詞附近、形如 prefix{...}」的答案格式；只認題面明寫的樣式。
+ * 以匹配位置前後 120 字內是否有「格式／format／flag／答案」判定，避免跨句誤抓。
+ */
+export function extractAnswerFormat(statement: string): AnswerFormat | null {
+  if (!statement) return null;
+  for (const match of statement.matchAll(new RegExp(ANSWER_FORMAT_SOURCE, 'g'))) {
+    const index = match.index ?? 0;
+    const context = statement.slice(Math.max(0, index - 120), Math.min(statement.length, index + match[0].length + 40));
+    if (!ANSWER_FORMAT_KEYWORDS.test(context)) continue;
+    const prefix = match[1]!;
+    return { prefix, pattern: new RegExp(`^${escapeRegExp(prefix)}\\{[^{}\\s]{1,512}\\}$`) };
+  }
+  return null;
+}
+
+/** 提交前格式預檢：不符時回傳 host 的拒絕值（不改寫候選）；無格式或相符回傳 undefined。 */
+export function answerFormatRefusal(bytes: Buffer, format: AnswerFormat | null): { refused: 'answer_format'; expected: string; actualPrefix: string } | undefined {
+  if (!format || format.pattern.test(bytes.toString('utf8'))) return undefined;
+  const actualPrefix = bytes.subarray(0, 16).toString('utf8').replace(/[^\x20-\x7e]/g, '.');
+  return { refused: 'answer_format', expected: `${format.prefix}{...}`, actualPrefix };
+}
+
 /** The pinned facts of one challenge, no host paths except `materialsDir`. */
 export interface PreparedChallenge {
   id: string; title: string | null; target: Challenge['target'] | null; reachability: Reachability | null;
   extraTargets?: Challenge['extraTargets'];
   extraReachability?: Reachability[];
   materials: Array<{ name: string; sha256: string; bytes: number }>;
+  /** 題面明寫的答案格式；host 只在提交前預檢，不送給模型。 */
+  answerFormat: AnswerFormat | null;
   /** Host-side only; never returned to a model. */
   materialsDir: string;
 }
@@ -101,7 +133,11 @@ export async function prepareRun(input: { challengesPath: string | undefined; wo
     }
   }
   await writeFile(join(input.evidence, 'challenges.json'), JSON.stringify({ rejected: false, challengeList: list.path, challenges: list.challenges.map(record) }, null, 2), { flag: 'wx' });
-  return list.challenges.map(c => ({ id: c.id, title: c.title ?? null, target: c.target ?? null, reachability: reachability.get(c.id) ?? null,
-    ...(c.extraTargets?.length ? { extraTargets: c.extraTargets, extraReachability: extraReachability.get(c.id) ?? [] } : {}),
-    materials: pinned.get(c.id)!.map(({ name, sha256, bytes }) => ({ name, sha256, bytes })), materialsDir: join(input.workspace, c.id, 'materials') }));
+  return list.challenges.map(c => {
+    const statement = pinned.get(c.id)?.find(file => file.name === 'statement.md')?.content.toString('utf8') ?? '';
+    return { id: c.id, title: c.title ?? null, target: c.target ?? null, reachability: reachability.get(c.id) ?? null,
+      ...(c.extraTargets?.length ? { extraTargets: c.extraTargets, extraReachability: extraReachability.get(c.id) ?? [] } : {}),
+      materials: pinned.get(c.id)!.map(({ name, sha256, bytes }) => ({ name, sha256, bytes })), answerFormat: extractAnswerFormat(statement),
+      materialsDir: join(input.workspace, c.id, 'materials') };
+  });
 }

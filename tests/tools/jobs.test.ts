@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -401,5 +402,54 @@ describe('tail preview of an interrupted job', { timeout: 20_000 }, () => {
     expect(state).toBe('timed_out');
     expect(excerpts.stdout.tail).toEqual({ offset: 5009 - 1024, encoding: 'utf8', data: `${'x'.repeat(1015)}LAST-LINE`, length: 1024, fromTruncatedStream: false });
     expect(excerpts.stderr).not.toHaveProperty('tail');
+  });
+});
+
+
+describe('job.run variants', { timeout: 20_000 }, () => {
+  beforeEach(jobTree);
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+
+  it('refuses invalid variants: both argv and variants, empty, too many, duplicate or blank names, bad argv', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('variants-invalid');
+    const ok = { name: 'a', argv: ['true'] };
+    await expect(manager.run(b, { argv: ['true'], variants: [ok] })).rejects.toMatchObject({ code: 'variants' });
+    await expect(manager.run(b, { variants: [] })).rejects.toMatchObject({ code: 'variants' });
+    await expect(manager.run(b, { variants: Array.from({ length: 17 }, (_, i) => ({ name: `v${i}`, argv: ['true'] })) })).rejects.toMatchObject({ code: 'variants' });
+    await expect(manager.run(b, { variants: [ok, ok] })).rejects.toMatchObject({ code: 'variants' });
+    await expect(manager.run(b, { variants: [{ name: '   ', argv: ['true'] }] })).rejects.toMatchObject({ code: 'variants' });
+    await expect(manager.run(b, { variants: [{ name: 'a', argv: [] }] })).rejects.toMatchObject({ code: 'argv' });
+  });
+
+  it('runs variants sequentially in one job, writes host markers and returns per-variant summaries', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('variants-run');
+    const started = await manager.run(b, { variants: [
+      { name: 'a', argv: [process.execPath, '-e', "process.stdout.write('A');process.stderr.write('ea')"] },
+      { name: 'b', argv: [process.execPath, '-e', "process.stdout.write('B');process.stderr.write('eb')"] }
+    ] });
+    const terminal = await manager.waitSettled(b, started.job) as any;
+    expect(terminal).toMatchObject({ job: started.job, state: 'exited', exitCode: 0 });
+    expect(terminal.variants).toEqual([
+      { name: 'a', exitCode: 0, timedOut: false, stdoutBytes: 1, stderrBytes: 2, stdoutSha256: sha('A'), stderrSha256: sha('ea') },
+      { name: 'b', exitCode: 0, timedOut: false, stdoutBytes: 1, stderrBytes: 2, stdoutSha256: sha('B'), stderrSha256: sha('eb') }
+    ]);
+    const out = (await readAll(manager, b, started.job, 'stdout')).bytes.toString('utf8');
+    const err = (await readAll(manager, b, started.job, 'stderr')).bytes.toString('utf8');
+    expect(out).toBe('A\n=== variant a exit=0 ===\nB\n=== variant b exit=0 ===\n');
+    expect(err).toBe('ea\n=== variant a exit=0 ===\neb\n=== variant b exit=0 ===\n');
+  });
+
+  it('keeps completed variant summaries when a later variant times out', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('variants-timeout');
+    const started = await manager.run(b, { timeout_ms: 300, variants: [
+      { name: 'fast', argv: [process.execPath, '-e', "process.stdout.write('done')"] },
+      { name: 'slow', argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'] },
+      { name: 'never', argv: ['true'] }
+    ] });
+    const terminal = await manager.waitSettled(b, started.job) as any;
+    expect(terminal.state).toBe('timed_out');
+    expect(terminal.variants).toHaveLength(2);
+    expect(terminal.variants[0]).toMatchObject({ name: 'fast', exitCode: 0, timedOut: false, stdoutBytes: 4, stdoutSha256: sha('done') });
+    expect(terminal.variants[1]).toMatchObject({ name: 'slow', timedOut: true });
   });
 });

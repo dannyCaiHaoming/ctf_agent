@@ -34,3 +34,14 @@ it('並行會話的在途輸出先預留，不會一起衝過 token 上限', () 
   expect([budget.admitModelCall(80), budget.admitModelCall(80)]).toEqual([80, 20]);
   expect(() => budget.admitModelCall(1)).toThrow('maxSteps');
 });
+
+
+it('驗證時間保護：30 分鐘保留 90 秒、5 分鐘 60 秒，短批次封頂到牆鐘 25%', () => {
+  const at = (wallClockMs: number, elapsedMs: number) => new RunBudget({ ...limits, wallClockMs }, wallClockMs, () => elapsedMs);
+  expect(at(1_800_000, 0).verifyReserveSeconds()).toBe(90);
+  expect(at(300_000, 0).verifyReserveSeconds()).toBe(60);
+  expect(at(60_000, 0).verifyReserveSeconds()).toBe(15);
+  expect(at(4_000, 0).verifyReserveSeconds()).toBe(1);
+  expect(at(1_800_000, 1_720_000).verifyTimeRefusal()).toEqual({ leftSeconds: 80, requiredSeconds: 90 });
+  expect(at(1_800_000, 1_710_000).verifyTimeRefusal()).toBeUndefined();
+});

@@ -1,6 +1,9 @@
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { solvingModel } from '../../fixtures/offline-task.js';
-import { calledTools } from '../../fixtures/scripted-model.js';
+import { calledTools, lastResult, systemText, type ChatRequest, type ScriptedReply } from '../../fixtures/scripted-model.js';
+import type { CompletionJudge } from '../../apps/launcher/src/completion-tools.js';
 import { call, offlineRun } from '../helpers/run.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
 
@@ -76,4 +79,92 @@ it('驗證者沒有登記報告：求解者收到失敗，且要求驗證時不�
   const [handoff] = view.handoffs() as Record<string, any>[];
   expect(handoff!.returned).toMatchObject({ effectiveJudgment: 'none', reason: 'the verifier ended without a report' });
   expect(state.challenges[0].outcome).toBe('unsolved');
+});
+
+
+it('ctf_job_run variants：一次 job 序列執行、回摘要，重複時每個 variant 各記一筆重複', async () => {
+  const variants = { variants: [
+    { name: 'a', argv: ['sh', '-c', 'printf A'] },
+    { name: 'b', argv: ['sh', '-c', 'printf B'] }
+  ] };
+  let step = 0;
+  const { result, view } = await offlineRun(temp, () => {
+    if (step === 0) { step++; return call('ctf_job_run', variants); }
+    if (step === 1) { step++; return call('ctf_job_run', variants); }
+    return { text: '停止' };
+  }, { budget: { maxContinuations: 0 } });
+  expect(result.status).toBe('completed');
+  const ends = view.events.filter(e => e.type === 'tool.end' && e.tool === 'ctf_job_run');
+  expect(ends).toHaveLength(2);
+  const first = ends[0]!.raw as { job: string; state: string; variants: Array<Record<string, unknown>> };
+  expect(first.state).toBe('exited');
+  expect(first.variants.map(v => [v.name, v.exitCode, v.timedOut, v.stdoutBytes])).toEqual([['a', 0, false, 1], ['b', 0, false, 1]]);
+  const duplicates = view.events.filter(e => e.type === 'exploration.duplicate');
+  expect(duplicates.map(e => e.label)).toEqual(expect.arrayContaining(['job sh (a)', 'job sh (b)']));
+});
+
+it('提交前格式預檢：錯格式不送裁判、不寫 completion-results，修正後才 accepted', async () => {
+  const dir = temp.tempDir('format-guard-');
+  await writeFile(join(dir, 'numbers.txt'), '1 2 3\n');
+  const challenges = join(dir, 'challenges.json');
+  await writeFile(challenges, JSON.stringify({ challenges: [{ id: 'offline-sum', title: '格式測驗', statement: '請輸出答案，格式為 demo{...}。', materials: ['numbers.txt'] }] }));
+  const seen: string[] = [];
+  const judge: CompletionJudge = {
+    id: 'format-judge', scope: 'format-scope', timeoutMs: 1000, limits: { attempts: { kind: 'unlimited' } },
+    submit: async ({ intent, challenge, bytes }) => {
+      const text = bytes.toString('utf8'); seen.push(text);
+      return text === 'demo{ok}' ? { intent, challenge, status: 'accepted', completed: true } : { intent, challenge, status: 'rejected', completed: false, rejection: 'wrong_answer' };
+    }
+  };
+  let step = 0, refused: unknown;
+  const result = (request: ChatRequest, tool: string) => JSON.parse(lastResult(request, tool) || '{}') as Record<string, any>;
+  const reply = (request: ChatRequest): ScriptedReply => {
+    if (step === 0) { step++; return call('ctf_workspace_write', { path: 'work/bad.txt', content: 'bad' }); }
+    if (step === 1) { step++; return call('ctf_artifact_publish', { source: 'file', path: 'work/bad.txt' }); }
+    if (step === 2) { step++; return call('ctf_package_publish', { candidate: { ref: result(request, 'ctf_artifact_publish').ref }, extraction: 'file' }); }
+    if (step === 3) { step++; return call('ctf_completion_request', { version: result(request, 'ctf_package_publish').version }); }
+    if (step === 4) { step++; refused = result(request, 'ctf_completion_request'); return call('ctf_workspace_write', { path: 'work/good.txt', content: 'demo{ok}' }); }
+    if (step === 5) { step++; return call('ctf_artifact_publish', { source: 'file', path: 'work/good.txt' }); }
+    if (step === 6) { step++; return call('ctf_package_publish', { candidate: { ref: result(request, 'ctf_artifact_publish').ref }, extraction: 'file' }); }
+    if (step === 7) { step++; return call('ctf_completion_request', { version: result(request, 'ctf_package_publish').version }); }
+    return { text: '停止' };
+  };
+  const { state } = await offlineRun(temp, reply, { profile: { challenges } }, { completionJudges: { 'offline-sum': judge } });
+  expect(refused).toEqual({ refused: 'answer_format', expected: 'demo{...}', actualPrefix: 'bad' });
+  expect(seen).toEqual(['demo{ok}']);
+  expect(state.challenges[0]).toMatchObject({ outcome: 'solved' });
+});
+
+it('驗證時間保護：剩餘時間不足時 ctf_verify_candidate 拒絕且不開 verifier 會話', async () => {
+  let step = 0;
+  const reply = (request: ChatRequest): ScriptedReply => {
+    if (systemText(request).includes('角色：verifier')) return { text: '不應啟動' };
+    if (step === 0) { step++; return call('ctf_job_run', { argv: ['sleep', '3'] }); }
+    if (step === 1) { step++; return call('ctf_verify_candidate', { version: 'missing' }); }
+    return { text: '停止' };
+  };
+  const { view } = await offlineRun(temp, reply, { budget: { maxContinuations: 0 } }, { deadlineMs: 4_000 });
+  const end = view.events.find(e => e.type === 'tool.end' && e.tool === 'ctf_verify_candidate')!;
+  expect(end.raw).toMatchObject({ refused: 'insufficient_time', requiredSeconds: 1 });
+  expect(view.events.filter(e => e.type === 'handoff.dispatch')).toEqual([]);
+});
+
+
+it('同回合多個獨立 ctf_job_run 由 Pi 平行執行（時間窗重疊，仍受每會話 2 個在途 job 限制）', async () => {
+  let step = 0;
+  const { result, view, state } = await offlineRun(temp, () => {
+    if (step++ === 0) return { toolCalls: [
+      { name: 'ctf_job_run', arguments: { argv: ['sleep', '0.5'] } },
+      { name: 'ctf_job_run', arguments: { argv: ['sleep', '0.5'] } }
+    ] };
+    return { text: '停止' };
+  }, { budget: { maxContinuations: 0 } });
+  expect(result.status).toBe('completed');
+  expect(state.usage.jobs).toBe(2);
+  const starts = view.events.filter(e => e.type === 'tool.start' && e.tool === 'ctf_job_run');
+  const ends = view.events.filter(e => e.type === 'tool.end' && e.tool === 'ctf_job_run');
+  expect(starts).toHaveLength(2);
+  expect(ends).toHaveLength(2);
+  expect(new Date(starts[1]!.at).getTime()).toBeLessThan(new Date(ends[0]!.at).getTime());
+  expect(new Date(starts[0]!.at).getTime()).toBeLessThan(new Date(ends[1]!.at).getTime());
 });

@@ -16,7 +16,7 @@ import { createHttpTools, HttpRefused, type AuthorizedHttpEntry, type CookieJar 
 import { JobRefused, TOOL_INVENTORY_PATH, type JobBinding, type JobManager } from './job-tools.js';
 import { NOTE_KINDS, type Experience, type NoteKind, type Notes } from './memory.js';
 import type { DeploymentSettings } from './profile.js';
-import type { PreparedChallenge } from './run-prep.js';
+import { answerFormatRefusal, type PreparedChallenge } from './run-prep.js';
 import { readSkill } from './skills.js';
 import type { Trace } from './trace.js';
 import {
@@ -205,11 +205,28 @@ function jobTools(s: Services, b: SessionBinding, verification?: Verification): 
   const cwd = verification ? 'the prepared package directory' : 'work/';
   return [
     { name: 'ctf_job_run', timeout: () => 604_000,
-      parameters: obj({ argv: list(str(), 1, 32), timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {}) }),
-      description: `Run one program in the isolated tool environment; cwd is ${cwd}. No network and no shell: use ["sh","-c","..."] for one. $CTF_WORK is writable; $CTF_MATERIALS, $CTF_PUBLISHED and $CTF_CALLBACKS are read-only. The number of jobs is limited, so batch steps into one script. The reply holds short excerpts; read full output with ctf_job_read.` +
+      parameters: verification
+        ? obj({ argv: list(str(), 1, 32), timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {}) })
+        : Type.Union([
+            Type.Object({ argv: list(str(), 1, 32), timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {}) }, { additionalProperties: false }),
+            Type.Object({ variants: list(obj({ name: str(64, 1), argv: list(str(), 1, 32) }), 1, 16), timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {}) }, { additionalProperties: false })
+          ]),
+      description: `Run one program in the isolated tool environment; cwd is ${cwd}. No network and no shell: use ["sh","-c","..."] for one. $CTF_WORK is writable; $CTF_MATERIALS, $CTF_PUBLISHED and $CTF_CALLBACKS are read-only. The number of jobs is limited, so batch steps into one script.` +
+        (verification ? '' : ' Give either argv or variants (1-16 named argv run sequentially in one job); each variant summary reports exit code, timedOut, bytes and stdout sha256.') +
+        ' The reply holds short excerpts; read full output with ctf_job_read.' +
         (async ? ' With wait_ms the call may return a running handle for ctf_job_read or ctf_job_cancel.' : '') +
         (s.hasToolImage ? ` Installed tools are listed in ${TOOL_INVENTORY_PATH}; nothing can be installed.${s.toolImageSummary ? `\n${s.toolImageSummary}` : ''}` : ''),
       run: async (args, call) => {
+        if (!verification) {
+          const hasArgv = args.argv !== undefined, hasVariants = args.variants !== undefined;
+          if (hasArgv === hasVariants) throw new ToolRefused('arguments. exactly one of argv or variants');
+          if (hasVariants) {
+            const variants = args.variants as Array<{ name?: unknown }>;
+            if (variants.some(v => typeof v?.name !== 'string' || !v.name.trim()) || new Set(variants.map(v => v.name)).size !== variants.length) {
+              throw new ToolRefused('arguments. variants names must be non-empty and unique');
+            }
+          }
+        }
         s.budget.admitJob();
         const start = async (target: JobBinding) => {
           const started = await s.jobs.run(target, args, { signal: call.signal, deadline: s.budget.deadline, onRegistered: () => {} });
@@ -219,13 +236,25 @@ function jobTools(s: Services, b: SessionBinding, verification?: Verification): 
         let audit: ToolOutcome['audit'];
         if (value.state !== 'running' && value.reapIncomplete !== true) {
           try {
-            const out = s.jobs.outputSnapshot(binding, value.job, 'stdout'), err = s.jobs.outputSnapshot(binding, value.job, 'stderr');
-            const digest = sha256(Buffer.concat([
-              Buffer.from(`${value.exitCode ?? 'null'} `), Buffer.from(out.bytes), Buffer.from(' '), Buffer.from(err.bytes)
-            ]));
-            const argv = Array.isArray(args.argv) ? args.argv.filter((item): item is string => typeof item === 'string') : [];
-            const program = (argv[0] ?? 'program').split('/').pop()?.split('?')[0]?.slice(0, 80) || 'program';
-            audit = { actions: [{ key: `job:argv=${JSON.stringify(argv)}`, label: `job ${program}`, resultDigest: digest, ref: String(value.job) }] };
+            const variants = !verification && Array.isArray(args.variants) ? args.variants as Array<{ name: string; argv: string[] }> : undefined;
+            const variantResults = variants && Array.isArray((value as { variants?: unknown }).variants) ? (value as { variants: Array<{ name: string; exitCode: number | null; stdoutSha256: string; stderrSha256: string }> }).variants : undefined;
+            if (variants && variantResults) {
+              const byName = new Map(variants.map(v => [v.name, v.argv]));
+              audit = { actions: variantResults.map(result => {
+                const argv = byName.get(result.name) ?? [];
+                const program = (argv[0] ?? 'program').split('/').pop()?.split('?')[0]?.slice(0, 80) || 'program';
+                const digest = sha256(Buffer.concat([Buffer.from(`${result.exitCode ?? 'null'}\x00`), Buffer.from(result.stdoutSha256), Buffer.from('\x00'), Buffer.from(result.stderrSha256)]));
+                return { key: `job:argv=${JSON.stringify(argv)}`, label: `job ${program} (${result.name})`, resultDigest: digest, ref: String(value.job) };
+              }) };
+            } else {
+              const out = s.jobs.outputSnapshot(binding, value.job, 'stdout'), err = s.jobs.outputSnapshot(binding, value.job, 'stderr');
+              const digest = sha256(Buffer.concat([
+                Buffer.from(`${value.exitCode ?? 'null'}\x00`), Buffer.from(out.bytes), Buffer.from('\x00'), Buffer.from(err.bytes)
+              ]));
+              const argv = Array.isArray(args.argv) ? args.argv.filter((item): item is string => typeof item === 'string') : [];
+              const program = (argv[0] ?? 'program').split('/').pop()?.split('?')[0]?.slice(0, 80) || 'program';
+              audit = { actions: [{ key: `job:argv=${JSON.stringify(argv)}`, label: `job ${program}`, resultDigest: digest, ref: String(value.job) }] };
+            }
           } catch { /* job 未落定或串流不可用時不產生重複摘要 */ }
         }
         return { value, ...(value.state === 'running' ? { complete: false } : facts(value)), ...(audit ? { audit } : {}) };
@@ -521,12 +550,23 @@ export function solverTools(s: Services, b: SessionBinding, hooks: SolverHooks):
   return [
     ...workspaceTools(s, b), ...jobTools(s, b), ...httpTools(s, b), ...callbackTools(s, b), ...publishTools(s, b, hooks.active), ...readTools(s, b), ...memoryTools(s, b), skillTool(s, b), ...explorationTools(s, b),
     { name: 'ctf_verify_candidate', sequential: true, timeout: () => Number.MAX_SAFE_INTEGER, parameters: obj({ version: str(128, 1) }),
-      description: 'Ask an independent verifier to reproduce one published package in a clean directory. It sees only the package, never your reasoning. Returns the host-checked judgment and a result id for ctf_completion_request. Uses the shared run budget.',
-      run: async (args, call) => ({ value: await hooks.verify(String(args.version), call) }) },
-    { name: 'ctf_completion_request', sequential: true, timeout: () => 30_000, parameters: obj({ version: str(8192, 1), result: opt(str(8192, 1)) }),
-      description: 'Submit the exact candidate bytes of a published version to the trusted judge. Without result it is admitted only while attempts are plentiful; otherwise verify first and pass result. Only an accepted reply means solved. Without a judge it is recorded as candidate_only. If the outcome is unknown, never resend.',
+      description: 'Ask an independent verifier to reproduce one published package in a clean directory. It sees only the package, never your reasoning. Returns the host-checked judgment and a result id for ctf_completion_request. Uses the shared run budget. Refuses to start when remaining wall-clock time is below the verification reserve.',
       run: async (args, call) => {
-        const value = await s.candidates.complete({ challenge: challenge.id, version: String(args.version), ...(args.result !== undefined ? { result: String(args.result) } : {}) }, hooks.active, call.signal, httpBodies);
+        hooks.active();
+        const refusal = s.budget.verifyTimeRefusal();
+        if (refusal) return { value: { refused: 'insufficient_time', ...refusal, hint: 'If oracle-first is still available, submit the corrected package directly; otherwise stop and record the candidate in notes.' }, finish: false };
+        return { value: await hooks.verify(String(args.version), call) };
+      } },
+    { name: 'ctf_completion_request', sequential: true, timeout: () => 30_000, parameters: obj({ version: str(8192, 1), result: opt(str(8192, 1)) }),
+      description: 'Submit the exact candidate bytes of a published version to the trusted judge. Without result it is admitted only while attempts are plentiful; otherwise verify first and pass result. Only an accepted reply means solved. Without a judge it is recorded as candidate_only. If the outcome is unknown, never resend. When the statement declares an answer format, mismatched bytes are refused before reaching the judge.',
+      run: async (args, call) => {
+        const version = String(args.version);
+        if (challenge.answerFormat) {
+          const bytes = await s.candidates.packages.candidateBytes(s.run, challenge.id, version, hooks.active);
+          const refusal = answerFormatRefusal(bytes, challenge.answerFormat);
+          if (refusal) return { value: refusal, finish: false };
+        }
+        const value = await s.candidates.complete({ challenge: challenge.id, version, ...(args.result !== undefined ? { result: String(args.result) } : {}) }, hooks.active, call.signal, httpBodies);
         return { value, finish: value.solved || value.state === 'candidate_only' };
       } }
   ];

@@ -9,6 +9,9 @@ export class BudgetExceeded extends Error {
 
 /** 同時在途的目標請求：每題總數；分段寫入（刻意拖長的連線）另有每題與整個 run 的上限。 */
 const HTTP_IN_FLIGHT = { challenge: 8, pacedChallenge: 1, pacedRun: 2 };
+export const VERIFY_RESERVE_MIN_SECONDS = 60;
+export const VERIFY_RESERVE_RATIO = 0.05;
+export const VERIFY_RESERVE_MAX_RATIO = 0.25;
 
 export class RunBudget {
   modelCalls = 0;
@@ -74,6 +77,21 @@ export class RunBudget {
       modelCalls: Math.max(0, this.limits.maxSteps - this.modelCalls), tokens: Math.max(0, this.limits.maxObservableTokens - this.tokens),
       jobs: Math.max(0, this.limits.maxToolJobs - this.jobs), seconds: Math.max(0, Math.round((this.deadline - this.now()) / 1000))
     };
+  }
+
+  /**
+   * 獨立驗證至少要保留的秒數：max(60 秒, 牆鐘 5%)，但不超過牆鐘的 25%。
+   * 30 分鐘批次是 90 秒、5 分鐘是 60 秒；短批次（例如測試的 60 秒）封頂到 15 秒，避免門檻本身鎖死驗證。
+   */
+  verifyReserveSeconds(): number {
+    const wall = Math.max(1, this.limits.wallClockMs / 1000);
+    return Math.min(Math.max(VERIFY_RESERVE_MIN_SECONDS, Math.ceil(wall * VERIFY_RESERVE_RATIO)), Math.max(1, Math.floor(wall * VERIFY_RESERVE_MAX_RATIO)));
+  }
+
+  /** 剩餘時間不足以啟動一次獨立驗證時回傳兩項秒數；足夠則 undefined。用毫秒比較，不因四捨五入放行。 */
+  verifyTimeRefusal(): { leftSeconds: number; requiredSeconds: number } | undefined {
+    const leftMs = Math.max(0, this.deadline - this.now()), requiredSeconds = this.verifyReserveSeconds();
+    return leftMs < requiredSeconds * 1000 ? { leftSeconds: Math.floor(leftMs / 1000), requiredSeconds } : undefined;
   }
 
   /** 任一共用上限剩不到兩成。 */
