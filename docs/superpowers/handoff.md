@@ -1,25 +1,27 @@
 ---
 spec_schema_version: 1
-spec_ids: [multi-model-dev-workflow]
+spec_ids: [multi-model-dev-workflow, compaction-lifecycle]
 created_at: "2026-12-27T00:40:00+09:00"
-updated_at: "2026-12-29T22:31:45+09:00"
+updated_at: "2026-12-30T00:48:02+09:00"
 ---
 
 # 當前開發交接
 
-產品基準 `fe849b35`（於 `4bb5056e` 上回退 `216fb6c5` 的五項實驗；保留 `306b25e1` 的單 solver、方案 A 壓縮、Skill 路由與 exploration 審計）。控制流與紀錄格式見[執行與紀錄](../development/run-lifecycle.md)。
+產品基準 `5efc3f15`，在 `fe849b35` 上整合[壓縮生命週期](designs/launcher/compaction-lifecycle.md)。控制流與紀錄格式見[執行與紀錄](../development/run-lifecycle.md)。
 
-## 上下文壓縮分析（2026-12-29 刷新）
+## 上下文壓縮（2026-12-30）
+
+壓縮品質調整已於 2026-12-30 完成離線實作並移除計畫：重注受 `reinjectBudget(視窗)`（8%、2–24 KiB）限制並依序裁 route／exploration／notes／題面／宿主狀態，`session_compact` 加 headroom 檢查（不足改送 2 KiB 最小重注並記 `compaction.headroom`）；摘要軟目標取 `min(6000, maxTokens×0.6)`、輸入預算改以 token 計（ASCII /4、非 ASCII /1）、`length` 失敗當次重試一次且不再永久關閉自訂摘要；重注新增宿主狀態段（最近 publications ref、執行中 job、未知／進行中提交、已寫檔）；`scripts/trace.ts` 新增 `compactionCycles()`／`cycles` 週期統計。`npm run check` 27 檔 482 項通過；來源標識、摘要欄名驗證、`previousSummary` 上限、observation masking 列為已知限制，真實模型效果對照待另取授權。
 
 - 分析與三個方案：[策略分析（384k 工作窗口版）](analysis/2026-12-29-context-compaction-strategies-and-options.md)；上一輪調研與最新 run 補充：[調研補充](analysis/2026-12-29-compaction-memory-research.md)。
-- 目前 repo 模型範例仍為 `contextWindow=128000`、評測批次 `maxTokens=32000`；使用者的求解模型能力上限為 1M context／384k output，下一輪分析前提為 384k 工作窗口。384k 不能只用改 `contextWindow`：需同步調整 reserve 上限、keepRecent、摘要參數，且 `maxTokens` 不可與 384k context 同時設 384k（輸入輸出共用視窗）。
-- 最新結構化 run 觀察：`0fb1`（`306b25e1`，解出，3 次壓縮、7 次讀檔）對照 `3a60`／`dd20`（`4bb5056e`，未解，5／6 次壓縮、36／46 次讀檔、14／30 次重複事件）；三次皆無 provider／engine 或環境錯誤。壓縮是連續循環，需同時處理壓縮前狀態選擇、摘要中的成本與失敗、壓縮後「下一步」重注、跨循環量測；`216fb6c5` 的已讀檔案索引與較頻繁壓縮與重讀增加同時出現，已回退且不預設恢復。
-- 使用者已選方案二實作並完成離線驗收（`fe849b35` 上的未提交變更）：`contextWindow=384000`、`maxTokens=64000`（`config/pi.volcano-plan.example.json`）；`next` note kind、狀態優先排序與證據前置、壓縮 cycle/duration/summaryUsage/aftermath、壓縮後重注順序與固定續做原則；`npm run check` 27 檔 473 項、前後 Opus 5.6 High 審計 APPROVE。方案一／三未實作；真實 Fileury 效果驗收待確認模型與 token 預算後執行（尚未 commit）。
+- 評測範例 [pi.volcano-plan.example.json](../../config/pi.volcano-plan.example.json) 已採 384,000 視窗及 64,000 輸出上限。[未指定模型設定時的預設值](../../apps/launcher/src/pi-config.ts)為 128,000／16,384。
+- 歷史批次：`0fb1`（`306b25e1`，解出，3 次壓縮、7 次讀檔）對照 `3a60`／`dd20`（`4bb5056e`，未解，5／6 次壓縮、36／46 次讀檔、14／30 次重複事件）；三次皆無 provider／engine 或環境錯誤。壓縮是連續循環，需同時處理壓縮前狀態選擇、摘要中的成本與失敗、壓縮後「下一步」重注、跨循環量測；`216fb6c5` 的已讀檔案索引與較頻繁壓縮與重讀增加同時出現，已回退且不預設恢復。
+- 使用者已選方案二並已 commit（`5efc3f15`）且完成離線驗收（原為 `fe849b35` 上變更）：`contextWindow=384000`、`maxTokens=64000`（`config/pi.volcano-plan.example.json`）；`next` note kind、狀態優先排序與證據前置、壓縮 cycle/duration/summaryUsage/aftermath、壓縮後重注順序與固定續做原則；`npm run check` 27 檔 473 項、前後 Opus 5.6 High 審計 APPROVE。方案一／三未實作；Fileury 真實效果驗收已於 30 分／5M 執行（`eval-fileury-20261229-lifecycle-30m`）：未解（deadline、0 提交）、1 次壓縮（332,775 tokens、28.2s）、aftermath experiment、0 條 next notes；僅證明生命週期觀測鏈路與 384k 壓縮頻率，未證明解題收益。
 
 ## 工作樹狀態
 
 - `216fb6c5` 已由 `fe849b35` 回退並 push；`npm run check` 27 檔 439 項通過。
-- 工作樹另有未提交文件變更：`docs/learning/*`（非本次）、`docs/local-challenges.md`（兩題並發 run 結果）、`docs/superpowers/README.md`、分析／設計／handoff 與本次方案二程式設定測試。
+- 工作樹另有未提交文件變更：`docs/learning/*`（非本次）、`docs/local-challenges.md`（兩題並發 run 結果）、`docs/superpowers/README.md`、壓縮設計的驗收紀錄、交接與待驗證計畫。
 
 ## 開發流程清理
 

@@ -301,6 +301,11 @@ export class JobManager {
 
   async waitSettled(binding: JobBinding, handle: string) { const job = this.own(binding, handle); await job.done.promise; return terminalSnapshot(job); }
 
+  /** 只讀：目前仍在執行的 job id（壓縮後重注用，不改變 job 生命週期）。 */
+  running(sessionId?: string): string[] {
+    return [...this.jobs.values()].filter(j => (!sessionId || j.sessionId === sessionId) && !j.settled && j.state === 'running').map(j => j.id);
+  }
+
   /** Audit counters for closed streams, independent of the output snapshot or preview. */
   terminalStreams(binding: JobBinding, handle: string) {
     const job = this.own(binding, handle);

@@ -25,7 +25,7 @@ implementation: integrated
 verification: passed
 verified_at: "2026-12-29T22:31:45+09:00"
 created_at: "2026-12-29T21:49:16+09:00"
-updated_at: "2026-12-29T22:02:02+09:00"
+updated_at: "2026-12-30T00:48:02+09:00"
 ---
 
 # 壓縮生命週期狀態機（384k／64k 工作窗口）
@@ -43,7 +43,8 @@ updated_at: "2026-12-29T22:02:02+09:00"
 ## 參數與設定
 
 - `config/pi.volcano-plan.example.json`：`contextWindow: 384000`、`maxTokens: 64000`。輸入與輸出共用視窗，因此不可同時把兩者設 384k；`config/README.md` 補一句提醒。
-- `COMPACTION_POLICY`：`reserveRatio=0.15`、`maxReserveTokens=72_000`、`floorReserveRatio=0.25`、`floorReserveTokens=12_288`、`keepRecentRatio=0.10`、`minKeepRecentTokens=15_000`、`maxKeepRecentTokens=38_400`、`maxKeepRatio=0.25`、`summarySoftTargetTokens=6_000`、`summaryMaxTokens=16_384`、`hostSnapshotMaxBytes=8*1024`、`notesReinjectMaxBytes=6*1024`、既有 task/custom 上限不變。
+- `COMPACTION_POLICY`：`reserveRatio=0.15`、`maxReserveTokens=72_000`、`floorReserveRatio=0.25`、`floorReserveTokens=12_288`、`keepRecentRatio=0.10`、`minKeepRecentTokens=15_000`、`maxKeepRecentTokens=38_400`、`maxKeepRatio=0.25`、`summarySoftTargetTokens=6_000`（軟目標上限，實際取 `min(6000, floor(maxTokens×0.6))`）、`summaryMaxTokens=16_384`、`hostSnapshotMaxBytes=8*1024`、`notesReinjectMaxBytes=6*1024`、既有 task/custom 上限不變。摘要輸入上限改以 token 計（`minInputTokens=1024`，`estimateTextTokens`：ASCII 4 字元 1 token、非 ASCII 每字元 1 token），不再用 `bytesPerToken`。
+- `reinjectBudget(contextWindow) = clamp(floor(window×0.08), 2048, 24576)`：壓縮後重注的總 bytes 上限，與 reserve／keep 分開算；`MINIMAL_REINJECT_BYTES=2048` 為 headroom 不足時的最小重注上限。
 - `computeCompactionSettings(contextWindow)` 維持單一參數與原公式：`reserve = min(72000, max(ceil(window*0.15), min(ceil(window*0.25), 12288)))`；`keep = min(38400, max(15000, floor(window*.10)))`，再受 `maxKeep=min(floor(window*.25), window-reserve-1)` 限制。
 - 關鍵值：`384000 → reserve=57600, keep=38400, threshold=326400`；`16k → 4000/4000`；`32k → 8000/8000`；`64k → 12288/15000`；`128k → 19200/15000`；`200k → 30000/20000`；`256k → 38400/25600`；`1M → 72000/38400`。
 - **Pi 輸出動態收緊**：Pi `clampMaxTokensToContext` 的安全餘量是 `max(4096, 輸入×15%)`，門檻附近 `max_tokens` 會收緊（384k/64k 在門檻處為 32768、輸入約 250k 時可到 64000）。設計不新增 `modelMaxTokens` reserve 參數；輸出上限延續 Pi 的動態收緊，文件與測試使用獨立字面值檢查此行為。16k「不回歸」只指 reserve／keep；快照由 6 KiB 增至 8 KiB 可能減少 16k 視窗可用對話空間，列為已知取捨。
@@ -73,21 +74,25 @@ updated_at: "2026-12-29T22:02:02+09:00"
   - `read`：含任一 `ctf_workspace_read`／`ctf_workspace_search`／`ctf_workspace_list`／`ctf_workspace_view`／`ctf_job_read`／`ctf_note_read`／`ctf_artifact_read`／`ctf_package_read`／`ctf_experience_search`／`ctf_experience_read`／`skill` 即 `read`
   - `state_update`：含 `ctf_note_write`／`ctf_exploration_plan`／`ctf_exploration_result`
   - `other`：其餘
-- `scripts/trace.ts`：`compactions()` 投影新欄位（舊紀錄缺欄為 `null`）與 session+cycle 配對的 `aftermath`；時間線顯示 cycle/duration/aftermath 摘要。
+- `scripts/trace.ts`：`compactions()` 投影新欄位（舊紀錄缺欄為 `null`）與 session+cycle 配對的 `aftermath`；時間線顯示 cycle/duration/aftermath 摘要。新增只讀 `compactionCycles()`（CLI `cycles`）：每個完成週期一列 `turnRequests`、`retries`、`firstBatchCrossed`、`cycleCrossed`、`activeBefore`、`included`、`deliveredNotes`、`reminderDelivered`、`firstInput`、`observedAfterFirstBatch`、`reportedUsage`（`已回報/總數`）與 `turnUsage`（input／output／cacheRead／cacheWrite 合計）；失敗／取消與缺配對另列且標 `incomplete: true`，不當成新週期邊界；缺用量記 `unavailable`、不補零；跨週期送達按原訊息歸屬。
 
 ## 壓縮後重注
 
-`buildCompaction()` 固定順序（空段省略）：**task → notes（`formatNotesForCompaction`，最新 next 優先）→ exploration → `COMPACTION_CONTINUATION_RULE`（固定短文字，不超過約 400 bytes：先看最近工具結果；最新 `[next]` 尚未完成才執行，已完成或不適用則用 `ctf_note_write`＋`supersedes` 更新；不要無新假設重讀舊材料或重跑相同操作；只有需要精確位元組、行號或未記錄數值才回查；更新結論可用 `kind:"next"`）→ pending Skill route（`solve.ts` 舊註釋同步改）→ duplicates → budget → 已載入 Skill**。
+`buildCompaction(contextWindow)` 固定順序（空段省略）：**task → notes（`formatNotesForCompaction`，最新 next 優先）→ exploration → `COMPACTION_CONTINUATION_RULE`（固定短文字，不超過約 400 bytes：先看最近工具結果；最新 `[next]` 尚未完成才執行，已完成或不適用則用 `ctf_note_write`＋`supersedes` 更新；不要無新假設重讀舊材料或重跑相同操作；只有需要精確位元組、行號或未記錄數值才回查；更新結論可用 `kind:"next"`）→ 宿主狀態 → pending Skill route（`solve.ts` 舊註釋同步改）→ duplicates → budget → 已載入 Skill**。
 
-- `hasMemory = Boolean(notes || exploration)` 維持：有則 `memory`／`memory`，無則 `host-reminder`／`reminder`；`memory.inject` 僅在 notes 有實際 includedIds 時記；`exploration.inject` 同理；route／duplicates／budget 的 commit 保障不變。
-- `SUMMARY_SYSTEM_PROMPT`／`SUMMARY_TEMPLATE` 保留 7 欄不變，只對齊 notes kind、`[next]` 優先語意與 `Next Discriminating Experiment`；不新增欄名驗證。
+- **宿主狀態**（`formatReinjectHostState`，在續做原則之後、Skill route 之前）：最近 5 筆已發布 ref（ref、path、size）、執行中 job id（最多 8 個，`JobManager.running(sessionId)` 唯讀）、結果未知或進行中的提交（不得重發）、已寫檔最多 10 個路徑；各段獨立上限（768／256／256／512 bytes），合計 ≤ 2 KiB；只列代號與狀態，不列內容、不列已讀清單。
+- **重注預算**：整則重注受 `reinjectBudget(視窗)` 限制；超過時依序裁 Skill route → exploration → notes（後兩者用既有 `maxBytes` 重算）→ 題面（保留 `[statement truncated; …]` 標記）→ 宿主狀態 → skills／budget；任務授權範圍、續做原則、重複提醒不裁。
+- **headroom 檢查**：`session_compact` 送出前以 `sessionManager.buildSessionProjection()` 的訊息加 `estimateTokens`，再加 `bytes/3` 的重注估算；超過 `視窗 - reserveTokens` 時記 `agent.hook_error`（`hook: compaction.headroom`），改送 ≤ 2 KiB 的最小重注（任務＋續做原則），不呼叫 `commit`、不記 `memory.inject`／`exploration.inject`。
+
+- `hasMemory = Boolean(notes || exploration)` 維持（以裁切後實際保留的段落為準）：有則 `memory`／`memory`，無則 `host-reminder`／`reminder`；`memory.inject` 僅在 notes 有實際 includedIds 時記；`exploration.inject` 同理；route／duplicates／budget 的 commit 保障不變（route 被裁掉時不 mark 已注入）。
+- `SUMMARY_SYSTEM_PROMPT`／`SUMMARY_TEMPLATE` 保留 7 欄不變，只對齊 notes kind、`[next]` 優先語意與 `Next Discriminating Experiment`；軟目標依模型輸出上限調整；`length` 失敗當次重試一次（輸出上限不變，prompt 加限額提示），非 `length` 失敗累計 2 次後每隔 2 個 cycle 再試自訂摘要；不新增欄名驗證。
 - 壓縮後重注不含已讀檔案／job／HTTP 清單；不新增 `exploration.inject` 類型。
 
 ## 驗證與測試
 
-- L1（`tests/tools/compaction.test.ts`、`tests/tools/exploration.test.ts`）：`computeCompactionSettings` 更新 200k keep20k、256k reserve38400 keep25600、1M reserve72000 keep38400，並加 384k（57600/38400）、16k 不回歸；Notes priority（最新 next 優先、舊 next 降 other）、證據前置僅超限裁切、完整 ref 不切、includedIds、`formatNotesForCompaction` 全文不裁與上限、`formatExplorationContext` 證據保留、`classifyCompactionAction` 六類、`Notes` next kind、`Experience.save` 排除 next/candidate。既有測試更新：`tests/agent/exploration.test.ts` 的證據前置字串、`tests/tools/compaction.test.ts` 的 6KiB→8KiB、公式表、notes 格式；既有 32k／64k／128k 三個視窗門檻斷言保留，新增 384k/64k 獨立字面值（含輸入約 250k 時 max_tokens 64000、門檻前 32768）並視需要提高 `maxObservableTokens` 至 2M；全無效工具批次仍發 aftermath；混合批次依 submit→experiment→read→state_update→other 分類。
-- L2（`tests/agent/compaction.test.ts`、`tests/agent/config.test.ts`）：壓縮 threshold 獨立字面值表（32k→24000、64k→51712、128k→108800、384k→326400），輸出上限依 Pi `clampMaxTokensToContext` 調整為獨立字面值（含 384k/輸入約 250k 可到 64000、門檻前 32768）；壓縮後順序／next 置頂／固定續做原則／無已讀清單；cycle/duration/summaryRequests/summaryUsage/sincePrevCompactionMs；fallback 保留生命週期、混合缺 usage→`unavailable`、budget_exceeded→0/null、無開始事件的 failed→新欄位 null；`aftermath`（experiment/read/submit/state_update、finish 時 crossed 為 null、首次工具取自 toolResults、只發一次）；`usage:null` → `observedTokens: 'unavailable'`；verifier 不發 aftermath、不帶續做原則；`tests/agent/config.test.ts` 驗證 `pi.volcano-plan.example.json` 384k/64k。
-- 更新／新增測試保留原有保障，不削弱斷言；跑 `npm run check`（typecheck、build、tests）與實作後獨立審計。真實模型效果需另取授權（驗收批次明確傳 `--context-limit 384000 --output-limit 64000`，並注意 3M token 在無快取時可能很快用完）。
+- L1（`tests/tools/compaction.test.ts`、`tests/tools/exploration.test.ts`）：`computeCompactionSettings` 更新 200k keep20k、256k reserve38400 keep25600、1M reserve72000 keep38400，並加 384k（57600/38400）、16k 不回歸；Notes priority（最新 next 優先、舊 next 降 other）、證據前置僅超限裁切、完整 ref 不切、includedIds、`formatNotesForCompaction` 全文不裁與上限、`formatExplorationContext` 證據保留、`classifyCompactionAction` 六類、`Notes` next kind、`Experience.save` 排除 next/candidate。既有測試更新：`tests/agent/exploration.test.ts` 的證據前置字串、`tests/tools/compaction.test.ts` 的 6KiB→8KiB、公式表、notes 格式；既有 32k／64k／128k 三個視窗門檻斷言保留，新增 384k/64k 獨立字面值（含輸入約 250k 時 max_tokens 64000、門檻前 32768）並視需要提高 `maxObservableTokens` 至 2M；全無效工具批次仍發 aftermath；混合批次依 submit→experiment→read→state_update→other 分類。壓縮品質調整追加：`estimateTextTokens` 與 token 輸入預算（100 KiB 英文不裁、120k 中文字被裁）、軟目標 4k→2457、`length` 重試提示、`reinjectBudget` 邊界、`formatReinjectHostState` 各段上限與總量 2 KiB。
+- L2（`tests/agent/compaction.test.ts`、`tests/agent/config.test.ts`）：壓縮 threshold 獨立字面值表（32k→24000、64k→51712、128k→108800、384k→326400），輸出上限依 Pi `clampMaxTokensToContext` 調整為獨立字面值（含 384k/輸入約 250k 可到 64000、門檻前 32768）；壓縮後順序／next 置頂／固定續做原則／無已讀清單；cycle/duration/summaryRequests/summaryUsage/sincePrevCompactionMs；fallback 保留生命週期、混合缺 usage→`unavailable`、budget_exceeded→0/null、無開始事件的 failed→新欄位 null；`aftermath`（experiment/read/submit/state_update、finish 時 crossed 為 null、首次工具取自 toolResults、只發一次）；`usage:null` → `observedTokens: 'unavailable'`；verifier 不發 aftermath、不帶續做原則；`tests/agent/config.test.ts` 驗證 `pi.volcano-plan.example.json` 384k/64k。壓縮品質調整追加：16k 重注 ≤ 2 KiB 且 route 被裁、128k 保留 route 與全部筆記、headroom 不足改送最小重注並記 `compaction.headroom`、重注帶 publications／執行中 job／已寫檔、`length` 當次重試一次、連續非 length 失敗後偶數 cycle 再試自訂摘要、`compactionCycles()` 週期統計與失敗／缺配對列。
+- 更新／新增測試保留原有保障，不削弱斷言；跑 `npm run check`（typecheck、build、tests）與實作後獨立審計。2026-12-30 壓縮品質調整後 `npm run check` 27 檔 482 項通過；真實模型效果需另取授權（驗收批次明確傳 `--context-limit 384000 --output-limit 64000`，並注意 3M token 在無快取時可能很快用完）。
 
 ## 實作順序與風險
 
@@ -98,3 +103,17 @@ updated_at: "2026-12-29T22:02:02+09:00"
 5. 風險：模型未必寫 `next`（退化為 hypothesis→fact→refuted + 續做原則）；Pi 在門檻附近動態收緊 64k 輸出（32,768），已在文件與測試明示；8KiB 快照對 16k 視窗的空間取捨已知；真實收益未驗證。不增加防禦性驗證器或新工具。
 
 2026-12-29T22:31:45+09:00 驗收：前置與實作後獨立審計（Opus 5.6 High）皆 APPROVE；`npm run check` 27 檔 473 項通過；僅離線工程驗證，模型是否採用 `next` 或降低重讀仍待真實 run 驗收。
+
+## 已知限制（2026-12-30）
+
+- 摘要器看不到 `toolCallId`，長正文尾端可能被截；合成測試已證明加 ID 救不回正文，CTF 模板要求的代號來自宿主欄位。
+- 摘要只驗 stop＋文字，不驗七欄與代號；模型可能以不同欄名輸出正確內容，現有 fallback 接住空摘要。
+- `previousSummary` 無上限；多輪壓縮後可能擠壓對話輸入，極端時退回預設摘要。
+- 模型不寫 notes／`next` 時只有其餘類型的排序與續做原則；這是 prompt 層問題，需真實 run 驗證。
+- 單筆工具結果上限仍為 256 KiB（`MAX_RESULT_BYTES`），尚無 observation masking；等真實 run 出現 `processing=truncated` 再量測。
+
+## 效果驗收（2026-12-29，Fileury）
+
+- 版本 `5efc3f15`，`contextWindow=384000`、`maxTokens=64000`，30 分鐘／5,000,000 observable tokens、單題 1 次；結果未解（deadline、0 提交），無 provider／engine 錯誤。
+- 結構化觀察：201 model calls、603,804 tokens（lowerBound，1 次用量不可得）、110 jobs、60 http hops；僅 1 次 custom 壓縮（觸發於 332,775 tokens、耗時 28,230ms、摘要 1 request、usage input 74,158／output 4,527）；`compaction.aftermath` 為 `experiment`（首工具 `ctf_job_run`）、`observedTokens=56,511`、`crossedCompactionDuplicates=0`；4 條 notes 皆 `fact`、0 條 `next`；讀檔 39、重複事件 5。
+- 解讀：生命週期欄位與 aftermath 在真實 run 生效，壓縮頻率符合 384k 視窗預期；模型未採用 `next`，且本次未解，不能宣稱解題收益。離線驗收仍為 `npm run check` 27 檔 473 項通過。

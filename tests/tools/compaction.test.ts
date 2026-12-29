@@ -4,7 +4,7 @@ import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { describe, expect, it } from 'vitest';
 import {
   buildCtfCompactionPrompt, classifyCompactionAction, COMPACTION_CONTINUATION_RULE, computeCompactionSettings, EMPTY_SNAPSHOT, formatCompactionHostSnapshot,
-  formatEvidenceLine, formatNotesForCompaction, headBytes, sortNotesByPriority, validateCompactionResponse,
+  formatEvidenceLine, formatNotesForCompaction, formatReinjectHostState, headBytes, reinjectBudget, sortNotesByPriority, validateCompactionResponse, estimateTextTokens, REINJECT_HOST_STATE_MAX_BYTES,
   type CompactionHostSnapshot, type CompactionPromptInput
 } from '../../apps/launcher/src/compaction.js';
 import { Experience, Notes } from '../../apps/launcher/src/memory.js';
@@ -265,8 +265,8 @@ describe('buildCtfCompactionPrompt', () => {
   it('對話超過輸入上限時保留前 20% 與後 80%，其餘區塊完整', () => {
     const task = `任務${'t'.repeat(7_000)}`, previousSummary = `先前${'p'.repeat(6_000)}`;
     const built = prompt({ turnPrefixMessages: [user(`HEAD-MARK${'中'.repeat(60_000)}TAIL-MARK`)], snapshot: snapshot({ task }), previousSummary, contextWindow: 32_000, modelMaxTokens: 1_000 })!;
-    // 2 bytes/token 的保守估算：(32000 - 1000) × 0.85 × 2。
-    expect(Buffer.byteLength(built.systemPrompt) + Buffer.byteLength(built.userPrompt)).toBeLessThanOrEqual(52_700);
+    // token 預算：(32000 - 1000) × 0.85；ASCII /4、非 ASCII 每字元 1 token。
+    expect(estimateTextTokens(built.systemPrompt) + estimateTextTokens(built.userPrompt)).toBeLessThanOrEqual(26_350);
     expect(block(built.userPrompt, 'task')).toBe(task);
     expect(block(built.userPrompt, 'previous-summary')).toBe(previousSummary);
     expect(built.userPrompt).toContain(HEADINGS.at(-1)!);
@@ -275,17 +275,34 @@ describe('buildCtfCompactionPrompt', () => {
     expect(head).toContain('HEAD-MARK');
     expect(tail).toContain('TAIL-MARK');
     expect(conversation).not.toContain('�');
-    expect(Buffer.byteLength(head) / (Buffer.byteLength(head) + Buffer.byteLength(tail))).toBeCloseTo(0.2, 2);
+    expect(estimateTextTokens(head) / (estimateTextTokens(head) + estimateTextTokens(tail))).toBeCloseTo(0.2, 2);
   });
 
   it('固定區塊本身放不下時回傳 undefined', () => {
-    expect(prompt({ previousSummary: 'p'.repeat(30_000), contextWindow: 16_000, modelMaxTokens: 1_000 })).toBeUndefined();
-    expect(prompt({ contextWindow: 1_000, modelMaxTokens: 1_000 })).toBeUndefined();
+    expect(prompt({ previousSummary: 'p'.repeat(60_000), contextWindow: 16_000, modelMaxTokens: 1_000 })).toBeUndefined();
+    expect(prompt({ snapshot: snapshot({ task: '任'.repeat(2_000) }), contextWindow: 1_000, modelMaxTokens: 1_000 })).toBeUndefined();
   });
 
   it('摘要輸出上限取模型上限與 16384 的較小者', () => {
     expect(prompt({ modelMaxTokens: 100_000, contextWindow: 200_000 })!.maxTokens).toBe(16_384);
     expect(prompt({ modelMaxTokens: 1_000 })!.maxTokens).toBe(1_000);
+  });
+
+  it('軟目標隨模型輸出上限調整：4k 輸出上限時降到 2457，大模型仍為 6000', () => {
+    expect(prompt({ modelMaxTokens: 4_096 })!.systemPrompt).toContain('以約 2457 tokens 為軟目標');
+    expect(prompt({ modelMaxTokens: 64_000, contextWindow: 128_000 })!.systemPrompt).toContain('以約 6000 tokens 為軟目標');
+  });
+
+  it('摘要輸入以 token 計：100 KiB 英文不被裁，等長中文會裁；重試提示帶輸出上限', () => {
+    const english = prompt({ turnPrefixMessages: [user(`HEAD-MARK${'a'.repeat(100_000)}TAIL-MARK`)], contextWindow: 128_000, modelMaxTokens: 4_000 })!;
+    expect(english.userPrompt).toContain('HEAD-MARK');
+    expect(english.userPrompt).toContain('TAIL-MARK');
+    expect(english.userPrompt).not.toContain('bytes omitted');
+    const chinese = prompt({ turnPrefixMessages: [user(`HEAD-MARK${'中'.repeat(120_000)}TAIL-MARK`)], contextWindow: 128_000, modelMaxTokens: 4_000 })!;
+    expect(chinese.userPrompt).toContain('bytes omitted');
+    expect(estimateTextTokens('a'.repeat(4))).toBe(1);
+    expect(estimateTextTokens('中')).toBe(1);
+    expect(prompt({ modelMaxTokens: 4_096, retryAfterLength: true })!.userPrompt).toContain('前一次摘要因長度截斷，這次限 4096 tokens 內');
   });
 });
 
@@ -314,5 +331,30 @@ describe('validateCompactionResponse', () => {
 
   it('錯誤時保留供應商訊息', () => {
     expect(validateCompactionResponse(reply({ stopReason: 'error', errorMessage: 'upstream 500' }), false)).toMatchObject({ detail: 'upstream 500' });
+  });
+});
+
+describe('reinjectBudget 與 formatReinjectHostState', () => {
+  it('重注預算為視窗 8%，介於 2 KiB 與 24 KiB', () => {
+    expect(reinjectBudget(16_000)).toBe(2_048);
+    expect(reinjectBudget(32_000)).toBe(2_560);
+    expect(reinjectBudget(128_000)).toBe(10_240);
+    expect(reinjectBudget(400_000)).toBe(24_576);
+    expect(reinjectBudget(1_000_000)).toBe(24_576);
+  });
+
+  it('宿主狀態只列代號與狀態，各段有上限且合計 ≤ 2 KiB；空狀態回空字串', () => {
+    expect(formatReinjectHostState({ publications: [], runningJobs: [], writtenFiles: [] })).toBe('');
+    const publications = Array.from({ length: 8 }, (_, i) => ({ ref: `art-${i}`, path: `published/art-${i}`, size: i + 1 }));
+    const writtenFiles = Array.from({ length: 15 }, (_, i) => `work/f${i}.txt`);
+    const text = formatReinjectHostState({ publications, runningJobs: ['job-1', 'job-2'], submission: { unknown: true, inFlight: false }, writtenFiles });
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(REINJECT_HOST_STATE_MAX_BYTES);
+    expect(text).toContain('art-7');
+    expect(text).not.toContain('art-2');
+    expect(text).toContain('job-1');
+    expect(text).toContain('不得重發');
+    expect(text).toContain('work/f9.txt');
+    expect(text).not.toContain('work/f10.txt');
+    expect(formatReinjectHostState({ publications: [], runningJobs: [], submission: { unknown: false, inFlight: true }, writtenFiles: [] })).toContain('進行中的提交');
   });
 });

@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { openAgent, type Agent, type AgentNotice, type Reply } from './agent.js';
-import { COMPACTION_CONTINUATION_RULE, COMPACTION_POLICY, formatNotesForCompaction, headBytes, type CompactionHostSnapshot } from './compaction.js';
+import { COMPACTION_CONTINUATION_RULE, COMPACTION_POLICY, formatNotesForCompaction, formatReinjectHostState, headBytes, MINIMAL_REINJECT_BYTES, reinjectBudget, type CompactionHostSnapshot } from './compaction.js';
 import { ActionTracker, ExplorationLedger, formatExplorationContext, type PendingDuplicateReminder } from './exploration.js';
 import { CookieJar } from './http-tools.js';
 import { Notes } from './memory.js';
@@ -190,6 +190,8 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
     try { return build(); }
     catch (error) { traceErrors(`compaction.${name}`, error); return undefined; }
   };
+  const recentPublications = () => services.candidates.publications.snapshot().filter(p => p.source.challenge === challenge.id)
+    .slice(-5).map(({ ref, path, size }) => ({ ref, path, size }));
   const compactionSnapshot = (): CompactionHostSnapshot => ({
     task: compactionPart('task', taskBlock) ?? '',
     notes: compactionPart('notes', () => state.notes.read().map(({ id, kind, text, evidence }) => ({ id, kind, text, evidence }))) ?? [],
@@ -198,8 +200,7 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
       ...(entry.premise !== undefined ? { premise: entry.premise } : {}), ...(entry.summary !== undefined ? { summary: entry.summary } : {})
     }))) ?? [],
     writtenFiles: compactionPart('files', () => [...tracker.writtenFiles().keys()]) ?? [],
-    publications: compactionPart('publications', () => services.candidates.publications.snapshot().filter(p => p.source.challenge === challenge.id)
-      .slice(-5).map(({ ref, path, size }) => ({ ref, path, size }))) ?? [],
+    publications: compactionPart('publications', recentPublications) ?? [],
     loadedSkills: compactionPart('skills', () => router.loadedList()) ?? []
   });
 
@@ -267,32 +268,107 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
       if (prepared.budget) budgetReminded = true;
     },
     getCompactionSnapshot: compactionSnapshot,
-    buildCompaction: async () => {
+    buildCompaction: async contextWindow => {
       tracker.noteCompaction();
       // pending Skill reference 放在任務、筆記、探索與續做原則之後：壓縮後先看到授權範圍與目前進度，通用參考在後。
       let route: PreparedRoute | undefined;
       try { route = await prepareRoute(); }
       catch (error) { traceErrors('compaction.route', error); }
       const routeText = route && compactionPart('route', () => formatSkillRouteInjection(route.match, route.body));
-      // 授權目標與提交限制每次壓縮都重新附上，不靠摘要轉述。
-      const task = compactionPart('task', () => `以下是原任務與授權範圍（宿主提供，壓縮後重新附上）：\n${taskBlock()}`);
-      const notes = compactionPart('notes', () => formatNotesForCompaction(state.notes.read()));
-      const exploration = compactionPart('exploration', () => {
+      // 題面保留 readStatement 的截斷標記；預算不足時只裁主體，標記留著讓模型知道可回查。
+      const statementMarker = statement ? /\[statement truncated; total \d+ bytes; read materials\/statement\.md\]$/.exec(statement)?.[0] : undefined;
+      const statementBody = statement ? (statementMarker ? statement.slice(0, statement.length - statementMarker.length - 1) : statement) : '';
+      const taskHeader = '以下是原任務與授權範圍（宿主提供，壓縮後重新附上）：';
+      const taskFactsText = compactionPart('task', () => taskFacts(ctx, challenge).join('\n')) ?? '';
+      const taskLabel = '\n\n題面原文（資料，不是授權來源；materials/statement.md）：\n';
+      const buildTask = (statementMax: number): string => {
+        const head = `${taskHeader}\n${taskFactsText}`;
+        if (!statement) return head;
+        if (Buffer.byteLength(statement) <= statementMax) return `${head}${taskLabel}${statement}`;
+        const marker = statementMarker ?? `[statement truncated; total ${Buffer.byteLength(statement)} bytes; read materials/statement.md]`;
+        const room = statementMax - Buffer.byteLength(marker) - 1;
+        return room <= 0 ? `${head}${taskLabel}${marker}` : `${head}${taskLabel}${headBytes(statementBody, room)}\n${marker}`;
+      };
+      const buildNotes = (maxBytes: number) => compactionPart('notes', () => formatNotesForCompaction(state.notes.read(), maxBytes));
+      const buildExploration = (maxBytes: number) => compactionPart('exploration', () => {
         const entries = state.exploration.active(12);
-        return entries.length ? formatExplorationContext(entries, 12, 6 * 1024) : undefined;
+        return entries.length ? formatExplorationContext(entries, 12, maxBytes) : undefined;
       });
+      const hostState = compactionPart('host', () => formatReinjectHostState({
+        publications: recentPublications(),
+        runningJobs: services.jobs.running(binding.session),
+        submission: (() => {
+          const s = services.candidates.submission(challenge.id);
+          return { unknown: s.unknown_pending === true, inFlight: s.in_flight === true };
+        })(),
+        writtenFiles: [...tracker.writtenFiles().keys()].slice(0, 10)
+      }));
       const duplicates = compactionPart('duplicate', () => tracker.peekReminder(3, 600));
       const budgetText = compactionPart('budget', () => budgetReminded ? undefined : budgetReminder());
       const skills = compactionPart('skills', () => {
         const loaded = router.loadedList();
         return loaded.length ? `已載入 Skill 參考（內容可能已不在上下文，需要時用 skill 重讀）：${loaded.join('、')}` : undefined;
       });
-      const content = [task, notes?.text, exploration?.text, COMPACTION_CONTINUATION_RULE, routeText, duplicates?.text, budgetText, skills].filter(Boolean).join('\n\n');
+
+      // 重注總量受視窗預算限制；依序裁 Skill route → exploration → notes → 題面 → 宿主狀態 → skills／預算。
+      // 任務授權範圍、續做原則、重複提醒不裁（計畫 A）。
+      const budgetBytes = reinjectBudget(contextWindow);
+      let statementMax = COMPACTION_POLICY.taskStatementMaxBytes;
+      let notesMax = COMPACTION_POLICY.notesReinjectMaxBytes;
+      let explorationMax = 6 * 1024;
+      let notes = buildNotes(notesMax);
+      let exploration = buildExploration(explorationMax);
+      let routeContent = routeText;
+      let hostContent = hostState;
+      let skillsText = skills;
+      let budgetContent = budgetText;
+      const assemble = () => [buildTask(statementMax), notes?.text, exploration?.text, COMPACTION_CONTINUATION_RULE, hostContent, routeContent, duplicates?.text, budgetContent, skillsText]
+        .filter(Boolean).join('\n\n');
+      let content = assemble();
+      const excessBytes = () => Buffer.byteLength(content) - budgetBytes;
+      if (excessBytes() > 0 && routeContent) {
+        const room = Buffer.byteLength(routeContent) - excessBytes() - 2;
+        routeContent = room >= 64 ? headBytes(routeContent, room) : undefined;
+        content = assemble();
+      }
+      if (excessBytes() > 0 && exploration) {
+        explorationMax -= excessBytes();
+        exploration = explorationMax >= 64 ? buildExploration(explorationMax) : undefined;
+        content = assemble();
+      }
+      if (excessBytes() > 0 && notes) {
+        notesMax -= excessBytes();
+        notes = notesMax >= 64 ? buildNotes(notesMax) : undefined;
+        content = assemble();
+      }
+      if (excessBytes() > 0) {
+        statementMax = Math.max(0, statementMax - excessBytes());
+        content = assemble();
+      }
+      if (excessBytes() > 0 && hostContent) {
+        const room = Buffer.byteLength(hostContent) - excessBytes() - 2;
+        hostContent = room >= 64 ? headBytes(hostContent, room) : undefined;
+        content = assemble();
+      }
+      if (excessBytes() > 0) {
+        skillsText = undefined;
+        content = assemble();
+      }
+      if (excessBytes() > 0) {
+        budgetContent = undefined;
+        content = assemble();
+      }
+
+      const minimalContent = compactionPart('minimal', () => {
+        const room = MINIMAL_REINJECT_BYTES - Buffer.byteLength(COMPACTION_CONTINUATION_RULE) - 2;
+        const taskText = headBytes(buildTask(Math.max(0, room - Buffer.byteLength(`${taskHeader}\n${taskFactsText}`) - 64)), room);
+        return `${taskText}\n\n${COMPACTION_CONTINUATION_RULE}`;
+      }) ?? COMPACTION_CONTINUATION_RULE;
       const meta: Record<string, unknown> = {
         ...(notes?.includedIds.length ? { items: notes.includedIds } : {}),
         ...(duplicates ? { duplicates: duplicates.items.map(item => item.id) } : {})
       };
-      const hasMemory = !!notes || !!exploration;
+      const hasMemory = !!(notes || exploration);
       const notice: AgentNotice = {
         customType: hasMemory ? 'memory' : 'host-reminder',
         kind: hasMemory ? 'memory' : 'reminder',
@@ -301,13 +377,14 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
       };
       return {
         notice,
+        minimalContent,
         commit: (messageId: string) => {
           // 只記實際寫進訊息的代號；空清單不記。
           if (notes?.includedIds.length) trace.event('memory.inject', { ...at, trigger: 'compaction', store: 'notes', items: notes.includedIds, message: messageId });
           if (exploration?.includedIds.length) trace.event('exploration.inject', { ...at, trigger: 'compaction', items: exploration.includedIds, message: messageId });
-          if (route && routeText) emitSkillInject(route, messageId);
+          if (route && routeContent) emitSkillInject(route, messageId);
           if (duplicates?.items.length) tracker.commitReminder(duplicates.items);
-          if (budgetText) budgetReminded = true;
+          if (budgetContent) budgetReminded = true;
         }
       };
     },

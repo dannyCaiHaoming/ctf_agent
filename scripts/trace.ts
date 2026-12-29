@@ -5,7 +5,7 @@
  *   npx tsx scripts/trace.ts <run 目錄> request <n>     第 n 次請求實際送出的內容與上下文變化
  *   npx tsx scripts/trace.ts <run 目錄> response <n>    第 n 次輸出
  *   npx tsx scripts/trace.ts <run 目錄> tool <call id>  參數、原始結果、處理後結果、模型實際收到的內容
- *   npx tsx scripts/trace.ts <run 目錄> memory|retrieval|exploration|compaction|handoff|omitted|stop
+ *   npx tsx scripts/trace.ts <run 目錄> memory|retrieval|exploration|compaction|cycles|handoff|omitted|stop
  */
 import { fileURLToPath } from 'node:url';
 import { resolve as resolvePath } from 'node:path';
@@ -150,6 +150,77 @@ export class RunView {
     }) : NONE;
   }
 
+  /**
+   * 每個完成壓縮週期的只讀摘要：一般請求數、重試、壓縮後首批與整段跨壓縮重複、筆記候選／入選／送達、
+   * 首個一般請求的輸入、首批後觀察量與用量回報數。失敗／取消與缺配對另列，不當成新週期邊界。
+   */
+  compactionCycles() {
+    const starts = this.of('compaction.start').map(e => this.full(e)!);
+    const ends = this.of('compaction.end').map(e => this.full(e)!);
+    const usageOf = (event: Record<string, unknown> | undefined): { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined => {
+      const usage = event?.usage;
+      return usage && typeof usage === 'object' && !Array.isArray(usage) && typeof (usage as { input?: unknown }).input === 'number'
+        ? usage as { input: number; output: number; cacheRead: number; cacheWrite: number } : undefined;
+    };
+    const completed = ends.filter(e => e.status === 'completed' && typeof e.cycle === 'number' && starts.some(s => s.session === e.session && s.cycle === e.cycle))
+      .sort((a, b) => (a.seq as number) - (b.seq as number));
+    const rows: Record<string, unknown>[] = [];
+    for (const end of completed) {
+      const session = end.session as string, start = starts.find(s => s.session === session && s.cycle === end.cycle)!;
+      const next = completed.find(e => e.session === session && (e.seq as number) > (end.seq as number));
+      const sessionEnd = this.of('session.end', { session })[0];
+      const intervalEnd = Math.min(next ? next.seq as number : Infinity, sessionEnd ? sessionEnd.seq as number : Infinity);
+      const inInterval = this.events.filter(e => e.session === session && (e.seq as number) > (end.seq as number) && (e.seq as number) < intervalEnd);
+      const turnRequests = inInterval.filter(e => e.type === 'model.request' && e.kind === 'turn');
+      const retries = turnRequests.filter(e => e.retryOf !== undefined).length;
+      const responses = turnRequests.map(e => this.events.find(x => x.type === 'model.response' && x.session === session && x.request === e.request));
+      const reported = responses.map(r => usageOf(r && this.full(r)!));
+      const usable = reported.filter((u): u is { input: number; output: number; cacheRead: number; cacheWrite: number } => u !== undefined);
+      const totals = usable.length ? {
+        input: usable.reduce((sum, u) => sum + u.input, 0), output: usable.reduce((sum, u) => sum + u.output, 0),
+        cacheRead: usable.reduce((sum, u) => sum + u.cacheRead, 0), cacheWrite: usable.reduce((sum, u) => sum + u.cacheWrite, 0)
+      } : 'unavailable';
+      const firstInput = responses.length ? (usageOf(responses[0] && this.full(responses[0])!)?.input ?? 'unavailable') : null;
+      const writes = this.events.filter(e => e.type === 'memory.write' && e.session === session && (e.seq as number) < (start.seq as number));
+      const active = new Set<string>();
+      for (const write of writes) {
+        const full = this.full(write)!;
+        if (typeof full.note === 'string') active.add(full.note);
+        for (const id of (Array.isArray(full.superseded) ? full.superseded : [])) if (typeof id === 'string') active.delete(id);
+      }
+      const injects = inInterval.filter(e => e.type === 'memory.inject' && e.trigger === 'compaction');
+      const includedIds = new Set<string>();
+      let deliveredNotes = 0;
+      for (const inject of injects) {
+        const items = Array.isArray(inject.items) ? inject.items.filter((id): id is string => typeof id === 'string') : [];
+        for (const id of items) includedIds.add(id);
+        if (typeof inject.message === 'string' && this.of('message.delivered', { message: inject.message }).length) deliveredNotes += items.length;
+      }
+      const firstRequestSeq = turnRequests.length ? turnRequests[0]!.seq as number : intervalEnd;
+      const notice = inInterval.find(e => e.type === 'message.sent' && (e.kind === 'memory' || e.kind === 'reminder') && (e.seq as number) < firstRequestSeq);
+      const reminderDelivered = notice ? this.of('message.delivered', { message: notice.message }).length > 0 : false;
+      const after = this.find('compaction.aftermath', { session, cycle: end.cycle });
+      rows.push({
+        session, cycle: end.cycle, status: 'completed', incomplete: this.trace.truncated && intervalEnd === Infinity,
+        turnRequests: turnRequests.length, retries, firstBatchCrossed: after?.crossedCompactionDuplicates ?? null, cycleCrossed: inInterval.filter(e => e.type === 'exploration.duplicate' && e.compaction === true).length,
+        activeBefore: active.size, included: includedIds.size, deliveredNotes, reminderDelivered,
+        firstInput, observedAfterFirstBatch: after?.observedTokens ?? null,
+        reportedUsage: `${usable.length}/${turnRequests.length}`, turnUsage: totals
+      });
+    }
+    for (const end of ends) {
+      if (end.status === 'completed' && typeof end.cycle === 'number' && starts.some(s => s.session === end.session && s.cycle === end.cycle)) continue;
+      rows.push({ session: end.session, cycle: end.cycle ?? null, status: end.status ?? 'failed', incomplete: true, turnRequests: null, retries: null, firstBatchCrossed: null, cycleCrossed: null,
+        activeBefore: null, included: null, deliveredNotes: null, reminderDelivered: null, firstInput: null, observedAfterFirstBatch: null, reportedUsage: null, turnUsage: null });
+    }
+    for (const start of starts) {
+      if (ends.some(e => e.session === start.session && e.cycle === start.cycle)) continue;
+      rows.push({ session: start.session, cycle: start.cycle ?? null, status: 'incomplete', incomplete: true, turnRequests: null, retries: null, firstBatchCrossed: null, cycleCrossed: null,
+        activeBefore: null, included: null, deliveredNotes: null, reminderDelivered: null, firstInput: null, observedAfterFirstBatch: null, reportedUsage: null, turnUsage: null });
+    }
+    return rows.length ? rows : NONE;
+  }
+
   handoffs() {
     const dispatches = this.of('handoff.dispatch');
     return dispatches.length ? dispatches.map(d => {
@@ -215,11 +286,11 @@ export class RunView {
 if (process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [directory, command = 'timeline', argument] = process.argv.slice(2);
   try {
-    if (!directory) throw new Error('用法：npx tsx scripts/trace.ts <run 目錄> [request|response <n> | tool <id> | memory | retrieval | exploration | compaction | handoff | omitted | stop]');
+    if (!directory) throw new Error('用法：npx tsx scripts/trace.ts <run 目錄> [request|response <n> | tool <id> | memory | retrieval | exploration | compaction | cycles | handoff | omitted | stop]');
     const view = RunView.open(directory);
     const views: Record<string, () => unknown> = {
       timeline: () => view.timeline().join('\n'), request: () => view.request(Number(argument)), response: () => view.response(Number(argument)), tool: () => view.tool(argument ?? ''),
-      memory: () => view.memory(), retrieval: () => view.retrieval(), exploration: () => view.exploration(), compaction: () => view.compactions(), handoff: () => view.handoffs(), omitted: () => view.omitted(), stop: () => view.stop()
+      memory: () => view.memory(), retrieval: () => view.retrieval(), exploration: () => view.exploration(), compaction: () => view.compactions(), cycles: () => view.compactionCycles(), handoff: () => view.handoffs(), omitted: () => view.omitted(), stop: () => view.stop()
     };
     if (!Object.hasOwn(views, command)) throw new Error(`未知指令 ${command}`);
     console.log(text(views[command]!()));
