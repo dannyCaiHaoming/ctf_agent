@@ -192,6 +192,17 @@ describe('ActionTracker', () => {
     expect(tracker.writtenPaths().has('work/solve.py')).toBe(true);
   });
 
+  it('moves a rewritten path to the end of writtenFiles without changing its fingerprint rules', () => {
+    const tracker = new ActionTracker();
+    tracker.ingest([writeRecord('work/a.py', '1', 'hash-a1'), writeRecord('work/b.py', '1', 'hash-b1'), writeRecord('work/c.py', '1', 'hash-c1')]);
+    tracker.ingest([writeRecord('work/a.py', '2', 'hash-a2')]);
+    expect([...tracker.writtenFiles().keys()]).toEqual(['work/b.py', 'work/c.py', 'work/a.py']);
+    expect(tracker.writtenFingerprint()).toBe('work/a.py:hash-a2,work/b.py:hash-b1,work/c.py:hash-c1');
+    // 失敗的寫入不改變順序。
+    tracker.ingest([{ ...writeRecord('work/b.py', '3', 'hash-b3'), isError: true }]);
+    expect([...tracker.writtenFiles().keys()]).toEqual(['work/b.py', 'work/c.py', 'work/a.py']);
+  });
+
   it('normalizes workspace read cursor (empty vs 0), tracks from-start rereads and ignores failures', () => {
     const tracker = new ActionTracker();
     const value = { path: 'materials/numbers.txt', size: 3, text: '1 2', offset: 0, nextCursor: null, done: true };

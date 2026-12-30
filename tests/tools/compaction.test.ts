@@ -4,7 +4,7 @@ import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { describe, expect, it } from 'vitest';
 import {
   buildCtfCompactionPrompt, classifyCompactionAction, COMPACTION_CONTINUATION_RULE, computeCompactionSettings, EMPTY_SNAPSHOT, formatCompactionHostSnapshot,
-  formatEvidenceLine, formatNotesForCompaction, formatReinjectHostState, headBytes, reinjectBudget, sortNotesByPriority, validateCompactionResponse, estimateTextTokens, REINJECT_HOST_STATE_MAX_BYTES,
+  formatEvidenceLine, formatNotesForCompaction, formatReinjectHostState, headBytes, reinjectBudget, serializeForCtfSummary, sortNotesByPriority, validateCompactionResponse, estimateTextTokens, REINJECT_HOST_STATE_MAX_BYTES,
   type CompactionHostSnapshot, type CompactionPromptInput
 } from '../../apps/launcher/src/compaction.js';
 import { Experience, Notes } from '../../apps/launcher/src/memory.js';
@@ -353,8 +353,83 @@ describe('reinjectBudget 與 formatReinjectHostState', () => {
     expect(text).not.toContain('art-2');
     expect(text).toContain('job-1');
     expect(text).toContain('不得重發');
-    expect(text).toContain('work/f9.txt');
-    expect(text).not.toContain('work/f10.txt');
+    expect(text).toContain('work/f14.txt');
+    expect(text).not.toContain('work/f4.txt');
     expect(formatReinjectHostState({ publications: [], runningJobs: [], submission: { unknown: false, inFlight: true }, writtenFiles: [] })).toContain('進行中的提交');
+  });
+
+  it('已寫檔最新在前最多 10 筆；超過 512 bytes 時整條取捨，不截出半個路徑', () => {
+    const only = (writtenFiles: string[]) => formatReinjectHostState({ publications: [], runningJobs: [], writtenFiles });
+    const long = Array.from({ length: 10 }, (_, i) => `work/${'d'.repeat(90)}-${i}.txt`);
+    const text = only(long), [title, line, ...rest] = text.slice('宿主狀態：\n'.length).split('\n');
+    expect([title, rest]).toEqual(['已寫入的檔案：', []]);
+    expect(line!.slice('- '.length).split('、')).toEqual(long.slice(-4).reverse());
+    expect(Buffer.byteLength(`${title}\n${line}`)).toBeLessThanOrEqual(512);
+    expect(only(Array.from({ length: 12 }, (_, i) => `work/f${i}.txt`)))
+      .toBe(`宿主狀態：\n已寫入的檔案：\n- ${[11, 10, 9, 8, 7, 6, 5, 4, 3, 2].map(i => `work/f${i}.txt`).join('、')}`);
+    // 最新一筆本身就超過上限：略過整段，不留半截路徑，也不往舊的找。
+    expect(only(['work/a.txt', `work/${'x'.repeat(600)}.txt`])).toBe('');
+  });
+});
+
+describe('摘要輸入、length 重試與極小空間', () => {
+  const result = (id: string, content: string, over: { toolName?: string; isError?: boolean } = {}): AgentMessage =>
+    ({ role: 'toolResult', toolCallId: id, toolName: over.toolName ?? 'ctf_job_run', content: [{ type: 'text', text: content }, { type: 'image', data: 'aW1n', mimeType: 'image/png' }], isError: over.isError ?? false, timestamp: 1 });
+
+  it('serializeForCtfSummary：忽略 system、思考與圖片，工具結果帶名稱與 toolCallId，長結果保留頭尾', () => {
+    const text = serializeForCtfSummary([
+      { role: 'system', content: 'SYSTEM-MARK', timestamp: 1 },
+      { role: 'user', content: [{ type: 'text', text: 'USER-MARK' }, { type: 'image', data: 'aW1n', mimeType: 'image/png' }], timestamp: 1 },
+      reply({ content: [{ type: 'thinking', thinking: 'THINK-MARK' }, { type: 'text', text: 'SAY-MARK' }, { type: 'toolCall', id: 'call_7', name: 'ctf_job_run', arguments: { probes: [{ name: 'p', argv: ['true'] }] } }] }),
+      result('call_7', `HEAD-MARK${'a'.repeat(5_000)}TAIL-MARK`),
+      result('call_8', 'denied: job handle', { toolName: 'ctf_job_read', isError: true }),
+      custom(`CUSTOM-MARK${'c'.repeat(3_000)}END-CUSTOM`)
+    ]);
+    expect(text.split('\n\n')).toEqual([
+      '[User]: USER-MARK',
+      '[Assistant]: SAY-MARK',
+      '[Assistant tool calls]: ctf_job_run({"probes":[{"name":"p","argv":["true"]}]})',
+      `[Tool result ctf_job_run id=call_7]: HEAD-MARK${'a'.repeat(1_591)}\n[... 1018 chars omitted ...]\n${'a'.repeat(2_391)}TAIL-MARK`,
+      '[Tool result ctf_job_read id=call_8 [error]]: denied: job handle',
+      `[User]: CUSTOM-MARK${'c'.repeat(1_989)}\n[... 1021 more characters truncated]`
+    ]);
+    for (const hidden of ['SYSTEM-MARK', 'THINK-MARK', 'aW1n', 'END-CUSTOM']) expect(text).not.toContain(hidden);
+    // 剛好 4000 字元不裁；切點落在代理對中間時整個字元讓出。
+    expect(serializeForCtfSummary([result('call_1', 'z'.repeat(4_000))])).toContain(`: ${'z'.repeat(4_000)}`);
+    const emoji = serializeForCtfSummary([result('call_2', `${'a'.repeat(1_599)}😀${'b'.repeat(5_000)}😀${'c'.repeat(2_399)}`)]);
+    expect(emoji).toContain(`: ${'a'.repeat(1_599)}\n[... `);
+    expect(emoji.endsWith(`...]\n${'c'.repeat(2_399)}`)).toBe(true);
+    expect(emoji).not.toMatch(/\p{Surrogate}/u);
+  });
+
+  it('摘要請求經由同一序列化：長工具結果尾端與 toolCallId 進得去', () => {
+    const built = prompt({ messagesToSummarize: [result('call_9', `${'a'.repeat(9_000)}EXIT-STATUS-TAIL`)] })!;
+    expect(block(built.userPrompt, 'earlier-conversation')).toContain('[Tool result ctf_job_run id=call_9]: ');
+    expect(built.userPrompt).toContain('EXIT-STATUS-TAIL');
+  });
+
+  it('length 重試只把軟目標降半（至少 512、不高於原目標），輸出上限不變', () => {
+    const large = { modelMaxTokens: 64_000, contextWindow: 384_000 };
+    const first = prompt(large)!, retry = prompt({ ...large, retryAfterLength: true })!;
+    expect(first.systemPrompt).toContain('以約 6000 tokens 為軟目標');
+    expect(retry.systemPrompt).toContain('以約 3000 tokens 為軟目標');
+    expect(retry.userPrompt).toContain('前一次摘要因長度截斷，這次限 16384 tokens 內，請精簡敘述至約 3000 tokens。');
+    expect(retry.maxTokens).toBe(first.maxTokens);
+    expect(prompt({ modelMaxTokens: 4_096, retryAfterLength: true })!.systemPrompt).toContain('以約 1228 tokens 為軟目標');
+    expect(prompt({ modelMaxTokens: 300, retryAfterLength: true })!.systemPrompt).toContain('以約 180 tokens 為軟目標');
+  });
+
+  it('formatEvidenceLine 極小上限不超出、不切半截證據代號', () => {
+    const body = 'y'.repeat(200);
+    // 50 bytes：前綴剩不到一個省略號的空間，只留整個前綴；連前綴都放不下就只留行首。
+    expect(formatEvidenceLine('- exp-1 [inconclusive]', ['work/http/response-1.bin'], body, 50)).toBe('- exp-1 [inconclusive]（證據：另略 1 項）');
+    expect(formatEvidenceLine('- exp-12 [inconclusive]', Array.from({ length: 16 }, (_, i) => `call_${i}_1`), body, 50)).toBe('- exp-12 [inconclusive]');
+    const refs = ['call_1_1', 'job-77'];
+    for (let maxBytes = 0; maxBytes <= 120; maxBytes++) {
+      const line = formatEvidenceLine('- note-1 [fact]', refs, body, maxBytes);
+      expect(Buffer.byteLength(line), `${maxBytes}`).toBeLessThanOrEqual(maxBytes);
+      for (const ref of refs) expect(line.includes(ref.slice(0, 3)), `${maxBytes} ${line}`).toBe(line.includes(ref));
+      expect(line).not.toContain('\uFFFD');
+    }
   });
 });

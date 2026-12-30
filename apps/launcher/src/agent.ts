@@ -338,9 +338,10 @@ export async function openAgent(options: AgentOptions): Promise<Agent> {
           // 重注本身可能讓小視窗壓縮完立刻又超門檻；以實際 projection 加估算的 notice tokens 檢查，不足就改送最小重注。
           if (projected !== undefined && projected + Math.ceil(Buffer.byteLength(built.notice.content, 'utf8') / 3) > limit) {
             hookError('compaction.headroom', `projected ${projected} + notice exceeds ${limit}`);
+            // 最小重注只有任務與續做原則，不含筆記或探索，一律記為提醒，不沿用完整重注的 memory 類型。
             const content = built.minimalContent ?? built.notice.content;
-            track(built.notice.kind, content, { headroom: 'minimal' });
-            pi.sendMessage({ customType: built.notice.customType, content, display: false }, { deliverAs: 'steer' });
+            track('reminder', content, { headroom: 'minimal' });
+            pi.sendMessage({ customType: 'host-reminder', content, display: false }, { deliverAs: 'steer' });
             return;
           }
           const messageId = track(built.notice.kind, built.notice.content, built.notice.meta);

@@ -213,21 +213,27 @@ function jobTools(s: Services, b: SessionBinding, verification?: Verification): 
         timeout_ms: opt(int(1, 600_000)), ...(async ? { wait_ms: opt(int(0, 30_000)) } : {})
       }),
       description: `Run one program in the isolated tool environment; cwd is ${cwd}. No network and no shell: use ["sh","-c","..."] for one. $CTF_WORK is writable; $CTF_MATERIALS, $CTF_PUBLISHED and $CTF_CALLBACKS are read-only. The number of jobs is limited, so batch steps into one script.` +
-        (verification ? '' : ' Give probes: 1-16 named argv run in one job (a single probe is still an array of length 1). Set parallel:true to run up to 4 probes concurrently; output is written to the job streams in probe order with host markers, and each probe summary reports exit code, timedOut, bytes and stdout/stderr sha256; timeout_ms applies per probe.') +
+        (verification ? '' : ' Give probes: 1-16 named argv run in one job (a single probe is still an array of length 1). Set parallel:true to run up to 4 probes concurrently; output is written to the job streams in probe order with host markers, and each probe summary reports exit code, timedOut, bytes and stdout/stderr sha256; timeout_ms applies per probe.' +
+          ' With more than one probe, each summary also has a short stdoutExcerpt/stderrExcerpt preview of its non-empty streams and its stdoutOffset/stderrOffset in the job streams; while a job stream has not been truncated at the 1 MiB cap, such an offset works as the ctf_job_read cursor for that probe.') +
         ' The reply holds short excerpts; read full output with ctf_job_read.' +
         (async ? ' With wait_ms the call may return a running handle for ctf_job_read or ctf_job_cancel.' : '') +
         (s.hasToolImage ? ` Installed tools are listed in ${TOOL_INVENTORY_PATH}; nothing can be installed.${s.toolImageSummary ? `\n${s.toolImageSummary}` : ''}` : ''),
       run: async (args, call) => {
+        // 額度已滿時直接拒單，不為注定被拒的呼叫啟動新容器；實際扣額度在 JobManager 通過全部前檢之後（beforeStart）。
+        if (s.budget.remaining().jobs <= 0) throw new BudgetExceeded('maxToolJobs');
         if (!verification) {
           const probes = args.probes as Array<{ name?: unknown }>;
           if (probes.some(p => typeof p?.name !== 'string' || !p.name.trim()) || new Set(probes.map(p => p.name)).size !== probes.length) {
             throw new ToolRefused('arguments. probes names must be non-empty and unique');
           }
-          s.trace.event('job.probes', { session: b.session, role: b.role, challenge: b.state.challenge.id, toolCallId: call.id, probes: probes.length, parallel: args.parallel === true });
         }
-        s.budget.admitJob();
+        // 只有準入的 job 才扣額度、記 job.probes；容量、參數或容器失敗的拒單不算。
+        const beforeStart = () => {
+          s.budget.admitJob();
+          if (!verification) s.trace.event('job.probes', { session: b.session, role: b.role, challenge: b.state.challenge.id, toolCallId: call.id, probes: (args.probes as unknown[]).length, parallel: args.parallel === true });
+        };
         const start = async (target: JobBinding) => {
-          const started = await s.jobs.run(target, args, { signal: call.signal, deadline: s.budget.deadline, onRegistered: () => {} });
+          const started = await s.jobs.run(target, args, { signal: call.signal, deadline: s.budget.deadline, onRegistered: () => {}, beforeStart });
           return async && args.wait_ms !== undefined ? started : s.jobs.waitSettled(target, started.job);
         };
         const value = verification ? await s.candidates.runVerificationJob(verification, binding, args.argv, start) : await start(binding);
@@ -259,7 +265,7 @@ function jobTools(s: Services, b: SessionBinding, verification?: Verification): 
         return { value, ...(value.state === 'running' ? { complete: false } : facts(value)), ...(audit ? { audit } : {}) };
       } },
     { name: 'ctf_job_read', parameters: obj({ job: uuid, stream, cursor: opt(str()) }),
-      description: 'Read one base64 page of a job stream. Pass nextCursor unchanged until it is null.',
+      description: 'Read one base64 page of a job stream. cursor takes the previous nextCursor (pass it unchanged until it is null) or, while the stream has not been truncated, a probe summary stdoutOffset/stderrOffset.',
       run: async args => { const value = s.jobs.read(binding, args); return { value, truncated: value.truncated, complete: value.done && !value.truncated }; } },
     { name: 'ctf_job_cancel', parameters: obj({ job: uuid }), description: 'Stop one of your running jobs.',
       run: async args => { const value = await s.jobs.cancel(binding, args.job); return { value, ...facts(value) }; } }

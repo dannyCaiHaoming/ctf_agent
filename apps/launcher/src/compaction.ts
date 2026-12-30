@@ -4,7 +4,7 @@
  */
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { contentText, type AssistantMessage, type ImageContent, type TextContent } from '@earendil-works/pi-ai';
-import { convertToLlm, serializeConversation } from '@earendil-works/pi-coding-agent';
+import { convertToLlm } from '@earendil-works/pi-coding-agent';
 
 export const COMPACTION_POLICY = {
   /**
@@ -19,7 +19,9 @@ export const COMPACTION_POLICY = {
   summaryMaxTokens: 16_384, summarySoftTargetTokens: 6_000,
   /** 摘要請求的輸入上限：扣掉輸出預留後取 85%，以 token 計（見 estimateTextTokens）。 */
   outputReserveRatio: 0.25, minOutputReserveTokens: 1_024, inputSafetyRatio: 0.85, minInputTokens: 1_024,
-  hostSnapshotMaxBytes: 8 * 1024, notesReinjectMaxBytes: 6 * 1024, taskStatementMaxBytes: 8 * 1024, customMessageMaxChars: 2_000
+  hostSnapshotMaxBytes: 8 * 1024, notesReinjectMaxBytes: 6 * 1024, taskStatementMaxBytes: 8 * 1024, customMessageMaxChars: 2_000,
+  /** 摘要輸入裡單筆工具結果的字元上限；超過時保留頭尾（見 serializeForCtfSummary）。 */
+  summaryToolResultMaxChars: 4_000
 } as const;
 
 /**
@@ -146,7 +148,12 @@ export function formatEvidenceLine(head: string, evidence: readonly string[], bo
   const line = `${head}${evidenceSegment(evidence, Infinity)} ${body}`;
   if (Buffer.byteLength(line) <= maxBytes) return line;
   const prefix = `${head}${evidenceSegment(evidence, Math.floor(maxBytes / 2))} `, room = maxBytes - Buffer.byteLength(prefix);
-  return Buffer.byteLength(body) <= room ? `${prefix}${body}` : `${prefix}${headBytes(body, room - Buffer.byteLength('…'))}…`;
+  if (Buffer.byteLength(body) <= room) return `${prefix}${body}`;
+  const ellipsis = Buffer.byteLength('…');
+  if (room > ellipsis) return `${prefix}${headBytes(body, room - ellipsis)}…`;
+  // 空間小到放不下正文：整個前綴放得下就只留前綴，否則只留行首；證據代號只整個列出或整個略去，絕不截半。
+  const prefixOnly = prefix.trimEnd();
+  return Buffer.byteLength(prefixOnly) <= maxBytes ? prefixOnly : headBytes(head, maxBytes);
 }
 
 /** 探索紀錄的正文；摘要輸入與壓縮後重注共用。 */
@@ -257,7 +264,15 @@ export function formatReinjectHostState(state: ReinjectHostState): string {
   if (state.runningJobs.length) section('執行中的 job（可用 ctf_job_read 讀取）：', [`- ${state.runningJobs.slice(0, 8).join('、')}`], 256);
   if (state.submission?.unknown) section('提交狀態：', ['- 有結果未知的提交，不得重發；先確認宿主紀錄或依原 intent 查詢。'], 256);
   else if (state.submission?.inFlight) section('提交狀態：', ['- 有進行中的提交，先等結果，不得重發。'], 256);
-  section('已寫入的檔案：', state.writtenFiles.length ? [`- ${state.writtenFiles.slice(0, 10).join('、')}`] : [], 512);
+  // writtenFiles 依寫入先後排列：最新的排前面，整條路徑取捨到 512 bytes 為止；放不下就停，不截出半個路徑。
+  const header = '已寫入的檔案：\n- ';
+  let files = '';
+  for (const path of [...state.writtenFiles].reverse().slice(0, 10)) {
+    const next = files ? `${files}、${path}` : path;
+    if (Buffer.byteLength(`${header}${next}`) > 512) break;
+    files = next;
+  }
+  if (files) sections.push(`${header}${files}`);
   return sections.length ? headBytes(`宿主狀態：\n${sections.join('\n')}`, REINJECT_HOST_STATE_MAX_BYTES) : '';
 }
 
@@ -326,6 +341,19 @@ const SUMMARY_TEMPLATE = `請依下列固定欄名輸出摘要，英文標題照
 
 /** 以字元數截斷，不留下半個代理對。 */
 const headChars = (text: string, max: number) => /[\uD800-\uDBFF]/.test(text.charAt(max - 1)) ? text.slice(0, max - 1) : text.slice(0, max);
+/** 取尾端 `max` 個字元，不從代理對中間開始。 */
+const tailChars = (text: string, max: number) => {
+  const start = Math.max(0, text.length - max);
+  return text.slice(/[\uDC00-\uDFFF]/.test(text.charAt(start)) ? start + 1 : start);
+};
+
+/** 超過上限的工具結果保留前 40% 與後 60%：尾端的錯誤訊息、狀態碼與結論不能在進摘要前就丟掉。 */
+function clipToolResult(text: string): string {
+  const max = COMPACTION_POLICY.summaryToolResultMaxChars;
+  if (text.length <= max) return text;
+  const headMax = Math.floor(max * 0.4), head = headChars(text, headMax), tail = tailChars(text, max - headMax);
+  return `${head}\n[... ${text.length - head.length - tail.length} chars omitted ...]\n${tail}`;
+}
 
 /** 宿主注入（Skill 參考、筆記重注等）可能很長，摘要只需要開頭。回傳淺拷貝，session 紀錄不變。 */
 function clipCustom(message: AgentMessage): AgentMessage {
@@ -348,6 +376,28 @@ function clipCustom(message: AgentMessage): AgentMessage {
   return { ...message, content };
 }
 
+/**
+ * 摘要輸入裡的對話紀錄。與 Pi 的 serializeConversation 不同：工具結果帶工具名與 toolCallId 供摘要引用，長結果留頭尾
+ * 而不是只留開頭。系統提示另由摘要 prompt 處理；思考內容與圖片不輸出。
+ */
+export function serializeForCtfSummary(messages: readonly AgentMessage[]): string {
+  const parts: string[] = [];
+  for (const message of convertToLlm(messages.map(clipCustom))) {
+    if (message.role === 'user') {
+      const text = contentText(message.content, '');
+      if (text) parts.push(`[User]: ${text}`);
+    } else if (message.role === 'assistant') {
+      if (message.content.some(block => block.type === 'text')) parts.push(`[Assistant]: ${contentText(message.content)}`);
+      const calls = message.content.flatMap(block => block.type === 'toolCall' ? [`${block.name}(${JSON.stringify(block.arguments)})`] : []);
+      if (calls.length) parts.push(`[Assistant tool calls]: ${calls.join('; ')}`);
+    } else if (message.role === 'toolResult') {
+      const text = contentText(message.content, '');
+      if (text) parts.push(`[Tool result ${message.toolName} id=${message.toolCallId}${message.isError ? ' [error]' : ''}]: ${clipToolResult(text)}`);
+    }
+  }
+  return parts.join('\n\n');
+}
+
 const tagged = (tag: string, body: string) => body ? `<${tag}>\n${body}\n</${tag}>` : '';
 
 /**
@@ -357,19 +407,20 @@ const tagged = (tag: string, body: string) => body ? `<${tag}>\n${body}\n</${tag
 export function buildCtfCompactionPrompt(input: CompactionPromptInput): CompactionPrompt | undefined {
   const p = COMPACTION_POLICY;
   const maxTokens = Math.min(Math.max(1, Math.floor(input.modelMaxTokens)), p.summaryMaxTokens);
-  const softTarget = Math.max(1, Math.min(p.summarySoftTargetTokens, Math.floor(maxTokens * 0.6)));
+  const baseSoftTarget = Math.max(1, Math.min(p.summarySoftTargetTokens, Math.floor(maxTokens * 0.6)));
+  // length 重試只調降軟目標（至少 512，但不高於原目標）；輸入預算不縮，避免小視窗失去重試機會或丟掉輸入。
+  const softTarget = input.retryAfterLength ? Math.min(baseSoftTarget, Math.max(512, Math.floor(baseSoftTarget * 0.5))) : baseSoftTarget;
   const outputReserve = Math.min(maxTokens, Math.max(p.minOutputReserveTokens, Math.floor(input.contextWindow * p.outputReserveRatio)));
   const inputBudget = Math.max(p.minInputTokens, Math.floor((input.contextWindow - outputReserve) * p.inputSafetyRatio));
 
-  const serialize = (messages: readonly AgentMessage[]) => serializeConversation(convertToLlm(messages.map(clipCustom)));
-  const conversation = [tagged('earlier-conversation', serialize(input.messagesToSummarize)), tagged('current-turn-prefix', serialize(input.turnPrefixMessages))].filter(Boolean).join('\n\n');
+  const conversation = [tagged('earlier-conversation', serializeForCtfSummary(input.messagesToSummarize)), tagged('current-turn-prefix', serializeForCtfSummary(input.turnPrefixMessages))].filter(Boolean).join('\n\n');
   const hostState = formatCompactionHostSnapshot(input.snapshot);
   const instructions = [
     SUMMARY_TEMPLATE,
     '較新的訊息會原樣接在摘要之後，不必重述，也不要推測。',
     ...(input.isSplitTurn ? ['<current-turn-prefix> 是目前這一輪較早的部分，這一輪還沒結束。'] : []),
     ...(input.previousSummary ? ['<previous-summary> 是先前的摘要：在它之上增量更新，保留仍有效的事實、已否定項與精確代號。'] : []),
-    ...(input.retryAfterLength ? [`前一次摘要因長度截斷，這次限 ${maxTokens} tokens 內。`] : [])
+    ...(input.retryAfterLength ? [`前一次摘要因長度截斷，這次限 ${maxTokens} tokens 內，請精簡敘述至約 ${softTarget} tokens。`] : [])
   ].join('\n');
   const render = (history: string) => [
     tagged('task', input.snapshot.task || '（未提供）'),

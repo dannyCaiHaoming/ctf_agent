@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { JOB_OUTPUT_LIMIT, JOB_PAGE_BYTES, JobManager, JobRefused, ToolContainers, type JobBinding } from '../../apps/launcher/src/job-tools.js';
 import { useTempCleanup } from '../helpers/temp-cleanup.js';
@@ -499,5 +499,173 @@ describe('job.run probes', { timeout: 25_000 }, () => {
     expect(terminal.probes[0]).toMatchObject({ name: 'fast', exitCode: 0, timedOut: false, stdoutBytes: 4, stdoutSha256: sha('done') });
     expect(terminal.probes[1]).toMatchObject({ name: 'slow', timedOut: true });
     expect(terminal.probes[2]).toMatchObject({ name: 'after', exitCode: 0, timedOut: false, stdoutBytes: 5, stdoutSha256: sha('after') });
+  });
+
+  const node = (script: string) => [process.execPath, '-e', script];
+  const settle = async (manager: JobManager, b: JobBinding, args: Record<string, unknown>) => {
+    const started = await manager.run(b, { wait_ms: 10_000, ...args });
+    return await manager.waitSettled(b, started.job) as any;
+  };
+  const pidFrom = (b: JobBinding, file: string) => Number(readFileSync(join(b.workDir, file), 'utf8'));
+
+  it('a single probe over the capture limit is reported truncated and incomplete', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-truncated');
+    const terminal = await settle(manager, b, { wait_ms: 20_000, probes: [{ name: 'big', argv: node('process.stdout.write(Buffer.alloc(1153434, 97))') }] });
+    expect(terminal).toMatchObject({ state: 'exited', exitCode: 0 });
+    expect(terminal.excerpts.stdout).toMatchObject({ truncated: true, capturedLength: JOB_OUTPUT_LIMIT });
+    expect(manager.terminalStreams(b, terminal.job)).toMatchObject({ stdout: { bytes: JOB_OUTPUT_LIMIT, truncated: true, complete: false }, stderr: { truncated: false, complete: true } });
+    expect(manager.outputSnapshot(b, terminal.job, 'stdout').complete).toBe(false);
+  });
+
+  it('a probe that could not start does not hide another probe whose pipes never reach EOF', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-held-pipe');
+    temp.register(() => { try { process.kill(pidFrom(b, 'held.pid'), 'SIGKILL'); } catch { /* 已結束 */ } });
+    // 子行程脫離行程組（寫出 pid 代表 setsid 已生效）後仍持有 stdout／stderr。
+    const held = "setsid sh -c 'echo $$ > held.tmp && mv held.tmp held.pid; exec sleep 5' & while [ ! -f held.pid ]; do sleep 0.02; done; echo held";
+    const terminal = await settle(manager, b, { probes: [{ name: 'missing', argv: ['ctf-probe-no-such-program'] }, { name: 'held', argv: ['sh', '-c', held] }] });
+    expect(terminal).toMatchObject({ state: 'failed_to_start', reapIncomplete: false });
+    expect(terminal.probes[1]).toMatchObject({ name: 'held', exitCode: 0, timedOut: false, stdoutBytes: 5 });
+    expect(manager.terminalStreams(b, terminal.job)).toMatchObject({ stdout: { truncated: false, complete: false }, stderr: { complete: false } });
+    expect(manager.outputSnapshot(b, terminal.job, 'stdout').complete).toBe(false);
+  });
+
+  it('reaps a background child left by a successful probe instead of waiting for the timeout', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-orphan'), at = Date.now();
+    const terminal = await settle(manager, b, { timeout_ms: 20_000, probes: [{ name: 'bg', argv: ['sh', '-c', 'sleep 30 & echo $! > bg.pid; echo hi'] }] });
+    expect(Date.now() - at).toBeLessThan(5_000);
+    expect(terminal).toMatchObject({ state: 'exited', exitCode: 0, reapIncomplete: false });
+    expect(terminal.probes[0]).toMatchObject({ exitCode: 0, timedOut: false, stdoutBytes: 3 });
+    expect(await waitGone(pidFrom(b, 'bg.pid'))).toBe(true);
+    expect(manager.terminalStreams(b, terminal.job)).toMatchObject({ stdout: { complete: true }, stderr: { complete: true } });
+  });
+
+  it('adds bounded per-probe previews only for multiple probes, and offsets work as read cursors', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-excerpts');
+    const terminal = await settle(manager, b, { probes: [
+      { name: 'boundary', argv: node("process.stdout.write('a'.repeat(511) + '中尾')") },
+      { name: 'binary', argv: node("process.stdout.write(Buffer.alloc(2000, 255));process.stderr.write('warn')") },
+      { name: 'quiet', argv: ['true'] }
+    ] });
+    expect(terminal.probes[0].stdoutExcerpt).toEqual({ encoding: 'utf8', data: 'a'.repeat(511), previewOmitted: true });
+    expect(terminal.probes[0]).not.toHaveProperty('stderrExcerpt');
+    expect(terminal.probes[1].stdoutExcerpt).toEqual({ encoding: 'base64', data: Buffer.alloc(384, 255).toString('base64'), previewOmitted: true });
+    expect(terminal.probes[1].stderrExcerpt).toEqual({ encoding: 'utf8', data: 'warn', previewOmitted: false });
+    expect(terminal.probes[2]).not.toHaveProperty('stdoutExcerpt');
+    expect(terminal.probes[2]).not.toHaveProperty('stderrExcerpt');
+    const page = manager.read(b, { job: terminal.job, stream: 'stderr', cursor: String(terminal.probes[1].stderrOffset) });
+    expect(Buffer.from(page.data, 'base64').toString('utf8').startsWith('warn\n=== probe binary exit=0 ===\n')).toBe(true);
+
+    const solo = await settle(manager, binding('probes-excerpts-solo'), { probes: [{ name: 'solo', argv: node("process.stdout.write('only')") }] });
+    expect(solo.probes[0]).not.toHaveProperty('stdoutExcerpt');
+    expect(solo.excerpts.stdout.data).toBe('only');
+  });
+
+  it('job exitCode and signal come from the last started probe in input order, whatever finishes first', async () => {
+    const manager = new JobManager({ jobsRoot });
+    const run = (session: string, probes: { name: string; argv: string[] }[], timeout_ms = 20_000) =>
+      settle(manager, binding(session), { parallel: true, timeout_ms, probes });
+    const sh = (name: string, script: string) => ({ name, argv: ['sh', '-c', script] });
+    expect(await run('order-exit', [sh('a', 'sleep 0.3; exit 3'), sh('b', 'exit 5')])).toMatchObject({ exitCode: 5, signal: null });
+    expect(await run('order-signal', [sh('a', 'sleep 0.3'), sh('b', 'kill -TERM $$')])).toMatchObject({ state: 'exited', exitCode: null, signal: 'SIGTERM' });
+    expect(await run('order-timeout', [sh('a', 'true'), { name: 'b', argv: ['sleep', '30'] }], 500)).toMatchObject({ state: 'timed_out', exitCode: null, signal: 'SIGTERM' });
+    expect(await run('order-missing', [sh('a', 'exit 2'), { name: 'b', argv: ['ctf-probe-no-such-program'] }])).toMatchObject({ state: 'failed_to_start', exitCode: 2, signal: null });
+  });
+
+  it('beforeStart runs once after every check, before anything is created; refusals never call it', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('before-start'), dir = join(jobsRoot, b.sessionId);
+    const ok = { name: 'a', argv: ['true'] };
+    let calls = 0;
+    const operation = (beforeStart: () => void) => ({ signal: new AbortController().signal, deadline: Date.now() + 60_000, onRegistered: () => {}, beforeStart });
+    const counting = operation(() => { calls++; });
+    await expect(manager.run(b, { probes: [] }, counting)).rejects.toMatchObject({ code: 'probes' });
+    await expect(manager.run(b, { probes: [{ name: 'a', argv: [] }] }, counting)).rejects.toMatchObject({ code: 'argv' });
+    await expect(manager.run(b, { argv: [] }, counting)).rejects.toMatchObject({ code: 'argv' });
+    await expect(manager.run({ ...b, workDir: join(root, 'absent') }, { probes: [ok] }, counting)).rejects.toMatchObject({ code: 'workdir' });
+    const base = mkdtempSync(join(root, 'docker-refuse-')), fake = join(base, 'docker');
+    writeFileSync(fake, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const refusing = new JobManager({ jobsRoot, containers: new ToolContainers({ image: 'img', prefix: 'ctf-refuse', docker: fake }) });
+    await expect(refusing.run(b, { probes: [ok] }, counting)).rejects.toMatchObject({ code: 'tool container' });
+    await manager.run(b, { argv: ['sleep', '30'], wait_ms: 0 });
+    await manager.run(b, { argv: ['sleep', '30'], wait_ms: 0 });
+    for (const args of [{ probes: [ok] }, { argv: ['true'] }]) await expect(manager.run(b, args, counting)).rejects.toMatchObject({ code: 'session job limit' });
+    expect(calls).toBe(0);
+    await manager.cancelAll();
+
+    const entries = () => readdirSync(dir).length;
+    for (const args of [{ probes: [ok] }, { argv: ['true'] }]) {
+      const before = entries(), seen: number[] = [];
+      await expect(manager.run(b, args, operation(() => { throw new Error('not admitted'); }))).rejects.toThrow('not admitted');
+      expect(entries()).toBe(before);
+      const started = await manager.run(b, args, operation(() => { seen.push(entries()); }));
+      await manager.waitSettled(b, started.job);
+      expect([seen, entries()]).toEqual([[before], before + 1]);
+    }
+    expect(manager.running()).toEqual([]);
+  });
+
+  it('an unexpected reap error settles the job as incomplete and still ends the process group', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-reap-error');
+    vi.spyOn(JobManager.prototype as unknown as { killHostProbe: () => Promise<boolean> }, 'killHostProbe').mockRejectedValueOnce(new Error('synthetic reap failure'));
+    const terminal = await settle(manager, b, { probes: [{ name: 'bg', argv: ['sh', '-c', 'sleep 30 & echo $! > bg.pid; echo x'] }] });
+    expect(terminal).toMatchObject({ state: 'failed_to_start', reapIncomplete: false });
+    expect(manager.terminalStreams(b, terminal.job)).toMatchObject({ stdout: { complete: false }, stderr: { complete: false } });
+    expect(await waitGone(pidFrom(b, 'bg.pid'))).toBe(true);
+  });
+
+  /**
+   * 模擬 docker 的 pid 檔狀態：`run` 只回成功；`exec` 在本機以 /bin/sh 執行真正的 prologue 與收尾指令，
+   * 只把 /tmp/ctf-jobs 改寫到本案例目錄。行程群組、pid 檔與缺指令標記的行為因此與容器內一致。
+   */
+  function statefulDocker() {
+    const base = mkdtempSync(join(root, 'docker-state-')), state = join(base, 'ctf-jobs'), fake = join(base, 'docker');
+    writeFileSync(fake, `#!/bin/sh
+swap() { printf '%s' "$1" | sed 's#/tmp/ctf-jobs#${state}#g'; }
+[ "$1" = exec ] || exit 0
+shift
+if [ "$1" = -w ]; then
+  cd "$2" || exit 125
+  shift 3
+  i=0; n=$#; prev=
+  while [ "$i" -lt "$n" ]; do
+    arg=$1; shift
+    if [ "$prev" = -c ]; then arg=$(swap "$arg"); prev=; else prev=$arg; fi
+    set -- "$@" "$arg"
+    i=$((i + 1))
+  done
+  exec "$@"
+fi
+shift
+exec /bin/sh -c "$(swap "$3")"
+`, { mode: 0o755 });
+    const containers = new ToolContainers({ image: 'img', prefix: 'ctf-state', docker: fake });
+    return { manager: new JobManager({ jobsRoot, containers }), state };
+  }
+
+  it('in a container, a missing program fails to start, leftover members are reaped and pid files are removed', async () => {
+    const { manager, state } = statefulDocker(), b = binding('probes-container-state');
+    const terminal = await settle(manager, b, { probes: [
+      { name: 'missing', argv: ['ctf-probe-no-such-program'] },
+      { name: 'exits-127', argv: ['sh', '-c', 'exit 127'] },
+      { name: 'orphan', argv: ['sh', '-c', 'sleep 30 & echo $! > orphan.pid; echo done'] },
+      // 忽略 TERM 的殘留成員：client 結束後仍要看得見群組並升級到 KILL。
+      { name: 'stubborn', argv: ['sh', '-c', 'trap "" TERM; sleep 30 & echo $! > stubborn.pid'] }
+    ] });
+    expect(terminal).toMatchObject({ state: 'failed_to_start', exitCode: 0, reapIncomplete: false });
+    expect(terminal.probes[0]).toMatchObject({ name: 'missing', failedToStart: true, exitCode: null, timedOut: false });
+    expect(terminal.probes[1]).toMatchObject({ name: 'exits-127', exitCode: 127 });
+    expect(terminal.probes[1]).not.toHaveProperty('failedToStart');
+    expect(terminal.probes.slice(2).map((p: any) => [p.exitCode, p.timedOut])).toEqual([[0, false], [0, false]]);
+    for (const file of ['orphan.pid', 'stubborn.pid']) expect(await waitGone(pidFrom(b, file)), file).toBe(true);
+    expect(readdirSync(state)).toEqual([]);
+    expect(manager.terminalStreams(b, terminal.job)).toMatchObject({ stdout: { complete: true }, stderr: { complete: true } });
+  });
+
+  it('in a container, a timed-out probe is killed and leaves no pid file', async () => {
+    const { manager, state } = statefulDocker(), b = binding('probes-container-timeout');
+    const terminal = await settle(manager, b, { timeout_ms: 1_000, probes: [{ name: 'slow', argv: ['sh', '-c', 'sleep 30 & echo $! > slow.pid; wait'] }] });
+    expect(terminal).toMatchObject({ state: 'timed_out', reapIncomplete: false });
+    expect(terminal.probes[0]).toMatchObject({ timedOut: true });
+    expect(await waitGone(pidFrom(b, 'slow.pid'))).toBe(true);
+    expect(readdirSync(state)).toEqual([]);
   });
 });

@@ -36,6 +36,22 @@ it('並行會話的在途輸出先預留，不會一起衝過 token 上限', () 
 });
 
 
+it('中點：牆鐘用掉一半或模型呼叫用掉一半，任一成立即為過半', () => {
+  let now = 0;
+  const budget = new RunBudget({ ...limits, wallClockMs: 10_000, maxSteps: 5, maxObservableTokens: 1_000 }, 10_000, () => now);
+  now = 4_999;
+  expect(budget.pastHalfway()).toBe(false);
+  now = 5_000;
+  expect(budget.pastHalfway()).toBe(true);
+  now = 0;
+  budget.admitModelCall(1); budget.admitModelCall(1);
+  expect(budget.pastHalfway()).toBe(false);
+  budget.admitModelCall(1);
+  expect(budget.pastHalfway()).toBe(true);
+  // 過半不等於低預算，上限與停止條件不變。
+  expect(budget.runningLow()).toBe(false);
+});
+
 it('驗證時間保護：30 分鐘保留 90 秒、5 分鐘 60 秒，短批次封頂到牆鐘 25%', () => {
   const at = (wallClockMs: number, elapsedMs: number) => new RunBudget({ ...limits, wallClockMs }, wallClockMs, () => elapsedMs);
   expect(at(1_800_000, 0).verifyReserveSeconds()).toBe(90);

@@ -227,3 +227,10 @@ parameters: obj({
 - 真實 run 顯示 `variants` 可選欄位＋提示的採用率是 0（150 次 job 全為單一 argv）；改為 solver `ctf_job_run` 唯一入口 `probes` 陣列（1–16 筆具名 argv），並加上 host `parallel` 執行（最多 4 路並行、每 probe 獨立捕獲與 timeout、依序輸出）。
 - `JobManager` 保留 `argv` 單一入口供 verifier 與內部呼叫；solver 工具 schema 不再接受 `argv`／`variants`。測試與 fixtures 同步改為 `probes`，並新增 `parallel` 重疊時間窗、個別 timeout、單 probe 無分隔標記、容器 pid key 與曝光 trace 事件測試。`npm run check` 27 檔 499 項通過。
 - 實作補充：單一 probe job 不寫分隔標記（job 串流即原始輸出，避免 `ctf_artifact_publish source="job"` 混入 host 文字）；多 probe 摘要另含 `stdoutOffset`／`stderrOffset` 供精確選取。
+
+
+## probes／parallel 真實效果驗收（2026-12-30，Fileury）
+
+- run `eval-fileury-20261230-probes-30m`（`96dc1deb`，30 分／5M、384k/64k）：**未解**（deadline、0 提交／0 驗證），無 provider／engine 錯誤；184 model calls、622,950 tokens（lowerBound，1 次不可得）、115 jobs、14 HTTP hops；1 次 custom 壓縮（328,613 tokens、34.7s，摘要 input 87,033／output 6,160）；8 條 notes（6 `fact`、2 `next`）；重複事件 5／提醒 5。
+- probes 契約被採用：118 次 `ctf_job_run` 中 115 次帶 probes 陣列（3 次空 args 被 schema 拒絕），7 次為多 probe（2–5 個），摘要與 offset 正常；但 108 次仍是單 probe、`parallel: true` 為 0 次；`job.probes` trace 115 次、`host.answer_format` 顯示 armed true。
+- D 未曝露（completion 0、verify 0）；本次未解且模型平均延遲 8.8 秒（前次 6.5 秒），n=1，不能宣稱 probes／parallel 的效果或因果；下一步需量測模型為何仍偏好單 probe、未用 parallel，以及是否需要在 host 端強制批次或調整 prompt／tool description。

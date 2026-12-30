@@ -355,7 +355,8 @@ export class ActionTracker {
       if (!hash && typeof record.args.content === 'string') {
         hash = sha256(Buffer.from(record.args.content, record.args.encoding === 'base64' ? 'base64' : 'utf8'));
       }
-      if (path && hash) this.#writtenFiles.set(path, hash);
+      // 覆寫要移到尾端：Map 順序代表最近寫入，壓縮重注取最新的檔案。
+      if (path && hash) { this.#writtenFiles.delete(path); this.#writtenFiles.set(path, hash); }
     }
     const events: DuplicateTraceEvent[] = [];
     for (const record of records) {

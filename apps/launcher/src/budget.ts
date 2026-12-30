@@ -100,6 +100,11 @@ export class RunBudget {
     return left.modelCalls <= this.limits.maxSteps * 0.2 || left.tokens <= this.limits.maxObservableTokens * 0.2 || left.seconds * 1000 <= this.limits.wallClockMs * 0.2;
   }
 
+  /** 牆鐘或模型呼叫已用掉一半；只用於提醒配速，不改任何上限或停止條件。用毫秒比較，不因四捨五入提早。 */
+  pastHalfway(): boolean {
+    return this.now() >= this.deadline - this.limits.wallClockMs * 0.5 || this.modelCalls >= this.limits.maxSteps * 0.5;
+  }
+
   snapshot() {
     return {
       modelCalls: this.modelCalls, observableTokens: this.tokens, observableTokensIsLowerBound: this.usageUnavailable > 0,

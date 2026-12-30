@@ -33,6 +33,56 @@ it('job 上限：超過後只拒絕 job，並把拒絕原因交給模型', async
   expect(view.tool('call_2_1')).toMatchObject({ isError: true, delivered: { content: expect.stringContaining('no job.run left') } });
 });
 
+it('job 拒單（會話容量、參數、額度用盡）不扣額度、不記 job.probes', async () => {
+  const probes = (name: string, argv: string[]) => ({ probes: [{ name, argv }] });
+  const sleeping = (name: string) => ({ name: 'ctf_job_run', arguments: probes(name, ['sleep', '0.5']) });
+  const turns: ScriptedReply[] = [
+    { toolCalls: [sleeping('a'), sleeping('b'), sleeping('c')] },
+    call('ctf_job_run', probes('nul', ['true', 'x'.repeat(5_000)])),
+    call('ctf_job_run', probes('d', ['true'])),
+    call('ctf_job_run', probes('e', ['true']))
+  ];
+  const { view, state, result } = await offlineRun(temp, (_request, i) => turns[i - 1] ?? { text: '停止' }, { budget: { maxToolJobs: 3, maxContinuations: 0 } });
+  expect(result.status).toBe('completed');
+  const content = (id: string) => (view.tool(id) as { delivered: { content: string } }).delivered.content;
+  const first = ['call_1_1', 'call_1_2', 'call_1_3'];
+  const refused = first.filter(id => content(id).includes('denied: session job limit'));
+  expect(refused).toHaveLength(1);
+  expect(content('call_2_1')).toContain('denied: argv');
+  expect(content('call_4_1')).toContain('no job.run left');
+  expect(state.usage.jobs).toBe(3);
+  expect(view.events.filter(e => e.type === 'job.probes').map(e => e.toolCallId).sort()).toEqual([...first.filter(id => !refused.includes(id)), 'call_3_1']);
+});
+
+/** 宿主送出的訊息裡帶中點提醒的那幾則。 */
+const halfwayNotes = (view: Awaited<ReturnType<typeof offlineRun>>['view']) => view.events.filter(e => e.type === 'message.sent' && String(e.text).includes('進度已過半'));
+const noteTurns = (count: number, kinds: string[] = []) => (_request: ChatRequest, i: number): ScriptedReply =>
+  i <= count ? call('ctf_note_write', { kind: kinds[i - 1] ?? 'fact', text: `note ${i}` }) : { text: '停止' };
+
+it('過半且沒有 next 筆記：收斂提醒只送一次，記為一般提醒並送達下一次請求', async () => {
+  const { view, result } = await offlineRun(temp, noteTurns(8), { budget: { maxSteps: 12, maxContinuations: 0 } });
+  expect(result.status).toBe('completed');
+  const [note, ...rest] = halfwayNotes(view);
+  expect(rest).toEqual([]);
+  expect(note).toMatchObject({ kind: 'reminder' });
+  expect(note!.text).toMatch(/^進度已過半（剩餘時間 \d+ 秒、呼叫 6）。/);
+  expect(Buffer.byteLength(String(note!.text))).toBeLessThanOrEqual(360);
+  expect(view.events.find(e => e.type === 'message.delivered' && e.message === note!.message)).toMatchObject({ request: 7 });
+});
+
+it('已自己寫 next 筆記就不送中點提醒', async () => {
+  const { view, result } = await offlineRun(temp, noteTurns(8, ['next']), { budget: { maxSteps: 12, maxContinuations: 0 } });
+  expect(result.status).toBe('completed');
+  expect(halfwayNotes(view)).toEqual([]);
+});
+
+it('同時達到低預算時只送低預算提醒，不再送中點提醒', async () => {
+  const turns = (_request: ChatRequest, i: number): ScriptedReply => i === 1 ? { ...call('ctf_note_write', { kind: 'fact', text: 'n' }), usage: { prompt_tokens: 900, completion_tokens: 100 } } : { text: '停止' };
+  const { view } = await offlineRun(temp, turns, { budget: { maxSteps: 2, maxObservableTokens: 1_200, maxContinuations: 0 } });
+  expect(view.events.filter(e => e.type === 'message.sent' && e.kind === 'budget').map(e => String(e.text))).toEqual([expect.stringContaining('剩餘共用預算')]);
+  expect(halfwayNotes(view)).toEqual([]);
+});
+
 it('時限：中止在途請求與 job，狀態是 deadline_exceeded', async () => {
   const { result, view, state } = await offlineRun(temp, () => call('ctf_job_run', { probes: [{ name: 'p', argv: ['sleep', '30'] }] }), {}, { deadlineMs: 1500 });
   expect(result.status).toBe('deadline_exceeded');

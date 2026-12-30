@@ -261,8 +261,14 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
     onEvent: (type, data) => trace.event(type, { ...at, ...data })
   });
   const tracker = new ActionTracker();
-  let budgetReminded = false;
+  let budgetReminded = false, halfwayReminded = false;
   const budgetReminder = () => budget.runningLow() ? `${budgetLine(ctx)}。把還沒存的結論寫成筆記；已有可靠候選就打包並提交。` : undefined;
+  /** 單次中點收斂提醒：低預算提醒已送或即將送、或求解者自己寫了 next 筆記時不打擾。 */
+  const halfwayReminder = () => {
+    if (budgetReminded || halfwayReminded || budget.runningLow() || !budget.pastHalfway() || state.notes.read({ kind: 'next' }).length) return undefined;
+    const left = budget.remaining();
+    return `進度已過半（剩餘時間 ${left.seconds} 秒、呼叫 ${left.modelCalls}）。若仍在多方向探索，請把互不依賴的實驗併入單次 ctf_job_run probes（可設 parallel:true），並用 ctf_note_write（kind:"next"）固定下一步，向候選收斂。`;
+  };
   const routeCache = new Map<string, { body: string; bytes: number }>();
   interface PreparedRoute { match: SkillRouteMatch; body: string; bytes: number }
   const prepareRoute = async (): Promise<PreparedRoute | undefined> => {
@@ -318,7 +324,7 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
 
   // turn_end 合併訊息：每次送出前先窺看，實際送出後才消耗 pending；headroom 不足時整批保留。
   let preparedTurnEnd: {
-    notice: AgentNotice; route?: PreparedRoute; duplicates?: PendingDuplicateReminder[]; budget: boolean;
+    notice: AgentNotice; route?: PreparedRoute; duplicates?: PendingDuplicateReminder[]; budget: boolean; halfway: boolean;
   } | undefined;
   let verifications = 0;
   const agent = await open(ctx, binding, solverTools(services, binding, { active, verify: (version, call) => verify(ctx, binding, ++verifications, version, call) }), {
@@ -346,10 +352,10 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
     },
     peekTurnEnd: async () => {
       preparedTurnEnd = undefined;
-      const items: { kind: 'skill' | 'duplicate' | 'budget'; text: string }[] = [];
+      const items: { kind: 'skill' | 'duplicate' | 'budget' | 'halfway'; text: string }[] = [];
       let route: PreparedRoute | undefined;
       let duplicates: { text: string; items: PendingDuplicateReminder[] } | undefined;
-      let budgetPending = false;
+      let budgetPending = false, halfwayPending = false;
       try { route = await prepareRoute(); }
       catch (error) { traceErrors('route', error); }
       if (route) items.push({ kind: 'skill', text: formatSkillRouteInjection(route.match, route.body) });
@@ -359,16 +365,19 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
         const text = budgetReminder();
         if (text) { budgetPending = true; items.push({ kind: 'budget', text }); }
       }
+      const halfway = halfwayReminder();
+      if (halfway) { halfwayPending = true; items.push({ kind: 'halfway', text: halfway }); }
       if (!items.length) return undefined;
       const content = items.map(item => item.text).join('\n\n');
       const kinds = new Set(items.map(item => item.kind));
       const customType = kinds.size === 1 ? kinds.has('skill') ? 'skill-reference' : kinds.has('duplicate') ? 'exploration' : 'budget' : 'host-reminder';
-      const kind = kinds.size === 1 ? kinds.has('skill') ? 'skill-route' : kinds.has('duplicate') ? 'reminder' : 'budget' : 'reminder';
+      // 中點提醒走 budget 訊息類型，但紀錄上是一般提醒，不與低預算提醒混淆。
+      const kind = kinds.size === 1 ? kinds.has('skill') ? 'skill-route' : kinds.has('budget') ? 'budget' : 'reminder' : 'reminder';
       const notice: AgentNotice = {
         customType, kind, content,
         ...(duplicates ? { meta: { duplicates: duplicates.items.map(item => item.id) } } : {})
       };
-      preparedTurnEnd = { notice, ...(route ? { route } : {}), ...(duplicates ? { duplicates: duplicates.items } : {}), budget: budgetPending };
+      preparedTurnEnd = { notice, ...(route ? { route } : {}), ...(duplicates ? { duplicates: duplicates.items } : {}), budget: budgetPending, halfway: halfwayPending };
       return notice;
     },
     commitTurnEnd: (notice, messageId) => {
@@ -378,6 +387,7 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
       if (prepared.route) emitSkillInject(prepared.route, messageId);
       if (prepared.duplicates?.length) tracker.commitReminder(prepared.duplicates);
       if (prepared.budget) budgetReminded = true;
+      if (prepared.halfway) halfwayReminded = true;
     },
     getCompactionSnapshot: compactionSnapshot,
     buildCompaction: async contextWindow => {
@@ -400,7 +410,7 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
           const s = services.candidates.submission(challenge.id);
           return { unknown: s.unknown_pending === true, inFlight: s.in_flight === true };
         })(),
-        writtenFiles: [...tracker.writtenFiles().keys()].slice(0, 10)
+        writtenFiles: [...tracker.writtenFiles().keys()]
       }));
       const duplicates = compactionPart('duplicate', () => tracker.peekReminder(3, 600));
       const budgetText = compactionPart('budget', () => budgetReminded ? undefined : budgetReminder());

@@ -24,17 +24,27 @@ export const MAX_WAIT_MS = 30000;
 const EXCERPT_DATA_BYTES = 2048;
 /** maximum JSON-encoded tail data per stream of a timed-out or cancelled job (binary: 768 raw bytes, 1024 base64 characters). */
 export const TAIL_EXCERPT_DATA_BYTES = 1024;
+/** 多 probe 摘要裡每個 probe、每條串流的預覽上限（同樣以 JSON 編碼後的資料長度計）。 */
+export const PROBE_EXCERPT_BYTES = 512;
 
 export type JobState = 'running' | 'exited' | 'timed_out' | 'cancelled' | 'failed_to_start';
 
 /** 一個批次 probe：同一 job 內序列或並行執行的具名 argv。 */
 export interface JobProbeSpec { name: string; argv: string[] }
+export interface ProbeExcerpt {
+  encoding: 'utf8' | 'base64';
+  data: string;
+  /** true 表示該 probe 的此串流總長超過本段預覽（與 job 層 excerpts.*.previewOmitted 同口徑）。 */
+  previewOmitted: boolean;
+}
 /** 每個已執行 probe 的宿主摘要；完整輸出仍在 job 的 stdout／stderr 串流。 */
 export interface JobProbeResult {
   name: string; exitCode: number | null; timedOut: boolean;
   stdoutBytes: number; stderrBytes: number; stdoutSha256: string; stderrSha256: string;
   /** 在 job stdout／stderr 串流中的起始 offset；多 probe 時用來精確選取單一 probe 的輸出。 */
   stdoutOffset?: number; stderrOffset?: number;
+  /** 只在多 probe 且該串流非空時附上；單一 probe 由 job 層 excerpts 涵蓋。 */
+  stdoutExcerpt?: ProbeExcerpt; stderrExcerpt?: ProbeExcerpt;
   failedToStart?: true;
 }
 /** 單一 job 內 probes 的並行上限；避免放大容器 CPU／pids 壓力。 */
@@ -54,6 +64,9 @@ export interface JobBinding {
 
 type JobOwner = Pick<JobBinding, 'sessionId' | 'challengeId'>;
 
+/** 工具呼叫帶進來的執行脈絡。`beforeStart` 在全部前檢與容量檢查通過後、建立任何檔案或行程之前同步呼叫；拋錯就不啟動。 */
+export interface JobOperation { signal: AbortSignal; deadline: number; onRegistered: (id: string) => void; beforeStart?: () => void }
+
 /** Thrown for any refusal; the tool layer turns `code` into a fixed denial message. */
 export class JobRefused extends Error { constructor(readonly code: string) { super(code); } }
 
@@ -68,7 +81,7 @@ interface Stream {
   truncated: boolean;
   chunks: Buffer[];
 }
-interface Deferred { promise: Promise<void>; resolve: () => void }
+interface Deferred { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void }
 
 /**
  * Optional per-session tool container (tool image design, section 4). When `container` yields a container for a
@@ -205,8 +218,8 @@ interface Job {
   abort?: () => void;
   signalOwner?: AbortSignal;
   container?: string;
-  /** 只有 probes job 有：已開始 probe 的摘要與中止所有在途 probe 的入口。 */
-  probes?: { results: JobProbeResult[]; kill?: (state: 'timed_out' | 'cancelled') => void };
+  /** 只有 probes job 有：已開始 probe 的摘要、各串流是否每個 probe 都讀到 EOF，以及中止所有在途 probe 的入口。 */
+  probes?: { results: JobProbeResult[]; streamsComplete: { stdout: boolean; stderr: boolean }; kill?: (state: 'timed_out' | 'cancelled') => void };
 }
 
 export class JobManager {
@@ -218,7 +231,7 @@ export class JobManager {
   }
 
   /** Starts a job; returns its handle, and its exit code if it ends within `wait_ms`. */
-  async run(binding: JobBinding, args: Record<string, unknown>, operation?: { signal: AbortSignal; deadline: number; onRegistered: (id: string) => void }) {
+  async run(binding: JobBinding, args: Record<string, unknown>, operation?: JobOperation) {
     if (args.probes !== undefined) {
       if (args.argv !== undefined) throw new JobRefused('probes');
       if (args.parallel !== undefined && typeof args.parallel !== 'boolean') throw new JobRefused('probes');
@@ -233,6 +246,7 @@ export class JobManager {
     const container = await this.options.containers?.container(binding);
     operation?.signal.throwIfAborted();
     this.assertCapacity(binding);
+    operation?.beforeStart?.();
 
     const id = randomUUID();
     const dir = join(this.options.jobsRoot, binding.sessionId, id);
@@ -286,8 +300,9 @@ export class JobManager {
    * 批次 probes：同一個 job id 與串流內執行 1–16 個具名 argv；parallel 時最多 4 路並行。
    * 每個 probe 各自捕獲 stdout／stderr（各最多 JOB_OUTPUT_LIMIT）與獨立 timeout，完成後依輸入順序
    * 寫入 job 串流並附 host 分隔標記；deadline／取消中止所有在途 probe，未開始的不列入摘要。
+   * 自然結束、逾時與中止都走同一個冪等收尾：回收行程群組（容器內另查缺指令並清 pid 檔）、確認管線是否讀到 EOF，才寫摘要。
    */
-  private async runProbes(binding: JobBinding, probes: JobProbeSpec[], parallel: boolean, args: Record<string, unknown>, operation?: { signal: AbortSignal; deadline: number; onRegistered: (id: string) => void }) {
+  private async runProbes(binding: JobBinding, probes: JobProbeSpec[], parallel: boolean, args: Record<string, unknown>, operation?: JobOperation) {
     operation?.signal.throwIfAborted();
     const timeoutMs = boundedInt(args.timeout_ms, DEFAULT_TIMEOUT_MS, 1, MAX_TIMEOUT_MS, 'timeout');
     const waitMs = boundedInt(args.wait_ms, DEFAULT_WAIT_MS, 0, MAX_WAIT_MS, 'wait');
@@ -295,6 +310,7 @@ export class JobManager {
     const container = await this.options.containers?.container(binding);
     operation?.signal.throwIfAborted();
     this.assertCapacity(binding);
+    operation?.beforeStart?.();
     const id = randomUUID();
     const dir = join(this.options.jobsRoot, binding.sessionId, id);
     mkdirSync(dir, { recursive: true });
@@ -304,7 +320,8 @@ export class JobManager {
     const job: Job = {
       id, sessionId: binding.sessionId, challengeId: binding.challengeId, state: 'running',
       exitCode: null, signal: null, reapIncomplete: false, settled: false, container,
-      stdout, stderr, probes: { results: [] }, exited: deferred(), closed: deferred(), done: deferred()
+      stdout, stderr, probes: { results: [], streamsComplete: { stdout: true, stderr: true } },
+      exited: deferred(), closed: deferred(), done: deferred()
     };
     this.jobs.set(id, job);
     operation?.onRegistered(id);
@@ -313,6 +330,9 @@ export class JobManager {
     type Active = {
       index: number; spec: JobProbeSpec; key: string; child?: ChildProcess; out: Capture; err: Capture;
       exitCode: number | null; signal: NodeJS.Signals | null; failedToStart: boolean; timedOut: boolean; settled: boolean;
+      /** exit 當下定案：自然結束的 probe 在收尾期間才遇到 deadline／取消，不算逾時。 */
+      exitedNaturally: boolean; stdoutComplete: boolean; stderrComplete: boolean;
+      closed: Deferred; settling?: Promise<void>;
       timer?: NodeJS.Timeout; done: Deferred; kill: () => Promise<void>;
     };
     const emptyCapture = (): Capture => ({ chunks: [], bytes: 0, truncated: false });
@@ -322,7 +342,13 @@ export class JobManager {
       const part = chunk.subarray(0, Math.min(room, chunk.length));
       if (part.length > 0) { cap.chunks.push(Buffer.from(part)); cap.bytes += part.length; }
     };
+    const excerptOf = (cap: Capture): ProbeExcerpt => {
+      const prefix = Buffer.concat(cap.chunks, Math.min(cap.bytes, PROBE_EXCERPT_BYTES));
+      const { encoding, data, length } = encodeBoundedExcerpt(prefix, cap.bytes, PROBE_EXCERPT_BYTES);
+      return { encoding, data, previewOmitted: length < cap.bytes || cap.truncated };
+    };
     const results: (JobProbeResult | null)[] = probes.map(() => null);
+    const signals: (NodeJS.Signals | null)[] = probes.map(() => null);
     const pending = new Map<number, { out: Capture; err: Capture }>();
     const active = new Set<Active>();
     const killPromises: Promise<void>[] = [];
@@ -331,14 +357,13 @@ export class JobManager {
     const requestStop = (state: 'timed_out' | 'cancelled') => {
       if (stateOf() !== 'running') return;
       job.state = state;
-      for (const run of active) killPromises.push(run.kill());
+      for (const run of active) killPromises.push(settleProbe(run));
     };
     job.probes!.kill = requestStop;
     const onAbort = () => requestStop(operation?.signal.reason === 'deadline' ? 'timed_out' : 'cancelled');
     operation?.signal.addEventListener('abort', onAbort, { once: true });
-    if (operation?.signal.aborted) onAbort();
 
-    const childFor = (probe: JobProbeSpec, key: string) => container
+    const childFor =(probe: JobProbeSpec, key: string) => container
       ? spawn(this.docker, ['exec', '-w', binding.workDir, container, '/usr/bin/env', '-i',
           ...Object.entries(this.childEnv(binding, this.options.containers!)).map(([k, v]) => `${k}=${v}`),
           '/bin/sh', '-c', CONTAINER_PROLOGUE, key, ...probe.argv], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
@@ -354,6 +379,9 @@ export class JobManager {
         if (cap) {
           for (const chunk of cap.out.chunks) writeStream(job.stdout, chunk);
           for (const chunk of cap.err.chunks) writeStream(job.stderr, chunk);
+          // 超過單一 probe 捕獲上限而丟掉的部分不會進 job 串流，截斷旗標要一起帶上。
+          if (cap.out.truncated) job.stdout.truncated = true;
+          if (cap.err.truncated) job.stderr.truncated = true;
           pending.delete(emitted);
         }
         // 單一 probe 的 job 串流就是原始 stdout／stderr，不寫分隔標記，讓 source="job" 發布不會混入 host 文字。
@@ -371,35 +399,69 @@ export class JobManager {
       run.settled = true;
       if (run.timer) clearTimeout(run.timer);
       active.delete(run);
-      const timedOut = run.timedOut || stateOf() === 'timed_out';
+      const timedOut = !run.exitedNaturally && (run.timedOut || stateOf() === 'timed_out');
       if (timedOut) anyTimedOut = true;
       if (failedToStart) anyFailed = true;
+      if (!run.stdoutComplete) job.probes!.streamsComplete.stdout = false;
+      if (!run.stderrComplete) job.probes!.streamsComplete.stderr = false;
+      // 合併串流的前段看不到後面的 probe，所以多 probe 時逐個附短預覽。
+      const preview = probes.length > 1;
       const result: JobProbeResult = {
         name: run.spec.name, exitCode: failedToStart ? null : run.exitCode, timedOut,
         stdoutBytes: run.out.bytes, stderrBytes: run.err.bytes,
         stdoutSha256: sha256(Buffer.concat(run.out.chunks)), stderrSha256: sha256(Buffer.concat(run.err.chunks)),
+        ...(preview && run.out.bytes > 0 ? { stdoutExcerpt: excerptOf(run.out) } : {}),
+        ...(preview && run.err.bytes > 0 ? { stderrExcerpt: excerptOf(run.err) } : {}),
         ...(failedToStart ? { failedToStart: true as const } : {})
       };
       results[run.index] = result;
+      signals[run.index] = failedToStart ? null : run.signal;
       pending.set(run.index, { out: run.out, err: run.err });
       job.probes!.results = results.filter((r): r is JobProbeResult => r !== null);
-      if (!failedToStart) { job.exitCode = run.exitCode; job.signal = run.signal; }
       flush();
       run.done.resolve();
     };
+    // done 必定落定：非預期錯誤經 launch() 交給 pool.catch，不懸掛，也不成為未處理的 rejection。
+    const settleProbe = (run: Active): Promise<void> => run.settling ??= (async () => {
+      const child = run.child!;
+      try {
+        if (run.timer) clearTimeout(run.timer);
+        // 沒有 pid 就是啟動失敗（例如主機模式缺指令），沒有行程群組要收尾。
+        if (child.pid === undefined) run.failedToStart = true;
+        else {
+          if (container) {
+            const reaped = await this.reapContainerProbe(child, container, run.key, run.exitedNaturally && run.exitCode === 127);
+            if (reaped.incomplete) job.reapIncomplete = true;
+            if (reaped.missing) { run.failedToStart = true; run.exitCode = null; run.signal = null; }
+          } else if (groupAlive(child.pid) && await this.killHostProbe(child)) job.reapIncomplete = true;
+          await Promise.race([run.closed.promise, delay(500)]);
+        }
+        run.stdoutComplete = run.failedToStart || (child.stdout?.readableEnded ?? true);
+        run.stderrComplete = run.failedToStart || (child.stderr?.readableEnded ?? true);
+        complete(run, run.failedToStart);
+      } catch (error) {
+        run.done.reject(error);
+      } finally {
+        // 未讀到 EOF（例如脫離行程組的子行程仍持有管線）就銷毀父端讀取管線以釋放 fd。
+        if (!child.stdout?.readableEnded) child.stdout?.destroy();
+        if (!child.stderr?.readableEnded) child.stderr?.destroy();
+      }
+    })();
     const launch = (index: number, probe: JobProbeSpec): Promise<void> => {
       const run: Active = {
         index, spec: probe, key: `${id}-p${index}`, out: emptyCapture(), err: emptyCapture(),
         exitCode: null, signal: null, failedToStart: false, timedOut: false, settled: false, done: deferred(),
+        exitedNaturally: false, stdoutComplete: false, stderrComplete: false, closed: deferred(),
         kill: async () => {}
       };
       run.kill = async () => {
         if (run.settled || run.child?.pid === undefined) return;
-        const incomplete = container ? await this.killContainerProbe(run.child, container, run.key) : await this.killHostProbe(run.child);
+        const incomplete = container ? (await this.reapContainerProbe(run.child, container, run.key, false)).incomplete : await this.killHostProbe(run.child);
         if (incomplete) job.reapIncomplete = true;
       };
       let child: ChildProcess;
       try { child = childFor(probe, run.key); } catch {
+        run.failedToStart = run.stdoutComplete = run.stderrComplete = true;
         complete(run, true);
         return run.done.promise;
       }
@@ -407,13 +469,17 @@ export class JobManager {
       active.add(run);
       child.stdout!.on('data', (chunk: Buffer) => collect(run.out, chunk));
       child.stderr!.on('data', (chunk: Buffer) => collect(run.err, chunk));
-      child.once('exit', (code, signal) => { run.exitCode = code; run.signal = signal; });
-      child.once('error', () => { if (child.pid === undefined) { run.failedToStart = true; complete(run, true); } });
-      child.once('close', () => complete(run, run.failedToStart));
+      child.once('exit', (code, signal) => {
+        run.exitCode = code; run.signal = signal;
+        run.exitedNaturally = !run.timedOut && stateOf() === 'running';
+        void settleProbe(run);
+      });
+      child.once('error', () => { if (child.pid === undefined) void settleProbe(run); });
+      child.once('close', () => run.closed.resolve());
       run.timer = setTimeout(() => {
-        if (run.settled) return;
+        if (run.settling) return;
         run.timedOut = true;
-        killPromises.push(run.kill());
+        killPromises.push(settleProbe(run));
       }, timeoutMs);
       return run.done.promise;
     };
@@ -424,20 +490,28 @@ export class JobManager {
         await launch(index, probes[index]!);
       }
     };
+    // 註冊前就已中止時不啟動任何 probe；放在收尾函式宣告之後。
+    if (operation?.signal.aborted) onAbort();
     const pool = (async () => {
       const limit = parallel ? Math.min(PROBE_PARALLEL_LIMIT, probes.length) : 1;
       await Promise.all(Array.from({ length: limit }, () => worker()));
       await Promise.all(killPromises);
       operation?.signal.removeEventListener('abort', onAbort);
       flush();
+      // 依輸入順序取最後一個實際啟動的 probe，退出碼與訊號成對寫入；並行時的完成先後不影響結果。
+      const last = results.findLastIndex(result => result !== null && !result.failedToStart);
+      if (last >= 0) { job.exitCode = results[last]!.exitCode; job.signal = signals[last] ?? null; }
       if (stateOf() === 'running') job.state = anyTimedOut ? 'timed_out' : anyFailed ? 'failed_to_start' : 'exited';
       job.closed.resolve(); job.exited.resolve();
       await this.finish(job);
     })();
     const handled = pool.catch(async () => {
       if (stateOf() === 'running') job.state = 'failed_to_start';
+      // 其他 worker 的 probe 可能仍在途：先終止並等待；之後的輸出無法保證完整。
+      await Promise.allSettled([...active].map(run => run.kill()));
       await Promise.all(killPromises);
       operation?.signal.removeEventListener('abort', onAbort);
+      job.probes!.streamsComplete = { stdout: false, stderr: false };
       job.closed.resolve(); job.exited.resolve();
       await this.finish(job);
     });
@@ -607,27 +681,35 @@ export class JobManager {
     return !gone;
   }
 
-  /** 單一 probe 在容器內的 process group 終止；使用 probe 專屬 pidFile，避免並行互撞。 */
-  private async killContainerProbe(child: ChildProcess, container: string, key: string): Promise<boolean> {
+  /**
+   * 單一 probe 在容器內的收尾：群組仍有成員（含 prologue 尚未記錄、本地 client 仍在跑）就 TERM → KILL，需要時查缺指令
+   * 標記，最後清掉該 probe 專屬的 pid 檔（key 每個 probe 唯一，並行不互撞）。群組是否存在用 `kill -s 0` 判定：映像的
+   * /bin/sh（dash）不接受 `kill -0 -- -pgid`，那樣寫會看不見 client 結束後殘留的成員。
+   */
+  private async reapContainerProbe(child: ChildProcess, container: string, key: string, checkMissing: boolean): Promise<{ incomplete: boolean; missing: boolean }> {
     const pidFile = `/tmp/ctf-jobs/${key}`;
     const inContainer = (script: string) => new Promise<number>(resolve => execFile(this.docker,
       ['exec', container, '/bin/sh', '-c', script], error => resolve(error ? Number((error as { code?: unknown }).code ?? 1) || 1 : 0)));
     const signal = (name: string) => inContainer(`[ -f ${pidFile} ] && kill -s ${name} -- -$(cat ${pidFile})`);
     const alive = async () => {
-      const code = await inContainer(`[ -f ${pidFile} ] || exit 2; kill -0 -- -$(cat ${pidFile}) 2>/dev/null`);
+      const code = await inContainer(`[ -f ${pidFile} ] || exit 2; kill -s 0 -- -$(cat ${pidFile}) 2>/dev/null`);
       return code === 0 || (code === 2 && child.exitCode === null && child.signalCode === null);
     };
-    await signal('TERM');
-    const deadline = Date.now() + JOB_KILL_GRACE_MS + 1000;
-    let escalated = false, incomplete = false;
-    while (await alive()) {
-      if (Date.now() >= deadline) { incomplete = true; break; }
-      if (!escalated && Date.now() >= deadline - 1000) { escalated = true; await signal('KILL'); }
-      await delay(100);
+    let incomplete = false;
+    if (await alive()) {
+      await signal('TERM');
+      const deadline = Date.now() + JOB_KILL_GRACE_MS + 1000;
+      let escalated = false;
+      while (await alive()) {
+        if (Date.now() >= deadline) { incomplete = true; break; }
+        if (!escalated && Date.now() >= deadline - 1000) { escalated = true; await signal('KILL'); }
+        await delay(100);
+      }
     }
     if (child.pid !== undefined) signalGroup(child.pid, 'SIGTERM');
+    const missing = checkMissing && await inContainer(`[ -f ${pidFile}.missing ]`) === 0;
     await inContainer(`rm -f ${pidFile} ${pidFile}.missing`);
-    return incomplete;
+    return { incomplete, missing };
   }
 
   private async finish(job: Job) {
@@ -635,8 +717,9 @@ export class JobManager {
     clearTimeout(job.timer);
     if (job.abort) job.signalOwner?.removeEventListener('abort', job.abort);
     const failedToStart = job.state === 'failed_to_start';
-    job.stdout.inputComplete = failedToStart || !job.child || job.child.stdout!.readableEnded;
-    job.stderr.inputComplete = failedToStart || !job.child || job.child.stderr!.readableEnded;
+    // probes job 只看各 probe 是否讀到 EOF：job 層的 failed_to_start 只代表某個 probe 沒啟動，不代表其他 probe 的輸出完整。
+    job.stdout.inputComplete = job.probes ? job.probes.streamsComplete.stdout : (failedToStart || !job.child || job.child.stdout!.readableEnded);
+    job.stderr.inputComplete = job.probes ? job.probes.streamsComplete.stderr : (failedToStart || !job.child || job.child.stderr!.readableEnded);
     // 銷毀未達 EOF 的讀取端以釋放父行程端 fd；脫離行程組的子行程之後再寫入該管線會收到 EPIPE。
     if (!job.stdout.inputComplete) job.child?.stdout?.destroy();
     if (!job.stderr.inputComplete) job.child?.stderr?.destroy();
@@ -718,36 +801,35 @@ function tailExcerpt(stream: Stream, prefixLength: number): TailExcerpt {
 
 const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
 
-function streamExcerpt(stream: Stream, name: 'stdout' | 'stderr', settled: boolean, withTail: boolean) {
-  // Copy only the bounded prefix from host memory, never an editable output file or the entire stream.
-  const prefix = Buffer.concat(stream.chunks, Math.min(stream.bytes, EXCERPT_DATA_BYTES));
+/**
+ * 把捕獲串流的前段收成 JSON 編碼後不超過 `maxBytes` 的預覽；`totalBytes` 是整個捕獲的長度，`length` 是預覽涵蓋的原始 bytes。
+ */
+function encodeBoundedExcerpt(prefix: Buffer, totalBytes: number, maxBytes: number): { encoding: 'utf8' | 'base64'; data: string; length: number } {
   let text: string | undefined;
   try {
     // Streaming decoding leaves a partial final codepoint for job.read instead of inventing a replacement.
-    const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(prefix, { stream: prefix.length < stream.bytes });
+    const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(prefix, { stream: prefix.length < totalBytes });
     if (!CONTROL_CHARACTERS.test(decoded)) text = decoded;
   } catch { /* Invalid UTF-8 is returned byte-exactly as base64. */ }
-  let encoding: 'utf8' | 'base64';
-  let data: string;
-  let length: number;
   if (text === undefined) {
-    encoding = 'base64';
-    const bytes = prefix.subarray(0, Math.floor(EXCERPT_DATA_BYTES / 4) * 3);
-    data = bytes.toString('base64');
-    length = bytes.length;
-  } else {
-    encoding = 'utf8';
-    data = '';
-    length = 0;
-    let encodedBytes = 0;
-    for (const character of text) {
-      const cost = Buffer.byteLength(JSON.stringify(character)) - 2;
-      if (encodedBytes + cost > EXCERPT_DATA_BYTES) break;
-      data += character;
-      length += Buffer.byteLength(character);
-      encodedBytes += cost;
-    }
+    const bytes = prefix.subarray(0, Math.floor(maxBytes / 4) * 3);
+    return { encoding: 'base64', data: bytes.toString('base64'), length: bytes.length };
   }
+  let data = '', length = 0, encodedBytes = 0;
+  for (const character of text) {
+    const cost = Buffer.byteLength(JSON.stringify(character)) - 2;
+    if (encodedBytes + cost > maxBytes) break;
+    data += character;
+    length += Buffer.byteLength(character);
+    encodedBytes += cost;
+  }
+  return { encoding: 'utf8', data, length };
+}
+
+function streamExcerpt(stream: Stream, name: 'stdout' | 'stderr', settled: boolean, withTail: boolean) {
+  // Copy only the bounded prefix from host memory, never an editable output file or the entire stream.
+  const prefix = Buffer.concat(stream.chunks, Math.min(stream.bytes, EXCERPT_DATA_BYTES));
+  const { encoding, data, length } = encodeBoundedExcerpt(prefix, stream.bytes, EXCERPT_DATA_BYTES);
   return { stream: name, offset: 0, encoding, data, capturedLength: stream.bytes,
     previewOmitted: length < stream.bytes, truncated: stream.truncated,
     nextCursor: settled && length >= stream.bytes ? null : String(length),
@@ -794,9 +876,9 @@ function isDirectory(path: string): boolean {
 }
 
 function deferred(): Deferred {
-  let resolve!: () => void;
-  const promise = new Promise<void>(done => { resolve = done; });
-  return { promise, resolve };
+  let resolve!: () => void, reject!: (error: unknown) => void;
+  const promise = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 function delay(ms: number): Promise<void> {

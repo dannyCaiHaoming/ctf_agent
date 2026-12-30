@@ -490,6 +490,36 @@ it('重注 headroom 不足時改送最小重注、記 compaction.headroom，且�
   expect(view.events.filter(e => e.type === 'memory.inject')).toEqual([]);
 });
 
+it('headroom 不足的最小重注記為一般提醒，不沿用完整重注的 memory 類型', async () => {
+  const turns = [call('ctf_note_write', { kind: 'fact', text: 'NOTE-MARK' }, filler(8_000)), work(2), work(3, 15_000)];
+  const { view, result } = await offlineRun(temp, script(turns, () => ({ text: `BIG ${'S'.repeat(40_000)}` })), { model: SMALL });
+  expect(result.status).toBe('completed');
+  expect(view.events.filter(e => e.type === 'message.sent' && e.headroom === 'minimal').map(e => e.kind)).toEqual(['reminder']);
+});
+
+it('壓縮後重注的已寫檔依最近寫入取最多 10 筆，最新在前', async () => {
+  const rewrite = call('ctf_workspace_write', { path: 'work/f2.txt', content: '2b' }, filler(8_000));
+  const turns = [...Array.from({ length: 14 }, (_, i) => work(i + 1)), rewrite, work(15, 120_000)];
+  const { view, received, result } = await offlineRun(temp, script(turns, () => ({ text: 'CTF-SUMMARY' })),
+    { model: { contextWindow: 128_000, maxTokens: 4_000 }, budget: { maxSteps: 60, maxObservableTokens: 1_000_000 } });
+  expect(result.status).toBe('completed');
+  const [compaction] = view.compactions() as Record<string, any>[];
+  const merged = mergedReinject(received, compaction!.nextRequest);
+  expect(merged).toContain(`已寫入的檔案：\n- ${[15, 2, 14, 13, 12, 11, 10, 9, 8, 7].map(i => `work/f${i}.txt`).join('、')}`);
+  for (const dropped of ['work/f6.txt', 'work/f1.txt']) expect(merged).not.toContain(dropped);
+});
+
+it('長工具結果的尾端與 toolCallId 進入 CTF 摘要請求', async () => {
+  const turns = [call('ctf_workspace_read', { path: 'materials/numbers.txt' }, filler(8_000)), work(2), work(3), work(4, 15_000)];
+  const { received, result } = await offlineRun(temp, script(turns, () => ({ text: 'CTF-SUMMARY' })),
+    { model: SMALL, profile: { challenges: await challengeList({}, `${'1 '.repeat(3_000)}TAIL-MARK\n`) } });
+  expect(result.status).toBe('completed');
+  const summary = text(received.find(r => isCtfSummary(r.body))!.body.messages.at(-1)!.content);
+  expect(summary).toContain('[Tool result ctf_workspace_read id=call_1_1]: ');
+  expect(summary).toContain('TAIL-MARK');
+  expect(summary).toContain('chars omitted ...]');
+});
+
 it.each([
   ['一般重注', 'CTF-SUMMARY'],
   ['最小重注', `BIG ${'S'.repeat(40_000)}`]
