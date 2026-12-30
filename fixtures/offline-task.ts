@@ -22,7 +22,7 @@ export function solvingModel(request: ChatRequest): ScriptedReply {
   if (!done.length) return { reasoning: '先看題面與材料。', text: '先讀題面與材料。', toolCalls: [{ name: 'ctf_workspace_read', arguments: { path: 'materials/statement.md' } }, { name: 'ctf_workspace_read', arguments: { path: 'materials/numbers.txt' } }] };
   if (!done.includes('skill')) return { toolCalls: [{ name: 'skill', arguments: { name: 'recon-investigation' } }, { name: 'ctf_experience_search', arguments: { query: 'sum integers' } }] };
   if (!done.includes('ctf_note_write')) return call('ctf_note_write', { kind: 'fact', text: '材料是以空白分隔的整數，題目要求 sum=<總和>。' });
-  if (!done.includes('ctf_job_run')) return call('ctf_job_run', { argv: ['sh', '-c', `${SUM} "$CTF_MATERIALS/numbers.txt"`] }, '計算總和。');
+  if (!done.includes('ctf_job_run')) return call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', `${SUM} "$CTF_MATERIALS/numbers.txt"`] }] }, '計算總和。');
   if (!done.includes('ctf_artifact_publish')) return call('ctf_artifact_publish', { source: 'job', job: json(lastResult(request, 'ctf_job_run')).job, stream: 'stdout' });
   if (!done.includes('ctf_package_publish')) return call('ctf_package_publish', { candidate: { ref: json(lastResult(request, 'ctf_artifact_publish')).ref }, extraction: 'awk 加總後的整行輸出', argv: ['sh', '-c', `${SUM} numbers.txt`],
     files: [{ kind: 'material', name: 'numbers.txt', path: 'numbers.txt', purpose: 'input' }] });
@@ -34,7 +34,7 @@ export function solvingModel(request: ChatRequest): ScriptedReply {
 /** 未完成：腳本失敗後承認缺口並停下，全程沒有提交。 */
 export function unfinishedModel(request: ChatRequest): ScriptedReply {
   const done = calledTools(request);
-  if (!done.length) return { text: '先試著計算。', toolCalls: [{ name: 'ctf_job_run', arguments: { argv: ['sh', '-c', 'echo "missing input" >&2; exit 3'] } }] };
+  if (!done.length) return { text: '先試著計算。', toolCalls: [{ name: 'ctf_job_run', arguments: { probes: [{ name: 'p', argv: ['sh', '-c', 'echo "missing input" >&2; exit 3'] }] } }] };
   return { text: '計算腳本以 exit 3 結束，缺少輸入，無法得出答案。' };
 }
 

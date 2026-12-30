@@ -79,7 +79,7 @@ it('壓縮：記下被摘要與保留的訊息、摘要內容、重新注入的�
     turns++;
     const usage = { prompt_tokens: Math.round(JSON.stringify(request.messages).length / 4), completion_tokens: 20 };
     if (turns === 1) return { ...call('ctf_note_write', { kind: 'fact', text: '重要結論：數字以空白分隔' }), usage };
-    if (turns <= 8) return { ...call('ctf_job_run', { argv: ['sh', '-c', `printf '${page.slice(0, 1500)}'`] }, page.slice(0, 5000)), usage };
+    if (turns <= 8) return { ...call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', `printf '${page.slice(0, 1500)}'`] }] }, page.slice(0, 5000)), usage };
     return { text: '依 note-1 停在這裡。', usage };
   }, { model: { contextWindow: 16_000, maxTokens: 1000 }, budget: { maxToolJobs: 20 } });
   expect(result.status).toBe('completed');

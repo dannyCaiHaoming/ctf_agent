@@ -27,14 +27,18 @@ export const TAIL_EXCERPT_DATA_BYTES = 1024;
 
 export type JobState = 'running' | 'exited' | 'timed_out' | 'cancelled' | 'failed_to_start';
 
-/** 一個批次 variant：同一 job 內依序執行的 argv。 */
-export interface JobVariantSpec { name: string; argv: string[] }
-/** 每個已執行 variant 的宿主摘要；完整輸出仍在 job 的 stdout／stderr 串流。 */
-export interface JobVariantResult {
+/** 一個批次 probe：同一 job 內序列或並行執行的具名 argv。 */
+export interface JobProbeSpec { name: string; argv: string[] }
+/** 每個已執行 probe 的宿主摘要；完整輸出仍在 job 的 stdout／stderr 串流。 */
+export interface JobProbeResult {
   name: string; exitCode: number | null; timedOut: boolean;
   stdoutBytes: number; stderrBytes: number; stdoutSha256: string; stderrSha256: string;
+  /** 在 job stdout／stderr 串流中的起始 offset；多 probe 時用來精確選取單一 probe 的輸出。 */
+  stdoutOffset?: number; stderrOffset?: number;
   failedToStart?: true;
 }
+/** 單一 job 內 probes 的並行上限；避免放大容器 CPU／pids 壓力。 */
+export const PROBE_PARALLEL_LIMIT = 4;
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 /** The caller's binding. A handle is valid only for the same session and challenge. */
@@ -201,8 +205,8 @@ interface Job {
   abort?: () => void;
   signalOwner?: AbortSignal;
   container?: string;
-  /** 只有 variants job 有：已完成摘要與中止目前 variant 的入口。 */
-  variants?: { results: JobVariantResult[]; kill?: (state: 'timed_out' | 'cancelled') => void };
+  /** 只有 probes job 有：已開始 probe 的摘要與中止所有在途 probe 的入口。 */
+  probes?: { results: JobProbeResult[]; kill?: (state: 'timed_out' | 'cancelled') => void };
 }
 
 export class JobManager {
@@ -215,9 +219,10 @@ export class JobManager {
 
   /** Starts a job; returns its handle, and its exit code if it ends within `wait_ms`. */
   async run(binding: JobBinding, args: Record<string, unknown>, operation?: { signal: AbortSignal; deadline: number; onRegistered: (id: string) => void }) {
-    if (args.variants !== undefined) {
-      if (args.argv !== undefined) throw new JobRefused('variants');
-      return this.runVariants(binding, checkVariants(args.variants), args, operation);
+    if (args.probes !== undefined) {
+      if (args.argv !== undefined) throw new JobRefused('probes');
+      if (args.parallel !== undefined && typeof args.parallel !== 'boolean') throw new JobRefused('probes');
+      return this.runProbes(binding, checkProbes(args.probes), args.parallel === true, args, operation);
     }
     operation?.signal.throwIfAborted();
     const argv = checkArgv(args.argv);
@@ -278,11 +283,11 @@ export class JobManager {
   }
 
   /**
-   * 批次 variants：同一個 job id 與串流內依序執行每個 argv；共用 deadline、timeout_ms 與環境。
-   * 每個 variant 結束後 host 在 stdout／stderr 寫入 `=== variant <name> exit=<code> ===` 分隔標記，
-   * 摘要（exit、timedOut、bytes、sha256）留在 job.variants.results；逾時／取消只中止目前 variant。
+   * 批次 probes：同一個 job id 與串流內執行 1–16 個具名 argv；parallel 時最多 4 路並行。
+   * 每個 probe 各自捕獲 stdout／stderr（各最多 JOB_OUTPUT_LIMIT）與獨立 timeout，完成後依輸入順序
+   * 寫入 job 串流並附 host 分隔標記；deadline／取消中止所有在途 probe，未開始的不列入摘要。
    */
-  private async runVariants(binding: JobBinding, variants: JobVariantSpec[], args: Record<string, unknown>, operation?: { signal: AbortSignal; deadline: number; onRegistered: (id: string) => void }) {
+  private async runProbes(binding: JobBinding, probes: JobProbeSpec[], parallel: boolean, args: Record<string, unknown>, operation?: { signal: AbortSignal; deadline: number; onRegistered: (id: string) => void }) {
     operation?.signal.throwIfAborted();
     const timeoutMs = boundedInt(args.timeout_ms, DEFAULT_TIMEOUT_MS, 1, MAX_TIMEOUT_MS, 'timeout');
     const waitMs = boundedInt(args.wait_ms, DEFAULT_WAIT_MS, 0, MAX_WAIT_MS, 'wait');
@@ -299,79 +304,145 @@ export class JobManager {
     const job: Job = {
       id, sessionId: binding.sessionId, challengeId: binding.challengeId, state: 'running',
       exitCode: null, signal: null, reapIncomplete: false, settled: false, container,
-      stdout, stderr, variants: { results: [] }, exited: deferred(), closed: deferred(), done: deferred()
+      stdout, stderr, probes: { results: [] }, exited: deferred(), closed: deferred(), done: deferred()
     };
     this.jobs.set(id, job);
     operation?.onRegistered(id);
-    let currentChild: ChildProcess | undefined;
-    let killPromise: Promise<void> | undefined;
-    const requestStop = (state: 'timed_out' | 'cancelled') => {
-      if (job.state !== 'running') return;
-      job.state = state;
-      if (currentChild) killPromise = this.killGroup(job);
+
+    type Capture = { chunks: Buffer[]; bytes: number; truncated: boolean };
+    type Active = {
+      index: number; spec: JobProbeSpec; key: string; child?: ChildProcess; out: Capture; err: Capture;
+      exitCode: number | null; signal: NodeJS.Signals | null; failedToStart: boolean; timedOut: boolean; settled: boolean;
+      timer?: NodeJS.Timeout; done: Deferred; kill: () => Promise<void>;
     };
-    job.variants!.kill = requestStop;
+    const emptyCapture = (): Capture => ({ chunks: [], bytes: 0, truncated: false });
+    const collect = (cap: Capture, chunk: Buffer) => {
+      const room = JOB_OUTPUT_LIMIT - cap.bytes;
+      if (chunk.length > room) cap.truncated = true;
+      const part = chunk.subarray(0, Math.min(room, chunk.length));
+      if (part.length > 0) { cap.chunks.push(Buffer.from(part)); cap.bytes += part.length; }
+    };
+    const results: (JobProbeResult | null)[] = probes.map(() => null);
+    const pending = new Map<number, { out: Capture; err: Capture }>();
+    const active = new Set<Active>();
+    const killPromises: Promise<void>[] = [];
+    let emitted = 0, next = 0, anyFailed = false, anyTimedOut = false;
+    const stateOf = (): JobState => job.state;
+    const requestStop = (state: 'timed_out' | 'cancelled') => {
+      if (stateOf() !== 'running') return;
+      job.state = state;
+      for (const run of active) killPromises.push(run.kill());
+    };
+    job.probes!.kill = requestStop;
     const onAbort = () => requestStop(operation?.signal.reason === 'deadline' ? 'timed_out' : 'cancelled');
     operation?.signal.addEventListener('abort', onAbort, { once: true });
     if (operation?.signal.aborted) onAbort();
 
-    const runOne = (variant: JobVariantSpec) => new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null; failedToStart: boolean; timedOut: boolean }>(resolve => {
-      const argv = variant.argv;
-      const child = container
-        ? spawn(this.docker, ['exec', '-w', binding.workDir, container, '/usr/bin/env', '-i',
-            ...Object.entries(this.childEnv(binding, this.options.containers!)).map(([k, v]) => `${k}=${v}`),
-            '/bin/sh', '-c', CONTAINER_PROLOGUE, id, ...argv], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
-        : spawn(argv[0]!, argv.slice(1), { cwd: binding.workDir, env: this.childEnv(binding), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-      currentChild = child; job.child = child;
-      let exitCode: number | null = null, sig: NodeJS.Signals | null = null, failedToStart = false, timedOut = false, settled = false;
-      const finish = () => {
-        if (settled) return; settled = true; clearTimeout(timer);
-        resolve({ exitCode, signal: sig, failedToStart, timedOut });
-      };
-      const remaining = operation ? Math.max(1, operation.deadline - Date.now()) : timeoutMs;
-      const timer = setTimeout(() => { timedOut = true; requestStop('timed_out'); }, Math.min(timeoutMs, remaining));
-      child.stdout!.on('data', (chunk: Buffer) => writeStream(job.stdout, chunk));
-      child.stderr!.on('data', (chunk: Buffer) => writeStream(job.stderr, chunk));
-      child.once('exit', (code, signal) => { exitCode = code; sig = signal; });
-      child.once('error', () => { if (child.pid === undefined) { failedToStart = true; finish(); } });
-      child.once('close', () => finish());
-    });
+    const childFor = (probe: JobProbeSpec, key: string) => container
+      ? spawn(this.docker, ['exec', '-w', binding.workDir, container, '/usr/bin/env', '-i',
+          ...Object.entries(this.childEnv(binding, this.options.containers!)).map(([k, v]) => `${k}=${v}`),
+          '/bin/sh', '-c', CONTAINER_PROLOGUE, key, ...probe.argv], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+      : spawn(probe.argv[0]!, probe.argv.slice(1), { cwd: binding.workDir, env: this.childEnv(binding), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
 
-    const stateOf = (): JobState => job.state;
-    const sequence = (async () => {
-      for (const variant of variants) {
-        if (job.state !== 'running') break;
-        const startOut = job.stdout.bytes, startErr = job.stderr.bytes;
-        const result = await runOne(variant);
-        const stdoutBytes = job.stdout.bytes - startOut, stderrBytes = job.stderr.bytes - startErr;
-        const timedOut = result.timedOut || stateOf() === 'timed_out';
-        job.variants!.results.push({
-          name: variant.name, exitCode: result.failedToStart ? null : result.exitCode, timedOut, stdoutBytes, stderrBytes,
-          stdoutSha256: sha256(readRange(job.stdout.path, startOut, stdoutBytes)), stderrSha256: sha256(readRange(job.stderr.path, startErr, stderrBytes)),
-          ...(result.failedToStart ? { failedToStart: true as const } : {})
-        });
-        const exitLabel = result.failedToStart ? 'failed_to_start' : result.exitCode !== null ? String(result.exitCode) : timedOut ? 'timed_out' : stateOf() === 'cancelled' ? 'cancelled' : result.signal ?? 'null';
-        const marker = Buffer.from(`\n=== variant ${variant.name} exit=${exitLabel} ===\n`);
-        writeStream(job.stdout, marker);
-        writeStream(job.stderr, marker);
-        if (result.failedToStart) { job.state = 'failed_to_start'; job.exitCode = null; break; }
-        job.exitCode = result.exitCode; job.signal = result.signal;
+    const flush = () => {
+      while (emitted < probes.length) {
+        const result = results[emitted];
+        if (!result) break;
+        const cap = pending.get(emitted);
+        result.stdoutOffset = job.stdout.bytes;
+        result.stderrOffset = job.stderr.bytes;
+        if (cap) {
+          for (const chunk of cap.out.chunks) writeStream(job.stdout, chunk);
+          for (const chunk of cap.err.chunks) writeStream(job.stderr, chunk);
+          pending.delete(emitted);
+        }
+        // 單一 probe 的 job 串流就是原始 stdout／stderr，不寫分隔標記，讓 source="job" 發布不會混入 host 文字。
+        if (probes.length > 1) {
+          const exitLabel = result.failedToStart ? 'failed_to_start' : result.exitCode !== null ? String(result.exitCode) : result.timedOut ? 'timed_out' : stateOf() === 'cancelled' ? 'cancelled' : 'null';
+          const marker = Buffer.from(`\n=== probe ${result.name} exit=${exitLabel} ===\n`);
+          writeStream(job.stdout, marker);
+          writeStream(job.stderr, marker);
+        }
+        emitted++;
       }
-      if (job.state === 'running') job.state = 'exited';
-      if (killPromise) await killPromise;
+    };
+    const complete = (run: Active, failedToStart: boolean) => {
+      if (run.settled) return;
+      run.settled = true;
+      if (run.timer) clearTimeout(run.timer);
+      active.delete(run);
+      const timedOut = run.timedOut || stateOf() === 'timed_out';
+      if (timedOut) anyTimedOut = true;
+      if (failedToStart) anyFailed = true;
+      const result: JobProbeResult = {
+        name: run.spec.name, exitCode: failedToStart ? null : run.exitCode, timedOut,
+        stdoutBytes: run.out.bytes, stderrBytes: run.err.bytes,
+        stdoutSha256: sha256(Buffer.concat(run.out.chunks)), stderrSha256: sha256(Buffer.concat(run.err.chunks)),
+        ...(failedToStart ? { failedToStart: true as const } : {})
+      };
+      results[run.index] = result;
+      pending.set(run.index, { out: run.out, err: run.err });
+      job.probes!.results = results.filter((r): r is JobProbeResult => r !== null);
+      if (!failedToStart) { job.exitCode = run.exitCode; job.signal = run.signal; }
+      flush();
+      run.done.resolve();
+    };
+    const launch = (index: number, probe: JobProbeSpec): Promise<void> => {
+      const run: Active = {
+        index, spec: probe, key: `${id}-p${index}`, out: emptyCapture(), err: emptyCapture(),
+        exitCode: null, signal: null, failedToStart: false, timedOut: false, settled: false, done: deferred(),
+        kill: async () => {}
+      };
+      run.kill = async () => {
+        if (run.settled || run.child?.pid === undefined) return;
+        const incomplete = container ? await this.killContainerProbe(run.child, container, run.key) : await this.killHostProbe(run.child);
+        if (incomplete) job.reapIncomplete = true;
+      };
+      let child: ChildProcess;
+      try { child = childFor(probe, run.key); } catch {
+        complete(run, true);
+        return run.done.promise;
+      }
+      run.child = child;
+      active.add(run);
+      child.stdout!.on('data', (chunk: Buffer) => collect(run.out, chunk));
+      child.stderr!.on('data', (chunk: Buffer) => collect(run.err, chunk));
+      child.once('exit', (code, signal) => { run.exitCode = code; run.signal = signal; });
+      child.once('error', () => { if (child.pid === undefined) { run.failedToStart = true; complete(run, true); } });
+      child.once('close', () => complete(run, run.failedToStart));
+      run.timer = setTimeout(() => {
+        if (run.settled) return;
+        run.timedOut = true;
+        killPromises.push(run.kill());
+      }, timeoutMs);
+      return run.done.promise;
+    };
+    const worker = async () => {
+      while (stateOf() === 'running') {
+        const index = next++;
+        if (index >= probes.length) return;
+        await launch(index, probes[index]!);
+      }
+    };
+    const pool = (async () => {
+      const limit = parallel ? Math.min(PROBE_PARALLEL_LIMIT, probes.length) : 1;
+      await Promise.all(Array.from({ length: limit }, () => worker()));
+      await Promise.all(killPromises);
       operation?.signal.removeEventListener('abort', onAbort);
+      flush();
+      if (stateOf() === 'running') job.state = anyTimedOut ? 'timed_out' : anyFailed ? 'failed_to_start' : 'exited';
       job.closed.resolve(); job.exited.resolve();
       await this.finish(job);
     })();
-    const handled = sequence.catch(async () => {
-      if (job.state === 'running') job.state = 'failed_to_start';
-      if (killPromise) await killPromise;
+    const handled = pool.catch(async () => {
+      if (stateOf() === 'running') job.state = 'failed_to_start';
+      await Promise.all(killPromises);
       operation?.signal.removeEventListener('abort', onAbort);
       job.closed.resolve(); job.exited.resolve();
       await this.finish(job);
     });
     await Promise.race([handled, delay(waitMs)]);
-    return job.state === 'running' ? snapshot(job) : terminalSnapshot(job);
+    return stateOf() === 'running' ? snapshot(job) : terminalSnapshot(job);
   }
 
   /** One page of stdout or stderr, base64 so that concatenated pages are byte-exact. */
@@ -474,7 +545,7 @@ export class JobManager {
 
   private stop(job: Job, state: 'timed_out' | 'cancelled') {
     if (job.state !== 'running') return;
-    if (job.variants?.kill) { job.variants.kill(state); return; }
+    if (job.probes?.kill) { job.probes.kill(state); return; }
     job.state = state;
     void this.reap(job);
   }
@@ -525,6 +596,40 @@ export class JobManager {
     await inContainer(`rm -f ${pidFile} ${pidFile}.missing`);
   }
 
+  /** 單一 probe 的 host process group 終止；回傳是否未完全消失。 */
+  private async killHostProbe(child: ChildProcess): Promise<boolean> {
+    if (child.pid === undefined) return false;
+    const pid = child.pid;
+    signalGroup(pid, 'SIGTERM');
+    const escalate = setTimeout(() => signalGroup(pid, 'SIGKILL'), JOB_KILL_GRACE_MS);
+    const gone = await waitFor(() => !groupAlive(pid), JOB_KILL_GRACE_MS + 1000);
+    clearTimeout(escalate);
+    return !gone;
+  }
+
+  /** 單一 probe 在容器內的 process group 終止；使用 probe 專屬 pidFile，避免並行互撞。 */
+  private async killContainerProbe(child: ChildProcess, container: string, key: string): Promise<boolean> {
+    const pidFile = `/tmp/ctf-jobs/${key}`;
+    const inContainer = (script: string) => new Promise<number>(resolve => execFile(this.docker,
+      ['exec', container, '/bin/sh', '-c', script], error => resolve(error ? Number((error as { code?: unknown }).code ?? 1) || 1 : 0)));
+    const signal = (name: string) => inContainer(`[ -f ${pidFile} ] && kill -s ${name} -- -$(cat ${pidFile})`);
+    const alive = async () => {
+      const code = await inContainer(`[ -f ${pidFile} ] || exit 2; kill -0 -- -$(cat ${pidFile}) 2>/dev/null`);
+      return code === 0 || (code === 2 && child.exitCode === null && child.signalCode === null);
+    };
+    await signal('TERM');
+    const deadline = Date.now() + JOB_KILL_GRACE_MS + 1000;
+    let escalated = false, incomplete = false;
+    while (await alive()) {
+      if (Date.now() >= deadline) { incomplete = true; break; }
+      if (!escalated && Date.now() >= deadline - 1000) { escalated = true; await signal('KILL'); }
+      await delay(100);
+    }
+    if (child.pid !== undefined) signalGroup(child.pid, 'SIGTERM');
+    await inContainer(`rm -f ${pidFile} ${pidFile}.missing`);
+    return incomplete;
+  }
+
   private async finish(job: Job) {
     await Promise.race([job.closed.promise, delay(500)]);
     clearTimeout(job.timer);
@@ -544,7 +649,7 @@ export class JobManager {
 
 function snapshot(job: Job) {
   return { job: job.id, state: job.state, exitCode: job.exitCode, signal: job.signal, reapIncomplete: job.reapIncomplete,
-    ...(job.variants ? { variants: job.variants.results } : {}) };
+    ...(job.probes ? { probes: job.probes.results } : {}) };
 }
 
 /** A quick look at captured bytes only; neither this preview nor a null cursor proves complete evidence. */
@@ -658,13 +763,13 @@ function checkArgv(value: unknown): string[] {
   return value as string[];
 }
 
-function checkVariants(value: unknown): JobVariantSpec[] {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 16) throw new JobRefused('variants');
+function checkProbes(value: unknown): JobProbeSpec[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 16) throw new JobRefused('probes');
   const names = new Set<string>();
   return value.map(item => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new JobRefused('variants');
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new JobRefused('probes');
     const { name, argv } = item as Record<string, unknown>;
-    if (typeof name !== 'string' || !name.trim() || name.length > 64 || names.has(name)) throw new JobRefused('variants');
+    if (typeof name !== 'string' || !name.trim() || name.length > 64 || names.has(name)) throw new JobRefused('probes');
     names.add(name);
     return { name, argv: checkArgv(argv) };
   });

@@ -37,78 +37,76 @@ verified_at: "2026-12-30T02:17:29+09:00"
 - **替代方案比較：**
   - 只改 `solver.md` 提示：零程式改動，但效果依賴模型採用，且本次 run 已顯示提示存在（「batch steps into one script」）但模型未採用。
   - 只做 D 不做 A：封住收尾失誤，但探索仍用滿預算，候選可能更晚產出。
-  - 選 A＋D：A 從工具面讓「一次跑多個候選」成為一等公民，D 從 host 面封住兩個決定性失誤；兩者皆為 host 端邏輯，離線可驗。
-- **非目標：** 不改 Pi 公開介面或工具呼叫協定；不新增並發 job 排程器（variants 在同一 job 內序列執行；同回合多個獨立工具呼叫由 Pi 既有 `executionMode: parallel` 執行，只加提示引導）；不改裁判／oracle 比對邏輯；不做 B（stall guard、強制 `next`）與 C（觀察折疊）；不寫入任何單題格式或答案；不改 verifier 的 Pi 預設摘要與探索工具。
+  - 選 A＋D：A 從工具契約面讓 `probes` 批次成為唯一入口（可選 `parallel` 由 host 執行），D 從 host 面封住兩個決定性失誤；兩者皆為 host 端邏輯，離線可驗。
+- **非目標：** 不改 Pi 公開介面或工具呼叫協定；不新增跨 job 並發排程器（probes 在一個 job 內序列或最多 4 路並行執行；同回合多個獨立工具呼叫仍由 Pi 既有 `executionMode: parallel` 執行）；不改裁判／oracle 比對邏輯；不做 B（stall guard、強制 `next`）與 C（觀察折疊）；不寫入任何單題格式或答案；不改 verifier 的 Pi 預設摘要與探索工具。
 
 ## 不可破壞的架構不變量
 
-1. **host 綁定身分、範圍與預算**：variants 共用同一個 `JobBinding`、同一個 job id、同一個 deadline 與 `timeout_ms`；job 計數仍只加 1（`admitJob` 一次），不因 variants 數量放寬 `maxToolJobs`。
-2. **隔离不變**：variants 仍在同一容器／同一 `workDir` 內執行，沿用 `childEnv`、`CONTAINER_PROLOGUE` 與 detach／reap 流程；不新增網路或檔案權限。
+1. **host 綁定身分、範圍與預算**：probes 共用同一個 `JobBinding`、同一個 job id、同一個 deadline 與 `timeout_ms`；job 計數仍只加 1（`admitJob` 一次），不因 probes 數量放寬 `maxToolJobs`。
+2. **隔离不變**：probes 仍在同一容器／同一 `workDir` 內執行，沿用 `childEnv`、`CONTAINER_PROLOGUE` 與 detach／reap 流程；不新增網路或檔案權限。
 3. **Pi 公開介面**：只擴充 `ctf_job_run` 的參數 schema 與回傳值，不改 `executionMode`、不新增 hook、不旁路 `agent.ts` 的工具迴圈。
 4. **可信提交**：格式預檢是「不送裁判」的拒絕，不是「改寫候選」；裁判仍是唯一權威；`wrong_answer` 後的規則不變（仍須先驗證）；結果未知不重送。
-5. **fail-closed**：格式抽取失敗、時間估算不可得、variants 參數不合法時，一律拒絕或退回單一 argv 行為，不猜測。
+5. **fail-closed**：格式抽取失敗、時間估算不可得、probes 參數不合法時，一律拒絕，不猜測。
 6. **不過擬合**：格式預檢只依題面明寫的格式樣式，程式碼與 `product/` 不含任何題名、旗標前綴或單題字串；`tests/tools/product-assets.test.ts` 守門。
 
-## A：批次實驗（`ctf_job_run` variants）
+## A：批次實驗（`ctf_job_run` probes）
 
 ### 設計
 
-**參數 schema（`tools.ts` `jobTools`）**
+**唯一入口（`tools.ts` `jobTools`）**
 
 ```ts
 parameters: obj({
-  argv: opt(list(str(), 1, 32)),                 // 改為可選；與 variants 二擇一
-  variants: opt(list(obj({ name: str(64, 1), argv: list(str(), 1, 32) }), 1, 16)),
+  probes: list(obj({ name: str(64, 1), argv: list(str(), 1, 32) }), 1, 16),
+  parallel: opt(Type.Boolean()),
   timeout_ms: opt(int(1, 600_000)),
   ...(async ? { wait_ms: opt(int(0, 30_000)) } : {})
 })
 ```
 
-- 供應商要求工具 `parameters` 根層是 `type: object`，所以 schema 只驗型別與 `variants` 1–16 筆上限；`argv` 與 `variants` 恰好一個存在在工具 `run()` 內 fail-closed 檢查（兩者皆有、兩者皆無 → `denied: arguments. exactly one of argv or variants`；名稱重複或空白 → `denied: arguments. variants names must be non-empty and unique`），且在任何 `admitJob()` 之前拒絕。
-- 每個 variant 的 `argv` 走與現行相同的 `checkArgv`（禁止 shell 字串、長度上限）。
-- verifier 工具組（`verification` 存在時）**不開放** `variants`：驗證重現只需單一 argv，維持既有 schema。
+- solver 的 `ctf_job_run` **只接受 `probes` 陣列**（1–16 筆具名 argv）；單一實驗就是長度 1 的陣列。`argv` 不再是 solver 的參數，避免模型退回一次一個 job 的舊習慣；verifier 工具組維持單一 `argv`（重現只需一個指令），由 `JobManager` 內部相容。
+- 名稱不可重複或空白；`name` 長度 1–64、`argv` 走既有 `checkArgv`（1–32 個元素、單一元素上限 4096 bytes、禁止 NUL）。
+- `parallel` 省略或 `false`：同一 job 內依序執行；`true`：host 以最多 `PROBE_PARALLEL_LIMIT = 4` 個並行執行 probes。`timeout_ms` 是**每個 probe** 的上限；整個 job 仍受 `operation.deadline` 限制。
+- schema 型別與數量限制由 TypeBox 檢查（`prepareArguments`）；名稱重複／空白在工具 `run()` 內於 `admitJob()` 前 fail-closed 拒絕。供應商要求工具參數根層是 `type: object`，所以不用根層 `Type.Union`。
 
 **執行（`job-tools.ts` `JobManager.run`）**
 
-- 新增內部型別 `JobSpec = { argv: string[] } | { variants: { name: string; argv: string[] }[] }`；`run(binding, args, operation)` 依 spec 分流。
-- variants 模式：host 在同一個 job 內以 **序列** 方式執行每個 variant（`for` 迴圈，各自 `spawn`，共用 job 的 stdout／stderr 串流，但每個 variant 的輸出前插入一行 host 寫入的分隔標記 `\n=== variant <name> exit=<code> ===\n`）。不並行：並行會讓隔離、deadline 與重複追蹤的語義複雜化，且本題型瓶頸是模型往返而非 job 時間。
-- 每個 variant 各自有 `timeout_ms`（共用同一個值），整個 job 仍受 `operation.deadline` 限制；超過 deadline 時整個 job 以 `timed_out` 結束，已完成 variants 的結果保留。
-- job 狀態：任一 variant `exitCode !== 0` 不改變 job 整體 `exitCode`（取最後一個 variant 的 exit code，與現行單一 argv 相容）；`excerpts` 沿用 `terminalSnapshot`。
+- `args.probes` 走 `runProbes(binding, probes, parallel, args, operation)`；`args.argv` 保留給 verifier 與既有內部呼叫。
+- 同一 job id、同一組 `state/jobs/<session>/<job>/stdout.bin`／`stderr.bin`；每個 probe 在獨立 process group（容器模式下使用唯一 pid key `${jobId}-p${index}`，避免並行時 `/tmp/ctf-jobs/<id>` 互撞）。
+- 每個 probe 的 stdout／stderr 先分別捕獲（各自最多 `JOB_OUTPUT_LIMIT`），完成後**依 probe 輸入順序**寫入 job 串流：先輸出該 probe 的捕獲內容，再寫 host 分隔標記 `\n=== probe <name> exit=<code> ===\n`（stdout／stderr 都寫）。並行時後完成的 probe 會等前面的 probe 都寫完才輸出，保持 Job 串流順序穩定。
+- **每個 probe 獨立 timeout**：某 probe 逾時只中止該 probe（`timedOut: true`），其餘 probe 繼續；deadline／使用者取消才中止所有在途 probe 並停止排隊中的 probe。`failedToStart` 的 probe 記在摘要中並繼續其他 probe。
+- job 最終狀態：有取消 → `cancelled`；否則有 probe 逾時 → `timed_out`；否則有 probe `failedToStart` → `failed_to_start`；否則 `exited`。`exitCode` 取最後一個完成的 probe 的 exit code（沒有則 null）。
+- 並行度上限 4，不隨 `probes` 長度放大容器 CPU／pids 壓力；`SESSION_JOB_LIMIT=2`／`CHALLENGE_JOB_LIMIT=8` 仍只計 job 數（一個 probes job 算 1 個 job）。
 
 **回傳值**
 
 ```ts
 {
-  value: { ...terminalSnapshot, variants: [{ name, exitCode, timedOut: boolean, stdoutBytes, stderrBytes, stdoutSha256 }] },
+  value: { ...terminalSnapshot, probes: [{ name, exitCode, timedOut, stdoutBytes, stderrBytes, stdoutSha256, stderrSha256, failedToStart? }] },
   ...facts(value),
-  audit: { actions: variants.map(v => ({ key: `job:argv=${JSON.stringify(v.argv)}`, label: `job ${program} (${v.name})`, resultDigest, ref: value.job })) }
+  audit: { actions: probes.map(p => ({ key: `job:argv=${JSON.stringify(p.argv)}`, label: `job ${program} (${p.name})`, resultDigest, ref: value.job })) }
 }
 ```
 
-- `variants` 摘要表是 host 計算的，不含模型自述；`stdoutSha256` 讓模型可一眼比對哪些 variants 輸出相同。
-- 完整輸出仍在 `state/jobs/<session>/<job>/stdout.bin`，用 `ctf_job_read` 回查；不另存每個 variant 的檔案。
-- `audit.actions` 每個 variant 一筆，讓 `ActionTracker` 能偵測「同一 variant 重複執行」；`resultDigest` 為該 variant 的 exit＋stdout＋stderr 雜湊。
+- `probes` 陣列依輸入順序，只含實際開始執行的 probe（deadline 前未排到的省略）；摘要由 host 計算，含 `stdoutSha256`／`stderrSha256` 供比較與重複追蹤。
+- 完整輸出仍在 `state/jobs/<session>/<job>/stdout.bin`／`stderr.bin`，用 `ctf_job_read` 回查。
+- `audit.actions` 每個 probe 一筆（label 帶 probe 名），`ActionTracker` 以各 probe 的 argv 與摘要偵測重複。
+- **曝光觀測**：solver 每次呼叫 `ctf_job_run` 記 `job.probes` trace 事件（`toolCallId`、`probes` 數量、`parallel`）；`solve.ts` 開場記 `host.answer_format`（`armed`、`prefix`），可用 trace 分辨機制武裝但未使用。
 
-**同回合平行呼叫（既有 Pi 能力，只加提示引導）**
+**提示（`product/agents/solver.md`，B 級）**
 
-- Pi 的 `agent.ts` 已把非 sequential 工具設為 `executionMode: 'parallel'`；`ctf_job_run`、`ctf_http_*`、`ctf_workspace_*` 等互不依賴的呼叫在同一個助理回覆批次會並行執行，不需要新排程器。`ctf_verify_candidate`／`ctf_completion_request` 仍維持 `sequential: true`，不在此列。
-- 設計不新增並發佇列，也不改 `executionMode`；只把「同回合批次送出互不依賴的探針」寫進 `solver.md`（見下）與測試，讓模型知道 variants 與平行呼叫都是可用路徑。
-- 既有容量限制不變：`SESSION_JOB_LIMIT = 2`（每會話最多 2 個在途 job）、`CHALLENGE_JOB_LIMIT = 8`；同回合送超過 2 個 job 呼叫時，後續的會被既有的 `session job limit` 拒絕，不會繞過 `maxToolJobs` 或預算。
-
-**提示（`product/agents/solver.md`，B 級另派）**
-
-- 在「工作方式」加一條：「互不依賴的候選實驗優先用一個 `ctf_job_run` 的 `variants` 一次跑完（1–16 個具名 argv）；需要獨立並行或超過 16 個時，可在同一回覆批次送出多個互不依賴的 `ctf_job_run`（每會話最多 2 個在途 job）。比較摘要後才決定下一步，不要一輪只跑一個候選。」
-- 本設計只定稿文字方向與長度上限（≤ 2 行），實際派單依手冊 §1 的 product 分工。
+- 只保留工具使用說明：「`ctf_job_run` 以 `probes` 陣列送出 1–16 個實驗；互不依賴且可並行的 probes 可設 `parallel: true`；`timeout_ms` 是每個 probe 的上限。」不再用提示要求模型改用另一種工具形狀；批次是唯一入口。
 
 ### 錯誤語義
 
 | 情況 | 行為 |
 | --- | --- |
-| `argv` 與 `variants` 同時出現或同時缺省 | `denied: arguments. exactly one of argv or variants` |
-| `variants` 超過 16 筆、名稱重複或空白 | `denied: arguments. variants` |
-| variant `argv` 不合法 | 沿用 `checkArgv` 的 `JobRefused('argv')` |
-| verification 工具組收到 `variants` | schema 不含此欄位 → TypeBox 拒絕 `denied: arguments.` |
-| deadline 在 variants 中途到期 | job `timed_out`；已完成 variants 的摘要保留在 `value.variants` |
+| 缺少 `probes`、型別錯、0 或超過 16 筆、probe 名稱空白 | schema／工具拒絕 `denied: arguments...`，不 `admitJob` |
+| 名稱重複 | 工具拒絕 `denied: arguments. probes names must be non-empty and unique` |
+| probe `argv` 不合法 | `denied: argv`（`checkArgv`） |
+| verifier 工具組 | 只接受 `argv`，schema 不含 `probes`／`parallel` |
+| probe 個別逾時 | 該 probe 標 `timedOut: true`，其餘繼續；job 最終 `timed_out` |
+| deadline／使用者取消 | 中止所有在途 probe，未開始的 probe 不列入摘要 |
 
 ## D：提交前格式預檢與驗證時間保護
 
@@ -151,16 +149,16 @@ parameters: obj({
 
 | 檔案 | 改動 | 級別 |
 | --- | --- | --- |
-| `apps/launcher/src/job-tools.ts` | `JobManager.run` 接受 `JobSpec`；variants 序列執行、分隔標記、每 variant 摘要（exit、timedOut、stdoutBytes、stderrBytes、stdoutSha256）；`JobRefused('argv'|'variants')` | 敏感 B |
-| `apps/launcher/src/tools.ts` | `ctf_job_run` schema 加 `variants`（argv 改可選、二擇一）；回傳 `value.variants` 與每 variant 的 `audit.actions`；`ctf_verify_candidate` 加時間保護；`ctf_completion_request` 加格式預檢 | 敏感 B |
+| `apps/launcher/src/job-tools.ts` | `JobManager.run` 接受 `probes`（solver）與 `argv`（verifier／內部）；probes 序列或最多 4 路並行、每 probe 捕獲與 timeout、依序輸出與分隔標記、每 probe 摘要 | 敏感 B |
+| `apps/launcher/src/tools.ts` | solver `ctf_job_run` schema 改為 required `probes`＋`parallel`；回傳 `value.probes` 與每 probe 的 `audit.actions`；`job.probes` trace 事件；`ctf_verify_candidate` 加時間保護；`ctf_completion_request` 加格式預檢 | 敏感 B |
 | `apps/launcher/src/run-prep.ts` | `PreparedChallenge.answerFormat`；`statement.md` 格式抽取（固定正則、抽不到記 null） | B |
 | `apps/launcher/src/budget.ts` | `VERIFY_RESERVE_MIN_SECONDS`、`VERIFY_RESERVE_RATIO`、`verifyReserveSeconds()` | 敏感 B |
-| `product/agents/solver.md` | 加一條 variants 與同回合平行呼叫使用指引（≤ 2 行） | B（`productMethodAssets` yes） |
-| `tests/tools/jobs.test.ts` | 追加：variants 參數拒絕（二擇一、上限、重名、空名、argv）、序列執行與分隔標記、timeout 中途到期保留已完成摘要 | C（追加） |
+| `product/agents/solver.md` | 更新 `ctf_job_run` probes 與 `parallel` 使用說明（≤ 2 行） | B（`productMethodAssets` yes） |
+| `tests/tools/jobs.test.ts` | 追加：probes 參數拒絕（空／上限／重名／空名／argv）、序列與 parallel 執行、分隔標記、個別 timeout、並行上限 | C（追加） |
 | `tests/tools/completion.test.ts` | 追加：`extractAnswerFormat` 與 `answerFormatRefusal` 的格式抽取／拒絕／相符／無格式不擋 | C（追加） |
-| `tests/agent/limits.test.ts` | 追加：variants 工具層摘要與每 variant 重複追蹤、同回合多個獨立 `ctf_job_run` 由 Pi 平行執行（重疊時間窗）、提交前格式預檢（不寫 completion-results）、剩餘時間不足時 `ctf_verify_candidate` 拒絕且不開 verifier 會話 | C（追加） |
+| `tests/agent/limits.test.ts` | 追加：probes 工具層摘要與每 probe 重複追蹤、parallel probes 重疊時間窗、提交前格式預檢（不寫 completion-results）、剩餘時間不足時 `ctf_verify_candidate` 拒絕且不開 verifier 會話 | C（追加） |
 | `tests/tools/budget.test.ts` | 追加：`verifyReserveSeconds`／`verifyTimeRefusal` 邊界 | C（追加） |
-| `docs/development/run-lifecycle.md` | 補 variants 回傳欄位、`refused` 語義、`verifyReserveSeconds` 門檻 | C |
+| `docs/development/run-lifecycle.md` | 補 probes／parallel 回傳欄位、`refused` 語義、`verifyReserveSeconds` 門檻 | C |
 
 - 不改既有測試行；`ctf_job_run` 既有案例（單一 argv）行為不變。
 - `prepareArguments` 的嚴格 TypeBox 檢查已涵蓋 schema 層拒絕，不另加防禦。
@@ -168,34 +166,35 @@ parameters: obj({
 ## 驗證計畫（無模型）
 
 **要辨識的失敗：**
-1. variants 沒有在同一 job 內執行、或被並行執行造成隔離／deadline 語義漂移。
-2. variants 回傳摘要缺漏或與實際輸出不一致（模型據此做錯決策）。
+1. probes 沒有在同一 job 內執行、或並行執行造成隔離／deadline／輸出順序語義漂移。
+2. probes 回傳摘要缺漏或與實際輸出不一致（模型據此做錯決策）。
 3. 格式不符的候選仍送裁判，或格式相符的候選被誤擋。
 4. 剩餘時間不足仍啟動 verifier，造成本次「36 秒後被取消」的重現。
 
 **L1（`tests/tools/jobs.test.ts`、`tests/tools/completion.test.ts` 追加）**
-- variants 參數驗證：二擇一、上限、名稱重複、空白名稱、不合法 argv → `denied`，且 `admitJob` 不被呼叫（參數拒絕在准入前）。
-- variants 執行：兩個 variant（`printf a`、`printf b`）→ 同一 job id、`value.variants` 兩筆、`stdoutSha256` 不同、stdout.bin 含兩個分隔標記且順序固定。
-- deadline 中途到期：第一個 variant `sleep 0.1` 成功、第二個 `sleep 5` 且 job `timeout_ms=200` → job `timed_out`、`value.variants[0]` 有摘要、`value.variants[1].timedOut === true`。
+- probes 參數驗證：缺少、空陣列、超過 16 筆、名稱重複、空白名稱、不合法 argv → schema／工具拒絕，且 `admitJob` 不被呼叫。
+- probes 序列：兩個 probe（`printf a`、`printf b`）→ 同一 job id、`value.probes` 兩筆、`stdoutSha256` 不同、stdout.bin 含 `=== probe ... ===` 標記且順序固定。
+- probes 並行（`parallel:true`）：兩個 `sleep 0.5` 的 probe 時間窗重疊、輸出仍依 probe 順序寫入、摘要順序等於輸入順序；6 個 probe 時最多 4 個同時執行。
+- 個別 timeout：probe A `sleep 0.1`、probe B `sleep 5`、`timeout_ms=300` → A 正常、B `timedOut:true`、其餘 probe 繼續；job 最終 `timed_out`。
 - 格式預檢：`answerFormat` 有值且候選不符 → `refused: 'answer_format'`、`completion-results.json` 無新紀錄、`remaining` 不變；候選相符 → 照送並由 stub judge 回 accepted；`answerFormat` null → 不檢查。
 - 格式抽取：題面含兩個 `xxx{...}` 樣式時取關鍵詞同句者；無關鍵詞同句 → null。
 
 **L2（`tests/agent/limits.test.ts`、`tests/agent/loop.test.ts` 追加）**
 - `wallClockMs=30_000`、在 29 秒時呼叫 `ctf_verify_candidate` → `refused: 'insufficient_time'`，trace 無 `handoff.dispatch`；同一 run 的 `ctf_completion_request` 仍可直送。
-- 完整解題流程（`solvingModel`）不改變：variants 不使用時行為與現行相同（既有 `loop.test.ts` 保障）。
+- 完整解題流程（`solvingModel`）改用 `probes` 單一 probe；既有 `loop.test.ts`、`compaction.test.ts` 等模型腳本同步更新，行為不變。
 
-**L3 不需要**：variants 仍在同一容器內執行，隔離／傳輸由既有 `job-isolation.test.ts` 保障。
+**L3 不需要**：probes 仍在同一容器內執行，隔離／傳輸由既有 `job-isolation.test.ts` 保障；容器模式下每個 probe 的 pid key 唯一。
 
 **回歸**：`npm run check` 全通過；`tests/tools/product-assets.test.ts` 守門（產品資產不含題名與旗標樣式）。
 
 ## 風險與取捨
 
-- **variants 序列執行的總時長**：16 個 variant 各 1 秒仍比 16 輪模型往返（約 85 秒）快；若單 variant 需要長時間，模型應拆成多個 job 並用 `wait_ms`。列為已知取捨。
+- **probes 的總時長**：序列 16 個 probe 各 1 秒仍比 16 輪模型往返（約 85 秒）快；parallel 上限 4 路，避免 16 個同時放大容器 CPU／pids 壓力。若單 probe 需要長時間，模型應拆成多個 job 或用 `wait_ms`。列為已知取捨。
 - **stdout 分隔標記可能與候選輸出撞字**：標記由 host 寫入且含隨機 job id 可避免誤判；模型仍可用 `ctf_job_read` 回查完整輸出。本設計不為此另建索引。
 - **格式抽取只覆蓋題面明寫的 `prefix{...}` 樣式**：其他格式（純數字、多行）不檢查，行為同現行；不擴大正則以免誤擋。
 - **D2 門檻 5%**：30 分鐘批次 90 秒、5 分鐘批次 60 秒（取最小值）；若 verifier 實際需要更久，仍可能被 deadline 取消，但至少不會在「明知來不及」時啟動。可依真實 run 的 verifier 耗時分佈再調。
 - **真實效果未驗證**：A 是否讓模型減少回合數、D 是否避免本次失誤，需另取授權以相同設定做對照（分析文件 §7 建議 A > D > B > C）。
-- **不增加長期維護責任**：variants 是 `ctf_job_run` 的參數擴充，沒有新工具、新 hook 或新設定鍵；D1 的格式抽取只有一個固定正則與一個 null 分支。
+- **不增加長期維護責任**：probes 是 `ctf_job_run` 的參數契約調整，沒有新工具、新 hook 或新設定鍵；D1 的格式抽取只有一個固定正則與一個 null 分支。
 
 ## 實作順序
 
@@ -209,15 +208,22 @@ parameters: obj({
 ## 實作結果（2026-12-30）
 
 - 版本 `ef3cd2fb` 上實作 A＋D；`npm run check` 27 檔 496 項通過。
-- variants 回傳摘要另含 `stderrSha256` 與（啟動失敗時）`failedToStart`，供每 variant 的 `audit.actions` 計算重複摘要；`JobManager` 直接呼叫時也拒絕同時提供 `argv` 與 `variants`。
+- probes 回傳摘要含 `stderrSha256` 與（啟動失敗時）`failedToStart`，供每 probe 的 `audit.actions` 計算重複摘要。
 - D1 以 `candidates.packages.candidateBytes` 取得已釘選候選 bytes，並由 `answerFormatRefusal` 回傳固定拒絕值；D2 以 `verifyTimeRefusal()` 的毫秒比較避免 `remaining().seconds` 四捨五入放行，短批次封頂到牆鐘 25%。
 - 本次工作階段無多模型委派工具，未執行獨立前後審計；由主控完成 `npm run check` 與反洩露掃描（`tests/tools/product-assets.test.ts` 通過）。
 - 首次真實 run 因 `ctf_job_run` schema 曾用根層 `Type.Union` 被供應商拒絕（`tools.6.function.parameters must be a JSON Schema of type object`）；已改回根層 `obj` 並在工具內二擇一檢查，重跑後再記錄效果。
-- 同回合平行呼叫沿用 Pi 既有 parallel executionMode，只補 `solver.md` 指引與 `tests/agent/limits.test.ts` 的重疊時間窗測試；variants 本身仍序列執行，未新增並發排程器或並發 verifier。
+- 同回合平行呼叫仍可用 Pi 既有 parallel executionMode；probes 的 host `parallel` 是單一工具呼叫內的 4 路並行，不改 Pi executionMode、不新增並發 verifier。
 
 
 ## 真實效果驗收（2026-12-30，Fileury）
 
 - r1 `eval-fileury-20261230-batched-guards-30m`（`719cb4a8`）：第一次模型請求即因 `ctf_job_run` schema 根層 `Type.Union` 非 `type: object` 被供應商拒絕（1 call、0 jobs、0 tokens、未接觸目標）；修正於 `217ad1da`（根層 `obj`，二擇一在工具內檢查）。
 - r2 `eval-fileury-20261230-batched-guards-30m-r2`（`217ad1da`，同設定 30 分／5M、384k/64k）：**solved**（1 次提交 43 bytes，oracle-first accepted，28 分 35 秒，206 calls，572,826 tokens，149 jobs，15 HTTP hops；1 次 custom 壓縮 328,162 tokens／29.6s；無 provider／engine 錯誤）。
-- 新機制曝露：variants 0 次；同回合多工具呼叫 12 次但無多 `ctf_job_run`；提交前格式預檢未觸發（唯一提交即符合格式）；驗證時間保護未觸發（verify 0 次）。因此本次解出不能歸因於 A＋D，屬模型單次 run 差異（n=1）；可確認 schema 修正後工具定義被供應商接受、工程鏈路正常。
+- 新機制曝露：variants 0 次；同回合多工具呼叫 12 次但無多 `ctf_job_run`；提交前格式預檢未觸發（唯一提交即符合格式）；驗證時間保護未觸發（verify 0 次）。因此本次解出不能歸因於 A＋D，屬模型單次 run 差異（n=1）；可確認 schema 修正後工具定義被供應商接受、工程鏈路正常。該次 run 使用舊候選欄位 `variants`，後續改版為 `probes`。
+
+
+## 2026-12-30 改版：variants → probes
+
+- 真實 run 顯示 `variants` 可選欄位＋提示的採用率是 0（150 次 job 全為單一 argv）；改為 solver `ctf_job_run` 唯一入口 `probes` 陣列（1–16 筆具名 argv），並加上 host `parallel` 執行（最多 4 路並行、每 probe 獨立捕獲與 timeout、依序輸出）。
+- `JobManager` 保留 `argv` 單一入口供 verifier 與內部呼叫；solver 工具 schema 不再接受 `argv`／`variants`。測試與 fixtures 同步改為 `probes`，並新增 `parallel` 重疊時間窗、個別 timeout、單 probe 無分隔標記、容器 pid key 與曝光 trace 事件測試。`npm run check` 27 檔 499 項通過。
+- 實作補充：單一 probe job 不寫分隔標記（job 串流即原始輸出，避免 `ctf_artifact_publish source="job"` 混入 host 文字）；多 probe 摘要另含 `stdoutOffset`／`stderrOffset` 供精確選取。

@@ -8,7 +8,7 @@ description: 調查材料與授權目標、做實驗、產生候選，必要時�
 ## 工作方式
 - 先讀題面與材料，確認題型後用 `skill` 載入對應方法；參考檔只讀這一步需要的。宿主也可能依工具結果中的通用技術特徵自動附上參考檔；那是未證實適用的通用方法，不是題目事實，必要時仍用 `skill` 讀取或重讀。
 - 每次只做能區分不同解釋的最小實驗，盡早實測，不只靜態閱讀。一般錯誤自行修正後繼續；已排除的方向只在前提改變時重測。
-- 互不依賴的候選實驗優先用一個 `ctf_job_run` 的 `variants` 一次跑完（1–16 個具名 argv，依序執行並回傳各 variant 的 exit、bytes、stdout sha256 摘要）；需要獨立並行或超過 16 個時，可在同一回覆批次送出多個互不依賴的 `ctf_job_run`（每會話最多 2 個在途 job）。比較摘要後才決定下一步，不要一輪只跑一個候選。
+- `ctf_job_run` 以 `probes` 陣列送出 1–16 個具名實驗（單一實驗也是長度 1 的陣列）；互不依賴且可並行的 probes 可設 `parallel: true`（最多 4 路並行）；`timeout_ms` 是每個 probe 的上限，完成後回傳各 probe 的 exit、bytes、stdout/stderr sha256 摘要。
 - 只在換方向或不可逆／高風險操作前用 `ctf_exploration_plan` 列 3–5 個候選、選定 index 與理由（一般 job 或翻頁不需要；每題上限 8 次）。plan 可與第一個動作同批送出；觀察後用 `ctf_exploration_result` 記 confirmed／refuted／inconclusive、結論與 evidence ref，取代舊條目用 `supersedes`；result 可與下一個動作同批。
 - 目標渠道不通、callback 不可用或預算用完時，改用仍可用的渠道，或說明缺口，不反覆嘗試同一個被拒的操作。收到重複操作提醒時，先看提醒附的 ref 或先寫 `ctf_note_write` 記錄結論，再決定是否重讀。
 - 有意義的發現、否定與換方向用 `ctf_note_write` 記下，附證據 ref。對話過長會被壓縮，筆記會重新放回上下文，沒寫下的細節可能消失。更新舊結論時用 `supersedes`。

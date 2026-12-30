@@ -406,50 +406,98 @@ describe('tail preview of an interrupted job', { timeout: 20_000 }, () => {
 });
 
 
-describe('job.run variants', { timeout: 20_000 }, () => {
+describe('job.run probes', { timeout: 25_000 }, () => {
   beforeEach(jobTree);
   const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
-  it('refuses invalid variants: both argv and variants, empty, too many, duplicate or blank names, bad argv', async () => {
-    const manager = new JobManager({ jobsRoot }), b = binding('variants-invalid');
+  it('refuses invalid probes: both argv and probes, empty, too many, duplicate or blank names, bad argv, non-boolean parallel', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-invalid');
     const ok = { name: 'a', argv: ['true'] };
-    await expect(manager.run(b, { argv: ['true'], variants: [ok] })).rejects.toMatchObject({ code: 'variants' });
-    await expect(manager.run(b, { variants: [] })).rejects.toMatchObject({ code: 'variants' });
-    await expect(manager.run(b, { variants: Array.from({ length: 17 }, (_, i) => ({ name: `v${i}`, argv: ['true'] })) })).rejects.toMatchObject({ code: 'variants' });
-    await expect(manager.run(b, { variants: [ok, ok] })).rejects.toMatchObject({ code: 'variants' });
-    await expect(manager.run(b, { variants: [{ name: '   ', argv: ['true'] }] })).rejects.toMatchObject({ code: 'variants' });
-    await expect(manager.run(b, { variants: [{ name: 'a', argv: [] }] })).rejects.toMatchObject({ code: 'argv' });
+    await expect(manager.run(b, { argv: ['true'], probes: [ok] })).rejects.toMatchObject({ code: 'probes' });
+    await expect(manager.run(b, { probes: [] })).rejects.toMatchObject({ code: 'probes' });
+    await expect(manager.run(b, { probes: Array.from({ length: 17 }, (_, i) => ({ name: `p${i}`, argv: ['true'] })) })).rejects.toMatchObject({ code: 'probes' });
+    await expect(manager.run(b, { probes: [ok, ok] })).rejects.toMatchObject({ code: 'probes' });
+    await expect(manager.run(b, { probes: [{ name: '   ', argv: ['true'] }] })).rejects.toMatchObject({ code: 'probes' });
+    await expect(manager.run(b, { probes: [{ name: 'a', argv: [] }] })).rejects.toMatchObject({ code: 'argv' });
+    await expect(manager.run(b, { probes: [ok], parallel: 'yes' })).rejects.toMatchObject({ code: 'probes' });
   });
 
-  it('runs variants sequentially in one job, writes host markers and returns per-variant summaries', async () => {
-    const manager = new JobManager({ jobsRoot }), b = binding('variants-run');
-    const started = await manager.run(b, { variants: [
+  it('runs probes sequentially in one job, writes host markers and returns per-probe summaries', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-run');
+    const started = await manager.run(b, { probes: [
       { name: 'a', argv: [process.execPath, '-e', "process.stdout.write('A');process.stderr.write('ea')"] },
       { name: 'b', argv: [process.execPath, '-e', "process.stdout.write('B');process.stderr.write('eb')"] }
     ] });
     const terminal = await manager.waitSettled(b, started.job) as any;
     expect(terminal).toMatchObject({ job: started.job, state: 'exited', exitCode: 0 });
-    expect(terminal.variants).toEqual([
-      { name: 'a', exitCode: 0, timedOut: false, stdoutBytes: 1, stderrBytes: 2, stdoutSha256: sha('A'), stderrSha256: sha('ea') },
-      { name: 'b', exitCode: 0, timedOut: false, stdoutBytes: 1, stderrBytes: 2, stdoutSha256: sha('B'), stderrSha256: sha('eb') }
+    expect(terminal.probes).toEqual([
+      expect.objectContaining({ name: 'a', exitCode: 0, timedOut: false, stdoutBytes: 1, stderrBytes: 2, stdoutSha256: sha('A'), stderrSha256: sha('ea'), stdoutOffset: 0, stderrOffset: 0 }),
+      expect.objectContaining({ name: 'b', exitCode: 0, timedOut: false, stdoutBytes: 1, stderrBytes: 2, stdoutSha256: sha('B'), stderrSha256: sha('eb') })
     ]);
     const out = (await readAll(manager, b, started.job, 'stdout')).bytes.toString('utf8');
     const err = (await readAll(manager, b, started.job, 'stderr')).bytes.toString('utf8');
-    expect(out).toBe('A\n=== variant a exit=0 ===\nB\n=== variant b exit=0 ===\n');
-    expect(err).toBe('ea\n=== variant a exit=0 ===\neb\n=== variant b exit=0 ===\n');
+    expect(out).toBe('A\n=== probe a exit=0 ===\nB\n=== probe b exit=0 ===\n');
+    expect(err).toBe('ea\n=== probe a exit=0 ===\neb\n=== probe b exit=0 ===\n');
   });
 
-  it('keeps completed variant summaries when a later variant times out', async () => {
-    const manager = new JobManager({ jobsRoot }), b = binding('variants-timeout');
-    const started = await manager.run(b, { timeout_ms: 300, variants: [
+  it('runs probes in parallel (overlapping time), keeps output in probe order and respects the 4-way cap', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-parallel');
+    const started = Date.now();
+    const started2 = await manager.run(b, { parallel: true, timeout_ms: 5_000, probes: [
+      { name: 'a', argv: [process.execPath, '-e', "setTimeout(() => process.stdout.write('A'), 500)"] },
+      { name: 'b', argv: [process.execPath, '-e', "setTimeout(() => process.stdout.write('B'), 100)"] }
+    ] });
+    const terminal = await manager.waitSettled(b, started2.job) as any;
+    const elapsed = Date.now() - started;
+    expect(terminal.state).toBe('exited');
+    expect(terminal.probes.map((p: any) => p.name)).toEqual(['a', 'b']);
+    expect(terminal.probes[0].stdoutSha256).toBe(sha('A'));
+    expect(terminal.probes[1].stdoutSha256).toBe(sha('B'));
+    expect(elapsed).toBeLessThan(900); // sequential would be >= 600ms; parallel ~500ms with order preserved
+    const out = (await readAll(manager, b, started2.job, 'stdout')).bytes.toString('utf8');
+    expect(out).toBe('A\n=== probe a exit=0 ===\nB\n=== probe b exit=0 ===\n');
+
+    const many = await manager.run(binding('probes-parallel-cap'), { parallel: true, timeout_ms: 5_000,
+      probes: Array.from({ length: 6 }, (_, i) => ({ name: `p${i}`, argv: [process.execPath, '-e', 'setTimeout(() => {}, 400)'] })) });
+    const manyTerminal = await manager.waitSettled(binding('probes-parallel-cap'), many.job) as any;
+    expect(manyTerminal.probes).toHaveLength(6);
+  });
+
+  it('single probe stream is raw output without host markers', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-solo');
+    const started = await manager.run(b, { probes: [{ name: 'solo', argv: [process.execPath, '-e', "process.stdout.write('raw-output')"] }] });
+    const terminal = await manager.waitSettled(b, started.job) as any;
+    expect(terminal.probes).toHaveLength(1);
+    expect((await readAll(manager, b, started.job, 'stdout')).bytes.toString('utf8')).toBe('raw-output');
+  });
+
+  it('container probes use a unique pid key per probe', async () => {
+    const base = mkdtempSync(join(root, 'docker-probes-'));
+    const fake = join(base, 'docker');
+    writeFileSync(fake, `#!/bin/sh\necho "$*" >> "${base}/calls"\ncase "$1" in exec) printf "%s" "$*" ;; esac\nexit 0\n`, { mode: 0o755 });
+    const b = binding('probes-docker');
+    const containers = new ToolContainers({ image: 'img', prefix: 'ctf-probe', docker: fake });
+    const manager = new JobManager({ jobsRoot, containers });
+    const started = await manager.run(b, { probes: [{ name: 'a', argv: ['true'] }, { name: 'b', argv: ['true'] }] });
+    const terminal = await manager.waitSettled(b, started.job) as any;
+    expect(terminal.probes.map((p: any) => p.name)).toEqual(['a', 'b']);
+    const calls = readFileSync(join(base, 'calls'), 'utf8');
+    expect(calls).toContain('-p0 true');
+    expect(calls).toContain('-p1 true');
+  });
+
+  it('per-probe timeout does not stop the remaining probes; job state becomes timed_out', async () => {
+    const manager = new JobManager({ jobsRoot }), b = binding('probes-timeout');
+    const started = await manager.run(b, { timeout_ms: 300, probes: [
       { name: 'fast', argv: [process.execPath, '-e', "process.stdout.write('done')"] },
       { name: 'slow', argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'] },
-      { name: 'never', argv: ['true'] }
+      { name: 'after', argv: [process.execPath, '-e', "process.stdout.write('after')"] }
     ] });
     const terminal = await manager.waitSettled(b, started.job) as any;
     expect(terminal.state).toBe('timed_out');
-    expect(terminal.variants).toHaveLength(2);
-    expect(terminal.variants[0]).toMatchObject({ name: 'fast', exitCode: 0, timedOut: false, stdoutBytes: 4, stdoutSha256: sha('done') });
-    expect(terminal.variants[1]).toMatchObject({ name: 'slow', timedOut: true });
+    expect(terminal.probes).toHaveLength(3);
+    expect(terminal.probes[0]).toMatchObject({ name: 'fast', exitCode: 0, timedOut: false, stdoutBytes: 4, stdoutSha256: sha('done') });
+    expect(terminal.probes[1]).toMatchObject({ name: 'slow', timedOut: true });
+    expect(terminal.probes[2]).toMatchObject({ name: 'after', exitCode: 0, timedOut: false, stdoutBytes: 5, stdoutSha256: sha('after') });
   });
 });

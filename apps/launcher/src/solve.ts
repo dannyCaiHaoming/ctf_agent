@@ -252,6 +252,7 @@ export async function solve(ctx: SolveContext, challenge: PreparedChallenge): Pr
   const binding = await bind(ctx, state, 'solver', `${challenge.id}-solver`);
   const active = () => { if (ctx.stopped()) throw new ToolRefused('run stopped'); };
   const at = { session: binding.session, role: 'solver' as const, challenge: challenge.id };
+  trace.event('host.answer_format', { ...at, armed: challenge.answerFormat !== null, prefix: challenge.answerFormat?.prefix ?? null });
   const traceErrors = (stage: string, error: unknown) => {
     try { trace.event('retrieval.error', { ...at, stage, error: error instanceof Error ? error.message : String(error) }); }
     catch { /* 紀錄本身失敗時由 trace.onFailure 處理，不在此重拋 */ }

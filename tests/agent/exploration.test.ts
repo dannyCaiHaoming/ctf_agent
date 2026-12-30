@@ -31,11 +31,11 @@ it('plan → job → result → 重複同 job：下一請求收到提醒與完�
       goal: 'confirm the job output is stable', candidates: candidates(3), chosen_index: 1,
       rationale: 'one smallest run separates parsing from state', premise: 'local fixture'
     });
-    if (!done.includes('ctf_job_run')) return call('ctf_job_run', { argv: ['sh', '-c', "printf 'ready\\n'"] });
+    if (!done.includes('ctf_job_run')) return call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', "printf 'ready\\n'"] }] });
     if (!done.includes('ctf_exploration_result')) {
       return { toolCalls: [
         { name: 'ctf_exploration_result', arguments: { id: 'exp-1', outcome: 'confirmed', summary: 'output is ready', evidence: ['call_2_1'] } },
-        { name: 'ctf_job_run', arguments: { argv: ['sh', '-c', "printf 'ready\\n'"] } }
+        { name: 'ctf_job_run', arguments: { probes: [{ name: 'p', argv: ['sh', '-c', "printf 'ready\\n'"] }] } }
       ] };
     }
     return { text: '停止' };
@@ -60,7 +60,7 @@ it('plan → job → result → 重複同 job：下一請求收到提醒與完�
   expect(exploration.results).toHaveLength(1);
   expect(exploration.results[0]).toMatchObject({ id: 'exp-1', outcome: 'confirmed', superseded: [], activeCount: 1, summary: 'output is ready', evidence: ['call_2_1'] });
   expect(exploration.duplicates).toHaveLength(1);
-  expect(exploration.duplicates[0]).toMatchObject({ tool: 'ctf_job_run', label: 'job sh', occurrence: 2, threshold: 2, reminded: true, compaction: false });
+  expect(exploration.duplicates[0]).toMatchObject({ tool: 'ctf_job_run', label: 'job sh (p)', occurrence: 2, threshold: 2, reminded: true, compaction: false });
   expect(exploration.duplicates[0]!.ref).toEqual(expect.any(String));
   expect(String(exploration.duplicates[0]!.status)).toContain('已注入');
 
@@ -90,12 +90,12 @@ it('壓縮後重新注入有效探索帳本（含 refuted）、不寫空 memory.
     }
     if (!finalSent && fillers < 3) {
       fillers++;
-      return { ...call('ctf_job_run', { argv: ['sh', '-c', `printf 'fill-${fillers} ${'p'.repeat(400)}'`] }, 'filler reasoning '.repeat(300)), usage };
+      return { ...call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', `printf 'fill-${fillers} ${'p'.repeat(400)}'`] }] }, 'filler reasoning '.repeat(300)), usage };
     }
     if (!finalSent) {
       finalSent = true;
       return {
-        toolCalls: [{ name: 'ctf_job_run', arguments: { argv: ['sh', '-c', "printf 'FINAL-MARKER '; i=0; while [ $i -lt 500 ]; do printf 'qqqqqqqqqq'; i=$((i+1)); done"] } }],
+        toolCalls: [{ name: 'ctf_job_run', arguments: { probes: [{ name: 'p', argv: ['sh', '-c', "printf 'FINAL-MARKER '; i=0; while [ $i -lt 500 ]; do printf 'qqqqqqqqqq'; i=$((i+1)); done"] }] } }],
         usage: { prompt_tokens: 11600, completion_tokens: 20 }
       };
     }

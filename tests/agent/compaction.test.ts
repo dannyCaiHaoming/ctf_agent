@@ -60,7 +60,7 @@ it('solver 的壓縮只送一次 CTF 摘要；下一次請求帶摘要、近期�
     call('ctf_workspace_read', { path: 'materials/numbers.txt' }, filler(8_000)),
     call('ctf_workspace_read', { path: 'materials/numbers.txt' }, filler(8_000)),
     work(9),
-    { ...call('ctf_job_run', { argv: ['sh', '-c', 'printf RECENT-TOOL-OUTPUT'] }, filler(8_000)), usage: usage(15_000) }
+    { ...call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', 'printf RECENT-TOOL-OUTPUT'] }] }, filler(8_000)), usage: usage(15_000) }
   ];
   const { view, received, result, state } = await offlineRun(temp, script(turns, () => ({ text: '## Confirmed Facts\nCTF-SUMMARY-MARK' })),
     { model: SMALL, budget: { requireVerification: true } });
@@ -127,7 +127,7 @@ it.each<[string, ScriptedReply]>([
   ['error', { status: 500 }],
   ['empty', { text: '' }],
   ['length', { text: 'partial', finishReason: 'length' }],
-  ['tool_call', { toolCalls: [{ name: 'ctf_job_run', arguments: { argv: ['true'] } }] }]
+  ['tool_call', { toolCalls: [{ name: 'ctf_job_run', arguments: { probes: [{ name: 'p', argv: ['true'] }] } }] }]
 ])('自訂摘要 %s 時退回 Pi 預設摘要，任務照樣重注', async (reason, failure) => {
   const { view, received, result } = await offlineRun(temp, script([work(1), work(2), work(3), work(4, 15_000)], request => isCtfSummary(request) ? failure : { text: 'DEFAULT-SUMMARY' }),
     { model: SMALL });
@@ -295,7 +295,7 @@ it('壓縮後依序重注任務、筆記（最新 next 置頂）、探索、續�
     call('ctf_exploration_plan', { goal: 'EXPLORE-GOAL', candidates: candidates(3), chosen_index: 0, rationale: 'smallest' }),
     call('ctf_exploration_result', { id: 'exp-1', outcome: 'inconclusive', summary: 'not yet', evidence: ['call_5_1'] }),
     call('ctf_workspace_read', { path: 'materials/numbers.txt' }, filler(8_000)),
-    call('ctf_job_run', { argv: ['sh', '-c', 'printf JOB-OUTPUT'] }, filler(8_000)),
+    call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', 'printf JOB-OUTPUT'] }] }, filler(8_000)),
     { ...work(9), usage: usage(15_000) }
   ];
   const { view, received, result } = await offlineRun(temp, script(turns, () => ({ text: 'CTF-SUMMARY' })), { model: SMALL });
@@ -321,7 +321,7 @@ const read = () => call('ctf_workspace_read', { path: 'materials/numbers.txt' })
 
 it.each<[string, ScriptedReply, string, string]>([
   ['讀取', read(), 'read', 'ctf_workspace_read'],
-  ['實驗', call('ctf_job_run', { argv: ['sh', '-c', 'printf after'] }), 'experiment', 'ctf_job_run'],
+  ['實驗', call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', 'printf after'] }] }), 'experiment', 'ctf_job_run'],
   ['提交前發布', call('ctf_artifact_publish', { source: 'file', path: 'work/f1.txt' }), 'submit', 'ctf_artifact_publish'],
   ['更新狀態', call('ctf_note_write', { kind: 'next', text: '跑下一個實驗' }), 'state_update', 'ctf_note_write']
 ])('壓縮後第一批工具記一次 aftermath（%s）', async (_, first, category, tool) => {
@@ -339,9 +339,8 @@ it('全無效呼叫的批次也記 aftermath（工具名取自 toolResults），
   const invalid = { toolCalls: [{ name: 'ctf_missing_tool', arguments: {} }, { name: 'ctf_job_run', arguments: {} }] };
   const { view, result } = await afterRun(compactThen(invalid, read()));
   expect(result.status).toBe('completed');
-  expect(view.events.filter(e => e.type === 'tool.end' && e.tool === 'ctf_job_run')).toEqual([expect.objectContaining({ executed: true, isError: true, result: expect.stringContaining('exactly one of argv or variants') })]);
-  // 拒絕的呼叫仍進入本批觀察（ActionTracker 跳過 isError），因此跨壓縮重複是已觀察的 0 而非未知。
-  expect(aftermaths(view)).toEqual([expect.objectContaining({ firstTools: ['ctf_missing_tool', 'ctf_job_run'], actionCategory: 'experiment', crossedCompactionDuplicates: 0 })]);
+  expect(view.events.filter(e => e.type === 'tool.end' && e.tool === 'ctf_job_run')).toEqual([expect.objectContaining({ executed: false, isError: true })]);
+  expect(aftermaths(view)).toEqual([expect.objectContaining({ firstTools: ['ctf_missing_tool', 'ctf_job_run'], actionCategory: 'experiment', crossedCompactionDuplicates: null })]);
 });
 
 it('供應商沒回報用量時 observedTokens 記 unavailable', async () => {
@@ -351,7 +350,7 @@ it('供應商沒回報用量時 observedTokens 記 unavailable', async () => {
 });
 
 it('壓縮後重做相同操作：aftermath 記下跨壓縮重複數', async () => {
-  const job = () => call('ctf_job_run', { argv: ['sh', '-c', 'printf same'] });
+  const job = () => call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', 'printf same'] }] });
   const { view, result } = await afterRun([work(1), work(2), work(3), { ...job(), text: filler(8_000), usage: usage(15_000) }, job()]);
   expect(result.status).toBe('completed');
   expect(view.events.filter(e => e.type === 'exploration.duplicate')).toEqual([expect.objectContaining({ compaction: true })]);
@@ -418,7 +417,7 @@ it.each([[32_000, 24_000], [64_000, 51_712], [128_000, 108_800]])('視窗 %i：�
 
 it('摘要回應裡的 tool call 不算本次回覆的工具呼叫，不會多送一次續行', async () => {
   const turns = [work(1), work(2), work(3), { text: '第一次停下。' }, { text: '仍然停下。', usage: usage(15_000) }];
-  const { view, result } = await offlineRun(temp, script(turns, request => isCtfSummary(request) ? { toolCalls: [{ name: 'ctf_job_run', arguments: { argv: ['true'] } }] } : { text: 'DEFAULT-SUMMARY' }),
+  const { view, result } = await offlineRun(temp, script(turns, request => isCtfSummary(request) ? { toolCalls: [{ name: 'ctf_job_run', arguments: { probes: [{ name: 'p', argv: ['true'] }] } }] } : { text: 'DEFAULT-SUMMARY' }),
     { model: SMALL, budget: { maxContinuations: 3 } });
   expect(result.status).toBe('completed');
   expect(view.compactions()).toEqual([expect.objectContaining({ status: 'completed', source: 'fallback', fallbackReason: 'tool_call' })]);
@@ -534,7 +533,7 @@ it('壓縮後重注帶已發布 ref、執行中 job 與已寫檔', async () => {
     if (isSummary(request)) return { text: 'CTF-SUMMARY' };
     if (step === 0) { step++; return call('ctf_workspace_write', { path: 'work/a.txt', content: 'sum=100' }, filler(8_000)); }
     if (step === 1) { step++; return call('ctf_artifact_publish', { source: 'file', path: 'work/a.txt' }, filler(8_000)); }
-    if (step === 2) { ref = (JSON.parse(lastResult(request, 'ctf_artifact_publish')) as { ref: string }).ref; step++; return call('ctf_job_run', { argv: ['sh', '-c', 'sleep 5'], wait_ms: 0 }, filler(8_000)); }
+    if (step === 2) { ref = (JSON.parse(lastResult(request, 'ctf_artifact_publish')) as { ref: string }).ref; step++; return call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', 'sleep 5'] }], wait_ms: 0 }, filler(8_000)); }
     if (step === 3) { jobId = (JSON.parse(lastResult(request, 'ctf_job_run')) as { job: string }).job; step++; return work(4, 15_000); }
     return { text: '停止' };
   };

@@ -149,13 +149,13 @@ it('注入遇壓縮且重注放不下整份 reference：壓縮後首批仍有筆
       const done = calledTools(request);
       if (done.filter(name => name === 'ctf_job_run').length < 3) {
         fillers++;
-        return { ...call('ctf_job_run', { argv: ['sh', '-c', `printf 'filler-${fillers} ${'p'.repeat(400)}'`] }, 'filler reasoning '.repeat(300)), usage };
+        return { ...call('ctf_job_run', { probes: [{ name: 'p', argv: ['sh', '-c', `printf 'filler-${fillers} ${'p'.repeat(400)}'`] }] }, 'filler reasoning '.repeat(300)), usage };
       }
       finalSent = true;
       return {
         toolCalls: [
           { name: 'ctf_workspace_read', arguments: { path: 'materials/numbers.txt' } },
-          { name: 'ctf_job_run', arguments: { argv: ['sh', '-c', "printf 'FINAL-TOOL-RESULT-MARKER-1234567890 '; i=0; while [ $i -lt 500 ]; do printf 'qqqqqqqqqq'; i=$((i+1)); done"] } }
+          { name: 'ctf_job_run', arguments: { probes: [{ name: 'p', argv: ['sh', '-c', "printf 'FINAL-TOOL-RESULT-MARKER-1234567890 '; i=0; while [ $i -lt 500 ]; do printf 'qqqqqqqqqq'; i=$((i+1)); done"] }] } }
         ],
         usage: { prompt_tokens: 11600, completion_tokens: 20 }
       };

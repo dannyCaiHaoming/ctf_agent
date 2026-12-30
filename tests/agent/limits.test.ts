@@ -27,14 +27,14 @@ it('token 上限：輸出上限會收窄到剩餘額度，用完即停', async (
 });
 
 it('job 上限：超過後只拒絕 job，並把拒絕原因交給模型', async () => {
-  const run = () => call('ctf_job_run', { argv: ['true'] });
+  const run = () => call('ctf_job_run', { probes: [{ name: 'p', argv: ['true'] }] });
   const { view, state } = await offlineRun(temp, (_request, i) => i <= 2 ? run() : { text: '停止' }, { budget: { maxToolJobs: 1 } });
   expect(state.usage.jobs).toBe(1);
   expect(view.tool('call_2_1')).toMatchObject({ isError: true, delivered: { content: expect.stringContaining('no job.run left') } });
 });
 
 it('時限：中止在途請求與 job，狀態是 deadline_exceeded', async () => {
-  const { result, view, state } = await offlineRun(temp, () => call('ctf_job_run', { argv: ['sleep', '30'] }), {}, { deadlineMs: 1500 });
+  const { result, view, state } = await offlineRun(temp, () => call('ctf_job_run', { probes: [{ name: 'p', argv: ['sleep', '30'] }] }), {}, { deadlineMs: 1500 });
   expect(result.status).toBe('deadline_exceeded');
   expect(Date.parse(state.endedAt) - Date.parse(state.startedAt)).toBeLessThan(6000);
   expect(view.stop()).toMatchObject({ status: 'deadline_exceeded', stopReason: 'deadline' });
@@ -82,25 +82,42 @@ it('驗證者沒有登記報告：求解者收到失敗，且要求驗證時不�
 });
 
 
-it('ctf_job_run variants：一次 job 序列執行、回摘要，重複時每個 variant 各記一筆重複', async () => {
-  const variants = { variants: [
+it('ctf_job_run probes：一次 job 執行多個 probe、回摘要，重複時每個 probe 各記一筆重複', async () => {
+  const probes = { probes: [
     { name: 'a', argv: ['sh', '-c', 'printf A'] },
     { name: 'b', argv: ['sh', '-c', 'printf B'] }
   ] };
   let step = 0;
   const { result, view } = await offlineRun(temp, () => {
-    if (step === 0) { step++; return call('ctf_job_run', variants); }
-    if (step === 1) { step++; return call('ctf_job_run', variants); }
+    if (step === 0) { step++; return call('ctf_job_run', probes); }
+    if (step === 1) { step++; return call('ctf_job_run', probes); }
     return { text: '停止' };
   }, { budget: { maxContinuations: 0 } });
   expect(result.status).toBe('completed');
   const ends = view.events.filter(e => e.type === 'tool.end' && e.tool === 'ctf_job_run');
   expect(ends).toHaveLength(2);
-  const first = ends[0]!.raw as { job: string; state: string; variants: Array<Record<string, unknown>> };
+  const first = ends[0]!.raw as { job: string; state: string; probes: Array<Record<string, unknown>> };
   expect(first.state).toBe('exited');
-  expect(first.variants.map(v => [v.name, v.exitCode, v.timedOut, v.stdoutBytes])).toEqual([['a', 0, false, 1], ['b', 0, false, 1]]);
+  expect(first.probes.map(p => [p.name, p.exitCode, p.timedOut, p.stdoutBytes])).toEqual([['a', 0, false, 1], ['b', 0, false, 1]]);
+  expect(view.events.find(e => e.type === 'job.probes')).toMatchObject({ toolCallId: 'call_1_1', probes: 2, parallel: false });
   const duplicates = view.events.filter(e => e.type === 'exploration.duplicate');
   expect(duplicates.map(e => e.label)).toEqual(expect.arrayContaining(['job sh (a)', 'job sh (b)']));
+});
+
+it('ctf_job_run parallel probes：單一呼叫內並行，輸出與摘要仍依 probe 順序', async () => {
+  let step = 0;
+  const { result, view } = await offlineRun(temp, () => {
+    if (step++ === 0) return call('ctf_job_run', { parallel: true, probes: [
+      { name: 'slow', argv: ['sleep', '0.4'] },
+      { name: 'fast', argv: ['sh', '-c', 'printf fast'] }
+    ] });
+    return { text: '停止' };
+  }, { budget: { maxContinuations: 0 } });
+  expect(result.status).toBe('completed');
+  const end = view.events.find(e => e.type === 'tool.end' && e.tool === 'ctf_job_run')!;
+  const raw = end.raw as { probes: Array<Record<string, unknown>> };
+  expect(raw.probes.map(p => [p.name, p.exitCode])).toEqual([['slow', 0], ['fast', 0]]);
+  expect(view.events.find(e => e.type === 'job.probes')).toMatchObject({ probes: 2, parallel: true });
 });
 
 it('提交前格式預檢：錯格式不送裁判、不寫 completion-results，修正後才 accepted', async () => {
@@ -139,7 +156,7 @@ it('驗證時間保護：剩餘時間不足時 ctf_verify_candidate 拒絕且不
   let step = 0;
   const reply = (request: ChatRequest): ScriptedReply => {
     if (systemText(request).includes('角色：verifier')) return { text: '不應啟動' };
-    if (step === 0) { step++; return call('ctf_job_run', { argv: ['sleep', '3'] }); }
+    if (step === 0) { step++; return call('ctf_job_run', { probes: [{ name: 'p', argv: ['sleep', '3'] }] }); }
     if (step === 1) { step++; return call('ctf_verify_candidate', { version: 'missing' }); }
     return { text: '停止' };
   };
@@ -154,8 +171,8 @@ it('同回合多個獨立 ctf_job_run 由 Pi 平行執行（時間窗重疊，�
   let step = 0;
   const { result, view, state } = await offlineRun(temp, () => {
     if (step++ === 0) return { toolCalls: [
-      { name: 'ctf_job_run', arguments: { argv: ['sleep', '0.5'] } },
-      { name: 'ctf_job_run', arguments: { argv: ['sleep', '0.5'] } }
+      { name: 'ctf_job_run', arguments: { probes: [{ name: 'a', argv: ['sleep', '0.5'] }] } },
+      { name: 'ctf_job_run', arguments: { probes: [{ name: 'b', argv: ['sleep', '0.5'] }] } }
     ] };
     return { text: '停止' };
   }, { budget: { maxContinuations: 0 } });

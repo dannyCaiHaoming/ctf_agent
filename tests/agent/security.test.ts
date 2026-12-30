@@ -34,8 +34,8 @@ it('每個角色只拿得到自己的工具；預設關閉的能力不會出現�
 });
 
 it('不合法的呼叫不執行：越界路徑、錯誤型別、未知欄位與不存在的工具', async () => {
-  const bad = [['ctf_workspace_read', { path: '../../state/run.json' }], ['ctf_workspace_write', { path: 'materials/x', content: 'x' }], ['ctf_job_run', { argv: ['true'], timeout_ms: '5' }],
-    ['ctf_job_run', { argv: ['true'], env: {} }], ['bash', { command: 'true' }], ['ctf_verification_report', {}]] as const;
+  const bad = [['ctf_workspace_read', { path: '../../state/run.json' }], ['ctf_workspace_write', { path: 'materials/x', content: 'x' }], ['ctf_job_run', { probes: [{ name: 'p', argv: ['true'] }], timeout_ms: '5' }],
+    ['ctf_job_run', { probes: [{ name: 'p', argv: ['true'] }], env: {} }], ['bash', { command: 'true' }], ['ctf_verification_report', {}]] as const;
   const { view, state } = await offlineRun(temp, (_request, i) => i === 1 ? { toolCalls: bad.map(([name, args]) => ({ name, arguments: args })) } : { text: '停止' });
   bad.forEach((_, i) => expect(view.tool(`call_1_${i + 1}`), bad[i]![0]).toMatchObject({ isError: true }));
   for (const i of [3, 4, 5, 6]) expect(view.tool(`call_1_${i}`).executed).toBe(false);
@@ -43,7 +43,7 @@ it('不合法的呼叫不執行：越界路徑、錯誤型別、未知欄位與�
 });
 
 it('job 的環境沒有供應商金鑰', async () => {
-  const { view } = await offlineRun(temp, (_request, i) => i === 1 ? call('ctf_job_run', { argv: ['env'] }) : { text: '停止' });
+  const { view } = await offlineRun(temp, (_request, i) => i === 1 ? call('ctf_job_run', { probes: [{ name: 'p', argv: ['env'] }] }) : { text: '停止' });
   const output = JSON.stringify(view.tool('call_1_1').raw);
   expect(output).toContain('CTF_WORK=');
   expect(output).not.toMatch(/OFFLINE_MODEL_KEY|redacted/);
