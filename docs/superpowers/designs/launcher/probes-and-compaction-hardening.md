@@ -23,7 +23,7 @@ test_refs:
   - tests/agent/limits.test.ts
   - tests/tools/product-assets.test.ts
 created_at: "2026-12-30T11:10:00+09:00"
-updated_at: "2026-12-30T11:45:00+09:00"
+updated_at: "2026-12-30T12:30:00+09:00"
 implementation: integrated
 verification: passed
 verified_at: "2026-12-30T11:44:15+09:00"
@@ -317,7 +317,7 @@ verified_at: "2026-12-30T11:44:15+09:00"
 - **實作**：依 §2.2 分派 Claude Sonnet 5.6 Max 完成 Step 3A（7 個宿主程式檔、`docs/development/run-lifecycle.md` 與 6 個測試檔，新增 23 項離線測試）與 Step 3B（`product/agents/solver.md` 微調 1 行）。容器 probe 存活檢查同步改用 dash 相容的 `kill -s 0 -- -$(cat ...)`。
 - **主控完整驗收**：`npm run check` 通過（typecheck、build、27 檔 524 項測試全過，含 `tests/tools/product-assets.test.ts` 反洩露守門）。
 - **實作後獨立審計**：Claude Opus 5.6 High 完整雙向審計結論 **`APPROVE`**（零阻塞；含 16 個變異測試 15/16 抓出、48 個並行取消／deadline 壓力探測 fd 不變 23→23 且零未處理 rejection）。
-- **未驗證項與後續追蹤（非阻塞）**：
-  - 離線驗證未啟動真實容器與真實模型；容器模式「殘留子行程不拖滿逾時／未達 EOF 不標完整」與每 probe 多 2 次 `docker exec` 的延遲影響，待後續獲授權容器／真實 run 驗證。
+- **真實效果驗收（2026-12-30，Fileury，`eval-fileury-20261230-hardening-30m`，`23614715`，30 分／5M、384k/64k）**：未解（deadline、0 提交／0 驗證），無 provider／engine 錯誤；158 calls、667,662 tokens（lowerBound，1 次不可得）、94 jobs、28 hops；1 次 custom 壓縮（326,985 tokens、45.1s、摘要 input 106,304／output 6,598、1 request、無退回）；摘要提示含 106 個保留 `toolCallId` 的工具結果標記與 33 個頭尾省略標記；重注 1,716 bytes 且保留最新寫入路徑；中點提醒送達 1 次（request 81）；94 個准入 job 與 `job.probes` 一致，2 次 schema 拒單未扣 job；多 probe 18 次、39 個 probe 中 38 個非空 probe 有短預覽（1 個空輸出依契約不附預覽）；`parallel: true` 仍為 0。未曝露：`parallel: true`、容量拒單、`length` 重試、headroom 最小重注、容器 `failedToStart`／逾時／reap 不完整。n=1 不宣稱解題收益。
+- **後續追蹤（非阻塞）**：
   - 單一 `argv` 容器路徑 `killContainerGroup`（`job-tools.ts:654`）仍使用 `kill -0 --`（dash 下回傳 2），屬既有行為超出本次範圍，建議另案改為 `kill -s 0`。
   - 自然結束後收尾期間才遇到 deadline 不標逾時（`!run.exitedNaturally &&`）與 Skill 路由是否需掃描多 probe 短預覽，留作後續補強項。
