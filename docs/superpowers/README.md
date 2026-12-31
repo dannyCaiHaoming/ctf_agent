@@ -6,6 +6,7 @@
 | --- | --- |
 | 了解產品、設定與驗收命令 | [README](../../README.md)、[設定](../../config/README.md)、[npm scripts](../../package.json) |
 | 查求解與驗證會話、停止、預算及紀錄 | [執行與紀錄](../development/run-lifecycle.md) |
+| 查看題型能力覆蓋矩陣（知識／工具／CVE 缺口） | [能力覆蓋矩陣](../capability-coverage.md) |
 | 了解上下文壓縮策略與三個方案 | [策略分析](analysis/2026-12-29-context-compaction-strategies-and-options.md)、[調研補充](analysis/2026-12-29-compaction-memory-research.md)、[壓縮生命週期設計](designs/launcher/compaction-lifecycle.md) |
 | 復盤最近 Fileury 壓縮品質驗收 run | [2026-12-30 Fileury 壓縮品質驗收 Run 分析](analysis/2026-12-30-fileury-compaction-quality-run-analysis.md) |
 | 復盤 12-31 Fileury 缺口補齊 10m run 與版本記帳收口 | [2026-12-31 Fileury 缺口補齊 10 分鐘 Run 分析](analysis/2026-12-31-fileury-gapfill-10m-run-analysis.md) |
